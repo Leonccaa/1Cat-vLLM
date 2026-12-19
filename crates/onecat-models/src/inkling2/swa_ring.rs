@@ -205,20 +205,39 @@ impl SwaRingManager {
 
     /// Releases active SWA rings owned by finished/cancelled/preempted `slots`.
     pub(super) fn release_slots(&mut self, slots: &[i32]) {
+        // When every row finishes, the scheduler skips MTP sync and releases the
+        // chosen candidate, but its ring still belongs to the pre-verify slot.
+        // Preserve row indices for any remaining accept_indices and invalidate
+        // released rows so later slot reuse cannot migrate a new owner's ring.
+        for row in 0..self.last_mtp_slots.len() {
+            let (old, _, candidates) = &mut self.last_mtp_slots[row];
+            if slots.iter().any(|&s| {
+                s >= 0 && s != self.dummy_state_slot && (s == *old || candidates.contains(&s))
+            }) {
+                let owner = std::mem::replace(old, self.dummy_state_slot);
+                candidates.clear();
+                if !slots.contains(&owner) {
+                    self.release_slot(owner);
+                }
+            }
+        }
         for &s in slots {
-            if s >= 0 && s != self.dummy_state_slot {
-                let idx = s as usize;
-                if idx < self.slot_to_ring.len() {
-                    self.slot_gen[idx] = self.bump_gen();
-                    self.slot_seq_len[idx] = 0;
-                    if let Some(ring) = self.slot_to_ring[idx].take() {
-                        self.free_rings.push_back(ring);
-                        for cached in &mut self.last_row_ring {
-                            if *cached == Some(ring) {
-                                *cached = None;
-                            }
-                        }
-                    }
+            self.release_slot(s);
+        }
+    }
+
+    fn release_slot(&mut self, s: i32) {
+        if s < 0 || s == self.dummy_state_slot || s as usize >= self.slot_to_ring.len() {
+            return;
+        }
+        let idx = s as usize;
+        self.slot_gen[idx] = self.bump_gen();
+        self.slot_seq_len[idx] = 0;
+        if let Some(ring) = self.slot_to_ring[idx].take() {
+            self.free_rings.push_back(ring);
+            for cached in &mut self.last_row_ring {
+                if *cached == Some(ring) {
+                    *cached = None;
                 }
             }
         }

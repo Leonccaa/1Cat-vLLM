@@ -113,7 +113,7 @@ impl VisionAdapterConfig {
                 temporal_patch_size: 2,
                 merge_size: 2,
                 min_pixels: 64 * 32 * 32,
-                max_pixels: 1280 * 32 * 32,
+                max_pixels: crate::MAX_VIT_SUBBATCH_MERGED_TOKENS * 32 * 32,
                 image_mean: [0.5, 0.5, 0.5],
                 image_std: [0.5, 0.5, 0.5],
                 use_mrope_3d: true,

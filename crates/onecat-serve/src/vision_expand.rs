@@ -188,6 +188,9 @@ pub(super) fn expand_single_media_item(
     let n_tok = grid_t
         .checked_mul(g.num_merged_tokens())
         .context("vision token count overflow")?;
+    if eff.arch == VisionArch::QwenVl {
+        check_vit_item(n_tok)?;
+    }
     let gthw = [grid_t as i32, g.merged_h as i32, g.merged_w as i32];
     let chash = salt_content_hash(base_hash, g.width, g.height, gthw);
     let toff = push_vision_span(prompt_tokens, eff, n_tok);
@@ -208,4 +211,41 @@ pub(super) fn expand_single_media_item(
         v
     };
     Ok((entry, toff, gthw))
+}
+
+fn check_vit_item(tokens: usize) -> Result<()> {
+    use onecat_vision::MAX_VIT_SUBBATCH_MERGED_TOKENS as LIMIT;
+    anyhow::ensure!(
+        tokens <= LIMIT,
+        "single vision item requires {tokens} merged tokens (limit {LIMIT}); reduce max_pixels or send fewer video frames"
+    );
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn single_item_must_fit_one_vision_subbatch() {
+        for tokens in [1, 1279, 1280] {
+            check_vit_item(tokens).unwrap();
+        }
+        for tokens in [1281, 4096, 33 * 256, 16384] {
+            let err = check_vit_item(tokens).unwrap_err().to_string();
+            assert!(err.contains("max_pixels") && err.contains("frames"));
+        }
+    }
+
+    #[test]
+    fn video_container_is_not_an_encoded_frame() {
+        for url in [
+            "data:video/mp4;base64,AQID",
+            "https://example.org/v.MP4?x=1",
+        ] {
+            let part = serde_json::json!({"video_url":{"url":url}});
+            let error = crate::media_parse::try_parse_video_part(&part, 0).unwrap_err();
+            assert!(error.contains("frames"));
+        }
+    }
 }

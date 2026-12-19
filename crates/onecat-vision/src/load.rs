@@ -25,7 +25,7 @@ pub const DEFAULT_IMAGE_TOKEN_ID: i32 = 248056;
 
 /// Default Qwen3.5 / Qwen4 ViT smart-resize bounds (factor = 16 * 2 = 32).
 pub const DEFAULT_MIN_PIXELS: usize = 64 * 32 * 32; // 65,536 (256x256 = 64 merged tokens)
-pub const DEFAULT_MAX_PIXELS: usize = 1280 * 32 * 32; // 1,310,720 (1280 merged tokens)
+pub const DEFAULT_MAX_PIXELS: usize = crate::MAX_VIT_SUBBATCH_MERGED_TOKENS * 32 * 32;
 
 /// Learned 2D ViT positional embedding table (`[num_grid_per_side^2, hidden_size]`),
 /// pre-decoded to FP32 on host at boot for fast exact bilinear interpolation.
@@ -386,7 +386,7 @@ impl VisionTower {
             image_mean,
             image_std,
             min_pixels: 64 * factor * factor,
-            max_pixels: 1280 * factor * factor,
+            max_pixels: crate::MAX_VIT_SUBBATCH_MERGED_TOKENS * factor * factor,
         };
 
         let weights = VisionTowerWeights {
@@ -610,7 +610,7 @@ impl VisionModelMetadata {
         }
 
         let factor = meta.patch_size * meta.merge_size;
-        let sm70_cap = 1280 * factor * factor;
+        let sm70_cap = crate::MAX_VIT_SUBBATCH_MERGED_TOKENS * factor * factor;
         meta.min_pixels = 64 * factor * factor;
         meta.max_pixels = sm70_cap;
 

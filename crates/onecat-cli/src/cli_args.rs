@@ -411,6 +411,9 @@ pub(crate) enum Commands {
         /// Force greedy sampling (temperature=0.0) when clients omit sampling params, ignoring generation_config.json.
         #[arg(long)]
         default_greedy: bool,
+        /// Optional default JSON object merged under per-request `chat_template_kwargs` (request wins), e.g. `{"enable_thinking":true,"reasoning_effort":"medium"}`.
+        #[arg(long, value_name = "JSON")]
+        default_chat_template_kwargs: Option<String>,
         /// Draft width (default 7 with DFlash2, 4 otherwise). Set 0 to opt out.
         #[arg(long)]
         mtp_steps: Option<usize>,
@@ -500,6 +503,23 @@ pub(crate) enum Commands {
         #[arg(long, default_value_t = 600)]
         request_timeout_s: u64,
     },
+}
+
+/// Parse a `--default-chat-template-kwargs <JSON>` CLI flag into a JSON object map.
+pub(crate) fn parse_default_chat_template_kwargs(
+    raw: &str,
+) -> anyhow::Result<serde_json::Map<String, serde_json::Value>> {
+    let val: serde_json::Value = serde_json::from_str(raw).map_err(|err| {
+        anyhow::anyhow!(
+            "invalid --default-chat-template-kwargs JSON '{raw}': {err} (expected a JSON object, e.g. '{{\"reasoning_effort\":\"medium\"}}')"
+        )
+    })?;
+    match val {
+        serde_json::Value::Object(map) => Ok(map),
+        _ => anyhow::bail!(
+            "invalid --default-chat-template-kwargs '{raw}': expected a JSON object, e.g. '{{\"reasoning_effort\":\"medium\"}}'"
+        ),
+    }
 }
 
 /// Parse a `--lora NAME=PATH` CLI specification into `(adapter_name, adapter_dir)`.

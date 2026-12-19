@@ -124,6 +124,11 @@ pub(crate) struct MultiChoiceError {
 }
 
 impl MultiChoiceError {
+    pub(crate) const INVALID_TOOL_CALL: Self = Self {
+        err_type: "invalid_tool_call",
+        message: "model emitted a malformed tool call; no complete call was produced",
+    };
+
     pub(crate) const TIMEOUT: Self = Self {
         err_type: "timeout_error",
         message: "request exceeded configured timeout",
@@ -294,6 +299,7 @@ pub(crate) fn unfold_multi_sse(
                                 model: u.model.clone(),
                                 choices: Vec::new(),
                                 usage: Some(usage),
+                                metrics: None,
                             })
                         };
                         if let Ok(p) = serialized {
@@ -384,7 +390,7 @@ pub(crate) fn stream_multi_chat_sse(
             ),
         )
         .with_return_token_ids(meta.return_token_ids);
-        driver.defer_errors = true;
+        driver.defer_tool_error = true;
         tokio::spawn(async move {
             let mut last_tok_t: Option<Instant> = None;
             let mut completion_tokens = 0usize;
@@ -451,8 +457,7 @@ pub(crate) fn stream_multi_chat_sse(
                         }
                         if is_end {
                             if driver.invalid_tool_call {
-                                let (err_type, message) = crate::openai::TOOL_PARSE_ERROR;
-                                error = Some(MultiChoiceError { err_type, message });
+                                error = Some(MultiChoiceError::INVALID_TOOL_CALL);
                             }
                             break;
                         }
