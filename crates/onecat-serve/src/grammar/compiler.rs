@@ -206,6 +206,16 @@ impl AllowedTokenMask for StructuredConstraint {
 }
 
 impl TokenMaskProvider for StructuredConstraint {
+    fn supports_spec_verify(&self, _prefix: &str) -> bool {
+        self.vocab.is_some()
+    }
+
+    fn set_pending_tokens(&self, tokens: &[u32]) {
+        if let Some(matcher) = self.get_or_init_matcher() {
+            matcher.set_pending_tokens(tokens);
+        }
+    }
+
     fn allowed_token_mask(&self, prefix: &str, vocab_size: usize) -> Option<Vec<u8>> {
         AllowedTokenMask::allowed_token_mask(self, prefix, vocab_size)
     }

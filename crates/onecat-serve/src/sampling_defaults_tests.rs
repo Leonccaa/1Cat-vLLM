@@ -177,6 +177,10 @@ fn family_close_think_token_and_step0_open_and_spec_verify() {
 
     struct OnlyBraceMask;
     impl TokenMaskProvider for OnlyBraceMask {
+        fn supports_spec_verify(&self, _prefix: &str) -> bool {
+            true
+        }
+
         fn allowed_token_mask(&self, _prefix: &str, vocab_size: usize) -> Option<Vec<u8>> {
             let mut m = vec![0u8; vocab_size];
             m[5] = 1;

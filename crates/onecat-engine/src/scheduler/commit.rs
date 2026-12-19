@@ -125,7 +125,7 @@ impl ContinuousScheduler {
                 let prefix = self
                     .detok_states
                     .get(&seq_id)
-                    .map(|d| d.decoded_text.clone())
+                    .map(|d| d.mask_prefix(mask.as_ref()).to_owned())
                     .unwrap_or_default();
                 token_masks.push(Some((Arc::clone(mask), prefix)));
             } else if !token_masks.is_empty() {

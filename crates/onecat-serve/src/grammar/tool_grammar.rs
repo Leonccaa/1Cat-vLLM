@@ -244,6 +244,9 @@ pub fn compile_tool_grammar(
     if let Some(c) = &mut constraint {
         c.qwen4_tool_tokens = matches!(opts.family, ParserFamily::Qwen4 | ParserFamily::Mistral5);
     }
+    if opts.family == ParserFamily::Mistral5 && opts.allow_optional_think {
+        constraint = constraint.map(|c| c.with_optional_thinking(opts.family));
+    }
     Ok(constraint)
 }
 

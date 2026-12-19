@@ -94,15 +94,15 @@ impl ContinuousScheduler {
 
             let end = start + chunk;
             let produces_output = end == prompt_len;
-            let generated_prefix = if produces_output && self.running[idx].req.token_mask.is_some()
-            {
-                self.detok_states
-                    .get(&seq_id)
-                    .map(|d| d.decoded_text.clone())
-                    .unwrap_or_default()
-            } else {
-                String::new()
-            };
+            let generated_prefix =
+                if produces_output && let Some(mask) = &self.running[idx].req.token_mask {
+                    self.detok_states
+                        .get(&seq_id)
+                        .map(|d| d.mask_prefix(mask.as_ref()).to_owned())
+                        .unwrap_or_default()
+                } else {
+                    String::new()
+                };
             {
                 let seq = &mut self.running[idx];
                 let seq_step_base = token_ids.len();
@@ -322,7 +322,7 @@ impl ContinuousScheduler {
             let decoded_prefix = self
                 .detok_states
                 .get(&seq.req.id)
-                .map(|d| d.decoded_text.as_str())
+                .map(|d| d.mask_prefix(mask.as_ref()))
                 .unwrap_or("");
             let raw = mask.forced_tokens(decoded_prefix, self.vocab_size);
             if raw.len() < 2 {
@@ -653,10 +653,10 @@ impl ContinuousScheduler {
                 Ok(s) => s,
                 Err(_) => continue,
             };
-            let generated_prefix = if self.running[idx].req.token_mask.is_some() {
+            let generated_prefix = if let Some(mask) = &self.running[idx].req.token_mask {
                 self.detok_states
                     .get(&seq_id)
-                    .map(|d| d.decoded_text.clone())
+                    .map(|d| d.mask_prefix(mask.as_ref()).to_owned())
                     .unwrap_or_default()
             } else {
                 String::new()
