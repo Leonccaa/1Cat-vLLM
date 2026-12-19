@@ -20,6 +20,17 @@ use crate::{
 use super::MuseGlimmerRank;
 use super::types::muse_glimmer_spec_widths_for_bucket;
 
+impl MuseGlimmerRank {
+    /// Standard steps and DFlash-2 share step_io.d_block_table. Even a single
+    /// ordinary tail token can replace row zero while another request is still
+    /// drafting. Its next differential upload must start from an empty shadow.
+    fn invalidate_dflash2_block_table(&mut self) {
+        if let Some(df) = &mut self.dflash2 {
+            df.invalidate_bt_cache();
+        }
+    }
+}
+
 impl ModelRunner for MuseGlimmerRank {
     fn prepare_step(
         &mut self,
@@ -28,6 +39,7 @@ impl ModelRunner for MuseGlimmerRank {
         stream: OnecatStream,
     ) -> Result<()> {
         self.step_io.validate_step(input)?;
+        self.invalidate_dflash2_block_table();
         self.step_io.upload_step(input, |s| s, stream)
     }
 
@@ -37,6 +49,7 @@ impl ModelRunner for MuseGlimmerRank {
         bucket_size: usize,
         stream: OnecatStream,
     ) -> Result<GraphCaptureDims> {
+        self.invalidate_dflash2_block_table();
         self.step_io.prepare_decode_graph_capture(
             bucket_size,
             self.shared.kv_arena.dummy_block,
@@ -55,6 +68,7 @@ impl ModelRunner for MuseGlimmerRank {
         stream: OnecatStream,
     ) -> Result<()> {
         debug_assert!(input.is_pure_decode);
+        self.invalidate_dflash2_block_table();
         self.step_io.prepare_decode_graph_replay(
             input,
             bucket_size,
