@@ -102,9 +102,21 @@ impl StructuredConstraint {
         has_explicit_eos: bool,
         implicit_thinking: bool,
     ) -> Result<LlGuidanceConstraint, String> {
+        let mut kind = self.kind.clone();
+        // A text spelling can be sampled as several ordinary BPE pieces. Use
+        // the native control token at call boundaries when the vocabulary has it.
+        if self.qwen4_tool_tokens
+            && let ConstraintKind::Grammar { lark } = &mut kind
+            && lark.ends_with(super::tool_grammar::MISTRAL_OPEN)
+            && let [id] = factory.tok_env().tokenize_bytes(b"[TOOL_CALLS]").as_slice()
+            && factory.tok_env().tok_trie().token(*id) == b"[TOOL_CALLS]"
+        {
+            lark.truncate(lark.len() - super::tool_grammar::MISTRAL_OPEN.len());
+            lark.push_str(&format!("mistral_open: <[{id}]>\n"));
+        }
         LlGuidanceConstraint::from_factory_with_thinking(
             factory,
-            self.kind.clone(),
+            kind,
             vocab_size,
             has_explicit_eos,
             implicit_thinking,
@@ -206,6 +218,16 @@ impl AllowedTokenMask for StructuredConstraint {
 }
 
 impl TokenMaskProvider for StructuredConstraint {
+    fn supports_spec_verify(&self, _prefix: &str) -> bool {
+        self.vocab.is_some()
+    }
+
+    fn set_pending_tokens(&self, tokens: &[u32]) {
+        if let Some(matcher) = self.get_or_init_matcher() {
+            matcher.set_pending_tokens(tokens);
+        }
+    }
+
     fn allowed_token_mask(&self, prefix: &str, vocab_size: usize) -> Option<Vec<u8>> {
         AllowedTokenMask::allowed_token_mask(self, prefix, vocab_size)
     }

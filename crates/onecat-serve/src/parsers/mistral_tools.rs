@@ -159,8 +159,19 @@ impl MistralToolStreamParser {
                         self.state = State::InArgs { name, call_id };
                         break;
                     }
+                    if call_id.is_none()
+                        && let Some((id, args)) = mislabeled_call_id(&self.buf)
+                    {
+                        let id = id.to_owned();
+                        self.buf.drain(..self.buf.len() - args.len());
+                        self.state = State::InArgs {
+                            name,
+                            call_id: Some(id),
+                        };
+                        continue;
+                    }
                     if self.buf.starts_with(TOOL_CALLS_TAG) {
-                        self.emit_call(name, call_id, "{}".to_string(), &mut out);
+                        // A missing payload is not an explicit empty object.
                         self.buf.drain(..TOOL_CALLS_TAG.len());
                         self.state = State::Detecting;
                     } else if TOOL_CALLS_TAG.starts_with(&self.buf) {
@@ -179,12 +190,8 @@ impl MistralToolStreamParser {
                             break;
                         }
                     } else if let Some(pos) = self.buf.find(TOOL_CALLS_TAG) {
-                        let raw_args = self.buf[..pos].trim().to_string();
                         self.buf.drain(..pos + TOOL_CALLS_TAG.len());
                         self.state = State::Detecting;
-                        if serde_json::from_str::<Value>(&raw_args).is_ok() {
-                            self.emit_call(name, call_id, raw_args, &mut out);
-                        }
                     } else {
                         self.state = State::InArgs { name, call_id };
                         break;
@@ -227,14 +234,8 @@ impl MistralToolStreamParser {
                     out.push(ToolDelta::Text(rem));
                 }
             }
-            State::InArgs { name, call_id } => {
-                let trimmed = rem.trim();
-                if trimmed.is_empty() {
-                    self.emit_call(name, call_id, "{}".to_string(), &mut out);
-                } else if serde_json::from_str::<Value>(trimmed).is_ok() {
-                    self.emit_call(name, call_id, trimmed.to_string(), &mut out);
-                }
-            }
+            // Complete objects have already been emitted by push().
+            State::InArgs { .. } => {}
             State::InJsonArray => {
                 self.emit_legacy_json_array(rem.trim(), &mut out);
             }
@@ -304,6 +305,27 @@ impl MistralToolStreamParser {
             self.emit_call(name, call_id, args, out);
         }
     }
+}
+
+// Some Tekken outputs substitute [ARGS] for [CALL_ID]. Only accept the
+// recognizable ID form immediately followed by [ARGS] and an object. Never
+// search inside an argument string or turn a missing object into an empty call.
+fn mislabeled_call_id(buf: &str) -> Option<(&str, &str)> {
+    if !buf.starts_with("call_") && !buf.starts_with("icall_") {
+        return None;
+    }
+    let (id, rest) = buf.split_once(ARGS_TAG)?;
+    let suffix = id
+        .strip_prefix("call_")
+        .or_else(|| id.strip_prefix("icall_"))?;
+    let args = rest.trim_start();
+    (!suffix.is_empty()
+        && id.len() <= 64
+        && suffix
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+        && args.starts_with('{'))
+    .then_some((id, args))
 }
 
 fn parse_legacy_call_item(item: &Value) -> Option<(String, Option<String>, String)> {
@@ -390,6 +412,11 @@ pub(crate) fn has_mistral_closed_call(active: &str) -> bool {
         return false;
     };
     let args_rest = rest[args_pos + ARGS_TAG.len()..].trim_start();
+    let args_rest = if rest[..args_pos].contains(CALL_ID_TAG) {
+        args_rest
+    } else {
+        mislabeled_call_id(args_rest).map_or(args_rest, |(_, args)| args)
+    };
     if args_rest.starts_with('{') {
         return find_balanced_json_end(args_rest, b'{', b'}').is_some();
     }
@@ -404,6 +431,54 @@ mod tests {
     };
     use onecat_engine::FinishReason;
     use serde_json::json;
+
+    #[test]
+    fn mistral_recover_mislabeled_id_only_before_complete_object() {
+        let id = "icall_2f6f3f0f6f0f4f0f8f0f0f0f0f0f0f0f0f";
+        let args = r#"{"old_text":"\n  [ARGS]x\n","new_text":"  🧪\n"}"#;
+        let head = format!("[TOOL_CALLS]edit_file[ARGS]{id}[ARGS]");
+        let full = format!("{head}{args}");
+        assert!(has_mistral_closed_call(&full));
+        for (cut, _) in full
+            .char_indices()
+            .chain(std::iter::once((full.len(), ' ')))
+        {
+            let mut parser = OutputStreamParser::new(ParserFamily::Mistral5, false, true, true);
+            let mut events = parser.push(&full[..cut]);
+            events.extend(parser.push(&full[cut..]));
+            events.extend(parser.finish());
+            let got = crate::parsers::collect_parsed_events(ParserFamily::Mistral5, events);
+            assert_eq!(got.tool_calls.len(), 1);
+            let call = &got.tool_calls[0];
+            assert_eq!(
+                (&*call.id, &*call.name, &*call.arguments),
+                (id, "edit_file", args)
+            );
+        }
+        for bad in [
+            head.clone(),
+            format!("{head}{{"),
+            format!("{head}{{bad}}"),
+            format!("{head}null"),
+            full.replace(id, "arbitrary text"),
+            full.replace(id, "call_"),
+            full.replace(id, &"call_".repeat(16)),
+            full.replace(id, "call_x[ARGS]call_y"),
+            full.replace("edit_file[ARGS]", "edit_file[CALL_ID]known[ARGS]"),
+        ] {
+            for finish in [FinishReason::Stop, FinishReason::Length] {
+                let got = parse_complete_with_finish(
+                    ParserFamily::Mistral5,
+                    &bad,
+                    false,
+                    true,
+                    true,
+                    finish,
+                );
+                assert!(got.tool_calls.is_empty(), "{bad}");
+            }
+        }
+    }
 
     #[test]
     fn invalid_mistral_frames_never_report_an_empty_success() {
@@ -609,5 +684,114 @@ mod tests {
         assert!(has_mistral_closed_call(
             "[TOOL_CALLS][{\"name\":\"f\",\"arguments\":{}}]"
         ));
+    }
+}
+
+#[cfg(test)]
+mod chat_errors {
+    use crate::openai_stream::ChatSseDriver;
+    use crate::parsers::{
+        OutputStreamParser, ParserFamily, parse_complete_with_finish_stop_and_tools,
+    };
+    use onecat_engine::FinishReason;
+    use serde_json::Value;
+
+    #[test]
+    fn malformed_calls_do_not_end_as_an_empty_success() {
+        let family = ParserFamily::Mistral5;
+        let partial = "[TOOL_CALLS]edit[ARGS]{\"body\":";
+        for (raw, finish, stop, expected) in [
+            ("[TOOL_CALLS]edit", FinishReason::Stop, None, "error"),
+            ("[TOOL_CALLS]edit[ARGS]", FinishReason::Stop, None, "error"),
+            (
+                "[TOOL_CALLS]edit[ARGS]null",
+                FinishReason::Stop,
+                None,
+                "error",
+            ),
+            (
+                "[TOOL_CALLS]edit[ARGS]{bad}",
+                FinishReason::Stop,
+                None,
+                "error",
+            ),
+            (partial, FinishReason::Stop, None, "error"),
+            (partial, FinishReason::Length, None, "length"),
+            (partial, FinishReason::Stop, Some("end"), "stop"),
+            (
+                "[THINK][TOOL_CALLS]x[/THINK]done",
+                FinishReason::Stop,
+                None,
+                "stop",
+            ),
+            (
+                "[TOOL_CALLS]a[ARGS]{}[TOOL_CALLS]b",
+                FinishReason::Stop,
+                None,
+                "tool_calls",
+            ),
+            (
+                "[TOOL_CALLS]a[ARGS]icall_0123[ARGS]{}",
+                FinishReason::Stop,
+                None,
+                "tool_calls",
+            ),
+        ] {
+            let parsed = parse_complete_with_finish_stop_and_tools(
+                family, raw, false, true, true, finish, stop, None,
+            );
+            assert_eq!(parsed.invalid_tool_call, expected == "error", "{raw}");
+            assert_eq!(
+                parsed.tool_calls.len(),
+                usize::from(expected == "tool_calls")
+            );
+            for defer in [false, true] {
+                let mut driver = ChatSseDriver::new(
+                    "id".into(),
+                    "model".into(),
+                    1,
+                    false,
+                    1,
+                    OutputStreamParser::new(family, false, true, true),
+                );
+                driver.defer_tool_error = defer;
+                let mut frames = Vec::new();
+                for c in raw.chars() {
+                    frames.extend(driver.push_token(&c.to_string(), None, 1, 1));
+                }
+                frames.extend(driver.push_token_with_stop(
+                    "",
+                    Some(finish),
+                    stop,
+                    1,
+                    0,
+                    2,
+                    None,
+                    None,
+                ));
+                let chunks: Vec<Value> = frames
+                    .iter()
+                    .map(|s| serde_json::from_str(s).unwrap())
+                    .collect();
+                let reasons: Vec<_> = chunks
+                    .iter()
+                    .filter_map(|x| x["choices"][0]["finish_reason"].as_str())
+                    .collect();
+                assert_eq!(driver.invalid_tool_call, expected == "error", "{raw}");
+                if expected == "error" {
+                    assert!(reasons.is_empty());
+                    assert_eq!(
+                        chunks
+                            .iter()
+                            .filter(|x| x["error"]["type"] == "invalid_tool_call")
+                            .count(),
+                        usize::from(!defer)
+                    );
+                    assert!(!frames.iter().any(|s| s.contains("edit")));
+                } else {
+                    assert_eq!(reasons, [expected]);
+                }
+            }
+        }
     }
 }

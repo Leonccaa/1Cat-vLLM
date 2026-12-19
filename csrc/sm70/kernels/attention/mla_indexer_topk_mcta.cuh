@@ -70,19 +70,6 @@ __device__ __forceinline__ void idx_emit_local_item(int32_t* out_id,
   }
 }
 
-__device__ __forceinline__ uint32_t idx_warp_alloc(uint32_t my_cnt, int lane,
-                                                   uint32_t* counter) {
-  uint32_t inc = my_cnt;
-#pragma unroll
-  for (int off = 1; off < 32; off <<= 1) {
-    const uint32_t n = __shfl_up_sync(0xFFFFFFFFu, inc, off);
-    if (lane >= off) inc += n;
-  }
-  uint32_t base = 0u;
-  if (lane == 31 && inc > 0u) base = atomicAdd(counter, inc);
-  return __shfl_sync(0xFFFFFFFFu, base, 31) + (inc - my_cnt);
-}
-
 template <int kThreads>
 __device__ __forceinline__ uint32_t idx_cta_scan_u32(
     uint32_t my_cnt, int warp, int lane, uint32_t* s_wbuf, uint32_t* s_tot) {
@@ -228,7 +215,7 @@ __device__ __forceinline__ uint4 idx_load_score_u4_mode_a(
 
 // ============================================================================
 // 3-Launch Multi-CTA Deadlock-Free Deterministic Local Radix Top-K (Mode A,
-// M <= 32): 20 CTAs/row x 256t. Uses per-stream scratch (zero process-global
+// M <= 64): 20 CTAs/row x 256t. Uses per-stream scratch (zero process-global
 // BSS race under Same-GPU Mini-PD) and exact per-split prefix sums from
 // part_hist[0..1] in emit prologue -> ZERO global atomics & 100% deterministic
 // ascending-column tie-breaking!
@@ -348,7 +335,6 @@ __global__ __launch_bounds__(256, 4) void mla_index_topk_mcta_hist2_kernel(
 
   const bool take_all = (s_state[2] <= static_cast<uint32_t>(topk));
   if (split == 0 && tid == 0) {
-    row_meta[5] = 0u;
     if (take_all) {
       row_meta[1] = 0u;
       row_meta[2] = 0u;
@@ -406,7 +392,7 @@ __global__ __launch_bounds__(256, 4) void mla_index_topk_mcta_emit_kernel(
     const __half* __restrict__ scores_fp16,
     const int32_t* __restrict__ token_to_seq,
     const int32_t* __restrict__ owned_lb,
-    const uint32_t* __restrict__ part_hist, uint32_t* __restrict__ meta,
+    const uint32_t* __restrict__ part_hist, const uint32_t* __restrict__ meta,
     int32_t* __restrict__ out_topk_i32, uint64_t* __restrict__ out_pairs_u64,
     int32_t score_stride, int32_t max_owned_blocks, int32_t page_size_comp,
     int32_t topk) {
@@ -424,7 +410,7 @@ __global__ __launch_bounds__(256, 4) void mla_index_topk_mcta_emit_kernel(
 
   const uint32_t* hist1_row =
       part_hist + kMctaBufStride + static_cast<size_t>(row) * kMctaSplits * 256u;
-  uint32_t* row_meta = meta + static_cast<size_t>(row) * 8u;
+  const uint32_t* row_meta = meta + static_cast<size_t>(row) * 8u;
 
   const int32_t n_scan = static_cast<int32_t>(row_meta[0]);
   const bool take_all = (row_meta[7] != 0u);
@@ -432,13 +418,15 @@ __global__ __launch_bounds__(256, 4) void mla_index_topk_mcta_emit_kernel(
   uint32_t gt_total = 0u;
   uint32_t eq_need = 0u;
   uint32_t cta_eq_off = 0u;
+  uint32_t cta_gt_off = 0u;
+  uint32_t gt_before = 0u;
+  const uint32_t b = 255u - static_cast<uint32_t>(tid);
 
   if (take_all) {
     gt_total = row_meta[4];
   } else {
-    // Fused sel2 prologue + deterministic per-split eq prefix offset (zero extra DRAM reads).
+    // Reuse the low-byte histogram to count earlier splits in the pivot bin.
     const uint32_t hi_bin = row_meta[1];
-    const uint32_t b = 255u - static_cast<uint32_t>(tid);
     uint32_t val = 0u;
     uint32_t lo_before = 0u;
 #pragma unroll
@@ -453,9 +441,26 @@ __global__ __launch_bounds__(256, 4) void mla_index_topk_mcta_emit_kernel(
     pivot = (hi_bin << 8) | lo_bin;
     eq_need = s_state[1];
     gt_total = static_cast<uint32_t>(topk) - eq_need;
+    if (b > lo_bin) gt_before = lo_before;
     if (b == lo_bin) s_state[3] = lo_before;
     __syncthreads();
     cta_eq_off = s_state[3];
+  }
+
+  // Preserve column order within each partition. Atomic reservations permute
+  // the attention reduction even when the selected set is identical. With no
+  // holes and no selection, the input column already is the output slot.
+  const bool direct = take_all && gt_total == static_cast<uint32_t>(n_scan);
+  if (!direct && split != 0) {
+    const uint32_t* hist0_row = hist1_row - kMctaBufStride;
+    if (take_all || b > (pivot >> 8)) {
+      for (int s = 0; s < split; ++s) {
+        gt_before += __ldg(hist0_row + static_cast<size_t>(s) * 256u + b);
+      }
+    }
+    idx_cta_scan_u32<kThreads>(gt_before, warp, lane, s_warp_counts,
+                               &s_state[2]);
+    cta_gt_off = s_state[2];
   }
 
   const int32_t seq = __ldg(token_to_seq + row);
@@ -503,14 +508,24 @@ __global__ __launch_bounds__(256, 4) void mla_index_topk_mcta_emit_kernel(
       check_raw(v.w & 0xFFFFu, 6u); check_raw(v.w >> 16, 7u);
     }
 
-    uint32_t gt_pos =
-        idx_warp_alloc(static_cast<uint32_t>(__popc(gt_mask)), lane, &row_meta[5]);
+    uint32_t gt_pos = static_cast<uint32_t>(vi) << 3;
     uint32_t eq_pos = eq_need;
-    if (!take_all && eq_need > 0u && cta_eq_off < eq_need) {
-      const uint32_t loc_eq = idx_cta_scan_u32<kThreads>(
-          static_cast<uint32_t>(__popc(eq_mask)), warp, lane, s_weq, &s_state[3]);
-      eq_pos = cta_eq_off + loc_eq;
-      cta_eq_off += s_state[3];
+    if (!direct) {
+      const uint32_t ngt = static_cast<uint32_t>(__popc(gt_mask));
+      uint32_t loc_gt;
+      if (cta_eq_off < eq_need) {
+        uint32_t loc_eq;
+        idx_cta_scan_pair<kThreads>(ngt, static_cast<uint32_t>(__popc(eq_mask)),
+                                    warp, lane, s_warp_counts, s_weq,
+                                    &s_state[2], &s_state[3], loc_gt, loc_eq);
+        eq_pos = cta_eq_off + loc_eq;
+        cta_eq_off += s_state[3];
+      } else {
+        loc_gt = idx_cta_scan_u32<kThreads>(ngt, warp, lane, s_warp_counts,
+                                            &s_state[2]);
+      }
+      gt_pos = cta_gt_off + loc_gt;
+      cta_gt_off += s_state[2];
     }
 
     if (((gt_mask != 0u) && (gt_pos < gt_total)) ||

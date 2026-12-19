@@ -52,11 +52,14 @@ pub trait TokenMaskProvider: Send + Sync {
     /// via [`Self::spec_verify_bitmasks`]. Providers that only implement single-step masking
     /// (e.g. stateful thinking-budget counters) return `false` so the scheduler stays on 1-token
     /// decode instead of bypassing the mask during MTP rounds.
-    fn supports_spec_verify(&self, prefix: &str) -> bool {
-        self.spec_verify_bitmasks(prefix, &[], 1).is_some()
-            || (!prefix.contains("</think>")
-                && self.spec_verify_bitmasks("</think>", &[], 1).is_some())
+    /// This capability check must never feed a synthetic prefix to a live matcher.
+    fn supports_spec_verify(&self, _prefix: &str) -> bool {
+        false
     }
+
+    /// Committed token IDs temporarily withheld by the incremental UTF-8 decoder.
+    /// A new snapshot replaces the previous suffix. It never includes draft tokens.
+    fn set_pending_tokens(&self, _tokens: &[u32]) {}
 }
 
 #[derive(Debug, Clone)]

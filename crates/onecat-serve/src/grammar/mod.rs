@@ -2,17 +2,20 @@
 // 1Cat-vLLM 2.0.0 — llguidance-powered CFG / JSON Schema / Regex structured outputs.
 
 mod compiler;
+mod runtime;
 pub mod single_tool_mask;
 #[cfg(test)]
 mod tests;
 pub mod tool_grammar;
 mod tool_grammar_dsml;
 mod tool_grammar_qwen4;
+#[cfg(test)]
+mod transition_tests;
 
 use std::sync::{Arc, Mutex};
 
 use llguidance::api::TopLevelGrammar;
-use llguidance::toktrie::{SimpleVob, TokEnv, TokTrie};
+use llguidance::toktrie::{TokEnv, TokTrie};
 use llguidance::{Matcher, ParserFactory};
 use onecat_engine::request::TokenMaskProvider;
 use serde::{Deserialize, Serialize};
@@ -20,6 +23,7 @@ use serde_json::{Value, json};
 use tokenizers::Tokenizer;
 
 use crate::parsers::ParserFamily;
+use runtime::MatcherRuntime;
 
 pub use self::compiler::{JsonSchemaCompiler, StructuredConstraint, validate_json_response};
 pub use self::single_tool_mask::SingleToolStopMask;
@@ -138,76 +142,6 @@ impl ConstraintKind {
     }
 }
 
-struct MatcherRuntime {
-    matcher: Matcher,
-    tok_env: TokEnv,
-    consumed_prefix: String,
-    has_explicit_eos: bool,
-}
-
-impl MatcherRuntime {
-    fn sync_to_prefix(&mut self, active: &str) -> Result<(), String> {
-        if active == self.consumed_prefix {
-            return Ok(());
-        }
-        if let Some(delta) = active.strip_prefix(&self.consumed_prefix)
-            && self.try_advance_bytes(delta.as_bytes())?
-        {
-            self.consumed_prefix.push_str(delta);
-            return Ok(());
-        }
-        // Non-monotonic prefix jump or cross-token merge: reset and replay cleanly.
-        self.matcher
-            .reset()
-            .map_err(|e| format!("llguidance reset failed: {e}"))?;
-        self.consumed_prefix.clear();
-        if !active.is_empty() {
-            let toks = self.tok_env.tokenize_bytes(active.as_bytes());
-            if self.tok_env.tok_trie().decode_raw(&toks) != active.as_bytes() {
-                return Err("prefix bytes cannot be represented in active vocabulary".to_string());
-            }
-            self.matcher
-                .consume_tokens(&toks)
-                .map_err(|e| format!("llguidance consume_tokens failed: {e}"))?;
-            self.consumed_prefix.push_str(active);
-        }
-        Ok(())
-    }
-
-    fn try_advance_bytes(&mut self, delta: &[u8]) -> Result<bool, String> {
-        if delta.is_empty() {
-            return Ok(true);
-        }
-        let toks = self.tok_env.tokenize_bytes(delta);
-        if self.tok_env.tok_trie().decode_raw(&toks) != delta {
-            return Ok(false);
-        }
-        self.matcher
-            .consume_tokens(&toks)
-            .map_err(|e| format!("llguidance incremental consume failed: {e}"))?;
-        Ok(true)
-    }
-
-    fn compute_vob(&mut self) -> Result<SimpleVob, String> {
-        if self.matcher.is_error() {
-            return Err(self
-                .matcher
-                .get_error()
-                .unwrap_or_else(|| "llguidance matcher entered error state".to_string()));
-        }
-        if self.matcher.is_stopped() {
-            let mut vob = self.tok_env.tok_trie().eos_token_set();
-            if !self.has_explicit_eos {
-                vob.set_all(false);
-            }
-            return Ok(vob);
-        }
-        self.matcher
-            .compute_mask_or_eos()
-            .map_err(|e| format!("llguidance compute_mask failed: {e}"))
-    }
-}
-
 /// Live compiled `llguidance` structured-output constraint supporting:
 /// - Compact `u32` token bitmasks directly from `toktrie::SimpleVob` (microsecond/step)
 /// - Jump-Forward forced syntax spans (`forced_tokens` / `forced_bytes`)
@@ -218,6 +152,7 @@ pub struct LlGuidanceConstraint {
     implicit_thinking: bool,
     vocab_size: usize,
     runtime: Mutex<MatcherRuntime>,
+    mistral_optional_thinking: bool,
 }
 
 impl std::fmt::Debug for LlGuidanceConstraint {
@@ -270,10 +205,13 @@ impl LlGuidanceConstraint {
             kind,
             implicit_thinking,
             vocab_size,
+            mistral_optional_thinking: eff_think == Some(ParserFamily::Mistral5),
             runtime: Mutex::new(MatcherRuntime {
+                initial: matcher.clone(),
                 matcher,
                 tok_env: factory.tok_env().clone(),
-                consumed_prefix: String::new(),
+                consumed_prefix: Vec::new(),
+                pending: Vec::new(),
                 has_explicit_eos,
             }),
         })
@@ -325,6 +263,17 @@ impl LlGuidanceConstraint {
         )
     }
 
+    fn active_prefix<'a>(&self, prefix: &'a str) -> Option<std::borrow::Cow<'a, str>> {
+        let body =
+            active_prefix_for_constraint(prefix, self.implicit_thinking, self.kind.is_json())?;
+        if self.mistral_optional_thinking && prefix.trim_start().starts_with("[THINK]") {
+            // The optional block was already consumed. Represent it without
+            // replaying its free-form text or permitting a second block.
+            return Some(format!("[THINK][/THINK]{body}").into());
+        }
+        Some(body.into())
+    }
+
     pub fn kind(&self) -> &ConstraintKind {
         &self.kind
     }
@@ -340,13 +289,13 @@ impl LlGuidanceConstraint {
     }
 
     /// Computes the compact `u32` bitmask after syncing to `prefix`, returning `None` while
-    /// `<think>...</think>` reasoning is still open or if the prefix leaves the grammar.
+    /// `<think>...</think>` reasoning is open. On invalid input, restrict to EOS when available.
     pub fn bitmask_for_prefix(&self, prefix: &str, vocab_size: usize) -> Option<Vec<u32>> {
-        let active =
-            active_prefix_for_constraint(prefix, self.implicit_thinking, self.kind.is_json())?;
+        let active = self.active_prefix(prefix)?;
         let mut rt = self.runtime.lock().ok()?;
-        rt.sync_to_prefix(active).ok()?;
-        let vob = rt.compute_vob().ok()?;
+        let Ok(vob) = rt.sync_to_prefix(&active).and_then(|()| rt.compute_vob()) else {
+            return safe_fallback_bitmask(&rt.tok_env, rt.has_explicit_eos, vocab_size);
+        };
         let words = truncate_bitmask_words(vob.as_slice(), vocab_size);
         if words.iter().all(|&w| w == 0) {
             return None;
@@ -357,9 +306,7 @@ impl LlGuidanceConstraint {
     /// Computes deterministic Jump-Forward tokens guaranteed by the grammar at `prefix`
     /// without mutating the committed matcher state.
     pub fn forced_tokens_for_prefix(&self, prefix: &str, vocab_size: usize) -> Vec<i32> {
-        let Some(active) =
-            active_prefix_for_constraint(prefix, self.implicit_thinking, self.kind.is_json())
-        else {
+        let Some(active) = self.active_prefix(prefix) else {
             return Vec::new();
         };
         let Ok(mut rt) = self.runtime.lock() else {
@@ -368,7 +315,7 @@ impl LlGuidanceConstraint {
         if !rt.tok_env.tokenize_is_canonical() {
             return Vec::new();
         }
-        if rt.sync_to_prefix(active).is_err() {
+        if rt.sync_to_prefix(&active).is_err() {
             return Vec::new();
         }
         if rt.matcher.is_stopped() || rt.matcher.is_error() {
@@ -452,10 +399,11 @@ impl LlGuidanceConstraint {
         let num_pos = draft_tokens.len() + 1;
         let mut rt = self.runtime.lock().ok()?;
 
-        if let Some(active) =
-            active_prefix_for_constraint(prefix, self.implicit_thinking, self.kind.is_json())
-        {
-            rt.sync_to_prefix(active).ok()?;
+        if let Some(active) = self.active_prefix(prefix) {
+            if rt.sync_to_prefix(&active).is_err() {
+                let eos = safe_fallback_bitmask(&rt.tok_env, rt.has_explicit_eos, vocab_size)?;
+                return Some(vec![Some(eos); num_pos]);
+            }
             let mut probe = rt.matcher.deep_clone();
             let mut masks = advance_spec_probe(
                 &mut probe,
@@ -482,14 +430,8 @@ impl LlGuidanceConstraint {
                     .unwrap_or(raw);
                 sim_text.push_str(&String::from_utf8_lossy(piece));
             }
-            if let Some(active) =
-                active_prefix_for_constraint(&sim_text, self.implicit_thinking, self.kind.is_json())
-            {
-                let mut probe = rt.matcher.deep_clone();
-                if probe.reset().is_err() {
-                    out.resize(num_pos, None);
-                    return Some(out);
-                }
+            if let Some(active) = self.active_prefix(&sim_text) {
+                let mut probe = rt.initial.deep_clone();
                 if !active.is_empty() {
                     let toks = rt.tok_env.tokenize_bytes(active.as_bytes());
                     if rt.tok_env.tok_trie().decode_raw(&toks) != active.as_bytes()
@@ -538,12 +480,10 @@ impl LlGuidanceConstraint {
         rt.matcher
             .consume_token(token_id)
             .map_err(|e| format!("llguidance consume_token({token_id}) failed: {e}"))?;
-        let piece = std::str::from_utf8(rt.tok_env.tok_trie().token(token_id))
-            .ok()
-            .map(ToOwned::to_owned);
-        if let Some(p) = piece {
-            rt.consumed_prefix.push_str(&p);
-        }
+        let runtime = &mut *rt;
+        runtime
+            .consumed_prefix
+            .extend_from_slice(runtime.tok_env.tok_trie().token(token_id));
         Ok(())
     }
 
@@ -599,6 +539,17 @@ impl AllowedTokenMask for LlGuidanceConstraint {
 }
 
 impl TokenMaskProvider for LlGuidanceConstraint {
+    fn supports_spec_verify(&self, _prefix: &str) -> bool {
+        true
+    }
+
+    fn set_pending_tokens(&self, tokens: &[u32]) {
+        if let Ok(mut rt) = self.runtime.lock() {
+            rt.pending.clear();
+            rt.pending.extend_from_slice(tokens);
+        }
+    }
+
     fn allowed_token_mask(&self, prefix: &str, vocab_size: usize) -> Option<Vec<u8>> {
         AllowedTokenMask::allowed_token_mask(self, prefix, vocab_size)
     }

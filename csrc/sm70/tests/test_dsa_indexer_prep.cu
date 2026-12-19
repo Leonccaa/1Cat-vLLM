@@ -1599,16 +1599,17 @@ uint32_t host_fp16_to_ord_key(__half h) {
 bool test_mcta_topk_local_and_unsorted_merge(OnecatSession sess,
                                              OnecatStream st) {
   std::printf(
-      "[RUN ] Test 5: Multi-CTA mla_index_topk_local (32K, K=2048) + "
+      "[RUN ] Test 5: Multi-CTA mla_index_topk_local (up to 64K, K=2048) + "
       "mla_index_topk_merge (sort_asc=0/1)\n");
   std::mt19937 rng(20261206);
   std::uniform_real_distribution<float> dist(-4.0f, 4.0f);
 
-  constexpr int32_t kStride = 32768;
+  // More than 20 splits x 256 threads x 8 scores exercises tile carry.
+  constexpr int32_t kStride = 65536;
   constexpr int32_t kTopK = 2048;
   constexpr int32_t kPageComp = 16;
   constexpr int32_t kDcp = 4;
-  constexpr int32_t kMaxOwnedBlks = kStride / kPageComp;  // 2048
+  constexpr int32_t kMaxOwnedBlks = kStride / kPageComp;
   constexpr int32_t kMaxGlobalTokens = kMaxOwnedBlks * kDcp * kPageComp;
 
   // --- Part A: Multi-CTA mla_index_topk_local (num_rows = 1, 4, plus empty) ---
@@ -1708,6 +1709,7 @@ bool test_mcta_topk_local_and_unsorted_merge(OnecatSession sess,
           touched.push_back(gid);
         }
       }
+      const auto columns = valid;
       std::sort(valid.begin(), valid.end(),
                 [](const auto& a, const auto& b) { return a.first > b.first; });
       const int32_t k_valid =
@@ -1718,6 +1720,18 @@ bool test_mcta_topk_local_and_unsorted_merge(OnecatSession sess,
         if (valid[i].first > pivot) ++ref_gt;
       }
       const int32_t ref_eq = k_valid - ref_gt;
+      // Attention reduces in slot order. Check the unsorted layout directly,
+      // including compacted holes, strict winners, and the first ties.
+      std::vector<int32_t> ordered;
+      for (const auto& [key, id] : columns) {
+        if (columns.size() <= kTopK || key > pivot) ordered.push_back(id);
+      }
+      for (const auto& [key, id] : columns) {
+        if (ordered.size() == static_cast<size_t>(k_valid)) break;
+        if (key == pivot) ordered.push_back(id);
+      }
+      CHECK_TRUE(ordered.size() == static_cast<size_t>(k_valid),
+                 "MCTA reference slot count mismatch");
 
       std::unordered_set<int32_t> seen;
       seen.reserve(static_cast<size_t>(k_valid) * 2 + 16);
@@ -1729,6 +1743,7 @@ bool test_mcta_topk_local_and_unsorted_merge(OnecatSession sess,
           CHECK_TRUE(gid >= 0 && gid < vis && gid < kMaxGlobalTokens &&
                          gid_owned[gid] == 1u,
                      "mcta topk_local emitted invalid/unowned gid");
+          CHECK_TRUE(gid == ordered[i], "MCTA local slot order changed");
           CHECK_TRUE(seen.insert(gid).second,
                      "mcta topk_local emitted duplicate gid");
           const uint32_t pkey = static_cast<uint32_t>(pair >> 32);
@@ -1756,11 +1771,15 @@ bool test_mcta_topk_local_and_unsorted_merge(OnecatSession sess,
     return true;
   };
 
-  if (!verify_local_case("M1_32K_ties", 1, {kMaxGlobalTokens}, {0})) return false;
+  if (!verify_local_case("M1_32K_ties", 1, {32768 * kDcp}, {0})) return false;
+  if (!verify_local_case("M1_64K_ties", 1, {kMaxGlobalTokens}, {0}))
+    return false;
+  if (!verify_local_case("M1_short_graph", 1, {51}, {1})) return false;
+  if (!verify_local_case("M1_exact_k", 1, {kTopK * kDcp}, {1})) return false;
   if (!verify_local_case("M1_empty_vis0", 1, {0}, {0})) return false;
-  if (!verify_local_case("M4_32K_tail_takeall_ties", 4,
-                         {kMaxGlobalTokens, 27139 * kDcp + 11,
-                          1357 * kDcp + 3, kMaxGlobalTokens},
+  if (!verify_local_case("M4_64K_tail_takeall_ties", 4,
+                         {kMaxGlobalTokens, 27139 * kDcp + 11, 1357 * kDcp + 3,
+                          kMaxGlobalTokens},
                          {0, 0, 0, 1}))
     return false;
 
@@ -1982,15 +2001,12 @@ bool test_mcta_topk_local_and_unsorted_merge(OnecatSession sess,
                "dl sequential MCTA B");
 
     // Verify deterministic ascending-column tie-break on heavy-0.0 row 0 of A:
-    // cols [0..399] have 2.5f (gt set, permutation-invariant), cols [400..2047]
-    // are exact ascending first 1648 0.0f ties.
-    std::vector<int32_t> gt_sorted(ref_id_a.begin(), ref_id_a.begin() + 400);
-    std::sort(gt_sorted.begin(), gt_sorted.end());
+    // Strict winners and equal scores both retain their column order.
     for (int32_t i = 0; i < 400; ++i) {
       const int32_t exp_lb = olb_a[i / kPageComp];
       const int32_t exp_gid = exp_lb * kPageComp + (i % kPageComp);
-      CHECK_TRUE(gt_sorted[i] == exp_gid,
-                 "MCTA local gt set must contain all 400 strict >pivot cols");
+      CHECK_TRUE(ref_id_a[i] == exp_gid,
+                 "MCTA local strict winners must retain column order");
     }
     for (int32_t i = 400; i < kTopK; ++i) {
       const int32_t exp_lb = olb_a[i / kPageComp];
@@ -2013,24 +2029,6 @@ bool test_mcta_topk_local_and_unsorted_merge(OnecatSession sess,
                    d_id_b.download(got_id_b, st2) &&
                    d_pr_b.download(got_pr_b, st2),
                "dl concurrent MCTA outputs");
-    auto sort_rows_i32 = [](std::vector<int32_t>& v, int32_t rows) {
-      for (int32_t r = 0; r < rows; ++r) {
-        std::sort(v.begin() + r * kTopK, v.begin() + (r + 1) * kTopK);
-      }
-    };
-    auto sort_rows_u64 = [](std::vector<uint64_t>& v, int32_t rows) {
-      for (int32_t r = 0; r < rows; ++r) {
-        std::sort(v.begin() + r * kTopK, v.begin() + (r + 1) * kTopK);
-      }
-    };
-    sort_rows_i32(ref_id_a, kRowsA);
-    sort_rows_i32(got_id_a, kRowsA);
-    sort_rows_u64(ref_pr_a, kRowsA);
-    sort_rows_u64(got_pr_a, kRowsA);
-    sort_rows_i32(ref_id_b, kRowsB);
-    sort_rows_i32(got_id_b, kRowsB);
-    sort_rows_u64(ref_pr_b, kRowsB);
-    sort_rows_u64(got_pr_b, kRowsB);
     CHECK_TRUE(got_id_a == ref_id_a && got_pr_a == ref_pr_a &&
                    got_id_b == ref_id_b && got_pr_b == ref_pr_b,
                "concurrent 2-stream MCTA Top-K must be 100% bit-exact");
@@ -2041,24 +2039,27 @@ bool test_mcta_topk_local_and_unsorted_merge(OnecatSession sess,
     std::vector<uint64_t> h_mpairs(static_cast<size_t>(kDcp) * kMRows * kTopK);
     std::vector<int32_t> exp_merge_r0;
     exp_merge_r0.reserve(kTopK);
-    std::vector<int32_t> exp_gt_r0, exp_eq_r0;
+    // The aligned unsorted path emits one pair per rank in thread order.
+    constexpr int32_t kWinners = 300;
+    for (int32_t j = 0; j < kWinners; j += 2) {
+      for (int32_t dr = 0; dr < kDcp; ++dr) {
+        exp_merge_r0.push_back(dr * 100000 + j + 1);
+        exp_merge_r0.push_back(dr * 100000 + j + 2);
+      }
+    }
     for (int32_t dr = 0; dr < kDcp; ++dr) {
       for (int32_t r = 0; r < kMRows; ++r) {
         for (int32_t j = 0; j < kTopK; ++j) {
           const int32_t gid = dr * 100000 + r * 4000 + j + 1;
-          const uint32_t key = (j < 300) ? 0x9000u : 0x8000u;  // 2.0f vs +0.0f ties
+          const uint32_t key = (j < kWinners) ? 0x9000u : 0x8000u;
           h_mpairs[(static_cast<size_t>(dr) * kMRows + r) * kTopK + j] =
               (static_cast<uint64_t>(key) << 32) | static_cast<uint32_t>(gid);
-          if (r == 0) {
-            if (j < 300) exp_gt_r0.push_back(gid);
-            else if (static_cast<int32_t>(exp_eq_r0.size()) < kTopK - kDcp * 300)
-              exp_eq_r0.push_back(gid);
+          if (r == 0 && j >= kWinners && exp_merge_r0.size() < kTopK) {
+            exp_merge_r0.push_back(gid);
           }
         }
       }
     }
-    exp_merge_r0.insert(exp_merge_r0.end(), exp_gt_r0.begin(), exp_gt_r0.end());
-    exp_merge_r0.insert(exp_merge_r0.end(), exp_eq_r0.begin(), exp_eq_r0.end());
 
     DevBuf<uint64_t> d_mp(sess, h_mpairs.size());
     DevBuf<int32_t> d_mo0(sess, static_cast<size_t>(kMRows) * kTopK);
@@ -2074,30 +2075,15 @@ bool test_mcta_topk_local_and_unsorted_merge(OnecatSession sess,
     CHECK_OK(onecat_attn_mla_index_topk_merge(&md0, st));
     std::vector<int32_t> first_u;
     CHECK_TRUE(d_mo0.download(first_u, st), "dl det merge first");
-    const size_t n_gt_r0 = exp_gt_r0.size();
-    std::vector<int32_t> got_gt_r0(first_u.begin(), first_u.begin() + n_gt_r0);
-    std::vector<int32_t> exp_gt_sorted = exp_gt_r0;
-    std::sort(got_gt_r0.begin(), got_gt_r0.end());
-    std::sort(exp_gt_sorted.begin(), exp_gt_sorted.end());
-    CHECK_TRUE(got_gt_r0 == exp_gt_sorted,
-               "DCP merge reg1024 gt set must match exact strict >pivot items");
-    for (size_t i = n_gt_r0; i < static_cast<size_t>(kTopK); ++i) {
-      CHECK_TRUE(first_u[i] == exp_merge_r0[i],
-                 "DCP merge reg1024 heavy-0.0 ties must match exact (rank,slot) order");
-    }
-    auto sort_m_rows = [&](std::vector<int32_t> v) {
-      for (int32_t r = 0; r < kMRows; ++r) {
-        std::sort(v.begin() + r * kTopK, v.begin() + (r + 1) * kTopK);
-      }
-      return v;
-    };
-    const std::vector<int32_t> first_u_sorted = sort_m_rows(first_u);
+    CHECK_TRUE(
+        std::equal(exp_merge_r0.begin(), exp_merge_r0.end(), first_u.begin()),
+        "DCP merge must retain winner order and (rank,slot) tie priority");
     for (int rep = 0; rep < 6; ++rep) {
       CHECK_OK(onecat_attn_mla_index_topk_merge(&md0, st));
       std::vector<int32_t> again;
       CHECK_TRUE(d_mo0.download(again, st), "dl det merge repeat");
-      CHECK_TRUE(sort_m_rows(again) == first_u_sorted,
-                 "DCP merge reg1024 must be 100% set-identical across repeats");
+      CHECK_TRUE(again == first_u,
+                 "DCP merge must reproduce the same token in every slot");
     }
     OnecatMlaTopkMergeDesc md1 = md0;
     md1.out_topk_i32 = d_mo1.ptr;

@@ -419,6 +419,10 @@ fn p1_9_non_spec_mask_disables_mtp_while_thinking_spec_mask_keeps_mtp() {
 
     struct ThinkingAwareSpecMask;
     impl TokenMaskProvider for ThinkingAwareSpecMask {
+        fn supports_spec_verify(&self, _prefix: &str) -> bool {
+            true
+        }
+
         fn allowed_token_mask(&self, prefix: &str, vocab_size: usize) -> Option<Vec<u8>> {
             prefix.contains("</think>").then(|| vec![1u8; vocab_size])
         }

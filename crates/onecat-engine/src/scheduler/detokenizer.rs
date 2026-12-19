@@ -43,6 +43,11 @@ pub(crate) struct SeqDetokState {
 }
 
 impl SeqDetokState {
+    pub(super) fn mask_prefix(&self, provider: &dyn crate::request::TokenMaskProvider) -> &str {
+        provider.set_pending_tokens(&self.generated_u32[self.read_offset..]);
+        &self.decoded_text
+    }
+
     pub(super) fn new(
         prompt_len: usize,
         cached_tokens: usize,

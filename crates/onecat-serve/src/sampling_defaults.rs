@@ -534,10 +534,7 @@ fn single_token_bitmask(token_id: i32, vocab_size: usize) -> Vec<u32> {
     bits
 }
 
-/// Enforces Anthropic `thinking.budget_tokens` by forcing the model's closing reasoning tag
-/// (`</think>` / `<|end_message|>` / `<channel|>`) once thinking steps reach the budget,
-/// allowing an optional step-0 opening reasoning token when `!implicit_thinking`, and
-/// delegating seamlessly to any inner grammar/tool constraint after thinking closes.
+/// Force the reasoning close tag at the budget, then delegate to the inner grammar.
 pub struct ThinkingBudgetMask {
     budget_tokens: usize,
     close_token_id: i32,
@@ -623,6 +620,12 @@ impl ThinkingBudgetMask {
 }
 
 impl TokenMaskProvider for ThinkingBudgetMask {
+    fn set_pending_tokens(&self, tokens: &[u32]) {
+        if let Some(inner) = &self.inner {
+            inner.set_pending_tokens(tokens);
+        }
+    }
+
     fn allowed_token_mask(&self, prefix: &str, vocab_size: usize) -> Option<Vec<u8>> {
         if self.is_in_thinking(prefix) {
             let step = self.thinking_steps.fetch_add(1, Ordering::Relaxed);
@@ -735,10 +738,9 @@ impl TokenMaskProvider for ThinkingBudgetMask {
     }
 
     fn supports_spec_verify(&self, prefix: &str) -> bool {
-        if self.is_in_thinking(prefix) {
-            return false;
-        }
-        if self.should_allow_open_think(prefix) && self.open_token_id.is_some() {
+        if self.is_in_thinking(prefix)
+            || (self.should_allow_open_think(prefix) && self.open_token_id.is_some())
+        {
             return false;
         }
         self.inner
