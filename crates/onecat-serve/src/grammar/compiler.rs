@@ -102,9 +102,21 @@ impl StructuredConstraint {
         has_explicit_eos: bool,
         implicit_thinking: bool,
     ) -> Result<LlGuidanceConstraint, String> {
+        let mut kind = self.kind.clone();
+        // A text spelling can be sampled as several ordinary BPE pieces. Use
+        // the native control token at call boundaries when the vocabulary has it.
+        if self.qwen4_tool_tokens
+            && let ConstraintKind::Grammar { lark } = &mut kind
+            && lark.ends_with(super::tool_grammar::MISTRAL_OPEN)
+            && let [id] = factory.tok_env().tokenize_bytes(b"[TOOL_CALLS]").as_slice()
+            && factory.tok_env().tok_trie().token(*id) == b"[TOOL_CALLS]"
+        {
+            lark.truncate(lark.len() - super::tool_grammar::MISTRAL_OPEN.len());
+            lark.push_str(&format!("mistral_open: <[{id}]>\n"));
+        }
         LlGuidanceConstraint::from_factory_with_thinking(
             factory,
-            self.kind.clone(),
+            kind,
             vocab_size,
             has_explicit_eos,
             implicit_thinking,

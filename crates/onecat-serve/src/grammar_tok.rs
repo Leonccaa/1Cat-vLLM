@@ -599,6 +599,7 @@ mod tests {
         };
         let start = allowed("");
         assert_eq!(start[128], 1); // [TOOL_CALLS] allowed
+        assert_eq!(start[usize::from(b'[')], 0);
         assert_eq!(start[131], 0); // </s> blocked
         let after_name = allowed("[TOOL_CALLS]lookup");
         assert_eq!(after_name[129], 1); // [ARGS] allowed directly

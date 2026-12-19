@@ -18,6 +18,7 @@ fn mistral_choice_survives_capability_checks_and_draft_rejection() {
         "x",
         " ",
         "\r\n",
+        "[",
     ]
     .into_iter()
     .map(String::from)
@@ -51,6 +52,7 @@ fn mistral_choice_survives_capability_checks_and_draft_rejection() {
     let after = rows[1].as_ref().unwrap();
     assert!(bit_is_set(after, 3) && !bit_is_set(after, 1));
     assert!(!bit_is_set(after, 12) && !bit_is_set(after, 13));
+    assert!(!bit_is_set(after, 14));
     let names = rows[2].as_ref().unwrap();
     assert!(bit_is_set(names, 4) && !bit_is_set(names, 5));
     assert_eq!(
@@ -60,6 +62,19 @@ fn mistral_choice_survives_capability_checks_and_draft_rejection() {
     let prefix = "[THINK]x[/THINK][TOOL_CALLS]";
     assert_eq!(mask.allowed_token_bitmask(prefix, n).as_ref(), Some(names));
     assert_eq!(mask.allowed_token_bitmask("", n).unwrap(), before);
+
+    // A vocabulary without the combined delimiter must keep the byte spelling.
+    let bytes = crate::grammar_tok::single_byte_validator_factory().unwrap();
+    let size = bytes.tok_env().tok_trie().vocab_size();
+    let fallback = compile_tool_grammar(Some(&tools), &ToolChoice::Required, opts)
+        .unwrap()
+        .unwrap()
+        .instantiate(&bytes, size, true, false)
+        .unwrap();
+    let start = fallback
+        .allowed_token_bitmask("[THINK]x[/THINK]", size)
+        .unwrap();
+    assert!(bit_is_set(&start, usize::from(b'[')));
 }
 
 #[test]

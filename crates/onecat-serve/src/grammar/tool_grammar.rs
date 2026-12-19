@@ -513,6 +513,8 @@ fn build_inkling2_lark(
     g
 }
 
+pub(super) const MISTRAL_OPEN: &str = "mistral_open: \"[TOOL_CALLS]\"\n";
+
 fn build_mistral5_lark(
     tools: &[ToolDefinition],
     require_call: bool,
@@ -539,10 +541,10 @@ fn build_mistral5_lark(
         for (i, tool) in tools.iter().enumerate() {
             let schema_str =
                 serde_json::to_string(&tool.parameters).unwrap_or_else(|_| "{}".to_string());
-            let head = lark_literal(&format!("[TOOL_CALLS]{}", tool.name));
+            let head = lark_literal(&tool.name);
             let _ = writeln!(
                 g,
-                "call_{i}: {head} call_id_opt? \"[ARGS]\" args_{i}\nargs_{i}: %json {schema_str}"
+                "call_{i}: mistral_open {head} call_id_opt? \"[ARGS]\" args_{i}\nargs_{i}: %json {schema_str}"
             );
         }
     } else {
@@ -565,6 +567,9 @@ fn build_mistral5_lark(
 
     if opts.allow_optional_think {
         append_mistral_think_rules(&mut g);
+    }
+    if require_call {
+        g.push_str(MISTRAL_OPEN);
     }
     g
 }
