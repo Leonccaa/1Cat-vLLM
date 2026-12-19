@@ -255,10 +255,12 @@ impl Session {
         check(unsafe { ffi::onecat_session_sync(self.raw) })
     }
 
+    #[track_caller]
     pub fn alloc_buffer(&self, nbytes: usize) -> Result<DeviceBuffer> {
         DeviceBuffer::alloc(self, nbytes)
     }
 
+    #[track_caller]
     pub fn alloc_zeroed(&self, nbytes: usize, stream: ffi::OnecatStream) -> Result<DeviceBuffer> {
         let buf = DeviceBuffer::alloc(self, nbytes)?;
         if nbytes > 0 {
@@ -294,7 +296,35 @@ unsafe impl Send for DeviceBuffer {}
 // explicitly via CUDA streams and events.
 unsafe impl Sync for DeviceBuffer {}
 
+// Keep the ABI status and CUDA diagnostic. The common cudaMalloc line alone
+// cannot distinguish a workspace resize from a sampler or checkpoint allocation.
+fn append_allocation_site(
+    detail: &mut String,
+    device: i32,
+    bytes: usize,
+    site: &std::panic::Location<'_>,
+) {
+    use std::fmt::Write;
+    let file = site.file().rsplit(['/', '\\']).next().unwrap_or("unknown");
+    let _ = write!(
+        detail,
+        " (device={device}, requested_bytes={bytes}, caller={file}:{})",
+        site.line()
+    );
+}
+
+#[test]
+fn oom_context_identifies_request_without_build_directory() {
+    let mut detail = String::from("cudaMalloc failed");
+    append_allocation_site(&mut detail, 2, 4097, std::panic::Location::caller());
+    assert!(
+        detail.starts_with("cudaMalloc failed (device=2, requested_bytes=4097, caller=lib.rs:")
+    );
+    assert!(!detail.contains('/'));
+}
+
 impl DeviceBuffer {
+    #[track_caller]
     pub fn alloc(sess: &Session, nbytes: usize) -> Result<Self> {
         if nbytes == 0 {
             return Ok(Self {
@@ -304,7 +334,23 @@ impl DeviceBuffer {
             });
         }
         let mut ptr: *mut c_void = ptr::null_mut();
-        check(unsafe { ffi::onecat_vram_alloc(sess.raw(), nbytes, &mut ptr) })?;
+        if let Err(mut error) =
+            check(unsafe { ffi::onecat_vram_alloc(sess.raw(), nbytes, &mut ptr) })
+        {
+            if let OnecatError::Abi {
+                status: OnecatStatus::ONECAT_ERR_OOM,
+                detail,
+            } = &mut error
+            {
+                append_allocation_site(
+                    detail,
+                    sess.device_id(),
+                    nbytes,
+                    std::panic::Location::caller(),
+                );
+            }
+            return Err(error);
+        }
         Ok(Self {
             sess_raw: sess.raw(),
             ptr,

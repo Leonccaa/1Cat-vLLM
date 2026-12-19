@@ -7,6 +7,33 @@ use serde_json::{Value, json};
 use super::*;
 use crate::parsers::ParserFamily;
 
+#[test]
+fn explicit_thinking_off_beats_alternative_server_defaults() {
+    use super::openai_prompt::merge_chat_template_kwargs;
+    use crate::chat_template::{ChatTemplateRenderer, TemplateFamily};
+
+    let defaults = json!({"thinking_mode":"thinking","thinking":true,
+        "reasoning_effort":"high","enable_thinking":true,"custom":42});
+    let renderer = ChatTemplateRenderer::from_template_str(None, "", "", TemplateFamily::Qwen4);
+    for nested in [false, true] {
+        let request =
+            nested.then(|| serde_json::from_value(json!({"enable_thinking":false})).unwrap());
+        let merged = merge_chat_template_kwargs(defaults.as_object(), request, !nested, false);
+        let map = merged.as_ref().unwrap();
+        assert_eq!(map["custom"], 42);
+        assert_eq!(map.len(), if nested { 2 } else { 1 });
+        let prepared = prepare_one_turn(
+            &renderer,
+            ParserFamily::Qwen4,
+            (!nested).then_some(false),
+            None,
+            merged,
+        );
+        assert!(!prepared.rendered.text.trim_end().ends_with("<think>"));
+        assert!(!prepared.parse_reasoning);
+    }
+}
+
 fn rendered_prompt(text: &str) -> crate::chat_template::RenderedPrompt {
     crate::chat_template::RenderedPrompt {
         text: text.to_string(),

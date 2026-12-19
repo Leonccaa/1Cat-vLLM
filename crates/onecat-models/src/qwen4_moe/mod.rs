@@ -215,12 +215,13 @@ impl Qwen4MoeRank {
         let stream = sess.compute_stream();
         let max_pos = plan.max_context.max(1024);
         let cos_sin_cache = sess.alloc_buffer(max_pos * (rotary_dim as usize) * 4)?;
-        ops_attn::rope_init_fp64_cache(
+        ops_attn::rope_init_fp64_cache_ex(
             DeviceMutPtr::from_buf(&cos_sin_cache),
             max_pos as i32,
             rotary_dim,
             model_cfg.rope_theta,
             model_cfg.yarn_factor,
+            model_cfg.yarn_original_max_position_embeddings as i32,
             stream,
         )?;
 
@@ -551,6 +552,7 @@ impl Qwen4MoeRank {
             use_hc,
             tp_size,
             plan.nvlink_full_mesh,
+            plan.vram.total_vram_bytes,
             rank,
             hidden_size,
             hc_count,

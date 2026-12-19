@@ -33,6 +33,7 @@ pub(crate) struct MistralToolStreamParser {
     state: State,
     buf: String,
     next_index: usize,
+    saw_frame: bool,
 }
 
 impl MistralToolStreamParser {
@@ -41,7 +42,12 @@ impl MistralToolStreamParser {
             state: State::Outside,
             buf: String::new(),
             next_index: 0,
+            saw_frame: false,
         }
+    }
+
+    pub(crate) fn lost_all_calls(&self) -> bool {
+        self.saw_frame && self.next_index == 0
     }
 
     pub(crate) fn has_in_flight_tool_call(&self) -> bool {
@@ -59,6 +65,7 @@ impl MistralToolStreamParser {
             match state {
                 State::Outside => {
                     if let Some(pos) = self.buf.find(TOOL_CALLS_TAG) {
+                        self.saw_frame = true;
                         if pos > 0 {
                             out.push(ToolDelta::Text(self.buf[..pos].to_string()));
                         }
@@ -397,6 +404,49 @@ mod tests {
     };
     use onecat_engine::FinishReason;
     use serde_json::json;
+
+    #[test]
+    fn invalid_mistral_frames_never_report_an_empty_success() {
+        use crate::openai_stream::ChatSseDriver;
+        for raw in [
+            "[TOOL_CALLS]lookup",
+            "[TOOL_CALLS]lookup[CALL_ID]id",
+            "[TOOL_CALLS]lookup[ARGS]{bad}",
+            "[TOOL_CALLS]lookup[ARGS]bad[TOOL_CALLS]lookup[ARGS]{",
+            "[TOOL_CALLS]lookup[ARGS]{\"q\":",
+        ] {
+            let parsed = parse_complete(ParserFamily::Mistral5, raw, false, true, true);
+            assert!(parsed.invalid_tool_call && parsed.tool_calls.is_empty());
+            let parser = OutputStreamParser::new(ParserFamily::Mistral5, false, true, true);
+            let mut driver = ChatSseDriver::new("id".into(), "m".into(), 0, false, 1, parser);
+            let mut frames = Vec::new();
+            for ch in raw.chars() {
+                frames.extend(driver.push_token(&ch.to_string(), None, 1, 1));
+            }
+            frames.extend(driver.push_token("", Some(FinishReason::Stop), 1, 2));
+            let output = frames.join("");
+            assert!(output.contains("invalid_tool_call"));
+            assert!(!output.contains("\"finish_reason\":\"stop\""));
+            let cut = parse_complete_with_finish(
+                ParserFamily::Mistral5,
+                raw,
+                false,
+                true,
+                true,
+                FinishReason::Length,
+            );
+            assert!(!cut.invalid_tool_call);
+        }
+        for ok in [
+            "plain text",
+            "[TOOL_CALLS]lookup[ARGS]{}",
+            "[TOOL_CALLS]bad[TOOL_CALLS]lookup[ARGS]{}",
+        ] {
+            assert!(
+                !parse_complete(ParserFamily::Mistral5, ok, false, true, true).invalid_tool_call
+            );
+        }
+    }
 
     #[test]
     fn mistral_v15_single_and_parallel_tool_calls_1char_streaming() {

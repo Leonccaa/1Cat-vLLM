@@ -28,12 +28,7 @@ pub fn load_router_tokenizer(path: &Path) -> Result<Arc<Tokenizer>> {
     } else {
         path.to_path_buf()
     };
-    let tok = Tokenizer::from_file(&resolved).map_err(|e| {
-        anyhow::anyhow!(
-            "failed to load router tokenizer {}: {e}",
-            resolved.display()
-        )
-    })?;
+    let tok = onecat_engine::OnecatTokenizer::load_hf_for_inference(&resolved)?;
     Ok(Arc::new(tok))
 }
 

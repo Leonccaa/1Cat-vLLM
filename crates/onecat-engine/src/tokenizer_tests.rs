@@ -224,6 +224,30 @@ fn onecat_tokenizer_loads_tekken_fallback_and_preserves_hf_priority() {
 }
 
 #[test]
+fn inference_preserves_full_prompt_despite_training_limits() {
+    let dir = temp_test_dir("limits");
+    let path = dir.join("tokenizer.json");
+    let config = json!({
+        "version":"1.0", "added_tokens":[], "normalizer":null,
+        "pre_tokenizer":{"type":"WhitespaceSplit"}, "post_processor":null, "decoder":null,
+        "model":{"type":"WordLevel","vocab":{"word":0,"tail":1},"unk_token":"word"},
+        "truncation":{"direction":"Right","max_length":2048,"strategy":"LongestFirst","stride":0},
+        "padding":{"strategy":{"Fixed":2048},"direction":"Right","pad_to_multiple_of":null,
+                   "pad_id":0,"pad_type_id":0,"pad_token":"word"}
+    });
+    fs::write(&path, config.to_string()).unwrap();
+    let text = format!("{}tail", "word ".repeat(2048));
+    let training = tokenizers::Tokenizer::from_file(&path).unwrap();
+    assert_eq!(training.encode(text.as_str(), false).unwrap().len(), 2048);
+    let tok = OnecatTokenizer::from_file(&path).unwrap();
+    let ids = tok.encode_prompt(&text).unwrap();
+    assert_eq!(ids.len(), 2049);
+    assert_eq!(ids.last(), Some(&1));
+    assert_eq!(tok.encode("tail", false).unwrap(), vec![1]);
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
 fn tekken_streaming_detokenizer_preserves_mistral_control_tags_and_split_utf8() {
     let json = build_synthetic_tekken_v15_json(&[
         b"plan",
