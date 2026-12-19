@@ -13,6 +13,11 @@ use futures::future::join_all;
 use onecat_engine::FinishReason;
 use uuid::Uuid;
 
+pub(crate) const TOOL_PARSE_ERROR: (&str, &str) = (
+    "tool_call_parse_error",
+    "The model emitted a malformed tool call. No complete tool call was returned.",
+);
+
 #[path = "openai_prompt.rs"]
 pub(crate) mod openai_prompt;
 
@@ -325,6 +330,13 @@ pub async fn chat_completions_handler(
             item.matched_stop.as_deref(),
             tool_schemas.clone(),
         );
+        if parsed.invalid_tool_call {
+            span.record_tokens(prompt_len, comp_tokens);
+            guard.metrics().record_tokens(prompt_len, comp_tokens);
+            guard.finish_err();
+            let (kind, message) = TOOL_PARSE_ERROR;
+            return openai_error(StatusCode::INTERNAL_SERVER_ERROR, kind, message);
+        }
         if let Some(ref c) = constraint {
             finalize_structured_content(
                 c,

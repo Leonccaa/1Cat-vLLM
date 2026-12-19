@@ -33,6 +33,8 @@ pub struct ChatSseDriver {
     parser: OutputStreamParser,
     sent_role: bool,
     saw_tool_call: bool,
+    pub(crate) invalid_tool_call: bool,
+    pub(crate) defer_errors: bool,
     finished: bool,
     prompt_tokens: usize,
     cached_tokens: usize,
@@ -60,6 +62,8 @@ impl ChatSseDriver {
             parser,
             sent_role: false,
             saw_tool_call: false,
+            invalid_tool_call: false,
+            defer_errors: false,
             finished: false,
             prompt_tokens,
             cached_tokens: 0,
@@ -186,6 +190,19 @@ impl ChatSseDriver {
             }
             for ev in self.parser.finish_with_stop(fr, matched_stop) {
                 self.emit_parsed_event(ev, &mut frames);
+            }
+            if self
+                .parser
+                .invalid_tool_call(fr, matched_stop, self.saw_tool_call)
+            {
+                self.invalid_tool_call = true;
+                if self.defer_errors {
+                    frames.extend(self.finish_truncated_frames());
+                } else {
+                    let (kind, message) = crate::openai::TOOL_PARSE_ERROR;
+                    frames.extend(self.finish_error(kind, message));
+                }
+                return frames;
             }
             self.emit_final_chunk(fr, &mut frames);
             self.finished = true;
@@ -527,7 +544,9 @@ pub(crate) fn stream_chat_sse(
                         st.guard
                             .metrics()
                             .record_tokens(st.prompt_tokens, st.completion_tokens);
-                        if tok.finish_reason.is_some_and(FinishReason::is_error) {
+                        if st.driver.invalid_tool_call
+                            || tok.finish_reason.is_some_and(FinishReason::is_error)
+                        {
                             st.guard.mark_err();
                         } else {
                             st.guard.mark_ok();

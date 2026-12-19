@@ -175,6 +175,8 @@ pub struct ParsedOutput {
     pub reasoning: Option<String>,
     pub content: String,
     pub tool_calls: Vec<CompletedToolCall>,
+    /// A tool frame ended naturally without a single usable call.
+    pub invalid_tool_call: bool,
 }
 
 /// Composed streaming pipeline: `ReasoningStreamParser` -> `ToolCallStreamParser`.
@@ -344,6 +346,19 @@ impl OutputStreamParser {
         self.truncated_tool_call
     }
 
+    pub(crate) fn invalid_tool_call(
+        &self,
+        finish: FinishReason,
+        stop: Option<&str>,
+        has_calls: bool,
+    ) -> bool {
+        self.family == ParserFamily::Mistral5
+            && finish == FinishReason::Stop
+            && stop.is_none()
+            && !has_calls
+            && self.had_truncated_tool_call()
+    }
+
     pub fn family(&self) -> ParserFamily {
         self.family
     }
@@ -487,7 +502,10 @@ pub fn parse_complete_with_finish_stop_and_tools(
     );
     let mut events = parser.push(text);
     events.extend(parser.finish_with_stop(finish_reason, matched_stop));
-    collect_parsed_events(family, events)
+    let mut output = collect_parsed_events(family, events);
+    output.invalid_tool_call =
+        parser.invalid_tool_call(finish_reason, matched_stop, !output.tool_calls.is_empty());
+    output
 }
 
 /// Folds a completed sequence of [`ParsedEvent`]s into a non-streaming [`ParsedOutput`].
@@ -533,6 +551,7 @@ pub fn collect_parsed_events(family: ParserFamily, events: Vec<ParsedEvent>) -> 
         },
         content,
         tool_calls,
+        invalid_tool_call: false,
     }
 }
 

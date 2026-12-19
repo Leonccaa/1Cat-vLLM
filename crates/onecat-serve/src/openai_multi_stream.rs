@@ -384,6 +384,7 @@ pub(crate) fn stream_multi_chat_sse(
             ),
         )
         .with_return_token_ids(meta.return_token_ids);
+        driver.defer_errors = true;
         tokio::spawn(async move {
             let mut last_tok_t: Option<Instant> = None;
             let mut completion_tokens = 0usize;
@@ -449,6 +450,10 @@ pub(crate) fn stream_multi_chat_sse(
                             }
                         }
                         if is_end {
+                            if driver.invalid_tool_call {
+                                let (err_type, message) = crate::openai::TOOL_PARSE_ERROR;
+                                error = Some(MultiChoiceError { err_type, message });
+                            }
                             break;
                         }
                     }
