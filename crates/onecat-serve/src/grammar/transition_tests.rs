@@ -69,7 +69,7 @@ fn mistral_choice_survives_capability_checks_and_draft_rejection() {
     let fallback = compile_tool_grammar(Some(&tools), &ToolChoice::Required, opts)
         .unwrap()
         .unwrap()
-        .instantiate(&bytes, size, true, false)
+        .instantiate(bytes, size, true, false)
         .unwrap();
     let start = fallback
         .allowed_token_bitmask("[THINK]x[/THINK]", size)
