@@ -27,9 +27,8 @@ OnecatStatus onecat_comm_create(OnecatSession sess, int32_t rank,
                                 const char* ipc_shm_prefix,
                                 OnecatComm* out_comm);
 
-// Multi-GPU single-process NVLink P2P communicator (zero IPC latency, ideal for
-// 1-node 4xV100 Rust multi-thread TP4 with 100+ GB/s P2P broadcast &
-// AllReduce!).
+// Single-process collectives use verified full-mesh peer access over
+// NVLink or PCIe, falling back to host mapping when available.
 OnecatStatus onecat_comm_create_local_p2p(const OnecatSession* sessions,
                                           int32_t world_size,
                                           OnecatComm* out_comms);
@@ -37,6 +36,7 @@ OnecatStatus onecat_comm_create_local_p2p(const OnecatSession* sessions,
 void onecat_comm_destroy(OnecatComm comm);
 int32_t onecat_comm_rank(OnecatComm comm);
 int32_t onecat_comm_world_size(OnecatComm comm);
+// NVLink fast-path eligibility. Direct PCIe transport returns false.
 bool onecat_comm_has_nvlink_p2p(OnecatComm comm);
 
 // High-speed NVLink P2P / NCCL AllReduce (sum) in FP16 or FP32.
