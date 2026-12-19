@@ -19,7 +19,6 @@ using onecat::sm70::mla_topk_detail::idx_hist_add_u32;
 using onecat::sm70::mla_topk_detail::idx_load_partial_u4;
 using onecat::sm70::mla_topk_detail::idx_select_256_desc;
 using onecat::sm70::mla_topk_detail::idx_topk_pow2_shift;
-using onecat::sm70::mla_topk_detail::idx_warp_alloc;
 using onecat::sm70::mla_topk_detail::kMctaMaxRows;
 using onecat::sm70::mla_topk_detail::kMctaSplits;
 using onecat::sm70::mla_topk_detail::mla_index_topk_mcta_emit_kernel;
@@ -741,12 +740,12 @@ __launch_bounds__(1024, 1) void mla_index_topk_merge_reg_unsorted_kernel(
   const bool use_smem_stage = (topk <= 2048);
   int32_t* dst = use_smem_stage ? s_buf.out_ids : out_row;
 
-  // All `gt` elements are emitted unconditionally (permutation-invariant set),
-  // so 0-barrier warp allocation preserves full speed. Tied `eq` elements use
-  // deterministic ascending (rank, slot) CTA prefix-scan ONLY when `eq_need > 0`
-  // so every DCP rank selects the bit-identical 2048-token set.
+  // Keep the unsorted merge cheap, but make its slot order independent of
+  // warp arrival. The subsequent split-K attention consumes these slots in
+  // order. Ties below still use the original (rank, slot) priority.
   uint32_t gt_pos =
-      idx_warp_alloc(static_cast<uint32_t>(__popc(gt_mask)), lane, &s_state[4]);
+      idx_cta_scan_u32<kThreads>(static_cast<uint32_t>(__popc(gt_mask)), warp,
+                                 lane, s_warp_counts, &s_state[4]);
   if (gt_mask != 0u) {
     auto emit_gt = [&](uint64_t p, uint32_t bit) {
       if ((gt_mask & (1u << bit)) != 0u && gt_pos < gt_total) {
