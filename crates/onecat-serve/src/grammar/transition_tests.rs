@@ -16,6 +16,8 @@ fn mistral_choice_survives_capability_checks_and_draft_rejection() {
         "</",
         "think>",
         "x",
+        " ",
+        "\r\n",
     ]
     .into_iter()
     .map(String::from)
@@ -48,6 +50,7 @@ fn mistral_choice_survives_capability_checks_and_draft_rejection() {
     assert!(rows[0].is_none());
     let after = rows[1].as_ref().unwrap();
     assert!(bit_is_set(after, 3) && !bit_is_set(after, 1));
+    assert!(!bit_is_set(after, 12) && !bit_is_set(after, 13));
     let names = rows[2].as_ref().unwrap();
     assert!(bit_is_set(names, 4) && !bit_is_set(names, 5));
     assert_eq!(

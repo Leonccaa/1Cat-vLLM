@@ -305,6 +305,7 @@ pub fn build_json_with_optional_thinking_lark(schema: &Value, family: ParserFami
             let _ = writeln!(g, "start: think_block? WS? body");
             let _ = writeln!(g, "body: %json {schema_str}");
             append_mistral_think_rules(&mut g);
+            g.push_str("WS: /[ \\t\\r\\n]+/\n");
         }
         ParserFamily::Qwen
         | ParserFamily::Qwen4
@@ -570,9 +571,10 @@ fn build_mistral5_lark(
 
 fn append_mistral_think_rules(g: &mut String) {
     let end_esc = escape_lark_regex_literal("[/THINK]");
-    g.push_str("think_block: \"[THINK]\" mistral_think_close WS?\n");
+    // A required call must start immediately. Whitespace here could consume the
+    // entire token budget after reasoning. The JSON rule owns its own separator.
+    g.push_str("think_block: \"[THINK]\" mistral_think_close\n");
     let _ = writeln!(g, "mistral_think_close[lazy]: /(.|\\n)*{end_esc}/");
-    g.push_str("WS: /[ \\t\\r\\n]+/\n");
 }
 
 pub(super) fn append_think_tag_rules(g: &mut String) {
