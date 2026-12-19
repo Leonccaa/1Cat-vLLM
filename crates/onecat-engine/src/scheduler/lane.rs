@@ -368,6 +368,14 @@ impl ContinuousScheduler {
         let Some(plan) = self.lane.plan.as_ref().filter(|p| p.enabled).cloned() else {
             return 0;
         };
+        // A later short arrival still triggers demote_running_long_prefills_to_lane.
+        if plan.prefer_main_when_idle
+            && self.running.is_empty()
+            && self.lane.jobs.is_empty()
+            && self.waiting.len() == 1
+        {
+            return 0;
+        }
         if self.lane.jobs.iter().all(|j| j.computed_tokens == 0)
             && self.is_long_burst_coalesce_ready(plan.min_prompt_tokens)
         {

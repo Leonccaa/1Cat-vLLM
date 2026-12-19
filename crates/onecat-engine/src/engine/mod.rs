@@ -317,6 +317,17 @@ impl OnecatEngine {
         let _supports_embeddings = reports.iter().all(|r| r.supports_embeddings);
         let has_vision_tower = reports.iter().all(|r| r.has_vision_tower);
 
+        // The lane is optional. Do not start allocating a second communicator and
+        // private scratch if graph capture consumed the planned reserve on any rank.
+        if plan.prefill_lane.enabled
+            && let Some(rank) = reports.iter().min_by_key(|r| r.free_after_capture)
+        {
+            plan.prefill_lane
+                .apply_capture_budget(rank.rank, rank.free_after_capture);
+            if let Some(reason) = &plan.prefill_lane.disabled_reason {
+                warn!(%reason, "Skipping Prefill Lane");
+            }
+        }
         let startup = build_single_node_startup(
             &reports,
             &plan,

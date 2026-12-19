@@ -144,7 +144,7 @@ pub(super) fn try_boot_prefill_lane(
             return None;
         }
         Err(e) => {
-            warn!(error = %e, "Prefill Lane runner creation failed; falling back to Main Path");
+            warn!(error = %format_args!("{e:#}"), "Prefill Lane runner creation failed; falling back to Main Path");
             plan.prefill_lane
                 .disable(format!("lane runner init failed: {e}"));
             drop(lane_comms);

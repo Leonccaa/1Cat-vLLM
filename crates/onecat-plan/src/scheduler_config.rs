@@ -166,6 +166,9 @@ pub struct SchedulerPolicyConfig {
     pub prefix_state_vram_ratio: f32,
     #[serde(default)]
     pub pd_role: PdRole,
+    /// Cap private lane scratch while keeping the main prefill chunk unchanged.
+    #[serde(default)]
+    pub compact_prefill_lane: bool,
 }
 
 fn default_schedule_conservativeness() -> f32 {
@@ -185,6 +188,7 @@ impl Default for SchedulerPolicyConfig {
             schedule_conservativeness: DEFAULT_SCHEDULE_CONSERVATIVENESS,
             prefix_state_vram_ratio: DEFAULT_PREFIX_STATE_VRAM_RATIO,
             pd_role: PdRole::Colocated,
+            compact_prefill_lane: false,
         }
     }
 }

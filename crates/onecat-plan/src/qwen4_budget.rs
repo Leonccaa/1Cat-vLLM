@@ -7,7 +7,7 @@ use onecat_ops::DeviceInfo;
 use crate::accel::{OnecwPackProbe, SpecAccelPolicy};
 use crate::capacity::VramBudget;
 use crate::config::{EngineConfig, KvCodecKind};
-use crate::lane::PrefillLanePlan;
+use crate::lane_policy::LanePolicy;
 use crate::model_config::{ModelConfig, QuantScheme};
 
 use super::vram_budget::{
@@ -23,7 +23,7 @@ pub(crate) fn evaluate_qwen4_single(
     config: &EngineConfig,
     model_cfg: &ModelConfig,
     first_gpu: &DeviceInfo,
-    nvlink_full_mesh: bool,
+    lane_policy: LanePolicy,
     spec_budget: (SpecAccelPolicy, usize),
     dcp_size: usize,
     prefill_chunk: usize,
@@ -105,7 +105,7 @@ pub(crate) fn evaluate_qwen4_single(
         config,
         model_cfg,
         dcp_size,
-        nvlink_full_mesh,
+        lane_policy.nvlink_full_mesh,
         total_vram_bytes,
         max_step_tokens,
         max_batch,
@@ -121,13 +121,11 @@ pub(crate) fn evaluate_qwen4_single(
     let free_before_lane = usable_vram_bytes
         .saturating_sub(estimated_weights_bytes.saturating_add(base_gdn_no_lane))
         .saturating_sub(runtime_and_scratch_bytes);
-    let mut lane_cfg = config.clone();
-    lane_cfg.prefill_chunk = prefill_chunk;
-    let prefill_lane = PrefillLanePlan::resolve_for_plan(
-        &lane_cfg,
+    let prefill_lane = lane_policy.resolve(
+        config,
         first_gpu,
         model_cfg,
-        nvlink_full_mesh,
+        prefill_chunk,
         free_before_lane,
     );
     let lane_extra_gdn_slots = if prefill_lane.enabled {

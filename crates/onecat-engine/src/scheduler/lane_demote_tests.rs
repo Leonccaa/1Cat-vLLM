@@ -310,3 +310,27 @@ fn rsi0084_next_lane_chunk_requeues_job_with_missing_kv_instead_of_livelocking()
     assert_eq!(sched.waiting_count(), 1);
     assert!(sched.has_work());
 }
+
+#[test]
+fn lone_long_prompt_starts_on_main_and_moves_when_a_short_request_arrives() {
+    let mut plan = lane_plan_4k();
+    plan.chunk_full = 1024;
+    plan.prefer_main_when_idle = true;
+    let kv = PagedKvPool::new(8192, 16, false);
+    let mut sched = ContinuousScheduler::new(kv, 16, 8, 4096, 65_536, false, 0, 0, vec![63])
+        .with_prefill_lane(plan);
+    let (long, _long_rx) = make_req(1, vec![1; 16_384], 4);
+    sched.enqueue(long);
+    assert_eq!(sched.try_admit_to_lane(), 0);
+    let ScheduledWork::Standard(step) = sched.schedule_next().unwrap() else {
+        panic!("expected main prefill");
+    };
+    assert_eq!(step.input.num_tokens, 4096);
+    sched.commit_step(&step, &[7], &test_tokenizer());
+    let (short, _short_rx) = make_req(2, vec![2; 128], 4);
+    sched.enqueue(short);
+    assert_eq!(sched.demote_running_long_prefills_to_lane(), 1);
+    let next = sched.next_lane_chunk(PrefillLaneTier::Restricted).unwrap();
+    assert_eq!(next.req_id, 1);
+    assert_eq!(next.next_computed_tokens, 4096 + 512);
+}
