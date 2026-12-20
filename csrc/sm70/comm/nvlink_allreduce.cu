@@ -860,6 +860,9 @@ __global__ __launch_bounds__(256, 4) void p2p_allgather_oneshot_kernel(
   if (slice_bytes >= 16u && (slice_bytes & 15u) == 0u && src_a16 && recv_a16) {
     const size_t max_chunk =
         (kStageSlotBytes / static_cast<size_t>(W)) & ~size_t(15u);
+    // The barrier only orders matching CTAs. On slot reuse, packing a
+    // shorter tail more tightly could overwrite another CTA's unread data.
+    const size_t peer_stride = max_chunk >> 4;
     for (size_t off = 0; off < slice_bytes; off += max_chunk) {
       const size_t chunk = (slice_bytes - off > max_chunk) ? max_chunk
                                                            : (slice_bytes - off);
@@ -870,9 +873,12 @@ __global__ __launch_bounds__(256, 4) void p2p_allgather_oneshot_kernel(
           recv_buf + static_cast<size_t>(self) * slice_bytes + off);
       if constexpr (WORLD_SIZE == 4) {
         const int p1 = (self + 1) & 3, p2 = (self + 2) & 3, p3 = (self + 3) & 3;
-        uint4* b1 = reinterpret_cast<uint4*>(tbl->stage_in[slot][p1]) + static_cast<size_t>(self) * n16;
-        uint4* b2 = reinterpret_cast<uint4*>(tbl->stage_in[slot][p2]) + static_cast<size_t>(self) * n16;
-        uint4* b3 = reinterpret_cast<uint4*>(tbl->stage_in[slot][p3]) + static_cast<size_t>(self) * n16;
+        uint4* b1 = reinterpret_cast<uint4*>(tbl->stage_in[slot][p1]) +
+                    static_cast<size_t>(self) * peer_stride;
+        uint4* b2 = reinterpret_cast<uint4*>(tbl->stage_in[slot][p2]) +
+                    static_cast<size_t>(self) * peer_stride;
+        uint4* b3 = reinterpret_cast<uint4*>(tbl->stage_in[slot][p3]) +
+                    static_cast<size_t>(self) * peer_stride;
         for (size_t i = tid; i < n16; i += stride) {
           const uint4 v = src_v[i];
           st_cg_v4_u32(b1 + i, v);
@@ -882,9 +888,9 @@ __global__ __launch_bounds__(256, 4) void p2p_allgather_oneshot_kernel(
         }
         p2p_block_barrier<WORLD_SIZE>(tbl->ready_flags[slot], self, world_size, cur_gen);
         const uint4* my_box = reinterpret_cast<const uint4*>(tbl->stage_in[slot][self]);
-        const uint4* r1 = my_box + static_cast<size_t>(p1) * n16;
-        const uint4* r2 = my_box + static_cast<size_t>(p2) * n16;
-        const uint4* r3 = my_box + static_cast<size_t>(p3) * n16;
+        const uint4* r1 = my_box + static_cast<size_t>(p1) * peer_stride;
+        const uint4* r2 = my_box + static_cast<size_t>(p2) * peer_stride;
+        const uint4* r3 = my_box + static_cast<size_t>(p3) * peer_stride;
         uint4* d1 = reinterpret_cast<uint4*>(recv_buf + static_cast<size_t>(p1) * slice_bytes + off);
         uint4* d2 = reinterpret_cast<uint4*>(recv_buf + static_cast<size_t>(p2) * slice_bytes + off);
         uint4* d3 = reinterpret_cast<uint4*>(recv_buf + static_cast<size_t>(p3) * slice_bytes + off);
@@ -900,7 +906,7 @@ __global__ __launch_bounds__(256, 4) void p2p_allgather_oneshot_kernel(
           for (int step = 1; step < W; ++step) {
             const int p = (self + step < W) ? (self + step) : (self + step - W);
             st_cg_v4_u32(reinterpret_cast<uint4*>(tbl->stage_in[slot][p]) +
-                             static_cast<size_t>(self) * n16 + i,
+                             static_cast<size_t>(self) * peer_stride + i,
                          v);
           }
         }
@@ -908,7 +914,7 @@ __global__ __launch_bounds__(256, 4) void p2p_allgather_oneshot_kernel(
         const uint4* my_box = reinterpret_cast<const uint4*>(tbl->stage_in[slot][self]);
         for (int step = 1; step < W; ++step) {
           const int p = (self + step < W) ? (self + step) : (self + step - W);
-          const size_t base_v = static_cast<size_t>(p) * n16;
+          const size_t base_v = static_cast<size_t>(p) * peer_stride;
           uint4* dst_p = reinterpret_cast<uint4*>(
               recv_buf + static_cast<size_t>(p) * slice_bytes + off);
           for (size_t i = tid; i < n16; i += stride)

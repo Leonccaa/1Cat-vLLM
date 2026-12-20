@@ -990,6 +990,54 @@ bool test_nvlink_p2p_collectives(int32_t dev_count) {
     }
   }
 
+  // TP4 in-place AllGather. Each source uses 4 MiB chunks. A short
+  // fifth chunk reuses the third chunk's staging slot while other CTAs may
+  // still be reading it. Distinguish sources, offsets and successive calls.
+  if (W == 4) {
+    constexpr size_t kHidden = 10240;
+    constexpr size_t kMaxCount = 4096 * kHidden / 4;
+    std::vector<void*> buffers(4);
+    for (int r = 0; r < W; ++r) {
+      CHECK_OK(onecat_vram_alloc(sessions[r], W * kMaxCount * sizeof(uint16_t),
+                                 &buffers[r]));
+    }
+    std::vector<uint16_t> expected(W * kMaxCount);
+    std::vector<uint16_t> actual(W * kMaxCount);
+    for (size_t rows : {4096u, 4080u, 2032u}) {
+      const size_t count = rows * kHidden / 4;
+      const size_t bytes = count * sizeof(uint16_t);
+      for (int trial = 0; trial < 4; ++trial) {
+        for (int r = 0; r < W; ++r) {
+          auto* src = expected.data() + r * count;
+          for (size_t i = 0; i < count; ++i) {
+            src[i] =
+                static_cast<uint16_t>(1 + (4 * r + trial) * 1024 + i % 1021);
+          }
+          auto* dst = static_cast<uint16_t*>(buffers[r]) + r * count;
+          CHECK_OK(onecat_memcpy_h2d_async(dst, src, bytes, streams[r]));
+        }
+        CHECK_TRUE(run_all_ranks([&](int r) {
+                     auto* src = static_cast<uint16_t*>(buffers[r]) + r * count;
+                     return onecat_comm_all_gather(comms[r], src, buffers[r],
+                                                   count, ONECAT_DTYPE_FP16,
+                                                   streams[r]) == ONECAT_OK;
+                   }),
+                   "in-place AllGather failed");
+        for (int r = 0; r < W; ++r) {
+          CHECK_OK(onecat_memcpy_d2h_async(actual.data(), buffers[r], W * bytes,
+                                           streams[r]));
+          CHECK_OK(onecat_stream_sync(streams[r]));
+          CHECK_TRUE(std::equal(expected.begin(), expected.begin() + W * count,
+                                actual.begin()),
+                     "in-place AllGather staging slot mismatch");
+        }
+      }
+    }
+    for (int r = 0; r < W; ++r) {
+      onecat_vram_free(sessions[r], buffers[r]);
+    }
+  }
+
   // --- 8d. Fused P2P AllReduce + Residual Add + RMSNorm (Standard & Gemma) ---
   {
     const float eps = 1e-6f;
