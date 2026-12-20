@@ -138,7 +138,9 @@ impl ModelFamily {
                 uses_physical_kv_positions: false,
                 supports_decode_graph_with_rope_deltas: true,
                 supports_pipeline_parallel: false,
-                has_non_gdn_recurrent_prefix_state: false,
+                // Its sliding layers keep a ring of their last window (`SwaRingManager`), so a
+                // prefix hit also needs that tail restored from a snapshot slot.
+                has_non_gdn_recurrent_prefix_state: true,
                 extra_eos_token_ids: MUSE_GLIMMER_EXTRA_EOS,
                 uses_deepseek_prompt_format: false,
                 bos_prefix: Some("<|begin_of_text|>"),

@@ -33,6 +33,7 @@ use crate::blocks::{
     ForwardOutcome, LmHeadConfig, LmHeadWeight, PagedKvArena, StepCancelContext, StepDeviceStaging,
     StepStagingConfig, UnifiedLmHead, resolve_max_batch,
 };
+use crate::inkling2::swa_ring::SwaRingManager;
 
 use self::layers::forward_backbone;
 pub use self::types::muse_glimmer_spec_widths_for_bucket;
@@ -49,10 +50,13 @@ pub struct MuseGlimmerRank {
     step_io: StepDeviceStaging,
     lm_head: UnifiedLmHead,
     lm_head_scaled_in_weight: bool,
-    max_batch: usize,
     dflash2: Option<SharedDFlash2Engine>,
     capture_spec_k: usize,
     has_rope_pos_delta: bool,
+    /// Last-window KV of the sliding layers (None: they keep full paged KV like the global ones).
+    swa_ring: Option<SwaRingManager>,
+    usable_state_slots: usize,
+    num_prefix_state_slots: usize,
 }
 
 impl MuseGlimmerRank {
@@ -112,6 +116,8 @@ impl MuseGlimmerRank {
                     0
                 },
                 rotary_dim: if use_rope { head_dim } else { 0 },
+                kv_layer: i,
+                in_swa_ring: false,
             });
         }
 
@@ -227,22 +233,70 @@ impl MuseGlimmerRank {
             stream,
         )?;
 
+        // Sliding layers keep only a modulo ring of their last window (+ one prefill chunk) per
+        // running sequence, plus prefix-cache snapshots of that tail; the global layers keep
+        // the paged pool, which then holds about 52/13 times as many tokens.
+        let num_swa_layers = layers.iter().filter(|l| l.sliding_window > 0).count();
+        let swa_window = layers
+            .iter()
+            .map(|l| l.sliding_window.max(0) as usize)
+            .max()
+            .unwrap_or(0);
+        let ring_on = num_swa_layers > 0 && swa_window > 0 && swa_ring_enabled();
+        let num_prefix_state_slots = if ring_on && plan.enable_prefix_cache {
+            env_usize("ONECAT_GLIMMER_PREFIX_SLOTS")
+                .unwrap_or(16)
+                .clamp(1, 256)
+        } else {
+            0
+        };
+        let swa_layout = ring_on.then(|| {
+            onecat_plan::Inkling2CacheLayout::resolve(
+                meta.num_hidden_layers - num_swa_layers,
+                num_swa_layers,
+                0,
+                0,
+                plan.kv_codec,
+                block_size,
+                local_kv_heads as usize,
+                head_dim as usize,
+                swa_window,
+                max_step_tokens,
+                max_batch,
+                num_prefix_state_slots,
+            )
+        });
+        if ring_on {
+            let (mut g, mut w) = (0usize, 0usize);
+            for l in &mut layers {
+                if l.sliding_window > 0 {
+                    l.kv_layer = w;
+                    l.in_swa_ring = true;
+                    w += 1;
+                } else {
+                    l.kv_layer = g;
+                    g += 1;
+                }
+            }
+        }
+        let paged_layers = meta.num_hidden_layers - if ring_on { num_swa_layers } else { 0 };
         let total_kv_blocks = budget_shared_kv_blocks(
             sess,
             &arena,
             plan,
             tp,
-            meta.num_hidden_layers,
+            paged_layers,
             block_size,
             local_kv_heads as usize,
             head_dim as usize,
             df_meta.as_ref(),
             df_max_batch,
             max_step_tokens,
+            swa_layout.map_or(0, |l| l.total_swa_fixed_bytes),
         )?;
         let kv_arena = PagedKvArena::alloc(
             sess,
-            meta.num_hidden_layers,
+            paged_layers,
             total_kv_blocks,
             block_size,
             local_kv_heads as usize,
@@ -307,6 +361,34 @@ impl MuseGlimmerRank {
             None
         };
 
+        let usable_state_slots = match dflash2.as_ref() {
+            Some(d) => max_batch + 2 + d.max_batch() * (d.max_steps() + 1),
+            None => max_batch,
+        };
+        let swa_ring = match swa_layout {
+            Some(l) => Some(SwaRingManager::alloc(
+                sess,
+                num_swa_layers,
+                l.num_active_rings,
+                l.ring_blocks,
+                l.tail_blocks,
+                swa_window,
+                block_size,
+                local_kv_heads as usize,
+                head_dim as usize,
+                plan.kv_codec,
+                usable_state_slots + 1 + num_prefix_state_slots,
+                usable_state_slots as i32,
+                (usable_state_slots + 1) as i32,
+                num_prefix_state_slots,
+                max_batch.max(df_max_batch),
+                max_step_tokens,
+                max_blocks_per_seq_cap,
+                stream,
+            )?),
+            None => None,
+        };
+
         ops_mem::stream_sync(stream)?;
         let use_direct_push =
             plan.accel.comm.policy == CommAccelPolicy::DirectPushArRmsNorm && tp > 1;
@@ -328,6 +410,12 @@ impl MuseGlimmerRank {
                 dflash2_selector = dflash2
                     .as_ref()
                     .is_some_and(|d| d.candidate_selector.is_some()),
+                swa_ring = ring_on,
+                swa_ring_layers = if ring_on { num_swa_layers } else { 0 },
+                swa_rings = swa_layout.map_or(0, |l| l.num_active_rings),
+                swa_ring_blocks = swa_layout.map_or(0, |l| l.ring_blocks),
+                swa_fixed_mib = swa_layout.map_or(0, |l| l.total_swa_fixed_bytes >> 20),
+                prefix_state_slots = num_prefix_state_slots,
                 "initialized MuseGlimmerRank runner"
             );
         }
@@ -361,10 +449,12 @@ impl MuseGlimmerRank {
             step_io,
             lm_head,
             lm_head_scaled_in_weight,
-            max_batch,
             dflash2,
             capture_spec_k: df_steps,
             has_rope_pos_delta: false,
+            swa_ring,
+            usable_state_slots,
+            num_prefix_state_slots,
         })
     }
 
@@ -422,6 +512,20 @@ impl MuseGlimmerRank {
         )
     }
 
+    #[inline]
+    pub(super) fn swa_slot_mapping_ptr(&self) -> DevicePtr {
+        self.swa_ring
+            .as_ref()
+            .map_or(DevicePtr::null(), SwaRingManager::d_slot_mapping_dev_ptr)
+    }
+
+    #[inline]
+    pub(super) fn swa_block_table_ptr(&self) -> DevicePtr {
+        self.swa_ring
+            .as_ref()
+            .map_or(DevicePtr::null(), |r| DevicePtr::from_buf(&r.d_block_table))
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub(super) fn forward_prepared_impl(
         &mut self,
@@ -443,12 +547,15 @@ impl MuseGlimmerRank {
             block_table: DevicePtr::from_buf(&self.step_io.d_block_table),
             seq_lens: DevicePtr::from_buf(&self.step_io.d_seq_lens),
             query_start_loc: DevicePtr::from_buf(&self.step_io.d_query_start_loc),
+            swa_slot_mapping: self.swa_slot_mapping_ptr(),
+            swa_block_table: self.swa_block_table_ptr(),
         };
         let completed = forward_backbone(
             sess,
             comm,
             &self.shared,
             &self.scratch,
+            self.swa_ring.as_ref().map(|r| &r.arena),
             self.dflash2.as_ref().map(|d| d.shared.as_ref()),
             self.dflash2.as_ref().map(|d| d.d_aux_taps.as_slice()),
             num_seqs,
@@ -489,6 +596,7 @@ fn budget_shared_kv_blocks(
     df_meta: Option<&DFlash2Meta>,
     df_max_batch: usize,
     max_step_tokens: usize,
+    swa_fixed_bytes: usize,
 ) -> Result<usize> {
     let main_data =
         (block_size * local_kv_heads * head_dim * plan.kv_codec.bytes_per_elem_x2()) / 2;
@@ -520,12 +628,20 @@ fn budget_shared_kv_blocks(
     let plan_budget = (plan.vram.kv_cache_bytes as usize)
         .saturating_sub(weight_delta)
         .saturating_sub(df_scratch)
-        .saturating_sub(graph_headroom);
+        .saturating_sub(graph_headroom)
+        .saturating_sub(swa_fixed_bytes);
     let live_budget = free_now
         .saturating_sub(df_scratch)
-        .saturating_sub(graph_headroom);
+        .saturating_sub(graph_headroom)
+        .saturating_sub(swa_fixed_bytes);
     let usable_bytes = plan_budget.min(live_budget);
-    let blocks = (usable_bytes / per_blk).min(plan.vram.num_kv_blocks.max(1));
+    // The planner counts blocks of every layer; with the SWA ring a block holds the global
+    // layers only, so its block count is not a limit here (as for Inkling-2).
+    let blocks = if swa_fixed_bytes > 0 {
+        usable_bytes / per_blk
+    } else {
+        (usable_bytes / per_blk).min(plan.vram.num_kv_blocks.max(1))
+    };
     VramBudget::require_blocks(blocks, 2)?;
     Ok(blocks)
 }
@@ -588,6 +704,15 @@ fn load_or_fallback_meta(
     })
 }
 
+/// `ONECAT_GLIMMER_SWA_RING=0` keeps full paged KV for the sliding layers (the previous layout).
+fn swa_ring_enabled() -> bool {
+    std::env::var("ONECAT_GLIMMER_SWA_RING").map_or(true, |v| v.trim() != "0")
+}
+
+fn env_usize(name: &str) -> Option<usize> {
+    std::env::var(name).ok()?.trim().parse().ok()
+}
+
 #[cfg(test)]
 mod tests {
     use super::muse_glimmer_spec_widths_for_bucket;
@@ -604,5 +729,33 @@ mod tests {
         assert_eq!(muse_glimmer_spec_widths_for_bucket(4, 16), vec![3, 2, 1]);
         assert_eq!(muse_glimmer_spec_widths_for_bucket(2, 16), vec![2, 1]);
         assert!(muse_glimmer_spec_widths_for_bucket(0, 1).is_empty());
+    }
+
+    #[test]
+    fn swa_ring_geometry_for_glimmer_fp16_tp4() {
+        // 13 global + 39 SWA-2048 layers, 1 local KV head of 128, 4096-token steps,
+        // 16 sequences and 16 prefix snapshots.
+        let l = onecat_plan::Inkling2CacheLayout::resolve(
+            13,
+            39,
+            0,
+            0,
+            onecat_plan::KvCodecKind::Fp16,
+            16,
+            1,
+            128,
+            2048,
+            4096,
+            16,
+            16,
+        );
+        assert_eq!(l.ring_blocks, 385);
+        assert_eq!(l.tail_blocks, 129);
+        assert_eq!(l.num_active_rings, 18);
+        assert_eq!(l.main_global_bytes_per_block, 13 * 8192);
+        assert_eq!(
+            l.total_swa_fixed_bytes,
+            39 * ((19 * 385 + 1) + (16 * 129 + 1)) * 8192
+        );
     }
 }

@@ -52,6 +52,10 @@ pub(super) struct MuseGlimmerLayerWeights {
     pub(super) mlp_down_proj: LinearWeight,
     pub(super) sliding_window: i32,
     pub(super) rotary_dim: i32,
+    /// Index of this layer's KV in `MuseGlimmerShared::kv_arena`, or in the SWA ring arena
+    /// when `in_swa_ring` (sliding layers keep only their last window there).
+    pub(super) kv_layer: usize,
+    pub(super) in_swa_ring: bool,
 }
 
 /// Immutable rank-owned weights, RoPE table, constant unit vectors, and paged KV arena.
@@ -87,6 +91,10 @@ pub(super) struct StepPtrs {
     pub(super) block_table: DevicePtr,
     pub(super) seq_lens: DevicePtr,
     pub(super) query_start_loc: DevicePtr,
+    /// SWA ring `slot_mapping` / `block_table` (same row stride as `block_table`), read by the
+    /// sliding layers when the ring is on; null otherwise.
+    pub(super) swa_slot_mapping: DevicePtr,
+    pub(super) swa_block_table: DevicePtr,
 }
 
 /// Pre-allocated activation and workspace scratch buffers (zero runtime `cudaMalloc`).

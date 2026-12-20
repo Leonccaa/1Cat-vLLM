@@ -13,7 +13,7 @@
 
 use std::ptr;
 
-use anyhow::Result;
+use anyhow::{Result, bail};
 use onecat_ops::attention as ops_attention;
 use onecat_ops::comm as ops_comm;
 use onecat_ops::norm_hc as ops_norm;
@@ -29,7 +29,7 @@ use crate::blocks::dense_ops::{
     DenseLinearExCall, supports_k16_activation, try_forward_dense_linear_ex,
 };
 use crate::blocks::dflash2::DFlash2Shared;
-use crate::blocks::{LayerCancelPacer, StepCancelContext, require_comm};
+use crate::blocks::{LayerCancelPacer, PagedKvArena, StepCancelContext, require_comm};
 
 use super::types::{MuseGlimmerLayerWeights, MuseGlimmerScratch, MuseGlimmerShared, StepPtrs};
 
@@ -39,6 +39,7 @@ pub(super) fn forward_backbone(
     comm: Option<&Comm>,
     sh: &MuseGlimmerShared,
     sc: &MuseGlimmerScratch,
+    swa_kv: Option<&PagedKvArena>,
     df_shared: Option<&DFlash2Shared>,
     df_aux_taps: Option<&[DeviceBuffer]>,
     num_seqs: i32,
@@ -124,7 +125,15 @@ pub(super) fn forward_backbone(
         )?;
 
         // 2b. Weightless QK-Norm + optional RoPE (iRoPE: SWA uses RoPE, global is NoPE) + KV write.
-        let kv = sh.kv_arena.layer(i);
+        let (arena, slot_mapping, block_table) = if l.in_swa_ring {
+            let Some(ring) = swa_kv else {
+                bail!("MuseGlimmer layer {i} keeps its KV in the SWA ring, but no ring was given");
+            };
+            (ring, ptrs.swa_slot_mapping, ptrs.swa_block_table)
+        } else {
+            (&sh.kv_arena, ptrs.slot_mapping, ptrs.block_table)
+        };
+        let kv = arena.layer(l.kv_layer);
         ops_attention::qk_norm_rope_kv_write(
             &OnecatQkNormRopeKvDesc {
                 q: sc.d_q.as_mut_ptr(),
@@ -134,7 +143,7 @@ pub(super) fn forward_backbone(
                 k_norm_w: sh.d_ones_d.as_ptr(),
                 cos_sin_cache: sh.cos_sin_cache.as_ptr(),
                 positions: ptrs.positions.as_typed_ptr::<i32>(),
-                slot_mapping: ptrs.slot_mapping.as_typed_ptr::<i32>(),
+                slot_mapping: slot_mapping.as_typed_ptr::<i32>(),
                 k_cache: kv.k_cache.as_mut_ptr(),
                 v_cache: kv.v_cache.as_mut_ptr(),
                 k_scales: kv.k_scales_mut_ptr(),
@@ -144,11 +153,11 @@ pub(super) fn forward_backbone(
                 num_kv_heads: sh.local_kv_heads,
                 head_dim: sh.head_dim,
                 rotary_dim: l.rotary_dim,
-                block_size: sh.kv_arena.block_size,
+                block_size: arena.block_size,
                 rms_eps: pre_eps,
                 gemma_norm: false,
                 neox_style: true,
-                kv_codec: sh.kv_arena.kv_codec,
+                kv_codec: arena.kv_codec,
             },
             stream,
         )?;
@@ -160,7 +169,7 @@ pub(super) fn forward_backbone(
             v_cache: kv.v_cache.as_ptr(),
             k_scales: kv.k_scales_ptr(),
             v_scales: kv.v_scales_ptr(),
-            block_table: ptrs.block_table.as_typed_ptr::<i32>(),
+            block_table: block_table.as_typed_ptr::<i32>(),
             seq_lens: ptrs.seq_lens.as_typed_ptr::<i32>(),
             query_start_loc: ptrs.query_start_loc.as_typed_ptr::<i32>(),
             output: sc.d_attn_out.as_mut_ptr(),
@@ -174,10 +183,10 @@ pub(super) fn forward_backbone(
             num_q_heads: sh.local_q_heads,
             num_kv_heads: sh.local_kv_heads,
             head_dim: sh.head_dim,
-            block_size: sh.kv_arena.block_size,
+            block_size: arena.block_size,
             sliding_window: l.sliding_window,
             softmax_scale: sh.softmax_scale,
-            kv_codec: sh.kv_arena.kv_codec,
+            kv_codec: arena.kv_codec,
             is_causal: true,
         };
         ops_attention::paged_attention_gated_fp16(
