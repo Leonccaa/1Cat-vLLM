@@ -5,11 +5,11 @@
 # Usage:
 #   curl -fsSL https://raw.githubusercontent.com/1CatAI/1CatRT/main/tools/v2/install.sh | sudo bash
 #   curl -fsSL https://raw.githubusercontent.com/1CatAI/1CatRT/main/tools/v2/install.sh | bash -s -- --user
-#   curl -fsSL https://raw.githubusercontent.com/1CatAI/1CatRT/main/tools/v2/install.sh | sudo bash -s -- --thin --version 2.0.0
+#   curl -fsSL https://raw.githubusercontent.com/1CatAI/1CatRT/main/tools/v2/install.sh | sudo bash -s -- --thin --version 2.0.1
 set -euo pipefail
 
 REPO="${ONECAT_RELEASE_REPO:-1CatAI/1CatRT}"
-VERSION="${ONECAT_VERSION:-2.0.0}"
+VERSION="${ONECAT_VERSION:-2.0.1}"
 VARIANT="bundle"
 PREFIX="/usr/local"
 
@@ -18,7 +18,7 @@ usage() {
 Usage: install.sh [--version <ver>] [--thin] [--user | --prefix <dir>]
 
 Options:
-  --version <ver>  Release version without leading 'v' (default: 2.0.0)
+  --version <ver>  Release version without leading 'v' (default: 2.0.1)
   --thin           Install pure Apache-2.0 thin archive (requires host CUDA 12 runtime)
   --user           Install into ~/.local (no root required)
   --prefix <dir>   Install into a custom prefix directory (default: /usr/local)
