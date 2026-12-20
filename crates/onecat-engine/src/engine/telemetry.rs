@@ -1,3 +1,4 @@
+// 1CatRT distribution: LicenseRef-MITNC-1.0 (LICENSE). Header updated by 1CatAI. See NOTICE.
 // SPDX-License-Identifier: Apache-2.0
 // 1Cat-vLLM 2.3.0 — Post-load resident KV capacity summary (RSI-0048), per-tier speculative vs
 // regular decode accounting, active batch-width histograms, and optional GPU stage timing (RSI-0049).

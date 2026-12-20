@@ -1,3 +1,4 @@
+// 1CatRT distribution: LicenseRef-MITNC-1.0 (LICENSE). Header updated by 1CatAI. See NOTICE.
 // SPDX-License-Identifier: Apache-2.0
 // Unit tests for RSI-0048 (post-load resident KV reconciliation) and RSI-0049 (per-tier
 // speculative vs regular decode accounting, draft acceptance bounds, and GPU timing summary).

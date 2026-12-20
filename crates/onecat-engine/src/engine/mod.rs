@@ -1,3 +1,4 @@
+// 1CatRT distribution: LicenseRef-MITNC-1.0 (LICENSE). Header updated by 1CatAI. See NOTICE.
 // SPDX-License-Identifier: Apache-2.0
 // 1Cat-vLLM 2.0.0 — Single-Process Multi-Thread TP1/TP2/TP4 Engine with Fixed-Bucket CUDA Graphs
 // and Full MTP k=1..4 Speculative Decoding.

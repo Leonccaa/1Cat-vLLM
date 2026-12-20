@@ -1,3 +1,4 @@
+// 1CatRT distribution: LicenseRef-MITNC-1.0 (LICENSE). Header updated by 1CatAI. See NOTICE.
 // SPDX-License-Identifier: Apache-2.0
 // 1Cat-vLLM 2.0.0 — Inkling-2-Mini Exact Relative-Bias Attention
 // (Per-token log-scaling tau + Q/R/K L2-clip + Static/Dynamic K/V SConv + V-norm + RelBias + Sink/Gate).

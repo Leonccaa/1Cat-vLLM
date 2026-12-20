@@ -98,7 +98,7 @@ ONECAT_SM70_LIB_DIR="$PWD/build/cpp" ONECAT_RELEASE_BUILD=1 \
 # Portable bundle + .deb (includes CUDA 12 runtime libs; subject to NVIDIA CUDA EULA):
 bash tools/v2/package_release.sh --bundle-cuda --deb crates/target/release/onecat build/cpp/lib1cat_sm70.so dist
 
-# Pure Apache-2.0 thin archive + .deb (zero NVIDIA .so files; host provides CUDA 12 runtime):
+# Thin archive + .deb (host provides CUDA 12 runtime)
 bash tools/v2/package_release.sh --thin --deb crates/target/release/onecat build/cpp/lib1cat_sm70.so dist
 ```
 
@@ -112,5 +112,7 @@ bash tools/v2/package_release.sh --thin --deb crates/target/release/onecat build
 
 ## License & Third-Party Notices
 
-- Project license: [Apache-2.0](LICENSE)
-- Third-party attributions (GGML/llama.cpp MIT lookup tables and optional NVIDIA CUDA Toolkit EULA notice): [NOTICE](NOTICE)
+- [MIT + NO CLAUDE License (MITNC-1.0)](LICENSE) applies to 1CatRT as a whole.
+- See [NOTICE](NOTICE) for component terms and attributions, including [Apache-2.0](LICENSES/Apache-2.0.txt), GGML/llama.cpp tables and NVIDIA CUDA libraries.
+
+<!-- Modified by 1CatAI for the 1CatRT distribution. See LICENSE and NOTICE. -->

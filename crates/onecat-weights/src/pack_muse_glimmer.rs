@@ -1,3 +1,4 @@
+// 1CatRT distribution: LicenseRef-MITNC-1.0 (LICENSE). Header updated by 1CatAI. See NOTICE.
 // SPDX-License-Identifier: Apache-2.0
 // 1Cat-vLLM 2.3.1 — Pure-Rust Muse-Glimmer 1.5 (NVFP4 ModelOpt & BF16->FP16) `.1cw` Packer.
 //

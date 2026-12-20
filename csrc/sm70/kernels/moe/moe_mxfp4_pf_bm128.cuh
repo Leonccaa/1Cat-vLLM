@@ -1,3 +1,4 @@
+// 1CatRT distribution: LicenseRef-MITNC-1.0 (LICENSE). Header updated by 1CatAI. See NOTICE.
 // SPDX-License-Identifier: Apache-2.0
 // 1Cat-vLLM 2.3.0 — L2 SM70 Prefill BM=128 BN=128 BK=64 MXFP4/NVFP4 LatentMoE
 // Volta HMMA884 QPN Kernel (2 M-warps x 4 N-warps = 256 threads, 2 CTAs/SM,

@@ -1,3 +1,4 @@
+// 1CatRT distribution: LicenseRef-MITNC-1.0 (LICENSE). Header updated by 1CatAI. See NOTICE.
 // SPDX-License-Identifier: Apache-2.0
 use super::super::rank_worker_init::{ActiveRankState, RankCtx};
 use super::super::submit::build_ngram_seed_step;

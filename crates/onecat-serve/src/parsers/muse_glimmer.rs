@@ -1,3 +1,4 @@
+// 1CatRT distribution: LicenseRef-MITNC-1.0 (LICENSE). Header updated by 1CatAI. See NOTICE.
 // SPDX-License-Identifier: Apache-2.0
 // 1Cat-vLLM 2.3.1 — Streaming Muse-Glimmer 1.5 Harmony envelope + ATEM XML tool-call parser.
 //

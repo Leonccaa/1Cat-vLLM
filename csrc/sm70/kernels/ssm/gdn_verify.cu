@@ -1,3 +1,4 @@
+// 1CatRT distribution: LicenseRef-MITNC-1.0 (LICENSE). Header updated by 1CatAI. See NOTICE.
 // SPDX-License-Identifier: Apache-2.0
 // 1Cat-vLLM 2.0.0 — L2 SSM/GDN: 3-in-1 Fused Verify + Deferred Replay + RMSNorm.
 // 100% Pure AOT SM70 CUDA — ZERO Triton JIT, ZERO getenv, LOCAL == 0.

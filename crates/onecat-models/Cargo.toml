@@ -1,8 +1,9 @@
+# Modified by 1CatAI for the 1CatRT distribution. See LICENSE and NOTICE.
 [package]
 name = "onecat-models"
 version.workspace = true
 edition.workspace = true
-license.workspace = true
+license-file.workspace = true
 
 [dependencies]
 anyhow.workspace = true

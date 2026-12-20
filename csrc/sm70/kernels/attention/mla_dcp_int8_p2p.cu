@@ -1,3 +1,4 @@
+// 1CatRT distribution: LicenseRef-MITNC-1.0 (LICENSE). Header updated by 1CatAI. See NOTICE.
 // SPDX-License-Identifier: Apache-2.0
 // 1Cat-vLLM 2.3.0 — L2 Attention: Graph-Capturable Direct-P2P & Adaptive
 // Split-K 64-Head SM70 HMMA884 Flash-MLA Attention (TP4/DCP4 NVLink).

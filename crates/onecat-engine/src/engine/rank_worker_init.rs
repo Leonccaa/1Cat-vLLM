@@ -1,3 +1,4 @@
+// 1CatRT distribution: LicenseRef-MITNC-1.0 (LICENSE). Header updated by 1CatAI. See NOTICE.
 // SPDX-License-Identifier: Apache-2.0
 // 1Cat-vLLM 2.0.0 — Rank Worker Initialization, Barrier-Safe Lockstep Graph Capture & L2 HiCache DMA.
 

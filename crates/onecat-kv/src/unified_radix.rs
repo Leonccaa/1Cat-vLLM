@@ -1,4 +1,5 @@
 // onecat-loc-exempt: Cohesive UnifiedRadixCache tree topology, pin/split, and FlashStates Unit Eviction
+// 1CatRT distribution: LicenseRef-MITNC-1.0 (LICENSE). Header updated by 1CatAI. See NOTICE.
 // SPDX-License-Identifier: Apache-2.0
 // 1Cat-vLLM 2.3.1 — Pure-Rust SGLang-style UnifiedRadixCache with FlashStates Unit Eviction.
 //

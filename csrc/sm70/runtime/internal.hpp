@@ -1,3 +1,4 @@
+// 1CatRT distribution: LicenseRef-MITNC-1.0 (LICENSE). Header updated by 1CatAI. See NOTICE.
 // SPDX-License-Identifier: Apache-2.0
 // 1Cat-vLLM 2.0.0 — Internal C++20/CUDA runtime bridge for L0/L1/L2 translation
 // units. Not part of the public C ABI (pure C callers only include

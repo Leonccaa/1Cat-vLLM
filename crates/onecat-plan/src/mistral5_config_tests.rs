@@ -1,3 +1,4 @@
+// 1CatRT distribution: LicenseRef-MITNC-1.0 (LICENSE). Header updated by 1CatAI. See NOTICE.
 // SPDX-License-Identifier: Apache-2.0
 // 1Cat-vLLM 2.3.0 — Unit tests for Mistral 5 Nano (`NemoChonk-Nano-95B-A7B-Preview`)
 // params.json & normalized config.json parsing, NoPE rotary_dim=0, DCP=4, accel, Mini-PD & VRAM.

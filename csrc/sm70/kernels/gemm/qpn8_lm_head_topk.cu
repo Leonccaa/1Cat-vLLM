@@ -1,3 +1,4 @@
+// 1CatRT distribution: LicenseRef-MITNC-1.0 (LICENSE). Header updated by 1CatAI. See NOTICE.
 // SPDX-License-Identifier: Apache-2.0
 // 1Cat-vLLM 2.0.0 — L2 Persistent HMMA884 QPN8 Full-Vocab Top-K LM Head with
 // Optional Exact FP16 Candidate Re-Scoring (SM70).

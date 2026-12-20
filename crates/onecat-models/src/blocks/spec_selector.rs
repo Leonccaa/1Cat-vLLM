@@ -1,3 +1,4 @@
+// 1CatRT distribution: LicenseRef-MITNC-1.0 (LICENSE). Header updated by 1CatAI. See NOTICE.
 // SPDX-License-Identifier: Apache-2.0
 // 1Cat-vLLM 2.0.0 — Reusable Low-Rank Bilinear Speculative Candidate Path Selector
 // (`blocks/spec_selector`, safe Rust, zero `unsafe`, CUDA-Graph-capturable).

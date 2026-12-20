@@ -1,3 +1,4 @@
+// 1CatRT distribution: LicenseRef-MITNC-1.0 (LICENSE). Header updated by 1CatAI. See NOTICE.
 // SPDX-License-Identifier: Apache-2.0
 // 1Cat-vLLM 2.2.1 — Per-rank GGUF tensor sharding & native GGML block `.1cw` emission
 // (Dense + MoE 3D experts + GDN linear attention + Hyper-Connections + QSA indexer).

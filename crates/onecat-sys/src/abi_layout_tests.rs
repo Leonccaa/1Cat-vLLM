@@ -1,3 +1,4 @@
+// 1CatRT distribution: LicenseRef-MITNC-1.0 (LICENSE). Header updated by 1CatAI. See NOTICE.
 // SPDX-License-Identifier: Apache-2.0
 // 1Cat-vLLM 2.0.0 — Automated C<->Rust ABI Layout Verification.
 // Queries `onecat_abi_layout_table` from `lib1cat_sm70.so` and asserts exact

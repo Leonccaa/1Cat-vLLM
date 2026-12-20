@@ -88,6 +88,8 @@ Override remote paths via `ONECAT_REMOTE_SRC`, `ONECAT_REMOTE_BUILD`, `ONECAT_RE
 
 - **Search first**: Check [existing issues](https://github.com/1CatAI/1Cat-vLLM/issues) and open PRs before starting work.
 - **PR title prefixes**: Use concise prefixes such as `[Bugfix]`, `[Kernel]`, `[Model]`, `[Engine]`, `[Serve]`, `[CI/Build]`, or `[Doc]`.
-- **DCO Sign-Off**: All commits must include `Signed-off-by:` (`git commit -s`) certifying the [DCO](../../DCO).
+- **Sign-off.** Review the [contribution terms](../../CONTRIBUTING.md#pull-requests-licensing-and-ai-disclosure) and sign off each commit with `git commit -s`.
 - **AI-Assisted Work**: Follow [AGENTS.md](../../AGENTS.md) — disclose AI tools in the PR description, add `Co-authored-by:` commit trailers, and ensure a human reviewer validates every changed line and test result.
 - **Security**: Never file public issues for security vulnerabilities; use [SECURITY.md](../../SECURITY.md).
+
+<!-- Modified by 1CatAI for the 1CatRT distribution. See LICENSE and NOTICE. -->

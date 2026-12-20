@@ -1,3 +1,4 @@
+// 1CatRT distribution: LicenseRef-MITNC-1.0 (LICENSE). Header updated by 1CatAI. See NOTICE.
 // SPDX-License-Identifier: Apache-2.0
 // 1Cat-vLLM 2.3.1 — Regression tests for OpenAI protocol & streaming compatibility
 // (RSI-0086 candidate/logprobs/vocab bounds, RSI-0087 single-choice Chat SSE usage frame,

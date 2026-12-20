@@ -1,3 +1,4 @@
+// 1CatRT distribution: LicenseRef-MITNC-1.0 (LICENSE). Header updated by 1CatAI. See NOTICE.
 // SPDX-License-Identifier: Apache-2.0
 // 1Cat-vLLM 2.3.1 — Unit tests for RSI-0019 speculative accepted vs verified token accounting
 // across max_tokens, EOS, stop_token_ids, stop_strings, max_context, bonus-only, PP spec, and non-MTP.

@@ -1,3 +1,4 @@
+// 1CatRT distribution: LicenseRef-MITNC-1.0 (LICENSE). Header updated by 1CatAI. See NOTICE.
 // SPDX-License-Identifier: Apache-2.0
 // 1Cat-vLLM 2.3.1 — Unit tests for Unified StepBudgetController, AdmissionWatermark,
 // SchedulePolicy (LPM vs FCFS), Aging-SRPT, PP4 Bounded-Quantum Coalescer, and ITL Telemetry.

@@ -1,3 +1,4 @@
+// 1CatRT distribution: LicenseRef-MITNC-1.0 (LICENSE). Header updated by 1CatAI. See NOTICE.
 // SPDX-License-Identifier: Apache-2.0
 // 1Cat-vLLM 2.3.0 — L2 GEMM: Fused In-SMEM RMSNorm + FP8-QPN8 HMMA884 (K=1280,
 // M<=8, single-out or multi-out e.g. `q_norm -> wq_b (+ idx.wq_b)`).

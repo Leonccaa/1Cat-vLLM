@@ -1,3 +1,4 @@
+// 1CatRT distribution: LicenseRef-MITNC-1.0 (LICENSE). Header updated by 1CatAI. See NOTICE.
 // SPDX-License-Identifier: Apache-2.0
 // 1Cat-vLLM 2.2.1 — Polymorphic Zero-Unsafe MoE Expert Dispatch Block.
 // Resolves and executes MoE expert weights across FP8-Block, NVFP4 (RAW/QPN2/VEC4),

@@ -1,4 +1,5 @@
 #!/usr/bin/env bash
+# 1CatRT distribution: LicenseRef-MITNC-1.0 (LICENSE). Header updated by 1CatAI. See NOTICE.
 # SPDX-License-Identifier: Apache-2.0
 # Live regression for Muse-Glimmer 1.5 30B NVFP4, TP4, FP16 KV, dynamic DFlash-2 K<=7.
 # Run against an idle local server with at least four slots. The shorter

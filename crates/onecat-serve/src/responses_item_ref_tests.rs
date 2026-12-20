@@ -1,3 +1,4 @@
+// 1CatRT distribution: LicenseRef-MITNC-1.0 (LICENSE). Header updated by 1CatAI. See NOTICE.
 // SPDX-License-Identifier: Apache-2.0
 // 1Cat-vLLM 2.3.0 — Unit tests for RSI-0038 `/v1/responses` `item_reference` resolution,
 // store scoping, TTL/LRU eviction, `store=false`, and explicit-backfill rendering parity.

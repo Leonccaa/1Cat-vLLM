@@ -1,3 +1,4 @@
+// 1CatRT distribution: LicenseRef-MITNC-1.0 (LICENSE). Header updated by 1CatAI. See NOTICE.
 // SPDX-License-Identifier: Apache-2.0
 // onecat-loc-exempt: Cohesive standard, Jump-Forward, PP-Spec, and MTP/DFlash2 step commit & ITL telemetry
 // 1Cat-vLLM 2.3.1 — Fast Integer Commit, Overlapped Detok Flush, PP Spec & MTP/DFlash2 Commit Paths.

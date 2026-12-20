@@ -1,3 +1,4 @@
+// 1CatRT distribution: LicenseRef-MITNC-1.0 (LICENSE). Header updated by 1CatAI. See NOTICE.
 // SPDX-License-Identifier: Apache-2.0
 // 1Cat-vLLM 2.3.0 — L2 SSM / Gated DeltaProduct (GDP) Chunkwise Parallel
 // WY-Representation Volta SM70 HMMA884 Prefill (C=16, R=3, Dk=128, Dv=64).

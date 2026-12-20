@@ -1,3 +1,4 @@
+// 1CatRT distribution: LicenseRef-MITNC-1.0 (LICENSE). Header updated by 1CatAI. See NOTICE.
 // SPDX-License-Identifier: Apache-2.0
 // 1Cat-vLLM 2.0.0 — L2 Attention: Pure-SM70 v37 Fused FlashAttention-2
 // 128x128 D=256 (4x2 Warps, 1 CTA/SM, <= 64 KiB Dynamic SMEM + 64 KiB Private

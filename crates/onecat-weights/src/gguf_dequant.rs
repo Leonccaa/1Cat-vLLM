@@ -1,3 +1,4 @@
+// 1CatRT distribution: LicenseRef-MITNC-1.0 (LICENSE). Header updated by 1CatAI. See NOTICE.
 // SPDX-License-Identifier: Apache-2.0
 // 1Cat-vLLM 2.1.0 — Pure-Rust bit-exact IEEE 754 FP16/BF16 converters and
 // full 15-format GGML/GGUF CPU dequantizers (Q4_0, Q8_0, Q2_K..Q6_K, IQ1_M..IQ4_XS).

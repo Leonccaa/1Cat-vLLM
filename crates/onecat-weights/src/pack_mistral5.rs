@@ -1,3 +1,4 @@
+// 1CatRT distribution: LicenseRef-MITNC-1.0 (LICENSE). Header updated by 1CatAI. See NOTICE.
 // SPDX-License-Identifier: Apache-2.0
 // 1Cat-vLLM 2.3.0 — Pure-Rust parallel streaming `.1cw` v1 packer for Mistral 5 (NemoChonk):
 // MXFP4/NVFP4 LatentMoE (512E), 32L GDP linear attention, 8L DSA sparse attention, 4L Dense FFN,

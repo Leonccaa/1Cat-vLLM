@@ -1,3 +1,4 @@
+// 1CatRT distribution: LicenseRef-MITNC-1.0 (LICENSE). Header updated by 1CatAI. See NOTICE.
 // SPDX-License-Identifier: Apache-2.0
 // 1Cat-vLLM 2.0.0 — DFlash2 & standalone MTP post-verify sync, prefill sync dispatch,
 // and GDN deferred replay commit (safe Rust).

@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
-# SPDX-License-Identifier: Apache-2.0
+# SPDX-License-Identifier: LicenseRef-MITNC-1.0 AND Apache-2.0
+# Modified by 1CatAI for distribution under MITNC-1.0. See LICENSE and NOTICE.
 # Sync local 1Cat-vLLM V2 sources to a remote SM70 (Tesla V100) host over SSH
 # and build lib1cat_sm70.so + CTests + PTX/ELF hygiene gates + Rust `onecat`.
 #
@@ -47,7 +48,7 @@ EOS
 rsync -az --delete --exclude 'build/' csrc/sm70 "${host}:${REMOTE_SRC}/csrc/"
 rsync -az --delete --exclude 'target/' crates "${host}:${REMOTE_SRC}/"
 rsync -az --delete tools/v2 "${host}:${REMOTE_SRC}/tools/"
-rsync -az LICENSE NOTICE rust-toolchain.toml "${host}:${REMOTE_SRC}/"
+rsync -az LICENSE NOTICE LICENSES rust-toolchain.toml "${host}:${REMOTE_SRC}/"
 
 echo "=== 2. Building lib1cat_sm70.so + CTests + Audit Gates + Rust onecat on $host ==="
 ssh "$host" bash -s -- \
@@ -99,7 +100,9 @@ echo "--- [G] Smoke: onecat doctor ---"
 LD_LIBRARY_PATH="$BUILD/cpp:${LD_LIBRARY_PATH:-}" "$BUILD/cargo-target/release/onecat" doctor
 
 echo "--- [H] Publish unified v2 binaries to $BIN_OUT ---"
-mkdir -p "$BIN_OUT"
+mkdir -p "$BIN_OUT/LICENSES"
+install -m 0644 "$SRC/LICENSE" "$SRC/NOTICE" "$BIN_OUT/"
+install -m 0644 "$SRC/LICENSES/Apache-2.0.txt" "$BIN_OUT/LICENSES/"
 cp -f "$BUILD/cpp/lib1cat_sm70.so" "$BIN_OUT/lib1cat_sm70.so.tmp"
 cp -f "$BUILD/cargo-target/release/onecat" "$BIN_OUT/onecat.tmp"
 mv -f "$BIN_OUT/lib1cat_sm70.so.tmp" "$BIN_OUT/lib1cat_sm70.so"

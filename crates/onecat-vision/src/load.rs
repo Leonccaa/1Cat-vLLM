@@ -1,3 +1,4 @@
+// 1CatRT distribution: LicenseRef-MITNC-1.0 (LICENSE). Header updated by 1CatAI. See NOTICE.
 // SPDX-License-Identifier: Apache-2.0
 // 1Cat-vLLM 2.0.0 — WeightArena VisionTower auto-loader, exact Qwen3/3.5/4-VL
 // 2D learned pos_embed bilinear interpolation, and HF vision metadata resolver.

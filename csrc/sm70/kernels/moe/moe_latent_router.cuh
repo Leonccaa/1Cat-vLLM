@@ -1,3 +1,4 @@
+// 1CatRT distribution: LicenseRef-MITNC-1.0 (LICENSE). Header updated by 1CatAI. See NOTICE.
 // SPDX-License-Identifier: Apache-2.0
 // 1Cat-vLLM 2.3.0 — L2 SM70 Fused Sigmoid+Bias Top-K Router & Route Planners
 // for LatentMoE (M <= 6 ultra-low-latency 4-warp/tok + M <= 32 1-warp/tok

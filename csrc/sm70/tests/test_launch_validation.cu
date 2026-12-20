@@ -1,3 +1,4 @@
+// 1CatRT distribution: LicenseRef-MITNC-1.0 (LICENSE). Header updated by 1CatAI. See NOTICE.
 // SPDX-License-Identifier: Apache-2.0
 // Launch-time device validation: the once-per-device kernel attribute helper reports a failed call
 // (without leaving its error behind) and retries it, the SM-count queries return the count of the

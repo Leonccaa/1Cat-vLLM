@@ -1,6 +1,32 @@
+1CatRT
+Copyright (c) 2025-2026 1CatAI and contributors
+1CatRT as a whole is distributed under the MIT + NO CLAUDE License
+(MITNC-1.0, LicenseRef-MITNC-1.0). See LICENSE for the full terms.
+
+Clarification for Claude Code users (Section 2(c) of LICENSE)
+Using Claude Code alone does not make an independent user an excluded
+party. Users may connect Claude Code to 1CatRT for their own non-Anthropic
+purposes. This does not grant Anthropic or its affiliates any rights in
+the work.
+
+================================================================================
+Included source material and attributions
+================================================================================
+
+Source components identified as Apache-2.0 retain their own terms. The full
+Apache License, Version 2.0 is in LICENSES/Apache-2.0.txt. Component notices
+identify the rights applicable to those materials independently of the
+license for the 1CatRT distribution as a whole.
+
 1CatRT (formerly 1Cat-vLLM V2)
 Copyright (c) 2025-2026 1CatAI and contributors
-Licensed under the Apache License, Version 2.0 (see LICENSE).
+
+vLLM project material
+Copyright contributors to the vLLM project
+https://github.com/vllm-project/vllm
+The Gemma 4 MTP and vision implementations in onecat-models and onecat-vision
+include ports of vLLM-based code. See the source comments for provenance.
+1CatAI adapted the implementation for the Rust and SM70 runtime.
 
 ================================================================================
 1. GGML / llama.cpp Lookup Tables (MIT License)
@@ -44,8 +70,8 @@ libraries.
 When portable binary archives are built with `tools/v2/package_release.sh`
 (or `--bundle-cuda`), the resulting archive includes NVIDIA CUDA 12 runtime
 shared libraries (`libcudart.so.12`, `libcublas.so.12`, `libcublasLt.so.12`).
-Those NVIDIA binary files are NOT licensed under Apache-2.0; their use and
-redistribution are subject to the NVIDIA CUDA Toolkit End User License
+Use and redistribution of those NVIDIA binaries are subject to the
+NVIDIA CUDA Toolkit End User License
 Agreement (EULA), Attachment A (Redistributable Code):
 https://docs.nvidia.com/cuda/eula/index.html
 

@@ -1,3 +1,4 @@
+// 1CatRT distribution: LicenseRef-MITNC-1.0 (LICENSE). Header updated by 1CatAI. See NOTICE.
 // SPDX-License-Identifier: Apache-2.0
 // 1Cat-vLLM 2.3.0 — L0/L1 Hardware SM Partitioning via CUDA 12.5+ Green Contexts.
 // Dynamically loads CUDA Driver API symbols via dlopen("libcuda.so.1") so

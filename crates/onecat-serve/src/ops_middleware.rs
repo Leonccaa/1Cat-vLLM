@@ -1,3 +1,4 @@
+// 1CatRT distribution: LicenseRef-MITNC-1.0 (LICENSE). Header updated by 1CatAI. See NOTICE.
 // SPDX-License-Identifier: Apache-2.0
 // 1Cat-vLLM 2.0.0 — Production ops middleware (Bearer/x-api-key auth, body limit, 429 backpressure,
 // request timeout helpers, /ready graceful SIGTERM drain, X-Request-Id & structured tracing).

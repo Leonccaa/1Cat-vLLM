@@ -1,3 +1,4 @@
+// 1CatRT distribution: LicenseRef-MITNC-1.0 (LICENSE). Header updated by 1CatAI. See NOTICE.
 // SPDX-License-Identifier: Apache-2.0
 // 1Cat-vLLM 2.0.0 — L2 SSM/GDN Common Device Helpers & Internal Launchers.
 // STRICT HYGIENE: Zero Torch / ATen / c10 / Python headers. Zero env-var

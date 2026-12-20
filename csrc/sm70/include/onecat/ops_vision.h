@@ -1,3 +1,4 @@
+// 1CatRT distribution: LicenseRef-MITNC-1.0 (LICENSE). Header updated by 1CatAI. See NOTICE.
 // SPDX-License-Identifier: Apache-2.0
 // 1Cat-vLLM 2.0.0 — L2 Vision Tower (ViT Patchify, LayerNorm, GELU, 2D RoPE,
 // Varlen Flash SDPA, Spatial Merge, Multimodal Scatter) SM70 Kernel C ABI.

@@ -88,7 +88,7 @@ flowchart TD
 
 ### 2.3 工具链目录（`tools/v2/`）
 - [`tools/v2/check_v2_hygiene.sh`](../../tools/v2/check_v2_hygiene.sh)：全自动源码（18 项，含内网/NAS 路径泄漏门禁）+ 格式 + Clippy + 符号对齐 + ELF 检查门禁。
-- [`tools/v2/package_release.sh`](../../tools/v2/package_release.sh)：打包零 `LD_LIBRARY_PATH` 的 Linux SM70 发行包（支持 `--thin` 纯 Apache-2.0 包与 `--bundle-cuda` 便携包）。
+- [`tools/v2/package_release.sh`](../../tools/v2/package_release.sh)：打包零 `LD_LIBRARY_PATH` 的 Linux SM70 发行包（支持 `--thin` 精简包与 `--bundle-cuda` 便携包）。
 - [`tools/v2/remote_build_sm70.sh`](../../tools/v2/remote_build_sm70.sh)：可选的远程 SSH V100 节点同步与增量编译脚本（路径全部支持 `ONECAT_REMOTE_*` 环境变量配置）。
 
 ---
@@ -253,3 +253,5 @@ bash tools/v2/check_v2_hygiene.sh --check-elf crates/target/release
 | **`v2.3` 开发版（ABI 20301）** | 单独验证算子、模型和部署 | 新增 GeGLU 量化路径、Inkling-2 TensorCore prefill、QSA/PLE 与 SConv 的 L2 状态、按请求采样和 LoRA 缓存隔离。PP 已传递掩码、偏置和 logprobs，掩码或 logprobs 走普通解码。DP 路由支持 KV 压力和热增删。音频已接入 WAV/Log-Mel 前端，尚缺模型编码器。后端查询目前仅有 SM70 实现。 | 使用 `tools/v2/nightly_v100.sh` 区分固定步长基准和在线四题验证。多机 PP、新模型全量质量矩阵与 Docker 产物需分别验收。 |
 | **`v2.4`（中期：多机 EP 与量化注册表）** | 面向大集群高吞吐部署与统一量化自校准 | 1. **跨节点 Expert Parallelism**：在 `onecat-engine/pp_worker` 补齐跨机 All-to-All EP 通信与大 MoE 路由均衡。<br/>2. **统一量化 GEMM 分发注册表**：在 `onecat-models/blocks/dense_ops.rs` 内统一管理 FP16/BF16/FP8/NVFP4/WNA16/GGUF 的 shape 选核表与离线自校准。<br/>3. **完整视频帧与实时音频流式多模态**：在 `onecat-vision` 零 `unsafe` 基础上扩展视频帧抽样与流式音频编码。 | 不做混批破坏吞吐下限；所有新策略统一进入 `SM70ExecutionPlan` |
 | **`v3.0`（长期：多 GPU 架构平台化）** | 复用 100% Rust 引擎层扩展至 SM80/SM89/SM90 | 基于已落地的 `ArchBackend` / `BackendCapabilities` 插件契约与纯 C ABI，按需挂载 `lib1cat_sm70.so`、`lib1cat_sm80.so`、`lib1cat_sm89.so`、`lib1cat_sm90.so`（FP8 TensorCore / TMA / WGMMA），保持 10 个 Rust crate 100% 复用。 | C ABI 保持向后兼容与能力族命名；各架构后端互不污染 |
+
+<!-- Modified by 1CatAI for the 1CatRT distribution. See LICENSE and NOTICE. -->

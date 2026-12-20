@@ -1,3 +1,4 @@
+// 1CatRT distribution: LicenseRef-MITNC-1.0 (LICENSE). Header updated by 1CatAI. See NOTICE.
 // SPDX-License-Identifier: Apache-2.0
 // 1Cat-vLLM 2.3.0 — Exact pre-load Qwen4-MoE / Flash-Next VRAM budget mirror of
 // `onecat_models::qwen4_moe::buffers::compute_qwen4_kv_budget` (pure Rust, zero FFI).

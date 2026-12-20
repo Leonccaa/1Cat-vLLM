@@ -1,3 +1,4 @@
+// 1CatRT distribution: LicenseRef-MITNC-1.0 (LICENSE). Header updated by 1CatAI. See NOTICE.
 // SPDX-License-Identifier: Apache-2.0
 // 1Cat-vLLM 2.0.0 — L2 Speculative Draft Fused SM70 Kernels:
 //   - onecat_spec_conv_prepare_pack: prepacks grouped-conv kernel_projection

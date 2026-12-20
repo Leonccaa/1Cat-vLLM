@@ -1,3 +1,4 @@
+// 1CatRT distribution: LicenseRef-MITNC-1.0 (LICENSE). Header updated by 1CatAI. See NOTICE.
 // SPDX-License-Identifier: Apache-2.0
 // 1Cat-vLLM 2.3.0 — Regression tests for RSI-0024 (`tool_choice: "none"` template/mask isolation)
 // and RSI-0029 (`SingleToolStopMask` & tool grammar handling of embedded `</tool_call>` tags).

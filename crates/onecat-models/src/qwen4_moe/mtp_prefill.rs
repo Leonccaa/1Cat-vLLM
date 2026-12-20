@@ -1,3 +1,4 @@
+// 1CatRT distribution: LicenseRef-MITNC-1.0 (LICENSE). Header updated by 1CatAI. See NOTICE.
 // SPDX-License-Identifier: Apache-2.0
 // 1Cat-vLLM 2.0.0 — Lossless 1-layer standalone MTP prefill fast path (KV + QSA indexer only
 // on non-final tokens; attention + MoE + LM head strictly on output-producing final tokens).

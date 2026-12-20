@@ -1,3 +1,4 @@
+// 1CatRT distribution: LicenseRef-MITNC-1.0 (LICENSE). Header updated by 1CatAI. See NOTICE.
 // SPDX-License-Identifier: Apache-2.0
 // 1Cat-vLLM 2.3.0 — Pure-SM70 GPU DeepSeek-V4.1 32-Layer FP32-Residual ViT + 3x3 Aligner
 // (ZERO unsafe; reuses `onecat-ops::{linear, mhc, norm_hc, tensor, vision}` directly).

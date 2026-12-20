@@ -1,3 +1,4 @@
+// 1CatRT distribution: LicenseRef-MITNC-1.0 (LICENSE). Header updated by 1CatAI. See NOTICE.
 // SPDX-License-Identifier: Apache-2.0
 // Frozen RSI-0060 1077-token prefix-cache fixture and compact SHA-256 digest helper
 // (zero external crate dependencies; matches `issues/RSI-0060/repro.sh` byte-for-byte).

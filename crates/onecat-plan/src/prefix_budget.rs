@@ -1,3 +1,4 @@
+// 1CatRT distribution: LicenseRef-MITNC-1.0 (LICENSE). Header updated by 1CatAI. See NOTICE.
 // SPDX-License-Identifier: Apache-2.0
 //! Shared GPU snapshot sizing for preflight and post-load allocation.
 use crate::vram_budget::{GIB, MIB, TIGHT_POST_BASE_BYTES};

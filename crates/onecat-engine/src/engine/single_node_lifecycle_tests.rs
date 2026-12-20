@@ -1,3 +1,4 @@
+// 1CatRT distribution: LicenseRef-MITNC-1.0 (LICENSE). Header updated by 1CatAI. See NOTICE.
 // SPDX-License-Identifier: Apache-2.0
 // 1Cat-vLLM 2.3.1 — Deterministic RSI-0011 lifecycle & fatal worker fault tests:
 // fatal worker/scheduler exit immediately marks engine dead, terminates all in-flight/waiting

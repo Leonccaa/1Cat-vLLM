@@ -1,3 +1,4 @@
+// 1CatRT distribution: LicenseRef-MITNC-1.0 (LICENSE). Header updated by 1CatAI. See NOTICE.
 // SPDX-License-Identifier: Apache-2.0
 // 1Cat-vLLM 2.3.0 — Synthetic Safetensors unit tests for Mistral 5 (NemoChonk) `.1cw` packing:
 // TP1/TP2/TP4 shapes & dtypes, MXFP4 + NVFP4 experts, FP8 qscale_weight, GDP Householder sharding,

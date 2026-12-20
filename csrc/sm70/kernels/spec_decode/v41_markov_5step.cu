@@ -1,3 +1,4 @@
+// 1CatRT distribution: LicenseRef-MITNC-1.0 (LICENSE). Header updated by 1CatAI. See NOTICE.
 // SPDX-License-Identifier: Apache-2.0
 // 1Cat-vLLM 2.0.0 — L2 Speculative Decoding: Zero-Barrier Split-Step
 // 5-Step Markov Rank-256 Transition + 1-CTA Inline NVLink P2P-LL TP4 Argmax.

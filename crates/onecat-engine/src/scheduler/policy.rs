@@ -1,3 +1,4 @@
+// 1CatRT distribution: LicenseRef-MITNC-1.0 (LICENSE). Header updated by 1CatAI. See NOTICE.
 // SPDX-License-Identifier: Apache-2.0
 // onecat-loc-exempt: Cohesive SGLang-aligned scheduling policy, AdmissionWatermark, unified StepBudgetController, and ITL telemetry
 //! Unified SGLang-aligned scheduling policy, admission memory watermark, PP1/PP4 phase budget

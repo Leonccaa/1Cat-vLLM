@@ -1,3 +1,4 @@
+// 1CatRT distribution: LicenseRef-MITNC-1.0 (LICENSE). Header updated by 1CatAI. See NOTICE.
 // SPDX-License-Identifier: Apache-2.0
 // 1Cat-vLLM 2.2.1 — Unified Single-Pass SM70 Skinny MoE Pipeline (M = 1..=512, zero unsafe).
 // Covers FP8 QPN8 and NVFP4 (VEC4/QPN2) across Qwen4-35B (H=2048, I in {128,256,512}, E=256, K=8)

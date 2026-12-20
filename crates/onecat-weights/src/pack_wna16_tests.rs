@@ -1,3 +1,4 @@
+// 1CatRT distribution: LicenseRef-MITNC-1.0 (LICENSE). Header updated by 1CatAI. See NOTICE.
 // SPDX-License-Identifier: Apache-2.0
 // 1Cat-vLLM 2.1.0 — Unit tests for pure-Rust AWQ (`u4+zp`), GPTQ (`u4b8` + `g_idx` + `qzeros+1`),
 // Compressed-Tensors W8A16 (`u8b128`), TP=2 `.1cw` packing, and SM70 AWQ_QPN pre-packing.

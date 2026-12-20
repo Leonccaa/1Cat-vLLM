@@ -1,3 +1,4 @@
+// 1CatRT distribution: LicenseRef-MITNC-1.0 (LICENSE). Header updated by 1CatAI. See NOTICE.
 // SPDX-License-Identifier: Apache-2.0
 // 1Cat-vLLM 2.1.0 — L2 Unified WNA16 MoE (AWQ / GPTQ / W4A16 / W8A16) SM70.
 // Supports both Decode (M <= 16, warp-cooperative direct route execution) and

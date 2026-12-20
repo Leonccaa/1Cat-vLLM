@@ -1,3 +1,4 @@
+// 1CatRT distribution: LicenseRef-MITNC-1.0 (LICENSE). Header updated by 1CatAI. See NOTICE.
 // SPDX-License-Identifier: Apache-2.0
 // Embed $ORIGIN and $ORIGIN/../lib RUNPATH into the `onecat` executable so
 // co-located `lib1cat_sm70.so` (and bundled CUDA runtime libs) resolve with zero LD_LIBRARY_PATH.

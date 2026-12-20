@@ -1,3 +1,4 @@
+// 1CatRT distribution: LicenseRef-MITNC-1.0 (LICENSE). Header updated by 1CatAI. See NOTICE.
 // SPDX-License-Identifier: Apache-2.0
 // 1Cat-vLLM 2.0.0 — Pure-Rust HuggingFace Safetensors linear projection sharding & MLP fusion
 // (NVFP4 Compressed-Tensors/ModelOpt, FP8 block, Dense FP16/BF16/F32) matching `pack_1cw.py`.

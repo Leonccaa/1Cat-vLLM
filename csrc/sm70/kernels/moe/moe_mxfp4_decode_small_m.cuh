@@ -1,3 +1,4 @@
+// 1CatRT distribution: LicenseRef-MITNC-1.0 (LICENSE). Header updated by 1CatAI. See NOTICE.
 // SPDX-License-Identifier: Apache-2.0
 // 1Cat-vLLM 2.3.0 — L2 Small-M (M <= 8) SM70 MXFP4 QPN MoE & Split-K Router
 // Kernels (W13 KS=5 ZB32, W2 SG=4 W3 low-reg + fused shared fold, Router SK=5

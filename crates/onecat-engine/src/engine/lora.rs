@@ -1,3 +1,4 @@
+// 1CatRT distribution: LicenseRef-MITNC-1.0 (LICENSE). Header updated by 1CatAI. See NOTICE.
 // SPDX-License-Identifier: Apache-2.0
 //! An adapter is visible to requests only after every TP worker has installed it.
 use super::{OnecatEngine, WorkerCmd};

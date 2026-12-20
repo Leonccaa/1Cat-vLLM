@@ -1,3 +1,4 @@
+// 1CatRT distribution: LicenseRef-MITNC-1.0 (LICENSE). Header updated by 1CatAI. See NOTICE.
 // SPDX-License-Identifier: Apache-2.0
 //! How many paged KV blocks Muse-Glimmer gets once weights, drafter scratch and the ring are reserved.
 

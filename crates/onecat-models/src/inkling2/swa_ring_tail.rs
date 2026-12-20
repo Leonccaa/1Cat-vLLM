@@ -1,3 +1,4 @@
+// 1CatRT distribution: LicenseRef-MITNC-1.0 (LICENSE). Header updated by 1CatAI. See NOTICE.
 // SPDX-License-Identifier: Apache-2.0
 //! Window snapshots taken after the fact: the tail `[tokens - W, tokens)` of a slot whose ring
 //! has already moved on (an answer that just ended), copied before the slot is released.

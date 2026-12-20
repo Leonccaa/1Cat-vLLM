@@ -1,3 +1,4 @@
+// 1CatRT distribution: LicenseRef-MITNC-1.0 (LICENSE). Header updated by 1CatAI. See NOTICE.
 // SPDX-License-Identifier: Apache-2.0
 // 1Cat-vLLM 2.3.0 — Shared Volta SM70 DCP Helpers, HMMA884 D=256 SMEM/Loader
 // & Split-K Reduction Kernel (Dense + Sparse Union-Page).

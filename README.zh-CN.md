@@ -16,13 +16,11 @@
   <a href="https://1catai.com/results/2.0.0/"><img src="https://img.shields.io/badge/benchmarks-V100-9a4b00?style=flat-square" alt="V100 性能实测"></a>
   <img src="https://img.shields.io/badge/GPU-Tesla%20V100%20%7C%20SM70-3d6b0b?style=flat-square&logo=nvidia&logoColor=white" alt="Tesla V100 / SM70">
   <img src="https://img.shields.io/badge/CUDA-12.8-3d6b0b?style=flat-square" alt="CUDA 12.8">
-  <a href="rust-toolchain.toml"><img src="https://img.shields.io/badge/Rust-2024-b7410e?style=flat-square&logo=rust&logoColor=white" alt="Rust 2024"></a>
-  <a href="LICENSE"><img src="https://img.shields.io/badge/license-Apache--2.0-0969da?style=flat-square" alt="Apache-2.0"></a>
-  <a href="https://github.com/1CatAI/1CatRT/stargazers"><img src="https://img.shields.io/github/stars/1CatAI/1CatRT?style=flat-square&logo=github" alt="GitHub stars"></a>
+  <a href="https://github.com/1CatAI/1CatRT/blob/v2.0.0/rust-toolchain.toml"><img src="https://img.shields.io/badge/Rust-2024-b7410e?style=flat-square&logo=rust&logoColor=white" alt="Rust 2024"></a>
+  <a href="LICENSE"><img src="https://img.shields.io/badge/license-MITNC--1.0-b42318?style=flat-square" alt="MIT + NO CLAUDE (MITNC-1.0)"></a>
 </p>
 
 <p align="center">
-  <a href="https://github.com/1CatAI/1CatRT/releases/tag/v2.0.0"><img src="https://img.shields.io/badge/Release-GitHub-24292f?style=flat-square&logo=github&logoColor=white" alt="发布版本"></a>
   <a href="#加入社区"><img src="https://img.shields.io/badge/%E5%BE%AE%E4%BF%A1%E7%BE%A4-YM__isi-087a51?style=flat-square&logo=wechat&logoColor=white" alt="微信交流群"></a>
   <a href="https://discord.gg/JXg75npf3e"><img src="https://img.shields.io/badge/Discord-%E5%AE%98%E6%96%B9%E7%A4%BE%E5%8C%BA-4854c5?style=flat-square&logo=discord&logoColor=white" alt="Discord 官方社区"></a>
 </p>
@@ -31,22 +29,28 @@
 
 **四卡跑千问，整柜部署 DeepSeek。**
 
-1CatRT 2.0.0（原 1Cat-vLLM）是面向 NVIDIA Tesla V100（SM70）的开源推理引擎。Rust 2024 负责调度和缓存，**2,127 个 CUDA 内核**为 Volta 预编译，负责 GPU 计算。推理无需 Python、PyTorch、vLLM 或 Triton JIT。
+1CatRT（原 1Cat-vLLM）是为 NVIDIA Tesla V100（SM70）打造的推理引擎。Rust 2024 负责调度与缓存，预编译的 CUDA 内核在 Volta 上执行推理。运行时无需 Python、PyTorch、vLLM 或 Triton JIT。
 
-| 部署与显存 | 实测结果 |
+> **1CatRT 整体采用 [MITNC-1.0](LICENSE)，源码公开，允许商用。** 除 Anthropic 及第 2 条列明的相关主体外，个人和企业均可按许可免费部署、修改和分发 1CatRT。[许可说明](#项目许可) · [项目公告](ANNOUNCEMENT.zh-CN.md)
+>
+> **普通 Claude Code 用户不受影响。** 你可以继续用 Claude Code 连接 1CatRT，开发和调试自己的项目。
+
+[快速开始](#快速开始) · [开发进展](#开发进展) · [实机演示](#实机演示) · [引擎架构](#引擎架构) · [单卡与双卡](#单卡与双卡对照) · [质量验收](#质量验收) · [加入社区](#加入社区)
+
+| 部署与显存 | v2.0.0 实测 |
 | --- | --- |
 | [千问四卡机](#千问四卡机)<br>4 × 32 GB | **6.40 → 7.06 毫秒/轮**（单路）<br>Qwen4-35B-A3B NVFP4 搭配 DFlash2，上下文从 8K 增至 512K。 |
 | [千问四卡机](#千问四卡机)<br>4 × 16 GB | **总 KV 容量增加 37.3%**<br>Qwen4 使用环形缓存，每卡草稿 KV 占用减少 91.6%。 |
 | [DeepSeek 柜机](#deepseek-柜机)<br>16 × 32 GB | **1,347.9 tok/s**（32 路总输出）<br>18U 四节点运行 DeepSeek-V4.1-Flash，配置 512K 窗口。 |
 
-[快速开始](#快速开始) · [实机演示](#实机演示) · [引擎架构](#引擎架构) · [单卡与双卡](#单卡与双卡对照) · [质量验收](#质量验收) · [加入社区](#加入社区)
-
 ## 快速开始
+
+以下部署示例、架构图和发行测试数据对应 **v2.0.0 正式版**。社区测试与开发快照另行注明。
 
 **Ubuntu 22.04 / 24.04（x86_64）** 需要兼容 CUDA 12 的 NVIDIA 驱动。默认包自带 CUDA 运行库，安装脚本会校验压缩包的 SHA-256。
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/1CatAI/1CatRT/main/tools/v2/install.sh | sudo bash -s -- --version 2.0.0
+curl -fsSL https://raw.githubusercontent.com/1CatAI/1CatRT/v2.0.0/tools/v2/install.sh | sudo bash -s -- --version 2.0.0
 onecat --version
 onecat doctor
 ```
@@ -132,6 +136,16 @@ onecat doctor
 
 网关支持 OpenAI Chat Completions / Responses 和 Anthropic Messages，内置工具调用、MCP、动态 LoRA 与 Prometheus 监控（`/metrics`）。可接入 Claude Code、Cursor 和 Open WebUI。按上例启动后，OpenAI 兼容客户端的 API 地址为 `http://127.0.0.1:18000/v1`。
 
+## 开发进展
+
+[2.0.1 开发快照](https://github.com/1CatAI/1CatRT/blob/651a55f5cdd95c78b13f4ad3e6e8a390ddc46fae/RELEASE.md)（`651a55f`）包含以下改进。上面的安装命令下载 **v2.0.0 正式版**。
+
+- **模型**　新增 Mistral 5 Nano（95B-A7B，MXFP4）与 Muse-Glimmer 1.5（30B，NVFP4 / BF16）。前者支持 Pixtral 视觉输入，后者支持 TP2 / TP4 与 DFlash2。
+- **多机**　DeepSeek-V4.1 新增 PP2 × TP8 拓扑，适用于两台各有八张 V100 的服务器。
+- **显存与通信**　为 16 GB V100 预留更多运行时显存，优化 PCIe P2P 通信，修复部分工具调用解析问题。
+
+**升级时请成对替换** `onecat` 和 `lib1cat_sm70.so`。v2.0.0 的 C ABI 为 `20302`，上述开发快照为 [`20303`](https://github.com/1CatAI/1CatRT/blob/651a55f5cdd95c78b13f4ad3e6e8a390ddc46fae/csrc/sm70/include/onecat/types.h#L15)，两者不可混用。
+
 ## 实机演示
 
 <table>
@@ -153,7 +167,7 @@ onecat doctor
 
 ## 引擎架构
 
-**Rust 决定哪些请求一起算、哪些状态可以复用，CUDA 负责在 V100 上执行模型。** `onecat` 与 `lib1cat_sm70.so` 通过 C ABI `20302` 连接，升级时请成对替换。全部 **2,127 个 SM70 内核**通过 [`onecat audit-ptx --strict` 审计](https://github.com/1CatAI/1CatRT/releases/tag/v2.0.0)，`max_lmem = 0 B`。
+**v2.0.0** · **Rust 决定哪些请求一起算、哪些状态可以复用，CUDA 负责在 V100 上执行模型。** `onecat` 与 `lib1cat_sm70.so` 通过 C ABI `20302` 连接，升级时请成对替换。全部 **2,127 个 SM70 内核**通过 [`onecat audit-ptx --strict` 审计](https://github.com/1CatAI/1CatRT/releases/tag/v2.0.0)，`max_lmem = 0 B`。
 
 [![1CatRT 引擎架构与模块分布。10 个 Rust 模块通过 C ABI 调用 V100 SM70 原生 CUDA 后端，底部展示请求从接入到流式返回的五个步骤。](docs/assets/1catrt-architecture.zh-CN.png)](docs/assets/1catrt-architecture.zh-CN.png)
 
@@ -317,7 +331,7 @@ Qwen4-35B-A3B NVFP4 搭配 DFlash2，上下文从 8K 增至 512K，每轮解码�
 | 2 张 | 159.7 tok/s | 11,611 tok/s | 1.62× |
 | **4 张** | **314.9 tok/s** | **20,662 tok/s** | **3.20×** |
 
-[原始 TP1 / TP2 / TP4 测试](https://github.com/1CatAI/1CatRT/blob/89191659dc4181f36461dd80dd1db71ca9bf672e/README.zh-CN.md?plain=1#L220-L230)使用旧版 Python 引擎。上表只比较同版本下的卡数差异。
+[原始 TP1 / TP2 / TP4 测试](https://github.com/1CatAI/1CatRT/blob/89191659dc4181f36461dd80dd1db71ca9bf672e/README.zh-CN.md?plain=1#L220-L230)使用1Cat-vLLM 的 Python 引擎。上表只比较同版本下的卡数差异。
 
 </details>
 
@@ -327,15 +341,27 @@ Qwen4-35B-A3B NVFP4 搭配 DFlash2，上下文从 8K 增至 512K，每轮解码�
 - [DeepSeek 工具调用](https://github.com/1CatAI/1CatRT/pull/1875) · 并发压测通过 **576/576** 次。[282K 与 378K 多轮代码审查](https://github.com/1CatAI/1CatRT/pull/1921)均找回全部预埋信息，未出现重复生成循环。
 - [发行验收](https://github.com/1CatAI/1CatRT/releases/tag/v2.0.0) · 54 轮回归未发现 P0 故障。Ubuntu 24.04 实机通过 9 组 SM70 CTest，Ubuntu 22.04 容器完成安装与动态依赖检查。
 
+## 项目许可
+
+1CatRT 整体采用 **[MIT + NO CLAUDE License（MITNC-1.0）](LICENSE)**，以源码可用的方式发布。许可不向 Anthropic 及第 2(a) 条定义的相关主体授予使用权，包括抓取、训练、蒸馏、评测和商业使用。
+
+**可以商用吗？** 可以。未被排除的个人和企业可按许可免费部署、修改、集成和销售 1CatRT，也可以提供付费推理 API。模型权重、第三方代码和 NVIDIA 运行库适用各自的条款。
+
+**可以使用 Claude Code 吗？** 可以。根据第 2(c) 条，仅使用 Claude Code 不会让你成为“被排除方”。独立用户可以为自己或所在团队的项目使用 Claude Code，前提是用途与 Anthropic 及其关联方无关。这不会赋予 Anthropic 留存代码、训练、蒸馏或评测的权利。
+
+**分发时要保留什么？** 作品副本或其实质部分须附版权声明、许可声明和第 2 条。再分发、再许可和衍生作品须延续第 2 条的限制。不得向被排除方再许可、转让、出售或在明知对方身份的情况下提供受限材料。
+
+[英文原文](LICENSE) · [中文参考译文](LICENSE.zh-CN.md) · [随附组件与署名](NOTICE) · [许可公告](ANNOUNCEMENT.zh-CN.md)
+
 ## 加入社区
 
-扫码加入 **1CatRT 开源交流群 10**，或[加入 1CatAI 官方 Discord](https://discord.gg/JXg75npf3e)，交流 V100 部署与模型适配。群码失效后，可添加微信 `YM_isi`，备注 **1CatRT** 获取邀请。
+扫码加入 **1CatRT 交流群 10**，或[加入 1CatAI 官方 Discord](https://discord.gg/JXg75npf3e)，交流 V100 部署与模型适配。群码失效后，可添加微信 `YM_isi`，备注 **1CatRT** 获取邀请。
 
 <table align="center">
 <tr>
 <td align="center" width="50%" valign="top">
-<b>1CatRT 开源交流群 10</b><br>
-<a href="docs/assets/wechat-group-qr-10-20261218.jpg"><img src="docs/assets/wechat-group-qr-10-20261218.jpg" alt="1CatRT 开源交流群 10 微信二维码" width="206"></a><br>
+<b>1CatRT 交流群 10</b><br>
+<a href="docs/assets/wechat-group-qr-10-20261218.jpg"><img src="docs/assets/wechat-group-qr-10-20261218.jpg" alt="1CatRT 交流群 10 微信二维码" width="206"></a><br>
 <sub>请在 2026 年 12 月 25 日前扫码</sub>
 </td>
 <td align="center" width="50%" valign="top">
@@ -354,6 +380,8 @@ Qwen4-35B-A3B NVFP4 搭配 DFlash2，上下文从 8K 增至 512K，每轮解码�
 
 感谢 [@yangzhuxinyzx](https://github.com/yangzhuxinyzx)、[@TCat2003](https://github.com/TCat2003)、[@kabishou11](https://github.com/kabishou11)、[@youyoulyz](https://github.com/youyoulyz)、[@Jozkah](https://github.com/Jozkah) 和参与实测、排障与反馈的社区成员。
 
-[模型支持与验收](RELEASE.md#verification-status-matrix) · [部署指南](docs/sm70_deployment_guide.md) · [架构与源码](docs/design/v2-codebase-guide-and-roadmap.md) · [更新日志](CHANGELOG.md)
+[模型支持与验收](https://github.com/1CatAI/1CatRT/blob/v2.0.0/RELEASE.md#verification-status-matrix) · [部署指南](https://github.com/1CatAI/1CatRT/blob/v2.0.0/docs/sm70_deployment_guide.md) · [架构与源码](docs/design/v2-codebase-guide-and-roadmap.md) · [更新日志](CHANGELOG.md)
 
-[Discord](https://discord.gg/JXg75npf3e) · [GitHub Issues](https://github.com/1CatAI/1CatRT/issues) · [贡献指南](https://github.com/1CatAI/1CatRT/blob/main/CONTRIBUTING.md) · [Apache 2.0](https://github.com/1CatAI/1CatRT/blob/main/LICENSE) · [第三方声明](https://github.com/1CatAI/1CatRT/blob/main/NOTICE)
+[Discord](https://discord.gg/JXg75npf3e) · [GitHub Issues](https://github.com/1CatAI/1CatRT/issues) · [贡献指南](CONTRIBUTING.md) · [MITNC-1.0](LICENSE) · [第三方声明](NOTICE)
+
+<!-- 1CatAI modified this guide for the 1CatRT distribution. See LICENSE and NOTICE. -->

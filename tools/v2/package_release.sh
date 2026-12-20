@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
-# SPDX-License-Identifier: Apache-2.0
+# SPDX-License-Identifier: LicenseRef-MITNC-1.0 AND Apache-2.0
+# Modified by 1CatAI for distribution under MITNC-1.0. See LICENSE and NOTICE.
 # Build zero-LD_LIBRARY_PATH Linux x86_64 SM70 release archives for 1CatRT
 # (tarball `.tar.gz` + `.sha256`, and optional Debian/Ubuntu `.deb` + `.sha256`).
 #
@@ -9,7 +10,7 @@
 #       with only the NVIDIA driver. Redistribution of those NVIDIA libraries
 #       is governed by the NVIDIA CUDA Toolkit EULA (see NOTICE).
 #   --thin / --no-cuda-libs: omits NVIDIA proprietary CUDA shared libraries so
-#       public redistributions contain only Apache-2.0 1CatRT binaries (target
+#       the archive contains the 1CatRT runtime without NVIDIA libraries (target
 #       host must provide CUDA 12 runtime libraries).
 #   --deb: additionally builds an Ubuntu/Debian amd64 `.deb` package alongside
 #       the `.tar.gz` archive (requires `dpkg-deb`).
@@ -25,7 +26,7 @@ Defaults:
   OUT_DIR = ./dist
 
 Options:
-  --thin, --no-cuda-libs   Omit NVIDIA CUDA 12 shared libraries (pure Apache-2.0 bundle)
+  --thin, --no-cuda-libs   Omit NVIDIA CUDA 12 shared libraries
   --bundle-cuda            Bundle CUDA 12 runtime shared libraries (default; subject to NVIDIA CUDA EULA)
   --deb                    Also build a Debian/Ubuntu amd64 `.deb` installer package
   -h, --help               Show this help message
@@ -102,6 +103,7 @@ mkdir -p "$STAGE/bundle/bin" "$STAGE/bundle/lib" "$OUT_DIR"
 install -m 0755 "$BIN_SRC" "$STAGE/bundle/bin/onecat"
 install -m 0755 "$LIB_SRC" "$STAGE/bundle/lib/lib1cat_sm70.so"
 install -m 0644 "$ROOT/LICENSE" "$ROOT/NOTICE" "$STAGE/bundle/"
+install -Dm 0644 "$ROOT/LICENSES/Apache-2.0.txt" "$STAGE/bundle/LICENSES/Apache-2.0.txt"
 
 # Strip any build-host absolute RPATH/RUNPATH so distributed binaries resolve strictly via $ORIGIN.
 if command -v patchelf >/dev/null 2>&1; then
@@ -160,12 +162,12 @@ This portable archive bundles NVIDIA CUDA 12 runtime shared libraries:
   - lib/libcublas.so.12
   - lib/libcublasLt.so.12
 
-These NVIDIA binary files are NOT licensed under Apache-2.0. Their use and
-redistribution are governed by the NVIDIA CUDA Toolkit End User License
+Use and redistribution of these NVIDIA binaries are governed by the
+NVIDIA CUDA Toolkit End User License
 Agreement (EULA), including Attachment A (Redistributable Code):
   https://docs.nvidia.com/cuda/eula/index.html
 
-If you require a pure Apache-2.0 archive without NVIDIA proprietary binaries,
+For an archive without NVIDIA proprietary binaries,
 build a thin bundle with `package_release.sh --thin` and install the CUDA 12
 runtime libraries directly from NVIDIA on the target host.
 EOF
@@ -189,6 +191,7 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 RUNTIME_DIR="$PREFIX/lib/1catrt"
 mkdir -p "$PREFIX/bin" "$RUNTIME_DIR/bin" "$RUNTIME_DIR/lib" "$PREFIX/share/licenses/1catrt"
 install -m 0644 "$SCRIPT_DIR/LICENSE" "$SCRIPT_DIR/NOTICE" "$PREFIX/share/licenses/1catrt/"
+install -Dm 0644 "$SCRIPT_DIR/LICENSES/Apache-2.0.txt" "$PREFIX/share/licenses/1catrt/LICENSES/Apache-2.0.txt"
 if [[ -f "$SCRIPT_DIR/CUDA_EULA_NOTICE.txt" ]]; then
   install -m 0644 "$SCRIPT_DIR/CUDA_EULA_NOTICE.txt" "$PREFIX/share/licenses/1catrt/"
 fi
@@ -210,10 +213,10 @@ chmod 0755 "$STAGE/$PKG_NAME/install.sh"
   cd "$STAGE/$PKG_NAME"
   if [[ "$BUNDLE_CUDA" -eq 1 ]]; then
     env -u LD_LIBRARY_PATH bin/onecat --version
-    sha256sum bin/onecat lib/*.so* install.sh LICENSE NOTICE CUDA_EULA_NOTICE.txt > SHA256SUMS
+    sha256sum bin/onecat lib/*.so* install.sh LICENSE NOTICE LICENSES/Apache-2.0.txt CUDA_EULA_NOTICE.txt > SHA256SUMS
   else
     bin/onecat --version
-    sha256sum bin/onecat lib/*.so* install.sh LICENSE NOTICE > SHA256SUMS
+    sha256sum bin/onecat lib/*.so* install.sh LICENSE NOTICE LICENSES/Apache-2.0.txt > SHA256SUMS
   fi
 )
 
@@ -231,7 +234,7 @@ if [[ "$BUILD_DEB" -eq 1 ]]; then
   else
     DEB_PKG="1catrt-thin"
     DEB_CONFLICTS="1catrt"
-    DEB_DESC="1CatRT SM70 (Tesla V100) LLM inference engine (Apache-2.0 thin; host CUDA 12)"
+    DEB_DESC="1CatRT SM70 (Tesla V100) LLM inference engine (thin build, host CUDA 12)"
   fi
   DEB_ROOT="$STAGE/deb-${DEB_PKG}"
   mkdir -p "$DEB_ROOT/DEBIAN" \
@@ -248,6 +251,7 @@ if [[ "$BUILD_DEB" -eq 1 ]]; then
   chmod 0755 "$DEB_ROOT/usr/lib/1catrt/lib/lib1cat_sm70.so"
   ln -sfn "../lib/1catrt/bin/onecat" "$DEB_ROOT/usr/bin/onecat"
   install -m 0644 "$STAGE/$PKG_NAME/LICENSE" "$STAGE/$PKG_NAME/NOTICE" "$DEB_ROOT/usr/share/doc/1catrt/"
+  install -Dm 0644 "$STAGE/$PKG_NAME/LICENSES/Apache-2.0.txt" "$DEB_ROOT/usr/share/doc/1catrt/LICENSES/Apache-2.0.txt"
   if [[ -f "$STAGE/$PKG_NAME/CUDA_EULA_NOTICE.txt" ]]; then
     install -m 0644 "$STAGE/$PKG_NAME/CUDA_EULA_NOTICE.txt" "$DEB_ROOT/usr/share/doc/1catrt/"
   fi

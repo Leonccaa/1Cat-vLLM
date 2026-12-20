@@ -1,3 +1,4 @@
+// 1CatRT distribution: LicenseRef-MITNC-1.0 (LICENSE). Header updated by 1CatAI. See NOTICE.
 // SPDX-License-Identifier: Apache-2.0
 // 1Cat-vLLM 2.1.0 — Embedding Pooling, Matryoshka Truncation, Exact L2 Normalization
 // and IEEE-754 Little-Endian Base64 Codec (Zero Unsafe, Zero Production Panics).

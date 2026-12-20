@@ -1,3 +1,4 @@
+// 1CatRT distribution: LicenseRef-MITNC-1.0 (LICENSE). Header updated by 1CatAI. See NOTICE.
 // SPDX-License-Identifier: Apache-2.0
 // 1Cat-vLLM 2.2.1 — `ModelRunner` Implementation for `Gemma4Rank` (CUDA Graph Capture/Replay,
 // Dual-Arena HiCache KV DMA, Q-Only MTP / N-gram Speculation, and Real GPU Embeddings).

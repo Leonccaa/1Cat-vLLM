@@ -1,3 +1,4 @@
+// 1CatRT distribution: LicenseRef-MITNC-1.0 (LICENSE). Header updated by 1CatAI. See NOTICE.
 // SPDX-License-Identifier: Apache-2.0
 // 1Cat-vLLM 2.0.0 — Internal SM70 NVFP4 QPN2 decode & Stream-K building blocks.
 // Solely owned by nvfp4_qpn2_sota.cu and nvfp4_direct_push.cu.

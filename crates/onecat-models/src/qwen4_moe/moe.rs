@@ -1,3 +1,4 @@
+// 1CatRT distribution: LicenseRef-MITNC-1.0 (LICENSE). Header updated by 1CatAI. See NOTICE.
 // SPDX-License-Identifier: Apache-2.0
 // 1Cat-vLLM 2.0.0 — Qwen4-MoE Polymorphic MLP / MoE (FP8, NVFP4, Dense FP16/BF16, WNA16, GGUF)
 // & Shared Expert + post-MLP HC combine (safe Rust).

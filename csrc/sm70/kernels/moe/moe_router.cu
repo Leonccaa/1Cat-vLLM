@@ -1,3 +1,4 @@
+// 1CatRT distribution: LicenseRef-MITNC-1.0 (LICENSE). Header updated by 1CatAI. See NOTICE.
 // SPDX-License-Identifier: Apache-2.0
 // 1Cat-vLLM 2.0.0 — L2 MoE Top-K Router & Single-Launch Fused
 // Router + SharedUp + RoutePlan (E=256, H=2048, topk=8, I_sh in {128,256,512},

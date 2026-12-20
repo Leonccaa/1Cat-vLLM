@@ -1,3 +1,4 @@
+// 1CatRT distribution: LicenseRef-MITNC-1.0 (LICENSE). Header updated by 1CatAI. See NOTICE.
 // SPDX-License-Identifier: Apache-2.0
 // 1Cat-vLLM 2.3.0 — L2 Attention: Zero-Barrier NVLink LL Super-Fused DCP=4
 // MLA Kernels (LocalH=8, D=512, M<=10, SM70 Volta AOT):

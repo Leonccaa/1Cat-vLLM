@@ -1,3 +1,4 @@
+// 1CatRT distribution: LicenseRef-MITNC-1.0 (LICENSE). Header updated by 1CatAI. See NOTICE.
 // SPDX-License-Identifier: Apache-2.0
 // 1Cat-vLLM 2.0.0 — Standalone Qwen4 / Flash-Next MTP CUDA Graph capture setup,
 // Split-Verify / Short-Verify pre-capture, and shared GPU draft step runner (safe Rust).

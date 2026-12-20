@@ -1,3 +1,4 @@
+// 1CatRT distribution: LicenseRef-MITNC-1.0 (LICENSE). Header updated by 1CatAI. See NOTICE.
 // SPDX-License-Identifier: Apache-2.0
 // 1Cat-vLLM 2.0.0 — Unit tests for per-channel (`weight_scale` [N, 1] / [N]), per-tensor,
 // and official blockwise (`weight_scale_inv`) FP8 packing across TP1/TP2/TP4 + MTP.

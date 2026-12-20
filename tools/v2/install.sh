@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
-# SPDX-License-Identifier: Apache-2.0
+# SPDX-License-Identifier: LicenseRef-MITNC-1.0 AND Apache-2.0
+# Modified by 1CatAI for distribution under MITNC-1.0. See LICENSE and NOTICE.
 # One-line prebuilt binary installer for 1CatRT (Linux x86_64, NVIDIA Tesla V100 SM70).
 #
 # Usage:
@@ -19,7 +20,7 @@ Usage: install.sh [--version <ver>] [--thin] [--user | --prefix <dir>]
 
 Options:
   --version <ver>  Release version without leading 'v' (default: 2.0.1)
-  --thin           Install pure Apache-2.0 thin archive (requires host CUDA 12 runtime)
+  --thin           Install the thin archive (requires host CUDA 12 runtime)
   --user           Install into ~/.local (no root required)
   --prefix <dir>   Install into a custom prefix directory (default: /usr/local)
   -h, --help       Show this help message

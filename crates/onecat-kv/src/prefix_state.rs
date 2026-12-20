@@ -1,4 +1,5 @@
 // onecat-loc-exempt: Cohesive HybridPrefixCache FlashStates cost model, session protection, and state-slot lifecycle
+// 1CatRT distribution: LicenseRef-MITNC-1.0 (LICENSE). Header updated by 1CatAI. See NOTICE.
 // SPDX-License-Identifier: Apache-2.0
 // 1Cat-vLLM 2.3.1 — Lossless Hybrid Prefix Cache for recurrent/SWA checkpoints
 // (Qwen4, Qwen3.8-27B, Inkling2, DeepSeek-V4.1) synchronized with `UnifiedRadixCache`

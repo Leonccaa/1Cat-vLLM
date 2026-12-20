@@ -1,3 +1,4 @@
+// 1CatRT distribution: LicenseRef-MITNC-1.0 (LICENSE). Header updated by 1CatAI. See NOTICE.
 // SPDX-License-Identifier: Apache-2.0
 // 1Cat-vLLM 2.0.0 — SM70 Logit Softcap + Unpadded Vocab Tail Mask, Multi-Tap
 // Mix-RMSNorm, and Recurrent (`rnn_hidden`) Markov Head Kernels.

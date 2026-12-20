@@ -1,3 +1,4 @@
+// 1CatRT distribution: LicenseRef-MITNC-1.0 (LICENSE). Header updated by 1CatAI. See NOTICE.
 // SPDX-License-Identifier: Apache-2.0
 // 1Cat-vLLM 2.3.0 — Optional zero-extra-sync CUDA Event stage timer for speculative rounds
 // (draft GPU time vs target verify GPU time, lazily allocated only when enabled).

@@ -1,4 +1,5 @@
 #!/usr/bin/env bash
+# 1CatRT distribution: LicenseRef-MITNC-1.0 (LICENSE). Header updated by 1CatAI. See NOTICE.
 # SPDX-License-Identifier: Apache-2.0
 # 1CatRT 2.0.0 — 20-Gate Zero-Torch / Zero-Python / Zero-Getenv / Anti-Rot Hygiene Gate.
 set -euo pipefail

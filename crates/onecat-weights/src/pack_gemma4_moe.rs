@@ -1,3 +1,4 @@
+// 1CatRT distribution: LicenseRef-MITNC-1.0 (LICENSE). Header updated by 1CatAI. See NOTICE.
 // SPDX-License-Identifier: Apache-2.0
 // 1Cat-vLLM 2.2.1 — Gemma 4 3D/2D MoE expert emitters (FP16/BF16/FP8/NVFP4/WNA16)
 // with optional `per_expert_scale` folding into expert `w2`.

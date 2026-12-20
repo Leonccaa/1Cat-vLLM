@@ -1,3 +1,4 @@
+// 1CatRT distribution: LicenseRef-MITNC-1.0 (LICENSE). Header updated by 1CatAI. See NOTICE.
 // SPDX-License-Identifier: Apache-2.0
 // 1Cat-vLLM 2.3.1 — Unit tests for RSI-0040: Multi-Scale Pool-Bounded Hybrid GDN Checkpointing
 // (128K mid-prompt edit reuse, multi-doc rotation, short-prompt zero overhead, tight-pool safety).

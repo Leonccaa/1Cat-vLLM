@@ -1,3 +1,4 @@
+// 1CatRT distribution: LicenseRef-MITNC-1.0 (LICENSE). Header updated by 1CatAI. See NOTICE.
 // SPDX-License-Identifier: Apache-2.0
 // 1Cat-vLLM 2.2.1 — Full Gemma 4 Architecture Runner (`E2B`, `E4B`, `26B-A4B` MoE, `31B` Dense,
 // and `Unified`) on Pure-SM70 V100 Kernels.

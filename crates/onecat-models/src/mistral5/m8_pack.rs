@@ -1,3 +1,4 @@
+// 1CatRT distribution: LicenseRef-MITNC-1.0 (LICENSE). Header updated by 1CatAI. See NOTICE.
 // SPDX-License-Identifier: Apache-2.0
 // 1Cat-vLLM 2.3.0 — Exact-FP16 M8-Packed HMMA884 Decode/Verify Weight Packer & Dispatch for
 // Mistral 5 (NemoChonk). Zero quantization, zero output distribution shift, 800-835 GB/s HBM2.

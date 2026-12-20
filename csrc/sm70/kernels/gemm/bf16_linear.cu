@@ -1,3 +1,4 @@
+// 1CatRT distribution: LicenseRef-MITNC-1.0 (LICENSE). Header updated by 1CatAI. See NOTICE.
 // SPDX-License-Identifier: Apache-2.0
 // 1Cat-vLLM 2.2.1 — L2 On-the-Fly BF16 Weight Linear & Dense FP16/BF16 MoE (SM70).
 // Expands raw BF16 weight bits (uint16_t << 16) directly to FP32 so weights

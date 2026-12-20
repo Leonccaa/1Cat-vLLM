@@ -1,3 +1,4 @@
+// 1CatRT distribution: LicenseRef-MITNC-1.0 (LICENSE). Header updated by 1CatAI. See NOTICE.
 // SPDX-License-Identifier: Apache-2.0
 // 1Cat-vLLM 2.0.0 — L2 Attention: DFlash2-7 Paged GQA M=8 G=4 KT=16 &
 // Fused 5-Layer Context K-Norm + NeoX RoPE + KV Cache Write.

@@ -1,3 +1,4 @@
+// 1CatRT distribution: LicenseRef-MITNC-1.0 (LICENSE). Header updated by 1CatAI. See NOTICE.
 // SPDX-License-Identifier: Apache-2.0
 // 1Cat-vLLM 2.3.1 — Unit tests for RSI-0041: Prefill Lane GPU step & active-job visibility in
 // `EngineStats` (`gpu_step_in_flight`, `gpu_step_tokens`, `prefill_lane_step_tokens`,

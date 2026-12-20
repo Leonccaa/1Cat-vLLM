@@ -1,3 +1,4 @@
+// 1CatRT distribution: LicenseRef-MITNC-1.0 (LICENSE). Header updated by 1CatAI. See NOTICE.
 // SPDX-License-Identifier: Apache-2.0
 // 1Cat-vLLM 2.3.0 — Mistral 5 (NemoChonk) params.json parser, hybrid pattern decoder,
 // and exact SM70 VRAM / Mini-PD v2 Prefill Lane budgeting helpers (pure Rust, zero unsafe).

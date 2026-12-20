@@ -1,3 +1,4 @@
+// 1CatRT distribution: LicenseRef-MITNC-1.0 (LICENSE). Header updated by 1CatAI. See NOTICE.
 // SPDX-License-Identifier: Apache-2.0
 // 1Cat-vLLM 2.0.0 — L2 SSM: Inkling-2 AOT SM70 Short-Conv1D & AttnRes Blend.
 // Eliminates all runtime torch.utils.cpp_extension / Triton JIT from

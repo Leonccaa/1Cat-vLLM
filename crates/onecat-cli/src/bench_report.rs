@@ -1,3 +1,4 @@
+// 1CatRT distribution: LicenseRef-MITNC-1.0 (LICENSE). Header updated by 1CatAI. See NOTICE.
 // SPDX-License-Identifier: Apache-2.0
 // 1Cat-vLLM 2.3.0 — Benchmark reporting helpers for RSI-0048 (resident vs estimated KV)
 // and RSI-0049 (per-tier draft acceptance rate, regular vs speculative decode breakdown,

@@ -1,3 +1,4 @@
+// 1CatRT distribution: LicenseRef-MITNC-1.0 (LICENSE). Header updated by 1CatAI. See NOTICE.
 // SPDX-License-Identifier: Apache-2.0
 // 1Cat-vLLM 2.3.0 — Strict multimodal content-block parsing & validation for OpenAI Chat,
 // OpenAI Responses, and Anthropic Messages (fail-closed on missing or wrong-type media fields).

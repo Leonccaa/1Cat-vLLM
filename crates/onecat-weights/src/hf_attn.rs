@@ -1,3 +1,4 @@
+// 1CatRT distribution: LicenseRef-MITNC-1.0 (LICENSE). Header updated by 1CatAI. See NOTICE.
 // SPDX-License-Identifier: Apache-2.0
 // 1Cat-vLLM 2.0.0 — Pure-Rust HuggingFace Safetensors GDN & Full-Attention QKV fusion
 // matching `pack_1cw.py` and `onecat-models::qwen35_dense::weights` bit-for-bit.

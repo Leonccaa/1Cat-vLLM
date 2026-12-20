@@ -1,3 +1,4 @@
+// 1CatRT distribution: LicenseRef-MITNC-1.0 (LICENSE). Header updated by 1CatAI. See NOTICE.
 // SPDX-License-Identifier: Apache-2.0
 // 1Cat-vLLM 2.0.0 — Regression tests for P0-08 (MTP slot bounds), P0-10 (RadixCache draft-KV
 // rollback), P0-04 (3D M-RoPE position delta on Qwen3.5 vs Qwen4), and OOM preemption accounting.

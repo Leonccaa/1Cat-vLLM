@@ -1,3 +1,4 @@
+// 1CatRT distribution: LicenseRef-MITNC-1.0 (LICENSE). Header updated by 1CatAI. See NOTICE.
 // SPDX-License-Identifier: Apache-2.0
 // 1Cat-vLLM 2.0.0 — Comprehensive unit tests for `ModelConfig` parsing across all 5 model families
 // and deterministic `SM70ExecutionPlan::resolve` (TP1/TP2/TP4/PP4, KV codecs, VRAM, strict guardrails).

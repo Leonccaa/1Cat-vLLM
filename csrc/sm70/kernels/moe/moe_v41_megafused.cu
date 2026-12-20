@@ -1,3 +1,4 @@
+// 1CatRT distribution: LicenseRef-MITNC-1.0 (LICENSE). Header updated by 1CatAI. See NOTICE.
 // SPDX-License-Identifier: Apache-2.0
 // 1Cat-vLLM 2.3.0 — L2 Wave-10b Mega-Fused SM70 MoE Kernels (M <= 8, H = 5120):
 //   1. Balanced Shared_GU(SK=2, 72 CTAs) + Router_HMMA(SK=5, 240 CTAs) = 312 CTAs

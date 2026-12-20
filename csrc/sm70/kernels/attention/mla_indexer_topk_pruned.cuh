@@ -1,3 +1,4 @@
+// 1CatRT distribution: LicenseRef-MITNC-1.0 (LICENSE). Header updated by 1CatAI. See NOTICE.
 // SPDX-License-Identifier: Apache-2.0
 // 1Cat-vLLM 2.3.0 — L2 Attention: Bit-Exact blk_max-Pruned Local Per-Rank
 // 2-Pass FP16 Radix Top-512 (512-Thread, up to 32,768 blocks = 262,144 local

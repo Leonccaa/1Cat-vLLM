@@ -1,3 +1,4 @@
+// 1CatRT distribution: LicenseRef-MITNC-1.0 (LICENSE). Header updated by 1CatAI. See NOTICE.
 // SPDX-License-Identifier: Apache-2.0
 // 1Cat-vLLM 2.3.0 — Lightweight zero-BPE-distortion SingleToolStopMask for
 // `tool_choice: "auto"` + `parallel_tool_calls: false`.

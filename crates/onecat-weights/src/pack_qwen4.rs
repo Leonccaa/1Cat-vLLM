@@ -1,3 +1,4 @@
+// 1CatRT distribution: LicenseRef-MITNC-1.0 (LICENSE). Header updated by 1CatAI. See NOTICE.
 // SPDX-License-Identifier: Apache-2.0
 // 1Cat-vLLM 2.0.0 — Pure-Rust parallel streaming packer for Qwen4-MoE (FP8 block-128 MoE + GDN +
 // QSA + 4-stream mHC + Layer-1 PLE `ple_ngram_fp8.bin` + optional DFlash2 speculative drafter).

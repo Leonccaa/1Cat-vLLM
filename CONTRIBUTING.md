@@ -54,11 +54,14 @@ Every pull request must pass `.github/workflows/v2-ci.yml`:
 - **Rust Quality**: `cargo fmt --all -- --check` and `cargo clippy --workspace --locked --all-targets -- -D warnings`.
 - **ABI & Silicon Audit**: `test_abi_layout`, `onecat-sys` ABI layout tests, ELF `DT_NEEDED` check (`0 libtorch`, `0 libpython`), and `onecat audit-ptx --strict` (`sms=['70']`, `max_lmem == 0B`).
 
-## Pull Requests, DCO & AI Disclosure
+## Pull requests, licensing and AI disclosure
 
-- **DCO Sign-Off**: Every commit must certify the [Developer Certificate of Origin](DCO) via `git commit -s` (`Signed-off-by: Name <email>`).
+- **Contribution terms.** By submitting original work, you confirm that you have the right to license it under [MITNC-1.0](LICENSE) for inclusion in 1CatRT and grant that permission. You retain your copyright. Identify incorporated material, its source and terms, and preserve applicable notices. See [NOTICE](NOTICE).
+- **Sign-off.** Use `git commit -s` to record this confirmation on every commit. For contributions to separately licensed open-source components, follow the applicable component license and [DCO](DCO) requirements.
 - **AI-Assisted Contributions**: A human submitter must review every changed line, run relevant verification commands, disclose AI assistance in the PR description, and add `Co-authored-by:` commit trailers (see [AGENTS.md](AGENTS.md)).
 - **PR Description**: Fill in [`.github/PULL_REQUEST_TEMPLATE.md`](.github/PULL_REQUEST_TEMPLATE.md) with exact test commands, Track A (`--no-spec-dynamic`) vs. Track B numbers for performance changes, and explicit unverified scope.
 - **Community Standards & Security**: Follow [CODE_OF_CONDUCT.md](CODE_OF_CONDUCT.md) and report security vulnerabilities privately via [SECURITY.md](SECURITY.md).
 
 For fuller onboarding guidance, see [docs/contributing/README.md](docs/contributing/README.md).
+
+<!-- Modified by 1CatAI for the 1CatRT distribution. See LICENSE and NOTICE. -->

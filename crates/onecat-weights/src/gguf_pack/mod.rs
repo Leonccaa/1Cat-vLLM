@@ -1,3 +1,4 @@
+// 1CatRT distribution: LicenseRef-MITNC-1.0 (LICENSE). Header updated by 1CatAI. See NOTICE.
 // SPDX-License-Identifier: Apache-2.0
 // 1Cat-vLLM 2.2.1 — Pure-Rust streaming GGUF v2/v3 (single-file & multi-shard) -> TP-sharded
 // native raw-block `.1cw` packer (Dense + MoE 3D experts + GDN + Hyper-Connection + QSA indexer),

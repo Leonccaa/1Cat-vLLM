@@ -1,3 +1,4 @@
+// 1CatRT distribution: LicenseRef-MITNC-1.0 (LICENSE). Header updated by 1CatAI. See NOTICE.
 // SPDX-License-Identifier: Apache-2.0
 // 1Cat-vLLM 2.0.0 — Generic runtime-K fallback kernels for QPN8 INT8 & QPN4 INT4
 // LM Head (SM70, lmem == 0). Included inside fp8_lm_head.cu anonymous namespace.

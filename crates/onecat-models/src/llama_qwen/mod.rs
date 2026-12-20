@@ -1,3 +1,4 @@
+// 1CatRT distribution: LicenseRef-MITNC-1.0 (LICENSE). Header updated by 1CatAI. See NOTICE.
 // SPDX-License-Identifier: Apache-2.0
 // 1Cat-vLLM 2.0.0 — Generic Llama 3 / Qwen2.5 / Qwen3 / Qwen3.6 / Mistral Dense GQA Rank Runner.
 //

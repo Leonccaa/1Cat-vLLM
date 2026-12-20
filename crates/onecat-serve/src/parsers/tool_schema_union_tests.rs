@@ -1,3 +1,4 @@
+// 1CatRT distribution: LicenseRef-MITNC-1.0 (LICENSE). Header updated by 1CatAI. See NOTICE.
 // SPDX-License-Identifier: Apache-2.0
 // 1Cat-vLLM 2.3.0 — Regression tests for RSI-0010 attempt 2 (object-level oneOf/anyOf union
 // branch resolution for XML/DSML tool arguments and 21-digit wire precision).

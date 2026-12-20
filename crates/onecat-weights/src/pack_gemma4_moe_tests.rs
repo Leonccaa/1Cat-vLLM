@@ -1,3 +1,4 @@
+// 1CatRT distribution: LicenseRef-MITNC-1.0 (LICENSE). Header updated by 1CatAI. See NOTICE.
 // SPDX-License-Identifier: Apache-2.0
 // 1Cat-vLLM 2.2.1 — MoE unit tests for pure-Rust Gemma 4 `.1cw` packing
 // (Synthetic 26B-A4B MoE TP=2 w/ K=V + 3D stacked experts + per_expert_scale folding,
