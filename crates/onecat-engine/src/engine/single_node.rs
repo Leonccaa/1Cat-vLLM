@@ -38,6 +38,21 @@ use super::types::{
     drain_incoming_fast, reject_incoming_fast,
 };
 
+// A second request can immediately restore this checkpoint on the Lane.
+// Restricted Main and Lane use separate streams. Each Standard reply follows
+// that rank's prefill and checkpoint write. Primary already drains on handoff.
+fn finish_standard_tail(
+    worker_done_rxs: &[std_mpsc::Receiver<Result<WorkerResult>>],
+    pending: &mut VecDeque<PendingAck>,
+    on_primary: bool,
+    step: &crate::scheduler::ScheduledStep,
+) -> bool {
+    if worker_done_rxs.len() > 1 {
+        pending.push_back(PendingAck::StandardTail);
+    }
+    on_primary || step.pending_gdn_saves.is_empty() || drain_pending_acks(worker_done_rxs, pending)
+}
+
 const STATS_PUBLISH_INTERVAL: Duration = Duration::from_millis(50);
 
 #[allow(clippy::too_many_arguments)]
@@ -399,8 +414,14 @@ pub(super) fn coordinator_loop<T: TokenizerDecode + 'static>(
                     break;
                 };
                 shared.gpu_step_tokens.store(0, Ordering::Release);
-                if world_size > 1 {
-                    pending_acks.push_back(PendingAck::StandardTail);
+                if !finish_standard_tail(
+                    &worker_done_rxs,
+                    &mut pending_acks,
+                    cur.on_primary,
+                    &scheduled,
+                ) {
+                    fatal_exit = true;
+                    break;
                 }
                 if let Some((sampled_tokens, step_logprobs, lookahead_launched)) = reply {
                     commit_standard_step(

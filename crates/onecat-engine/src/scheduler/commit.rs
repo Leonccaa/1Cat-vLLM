@@ -341,56 +341,61 @@ impl ContinuousScheduler {
         let mut has_adopter = false;
         let mut has_unrelated = false;
 
-        let check_candidate =
-            |cand: &GenerateRequest, has_adopter: &mut bool, has_unrelated: &mut bool| {
-                if cand.cancel.is_cancelled() || cand.tx.is_closed() {
-                    return;
-                }
-                let cand_len = cand.prompt_tokens.len();
-                let max_cand_reuse = if bs > 0 && cand_len > bs {
-                    ((cand_len - 1) / bs) * bs
-                } else {
-                    0
-                };
-                let matched = targets
-                    .iter()
-                    .any(|&(idx, start, committed_end, planned_cp)| {
-                        let active = &self.running[idx];
-                        if cand.lora_hash() != active.req.lora_hash() {
-                            return false;
-                        }
-                        let target_end = planned_cp.unwrap_or(committed_end);
-                        let new_committed = target_end.saturating_sub(start);
-                        let min_gain = (new_committed / 2)
-                            .max(min_adopt_tokens)
-                            .min(new_committed.saturating_sub(bs).max(bs));
-                        if max_cand_reuse < start.saturating_add(min_gain) {
-                            return false;
-                        }
-                        let active_end = target_end.min(active.req.prompt_tokens.len());
-                        let common = super::vision_prefix::common_multimodal_prefix_len(
-                            &active.req.prompt_tokens[..active_end],
-                            &active.req.vision_images,
-                            &cand.prompt_tokens,
-                            &cand.vision_images,
-                        );
-                        let gained_end = if let Some(cp) = planned_cp {
-                            if common >= cp && max_cand_reuse >= cp {
-                                cp
-                            } else {
-                                0
-                            }
-                        } else {
-                            (common.min(committed_end).min(max_cand_reuse) / bs) * bs
-                        };
-                        gained_end.saturating_sub(start) >= min_gain
-                    });
-                if matched {
-                    *has_adopter = true;
-                } else {
-                    *has_unrelated = true;
-                }
+        let check_candidate = |cand: &GenerateRequest,
+                               has_adopter: &mut bool,
+                               has_unrelated: &mut bool| {
+            if cand.cancel.is_cancelled() || cand.tx.is_closed() {
+                return;
+            }
+            let cand_len = cand.prompt_tokens.len();
+            let max_cand_reuse = if bs > 0 && cand_len > bs {
+                ((cand_len - 1) / bs) * bs
+            } else {
+                0
             };
+            let matched = targets
+                .iter()
+                .any(|&(idx, start, committed_end, planned_cp)| {
+                    let active = &self.running[idx];
+                    if cand.lora_hash() != active.req.lora_hash() {
+                        return false;
+                    }
+                    let target_end = planned_cp.unwrap_or(committed_end);
+                    let new_committed = target_end.saturating_sub(start);
+                    let min_gain = (new_committed / 2)
+                        .max(min_adopt_tokens)
+                        .min(new_committed.saturating_sub(bs).max(bs));
+                    if max_cand_reuse < start.saturating_add(min_gain) {
+                        return false;
+                    }
+                    let active_end = target_end.min(active.req.prompt_tokens.len());
+                    let common = super::vision_prefix::common_multimodal_prefix_len(
+                        &active.req.prompt_tokens[..active_end],
+                        &active.req.vision_images,
+                        &cand.prompt_tokens,
+                        &cand.vision_images,
+                    );
+                    let gained_end = if let Some(cp) = planned_cp {
+                        if common >= cp
+                            && max_cand_reuse >= cp
+                            && (!self.mtp_prefix_next
+                                || active.req.prompt_tokens.get(cp) == cand.prompt_tokens.get(cp))
+                        {
+                            cp
+                        } else {
+                            0
+                        }
+                    } else {
+                        (common.min(committed_end).min(max_cand_reuse) / bs) * bs
+                    };
+                    gained_end.saturating_sub(start) >= min_gain
+                });
+            if matched {
+                *has_adopter = true;
+            } else {
+                *has_unrelated = true;
+            }
+        };
 
         for w in &self.waiting {
             check_candidate(&w.req, &mut has_adopter, &mut has_unrelated);
