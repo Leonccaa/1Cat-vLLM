@@ -15,27 +15,15 @@ use crate::{
 use super::{DFlash2RoundLayout, SharedDFlash2Engine};
 
 impl SharedDFlash2Engine {
-    /// Resolves round dimensions (supporting both Track A Fixed-K and Track B Adaptive Dynamic-K),
-    /// populates the 5-slot draft metadata slab, performs per-row active-prefix `block_table` diff
-    /// upload, and returns the resolved `DFlash2RoundLayout`.
-    #[allow(clippy::too_many_arguments)]
-    pub fn prepare_draft_round(
-        &mut self,
-        sess: &Session,
+    /// Dimensions `prepare_draft_round` uses for `round`, for a host that stages per-round state of
+    /// its own (a sliding-window ring) before the draft runs.
+    pub fn round_layout(
+        &self,
         graph_cache: &GraphCache,
         round: &MtpRoundInput,
         bucket_size: Option<usize>,
-        d_block_table: &DeviceBuffer,
-        stream: OnecatStream,
-    ) -> Result<DFlash2RoundLayout> {
-        let actual_b = round.num_seqs as usize;
-        self.finish_pending_draft_d2h(sess)?;
-        if actual_b == 0 || actual_b > self.shared.max_batch {
-            bail!(
-                "DFlash2 prepare_draft_round: num_seqs {actual_b} out of 1..={}",
-                self.shared.max_batch
-            );
-        }
+    ) -> DFlash2RoundLayout {
+        let actual_b = round.num_seqs.max(0) as usize;
         let active_k = (round.mtp_steps as usize).clamp(1, self.shared.steps);
         let k1 = active_k + 1;
         let has_rope_delta = round.rope_pos_deltas.iter().any(|&d| d != 0);
@@ -59,6 +47,47 @@ impl SharedDFlash2Engine {
         } else {
             (round.max_blocks_per_seq as usize).max(1)
         };
+        DFlash2RoundLayout {
+            actual_b,
+            eff_b,
+            active_k,
+            k1,
+            dst_stride,
+            use_graph,
+            has_rope_delta,
+        }
+    }
+
+    /// Resolves round dimensions (supporting both Track A Fixed-K and Track B Adaptive Dynamic-K),
+    /// populates the 5-slot draft metadata slab, performs per-row active-prefix `block_table` diff
+    /// upload, and returns the resolved `DFlash2RoundLayout`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn prepare_draft_round(
+        &mut self,
+        sess: &Session,
+        graph_cache: &GraphCache,
+        round: &MtpRoundInput,
+        bucket_size: Option<usize>,
+        d_block_table: &DeviceBuffer,
+        stream: OnecatStream,
+    ) -> Result<DFlash2RoundLayout> {
+        let actual_b = round.num_seqs as usize;
+        self.finish_pending_draft_d2h(sess)?;
+        if actual_b == 0 || actual_b > self.shared.max_batch {
+            bail!(
+                "DFlash2 prepare_draft_round: num_seqs {actual_b} out of 1..={}",
+                self.shared.max_batch
+            );
+        }
+        let DFlash2RoundLayout {
+            active_k,
+            k1,
+            has_rope_delta,
+            use_graph,
+            eff_b,
+            dst_stride,
+            ..
+        } = self.round_layout(graph_cache, round, bucket_size);
         let src_stride = round.max_blocks_per_seq as usize;
         let dummy_kv = self.shared.host.dummy_kv_block;
         let block_size_i32 = self.shared.host.block_size;
@@ -114,6 +143,16 @@ impl SharedDFlash2Engine {
             }
         }
         self.h_df_meta_slab[4 * s + eff_b] = (eff_b * k1) as i32;
+        if self.draft_ring.is_some() {
+            let n = eff_b * k1;
+            if self.draft_ring_slots.len() < n {
+                bail!(
+                    "DFlash2 draft ring: {} staged slots < {n}",
+                    self.draft_ring_slots.len()
+                );
+            }
+            self.h_df_meta_slab[2 * s..2 * s + n].copy_from_slice(&self.draft_ring_slots[..n]);
+        }
 
         let overlapped_df_h2d = self.prev_round_synced_async;
         self.prev_round_synced_async = false;
@@ -476,7 +515,7 @@ impl SharedDFlash2Engine {
             } else {
                 self.ver_slot_ptr(1)
             };
-            let slot_ptr = self.ver_slot_ptr(2);
+            let slot_ptr = self.ctx_slot_ptr();
             self.populate_context_kv(
                 sess,
                 (layout.eff_b * layout.k1) as i32,
@@ -567,7 +606,7 @@ impl SharedDFlash2Engine {
         } else {
             self.ver_slot_ptr(1)
         };
-        let slot_ptr = self.ver_slot_ptr(2);
+        let slot_ptr = self.ctx_slot_ptr();
         self.populate_context_kv(
             sess,
             (eff_b * k1) as i32,

@@ -431,6 +431,18 @@ pub struct SharedDFlash2Engine {
     pub last_verify_k: usize,
     pub spec_timer: crate::blocks::SpecGpuTimer,
     pub candidate_selector: Option<crate::blocks::SpecCandidateSelector>,
+    /// Drafter KV kept in the host model's sliding-window ring (`None`: the host's paged blocks).
+    pub draft_ring: Option<DFlash2DraftRing>,
+    /// Ring slots the draft block writes this round (`eff_b * k1`), staged by the host model.
+    pub draft_ring_slots: Vec<i32>,
+}
+
+/// Where the drafter's KV lives when the host keeps it in a sliding-window ring: the ring's
+/// block table (draft attention) and its slot mapping of the step or verify (context KV).
+#[derive(Debug, Clone, Copy)]
+pub struct DFlash2DraftRing {
+    pub block_table: DevicePtr,
+    pub ctx_slot_mapping: DevicePtr,
 }
 
 impl SharedDFlash2Engine {
@@ -486,6 +498,20 @@ impl SharedDFlash2Engine {
     #[inline]
     pub fn ver_slot_ptr(&self, slot: usize) -> DevicePtr {
         DevicePtr::from_buf_offset(&self.d_ver_meta_slab, slot * self.meta_slot_elems * 4)
+    }
+
+    /// Slot mapping the context KV of a verify is written through.
+    #[inline]
+    pub fn ctx_slot_ptr(&self) -> DevicePtr {
+        self.draft_ring
+            .map_or_else(|| self.ver_slot_ptr(2), |r| r.ctx_slot_mapping)
+    }
+
+    /// Block table the draft attention reads.
+    #[inline]
+    pub fn draft_block_table_ptr(&self, d_block_table: &DeviceBuffer) -> DevicePtr {
+        self.draft_ring
+            .map_or_else(|| DevicePtr::from_buf(d_block_table), |r| r.block_table)
     }
 
     #[inline]

@@ -6,6 +6,7 @@ pub mod backend;
 pub mod capabilities;
 mod capacity;
 pub mod config;
+mod glimmer_budget;
 pub mod inkling2_layout;
 pub mod lane;
 mod lane_policy;

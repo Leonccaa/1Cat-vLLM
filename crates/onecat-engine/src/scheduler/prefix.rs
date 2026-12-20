@@ -1062,6 +1062,9 @@ impl ContinuousScheduler {
         let Some(ref hc) = self.hybrid_cache else {
             return chunk;
         };
+        if self.tail_snapshots {
+            return chunk;
+        }
         let bs = self.kv_pool.block_size();
         let seq = &self.running[seq_idx];
         let start = seq.prompt_processed;

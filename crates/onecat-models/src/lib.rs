@@ -359,6 +359,16 @@ pub trait ModelRunner: Send {
         Ok(())
     }
 
+    /// Saves the window tail of `src_active` as it stood at `token_count` into `dst_prefix`, for
+    /// each `(src_active, dst_prefix, token_count)`, before those slots are released.
+    fn save_state_tails(
+        &mut self,
+        _saves: &[(i32, i32, i32)],
+        _stream: OnecatStream,
+    ) -> Result<()> {
+        Ok(())
+    }
+
     /// Releases physical recurrent-state slots owned by finished, cancelled, or preempted
     /// logical active slots back to the decoupled physical GDN pool.
     fn release_gdn_slots(&mut self, _slots: &[i32]) {}

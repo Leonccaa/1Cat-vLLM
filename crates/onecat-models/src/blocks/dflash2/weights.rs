@@ -493,6 +493,8 @@ impl SharedDFlash2Engine {
             last_verify_k: df_steps,
             spec_timer: crate::blocks::SpecGpuTimer::default(),
             candidate_selector,
+            draft_ring: None,
+            draft_ring_slots: Vec::new(),
         })
     }
 }

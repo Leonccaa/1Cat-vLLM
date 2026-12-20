@@ -9,10 +9,8 @@ use anyhow::{Result, bail};
 use onecat_ops::{DeviceBuffer, DevicePtr, OnecatStream, Session};
 use onecat_plan::KvCodecKind;
 
-use crate::blocks::PagedKvArena;
-use crate::{MtpRoundInput, StepInput};
+use crate::{MtpRoundInput, StepInput, blocks::PagedKvArena};
 
-/// Computes the exact `(start_blk, count)` logical block range covering every live token in
 pub(crate) use super::swa_ring_ops::{
     copy_kv_blocks_d2d, live_tail_block_range, ring_tail_runs, upload_bt_rows,
 };
@@ -793,6 +791,8 @@ impl SwaRingManager {
     }
 }
 
+#[path = "swa_ring_tail.rs"]
+mod tail;
 #[cfg(test)]
 #[path = "swa_ring_tests.rs"]
 mod tests;

@@ -1,0 +1,112 @@
+// SPDX-License-Identifier: Apache-2.0
+//! Preemption and the KV-exhausted end of a running sequence.
+
+use std::time::Instant;
+
+use tracing::warn;
+
+use crate::request::{FinishReason, TokenOutput};
+
+use super::{ContinuousScheduler, WaitingRequest};
+impl ContinuousScheduler {
+    /// Preempts `self.running[idx]` back to the front of `self.waiting`, freeing its KV blocks,
+    /// GDN slot, and MTP slot while preserving any tokens already generated.
+    pub(super) fn preempt_running_at(&mut self, idx: usize) {
+        if idx >= self.running.len() {
+            return;
+        }
+        let victim = self.running.remove(idx);
+        self.policy.record_preemption();
+        warn!(
+            seq_id = victim.req.id,
+            "KV pressure: preempting sequence back to waiting queue"
+        );
+        if let Some((_, pin_hash)) = victim.pending_gdn_restore {
+            self.unpin_hybrid_hash(pin_hash);
+        }
+        self.kv_pool.free_sequence(victim.req.id);
+        self.adaptive_spec.remove_seq(victim.req.id);
+        self.release_gdn_slot(victim.gdn_slot);
+        self.release_mtp_slot(victim.mtp_slot);
+        let mut req = victim.req;
+        req.prompt_tokens = victim.all_tokens;
+        let cycle = self.enqueue_seq;
+        self.enqueue_seq += 1;
+        self.waiting.push_front(WaitingRequest {
+            req,
+            enqueued_at_cycle: cycle,
+            enqueued_at: Instant::now(),
+            wait_steps: self.lpm_max_wait_steps,
+            bypassed_by_long: false,
+            preempted_generated_tokens: victim.generated_tokens,
+        });
+    }
+
+    /// Gracefully terminates a sole running sequence when even 1 additional KV block cannot be
+    /// allocated from the entire GPU KV pool (prevents infinite stall until HTTP 504 timeout).
+    pub(super) fn finish_sequence_kv_exhausted(&mut self, idx: usize) {
+        if idx >= self.running.len() {
+            return;
+        }
+        let victim = self.running.remove(idx);
+        let seq_id = victim.req.id;
+        warn!(
+            seq_id,
+            kv_len = victim.kv_len,
+            free_blocks = self.kv_pool.free_blocks(),
+            total_blocks = self.kv_pool.total_blocks(),
+            "KV pool exhausted for sole running sequence; finishing with FinishReason::Length"
+        );
+        if let Some((_, pin_hash)) = victim.pending_gdn_restore {
+            self.unpin_hybrid_hash(pin_hash);
+        }
+        self.kv_pool.free_sequence(seq_id);
+        self.adaptive_spec.remove_seq(seq_id);
+        self.release_gdn_slot(victim.gdn_slot);
+        self.release_mtp_slot(victim.mtp_slot);
+        let (prompt_tokens, cached_tokens, text_delta) = self.detok_states.remove(&seq_id).map_or(
+            (victim.req.prompt_tokens.len(), 0, String::new()),
+            |d| {
+                let tail = d.decoded_text[d.emitted_len..].to_string();
+                (d.prompt_len, d.cached_tokens, tail)
+            },
+        );
+        let _ = victim.req.tx.send(TokenOutput {
+            token_id: -1,
+            text_delta,
+            finish_reason: Some(FinishReason::Length),
+            prompt_tokens,
+            cached_tokens,
+            completion_tokens: victim.generated_tokens.len(),
+            logprob_info: None,
+            matched_stop: None,
+            telemetry: None,
+        });
+    }
+
+    pub(super) fn make_decode_space(&mut self) -> Option<()> {
+        // Ensure aggregate KV block demand fits; preempt newest running sequence under OOM pressure.
+        while self.running.len() > 1 {
+            let total_extra_blocks: usize = self
+                .running
+                .iter()
+                .map(|s| self.extra_kv_blocks_needed(s.req.id, s.kv_len, 1))
+                .sum();
+            if total_extra_blocks <= self.kv_pool.free_blocks() {
+                break;
+            }
+            let last_idx = self.running.len() - 1;
+            self.preempt_running_at(last_idx);
+        }
+        if self.running.len() == 1 {
+            let need =
+                self.extra_kv_blocks_needed(self.running[0].req.id, self.running[0].kv_len, 1);
+            if need > self.kv_pool.free_blocks() {
+                self.finish_sequence_kv_exhausted(0);
+                return None;
+            }
+        }
+
+        Some(())
+    }
+}

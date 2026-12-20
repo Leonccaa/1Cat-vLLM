@@ -211,6 +211,14 @@ impl ModelRunner for MuseGlimmerRank {
         if let Some(ref mut swa) = self.swa_ring {
             swa.validate_prefix_restores(copies)?;
             swa.restore_prefix_tails(copies, None, stream)?;
+            if let (Some(t), Some(df)) = (self.df_tails.as_ref(), self.dflash2.as_ref()) {
+                for &(src, dst) in copies {
+                    if let Some((base, runs)) = swa.restore_runs(src, dst)? {
+                        let sh = &df.shared;
+                        t.copy(&sh.k_caches, &sh.v_caches, &runs, base, true, stream)?;
+                    }
+                }
+            }
         }
         Ok(())
     }
@@ -218,6 +226,22 @@ impl ModelRunner for MuseGlimmerRank {
     fn save_gdn_states(&mut self, copies: &[(i32, i32)], stream: OnecatStream) -> Result<()> {
         if let Some(ref mut swa) = self.swa_ring {
             swa.save_prefix_tails(copies, false, stream)?;
+        }
+        Ok(())
+    }
+
+    fn save_state_tails(&mut self, saves: &[(i32, i32, i32)], stream: OnecatStream) -> Result<()> {
+        if let Some(ref mut swa) = self.swa_ring {
+            if let (Some(t), Some(df)) = (self.df_tails.as_ref(), self.dflash2.as_ref()) {
+                for &(src, dst, tokens) in saves {
+                    let at = swa.tail_runs_at(src, tokens.max(0) as usize)?;
+                    if let (Some(base), Some(runs)) = (swa.prefix_base(dst), at) {
+                        let sh = &df.shared;
+                        t.copy(&sh.k_caches, &sh.v_caches, &runs, base, false, stream)?;
+                    }
+                }
+            }
+            swa.save_prefix_tails_at(saves, stream)?;
         }
         Ok(())
     }

@@ -176,6 +176,12 @@ impl ModelFamily {
     }
 
     #[inline]
+    /// Whether the prefix state is only a sliding-window tail that can still be copied after the
+    /// step that wrote it, so a finished answer can become a prefix checkpoint.
+    pub const fn snapshots_window_at_request_end(self) -> bool {
+        matches!(self, Self::MuseGlimmer)
+    }
+
     pub const fn has_non_gdn_recurrent_prefix_state(self) -> bool {
         self.capabilities().has_non_gdn_recurrent_prefix_state
     }

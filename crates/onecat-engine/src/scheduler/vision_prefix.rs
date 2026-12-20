@@ -330,8 +330,10 @@ pub(super) fn commit_prefill_kv_prefix(
     } else {
         pending_gdn_saves
             .iter()
-            .find(|&&(sid, _, _, _, _)| sid == seq.req.id)
-            .map_or(0, |&(_, tc, _, _, _)| tc.min(seq.kv_len))
+            .filter(|&&(sid, _, _, _, _)| sid == seq.req.id)
+            .map(|&(_, tc, _, _, _)| tc.min(seq.kv_len))
+            .max()
+            .unwrap_or(0)
     };
     commit_kv_prefix(
         kv_pool,

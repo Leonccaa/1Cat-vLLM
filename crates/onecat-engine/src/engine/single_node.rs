@@ -526,6 +526,7 @@ pub(super) fn coordinator_loop<T: TokenizerDecode + 'static>(
                                         }
                                     }
                                     Some(ScheduledWork::MtpRound(mut mtp)) => {
+                                        scheduler.requeue_tail_saves(&mtp.tail_saves);
                                         scheduler
                                             .requeue_released_gdn_slots(&mtp.released_gdn_slots);
                                         scheduler.requeue_hicache_ops(
@@ -533,6 +534,7 @@ pub(super) fn coordinator_loop<T: TokenizerDecode + 'static>(
                                             &mtp.hicache_prefetch_ops,
                                         );
                                         mtp.released_gdn_slots.clear();
+                                        mtp.tail_saves.clear();
                                         mtp.hicache_evict_ops.clear();
                                         mtp.hicache_prefetch_ops.clear();
                                     }

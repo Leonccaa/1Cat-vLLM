@@ -671,6 +671,14 @@ fn compute_generic_vram_budget(
                 fixed_reserve,
                 (layout.total_global_bytes_per_block as u64).max(1),
             )
+        } else if let Some(split) = crate::glimmer_budget::ring_split(
+            model_cfg,
+            config,
+            mtp_kv_layers,
+            prefill_chunk.max(mtp_steps + 1),
+            kv_cache_bytes,
+        ) {
+            split
         } else {
             (
                 kv_cache_bytes,

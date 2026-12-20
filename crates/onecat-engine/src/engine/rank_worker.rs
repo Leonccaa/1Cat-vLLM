@@ -371,6 +371,9 @@ fn execute_rank_mtp_round(
             stream,
         )?;
     }
+    if !dispatch.tail_saves.is_empty() {
+        st.runner.save_state_tails(&dispatch.tail_saves, stream)?;
+    }
     if !dispatch.released_gdn_slots.is_empty() {
         st.runner.release_gdn_slots(&dispatch.released_gdn_slots);
     }
@@ -528,6 +531,9 @@ fn execute_rank_step(
 ) -> Result<WorkerResult> {
     if st.overlap.in_flight_slot.is_some() {
         st.overlap.drain_streams(stream)?;
+    }
+    if !step.tail_saves.is_empty() {
+        st.runner.save_state_tails(&step.tail_saves, stream)?;
     }
     if !step.released_gdn_slots.is_empty() {
         st.runner.release_gdn_slots(&step.released_gdn_slots);
