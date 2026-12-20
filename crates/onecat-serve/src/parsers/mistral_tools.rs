@@ -2,9 +2,12 @@
 // 1Cat-vLLM 2.3.1 — Streaming Mistral tool-call parser supporting Tekken v15
 // (`[TOOL_CALLS]name[CALL_ID]id[ARGS]{json}`) and legacy (`[TOOL_CALLS][{"name":...}]`).
 
+use std::sync::Arc;
+
 use serde_json::Value;
 
 use super::reasoning::partial_tag_overlap;
+use super::tool_schema::ToolParamSchemaIndex;
 use super::tools::{ToolDelta, make_tool_call_id};
 
 const TOOL_CALLS_TAG: &str = "[TOOL_CALLS]";
@@ -14,6 +17,9 @@ const ARGS_TAG: &str = "[ARGS]";
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum State {
     Outside,
+    /// A literal `[TOOL_CALLS]` was found; `buf` starts with the marker and holds
+    /// everything since it until we can tell whether this is a real frame or prose.
+    MarkerPending,
     Detecting,
     InName,
     InCallId {
@@ -29,20 +35,29 @@ enum State {
 
 /// Streaming parser for Mistral Tekken `v15` (`[TOOL_CALLS]name[CALL_ID]id[ARGS]{json}`)
 /// and legacy JSON-array (`[TOOL_CALLS][{"name":...,"arguments":...}]`) tool calls.
+enum PendingDecision {
+    Wait,
+    Frame,
+    RepeatMarker,
+    Prose,
+}
+
 pub(crate) struct MistralToolStreamParser {
     state: State,
     buf: String,
     next_index: usize,
     saw_frame: bool,
+    schemas: Option<Arc<ToolParamSchemaIndex>>,
 }
 
 impl MistralToolStreamParser {
-    pub(crate) fn new() -> Self {
+    pub(crate) fn new(schemas: Option<Arc<ToolParamSchemaIndex>>) -> Self {
         Self {
             state: State::Outside,
             buf: String::new(),
             next_index: 0,
             saw_frame: false,
+            schemas,
         }
     }
 
@@ -65,12 +80,12 @@ impl MistralToolStreamParser {
             match state {
                 State::Outside => {
                     if let Some(pos) = self.buf.find(TOOL_CALLS_TAG) {
-                        self.saw_frame = true;
                         if pos > 0 {
                             out.push(ToolDelta::Text(self.buf[..pos].to_string()));
+                            self.buf.drain(..pos);
                         }
-                        self.buf.drain(..pos + TOOL_CALLS_TAG.len());
-                        self.state = State::Detecting;
+                        self.state = State::MarkerPending;
+                        continue;
                     } else {
                         let keep = partial_tag_overlap(&self.buf, TOOL_CALLS_TAG);
                         let emit = self.buf.len() - keep;
@@ -82,6 +97,32 @@ impl MistralToolStreamParser {
                         break;
                     }
                 }
+                State::MarkerPending => match self.inspect_pending() {
+                    PendingDecision::Wait => {
+                        self.state = State::MarkerPending;
+                        break;
+                    }
+                    PendingDecision::RepeatMarker => {
+                        let tail = &self.buf[TOOL_CALLS_TAG.len()..];
+                        let ws = tail.len() - tail.trim_start().len();
+                        self.buf.drain(..TOOL_CALLS_TAG.len() + ws);
+                        self.state = State::MarkerPending;
+                        continue;
+                    }
+                    PendingDecision::Frame => {
+                        self.saw_frame = true;
+                        self.buf.drain(..TOOL_CALLS_TAG.len());
+                        self.state = State::Detecting;
+                        continue;
+                    }
+                    PendingDecision::Prose => {
+                        // A marker mentioned in prose is ordinary content, not a frame start.
+                        out.push(ToolDelta::Text(TOOL_CALLS_TAG.to_string()));
+                        self.buf.drain(..TOOL_CALLS_TAG.len());
+                        self.state = State::Outside;
+                        continue;
+                    }
+                },
                 State::Detecting => {
                     self.trim_buf_leading_ws();
                     if self.buf.is_empty() {
@@ -234,6 +275,27 @@ impl MistralToolStreamParser {
                     out.push(ToolDelta::Text(rem));
                 }
             }
+            State::MarkerPending => {
+                if rem[TOOL_CALLS_TAG.len()..].trim_start().starts_with('[') {
+                    let raw = rem[TOOL_CALLS_TAG.len()..].trim().to_string();
+                    self.saw_frame = true;
+                    self.emit_legacy_json_array(&raw, &mut out);
+                } else if rem[TOOL_CALLS_TAG.len()..].trim_start().starts_with('{') {
+                    let raw = rem[TOOL_CALLS_TAG.len()..].trim().to_string();
+                    self.saw_frame = true;
+                    self.emit_legacy_json_object(&raw, &mut out);
+                } else {
+                    let is_frame = {
+                        let tail = rem[TOOL_CALLS_TAG.len()..].trim();
+                        !tail.is_empty() && self.is_frame_name(tail)
+                    };
+                    if is_frame {
+                        self.saw_frame = true;
+                    } else if !rem.is_empty() {
+                        out.push(ToolDelta::Text(rem));
+                    }
+                }
+            }
             // Complete objects have already been emitted by push().
             State::InArgs { .. } => {}
             State::InJsonArray => {
@@ -252,8 +314,91 @@ impl MistralToolStreamParser {
         let prev = std::mem::replace(&mut self.state, State::Outside);
         match prev {
             State::Outside if !rem.is_empty() => vec![ToolDelta::Text(rem)],
+            State::MarkerPending => {
+                let is_frame = {
+                    let tail = rem[TOOL_CALLS_TAG.len()..].trim();
+                    tail.starts_with('[')
+                        || tail.starts_with('{')
+                        || (!tail.is_empty() && self.is_frame_name(tail))
+                };
+                if is_frame || rem.is_empty() {
+                    Vec::new()
+                } else {
+                    vec![ToolDelta::Text(rem)]
+                }
+            }
             _ => Vec::new(),
         }
+    }
+
+    fn inspect_pending(&self) -> PendingDecision {
+        debug_assert!(self.buf.starts_with(TOOL_CALLS_TAG));
+        let trimmed = self.buf[TOOL_CALLS_TAG.len()..].trim_start();
+        if trimmed.is_empty() {
+            return PendingDecision::Wait;
+        }
+        if TOOL_CALLS_TAG.starts_with(trimmed) {
+            return PendingDecision::Wait;
+        }
+        if trimmed.starts_with(TOOL_CALLS_TAG) {
+            return PendingDecision::RepeatMarker;
+        }
+        if trimmed.starts_with('[') || trimmed.starts_with('{') {
+            return PendingDecision::Frame;
+        }
+        let earliest = [CALL_ID_TAG, ARGS_TAG, TOOL_CALLS_TAG]
+            .into_iter()
+            .filter_map(|tag| trimmed.find(tag).map(|pos| (pos, tag)))
+            .min_by_key(|&(pos, _)| pos);
+        match earliest {
+            Some((pos, _)) => {
+                let name = trimmed[..pos].trim();
+                if self.is_frame_name(name) {
+                    PendingDecision::Frame
+                } else {
+                    PendingDecision::Prose
+                }
+            }
+            None => {
+                if Self::candidate_may_be_frame_name(trimmed) {
+                    PendingDecision::Wait
+                } else {
+                    PendingDecision::Prose
+                }
+            }
+        }
+    }
+
+    fn is_frame_name(&self, name: &str) -> bool {
+        let name = name.trim();
+        if name.is_empty() {
+            return false;
+        }
+        if let Some(schemas) = &self.schemas {
+            return schemas.contains_tool(name);
+        }
+        name.len() <= 128
+            && !name
+                .chars()
+                .any(|c| c.is_whitespace() || c == '`' || c.is_control())
+    }
+
+    fn candidate_may_be_frame_name(trimmed: &str) -> bool {
+        let candidate = trimmed.trim_end();
+        if candidate.is_empty() {
+            return true;
+        }
+        if candidate.chars().any(|c| c == '`' || c.is_control()) {
+            return false;
+        }
+        if let Some(ws) = candidate.find(char::is_whitespace) {
+            let name = candidate[..ws].trim_end();
+            let suffix = candidate[ws..].trim_start();
+            return !name.is_empty()
+                && !name.chars().any(char::is_whitespace)
+                && is_tag_prefix(suffix);
+        }
+        true
     }
 
     fn trim_buf_leading_ws(&mut self) {
@@ -305,6 +450,13 @@ impl MistralToolStreamParser {
             self.emit_call(name, call_id, args, out);
         }
     }
+}
+
+fn is_tag_prefix(s: &str) -> bool {
+    s.is_empty()
+        || CALL_ID_TAG.starts_with(s)
+        || ARGS_TAG.starts_with(s)
+        || TOOL_CALLS_TAG.starts_with(s)
 }
 
 // Some Tekken outputs substitute [ARGS] for [CALL_ID]. Only accept the
@@ -424,374 +576,5 @@ pub(crate) fn has_mistral_closed_call(active: &str) -> bool {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::parsers::{
-        OutputStreamParser, ParsedEvent, ParserFamily, parse_complete, parse_complete_with_finish,
-    };
-    use onecat_engine::FinishReason;
-    use serde_json::json;
-
-    #[test]
-    fn mistral_recover_mislabeled_id_only_before_complete_object() {
-        let id = "icall_2f6f3f0f6f0f4f0f8f0f0f0f0f0f0f0f0f";
-        let args = r#"{"old_text":"\n  [ARGS]x\n","new_text":"  🧪\n"}"#;
-        let head = format!("[TOOL_CALLS]edit_file[ARGS]{id}[ARGS]");
-        let full = format!("{head}{args}");
-        assert!(has_mistral_closed_call(&full));
-        for (cut, _) in full
-            .char_indices()
-            .chain(std::iter::once((full.len(), ' ')))
-        {
-            let mut parser = OutputStreamParser::new(ParserFamily::Mistral5, false, true, true);
-            let mut events = parser.push(&full[..cut]);
-            events.extend(parser.push(&full[cut..]));
-            events.extend(parser.finish());
-            let got = crate::parsers::collect_parsed_events(ParserFamily::Mistral5, events);
-            assert_eq!(got.tool_calls.len(), 1);
-            let call = &got.tool_calls[0];
-            assert_eq!(
-                (&*call.id, &*call.name, &*call.arguments),
-                (id, "edit_file", args)
-            );
-        }
-        for bad in [
-            head.clone(),
-            format!("{head}{{"),
-            format!("{head}{{bad}}"),
-            format!("{head}null"),
-            full.replace(id, "arbitrary text"),
-            full.replace(id, "call_"),
-            full.replace(id, &"call_".repeat(16)),
-            full.replace(id, "call_x[ARGS]call_y"),
-            full.replace("edit_file[ARGS]", "edit_file[CALL_ID]known[ARGS]"),
-        ] {
-            for finish in [FinishReason::Stop, FinishReason::Length] {
-                let got = parse_complete_with_finish(
-                    ParserFamily::Mistral5,
-                    &bad,
-                    false,
-                    true,
-                    true,
-                    finish,
-                );
-                assert!(got.tool_calls.is_empty(), "{bad}");
-            }
-        }
-    }
-
-    #[test]
-    fn invalid_mistral_frames_never_report_an_empty_success() {
-        use crate::openai_stream::ChatSseDriver;
-        for raw in [
-            "[TOOL_CALLS]lookup",
-            "[TOOL_CALLS]lookup[CALL_ID]id",
-            "[TOOL_CALLS]lookup[ARGS]{bad}",
-            "[TOOL_CALLS]lookup[ARGS]bad[TOOL_CALLS]lookup[ARGS]{",
-            "[TOOL_CALLS]lookup[ARGS]{\"q\":",
-        ] {
-            let parsed = parse_complete(ParserFamily::Mistral5, raw, false, true, true);
-            assert!(parsed.invalid_tool_call && parsed.tool_calls.is_empty());
-            let parser = OutputStreamParser::new(ParserFamily::Mistral5, false, true, true);
-            let mut driver = ChatSseDriver::new("id".into(), "m".into(), 0, false, 1, parser);
-            let mut frames = Vec::new();
-            for ch in raw.chars() {
-                frames.extend(driver.push_token(&ch.to_string(), None, 1, 1));
-            }
-            frames.extend(driver.push_token("", Some(FinishReason::Stop), 1, 2));
-            let output = frames.join("");
-            assert!(output.contains("invalid_tool_call"));
-            assert!(!output.contains("\"finish_reason\":\"stop\""));
-            let cut = parse_complete_with_finish(
-                ParserFamily::Mistral5,
-                raw,
-                false,
-                true,
-                true,
-                FinishReason::Length,
-            );
-            assert!(!cut.invalid_tool_call);
-        }
-        for ok in [
-            "plain text",
-            "[TOOL_CALLS]lookup[ARGS]{}",
-            "[TOOL_CALLS]bad[TOOL_CALLS]lookup[ARGS]{}",
-        ] {
-            assert!(
-                !parse_complete(ParserFamily::Mistral5, ok, false, true, true).invalid_tool_call
-            );
-        }
-    }
-
-    #[test]
-    fn mistral_v15_single_and_parallel_tool_calls_1char_streaming() {
-        let full = concat!(
-            "[THINK]Need weather and time.[/THINK]\n",
-            "Checking now.",
-            "[TOOL_CALLS]get_weather[CALL_ID]call_w01[ARGS]{\"city\":\"Tokyo\",\"code\":\"fn() { return \\\"[TOOL_CALLS]\\\"; }\"}",
-            "[TOOL_CALLS]get_time[ARGS]{\"tz\":\"Asia/Tokyo\"}"
-        );
-
-        // Non-streaming parse
-        let parsed = parse_complete(ParserFamily::Mistral5, full, false, true, true);
-        assert_eq!(parsed.reasoning.as_deref(), Some("Need weather and time."));
-        assert_eq!(parsed.content, "Checking now.");
-        assert_eq!(parsed.tool_calls.len(), 2);
-        assert_eq!(parsed.tool_calls[0].id, "call_w01");
-        assert_eq!(parsed.tool_calls[0].name, "get_weather");
-        assert_eq!(
-            serde_json::from_str::<Value>(&parsed.tool_calls[0].arguments).unwrap(),
-            json!({"city": "Tokyo", "code": "fn() { return \"[TOOL_CALLS]\"; }"})
-        );
-        assert!(parsed.tool_calls[1].id.starts_with("call_"));
-        assert_eq!(parsed.tool_calls[1].name, "get_time");
-        assert_eq!(
-            serde_json::from_str::<Value>(&parsed.tool_calls[1].arguments).unwrap(),
-            json!({"tz": "Asia/Tokyo"})
-        );
-
-        // 1-char streaming parity
-        let mut sp = OutputStreamParser::new(ParserFamily::Mistral5, false, true, true);
-        let mut evs = Vec::new();
-        for ch in full.chars() {
-            evs.extend(sp.push(&ch.to_string()));
-        }
-        evs.extend(sp.finish());
-        let streamed = crate::parsers::collect_parsed_events(ParserFamily::Mistral5, evs);
-        assert_eq!(streamed.reasoning, parsed.reasoning);
-        assert_eq!(streamed.content, parsed.content);
-        assert_eq!(streamed.tool_calls.len(), 2);
-        assert_eq!(streamed.tool_calls[0].id, "call_w01");
-        assert_eq!(streamed.tool_calls[0].name, "get_weather");
-        assert_eq!(
-            streamed.tool_calls[0].arguments,
-            parsed.tool_calls[0].arguments
-        );
-        assert_eq!(streamed.tool_calls[1].name, "get_time");
-        assert_eq!(
-            streamed.tool_calls[1].arguments,
-            parsed.tool_calls[1].arguments
-        );
-    }
-
-    #[test]
-    fn mistral_legacy_json_array_tool_calls_sync_and_streaming() {
-        let full = concat!(
-            "Sure! ",
-            "[TOOL_CALLS][{\"name\":\"lookup\",\"id\":\"abc123456\",\"arguments\":{\"q\":\"V100\"}},",
-            "{\"name\":\"ping\",\"arguments\":\"{\\\"host\\\":\\\"localhost\\\"}\"}]"
-        );
-        let parsed = parse_complete(ParserFamily::Mistral5, full, false, true, true);
-        assert!(parsed.reasoning.is_none());
-        assert_eq!(parsed.content, "Sure! ");
-        assert_eq!(parsed.tool_calls.len(), 2);
-        assert_eq!(parsed.tool_calls[0].id, "abc123456");
-        assert_eq!(parsed.tool_calls[0].name, "lookup");
-        assert_eq!(
-            serde_json::from_str::<Value>(&parsed.tool_calls[0].arguments).unwrap(),
-            json!({"q": "V100"})
-        );
-        assert!(parsed.tool_calls[1].id.starts_with("call_"));
-        assert_eq!(parsed.tool_calls[1].name, "ping");
-        assert_eq!(
-            serde_json::from_str::<Value>(&parsed.tool_calls[1].arguments).unwrap(),
-            json!({"host": "localhost"})
-        );
-
-        let mut sp = OutputStreamParser::new(ParserFamily::Mistral5, false, true, true);
-        let mut evs = Vec::new();
-        for ch in full.chars() {
-            evs.extend(sp.push(&ch.to_string()));
-        }
-        evs.extend(sp.finish());
-        let streamed = crate::parsers::collect_parsed_events(ParserFamily::Mistral5, evs);
-        assert_eq!(streamed.content, "Sure! ");
-        assert_eq!(streamed.tool_calls.len(), 2);
-        assert_eq!(streamed.tool_calls[0].id, "abc123456");
-        assert_eq!(streamed.tool_calls[1].name, "ping");
-    }
-
-    #[test]
-    fn mistral_length_truncation_keeps_completed_call_and_drops_partial() {
-        let trunc = concat!(
-            "[THINK]Thinking.[/THINK]",
-            "[TOOL_CALLS]first[CALL_ID]id1[ARGS]{\"ok\":true}",
-            "[TOOL_CALLS]second[CALL_ID]id2[ARGS]{\"cut\":\"mid"
-        );
-        let parsed = parse_complete_with_finish(
-            ParserFamily::Mistral5,
-            trunc,
-            false,
-            true,
-            true,
-            FinishReason::Length,
-        );
-        assert_eq!(parsed.reasoning.as_deref(), Some("Thinking."));
-        assert_eq!(parsed.tool_calls.len(), 1);
-        assert_eq!(parsed.tool_calls[0].id, "id1");
-        assert_eq!(parsed.tool_calls[0].name, "first");
-
-        // Partial single tool call truncated mid-name drops cleanly with zero leaked tool events.
-        let mut sp = OutputStreamParser::new(ParserFamily::Mistral5, false, true, true);
-        let mut evs = sp.push("[TOOL_CALLS]get_weath");
-        evs.extend(sp.finish_with_reason(FinishReason::Length));
-        assert!(evs.iter().all(|e| !matches!(
-            e,
-            ParsedEvent::ToolStart { .. }
-                | ParsedEvent::ToolArgsDelta { .. }
-                | ParsedEvent::ToolComplete { .. }
-        )));
-    }
-
-    #[test]
-    fn mistral_reasoning_implicit_close_and_disabled_strip_orphan_close() {
-        // Implicit thinking closed by [/THINK].
-        let imp = parse_complete(
-            ParserFamily::Mistral5,
-            "Step 1 + Step 2[/THINK]\n\nFinal answer.",
-            true,
-            true,
-            true,
-        );
-        assert_eq!(imp.reasoning.as_deref(), Some("Step 1 + Step 2"));
-        assert_eq!(imp.content, "Final answer.");
-
-        // Implicit thinking closed directly by [TOOL_CALLS].
-        let imp_tool = parse_complete(
-            ParserFamily::Mistral5,
-            "Need lookup[TOOL_CALLS]search[CALL_ID]c1[ARGS]{\"q\":\"rust\"}",
-            true,
-            true,
-            true,
-        );
-        assert_eq!(imp_tool.reasoning.as_deref(), Some("Need lookup"));
-        assert_eq!(imp_tool.tool_calls.len(), 1);
-        assert_eq!(imp_tool.tool_calls[0].name, "search");
-
-        // Disabled reasoning strips leading orphan [/THINK] when content follows.
-        let dis = parse_complete(ParserFamily::Mistral5, "[/THINK]\n42", false, false, false);
-        assert!(dis.reasoning.is_none());
-        assert_eq!(dis.content, "42");
-
-        // Closed-call helper distinguishes open vs closed Tekken v15 and legacy calls.
-        assert!(!has_mistral_closed_call(
-            "[TOOL_CALLS]f[CALL_ID]c1[ARGS]{\"a\":1"
-        ));
-        assert!(has_mistral_closed_call(
-            "[TOOL_CALLS]f[CALL_ID]c1[ARGS]{\"a\":1}"
-        ));
-        assert!(!has_mistral_closed_call("[TOOL_CALLS][{\"name\":\"f\""));
-        assert!(has_mistral_closed_call(
-            "[TOOL_CALLS][{\"name\":\"f\",\"arguments\":{}}]"
-        ));
-    }
-}
-
-#[cfg(test)]
-mod chat_errors {
-    use crate::openai_stream::ChatSseDriver;
-    use crate::parsers::{
-        OutputStreamParser, ParserFamily, parse_complete_with_finish_stop_and_tools,
-    };
-    use onecat_engine::FinishReason;
-    use serde_json::Value;
-
-    #[test]
-    fn malformed_calls_do_not_end_as_an_empty_success() {
-        let family = ParserFamily::Mistral5;
-        let partial = "[TOOL_CALLS]edit[ARGS]{\"body\":";
-        for (raw, finish, stop, expected) in [
-            ("[TOOL_CALLS]edit", FinishReason::Stop, None, "error"),
-            ("[TOOL_CALLS]edit[ARGS]", FinishReason::Stop, None, "error"),
-            (
-                "[TOOL_CALLS]edit[ARGS]null",
-                FinishReason::Stop,
-                None,
-                "error",
-            ),
-            (
-                "[TOOL_CALLS]edit[ARGS]{bad}",
-                FinishReason::Stop,
-                None,
-                "error",
-            ),
-            (partial, FinishReason::Stop, None, "error"),
-            (partial, FinishReason::Length, None, "length"),
-            (partial, FinishReason::Stop, Some("end"), "stop"),
-            (
-                "[THINK][TOOL_CALLS]x[/THINK]done",
-                FinishReason::Stop,
-                None,
-                "stop",
-            ),
-            (
-                "[TOOL_CALLS]a[ARGS]{}[TOOL_CALLS]b",
-                FinishReason::Stop,
-                None,
-                "tool_calls",
-            ),
-            (
-                "[TOOL_CALLS]a[ARGS]icall_0123[ARGS]{}",
-                FinishReason::Stop,
-                None,
-                "tool_calls",
-            ),
-        ] {
-            let parsed = parse_complete_with_finish_stop_and_tools(
-                family, raw, false, true, true, finish, stop, None,
-            );
-            assert_eq!(parsed.invalid_tool_call, expected == "error", "{raw}");
-            assert_eq!(
-                parsed.tool_calls.len(),
-                usize::from(expected == "tool_calls")
-            );
-            for defer in [false, true] {
-                let mut driver = ChatSseDriver::new(
-                    "id".into(),
-                    "model".into(),
-                    1,
-                    false,
-                    1,
-                    OutputStreamParser::new(family, false, true, true),
-                );
-                driver.defer_tool_error = defer;
-                let mut frames = Vec::new();
-                for c in raw.chars() {
-                    frames.extend(driver.push_token(&c.to_string(), None, 1, 1));
-                }
-                frames.extend(driver.push_token_with_stop(
-                    "",
-                    Some(finish),
-                    stop,
-                    1,
-                    0,
-                    2,
-                    None,
-                    None,
-                ));
-                let chunks: Vec<Value> = frames
-                    .iter()
-                    .map(|s| serde_json::from_str(s).unwrap())
-                    .collect();
-                let reasons: Vec<_> = chunks
-                    .iter()
-                    .filter_map(|x| x["choices"][0]["finish_reason"].as_str())
-                    .collect();
-                assert_eq!(driver.invalid_tool_call, expected == "error", "{raw}");
-                if expected == "error" {
-                    assert!(reasons.is_empty());
-                    assert_eq!(
-                        chunks
-                            .iter()
-                            .filter(|x| x["error"]["type"] == "invalid_tool_call")
-                            .count(),
-                        usize::from(!defer)
-                    );
-                    assert!(!frames.iter().any(|s| s.contains("edit")));
-                } else {
-                    assert_eq!(reasons, [expected]);
-                }
-            }
-        }
-    }
-}
+#[path = "mistral_tools_tests.rs"]
+mod tests;

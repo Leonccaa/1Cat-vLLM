@@ -20,7 +20,25 @@ use crate::openai_types::{
     ResponseMetrics, Usage, UsageTimings, format_chat_token_logprob,
 };
 use crate::otel::ActiveRequestSpan;
-use crate::parsers::{OutputStreamParser, ParsedEvent};
+use crate::parsers::{OutputStreamParser, ParsedEvent, bounded_preview};
+
+const OUTPUT_PREVIEW_MAX_BYTES: usize = 2048;
+
+fn append_output_preview(preview: &mut String, delta: &str) {
+    if delta.is_empty() || preview.len() >= OUTPUT_PREVIEW_MAX_BYTES {
+        return;
+    }
+    let remaining = OUTPUT_PREVIEW_MAX_BYTES - preview.len();
+    if delta.len() <= remaining {
+        preview.push_str(delta);
+    } else {
+        let mut end = remaining;
+        while end > 0 && !delta.is_char_boundary(end) {
+            end -= 1;
+        }
+        preview.push_str(&delta[..end]);
+    }
+}
 
 /// Pure SSE state machine for `/v1/chat/completions` streaming (unit-testable without GPU).
 pub struct ChatSseDriver {
@@ -41,6 +59,7 @@ pub struct ChatSseDriver {
     completion_tokens: usize,
     pending_logprobs: Vec<Value>,
     pending_token_ids: Vec<i32>,
+    output_preview: String,
     request_telemetry: Option<RequestTelemetry>,
 }
 
@@ -71,6 +90,7 @@ impl ChatSseDriver {
             completion_tokens: 0,
             pending_logprobs: Vec::new(),
             pending_token_ids: Vec::new(),
+            output_preview: String::new(),
             request_telemetry: None,
         }
     }
@@ -175,6 +195,7 @@ impl ChatSseDriver {
         self.prompt_tokens = prompt_tokens;
         self.cached_tokens = self.cached_tokens.max(cached_tokens);
         self.completion_tokens = completion_tokens;
+        append_output_preview(&mut self.output_preview, text_delta);
         if let Some(lp) = token_logprob {
             self.pending_logprobs.push(lp);
         }
@@ -200,6 +221,14 @@ impl ChatSseDriver {
             }
             if self.parser.invalid_tool_call(fr, matched_stop) {
                 self.invalid_tool_call = true;
+                tracing::warn!(
+                    req_id = %self.req_id,
+                    model = %self.model,
+                    finish = ?fr,
+                    matched_stop = ?matched_stop,
+                    output = %bounded_preview(&self.output_preview, OUTPUT_PREVIEW_MAX_BYTES),
+                    "model emitted a malformed tool call; no complete call was produced"
+                );
                 let err = crate::openai_multi_stream::MultiChoiceError::INVALID_TOOL_CALL;
                 if self.defer_tool_error {
                     frames.extend(self.finish_truncated_frames());

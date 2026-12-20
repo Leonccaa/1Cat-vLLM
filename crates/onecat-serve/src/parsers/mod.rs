@@ -32,6 +32,18 @@ pub use reasoning::{ReasoningDelta, ReasoningStreamParser, ReasoningStyle, parti
 pub use tool_schema::{ParamTypeHint, ToolParamSchemaIndex};
 pub use tools::{ToolCallStreamParser, ToolDelta, ToolParserKind};
 
+/// Bounds raw output included in server-side error logs without splitting UTF-8.
+pub(crate) fn bounded_preview(text: &str, max_bytes: usize) -> String {
+    if text.len() <= max_bytes {
+        return text.to_string();
+    }
+    let mut end = max_bytes.min(text.len());
+    while end > 0 && !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    format!("{}… ({} bytes total)", &text[..end], text.len())
+}
+
 /// Model-family parser preset auto-detected from `ModelConfig::family` & `served_name`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ParserFamily {

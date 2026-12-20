@@ -133,7 +133,9 @@ impl ToolCallStreamParser {
             ))),
             ToolParserKind::Inkling2 => ParserInner::Inkling(InklingToolStreamParser::new(true)),
             ToolParserKind::Gemma4 => ParserInner::Gemma4(Gemma4ToolStreamParser::new()),
-            ToolParserKind::Mistral => ParserInner::Mistral(MistralToolStreamParser::new()),
+            ToolParserKind::Mistral => {
+                ParserInner::Mistral(MistralToolStreamParser::new(tool_schemas))
+            }
             ToolParserKind::MuseGlimmer => {
                 ParserInner::MuseGlimmer(MuseGlimmerAtemStreamParser::new(true, tool_schemas))
             }

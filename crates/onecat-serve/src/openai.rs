@@ -33,7 +33,8 @@ use crate::openai_stream::{
 use crate::ops_middleware::gateway_timeout_error;
 use crate::otel::ActiveRequestSpan;
 use crate::parsers::{
-    OutputStreamParser, ToolParamSchemaIndex, parse_complete_with_finish_stop_and_tools,
+    OutputStreamParser, ToolParamSchemaIndex, bounded_preview,
+    parse_complete_with_finish_stop_and_tools,
 };
 pub(crate) use crate::sampling_defaults::{
     SamplingInput, SamplingValidationInput, build_sampling_params_with_defaults, hash_session_key,
@@ -352,6 +353,14 @@ pub async fn chat_completions_handler(
             tool_schemas.clone(),
         );
         if parsed.invalid_tool_call {
+            tracing::warn!(
+                req_id = %req_id,
+                model = %model,
+                finish = ?finish,
+                matched_stop = ?item.matched_stop.as_deref(),
+                output = %bounded_preview(&item.full_text, 2048),
+                "model emitted a malformed tool call; no complete call was produced"
+            );
             finish_nonstream_metrics(&guard, &span, t_submit, timing, prompt_len, comp_tokens);
             guard.finish_err();
             let err = crate::openai_multi_stream::MultiChoiceError::INVALID_TOOL_CALL;
