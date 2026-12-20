@@ -3,7 +3,7 @@
 
 use std::collections::{HashSet, VecDeque};
 use std::sync::atomic::Ordering;
-use std::sync::mpsc as std_mpsc;
+use std::sync::{Arc, mpsc as std_mpsc};
 
 use anyhow::Result;
 use onecat_models::PrefillLaneRunner;
@@ -15,6 +15,7 @@ use crate::scheduler::{ContinuousScheduler, ScheduledWork};
 
 use super::lane_worker::{LaneRankBundle, LaneWorkerPool};
 use super::single_node_control::{PendingAck, drain_pending_acks};
+use super::single_node_dispatch::flush_deferred_sync;
 use super::types::{LoopMetrics, SharedState, WorkerCmd, WorkerResult};
 
 type LaneRunnersRes = Result<Option<Vec<Box<dyn PrefillLaneRunner>>>>;
@@ -394,7 +395,7 @@ pub(super) fn drain_any_lane_chunk(
     }
 }
 
-/// Tracks un-synced main-path GPU work across `primary` (80 SMs) and `main_restricted` (32 SMs)
+/// Tracks pending slot releases and un-synced GPU work across `primary` (80 SMs) and `main_restricted` (32 SMs)
 /// so the coordinator always drains overlapping streams before transitioning into `LaneOnly (80 SMs)`
 /// or from `MainOnly (80 SMs)` into `DualDisjoint (32+48 SMs)`, with zero steady-state sync cost.
 #[derive(Default, Debug, Clone, Copy, PartialEq, Eq)]
@@ -428,7 +429,14 @@ impl MainStreamDirty {
 
 /// Finish outstanding Main writes and retire old slot mappings before Lane reuse.
 fn drain_primary_before_lane(ctx: &mut LanePumpCtx<'_>) -> bool {
-    if !drain_pending_acks(ctx.worker_done_rxs, ctx.pending_acks) {
+    // A graph-launched sync can still owe the CPU transfer of surviving GDN rows.
+    if !flush_deferred_sync(
+        ctx.deferred_mtp_sync,
+        ctx.worker_txs,
+        ctx.pending_acks,
+        ctx.main_dirty,
+    ) || !drain_pending_acks(ctx.worker_done_rxs, ctx.pending_acks)
+    {
         return false;
     }
     let slots = ctx.scheduler.take_released_gdn_slots();
@@ -518,6 +526,7 @@ pub(super) struct LanePumpCtx<'a> {
     pub(super) worker_txs: &'a [std_mpsc::Sender<WorkerCmd>],
     pub(super) worker_done_rxs: &'a [std_mpsc::Receiver<Result<WorkerResult>>],
     pub(super) pending_acks: &'a mut VecDeque<PendingAck>,
+    pub(super) deferred_mtp_sync: &'a mut Option<(Arc<onecat_models::MtpSyncInput>, bool)>,
     pub(super) main_dirty: &'a mut MainStreamDirty,
 }
 

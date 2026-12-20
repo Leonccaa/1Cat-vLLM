@@ -56,13 +56,43 @@ fn lane_cancellations_cannot_unmap_the_next_owner() {
             worker_txs: &[cmd],
             worker_done_rxs: &[replies],
             pending_acks: &mut VecDeque::new(),
+            deferred_mtp_sync: &mut None,
             main_dirty: &mut MainStreamDirty::default(),
         };
         for id in 0..=cancelled {
             let (cancel, _rx) = push_cancelable_req(&shared, id, vec![id as i32; 2049], 1);
             drain_incoming_fast(&shared, ctx.scheduler);
-            done.send(Ok(WorkerResult::Synced)).unwrap();
+            // A previous graph may still need its CPU slot transfer before reclamation.
+            let deferred = cancelled == 64 && id == 0;
+            if deferred {
+                ctx.main_dirty.mark(true);
+                *ctx.deferred_mtp_sync = Some((
+                    Arc::new(MtpSyncInput {
+                        num_seqs: 1,
+                        mtp_steps: 5,
+                        sync_tokens: vec![1; 6],
+                        accept_indices: vec![1],
+                        mtp_seq_slots: vec![0],
+                        bucket_size: Some(1),
+                    }),
+                    true,
+                ));
+                done.send(Ok(WorkerResult::Synced)).unwrap();
+            }
+            if id > 0 || deferred {
+                done.send(Ok(WorkerResult::Synced)).unwrap();
+            }
             assert!(pump_prefill_lane(&mut ctx, opts(true)));
+            if deferred {
+                assert!(matches!(
+                    cmds.try_recv(),
+                    Ok(WorkerCmd::MtpSync {
+                        use_restricted_stream: true,
+                        ..
+                    })
+                ));
+                assert!(ctx.deferred_mtp_sync.is_none());
+            }
             for command in cmds.try_iter() {
                 let WorkerCmd::DrainPrimary(slots) = command else {
                     panic!()
@@ -137,6 +167,7 @@ fn late_cancel_without_a_checkpoint_holds_lane_until_rank_tail() {
         worker_txs: &[],
         worker_done_rxs: &[rx0, rx1],
         pending_acks: &mut VecDeque::from([PendingAck::StandardTail]),
+        deferred_mtp_sync: &mut None,
         main_dirty: &mut dirty,
     };
     assert!(pump_prefill_lane(&mut ctx, opts(false)));

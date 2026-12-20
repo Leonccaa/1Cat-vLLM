@@ -31,7 +31,8 @@ use super::single_node_control::{
 };
 use super::single_node_dispatch::{
     DispatchOpts, InFlightWork, LookaheadCtx, RoundWakePacer, broadcast_cmd, commit_standard_step,
-    dispatch_work, plan_lookahead, recv_rank0_mtp_round_paced, recv_rank0_tokens_with_adoption,
+    dispatch_work, flush_deferred_sync, plan_lookahead, recv_rank0_mtp_round_paced,
+    recv_rank0_tokens_with_adoption,
 };
 use super::types::{
     BtRecyclePool, LoopMetrics, SchedulerRebuildConfig, SharedState, WorkerCmd, WorkerResult,
@@ -94,22 +95,14 @@ pub(super) fn coordinator_loop<T: TokenizerDecode + 'static>(
     let mut deferred_mtp_sync: Option<(Arc<MtpSyncInput>, bool)> = None;
 
     macro_rules! flush_deferred_sync {
-        () => {{
-            if let Some((sync_arc, sync_restricted)) = deferred_mtp_sync.take() {
-                if !broadcast_cmd(&worker_txs, "MtpSync", || WorkerCmd::MtpSync {
-                    input: Arc::clone(&sync_arc),
-                    use_restricted_stream: sync_restricted,
-                }) {
-                    false
-                } else {
-                    main_dirty.mark(!sync_restricted);
-                    pending_acks.push_back(PendingAck::MtpSyncAll);
-                    true
-                }
-            } else {
-                true
-            }
-        }};
+        () => {
+            flush_deferred_sync(
+                &mut deferred_mtp_sync,
+                &worker_txs,
+                &mut pending_acks,
+                &mut main_dirty,
+            )
+        };
     }
 
     macro_rules! pump_lane {
@@ -138,6 +131,7 @@ pub(super) fn coordinator_loop<T: TokenizerDecode + 'static>(
                     worker_txs: &worker_txs,
                     worker_done_rxs: &worker_done_rxs,
                     pending_acks: &mut pending_acks,
+                    deferred_mtp_sync: &mut deferred_mtp_sync,
                     main_dirty: &mut main_dirty,
                 };
                 let ok = pump_prefill_lane(&mut lctx, opts);
@@ -630,21 +624,13 @@ pub(super) fn coordinator_loop<T: TokenizerDecode + 'static>(
                         && (!cur.on_primary
                             || lane_pool.as_ref().is_some_and(LaneWorkerPool::is_busy)
                             || scheduler.has_active_lane_jobs());
+                    deferred_mtp_sync = Some((sync_arc, sync_restricted));
+                    scheduler.start_sync_sample(&scheduled_mtp, cur.started_at);
                     if reply.sync_launched_in_round {
-                        scheduler.start_sync_sample(&scheduled_mtp, cur.started_at);
                         scheduler.retire_sync_sample();
-                        deferred_mtp_sync = Some((sync_arc, sync_restricted));
-                    } else {
-                        if !broadcast_cmd(&worker_txs, "MtpSync", || WorkerCmd::MtpSync {
-                            input: Arc::clone(&sync_arc),
-                            use_restricted_stream: sync_restricted,
-                        }) {
-                            fatal_exit = true;
-                            break;
-                        }
-                        main_dirty.mark(!sync_restricted);
-                        scheduler.start_sync_sample(&scheduled_mtp, cur.started_at);
-                        pending_acks.push_back(PendingAck::MtpSyncAll);
+                    } else if !flush_deferred_sync!() {
+                        fatal_exit = true;
+                        break;
                     }
                 }
                 let round_s = cur.started_at.elapsed().as_secs_f64();

@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // 1Cat-vLLM 2.3.1 — Single-Node Step/MTP Dispatch, Lookahead Planning & Standard Step Commit.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, mpsc as std_mpsc};
 use std::time::{Duration, Instant};
@@ -16,7 +16,8 @@ use crate::request::TokenLogprobInfo;
 use crate::scheduler::{ContinuousScheduler, DeferredToken, ScheduledStep, ScheduledWork};
 use crate::tokenizer::TokenizerDecode;
 
-use super::single_node_control::{Rank0TokenReply, recv_rank0_tokens};
+use super::lane_boot::MainStreamDirty;
+use super::single_node_control::{PendingAck, Rank0TokenReply, recv_rank0_tokens};
 use super::types::{
     BtRecyclePool, LookaheadPlan, LoopMetrics, MtpRoundDispatch, SchedulerRebuildConfig,
     SharedState, StepDispatch, WorkerCmd, WorkerResult,
@@ -44,6 +45,26 @@ pub(super) struct LookaheadCtx<'a> {
     pub(super) seq_generated: &'a HashMap<u64, usize>,
     /// `(graph_max_kv_len, mtp_steps, control_pending)`
     pub(super) limits: (i32, usize, bool),
+}
+
+pub(super) fn flush_deferred_sync(
+    deferred: &mut Option<(Arc<MtpSyncInput>, bool)>,
+    worker_txs: &[std_mpsc::Sender<WorkerCmd>],
+    pending: &mut VecDeque<PendingAck>,
+    dirty: &mut MainStreamDirty,
+) -> bool {
+    let Some((input, use_restricted_stream)) = deferred.take() else {
+        return true;
+    };
+    if !broadcast_cmd(worker_txs, "MtpSync", || WorkerCmd::MtpSync {
+        input: Arc::clone(&input),
+        use_restricted_stream,
+    }) {
+        return false;
+    }
+    dirty.mark(!use_restricted_stream);
+    pending.push_back(PendingAck::MtpSyncAll);
+    true
 }
 
 pub(super) fn broadcast_cmd(
