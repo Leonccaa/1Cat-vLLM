@@ -2364,7 +2364,8 @@ bool test_bf16_linear_and_dense_moe(OnecatSession sess, OnecatStream stream) {
 }
 
 // ============================================================================
-// Test 9: INT8-QPN8 WMMA (`M=16, 32, 64`, TileCols=32/16, SplitK, SplitOut, BA)
+// Test 9: INT8-QPN8 WMMA (`M=16, 32, 64`, TileCols=32/16, SplitK, SplitOut, BA) and the
+// K=1024 single-row tile (`M<=8`, split and not)
 // ============================================================================
 
 bool test_int8_qpn8_wmma(OnecatSession sess, OnecatStream stream) {
@@ -2391,6 +2392,11 @@ bool test_int8_qpn8_wmma(OnecatSession sess, OnecatStream stream) {
       {8, 1920, 2560, 0, 0, 1.0f, "int8_qpn8_gen_k M=8 odd_kb15 2560x1920"},
       {8, 2176, 1024, 0, 0, 1.0f, "int8_qpn8_gen_k M=8 odd_kb17 1024x2176"},
       {16, 1920, 2560, 0, 0, 1.0f, "int8_qpn8_wmma M=16 odd_kb15 2560x1920"},
+      // K=1024 with M<=8 is the only shape of int8_qpn8_tile16_k1024_kernel (M>=9 goes to WMMA).
+      {1, 1024, 2560, 0, 0, 1.0f, "int8_qpn8_k1024 M=1 2560x1024"},
+      {3, 1024, 1280, 0, 0, 0.5f, "int8_qpn8_k1024 M=3 1280x1024"},
+      {8, 1024, 2560, 0, 0, 1.0f, "int8_qpn8_k1024 M=8 2560x1024"},
+      {8, 1024, 1280, 512, 0, 1.0f, "int8_qpn8_k1024 M=8 split2 1280+512x1024"},
   };
 
   for (const auto& tc : cases) {
@@ -2462,6 +2468,13 @@ bool test_int8_qpn8_wmma(OnecatSession sess, OnecatStream stream) {
                          double min_cos) {
       std::vector<half> h_o(static_cast<size_t>(tc.m) * n);
       CHECK_OK(copy_d2h(h_o, d_out_ptr, stream));
+      // FNV-1a of the output bits, to compare runs against another library build byte for byte.
+      uint64_t out_hash = 1469598103934665603ull;
+      for (const half& h : h_o) {
+        out_hash = (out_hash ^ h_to_u16(h)) * 1099511628211ull;
+      }
+      std::printf("       %s output fnv1a=%016llx\n", lbl,
+                  static_cast<unsigned long long>(out_hash));
       std::vector<double> ref(h_o.size(), 0.0), got(h_o.size(), 0.0);
       for (int i = 0; i < tc.m; ++i) {
         for (int j = 0; j < n; ++j) {
@@ -2485,7 +2498,7 @@ bool test_int8_qpn8_wmma(OnecatSession sess, OnecatStream stream) {
       return false;
     if (tc.n1 > 0) {
       if (!check_mat(h_w1, d_o1.ptr, tc.n1, tc.alpha,
-                     "int8_qpn8_wmma M=64 split out1", 0.03, 0.9995))
+                     "int8_qpn8 split out1", 0.03, 0.9995))
         return false;
     }
     if (tc.ba_n > 0) {

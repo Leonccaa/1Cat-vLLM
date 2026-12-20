@@ -1,0 +1,290 @@
+// SPDX-License-Identifier: Apache-2.0
+// Launch-time device validation: the once-per-device kernel attribute helper reports a failed call
+// (without leaving its error behind) and retries it, the SM-count queries return the count of the
+// device they are asked for and fail for a device that cannot be queried instead of guessing a
+// count, and the Markov multi-step launcher, which sizes its grid from the SM count, still picks the
+// argmax. With two visible cards of different SM counts (for example a V100 and an RTX 8000) the
+// per-device checks tell a query of the right device from one that always asks device 0.
+
+#include "comm/nvlink_comm_common.cuh"
+#include "kernels/common/func_attr_once.hpp"
+#include "onecat/ops_spec_decode.h"
+#include "onecat/runtime.h"
+#include "runtime/internal.hpp"
+
+#include <cuda_fp16.h>
+#include <cuda_runtime.h>
+
+#include <cstdint>
+#include <cstdio>
+#include <cstring>
+#include <random>
+#include <vector>
+
+namespace {
+
+int g_failures = 0;
+
+#define CHECK(cond, msg)                                                    \
+  do {                                                                      \
+    if (!(cond)) {                                                          \
+      std::fprintf(stderr, "[FAIL] %s:%d: %s\n", __FILE__, __LINE__, msg);  \
+      ++g_failures;                                                         \
+    }                                                                       \
+  } while (0)
+
+constexpr int kNoSuchDevice = 999;
+
+__global__ void probe_kernel(int* out) { *out = 1; }
+
+int carveout_of_probe_kernel() {
+  cudaFuncAttributes attrs{};
+  if (cudaFuncGetAttributes(&attrs, probe_kernel) != cudaSuccess) {
+    return -1;
+  }
+  return attrs.preferredShmemCarveout;
+}
+
+// The status of a failed attempt carries the failure; the runtime's last error must not, or the
+// launch check that follows a retried, successful attempt would report the old failure again.
+void test_carveout_failure_leaves_no_cuda_error(int device) {
+  onecat::sm70::FuncAttrOnce once;
+  // A function that is no kernel makes cudaFuncSetAttribute fail.
+  const OnecatStatus failed =
+      once.ensure_carveout(reinterpret_cast<const void*>(&carveout_of_probe_kernel), device, 50,
+                           "test_launch_validation(bad kernel)");
+  CHECK(failed != ONECAT_OK, "a failing cudaFuncSetAttribute must be reported");
+  CHECK(cudaGetLastError() == cudaSuccess,
+        "a failed attempt must not leave its CUDA error as the last error");
+}
+
+void test_carveout_retry_after_a_failed_attempt(int device) {
+  onecat::sm70::FuncAttrOnce once;
+  const void* real_kernel = reinterpret_cast<const void*>(probe_kernel);
+  CHECK(once.ensure_carveout(reinterpret_cast<const void*>(&carveout_of_probe_kernel), device, 50,
+                             "test_launch_validation(bad kernel)") != ONECAT_OK,
+        "a failing cudaFuncSetAttribute must be reported");
+  // The failure must not mark the device as done: the same instance applies the attribute next.
+  // No error is cleared in between: a launcher retries and then checks its launch.
+  CHECK(once.ensure_carveout(real_kernel, device, 50, "test_launch_validation") == ONECAT_OK,
+        "the attribute is applied after a failed attempt");
+  CHECK(cudaGetLastError() == cudaSuccess,
+        "a retried attempt must not carry the old failure to the next error check");
+  int* d_out = nullptr;
+  CHECK(cudaMalloc(&d_out, sizeof(int)) == cudaSuccess, "cudaMalloc");
+  probe_kernel<<<1, 1>>>(d_out);
+  CHECK(cudaGetLastError() == cudaSuccess, "the launch after a retried attempt");
+  CHECK(cudaDeviceSynchronize() == cudaSuccess, "probe kernel");
+  cudaFree(d_out);
+  CHECK(carveout_of_probe_kernel() == 50, "the carveout was not applied after the failed attempt");
+  // Once applied, the device is done: a later call changes nothing.
+  CHECK(cudaFuncSetAttribute(probe_kernel, cudaFuncAttributePreferredSharedMemoryCarveout, 25) ==
+            cudaSuccess,
+        "reset the carveout");
+  CHECK(once.ensure_carveout(real_kernel, device, 50, "test_launch_validation") == ONECAT_OK,
+        "second call");
+  CHECK(carveout_of_probe_kernel() == 25, "the attribute is applied only once per device");
+}
+
+// Every visible device is asked for itself; the expected value is the runtime's own attribute of
+// that device. A query that always asks device 0, or returns a fixed count, passes only on rigs
+// whose cards all have the same SM count, so the values are printed for the log.
+void test_sm_count_matches_each_device(int device_count) {
+  for (int device = 0; device < device_count; ++device) {
+    int attr = 0;
+    CHECK(cudaDeviceGetAttribute(&attr, cudaDevAttrMultiProcessorCount, device) == cudaSuccess,
+          "device attribute");
+    int32_t sms = 0;
+    CHECK(onecat::detail::device_sm_count(device, &sms) == ONECAT_OK, "device_sm_count");
+    int32_t stream_sms = 0;
+    CHECK(onecat::comm::query_stream_sm_count(device, nullptr, &stream_sms) == ONECAT_OK,
+          "query_stream_sm_count");
+    std::printf("device %d: %d SMs (attribute), device_sm_count %d, query_stream_sm_count %d\n",
+                device, attr, sms, stream_sms);
+    CHECK(sms == attr, "device_sm_count must equal the SM count of the device it is asked for");
+    CHECK(stream_sms == attr,
+          "a stream without a Green Context sees the whole device it is asked for");
+  }
+}
+
+void test_sm_count_of_an_unknown_device_fails() {
+  int32_t sms = -7;
+  CHECK(onecat::detail::device_sm_count(kNoSuchDevice, &sms) != ONECAT_OK,
+        "device_sm_count must fail for a device that does not exist");
+  CHECK(sms == -7, "a failed device_sm_count leaves the output untouched");
+  CHECK(cudaGetLastError() == cudaSuccess, "a failed device_sm_count must not leave a CUDA error");
+  int32_t stream_sms = -7;
+  CHECK(onecat::comm::query_stream_sm_count(kNoSuchDevice, nullptr, &stream_sms) != ONECAT_OK,
+        "query_stream_sm_count must fail for a device that does not exist");
+  CHECK(stream_sms == -7, "a failed query_stream_sm_count leaves the output untouched");
+  CHECK(cudaGetLastError() == cudaSuccess,
+        "a failed query_stream_sm_count must not leave a CUDA error");
+}
+
+
+uint16_t bf16_bits(float value) {
+  uint32_t bits = 0;
+  std::memcpy(&bits, &value, sizeof(bits));
+  return static_cast<uint16_t>((bits + 0x7fffu + ((bits >> 16) & 1u)) >> 16);
+}
+
+float bf16_to_float(uint16_t bits) {
+  const uint32_t wide = static_cast<uint32_t>(bits) << 16;
+  float value = 0.0f;
+  std::memcpy(&value, &wide, sizeof(value));
+  return value;
+}
+
+// onecat_spec_markov_multi_step_bf16 sizes its grid from the SM count of the stream's device. For
+// every kernel variant (1, 2, 4, 8 and the generic 9..16 sequences) each drafted token must be the
+// argmax of base logit + Markov score; the reference is rebuilt on the host from the token the
+// launcher itself chose one step earlier, and a pick within a small margin of the best score is
+// accepted (the HMMA variants round the BF16 head to FP16). The hash of the drafts is printed so a
+// run against another library build can be compared byte for byte.
+void test_markov_multi_step(OnecatSession session) {
+  constexpr int32_t kBlock = 5, kVocab = 8192, kRank = 256;
+  constexpr double kMargin = 0.03;
+  OnecatStream stream = onecat_session_compute_stream(session);
+  std::mt19937 rng(41);
+  std::normal_distribution<float> logit_dist(0.0f, 2.0f), embed_dist(0.0f, 0.5f), head_dist(0.0f, 0.05f);
+  std::vector<__half> embed(static_cast<size_t>(kVocab) * kRank);
+  std::vector<uint16_t> head(static_cast<size_t>(kVocab) * kRank);
+  for (auto& value : embed) value = __float2half_rn(embed_dist(rng));
+  for (auto& value : head) value = bf16_bits(head_dist(rng));
+  void *d_embed = nullptr, *d_head = nullptr;
+  CHECK(cudaMalloc(&d_embed, embed.size() * sizeof(__half)) == cudaSuccess, "cudaMalloc embed");
+  CHECK(cudaMalloc(&d_head, head.size() * sizeof(uint16_t)) == cudaSuccess, "cudaMalloc head");
+  cudaMemcpy(d_embed, embed.data(), embed.size() * sizeof(__half), cudaMemcpyHostToDevice);
+  cudaMemcpy(d_head, head.data(), head.size() * sizeof(uint16_t), cudaMemcpyHostToDevice);
+
+  for (const int32_t num_seqs : {1, 2, 3, 4, 8, 9, 16}) {
+    std::vector<__half> logits(static_cast<size_t>(num_seqs) * kBlock * kVocab);
+    for (auto& value : logits) value = __float2half_rn(logit_dist(rng));
+    std::vector<int32_t> anchors(num_seqs);
+    for (auto& token : anchors) token = static_cast<int32_t>(rng() % kVocab);
+    const std::vector<int32_t> unset(static_cast<size_t>(num_seqs) * kBlock, -1);
+    __half* d_logits = nullptr;
+    int32_t *d_anchors = nullptr, *d_draft = nullptr, *d_prev = nullptr;
+    void* d_workspace = nullptr;
+    constexpr size_t kWorkspaceBytes = 64 * 1024;
+    CHECK(cudaMalloc(&d_logits, logits.size() * sizeof(__half)) == cudaSuccess, "cudaMalloc logits");
+    CHECK(cudaMalloc(&d_anchors, num_seqs * sizeof(int32_t)) == cudaSuccess, "cudaMalloc anchors");
+    CHECK(cudaMalloc(&d_draft, unset.size() * sizeof(int32_t)) == cudaSuccess, "cudaMalloc draft");
+    CHECK(cudaMalloc(&d_prev, num_seqs * sizeof(int32_t)) == cudaSuccess, "cudaMalloc prev");
+    CHECK(cudaMalloc(&d_workspace, kWorkspaceBytes) == cudaSuccess, "cudaMalloc workspace");
+    cudaMemcpy(d_logits, logits.data(), logits.size() * sizeof(__half), cudaMemcpyHostToDevice);
+    cudaMemcpy(d_anchors, anchors.data(), num_seqs * sizeof(int32_t), cudaMemcpyHostToDevice);
+    cudaMemcpy(d_draft, unset.data(), unset.size() * sizeof(int32_t), cudaMemcpyHostToDevice);
+    cudaMemset(d_prev, 0, num_seqs * sizeof(int32_t));
+    cudaMemset(d_workspace, 0, kWorkspaceBytes);
+
+    OnecatSpecMarkovDesc desc{};
+    desc.base_logits_fp16 = d_logits;
+    desc.markov_embed_fp16 = d_embed;
+    desc.markov_head_bf16 = d_head;
+    desc.prev_or_anchor_tokens = d_anchors;
+    desc.prev_tokens_inout = d_prev;
+    desc.draft_out = d_draft;
+    desc.workspace = d_workspace;
+    desc.workspace_bytes = kWorkspaceBytes;
+    desc.num_seqs = num_seqs;
+    desc.tp_size = 1;
+    desc.block_size = kBlock;
+    desc.local_vocab = kVocab;
+    desc.full_vocab = kVocab;
+    desc.vocab_start = 0;
+    desc.rank_dim = kRank;
+    const OnecatStatus status = onecat_spec_markov_multi_step_bf16(&desc, stream);
+    CHECK(status == ONECAT_OK, "onecat_spec_markov_multi_step_bf16");
+    CHECK(onecat_stream_sync(stream) == ONECAT_OK, "markov stream sync");
+    std::vector<int32_t> draft(unset.size());
+    cudaMemcpy(draft.data(), d_draft, draft.size() * sizeof(int32_t), cudaMemcpyDeviceToHost);
+
+    int exact = 0, total = 0;
+    uint64_t hash = 1469598103934665603ull;
+    for (int32_t seq = 0; seq < num_seqs; ++seq) {
+      int32_t previous = anchors[seq];
+      for (int32_t step = 0; step < kBlock; ++step) {
+        const int32_t chosen = draft[static_cast<size_t>(seq) * kBlock + step];
+        hash = (hash ^ static_cast<uint32_t>(chosen)) * 1099511628211ull;
+        double best = -1e30, chosen_score = -1e30;
+        int32_t best_token = -1;
+        const __half* row_logits = logits.data() + (static_cast<size_t>(seq) * kBlock + step) * kVocab;
+        for (int32_t token = 0; token < kVocab; ++token) {
+          double dot = 0.0;
+          for (int32_t k = 0; k < kRank; ++k) {
+            dot += static_cast<double>(__half2float(embed[static_cast<size_t>(previous) * kRank + k])) *
+                   bf16_to_float(head[static_cast<size_t>(token) * kRank + k]);
+          }
+          const double score = static_cast<double>(__half2float(row_logits[token])) + dot;
+          if (score > best) {
+            best = score;
+            best_token = token;
+          }
+          if (token == chosen) chosen_score = score;
+        }
+        ++total;
+        exact += chosen == best_token;
+        CHECK(chosen >= 0 && chosen < kVocab && chosen_score >= best - kMargin,
+              "a drafted token must be the argmax of logit + Markov score");
+        previous = (chosen >= 0 && chosen < kVocab) ? chosen : 0;
+      }
+    }
+    std::printf("markov num_seqs=%2d: %d of %d drafts equal the host argmax, drafts fnv1a=%016llx\n",
+                num_seqs, exact, total, static_cast<unsigned long long>(hash));
+    cudaFree(d_logits);
+    cudaFree(d_anchors);
+    cudaFree(d_draft);
+    cudaFree(d_prev);
+    cudaFree(d_workspace);
+  }
+  cudaFree(d_embed);
+  cudaFree(d_head);
+}
+
+}  // namespace
+
+int main() {
+  int32_t device_count = 0;
+  if (onecat_device_count(&device_count) != ONECAT_OK || device_count <= 0) {
+    std::printf("[SKIP] No CUDA GPU detected; skipping test_launch_validation.\n");
+    return 0;
+  }
+  // The session lives on device 1 when there is one, so that "the device of the stream" and
+  // "device 0" are different devices on a rig with several visible cards.
+  const int32_t session_device = device_count > 1 ? 1 : 0;
+  OnecatSession session = nullptr;
+  if (onecat_session_create(session_device, &session) != ONECAT_OK) {
+    std::fprintf(stderr, "[FAIL] onecat_session_create: %s\n", onecat_last_error());
+    return 1;
+  }
+  const int device = onecat_session_device_id(session);
+  CHECK(device == session_device, "the session is on the requested device");
+  if (cudaSetDevice(device) != cudaSuccess) {
+    std::fprintf(stderr, "[FAIL] cudaSetDevice(%d)\n", device);
+    return 1;
+  }
+  test_carveout_failure_leaves_no_cuda_error(device);
+  test_carveout_retry_after_a_failed_attempt(device);
+  test_sm_count_matches_each_device(device_count);
+  {
+    int attr = 0;
+    int32_t session_stream_sms = 0;
+    CHECK(cudaDeviceGetAttribute(&attr, cudaDevAttrMultiProcessorCount, device) == cudaSuccess,
+          "device attribute");
+    CHECK(onecat::comm::query_stream_sm_count(
+              device, onecat::detail::unwrap_stream(onecat_session_compute_stream(session)),
+              &session_stream_sms) == ONECAT_OK,
+          "query_stream_sm_count on the session stream");
+    CHECK(session_stream_sms == attr, "the session stream sees the whole SM count of its device");
+  }
+  test_sm_count_of_an_unknown_device_fails();
+  test_markov_multi_step(session);
+  onecat_session_destroy(session);
+  if (g_failures != 0) {
+    std::fprintf(stderr, "test_launch_validation: %d failure(s)\n", g_failures);
+    return 1;
+  }
+  std::printf("test_launch_validation: PASS\n");
+  return 0;
+}

@@ -3,85 +3,11 @@
 // SILICON HYGIENE: Zero local-memory spill (lmem == 0), <= 64 regs, 100% AOT sm_70.
 #include "comm/nvlink_comm_common.cuh"
 
-#include <cuda.h>
-#include <dlfcn.h>
-
 #include <atomic>
 
 namespace onecat::comm {
 
 namespace {
-
-// Query the exact hardware SM count visible to `cu_stream` (supports CUDA 12.5+
-// Green Context SM partitions via dlopen("libcuda.so.1"), zero link-time
-// dependency on libcuda.so, fail-closed to 16 SMs on unexpected errors).
-int32_t query_stream_sm_count(int32_t device_id, cudaStream_t cu_stream) {
-  static std::atomic<int32_t> dev_sm_cache[16];
-  int32_t dev_sms = 0;
-  if (device_id >= 0 && device_id < 16) {
-    dev_sms = dev_sm_cache[device_id].load(std::memory_order_relaxed);
-  }
-  if (dev_sms <= 0) {
-    int attr_sms = 0;
-    if (cudaDeviceGetAttribute(&attr_sms, cudaDevAttrMultiProcessorCount,
-                               device_id) == cudaSuccess &&
-        attr_sms > 0) {
-      dev_sms = static_cast<int32_t>(attr_sms);
-    } else {
-      (void)cudaGetLastError();
-      dev_sms = 16;
-    }
-    if (device_id >= 0 && device_id < 16) {
-      dev_sm_cache[device_id].store(dev_sms, std::memory_order_relaxed);
-    }
-  }
-#if defined(CUDA_VERSION) && CUDA_VERSION >= 12050
-  using StreamGetGreenCtxFn = CUresult (*)(CUstream, CUgreenCtx*);
-  using GreenCtxGetDevResourceFn =
-      CUresult (*)(CUgreenCtx, CUdevResource*, CUdevResourceType);
-  struct GreenQueryApi {
-    StreamGetGreenCtxFn stream_get_green_ctx = nullptr;
-    GreenCtxGetDevResourceFn green_ctx_get_dev_resource = nullptr;
-  };
-  static std::once_flag once;
-  static GreenQueryApi api;
-  std::call_once(once, []() {
-    void* h = dlopen("libcuda.so.1", RTLD_LAZY | RTLD_LOCAL);
-    if (h == nullptr) {
-      h = dlopen("libcuda.so", RTLD_LAZY | RTLD_LOCAL);
-    }
-    if (h != nullptr) {
-      api.stream_get_green_ctx = reinterpret_cast<StreamGetGreenCtxFn>(
-          dlsym(h, "cuStreamGetGreenCtx"));
-      api.green_ctx_get_dev_resource =
-          reinterpret_cast<GreenCtxGetDevResourceFn>(
-              dlsym(h, "cuGreenCtxGetDevResource"));
-    }
-  });
-  if (cu_stream != nullptr && api.stream_get_green_ctx != nullptr &&
-      api.green_ctx_get_dev_resource != nullptr) {
-    CUgreenCtx gctx = nullptr;
-    if (api.stream_get_green_ctx(reinterpret_cast<CUstream>(cu_stream),
-                                 &gctx) == CUDA_SUCCESS) {
-      if (gctx != nullptr) {
-        CUdevResource res{};
-        if (api.green_ctx_get_dev_resource(gctx, &res,
-                                           CU_DEV_RESOURCE_TYPE_SM) ==
-                CUDA_SUCCESS &&
-            res.sm.smCount > 0u) {
-          return static_cast<int32_t>(res.sm.smCount);
-        }
-        return std::min<int32_t>(dev_sms, 16);
-      }
-      return dev_sms;
-    }
-    return std::min<int32_t>(dev_sms, 16);
-  }
-#else
-  (void)cu_stream;
-#endif
-  return dev_sms;
-}
 
 template <typename KernelFn>
 int32_t query_kernel_active_per_sm(KernelFn kernel, int32_t threads) {
@@ -977,8 +903,12 @@ OnecatStatus onecat_comm_prefill_push_rs_rms_norm_ag_fp16(
   const onecat::comm::P2PDevTable* tbl = g.dev_tables[comm->rank];
   const int self = comm->rank;
   const int total_tpr = num_tokens / W;
-  const int32_t stream_sms =
-      onecat::comm::query_stream_sm_count(comm->device_id, cu_stream);
+  int32_t stream_sms = 0;
+  {
+    const OnecatStatus sms_status = onecat::comm::query_stream_sm_count(
+        comm->device_id, cu_stream, &stream_sms);
+    if (sms_status != ONECAT_OK) return sms_status;
+  }
   if (hidden_size == 5120) {
     // Size grid to the exact co-resident CTA capacity of `cu_stream` (supports
     // 80-SM full GPU, 48/32-SM Dense Green Contexts, and 16-SM partitions) so

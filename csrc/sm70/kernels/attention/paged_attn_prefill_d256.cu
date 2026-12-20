@@ -595,11 +595,11 @@ struct AttnLtPlan {
 
 struct AttnLtDevState {
   std::mutex mu;
-  int32_t sm_count = 0;
   std::unordered_map<AttnLtKey, AttnLtPlan, AttnLtKeyHash> plans;
 };
 
-static AttnLtDevState g_attn_lt_devs[16];
+static constexpr int kAttnLtMaxDevices = 16;
+static AttnLtDevState g_attn_lt_devs[kAttnLtMaxDevices];
 
 static bool decode_lt_tile(int tile_id, int32_t& tm, int32_t& tn, float& perf) {
   switch (tile_id) {
@@ -652,7 +652,7 @@ static void select_attn_lt_algo(cublasLtHandle_t lt, size_t ws_bytes,
   cublasLtMatmulPreferenceDestroy(pref);
   if (hst != CUBLAS_STATUS_SUCCESS || n_found <= 0) return;
 
-  const int64_t sms = (sm_count > 0) ? static_cast<int64_t>(sm_count) : 80LL;
+  const int64_t sms = sm_count;
   struct Cand { cublasLtMatmulAlgo_t algo; size_t req_ws; float score; };
   Cand cands[32];
   int n_cands = 0;
@@ -788,24 +788,27 @@ static OnecatStatus attn_cublaslt_gemm_f16_f32acc(
   const size_t ws_bytes =
       (ws != nullptr) ? std::min<size_t>(raw_ws_bytes, 16ULL * 1024ULL * 1024ULL) : 0u;
 
-  auto& st = g_attn_lt_devs[dev & 15];
+  if (dev < 0 || dev >= kAttnLtMaxDevices) {
+    onecat::detail::set_last_error(
+        "paged_attention: device %d is outside the plan table (0..%d)", dev,
+        kAttnLtMaxDevices - 1);
+    return ONECAT_ERR_INVALID_ARG;
+  }
+  auto& st = g_attn_lt_devs[dev];
   AttnLtPlan plan{};
   bool found = false, transient = false;
-  int32_t sm_count = 80;
   const AttnLtKey key{static_cast<int32_t>(op_a), static_cast<int32_t>(op_b),
                       m_lt, n_lt, k_lt, lda, ldb, ldc};
   {
     std::lock_guard<std::mutex> lk(st.mu);
-    if (st.sm_count <= 0) {
-      int attr = 0;
-      st.sm_count = (cudaDeviceGetAttribute(&attr, cudaDevAttrMultiProcessorCount, dev) ==
-                         cudaSuccess && attr > 0) ? attr : 80;
-    }
-    sm_count = st.sm_count;
     auto it = st.plans.find(key);
     if (it != st.plans.end()) { plan = it->second; found = true; }
   }
   if (!found) {
+    // The SM count only steers the algorithm choice for a plan that is not cached yet.
+    int32_t sm_count = 0;
+    const OnecatStatus sms_status = onecat::detail::device_sm_count(dev, &sm_count);
+    if (sms_status != ONECAT_OK) return sms_status;
     plan = create_attn_lt_descs(op_a, op_b, m_lt, n_lt, k_lt, lda, ldb, ldc);
     select_attn_lt_algo(lt, ws_bytes, sm_count, m_lt, n_lt, k_lt, a_ptr, b_ptr,
                         c_ptr, ws, cu_stream, plan);

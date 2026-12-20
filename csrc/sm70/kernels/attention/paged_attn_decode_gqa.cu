@@ -3,6 +3,7 @@
 // (head_dim = 64, 128; FP16 / INT8 / FP8 KV). Zero getenv, lmem == 0.
 
 #include "paged_attn_common.cuh"
+#include "../common/func_attr_once.hpp"
 
 namespace {
 
@@ -520,14 +521,18 @@ OnecatStatus launch_paged_gqa_decode_impl(const OnecatPagedAttnDesc* desc,
   // Fast Grouped GQA + Multi-Query Volta HMMA884 Split-K Decode/Verify
   // Path for head_dim = 64, 128.
   if constexpr (kHeadDim >= 128) {
-    static std::atomic<uint32_t> carveout_dev_mask{0u};
+    static onecat::sm70::FuncAttrOnce carveout;
     int cur_dev = 0;
-    cudaGetDevice(&cur_dev);
-    const uint32_t dev_bit = 1u << (cur_dev & 31);
-    if ((carveout_dev_mask.load(std::memory_order_relaxed) & dev_bit) == 0u) {
-      cudaFuncSetAttribute(flash_v100_paged_gqa_decode_kernel<kHeadDim, kCodec>,
-                           cudaFuncAttributePreferredSharedMemoryCarveout, 100);
-      carveout_dev_mask.fetch_or(dev_bit, std::memory_order_relaxed);
+    const cudaError_t dev_err = cudaGetDevice(&cur_dev);
+    if (dev_err != cudaSuccess) {
+      return onecat::detail::check_cuda(
+          dev_err, "onecat_paged_attention(gqa_decode, cudaGetDevice)");
+    }
+    const OnecatStatus carveout_status = carveout.ensure_carveout(
+        reinterpret_cast<const void*>(flash_v100_paged_gqa_decode_kernel<kHeadDim, kCodec>),
+        cur_dev, 100, "onecat_paged_attention(gqa_decode)");
+    if (carveout_status != ONECAT_OK) {
+      return carveout_status;
     }
   }
 
