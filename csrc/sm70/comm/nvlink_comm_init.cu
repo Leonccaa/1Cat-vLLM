@@ -85,11 +85,10 @@ bool verify_full_mesh_p2p_silicon(const int32_t* dev_ids, int32_t world_size) {
       if (host_slots[i].x != exp_x || host_slots[i].y != 0xA5A55A5Au ||
           host_slots[i].z != ~static_cast<uint32_t>(i) ||
           host_slots[i].w != ~static_cast<uint32_t>(j)) {
-        std::fprintf(
-            stderr,
-            "[1cat-comm] NVLink P2P silicon probe failed on GPU%d->GPU%d; "
-            "falling back to host-mapped zero-copy PCIe LL comm\n",
-            dev_ids[i], dev_ids[j]);
+        std::fprintf(stderr,
+                     "[1cat-comm] P2P silicon probe failed on GPU%d->GPU%d; "
+                     "falling back to host-mapped zero-copy PCIe LL comm\n",
+                     dev_ids[i], dev_ids[j]);
         ok = false;
         break;
       }
@@ -930,7 +929,7 @@ bool p2p_exchange_3ptrs(OnecatComm comm, const void* p0, void* p1, void* p2,
   }
   auto& g = *comm->p2p_group;
   const int32_t W = g.world_size;
-  if (!g.all_p2p || W <= 1 || W > kMaxP2PRanks || comm->rank < 0 ||
+  if (!comm->has_nvlink_p2p || W <= 1 || W > kMaxP2PRanks || comm->rank < 0 ||
       comm->rank >= W) {
     return false;
   }
@@ -958,7 +957,8 @@ bool p2p_exchange_3ptrs_cached(OnecatComm comm, const void* p0, void* p1,
   auto& g = *comm->p2p_group;
   const int32_t W = g.world_size;
   const int32_t self = comm->rank;
-  if (!g.all_p2p || W <= 1 || W > kMaxP2PRanks || self < 0 || self >= W) {
+  if (!comm->has_nvlink_p2p || W <= 1 || W > kMaxP2PRanks || self < 0 ||
+      self >= W) {
     return false;
   }
   const ptrdiff_t off2 =
@@ -1089,11 +1089,10 @@ OnecatStatus onecat_comm_create_local_p2p(const OnecatSession* sessions,
     group->device_ids[r] = dev_ids[r];
   }
 
-  // Probe full-mesh native-atomic NVLink P2P access for every (i, j) pair,
-  // followed by a <1 ms live silicon P2P write/readback verification.
-  // Any PCIe-only, partial-NVLink, ACS-blocked, or ONECAT_DISABLE_NVLINK=1
-  // topology downgrades cleanly to host-mapped zero-copy PCIe LL comm.
+  // Ordinary collectives use peer loads/stores and local counters. Native
+  // peer atomics qualify the NVLink fast paths independently of transport.
   bool all_p2p = !onecat::detail::is_nvlink_disabled_by_env();
+  bool native_atomic_mesh = true;
   for (int32_t i = 0; i < world_size && all_p2p; ++i) {
     for (int32_t j = 0; j < world_size; ++j) {
       if (i == j) {
@@ -1111,10 +1110,11 @@ OnecatStatus onecat_comm_create_local_p2p(const OnecatSession* sessions,
         all_p2p = false;
         break;
       }
-      if (can_access == 0 || native_atomic == 0) {
+      if (can_access == 0) {
         all_p2p = false;
         break;
       }
+      native_atomic_mesh &= native_atomic != 0;
     }
   }
   if (all_p2p) {
@@ -1141,7 +1141,12 @@ OnecatStatus onecat_comm_create_local_p2p(const OnecatSession* sessions,
   }
 
   bool host_mapped = false;
-  if (!all_p2p) {
+  if (all_p2p && !native_atomic_mesh) {
+    std::fprintf(stderr,
+                 "[1cat-comm] TP=%d using verified direct PCIe P2P collectives "
+                 "(NVLink fast paths disabled)\n",
+                 world_size);
+  } else if (!all_p2p) {
     bool all_can_map = true;
     for (int32_t r = 0; r < world_size; ++r) {
       int can_map = 0;
@@ -1158,7 +1163,7 @@ OnecatStatus onecat_comm_create_local_p2p(const OnecatSession* sessions,
       std::fprintf(
           stderr,
           "[1cat-comm] TP=%d using SM70 host-mapped zero-copy PCIe LL comm "
-          "(CUDA Graphs supported; NVLink full-mesh %s)\n",
+          "(CUDA Graphs supported; direct P2P %s)\n",
           world_size,
           onecat::detail::is_nvlink_disabled_by_env()
               ? "disabled via ONECAT_DISABLE_NVLINK"
@@ -1171,7 +1176,7 @@ OnecatStatus onecat_comm_create_local_p2p(const OnecatSession* sessions,
   // Allocate per-rank staging buffers, sentinel-push buffers, device barrier
   // flags (kMaxBarrierBlocks * kMaxP2PRanks per slot for parallel push-flag
   // barriers), and events. Shared peer-visible buffers live in GPU VRAM under
-  // full-mesh NVLink P2P or pinned portable zero-copy host RAM under PCIe.
+  // verified direct P2P or pinned portable zero-copy host RAM otherwise.
   auto alloc_shared = [&](auto** out_ptr, size_t bytes, int init_byte,
                           bool do_init) -> OnecatStatus {
     void* raw = nullptr;
@@ -1341,7 +1346,7 @@ OnecatStatus onecat_comm_create_local_p2p(const OnecatSession* sessions,
 
     // Preload all split P2P comm CUDA modules on each rank device upfront so
     // CUDA 12 lazy loading never deadlocks under concurrent multi-rank launches
-    // (applies to BOTH NVLink P2P and host-mapped zero-copy PCIe LL comm!).
+    // on either direct or host-mapped transports.
     if (group->has_device_comm()) {
       onecat::comm::preload_comm_init_module(world_size);
       onecat::comm::preload_comm_allreduce_module(world_size);
@@ -1364,7 +1369,7 @@ OnecatStatus onecat_comm_create_local_p2p(const OnecatSession* sessions,
     impl->rank = r;
     impl->world_size = world_size;
     impl->device_id = dev_ids[r];
-    impl->has_nvlink_p2p = all_p2p;
+    impl->has_nvlink_p2p = all_p2p && native_atomic_mesh;
     impl->p2p_group = group;
     handles.push_back(std::move(impl));
   }

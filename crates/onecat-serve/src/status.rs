@@ -481,7 +481,7 @@ fn acceleration_paths(state: &ServeState, steps: usize) -> (Vec<&'static str>, V
                 } else if plan.nvlink_full_mesh {
                     "nvlink_p2p"
                 } else {
-                    "pcie_host_mapped_ll"
+                    "pcie_ll"
                 },
                 "kernel": plan.kernels.comm,
             },

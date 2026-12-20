@@ -272,7 +272,7 @@ impl SM70ExecutionPlan {
             }
             if !nvlink_full_mesh {
                 warn!(
-                    "NVLink full-mesh not detected across TP{} devices {:?}; using SM70 host-mapped zero-copy PCIe LL collectives (CUDA Graphs supported)",
+                    "NVLink full-mesh not detected across TP{} devices {:?}; probing direct PCIe P2P at communicator initialization with host-mapped fallback",
                     config.tp_size, selected_ids
                 );
             }
@@ -458,7 +458,7 @@ impl SM70ExecutionPlan {
         } else if nvlink_full_mesh {
             "nvlink_p2p_fused_ar_rmsnorm"
         } else {
-            "pcie_host_mapped_ll_sm70"
+            "pcie_ll_sm70"
         };
 
         let kernels = KernelSelection {

@@ -1198,7 +1198,7 @@ OnecatStatus onecat_comm_ll_ar_mhc_transition_fp32(
         "onecat_comm_ll_ar_mhc_transition_fp32: invalid args");
     return ONECAT_ERR_INVALID_ARG;
   }
-  if (comm->p2p_group == nullptr || !comm->p2p_group->all_p2p ||
+  if (comm->p2p_group == nullptr || !comm->has_nvlink_p2p ||
       (comm->world_size != 2 && comm->world_size != 4) ||
       desc->hidden_size != 5120 || num_tokens > 64 ||
       ((reinterpret_cast<uintptr_t>(desc->prev_block_out) & 15u) != 0u)) {
