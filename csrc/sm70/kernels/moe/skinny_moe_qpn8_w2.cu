@@ -1,5 +1,5 @@
-// 1CatRT distribution: LicenseRef-MITNC-1.0 (LICENSE). Header updated by 1CatAI. See NOTICE.
-// SPDX-License-Identifier: Apache-2.0
+// SPDX-License-Identifier: LicenseRef-MITNC-1.0
+// Modified by 1CatAI. Incorporated vLLM portions retain Apache-2.0. See NOTICE.
 // 1Cat-vLLM 2.1.0 — L2 Skinny FP8 QPN8 W2 Kernels (SM70).
 // Built on canonical `sm70_weight_loaders.cuh` (`wload::mma_k16_fp8_qpn8`)
 // and shared `skinny_moe_w2_ws.cuh`.

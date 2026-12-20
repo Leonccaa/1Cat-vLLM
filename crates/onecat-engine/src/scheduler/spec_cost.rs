@@ -1,5 +1,5 @@
-// 1CatRT distribution: LicenseRef-MITNC-1.0 (LICENSE). Header updated by 1CatAI. See NOTICE.
-// SPDX-License-Identifier: Apache-2.0
+// SPDX-License-Identifier: LicenseRef-MITNC-1.0
+// Copyright (c) 2025-2026 1CatAI and contributors
 //! Online pricing of legal speculative widths. No synthetic requests or extra device fences.
 
 use std::collections::HashMap;

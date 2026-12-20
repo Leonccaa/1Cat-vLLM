@@ -1,5 +1,5 @@
-// 1CatRT distribution: LicenseRef-MITNC-1.0 (LICENSE). Header updated by 1CatAI. See NOTICE.
-// SPDX-License-Identifier: Apache-2.0
+// SPDX-License-Identifier: LicenseRef-MITNC-1.0
+// Copyright (c) 2025-2026 1CatAI and contributors
 // 1Cat-vLLM 2.0.0 — L1 Full-Mesh NVLink P2P AllReduce (1-Shot & RS+AG) & AllGather (SM70).
 // SILICON HYGIENE: Zero local-memory spill (lmem == 0), <= 64 regs, 100% AOT sm_70.
 #include "comm/nvlink_comm_common.cuh"

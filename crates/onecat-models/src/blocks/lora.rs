@@ -1,5 +1,5 @@
-// 1CatRT distribution: LicenseRef-MITNC-1.0 (LICENSE). Header updated by 1CatAI. See NOTICE.
-// SPDX-License-Identifier: Apache-2.0
+// SPDX-License-Identifier: LicenseRef-MITNC-1.0
+// Copyright (c) 2025-2026 1CatAI and contributors
 //! Rank-local PEFT weights. Each active adapter has its own compact matrices and a
 //! token mask. This avoids reserving rank-128 slabs for unused slots and layers.
 use crate::{LoraAdapterSummary, StepInput};

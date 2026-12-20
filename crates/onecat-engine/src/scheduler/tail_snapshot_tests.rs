@@ -1,5 +1,5 @@
-// 1CatRT distribution: LicenseRef-MITNC-1.0 (LICENSE). Header updated by 1CatAI. See NOTICE.
-// SPDX-License-Identifier: Apache-2.0
+// SPDX-License-Identifier: LicenseRef-MITNC-1.0
+// Copyright (c) 2025-2026 1CatAI and contributors
 //! The end of an answer becomes a checkpoint, so the next turn reuses the answer from cache.
 
 use onecat_kv::{PagedKvPool, SparseCheckpointPolicy};

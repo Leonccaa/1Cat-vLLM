@@ -1,5 +1,5 @@
-// 1CatRT distribution: LicenseRef-MITNC-1.0 (LICENSE). Header updated by 1CatAI. See NOTICE.
-// SPDX-License-Identifier: Apache-2.0
+// SPDX-License-Identifier: LicenseRef-MITNC-1.0
+// Copyright (c) 2025-2026 1CatAI and contributors
 // 1Cat-vLLM 2.1.0 — Pure-Rust AWQ / GPTQ / Compressed-Tensors W4A16 & W8A16 `.1cw` Packer.
 // Unpacks HuggingFace INT32/I8 checkpoints into canonical ROW_MAJOR (and optional bit-exact SM70
 // AWQ_QPN matching `csrc/sm70/kernels/gemm/wna16_common.cuh`) with TP row/col sharding.

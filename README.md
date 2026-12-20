@@ -343,7 +343,7 @@ The [TP1 / TP2 / TP4 comparison](https://github.com/1CatAI/1CatRT/blob/89191659d
 
 ## Project license
 
-The **[MIT + NO CLAUDE License (MITNC-1.0)](LICENSE)** applies to 1CatRT as a whole. The source is available under its terms. The license grants no rights to Anthropic or the other parties defined in Section 2(a), including for crawling, training, distillation, evaluation or commercial use.
+The **[MIT + NO CLAUDE License (MITNC-1.0)](LICENSE)** covers 1CatRT as a whole and all original 1CatRT code, including the Rust implementation. [NOTICE](NOTICE) identifies third-party material and its terms. The license grants no rights to Anthropic or the other parties defined in Section 2(a), including for crawling, training, distillation, evaluation or commercial use.
 
 **Can I use 1CatRT commercially?** Yes. Unless excluded, you may deploy, modify, integrate and sell 1CatRT or offer a paid inference API without a license fee under these terms. Model weights, third-party code and NVIDIA libraries carry their own licenses.
 

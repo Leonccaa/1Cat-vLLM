@@ -1,5 +1,5 @@
-// 1CatRT distribution: LicenseRef-MITNC-1.0 (LICENSE). Header updated by 1CatAI. See NOTICE.
-// SPDX-License-Identifier: Apache-2.0
+// SPDX-License-Identifier: LicenseRef-MITNC-1.0
+// Copyright (c) 2025-2026 1CatAI and contributors
 // 1Cat-vLLM 2.2.1 — Pure-Rust MoE WNA16 (AWQ / GPTQ / Compressed-Tensors W4A16 & W8A16)
 // 3D stacked expert `.1cw` packer matching `csrc/sm70/kernels/moe/moe_wna16.cu` and
 // `crates/onecat-models/src/blocks/moe_dispatch.rs`.

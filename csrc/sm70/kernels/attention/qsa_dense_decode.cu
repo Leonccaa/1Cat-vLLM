@@ -1,5 +1,5 @@
-// 1CatRT distribution: LicenseRef-MITNC-1.0 (LICENSE). Header updated by 1CatAI. See NOTICE.
-// SPDX-License-Identifier: Apache-2.0
+// SPDX-License-Identifier: LicenseRef-MITNC-1.0
+// Modified by 1CatAI. Incorporated vLLM portions retain Apache-2.0. See NOTICE.
 // 1Cat-vLLM 2.0.0 — L2 Attention: QSA Dense G=4 & H=1 M<=8 Split-K Decode.
 // Zero getenv, regs <= 128, LOCAL == 0 on SM70.
 

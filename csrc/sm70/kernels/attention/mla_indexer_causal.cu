@@ -1,5 +1,5 @@
-// 1CatRT distribution: LicenseRef-MITNC-1.0 (LICENSE). Header updated by 1CatAI. See NOTICE.
-// SPDX-License-Identifier: Apache-2.0
+// SPDX-License-Identifier: LicenseRef-MITNC-1.0
+// Copyright (c) 2025-2026 1CatAI and contributors
 // 1Cat-vLLM 2.0.0 — L2 Attention: DeepSeek-V4.1 Dual-Table RoPE, C2 Pool/Write,
 // Causal MLA Indexer Partial Scorer (FP32/FP16) & Radix Top-K.
 // STRICT HYGIENE: Zero Torch / Python / getenv, lmem == 0 on SM70.

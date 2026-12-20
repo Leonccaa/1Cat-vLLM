@@ -1,5 +1,5 @@
-// 1CatRT distribution: LicenseRef-MITNC-1.0 (LICENSE). Header updated by 1CatAI. See NOTICE.
-// SPDX-License-Identifier: Apache-2.0
+// SPDX-License-Identifier: LicenseRef-MITNC-1.0
+// Copyright (c) 2025-2026 1CatAI and contributors
 // 1Cat-vLLM 2.3.1 — Commercial Disaggregated PD API Router (`onecat router --prefill ... --decode ...`).
 //
 // Maintains independent prefix-aware & KV-load-aware Prefill and Decode pools with:

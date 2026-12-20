@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
-# SPDX-License-Identifier: LicenseRef-MITNC-1.0 AND Apache-2.0
-# Modified by 1CatAI for distribution under MITNC-1.0. See LICENSE and NOTICE.
+# SPDX-License-Identifier: LicenseRef-MITNC-1.0
+# Copyright (c) 2025-2026 1CatAI and contributors
 # Sync local 1Cat-vLLM V2 sources to a remote SM70 (Tesla V100) host over SSH
 # and build lib1cat_sm70.so + CTests + PTX/ELF hygiene gates + Rust `onecat`.
 #

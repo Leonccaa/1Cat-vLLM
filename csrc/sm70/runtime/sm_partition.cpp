@@ -1,5 +1,5 @@
-// 1CatRT distribution: LicenseRef-MITNC-1.0 (LICENSE). Header updated by 1CatAI. See NOTICE.
-// SPDX-License-Identifier: Apache-2.0
+// SPDX-License-Identifier: LicenseRef-MITNC-1.0
+// Copyright (c) 2025-2026 1CatAI and contributors
 // 1Cat-vLLM 2.3.0 — L0/L1 Hardware SM Partitioning via CUDA 12.5+ Green Contexts.
 // Dynamically loads CUDA Driver API symbols via dlopen("libcuda.so.1") so
 // lib1cat_sm70.so retains zero hard link-time dependency on libcuda.so and

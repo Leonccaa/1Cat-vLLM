@@ -1,5 +1,5 @@
-// 1CatRT distribution: LicenseRef-MITNC-1.0 (LICENSE). Header updated by 1CatAI. See NOTICE.
-// SPDX-License-Identifier: Apache-2.0
+// SPDX-License-Identifier: LicenseRef-MITNC-1.0
+// Copyright (c) 2025-2026 1CatAI and contributors
 // 1Cat-vLLM 2.3.0 — L1 Dual-Island 8-GPU NVLink Bridge Collectives (SM70).
 //
 // Topology: two 4-GPU full-mesh NVLink islands {0..3} and {4..7} connected by

@@ -1,5 +1,5 @@
-// 1CatRT distribution: LicenseRef-MITNC-1.0 (LICENSE). Header updated by 1CatAI. See NOTICE.
-// SPDX-License-Identifier: Apache-2.0
+// SPDX-License-Identifier: LicenseRef-MITNC-1.0
+// Modified by 1CatAI. Incorporated vLLM portions retain Apache-2.0. See NOTICE.
 // 1Cat-vLLM 2.0.0 — L2 Attention: QSA Paged Indexer Scorer (#1789 4-Warp
 // Zero-Spill). Implements 4-warp (128-thread) SM70 paged index scoring with
 // exact left-to-right ordered head reduction of ReLU(q_h . k) and optional O(N)

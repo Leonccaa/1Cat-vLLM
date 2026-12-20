@@ -1,5 +1,5 @@
-// 1CatRT distribution: LicenseRef-MITNC-1.0 (LICENSE). Header updated by 1CatAI. See NOTICE.
-// SPDX-License-Identifier: Apache-2.0
+// SPDX-License-Identifier: LicenseRef-MITNC-1.0
+// Copyright (c) 2025-2026 1CatAI and contributors
 // 1Cat-vLLM 2.1.0 — Shared NVFP4 QPN2 / VEC4 Device Helpers (SM70).
 // Built on canonical `sm70_weight_loaders.cuh` (`wload::mma_k16_nvfp4_qpn2`,
 // `wload::decode_fp8_scale_pair_pow7`).

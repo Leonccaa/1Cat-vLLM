@@ -1,5 +1,5 @@
-// 1CatRT distribution: LicenseRef-MITNC-1.0 (LICENSE). Header updated by 1CatAI. See NOTICE.
-// SPDX-License-Identifier: Apache-2.0
+// SPDX-License-Identifier: LicenseRef-MITNC-1.0
+// Copyright (c) 2025-2026 1CatAI and contributors
 // 1Cat-vLLM 2.0.0 — L2 FP8-QPN8 SOTA Small-M (M = 1..40) HMMA884 Kernels (SM70).
 //
 // Closes the FP8 dense decode/spec gap on Volta SM70 using unified QPN8

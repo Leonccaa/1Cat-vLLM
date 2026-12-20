@@ -1,5 +1,5 @@
-// 1CatRT distribution: LicenseRef-MITNC-1.0 (LICENSE). Header updated by 1CatAI. See NOTICE.
-// SPDX-License-Identifier: Apache-2.0
+// SPDX-License-Identifier: LicenseRef-MITNC-1.0
+// Copyright (c) 2025-2026 1CatAI and contributors
 // 1Cat-vLLM 2.2.1 — Comprehensive unit tests for pure-Rust Gemma 4 `.1cw` packing
 // (Synthetic Dense E4B w/ YOCO + Double-Wide MLP + PLE + Unified Vision, Synthetic
 // 26B-A4B MoE TP=2 w/ K=V + 3D stacked experts + per_expert_scale folding, and

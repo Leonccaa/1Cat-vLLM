@@ -1,5 +1,5 @@
-// 1CatRT distribution: LicenseRef-MITNC-1.0 (LICENSE). Header updated by 1CatAI. See NOTICE.
-// SPDX-License-Identifier: Apache-2.0
+// SPDX-License-Identifier: LicenseRef-MITNC-1.0
+// Copyright (c) 2025-2026 1CatAI and contributors
 // 1Cat-vLLM 2.3.0 — Real-Silicon SM70 Test Suite for:
 //   1. TP8 Dual-Island Bridge8 Collectives (W=8) + Native I=288 MXFP4 MoE + H=8 MLA
 //   2. Bit-Exact blk_max-Pruned Top-512 at 512K & 1M Context (262K local + overflow)

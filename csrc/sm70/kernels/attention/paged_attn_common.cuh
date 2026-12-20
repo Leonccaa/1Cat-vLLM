@@ -1,5 +1,5 @@
-// 1CatRT distribution: LicenseRef-MITNC-1.0 (LICENSE). Header updated by 1CatAI. See NOTICE.
-// SPDX-License-Identifier: Apache-2.0
+// SPDX-License-Identifier: LicenseRef-MITNC-1.0
+// Modified by 1CatAI. Incorporated vLLM portions retain Apache-2.0. See NOTICE.
 // 1Cat-vLLM 2.0.0 — L2 Attention: Common Flash-V100 Paged Attention Helpers.
 // STRICT HYGIENE: Zero Torch / ATen / c10 / Python headers. Zero env-var
 // lookups. Zero local-memory stack spills (LOCAL == 0, STACK == 0) on SM70.

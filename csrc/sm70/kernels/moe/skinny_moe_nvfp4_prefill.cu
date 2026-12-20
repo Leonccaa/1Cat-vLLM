@@ -1,5 +1,5 @@
-// 1CatRT distribution: LicenseRef-MITNC-1.0 (LICENSE). Header updated by 1CatAI. See NOTICE.
-// SPDX-License-Identifier: Apache-2.0
+// SPDX-License-Identifier: LicenseRef-MITNC-1.0
+// Modified by 1CatAI. Incorporated vLLM portions retain Apache-2.0. See NOTICE.
 // 1Cat-vLLM 2.3.0 — L2 Native NVFP4 High-Throughput BM96xBN128 SMEM Prefill (SM70).
 // Covers QPN2 AND VEC4-interleaved NVFP4 MoE prefill (Qwen4 H=2048/I=128/K=8,
 // Flash-Next H=2560/I=160/K=10/E=512, and all H%32==0, I%32==0, top_k<=32).

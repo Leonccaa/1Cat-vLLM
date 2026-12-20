@@ -1,5 +1,5 @@
-// 1CatRT distribution: LicenseRef-MITNC-1.0 (LICENSE). Header updated by 1CatAI. See NOTICE.
-// SPDX-License-Identifier: Apache-2.0
+// SPDX-License-Identifier: LicenseRef-MITNC-1.0
+// Copyright (c) 2025-2026 1CatAI and contributors
 // 1Cat-vLLM 2.3.0 — L2 Attention: Zero-Barrier NVLink LL Super-Fused DCP=4
 // MLA Kernels (LocalH=8, D=512, M<=10, SM70 Volta AOT):
 //   1. `mla_ring_prep_dcp_ag_fp16_kernel`: fuses Q tail-64 RoPE + 1-RTT 4-GPU

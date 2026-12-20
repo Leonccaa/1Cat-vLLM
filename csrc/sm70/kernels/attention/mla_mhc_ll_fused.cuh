@@ -1,5 +1,5 @@
-// 1CatRT distribution: LicenseRef-MITNC-1.0 (LICENSE). Header updated by 1CatAI. See NOTICE.
-// SPDX-License-Identifier: Apache-2.0
+// SPDX-License-Identifier: LicenseRef-MITNC-1.0
+// Copyright (c) 2025-2026 1CatAI and contributors
 // 1Cat-vLLM 2.3.0 — L2 Attention: Single-Kernel 80-CTA Fused NVLink LL
 // AllReduce + Optional W2 Split-Group-4 Reduce & Shared Expert Fold + FP32 mHC
 // Expand/Collapse + Split-80 Projection + In-Kernel Grid Barrier + Collapse

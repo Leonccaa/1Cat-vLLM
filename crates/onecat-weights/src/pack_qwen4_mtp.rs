@@ -1,5 +1,5 @@
-// 1CatRT distribution: LicenseRef-MITNC-1.0 (LICENSE). Header updated by 1CatAI. See NOTICE.
-// SPDX-License-Identifier: Apache-2.0
+// SPDX-License-Identifier: LicenseRef-MITNC-1.0
+// Copyright (c) 2025-2026 1CatAI and contributors
 // 1Cat-vLLM 2.0.0 — Standalone `dmtp` / `Qwen3.8-Flash-Next-MTP` & inline `Qwen3.5/3.6-MoE` MTP
 // streaming `.1cw` weight packing helpers (zero unsafe).
 

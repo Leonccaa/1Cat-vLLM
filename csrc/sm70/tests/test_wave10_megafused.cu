@@ -1,5 +1,5 @@
-// 1CatRT distribution: LicenseRef-MITNC-1.0 (LICENSE). Header updated by 1CatAI. See NOTICE.
-// SPDX-License-Identifier: Apache-2.0
+// SPDX-License-Identifier: LicenseRef-MITNC-1.0
+// Copyright (c) 2025-2026 1CatAI and contributors
 // 1Cat-vLLM 2.3.0 — Real-Silicon SM70 Precision, CUDA-Graph Replay & Latency
 // Suite for Wave-10 Mega-Fused Kernels:
 //   1. onecat_moe_shared_gu_router_plan_sqrtsp_m8 (E=384,K=6 and E=128,K=3)

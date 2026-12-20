@@ -113,6 +113,6 @@ bash tools/v2/package_release.sh --thin --deb crates/target/release/onecat build
 ## License & Third-Party Notices
 
 - [MIT + NO CLAUDE License (MITNC-1.0)](LICENSE) applies to 1CatRT as a whole.
-- See [NOTICE](NOTICE) for component terms and attributions, including [Apache-2.0](LICENSES/Apache-2.0.txt), GGML/llama.cpp tables and NVIDIA CUDA libraries.
+- See [NOTICE](NOTICE) for component terms and attributions, including [Apache-2.0](LICENSES/Apache-2.0.txt) upstream portions, MIT-licensed GGML tables and v100-skinny kernels, and NVIDIA CUDA libraries.
 
 <!-- Modified by 1CatAI for the 1CatRT distribution. See LICENSE and NOTICE. -->

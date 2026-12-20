@@ -1,5 +1,5 @@
-// 1CatRT distribution: LicenseRef-MITNC-1.0 (LICENSE). Header updated by 1CatAI. See NOTICE.
-// SPDX-License-Identifier: Apache-2.0
+// SPDX-License-Identifier: LicenseRef-MITNC-1.0
+// Copyright (c) 2025-2026 1CatAI and contributors
 // 1Cat-vLLM 2.3.0 — Real-Silicon SM70 1-GPU & 8-GPU Precision, CUDA-Graph
 // Replay & Latency Suite for Wave-10c TP8-Sharded & Coalesced Kernels:
 //   T1 (1-GPU): onecat_dense_fp8_qpn8_chain2_m8 (32-col coalesced wo_a->wo_b)

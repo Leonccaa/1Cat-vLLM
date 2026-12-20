@@ -1,5 +1,5 @@
-// 1CatRT distribution: LicenseRef-MITNC-1.0 (LICENSE). Header updated by 1CatAI. See NOTICE.
-// SPDX-License-Identifier: Apache-2.0
+// SPDX-License-Identifier: LicenseRef-MITNC-1.0
+// Copyright (c) 2025-2026 1CatAI and contributors
 // 1Cat-vLLM 2.3.0 — L2 Single-CTA All-N NVFP4 MoE Prefill W13+SwiGLU/GeGLU (SM70).
 // Included inside the anonymous namespace of skinny_moe_nvfp4_prefill.cu.
 // Computes ALL gate+up columns of an expert M-tile (BM=96) in ONE CTA:

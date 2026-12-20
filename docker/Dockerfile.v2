@@ -1,5 +1,5 @@
-# SPDX-License-Identifier: LicenseRef-MITNC-1.0 AND Apache-2.0
-# Modified by 1CatAI for distribution under MITNC-1.0. See LICENSE and NOTICE.
+# SPDX-License-Identifier: LicenseRef-MITNC-1.0
+# Copyright (c) 2025-2026 1CatAI and contributors
 # 1CatRT 2.0.1 — Lean Multi-Stage SM70 (Tesla V100) Production Image
 # Zero PyTorch, Zero Python runtime, Zero Triton JIT: only `onecat` + `lib1cat_sm70.so`.
 

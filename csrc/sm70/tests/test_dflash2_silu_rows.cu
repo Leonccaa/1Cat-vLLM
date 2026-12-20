@@ -1,5 +1,5 @@
-// 1CatRT distribution: LicenseRef-MITNC-1.0 (LICENSE). Header updated by 1CatAI. See NOTICE.
 // SPDX-License-Identifier: Apache-2.0
+// Contributed by Peuqui. License header updated by 1CatAI. See NOTICE.
 // onecat_spec_silu_mul_sm70: the vec8 fast path (16-byte aligned buffers, n_cols a multiple of 8 and
 // at most 2048) and the general path (any other buffer) must produce the same bits and the same row
 // scale for every row, including rows with infinite values.

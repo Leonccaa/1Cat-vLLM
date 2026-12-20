@@ -1,5 +1,5 @@
-// 1CatRT distribution: LicenseRef-MITNC-1.0 (LICENSE). Header updated by 1CatAI. See NOTICE.
-// SPDX-License-Identifier: Apache-2.0
+// SPDX-License-Identifier: LicenseRef-MITNC-1.0
+// Modified by 1CatAI. Incorporated vLLM portions retain Apache-2.0. See NOTICE.
 // 1Cat-vLLM 2.0.0 — Single-Pass M=9..64 K=2048 Signed-INT8 QPN8 Batch GEMM Kernels (SM70).
 // Harvested from v1.6.1 csrc/sm70_turbomind/ops/fp8_qpn8_sm70.cu (#1751).
 // Included inside fp8_qpn8_gemm.cu anonymous namespace.

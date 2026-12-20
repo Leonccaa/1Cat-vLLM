@@ -1,5 +1,5 @@
-// 1CatRT distribution: LicenseRef-MITNC-1.0 (LICENSE). Header updated by 1CatAI. See NOTICE.
-// SPDX-License-Identifier: Apache-2.0
+// SPDX-License-Identifier: LicenseRef-MITNC-1.0
+// Copyright (c) 2025-2026 1CatAI and contributors
 // 1Cat-vLLM 2.0.0 — Standalone C++/CUDA Precision & Roofline Test Suite for L2
 // GEMM (FP16, NVFP4 RAW/QPN2, FP8 Block/QPN8), Norm/Activation/Embedding, and
 // MoE (Router + Fused MoE across FP8, NVFP4 RAW/QPN2, MXFP4 V41).

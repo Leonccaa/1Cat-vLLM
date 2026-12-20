@@ -1,5 +1,5 @@
-// 1CatRT distribution: LicenseRef-MITNC-1.0 (LICENSE). Header updated by 1CatAI. See NOTICE.
-// SPDX-License-Identifier: Apache-2.0
+// SPDX-License-Identifier: LicenseRef-MITNC-1.0
+// Copyright (c) 2025-2026 1CatAI and contributors
 // 1Cat-vLLM 2.0.0 — Inkling-2-Mini 384-choose-8 Polymorphic MoE execution (NVFP4 / Dense-MXFP8 / FP8 / WNA16 / GGUF).
 
 use anyhow::{Result, bail};

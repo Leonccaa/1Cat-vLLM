@@ -1,5 +1,5 @@
-// 1CatRT distribution: LicenseRef-MITNC-1.0 (LICENSE). Header updated by 1CatAI. See NOTICE.
-// SPDX-License-Identifier: Apache-2.0
+// SPDX-License-Identifier: LicenseRef-MITNC-1.0
+// Copyright (c) 2025-2026 1CatAI and contributors
 //! Muse-Glimmer's KV split when its sliding-window layers keep a ring.
 //!
 //! Three of every four Muse-Glimmer layers (39 of 52) and all of its DFlash-2 drafter's layers use

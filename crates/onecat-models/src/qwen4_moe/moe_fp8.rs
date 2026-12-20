@@ -1,5 +1,5 @@
-// 1CatRT distribution: LicenseRef-MITNC-1.0 (LICENSE). Header updated by 1CatAI. See NOTICE.
-// SPDX-License-Identifier: Apache-2.0
+// SPDX-License-Identifier: LicenseRef-MITNC-1.0
+// Copyright (c) 2025-2026 1CatAI and contributors
 // 1Cat-vLLM 2.2.1 — Qwen4-MoE / Flash-Next Single-Pass Skinny FP8 & NVFP4 MoE paths (safe Rust).
 // Eliminates all 2x64 double-read chunking via unified `blocks::moe_dispatch::skinny` (M = 1..=512).
 

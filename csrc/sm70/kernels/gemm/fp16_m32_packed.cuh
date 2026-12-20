@@ -1,5 +1,5 @@
-// 1CatRT distribution: LicenseRef-MITNC-1.0 (LICENSE). Header updated by 1CatAI. See NOTICE.
-// SPDX-License-Identifier: Apache-2.0
+// SPDX-License-Identifier: LicenseRef-MITNC-1.0
+// Copyright (c) 2025-2026 1CatAI and contributors
 // 1Cat-vLLM 2.3.0 — L2 SM70 Exact-FP16 M32/M48/M64 Single-Pass Packed HMMA884
 // GEMM (17 <= M <= 64). Reads the EXACT SAME M8-packed weights
 // [N/Tile, K/16, Tile, 16] ONCE per CTA across 4/6/8 x 8-row A-groups:

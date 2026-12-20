@@ -1,5 +1,5 @@
-// 1CatRT distribution: LicenseRef-MITNC-1.0 (LICENSE). Header updated by 1CatAI. See NOTICE.
-// SPDX-License-Identifier: Apache-2.0
+// SPDX-License-Identifier: LicenseRef-MITNC-1.0
+// Copyright (c) 2025-2026 1CatAI and contributors
 // 1Cat-vLLM 2.0.0 — L2 Pure-SM70 Vision Tower Kernels (Unlimited Multi-Image).
 //   1. onecat_vision_normalize_patchify_fp16
 //   2. onecat_vision_layernorm_fp16          (exact FP32 stats + optional residual)

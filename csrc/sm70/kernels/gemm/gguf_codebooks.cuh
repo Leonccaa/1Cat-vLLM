@@ -1,5 +1,5 @@
-// 1CatRT distribution: LicenseRef-MITNC-1.0 (LICENSE). Header updated by 1CatAI. See NOTICE.
-// SPDX-License-Identifier: Apache-2.0
+// SPDX-License-Identifier: LicenseRef-MITNC-1.0
+// GGML lookup tables retain their MIT license. See NOTICE.
 // 1Cat-vLLM 2.1.0 — Official GGML 15-Format Block Structs & Codebooks (SM70).
 // Lookup tables and block layouts match ggml-org/llama.cpp ggml-common.h (MIT).
 // STRICT HYGIENE: Zero Torch / ATen / c10 / Python headers. Zero getenv().

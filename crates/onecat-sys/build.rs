@@ -1,4 +1,4 @@
-// 1CatRT distribution: LicenseRef-MITNC-1.0 (LICENSE). Header updated by 1CatAI. See NOTICE.
+// SPDX-License-Identifier: LicenseRef-MITNC-1.0
 use std::env;
 use std::path::PathBuf;
 

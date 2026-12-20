@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
-# SPDX-License-Identifier: LicenseRef-MITNC-1.0 AND Apache-2.0
-# Modified by 1CatAI for distribution under MITNC-1.0. See LICENSE and NOTICE.
+# SPDX-License-Identifier: LicenseRef-MITNC-1.0
+# Copyright (c) 2025-2026 1CatAI and contributors
 # One-line prebuilt binary installer for 1CatRT (Linux x86_64, NVIDIA Tesla V100 SM70).
 #
 # Usage:

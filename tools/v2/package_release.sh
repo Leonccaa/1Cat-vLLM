@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
-# SPDX-License-Identifier: LicenseRef-MITNC-1.0 AND Apache-2.0
-# Modified by 1CatAI for distribution under MITNC-1.0. See LICENSE and NOTICE.
+# SPDX-License-Identifier: LicenseRef-MITNC-1.0
+# Copyright (c) 2025-2026 1CatAI and contributors
 # Build zero-LD_LIBRARY_PATH Linux x86_64 SM70 release archives for 1CatRT
 # (tarball `.tar.gz` + `.sha256`, and optional Debian/Ubuntu `.deb` + `.sha256`).
 #

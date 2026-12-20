@@ -1,5 +1,5 @@
-// 1CatRT distribution: LicenseRef-MITNC-1.0 (LICENSE). Header updated by 1CatAI. See NOTICE.
-// SPDX-License-Identifier: Apache-2.0
+// SPDX-License-Identifier: LicenseRef-MITNC-1.0
+// Copyright (c) 2025-2026 1CatAI and contributors
 // 1Cat-vLLM 2.0.0 — Pure-Rust Vision Transformer (.1cw) Weight Packer Helper (0 unsafe).
 //
 // Discovers `model.visual.*` / `visual.*` tensors (e.g. the 333-key Qwen3.5/Qwen4 ViT),

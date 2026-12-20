@@ -1,5 +1,5 @@
-// 1CatRT distribution: LicenseRef-MITNC-1.0 (LICENSE). Header updated by 1CatAI. See NOTICE.
-// SPDX-License-Identifier: Apache-2.0
+// SPDX-License-Identifier: LicenseRef-MITNC-1.0
+// Copyright (c) 2025-2026 1CatAI and contributors
 // 1Cat-vLLM 2.0.0 — Unit tests for Inkling-2-Mini pure-Rust `.1cw` packing (TP1/TP2/TP4, NVFP4, MXFP8, AttnRes, Vision, DSpark-7).
 
 use std::fs::{self, File};

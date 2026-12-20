@@ -343,7 +343,7 @@ Qwen4-35B-A3B NVFP4 搭配 DFlash2，上下文从 8K 增至 512K，每轮解码�
 
 ## 项目许可
 
-1CatRT 整体采用 **[MIT + NO CLAUDE License（MITNC-1.0）](LICENSE)**，以源码可用的方式发布。许可不向 Anthropic 及第 2(a) 条定义的相关主体授予使用权，包括抓取、训练、蒸馏、评测和商业使用。
+1CatRT 整体及全部自研代码（含 Rust 实现）均采用 **[MIT + NO CLAUDE License（MITNC-1.0）](LICENSE)**。第三方材料的来源及适用条款见 [NOTICE](NOTICE)。许可不向 Anthropic 及第 2(a) 条定义的相关主体授予使用权，包括抓取、训练、蒸馏、评测和商业使用。
 
 **可以商用吗？** 可以。未被排除的个人和企业可按许可免费部署、修改、集成和销售 1CatRT，也可以提供付费推理 API。模型权重、第三方代码和 NVIDIA 运行库适用各自的条款。
 

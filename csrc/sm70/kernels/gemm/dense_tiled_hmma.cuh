@@ -1,5 +1,5 @@
-// 1CatRT distribution: LicenseRef-MITNC-1.0 (LICENSE). Header updated by 1CatAI. See NOTICE.
-// SPDX-License-Identifier: Apache-2.0
+// SPDX-License-Identifier: LicenseRef-MITNC-1.0
+// Copyright (c) 2025-2026 1CatAI and contributors
 // 1Cat-vLLM 2.0.0 — Unified SMEM-Staged Volta HMMA884 Dense Engine (v2).
 //
 // Accelerates ALL dense linear quantizations (NVFP4 QPN2, FP8 QPN8, INT8 QPN8,

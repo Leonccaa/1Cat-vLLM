@@ -1,5 +1,5 @@
-// 1CatRT distribution: LicenseRef-MITNC-1.0 (LICENSE). Header updated by 1CatAI. See NOTICE.
-// SPDX-License-Identifier: Apache-2.0
+// SPDX-License-Identifier: LicenseRef-MITNC-1.0
+// Modified by 1CatAI. Incorporated vLLM portions retain Apache-2.0. See NOTICE.
 // 1Cat-vLLM 2.1.0 — L2 Native NVFP4 Skinny W2 & Grouped MoE Forward (SM70).
 // Covers:
 //   - M <= 8 flagship (H=2048, I=128, K=8) & Flash-Next (H=2560, I=160, K=10)
