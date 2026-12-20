@@ -21,8 +21,9 @@ namespace {
 
 constexpr int32_t kMkMaxCtas = 120;
 constexpr int32_t kMkMaxR = 16;
+constexpr int32_t kMaxLlRanks = 8;
 constexpr int32_t kTop1MaxRows = 512;
-constexpr size_t kTop1SlotStrideU4 = 4u * static_cast<size_t>(kTop1MaxRows);
+constexpr size_t kTop1SlotStrideU4 = 5u * static_cast<size_t>(kTop1MaxRows);
 constexpr size_t kMkStateMinBytes =
     (32u + 2u * static_cast<size_t>(kMkMaxR) * static_cast<size_t>(kMkMaxCtas)) *
     sizeof(uint32_t);
@@ -30,7 +31,8 @@ constexpr size_t kMkStateMinBytes =
 struct Tp4Top1BufsPod {
   int32_t rank;
   int32_t device_id;
-  uint4* top1[4];
+  int32_t world_size;
+  uint4* top1[kMaxLlRanks];
   uint32_t* top1_seq;
 };
 
@@ -39,6 +41,7 @@ struct MkTop1Peers {
   uint4* buf_p0;
   uint4* buf_p1;
   uint4* buf_p2;
+  uint4* buf_br;
   uint32_t* seq_ptr;
   int32_t rank;
   int32_t has_p2p;
@@ -244,28 +247,41 @@ __global__ __launch_bounds__(512, 2) void v41_markov_scan_step_kernel(
     if constexpr (R_FIXED == 1) {
       float bv0 = -INFINITY;
       int32_t bi0 = INT_MAX;
-      for (int32_t v = v0 + warp; v < v1; v += kWarps) {
-        const uint4 wraw = __ldcs(
+      int32_t v = v0 + warp;
+      if (v < v1) {
+        uint4 w_cur = __ldcs(
             reinterpret_cast<const uint4*>(
                 markov_head_bf16 + static_cast<int64_t>(v) * 256) +
             lane);
-        const float w0 = __uint_as_float((wraw.x & 0xFFFFu) << 16);
-        const float w1 = __uint_as_float(wraw.x & 0xFFFF0000u);
-        const float w2 = __uint_as_float((wraw.y & 0xFFFFu) << 16);
-        const float w3 = __uint_as_float(wraw.y & 0xFFFF0000u);
-        const float w4 = __uint_as_float((wraw.z & 0xFFFFu) << 16);
-        const float w5 = __uint_as_float(wraw.z & 0xFFFF0000u);
-        const float w6 = __uint_as_float((wraw.w & 0xFFFFu) << 16);
-        const float w7 = __uint_as_float(wraw.w & 0xFFFF0000u);
-        const float dot =
-            mk_dot8_f32(w0, w1, w2, w3, w4, w5, w6, w7, &s_emb.f[0][emb_base]);
-        if (lane == 0) {
-          const int32_t gid = vocab_start + v;
-          const float sc = __half2float(__ldg(step_logits + v)) + dot;
-          if (sc > bv0 || (sc == bv0 && gid < bi0)) {
-            bv0 = sc;
-            bi0 = gid;
+#pragma unroll 1
+        for (; v < v1; v += kWarps) {
+          uint4 w_nxt{};
+          if (v + kWarps < v1) {
+            w_nxt = __ldcs(
+                reinterpret_cast<const uint4*>(
+                    markov_head_bf16 +
+                    static_cast<int64_t>(v + kWarps) * 256) +
+                lane);
           }
+          const float w0 = __uint_as_float((w_cur.x & 0xFFFFu) << 16);
+          const float w1 = __uint_as_float(w_cur.x & 0xFFFF0000u);
+          const float w2 = __uint_as_float((w_cur.y & 0xFFFFu) << 16);
+          const float w3 = __uint_as_float(w_cur.y & 0xFFFF0000u);
+          const float w4 = __uint_as_float((w_cur.z & 0xFFFFu) << 16);
+          const float w5 = __uint_as_float(w_cur.z & 0xFFFF0000u);
+          const float w6 = __uint_as_float((w_cur.w & 0xFFFFu) << 16);
+          const float w7 = __uint_as_float(w_cur.w & 0xFFFF0000u);
+          const float dot = mk_dot8_f32(w0, w1, w2, w3, w4, w5, w6, w7,
+                                        &s_emb.f[0][emb_base]);
+          if (lane == 0) {
+            const int32_t gid = vocab_start + v;
+            const float sc = __half2float(__ldg(step_logits + v)) + dot;
+            if (sc > bv0 || (sc == bv0 && gid < bi0)) {
+              bv0 = sc;
+              bi0 = gid;
+            }
+          }
+          w_cur = w_nxt;
         }
       }
       if (lane == 0) {
@@ -501,7 +517,7 @@ __global__ __launch_bounds__(512, 1) void v41_markov_reduce_step_kernel(
         const uint4 pkt = make_uint4(__float_as_uint(bv), tag,
                                      static_cast<uint32_t>(bi), tag);
         const size_t own_idx =
-            slot_off + static_cast<size_t>(peers.rank) * kTop1MaxRows +
+            slot_off + static_cast<size_t>(peers.rank & 3) * kTop1MaxRows +
             static_cast<size_t>(r);
         mk_st_vol_u4(peers.buf_p0 + own_idx, pkt);
         mk_st_vol_u4(peers.buf_p1 + own_idx, pkt);
@@ -525,22 +541,22 @@ __global__ __launch_bounds__(512, 1) void v41_markov_reduce_step_kernel(
   if (peers.has_p2p != 0) {
     if (tid < num_seqs) {
       const int r = tid;
-      const int rk = peers.rank;
+      const int rk_loc = peers.rank & 3;
       const uint2 own_pk = make_uint2(__float_as_uint(s_own_v[r]),
                                       static_cast<uint32_t>(s_own_i[r]));
       const uint4* const base_self = peers.buf_self + slot_off + r;
       const uint2 r0 =
-          (rk == 0) ? own_pk
-                    : mk_poll_top1_peer(base_self + 0 * kTop1MaxRows, tag);
+          (rk_loc == 0) ? own_pk
+                        : mk_poll_top1_peer(base_self + 0 * kTop1MaxRows, tag);
       const uint2 r1 =
-          (rk == 1) ? own_pk
-                    : mk_poll_top1_peer(base_self + 1 * kTop1MaxRows, tag);
+          (rk_loc == 1) ? own_pk
+                        : mk_poll_top1_peer(base_self + 1 * kTop1MaxRows, tag);
       const uint2 r2 =
-          (rk == 2) ? own_pk
-                    : mk_poll_top1_peer(base_self + 2 * kTop1MaxRows, tag);
+          (rk_loc == 2) ? own_pk
+                        : mk_poll_top1_peer(base_self + 2 * kTop1MaxRows, tag);
       const uint2 r3 =
-          (rk == 3) ? own_pk
-                    : mk_poll_top1_peer(base_self + 3 * kTop1MaxRows, tag);
+          (rk_loc == 3) ? own_pk
+                        : mk_poll_top1_peer(base_self + 3 * kTop1MaxRows, tag);
 
       float gv = __uint_as_float(r0.x);
       int32_t gi = static_cast<int32_t>(r0.y);
@@ -561,6 +577,23 @@ __global__ __launch_bounds__(512, 1) void v41_markov_reduce_step_kernel(
       if (v3r > gv || (v3r == gv && i3r < gi)) {
         gv = v3r;
         gi = i3r;
+      }
+      // Hop 2 (TP8 dual-island): 1-hop cross-island bridge exchange (slot 4).
+      if (peers.buf_br != nullptr) {
+        const size_t br_idx =
+            slot_off + 4u * kTop1MaxRows + static_cast<size_t>(r);
+        mk_st_vol_u4(peers.buf_br + br_idx,
+                     make_uint4(__float_as_uint(gv), tag,
+                                static_cast<uint32_t>(gi), tag));
+        __threadfence_system();
+        const uint2 br_pk =
+            mk_poll_top1_peer(base_self + 4 * kTop1MaxRows, tag);
+        const float vb = __uint_as_float(br_pk.x);
+        const int32_t ib = static_cast<int32_t>(br_pk.y);
+        if (vb > gv || (vb == gv && ib < gi)) {
+          gv = vb;
+          gi = ib;
+        }
       }
       const int32_t winner = (gi == INT_MAX) ? 0 : gi;
       draft_out[r * block_size + step] = winner;
@@ -663,10 +696,13 @@ extern "C" OnecatStatus onecat_spec_markov_multi_step_bf16(
         onecat::comm::p2p_ll_get_top1_bufs(desc->p2p_ll_handle, &pod);
     if (st != ONECAT_OK) return st;
     const int32_t rk = pod.rank;
+    const int32_t ib0 = rk & ~3;
+    const int32_t rk_loc = rk & 3;
     peers.buf_self = pod.top1[rk];
-    peers.buf_p0 = pod.top1[rk ^ 1];
-    peers.buf_p1 = pod.top1[rk ^ 2];
-    peers.buf_p2 = pod.top1[rk ^ 3];
+    peers.buf_p0 = pod.top1[ib0 | (rk_loc ^ 1)];
+    peers.buf_p1 = pod.top1[ib0 | (rk_loc ^ 2)];
+    peers.buf_p2 = pod.top1[ib0 | (rk_loc ^ 3)];
+    peers.buf_br = (pod.world_size == kMaxLlRanks) ? pod.top1[rk ^ 4] : nullptr;
     peers.seq_ptr = pod.top1_seq;
     peers.rank = rk;
     peers.has_p2p = 1;

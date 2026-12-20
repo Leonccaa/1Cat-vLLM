@@ -26,6 +26,31 @@ static __device__ __forceinline__ int32_t mla_dcp_filter_block(
 
 static __device__ __forceinline__ uint4 dequant_i8x8_to_h2x4(uint2 raw8,
                                                              float sc) {
+  const float asc = fabsf(sc);
+  if (asc >= 1e-4f && asc <= 32768.0f) {
+    const uint32_t u0 = raw8.x ^ 0x80808080u;
+    const uint32_t u1 = raw8.y ^ 0x80808080u;
+    const uint32_t exp1024 = 0x64006400u;
+    uint32_t p0, p1, p2, p3;
+    asm("prmt.b32 %0, %1, %2, 0x7170;" : "=r"(p0) : "r"(u0), "r"(exp1024));
+    asm("prmt.b32 %0, %1, %2, 0x7372;" : "=r"(p1) : "r"(u0), "r"(exp1024));
+    asm("prmt.b32 %0, %1, %2, 0x7170;" : "=r"(p2) : "r"(u1), "r"(exp1024));
+    asm("prmt.b32 %0, %1, %2, 0x7372;" : "=r"(p3) : "r"(u1), "r"(exp1024));
+    const half2 bias = __half2half2(__ushort_as_half(0xE480u));
+    const half2 sc2 = __float2half2_rn(sc);
+    const half2 h0 =
+        __hmul2(__hadd2(*reinterpret_cast<const half2*>(&p0), bias), sc2);
+    const half2 h1 =
+        __hmul2(__hadd2(*reinterpret_cast<const half2*>(&p1), bias), sc2);
+    const half2 h2 =
+        __hmul2(__hadd2(*reinterpret_cast<const half2*>(&p2), bias), sc2);
+    const half2 h3 =
+        __hmul2(__hadd2(*reinterpret_cast<const half2*>(&p3), bias), sc2);
+    return make_uint4(*reinterpret_cast<const uint32_t*>(&h0),
+                      *reinterpret_cast<const uint32_t*>(&h1),
+                      *reinterpret_cast<const uint32_t*>(&h2),
+                      *reinterpret_cast<const uint32_t*>(&h3));
+  }
   const int32_t w0 = static_cast<int32_t>(raw8.x),
                 w1 = static_cast<int32_t>(raw8.y);
   const half2 h0 = __floats2half2_rn(float(int8_t(w0 & 0xFF)) * sc,

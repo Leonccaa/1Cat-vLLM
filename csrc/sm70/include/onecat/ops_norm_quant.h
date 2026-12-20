@@ -410,6 +410,11 @@ OnecatStatus onecat_hc_transition_fp32(const OnecatHcTransitionDesc* desc,
 OnecatStatus onecat_comm_ll_ar_mhc_transition_fp32(
     OnecatComm comm, const OnecatHcTransitionDesc* desc, OnecatStream stream);
 
+OnecatStatus onecat_comm_ll_ar_mhc_w2_sg4_transition_fp32(
+    OnecatComm comm, const OnecatHcTransitionDesc* desc,
+    const float* prev_w2_sg4_fp32, const void* prev_shared_fp16,
+    OnecatStream stream);
+
 OnecatStatus onecat_tensor_aux_capture_fp16(const float* hidden_fp32,
                                             const int32_t* src_tok_indices,
                                             void* out_aux_fp16, int32_t count,

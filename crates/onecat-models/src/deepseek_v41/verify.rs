@@ -400,7 +400,10 @@ impl DeepseekV41Rank {
         }
 
         if !cross_pairs.is_empty() {
-            let tp_comm = require_comm(comm, "DCP cross-rank KV block copy")?;
+            let tp_comm = require_comm(
+                self.dcp_comm.as_ref().or(comm),
+                "DCP cross-rank KV block copy",
+            )?;
             let ws_mut = DeviceMutPtr::from_buf(&self.d_workspace);
             let ws_ptr = DevicePtr::from_buf(&self.d_workspace);
             for (svb, dvb) in cross_pairs {

@@ -128,11 +128,9 @@ pub(super) fn execute_pp_rank_step(
             DSPARK_VERIFY_K as i32,
             stream,
         )?;
-        // Rank 0 rolls back the shared host Engram history; synchronize TP ranks only on
-        // stages that own an Engram channel (Stages 0 & 1), skipping barrier on Stages 2 & 3!
-        if runner.has_stage_engram() {
-            tp_barrier.wait();
-        }
+        // `SharedEngramHost::commit_verify_accept` is serialized and deduplicated across
+        // all TP ranks via monotonic `commit_seq` under `cache.lock()`, and every rank
+        // runs it strictly before `prepare_engram_rows` on the same frame — no TP barrier needed.
     }
     if !frame.kv_copy_src.is_empty() {
         runner.copy_kv_blocks(tp_comm, &frame.kv_copy_src, &frame.kv_copy_dst, stream)?;
@@ -286,9 +284,17 @@ pub(super) fn execute_pp_rank_step(
         Some((gkey, _)) => {
             let pre_key = engram_pre_graph_key(gkey);
             if graph_cache.has(pre_key) {
-                // Stage 0 overlaps Layer-1 Engram peer RTT completely behind Layer-0 GPU compute.
-                graph_cache.launch(pre_key, stream)?;
-                runner.finish_engram_upload(stream)?;
+                if runner.engram_channel_count() >= 2 {
+                    // PP2 Stage 0: channel 0 (L1) is local RAM; overlap remote channel 1 (L14)
+                    // IB Engram RPC 100% behind GPU `pre_key` (`layers 0..14`).
+                    runner.finish_engram_channel_upload(0, stream)?;
+                    graph_cache.launch(pre_key, stream)?;
+                    runner.finish_engram_channel_upload(1, stream)?;
+                } else {
+                    // Single-channel PP4 stage: overlap Engram peer RTT behind `pre_key`.
+                    graph_cache.launch(pre_key, stream)?;
+                    runner.finish_engram_upload(stream)?;
+                }
                 graph_cache.launch(gkey, stream)?;
             } else {
                 runner.finish_engram_upload(stream)?;
@@ -427,9 +433,6 @@ pub(super) fn execute_pp_rank_step(
                 )?;
             }
             runner.dspark_record_verify_done(stream)?;
-            if staged_ctx_count > 0 {
-                runner.dspark_launch_staged_ctx_commit(sess, staged_ctx_count, stream)?;
-            }
             let draft_steps = verify_k.saturating_sub(1).clamp(1, 5);
             let ticket = runner.dspark_enqueue_draft_5_gpu_greedy(
                 sess,
@@ -438,6 +441,7 @@ pub(super) fn execute_pp_rank_step(
                 b,
                 verify_k,
                 draft_steps,
+                staged_ctx_count,
                 stream,
             )?;
             log_pp_prof(
@@ -482,7 +486,7 @@ pub(super) fn execute_pp_rank_step(
             // transfers `d_verify_tokens` to pinned host RAM and CPU prepares draft anchors!
             async_state.ev_verify_done.record(stream)?;
             let launched_ctx = if staged_ctx_count > 0 {
-                runner.dspark_launch_staged_ctx_commit(sess, staged_ctx_count, stream)?;
+                runner.dspark_launch_staged_ctx_commit(sess, tp_comm, staged_ctx_count, stream)?;
                 true
             } else {
                 false
@@ -530,9 +534,14 @@ pub(super) fn execute_pp_rank_step(
         let draft_ticket = if runner.has_dspark() {
             if !ctx_already_launched {
                 if staged_ctx_count > 0 {
-                    runner.dspark_launch_staged_ctx_commit(sess, staged_ctx_count, stream)?;
+                    runner.dspark_launch_staged_ctx_commit(
+                        sess,
+                        tp_comm,
+                        staged_ctx_count,
+                        stream,
+                    )?;
                 } else {
-                    runner.dspark_commit_context_kv(sess, &ctx_slots, &ctx_pos, stream)?;
+                    runner.dspark_commit_context_kv(sess, tp_comm, &ctx_slots, &ctx_pos, stream)?;
                 }
             }
             let draft_steps = verify_k.saturating_sub(1).clamp(1, 5);
@@ -589,7 +598,7 @@ pub(super) fn execute_pp_rank_step(
             record_prompt_tokens_tls(sess, world_size, step, tp_barrier, stream)?;
         }
         if let Some((ctx_slots, ctx_positions)) = prefill_ctx_meta {
-            runner.dspark_commit_context_kv(sess, &ctx_slots, &ctx_positions, stream)?;
+            runner.dspark_commit_context_kv(sess, tp_comm, &ctx_slots, &ctx_positions, stream)?;
         }
         runner.dspark_clear_aux_capture();
         stream_sync(stream)?;
@@ -650,7 +659,7 @@ pub(super) fn execute_pp_rank_step(
             record_output_tokens_tls(&step.input.state_slots, &host_tokens);
         }
         if let Some((ctx_slots, ctx_positions)) = prefill_ctx_meta {
-            runner.dspark_commit_context_kv(sess, &ctx_slots, &ctx_positions, stream)?;
+            runner.dspark_commit_context_kv(sess, tp_comm, &ctx_slots, &ctx_positions, stream)?;
         }
         let mut anc_pos = Vec::with_capacity(b);
         let mut anc_slots = Vec::with_capacity(b);

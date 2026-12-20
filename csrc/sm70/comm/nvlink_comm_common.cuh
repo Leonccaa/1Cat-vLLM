@@ -70,6 +70,11 @@ inline constexpr int kPairLlBlocks = 9;
 inline constexpr int kPairBulkBlocks = 32;
 inline constexpr int kAgLlBlocks = 32;
 inline constexpr int kAgLlThreads = 256;
+// Dedicated 4-slot 2-hop dual-island NVLink P2P-LL ring for TP8-sharded dense
+// GEMM & Router Top-K (QKV P1, Router Top-6, DSpark5 main_proj, Compressor):
+// 4 slots x 9,216 uint4s (144 KiB/slot) = 576 KiB/GPU, zero escaping!
+inline constexpr size_t kShLlSlotU4 = 9216u;
+inline constexpr size_t kShLlTotalBytes = 4u * kShLlSlotU4 * sizeof(uint4);
 
 struct P2PDevTable {
   void* stage_in[2][kMaxP2PRanks];
@@ -78,6 +83,7 @@ struct P2PDevTable {
   void* pair_buf[2][kMaxP2PRanks];
   uint4* ll_ar_buf[2][kMaxP2PRanks];
   uint4* top1x_buf[kMaxP2PRanks];
+  uint4* sh_ll_buf[kMaxP2PRanks];
   uint32_t* ready_flags[2][kMaxP2PRanks];
   uint32_t* gather_flags[2][kMaxP2PRanks];
   uint32_t* pair_flags[2][kMaxP2PRanks];
@@ -89,6 +95,7 @@ struct P2PDevTable {
   uint32_t* pair_done_counter;
   uint32_t* ll_ar_counter;
   uint32_t* top1x_seq;
+  uint32_t* sh_ll_seq;
 };
 
 struct CpuBarrier {
@@ -126,6 +133,7 @@ struct PairMailbox {
 struct P2PGroup {
   int32_t world_size = 0;
   bool all_p2p = false;
+  bool dual_island_p2p = false;
   bool host_mapped = false;
   int32_t device_ids[kMaxP2PRanks] = {};
 
@@ -138,6 +146,7 @@ struct P2PGroup {
   void* pair_buf[2][kMaxP2PRanks] = {};
   uint4* ll_ar_buf[2][kMaxP2PRanks] = {};
   uint4* top1x_buf[kMaxP2PRanks] = {};
+  uint4* sh_ll_buf[kMaxP2PRanks] = {};
   uint32_t* ready_flags[2][kMaxP2PRanks] = {};
   uint32_t* gather_flags[2][kMaxP2PRanks] = {};
   uint32_t* pair_flags[2][kMaxP2PRanks] = {};
@@ -149,6 +158,7 @@ struct P2PGroup {
   uint32_t* pair_done_counter[kMaxP2PRanks] = {};
   uint32_t* ll_ar_counter[kMaxP2PRanks] = {};
   uint32_t* top1x_seq[kMaxP2PRanks] = {};
+  uint32_t* sh_ll_seq[kMaxP2PRanks] = {};
   P2PDevTable* dev_tables[kMaxP2PRanks] = {};
 
   // Non-P2P fallback staging buffers (allocated lazily only if !all_p2p).
@@ -230,6 +240,8 @@ struct P2PGroup {
       if (ll_ar_counter[r]) (void)cudaFree(ll_ar_counter[r]);
       free_shared(top1x_buf[r]);
       if (top1x_seq[r]) (void)cudaFree(top1x_seq[r]);
+      free_shared(sh_ll_buf[r]);
+      if (sh_ll_seq[r]) (void)cudaFree(sh_ll_seq[r]);
       if (dev_tables[r]) (void)cudaFree(dev_tables[r]);
       if (fallback_stage[r]) (void)cudaFree(fallback_stage[r]);
       for (int32_t p = 0; p < world_size; ++p) {
@@ -884,10 +896,69 @@ OnecatStatus launch_p2p_1stage_push_rms_norm_basic(
 // during group init so CUDA_MODULE_LOADING=LAZY never invokes cuModuleLoadData
 // (which holds libcudart's global lock & syncs the device) while another rank's
 // P2P kernel is spin-waiting on the GPU.
+// Maps 80 CTAs (0..79) to island-local owner ranks {0, 1, 2, 3} with interleaved
+// 2:2:1:1 weighting matching dual-island NVLink bridge bandwidth (0<->4 & 1<->5
+// NV2 50 GB/s, 2<->6 & 3<->7 NV1 25 GB/s): 27, 27, 13, 13 CTAs.
+static __device__ __forceinline__ int bridge8_owner_local(int cta) {
+  const int m = cta % 6;
+  return (m < 4) ? (m & 1) : (m - 2);
+}
+
+// Dual-island 4-GPU intra-island block barrier (syncs only the 4 ranks in
+// `self`'s island `{ib0..ib0+3}` — zero cross-island SYS traffic).
+static __device__ __forceinline__ void p2p_island4_barrier(
+    uint32_t* const* flags_slot, int self, uint32_t gen) {
+  __syncthreads();
+  const int ib0 = self & ~3;
+  const int local = self & 3;
+  const int k = static_cast<int>(threadIdx.x);
+  if (k < 4 && k != local) {
+    const int p = ib0 | k;
+    const uint32_t base =
+        static_cast<uint32_t>(blockIdx.x) * static_cast<uint32_t>(kMaxP2PRanks);
+    st_release_sys_u32(&flags_slot[p][base + static_cast<uint32_t>(self)], gen);
+    const uint32_t* my_flag =
+        &flags_slot[self][base + static_cast<uint32_t>(p)];
+    while (static_cast<int32_t>(ld_acquire_sys_u32(my_flag) - gen) < 0) {
+    }
+  }
+  __syncthreads();
+}
+
+// Dual-island 2-GPU cross-island bridge pair barrier (syncs ONLY `self` and
+// `self ^ 4` over their direct NVLink bridge).
+static __device__ __forceinline__ void p2p_bridge_pair_barrier(
+    uint32_t* const* flags_slot, int self, uint32_t gen) {
+  __syncthreads();
+  if (threadIdx.x == 0) {
+    const int br = self ^ 4;
+    const uint32_t base =
+        static_cast<uint32_t>(blockIdx.x) * static_cast<uint32_t>(kMaxP2PRanks);
+    st_release_sys_u32(&flags_slot[br][base + static_cast<uint32_t>(self)], gen);
+    const uint32_t* my_flag =
+        &flags_slot[self][base + static_cast<uint32_t>(br)];
+    while (static_cast<int32_t>(ld_acquire_sys_u32(my_flag) - gen) < 0) {
+    }
+  }
+  __syncthreads();
+}
+
 void preload_comm_allreduce_module(int world_size);
 void preload_comm_fused_norm_module(int world_size);
 void preload_comm_direct_push_module(int world_size);
 void preload_comm_sandwich_norm_module(int world_size);
+void preload_comm_bridge8_module();
+
+// Dual-island 8-GPU NVLink bridge collectives (implemented in nvlink_bridge8.cu).
+OnecatStatus p2p_bridge8_all_reduce(OnecatComm comm, const void* send_buf,
+                                    void* recv_buf, size_t count,
+                                    OnecatDtype dtype, OnecatStream stream);
+OnecatStatus p2p_bridge8_broadcast(OnecatComm comm, void* buf, size_t nbytes,
+                                   int32_t root_rank, OnecatStream stream);
+OnecatStatus p2p_bridge8_all_gather(OnecatComm comm, const void* send_buf,
+                                    void* recv_buf, size_t slice_bytes,
+                                    OnecatStream stream);
+OnecatStatus p2p_bridge8_barrier(OnecatComm comm, OnecatStream stream);
 
 static __device__ __forceinline__ void st_cg_u32(uint32_t* ptr, uint32_t val) {
   asm volatile("st.global.cg.u32 [%0], %1;" : : "l"(ptr), "r"(val) : "memory");

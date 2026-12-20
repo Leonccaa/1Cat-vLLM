@@ -15,6 +15,7 @@
 //     KV-boundary-aligned and 10,10,10,10 packs) and per-stage CUDA Graph decode/verify capture.
 
 mod dspark;
+mod dspark_ctx;
 mod dspark_load;
 mod engram;
 mod engram_host;
@@ -75,6 +76,7 @@ pub struct DeepseekV41Rank {
     end_layer: usize,
     pp_recv_comm: Option<Comm>,
     pp_send_comm: Option<Comm>,
+    dcp_comm: Option<Comm>,
     pp_recv_peer: i32,
     pp_send_peer: i32,
     pp_external_io: bool,

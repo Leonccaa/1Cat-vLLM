@@ -624,6 +624,8 @@ fn compute_generic_vram_budget(
             // single-stage PP=1 owns 2.5 comp_rows/token (3x ratio-2 + 1x ratio-1).
             let comp_rows_per_block = if config.pp_size >= 4 && model_cfg.num_hidden_layers == 40 {
                 block_size
+            } else if config.pp_size == 2 && model_cfg.num_hidden_layers == 40 {
+                (block_size * 3) / 2
             } else {
                 (block_size * 5) / 2
             };

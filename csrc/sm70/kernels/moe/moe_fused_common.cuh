@@ -82,4 +82,10 @@ OnecatStatus launch_v41_router_hmma_scores(
     float2* out_pairs, int32_t num_tokens, int32_t num_experts,
     int32_t hidden_size, cudaStream_t cu_stream);
 
+OnecatStatus launch_v41_router_gemv_topk_sk5(
+    const half* x_fp16, const half* w_fp16, const float* bias_fp32,
+    float* ws_part_fp32, int32_t* out_ids, float* out_weights,
+    int32_t num_tokens, int32_t num_experts, int32_t top_k,
+    float routed_scaling_factor, bool norm_topk_prob, cudaStream_t cu_stream);
+
 }  // namespace onecat::sm70::moe_detail

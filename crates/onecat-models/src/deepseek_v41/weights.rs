@@ -292,7 +292,7 @@ pub(super) fn bind_stage_layers(
         let w2_scales = DevicePtr::from_raw(arena.get(&format!("{lp}.ffn.experts.w2.scale"))?.1);
         let can_qpn = w13_meta.layout == OnecatQuantLayout::ONECAT_LAYOUT_MXFP4_V41
             && (hidden_size % 64) == 0
-            && (moe_inter_local % 64) == 0;
+            && (moe_inter_local % 32) == 0;
         let w13_gscales = if can_qpn {
             sess.alloc_buffer((num_experts as usize) * 4)?
         } else {

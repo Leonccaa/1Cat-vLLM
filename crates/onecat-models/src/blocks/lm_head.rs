@@ -253,7 +253,7 @@ impl UnifiedLmHead {
         if let Some(opt) = self.p2p_ll_handle.get() {
             return Ok(opt.as_ref());
         }
-        if self.tp_size != 4 {
+        if !matches!(self.tp_size, 4 | 8) {
             return Ok(None);
         }
         let Some(c) = comm else {
@@ -555,7 +555,7 @@ impl UnifiedLmHead {
         stream: OnecatStream,
     ) -> Result<bool> {
         if self.sharded
-            && self.tp_size == 4
+            && matches!(self.tp_size, 4 | 8)
             && (1..=512).contains(&num_rows)
             && !self.d_verify_tokens.is_empty()
             && let Some(handle) = self.p2p_ll_handle()
@@ -594,7 +594,7 @@ impl UnifiedLmHead {
             if self.tp_size > 1 {
                 if use_p2p_ll
                     && self.top1_policy == LmHeadTop1Policy::P2pLl1HopTop1x
-                    && self.tp_size == 4
+                    && matches!(self.tp_size, 4 | 8)
                     && (1..=512).contains(&num_rows)
                     && let Some(handle) = self.ensure_p2p_ll_ready(comm, strict_p2p_ll_err)?
                 {

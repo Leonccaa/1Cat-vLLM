@@ -50,28 +50,25 @@ impl DeepseekV41Rank {
         super::engram_peer::maybe_start_engram_peer_server();
         let dcp_size = plan.dcp_size.max(1).min(tp_size);
         let dcp_rank = plan.dcp_rank(rank);
-        let (pp_recv_comm, pp_send_comm, pp_recv_peer, pp_send_peer, pp_stage, pp_size) =
-            match pp_cfg {
-                Some(cfg) => (
-                    cfg.pp_recv_comm,
-                    cfg.pp_send_comm,
-                    cfg.pp_recv_peer,
-                    cfg.pp_send_peer,
-                    cfg.pp_stage,
-                    cfg.pp_size.max(1),
-                ),
-                None => {
-                    let st = arena.header.reserved as usize;
-                    (
-                        None,
-                        None,
-                        st.saturating_sub(1) as i32,
-                        (st + 1) as i32,
-                        st,
-                        plan.pp_size.max(1),
-                    )
-                }
-            };
+        let st_default = arena.header.reserved as usize;
+        let PipelineStageConfig {
+            pp_recv_comm,
+            pp_send_comm,
+            dcp_comm,
+            pp_recv_peer,
+            pp_send_peer,
+            pp_stage,
+            pp_size,
+        } = pp_cfg.unwrap_or(PipelineStageConfig {
+            pp_recv_comm: None,
+            pp_send_comm: None,
+            dcp_comm: None,
+            pp_recv_peer: st_default.saturating_sub(1) as i32,
+            pp_send_peer: (st_default + 1) as i32,
+            pp_stage: st_default,
+            pp_size: plan.pp_size.max(1),
+        });
+        let pp_size = pp_size.max(1);
 
         let cfg_total_layers = model_cfg.num_hidden_layers.max(1);
         let scan_limit = cfg_total_layers.max(40);
@@ -336,7 +333,7 @@ impl DeepseekV41Rank {
         } else {
             sess.alloc_buffer(0)?
         };
-        let d_idx_blk_max = if has_cand_source_stage {
+        let d_idx_blk_max = if has_any_indexer {
             sess.alloc_buffer((idx_score_buf_elems / 8) * 2)?
         } else {
             sess.alloc_buffer(0)?
@@ -394,7 +391,7 @@ impl DeepseekV41Rank {
         };
 
         let d_router_logits =
-            sess.alloc_buffer((max_step_tokens * 4).max(64 * 8) * (num_experts as usize))?;
+            sess.alloc_buffer((max_step_tokens * 4).max(48 * 20) * (num_experts as usize))?;
         let d_expert_ids = sess.alloc_buffer(max_step_tokens * (top_k as usize) * 4)?;
         let d_expert_weights = sess.alloc_buffer(max_step_tokens * (top_k as usize) * 4)?;
         let d_moe_out_fp32 = sess.alloc_buffer(max_step_tokens * (hidden_size as usize) * 4)?;
@@ -675,6 +672,7 @@ impl DeepseekV41Rank {
             end_layer,
             pp_recv_comm,
             pp_send_comm,
+            dcp_comm,
             pp_recv_peer,
             pp_send_peer,
             pp_external_io: false,

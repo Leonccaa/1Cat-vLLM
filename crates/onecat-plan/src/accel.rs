@@ -313,16 +313,7 @@ impl AccelerationRegistry {
         } else if selected_hw.len() < config.tp_size {
             false
         } else {
-            selected_hw.iter().all(|info| {
-                selected_ids.iter().all(|&peer_id| {
-                    if peer_id == info.device_id {
-                        true
-                    } else {
-                        let bit = 1u32.checked_shl(peer_id as u32).unwrap_or(0);
-                        (info.nvlink_peers_mask & bit) != 0
-                    }
-                })
-            })
+            crate::plan::has_nvlink_p2p_topology(&selected_hw, &selected_ids)
         };
 
         let vocab_sharded = config.tp_size > 1
@@ -333,7 +324,7 @@ impl AccelerationRegistry {
         let ctx = AccelContext {
             is_sm70,
             nvlink_full_mesh,
-            is_tp4_nvlink: is_sm70 && config.tp_size == 4 && nvlink_full_mesh,
+            is_tp4_nvlink: is_sm70 && matches!(config.tp_size, 4 | 8) && nvlink_full_mesh,
             is_tp2_or_4_nvlink: is_sm70
                 && (config.tp_size == 2 || config.tp_size == 4)
                 && nvlink_full_mesh,

@@ -37,20 +37,24 @@ pub(super) fn resolve_dspark_draft_width(total_batch: usize, spec_dynamic: bool)
     chosen.clamp(1, DSPARK_BLOCK_SIZE)
 }
 
-/// Resolves the target verify query length `verify_k = 1 + draft_width` (`2..=DSPARK_VERIFY_K`).
+/// Resolves the baseline target verify query length `verify_k = 1 + draft_width` (`2..=DSPARK_VERIFY_K`).
+#[cfg(test)]
 #[inline]
 pub(super) fn resolve_dspark_verify_k(total_batch: usize, spec_dynamic: bool) -> usize {
     resolve_dspark_draft_width(total_batch, spec_dynamic) + 1
 }
 
 /// Returns all `(verify_batch, verify_k)` CUDA Graph shapes to capture across PP stages.
-/// Covers `C=1..64` with PP4 micro-batch sizes `1, 2, 4, 8, 16` for both Track A Fixed-K
-/// (`verify_k=6`) and Track B 2D dynamic widths (`verify_k = 2..6`).
+/// Covers `C=1..64` including exact non-power-of-two commercial micro-batch sizes (`3, 5, 6` for
+/// `C=5..6, 9..12`) and Track B 2D acceptance-adaptive widths (`verify_k = 2..6`).
 pub(super) fn verify_capture_shapes(spec_dynamic: bool) -> Vec<(usize, usize)> {
     let mut shapes = vec![
         (1, DSPARK_VERIFY_K),
         (2, DSPARK_VERIFY_K),
+        (3, DSPARK_VERIFY_K),
         (4, DSPARK_VERIFY_K),
+        (5, DSPARK_VERIFY_K),
+        (6, DSPARK_VERIFY_K),
         (8, DSPARK_VERIFY_K),
         (16, DSPARK_VERIFY_K),
     ];
@@ -62,16 +66,142 @@ pub(super) fn verify_capture_shapes(spec_dynamic: bool) -> Vec<(usize, usize)> {
             (2, 5),
             (2, 4),
             (2, 3),
+            (3, 5),
+            (3, 4),
+            (3, 3),
             (4, 5),
             (4, 4),
             (4, 3),
+            (5, 5),
+            (5, 4),
+            (5, 3),
+            (5, 2),
+            (6, 5),
+            (6, 4),
+            (6, 3),
+            (6, 2),
+            (8, 5),
             (8, 4),
             (8, 3),
+            (8, 2),
             (16, 3),
             (16, 2),
         ]);
     }
     shapes
+}
+
+/// Per-regime EMA controller for Track B (`spec_dynamic == true`) acceptance-aware DSpark5
+/// draft-width promotion/demotion (`±1` around `#1690` base width with cooldown hysteresis).
+#[derive(Debug, Clone)]
+pub(super) struct AdaptiveVerifyController {
+    fill_ema: [f32; 4],
+    delta: [i8; 4],
+    cooldown: [u8; 4],
+}
+
+impl Default for AdaptiveVerifyController {
+    fn default() -> Self {
+        Self {
+            fill_ema: [0.55; 4],
+            delta: [0; 4],
+            cooldown: [0; 4],
+        }
+    }
+}
+
+impl AdaptiveVerifyController {
+    const EMA_ALPHA: f32 = 0.20;
+    const COOLDOWN_ROUNDS: u8 = 6;
+
+    #[inline]
+    fn regime(total_batch: usize) -> usize {
+        match total_batch {
+            0..=3 => 0,
+            4..=6 => 1,
+            7..=12 => 2,
+            _ => 3,
+        }
+    }
+
+    /// Resolves the active verify width `verify_k = 1 + draft_k`.
+    /// Track A (`spec_dynamic == false`) always returns exact `DSPARK_VERIFY_K`.
+    #[inline]
+    pub(super) fn resolve_verify_k(&self, total_batch: usize, spec_dynamic: bool) -> usize {
+        if !spec_dynamic {
+            return DSPARK_VERIFY_K;
+        }
+        let base_draft = resolve_dspark_draft_width(total_batch, true) as i32;
+        let r = Self::regime(total_batch);
+        let d = i32::from(self.delta[r]);
+        let mb_vb = total_batch.div_ceil(2);
+        let allow_promote =
+            (4..=8).contains(&total_batch) && mb_vb * ((base_draft as usize) + 2) <= 24;
+        let max_d = if allow_promote {
+            (base_draft + 1).min(DSPARK_BLOCK_SIZE as i32)
+        } else {
+            base_draft
+        };
+        let min_d = (base_draft - 1).max(1);
+        let eff_draft = (base_draft + d).clamp(min_d, max_d) as usize;
+        eff_draft + 1
+    }
+
+    /// Updates per-regime acceptance-fill EMA from one completed verify micro-batch and applies
+    /// hysteresis-gated `±1` draft-width adaptation for high-acceptance code/JSON or low-acceptance
+    /// high-temperature traffic.
+    pub(super) fn observe(&mut self, total_batch: usize, verify_k: usize, accepted_counts: &[i32]) {
+        let draft_k = verify_k.saturating_sub(1);
+        if draft_k == 0 || accepted_counts.is_empty() {
+            return;
+        }
+        let r = Self::regime(total_batch);
+        let sum_draft_acc: f32 = accepted_counts
+            .iter()
+            .map(|&c| ((c.max(1) as usize).min(verify_k) - 1) as f32)
+            .sum();
+        let batch_fill = sum_draft_acc / ((accepted_counts.len() * draft_k) as f32);
+        self.fill_ema[r] =
+            self.fill_ema[r] * (1.0 - Self::EMA_ALPHA) + batch_fill * Self::EMA_ALPHA;
+        if self.cooldown[r] > 0 {
+            self.cooldown[r] -= 1;
+            return;
+        }
+        let ema = self.fill_ema[r];
+        let base_draft = resolve_dspark_draft_width(total_batch, true);
+        // Never promote a micro-batch across the M <= 24 W2-SG4 fused-MoE cliff (`vb * vk <= 24`).
+        let mb_vb = total_batch.div_ceil(2);
+        let can_promote = (4..=8).contains(&total_batch)
+            && base_draft < DSPARK_BLOCK_SIZE
+            && mb_vb * (base_draft + 2) <= 24;
+        let can_demote = total_batch >= 4 && base_draft >= 2;
+        match self.delta[r] {
+            0 => {
+                if can_promote && ema >= 0.78 {
+                    self.delta[r] = 1;
+                    self.cooldown[r] = Self::COOLDOWN_ROUNDS;
+                } else if can_demote && ema <= 0.36 {
+                    self.delta[r] = -1;
+                    self.cooldown[r] = Self::COOLDOWN_ROUNDS;
+                }
+            }
+            1 => {
+                if ema < 0.60 {
+                    self.delta[r] = 0;
+                    self.cooldown[r] = Self::COOLDOWN_ROUNDS;
+                }
+            }
+            -1 => {
+                if ema > 0.56 {
+                    self.delta[r] = 0;
+                    self.cooldown[r] = Self::COOLDOWN_ROUNDS;
+                }
+            }
+            _ => {
+                self.delta[r] = 0;
+            }
+        }
+    }
 }
 
 /// Deterministic `GraphCache` key for `(verify_batch, verify_k)` verify CUDA Graphs.

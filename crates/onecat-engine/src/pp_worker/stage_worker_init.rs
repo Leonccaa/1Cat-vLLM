@@ -46,6 +46,7 @@ pub(super) fn stage_rank_init(
     world_size: usize,
     sess: &Session,
     tp_comm: Option<&Comm>,
+    dcp_comm: Option<Comm>,
     pp_send_comm: Option<Comm>,
     config: &EngineConfig,
     dspark_dir: Option<&std::path::Path>,
@@ -77,6 +78,7 @@ pub(super) fn stage_rank_init(
     let pp_cfg = PipelineStageConfig {
         pp_recv_comm: None,
         pp_send_comm,
+        dcp_comm,
         pp_recv_peer: 0,
         pp_send_peer: 1,
         pp_stage: config.pp_stage,
@@ -88,6 +90,15 @@ pub(super) fn stage_rank_init(
     runner.set_pp_external_io(true);
 
     let stream = sess.compute_stream();
+    // Pre-warm NVLink P2P-LL handles, preload fused LL AR+mHC module, & pin Direct-P2P MLA
+    // peer pointers in lockstep BEFORE any DSpark or stage graph capture (prevents CUDA 12
+    // lazy module loading deadlock under concurrent cross-GPU spin-wait).
+    runner.warmup_comm(sess, tp_comm, stream)?;
+    if runner.is_last_stage() {
+        super::stage_step_spec::preinit_sparse_state_tls(sess, world_size, model_cfg.vocab_size)?;
+    }
+    tp_barrier.wait();
+
     let enable_dspark_cfg = config.mtp_steps > 0;
     if let Some(dspark_dir) = dspark_dir
         && runner.load_dspark(sess, tp_comm, dspark_dir, config.loader_threads)?
@@ -108,14 +119,6 @@ pub(super) fn stage_rank_init(
             );
         }
     }
-
-    // Pre-warm NVLink P2P-LL handles & pin Direct-P2P MLA peer pointers in lockstep before any
-    // graph capture so both standard decode and verify graphs use zero-AG/zero-A2A P2P paths.
-    runner.warmup_comm(sess, tp_comm, stream)?;
-    if runner.is_last_stage() {
-        super::stage_step_spec::preinit_sparse_state_tls(sess, world_size, model_cfg.vocab_size)?;
-    }
-    tp_barrier.wait();
 
     let graph_cache = GraphCache::new(sess)?;
     let max_batch = plan

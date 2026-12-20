@@ -58,6 +58,17 @@ pub(super) fn engram_paths(
         .iter()
         .map(|dir| dir.join(&filename))
         .find(|p| p.is_file())
+        .or_else(|| {
+            if super::engram_peer::has_full_peer_for_layer(layer) {
+                let json_name = format!("engram-{layer:02}.json");
+                dirs.iter()
+                    .map(|dir| dir.join(&json_name))
+                    .find(|p| p.is_file())
+                    .map(|p| p.with_extension("rows"))
+            } else {
+                None
+            }
+        })
         .with_context(|| {
             format!(
                 "DeepSeek layer {layer} requires {filename} and its .json metadata in {}, {}, or ONECAT_ENGRAM_DIR",
@@ -72,21 +83,20 @@ pub(super) fn engram_paths(
     ))
 }
 
-pub(super) fn open_engram_rows(path: &Path, layer: usize, rows: u64) -> Result<(Arc<File>, i32)> {
+pub(super) fn open_engram_rows(
+    path: &Path,
+    layer: usize,
+    rows: u64,
+) -> Result<(Option<Arc<File>>, i32)> {
     let metadata = path.with_extension("json");
     let raw = std::fs::read(&metadata)
         .with_context(|| format!("missing Engram row metadata {}", metadata.display()))?;
     let meta: serde_json::Value =
         serde_json::from_slice(&raw).with_context(|| format!("invalid {}", metadata.display()))?;
-    let file = File::open(path).with_context(|| format!("cannot open {}", path.display()))?;
-    if meta["layer"] != layer
-        || meta["row_bytes"] != DSV41_ENGRAM_ROW_BYTES
-        || meta["rows"] != rows
-        || rows.checked_mul(DSV41_ENGRAM_ROW_BYTES as u64) != Some(file.metadata()?.len())
+    if meta["layer"] != layer || meta["row_bytes"] != DSV41_ENGRAM_ROW_BYTES || meta["rows"] != rows
     {
         bail!(
-            "Engram layer {layer} needs {rows} rows of {DSV41_ENGRAM_ROW_BYTES} bytes, check {} and {}",
-            path.display(),
+            "Engram layer {layer} needs {rows} rows of {DSV41_ENGRAM_ROW_BYTES} bytes, check {}",
             metadata.display()
         );
     }
@@ -94,7 +104,18 @@ pub(super) fn open_engram_rows(path: &Path, layer: usize, rows: u64) -> Result<(
         .as_i64()
         .and_then(|n| i32::try_from(n).ok())
         .with_context(|| format!("missing or invalid row_bias in {}", metadata.display()))?;
-    Ok((Arc::new(file), bias))
+    if !path.is_file() && super::engram_peer::has_full_peer_for_layer(layer) {
+        return Ok((None, bias));
+    }
+    let file = File::open(path).with_context(|| format!("cannot open {}", path.display()))?;
+    if rows.checked_mul(DSV41_ENGRAM_ROW_BYTES as u64) != Some(file.metadata()?.len()) {
+        bail!(
+            "Engram layer {layer} needs {rows} rows of {DSV41_ENGRAM_ROW_BYTES} bytes, check {} and {}",
+            path.display(),
+            metadata.display()
+        );
+    }
+    Ok((Some(Arc::new(file)), bias))
 }
 
 // Keep the CPU pool local to the stage. Each batch borrows its own buffers
@@ -176,7 +197,7 @@ pub(super) fn fill_engram_rows_cached(
     pread_pool: &EngramPreadPool,
     ram_cache_mu: &Mutex<EngramRowRamCache>,
     ram_pool: &EngramRamPool,
-    file: &Arc<File>,
+    file: Option<&Arc<File>>,
     row_ids: &[u64],
     dst: &mut [u8],
 ) -> Result<()> {
@@ -190,6 +211,45 @@ pub(super) fn fill_engram_rows_cached(
     }
 
     let local_slab = ram_pool.local_slab.as_deref();
+
+    // Wait-free fast path (100% local RAM slab, zero mutex/HashMap/heap allocs).
+    if ram_pool.is_100pct_local()
+        && let Some(slab) = local_slab
+    {
+        if active_rows >= 2048 {
+            let dst_active = &mut dst[..active_bytes];
+            let all_hit = pread_pool.0.install(|| {
+                dst_active
+                    .par_chunks_mut(DSV41_ENGRAM_ROW_BYTES)
+                    .zip(row_ids.par_iter())
+                    .all(|(out, &rid)| {
+                        if let Some(hit) = slab.get_row(rid) {
+                            out.copy_from_slice(hit);
+                            true
+                        } else {
+                            false
+                        }
+                    })
+            });
+            if all_hit {
+                return Ok(());
+            }
+        } else {
+            let mut all_hit = true;
+            for (idx, &rid) in row_ids.iter().enumerate() {
+                if let Some(hit) = slab.get_row(rid) {
+                    let off = idx * DSV41_ENGRAM_ROW_BYTES;
+                    dst[off..off + DSV41_ENGRAM_ROW_BYTES].copy_from_slice(hit);
+                } else {
+                    all_hit = false;
+                    break;
+                }
+            }
+            if all_hit {
+                return Ok(());
+            }
+        }
+    }
 
     // Fast path (steady-state 100% RAM + IB peer): overlap parallel 16-thread local RAM gather
     // directly into `dst` with 4-stripe parallel IB peer fetch for `rid >= split_row`!
@@ -244,6 +304,12 @@ pub(super) fn fill_engram_rows_cached(
             },
         );
         if !peer_misses.is_empty() {
+            let local_file = file.ok_or_else(|| {
+                anyhow::anyhow!(
+                    "Engram peer missed {} rows with no local .rows backing file",
+                    peer_misses.len()
+                )
+            })?;
             let mut disk_pos: Vec<(usize, u64)> = peer_misses
                 .into_iter()
                 .map(|p_idx| (p_idx, peer_ids[p_idx]))
@@ -251,7 +317,7 @@ pub(super) fn fill_engram_rows_cached(
             disk_pos.sort_unstable_by_key(|&(_, rid)| rid);
             let sorted_ids: Vec<u64> = disk_pos.iter().map(|&(_, rid)| rid).collect();
             let mut disk_raw = vec![0u8; sorted_ids.len() * DSV41_ENGRAM_ROW_BYTES];
-            pread_pool.read_rows(file, &sorted_ids, &mut disk_raw)?;
+            pread_pool.read_rows(local_file, &sorted_ids, &mut disk_raw)?;
             for (d_idx, &(p_idx, _)) in disk_pos.iter().enumerate() {
                 let src_off = d_idx * DSV41_ENGRAM_ROW_BYTES;
                 let dst_off = p_idx * DSV41_ENGRAM_ROW_BYTES;
@@ -345,10 +411,16 @@ pub(super) fn fill_engram_rows_cached(
     // 3. Tier 3: Sort remaining disk misses ascending for optimal OS/SSD read-ahead, then
     //    populate Tier 1 RAM cache ONLY with disk-read rows (reserving it for the ~6% gap!).
     if !disk_pos.is_empty() {
+        let local_file = file.ok_or_else(|| {
+            anyhow::anyhow!(
+                "Engram peer missed {} rows with no local .rows backing file",
+                disk_pos.len()
+            )
+        })?;
         disk_pos.sort_unstable_by_key(|&(_, rid)| rid);
         let sorted_ids: Vec<u64> = disk_pos.iter().map(|&(_, rid)| rid).collect();
         let mut disk_raw = vec![0u8; sorted_ids.len() * DSV41_ENGRAM_ROW_BYTES];
-        pread_pool.read_rows(file, &sorted_ids, &mut disk_raw)?;
+        pread_pool.read_rows(local_file, &sorted_ids, &mut disk_raw)?;
         let mut cache = ram_cache_mu
             .lock()
             .map_err(|_| anyhow::anyhow!("Engram RAM cache mutex poisoned"))?;

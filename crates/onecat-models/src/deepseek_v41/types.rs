@@ -274,8 +274,8 @@ pub(super) fn prepack_fp8_qpn8_in_place(
 }
 
 /// Returns `true` when `w` is guaranteed to execute on custom Volta HMMA884 QPN8 kernels
-/// without touching `cublasHandle_t` (`m <= 256`, `n % 32 == 0`, `k % 64 == 0`), making it
-/// safe to overlap concurrently on `shared_stream` with disjoint `d_shared_workspace`.
+/// without touching `cublasHandle_t` (`m <= 256, k % 64 == 0`, or `m <= 48, k % 32 == 0`
+/// for TP8 `I=288`), making it safe to overlap concurrently on `shared_stream`.
 #[inline]
 pub(super) fn is_qpn8_direct(w: &LinearWeight, m: i32) -> bool {
     m <= V41_QPN8_DIRECT_MAX_M
@@ -288,7 +288,10 @@ pub(super) fn is_qpn8_direct(w: &LinearWeight, m: i32) -> bool {
                 block_n,
                 block_k,
                 ..
-            } if (*n % 32) == 0 && (*k % 64) == 0 && (*block_n % 32) == 0 && (*block_k % 16) == 0
+            } if (*n % 32) == 0
+                && ((*k % 64) == 0 || ((*k % 32) == 0 && m <= 48))
+                && (*block_n % 32) == 0
+                && (*block_k % 16) == 0
         )
 }
 
@@ -322,12 +325,14 @@ pub(super) fn linear_forward_fast(
 // Layer, MoE, DSpark5, and Pipeline Topology Structs (Automatically Send!)
 // ============================================================================
 
-/// Optional pipeline-parallel communicators and stage topology for multi-node PP4 x TP4.
+/// Optional pipeline-parallel communicators and stage topology for multi-node PP x TP.
 /// Separate `pp_recv_comm` and `pp_send_comm` allow full-duplex overlap on dedicated
-/// `pp_recv_stream` and `pp_send_stream` with zero NCCL stream-switch serialization.
+/// `pp_recv_stream` and `pp_send_stream`; optional `dcp_comm` holds the 4-GPU intra-island
+/// full-mesh communicator for TP8 (`DCP=4`) MLA attention & indexer collectives.
 pub struct PipelineStageConfig {
     pub pp_recv_comm: Option<Comm>,
     pub pp_send_comm: Option<Comm>,
+    pub dcp_comm: Option<Comm>,
     pub pp_recv_peer: i32,
     pub pp_send_peer: i32,
     pub pp_stage: usize,

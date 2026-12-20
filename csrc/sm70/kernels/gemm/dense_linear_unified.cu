@@ -364,15 +364,15 @@ OnecatStatus launch_fp8_qpn8_dense(
   const bool tiled_eligible =
       (m >= 17 && m <= 512 && a_fp16 != nullptr && bk_pow2 &&
        ((reinterpret_cast<uintptr_t>(a_fp16) & 15u) == 0u) && (k % 64) == 0);
-  // Route small/L2-hot weights (<= 4 MiB or N < 1024) at M <= 48 and medium
-  // weights at M <= 32 to small-M direct coop_batch; route large weights
-  // (> 4 MiB, N >= 1024) at M >= 33 (or deep K > 8192 at M >= 17) to
+  // Route small/medium weights (N < 8192, where dense_tiled_hmma's N/128 grid
+  // would under-saturate V100's 80 SMs at M <= 48) to small-M direct coop_batch;
+  // route wide/deep weights (N >= 8192 at M >= 33, or K > 8192 at M >= 17) to
   // SMEM-staged dense_tiled_hmma.
   const bool prefer_tiled_mid_m =
-      tiled_eligible && !fuse_silu_mul && n_ba <= 0 && n_out >= 1024 &&
-      ((m >= 33 &&
+      tiled_eligible && !fuse_silu_mul && n_ba <= 0 &&
+      ((m >= 33 && n_out >= 8192 &&
         static_cast<size_t>(n_out) * static_cast<size_t>(k) >= (4u << 20)) ||
-       (m >= 17 && k > 8192));
+       (m >= 17 && n_out >= 1024 && k > 8192));
   if (m <= 16 || (m <= 48 && !prefer_tiled_mid_m)) {
     return launch_fp8_qpn8_small_m(
         a_fp16, a_k16, mw, mo, out_k16, ba_fp16_weight, out_ba, n_ba, workspace,
@@ -610,8 +610,8 @@ extern "C" OnecatStatus onecat_dense_linear_ex(
     const int32_t bn = (desc->block_n > 0) ? desc->block_n : 128;
     const int32_t bk = (desc->block_k > 0) ? desc->block_k : 128;
     if (desc->layout == ONECAT_LAYOUT_FP8_QPN8 && m <= 512 &&
-        (k % 128) == 0 && all_w_mod32 && all_o_mod32 && (bn % 32) == 0 &&
-        (bk % 16) == 0) {
+        ((k % 128) == 0 || ((k % 32) == 0 && m <= 48)) && all_w_mod32 &&
+        all_o_mod32 && (bn % 32) == 0 && (bk % 16) == 0) {
       bool ba_handled = false;
       OnecatStatus st = launch_fp8_qpn8_dense(
           a_fp16, a_k16, mw, mo, out_k16,

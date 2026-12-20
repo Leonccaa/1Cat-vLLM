@@ -3,6 +3,7 @@
 // STRICT HYGIENE: Zero Torch / ATen / c10 / Python. Zero env lookups. lmem == 0.
 
 #include "moe_fused_common.cuh"
+#include "moe_mxfp4_decode_small_m.cuh"
 #include <atomic>
 
 namespace {
@@ -321,7 +322,7 @@ __global__ __launch_bounds__(256, 4) void moe_qpn_route_plan_mid_kernel(
 // with empty padding groups (~15x faster than single-thread loop).
 
 template <int XCH>
-__global__ __launch_bounds__(256) void moe_qpn_w13_swiglu_k5120_kernel(
+__global__ __launch_bounds__(256, (XCH <= 4) ? 3 : 2) void moe_qpn_w13_swiglu_k5120_kernel(
     const uint8_t* __restrict__ qcodes, const uint8_t* __restrict__ qscales,
     const float* __restrict__ gscales, const half* __restrict__ x,
     const float* __restrict__ probs, half* __restrict__ act_slots,
@@ -503,13 +504,17 @@ __global__ __launch_bounds__(256) void moe_qpn_w13_swiglu_k5120_kernel(
   }
 }
 
+// Zero-Barrier High-Occupancy W2 + Fused Route Sum + Optional Shared Expert Fold
+// (T <= 64, S <= 384, I in {576 (W2SK=9, 288 thr), 640 (W2SK=10, 320 thr)}):
+//   - 160 CTAs (exact 2 CTAs/SM = 18..20 warps/SM on 80 V100 SMs), ZERO
+//     __syncthreads() inside the entire expert loop!
+//   - Each warp independently software-pipelines __ldcs expert weights while
 // Expert-Striped Zero-Barrier High-Occupancy W2 + Fused Route Sum + Optional
-// Shared Expert Fold (T <= 64, S <= 384, I in {576, 640}):
+// Shared Expert Fold (T <= 64, S <= 384, I in {288, 576, 640}):
 //   - 160 CTAs (2 CTAs/SM) x NW in {12, 16} warps/CTA = 24..32 warps/SM!
-//   - Each warp streams ALL K-groups (36 for I=576, 40 for I=640) of its own
-//     disjoint experts contiguously with 1-deep 2-group __ldcs prefetch ->
-//     100% DRAM row-buffer locality, 9x fewer SMEM atomics, ZERO K-split
-//     barriers, 63-70 regs, lmem == 0B!
+//   - Each warp streams ALL K-groups of its own disjoint experts contiguously
+//     with 1-deep 2-group __ldcs prefetch -> 100% DRAM row-buffer locality,
+//     9x fewer SMEM atomics, ZERO K-split barriers, 63-70 regs, lmem == 0B!
 template <int K_DIM, int NW, int MAX_TOK, int MAX_GRP>
 __global__ __launch_bounds__(NW * 32, 2) void
 moe_qpn_w2_route_zb_kernel(
@@ -857,105 +862,108 @@ OnecatStatus launch_moe_qpn_decode_fused(
     }
     if (st != ONECAT_OK) return st;
 
-    const dim3 grid_w13(static_cast<unsigned>(I >> 5),
-                        static_cast<unsigned>(ngroups_max));
-    static std::atomic<uint32_t> w13_carve_mask{0u};
-    int cur_dev = 0;
-    (void)cudaGetDevice(&cur_dev);
-    const uint32_t dbit =
-        (cur_dev >= 0 && cur_dev < 32) ? (1u << cur_dev) : 0u;
-    if (dbit == 0u ||
-        (w13_carve_mask.load(std::memory_order_relaxed) & dbit) == 0u) {
-      (void)cudaFuncSetAttribute(
-          moe_qpn_w13_swiglu_k5120_kernel<8>,
-          cudaFuncAttributePreferredSharedMemoryCarveout,
-          cudaSharedmemCarveoutMaxShared);
-      if (dbit != 0u) w13_carve_mask.fetch_or(dbit, std::memory_order_relaxed);
+    const size_t w13_part_bytes = align_up_size(
+        static_cast<size_t>(5) * S * 2 * I * sizeof(float), 256u);
+    if (M <= 24 && S <= 144 && H == 5120 && (I & 31) == 0 &&
+        ws_bytes >= need + w13_part_bytes) {
+      auto* part_gu = reinterpret_cast<float*>(ws + need);
+      const dim3 grid_w13(static_cast<unsigned>(I >> 5),
+                          static_cast<unsigned>(ngroups_max), 5u);
+      moe_qpn_w13_ks5_zb32_kernel<<<grid_w13, 128, 0, cu_stream>>>(
+          w13_qcodes, w13_qscales, w13_gscales, hidden, part_gu, perm, gids,
+          goff, I, S, top_k);
+      st = check_kernel_launch("moe_qpn_w13_ks5_zb32_kernel");
+      if (st != ONECAT_OK) return st;
+      const dim3 grid_red(static_cast<unsigned>(I >> 5),
+                          static_cast<unsigned>(S));
+      moe_qpn_w13_ks5_swiglu_reduce_kernel<<<grid_red, 32, 0, cu_stream>>>(
+          part_gu, expert_weights, act_slots, I, S, swiglu_limit);
+      st = check_kernel_launch("moe_qpn_w13_ks5_swiglu_reduce_kernel");
+      if (st != ONECAT_OK) return st;
+    } else if (M <= 48 && S <= 288 && H == 5120 && (I & 31) == 0) {
+      const dim3 grid_w13(static_cast<unsigned>(I >> 5),
+                          static_cast<unsigned>(ngroups_max));
+      if (M <= 16) {
+        moe_qpn_w13_zb_swiglu_k5120_kernel<4><<<grid_w13, 256, 0, cu_stream>>>(
+            w13_qcodes, w13_qscales, w13_gscales, hidden, expert_weights,
+            act_slots, perm, gids, goff, I, top_k, swiglu_limit);
+        st = check_kernel_launch("moe_qpn_w13_zb_swiglu_k5120_kernel<4>");
+      } else {
+        moe_qpn_w13_zb_swiglu_k5120_kernel<2><<<grid_w13, 128, 0, cu_stream>>>(
+            w13_qcodes, w13_qscales, w13_gscales, hidden, expert_weights,
+            act_slots, perm, gids, goff, I, top_k, swiglu_limit);
+        st = check_kernel_launch("moe_qpn_w13_zb_swiglu_k5120_kernel<2>");
+      }
+      if (st != ONECAT_OK) return st;
+    } else {
+      const dim3 grid_w13(static_cast<unsigned>(I >> 5),
+                          static_cast<unsigned>(ngroups_max));
+      static std::atomic<uint32_t> w13_carve_mask{0u};
+      int cur_dev = 0;
+      (void)cudaGetDevice(&cur_dev);
+      const uint32_t dbit =
+          (cur_dev >= 0 && cur_dev < 32) ? (1u << cur_dev) : 0u;
+      if (dbit == 0u ||
+          (w13_carve_mask.load(std::memory_order_relaxed) & dbit) == 0u) {
+        (void)cudaFuncSetAttribute(
+            moe_qpn_w13_swiglu_k5120_kernel<8>,
+            cudaFuncAttributePreferredSharedMemoryCarveout,
+            cudaSharedmemCarveoutMaxShared);
+        if (dbit != 0u) w13_carve_mask.fetch_or(dbit, std::memory_order_relaxed);
+      }
+      moe_qpn_w13_swiglu_k5120_kernel<8><<<grid_w13, 256, 0, cu_stream>>>(
+          w13_qcodes, w13_qscales, w13_gscales, hidden, expert_weights, act_slots,
+          perm, gids, goff, I, top_k, swiglu_limit);
+      st = check_kernel_launch("moe_qpn_w13_swiglu_k5120_kernel");
+      if (st != ONECAT_OK) return st;
     }
-    moe_qpn_w13_swiglu_k5120_kernel<8><<<grid_w13, 256, 0, cu_stream>>>(
-        w13_qcodes, w13_qscales, w13_gscales, hidden, expert_weights, act_slots,
-        perm, gids, goff, I, top_k, swiglu_limit);
-    st = check_kernel_launch("moe_qpn_w13_swiglu_k5120_kernel");
-    if (st != ONECAT_OK) return st;
 
+    const unsigned w2_blocks = static_cast<unsigned>(H >> 5);
     if (shared_done_ev != nullptr) {
       st = onecat_stream_wait_event(stream, shared_done_ev);
       if (st != ONECAT_OK) return st;
     }
 
-    const unsigned w2_blocks = static_cast<unsigned>(H >> 5);
-    const bool use_nw12 = (M <= 16 && S > 30);
-    if (I == 640) {
+    const bool use_nw12 = (M <= 12 && S <= 96);
+    auto launch_w2_zb = [&]<int KD>() -> OnecatStatus {
       if (M <= 8 && S <= 64) {
         if (use_nw12) {
-          moe_qpn_w2_route_zb_kernel<640, 12, 8, 64><<<w2_blocks, 384, 0, cu_stream>>>(
+          moe_qpn_w2_route_zb_kernel<KD, 12, 8, 64><<<w2_blocks, 384, 0, cu_stream>>>(
               w2_qcodes, w2_qscales, w2_gscales, act_slots, perm, gids, goff,
               shared_fp16, out_f32, H, top_k, ngroups_max, M);
         } else {
-          moe_qpn_w2_route_zb_kernel<640, 16, 8, 64><<<w2_blocks, 512, 0, cu_stream>>>(
+          moe_qpn_w2_route_zb_kernel<KD, 16, 8, 64><<<w2_blocks, 512, 0, cu_stream>>>(
               w2_qcodes, w2_qscales, w2_gscales, act_slots, perm, gids, goff,
               shared_fp16, out_f32, H, top_k, ngroups_max, M);
         }
-        return check_kernel_launch("moe_qpn_w2_route_zb_kernel<640,8,64>");
+        return check_kernel_launch("moe_qpn_w2_route_zb_kernel<8,64>");
       }
       if (M <= 16 && S <= 96) {
         if (use_nw12) {
-          moe_qpn_w2_route_zb_kernel<640, 12, 16, 96><<<w2_blocks, 384, 0, cu_stream>>>(
+          moe_qpn_w2_route_zb_kernel<KD, 12, 16, 96><<<w2_blocks, 384, 0, cu_stream>>>(
               w2_qcodes, w2_qscales, w2_gscales, act_slots, perm, gids, goff,
               shared_fp16, out_f32, H, top_k, ngroups_max, M);
         } else {
-          moe_qpn_w2_route_zb_kernel<640, 16, 16, 96><<<w2_blocks, 512, 0, cu_stream>>>(
+          moe_qpn_w2_route_zb_kernel<KD, 16, 16, 96><<<w2_blocks, 512, 0, cu_stream>>>(
               w2_qcodes, w2_qscales, w2_gscales, act_slots, perm, gids, goff,
               shared_fp16, out_f32, H, top_k, ngroups_max, M);
         }
-        return check_kernel_launch("moe_qpn_w2_route_zb_kernel<640,16,96>");
+        return check_kernel_launch("moe_qpn_w2_route_zb_kernel<16,96>");
       }
       if (M <= 32 && S <= 192) {
-        moe_qpn_w2_route_zb_kernel<640, 16, 32, 192><<<w2_blocks, 512, 0, cu_stream>>>(
+        moe_qpn_w2_route_zb_kernel<KD, 16, 32, 192><<<w2_blocks, 512, 0, cu_stream>>>(
             w2_qcodes, w2_qscales, w2_gscales, act_slots, perm, gids, goff,
             shared_fp16, out_f32, H, top_k, ngroups_max, M);
-        return check_kernel_launch("moe_qpn_w2_route_zb_kernel<640,16,32,192>");
+        return check_kernel_launch("moe_qpn_w2_route_zb_kernel<16,32,192>");
       }
-      moe_qpn_w2_route_zb_kernel<640, 16, 64, 384><<<w2_blocks, 512, 0, cu_stream>>>(
+      moe_qpn_w2_route_zb_kernel<KD, 16, 64, 384><<<w2_blocks, 512, 0, cu_stream>>>(
           w2_qcodes, w2_qscales, w2_gscales, act_slots, perm, gids, goff,
           shared_fp16, out_f32, H, top_k, ngroups_max, M);
-      return check_kernel_launch("moe_qpn_w2_route_zb_kernel<640,16,64,384>");
-    }
-
-    if (M <= 8 && S <= 64) {
-      if (use_nw12) {
-        moe_qpn_w2_route_zb_kernel<576, 12, 8, 64><<<w2_blocks, 384, 0, cu_stream>>>(
-            w2_qcodes, w2_qscales, w2_gscales, act_slots, perm, gids, goff,
-            shared_fp16, out_f32, H, top_k, ngroups_max, M);
-      } else {
-        moe_qpn_w2_route_zb_kernel<576, 16, 8, 64><<<w2_blocks, 512, 0, cu_stream>>>(
-            w2_qcodes, w2_qscales, w2_gscales, act_slots, perm, gids, goff,
-            shared_fp16, out_f32, H, top_k, ngroups_max, M);
-      }
-      return check_kernel_launch("moe_qpn_w2_route_zb_kernel<576,8,64>");
-    }
-    if (M <= 16 && S <= 96) {
-      if (use_nw12) {
-        moe_qpn_w2_route_zb_kernel<576, 12, 16, 96><<<w2_blocks, 384, 0, cu_stream>>>(
-            w2_qcodes, w2_qscales, w2_gscales, act_slots, perm, gids, goff,
-            shared_fp16, out_f32, H, top_k, ngroups_max, M);
-      } else {
-        moe_qpn_w2_route_zb_kernel<576, 16, 16, 96><<<w2_blocks, 512, 0, cu_stream>>>(
-            w2_qcodes, w2_qscales, w2_gscales, act_slots, perm, gids, goff,
-            shared_fp16, out_f32, H, top_k, ngroups_max, M);
-      }
-      return check_kernel_launch("moe_qpn_w2_route_zb_kernel<576,16,96>");
-    }
-    if (M <= 32 && S <= 192) {
-      moe_qpn_w2_route_zb_kernel<576, 16, 32, 192><<<w2_blocks, 512, 0, cu_stream>>>(
-          w2_qcodes, w2_qscales, w2_gscales, act_slots, perm, gids, goff,
-          shared_fp16, out_f32, H, top_k, ngroups_max, M);
-      return check_kernel_launch("moe_qpn_w2_route_zb_kernel<576,16,32,192>");
-    }
-    moe_qpn_w2_route_zb_kernel<576, 16, 64, 384><<<w2_blocks, 512, 0, cu_stream>>>(
-        w2_qcodes, w2_qscales, w2_gscales, act_slots, perm, gids, goff,
-        shared_fp16, out_f32, H, top_k, ngroups_max, M);
-    return check_kernel_launch("moe_qpn_w2_route_zb_kernel<576,16,64,384>");
+      return check_kernel_launch("moe_qpn_w2_route_zb_kernel<16,64,384>");
+    };
+    if (I == 288) return launch_w2_zb.template operator()<288>();
+    if (I == 640) return launch_w2_zb.template operator()<640>();
+    return launch_w2_zb.template operator()<576>();
   }
 
 OnecatStatus launch_v41_router_hmma_scores(
@@ -983,6 +991,77 @@ OnecatStatus launch_v41_router_hmma_scores(
         hidden_size);
   }
   return check_kernel_launch("v41_router_hmma_scores_kernel");
+}
+
+static OnecatStatus launch_v41_router_sk5_impl(
+    const half* x_fp16, const half* w_fp16, const float* bias_fp32,
+    float* ws_part_fp32, int32_t* out_ids, float* out_weights,
+    int32_t* out_perm, int32_t* out_gids, int32_t* out_goff,
+    int32_t num_tokens, int32_t num_experts, int32_t top_k,
+    float routed_scaling_factor, bool norm_topk_prob, cudaStream_t cu_stream) {
+  const unsigned gz = static_cast<unsigned>((num_tokens + 23) / 24);
+  const dim3 grid_g(static_cast<unsigned>(num_experts >> 3), 5u, gz);
+  if (num_tokens <= 8) {
+    v41_router_sk5_hmma_kernel<1><<<dim3(grid_g.x, 5u, 1u), 256, 0, cu_stream>>>(
+        x_fp16, w_fp16, ws_part_fp32, num_tokens, num_experts);
+  } else if (num_tokens <= 16) {
+    v41_router_sk5_hmma_kernel<2><<<dim3(grid_g.x, 5u, 1u), 256, 0, cu_stream>>>(
+        x_fp16, w_fp16, ws_part_fp32, num_tokens, num_experts);
+  } else {
+    v41_router_sk5_hmma_kernel<3><<<grid_g, 256, 0, cu_stream>>>(
+        x_fp16, w_fp16, ws_part_fp32, num_tokens, num_experts);
+  }
+  OnecatStatus st = check_kernel_launch("v41_router_sk5_hmma_kernel");
+  if (st != ONECAT_OK) return st;
+  if (num_tokens <= 8) {
+    if (num_experts == 384 && top_k == 6) {
+      v41_router_sk5_topk_plan_kernel<384, 6><<<1u, 256, 0, cu_stream>>>(
+          ws_part_fp32, bias_fp32, out_ids, out_weights, out_perm, out_gids,
+          out_goff, num_tokens, routed_scaling_factor, norm_topk_prob);
+      return check_kernel_launch("v41_router_sk5_topk_plan_kernel<384,6>");
+    }
+    v41_router_sk5_topk_plan_kernel<128, 3><<<1u, 256, 0, cu_stream>>>(
+        ws_part_fp32, bias_fp32, out_ids, out_weights, out_perm, out_gids,
+        out_goff, num_tokens, routed_scaling_factor, norm_topk_prob);
+    return check_kernel_launch("v41_router_sk5_topk_plan_kernel<128,3>");
+  }
+  const unsigned plan_thr = (num_tokens <= 12) ? 384u : 768u;
+  if (num_tokens <= 24) {
+    if (num_experts == 384 && top_k == 6) {
+      v41_router_sk5_topk_plan_m24_kernel<384, 6, 24>
+          <<<1u, plan_thr, 0, cu_stream>>>(
+              ws_part_fp32, bias_fp32, out_ids, out_weights, out_perm, out_gids,
+              out_goff, num_tokens, routed_scaling_factor, norm_topk_prob);
+      return check_kernel_launch("v41_router_sk5_topk_plan_m24_kernel<384,6>");
+    }
+    v41_router_sk5_topk_plan_m24_kernel<128, 3, 24>
+        <<<1u, plan_thr, 0, cu_stream>>>(
+            ws_part_fp32, bias_fp32, out_ids, out_weights, out_perm, out_gids,
+            out_goff, num_tokens, routed_scaling_factor, norm_topk_prob);
+    return check_kernel_launch("v41_router_sk5_topk_plan_m24_kernel<128,3>");
+  }
+  if (num_experts == 384 && top_k == 6) {
+    v41_router_sk5_topk_plan_m24_kernel<384, 6, 48>
+        <<<1u, 768u, 0, cu_stream>>>(
+            ws_part_fp32, bias_fp32, out_ids, out_weights, out_perm, out_gids,
+            out_goff, num_tokens, routed_scaling_factor, norm_topk_prob);
+    return check_kernel_launch("v41_router_sk5_topk_plan_m48_kernel<384,6>");
+  }
+  v41_router_sk5_topk_plan_m24_kernel<128, 3, 48><<<1u, 768u, 0, cu_stream>>>(
+      ws_part_fp32, bias_fp32, out_ids, out_weights, out_perm, out_gids,
+      out_goff, num_tokens, routed_scaling_factor, norm_topk_prob);
+  return check_kernel_launch("v41_router_sk5_topk_plan_m48_kernel<128,3>");
+}
+
+OnecatStatus launch_v41_router_gemv_topk_sk5(
+    const half* x_fp16, const half* w_fp16, const float* bias_fp32,
+    float* ws_part_fp32, int32_t* out_ids, float* out_weights,
+    int32_t num_tokens, int32_t num_experts, int32_t top_k,
+    float routed_scaling_factor, bool norm_topk_prob, cudaStream_t cu_stream) {
+  return launch_v41_router_sk5_impl(
+      x_fp16, w_fp16, bias_fp32, ws_part_fp32, out_ids, out_weights, nullptr,
+      nullptr, nullptr, num_tokens, num_experts, top_k, routed_scaling_factor,
+      norm_topk_prob, cu_stream);
 }
 
 OnecatStatus launch_moe_qpn_route_small_or_mid(
@@ -1036,9 +1115,9 @@ extern "C" OnecatStatus onecat_moe_mxfp4_qpn_prepack(
     return ONECAT_ERR_INVALID_ARG;
   }
   if (num_experts <= 0 || n_rows <= 0 || k_cols <= 0 || (n_rows % 32) != 0 ||
-      (k_cols % 64) != 0) {
+      (k_cols % 32) != 0) {
     onecat::detail::set_last_error(
-        "onecat_moe_mxfp4_qpn_prepack: requires N%32==0 and K%64==0");
+        "onecat_moe_mxfp4_qpn_prepack: requires N%32==0 and K%32==0");
     return ONECAT_ERR_INVALID_ARG;
   }
 
@@ -1127,4 +1206,223 @@ extern "C" OnecatStatus onecat_moe_mxfp4_qpn_prepack(
     if (st != ONECAT_OK) return st;
   }
   return ONECAT_OK;
+}
+
+extern "C" OnecatStatus onecat_moe_router_gemv_topk_plan_sqrtsoftplus_fp32(
+    const OnecatMoeRouterSqrtSpDesc* desc, int32_t* out_perm, int32_t* out_gids,
+    int32_t* out_goff, OnecatStream stream) {
+  if (desc == nullptr) {
+    onecat::detail::set_last_error(
+        "onecat_moe_router_gemv_topk_plan_sqrtsoftplus_fp32: null desc");
+    return ONECAT_ERR_INVALID_ARG;
+  }
+  const int32_t num_tokens = desc->num_tokens;
+  const int32_t num_experts = desc->num_experts;
+  const int32_t hidden_size = desc->hidden_size;
+  const int32_t top_k = desc->top_k;
+  if (num_tokens <= 0) return ONECAT_OK;
+  if (!desc->x_fp16 || !desc->w_fp16 || !desc->ws_scores_fp32 ||
+      !desc->out_ids || !desc->out_weights || !out_perm || !out_gids ||
+      !out_goff) {
+    onecat::detail::set_last_error(
+        "onecat_moe_router_gemv_topk_plan_sqrtsoftplus_fp32: null pointer");
+    return ONECAT_ERR_INVALID_ARG;
+  }
+  const auto* xh = static_cast<const half*>(desc->x_fp16);
+  const auto* wh = static_cast<const half*>(desc->w_fp16);
+  if (num_tokens > 48 || hidden_size != 5120 ||
+      !((num_experts == 384 && top_k == 6) ||
+        (num_experts == 128 && top_k == 3)) ||
+      ((reinterpret_cast<uintptr_t>(xh) & 15u) != 0u) ||
+      ((reinterpret_cast<uintptr_t>(wh) & 15u) != 0u)) {
+    onecat::detail::set_last_error(
+        "onecat_moe_router_gemv_topk_plan_sqrtsoftplus_fp32: unsupported shape");
+    return ONECAT_ERR_UNSUPPORTED;
+  }
+  onecat::detail::ScopedDevice dev_guard(
+      onecat::detail::unwrap_stream_device(stream));
+  if (dev_guard.err != cudaSuccess) {
+    return onecat::detail::check_cuda(
+        dev_guard.err, "onecat_moe_router_gemv_topk_plan_sqrtsoftplus_fp32");
+  }
+  return onecat::sm70::moe_detail::launch_v41_router_sk5_impl(
+      xh, wh, desc->bias_fp32, desc->ws_scores_fp32, desc->out_ids,
+      desc->out_weights, out_perm, out_gids, out_goff, num_tokens, num_experts,
+      top_k, desc->routed_scaling_factor, desc->norm_topk_prob,
+      onecat::detail::unwrap_stream(stream));
+}
+
+extern "C" OnecatStatus onecat_moe_mxfp4_qpn_forward_sg4_planned_fp32(
+    OnecatSession sess, const OnecatMoeMxfp4ForwardDesc* desc,
+    const int32_t* pre_perm, const int32_t* pre_gids, const int32_t* pre_goff,
+    float* w2_part_out_fp32, OnecatStream stream) {
+  if (desc == nullptr) {
+    onecat::detail::set_last_error(
+        "onecat_moe_mxfp4_qpn_forward_sg4_planned_fp32: null desc");
+    return ONECAT_ERR_INVALID_ARG;
+  }
+  const int M = desc->num_tokens;
+  const int E = desc->num_experts;
+  const int top_k = desc->top_k;
+  const int H = desc->hidden_size;
+  const int I = desc->intermediate_size;
+  if (M <= 0) return ONECAT_OK;
+  const int S = M * top_k;
+  const bool direct_out =
+      (w2_part_out_fp32 == nullptr && desc->output_fp32 != nullptr);
+  const int max_m = direct_out ? 48 : 24;
+  const int max_s = direct_out ? 288 : 144;
+  if (M > max_m || S <= 0 || S > max_s || H != 5120 || I != 288 || E <= 0) {
+    onecat::detail::set_last_error(
+        "onecat_moe_mxfp4_qpn_forward_sg4_planned_fp32: unsupported M/S/H/I");
+    return ONECAT_ERR_UNSUPPORTED;
+  }
+  if (!desc->hidden_states || !desc->w13_qcodes || !desc->w13_qscales ||
+      !desc->w13_gscales || !desc->w2_qcodes || !desc->w2_qscales ||
+      !desc->w2_gscales || !desc->expert_weights || !desc->workspace ||
+      !pre_perm || !pre_gids || !pre_goff || (!direct_out && !w2_part_out_fp32)) {
+    onecat::detail::set_last_error(
+        "onecat_moe_mxfp4_qpn_forward_sg4_planned_fp32: null pointer");
+    return ONECAT_ERR_INVALID_ARG;
+  }
+  const size_t act_bytes =
+      align_up_size(static_cast<size_t>(S) * I * sizeof(half), 256u);
+  if (desc->workspace_bytes < act_bytes) {
+    onecat::detail::set_last_error(
+        "onecat_moe_mxfp4_qpn_forward_sg4_planned_fp32: workspace too small");
+    return ONECAT_ERR_OOM;
+  }
+  onecat::detail::ScopedDevice dev_guard(
+      onecat::sm70::resolve_device(sess, stream));
+  if (dev_guard.err != cudaSuccess) {
+    return onecat::detail::check_cuda(
+        dev_guard.err, "onecat_moe_mxfp4_qpn_forward_sg4_planned_fp32");
+  }
+  const cudaStream_t cu_stream = onecat::detail::unwrap_stream(stream);
+  const auto* hidden = static_cast<const half*>(desc->hidden_states);
+  const auto* w13c = static_cast<const uint8_t*>(desc->w13_qcodes);
+  const auto* w13s = static_cast<const uint8_t*>(desc->w13_qscales);
+  const auto* w2c = static_cast<const uint8_t*>(desc->w2_qcodes);
+  const auto* w2s = static_cast<const uint8_t*>(desc->w2_qscales);
+  auto* ws = static_cast<uint8_t*>(desc->workspace);
+  auto* act_slots = reinterpret_cast<half*>(ws);
+  const int ngroups_max = std::min(S, E);
+
+  const size_t w13_part_bytes =
+      align_up_size(static_cast<size_t>(5) * S * 2 * I * sizeof(float), 256u);
+  OnecatStatus st = ONECAT_OK;
+  if (M <= 48 && S <= 288 &&
+      desc->workspace_bytes >= act_bytes + w13_part_bytes) {
+    auto* part_gu = reinterpret_cast<float*>(ws + act_bytes);
+    const dim3 grid_w13(static_cast<unsigned>(I >> 5),
+                        static_cast<unsigned>(ngroups_max), 5u);
+    moe_qpn_w13_ks5_zb32_kernel<<<grid_w13, 128, 0, cu_stream>>>(
+        w13c, w13s, desc->w13_gscales, hidden, part_gu, pre_perm, pre_gids,
+        pre_goff, I, S, top_k);
+    st = check_kernel_launch("moe_qpn_w13_ks5_zb32_kernel(planned)");
+    if (st != ONECAT_OK) return st;
+    const dim3 grid_red(static_cast<unsigned>(I >> 5),
+                        static_cast<unsigned>(S));
+    moe_qpn_w13_ks5_swiglu_reduce_kernel<<<grid_red, 32, 0, cu_stream>>>(
+        part_gu, desc->expert_weights, act_slots, I, S, desc->swiglu_limit);
+    st = check_kernel_launch("moe_qpn_w13_ks5_swiglu_reduce_kernel(planned)");
+    if (st != ONECAT_OK) return st;
+  } else if (M <= 16) {
+    const dim3 grid_w13(static_cast<unsigned>(I >> 5),
+                        static_cast<unsigned>(ngroups_max));
+    moe_qpn_w13_zb_swiglu_k5120_kernel<4><<<grid_w13, 256, 0, cu_stream>>>(
+        w13c, w13s, desc->w13_gscales, hidden, desc->expert_weights, act_slots,
+        pre_perm, pre_gids, pre_goff, I, top_k, desc->swiglu_limit);
+    st = check_kernel_launch("moe_qpn_w13_zb_swiglu_k5120_kernel<4>(planned)");
+    if (st != ONECAT_OK) return st;
+  } else {
+    const dim3 grid_w13(static_cast<unsigned>(I >> 5),
+                        static_cast<unsigned>(ngroups_max));
+    moe_qpn_w13_zb_swiglu_k5120_kernel<2><<<grid_w13, 128, 0, cu_stream>>>(
+        w13c, w13s, desc->w13_gscales, hidden, desc->expert_weights, act_slots,
+        pre_perm, pre_gids, pre_goff, I, top_k, desc->swiglu_limit);
+    st = check_kernel_launch("moe_qpn_w13_zb_swiglu_k5120_kernel<2>(planned)");
+    if (st != ONECAT_OK) return st;
+  }
+
+  if (direct_out) {
+    if (desc->shared_done_event != nullptr) {
+      st = onecat_stream_wait_event(stream, desc->shared_done_event);
+      if (st != ONECAT_OK) return st;
+    }
+    const auto* shared_fp16 = static_cast<const half*>(desc->shared_out_fp16);
+    const unsigned w2_blocks = static_cast<unsigned>(H >> 5);
+    if (M <= 8 && S <= 64) {
+      moe_qpn_w2_route_zb_kernel<288, 12, 8, 64><<<w2_blocks, 384, 0, cu_stream>>>(
+          w2c, w2s, desc->w2_gscales, act_slots, pre_perm, pre_gids, pre_goff,
+          shared_fp16, desc->output_fp32, H, top_k, ngroups_max, M);
+      return check_kernel_launch("moe_qpn_w2_route_zb_kernel<12,8,64>(planned)");
+    }
+    if (M <= 12 && S <= 96) {
+      moe_qpn_w2_route_zb_kernel<288, 12, 16, 96><<<w2_blocks, 384, 0, cu_stream>>>(
+          w2c, w2s, desc->w2_gscales, act_slots, pre_perm, pre_gids, pre_goff,
+          shared_fp16, desc->output_fp32, H, top_k, ngroups_max, M);
+      return check_kernel_launch("moe_qpn_w2_route_zb_kernel<12,16,96>(planned)");
+    }
+    if (M <= 16 && S <= 96) {
+      moe_qpn_w2_route_zb_kernel<288, 16, 16, 96><<<w2_blocks, 512, 0, cu_stream>>>(
+          w2c, w2s, desc->w2_gscales, act_slots, pre_perm, pre_gids, pre_goff,
+          shared_fp16, desc->output_fp32, H, top_k, ngroups_max, M);
+      return check_kernel_launch("moe_qpn_w2_route_zb_kernel<16,16,96>(planned)");
+    }
+    if (M <= 32 && S <= 192) {
+      moe_qpn_w2_route_zb_kernel<288, 16, 32, 192><<<w2_blocks, 512, 0, cu_stream>>>(
+          w2c, w2s, desc->w2_gscales, act_slots, pre_perm, pre_gids, pre_goff,
+          shared_fp16, desc->output_fp32, H, top_k, ngroups_max, M);
+      return check_kernel_launch("moe_qpn_w2_route_zb_kernel<16,32,192>(planned)");
+    }
+    moe_qpn_w2_route_zb_kernel<288, 16, 64, 384><<<w2_blocks, 512, 0, cu_stream>>>(
+        w2c, w2s, desc->w2_gscales, act_slots, pre_perm, pre_gids, pre_goff,
+        shared_fp16, desc->output_fp32, H, top_k, ngroups_max, M);
+    return check_kernel_launch("moe_qpn_w2_route_zb_kernel<16,64,384>(planned)");
+  }
+
+  const dim3 grid_w2(static_cast<unsigned>(H >> 5), 4u);
+  if (M <= 8 && S <= 64) {
+    moe_qpn_w2_sg_w3_lowreg_kernel<4, 8, 64><<<grid_w2, 96, 0, cu_stream>>>(
+        w2c, w2s, desc->w2_gscales, act_slots, pre_perm, pre_gids, pre_goff,
+        w2_part_out_fp32, H, top_k, ngroups_max, M);
+    return check_kernel_launch("moe_qpn_w2_sg_w3_lowreg_kernel<4,8,64>(planned)");
+  }
+  if (M <= 16 && S <= 96) {
+    static std::atomic<uint32_t> w2p_m16_carve{0u};
+    int cur_dev = 0;
+    (void)cudaGetDevice(&cur_dev);
+    const uint32_t dbit =
+        (cur_dev >= 0 && cur_dev < 32) ? (1u << cur_dev) : 0u;
+    if (dbit == 0u ||
+        (w2p_m16_carve.load(std::memory_order_relaxed) & dbit) == 0u) {
+      (void)cudaFuncSetAttribute(
+          moe_qpn_w2_sg_w3_lowreg_kernel<4, 16, 96>,
+          cudaFuncAttributePreferredSharedMemoryCarveout,
+          cudaSharedmemCarveoutMaxShared);
+      if (dbit != 0u) w2p_m16_carve.fetch_or(dbit, std::memory_order_relaxed);
+    }
+    moe_qpn_w2_sg_w3_lowreg_kernel<4, 16, 96><<<grid_w2, 96, 0, cu_stream>>>(
+        w2c, w2s, desc->w2_gscales, act_slots, pre_perm, pre_gids, pre_goff,
+        w2_part_out_fp32, H, top_k, ngroups_max, M);
+    return check_kernel_launch("moe_qpn_w2_sg_w3_lowreg_kernel<4,16,96>(planned)");
+  }
+  static std::atomic<uint32_t> w2p_m24_carve{0u};
+  int cur_dev = 0;
+  (void)cudaGetDevice(&cur_dev);
+  const uint32_t dbit =
+      (cur_dev >= 0 && cur_dev < 32) ? (1u << cur_dev) : 0u;
+  if (dbit == 0u ||
+      (w2p_m24_carve.load(std::memory_order_relaxed) & dbit) == 0u) {
+    (void)cudaFuncSetAttribute(
+        moe_qpn_w2_sg_w3_lowreg_kernel<4, 24, 144>,
+        cudaFuncAttributePreferredSharedMemoryCarveout,
+        cudaSharedmemCarveoutMaxShared);
+    if (dbit != 0u) w2p_m24_carve.fetch_or(dbit, std::memory_order_relaxed);
+  }
+  moe_qpn_w2_sg_w3_lowreg_kernel<4, 24, 144><<<grid_w2, 96, 0, cu_stream>>>(
+      w2c, w2s, desc->w2_gscales, act_slots, pre_perm, pre_gids, pre_goff,
+      w2_part_out_fp32, H, top_k, ngroups_max, M);
+  return check_kernel_launch("moe_qpn_w2_sg_w3_lowreg_kernel<4,24,144>(planned)");
 }

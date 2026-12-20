@@ -2,6 +2,7 @@
 // 1Cat-vLLM 2.0.0 — Safe OS / POSIX wrappers (single-source FFI boundary in onecat-sys).
 
 use std::fs::File;
+use std::net::TcpStream;
 use std::os::unix::io::AsRawFd;
 use std::ptr;
 
@@ -114,5 +115,129 @@ pub fn prefetch_read_t0(slice: &[u8], offset: usize) {
     #[cfg(not(target_arch = "x86_64"))]
     {
         let _ = (slice, offset);
+    }
+}
+
+/// Sets the calling thread's Linux NUMA allocation policy to `MPOL_INTERLEAVE` across all online
+/// NUMA nodes (parsed from `/sys/devices/system/node/online`), preventing large RAM slabs such as
+/// 94 GiB Engram tables from exhausting NUMA Node 0 and triggering `kswapd0` reclaim thrashing.
+#[inline]
+pub fn set_thread_numa_interleave() -> bool {
+    #[cfg(target_os = "linux")]
+    {
+        let Ok(raw) = std::fs::read_to_string("/sys/devices/system/node/online") else {
+            return false;
+        };
+        let mut mask = 0u64;
+        for part in raw.trim().split(',') {
+            let p = part.trim();
+            if let Some((a, b)) = p.split_once('-') {
+                if let (Ok(lo), Ok(hi)) = (a.parse::<u32>(), b.parse::<u32>()) {
+                    for n in lo..=hi.min(63) {
+                        mask |= 1u64 << n;
+                    }
+                }
+            } else if let Ok(n) = p.parse::<u32>()
+                && n < 64
+            {
+                mask |= 1u64 << n;
+            }
+        }
+        if mask.count_ones() < 2 {
+            return false;
+        }
+        const MPOL_INTERLEAVE: libc::c_int = 3;
+        let rc = unsafe {
+            libc::syscall(
+                libc::SYS_set_mempolicy,
+                MPOL_INTERLEAVE,
+                &mask as *const u64,
+                64usize,
+            )
+        };
+        rc == 0
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        false
+    }
+}
+
+/// Restores the calling thread's Linux NUMA allocation policy to `MPOL_DEFAULT`.
+#[inline]
+pub fn reset_thread_numa_policy() {
+    #[cfg(target_os = "linux")]
+    unsafe {
+        const MPOL_DEFAULT: libc::c_int = 0;
+        let _ = libc::syscall(
+            libc::SYS_set_mempolicy,
+            MPOL_DEFAULT,
+            ptr::null::<u64>(),
+            0usize,
+        );
+    }
+}
+
+/// RAII Linux PM QoS handle holding `/dev/cpu_dma_latency` open with target `0 us` (C0).
+///
+/// Eliminates deep C-state wakeup jitter (~100-150 us per hop) on multi-node PP decode control
+/// planes without mutating persistent host configuration. Fails closed silently (holds `None`)
+/// when `/dev/cpu_dma_latency` is unavailable or on non-Linux hosts; dropping closes the fd and
+/// immediately restores the host's default C-state policy.
+pub struct CpuDmaLatencyGuard(Option<File>);
+
+impl CpuDmaLatencyGuard {
+    /// Best-effort acquisition of a `0 us` CPU DMA latency constraint on Linux.
+    #[inline]
+    pub fn acquire_zero_latency() -> Self {
+        #[cfg(target_os = "linux")]
+        {
+            use std::io::Write;
+            let file = std::fs::OpenOptions::new()
+                .write(true)
+                .open("/dev/cpu_dma_latency")
+                .ok()
+                .and_then(|mut f| f.write_all(&0i32.to_ne_bytes()).ok().map(|()| f));
+            Self(file)
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            Self(None)
+        }
+    }
+
+    /// Returns `true` if the PM QoS handle is actively held open.
+    #[inline]
+    pub fn is_active(&self) -> bool {
+        self.0.is_some()
+    }
+}
+
+/// Best-effort `SO_BUSY_POLL` hint (microseconds) on a Linux TCP socket to bypass NIC RX IRQ
+/// coalescing during blocking `read()` waits. Returns `false` when unsupported or unprivileged.
+#[inline]
+pub fn set_tcp_busy_poll(stream: &TcpStream, usecs: i32) -> bool {
+    if usecs <= 0 {
+        return false;
+    }
+    #[cfg(target_os = "linux")]
+    {
+        const SO_BUSY_POLL: libc::c_int = 46;
+        let val: libc::c_int = usecs;
+        let rc = unsafe {
+            libc::setsockopt(
+                stream.as_raw_fd(),
+                libc::SOL_SOCKET,
+                SO_BUSY_POLL,
+                (&val as *const libc::c_int).cast::<libc::c_void>(),
+                std::mem::size_of::<libc::c_int>() as libc::socklen_t,
+            )
+        };
+        rc == 0
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = stream;
+        false
     }
 }

@@ -8,7 +8,7 @@ use onecat_models::deepseek_v41::{DSPARK_BLOCK_SIZE, DSPARK_VERIFY_K};
 
 use crate::request::TokenLogprobInfo;
 
-use super::adaptive_verify::{DSPARK_MAX_CONCURRENCY, resolve_dspark_verify_k};
+use super::adaptive_verify::DSPARK_MAX_CONCURRENCY;
 use super::coordinator::{InFlightMb, InFlightSeq, PpCoordinator};
 use super::radix_sync::plan_micro_batches;
 use super::wire::{
@@ -199,7 +199,7 @@ impl PpCoordinator {
         //    requesting grammar masks or logprobs are isolated per-sequence into `plain_indices`
         //    so the rest of the batch stays speculative.
         if use_dspark && b <= DSPARK_MAX_CONCURRENCY {
-            let active_verify_k = resolve_dspark_verify_k(b, self.spec_dynamic);
+            let active_verify_k = self.adaptive_verify.resolve_verify_k(b, self.spec_dynamic);
             let active_draft_k = active_verify_k.saturating_sub(1);
             let mut verify_indices = Vec::with_capacity(b);
             let mut plain_indices = Vec::new();
@@ -362,18 +362,29 @@ impl PpCoordinator {
                 }
             }
 
+            struct DeferredPrelaunch {
+                micro_batch_id: u32,
+                verify_k: usize,
+                specs: Vec<(usize, i32, i32, i32, Vec<i32>)>,
+                seqs: Vec<InFlightSeq>,
+            }
+            let mut deferred_prelaunches: Vec<DeferredPrelaunch> = Vec::new();
+
             if !running_mbs.is_empty() {
                 ran_dspark = true;
-                // Keep all PP stages continuously saturated when `2..=pp_size` micro-batches are
-                // active and no plain subset interrupts the pipeline.
-                let prelaunch_limit = if self.pp_size >= 2
-                    && (2..=self.pp_size).contains(&running_mbs.len())
-                    && plain_indices.is_empty()
-                {
-                    running_mbs.len()
-                } else {
-                    0
-                };
+                // Keep PP stages overlapped across `1..=pp_size` micro-batches (including C=1,
+                // hiding post-step commit + SSE emit + next schedule behind Stage 0 GPU).
+                // When `plain_indices` is non-empty (e.g. a single sequence requested JSON grammar
+                // or logprobs), defer sending the next verify wave until right after
+                // `plain_indices` completes so TCP frame order stays strictly FIFO while keeping
+                // the other speculative sequences continuously pipelined across rounds.
+                let defer_prelaunch = !plain_indices.is_empty();
+                let prelaunch_limit =
+                    if self.pp_size >= 2 && (1..=self.pp_size).contains(&running_mbs.len()) {
+                        running_mbs.len()
+                    } else {
+                        0
+                    };
 
                 for (mb_idx, mb) in running_mbs.into_iter().enumerate() {
                     let (reply_mb_id, accepted_counts, accepted_tokens, new_drafts) =
@@ -386,6 +397,11 @@ impl PpCoordinator {
                     }
                     let vb = mb.seqs.len();
                     let mb_vk = mb.verify_k.clamp(1, DSPARK_VERIFY_K);
+                    if self.spec_dynamic {
+                        self.adaptive_verify
+                            .observe(b, mb_vk, &accepted_counts[..vb]);
+                    }
+                    let next_verify_k = self.adaptive_verify.resolve_verify_k(b, self.spec_dynamic);
                     let mut tok_off = 0usize;
                     let mut mb_commit_slots = Vec::with_capacity(vb);
                     let mut mb_commit_accept_idx = Vec::with_capacity(vb);
@@ -431,7 +447,7 @@ impl PpCoordinator {
                             if self.can_prelaunch_seq(
                                 slot,
                                 next_pos,
-                                active_verify_k,
+                                next_verify_k,
                                 acc_slice,
                                 known_blocks,
                             ) {
@@ -447,11 +463,11 @@ impl PpCoordinator {
                         }
                     }
 
-                    if can_prelaunch && !next_specs.is_empty() {
+                    if can_prelaunch && !next_specs.is_empty() && !defer_prelaunch {
                         let next_step = self.build_verify_from_specs(
                             &step,
                             &next_specs,
-                            active_verify_k,
+                            next_verify_k,
                             Vec::new(),
                             step.step_offset.wrapping_add(1),
                             true,
@@ -469,7 +485,7 @@ impl PpCoordinator {
                         self.send_and_run_stage0(next_frame)?;
                         self.in_flight.push_back(InFlightMb {
                             micro_batch_id: mb.micro_batch_id,
-                            verify_k: active_verify_k,
+                            verify_k: next_verify_k,
                             seqs: next_in_flight_seqs,
                         });
                     } else {
@@ -477,6 +493,18 @@ impl PpCoordinator {
                         self.pending_commit_accept_idx.extend(mb_commit_accept_idx);
                         self.pending_kv_copy_src.extend(mb_kv_src);
                         self.pending_kv_copy_dst.extend(mb_kv_dst);
+                        if can_prelaunch && !next_specs.is_empty() && defer_prelaunch {
+                            let owned_specs = next_specs
+                                .into_iter()
+                                .map(|(oi, sl, np, nt, kb)| (oi, sl, np, nt, kb.to_vec()))
+                                .collect();
+                            deferred_prelaunches.push(DeferredPrelaunch {
+                                micro_batch_id: mb.micro_batch_id,
+                                verify_k: next_verify_k,
+                                specs: owned_specs,
+                                seqs: next_in_flight_seqs,
+                            });
+                        }
                     }
                 }
             }
@@ -517,6 +545,39 @@ impl PpCoordinator {
                     }
                     plain_logprobs = Some(merged);
                 }
+            }
+            for def in deferred_prelaunches {
+                let spec_refs: Vec<(usize, i32, i32, i32, &[i32])> = def
+                    .specs
+                    .iter()
+                    .map(|(oi, sl, np, nt, kb)| (*oi, *sl, *np, *nt, kb.as_slice()))
+                    .collect();
+                let next_step = self.build_verify_from_specs(
+                    &step,
+                    &spec_refs,
+                    def.verify_k,
+                    Vec::new(),
+                    step.step_offset.wrapping_add(1),
+                    true,
+                )?;
+                let (commit_slots, commit_accept_idx, kv_copy_src, kv_copy_dst) =
+                    self.take_maintenance();
+                let next_frame = Arc::new(PpWireFrame {
+                    step: next_step,
+                    mode: STEP_MODE_VERIFY6_DSPARK,
+                    micro_batch_id: def.micro_batch_id,
+                    commit_slots,
+                    commit_accept_idx,
+                    kv_copy_src,
+                    kv_copy_dst,
+                    prefix_deltas: self.take_prefix_deltas(),
+                });
+                self.send_and_run_stage0(next_frame)?;
+                self.in_flight.push_back(InFlightMb {
+                    micro_batch_id: def.micro_batch_id,
+                    verify_k: def.verify_k,
+                    seqs: def.seqs,
+                });
             }
             return Ok(PpStepResult {
                 accepted_per_seq: results,

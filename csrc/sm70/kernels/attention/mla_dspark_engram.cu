@@ -218,8 +218,9 @@ __global__ __launch_bounds__(128, 4) void v41_dspark_draft_prep_kernel(
                  *reinterpret_cast<const uint32_t*>(&h1));
 }
 
-// DSpark5 Non-Causal Draft Attention (Volta WMMA 16x16x16, H=16, D=512,
-// 128 context keys from ring + block_size query keys, fused inv tail-64 RoPE).
+// DSpark5 Non-Causal Draft Attention (Volta WMMA 16x16x16, LocalH in {16, 8},
+// D=512, 128 context keys from ring + block_size query keys, fused inv RoPE).
+template <int LocalH>
 __global__ __launch_bounds__(256, 2) void v41_dspark_draft_attn_hmma_kernel(
     const __half* __restrict__ q_fp16, const __half* __restrict__ ring_fp16,
     const __half* __restrict__ query_kv_fp16,
@@ -266,15 +267,18 @@ __global__ __launch_bounds__(256, 2) void v41_dspark_draft_attn_hmma_kernel(
   const int warp = tid >> 5;
   const int lane = tid & 31;
 
-  const half* qt = q_fp16 + static_cast<size_t>(tok) * H * D;
+  const half* qt = q_fp16 + static_cast<size_t>(tok) * LocalH * D;
   for (int i = tid; i < H * (D / 8); i += NT) {
     const int h = i / (D / 8);
     const int c = (i % (D / 8)) * 8;
     *reinterpret_cast<uint4*>(qs + h * QLD + c) =
-        __ldg(reinterpret_cast<const uint4*>(qt + h * D + c));
+        (LocalH == 16 || h < LocalH)
+            ? __ldg(reinterpret_cast<const uint4*>(qt + h * D + c))
+            : make_uint4(0u, 0u, 0u, 0u);
   }
   if (tid < H) {
-    run_m[tid] = __ldg(attn_sink_fp32 + tid);
+    run_m[tid] =
+        (LocalH == 16 || tid < LocalH) ? __ldg(attn_sink_fp32 + tid) : 0.0f;
     run_l[tid] = 1.0f;
   }
 
@@ -449,9 +453,11 @@ __global__ __launch_bounds__(256, 2) void v41_dspark_draft_attn_hmma_kernel(
         v0 = a * cv - b * sv;
         v1 = a * sv + b * cv;
       }
-      half* dst_row = (r < 8 ? o_g0 : o_g1) + (r & 7) * D;
-      *reinterpret_cast<half2*>(dst_row + tile * 16 + c2) =
-          __floats2half2_rn(v0, v1);
+      if (LocalH == 16 || r < LocalH) {
+        half* dst_row = (r < 8 ? o_g0 : o_g1) + (r & 7) * D;
+        *reinterpret_cast<half2*>(dst_row + tile * 16 + c2) =
+            __floats2half2_rn(v0, v1);
+      }
     }
     __syncwarp();
   }
@@ -795,43 +801,63 @@ __global__ __launch_bounds__(256, 4) void v41_engram_gate_fp32_kernel(
   const int32_t k_col_base = stream_s * hidden_size;
   const int32_t v_col_base = 4 * hidden_size;
 
-  float dot = 0.0f;
-  float hh = 0.0f;
-  float kk = 0.0f;
-  for (int32_t d = tid; d < hidden_size; d += 256) {
-    const float h = h_row[d];
-    const int32_t gcol = k_col_base + d;
-    const int32_t r_idx = (tp_size > 1) ? (gcol / local_cols) : 0;
-    const int32_t c_off = (tp_size > 1) ? (gcol - r_idx * local_cols) : gcol;
-    const float key = __half2float(__ldg(
-        gathered_kv_fp16 +
-        (static_cast<int64_t>(r_idx) * num_tokens + tok) * local_cols + c_off));
-    const float w = __ldg(qw + d) * __ldg(kw + d);
-    dot = fmaf(h * w, key, dot);
-    hh = fmaf(h, h, hh);
-    kk = fmaf(key, key, kk);
+  auto kv_at = [&](int32_t gcol) -> const __half* {
+    const int32_t r = (tp_size > 1) ? (gcol / local_cols) : 0;
+    const int32_t c = (tp_size > 1) ? (gcol - r * local_cols) : gcol;
+    return gathered_kv_fp16 +
+           (static_cast<int64_t>(r) * num_tokens + tok) * local_cols + c;
+  };
+  float dot = 0.0f, hh = 0.0f, kk = 0.0f;
+  const bool vec4 = ((hidden_size & 3) == 0) && ((local_cols & 3) == 0) &&
+                    (((reinterpret_cast<uintptr_t>(h_row) |
+                       reinterpret_cast<uintptr_t>(qw) |
+                       reinterpret_cast<uintptr_t>(kw)) & 15u) == 0u) &&
+                    ((reinterpret_cast<uintptr_t>(gathered_kv_fp16) & 7u) == 0u);
+  if (vec4) {
+    const int32_t h4 = hidden_size >> 2;
+    auto* const h_v4 = reinterpret_cast<float4*>(h_row);
+    const auto* const qw_v4 = reinterpret_cast<const float4*>(qw);
+    const auto* const kw_v4 = reinterpret_cast<const float4*>(kw);
+    for (int32_t d4 = tid; d4 < h4; d4 += 256) {
+      const float4 hv = h_v4[d4], qv = __ldg(qw_v4 + d4), kwv = __ldg(kw_v4 + d4);
+      const uint2 kv_u2 = __ldg(reinterpret_cast<const uint2*>(kv_at(k_col_base + (d4 << 2))));
+      const auto* const kh2 = reinterpret_cast<const __half2*>(&kv_u2);
+      const float2 k0 = __half22float2(kh2[0]), k1 = __half22float2(kh2[1]);
+      dot = fmaf(hv.x * (qv.x * kwv.x), k0.x, fmaf(hv.y * (qv.y * kwv.y), k0.y,
+                 fmaf(hv.z * (qv.z * kwv.z), k1.x, fmaf(hv.w * (qv.w * kwv.w), k1.y, dot))));
+      hh = fmaf(hv.x, hv.x, fmaf(hv.y, hv.y, fmaf(hv.z, hv.z, fmaf(hv.w, hv.w, hh))));
+      kk = fmaf(k0.x, k0.x, fmaf(k0.y, k0.y, fmaf(k1.x, k1.x, fmaf(k1.y, k1.y, kk))));
+    }
+  } else {
+    for (int32_t d = tid; d < hidden_size; d += 256) {
+      const float h = h_row[d], key = __half2float(__ldg(kv_at(k_col_base + d)));
+      dot = fmaf(h * (__ldg(qw + d) * __ldg(kw + d)), key, dot);
+      hh = fmaf(h, h, hh);
+      kk = fmaf(key, key, kk);
+    }
   }
-
   const float tot_dot = v41_block_reduce_sum<8>(dot, s_dot);
   const float tot_hh = v41_block_reduce_sum<8>(hh, s_hh);
   const float tot_kk = v41_block_reduce_sum<8>(kk, s_kk);
-
   const float inv_h = 1.0f / static_cast<float>(hidden_size);
-  const float rstd =
-      rsqrtf(tot_hh * inv_h + eps) * rsqrtf(tot_kk * inv_h + eps);
+  const float rstd = rsqrtf(tot_hh * inv_h + eps) * rsqrtf(tot_kk * inv_h + eps);
   const float scaled = (tot_dot * rstd) * rsqrtf(static_cast<float>(hidden_size));
-  const float root = sqrtf(fmaxf(fabsf(scaled), 1e-6f));
-  const float signed_root = copysignf(root, scaled);
-  const float gate = v41_sigmoid_f32(signed_root);
-
-  for (int32_t d = tid; d < hidden_size; d += 256) {
-    const int32_t gcol = v_col_base + d;
-    const int32_t r_idx = (tp_size > 1) ? (gcol / local_cols) : 0;
-    const int32_t c_off = (tp_size > 1) ? (gcol - r_idx * local_cols) : gcol;
-    const float val = __half2float(__ldg(
-        gathered_kv_fp16 +
-        (static_cast<int64_t>(r_idx) * num_tokens + tok) * local_cols + c_off));
-    h_row[d] = fmaf(gate, val, h_row[d]);
+  const float gate = v41_sigmoid_f32(copysignf(sqrtf(fmaxf(fabsf(scaled), 1e-6f)), scaled));
+  if (vec4) {
+    const int32_t h4 = hidden_size >> 2;
+    auto* const h_v4 = reinterpret_cast<float4*>(h_row);
+    for (int32_t d4 = tid; d4 < h4; d4 += 256) {
+      const uint2 vv_u2 = __ldg(reinterpret_cast<const uint2*>(kv_at(v_col_base + (d4 << 2))));
+      const auto* const vh2 = reinterpret_cast<const __half2*>(&vv_u2);
+      const float2 v0 = __half22float2(vh2[0]), v1 = __half22float2(vh2[1]);
+      float4 hv = h_v4[d4];
+      h_v4[d4] = make_float4(fmaf(gate, v0.x, hv.x), fmaf(gate, v0.y, hv.y),
+                             fmaf(gate, v1.x, hv.z), fmaf(gate, v1.y, hv.w));
+    }
+  } else {
+    for (int32_t d = tid; d < hidden_size; d += 256) {
+      h_row[d] = fmaf(gate, __half2float(__ldg(kv_at(v_col_base + d))), h_row[d]);
+    }
   }
 }
 
@@ -906,6 +932,11 @@ __global__ __launch_bounds__(256, 4) void v41_add_fp32_fp16_kernel(
 // ============================================================================
 // DeepSeek-V4.1 DSpark5, Engram & Utility C ABI Exports
 // ============================================================================
+
+namespace onecat::mla_detail {
+OnecatStatus launch_dspark_draft_attn_h8_fast(
+    const OnecatSpecDraftAttnDesc* desc, cudaStream_t cu_stream);
+}  // namespace onecat::mla_detail
 
 extern "C" {
 
@@ -1087,7 +1118,7 @@ OnecatStatus onecat_spec_draft_attn_invrope_fp16(
   }
   cudaStream_t cu_stream = onecat::detail::unwrap_stream(stream);
   const int32_t total_toks = desc->num_seqs * desc->block_size;
-  if (num_q_heads != 16 || head_dim != 512) {
+  if ((num_q_heads != 16 && num_q_heads != 8) || head_dim != 512) {
     const dim3 ggrid(static_cast<unsigned int>(total_toks),
                      static_cast<unsigned int>(num_q_heads));
     const size_t smem = static_cast<size_t>(head_dim) * 2u * sizeof(float);
@@ -1112,21 +1143,39 @@ OnecatStatus onecat_spec_draft_attn_invrope_fp16(
       (target_dev >= 0 && target_dev < 32) ? (1u << target_dev) : 0u;
   if (dev_bit == 0u ||
       (draft_smem_mask.load(std::memory_order_relaxed) & dev_bit) == 0u) {
-    cudaFuncSetAttribute(v41_dspark_draft_attn_hmma_kernel,
+    cudaFuncSetAttribute(v41_dspark_draft_attn_hmma_kernel<16>,
+                         cudaFuncAttributeMaxDynamicSharedMemorySize,
+                         kDraftSmem);
+    cudaFuncSetAttribute(v41_dspark_draft_attn_hmma_kernel<8>,
                          cudaFuncAttributeMaxDynamicSharedMemorySize,
                          kDraftSmem);
     if (dev_bit != 0u) {
       draft_smem_mask.fetch_or(dev_bit, std::memory_order_relaxed);
     }
   }
-  v41_dspark_draft_attn_hmma_kernel<<<static_cast<unsigned int>(total_toks),
-                                      256, kDraftSmem, cu_stream>>>(
-      static_cast<const __half*>(desc->q_fp16),
-      static_cast<const __half*>(desc->ring_fp16),
-      static_cast<const __half*>(desc->query_kv_fp16), desc->state_slots,
-      desc->anchor_positions, desc->attn_sink_fp32, desc->cos_sin_cache,
-      static_cast<__half*>(desc->out_fp16), desc->num_seqs, desc->block_size,
-      desc->ring_len, desc->max_position, desc->softmax_scale);
+  if (num_q_heads == 16) {
+    v41_dspark_draft_attn_hmma_kernel<16>
+        <<<static_cast<unsigned int>(total_toks), 256, kDraftSmem, cu_stream>>>(
+            static_cast<const __half*>(desc->q_fp16),
+            static_cast<const __half*>(desc->ring_fp16),
+            static_cast<const __half*>(desc->query_kv_fp16), desc->state_slots,
+            desc->anchor_positions, desc->attn_sink_fp32, desc->cos_sin_cache,
+            static_cast<__half*>(desc->out_fp16), desc->num_seqs,
+            desc->block_size, desc->ring_len, desc->max_position,
+            desc->softmax_scale);
+  } else if (total_toks <= 10) {
+    return onecat::mla_detail::launch_dspark_draft_attn_h8_fast(desc, cu_stream);
+  } else {
+    v41_dspark_draft_attn_hmma_kernel<8>
+        <<<static_cast<unsigned int>(total_toks), 256, kDraftSmem, cu_stream>>>(
+            static_cast<const __half*>(desc->q_fp16),
+            static_cast<const __half*>(desc->ring_fp16),
+            static_cast<const __half*>(desc->query_kv_fp16), desc->state_slots,
+            desc->anchor_positions, desc->attn_sink_fp32, desc->cos_sin_cache,
+            static_cast<__half*>(desc->out_fp16), desc->num_seqs,
+            desc->block_size, desc->ring_len, desc->max_position,
+            desc->softmax_scale);
+  }
   return onecat::detail::check_cuda(cudaGetLastError(),
                                     "onecat_spec_draft_attn_invrope_fp16");
 }

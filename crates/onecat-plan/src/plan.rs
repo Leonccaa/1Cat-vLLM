@@ -65,14 +65,15 @@ pub struct SM70ExecutionPlan {
 impl SM70ExecutionPlan {
     /// Resolves default Decode Context Parallelism (`dcp_size`) for MoE/MLA models whose
     /// `num_key_value_heads < tp_size` (e.g. Qwen4-35B with 2 KV heads on TP=4 -> `dcp_size = 2`;
-    /// DeepSeek-V4.1 MLA or Mistral 5 MQA-1 on TP=4 -> `dcp_size = 4`).
+    /// DeepSeek-V4.1 MLA on TP=4 -> `dcp_size = 4`, TP=8 dual-island -> intra-island `dcp_size = 4`;
+    /// Mistral 5 MQA-1 on TP=4 -> `dcp_size = 4`).
     pub fn resolve_default_dcp_size(model_cfg: &ModelConfig, tp_size: usize) -> usize {
         if model_cfg.family == ModelFamily::DeepseekV41
             && tp_size > 1
             && tp_size.is_power_of_two()
             && tp_size <= 8
         {
-            return tp_size;
+            return tp_size.min(4);
         }
         if model_cfg.family == ModelFamily::Mistral5
             && model_cfg.num_key_value_heads == 1
@@ -257,26 +258,19 @@ impl SM70ExecutionPlan {
             min_clock = 0;
         }
 
-        // 2. Validate NVLink topology for TP > 1
-        let mut nvlink_full_mesh = true;
-        if config.tp_size > 1 {
-            for info in &selected_hw {
-                for &peer_id in &selected_ids {
-                    if peer_id != info.device_id
-                        && (info.nvlink_peers_mask & 1u32.checked_shl(peer_id as u32).unwrap_or(0))
-                            == 0
-                    {
-                        nvlink_full_mesh = false;
-                    }
-                }
-            }
-            if !nvlink_full_mesh {
+        // 2. Validate NVLink topology for TP > 1 (full-mesh, or 8-GPU 2x4 dual-island bridge)
+        let nvlink_full_mesh = if config.tp_size > 1 {
+            let ok = has_nvlink_p2p_topology(&selected_hw, &selected_ids);
+            if !ok {
                 warn!(
-                    "NVLink full-mesh not detected across TP{} devices {:?}; probing direct PCIe P2P at communicator initialization with host-mapped fallback",
+                    "NVLink full-mesh or 2x4 dual-island bridge not detected across TP{} devices {:?}; probing direct PCIe P2P at communicator initialization with host-mapped fallback",
                     config.tp_size, selected_ids
                 );
             }
-        }
+            ok
+        } else {
+            true
+        };
 
         // 3. Validate model head & FFN sharding divisibility
         if !model_cfg.num_attention_heads.is_multiple_of(config.tp_size) {
@@ -609,6 +603,30 @@ impl SM70ExecutionPlan {
             scheduler,
         })
     }
+}
+
+/// Returns `true` when `selected_hw` forms either a full-mesh NVLink clique or an 8-GPU
+/// 2x4 Dual-Island NVLink bridge (`0..4` and `4..8` full-mesh + direct `i <-> i ^ 4` bridges).
+pub(crate) fn has_nvlink_p2p_topology(selected_hw: &[&DeviceInfo], selected_ids: &[i32]) -> bool {
+    let has_link = |info: &DeviceInfo, peer_id: i32| -> bool {
+        peer_id == info.device_id
+            || (info.nvlink_peers_mask & 1u32.checked_shl(peer_id as u32).unwrap_or(0)) != 0
+    };
+    if selected_hw.len() < selected_ids.len() {
+        return false;
+    }
+    if selected_hw
+        .iter()
+        .all(|info| selected_ids.iter().all(|&p| has_link(info, p)))
+    {
+        return true;
+    }
+    selected_ids.len() == 8
+        && selected_hw.iter().enumerate().all(|(i, info)| {
+            let island = i & !3;
+            (0..4).all(|j| has_link(info, selected_ids[island + j]))
+                && has_link(info, selected_ids[i ^ 4])
+        })
 }
 
 #[cfg(test)]

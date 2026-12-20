@@ -11,16 +11,17 @@ use onecat_ops::mla as ops_mla;
 use onecat_ops::norm_hc as ops_norm;
 use onecat_ops::{
     Comm, DeviceMutPtr, DevicePtr, OnecatC2PoolNormDesc, OnecatDtype, OnecatGemmFp16Desc,
-    OnecatMlaRingCommitDesc, OnecatMlaRingPrepDesc, OnecatPagedLatentInt8WriteDesc,
-    OnecatRmsNormDesc, OnecatRopeTailDesc, OnecatStream, Session,
+    OnecatMlaDcpCombineDesc, OnecatMlaDcpInt8AttnDesc, OnecatMlaRingCommitDesc,
+    OnecatMlaRingPrepDesc, OnecatPagedLatentInt8WriteDesc, OnecatRmsNormDesc, OnecatRopeTailDesc,
+    OnecatStream, Session,
 };
 
 use crate::blocks::require_comm;
 
 use super::DeepseekV41Rank;
 use super::types::{
-    CompressorWeights, DSV41_RMS_EPS, DSV41_SLIDING_WINDOW, DSV41_WIN_RING_LEN, DeepseekV41Layer,
-    linear_forward_fast,
+    CompressorWeights, DSV41_DCP_CHUNK_ROWS, DSV41_RMS_EPS, DSV41_SLIDING_WINDOW,
+    DSV41_WIN_RING_LEN, DeepseekV41Layer, linear_forward_fast,
 };
 
 impl DeepseekV41Rank {
@@ -28,6 +29,7 @@ impl DeepseekV41Rank {
     fn run_mla_compressor(
         &self,
         sess: &Session,
+        comm: Option<&Comm>,
         layer: &DeepseekV41Layer,
         comp: &CompressorWeights,
         num_seqs: i32,
@@ -39,37 +41,61 @@ impl DeepseekV41Rank {
         let ws_bytes = self.d_workspace.len();
 
         if layer.ratio == 2 {
-            let wkv_desc = OnecatGemmFp16Desc {
-                a: self.d_block_in.as_ptr(),
-                b: comp.wkv_weight.as_ptr(),
-                bias: ptr::null(),
-                c: self.d_c2_kv_fp32.as_mut_ptr(),
-                m: num_tokens,
-                n: 512,
-                k: self.hidden_size,
-                alpha: 1.0,
-                beta: 0.0,
-                out_fp32: true,
-                accumulate_fp32: true,
-            };
-            ops_linear::gemm_fp16(sess, &wkv_desc, stream)?;
             let wgate_w = comp
                 .wgate_weight
                 .ok_or_else(|| anyhow::anyhow!("ratio-2 compressor requires wgate"))?;
-            let wgate_desc = OnecatGemmFp16Desc {
-                a: self.d_block_in.as_ptr(),
-                b: wgate_w.as_ptr(),
-                bias: ptr::null(),
-                c: self.d_c2_score_fp32.as_mut_ptr(),
-                m: num_tokens,
-                n: 512,
-                k: self.hidden_size,
-                alpha: 1.0,
-                beta: 0.0,
-                out_fp32: true,
-                accumulate_fp32: true,
-            };
-            ops_linear::gemm_fp16(sess, &wgate_desc, stream)?;
+            let fused_tp8 = (1..=8).contains(&num_tokens)
+                && self.hidden_size == 5120
+                && comm
+                    .filter(|c| c.world_size() == 8 && c.has_nvlink_p2p())
+                    .is_some_and(|c| {
+                        ops_linear::dense_fp16_compressor_tp8_m8(
+                            sess,
+                            c,
+                            &ops_linear::DenseFp16CompressorTp8Args {
+                                x_fp16: DevicePtr::from_buf(&self.d_block_in),
+                                wkv_fp16: comp.wkv_weight,
+                                wgate_fp16: wgate_w,
+                                out_kv_fp32: DeviceMutPtr::from_buf(&self.d_c2_kv_fp32),
+                                out_score_fp32: DeviceMutPtr::from_buf(&self.d_c2_score_fp32),
+                                ws_part_fp32: ws_ptr,
+                                ws_bytes,
+                                m: num_tokens,
+                            },
+                            stream,
+                        )
+                        .is_ok()
+                    });
+            if !fused_tp8 {
+                let wkv_desc = OnecatGemmFp16Desc {
+                    a: self.d_block_in.as_ptr(),
+                    b: comp.wkv_weight.as_ptr(),
+                    bias: ptr::null(),
+                    c: self.d_c2_kv_fp32.as_mut_ptr(),
+                    m: num_tokens,
+                    n: 512,
+                    k: self.hidden_size,
+                    alpha: 1.0,
+                    beta: 0.0,
+                    out_fp32: true,
+                    accumulate_fp32: true,
+                };
+                ops_linear::gemm_fp16(sess, &wkv_desc, stream)?;
+                let wgate_desc = OnecatGemmFp16Desc {
+                    a: self.d_block_in.as_ptr(),
+                    b: wgate_w.as_ptr(),
+                    bias: ptr::null(),
+                    c: self.d_c2_score_fp32.as_mut_ptr(),
+                    m: num_tokens,
+                    n: 512,
+                    k: self.hidden_size,
+                    alpha: 1.0,
+                    beta: 0.0,
+                    out_fp32: true,
+                    accumulate_fp32: true,
+                };
+                ops_linear::gemm_fp16(sess, &wgate_desc, stream)?;
+            }
             let c2_slot = comp
                 .c2_state_slot
                 .ok_or_else(|| anyhow::anyhow!("ratio-2 compressor requires C2 state"))?;
@@ -277,6 +303,7 @@ impl DeepseekV41Rank {
         softmax_scale: f32,
         hidden_elems: usize,
         skip_output_ar: bool,
+        precompact_valid_ratio: &mut i32,
         mode_a_compacted: &mut bool,
         stream: OnecatStream,
     ) -> Result<()> {
@@ -289,54 +316,78 @@ impl DeepseekV41Rank {
         };
         let direct_ring_write = max_q_len <= 16;
 
-        // ---- MLA Q & Window KV Projections (fused wq_a+wkv & wq_b+idx.wq_b on QPN8) ----
+        // ---- MLA Q & Window KV Projections (fused wq_a+wkv & fused q_norm+wq_b[+idx.wq_b]) ----
         let idx_q_precomputed = self.run_mla_qkv_proj(
             sess,
+            comm,
             &layer.wq_a,
             layer.q_norm,
             &layer.wq_b,
-            layer.indexer.as_ref().map(|idx| &idx.wq_b),
             &layer.wkv,
+            layer.indexer.as_ref().map(|i| &i.wq_b),
             num_tokens,
             stream,
         )?;
 
-        // Fused 1-launch Window Ring Prep: Q RoPE + KV RMSNorm(512) + KV RoPE +
-        // direct win_ring[slot, pos % 144] write on decode/verify (or in-place d_kv_latent on prefill).
-        ops_mla::attn_mla_ring_prep_fp16(
-            &OnecatMlaRingPrepDesc {
-                q_inout: self.d_q_full.as_mut_ptr(),
-                kv_raw_fp16: self.d_kv_latent.as_ptr(),
-                kv_norm_w_fp16: layer.kv_norm.as_ptr(),
-                kv_normed_out_fp16: if direct_ring_write {
-                    ptr::null_mut()
-                } else {
-                    self.d_kv_latent.as_mut_ptr()
-                },
-                win_ring_fp16: if direct_ring_write {
-                    self.win_ring_caches[layer.win_cache_slot].as_mut_ptr()
-                } else {
-                    ptr::null_mut()
-                },
-                cos_sin_cache: rope_cache_ptr.as_typed_ptr::<f32>(),
-                token_to_seq: DevicePtr::from_buf(&self.step_io.d_token_to_seq)
-                    .as_typed_ptr::<i32>(),
-                state_slots: DevicePtr::from_buf(&self.step_io.d_state_slots).as_typed_ptr::<i32>(),
-                positions: DevicePtr::from_buf(&self.step_io.d_positions).as_typed_ptr::<i32>(),
-                num_tokens,
-                num_q_heads: self.local_q_heads,
-                head_dim: self.head_dim,
-                win_ring_len: DSV41_WIN_RING_LEN,
-                max_position: self.max_rope_pos,
-                norm_eps: DSV41_RMS_EPS,
-                direct_ring_write: i32::from(direct_ring_write),
+        let dcp_comm = self.dcp_comm.as_ref().or(comm);
+        let comp_slot = if layer.ratio > 0 {
+            layer.comp_cache_slot
+        } else {
+            None
+        };
+        let use_ll_fused_dcp = comp_slot.is_some()
+            && direct_ring_write
+            && self.dcp_size == 4
+            && self.local_q_heads == 8
+            && self.head_dim == 512
+            && (1..=64).contains(&num_tokens)
+            && (num_tokens as usize) <= DSV41_DCP_CHUNK_ROWS
+            && self.d_dcp_q_ag.len() >= 4 * (num_tokens as usize) * 8 * 512 * 2
+            && self.d_dcp_o_lse_send.len() >= (num_tokens as usize) * 2080
+            && dcp_comm.is_some_and(|c| c.has_nvlink_p2p() && c.world_size() == 4);
+
+        let ring_prep_desc = OnecatMlaRingPrepDesc {
+            q_inout: self.d_q_full.as_mut_ptr(),
+            kv_raw_fp16: self.d_kv_latent.as_ptr(),
+            kv_norm_w_fp16: layer.kv_norm.as_ptr(),
+            kv_normed_out_fp16: if direct_ring_write {
+                ptr::null_mut()
+            } else {
+                self.d_kv_latent.as_mut_ptr()
             },
-            stream,
-        )?;
+            win_ring_fp16: if direct_ring_write {
+                self.win_ring_caches[layer.win_cache_slot].as_mut_ptr()
+            } else {
+                ptr::null_mut()
+            },
+            cos_sin_cache: rope_cache_ptr.as_typed_ptr::<f32>(),
+            token_to_seq: DevicePtr::from_buf(&self.step_io.d_token_to_seq).as_typed_ptr::<i32>(),
+            state_slots: DevicePtr::from_buf(&self.step_io.d_state_slots).as_typed_ptr::<i32>(),
+            positions: DevicePtr::from_buf(&self.step_io.d_positions).as_typed_ptr::<i32>(),
+            num_tokens,
+            num_q_heads: self.local_q_heads,
+            head_dim: self.head_dim,
+            win_ring_len: DSV41_WIN_RING_LEN,
+            max_position: self.max_rope_pos,
+            norm_eps: DSV41_RMS_EPS,
+            direct_ring_write: i32::from(direct_ring_write),
+        };
+        if use_ll_fused_dcp {
+            let dcp_c = require_comm(dcp_comm, "DCP LL fused ring_prep+Q AG")?;
+            ops_mla::attn_mla_ring_prep_dcp_ag_fp16(
+                dcp_c,
+                &ring_prep_desc,
+                DeviceMutPtr::from_buf(&self.d_dcp_q_ag),
+                stream,
+            )?;
+        } else {
+            ops_mla::attn_mla_ring_prep_fp16(&ring_prep_desc, stream)?;
+        }
 
         if let Some(comp) = &layer.compressor {
             self.run_mla_compressor(
                 sess,
+                comm,
                 layer,
                 comp,
                 num_seqs,
@@ -346,33 +397,105 @@ impl DeepseekV41Rank {
             )?;
         }
         if let Some(idx) = &layer.indexer {
+            *precompact_valid_ratio = 0;
             self.run_mla_indexer_dcp(
                 sess,
                 comm,
                 layer,
                 idx,
+                idx_q_precomputed,
                 num_seqs,
                 num_tokens,
                 max_kv_len,
                 max_blocks_per_seq,
-                idx_q_precomputed,
                 mode_a_compacted,
                 stream,
             )?;
         }
 
         // ---- DCP-Sharded FP16 Window Ring + INT8 Group-64 Compressed Top-512 Attention ----
-        self.run_mla_dcp_attention(
-            sess,
-            comm,
-            layer,
-            num_tokens,
-            max_blocks_per_seq,
-            direct_ring_write,
-            rope_cache_ptr,
-            softmax_scale,
-            stream,
-        )?;
+        if let Some(cslot) = comp_slot
+            && use_ll_fused_dcp
+        {
+            let dcp_c = require_comm(dcp_comm, "DCP LL fused attention")?;
+            let reuse_pre = *precompact_valid_ratio == layer.ratio;
+            let attn_desc = OnecatMlaDcpInt8AttnDesc {
+                q_fp16: self.d_dcp_q_ag.as_ptr(),
+                win_ring_fp16: self.win_ring_caches[layer.win_cache_slot].as_ptr(),
+                kv_normed_fp16: ptr::null(),
+                comp_cache_i8: self.comp_kv_i8[cslot].as_ptr(),
+                comp_scales_fp32: DevicePtr::from_buf(&self.comp_kv_scales[cslot])
+                    .as_typed_ptr::<f32>(),
+                block_table: DevicePtr::from_buf(&self.step_io.d_block_table).as_typed_ptr::<i32>(),
+                token_to_seq: DevicePtr::from_buf(&self.step_io.d_token_to_seq)
+                    .as_typed_ptr::<i32>(),
+                query_start_loc: DevicePtr::from_buf(&self.step_io.d_query_start_loc)
+                    .as_typed_ptr::<i32>(),
+                state_slots: DevicePtr::from_buf(&self.step_io.d_state_slots).as_typed_ptr::<i32>(),
+                positions: DevicePtr::from_buf(&self.step_io.d_positions).as_typed_ptr::<i32>(),
+                topk_indices: DevicePtr::from_buf(&self.d_idx_topk).as_typed_ptr::<i32>(),
+                out_local_fp16: ptr::null_mut(),
+                lse_local_fp32: ptr::null_mut(),
+                workspace: ws_ptr.as_mut_ptr(),
+                workspace_bytes: ws_bytes,
+                peer_stride_bytes: 0,
+                num_tokens,
+                token_offset: 0,
+                local_q_heads: self.local_q_heads,
+                head_dim: self.head_dim,
+                max_blocks_per_seq,
+                block_size: self.block_size,
+                ratio: layer.ratio,
+                window_size: DSV41_SLIDING_WINDOW,
+                win_ring_len: DSV41_WIN_RING_LEN,
+                topk: self.idx_topk,
+                dcp_size: 4,
+                dcp_rank: self.dcp_rank as i32,
+                virtual_dummy_block: self.dummy_kv_block,
+                phys_dummy_block: self.phys_dummy_kv_block,
+                softmax_scale,
+            };
+            let combine_desc = OnecatMlaDcpCombineDesc {
+                out_partials_fp16: ptr::null(),
+                lse_partials_fp32: ptr::null(),
+                attn_sink_fp32: layer.attn_sink.as_typed_ptr::<f32>(),
+                cos_sin_cache: rope_cache_ptr.as_typed_ptr::<f32>(),
+                positions: DevicePtr::from_buf(&self.step_io.d_positions).as_typed_ptr::<i32>(),
+                out_fp16: self.d_attn_out.as_mut_ptr(),
+                peer_stride_bytes: 0,
+                num_tokens,
+                num_q_heads: self.local_q_heads,
+                head_dim: self.head_dim,
+                num_shards: 4,
+                max_position: self.max_rope_pos,
+                group2_layout: 0,
+                out_group_stride_tokens: num_tokens,
+                out_token_offset: 0,
+            };
+            ops_mla::attn_mla_dcp_int8_ll_fused(
+                sess,
+                dcp_c,
+                &attn_desc,
+                &combine_desc,
+                DeviceMutPtr::from_buf(&self.d_dcp_o_lse_send),
+                reuse_pre,
+                stream,
+            )?;
+            *precompact_valid_ratio = layer.ratio;
+        } else {
+            *precompact_valid_ratio = 0;
+            self.run_mla_dcp_attention(
+                sess,
+                comm,
+                layer,
+                num_tokens,
+                max_blocks_per_seq,
+                direct_ring_write,
+                rope_cache_ptr,
+                softmax_scale,
+                stream,
+            )?;
+        }
 
         // Commit last min(q_len, 128) prefill tokens into the 144-entry FP16 Window Ring.
         if !direct_ring_write {
@@ -393,18 +516,20 @@ impl DeepseekV41Rank {
             )?;
         }
 
-        // Grouped low-rank output projection: wo_a -> wo_b + TP4 FP16 AllReduce.
-        self.run_grouped_wo_a(sess, &layer.wo_a, num_tokens, stream)?;
-        linear_forward_fast(
-            &layer.wo_b,
-            sess,
-            DevicePtr::from_buf(&self.d_o_mid),
-            DeviceMutPtr::from_buf(&self.d_block_out_fp16),
-            num_tokens,
-            ws_ptr,
-            ws_bytes,
-            stream,
-        )?;
+        // Grouped low-rank output projection: fused `wo_a -> wo_b` (M<=8 TP8) or 2-step + TP AR.
+        if !self.try_run_fused_wo_ab(sess, &layer.wo_a, &layer.wo_b, num_tokens, stream)? {
+            self.run_grouped_wo_a(sess, &layer.wo_a, num_tokens, stream)?;
+            linear_forward_fast(
+                &layer.wo_b,
+                sess,
+                DevicePtr::from_buf(&self.d_o_mid),
+                DeviceMutPtr::from_buf(&self.d_block_out_fp16),
+                num_tokens,
+                ws_ptr,
+                ws_bytes,
+                stream,
+            )?;
+        }
         if self.tp_size > 1 && !skip_output_ar {
             ops_comm::all_reduce(
                 require_comm(comm, "MLA output all_reduce")?,

@@ -1009,6 +1009,8 @@ __global__ __launch_bounds__(256, 4) void mla_index_topk_merge_kernel(
 
 }  // namespace
 
+#include "mla_indexer_topk_pruned.cuh"
+
 extern "C" {
 
 OnecatStatus onecat_attn_mla_index_topk_local(
@@ -1075,6 +1077,48 @@ OnecatStatus onecat_attn_mla_index_topk_local(
   else launch_tk(mla_index_topk_local_prefill_kernel, 256u);
   return onecat::detail::check_cuda(cudaGetLastError(),
                                     "onecat_attn_mla_index_topk_local");
+}
+
+OnecatStatus onecat_attn_mla_index_topk_local_pruned(
+    const OnecatMlaTopkLocalDesc* desc, const void* blk_max_fp16,
+    int32_t blk_max_stride, OnecatStream stream) {
+  if (desc == nullptr) {
+    onecat::detail::set_last_error(
+        "onecat_attn_mla_index_topk_local_pruned: null desc");
+    return ONECAT_ERR_INVALID_ARG;
+  }
+  if (desc->num_rows <= 0 || desc->topk <= 0) return ONECAT_OK;
+  if (desc->num_rows > 80 || desc->score_stride <= 40960 ||
+      blk_max_fp16 == nullptr || blk_max_stride <= 0 ||
+      blk_max_stride > 65536 || desc->cand_blocks != nullptr ||
+      desc->elem_group_size != 1 || desc->topk > 512) {
+    return onecat_attn_mla_index_topk_local(desc, stream);
+  }
+  if (!desc->scores_fp16 || !desc->token_to_seq || !desc->positions ||
+      (!desc->out_topk_i32 && !desc->out_pairs_u64) ||
+      (desc->ratio != 1 && desc->ratio != 2) || !desc->owned_lb ||
+      !desc->owned_counts || desc->max_owned_blocks <= 0 ||
+      desc->page_size_comp <= 0) {
+    onecat::detail::set_last_error(
+        "onecat_attn_mla_index_topk_local_pruned: invalid args");
+    return ONECAT_ERR_INVALID_ARG;
+  }
+  onecat::detail::ScopedDevice dev_guard(
+      onecat::detail::unwrap_stream_device(stream));
+  if (dev_guard.err != cudaSuccess) {
+    return onecat::detail::check_cuda(
+        dev_guard.err, "onecat_attn_mla_index_topk_local_pruned");
+  }
+  cudaStream_t cu_stream = onecat::detail::unwrap_stream(stream);
+  mla_index_topk_local_pruned_kernel<<<static_cast<unsigned int>(desc->num_rows),
+                                       512u, 0, cu_stream>>>(
+      static_cast<const __half*>(desc->scores_fp16),
+      static_cast<const __half*>(blk_max_fp16), desc->token_to_seq,
+      desc->positions, desc->owned_lb, desc->owned_counts, desc->out_topk_i32,
+      desc->out_pairs_u64, desc->score_stride, blk_max_stride,
+      desc->max_owned_blocks, desc->page_size_comp, desc->ratio, desc->topk);
+  return onecat::detail::check_cuda(
+      cudaGetLastError(), "onecat_attn_mla_index_topk_local_pruned");
 }
 
 OnecatStatus onecat_attn_mla_index_topk_merge(

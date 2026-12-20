@@ -1140,6 +1140,11 @@ OnecatStatus p2p_all_reduce(OnecatComm comm, const void* send_buf,
 
   auto& g = *comm->p2p_group;
   if (!g.has_device_comm()) {
+    if (g.dual_island_p2p) {
+      OnecatStatus bst =
+          p2p_bridge8_all_reduce(comm, send_buf, recv_buf, count, dtype, stream);
+      if (bst != ONECAT_ERR_UNSUPPORTED) return bst;
+    }
     return p2p_all_reduce_non_p2p_fallback(comm, send_buf, recv_buf, count,
                                            dtype, stream);
   }
@@ -1317,6 +1322,11 @@ OnecatStatus p2p_all_gather(OnecatComm comm, const void* send_buf,
                                slice_bytes, self);
     ONECAT_CUDA_CHECK(cudaGetLastError());
     return ONECAT_OK;
+  }
+  if (!g.has_device_comm() && g.dual_island_p2p) {
+    OnecatStatus bst =
+        p2p_bridge8_all_gather(comm, send_buf, recv_buf, slice_bytes, stream);
+    if (bst != ONECAT_ERR_UNSUPPORTED) return bst;
   }
   const int ev_slot = static_cast<int>(g.gather_barrier.arrive_and_wait(W) & 1u);
   g.gather_send_ptrs[self] = send_buf;

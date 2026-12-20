@@ -494,6 +494,26 @@ pub fn prefetch_t0(slice: &[u8], offset: usize) {
     onecat_sys::os::prefetch_read_t0(slice, offset);
 }
 
+/// Sets the calling thread's NUMA allocation policy to `MPOL_INTERLEAVE` across all online nodes.
+#[inline]
+pub fn set_thread_numa_interleave() -> bool {
+    onecat_sys::os::set_thread_numa_interleave()
+}
+
+/// Restores the calling thread's NUMA allocation policy to `MPOL_DEFAULT`.
+#[inline]
+pub fn reset_thread_numa_policy() {
+    onecat_sys::os::reset_thread_numa_policy();
+}
+
+pub use onecat_sys::os::CpuDmaLatencyGuard;
+
+/// Best-effort Linux `SO_BUSY_POLL` hint (microseconds) on a TCP socket.
+#[inline]
+pub fn set_tcp_busy_poll(stream: &std::net::TcpStream, usecs: i32) -> bool {
+    onecat_sys::os::set_tcp_busy_poll(stream, usecs)
+}
+
 /// Fast 8x-unrolled byte-to-u16 LUT decode (`dst[i] = lut[src[i]]`) with zero bounds checks in the hot loop.
 #[inline(always)]
 pub fn decode_fp8_row_lut(src: &[u8], dst: &mut [u16], lut: &[u16; 256]) {

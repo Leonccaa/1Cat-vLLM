@@ -742,8 +742,9 @@ template <int WORLD_SIZE, bool HOST_MAPPED = false>
 __global__ __launch_bounds__(512, 1) void p2p_top1x_argmax_kernel(
     const P2PDevTable* __restrict__ tbl, const uint2* __restrict__ local_packed,
     int32_t* __restrict__ out_ids, int32_t num_rows, int self) {
-  static_assert(WORLD_SIZE == 2 || WORLD_SIZE == 4);
-  constexpr int kHops = (WORLD_SIZE == 4) ? 2 : 1;
+  static_assert(WORLD_SIZE == 2 || WORLD_SIZE == 4 || WORLD_SIZE == 8);
+  constexpr int kHops = (WORLD_SIZE == 8) ? 3 : ((WORLD_SIZE == 4) ? 2 : 1);
+  constexpr uint32_t kHopStride = (WORLD_SIZE == 8) ? 3u : 2u;
   const int row = static_cast<int>(threadIdx.x);
   // Skip tag == 0u on 32-bit wrap-around (0u is initial zeroed buffer state);
   // advance to 2u so double-buffer parity (tag & 1u) strictly alternates from
@@ -764,7 +765,7 @@ __global__ __launch_bounds__(512, 1) void p2p_top1x_argmax_kernel(
 #pragma unroll
   for (int hop = 0; hop < kHops; ++hop) {
     const int partner = self ^ (1 << hop);
-    const int slot = static_cast<int>(par * 2u + static_cast<uint32_t>(hop)) *
+    const int slot = static_cast<int>(par * kHopStride + static_cast<uint32_t>(hop)) *
                          kTop1xMaxRows +
                      row;
     if (row < num_rows) {
@@ -869,6 +870,8 @@ void preload_comm_direct_push_module(int world_size) {
     (void)cudaFuncGetAttributes(&attr, p2p_allreduce_push_moe_route_sum_rms_norm_fp16_kernel<4>);
     (void)cudaFuncGetAttributes(&attr, p2p_top1x_argmax_kernel<4, false>);
     (void)cudaFuncGetAttributes(&attr, p2p_top1x_argmax_kernel<4, true>);
+  } else if (world_size == 8) {
+    (void)cudaFuncGetAttributes(&attr, p2p_top1x_argmax_kernel<8, false>);
   }
 }
 
@@ -1317,12 +1320,15 @@ OnecatStatus onecat_comm_top1x_argmax(OnecatComm comm, const void* local_packed,
     return ONECAT_OK;
   }
   if (comm->backend != onecat::comm::CommBackend::LOCAL_P2P ||
-      !comm->p2p_group || !comm->p2p_group->has_device_comm()) {
+      !comm->p2p_group ||
+      (!comm->p2p_group->has_device_comm() && !comm->p2p_group->dual_island_p2p)) {
     return ONECAT_ERR_UNSUPPORTED;
   }
   auto& g = *comm->p2p_group;
   const int W = g.world_size;
-  if ((W != 2 && W != 4) || num_rows > onecat::comm::kTop1xMaxRows) {
+  if ((W != 2 && W != 4 && W != 8) ||
+      (W == 8 && !g.all_p2p && !g.dual_island_p2p) ||
+      num_rows > onecat::comm::kTop1xMaxRows) {
     return ONECAT_ERR_UNSUPPORTED;
   }
 
@@ -1335,7 +1341,10 @@ OnecatStatus onecat_comm_top1x_argmax(OnecatComm comm, const void* local_packed,
   const int threads =
       (num_rows <= 64) ? 64 : ((num_rows <= 256) ? 256 : 512);
   const auto* lp = static_cast<const uint2*>(local_packed);
-  if (W == 4) {
+  if (W == 8) {
+    onecat::comm::p2p_top1x_argmax_kernel<8, false>
+        <<<1, threads, 0, cu_stream>>>(tbl, lp, out_ids, num_rows, self);
+  } else if (W == 4) {
     if (g.host_mapped) {
       onecat::comm::p2p_top1x_argmax_kernel<4, true>
           <<<1, threads, 0, cu_stream>>>(tbl, lp, out_ids, num_rows, self);

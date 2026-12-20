@@ -35,6 +35,10 @@ typedef struct OnecatMlaRingPrepDesc {
 OnecatStatus onecat_attn_mla_ring_prep_fp16(const OnecatMlaRingPrepDesc* desc,
                                             OnecatStream stream);
 
+OnecatStatus onecat_attn_mla_ring_prep_dcp_ag_fp16(
+    OnecatComm comm, const OnecatMlaRingPrepDesc* desc, void* q_ag_out_fp16,
+    OnecatStream stream);
+
 typedef struct OnecatMlaRingCommitDesc {
   const void* kv_normed_fp16;      // [num_tokens, 512] FP16
   void* win_ring_fp16;             // [total_slots, win_ring_len, 512] FP16
@@ -154,6 +158,10 @@ typedef struct OnecatMlaTopkLocalDesc {
 OnecatStatus onecat_attn_mla_index_topk_local(
     const OnecatMlaTopkLocalDesc* desc, OnecatStream stream);
 
+OnecatStatus onecat_attn_mla_index_topk_local_pruned(
+    const OnecatMlaTopkLocalDesc* desc, const void* blk_max_fp16,
+    int32_t blk_max_stride, OnecatStream stream);
+
 typedef struct OnecatMlaTopkMergeDesc {
   const uint64_t* gathered_pairs_u64;  // [dcp_size, num_rows, topk]
   int32_t* out_topk_i32;               // [num_rows, topk] global IDs (-1 padded)
@@ -234,6 +242,23 @@ typedef struct OnecatMlaDcpCombineDesc {
 
 OnecatStatus onecat_attn_mla_dcp_combine_invrope(
     const OnecatMlaDcpCombineDesc* desc, OnecatStream stream);
+
+OnecatStatus onecat_attn_mla_dcp_int8_ll_fused(
+    OnecatSession sess, OnecatComm comm,
+    const OnecatMlaDcpInt8AttnDesc* attn_desc,
+    const OnecatMlaDcpCombineDesc* combine_desc, void* precompact_cache_buf,
+    int32_t reuse_precompact, OnecatStream stream);
+
+OnecatStatus onecat_attn_mla_idx_rope_qw_dcp_ag(
+    OnecatComm comm, const void* q_in_fp16, const void* x_hidden_fp16,
+    const void* weights_proj_fp16, const float* cos_sin_cache,
+    const int32_t* positions, void* q_ag_out_fp16, float* w_ag_out_fp32,
+    int32_t num_tokens, int32_t max_position, float weight_scale,
+    OnecatStream stream);
+
+OnecatStatus onecat_attn_mla_dcp_ll_all_gather_u64(
+    OnecatComm comm, const uint64_t* src_u64, uint64_t* dst_u64,
+    int32_t count_u64, OnecatStream stream);
 
 // ---- DCP-Sharded Token-Sparse MQA/GQA Paged Attention + Exact FP32 LSE ----
 

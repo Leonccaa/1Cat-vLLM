@@ -82,6 +82,26 @@ pub fn comm_ll_ar_mhc_transition_fp32(
 }
 
 #[inline]
+pub fn comm_ll_ar_mhc_w2_sg4_transition_fp32(
+    comm: &Comm,
+    desc: &OnecatHcTransitionDesc,
+    prev_w2_sg4_fp32: DevicePtr,
+    prev_shared_fp16: DevicePtr,
+    stream: OnecatStream,
+) -> Result<()> {
+    check(unsafe {
+        ffi::onecat_comm_ll_ar_mhc_w2_sg4_transition_fp32(
+            comm.raw(),
+            desc,
+            prev_w2_sg4_fp32.as_typed_ptr::<f32>(),
+            prev_shared_fp16.as_ptr(),
+            stream,
+        )
+    })?;
+    Ok(())
+}
+
+#[inline]
 pub fn ngram_embed_decode_rows_fp16(
     raw_rows: DevicePtr,
     out_fp16: DeviceMutPtr,

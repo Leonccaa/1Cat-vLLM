@@ -119,12 +119,14 @@ impl ChunkedRowSlab {
             .with_context(|| format!("failed to open Engram slab file {}", path.display()))?;
         let total_chunks = self.chunks.len();
         let total_gb = (self.num_rows as f64 * DSV41_ENGRAM_ROW_BYTES as f64) / 1_073_741_824.0;
+        let numa_interleaved = onecat_ops::host::set_thread_numa_interleave();
         let t0 = Instant::now();
         info!(
             label,
             start_row = self.start_row,
             num_rows = self.num_rows,
             total_gb = format_args!("{total_gb:.2}"),
+            numa_interleaved,
             path = %path.display(),
             "starting background Engram RAM slab load"
         );
@@ -161,6 +163,9 @@ impl ChunkedRowSlab {
         }
         // Flush any trailing OS/NFS readahead pages once the full RAM slab is loaded.
         onecat_ops::host::fadvise_dontneed(&file, 0, 0);
+        if numa_interleaved {
+            onecat_ops::host::reset_thread_numa_policy();
+        }
         Ok(())
     }
 }
@@ -185,6 +190,7 @@ impl EngramPeerClient {
         let conn = TcpStream::connect(&self.addr)
             .with_context(|| format!("connect Engram peer {}", self.addr))?;
         let _ = conn.set_nodelay(true);
+        let _ = onecat_ops::host::set_tcp_busy_poll(&conn, 500);
         let _ = conn.set_read_timeout(Some(ENGRAM_PEER_IO_TIMEOUT));
         let _ = conn.set_write_timeout(Some(ENGRAM_PEER_IO_TIMEOUT));
         Ok(conn)
@@ -336,16 +342,29 @@ impl EngramPeerClient {
 pub(super) struct EngramRamPool {
     pub(super) local_slab: Option<Arc<ChunkedRowSlab>>,
     pub(super) peer: Option<Arc<EngramPeerClient>>,
+    pub(super) total_rows: u64,
+}
+
+/// Returns `true` when `ONECAT_ENGRAM_PEER_{layer:02}` is configured with `split_row == 0`
+/// (100% of rows served over IB from the remote peer, requiring no local `.rows` file).
+pub(super) fn has_full_peer_for_layer(layer: usize) -> bool {
+    let peer_key = format!("ONECAT_ENGRAM_PEER_{layer:02}");
+    std::env::var(&peer_key)
+        .ok()
+        .and_then(|spec| parse_peer_client_spec(&spec))
+        .is_some_and(|(_, split_row)| split_row == 0)
 }
 
 impl EngramRamPool {
     pub(super) fn from_env(layer: usize, row_path: &Path, total_rows: u64) -> Self {
-        let local_rows = std::env::var("ONECAT_ENGRAM_LOCAL_ROWS")
+        let layer_key = format!("ONECAT_ENGRAM_LOCAL_ROWS_{layer:02}");
+        let local_rows = std::env::var(&layer_key)
             .ok()
+            .or_else(|| std::env::var("ONECAT_ENGRAM_LOCAL_ROWS").ok())
             .and_then(|v| v.trim().parse::<u64>().ok())
             .unwrap_or(0)
             .min(total_rows);
-        let local_slab = if local_rows > 0 {
+        let local_slab = if local_rows > 0 && row_path.is_file() {
             let slab = Arc::new(ChunkedRowSlab::new(
                 0,
                 local_rows,
@@ -366,7 +385,20 @@ impl EngramRamPool {
                 Arc::new(EngramPeerClient::new(addr, split_row))
             });
 
-        Self { local_slab, peer }
+        Self {
+            local_slab,
+            peer,
+            total_rows,
+        }
+    }
+
+    #[inline]
+    pub(super) fn is_100pct_local(&self) -> bool {
+        self.peer.is_none()
+            && self
+                .local_slab
+                .as_deref()
+                .is_some_and(|s| s.is_fully_loaded() && s.covers_range(0, self.total_rows))
     }
 }
 
@@ -437,6 +469,10 @@ fn start_peer_server_on(
         .with_context(|| format!("bind Engram peer listener on {bind_addr}"))?;
     let local_addr = listener.local_addr()?;
 
+    let backing_file = Arc::new(
+        File::open(&rows_path)
+            .with_context(|| format!("open Engram serve backing file {}", rows_path.display()))?,
+    );
     let slab = Arc::new(ChunkedRowSlab::new(start_row, num_rows, rows_per_chunk));
     slab.spawn_background_loader(rows_path, format!("peer-{}", local_addr.port()));
 
@@ -463,14 +499,16 @@ fn start_peer_server_on(
                     continue;
                 };
                 let _ = stream.set_nodelay(true);
+                let _ = onecat_ops::host::set_tcp_busy_poll(&stream, 500);
                 let _ = stream.set_read_timeout(None);
                 let _ = stream.set_write_timeout(Some(ENGRAM_PEER_IO_TIMEOUT));
                 let slab_c = Arc::clone(&slab);
+                let file_c = Arc::clone(&backing_file);
                 let pool_c = Arc::clone(&gather_pool);
                 let _ = thread::Builder::new()
                     .name("engram-peer-conn".to_string())
                     .spawn(move || {
-                        let _ = handle_peer_connection(stream, &slab_c, &pool_c);
+                        let _ = handle_peer_connection(stream, &slab_c, &file_c, &pool_c);
                     });
             }
         })?;
@@ -481,6 +519,7 @@ fn start_peer_server_on(
 fn handle_peer_connection(
     mut stream: TcpStream,
     slab: &ChunkedRowSlab,
+    backing_file: &File,
     gather_pool: &rayon::ThreadPool,
 ) -> Result<()> {
     let mut hdr = [0u8; 8];
@@ -499,7 +538,9 @@ fn handle_peer_connection(
         }
         id_bytes.resize(count * 8, 0);
         if count > 0 {
+            let _ = stream.set_read_timeout(Some(ENGRAM_PEER_IO_TIMEOUT));
             stream.read_exact(&mut id_bytes)?;
+            let _ = stream.set_read_timeout(None);
         }
         ids.clear();
         ids.reserve(count);
@@ -507,34 +548,34 @@ fn handle_peer_connection(
             ids.push(u64::from_le_bytes(chunk));
         }
 
-        let all_hit = if slab.is_fully_loaded() {
-            ids.iter().all(|&rid| slab.contains(rid))
-        } else {
-            ids.iter().all(|&rid| slab.get_row(rid).is_some())
-        };
-        if all_hit {
+        // Serve 100% of rows in [start_row..end_row): RAM slab first, falling back to
+        // local backing_file pread while the background RAM slab is still streaming in.
+        let all_in_range = ids.iter().all(|&rid| slab.contains(rid));
+        if all_in_range {
             let payload_bytes = count * DSV41_ENGRAM_ROW_BYTES;
             out_buf.resize(12 + payload_bytes, 0);
             out_buf[0..4].copy_from_slice(&ENGRAM_PEER_MAGIC.to_le_bytes());
             out_buf[4..8].copy_from_slice(&(count as u32).to_le_bytes());
             out_buf[8..12].copy_from_slice(&ENGRAM_RESP_ALL_HIT.to_le_bytes());
             let body = &mut out_buf[12..];
+            let fill_one = |(dst, &rid): (&mut [u8], &u64)| -> std::io::Result<()> {
+                if let Some(src) = slab.get_row(rid) {
+                    dst.copy_from_slice(src);
+                    Ok(())
+                } else {
+                    backing_file.read_exact_at(dst, rid * (DSV41_ENGRAM_ROW_BYTES as u64))
+                }
+            };
             if count >= 512 {
                 gather_pool.install(|| {
                     body.par_chunks_mut(DSV41_ENGRAM_ROW_BYTES)
                         .zip(ids.par_iter())
-                        .for_each(|(dst, &rid)| {
-                            if let Some(src) = slab.get_row(rid) {
-                                dst.copy_from_slice(src);
-                            }
-                        });
-                });
+                        .try_for_each(fill_one)
+                })?;
             } else {
-                for (dst, &rid) in body.chunks_mut(DSV41_ENGRAM_ROW_BYTES).zip(&ids) {
-                    if let Some(src) = slab.get_row(rid) {
-                        dst.copy_from_slice(src);
-                    }
-                }
+                body.chunks_mut(DSV41_ENGRAM_ROW_BYTES)
+                    .zip(&ids)
+                    .try_for_each(fill_one)?;
             }
             stream.write_all(&out_buf)?;
         } else {

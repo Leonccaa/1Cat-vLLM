@@ -558,6 +558,13 @@ typedef struct OnecatSpecDraftPrepDesc {
 OnecatStatus onecat_spec_ctx_prep_ring_fp16(const OnecatSpecDraftPrepDesc* desc,
                                             OnecatStream stream);
 
+OnecatStatus onecat_spec_ctx_prep_ring_multi_fp16(
+    const void* const* kv_raw_ptrs, const void* const* kv_norm_w_ptrs,
+    void* const* ring_ptrs, const float* cos_sin_cache,
+    const int32_t* state_slots, const int32_t* positions, int32_t count,
+    int32_t ring_len, int32_t max_position, float norm_eps,
+    OnecatStream stream);
+
 OnecatStatus onecat_spec_draft_prep_fp16(const OnecatSpecDraftPrepDesc* desc,
                                          OnecatStream stream);
 

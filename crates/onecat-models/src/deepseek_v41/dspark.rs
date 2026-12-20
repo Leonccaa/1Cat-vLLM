@@ -8,142 +8,26 @@ use anyhow::{Result, bail};
 use onecat_ops::comm as ops_comm;
 use onecat_ops::mem as ops_mem;
 use onecat_ops::mhc as ops_mhc;
-use onecat_ops::norm_hc as ops_norm;
 use onecat_ops::spec as ops_spec;
 use onecat_ops::tensor as ops_tensor;
 use onecat_ops::{
     Comm, DeviceBuffer, DeviceMutPtr, DevicePtr, Event, OnecatDtype, OnecatHcCollapseExpandDesc,
-    OnecatRmsNormDesc, OnecatSpecDraftAttnDesc, OnecatSpecDraftPrepDesc, OnecatSpecMarkovDesc,
-    OnecatStream, P2pLlHandle, Session,
+    OnecatSpecDraftAttnDesc, OnecatSpecDraftPrepDesc, OnecatSpecMarkovDesc, OnecatStream,
+    P2pLlHandle, Session,
 };
 
 use crate::blocks::require_comm;
 
 use super::DeepseekV41Rank;
+use super::dspark_ctx::{dspark_greedy_tail_graph_key, dspark_trimmed_graph_key};
 use super::types::{
-    DSPARK_AUX_MAX_TOKS, DSPARK_BLOCK_SIZE, DSPARK_MAX_DRAFT_BATCH, DSPARK_META_OFF_ANCHORS,
+    DSPARK_BLOCK_SIZE, DSPARK_MAX_DRAFT_BATCH, DSPARK_META_OFF_ANCHORS,
     DSPARK_META_OFF_MARKOV_PREV, DSPARK_META_OFF_POSITIONS, DSPARK_META_OFF_SLOTS,
     DSPARK_META_OFF_TOKENS, DSPARK_NOISE_TOKEN_ID, DSPARK_NUM_EXPERTS, DSPARK_RING_LEN,
     DSPARK_TOP_K, DSPARK_VERIFY_K, DSV41_RMS_EPS, DsparkDraftTicket, linear_forward_fast,
 };
 
-pub(super) const fn dspark_trimmed_graph_key(batch_size: usize, draft_steps: usize) -> usize {
-    1024 + draft_steps * 64 + batch_size
-}
-
 impl DeepseekV41Rank {
-    pub(super) fn run_dspark_ctx_commit_raw(
-        &self,
-        sess: &Session,
-        count: i32,
-        stream: OnecatStream,
-    ) -> Result<()> {
-        let Some(dspark) = &self.dspark else {
-            return Ok(());
-        };
-        let ws_ptr = DeviceMutPtr::from_buf(&self.d_workspace);
-        let ws_bytes = self.d_workspace.len();
-
-        linear_forward_fast(
-            &dspark.main_proj,
-            sess,
-            DevicePtr::from_buf(&dspark.d_aux_cat),
-            DeviceMutPtr::from_buf(&self.d_block_in),
-            count,
-            ws_ptr,
-            ws_bytes,
-            stream,
-        )?;
-        ops_norm::rms_norm_fp16(
-            &OnecatRmsNormDesc {
-                input: self.d_block_in.as_ptr(),
-                weight: dspark.main_norm.as_ptr(),
-                output: self.d_block_in.as_mut_ptr(),
-                num_tokens: count,
-                hidden_size: self.hidden_size,
-                eps: DSV41_RMS_EPS,
-                gemma_style: false,
-                ..Default::default()
-            },
-            stream,
-        )?;
-        let rope_ptr = DevicePtr::from_buf(&self.window_rope_cache);
-        for (li, layer) in dspark.layers.iter().enumerate() {
-            linear_forward_fast(
-                &layer.wkv,
-                sess,
-                DevicePtr::from_buf(&self.d_block_in),
-                DeviceMutPtr::from_buf(&self.d_kv_latent),
-                count,
-                ws_ptr,
-                ws_bytes,
-                stream,
-            )?;
-            ops_spec::spec_ctx_prep_ring_fp16(
-                &OnecatSpecDraftPrepDesc {
-                    kv_raw_fp16: self.d_kv_latent.as_ptr(),
-                    kv_norm_w_fp16: layer.kv_norm.as_ptr(),
-                    out_kv_fp16: dspark.ctx_rings[li].as_mut_ptr(),
-                    cos_sin_cache: rope_ptr.as_typed_ptr::<f32>(),
-                    state_slots: DevicePtr::from_buf(&dspark.d_ctx_slots).as_typed_ptr::<i32>(),
-                    positions: DevicePtr::from_buf(&dspark.d_ctx_positions).as_typed_ptr::<i32>(),
-                    count,
-                    head_dim: self.head_dim,
-                    ring_len: DSPARK_RING_LEN,
-                    max_position: self.max_rope_pos,
-                    norm_eps: DSV41_RMS_EPS,
-                    ..Default::default()
-                },
-                stream,
-            )?;
-        }
-        Ok(())
-    }
-
-    /// Projects captured `[count, 3 * 5120]` target aux features through `main_proj` -> `main_norm`
-    /// -> 3x `(wkv -> kv_norm -> window_rope -> FP8 QDQ -> ctx_ring[slot, pos % 256])`.
-    /// Entries with `state_slots[i] < 0` are cleanly skipped on GPU!
-    pub fn dspark_commit_context_kv(
-        &mut self,
-        sess: &Session,
-        state_slots: &[i32],
-        positions: &[i32],
-        stream: OnecatStream,
-    ) -> Result<()> {
-        let count = state_slots
-            .len()
-            .min(positions.len())
-            .min(DSPARK_AUX_MAX_TOKS);
-        if count == 0 || self.dspark.is_none() {
-            return Ok(());
-        }
-        let use_bucket = self.dspark_ref()?.ctx_runner.select_bucket(count);
-        let run_count = use_bucket.unwrap_or(count);
-        {
-            let dspark = self.dspark_mut()?;
-            dspark.h_ctx_slots[..count].copy_from_slice(&state_slots[..count]);
-            dspark.h_ctx_positions[..count].copy_from_slice(&positions[..count]);
-            for i in count..run_count {
-                dspark.h_ctx_slots[i] = -1;
-                dspark.h_ctx_positions[i] = 0;
-            }
-            dspark
-                .d_ctx_slots
-                .copy_from_host_slice(&dspark.h_ctx_slots[..run_count], stream)?;
-            dspark
-                .d_ctx_positions
-                .copy_from_host_slice(&dspark.h_ctx_positions[..run_count], stream)?;
-        }
-        if let Some(bucket) = use_bucket {
-            self.dspark_ref()?
-                .ctx_runner
-                .launch_bucket(bucket, stream)?;
-        } else {
-            self.run_dspark_ctx_commit_raw(sess, count as i32, stream)?;
-        }
-        Ok(())
-    }
-
     pub(super) fn run_dspark_draft_forward_raw(
         &self,
         sess: &Session,
@@ -184,6 +68,7 @@ impl DeepseekV41Rank {
         )?;
 
         let mut attn_mhc_precomputed = false;
+        let mut final_collapsed = false;
         for (li, layer) in dspark.layers.iter().enumerate() {
             if !attn_mhc_precomputed {
                 self.run_mhc_mixes(
@@ -209,11 +94,12 @@ impl DeepseekV41Rank {
 
             let _ = self.run_mla_qkv_proj(
                 sess,
+                tp_comm,
                 &layer.wq_a,
                 layer.q_norm,
                 &layer.wq_b,
-                None,
                 &layer.wkv,
+                None,
                 t,
                 stream,
             )?;
@@ -256,17 +142,19 @@ impl DeepseekV41Rank {
                 stream,
             )?;
 
-            self.run_grouped_wo_a(sess, &layer.wo_a, t, stream)?;
-            linear_forward_fast(
-                &layer.wo_b,
-                sess,
-                DevicePtr::from_buf(&self.d_o_mid),
-                DeviceMutPtr::from_buf(&self.d_block_out_fp16),
-                t,
-                ws_ptr,
-                ws_bytes,
-                stream,
-            )?;
+            if !self.try_run_fused_wo_ab(sess, &layer.wo_a, &layer.wo_b, t, stream)? {
+                self.run_grouped_wo_a(sess, &layer.wo_a, t, stream)?;
+                linear_forward_fast(
+                    &layer.wo_b,
+                    sess,
+                    DevicePtr::from_buf(&self.d_o_mid),
+                    DeviceMutPtr::from_buf(&self.d_block_out_fp16),
+                    t,
+                    ws_ptr,
+                    ws_bytes,
+                    stream,
+                )?;
+            }
             let fuse_ll_ar_mhc = self.can_fuse_ll_ar_mhc(tp_comm, t);
             let fused_ar_comm = fuse_ll_ar_mhc.then_some(tp_comm).flatten();
             if self.tp_size > 1 && !fuse_ll_ar_mhc {
@@ -289,13 +177,16 @@ impl DeepseekV41Rank {
                 DeviceMutPtr::from_buf(&self.d_pre_a),
                 t,
                 false,
+                super::moe::MoeDeferMode::None,
                 stream,
             )?;
 
             // P0-2: Async-overlapped FP8 shared expert on `shared_stream` + QPN MXFP4 MoE!
             let can_fuse_next = li + 1 < dspark.layers.len();
-            let fuse_moe_ar = can_fuse_next && fuse_ll_ar_mhc;
-            self.run_moe_block(
+            let can_fuse_final = !can_fuse_next && fuse_ll_ar_mhc && t <= 24;
+            let fuse_moe_ar = fuse_ll_ar_mhc;
+            let allow_defer_w2_sg4 = (can_fuse_next || can_fuse_final) && fuse_ll_ar_mhc;
+            let w2_defer = self.run_moe_block(
                 sess,
                 tp_comm,
                 &layer.moe,
@@ -304,6 +195,7 @@ impl DeepseekV41Rank {
                 t,
                 hidden_elems,
                 fuse_moe_ar,
+                allow_defer_w2_sg4,
                 stream,
             )?;
 
@@ -318,9 +210,31 @@ impl DeepseekV41Rank {
                     DeviceMutPtr::from_buf(&self.d_pre_b),
                     t,
                     true,
+                    w2_defer,
                     stream,
                 )?;
                 attn_mhc_precomputed = true;
+            } else if can_fuse_final && let Some(c) = fused_ar_comm {
+                self.run_mhc_final_collapse(
+                    c,
+                    DevicePtr::from_buf(&self.d_block_out_fp32),
+                    DevicePtr::from_buf(&self.d_pre_a),
+                    dspark.final_norm,
+                    t,
+                    w2_defer,
+                    stream,
+                )?;
+                attn_mhc_precomputed = false;
+                final_collapsed = true;
+            } else if let Some(c) = fused_ar_comm {
+                self.run_mhc_ll_ar_expand_only(
+                    c,
+                    DevicePtr::from_buf(&self.d_block_out_fp32),
+                    t,
+                    true,
+                    stream,
+                )?;
+                attn_mhc_precomputed = false;
             } else {
                 ops_mhc::hc_expand_fp32(
                     &OnecatHcCollapseExpandDesc {
@@ -343,19 +257,21 @@ impl DeepseekV41Rank {
         // Final collapse + reuse Stage 3's vocab-sharded lm_head -> [B*steps, vocab_local] FP16.
         // Under Track B dynamic widths (`steps < 5`), compact only the needed `steps` rows per seq
         // into `d_block_in` so `lm_head` and persistent Markov skip unused trailing draft slots!
-        ops_mhc::hc_collapse_norm_fp16(
-            &OnecatHcCollapseExpandDesc {
-                hidden_fp32: DevicePtr::from_buf(&self.d_hidden_fp32).as_typed_ptr::<f32>(),
-                pre_fp32: DevicePtr::from_buf(&self.d_pre_a).as_typed_ptr::<f32>(),
-                norm_w_fp16: dspark.final_norm.as_ptr(),
-                out_fp16: self.d_block_out_fp16.as_mut_ptr(),
-                num_tokens: t,
-                hidden_size: self.hidden_size,
-                eps: DSV41_RMS_EPS,
-                ..Default::default()
-            },
-            stream,
-        )?;
+        if !final_collapsed {
+            ops_mhc::hc_collapse_norm_fp16(
+                &OnecatHcCollapseExpandDesc {
+                    hidden_fp32: DevicePtr::from_buf(&self.d_hidden_fp32).as_typed_ptr::<f32>(),
+                    pre_fp32: DevicePtr::from_buf(&self.d_pre_a).as_typed_ptr::<f32>(),
+                    norm_w_fp16: dspark.final_norm.as_ptr(),
+                    out_fp16: self.d_block_out_fp16.as_mut_ptr(),
+                    num_tokens: t,
+                    hidden_size: self.hidden_size,
+                    eps: DSV41_RMS_EPS,
+                    ..Default::default()
+                },
+                stream,
+            )?;
+        }
         let (lm_in_ptr, lm_rows) = if steps < DSPARK_BLOCK_SIZE {
             let row_bytes = (self.hidden_size as usize) * 2;
             let keep_bytes = steps * row_bytes;
@@ -584,6 +500,8 @@ impl DeepseekV41Rank {
     /// Zero-CPU-sync greedy Stage-3 fast path: packs `d_draft_meta` directly on GPU from
     /// verify tokens + `step_io` inputs, launches the `DSpark5` CUDA Graph back-to-back on
     /// `stream`, and queues Rank-0 async `copy_stream` D2H of BOTH verify tokens & drafts!
+    /// When `staged_ctx_count == actual_b * verify_k` and a fused greedy tail graph is captured,
+    /// launches `ctx_commit + pack_draft_meta + DSpark5 3L + Markov` in ONE single CUDA Graph!
     #[allow(clippy::too_many_arguments)]
     pub fn dspark_enqueue_draft_5_gpu_greedy(
         &mut self,
@@ -593,12 +511,36 @@ impl DeepseekV41Rank {
         actual_b: usize,
         verify_k: usize,
         draft_steps: usize,
+        staged_ctx_count: usize,
         stream: OnecatStream,
     ) -> Result<Option<DsparkDraftTicket>> {
         if actual_b == 0 || self.dspark.is_none() {
             return Ok(None);
         }
         let vk = verify_k.clamp(1, DSPARK_VERIFY_K);
+        let req_steps = draft_steps.clamp(1, DSPARK_BLOCK_SIZE);
+        if vtoks_external.is_none()
+            && staged_ctx_count == actual_b * vk
+            && req_steps == vk.saturating_sub(1).clamp(1, DSPARK_BLOCK_SIZE)
+        {
+            let tail_key = dspark_greedy_tail_graph_key(actual_b, vk);
+            if self.dspark_ref()?.draft_runner.has_bucket(tail_key) {
+                return self.launch_draft_and_enqueue_d2h(
+                    sess,
+                    tp_comm,
+                    actual_b,
+                    actual_b,
+                    Some(tail_key),
+                    req_steps,
+                    None,
+                    actual_b * vk,
+                    stream,
+                );
+            }
+        }
+        if staged_ctx_count > 0 {
+            self.dspark_launch_staged_ctx_commit(sess, tp_comm, staged_ctx_count, stream)?;
+        }
         let (run_b, launch_key, eff_steps) = self.resolve_draft_launch(actual_b, draft_steps)?;
         {
             let vtok_buf = vtoks_external.unwrap_or(&self.lm_head.d_verify_tokens);
