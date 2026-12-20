@@ -8,7 +8,7 @@ use onecat_plan::{KvCodecKind, SM70ExecutionPlan};
 use onecat_weights::WeightArena;
 use tracing::info;
 
-use crate::blocks::gdn_pool::compute_dynamic_prefix_gdn_slots_with_kv_floor;
+use crate::blocks::gdn_pool::prefix_slots_with_ratio;
 use crate::blocks::{
     DcpAttentionState, GdnPoolConfig, HybridGdnPool, PagedKvArena, verify_replay_dims_eligible,
 };
@@ -187,6 +187,7 @@ pub(super) struct Qwen4KvBudgetArgs {
     pub mtp_kv_layers: usize,
     pub min_prepack_workspace_bytes: usize,
     pub prefill_lane_reserve_bytes: usize,
+    pub prefix_ratio: f32,
     pub min_kv_tokens_for_ctx: usize,
 }
 
@@ -380,16 +381,16 @@ pub(super) fn compute_qwen4_kv_budget(a: &Qwen4KvBudgetArgs) -> Qwen4KvBudgetRes
     } else {
         0
     };
-    let (prefix_gdn_slots, prefix_gdn_budget_bytes) =
-        compute_dynamic_prefix_gdn_slots_with_kv_floor(
-            a.enable_prefix_cache,
-            a.num_gdn_layers,
-            gdn_conv_slot,
-            gdn_ssm_slot,
-            free_vram_after_base,
-            a.max_batch,
-            min_kv_bytes,
-        );
+    let (prefix_gdn_slots, prefix_gdn_budget_bytes) = prefix_slots_with_ratio(
+        a.enable_prefix_cache,
+        a.num_gdn_layers,
+        gdn_conv_slot,
+        gdn_ssm_slot,
+        free_vram_after_base,
+        a.max_batch,
+        min_kv_bytes,
+        a.prefix_ratio,
+    );
     let gdn_phys_vram_bytes = base_gdn_phys_bytes.saturating_add(prefix_gdn_budget_bytes);
     let avail_kv_bytes = free_vram_after_base.saturating_sub(prefix_gdn_budget_bytes);
     let max_indexable_blocks = (i32::MAX as usize) / a.block_size.max(1) - 1;
@@ -542,6 +543,7 @@ pub(super) fn alloc_kv_and_gdn_caches(
         mtp_kv_layers,
         min_prepack_workspace_bytes,
         prefill_lane_reserve_bytes,
+        prefix_ratio: plan.scheduler.prefix_state_vram_ratio,
         min_kv_tokens_for_ctx: plan.max_context,
     });
     // Keep prefix snapshot and lane reservations unchanged. Only the main arena scales

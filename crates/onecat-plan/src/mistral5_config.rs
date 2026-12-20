@@ -12,6 +12,7 @@ use serde_json::{Value, json};
 
 use crate::accel::{OnecwPackProbe, SpecAccelPolicy};
 use crate::capacity::VramBudget;
+use crate::compute_dynamic_prefix_gdn_slots_plan;
 use crate::config::EngineConfig;
 use crate::lane::{
     LANE_ACTIVATION_SCRATCH_BYTES, LANE_COMM_STAGING_BYTES, LANE_CUBLAS_HANDLE_BYTES,
@@ -20,7 +21,7 @@ use crate::lane::{
 use crate::model_config::{LayerKind, ModelConfig, ModelFamily, ModelSources, QuantScheme};
 use crate::vram_budget::{
     CandidateEval, GIB, MIB, TIGHT_POST_BASE_BYTES, bytes_per_linear_param,
-    compute_dynamic_prefix_gdn_slots_plan, estimate_dcp_scratch_bytes, target_min_kv_bytes,
+    estimate_dcp_scratch_bytes, target_min_kv_bytes,
 };
 
 impl ModelConfig {
@@ -384,6 +385,7 @@ pub(crate) fn evaluate_mistral5_single(
     hw: (&DeviceInfo, bool, u64, u64),
     args: (SpecAccelPolicy, usize, usize, usize),
     pack_probe: Option<OnecwPackProbe>,
+    prefix_ratio: f32,
 ) -> CandidateEval {
     let (first_gpu, nvlink_full_mesh, total_vram, free_vram) = hw;
     let (spec_policy, mtp_steps, dcp_size, prefill_chunk) = args;
@@ -461,6 +463,7 @@ pub(crate) fn evaluate_mistral5_single(
         free_after,
         max_batch,
         min_kv,
+        prefix_ratio,
     );
     let charged = if free_after < TIGHT_POST_BASE_BYTES {
         prefix_budget

@@ -580,3 +580,17 @@ fn session_id_soft_protection_demotes_stale_session_turns_and_preserves_latest_t
     );
     assert_eq!(tiers.endpoint_count, 2);
 }
+
+#[test]
+fn long_tail_edit_after_sixty_short_prompts_retains_interior_state() {
+    let tok = dummy_tokenizer();
+    let mut sched = make_budget_sched(4, 8);
+    let mut doc = make_doc(77, 18_030);
+    assert_eq!(run_budget_prompt(&mut sched, 1, doc.clone(), None, &tok), 0);
+    for i in 0..60 {
+        run_budget_prompt(&mut sched, i as u64 + 2, make_doc(200 + i, 570), None, &tok);
+    }
+    doc[17_900] = 60;
+    let cached = run_budget_prompt(&mut sched, 62, doc, None, &tok);
+    assert_eq!(cached, 16_384);
+}

@@ -234,7 +234,10 @@ impl ContinuousScheduler {
     pub fn with_hybrid_prefix_cache(mut self, slot_start: i32, num_prefix_slots: usize) -> Self {
         if self.allow_prefix_reuse && num_prefix_slots > 0 {
             self.kv_pool.enable_state_unit_eviction();
-            self.hybrid_cache = Some(HybridPrefixCache::new_gdn(slot_start, num_prefix_slots));
+            self.hybrid_cache = Some(
+                HybridPrefixCache::new_gdn(slot_start, num_prefix_slots)
+                    .with_endpoint_capacity(self.max_concurrency),
+            );
         }
         self
     }

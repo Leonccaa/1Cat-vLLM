@@ -99,9 +99,11 @@ impl RankHiCacheHost {
         info!(
             rank,
             max_slots,
+            rank_budget_bytes = per_rank_bytes,
+            amortized_gdn_bytes_per_block = eff_bpb.saturating_sub(kv_block_bytes),
             kv_slab_mb = format_args!("{:.1}", kv_slab_bytes as f64 / (1024.0 * 1024.0)),
             gdn_slot_kb = format_args!("{:.1}", gdn_slot_bytes as f64 / 1024.0),
-            "allocated L2 pinned CPU host HiCache slab"
+            "allocated L2 pinned CPU host HiCache slab (KV pinned now, GDN allocated on demand)"
         );
         Ok(Some(Self {
             kv_slab,

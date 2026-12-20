@@ -340,6 +340,43 @@ fn sglang_superseded_parent_demotion_and_fork_auto_promotion() {
 }
 
 #[test]
+fn interior_restore_survives_endpoint_churn_only_with_headroom() {
+    for (slots, concurrency, reserve) in [(8, 4, 1), (17, 16, 0), (4, 4, 0), (64, 4, 8)] {
+        let mut cache = HybridPrefixCache::new_gdn(10, slots).with_endpoint_capacity(concurrency);
+        assert_eq!(cache.periodic_reserve(), reserve);
+        cache.set_checkpoint_level(HybridCheckpointLevel::Minimal);
+        assert_eq!(cache.periodic_reserve(), 0);
+        cache.set_checkpoint_level(HybridCheckpointLevel::ForkEndpoint);
+        assert_eq!(cache.periodic_reserve(), reserve);
+        // Start full to exercise admission as well as retention.
+        for hash in 1..=slots as u64 {
+            let s = cache.alloc_checkpoint_slot().unwrap();
+            cache.insert_checkpoint(hash, 544, HybridStateKind::GdnSlot(s));
+        }
+        let tier = CheckpointTier::Periodic;
+        let slot = cache.alloc_checkpoint_slot_with_tier(tier);
+        assert_eq!(slot.is_some(), reserve > 0);
+        if let Some(s) = slot {
+            cache.insert_checkpoint_with_meta(
+                0xdead,
+                262144,
+                HybridStateKind::GdnSlot(s),
+                tier,
+                false,
+                262144,
+            );
+        }
+        for hash in 100..160 {
+            let s = cache.alloc_checkpoint_slot().unwrap();
+            cache.insert_checkpoint(hash, 544, HybridStateKind::GdnSlot(s));
+        }
+        assert_eq!(cache.contains(0xdead), reserve > 0);
+        assert_eq!(cache.len(), slots);
+        assert!(cache.len() - cache.periodic_count() >= concurrency);
+    }
+}
+
+#[test]
 fn sglang_flashstates_state_cost_protects_long_endpoint_and_periodic_reserve() {
     // Production-scale 64-slot pool reserves 8 slots (`64 / 8`) for Periodic mid-prompt fallback.
     let mut cache = HybridPrefixCache::new_gdn(10, 64);

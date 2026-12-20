@@ -12,7 +12,7 @@ use onecat_ops::{
 use onecat_plan::{KvCodecKind, ModelConfig, SM70ExecutionPlan, VramBudget};
 use tracing::{info, warn};
 
-use crate::blocks::gdn_pool::compute_dynamic_prefix_gdn_slots_with_kv_floor;
+use crate::blocks::gdn_pool::prefix_slots_with_ratio;
 use crate::blocks::{
     GdnPoolConfig, HybridGdnPool, LmHeadConfig, StepDeviceStaging, StepStagingConfig,
     UnifiedLmHead, resolve_max_batch,
@@ -648,7 +648,7 @@ pub(super) fn alloc_mistral5_runtime(
     let free_after = pre_kv_free.saturating_sub(
         base_gdn_b + mtp_res + step_io_res + prefill_lane_res + warmup_res + KV_SAFETY_MARGIN_BYTES,
     );
-    let (_, prefix_budget_bytes) = compute_dynamic_prefix_gdn_slots_with_kv_floor(
+    let (_, prefix_budget_bytes) = prefix_slots_with_ratio(
         plan.enable_prefix_cache,
         num_gdp_layers,
         conv_sb,
@@ -656,6 +656,7 @@ pub(super) fn alloc_mistral5_runtime(
         free_after,
         max_batch,
         min_kv_b,
+        plan.scheduler.prefix_state_vram_ratio,
     );
     let gdn_pool = HybridGdnPool::alloc_with_conv_dim(
         sess,

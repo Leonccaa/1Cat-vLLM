@@ -435,7 +435,20 @@ impl VisionBridge {
         stream: OnecatStream,
     ) -> Result<i32> {
         self.pending_vision_tokens = 0;
-        if is_pure_decode || vision_inputs.is_empty() {
+        if is_pure_decode {
+            return Ok(0);
+        }
+        if vision_inputs.is_empty() {
+            // Keep small thumbnails and reuse the workspace across successive media
+            // prefills. Only retire large ViT scratch on a text prefill, after the
+            // preceding scatter. Decode graphs never own these buffers.
+            const IDLE_VISION_BYTES: usize = 64 * 1024 * 1024;
+            if let Some(ws) = self.workspace.as_mut()
+                && ws.retained_bytes() > IDLE_VISION_BYTES
+            {
+                ops_mem::stream_sync(stream)?;
+                *ws = VisionWorkspace::empty(sess)?;
+            }
             return Ok(0);
         }
         if let Some(ref mut ink) = self.inkling2 {

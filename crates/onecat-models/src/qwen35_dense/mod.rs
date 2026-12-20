@@ -312,6 +312,7 @@ impl Qwen35DenseRank {
                         plan.enable_prefix_cache,
                         plan.vram.kv_cache_bytes,
                         plan.vram.gdn_state_bytes,
+                        plan.scheduler.prefix_state_vram_ratio,
                         non_gdn_reserved,
                     );
                 let kv_blocks = budget_kv_blocks_for_dflash2(

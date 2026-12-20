@@ -24,7 +24,7 @@ mod gdn_slot_map;
 pub use gdn_slot_map::{
     GdnReplayTracker, GdnSlotMapper, compute_dynamic_prefix_gdn_slots,
     compute_dynamic_prefix_gdn_slots_with_kv_floor, compute_prefix_gdn_slots,
-    verify_replay_dims_eligible,
+    prefix_slots_with_ratio, verify_replay_dims_eligible,
 };
 
 /// Device buffers for one GDN linear-attention layer's recurrent state pool.

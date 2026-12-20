@@ -371,9 +371,29 @@ pub async fn serve_http_with_ops(
         ),
         addr, served_name
     );
+    serve_listener(listener, app, ops).await
+}
+
+async fn serve_listener(listener: TcpListener, app: Router, ops: Arc<OpsState>) -> Result<()> {
+    // Capture the cause before Axum drops its router (and the last strong engine
+    // reference). Probing the weak handle after a normal SIGTERM would look fatal.
+    let (failed, mut failure) = tokio::sync::oneshot::channel();
     axum::serve(listener, app)
-        .with_graceful_shutdown(shutdown_signal_with_drain(ops))
+        .with_graceful_shutdown(async move {
+            tokio::select! {
+                _ = shutdown_signal_with_drain(Arc::clone(&ops)) => {}
+                _ = ops.wait_for_engine_exit() => {
+                    tracing::error!("inference coordinator exited unexpectedly; draining for supervisor restart");
+                    let _ = failed.send(());
+                    ops.begin_drain();
+                    ops.wait_for_drain().await;
+                }
+            }
+        })
         .await?;
+    if failure.try_recv().is_ok() {
+        anyhow::bail!("inference coordinator exited unexpectedly");
+    }
     Ok(())
 }
 

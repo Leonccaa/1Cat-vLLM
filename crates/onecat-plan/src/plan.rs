@@ -501,6 +501,7 @@ impl SM70ExecutionPlan {
             first,
             nvlink_full_mesh,
             spec_budget,
+            scheduler.prefix_state_vram_ratio,
             dcp_size,
             min_total_vram,
             min_free_vram,

@@ -236,3 +236,39 @@ async fn sleep_and_wake_require_configured_api_key() {
         .unwrap();
     assert_eq!(status_resp.status(), StatusCode::OK);
 }
+
+#[tokio::test]
+async fn terminal_engine_exit_drains_then_fails_server_for_supervisor_restart() {
+    let alive = Arc::new(AtomicBool::new(true));
+    let (app, ops) = fault_test_app(Arc::clone(&alive));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let slot = ops.try_acquire_slot().unwrap();
+    ops.set_sleeping(true);
+    ops.set_engine_unavailable(true);
+    // The first poll checks the coordinator immediately, even when admissions are paused.
+    let mut server = tokio::spawn(crate::serve_listener(listener, app, Arc::clone(&ops)));
+    assert!(
+        tokio::time::timeout(Duration::from_millis(100), &mut server)
+            .await
+            .is_err()
+    );
+    assert!(!ops.is_draining());
+    ops.set_engine_unavailable(false);
+    ops.set_sleeping(false);
+    alive.store(false, Ordering::Release);
+    tokio::time::timeout(Duration::from_secs(4), async {
+        while !ops.is_draining() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
+    assert!(!server.is_finished());
+    drop(slot);
+    let err = tokio::time::timeout(Duration::from_secs(3), server)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap_err();
+    assert!(err.to_string().contains("coordinator exited unexpectedly"));
+}

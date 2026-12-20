@@ -198,6 +198,7 @@ pub(crate) fn build_kv_status(
         "warm_prefix_limited_by": startup.kv_resident.warm_prefix_limited_by(),
         "utilization": st.kv_util,
         "hicache_l2_blocks": st.hicache_l2_blocks,
+        "hicache_l2_bytes": st.hicache_l2_bytes,
     })
 }
 

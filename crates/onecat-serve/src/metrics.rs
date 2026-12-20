@@ -583,7 +583,7 @@ pub fn render_prometheus_with_serve(
          # HELP onecat_hicache_l2_prefetches_total Cumulative L2-to-L1 host HiCache block prefetches.\n\
          # TYPE onecat_hicache_l2_prefetches_total counter\n\
          onecat_hicache_l2_prefetches_total{{model=\"{escaped}\"}} {}\n\
-         # HELP onecat_hicache_l2_bytes Current bytes stored in L2 host HiCache.\n\
+         # HELP onecat_hicache_l2_bytes Per-rank L2 host HiCache budget bytes in use including amortized state, not process RSS.\n\
          # TYPE onecat_hicache_l2_bytes gauge\n\
          onecat_hicache_l2_bytes{{model=\"{escaped}\"}} {}",
         stats.hicache_l2_blocks,
@@ -591,7 +591,7 @@ pub fn render_prometheus_with_serve(
         stats.hicache_misses,
         hicache_l2_evicts,
         stats.hicache_prefetches,
-        hicache_l2_bytes,
+        (stats.hicache_l2_bytes as u64).max(hicache_l2_bytes),
     );
 
     super::metrics_spec::append_spec_telemetry(&mut out, &escaped, &stats.spec);

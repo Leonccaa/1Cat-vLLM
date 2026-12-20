@@ -43,44 +43,40 @@ pub fn compute_dynamic_prefix_gdn_slots_with_kv_floor(
     max_batch: usize,
     min_kv_bytes: usize,
 ) -> (usize, usize) {
-    if !enable_prefix_cache || num_gdn_layers == 0 || free_vram_after_base_bytes == 0 {
-        return (0, 0);
-    }
-    let per_slot = num_gdn_layers.saturating_mul(conv_slot_bytes.saturating_add(ssm_slot_bytes));
-    if per_slot == 0 {
-        return (0, 0);
-    }
-    const MIN_BUDGET: usize = 384 * 1024 * 1024;
-    const MAX_BUDGET: usize = 4 * 1024 * 1024 * 1024;
-    let kv_safe_cap = free_vram_after_base_bytes / 4;
-    let ctx_safe_cap = if min_kv_bytes > 0 {
-        free_vram_after_base_bytes.saturating_sub(min_kv_bytes)
-    } else {
-        kv_safe_cap
-    };
-    let hard_cap = kv_safe_cap.min(ctx_safe_cap);
-    let base_budget = (free_vram_after_base_bytes / 5)
-        .clamp(MIN_BUDGET, MAX_BUDGET)
-        .min(hard_cap);
-    // On tight post-base VRAM (< 6 GiB, e.g. Flash-Next DF7 on 32 GiB), cap prefix snapshots
-    // proportionally to `max_batch` (2x, min 8) so low-concurrency runs do not spend hundreds of
-    // MiB on unused GDN snapshots while KV cache falls short of `max_batch * 128K` / `max_context`.
-    const TIGHT_POST_BASE_BYTES: usize = 6 * 1024 * 1024 * 1024;
-    let max_slots = if free_vram_after_base_bytes < TIGHT_POST_BASE_BYTES {
-        max_batch.saturating_mul(2).clamp(8, 256)
-    } else {
-        max_batch.saturating_mul(6).clamp(64, 256)
-    };
-    let base_slots = (base_budget / per_slot).min(max_slots);
-    let desired_warm = max_batch.saturating_add(2).min(max_slots);
-    let max_safe_slots = (hard_cap / per_slot).min(max_slots);
-    let slots = if base_slots < desired_warm && max_safe_slots > base_slots {
-        desired_warm.min(max_safe_slots)
-    } else {
-        base_slots
-    };
-    let exact_bytes = slots.saturating_mul(per_slot);
-    (slots, exact_bytes)
+    prefix_slots_with_ratio(
+        enable_prefix_cache,
+        num_gdn_layers,
+        conv_slot_bytes,
+        ssm_slot_bytes,
+        free_vram_after_base_bytes,
+        max_batch,
+        min_kv_bytes,
+        onecat_plan::DEFAULT_PREFIX_STATE_VRAM_RATIO,
+    )
+}
+
+/// Use the same KV and configured state ceilings as preflight, with measured post-load bytes.
+#[allow(clippy::too_many_arguments)]
+pub fn prefix_slots_with_ratio(
+    enabled: bool,
+    layers: usize,
+    conv: usize,
+    ssm: usize,
+    free: usize,
+    max_batch: usize,
+    min_kv: usize,
+    ratio: f32,
+) -> (usize, usize) {
+    let (slots, bytes) = onecat_plan::compute_dynamic_prefix_gdn_slots_plan(
+        enabled,
+        layers,
+        layers.saturating_mul(conv.saturating_add(ssm)) as u64,
+        free as u64,
+        max_batch,
+        min_kv as u64,
+        ratio,
+    );
+    (slots, bytes as usize)
 }
 
 /// Convenience wrapper without an explicit `min_kv_bytes` floor (retains `>= 75%` for KV).

@@ -686,7 +686,7 @@ mod tests {
         cfg.validate().unwrap();
         assert_eq!((cfg.patch_dim(), cfg.merged_dim()), (1536, 4608));
         let est = VisionWorkspace::estimated_vram_bytes(&cfg, 2304, 4);
-        assert!(est > 40 * 1024 * 1024 && est < 256 * 1024 * 1024);
+        assert_eq!(est, 160_213_300);
 
         let mut bad = cfg.clone();
         bad.head_dim = 64;

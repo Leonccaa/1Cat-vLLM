@@ -122,6 +122,19 @@ impl HybridPrefixCache {
     pub fn checkpoint_level(&self) -> HybridCheckpointLevel {
         self.checkpoint_level
     }
+    /// Protect one interior point per eight slots if two slots per admitted sequence fit.
+    /// Sub-eight and C+1 pools keep their full endpoint capacity.
+    pub fn with_endpoint_capacity(mut self, concurrency: usize) -> Self {
+        let cap = self.gdn_slot_capacity;
+        if cap < 64 && cap / 2 >= concurrency.max(1) {
+            self.default_periodic_reserve = cap / 8;
+            if self.checkpoint_level != HybridCheckpointLevel::Minimal {
+                self.periodic_reserve = self.default_periodic_reserve;
+            }
+        }
+        self
+    }
+
     pub fn set_checkpoint_level(&mut self, level: HybridCheckpointLevel) {
         self.checkpoint_level = level;
         match level {

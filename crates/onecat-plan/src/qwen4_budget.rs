@@ -6,14 +6,14 @@ use onecat_ops::DeviceInfo;
 
 use crate::accel::{OnecwPackProbe, SpecAccelPolicy};
 use crate::capacity::VramBudget;
+use crate::compute_dynamic_prefix_gdn_slots_plan;
 use crate::config::{EngineConfig, KvCodecKind};
 use crate::lane::PrefillLanePlan;
 use crate::model_config::{ModelConfig, QuantScheme};
 
 use super::vram_budget::{
     CandidateEval, GIB, MIB, TIGHT_POST_BASE_BYTES, bytes_per_linear_param,
-    compute_dynamic_prefix_gdn_slots_plan, estimate_dcp_scratch_bytes, gdn_slot_bytes_per_rank,
-    target_min_kv_bytes,
+    estimate_dcp_scratch_bytes, gdn_slot_bytes_per_rank, target_min_kv_bytes,
 };
 
 /// Exact pre-load mirror of `onecat_models::qwen4_moe::buffers::compute_qwen4_kv_budget` +
@@ -25,6 +25,7 @@ pub(crate) fn evaluate_qwen4_single(
     first_gpu: &DeviceInfo,
     nvlink_full_mesh: bool,
     spec_budget: (SpecAccelPolicy, usize),
+    prefix_ratio: f32,
     dcp_size: usize,
     prefill_chunk: usize,
     total_vram_bytes: u64,
@@ -163,6 +164,7 @@ pub(crate) fn evaluate_qwen4_single(
         free_after_base,
         max_batch,
         min_kv_bytes,
+        prefix_ratio,
     );
     // On tight post-base VRAM (< 6 GiB, e.g. Flash-Next 32GB or 35B 16GB), charge the exact
     // dynamic prefix budget so `plan` matches post-load `buffers.rs` within ~1%. On spacious

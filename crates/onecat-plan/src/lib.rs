@@ -11,6 +11,8 @@ pub mod lane;
 pub mod mistral5_config;
 pub mod model_config;
 pub mod plan;
+mod prefix_budget;
+pub use prefix_budget::compute_dynamic_prefix_gdn_slots_plan;
 mod qwen4_budget;
 pub mod scheduler_config;
 mod vram_budget;

@@ -24,7 +24,8 @@ pub(crate) struct SchedulerCliArgs {
     /// Admission KV watermark conservativeness multiplier in [0.0, 4.0] (default: 1.0).
     #[arg(long, default_value_t = DEFAULT_SCHEDULE_CONSERVATIVENESS)]
     pub(crate) schedule_conservativeness: f32,
-    /// Share of post-headroom free VRAM allocated to hybrid/SWA prefix state snapshots in [0.05, 0.55] (default: 0.50).
+    /// Upper bound on post-headroom VRAM for hybrid/SWA prefix snapshots [0.05, 0.55] (default: 0.50).
+    /// GDN also reserves at least 75% for KV and respects context and slot limits.
     #[arg(long, default_value_t = DEFAULT_PREFIX_STATE_VRAM_RATIO)]
     pub(crate) prefix_state_vram_ratio: f32,
     /// Disaggregated Prefill/Decode cluster role: `colocated` (default), `prefill`, or `decode`.

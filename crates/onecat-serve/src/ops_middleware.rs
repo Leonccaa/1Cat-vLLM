@@ -144,6 +144,14 @@ impl OpsState {
             && self.engine_alive_probe.as_ref().is_none_or(|probe| probe())
     }
 
+    /// Only the coordinator probe is terminal. A manual admission gate, sleep, or
+    /// queue pressure must never cause an otherwise healthy server to exit.
+    pub(crate) async fn wait_for_engine_exit(&self) {
+        while self.engine_alive_probe.as_ref().is_none_or(|probe| probe()) {
+            tokio::time::sleep(Duration::from_secs(1)).await;
+        }
+    }
+
     pub fn subscribe_force_shutdown(&self) -> watch::Receiver<bool> {
         self.force_shutdown_tx.subscribe()
     }
