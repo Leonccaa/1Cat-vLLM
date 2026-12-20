@@ -404,9 +404,16 @@ struct Fp16LtTileCand {
 // shapes (`tile_id` 5/11/15/17/18/20), guaranteeing 0-bit-diff row invariance
 // across `M = 9..65536` (eliminating prefix-chunk divergence) while preserving
 // peak V100 TensorCore latency at every batch width.
+//
+// `m` is the upper bound of the row bucket, so the choice is the same for every
+// row count of the bucket, on every rank and in every run. The tiles give
+// bit-identical results, so the choice only moves speed: for N <= 512 the
+// 128x128 tile (20) pays once one wave of it covers at least half of the SMs;
+// below that the 64x64 tile (15) is faster (measured on V100, 80 SMs, for
+// N 128..512, K 2048..10240, M 512..16384).
 static bool try_init_batch_invariant_lt_algo(
-    cublasLtHandle_t lt, const Fp16LtCachedDescs& d, int n, int m, int k,
-    size_t ws_bytes, cublasLtMatmulAlgo_t* out_algo) {
+    cublasLtHandle_t lt, const Fp16LtCachedDescs& d, int dev, int n, int m,
+    int k, size_t ws_bytes, cublasLtMatmulAlgo_t* out_algo) {
   const int want_sk =
       (n >= 256 && n <= 384 && k >= 4096 && ws_bytes >= 16ULL * 1024ULL * 1024ULL)
           ? 2
@@ -431,9 +438,18 @@ static bool try_init_batch_invariant_lt_algo(
   } else if (m <= 64 && n < 16384) {
     cands = kMidM;
     num_cands = 4;
-  } else if (m <= 128 || n <= 512) {
+  } else if (m <= 128) {
     cands = kMedM;
     num_cands = 3;
+  } else if (n <= 512) {
+    int sms = 80;
+    cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, dev);
+    const long large_ctas =
+        static_cast<long>((n + 127) / 128) * ((m + 127) / 128) * want_sk;
+    if (2 * large_ctas < sms) {
+      cands = kMedM;
+      num_cands = 3;
+    }
   }
 
   cublasLtMatmulAlgo_t base{};
@@ -494,8 +510,11 @@ static bool try_fp16_cublaslt_tn(OnecatSession sess, int dev, int n, int m,
   const int m_bucket = (m <= 16)    ? 16
                        : (m <= 64)  ? 64
                        : (m <= 128) ? 128
-                       : (m <= 512) ? 512
-                                    : 1024;
+                       : (m <= 512)  ? 512
+                       : (m <= 1024) ? 1024
+                       : (m <= 2048) ? 2048
+                       : (m <= 4096) ? 4096
+                                     : 8192;
   const Fp16LtAlgoKey algo_key{dev, m_bucket, k, n, has_beta};
   {
     std::lock_guard<std::mutex> lk(g_fp16_lt_mu);
@@ -511,7 +530,7 @@ static bool try_fp16_cublaslt_tn(OnecatSession sess, int dev, int n, int m,
   Fp16LtTransientDescGuard desc_guard{&d, transient_descs};
 
   if (!cached.valid &&
-      try_init_batch_invariant_lt_algo(lt, d, n, m, k, ws_bytes,
+      try_init_batch_invariant_lt_algo(lt, d, dev, n, m_bucket, k, ws_bytes,
                                        &cached.algo)) {
     cached.valid = true;
   }
