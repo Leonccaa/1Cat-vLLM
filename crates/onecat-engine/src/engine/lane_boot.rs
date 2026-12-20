@@ -426,36 +426,19 @@ impl MainStreamDirty {
     }
 }
 
-/// Ensures every TP rank's main-path GPU streams (`primary` + `main_restricted`) are synced
-/// before `pump_prefill_lane` transitions into `LaneOnly (Full 80 SMs)` or from `MainOnly (80 SMs)`
-/// into `DualDisjoint (32+48 SMs)` (zero overhead in steady-state `DualDisjoint`).
-#[allow(clippy::too_many_arguments)]
-pub(super) fn drain_primary_before_lane(
-    lane_pool: &Option<LaneWorkerPool>,
-    scheduler: &ContinuousScheduler,
-    worker_txs: &[std_mpsc::Sender<WorkerCmd>],
-    worker_done_rxs: &[std_mpsc::Receiver<Result<WorkerResult>>],
-    pending_acks: &mut VecDeque<PendingAck>,
-    dirty: &mut MainStreamDirty,
-    tier: PrefillLaneTier,
-) -> bool {
-    if !dirty.needs_drain(tier)
-        || lane_pool.is_none()
-        || lane_pool.as_ref().is_some_and(LaneWorkerPool::is_busy)
-        || !scheduler.has_pending_lane_work()
-    {
-        return true;
-    }
-    if !pending_acks.is_empty() && !drain_pending_acks(worker_done_rxs, pending_acks) {
+/// Finish outstanding Main writes and retire old slot mappings before Lane reuse.
+fn drain_primary_before_lane(ctx: &mut LanePumpCtx<'_>) -> bool {
+    if !drain_pending_acks(ctx.worker_done_rxs, ctx.pending_acks) {
         return false;
     }
-    for tx in worker_txs {
-        if tx.send(WorkerCmd::DrainPrimary).is_err() {
+    let slots = ctx.scheduler.take_released_gdn_slots();
+    for tx in ctx.worker_txs {
+        if tx.send(WorkerCmd::DrainPrimary(slots.clone())).is_err() {
             error!("rank worker channel disconnected during DrainPrimary");
             return false;
         }
     }
-    for (rank, rx) in worker_done_rxs.iter().enumerate() {
+    for (rank, rx) in ctx.worker_done_rxs.iter().enumerate() {
         match rx.recv() {
             Ok(Ok(WorkerResult::Synced)) => {}
             Ok(Err(e)) => {
@@ -468,7 +451,7 @@ pub(super) fn drain_primary_before_lane(
             }
         }
     }
-    dirty.clear();
+    ctx.main_dirty.clear();
     true
 }
 
@@ -608,19 +591,15 @@ pub(super) fn pump_prefill_lane(ctx: &mut LanePumpCtx<'_>, opts: LanePumpOpts) -
         } else {
             PrefillLaneTier::Restricted
         };
-        if ctx.main_dirty.needs_drain(tier) {
+        // A late cancellation can free pages without publishing a checkpoint.
+        // Lane-only cancellations can also queue releases with no Main batch to consume them.
+        if ctx.scheduler.has_pending_lane_work()
+            && (ctx.main_dirty.needs_drain(tier) || ctx.scheduler.has_released_gdn_slots())
+        {
             if !opts.can_drain_primary {
                 return true;
             }
-            if !drain_primary_before_lane(
-                ctx.lane_pool,
-                ctx.scheduler,
-                ctx.worker_txs,
-                ctx.worker_done_rxs,
-                ctx.pending_acks,
-                ctx.main_dirty,
-                tier,
-            ) {
+            if !drain_primary_before_lane(ctx) {
                 return false;
             }
         }

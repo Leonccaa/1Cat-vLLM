@@ -156,7 +156,7 @@ fn spawn_mock_main_workers(
             while let Ok(cmd) = cmd_rx.recv() {
                 match cmd {
                     WorkerCmd::Shutdown => break,
-                    WorkerCmd::DrainPrimary | WorkerCmd::MtpSync { .. } => {
+                    WorkerCmd::DrainPrimary(_) | WorkerCmd::MtpSync { .. } => {
                         if done_tx.send(Ok(WorkerResult::Synced)).is_err() {
                             break;
                         }

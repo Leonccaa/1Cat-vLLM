@@ -139,7 +139,7 @@ fn async_overlap_coordinator_tp2_standard_and_mtp_deterministic_output() {
                     WorkerCmd::Adapter(_)
                     | WorkerCmd::CreatePrefillLane { .. }
                     | WorkerCmd::SetMainRestrictedPartition(_)
-                    | WorkerCmd::DrainPrimary => unreachable!(),
+                    | WorkerCmd::DrainPrimary(_) => unreachable!(),
                     WorkerCmd::Shutdown => break,
                     WorkerCmd::Sleep => {
                         if done_tx
@@ -316,7 +316,7 @@ fn sleep_drains_rejects_and_wake_resumes_exact_generation() {
                     WorkerCmd::Adapter(_)
                     | WorkerCmd::CreatePrefillLane { .. }
                     | WorkerCmd::SetMainRestrictedPartition(_)
-                    | WorkerCmd::DrainPrimary => unreachable!(),
+                    | WorkerCmd::DrainPrimary(_) => unreachable!(),
                     WorkerCmd::Shutdown => break,
                     WorkerCmd::Sleep => {
                         loaded.store(false, Ordering::SeqCst);
@@ -539,7 +539,7 @@ fn run_overlap_v2_scenario(enable_lookahead: bool) -> (TokenStreamOut, TokenStre
                     WorkerCmd::Adapter(_)
                     | WorkerCmd::CreatePrefillLane { .. }
                     | WorkerCmd::SetMainRestrictedPartition(_)
-                    | WorkerCmd::DrainPrimary => unreachable!(),
+                    | WorkerCmd::DrainPrimary(_) => unreachable!(),
                     WorkerCmd::Shutdown => break,
                     WorkerCmd::Step(step) => {
                         let n = step.input.num_seqs as usize;

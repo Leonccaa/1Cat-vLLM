@@ -735,30 +735,27 @@ fn restricted_prefill_waits_for_the_last_checkpoint_writer() {
     let ScheduledWork::Standard(mut step) = sched.schedule_next().unwrap() else {
         panic!("expected prefill");
     };
-    let dst = step.pending_gdn_saves[0].2;
+    assert_eq!(step.pending_gdn_saves[0].1, 512);
     let (_tx0, rx0) = std_mpsc::channel();
     let (tx1, rx1) = std_mpsc::channel();
     let rxs = [rx0, rx1];
     let mut pending = VecDeque::new();
-    // Rank zero has returned. Rank one has not yet saved its snapshot.
-    let saved = AtomicUsize::new(0);
-    thread::scope(|scope| {
-        scope.spawn(|| {
-            saved.store(dst as usize, Ordering::Release);
-            tx1.send(Ok(WorkerResult::Tokens {
-                tokens: Vec::new(),
-                logprobs: None,
-                lookahead_launched: false,
-            }))
-            .unwrap();
-        });
-        assert!(finish_standard_tail(&rxs, &mut pending, false, &step));
-        assert!(pending.is_empty());
-        assert_eq!(saved.load(Ordering::Acquire), dst as usize);
-    });
+    // Only rank zero has been collected. Publication must consume the other reply.
+    tx1.send(Ok(WorkerResult::Tokens {
+        tokens: Vec::new(),
+        logprobs: None,
+        lookahead_launched: false,
+    }))
+    .unwrap();
+    assert!(finish_standard_tail(&rxs, &mut pending, false, &step));
+    assert!(pending.is_empty());
+    assert!(rxs[1].try_recv().is_err());
     // A step without a published checkpoint can still overlap its tail.
     step.pending_gdn_saves.clear();
     drop(tx1);
     assert!(finish_standard_tail(&rxs, &mut pending, false, &step));
     assert_eq!(pending.pop_front(), Some(PendingAck::StandardTail));
 }
+
+#[path = "single_node_lane_reuse_tests.rs"]
+mod lane_reuse;

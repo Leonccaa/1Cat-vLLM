@@ -597,6 +597,10 @@ impl ContinuousScheduler {
     }
 
     #[inline]
+    pub(crate) fn has_released_gdn_slots(&self) -> bool {
+        !self.pending_released_gdn_slots.is_empty()
+    }
+
     pub(crate) fn take_released_gdn_slots(&mut self) -> Vec<i32> {
         std::mem::take(&mut self.pending_released_gdn_slots)
     }

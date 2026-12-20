@@ -145,15 +145,13 @@ pub(super) fn rank_worker_main(
                 last_restricted = false;
                 main_restricted = part;
             }
-            WorkerCmd::DrainPrimary => {
-                let res = stream_sync(primary_stream)
-                    .and_then(|()| {
-                        if let Some(ref p) = main_restricted {
-                            p.sync()?;
-                        }
-                        Ok(WorkerResult::Synced)
-                    })
-                    .map_err(anyhow::Error::from);
+            WorkerCmd::DrainPrimary(slots) => {
+                let res = rank_worker_aux::drain_before_lane(
+                    primary_stream,
+                    main_restricted.as_ref(),
+                    active.as_mut(),
+                    &slots,
+                );
                 if done_tx.send(res).is_err() {
                     break;
                 }

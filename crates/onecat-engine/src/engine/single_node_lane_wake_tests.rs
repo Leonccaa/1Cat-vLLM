@@ -179,7 +179,7 @@ fn coordinator_lane_only_two_stream_completes_without_poll_bubble() {
             while let Ok(cmd) = cmd_rx.recv() {
                 match cmd {
                     WorkerCmd::Shutdown => break,
-                    WorkerCmd::DrainPrimary => {
+                    WorkerCmd::DrainPrimary(_) => {
                         let _ = done_tx.send(Ok(WorkerResult::Synced));
                     }
                     WorkerCmd::Step(step) => {
@@ -378,7 +378,7 @@ fn rsi0084_inflight_prefill_not_demoted_or_aborted_in_phase_b() {
             while let Ok(cmd) = cmd_rx.recv() {
                 match cmd {
                     WorkerCmd::Shutdown => break,
-                    WorkerCmd::DrainPrimary => {
+                    WorkerCmd::DrainPrimary(_) => {
                         let _ = done_tx.send(Ok(WorkerResult::Synced));
                     }
                     WorkerCmd::Step(step) => {

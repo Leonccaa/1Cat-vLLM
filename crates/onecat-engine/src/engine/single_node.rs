@@ -190,6 +190,11 @@ pub(super) fn coordinator_loop<T: TokenizerDecode + 'static>(
                 };
                 let is_prefill =
                     matches!(&$work, ScheduledWork::Standard(s) if !s.input.is_pure_decode);
+                // Releases already handed to a Main worker must also precede Lane reuse.
+                let releases = match &$work {
+                    ScheduledWork::Standard(s) => !s.released_gdn_slots.is_empty(),
+                    ScheduledWork::MtpRound(s) => !s.released_gdn_slots.is_empty(),
+                };
                 inflight = dispatch_work(
                     $work,
                     &worker_txs,
@@ -203,7 +208,7 @@ pub(super) fn coordinator_loop<T: TokenizerDecode + 'static>(
                     },
                 );
                 if let Some(ref inf) = inflight {
-                    main_dirty.mark(inf.on_primary);
+                    main_dirty.mark(inf.on_primary || releases);
                     if is_prefill || metrics.last_published_running == 0 {
                         metrics.publish(&shared, &scheduler, mtp_steps);
                     }
