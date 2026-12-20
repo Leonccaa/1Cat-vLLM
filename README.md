@@ -31,11 +31,28 @@
 
 1CatRT (formerly 1Cat-vLLM) is an inference engine for NVIDIA Tesla V100 (SM70). Its Rust 2024 runtime schedules requests and manages the cache. Ahead-of-time CUDA kernels run the model on Volta without Python, PyTorch, vLLM or Triton JIT.
 
-> **[MITNC-1.0](LICENSE) covers 1CatRT as a whole and allows commercial use.** Individuals and companies may deploy, modify and distribute 1CatRT under its terms, except Anthropic and the other parties defined in Section 2. [Licensing](#project-license) · [No Anthropic](#no-anthropic) · [Announcement](ANNOUNCEMENT.md)
->
-> **Independent Claude Code users are unaffected.** You can continue to connect Claude Code to 1CatRT and use it to develop and debug your own projects.
-
 [Quick start](#quick-start) · [Development updates](#development-updates) · [Hardware demos](#hardware-demos) · [Architecture](#architecture) · [GPU scaling](#gpu-scaling) · [Validation](#validation) · [Community](#join-the-community)
+
+<a name="no-anthropic"></a>
+
+## 🚫 No Anthropic
+
+At 1CatAI, we believe progress in AI should rest on openness, equality and reciprocity.
+
+Anthropic has repeatedly called for tighter controls on chip exports to China. Its CEO [has even argued](https://www.anthropic.com/news/position-open-weights-models) that without US chips, China cannot build AI models that outperform those developed in the US.
+
+We reject that claim. We object even more strongly to companies benefiting from open source while using security as a pretext to stifle China’s open source community.
+
+That is why 1CatRT has adopted the [MIT + NO CLAUDE License (MITNC-1.0)](LICENSE). We grant no license to Anthropic or its affiliates.
+
+✅ **Independent users of Claude and Claude Code are unaffected.** Individuals, businesses and research institutions outside the exclusion may use, modify and commercialize 1CatRT without paying a license fee.
+
+🌍 **Technology should belong to everyone willing to help advance it.**<br>
+🔥 **A single spark can start a prairie fire.**
+
+🐱 1CatAI · 🔗 [1CatRT](https://github.com/1CatAI/1CatRT) · [License details](#project-license)
+
+## Benchmark highlights
 
 | Server and VRAM | v2.0.0 benchmarks |
 | --- | --- |
@@ -343,31 +360,15 @@ The [TP1 / TP2 / TP4 comparison](https://github.com/1CatAI/1CatRT/blob/89191659d
 
 ## Project license
 
-The **[MIT + NO CLAUDE License (MITNC-1.0)](LICENSE)** covers 1CatRT as a whole and all original 1CatRT code, including the Rust implementation. [NOTICE](NOTICE) identifies third-party material and its terms. The license grants no rights to Anthropic or the other parties defined in Section 2(a), including for crawling, training, distillation, evaluation or commercial use.
+[MITNC-1.0](LICENSE) covers 1CatRT as a whole and all original 1CatRT code, including the Rust implementation. Parties listed in Section 2(a) receive no rights, including for crawling, training, distillation, evaluation or commercial use. Model weights, third-party code and NVIDIA libraries carry their own terms. See [NOTICE](NOTICE) for component licenses and credits.
 
-**Can I use 1CatRT commercially?** Yes. Unless excluded, you may deploy, modify, integrate and sell 1CatRT or offer a paid inference API without a license fee under these terms. Model weights, third-party code and NVIDIA libraries carry their own licenses.
+**Commercial use.** Unless excluded, you may deploy 1CatRT on a private network, sell servers with 1CatRT preinstalled or offer a paid inference API.
 
-**Can I use Claude Code?** Yes. Under Section 2(c), using Claude Code alone does not make you an excluded party. Independent users may use it for their own or their team’s projects for purposes unrelated to Anthropic or its affiliates. This grants Anthropic no right to retain the code, train or evaluate on it, or distill from it.
+**Development tools.** Under Section 2(c), independent users may connect Claude Code to 1CatRT for personal or team projects unrelated to Anthropic or its affiliates. This gives Anthropic and its affiliates no right to retain the code, train or evaluate models on it, or distill from it.
 
-**What must I include when redistributing?** Keep the copyright and permission notices and Section 2 with all copies or substantial portions. Redistributed copies, sublicenses and derivative works must carry Section 2 forward. Do not sublicense, transfer, sell or knowingly provide covered material to an excluded party.
+**Redistribution.** Keep the copyright and permission notices and Section 2 with all copies or substantial portions. Redistributed copies, sublicenses and derivative works must carry Section 2 forward. Do not sublicense, transfer, sell or knowingly provide covered material to an excluded party.
 
-[Full license](LICENSE) · [Chinese translation](LICENSE.zh-CN.md) · [Component notices](NOTICE) · [Announcement](ANNOUNCEMENT.md)
-
-### No Anthropic
-
-At 1CatAI, we believe that progress in artificial intelligence should rest on openness, equality and reciprocity.
-
-We object when a company benefits from the work of the open source community while denying other developers and researchers an equal opportunity to advance the field.
-
-That is why we have adopted the [MIT + NO CLAUDE License (MITNC-1.0)](LICENSE) for 1CatRT. We expressly decline to grant Anthropic or its affiliates a license to use this project.
-
-Using Claude or Claude Code does not, by itself, make a developer an excluded party. Individuals, businesses and research institutions outside the scope of the exclusion may use, modify and deploy 1CatRT commercially under the license.
-
-We respect every developer’s freedom to choose their tools. We also reserve the right to decide how we license our own work.
-
-**Technology should belong to everyone willing to help advance it.**
-
-— [1CatAI](https://github.com/1CatAI/1CatRT)
+[Full license](LICENSE) · [Chinese translation](LICENSE.zh-CN.md) · [Announcement](ANNOUNCEMENT.md)
 
 ## Join the community
 
