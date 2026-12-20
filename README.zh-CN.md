@@ -31,7 +31,7 @@
 
 1CatRT（原 1Cat-vLLM）是为 NVIDIA Tesla V100（SM70）打造的推理引擎。Rust 2024 负责调度与缓存，预编译的 CUDA 内核在 Volta 上执行推理。运行时无需 Python、PyTorch、vLLM 或 Triton JIT。
 
-> **1CatRT 整体采用 [MITNC-1.0](LICENSE)，源码公开，允许商用。** 除 Anthropic 及第 2 条列明的相关主体外，个人和企业均可按许可免费部署、修改和分发 1CatRT。[许可说明](#项目许可) · [项目公告](ANNOUNCEMENT.zh-CN.md)
+> **1CatRT 整体采用 [MITNC-1.0](LICENSE)，源码公开，允许商用。** 除 Anthropic 及第 2 条列明的相关主体外，个人和企业均可按许可免费部署、修改和分发 1CatRT。[许可说明](#项目许可) · [No Anthropic](#no-anthropic) · [项目公告](ANNOUNCEMENT.zh-CN.md)
 >
 > **普通 Claude Code 用户不受影响。** 你可以继续用 Claude Code 连接 1CatRT，开发和调试自己的项目。
 
@@ -352,6 +352,22 @@ Qwen4-35B-A3B NVFP4 搭配 DFlash2，上下文从 8K 增至 512K，每轮解码�
 **分发时要保留什么？** 作品副本或其实质部分须附版权声明、许可声明和第 2 条。再分发、再许可和衍生作品须延续第 2 条的限制。不得向被排除方再许可、转让、出售或在明知对方身份的情况下提供受限材料。
 
 [英文原文](LICENSE) · [中文参考译文](LICENSE.zh-CN.md) · [随附组件与署名](NOTICE) · [许可公告](ANNOUNCEMENT.zh-CN.md)
+
+### No Anthropic
+
+一猫相信，人工智能技术的进步应当建立在开放、平等和互惠的基础之上。
+
+我们反对任何一家公司在享受开源社区技术成果的同时，限制其他开发者和研究者获得同等的技术发展机会。
+
+因此，1CatRT 正式采用 [MIT + NO CLAUDE（MITNC-1.0）许可协议](LICENSE)，明确拒绝向 Anthropic 及其关联实体授予本项目的使用许可。
+
+此项限制不针对选择使用 Claude 或 Claude Code 的普通开发者，也不影响协议排除范围之外的个人、企业及科研机构正常使用、二次开发和商业部署。
+
+我们尊重每一位开发者选择工具的自由，也保留决定自身技术成果授权范围的权利。
+
+**技术应当属于所有愿意共同推动它进步的人。**
+
+— [一猫之下 · 1CatAI](https://github.com/1CatAI/1CatRT)
 
 ## 加入社区
 

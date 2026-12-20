@@ -31,7 +31,7 @@
 
 1CatRT (formerly 1Cat-vLLM) is an inference engine for NVIDIA Tesla V100 (SM70). Its Rust 2024 runtime schedules requests and manages the cache. Ahead-of-time CUDA kernels run the model on Volta without Python, PyTorch, vLLM or Triton JIT.
 
-> **[MITNC-1.0](LICENSE) covers 1CatRT as a whole and allows commercial use.** Individuals and companies may deploy, modify and distribute 1CatRT under its terms, except Anthropic and the other parties defined in Section 2. [Licensing](#project-license) · [Announcement](ANNOUNCEMENT.md)
+> **[MITNC-1.0](LICENSE) covers 1CatRT as a whole and allows commercial use.** Individuals and companies may deploy, modify and distribute 1CatRT under its terms, except Anthropic and the other parties defined in Section 2. [Licensing](#project-license) · [No Anthropic](#no-anthropic) · [Announcement](ANNOUNCEMENT.md)
 >
 > **Independent Claude Code users are unaffected.** You can continue to connect Claude Code to 1CatRT and use it to develop and debug your own projects.
 
@@ -352,6 +352,22 @@ The **[MIT + NO CLAUDE License (MITNC-1.0)](LICENSE)** covers 1CatRT as a whole 
 **What must I include when redistributing?** Keep the copyright and permission notices and Section 2 with all copies or substantial portions. Redistributed copies, sublicenses and derivative works must carry Section 2 forward. Do not sublicense, transfer, sell or knowingly provide covered material to an excluded party.
 
 [Full license](LICENSE) · [Chinese translation](LICENSE.zh-CN.md) · [Component notices](NOTICE) · [Announcement](ANNOUNCEMENT.md)
+
+### No Anthropic
+
+At 1CatAI, we believe that progress in artificial intelligence should rest on openness, equality and reciprocity.
+
+We object when a company benefits from the work of the open source community while denying other developers and researchers an equal opportunity to advance the field.
+
+That is why we have adopted the [MIT + NO CLAUDE License (MITNC-1.0)](LICENSE) for 1CatRT. We expressly decline to grant Anthropic or its affiliates a license to use this project.
+
+Using Claude or Claude Code does not, by itself, make a developer an excluded party. Individuals, businesses and research institutions outside the scope of the exclusion may use, modify and deploy 1CatRT commercially under the license.
+
+We respect every developer’s freedom to choose their tools. We also reserve the right to decide how we license our own work.
+
+**Technology should belong to everyone willing to help advance it.**
+
+— [1CatAI](https://github.com/1CatAI/1CatRT)
 
 ## Join the community
 
