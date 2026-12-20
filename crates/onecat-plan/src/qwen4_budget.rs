@@ -34,14 +34,43 @@ pub(crate) fn evaluate_qwen4_single(
 ) -> CandidateEval {
     let (spec_policy, mtp_steps) = spec_budget;
     let requested_bytes = ((total_vram_bytes as f64) * f64::from(config.gpu_memory_util)) as u64;
-    let usable_vram_bytes = requested_bytes.min(free_vram_bytes);
+    let tp = config.tp_size.max(1);
+    let num_gdn_layers = model_cfg.num_gdn_layers();
+    let num_kv_layers = model_cfg.num_kv_layers().div_ceil(config.pp_size.max(1));
+    let has_qsa_indexer = pack_probe.map_or(model_cfg.has_qsa_layers(), |p| p.has_qsa_indexer);
+    // On tight <24 GiB GPUs (#1930, #1951), reserve physical VRAM for post-query CUDA/cuBLAS/Comm
+    // init + post-KV unbudgeted decode packs (m8 attn/GDN, sw_packed, SamplerBuffers) + 768 MiB
+    // runtime churn headroom so `plan` stays aligned with post-load `buffers.rs` and never pushes
+    // 16 GiB cards to 98% physical occupancy at `--gpu-memory-util 0.90`.
+    let tight_vram_cap = if total_vram_bytes > 0 && total_vram_bytes < 24 * GIB {
+        let gdn_qkv = model_cfg.gdn_qkv_dim() / tp;
+        let gdn_v = model_cfg.gdn_v_dim() / tp;
+        let h = model_cfg.hidden_size;
+        let q_dim = (model_cfg.num_attention_heads / tp).max(1) * model_cfg.head_dim;
+        let kv_dim = (model_cfg.num_key_value_heads / tp).max(1) * model_cfg.head_dim;
+        let idx_dim = if has_qsa_indexer { 256 } else { 0 };
+        let attn_m8 = (num_gdn_layers as u64) * (((gdn_qkv + 2 * gdn_v) * h + 128 * 1024) as u64)
+            + (num_kv_layers as u64)
+                * (((3 * q_dim + 2 * kv_dim + idx_dim) * h + 128 * 1024) as u64);
+        let sw_pack =
+            ((num_kv_layers + num_gdn_layers) as u64) * ((4 / tp).clamp(1, 4) as u64) * MIB;
+        // Post-query CUDA/cuBLAS/Comm init (~350 MiB) + SamplerBuffers/Comm warmup (280 MiB) + 768 MiB margin.
+        let fixed_reserve = (350 + 280 + 768) * MIB;
+        free_vram_bytes.saturating_sub(
+            attn_m8
+                .saturating_add(sw_pack)
+                .saturating_add(fixed_reserve),
+        )
+    } else {
+        free_vram_bytes
+    };
+    let usable_vram_bytes = requested_bytes.min(tight_vram_cap);
 
     let has_dflash2 = spec_policy == SpecAccelPolicy::DFlash2Parallel && mtp_steps > 0;
     let use_hc = pack_probe.map_or(
         model_cfg.num_experts >= 512 || model_cfg.has_qsa_layers(),
         |p| p.use_hc,
     );
-    let has_qsa_indexer = pack_probe.map_or(model_cfg.has_qsa_layers(), |p| p.has_qsa_indexer);
     let mtp_kv_layers = if mtp_steps == 0 || has_dflash2 {
         0
     } else if let Some(p) = pack_probe
@@ -57,7 +86,6 @@ pub(crate) fn evaluate_qwen4_single(
         None => estimate_qwen4_weights_bytes(config, model_cfg, has_dflash2, mtp_kv_layers, use_hc),
     };
 
-    let tp = config.tp_size.max(1);
     let max_batch = config.max_concurrency.max(1);
     let spec_batch_cap = if total_vram_bytes >= 24 * GIB { 64 } else { 32 };
     let spec_max_batch = if mtp_steps > 0 {
@@ -75,8 +103,6 @@ pub(crate) fn evaluate_qwen4_single(
     let gdn_v_local = model_cfg.linear_num_value_heads / tp;
     let gdn_qkv_local = 2 * gdn_k_local * model_cfg.linear_key_head_dim
         + gdn_v_local * model_cfg.linear_value_head_dim;
-    let num_gdn_layers = model_cfg.num_gdn_layers();
-    let num_kv_layers = model_cfg.num_kv_layers().div_ceil(config.pp_size.max(1));
     let gdn_slot_bytes = gdn_slot_bytes_per_rank(model_cfg, tp);
 
     let replay_eligible = mtp_steps > 0

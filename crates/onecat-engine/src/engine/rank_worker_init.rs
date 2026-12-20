@@ -787,15 +787,10 @@ mod tests {
 
     #[test]
     fn resolve_spec_capture_widths_respects_track_a_and_sanitizes_track_b() {
-        assert!(resolve_spec_capture_widths(0, true, vec![7, 3, 1]).is_empty());
-        assert_eq!(
-            resolve_spec_capture_widths(7, false, vec![7, 3, 1]),
-            vec![7]
-        );
-        assert_eq!(
-            resolve_spec_capture_widths(7, true, vec![1, 7, 3, 3, 0, 9]),
-            vec![7, 3, 1]
-        );
-        assert_eq!(resolve_spec_capture_widths(4, true, vec![]), vec![4]);
+        let f = resolve_spec_capture_widths;
+        assert!(f(0, true, vec![7, 3, 1]).is_empty());
+        assert_eq!(f(7, false, vec![7, 3, 1]), [7]);
+        assert_eq!(f(7, true, vec![1, 7, 3, 3, 0, 9]), [7, 3, 1]);
+        assert_eq!(f(4, true, vec![]), [4]);
     }
 }

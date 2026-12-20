@@ -35,12 +35,14 @@ fn cli_phase1_commercial_defaults_and_flags_parse() {
             no_spec_dynamic,
             otel_endpoint,
             max_concurrency,
+            request_timeout_s,
             ..
         } => {
             assert_eq!(hicache_gb, 0.0);
             assert!(!no_spec_dynamic);
             assert!(otel_endpoint.is_none());
             assert_eq!(max_concurrency, None);
+            assert_eq!(request_timeout_s, 3000);
         }
         other => panic!("expected Serve, got {other:?}"),
     }
@@ -110,11 +112,16 @@ fn cli_phase1_commercial_defaults_and_flags_parse() {
     ])
     .unwrap();
     match router.command {
-        Commands::Router { tokenizer, .. } => {
+        Commands::Router {
+            tokenizer,
+            request_timeout_s,
+            ..
+        } => {
             assert_eq!(
                 tokenizer,
                 Some(PathBuf::from("/models/qwen/tokenizer.json"))
             );
+            assert_eq!(request_timeout_s, 3000);
         }
         other => panic!("expected Router, got {other:?}"),
     }

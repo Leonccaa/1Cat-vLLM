@@ -197,8 +197,10 @@ pub(in crate::engine) fn execute_sparse_spec_rejection_masked(
         };
         if guard.as_ref().is_none_or(|b| b.len() < need_bytes) {
             if guard.is_some() {
-                // Drain in-flight async collectives on non-zero ranks before freeing old storage.
+                // Drain in-flight async collectives before freeing old storage so peak VRAM never
+                // holds both the old and grown buffers simultaneously on tight 16 GiB GPUs.
                 stream_sync(stream)?;
+                *guard = None;
             }
             *guard = Some(sess.alloc_buffer(need_bytes)?);
         }

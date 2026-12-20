@@ -411,20 +411,21 @@ pub(super) fn pack_hc_and_attn_weights(
 ) -> Result<()> {
     // Pack HC weights only when `use_hc` is enabled; still pack GDN & Attention INT8-QPN8
     // decode weights for non-HC models (Qwen3.5/3.6-MoE).
-    // On tight <24 GiB PCIe cards without TP4 NVLink full mesh (#1930), skip the ~658 MiB
-    // optional `pack_hc_m8` copy (`hc.rs` falls back cleanly to cuBLAS `hc_mix_fast`) and guard
-    // optional INT8-QPN8 decode packs against live free VRAM headroom so startup never OOMs.
+    // On tight <24 GiB PCIe/non-1hop cards (#1930), skip the ~658 MiB optional `pack_hc_m8` copy
+    // (`hc.rs` falls back cleanly to cuBLAS `hc_mix_fast`). On ALL <24 GiB cards (including 16 GiB
+    // NVLink, #1951), guard optional INT8-QPN8 decode packs against live free VRAM headroom so
+    // startup and eager graph capture never OOM.
     let use_hc_1hop = tp_size == 4 && nvlink_full_mesh;
-    let tight_vram_non_1hop =
-        !use_hc_1hop && total_vram_bytes > 0 && total_vram_bytes < 24 * 1024 * 1024 * 1024;
+    let tight_vram = total_vram_bytes > 0 && total_vram_bytes < 24 * 1024 * 1024 * 1024;
+    let skip_opt_hc_m8 = !use_hc_1hop && tight_vram;
     let has_opt_m8_headroom = |needed_bytes: usize| -> bool {
-        if !tight_vram_non_1hop {
+        if !tight_vram {
             return true;
         }
         onecat_ops::runtime::device_query(sess.device_id())
             .ok()
             .is_none_or(|info| {
-                (info.free_vram_bytes as usize) >= needed_bytes.saturating_add(384 * 1024 * 1024)
+                (info.free_vram_bytes as usize) >= needed_bytes.saturating_add(512 * 1024 * 1024)
             })
     };
 
@@ -533,7 +534,7 @@ pub(super) fn pack_hc_and_attn_weights(
     if use_hc && let Some(ref mut fhc) = *final_hc {
         if use_hc_1hop {
             pack_hc_1hop(fhc)?;
-        } else if !tight_vram_non_1hop {
+        } else if !skip_opt_hc_m8 {
             pack_hc_m8(fhc)?;
         }
     }
@@ -543,14 +544,14 @@ pub(super) fn pack_hc_and_attn_weights(
             if let Some(ref mut ahc) = layer.attn_hc {
                 if use_hc_1hop {
                     pack_hc_1hop(ahc)?;
-                } else if !tight_vram_non_1hop {
+                } else if !skip_opt_hc_m8 {
                     pack_hc_m8(ahc)?;
                 }
             }
             if let Some(ref mut mhc) = layer.mlp_hc {
                 if use_hc_1hop {
                     pack_hc_1hop(mhc)?;
-                } else if !tight_vram_non_1hop {
+                } else if !skip_opt_hc_m8 {
                     pack_hc_m8(mhc)?;
                 }
             }

@@ -437,3 +437,69 @@ fn issue_1930_tp4_16gb_pcie_skips_hc_m8_and_budgets_kv_cleanly() {
         pcie16.runtime_and_scratch_bytes + 512 * mib <= pcie32_charge.runtime_and_scratch_bytes
     );
 }
+
+#[test]
+fn issue_1951_16gb_nvlink_reserves_post_kv_m8_and_runtime_safety_margin() {
+    let mib = 1024 * 1024usize;
+    let total_16gb_ecc = 16_150 * mib;
+    let arena = 8_274 * mib;
+    let mut args = Qwen4KvBudgetArgs {
+        usable_vram_bytes: (total_16gb_ecc * 9) / 10,
+        total_vram_bytes: total_16gb_ecc,
+        nvlink_full_mesh: true,
+        arena_bytes: arena,
+        tp_size: 4,
+        dcp_size: 2,
+        vocab_size: 248_320,
+        hidden_size: 2048,
+        local_q_heads: 4,
+        local_kv_heads: 1,
+        head_dim: 256,
+        block_size: 16,
+        kv_codec: KvCodecKind::Int8PerTokenHead,
+        top_k: 8,
+        use_hc: true,
+        num_kv_layers: 10,
+        num_gdn_layers: 30,
+        has_qsa_indexer: true,
+        qsa_page_size_idx: 4,
+        qsa_indexer_dim: 128,
+        gdn_k_heads_local: 4,
+        gdn_v_heads_local: 8,
+        gdn_k_head_dim: 128,
+        gdn_v_head_dim: 128,
+        gdn_conv_kernel: 4,
+        phys_gdn_slots: 12,
+        enable_prefix_cache: true,
+        prefix_ratio: onecat_plan::DEFAULT_PREFIX_STATE_VRAM_RATIO,
+        max_step_tokens: 2048,
+        max_batch: 4,
+        spec_steps: 4,
+        spec_rbuf_nmax: 4,
+        df_kv_per_block: 0,
+        has_dflash2: false,
+        mtp_kv_layers: 1,
+        min_prepack_workspace_bytes: 64 * mib,
+        prefill_lane_reserve_bytes: 710 * mib,
+        min_kv_tokens_for_ctx: 196_608,
+    };
+    let headroom = super::post_kv_physical_headroom_bytes(&args);
+    // Must cover ~325 MiB attn/GDN m8 packs + 40 MiB sw_packed + 280 MiB sampler/comm + 768 MiB margin.
+    assert!(
+        headroom >= 1380 * mib && headroom <= 1550 * mib,
+        "got {} MiB",
+        headroom / mib
+    );
+    // Simulate post-load free VRAM on 16GB ECC-ON card after ~600 MiB CUDA/Comm ctx + arena.
+    let free_after_load = total_16gb_ecc - arena - 600 * mib;
+    let live_cap = arena + free_after_load.saturating_sub(headroom);
+    assert!(live_cap < args.usable_vram_bytes);
+    args.usable_vram_bytes = args.usable_vram_bytes.min(live_cap);
+    let res = compute_qwen4_kv_budget(&args);
+    let kv_tokens = res.total_kv_blocks.saturating_sub(1) * 16;
+    assert!(
+        kv_tokens >= 3 * 196_608,
+        "4x16GB NVLink INT8 must still hold >=3x 196K context after safety headroom, got {kv_tokens}"
+    );
+    assert!(res.prefix_gdn_slots >= 8);
+}

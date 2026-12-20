@@ -459,8 +459,8 @@ pub(crate) enum Commands {
         /// Maximum concurrent in-flight/queued requests before HTTP 429 rejection (default: 256).
         #[arg(long, default_value_t = 256)]
         max_queue_depth: usize,
-        /// Per-request generation timeout in seconds before HTTP 504 cancellation (default: 600).
-        #[arg(long, default_value_t = 600)]
+        /// Per-request generation timeout in seconds before HTTP 504 cancellation (default: 3000).
+        #[arg(long, default_value_t = 3000)]
         request_timeout_s: u64,
         /// Preload one or more LoRA adapters at startup (`NAME=PATH`, repeatable).
         #[arg(long = "lora", value_name = "NAME=PATH")]
@@ -505,8 +505,8 @@ pub(crate) enum Commands {
         /// Maximum HTTP request body size in MiB (default: 32).
         #[arg(long, default_value_t = 32)]
         max_body_mb: usize,
-        /// Upstream proxy request timeout in seconds (default: 600).
-        #[arg(long, default_value_t = 600)]
+        /// Upstream proxy request timeout in seconds (default: 3000).
+        #[arg(long, default_value_t = 3000)]
         request_timeout_s: u64,
     },
 }

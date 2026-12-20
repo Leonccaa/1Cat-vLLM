@@ -634,6 +634,30 @@ fn issue_1930_4x16gb_pcie_plan_fits_and_occupied_vram_oom_reports_free_breakdown
     assert!(err.contains("insufficient VRAM for KV cache"), "{err}");
     assert!(err.contains("free"), "{err}");
     assert!(err.contains("another process"), "{err}");
+
+    // #1951: 4x16GB NVLink ECC-ON (16,150 MiB total) at --gpu-memory-util 0.90 must cap
+    // usable_vram_bytes below raw 0.90*total to reserve CUDA ctx + post-KV m8 packs + 1 GiB
+    // runtime safety headroom, while still holding >= 3x 196K INT8 KV context.
+    let mut hw_nv16 = v100_16gb(4);
+    for d in &mut hw_nv16 {
+        d.total_vram_bytes = 16_150 * MIB;
+        d.free_vram_bytes = 15_850 * MIB;
+    }
+    let nv16_cfg = EngineConfig {
+        tp_size: 4,
+        max_context: 196_608,
+        max_concurrency: 4,
+        kv_codec: KvCodecKind::Int8PerTokenHead,
+        mtp_steps: 4,
+        ..EngineConfig::default()
+    };
+    let nv16_plan = SM70ExecutionPlan::resolve(&nv16_cfg, &hw_nv16, &qwen4_35b_cfg(true)).unwrap();
+    assert!(
+        nv16_plan.vram.usable_vram_bytes <= 14_150 * MIB,
+        "16GB NVLink usable budget must reserve >=1.7 GiB physical headroom, got {} MiB",
+        nv16_plan.vram.usable_vram_bytes / MIB
+    );
+    assert!(nv16_plan.vram.kv_capacity_tokens >= 3 * 196_608);
 }
 
 #[test]

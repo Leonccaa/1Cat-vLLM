@@ -201,7 +201,7 @@ docker run --gpus all --ipc=host \
 
 - `--api-key <SECRET>`：启用 `Authorization: Bearer` / `x-api-key` 鉴权（`/health`、`/ready`、`/metrics` 免鉴权）
 - `--cors-allow-origin none`（或显式域名）：关闭默认 `*` CORS
-- `--max-body-mb 32` / `--max-queue-depth 256` / `--request-timeout-s 600`：保护服务免受请求队列与内存耗尽
+- `--max-body-mb 32` / `--max-queue-depth 256` / `--request-timeout-s 3000`：保护服务免受请求队列与内存耗尽
 - 多模态媒体默认禁止本地 `file://` 读取与私网 SSRF（仅在受控目录下按需配置 `--allowed-local-media-path`）
 
 ### 上线前验收与基准测试
