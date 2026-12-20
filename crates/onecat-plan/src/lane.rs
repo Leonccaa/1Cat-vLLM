@@ -41,6 +41,9 @@ pub struct PrefillLanePlan {
     pub full_sms: i32,
     pub chunk_restricted: usize,
     pub chunk_full: usize,
+    /// Start a lone prompt on the wider main path until competing work arrives.
+    #[serde(default)]
+    pub prefer_main_when_idle: bool,
     pub max_concurrent_jobs: usize,
     pub estimated_vram_reserve_bytes: usize,
     pub disabled_reason: Option<String>,
@@ -144,6 +147,7 @@ impl PrefillLanePlan {
             full_sms,
             chunk_restricted: DEFAULT_CHUNK_RESTRICTED,
             chunk_full: DEFAULT_CHUNK_FULL,
+            prefer_main_when_idle: false,
             max_concurrent_jobs: DEFAULT_MAX_CONCURRENT_JOBS,
             estimated_vram_reserve_bytes,
             disabled_reason,
@@ -348,6 +352,16 @@ impl PrefillLanePlan {
         }
     }
 
+    /// The private runner and its communicator have not been allocated yet.
+    pub fn apply_capture_budget(&mut self, rank: usize, free_bytes: u64) {
+        let reserve = self.estimated_vram_reserve_bytes;
+        if self.enabled && free_bytes < reserve as u64 {
+            self.disable(format!(
+                "rank {rank} has {free_bytes} bytes free after graph capture, below lane reserve {reserve}"
+            ));
+        }
+    }
+
     /// Marks the plan disabled with an explicit reason and zeroes its VRAM reserve.
     pub fn disable(&mut self, reason: impl Into<String>) {
         self.enabled = false;
@@ -479,6 +493,17 @@ mod tests {
     use super::*;
 
     const GIB: u64 = 1024 * 1024 * 1024;
+
+    #[test]
+    fn lane_reserve_must_still_fit_after_capture() {
+        let mut plan = PrefillLanePlan::resolve(80, 7, 0, 8 * GIB, 4, true, 8, true);
+        let reserve = plan.estimated_vram_reserve_bytes as u64;
+        plan.apply_capture_budget(0, reserve);
+        assert!(plan.enabled);
+        plan.apply_capture_budget(2, reserve - 1);
+        assert!(!plan.enabled);
+        assert!(plan.disabled_reason.unwrap().contains("rank 2"));
+    }
 
     #[test]
     fn v100_80sm_48_32_partition_and_defaults() {

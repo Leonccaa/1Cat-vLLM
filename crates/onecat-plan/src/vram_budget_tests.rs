@@ -635,3 +635,58 @@ fn issue_1930_4x16gb_pcie_plan_fits_and_occupied_vram_oom_reports_free_breakdown
     assert!(err.contains("free"), "{err}");
     assert!(err.contains("another process"), "{err}");
 }
+
+#[test]
+fn compact_lane_reclaims_kv_without_changing_main_chunk_or_topology() {
+    let mut hw = v100_ecc_on_32gb(4);
+    let model = flash_next_model_cfg();
+    let cfg = EngineConfig {
+        tp_size: 4,
+        max_concurrency: 8,
+        max_context: 32768,
+        gpu_memory_util: 0.956,
+        kv_codec: KvCodecKind::Int8PerTokenHead,
+        ..EngineConfig::default()
+    };
+    let resolve = |hw: &[DeviceInfo], compact_prefill_lane| {
+        let scheduler = crate::SchedulerPolicyConfig {
+            compact_prefill_lane,
+            ..Default::default()
+        };
+        SM70ExecutionPlan::resolve_with_scheduler_config(&cfg, hw, &model, true, scheduler).unwrap()
+    };
+    let base = resolve(&hw, false);
+    let compact = resolve(&hw, true);
+    assert_eq!(base.prefill_lane.chunk_full, 4096);
+    assert_eq!(compact.prefill_chunk, base.prefill_chunk);
+    assert_eq!(compact.prefill_lane.chunk_full, 1024);
+    assert_eq!(compact.prefill_lane.chunk_restricted, 512);
+    assert_eq!(compact.prefill_lane.decode_reserved_sms(), 64);
+    assert!(compact.prefill_lane.prefer_main_when_idle);
+    assert!(compact.vram.num_kv_blocks > base.vram.num_kv_blocks);
+
+    hw[1].nvlink_peers_mask = 0;
+    let fallback = resolve(&hw, true);
+    assert!(!fallback.prefill_lane.enabled);
+    assert_eq!(fallback.prefill_lane, resolve(&hw, false).prefill_lane);
+}
+
+#[test]
+fn compact_lane_preserves_wider_restricted_chunks_and_explicit_small_caps() {
+    let gpu = &v100_ecc_on_32gb(1)[0];
+    let model = qwen35_27b_nvfp4_cfg();
+    let cfg = EngineConfig {
+        tp_size: 1,
+        ..Default::default()
+    };
+    let policy = crate::lane_policy::LanePolicy {
+        nvlink_full_mesh: true,
+        compact: true,
+    };
+    let plan = policy.resolve(&cfg, gpu, &model, 4096, 16 * GIB);
+    assert!(plan.enabled);
+    assert_eq!((plan.chunk_full, plan.chunk_restricted), (2048, 2048));
+    let small = policy.resolve(&cfg, gpu, &model, 512, 16 * GIB);
+    assert_eq!((small.chunk_full, small.chunk_restricted), (512, 512));
+    assert!(!small.prefer_main_when_idle);
+}

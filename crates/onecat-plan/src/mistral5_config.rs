@@ -16,8 +16,8 @@ use crate::compute_dynamic_prefix_gdn_slots_plan;
 use crate::config::EngineConfig;
 use crate::lane::{
     LANE_ACTIVATION_SCRATCH_BYTES, LANE_COMM_STAGING_BYTES, LANE_CUBLAS_HANDLE_BYTES,
-    PrefillLanePlan,
 };
+use crate::lane_policy::LanePolicy;
 use crate::model_config::{LayerKind, ModelConfig, ModelFamily, ModelSources, QuantScheme};
 use crate::vram_budget::{
     CandidateEval, GIB, MIB, TIGHT_POST_BASE_BYTES, bytes_per_linear_param,
@@ -382,12 +382,12 @@ pub(crate) fn estimate_mistral5_lane_reserve_bytes(
 pub(crate) fn evaluate_mistral5_single(
     config: &EngineConfig,
     model_cfg: &ModelConfig,
-    hw: (&DeviceInfo, bool, u64, u64),
+    hw: (&DeviceInfo, LanePolicy, u64, u64),
     args: (SpecAccelPolicy, usize, usize, usize),
     pack_probe: Option<OnecwPackProbe>,
     prefix_ratio: f32,
 ) -> CandidateEval {
-    let (first_gpu, nvlink_full_mesh, total_vram, free_vram) = hw;
+    let (first_gpu, lane_policy, total_vram, free_vram) = hw;
     let (spec_policy, mtp_steps, dcp_size, prefill_chunk) = args;
     let usable = (((total_vram as f64) * f64::from(config.gpu_memory_util)) as u64).min(free_vram);
     let mtp_kv_l = if mtp_steps == 0 || spec_policy == SpecAccelPolicy::DFlash2Parallel {
@@ -436,15 +436,7 @@ pub(crate) fn evaluate_mistral5_single(
     let free_before = usable
         .saturating_sub(weights.saturating_add(base_gdp))
         .saturating_sub(scratch);
-    let mut lane_cfg = config.clone();
-    lane_cfg.prefill_chunk = prefill_chunk;
-    let lane = PrefillLanePlan::resolve_for_plan(
-        &lane_cfg,
-        first_gpu,
-        model_cfg,
-        nvlink_full_mesh,
-        free_before,
-    );
+    let lane = lane_policy.resolve(config, first_gpu, model_cfg, prefill_chunk, free_before);
     let (lane_res, lane_gdp) = if lane.enabled {
         (
             lane.estimated_vram_reserve_bytes as u64,

@@ -487,6 +487,16 @@ fn budgets_realistic_4x32gb_and_4x16gb_vram_and_exact_kv_indexer_bytes() {
     assert_eq!(lane32.chunk_full, 4096);
     assert_eq!(lane32.chunk_restricted, 2048);
 
+    let compact = crate::lane_policy::LanePolicy {
+        nvlink_full_mesh: true,
+        compact: true,
+    }
+    .resolve(&cfg_c64, &hw32[0], &mxfp4, 4096, 8 * GIB);
+    assert!(compact.enabled && compact.prefer_main_when_idle);
+    assert_eq!(compact.chunk_full, 2048);
+    assert_eq!(compact.chunk_restricted, lane32.chunk_restricted);
+    assert!(compact.estimated_vram_reserve_bytes < lane32.estimated_vram_reserve_bytes);
+
     let cfg_cap1024 = EngineConfig {
         prefill_chunk: 1024,
         ..cfg_c64.clone()

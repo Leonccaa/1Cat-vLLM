@@ -31,6 +31,10 @@ pub(crate) struct SchedulerCliArgs {
     /// Disaggregated Prefill/Decode cluster role: `colocated` (default), `prefill`, or `decode`.
     #[arg(long, default_value = "colocated")]
     pub(crate) pd_role: String,
+    /// Reduce private Mini-PD scratch and start a lone long prompt on the main stream.
+    /// Keeps the existing hardware requirements and restricted chunk size.
+    #[arg(long)]
+    pub(crate) compact_prefill_lane: bool,
 }
 
 impl SchedulerCliArgs {
@@ -44,6 +48,7 @@ impl SchedulerCliArgs {
             schedule_conservativeness: self.schedule_conservativeness,
             prefix_state_vram_ratio: self.prefix_state_vram_ratio,
             pd_role: PdRole::parse_str(&self.pd_role)?,
+            compact_prefill_lane: self.compact_prefill_lane,
         };
         cfg.validate()?;
         Ok(cfg)
