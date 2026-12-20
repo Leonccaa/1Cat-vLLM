@@ -386,6 +386,7 @@ impl OnecatEngine {
                 kv_host_bytes_per_block,
                 gdn_host_bytes_per_slot,
             )
+            .with_mtp_prefix_next(model_cfg.family.uses_shifted_mtp_prefix(Some(&plan.accel)))
             .with_captured_spec_ks(captured_spec_ks);
 
         let coord_shared = Arc::clone(&shared);

@@ -28,6 +28,7 @@ const FNV_PRIME: u64 = 1099511628211;
 const DOMAIN_TEXT: u8 = 0x01;
 const DOMAIN_IMAGE: u8 = 0x02;
 const DOMAIN_LORA: u8 = 0x03;
+const DOMAIN_NEXT_TOKEN: u8 = 0x04;
 
 /// Eviction rank for unpinned leaves in `evictable_leaves`:
 /// - `0`: Orphan KV leaf on a stateful/hybrid model (`state_count == 0`, cannot be matched anymore).
@@ -142,13 +143,40 @@ impl PrefixKey {
         block_size: usize,
         lora_adapter_hash: u64,
     ) -> Self {
+        Self::from_tokens_with_images_impl(
+            tokens,
+            image_spans,
+            block_size,
+            lora_adapter_hash,
+            false,
+        )
+    }
+
+    /// Keys for KV blocks whose final row also depends on the next raw token ID (shifted MTP).
+    /// `tokens` includes the lookahead; a block without a successor has no key yet.
+    pub fn from_tokens_with_next(
+        tokens: &[i32],
+        image_spans: &[(usize, usize, u64)],
+        block_size: usize,
+        lora_adapter_hash: u64,
+    ) -> Self {
+        Self::from_tokens_with_images_impl(tokens, image_spans, block_size, lora_adapter_hash, true)
+    }
+
+    fn from_tokens_with_images_impl(
+        tokens: &[i32],
+        image_spans: &[(usize, usize, u64)],
+        block_size: usize,
+        lora_adapter_hash: u64,
+        with_next: bool,
+    ) -> Self {
         if block_size == 0 || tokens.len() < block_size {
             return Self::default();
         }
-        if image_spans.is_empty() {
+        if !with_next && image_spans.is_empty() {
             return Self::from_tokens_for_lora(tokens, block_size, lora_adapter_hash);
         }
-        let full = tokens.len() / block_size;
+        let full = (tokens.len() - usize::from(with_next)) / block_size;
         let mut block_hashes = Vec::with_capacity(full);
         let mut parent = root_prefix_seed(lora_adapter_hash);
         for b in 0..full {
@@ -163,6 +191,12 @@ impl PrefixKey {
                     None => PrefixToken::Text(tokens[pos]),
                 };
                 h = hash_prefix_token(h, ptok);
+            }
+            if with_next {
+                h = fnv_byte(h, DOMAIN_NEXT_TOKEN);
+                for byte in tokens[base + block_size].to_le_bytes() {
+                    h = fnv_byte(h, byte);
+                }
             }
             parent = h;
             block_hashes.push(parent);

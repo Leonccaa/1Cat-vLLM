@@ -5,13 +5,13 @@
 use anyhow::Result;
 use onecat_kv::{
     CheckpointTier, HiCachePrefetchOp, HybridCacheTierMetrics, HybridCheckpointLevel,
-    HybridPrefixCache, HybridStateKind, PrefixKey, PrefixL2Match, PrefixMatch, RadixEvictionPolicy,
+    HybridPrefixCache, HybridStateKind, PrefixL2Match, PrefixMatch, RadixEvictionPolicy,
     SparseCheckpointPolicy,
 };
 
 use crate::request::{GenerateRequest, VisionImageInput};
 
-use super::vision_prefix::{common_multimodal_prefix_len, image_spans, last_block_hash_for_prefix};
+use super::vision_prefix::common_multimodal_prefix_len;
 use super::{ContinuousScheduler, SchedulePolicy};
 
 /// Default base periodic checkpoint stride for long hybrid/SWA prefills.
@@ -356,23 +356,12 @@ impl ContinuousScheduler {
         images: &[VisionImageInput],
         tenant: u64,
     ) -> PrefixL2Match {
-        if images.is_empty() {
+        if images.is_empty() && !self.mtp_prefix_next {
             return self
                 .kv_pool
                 .peek_prefix_with_l2_for_lora(prompt_tokens, tenant);
         }
-        let bs = self.kv_pool.block_size();
-        if bs == 0 || prompt_tokens.len() <= bs {
-            return PrefixL2Match::default();
-        }
-        let max_match = (prompt_tokens.len() - 1) / bs;
-        let spans = image_spans(images);
-        let key = PrefixKey::from_tokens_with_images_for_lora(
-            &prompt_tokens[..max_match * bs],
-            &spans,
-            bs,
-            tenant,
-        );
+        let key = self.admission_prefix_key(prompt_tokens, images, tenant, usize::MAX);
         self.kv_pool.peek_prefix_keys_with_l2(key.as_slice())
     }
 
@@ -388,32 +377,12 @@ impl ContinuousScheduler {
     where
         F: FnMut(u64) -> Option<usize>,
     {
-        let bs = self.kv_pool.block_size();
-        let max_match = if max_blocks > 0 && prompt_tokens.len() > bs {
-            ((prompt_tokens.len() - 1) / bs).min(max_blocks)
-        } else {
-            0
-        };
-        let key = if max_match > 0 {
-            if images.is_empty() {
-                PrefixKey::from_tokens_for_lora(&prompt_tokens[..max_match * bs], bs, tenant)
-            } else {
-                let spans = image_spans(images);
-                PrefixKey::from_tokens_with_images_for_lora(
-                    &prompt_tokens[..max_match * bs],
-                    &spans,
-                    bs,
-                    tenant,
-                )
-            }
-        } else {
-            PrefixKey::default()
-        };
+        let key = self.admission_prefix_key(prompt_tokens, images, tenant, max_blocks);
         self.kv_pool.register_sequence_with_l2_key_for_lora(
             seq_id,
             &key,
             prompt_tokens.len(),
-            max_match,
+            key.len(),
             tenant,
             gdn_dst_slot_for_hash,
         )
@@ -721,6 +690,7 @@ impl ContinuousScheduler {
             }
         }
         let has_hybrid = self.hybrid_cache.is_some();
+        let next = usize::from(self.mtp_prefix_next);
         for peer in &mut self.running {
             let peer_prompt = &peer.req.prompt_tokens;
             if peer.req.lora_hash() != tenant || peer_prompt.len() <= bs {
@@ -732,7 +702,11 @@ impl ContinuousScheduler {
                 prompt_tokens,
                 images,
             );
-            let aligned = (common_toks.min(prompt_tokens.len() - 1) / bs) * bs;
+            let aligned = (common_toks
+                .saturating_sub(next)
+                .min(prompt_tokens.len() - 1)
+                / bs)
+                * bs;
             if aligned >= bs.saturating_mul(2) {
                 splits.push(aligned);
                 if has_hybrid && peer.prompt_processed < aligned && aligned < peer_prompt.len() {
@@ -1062,7 +1036,6 @@ impl ContinuousScheduler {
         let Some(ref hc) = self.hybrid_cache else {
             return chunk;
         };
-        let bs = self.kv_pool.block_size();
         let seq = &self.running[seq_idx];
         let start = seq.prompt_processed;
         let planned_end = start + chunk;
@@ -1074,12 +1047,8 @@ impl ContinuousScheduler {
             if target >= planned_end {
                 break;
             }
-            if let Some(h) = last_block_hash_for_prefix(
-                &seq.req.prompt_tokens[..target],
-                &seq.req.vision_images,
-                seq.req.lora_hash(),
-                bs,
-            ) && !hc.contains(h)
+            if let Some(h) = self.checkpoint_hash(&seq.req, target)
+                && !hc.contains(h)
             {
                 chunk = target - start;
                 break;
@@ -1119,12 +1088,7 @@ impl ContinuousScheduler {
         };
         let seq_id = self.running[seq_idx].req.id;
         let src_gdn_slot = self.running[seq_idx].gdn_slot;
-        let Some(boundary_hash) = last_block_hash_for_prefix(
-            &self.running[seq_idx].req.prompt_tokens[..end_len],
-            &self.running[seq_idx].req.vision_images,
-            self.running[seq_idx].req.lora_hash(),
-            bs,
-        ) else {
+        let Some(boundary_hash) = self.checkpoint_hash(&self.running[seq_idx].req, end_len) else {
             return;
         };
         if pending_gdn_saves

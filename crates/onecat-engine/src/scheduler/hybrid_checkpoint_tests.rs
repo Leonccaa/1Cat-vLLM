@@ -11,6 +11,9 @@ use super::prefix::{DEFAULT_HYBRID_RETENTION_INTERVAL_TOKENS, plan_multiscale_bo
 use super::{ContinuousScheduler, ScheduledWork};
 use crate::request::{CancellationToken, GenerateRequest, SamplingParams, TokenOutput};
 
+#[path = "mtp_prefix_tests.rs"]
+mod mtp_prefix_tests;
+
 const GIB: u64 = 1024 * 1024 * 1024;
 const ACTIVE_GDN_SLOTS: usize = 16;
 const PREFIX_GDN_START: i32 = 16;

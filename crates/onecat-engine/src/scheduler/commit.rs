@@ -554,6 +554,7 @@ impl ContinuousScheduler {
                     hybrid_active,
                     seq,
                     &scheduled.pending_gdn_saves,
+                    self.mtp_prefix_next,
                 );
                 if seq.req.cancel.is_cancelled() || seq.req.tx.is_closed() {
                     self.detok_states.remove(&seq.req.id);

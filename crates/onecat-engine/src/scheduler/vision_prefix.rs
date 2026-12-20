@@ -7,7 +7,7 @@ use anyhow::Result;
 use onecat_kv::{PrefixKey, PrefixMatch};
 use onecat_models::VisionStepInput;
 
-use crate::request::VisionImageInput;
+use crate::request::{GenerateRequest, VisionImageInput};
 
 use super::ContinuousScheduler;
 
@@ -16,27 +16,30 @@ pub(super) fn image_spans(images: &[VisionImageInput]) -> Vec<(usize, usize, u64
     images.iter().map(VisionImageInput::token_span).collect()
 }
 
-/// Computes the canonical last full-block hash for `tokens` overlaid with `images`.
-pub(super) fn last_block_hash_for_prefix(
+/// Build keys for completed blocks up to `end`. In native MTP the last row uses the
+/// token at the next block's first position; borrow it from the prompt, not from KV length.
+fn prefix_key_for_end(
     tokens: &[i32],
     images: &[VisionImageInput],
     tenant: u64,
     block_size: usize,
-) -> Option<u64> {
-    if block_size == 0 || tokens.len() < block_size {
-        return None;
+    end: usize,
+    with_next: bool,
+) -> PrefixKey {
+    let key_end = end.saturating_add(usize::from(with_next)).min(tokens.len());
+    let tokens = &tokens[..key_end];
+    if with_next {
+        PrefixKey::from_tokens_with_next(tokens, &image_spans(images), block_size, tenant)
+    } else if images.is_empty() {
+        PrefixKey::from_tokens_for_lora(tokens, block_size, tenant)
+    } else {
+        PrefixKey::from_tokens_with_images_for_lora(
+            tokens,
+            &image_spans(images),
+            block_size,
+            tenant,
+        )
     }
-    if images.is_empty() {
-        return PrefixKey::from_tokens_for_lora(tokens, block_size, tenant)
-            .as_slice()
-            .last()
-            .copied();
-    }
-    let spans = image_spans(images);
-    PrefixKey::from_tokens_with_images_for_lora(tokens, &spans, block_size, tenant)
-        .as_slice()
-        .last()
-        .copied()
 }
 
 /// Returns the longest token-level common prefix between two (possibly multimodal) prompts,
@@ -149,6 +152,25 @@ pub(super) fn collect_chunk_vision_inputs(
 }
 
 impl ContinuousScheduler {
+    /// Checkpoint identity must use exactly the same key as admission and publication.
+    pub(super) fn checkpoint_hash(&self, req: &GenerateRequest, end: usize) -> Option<u64> {
+        let bs = self.kv_pool.block_size();
+        if self.mtp_prefix_next && end >= req.prompt_tokens.len() {
+            return None;
+        }
+        prefix_key_for_end(
+            &req.prompt_tokens,
+            &req.vision_images,
+            req.lora_hash(),
+            bs,
+            end,
+            self.mtp_prefix_next,
+        )
+        .as_slice()
+        .last()
+        .copied()
+    }
+
     /// Peeks the longest resident RadixCache block-hash prefix (text or multimodal),
     /// always leaving at least 1 uncached token so logits are produced.
     pub(super) fn peek_resident_hashes(
@@ -157,23 +179,12 @@ impl ContinuousScheduler {
         images: &[VisionImageInput],
         tenant: u64,
     ) -> Vec<u64> {
-        if images.is_empty() {
+        if images.is_empty() && !self.mtp_prefix_next {
             return self
                 .kv_pool
                 .peek_prefix_hashes_for_lora(prompt_tokens, tenant);
         }
-        let bs = self.kv_pool.block_size();
-        if bs == 0 || prompt_tokens.len() <= bs {
-            return Vec::new();
-        }
-        let max_match = (prompt_tokens.len() - 1) / bs;
-        let spans = image_spans(images);
-        let key = PrefixKey::from_tokens_with_images_for_lora(
-            &prompt_tokens[..max_match * bs],
-            &spans,
-            bs,
-            tenant,
-        );
+        let key = self.admission_prefix_key(prompt_tokens, images, tenant, usize::MAX);
         let matched = self.kv_pool.match_prefix_len(key.as_slice());
         key.as_slice()[..matched].to_vec()
     }
@@ -184,13 +195,13 @@ impl ContinuousScheduler {
         images: &[VisionImageInput],
         tenant: u64,
     ) -> usize {
-        if images.is_empty() {
+        if images.is_empty() && !self.mtp_prefix_next {
             return self
                 .kv_pool
                 .match_prompt_prefix_blocks_for_lora(prompt_tokens, tenant);
         }
-        self.peek_resident_hashes(prompt_tokens, images, tenant)
-            .len()
+        let key = self.admission_prefix_key(prompt_tokens, images, tenant, usize::MAX);
+        self.kv_pool.match_prefix_len(key.as_slice())
     }
 
     pub(super) fn detect_kv_split_boundaries(
@@ -199,25 +210,30 @@ impl ContinuousScheduler {
         images: &[VisionImageInput],
         tenant: u64,
     ) -> Vec<usize> {
-        if images.is_empty() {
+        if images.is_empty() && !self.mtp_prefix_next {
             return self
                 .kv_pool
                 .detect_split_boundaries_for_lora(prompt_tokens, tenant);
         }
-        let bs = self.kv_pool.block_size();
-        if bs == 0 || prompt_tokens.len() <= bs {
-            return Vec::new();
-        }
-        let max_blocks = (prompt_tokens.len() - 1) / bs;
-        let spans = image_spans(images);
-        let key = PrefixKey::from_tokens_with_images_for_lora(
-            &prompt_tokens[..max_blocks * bs],
-            &spans,
-            bs,
-            tenant,
-        );
+        let key = self.admission_prefix_key(prompt_tokens, images, tenant, usize::MAX);
         self.kv_pool
             .detect_split_boundaries_for_keys(key.as_slice())
+    }
+
+    /// Match at most `max_blocks`, leaving at least one real prompt token for logits.
+    pub(super) fn admission_prefix_key(
+        &self,
+        prompt_tokens: &[i32],
+        images: &[VisionImageInput],
+        tenant: u64,
+        max_blocks: usize,
+    ) -> PrefixKey {
+        let bs = self.kv_pool.block_size();
+        if bs == 0 || max_blocks == 0 || prompt_tokens.len() <= bs {
+            return PrefixKey::default();
+        }
+        let end = ((prompt_tokens.len() - 1) / bs).min(max_blocks) * bs;
+        prefix_key_for_end(prompt_tokens, images, tenant, bs, end, self.mtp_prefix_next)
     }
 
     pub(super) fn register_kv_prefix(
@@ -228,7 +244,7 @@ impl ContinuousScheduler {
         tenant: u64,
         max_blocks: usize,
     ) -> Result<PrefixMatch> {
-        if images.is_empty() {
+        if images.is_empty() && !self.mtp_prefix_next {
             return self.kv_pool.register_sequence_with_limit_for_lora(
                 seq_id,
                 prompt_tokens,
@@ -236,35 +252,18 @@ impl ContinuousScheduler {
                 tenant,
             );
         }
-        let bs = self.kv_pool.block_size();
-        let max_match = if max_blocks > 0 && prompt_tokens.len() > bs {
-            ((prompt_tokens.len() - 1) / bs).min(max_blocks)
-        } else {
-            0
-        };
-        let key = if max_match > 0 {
-            let spans = image_spans(images);
-            PrefixKey::from_tokens_with_images_for_lora(
-                &prompt_tokens[..max_match * bs],
-                &spans,
-                bs,
-                tenant,
-            )
-        } else {
-            PrefixKey::default()
-        };
+        let key = self.admission_prefix_key(prompt_tokens, images, tenant, max_blocks);
         self.kv_pool.register_sequence_with_key_for_lora(
             seq_id,
             &key,
             prompt_tokens.len(),
-            max_match,
+            key.len(),
             tenant,
         )
     }
 }
 
-/// Commits newly completed full blocks of `seq_id` (up to `kv_len` accepted KV slots)
-/// into `kv_pool` (text or multimodal key).
+/// Publishes full KV blocks on paths that don't carry shifted MTP prefill state.
 pub(super) fn commit_kv_prefix(
     kv_pool: &mut onecat_kv::PagedKvPool,
     seq_id: u64,
@@ -272,21 +271,32 @@ pub(super) fn commit_kv_prefix(
     kv_len: usize,
     images: &[VisionImageInput],
 ) {
-    if kv_len == 0 {
+    commit_prefill_prefix_at(kv_pool, seq_id, all_tokens, kv_len, images, false);
+}
+
+/// Publish only completed blocks, and in native MTP only if their shifted token is known.
+pub(super) fn commit_prefill_prefix_at(
+    kv_pool: &mut onecat_kv::PagedKvPool,
+    seq_id: u64,
+    tokens: &[i32],
+    end: usize,
+    images: &[VisionImageInput],
+    with_next: bool,
+) {
+    if end == 0 {
         return;
     }
-    let valid_len = kv_len.min(all_tokens.len());
-    let valid_tokens = &all_tokens[..valid_len];
-    if images.is_empty() {
-        kv_pool.commit_prefix_blocks(seq_id, valid_tokens);
+    if !with_next && images.is_empty() {
+        kv_pool.commit_prefix_blocks(seq_id, &tokens[..end.min(tokens.len())]);
         return;
     }
-    let spans = image_spans(images);
-    let key = PrefixKey::from_tokens_with_images_for_lora(
-        valid_tokens,
-        &spans,
-        kv_pool.block_size(),
+    let key = prefix_key_for_end(
+        tokens,
+        images,
         kv_pool.sequence_lora_hash(seq_id).unwrap_or_default(),
+        kv_pool.block_size(),
+        end,
+        with_next,
     );
     kv_pool.commit_prefix_key(seq_id, &key);
 }
@@ -324,6 +334,7 @@ pub(super) fn commit_prefill_kv_prefix(
     hybrid_active: bool,
     seq: &super::ActiveSequence,
     pending_gdn_saves: &[(u64, usize, i32, u64, onecat_kv::CheckpointTier)],
+    with_next: bool,
 ) {
     let commit_len = if !hybrid_active {
         seq.kv_len
@@ -333,12 +344,18 @@ pub(super) fn commit_prefill_kv_prefix(
             .find(|&&(sid, _, _, _, _)| sid == seq.req.id)
             .map_or(0, |&(_, tc, _, _, _)| tc.min(seq.kv_len))
     };
-    commit_kv_prefix(
+    let tokens = if with_next {
+        &seq.req.prompt_tokens
+    } else {
+        &seq.all_tokens
+    };
+    commit_prefill_prefix_at(
         kv_pool,
         seq.req.id,
-        &seq.all_tokens,
+        tokens,
         commit_len,
         &seq.req.vision_images,
+        with_next,
     );
 }
 

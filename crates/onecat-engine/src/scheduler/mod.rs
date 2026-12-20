@@ -259,6 +259,8 @@ pub struct ContinuousScheduler {
     pub(super) uses_physical_kv_positions: bool,
     pub(super) supports_dynamic_k: bool,
     pub(super) uses_ngram_prefix_seed: bool,
+    /// Native shifted-MTP KV is part of each hybrid checkpoint's physical block payload.
+    pub(super) mtp_prefix_next: bool,
     pub(super) eos_token_ids: Vec<i32>,
     pub(super) vocab_size: usize,
     pub(super) lpm_max_wait_steps: u64,
@@ -329,6 +331,7 @@ impl ContinuousScheduler {
             uses_physical_kv_positions: false,
             supports_dynamic_k: true,
             uses_ngram_prefix_seed: false,
+            mtp_prefix_next: false,
             eos_token_ids,
             vocab_size: i32::MAX as usize,
             lpm_max_wait_steps: DEFAULT_LPM_MAX_WAIT_STEPS,
@@ -366,6 +369,11 @@ impl ContinuousScheduler {
         let caps = family.capabilities();
         self.uses_physical_kv_positions = caps.uses_physical_kv_positions;
         self.supports_dynamic_k = caps.supports_dynamic_k;
+        self
+    }
+
+    pub(crate) fn with_mtp_prefix_next(mut self, enabled: bool) -> Self {
+        self.mtp_prefix_next = enabled && self.mtp_steps > 0 && self.hybrid_cache.is_some();
         self
     }
 

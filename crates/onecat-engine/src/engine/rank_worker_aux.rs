@@ -11,6 +11,7 @@ pub(super) fn run_mtp_prefill_sync(
     st: &mut ActiveRankState,
     step: &StepDispatch,
     sampled_tokens: &[i32],
+    save_after_mtp: bool,
     stream: OnecatStream,
 ) -> Result<()> {
     if !step.ngram_prefix_seeds.is_empty()
@@ -34,6 +35,9 @@ pub(super) fn run_mtp_prefill_sync(
         sampled_tokens,
         stream,
     )?;
+    if save_after_mtp {
+        st.runner.save_gdn_states(&step.save_gdn_copies, stream)?;
+    }
     st.runner
         .draft_prefix_sync(&step.input, &step.save_gdn_copies, false, stream)
 }
