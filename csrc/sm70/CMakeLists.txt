@@ -153,6 +153,7 @@ onecat_add_test_if_exists(test_comm_allgather_stress "tests/test_comm_allgather_
 if(TEST test_comm_allgather_stress)
   set_tests_properties(test_comm_allgather_stress PROPERTIES SKIP_RETURN_CODE 77)
 endif()
+onecat_add_test_if_exists(test_fp16_gemm_accuracy "tests/test_fp16_gemm_accuracy")
 
 # ---- Build-Time Hygiene & SM70 Silicon Audit Target ----
 get_filename_component(ONECAT_REPO_ROOT "${CMAKE_CURRENT_SOURCE_DIR}/../.." ABSOLUTE)

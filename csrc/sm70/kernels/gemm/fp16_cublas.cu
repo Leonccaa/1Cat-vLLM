@@ -268,6 +268,11 @@ __global__ __launch_bounds__(64, 4) void remap_ids_i32_kernel(
 // k, n).
 // ============================================================================
 
+// Rows up to which a call is a decode / verify step: no row invariance against the prefill
+// chunks is promised, so the heuristic's fastest algo within the FP32-partial reduction schemes
+// is used (see the cache key and `use_lt` below).
+constexpr int kFp16LtDecodeMaxRows = 8;
+
 struct Fp16LtAlgoKey {
   int dev;
   int m_bucket;
@@ -490,15 +495,21 @@ static bool try_init_batch_invariant_lt_algo(
   return false;
 }
 
-static bool try_fp16_cublaslt_tn(OnecatSession sess, int dev, int n, int m,
-                                 int k, float alpha, float beta,
-                                 const void* b_ptr, const void* a_ptr,
-                                 void* c_ptr, cudaStream_t stream) {
+// `*handled` is false when cublasLt is unavailable for the call (the caller then uses
+// cublasGemmEx). Every algorithm cublasLt runs here is chosen under the reduction mask of the
+// heuristic below (FP32 partial sums only): when none is left, or the chosen one fails, the call
+// fails with an error; it never runs an algorithm the mask excluded (FP16 split-K reduction).
+static OnecatStatus try_fp16_cublaslt_tn(OnecatSession sess, int dev, int n,
+                                         int m, int k, float alpha, float beta,
+                                         const void* b_ptr, const void* a_ptr,
+                                         void* c_ptr, cudaStream_t stream,
+                                         bool* handled) {
+  *handled = false;
   cublasLtHandle_t lt = onecat::detail::unwrap_cublaslt(sess);
   size_t raw_ws_bytes = 0;
   void* ws = onecat::detail::unwrap_cublas_ws(sess, &raw_ws_bytes);
   if (lt == nullptr) {
-    return false;
+    return ONECAT_OK;
   }
   const size_t ws_bytes =
       std::min<size_t>(raw_ws_bytes, 16ULL * 1024ULL * 1024ULL);
@@ -508,7 +519,10 @@ static bool try_fp16_cublaslt_tn(OnecatSession sess, int dev, int n, int m,
   Fp16LtCachedAlgo cached{};
   bool from_cache = false;
   const int has_beta = (beta != 0.0f) ? 1 : 0;
-  const int m_bucket = (m <= 16)    ? 16
+  // Decode rows (M <= 8) keep one cached algo per M: they take the heuristic below, whose
+  // pick depends on M, while M >= 9 shares the M-invariant algo of its bucket.
+  const int m_bucket = (m <= kFp16LtDecodeMaxRows) ? m
+                       : (m <= 16)  ? 16
                        : (m <= 64)  ? 64
                        : (m <= 128) ? 128
                        : (m <= 512)  ? 512
@@ -520,7 +534,7 @@ static bool try_fp16_cublaslt_tn(OnecatSession sess, int dev, int n, int m,
   {
     std::lock_guard<std::mutex> lk(g_fp16_lt_mu);
     if (!get_fp16_lt_descs_locked(dev, m, k, n, d, transient_descs)) {
-      return false;
+      return ONECAT_OK;
     }
     auto it = g_fp16_lt_algo_cache.find(algo_key);
     if (it != g_fp16_lt_algo_cache.end()) {
@@ -530,7 +544,7 @@ static bool try_fp16_cublaslt_tn(OnecatSession sess, int dev, int n, int m,
   }
   Fp16LtTransientDescGuard desc_guard{&d, transient_descs};
 
-  if (!cached.valid &&
+  if (!cached.valid && m > kFp16LtDecodeMaxRows &&
       try_init_batch_invariant_lt_algo(lt, d, dev, n, m_bucket, k, ws_bytes,
                                        &cached.algo)) {
     cached.valid = true;
@@ -539,7 +553,7 @@ static bool try_fp16_cublaslt_tn(OnecatSession sess, int dev, int n, int m,
   if (!cached.valid) {
     cublasLtMatmulPreference_t pref = nullptr;
     if (cublasLtMatmulPreferenceCreate(&pref) != CUBLAS_STATUS_SUCCESS) {
-      return false;
+      return ONECAT_OK;
     }
     cublasLtMatmulPreferenceSetAttribute(
         pref, CUBLASLT_MATMUL_PREF_MAX_WORKSPACE_BYTES, &ws_bytes,
@@ -552,18 +566,10 @@ static bool try_fp16_cublaslt_tn(OnecatSession sess, int dev, int n, int m,
     constexpr int kMax = 64;
     cublasLtMatmulHeuristicResult_t res[kMax];
     int nFound = 0;
-    if ((cublasLtMatmulAlgoGetHeuristic(lt, d.opDesc, d.layA, d.layB, d.layC,
-                                        d.layC, pref, kMax, res, &nFound) !=
-             CUBLAS_STATUS_SUCCESS ||
-         nFound <= 0) &&
-        has_beta == 0) {
-      const uint32_t all_red = CUBLASLT_REDUCTION_SCHEME_MASK;
-      cublasLtMatmulPreferenceSetAttribute(
-          pref, CUBLASLT_MATMUL_PREF_REDUCTION_SCHEME_MASK, &all_red,
-          sizeof(all_red));
+    if (cublasLtMatmulAlgoGetHeuristic(lt, d.opDesc, d.layA, d.layB, d.layC,
+                                       d.layC, pref, kMax, res, &nFound) !=
+        CUBLAS_STATUS_SUCCESS) {
       nFound = 0;
-      cublasLtMatmulAlgoGetHeuristic(lt, d.opDesc, d.layA, d.layB, d.layC,
-                                     d.layC, pref, kMax, res, &nFound);
     }
     cublasLtMatmulPreferenceDestroy(pref);
 
@@ -672,26 +678,24 @@ static bool try_fp16_cublaslt_tn(OnecatSession sess, int dev, int n, int m,
     }
   }
 
-  if (has_beta != 0 && !cached.valid) {
-    return false;
+  *handled = true;
+  if (!cached.valid) {
+    onecat::detail::set_last_error(
+        "onecat_gemm_fp16: cublasLt offers no algorithm with an FP32 "
+        "reduction scheme for this call");
+    return ONECAT_ERR_UNSUPPORTED;
   }
 
   cublasStatus_t status = cublasLtMatmul(
       lt, d.opDesc, &alpha, b_ptr, d.layA, a_ptr, d.layB, &beta, c_ptr, d.layC,
-      c_ptr, d.layC, cached.valid ? &cached.algo : nullptr, ws, ws_bytes,
-      stream);
-  if (status == CUBLAS_STATUS_SUCCESS && cached.valid && !from_cache) {
+      c_ptr, d.layC, &cached.algo, ws, ws_bytes, stream);
+  if (status == CUBLAS_STATUS_SUCCESS && !from_cache) {
     std::lock_guard<std::mutex> lk(g_fp16_lt_mu);
     if (g_fp16_lt_algo_cache.size() < 512) {
       g_fp16_lt_algo_cache[algo_key] = cached;
     }
   }
-  if (status != CUBLAS_STATUS_SUCCESS && cached.valid && has_beta == 0) {
-    status = cublasLtMatmul(lt, d.opDesc, &alpha, b_ptr, d.layA, a_ptr, d.layB,
-                            &beta, c_ptr, d.layC, c_ptr, d.layC, nullptr, ws,
-                            ws_bytes, stream);
-  }
-  return status == CUBLAS_STATUS_SUCCESS;
+  return check_cublas(status, "onecat_gemm_fp16 cublasLtMatmul");
 }
 
 }  // namespace
@@ -769,12 +773,25 @@ extern "C" OnecatStatus onecat_gemm_fp16(OnecatSession sess,
     const float alpha = desc->alpha;
     const float beta = desc->beta;
     const int cur_dev = onecat::sm70::resolve_device(sess, stream);
+    // Every FP16-output call that can use cuBLASLt does, at any M: plain cublasGemmEx picks
+    // split-K for a narrow N and a long K (seen at N = 288 and 320, K = 1536..16384) whose
+    // partial sums are reduced in the FP16 output type, 15-47x over the FP16 rounding bound
+    // against FP64 (test_fp16_gemm_accuracy: N = 320, K = 4096..4104 and N = 288, K = 1536, M =
+    // 5..8, with and without accumulation). The Lt path restricts the reduction to NONE /
+    // COMPUTE_TYPE (FP32 partials).
     const bool use_lt = !desc->out_fp32 && (beta == 0.0f || beta == 1.0f) &&
-                        desc->m >= 9 && desc->n >= 8 && desc->k >= 64 &&
+                        desc->m >= 1 && desc->n >= 8 && desc->k >= 64 &&
                         (desc->n & 7) == 0 && (desc->k & 7) == 0;
-    if (!(use_lt &&
-          try_fp16_cublaslt_tn(sess, cur_dev, desc->n, desc->m, desc->k, alpha,
-                               beta, desc->b, desc->a, desc->c, cu_stream))) {
+    bool lt_handled = false;
+    if (use_lt) {
+      st = try_fp16_cublaslt_tn(sess, cur_dev, desc->n, desc->m, desc->k, alpha,
+                                beta, desc->b, desc->a, desc->c, cu_stream,
+                                &lt_handled);
+      if (st != ONECAT_OK) {
+        return st;
+      }
+    }
+    if (!lt_handled) {
       cublasStatus_t cb_st =
           cublasGemmEx(cublas, CUBLAS_OP_T, CUBLAS_OP_N, desc->n, desc->m,
                        desc->k, &alpha, desc->b, CUDA_R_16F, desc->k, desc->a,
