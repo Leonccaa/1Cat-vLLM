@@ -253,8 +253,10 @@ fn blend(a: f32, b: f32, pos: usize, n: usize) -> f32 {
 mod tests {
     use super::*;
     #[test]
-    fn tiles_cover_all_supported_sides() {
-        for dim in (256..=2048).step_by(32) {
+    fn tiles_cover_all_supported_sides() -> Result<()> {
+        // The widest supported output ratio is 8:1 (2048 by 256).
+        let (max_side, _) = canvas(2048, 256)?;
+        for dim in (256..=max_side).step_by(32) {
             let tiles = starts(dim);
             assert_eq!(tiles.first(), Some(&0));
             assert_eq!(tiles.last(), Some(&(dim - 256)));
@@ -268,5 +270,6 @@ mod tests {
         assert_eq!(angles().len(), SEQ * 32);
         assert_eq!(blend(2., 4., 0, 64), 2.);
         assert_eq!(blend(2., 4., 32, 64), 3.);
+        Ok(())
     }
 }

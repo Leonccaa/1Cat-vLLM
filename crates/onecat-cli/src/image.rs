@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: LicenseRef-MITNC-1.0
 // Copyright (c) 2025-2026 1CatAI and contributors
 use anyhow::{Context, Result, ensure};
-use onecat_vision::h3_image::{Options, Pipeline, canvas};
+use onecat_vision::h3_image::{DEFAULT_MIN_GENERATION_AREA, Options, Pipeline, canvas};
 use serde_json::json;
 use std::path::PathBuf;
 use std::time::Instant;
@@ -17,9 +17,12 @@ pub(crate) struct ImageArgs {
     /// Preserve short prompts verbatim, disabling local composition hints.
     #[arg(long)]
     literal_prompt: bool,
-    /// Comma-separated WIDTHxHEIGHT sizes, 256 to 2048 px per side. Nonmultiples of 32 are center cropped.
+    /// Comma-separated output WIDTHxHEIGHT sizes, 256 to 2048 px per side.
     #[arg(long,value_delimiter=',',default_value="1024x1024",value_parser=size)]
     size: Vec<(usize, usize)>,
+    /// Minimum generation area in pixels before Lanczos resizing. Use 1024 for native speed and the original crop.
+    #[arg(long, default_value_t = DEFAULT_MIN_GENERATION_AREA, value_parser = clap::value_parser!(u32).range(1024..=i64::from(DEFAULT_MIN_GENERATION_AREA)))]
+    min_generation_area: u32,
     #[arg(long, default_value_t = 42)]
     seed: u64,
     /// Repeat each shape with identical noise for latency and determinism checks.
@@ -86,7 +89,13 @@ pub(crate) fn run(args: ImageArgs) -> Result<()> {
                     .out
                     .join(format!("p{p}-{shape}-{w}x{h}-s{}-{i}.png", args.seed));
                 let start = Instant::now();
-                let result = engine.render(&cond, w, h, args.seed)?;
+                let result = engine.render_with_min_area(
+                    &cond,
+                    w,
+                    h,
+                    args.seed,
+                    args.min_generation_area,
+                )?;
                 let render_ms = ms(start);
                 let mut output = std::io::BufWriter::new(
                     std::fs::File::create_new(&file)
@@ -95,7 +104,7 @@ pub(crate) fn run(args: ImageArgs) -> Result<()> {
                 onecat_vision::h3_image::save_png(&result.image, &mut output)?;
                 println!(
                     "{}",
-                    json!({"file":file,"width":w,"height":h,"canvas":canvas(w,h)?,"repeat":i,"steps_ms":result.steps_ms,
+                    json!({"file":file,"width":w,"height":h,"canvas":result.canvas,"min_generation_area":args.min_generation_area,"repeat":i,"steps_ms":result.steps_ms,
                     "denoise_ms":result.denoise_ms,"decode_ms":result.decode_ms,"render_ms":render_ms,"with_png_ms":ms(start)})
                 );
             }

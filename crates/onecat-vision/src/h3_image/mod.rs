@@ -3,6 +3,7 @@
 //! MiniMax-H3-Image six-step text-to-image inference for the Comfy-Org
 //! pruned ConvRot and NVFP4 checkpoints. Device IDs are relative to CUDA_VISIBLE_DEVICES.
 mod block;
+mod canvas;
 mod decoder;
 mod group;
 mod sampling;
@@ -10,6 +11,8 @@ mod weights;
 mod workspace;
 use anyhow::{Context, Result, ensure};
 use block::{Block, Stage, Work, modulation};
+use canvas::Canvas;
+pub use canvas::{DEFAULT_MIN_GENERATION_AREA, canvas};
 use decoder::Decoder;
 use group::Group;
 use onecat_ops::{
@@ -112,7 +115,7 @@ fn subject_hint(prompt: &str, tokens: usize) -> (&'static str, &'static str) {
     } else {
         (
             "A detailed image of ",
-            ". Natural lighting, fine details, harmonious colors and a balanced composition, with clear focus on the main theme.",
+            ". The subject is fully visible, with space around it against a simple background. Natural light, fine textures and a clean, balanced composition.",
         )
     };
     if phrase == text {
@@ -130,6 +133,8 @@ impl Conditioning {
 
 pub struct Render {
     pub image: image::RgbImage,
+    /// Actual width and height seen by the denoiser and VAE.
+    pub canvas: (usize, usize),
     pub steps_ms: Vec<f64>,
     pub denoise_ms: f64,
     pub decode_ms: f64,
@@ -383,9 +388,22 @@ impl Pipeline {
         height: usize,
         seed: u64,
     ) -> Result<Render> {
+        self.render_with_min_area(text, width, height, seed, DEFAULT_MIN_GENERATION_AREA)
+    }
+
+    /// Render at the H3 generation scale, then deliver the requested PNG size.
+    /// A floor of 1024 pixels keeps the original native grid and center crop.
+    pub fn render_with_min_area(
+        &mut self,
+        text: &Conditioning,
+        width: usize,
+        height: usize,
+        seed: u64,
+        min_generation_area: u32,
+    ) -> Result<Render> {
         let t = Instant::now();
-        let requested = (width, height);
-        let (width, height) = canvas(width, height)?;
+        let plan = Canvas::new(width, height, min_generation_area)?;
+        let (width, height) = plan.size;
         let (w, h) = (width / 32, height / 32);
         let n = w * h;
         let prefix = text.tokens();
@@ -454,38 +472,14 @@ impl Pipeline {
         let denoise_ms = elapsed(t);
         let d = Instant::now();
         let image = Decoder::decode(&mut self.decoder, &mut self.sessions, &x, width, height)?;
-        let image = if requested == (width, height) {
-            image
-        } else {
-            let (rw, rh) = requested;
-            image::imageops::crop_imm(
-                &image,
-                ((width - rw) / 2) as u32,
-                ((height - rh) / 2) as u32,
-                rw as u32,
-                rh as u32,
-            )
-            .to_image()
-        };
         Ok(Render {
-            image,
+            image: plan.finish(image),
+            canvas: plan.size,
             steps_ms,
             denoise_ms,
             decode_ms: elapsed(d),
         })
     }
-}
-
-/// Generate the smallest complete patch grid covering the request. Center
-/// cropping preserves pixel scale for 720p and 1080p output.
-pub fn canvas(width: usize, height: usize) -> Result<(usize, usize)> {
-    ensure!(
-        [width, height]
-            .into_iter()
-            .all(|v| (256..=2048).contains(&v)),
-        "width and height must be in 256..=2048"
-    );
-    Ok((width.next_multiple_of(32), height.next_multiple_of(32)))
 }
 
 pub fn save_png<W: std::io::Write>(image: &image::RgbImage, output: &mut W) -> Result<()> {

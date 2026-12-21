@@ -104,6 +104,8 @@ mod tests {
         }
         assert_eq!(subject_hint("a detailed picture of cats", 5), ("", ""));
         assert_eq!(subject_hint("sunset", 2).0, "A detailed image of ");
+        assert!(subject_hint("blue vase", 2).1.contains("fully visible"));
+        assert_eq!(subject_hint("“OPEN”", 3), ("", ""));
     }
     #[test]
     fn shape_and_noise_contract() {
@@ -116,8 +118,8 @@ mod tests {
         ] {
             assert!(canvas(w, h).is_ok());
         }
-        assert_eq!(canvas(1920, 1080).ok(), Some((1920, 1088)));
-        assert_eq!(canvas(720, 1280).ok(), Some((736, 1280)));
+        assert_eq!(canvas(1920, 1080).ok(), Some((2720, 1536)));
+        assert_eq!(canvas(720, 1280).ok(), Some((1536, 2720)));
         for w in [0, 255, 2050, usize::MAX] {
             assert!(canvas(w, 1024).is_err());
         }
