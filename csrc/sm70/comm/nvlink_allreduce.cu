@@ -790,8 +790,7 @@ __global__ __launch_bounds__(kAgLlThreads, 4) void p2p_allgather_ll_kernel(
     uint8_t* __restrict__ recv_buf, size_t slice_bytes, int self) {
   static_assert(W == 2 || W == 4);
   uint32_t* ag_ptr = &tbl->pair_flags[1][self][64 + blockIdx.x];
-  uint32_t gen = ld_global_cv_u32(ag_ptr);
-  gen = (gen == 0xFFFFFFFFu) ? 1u : (gen + 1u);
+  const uint32_t gen = p2p_ll_next_gen(ag_ptr);
   const size_t tid =
       static_cast<size_t>(blockIdx.x) * static_cast<size_t>(kAgLlThreads) +
       threadIdx.x;
@@ -846,6 +845,26 @@ __global__ __launch_bounds__(kAgLlThreads, 4) void p2p_allgather_ll_kernel(
     }
   }
   if (threadIdx.x == 0) *ag_ptr = gen;
+}
+
+static __device__ __forceinline__ uint4 p2p_ld_u4_any(const uint8_t* base,
+                                                      size_t idx, bool a16,
+                                                      bool a8) {
+  if (a16) return reinterpret_cast<const uint4*>(base)[idx];
+  const uint2 lo = p2p_ld_u2(base, idx << 1, a8);
+  const uint2 hi = p2p_ld_u2(base, (idx << 1) + 1u, a8);
+  return make_uint4(lo.x, lo.y, hi.x, hi.y);
+}
+
+static __device__ __forceinline__ void p2p_st_u4_any(uint8_t* base, size_t idx,
+                                                     uint4 v, bool a16,
+                                                     bool a8) {
+  if (a16) {
+    reinterpret_cast<uint4*>(base)[idx] = v;
+    return;
+  }
+  p2p_st_u2(base, idx << 1, make_uint2(v.x, v.y), a8);
+  p2p_st_u2(base, (idx << 1) + 1u, make_uint2(v.z, v.w), a8);
 }
 
 template <int WORLD_SIZE>
@@ -927,36 +946,35 @@ __global__ __launch_bounds__(256, 4) void p2p_allgather_oneshot_kernel(
     p2p_commit_generation(tbl, cur_gen - 1u);
     return;
   }
+  // The barrier only orders matching CTAs, so publishing and reading must
+  // assign every byte to the same CTA: 16 B unit i goes to global thread i on
+  // both sides whatever the source or destination alignment, and block 0 owns
+  // the tail.
   const uint32_t slot = cur_gen & 1u;
   uint8_t* self_stage = static_cast<uint8_t*>(tbl->stage_in[slot][self]);
+  uint4* stage_v = reinterpret_cast<uint4*>(self_stage);
   const size_t n16 = slice_bytes >> 4, tail_base = n16 << 4;
-  if (n16 > 0 && src_a16) {
-    uint4* stg_v = reinterpret_cast<uint4*>(self_stage);
-    const uint4* src_v = reinterpret_cast<const uint4*>(send_buf);
-    for (size_t i = tid; i < n16; i += stride) stg_v[i] = src_v[i];
-    if (blockIdx.x == 0)
-      for (size_t k = tail_base + threadIdx.x; k < slice_bytes; k += blockDim.x)
-        self_stage[k] = send_buf[k];
-  } else {
-    for (size_t i = tid; i < slice_bytes; i += stride) self_stage[i] = send_buf[i];
-  }
+  const bool src_a8 = ((reinterpret_cast<uintptr_t>(send_buf) & 7u) == 0u);
+  for (size_t i = tid; i < n16; i += stride)
+    stage_v[i] = p2p_ld_u4_any(send_buf, i, src_a16, src_a8);
+  if (blockIdx.x == 0)
+    for (size_t k = tail_base + threadIdx.x; k < slice_bytes; k += blockDim.x)
+      self_stage[k] = send_buf[k];
   p2p_block_barrier<WORLD_SIZE>(tbl->ready_flags[slot], self, world_size, cur_gen);
   for (int step = 0; step < W; ++step) {
     const int p = (self + step < W) ? (self + step) : (self + step - W);
     uint8_t* dst_b = recv_buf + static_cast<size_t>(p) * slice_bytes;
     const uint8_t* peer_b = static_cast<const uint8_t*>(tbl->stage_in[slot][p]);
-    if (n16 > 0 && ((reinterpret_cast<uintptr_t>(dst_b) & 15u) == 0u)) {
-      const uint4* peer_v = reinterpret_cast<const uint4*>(peer_b);
-      uint4* dst_v = reinterpret_cast<uint4*>(dst_b);
-      for (size_t i = tid; i < n16; i += stride)
-        dst_v[i] = (p == self) ? peer_v[i] : ld_global_cv_v4_u32(&peer_v[i]);
-      if (blockIdx.x == 0)
-        for (size_t k = tail_base + threadIdx.x; k < slice_bytes; k += blockDim.x)
-          dst_b[k] = (p == self) ? peer_b[k] : ld_global_cv_u8(&peer_b[k]);
-    } else {
-      for (size_t i = tid; i < slice_bytes; i += stride)
-        dst_b[i] = (p == self) ? peer_b[i] : ld_global_cv_u8(&peer_b[i]);
-    }
+    const uint4* peer_v = reinterpret_cast<const uint4*>(peer_b);
+    const bool dst_a16 = ((reinterpret_cast<uintptr_t>(dst_b) & 15u) == 0u);
+    const bool dst_a8 = ((reinterpret_cast<uintptr_t>(dst_b) & 7u) == 0u);
+    for (size_t i = tid; i < n16; i += stride)
+      p2p_st_u4_any(dst_b, i,
+                    (p == self) ? peer_v[i] : ld_global_cv_v4_u32(&peer_v[i]),
+                    dst_a16, dst_a8);
+    if (blockIdx.x == 0)
+      for (size_t k = tail_base + threadIdx.x; k < slice_bytes; k += blockDim.x)
+        dst_b[k] = (p == self) ? peer_b[k] : ld_global_cv_u8(&peer_b[k]);
   }
   p2p_commit_generation(tbl, cur_gen);
 }
