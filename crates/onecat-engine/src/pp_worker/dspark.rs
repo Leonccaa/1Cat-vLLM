@@ -111,6 +111,7 @@ impl PpCoordinator {
                         accepted_per_seq: tokens.into_iter().map(|t| vec![t]).collect(),
                         logprobs: (!logprobs.is_empty()).then_some(logprobs),
                         is_dspark_round: false,
+                        verify_len_per_seq: Vec::new(),
                     });
                 }
                 StageStepReply::PrefillDspark {
@@ -143,6 +144,7 @@ impl PpCoordinator {
                         accepted_per_seq: tokens.into_iter().map(|t| vec![t]).collect(),
                         logprobs: (!logprobs.is_empty()).then_some(logprobs),
                         is_dspark_round: false,
+                        verify_len_per_seq: Vec::new(),
                     });
                 }
                 other => bail!("unexpected reply {other:?} for prefill step"),
@@ -163,6 +165,7 @@ impl PpCoordinator {
 
         let b = step.input.num_seqs as usize;
         let mut results: Vec<Vec<i32>> = vec![Vec::new(); b];
+        let mut verify_lens = vec![0usize; b];
 
         let mut in_flight_orig_mask = vec![false; b];
         for mb in &self.in_flight {
@@ -231,6 +234,7 @@ impl PpCoordinator {
                         let acc_cnt = pr.accepted_tokens.len().clamp(1, DSPARK_VERIFY_K);
                         let last_tok = pr.accepted_tokens[acc_cnt - 1];
                         results[i] = pr.accepted_tokens;
+                        verify_lens[i] = pr.verify_len;
                         if let Some(d) = pr.new_drafts {
                             self.spec_slots[slot as usize].pending_drafts =
                                 Some((pos + (acc_cnt as i32), last_tok, d));
@@ -420,6 +424,7 @@ impl PpCoordinator {
                         let acc_slice = &accepted_tokens[tok_off..tok_off + acc_cnt];
                         tok_off += acc_cnt;
                         results[orig_i] = acc_slice.to_vec();
+                        verify_lens[orig_i] = mb_vk;
 
                         let next_pos = pos + (acc_cnt as i32);
                         let next_tok = acc_slice[acc_cnt - 1];
@@ -584,6 +589,7 @@ impl PpCoordinator {
                 accepted_per_seq: results,
                 logprobs: plain_logprobs,
                 is_dspark_round: ran_dspark,
+                verify_len_per_seq: verify_lens,
             });
         }
 
@@ -602,6 +608,7 @@ impl PpCoordinator {
                 self.spec_slots[slot as usize].pending_drafts = None;
                 if let Some(pr) = prefetched {
                     *result = pr.accepted_tokens;
+                    verify_lens[i] = pr.verify_len;
                     continue;
                 }
             }
@@ -650,7 +657,8 @@ impl PpCoordinator {
         Ok(PpStepResult {
             accepted_per_seq: results,
             logprobs: all_logprobs,
-            is_dspark_round: false,
+            is_dspark_round: verify_lens.iter().any(|&len| len > 0),
+            verify_len_per_seq: verify_lens,
         })
     }
 }

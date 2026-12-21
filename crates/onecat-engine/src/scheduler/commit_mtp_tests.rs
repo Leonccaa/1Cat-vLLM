@@ -284,11 +284,16 @@ fn rsi_0019_pp_spec_commit_and_non_spec_decode_counts_are_exact() {
     let ScheduledWork::Standard(d) = sched_pp.schedule_next().unwrap() else {
         panic!();
     };
-    let cs_pp = sched_pp.commit_pp_spec_step(&d, &[vec![20, 21, 23, 24, 25]], None, true, &tok);
+    let cs_pp = sched_pp.commit_pp_spec_step(&d, &[vec![20, 21, 23, 24, 25]], None, &[6], &tok);
     assert_eq!(cs_pp.mtp_rounds, 1);
     assert_eq!(cs_pp.mtp_verified_tokens, 5);
     assert_eq!(cs_pp.mtp_accepted_tokens, 2);
     assert_eq!(cs_pp.decode_tokens, 2);
+    // The PP scheduler has no draft slots (mtp_steps == 0): the draft counters follow the verify
+    // round of 6 positions (5 draft tokens), 4 of them accepted, 2 delivered before max_tokens.
+    assert_eq!(cs_pp.mtp_draft_proposed, 5);
+    assert_eq!(cs_pp.mtp_draft_accepted, 4);
+    assert_eq!(cs_pp.mtp_draft_delivered, 2);
 
     // 2. Non-speculative decode (mtp_steps=0): zero speculative rounds and zero accepted tokens.
     let (req_plain, _rx_plain) = make_mtp_req(2, vec![1, 2, 3, 4], 3);
@@ -576,4 +581,44 @@ fn issue_1944_scheduler_attaches_per_request_spec_and_timing_telemetry_on_eos() 
     assert_eq!(tel.num_draft_tokens, 6);
     assert_eq!(tel.num_accepted_draft_tokens, 4);
     assert!(tel.prefill_s >= 0.0 && tel.decode_s >= 0.0 && tel.ttft_s >= tel.prefill_s);
+}
+
+#[test]
+fn pp_spec_commit_counts_each_sequence_by_its_own_verify_round() {
+    let tok = mtp_test_tokenizer();
+    let mut sched = ContinuousScheduler::new(
+        PagedKvPool::new(64, 16, false),
+        8,
+        4,
+        32,
+        128,
+        false,
+        0,
+        0,
+        vec![127],
+    );
+    let mut receivers = Vec::new();
+    for id in [1, 2, 3] {
+        let (req, rx) = make_mtp_req(id, vec![1, 2, 3, 4], 32);
+        receivers.push(rx);
+        sched.enqueue(req);
+    }
+    let ScheduledWork::Standard(p) = sched.schedule_next().unwrap() else {
+        panic!();
+    };
+    sched.commit_step(&p, &[10, 10, 10], &tok);
+    let ScheduledWork::Standard(d) = sched.schedule_next().unwrap() else {
+        panic!();
+    };
+    // Sequence 0: verify round of 7 positions, 3 drafts accepted. Sequence 1: a round of 3
+    // positions, no draft accepted. Sequence 2: decoded without a round (one token, length 0).
+    let accepted = [vec![20, 21, 22, 23], vec![30], vec![40]];
+    let cs = sched.commit_pp_spec_step(&d, &accepted, None, &[7, 3, 0], &tok);
+    assert_eq!(cs.mtp_rounds, 2);
+    assert_eq!(cs.mtp_draft_proposed, 6 + 2);
+    assert_eq!(cs.mtp_draft_accepted, 3);
+    assert_eq!(cs.mtp_draft_delivered, 3);
+    assert_eq!(cs.mtp_verified_tokens, 4 + 1);
+    assert_eq!(cs.mtp_accepted_tokens, 4 + 1);
+    assert_eq!(cs.decode_tokens, 4 + 1 + 1);
 }

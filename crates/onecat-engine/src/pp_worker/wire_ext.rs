@@ -28,6 +28,18 @@ pub(crate) struct PpStepResult {
     pub accepted_per_seq: Vec<Vec<i32>>,
     pub logprobs: Option<Vec<Option<TokenLogprobInfo>>>,
     pub is_dspark_round: bool,
+    /// Positions the verify round of each sequence checked (its draft tokens plus the current
+    /// one); `0` for a sequence that decoded without a round. Empty when no sequence ran one.
+    pub verify_len_per_seq: Vec<usize>,
+}
+
+/// Draft tokens of the widest verify round of a step (every round of a step has the same width
+/// except results a drained pipeline kept from an earlier round); `0` without a round.
+pub(crate) fn widest_draft_count(verify_len_per_seq: &[usize]) -> usize {
+    verify_len_per_seq
+        .iter()
+        .max()
+        .map_or(0, |len| len.saturating_sub(1))
 }
 
 #[derive(Debug, Default)]
@@ -540,5 +552,18 @@ impl StageReadyReport {
             graph_s,
             total_file_bytes,
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_draft_count_of_a_step_follows_the_verify_rounds_it_ran() {
+        assert_eq!(widest_draft_count(&[]), 0);
+        assert_eq!(widest_draft_count(&[0, 0]), 0);
+        assert_eq!(widest_draft_count(&[3]), 2);
+        assert_eq!(widest_draft_count(&[7, 0, 5]), 6);
     }
 }

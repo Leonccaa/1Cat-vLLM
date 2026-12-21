@@ -8,7 +8,7 @@ use std::time::{Duration, Instant};
 
 use tracing::error;
 
-use crate::pp_worker::{PpCoordinator, PpStepResult, PpStepWire};
+use crate::pp_worker::{PpCoordinator, PpStepResult, PpStepWire, widest_draft_count};
 use crate::scheduler::{ContinuousScheduler, ScheduledWork};
 use crate::tokenizer::OnecatTokenizer;
 
@@ -335,6 +335,7 @@ pub(super) fn pp_coordinator_loop(
             accepted_per_seq,
             logprobs,
             is_dspark_round,
+            verify_len_per_seq,
         } = match pp_coord.execute_step_multi(wire, allow_dspark) {
             Ok(res) => res,
             Err(e) => {
@@ -350,7 +351,7 @@ pub(super) fn pp_coordinator_loop(
                 &scheduled,
                 &accepted_per_seq,
                 logprobs.as_deref(),
-                is_dspark_round,
+                &verify_len_per_seq,
                 &tokenizer,
             );
             if is_dspark_round {
@@ -358,7 +359,7 @@ pub(super) fn pp_coordinator_loop(
                 mtp_accepted_tokens += cs.mtp_accepted_tokens as u64;
                 spec_telemetry.record_spec_batch(
                     scheduled.seqs.len(),
-                    mtp_steps,
+                    widest_draft_count(&verify_len_per_seq),
                     cs.mtp_rounds,
                     cs.mtp_draft_proposed,
                     cs.mtp_draft_accepted,

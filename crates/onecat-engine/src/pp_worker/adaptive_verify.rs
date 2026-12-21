@@ -264,6 +264,8 @@ pub(super) struct PrefetchedVerifyResult {
     pub(super) expected_tok: i32,
     pub(super) accepted_tokens: Vec<i32>,
     pub(super) new_drafts: Option<[i32; DSPARK_BLOCK_SIZE]>,
+    /// Positions the verify round that produced this result checked.
+    pub(super) verify_len: usize,
 }
 
 #[derive(Debug, Default, Clone)]

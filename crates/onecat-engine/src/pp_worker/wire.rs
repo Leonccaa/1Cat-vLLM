@@ -13,8 +13,8 @@ use onecat_models::deepseek_v41::DSPARK_VERIFY_K;
 
 pub(crate) use super::wire_codec::{PpStepWire, PrefixControlDelta};
 pub(super) use super::wire_codec::{PpWireFrame, StageStepReply, WireReader, WireWriter};
-pub(crate) use super::wire_ext::PpStepResult;
 pub(super) use super::wire_ext::StageReadyReport;
+pub(crate) use super::wire_ext::{PpStepResult, widest_draft_count};
 
 pub(super) const TAG_HELLO: u8 = 1;
 pub(super) const TAG_NCCL_INIT: u8 = 2;

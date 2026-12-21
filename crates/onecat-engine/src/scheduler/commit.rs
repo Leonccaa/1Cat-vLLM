@@ -658,13 +658,16 @@ impl ContinuousScheduler {
     }
 
     /// Commits synchronized multi-token speculative outputs (e.g. PP4 DSpark5 returning 1..=6
-    /// accepted tokens per sequence in one batched round).
+    /// accepted tokens per sequence in one batched round). `verify_len_per_seq` holds the
+    /// positions each sequence's verify round checked (draft tokens plus the current one, `0` or
+    /// missing for a sequence that decoded without a round): the PP scheduler is built without
+    /// draft slots (`mtp_steps == 0`), so the draft counters come from the rounds the stages ran.
     pub fn commit_pp_spec_step<T: TokenizerDecode + ?Sized>(
         &mut self,
         scheduled: &ScheduledStep,
         accepted_per_seq: &[Vec<i32>],
         logprobs: Option<&[Option<TokenLogprobInfo>]>,
-        is_dspark_round: bool,
+        verify_len_per_seq: &[usize],
         tokenizer: &T,
     ) -> StepCommitStats {
         let mut stats = StepCommitStats::default();
@@ -691,7 +694,9 @@ impl ContinuousScheduler {
             }
             self.running[idx].last_token_at = Some(now);
 
-            let k_pp = self.mtp_steps;
+            let verify_len = verify_len_per_seq.get(i).copied().unwrap_or(0);
+            let is_dspark_round = verify_len > 0;
+            let k_pp = verify_len.saturating_sub(1);
             let j_pp = toks.len().saturating_sub(1).min(k_pp);
             if is_dspark_round {
                 stats.mtp_rounds += 1;

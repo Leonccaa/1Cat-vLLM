@@ -349,6 +349,7 @@ impl PpCoordinator {
                         expected_tok: seq.tok,
                         accepted_tokens: acc_slice.to_vec(),
                         new_drafts: drafts_arr,
+                        verify_len: verify_k,
                     });
                 }
                 self.pending_commit_slots.push(seq.slot);
