@@ -137,6 +137,7 @@ onecat_add_test_if_exists(test_launch_validation "tests/test_launch_validation")
 onecat_add_test_if_exists(test_gemm_moe_norm "tests/test_gemm_moe_norm")
 onecat_add_test_if_exists(test_skinny_moe_plan "tests/test_skinny_moe_plan")
 onecat_add_test_if_exists(test_attn_ssm_spec "tests/test_attn_ssm_spec")
+onecat_add_test_if_exists(test_local_topk_ties "tests/test_local_topk_ties")
 onecat_add_test_if_exists(test_qwen4_v41_inkling "tests/test_qwen4_v41_inkling")
 onecat_add_test_if_exists(test_vision "tests/test_vision")
 onecat_add_test_if_exists(test_dense_vision "tests/test_dense_vision")
@@ -155,6 +156,18 @@ if(TEST test_comm_allgather_stress)
   set_tests_properties(test_comm_allgather_stress PROPERTIES SKIP_RETURN_CODE 77)
 endif()
 onecat_add_test_if_exists(test_fp16_gemm_accuracy "tests/test_fp16_gemm_accuracy")
+
+# Benchmark (not a CTest): local Top-K of FP16 logit rows, time per launch and exactness.
+if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/bench_local_topk.cu")
+  add_executable(bench_local_topk tests/bench_local_topk.cu)
+  target_include_directories(bench_local_topk PRIVATE
+    "${CMAKE_CURRENT_SOURCE_DIR}/include" "${CMAKE_CURRENT_SOURCE_DIR}")
+  target_compile_options(bench_local_topk PRIVATE
+    $<$<COMPILE_LANGUAGE:CUDA>:-O3 -Wno-deprecated-gpu-targets --expt-relaxed-constexpr>)
+  set_target_properties(bench_local_topk PROPERTIES
+    CUDA_ARCHITECTURES "70" BUILD_RPATH "\$ORIGIN")
+  target_link_libraries(bench_local_topk PRIVATE 1cat_sm70 CUDA::cudart pthread)
+endif()
 
 # ---- Build-Time Hygiene & SM70 Silicon Audit Target ----
 get_filename_component(ONECAT_REPO_ROOT "${CMAKE_CURRENT_SOURCE_DIR}/../.." ABSOLUTE)

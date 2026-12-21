@@ -18,6 +18,8 @@
 // regs on Volta SM70.
 
 #include "../common/sm70_common.cuh"
+#include "local_topk_fp16.h"
+#include "topk_common.cuh"
 
 #include <cfloat>
 #include <cmath>
@@ -28,53 +30,14 @@ namespace {
 
 using onecat::sm70::warp_reduce_max;
 using onecat::sm70::warp_reduce_sum;
+using namespace onecat::sm70::topk;
 
-constexpr int32_t kMaxTopK = 64;
-constexpr uint16_t kFp16NegInfOrd = 0x03FFu;
-constexpr uint32_t kF32NegInfOrd = 0x007FFFFFu;
 
 // ============================================================================
 // Self-Contained SM70 Device Helpers (All __forceinline__, Zero Local Memory)
 // ============================================================================
 
-__device__ __forceinline__ uint16_t fp16_to_ordered_u16(uint16_t bits) {
-  if ((bits & 0x7FFFu) > 0x7C00u) return 0u;  // NaN < -INFINITY (0x03FF)
-  if ((bits & 0x7FFFu) == 0u) bits = 0u;
-  return (bits & 0x8000u) ? static_cast<uint16_t>(~bits)
-                          : static_cast<uint16_t>(bits ^ 0x8000u);
-}
 
-__device__ __forceinline__ float ordered_u16_to_f32(uint16_t ord) {
-  if (ord == 0u) return -INFINITY;
-  const uint16_t bits = (ord & 0x8000u) ? static_cast<uint16_t>(ord ^ 0x8000u)
-                                        : static_cast<uint16_t>(~ord);
-  return __half2float(__ushort_as_half(bits));
-}
-
-__device__ __forceinline__ uint32_t f32_to_ordered_u32(float v) {
-  if (isnan(v)) return 0u;  // NaN < -INFINITY (0x007FFFFF)
-  if (v == 0.0f) v = 0.0f;
-  const uint32_t u = __float_as_uint(v);
-  return (u & 0x80000000u) ? ~u : (u ^ 0x80000000u);
-}
-
-__device__ __forceinline__ float ordered_u32_to_f32(uint32_t ord) {
-  if (ord == 0u) return -INFINITY;
-  const uint32_t u = (ord & 0x80000000u) ? (ord ^ 0x80000000u) : ~ord;
-  return __uint_as_float(u);
-}
-
-__device__ __forceinline__ void hist_add_bin_coalesced(uint32_t* s_hist,
-                                                       uint32_t bin,
-                                                       bool active_item,
-                                                       int32_t lane) {
-  const uint32_t mask = __ballot_sync(__activemask(), active_item);
-  if (!active_item) return;
-  const uint32_t match = __match_any_sync(mask, bin);
-  if (lane == (__ffs(match) - 1)) {
-    atomicAdd(&s_hist[bin], static_cast<uint32_t>(__popc(match)));
-  }
-}
 
 // Philox-4x32-10 producing two independent uniform floats strictly in (0, 1).
 __device__ __forceinline__ float2 philox4x32_10_pair(uint64_t seed,
@@ -105,52 +68,6 @@ __device__ __forceinline__ float2 philox4x32_10_pair(uint64_t seed,
             0x1.fffffep-1f));
 }
 
-template <typename KeyT>
-__device__ __forceinline__ bool cand_is_better(KeyT ka, int32_t ia, KeyT kb,
-                                               int32_t ib) {
-  const bool a_ok = (ia >= 0), b_ok = (ib >= 0);
-  if (a_ok != b_ok) return a_ok;
-  return a_ok && ((ka > kb) || (ka == kb && ia < ib));
-}
-
-template <>
-__device__ __forceinline__ bool cand_is_better<float>(float va, int32_t ia,
-                                                      float vb, int32_t ib) {
-  const bool a_ok = (ia >= 0) && !isnan(va);
-  const bool b_ok = (ib >= 0) && !isnan(vb);
-  if (a_ok != b_ok) return a_ok;
-  return a_ok && ((va > vb) || (va == vb && ia < ib));
-}
-
-// Parallel SMEM bitonic sort descending by (key, -id). Zero local memory.
-template <typename KeyT>
-__device__ __forceinline__ void bitonic_sort_desc(KeyT* s_key, int32_t* s_id,
-                                                  uint32_t n_pow2, int32_t tid,
-                                                  int32_t nthreads) {
-  for (uint32_t k = 2u; k <= n_pow2; k <<= 1) {
-    for (uint32_t j = k >> 1; j > 0u; j >>= 1) {
-      for (uint32_t i = static_cast<uint32_t>(tid); i < n_pow2;
-           i += static_cast<uint32_t>(nthreads)) {
-        const uint32_t ixj = i ^ j;
-        if (ixj > i) {
-          const KeyT ka = s_key[i], kb = s_key[ixj];
-          const int32_t ia = s_id[i], ib = s_id[ixj];
-          const bool want_best_first = ((i & k) == 0u);
-          const bool do_swap = want_best_first
-                                   ? cand_is_better<KeyT>(kb, ib, ka, ia)
-                                   : cand_is_better<KeyT>(ka, ia, kb, ib);
-          if (do_swap) {
-            s_key[i] = kb;
-            s_key[ixj] = ka;
-            s_id[i] = ib;
-            s_id[ixj] = ia;
-          }
-        }
-      }
-      __syncthreads();
-    }
-  }
-}
 
 template <bool kFp32>
 __device__ __forceinline__ float load_logit_row(const void* row_ptr,
@@ -375,306 +292,7 @@ __global__ __launch_bounds__(256, 2) void apply_penalties_and_mask_kernel(
 // Kernel 2A & 2B: Local Top-K (K <= 64) + Exact Local LSE + Probe (FP16/FP32)
 // ============================================================================
 
-__device__ __forceinline__ void emit_local_topk_row(
-    const OnecatLocalTopkDesc& a, int32_t row, int32_t tid, int32_t k_eff,
-    uint32_t cand_cnt, const uint32_t* s_cand_key, const int32_t* s_cand_id,
-    float local_lse, float probe_val, bool is_fp32) {
-  const int32_t k = a.k;
-  const int32_t pack_stride = 2 * k + 2;
-  if (tid < k) {
-    float val = -INFINITY;
-    int32_t gid = -1;
-    if (tid < k_eff && static_cast<uint32_t>(tid) < cand_cnt &&
-        s_cand_id[tid] >= 0) {
-      val = is_fp32 ? ordered_u32_to_f32(s_cand_key[tid])
-                    : ordered_u16_to_f32(static_cast<uint16_t>(s_cand_key[tid]));
-      gid = a.vocab_offset + s_cand_id[tid];
-    }
-    if (a.out_topk_vals != nullptr)
-      a.out_topk_vals[static_cast<int64_t>(row) * k + tid] = val;
-    if (a.out_topk_ids != nullptr)
-      a.out_topk_ids[static_cast<int64_t>(row) * k + tid] = gid;
-    if (a.out_packed != nullptr) {
-      uint32_t* prow = a.out_packed + static_cast<int64_t>(row) * pack_stride;
-      prow[tid] = __float_as_uint(val);
-      prow[k + tid] = static_cast<uint32_t>(gid);
-    }
-  }
-  if (tid == 0) {
-    if (a.out_local_lse != nullptr) a.out_local_lse[row] = local_lse;
-    if (a.out_probe_vals != nullptr) a.out_probe_vals[row] = probe_val;
-    if (a.out_packed != nullptr) {
-      uint32_t* prow = a.out_packed + static_cast<int64_t>(row) * pack_stride;
-      prow[2 * k] = __float_as_uint(local_lse);
-      prow[2 * k + 1] = __float_as_uint(probe_val);
-    }
-  }
-}
 
-__device__ __forceinline__ void fp16_pass1_elem(uint16_t bits, uint32_t* s_hist,
-                                                float& local_max,
-                                                int32_t& local_valid,
-                                                int32_t lane) {
-  const uint16_t ord = fp16_to_ordered_u16(bits);
-  const bool valid = (ord > kFp16NegInfOrd);
-  if (valid) {
-    local_max = fmaxf(local_max, __half2float(__ushort_as_half(bits)));
-    local_valid = 1;
-  }
-  hist_add_bin_coalesced(s_hist, static_cast<uint32_t>(ord >> 8), valid, lane);
-}
-
-__device__ __forceinline__ void fp16_pass2_elem(
-    uint16_t bits, int32_t idx, uint32_t hi_cut, bool fast_path, bool calc_lse,
-    float max_val, float inv_t, uint32_t* s_hist, uint32_t* s_cand_key,
-    int32_t* s_cand_id, uint32_t* s_cand_cnt, float& local_sumexp,
-    int32_t lane) {
-  const uint16_t ord = fp16_to_ordered_u16(bits);
-  const bool valid = (ord > kFp16NegInfOrd);
-  if (valid && calc_lse) {
-    local_sumexp += expf((__half2float(__ushort_as_half(bits)) - max_val) * inv_t);
-  }
-  const uint32_t hi = static_cast<uint32_t>(ord >> 8);
-  if (valid && (fast_path ? (hi >= hi_cut) : (hi > hi_cut))) {
-    const uint32_t pos = atomicAdd(s_cand_cnt, 1u);
-    if (pos < 512u) {
-      s_cand_key[pos] = static_cast<uint32_t>(ord);
-      s_cand_id[pos] = idx;
-    }
-  }
-  if (!fast_path) {
-    hist_add_bin_coalesced(s_hist, static_cast<uint32_t>(ord & 0xFFu),
-                           valid && (hi == hi_cut), lane);
-  }
-}
-
-__global__ __launch_bounds__(512, 1) void local_topk_fp16_kernel(
-    OnecatLocalTopkDesc a) {
-  constexpr int kThreads = 512, kWarps = kThreads / 32;
-  __shared__ uint32_t s_hist[256];
-  __shared__ uint32_t s_cand_key[512];
-  __shared__ int32_t s_cand_id[512];
-  __shared__ float s_warp_f[kWarps];
-  __shared__ int32_t s_warp_i[kWarps];
-  __shared__ uint32_t s_state[8];
-  __shared__ float s_fstate[4];
-
-  const int32_t row = static_cast<int32_t>(blockIdx.x);
-  const int32_t tid = static_cast<int32_t>(threadIdx.x);
-  const int32_t warp = tid >> 5, lane = tid & 31;
-  const __half* row_ptr = static_cast<const __half*>(a.logits) +
-                          static_cast<int64_t>(row) * a.local_vocab_size;
-  const int32_t seq = (a.rows_per_seq > 1) ? (row / a.rows_per_seq) : row;
-  const float raw_temp =
-      (a.temperatures != nullptr) ? __ldg(a.temperatures + seq) : 1.0f;
-  const float inv_t = (raw_temp > 0.0f) ? (1.0f / raw_temp) : 1.0f;
-  const bool need_lse =
-      (a.out_local_lse != nullptr) || (a.out_packed != nullptr);
-
-  if (tid < 256) s_hist[tid] = 0u;
-  if (tid == 0) {
-    float pval = -INFINITY;
-    if (a.probe_token_ids != nullptr) {
-      const int32_t loc = __ldg(a.probe_token_ids + row) - a.vocab_offset;
-      if (loc >= 0 && loc < a.local_vocab_size) {
-        const float pv = __half2float(__ldg(row_ptr + loc));
-        if (!isnan(pv)) pval = pv;
-      }
-    }
-    s_fstate[2] = pval;
-  }
-  __syncthreads();
-
-  float local_max = -FLT_MAX;
-  int32_t local_valid = 0;
-  const bool aligned16 = (reinterpret_cast<uintptr_t>(row_ptr) & 15u) == 0u;
-  const int32_t vec_n = aligned16 ? (a.local_vocab_size >> 3) : 0;
-  if (vec_n > 0) {
-    const auto* vptr = reinterpret_cast<const uint4*>(row_ptr);
-    for (int32_t i = tid; i < vec_n; i += kThreads) {
-      const uint4 r = __ldg(vptr + i);
-      fp16_pass1_elem(r.x & 0xFFFFu, s_hist, local_max, local_valid, lane);
-      fp16_pass1_elem(r.x >> 16, s_hist, local_max, local_valid, lane);
-      fp16_pass1_elem(r.y & 0xFFFFu, s_hist, local_max, local_valid, lane);
-      fp16_pass1_elem(r.y >> 16, s_hist, local_max, local_valid, lane);
-      fp16_pass1_elem(r.z & 0xFFFFu, s_hist, local_max, local_valid, lane);
-      fp16_pass1_elem(r.z >> 16, s_hist, local_max, local_valid, lane);
-      fp16_pass1_elem(r.w & 0xFFFFu, s_hist, local_max, local_valid, lane);
-      fp16_pass1_elem(r.w >> 16, s_hist, local_max, local_valid, lane);
-    }
-  }
-  for (int32_t i = (vec_n << 3) + tid; i < a.local_vocab_size; i += kThreads) {
-    fp16_pass1_elem(__half_as_ushort(__ldg(row_ptr + i)), s_hist, local_max,
-                    local_valid, lane);
-  }
-
-  local_max = warp_reduce_max(local_max);
-  local_valid = (__ballot_sync(0xFFFFFFFFu, local_valid != 0) != 0u) ? 1 : 0;
-  if (lane == 0) {
-    s_warp_f[warp] = local_max;
-    s_warp_i[warp] = local_valid;
-  }
-  __syncthreads();
-
-  if (tid == 0) {
-    float m = -FLT_MAX;
-    uint32_t any_v = 0u, tot_fin = 0u;
-    for (int w = 0; w < kWarps; ++w) {
-      if (s_warp_i[w] != 0) {
-        m = fmaxf(m, s_warp_f[w]);
-        any_v = 1u;
-      }
-    }
-    for (int b = 0; b < 256; ++b) tot_fin += s_hist[b];
-    const uint32_t k_eff =
-        (tot_fin < static_cast<uint32_t>(a.k)) ? tot_fin : static_cast<uint32_t>(a.k);
-    uint32_t hi_cut = 0u, gt_hi = 0u, eq_hi = 0u;
-    if (k_eff > 0u) {
-      uint32_t running = 0u;
-      for (int b = 255; b >= 0; --b) {
-        const uint32_t c = s_hist[b];
-        if (running + c >= k_eff) {
-          hi_cut = static_cast<uint32_t>(b);
-          gt_hi = running;
-          eq_hi = c;
-          break;
-        }
-        running += c;
-      }
-    }
-    s_fstate[0] = m;
-    s_state[0] = any_v;
-    s_state[1] = k_eff;
-    s_state[2] = hi_cut;
-    s_state[3] = gt_hi;
-    s_state[4] = eq_hi;
-    s_state[5] = 0u;
-  }
-  __syncthreads();
-
-  const uint32_t k_eff = s_state[1];
-  if (s_state[0] == 0u || k_eff == 0u) {
-    emit_local_topk_row(a, row, tid, 0, 0u, s_cand_key, s_cand_id, -INFINITY,
-                        s_fstate[2], false);
-    return;
-  }
-
-  const float max_val = s_fstate[0];
-  const uint32_t hi_cut = s_state[2], gt_hi = s_state[3], eq_hi = s_state[4];
-  const bool fast_path = (gt_hi + eq_hi <= 512u);
-  const bool calc_lse = need_lse && isfinite(max_val);
-  if (!fast_path && tid < 256) s_hist[tid] = 0u;
-  __syncthreads();
-
-  float local_sumexp = 0.0f;
-  if (vec_n > 0) {
-    const auto* vptr = reinterpret_cast<const uint4*>(row_ptr);
-    for (int32_t i = tid; i < vec_n; i += kThreads) {
-      const uint4 r = __ldg(vptr + i);
-      const int32_t base = i << 3;
-      fp16_pass2_elem(r.x & 0xFFFFu, base + 0, hi_cut, fast_path, calc_lse,
-                      max_val, inv_t, s_hist, s_cand_key, s_cand_id,
-                      &s_state[5], local_sumexp, lane);
-      fp16_pass2_elem(r.x >> 16, base + 1, hi_cut, fast_path, calc_lse,
-                      max_val, inv_t, s_hist, s_cand_key, s_cand_id,
-                      &s_state[5], local_sumexp, lane);
-      fp16_pass2_elem(r.y & 0xFFFFu, base + 2, hi_cut, fast_path, calc_lse,
-                      max_val, inv_t, s_hist, s_cand_key, s_cand_id,
-                      &s_state[5], local_sumexp, lane);
-      fp16_pass2_elem(r.y >> 16, base + 3, hi_cut, fast_path, calc_lse,
-                      max_val, inv_t, s_hist, s_cand_key, s_cand_id,
-                      &s_state[5], local_sumexp, lane);
-      fp16_pass2_elem(r.z & 0xFFFFu, base + 4, hi_cut, fast_path, calc_lse,
-                      max_val, inv_t, s_hist, s_cand_key, s_cand_id,
-                      &s_state[5], local_sumexp, lane);
-      fp16_pass2_elem(r.z >> 16, base + 5, hi_cut, fast_path, calc_lse,
-                      max_val, inv_t, s_hist, s_cand_key, s_cand_id,
-                      &s_state[5], local_sumexp, lane);
-      fp16_pass2_elem(r.w & 0xFFFFu, base + 6, hi_cut, fast_path, calc_lse,
-                      max_val, inv_t, s_hist, s_cand_key, s_cand_id,
-                      &s_state[5], local_sumexp, lane);
-      fp16_pass2_elem(r.w >> 16, base + 7, hi_cut, fast_path, calc_lse,
-                      max_val, inv_t, s_hist, s_cand_key, s_cand_id,
-                      &s_state[5], local_sumexp, lane);
-    }
-  }
-  for (int32_t i = (vec_n << 3) + tid; i < a.local_vocab_size; i += kThreads) {
-    fp16_pass2_elem(__half_as_ushort(__ldg(row_ptr + i)), i, hi_cut, fast_path,
-                    calc_lse, max_val, inv_t, s_hist, s_cand_key, s_cand_id,
-                    &s_state[5], local_sumexp, lane);
-  }
-
-  local_sumexp = warp_reduce_sum(local_sumexp);
-  if (lane == 0) s_warp_f[warp] = local_sumexp;
-  __syncthreads();
-
-  if (tid == 0) {
-    float lse = -INFINITY;
-    if (need_lse) {
-      if (isinf(max_val)) {
-        lse = (max_val > 0.0f) ? INFINITY : -INFINITY;
-      } else {
-        float tot = 0.0f;
-        for (int w = 0; w < kWarps; ++w) tot += s_warp_f[w];
-        lse = max_val * inv_t + logf(fmaxf(tot, 1e-38f));
-      }
-    }
-    s_fstate[1] = lse;
-    if (!fast_path) {
-      const uint32_t need_hi = k_eff - gt_hi;
-      uint32_t running = 0u, lo_cut = 0u;
-      for (int b = 255; b >= 0; --b) {
-        const uint32_t c = s_hist[b];
-        if (running + c >= need_hi) {
-          lo_cut = static_cast<uint32_t>(b);
-          break;
-        }
-        running += c;
-      }
-      s_state[6] = (hi_cut << 8) | lo_cut;
-      s_state[7] = need_hi - running;
-      s_state[4] = 0u;
-    }
-  }
-  __syncthreads();
-
-  if (!fast_path) {
-    const uint32_t exact_cut = s_state[6], ties_needed = s_state[7];
-    for (int32_t base = 0; base < a.local_vocab_size; base += kThreads) {
-      const int32_t idx = base + tid;
-      uint16_t ord = 0u;
-      if (idx < a.local_vocab_size) {
-        ord = fp16_to_ordered_u16(__half_as_ushort(__ldg(row_ptr + idx)));
-        if (ord > kFp16NegInfOrd && (ord >> 8) == hi_cut && ord > exact_cut) {
-          const uint32_t pos = atomicAdd(&s_state[5], 1u);
-          if (pos < 512u) {
-            s_cand_key[pos] = static_cast<uint32_t>(ord);
-            s_cand_id[pos] = idx;
-          }
-        }
-      }
-      collect_chunk_ties<kWarps, 512u>(
-          (idx < a.local_vocab_size) && (ord == exact_cut),
-          static_cast<uint32_t>(ord), idx, ties_needed, tid, warp, lane,
-          s_warp_i, &s_state[4], &s_state[3], &s_state[5], s_cand_key,
-          s_cand_id);
-    }
-  }
-
-  const uint32_t cand_cnt = (s_state[5] < 512u) ? s_state[5] : 512u;
-  uint32_t n_pow2 = 1u;
-  while (n_pow2 < cand_cnt) n_pow2 <<= 1;
-  for (uint32_t i = cand_cnt + static_cast<uint32_t>(tid); i < n_pow2;
-       i += static_cast<uint32_t>(kThreads)) {
-    s_cand_key[i] = 0u;
-    s_cand_id[i] = -1;
-  }
-  __syncthreads();
-
-  bitonic_sort_desc<uint32_t>(s_cand_key, s_cand_id, n_pow2, tid, kThreads);
-  emit_local_topk_row(a, row, tid, static_cast<int32_t>(k_eff), cand_cnt,
-                      s_cand_key, s_cand_id, s_fstate[1], s_fstate[2], false);
-}
 
 __global__ __launch_bounds__(256, 2) void local_topk_f32_kernel(
     OnecatLocalTopkDesc a) {
@@ -1376,13 +994,9 @@ OnecatStatus onecat_local_topk_fp16(const OnecatLocalTopkDesc* desc,
                                       "onecat_local_topk_fp16(dev)");
   }
   cudaStream_t cu_stream = onecat::detail::unwrap_stream(stream);
-  if (d.logits_fp32) {
-    local_topk_f32_kernel<<<static_cast<unsigned int>(d.num_rows), 256, 0,
-                            cu_stream>>>(d);
-  } else {
-    local_topk_fp16_kernel<<<static_cast<unsigned int>(d.num_rows), 512, 0,
-                             cu_stream>>>(d);
-  }
+  if (!d.logits_fp32) return onecat::sm70::topk::launch_local_topk_fp16(d, cu_stream);
+  local_topk_f32_kernel<<<static_cast<unsigned int>(d.num_rows), 256, 0,
+                          cu_stream>>>(d);
   return onecat::detail::check_cuda(cudaGetLastError(),
                                     "onecat_local_topk_fp16");
 }
