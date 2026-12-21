@@ -22,3 +22,4 @@ onecat-plan.workspace = true
 onecat-weights.workspace = true
 onecat-engine.workspace = true
 onecat-serve.workspace = true
+onecat-vision = { path = "../onecat-vision" }

@@ -119,3 +119,4 @@ pub use safetensors::{
     SafetensorsSource, bf16_to_fp16_slice, bf16_to_fp16_vec, f32_to_fp16_slice, f32_to_fp16_vec,
 };
 pub use source::{SourceDtype, SourceFormat, SourceTensorMeta, WeightSource};
+pub use st_reader::{RawSafetensorsStore, RawStDtype, RawStMeta};

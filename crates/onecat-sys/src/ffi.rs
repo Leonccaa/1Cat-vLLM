@@ -8034,6 +8034,75 @@ unsafe extern "C" {
     ) -> OnecatStatus;
 
     // --- ops_vision.h ---
+    pub fn onecat_convrot_i8_unpack(
+        codes: *const c_void,
+        scales: *const f32,
+        output: *mut c_void,
+        rows: i32,
+        width: i32,
+        stream: OnecatStream,
+    ) -> OnecatStatus;
+    pub fn onecat_vision_segment_rms(
+        x: *const c_void,
+        gamma: *const c_void,
+        modulation: *const c_void,
+        y: *mut c_void,
+        rows: i32,
+        width: i32,
+        prefix: i32,
+        eps: f32,
+        stream: OnecatStream,
+    ) -> OnecatStatus;
+    pub fn onecat_vision_segment_add(
+        x: *mut c_void,
+        update: *const c_void,
+        gate: *const c_void,
+        rows: i32,
+        width: i32,
+        prefix: i32,
+        stream: OnecatStream,
+    ) -> OnecatStatus;
+    pub fn onecat_vision_dense_sdpa(
+        sess: OnecatSession,
+        input: *const c_void,
+        qw: *const c_void,
+        kw: *const c_void,
+        rope: *const f32,
+        qkv: *mut c_void,
+        scores: *mut c_void,
+        output: *mut c_void,
+        batch: i32,
+        seq: i32,
+        heads: i32,
+        kv: i32,
+        dim: i32,
+        pairs: i32,
+        eps: f32,
+        interleaved: bool,
+        causal: bool,
+        stream: OnecatStream,
+    ) -> OnecatStatus;
+    pub fn onecat_vision_dense_sdpa_padded(
+        sess: OnecatSession,
+        input: *const c_void,
+        qw: *const c_void,
+        kw: *const c_void,
+        rope: *const f32,
+        qkv: *mut c_void,
+        scores: *mut c_void,
+        output: *mut c_void,
+        batch: i32,
+        seq: i32,
+        heads: i32,
+        kv: i32,
+        dim: i32,
+        pairs: i32,
+        eps: f32,
+        interleaved: bool,
+        causal: bool,
+        stream: OnecatStream,
+    ) -> OnecatStatus;
+
     pub fn onecat_vision_normalize_patchify_fp16(
         desc: *const OnecatVisionPatchifyDesc,
         stream: OnecatStream,
