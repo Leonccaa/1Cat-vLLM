@@ -2,7 +2,8 @@
 // Copyright (c) 2025-2026 1CatAI and contributors
 // 1Cat-vLLM 2.0.0 — L2 Vision Tower (ViT Patchify, LayerNorm, GELU, 2D RoPE,
 // Varlen Flash SDPA, Spatial Merge, Multimodal Scatter) SM70 Kernel C ABI.
-// STRICT HYGIENE: 100% pure C. Zero CUDA / cuBLAS / NCCL / Torch / Python headers.
+// STRICT HYGIENE: 100% pure C. Zero CUDA / cuBLAS / NCCL / Torch / Python
+// headers.
 #pragma once
 
 #include "onecat/types.h"
@@ -42,7 +43,8 @@ OnecatStatus onecat_vision_normalize_patchify_fp16(
 // Exact FP32-accumulated LayerNorm on `[num_tokens, hidden_size]` FP16:
 //   x_eff = input + (residual_in != NULL ? residual_in : 0)
 //   if (residual_out != NULL) residual_out = fp16(x_eff)
-//   output = fp16((x_eff - mean(x_eff)) * rsqrt(var(x_eff) + eps) * gamma + beta)
+//   output = fp16((x_eff - mean(x_eff)) * rsqrt(var(x_eff) + eps) * gamma +
+//   beta)
 typedef struct OnecatVisionLayerNormDesc {
   const void* input;
   const void* residual_in;
@@ -55,8 +57,8 @@ typedef struct OnecatVisionLayerNormDesc {
   float eps;
 } OnecatVisionLayerNormDesc;
 
-OnecatStatus onecat_vision_layernorm_fp16(
-    const OnecatVisionLayerNormDesc* desc, OnecatStream stream);
+OnecatStatus onecat_vision_layernorm_fp16(const OnecatVisionLayerNormDesc* desc,
+                                          OnecatStream stream);
 
 // Fast exact tanh-approx GELU activation on `[numel]` FP16:
 //   0.5 * x * (1 + tanh(sqrt(2 / pi) * (x + 0.044715 * x^3)))
@@ -115,16 +117,55 @@ OnecatStatus onecat_vision_spatial_merge_fp16(
 
 // Scatters projected vision embeddings `[num_vision_tokens, hidden_size]` FP16
 // into `text_embeds_inout` `[num_text_tokens, hidden_size]` FP16 at row indices
-// given by `vision_positions [num_vision_tokens]` (out-of-range indices skipped).
+// given by `vision_positions [num_vision_tokens]` (out-of-range indices
+// skipped).
 OnecatStatus onecat_vision_scatter_embed_fp16(
     const void* vision_embeds, const int32_t* vision_positions,
     void* text_embeds_inout, int32_t num_vision_tokens, int32_t num_text_tokens,
     int32_t hidden_size, OnecatStream stream);
 
-// Fused LayerScale + residual add: `residual_inout[t, d] += gamma[d] * x[t, d]` (FP32 acc).
-OnecatStatus onecat_vision_layerscale_add_fp16(
-    void* residual_inout, const void* x, const void* gamma, int32_t num_tokens,
-    int32_t hidden_size, OnecatStream stream);
+// Fused LayerScale + residual add: `residual_inout[t, d] += gamma[d] * x[t, d]`
+// (FP32 acc).
+OnecatStatus onecat_vision_layerscale_add_fp16(void* residual_inout,
+                                               const void* x, const void* gamma,
+                                               int32_t num_tokens,
+                                               int32_t hidden_size,
+                                               OnecatStream stream);
+
+// Recover FP16 rows from regular H4^4 rotations in 256-column groups.
+OnecatStatus onecat_convrot_i8_unpack(const void* codes, const float* scales,
+                                      void* output, int32_t rows, int32_t width,
+                                      OnecatStream stream);
+
+// RMSNorm with optional [shift, scale] and a second set at +6*width for prefix
+// rows.
+OnecatStatus onecat_vision_segment_rms(const void* x, const void* gamma,
+                                       const void* modulation, void* y,
+                                       int32_t rows, int32_t width,
+                                       int32_t prefix, float eps,
+                                       OnecatStream stream);
+
+// Scaled residual add. Prefix rows use the gate at +6*width.
+OnecatStatus onecat_vision_segment_add(void* x, const void* update,
+                                       const void* gate, int32_t rows,
+                                       int32_t width, int32_t prefix,
+                                       OnecatStream stream);
+
+// Fused QK normalization and partial split-half RoPE, followed by dense SDPA.
+// Scratch in FP16 elements: qkv[3,B,H,S,D], scores[B,H,S,round_up(S,8)].
+OnecatStatus onecat_vision_dense_sdpa(
+    OnecatSession sess, const void* input, const void* qw, const void* kw,
+    const float* rope, void* qkv, void* scores, void* output, int32_t batch,
+    int32_t seq, int32_t heads, int32_t kv, int32_t dim, int32_t pairs,
+    float eps, bool interleaved, bool causal, OnecatStream stream);
+
+// Single noncausal sequence. P=round_up(S,8). Input and RoPE have S rows.
+// FP16 storage: qkv[3,H,P,D], scores[H,P,P], output[P,H,D] (first S valid).
+OnecatStatus onecat_vision_dense_sdpa_padded(
+    OnecatSession sess, const void* input, const void* qw, const void* kw,
+    const float* rope, void* qkv, void* scores, void* output, int32_t batch,
+    int32_t seq, int32_t heads, int32_t kv, int32_t dim, int32_t pairs,
+    float eps, bool interleaved, bool causal, OnecatStream stream);
 
 #ifdef __cplusplus
 }

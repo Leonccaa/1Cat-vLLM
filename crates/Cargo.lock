@@ -1271,6 +1271,7 @@ dependencies = [
  "onecat-ops",
  "onecat-plan",
  "onecat-serve",
+ "onecat-vision",
  "onecat-weights",
  "reqwest",
  "serde_json",
@@ -1384,6 +1385,7 @@ dependencies = [
  "onecat-plan",
  "onecat-weights",
  "serde_json",
+ "tokenizers",
  "tracing",
 ]
 

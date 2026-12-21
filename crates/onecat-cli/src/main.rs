@@ -9,6 +9,7 @@ mod cache_cmd;
 mod cli_args;
 mod doctor;
 mod engram_cmd;
+mod image;
 mod preflight;
 mod verify_ci;
 mod verify_prefix;
@@ -59,6 +60,7 @@ async fn main() -> Result<()> {
         onecat_ops::ensure_eager_cuda_module_loading();
     }
     match cli.command {
+        Commands::Image(args) => image::run(args),
         Commands::Doctor { min_sm_clock, json } => run_doctor(min_sm_clock, json),
         Commands::Engram {
             model,

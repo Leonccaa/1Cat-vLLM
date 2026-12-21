@@ -108,3 +108,4 @@ mod tests {
         assert!(std::env::var_os("CUDA_MODULE_LOADING").is_some());
     }
 }
+pub mod dense_vision;

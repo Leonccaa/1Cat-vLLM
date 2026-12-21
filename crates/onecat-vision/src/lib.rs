@@ -62,3 +62,4 @@ pub use tower::{
     VisionBlockWeights, VisionLayerNormWeights, VisionLinear, VisionMlpWeights, VisionTower,
     VisionTowerConfig, VisionTowerWeights, VisionWorkspace,
 };
+pub mod h3_image;

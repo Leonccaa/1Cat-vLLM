@@ -101,6 +101,8 @@ impl BenchPrefixMode {
 
 #[derive(Subcommand, Debug)]
 pub(crate) enum Commands {
+    /// Render MiniMax-H3-Image INT8 or NVFP4 prompts as PNG files on V100 GPUs.
+    Image(crate::image::ImageArgs),
     /// Probe all V100 GPUs, verify C ABI, SM clocks, ECC, and NVLink full-mesh topology.
     Doctor {
         #[arg(long, default_value_t = 1200)]
