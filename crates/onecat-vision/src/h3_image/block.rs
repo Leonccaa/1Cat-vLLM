@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: LicenseRef-MITNC-1.0
 // Copyright (c) 2025-2026 1CatAI and contributors
 use super::*;
-use onecat_ops::dense_vision::{DenseAttention, Segment};
+use onecat_ops::dense_vision::{DenseAttention, Segment, SegmentNextNorm, SegmentReduce};
+use onecat_ops::{Event, Stream, stream_wait_event};
 
 #[derive(Clone, Copy)]
 pub(super) enum Stage {
@@ -22,6 +23,12 @@ impl Stage {
     }
 }
 
+struct DequantPipe {
+    stream: Stream,
+    ready: [Event; 2],
+    done: [Event; 2],
+}
+
 pub(super) struct Work {
     pub x: Buffer,
     pub tmp: Buffer,
@@ -30,6 +37,8 @@ pub(super) struct Work {
     attention: Buffer,
     scores: Buffer,
     pub scratch: Buffer,
+    scratch_alt: Buffer,
+    dequant: Option<DequantPipe>,
     pub batch: usize,
     pub seq: usize,
     pub prefix: usize,
@@ -39,6 +48,33 @@ pub(super) struct Work {
 impl Work {
     pub fn active_bytes(&self) -> usize {
         self.batch * self.seq * self.stage.geometry().0 * 2
+    }
+    pub fn zero_pad_tail(&self, s: &Session) -> Result<()> {
+        if !matches!(self.stage, Stage::Image(_)) {
+            return Ok(());
+        }
+        let (h, a, _, d, f) = self.stage.geometry();
+        let rows = self.batch * self.seq;
+        let m_pad = rows.next_multiple_of(8);
+        if m_pad == rows {
+            return Ok(());
+        }
+        let tail = m_pad - rows;
+        let cu = s.compute_stream();
+        mem::memset_async(
+            Mut::from_buf_offset(&self.tmp, rows * h * 2),
+            0,
+            tail * h * 2,
+            cu,
+        )?;
+        let att_cols = f.max(a * d);
+        mem::memset_async(
+            Mut::from_buf_offset(&self.attention, rows * att_cols * 2),
+            0,
+            tail * att_cols * 2,
+            cu,
+        )?;
+        Ok(())
     }
     pub fn new(
         s: &Session,
@@ -51,8 +87,8 @@ impl Work {
     ) -> Result<Self> {
         let (h, a, kv, d, f) = stage.geometry();
         let m = batch * seq;
-        let physical = if matches!(stage, Stage::Image(_)) {
-            seq.next_multiple_of(8)
+        let m_pad = if matches!(stage, Stage::Image(_)) {
+            m.next_multiple_of(8)
         } else {
             m
         };
@@ -66,24 +102,39 @@ impl Work {
             );
             Some((upload(s, angles)?, angles.len() / 2 / seq))
         };
-        Ok(Self {
-            x: alloc(m * h)?,
-            tmp: alloc(m * h)?,
-            wide: alloc(m * (2 * f).max((a + 2 * kv) * d))?,
-            packed: alloc(physical * 3 * a * d)?,
-            attention: alloc((m * f).max(physical * a * d))?,
-            scores: alloc(physical * a * seq.next_multiple_of(8))?,
-            scratch: alloc(if compact {
-                h * (2 * f).max((a + 2 * kv) * d)
-            } else {
-                0
-            })?,
+        let scratch_elems = if compact {
+            h * (2 * f).max((a + 2 * kv) * d)
+        } else {
+            0
+        };
+        let dequant = if compact {
+            Some(DequantPipe {
+                stream: Stream::new(s, false)?,
+                ready: [Event::new(s, false)?, Event::new(s, false)?],
+                done: [Event::new(s, false)?, Event::new(s, false)?],
+            })
+        } else {
+            None
+        };
+        let work = Self {
+            x: alloc(m_pad * h)?,
+            tmp: alloc(m_pad * h)?,
+            wide: alloc(m_pad * (2 * f).max((a + 2 * kv) * d))?,
+            packed: alloc(m * 3 * a * d)?,
+            attention: alloc(m_pad * f.max(a * d))?,
+            // FlashAttention-2 runs zero-materialization on aligned device buffers.
+            scores: alloc(0)?,
+            scratch: alloc(scratch_elems)?,
+            scratch_alt: alloc(scratch_elems)?,
+            dequant,
             batch,
             seq,
             prefix,
             rope,
             stage,
-        })
+        };
+        work.zero_pad_tail(s)?;
+        Ok(work)
     }
 }
 
@@ -195,31 +246,36 @@ impl Block {
             scale,
         })
     }
-    pub fn run(&self, s: &Session, w: &Work, step: usize) -> Result<()> {
-        self.run_rank(s, w, step, None)
+
+    fn time_coeff(&self, step: usize) -> Result<Option<&Buffer>> {
+        match &self.scale {
+            Scale::Time(v) => Ok(Some(v.get(step).context("invalid PDD step")?)),
+            _ => Ok(None),
+        }
     }
-    pub fn run_rank(
-        &self,
+
+    /// Executes a contiguous stack of transformer blocks with:
+    /// 1) Fused inter-layer AllReduce + gated segment residual add + modulated RMSNorm
+    ///    (1-kernel NVLink SP when NVLink P2P is available; seamless PCIe/NCCL/single-GPU fallback).
+    /// 2) Double-buffered async stream dequantization when packed weights are active.
+    /// 3) Multiple-of-8 GEMM row padding on DiT (`Stage::Image`) for peak Volta Tensor Core MFU.
+    pub fn run_layers(
+        layers: &[Self],
         s: &Session,
         w: &Work,
         step: usize,
         comm: Option<&onecat_ops::Comm>,
     ) -> Result<()> {
-        let (width, heads, kv, dim, f) = w.stage.geometry();
-        let reduce = || -> Result<()> {
-            if let Some(c) = comm {
-                onecat_ops::comm::all_reduce(
-                    c,
-                    Ptr::from_buf(&w.tmp),
-                    Mut::from_buf(&w.tmp),
-                    w.batch * w.seq * width,
-                    onecat_ops::OnecatDtype::ONECAT_DTYPE_FP16,
-                    s.compute_stream(),
-                )?;
-            }
-            Ok(())
+        let Some(first) = layers.first() else {
+            return Ok(());
         };
+        let (width, heads, kv, dim, f) = w.stage.geometry();
         let rows = w.batch * w.seq;
+        let m_gemm = if matches!(w.stage, Stage::Image(_)) {
+            rows.next_multiple_of(8)
+        } else {
+            rows
+        };
         let causal = matches!(w.stage, Stage::Text);
         let eps = if causal { 1e-6 } else { 1e-5 };
         let norm_eps = if matches!(w.stage, Stage::Refine | Stage::Image(_)) {
@@ -227,58 +283,149 @@ impl Block {
         } else {
             eps
         };
-        let coeff = match &self.scale {
-            Scale::Time(v) => Some(v.get(step).context("invalid PDD step")?),
-            _ => None,
-        };
-        let mut seg = Segment {
+        let sp_residual = comm.is_some();
+        let base_seg = Segment {
             rows,
             width,
             prefix: w.prefix,
-            coefficients: coeff.map(|c| (c, 0)),
+            coefficients: None,
         };
-        seg.norm(s, &w.x, &self.n1, &w.tmp, norm_eps)?;
-        self.qkv.run(s, &w.tmp, &w.wide, rows, &w.scratch)?;
-        DenseAttention {
-            batch: w.batch,
-            seq: w.seq,
-            heads,
-            kv,
-            dim,
-            eps,
-            causal,
-            interleaved: matches!(w.stage, Stage::Decode),
-            norms: self.norms.as_ref().map(|(q, k)| (q, k)),
-            rope: w.rope.as_ref().map(|(r, n)| (r, *n)),
+        let first_coeff = first.time_coeff(step)?;
+        let init_seg = Segment {
+            coefficients: first_coeff.map(|c| (c, 0)),
+            ..base_seg
+        };
+        init_seg.norm(s, &w.x, &first.n1, &w.tmp, norm_eps)?;
+
+        let use_pipe = w.dequant.is_some() && first.qkv.is_packed();
+        if let Some(pipe) = w.dequant.as_ref().filter(|_| use_pipe) {
+            pipe.done[0].record(s.compute_stream())?;
+            pipe.done[1].record(s.compute_stream())?;
+            stream_wait_event(pipe.stream.raw(), &pipe.done[0])?;
+            first.qkv.unpack_into(s, &w.scratch, pipe.stream.raw())?;
+            pipe.ready[0].record(pipe.stream.raw())?;
         }
-        .forward(s, &w.wide, &w.packed, &w.scores, &w.attention)?;
-        let x = self.out.smooth_input(s, &w.attention, &w.wide, rows)?;
-        self.out.run(s, x, &w.tmp, rows, &w.scratch)?;
-        seg.coefficients = match &self.scale {
-            Scale::Fixed(g, _) => Some((g, 0)),
-            _ => coeff.map(|c| (c, 2)),
+
+        let prefetch = |linear: &Linear, slot: usize| -> Result<()> {
+            if let Some(pipe) = w.dequant.as_ref().filter(|_| use_pipe) {
+                let dst = if slot == 0 {
+                    &w.scratch
+                } else {
+                    &w.scratch_alt
+                };
+                stream_wait_event(pipe.stream.raw(), &pipe.done[slot])?;
+                linear.unpack_into(s, dst, pipe.stream.raw())?;
+                pipe.ready[slot].record(pipe.stream.raw())?;
+            }
+            Ok(())
         };
-        reduce()?;
-        seg.add(s, &w.x, &w.tmp)?;
-        seg.coefficients = coeff.map(|c| (c, 3));
-        seg.norm(s, &w.x, &self.n2, &w.tmp, norm_eps)?;
-        self.up.run(s, &w.tmp, &w.wide, rows, &w.scratch)?;
-        onecat_ops::norm_hc::silu_and_mul_fp16(
-            Ptr::from_buf(&w.wide),
-            Mut::from_buf(&w.attention),
-            rows as i32,
-            f as i32,
-            0.,
-            s.compute_stream(),
-        )?;
-        let x = self.down.smooth_input(s, &w.attention, &w.wide, rows)?;
-        self.down.run(s, x, &w.tmp, rows, &w.scratch)?;
-        seg.coefficients = match &self.scale {
-            Scale::Fixed(_, g) => Some((g, 0)),
-            _ => coeff.map(|c| (c, 5)),
+        let run_gemm = |linear: &Linear, x: &Buffer, out: &Buffer, slot: usize| -> Result<()> {
+            if let Some(pipe) = w.dequant.as_ref().filter(|_| use_pipe) {
+                let wt = if slot == 0 {
+                    &w.scratch
+                } else {
+                    &w.scratch_alt
+                };
+                stream_wait_event(s.compute_stream(), &pipe.ready[slot])?;
+                linear.gemm(s, x, wt, out, m_gemm)?;
+                pipe.done[slot].record(s.compute_stream())?;
+                Ok(())
+            } else {
+                linear.run(s, x, out, m_gemm, &w.scratch)
+            }
         };
-        reduce()?;
-        seg.add(s, &w.x, &w.tmp)
+
+        for (i, layer) in layers.iter().enumerate() {
+            let coeff = layer.time_coeff(step)?;
+            // 1. QKV GEMM (slot 0) overlapped with async prefetch of `out` (slot 1)
+            prefetch(&layer.out, 1)?;
+            run_gemm(&layer.qkv, &w.tmp, &w.wide, 0)?;
+
+            // 2. FlashAttention-2 overlapped with async prefetch of `up` (slot 0)
+            prefetch(&layer.up, 0)?;
+            DenseAttention {
+                batch: w.batch,
+                seq: w.seq,
+                heads,
+                kv,
+                dim,
+                eps,
+                causal,
+                interleaved: matches!(w.stage, Stage::Decode),
+                norms: layer.norms.as_ref().map(|(q, k)| (q, k)),
+                rope: w.rope.as_ref().map(|(r, n)| (r, *n)),
+            }
+            .forward(s, &w.wide, &w.packed, &w.scores, &w.attention)?;
+
+            // 3. Out GEMM (slot 1) + fused Comm/Add/Norm(n2) overlapped with `down` prefetch
+            let x_out = layer.out.smooth_input(s, &w.attention, &w.wide, rows)?;
+            run_gemm(&layer.out, x_out, &w.tmp, 1)?;
+            prefetch(&layer.down, 1)?;
+
+            let gate1 = match &layer.scale {
+                Scale::Fixed(g, _) => Some((g, 0)),
+                _ => coeff.map(|c| (c, 2)),
+            };
+            base_seg.reduce_add_norm(
+                s,
+                &w.tmp,
+                &w.x,
+                SegmentReduce {
+                    comm,
+                    gate: gate1,
+                    next_norm: Some(SegmentNextNorm {
+                        gamma: &layer.n2,
+                        modulation: coeff.map(|c| (c, 3)),
+                        eps: norm_eps,
+                    }),
+                    sp_residual,
+                },
+            )?;
+
+            // 4. FFN Up GEMM (slot 0) + SwiGLU overlapped with next layer's `qkv` prefetch
+            run_gemm(&layer.up, &w.tmp, &w.wide, 0)?;
+            if let Some(next) = layers.get(i + 1) {
+                prefetch(&next.qkv, 0)?;
+            }
+            onecat_ops::norm_hc::silu_and_mul_fp16(
+                Ptr::from_buf(&w.wide),
+                Mut::from_buf(&w.attention),
+                rows as i32,
+                f as i32,
+                0.,
+                s.compute_stream(),
+            )?;
+
+            // 5. FFN Down GEMM (slot 1) + fused Comm/Add + next layer's Norm(n1) (or finalize)
+            let x_down = layer.down.smooth_input(s, &w.attention, &w.wide, rows)?;
+            run_gemm(&layer.down, x_down, &w.tmp, 1)?;
+            let gate2 = match &layer.scale {
+                Scale::Fixed(_, g) => Some((g, 0)),
+                _ => coeff.map(|c| (c, 5)),
+            };
+            let next_norm = if let Some(next) = layers.get(i + 1) {
+                let next_coeff = next.time_coeff(step)?;
+                Some(SegmentNextNorm {
+                    gamma: &next.n1,
+                    modulation: next_coeff.map(|c| (c, 0)),
+                    eps: norm_eps,
+                })
+            } else {
+                None
+            };
+            base_seg.reduce_add_norm(
+                s,
+                &w.tmp,
+                &w.x,
+                SegmentReduce {
+                    comm,
+                    gate: gate2,
+                    next_norm,
+                    sp_residual,
+                },
+            )?;
+        }
+        Ok(())
     }
 }
 

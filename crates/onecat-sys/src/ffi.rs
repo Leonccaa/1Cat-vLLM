@@ -324,6 +324,38 @@ impl Default for OnecatCommRmsNormDesc {
 
 #[repr(C)]
 #[derive(Debug, Copy, Clone)]
+pub struct OnecatCommSegmentRmsDesc {
+    pub hidden_inout: *mut c_void,
+    pub residual_inout: *mut c_void,
+    pub gate: *const c_void,
+    pub norm_weight: *const c_void,
+    pub modulation: *const c_void,
+    pub num_tokens: i32,
+    pub hidden_size: i32,
+    pub prefix: i32,
+    pub eps: f32,
+    pub sp_residual: bool,
+}
+
+impl Default for OnecatCommSegmentRmsDesc {
+    fn default() -> Self {
+        Self {
+            hidden_inout: std::ptr::null_mut(),
+            residual_inout: std::ptr::null_mut(),
+            gate: std::ptr::null(),
+            norm_weight: std::ptr::null(),
+            modulation: std::ptr::null(),
+            num_tokens: 0,
+            hidden_size: 0,
+            prefix: 0,
+            eps: 0.0,
+            sp_residual: false,
+        }
+    }
+}
+
+#[repr(C)]
+#[derive(Debug, Copy, Clone)]
 pub struct OnecatCommSandwichNormDesc {
     pub hidden_inout: *mut c_void,
     pub residual_inout: *mut c_void,
@@ -6412,6 +6444,11 @@ unsafe extern "C" {
     pub fn onecat_comm_prefill_push_rs_rms_norm_ag_fp16(
         comm: OnecatComm,
         desc: *const OnecatCommRmsNormDesc,
+        stream: OnecatStream,
+    ) -> OnecatStatus;
+    pub fn onecat_comm_all_reduce_segment_rms_fp16(
+        comm: OnecatComm,
+        desc: *const OnecatCommSegmentRmsDesc,
         stream: OnecatStream,
     ) -> OnecatStatus;
     pub fn onecat_comm_1stage_push_rms_norm_fp16_overwrite_res(

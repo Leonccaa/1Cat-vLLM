@@ -106,6 +106,29 @@ OnecatStatus onecat_comm_1stage_push_rms_norm_fp16(
 OnecatStatus onecat_comm_prefill_push_rs_rms_norm_ag_fp16(
     OnecatComm comm, const OnecatCommRmsNormDesc* desc, OnecatStream stream);
 
+// Fused AllReduce + gated segment residual add + optional modulated segment
+// RMSNorm (FP16). Uses 1-kernel sequence-parallel NVLink PUSH RS+Add+Norm+AG
+// when `comm` has verified full-mesh NVLink P2P and `sp_residual` is true, and
+// falls back seamlessly on PCIe P2P, host-mapped PCIe, NCCL, and single-GPU
+// (`comm == NULL` or `world_size == 1`) with identical numerical semantics.
+// When `norm_weight == NULL`, finalizes the residual add (and AllGathers
+// `residual_inout` across ranks when NVLink SP is active).
+typedef struct OnecatCommSegmentRmsDesc {
+  void* hidden_inout;      // [num_tokens, hidden_size] FP16 (in: partial, out: normed if norm_weight != NULL)
+  void* residual_inout;    // [num_tokens, hidden_size] FP16 (updated in place)
+  const void* gate;        // Optional [hidden_size] (+6*hidden_size when prefix > 0) FP16
+  const void* norm_weight; // Optional [hidden_size] FP16 (NULL = finalize residual add)
+  const void* modulation;  // Optional [2*hidden_size] (+6*hidden_size when prefix > 0) FP16
+  int32_t num_tokens;
+  int32_t hidden_size;
+  int32_t prefix;
+  float eps;
+  bool sp_residual;
+} OnecatCommSegmentRmsDesc;
+
+OnecatStatus onecat_comm_all_reduce_segment_rms_fp16(
+    OnecatComm comm, const OnecatCommSegmentRmsDesc* desc, OnecatStream stream);
+
 // Wave-3 Low-Latency NVLink P2P Collectives & Mailbox Primitives.
 OnecatStatus onecat_comm_1stage_push_rms_norm_fp16_overwrite_res(
     OnecatComm comm, const OnecatCommRmsNormDesc* desc, OnecatStream stream);

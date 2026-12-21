@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: LicenseRef-MITNC-1.0
 // Copyright (c) 2025-2026 1CatAI and contributors
 //! Dense image transformer primitives. All sizes are in elements.
-use crate::{DeviceBuffer as Buffer, Session};
+use crate::{Comm, DeviceBuffer as Buffer, OnecatCommSegmentRmsDesc, OnecatStream, Session};
 use anyhow::{Result, ensure};
 use onecat_sys::{check, ffi};
 use std::ptr::null;
@@ -13,6 +13,17 @@ pub fn unpack(
     out: &Buffer,
     rows: usize,
     width: usize,
+) -> Result<()> {
+    unpack_on_stream(codes, scales, out, rows, width, sess.compute_stream())
+}
+
+pub fn unpack_on_stream(
+    codes: &Buffer,
+    scales: &Buffer,
+    out: &Buffer,
+    rows: usize,
+    width: usize,
+    stream: OnecatStream,
 ) -> Result<()> {
     ensure!(
         rows > 0 && width > 0 && width.is_multiple_of(256) && rows <= i32::MAX as usize / width,
@@ -29,7 +40,7 @@ pub fn unpack(
             out.as_mut_ptr(),
             rows as i32,
             width as i32,
-            sess.compute_stream(),
+            stream,
         )
     })?;
     Ok(())
@@ -42,6 +53,18 @@ pub struct Segment<'a> {
     /// Offset in vectors to modulation coefficients for this sublayer.
     pub coefficients: Option<(&'a Buffer, usize)>,
 }
+pub struct SegmentNextNorm<'a> {
+    pub gamma: &'a Buffer,
+    pub modulation: Option<(&'a Buffer, usize)>,
+    pub eps: f32,
+}
+pub struct SegmentReduce<'a> {
+    pub comm: Option<&'a Comm>,
+    pub gate: Option<(&'a Buffer, usize)>,
+    pub next_norm: Option<SegmentNextNorm<'a>>,
+    pub sp_residual: bool,
+}
+
 impl Segment<'_> {
     fn validate(&self, x: &Buffer, y: &Buffer, n: usize) -> Result<*const std::ffi::c_void> {
         let Self {
@@ -108,6 +131,83 @@ impl Segment<'_> {
         })?;
         Ok(())
     }
+    /// Fused AllReduce + gated segment residual add + optional modulated segment RMSNorm.
+    /// When `op.comm` is `Some` with full-mesh NVLink P2P and `op.sp_residual` is true, runs
+    /// 1-kernel sequence-parallel PUSH RS+Add+Norm+AG; on PCIe P2P, host-mapped PCIe,
+    /// NCCL, or single-GPU (`op.comm == None`), falls back seamlessly to exact AllReduce +
+    /// local 1-pass fused segment add+norm.
+    pub fn reduce_add_norm(
+        &self,
+        sess: &Session,
+        hidden_inout: &Buffer,
+        residual_inout: &Buffer,
+        op: SegmentReduce<'_>,
+    ) -> Result<()> {
+        let SegmentReduce {
+            comm,
+            gate,
+            next_norm,
+            sp_residual,
+        } = op;
+        let Self {
+            rows,
+            width,
+            prefix,
+            ..
+        } = *self;
+        ensure!(
+            rows > 0 && width > 0 && rows <= i32::MAX as usize / width && prefix <= rows,
+            "invalid segment shape"
+        );
+        ensure!(
+            hidden_inout.len() >= rows * width * 2 && residual_inout.len() >= rows * width * 2,
+            "short segment buffer"
+        );
+        let extra = if prefix > 0 { 6 } else { 0 };
+        let gate_ptr = if let Some((c, off)) = gate {
+            ensure!(
+                off <= 6 && c.len() / 2 / width >= off + 1 + extra,
+                "short gate buffer"
+            );
+            c.as_ptr().cast::<u8>().wrapping_add(off * width * 2).cast()
+        } else {
+            null()
+        };
+        let (norm_ptr, mod_ptr, eps) = if let Some(SegmentNextNorm {
+            gamma,
+            modulation,
+            eps,
+        }) = next_norm
+        {
+            ensure!(gamma.len() >= width * 2, "short RMS weights");
+            ensure!(eps > 0.0, "invalid RMS eps");
+            let mp = if let Some((c, off)) = modulation {
+                ensure!(
+                    off <= 6 && c.len() / 2 / width >= off + 2 + extra,
+                    "short modulation buffer"
+                );
+                c.as_ptr().cast::<u8>().wrapping_add(off * width * 2).cast()
+            } else {
+                null()
+            };
+            (gamma.as_ptr(), mp, eps)
+        } else {
+            (null(), null(), 0.0)
+        };
+        let desc = OnecatCommSegmentRmsDesc {
+            hidden_inout: hidden_inout.as_mut_ptr(),
+            residual_inout: residual_inout.as_mut_ptr(),
+            gate: gate_ptr,
+            norm_weight: norm_ptr,
+            modulation: mod_ptr,
+            num_tokens: rows as i32,
+            hidden_size: width as i32,
+            prefix: prefix as i32,
+            eps,
+            sp_residual,
+        };
+        crate::comm::all_reduce_segment_rms_fp16(comm, &desc, sess.compute_stream())
+    }
 }
 
 pub struct DenseAttention<'a> {
@@ -157,7 +257,6 @@ impl DenseAttention<'_> {
         ensure!(
             input.len() >= 2 * batch * seq * (heads + 2 * kv) * dim
                 && qkv.len() >= 6 * n * dim
-                && scores.len() >= 2 * n * seq.next_multiple_of(8)
                 && output.len() >= 2 * n * dim,
             "short attention buffer"
         );
@@ -176,29 +275,22 @@ impl DenseAttention<'_> {
         } else {
             (null(), 0)
         };
-        let padded = seq.next_multiple_of(8);
-        let aligned = batch == 1
-            && dim == 128
-            && !causal
-            && padded > seq
-            && seq >= 128
-            && qkv.len() >= 6 * heads * padded * dim
-            && scores.len() >= 2 * heads * padded * padded
-            && output.len() >= 2 * heads * padded * dim;
-        let run = if aligned {
-            ffi::onecat_vision_dense_sdpa_padded
+        // FlashAttention-2 runs directly on 16-byte aligned device buffers with
+        // zero attention-score matrix materialization (`scores` may be empty).
+        let scores_ptr = if scores.len() >= 2 * n * seq.next_multiple_of(8) {
+            scores.as_mut_ptr()
         } else {
-            ffi::onecat_vision_dense_sdpa
+            std::ptr::null_mut()
         };
         check(unsafe {
-            run(
+            ffi::onecat_vision_dense_sdpa(
                 sess.raw(),
                 input.as_ptr(),
                 q,
                 k,
                 angles,
                 qkv.as_mut_ptr(),
-                scores.as_mut_ptr(),
+                scores_ptr,
                 output.as_mut_ptr(),
                 batch as i32,
                 seq as i32,

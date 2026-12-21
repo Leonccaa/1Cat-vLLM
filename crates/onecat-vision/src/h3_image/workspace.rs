@@ -42,6 +42,7 @@ impl Pipeline {
                     write(s, rope, 0, &angles)?;
                     r.seq = seq;
                     r.prefix = prefix;
+                    r.zero_pad_tail(s)?;
                 }
                 b.grid = (w, h);
             }

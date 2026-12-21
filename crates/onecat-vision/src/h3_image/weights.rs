@@ -7,7 +7,7 @@ enum Packed {
     Nvfp4(nvfp4::Storage),
 }
 use anyhow::bail;
-use onecat_ops::dense_vision::unpack;
+use onecat_ops::dense_vision::{unpack, unpack_on_stream};
 use onecat_weights::{RawSafetensorsStore as Store, RawStDtype as Dtype, bf16_to_f16, bf16_to_f32};
 
 pub(super) fn upload<T: Copy>(s: &Session, data: &[T]) -> Result<Buffer> {
@@ -274,23 +274,33 @@ impl Linear {
             alpha: 1.,
         })
     }
-    pub fn run(
+    pub fn is_packed(&self) -> bool {
+        self.packed.is_some()
+    }
+    pub fn unpack_into(
+        &self,
+        s: &Session,
+        dst: &Buffer,
+        stream: onecat_ops::OnecatStream,
+    ) -> Result<()> {
+        if let Some(packed) = &self.packed {
+            match packed {
+                Packed::ConvRot(sc) => {
+                    unpack_on_stream(&self.weight, sc, dst, self.n, self.k, stream)?
+                }
+                Packed::Nvfp4(st) => st.expand_on_stream(s, &self.weight, dst, self.k, stream)?,
+            }
+        }
+        Ok(())
+    }
+    pub fn gemm(
         &self,
         s: &Session,
         x: &Buffer,
+        weight: &Buffer,
         out: &Buffer,
         m: usize,
-        scratch: &Buffer,
     ) -> Result<()> {
-        let w = if let Some(packed) = &self.packed {
-            match packed {
-                Packed::ConvRot(sc) => unpack(s, &self.weight, sc, scratch, self.n, self.k)?,
-                Packed::Nvfp4(st) => st.expand(s, &self.weight, scratch, self.k)?,
-            }
-            scratch
-        } else {
-            &self.weight
-        };
         ensure!(
             x.len() >= m * self.k * 2 && out.len() >= m * self.n * 2,
             "invalid GEMM capacity"
@@ -299,7 +309,7 @@ impl Linear {
             s,
             &onecat_ops::OnecatGemmFp16Desc {
                 a: x.as_ptr(),
-                b: w.as_ptr(),
+                b: weight.as_ptr(),
                 bias: self.bias.as_ref().map_or(std::ptr::null(), Buffer::as_ptr),
                 c: out.as_mut_ptr(),
                 m: m as i32,
@@ -312,5 +322,21 @@ impl Linear {
             },
             s.compute_stream(),
         )
+    }
+    pub fn run(
+        &self,
+        s: &Session,
+        x: &Buffer,
+        out: &Buffer,
+        m: usize,
+        scratch: &Buffer,
+    ) -> Result<()> {
+        let w = if self.is_packed() {
+            self.unpack_into(s, scratch, s.compute_stream())?;
+            scratch
+        } else {
+            &self.weight
+        };
+        self.gemm(s, x, w, out, m)
     }
 }

@@ -146,9 +146,7 @@ impl Decoder {
                     s.compute_stream(),
                 )?;
             }
-            for layer in &self.blocks {
-                layer.run(s, work, 0)?;
-            }
+            Block::run_layers(&self.blocks, s, work, 0, None)?;
             layernorm_fp16(
                 &OnecatVisionLayerNormDesc {
                     input: work.x.as_ptr(),

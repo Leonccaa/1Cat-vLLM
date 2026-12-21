@@ -13,6 +13,16 @@ pub(super) struct Storage {
 
 impl Storage {
     pub(super) fn expand(&self, s: &Session, codes: &Buffer, out: &Buffer, k: usize) -> Result<()> {
+        self.expand_on_stream(s, codes, out, k, s.compute_stream())
+    }
+    pub(super) fn expand_on_stream(
+        &self,
+        s: &Session,
+        codes: &Buffer,
+        out: &Buffer,
+        k: usize,
+        stream: onecat_ops::OnecatStream,
+    ) -> Result<()> {
         let mut off = 0;
         for &(n, global_scale) in &self.spans {
             let end = off + n * k;
@@ -29,7 +39,7 @@ impl Storage {
                 k: k as i32,
                 layout: OnecatQuantLayout::ONECAT_LAYOUT_NVFP4_RAW,
             };
-            linear::dequant_nvfp4_to_fp16(s, &d, s.compute_stream())?;
+            linear::dequant_nvfp4_to_fp16(s, &d, stream)?;
             off = end;
         }
         Ok(())

@@ -15,7 +15,8 @@ use onecat_sys::{Comm, check, ffi};
 use crate::mem::{DeviceMutPtr, DevicePtr};
 
 pub use onecat_sys::ffi::{
-    OnecatCommMoeRouteSumRmsNormDesc, OnecatCommSandwichNormDesc, OnecatCommWideResDesc,
+    OnecatCommMoeRouteSumRmsNormDesc, OnecatCommSandwichNormDesc, OnecatCommSegmentRmsDesc,
+    OnecatCommWideResDesc,
 };
 
 // ============================================================================
@@ -339,6 +340,20 @@ pub fn prefill_push_rs_rms_norm_ag_fp16(
     stream: OnecatStream,
 ) -> Result<()> {
     check(unsafe { ffi::onecat_comm_prefill_push_rs_rms_norm_ag_fp16(comm.raw(), desc, stream) })?;
+    Ok(())
+}
+
+/// Fused AllReduce + gated segment residual add + optional modulated segment RMSNorm (FP16).
+/// Automatically selects the 1-kernel NVLink P2P SP path when full-mesh NVLink P2P is available
+/// and falls back cleanly on PCIe P2P, host-mapped PCIe, NCCL, and single-GPU (`comm == None`).
+#[inline]
+pub fn all_reduce_segment_rms_fp16(
+    comm: Option<&Comm>,
+    desc: &OnecatCommSegmentRmsDesc,
+    stream: OnecatStream,
+) -> Result<()> {
+    let raw = comm.map_or(ptr::null_mut(), Comm::raw);
+    check(unsafe { ffi::onecat_comm_all_reduce_segment_rms_fp16(raw, desc, stream) })?;
     Ok(())
 }
 

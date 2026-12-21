@@ -63,6 +63,61 @@ const EXPECTED_LAYOUT: &[(&str, Option<&str>, usize)] = &[
         offset_of!(ffi::OnecatCommRmsNormDesc, recv_only),
     ),
     (
+        "OnecatCommSegmentRmsDesc",
+        None,
+        size_of::<ffi::OnecatCommSegmentRmsDesc>(),
+    ),
+    (
+        "OnecatCommSegmentRmsDesc",
+        Some("hidden_inout"),
+        offset_of!(ffi::OnecatCommSegmentRmsDesc, hidden_inout),
+    ),
+    (
+        "OnecatCommSegmentRmsDesc",
+        Some("residual_inout"),
+        offset_of!(ffi::OnecatCommSegmentRmsDesc, residual_inout),
+    ),
+    (
+        "OnecatCommSegmentRmsDesc",
+        Some("gate"),
+        offset_of!(ffi::OnecatCommSegmentRmsDesc, gate),
+    ),
+    (
+        "OnecatCommSegmentRmsDesc",
+        Some("norm_weight"),
+        offset_of!(ffi::OnecatCommSegmentRmsDesc, norm_weight),
+    ),
+    (
+        "OnecatCommSegmentRmsDesc",
+        Some("modulation"),
+        offset_of!(ffi::OnecatCommSegmentRmsDesc, modulation),
+    ),
+    (
+        "OnecatCommSegmentRmsDesc",
+        Some("num_tokens"),
+        offset_of!(ffi::OnecatCommSegmentRmsDesc, num_tokens),
+    ),
+    (
+        "OnecatCommSegmentRmsDesc",
+        Some("hidden_size"),
+        offset_of!(ffi::OnecatCommSegmentRmsDesc, hidden_size),
+    ),
+    (
+        "OnecatCommSegmentRmsDesc",
+        Some("prefix"),
+        offset_of!(ffi::OnecatCommSegmentRmsDesc, prefix),
+    ),
+    (
+        "OnecatCommSegmentRmsDesc",
+        Some("eps"),
+        offset_of!(ffi::OnecatCommSegmentRmsDesc, eps),
+    ),
+    (
+        "OnecatCommSegmentRmsDesc",
+        Some("sp_residual"),
+        offset_of!(ffi::OnecatCommSegmentRmsDesc, sp_residual),
+    ),
+    (
         "OnecatCommSandwichNormDesc",
         None,
         size_of::<ffi::OnecatCommSandwichNormDesc>(),

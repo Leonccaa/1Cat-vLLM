@@ -21,9 +21,8 @@ impl Group {
         compact: bool,
         nvfp4: bool,
     ) -> Result<Self> {
-        let two_devices = sessions.len() == 2;
-        let start = usize::from(!text && two_devices);
-        let world = if two_devices { 1 } else { 4 };
+        let world = sessions.len();
+        let start = 0;
         let stage = if text {
             Stage::Text
         } else {
@@ -48,8 +47,9 @@ impl Group {
                             compact,
                             nvfp4,
                         };
-                        // Short text sequences use pipeline partitions. All DiT
-                        // layers use head and intermediate-channel parallelism.
+                        // Short text sequences use pipeline partitions across all
+                        // devices (PP2 on 2x V100, PP4 on 4x V100). All DiT layers
+                        // use tensor parallelism across all devices (TP2 / TP4).
                         let range = if text {
                             rank * 50 / world..(rank + 1) * 50 / world
                         } else {
@@ -101,26 +101,28 @@ impl Group {
             if idx > 0 {
                 copy_input(s, w, &work[idx - 1])?;
             }
-            for layer in layers {
-                layer.run(s, w, 0)?;
-            }
+            Block::run_layers(layers, s, w, 0, None)?;
             s.sync()?;
         }
         let last = work.last().context("no text stage")?;
         read(&sessions[work.len() - 1], &last.x, last.seq * TEXT)
     }
-    pub fn image(&mut self, sessions: &mut [Session], work: &[Work], step: usize) -> Result<()> {
+    pub fn image(
+        &mut self,
+        sessions: &mut [Session],
+        work: &mut [Work],
+        step: usize,
+    ) -> Result<()> {
         if self.comm.is_empty() {
             let s = &sessions[self.start];
-            for layer in &self.ranks[0] {
-                layer.run(s, &work[0], step)?;
-            }
-            return Ok(());
+            return Block::run_layers(&self.ranks[0], s, &work[0], step, None);
         }
         sessions[0].sync()?;
-        for (s, w) in sessions.iter().zip(work).skip(1) {
-            s.bind_thread()?;
-            copy_input(s, w, &work[0])?;
+        if let Some((first_work, rest_work)) = work.split_first() {
+            for (s, w) in sessions.iter().skip(1).zip(rest_work) {
+                s.bind_thread()?;
+                copy_input(s, w, first_work)?;
+            }
         }
         // One producer thread per CUDA stream, with identical collective
         // order. Every allocation precedes the first collective.
@@ -128,15 +130,13 @@ impl Group {
             let mut jobs = Vec::with_capacity(work.len());
             for (((s, w), comm), layers) in sessions
                 .iter_mut()
-                .zip(work)
+                .zip(work.iter_mut())
                 .zip(&mut self.comm)
                 .zip(&self.ranks)
             {
                 jobs.push(scope.spawn(move || -> Result<()> {
                     s.bind_thread()?;
-                    for layer in layers {
-                        layer.run_rank(s, w, step, Some(comm))?;
-                    }
+                    Block::run_layers(layers, s, w, step, Some(comm))?;
                     s.sync()?;
                     Ok(())
                 }));

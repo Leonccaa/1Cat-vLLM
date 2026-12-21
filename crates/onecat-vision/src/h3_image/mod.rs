@@ -185,7 +185,6 @@ impl Pipeline {
         let mut sessions = (0..count)
             .map(Session::new)
             .collect::<Result<Vec<_>, _>>()?;
-        let start = usize::from(options.two_devices);
         let te = Group::load(
             &mut sessions,
             &te_file,
@@ -195,7 +194,7 @@ impl Pipeline {
             options.nvfp4_text,
         )
         .context("text encoder")?;
-        let first = &sessions[start];
+        let first = &sessions[0];
         first.bind_thread()?;
         let l = Loader {
             s: first,
@@ -360,9 +359,7 @@ impl Pipeline {
         let w = Work::new(s, Stage::Refine, 1, n, 0, false, &[])?;
         let input = upload(s, &states)?;
         self.cond.run(s, &input, &w.x, n, &w.scratch)?;
-        for layer in &self.refine {
-            layer.run(s, &w, 0)?;
-        }
+        Block::run_layers(&self.refine, s, &w, 0, None)?;
         Segment {
             rows: n,
             width: H,
@@ -407,7 +404,7 @@ impl Pipeline {
         let (w, h) = (width / 32, height / 32);
         let n = w * h;
         let prefix = text.tokens();
-        let buffers = self.image_buffers(text, w, h)?;
+        let mut buffers = self.image_buffers(text, w, h)?;
         let ImageBuffers {
             ranks: work,
             context,
@@ -415,9 +412,8 @@ impl Pipeline {
             tail,
             velocity,
             ..
-        } = &buffers;
-        let begin = work.first().context("no image workspace")?;
-        let end = work.last().context("no image workspace")?;
+        } = &mut buffers;
+        ensure!(!work.is_empty(), "no image workspace");
         let mut x = noise(seed, n * PATCH);
         let mut steps_ms = Vec::with_capacity(6);
         for (i, head) in self.heads.iter().enumerate() {
@@ -425,6 +421,7 @@ impl Pipeline {
             let first = &self.sessions[self.dit.start];
             first.bind_thread()?;
             write(first, packed, 0, &half_vec(&x))?;
+            let begin = work.first().context("no image workspace")?;
             self.project
                 .run(first, packed, &begin.tmp, n, &begin.scratch)?;
             let offset = prefix * H * 2;
@@ -443,6 +440,7 @@ impl Pipeline {
             self.dit.image(&mut self.sessions, work, i)?;
             let last = self.sessions.last().context("no image device")?;
             last.bind_thread()?;
+            let end = work.last().context("no image workspace")?;
             mem::memcpy_d2d_async(
                 Mut::from_buf(tail),
                 Ptr::from_buf_offset(&end.x, offset),

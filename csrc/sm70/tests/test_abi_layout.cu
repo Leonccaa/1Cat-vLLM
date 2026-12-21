@@ -115,8 +115,8 @@ int main() {
     return 1;
   }
 
-  if (num_structs != 141u) {
-    std::fprintf(stderr, "[FAIL] expected 141 guarded ABI structs, got %zu\n",
+  if (num_structs != 142u) {
+    std::fprintf(stderr, "[FAIL] expected 142 guarded ABI structs, got %zu\n",
                  num_structs);
     return 1;
   }
@@ -162,6 +162,7 @@ int main() {
       "OnecatDcpMqaKvWriteDesc",
       "OnecatCommWideResDesc",
       "OnecatCommSandwichNormDesc",
+      "OnecatCommSegmentRmsDesc",
       "OnecatCommMoeRouteSumRmsNormDesc",
   };
   for (const char* req : kRequiredStructs) {
@@ -183,6 +184,8 @@ int main() {
                     offsetof(OnecatMoeSkinnyW2Desc, top_k),
                 "OnecatMoeSkinnyW2Desc::num_experts must follow top_k");
   static_assert(sizeof(OnecatCommRmsNormDesc) > 0, "empty desc");
+  static_assert(sizeof(OnecatCommSegmentRmsDesc) == 64,
+                "OnecatCommSegmentRmsDesc size");
   static_assert(sizeof(OnecatCommSandwichNormDesc) == 64,
                 "OnecatCommSandwichNormDesc size");
   static_assert(sizeof(OnecatCommWideResDesc) == 112, "OnecatCommWideResDesc size");
