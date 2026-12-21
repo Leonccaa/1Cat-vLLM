@@ -35,8 +35,8 @@ use super::{DFlash2DraftHeadMode, SharedDFlash2Engine};
 /// `spec_paged_gqa_fp16`'s H=1 path (which reads KV 4x for `num_seqs <= 2`).
 pub const DFLASH2_G4_LONG_CTX_THRESHOLD: i32 = 16_384;
 
-const DFLASH_SM70_GATE_UP_INPUT_SCALE: f32 = 32.0;
-const DFLASH_SM70_WIDE_OUTPUT_SCALE: f32 = 256.0;
+pub(crate) const DFLASH_SM70_GATE_UP_INPUT_SCALE: f32 = 32.0;
+pub(crate) const DFLASH_SM70_WIDE_OUTPUT_SCALE: f32 = 256.0;
 
 impl SharedDFlash2Engine {
     /// Runs DFlash2 parallel-block draft forward for `eff_b * (active_k + 1)` tokens
@@ -421,12 +421,16 @@ impl SharedDFlash2Engine {
                 stream,
             )?;
             ops_spec::spec_silu_mul_sm70(
-                DevicePtr::from_buf(&self.d_draft_gate_up),
-                DeviceMutPtr::from_buf(&self.d_draft_mlp_mid),
-                DeviceMutPtr::from_buf(&self.d_draft_row_scales),
-                num_tokens,
-                sh.inter_local,
-                DFLASH_SM70_GATE_UP_INPUT_SCALE,
+                &ops_spec::SiluMulArgs {
+                    gate_up: DevicePtr::from_buf(&self.d_draft_gate_up),
+                    out: DeviceMutPtr::from_buf(&self.d_draft_mlp_mid),
+                    out_row_scales: DeviceMutPtr::from_buf(&self.d_draft_row_scales),
+                    scratch: DeviceMutPtr::from_buf(&self.d_draft_silu_scratch),
+                    scratch_bytes: self.d_draft_silu_scratch.len(),
+                    num_tokens,
+                    n_cols: sh.inter_local,
+                    gate_up_scale: DFLASH_SM70_GATE_UP_INPUT_SCALE,
+                },
                 stream,
             )?;
             linear_forward_m8_or_fast(

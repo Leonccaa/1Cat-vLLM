@@ -48,7 +48,9 @@ pub use lm_head::{LmHeadConfig, LmHeadWeight, UnifiedLmHead, finish_ngram_verify
 pub use lm_head_quant::{BoundedW8A8State, HotNvfp4DraftHead, HotQpnDraftHead, PackedQpnWeight};
 pub use moe_dispatch::{MoeExpertDims, MoeExperts, MoeForwardArgs, forward_moe_experts};
 pub use spec_driver::{NgramLookupDrafter, SpecRoundHelpers, SpecRoundOutcome, SpeculativeDriver};
-pub use spec_selector::{DEFAULT_SELECTOR_TOP_K, SpecCandidateSelector};
+pub use spec_selector::{
+    DEFAULT_SELECTOR_TOP_K, SelectorBufferBytes, SelectorLayout, SpecCandidateSelector,
+};
 pub use spec_timing::{SpecGpuTimer, SpecGpuTiming};
 pub use step_io::{StepDeviceStaging, StepStagingConfig};
 pub use vision_bridge::{VisionBridge, VisionEmbedCacheHook};

@@ -184,8 +184,13 @@ typedef struct OnecatSpecRmsNormResDesc {
 OnecatStatus onecat_spec_rmsnorm_f32_res(const OnecatSpecRmsNormResDesc* desc,
                                          OnecatStream stream);
 
+/* Bytes of caller scratch onecat_spec_silu_mul_sm70 needs for num_tokens rows of n_cols columns
+ * (0 for an empty shape). The op keeps no global state: every stream or session that can run it
+ * concurrently on a card passes its own scratch. */
+size_t onecat_spec_silu_mul_scratch_bytes(int32_t num_tokens, int32_t n_cols);
 OnecatStatus onecat_spec_silu_mul_sm70(const void* gate_up, void* out,
-                                       void* out_row_scales, int32_t num_tokens,
+                                       void* out_row_scales, void* scratch,
+                                       size_t scratch_bytes, int32_t num_tokens,
                                        int32_t n_cols, float gate_up_scale,
                                        OnecatStream stream);
 OnecatStatus onecat_spec_scale_rows_fp16(void* x_inout, const void* row_scales,

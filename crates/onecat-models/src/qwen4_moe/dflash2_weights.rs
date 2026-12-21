@@ -440,6 +440,10 @@ pub(super) fn init_dflash2_state(
         d_draft_residual: sess.alloc_buffer(max_df_toks * (df_hidden as usize) * 4)?,
         d_draft_embed_fp16: sess.alloc_buffer(max_df_toks * (df_hidden as usize) * 2)?,
         d_draft_row_scales: sess.alloc_zeroed(max_df_toks * 4, stream)?,
+        d_draft_silu_scratch: sess.alloc_buffer(ops_spec::silu_mul_scratch_bytes(
+            i32::try_from(max_df_toks)?,
+            df_inter_local,
+        ))?,
         d_draft_hidden: sess.alloc_buffer(max_df_toks * (df_hidden as usize) * 2)?,
         d_draft_conv_delta: sess.alloc_buffer(max_df_toks * df_conv_delta_cols * 2)?,
         d_draft_conv_out: sess.alloc_buffer(max_df_toks * (df_hidden as usize) * 2)?,

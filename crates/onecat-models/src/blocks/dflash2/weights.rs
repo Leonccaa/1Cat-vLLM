@@ -428,23 +428,18 @@ impl SharedDFlash2Engine {
         }
         let d_draft_mask_row_ids = sess.alloc_buffer(h_mask_row_ids.len() * 4)?;
         d_draft_mask_row_ids.copy_from_host_slice(&h_mask_row_ids, stream)?;
-        let candidate_selector =
-            if shared.host.draft_head_mode == super::DFlash2DraftHeadMode::QpnOrCertify {
-                crate::blocks::SpecCandidateSelector::try_load(
-                    sess,
-                    arena,
-                    shared.host.rank,
-                    tp_size,
-                    shared.host.vocab_size,
-                    df_hidden,
-                    df_max_batch,
-                    df_steps,
-                    crate::blocks::DEFAULT_SELECTOR_TOP_K,
-                    stream,
-                )?
-            } else {
-                None
-            };
+        let candidate_selector = crate::blocks::SpecCandidateSelector::try_load(
+            sess,
+            arena,
+            shared.host.rank,
+            tp_size,
+            shared.host.vocab_size,
+            df_hidden,
+            df_max_batch,
+            df_steps,
+            crate::blocks::DEFAULT_SELECTOR_TOP_K,
+            stream,
+        )?;
         ops_mem::stream_sync(stream)?;
         Ok(Self {
             shared,
@@ -464,6 +459,10 @@ impl SharedDFlash2Engine {
             d_draft_residual: sess.alloc_buffer(max_df_toks * (df_hidden as usize) * 4)?,
             d_draft_embed_fp16: sess.alloc_buffer(max_df_toks * (df_hidden as usize) * 2)?,
             d_draft_row_scales: sess.alloc_zeroed(max_df_toks * 4, stream)?,
+            d_draft_silu_scratch: sess.alloc_buffer(onecat_ops::spec::silu_mul_scratch_bytes(
+                i32::try_from(max_df_toks)?,
+                df_inter_local,
+            ))?,
             d_draft_hidden: sess.alloc_buffer(max_df_toks * (df_hidden as usize) * 2)?,
             d_draft_conv_delta: sess.alloc_buffer(max_df_toks * df_conv_delta_cols * 2)?,
             d_draft_conv_out: sess.alloc_buffer(max_df_toks * (df_hidden as usize) * 2)?,

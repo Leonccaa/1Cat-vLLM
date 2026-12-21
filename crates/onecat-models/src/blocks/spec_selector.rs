@@ -4,9 +4,9 @@
 // (`blocks/spec_selector`, safe Rust, zero `unsafe`, CUDA-Graph-capturable).
 //
 // Shared across `qwen4_moe` (Flash-Next / Qwen4-35B DFlash2) and `blocks/dflash2`
-// (`Qwen3.8-27B-DFlash2`). Loads optional `dflash2.candidate_selector.*` weights
-// directly from existing `.1cw` packs with zero repacking, and degrades cleanly to
-// `None` on legacy packs that omit the selector codebooks.
+// (`Qwen3.8-27B-DFlash2`). Loads the `dflash2.candidate_selector.*` weights
+// directly from existing `.1cw` packs with zero repacking. A pack that carries none of them has no
+// selector (`None`, logged once); a pack that carries some of them or ill-fitting ones is an error.
 
 use std::ptr;
 
@@ -27,6 +27,148 @@ use super::{UnifiedLmHead, require_comm};
 
 /// Canonical DFlash2 candidate selector lattice width (`selector_top_k`).
 pub const DEFAULT_SELECTOR_TOP_K: usize = 16;
+
+const HIDDEN_PROJECTION: &str = "dflash2.candidate_selector.hidden_projection.weight";
+const PREDECESSOR_CODEBOOK: &str = "dflash2.candidate_selector.predecessor_codebook";
+const SUCCESSOR_CODEBOOK: &str = "dflash2.candidate_selector.successor_codebook";
+
+/// What the selector tensors of a pack and the run say about the selector: the shapes it works on.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SelectorLayout {
+    pub rank_dim: i32,
+    pub top_k: i32,
+    pub rows_per_rank: i32,
+    pub sharded: bool,
+    pub vocab_start: i32,
+}
+
+impl SelectorLayout {
+    /// The layout of the selector whose tensor shapes `shape_of` returns by name; `Ok(None)` when
+    /// the pack holds none of the three tensors. A pack with only some of them, or with shapes that
+    /// do not fit the model (`vocab_size`, `hidden_size`) or the run (`tp_size`, `top_k`), is an
+    /// error: the drafts would silently be the plain argmax of each mask row.
+    pub fn resolve(
+        shape_of: impl Fn(&str) -> Option<Vec<i64>>,
+        rank: usize,
+        tp_size: usize,
+        vocab_size: i32,
+        hidden_size: i32,
+        top_k: usize,
+    ) -> Result<Option<Self>> {
+        let names = [HIDDEN_PROJECTION, PREDECESSOR_CODEBOOK, SUCCESSOR_CODEBOOK];
+        let shapes: Vec<Option<Vec<i64>>> = names.iter().map(|name| shape_of(name)).collect();
+        if shapes.iter().all(Option::is_none) {
+            return Ok(None);
+        }
+        let [Some(hp), Some(pred), Some(succ)] = &shapes[..] else {
+            bail!("DFlash2 candidate selector: the pack holds only some of {names:?}");
+        };
+        if hp.len() != 2 || pred.len() != 2 || succ != pred {
+            bail!(
+                "DFlash2 candidate selector: shapes hidden_projection {hp:?}, predecessor {pred:?}, successor {succ:?}"
+            );
+        }
+        let rank_dim = hp[0] as i32;
+        let rows_per_rank = pred[0] as i32;
+        if hp[1] as i32 != hidden_size
+            || rank_dim <= 0
+            || rank_dim % 8 != 0
+            || pred[1] as i32 != rank_dim
+            || rows_per_rank <= 0
+            || (rows_per_rank as i64) * (tp_size as i64) < i64::from(vocab_size)
+        {
+            bail!(
+                "DFlash2 candidate selector: hidden_projection {hp:?} and codebooks {pred:?} do not fit hidden size {hidden_size}, vocabulary {vocab_size} over TP{tp_size}"
+            );
+        }
+        let top_k_usize = top_k.clamp(1, 32);
+        if tp_size * top_k_usize > 256 || vocab_size < top_k_usize as i32 {
+            bail!(
+                "DFlash2 candidate selector: top-{top_k_usize} over TP{tp_size} and {vocab_size} tokens is not supported"
+            );
+        }
+        let sharded = tp_size > 1 && rows_per_rank < vocab_size;
+        Ok(Some(Self {
+            rank_dim,
+            top_k: top_k_usize as i32,
+            rows_per_rank,
+            sharded,
+            vocab_start: if sharded {
+                (rank as i32) * rows_per_rank
+            } else {
+                0
+            },
+        }))
+    }
+}
+
+/// Bytes of the selector's device buffers for a batch of `max_batch` sequences of `max_steps`
+/// drafts.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SelectorBufferBytes {
+    pub local_vals: usize,
+    pub local_ids: usize,
+    pub packed_local: usize,
+    pub packed_gather: usize,
+    pub global_vals: usize,
+    pub global_ids: usize,
+    pub hidden_proj: usize,
+    pub lookup: usize,
+    pub scores: usize,
+}
+
+impl SelectorBufferBytes {
+    pub fn new(
+        max_batch: usize,
+        max_steps: usize,
+        top_k: usize,
+        rank_dim: usize,
+        tp_size: usize,
+        sharded: bool,
+    ) -> Self {
+        let max_b = max_batch.max(1);
+        let max_k = max_steps.max(1);
+        let rows = max_b * max_k;
+        let (packed_local, packed_gather, global_vals, global_ids) = if tp_size > 1 {
+            (
+                rows * top_k * 8,
+                tp_size * rows * top_k * 8,
+                rows * top_k * 4,
+                rows * top_k * 4,
+            )
+        } else {
+            (0, 0, 0, 0)
+        };
+        let rows_per_b_max = max_k * top_k + 1 + max_k.saturating_sub(1) * top_k;
+        Self {
+            local_vals: rows * top_k * 4,
+            local_ids: rows * top_k * 4,
+            packed_local,
+            packed_gather,
+            global_vals,
+            global_ids,
+            hidden_proj: rows * rank_dim * 2,
+            lookup: if sharded {
+                max_b * rows_per_b_max * rank_dim * 2
+            } else {
+                0
+            },
+            scores: rows * top_k * top_k * 4,
+        }
+    }
+
+    pub fn total(&self) -> usize {
+        self.local_vals
+            + self.local_ids
+            + self.packed_local
+            + self.packed_gather
+            + self.global_vals
+            + self.global_ids
+            + self.hidden_proj
+            + self.lookup
+            + self.scores
+    }
+}
 
 /// Pre-allocated GPU state for DFlash2 low-rank bilinear candidate path selection:
 ///   `Score[b, l, p, c] = U[b, l, c] + <P(pred[b, l, p]) * (W_h h[b, l]), S(cand[b, l, c])>`.
@@ -57,9 +199,11 @@ pub struct SpecCandidateSelector {
 }
 
 impl SpecCandidateSelector {
-    /// Optionally loads `dflash2.candidate_selector.{hidden_projection,predecessor_codebook,
-    /// successor_codebook}` from `arena`. Returns `Ok(None)` when any tensor is absent so
-    /// legacy DFlash2 packs continue working unchanged.
+    /// Loads `dflash2.candidate_selector.{hidden_projection,predecessor_codebook,
+    /// successor_codebook}` from `arena`. Returns `Ok(None)` (and logs it once) when the pack holds
+    /// none of them: its drafts are then the argmax of each mask row. Whether the model's
+    /// draft head can serve the selector is not asked here: any pack that carries the tensors
+    /// gets the selector, for every model.
     #[allow(clippy::too_many_arguments)]
     pub fn try_load(
         sess: &Session,
@@ -73,61 +217,53 @@ impl SpecCandidateSelector {
         top_k: usize,
         stream: OnecatStream,
     ) -> Result<Option<Self>> {
-        let Some((hp_meta, _)) =
-            arena.get_opt("dflash2.candidate_selector.hidden_projection.weight")
+        let Some(layout) = SelectorLayout::resolve(
+            |name| arena.get_opt(name).map(|(meta, _)| meta.shape.clone()),
+            rank,
+            tp_size,
+            vocab_size,
+            hidden_size,
+            top_k,
+        )?
         else {
+            if rank == 0 {
+                info!(
+                    "the pack carries no DFlash2 candidate selector: each draft is the argmax of its own mask row"
+                );
+            }
             return Ok(None);
         };
-        let Some((pred_meta, pred_ptr)) =
-            arena.get_opt("dflash2.candidate_selector.predecessor_codebook")
-        else {
-            return Ok(None);
-        };
-        let Some((succ_meta, succ_ptr)) =
-            arena.get_opt("dflash2.candidate_selector.successor_codebook")
-        else {
-            return Ok(None);
-        };
-        if hp_meta.shape.len() != 2 || pred_meta.shape.len() != 2 || succ_meta.shape.len() != 2 {
-            return Ok(None);
-        }
-        let rank_dim = hp_meta.shape[0] as i32;
-        let hp_k = hp_meta.shape[1] as i32;
-        let rows_per_rank = pred_meta.shape[0] as i32;
-        if hp_k != hidden_size
-            || rank_dim <= 0
-            || (rank_dim % 8) != 0
-            || pred_meta.shape[1] as i32 != rank_dim
-            || succ_meta.shape != pred_meta.shape
-            || rows_per_rank <= 0
-        {
-            return Ok(None);
-        }
-        let top_k_usize = top_k.clamp(1, 32);
-        let top_k_i32 = top_k_usize as i32;
-        if tp_size * top_k_usize > 256 || vocab_size < top_k_i32 {
-            return Ok(None);
-        }
+        let SelectorLayout {
+            rank_dim,
+            top_k: top_k_i32,
+            rows_per_rank,
+            sharded,
+            vocab_start,
+        } = layout;
+        let (_, pred_ptr) = arena.get(PREDECESSOR_CODEBOOK)?;
+        let (_, succ_ptr) = arena.get(SUCCESSOR_CODEBOOK)?;
         let hidden_proj =
             LinearWeight::resolve(arena, "dflash2.candidate_selector.hidden_projection")?;
-        let sharded = tp_size > 1 && rows_per_rank < vocab_size;
-        let vocab_start = if sharded {
-            (rank as i32) * rows_per_rank
-        } else {
-            0
-        };
+        let top_k_usize = top_k_i32 as usize;
 
         let max_b = max_batch.max(1);
         let max_k = max_steps.max(1);
-        let max_rows = max_b * max_k;
-        let d_local_vals = sess.alloc_zeroed(max_rows * top_k_usize * 4, stream)?;
-        let d_local_ids = sess.alloc_zeroed(max_rows * top_k_usize * 4, stream)?;
+        let bytes = SelectorBufferBytes::new(
+            max_b,
+            max_k,
+            top_k_usize,
+            rank_dim as usize,
+            tp_size,
+            sharded,
+        );
+        let d_local_vals = sess.alloc_zeroed(bytes.local_vals, stream)?;
+        let d_local_ids = sess.alloc_zeroed(bytes.local_ids, stream)?;
         let (d_packed_local, d_packed_gather, d_global_vals, d_global_ids) = if tp_size > 1 {
             (
-                sess.alloc_zeroed(max_rows * top_k_usize * 8, stream)?,
-                sess.alloc_zeroed(tp_size * max_rows * top_k_usize * 8, stream)?,
-                sess.alloc_zeroed(max_rows * top_k_usize * 4, stream)?,
-                sess.alloc_zeroed(max_rows * top_k_usize * 4, stream)?,
+                sess.alloc_zeroed(bytes.packed_local, stream)?,
+                sess.alloc_zeroed(bytes.packed_gather, stream)?,
+                sess.alloc_zeroed(bytes.global_vals, stream)?,
+                sess.alloc_zeroed(bytes.global_ids, stream)?,
             )
         } else {
             (
@@ -137,14 +273,9 @@ impl SpecCandidateSelector {
                 sess.alloc_buffer(0)?,
             )
         };
-        let d_hidden_proj = sess.alloc_buffer(max_rows * (rank_dim as usize) * 2)?;
-        let rows_per_b_max = max_k * top_k_usize + 1 + max_k.saturating_sub(1) * top_k_usize;
-        let d_lookup = if sharded {
-            sess.alloc_buffer(max_b * rows_per_b_max * (rank_dim as usize) * 2)?
-        } else {
-            sess.alloc_buffer(0)?
-        };
-        let d_scores = sess.alloc_buffer(max_rows * top_k_usize * top_k_usize * 4)?;
+        let d_hidden_proj = sess.alloc_buffer(bytes.hidden_proj)?;
+        let d_lookup = sess.alloc_buffer(bytes.lookup)?;
+        let d_scores = sess.alloc_buffer(bytes.scores)?;
 
         if rank == 0 {
             info!(
@@ -444,5 +575,126 @@ impl SpecCandidateSelector {
 
         // 5. Score bilinear transition lattice & run greedy path walk into `out_draft_ids`.
         ops_spec::spec_selector_score_and_walk_greedy(&desc, stream)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::HashMap;
+
+    use super::*;
+
+    const VOCAB: i32 = 154_880;
+    const HIDDEN: i32 = 4096;
+
+    /// The selector tensors of a drafter pack with a 154 880-token vocabulary and hidden size 4096.
+    fn pack_shapes() -> HashMap<&'static str, Vec<i64>> {
+        HashMap::from([
+            (HIDDEN_PROJECTION, vec![256, 4096]),
+            (PREDECESSOR_CODEBOOK, vec![154_880, 256]),
+            (SUCCESSOR_CODEBOOK, vec![154_880, 256]),
+        ])
+    }
+
+    fn resolve(
+        shapes: &HashMap<&'static str, Vec<i64>>,
+        rank: usize,
+        tp_size: usize,
+    ) -> Result<Option<SelectorLayout>> {
+        SelectorLayout::resolve(
+            |name| shapes.get(name).cloned(),
+            rank,
+            tp_size,
+            VOCAB,
+            HIDDEN,
+            DEFAULT_SELECTOR_TOP_K,
+        )
+    }
+
+    #[test]
+    fn a_pack_with_the_selector_tensors_has_a_selector() {
+        let layout = resolve(&pack_shapes(), 0, 1).unwrap().unwrap();
+        assert_eq!(
+            layout,
+            SelectorLayout {
+                rank_dim: 256,
+                top_k: 16,
+                rows_per_rank: VOCAB,
+                sharded: false,
+                vocab_start: 0,
+            }
+        );
+    }
+
+    #[test]
+    fn a_pack_without_the_selector_tensors_has_none() {
+        assert_eq!(resolve(&HashMap::new(), 0, 1).unwrap(), None);
+    }
+
+    #[test]
+    fn a_pack_with_some_of_the_selector_tensors_is_an_error() {
+        for dropped in [HIDDEN_PROJECTION, PREDECESSOR_CODEBOOK, SUCCESSOR_CODEBOOK] {
+            let mut shapes = pack_shapes();
+            shapes.remove(dropped);
+            let err = resolve(&shapes, 0, 1).unwrap_err().to_string();
+            assert!(err.contains("only some"), "{dropped}: {err}");
+        }
+    }
+
+    #[test]
+    fn selector_tensors_that_do_not_fit_the_model_are_an_error() {
+        let mut shapes = pack_shapes();
+        shapes.insert(HIDDEN_PROJECTION, vec![256, 2048]);
+        assert!(resolve(&shapes, 0, 1).is_err(), "other hidden size");
+        let mut shapes = pack_shapes();
+        shapes.insert(PREDECESSOR_CODEBOOK, vec![100_000, 256]);
+        shapes.insert(SUCCESSOR_CODEBOOK, vec![100_000, 256]);
+        assert!(resolve(&shapes, 0, 1).is_err(), "codebooks miss tokens");
+        let mut shapes = pack_shapes();
+        shapes.insert(SUCCESSOR_CODEBOOK, vec![154_880, 128]);
+        assert!(resolve(&shapes, 0, 1).is_err(), "codebooks of two ranks");
+    }
+
+    #[test]
+    fn codebooks_split_over_the_ranks_start_at_the_rank_slice() {
+        let mut shapes = pack_shapes();
+        shapes.insert(PREDECESSOR_CODEBOOK, vec![38_720, 256]);
+        shapes.insert(SUCCESSOR_CODEBOOK, vec![38_720, 256]);
+        let layout = resolve(&shapes, 2, 4).unwrap().unwrap();
+        assert!(layout.sharded);
+        assert_eq!((layout.rows_per_rank, layout.vocab_start), (38_720, 77_440));
+    }
+
+    #[test]
+    fn the_buffers_of_a_tp1_selector_are_lists_projection_and_scores() {
+        let bytes = SelectorBufferBytes::new(2, 6, 16, 256, 1, false);
+        let rows = 12;
+        assert_eq!(bytes.local_vals, rows * 16 * 4);
+        assert_eq!(bytes.local_ids, rows * 16 * 4);
+        assert_eq!(bytes.hidden_proj, rows * 256 * 2);
+        assert_eq!(bytes.scores, rows * 16 * 16 * 4);
+        assert_eq!(bytes.total(), rows * (2 * 64 + 512 + 1024));
+        assert_eq!(bytes.packed_gather + bytes.lookup, 0);
+    }
+
+    #[test]
+    fn the_buffers_of_a_tp2_sharded_selector_add_the_gather_and_the_codebook_lookup() {
+        let bytes = SelectorBufferBytes::new(2, 6, 16, 256, 2, true);
+        let rows = 12;
+        let rows_per_sequence = 6 * 16 + 1 + 5 * 16;
+        assert_eq!(bytes.packed_local, rows * 16 * 8);
+        assert_eq!(bytes.packed_gather, 2 * rows * 16 * 8);
+        assert_eq!(bytes.global_vals, rows * 16 * 4);
+        assert_eq!(bytes.global_ids, rows * 16 * 4);
+        assert_eq!(bytes.lookup, 2 * rows_per_sequence * 256 * 2);
+        let tp1 = SelectorBufferBytes::new(2, 6, 16, 256, 1, false);
+        assert_eq!(
+            bytes.total() - tp1.total(),
+            bytes.packed_local
+                + bytes.packed_gather
+                + bytes.global_vals
+                + bytes.global_ids
+                + bytes.lookup
+        );
     }
 }

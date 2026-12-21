@@ -18,8 +18,8 @@
 #include <string>
 
 int main() {
-  static_assert(ONECAT_ABI_VERSION == 20303u,
-                "expected 1CatRT 2.0.0 ABI 20303");
+  static_assert(ONECAT_ABI_VERSION == 20304u,
+                "expected 1CatRT 2.0.0 ABI 20304");
   static_assert(sizeof(OnecatMoeSkinnyW2Desc) == 144);
   static_assert(sizeof(OnecatMoeSkinnyNvfp4W2Desc) == 160);
   if (onecat_abi_version() != ONECAT_ABI_VERSION) {

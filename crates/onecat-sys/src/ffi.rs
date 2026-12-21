@@ -6,7 +6,7 @@
 
 use std::ffi::{c_char, c_void};
 
-pub const ONECAT_ABI_VERSION: u32 = 20303;
+pub const ONECAT_ABI_VERSION: u32 = 20304;
 pub const ONECAT_NCCL_ID_BYTES: usize = 128;
 
 // ============================================================================
@@ -6909,10 +6909,13 @@ unsafe extern "C" {
         desc: *const OnecatSpecRmsNormResDesc,
         stream: OnecatStream,
     ) -> OnecatStatus;
+    pub fn onecat_spec_silu_mul_scratch_bytes(num_tokens: i32, n_cols: i32) -> usize;
     pub fn onecat_spec_silu_mul_sm70(
         gate_up: *const c_void,
         out: *mut c_void,
         out_row_scales: *mut c_void,
+        scratch: *mut c_void,
+        scratch_bytes: usize,
         num_tokens: i32,
         n_cols: i32,
         gate_up_scale: f32,

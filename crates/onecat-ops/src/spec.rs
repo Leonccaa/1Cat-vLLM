@@ -13,6 +13,7 @@ use onecat_sys::ffi::{
 use onecat_sys::{Session, check, ffi};
 
 use crate::mem::{DeviceMutPtr, DevicePtr};
+use onecat_sys::DeviceBuffer;
 
 // ============================================================================
 // Token Sampler
@@ -148,28 +149,70 @@ pub fn spec_rmsnorm_f32_res(desc: &OnecatSpecRmsNormResDesc, stream: OnecatStrea
     Ok(())
 }
 
-#[inline]
-pub fn spec_silu_mul_sm70(
-    gate_up: DevicePtr,
-    out: DeviceMutPtr,
-    out_row_scales: DeviceMutPtr,
-    num_tokens: i32,
-    n_cols: i32,
-    gate_up_scale: f32,
-    stream: OnecatStream,
-) -> Result<()> {
-    check(unsafe {
-        ffi::onecat_spec_silu_mul_sm70(
-            gate_up.as_ptr(),
-            out.as_mut_ptr(),
-            out_row_scales.as_mut_ptr(),
+/// Arguments of the BF16-RNE SwiGLU with a per-row power-of-2 transport scale.
+///
+/// `scratch` is the caller's own device memory of at least `silu_mul_scratch_bytes(num_tokens, n_cols)`
+/// bytes; the op keeps no global state, so every stream or session that can run it concurrently on a
+/// card passes its own.
+#[derive(Debug, Copy, Clone)]
+pub struct SiluMulArgs {
+    pub gate_up: DevicePtr,
+    pub out: DeviceMutPtr,
+    pub out_row_scales: DeviceMutPtr,
+    pub scratch: DeviceMutPtr,
+    pub scratch_bytes: usize,
+    pub num_tokens: i32,
+    pub n_cols: i32,
+    pub gate_up_scale: f32,
+}
+
+impl SiluMulArgs {
+    /// The scratch is the whole of `scratch` (sized with `silu_mul_scratch_bytes`).
+    pub fn new(
+        gate_up: DevicePtr,
+        out: DeviceMutPtr,
+        out_row_scales: DeviceMutPtr,
+        scratch: &DeviceBuffer,
+        num_tokens: i32,
+        n_cols: i32,
+        gate_up_scale: f32,
+    ) -> Self {
+        Self {
+            gate_up,
+            out,
+            out_row_scales,
+            scratch: DeviceMutPtr::from_buf(scratch),
+            scratch_bytes: scratch.len(),
             num_tokens,
             n_cols,
             gate_up_scale,
+        }
+    }
+}
+
+#[inline]
+pub fn spec_silu_mul_sm70(args: &SiluMulArgs, stream: OnecatStream) -> Result<()> {
+    check(unsafe {
+        ffi::onecat_spec_silu_mul_sm70(
+            args.gate_up.as_ptr(),
+            args.out.as_mut_ptr(),
+            args.out_row_scales.as_mut_ptr(),
+            args.scratch.as_mut_ptr(),
+            args.scratch_bytes,
+            args.num_tokens,
+            args.n_cols,
+            args.gate_up_scale,
             stream,
         )
     })?;
     Ok(())
+}
+
+/// Scratch bytes `spec_silu_mul_sm70` needs for `num_tokens` rows of `n_cols` columns (the one
+/// formula, owned by the kernel; size buffers with the largest shape they will see).
+#[inline]
+pub fn silu_mul_scratch_bytes(num_tokens: i32, n_cols: i32) -> usize {
+    unsafe { ffi::onecat_spec_silu_mul_scratch_bytes(num_tokens, n_cols) }
 }
 
 #[inline]

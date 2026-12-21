@@ -519,6 +519,15 @@ fn resolve_lm_head(
     let draft_label = spec_draft_label(spec_policy);
     match model_cfg.family {
         ModelFamily::Qwen35Dense if !ctx.is_llama_qwen => {
+            // A DFlash2 pack with the candidate selector drafts through the full-vocabulary Top-K
+            // and the selector (`SpecCandidateSelector::select_greedy`), not the hot-vocabulary head.
+            let selector_draft =
+                has_dflash2_selector && spec_policy == SpecAccelPolicy::DFlash2Parallel;
+            let draft_desc = if selector_draft {
+                format!("full-vocab FP16 Top-K + CandidateSelector {draft_label} draft")
+            } else {
+                format!("HotVocab NVFP4 QPN2 {draft_label} draft")
+            };
             if ctx.vocab_owned
                 && spec_active
                 && matches!(
@@ -529,21 +538,20 @@ fn resolve_lm_head(
             {
                 AccelDecision::active(
                     LmHeadAccelPolicy::BoundedW8A8,
-                    format!(
-                        "lossless W8A8 __dp4a bounded Target Verify + HotVocab NVFP4 QPN2 {draft_label} draft"
-                    ),
+                    format!("lossless W8A8 __dp4a bounded Target Verify + {draft_desc}"),
                 )
             } else if ctx.vocab_owned && spec_active && model_cfg.hidden_size.is_multiple_of(16) {
-                let reason = if config.tp_size == 1 {
-                    format!(
-                        "HotVocab NVFP4 QPN2 {draft_label} draft head + exact FP16 full-vocab target verify"
-                    )
+                let target_desc = if config.tp_size == 1 {
+                    "exact FP16 full-vocab target verify"
                 } else {
-                    format!(
-                        "HotVocab NVFP4 QPN2 {draft_label} draft head + exact FP16 vocab-sharded target verify"
-                    )
+                    "exact FP16 vocab-sharded target verify"
                 };
-                AccelDecision::active(LmHeadAccelPolicy::HotVocabNvfp4, reason)
+                let policy = if selector_draft {
+                    LmHeadAccelPolicy::Fp16Sharded
+                } else {
+                    LmHeadAccelPolicy::HotVocabNvfp4
+                };
+                AccelDecision::active(policy, format!("{draft_desc} head + {target_desc}"))
             } else if ctx.vocab_sharded {
                 AccelDecision::active(
                     LmHeadAccelPolicy::Fp16Sharded,

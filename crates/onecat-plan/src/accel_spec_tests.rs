@@ -511,3 +511,59 @@ fn rsi0083_distinguishes_dflash2_selector_greedy_fallback_native_mtp_and_k0() {
     assert!(!plan_mtp.accel.lm_head.reason.contains("CandidateSelector"));
     assert!(!plan_mtp.accel.lm_head.reason.contains("hot-vocab"));
 }
+
+#[test]
+fn qwen35_dense_dflash2_profile_names_the_selector_draft_only_for_packs_with_the_selector() {
+    use crate::LmHeadAccelPolicy;
+
+    let hw4 = hw4_v100();
+    let draft_head_reason = |tag: &str, selector_tensors: &[&str]| {
+        let pack = TempDir::new(tag);
+        write_qwen35_dense_config(&pack.0, Some(1));
+        let mut tensors = vec![
+            "embed_tokens.weight",
+            "lm_head.weight",
+            "dflash2.meta",
+            "dflash2.fc.qweight",
+        ];
+        tensors.extend_from_slice(selector_tensors);
+        write_minimal_onecw(&pack.0.join("rank0.1cw"), &tensors);
+        let cfg = EngineConfig {
+            model_path: pack.0.clone(),
+            pack_dir: pack.0.clone(),
+            tp_size: 4,
+            mtp_steps: 7,
+            spec_dynamic: false,
+            ..EngineConfig::default()
+        };
+        let model = ModelConfig::from_engine_config(&cfg).unwrap();
+        let plan = SM70ExecutionPlan::resolve(&cfg, &hw4, &model).unwrap();
+        assert_eq!(plan.accel.spec.policy, SpecAccelPolicy::DFlash2Parallel);
+        assert_eq!(plan.accel.lm_head.policy, LmHeadAccelPolicy::BoundedW8A8);
+        plan.accel.lm_head.reason
+    };
+
+    let with_selector = draft_head_reason(
+        "qwen35_dense_selector",
+        &[
+            "dflash2.candidate_selector.hidden_projection.weight",
+            "dflash2.candidate_selector.predecessor_codebook",
+            "dflash2.candidate_selector.successor_codebook",
+        ],
+    );
+    assert!(
+        with_selector.contains("CandidateSelector"),
+        "{with_selector}"
+    );
+    assert!(!with_selector.contains("HotVocab"), "{with_selector}");
+
+    let without_selector = draft_head_reason("qwen35_dense_no_selector", &[]);
+    assert!(
+        without_selector.contains("HotVocab NVFP4 QPN2 DFlash2 draft"),
+        "{without_selector}"
+    );
+    assert!(
+        !without_selector.contains("CandidateSelector"),
+        "{without_selector}"
+    );
+}

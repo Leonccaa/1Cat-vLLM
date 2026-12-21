@@ -401,6 +401,8 @@ pub struct SharedDFlash2Engine {
     pub d_draft_residual: DeviceBuffer,
     pub d_draft_embed_fp16: DeviceBuffer,
     pub d_draft_row_scales: DeviceBuffer,
+    /// Caller-owned scratch of the SwiGLU (`ops_spec::silu_mul_scratch_bytes`).
+    pub d_draft_silu_scratch: DeviceBuffer,
     pub d_draft_hidden: DeviceBuffer,
     pub d_draft_conv_delta: DeviceBuffer,
     pub d_draft_conv_out: DeviceBuffer,

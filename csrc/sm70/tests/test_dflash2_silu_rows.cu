@@ -100,8 +100,16 @@ bool run(OnecatStream stream, const std::vector<__half>& input, int offset_halve
   }
   cudaMemcpy(d_in + offset_halves, input.data(), in_halves * sizeof(__half), cudaMemcpyHostToDevice);
   cudaMemset(d_out, 0, (out_halves + 8) * sizeof(__half));
+  const size_t scratch_bytes = onecat_spec_silu_mul_scratch_bytes(kRowCount, kNCols);
+  void* d_scratch = nullptr;
+  if (cudaMalloc(&d_scratch, scratch_bytes) != cudaSuccess) {
+    std::fprintf(stderr, "[FAIL] cudaMalloc scratch\n");
+    ++g_failures;
+    return false;
+  }
   const OnecatStatus status = onecat_spec_silu_mul_sm70(d_in + offset_halves, d_out + offset_halves,
-                                                        d_scale, kRowCount, kNCols, 1.0f, stream);
+                                                        d_scale, d_scratch, scratch_bytes, kRowCount,
+                                                        kNCols, 1.0f, stream);
   const OnecatStatus sync = onecat_stream_sync(stream);
   CHECK(status == ONECAT_OK && sync == ONECAT_OK, "onecat_spec_silu_mul_sm70 failed: %s",
         onecat_last_error());
@@ -118,6 +126,7 @@ bool run(OnecatStream stream, const std::vector<__half>& input, int offset_halve
   cudaFree(d_in);
   cudaFree(d_out);
   cudaFree(d_scale);
+  cudaFree(d_scratch);
   return status == ONECAT_OK && sync == ONECAT_OK;
 }
 

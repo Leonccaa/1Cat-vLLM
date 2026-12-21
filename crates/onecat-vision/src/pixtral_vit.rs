@@ -73,6 +73,7 @@ pub struct PixtralWorkspace {
     d_attn_out: Option<DeviceBuffer>,
     d_ffn_gate_up: Option<DeviceBuffer>,
     d_ffn_act: Option<DeviceBuffer>,
+    d_silu_scratch: Option<DeviceBuffer>,
     d_rope_cos: Option<DeviceBuffer>,
     d_rope_sin: Option<DeviceBuffer>,
     d_cu_seqlens: Option<DeviceBuffer>,
@@ -120,6 +121,10 @@ impl PixtralWorkspace {
             self.d_attn_out = Some(sess.alloc_buffer(p * local_h * 2)?);
             self.d_ffn_gate_up = Some(sess.alloc_buffer(p * 2 * local_inter * 2)?);
             self.d_ffn_act = Some(sess.alloc_buffer(p * local_inter * 2)?);
+            self.d_silu_scratch = Some(sess.alloc_buffer(ops_spec::silu_mul_scratch_bytes(
+                i32::try_from(p)?,
+                i32::try_from(local_inter)?,
+            ))?);
             self.d_rope_cos = Some(sess.alloc_buffer(p * half_hd * 4)?);
             self.d_rope_sin = Some(sess.alloc_buffer(p * half_hd * 4)?);
             self.cap_patches = p;
@@ -385,6 +390,7 @@ impl PixtralVisionTower {
         let d_attn = req_buf(&ws.d_attn_out, "d_attn_out")?;
         let d_ffn_gu = req_buf(&ws.d_ffn_gate_up, "d_ffn_gate_up")?;
         let d_ffn_act = req_buf(&ws.d_ffn_act, "d_ffn_act")?;
+        let d_silu_scratch = req_buf(&ws.d_silu_scratch, "d_silu_scratch")?;
         let d_rcos = req_buf(&ws.d_rope_cos, "d_rope_cos")?;
         let d_rsin = req_buf(&ws.d_rope_sin, "d_rope_sin")?;
         let d_cu = req_buf(&ws.d_cu_seqlens, "d_cu_seqlens")?;
@@ -561,12 +567,16 @@ impl PixtralVisionTower {
                 stream,
             )?;
             ops_spec::spec_silu_mul_sm70(
-                DevicePtr::from_buf(d_ffn_gu),
-                DeviceMutPtr::from_buf(d_ffn_act),
-                DeviceMutPtr::from_buf(d_row_scales),
-                n_i32,
-                local_inter_i32,
-                PIXTRAL_GATE_UP_SCALE,
+                &ops_spec::SiluMulArgs {
+                    gate_up: DevicePtr::from_buf(d_ffn_gu),
+                    out: DeviceMutPtr::from_buf(d_ffn_act),
+                    out_row_scales: DeviceMutPtr::from_buf(d_row_scales),
+                    scratch: DeviceMutPtr::from_buf(d_silu_scratch),
+                    scratch_bytes: d_silu_scratch.len(),
+                    num_tokens: n_i32,
+                    n_cols: local_inter_i32,
+                    gate_up_scale: PIXTRAL_GATE_UP_SCALE,
+                },
                 stream,
             )?;
             blk.w2.forward_alpha(
