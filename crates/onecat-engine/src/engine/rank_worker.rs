@@ -2,7 +2,7 @@
 // Copyright (c) 2025-2026 1CatAI and contributors
 // 1Cat-vLLM 2.0.0 — Single-Node GPU Rank Worker Loop, Step/MTP Execution, Embeddings & Sleep/Wake.
 
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Barrier, mpsc as std_mpsc};
 
 use anyhow::Result;
@@ -15,7 +15,7 @@ use onecat_models::{
 use onecat_ops::comm as ops_comm;
 use onecat_ops::{Comm, DeviceMutPtr, OnecatStream, Session, SmPartition, stream_sync};
 use onecat_plan::{EngineConfig, ModelConfig, SM70ExecutionPlan};
-use tracing::info;
+use tracing::{error, info};
 
 use crate::request::TokenLogprobInfo;
 
@@ -32,7 +32,7 @@ use super::types::{
 
 #[path = "rank_worker_aux.rs"]
 mod rank_worker_aux;
-use rank_worker_aux::run_mtp_prefill_sync;
+use rank_worker_aux::{execute_hicache_lockstep, prepare_step_lockstep, run_mtp_prefill_sync};
 
 #[allow(clippy::too_many_arguments)]
 pub(super) fn rank_worker_main(
@@ -48,6 +48,7 @@ pub(super) fn rank_worker_main(
     spec_batch_limit: Arc<AtomicUsize>,
     graph_abort: Arc<AtomicBool>,
     mtp_graph_abort: Arc<AtomicBool>,
+    lockstep_failed_gen: Arc<AtomicU64>,
     init_tx: std_mpsc::Sender<Result<RankInitReport>>,
     cmd_rx: std_mpsc::Receiver<WorkerCmd>,
     done_tx: std_mpsc::Sender<Result<WorkerResult>>,
@@ -65,6 +66,7 @@ pub(super) fn rank_worker_main(
         spec_batch_limit,
         graph_abort,
         mtp_graph_abort,
+        lockstep_failed_gen,
     };
 
     let (mut active, report) = match rank_worker_init(&ctx) {
@@ -236,6 +238,9 @@ pub(super) fn rank_worker_main(
                     Some(st) => execute_rank_step(&ctx, st, &step, vocab_size, stream),
                     None => Err(anyhow::anyhow!("rank {} worker is sleeping", ctx.rank)),
                 };
+                if let Err(ref e) = res {
+                    error!(rank = ctx.rank, error = %e, "rank worker step failed");
+                }
                 if done_tx.send(res).is_err() {
                     break;
                 }
@@ -278,8 +283,10 @@ pub(super) fn rank_worker_main(
                     ),
                     None => Err(anyhow::anyhow!("rank {} worker is sleeping", ctx.rank)),
                 };
-                // Drop `Arc<MtpRoundDispatch>` before waking coordinator so the final rank
-                // recycles the 32-512 KiB `block_table` buffer strictly before next `schedule_next()`.
+                // Drop `Arc<MtpRoundDispatch>` before waking coordinator to recycle `block_table`.
+                if let Err(ref e) = res {
+                    error!(rank = ctx.rank, error = %e, "rank worker mtp round failed");
+                }
                 drop(dispatch);
                 if done_tx.send(res).is_err() {
                     break;
@@ -340,9 +347,7 @@ fn execute_rank_embed_chunk(
     if st.overlap.in_flight_slot.is_some() {
         st.overlap.drain_streams(stream)?;
     }
-    if let Some(ref mut hc) = st.hicache_host {
-        hc.execute_ops(st.runner.as_ref(), hicache_evict_ops, &[], stream)?;
-    }
+    execute_hicache_lockstep(ctx, st, hicache_evict_ops, &[], stream)?;
     let hidden = st
         .runner
         .embed_step(&ctx.sess, ctx.comm.as_ref(), step, stream)?;
@@ -376,15 +381,13 @@ fn execute_rank_mtp_round(
     if !dispatch.released_gdn_slots.is_empty() {
         st.runner.release_gdn_slots(&dispatch.released_gdn_slots);
     }
-    if let Some(ref mut hc) = st.hicache_host {
-        hc.execute_ops(
-            st.runner.as_ref(),
-            &dispatch.hicache_evict_ops,
-            &dispatch.hicache_prefetch_ops,
-            stream,
-        )?;
-    }
-
+    execute_hicache_lockstep(
+        ctx,
+        st,
+        &dispatch.hicache_evict_ops,
+        &dispatch.hicache_prefetch_ops,
+        stream,
+    )?;
     let k = dispatch.round.mtp_steps as usize;
     let max_k = st.runner.mtp_steps();
     let k_graph_eligible = (1..=max_k).contains(&k)
@@ -537,19 +540,17 @@ fn execute_rank_step(
     if !step.released_gdn_slots.is_empty() {
         st.runner.release_gdn_slots(&step.released_gdn_slots);
     }
-    if let Some(ref mut hc) = st.hicache_host {
-        hc.execute_ops(
-            st.runner.as_ref(),
-            &step.hicache_evict_ops,
-            &step.hicache_prefetch_ops,
-            stream,
-        )?;
-    }
+    execute_hicache_lockstep(
+        ctx,
+        st,
+        &step.hicache_evict_ops,
+        &step.hicache_prefetch_ops,
+        stream,
+    )?;
     if !step.restore_gdn_copies.is_empty() {
         st.runner
             .restore_gdn_states(&step.restore_gdn_copies, stream)?;
     }
-
     let allow_decode_graph = ctx
         .model_cfg
         .family
@@ -594,7 +595,7 @@ fn execute_rank_step(
             st.graph_cache.launch(bucket as u64, stream)?;
         }
         None => {
-            st.runner.prepare_step(&ctx.sess, &step.input, stream)?;
+            prepare_step_lockstep(ctx, st, &step.input, stream)?;
             let caps = ctx.model_cfg.family.capabilities();
             let runner_accepts_empty_logits = ctx.model_cfg.num_gdn_layers() > 0
                 || caps.uses_physical_kv_positions

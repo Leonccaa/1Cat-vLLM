@@ -3,7 +3,7 @@
 // 1Cat-vLLM 2.0.0 — Rank Worker Initialization, Barrier-Safe Lockstep Graph Capture & L2 HiCache DMA.
 
 use std::collections::{HashMap, HashSet};
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Barrier};
 use std::time::Instant;
 
@@ -44,6 +44,7 @@ pub(super) struct RankCtx {
     pub(super) spec_batch_limit: Arc<AtomicUsize>,
     pub(super) graph_abort: Arc<AtomicBool>,
     pub(super) mtp_graph_abort: Arc<AtomicBool>,
+    pub(super) lockstep_failed_gen: Arc<AtomicU64>,
 }
 
 /// Returns `true` only when an L2 slot previously held a different `block_hash`, so re-evicting
@@ -253,6 +254,7 @@ pub(super) struct ActiveRankState {
     pub(super) spec_capture_widths: Vec<usize>,
     pub(super) captured_mtp_tiers: HashSet<(usize, usize)>,
     pub(super) failed_mtp_tiers: HashSet<(usize, usize)>,
+    pub(super) lockstep_gen: u64,
 }
 
 /// Resolves the sorted-descending discrete draft widths (`1..=max_k`) eligible for CUDA Graph
@@ -771,6 +773,7 @@ pub(super) fn rank_worker_init(ctx: &RankCtx) -> Result<(ActiveRankState, RankIn
         spec_capture_widths,
         captured_mtp_tiers,
         failed_mtp_tiers,
+        lockstep_gen: 0,
     };
     Ok((state, report))
 }
