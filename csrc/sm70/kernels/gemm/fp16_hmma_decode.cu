@@ -3,6 +3,9 @@
 // 1Cat-vLLM 2.0.0 — L2 FP16 Skinny GEMV & Tiny-N HMMA884 Decode Kernels (SM70).
 // STRICT HYGIENE: Zero Torch / ATen / c10 / Python. Zero env lookups. lmem == 0.
 
+#if !defined(ONECAT_TARGET_SM75)
+#include "fp16_dense_tc.h"
+#endif
 #include "fp16_gemm_common.cuh"
 
 namespace {
@@ -1164,6 +1167,16 @@ OnecatStatus try_launch_fp16_decode(OnecatSession sess,
                                     const OnecatGemmFp16Desc* desc,
                                     cudaStream_t cu_stream, bool* handled) {
   *handled = false;
+#if !defined(ONECAT_TARGET_SM75)
+  // Tensor cores from M = 2 (fp16_dense_tc.h): the weight stream is the cost, cuBLAS pays two
+  // kernels and a split-K reduction for it, the CUDA-core GEMV leaves most of the lanes idle at
+  // K = 128. Volta only: the Turing library (ONECAT_TARGET_SM75) does not take the m8n8k4 route
+  // before it is measured there.
+  if (fp16_tc_decode_served(desc)) {
+    *handled = true;
+    return launch_fp16_tc_decode(desc, cu_stream);
+  }
+#endif
   // Fast warp-cooperative vectorized SM70 GEMV for skinny decode (M <= 4,
   // tiny-N, short-K, or very wide vocab N > 4096). For M in 5..8 with
   // 256 <= N <= 4096 && K >= 1024 (e.g. DeepSeek-V4.1 C2 compressor 512x5120
