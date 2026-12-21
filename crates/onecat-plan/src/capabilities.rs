@@ -6,6 +6,7 @@ use std::borrow::Cow;
 
 use anyhow::{Result, bail};
 
+use crate::accel::{AccelerationProfile, SpecAccelPolicy};
 use crate::config::KvCodecKind;
 use crate::model_config::{ModelConfig, ModelFamily};
 
@@ -196,6 +197,15 @@ impl ModelFamily {
     #[inline]
     pub const fn fixed_kv_codec(self) -> Option<KvCodecKind> {
         self.capabilities().fixed_kv_codec
+    }
+
+    /// Whether to key hybrid prefixes by the next token and snapshot after MTP prefill.
+    /// Qwen4's standalone MTP uses shifted-token KV and recurrent QSA state on target block IDs.
+    pub fn uses_shifted_mtp_prefix(self, accel: Option<&AccelerationProfile>) -> bool {
+        matches!(self, Self::Qwen4Moe)
+            && accel.is_some_and(|a| {
+                a.spec.active && a.spec.policy == SpecAccelPolicy::MtpAutoregressive
+            })
     }
 
     /// Whether a requested `--hicache-gb` budget can take effect for this family.

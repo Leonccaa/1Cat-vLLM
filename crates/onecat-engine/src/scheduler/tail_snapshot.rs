@@ -70,12 +70,7 @@ impl ContinuousScheduler {
         for (t, tier) in targets {
             let seq = &self.running[seq_idx];
             let (seq_id, src) = (seq.req.id, seq.gdn_slot);
-            let Some(hash) = super::vision_prefix::last_block_hash_for_prefix(
-                &seq.req.prompt_tokens[..t],
-                &seq.req.vision_images,
-                seq.req.lora_hash(),
-                bs,
-            ) else {
+            let Some(hash) = self.checkpoint_hash(&seq.req, t) else {
                 continue;
             };
             if pending_gdn_saves.iter().any(|&(_, _, _, h, _)| h == hash) {
@@ -120,12 +115,17 @@ impl ContinuousScheduler {
         if end <= seq.req.prompt_tokens.len() {
             return;
         }
-        let Some(boundary_hash) = super::vision_prefix::last_block_hash_for_prefix(
-            &seq.all_tokens[..end],
+        let Some(boundary_hash) = super::vision_prefix::prefix_key_for_end(
+            &seq.all_tokens,
             &seq.req.vision_images,
             seq.req.lora_hash(),
             bs,
-        ) else {
+            end,
+            false,
+        )
+        .as_slice()
+        .last()
+        .copied() else {
             return;
         };
         let allocated = match self.hybrid_cache.as_mut() {

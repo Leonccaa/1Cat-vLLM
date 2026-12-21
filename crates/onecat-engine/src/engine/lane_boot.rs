@@ -3,7 +3,7 @@
 // 1Cat-vLLM 2.3.0 — Same-GPU Mini-PD Prefill Lane Boot, Runner Factory & Coordinator Pump.
 use std::collections::{HashSet, VecDeque};
 use std::sync::atomic::Ordering;
-use std::sync::mpsc as std_mpsc;
+use std::sync::{Arc, mpsc as std_mpsc};
 
 use anyhow::Result;
 use onecat_models::PrefillLaneRunner;
@@ -15,6 +15,7 @@ use crate::scheduler::{ContinuousScheduler, ScheduledWork};
 
 use super::lane_worker::{LaneRankBundle, LaneWorkerPool};
 use super::single_node_control::{PendingAck, drain_pending_acks};
+use super::single_node_dispatch::flush_deferred_sync;
 use super::types::{LoopMetrics, SharedState, WorkerCmd, WorkerResult};
 
 type LaneRunnersRes = Result<Option<Vec<Box<dyn PrefillLaneRunner>>>>;
@@ -394,7 +395,7 @@ pub(super) fn drain_any_lane_chunk(
     }
 }
 
-/// Tracks un-synced main-path GPU work across `primary` (80 SMs) and `main_restricted` (32 SMs)
+/// Tracks pending slot releases and un-synced GPU work across `primary` (80 SMs) and `main_restricted` (32 SMs)
 /// so the coordinator always drains overlapping streams before transitioning into `LaneOnly (80 SMs)`
 /// or from `MainOnly (80 SMs)` into `DualDisjoint (32+48 SMs)`, with zero steady-state sync cost.
 #[derive(Default, Debug, Clone, Copy, PartialEq, Eq)]
@@ -426,36 +427,26 @@ impl MainStreamDirty {
     }
 }
 
-/// Ensures every TP rank's main-path GPU streams (`primary` + `main_restricted`) are synced
-/// before `pump_prefill_lane` transitions into `LaneOnly (Full 80 SMs)` or from `MainOnly (80 SMs)`
-/// into `DualDisjoint (32+48 SMs)` (zero overhead in steady-state `DualDisjoint`).
-#[allow(clippy::too_many_arguments)]
-pub(super) fn drain_primary_before_lane(
-    lane_pool: &Option<LaneWorkerPool>,
-    scheduler: &ContinuousScheduler,
-    worker_txs: &[std_mpsc::Sender<WorkerCmd>],
-    worker_done_rxs: &[std_mpsc::Receiver<Result<WorkerResult>>],
-    pending_acks: &mut VecDeque<PendingAck>,
-    dirty: &mut MainStreamDirty,
-    tier: PrefillLaneTier,
-) -> bool {
-    if !dirty.needs_drain(tier)
-        || lane_pool.is_none()
-        || lane_pool.as_ref().is_some_and(LaneWorkerPool::is_busy)
-        || !scheduler.has_pending_lane_work()
+/// Finish outstanding Main writes and retire old slot mappings before Lane reuse.
+fn drain_primary_before_lane(ctx: &mut LanePumpCtx<'_>) -> bool {
+    // A graph-launched sync can still owe the CPU transfer of surviving GDN rows.
+    if !flush_deferred_sync(
+        ctx.deferred_mtp_sync,
+        ctx.worker_txs,
+        ctx.pending_acks,
+        ctx.main_dirty,
+    ) || !drain_pending_acks(ctx.worker_done_rxs, ctx.pending_acks)
     {
-        return true;
-    }
-    if !pending_acks.is_empty() && !drain_pending_acks(worker_done_rxs, pending_acks) {
         return false;
     }
-    for tx in worker_txs {
-        if tx.send(WorkerCmd::DrainPrimary).is_err() {
+    let slots = ctx.scheduler.take_released_gdn_slots();
+    for tx in ctx.worker_txs {
+        if tx.send(WorkerCmd::DrainPrimary(slots.clone())).is_err() {
             error!("rank worker channel disconnected during DrainPrimary");
             return false;
         }
     }
-    for (rank, rx) in worker_done_rxs.iter().enumerate() {
+    for (rank, rx) in ctx.worker_done_rxs.iter().enumerate() {
         match rx.recv() {
             Ok(Ok(WorkerResult::Synced)) => {}
             Ok(Err(e)) => {
@@ -468,7 +459,7 @@ pub(super) fn drain_primary_before_lane(
             }
         }
     }
-    dirty.clear();
+    ctx.main_dirty.clear();
     true
 }
 
@@ -535,6 +526,7 @@ pub(super) struct LanePumpCtx<'a> {
     pub(super) worker_txs: &'a [std_mpsc::Sender<WorkerCmd>],
     pub(super) worker_done_rxs: &'a [std_mpsc::Receiver<Result<WorkerResult>>],
     pub(super) pending_acks: &'a mut VecDeque<PendingAck>,
+    pub(super) deferred_mtp_sync: &'a mut Option<(Arc<onecat_models::MtpSyncInput>, bool)>,
     pub(super) main_dirty: &'a mut MainStreamDirty,
 }
 
@@ -608,19 +600,15 @@ pub(super) fn pump_prefill_lane(ctx: &mut LanePumpCtx<'_>, opts: LanePumpOpts) -
         } else {
             PrefillLaneTier::Restricted
         };
-        if ctx.main_dirty.needs_drain(tier) {
+        // A late cancellation can free pages without publishing a checkpoint.
+        // Lane-only cancellations can also queue releases with no Main batch to consume them.
+        if ctx.scheduler.has_pending_lane_work()
+            && (ctx.main_dirty.needs_drain(tier) || ctx.scheduler.has_released_gdn_slots())
+        {
             if !opts.can_drain_primary {
                 return true;
             }
-            if !drain_primary_before_lane(
-                ctx.lane_pool,
-                ctx.scheduler,
-                ctx.worker_txs,
-                ctx.worker_done_rxs,
-                ctx.pending_acks,
-                ctx.main_dirty,
-                tier,
-            ) {
+            if !drain_primary_before_lane(ctx) {
                 return false;
             }
         }

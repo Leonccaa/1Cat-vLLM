@@ -396,6 +396,11 @@ pub(super) fn apply_wake_reports(
             gdn_host_bps,
         )
         .with_ngram_prefix_seed(uses_ngram && active_mtp > 0)
+        .with_mtp_prefix_next(
+            sched_cfg
+                .model_family
+                .uses_shifted_mtp_prefix(r0.accel.as_ref()),
+        )
         .with_captured_spec_ks(captured_spec_ks);
 }
 

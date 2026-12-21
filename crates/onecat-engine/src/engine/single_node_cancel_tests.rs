@@ -688,3 +688,75 @@ fn rsi_0028_hybrid_gdn_adoption_requires_planned_checkpoint() {
         sched.classify_inflight_prefill_waiters(&step, std::slice::from_ref(&retry));
     assert_eq!((reusable2, adopter2, unrelated2), (true, true, false));
 }
+
+#[test]
+fn shifted_mtp_retry_must_match_the_checkpoint_successor() {
+    let mut cfg = large_prefill_cfg(2);
+    cfg.has_gdn = true;
+    let mut sched = cfg
+        .build(256, 8, 4, 9, 5, 4, 0, 0)
+        .with_mtp_prefix_next(true);
+    let shared = SharedState::new(EngineStats::default());
+    let prompt: Vec<i32> = (0..513).map(|i| i % 50 + 1).collect();
+    let (cancel, _rx) = push_cancelable_req(&shared, 1, prompt.clone(), 8);
+    sched.enqueue(shared.incoming.lock().pop().unwrap());
+    let ScheduledWork::Standard(step) = sched.schedule_next().unwrap() else {
+        panic!("expected prefill");
+    };
+    assert_eq!(step.pending_gdn_saves[0].1, 512);
+    cancel.cancel();
+    let (_, _retry_rx) = push_cancelable_req(&shared, 2, prompt, 8);
+    let mut incoming = shared.incoming.lock();
+    assert_eq!(
+        sched.classify_inflight_prefill_waiters(&step, &incoming),
+        (true, true, false)
+    );
+    incoming[0].prompt_tokens[512] += 1;
+    assert_eq!(
+        sched.classify_inflight_prefill_waiters(&step, &incoming),
+        (true, false, true)
+    );
+    let sched = sched.with_mtp_prefix_next(false);
+    assert_eq!(
+        sched.classify_inflight_prefill_waiters(&step, &incoming),
+        (true, true, false)
+    );
+}
+
+#[test]
+fn restricted_prefill_waits_for_the_last_checkpoint_writer() {
+    let mut cfg = large_prefill_cfg(2);
+    cfg.has_gdn = true;
+    let mut sched = cfg
+        .build(256, 8, 4, 9, 5, 4, 0, 0)
+        .with_mtp_prefix_next(true);
+    let shared = SharedState::new(EngineStats::default());
+    let (_, _rx) = push_cancelable_req(&shared, 1, vec![7; 513], 8);
+    sched.enqueue(shared.incoming.lock().pop().unwrap());
+    let ScheduledWork::Standard(mut step) = sched.schedule_next().unwrap() else {
+        panic!("expected prefill");
+    };
+    assert_eq!(step.pending_gdn_saves[0].1, 512);
+    let (_tx0, rx0) = std_mpsc::channel();
+    let (tx1, rx1) = std_mpsc::channel();
+    let rxs = [rx0, rx1];
+    let mut pending = VecDeque::new();
+    // Only rank zero has been collected. Publication must consume the other reply.
+    tx1.send(Ok(WorkerResult::Tokens {
+        tokens: Vec::new(),
+        logprobs: None,
+        lookahead_launched: false,
+    }))
+    .unwrap();
+    assert!(finish_standard_tail(&rxs, &mut pending, false, &step));
+    assert!(pending.is_empty());
+    assert!(rxs[1].try_recv().is_err());
+    // A step without a published checkpoint can still overlap its tail.
+    step.pending_gdn_saves.clear();
+    drop(tx1);
+    assert!(finish_standard_tail(&rxs, &mut pending, false, &step));
+    assert_eq!(pending.pop_front(), Some(PendingAck::StandardTail));
+}
+
+#[path = "single_node_lane_reuse_tests.rs"]
+mod lane_reuse;

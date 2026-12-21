@@ -15,7 +15,7 @@ use crate::request::{GenerateRequest, VisionImageInput};
 
 use super::detokenizer::SeqDetokState;
 use super::vision_prefix::{
-    commit_kv_prefix, common_multimodal_prefix_len, last_block_hash_for_prefix,
+    commit_kv_prefix, commit_prefill_prefix_at, common_multimodal_prefix_len,
 };
 use super::{ActiveSequence, ContinuousScheduler, WaitingRequest};
 
@@ -191,6 +191,7 @@ impl ContinuousScheduler {
         splits: &mut Vec<usize>,
     ) {
         let has_hybrid = self.hybrid_cache.is_some();
+        let next = usize::from(self.mtp_prefix_next);
         for peer in &mut self.lane.jobs {
             let peer_prompt = &peer.req.prompt_tokens;
             if peer.req.lora_hash() != tenant || peer_prompt.len() <= bs {
@@ -202,7 +203,11 @@ impl ContinuousScheduler {
                 prompt_tokens,
                 images,
             );
-            let aligned = (common_toks.min(prompt_tokens.len() - 1) / bs) * bs;
+            let aligned = (common_toks
+                .saturating_sub(next)
+                .min(prompt_tokens.len() - 1)
+                / bs)
+                * bs;
             if aligned >= bs.saturating_mul(2) {
                 splits.push(aligned);
                 if has_hybrid
@@ -527,12 +532,8 @@ impl ContinuousScheduler {
                         {
                             continue;
                         }
-                        if let Some(h) = last_block_hash_for_prefix(
-                            &j.req.prompt_tokens[..target],
-                            &j.req.vision_images,
-                            j.req.lora_hash(),
-                            bs,
-                        ) && !hc.contains(h)
+                        if let Some(h) = self.checkpoint_hash(&j.req, target)
+                            && !hc.contains(h)
                         {
                             cap = target;
                             break;
@@ -588,12 +589,7 @@ impl ContinuousScheduler {
                     CheckpointTier::Endpoint
                 };
                 let hash = if hit_target {
-                    last_block_hash_for_prefix(
-                        &j.req.prompt_tokens[..end],
-                        &j.req.vision_images,
-                        j.req.lora_hash(),
-                        bs,
-                    )
+                    self.checkpoint_hash(&j.req, end)
                 } else {
                     None
                 };
@@ -708,12 +704,13 @@ impl ContinuousScheduler {
                 &self.lane.jobs[pos].req.vision_images,
             );
         } else if let Some((token_count, dst_prefix_slot, boundary_hash, tier)) = pending_gdn_save {
-            commit_kv_prefix(
+            commit_prefill_prefix_at(
                 &mut self.kv_pool,
                 req_id,
                 &self.lane.jobs[pos].req.prompt_tokens,
                 token_count,
                 &self.lane.jobs[pos].req.vision_images,
+                self.mtp_prefix_next,
             );
             let (splits, targets, parent_hash, session_id) = {
                 let job = &self.lane.jobs[pos];

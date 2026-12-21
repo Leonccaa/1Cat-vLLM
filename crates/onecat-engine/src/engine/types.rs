@@ -262,7 +262,8 @@ pub(super) enum WorkerCmd {
     SetMainRestrictedPartition(Option<SmPartition>),
     /// Explicitly syncs every rank's whole-GPU `primary` stream before Mini-PD transitions into
     /// `Restricted`/`Full` lane execution so overlapped GPU work never violates SM disjointness.
-    DrainPrimary,
+    /// Apply queued releases before a lane can reset a recycled logical slot.
+    DrainPrimary(Vec<i32>),
     Step(Arc<StepDispatch>),
     /// Consumes the in-flight lookahead Step `N+1`, optionally chaining Step `N+2` before sync.
     ContinueLookahead {

@@ -32,12 +32,28 @@ use super::single_node_control::{
 };
 use super::single_node_dispatch::{
     DispatchOpts, InFlightWork, LookaheadCtx, RoundWakePacer, broadcast_cmd, commit_standard_step,
-    dispatch_work, plan_lookahead, recv_rank0_mtp_round_paced, recv_rank0_tokens_with_adoption,
+    dispatch_work, flush_deferred_sync, plan_lookahead, recv_rank0_mtp_round_paced,
+    recv_rank0_tokens_with_adoption,
 };
 use super::types::{
     BtRecyclePool, LoopMetrics, SchedulerRebuildConfig, SharedState, WorkerCmd, WorkerResult,
     drain_incoming_fast, reject_incoming_fast,
 };
+
+// A second request can immediately restore this checkpoint on the Lane.
+// Restricted Main and Lane use separate streams. Each Standard reply follows
+// that rank's prefill and checkpoint write. Primary already drains on handoff.
+fn finish_standard_tail(
+    worker_done_rxs: &[std_mpsc::Receiver<Result<WorkerResult>>],
+    pending: &mut VecDeque<PendingAck>,
+    on_primary: bool,
+    step: &crate::scheduler::ScheduledStep,
+) -> bool {
+    if worker_done_rxs.len() > 1 {
+        pending.push_back(PendingAck::StandardTail);
+    }
+    on_primary || step.pending_gdn_saves.is_empty() || drain_pending_acks(worker_done_rxs, pending)
+}
 
 const STATS_PUBLISH_INTERVAL: Duration = Duration::from_millis(50);
 
@@ -80,22 +96,14 @@ pub(super) fn coordinator_loop<T: TokenizerDecode + 'static>(
     let mut deferred_mtp_sync: Option<(Arc<MtpSyncInput>, bool)> = None;
 
     macro_rules! flush_deferred_sync {
-        () => {{
-            if let Some((sync_arc, sync_restricted)) = deferred_mtp_sync.take() {
-                if !broadcast_cmd(&worker_txs, "MtpSync", || WorkerCmd::MtpSync {
-                    input: Arc::clone(&sync_arc),
-                    use_restricted_stream: sync_restricted,
-                }) {
-                    false
-                } else {
-                    main_dirty.mark(!sync_restricted);
-                    pending_acks.push_back(PendingAck::MtpSyncAll);
-                    true
-                }
-            } else {
-                true
-            }
-        }};
+        () => {
+            flush_deferred_sync(
+                &mut deferred_mtp_sync,
+                &worker_txs,
+                &mut pending_acks,
+                &mut main_dirty,
+            )
+        };
     }
 
     macro_rules! pump_lane {
@@ -124,6 +132,7 @@ pub(super) fn coordinator_loop<T: TokenizerDecode + 'static>(
                     worker_txs: &worker_txs,
                     worker_done_rxs: &worker_done_rxs,
                     pending_acks: &mut pending_acks,
+                    deferred_mtp_sync: &mut deferred_mtp_sync,
                     main_dirty: &mut main_dirty,
                 };
                 let ok = pump_prefill_lane(&mut lctx, opts);
@@ -176,6 +185,11 @@ pub(super) fn coordinator_loop<T: TokenizerDecode + 'static>(
                 };
                 let is_prefill =
                     matches!(&$work, ScheduledWork::Standard(s) if !s.input.is_pure_decode);
+                // Releases already handed to a Main worker must also precede Lane reuse.
+                let releases = match &$work {
+                    ScheduledWork::Standard(s) => !s.released_gdn_slots.is_empty(),
+                    ScheduledWork::MtpRound(s) => !s.released_gdn_slots.is_empty(),
+                };
                 inflight = dispatch_work(
                     $work,
                     &worker_txs,
@@ -189,7 +203,7 @@ pub(super) fn coordinator_loop<T: TokenizerDecode + 'static>(
                     },
                 );
                 if let Some(ref inf) = inflight {
-                    main_dirty.mark(inf.on_primary);
+                    main_dirty.mark(inf.on_primary || releases);
                     if is_prefill || metrics.last_published_running == 0 {
                         metrics.publish(&shared, &scheduler, mtp_steps);
                     }
@@ -400,8 +414,14 @@ pub(super) fn coordinator_loop<T: TokenizerDecode + 'static>(
                     break;
                 };
                 shared.gpu_step_tokens.store(0, Ordering::Release);
-                if world_size > 1 {
-                    pending_acks.push_back(PendingAck::StandardTail);
+                if !finish_standard_tail(
+                    &worker_done_rxs,
+                    &mut pending_acks,
+                    cur.on_primary,
+                    &scheduled,
+                ) {
+                    fatal_exit = true;
+                    break;
                 }
                 if let Some((sampled_tokens, step_logprobs, lookahead_launched)) = reply {
                     commit_standard_step(
@@ -607,21 +627,13 @@ pub(super) fn coordinator_loop<T: TokenizerDecode + 'static>(
                         && (!cur.on_primary
                             || lane_pool.as_ref().is_some_and(LaneWorkerPool::is_busy)
                             || scheduler.has_active_lane_jobs());
+                    deferred_mtp_sync = Some((sync_arc, sync_restricted));
+                    scheduler.start_sync_sample(&scheduled_mtp, cur.started_at);
                     if reply.sync_launched_in_round {
-                        scheduler.start_sync_sample(&scheduled_mtp, cur.started_at);
                         scheduler.retire_sync_sample();
-                        deferred_mtp_sync = Some((sync_arc, sync_restricted));
-                    } else {
-                        if !broadcast_cmd(&worker_txs, "MtpSync", || WorkerCmd::MtpSync {
-                            input: Arc::clone(&sync_arc),
-                            use_restricted_stream: sync_restricted,
-                        }) {
-                            fatal_exit = true;
-                            break;
-                        }
-                        main_dirty.mark(!sync_restricted);
-                        scheduler.start_sync_sample(&scheduled_mtp, cur.started_at);
-                        pending_acks.push_back(PendingAck::MtpSyncAll);
+                    } else if !flush_deferred_sync!() {
+                        fatal_exit = true;
+                        break;
                     }
                 }
                 let round_s = cur.started_at.elapsed().as_secs_f64();

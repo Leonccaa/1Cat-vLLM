@@ -318,23 +318,35 @@ impl HybridGdnPool {
         Ok(logical_slots.iter().map(|&s| mapper.translate(s)).collect())
     }
 
-    /// Thread-safe release of physical slots owned by finished/cancelled/preempted logical slots.
+    /// Main releases slots after committing any surviving verify rows, before Lane reuse.
     pub fn release_slots_shared(&self, slots: &[i32]) {
-        if slots.is_empty() {
+        if slots.is_empty() && self.replay.is_none() {
             return;
         }
         let mut mapper = self.lock_mapper_infallible();
         if !mapper.is_decoupled() {
             return;
         }
-        let mut freed = Vec::with_capacity(slots.len());
-        for &s in slots {
-            if let Some(p) = mapper.release_logical(s) {
-                freed.push(p);
-            }
+        let mut tracker = self.replay.as_ref().map(Self::lock_tracker_infallible);
+        Self::release_main_slots(&mut mapper, tracker.as_deref_mut(), slots);
+    }
+
+    fn release_main_slots(
+        mapper: &mut GdnSlotMapper,
+        mut tracker: Option<&mut GdnReplayTracker>,
+        slots: &[i32],
+    ) {
+        // When all rows finish there is no MTP sync. Only winners are in the
+        // release list, but the tracker still owns the old logical inputs.
+        if let Some(t) = &mut tracker {
+            t.reclaim_abandoned_verify_round(mapper);
         }
-        if let Some(ref r) = self.replay {
-            Self::lock_tracker_infallible(r).clear_pending_for(&freed);
+        for &slot in slots {
+            if let Some(phys) = mapper.release_logical(slot)
+                && let Some(t) = &mut tracker
+            {
+                t.clear_pending_for(&[phys]);
+            }
         }
     }
 

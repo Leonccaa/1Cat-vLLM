@@ -7,7 +7,7 @@
 use std::collections::{HashMap, VecDeque};
 
 use super::{
-    GdnReplayTracker, GdnSlotMapper, compute_dynamic_prefix_gdn_slots,
+    GdnReplayTracker, GdnSlotMapper, HybridGdnPool, compute_dynamic_prefix_gdn_slots,
     compute_dynamic_prefix_gdn_slots_with_kv_floor, compute_prefix_gdn_slots,
     verify_replay_dims_eligible,
 };
@@ -467,4 +467,84 @@ fn hybrid_gdn_pool_is_send_and_sync() {
     assert_send_sync::<super::HybridGdnPool>();
     assert_send_sync::<super::GdnReplayState>();
     assert_send_sync::<super::GdnLayerStorage>();
+}
+
+#[test]
+fn abandoned_verify_does_not_reclaim_a_lane_slot_after_fifo_wrap() {
+    for (cancelled, expected_slot) in [(56, 63), (57, 0)] {
+        let mut mapper = GdnSlotMapper::new(64, 16, 16);
+        let mut tracker = GdnReplayTracker::new(true, mapper.phys_total(), 8, 6);
+        let mut queue: VecDeque<i32> = (0..64).collect();
+        let old = queue.pop_front().unwrap();
+        mapper.acquire_or_reset(old);
+        let candidates: Vec<_> = queue.drain(..6).collect();
+        tracker.begin_verify_round(6);
+        tracker.prepare_verify_seq(&mut mapper, old, 0, &candidates, true);
+
+        // The only row finished at j=1. No sync follows, only the winner is released.
+        let winner = candidates[1];
+        queue.push_back(old);
+        queue.extend(candidates.into_iter().filter(|&s| s != winner));
+        queue.push_back(winner);
+        let mut release = winner;
+        for _ in 0..cancelled {
+            HybridGdnPool::release_main_slots(&mut mapper, Some(&mut tracker), &[release]);
+            release = queue.pop_front().unwrap();
+            let phys = mapper.acquire_or_reset(release);
+            tracker.clear_phys_pending(phys);
+            queue.push_back(release);
+        }
+        HybridGdnPool::release_main_slots(&mut mapper, Some(&mut tracker), &[release]);
+        let next = queue.pop_front().unwrap();
+        assert_eq!(next, expected_slot);
+        let lane = mapper.acquire_or_reset(next);
+        tracker.clear_phys_pending(lane);
+        assert!(lane >= 0);
+        tracker.reclaim_abandoned_verify_round(&mut mapper);
+        assert_eq!(
+            mapper.translate(next),
+            lane,
+            "after {cancelled} cancellations"
+        );
+        assert_eq!(mapper.active_phys_count(), 1);
+        mapper.assert_invariants().unwrap();
+    }
+}
+
+#[test]
+fn lane_reset_preserves_deferred_verify_commit_for_other_rows() {
+    let mut mapper = GdnSlotMapper::new(64, 16, 16);
+    let mut tracker = GdnReplayTracker::new(true, mapper.phys_total(), 8, 6);
+    mapper.acquire_or_reset(0);
+    let survivor = mapper.acquire_or_reset(1);
+    tracker.begin_verify_round(6);
+    tracker.prepare_verify_seq(&mut mapper, 0, 0, &[2, 3, 4, 5, 6, 7], true);
+    tracker.prepare_verify_seq(&mut mapper, 1, 1, &[8, 9, 10, 11, 12, 13], true);
+
+    // A different slot is initialized while the graph's CPU acceptance is pending.
+    let lane = mapper.acquire_or_reset(14);
+    tracker.clear_phys_pending(lane);
+    tracker.commit_verify_accept(&mut mapper, &[0, 2], &[-1, 1], 2, true);
+    HybridGdnPool::release_main_slots(&mut mapper, Some(&mut tracker), &[2]);
+    // Reusing the survivor's former logical input must not displace its winner.
+    let reused = mapper.acquire_or_reset(1);
+    tracker.clear_phys_pending(reused);
+    assert_ne!(reused, survivor);
+    assert_eq!(mapper.translate(14), lane);
+    assert_eq!(mapper.translate(0), -1);
+    assert_eq!(mapper.translate(10), survivor);
+    assert_eq!(tracker.take_pending_replays(&mapper, &[10])[0].1, 3);
+    assert!(!tracker.has_uncommitted_round());
+    mapper.assert_invariants().unwrap();
+}
+
+#[test]
+fn main_release_without_replay_frees_only_requested_slots() {
+    let mut mapper = GdnSlotMapper::new(8, 4, 0);
+    mapper.acquire_or_reset(0);
+    let live = mapper.acquire_or_reset(1);
+    HybridGdnPool::release_main_slots(&mut mapper, None, &[0]);
+    assert_eq!(mapper.translate(0), -1);
+    assert_eq!(mapper.translate(1), live);
+    mapper.assert_invariants().unwrap();
 }

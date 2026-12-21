@@ -146,15 +146,13 @@ pub(super) fn rank_worker_main(
                 last_restricted = false;
                 main_restricted = part;
             }
-            WorkerCmd::DrainPrimary => {
-                let res = stream_sync(primary_stream)
-                    .and_then(|()| {
-                        if let Some(ref p) = main_restricted {
-                            p.sync()?;
-                        }
-                        Ok(WorkerResult::Synced)
-                    })
-                    .map_err(anyhow::Error::from);
+            WorkerCmd::DrainPrimary(slots) => {
+                let res = rank_worker_aux::drain_before_lane(
+                    primary_stream,
+                    main_restricted.as_ref(),
+                    active.as_mut(),
+                    &slots,
+                );
                 if done_tx.send(res).is_err() {
                     break;
                 }
@@ -638,17 +636,23 @@ fn execute_rank_step(
         }
     };
 
-    if !step.save_gdn_copies.is_empty() {
-        st.runner.save_gdn_states(&step.save_gdn_copies, stream)?;
-    }
-
     let b = step.input.num_seqs;
     let needs_mtp_prefill_sync = st.runner.has_mtp() && !step.input.is_pure_decode;
+    // Like Lane, save native-MTP checkpoints only after prefill updates the draft QSA ring.
+    let save_after_mtp = !step.save_gdn_copies.is_empty()
+        && needs_mtp_prefill_sync
+        && ctx
+            .model_cfg
+            .family
+            .uses_shifted_mtp_prefix(st.runner.accel_profile());
+    if !step.save_gdn_copies.is_empty() && !save_after_mtp {
+        st.runner.save_gdn_states(&step.save_gdn_copies, stream)?;
+    }
 
     if skip_logits {
         let dummy_tokens = vec![0i32; b as usize];
         if needs_mtp_prefill_sync {
-            run_mtp_prefill_sync(ctx, st, step, &dummy_tokens, stream)?;
+            run_mtp_prefill_sync(ctx, st, step, &dummy_tokens, save_after_mtp, stream)?;
         }
         stream_sync(stream)?;
         return Ok(WorkerResult::Tokens {
@@ -766,7 +770,7 @@ fn execute_rank_step(
             .copy_to_host_slice(&mut host_tokens, stream)?;
         stream_sync(stream)?;
         if needs_mtp_prefill_sync {
-            run_mtp_prefill_sync(ctx, st, step, &host_tokens, stream)?;
+            run_mtp_prefill_sync(ctx, st, step, &host_tokens, save_after_mtp, stream)?;
             stream_sync(stream)?;
         }
         if ctx.rank == 0 {
