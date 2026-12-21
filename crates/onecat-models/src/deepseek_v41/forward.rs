@@ -8,12 +8,11 @@ use std::ptr;
 use anyhow::Result;
 use onecat_ops::mem as ops_mem;
 use onecat_ops::mhc as ops_mhc;
-use onecat_ops::mla as ops_mla;
 use onecat_ops::spec as ops_spec;
 use onecat_ops::tensor as ops_tensor;
 use onecat_ops::{
-    Comm, DeviceMutPtr, DevicePtr, OnecatHcCollapseExpandDesc, OnecatHcTransitionDesc,
-    OnecatMlaDcpInt8AttnDesc, OnecatStream, Session,
+    Comm, DeviceMutPtr, DevicePtr, Event, HostMutPtr, HostPtr, OnecatHcCollapseExpandDesc,
+    OnecatHcTransitionDesc, OnecatStream, Session,
 };
 use onecat_plan::AccelerationProfile;
 
@@ -706,6 +705,31 @@ impl ModelRunner for DeepseekV41Rank {
         self.copy_prefix_state_slots(copies, stream)
     }
 
+    #[inline]
+    fn gdn_host_bytes_per_slot(&self) -> usize {
+        self.prefix_state_host_bytes_per_slot()
+    }
+
+    fn evict_gdn_slot_to_host_async(
+        &self,
+        slot: usize,
+        dst_host_buf: HostMutPtr,
+        dma_stream: OnecatStream,
+        done_event: &Event,
+    ) -> Result<usize> {
+        self.evict_prefix_state_slot_to_host_async(slot, dst_host_buf, dma_stream, done_event)
+    }
+
+    fn prefetch_gdn_slot_from_host_async(
+        &self,
+        src_host_buf: HostPtr,
+        slot: usize,
+        dma_stream: OnecatStream,
+        done_event: &Event,
+    ) -> Result<usize> {
+        self.prefetch_prefix_state_slot_from_host_async(src_host_buf, slot, dma_stream, done_event)
+    }
+
     fn accel_profile(&self) -> Option<&AccelerationProfile> {
         Some(&self.accel)
     }
@@ -740,33 +764,7 @@ impl ModelRunner for DeepseekV41Rank {
             && let Some(dcp_comm) = self.dcp_comm.as_ref().or(comm)
             && dcp_comm.has_nvlink_p2p()
         {
-            ops_mla::attn_mla_ring_prep_dcp_ag_fp16(
-                dcp_comm,
-                &onecat_ops::OnecatMlaRingPrepDesc {
-                    num_tokens: 0,
-                    ..Default::default()
-                },
-                DeviceMutPtr::null(),
-                stream,
-            )?;
-            for out_ptr in [
-                self.d_dcp_o_lse_recv.as_mut_ptr(),
-                self.d_workspace.as_mut_ptr(),
-            ] {
-                if !out_ptr.is_null() {
-                    ops_mla::attn_mla_dcp_int8_p2p(
-                        sess,
-                        dcp_comm,
-                        &OnecatMlaDcpInt8AttnDesc {
-                            q_fp16: self.d_q_full.as_ptr(),
-                            out_local_fp16: out_ptr,
-                            num_tokens: 0,
-                            ..Default::default()
-                        },
-                        stream,
-                    )?;
-                }
-            }
+            self.warmup_dcp_p2p(sess, dcp_comm, stream)?;
         }
         Ok(())
     }

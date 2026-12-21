@@ -37,6 +37,7 @@ pub struct HybridPrefixCache {
     eviction_policy: RadixEvictionPolicy,
     checkpoint_level: HybridCheckpointLevel,
     session_history: HashMap<u64, VecDeque<u64>>,
+    session_soft_protect_turns: usize,
     detached_evictions: Vec<DetachedStateEviction>,
     tick: u64,
     aging_clock: f64,
@@ -88,6 +89,7 @@ impl HybridPrefixCache {
             eviction_policy: RadixEvictionPolicy::default(),
             checkpoint_level: HybridCheckpointLevel::default(),
             session_history: HashMap::new(),
+            session_soft_protect_turns: SESSION_SOFT_PROTECT_TURNS,
             detached_evictions: Vec::new(),
             tick: 0,
             aging_clock: 0.0,
@@ -200,9 +202,16 @@ impl HybridPrefixCache {
         }
     }
 
+    /// Configures session soft-protection depth: `1` when decoupled L2 State Tier is active
+    /// (keeps newest turn hot in GPU L1 while demoting turn `T-1` cleanly to CPU L2, doubling
+    /// effective L1 session concurrency) and `2` when GPU-only.
+    pub fn set_session_soft_protect_turns(&mut self, turns: usize) {
+        self.session_soft_protect_turns = turns.max(1);
+    }
+
     /// Associates `block_hash` with logical `session_id` (SGLang `--enable-session-radix-cache`
-    /// semantics): keeps up to the newest 2 active endpoint turns per session protected and
-    /// demotes older non-fork unpinned turns in the same session to `CheckpointTier::Superseded`.
+    /// semantics): keeps up to `session_soft_protect_turns` newest active endpoint turns per
+    /// session protected and demotes older non-fork unpinned turns to `CheckpointTier::Superseded`.
     pub fn record_session_checkpoint(&mut self, session_id: u64, block_hash: u64) {
         if let Some(entry) = self.entries.get_mut(&block_hash) {
             entry.session_id = Some(session_id);
@@ -210,10 +219,11 @@ impl HybridPrefixCache {
             return;
         }
         let clock = self.aging_clock;
+        let max_turns = self.session_soft_protect_turns.max(1);
         let hist = self.session_history.entry(session_id).or_default();
         hist.retain(|&h| h != block_hash && self.entries.contains_key(&h));
         hist.push_back(block_hash);
-        while hist.len() > SESSION_SOFT_PROTECT_TURNS {
+        while hist.len() > max_turns {
             let Some(old_hash) = hist.pop_front() else {
                 break;
             };
@@ -971,6 +981,9 @@ impl HybridPrefixCache {
         self.detached_evictions.push(DetachedStateEviction {
             block_hash: victim,
             state: removed.state.clone(),
+            token_count: removed.token_count,
+            rebuild_tokens: removed.rebuild_tokens,
+            is_fork: removed.is_fork,
         });
         Some(removed.state)
     }

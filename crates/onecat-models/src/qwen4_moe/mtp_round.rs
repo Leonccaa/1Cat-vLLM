@@ -191,12 +191,16 @@ impl Qwen4MoeRank {
         };
         let k = (round.mtp_steps as usize).clamp(1, max_k);
         let k1 = k + 1;
+        let graph_bit = self.active_graph_key_bit();
+        let sub_bit = self.active_sub_key_bit();
         let use_graph = !has_rope_delta
             && self.can_capture_mtp_lm_head(comm)
             && bucket_size.is_some_and(|b| {
                 b <= max_batch_mtp
-                    && graph_cache.has(spec_graph_key(MTP_DRAFT_GRAPH_BASE, b, k, max_k))
-                    && graph_cache.has(spec_graph_key(MTP_VERIFY_GRAPH_BASE, b, k, max_k))
+                    && graph_cache
+                        .has(spec_graph_key(MTP_DRAFT_GRAPH_BASE, b, k, max_k) | graph_bit)
+                    && graph_cache
+                        .has(spec_graph_key(MTP_VERIFY_GRAPH_BASE, b, k, max_k) | graph_bit)
             });
         let eff_b = if use_graph {
             bucket_size.unwrap_or(actual_b)
@@ -207,10 +211,10 @@ impl Qwen4MoeRank {
             actual_b <= eff_b && eff_b <= max_batch_mtp,
             "invalid MTP batch size actual_b={actual_b} eff_b={eff_b} max_batch={max_batch_mtp}"
         );
-        let draft_key = spec_graph_key(MTP_DRAFT_GRAPH_BASE, eff_b, k, max_k);
-        let verify_key = spec_graph_key(MTP_VERIFY_GRAPH_BASE, eff_b, k, max_k);
-        let sync_key = spec_graph_key(MTP_SYNC_GRAPH_BASE, eff_b, k, max_k);
-        let sub_key = spec_graph_key(0, eff_b, k, max_k) as usize;
+        let draft_key = spec_graph_key(MTP_DRAFT_GRAPH_BASE, eff_b, k, max_k) | graph_bit;
+        let verify_key = spec_graph_key(MTP_VERIFY_GRAPH_BASE, eff_b, k, max_k) | graph_bit;
+        let sync_key = spec_graph_key(MTP_SYNC_GRAPH_BASE, eff_b, k, max_k) | graph_bit;
+        let sub_key = (spec_graph_key(0, eff_b, k, max_k) as usize) | sub_bit;
         let verify_tokens = eff_b * k1;
         let actual_verify_tokens = actual_b * k1;
         let off = mtp_round_meta_offsets(eff_b, k);
@@ -223,7 +227,7 @@ impl Qwen4MoeRank {
         };
         let block_size_i32 = self.shared.kv_arena.block_size;
         let block_size = (block_size_i32 as usize).max(1);
-        let dummy_kv = self.shared.kv_arena.dummy_block;
+        let dummy_kv = self.active_dummy_kv_block();
         let dummy_slot = dummy_kv * block_size_i32;
         let dummy_gdn = self.shared.gdn_pool.dummy_slot;
         let phys_dummy_gdn = self.shared.gdn_pool.phys_dummy_slot;

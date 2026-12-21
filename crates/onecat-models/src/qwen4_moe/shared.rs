@@ -12,7 +12,8 @@ use onecat_plan::{AccelDecision, LmHeadAccelPolicy};
 use onecat_weights::WeightArena;
 
 use crate::blocks::{
-    DcpAttentionState, HybridGdnPool, PagedKvArena, UnifiedLmHead, VisionBridge, VocabParallelEmbed,
+    DcpAttentionState, HybridGdnPool, PagedKvArena, TieredKvLaneScratch, TieredKvShared,
+    UnifiedLmHead, VisionBridge, VocabParallelEmbed,
 };
 
 use super::mtp_weights::{Qwen4MtpShared, Qwen4MtpState};
@@ -72,6 +73,7 @@ pub(super) struct Qwen4Shared {
 
     pub(super) cos_sin_cache: DeviceBuffer,
     pub(super) kv_arena: PagedKvArena,
+    pub(super) tiered_kv: Option<TieredKvShared>,
     pub(super) gdn_pool: HybridGdnPool,
     pub(super) k_idx_caches: Vec<DeviceBuffer>,
     pub(super) qsa_raw_k_rings: Vec<DeviceBuffer>,
@@ -236,6 +238,7 @@ impl Qwen4Scratch {
 pub(super) struct Qwen4ExecView<'a> {
     pub(super) shared: &'a Qwen4Shared,
     pub(super) scratch: &'a Qwen4Scratch,
+    pub(super) tiered_scratch: Option<&'a TieredKvLaneScratch>,
     pub(super) dcp: Option<&'a DcpAttentionState>,
     pub(super) d_block_table: &'a DeviceBuffer,
     pub(super) max_step_tokens: usize,

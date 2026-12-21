@@ -9,7 +9,9 @@
 
 use anyhow::Result;
 use onecat_ops::mem as ops_mem;
-use onecat_ops::{DeviceBuffer, DeviceMutPtr, DevicePtr, OnecatStream, Session};
+use onecat_ops::{
+    DeviceBuffer, DeviceMutPtr, DevicePtr, Event, HostMutPtr, HostPtr, OnecatStream, Session,
+};
 use onecat_plan::KvCodecKind;
 
 use crate::blocks::dflash2::{DFlash2Meta, df_kv_buffer_layout};
@@ -133,5 +135,82 @@ impl DraftTails {
             }
         }
         Ok(())
+    }
+
+    /// Pinned host bytes needed to serialize one drafter SWA tail snapshot (`tail_blocks` blocks
+    /// across all drafter layers, K + V data + optional scales).
+    #[inline]
+    pub(super) fn host_bytes_per_slot(&self, tail_blocks: usize) -> usize {
+        let per_plane = tail_blocks.saturating_mul(self.blk_data.saturating_add(self.blk_scale));
+        self.k.len().saturating_mul(2).saturating_mul(per_plane)
+    }
+
+    /// Evicts one drafter SWA tail snapshot starting at block `base` (`tail_blocks` contiguous
+    /// blocks per plane) to pinned host memory.
+    pub(super) fn evict_slot_to_host_async(
+        &self,
+        base: usize,
+        tail_blocks: usize,
+        dst_host_buf: HostMutPtr,
+        dma_stream: OnecatStream,
+        done_event: &Event,
+    ) -> Result<usize> {
+        let data_len = tail_blocks.saturating_mul(self.blk_data);
+        let scale_len = tail_blocks.saturating_mul(self.blk_scale);
+        let mut cursor = 0usize;
+        for buf in self.k.iter().chain(&self.v) {
+            ops_mem::memcpy_d2h_host_async(
+                dst_host_buf.byte_add(cursor),
+                DevicePtr::from_buf_offset(buf, base * self.blk_data),
+                data_len,
+                dma_stream,
+            )?;
+            cursor = cursor.saturating_add(data_len);
+            if scale_len > 0 {
+                ops_mem::memcpy_d2h_host_async(
+                    dst_host_buf.byte_add(cursor),
+                    DevicePtr::from_buf_offset(buf, self.tail_scale_off + base * self.blk_scale),
+                    scale_len,
+                    dma_stream,
+                )?;
+                cursor = cursor.saturating_add(scale_len);
+            }
+        }
+        ops_mem::event_record(done_event, dma_stream)?;
+        Ok(cursor)
+    }
+
+    /// Restores one drafter SWA tail snapshot starting at block `base` from pinned host memory.
+    pub(super) fn prefetch_slot_from_host_async(
+        &self,
+        src_host_buf: HostPtr,
+        base: usize,
+        tail_blocks: usize,
+        dma_stream: OnecatStream,
+        done_event: &Event,
+    ) -> Result<usize> {
+        let data_len = tail_blocks.saturating_mul(self.blk_data);
+        let scale_len = tail_blocks.saturating_mul(self.blk_scale);
+        let mut cursor = 0usize;
+        for buf in self.k.iter().chain(&self.v) {
+            ops_mem::memcpy_h2d_host_async(
+                DeviceMutPtr::from_buf_offset(buf, base * self.blk_data),
+                src_host_buf.byte_add(cursor),
+                data_len,
+                dma_stream,
+            )?;
+            cursor = cursor.saturating_add(data_len);
+            if scale_len > 0 {
+                ops_mem::memcpy_h2d_host_async(
+                    DeviceMutPtr::from_buf_offset(buf, self.tail_scale_off + base * self.blk_scale),
+                    src_host_buf.byte_add(cursor),
+                    scale_len,
+                    dma_stream,
+                )?;
+                cursor = cursor.saturating_add(scale_len);
+            }
+        }
+        ops_mem::event_record(done_event, dma_stream)?;
+        Ok(cursor)
     }
 }

@@ -39,7 +39,23 @@ pub(crate) struct SchedulerCliArgs {
 }
 
 impl SchedulerCliArgs {
+    #[cfg(test)]
     pub(crate) fn into_policy_config(self) -> anyhow::Result<SchedulerPolicyConfig> {
+        self.into_policy_config_with_hicache(None)
+    }
+
+    pub(crate) fn into_policy_config_with_hicache(
+        self,
+        hicache_gb: Option<f32>,
+    ) -> anyhow::Result<SchedulerPolicyConfig> {
+        if let Some(v) = hicache_gb
+            && (!v.is_finite() || v < 0.0)
+        {
+            anyhow::bail!("--hicache-gb must be a finite non-negative value, got {v}");
+        }
+        // Omitting `--hicache-gb` keeps lazy-pinned State-Only L2 auto-enabled; passing
+        // `--hicache-gb 0` explicitly disables ALL L2 offload (both KV and prefix state).
+        let auto_l2_state_pool = !matches!(hicache_gb, Some(v) if v <= 0.0);
         let cfg = SchedulerPolicyConfig {
             schedule_policy: SchedulePolicyKind::parse_str(&self.schedule_policy)?,
             radix_eviction_policy: RadixEvictionPolicyKind::parse_str(&self.radix_eviction_policy)?,
@@ -50,6 +66,7 @@ impl SchedulerCliArgs {
             prefix_state_vram_ratio: self.prefix_state_vram_ratio,
             pd_role: PdRole::parse_str(&self.pd_role)?,
             compact_prefill_lane: self.compact_prefill_lane,
+            auto_l2_state_pool,
         };
         cfg.validate()?;
         Ok(cfg)
@@ -151,9 +168,9 @@ pub(crate) enum Commands {
         /// Draft width (default 7 with DFlash2, 4 otherwise). Set 0 to opt out.
         #[arg(long)]
         mtp_steps: Option<usize>,
-        /// L2 pinned CPU RAM HiCache capacity in GiB (0 disables L2 offload).
-        #[arg(long, default_value_t = 0.0)]
-        hicache_gb: f32,
+        /// Unified L2 pinned CPU RAM budget in GiB for HiCache + Active Sparse Host KV (omitted: auto lazy State-Only L2; 0 disables all L2 offload).
+        #[arg(long)]
+        hicache_gb: Option<f32>,
         /// Disable adaptive dynamic speculative width (force fixed-K draft steps).
         #[arg(long)]
         no_spec_dynamic: bool,
@@ -337,9 +354,9 @@ pub(crate) enum Commands {
         /// Draft width (default 7 with DFlash2, 4 otherwise). Set 0 to opt out.
         #[arg(long)]
         mtp_steps: Option<usize>,
-        /// L2 pinned CPU RAM HiCache capacity in GiB (0 disables L2 offload).
-        #[arg(long, default_value_t = 0.0)]
-        hicache_gb: f32,
+        /// Unified L2 pinned CPU RAM budget in GiB for HiCache + Active Sparse Host KV (omitted: auto lazy State-Only L2; 0 disables all L2 offload).
+        #[arg(long)]
+        hicache_gb: Option<f32>,
         /// Disable adaptive dynamic speculative width (force fixed-K for regression benchmarks).
         #[arg(long)]
         no_spec_dynamic: bool,
@@ -426,9 +443,9 @@ pub(crate) enum Commands {
         /// Draft width (default 7 with DFlash2, 4 otherwise). Set 0 to opt out.
         #[arg(long)]
         mtp_steps: Option<usize>,
-        /// L2 pinned CPU RAM HiCache capacity in GiB (0 disables L2 offload).
-        #[arg(long, default_value_t = 0.0)]
-        hicache_gb: f32,
+        /// Unified L2 pinned CPU RAM budget in GiB for HiCache + Active Sparse Host KV (omitted: auto lazy State-Only L2; 0 disables all L2 offload).
+        #[arg(long)]
+        hicache_gb: Option<f32>,
         /// Disable adaptive dynamic speculative width (default: enabled for serve).
         #[arg(long)]
         no_spec_dynamic: bool,

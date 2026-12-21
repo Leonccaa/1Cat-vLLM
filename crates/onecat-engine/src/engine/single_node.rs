@@ -89,6 +89,7 @@ pub(super) fn coordinator_loop<T: TokenizerDecode + 'static>(
     let mut is_sleeping = false;
     let mut main_dirty = MainStreamDirty::default();
     let mut captured_graphs = CapturedGraphTracker::default();
+    let mut last_kv_overflow_active = false;
     let mut fatal_exit = false;
     let world_size = worker_done_rxs.len();
     let mut mtp_pacer = RoundWakePacer::default();
@@ -162,12 +163,19 @@ pub(super) fn coordinator_loop<T: TokenizerDecode + 'static>(
                 } else {
                     None
                 };
-                let needs_excl = captured_graphs.needs_exclusive_primary(
+                let dirty_kv_generations = scheduler.drain_dirty_kv_generations();
+                let kv_overflow_active = scheduler.has_active_kv_overflow();
+                let mut needs_excl = captured_graphs.needs_exclusive_primary(
                     &$work,
                     &graph_buckets,
                     &mtp_graph_buckets,
                     graph_max_kv_len,
                 );
+                if kv_overflow_active != last_kv_overflow_active {
+                    last_kv_overflow_active = kv_overflow_active;
+                    captured_graphs.reset();
+                    needs_excl = true;
+                }
                 let use_restricted = prepare_main_dispatch_stream(
                     &mut lane_pool,
                     &mut scheduler,
@@ -200,6 +208,8 @@ pub(super) fn coordinator_loop<T: TokenizerDecode + 'static>(
                         use_restricted_stream: use_restricted,
                         prev_sync,
                         bt_recycle: is_mtp.then(|| Arc::clone(&bt_recycle)),
+                        dirty_kv_generations,
+                        kv_overflow_active,
                     },
                 );
                 if let Some(ref inf) = inflight {
@@ -253,6 +263,7 @@ pub(super) fn coordinator_loop<T: TokenizerDecode + 'static>(
                 if !is_sleeping {
                     main_dirty.clear();
                     captured_graphs.reset();
+                    last_kv_overflow_active = false;
                 }
                 continue;
             }
@@ -554,10 +565,16 @@ pub(super) fn coordinator_loop<T: TokenizerDecode + 'static>(
                                             &mtp.hicache_evict_ops,
                                             &mtp.hicache_prefetch_ops,
                                         );
+                                        scheduler.requeue_state_l2_ops(
+                                            &mtp.state_l2_demote_ops,
+                                            &mtp.state_l2_promote_ops,
+                                        );
                                         mtp.released_gdn_slots.clear();
                                         mtp.tail_saves.clear();
                                         mtp.hicache_evict_ops.clear();
                                         mtp.hicache_prefetch_ops.clear();
+                                        mtp.state_l2_demote_ops.clear();
+                                        mtp.state_l2_promote_ops.clear();
                                     }
                                     None => {}
                                 }

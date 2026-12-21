@@ -4,7 +4,56 @@
 
 use std::fmt::Write;
 
-use onecat_engine::{SchedulerMetricsSnapshot, SpecTelemetryStats};
+use onecat_engine::{L2StateMetrics, SchedulerMetricsSnapshot, SpecTelemetryStats};
+use serde_json::{Value, json};
+
+/// Builds the `/v1/1cat/status` `prefix_cache.l2_state` JSON payload when Premix L2 state tiering is active.
+pub(crate) fn build_prefix_state_l2_status(m: &L2StateMetrics) -> Option<Value> {
+    (m.capacity > 0).then(|| {
+        json!({
+            "capacity": m.capacity,
+            "resident": m.used,
+            "demotes": m.demotes,
+            "zero_copy_demotes": m.zero_copy_demotes,
+            "promotes": m.promotes,
+            "hits": m.hits,
+            "evictions": m.evictions,
+        })
+    })
+}
+
+/// Appends Premix L2 CPU prefix-state tier Prometheus metrics when active.
+pub(super) fn append_prefix_state_l2_telemetry(
+    out: &mut String,
+    escaped: &str,
+    m: &L2StateMetrics,
+) {
+    if m.capacity == 0 {
+        return;
+    }
+    let _ = write!(
+        out,
+        "# HELP onecat_prefix_state_l2_slots_capacity Bounded L2 CPU warm prefix-state slab capacity per rank.\n\
+         # TYPE onecat_prefix_state_l2_slots_capacity gauge\n\
+         onecat_prefix_state_l2_slots_capacity{{model=\"{escaped}\"}} {}\n\
+         # HELP onecat_prefix_state_l2_slots_resident Currently occupied L2 CPU warm prefix-state slots.\n\
+         # TYPE onecat_prefix_state_l2_slots_resident gauge\n\
+         onecat_prefix_state_l2_slots_resident{{model=\"{escaped}\"}} {}\n\
+         # HELP onecat_prefix_state_l2_demotes_total Cumulative L1-to-L2 state DMA demotions.\n\
+         # TYPE onecat_prefix_state_l2_demotes_total counter\n\
+         onecat_prefix_state_l2_demotes_total{{model=\"{escaped}\"}} {}\n\
+         # HELP onecat_prefix_state_l2_zero_copy_demotes_total Cumulative L1-to-L2 mirror re-demotions avoiding DMA.\n\
+         # TYPE onecat_prefix_state_l2_zero_copy_demotes_total counter\n\
+         onecat_prefix_state_l2_zero_copy_demotes_total{{model=\"{escaped}\"}} {}\n\
+         # HELP onecat_prefix_state_l2_promotes_total Cumulative L2-to-L1 state DMA promotions.\n\
+         # TYPE onecat_prefix_state_l2_promotes_total counter\n\
+         onecat_prefix_state_l2_promotes_total{{model=\"{escaped}\"}} {}\n\
+         # HELP onecat_prefix_state_l2_evictions_total Cumulative L2 CPU warm state evictions.\n\
+         # TYPE onecat_prefix_state_l2_evictions_total counter\n\
+         onecat_prefix_state_l2_evictions_total{{model=\"{escaped}\"}} {}\n",
+        m.capacity, m.used, m.demotes, m.zero_copy_demotes, m.promotes, m.evictions,
+    );
+}
 
 /// Appends the speculative-decode metric family to the Prometheus exposition: draft token
 /// flow, acceptance ratio, mean wall time per verification round, the fixed-width round

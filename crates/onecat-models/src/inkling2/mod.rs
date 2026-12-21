@@ -205,7 +205,11 @@ impl Inkling2Rank {
         let num_prefix_state_slots = if plan.enable_prefix_cache
             && (!resolved.sconv_specs.is_empty() || num_swa_kv_layers > 0)
         {
-            16usize
+            if plan.prefix_state.l1_gpu_slots > 0 {
+                plan.prefix_state.l1_gpu_slots.clamp(1, 256)
+            } else {
+                max_batch.saturating_mul(4).clamp(48, 128)
+            }
         } else {
             0usize
         };

@@ -94,8 +94,10 @@ pub use onecat_sys::ffi::{
     OnecatSpecGroupedConvDesc, OnecatSpecMarkovDesc, OnecatSpecMixRmsNormDesc,
     OnecatSpecPagedGqaDesc, OnecatSpecRejectionTopkDesc, OnecatSpecRmsNormResDesc,
     OnecatSpecRnnMarkovDesc, OnecatSpecSelectorDesc, OnecatSplit4WayDesc, OnecatStatus,
-    OnecatStream, OnecatTpMergeSampleDesc, OnecatVisionLayerNormDesc, OnecatVisionPatchifyDesc,
-    OnecatVisionRope2dDesc, OnecatVisionSdpaDesc, OnecatVisionSpatialMergeDesc, OnecatWideResDesc,
+    OnecatStream, OnecatTieredKvLayerDesc, OnecatTieredKvPackDesc, OnecatTieredKvResolveDesc,
+    OnecatTieredKvWriteDesc, OnecatTpMergeSampleDesc, OnecatVisionLayerNormDesc,
+    OnecatVisionPatchifyDesc, OnecatVisionRope2dDesc, OnecatVisionSdpaDesc,
+    OnecatVisionSpatialMergeDesc, OnecatWideResDesc,
 };
 
 #[cfg(test)]

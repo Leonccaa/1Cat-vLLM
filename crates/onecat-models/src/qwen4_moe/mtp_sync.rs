@@ -245,7 +245,8 @@ impl Qwen4MoeRank {
             df.ver_slot_ptr(1)
         };
         let slot_ptr = df.sync_slots();
-        let sync_key = spec_graph_key(MTP_SYNC_GRAPH_BASE, eff_b, verified_k, max_k);
+        let sync_key = spec_graph_key(MTP_SYNC_GRAPH_BASE, eff_b, verified_k, max_k)
+            | self.active_graph_key_bit();
         if !self.has_rope_pos_delta && sync.bucket_size == Some(eff_b) && graph_cache.has(sync_key)
         {
             graph_cache.launch(sync_key, stream)?;
@@ -302,7 +303,8 @@ impl Qwen4MoeRank {
         let total = eff_b * k1;
         let slots_off = total + eff_b;
         let sync_meta_len = slots_off + eff_b;
-        let sync_key = spec_graph_key(MTP_SYNC_GRAPH_BASE, eff_b, k, max_k);
+        let sync_key =
+            spec_graph_key(MTP_SYNC_GRAPH_BASE, eff_b, k, max_k) | self.active_graph_key_bit();
         let use_sync_graph = last_used_graph
             && !self.has_rope_pos_delta
             && sync.bucket_size == Some(eff_b)

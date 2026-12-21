@@ -48,12 +48,7 @@ impl PagedKvPool {
     }
 
     fn take_unhashed_for_shard(&mut self, shard: usize) -> Option<i32> {
-        let id = self.free_unhashed_shards[shard].pop_front()?;
-        self.free_unhashed_count -= 1;
-        let blk = &mut self.blocks[id as usize];
-        debug_assert!(blk.ref_count == 0 && !blk.in_radix);
-        blk.ref_count = 1;
-        Some(id)
+        self.take_from_unhashed_shard(shard)
     }
 
     fn evict_one_radix_for_pd(&mut self) -> bool {
@@ -71,9 +66,8 @@ impl PagedKvPool {
         let blk = &mut self.blocks[id as usize];
         debug_assert!(blk.ref_count == 0 && blk.in_radix);
         blk.in_radix = false;
-        let shard = (id as usize) % self.dcp_size;
-        self.free_unhashed_shards[shard].push_back(id);
-        self.free_unhashed_count += 1;
+        blk.tier = crate::backing::BlockTierState::L2HostOnly;
+        self.push_free_unhashed(id);
         true
     }
 

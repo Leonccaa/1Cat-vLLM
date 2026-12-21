@@ -49,9 +49,10 @@ pub use ffi::{
     OnecatSpecGroupedConvDesc, OnecatSpecMarkovDesc, OnecatSpecMixRmsNormDesc,
     OnecatSpecPagedGqaDesc, OnecatSpecRejectionTopkDesc, OnecatSpecRmsNormResDesc,
     OnecatSpecRnnMarkovDesc, OnecatSpecSelectorDesc, OnecatSplit4WayDesc, OnecatStatus,
-    OnecatStream, OnecatTpMergeSampleDesc, OnecatVisionLayerNormDesc, OnecatVisionPatchifyDesc,
-    OnecatVisionRope2dDesc, OnecatVisionSdpaDesc, OnecatVisionSpatialMergeDesc,
-    OnecatVramPoolStats, OnecatWideResDesc,
+    OnecatStream, OnecatTieredKvLayerDesc, OnecatTieredKvPackDesc, OnecatTieredKvResolveDesc,
+    OnecatTieredKvWriteDesc, OnecatTpMergeSampleDesc, OnecatVisionLayerNormDesc,
+    OnecatVisionPatchifyDesc, OnecatVisionRope2dDesc, OnecatVisionSdpaDesc,
+    OnecatVisionSpatialMergeDesc, OnecatVramPoolStats, OnecatWideResDesc,
 };
 
 #[derive(Debug, thiserror::Error)]

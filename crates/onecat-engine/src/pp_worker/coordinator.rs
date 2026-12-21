@@ -361,6 +361,7 @@ impl PpCoordinator {
             mtp_steps: if dspark_enabled { DSPARK_BLOCK_SIZE } else { 0 },
             mtp_captured_buckets,
             kv_resident: Default::default(),
+            l2_state_slots: 0,
             lm_head_policy: plan.accel.lm_head.policy.as_str().to_string(),
             lm_head_reason: plan.accel.lm_head.reason.clone(),
         };

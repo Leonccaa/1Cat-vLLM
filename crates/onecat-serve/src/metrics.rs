@@ -596,6 +596,11 @@ pub fn render_prometheus_with_serve(
     );
 
     super::metrics_spec::append_spec_telemetry(&mut out, &escaped, &stats.spec);
+    super::metrics_spec::append_prefix_state_l2_telemetry(
+        &mut out,
+        &escaped,
+        &stats.prefix_state_l2,
+    );
 
     if let Some(m) = serve {
         let ttft_cnt = m.ttft_count.load(Ordering::Relaxed);

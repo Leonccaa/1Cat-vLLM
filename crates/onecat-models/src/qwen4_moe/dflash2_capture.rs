@@ -53,13 +53,13 @@ impl Qwen4MoeRank {
         if self.dflash2.is_none() && self.mtp.is_some() {
             return self.prepare_mtp_draft_capture_dmtp(bucket_size, stream);
         }
+        let dummy_kv = self.active_dummy_kv_block();
         let active_k = self.active_capture_k();
         let Some(ref mut df) = self.dflash2 else {
             bail!("DFlash2 not enabled");
         };
         let k1 = active_k.clamp(1, df.shared.steps) + 1;
         let total = bucket_size * k1;
-        let dummy_kv = self.shared.kv_arena.dummy_block;
         let block_size = self.shared.kv_arena.block_size;
         let dummy_slot = dummy_kv * block_size;
         let stride = self.step_io.max_blocks_per_seq_cap;
@@ -128,13 +128,13 @@ impl Qwen4MoeRank {
         if self.dflash2.is_none() && self.mtp.is_some() {
             return self.prepare_mtp_verify_capture_dmtp(bucket_size, stream);
         }
+        let dummy_kv = self.active_dummy_kv_block();
         let active_k = self.active_capture_k();
         let Some(ref mut df) = self.dflash2 else {
             bail!("DFlash2 not enabled");
         };
         let k1 = active_k.clamp(1, df.shared.steps) + 1;
         let total = bucket_size * k1;
-        let dummy_kv = self.shared.kv_arena.dummy_block;
         let block_size = self.shared.kv_arena.block_size;
         let dummy_slot = dummy_kv * block_size;
         let dummy_gdn = self.shared.gdn_pool.dummy_slot;
@@ -195,10 +195,12 @@ impl Qwen4MoeRank {
         let has_short_mode = self.shared.qsa_indexer_budget > 0
             && self.shared.graph_max_kv_len > self.shared.qsa_indexer_budget;
         let active_k = self.active_capture_k();
+        let sub_bit = self.active_sub_key_bit();
         let (k_eff, k1, sub_key, out_slots_ptr, need_split_capture, need_short_capture) = {
             let df = self.dflash2_ref()?;
             let k_eff = active_k.clamp(1, df.shared.steps);
-            let sub_key = spec_graph_key(0, bucket_size, k_eff, df.shared.steps) as usize;
+            let sub_key =
+                (spec_graph_key(0, bucket_size, k_eff, df.shared.steps) as usize) | sub_bit;
             let in_batch_cap = bucket_size > 0 && bucket_size <= df.shared.max_batch;
             let need_split = can_split_verify
                 && in_batch_cap

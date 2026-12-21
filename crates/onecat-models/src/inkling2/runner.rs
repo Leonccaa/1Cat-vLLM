@@ -585,32 +585,16 @@ impl ModelRunner for Inkling2Rank {
         self.execute_ngram_sync_impl(sync)
     }
 
-    #[inline]
-    fn kv_host_bytes_per_block(&self) -> usize {
-        self.kv_arena.host_bytes_per_block()
-    }
-
-    fn evict_kv_block_to_host_async(
-        &self,
-        block_id: usize,
-        dst_host_buf: HostMutPtr,
-        dma_stream: OnecatStream,
-        done_event: &Event,
-    ) -> Result<usize> {
-        self.kv_arena
-            .evict_block_to_host_async(block_id, dst_host_buf, dma_stream, done_event)
-    }
-
-    fn prefetch_kv_block_from_host_async(
-        &self,
-        src_host_buf: HostPtr,
-        block_id: usize,
-        dma_stream: OnecatStream,
-        done_event: &Event,
-    ) -> Result<usize> {
-        self.kv_arena
-            .prefetch_block_from_host_async(src_host_buf, block_id, dma_stream, done_event)
-    }
+    crate::delegate_kv_arena_hicache!(kv_arena; extra_init = |this, sess, stream| {
+        if let Some(ref swa) = this.swa_ring {
+            let extra = this
+                .dspark
+                .as_ref()
+                .and_then(|ds| ds.prefix_swa_kv_arena.as_ref());
+            swa.init_host_packer(sess, extra, stream)?;
+        }
+        Ok(())
+    });
 
     #[inline]
     fn gdn_host_bytes_per_slot(&self) -> usize {

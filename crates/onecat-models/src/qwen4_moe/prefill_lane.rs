@@ -15,7 +15,7 @@ use anyhow::{Result, bail};
 use onecat_ops::mem as ops_mem;
 use onecat_ops::{Comm, DeviceBuffer, DeviceMutPtr, DevicePtr, HcPeerPool, OnecatStream, Session};
 
-use crate::blocks::{DcpAttentionState, StepDeviceStaging, StepStagingConfig};
+use crate::blocks::{DcpAttentionState, StepDeviceStaging, StepStagingConfig, TieredKvLaneScratch};
 use crate::{PrefillLaneChunkInput, PrefillLaneRunner};
 
 use super::mtp_weights::Qwen4LaneMtpScratch;
@@ -63,6 +63,9 @@ fn compute_qwen4_lane_workspace_bytes(
 
 /// Concurrent Same-GPU Mini-PD prefill lane runner for Qwen4-MoE (mHC + PLE + GDN + QSA + MoE).
 pub(super) struct Qwen4PrefillLaneRunner {
+    // Drop `tiered_scratch` BEFORE `shared` so `write_behind_stream.sync()` always completes
+    // before `TieredKvShared.host_layers` pinned buffers can be freed.
+    tiered_scratch: Option<TieredKvLaneScratch>,
     shared: Arc<Qwen4Shared>,
     scratch: Qwen4Scratch,
     step_io: StepDeviceStaging,
@@ -120,6 +123,22 @@ impl Qwen4PrefillLaneRunner {
             alloc_residual,
         );
         let scratch = Qwen4Scratch::alloc(lane_sess, &scratch_cfg, stream)?;
+        let tiered_scratch = if shared.tiered_kv.is_some() {
+            // Prefill Lane runs exclusively (`Full` tier) whenever Active Sparse overflow is
+            // active, so both Main and Lane share 100% of GPU L1 hot capacity (`lane_id = 0`)
+            // without permanently carving 25% off Main Path or racing on shared directory headers.
+            Some(TieredKvLaneScratch::alloc(
+                lane_sess,
+                0,
+                shared.kv_arena.num_layers(),
+                alloc_tokens,
+                max_lane_seqs,
+                shared.max_blocks_per_seq_cap,
+                stream,
+            )?)
+        } else {
+            None
+        };
 
         let step_io = StepDeviceStaging::alloc(
             lane_sess,
@@ -204,6 +223,7 @@ impl Qwen4PrefillLaneRunner {
         Ok(Self {
             shared,
             scratch,
+            tiered_scratch,
             step_io,
             dcp,
             d_embed_local_ids,
@@ -227,6 +247,7 @@ impl Qwen4PrefillLaneRunner {
         Qwen4ExecView {
             shared: &self.shared,
             scratch: &self.scratch,
+            tiered_scratch: self.tiered_scratch.as_ref(),
             dcp: self.dcp.as_ref(),
             d_block_table: &self.step_io.d_block_table,
             max_step_tokens: self.step_io.max_step_tokens,
@@ -350,6 +371,9 @@ impl PrefillLaneRunner for Qwen4PrefillLaneRunner {
             *gdn_slot = phys_slot;
         }
         self.step_io.upload_step(step, |s| s, stream)?;
+        if let Some(ref mut sc_tkv) = self.tiered_scratch {
+            sc_tkv.stage_query_start_loc(&step.query_start_loc);
+        }
         if !step.rope_pos_deltas.is_empty() && step.rope_pos_deltas.iter().any(|&d| d != 0) {
             for s in 0..num_seqs {
                 let delta = step.rope_pos_deltas.get(s).copied().unwrap_or(0);

@@ -1,0 +1,315 @@
+// SPDX-License-Identifier: LicenseRef-MITNC-1.0
+// Copyright (c) 2025-2026 1CatAI and contributors
+// 1CatRT V2 — Unit tests for Premix L1/L2 decoupled prefix-state tiering & tail-save pin safety.
+
+use anyhow::Result;
+use onecat_kv::{PagedKvPool, StateL2DemoteOp, StateL2PromoteOp};
+
+use crate::request::{CancellationToken, GenerateRequest, SamplingParams};
+use crate::tokenizer::TokenizerDecode;
+
+use super::{ContinuousScheduler, ScheduledWork};
+
+struct TestTok;
+impl TokenizerDecode for TestTok {
+    fn decode_ids(&self, ids: &[u32], _skip_special_tokens: bool) -> Result<String> {
+        Ok(ids.iter().map(|id| format!("t{id}")).collect())
+    }
+    fn id_to_token_str(&self, id: u32) -> Option<String> {
+        Some(format!("t{id}"))
+    }
+}
+
+fn make_req(
+    id: u64,
+    prompt: Vec<i32>,
+    max_tokens: usize,
+) -> (
+    GenerateRequest,
+    tokio::sync::mpsc::UnboundedReceiver<crate::request::TokenOutput>,
+) {
+    let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+    (
+        GenerateRequest {
+            lora_adapter: None,
+            id,
+            prompt_tokens: prompt,
+            vision_images: Vec::new(),
+            mrope_positions: None,
+            mrope_position_delta: 0,
+            sampling: SamplingParams {
+                max_tokens,
+                temperature: 0.0,
+                ..SamplingParams::default()
+            },
+            token_mask: None,
+            prefix_leader_id: None,
+            cancel: CancellationToken::new(),
+            tx,
+        },
+        rx,
+    )
+}
+
+fn run_to_completion(
+    sched: &mut ContinuousScheduler,
+    tok: &TestTok,
+    demotes: &mut Vec<StateL2DemoteOp>,
+    promotes: &mut Vec<StateL2PromoteOp>,
+) {
+    let mut guard = 0usize;
+    while let Some(work) = sched.schedule_next() {
+        guard += 1;
+        assert!(guard < 200, "scheduler loop did not terminate");
+        let ScheduledWork::Standard(step) = work else {
+            panic!("expected Standard step");
+        };
+        demotes.extend_from_slice(&step.state_l2_demote_ops);
+        promotes.extend_from_slice(&step.state_l2_promote_ops);
+        let tokens = vec![99i32; step.seqs.len()];
+        sched.commit_step(&step, &tokens, tok);
+    }
+}
+
+#[test]
+fn premix_l1_to_l2_demotion_preserves_l1_kv_and_promotes_with_zero_unit_evictions() {
+    let tok = TestTok;
+    // Ample GPU KV (128 blocks x 4 tokens = 512 tokens), tiny GPU L1 state pool (2 slots),
+    // and bounded Premix L2 CPU state pool (8 slots).
+    let kv = PagedKvPool::new(128, 4, true);
+    let mut sched = ContinuousScheduler::new(kv, 8, 4, 32, 128, true, 0, 0, vec![999])
+        .with_hybrid_prefix_cache(9, 2)
+        .with_l2_state_cache(8);
+
+    let p1: Vec<i32> = (100..112).collect();
+    let p2: Vec<i32> = (200..212).collect();
+    let p3: Vec<i32> = (300..312).collect();
+
+    let mut demotes = Vec::new();
+    let mut promotes = Vec::new();
+
+    // Run 3 distinct 12-token prompts through a 2-slot L1 pool -> forces p1 state to demote to L2
+    // while keeping ALL of p1's GPU KV blocks warm in UnifiedRadixCache!
+    let mut rxs = Vec::new();
+    for (id, p) in [(1, p1.clone()), (2, p2.clone()), (3, p3.clone())] {
+        let (req, rx) = make_req(id, p, 1);
+        rxs.push(rx);
+        sched.enqueue(req);
+        run_to_completion(&mut sched, &tok, &mut demotes, &mut promotes);
+    }
+
+    assert!(
+        !demotes.is_empty(),
+        "overflowing 2-slot L1 with 3 prompts must emit at least one L1->L2 state demotion"
+    );
+    assert_eq!(
+        sched.unit_eviction_stats().unit_evictions,
+        0,
+        "Premix L2 demotion MUST NOT trigger FlashStates KV Unit Eviction"
+    );
+    assert!(
+        sched.l2_state_metrics().used >= 1,
+        "demoted p1 state must remain resident in L2"
+    );
+
+    // Re-submit p1: its GPU KV blocks are still warm in L1, so Premix promotes ONLY its state
+    // back from L2 -> L1 (`StateL2PromoteOp`), achieving a full prefix hit with 0 KV recompute!
+    let hits_before = sched.prefix_cache_hit_tokens();
+    let promotes_before = promotes.len();
+    let (req4, rx4) = make_req(4, p1, 1);
+    rxs.push(rx4);
+    sched.enqueue(req4);
+    run_to_completion(&mut sched, &tok, &mut demotes, &mut promotes);
+
+    assert!(
+        promotes.len() > promotes_before,
+        "re-submitting p1 must emit an L2->L1 state promotion"
+    );
+    assert!(
+        sched.prefix_cache_hit_tokens() > hits_before,
+        "p1 must achieve a prefix cache hit after Premix L2 state promotion"
+    );
+    assert_eq!(
+        sched.unit_eviction_stats().unit_evictions,
+        0,
+        "promoting p1 must demote victim to L2 without any KV Unit Eviction"
+    );
+    assert!(sched.l2_state_metrics().hits >= 1);
+
+    // Re-submit p2 (whose state was demoted to L2 when p1 promoted) to verify zero-copy mirror
+    // re-demotion when p1 is evicted back to L2 (p1 is still mirrored in L2!).
+    let zc_before = sched.l2_state_metrics().zero_copy_demotes;
+    let (req5, rx5) = make_req(5, p2, 1);
+    rxs.push(rx5);
+    sched.enqueue(req5);
+    run_to_completion(&mut sched, &tok, &mut demotes, &mut promotes);
+    let (req6, rx6) = make_req(6, p3, 1);
+    rxs.push(rx6);
+    sched.enqueue(req6);
+    run_to_completion(&mut sched, &tok, &mut demotes, &mut promotes);
+    drop(rxs);
+    assert!(
+        sched.l2_state_metrics().zero_copy_demotes > zc_before,
+        "re-demoting a still-mirrored L1/L2 state must use zero-copy demotion"
+    );
+}
+
+#[test]
+fn l2_overflow_triggers_unit_eviction_only_when_l2_is_full_and_protects_promoted_hash() {
+    let tok = TestTok;
+    let kv = PagedKvPool::new(128, 4, true);
+    // Tiny L1 (2 slots) + tiny L2 (2 slots) -> 5 distinct prompts must overflow BOTH L1 and L2.
+    let mut sched = ContinuousScheduler::new(kv, 8, 4, 32, 128, true, 0, 0, vec![999])
+        .with_hybrid_prefix_cache(9, 2)
+        .with_l2_state_cache(2);
+
+    let mut demotes = Vec::new();
+    let mut promotes = Vec::new();
+    let mut rxs = Vec::new();
+    for id in 1..=5u64 {
+        let base = (id as i32) * 100;
+        let prompt: Vec<i32> = (base..base + 12).collect();
+        let (req, rx) = make_req(id, prompt, 1);
+        rxs.push(rx);
+        sched.enqueue(req);
+        run_to_completion(&mut sched, &tok, &mut demotes, &mut promotes);
+    }
+
+    let l2 = sched.l2_state_metrics();
+    assert!(
+        l2.evictions >= 1,
+        "overflowing 2-slot L1 + 2-slot L2 with 5 prompts must evict from L2"
+    );
+    assert!(
+        sched.unit_eviction_stats().unit_evictions >= 1,
+        "evicting from L2 must trigger true FlashStates Unit Eviction"
+    );
+
+    // Now re-submit prompt 3 (currently in L2 while L2 is completely full at 2/2).
+    // Promoting prompt 3 evicts an L1 slot into the full L2; the `protected_hash` guard must
+    // ensure prompt 3 itself is NOT evicted from L2 during its own promotion!
+    let p3: Vec<i32> = (300..312).collect();
+    let hits_before = sched.prefix_cache_hit_tokens();
+    let (req6, rx6) = make_req(6, p3, 1);
+    rxs.push(rx6);
+    sched.enqueue(req6);
+    run_to_completion(&mut sched, &tok, &mut demotes, &mut promotes);
+    drop(rxs);
+    assert!(
+        sched.prefix_cache_hit_tokens() > hits_before,
+        "prompt 3 must still promote cleanly even when L2 is 100% full"
+    );
+}
+
+#[test]
+fn tail_snapshot_pins_unmaterialized_slot_against_premature_l2_demotion() {
+    let tok = TestTok;
+    let kv = PagedKvPool::new(128, 4, true);
+    // Muse-Glimmer style tail snapshots enabled with tight 2-slot L1 + 4-slot L2.
+    let mut sched = ContinuousScheduler::new(kv, 8, 4, 32, 128, true, 0, 0, vec![999])
+        .with_hybrid_prefix_cache(9, 2)
+        .with_l2_state_cache(4)
+        .with_tail_snapshots(true);
+
+    // Run prompt 1 to completion with 5 generated tokens -> commit_step queues a `tail_save`
+    // for the end-of-answer checkpoint into an L1 prefix slot and pins it until the next step.
+    let (req1, _rx1) = make_req(1, (10..22).collect(), 5);
+    sched.enqueue(req1);
+    let mut saw_tail_save = false;
+    while let Some(work) = sched.schedule_next() {
+        let ScheduledWork::Standard(step) = work else {
+            panic!("expected Standard step");
+        };
+        if !step.tail_saves.is_empty() {
+            saw_tail_save = true;
+        }
+        sched.commit_step(&step, &vec![42i32; step.seqs.len()], &tok);
+    }
+
+    // Immediately enqueue prompts 2 & 3 so the very next step both drains `tail_saves` from
+    // prompt 1 AND pressures L1 slots. No `state_l2_demote_ops` in that step may demote a slot
+    // that is being written for the FIRST time by the SAME step's `tail_saves`!
+    let (req2, _rx2) = make_req(2, (50..62).collect(), 1);
+    let (req3, _rx3) = make_req(3, (80..92).collect(), 1);
+    sched.enqueue(req2);
+    sched.enqueue(req3);
+    while let Some(work) = sched.schedule_next() {
+        let ScheduledWork::Standard(step) = work else {
+            panic!("expected Standard step");
+        };
+        if !step.tail_saves.is_empty() {
+            saw_tail_save = true;
+            // Any demote on a `tail_save` dst MUST be for an OLD entry displaced BEFORE the
+            // tail_save was queued; there must never be TWO demotes for the same slot or a
+            // newly queued tail_save being evicted before its GPU copy executes.
+            assert!(
+                step.tail_saves.iter().all(|&(_, dst, _)| {
+                    step.state_l2_demote_ops
+                        .iter()
+                        .filter(|op| op.src_l1_slot == dst as usize)
+                        .count()
+                        <= 1
+                }),
+                "unmaterialized tail_save slot must stay pinned until its GPU copy runs"
+            );
+        }
+        sched.commit_step(&step, &vec![42i32; step.seqs.len()], &tok);
+    }
+    assert!(
+        saw_tail_save,
+        "tail_snapshots must have produced at least one tail_save"
+    );
+}
+
+#[test]
+fn reasoning_turn_prompt_checkpoint_survives_via_l2_when_turn2_strips_thought_tokens() {
+    let tok = TestTok;
+    let kv = PagedKvPool::new(128, 4, true);
+    // Reasoning models (e.g. Muse-Glimmer / Qwen4 / DeepSeek) emit `<think>...</think>` during
+    // Turn 1 answer, then Turn 2's chat template strips `<think>` so Turn 2 branches directly off
+    // Turn 1's prompt boundary `P` rather than Turn 1's end-of-answer boundary `P + answer`.
+    // Premix L2 must retain `P` across L1 eviction so Turn 2 still promotes `P` with 100% hit!
+    let mut sched = ContinuousScheduler::new(kv, 8, 4, 32, 128, true, 0, 0, vec![999])
+        .with_hybrid_prefix_cache(9, 2)
+        .with_l2_state_cache(8)
+        .with_tail_snapshots(true);
+
+    let mut demotes = Vec::new();
+    let mut promotes = Vec::new();
+    let mut rxs = Vec::new();
+
+    // Turn 1: prompt P = 10..22 (12 tokens, prompt checkpoint at 8), generates 5 tokens (total 17,
+    // end-of-answer tail snapshot at 16).
+    let (r1, rx1) = make_req(1, (10..22).collect(), 5);
+    rxs.push(rx1);
+    sched.enqueue(r1);
+    run_to_completion(&mut sched, &tok, &mut demotes, &mut promotes);
+
+    // Unrelated prompts evict Turn 1's checkpoints from 2-slot L1 into 8-slot L2.
+    for (id, base) in [(2, 100), (3, 200)] {
+        let (req, rx) = make_req(id, (base..base + 12).collect(), 1);
+        rxs.push(rx);
+        sched.enqueue(req);
+        run_to_completion(&mut sched, &tok, &mut demotes, &mut promotes);
+    }
+
+    // Turn 2: same prompt prefix `10..18` followed by stripped-thinking continuation `500..508`.
+    let mut turn2: Vec<i32> = (10..18).collect();
+    turn2.extend(500..508);
+    let hits_before = sched.prefix_cache_hit_tokens();
+    let (r4, rx4) = make_req(4, turn2, 1);
+    rxs.push(rx4);
+    sched.enqueue(r4);
+    run_to_completion(&mut sched, &tok, &mut demotes, &mut promotes);
+    drop(rxs);
+
+    assert!(
+        sched.prefix_cache_hit_tokens() > hits_before,
+        "Turn 2 branching from prompt boundary P must promote P from L2 and hit prefix cache"
+    );
+    assert_eq!(
+        sched.unit_eviction_stats().unit_evictions,
+        0,
+        "Premix L2 must preserve GPU L1 KV with zero unit evictions"
+    );
+}

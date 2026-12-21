@@ -37,6 +37,8 @@ impl Qwen4MoeRank {
         let has_rope_delta = round.rope_pos_deltas.iter().any(|&d| d != 0);
         self.has_rope_pos_delta = has_rope_delta;
         let actual_b = round.num_seqs as usize;
+        let graph_bit = self.active_graph_key_bit();
+        let sub_bit = self.active_sub_key_bit();
         let (k, k1, eff_b, use_graph, draft_key, verify_key, sync_key, sub_key) = {
             let df = self.dflash2_ref()?;
             let max_k = df.shared.steps;
@@ -45,24 +47,26 @@ impl Qwen4MoeRank {
             let use_graph = !has_rope_delta
                 && bucket_size.is_some_and(|b| {
                     b <= df.shared.max_batch
-                        && graph_cache.has(spec_graph_key(MTP_DRAFT_GRAPH_BASE, b, k, max_k))
-                        && graph_cache.has(spec_graph_key(MTP_VERIFY_GRAPH_BASE, b, k, max_k))
+                        && graph_cache
+                            .has(spec_graph_key(MTP_DRAFT_GRAPH_BASE, b, k, max_k) | graph_bit)
+                        && graph_cache
+                            .has(spec_graph_key(MTP_VERIFY_GRAPH_BASE, b, k, max_k) | graph_bit)
                 });
             let eff_b = if use_graph {
                 bucket_size.unwrap_or(actual_b)
             } else {
                 actual_b
             };
-            let draft_key = spec_graph_key(MTP_DRAFT_GRAPH_BASE, eff_b, k, max_k);
-            let verify_key = spec_graph_key(MTP_VERIFY_GRAPH_BASE, eff_b, k, max_k);
-            let sync_key = spec_graph_key(MTP_SYNC_GRAPH_BASE, eff_b, k, max_k);
-            let sub_key = spec_graph_key(0, eff_b, k, max_k) as usize;
+            let draft_key = spec_graph_key(MTP_DRAFT_GRAPH_BASE, eff_b, k, max_k) | graph_bit;
+            let verify_key = spec_graph_key(MTP_VERIFY_GRAPH_BASE, eff_b, k, max_k) | graph_bit;
+            let sync_key = spec_graph_key(MTP_SYNC_GRAPH_BASE, eff_b, k, max_k) | graph_bit;
+            let sub_key = (spec_graph_key(0, eff_b, k, max_k) as usize) | sub_bit;
             (
                 k, k1, eff_b, use_graph, draft_key, verify_key, sync_key, sub_key,
             )
         };
 
-        let dummy_kv = self.shared.kv_arena.dummy_block;
+        let dummy_kv = self.active_dummy_kv_block();
         let block_size_i32 = self.shared.kv_arena.block_size;
         let dummy_slot = dummy_kv * block_size_i32;
         let dst_stride = if use_graph {

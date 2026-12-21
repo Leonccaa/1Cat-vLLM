@@ -389,6 +389,8 @@ impl ContinuousScheduler {
             return 0;
         }
         if !self.pending_hicache_prefetch.is_empty()
+            || !self.pending_state_l2_demotes.is_empty()
+            || !self.pending_state_l2_promotes.is_empty()
             || self.lane.jobs.len() >= plan.max_concurrent_jobs
             || self.has_held_ready_lane_job()
         {
@@ -834,7 +836,10 @@ impl ContinuousScheduler {
         let Some(plan) = self.lane.plan.as_ref().filter(|p| p.enabled) else {
             return false;
         };
-        if !self.pending_hicache_prefetch.is_empty() {
+        if !self.pending_hicache_prefetch.is_empty()
+            || !self.pending_state_l2_demotes.is_empty()
+            || !self.pending_state_l2_promotes.is_empty()
+        {
             return false;
         }
         let has_decoders = self.running.iter().any(|s| !s.is_prefilling());
@@ -892,7 +897,10 @@ impl ContinuousScheduler {
         let Some(plan) = self.lane.plan.as_ref().filter(|p| p.enabled).cloned() else {
             return 0;
         };
-        if !self.pending_hicache_prefetch.is_empty() {
+        if !self.pending_hicache_prefetch.is_empty()
+            || !self.pending_state_l2_demotes.is_empty()
+            || !self.pending_state_l2_promotes.is_empty()
+        {
             return 0;
         }
         let active_decoders = self.running.iter().filter(|s| !s.is_prefilling()).count();

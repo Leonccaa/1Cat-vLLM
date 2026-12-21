@@ -2,11 +2,14 @@
 // Copyright (c) 2025-2026 1CatAI and contributors
 // 1Cat-vLLM 2.0.0 — DeepSeek-V4.1 6-token speculative verify capture/replay, C2 rollback, & KV block copy.
 
-use anyhow::Result;
+use anyhow::{Result, bail};
 use onecat_ops::comm as ops_comm;
 use onecat_ops::mem as ops_mem;
 use onecat_ops::mla as ops_mla;
-use onecat_ops::{Comm, DeviceMutPtr, DevicePtr, OnecatStream, Session};
+use onecat_ops::{
+    Comm, DeviceMutPtr, DevicePtr, Event, HostMutPtr, HostPtr, OnecatMlaDcpInt8AttnDesc,
+    OnecatStream, Session,
+};
 
 use crate::blocks::require_comm;
 use crate::{GraphCaptureDims, StepInput};
@@ -112,6 +115,138 @@ impl DeepseekV41Rank {
             // zero stale DSpark-5 draft context ring on Stage 3 so old sessions never leak in.
             if dst < self.dummy_state_slot {
                 self.clear_dspark_ctx_ring_slot(dst, stream)?;
+            }
+        }
+        Ok(())
+    }
+
+    #[inline]
+    pub(super) fn prefix_state_host_bytes_per_slot(&self) -> usize {
+        let ring_slot_bytes = (DSV41_WIN_RING_LEN as usize) * 512 * 2;
+        let c2_slot_bytes = 2 * 512 * 4;
+        self.win_ring_caches
+            .len()
+            .saturating_mul(ring_slot_bytes)
+            .saturating_add(self.c2_partial_states.len().saturating_mul(c2_slot_bytes))
+    }
+
+    pub(super) fn evict_prefix_state_slot_to_host_async(
+        &self,
+        slot: usize,
+        dst_host_buf: HostMutPtr,
+        dma_stream: OnecatStream,
+        done_event: &Event,
+    ) -> Result<usize> {
+        let total_bytes = self.prefix_state_host_bytes_per_slot();
+        if total_bytes == 0 {
+            ops_mem::event_record(done_event, dma_stream)?;
+            return Ok(0);
+        }
+        let total_slots = (self.prefix_slot_start as usize) + self.num_prefix_slots;
+        if slot >= total_slots || dst_host_buf.is_null() {
+            bail!(
+                "DeepseekV41Rank::evict_prefix_state_slot_to_host_async: invalid slot {slot}/{total_slots}"
+            );
+        }
+        let ring_slot_bytes = (DSV41_WIN_RING_LEN as usize) * 512 * 2;
+        let c2_slot_bytes = 2 * 512 * 4;
+        let mut off = 0usize;
+        for ring in &self.win_ring_caches {
+            ops_mem::memcpy_d2h_host_async(
+                dst_host_buf.byte_add(off),
+                DevicePtr::from_buf_offset(ring, slot * ring_slot_bytes),
+                ring_slot_bytes,
+                dma_stream,
+            )?;
+            off = off.saturating_add(ring_slot_bytes);
+        }
+        for c2 in &self.c2_partial_states {
+            ops_mem::memcpy_d2h_host_async(
+                dst_host_buf.byte_add(off),
+                DevicePtr::from_buf_offset(c2, slot * c2_slot_bytes),
+                c2_slot_bytes,
+                dma_stream,
+            )?;
+            off = off.saturating_add(c2_slot_bytes);
+        }
+        ops_mem::event_record(done_event, dma_stream)?;
+        Ok(off)
+    }
+
+    pub(super) fn prefetch_prefix_state_slot_from_host_async(
+        &self,
+        src_host_buf: HostPtr,
+        slot: usize,
+        dma_stream: OnecatStream,
+        done_event: &Event,
+    ) -> Result<usize> {
+        let total_bytes = self.prefix_state_host_bytes_per_slot();
+        if total_bytes == 0 {
+            ops_mem::event_record(done_event, dma_stream)?;
+            return Ok(0);
+        }
+        let total_slots = (self.prefix_slot_start as usize) + self.num_prefix_slots;
+        if slot >= total_slots || src_host_buf.is_null() {
+            bail!(
+                "DeepseekV41Rank::prefetch_prefix_state_slot_from_host_async: invalid slot {slot}/{total_slots}"
+            );
+        }
+        let ring_slot_bytes = (DSV41_WIN_RING_LEN as usize) * 512 * 2;
+        let c2_slot_bytes = 2 * 512 * 4;
+        let mut off = 0usize;
+        for ring in &self.win_ring_caches {
+            ops_mem::memcpy_h2d_host_async(
+                DeviceMutPtr::from_buf_offset(ring, slot * ring_slot_bytes),
+                src_host_buf.byte_add(off),
+                ring_slot_bytes,
+                dma_stream,
+            )?;
+            off = off.saturating_add(ring_slot_bytes);
+        }
+        for c2 in &self.c2_partial_states {
+            ops_mem::memcpy_h2d_host_async(
+                DeviceMutPtr::from_buf_offset(c2, slot * c2_slot_bytes),
+                src_host_buf.byte_add(off),
+                c2_slot_bytes,
+                dma_stream,
+            )?;
+            off = off.saturating_add(c2_slot_bytes);
+        }
+        ops_mem::event_record(done_event, dma_stream)?;
+        Ok(off)
+    }
+
+    pub(super) fn warmup_dcp_p2p(
+        &self,
+        sess: &Session,
+        dcp_comm: &Comm,
+        stream: OnecatStream,
+    ) -> Result<()> {
+        ops_mla::attn_mla_ring_prep_dcp_ag_fp16(
+            dcp_comm,
+            &onecat_ops::OnecatMlaRingPrepDesc {
+                num_tokens: 0,
+                ..Default::default()
+            },
+            DeviceMutPtr::null(),
+            stream,
+        )?;
+        for out_ptr in [
+            self.d_dcp_o_lse_recv.as_mut_ptr(),
+            self.d_workspace.as_mut_ptr(),
+        ] {
+            if !out_ptr.is_null() {
+                ops_mla::attn_mla_dcp_int8_p2p(
+                    sess,
+                    dcp_comm,
+                    &OnecatMlaDcpInt8AttnDesc {
+                        q_fp16: self.d_q_full.as_ptr(),
+                        out_local_fp16: out_ptr,
+                        num_tokens: 0,
+                        ..Default::default()
+                    },
+                    stream,
+                )?;
             }
         }
         Ok(())

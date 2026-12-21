@@ -5,6 +5,7 @@
 // Inkling-2-Mini has 40 SWA-1024 main visits + 2 SWA-1032 DSpark visits alongside 8+1 global visits.
 
 use std::collections::VecDeque;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 use anyhow::{Result, bail};
 use onecat_ops::{DeviceBuffer, DevicePtr, OnecatStream, Session};
@@ -28,9 +29,9 @@ pub(crate) struct SwaRingManager {
     pub(crate) dummy_state_slot: i32,
     prefix_slot_start: i32,
     num_prefix_slots: usize,
-    prefix_seq_len: Vec<usize>,
+    prefix_seq_len: Vec<AtomicUsize>,
     prefix_gen: Vec<u64>,
-    prefix_valid: Vec<bool>,
+    prefix_valid: Vec<AtomicBool>,
     /// Deferred `(src_active, src_gen, dst_prefix, dst_pgen)` flushed after DSpark prefill sync.
     pending_dspark_prefix_saves: Vec<(i32, u64, i32, u64)>,
     slot_to_ring: Vec<Option<usize>>,
@@ -122,9 +123,13 @@ impl SwaRingManager {
             dummy_state_slot,
             prefix_slot_start,
             num_prefix_slots,
-            prefix_seq_len: vec![0; num_prefix_slots.max(1)],
+            prefix_seq_len: (0..num_prefix_slots.max(1))
+                .map(|_| AtomicUsize::new(0))
+                .collect(),
             prefix_gen: vec![0; num_prefix_slots.max(1)],
-            prefix_valid: vec![false; num_prefix_slots.max(1)],
+            prefix_valid: (0..num_prefix_slots.max(1))
+                .map(|_| AtomicBool::new(false))
+                .collect(),
             pending_dspark_prefix_saves: Vec::new(),
             slot_to_ring: vec![None; total_state_slots.max(1)],
             slot_seq_len: vec![0; total_state_slots.max(1)],
@@ -606,7 +611,7 @@ impl SwaRingManager {
             };
             let pgen = self.bump_gen();
             self.prefix_gen[p_idx] = pgen;
-            self.prefix_valid[p_idx] = false;
+            self.prefix_valid[p_idx].store(false, Ordering::Relaxed);
             if src_active < 0 || src_active == self.dummy_state_slot {
                 continue;
             }
@@ -616,7 +621,7 @@ impl SwaRingManager {
             };
             let seq_len = self.slot_seq_len.get(su).copied().unwrap_or(0);
             let src_gen = self.slot_gen.get(su).copied().unwrap_or(0);
-            self.prefix_seq_len[p_idx] = seq_len;
+            self.prefix_seq_len[p_idx].store(seq_len, Ordering::Relaxed);
             let (start_blk, count) = live_tail_block_range(
                 seq_len,
                 self.max_swa_window,
@@ -646,7 +651,7 @@ impl SwaRingManager {
                 self.pending_dspark_prefix_saves
                     .push((src_active, src_gen, dst_prefix, pgen));
             } else {
-                self.prefix_valid[p_idx] = true;
+                self.prefix_valid[p_idx].store(true, Ordering::Relaxed);
             }
         }
         Ok(())
@@ -674,7 +679,7 @@ impl SwaRingManager {
             let Some(src_ring) = self.slot_to_ring.get(su).copied().flatten() else {
                 continue;
             };
-            let seq_len = self.prefix_seq_len[p_idx];
+            let seq_len = self.prefix_seq_len[p_idx].load(Ordering::Relaxed);
             let (start_blk, count) = live_tail_block_range(
                 seq_len,
                 self.max_swa_window,
@@ -698,30 +703,11 @@ impl SwaRingManager {
                     stream,
                 )?;
             }
-            self.prefix_valid[p_idx] = true;
+            self.prefix_valid[p_idx].store(true, Ordering::Relaxed);
         }
         Ok(())
     }
 
-    /// Validates that every requested `(src_prefix, _)` snapshot is finalized before any
-    pub(crate) fn validate_prefix_restores(&self, copies: &[(i32, i32)]) -> Result<()> {
-        if self.prefix_arena.is_none() {
-            return Ok(());
-        }
-        for &(src_prefix, _) in copies {
-            let Some(p_idx) = self.prefix_slot_index(src_prefix) else {
-                continue;
-            };
-            if !self.prefix_valid[p_idx] {
-                bail!(
-                    "SwaRingManager::validate_prefix_restores: prefix slot {src_prefix} is not finalized (stale or aborted DSpark save)"
-                );
-            }
-        }
-        Ok(())
-    }
-
-    /// Restores the saved live SWA tail from each `(src_prefix, dst_active)` snapshot into
     pub(crate) fn restore_prefix_tails(
         &mut self,
         copies: &[(i32, i32)],
@@ -735,16 +721,14 @@ impl SwaRingManager {
             let Some(p_idx) = self.prefix_slot_index(src_prefix) else {
                 continue;
             };
-            if !self.prefix_valid[p_idx] {
-                bail!(
-                    "SwaRingManager::restore_prefix_tails: prefix slot {src_prefix} was not finalized (stale or aborted DSpark save)"
-                );
+            if !self.prefix_valid[p_idx].load(Ordering::Relaxed) {
+                bail!("SwaRingManager::restore_prefix_tails: slot {src_prefix} not finalized");
             }
             if dst_active < 0 || dst_active == self.dummy_state_slot {
                 continue;
             }
             let dst_ring = self.bind_slot(dst_active)?;
-            let seq_len = self.prefix_seq_len[p_idx];
+            let seq_len = self.prefix_seq_len[p_idx].load(Ordering::Relaxed);
             let du = dst_active as usize;
             if du < self.slot_seq_len.len() {
                 self.slot_seq_len[du] = seq_len;
@@ -792,6 +776,8 @@ impl SwaRingManager {
     }
 }
 
+#[path = "swa_ring_host.rs"]
+mod host;
 #[path = "swa_ring_tail.rs"]
 mod tail;
 #[cfg(test)]

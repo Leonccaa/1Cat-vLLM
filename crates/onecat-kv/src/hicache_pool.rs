@@ -282,7 +282,7 @@ impl PagedKvPool {
                 let m = self.radix.match_and_pin(key.as_slice(), max_match);
                 let l1_matched = m.blocks.len();
                 for &phys_id in &m.blocks {
-                    self.blocks[phys_id as usize].ref_count += 1;
+                    self.inc_block_ref(phys_id);
                 }
                 block_table = m.blocks;
                 radix_leaf = m.last_node;

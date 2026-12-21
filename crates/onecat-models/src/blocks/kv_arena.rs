@@ -3,6 +3,7 @@
 // 1Cat-vLLM 2.0.0 — Shared Paged KV Cache Arena (`PagedKvArena`) with Stage-3 L2 HiCache hooks.
 
 use std::ptr;
+use std::sync::OnceLock;
 
 use anyhow::{Result, bail};
 use onecat_ops::mem as ops_mem;
@@ -11,6 +12,80 @@ use onecat_ops::{
     Session,
 };
 use onecat_plan::KvCodecKind;
+
+#[path = "kv_arena_pack.rs"]
+mod pack;
+pub use pack::KvPageFirstPacker;
+
+/// Delegates the 6 `ModelRunner` L2 HiCache KV methods (including batched `page_first` DMA)
+/// directly to a runner's `PagedKvArena` field (e.g. `kv_arena` or `shared.kv_arena`).
+#[macro_export]
+macro_rules! delegate_kv_arena_hicache {
+    ($($field:ident).+) => {
+        $crate::delegate_kv_arena_hicache!($($field).+; extra_init = |_this, _sess, _stream| Ok(()));
+    };
+    ($($field:ident).+; extra_init = |$this:ident, $sess:ident, $stream:ident| $extra:expr) => {
+        #[inline]
+        fn kv_host_bytes_per_block(&self) -> usize {
+            self.$($field).+.host_bytes_per_block()
+        }
+        fn init_hicache_packer(
+            &mut self,
+            sess: &onecat_ops::Session,
+            stream: onecat_ops::OnecatStream,
+        ) -> anyhow::Result<()> {
+            self.$($field).+.init_page_first_packer(sess, stream)?;
+            let $this = &*self;
+            let $sess = sess;
+            let $stream = stream;
+            $extra
+        }
+        fn evict_kv_block_to_host_async(
+            &self,
+            block_id: usize,
+            dst_host_buf: onecat_ops::HostMutPtr,
+            dma_stream: onecat_ops::OnecatStream,
+            done_event: &onecat_ops::Event,
+        ) -> anyhow::Result<usize> {
+            self.$($field).+.evict_block_to_host_async(
+                block_id,
+                dst_host_buf,
+                dma_stream,
+                done_event,
+            )
+        }
+        fn prefetch_kv_block_from_host_async(
+            &self,
+            src_host_buf: onecat_ops::HostPtr,
+            block_id: usize,
+            dma_stream: onecat_ops::OnecatStream,
+            done_event: &onecat_ops::Event,
+        ) -> anyhow::Result<usize> {
+            self.$($field).+.prefetch_block_from_host_async(
+                src_host_buf,
+                block_id,
+                dma_stream,
+                done_event,
+            )
+        }
+        fn evict_kv_blocks_batch_to_host_async(
+            &self,
+            ops: &[(usize, onecat_ops::HostMutPtr)],
+            dma_stream: onecat_ops::OnecatStream,
+            done_event: &onecat_ops::Event,
+        ) -> anyhow::Result<usize> {
+            self.$($field).+.evict_blocks_batch_to_host_async(ops, dma_stream, done_event)
+        }
+        fn prefetch_kv_blocks_batch_from_host_async(
+            &self,
+            ops: &[(onecat_ops::HostPtr, usize)],
+            dma_stream: onecat_ops::OnecatStream,
+            done_event: &onecat_ops::Event,
+        ) -> anyhow::Result<usize> {
+            self.$($field).+.prefetch_blocks_batch_from_host_async(ops, dma_stream, done_event)
+        }
+    };
+}
 
 /// Device storage for one full-attention layer's paged K/V cache (and optional quant scales).
 pub struct KvLayerStorage {
@@ -108,6 +183,7 @@ pub struct PagedKvArena {
     pub layer_data_bytes: usize,
     pub layer_scale_bytes: usize,
     pub layers: Vec<KvLayerStorage>,
+    packer: OnceLock<KvPageFirstPacker>,
 }
 
 impl PagedKvArena {
@@ -213,6 +289,7 @@ impl PagedKvArena {
             layer_data_bytes,
             layer_scale_bytes,
             layers,
+            packer: OnceLock::new(),
         })
     }
 
@@ -281,6 +358,13 @@ impl PagedKvArena {
         dma_stream: OnecatStream,
         done_event: &Event,
     ) -> Result<usize> {
+        if self.packer.get().is_some() {
+            return self.evict_blocks_batch_to_host_async(
+                &[(block_id, dst_host_buf)],
+                dma_stream,
+                done_event,
+            );
+        }
         if block_id >= self.usable_blocks {
             bail!(
                 "KvArena::evict_block_to_host_async: block_id {block_id} >= usable_blocks {}",
@@ -347,6 +431,13 @@ impl PagedKvArena {
         dma_stream: OnecatStream,
         done_event: &Event,
     ) -> Result<usize> {
+        if self.packer.get().is_some() {
+            return self.prefetch_blocks_batch_from_host_async(
+                &[(src_host_buf, block_id)],
+                dma_stream,
+                done_event,
+            );
+        }
         if block_id >= self.usable_blocks {
             bail!(
                 "KvArena::prefetch_block_from_host_async: block_id {block_id} >= usable_blocks {}",

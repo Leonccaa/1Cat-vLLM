@@ -3,6 +3,8 @@
 //! Window snapshots taken after the fact: the tail `[tokens - W, tokens)` of a slot whose ring
 //! has already moved on (an answer that just ended), copied before the slot is released.
 
+use std::sync::atomic::Ordering;
+
 use anyhow::Result;
 use onecat_ops::OnecatStream;
 
@@ -67,7 +69,11 @@ impl SwaRingManager {
         let Some(p_idx) = self.prefix_slot_index(src_prefix) else {
             return Ok(None);
         };
-        let Some(runs) = self.tail_runs_at(dst_active, self.prefix_seq_len[p_idx])? else {
+        let Some(runs) = self.tail_runs_at(
+            dst_active,
+            self.prefix_seq_len[p_idx].load(Ordering::Relaxed),
+        )?
+        else {
             return Ok(None);
         };
         Ok(Some((p_idx * self.tail_blocks, runs)))
@@ -90,7 +96,7 @@ impl SwaRingManager {
             };
             let pgen = self.bump_gen();
             self.prefix_gen[p_idx] = pgen;
-            self.prefix_valid[p_idx] = false;
+            self.prefix_valid[p_idx].store(false, Ordering::Relaxed);
             let Some(src_ring) = self.ring_of(src_active) else {
                 tracing::warn!(src_active, dst_prefix, "SWA tail save: slot has no ring");
                 continue;
@@ -121,8 +127,8 @@ impl SwaRingManager {
                     )?;
                 }
             }
-            self.prefix_seq_len[p_idx] = seq_len;
-            self.prefix_valid[p_idx] = true;
+            self.prefix_seq_len[p_idx].store(seq_len, Ordering::Relaxed);
+            self.prefix_valid[p_idx].store(true, Ordering::Relaxed);
         }
         Ok(())
     }

@@ -25,7 +25,8 @@ use std::time::Instant;
 use anyhow::{Result, bail};
 use onecat_kv::{
     HiCacheEvictOp, HiCacheMetrics, HiCachePrefetchOp, HybridCheckpointLevel, HybridPrefixCache,
-    PagedKvPool, RadixEvictionPolicy,
+    L2StateCache, L2StateMetrics, PagedKvPool, RadixEvictionPolicy, StateL2DemoteOp,
+    StateL2PromoteOp,
 };
 use onecat_models::{MtpRoundInput, StepInput};
 use onecat_plan::{
@@ -162,6 +163,10 @@ pub struct ScheduledStep {
     pub hicache_evict_ops: Vec<HiCacheEvictOp>,
     /// L2 -> L1 HiCache DMA prefetch ops to restore warm CPU-cached KV/GDN blocks before forward.
     pub hicache_prefetch_ops: Vec<HiCachePrefetchOp>,
+    /// Premix L1 -> L2 decoupled state demote ops (executed BEFORE `tail_saves`/promotes/saves).
+    pub state_l2_demote_ops: Vec<StateL2DemoteOp>,
+    /// Premix L2 -> L1 decoupled state promote ops (executed BEFORE `restore_gdn_copies`).
+    pub state_l2_promote_ops: Vec<StateL2PromoteOp>,
     pub(super) pinned_restore_hashes: Vec<u64>,
     /// `(seq_id, token_count, dst_prefix_slot, boundary_hash, tier)`
     pub(crate) pending_gdn_saves: Vec<(u64, usize, i32, u64, onecat_kv::CheckpointTier)>,
@@ -214,6 +219,10 @@ pub struct ScheduledMtpRound {
     pub hicache_evict_ops: Vec<HiCacheEvictOp>,
     /// L2 -> L1 HiCache DMA prefetch ops pending from earlier L2 admissions before this round.
     pub hicache_prefetch_ops: Vec<HiCachePrefetchOp>,
+    /// Premix L1 -> L2 decoupled state demote ops (executed BEFORE `tail_saves`).
+    pub state_l2_demote_ops: Vec<StateL2DemoteOp>,
+    /// Premix L2 -> L1 decoupled state promote ops.
+    pub state_l2_promote_ops: Vec<StateL2PromoteOp>,
 }
 
 // Hot-path per-step enum; kept inline to avoid per-step heap allocation.
@@ -248,11 +257,15 @@ pub struct StepCommitStats {
 pub struct ContinuousScheduler {
     pub(super) kv_pool: PagedKvPool,
     pub(super) hybrid_cache: Option<HybridPrefixCache>,
+    pub(super) l2_state_cache: Option<L2StateCache>,
+    pub(super) pending_state_l2_demotes: Vec<StateL2DemoteOp>,
+    pub(super) pending_state_l2_promotes: Vec<StateL2PromoteOp>,
     pub(super) free_gdn_slots: VecDeque<i32>,
     pub(super) pending_released_gdn_slots: Vec<i32>,
     /// Window snapshots at the end of answers (`tail_snapshot.rs`).
     pub(super) tail_snapshots: bool,
     pub(super) pending_tail_saves: Vec<(i32, i32, i32)>,
+    pub(super) pending_tail_save_pins: Vec<(i32, u64)>,
     /// Scheduler-level L2 -> L1 HiCache DMA prefetch ops unconditionally drained into the very
     /// next dispatched GPU step so cancelling/skipping/preempting a sequence never drops DMA ops
     /// for L1 blocks already committed to `UnifiedRadixCache` / `HybridPrefixCache`.
@@ -326,10 +339,14 @@ impl ContinuousScheduler {
         Self {
             kv_pool,
             hybrid_cache: None,
+            l2_state_cache: None,
+            pending_state_l2_demotes: Vec::new(),
+            pending_state_l2_promotes: Vec::new(),
             free_gdn_slots,
             pending_released_gdn_slots: Vec::new(),
             tail_snapshots: false,
             pending_tail_saves: Vec::new(),
+            pending_tail_save_pins: Vec::new(),
             pending_hicache_prefetch: Vec::new(),
             free_mtp_slots,
             max_concurrency: max_conc,
@@ -519,6 +536,29 @@ impl ContinuousScheduler {
         self.running.len()
     }
 
+    /// Drains newly allocated/reallocated `(block_id, generation)` updates for GPU tiered KV sync.
+    #[inline]
+    pub fn drain_dirty_kv_generations(&mut self) -> Vec<(i32, u64)> {
+        self.kv_pool.drain_dirty_generations()
+    }
+
+    /// Returns `true` when any live block exceeds the GPU L1 hot capacity (engaging Active Overflow).
+    #[inline]
+    pub fn has_active_kv_overflow(&self) -> bool {
+        self.kv_pool.has_active_overflow()
+    }
+
+    /// Returns `true` when Unified Active Sparse Host KV is configured (`l1_hot < total`).
+    #[inline]
+    pub fn has_tiered_kv(&self) -> bool {
+        self.kv_pool.l1_hot_blocks() < self.kv_pool.total_blocks()
+    }
+
+    #[inline]
+    pub fn kv_l1_hot_blocks(&self) -> usize {
+        self.kv_pool.l1_hot_blocks()
+    }
+
     pub fn waiting_count(&self) -> usize {
         self.waiting.len()
     }
@@ -549,6 +589,52 @@ impl ContinuousScheduler {
     #[inline]
     pub fn l2_cached_blocks(&self) -> usize {
         self.kv_pool.l2_cached_blocks()
+    }
+
+    /// Enables decoupled Premix L2 CPU warm state tier (`l2_state_slots` bounded capacity).
+    /// Also narrows L1 session soft-protection to 1 newest turn so turn `T-1` demotes smoothly
+    /// to CPU L2 rather than occupying scarce GPU L1 slots (2x active session concurrency).
+    pub fn with_l2_state_cache(mut self, l2_state_slots: usize) -> Self {
+        if l2_state_slots > 0
+            && let Some(ref mut hc) = self.hybrid_cache
+        {
+            hc.set_session_soft_protect_turns(1);
+            self.l2_state_cache = Some(L2StateCache::new(l2_state_slots));
+        }
+        self
+    }
+
+    #[inline]
+    pub fn l2_state_metrics(&self) -> L2StateMetrics {
+        self.l2_state_cache
+            .as_ref()
+            .map_or_else(L2StateMetrics::default, L2StateCache::metrics)
+    }
+
+    pub fn take_state_l2_ops(&mut self) -> (Vec<StateL2DemoteOp>, Vec<StateL2PromoteOp>) {
+        (
+            std::mem::take(&mut self.pending_state_l2_demotes),
+            std::mem::take(&mut self.pending_state_l2_promotes),
+        )
+    }
+
+    pub fn requeue_state_l2_ops(
+        &mut self,
+        demotes: &[StateL2DemoteOp],
+        promotes: &[StateL2PromoteOp],
+    ) {
+        if !demotes.is_empty() {
+            let mut r = Vec::with_capacity(demotes.len() + self.pending_state_l2_demotes.len());
+            r.extend_from_slice(demotes);
+            r.append(&mut self.pending_state_l2_demotes);
+            self.pending_state_l2_demotes = r;
+        }
+        if !promotes.is_empty() {
+            let mut r = Vec::with_capacity(promotes.len() + self.pending_state_l2_promotes.len());
+            r.extend_from_slice(promotes);
+            r.append(&mut self.pending_state_l2_promotes);
+            self.pending_state_l2_promotes = r;
+        }
     }
 
     #[inline]
@@ -1337,3 +1423,7 @@ mod hybrid_checkpoint_tests;
 #[cfg(test)]
 #[path = "prefix_share_tests.rs"]
 mod prefix_share_tests;
+
+#[cfg(test)]
+#[path = "state_tier_tests.rs"]
+mod state_tier_tests;

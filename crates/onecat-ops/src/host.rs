@@ -515,6 +515,69 @@ pub fn set_tcp_busy_poll(stream: &std::net::TcpStream, usecs: i32) -> bool {
     onecat_sys::os::set_tcp_busy_poll(stream, usecs)
 }
 
+/// Parses `/proc/meminfo` `MemAvailable:` (in KiB) into bytes.
+#[inline]
+pub(crate) fn parse_meminfo_available_bytes(content: &str) -> Option<u64> {
+    for line in content.lines() {
+        if let Some(rest) = line.strip_prefix("MemAvailable:") {
+            let kb: u64 = rest.split_whitespace().next()?.parse().ok()?;
+            return kb.checked_mul(1024);
+        }
+    }
+    None
+}
+
+/// Parses a cgroup v2 (`memory.max` + `memory.current`) or v1 (`memory.limit_in_bytes` +
+/// `memory.usage_in_bytes`) remaining-RAM pair, ignoring `"max"` or sentinel limits >= 1 PiB.
+#[inline]
+pub(crate) fn parse_cgroup_available_bytes(limit_raw: &str, current_raw: &str) -> Option<u64> {
+    const MAX_REAL_LIMIT: u64 = 1u64 << 50; // 1 PiB sentinel filter for unlimited cgroups
+    let limit_str = limit_raw.trim();
+    if limit_str.is_empty() || limit_str == "max" {
+        return None;
+    }
+    let limit: u64 = limit_str.parse().ok()?;
+    if limit == 0 || limit >= MAX_REAL_LIMIT {
+        return None;
+    }
+    let current: u64 = current_raw.trim().parse().ok()?;
+    Some(limit.saturating_sub(current))
+}
+
+/// Detects container-aware available host RAM in bytes on Linux (`min(MemAvailable, cgroup_avail)`).
+/// Returns `None` on non-Linux hosts or if procfs/sysfs cannot be read.
+pub fn available_host_ram_bytes() -> Option<u64> {
+    #[cfg(target_os = "linux")]
+    {
+        let proc_avail = std::fs::read_to_string("/proc/meminfo")
+            .ok()
+            .and_then(|s| parse_meminfo_available_bytes(&s));
+        let cg_v2 = std::fs::read_to_string("/sys/fs/cgroup/memory.max")
+            .ok()
+            .zip(std::fs::read_to_string("/sys/fs/cgroup/memory.current").ok())
+            .and_then(|(lim, cur)| parse_cgroup_available_bytes(&lim, &cur));
+        let cg_v1 = if cg_v2.is_none() {
+            std::fs::read_to_string("/sys/fs/cgroup/memory/memory.limit_in_bytes")
+                .ok()
+                .zip(std::fs::read_to_string("/sys/fs/cgroup/memory/memory.usage_in_bytes").ok())
+                .and_then(|(lim, cur)| parse_cgroup_available_bytes(&lim, &cur))
+        } else {
+            None
+        };
+        let cg_avail = cg_v2.or(cg_v1);
+        match (proc_avail, cg_avail) {
+            (Some(p), Some(c)) => Some(p.min(c)),
+            (Some(p), None) => Some(p),
+            (None, Some(c)) => Some(c),
+            (None, None) => None,
+        }
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        None
+    }
+}
+
 /// Fast 8x-unrolled byte-to-u16 LUT decode (`dst[i] = lut[src[i]]`) with zero bounds checks in the hot loop.
 #[inline(always)]
 pub fn decode_fp8_row_lut(src: &[u8], dst: &mut [u16], lut: &[u16; 256]) {
@@ -543,7 +606,29 @@ pub fn decode_fp8_row_lut(src: &[u8], dst: &mut [u16], lut: &[u16; 256]) {
 
 #[cfg(test)]
 mod tests {
-    use super::{MmapReadOnly, parse_numa_online_mask};
+    use super::{
+        MmapReadOnly, parse_cgroup_available_bytes, parse_meminfo_available_bytes,
+        parse_numa_online_mask,
+    };
+
+    #[test]
+    fn parse_host_ram_helpers_handle_meminfo_and_cgroup_limits() {
+        let meminfo = "MemTotal:       65536000 kB\nMemFree:        12000000 kB\nMemAvailable:   33554432 kB\n";
+        assert_eq!(
+            parse_meminfo_available_bytes(meminfo),
+            Some(32 * 1024 * 1024 * 1024)
+        );
+        assert_eq!(parse_meminfo_available_bytes("MemTotal: 1024 kB\n"), None);
+        assert_eq!(parse_cgroup_available_bytes("max\n", "1234\n"), None);
+        assert_eq!(
+            parse_cgroup_available_bytes("9223372036854771712\n", "1024\n"),
+            None
+        );
+        assert_eq!(
+            parse_cgroup_available_bytes("17179869184\n", "4294967296\n"),
+            Some(12 * 1024 * 1024 * 1024)
+        );
+    }
 
     #[test]
     fn parse_numa_online_mask_handles_ranges_lists_and_invalid() {

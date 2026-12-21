@@ -430,38 +430,81 @@ impl ModelRunner for MuseGlimmerRank {
         df.spec_timer.take_last()
     }
 
+    crate::delegate_kv_arena_hicache!(shared.kv_arena; extra_init = |this, sess, stream| {
+        if let Some(ref swa) = this.swa_ring {
+            swa.init_host_packer(sess, None, stream)?;
+        }
+        Ok(())
+    });
+
     #[inline]
-    fn kv_host_bytes_per_block(&self) -> usize {
-        self.shared.kv_arena.host_bytes_per_block()
+    fn gdn_host_bytes_per_slot(&self) -> usize {
+        let Some(ref swa) = self.swa_ring else {
+            return 0;
+        };
+        let swa_bytes = swa.host_bytes_per_prefix_slot(None);
+        if swa_bytes == 0 {
+            return 0;
+        }
+        let df_bytes = self
+            .df_tails
+            .as_ref()
+            .map_or(0, |t| t.host_bytes_per_slot(swa.tail_blocks));
+        swa_bytes.saturating_add(df_bytes)
     }
 
-    fn evict_kv_block_to_host_async(
+    fn evict_gdn_slot_to_host_async(
         &self,
-        block_id: usize,
+        slot: usize,
         dst_host_buf: HostMutPtr,
         dma_stream: OnecatStream,
         done_event: &Event,
     ) -> Result<usize> {
-        self.shared.kv_arena.evict_block_to_host_async(
-            block_id,
-            dst_host_buf,
-            dma_stream,
-            done_event,
-        )
+        let Some(ref swa) = self.swa_ring else {
+            return Ok(0);
+        };
+        let mut copied =
+            swa.evict_prefix_slot_to_host_async(slot, dst_host_buf, None, dma_stream, done_event)?;
+        if let (Some(df), Some(p_idx)) = (self.df_tails.as_ref(), swa.prefix_slot_idx(slot)) {
+            let base = p_idx * swa.tail_blocks;
+            copied = copied.saturating_add(df.evict_slot_to_host_async(
+                base,
+                swa.tail_blocks,
+                dst_host_buf.byte_add(copied),
+                dma_stream,
+                done_event,
+            )?);
+        }
+        Ok(copied)
     }
 
-    fn prefetch_kv_block_from_host_async(
+    fn prefetch_gdn_slot_from_host_async(
         &self,
         src_host_buf: HostPtr,
-        block_id: usize,
+        slot: usize,
         dma_stream: OnecatStream,
         done_event: &Event,
     ) -> Result<usize> {
-        self.shared.kv_arena.prefetch_block_from_host_async(
+        let Some(ref swa) = self.swa_ring else {
+            return Ok(0);
+        };
+        let mut copied = swa.prefetch_prefix_slot_from_host_async(
             src_host_buf,
-            block_id,
+            slot,
+            None,
             dma_stream,
             done_event,
-        )
+        )?;
+        if let (Some(df), Some(p_idx)) = (self.df_tails.as_ref(), swa.prefix_slot_idx(slot)) {
+            let base = p_idx * swa.tail_blocks;
+            copied = copied.saturating_add(df.prefetch_slot_from_host_async(
+                src_host_buf.byte_add(copied),
+                base,
+                swa.tail_blocks,
+                dma_stream,
+                done_event,
+            )?);
+        }
+        Ok(copied)
     }
 }

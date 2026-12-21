@@ -57,17 +57,19 @@ fn mock_wake_report(rank: usize) -> RankInitReport {
         captured_spec_ks: vec![(1, vec![2]), (2, vec![2]), (4, vec![2]), (8, vec![2])],
         free_after_capture: 1 << 30,
         usable_kv_blocks: 64,
+        l1_hot_kv_blocks: 64,
         usable_gdn_slots: 32,
         num_gdn_prefix_slots: 0,
         gdn_prefix_slot_start: 33,
         graph_max_kv_len: 128,
         kv_host_bytes_per_block: 0,
         gdn_host_bytes_per_slot: 0,
+        prefix_hicache_bytes_per_rank: 0,
+        l2_state_slots: 0,
         supports_embeddings: true,
         has_vision_tower: false,
     }
 }
-
 fn push_test_req(
     shared: &SharedState,
     id: u64,
@@ -75,27 +77,26 @@ fn push_test_req(
     max_tokens: usize,
 ) -> tokio_mpsc::UnboundedReceiver<crate::request::TokenOutput> {
     let (tx, rx) = tokio_mpsc::unbounded_channel();
-    {
-        let mut q = shared.incoming.lock();
-        q.push(GenerateRequest {
-            lora_adapter: None,
-            id,
-            prompt_tokens,
-            vision_images: Vec::new(),
-            mrope_positions: None,
-            mrope_position_delta: 0,
-            sampling: SamplingParams {
-                temperature: 0.0,
-                max_tokens,
-                ..SamplingParams::default()
-            },
-            token_mask: None,
-            prefix_leader_id: None,
-            cancel: CancellationToken::new(),
-            tx,
-        });
-        shared.has_incoming.store(true, Ordering::Release);
-    }
+    let mut q = shared.incoming.lock();
+    q.push(GenerateRequest {
+        lora_adapter: None,
+        id,
+        prompt_tokens,
+        vision_images: Vec::new(),
+        mrope_positions: None,
+        mrope_position_delta: 0,
+        sampling: SamplingParams {
+            temperature: 0.0,
+            max_tokens,
+            ..SamplingParams::default()
+        },
+        token_mask: None,
+        prefix_leader_id: None,
+        cancel: CancellationToken::new(),
+        tx,
+    });
+    shared.has_incoming.store(true, Ordering::Release);
+    drop(q);
     shared.wake.notify_one();
     rx
 }
@@ -218,7 +219,7 @@ fn async_overlap_coordinator_tp2_standard_and_mtp_deterministic_output() {
                             break;
                         }
                     }
-                    WorkerCmd::MtpSync { .. } => {
+                    WorkerCmd::MtpSync { .. } | WorkerCmd::SyncTieredKv { .. } => {
                         if done_tx.send(Ok(WorkerResult::Synced)).is_err() {
                             break;
                         }
@@ -379,7 +380,7 @@ fn sleep_drains_rejects_and_wake_resumes_exact_generation() {
                             sync_launched_in_round: false,
                         }));
                     }
-                    WorkerCmd::MtpSync { .. } => {
+                    WorkerCmd::MtpSync { .. } | WorkerCmd::SyncTieredKv { .. } => {
                         let _ = done_tx.send(Ok(WorkerResult::Synced));
                     }
                     WorkerCmd::EmbedChunk { .. } => {
@@ -663,24 +664,14 @@ fn run_overlap_v2_scenario(enable_lookahead: bool) -> (TokenStreamOut, TokenStre
 fn overlap_v2_lookahead_and_eos_rollback_bit_exact_with_sync_mode() {
     let (sync_a, sync_b, sync_cont) = run_overlap_v2_scenario(false);
     let (ov_a, ov_b, ov_cont) = run_overlap_v2_scenario(true);
-
     assert_eq!(sync_cont, 0);
-    assert!(
-        ov_cont >= 4,
-        "expected OverlapScheduler v2 lookahead chaining, got {ov_cont}"
-    );
+    assert!(ov_cont >= 4, "expected lookahead chaining, got {ov_cont}");
     assert_eq!(
         sync_a,
         vec![(20, None), (21, None), (63, Some(FinishReason::Stop))]
     );
-    assert_eq!(
-        ov_a, sync_a,
-        "EOS rollback in OverlapScheduler v2 must be 100% bit-exact"
-    );
-    assert_eq!(
-        ov_b, sync_b,
-        "Surviving sequence across EOS + block boundary must be bit-exact"
-    );
+    assert_eq!(ov_a, sync_a);
+    assert_eq!(ov_b, sync_b);
     assert_eq!(ov_b.len(), 9);
     assert_eq!(ov_b.last().map(|x| x.1), Some(Some(FinishReason::Length)));
 }
@@ -764,6 +755,7 @@ fn mtp_sync_and_next_round_pipeline_without_blocking_and_publish_queue_wait() {
 
     let coord_shared = Arc::clone(&shared);
     let coord_txs = vec![cmd_tx.clone()];
+    let bkts = vec![1, 2, 4];
     let coord = thread::spawn(move || {
         coordinator_loop(
             sched,
@@ -772,8 +764,8 @@ fn mtp_sync_and_next_round_pipeline_without_blocking_and_publish_queue_wait() {
             tok,
             coord_txs,
             vec![done_rx],
-            vec![1, 2, 4],
-            vec![1, 2, 4],
+            bkts.clone(),
+            bkts,
             2,
             128,
             None,

@@ -15,6 +15,7 @@
 #include "onecat/ops_norm_quant.h"
 #include "onecat/ops_attention.h"
 #include "onecat/ops_attention_mla.h"
+#include "onecat/ops_attention_tiered_kv.h"
 #include "onecat/ops_moe.h"
 #include "onecat/ops_ssm.h"
 #include "onecat/ops_spec_decode.h"

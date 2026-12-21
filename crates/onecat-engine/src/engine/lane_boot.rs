@@ -290,12 +290,19 @@ impl CapturedGraphTracker {
                     self.vision_scratch_armed = false;
                     return true;
                 }
-                if !s.input.lora_adapter_ids.is_empty() || !s.hicache_evict_ops.is_empty() {
+                if !s.input.lora_adapter_ids.is_empty()
+                    || !s.hicache_evict_ops.is_empty()
+                    || !s.state_l2_demote_ops.is_empty()
+                    || !s.state_l2_promote_ops.is_empty()
+                {
                     return true;
                 }
             }
             ScheduledWork::MtpRound(m) => {
-                if !m.hicache_evict_ops.is_empty() {
+                if !m.hicache_evict_ops.is_empty()
+                    || !m.state_l2_demote_ops.is_empty()
+                    || !m.state_l2_promote_ops.is_empty()
+                {
                     return true;
                 }
             }
@@ -482,6 +489,52 @@ fn drain_primary_before_lane(ctx: &mut LanePumpCtx<'_>) -> bool {
     true
 }
 
+/// Synchronizes `TieredKvShared` block generations and overflow transition across all TP ranks
+/// before launching a Mini-PD Prefill Lane chunk so GPU `d_generations` and `overflow_active`
+/// are 100% consistent before the lane executes on its separate stream.
+fn sync_tiered_kv_before_lane(
+    ctx: &mut LanePumpCtx<'_>,
+    dirty_generations: Vec<(i32, u64)>,
+    overflow_active: bool,
+) -> bool {
+    if !flush_deferred_sync(
+        ctx.deferred_mtp_sync,
+        ctx.worker_txs,
+        ctx.pending_acks,
+        ctx.main_dirty,
+    ) || !drain_pending_acks(ctx.worker_done_rxs, ctx.pending_acks)
+    {
+        return false;
+    }
+    for tx in ctx.worker_txs {
+        if tx
+            .send(WorkerCmd::SyncTieredKv {
+                dirty_generations: dirty_generations.clone(),
+                overflow_active,
+            })
+            .is_err()
+        {
+            error!("rank worker channel disconnected during SyncTieredKv");
+            return false;
+        }
+    }
+    for (rank, rx) in ctx.worker_done_rxs.iter().enumerate() {
+        match rx.recv() {
+            Ok(Ok(WorkerResult::Synced)) => {}
+            Ok(Err(e)) => {
+                error!(rank, error = %e, "SyncTieredKv failed on rank worker");
+                return false;
+            }
+            _ => {
+                error!(rank, "rank worker channel closed during SyncTieredKv");
+                return false;
+            }
+        }
+    }
+    ctx.main_dirty.clear();
+    true
+}
+
 /// Drains any in-flight whole-GPU (`Full`) lane chunk (or any active lane chunk before a one-time
 /// lazy CUDA Graph capture) and returns whether Main Path should run on `main_restricted`.
 pub(super) fn prepare_main_dispatch_stream(
@@ -619,22 +672,54 @@ pub(super) fn pump_prefill_lane(ctx: &mut LanePumpCtx<'_>, opts: LanePumpOpts) -
         } else {
             PrefillLaneTier::Restricted
         };
+        let tiered_enabled = ctx.scheduler.has_tiered_kv();
+        if tiered_enabled && tier == PrefillLaneTier::Restricted {
+            // Never overlap concurrent Restricted Lane with Main when Active Sparse Host KV
+            // overflow is engaged or imminent (shared GPU hot directory + lockstep L1->Host seed).
+            let used_blocks = ctx
+                .scheduler
+                .kv_blocks_total()
+                .saturating_sub(ctx.scheduler.kv_blocks_free());
+            let chunk_blocks = ctx
+                .lane_pool
+                .as_ref()
+                .map_or(256, |p| p.plan().chunk_restricted.div_ceil(16).max(64));
+            if ctx.scheduler.has_active_kv_overflow()
+                || used_blocks.saturating_add(chunk_blocks) >= ctx.scheduler.kv_l1_hot_blocks()
+            {
+                return true;
+            }
+        }
         // A late cancellation can free pages without publishing a checkpoint.
         // Lane-only cancellations can also queue releases with no Main batch to consume them.
         if ctx.scheduler.has_pending_lane_work()
-            && (ctx.main_dirty.needs_drain(tier) || ctx.scheduler.has_released_gdn_slots())
+            && (ctx.main_dirty.needs_drain(tier)
+                || ctx.scheduler.has_released_gdn_slots()
+                || tiered_enabled)
         {
             if !opts.can_drain_primary {
                 return true;
             }
-            if !drain_primary_before_lane(ctx) {
+            if (ctx.main_dirty.needs_drain(tier) || ctx.scheduler.has_released_gdn_slots())
+                && !drain_primary_before_lane(ctx)
+            {
                 return false;
             }
         }
-        let Some(pool) = ctx.lane_pool.as_mut() else {
+        if ctx.lane_pool.is_none() {
             return true;
-        };
+        }
         if let Some(task) = ctx.scheduler.next_lane_chunk(tier) {
+            if tiered_enabled {
+                let dirty = ctx.scheduler.drain_dirty_kv_generations();
+                let ovf = ctx.scheduler.has_active_kv_overflow();
+                if (!dirty.is_empty() || ovf) && !sync_tiered_kv_before_lane(ctx, dirty, ovf) {
+                    return false;
+                }
+            }
+            let Some(pool) = ctx.lane_pool.as_mut() else {
+                return true;
+            };
             let chunk_tokens = task.input.step.num_tokens.max(0) as usize;
             ctx.shared
                 .lane_step_tokens

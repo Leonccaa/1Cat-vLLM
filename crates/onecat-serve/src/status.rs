@@ -365,6 +365,7 @@ pub async fn onecat_status_handler(State(state): State<ServeState>) -> Json<Valu
                 "eviction_policy": t.eviction_policy.as_str(),
                 "checkpoint_level": t.checkpoint_level.as_str(),
             })),
+            "l2_state": crate::metrics_spec::build_prefix_state_l2_status(&st.prefix_state_l2),
         },
         "throughput": build_throughput_status(&st, &state.metrics),
         "startup": build_startup_status(startup, ple_warmup_status()),

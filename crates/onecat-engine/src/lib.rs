@@ -17,6 +17,7 @@ pub use engine::{
     EngineStats, OnecatEngine, ResidentKvSummary, SpecGpuTimingSample, SpecGpuTimingSummary,
     SpecRoundSample, SpecSteadySummary, SpecTelemetryStats, StartupBreakdown,
 };
+pub use onecat_kv::L2StateMetrics;
 pub use onecat_models::{PleWarmupSnapshot, ple_warmup_status};
 pub use onecat_plan::{PdRole, SchedulerPolicyConfig};
 pub use pd_disagg::PdOrchestrator;

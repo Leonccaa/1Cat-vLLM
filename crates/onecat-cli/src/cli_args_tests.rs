@@ -39,7 +39,7 @@ fn cli_phase1_commercial_defaults_and_flags_parse() {
             request_timeout_s,
             ..
         } => {
-            assert_eq!(hicache_gb, 0.0);
+            assert_eq!(hicache_gb, None);
             assert!(!no_spec_dynamic);
             assert!(otel_endpoint.is_none());
             assert_eq!(max_concurrency, None);
@@ -70,7 +70,7 @@ fn cli_phase1_commercial_defaults_and_flags_parse() {
             max_concurrency,
             ..
         } => {
-            assert_eq!(hicache_gb, 32.5);
+            assert_eq!(hicache_gb, Some(32.5));
             assert!(no_spec_dynamic);
             assert_eq!(
                 otel_endpoint.as_deref(),
@@ -97,7 +97,7 @@ fn cli_phase1_commercial_defaults_and_flags_parse() {
             no_spec_dynamic,
             ..
         } => {
-            assert_eq!(hicache_gb, 16.0);
+            assert_eq!(hicache_gb, Some(16.0));
             assert!(no_spec_dynamic);
         }
         other => panic!("expected Bench, got {other:?}"),

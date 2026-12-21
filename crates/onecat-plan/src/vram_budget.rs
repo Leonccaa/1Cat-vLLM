@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: LicenseRef-MITNC-1.0
 // Copyright (c) 2025-2026 1CatAI and contributors
+// onecat-loc-exempt: Cohesive per-family pre-load VRAM and KV block budget (one branch per cache layout)
 // 1Cat-vLLM 2.3.0 — Exact pre-load VRAM budgeting, VRAM-aware default concurrency, and
 // tight-capacity startup diagnostics (pure Rust, zero FFI, zero unsafe).
 
@@ -293,7 +294,7 @@ fn evaluate_single(
         let args = (spec_budget.0, spec_budget.1, dcp_size, prefill_chunk);
         return evaluate_mistral5_single(config, model_cfg, hw, args, pack_probe, prefix_ratio);
     }
-    let vram = compute_generic_vram_budget(
+    let (vram, non_gdn_prefix_slots) = compute_generic_vram_budget(
         config,
         model_cfg,
         spec_budget,
@@ -302,6 +303,7 @@ fn evaluate_single(
         total_vram_bytes,
         free_vram_bytes,
         pack_probe,
+        prefix_ratio,
     );
     let prefill_lane = lane_policy.resolve(
         config,
@@ -345,7 +347,7 @@ fn evaluate_single(
             slots,
         )
     } else {
-        (vram.kv_capacity_tokens, 0)
+        (vram.kv_capacity_tokens, non_gdn_prefix_slots)
     };
     CandidateEval {
         max_concurrency: config.max_concurrency,
@@ -450,7 +452,8 @@ fn compute_generic_vram_budget(
     total_vram_bytes: u64,
     free_vram_bytes: u64,
     pack_probe: Option<OnecwPackProbe>,
-) -> VramBudget {
+    prefix_ratio: f32,
+) -> (VramBudget, usize) {
     let (_spec_policy, mtp_steps) = spec_budget;
     let requested_bytes = ((total_vram_bytes as f64) * f64::from(config.gpu_memory_util)) as u64;
     let usable_vram_bytes = requested_bytes.min(free_vram_bytes);
@@ -616,97 +619,155 @@ fn compute_generic_vram_budget(
         0
     };
     let dcp_div = dcp_size.max(1) as u64;
-    let (eff_kv_bytes, swa_fixed_bytes, kv_block_bytes) =
-        if model_cfg.family == ModelFamily::DeepseekV41 {
-            // Per-64-group symmetric INT8 compressed KV (512B + 32B scales = 544B/row) +
-            // INT8 indexer K (128B + 8B scales = 136B/row) = 680B/comp_row, sharded across DCP.
-            // The 128-token FP16 sliding window lives in a fixed ~185 MiB ring (0 bytes/KV-block).
-            // On PP=4 (10,10,10,10), every stage owns 1.0 comp_row/token (2x ratio-2 or 1x ratio-1);
-            // single-stage PP=1 owns 2.5 comp_rows/token (3x ratio-2 + 1x ratio-1).
-            let comp_rows_per_block = if config.pp_size >= 4 && model_cfg.num_hidden_layers == 40 {
-                block_size
-            } else if config.pp_size == 2 && model_cfg.num_hidden_layers == 40 {
-                (block_size * 3) / 2
-            } else {
-                (block_size * 5) / 2
-            };
-            (
-                kv_cache_bytes,
-                0u64,
-                (comp_rows_per_block * 680).div_ceil(dcp_div),
-            )
-        } else if model_cfg.family == ModelFamily::Inkling2 && local_full_layers > 8 {
-            let global_main = (local_full_layers / 6).max(1);
-            let swa_main = local_full_layers.saturating_sub(global_main);
-            let global_mtp = usize::from(mtp_steps > 0);
-            let swa_mtp = if mtp_steps > 0 {
-                (mtp_kv_layers as usize).saturating_sub(1)
+    let (eff_kv_bytes, swa_fixed_bytes, kv_block_bytes, non_gdn_prefix_slots) = if model_cfg.family
+        == ModelFamily::DeepseekV41
+    {
+        // Per-64-group symmetric INT8 compressed KV (512B + 32B scales = 544B/row) +
+        // INT8 indexer K (128B + 8B scales = 136B/row) = 680B/comp_row, sharded across DCP.
+        // The 128-token FP16 sliding window lives in a fixed ~185 MiB ring (0 bytes/KV-block).
+        // On PP=4 (10,10,10,10), every stage owns 1.0 comp_row/token (2x ratio-2 or 1x ratio-1);
+        // single-stage PP=1 owns 2.5 comp_rows/token (3x ratio-2 + 1x ratio-1).
+        let comp_rows_per_block = if config.pp_size >= 4 && model_cfg.num_hidden_layers == 40 {
+            block_size
+        } else if config.pp_size == 2 && model_cfg.num_hidden_layers == 40 {
+            (block_size * 3) / 2
+        } else {
+            (block_size * 5) / 2
+        };
+        let bpb = (comp_rows_per_block * 680).div_ceil(dcp_div);
+        let local_l = model_cfg.num_hidden_layers.div_ceil(config.pp_size.max(1));
+        let dsv41_slot = (local_l as u64).saturating_mul(144 * 512 * 2 + 2 * 512 * 4);
+        let min_kv = target_min_kv_bytes(config, model_cfg, bpb, kv_cache_bytes);
+        let (dsv41_slots, _) = crate::state_pool_budget::compute_unified_prefix_state_slots(
+            config.enable_prefix_cache,
+            dsv41_slot,
+            kv_cache_bytes,
+            config.max_concurrency.clamp(1, 64),
+            min_kv,
+            prefix_ratio,
+        );
+        (kv_cache_bytes, 0u64, bpb, dsv41_slots)
+    } else if model_cfg.family == ModelFamily::Inkling2 && local_full_layers > 8 {
+        let global_main = (local_full_layers / 6).max(1);
+        let swa_main = local_full_layers.saturating_sub(global_main);
+        let global_mtp = usize::from(mtp_steps > 0);
+        let swa_mtp = if mtp_steps > 0 {
+            (mtp_kv_layers as usize).saturating_sub(1)
+        } else {
+            0
+        };
+        let max_swa_window = if mtp_steps > 0 { 1032 } else { 1024 };
+        let max_batch = config.max_concurrency.clamp(1, 64);
+        let chunk_eff = prefill_chunk.max(mtp_steps + 1);
+        let base_layout = crate::Inkling2CacheLayout::resolve(
+            global_main,
+            swa_main,
+            global_mtp,
+            swa_mtp,
+            config.kv_codec,
+            config.block_size,
+            local_kv_heads as usize,
+            head_dim as usize,
+            max_swa_window,
+            chunk_eff,
+            max_batch,
+            0,
+        );
+        let extra_scratch = (if mtp_steps > 0 { 640 } else { 256 }
+            + if model_cfg.loop_extra_kv_layers > 0 {
+                192
             } else {
                 0
-            };
-            let max_swa_window = if mtp_steps > 0 { 1032 } else { 1024 };
-            let num_prefix_slots = if config.enable_prefix_cache { 16 } else { 0 };
-            let layout = crate::Inkling2CacheLayout::resolve(
-                global_main,
-                swa_main,
-                global_mtp,
-                swa_mtp,
-                config.kv_codec,
-                config.block_size,
-                local_kv_heads as usize,
-                head_dim as usize,
-                max_swa_window,
-                prefill_chunk.max(mtp_steps + 1),
-                config.max_concurrency.clamp(1, 64),
-                num_prefix_slots,
-            );
-            let swa_fixed = layout.total_swa_fixed_bytes as u64;
-            let extra_scratch = (if mtp_steps > 0 { 640 } else { 256 }
-                + if model_cfg.loop_extra_kv_layers > 0 {
-                    192
-                } else {
-                    0
-                })
-                * MIB;
-            let fixed_reserve = swa_fixed.saturating_add(extra_scratch);
-            (
-                kv_cache_bytes.saturating_sub(fixed_reserve),
-                fixed_reserve,
-                (layout.total_global_bytes_per_block as u64).max(1),
-            )
-        } else if let Some(split) = crate::glimmer_budget::ring_split(
-            model_cfg,
-            config,
-            mtp_kv_layers,
-            prefill_chunk.max(mtp_steps + 1),
+            })
+            * MIB;
+        let free_after_rings = kv_cache_bytes.saturating_sub(
+            (base_layout.total_swa_fixed_bytes as u64).saturating_add(extra_scratch),
+        );
+        let global_bpb = (base_layout.total_global_bytes_per_block as u64).max(1);
+        let min_kv = target_min_kv_bytes(config, model_cfg, global_bpb, free_after_rings);
+        let aux_bpb = crate::Inkling2CacheLayout::bytes_per_block_per_visit(
+            config.block_size,
+            local_kv_heads as usize,
+            head_dim as usize,
+            config.kv_codec,
+        ) as u64;
+        let slot_bytes = ((swa_main + swa_mtp) as u64)
+            .saturating_mul(base_layout.tail_blocks as u64)
+            .saturating_mul(aux_bpb)
+            .saturating_add(4 * MIB);
+        let (num_prefix_slots, _) = crate::state_pool_budget::compute_unified_prefix_state_slots(
+            config.enable_prefix_cache,
+            slot_bytes,
+            free_after_rings,
+            max_batch,
+            min_kv,
+            prefix_ratio,
+        );
+        let layout = crate::Inkling2CacheLayout::resolve(
+            global_main,
+            swa_main,
+            global_mtp,
+            swa_mtp,
+            config.kv_codec,
+            config.block_size,
+            local_kv_heads as usize,
+            head_dim as usize,
+            max_swa_window,
+            chunk_eff,
+            max_batch,
+            num_prefix_slots,
+        );
+        let swa_fixed = layout.total_swa_fixed_bytes as u64;
+        let fixed_reserve = swa_fixed.saturating_add(extra_scratch);
+        (
+            kv_cache_bytes.saturating_sub(fixed_reserve),
+            fixed_reserve,
+            (layout.total_global_bytes_per_block as u64).max(1),
+            num_prefix_slots,
+        )
+    } else if let Some(split) = crate::glimmer_budget::ring_split(
+        model_cfg,
+        config,
+        mtp_kv_layers,
+        prefill_chunk.max(mtp_steps + 1),
+        kv_cache_bytes,
+        prefix_ratio,
+    ) {
+        (
+            split.eff_kv_bytes,
+            split.swa_fixed_bytes,
+            split.kv_block_bytes,
+            split.prefix_slots,
+        )
+    } else {
+        (
             kv_cache_bytes,
-        ) {
-            split
-        } else {
-            (
-                kv_cache_bytes,
-                0u64,
-                full_layers * 2 * (data_per_kv + scale_per_kv),
-            )
-        };
+            0u64,
+            full_layers * 2 * (data_per_kv + scale_per_kv),
+            0usize,
+        )
+    };
     let num_kv_blocks = eff_kv_bytes.checked_div(kv_block_bytes).unwrap_or(0) as usize;
     let kv_capacity_tokens = num_kv_blocks
         .saturating_sub(1)
         .saturating_mul(config.block_size);
 
-    VramBudget {
-        total_vram_bytes,
-        usable_vram_bytes,
-        estimated_weights_bytes,
-        activation_workspace_bytes,
-        gdn_state_bytes,
-        kv_cache_bytes: (num_kv_blocks as u64)
-            .saturating_mul(kv_block_bytes)
-            .saturating_add(swa_fixed_bytes),
-        kv_block_bytes,
-        num_kv_blocks,
-        kv_capacity_tokens,
-    }
+    (
+        VramBudget {
+            total_vram_bytes,
+            usable_vram_bytes,
+            estimated_weights_bytes,
+            activation_workspace_bytes,
+            gdn_state_bytes,
+            kv_cache_bytes: (num_kv_blocks as u64)
+                .saturating_mul(kv_block_bytes)
+                .saturating_add(swa_fixed_bytes),
+            kv_block_bytes,
+            num_kv_blocks,
+            kv_capacity_tokens,
+        },
+        non_gdn_prefix_slots,
+    )
 }
 
 /// Formats an actionable startup warning when a tight VRAM configuration leaves zero GDN prefix

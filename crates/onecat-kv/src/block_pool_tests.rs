@@ -357,3 +357,74 @@ fn commit_prefix_blocks_canonicalizes_duplicate_radix_blocks_and_reclaims_them()
     assert_eq!(pool.free_blocks(), scan_free(&pool));
     pool.radix.assert_invariants();
 }
+
+#[test]
+fn tiered_l1_first_fast_path_overflow_and_monotonic_generations() {
+    use crate::backing::{BlockTierState, KvBackingStore};
+    use crate::hicache::L2HostHiCache;
+
+    // Total 12 blocks (DCP2), GPU L1 hot capacity = 6 blocks -> [0..6) preferred first.
+    let mut pool = PagedKvPool::new(12, 4, true)
+        .with_dcp_size(2)
+        .with_l1_hot_blocks(6);
+    assert_eq!(pool.l1_hot_blocks(), 6);
+    assert!(!pool.has_active_overflow());
+
+    // Allocate 6 blocks (within L1 capacity): MUST stay on zero-overhead Fast Path!
+    pool.register_sequence(1, &[1; 25], false).unwrap();
+    pool.append_slots(1, 24).unwrap();
+    let bt1 = pool.block_table(1).unwrap().to_vec();
+    assert_eq!(bt1.len(), 6);
+    assert!(bt1.iter().all(|&b| (b as usize) < 6));
+    assert!(!pool.has_active_overflow());
+    let dirty1 = pool.drain_dirty_generations();
+    assert_eq!(dirty1.len(), 6);
+    assert!(dirty1.iter().all(|&(_, g)| g >= 2));
+
+    // Allocate 4 more blocks on seq 2 -> crosses into overflow [6..12)!
+    pool.register_sequence(2, &[2; 17], false).unwrap();
+    pool.append_slots(2, 16).unwrap();
+    let bt2 = pool.block_table(2).unwrap().to_vec();
+    assert_eq!(bt2.len(), 4);
+    assert!(bt2.iter().all(|&b| (b as usize) >= 6));
+    assert!(pool.has_active_overflow());
+    assert_eq!(
+        pool.block_tier(bt2[0] as usize),
+        BlockTierState::L1HotMirrored
+    );
+
+    // Free overflow seq 2 while seq 1 is STILL live: overflow latch MUST stay true because
+    // seq 1's L1 slots may have been remapped/evicted to Host RAM during seq 2's overflow!
+    let prev_gen = pool.block_generation(bt2[0] as usize);
+    pool.free_sequence(2);
+    assert!(pool.has_active_overflow());
+
+    // Once seq 1 ALSO finishes (0 live seqs & 0 radix blocks), overflow latch cleanly resets
+    // back to 0%-overhead Fast Path, and seq 3 prefers L1 blocks again!
+    pool.free_sequence(1);
+    assert!(!pool.has_active_overflow());
+    pool.register_sequence(3, &[3; 9], false).unwrap();
+    pool.append_slots(3, 8).unwrap();
+    let bt3 = pool.block_table(3).unwrap().to_vec();
+    assert!(bt3.iter().all(|&b| (b as usize) < 6));
+    assert!(!pool.has_active_overflow());
+    assert!(pool.block_generation(bt3[0] as usize) > prev_gen);
+    pool.free_sequence(3);
+
+    // Overflow blocks committed into RadixCache keep overflow latched even after the sequence
+    // finishes (preventing identity Fast Path from misreading or crashing on Radix overflow blocks).
+    let long_prompt: Vec<i32> = (0..33).collect();
+    pool.register_sequence(4, &long_prompt, true).unwrap();
+    pool.append_slots(4, 32).unwrap();
+    pool.commit_prefix_blocks(4, &long_prompt);
+    assert!(pool.has_active_overflow());
+    pool.free_sequence(4);
+    assert!(pool.radix_cached_blocks() >= 8);
+    assert!(pool.has_active_overflow());
+
+    // Verify KvBackingStore trait on L2HostHiCache.
+    let l2 = L2HostHiCache::new(1024 * 1024, 4096);
+    assert_eq!(l2.tier_name(), "l2_pinned_ram");
+    assert_eq!(l2.capacity_slots(), 256);
+    assert_eq!(l2.used_slots(), 0);
+}

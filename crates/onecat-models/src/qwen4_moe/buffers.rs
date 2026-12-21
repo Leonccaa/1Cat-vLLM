@@ -11,10 +11,12 @@ use tracing::info;
 
 use crate::blocks::gdn_pool::prefix_slots_with_ratio;
 use crate::blocks::{
-    DcpAttentionState, GdnPoolConfig, HybridGdnPool, PagedKvArena, verify_replay_dims_eligible,
+    DcpAttentionState, GdnPoolConfig, HybridGdnPool, PagedKvArena, TieredKvShared,
+    verify_replay_dims_eligible,
 };
 
 use super::Qwen4MoeRank;
+use super::tiered_kv::alloc_qwen4_kv_arena_and_tiered;
 use super::types::{MoeExpertFormat, MoeOrDenseMlp, Qwen4Layer};
 
 /// Computes the exact minimum workspace bytes required for in-place load-time MoE weight
@@ -145,7 +147,9 @@ pub(super) struct KvAndGdnCaches {
     pub df_ring: Option<super::dflash2_ring::Layout>,
     pub(super) workspace_bytes: usize,
     pub(super) qsa_ring_slot_bytes: usize,
+    pub(super) total_virtual_blocks: usize,
     pub(super) kv_arena: PagedKvArena,
+    pub(super) tiered_kv: Option<TieredKvShared>,
     pub(super) gdn_pool: HybridGdnPool,
     pub(super) k_idx_caches: Vec<DeviceBuffer>,
     pub(super) qsa_raw_k_rings: Vec<DeviceBuffer>,
@@ -500,7 +504,7 @@ pub(super) fn alloc_kv_and_gdn_caches(
     let dcp_size = plan.dcp_size.max(1);
     let dcp_rank = plan.dcp_rank(rank);
     let df_kv_codec = effective_df_kv_codec(plan.kv_codec);
-    let df_kv_per_block = if let Some(meta) = df_meta_early {
+    let mut df_kv_per_block = if let Some(meta) = df_meta_early {
         let df_num_layers = meta[0] as usize;
         let df_kv_heads_total = meta[4] as usize;
         let df_head_dim = meta[5] as usize;
@@ -588,12 +592,25 @@ pub(super) fn alloc_kv_and_gdn_caches(
                 spec_steps,
             )
         })
-        .filter(|r| r.blocks() < budget.total_kv_blocks);
+        .filter(|r| {
+            let cap_blocks = if plan.host_kv.active_sparse_enabled() {
+                plan.host_kv
+                    .total_virtual_blocks
+                    .max(budget.total_kv_blocks)
+            } else {
+                budget.total_kv_blocks
+            };
+            let table_bytes =
+                spec_rbuf_nmax * (plan.max_context.div_ceil(block_size as usize) + 1) * 4;
+            let reserved = r.blocks() * df_kv_per_block + table_bytes + max_step_tokens * 4 + 65536;
+            r.blocks() < cap_blocks && reserved * 2 < budget.avail_kv_bytes
+        });
     if let Some(r) = df_ring {
         let table_bytes = spec_rbuf_nmax * (plan.max_context.div_ceil(block_size as usize) + 1) * 4;
         let reserved = r.blocks() * df_kv_per_block + table_bytes + max_step_tokens * 4 + 65536;
         budget.avail_kv_bytes = budget.avail_kv_bytes.saturating_sub(reserved);
         budget.total_per_block -= df_kv_per_block;
+        df_kv_per_block = 0; // Fixed-size sliding ring does not scale with virtual KV blocks.
         budget.total_kv_blocks = (budget.avail_kv_bytes / budget.total_per_block)
             .min(i32::MAX as usize / block_size as usize - 1);
         if rank == 0 {
@@ -606,12 +623,38 @@ pub(super) fn alloc_kv_and_gdn_caches(
         }
     }
     let workspace_bytes = budget.workspace_bytes;
-    let total_kv_blocks = onecat_plan::VramBudget::require_blocks(budget.total_kv_blocks, 64)?;
+    let native_total_kv_blocks =
+        onecat_plan::VramBudget::require_blocks(budget.total_kv_blocks, 64)?;
+    let (kv_arena, tiered_kv, total_virtual_blocks, idx_total_blocks) =
+        alloc_qwen4_kv_arena_and_tiered(
+            sess,
+            &plan.host_kv,
+            budget.avail_kv_bytes,
+            native_total_kv_blocks,
+            num_kv_layers,
+            block_size as usize,
+            local_kv_heads as usize,
+            head_dim as usize,
+            plan.kv_codec,
+            dcp_size,
+            dcp_rank,
+            has_qsa_indexer,
+            qsa_page_size_idx as usize,
+            qsa_indexer_dim as usize,
+            mtp_kv_layers,
+            df_kv_per_block,
+            max_step_tokens,
+            max_batch,
+            rank,
+            stream,
+        )?;
     if rank == 0 {
         info!(
             kv_codec = plan.kv_codec.as_str(),
             dcp_size,
-            total_kv_blocks,
+            total_kv_blocks = idx_total_blocks,
+            l1_hot_kv_blocks = kv_arena.usable_blocks,
+            tiered_active_sparse = tiered_kv.is_some(),
             plan_kv_blocks = plan.vram.num_kv_blocks,
             per_block_kb = budget.total_per_block / 1024,
             avail_kv_mb = budget.avail_kv_bytes / (1024 * 1024),
@@ -622,22 +665,9 @@ pub(super) fn alloc_kv_and_gdn_caches(
             prefill_lane_reserve_mb = prefill_lane_reserve_bytes / (1024 * 1024),
             spec_steps,
             mtp_kv_layers,
-            "budgeted Qwen4 KV cache blocks (exact VRAM audit + DCP + decoupled/dynamic GDN)"
+            "budgeted Qwen4 KV cache blocks (exact VRAM audit + DCP + unified tiered Host KV)"
         );
     }
-
-    let kv_arena = PagedKvArena::alloc_dcp(
-        sess,
-        num_kv_layers,
-        total_kv_blocks,
-        block_size as usize,
-        local_kv_heads as usize,
-        head_dim as usize,
-        plan.kv_codec,
-        dcp_size,
-        dcp_rank,
-        stream,
-    )?;
 
     let mut gdn_pool = HybridGdnPool::alloc(
         sess,
@@ -660,7 +690,7 @@ pub(super) fn alloc_kv_and_gdn_caches(
     }
 
     let idx_cache_bytes = if has_qsa_indexer {
-        total_kv_blocks * (qsa_page_size_idx as usize) * (qsa_indexer_dim as usize) * 2
+        idx_total_blocks * (qsa_page_size_idx as usize) * (qsa_indexer_dim as usize) * 2
     } else {
         0
     };
@@ -679,7 +709,9 @@ pub(super) fn alloc_kv_and_gdn_caches(
         df_ring,
         workspace_bytes,
         qsa_ring_slot_bytes,
+        total_virtual_blocks,
         kv_arena,
+        tiered_kv,
         gdn_pool,
         k_idx_caches,
         qsa_raw_k_rings,

@@ -9,6 +9,7 @@ use anyhow::{Result, bail};
 use crate::accel::{AccelerationProfile, SpecAccelPolicy};
 use crate::config::KvCodecKind;
 use crate::model_config::{ModelConfig, ModelFamily};
+use crate::state_pool_budget::PrefixStateKind;
 
 const DEEPSEEK_EXTRA_EOS: &[i32] = &[1, 128805];
 const MISTRAL5_EXTRA_EOS: &[i32] = &[2];
@@ -48,6 +49,8 @@ pub struct ModelCapabilities {
     /// Whether the family's rank runner implements the L2 pinned-host HiCache KV block (and
     /// recurrent-state) DMA paths that `--hicache-gb` budgets.
     pub supports_l2_hicache: bool,
+    /// Whether the family supports decoupled L2 CPU pinned prefix-state offload (`HostStateSlab`).
+    pub supports_l2_state_offload: bool,
 }
 
 impl ModelFamily {
@@ -67,6 +70,7 @@ impl ModelFamily {
                 bos_prefix: None,
                 fixed_kv_codec: None,
                 supports_l2_hicache: true,
+                supports_l2_state_offload: true,
             },
             Self::Gemma4 => ModelCapabilities {
                 supports_dynamic_k: true,
@@ -80,6 +84,7 @@ impl ModelFamily {
                 bos_prefix: Some("<bos>"),
                 fixed_kv_codec: None,
                 supports_l2_hicache: true,
+                supports_l2_state_offload: false,
             },
             Self::Qwen4Moe => ModelCapabilities {
                 supports_dynamic_k: true,
@@ -93,6 +98,7 @@ impl ModelFamily {
                 bos_prefix: None,
                 fixed_kv_codec: None,
                 supports_l2_hicache: true,
+                supports_l2_state_offload: true,
             },
             Self::DeepseekV41 => ModelCapabilities {
                 supports_dynamic_k: true,
@@ -107,6 +113,7 @@ impl ModelFamily {
                 // MLA compressed KV is always stored INT8 (`flash_v100_mla_dcp_int8_sm70`).
                 fixed_kv_codec: Some(KvCodecKind::Int8PerTokenHead),
                 supports_l2_hicache: false,
+                supports_l2_state_offload: true,
             },
             Self::Inkling2 => ModelCapabilities {
                 supports_dynamic_k: true,
@@ -120,6 +127,7 @@ impl ModelFamily {
                 bos_prefix: None,
                 fixed_kv_codec: None,
                 supports_l2_hicache: true,
+                supports_l2_state_offload: true,
             },
             Self::Mistral5 => ModelCapabilities {
                 supports_dynamic_k: true,
@@ -133,6 +141,7 @@ impl ModelFamily {
                 bos_prefix: Some("<s>"),
                 fixed_kv_codec: None,
                 supports_l2_hicache: true,
+                supports_l2_state_offload: true,
             },
             Self::MuseGlimmer => ModelCapabilities {
                 supports_dynamic_k: true,
@@ -148,6 +157,7 @@ impl ModelFamily {
                 bos_prefix: Some("<|begin_of_text|>"),
                 fixed_kv_codec: None,
                 supports_l2_hicache: true,
+                supports_l2_state_offload: true,
             },
         }
     }
@@ -214,6 +224,12 @@ impl ModelFamily {
         self.capabilities().supports_l2_hicache
     }
 
+    /// Whether the family supports decoupled L2 CPU pinned prefix-state offload (`HostStateSlab`).
+    #[inline]
+    pub const fn supports_l2_state_offload(self) -> bool {
+        self.capabilities().supports_l2_state_offload
+    }
+
     /// Resolves the KV codec this family will actually store for a requested `--kv-codec`.
     ///
     /// A family with a fixed KV layout rejects every codec it cannot store instead of silently
@@ -271,6 +287,24 @@ impl ModelFamily {
 }
 
 impl ModelConfig {
+    /// Declarative semantic classification of this model's non-KV prefix state.
+    #[inline]
+    pub fn prefix_state_kind(&self) -> PrefixStateKind {
+        match self.family {
+            ModelFamily::Gemma4 => PrefixStateKind::None,
+            ModelFamily::Qwen35Dense | ModelFamily::Qwen4Moe | ModelFamily::Mistral5 => {
+                if self.num_gdn_layers() > 0 {
+                    PrefixStateKind::Recurrent
+                } else {
+                    PrefixStateKind::None
+                }
+            }
+            ModelFamily::DeepseekV41 => PrefixStateKind::Recurrent,
+            ModelFamily::MuseGlimmer => PrefixStateKind::SlidingWindow,
+            ModelFamily::Inkling2 => PrefixStateKind::HybridRecurrentAndSwa,
+        }
+    }
+
     /// Returns `true` when this model maintains recurrent prefix-cache snapshot state
     /// (GDN linear-attention layers or family-declared non-GDN recurrent state such as SConv).
     #[inline]

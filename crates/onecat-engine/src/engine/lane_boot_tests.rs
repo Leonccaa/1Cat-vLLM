@@ -41,6 +41,8 @@ fn dummy_step(num_seqs: i32, is_pure_decode: bool) -> ScheduledWork {
         tail_saves: Vec::new(),
         hicache_evict_ops: Vec::new(),
         hicache_prefetch_ops: Vec::new(),
+        state_l2_demote_ops: Vec::new(),
+        state_l2_promote_ops: Vec::new(),
         ngram_prefix_seeds: Vec::new(),
         penalty_csr: None,
     })
@@ -76,6 +78,8 @@ fn dummy_mtp(num_seqs: i32, mtp_steps: i32) -> ScheduledWork {
         tail_saves: Vec::new(),
         hicache_evict_ops: Vec::new(),
         hicache_prefetch_ops: Vec::new(),
+        state_l2_demote_ops: Vec::new(),
+        state_l2_promote_ops: Vec::new(),
     })
 }
 

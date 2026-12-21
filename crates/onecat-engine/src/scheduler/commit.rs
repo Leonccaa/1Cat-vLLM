@@ -209,6 +209,7 @@ impl ContinuousScheduler {
         }
         let hicache_evict_ops = self.kv_pool.take_evict_ops();
         let hicache_prefetch_ops = std::mem::take(&mut self.pending_hicache_prefetch);
+        let (state_l2_demote_ops, state_l2_promote_ops) = self.take_state_l2_ops();
         let (sampling, seeds) = if all_pure_greedy {
             (Vec::new(), Vec::new())
         } else {
@@ -257,6 +258,8 @@ impl ContinuousScheduler {
             tail_saves: self.take_tail_saves(),
             hicache_evict_ops,
             hicache_prefetch_ops,
+            state_l2_demote_ops,
+            state_l2_promote_ops,
         })
     }
 
@@ -270,6 +273,7 @@ impl ContinuousScheduler {
         for &pin_hash in &scheduled.pinned_restore_hashes {
             self.unpin_hybrid_hash(pin_hash);
         }
+        self.release_tail_save_pins(&scheduled.tail_saves);
         if let Some(ref mut hc) = self.hybrid_cache {
             for &(_, _, dst_prefix_slot, _, _) in &scheduled.pending_gdn_saves {
                 hc.recycle_gdn_slot(dst_prefix_slot);
@@ -510,6 +514,7 @@ impl ContinuousScheduler {
         for &pin_hash in &scheduled.pinned_restore_hashes {
             self.unpin_hybrid_hash(pin_hash);
         }
+        self.release_tail_save_pins(&scheduled.tail_saves);
 
         for (i, meta) in scheduled.seqs.iter().enumerate() {
             let Some(seq) = self.running.iter_mut().find(|s| s.req.id == meta.seq_id) else {
@@ -880,6 +885,7 @@ impl ContinuousScheduler {
             self.kv_pool
                 .unpin_hicache_prefetch_ops(&scheduled.hicache_prefetch_ops);
         }
+        self.release_tail_save_pins(&scheduled.tail_saves);
 
         for i in 0..b {
             let cand_slice = &scheduled.round.out_state_slots[i * k1..(i + 1) * k1];
@@ -1069,6 +1075,7 @@ impl ContinuousScheduler {
             self.kv_pool
                 .unpin_hicache_prefetch_ops(&scheduled.hicache_prefetch_ops);
         }
+        self.release_tail_save_pins(&scheduled.tail_saves);
 
         for i in 0..b {
             let cand_slice = &scheduled.round.out_state_slots[i * k1..(i + 1) * k1];

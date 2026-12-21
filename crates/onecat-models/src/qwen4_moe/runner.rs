@@ -78,6 +78,9 @@ impl ModelRunner for Qwen4MoeRank {
         }
 
         self.step_io.upload_step(input, |s| s, stream)?;
+        if let Some(ref mut sc_tkv) = self.tiered_scratch {
+            sc_tkv.stage_query_start_loc(&input.query_start_loc);
+        }
         if !input.rope_pos_deltas.is_empty() && input.rope_pos_deltas.iter().any(|&d| d != 0) {
             for s in 0..num_seqs {
                 let delta = input.rope_pos_deltas.get(s).copied().unwrap_or(0);
@@ -137,7 +140,7 @@ impl ModelRunner for Qwen4MoeRank {
         }
         let dims = self.step_io.prepare_decode_graph_capture(
             bucket_size,
-            self.shared.kv_arena.dummy_block,
+            self.active_dummy_kv_block(),
             self.shared.kv_arena.block_size,
             dummy_gdn,
             self.shared.graph_max_kv_len,
@@ -172,7 +175,7 @@ impl ModelRunner for Qwen4MoeRank {
         self.zero_recurrent_slots(&input.reset_state_slots, stream)?;
         self.flush_pending_gdn_replays(sess, &input.state_slots, stream)?;
 
-        let dummy_kv = self.shared.kv_arena.dummy_block;
+        let dummy_kv = self.active_dummy_kv_block();
         let block_size = self.shared.kv_arena.block_size;
         let dummy_slot = dummy_kv * block_size;
         let dummy_gdn = self.shared.gdn_pool.dummy_slot;
@@ -394,7 +397,11 @@ impl ModelRunner for Qwen4MoeRank {
     }
 
     fn usable_kv_blocks(&self) -> usize {
-        self.shared.kv_arena.usable_blocks
+        self.usable_kv_blocks_impl()
+    }
+
+    fn l1_hot_kv_blocks(&self) -> usize {
+        self.l1_hot_kv_blocks_impl()
     }
 
     fn usable_gdn_slots(&self) -> usize {
@@ -581,6 +588,42 @@ impl ModelRunner for Qwen4MoeRank {
         self.kv_host_bytes_per_block_impl()
     }
 
+    fn init_hicache_packer(&mut self, sess: &Session, stream: OnecatStream) -> Result<()> {
+        self.shared.kv_arena.init_page_first_packer(sess, stream)
+    }
+
+    fn evict_kv_blocks_batch_to_host_async(
+        &self,
+        ops: &[(usize, HostMutPtr)],
+        dma_stream: OnecatStream,
+        done_event: &Event,
+    ) -> Result<usize> {
+        self.evict_kv_blocks_batch_to_host_async_impl(ops, dma_stream, done_event)
+    }
+
+    fn prefetch_kv_blocks_batch_from_host_async(
+        &self,
+        ops: &[(HostPtr, usize)],
+        dma_stream: OnecatStream,
+        done_event: &Event,
+    ) -> Result<usize> {
+        self.prefetch_kv_blocks_batch_from_host_async_impl(ops, dma_stream, done_event)
+    }
+
+    fn sync_tiered_kv_state(
+        &mut self,
+        sess: &Session,
+        dirty_generations: &[(i32, u64)],
+        overflow_active: bool,
+        stream: OnecatStream,
+    ) -> Result<()> {
+        self.sync_tiered_kv_state_impl(sess, dirty_generations, overflow_active, stream)
+    }
+
+    fn tiered_kv_overflow_active(&self) -> bool {
+        self.tiered_kv_overflow_active_impl()
+    }
+
     fn evict_kv_block_to_host_async(
         &self,
         block_id: usize,
@@ -677,7 +720,7 @@ impl ModelRunner for Qwen4MoeRank {
         }
         let step = build_dummy_embed_step(
             token_ids,
-            self.shared.kv_arena.dummy_block,
+            self.active_dummy_kv_block(),
             self.shared.kv_arena.block_size,
             self.shared.gdn_pool.dummy_slot,
         )?;

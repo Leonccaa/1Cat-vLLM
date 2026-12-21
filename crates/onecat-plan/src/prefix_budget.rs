@@ -1,10 +1,11 @@
 // SPDX-License-Identifier: LicenseRef-MITNC-1.0
 // Copyright (c) 2025-2026 1CatAI and contributors
 //! Shared GPU snapshot sizing for preflight and post-load allocation.
-use crate::vram_budget::{GIB, MIB, TIGHT_POST_BASE_BYTES};
+//! Delegates directly to [`crate::state_pool_budget::compute_unified_prefix_state_slots`].
+use crate::state_pool_budget::compute_unified_prefix_state_slots;
 
-/// Returns (slots, bytes per rank). The configured ratio is an upper bound, including
-/// when trying to cover all warm streams. Context and KV floors always take priority.
+/// Returns `(slots, bytes per rank)`. Context and KV floors always take priority, while
+/// honoring `--prefix-state-vram-ratio` without silently clipping at `free / 4`.
 pub fn compute_dynamic_prefix_gdn_slots_plan(
     enable_prefix_cache: bool,
     num_gdn_layers: usize,
@@ -14,45 +15,23 @@ pub fn compute_dynamic_prefix_gdn_slots_plan(
     min_kv_bytes: u64,
     prefix_ratio: f32,
 ) -> (usize, u64) {
-    if !enable_prefix_cache
-        || num_gdn_layers == 0
-        || gdn_slot_bytes == 0
-        || free_vram_after_base == 0
-    {
+    if num_gdn_layers == 0 {
         return (0, 0);
     }
-    const MIN_BUDGET: u64 = 384 * MIB;
-    const MAX_BUDGET: u64 = 4 * GIB;
-    let kv_safe_cap = free_vram_after_base / 4;
-    let ctx_safe_cap = if min_kv_bytes > 0 {
-        free_vram_after_base.saturating_sub(min_kv_bytes)
-    } else {
-        kv_safe_cap
-    };
-    let ratio_cap = (free_vram_after_base as f64 * f64::from(prefix_ratio)) as u64;
-    let hard_cap = kv_safe_cap.min(ctx_safe_cap).min(ratio_cap);
-    let base_budget = (free_vram_after_base / 5)
-        .clamp(MIN_BUDGET, MAX_BUDGET)
-        .min(hard_cap);
-    let max_slots = if free_vram_after_base < TIGHT_POST_BASE_BYTES {
-        max_batch.saturating_mul(2).clamp(8, 256)
-    } else {
-        max_batch.saturating_mul(6).clamp(64, 256)
-    };
-    let base_slots = ((base_budget / gdn_slot_bytes) as usize).min(max_slots);
-    let desired_warm = max_batch.saturating_add(2).min(max_slots);
-    let max_safe_slots = ((hard_cap / gdn_slot_bytes) as usize).min(max_slots);
-    let slots = if base_slots < desired_warm && max_safe_slots > base_slots {
-        desired_warm.min(max_safe_slots)
-    } else {
-        base_slots
-    };
-    (slots, (slots as u64).saturating_mul(gdn_slot_bytes))
+    compute_unified_prefix_state_slots(
+        enable_prefix_cache,
+        gdn_slot_bytes,
+        free_vram_after_base,
+        max_batch,
+        min_kv_bytes,
+        prefix_ratio,
+    )
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::vram_budget::{GIB, MIB};
 
     #[test]
     fn ratio_limits_warm_promotion_without_relaxing_kv_floor() {

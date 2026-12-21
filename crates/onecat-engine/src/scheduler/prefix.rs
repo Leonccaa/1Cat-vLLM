@@ -23,8 +23,8 @@ use super::{ContinuousScheduler, SchedulePolicy};
 /// `prefix_state_slots` pool without self-eviction or chunk chopping.
 pub(crate) const DEFAULT_HYBRID_RETENTION_INTERVAL_TOKENS: usize = 8_192;
 
-/// Hard upper bound on total state checkpoint slots (periodic + replay) per single prompt so
-/// multiple long documents remain co-resident in the finite prefix-state pool.
+/// Hard upper bound on total state checkpoint slots (periodic + replay) per single prompt
+/// (prevents a single multi-hundred-K prompt from consuming the entire pool).
 const MAX_CHECKPOINT_SLOTS_PER_PROMPT: usize = 16;
 
 /// Minimum distance (in tokens) between a periodic checkpoint and `cached_tokens`, `replay`,
@@ -305,14 +305,43 @@ impl ContinuousScheduler {
         self.prefix_cache_lookups
     }
 
-    /// Drains detached state-checkpoint evictions from `HybridPrefixCache` and executes FlashStates
-    /// Unit Eviction in `PagedKvPool` to immediately reclaim exclusive unpinned KV tails.
+    /// Drains detached state-checkpoint evictions from `HybridPrefixCache`:
+    /// - When decoupled Premix L2 State Tier (`l2_state_cache`) is active, demotes GPU L1 slots
+    ///   into CPU L2 (`pending_state_l2_demotes`) while keeping ALL GPU L1 KV blocks warm in
+    ///   `UnifiedRadixCache` (zero KV eviction, zero KV PCIe traffic). Only if L2 itself evicts
+    ///   an unmirrored cold entry does `PagedKvPool` execute FlashStates Unit Eviction on it.
+    /// - When L2 State Tier is disabled (`--hicache-gb 0`), immediately executes FlashStates Unit
+    ///   Eviction in `PagedKvPool`.
     pub(super) fn sync_state_unit_evictions(&mut self, allow_l2_offload: bool) {
         let detached = match self.hybrid_cache.as_mut() {
             Some(hc) => hc.drain_detached_evictions(),
             None => return,
         };
         for ev in detached {
+            if allow_l2_offload
+                && let Some(ref mut l2_st) = self.l2_state_cache
+                && let HybridStateKind::GdnSlot(slot) = ev.state
+                && slot >= 0
+            {
+                let (demote_op, truly_evicted_hash) = l2_st.record_demote(
+                    ev.block_hash,
+                    ev.token_count,
+                    ev.rebuild_tokens,
+                    ev.is_fork,
+                    slot as usize,
+                );
+                if let Some(op) = demote_op {
+                    self.pending_state_l2_demotes.push(op);
+                }
+                if let Some(evicted_l2_hash) = truly_evicted_hash {
+                    self.kv_pool.reclaim_unit_evicted_state(
+                        evicted_l2_hash,
+                        &HybridStateKind::GdnSlot(-1),
+                        false,
+                    );
+                }
+                continue;
+            }
             self.kv_pool
                 .reclaim_unit_evicted_state(ev.block_hash, &ev.state, allow_l2_offload);
         }
@@ -325,7 +354,7 @@ impl ContinuousScheduler {
         }
         let has_l2 = self.kv_pool.has_hicache();
         if let Some(ref mut hc) = self.hybrid_cache {
-            for h in evicted {
+            for &h in &evicted {
                 if let Some(removed) = hc.invalidate_hash(h)
                     && has_l2
                 {
@@ -340,6 +369,11 @@ impl ContinuousScheduler {
                         _ => {}
                     }
                 }
+            }
+        }
+        if !has_l2 && let Some(ref mut l2_st) = self.l2_state_cache {
+            for &h in &evicted {
+                l2_st.invalidate(h);
             }
         }
         self.sync_state_unit_evictions(true);
@@ -394,8 +428,10 @@ impl ContinuousScheduler {
             return 0;
         }
         if let Some(ref hc) = self.hybrid_cache {
+            let l2_st = self.l2_state_cache.as_ref();
             for m in (1..=resident.len()).rev() {
-                if hc.contains(resident[m - 1]) {
+                let h = resident[m - 1];
+                if hc.contains(h) || l2_st.is_some_and(|st| st.contains(h)) {
                     return m;
                 }
             }
@@ -861,6 +897,78 @@ impl ContinuousScheduler {
                         _ => None,
                     })
             });
+            let l1_matched_blocks = hit.map_or(0, |(b, _, _)| b);
+            // Premix L2-State lookup: KV blocks are ALREADY warm in GPU L1, while the state
+            // snapshot was demoted to CPU L2. If L2 state beats L1 GPU state, promote the state
+            // slot via `StateL2PromoteOp` (0.2-7 ms H2D, 0 KV copies) and skip full prefill!
+            let l2_state_hit = self
+                .l2_state_cache
+                .as_ref()
+                .and_then(|st| st.lookup_longest_prefix(resident, bs))
+                .filter(|&(mb, _, _)| mb > l1_matched_blocks);
+            if let Some((l2_blocks, l2_hash, l2_entry)) = l2_state_hit {
+                if let Some(ref mut l2_st) = self.l2_state_cache {
+                    l2_st.set_protected_hash(Some(l2_hash));
+                }
+                let dst_slot_opt = self
+                    .hybrid_cache
+                    .as_mut()
+                    .and_then(HybridPrefixCache::alloc_checkpoint_slot);
+                if let Some(dst_slot) = dst_slot_opt {
+                    self.sync_state_unit_evictions(true);
+                    let m =
+                        self.register_kv_prefix(seq_id, prompt_tokens, images, tenant, l2_blocks)?;
+                    let promote_op = if m.cached_blocks == l2_blocks && m.cached_tokens > 0 {
+                        self.l2_state_cache
+                            .as_mut()
+                            .and_then(|st| st.plan_promote(l2_hash, dst_slot as usize))
+                    } else {
+                        None
+                    };
+                    if let Some(ref mut l2_st) = self.l2_state_cache {
+                        l2_st.set_protected_hash(None);
+                    }
+                    if let Some(promote_op) = promote_op {
+                        self.pending_state_l2_promotes.push(promote_op);
+                        let (targets, periodic, splits) = self.plan_hybrid_checkpoints(
+                            prompt_tokens.len(),
+                            bs,
+                            m.cached_tokens,
+                            &split_boundaries,
+                        );
+                        if let Some(ref mut hc) = self.hybrid_cache {
+                            touch_resident_ancestors(hc, resident, l2_blocks, bs);
+                            hc.insert_checkpoint_with_meta(
+                                l2_hash,
+                                m.cached_tokens,
+                                HybridStateKind::GdnSlot(dst_slot),
+                                onecat_kv::CheckpointTier::Endpoint,
+                                l2_entry.is_fork,
+                                l2_entry.rebuild_tokens,
+                            );
+                            hc.pin(l2_hash);
+                        }
+                        self.kv_pool.attach_state_anchor(l2_hash);
+                        self.sync_state_unit_evictions(true);
+                        self.prefix_cache_hits += 1;
+                        self.prefix_cache_hit_tokens += m.cached_tokens as u64;
+                        return Ok(AdmittedPrefixPlan {
+                            cached_tokens: m.cached_tokens,
+                            needs_gdn_reset: false,
+                            pending_gdn_restore: Some((dst_slot, l2_hash)),
+                            checkpoint_targets: targets,
+                            periodic_checkpoints: periodic,
+                            split_checkpoints: splits,
+                        });
+                    }
+                    if let Some(ref mut hc) = self.hybrid_cache {
+                        hc.recycle_gdn_slot(dst_slot);
+                    }
+                    self.kv_pool.free_sequence(seq_id);
+                } else if let Some(ref mut l2_st) = self.l2_state_cache {
+                    l2_st.set_protected_hash(None);
+                }
+            }
             if let Some((matched_blocks, src_slot, boundary_hash)) = hit {
                 let m =
                     self.register_kv_prefix(seq_id, prompt_tokens, images, tenant, matched_blocks)?;

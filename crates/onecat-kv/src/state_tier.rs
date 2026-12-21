@@ -1,0 +1,374 @@
+// SPDX-License-Identifier: LicenseRef-MITNC-1.0
+// Copyright (c) 2025-2026 1CatAI and contributors
+// 1CatRT V2 — Decoupled L2 CPU Warm Prefix-State Tier (`L2StateCache`).
+//
+// Implements Premix (`RadixGraph`) L1-KV / L2-State decoupling with zero-copy mirroring:
+//   - When GPU L1 prefix state slots fill while GPU KV still has ample free capacity, state
+//     snapshots demote independently into L2 CPU pinned RAM (`StateL2DemoteOp`) WITHOUT
+//     unit-evicting 30K-100K warm GPU KV blocks.
+//   - Promoted states (`StateL2PromoteOp`) keep their clean mirror in L2 so a subsequent L1
+//     eviction is an O(1) zero-copy metadata transition (`zero_copy_demotes`).
+//   - Eviction within L2 uses the shared MARCONI / FlashStates GreedyDual-Size + Aging score
+//     (`prefill_cost_units`), only triggering true `UnifiedRadixCache` detachment when L2 itself
+//     evicts an entry.
+
+use std::collections::{HashMap, VecDeque};
+
+use crate::prefix_policy::prefill_cost_units;
+
+/// Async D2H operation demoting a GPU L1 prefix state slot into a bounded L2 CPU host state slot.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct StateL2DemoteOp {
+    pub block_hash: u64,
+    pub src_l1_slot: usize,
+    pub l2_state_slot: usize,
+}
+
+/// Async H2D operation promoting a warm L2 CPU host state into a freshly allocated GPU L1 slot.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct StateL2PromoteOp {
+    pub block_hash: u64,
+    pub l2_state_slot: usize,
+    pub dst_l1_slot: usize,
+}
+
+/// Telemetry snapshot for [`L2StateCache`].
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct L2StateMetrics {
+    pub capacity: usize,
+    pub used: usize,
+    pub demotes: u64,
+    pub zero_copy_demotes: u64,
+    pub promotes: u64,
+    pub hits: u64,
+    pub evictions: u64,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct L2StateEntry {
+    pub l2_state_slot: usize,
+    pub token_count: usize,
+    pub rebuild_tokens: usize,
+    pub is_fork: bool,
+    pub hit_count: u32,
+    pub lru_tick: u64,
+    pub cost_priority: f64,
+    /// True when the state is mirrored in GPU L1 (still resident in L1); false when L2 is the
+    /// sole remaining owner of this state anchor (`L2HostOnly`).
+    pub mirrored_in_l1: bool,
+}
+
+/// Bounded L2 CPU warm prefix-state directory decoupled from L2 KV eviction.
+pub struct L2StateCache {
+    capacity: usize,
+    free_slots: VecDeque<usize>,
+    entries: HashMap<u64, L2StateEntry>,
+    tick: u64,
+    aging_clock: f64,
+    protected_hash: Option<u64>,
+    demotes: u64,
+    zero_copy_demotes: u64,
+    promotes: u64,
+    hits: u64,
+    evictions: u64,
+}
+
+impl L2StateCache {
+    pub fn new(capacity: usize) -> Self {
+        let free_slots = (0..capacity).collect();
+        Self {
+            capacity,
+            free_slots,
+            entries: HashMap::with_capacity(capacity.min(4096)),
+            tick: 0,
+            aging_clock: 0.0,
+            protected_hash: None,
+            demotes: 0,
+            zero_copy_demotes: 0,
+            promotes: 0,
+            hits: 0,
+            evictions: 0,
+        }
+    }
+
+    #[inline]
+    pub fn capacity(&self) -> usize {
+        self.capacity
+    }
+
+    #[inline]
+    pub fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    #[inline]
+    pub fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+
+    #[inline]
+    pub fn contains(&self, block_hash: u64) -> bool {
+        self.entries.contains_key(&block_hash)
+    }
+
+    #[inline]
+    pub fn get(&self, block_hash: u64) -> Option<&L2StateEntry> {
+        self.entries.get(&block_hash)
+    }
+
+    #[inline]
+    pub fn metrics(&self) -> L2StateMetrics {
+        L2StateMetrics {
+            capacity: self.capacity,
+            used: self.entries.len(),
+            demotes: self.demotes,
+            zero_copy_demotes: self.zero_copy_demotes,
+            promotes: self.promotes,
+            hits: self.hits,
+            evictions: self.evictions,
+        }
+    }
+
+    fn next_tick(&mut self) -> u64 {
+        self.tick = self.tick.wrapping_add(1);
+        self.tick
+    }
+
+    /// Records an L1 GPU state eviction demoting into L2 CPU host memory.
+    ///
+    /// Returns `(demote_dma_op, truly_evicted_l2_hash)`:
+    /// - If `block_hash` is already cleanly mirrored in L2, transitions `mirrored_in_l1 = false`
+    ///   with **zero PCIe D2H copy** (`demote_dma_op == None`).
+    /// - Otherwise allocates an L2 slot (evicting the lowest MARCONI-cost entry when full,
+    ///   returning its `block_hash` for true `UnifiedRadixCache` detachment) and emits
+    ///   `Some(StateL2DemoteOp)`.
+    pub fn record_demote(
+        &mut self,
+        block_hash: u64,
+        token_count: usize,
+        rebuild_tokens: usize,
+        is_fork: bool,
+        src_l1_slot: usize,
+    ) -> (Option<StateL2DemoteOp>, Option<u64>) {
+        if self.capacity == 0 {
+            return (None, Some(block_hash));
+        }
+        let t = self.next_tick();
+        let clock = self.aging_clock;
+        if let Some(existing) = self.entries.get_mut(&block_hash) {
+            existing.mirrored_in_l1 = false;
+            existing.token_count = existing.token_count.max(token_count);
+            existing.rebuild_tokens = existing.rebuild_tokens.max(rebuild_tokens);
+            existing.is_fork |= is_fork;
+            existing.lru_tick = t;
+            existing.cost_priority = clock
+                + prefill_cost_units(
+                    existing.rebuild_tokens,
+                    existing.is_fork,
+                    existing.hit_count,
+                );
+            self.zero_copy_demotes = self.zero_copy_demotes.saturating_add(1);
+            return (None, None);
+        }
+
+        let mut evicted_hash = None;
+        let l2_state_slot = match self.free_slots.pop_front() {
+            Some(s) => s,
+            None => {
+                let Some((victim_hash, victim_slot)) = self.evict_one_by_cost() else {
+                    return (None, Some(block_hash));
+                };
+                // Only tell UnifiedRadixCache to detach the anchor if the victim is NOT still
+                // resident in GPU L1 (an entry mirrored in L1 keeps its live L1 anchor).
+                evicted_hash = victim_hash;
+                victim_slot
+            }
+        };
+
+        let cost_priority =
+            self.aging_clock + prefill_cost_units(rebuild_tokens.max(token_count), is_fork, 1);
+        self.entries.insert(
+            block_hash,
+            L2StateEntry {
+                l2_state_slot,
+                token_count,
+                rebuild_tokens: rebuild_tokens.max(token_count),
+                is_fork,
+                hit_count: 1,
+                lru_tick: t,
+                cost_priority,
+                mirrored_in_l1: false,
+            },
+        );
+        self.demotes = self.demotes.saturating_add(1);
+        (
+            Some(StateL2DemoteOp {
+                block_hash,
+                src_l1_slot,
+                l2_state_slot,
+            }),
+            evicted_hash,
+        )
+    }
+
+    /// Plans an H2D promotion from L2 CPU warm state into freshly allocated GPU `dst_l1_slot`.
+    /// Leaves the clean host copy mirrored (`mirrored_in_l1 = true`) for O(1) future re-demotion.
+    pub fn plan_promote(
+        &mut self,
+        block_hash: u64,
+        dst_l1_slot: usize,
+    ) -> Option<StateL2PromoteOp> {
+        let t = self.next_tick();
+        let clock = self.aging_clock;
+        let entry = self.entries.get_mut(&block_hash)?;
+        entry.mirrored_in_l1 = true;
+        entry.hit_count = entry.hit_count.saturating_add(1);
+        entry.lru_tick = t;
+        entry.cost_priority =
+            clock + prefill_cost_units(entry.rebuild_tokens, entry.is_fork, entry.hit_count);
+        let l2_state_slot = entry.l2_state_slot;
+        self.promotes = self.promotes.saturating_add(1);
+        self.hits = self.hits.saturating_add(1);
+        Some(StateL2PromoteOp {
+            block_hash,
+            l2_state_slot,
+            dst_l1_slot,
+        })
+    }
+
+    /// Finds the longest prefix inside `resident_hashes` (KV blocks already resident in GPU L1)
+    /// that has a warm state snapshot in `L2StateCache`. Uses O(`entries.len()`) direct probing
+    /// when `resident_hashes.len() > 2 * entries.len()`.
+    pub fn lookup_longest_prefix(
+        &self,
+        resident_hashes: &[u64],
+        block_size: usize,
+    ) -> Option<(usize, u64, L2StateEntry)> {
+        if self.entries.is_empty() || resident_hashes.is_empty() {
+            return None;
+        }
+        if block_size > 0 && resident_hashes.len() > self.entries.len().saturating_mul(2) {
+            let mut best: Option<(usize, u64, L2StateEntry)> = None;
+            let mut all_aligned = true;
+            for (&h, &e) in &self.entries {
+                if e.token_count == 0 || !e.token_count.is_multiple_of(block_size) {
+                    all_aligned = false;
+                    break;
+                }
+                let m = e.token_count / block_size;
+                if m >= 1
+                    && m <= resident_hashes.len()
+                    && resident_hashes[m - 1] == h
+                    && best.is_none_or(|(bm, _, _)| m > bm)
+                {
+                    best = Some((m, h, e));
+                }
+            }
+            if all_aligned {
+                return best;
+            }
+        }
+        (1..=resident_hashes.len()).rev().find_map(|m| {
+            let h = resident_hashes[m - 1];
+            self.entries.get(&h).copied().map(|e| (m, h, e))
+        })
+    }
+
+    /// Invalidates `block_hash` when its underlying KV block is permanently evicted from GPU L1
+    /// (and not promoted into L2 KV HiCache), reclaiming its host state slot immediately.
+    pub fn invalidate(&mut self, block_hash: u64) -> bool {
+        if let Some(removed) = self.entries.remove(&block_hash) {
+            self.free_slots.push_back(removed.l2_state_slot);
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Protects `hash` from L2 eviction during an in-progress L1 slot allocation + promotion.
+    #[inline]
+    pub fn set_protected_hash(&mut self, hash: Option<u64>) {
+        self.protected_hash = hash;
+    }
+
+    /// Evicts the lowest MARCONI-cost entry in L2. Returns `(detach_hash_opt, freed_slot)` where
+    /// `detach_hash_opt` is `Some(hash)` ONLY if L2 was the sole owner (`!mirrored_in_l1`).
+    fn evict_one_by_cost(&mut self) -> Option<(Option<u64>, usize)> {
+        let protected = self.protected_hash;
+        let (&victim_hash, &victim_entry) = self
+            .entries
+            .iter()
+            .filter(|&(&h, _)| Some(h) != protected)
+            .min_by(|(_, a), (_, b)| {
+                // Prefer reclaiming entries still mirrored in L1 first (0 radix detachment),
+                // then lowest MARCONI cost_priority, then oldest lru_tick.
+                b.mirrored_in_l1
+                    .cmp(&a.mirrored_in_l1)
+                    .then_with(|| a.cost_priority.total_cmp(&b.cost_priority))
+                    .then_with(|| a.lru_tick.cmp(&b.lru_tick))
+            })?;
+        if victim_entry.cost_priority.is_finite() {
+            self.aging_clock = self.aging_clock.max(victim_entry.cost_priority);
+        }
+        self.entries.remove(&victim_hash);
+        self.evictions = self.evictions.saturating_add(1);
+        let detach = (!victim_entry.mirrored_in_l1).then_some(victim_hash);
+        Some((detach, victim_entry.l2_state_slot))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn demote_promote_zero_copy_mirror_and_marconi_eviction() {
+        let mut l2 = L2StateCache::new(2);
+        // Demote short 4K prompt (slot 10) and long 64K prompt (slot 11).
+        let (op_short, ev0) = l2.record_demote(0x100, 4096, 4096, false, 10);
+        assert!(ev0.is_none());
+        let op_short = op_short.unwrap();
+        assert_eq!(op_short.src_l1_slot, 10);
+        assert_eq!(op_short.l2_state_slot, 0);
+
+        let (op_long, ev1) = l2.record_demote(0x200, 65_536, 65_536, false, 11);
+        assert!(ev1.is_none());
+        assert_eq!(op_long.unwrap().l2_state_slot, 1);
+
+        // Promote long 64K prompt back to GPU L1 -> keeps clean mirror in L2!
+        let prom = l2.plan_promote(0x200, 12).unwrap();
+        assert_eq!(prom.l2_state_slot, 1);
+        assert_eq!(prom.dst_l1_slot, 12);
+
+        // Re-demoting 0x200 from L1 -> 0 PCIe bytes copied!
+        let (re_op, re_ev) = l2.record_demote(0x200, 65_536, 65_536, false, 12);
+        assert!(re_op.is_none());
+        assert!(re_ev.is_none());
+        assert_eq!(l2.metrics().zero_copy_demotes, 1);
+
+        // Demoting a 3rd 32K prompt must evict the low-FLOP 4K entry (0x100), protecting 64K (0x200)!
+        let (op3, evicted) = l2.record_demote(0x300, 32_768, 32_768, false, 13);
+        assert_eq!(evicted, Some(0x100));
+        assert_eq!(op3.unwrap().l2_state_slot, 0);
+        assert!(l2.contains(0x200));
+        assert!(l2.contains(0x300));
+        assert!(!l2.contains(0x100));
+    }
+
+    #[test]
+    fn longest_prefix_lookup_handles_large_resident_slices_and_invalidation() {
+        let mut l2 = L2StateCache::new(4);
+        let hashes: Vec<u64> = (1..=64).collect();
+        let _ = l2.record_demote(hashes[15], 16 * 16, 16 * 16, true, 1);
+        let _ = l2.record_demote(hashes[47], 48 * 16, 48 * 16, false, 2);
+
+        let (matched, h, _) = l2.lookup_longest_prefix(&hashes, 16).unwrap();
+        assert_eq!(matched, 48);
+        assert_eq!(h, hashes[47]);
+
+        assert!(l2.invalidate(hashes[47]));
+        let (matched2, h2, _) = l2.lookup_longest_prefix(&hashes, 16).unwrap();
+        assert_eq!(matched2, 16);
+        assert_eq!(h2, hashes[15]);
+    }
+}

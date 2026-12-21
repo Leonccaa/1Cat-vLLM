@@ -170,6 +170,11 @@ pub struct SchedulerPolicyConfig {
     /// Cap private lane scratch while keeping the main prefill chunk unchanged.
     #[serde(default)]
     pub compact_prefill_lane: bool,
+    /// Auto-enable lazy-pinned L2 CPU warm prefix-state pool when `--hicache-gb` is omitted
+    /// (zero startup pinning, strictly bounded by container/PLE-safe available host RAM;
+    /// explicitly disabled when the user passes `--hicache-gb 0`).
+    #[serde(default = "default_auto_l2_state_pool")]
+    pub auto_l2_state_pool: bool,
 }
 
 fn default_schedule_conservativeness() -> f32 {
@@ -178,6 +183,10 @@ fn default_schedule_conservativeness() -> f32 {
 
 fn default_prefix_state_vram_ratio() -> f32 {
     DEFAULT_PREFIX_STATE_VRAM_RATIO
+}
+
+fn default_auto_l2_state_pool() -> bool {
+    true
 }
 
 impl Default for SchedulerPolicyConfig {
@@ -190,6 +199,7 @@ impl Default for SchedulerPolicyConfig {
             prefix_state_vram_ratio: DEFAULT_PREFIX_STATE_VRAM_RATIO,
             pd_role: PdRole::Colocated,
             compact_prefill_lane: false,
+            auto_l2_state_pool: true,
         }
     }
 }

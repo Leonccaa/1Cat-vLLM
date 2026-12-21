@@ -69,11 +69,14 @@ impl HybridCheckpointLevel {
     }
 }
 
-/// Evicted state checkpoint queued for FlashStates Unit Eviction in `UnifiedRadixCache`.
+/// Evicted state checkpoint queued for Premix L2 demotion or FlashStates Unit Eviction.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DetachedStateEviction {
     pub block_hash: u64,
     pub state: HybridStateKind,
+    pub token_count: usize,
+    pub rebuild_tokens: usize,
+    pub is_fork: bool,
 }
 
 /// Snapshot of state-checkpoint tier occupancy, policy settings, and FlashStates eviction metrics.

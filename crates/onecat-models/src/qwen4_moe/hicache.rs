@@ -191,11 +191,9 @@ impl Qwen4MoeRank {
         layout: &Qwen4KvBlockHostLayout,
     ) -> Result<()> {
         let sh = &self.shared;
-        if block_id >= sh.kv_arena.usable_blocks {
-            bail!(
-                "Qwen4MoeRank::{op_name}: block_id {block_id} >= usable_blocks {}",
-                sh.kv_arena.usable_blocks
-            );
+        let usable = self.usable_kv_blocks_impl();
+        if block_id >= usable {
+            bail!("Qwen4MoeRank::{op_name}: block_id {block_id} >= usable_blocks {usable}");
         }
         let idx_end = (block_id + 1).saturating_mul(layout.qsa_idx_block_bytes);
         for (li, k_idx) in sh
@@ -214,6 +212,126 @@ impl Qwen4MoeRank {
         Ok(())
     }
 
+    pub(super) fn evict_kv_blocks_batch_to_host_async_impl(
+        &self,
+        ops: &[(usize, HostMutPtr)],
+        dma_stream: OnecatStream,
+        done_event: &Event,
+    ) -> Result<usize> {
+        if ops.is_empty() {
+            ops_mem::event_record(done_event, dma_stream)?;
+            return Ok(0);
+        }
+        let sh = &self.shared;
+        let layout = self.kv_block_host_layout();
+        let mut total_bytes = 0usize;
+        if let Some(ref tkv) = sh.tiered_kv
+            && tkv.is_overflow_active()
+        {
+            // Sync `dma_stream` (which already waits on `compute_ready_ev`) AND
+            // `write_behind_stream` before CPU reads from `tkv.host_layers`.
+            ops_mem::stream_sync(dma_stream)?;
+            if let Some(ref sc_tkv) = self.tiered_scratch {
+                sc_tkv.sync_write_behind()?;
+            }
+            for &(block_id, dst_host_buf) in ops {
+                self.validate_kv_block_qsa("evict_kv_blocks_batch", block_id, &layout)?;
+                if dst_host_buf.is_null() {
+                    bail!("Qwen4MoeRank::evict_kv_blocks_batch: dst_host_buf is null");
+                }
+                total_bytes += tkv.copy_virtual_block_host_to_prefix(block_id, dst_host_buf)?;
+            }
+        } else {
+            total_bytes += sh
+                .kv_arena
+                .evict_blocks_batch_to_host_async(ops, dma_stream, done_event)?;
+        }
+        if layout.qsa_idx_bytes > 0 {
+            for &(block_id, dst_host_buf) in ops {
+                self.validate_kv_block_qsa("evict_kv_blocks_batch", block_id, &layout)?;
+                let idx_dev_off = block_id * layout.qsa_idx_block_bytes;
+                for (li, k_idx) in sh
+                    .k_idx_caches
+                    .iter()
+                    .take(layout.qsa_idx_num_layers)
+                    .enumerate()
+                {
+                    let host_off = layout.qsa_idx_offset + li * layout.qsa_idx_block_bytes;
+                    ops_mem::memcpy_d2h_host_async(
+                        dst_host_buf.byte_add(host_off),
+                        DevicePtr::from_buf_offset(k_idx, idx_dev_off),
+                        layout.qsa_idx_block_bytes,
+                        dma_stream,
+                    )?;
+                }
+                total_bytes += layout.qsa_idx_bytes;
+            }
+        }
+        ops_mem::event_record(done_event, dma_stream)?;
+        Ok(total_bytes)
+    }
+
+    pub(super) fn prefetch_kv_blocks_batch_from_host_async_impl(
+        &self,
+        ops: &[(HostPtr, usize)],
+        dma_stream: OnecatStream,
+        done_event: &Event,
+    ) -> Result<usize> {
+        if ops.is_empty() {
+            ops_mem::event_record(done_event, dma_stream)?;
+            return Ok(0);
+        }
+        let sh = &self.shared;
+        let layout = self.kv_block_host_layout();
+        let mut total_bytes = 0usize;
+        if let Some(ref tkv) = sh.tiered_kv
+            && tkv.is_overflow_active()
+        {
+            // Wait for prior compute/evict GPU work before CPU overwrites `tkv.host_layers`.
+            ops_mem::stream_sync(dma_stream)?;
+            if let Some(ref sc_tkv) = self.tiered_scratch {
+                sc_tkv.sync_write_behind()?;
+            }
+            let mut restored_ids = Vec::with_capacity(ops.len());
+            for &(src_host_buf, block_id) in ops {
+                self.validate_kv_block_qsa("prefetch_kv_blocks_batch", block_id, &layout)?;
+                if src_host_buf.is_null() {
+                    bail!("Qwen4MoeRank::prefetch_kv_blocks_batch: src_host_buf is null");
+                }
+                total_bytes += tkv.copy_prefix_to_virtual_block_host(src_host_buf, block_id)?;
+                restored_ids.push(block_id as i32);
+            }
+            tkv.invalidate_virtual_blocks(&sh.kv_arena, &restored_ids, dma_stream)?;
+        } else {
+            total_bytes += sh
+                .kv_arena
+                .prefetch_blocks_batch_from_host_async(ops, dma_stream, done_event)?;
+        }
+        if layout.qsa_idx_bytes > 0 {
+            for &(src_host_buf, block_id) in ops {
+                self.validate_kv_block_qsa("prefetch_kv_blocks_batch", block_id, &layout)?;
+                let idx_dev_off = block_id * layout.qsa_idx_block_bytes;
+                for (li, k_idx) in sh
+                    .k_idx_caches
+                    .iter()
+                    .take(layout.qsa_idx_num_layers)
+                    .enumerate()
+                {
+                    let host_off = layout.qsa_idx_offset + li * layout.qsa_idx_block_bytes;
+                    ops_mem::memcpy_h2d_host_async(
+                        DeviceMutPtr::from_buf_offset(k_idx, idx_dev_off),
+                        src_host_buf.byte_add(host_off),
+                        layout.qsa_idx_block_bytes,
+                        dma_stream,
+                    )?;
+                }
+                total_bytes += layout.qsa_idx_bytes;
+            }
+        }
+        ops_mem::event_record(done_event, dma_stream)?;
+        Ok(total_bytes)
+    }
+
     pub(super) fn evict_kv_block_to_host_async_impl(
         &self,
         block_id: usize,
@@ -221,78 +339,11 @@ impl Qwen4MoeRank {
         dma_stream: OnecatStream,
         done_event: &Event,
     ) -> Result<usize> {
-        let sh = &self.shared;
-        let layout = self.kv_block_host_layout();
-        if layout.qsa_idx_bytes == 0 {
-            return sh.kv_arena.evict_block_to_host_async(
-                block_id,
-                dst_host_buf,
-                dma_stream,
-                done_event,
-            );
-        }
-        self.validate_kv_block_qsa("evict_kv_block_to_host_async", block_id, &layout)?;
-        if dst_host_buf.is_null() {
-            bail!("Qwen4MoeRank::evict_kv_block_to_host_async: dst_host_buf is null");
-        }
-
-        let mut copied_kv = 0usize;
-        if let Some(phys_block) = sh.kv_arena.virtual_to_phys_block(block_id) {
-            let data_off = phys_block * sh.kv_arena.data_bytes_per_block;
-            let scale_off = phys_block * sh.kv_arena.scale_bytes_per_block;
-            for layer in &sh.kv_arena.layers {
-                ops_mem::memcpy_d2h_host_async(
-                    dst_host_buf.byte_add(copied_kv),
-                    DevicePtr::from_buf_offset(&layer.k_cache, data_off),
-                    sh.kv_arena.data_bytes_per_block,
-                    dma_stream,
-                )?;
-                copied_kv += sh.kv_arena.data_bytes_per_block;
-                ops_mem::memcpy_d2h_host_async(
-                    dst_host_buf.byte_add(copied_kv),
-                    DevicePtr::from_buf_offset(&layer.v_cache, data_off),
-                    sh.kv_arena.data_bytes_per_block,
-                    dma_stream,
-                )?;
-                copied_kv += sh.kv_arena.data_bytes_per_block;
-                if sh.kv_arena.scale_bytes_per_block > 0 {
-                    for scale_buf in [&layer.k_scales, &layer.v_scales].into_iter().flatten() {
-                        ops_mem::memcpy_d2h_host_async(
-                            dst_host_buf.byte_add(copied_kv),
-                            DevicePtr::from_buf_offset(scale_buf, scale_off),
-                            sh.kv_arena.scale_bytes_per_block,
-                            dma_stream,
-                        )?;
-                        copied_kv += sh.kv_arena.scale_bytes_per_block;
-                    }
-                }
-            }
-            if copied_kv != layout.kv_arena_bytes {
-                bail!(
-                    "Qwen4MoeRank::evict_kv_block_to_host_async: KV bytes mismatch \
-                     ({copied_kv} != {})",
-                    layout.kv_arena_bytes
-                );
-            }
-        }
-
-        let idx_dev_off = block_id * layout.qsa_idx_block_bytes;
-        for (li, k_idx) in sh
-            .k_idx_caches
-            .iter()
-            .take(layout.qsa_idx_num_layers)
-            .enumerate()
-        {
-            let host_off = layout.qsa_idx_offset + li * layout.qsa_idx_block_bytes;
-            ops_mem::memcpy_d2h_host_async(
-                dst_host_buf.byte_add(host_off),
-                DevicePtr::from_buf_offset(k_idx, idx_dev_off),
-                layout.qsa_idx_block_bytes,
-                dma_stream,
-            )?;
-        }
-        ops_mem::event_record(done_event, dma_stream)?;
-        Ok(copied_kv + layout.qsa_idx_bytes)
+        self.evict_kv_blocks_batch_to_host_async_impl(
+            &[(block_id, dst_host_buf)],
+            dma_stream,
+            done_event,
+        )
     }
 
     pub(super) fn prefetch_kv_block_from_host_async_impl(
@@ -302,78 +353,11 @@ impl Qwen4MoeRank {
         dma_stream: OnecatStream,
         done_event: &Event,
     ) -> Result<usize> {
-        let sh = &self.shared;
-        let layout = self.kv_block_host_layout();
-        if layout.qsa_idx_bytes == 0 {
-            return sh.kv_arena.prefetch_block_from_host_async(
-                src_host_buf,
-                block_id,
-                dma_stream,
-                done_event,
-            );
-        }
-        self.validate_kv_block_qsa("prefetch_kv_block_from_host_async", block_id, &layout)?;
-        if src_host_buf.is_null() {
-            bail!("Qwen4MoeRank::prefetch_kv_block_from_host_async: src_host_buf is null");
-        }
-
-        let mut copied_kv = 0usize;
-        if let Some(phys_block) = sh.kv_arena.virtual_to_phys_block(block_id) {
-            let data_off = phys_block * sh.kv_arena.data_bytes_per_block;
-            let scale_off = phys_block * sh.kv_arena.scale_bytes_per_block;
-            for layer in &sh.kv_arena.layers {
-                ops_mem::memcpy_h2d_host_async(
-                    DeviceMutPtr::from_buf_offset(&layer.k_cache, data_off),
-                    src_host_buf.byte_add(copied_kv),
-                    sh.kv_arena.data_bytes_per_block,
-                    dma_stream,
-                )?;
-                copied_kv += sh.kv_arena.data_bytes_per_block;
-                ops_mem::memcpy_h2d_host_async(
-                    DeviceMutPtr::from_buf_offset(&layer.v_cache, data_off),
-                    src_host_buf.byte_add(copied_kv),
-                    sh.kv_arena.data_bytes_per_block,
-                    dma_stream,
-                )?;
-                copied_kv += sh.kv_arena.data_bytes_per_block;
-                if sh.kv_arena.scale_bytes_per_block > 0 {
-                    for scale_buf in [&layer.k_scales, &layer.v_scales].into_iter().flatten() {
-                        ops_mem::memcpy_h2d_host_async(
-                            DeviceMutPtr::from_buf_offset(scale_buf, scale_off),
-                            src_host_buf.byte_add(copied_kv),
-                            sh.kv_arena.scale_bytes_per_block,
-                            dma_stream,
-                        )?;
-                        copied_kv += sh.kv_arena.scale_bytes_per_block;
-                    }
-                }
-            }
-            if copied_kv != layout.kv_arena_bytes {
-                bail!(
-                    "Qwen4MoeRank::prefetch_kv_block_from_host_async: KV bytes mismatch \
-                     ({copied_kv} != {})",
-                    layout.kv_arena_bytes
-                );
-            }
-        }
-
-        let idx_dev_off = block_id * layout.qsa_idx_block_bytes;
-        for (li, k_idx) in sh
-            .k_idx_caches
-            .iter()
-            .take(layout.qsa_idx_num_layers)
-            .enumerate()
-        {
-            let host_off = layout.qsa_idx_offset + li * layout.qsa_idx_block_bytes;
-            ops_mem::memcpy_h2d_host_async(
-                DeviceMutPtr::from_buf_offset(k_idx, idx_dev_off),
-                src_host_buf.byte_add(host_off),
-                layout.qsa_idx_block_bytes,
-                dma_stream,
-            )?;
-        }
-        ops_mem::event_record(done_event, dma_stream)?;
-        Ok(copied_kv + layout.qsa_idx_bytes)
+        self.prefetch_kv_blocks_batch_from_host_async_impl(
+            &[(src_host_buf, block_id)],
+            dma_stream,
+            done_event,
+        )
     }
 
     #[inline]

@@ -102,6 +102,9 @@ pub(super) fn plan_lookahead(
         || !scheduled.tail_saves.is_empty()
         || !scheduled.hicache_evict_ops.is_empty()
         || !scheduled.hicache_prefetch_ops.is_empty()
+        || !scheduled.state_l2_demote_ops.is_empty()
+        || !scheduled.state_l2_promote_ops.is_empty()
+        || ctx.scheduler.has_active_kv_overflow()
         || scheduled.input.max_kv_len + 1 > graph_max_kv_len
         || ctx.scheduler.running_count() != scheduled.seqs.len()
         || ctx.scheduler.waiting_count() > 0
@@ -286,6 +289,8 @@ pub(super) struct DispatchOpts {
     pub(super) use_restricted_stream: bool,
     pub(super) prev_sync: Option<Arc<MtpSyncInput>>,
     pub(super) bt_recycle: Option<BtRecyclePool>,
+    pub(super) dirty_kv_generations: Vec<(i32, u64)>,
+    pub(super) kv_overflow_active: bool,
 }
 
 pub(super) struct Rank0MtpReply {
@@ -380,6 +385,10 @@ pub(super) fn dispatch_work(
                 tail_saves: scheduled.tail_saves.clone(),
                 hicache_evict_ops: scheduled.hicache_evict_ops.clone(),
                 hicache_prefetch_ops: scheduled.hicache_prefetch_ops.clone(),
+                state_l2_demote_ops: scheduled.state_l2_demote_ops.clone(),
+                state_l2_promote_ops: scheduled.state_l2_promote_ops.clone(),
+                dirty_kv_generations: opts.dirty_kv_generations,
+                kv_overflow_active: opts.kv_overflow_active,
                 ngram_prefix_seeds: scheduled.ngram_prefix_seeds.clone(),
                 token_masks,
                 use_restricted_stream,
@@ -456,9 +465,13 @@ pub(super) fn dispatch_work(
                 all_pure_greedy: scheduled_mtp.all_pure_greedy,
                 seeds: std::mem::take(&mut scheduled_mtp.seeds),
                 released_gdn_slots: std::mem::take(&mut scheduled_mtp.released_gdn_slots),
-                tail_saves: std::mem::take(&mut scheduled_mtp.tail_saves),
+                tail_saves: scheduled_mtp.tail_saves.clone(),
                 hicache_evict_ops: scheduled_mtp.hicache_evict_ops.clone(),
                 hicache_prefetch_ops: scheduled_mtp.hicache_prefetch_ops.clone(),
+                state_l2_demote_ops: scheduled_mtp.state_l2_demote_ops.clone(),
+                state_l2_promote_ops: scheduled_mtp.state_l2_promote_ops.clone(),
+                dirty_kv_generations: opts.dirty_kv_generations,
+                kv_overflow_active: opts.kv_overflow_active,
                 use_restricted_stream,
                 record_gpu_timing: la_ctx
                     .shared

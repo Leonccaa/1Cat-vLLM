@@ -292,7 +292,10 @@ fn commit_mtp_sync_reconciles_partial_acceptance_seq_len_across_wrap_gpu() -> Re
             );
             // Prefix snapshot saved right after partial acceptance must record `expected`, not `base + k + 1`.
             mgr.save_prefix_tails(&[(chosen, 12)], false, stream)?;
-            assert_eq!(mgr.prefix_seq_len[0], expected);
+            assert_eq!(
+                mgr.prefix_seq_len[0].load(std::sync::atomic::Ordering::Relaxed),
+                expected
+            );
             mgr.release_slots(&[chosen, old_slot]);
         }
     }

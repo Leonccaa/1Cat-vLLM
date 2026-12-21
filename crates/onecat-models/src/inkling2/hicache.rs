@@ -41,7 +41,16 @@ impl Inkling2Rank {
 
     #[inline]
     pub(super) fn sconv_host_bytes_per_slot(&self) -> usize {
-        sconv_host_bytes_total(self.sconv_states.iter().map(|st| st.slot_bytes))
+        let sconv = sconv_host_bytes_total(self.sconv_states.iter().map(|st| st.slot_bytes));
+        let dspark_prefix = self
+            .dspark
+            .as_ref()
+            .and_then(|ds| ds.prefix_swa_kv_arena.as_ref());
+        let swa = self
+            .swa_ring
+            .as_ref()
+            .map_or(0, |r| r.host_bytes_per_prefix_slot(dspark_prefix));
+        sconv.saturating_add(swa)
     }
 
     fn validate_sconv_slot(&self, op_name: &str, slot: usize) -> Result<usize> {
@@ -71,15 +80,23 @@ impl Inkling2Rank {
         dma_stream: OnecatStream,
         done_event: &Event,
     ) -> Result<usize> {
-        let total_bytes = self.validate_sconv_slot("evict_gdn_slot_to_host_async", slot)?;
-        if total_bytes == 0 {
+        let sconv_bytes = self.validate_sconv_slot("evict_gdn_slot_to_host_async", slot)?;
+        let dspark_prefix = self
+            .dspark
+            .as_ref()
+            .and_then(|ds| ds.prefix_swa_kv_arena.as_ref());
+        let swa_bytes = self
+            .swa_ring
+            .as_ref()
+            .map_or(0, |r| r.host_bytes_per_prefix_slot(dspark_prefix));
+        if sconv_bytes == 0 && swa_bytes == 0 {
             ops_mem::event_record(done_event, dma_stream)?;
             return Ok(0);
         }
         if dst_host_buf.is_null() {
             bail!("Inkling2Rank::evict_gdn_slot_to_host_async: dst_host_buf is null");
         }
-        let copied = for_each_sconv_segment(
+        let mut copied = for_each_sconv_segment(
             self.sconv_states.iter().map(|st| st.slot_bytes),
             |idx, host_off, sz| {
                 ops_mem::memcpy_d2h_host_async(
@@ -90,10 +107,23 @@ impl Inkling2Rank {
                 )
             },
         )?;
-        if copied != total_bytes {
-            bail!("Inkling2Rank::evict_gdn_slot_to_host_async: copied {copied} != {total_bytes}");
+        if copied != sconv_bytes {
+            bail!("Inkling2Rank::evict_gdn_slot_to_host_async: copied {copied} != {sconv_bytes}");
         }
-        ops_mem::event_record(done_event, dma_stream)?;
+        if let Some(ref swa) = self.swa_ring
+            && swa_bytes > 0
+        {
+            let swa_copied = swa.evict_prefix_slot_to_host_async(
+                slot,
+                dst_host_buf.byte_add(copied),
+                dspark_prefix,
+                dma_stream,
+                done_event,
+            )?;
+            copied = copied.saturating_add(swa_copied);
+        } else {
+            ops_mem::event_record(done_event, dma_stream)?;
+        }
         Ok(copied)
     }
 
@@ -104,15 +134,23 @@ impl Inkling2Rank {
         dma_stream: OnecatStream,
         done_event: &Event,
     ) -> Result<usize> {
-        let total_bytes = self.validate_sconv_slot("prefetch_gdn_slot_from_host_async", slot)?;
-        if total_bytes == 0 {
+        let sconv_bytes = self.validate_sconv_slot("prefetch_gdn_slot_from_host_async", slot)?;
+        let dspark_prefix = self
+            .dspark
+            .as_ref()
+            .and_then(|ds| ds.prefix_swa_kv_arena.as_ref());
+        let swa_bytes = self
+            .swa_ring
+            .as_ref()
+            .map_or(0, |r| r.host_bytes_per_prefix_slot(dspark_prefix));
+        if sconv_bytes == 0 && swa_bytes == 0 {
             ops_mem::event_record(done_event, dma_stream)?;
             return Ok(0);
         }
         if src_host_buf.is_null() {
             bail!("Inkling2Rank::prefetch_gdn_slot_from_host_async: src_host_buf is null");
         }
-        let copied = for_each_sconv_segment(
+        let mut copied = for_each_sconv_segment(
             self.sconv_states.iter().map(|st| st.slot_bytes),
             |idx, host_off, sz| {
                 ops_mem::memcpy_h2d_host_async(
@@ -123,12 +161,25 @@ impl Inkling2Rank {
                 )
             },
         )?;
-        if copied != total_bytes {
+        if copied != sconv_bytes {
             bail!(
-                "Inkling2Rank::prefetch_gdn_slot_from_host_async: copied {copied} != {total_bytes}"
+                "Inkling2Rank::prefetch_gdn_slot_from_host_async: copied {copied} != {sconv_bytes}"
             );
         }
-        ops_mem::event_record(done_event, dma_stream)?;
+        if let Some(ref swa) = self.swa_ring
+            && swa_bytes > 0
+        {
+            let swa_copied = swa.prefetch_prefix_slot_from_host_async(
+                src_host_buf.byte_add(copied),
+                slot,
+                dspark_prefix,
+                dma_stream,
+                done_event,
+            )?;
+            copied = copied.saturating_add(swa_copied);
+        } else {
+            ops_mem::event_record(done_event, dma_stream)?;
+        }
         Ok(copied)
     }
 }

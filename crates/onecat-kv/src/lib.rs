@@ -2,6 +2,7 @@
 // Copyright (c) 2025-2026 1CatAI and contributors
 // 1Cat-vLLM 2.3.1 — Unified Paged KV Cache, UnifiedRadixCache (FlashStates Unit Eviction) & Hybrid State Pool.
 
+pub mod backing;
 pub mod block_pool;
 pub mod hicache;
 mod hicache_pool;
@@ -9,11 +10,13 @@ mod pd_reserve;
 mod prefix_policy;
 pub mod prefix_state;
 pub mod ssm_pool;
+pub mod state_tier;
 pub mod unified_radix;
 
 /// Backwards-compatible module path alias for [`unified_radix`].
 pub use unified_radix as radix_cache;
 
+pub use backing::{BlockTierState, KvBackingStore};
 pub use block_pool::{PagedKvPool, PrefixMatch};
 pub use hicache::{
     DEFAULT_HICACHE_MAX_BYTES, HICACHE_SKIP_KV_EVICT_L1_BLOCK, HiCacheEvictOp, HiCacheMetrics,
@@ -26,6 +29,9 @@ pub use prefix_state::{
     SparseCheckpointPolicy,
 };
 pub use ssm_pool::GdnStatePool;
+pub use state_tier::{
+    L2StateCache, L2StateEntry, L2StateMetrics, StateL2DemoteOp, StateL2PromoteOp,
+};
 pub use unified_radix::{
     EvictedBlocks, NodeId, PrefixKey, PrefixToken, RadixCache, RadixMatch, UnifiedRadixCache,
     UnitEvictionStats, lora_adapter_hash, mix_image_patch_hash, root_prefix_seed,

@@ -6,7 +6,7 @@
 
 use std::ffi::{c_char, c_void};
 
-pub const ONECAT_ABI_VERSION: u32 = 20304;
+pub const ONECAT_ABI_VERSION: u32 = 20305;
 pub const ONECAT_NCCL_ID_BYTES: usize = 128;
 
 // ============================================================================
@@ -8253,6 +8253,112 @@ unsafe extern "C" {
         merged: i32,
         hidden: i32,
         group: i32,
+        stream: OnecatStream,
+    ) -> OnecatStatus;
+}
+
+// --- ops_attention_tiered_kv.h ---
+#[repr(C)]
+#[derive(Debug, Copy, Clone)]
+pub struct OnecatTieredKvPackDesc {
+    pub layer_k_ptrs: *const *mut c_void,
+    pub layer_v_ptrs: *const *mut c_void,
+    pub layer_ks_ptrs: *const *mut c_void,
+    pub layer_vs_ptrs: *const *mut c_void,
+    pub phys_block_ids: *const i32,
+    pub packed_staging: *mut c_void,
+    pub num_blocks: i32,
+    pub num_layers: i32,
+    pub data_bytes_per_block: i32,
+    pub scale_bytes_per_block: i32,
+    pub pack_to_staging: i32,
+}
+
+#[repr(C)]
+#[derive(Debug, Copy, Clone)]
+pub struct OnecatTieredKvLayerDesc {
+    pub hot_k: *mut c_void,
+    pub hot_v: *mut c_void,
+    pub hot_ks: *mut f32,
+    pub hot_vs: *mut f32,
+    pub host_pages_base: *mut c_void,
+    pub generations: *const u64,
+    pub hot_tags: *mut u64,
+    pub hot_owners: *mut i32,
+    pub hot_pin_epoch: *mut u32,
+    pub hot_write_epoch: *mut u32,
+    pub pb_to_slot: *mut i32,
+    pub seen_epoch: *mut u32,
+    pub miss_list: *mut i32,
+    pub state_hdr: *mut u32,
+    pub counters: *mut u64,
+    pub lane_boundary: *const i32,
+    pub lane_id: i32,
+    pub hot_capacity: i32,
+    pub host_pages: i32,
+    pub miss_capacity: i32,
+    pub block_size: i32,
+    pub data_bytes_per_page: i32,
+    pub scale_bytes_per_page: i32,
+    pub dcp_size: i32,
+    pub dcp_rank: i32,
+    pub virtual_host_dummy: i32,
+    pub phys_hot_dummy: i32,
+}
+
+#[repr(C)]
+#[derive(Debug, Copy, Clone)]
+pub struct OnecatTieredKvWriteDesc {
+    pub virtual_slots: *const i32,
+    pub phys_write_slots: *mut i32,
+    pub num_tokens: i32,
+}
+
+#[repr(C)]
+#[derive(Debug, Copy, Clone)]
+pub struct OnecatTieredKvResolveDesc {
+    pub src_block_table: *const i32,
+    pub dst_block_table: *mut i32,
+    pub topk_pages: *const i32,
+    pub seq_lens: *const i32,
+    pub query_start_loc: *const i32,
+    pub query_positions: *const i32,
+    pub num_seqs: i32,
+    pub num_tokens: i32,
+    pub max_blocks_per_seq: i32,
+    pub topk_num_pages: i32,
+    pub is_causal: i32,
+}
+
+unsafe extern "C" {
+    pub fn onecat_tiered_kv_pack_blocks(
+        desc: *const OnecatTieredKvPackDesc,
+        stream: OnecatStream,
+    ) -> OnecatStatus;
+    pub fn onecat_tiered_kv_init_directory(
+        layer: *const OnecatTieredKvLayerDesc,
+        identity_seed_pages: i32,
+        stream: OnecatStream,
+    ) -> OnecatStatus;
+    pub fn onecat_tiered_kv_prepare_writes(
+        layer: *const OnecatTieredKvLayerDesc,
+        write_desc: *const OnecatTieredKvWriteDesc,
+        stream: OnecatStream,
+    ) -> OnecatStatus;
+    pub fn onecat_tiered_kv_flush_writes(
+        layer: *const OnecatTieredKvLayerDesc,
+        write_desc: *const OnecatTieredKvWriteDesc,
+        stream: OnecatStream,
+    ) -> OnecatStatus;
+    pub fn onecat_tiered_kv_resolve_read(
+        layer: *const OnecatTieredKvLayerDesc,
+        resolve_desc: *const OnecatTieredKvResolveDesc,
+        stream: OnecatStream,
+    ) -> OnecatStatus;
+    pub fn onecat_tiered_kv_invalidate_pages(
+        layer: *const OnecatTieredKvLayerDesc,
+        virtual_block_ids: *const i32,
+        num_blocks: i32,
         stream: OnecatStream,
     ) -> OnecatStatus;
 }

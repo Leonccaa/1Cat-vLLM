@@ -9,8 +9,8 @@ use std::time::{Duration, Instant};
 
 use anyhow::{Result, bail};
 use onecat_kv::{
-    HiCacheEvictOp, HiCachePrefetchOp, HybridCacheTierMetrics, PagedKvPool, SparseCheckpointPolicy,
-    UnitEvictionStats,
+    HiCacheEvictOp, HiCachePrefetchOp, HybridCacheTierMetrics, L2StateMetrics, StateL2DemoteOp,
+    StateL2PromoteOp, UnitEvictionStats,
 };
 use onecat_models::blocks::{PoolingStrategy, step_io};
 use onecat_models::{
@@ -20,16 +20,15 @@ use onecat_ops::{
     Comm, DeviceBuffer, DeviceMutPtr, DevicePtr, Event, GraphCache, OnecatStream, PinnedBuf,
     Session, SmPartition, Stream, comm as ops_comm, mem as ops_mem, stream_sync,
 };
-use onecat_plan::{ModelFamily, PrefillLanePlan, SchedulerPolicyConfig};
+use onecat_plan::ModelFamily;
 use onecat_weights::LoadTimings;
 use parking_lot::{Condvar, Mutex, RwLock};
 use serde::{Deserialize, Serialize};
 
 use crate::request::{GenerateRequest, SamplingParams, TokenLogprobInfo, TokenMaskProvider};
-use crate::scheduler::{
-    ContinuousScheduler, DEFAULT_HYBRID_RETENTION_INTERVAL_TOKENS, PenaltyHistoryCsr,
-    SchedulerMetricsSnapshot,
-};
+use crate::scheduler::{ContinuousScheduler, PenaltyHistoryCsr, SchedulerMetricsSnapshot};
+
+pub(super) use super::host_kv_slab::SchedulerRebuildConfig;
 
 use super::telemetry::{
     SpecGpuTimingSample, SpecRoundSample, SpecTelemetryStats, push_bounded_sample,
@@ -83,6 +82,7 @@ pub struct EngineStats {
     pub prefix_cache_hits: u64,
     pub prefix_cache_lookups: u64,
     pub prefix_state_tiers: Option<HybridCacheTierMetrics>,
+    pub prefix_state_l2: L2StateMetrics,
     pub prefix_unit_eviction: UnitEvictionStats,
     pub hicache_l2_blocks: usize,
     /// Per-rank L2 budget in use, including the amortized state charge.
@@ -105,104 +105,6 @@ pub struct EngineStats {
     pub scheduler: SchedulerMetricsSnapshot,
 }
 
-#[inline]
-pub(super) fn hicache_per_rank_bytes(hicache_cpu_gb: f32, tp_size: usize) -> usize {
-    if !hicache_cpu_gb.is_finite() || hicache_cpu_gb <= 0.0 {
-        return 0;
-    }
-    ((hicache_cpu_gb as f64) * (1024.0 * 1024.0 * 1024.0) / (tp_size.max(1) as f64)) as usize
-}
-
-#[inline]
-pub(super) fn hicache_effective_block_bytes(kv_bpb: usize, gdn_bps: usize) -> usize {
-    if kv_bpb == 0 {
-        0
-    } else {
-        kv_bpb.saturating_add(gdn_bps / 16)
-    }
-}
-
-#[derive(Clone)]
-pub(super) struct SchedulerRebuildConfig {
-    pub(super) block_size: usize,
-    pub(super) max_concurrency: usize,
-    pub(super) prefill_chunk: usize,
-    pub(super) max_context: usize,
-    pub(super) vocab_size: usize,
-    pub(super) hidden_size: usize,
-    pub(super) allow_prefix_reuse_base: bool,
-    pub(super) has_gdn: bool,
-    pub(super) model_family: ModelFamily,
-    pub(super) hicache_cpu_gb: f32,
-    pub(super) spec_dynamic: bool,
-    pub(super) uses_ngram_drafter: bool,
-    pub(super) tp_size: usize,
-    pub(super) dcp_size: usize,
-    pub(super) eos_token_ids: Vec<i32>,
-    pub(super) prefill_lane: Option<PrefillLanePlan>,
-    pub(super) scheduler_policy: SchedulerPolicyConfig,
-}
-
-impl SchedulerRebuildConfig {
-    #[allow(clippy::too_many_arguments)]
-    pub(super) fn build(
-        &self,
-        usable_kv_blocks: usize,
-        usable_gdn_slots: usize,
-        num_gdn_prefix_slots: usize,
-        gdn_prefix_slot_start: i32,
-        active_mtp_steps: usize,
-        active_mtp_max_batch: usize,
-        kv_host_bytes_per_block: usize,
-        gdn_host_bytes_per_slot: usize,
-    ) -> ContinuousScheduler {
-        let allow_prefix_reuse =
-            self.allow_prefix_reuse_base && (!self.has_gdn || num_gdn_prefix_slots > 0);
-        let kv_pool = PagedKvPool::new(usable_kv_blocks, self.block_size, allow_prefix_reuse)
-            .with_dcp_size(self.dcp_size);
-        let mut scheduler = ContinuousScheduler::new(
-            kv_pool,
-            usable_gdn_slots,
-            self.max_concurrency,
-            self.prefill_chunk,
-            self.max_context,
-            allow_prefix_reuse,
-            active_mtp_steps,
-            active_mtp_max_batch,
-            self.eos_token_ids.clone(),
-        )
-        .with_vocab_size(self.vocab_size)
-        .with_model_family(self.model_family)
-        .with_spec_dynamic(self.spec_dynamic)
-        .with_ngram_prefix_seed(self.uses_ngram_drafter && active_mtp_steps > 0);
-        if allow_prefix_reuse && self.has_gdn && num_gdn_prefix_slots > 0 {
-            let policy = SparseCheckpointPolicy::sparse_default()
-                .with_retention_interval(DEFAULT_HYBRID_RETENTION_INTERVAL_TOKENS);
-            scheduler = scheduler
-                .with_hybrid_prefix_cache(gdn_prefix_slot_start, num_gdn_prefix_slots)
-                .with_tail_snapshots(self.model_family.snapshots_window_at_request_end())
-                .with_sparse_checkpoint_policy(policy);
-        }
-        scheduler = scheduler.with_scheduler_policy_config(&self.scheduler_policy);
-        let per_rank_bytes = hicache_per_rank_bytes(self.hicache_cpu_gb, self.tp_size);
-        let eff_bpb =
-            hicache_effective_block_bytes(kv_host_bytes_per_block, gdn_host_bytes_per_slot);
-        let supports_hicache = !self.has_gdn || gdn_host_bytes_per_slot > 0;
-        if allow_prefix_reuse
-            && supports_hicache
-            && per_rank_bytes > 0
-            && eff_bpb > 0
-            && per_rank_bytes >= eff_bpb
-        {
-            scheduler.enable_hicache(per_rank_bytes, eff_bpb);
-        }
-        if let Some(ref lane_plan) = self.prefill_lane {
-            scheduler = scheduler.with_prefill_lane(lane_plan.clone());
-        }
-        scheduler
-    }
-}
-
 /// Lookahead metadata enabling GPU-resident Step `N+1` CUDA Graph chaining (`OverlapScheduler v2`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) struct LookaheadPlan {
@@ -223,6 +125,10 @@ pub(super) struct StepDispatch {
     pub(super) tail_saves: Vec<(i32, i32, i32)>,
     pub(super) hicache_evict_ops: Vec<HiCacheEvictOp>,
     pub(super) hicache_prefetch_ops: Vec<HiCachePrefetchOp>,
+    pub(super) state_l2_demote_ops: Vec<StateL2DemoteOp>,
+    pub(super) state_l2_promote_ops: Vec<StateL2PromoteOp>,
+    pub(super) dirty_kv_generations: Vec<(i32, u64)>,
+    pub(super) kv_overflow_active: bool,
     pub(super) ngram_prefix_seeds: Vec<(i32, Vec<i32>)>,
     pub(super) token_masks: Vec<Option<(Arc<dyn TokenMaskProvider>, String)>>,
     pub(super) use_restricted_stream: bool,
@@ -243,6 +149,10 @@ pub(super) struct MtpRoundDispatch {
     pub(super) tail_saves: Vec<(i32, i32, i32)>,
     pub(super) hicache_evict_ops: Vec<HiCacheEvictOp>,
     pub(super) hicache_prefetch_ops: Vec<HiCachePrefetchOp>,
+    pub(super) state_l2_demote_ops: Vec<StateL2DemoteOp>,
+    pub(super) state_l2_promote_ops: Vec<StateL2PromoteOp>,
+    pub(super) dirty_kv_generations: Vec<(i32, u64)>,
+    pub(super) kv_overflow_active: bool,
     pub(super) use_restricted_stream: bool,
     pub(super) record_gpu_timing: bool,
     pub(super) prev_sync: Option<Arc<MtpSyncInput>>,
@@ -264,6 +174,12 @@ pub(super) enum WorkerCmd {
     /// `Restricted`/`Full` lane execution so overlapped GPU work never violates SM disjointness.
     /// Apply queued releases before a lane can reset a recycled logical slot.
     DrainPrimary(Vec<i32>),
+    /// Synchronizes `TieredKvShared` generations and overflow state across all ranks in TP lockstep
+    /// before launching a Mini-PD Prefill Lane chunk on an overflow-capable tiered KV pool.
+    SyncTieredKv {
+        dirty_generations: Vec<(i32, u64)>,
+        overflow_active: bool,
+    },
     Step(Arc<StepDispatch>),
     /// Consumes the in-flight lookahead Step `N+1`, optionally chaining Step `N+2` before sync.
     ContinueLookahead {
@@ -513,12 +429,15 @@ pub(super) struct RankInitReport {
     pub(super) captured_spec_ks: Vec<(usize, Vec<usize>)>,
     pub(super) free_after_capture: u64,
     pub(super) usable_kv_blocks: usize,
+    pub(super) l1_hot_kv_blocks: usize,
     pub(super) usable_gdn_slots: usize,
     pub(super) num_gdn_prefix_slots: usize,
     pub(super) gdn_prefix_slot_start: i32,
     pub(super) graph_max_kv_len: i32,
     pub(super) kv_host_bytes_per_block: usize,
     pub(super) gdn_host_bytes_per_slot: usize,
+    pub(super) prefix_hicache_bytes_per_rank: usize,
+    pub(super) l2_state_slots: usize,
     pub(super) supports_embeddings: bool,
     pub(super) has_vision_tower: bool,
 }
@@ -760,6 +679,7 @@ pub(super) fn update_stats(
     st.prefix_cache_hits = scheduler.prefix_cache_hits();
     st.prefix_cache_lookups = scheduler.prefix_cache_lookups();
     st.prefix_state_tiers = scheduler.hybrid_cache_tier_metrics();
+    st.prefix_state_l2 = scheduler.l2_state_metrics();
     st.prefix_unit_eviction = scheduler.unit_eviction_stats();
     let hm = scheduler.hicache_metrics();
     st.hicache_l2_blocks = hm.l2_blocks_stored;

@@ -9,7 +9,8 @@ use onecat_sys::ffi::{
     OnecatQkNormRopeKvDesc, OnecatQrClipScaleDesc, OnecatQsaDenseDecodeDesc,
     OnecatQsaFusedPrepDesc, OnecatQsaPreIndexDesc, OnecatQsaScorerDesc, OnecatQsaSparseAttnDesc,
     OnecatQsaTopkPagesDesc, OnecatRelPagedAttnDesc, OnecatSpecCtxKvWriteDesc,
-    OnecatSpecPagedGqaDesc, OnecatStream,
+    OnecatSpecPagedGqaDesc, OnecatStream, OnecatTieredKvLayerDesc, OnecatTieredKvPackDesc,
+    OnecatTieredKvResolveDesc, OnecatTieredKvWriteDesc,
 };
 use onecat_sys::{Session, check, ffi};
 
@@ -390,5 +391,69 @@ pub fn attn_dcp_token_sparse_mqa(
     stream: OnecatStream,
 ) -> Result<()> {
     check(unsafe { ffi::onecat_attn_dcp_token_sparse_mqa(desc, stream) })?;
+    Ok(())
+}
+
+#[inline]
+pub fn tiered_kv_pack_blocks(desc: &OnecatTieredKvPackDesc, stream: OnecatStream) -> Result<()> {
+    check(unsafe { ffi::onecat_tiered_kv_pack_blocks(desc, stream) })?;
+    Ok(())
+}
+
+#[inline]
+pub fn tiered_kv_init_directory(
+    layer: &OnecatTieredKvLayerDesc,
+    identity_seed_pages: i32,
+    stream: OnecatStream,
+) -> Result<()> {
+    check(unsafe { ffi::onecat_tiered_kv_init_directory(layer, identity_seed_pages, stream) })?;
+    Ok(())
+}
+
+#[inline]
+pub fn tiered_kv_prepare_writes(
+    layer: &OnecatTieredKvLayerDesc,
+    write_desc: &OnecatTieredKvWriteDesc,
+    stream: OnecatStream,
+) -> Result<()> {
+    check(unsafe { ffi::onecat_tiered_kv_prepare_writes(layer, write_desc, stream) })?;
+    Ok(())
+}
+
+#[inline]
+pub fn tiered_kv_flush_writes(
+    layer: &OnecatTieredKvLayerDesc,
+    write_desc: &OnecatTieredKvWriteDesc,
+    stream: OnecatStream,
+) -> Result<()> {
+    check(unsafe { ffi::onecat_tiered_kv_flush_writes(layer, write_desc, stream) })?;
+    Ok(())
+}
+
+#[inline]
+pub fn tiered_kv_resolve_read(
+    layer: &OnecatTieredKvLayerDesc,
+    resolve_desc: &OnecatTieredKvResolveDesc,
+    stream: OnecatStream,
+) -> Result<()> {
+    check(unsafe { ffi::onecat_tiered_kv_resolve_read(layer, resolve_desc, stream) })?;
+    Ok(())
+}
+
+#[inline]
+pub fn tiered_kv_invalidate_pages(
+    layer: &OnecatTieredKvLayerDesc,
+    virtual_block_ids: DevicePtr,
+    num_blocks: i32,
+    stream: OnecatStream,
+) -> Result<()> {
+    check(unsafe {
+        ffi::onecat_tiered_kv_invalidate_pages(
+            layer,
+            virtual_block_ids.as_typed_ptr::<i32>(),
+            num_blocks,
+            stream,
+        )
+    })?;
     Ok(())
 }

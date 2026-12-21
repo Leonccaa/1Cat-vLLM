@@ -251,8 +251,14 @@ impl MuseGlimmerRank {
             .unwrap_or(0);
         let ring_on = num_swa_layers > 0 && swa_window > 0 && swa_ring_enabled();
         let num_prefix_state_slots = if ring_on && plan.enable_prefix_cache {
+            let planned = if plan.prefix_state.l1_gpu_slots > 0 {
+                plan.prefix_state.l1_gpu_slots
+            } else {
+                // Fallback when a synthetic unit-test plan did not run full budget resolution.
+                max_batch.saturating_mul(4).clamp(48, 128)
+            };
             env_usize("ONECAT_GLIMMER_PREFIX_SLOTS")
-                .unwrap_or(16)
+                .unwrap_or(planned)
                 .clamp(1, 256)
         } else {
             0
