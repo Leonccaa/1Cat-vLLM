@@ -28,10 +28,10 @@ PLEASE FILL IN THE PR DESCRIPTION BELOW BEFORE REQUESTING REVIEW.
 - [ ] `cargo test --manifest-path crates/Cargo.toml --workspace --locked`
 - [ ] `ctest --test-dir build/cpp --output-on-failure` (or `test_abi_layout` on CPU)
 - [ ] `onecat audit-ptx build/cpp/lib1cat_sm70.so --strict` (`sms=['70']`, `max_lmem == 0B`)
-- [ ] I have the right to license my original contributions in this PR to 1CatRT under [MITNC-1.0](https://github.com/1CatAI/1CatRT/blob/main/LICENSE) and grant that permission. / ???????? PR ??????? MITNC-1.0 ??? 1CatRT?
-- [ ] I have identified any separately licensed material, preserved applicable notices and signed off every commit (`git commit -s`). / ???????????????????????????
+- [ ] I have the right to license my original contributions in this PR to 1CatRT under [MITNC-1.0](https://github.com/1CatAI/1CatRT/blob/main/LICENSE) and grant that permission. / 我有权并同意将本 PR 中的原创贡献按 MITNC-1.0 授权给 1CatRT。
+- [ ] I have identified any separately licensed material, preserved applicable notices and signed off every commit (`git commit -s`). / 我已标明单独授权的内容，保留适用声明，并签署每次提交。
 
-[Contributor announcement / ?????](https://github.com/1CatAI/1CatRT/discussions/2033)
+[Contributor announcement / 贡献者公告](https://github.com/1CatAI/1CatRT/discussions/2033)
 
 ### Benchmark / Quality Evidence (required for runtime or kernel changes)
 
