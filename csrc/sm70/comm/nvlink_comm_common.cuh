@@ -368,6 +368,22 @@ static __device__ __forceinline__ uint2 p2p_ll_poll(const uint4* addr,
   return make_uint2(v.x, v.z);
 }
 
+// Next tag of the per-CTA LL exchange counter. Thread 0 loads it
+// once and broadcasts it, so every warp of the CTA uses one tag and slot even
+// if thread 0 later stores the tag back before slower warps start. On 32-bit
+// wrap, 0xFFFFFFFF (slot 1) advances to 2 (slot 0): tag 0 is the zeroed
+// buffer and the slot parity must keep alternating.
+static __device__ __forceinline__ uint32_t p2p_ll_next_gen(
+    const uint32_t* ag_ptr) {
+  __shared__ uint32_t s_gen;
+  if (threadIdx.x == 0) {
+    const uint32_t gen = ld_global_cv_u32(ag_ptr) + 1u;
+    s_gen = (gen == 0u) ? 2u : gen;
+  }
+  __syncthreads();
+  return s_gen;
+}
+
 static __device__ __forceinline__ void p2p_zero_ll(void* b0, void* b1,
                                                    size_t off, size_t bytes,
                                                    size_t tid, size_t stride) {

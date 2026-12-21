@@ -206,8 +206,7 @@ __global__ __launch_bounds__(kAgLlThreads, 4) void p2p_alltoall_ll_kernel(
     uint8_t* __restrict__ recv_buf, size_t slice_bytes, int self) {
   static_assert(W == 2 || W == 4);
   uint32_t* ag_ptr = &tbl->pair_flags[1][self][64 + blockIdx.x];
-  uint32_t gen = ld_global_cv_u32(ag_ptr);
-  gen = (gen == 0xFFFFFFFFu) ? 1u : (gen + 1u);
+  const uint32_t gen = p2p_ll_next_gen(ag_ptr);
   const size_t tid =
       static_cast<size_t>(blockIdx.x) * kAgLlThreads + threadIdx.x;
   constexpr size_t stride = static_cast<size_t>(kAgLlBlocks) * kAgLlThreads;
@@ -533,8 +532,7 @@ __global__ __launch_bounds__(256, 2) void p2p_pair_exchange_kernel(
     uint8_t* __restrict__ recv_buf, uint8_t* __restrict__ self_dst,
     size_t nbytes, int self, int peer) {
   uint32_t* gen_ptr = &tbl->pair_flags[0][self][64 + blockIdx.x];
-  uint32_t cur_gen = ld_global_cv_u32(gen_ptr);
-  cur_gen = (cur_gen == 0xFFFFFFFFu) ? 2u : (cur_gen + 1u);
+  const uint32_t cur_gen = p2p_ll_next_gen(gen_ptr);
   const size_t tid = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
   const size_t stride = static_cast<size_t>(gridDim.x) * blockDim.x;
   const bool copy_self = (self_dst != nullptr && self_dst != send_buf);
