@@ -115,3 +115,74 @@ pub fn layerscale_add_fp16(
     })?;
     Ok(())
 }
+
+/// Muse-Glimmer vision: LayerNorm / RMSNorm of FP32 rows with an optional FP32 residual add.
+#[inline]
+pub fn mgv_norm_f32(desc: &onecat_sys::ffi::OnecatMgvNormDesc, stream: OnecatStream) -> Result<()> {
+    check(unsafe { ffi::onecat_mgv_norm_f32(desc, stream) })?;
+    Ok(())
+}
+
+/// Muse-Glimmer vision: bilinear position embedding added to FP32 rows.
+#[inline]
+pub fn mgv_pos_embed_add(
+    hidden_f32: DeviceMutPtr,
+    table_f16: DevicePtr,
+    idx4: DevicePtr,
+    w4: DevicePtr,
+    rows: i32,
+    hidden: i32,
+    stream: OnecatStream,
+) -> Result<()> {
+    check(unsafe {
+        ffi::onecat_mgv_pos_embed_add(
+            hidden_f32.as_mut_ptr(),
+            table_f16.as_ptr(),
+            idx4.as_typed_ptr::<i32>(),
+            w4.as_typed_ptr::<f32>(),
+            rows,
+            hidden,
+            stream,
+        )
+    })?;
+    Ok(())
+}
+
+/// Exact erf GELU on FP16.
+#[inline]
+pub fn mgv_gelu_erf_fp16(
+    input: DevicePtr,
+    output: DeviceMutPtr,
+    numel: i64,
+    stream: OnecatStream,
+) -> Result<()> {
+    check(unsafe {
+        ffi::onecat_mgv_gelu_erf_fp16(input.as_ptr(), output.as_mut_ptr(), numel, stream)
+    })?;
+    Ok(())
+}
+
+/// Muse-Glimmer vision: 2x2 merge by source-row list, `out[m, d * group + k]`.
+#[inline]
+pub fn mgv_pixel_shuffle(
+    input: DevicePtr,
+    src_rows: DevicePtr,
+    output: DeviceMutPtr,
+    merged: i32,
+    hidden: i32,
+    group: i32,
+    stream: OnecatStream,
+) -> Result<()> {
+    check(unsafe {
+        ffi::onecat_mgv_pixel_shuffle(
+            input.as_ptr(),
+            src_rows.as_typed_ptr::<i32>(),
+            output.as_mut_ptr(),
+            merged,
+            hidden,
+            group,
+            stream,
+        )
+    })?;
+    Ok(())
+}

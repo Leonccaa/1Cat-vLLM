@@ -156,6 +156,34 @@ pub(super) fn expand_single_media_item(
         v.grid_thw = Some(gthw);
         return Ok((v, toff, gthw));
     }
+    if eff.arch == VisionArch::MuseGlimmer {
+        anyhow::ensure!(
+            !is_video,
+            "video input is not supported for this model; send pictures"
+        );
+        let cell = eff.patch_size * eff.merge_size;
+        let max_tok = eff.max_image_tokens.max(1);
+        let (ch, cw) = onecat_vision::muse_glimmer_vit::plan_muse_glimmer_grid(
+            first.height,
+            first.width,
+            cell,
+            max_tok,
+        );
+        let (h, w) = (ch * cell, cw * cell);
+        let n_tok = ch * cw;
+        let gthw = [1i32, ch as i32, cw as i32];
+        let chash = salt_content_hash(base_hash, w, h, gthw);
+        let toff = push_vision_span(prompt_tokens, eff, n_tok);
+        let img = frames.remove(0);
+        let img = if img.height == h && img.width == w {
+            img
+        } else {
+            onecat_vision::muse_glimmer_vit::resize_muse_glimmer(&img, h, w)?
+        };
+        let mut v = VisionImageInput::new(img, chash, toff, n_tok);
+        v.grid_thw = Some(gthw);
+        return Ok((v, toff, gthw));
+    }
     if !is_video && eff.arch == VisionArch::DeepSeekVl {
         let dg = plan_deepseek_v41_grid(
             first.width,

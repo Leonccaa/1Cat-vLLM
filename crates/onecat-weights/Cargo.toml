@@ -12,3 +12,4 @@ serde_json.workspace = true
 libc.workspace = true
 tracing.workspace = true
 onecat-ops.workspace = true
+onecat-plan.workspace = true

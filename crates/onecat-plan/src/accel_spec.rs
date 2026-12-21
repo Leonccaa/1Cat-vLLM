@@ -213,7 +213,12 @@ pub(crate) fn probe_onecw_pack(pack_dir: &Path) -> Option<OnecwPackProbe> {
             has_mtp: has_mtp_fc,
             has_dspark: has_dspark_meta,
         },
-        arena_bytes: manifest.arena_bytes,
+        // With `ONECAT_VISION` off the loader leaves the vision tensors out of the arena.
+        arena_bytes: manifest.arena_bytes.saturating_sub(
+            crate::vision_switch::vision_bytes_left_out(
+                manifest.tensors.iter().map(|t| (t.name.as_str(), t.nbytes)),
+            ),
+        ),
         use_hc,
         has_qsa_indexer,
         mtp_kv_layers,

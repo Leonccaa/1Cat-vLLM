@@ -366,8 +366,8 @@ __global__ __launch_bounds__(256, 2) void vision_varlen_sdpa_fast_kernel(
     half* __restrict__ output, int32_t total_tokens, int32_t num_images,
     int32_t num_heads, float softmax_scale) {
   static_assert(kHeadDim == 64 || kHeadDim == 72 || kHeadDim == 80 ||
-                    kHeadDim == 128,
-                "kHeadDim must be 64, 72, 80, or 128");
+                    kHeadDim == 96 || kHeadDim == 128,
+                "kHeadDim must be 64, 72, 80, 96, or 128");
   constexpr int32_t kBM = 8;
   constexpr int32_t kBN = 32;
   constexpr int32_t kHalfD = kHeadDim / 2;
@@ -965,6 +965,12 @@ extern "C" OnecatStatus onecat_vision_varlen_sdpa_fp16(
           qh, kh, vh, desc->cu_seqlens, oh, total_tokens, num_images, num_heads,
           scale);
       return check_kernel_launch("vision_varlen_sdpa_fast_kernel<80>");
+    }
+    if (head_dim == 96) {
+      vision_varlen_sdpa_fast_kernel<96><<<grid, 256, 0, cu>>>(
+          qh, kh, vh, desc->cu_seqlens, oh, total_tokens, num_images, num_heads,
+          scale);
+      return check_kernel_launch("vision_varlen_sdpa_fast_kernel<96>");
     }
     if (head_dim == 128) {
       vision_varlen_sdpa_fast_kernel<128><<<grid, 256, 0, cu>>>(

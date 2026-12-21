@@ -18,6 +18,7 @@ mod prefix_budget;
 pub use prefix_budget::compute_dynamic_prefix_gdn_slots_plan;
 mod qwen4_budget;
 pub mod scheduler_config;
+pub mod vision_switch;
 mod vram_budget;
 
 pub use accel::{

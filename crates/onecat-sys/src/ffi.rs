@@ -8172,3 +8172,50 @@ unsafe extern "C" {
     pub fn onecat_tracer_flush_json(tracer: OnecatTracer, path: *const c_char) -> OnecatStatus;
     pub fn onecat_tracer_reset(tracer: OnecatTracer);
 }
+
+#[repr(C)]
+#[derive(Debug, Copy, Clone)]
+pub struct OnecatMgvNormDesc {
+    pub x: *mut c_void,
+    pub delta: *const c_void,
+    pub gamma: *const c_void,
+    pub beta: *const c_void,
+    pub out_f16: *mut c_void,
+    pub out_f32: *mut c_void,
+    pub rows: i32,
+    pub hidden: i32,
+    pub eps: f32,
+    pub layer_norm: bool,
+    pub write_x: bool,
+}
+
+unsafe extern "C" {
+    pub fn onecat_mgv_norm_f32(
+        desc: *const OnecatMgvNormDesc,
+        stream: OnecatStream,
+    ) -> OnecatStatus;
+    pub fn onecat_mgv_pos_embed_add(
+        hidden_f32: *mut c_void,
+        table_f16: *const c_void,
+        idx4: *const i32,
+        w4: *const f32,
+        rows: i32,
+        hidden: i32,
+        stream: OnecatStream,
+    ) -> OnecatStatus;
+    pub fn onecat_mgv_gelu_erf_fp16(
+        input: *const c_void,
+        output: *mut c_void,
+        numel: i64,
+        stream: OnecatStream,
+    ) -> OnecatStatus;
+    pub fn onecat_mgv_pixel_shuffle(
+        input: *const c_void,
+        src_rows: *const i32,
+        output: *mut c_void,
+        merged: i32,
+        hidden: i32,
+        group: i32,
+        stream: OnecatStream,
+    ) -> OnecatStatus;
+}

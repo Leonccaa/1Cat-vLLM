@@ -167,6 +167,41 @@ OnecatStatus onecat_vision_dense_sdpa_padded(
     int32_t seq, int32_t heads, int32_t kv, int32_t dim, int32_t pairs,
     float eps, bool interleaved, bool causal, OnecatStream stream);
 
+
+// Muse-Glimmer vision tower (FP32 residual stream; see muse_glimmer_vit.cu).
+// Normalizes FP32 rows `x [rows, hidden]` (LayerNorm when layer_norm, else RMSNorm). When
+// `delta != NULL` it is added first, and written back into `x` when `write_x`. `gamma` / `beta`
+// are optional FP16 vectors. Writes FP16 `out_f16` and/or FP32 `out_f32` (may alias `x`).
+typedef struct OnecatMgvNormDesc {
+  void* x;
+  const void* delta;
+  const void* gamma;
+  const void* beta;
+  void* out_f16;
+  void* out_f32;
+  int32_t rows;
+  int32_t hidden;
+  float eps;
+  bool layer_norm;
+  bool write_x;
+} OnecatMgvNormDesc;
+
+OnecatStatus onecat_mgv_norm_f32(const OnecatMgvNormDesc* desc, OnecatStream stream);
+
+// `hidden_f32[r, :] += sum_c w4[r, c] * table_f16[idx4[r, c], :]` (bilinear position embedding).
+OnecatStatus onecat_mgv_pos_embed_add(void* hidden_f32, const void* table_f16,
+                                      const int32_t* idx4, const float* w4, int32_t rows,
+                                      int32_t hidden, OnecatStream stream);
+
+// Exact erf GELU on FP16 (in place allowed).
+OnecatStatus onecat_mgv_gelu_erf_fp16(const void* input, void* output, int64_t numel,
+                                      OnecatStream stream);
+
+// `output[m, d * group + k] = input[src_rows[m * group + k], d]` (FP16, `group` = merge^2).
+OnecatStatus onecat_mgv_pixel_shuffle(const void* input, const int32_t* src_rows, void* output,
+                                      int32_t merged, int32_t hidden, int32_t group,
+                                      OnecatStream stream);
+
 #ifdef __cplusplus
 }
 #endif

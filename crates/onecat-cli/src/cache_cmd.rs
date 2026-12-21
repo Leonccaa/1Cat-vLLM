@@ -113,6 +113,15 @@ pub(crate) fn resolve_model_and_pack(
     };
     let resolved_pack =
         resolve_or_prepare_pack_dir_with_options(model, explicit_pack_dir, cache_dir, &opts)?;
+    {
+        use onecat_weights::pack_muse_glimmer_vision as mgv;
+        if pp <= 1 && mgv::vision_switched_on() && mgv::muse_glimmer_has_vision(model) {
+            // A failure here only leaves pictures off; the text model still starts.
+            if let Err(e) = mgv::ensure_muse_glimmer_vision_pack(model, &resolved_pack, tp.max(1)) {
+                tracing::warn!(error = %e, "Muse-Glimmer vision sidecar could not be packed; pictures are refused");
+            }
+        }
+    }
     let effective_model_dir = if model.is_dir() && model.join("config.json").is_file() {
         model.to_path_buf()
     } else if resolved_pack.join("config.json").is_file() {

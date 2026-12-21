@@ -24,6 +24,7 @@ pub(super) fn budget_shared_kv_blocks(
     df_max_batch: usize,
     max_step_tokens: usize,
     swa_fixed_bytes: usize,
+    extra_weight_bytes: usize,
 ) -> Result<usize> {
     let main_data =
         (block_size * local_kv_heads * head_dim * plan.kv_codec.bytes_per_elem_x2()) / 2;
@@ -54,6 +55,7 @@ pub(super) fn budget_shared_kv_blocks(
         .saturating_sub(plan.vram.estimated_weights_bytes as usize);
     let plan_budget = (plan.vram.kv_cache_bytes as usize)
         .saturating_sub(weight_delta)
+        .saturating_sub(extra_weight_bytes)
         .saturating_sub(df_scratch)
         .saturating_sub(graph_headroom)
         .saturating_sub(swa_fixed_bytes);

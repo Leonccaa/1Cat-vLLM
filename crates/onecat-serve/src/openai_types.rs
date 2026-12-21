@@ -450,6 +450,8 @@ pub struct ModelCard {
     pub created: u64,
     pub owned_by: &'static str,
     pub max_model_len: usize,
+    /// `["text"]`, or `["text", "image"]` when a vision tower is loaded.
+    pub input_modalities: Vec<&'static str>,
 }
 
 #[derive(Debug, Clone, Serialize)]

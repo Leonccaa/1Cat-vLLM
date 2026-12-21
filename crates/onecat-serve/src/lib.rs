@@ -525,6 +525,11 @@ async fn sleep_status_handler(State(state): State<ServeState>) -> Response {
 async fn models_handler(State(state): State<ServeState>) -> Json<ModelListResponse> {
     let max_model_len = state.engine.plan().max_context;
     let adapters = state.engine.list_lora_adapters();
+    let input_modalities = if state.engine.has_vision_tower() {
+        vec!["text", "image"]
+    } else {
+        vec!["text"]
+    };
     let mut data = Vec::with_capacity(1 + adapters.len());
     data.push(ModelCard {
         id: state.served_name.clone(),
@@ -532,6 +537,7 @@ async fn models_handler(State(state): State<ServeState>) -> Json<ModelListRespon
         created: state.created_unix,
         owned_by: "1cat-vllm",
         max_model_len,
+        input_modalities: input_modalities.clone(),
     });
     for adapter in adapters {
         data.push(ModelCard {
@@ -540,6 +546,7 @@ async fn models_handler(State(state): State<ServeState>) -> Json<ModelListRespon
             created: state.created_unix,
             owned_by: "1cat-lora",
             max_model_len,
+            input_modalities: input_modalities.clone(),
         });
     }
     Json(ModelListResponse {

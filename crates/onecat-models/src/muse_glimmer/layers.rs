@@ -3,7 +3,8 @@
 // 1Cat-vLLM 2.3.1 — Muse-Glimmer 1.5 52-layer forward backbone (safe Rust, zero `unsafe`).
 //
 // Implements exact upstream math:
-//   - Weightless RMSNorm on target embeddings (`embed_tokens` stays raw for DFlash-2)
+//   - Weightless RMSNorm on target embeddings (`embed_tokens` stays raw for DFlash-2), then the
+//     picture features over the `<|patch|>` rows when vision is on
 //   - 4-Norm Gemma2-style sandwich (`1 + w`; pre `rms_norm_eps=1e-5`, post `post_norm_eps=1e-8`)
 //   - Standard final RMSNorm (`w`, no `+1` offset, `eps=1e-5`)
 //   - 4-way fused `[q, gate, k, v]` via `DenseLinearExCall` (preserving per-proj `weight_scale_2`)
@@ -51,6 +52,7 @@ pub(super) fn forward_backbone(
     ptrs: &StepPtrs,
     cancel: Option<StepCancelContext<'_>>,
     stream: OnecatStream,
+    vision: Option<&mut super::vision::MuseGlimmerVisionState>,
 ) -> Result<bool> {
     if num_tokens <= 0 || num_seqs <= 0 {
         return Ok(true);
@@ -92,6 +94,16 @@ pub(super) fn forward_backbone(
         false,
         stream,
     )?;
+    // Pictures: projected (and RMS-normed) features replace the normed `<|patch|>` embeddings.
+    if let Some(vis) = vision {
+        vis.encode_and_scatter(
+            sess,
+            comm,
+            DeviceMutPtr::from_buf(&sc.d_residual),
+            num_tokens,
+            stream,
+        )?;
+    }
     rms_norm_inplace_or_copy(
         DevicePtr::from_buf(&sc.d_residual),
         sh.layers[0].input_layernorm.as_ptr(),

@@ -341,6 +341,14 @@ impl ChatTemplateRenderer {
             self.render_fallback(&fb_ctx, messages, &plan, is_reordered, opts)
         };
 
+        // Muse-Glimmer's template escapes every `<|` in message text (`< |`), the media
+        // placeholders included; put them back so the pictures are found and expanded.
+        let text = if self.fallback_family == TemplateFamily::MuseGlimmer && image_count > 0 {
+            text.replace(&VISION_PLACEHOLDER.replace("<|", "< |"), VISION_PLACEHOLDER)
+                .replace(&VIDEO_PLACEHOLDER.replace("<|", "< |"), VIDEO_PLACEHOLDER)
+        } else {
+            text
+        };
         let implicit_thinking = detect_implicit_thinking(&text);
         RenderedPrompt {
             text,

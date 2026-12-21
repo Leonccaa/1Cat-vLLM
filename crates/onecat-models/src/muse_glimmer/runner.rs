@@ -35,12 +35,15 @@ impl MuseGlimmerRank {
 impl ModelRunner for MuseGlimmerRank {
     fn prepare_step(
         &mut self,
-        _sess: &Session,
+        sess: &Session,
         input: &StepInput,
         stream: OnecatStream,
     ) -> Result<()> {
         self.step_io.validate_step(input)?;
         self.invalidate_dflash2_block_table();
+        if let Some(vis) = self.vision.as_mut() {
+            vis.stage_and_ensure(sess, input.is_pure_decode, &input.vision_inputs)?;
+        }
         if let Some(ref mut swa) = self.swa_ring {
             swa.reset_slots(&input.reset_state_slots);
             swa.stage_step(input, stream)?;
@@ -55,6 +58,9 @@ impl ModelRunner for MuseGlimmerRank {
         stream: OnecatStream,
     ) -> Result<GraphCaptureDims> {
         self.invalidate_dflash2_block_table();
+        if let Some(vis) = self.vision.as_mut() {
+            vis.clear_pending();
+        }
         let dims = self.step_io.prepare_decode_graph_capture(
             bucket_size,
             self.shared.kv_arena.dummy_block,
@@ -78,6 +84,9 @@ impl ModelRunner for MuseGlimmerRank {
     ) -> Result<()> {
         debug_assert!(input.is_pure_decode);
         self.invalidate_dflash2_block_table();
+        if let Some(vis) = self.vision.as_mut() {
+            vis.clear_pending();
+        }
         self.step_io.prepare_decode_graph_replay(
             input,
             bucket_size,
@@ -254,6 +263,10 @@ impl ModelRunner for MuseGlimmerRank {
     }
 
     #[inline]
+    fn has_vision_tower(&self) -> bool {
+        self.vision.is_some()
+    }
+
     fn accel_profile(&self) -> Option<&AccelerationProfile> {
         Some(&self.accel)
     }

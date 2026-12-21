@@ -24,6 +24,7 @@ use crate::loader_io::{
     advise_dontneed, advise_sequential, infer_wna16_group_sizes, pread_parallel,
     repack_nvfp4_in_arena, repack_wna16_in_arena, should_evict_page_cache,
 };
+use crate::loader_vision::{drop_for_load, next_read};
 use crate::onecw_writer::OnecwFile;
 
 #[derive(Debug, Clone)]
@@ -145,7 +146,7 @@ impl WeightArena {
         let path = Self::rank_file_path(pack_dir, rank);
 
         let t_hdr = Instant::now();
-        let (file, header, manifest) = OnecwFile::read_metadata(&path)?;
+        let (file, header, mut manifest) = OnecwFile::read_metadata(&path)?;
         if header.rank as usize != rank {
             bail!(
                 "{} has header.rank={}, expected rank={rank}",
@@ -161,6 +162,7 @@ impl WeightArena {
             );
         }
         let header_s = t_hdr.elapsed().as_secs_f64();
+        let skips = drop_for_load(&mut manifest, header.data_bytes, rank).skips;
 
         let arena_bytes = manifest.arena_bytes as usize;
         let arena = sess.alloc_buffer(arena_bytes).with_context(|| {
@@ -204,7 +206,12 @@ impl WeightArena {
 
             let mut done = 0usize;
             while done < file_data_bytes {
-                let this_len = (file_data_bytes - done).min(chunk_bytes);
+                // ONECAT_VISION=0: this rank's vision runs are not read (loader_vision).
+                let Some((this_len, shift)) =
+                    next_read(&mut done, &skips, file_data_bytes, chunk_bytes)
+                else {
+                    continue;
+                };
                 let file_off = header.data_offset + done as u64;
                 let (slot_idx, host_ptr) = ring.acquire()?;
 
@@ -226,7 +233,8 @@ impl WeightArena {
                     );
                 }
 
-                let dst_dev = DeviceMutPtr::from_buf_offset(&arena, arena_dst_base_offset + done);
+                let dst_off = arena_dst_base_offset + done - shift as usize;
+                let dst_dev = DeviceMutPtr::from_buf_offset(&arena, dst_off);
                 ops_mem::pinned_ring_submit_h2d(&ring, slot_idx, dst_dev, this_len, copy_stream)?;
                 done += this_len;
             }
@@ -739,7 +747,6 @@ mod tests {
             ..Default::default()
         };
         assert_eq!(ev(ample, 40 * GIB, 10 * GIB, 20 * GIB), 0);
-
         // Non-PLE pack never triggers PLE eviction.
         let host62 = HostMemSnapshot {
             mem_total_bytes: 62 * GIB,
@@ -747,7 +754,6 @@ mod tests {
             ..Default::default()
         };
         assert_eq!(ev(host62, 40 * GIB, 10 * GIB, 0), 0);
-
         // Flash-Next on 62 GiB host (84 GiB .1cw + 51 GiB PLE): evicts 100% of .1cw so
         // 51 GiB PLE stays resident with zero decode page faults, while 256 GiB host retains 100%.
         let evict_fn = ev(host62, 84 * GIB, 21 * GIB, 51 * GIB);

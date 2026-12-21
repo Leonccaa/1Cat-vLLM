@@ -579,6 +579,21 @@ impl VisionModelMetadata {
                 meta.max_pixels = meta.max_image_edge.saturating_mul(meta.max_image_edge);
                 return meta;
             }
+            if meta.arch == VisionArch::MuseGlimmer {
+                use crate::muse_glimmer_vit as mg;
+                meta.patch_size = mg::MUSE_GLIMMER_PATCH_SIZE;
+                meta.merge_size = mg::MUSE_GLIMMER_MERGE_SIZE;
+                meta.temporal_patch_size = 1;
+                meta.vision_start_token_id = mg::MUSE_GLIMMER_IMAGE_START_TOKEN_ID;
+                meta.vision_end_token_id = mg::MUSE_GLIMMER_IMAGE_END_TOKEN_ID;
+                meta.image_token_id =
+                    tok_id("image_token_id").unwrap_or(mg::MUSE_GLIMMER_IMAGE_TOKEN_ID);
+                meta.max_image_tokens = mg::muse_glimmer_max_image_tokens();
+                let cell = meta.patch_size * meta.merge_size;
+                meta.min_pixels = cell * cell;
+                meta.max_pixels = meta.max_image_tokens.saturating_mul(cell * cell);
+                return meta;
+            }
             if meta.arch == VisionArch::DeepSeekVl {
                 meta.temporal_patch_size = 1;
                 meta.vision_start_token_id = tok_id("vision_start_token_id").unwrap_or(-1);
