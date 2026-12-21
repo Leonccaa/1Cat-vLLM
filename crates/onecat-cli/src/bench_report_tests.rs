@@ -1,4 +1,5 @@
-// SPDX-License-Identifier: Apache-2.0
+// SPDX-License-Identifier: LicenseRef-MITNC-1.0
+// Copyright (c) 2025-2026 1CatAI and contributors
 // Unit tests for bench_report formatting (RSI-0048, RSI-0049 steady-state filter, RSI-0073 GDN).
 
 use std::time::{Duration, Instant};

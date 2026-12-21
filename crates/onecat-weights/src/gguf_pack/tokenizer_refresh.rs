@@ -1,4 +1,5 @@
-// SPDX-License-Identifier: Apache-2.0
+// SPDX-License-Identifier: LicenseRef-MITNC-1.0
+// Copyright (c) 2025-2026 1CatAI and contributors
 // 1Cat-vLLM 2.3.0 — Fail-closed validation and atomic rollback-safe refresh of GGUF
 // tokenizer metadata inside an existing GGUF `.1cw` pack directory.
 

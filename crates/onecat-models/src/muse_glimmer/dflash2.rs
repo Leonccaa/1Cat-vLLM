@@ -1,4 +1,5 @@
-// SPDX-License-Identifier: Apache-2.0
+// SPDX-License-Identifier: LicenseRef-MITNC-1.0
+// Copyright (c) 2025-2026 1CatAI and contributors
 // 1Cat-vLLM 2.3.1 — DFlash-2 parallel-block speculative decoding lifecycle for `MuseGlimmerRank`.
 //
 // Zero unsafe. Zero production `.unwrap()/.expect()`.
@@ -74,7 +75,10 @@ impl MuseGlimmerRank {
             sess,
             input.num_tokens,
             DevicePtr::from_buf(&self.step_io.d_positions),
-            DevicePtr::from_buf(&self.step_io.d_slot_mapping),
+            df.draft_ring.map_or_else(
+                || DevicePtr::from_buf(&self.step_io.d_slot_mapping),
+                |r| r.ctx_slot_mapping,
+            ),
             &self.scratch.d_workspace,
             stream,
         )
@@ -90,6 +94,14 @@ impl MuseGlimmerRank {
             .dflash2
             .as_mut()
             .ok_or_else(|| anyhow::anyhow!("MuseGlimmer DFlash-2 state not initialized"))?;
+        if let Some(ref mut swa) = self.swa_ring
+            && df.draft_ring.is_some()
+        {
+            let (n, cap) = (bucket_size * (k + 1), self.step_io.max_blocks_per_seq_cap);
+            swa.stage_graph_capture_tokens(bucket_size, n, cap, stream)?;
+            df.draft_ring_slots.clear();
+            df.draft_ring_slots.extend_from_slice(swa.staged_slots(n));
+        }
         df.prepare_draft_capture_with_k(
             bucket_size,
             k,
@@ -220,7 +232,7 @@ impl MuseGlimmerRank {
             sess,
             (bucket_size * (k + 1)) as i32,
             df.ver_slot_ptr(1),
-            df.ver_slot_ptr(2),
+            df.ctx_slot_ptr(),
             &self.scratch.d_workspace,
             stream,
         )
@@ -238,6 +250,15 @@ impl MuseGlimmerRank {
         let max_k = self.df_ref()?.max_steps();
         let lm_sharded = self.lm_head.is_sharded();
         let rank = self.shared.rank;
+        if let (Some(swa), Some(df)) = (self.swa_ring.as_mut(), self.dflash2.as_mut()) {
+            let l = df.round_layout(graph_cache, round, bucket_size);
+            swa.stage_mtp_verify_k1(round, l.eff_b, l.k1, l.dst_stride, stream)?;
+            if df.draft_ring.is_some() {
+                df.draft_ring_slots.clear();
+                df.draft_ring_slots
+                    .extend_from_slice(swa.staged_slots(l.eff_b * l.k1));
+            }
+        }
         let layout = {
             let df = self
                 .dflash2
@@ -259,10 +280,6 @@ impl MuseGlimmerRank {
             )?
         };
         self.has_rope_pos_delta = layout.has_rope_delta;
-        if let Some(ref mut swa) = self.swa_ring {
-            let _ =
-                swa.stage_mtp_verify_k1(round, layout.eff_b, layout.k1, layout.dst_stride, stream)?;
-        }
 
         let verify_lm_in_graph = layout.use_graph && self.lm_head.can_capture_argmax(comm);
         if layout.use_graph {
@@ -345,7 +362,7 @@ impl MuseGlimmerRank {
                 sess,
                 (layout.eff_b * layout.k1) as i32,
                 pos_ptr,
-                df.ver_slot_ptr(2),
+                df.ctx_slot_ptr(),
                 &self.scratch.d_workspace,
                 stream,
             )?;

@@ -1,10 +1,11 @@
-// SPDX-License-Identifier: Apache-2.0
+// SPDX-License-Identifier: LicenseRef-MITNC-1.0
+// Copyright (c) 2025-2026 1CatAI and contributors
 // 1Cat-vLLM 2.0.0 — Node-shared CPU Engram host (TP4 deduped async prefetch & DSpark5 history rollback).
 
 use std::collections::VecDeque;
 use std::fs::File;
 use std::path::PathBuf;
-use std::sync::{Arc, Condvar, Mutex, Weak};
+use std::sync::{Arc, Condvar, Mutex, OnceLock, Weak};
 
 use anyhow::{Context, Result, bail, ensure};
 use onecat_ops::{DeviceBuffer, OnecatStream, PinnedBuf};
@@ -103,13 +104,65 @@ impl EngramPayload {
     }
 }
 
-pub(super) enum EngramTicketState {
-    Pending,
-    Ready(EngramPayload),
-    Err(String),
+const DSV41_ENGRAM_INLINE_MAX_ROWS: usize = 512;
+const DSV41_ENGRAM_TICKET_SPIN_ITERS: usize = 128;
+
+pub(super) struct EngramTicketInner {
+    fast: OnceLock<std::result::Result<EngramPayload, String>>,
+    wait: (Mutex<bool>, Condvar),
 }
 
-pub(super) type EngramTicket = Arc<(Mutex<EngramTicketState>, Condvar)>;
+impl EngramTicketInner {
+    fn new() -> Self {
+        Self {
+            fast: OnceLock::new(),
+            wait: (Mutex::new(false), Condvar::new()),
+        }
+    }
+
+    fn complete(&self, res: std::result::Result<EngramPayload, String>) {
+        let _ = self.fast.set(res);
+        if let Ok(mut done) = self.wait.0.lock() {
+            *done = true;
+            self.wait.1.notify_all();
+        }
+    }
+
+    pub(super) fn wait(&self) -> Result<&EngramPayload> {
+        if let Some(res) = self.fast.get() {
+            return res
+                .as_ref()
+                .map_err(|msg| anyhow::anyhow!("Engram async fetch failed: {msg}"));
+        }
+        for _ in 0..DSV41_ENGRAM_TICKET_SPIN_ITERS {
+            std::hint::spin_loop();
+            if let Some(res) = self.fast.get() {
+                return res
+                    .as_ref()
+                    .map_err(|msg| anyhow::anyhow!("Engram async fetch failed: {msg}"));
+            }
+        }
+        let mut done = self
+            .wait
+            .0
+            .lock()
+            .map_err(|_| anyhow::anyhow!("Engram ticket mutex poisoned"))?;
+        while !*done {
+            done = self
+                .wait
+                .1
+                .wait(done)
+                .map_err(|_| anyhow::anyhow!("Engram ticket condvar poisoned"))?;
+        }
+        match self.fast.get() {
+            Some(Ok(p)) => Ok(p),
+            Some(Err(msg)) => bail!("Engram async fetch failed: {msg}"),
+            None => bail!("Engram ticket completed without payload"),
+        }
+    }
+}
+
+pub(super) type EngramTicket = Arc<EngramTicketInner>;
 
 struct PendingEngramTicket {
     seen_ranks_mask: u8,
@@ -139,7 +192,7 @@ pub(super) struct SharedEngramHost {
     pad_compressed: i64,
     sources: Arc<ModelSources>,
     channel: usize,
-    row_file: Arc<File>,
+    row_file: Option<Arc<File>>,
     pub(super) row_bias: i32,
     pub(super) small_path: PathBuf,
     pread_pool: Arc<EngramPreadPool>,
@@ -320,27 +373,28 @@ impl SharedEngramHost {
                 let hist = if start_pos <= 0 || slot < 0 || (slot as usize) >= guard.histories.len()
                 {
                     [-1i64; 3]
-                } else if let Some(&seed_toks) = input.engram_prefix_seeds.get(s)
-                    && seed_toks.iter().any(|&t| t >= 0)
-                {
-                    // Always honor scheduler-provided prefix-tail seeds so prefix-cache hits
-                    // reusing a previously occupied state_slot never inherit stale Engram history.
-                    let map_tok = |tid: i32| -> i64 {
-                        if tid < 0 {
-                            -1i64
-                        } else if (tid as usize) < vocab {
-                            self.token_map[tid as usize] as i64
-                        } else {
-                            pad_c
-                        }
-                    };
-                    [
-                        map_tok(seed_toks[0]),
-                        map_tok(seed_toks[1]),
-                        map_tok(seed_toks[2]),
-                    ]
                 } else {
-                    guard.histories[slot as usize]
+                    let stored = guard.histories[slot as usize];
+                    if stored == [-1i64; 3]
+                        && let Some(&seed_toks) = input.engram_prefix_seeds.get(s)
+                    {
+                        let map_tok = |tid: i32| -> i64 {
+                            if tid < 0 {
+                                -1i64
+                            } else if (tid as usize) < vocab {
+                                self.token_map[tid as usize] as i64
+                            } else {
+                                pad_c
+                            }
+                        };
+                        [
+                            map_tok(seed_toks[0]),
+                            map_tok(seed_toks[1]),
+                            map_tok(seed_toks[2]),
+                        ]
+                    } else {
+                        stored
+                    }
                 };
 
                 let seq_n = end - first;
@@ -427,23 +481,25 @@ impl SharedEngramHost {
                     None
                 };
 
-            let ticket: EngramTicket =
-                Arc::new((Mutex::new(EngramTicketState::Pending), Condvar::new()));
+            let run_inline = !async_bg
+                || (row_ids.len() <= DSV41_ENGRAM_INLINE_MAX_ROWS
+                    && self.ram_pool.is_100pct_local());
+            let ticket: EngramTicket = Arc::new(EngramTicketInner::new());
             let pread_pool = Arc::clone(&self.pread_pool);
             let ram_cache = Arc::clone(&self.ram_cache);
             let ram_pool = Arc::clone(&self.ram_pool);
-            let file_c = Arc::clone(&self.row_file);
+            let file_c = self.row_file.clone();
             let ticket_c = Arc::clone(&ticket);
 
             let run_fill = move || {
                 let res = if let Some(pbuf) = pinned_slot {
-                    // Rotating 4-slot pinned ring guarantees disjoint slot ownership.
+                    // Rotating 6-slot pinned ring guarantees disjoint slot ownership.
                     let dst = pbuf.as_host_mut_ptr().write_slice::<u8>(total_bytes);
                     fill_engram_rows_cached(
                         &pread_pool,
                         &ram_cache,
                         &ram_pool,
-                        &file_c,
+                        file_c.as_ref(),
                         &row_ids,
                         dst,
                     )
@@ -457,34 +513,44 @@ impl SharedEngramHost {
                         &pread_pool,
                         &ram_cache,
                         &ram_pool,
-                        &file_c,
+                        file_c.as_ref(),
                         &row_ids,
                         &mut raw,
                     )
                     .map(|()| EngramPayload::Heap(Arc::new(raw)))
                 };
-                let (mu, cv) = &*ticket_c;
-                if let Ok(mut st) = mu.lock() {
-                    *st = match res {
-                        Ok(p) => EngramTicketState::Ready(p),
-                        Err(e) => EngramTicketState::Err(e.to_string()),
-                    };
-                    cv.notify_all();
-                }
+                ticket_c.complete(res.map_err(|e| e.to_string()));
             };
 
-            if async_bg {
-                self.pread_pool.spawn(run_fill);
+            let sync_fill = if run_inline {
+                Some(run_fill)
             } else {
-                run_fill();
-            }
+                self.pread_pool.spawn(run_fill);
+                None
+            };
 
             guard.pending.push_back(PendingEngramTicket {
                 seen_ranks_mask: 0,
                 ticket,
             });
+            let out = Self::claim_pending_ticket(&mut guard, idx, rank, seq, full_mask)?;
+            drop(guard);
+            if let Some(fill) = sync_fill {
+                fill();
+            }
+            return Ok(out);
         }
 
+        Self::claim_pending_ticket(&mut guard, idx, rank, seq, full_mask)
+    }
+
+    fn claim_pending_ticket(
+        guard: &mut EngramChannelCache,
+        idx: usize,
+        rank: usize,
+        seq: u64,
+        full_mask: u8,
+    ) -> Result<EngramTicket> {
         let entry = guard
             .pending
             .get_mut(idx)
@@ -556,31 +622,12 @@ pub(super) fn wait_engram_ticket_and_upload(
     dma_ring: &EngramDmaRing,
     stream: OnecatStream,
 ) -> Result<()> {
-    // Non-blockingly release completed pinned host payloads without stalling CPU behind GPU compute.
-    dma_ring.drain_ready()?;
-    let (mu, cv) = &**ticket;
-    let mut guard = mu
-        .lock()
-        .map_err(|_| anyhow::anyhow!("Engram ticket mutex poisoned"))?;
-    loop {
-        match &*guard {
-            EngramTicketState::Pending => {
-                guard = cv
-                    .wait(guard)
-                    .map_err(|_| anyhow::anyhow!("Engram ticket condvar poisoned"))?;
-            }
-            EngramTicketState::Ready(payload) => {
-                d_engram_raw.copy_from_host_slice(payload.as_slice(), stream)?;
-                if matches!(payload, EngramPayload::Pinned { .. }) {
-                    dma_ring.record_pinned(payload, stream)?;
-                }
-                return Ok(());
-            }
-            EngramTicketState::Err(msg) => {
-                bail!("Engram async fetch failed: {msg}");
-            }
-        }
+    let payload = ticket.wait()?;
+    d_engram_raw.copy_from_host_slice(payload.as_slice(), stream)?;
+    if matches!(payload, EngramPayload::Pinned { .. }) {
+        dma_ring.record_pinned(payload, stream)?;
     }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -647,7 +694,7 @@ mod tests {
                 pack_dir: PathBuf::new(),
             }),
             channel: 0,
-            row_file: Arc::new(file),
+            row_file: Some(Arc::new(file)),
             row_bias: 0,
             small_path: PathBuf::new(),
             pread_pool: Arc::new(EngramPreadPool::new(2).unwrap()),
@@ -655,6 +702,7 @@ mod tests {
             ram_pool: Arc::new(EngramRamPool {
                 local_slab: None,
                 peer: None,
+                total_rows: 0,
             }),
             cache: Mutex::new(EngramChannelCache {
                 base_seq: 0,
@@ -674,15 +722,7 @@ mod tests {
     }
 
     fn read_ticket_bytes(ticket: &EngramTicket) -> Vec<u8> {
-        let (mu, cv) = &**ticket;
-        let mut st = mu.lock().unwrap();
-        loop {
-            match &*st {
-                EngramTicketState::Pending => st = cv.wait(st).unwrap(),
-                EngramTicketState::Ready(p) => return p.as_slice().to_vec(),
-                EngramTicketState::Err(e) => panic!("unexpected Engram ticket error: {e}"),
-            }
-        }
+        ticket.wait().unwrap().as_slice().to_vec()
     }
 
     #[test]

@@ -1,4 +1,5 @@
-// SPDX-License-Identifier: Apache-2.0
+// SPDX-License-Identifier: LicenseRef-MITNC-1.0
+// Copyright (c) 2025-2026 1CatAI and contributors
 // 1Cat-vLLM 2.3.1 — Unit tests for Muse-Glimmer NVFP4 & BF16->FP16 + DFlash-2 `.1cw` packing.
 
 use std::collections::BTreeMap;

@@ -1,4 +1,5 @@
-// SPDX-License-Identifier: Apache-2.0
+// SPDX-License-Identifier: LicenseRef-MITNC-1.0
+// Copyright (c) 2025-2026 1CatAI and contributors
 // 1Cat-vLLM 2.0.0 — 3D-packed & Dense MoE / MLP preparation helpers for Qwen3.5/3.6-MoE & Qwen4.
 
 use anyhow::{Result, bail};

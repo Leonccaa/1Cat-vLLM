@@ -1,4 +1,5 @@
-// SPDX-License-Identifier: Apache-2.0
+// SPDX-License-Identifier: LicenseRef-MITNC-1.0
+// Copyright (c) 2025-2026 1CatAI and contributors
 // 1Cat-vLLM 2.0.0 — Safe wrappers for MLA indexer, compressor (C2), latent KV cache, and MLA attention.
 
 use anyhow::Result;
@@ -196,6 +197,24 @@ pub fn attn_mla_ring_prep_fp16(desc: &OnecatMlaRingPrepDesc, stream: OnecatStrea
 }
 
 #[inline]
+pub fn attn_mla_ring_prep_dcp_ag_fp16(
+    comm: &Comm,
+    desc: &OnecatMlaRingPrepDesc,
+    q_ag_out_fp16: DeviceMutPtr,
+    stream: OnecatStream,
+) -> Result<()> {
+    check(unsafe {
+        ffi::onecat_attn_mla_ring_prep_dcp_ag_fp16(
+            comm.raw(),
+            desc,
+            q_ag_out_fp16.as_mut_ptr(),
+            stream,
+        )
+    })?;
+    Ok(())
+}
+
+#[inline]
 pub fn attn_mla_ring_commit_fp16(
     desc: &OnecatMlaRingCommitDesc,
     stream: OnecatStream,
@@ -274,6 +293,24 @@ pub fn attn_mla_index_topk_local(
 }
 
 #[inline]
+pub fn attn_mla_index_topk_local_pruned(
+    desc: &OnecatMlaTopkLocalDesc,
+    blk_max_fp16: DevicePtr,
+    blk_max_stride: i32,
+    stream: OnecatStream,
+) -> Result<()> {
+    check(unsafe {
+        ffi::onecat_attn_mla_index_topk_local_pruned(
+            desc,
+            blk_max_fp16.as_ptr(),
+            blk_max_stride,
+            stream,
+        )
+    })?;
+    Ok(())
+}
+
+#[inline]
 pub fn attn_mla_index_topk_merge(
     desc: &OnecatMlaTopkMergeDesc,
     stream: OnecatStream,
@@ -309,6 +346,89 @@ pub fn attn_mla_dcp_combine_invrope(
     stream: OnecatStream,
 ) -> Result<()> {
     check(unsafe { ffi::onecat_attn_mla_dcp_combine_invrope(desc, stream) })?;
+    Ok(())
+}
+
+#[inline]
+pub fn attn_mla_dcp_int8_ll_fused(
+    sess: &Session,
+    comm: &Comm,
+    attn_desc: &OnecatMlaDcpInt8AttnDesc,
+    combine_desc: &OnecatMlaDcpCombineDesc,
+    precompact_cache_buf: DeviceMutPtr,
+    reuse_precompact: bool,
+    stream: OnecatStream,
+) -> Result<()> {
+    check(unsafe {
+        ffi::onecat_attn_mla_dcp_int8_ll_fused(
+            sess.raw(),
+            comm.raw(),
+            attn_desc,
+            combine_desc,
+            precompact_cache_buf.as_mut_ptr(),
+            i32::from(reuse_precompact),
+            stream,
+        )
+    })?;
+    Ok(())
+}
+
+#[derive(Copy, Clone)]
+pub struct MlaIdxRopeQwDcpAgArgs {
+    pub q_in_fp16: DevicePtr,
+    pub x_hidden_fp16: DevicePtr,
+    pub weights_proj_fp16: DevicePtr,
+    pub cos_sin_cache: DevicePtr,
+    pub positions: DevicePtr,
+    pub q_ag_out_fp16: DeviceMutPtr,
+    pub w_ag_out_fp32: DeviceMutPtr,
+    pub num_tokens: i32,
+    pub max_position: i32,
+    pub weight_scale: f32,
+}
+
+#[inline]
+pub fn attn_mla_idx_rope_qw_dcp_ag(
+    comm: &Comm,
+    args: &MlaIdxRopeQwDcpAgArgs,
+    stream: OnecatStream,
+) -> Result<()> {
+    check(unsafe {
+        ffi::onecat_attn_mla_idx_rope_qw_dcp_ag(
+            comm.raw(),
+            args.q_in_fp16.as_ptr(),
+            args.x_hidden_fp16.as_ptr(),
+            args.weights_proj_fp16.as_ptr(),
+            args.cos_sin_cache.as_typed_ptr::<f32>(),
+            args.positions.as_typed_ptr::<i32>(),
+            args.q_ag_out_fp16.as_mut_ptr(),
+            args.w_ag_out_fp32.as_typed_mut_ptr::<f32>(),
+            args.num_tokens,
+            args.max_position,
+            args.weight_scale,
+            stream,
+        )
+    })?;
+    Ok(())
+}
+
+#[inline]
+pub fn attn_mla_dcp_ll_all_gather_u64(
+    comm: &Comm,
+    src_u64: DevicePtr,
+    dst_u64: DeviceMutPtr,
+    count_u64: i32,
+    stream: OnecatStream,
+) -> Result<()> {
+    check(unsafe {
+        ffi::onecat_attn_mla_dcp_ll_all_gather_u64(
+            comm.raw(),
+            src_u64.as_typed_ptr::<u64>(),
+            dst_u64.as_typed_mut_ptr::<u64>(),
+            count_u64,
+            stream,
+        )
+    })?;
     Ok(())
 }
 

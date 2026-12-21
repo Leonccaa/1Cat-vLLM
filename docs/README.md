@@ -13,8 +13,10 @@
 - **[Security Policy](../SECURITY.md)** — Private vulnerability reporting, V2 threat model, and API/media hardening.
 
 ### Contributors & Kernel/Model Engineers
-- **[Contributing Overview](../CONTRIBUTING.md)** & **[Developer Guide](contributing/README.md)** — Local build/test/audit workflow, CI gates, DCO sign-off, and AI contribution rules.
+- **[Contributing Overview](../CONTRIBUTING.md)** & **[Developer Guide](contributing/README.md)** — Local build/test/audit workflow, CI gates, licensing and sign-off, and AI contribution rules.
 - **[1Cat V2 Architecture Constitution](contributing/1cat-v2-architecture.md)** — 6-layer acyclic stack, C ABI rules, LOC caps, zero-`unsafe`/zero-panic invariants, and operator/model contracts.
 - **[V2 Codebase Guide & Roadmap (中文)](design/v2-codebase-guide-and-roadmap.md)** — Full workspace navigation, reusable `blocks/*` catalog, 8 kernel capability families, and onboarding checklists.
 - **[Runtime Acceptance Contract](contributing/1cat-development.md)** — Root-cause-driven experimentation, bounded numerical tolerances, and Track A/B evidence rules.
 - **[Agent Instructions](../AGENTS.md)** & **[Editing Agent Instructions](contributing/editing-agent-instructions.md)** — Rules for AI-assisted contributions and keeping agent docs lean.
+
+<!-- Modified by 1CatAI for the 1CatRT distribution. See LICENSE and NOTICE. -->

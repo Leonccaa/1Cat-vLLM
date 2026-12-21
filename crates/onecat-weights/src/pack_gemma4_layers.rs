@@ -1,4 +1,5 @@
-// SPDX-License-Identifier: Apache-2.0
+// SPDX-License-Identifier: LicenseRef-MITNC-1.0
+// Copyright (c) 2025-2026 1CatAI and contributors
 // 1Cat-vLLM 2.2.1 — Gemma 4 TP-sharded layer, heterogeneous attention (sliding/full, K=V,
 // YOCO KV sharing), double-wide GeGLU MLP, 3D/2D MoE experts (FP16/BF16/FP8/NVFP4/WNA16),
 // and Q-only MTP emission helpers.

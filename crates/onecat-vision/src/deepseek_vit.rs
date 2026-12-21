@@ -1,4 +1,5 @@
-// SPDX-License-Identifier: Apache-2.0
+// SPDX-License-Identifier: LicenseRef-MITNC-1.0
+// Copyright (c) 2025-2026 1CatAI and contributors
 // 1Cat-vLLM 2.3.0 — DeepSeek-V4.1 Native Vision Geometry, ImageOps.pad Patchification,
 // 2D Split-Half RoPE Tables, Channel-Major 3x3 Unfold, and Pure-SM70 GPU ViT Tower (ZERO unsafe).
 

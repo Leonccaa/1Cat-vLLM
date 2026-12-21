@@ -1,4 +1,5 @@
-// SPDX-License-Identifier: Apache-2.0
+// SPDX-License-Identifier: LicenseRef-MITNC-1.0
+// Copyright (c) 2025-2026 1CatAI and contributors
 // 1Cat-vLLM 2.0.0 — Unit tests for PP4xTP4 Micro-Batch Pipelining & Distributed RadixCache Sync.
 
 use onecat_models::StepInput;
@@ -7,8 +8,9 @@ use onecat_models::deepseek_v41::{DSPARK_BLOCK_SIZE, DSPARK_VERIFY_K};
 use crate::request::TokenLogprobInfo;
 
 use super::adaptive_verify::{
-    DSPARK_MAX_CONCURRENCY, STAGING_BLOCKS_PER_SLOT, SpecSlotState, resolve_dspark_draft_width,
-    resolve_dspark_verify_k, resolve_step_graph_and_xfer, verify_capture_shapes, verify_graph_key,
+    AdaptiveVerifyController, DSPARK_MAX_CONCURRENCY, STAGING_BLOCKS_PER_SLOT, SpecSlotState,
+    resolve_dspark_draft_width, resolve_dspark_verify_k, resolve_step_graph_and_xfer,
+    verify_capture_shapes, verify_graph_key,
 };
 use super::ib_ring::PpRingSlotTracker;
 use super::radix_sync::{
@@ -733,4 +735,50 @@ fn micro_batch_reassembly_preserves_logprobs_and_empty_fast_path() {
     let mut bad = lp_replies;
     bad[0].2.push(None);
     assert!(reassemble_standard_with_logprobs(6, &slices, &bad).is_err());
+}
+
+#[test]
+fn acceptance_aware_controller_adapts_track_b_and_exact_non_pow2_pp2_shapes_hit_graph() {
+    let mut ctrl = AdaptiveVerifyController::default();
+    assert_eq!(ctrl.resolve_verify_k(8, false), DSPARK_VERIFY_K);
+    assert_eq!(ctrl.resolve_verify_k(8, true), 4);
+    assert_eq!(ctrl.resolve_verify_k(16, true), 3);
+
+    // High acceptance at C=8 (4*5=20 <= 24 W2-SG4 fusion ceiling) promotes K=3 -> K=4 (vk=5).
+    for _ in 0..10 {
+        ctrl.observe(8, 4, &[4; 4]);
+    }
+    assert_eq!(ctrl.resolve_verify_k(8, true), 5);
+    assert_eq!(ctrl.resolve_verify_k(8, false), DSPARK_VERIFY_K);
+
+    // C=16 stays guarded at M=24 (vk=3, 8*3=24) under high acceptance so it never crosses the
+    // M>24 MoE fusion cliff, while low acceptance cleanly demotes to K=1 (vk=2, M=16).
+    for _ in 0..10 {
+        ctrl.observe(16, 3, &[3; 8]);
+    }
+    assert_eq!(ctrl.resolve_verify_k(16, true), 3);
+    for _ in 0..24 {
+        let vk = ctrl.resolve_verify_k(16, true);
+        ctrl.observe(16, vk, &[1; 8]);
+    }
+    assert_eq!(ctrl.resolve_verify_k(16, true), 2);
+
+    // Every PP=2 concurrency C=1..=16 across base/promoted/demoted widths hits an exact or
+    // tight CUDA Graph bucket (zero padding at C=6, C=10, C=12!).
+    let shapes = verify_capture_shapes(true);
+    for c in [6usize, 10, 12, 16] {
+        let vb = c / 2;
+        let base_d = resolve_dspark_draft_width(c, true);
+        for d in [
+            base_d.saturating_sub(1).max(1),
+            base_d,
+            (base_d + 1).min(DSPARK_BLOCK_SIZE),
+        ] {
+            let vk = d + 1;
+            assert!(
+                shapes.contains(&(vb, vk)),
+                "missing exact PP2 graph shape (vb={vb}, vk={vk}) for C={c}"
+            );
+        }
+    }
 }

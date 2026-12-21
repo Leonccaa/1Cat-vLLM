@@ -1,4 +1,5 @@
-// SPDX-License-Identifier: Apache-2.0
+// SPDX-License-Identifier: LicenseRef-MITNC-1.0
+// Copyright (c) 2025-2026 1CatAI and contributors
 // 1Cat-vLLM 2.0.0 — L2 Attention: DeepSeek-V4.1 MLA Indexer Scorer (SM70 AOT).
 // Absorbs the zero-spill tiled Q*K ReLU-weighted head-summed scoring
 // architecture from benchmarks/deepseek_v41/v41idx/v41idx.cu behind the pure C

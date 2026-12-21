@@ -1,4 +1,5 @@
-// SPDX-License-Identifier: Apache-2.0
+// SPDX-License-Identifier: LicenseRef-MITNC-1.0
+// Copyright (c) 2025-2026 1CatAI and contributors
 // 1Cat-vLLM 2.3.0 — Dynamic Multi-Tenant LoRA Batched BGMV (SM70 FP16).
 // STRICT HYGIENE: Zero Torch / ATen / c10 / Python headers. Zero getenv().
 // Zero local-memory spills (lmem == 0B, regs <= 64). CUDA-Graph safe.

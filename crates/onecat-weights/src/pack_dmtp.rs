@@ -1,4 +1,5 @@
-// SPDX-License-Identifier: Apache-2.0
+// SPDX-License-Identifier: LicenseRef-MITNC-1.0
+// Copyright (c) 2025-2026 1CatAI and contributors
 // 1Cat-vLLM 2.2.1 — Standalone pure-Rust DMTP sidecar packer (`Qwen4-35B-A3B-dmtp`, `Flash-Next-MTP`).
 
 use std::path::Path;

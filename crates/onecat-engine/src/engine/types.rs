@@ -1,4 +1,5 @@
-// SPDX-License-Identifier: Apache-2.0
+// SPDX-License-Identifier: LicenseRef-MITNC-1.0
+// Copyright (c) 2025-2026 1CatAI and contributors
 // 1Cat-vLLM 2.0.0 — Engine telemetry, sleep/wake lifecycle types, worker dispatch & prompt helpers.
 
 use std::collections::{HashSet, VecDeque};
@@ -179,6 +180,7 @@ impl SchedulerRebuildConfig {
                 .with_retention_interval(DEFAULT_HYBRID_RETENTION_INTERVAL_TOKENS);
             scheduler = scheduler
                 .with_hybrid_prefix_cache(gdn_prefix_slot_start, num_gdn_prefix_slots)
+                .with_tail_snapshots(self.model_family.snapshots_window_at_request_end())
                 .with_sparse_checkpoint_policy(policy);
         }
         scheduler = scheduler.with_scheduler_policy_config(&self.scheduler_policy);
@@ -218,6 +220,7 @@ pub(super) struct StepDispatch {
     pub(super) restore_gdn_copies: Vec<(i32, i32)>,
     pub(super) save_gdn_copies: Vec<(i32, i32)>,
     pub(super) released_gdn_slots: Vec<i32>,
+    pub(super) tail_saves: Vec<(i32, i32, i32)>,
     pub(super) hicache_evict_ops: Vec<HiCacheEvictOp>,
     pub(super) hicache_prefetch_ops: Vec<HiCachePrefetchOp>,
     pub(super) ngram_prefix_seeds: Vec<(i32, Vec<i32>)>,
@@ -237,6 +240,7 @@ pub(super) struct MtpRoundDispatch {
     pub(super) all_pure_greedy: bool,
     pub(super) seeds: Vec<u64>,
     pub(super) released_gdn_slots: Vec<i32>,
+    pub(super) tail_saves: Vec<(i32, i32, i32)>,
     pub(super) hicache_evict_ops: Vec<HiCacheEvictOp>,
     pub(super) hicache_prefetch_ops: Vec<HiCachePrefetchOp>,
     pub(super) use_restricted_stream: bool,

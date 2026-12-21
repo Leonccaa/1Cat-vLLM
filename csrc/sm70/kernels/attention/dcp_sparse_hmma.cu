@@ -1,4 +1,5 @@
-// SPDX-License-Identifier: Apache-2.0
+// SPDX-License-Identifier: LicenseRef-MITNC-1.0
+// Copyright (c) 2025-2026 1CatAI and contributors
 // 1Cat-vLLM 2.3.0 — L2 Attention: Volta HMMA884 Union-Page Sparse DCP Prefill &
 // Verify Kernel (D=256, Page16, FP16 / FP8_E4M3 / INT8 KV, C=1..64, Q=1..4096).
 //   - Stage 1: Per-(seq, q_tile) direct SMEM bitset/bytemap union builder

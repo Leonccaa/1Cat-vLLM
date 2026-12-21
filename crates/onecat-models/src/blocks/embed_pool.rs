@@ -1,4 +1,5 @@
-// SPDX-License-Identifier: Apache-2.0
+// SPDX-License-Identifier: LicenseRef-MITNC-1.0
+// Copyright (c) 2025-2026 1CatAI and contributors
 // 1Cat-vLLM 2.1.0 — Embedding Pooling, Matryoshka Truncation, Exact L2 Normalization
 // and IEEE-754 Little-Endian Base64 Codec (Zero Unsafe, Zero Production Panics).
 

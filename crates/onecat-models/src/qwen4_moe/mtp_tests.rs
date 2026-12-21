@@ -1,4 +1,5 @@
-// SPDX-License-Identifier: Apache-2.0
+// SPDX-License-Identifier: LicenseRef-MITNC-1.0
+// Copyright (c) 2025-2026 1CatAI and contributors
 // 1Cat-vLLM 2.0.0 — Pure-Rust unit tests for standalone Qwen4 / Flash-Next MTP prefill skip,
 // chunked QSA sparse gating, incremental block_table diff, and GPU round metadata ABI layout.
 

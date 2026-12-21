@@ -1,4 +1,5 @@
-// SPDX-License-Identifier: Apache-2.0
+// SPDX-License-Identifier: LicenseRef-MITNC-1.0
+// Copyright (c) 2025-2026 1CatAI and contributors
 // 1Cat-vLLM 2.0.0 — L2 Attention: Shared Swizzle, KV Staging & SMEM Layouts
 // for High-Throughput Volta SM70 HMMA884 RT=4 (BM=32) & RT=6 (BM=48) D=256
 // GQA Decode/Verify Kernels (Unified 1-CTA/SM Q-in-Regs 2-Stage FP16/INT8/FP8).

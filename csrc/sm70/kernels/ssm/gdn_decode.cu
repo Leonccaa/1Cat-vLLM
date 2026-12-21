@@ -1,4 +1,5 @@
-// SPDX-License-Identifier: Apache-2.0
+// SPDX-License-Identifier: LicenseRef-MITNC-1.0
+// Copyright (c) 2025-2026 1CatAI and contributors
 // 1Cat-vLLM 2.0.0 — L2 SSM/GDN: Qwen3.5/3.8/4 Gated DeltaNet Decode & Dispatch.
 // 100% Pure AOT SM70 CUDA — ZERO Triton JIT!
 // Implements:

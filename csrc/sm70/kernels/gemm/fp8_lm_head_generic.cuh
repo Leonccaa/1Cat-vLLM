@@ -1,4 +1,5 @@
-// SPDX-License-Identifier: Apache-2.0
+// SPDX-License-Identifier: LicenseRef-MITNC-1.0
+// Copyright (c) 2025-2026 1CatAI and contributors
 // 1Cat-vLLM 2.0.0 — Generic runtime-K fallback kernels for QPN8 INT8 & QPN4 INT4
 // LM Head (SM70, lmem == 0). Included inside fp8_lm_head.cu anonymous namespace.
 // STRICT HYGIENE: Zero Torch / ATen / c10 / Python. Zero env lookups. lmem == 0.
@@ -444,6 +445,9 @@ __global__ __launch_bounds__(256, 4) void lm_head_certify_generic_stage2_kernel(
   constexpr int kSm = kTopK ? 64 : 8;
   __shared__ float s_wv[kSm];
   __shared__ int32_t s_wi[kSm];
+  __shared__ float s_cv[32];
+  __shared__ int32_t s_ci[32];
+  __shared__ int32_t s_top16[16];
 
   const int row = static_cast<int>(blockIdx.x);
   if (row >= m) return;
@@ -497,7 +501,7 @@ __global__ __launch_bounds__(256, 4) void lm_head_certify_generic_stage2_kernel(
     }
   }
 
-  auto pick_next_cand = [&]() -> int32_t {
+  auto pick_next_cand_vi = [&](float& out_v, int32_t& out_i) {
     float mv = v0;
     int32_t mi = id0;
     if (v1 > mv || (v1 == mv && id1 < mi)) {
@@ -534,6 +538,13 @@ __global__ __launch_bounds__(256, 4) void lm_head_certify_generic_stage2_kernel(
       if (id3 == mi) v3 = -3.402823466e+38f;
       if (id4 == mi) v4 = -3.402823466e+38f;
     }
+    out_v = mv;
+    out_i = mi;
+  };
+  auto pick_next_cand = [&]() -> int32_t {
+    float mv;
+    int32_t mi;
+    pick_next_cand_vi(mv, mi);
     return mi;
   };
 
@@ -579,14 +590,73 @@ __global__ __launch_bounds__(256, 4) void lm_head_certify_generic_stage2_kernel(
     }
   };
 
-  // Certify top-4 (argmax) or top-8 (top-K: 64/rank = 256 globally on TP4)
-  // distinct candidates per warp in 4-way interleaved passes over x_u4.
+  // Certify global top-16 (2/warp, 2x fewer FP16 weight reads) for argmax, or
+  // top-8 per warp (64/rank = 256 globally on TP4) for top-K.
   const uint4* x_u4 =
       reinterpret_cast<const uint4*>(input + static_cast<size_t>(row) * k);
   const int k_u4 = k >> 3;
-  constexpr int kPasses = kTopK ? 2 : 1;
+  if constexpr (!kTopK) {
+#pragma unroll
+    for (int p = 0; p < 4; ++p) {
+      float mv;
+      int32_t mi;
+      pick_next_cand_vi(mv, mi);
+      if (lane == 0) {
+        s_cv[warp * 4 + p] = mv;
+        s_ci[warp * 4 + p] = mi;
+      }
+    }
+    __syncthreads();
+    if (warp == 0) {
+      float gv = s_cv[lane];
+      int32_t gi = s_ci[lane];
+#pragma unroll
+      for (int p = 0; p < 16; ++p) {
+        float mv = gv;
+        int32_t mi = gi;
+#pragma unroll
+        for (int mask = 16; mask > 0; mask >>= 1) {
+          const float ov = __shfl_xor_sync(0xffffffffu, mv, mask);
+          const int32_t oi = __shfl_xor_sync(0xffffffffu, mi, mask);
+          if (ov > mv || (ov == mv && oi < mi)) {
+            mv = ov;
+            mi = oi;
+          }
+        }
+        if (lane == 0) s_top16[p] = mi;
+        if (gi == mi) gv = -3.402823466e+38f;
+      }
+    }
+    __syncthreads();
+    const int32_t mi0 = s_top16[warp * 2 + 0];
+    const int32_t mi1 = s_top16[warp * 2 + 1];
+    const int c0 = mi0 - vocab_offset;
+    const int c1 = mi1 - vocab_offset;
+    const bool ok0 = (mi0 != 0x7fffffff && c0 >= 0 && c0 < n);
+    const bool ok1 = (mi1 != 0x7fffffff && c1 >= 0 && c1 < n);
+    const uint4* w_u4_0 =
+        ok0 ? reinterpret_cast<const uint4*>(
+                  fp16_weight + static_cast<size_t>(c0) * k)
+            : nullptr;
+    const uint4* w_u4_1 =
+        ok1 ? reinterpret_cast<const uint4*>(
+                  fp16_weight + static_cast<size_t>(c1) * k)
+            : nullptr;
+    float dot0 = 0.0f, dot1 = 0.0f;
+    for (int idx = lane; idx < k_u4; idx += 32) {
+      const uint4 x4 = __ldg(x_u4 + idx);
+      const float2 x0 = __half22float2(*reinterpret_cast<const half2*>(&x4.x));
+      const float2 x1 = __half22float2(*reinterpret_cast<const half2*>(&x4.y));
+      const float2 x2 = __half22float2(*reinterpret_cast<const half2*>(&x4.z));
+      const float2 x3 = __half22float2(*reinterpret_cast<const half2*>(&x4.w));
+      if (ok0) dot0 = acc_dot(dot0, x0, x1, x2, x3, __ldcs(w_u4_0 + idx));
+      if (ok1) dot1 = acc_dot(dot1, x0, x1, x2, x3, __ldcs(w_u4_1 + idx));
+    }
+    finalize_cand(ok0, dot0, mi0, 0);
+    finalize_cand(ok1, dot1, mi1, 0);
+  } else {
 #pragma unroll 1
-  for (int pass = 0; pass < kPasses; ++pass) {
+  for (int pass = 0; pass < 2; ++pass) {
     const int32_t mi0 = pick_next_cand();
     const int32_t mi1 = pick_next_cand();
     const int32_t mi2 = pick_next_cand();
@@ -632,6 +702,7 @@ __global__ __launch_bounds__(256, 4) void lm_head_certify_generic_stage2_kernel(
     finalize_cand(ok1, dot1, mi1, base_slot + 1);
     finalize_cand(ok2, dot2, mi2, base_slot + 2);
     finalize_cand(ok3, dot3, mi3, base_slot + 3);
+  }
   }
   if constexpr (kTopK) {
     __syncthreads();

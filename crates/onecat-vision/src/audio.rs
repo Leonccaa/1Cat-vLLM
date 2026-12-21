@@ -1,4 +1,5 @@
-// SPDX-License-Identifier: Apache-2.0
+// SPDX-License-Identifier: LicenseRef-MITNC-1.0
+// Copyright (c) 2025-2026 1CatAI and contributors
 // 1Cat-vLLM 2.3.0 — Pure-Rust Multimodal Audio Frontend (WAV RIFF Decoder + Log-Mel Spectrogram).
 //
 // Strictly memory-safe (0 unsafe, 0 production unwrap/expect), enforcing hard byte/duration/sample

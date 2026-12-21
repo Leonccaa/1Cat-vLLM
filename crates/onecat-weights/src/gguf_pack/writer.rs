@@ -1,4 +1,5 @@
-// SPDX-License-Identifier: Apache-2.0
+// SPDX-License-Identifier: LicenseRef-MITNC-1.0
+// Copyright (c) 2025-2026 1CatAI and contributors
 // 1Cat-vLLM 2.2.1 — Per-rank GGUF tensor sharding & native GGML block `.1cw` emission
 // (Dense + MoE 3D experts + GDN linear attention + Hyper-Connections + QSA indexer).
 

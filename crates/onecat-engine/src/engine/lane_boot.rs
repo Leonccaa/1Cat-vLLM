@@ -1,6 +1,6 @@
-// SPDX-License-Identifier: Apache-2.0
+// SPDX-License-Identifier: LicenseRef-MITNC-1.0
+// Copyright (c) 2025-2026 1CatAI and contributors
 // 1Cat-vLLM 2.3.0 — Same-GPU Mini-PD Prefill Lane Boot, Runner Factory & Coordinator Pump.
-
 use std::collections::{HashSet, VecDeque};
 use std::sync::atomic::Ordering;
 use std::sync::{Arc, mpsc as std_mpsc};
@@ -675,8 +675,10 @@ mod tests {
             restore_gdn_copies: Vec::new(),
             save_gdn_copies: Vec::new(),
             pending_gdn_saves: Vec::new(),
+            deferred_tail_saves: Vec::new(),
             pinned_restore_hashes: Vec::new(),
             released_gdn_slots: Vec::new(),
+            tail_saves: Vec::new(),
             hicache_evict_ops: Vec::new(),
             hicache_prefetch_ops: Vec::new(),
             ngram_prefix_seeds: Vec::new(),
@@ -711,6 +713,7 @@ mod tests {
             has_stop_strings: false,
             old_gdn_slots: Vec::new(),
             released_gdn_slots: Vec::new(),
+            tail_saves: Vec::new(),
             hicache_evict_ops: Vec::new(),
             hicache_prefetch_ops: Vec::new(),
         })
@@ -768,8 +771,7 @@ mod tests {
         assert!(!dirty.needs_drain(PrefillLaneTier::Restricted));
         assert!(!dirty.needs_drain(PrefillLaneTier::Full));
 
-        // DualDisjoint (main_restricted) needs NO sync before Restricted (48 SMs),
-        // but MUST drain before LaneOnly Full (80 SMs).
+        // DualDisjoint: no sync before Restricted (48 SMs), drain before Full (80 SMs).
         dirty.mark(false);
         assert!(!dirty.needs_drain(PrefillLaneTier::Restricted));
         assert!(dirty.needs_drain(PrefillLaneTier::Full));

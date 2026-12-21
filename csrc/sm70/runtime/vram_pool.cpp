@@ -1,4 +1,5 @@
-// SPDX-License-Identifier: Apache-2.0
+// SPDX-License-Identifier: LicenseRef-MITNC-1.0
+// Copyright (c) 2025-2026 1CatAI and contributors
 // 1Cat-vLLM 2.0.0 — L0 Raw VRAM, Async Memcpy/Memset & 256B Best-Fit VRAM Pool.
 #include "runtime/internal.hpp"
 

@@ -1,4 +1,5 @@
-// SPDX-License-Identifier: Apache-2.0
+// SPDX-License-Identifier: LicenseRef-MITNC-1.0
+// Copyright (c) 2025-2026 1CatAI and contributors
 // 1Cat-vLLM 2.0.0 — Internal C++20/CUDA runtime bridge for L0/L1/L2 translation
 // units. Not part of the public C ABI (pure C callers only include
 // <onecat/*.h>).
@@ -50,6 +51,9 @@ void set_last_error(const char* fmt, ...);
 
 OnecatStatus check_cuda(cudaError_t err, const char* file, int line = 0);
 OnecatStatus check_cublas(cublasStatus_t st, const char* file, int line = 0);
+
+// Number of SMs of `device`; a device that cannot be queried is an error, not a guessed count.
+OnecatStatus device_sm_count(int device, int32_t* out_sms);
 
 cudaStream_t unwrap_stream(OnecatStream s);
 int unwrap_stream_device(OnecatStream s);

@@ -1,4 +1,5 @@
-// SPDX-License-Identifier: Apache-2.0
+// SPDX-License-Identifier: LicenseRef-MITNC-1.0
+// Copyright (c) 2025-2026 1CatAI and contributors
 // onecat-loc-exempt: Cohesive ContinuousScheduler core state machine, request admission, and cancellation lifecycle
 // 1Cat-vLLM 2.0.0 — Continuous Batching Scheduler with Pure Prefill/Decode Separation,
 // SGLang LPM/FCFS Admission, AdmissionWatermark, UnifiedRadixCache Checkpoints & MTP k=1..7.
@@ -11,8 +12,10 @@ mod lane;
 mod loop_guard;
 mod pd_handoff;
 mod policy;
+mod preempt;
 pub(crate) mod prefix;
 mod spec_cost;
+mod tail_snapshot;
 mod vision_prefix;
 
 use std::collections::{HashMap, VecDeque};
@@ -153,6 +156,8 @@ pub struct ScheduledStep {
     pub save_gdn_copies: Vec<(i32, i32)>,
     /// Logical GDN slots released by finished/cancelled/preempted sequences since the previous step.
     pub released_gdn_slots: Vec<i32>,
+    /// `(src_active, dst_prefix, token_count)` window tails saved before those slots are released.
+    pub tail_saves: Vec<(i32, i32, i32)>,
     /// L1 -> L2 HiCache DMA eviction ops queued while allocating KV blocks for this step.
     pub hicache_evict_ops: Vec<HiCacheEvictOp>,
     /// L2 -> L1 HiCache DMA prefetch ops to restore warm CPU-cached KV/GDN blocks before forward.
@@ -160,6 +165,9 @@ pub struct ScheduledStep {
     pub(super) pinned_restore_hashes: Vec<u64>,
     /// `(seq_id, token_count, dst_prefix_slot, boundary_hash, tier)`
     pub(crate) pending_gdn_saves: Vec<(u64, usize, i32, u64, onecat_kv::CheckpointTier)>,
+    /// `(src_active, dst_prefix, token_count, boundary_hash)` window tails of prompt checkpoints
+    /// inside this step's chunks, queued as tail saves once the step has run (`tail_snapshot.rs`).
+    pub(crate) deferred_tail_saves: Vec<(i32, i32, i32, u64)>,
     /// Optional `(mtp_slot, cached_prefix_tokens)` seeds for model-free N-gram lookup drafters
     /// when a sequence begins prefill after a prefix-cache hit (`positions[0] > 0`).
     pub ngram_prefix_seeds: Vec<(i32, Vec<i32>)>,
@@ -200,6 +208,8 @@ pub struct ScheduledMtpRound {
     pub all_pure_greedy: bool,
     /// Logical GDN slots released by finished/cancelled/preempted sequences since the previous step.
     pub released_gdn_slots: Vec<i32>,
+    /// `(src_active, dst_prefix, token_count)` window tails saved before those slots are released.
+    pub tail_saves: Vec<(i32, i32, i32)>,
     /// L1 -> L2 HiCache DMA eviction ops queued while allocating MTP verify KV blocks.
     pub hicache_evict_ops: Vec<HiCacheEvictOp>,
     /// L2 -> L1 HiCache DMA prefetch ops pending from earlier L2 admissions before this round.
@@ -240,6 +250,9 @@ pub struct ContinuousScheduler {
     pub(super) hybrid_cache: Option<HybridPrefixCache>,
     pub(super) free_gdn_slots: VecDeque<i32>,
     pub(super) pending_released_gdn_slots: Vec<i32>,
+    /// Window snapshots at the end of answers (`tail_snapshot.rs`).
+    pub(super) tail_snapshots: bool,
+    pub(super) pending_tail_saves: Vec<(i32, i32, i32)>,
     /// Scheduler-level L2 -> L1 HiCache DMA prefetch ops unconditionally drained into the very
     /// next dispatched GPU step so cancelling/skipping/preempting a sequence never drops DMA ops
     /// for L1 blocks already committed to `UnifiedRadixCache` / `HybridPrefixCache`.
@@ -315,6 +328,8 @@ impl ContinuousScheduler {
             hybrid_cache: None,
             free_gdn_slots,
             pending_released_gdn_slots: Vec::new(),
+            tail_snapshots: false,
+            pending_tail_saves: Vec::new(),
             pending_hicache_prefetch: Vec::new(),
             free_mtp_slots,
             max_concurrency: max_conc,

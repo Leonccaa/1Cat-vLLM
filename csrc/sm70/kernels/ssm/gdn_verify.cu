@@ -1,4 +1,5 @@
-// SPDX-License-Identifier: Apache-2.0
+// SPDX-License-Identifier: LicenseRef-MITNC-1.0
+// Modified by 1CatAI. Incorporated vLLM portions retain Apache-2.0. See NOTICE.
 // 1Cat-vLLM 2.0.0 — L2 SSM/GDN: 3-in-1 Fused Verify + Deferred Replay + RMSNorm.
 // 100% Pure AOT SM70 CUDA — ZERO Triton JIT, ZERO getenv, LOCAL == 0.
 

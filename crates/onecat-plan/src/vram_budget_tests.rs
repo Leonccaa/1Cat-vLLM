@@ -1,4 +1,5 @@
-// SPDX-License-Identifier: Apache-2.0
+// SPDX-License-Identifier: LicenseRef-MITNC-1.0
+// Copyright (c) 2025-2026 1CatAI and contributors
 // 1Cat-vLLM 2.3.0 — Unit tests for exact Qwen4/Flash-Next VRAM budgeting, VRAM-aware default
 // concurrency (`RSI-0094`), explicit override preservation, and actionable capacity warnings.
 

@@ -1,4 +1,5 @@
-// SPDX-License-Identifier: Apache-2.0
+// SPDX-License-Identifier: LicenseRef-MITNC-1.0
+// Copyright (c) 2025-2026 1CatAI and contributors
 // 1Cat-vLLM 2.3.1 — DFlash-2 sidecar packer for Muse-Glimmer (W4A16_NVFP4 QAT & BF16/FP16)
 // with 256-aligned zero-padding for `candidate_selector.{predecessor,successor}_codebook`.
 

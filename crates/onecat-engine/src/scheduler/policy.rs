@@ -1,4 +1,5 @@
-// SPDX-License-Identifier: Apache-2.0
+// SPDX-License-Identifier: LicenseRef-MITNC-1.0
+// Copyright (c) 2025-2026 1CatAI and contributors
 // onecat-loc-exempt: Cohesive SGLang-aligned scheduling policy, AdmissionWatermark, unified StepBudgetController, and ITL telemetry
 //! Unified SGLang-aligned scheduling policy, admission memory watermark, PP1/PP4 phase budget
 //! controller, Aging-SRPT prefill ordering, and bounded rolling ITL/queue-wait telemetry.

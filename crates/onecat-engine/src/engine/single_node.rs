@@ -1,4 +1,5 @@
-// SPDX-License-Identifier: Apache-2.0
+// SPDX-License-Identifier: LicenseRef-MITNC-1.0
+// Copyright (c) 2025-2026 1CatAI and contributors
 // 1Cat-vLLM 2.0.0 — Single-Node TP1/TP2/TP4 CPU-GPU Async Overlap Coordinator Loop & Sleep/Wake.
 //
 // Overlaps Step N-1 CPU detokenization, SSE emission, non-zero TP rank ack draining,
@@ -546,6 +547,7 @@ pub(super) fn coordinator_loop<T: TokenizerDecode + 'static>(
                                         }
                                     }
                                     Some(ScheduledWork::MtpRound(mut mtp)) => {
+                                        scheduler.requeue_tail_saves(&mtp.tail_saves);
                                         scheduler
                                             .requeue_released_gdn_slots(&mtp.released_gdn_slots);
                                         scheduler.requeue_hicache_ops(
@@ -553,6 +555,7 @@ pub(super) fn coordinator_loop<T: TokenizerDecode + 'static>(
                                             &mtp.hicache_prefetch_ops,
                                         );
                                         mtp.released_gdn_slots.clear();
+                                        mtp.tail_saves.clear();
                                         mtp.hicache_evict_ops.clear();
                                         mtp.hicache_prefetch_ops.clear();
                                     }

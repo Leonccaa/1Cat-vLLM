@@ -1,4 +1,5 @@
-// SPDX-License-Identifier: Apache-2.0
+// SPDX-License-Identifier: LicenseRef-MITNC-1.0
+// Copyright (c) 2025-2026 1CatAI and contributors
 // 1Cat-vLLM 2.3.0 — Standalone SM70 CTest:
 //   - onecat_layernorm_fp16 (Vec8Reg, Half2Reg, GenericTwoPass, in-place)
 //   - onecat_dsa_indexer_prep_int8 (DCP=1/4, LayerNorm + per-64 INT8 + weights)

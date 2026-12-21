@@ -1,9 +1,11 @@
-// SPDX-License-Identifier: Apache-2.0
+// SPDX-License-Identifier: LicenseRef-MITNC-1.0
+// Modified by 1CatAI. Incorporated vLLM portions retain Apache-2.0. See NOTICE.
 // 1Cat-vLLM 2.0.0 — L2 Attention: DFlash2-7 Paged GQA M=8 G=4 KT=16 &
 // Fused 5-Layer Context K-Norm + NeoX RoPE + KV Cache Write.
 // Zero getenv, regs <= 128, LOCAL == 0 on SM70.
 
 #include "qsa_common.cuh"
+#include "../common/func_attr_once.hpp"
 
 namespace {
 
@@ -1235,19 +1237,17 @@ OnecatStatus onecat_spec_paged_gqa_fp16(const OnecatSpecPagedGqaDesc* desc,
       (num_seqs <= 2 && num_seqs * num_q_heads <= kDfGqaMaxGroups &&
        eff_kv_span <= 16384);
   {
-    static bool s_df_h1_carveout_init[16] = {};
-    static bool s_df_carveout_init[16] = {};
-    if (target_dev >= 0 && target_dev < 16) {
-      if (use_h1 && !s_df_h1_carveout_init[target_dev]) {
-        cudaFuncSetAttribute(dflash2_paged_gqa_m8_h1_kt16_w4_kernel,
-                             cudaFuncAttributePreferredSharedMemoryCarveout,
-                             100);
-        s_df_h1_carveout_init[target_dev] = true;
-      } else if (!use_h1 && !s_df_carveout_init[target_dev]) {
-        cudaFuncSetAttribute(dflash2_paged_gqa_m8_g4_kt16_w8_kernel,
-                             cudaFuncAttributePreferredSharedMemoryCarveout, 66);
-        s_df_carveout_init[target_dev] = true;
-      }
+    static onecat::sm70::FuncAttrOnce h1_carveout;
+    static onecat::sm70::FuncAttrOnce g4_carveout;
+    const OnecatStatus carveout_status =
+        use_h1 ? h1_carveout.ensure_carveout(
+                     reinterpret_cast<const void*>(dflash2_paged_gqa_m8_h1_kt16_w4_kernel),
+                     target_dev, 100, "onecat_spec_paged_gqa_fp16(h1)")
+               : g4_carveout.ensure_carveout(
+                     reinterpret_cast<const void*>(dflash2_paged_gqa_m8_g4_kt16_w8_kernel),
+                     target_dev, 66, "onecat_spec_paged_gqa_fp16");
+    if (carveout_status != ONECAT_OK) {
+      return carveout_status;
     }
   }
 

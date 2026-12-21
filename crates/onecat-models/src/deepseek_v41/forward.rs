@@ -1,4 +1,5 @@
-// SPDX-License-Identifier: Apache-2.0
+// SPDX-License-Identifier: LicenseRef-MITNC-1.0
+// Copyright (c) 2025-2026 1CatAI and contributors
 // 1Cat-vLLM 2.0.0 — ModelRunner implementation for DeepseekV41Rank (prepare, graph capture/replay, forward).
 
 use std::ffi::c_void;
@@ -11,8 +12,8 @@ use onecat_ops::mla as ops_mla;
 use onecat_ops::spec as ops_spec;
 use onecat_ops::tensor as ops_tensor;
 use onecat_ops::{
-    Comm, DeviceMutPtr, DevicePtr, OnecatHcCollapseExpandDesc, OnecatMlaDcpInt8AttnDesc,
-    OnecatStream, Session,
+    Comm, DeviceMutPtr, DevicePtr, OnecatHcCollapseExpandDesc, OnecatHcTransitionDesc,
+    OnecatMlaDcpInt8AttnDesc, OnecatStream, Session,
 };
 use onecat_plan::AccelerationProfile;
 
@@ -26,22 +27,22 @@ use super::types::{
 };
 
 impl DeepseekV41Rank {
-    /// Warms up Stage 3's 1-hop TP4 NVLink P2P-LL top1x handle before any CUDA Graph capture
-    /// so both standard decode and verify graphs use the lock-free 1-hop top1x fast path.
+    /// Warms up Stage 3's 1-hop (TP4) or 2-hop dual-island (TP8) NVLink P2P-LL top1x handle
+    /// before any CUDA Graph capture so verify graphs and persistent Markov use lock-free top1x.
     pub fn ensure_lm_head_p2p_ll_ready(&self, comm: Option<&Comm>) -> Result<bool> {
-        if !self.is_last_stage() || !self.lm_head.is_sharded() || self.tp_size != 4 {
+        if !self.is_last_stage() || !self.lm_head.is_sharded() || !matches!(self.tp_size, 4 | 8) {
             return Ok(false);
         }
         Ok(self.lm_head.ensure_p2p_ll_ready(comm, false)?.is_some())
     }
 
-    /// Returns the in-graph verify token buffer when Stage-3 Verify CUDA Graphs already fused
-    /// `local_argmax_fp16 + p2p_ll_top1x_tp4` directly into `d_verify_tokens`.
+    /// Returns the in-graph verify token buffer when final-stage Verify CUDA Graphs already fused
+    /// `local_argmax_fp16 + p2p_ll_top1x` directly into `d_verify_tokens`.
     #[inline]
     pub fn verify_tokens_buf(&self) -> Option<&onecat_ops::DeviceBuffer> {
         if self.is_last_stage()
             && self.lm_head.is_sharded()
-            && self.tp_size == 4
+            && matches!(self.tp_size, 4 | 8)
             && self.lm_head.p2p_ll_handle().is_some()
         {
             Some(&self.lm_head.d_verify_tokens)
@@ -80,6 +81,7 @@ impl DeepseekV41Rank {
         sess: &Session,
         num_tokens: i32,
         logit_token_indices: Option<&[i32]>,
+        final_collapsed: bool,
         stream: OnecatStream,
     ) -> Result<*const c_void> {
         if let Some(indices) = logit_token_indices
@@ -87,19 +89,21 @@ impl DeepseekV41Rank {
         {
             return Ok(ptr::null());
         }
-        ops_mhc::hc_collapse_norm_fp16(
-            &OnecatHcCollapseExpandDesc {
-                hidden_fp32: DevicePtr::from_buf(&self.d_hidden_fp32).as_typed_ptr::<f32>(),
-                pre_fp32: DevicePtr::from_buf(&self.d_pre_a).as_typed_ptr::<f32>(),
-                norm_w_fp16: self.final_norm.as_ptr(),
-                out_fp16: self.d_block_out_fp16.as_mut_ptr(),
-                num_tokens,
-                hidden_size: self.hidden_size,
-                eps: DSV41_RMS_EPS,
-                ..Default::default()
-            },
-            stream,
-        )?;
+        if !final_collapsed {
+            ops_mhc::hc_collapse_norm_fp16(
+                &OnecatHcCollapseExpandDesc {
+                    hidden_fp32: DevicePtr::from_buf(&self.d_hidden_fp32).as_typed_ptr::<f32>(),
+                    pre_fp32: DevicePtr::from_buf(&self.d_pre_a).as_typed_ptr::<f32>(),
+                    norm_w_fp16: self.final_norm.as_ptr(),
+                    out_fp16: self.d_block_out_fp16.as_mut_ptr(),
+                    num_tokens,
+                    hidden_size: self.hidden_size,
+                    eps: DSV41_RMS_EPS,
+                    ..Default::default()
+                },
+                stream,
+            )?;
+        }
 
         if self.lm_head.is_sharded() || self.rank == 0 {
             let (lm_input, logit_rows) = self.lm_head.select_lm_input(
@@ -164,20 +168,36 @@ impl DeepseekV41Rank {
         }
         Ok(())
     }
-    /// Returns the local layer index `li > 0` of this stage's Engram layer (Stage 0: `L1` ->
-    /// `Some(1)`, Stage 1: `L14` -> `Some(3)`), enabling split CUDA Graph capture `[0..li)` and
-    /// `[li..end)` so Engram IB peer RTT overlaps 100% behind prior layers' GPU compute.
+
+    /// Returns the number of active Engram channels on this stage (`0`, `1`, or `2`).
     #[inline]
-    pub fn engram_split_layer_idx(&self) -> Option<usize> {
-        self.layers
-            .iter()
-            .position(|l| l.engram.is_some())
-            .filter(|&li| li > 0)
+    pub fn engram_channel_count(&self) -> usize {
+        self.engram_channels.len()
     }
 
-    /// Executes a contiguous local layer slice `[start_li..end_li)` with optional stage ingress
-    /// and egress, enabling split CUDA Graph capture around Layer-1 Engram without duplicating
-    /// forward logic.
+    /// Returns the local layer index `li > 0` where CUDA Graph capture splits around an Engram
+    /// layer so remote IB Engram RTT overlaps 100% behind prior layers' GPU compute:
+    /// - 2-channel stage (PP2 Stage 0: L1 local + L14 remote): splits before channel 1 (`Some(14)`).
+    /// - 1-channel stage (PP4 Stage 0 L1 or Stage 1 L14): splits before channel 0 (`Some(1)`/`Some(3)`).
+    #[inline]
+    pub fn engram_split_layer_idx(&self) -> Option<usize> {
+        if self.engram_channels.len() >= 2 {
+            self.layers.iter().enumerate().skip(1).find_map(|(li, l)| {
+                l.engram
+                    .as_ref()
+                    .is_some_and(|e| e.channel == 1)
+                    .then_some(li)
+            })
+        } else {
+            self.layers
+                .iter()
+                .position(|l| l.engram.is_some())
+                .filter(|&li| li > 0)
+        }
+    }
+
+    /// Executes a contiguous local layer range `[start_li..end_li)` with optional stage ingress
+    /// and egress, enabling zero-stall Engram split-graph capture on multi-Engram PP stages.
     #[allow(clippy::too_many_arguments)]
     pub fn forward_prepared_layer_range(
         &mut self,
@@ -187,8 +207,8 @@ impl DeepseekV41Rank {
         logit_token_indices: Option<&[i32]>,
         start_li: usize,
         end_li: usize,
-        run_ingress: bool,
-        run_egress: bool,
+        do_ingress: bool,
+        do_egress: bool,
         cancel: Option<StepCancelContext<'_>>,
         stream: OnecatStream,
     ) -> Result<ForwardOutcome> {
@@ -210,7 +230,7 @@ impl DeepseekV41Rank {
 
         // 1. Stage ingress: Stage 0 embeds into FP32 4-stream mHC + pre=[1,0,0,0];
         //    Stages > 0 unpack upstream PP transfer + ingest mirrored KV/index rows.
-        if run_ingress {
+        if do_ingress {
             if self.is_first_stage() {
                 ops_tensor::embedding_lookup_fp16(
                     DevicePtr::from_buf(&self.step_io.d_token_ids),
@@ -271,11 +291,12 @@ impl DeepseekV41Rank {
 
         // `d_pre_a` holds the delayed pre-mix entering each layer (initially [1,0,0,0] or received).
         let mut attn_mhc_precomputed = false;
+        let mut final_collapsed = false;
+        let mut precompact_valid_ratio = 0i32;
         let mut mode_a_compacted = false;
         let num_layers = self.layers.len();
-        let slice_end = end_li.min(num_layers);
-        let slice_start = start_li.min(slice_end);
-        for li in slice_start..slice_end {
+        let end_clamped = end_li.min(num_layers);
+        for li in start_li..end_clamped {
             let layer = &self.layers[li];
             if pacer.before_layer(li)? {
                 for ch in &self.engram_channels {
@@ -350,6 +371,7 @@ impl DeepseekV41Rank {
                 softmax_scale,
                 hidden_elems,
                 fuse_ll_ar_mhc,
+                &mut precompact_valid_ratio,
                 &mut mode_a_compacted,
                 stream,
             )?;
@@ -364,13 +386,21 @@ impl DeepseekV41Rank {
                 DeviceMutPtr::from_buf(&self.d_pre_a),
                 num_tokens,
                 false,
+                super::moe::MoeDeferMode::None,
                 stream,
             )?;
 
             // ---- 384-choose-6 Volta QPN MXFP4 MoE + Async-Overlapped FP8 Shared Expert ----
-            let can_fuse_next_attn = li + 1 < slice_end && self.layers[li + 1].engram.is_none();
-            let fuse_moe_ar = can_fuse_next_attn && fuse_ll_ar_mhc;
-            self.run_moe_block(
+            let can_fuse_next_attn = li + 1 < end_clamped && self.layers[li + 1].engram.is_none();
+            let can_fuse_final = !can_fuse_next_attn
+                && li + 1 == end_clamped
+                && do_egress
+                && self.is_last_stage()
+                && fuse_ll_ar_mhc
+                && num_tokens <= 24;
+            let fuse_moe_ar = fuse_ll_ar_mhc;
+            let allow_defer_w2_sg4 = (can_fuse_next_attn || can_fuse_final) && fuse_ll_ar_mhc;
+            let w2_defer = self.run_moe_block(
                 sess,
                 comm,
                 &layer.moe,
@@ -379,6 +409,7 @@ impl DeepseekV41Rank {
                 num_tokens,
                 hidden_elems,
                 fuse_moe_ar,
+                allow_defer_w2_sg4,
                 stream,
             )?;
 
@@ -394,9 +425,31 @@ impl DeepseekV41Rank {
                     DeviceMutPtr::from_buf(&self.d_pre_b),
                     num_tokens,
                     true,
+                    w2_defer,
                     stream,
                 )?;
                 attn_mhc_precomputed = true;
+            } else if can_fuse_final && let Some(c) = fused_ar_comm {
+                self.run_mhc_final_collapse(
+                    c,
+                    DevicePtr::from_buf(&self.d_block_out_fp32),
+                    DevicePtr::from_buf(&self.d_pre_a),
+                    self.final_norm,
+                    num_tokens,
+                    w2_defer,
+                    stream,
+                )?;
+                attn_mhc_precomputed = false;
+                final_collapsed = true;
+            } else if let Some(c) = fused_ar_comm {
+                self.run_mhc_ll_ar_expand_only(
+                    c,
+                    DevicePtr::from_buf(&self.d_block_out_fp32),
+                    num_tokens,
+                    true,
+                    stream,
+                )?;
+                attn_mhc_precomputed = false;
             } else {
                 ops_mhc::hc_expand_fp32(
                     &OnecatHcCollapseExpandDesc {
@@ -416,7 +469,7 @@ impl DeepseekV41Rank {
             }
             pacer.after_layer(li, stream)?;
         }
-        if !run_egress {
+        if !do_egress {
             return Ok(ForwardOutcome::Completed(ptr::null()));
         }
         if pacer.check_before_head(num_layers) {
@@ -439,6 +492,7 @@ impl DeepseekV41Rank {
             sess,
             num_tokens,
             logit_token_indices,
+            final_collapsed,
             stream,
         )?))
     }
@@ -667,10 +721,34 @@ impl ModelRunner for DeepseekV41Rank {
         stream: OnecatStream,
     ) -> Result<()> {
         let _ = self.ensure_lm_head_p2p_ll_ready(comm)?;
-        if self.dcp_size == 4
-            && let Some(tp_comm) = comm
+        if let Some(tp_comm) = comm
             && tp_comm.has_nvlink_p2p()
         {
+            ops_mhc::comm_ll_ar_mhc_transition_fp32(
+                tp_comm,
+                &OnecatHcTransitionDesc {
+                    num_tokens: 0,
+                    ..Default::default()
+                },
+                stream,
+            )?;
+            if tp_comm.world_size() == 8 {
+                self.preload_tp8_sharded_modules(sess, tp_comm, stream)?;
+            }
+        }
+        if self.dcp_size == 4
+            && let Some(dcp_comm) = self.dcp_comm.as_ref().or(comm)
+            && dcp_comm.has_nvlink_p2p()
+        {
+            ops_mla::attn_mla_ring_prep_dcp_ag_fp16(
+                dcp_comm,
+                &onecat_ops::OnecatMlaRingPrepDesc {
+                    num_tokens: 0,
+                    ..Default::default()
+                },
+                DeviceMutPtr::null(),
+                stream,
+            )?;
             for out_ptr in [
                 self.d_dcp_o_lse_recv.as_mut_ptr(),
                 self.d_workspace.as_mut_ptr(),
@@ -678,7 +756,7 @@ impl ModelRunner for DeepseekV41Rank {
                 if !out_ptr.is_null() {
                     ops_mla::attn_mla_dcp_int8_p2p(
                         sess,
-                        tp_comm,
+                        dcp_comm,
                         &OnecatMlaDcpInt8AttnDesc {
                             q_fp16: self.d_q_full.as_ptr(),
                             out_local_fp16: out_ptr,

@@ -1,4 +1,5 @@
-// SPDX-License-Identifier: Apache-2.0
+// SPDX-License-Identifier: LicenseRef-MITNC-1.0
+// Copyright (c) 2025-2026 1CatAI and contributors
 // 1Cat-vLLM 2.3.1 — Unit tests for RSI-0019 speculative accepted vs verified token accounting
 // across max_tokens, EOS, stop_token_ids, stop_strings, max_context, bonus-only, PP spec, and non-MTP.
 

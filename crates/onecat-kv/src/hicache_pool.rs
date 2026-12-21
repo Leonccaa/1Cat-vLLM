@@ -1,4 +1,5 @@
-// SPDX-License-Identifier: Apache-2.0
+// SPDX-License-Identifier: LicenseRef-MITNC-1.0
+// Copyright (c) 2025-2026 1CatAI and contributors
 // 1Cat-vLLM 2.1.0 — L2 HiCache integration, two-tier L1+L2 prefix restore & live Radix digest
 // for `PagedKvPool`.
 

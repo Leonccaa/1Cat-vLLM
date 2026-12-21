@@ -1,4 +1,5 @@
-// SPDX-License-Identifier: Apache-2.0
+// SPDX-License-Identifier: LicenseRef-MITNC-1.0
+// Copyright (c) 2025-2026 1CatAI and contributors
 // 1Cat-vLLM 2.3.0 — Benchmark reporting helpers for RSI-0048 (resident vs estimated KV)
 // and RSI-0049 (per-tier draft acceptance rate, regular vs speculative decode breakdown,
 // decode-only active batch-width histograms, stream overlap, and optional GPU stage timing).

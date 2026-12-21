@@ -1,4 +1,5 @@
-// SPDX-License-Identifier: Apache-2.0
+// SPDX-License-Identifier: LicenseRef-MITNC-1.0
+// Copyright (c) 2025-2026 1CatAI and contributors
 // 1Cat-vLLM 2.0.0 — L2 MoE (Router, NVFP4/FP8/MXFP4 Grouped & Skinny MoE)
 // SM70 Kernel C ABI.
 // STRICT HYGIENE: 100% pure C. Zero CUDA / cuBLAS / NCCL / Torch / Python headers.
@@ -220,6 +221,18 @@ OnecatStatus onecat_moe_mxfp4_qpn_forward_overlap_fp32(
     OnecatSession sess, const OnecatMoeMxfp4ForwardDesc* desc,
     OnecatStream stream);
 
+OnecatStatus onecat_moe_mxfp4_qpn_forward_sg4_planned_fp32(
+    OnecatSession sess, const OnecatMoeMxfp4ForwardDesc* desc,
+    const int32_t* pre_perm, const int32_t* pre_gids, const int32_t* pre_goff,
+    float* w2_part_out_fp32, OnecatStream stream);
+
+OnecatStatus onecat_moe_mxfp4_qpn_forward_sg4_fused_shared_fp32(
+    OnecatSession sess, const OnecatMoeMxfp4ForwardDesc* desc,
+    const int32_t* pre_perm, const int32_t* pre_gids, const int32_t* pre_goff,
+    const void* shared_dn_codes, const float* shared_dn_scales,
+    const void* shared_mid_fp16, int32_t shared_block_n, int32_t shared_block_k,
+    float* w2_part_out_fp32, OnecatStream stream);
+
 typedef struct OnecatMoeRouterSqrtSpDesc {
   const float* logits_fp32;   // Top-K variant (NULL for GEMV variant)
   const void* x_fp16;         // GEMV variant (NULL for Top-K variant)
@@ -241,6 +254,26 @@ OnecatStatus onecat_moe_router_topk_sqrtsoftplus_fp32(
 
 OnecatStatus onecat_moe_router_gemv_topk_sqrtsoftplus_fp32(
     const OnecatMoeRouterSqrtSpDesc* desc, OnecatStream stream);
+
+OnecatStatus onecat_moe_router_gemv_topk_plan_sqrtsoftplus_fp32(
+    const OnecatMoeRouterSqrtSpDesc* desc, int32_t* out_perm, int32_t* out_gids,
+    int32_t* out_goff, OnecatStream stream);
+
+OnecatStatus onecat_moe_shared_gu_router_plan_sqrtsp_m8(
+    OnecatSession sess, const OnecatMoeRouterSqrtSpDesc* router_desc,
+    const void* shared_gu_codes, const float* shared_gu_scales,
+    void* shared_mid_fp16, float* ws_sh_part_fp32, size_t ws_sh_bytes,
+    int32_t shared_inter, int32_t block_n, int32_t block_k, float swiglu_limit,
+    int32_t* out_perm, int32_t* out_gids, int32_t* out_goff,
+    OnecatStream stream);
+
+OnecatStatus onecat_moe_shared_gu_router_plan_sqrtsp_sharded_m8(
+    OnecatSession sess, OnecatComm comm,
+    const OnecatMoeRouterSqrtSpDesc* router_desc, const void* shared_gu_codes,
+    const float* shared_gu_scales, void* shared_mid_fp16,
+    float* ws_sh_part_fp32, size_t ws_sh_bytes, int32_t shared_inter,
+    int32_t block_n, int32_t block_k, float swiglu_limit, int32_t* out_perm,
+    int32_t* out_gids, int32_t* out_goff, OnecatStream stream);
 
 // ---- Wave-F1 Unified MoE WNA16 (AWQ / GPTQ / W4A16 / W8A16) ----
 typedef struct OnecatMoeWna16Desc {

@@ -1,4 +1,5 @@
-// SPDX-License-Identifier: Apache-2.0
+// SPDX-License-Identifier: LicenseRef-MITNC-1.0
+// Copyright (c) 2025-2026 1CatAI and contributors
 // 1Cat-vLLM 2.0.0 — Multimodal RadixCache Prefix Keying & Chunked Prefill Vision Routing.
 
 use std::sync::Arc;
@@ -18,7 +19,7 @@ pub(super) fn image_spans(images: &[VisionImageInput]) -> Vec<(usize, usize, u64
 
 /// Build keys for completed blocks up to `end`. In native MTP the last row uses the
 /// token at the next block's first position; borrow it from the prompt, not from KV length.
-fn prefix_key_for_end(
+pub(super) fn prefix_key_for_end(
     tokens: &[i32],
     images: &[VisionImageInput],
     tenant: u64,
@@ -341,8 +342,10 @@ pub(super) fn commit_prefill_kv_prefix(
     } else {
         pending_gdn_saves
             .iter()
-            .find(|&&(sid, _, _, _, _)| sid == seq.req.id)
-            .map_or(0, |&(_, tc, _, _, _)| tc.min(seq.kv_len))
+            .filter(|&&(sid, _, _, _, _)| sid == seq.req.id)
+            .map(|&(_, tc, _, _, _)| tc.min(seq.kv_len))
+            .max()
+            .unwrap_or(0)
     };
     let tokens = if with_next {
         &seq.req.prompt_tokens

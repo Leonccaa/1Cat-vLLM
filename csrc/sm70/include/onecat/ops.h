@@ -1,4 +1,5 @@
-// SPDX-License-Identifier: Apache-2.0
+// SPDX-License-Identifier: LicenseRef-MITNC-1.0
+// Copyright (c) 2025-2026 1CatAI and contributors
 // 1Cat-vLLM 2.0.0 — L2 Capability-Family SM70 Kernel C ABI (Umbrella Header).
 // STRICT RULES:
 //   1. Grouped ONLY by capability family (gemm, norm_quant, attention, moe,

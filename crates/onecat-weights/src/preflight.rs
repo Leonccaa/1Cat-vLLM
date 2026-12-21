@@ -1,4 +1,5 @@
-// SPDX-License-Identifier: Apache-2.0
+// SPDX-License-Identifier: LicenseRef-MITNC-1.0
+// Copyright (c) 2025-2026 1CatAI and contributors
 // 1Cat-vLLM 2.3.0 — Shared read-only weight-pack & overlay preflight checks for
 // `onecat plan`, `onecat serve`, `onecat bench`, and `auto_pack`.
 

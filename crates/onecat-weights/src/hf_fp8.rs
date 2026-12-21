@@ -1,4 +1,5 @@
-// SPDX-License-Identifier: Apache-2.0
+// SPDX-License-Identifier: LicenseRef-MITNC-1.0
+// Copyright (c) 2025-2026 1CatAI and contributors
 // 1Cat-vLLM 2.0.0 — Pure-Rust HuggingFace Safetensors FP8 linear packing helpers
 // (blockwise `weight_scale_inv`, per-channel/per-tensor `weight_scale` for TP1/2/4/8).
 

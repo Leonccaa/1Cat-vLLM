@@ -1,4 +1,5 @@
-// SPDX-License-Identifier: Apache-2.0
+// SPDX-License-Identifier: LicenseRef-MITNC-1.0
+// Copyright (c) 2025-2026 1CatAI and contributors
 // 1Cat-vLLM 2.3.0 — Per-Rank Same-GPU Mini-PD `LaneWorkerPool` (CUDA Green Context SM Partitions).
 
 use std::sync::atomic::{AtomicUsize, Ordering};

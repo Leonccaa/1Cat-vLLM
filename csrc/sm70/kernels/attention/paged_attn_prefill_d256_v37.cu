@@ -1,4 +1,5 @@
-// SPDX-License-Identifier: Apache-2.0
+// SPDX-License-Identifier: LicenseRef-MITNC-1.0
+// Copyright (c) 2025-2026 1CatAI and contributors
 // 1Cat-vLLM 2.0.0 — L2 Attention: Pure-SM70 v37 Fused FlashAttention-2
 // 128x128 D=256 (4x2 Warps, 1 CTA/SM, <= 64 KiB Dynamic SMEM + 64 KiB Private
 // L1 for Q[128][256], Direct Paged KV + Split-KV) Long-Prefill Pipeline.

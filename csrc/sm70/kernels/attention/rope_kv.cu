@@ -1,4 +1,5 @@
-// SPDX-License-Identifier: Apache-2.0
+// SPDX-License-Identifier: LicenseRef-MITNC-1.0
+// Copyright (c) 2025-2026 1CatAI and contributors
 // 1Cat-vLLM 2.0.0 — L2 Attention: FP64 RoPE Cache (#1800) + Fused
 // QK-Norm/RoPE/KV-Write. STRICT HYGIENE: Zero Torch / ATen / c10 / Python
 // headers. Zero env-var lookups. Zero local-memory stack spills (LOCAL == 0,
@@ -972,13 +973,15 @@ __global__ __launch_bounds__(32, 16) void qk_norm_rope_kv_write_warp_fast_kernel
   }
 }
 
+// The TQ4 cache packs 8 elements per lane, so the warp-fast kernel exists for it at head_dim 256 only.
+template <OnecatKvCodec kCodec, int kHeadDim>
+constexpr bool kWarpFastQkNormRopeKvSupported =
+    !(kCodec == ONECAT_KV_TQ4_NC && kHeadDim / 32 != 8);
+
 template <OnecatKvCodec kCodec, int kHeadDim>
 bool can_use_warp_fast_qk_norm_rope_kv(const OnecatQkNormRopeKvDesc* desc,
                                        bool do_kv_write) {
   constexpr int kElems = kHeadDim / 32;
-  if constexpr (kCodec == ONECAT_KV_TQ4_NC && kElems != 8) {
-    return false;
-  }
   constexpr uintptr_t kHalfAlign = static_cast<uintptr_t>(kElems * 2 - 1);
   constexpr uintptr_t kCacheAlign =
       (kCodec == ONECAT_KV_FP16)
@@ -1015,6 +1018,40 @@ bool can_use_warp_fast_qk_norm_rope_kv(const OnecatQkNormRopeKvDesc* desc,
   return true;
 }
 
+// Launches the warp-fast kernel when it exists for this codec and head_dim and the descriptor allows it;
+// `status` is the launch result then.
+template <OnecatKvCodec kCodec, int kHeadDim>
+bool try_launch_warp_fast_qk_norm_rope_kv(const OnecatQkNormRopeKvDesc* desc, bool do_kv_write,
+                                          cudaStream_t cu_stream, OnecatStatus& status) {
+  if constexpr (!kWarpFastQkNormRopeKvSupported<kCodec, kHeadDim>) {
+    return false;
+  } else {
+    if (desc->head_dim != kHeadDim ||
+        !can_use_warp_fast_qk_norm_rope_kv<kCodec, kHeadDim>(desc, do_kv_write)) {
+      return false;
+    }
+    const int32_t total_warps =
+        desc->num_q_heads + desc->num_kv_heads +
+        (do_kv_write ? desc->num_kv_heads : 0);
+    const dim3 fast_grid(static_cast<unsigned int>(desc->num_tokens),
+                         static_cast<unsigned int>(total_warps));
+    qk_norm_rope_kv_write_warp_fast_kernel<kCodec, kHeadDim>
+        <<<fast_grid, 32, 0, cu_stream>>>(
+            static_cast<__half*>(desc->q), static_cast<__half*>(desc->k),
+            static_cast<const __half*>(desc->v),
+            static_cast<const __half*>(desc->q_norm_w),
+            static_cast<const __half*>(desc->k_norm_w),
+            static_cast<const float*>(desc->cos_sin_cache), desc->positions,
+            desc->slot_mapping, desc->k_cache, desc->v_cache,
+            static_cast<float*>(desc->k_scales),
+            static_cast<float*>(desc->v_scales), desc->num_q_heads,
+            desc->num_kv_heads, desc->rotary_dim, desc->rms_eps,
+            desc->gemma_norm, desc->neox_style);
+    status = onecat::detail::check_cuda(cudaGetLastError(), "onecat_qk_norm_rope_kv_write");
+    return true;
+  }
+}
+
 template <OnecatKvCodec kCodec>
 OnecatStatus launch_qk_norm_rope_kv(const OnecatQkNormRopeKvDesc* desc,
                                     cudaStream_t cu_stream) {
@@ -1022,49 +1059,10 @@ OnecatStatus launch_qk_norm_rope_kv(const OnecatQkNormRopeKvDesc* desc,
       (desc->num_kv_heads > 0 && desc->slot_mapping != nullptr &&
        desc->k_cache != nullptr && desc->v_cache != nullptr &&
        desc->v != nullptr);
-  if (desc->head_dim == 256 &&
-      can_use_warp_fast_qk_norm_rope_kv<kCodec, 256>(desc, do_kv_write)) {
-    const int32_t total_warps =
-        desc->num_q_heads + desc->num_kv_heads +
-        (do_kv_write ? desc->num_kv_heads : 0);
-    const dim3 fast_grid(static_cast<unsigned int>(desc->num_tokens),
-                         static_cast<unsigned int>(total_warps));
-    qk_norm_rope_kv_write_warp_fast_kernel<kCodec, 256>
-        <<<fast_grid, 32, 0, cu_stream>>>(
-            static_cast<__half*>(desc->q), static_cast<__half*>(desc->k),
-            static_cast<const __half*>(desc->v),
-            static_cast<const __half*>(desc->q_norm_w),
-            static_cast<const __half*>(desc->k_norm_w),
-            static_cast<const float*>(desc->cos_sin_cache), desc->positions,
-            desc->slot_mapping, desc->k_cache, desc->v_cache,
-            static_cast<float*>(desc->k_scales),
-            static_cast<float*>(desc->v_scales), desc->num_q_heads,
-            desc->num_kv_heads, desc->rotary_dim, desc->rms_eps,
-            desc->gemma_norm, desc->neox_style);
-    return onecat::detail::check_cuda(cudaGetLastError(),
-                                      "onecat_qk_norm_rope_kv_write");
-  }
-  if (desc->head_dim == 128 &&
-      can_use_warp_fast_qk_norm_rope_kv<kCodec, 128>(desc, do_kv_write)) {
-    const int32_t total_warps =
-        desc->num_q_heads + desc->num_kv_heads +
-        (do_kv_write ? desc->num_kv_heads : 0);
-    const dim3 fast_grid(static_cast<unsigned int>(desc->num_tokens),
-                         static_cast<unsigned int>(total_warps));
-    qk_norm_rope_kv_write_warp_fast_kernel<kCodec, 128>
-        <<<fast_grid, 32, 0, cu_stream>>>(
-            static_cast<__half*>(desc->q), static_cast<__half*>(desc->k),
-            static_cast<const __half*>(desc->v),
-            static_cast<const __half*>(desc->q_norm_w),
-            static_cast<const __half*>(desc->k_norm_w),
-            static_cast<const float*>(desc->cos_sin_cache), desc->positions,
-            desc->slot_mapping, desc->k_cache, desc->v_cache,
-            static_cast<float*>(desc->k_scales),
-            static_cast<float*>(desc->v_scales), desc->num_q_heads,
-            desc->num_kv_heads, desc->rotary_dim, desc->rms_eps,
-            desc->gemma_norm, desc->neox_style);
-    return onecat::detail::check_cuda(cudaGetLastError(),
-                                      "onecat_qk_norm_rope_kv_write");
+  OnecatStatus fast_status = ONECAT_OK;
+  if (try_launch_warp_fast_qk_norm_rope_kv<kCodec, 256>(desc, do_kv_write, cu_stream, fast_status) ||
+      try_launch_warp_fast_qk_norm_rope_kv<kCodec, 128>(desc, do_kv_write, cu_stream, fast_status)) {
+    return fast_status;
   }
 
   const int32_t total_heads = desc->num_q_heads + desc->num_kv_heads;

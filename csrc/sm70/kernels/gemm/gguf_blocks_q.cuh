@@ -1,4 +1,5 @@
-// SPDX-License-Identifier: Apache-2.0
+// SPDX-License-Identifier: LicenseRef-MITNC-1.0
+// Copyright (c) 2025-2026 1CatAI and contributors
 // 1Cat-vLLM 2.1.0 — Native SM70 Block Decoders & __dp4a Dot Products for
 // Q4_0, Q8_0, Q2_K, Q3_K, Q4_K, Q5_K, Q6_K.
 // STRICT HYGIENE: Zero Torch / ATen / c10 / Python headers. Zero getenv().

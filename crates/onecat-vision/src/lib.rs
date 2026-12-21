@@ -1,4 +1,5 @@
-// SPDX-License-Identifier: Apache-2.0
+// SPDX-License-Identifier: LicenseRef-MITNC-1.0
+// Copyright (c) 2025-2026 1CatAI and contributors
 // 1Cat-vLLM 2.0.0 — Pure-Rust Safe Vision Preprocessing & SM70 ViT Tower Crate.
 //
 // Strictly memory-safe: delegates every GPU operation to `onecat-ops::vision::*`

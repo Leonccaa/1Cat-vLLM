@@ -1,4 +1,5 @@
-// SPDX-License-Identifier: Apache-2.0
+// SPDX-License-Identifier: LicenseRef-MITNC-1.0
+// Copyright (c) 2025-2026 1CatAI and contributors
 // 1Cat-vLLM 2.0.0 — L0 Runtime ABI version & thread-local error state.
 #include "runtime/internal.hpp"
 
@@ -105,6 +106,25 @@ OnecatStatus check_cublas(cublasStatus_t st, const char* file, int line) {
     default:
       return ONECAT_ERR_CUDA;
   }
+}
+
+OnecatStatus device_sm_count(int device, int32_t* out_sms) {
+  int sms = 0;
+  const OnecatStatus status = check_cuda(
+      cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, device),
+      "device_sm_count");
+  if (status != ONECAT_OK) {
+    // Report the failure through the status only; do not leave it as the runtime's last error.
+    (void)cudaGetLastError();
+    return status;
+  }
+  if (sms <= 0) {
+    set_last_error("device_sm_count: device %d reports %d multiprocessors",
+                   device, sms);
+    return ONECAT_ERR_CUDA;
+  }
+  *out_sms = static_cast<int32_t>(sms);
+  return ONECAT_OK;
 }
 
 }  // namespace onecat::detail

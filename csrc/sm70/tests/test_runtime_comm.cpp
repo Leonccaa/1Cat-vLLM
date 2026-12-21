@@ -1,4 +1,5 @@
-// SPDX-License-Identifier: Apache-2.0
+// SPDX-License-Identifier: LicenseRef-MITNC-1.0
+// Copyright (c) 2025-2026 1CatAI and contributors
 // 1Cat-vLLM 2.0.0 — L0 Runtime & L1 NVLink P2P Comm Comprehensive Test Suite.
 // Pure C++20 consuming ONLY the pure C ABI headers (onecat/*.h) — zero CUDA
 // headers!
@@ -20,6 +21,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <fstream>
+#include <mutex>
 #include <sstream>
 #include <string>
 #include <thread>
@@ -29,12 +31,61 @@ namespace {
 
 int g_failures = 0;
 
+// onecat_last_error() is thread-local. A check that fails because a rank worker
+// thread failed would print the main thread's stale error, so every failing
+// worker records its own text here, and the failure report prints it next to
+// the main thread's.
+std::mutex g_worker_error_mutex;
+std::string g_worker_error;
+
+void clear_worker_error() {
+  const std::lock_guard<std::mutex> lock(g_worker_error_mutex);
+  g_worker_error.clear();
+}
+
+// Records the calling worker's last_error; the first failure since the last
+// clear wins.
+void note_worker_error() {
+  const std::lock_guard<std::mutex> lock(g_worker_error_mutex);
+  if (g_worker_error.empty()) {
+    g_worker_error = onecat_last_error();
+  }
+}
+
+std::string worker_error() {
+  const std::lock_guard<std::mutex> lock(g_worker_error_mutex);
+  return g_worker_error;
+}
+
+// Success flag of one group of worker threads. Creating it starts a new group
+// and drops the error an earlier group recorded, so a later failure never
+// prints an old group's text.
+class WorkerGroupOk {
+ public:
+  WorkerGroupOk() { clear_worker_error(); }
+  void fail() {
+    note_worker_error();
+    ok_.store(false);
+  }
+  bool load() const { return ok_.load(); }
+
+ private:
+  std::atomic<bool> ok_{true};
+};
+
+void report_failure(const char* file, int line, const std::string& what) {
+  std::fprintf(stderr,
+               "[FAIL] %s:%d: %s (main thread last_error='%s', "
+               "first worker last_error='%s')\n",
+               file, line, what.c_str(), onecat_last_error(),
+               worker_error().c_str());
+  ++g_failures;
+}
+
 #define CHECK_TRUE(cond, msg)                                                \
   do {                                                                       \
     if (!(cond)) {                                                           \
-      std::fprintf(stderr, "[FAIL] %s:%d: %s (last_error='%s')\n", __FILE__, \
-                   __LINE__, (msg), onecat_last_error());                    \
-      ++g_failures;                                                          \
+      report_failure(__FILE__, __LINE__, (msg));                             \
       return false;                                                          \
     }                                                                        \
   } while (0)
@@ -43,10 +94,9 @@ int g_failures = 0;
   do {                                                                         \
     OnecatStatus _st = (expr);                                                 \
     if (_st != ONECAT_OK) {                                                    \
-      std::fprintf(stderr, "[FAIL] %s:%d: %s returned %d (last_error='%s')\n", \
-                   __FILE__, __LINE__, #expr, static_cast<int>(_st),           \
-                   onecat_last_error());                                       \
-      ++g_failures;                                                            \
+      report_failure(__FILE__, __LINE__,                                       \
+                     std::string(#expr) + " returned " +                       \
+                         std::to_string(static_cast<int>(_st)));               \
       return false;                                                            \
     }                                                                          \
   } while (0)
@@ -584,13 +634,13 @@ bool test_nvlink_p2p_collectives(int32_t dev_count) {
 
   // Helper to run rank-parallel collective lambdas.
   auto run_all_ranks = [&](auto&& fn) -> bool {
-    std::atomic<bool> ok{true};
+    WorkerGroupOk ok;
     std::vector<std::thread> threads;
     threads.reserve(static_cast<size_t>(W));
     for (int32_t r = 0; r < W; ++r) {
       threads.emplace_back([&, r]() {
         if (!fn(r)) {
-          ok.store(false);
+          ok.fail();
         }
       });
     }
@@ -599,6 +649,31 @@ bool test_nvlink_p2p_collectives(int32_t dev_count) {
     }
     return ok.load();
   };
+
+  // --- 7a0. A failing rank worker must report its own last_error ---
+  // onecat_last_error() is thread-local, so without the worker record the
+  // failure below would print the main thread's error.
+  {
+    CHECK_TRUE(onecat_memcpy_h2d_async(nullptr, nullptr, 1, streams[0]) !=
+                   ONECAT_OK,
+               "main thread probe call must fail");
+    const bool all_ok = run_all_ranks([&](int32_t) {
+      void* unused = nullptr;
+      return onecat_vram_alloc(nullptr, 16, &unused) == ONECAT_OK;
+    });
+    CHECK_TRUE(!all_ok, "failing rank workers must make run_all_ranks fail");
+    CHECK_TRUE(std::strstr(onecat_last_error(), "onecat_memcpy_h2d_async") !=
+                   nullptr,
+               "main thread last_error must stay its own");
+    CHECK_TRUE(worker_error().find("onecat_vram_alloc") != std::string::npos,
+               "worker last_error must be recorded");
+    // The next group of workers starts without this group's error.
+    const WorkerGroupOk next_group;
+    CHECK_TRUE(worker_error().empty(),
+               "a new worker group must not keep the previous group's error");
+    onecat_clear_error();
+    std::printf("  [PASS] failing rank worker reports its own last_error\n");
+  }
 
   // --- 8a. NVLink P2P Broadcast (correctness + 64 MiB bandwidth) ---
   {
@@ -1205,6 +1280,32 @@ bool test_nvlink_p2p_collectives(int32_t dev_count) {
   }
 
   // Test 7c2: 1-stage push Sandwich-RMSNorm (H=6656, M=16, post_gemma + next_gemma + K16 twin).
+  // The 1-stage push kernels write into the peers' VRAM, so they need a full
+  // P2P mesh. On a host-mapped PCIe comm (nvlink_p2p=false) the call must say
+  // ONECAT_ERR_UNSUPPORTED; the Muse-Glimmer runner relies on that to fall back
+  // to the all-reduce path.
+  if ((W == 2 || W == 4) && !onecat_comm_has_nvlink_p2p(comms[0])) {
+    void* d_probe = nullptr;
+    CHECK_OK(onecat_vram_alloc(sessions[0], 256, &d_probe));
+    for (int32_t r = 0; r < W; ++r) {
+      OnecatCommSandwichNormDesc sd{};
+      sd.hidden_inout = d_probe;
+      sd.residual_inout = d_probe;
+      sd.post_norm_weight = d_probe;
+      sd.next_norm_weight = d_probe;
+      sd.num_tokens = 16;
+      sd.hidden_size = 128;
+      sd.post_eps = 1e-8f;
+      sd.next_eps = 1e-5f;
+      CHECK_TRUE(onecat_comm_1stage_push_sandwich_norm_fp16(
+                     comms[static_cast<size_t>(r)], &sd,
+                     streams[static_cast<size_t>(r)]) == ONECAT_ERR_UNSUPPORTED,
+                 "1-stage push sandwich norm must be unsupported without P2P");
+    }
+    onecat_vram_free(sessions[0], d_probe);
+    std::printf("  [PASS] 1-stage push sandwich norm unsupported without "
+                "full-mesh P2P\n");
+  }
   if ((W == 2 || W == 4) && onecat_comm_has_nvlink_p2p(comms[0])) {
     const int32_t hidden_size = 6656;
     const int32_t num_tokens = 16;
@@ -1412,6 +1513,9 @@ bool test_nvlink_p2p_collectives(int32_t dev_count) {
                 d_recv[static_cast<size_t>(r)],
                 with_self ? d_self[static_cast<size_t>(r)] : nullptr, nbytes,
                 peer, streams[static_cast<size_t>(r)]);
+            if (statuses[static_cast<size_t>(r)] != ONECAT_OK) {
+              note_worker_error();
+            }
           });
         }
         for (auto& th : workers) th.join();
@@ -1671,8 +1775,8 @@ bool test_sm_partition_and_dual_comm(int32_t dev_count) {
     CHECK_OK(onecat_vram_alloc(lane_sess, kBufBytes, &d_l0));
     CHECK_OK(onecat_vram_alloc(lane_sess, kBufBytes, &d_l1));
 
-    std::atomic<bool> main_ok{true};
-    std::atomic<bool> lane_ok{true};
+    WorkerGroupOk main_ok;
+    WorkerGroupOk lane_ok;
     OnecatStream main_stream = onecat_session_compute_stream(main_sess);
 
     std::thread t_main([&]() {
@@ -1683,20 +1787,20 @@ bool test_sm_partition_and_dual_comm(int32_t dev_count) {
                 ONECAT_OK ||
             onecat_memcpy_d2d_async(d_m1, d_m0, kBufBytes, main_stream) !=
                 ONECAT_OK) {
-          main_ok.store(false);
+          main_ok.fail();
           return;
         }
       }
       if (onecat_memcpy_d2h_async(h_out.data(), d_m1, kBufBytes, main_stream) !=
               ONECAT_OK ||
           onecat_stream_sync(main_stream) != ONECAT_OK) {
-        main_ok.store(false);
+        main_ok.fail();
         return;
       }
       const uint8_t exp = static_cast<uint8_t>(0xA0u + (31 & 0x0Fu));
       for (size_t i = 0; i < kBufBytes; i += 4093) {
         if (h_out[i] != exp) {
-          main_ok.store(false);
+          main_ok.fail();
           return;
         }
       }
@@ -1710,20 +1814,20 @@ bool test_sm_partition_and_dual_comm(int32_t dev_count) {
                 ONECAT_OK ||
             onecat_memcpy_d2d_async(d_l1, d_l0, kBufBytes, lane_stream) !=
                 ONECAT_OK) {
-          lane_ok.store(false);
+          lane_ok.fail();
           return;
         }
       }
       if (onecat_memcpy_d2h_async(h_out.data(), d_l1, kBufBytes, lane_stream) !=
               ONECAT_OK ||
           onecat_stream_sync(lane_stream) != ONECAT_OK) {
-        lane_ok.store(false);
+        lane_ok.fail();
         return;
       }
       const uint8_t exp = static_cast<uint8_t>(0x30u + (31 & 0x0Fu));
       for (size_t i = 0; i < kBufBytes; i += 4093) {
         if (h_out[i] != exp) {
-          lane_ok.store(false);
+          lane_ok.fail();
           return;
         }
       }
@@ -1858,7 +1962,7 @@ bool test_sm_partition_and_dual_comm(int32_t dev_count) {
     }
 
     constexpr int kDualIters = 24;
-    std::atomic<bool> dual_ok{true};
+    WorkerGroupOk dual_ok;
     std::vector<std::thread> threads;
     threads.reserve(static_cast<size_t>(2 * W));
     for (int32_t r = 0; r < W; ++r) {
@@ -1870,12 +1974,12 @@ bool test_sm_partition_and_dual_comm(int32_t dev_count) {
                   d_main_out[static_cast<size_t>(r)], kMainCount,
                   ONECAT_DTYPE_FP16,
                   main_st[static_cast<size_t>(r)]) != ONECAT_OK) {
-            dual_ok.store(false);
+            dual_ok.fail();
             return;
           }
         }
         if (onecat_stream_sync(main_st[static_cast<size_t>(r)]) != ONECAT_OK) {
-          dual_ok.store(false);
+          dual_ok.fail();
         }
       });
       threads.emplace_back([&, r]() {
@@ -1886,12 +1990,12 @@ bool test_sm_partition_and_dual_comm(int32_t dev_count) {
                   d_lane_out[static_cast<size_t>(r)], kLaneCount,
                   ONECAT_DTYPE_FP16,
                   lane_st[static_cast<size_t>(r)]) != ONECAT_OK) {
-            dual_ok.store(false);
+            dual_ok.fail();
             return;
           }
         }
         if (onecat_stream_sync(lane_st[static_cast<size_t>(r)]) != ONECAT_OK) {
-          dual_ok.store(false);
+          dual_ok.fail();
         }
       });
     }
@@ -1963,17 +2067,17 @@ bool test_sm_partition_and_dual_comm(int32_t dev_count) {
         CHECK_OK(onecat_graph_end_capture(gcache[r], 1u, prim));
       }
       constexpr int kStress = 64;
-      std::atomic<bool> stress_ok{true};
+      WorkerGroupOk stress_ok;
       std::vector<std::thread> sth;
       for (int32_t r = 0; r < 4; ++r) {
         sth.emplace_back([&, r]() {
           for (int it = 0; it < kStress; ++it) {
             if (onecat_graph_launch(gcache[r], 1u, main_st[r]) != ONECAT_OK) {
-              stress_ok.store(false);
+              stress_ok.fail();
               return;
             }
           }
-          if (onecat_stream_sync(main_st[r]) != ONECAT_OK) stress_ok.store(false);
+          if (onecat_stream_sync(main_st[r]) != ONECAT_OK) stress_ok.fail();
         });
         sth.emplace_back([&, r]() {
           OnecatCommRmsNormDesc d{};
@@ -1987,11 +2091,11 @@ bool test_sm_partition_and_dual_comm(int32_t dev_count) {
           for (int it = 0; it < kStress; ++it) {
             if (onecat_comm_prefill_push_rs_rms_norm_ag_fp16(
                     lane_c[r], &d, lane_st[r]) != ONECAT_OK) {
-              stress_ok.store(false);
+              stress_ok.fail();
               return;
             }
           }
-          if (onecat_stream_sync(lane_st[r]) != ONECAT_OK) stress_ok.store(false);
+          if (onecat_stream_sync(lane_st[r]) != ONECAT_OK) stress_ok.fail();
         });
       }
       for (auto& t : sth) t.join();
@@ -2038,7 +2142,7 @@ bool test_sm_partition_and_dual_comm(int32_t dev_count) {
       // on full-mesh NVLink; on PCIe/host-mapped comm verify it cleanly returns
       // ONECAT_ERR_UNSUPPORTED so remote VRAM BAR writes are never attempted.
       if (onecat_comm_has_nvlink_p2p(main_c[0])) {
-        std::atomic<bool> hc_init_ok{true};
+        WorkerGroupOk hc_init_ok;
         {
           std::vector<std::thread> ith;
           for (int32_t r = 0; r < 4; ++r) {
@@ -2047,7 +2151,7 @@ bool test_sm_partition_and_dual_comm(int32_t dev_count) {
                       main_s[r], main_c[r], 1024, 2048,
                       onecat_session_compute_stream(main_s[r]),
                       &main_hc[r]) != ONECAT_OK) {
-                hc_init_ok.store(false);
+                hc_init_ok.fail();
               }
             });
           }
@@ -2061,7 +2165,7 @@ bool test_sm_partition_and_dual_comm(int32_t dev_count) {
                       lane_s[r], lane_c[r], 1024, 2048,
                       onecat_session_compute_stream(lane_s[r]),
                       &lane_hc[r]) != ONECAT_OK) {
-                hc_init_ok.store(false);
+                hc_init_ok.fail();
               }
             });
           }
@@ -2076,7 +2180,7 @@ bool test_sm_partition_and_dual_comm(int32_t dev_count) {
                    "HcPeerPool must return UNSUPPORTED without full-mesh NVLink");
       }
 
-      std::atomic<bool> dual_gemm_ok{true};
+      WorkerGroupOk dual_gemm_ok;
       std::vector<std::thread> gth;
       for (int32_t r = 0; r < 4; ++r) {
         gth.emplace_back([&, r]() {
@@ -2092,11 +2196,11 @@ bool test_sm_partition_and_dual_comm(int32_t dev_count) {
           gd.accumulate_fp32 = true;
           for (int it = 0; it < 24; ++it) {
             if (onecat_gemm_fp16(main_s[r], &gd, main_st[r]) != ONECAT_OK) {
-              dual_gemm_ok.store(false);
+              dual_gemm_ok.fail();
               return;
             }
           }
-          if (onecat_stream_sync(main_st[r]) != ONECAT_OK) dual_gemm_ok.store(false);
+          if (onecat_stream_sync(main_st[r]) != ONECAT_OK) dual_gemm_ok.fail();
         });
         gth.emplace_back([&, r]() {
           OnecatGemmFp16Desc gd{};
@@ -2111,11 +2215,11 @@ bool test_sm_partition_and_dual_comm(int32_t dev_count) {
           gd.accumulate_fp32 = true;
           for (int it = 0; it < 24; ++it) {
             if (onecat_gemm_fp16(lane_s[r], &gd, lane_st[r]) != ONECAT_OK) {
-              dual_gemm_ok.store(false);
+              dual_gemm_ok.fail();
               return;
             }
           }
-          if (onecat_stream_sync(lane_st[r]) != ONECAT_OK) dual_gemm_ok.store(false);
+          if (onecat_stream_sync(lane_st[r]) != ONECAT_OK) dual_gemm_ok.fail();
         });
       }
       for (auto& t : gth) t.join();
@@ -2175,7 +2279,7 @@ bool test_sm_partition_and_dual_comm(int32_t dev_count) {
       const bool push_supported = onecat_comm_has_nvlink_p2p(lane_c[0]);
       const auto expected_push =
           push_supported ? ONECAT_OK : ONECAT_ERR_UNSUPPORTED;
-      std::atomic<bool> ok16{true};
+      WorkerGroupOk ok16;
       std::vector<std::thread> th16;
       for (int32_t r = 0; r < 4; ++r) {
         th16.emplace_back([&, r]() {
@@ -2192,17 +2296,17 @@ bool test_sm_partition_and_dual_comm(int32_t dev_count) {
           for (int it = 0; it < 4; ++it) {
             if (onecat_comm_1stage_push_rms_norm_fp16(
                     lane_c[r], &pd, st16[r]) != expected_push) {
-              ok16.store(false);
+              ok16.fail();
               return;
             }
             if (onecat_comm_pair_exchange(lane_c[r], d_ps[r], d_pd[r], nullptr,
                                           pair_bytes, r ^ 1, st16[r]) !=
                 ONECAT_OK) {
-              ok16.store(false);
+              ok16.fail();
               return;
             }
           }
-          if (onecat_stream_sync(st16[r]) != ONECAT_OK) ok16.store(false);
+          if (onecat_stream_sync(st16[r]) != ONECAT_OK) ok16.fail();
         });
       }
       for (auto& t : th16) t.join();

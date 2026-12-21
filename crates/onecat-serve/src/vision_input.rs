@@ -1,4 +1,5 @@
-// SPDX-License-Identifier: Apache-2.0
+// SPDX-License-Identifier: LicenseRef-MITNC-1.0
+// Copyright (c) 2025-2026 1CatAI and contributors
 // 1Cat-vLLM 2.3.0 — Multimodal image/video extraction, bounded async decode pool,
 // SSRF-pinned streaming HTTP fetch, FNV-1a content hashing, smart-resize token budgeting,
 // and 3D M-RoPE prompt expansion (0 unsafe).

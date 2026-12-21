@@ -1,4 +1,5 @@
-// SPDX-License-Identifier: Apache-2.0
+// SPDX-License-Identifier: LicenseRef-MITNC-1.0
+// Copyright (c) 2025-2026 1CatAI and contributors
 // 1Cat-vLLM 2.1.0 — Shared Zero-Atomic Workspace W2 Helpers (SM70).
 // Shared by BOTH FP8 QPN8 and NVFP4 QPN2/VEC4 Skinny MoE W2 kernels:
 //   - HMMA884 fused shared_down + shared_gate block (arbitrary H%32==0, I%16==0)

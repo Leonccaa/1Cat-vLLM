@@ -1,4 +1,5 @@
-// SPDX-License-Identifier: Apache-2.0
+// SPDX-License-Identifier: LicenseRef-MITNC-1.0
+// Copyright (c) 2025-2026 1CatAI and contributors
 // 1Cat-vLLM 2.0.0 — Multi-Node Pipeline-Parallel Coordinator Scheduler Loop.
 
 use std::sync::Arc;
@@ -82,10 +83,14 @@ pub(super) fn pp_coordinator_loop(
             for slot in scheduler.take_released_gdn_slots() {
                 pp_coord.release_finished_slot(slot);
             }
-            if scheduler.running_count() == 0 && scheduler.waiting_count() > 0 {
-                let _ = scheduler.reject_unadmittable_waiting();
-                for slot in scheduler.take_released_gdn_slots() {
-                    pp_coord.release_finished_slot(slot);
+            if scheduler.running_count() == 0 {
+                if scheduler.waiting_count() > 0 {
+                    let _ = scheduler.reject_unadmittable_waiting();
+                    for slot in scheduler.take_released_gdn_slots() {
+                        pp_coord.release_finished_slot(slot);
+                    }
+                } else {
+                    pp_coord.drain_in_flight_if_any();
                 }
             }
             update_stats(

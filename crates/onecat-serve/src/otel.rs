@@ -1,4 +1,5 @@
-// SPDX-License-Identifier: Apache-2.0
+// SPDX-License-Identifier: LicenseRef-MITNC-1.0
+// Copyright (c) 2025-2026 1CatAI and contributors
 // 1Cat-vLLM 2.1.0 — Lightweight Zero-Overhead OpenTelemetry (OTLP/JSON) Request Tracing.
 // Supports W3C `traceparent` propagation, `x-trace-id` echo, nanosecond-precision stage timings,
 // and bounded non-blocking OTLP/HTTP JSON (`resourceSpans`) export. Disabled = zero allocations.

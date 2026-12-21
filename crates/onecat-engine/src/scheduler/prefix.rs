@@ -1,4 +1,5 @@
-// SPDX-License-Identifier: Apache-2.0
+// SPDX-License-Identifier: LicenseRef-MITNC-1.0
+// Copyright (c) 2025-2026 1CatAI and contributors
 // onecat-loc-exempt: Cohesive LPM/FCFS prefix admission, sparse multi-scale checkpoint planner, and FlashStates Unit Eviction sync
 // 1Cat-vLLM 2.3.1 — LPM/FCFS Radix Admission, AdmissionWatermark & Sparse Hybrid Checkpoint Coordination.
 
@@ -1036,6 +1037,9 @@ impl ContinuousScheduler {
         let Some(ref hc) = self.hybrid_cache else {
             return chunk;
         };
+        if self.tail_snapshots {
+            return chunk;
+        }
         let seq = &self.running[seq_idx];
         let start = seq.prompt_processed;
         let planned_end = start + chunk;

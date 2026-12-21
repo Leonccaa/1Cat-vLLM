@@ -1,4 +1,5 @@
-// SPDX-License-Identifier: Apache-2.0
+// SPDX-License-Identifier: LicenseRef-MITNC-1.0
+// Copyright (c) 2025-2026 1CatAI and contributors
 // 1Cat-vLLM 2.0.0 — Safe host pointer wrappers, mmap tables, fadvise, prefetch, and LUT helpers.
 
 use std::ffi::c_void;
@@ -492,6 +493,26 @@ pub fn fadvise_willneed(file: &File, offset: i64, len: i64) {
 #[inline(always)]
 pub fn prefetch_t0(slice: &[u8], offset: usize) {
     onecat_sys::os::prefetch_read_t0(slice, offset);
+}
+
+/// Sets the calling thread's NUMA allocation policy to `MPOL_INTERLEAVE` across all online nodes.
+#[inline]
+pub fn set_thread_numa_interleave() -> bool {
+    onecat_sys::os::set_thread_numa_interleave()
+}
+
+/// Restores the calling thread's NUMA allocation policy to `MPOL_DEFAULT`.
+#[inline]
+pub fn reset_thread_numa_policy() {
+    onecat_sys::os::reset_thread_numa_policy();
+}
+
+pub use onecat_sys::os::CpuDmaLatencyGuard;
+
+/// Best-effort Linux `SO_BUSY_POLL` hint (microseconds) on a TCP socket.
+#[inline]
+pub fn set_tcp_busy_poll(stream: &std::net::TcpStream, usecs: i32) -> bool {
+    onecat_sys::os::set_tcp_busy_poll(stream, usecs)
 }
 
 /// Fast 8x-unrolled byte-to-u16 LUT decode (`dst[i] = lut[src[i]]`) with zero bounds checks in the hot loop.

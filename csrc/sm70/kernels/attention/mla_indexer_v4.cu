@@ -1,4 +1,5 @@
-// SPDX-License-Identifier: Apache-2.0
+// SPDX-License-Identifier: LicenseRef-MITNC-1.0
+// Copyright (c) 2025-2026 1CatAI and contributors
 // 1Cat-vLLM 2.3.0 — L2 Attention: DCP-Sharded INT8 HMMA884 MLA Indexer Scorer
 // (Mode A Full DCP + Mode B Candidate Block Pruning 2048x8, SM70 Volta AOT).
 // Local/Global Radix Top-K live in `mla_indexer_topk.cu`.
@@ -119,24 +120,45 @@ __global__ __launch_bounds__(1024, 1) void mla_dcp_compact_blocks_kernel(
   const int32_t* seq_bt =
       block_table + static_cast<int64_t>(seq) * max_blocks_per_seq;
   int32_t* dst_lb = out_owned_lb + static_cast<int64_t>(seq) * max_owned_blocks;
+  const bool bt_a16 = ((reinterpret_cast<uintptr_t>(seq_bt) & 15u) == 0u);
 
   if (tid == 0) s_total = 0;
   __syncthreads();
 
-  for (int32_t base = 0; base < scan_blocks; base += 1024) {
-    if (__ldg(seq_bt + base) < 0) break;
-    const int buf = (base >> 10) & 1;
-    const int32_t lb = base + tid;
-    bool take = false;
-    if (lb < scan_blocks) {
-      const int32_t vb = __ldg(seq_bt + lb);
-      take = (vb >= 0 && !(virtual_dummy_block > 0 && vb == virtual_dummy_block)) &&
-             (idx_dcp_filter_block(vb, dcp_mask, dcp_shift, dcp_rank,
-                                   virtual_dummy_block, phys_dummy_block) >= 0);
+  for (int32_t base = 0; base < scan_blocks; base += 4096) {
+    const int32_t vb0 = __ldg(seq_bt + base);
+    if (vb0 < 0 || (virtual_dummy_block > 0 && vb0 == virtual_dummy_block)) break;
+    const int buf = (base >> 12) & 1;
+    const int32_t lb0 = base + (tid << 2);
+    int32_t vbs[4] = {-1, -1, -1, -1};
+    if (bt_a16 && lb0 + 3 < scan_blocks) {
+      const int4 v4 = __ldg(reinterpret_cast<const int4*>(seq_bt + lb0));
+      vbs[0] = v4.x; vbs[1] = v4.y; vbs[2] = v4.z; vbs[3] = v4.w;
+    } else {
+#pragma unroll
+      for (int k = 0; k < 4; ++k) {
+        if (lb0 + k < scan_blocks) vbs[k] = __ldg(seq_bt + lb0 + k);
+      }
     }
-    const uint32_t ballot = __ballot_sync(0xFFFFFFFFu, take);
-    const int32_t lane_off = __popc(ballot & ((1u << lane) - 1u));
-    if (lane == 31) s_warp_cnt[buf][warp] = __popc(ballot);
+    uint32_t mask4 = 0u;
+#pragma unroll
+    for (int k = 0; k < 4; ++k) {
+      const int32_t vb = vbs[k];
+      if (vb >= 0 && !(virtual_dummy_block > 0 && vb == virtual_dummy_block) &&
+          idx_dcp_filter_block(vb, dcp_mask, dcp_shift, dcp_rank,
+                               virtual_dummy_block, phys_dummy_block) >= 0) {
+        mask4 |= (1u << k);
+      }
+    }
+    const int32_t cnt4 = __popc(mask4);
+    int32_t linc = cnt4;
+#pragma unroll
+    for (int off = 1; off < 32; off <<= 1) {
+      const int32_t n = __shfl_up_sync(0xFFFFFFFFu, linc, off);
+      if (lane >= off) linc += n;
+    }
+    const int32_t lane_off = linc - cnt4;
+    if (lane == 31) s_warp_cnt[buf][warp] = linc;
     __syncthreads();
 
     if (warp == 0) {
@@ -153,9 +175,15 @@ __global__ __launch_bounds__(1024, 1) void mla_dcp_compact_blocks_kernel(
     }
     __syncthreads();
 
-    if (take) {
-      const int32_t pos = s_warp_cnt[buf][warp] + lane_off;
-      if (pos < max_owned_blocks) dst_lb[pos] = lb;
+    if (mask4 != 0u) {
+      int32_t pos = s_warp_cnt[buf][warp] + lane_off;
+#pragma unroll
+      for (int k = 0; k < 4; ++k) {
+        if ((mask4 & (1u << k)) != 0u) {
+          if (pos < max_owned_blocks) dst_lb[pos] = lb0 + k;
+          ++pos;
+        }
+      }
     }
   }
 
@@ -1087,16 +1115,9 @@ __global__ __launch_bounds__(256, 2) void mla_index_score_int8_mode_b_kernel(
       }
     }
 
-    // Preload this lane's entire Q row (128 halfs = 16 uint4s) ONCE into registers.
+    // Lazy-load this lane's entire Q row (128 halfs = 16 uint4s) on first owned chunk.
     uint4 q_reg[16];
-    if (wm < kHeadGroups) {
-#pragma unroll
-      for (int qi = 0; qi < 16; ++qi) {
-        q_reg[qi] = lane_has_q
-                        ? __ldg(reinterpret_cast<const uint4*>(q_ptr) + qi)
-                        : make_uint4(0u, 0u, 0u, 0u);
-      }
-    }
+    bool q_loaded = false;
 
     for (int32_t c_base = cb_beg; c_base < cb_end; c_base += 256) {
       // 2. Compact DCP-owned candidate blocks in [c_base, min(cb_end, c_base+256)).
@@ -1138,6 +1159,16 @@ __global__ __launch_bounds__(256, 2) void mla_index_score_int8_mode_b_kernel(
       __syncthreads();
 
       const int32_t n_owned = s_n_owned;
+      if (n_owned <= 0) continue;
+      if (!q_loaded && wm < kHeadGroups) {
+#pragma unroll
+        for (int qi = 0; qi < 16; ++qi) {
+          q_reg[qi] = lane_has_q
+                          ? __ldg(reinterpret_cast<const uint4*>(q_ptr) + qi)
+                          : make_uint4(0u, 0u, 0u, 0u);
+        }
+        q_loaded = true;
+      }
       // 3. Score dense 8-block (64-key) owned tiles via HMMA884 (2x uint4 16B loads + PRMT!).
       for (int32_t o0 = 0; o0 < n_owned; o0 += 8) {
         const int32_t cnt_blk = min(8, n_owned - o0);
@@ -1413,7 +1444,9 @@ OnecatStatus onecat_attn_mla_index_score_int8_dcp(
   const int32_t max_gx =
       std::max<int32_t>(1, (desc->score_stride + 127) / 128);
   const int32_t gx =
-      std::min<int32_t>(max_gx, (desc->num_rows <= 64) ? 160 : 640);
+      (desc->num_rows <= 64)
+          ? ((max_gx <= 656) ? max_gx : 512)
+          : std::min<int32_t>(max_gx, 640);
   const int32_t gy = std::max<int32_t>(
       1, std::min<int32_t>((desc->num_rows + t_tile - 1) / t_tile, 65535));
   const dim3 grid(static_cast<unsigned int>(gx), static_cast<unsigned int>(gy));

@@ -1,4 +1,5 @@
-// SPDX-License-Identifier: Apache-2.0
+// SPDX-License-Identifier: LicenseRef-MITNC-1.0
+// Copyright (c) 2025-2026 1CatAI and contributors
 // 1Cat-vLLM 2.0.0 — DeepSeek-V4.1 per-stage layer weight binding and SM70 QPN / QPN8 prepacking.
 
 use std::path::Path;
@@ -292,7 +293,7 @@ pub(super) fn bind_stage_layers(
         let w2_scales = DevicePtr::from_raw(arena.get(&format!("{lp}.ffn.experts.w2.scale"))?.1);
         let can_qpn = w13_meta.layout == OnecatQuantLayout::ONECAT_LAYOUT_MXFP4_V41
             && (hidden_size % 64) == 0
-            && (moe_inter_local % 64) == 0;
+            && (moe_inter_local % 32) == 0;
         let w13_gscales = if can_qpn {
             sess.alloc_buffer((num_experts as usize) * 4)?
         } else {

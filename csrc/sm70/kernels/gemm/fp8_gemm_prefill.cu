@@ -1,4 +1,5 @@
-// SPDX-License-Identifier: Apache-2.0
+// SPDX-License-Identifier: LicenseRef-MITNC-1.0
+// Copyright (c) 2025-2026 1CatAI and contributors
 // 1Cat-vLLM 2.0.0 — L2 FP8 E4M3 Prefill Dequant + cuBLAS Dispatcher (SM70).
 // STRICT HYGIENE: Zero Torch / ATen / c10 / Python. Zero env lookups. lmem == 0.
 
@@ -409,7 +410,8 @@ extern "C" OnecatStatus onecat_gemm_fp8(OnecatSession sess,
 
   // SOTA FP8-QPN8 direct HMMA884 fast path (M <= 256, zero dequant-to-HBM!).
   if (desc->layout == ONECAT_LAYOUT_FP8_QPN8 && desc->bias == nullptr &&
-      desc->m <= 256 && (desc->n % 32) == 0 && (desc->k % 64) == 0 &&
+      desc->m <= 256 && (desc->n % 32) == 0 &&
+      ((desc->k % 64) == 0 || ((desc->k % 32) == 0 && desc->m <= 48)) &&
       (block_n % 32) == 0 && (block_k % 16) == 0) {
     onecat::sm70::dense_detail::MultiWeightPod mw{};
     mw.codes[0] = desc->weight_codes;

@@ -1,4 +1,5 @@
-// SPDX-License-Identifier: Apache-2.0
+// SPDX-License-Identifier: LicenseRef-MITNC-1.0
+// Copyright (c) 2025-2026 1CatAI and contributors
 // Frozen RSI-0060 1077-token prefix-cache fixture and compact SHA-256 digest helper
 // (zero external crate dependencies; matches `issues/RSI-0060/repro.sh` byte-for-byte).
 

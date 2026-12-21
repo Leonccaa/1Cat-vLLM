@@ -1,4 +1,5 @@
-// SPDX-License-Identifier: Apache-2.0
+// SPDX-License-Identifier: LicenseRef-MITNC-1.0
+// Copyright (c) 2025-2026 1CatAI and contributors
 // 1Cat-vLLM 2.0.0 — Model abstractions, LinearWeight dispatch, and ModelRunner trait.
 
 pub mod blocks;
@@ -356,6 +357,16 @@ pub trait ModelRunner: Send {
     /// Saves recurrent states from active slots into dedicated prefix-snapshot slots
     /// `(src_active_log, dst_prefix)` via async D2D copies AFTER forward completes.
     fn save_gdn_states(&mut self, _copies: &[(i32, i32)], _stream: OnecatStream) -> Result<()> {
+        Ok(())
+    }
+
+    /// Saves the window tail of `src_active` as it stood at `token_count` into `dst_prefix`, for
+    /// each `(src_active, dst_prefix, token_count)`, before those slots are released.
+    fn save_state_tails(
+        &mut self,
+        _saves: &[(i32, i32, i32)],
+        _stream: OnecatStream,
+    ) -> Result<()> {
         Ok(())
     }
 

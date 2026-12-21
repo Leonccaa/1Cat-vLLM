@@ -1,4 +1,5 @@
-// SPDX-License-Identifier: Apache-2.0
+// SPDX-License-Identifier: LicenseRef-MITNC-1.0
+// Copyright (c) 2025-2026 1CatAI and contributors
 // 1Cat-vLLM 2.0.0 — L2 GEMM & Quantized Linear SM70 Kernel C ABI.
 // STRICT HYGIENE: 100% pure C. Zero CUDA / cuBLAS / NCCL / Torch / Python headers.
 #pragma once
@@ -551,6 +552,47 @@ typedef struct OnecatDenseLinearExDesc {
 OnecatStatus onecat_dense_linear_ex(OnecatSession sess,
                                     const OnecatDenseLinearExDesc* desc,
                                     OnecatStream stream);
+
+OnecatStatus onecat_dense_linear_ex_rmsnorm(
+    OnecatSession sess, const OnecatDenseLinearExDesc* desc,
+    const void* norm_weight_fp16, float norm_eps, OnecatStream stream);
+
+OnecatStatus onecat_dense_fp8_qpn8_chain2_m8(
+    OnecatSession sess, const void* a_fp16, const void* w1_codes,
+    const float* w1_scales, const void* w2_codes, const float* w2_scales,
+    void* mid_fp16, void* out_fp16, float* ws_part_fp32, size_t ws_bytes,
+    int32_t m, int32_t k1, int32_t n1, int32_t n2, int32_t block_n,
+    int32_t block_k, OnecatStream stream);
+
+OnecatStatus onecat_dense_fp8_qpn8_qkv_chain_m8(
+    OnecatSession sess, const void* x_fp16, const void* wqa_codes,
+    const float* wqa_scales, const void* wkv_codes, const float* wkv_scales,
+    const void* q_norm_w_fp16, const void* wqb_codes, const float* wqb_scales,
+    const void* idx_codes, const float* idx_scales, void* q_lat_fp16,
+    void* kv_lat_fp16, void* q_out_fp16, void* idx_out_fp16,
+    float* ws_part_fp32, size_t ws_bytes, int32_t m, int32_t block_n,
+    int32_t block_k, float norm_eps, OnecatStream stream);
+
+OnecatStatus onecat_dense_fp8_qpn8_qkv_chain_sharded_m8(
+    OnecatSession sess, OnecatComm comm, const void* x_fp16,
+    const void* wqa_codes, const float* wqa_scales, const void* wkv_codes,
+    const float* wkv_scales, const void* q_norm_w_fp16, const void* wqb_codes,
+    const float* wqb_scales, const void* idx_codes, const float* idx_scales,
+    void* q_lat_fp16, void* kv_lat_fp16, void* q_out_fp16, void* idx_out_fp16,
+    float* ws_part_fp32, size_t ws_bytes, int32_t m, int32_t block_n,
+    int32_t block_k, float norm_eps, OnecatStream stream);
+
+OnecatStatus onecat_dense_fp8_qpn8_sharded_ag_m8(
+    OnecatSession sess, OnecatComm comm, const void* a_fp16,
+    const void* w_codes, const float* w_scales, void* out_fp16,
+    float* ws_part_fp32, size_t ws_bytes, int32_t m, int32_t n, int32_t k,
+    int32_t block_n, int32_t block_k, OnecatStream stream);
+
+OnecatStatus onecat_dense_fp16_compressor_sharded_m8(
+    OnecatSession sess, OnecatComm comm, const void* x_fp16,
+    const void* wkv_fp16, const void* wgate_fp16, float* out_kv_fp32,
+    float* out_score_fp32, float* ws_part_fp32, size_t ws_bytes, int32_t m,
+    OnecatStream stream);
 
 // ---- Dynamic Multi-Tenant LoRA Batched BGMV (FP16) ----
 typedef struct OnecatLoraBgmvDesc {

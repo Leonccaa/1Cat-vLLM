@@ -1,4 +1,5 @@
-// SPDX-License-Identifier: Apache-2.0
+// SPDX-License-Identifier: LicenseRef-MITNC-1.0
+// Copyright (c) 2025-2026 1CatAI and contributors
 // 1Cat-vLLM 2.0.0 — L2 FP8-QPN8 SOTA Small-M (M = 1..40) HMMA884 Kernels (SM70).
 //
 // Closes the FP8 dense decode/spec gap on Volta SM70 using unified QPN8
@@ -1036,6 +1037,38 @@ OnecatStatus launch_fp8_qpn8_small_m(
       }
       return check_kernel_launch("fp8_qpn8_proj_m8_sm70_kernel");
     }
+    if (k == 4096) {
+      if (n_tiles < kSmCount) {
+        launch_std.template operator()<4096, 16, 16>();
+      } else if (n_tiles <= 160) {
+        launch_std.template operator()<4096, 32, 16>();
+      } else {
+        launch_std.template operator()<4096, 32, 8>();
+      }
+      return check_kernel_launch("fp8_qpn8_proj_m8_sm70_kernel");
+    }
+    if (k == 1280) {
+      if (n_tiles < 64) {
+        launch_std.template operator()<1280, 16, 16>();
+      } else if (n_tiles <= 160) {
+        launch_std.template operator()<1280, 32, 16>();
+      } else {
+        launch_std.template operator()<1280, 32, 8>();
+      }
+      return check_kernel_launch("fp8_qpn8_proj_m8_sm70_kernel");
+    }
+    if (k == 1024) {
+      if (n_tiles < 48) {
+        launch_std.template operator()<1024, 16, 8>();
+      } else {
+        launch_std.template operator()<1024, 32, 8>();
+      }
+      return check_kernel_launch("fp8_qpn8_proj_m8_sm70_kernel");
+    }
+    if (k == 288) {
+      launch_std.template operator()<288, 32, 9>();
+      return check_kernel_launch("fp8_qpn8_proj_m8_sm70_kernel");
+    }
     if (k == 4352 && (groups_k16 % 16) == 0) {
       if (n_tiles < kSmCount) {
         launch_std.template operator()<4352, 16, 16>();
@@ -1068,6 +1101,10 @@ OnecatStatus launch_fp8_qpn8_small_m(
       launch_std.template operator()<0, 32, 4>();
       return check_kernel_launch("fp8_qpn8_proj_m8_sm70_kernel");
     }
+    if ((groups_k16 % 9) == 0) {
+      launch_std.template operator()<0, 32, 9>();
+      return check_kernel_launch("fp8_qpn8_proj_m8_sm70_kernel");
+    }
     return ONECAT_ERR_UNSUPPORTED;
   }
 
@@ -1078,7 +1115,9 @@ OnecatStatus launch_fp8_qpn8_small_m(
   const bool split16_ok = (groups_k16 % 16) == 0;
   const bool split4_ok = !split8_ok && (groups_k16 % 4) == 0 &&
                          !fuse_silu_mul && push_world == 0;
-  if (!split8_ok && !split4_ok) {
+  const bool split9_ok = !split8_ok && !split4_ok && (groups_k16 % 9) == 0 &&
+                         !fuse_silu_mul && push_world == 0;
+  if (!split8_ok && !split4_ok && !split9_ok) {
     return ONECAT_ERR_UNSUPPORTED;
   }
   const half* in_ptr = nullptr;
@@ -1177,6 +1216,32 @@ OnecatStatus launch_fp8_qpn8_small_m(
     }
     return check_kernel_launch("fp8_qpn8_coop_batch_sm70_kernel(s4)");
   }
+  if (split9_ok) {
+    auto launch_s9 = [&]<int RtVal, int MbVal>() {
+      const dim3 grid(1u, static_cast<unsigned>(n_tiles));
+      if (multi_out) {
+        fp8_qpn8_coop_batch_sm70_kernel<9, RtVal, 32, MbVal, false, 4, true>
+            <<<grid, 288, 0, cu_stream>>>(in_ptr, mw, mo, n_out, k, m,
+                                          a_row_stride, a_g_step, mb);
+      } else {
+        fp8_qpn8_coop_batch_sm70_kernel<9, RtVal, 32, MbVal, false, 4, false>
+            <<<grid, 288, 0, cu_stream>>>(in_ptr, mw, mo, n_out, k, m,
+                                          a_row_stride, a_g_step, mb);
+      }
+    };
+    if (m <= 16) {
+      launch_s9.template operator()<2, 2>();
+    } else if (m <= 24) {
+      launch_s9.template operator()<3, 2>();
+    } else if (m <= 32) {
+      launch_s9.template operator()<4, 2>();
+    } else if (m <= 40) {
+      launch_s9.template operator()<5, 1>();
+    } else {
+      launch_s9.template operator()<6, 1>();
+    }
+    return check_kernel_launch("fp8_qpn8_coop_batch_sm70_kernel(s9)");
+  }
 
   auto launch_batch = [&]<int SpVal, int RtVal, int TcVal, int MbVal>(
                           unsigned gx) {
@@ -1219,10 +1284,8 @@ OnecatStatus launch_fp8_qpn8_small_m(
         launch_batch.template operator()<16, 3, 16, 3>(1u);
       } else if (m <= 32) {
         launch_batch.template operator()<16, 4, 16, 2>(1u);
-      } else if (m <= 40) {
-        launch_batch.template operator()<16, 5, 16, 2>(1u);
       } else {
-        launch_batch.template operator()<16, 6, 16, 2>(1u);
+        launch_batch.template operator()<16, 3, 16, 3>(2u);
       }
     } else {
       if (m <= 16) {
@@ -1231,10 +1294,8 @@ OnecatStatus launch_fp8_qpn8_small_m(
         launch_batch.template operator()<8, 3, 16, 4>(1u);
       } else if (m <= 32) {
         launch_batch.template operator()<8, 4, 16, 4>(1u);
-      } else if (m <= 40) {
-        launch_batch.template operator()<8, 5, 16, 3>(1u);
       } else {
-        launch_batch.template operator()<8, 6, 16, 2>(1u);
+        launch_batch.template operator()<8, 3, 16, 4>(2u);
       }
     }
   } else {
@@ -1251,10 +1312,8 @@ OnecatStatus launch_fp8_qpn8_small_m(
         launch_batch.template operator()<8, 3, 32, 2>(1u);
       } else if (m <= 32) {
         launch_batch.template operator()<8, 4, 32, 2>(1u);
-      } else if (m <= 40) {
-        launch_batch.template operator()<8, 5, 32, 2>(1u);
       } else {
-        launch_batch.template operator()<8, 6, 32, 2>(1u);
+        launch_batch.template operator()<8, 3, 32, 2>(2u);
       }
     }
   }
@@ -1262,6 +1321,15 @@ OnecatStatus launch_fp8_qpn8_small_m(
 }
 
 }  // namespace onecat::sm70::dense_detail
+
+#include "dense_fp8_qpn8_rmsnorm.cuh"
+
+extern "C" OnecatStatus onecat_dense_linear_ex_rmsnorm(
+    OnecatSession sess, const OnecatDenseLinearExDesc* desc,
+    const void* norm_weight_fp16, float norm_eps, OnecatStream stream) {
+  return onecat::sm70::dense_detail::launch_dense_linear_ex_rmsnorm_impl(
+      sess, desc, norm_weight_fp16, norm_eps, stream);
+}
 
 extern "C" OnecatStatus onecat_gemm_fp8_grouped2_sm70(
     OnecatSession sess, const OnecatGemmFp8Desc* desc, OnecatStream stream) {

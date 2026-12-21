@@ -1,4 +1,5 @@
-// SPDX-License-Identifier: Apache-2.0
+// SPDX-License-Identifier: LicenseRef-MITNC-1.0
+// Copyright (c) 2025-2026 1CatAI and contributors
 // 1Cat-vLLM 2.3.0 — Mistral 5 (NemoChonk) Shortcut LatentMoE (512E MXFP4/NVFP4 + Clamped-ReLU2
 // Shared Expert + Single-AllReduce Epilogue). Pure safe Rust (zero unsafe, zero panic).
 

@@ -1,4 +1,5 @@
-// SPDX-License-Identifier: Apache-2.0
+// SPDX-License-Identifier: LicenseRef-MITNC-1.0
+// Copyright (c) 2025-2026 1CatAI and contributors
 // 1Cat-vLLM 2.3.1 — Muse-Glimmer 1.5 runtime types, device scratch, and bucket-aware K policy.
 //
 // Zero unsafe. Zero production `.unwrap()/.expect()`.

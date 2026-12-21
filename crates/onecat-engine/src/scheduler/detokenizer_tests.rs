@@ -1,4 +1,5 @@
-// SPDX-License-Identifier: Apache-2.0
+// SPDX-License-Identifier: LicenseRef-MITNC-1.0
+// Copyright (c) 2025-2026 1CatAI and contributors
 // 1Cat-vLLM 2.3.1 — Unit tests for incremental detokenizer, structural tags, stop strings,
 // and RSI-0018 mid-UTF-8 budget truncation vs genuine U+FFFD preservation.
 

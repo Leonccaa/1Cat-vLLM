@@ -1,4 +1,5 @@
-// SPDX-License-Identifier: Apache-2.0
+// SPDX-License-Identifier: LicenseRef-MITNC-1.0
+// Copyright (c) 2025-2026 1CatAI and contributors
 // 1Cat-vLLM 2.0.0 — Safe wrappers for token sampling, MTP, speculative draft, and Markov ops.
 
 use anyhow::Result;
@@ -235,6 +236,57 @@ pub fn tensor_aux_capture_fp16(
             count,
             slot_idx,
             hidden_size,
+            stream,
+        )
+    })?;
+    Ok(())
+}
+
+pub struct SpecCtxPrepRing3lArgs {
+    pub kv_raw_ptrs: [DevicePtr; 3],
+    pub kv_norm_w_ptrs: [DevicePtr; 3],
+    pub ring_ptrs: [DeviceMutPtr; 3],
+    pub cos_sin_cache: DevicePtr,
+    pub state_slots: DevicePtr,
+    pub positions: DevicePtr,
+    pub count: i32,
+    pub ring_len: i32,
+    pub max_position: i32,
+    pub norm_eps: f32,
+}
+
+#[inline]
+pub fn spec_ctx_prep_ring_3l_fp16(
+    args: &SpecCtxPrepRing3lArgs,
+    stream: OnecatStream,
+) -> Result<()> {
+    let raw_ptrs = [
+        args.kv_raw_ptrs[0].as_ptr(),
+        args.kv_raw_ptrs[1].as_ptr(),
+        args.kv_raw_ptrs[2].as_ptr(),
+    ];
+    let norm_ptrs = [
+        args.kv_norm_w_ptrs[0].as_ptr(),
+        args.kv_norm_w_ptrs[1].as_ptr(),
+        args.kv_norm_w_ptrs[2].as_ptr(),
+    ];
+    let ring_ptrs = [
+        args.ring_ptrs[0].as_mut_ptr(),
+        args.ring_ptrs[1].as_mut_ptr(),
+        args.ring_ptrs[2].as_mut_ptr(),
+    ];
+    check(unsafe {
+        ffi::onecat_spec_ctx_prep_ring_multi_fp16(
+            raw_ptrs.as_ptr(),
+            norm_ptrs.as_ptr(),
+            ring_ptrs.as_ptr(),
+            args.cos_sin_cache.as_typed_ptr::<f32>(),
+            args.state_slots.as_typed_ptr::<i32>(),
+            args.positions.as_typed_ptr::<i32>(),
+            args.count,
+            args.ring_len,
+            args.max_position,
+            args.norm_eps,
             stream,
         )
     })?;

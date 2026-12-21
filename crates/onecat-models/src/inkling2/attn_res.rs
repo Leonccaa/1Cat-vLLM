@@ -1,4 +1,5 @@
-// SPDX-License-Identifier: Apache-2.0
+// SPDX-License-Identifier: LicenseRef-MITNC-1.0
+// Copyright (c) 2025-2026 1CatAI and contributors
 // 1Cat-vLLM 2.0.0 — Inkling-2-Mini Block-Major Attention-Residual Stack & Loop Bank Storage.
 //
 // Exact `v1.6.1:vllm/models/inkling2/sm70/ops/attn_res.py` math via `onecat_attn_res_stack_mix`:

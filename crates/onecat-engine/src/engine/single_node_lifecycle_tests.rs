@@ -1,4 +1,5 @@
-// SPDX-License-Identifier: Apache-2.0
+// SPDX-License-Identifier: LicenseRef-MITNC-1.0
+// Copyright (c) 2025-2026 1CatAI and contributors
 // 1Cat-vLLM 2.3.1 — Deterministic RSI-0011 lifecycle & fatal worker fault tests:
 // fatal worker/scheduler exit immediately marks engine dead, terminates all in-flight/waiting
 // requests without fabricating FinishReason::Stop, clears running/waiting/KV stats, and fast-rejects

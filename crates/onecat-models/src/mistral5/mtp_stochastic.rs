@@ -1,4 +1,5 @@
-// SPDX-License-Identifier: Apache-2.0
+// SPDX-License-Identifier: LicenseRef-MITNC-1.0
+// Copyright (c) 2025-2026 1CatAI and contributors
 // 1Cat-vLLM 2.3.0 — Lossless Leviathan Stochastic Draft Sampling (INT8-QPN8 Top-32)
 // for Mistral 5 (NemoChonk) Built-in MTP3.
 //

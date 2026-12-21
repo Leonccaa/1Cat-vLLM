@@ -1,4 +1,5 @@
-// SPDX-License-Identifier: Apache-2.0
+// SPDX-License-Identifier: LicenseRef-MITNC-1.0
+// Copyright (c) 2025-2026 1CatAI and contributors
 // 1Cat-vLLM 2.1.0 — Full 15-Format Native GGUF MoE SM70 Kernels:
 //   - Independent `w13_type` and `w2_type` across all 15 GGML formats
 //     (first-class support for mixed-quant IQ3_S + IQ4_XS / Q4_K / Q6_K MoE).

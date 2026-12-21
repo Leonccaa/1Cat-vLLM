@@ -1,4 +1,5 @@
-// SPDX-License-Identifier: Apache-2.0
+// SPDX-License-Identifier: LicenseRef-MITNC-1.0
+// Copyright (c) 2025-2026 1CatAI and contributors
 // 1Cat-vLLM 2.0.0 — Deterministic SM70 Execution Planner & Configuration crate.
 
 pub mod accel;
@@ -6,6 +7,7 @@ pub mod backend;
 pub mod capabilities;
 mod capacity;
 pub mod config;
+mod glimmer_budget;
 pub mod inkling2_layout;
 pub mod lane;
 mod lane_policy;

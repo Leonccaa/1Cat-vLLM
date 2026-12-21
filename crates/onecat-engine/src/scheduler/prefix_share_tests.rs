@@ -1,4 +1,5 @@
-// SPDX-License-Identifier: Apache-2.0
+// SPDX-License-Identifier: LicenseRef-MITNC-1.0
+// Copyright (c) 2025-2026 1CatAI and contributors
 // 1Cat-vLLM 2.3.1 — Unit tests for RSI-0031 (`n > 1` `prefix_leader_id` read-only co-prefill).
 
 use onecat_kv::{PagedKvPool, SparseCheckpointPolicy};

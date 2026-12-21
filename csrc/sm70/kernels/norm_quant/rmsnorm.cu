@@ -1,4 +1,5 @@
-// SPDX-License-Identifier: Apache-2.0
+// SPDX-License-Identifier: LicenseRef-MITNC-1.0
+// Modified by 1CatAI. Incorporated vLLM portions retain Apache-2.0. See NOTICE.
 // 1Cat-vLLM 2.0.0 — L2 Norm, Activation, Residual & Embedding SM70 Kernels.
 //   - onecat_embedding_lookup_fp16
 //   - onecat_rms_norm_fp16          (standard & Gemma 1+w)

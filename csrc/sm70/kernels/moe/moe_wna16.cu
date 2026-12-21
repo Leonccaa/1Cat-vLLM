@@ -1,4 +1,5 @@
-// SPDX-License-Identifier: Apache-2.0
+// SPDX-License-Identifier: LicenseRef-MITNC-1.0
+// Copyright (c) 2025-2026 1CatAI and contributors
 // 1Cat-vLLM 2.1.0 — L2 Unified WNA16 MoE (AWQ / GPTQ / W4A16 / W8A16) SM70.
 // Supports both Decode (M <= 16, warp-cooperative direct route execution) and
 // Prefill (M > 16, device-side expert-grouped HMMA884 / 4-row reuse execution)

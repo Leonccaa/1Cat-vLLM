@@ -1,4 +1,5 @@
-// SPDX-License-Identifier: Apache-2.0
+// SPDX-License-Identifier: LicenseRef-MITNC-1.0
+// Copyright (c) 2025-2026 1CatAI and contributors
 // 1Cat-vLLM 2.0.0 — Polymorphic MoE layer packing for Qwen4 / Qwen3.8-Flash-Next / Qwen3.5/3.6-MoE:
 //   - Per-expert FP8 block (block128 / block32)
 //   - Per-expert NVFP4 (Compressed-Tensors `weight_packed` + ModelOpt `weight` + `weight_scale_2`)

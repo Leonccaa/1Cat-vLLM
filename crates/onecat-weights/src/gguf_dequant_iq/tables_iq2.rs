@@ -1,4 +1,5 @@
-// SPDX-License-Identifier: Apache-2.0
+// SPDX-License-Identifier: LicenseRef-MITNC-1.0
+// GGML lookup tables retain their MIT license. See NOTICE.
 // 1Cat-vLLM 2.1.0 — llama.cpp IQ2 grid lookup tables (MIT provenance).
 
 #[rustfmt::skip]

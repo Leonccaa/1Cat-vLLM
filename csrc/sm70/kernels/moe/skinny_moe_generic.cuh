@@ -1,4 +1,5 @@
-// SPDX-License-Identifier: Apache-2.0
+// SPDX-License-Identifier: LicenseRef-MITNC-1.0
+// Copyright (c) 2025-2026 1CatAI and contributors
 // 1Cat-vLLM 2.1.0 — Zero-workspace generic runtime-dimension fallback kernel
 // for Skinny FP8 QPN8 MoE W2+Shared Fused (SM70, lmem == 0).
 // Included inside skinny_moe_qpn8_w2.cu anonymous namespace.

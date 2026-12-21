@@ -1,4 +1,5 @@
-// SPDX-License-Identifier: Apache-2.0
+// SPDX-License-Identifier: LicenseRef-MITNC-1.0
+// Copyright (c) 2025-2026 1CatAI and contributors
 // 1Cat-vLLM 2.3.0 — Canonical 4-bit Hadamard Lloyd-Max KV Codec (TQ4-NC).
 //
 // Single-source codebook and 8-point normalized Walsh-Hadamard (H_8 / sqrt(8))

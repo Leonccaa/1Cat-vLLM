@@ -1,4 +1,5 @@
-// SPDX-License-Identifier: Apache-2.0
+// SPDX-License-Identifier: LicenseRef-MITNC-1.0
+// Copyright (c) 2025-2026 1CatAI and contributors
 // 1Cat-vLLM 2.0.0 — DFlash2 & standalone MTP post-verify sync, prefill sync dispatch,
 // and GDN deferred replay commit (safe Rust).
 

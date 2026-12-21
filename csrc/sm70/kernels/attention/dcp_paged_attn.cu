@@ -1,4 +1,5 @@
-// SPDX-License-Identifier: Apache-2.0
+// SPDX-License-Identifier: LicenseRef-MITNC-1.0
+// Copyright (c) 2025-2026 1CatAI and contributors
 // 1Cat-vLLM 2.0.0 — L2 Attention: Decode Context Parallelism (DCP) Sharded Local
 // Paged & QSA-Sparse Attention + Exact FP32 LSE Output on SM70 (Tesla V100).
 //   - Virtual block_table GPU filter: owns blocks where (vb & dcp_mask) == dcp_rank

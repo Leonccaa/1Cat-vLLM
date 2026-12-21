@@ -1,4 +1,5 @@
-// SPDX-License-Identifier: Apache-2.0
+// SPDX-License-Identifier: LicenseRef-MITNC-1.0
+// Copyright (c) 2025-2026 1CatAI and contributors
 // 1Cat-vLLM 2.0.0 — L2 Extended Bounded W8A16 HMMA884 LM Head (M = 41..256, v2).
 //
 // Extends lossless Cauchy-Schwarz certified `BoundedW8A8` target verify argmax

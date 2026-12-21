@@ -1,4 +1,5 @@
-// SPDX-License-Identifier: Apache-2.0
+// SPDX-License-Identifier: LicenseRef-MITNC-1.0
+// Copyright (c) 2025-2026 1CatAI and contributors
 // 1Cat-vLLM 2.0.0 — L2 SpecDecode & GPU Sampling:
 //   - onecat_apply_penalties_and_mask_fp16: in-place GPU repetition/presence/
 //     frequency penalties (+ speculative prefix drafts), logit_bias, and u32

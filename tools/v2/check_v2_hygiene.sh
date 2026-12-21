@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
-# SPDX-License-Identifier: Apache-2.0
+# SPDX-License-Identifier: LicenseRef-MITNC-1.0
+# Copyright (c) 2025-2026 1CatAI and contributors
 # 1CatRT 2.0.0 — 20-Gate Zero-Torch / Zero-Python / Zero-Getenv / Anti-Rot Hygiene Gate.
 set -euo pipefail
 export LC_ALL=C

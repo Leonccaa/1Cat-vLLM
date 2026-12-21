@@ -1,4 +1,5 @@
-// SPDX-License-Identifier: Apache-2.0
+// SPDX-License-Identifier: LicenseRef-MITNC-1.0
+// Copyright (c) 2025-2026 1CatAI and contributors
 // 1Cat-vLLM 2.0.0 — L2 Attention: DeepSeek-V4.1 FP32 4-Stream mHC Kernels.
 // STRICT HYGIENE: Zero Torch / Python / getenv, lmem == 0 on SM70.
 

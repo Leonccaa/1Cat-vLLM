@@ -1,4 +1,5 @@
-// SPDX-License-Identifier: Apache-2.0
+// SPDX-License-Identifier: LicenseRef-MITNC-1.0
+// Copyright (c) 2025-2026 1CatAI and contributors
 // 1Cat-vLLM 2.3.0 — Shared Per-Device Cached cuBLASLt(OP_N, OP_N, FP32-accum)
 // Volta SM70 Prefill GEMM Engine (shared by NVFP4 QPN2 & FP8 QPN8 prefill).
 // STRICT HYGIENE: Zero Torch / ATen / c10 / Python. Zero env lookups. lmem == 0.

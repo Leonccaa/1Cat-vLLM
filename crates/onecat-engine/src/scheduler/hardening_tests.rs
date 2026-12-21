@@ -1,4 +1,5 @@
-// SPDX-License-Identifier: Apache-2.0
+// SPDX-License-Identifier: LicenseRef-MITNC-1.0
+// Copyright (c) 2025-2026 1CatAI and contributors
 // 1Cat-vLLM 2.0.0 — Regression tests for Track 2 scheduler hardening (P0-1, P0-3, P0-5, P0-6,
 // P1-9, P1-10, P1-11, P1-13, P1-15, P1-16).
 

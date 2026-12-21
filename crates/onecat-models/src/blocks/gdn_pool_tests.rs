@@ -1,4 +1,5 @@
-// SPDX-License-Identifier: Apache-2.0
+// SPDX-License-Identifier: LicenseRef-MITNC-1.0
+// Copyright (c) 2025-2026 1CatAI and contributors
 // 1Cat-vLLM 2.0.0 — Unit tests for `HybridGdnPool` physical/logical slot decoupling:
 // proves 1000-round zero-leak physical slot invariance under C=64 with MTP/DFlash2 verify,
 // preemption, all-finished waves, partial finishes, and prefix-cache save/restore.

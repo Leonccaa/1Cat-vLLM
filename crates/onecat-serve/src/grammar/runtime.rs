@@ -1,4 +1,5 @@
-// SPDX-License-Identifier: Apache-2.0
+// SPDX-License-Identifier: LicenseRef-MITNC-1.0
+// Copyright (c) 2025-2026 1CatAI and contributors
 //! Keep the matcher aligned with both visible text and committed UTF-8 fragments.
 use llguidance::Matcher;
 use llguidance::toktrie::{SimpleVob, TokEnv};

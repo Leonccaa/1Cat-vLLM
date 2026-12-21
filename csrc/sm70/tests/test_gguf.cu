@@ -1,4 +1,5 @@
-// SPDX-License-Identifier: Apache-2.0
+// SPDX-License-Identifier: LicenseRef-MITNC-1.0
+// Copyright (c) 2025-2026 1CatAI and contributors
 // 1Cat-vLLM 2.1.0 — Comprehensive 15-Format Native GGUF SM70 Test & Roofline
 // Suite:
 //   1. `onecat_dequant_gguf_to_fp16` bit-exact / <=1-ULP check across all 15

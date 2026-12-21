@@ -1,4 +1,5 @@
-// SPDX-License-Identifier: Apache-2.0
+// SPDX-License-Identifier: LicenseRef-MITNC-1.0
+// Copyright (c) 2025-2026 1CatAI and contributors
 // 1Cat-vLLM 2.1.0 — DeepSeek-V4.1 / V3.2 DSML Lark + JSON-Schema tool grammar builder.
 
 use std::collections::HashSet;

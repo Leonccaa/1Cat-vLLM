@@ -1,4 +1,5 @@
-// SPDX-License-Identifier: Apache-2.0
+// SPDX-License-Identifier: LicenseRef-MITNC-1.0
+// Rust implementation by 1CatAI. See NOTICE for the vLLM source attribution.
 // 1Cat-vLLM 2.2.1 — Gemma 4 SigLIP & Unified Encoder-Free Vision Preprocessing,
 // Aspect-Preserving Soft-Token Resizing, Token Layout, Bidirectional Span Tracking,
 // and Pure-SM70 GPU Multimodal Embedder (ZERO unsafe).

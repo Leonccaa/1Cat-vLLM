@@ -1,4 +1,5 @@
-// SPDX-License-Identifier: Apache-2.0
+// SPDX-License-Identifier: LicenseRef-MITNC-1.0
+// Copyright (c) 2025-2026 1CatAI and contributors
 // 1Cat-vLLM 2.3.1 — Unit tests for predictive MTP wake pacing, block-table recycling, and sync elision.
 
 use std::sync::atomic::AtomicUsize;
@@ -143,6 +144,7 @@ fn mtp_round_dispatch_drop_recycles_large_block_table_once_last_arc_drops() {
         all_pure_greedy: true,
         seeds: Vec::new(),
         released_gdn_slots: Vec::new(),
+        tail_saves: Vec::new(),
         hicache_evict_ops: Vec::new(),
         hicache_prefetch_ops: Vec::new(),
         use_restricted_stream: false,

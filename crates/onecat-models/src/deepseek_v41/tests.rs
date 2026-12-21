@@ -1,4 +1,5 @@
-// SPDX-License-Identifier: Apache-2.0
+// SPDX-License-Identifier: LicenseRef-MITNC-1.0
+// Copyright (c) 2025-2026 1CatAI and contributors
 // 1Cat-vLLM 2.0.0 — DeepSeek-V4.1 Stage Verify6 + DSpark5 hardware benchmark tests.
 
 use std::path::PathBuf;
@@ -200,7 +201,13 @@ fn run_stage_verify6_and_dspark_bench(stage_name: &str, stage: usize, dspark: bo
                     // Seed context ring from verify6 aux capture.
                     let ctx_slots = vec![0i32; 6];
                     let ctx_pos = vec![1024, 1025, 1026, 1027, 1028, 1029];
-                    runner.dspark_commit_context_kv(&sess, &ctx_slots, &ctx_pos, stream)?;
+                    runner.dspark_commit_context_kv(
+                        &sess,
+                        Some(&comm),
+                        &ctx_slots,
+                        &ctx_pos,
+                        stream,
+                    )?;
                     ops_mem::stream_sync(stream)?;
 
                     for &db in &[1usize, 2, 4, 8] {
@@ -289,6 +296,7 @@ fn engram_pack_paths_and_parallel_rows_are_isolated() -> Result<()> {
         br#"{"layer":1,"rows":32,"row_bytes":264,"row_bias":11}"#,
     )?;
     let (file, bias) = open_engram_rows(&path, 1, 32)?;
+    let file = file.ok_or_else(|| anyhow::anyhow!("expected local engram file"))?;
     assert_eq!(bias, 11);
     assert!(open_engram_rows(&path, 14, 32).is_err());
     let pool = EngramPreadPool::new(4)?;

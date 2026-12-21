@@ -1,4 +1,5 @@
-// SPDX-License-Identifier: Apache-2.0
+// SPDX-License-Identifier: LicenseRef-MITNC-1.0
+// Copyright (c) 2025-2026 1CatAI and contributors
 // 1Cat-vLLM 2.0.0 — Real-Silicon SM70 Precision & Roofline Test Suite for:
 //   1. DeepSeek-V4.1 MLA Indexer Scorer + Exact Top-K
 //   (`onecat_mla_index_score`)

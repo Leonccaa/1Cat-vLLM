@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
-# SPDX-License-Identifier: Apache-2.0
+# SPDX-License-Identifier: LicenseRef-MITNC-1.0
+# Copyright (c) 2025-2026 1CatAI and contributors
 # Run on a dedicated V100 runner with a local, prepacked model and pinned baselines.
 set -euo pipefail
 

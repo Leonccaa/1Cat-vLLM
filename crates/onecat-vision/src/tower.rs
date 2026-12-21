@@ -1,4 +1,5 @@
-// SPDX-License-Identifier: Apache-2.0
+// SPDX-License-Identifier: LicenseRef-MITNC-1.0
+// Copyright (c) 2025-2026 1CatAI and contributors
 // 1Cat-vLLM 2.0.0 — Pure-SM70 Vision Tower Execution (memory-safe, zero raw FFI).
 //
 // Full multi-layer ViT pipeline for unlimited multi-image batches:

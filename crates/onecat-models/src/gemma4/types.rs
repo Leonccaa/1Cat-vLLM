@@ -1,4 +1,5 @@
-// SPDX-License-Identifier: Apache-2.0
+// SPDX-License-Identifier: LicenseRef-MITNC-1.0
+// Copyright (c) 2025-2026 1CatAI and contributors
 // 1Cat-vLLM 2.2.1 — Gemma 4 Architecture Metadata, Layer Plan (YOCO KV Sharing, K=V,
 // Double-Wide MLP), Exact FP64 Proportional RoPE Table Builder, and Weight Structs.
 //

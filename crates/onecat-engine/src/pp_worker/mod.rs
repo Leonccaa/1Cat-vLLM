@@ -1,4 +1,5 @@
-// SPDX-License-Identifier: Apache-2.0
+// SPDX-License-Identifier: LicenseRef-MITNC-1.0
+// Copyright (c) 2025-2026 1CatAI and contributors
 // 1Cat-vLLM 2.0.0 — Multi-Node Pipeline-Parallel (PP4 x TP4) Stage Coordinator & Worker.
 //
 // Coordinates TCP per-link ncclUniqueId rendezvous + full-duplex non-blocking step dispatch +
@@ -17,6 +18,7 @@ mod pipeline;
 mod pipeline_tests;
 mod prefill_pipe;
 mod radix_sync;
+mod stage_cmd_bus;
 mod stage_sparse_state;
 mod stage_step;
 mod stage_step_pack;
@@ -33,6 +35,7 @@ use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail};
+use onecat_ops::host::{CpuDmaLatencyGuard, set_tcp_busy_poll};
 use onecat_ops::{ONECAT_NCCL_ID_BYTES, probe_all_devices, verify_abi_version};
 use onecat_plan::{EngineConfig, ModelConfig, SM70ExecutionPlan};
 use tracing::{error, info, warn};
@@ -89,11 +92,13 @@ pub fn run_pp_worker_with_scheduler_config(
         scheduler_policy,
     )?;
     plan.print_manifest();
+    let _dma_latency_guard = CpuDmaLatencyGuard::acquire_zero_latency();
     info!(
         abi_version = abi,
         pp_stage = config.pp_stage,
         pp_size = config.pp_size,
         master = %master_str,
+        pm_qos_c0 = _dma_latency_guard.is_active(),
         "booting multi-node PP worker"
     );
 
@@ -125,6 +130,7 @@ pub fn run_pp_worker_with_scheduler_config(
     if ctag != TAG_CLUSTER_READY {
         bail!("expected TAG_CLUSTER_READY from master, got tag {ctag}");
     }
+    let _ = set_tcp_busy_poll(&master, 500);
 
     let pd_ctrl_handle = if plan.scheduler.pd_role.is_disaggregated() {
         let xfer_pool = pool.pd_xfer_pool().ok_or_else(|| {

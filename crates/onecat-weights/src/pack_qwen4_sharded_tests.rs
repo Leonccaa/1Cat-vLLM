@@ -1,4 +1,5 @@
-// SPDX-License-Identifier: Apache-2.0
+// SPDX-License-Identifier: LicenseRef-MITNC-1.0
+// Copyright (c) 2025-2026 1CatAI and contributors
 // 1Cat-vLLM 2.0.0 — Unit tests for optional TP-sharded `embed_tokens.weight` packing.
 
 use super::tests::{TmpGuard, bf16, f32b, write_st};

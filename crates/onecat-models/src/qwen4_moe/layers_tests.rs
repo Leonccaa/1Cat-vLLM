@@ -1,4 +1,5 @@
-// SPDX-License-Identifier: Apache-2.0
+// SPDX-License-Identifier: LicenseRef-MITNC-1.0
+// Copyright (c) 2025-2026 1CatAI and contributors
 // Unit tests for Qwen4-MoE TP4 SP-HC eligibility and layer tap helpers.
 
 use super::super::shared::qwen4_allow_m8_decode_proj;

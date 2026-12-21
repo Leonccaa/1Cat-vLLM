@@ -1,4 +1,5 @@
-// SPDX-License-Identifier: Apache-2.0
+// SPDX-License-Identifier: LicenseRef-MITNC-1.0
+// Copyright (c) 2025-2026 1CatAI and contributors
 // 1Cat-vLLM 2.0.0 — L2 Native MXFP4 QPN Mid-Batch / Prefill MoE & V41 Router (SM70).
 // STRICT HYGIENE: Zero Torch / ATen / c10 / Python. Zero env lookups. lmem == 0.
 
@@ -664,10 +665,10 @@ OnecatStatus moe_mxfp4_qpn_chunk_fp32(
   OnecatStatus st = ONECAT_OK;
 
   // Fast 3-launch decode & mid-batch verify path (M <= 64, S <= 384, H=5120,
-  // I in {576, 640}): ZERO cudaMemsetAsync, ZERO down_slots HBM traffic, ZERO
-  // separate SwiGLU or route_sum launch!
+  // I in {288, 576, 640}): ZERO cudaMemsetAsync, ZERO down_slots HBM traffic,
+  // ZERO separate SwiGLU or route_sum launch!
   const bool use_fused_route_w2 =
-      (H == 5120 && (I == 576 || I == 640)) &&
+      (H == 5120 && (I == 288 || I == 576 || I == 640)) &&
       ((M <= 8 && S <= 64) || (M <= 64 && S <= 384 && E <= 512));
   if (use_fused_route_w2) {
     return launch_moe_qpn_decode_fused(
@@ -678,7 +679,8 @@ OnecatStatus moe_mxfp4_qpn_chunk_fp32(
   }
 
   // Mid-batch & Prefill workspace partitioning.
-  const bool use_mid = (M <= 192 && H == 5120 && (I == 576 || I == 640));
+  const bool use_mid =
+      (M <= 192 && H == 5120 && (I == 288 || I == 576 || I == 640));
   const bool use_inv_perm = (!use_mid && !(S <= 64 || (S <= 512 && E <= 512)));
   const int max_tiles = (S + 31) / 32 + ngroups_max;
   const size_t act_bytes =
@@ -771,7 +773,11 @@ OnecatStatus moe_mxfp4_qpn_chunk_fp32(
 
     const dim3 grid_w2(static_cast<unsigned>(ngroups_max),
                        static_cast<unsigned>(H >> 5));
-    if (I == 576) {
+    if (I == 288) {
+      moe_qpn_w2_mid_kernel<288, 9><<<grid_w2, 288, 0, cu_stream>>>(
+          w2_qcodes, w2_qscales, w2_gscales, act_buf, down_slots, perm, gids,
+          goff, H);
+    } else if (I == 576) {
       moe_qpn_w2_mid_kernel<576, 6><<<grid_w2, 192, 0, cu_stream>>>(
           w2_qcodes, w2_qscales, w2_gscales, act_buf, down_slots, perm, gids,
           goff, H);
@@ -796,8 +802,8 @@ OnecatStatus moe_mxfp4_qpn_chunk_fp32(
         "moe_qpn cudaMemsetAsync(tile_cnt)");
     if (st != ONECAT_OK) return st;
 
-    const bool use_bm64 =
-        use_inv_perm && (S >= 16 * E) && ((H % 64) == 0) && ((I % 64) == 0);
+    const bool use_bm64 = use_inv_perm && (S >= 16 * E) && ((H % 64) == 0) &&
+                          (I >= 64) && ((I % 32) == 0);
     if (use_bm64) {
       moe_qpn_build_mtiles_kernel<64>
           <<<static_cast<unsigned>(ceil_div(ngroups_max, 256)), 256, 0,
@@ -1437,6 +1443,15 @@ extern "C" OnecatStatus onecat_moe_router_gemv_topk_sqrtsoftplus_fp32(
   auto* pairs = reinterpret_cast<float2*>(desc->ws_scores_fp32);
 
   OnecatStatus st = ONECAT_OK;
+  if (num_tokens <= 24 && hidden_size == 5120 &&
+      ((num_experts == 384 && top_k == 6) || (num_experts == 128 && top_k == 3)) &&
+      ((reinterpret_cast<uintptr_t>(xh) & 15u) == 0u) &&
+      ((reinterpret_cast<uintptr_t>(wh) & 15u) == 0u)) {
+    return onecat::sm70::moe_detail::launch_v41_router_gemv_topk_sk5(
+        xh, wh, desc->bias_fp32, desc->ws_scores_fp32, desc->out_ids,
+        desc->out_weights, num_tokens, num_experts, top_k,
+        desc->routed_scaling_factor, desc->norm_topk_prob, cu_stream);
+  }
   if (num_tokens <= 64 && (hidden_size & 255) == 0 && (num_experts & 7) == 0 &&
       ((reinterpret_cast<uintptr_t>(xh) & 15u) == 0u) &&
       ((reinterpret_cast<uintptr_t>(wh) & 15u) == 0u)) {

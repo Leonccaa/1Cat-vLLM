@@ -1,6 +1,6 @@
-// SPDX-License-Identifier: Apache-2.0
+// SPDX-License-Identifier: LicenseRef-MITNC-1.0
+// Copyright (c) 2025-2026 1CatAI and contributors
 // 1Cat-vLLM 2.0.0 — Unit tests for Single-Node TP async overlap coordinator loop & Sleep/Wake.
-
 use std::sync::atomic::{AtomicBool, AtomicUsize};
 use std::thread;
 

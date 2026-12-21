@@ -1,4 +1,5 @@
-// SPDX-License-Identifier: Apache-2.0
+// SPDX-License-Identifier: LicenseRef-MITNC-1.0
+// Copyright (c) 2025-2026 1CatAI and contributors
 // 1Cat-vLLM 2.0.0 — Automated C<->Rust ABI Layout Verification.
 // Queries `onecat_abi_layout_table` from `lib1cat_sm70.so` and asserts exact
 // equality against Rust's `size_of::<T>()` and `offset_of!(T, field)`

@@ -1,18 +1,16 @@
-// SPDX-License-Identifier: Apache-2.0
+// SPDX-License-Identifier: LicenseRef-MITNC-1.0
+// Copyright (c) 2025-2026 1CatAI and contributors
 // 1Cat-vLLM 2.0.0 — Pure-Prefill, Pure Jump-Forward & Pure-Decode Step Batch Construction.
 
 use std::sync::Arc;
-use std::time::Instant;
 
 use onecat_models::{StepInput, VisionStepInput};
-use tracing::warn;
 
-use crate::request::{FinishReason, SamplingParams, TokenOutput};
+use crate::request::SamplingParams;
 
 use super::pd_handoff::{ForcedSingleTokenMask, take_pd_decode_engram_seed};
 use super::{
-    ContinuousScheduler, ScheduledSeqMeta, ScheduledStep, WaitingRequest, pack_block_tables,
-    vision_prefix,
+    ContinuousScheduler, ScheduledSeqMeta, ScheduledStep, pack_block_tables, vision_prefix,
 };
 
 impl ContinuousScheduler {
@@ -37,6 +35,7 @@ impl ContinuousScheduler {
         let mut save_gdn_copies = Vec::new();
         let mut pinned_restore_hashes = Vec::new();
         let mut pending_gdn_saves = Vec::new();
+        let mut deferred_tail_saves = Vec::new();
         let mut ngram_prefix_seeds = Vec::new();
         let mut seqs = Vec::new();
         let mut block_tables_tmp: Vec<Vec<i32>> = Vec::new();
@@ -219,7 +218,17 @@ impl ContinuousScheduler {
                 });
             }
 
-            self.maybe_plan_gdn_save(idx, end, &mut save_gdn_copies, &mut pending_gdn_saves);
+            if self.tail_snapshots {
+                self.plan_prompt_tail_saves(
+                    idx,
+                    start,
+                    end,
+                    &mut pending_gdn_saves,
+                    &mut deferred_tail_saves,
+                );
+            } else {
+                self.maybe_plan_gdn_save(idx, end, &mut save_gdn_copies, &mut pending_gdn_saves);
+            }
             let bt = self.kv_pool.block_table(seq_id).unwrap_or(&[]).to_vec();
             max_blocks = max_blocks.max(bt.len());
             block_tables_tmp.push(bt);
@@ -279,10 +288,12 @@ impl ContinuousScheduler {
             restore_gdn_copies,
             save_gdn_copies,
             released_gdn_slots: self.take_released_gdn_slots(),
+            tail_saves: self.take_tail_saves(),
             hicache_evict_ops,
             hicache_prefetch_ops,
             pinned_restore_hashes,
             pending_gdn_saves,
+            deferred_tail_saves,
             ngram_prefix_seeds,
         })
     }
@@ -519,113 +530,14 @@ impl ContinuousScheduler {
             restore_gdn_copies: Vec::new(),
             save_gdn_copies: Vec::new(),
             released_gdn_slots: self.take_released_gdn_slots(),
+            tail_saves: self.take_tail_saves(),
             hicache_evict_ops,
             hicache_prefetch_ops,
             pinned_restore_hashes: Vec::new(),
             pending_gdn_saves: Vec::new(),
+            deferred_tail_saves: Vec::new(),
             ngram_prefix_seeds: Vec::new(),
         })
-    }
-
-    /// Preempts `self.running[idx]` back to the front of `self.waiting`, freeing its KV blocks,
-    /// GDN slot, and MTP slot while preserving any tokens already generated.
-    pub(super) fn preempt_running_at(&mut self, idx: usize) {
-        if idx >= self.running.len() {
-            return;
-        }
-        let victim = self.running.remove(idx);
-        self.policy.record_preemption();
-        warn!(
-            seq_id = victim.req.id,
-            "KV pressure: preempting sequence back to waiting queue"
-        );
-        if let Some((_, pin_hash)) = victim.pending_gdn_restore {
-            self.unpin_hybrid_hash(pin_hash);
-        }
-        self.kv_pool.free_sequence(victim.req.id);
-        self.adaptive_spec.remove_seq(victim.req.id);
-        self.release_gdn_slot(victim.gdn_slot);
-        self.release_mtp_slot(victim.mtp_slot);
-        let mut req = victim.req;
-        req.prompt_tokens = victim.all_tokens;
-        let cycle = self.enqueue_seq;
-        self.enqueue_seq += 1;
-        self.waiting.push_front(WaitingRequest {
-            req,
-            enqueued_at_cycle: cycle,
-            enqueued_at: Instant::now(),
-            wait_steps: self.lpm_max_wait_steps,
-            bypassed_by_long: false,
-            preempted_generated_tokens: victim.generated_tokens,
-        });
-    }
-
-    /// Gracefully terminates a sole running sequence when even 1 additional KV block cannot be
-    /// allocated from the entire GPU KV pool (prevents infinite stall until HTTP 504 timeout).
-    pub(super) fn finish_sequence_kv_exhausted(&mut self, idx: usize) {
-        if idx >= self.running.len() {
-            return;
-        }
-        let victim = self.running.remove(idx);
-        let seq_id = victim.req.id;
-        warn!(
-            seq_id,
-            kv_len = victim.kv_len,
-            free_blocks = self.kv_pool.free_blocks(),
-            total_blocks = self.kv_pool.total_blocks(),
-            "KV pool exhausted for sole running sequence; finishing with FinishReason::Length"
-        );
-        if let Some((_, pin_hash)) = victim.pending_gdn_restore {
-            self.unpin_hybrid_hash(pin_hash);
-        }
-        self.kv_pool.free_sequence(seq_id);
-        self.adaptive_spec.remove_seq(seq_id);
-        self.release_gdn_slot(victim.gdn_slot);
-        self.release_mtp_slot(victim.mtp_slot);
-        let (prompt_tokens, cached_tokens, text_delta) = self.detok_states.remove(&seq_id).map_or(
-            (victim.req.prompt_tokens.len(), 0, String::new()),
-            |d| {
-                let tail = d.decoded_text[d.emitted_len..].to_string();
-                (d.prompt_len, d.cached_tokens, tail)
-            },
-        );
-        let _ = victim.req.tx.send(TokenOutput {
-            token_id: -1,
-            text_delta,
-            finish_reason: Some(FinishReason::Length),
-            prompt_tokens,
-            cached_tokens,
-            completion_tokens: victim.generated_tokens.len(),
-            logprob_info: None,
-            matched_stop: None,
-            telemetry: None,
-        });
-    }
-
-    pub(super) fn make_decode_space(&mut self) -> Option<()> {
-        // Ensure aggregate KV block demand fits; preempt newest running sequence under OOM pressure.
-        while self.running.len() > 1 {
-            let total_extra_blocks: usize = self
-                .running
-                .iter()
-                .map(|s| self.extra_kv_blocks_needed(s.req.id, s.kv_len, 1))
-                .sum();
-            if total_extra_blocks <= self.kv_pool.free_blocks() {
-                break;
-            }
-            let last_idx = self.running.len() - 1;
-            self.preempt_running_at(last_idx);
-        }
-        if self.running.len() == 1 {
-            let need =
-                self.extra_kv_blocks_needed(self.running[0].req.id, self.running[0].kv_len, 1);
-            if need > self.kv_pool.free_blocks() {
-                self.finish_sequence_kv_exhausted(0);
-                return None;
-            }
-        }
-
-        Some(())
     }
 
     pub(super) fn build_decode_step(&mut self, rows: &[usize]) -> Option<ScheduledStep> {
@@ -777,10 +689,12 @@ impl ContinuousScheduler {
             restore_gdn_copies: Vec::new(),
             save_gdn_copies: Vec::new(),
             released_gdn_slots: self.take_released_gdn_slots(),
+            tail_saves: self.take_tail_saves(),
             hicache_evict_ops,
             hicache_prefetch_ops,
             pinned_restore_hashes: Vec::new(),
             pending_gdn_saves: Vec::new(),
+            deferred_tail_saves: Vec::new(),
             ngram_prefix_seeds: Vec::new(),
         })
     }

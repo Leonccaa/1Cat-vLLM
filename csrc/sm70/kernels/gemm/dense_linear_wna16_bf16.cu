@@ -1,4 +1,5 @@
-// SPDX-License-Identifier: Apache-2.0
+// SPDX-License-Identifier: LicenseRef-MITNC-1.0
+// Copyright (c) 2025-2026 1CatAI and contributors
 // 1Cat-vLLM 2.0.0 — L2 Unified SM70 Tiled HMMA884 Instantiations for
 // W4A16/W8A16 (AWQ/GPTQ QPN) & FP16/BF16 Dense Projections (M = 17..512).
 // STRICT HYGIENE: Zero Torch / ATen / c10 / Python. Zero getenv(). lmem == 0.

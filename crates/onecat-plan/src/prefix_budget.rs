@@ -1,4 +1,5 @@
-// SPDX-License-Identifier: Apache-2.0
+// SPDX-License-Identifier: LicenseRef-MITNC-1.0
+// Copyright (c) 2025-2026 1CatAI and contributors
 //! Shared GPU snapshot sizing for preflight and post-load allocation.
 use crate::vram_budget::{GIB, MIB, TIGHT_POST_BASE_BYTES};
 

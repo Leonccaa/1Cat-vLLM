@@ -1,4 +1,5 @@
-// SPDX-License-Identifier: Apache-2.0
+// SPDX-License-Identifier: LicenseRef-MITNC-1.0
+// Copyright (c) 2025-2026 1CatAI and contributors
 // 1Cat-vLLM 2.2.1 — Gemma 4 Parallel MoE (`26B-A4B`, E=128, K=8 across FP16/FP8/NVFP4/WNA16)
 // and Per-Layer Embedding (PLE) Layer Forward Helpers.
 //

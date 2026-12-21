@@ -1,4 +1,5 @@
-// SPDX-License-Identifier: Apache-2.0
+// SPDX-License-Identifier: LicenseRef-MITNC-1.0
+// Copyright (c) 2025-2026 1CatAI and contributors
 // 1Cat-vLLM 2.3.0 — Exact-FP16 M8-Packed HMMA884 Decode/Verify Weight Packer & Dispatch for
 // Mistral 5 (NemoChonk). Zero quantization, zero output distribution shift, 800-835 GB/s HBM2.
 // Pure safe Rust (zero unsafe, zero production unwrap/expect).

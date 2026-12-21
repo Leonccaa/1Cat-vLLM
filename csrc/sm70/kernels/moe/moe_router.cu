@@ -1,4 +1,5 @@
-// SPDX-License-Identifier: Apache-2.0
+// SPDX-License-Identifier: LicenseRef-MITNC-1.0
+// Modified by 1CatAI. Incorporated vLLM portions retain Apache-2.0. See NOTICE.
 // 1Cat-vLLM 2.0.0 — L2 MoE Top-K Router & Single-Launch Fused
 // Router + SharedUp + RoutePlan (E=256, H=2048, topk=8, I_sh in {128,256,512},
 // M=1..512) SM70 Kernels.

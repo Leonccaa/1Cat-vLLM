@@ -1,4 +1,5 @@
-// SPDX-License-Identifier: Apache-2.0
+// SPDX-License-Identifier: LicenseRef-MITNC-1.0
+// Copyright (c) 2025-2026 1CatAI and contributors
 // 1Cat-vLLM 2.3.0 — Unit tests for RSI-0038 `/v1/responses` `item_reference` resolution,
 // store scoping, TTL/LRU eviction, `store=false`, and explicit-backfill rendering parity.
 

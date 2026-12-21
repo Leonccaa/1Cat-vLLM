@@ -1,4 +1,5 @@
-// SPDX-License-Identifier: Apache-2.0
+// SPDX-License-Identifier: LicenseRef-MITNC-1.0
+// Copyright (c) 2025-2026 1CatAI and contributors
 // 1Cat-vLLM 2.3.1 — Unified Paged KV Cache, UnifiedRadixCache (FlashStates Unit Eviction) & Hybrid State Pool.
 
 pub mod block_pool;

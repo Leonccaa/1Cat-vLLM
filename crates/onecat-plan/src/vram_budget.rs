@@ -1,4 +1,5 @@
-// SPDX-License-Identifier: Apache-2.0
+// SPDX-License-Identifier: LicenseRef-MITNC-1.0
+// Copyright (c) 2025-2026 1CatAI and contributors
 // 1Cat-vLLM 2.3.0 — Exact pre-load VRAM budgeting, VRAM-aware default concurrency, and
 // tight-capacity startup diagnostics (pure Rust, zero FFI, zero unsafe).
 
@@ -624,6 +625,8 @@ fn compute_generic_vram_budget(
             // single-stage PP=1 owns 2.5 comp_rows/token (3x ratio-2 + 1x ratio-1).
             let comp_rows_per_block = if config.pp_size >= 4 && model_cfg.num_hidden_layers == 40 {
                 block_size
+            } else if config.pp_size == 2 && model_cfg.num_hidden_layers == 40 {
+                (block_size * 3) / 2
             } else {
                 (block_size * 5) / 2
             };
@@ -671,6 +674,14 @@ fn compute_generic_vram_budget(
                 fixed_reserve,
                 (layout.total_global_bytes_per_block as u64).max(1),
             )
+        } else if let Some(split) = crate::glimmer_budget::ring_split(
+            model_cfg,
+            config,
+            mtp_kv_layers,
+            prefill_chunk.max(mtp_steps + 1),
+            kv_cache_bytes,
+        ) {
+            split
         } else {
             (
                 kv_cache_bytes,

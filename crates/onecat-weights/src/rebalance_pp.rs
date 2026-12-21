@@ -1,4 +1,5 @@
-// SPDX-License-Identifier: Apache-2.0
+// SPDX-License-Identifier: LicenseRef-MITNC-1.0
+// Copyright (c) 2025-2026 1CatAI and contributors
 // 1Cat-vLLM 2.0.0 — Pure-Rust `.1cw` v1 PP4 stage rebalancer (`rebalance_onecw_pp4`).
 //
 // Streams already-packed 256B-aligned tensor payloads from existing stage `.1cw` files

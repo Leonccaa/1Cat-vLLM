@@ -1,4 +1,5 @@
-// SPDX-License-Identifier: Apache-2.0
+// SPDX-License-Identifier: LicenseRef-MITNC-1.0
+// Copyright (c) 2025-2026 1CatAI and contributors
 // 1Cat-vLLM 2.0.0 — Shared Paged KV Cache Arena (`PagedKvArena`) with Stage-3 L2 HiCache hooks.
 
 use std::ptr;

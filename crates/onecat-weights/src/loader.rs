@@ -1,4 +1,5 @@
-// SPDX-License-Identifier: Apache-2.0
+// SPDX-License-Identifier: LicenseRef-MITNC-1.0
+// Copyright (c) 2025-2026 1CatAI and contributors
 // 1Cat-vLLM 2.0.0 — High-throughput .1cw weight loader:
 // Balanced pread + posix_fadvise(SEQUENTIAL) + conditional DONTNEED (<32 GiB host RAM)
 // + double-buffered PinnedRing H2D + NVLink P2P broadcast + in-arena GPU QPN2 repacking.
@@ -671,14 +672,20 @@ fn ple_evict_bytes_for_rank(
 }
 
 fn compute_ple_evict_bytes(pack_dir: &Path, world_size: usize, this_rank_bytes: u64) -> u64 {
-    // Also protect host-resident Engram RAM slabs (`ONECAT_ENGRAM_LOCAL_ROWS` / `ONECAT_ENGRAM_SERVE`,
-    // ~47 GiB/node) from being pushed into swap by stale `.1cw` OS page cache after H2D finishes.
-    let engram_ram_active = std::env::var_os("ONECAT_ENGRAM_LOCAL_ROWS")
-        .is_some_and(|v| !v.is_empty())
-        || std::env::var_os("ONECAT_ENGRAM_SERVE").is_some_and(|v| !v.is_empty());
+    // Also protect host-resident Engram RAM slabs (`ONECAT_ENGRAM_LOCAL_ROWS*` / `ONECAT_ENGRAM_SERVE`,
+    // up to ~95 GiB/node) from being pushed into swap by stale `.1cw` OS page cache after H2D finishes.
+    let non_zero_env = |k: &str| {
+        std::env::var(k)
+            .ok()
+            .is_some_and(|v| !v.is_empty() && v != "0")
+    };
+    let engram_ram_active = non_zero_env("ONECAT_ENGRAM_LOCAL_ROWS")
+        || non_zero_env("ONECAT_ENGRAM_LOCAL_ROWS_01")
+        || non_zero_env("ONECAT_ENGRAM_LOCAL_ROWS_14")
+        || non_zero_env("ONECAT_ENGRAM_SERVE");
     let ple_bytes = detect_ple_file_bytes(pack_dir);
     let sidecar_bytes = if engram_ram_active {
-        ple_bytes.max(48 * 1024 * 1024 * 1024)
+        ple_bytes.max(104 * 1024 * 1024 * 1024)
     } else {
         ple_bytes
     };

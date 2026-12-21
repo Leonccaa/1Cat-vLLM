@@ -1,4 +1,5 @@
-// SPDX-License-Identifier: Apache-2.0
+// SPDX-License-Identifier: LicenseRef-MITNC-1.0
+// Copyright (c) 2025-2026 1CatAI and contributors
 // 1Cat-vLLM 2.2.1 — Unit tests for RSI-0061 hybrid GDN + FullAttn + MTP + DFlash2
 // compressed-tensors INT8 W8A16 (`pack-quantized`, group_size=128) packing across TP2/TP4.
 

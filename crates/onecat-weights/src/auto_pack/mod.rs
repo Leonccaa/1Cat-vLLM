@@ -1,4 +1,5 @@
-// SPDX-License-Identifier: Apache-2.0
+// SPDX-License-Identifier: LicenseRef-MITNC-1.0
+// Copyright (c) 2025-2026 1CatAI and contributors
 // 1Cat-vLLM 2.0.0 — Pure-Rust direct HF Safetensors / GGUF auto-packer and transparent
 // `.1cw` disk pack cache resolver (`resolve_or_prepare_pack_dir`).
 

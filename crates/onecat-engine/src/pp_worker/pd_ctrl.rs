@@ -1,4 +1,5 @@
-// SPDX-License-Identifier: Apache-2.0
+// SPDX-License-Identifier: LicenseRef-MITNC-1.0
+// Copyright (c) 2025-2026 1CatAI and contributors
 // 1Cat-vLLM 2.3.1 — Dedicated Sideband TCP PD Control Plane (Stage 0 <-> Stages 1..PP-1).
 //
 // Operates on `pp_master_port + 1` completely decoupled from the hot-path `TAG_STEP`/`TAG_TOKENS`

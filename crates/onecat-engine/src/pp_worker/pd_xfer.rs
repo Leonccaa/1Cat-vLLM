@@ -1,4 +1,5 @@
-// SPDX-License-Identifier: Apache-2.0
+// SPDX-License-Identifier: LicenseRef-MITNC-1.0
+// Copyright (c) 2025-2026 1CatAI and contributors
 // 1Cat-vLLM 2.3.1 — Dedicated Per-Stage IB RDMA/NCCL KV & Slot State Transfer Pool.
 //
 // Owns 1 OS thread + 1 dedicated `pd_xfer_stream` + 24 MiB staging buffer per local TP/DCP rank

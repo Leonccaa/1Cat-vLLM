@@ -1,4 +1,5 @@
-// SPDX-License-Identifier: Apache-2.0
+// SPDX-License-Identifier: LicenseRef-MITNC-1.0
+// Copyright (c) 2025-2026 1CatAI and contributors
 // 1Cat-vLLM 2.3.1 — Single-Node Step/MTP Dispatch, Lookahead Planning & Standard Step Commit.
 
 use std::collections::{HashMap, VecDeque};
@@ -98,6 +99,7 @@ pub(super) fn plan_lookahead(
         || scheduled.needs_sync_detok()
         || !scheduled.restore_gdn_copies.is_empty()
         || !scheduled.save_gdn_copies.is_empty()
+        || !scheduled.tail_saves.is_empty()
         || !scheduled.hicache_evict_ops.is_empty()
         || !scheduled.hicache_prefetch_ops.is_empty()
         || scheduled.input.max_kv_len + 1 > graph_max_kv_len
@@ -375,6 +377,7 @@ pub(super) fn dispatch_work(
                 restore_gdn_copies: scheduled.restore_gdn_copies.clone(),
                 save_gdn_copies: scheduled.save_gdn_copies.clone(),
                 released_gdn_slots: scheduled.released_gdn_slots.clone(),
+                tail_saves: scheduled.tail_saves.clone(),
                 hicache_evict_ops: scheduled.hicache_evict_ops.clone(),
                 hicache_prefetch_ops: scheduled.hicache_prefetch_ops.clone(),
                 ngram_prefix_seeds: scheduled.ngram_prefix_seeds.clone(),
@@ -453,6 +456,7 @@ pub(super) fn dispatch_work(
                 all_pure_greedy: scheduled_mtp.all_pure_greedy,
                 seeds: std::mem::take(&mut scheduled_mtp.seeds),
                 released_gdn_slots: std::mem::take(&mut scheduled_mtp.released_gdn_slots),
+                tail_saves: std::mem::take(&mut scheduled_mtp.tail_saves),
                 hicache_evict_ops: scheduled_mtp.hicache_evict_ops.clone(),
                 hicache_prefetch_ops: scheduled_mtp.hicache_prefetch_ops.clone(),
                 use_restricted_stream,

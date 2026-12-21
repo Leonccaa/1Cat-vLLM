@@ -1,4 +1,5 @@
-// SPDX-License-Identifier: Apache-2.0
+// SPDX-License-Identifier: LicenseRef-MITNC-1.0
+// Copyright (c) 2025-2026 1CatAI and contributors
 // 1Cat-vLLM 2.0.0 — Single Source of Truth for Inkling-2 Hybrid SWA + Global KV Cache Layout.
 //
 // Shared by `onecat-plan` (VRAM budgeting) and `onecat-models::inkling2` (arena allocation),

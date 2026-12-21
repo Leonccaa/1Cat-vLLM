@@ -1,4 +1,5 @@
-// SPDX-License-Identifier: Apache-2.0
+// SPDX-License-Identifier: LicenseRef-MITNC-1.0
+// Copyright (c) 2025-2026 1CatAI and contributors
 // 1Cat-vLLM 2.2.1 — Gemma 4 3D/2D MoE expert emitters (FP16/BF16/FP8/NVFP4/WNA16)
 // with optional `per_expert_scale` folding into expert `w2`.
 

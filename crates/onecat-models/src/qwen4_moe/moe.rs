@@ -1,4 +1,5 @@
-// SPDX-License-Identifier: Apache-2.0
+// SPDX-License-Identifier: LicenseRef-MITNC-1.0
+// Copyright (c) 2025-2026 1CatAI and contributors
 // 1Cat-vLLM 2.0.0 — Qwen4-MoE Polymorphic MLP / MoE (FP8, NVFP4, Dense FP16/BF16, WNA16, GGUF)
 // & Shared Expert + post-MLP HC combine (safe Rust).
 

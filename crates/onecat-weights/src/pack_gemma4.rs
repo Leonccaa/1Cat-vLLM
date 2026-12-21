@@ -1,4 +1,5 @@
-// SPDX-License-Identifier: Apache-2.0
+// SPDX-License-Identifier: LicenseRef-MITNC-1.0
+// Copyright (c) 2025-2026 1CatAI and contributors
 // 1Cat-vLLM 2.2.1 — Pure-Rust Gemma 4 (E2B / E4B / 26B-A4B MoE / 31B Dense / Unified)
 // `.1cw` Packer across FP16, BF16, FP8, NVFP4, AWQ, GPTQ, and W8A16 for TP1/TP2/TP4.
 

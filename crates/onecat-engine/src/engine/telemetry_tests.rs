@@ -1,4 +1,5 @@
-// SPDX-License-Identifier: Apache-2.0
+// SPDX-License-Identifier: LicenseRef-MITNC-1.0
+// Copyright (c) 2025-2026 1CatAI and contributors
 // Unit tests for RSI-0048 (post-load resident KV reconciliation) and RSI-0049 (per-tier
 // speculative vs regular decode accounting, draft acceptance bounds, and GPU timing summary).
 

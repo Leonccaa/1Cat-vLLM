@@ -1,4 +1,5 @@
-// SPDX-License-Identifier: Apache-2.0
+// SPDX-License-Identifier: LicenseRef-MITNC-1.0
+// Copyright (c) 2025-2026 1CatAI and contributors
 // 1Cat-vLLM 2.2.1 — Shared DFlash2 target hidden-state capture & CUDA Graph prep (safe Rust).
 
 use anyhow::Result;
@@ -231,6 +232,10 @@ impl SharedDFlash2Engine {
             }
         }
         self.h_df_meta_slab[4 * s + bucket_size] = total as i32;
+        if self.draft_ring.is_some() && self.draft_ring_slots.len() >= total {
+            self.h_df_meta_slab[2 * s..2 * s + total]
+                .copy_from_slice(&self.draft_ring_slots[..total]);
+        }
 
         self.d_df_meta_slab
             .copy_from_host_slice(&self.h_df_meta_slab[..5 * s], stream)?;

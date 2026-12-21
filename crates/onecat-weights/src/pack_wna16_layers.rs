@@ -1,4 +1,5 @@
-// SPDX-License-Identifier: Apache-2.0
+// SPDX-License-Identifier: LicenseRef-MITNC-1.0
+// Copyright (c) 2025-2026 1CatAI and contributors
 // 1Cat-vLLM 2.2.1 — WNA16 per-rank sharded LM head, fused QKV, and fused Gate/Up helpers.
 
 use anyhow::{Result, bail};

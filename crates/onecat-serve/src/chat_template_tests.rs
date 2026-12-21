@@ -1,4 +1,5 @@
-// SPDX-License-Identifier: Apache-2.0
+// SPDX-License-Identifier: LicenseRef-MITNC-1.0
+// Copyright (c) 2025-2026 1CatAI and contributors
 // 1Cat-vLLM 2.2.1 — Unit tests for Jinja2 chat template rendering, implicit-thinking detection,
 // DeepSeek-V4.1 DSML history formatting, and Qwen4 media-order alignment.
 

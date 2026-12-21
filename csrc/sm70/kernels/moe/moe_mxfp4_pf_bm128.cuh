@@ -1,4 +1,5 @@
-// SPDX-License-Identifier: Apache-2.0
+// SPDX-License-Identifier: LicenseRef-MITNC-1.0
+// Copyright (c) 2025-2026 1CatAI and contributors
 // 1Cat-vLLM 2.3.0 — L2 SM70 Prefill BM=128 BN=128 BK=64 MXFP4/NVFP4 LatentMoE
 // Volta HMMA884 QPN Kernel (2 M-warps x 4 N-warps = 256 threads, 2 CTAs/SM,
 // 36 KiB SMEM, regs <= 128, lmem == 0B).

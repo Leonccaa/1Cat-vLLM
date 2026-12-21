@@ -1,4 +1,5 @@
-// SPDX-License-Identifier: Apache-2.0
+// SPDX-License-Identifier: LicenseRef-MITNC-1.0
+// Copyright (c) 2025-2026 1CatAI and contributors
 // 1Cat-vLLM 2.2.1 — Unified Single-Pass SM70 Skinny MoE Pipeline (M = 1..=512, zero unsafe).
 // Covers FP8 QPN8 and NVFP4 (VEC4/QPN2) across Qwen4-35B (H=2048, I in {128,256,512}, E=256, K=8)
 // and Flash-Next 123B (H=2560, I=160, E=512, K=10) with zero 2x64 double-read chunking.

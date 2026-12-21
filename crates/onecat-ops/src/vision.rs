@@ -1,4 +1,5 @@
-// SPDX-License-Identifier: Apache-2.0
+// SPDX-License-Identifier: LicenseRef-MITNC-1.0
+// Copyright (c) 2025-2026 1CatAI and contributors
 // 1Cat-vLLM 2.0.0 — Safe Rust wrappers for L2 Pure-SM70 Vision Tower kernels.
 //
 // Exposes typed descriptor and `DevicePtr` / `DeviceMutPtr` entrypoints for all 7

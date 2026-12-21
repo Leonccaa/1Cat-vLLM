@@ -1,4 +1,5 @@
-// SPDX-License-Identifier: Apache-2.0
+// SPDX-License-Identifier: LicenseRef-MITNC-1.0
+// Copyright (c) 2025-2026 1CatAI and contributors
 // 1Cat-vLLM 2.3.0 — L2 SM70 Exact-FP16 M16 Packed HMMA884 GEMM (9 <= M <= 32).
 // Reads the EXACT SAME M8-packed weights [N/Tile, K/16, Tile, 16] with 2x8-row
 // A-group weight reuse (half weight HBM bandwidth at M=9..16; 2 waves for

@@ -1,4 +1,5 @@
-// SPDX-License-Identifier: Apache-2.0
+// SPDX-License-Identifier: LicenseRef-MITNC-1.0
+// Copyright (c) 2025-2026 1CatAI and contributors
 // 1Cat-vLLM 2.0.0 — L0 Runtime: Automated C<->Rust ABI Layout Table.
 // Exposes sizeof(T) and offsetof(T, field) for every Onecat*Desc struct.
 // STRICT HYGIENE: Pure C++20. Zero CUDA / Torch / Python / getenv.

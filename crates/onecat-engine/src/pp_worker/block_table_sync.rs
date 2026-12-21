@@ -1,4 +1,5 @@
-// SPDX-License-Identifier: Apache-2.0
+// SPDX-License-Identifier: LicenseRef-MITNC-1.0
+// Copyright (c) 2025-2026 1CatAI and contributors
 // 1Cat-vLLM 2.3.0 — Per-Slot Delta `block_table` Sync for PP4xTP4 TCP Framing.
 //
 // Eliminates redundant 524 KB–1.57 MB per-micro-batch `block_table` serialization on long

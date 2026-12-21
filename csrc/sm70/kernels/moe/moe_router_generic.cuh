@@ -1,4 +1,5 @@
-// SPDX-License-Identifier: Apache-2.0
+// SPDX-License-Identifier: LicenseRef-MITNC-1.0
+// Modified by 1CatAI. Incorporated vLLM portions retain Apache-2.0. See NOTICE.
 // 1Cat-vLLM 2.0.0 — Generic runtime-dimension fallback kernels for MoE Router
 // (large-E Top-K + generic Router/SharedUp/RoutePlan, SM70, lmem == 0).
 // Included inside moe_router.cu anonymous namespace.

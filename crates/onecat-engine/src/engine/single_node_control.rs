@@ -1,4 +1,5 @@
-// SPDX-License-Identifier: Apache-2.0
+// SPDX-License-Identifier: LicenseRef-MITNC-1.0
+// Copyright (c) 2025-2026 1CatAI and contributors
 // 1Cat-vLLM 2.0.0 — Coordinator Control-Plane Handlers (RAII Exit Guard, Sleep/Wake & GPU Embeddings).
 
 use std::collections::{HashMap, VecDeque};
@@ -37,8 +38,13 @@ pub(super) fn requeue_unexecuted_step_ops(
     step: &mut ScheduledStep,
 ) -> bool {
     let had_ops = !step.released_gdn_slots.is_empty()
+        || !step.tail_saves.is_empty()
         || !step.hicache_evict_ops.is_empty()
         || !step.hicache_prefetch_ops.is_empty();
+    if !step.tail_saves.is_empty() {
+        scheduler.requeue_tail_saves(&step.tail_saves);
+        step.tail_saves.clear();
+    }
     if !step.released_gdn_slots.is_empty() {
         scheduler.requeue_released_gdn_slots(&step.released_gdn_slots);
         step.released_gdn_slots.clear();

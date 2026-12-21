@@ -1,4 +1,5 @@
-// SPDX-License-Identifier: Apache-2.0
+// SPDX-License-Identifier: LicenseRef-MITNC-1.0
+// Copyright (c) 2025-2026 1CatAI and contributors
 // 1Cat-vLLM 2.3.0 — Zero-Spill Adaptive-MB BM=64 MXFP4 QPN Prefill GEMM (SM70).
 // STRICT HYGIENE: Zero Torch / ATen / c10 / Python. Zero env lookups. lmem == 0.
 #pragma once
@@ -180,6 +181,34 @@ __global__ __launch_bounds__(128, 4) void moe_qpn_pf_v8_bm64_kernel(
       if (has_nxt) {
         __syncthreads();
         cur = nxt_b;
+      }
+    }
+    if constexpr (!IsW13) {
+      if ((K & 32) != 0) {
+        const int nxt_b = cur ^ 1;
+        const int ac = (tid & 3) << 3;
+        const int ar0 = tid >> 2;
+        const int nk = n_ksteps << 6;
+        const half* p0 = xrows[ar0];
+        const half* p1 = xrows[ar0 + 32];
+        *reinterpret_cast<uint4*>(&As[nxt_b][ar0][ac]) =
+            (p0 != nullptr) ? __ldg(reinterpret_cast<const uint4*>(p0 + nk + ac))
+                            : make_uint4(0, 0, 0, 0);
+        *reinterpret_cast<uint4*>(&As[nxt_b][ar0 + 32][ac]) =
+            (p1 != nullptr) ? __ldg(reinterpret_cast<const uint4*>(p1 + nk + ac))
+                            : make_uint4(0, 0, 0, 0);
+        __syncthreads();
+        if (valid) {
+          const uint2 qt0 = __ldcs(cb);
+          const uint8_t st0 = __ldg(sb);
+          const uint2 qt1 = __ldcs(cb + 32);
+          const half2 sca = qpn_e8m0_to_half2(st0);
+          const half* as0 = &As[nxt_b][r][0];
+          run_sub(as0, qt0.x, sca, mb_tag);
+          run_sub(as0 + 8, qt0.y, sca, mb_tag);
+          run_sub(as0 + 16, qt1.x, sca, mb_tag);
+          run_sub(as0 + 24, qt1.y, sca, mb_tag);
+        }
       }
     }
   };

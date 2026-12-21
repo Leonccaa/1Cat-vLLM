@@ -1,4 +1,5 @@
-// SPDX-License-Identifier: Apache-2.0
+// SPDX-License-Identifier: LicenseRef-MITNC-1.0
+// Copyright (c) 2025-2026 1CatAI and contributors
 // 1Cat-vLLM 2.3.0 — Strict multimodal content-block parsing & validation for OpenAI Chat,
 // OpenAI Responses, and Anthropic Messages (fail-closed on missing or wrong-type media fields).
 

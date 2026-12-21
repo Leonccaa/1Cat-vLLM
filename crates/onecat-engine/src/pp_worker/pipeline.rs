@@ -1,4 +1,5 @@
-// SPDX-License-Identifier: Apache-2.0
+// SPDX-License-Identifier: LicenseRef-MITNC-1.0
+// Copyright (c) 2025-2026 1CatAI and contributors
 // 1Cat-vLLM 2.0.0 — PP Micro-Batch Pipelining, In-Flight State & Verify Frame Builders.
 
 use std::sync::Arc;
@@ -276,12 +277,16 @@ impl PpCoordinator {
     }
 
     pub(super) fn send_and_run_stage0(&mut self, frame: Arc<PpWireFrame>) -> Result<()> {
+        let _ = self.stage0_pool.submit_local_step(Arc::clone(&frame))?;
         let payload = self.encode_frame_for_peers(&frame);
         for (idx, sock) in self.peer_streams.iter_mut().enumerate() {
-            write_frame(sock, TAG_STEP, &payload)
-                .with_context(|| format!("failed sending TAG_STEP to PP stage {}", idx + 1))?;
+            if let Err(e) = write_frame(sock, TAG_STEP, &payload) {
+                let _ = self.stage0_pool.collect_local_step();
+                return Err(e)
+                    .with_context(|| format!("failed sending TAG_STEP to PP stage {}", idx + 1));
+            }
         }
-        let _ = self.stage0_pool.execute_local_step(frame)?;
+        let _ = self.stage0_pool.collect_local_step()?;
         Ok(())
     }
 

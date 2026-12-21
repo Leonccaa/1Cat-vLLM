@@ -1,4 +1,5 @@
-// SPDX-License-Identifier: Apache-2.0
+// SPDX-License-Identifier: LicenseRef-MITNC-1.0
+// Copyright (c) 2025-2026 1CatAI and contributors
 // 1Cat-vLLM 2.3.1 — Streaming Muse-Glimmer 1.5 Harmony envelope + ATEM XML tool-call parser.
 //
 // Strips Harmony channel headers (`<|start|>assistant to=...<|message|>`, `to=...<|message|>`,

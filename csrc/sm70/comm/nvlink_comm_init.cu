@@ -1,4 +1,5 @@
-// SPDX-License-Identifier: Apache-2.0
+// SPDX-License-Identifier: LicenseRef-MITNC-1.0
+// Copyright (c) 2025-2026 1CatAI and contributors
 // 1Cat-vLLM 2.0.0 — L1 Full-Mesh NVLink P2P Group Init, Barrier, Broadcast & Send/Recv.
 // SILICON HYGIENE: Zero local-memory spill (lmem == 0), <= 64 regs, 100% AOT sm_70.
 #include "comm/nvlink_comm_common.cuh"
@@ -30,9 +31,13 @@ bool verify_full_mesh_p2p_silicon(const int32_t* dev_ids, int32_t world_size) {
   };
   for (int32_t r = 0; r < world_size; ++r) {
     detail::ScopedDevice sd(dev_ids[r]);
-    if (sd.err != cudaSuccess || cudaMalloc(&probe_bufs[r], nbytes) != cudaSuccess ||
-        cudaMemset(probe_bufs[r], 0, nbytes) != cudaSuccess ||
-        cudaDeviceSynchronize() != cudaSuccess) {
+    cudaError_t err = sd.err;
+    if (err == cudaSuccess) err = cudaMalloc(&probe_bufs[r], nbytes);
+    if (err == cudaSuccess) err = cudaMemset(probe_bufs[r], 0, nbytes);
+    if (err == cudaSuccess) err = cudaDeviceSynchronize();
+    if (err != cudaSuccess) {
+      std::fprintf(stderr, "[1cat-comm] P2P probe alloc/sync failed dev%d: %s\n",
+                   dev_ids[r], cudaGetErrorString(err));
       (void)cudaGetLastError();
       cleanup();
       return false;
@@ -41,6 +46,8 @@ bool verify_full_mesh_p2p_silicon(const int32_t* dev_ids, int32_t world_size) {
   for (int32_t i = 0; i < world_size; ++i) {
     detail::ScopedDevice sd(dev_ids[i]);
     if (sd.err != cudaSuccess) {
+      std::fprintf(stderr, "[1cat-comm] P2P probe setdev failed dev%d: %s\n",
+                   dev_ids[i], cudaGetErrorString(sd.err));
       (void)cudaGetLastError();
       cleanup();
       return false;
@@ -51,9 +58,15 @@ bool verify_full_mesh_p2p_silicon(const int32_t* dev_ids, int32_t world_size) {
           0x1CA70000u | (static_cast<uint32_t>(i) << 8) |
               static_cast<uint32_t>(j),
           0xA5A55A5Au, ~static_cast<uint32_t>(i), ~static_cast<uint32_t>(j));
+      // Drain any unrelated prior non-fatal sticky error (e.g. from cuBLASLt
+      // init) so cudaGetLastError() reports only this probe launch's status.
+      (void)cudaGetLastError();
       p2p_silicon_probe_write_kernel<<<1, 1>>>(probe_bufs[j] + i, magic);
-      if (cudaGetLastError() != cudaSuccess) {
-        (void)cudaGetLastError();
+      cudaError_t kerr = cudaGetLastError();
+      if (kerr != cudaSuccess) {
+        std::fprintf(stderr,
+                     "[1cat-comm] P2P probe launch failed dev%d->dev%d: %s\n",
+                     dev_ids[i], dev_ids[j], cudaGetErrorString(kerr));
         cleanup();
         return false;
       }
@@ -61,7 +74,10 @@ bool verify_full_mesh_p2p_silicon(const int32_t* dev_ids, int32_t world_size) {
   }
   for (int32_t r = 0; r < world_size; ++r) {
     detail::ScopedDevice sd(dev_ids[r]);
-    if (sd.err != cudaSuccess || cudaDeviceSynchronize() != cudaSuccess) {
+    cudaError_t serr = (sd.err == cudaSuccess) ? cudaDeviceSynchronize() : sd.err;
+    if (serr != cudaSuccess) {
+      std::fprintf(stderr, "[1cat-comm] P2P probe finish failed dev%d: %s\n",
+                   dev_ids[r], cudaGetErrorString(serr));
       (void)cudaGetLastError();
       cleanup();
       return false;
@@ -676,6 +692,10 @@ OnecatStatus p2p_broadcast(OnecatComm comm, void* buf, size_t nbytes,
     ONECAT_CUDA_CHECK(cudaGetLastError());
     return ONECAT_OK;
   }
+  if (g.dual_island_p2p) {
+    OnecatStatus bst = p2p_bridge8_broadcast(comm, buf, nbytes, root_rank, stream);
+    if (bst != ONECAT_ERR_UNSUPPORTED) return bst;
+  }
 
   // Barrier 0 ensures all previous round's shared root pointers are retired.
   const uint64_t gen0 = g.bcast_barrier.arrive_and_wait(W);
@@ -801,6 +821,9 @@ OnecatStatus p2p_recv(OnecatComm comm, void* buf, size_t nbytes,
 OnecatStatus p2p_barrier(OnecatComm comm, OnecatStream stream) {
   auto& g = *comm->p2p_group;
   if (!g.has_device_comm()) {
+    if (g.dual_island_p2p) {
+      return p2p_bridge8_barrier(comm, stream);
+    }
     (void)g.fallback_barrier.arrive_and_wait(g.world_size);
     return ONECAT_OK;
   }
@@ -1091,15 +1114,16 @@ OnecatStatus onecat_comm_create_local_p2p(const OnecatSession* sessions,
 
   // Ordinary collectives use peer loads/stores and local counters. Native
   // peer atomics qualify the NVLink fast paths independently of transport.
-  bool all_p2p = !onecat::detail::is_nvlink_disabled_by_env();
-  bool native_atomic_mesh = true;
-  for (int32_t i = 0; i < world_size && all_p2p; ++i) {
+  // On 8-GPU hybrid cube-mesh (two 4-GPU NVLink islands {0..3},{4..7} joined
+  // by 4 NVLink bridges i<->i^4), route strictly over NVLink via bridge8.
+  const bool nvlink_allowed = !onecat::detail::is_nvlink_disabled_by_env();
+  bool all_p2p = nvlink_allowed;
+  bool native_atomic_mesh = nvlink_allowed;
+  bool nvlink_mat[onecat::comm::kMaxP2PRanks][onecat::comm::kMaxP2PRanks] = {};
+  for (int32_t i = 0; i < world_size && nvlink_allowed; ++i) {
     for (int32_t j = 0; j < world_size; ++j) {
-      if (i == j) {
-        continue;
-      }
-      int can_access = 0;
-      int native_atomic = 0;
+      if (i == j) continue;
+      int can_access = 0, native_atomic = 0;
       cudaError_t perr =
           cudaDeviceCanAccessPeer(&can_access, dev_ids[i], dev_ids[j]);
       cudaError_t aerr = cudaDeviceGetP2PAttribute(
@@ -1108,23 +1132,50 @@ OnecatStatus onecat_comm_create_local_p2p(const OnecatSession* sessions,
       if (perr != cudaSuccess || aerr != cudaSuccess) {
         (void)cudaGetLastError();
         all_p2p = false;
-        break;
+        native_atomic_mesh = false;
+        continue;
       }
-      if (can_access == 0) {
-        all_p2p = false;
-        break;
-      }
-      native_atomic_mesh &= native_atomic != 0;
+      if (can_access == 0) all_p2p = false;
+      const bool nvl = (can_access != 0 && native_atomic != 0);
+      nvlink_mat[i][j] = nvl;
+      native_atomic_mesh &= nvl;
     }
   }
-  if (all_p2p) {
+  bool dual_island_p2p = false;
+  if (world_size == 8 && nvlink_allowed && !(all_p2p && native_atomic_mesh)) {
+    dual_island_p2p = true;
+    for (int32_t i = 0; i < 8 && dual_island_p2p; ++i) {
+      const int32_t ib0 = i & ~3;
+      for (int32_t k = 0; k < 4; ++k) {
+        const int32_t j = ib0 | k;
+        if (j != i && !nvlink_mat[i][j]) dual_island_p2p = false;
+      }
+      if (!nvlink_mat[i][i ^ 4]) dual_island_p2p = false;
+    }
+    if (dual_island_p2p) all_p2p = false;
+  }
+  if (dual_island_p2p) {
+    for (int32_t i = 0; i < 8 && dual_island_p2p; ++i) {
+      onecat::detail::ScopedDevice sd(dev_ids[i]);
+      ONECAT_CUDA_CHECK(sd.err);
+      for (int32_t j = 0; j < 8; ++j) {
+        if (i == j || (((i >> 2) != (j >> 2)) && ((i ^ 4) != j))) continue;
+        cudaError_t perr = cudaDeviceEnablePeerAccess(dev_ids[j], 0);
+        if (perr == cudaErrorPeerAccessAlreadyEnabled) {
+          (void)cudaGetLastError();
+        } else if (perr != cudaSuccess) {
+          (void)cudaGetLastError();
+          dual_island_p2p = false;
+          break;
+        }
+      }
+    }
+  } else if (all_p2p) {
     for (int32_t i = 0; i < world_size && all_p2p; ++i) {
       onecat::detail::ScopedDevice sd(dev_ids[i]);
       ONECAT_CUDA_CHECK(sd.err);
       for (int32_t j = 0; j < world_size; ++j) {
-        if (i == j) {
-          continue;
-        }
+        if (i == j) continue;
         cudaError_t perr = cudaDeviceEnablePeerAccess(dev_ids[j], 0);
         if (perr == cudaErrorPeerAccessAlreadyEnabled) {
           (void)cudaGetLastError();
@@ -1135,9 +1186,10 @@ OnecatStatus onecat_comm_create_local_p2p(const OnecatSession* sessions,
         }
       }
     }
-  }
-  if (all_p2p && !onecat::comm::verify_full_mesh_p2p_silicon(dev_ids, world_size)) {
-    all_p2p = false;
+    if (all_p2p &&
+        !onecat::comm::verify_full_mesh_p2p_silicon(dev_ids, world_size)) {
+      all_p2p = false;
+    }
   }
 
   bool host_mapped = false;
@@ -1146,7 +1198,7 @@ OnecatStatus onecat_comm_create_local_p2p(const OnecatSession* sessions,
                  "[1cat-comm] TP=%d using verified direct PCIe P2P collectives "
                  "(NVLink fast paths disabled)\n",
                  world_size);
-  } else if (!all_p2p) {
+  } else if (!all_p2p && !dual_island_p2p) {
     bool all_can_map = true;
     for (int32_t r = 0; r < world_size; ++r) {
       int can_map = 0;
@@ -1171,6 +1223,7 @@ OnecatStatus onecat_comm_create_local_p2p(const OnecatSession* sessions,
     }
   }
   group->all_p2p = all_p2p;
+  group->dual_island_p2p = dual_island_p2p;
   group->host_mapped = host_mapped;
 
   // Allocate per-rank staging buffers, sentinel-push buffers, device barrier
@@ -1200,8 +1253,11 @@ OnecatStatus onecat_comm_create_local_p2p(const OnecatSession* sessions,
       static_cast<size_t>(onecat::comm::kMaxP2PRanks) * sizeof(uint32_t);
   const size_t push_slot_bytes = static_cast<size_t>(world_size) *
                                  onecat::comm::kPushMaxElems * sizeof(__half);
-  const size_t ll_ar_slot_bytes =
-      static_cast<size_t>(world_size) * onecat::comm::kLlArMaxBytes;
+  const size_t ll_ar_chans = (world_size == 8) ? 6u : static_cast<size_t>(world_size);
+  const size_t ll_ar_slot_bytes = ll_ar_chans * onecat::comm::kLlArMaxBytes;
+  const bool alloc_ll_ar =
+      (world_size == 2 || world_size == 4 ||
+       (world_size == 8 && (all_p2p || dual_island_p2p)));
   for (int32_t r = 0; r < world_size; ++r) {
     onecat::detail::ScopedDevice sd(dev_ids[r]);
     ONECAT_CUDA_CHECK(sd.err);
@@ -1220,6 +1276,8 @@ OnecatStatus onecat_comm_create_local_p2p(const OnecatSession* sessions,
         // Pre-fill sentinel 0x7F7F across every 16-bit half slot.
         st = alloc_shared(&group->push_buf[s][r], push_slot_bytes, 0x7F, true);
         if (st != ONECAT_OK) return st;
+      }
+      if (alloc_ll_ar) {
         // Pre-fill all-ones sentinel (NaN in both FP16 0xFFFF and FP32 0xFFFFFFFF).
         st = alloc_shared(&group->ll_ar_buf[s][r], ll_ar_slot_bytes, 0xFF, true);
         if (st != ONECAT_OK) return st;
@@ -1263,18 +1321,29 @@ OnecatStatus onecat_comm_create_local_p2p(const OnecatSession* sessions,
         cudaMalloc(&group->pair_done_counter[r], sizeof(uint32_t)));
     ONECAT_CUDA_CHECK(
         cudaMemset(group->pair_done_counter[r], 0, sizeof(uint32_t)));
-    if (world_size == 2 || world_size == 4) {
+    if (alloc_ll_ar) {
+      // [0..79]: per-CTA LL-AR parity; [80]: monotonic fused-mHC arrival count;
+      // [81..160]: per-CTA fused-mHC generation counter (100% CUDA Graph safe).
       const size_t ll_ar_cnt_bytes =
-          static_cast<size_t>(onecat::comm::kLlArBlocks) * sizeof(uint32_t);
+          static_cast<size_t>(onecat::comm::kLlArBlocks * 2 + 4) *
+          sizeof(uint32_t);
       ONECAT_CUDA_CHECK(cudaMalloc(&group->ll_ar_counter[r], ll_ar_cnt_bytes));
       ONECAT_CUDA_CHECK(
           cudaMemset(group->ll_ar_counter[r], 0, ll_ar_cnt_bytes));
-      const size_t top1x_bytes =
-          4u * static_cast<size_t>(onecat::comm::kTop1xMaxRows) * sizeof(uint4);
+      const size_t top1x_slots = (world_size == 8) ? 6u : 4u;
+      const size_t top1x_bytes = top1x_slots *
+                                 static_cast<size_t>(onecat::comm::kTop1xMaxRows) *
+                                 sizeof(uint4);
       OnecatStatus st = alloc_shared(&group->top1x_buf[r], top1x_bytes, 0, true);
       if (st != ONECAT_OK) return st;
       ONECAT_CUDA_CHECK(cudaMalloc(&group->top1x_seq[r], sizeof(uint32_t)));
       ONECAT_CUDA_CHECK(cudaMemset(group->top1x_seq[r], 0, sizeof(uint32_t)));
+      if (world_size == 8) {
+        st = alloc_shared(&group->sh_ll_buf[r], onecat::comm::kShLlTotalBytes, 0, true);
+        if (st != ONECAT_OK) return st;
+        ONECAT_CUDA_CHECK(cudaMalloc(&group->sh_ll_seq[r], sizeof(uint32_t)));
+        ONECAT_CUDA_CHECK(cudaMemset(group->sh_ll_seq[r], 0, sizeof(uint32_t)));
+      }
     }
 
     for (int32_t p = 0; p < world_size; ++p) {
@@ -1329,6 +1398,8 @@ OnecatStatus onecat_comm_create_local_p2p(const OnecatSession* sessions,
     for (int32_t p = 0; p < world_size; ++p) {
       OnecatStatus st = map_ptr(group->top1x_buf[p], host_tbl.top1x_buf[p]);
       if (st != ONECAT_OK) return st;
+      st = map_ptr(group->sh_ll_buf[p], host_tbl.sh_ll_buf[p]);
+      if (st != ONECAT_OK) return st;
     }
     host_tbl.local_gen = group->local_gen[r];
     host_tbl.done_counter = group->done_counter[r];
@@ -1338,6 +1409,7 @@ OnecatStatus onecat_comm_create_local_p2p(const OnecatSession* sessions,
     host_tbl.pair_done_counter = group->pair_done_counter[r];
     host_tbl.ll_ar_counter = group->ll_ar_counter[r];
     host_tbl.top1x_seq = group->top1x_seq[r];
+    host_tbl.sh_ll_seq = group->sh_ll_seq[r];
 
     ONECAT_CUDA_CHECK(
         cudaMalloc(&group->dev_tables[r], sizeof(onecat::comm::P2PDevTable)));
@@ -1353,6 +1425,13 @@ OnecatStatus onecat_comm_create_local_p2p(const OnecatSession* sessions,
       onecat::comm::preload_comm_fused_norm_module(world_size);
       onecat::comm::preload_comm_direct_push_module(world_size);
       onecat::comm::preload_comm_sandwich_norm_module(world_size);
+      if (world_size == 8) {
+        onecat::comm::preload_comm_bridge8_module();
+      }
+      (void)cudaGetLastError();
+    } else if (dual_island_p2p) {
+      onecat::comm::preload_comm_bridge8_module();
+      onecat::comm::preload_comm_direct_push_module(world_size);
       (void)cudaGetLastError();
     }
   }
@@ -1369,7 +1448,7 @@ OnecatStatus onecat_comm_create_local_p2p(const OnecatSession* sessions,
     impl->rank = r;
     impl->world_size = world_size;
     impl->device_id = dev_ids[r];
-    impl->has_nvlink_p2p = all_p2p && native_atomic_mesh;
+    impl->has_nvlink_p2p = (all_p2p && native_atomic_mesh) || dual_island_p2p;
     impl->p2p_group = group;
     handles.push_back(std::move(impl));
   }

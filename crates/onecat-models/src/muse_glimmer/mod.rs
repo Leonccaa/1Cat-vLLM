@@ -1,9 +1,12 @@
-// SPDX-License-Identifier: Apache-2.0
+// SPDX-License-Identifier: LicenseRef-MITNC-1.0
+// Copyright (c) 2025-2026 1CatAI and contributors
 // 1Cat-vLLM 2.3.1 — Production Muse-Glimmer 1.5 Rank Model Runner (NVFP4 & BF16->FP16 + DFlash-2).
 //
 // Zero unsafe. Zero production `.unwrap()/.expect()`.
 
+mod budget;
 mod dflash2;
+mod draft_ring;
 mod layers;
 mod runner;
 mod types;
@@ -15,10 +18,8 @@ use anyhow::{Result, bail};
 use onecat_ops::attention as ops_attention;
 use onecat_ops::mem as ops_mem;
 use onecat_ops::spec as ops_spec;
-use onecat_ops::{Comm, DeviceMutPtr, DevicePtr, OnecatStream, Session, device_query};
-use onecat_plan::{
-    AccelerationProfile, CommAccelPolicy, ModelConfig, SM70ExecutionPlan, VramBudget,
-};
+use onecat_ops::{Comm, DeviceMutPtr, DevicePtr, OnecatStream, Session};
+use onecat_plan::{AccelerationProfile, CommAccelPolicy, ModelConfig, SM70ExecutionPlan};
 use onecat_weights::{
     MuseGlimmerPackMeta, WeightArena, muse_glimmer_padded_vocab, parse_muse_glimmer_meta,
 };
@@ -27,7 +28,8 @@ use tracing::info;
 
 use crate::LinearWeight;
 use crate::blocks::dflash2::{
-    DFlash2DraftHeadMode, DFlash2HostConfig, DFlash2Meta, SharedDFlash2Engine, detect_dflash2_meta,
+    DFlash2DraftHeadMode, DFlash2DraftRing, DFlash2HostConfig, DFlash2Meta, SharedDFlash2Engine,
+    detect_dflash2_meta,
 };
 use crate::blocks::{
     ForwardOutcome, LmHeadConfig, LmHeadWeight, PagedKvArena, StepCancelContext, StepDeviceStaging,
@@ -57,6 +59,8 @@ pub struct MuseGlimmerRank {
     swa_ring: Option<SwaRingManager>,
     usable_state_slots: usize,
     num_prefix_state_slots: usize,
+    /// Snapshots of the drafter's window tail when its KV is in the ring.
+    df_tails: Option<self::draft_ring::DraftTails>,
 }
 
 impl MuseGlimmerRank {
@@ -280,7 +284,20 @@ impl MuseGlimmerRank {
             }
         }
         let paged_layers = meta.num_hidden_layers - if ring_on { num_swa_layers } else { 0 };
-        let total_kv_blocks = budget_shared_kv_blocks(
+        let df_ring = draft_ring::enabled(ring_on, df_meta.as_ref(), swa_window);
+        let ring_total = swa_layout.map_or(0, |l| (l.num_active_rings + 1) * l.ring_blocks + 1);
+        let df_tail_blocks = swa_layout.map_or(0, |l| num_prefix_state_slots * l.tail_blocks + 1);
+        let df_ring_bytes = match df_meta.as_ref() {
+            Some(dm) if df_ring => draft_ring::bytes(
+                dm,
+                tp,
+                block_size,
+                plan.kv_codec,
+                ring_total + df_tail_blocks,
+            ),
+            _ => 0,
+        };
+        let total_kv_blocks = budget::budget_shared_kv_blocks(
             sess,
             &arena,
             plan,
@@ -290,9 +307,10 @@ impl MuseGlimmerRank {
             local_kv_heads as usize,
             head_dim as usize,
             df_meta.as_ref(),
+            df_ring,
             df_max_batch,
             max_step_tokens,
-            swa_layout.map_or(0, |l| l.total_swa_fixed_bytes),
+            swa_layout.map_or(0, |l| l.total_swa_fixed_bytes) + df_ring_bytes,
         )?;
         let kv_arena = PagedKvArena::alloc(
             sess,
@@ -326,7 +344,7 @@ impl MuseGlimmerRank {
             stream,
         )?;
 
-        let dflash2 = if let Some(ref dm) = df_meta {
+        let mut dflash2 = if let Some(ref dm) = df_meta {
             Some(SharedDFlash2Engine::init(
                 sess,
                 &arena,
@@ -341,7 +359,7 @@ impl MuseGlimmerRank {
                     rank,
                     kv_codec: plan.kv_codec,
                     block_size: block_size as i32,
-                    total_kv_blocks,
+                    total_kv_blocks: if df_ring { ring_total } else { total_kv_blocks },
                     max_pos,
                     max_step_tokens,
                     max_batch,
@@ -388,6 +406,30 @@ impl MuseGlimmerRank {
             )?),
             None => None,
         };
+        let mut df_tails = None;
+        if let (true, Some(d), Some(r), Some(dm)) = (
+            df_ring,
+            dflash2.as_mut(),
+            swa_ring.as_ref(),
+            df_meta.as_ref(),
+        ) {
+            d.draft_ring = Some(DFlash2DraftRing {
+                block_table: DevicePtr::from_buf(&r.d_block_table),
+                ctx_slot_mapping: DevicePtr::from_buf(&r.d_slot_mapping),
+            });
+            if num_prefix_state_slots > 0 {
+                df_tails = Some(draft_ring::DraftTails::alloc(
+                    sess,
+                    dm,
+                    tp,
+                    block_size,
+                    plan.kv_codec,
+                    ring_total,
+                    df_tail_blocks,
+                    stream,
+                )?);
+            }
+        }
 
         ops_mem::stream_sync(stream)?;
         let use_direct_push =
@@ -416,6 +458,8 @@ impl MuseGlimmerRank {
                 swa_ring_blocks = swa_layout.map_or(0, |l| l.ring_blocks),
                 swa_fixed_mib = swa_layout.map_or(0, |l| l.total_swa_fixed_bytes >> 20),
                 prefix_state_slots = num_prefix_state_slots,
+                draft_ring = df_ring,
+                draft_ring_mib = df_ring_bytes >> 20,
                 "initialized MuseGlimmerRank runner"
             );
         }
@@ -455,6 +499,7 @@ impl MuseGlimmerRank {
             swa_ring,
             usable_state_slots,
             num_prefix_state_slots,
+            df_tails,
         })
     }
 
@@ -581,69 +626,6 @@ impl MuseGlimmerRank {
         self.project_exact_logits(sess, lm_in, lm_rows, true, stream)?;
         Ok(ForwardOutcome::Completed(self.lm_head.logits_ptr()))
     }
-}
-
-#[allow(clippy::too_many_arguments)]
-fn budget_shared_kv_blocks(
-    sess: &Session,
-    arena: &WeightArena,
-    plan: &SM70ExecutionPlan,
-    tp: usize,
-    num_layers: usize,
-    block_size: usize,
-    local_kv_heads: usize,
-    head_dim: usize,
-    df_meta: Option<&DFlash2Meta>,
-    df_max_batch: usize,
-    max_step_tokens: usize,
-    swa_fixed_bytes: usize,
-) -> Result<usize> {
-    let main_data =
-        (block_size * local_kv_heads * head_dim * plan.kv_codec.bytes_per_elem_x2()) / 2;
-    let main_scale = if plan.kv_codec.has_scales() {
-        block_size * local_kv_heads * std::mem::size_of::<f32>()
-    } else {
-        0
-    };
-    let main_per_blk = (num_layers * 2 * (main_data + main_scale)).max(1);
-    let (df_per_blk, df_scratch) = match df_meta {
-        Some(dm) => (
-            dm.kv_bytes_per_block(tp, block_size, plan.kv_codec),
-            dm.estimate_scratch_vram_bytes(tp, df_max_batch, max_step_tokens),
-        ),
-        None => (0, 0),
-    };
-    let per_blk = main_per_blk + df_per_blk;
-    let free_now = device_query(sess.device_id())
-        .map_or(plan.vram.kv_cache_bytes, |q| q.free_vram_bytes) as usize;
-    let graph_headroom = if df_meta.is_some() && plan.enable_cudagraph {
-        1024 * 1024 * 1024
-    } else if plan.enable_cudagraph {
-        512 * 1024 * 1024
-    } else {
-        256 * 1024 * 1024
-    };
-    let weight_delta = (arena.manifest.arena_bytes as usize)
-        .saturating_sub(plan.vram.estimated_weights_bytes as usize);
-    let plan_budget = (plan.vram.kv_cache_bytes as usize)
-        .saturating_sub(weight_delta)
-        .saturating_sub(df_scratch)
-        .saturating_sub(graph_headroom)
-        .saturating_sub(swa_fixed_bytes);
-    let live_budget = free_now
-        .saturating_sub(df_scratch)
-        .saturating_sub(graph_headroom)
-        .saturating_sub(swa_fixed_bytes);
-    let usable_bytes = plan_budget.min(live_budget);
-    // The planner counts blocks of every layer; with the SWA ring a block holds the global
-    // layers only, so its block count is not a limit here (as for Inkling-2).
-    let blocks = if swa_fixed_bytes > 0 {
-        usable_bytes / per_blk
-    } else {
-        (usable_bytes / per_blk).min(plan.vram.num_kv_blocks.max(1))
-    };
-    VramBudget::require_blocks(blocks, 2)?;
-    Ok(blocks)
 }
 
 fn load_or_fallback_meta(

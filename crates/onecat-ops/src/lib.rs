@@ -1,4 +1,5 @@
-// SPDX-License-Identifier: Apache-2.0
+// SPDX-License-Identifier: LicenseRef-MITNC-1.0
+// Copyright (c) 2025-2026 1CatAI and contributors
 // 1Cat-vLLM 2.0.0 — Safe, typed Rust primitive layer over lib1cat_sm70.so.
 //
 // All raw CUDA/C ABI `unsafe` blocks live inside `onecat-ops` and `onecat-sys`

@@ -1,4 +1,5 @@
-// SPDX-License-Identifier: Apache-2.0
+// SPDX-License-Identifier: LicenseRef-MITNC-1.0
+// Copyright (c) 2025-2026 1CatAI and contributors
 // 1Cat-vLLM 2.2.1 — Gemma 4 Weight Binding from `WeightArena` (Dense E2B/E4B/31B,
 // MoE 26B-A4B, YOCO KV-shared, K=V, Double-Wide MLP, PLE, and Q-only MTP).
 //

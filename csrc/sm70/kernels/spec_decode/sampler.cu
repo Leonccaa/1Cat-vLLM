@@ -1,4 +1,5 @@
-// SPDX-License-Identifier: Apache-2.0
+// SPDX-License-Identifier: LicenseRef-MITNC-1.0
+// Copyright (c) 2025-2026 1CatAI and contributors
 // 1Cat-vLLM 2.0.0 — L2 SpecDecode & GPU Sampling: Deterministic Argmax + Philox
 // Sampler. Implements:
 //   - onecat_argmax_fp16: vectorized single-CTA argmax (FP16/FP32) with

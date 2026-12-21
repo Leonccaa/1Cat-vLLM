@@ -1,4 +1,5 @@
-// SPDX-License-Identifier: Apache-2.0
+// SPDX-License-Identifier: LicenseRef-MITNC-1.0
+// Copyright (c) 2025-2026 1CatAI and contributors
 // 1Cat-vLLM 2.2.1 — Shared DFlash2 parallel-block draft forward (safe Rust).
 //
 // Supports:
@@ -222,7 +223,9 @@ impl SharedDFlash2Engine {
                         q: self.d_draft_q.as_ptr(),
                         k_cache: sh.k_caches[d].as_ptr(),
                         v_cache: sh.v_caches[d].as_ptr(),
-                        block_table: DevicePtr::from_buf(d_block_table).as_typed_ptr::<i32>(),
+                        block_table: self
+                            .draft_block_table_ptr(d_block_table)
+                            .as_typed_ptr::<i32>(),
                         seq_lens: self.df_slot_ptr(3).as_typed_ptr::<i32>(),
                         output: self.d_draft_attn_out.as_mut_ptr(),
                         workspace: ws_ptr.as_mut_ptr(),
@@ -245,7 +248,9 @@ impl SharedDFlash2Engine {
                     v_cache: sh.v_caches[d].as_ptr(),
                     k_scales: df_ks.as_ptr(),
                     v_scales: df_vs.as_ptr(),
-                    block_table: DevicePtr::from_buf(d_block_table).as_typed_ptr::<i32>(),
+                    block_table: self
+                        .draft_block_table_ptr(d_block_table)
+                        .as_typed_ptr::<i32>(),
                     seq_lens: self.df_slot_ptr(3).as_typed_ptr::<i32>(),
                     query_start_loc: self.df_slot_ptr(4).as_typed_ptr::<i32>(),
                     output: self.d_draft_attn_out.as_mut_ptr(),

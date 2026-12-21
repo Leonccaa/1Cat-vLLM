@@ -1,4 +1,5 @@
-// SPDX-License-Identifier: Apache-2.0
+// SPDX-License-Identifier: LicenseRef-MITNC-1.0
+// Copyright (c) 2025-2026 1CatAI and contributors
 // 1Cat-vLLM 2.3.1 — Zero-Bloat Binary Wire Codec for `/v1/internal/pd/prefill`.
 //
 // Avoids `serde_json`'s ~3.8x ASCII integer-array expansion on decoded RGB pixel payloads

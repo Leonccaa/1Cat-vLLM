@@ -1,4 +1,5 @@
-// SPDX-License-Identifier: Apache-2.0
+// SPDX-License-Identifier: LicenseRef-MITNC-1.0
+// Copyright (c) 2025-2026 1CatAI and contributors
 // 1Cat-vLLM 2.3.1 — Pure-Rust Muse-Glimmer 1.5 (NVFP4 ModelOpt & BF16->FP16) `.1cw` Packer.
 //
 // Phase 1-3 packs the 52L text backbone (4-Norm sandwich, iRoPE 3:1 SWA/NoPE, gated GQA,

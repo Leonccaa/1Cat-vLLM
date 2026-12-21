@@ -1,7 +1,6 @@
-// SPDX-License-Identifier: Apache-2.0
+// SPDX-License-Identifier: LicenseRef-MITNC-1.0
+// Copyright (c) 2025-2026 1CatAI and contributors
 // 1Cat-vLLM 2.3.1 — Mistral 5 (NemoChonk / Tekken v15) chat template renderer & family helpers.
-
-use std::fmt::Write as _;
 
 use serde_json::{Map, Value, json};
 
@@ -144,7 +143,13 @@ fn serialize_tool_arguments(val: &Value) -> String {
 /// + optional `[SYSTEM_PROMPT]...[/SYSTEM_PROMPT]`
 /// + optional `[AVAILABLE_TOOLS][...][/AVAILABLE_TOOLS]`
 /// + alternating `[INST]...[/INST]`, assistant (`[THINK]...[/THINK]` + content +
-///   `[TOOL_CALLS]name[CALL_ID]id[ARGS]{...}` + `</s>`), and `[TOOL_RESULTS]...[/TOOL_RESULTS]`.
+///   `[TOOL_CALLS]name[ARGS]{...}` + `</s>`), and `[TOOL_RESULTS]...[/TOOL_RESULTS]`.
+///
+/// Tekken v13 and later (v15 included) do not encode call ids: mistral-common's
+/// `InstructTokenizerV13` writes neither `[CALL_ID]` in a tool call nor `[CALL_ID]` /
+/// `[TOOL_CONTENT]` in a tool result. Rendering them put tokens the model never saw in
+/// every agent turn, and in long agent histories it copied the ids into its own calls
+/// (`[TOOL_CALLS]read[ARGS]acall_80c3...":{...}`), which no parser can read.
 pub(crate) fn render_mistral5_chat(
     messages: &[TemplateMessage],
     opts: &RenderOptions<'_>,
@@ -210,16 +215,9 @@ pub(crate) fn render_mistral5_chat(
                     out.push_str(&msg.content);
                 }
                 if let Some(ref calls) = msg.tool_calls {
-                    for (call_idx, tc) in calls.iter().enumerate() {
+                    for tc in calls {
                         out.push_str("[TOOL_CALLS]");
                         out.push_str(&tc.function.name);
-                        out.push_str("[CALL_ID]");
-                        let cid = tc.id.trim();
-                        if cid.is_empty() {
-                            let _ = write!(out, "call_{call_idx}");
-                        } else {
-                            out.push_str(cid);
-                        }
                         out.push_str("[ARGS]");
                         out.push_str(&serialize_tool_arguments(&tc.function.arguments));
                     }
@@ -230,16 +228,6 @@ pub(crate) fn render_mistral5_chat(
             }
             "tool" => {
                 out.push_str("[TOOL_RESULTS]");
-                if let Some(cid) = msg
-                    .tool_call_id
-                    .as_deref()
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                {
-                    out.push_str("[CALL_ID]");
-                    out.push_str(cid);
-                    out.push_str("[TOOL_CONTENT]");
-                }
                 out.push_str(&msg.content);
                 out.push_str("[/TOOL_RESULTS]");
             }
@@ -390,11 +378,13 @@ mod tests {
         assert!(rendered.text.contains("\"name\":\"get_weather\""));
         assert!(rendered.text.contains("[INST]Weather in Paris?[/INST]"));
         assert!(rendered.text.contains(
-            "[THINK]Need city weather.[/THINK][TOOL_CALLS]get_weather[CALL_ID]call_abc12[ARGS]{\"city\":\"Paris\"}</s>"
+            "[THINK]Need city weather.[/THINK][TOOL_CALLS]get_weather[ARGS]{\"city\":\"Paris\"}</s>"
         ));
-        assert!(rendered.text.contains(
-            "[TOOL_RESULTS][CALL_ID]call_abc12[TOOL_CONTENT]{\"temp_c\":18}[/TOOL_RESULTS]"
-        ));
+        assert!(
+            rendered
+                .text
+                .contains("[TOOL_RESULTS]{\"temp_c\":18}[/TOOL_RESULTS]")
+        );
 
         // Assistant prefill without generation prompt keeps [THINK] open and omits </s>.
         let prefill_msgs = vec![

@@ -1,4 +1,5 @@
-// SPDX-License-Identifier: Apache-2.0
+// SPDX-License-Identifier: LicenseRef-MITNC-1.0
+// Copyright (c) 2025-2026 1CatAI and contributors
 // 1Cat-vLLM 2.3.0 — Regression tests for RSI-0024 (`tool_choice: "none"` template/mask isolation)
 // and RSI-0029 (`SingleToolStopMask` & tool grammar handling of embedded `</tool_call>` tags).
 

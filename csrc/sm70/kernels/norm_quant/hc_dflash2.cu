@@ -1,4 +1,5 @@
-// SPDX-License-Identifier: Apache-2.0
+// SPDX-License-Identifier: LicenseRef-MITNC-1.0
+// Copyright (c) 2025-2026 1CatAI and contributors
 // 1Cat-vLLM 2.0.0 — L2 Qwen4 DFlash2 Grouped Conv, RMSNorm, SiLU-Mul & Draft Scatter (SM70).
 // STRICT HYGIENE: Zero Torch / ATen / c10 / Python. Zero env lookups. lmem == 0.
 
@@ -308,7 +309,19 @@ __global__ __launch_bounds__(256, 4) void qwen4_dflash2_rmsnorm_f32_res_kernel(
   }
 }
 
-// Compact dedicated vec8 BF16-RNE SwiGLU + IEEE-754 pow2 row-scale fast path
+// Row scale of every SwiGLU variant (the single source): the smallest power of two that is at least
+// 1 and at least max / 32752, and its inverse. The maximum is a BF16 value, so max / 32752 never lies
+// on a power of two and the multiplication by the reciprocal rounds to the same power of two as the
+// division. A row whose maximum is infinite gets scale inf and inverse 0 (the exponent subtraction
+// would wrap to a negative number).
+__device__ __forceinline__ void silu_row_scale(float row_max, float* out_scale, float* out_inv_scale) {
+  const float ratio = fmaxf(row_max * (1.0f / 32752.0f), 1.0f);
+  const uint32_t pow2_bits = (__float_as_uint(ratio) + 0x007fffffu) & 0xff800000u;
+  *out_scale = __uint_as_float(pow2_bits);
+  *out_inv_scale = (pow2_bits >= 0x7f800000u) ? 0.0f : __uint_as_float(0x7f000000u - pow2_bits);
+}
+
+// Compact dedicated vec8 BF16-RNE SwiGLU fast path, row scale from silu_row_scale
 // (fits inside Volta 12 KB L1I: ~5.6 KB SASS vs 33 KB monolithic fallback).
 __global__
 __launch_bounds__(256, 4) void qwen4_dflash2_silu_mul_vec8_sm70_kernel(
@@ -373,11 +386,7 @@ __launch_bounds__(256, 4) void qwen4_dflash2_silu_mul_vec8_sm70_kernel(
       mx = fmaxf(mx, __shfl_xor_sync(0xFFFFFFFFu, mx, offset));
     }
     if (lane == 0) {
-      const float ratio = fmaxf(mx * (1.0f / 32752.0f), 1.0f);
-      const uint32_t pow2_bits =
-          (__float_as_uint(ratio) + 0x007fffffu) & 0xff800000u;
-      out_row_scales[row] = __uint_as_float(pow2_bits);
-      s_inv_scale = __uint_as_float(0x7f000000u - pow2_bits);
+      silu_row_scale(mx, out_row_scales + row, &s_inv_scale);
     }
   }
   __syncthreads();
@@ -444,10 +453,7 @@ __global__ __launch_bounds__(256, 4) void qwen4_dflash2_silu_mul_sm70_kernel(
         mx = fmaxf(mx, __shfl_xor_sync(0xFFFFFFFFu, mx, offset));
       }
       if (lane == 0) {
-        const float ratio = fmaxf(mx / 32752.0f, 1.0f);
-        const float rscale = exp2f(ceilf(log2f(ratio)));
-        out_row_scales[row] = rscale;
-        s_inv_scale = 1.0f / rscale;
+        silu_row_scale(mx, out_row_scales + row, &s_inv_scale);
       }
     }
     __syncthreads();
@@ -488,10 +494,7 @@ __global__ __launch_bounds__(256, 4) void qwen4_dflash2_silu_mul_sm70_kernel(
       mx = fmaxf(mx, __shfl_xor_sync(0xFFFFFFFFu, mx, offset));
     }
     if (lane == 0) {
-      const float ratio = fmaxf(mx / 32752.0f, 1.0f);
-      const float rscale = exp2f(ceilf(log2f(ratio)));
-      out_row_scales[row] = rscale;
-      s_inv_scale = 1.0f / rscale;
+      silu_row_scale(mx, out_row_scales + row, &s_inv_scale);
     }
   }
   __syncthreads();

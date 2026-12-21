@@ -1,4 +1,5 @@
-// SPDX-License-Identifier: Apache-2.0
+// SPDX-License-Identifier: LicenseRef-MITNC-1.0
+// Copyright (c) 2025-2026 1CatAI and contributors
 // onecat-loc-exempt: Cohesive Mini-PD Prefill Lane admission, chunk slicing, checkpoint commit, and symmetric demotion
 // 1Cat-vLLM 2.3.1 — Same-GPU Mini-PD `WaitingForLane` Prefill Lane & Symmetric Demotion State Machine.
 

@@ -1,4 +1,5 @@
-// SPDX-License-Identifier: Apache-2.0
+// SPDX-License-Identifier: LicenseRef-MITNC-1.0
+// Copyright (c) 2025-2026 1CatAI and contributors
 // 1Cat-vLLM 2.0.0 — Pure-Rust parallel streaming per-PP-stage `.1cw` v1 packer for DeepSeek-V4.1
 // (FP8 block-32 UE8M0->FP32 MLA + 4-stream mHC + compressor/indexer + 384 MXFP4 experts +
 // optional DSpark5 3-layer speculative drafter with BF16 Markov transition head).
@@ -259,30 +260,42 @@ fn prepare_v41_non_expert_sharded_layer(
         };
 
         let idx_entries = if has_idx {
+            // Shard indexer heads across DCP = tp.min(4) so TP=8 runs intra-island DCP=4
+            // (each 4-GPU island holds a complete 32-head indexer set with zero cross-island hop).
+            let idx_tp = tp.min(4);
             let mut v = Vec::with_capacity(3);
-            v.extend(prepare_sharded_fp8_linear_entries(
+            let base_wqb = prepare_sharded_fp8_linear_entries(
                 store,
                 &format!("{lp}.attn.indexer.wq_b"),
                 &format!("{lp}.attn.indexer.wq_b"),
                 Fp8Mode::Col,
-                tp,
-            )?);
+                idx_tp,
+            )?;
+            for mut entry in base_wqb {
+                if idx_tp < tp {
+                    entry.per_rank = (0..tp)
+                        .map(|r| entry.per_rank[r % idx_tp].clone())
+                        .collect();
+                }
+                v.push(entry);
+            }
             let wpk = format!("{lp}.attn.indexer.weights_proj.weight");
             let wpm = store
                 .meta(&wpk)
                 .ok_or_else(|| anyhow::anyhow!("missing '{wpk}'"))?;
-            if !wpm.shape[0].is_multiple_of(tp) {
+            if !wpm.shape[0].is_multiple_of(idx_tp) {
                 bail!(
-                    "DeepSeek-V4.1 '{wpk}' rows={} is not divisible by tp={tp}",
+                    "DeepSeek-V4.1 '{wpk}' rows={} is not divisible by idx_tp={idx_tp}",
                     wpm.shape[0]
                 );
             }
-            let wpc = wpm.shape[0] / tp;
+            let wpc = wpm.shape[0] / idx_tp;
             let wp_raw = store.read_tensor(&wpk)?;
             let wp_eb = wpm.dtype.elem_bytes();
             let mut wp_ranks = Vec::with_capacity(tp);
             for r in 0..tp {
-                let sl = row_slice_bytes(&wp_raw, &wpm.shape, wp_eb, r * wpc, wpc)?;
+                let rs = r % idx_tp;
+                let sl = row_slice_bytes(&wp_raw, &wpm.shape, wp_eb, rs * wpc, wpc)?;
                 wp_ranks.push(bytes_to_fp16_raw(wpm.dtype, sl)?);
             }
             v.push(PreparedShardedEntry {

@@ -1,4 +1,5 @@
-// SPDX-License-Identifier: Apache-2.0
+// SPDX-License-Identifier: LicenseRef-MITNC-1.0
+// Copyright (c) 2025-2026 1CatAI and contributors
 // 1Cat-vLLM 2.3.0 — Official DeepSeek-V4.1 & DeepSeek-V3.2/V4 DSML chat renderers.
 
 use std::fmt::Write as _;

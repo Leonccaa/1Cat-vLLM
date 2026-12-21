@@ -1,4 +1,5 @@
-// SPDX-License-Identifier: Apache-2.0
+// SPDX-License-Identifier: LicenseRef-MITNC-1.0
+// Copyright (c) 2025-2026 1CatAI and contributors
 // Embed $ORIGIN and $ORIGIN/../lib RUNPATH into the `onecat` executable so
 // co-located `lib1cat_sm70.so` (and bundled CUDA runtime libs) resolve with zero LD_LIBRARY_PATH.
 // When `ONECAT_RELEASE_BUILD=1` is set, omit the absolute build-directory RPATH so release

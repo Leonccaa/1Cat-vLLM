@@ -1,4 +1,5 @@
-// SPDX-License-Identifier: Apache-2.0
+// SPDX-License-Identifier: LicenseRef-MITNC-1.0
+// Copyright (c) 2025-2026 1CatAI and contributors
 // 1Cat-vLLM 2.0.0 — Pure-Rust HuggingFace Safetensors GDN & Full-Attention QKV fusion
 // matching `pack_1cw.py` and `onecat-models::qwen35_dense::weights` bit-for-bit.
 

@@ -1,4 +1,5 @@
-// SPDX-License-Identifier: Apache-2.0
+// SPDX-License-Identifier: LicenseRef-MITNC-1.0
+// Copyright (c) 2025-2026 1CatAI and contributors
 // 1Cat-vLLM 2.2.1 — Native Rust GGUF v2 & v3 binary parser (single-file & multi-shard
 // `*-00001-of-0000N.gguf`), `WeightSource` streaming implementation, and re-exports of
 // typed metadata + bit-exact CPU dequantizers.

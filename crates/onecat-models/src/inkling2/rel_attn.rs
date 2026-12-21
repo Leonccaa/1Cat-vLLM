@@ -1,4 +1,5 @@
-// SPDX-License-Identifier: Apache-2.0
+// SPDX-License-Identifier: LicenseRef-MITNC-1.0
+// Copyright (c) 2025-2026 1CatAI and contributors
 // 1Cat-vLLM 2.0.0 — Inkling-2-Mini Exact Relative-Bias Attention
 // (Per-token log-scaling tau + Q/R/K L2-clip + Static/Dynamic K/V SConv + V-norm + RelBias + Sink/Gate).
 

@@ -1,4 +1,5 @@
-// SPDX-License-Identifier: Apache-2.0
+// SPDX-License-Identifier: LicenseRef-MITNC-1.0
+// Modified by 1CatAI. Incorporated vLLM portions retain Apache-2.0. See NOTICE.
 // 1Cat-vLLM 2.0.0 — L2 Sequence-Parallel NVLink P2P HyperConnection Prefill Kernels (SM70).
 // Ported directly from v1.6.1 flashnext_prefill_sm70.cu Part 7:
 //   - onecat_hc_prefill_peer_create / destroy / rs_slot_ptr

@@ -1,4 +1,5 @@
-// SPDX-License-Identifier: Apache-2.0
+// SPDX-License-Identifier: LicenseRef-MITNC-1.0
+// Copyright (c) 2025-2026 1CatAI and contributors
 // 1Cat-vLLM 2.3.0 — Pure-Rust parallel streaming `.1cw` v1 packer for Mistral 5 (NemoChonk):
 // MXFP4/NVFP4 LatentMoE (512E), 32L GDP linear attention, 8L DSA sparse attention, 4L Dense FFN,
 // 3-stream Wide Residual, 1L depth=3 built-in MTP, optional DFlash2, and params.json normalization.

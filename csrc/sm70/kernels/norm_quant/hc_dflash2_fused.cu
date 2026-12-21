@@ -1,4 +1,5 @@
-// SPDX-License-Identifier: Apache-2.0
+// SPDX-License-Identifier: LicenseRef-MITNC-1.0
+// Modified by 1CatAI. Incorporated vLLM portions retain Apache-2.0. See NOTICE.
 // 1Cat-vLLM 2.0.0 — L2 Speculative Draft Fused SM70 Kernels:
 //   - onecat_spec_conv_prepare_pack: prepacks grouped-conv kernel_projection
 //     weights into permuted M8 layout for m <= 8.

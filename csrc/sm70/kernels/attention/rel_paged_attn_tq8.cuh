@@ -1,4 +1,5 @@
-// SPDX-License-Identifier: Apache-2.0
+// SPDX-License-Identifier: LicenseRef-MITNC-1.0
+// Copyright (c) 2025-2026 1CatAI and contributors
 // 1Cat-vLLM 2.0.0 — Volta SM70 Fused GQA-Grouped TQ<=8 Relative-Bias Paged Attention (D=128).
 //
 // Shares each dequantized KV token across all M = q_len * kv_group queries (up to 24 queries for

@@ -1,4 +1,5 @@
-// SPDX-License-Identifier: Apache-2.0
+// SPDX-License-Identifier: LicenseRef-MITNC-1.0
+// Copyright (c) 2025-2026 1CatAI and contributors
 // 1Cat-vLLM 2.1.0 — Standalone C++/CUDA Precision, Repack Parity & Roofline
 // Test Suite for Unified WNA16 (AWQ / GPTQ / W4A16 / W8A16) Dense & MoE SM70.
 //

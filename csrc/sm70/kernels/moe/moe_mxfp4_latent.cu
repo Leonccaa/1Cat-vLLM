@@ -1,4 +1,5 @@
-// SPDX-License-Identifier: Apache-2.0
+// SPDX-License-Identifier: LicenseRef-MITNC-1.0
+// Copyright (c) 2025-2026 1CatAI and contributors
 // 1Cat-vLLM 2.3.0 — L2 Native SM70 MXFP4/NVFP4 Non-Gated Clamped-ReLU^2
 // 2-Matrix LatentMoE Kernels (Decode/Verify HMMA884 + Prefill BM64 HMMA884).
 //

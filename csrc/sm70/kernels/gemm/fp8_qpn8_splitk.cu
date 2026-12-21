@@ -1,4 +1,5 @@
-// SPDX-License-Identifier: Apache-2.0
+// SPDX-License-Identifier: LicenseRef-MITNC-1.0
+// Modified by 1CatAI. Incorporated vLLM portions retain Apache-2.0. See NOTICE.
 // 1Cat-vLLM 2.0.0 — L2 Signed-INT8 QPN8 K=512/1024/1536/2560, Split-K & Generic-K GEMM (SM70).
 // STRICT HYGIENE: Zero Torch / ATen / c10 / Python. Zero env lookups. lmem == 0.
 
@@ -89,8 +90,9 @@ __global__ __launch_bounds__(64, 16) void int8_qpn8_tile16_k512_m8_kernel(
   }
 }
 
-// Fast exact K=1024 M=1..64 kernel (4 warps = 8 splits, grid.y handles M=33..64)
-template <int RowGroups, bool kSplitOut>
+// Fast exact K=1024 M<=8 kernel (4 warps = 8 splits). Larger M take the WMMA path before
+// `launch_int8_qpn8_non2048`, the only caller.
+template <bool kSplitOut>
 __global__ __launch_bounds__(128, 4)
 void int8_qpn8_tile16_k1024_kernel(
     const uint8_t* __restrict__ codes, const half* __restrict__ group_scales,
@@ -108,7 +110,6 @@ void int8_qpn8_tile16_k1024_kernel(
 
   const int tile32 = static_cast<int>(blockIdx.x) >> 1;
   const int half_out = static_cast<int>(blockIdx.x) & 1;
-  const int row_tile_base = static_cast<int>(blockIdx.y) * (RowGroups * 8);
   const int split = warp * 2 + (quad >> 1);  // 0..7
   const int local_qp = quad & 1;
   const int qp_code = half_out * 2 + local_qp;
@@ -123,88 +124,40 @@ void int8_qpn8_tile16_k1024_kernel(
   s_rg_sc[split][sc_col] = __half2float(
       __ldg(group_scales + static_cast<size_t>(split) * n + col_base + sc_col));
 
-  const int safe_row =
-      (row_tile_base + row < m) ? (row_tile_base + row) : (m - 1);
-  const half* xp_base =
-      input + static_cast<size_t>(safe_row) * kK + group_begin * 16;
-
-  float accum[RowGroups][8];
+  const half* xp = input + static_cast<size_t>(row < m ? row : (m - 1)) * kK + group_begin * 16;
+  float accum[8];
 #pragma unroll
-  for (int mg = 0; mg < RowGroups; ++mg) {
+  for (int i = 0; i < 8; ++i) accum[i] = 0.0f;
 #pragma unroll
-    for (int i = 0; i < 8; ++i) accum[mg][i] = 0.0f;
-  }
-
-  if constexpr (RowGroups == 1) {
-    const half* xp =
-        input + static_cast<size_t>(row < m ? row : (m - 1)) * kK +
-        group_begin * 16;
-#pragma unroll
-    for (int step = 0; step < 8; ++step) {
-      const uint4 cur_p = __ldcs(cp + step * 32);
-      const uint4 in01 = __ldg(reinterpret_cast<const uint4*>(xp + step * 16));
-      const uint4 in23 =
-          __ldg(reinterpret_cast<const uint4*>(xp + step * 16 + 8));
-      unsigned b0, b1, b2, b3, b4, b5, b6, b7;
-      int8x8_to_u32x4_fast(make_uint2(cur_p.x, cur_p.y), b0, b1, b2, b3);
-      int8x8_to_u32x4_fast(make_uint2(cur_p.z, cur_p.w), b4, b5, b6, b7);
-      FP16_MMA_8N8K4(accum[0], in01.x, in01.y, b0, b1);
-      FP16_MMA_8N8K4(accum[0], in01.z, in01.w, b2, b3);
-      FP16_MMA_8N8K4(accum[0], in23.x, in23.y, b4, b5);
-      FP16_MMA_8N8K4(accum[0], in23.z, in23.w, b6, b7);
-    }
-  } else {
-    uint4 cur_p = __ldcs(cp);
-#pragma unroll 1
-    for (int step = 0; step < 8; ++step) {
-      uint4 nxt_p = make_uint4(0u, 0u, 0u, 0u);
-      if (step + 1 < 8) nxt_p = __ldcs(cp + (step + 1) * 32);
-      unsigned b0, b1, b2, b3, b4, b5, b6, b7;
-      int8x8_to_u32x4_fast(make_uint2(cur_p.x, cur_p.y), b0, b1, b2, b3);
-      int8x8_to_u32x4_fast(make_uint2(cur_p.z, cur_p.w), b4, b5, b6, b7);
-      const int s_off = step * 16;
-
-#pragma unroll
-      for (int mg = 0; mg < RowGroups; ++mg) {
-        const int r_glob = row_tile_base + mg * 8 + row;
-        const half* xp = (r_glob < m)
-                             ? (input + static_cast<size_t>(r_glob) * kK +
-                                group_begin * 16 + s_off)
-                             : (xp_base + s_off);
-        const uint4 in01 = __ldg(reinterpret_cast<const uint4*>(xp));
-        const uint4 in23 = __ldg(reinterpret_cast<const uint4*>(xp + 8));
-        FP16_MMA_8N8K4(accum[mg], in01.x, in01.y, b0, b1);
-        FP16_MMA_8N8K4(accum[mg], in01.z, in01.w, b2, b3);
-        FP16_MMA_8N8K4(accum[mg], in23.x, in23.y, b4, b5);
-        FP16_MMA_8N8K4(accum[mg], in23.z, in23.w, b6, b7);
-      }
-      cur_p = nxt_p;
-    }
+  for (int step = 0; step < 8; ++step) {
+    const uint4 cur_p = __ldcs(cp + step * 32);
+    const uint4 in01 = __ldg(reinterpret_cast<const uint4*>(xp + step * 16));
+    const uint4 in23 = __ldg(reinterpret_cast<const uint4*>(xp + step * 16 + 8));
+    unsigned b0, b1, b2, b3, b4, b5, b6, b7;
+    int8x8_to_u32x4_fast(make_uint2(cur_p.x, cur_p.y), b0, b1, b2, b3);
+    int8x8_to_u32x4_fast(make_uint2(cur_p.z, cur_p.w), b4, b5, b6, b7);
+    FP16_MMA_8N8K4(accum, in01.x, in01.y, b0, b1);
+    FP16_MMA_8N8K4(accum, in01.z, in01.w, b2, b3);
+    FP16_MMA_8N8K4(accum, in23.x, in23.y, b4, b5);
+    FP16_MMA_8N8K4(accum, in23.z, in23.w, b6, b7);
   }
 
 #pragma unroll
-  for (int mg = 0; mg < RowGroups; ++mg) {
+  for (int i = 0; i < 8; ++i) {
+    const int out_r = (i & 2) + ((lane & 16) ? 4 : 0) + (lane & 1);
+    const int out_c = local_qp * 8 + ((i & 1) | (((lane >> 1) & 1) << 1) | ((i >> 2) << 2));
+    partials[split][out_r][out_c] = accum[i];
+  }
+  __syncthreads();
+  const int r_loc = tid >> 4;
+  const int c_loc = tid & 15;
+  if (r_loc < m) {
+    float val = 0.0f;
 #pragma unroll
-    for (int i = 0; i < 8; ++i) {
-      const int out_r = (i & 2) + ((lane & 16) ? 4 : 0) + (lane & 1);
-      const int out_c =
-          local_qp * 8 + ((i & 1) | (((lane >> 1) & 1) << 1) | ((i >> 2) << 2));
-      partials[split][out_r][out_c] = accum[mg][i];
+    for (int s = 0; s < 8; ++s) {
+      val = fmaf(partials[s][r_loc][c_loc], s_rg_sc[s][c_loc], val);
     }
-    __syncthreads();
-    const int r_loc = tid >> 4;
-    const int c_loc = tid & 15;
-    const int out_row = row_tile_base + mg * 8 + r_loc;
-    if (out_row < m) {
-      float val = 0.0f;
-#pragma unroll
-      for (int s = 0; s < 8; ++s) {
-        val = fmaf(partials[s][r_loc][c_loc], s_rg_sc[s][c_loc], val);
-      }
-      qpn8_store_elem<kSplitOut>(output, split_pod, out_row, col_base + c_loc,
-                                 n, val, alpha);
-    }
-    if (mg + 1 < RowGroups) __syncthreads();
+    qpn8_store_elem<kSplitOut>(output, split_pod, r_loc, col_base + c_loc, n, val, alpha);
   }
 }
 
@@ -1204,29 +1157,13 @@ OnecatStatus launch_int8_qpn8_non2048(const half* ah, const uint8_t* cw,
   const unsigned int qpn_ctas = static_cast<unsigned int>(total_n >> 4);
 
   if (k == 1024) {
-#define LAUNCH_QPN8_K1024(RG)                                              \
-  do {                                                                     \
-    const unsigned int gy =                                                \
-        static_cast<unsigned int>((m + (RG * 8) - 1) / (RG * 8));          \
-    const dim3 grid(qpn_ctas, gy, 1u);                                     \
-    if (split_out) {                                                       \
-      int8_qpn8_tile16_k1024_kernel<RG, true>                              \
-          <<<grid, 128u, 0, cu_stream>>>(cw, sc, ah, out0, pod, total_n,   \
-                                         m, alpha);                        \
-    } else {                                                               \
-      int8_qpn8_tile16_k1024_kernel<RG, false>                             \
-          <<<grid, 128u, 0, cu_stream>>>(cw, sc, ah, out0, pod, total_n,   \
-                                         m, alpha);                        \
-    }                                                                      \
-  } while (0)
-    if (m <= 8) {
-      LAUNCH_QPN8_K1024(1);
-    } else if (m <= 16) {
-      LAUNCH_QPN8_K1024(2);
+    if (split_out) {
+      int8_qpn8_tile16_k1024_kernel<true><<<qpn_ctas, 128u, 0, cu_stream>>>(
+          cw, sc, ah, out0, pod, total_n, m, alpha);
     } else {
-      LAUNCH_QPN8_K1024(4);
+      int8_qpn8_tile16_k1024_kernel<false><<<qpn_ctas, 128u, 0, cu_stream>>>(
+          cw, sc, ah, out0, pod, total_n, m, alpha);
     }
-#undef LAUNCH_QPN8_K1024
     return check_kernel_launch("int8_qpn8_tile16_k1024_kernel");
   }
 

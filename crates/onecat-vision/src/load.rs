@@ -1,4 +1,5 @@
-// SPDX-License-Identifier: Apache-2.0
+// SPDX-License-Identifier: LicenseRef-MITNC-1.0
+// Copyright (c) 2025-2026 1CatAI and contributors
 // 1Cat-vLLM 2.0.0 — WeightArena VisionTower auto-loader, exact Qwen3/3.5/4-VL
 // 2D learned pos_embed bilinear interpolation, and HF vision metadata resolver.
 

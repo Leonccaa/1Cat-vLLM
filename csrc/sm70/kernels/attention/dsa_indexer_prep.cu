@@ -1,4 +1,5 @@
-// SPDX-License-Identifier: Apache-2.0
+// SPDX-License-Identifier: LicenseRef-MITNC-1.0
+// Copyright (c) 2025-2026 1CatAI and contributors
 // 1Cat-vLLM 2.3.0 — L2 Attention: SM70 FP16 LayerNorm, DSA Indexer K-Prep
 // (LayerNorm + Per-64-Group Symmetric INT8 Paged Write + Q-Weight Scaling),
 // and DCP-Sharded MQA/GQA Paged KV Cache Write (FP16 / UE8M0 FP8 E4M3 / INT8).

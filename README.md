@@ -16,13 +16,11 @@
   <a href="https://1catai.com/results/2.0.0/"><img src="https://img.shields.io/badge/benchmarks-V100-9a4b00?style=flat-square" alt="V100 benchmarks"></a>
   <img src="https://img.shields.io/badge/GPU-Tesla%20V100%20%7C%20SM70-3d6b0b?style=flat-square&logo=nvidia&logoColor=white" alt="Tesla V100 / SM70">
   <img src="https://img.shields.io/badge/CUDA-12.8-3d6b0b?style=flat-square" alt="CUDA 12.8">
-  <a href="rust-toolchain.toml"><img src="https://img.shields.io/badge/Rust-2024-b7410e?style=flat-square&logo=rust&logoColor=white" alt="Rust 2024"></a>
-  <a href="LICENSE"><img src="https://img.shields.io/badge/license-Apache--2.0-0969da?style=flat-square" alt="Apache-2.0"></a>
-  <a href="https://github.com/1CatAI/1CatRT/stargazers"><img src="https://img.shields.io/github/stars/1CatAI/1CatRT?style=flat-square&logo=github" alt="GitHub stars"></a>
+  <a href="https://github.com/1CatAI/1CatRT/blob/v2.0.0/rust-toolchain.toml"><img src="https://img.shields.io/badge/Rust-2024-b7410e?style=flat-square&logo=rust&logoColor=white" alt="Rust 2024"></a>
+  <a href="LICENSE"><img src="https://img.shields.io/badge/license-MITNC--1.0-b42318?style=flat-square" alt="MIT + NO CLAUDE (MITNC-1.0)"></a>
 </p>
 
 <p align="center">
-  <a href="https://github.com/1CatAI/1CatRT/releases/tag/v2.0.0"><img src="https://img.shields.io/badge/Release-GitHub-24292f?style=flat-square&logo=github&logoColor=white" alt="GitHub releases"></a>
   <a href="#join-the-community"><img src="https://img.shields.io/badge/WeChat-YM__isi-087a51?style=flat-square&logo=wechat&logoColor=white" alt="WeChat community"></a>
   <a href="https://discord.gg/JXg75npf3e"><img src="https://img.shields.io/badge/Discord-Join%20Community-4854c5?style=flat-square&logo=discord&logoColor=white" alt="Join the official Discord"></a>
 </p>
@@ -31,22 +29,45 @@
 
 **Run Qwen on four GPUs or serve DeepSeek from an 18U rack.**
 
-1CatRT 2.0.0 (formerly 1Cat-vLLM) is an open-source inference engine for NVIDIA Tesla V100 (SM70). Its Rust 2024 runtime calls **2,127 CUDA kernels** compiled ahead of time for Volta. Inference runs without Python, PyTorch, vLLM or Triton JIT.
+1CatRT (formerly 1Cat-vLLM) is an inference engine for NVIDIA Tesla V100 (SM70). Its Rust 2024 runtime schedules requests and manages the cache. Ahead-of-time CUDA kernels run the model on Volta without Python, PyTorch, vLLM or Triton JIT.
 
-| Server and VRAM | Measured performance |
+[Quick start](#quick-start) · [Development updates](#development-updates) · [Hardware demos](#hardware-demos) · [Architecture](#architecture) · [GPU scaling](#gpu-scaling) · [Validation](#validation) · [Community](#join-the-community)
+
+<a name="no-anthropic"></a>
+
+## 🚫 No Anthropic
+
+At 1CatAI, we believe progress in AI should rest on openness, equality and reciprocity.
+
+Anthropic has repeatedly called for tighter controls on chip exports to China. Its CEO [has even argued](https://www.anthropic.com/news/position-open-weights-models) that without US chips, China cannot build AI models that outperform those developed in the US.
+
+We reject that claim. We object even more strongly to companies benefiting from open source while using security as a pretext to stifle China’s open source community.
+
+That is why 1CatRT has adopted the [MIT + NO CLAUDE License (MITNC-1.0)](LICENSE). We grant no license to Anthropic or its affiliates.
+
+✅ **Independent users of Claude and Claude Code are unaffected.** Individuals, businesses and research institutions outside the exclusion may use, modify and commercialize 1CatRT without paying a license fee.
+
+🌍 **Technology should belong to everyone willing to help advance it.**<br>
+🔥 **A single spark can start a prairie fire.**
+
+🐱 1CatAI · 🔗 [1CatRT](https://github.com/1CatAI/1CatRT) · [License details](#project-license)
+
+## Benchmark highlights
+
+| Server and VRAM | v2.0.0 benchmarks |
 | --- | --- |
 | [Qwen on four GPUs](#qwen-on-four-gpus)<br>4 × 32 GB | **6.40 → 7.06 ms/round** for one stream<br>Qwen4-35B-A3B NVFP4 with DFlash2 as context grows from 8K to 512K. |
 | [Qwen on four GPUs](#qwen-on-four-gpus)<br>4 × 16 GB | **37.3% more KV capacity**<br>The Qwen4 ring buffer cuts draft KV memory per GPU by 91.6%. |
 | [DeepSeek rack](#deepseek-rack)<br>16 × 32 GB | **1,347.9 output tok/s** across 32 streams<br>DeepSeek-V4.1-Flash on four nodes in an 18U rack with a 512K context limit. |
 
-[Quick start](#quick-start) · [Hardware demos](#hardware-demos) · [Architecture](#architecture) · [GPU scaling](#gpu-scaling) · [Validation](#validation) · [Join the community](#join-the-community)
-
 ## Quick start
+
+The installation examples, architecture diagram and release measurements refer to **v2.0.0**. Community tests and development snapshots are labeled separately.
 
 On **Ubuntu 22.04 or 24.04 (x86_64)**, install an NVIDIA driver compatible with CUDA 12. The default package includes the CUDA runtime. The installer verifies the archive with SHA-256.
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/1CatAI/1CatRT/main/tools/v2/install.sh | sudo bash -s -- --version 2.0.0
+curl -fsSL https://raw.githubusercontent.com/1CatAI/1CatRT/v2.0.0/tools/v2/install.sh | sudo bash -s -- --version 2.0.0
 onecat --version
 onecat doctor
 ```
@@ -132,6 +153,16 @@ onecat doctor
 
 The gateway supports OpenAI Chat Completions and Responses, Anthropic Messages, tool calling, MCP, LoRA adapters and Prometheus metrics at `/metrics`. Clients include Claude Code, Cursor and Open WebUI. Point OpenAI-compatible clients at `http://127.0.0.1:18000/v1` for the example above.
 
+## Development updates
+
+The [2.0.1 development snapshot](https://github.com/1CatAI/1CatRT/blob/651a55f5cdd95c78b13f4ad3e6e8a390ddc46fae/RELEASE.md) (`651a55f`) includes the changes below. The install commands above download the **v2.0.0 release**.
+
+- **Models.** Mistral 5 Nano (95B-A7B, MXFP4) supports Pixtral vision. Muse-Glimmer 1.5 (30B, NVFP4 / BF16) supports TP2 / TP4 and DFlash2.
+- **Multi-node inference.** DeepSeek-V4.1 can run in a PP2 × TP8 layout on two servers with eight V100s each.
+- **Memory and communication.** The development build reserves extra headroom on 16 GB V100s, improves PCIe P2P communication and fixes tool-call parsing.
+
+**Keep `onecat` and `lib1cat_sm70.so` together.** The v2.0.0 release uses C ABI `20302`. The development snapshot uses [`20303`](https://github.com/1CatAI/1CatRT/blob/651a55f5cdd95c78b13f4ad3e6e8a390ddc46fae/csrc/sm70/include/onecat/types.h#L15). The two pairs are incompatible.
+
 ## Hardware demos
 
 <table>
@@ -153,7 +184,7 @@ These videos show earlier builds. See the [V2 benchmarks](#qwen-on-four-gpus) fo
 
 ## Architecture
 
-**Rust batches work and reuses state. CUDA runs the model on V100.** The `onecat` executable and `lib1cat_sm70.so` share C ABI `20302`. Upgrade them together. All **2,127 SM70 kernels** passed [`onecat audit-ptx --strict`](https://github.com/1CatAI/1CatRT/releases/tag/v2.0.0) with `max_lmem = 0 B`.
+**v2.0.0** · **Rust batches work and reuses state. CUDA runs the model on V100.** The `onecat` executable and `lib1cat_sm70.so` share C ABI `20302`. Upgrade them together. All **2,127 SM70 kernels** passed [`onecat audit-ptx --strict`](https://github.com/1CatAI/1CatRT/releases/tag/v2.0.0) with `max_lmem = 0 B`.
 
 [![1CatRT architecture. Ten Rust crates connect through the C ABI to the native SM70 backend. Five stages trace a request from the gateway to a streamed response.](docs/assets/1catrt-architecture.en.png)](docs/assets/1catrt-architecture.en.png)
 
@@ -327,6 +358,18 @@ The [TP1 / TP2 / TP4 comparison](https://github.com/1CatAI/1CatRT/blob/89191659d
 - [DeepSeek](https://github.com/1CatAI/1CatRT/pull/1875) · **576/576** concurrent tool calls passed. In [282K and 378K code reviews](https://github.com/1CatAI/1CatRT/pull/1921), both runs recovered all planted targets and finished without repetition loops.
 - [Release checks](https://github.com/1CatAI/1CatRT/releases/tag/v2.0.0) · 54 QA rounds recorded no P0 incidents. All nine SM70 CTest targets passed on Ubuntu 24.04. The 22.04 container checks covered package installation and dynamic dependencies.
 
+## Project license
+
+[MITNC-1.0](LICENSE) covers 1CatRT as a whole and all original 1CatRT code, including the Rust implementation. Parties listed in Section 2(a) receive no rights, including for crawling, training, distillation, evaluation or commercial use. Model weights, third-party code and NVIDIA libraries carry their own terms. See [NOTICE](NOTICE) for component licenses and credits.
+
+**Commercial use.** Unless excluded, you may deploy 1CatRT on a private network, sell servers with 1CatRT preinstalled or offer a paid inference API.
+
+**Development tools.** Under Section 2(c), independent users may connect Claude Code to 1CatRT for personal or team projects unrelated to Anthropic or its affiliates. This gives Anthropic and its affiliates no right to retain the code, train or evaluate models on it, or distill from it.
+
+**Redistribution.** Keep the copyright and permission notices and Section 2 with all copies or substantial portions. Redistributed copies, sublicenses and derivative works must carry Section 2 forward. Do not sublicense, transfer, sell or knowingly provide covered material to an excluded party.
+
+[Full license](LICENSE) · [Chinese translation](LICENSE.zh-CN.md) · [Announcement](ANNOUNCEMENT.md)
+
 ## Join the community
 
 Scan the WeChat code or [join the 1CatAI Discord](https://discord.gg/JXg75npf3e) to discuss V100 setups and model support. If the WeChat code expires, add `YM_isi` and mention **1CatRT** for a new invite.
@@ -350,10 +393,12 @@ Scan the WeChat code or [join the 1CatAI Discord](https://discord.gg/JXg75npf3e)
 
 For four-GPU servers and DeepSeek racks, share your model, typical context length and expected concurrency. For business inquiries, contact **一猫issy**.
 
-The Python engine remains available on [release/v1.6](https://github.com/1CatAI/1CatRT/tree/release/v1.6) and as [v1.6.1](https://github.com/1CatAI/1CatRT/releases/tag/v1.6.1). The 1Cat Studio integration for V2 will ship separately.
+The 1Cat-vLLM Python engine remains available on [release/v1.6](https://github.com/1CatAI/1CatRT/tree/release/v1.6) and as [v1.6.1](https://github.com/1CatAI/1CatRT/releases/tag/v1.6.1). The 1Cat Studio integration for V2 will ship separately.
 
 Thanks to [@yangzhuxinyzx](https://github.com/yangzhuxinyzx), [@TCat2003](https://github.com/TCat2003), [@kabishou11](https://github.com/kabishou11), [@youyoulyz](https://github.com/youyoulyz), [@Jozkah](https://github.com/Jozkah) and everyone who tested the release and reported issues.
 
-[Model validation](RELEASE.md#verification-status-matrix) · [Deployment guide](docs/sm70_deployment_guide.md) · [Architecture](docs/design/v2-codebase-guide-and-roadmap.md) · [Changelog](CHANGELOG.md)
+[Model validation](https://github.com/1CatAI/1CatRT/blob/v2.0.0/RELEASE.md#verification-status-matrix) · [Deployment guide](https://github.com/1CatAI/1CatRT/blob/v2.0.0/docs/sm70_deployment_guide.md) · [Architecture](docs/design/v2-codebase-guide-and-roadmap.md) · [Changelog](CHANGELOG.md)
 
-[Discord](https://discord.gg/JXg75npf3e) · [GitHub Issues](https://github.com/1CatAI/1CatRT/issues) · [Contributing](https://github.com/1CatAI/1CatRT/blob/main/CONTRIBUTING.md) · [Apache 2.0](https://github.com/1CatAI/1CatRT/blob/main/LICENSE) · [Third-party notices](https://github.com/1CatAI/1CatRT/blob/main/NOTICE)
+[Discord](https://discord.gg/JXg75npf3e) · [GitHub Issues](https://github.com/1CatAI/1CatRT/issues) · [Contributing](CONTRIBUTING.md) · [MITNC-1.0](LICENSE) · [Third-party notices](NOTICE)
+
+<!-- 1CatAI modified this guide for the 1CatRT distribution. See LICENSE and NOTICE. -->

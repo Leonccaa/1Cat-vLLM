@@ -1,4 +1,5 @@
-// SPDX-License-Identifier: Apache-2.0
+// SPDX-License-Identifier: LicenseRef-MITNC-1.0
+// Copyright (c) 2025-2026 1CatAI and contributors
 // 1Cat-vLLM 2.1.0 — 1-Byte & Random-Chunk UTF-8/Tag Streaming Regression Suite
 // across OpenAI Chat Completions, Anthropic Messages & OpenAI Responses for all tool families.
 

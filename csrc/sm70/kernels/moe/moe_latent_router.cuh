@@ -1,4 +1,5 @@
-// SPDX-License-Identifier: Apache-2.0
+// SPDX-License-Identifier: LicenseRef-MITNC-1.0
+// Copyright (c) 2025-2026 1CatAI and contributors
 // 1Cat-vLLM 2.3.0 — L2 SM70 Fused Sigmoid+Bias Top-K Router & Route Planners
 // for LatentMoE (M <= 6 ultra-low-latency 4-warp/tok + M <= 32 1-warp/tok
 // mid-batch single-CTA planner). Zero Torch/Python/getenv, lmem == 0B.

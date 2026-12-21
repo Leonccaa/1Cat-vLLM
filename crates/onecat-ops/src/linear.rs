@@ -1,4 +1,5 @@
-// SPDX-License-Identifier: Apache-2.0
+// SPDX-License-Identifier: LicenseRef-MITNC-1.0
+// Copyright (c) 2025-2026 1CatAI and contributors
 // 1Cat-vLLM 2.0.0 — Safe wrappers for SM70 FP16, FP8, NVFP4, INT8-QPN8, and INT4-QPN4 GEMM/repack ops.
 
 use std::ffi::c_void;
@@ -11,7 +12,7 @@ use onecat_sys::ffi::{
     OnecatGgmlType, OnecatNvfp4DirectPushDesc, OnecatNvfp4QkvzBaDesc, OnecatNvfp4Qpn2ExDesc,
     OnecatNvfp4Qpn2Split4Desc, OnecatStream,
 };
-use onecat_sys::{Session, check, ffi};
+use onecat_sys::{Comm, Session, check, ffi};
 
 use crate::mem::{DeviceMutPtr, DevicePtr};
 
@@ -144,6 +145,247 @@ pub fn dense_linear_ex(
     stream: OnecatStream,
 ) -> Result<()> {
     check(unsafe { ffi::onecat_dense_linear_ex(sess.raw(), desc, stream) })?;
+    Ok(())
+}
+
+pub struct DenseFp8Qpn8Chain2Args {
+    pub a_fp16: DevicePtr,
+    pub w1_codes: DevicePtr,
+    pub w1_scales: DevicePtr,
+    pub w2_codes: DevicePtr,
+    pub w2_scales: DevicePtr,
+    pub mid_fp16: DeviceMutPtr,
+    pub out_fp16: DeviceMutPtr,
+    pub ws_part_fp32: DeviceMutPtr,
+    pub ws_bytes: usize,
+    pub m: i32,
+    pub k1: i32,
+    pub n1: i32,
+    pub n2: i32,
+    pub block_n: i32,
+    pub block_k: i32,
+}
+
+#[inline]
+pub fn dense_fp8_qpn8_chain2_m8(
+    sess: &Session,
+    args: &DenseFp8Qpn8Chain2Args,
+    stream: OnecatStream,
+) -> Result<()> {
+    check(unsafe {
+        ffi::onecat_dense_fp8_qpn8_chain2_m8(
+            sess.raw(),
+            args.a_fp16.as_ptr(),
+            args.w1_codes.as_ptr(),
+            args.w1_scales.as_typed_ptr::<f32>(),
+            args.w2_codes.as_ptr(),
+            args.w2_scales.as_typed_ptr::<f32>(),
+            args.mid_fp16.as_mut_ptr(),
+            args.out_fp16.as_mut_ptr(),
+            args.ws_part_fp32.as_typed_mut_ptr::<f32>(),
+            args.ws_bytes,
+            args.m,
+            args.k1,
+            args.n1,
+            args.n2,
+            args.block_n,
+            args.block_k,
+            stream,
+        )
+    })?;
+    Ok(())
+}
+
+pub struct DenseFp8Qpn8QkvChainArgs {
+    pub x_fp16: DevicePtr,
+    pub wqa_codes: DevicePtr,
+    pub wqa_scales: DevicePtr,
+    pub wkv_codes: DevicePtr,
+    pub wkv_scales: DevicePtr,
+    pub q_norm_w_fp16: DevicePtr,
+    pub wqb_codes: DevicePtr,
+    pub wqb_scales: DevicePtr,
+    pub idx_codes: DevicePtr,
+    pub idx_scales: DevicePtr,
+    pub q_lat_fp16: DeviceMutPtr,
+    pub kv_lat_fp16: DeviceMutPtr,
+    pub q_out_fp16: DeviceMutPtr,
+    pub idx_out_fp16: DeviceMutPtr,
+    pub ws_part_fp32: DeviceMutPtr,
+    pub ws_bytes: usize,
+    pub m: i32,
+    pub block_n: i32,
+    pub block_k: i32,
+    pub norm_eps: f32,
+}
+
+#[inline]
+pub fn dense_fp8_qpn8_qkv_chain_m8(
+    sess: &Session,
+    args: &DenseFp8Qpn8QkvChainArgs,
+    stream: OnecatStream,
+) -> Result<()> {
+    check(unsafe {
+        ffi::onecat_dense_fp8_qpn8_qkv_chain_m8(
+            sess.raw(),
+            args.x_fp16.as_ptr(),
+            args.wqa_codes.as_ptr(),
+            args.wqa_scales.as_typed_ptr::<f32>(),
+            args.wkv_codes.as_ptr(),
+            args.wkv_scales.as_typed_ptr::<f32>(),
+            args.q_norm_w_fp16.as_ptr(),
+            args.wqb_codes.as_ptr(),
+            args.wqb_scales.as_typed_ptr::<f32>(),
+            args.idx_codes.as_ptr(),
+            args.idx_scales.as_typed_ptr::<f32>(),
+            args.q_lat_fp16.as_mut_ptr(),
+            args.kv_lat_fp16.as_mut_ptr(),
+            args.q_out_fp16.as_mut_ptr(),
+            args.idx_out_fp16.as_mut_ptr(),
+            args.ws_part_fp32.as_typed_mut_ptr::<f32>(),
+            args.ws_bytes,
+            args.m,
+            args.block_n,
+            args.block_k,
+            args.norm_eps,
+            stream,
+        )
+    })?;
+    Ok(())
+}
+
+#[inline]
+pub fn dense_fp8_qpn8_qkv_chain_tp8_m8(
+    sess: &Session,
+    comm: &Comm,
+    args: &DenseFp8Qpn8QkvChainArgs,
+    stream: OnecatStream,
+) -> Result<()> {
+    check(unsafe {
+        ffi::onecat_dense_fp8_qpn8_qkv_chain_sharded_m8(
+            sess.raw(),
+            comm.raw(),
+            args.x_fp16.as_ptr(),
+            args.wqa_codes.as_ptr(),
+            args.wqa_scales.as_typed_ptr::<f32>(),
+            args.wkv_codes.as_ptr(),
+            args.wkv_scales.as_typed_ptr::<f32>(),
+            args.q_norm_w_fp16.as_ptr(),
+            args.wqb_codes.as_ptr(),
+            args.wqb_scales.as_typed_ptr::<f32>(),
+            args.idx_codes.as_ptr(),
+            args.idx_scales.as_typed_ptr::<f32>(),
+            args.q_lat_fp16.as_mut_ptr(),
+            args.kv_lat_fp16.as_mut_ptr(),
+            args.q_out_fp16.as_mut_ptr(),
+            args.idx_out_fp16.as_mut_ptr(),
+            args.ws_part_fp32.as_typed_mut_ptr::<f32>(),
+            args.ws_bytes,
+            args.m,
+            args.block_n,
+            args.block_k,
+            args.norm_eps,
+            stream,
+        )
+    })?;
+    Ok(())
+}
+
+pub struct DenseFp8Qpn8Tp8ShardedAgArgs {
+    pub a_fp16: DevicePtr,
+    pub w_codes: DevicePtr,
+    pub w_scales: DevicePtr,
+    pub out_fp16: DeviceMutPtr,
+    pub ws_part_fp32: DeviceMutPtr,
+    pub ws_bytes: usize,
+    pub m: i32,
+    pub n: i32,
+    pub k: i32,
+    pub block_n: i32,
+    pub block_k: i32,
+}
+
+#[inline]
+pub fn dense_fp8_qpn8_tp8_sharded_ag_m8(
+    sess: &Session,
+    comm: &Comm,
+    args: &DenseFp8Qpn8Tp8ShardedAgArgs,
+    stream: OnecatStream,
+) -> Result<()> {
+    check(unsafe {
+        ffi::onecat_dense_fp8_qpn8_sharded_ag_m8(
+            sess.raw(),
+            comm.raw(),
+            args.a_fp16.as_ptr(),
+            args.w_codes.as_ptr(),
+            args.w_scales.as_typed_ptr::<f32>(),
+            args.out_fp16.as_mut_ptr(),
+            args.ws_part_fp32.as_typed_mut_ptr::<f32>(),
+            args.ws_bytes,
+            args.m,
+            args.n,
+            args.k,
+            args.block_n,
+            args.block_k,
+            stream,
+        )
+    })?;
+    Ok(())
+}
+
+pub struct DenseFp16CompressorTp8Args {
+    pub x_fp16: DevicePtr,
+    pub wkv_fp16: DevicePtr,
+    pub wgate_fp16: DevicePtr,
+    pub out_kv_fp32: DeviceMutPtr,
+    pub out_score_fp32: DeviceMutPtr,
+    pub ws_part_fp32: DeviceMutPtr,
+    pub ws_bytes: usize,
+    pub m: i32,
+}
+
+#[inline]
+pub fn dense_fp16_compressor_tp8_m8(
+    sess: &Session,
+    comm: &Comm,
+    args: &DenseFp16CompressorTp8Args,
+    stream: OnecatStream,
+) -> Result<()> {
+    check(unsafe {
+        ffi::onecat_dense_fp16_compressor_sharded_m8(
+            sess.raw(),
+            comm.raw(),
+            args.x_fp16.as_ptr(),
+            args.wkv_fp16.as_ptr(),
+            args.wgate_fp16.as_ptr(),
+            args.out_kv_fp32.as_typed_mut_ptr::<f32>(),
+            args.out_score_fp32.as_typed_mut_ptr::<f32>(),
+            args.ws_part_fp32.as_typed_mut_ptr::<f32>(),
+            args.ws_bytes,
+            args.m,
+            stream,
+        )
+    })?;
+    Ok(())
+}
+
+#[inline]
+pub fn dense_linear_ex_rmsnorm(
+    sess: &Session,
+    desc: &OnecatDenseLinearExDesc,
+    norm_weight_fp16: DevicePtr,
+    norm_eps: f32,
+    stream: OnecatStream,
+) -> Result<()> {
+    check(unsafe {
+        ffi::onecat_dense_linear_ex_rmsnorm(
+            sess.raw(),
+            desc,
+            norm_weight_fp16.as_ptr(),
+            norm_eps,
+            stream,
+        )
+    })?;
     Ok(())
 }
 

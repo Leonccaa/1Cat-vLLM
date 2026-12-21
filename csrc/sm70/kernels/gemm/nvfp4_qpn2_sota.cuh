@@ -1,4 +1,5 @@
-// SPDX-License-Identifier: Apache-2.0
+// SPDX-License-Identifier: LicenseRef-MITNC-1.0
+// Modified by 1CatAI. The TurboMind-derived decoder retains Apache-2.0. See NOTICE.
 // 1Cat-vLLM 2.0.0 — Internal SM70 NVFP4 QPN2 decode & Stream-K building blocks.
 // Solely owned by nvfp4_qpn2_sota.cu and nvfp4_direct_push.cu.
 // STRICT HYGIENE: Zero Torch / ATen / c10 / Python. Zero env lookups. lmem == 0.

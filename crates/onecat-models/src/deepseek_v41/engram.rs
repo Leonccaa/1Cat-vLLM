@@ -1,4 +1,5 @@
-// SPDX-License-Identifier: Apache-2.0
+// SPDX-License-Identifier: LicenseRef-MITNC-1.0
+// Copyright (c) 2025-2026 1CatAI and contributors
 // 1Cat-vLLM 2.0.0 — DeepSeek-V4.1 GPU Engram weights loader, decode, FP8 wkv, TP4 AllGather, & FP32 gate.
 
 use std::path::Path;
@@ -128,7 +129,9 @@ impl DeepseekV41Rank {
         async_bg: bool,
         stream: OnecatStream,
     ) -> Result<()> {
-        for channel in &self.engram_channels {
+        // Iterate in reverse so remote L14 (channel 1) dispatches its background RPC
+        // before local L01 (channel 0) executes its inline RAM gather copy.
+        for channel in self.engram_channels.iter().rev() {
             // Reclaim finished pinned DMA buffers before acquiring the next step's pinned slot.
             channel.dma_ring.drain_ready()?;
             let ticket = channel.host.start_fetch_for_step(
@@ -152,18 +155,32 @@ impl DeepseekV41Rank {
         Ok(())
     }
 
+    /// Completes any background Engram fetch for a single channel (`0` = L01, `1` = L14) and
+    /// enqueues its pinned H2D upload into `channel.raw` on `stream`.
+    pub fn finish_engram_channel_upload(
+        &self,
+        channel_idx: usize,
+        stream: OnecatStream,
+    ) -> Result<()> {
+        let Some(channel) = self.engram_channels.get(channel_idx) else {
+            return Ok(());
+        };
+        let pending = channel
+            .pending
+            .lock()
+            .map_err(|_| anyhow::anyhow!("Engram transfer mutex poisoned"))?
+            .take();
+        if let Some(ticket) = pending {
+            wait_engram_ticket_and_upload(&ticket, &channel.raw, &channel.dma_ring, stream)?;
+        }
+        Ok(())
+    }
+
     /// Completes any background Engram fetch queued by `prepare_*_async_engram` and enqueues
     /// the pinned H2D upload into `channel.raw` on `stream` (must run before `graph_cache.launch`).
     pub fn finish_engram_upload(&self, stream: OnecatStream) -> Result<()> {
-        for channel in &self.engram_channels {
-            let pending = channel
-                .pending
-                .lock()
-                .map_err(|_| anyhow::anyhow!("Engram transfer mutex poisoned"))?
-                .take();
-            if let Some(ticket) = pending {
-                wait_engram_ticket_and_upload(&ticket, &channel.raw, &channel.dma_ring, stream)?;
-            }
+        for idx in 0..self.engram_channels.len() {
+            self.finish_engram_channel_upload(idx, stream)?;
         }
         Ok(())
     }

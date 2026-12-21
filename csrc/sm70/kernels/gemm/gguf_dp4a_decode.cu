@@ -1,4 +1,5 @@
-// SPDX-License-Identifier: Apache-2.0
+// SPDX-License-Identifier: LicenseRef-MITNC-1.0
+// Copyright (c) 2025-2026 1CatAI and contributors
 // 1Cat-vLLM 2.1.0 — Full 15-Format Native GGUF SM70 Kernels:
 //   - onecat_gguf_quantize_q8_1  (FP16 -> 36B Q8_1 activation blocks)
 //   - onecat_dequant_gguf_to_fp16 (15-format raw GGML -> FP16)

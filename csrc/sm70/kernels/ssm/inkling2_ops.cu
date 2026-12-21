@@ -1,4 +1,5 @@
-// SPDX-License-Identifier: Apache-2.0
+// SPDX-License-Identifier: LicenseRef-MITNC-1.0
+// Copyright (c) 2025-2026 1CatAI and contributors
 // 1Cat-vLLM 2.0.0 — L2 SSM: Inkling-2 AOT SM70 Short-Conv1D & AttnRes Blend.
 // Eliminates all runtime torch.utils.cpp_extension / Triton JIT from
 // vllm/models/inkling2/sm70/ops/{sconv.py, conv_mix2.py, attn_res.py,

@@ -1,4 +1,5 @@
-// SPDX-License-Identifier: Apache-2.0
+// SPDX-License-Identifier: LicenseRef-MITNC-1.0
+// Copyright (c) 2025-2026 1CatAI and contributors
 // 1Cat-vLLM 2.0.0 — Standalone C++/CUDA Precision & Roofline Test Suite for L2
 // GEMM (FP16, NVFP4 RAW/QPN2, FP8 Block/QPN8), Norm/Activation/Embedding, and
 // MoE (Router + Fused MoE across FP8, NVFP4 RAW/QPN2, MXFP4 V41).
@@ -177,6 +178,147 @@ bool check_metrics(const char* name, const ErrorMetrics& em, double max_abs_tol,
   std::printf("[%s] %-42s max_abs=%.6f rms=%.6f cos=%.7f nans=%d\n",
               ok ? "PASS" : "FAIL", name, em.max_abs, em.rms_err, em.cosine,
               em.nan_count);
+  if (!ok) {
+    ++g_failures;
+  }
+  return ok;
+}
+
+// Error bound for one FP32 dot product as
+// moe_router_shared_up_hmma_generic_kernel forms it (moe_router_generic.cuh).
+// The hidden dimension is cut into groups of 16; group g belongs to
+// accumulator slot g % 32 (warp * 4 + quad pair), and every slot adds its
+// groups in order through HMMA steps of four products. The 32 slot sums are
+// then combined as ((q0 + q1) + (q2 + q3)) inside a warp, pairs of warps next,
+// and the four pair sums as ((S0 + S1) + (S2 + S3)). The bound follows that
+// order, with u = 2^-24:
+//  - One HMMA step (m8n8k4) adds four exact products and the running sum in a
+//    single 5-operand addition. Fasi, Higham, Mikaitis, Pranesh, "Numerical
+//    behavior of NVIDIA tensor cores", PeerJ Computer Science 7:e330 (2021),
+//    section "NVIDIA Volta tensor cores": the operands are aligned to the one
+//    with the largest magnitude, the bits shifted out are truncated (no guard
+//    bits, round towards zero), and only the final sum is normalized and
+//    truncated to 24 bits. Each of the four smaller operands therefore loses
+//    less than ulp(largest) <= 2u * M, and the final truncation loses less
+//    than ulp(result) <= 2u * |result|: error < 2u * (4M + |result|), where M
+//    is the largest operand magnitude. Turing keeps one more bit at the
+//    bottom of the accumulator (same paper, section "NVIDIA Turing tensor
+//    cores"), so the bound holds there too.
+//    The paper's tests establish this behaviour on Volta; NVIDIA does not
+//    document it, so the bound is the measured model, not a vendor guarantee.
+//  - Each combining add on the CUDA cores rounds to nearest:
+//    error <= u * |result|.
+// Valid for the aligned HMMA path (hidden % 16 == 0), which both cases below
+// take.
+struct DotAccumulation {
+  double sum = 0.0;
+  double error_bound = 0.0;
+};
+
+DotAccumulation hmma_dot_accumulation(const std::vector<double>& products) {
+  constexpr int kSlots = 32;
+  constexpr int kGroupK = 16;
+  constexpr int kStepK = 4;
+  constexpr double kFp32RoundingUnit = 1.0 / 16777216.0;
+  constexpr double kAlignedOperandsPerStep = 4.0;
+  const int groups = static_cast<int>(products.size()) / kGroupK;
+  DotAccumulation acc;
+  double slot_sum[kSlots] = {};
+  for (int slot = 0; slot < kSlots; ++slot) {
+    double run = 0.0;
+    for (int g = slot; g < groups; g += kSlots) {
+      for (int k = g * kGroupK; k < (g + 1) * kGroupK; k += kStepK) {
+        double largest = std::abs(run);
+        for (int j = 0; j < kStepK; ++j) {
+          run += products[static_cast<size_t>(k + j)];
+          largest = std::max(
+              largest, std::abs(products[static_cast<size_t>(k + j)]));
+        }
+        acc.error_bound += 2.0 * kFp32RoundingUnit *
+                           (kAlignedOperandsPerStep * largest + std::abs(run));
+      }
+    }
+    slot_sum[slot] = run;
+  }
+  const auto add = [&](double a, double b) {
+    const double r = a + b;
+    acc.error_bound += kFp32RoundingUnit * std::abs(r);
+    return r;
+  };
+  double pair_sum[kSlots / 8];
+  for (int p = 0; p < kSlots / 8; ++p) {
+    double warp_sum[2];
+    for (int w = 0; w < 2; ++w) {
+      const double* q = &slot_sum[(p * 2 + w) * 4];
+      warp_sum[w] = add(add(q[0], q[1]), add(q[2], q[3]));
+    }
+    pair_sum[p] = add(warp_sum[0], warp_sum[1]);
+  }
+  acc.sum = add(add(pair_sum[0], pair_sum[1]), add(pair_sum[2], pair_sum[3]));
+  return acc;
+}
+
+// Checks the fused shared-expert up projection, shared_out = SiLU(gate) * up
+// with gate and up the two halves of `sw` applied to `x`, element by element
+// against an FP64 reference. The kernel accumulates gate and up in FP32 (error
+// bound: hmma_dot_accumulation), rounds gate, up and the result to FP16
+// (relative error at most 2^-11 each, at most 2^-25 absolute in the subnormal
+// range) and evaluates SiLU(g) * u in FP32. The allowed error of an element
+// is these roundings carried through SiLU(g) * u to first order. It grows with
+// |SiLU(g) * u| and cannot be one absolute number for every input (outputs
+// near 20 already sit up to 0.0078 from the FP64 value by FP16 rounding
+// alone). The accumulation term is small against the FP16 terms.
+bool check_shared_up_out(const char* name, const std::vector<half>& x,
+                         const std::vector<half>& sw,
+                         const std::vector<half>& got, int tokens, int hidden,
+                         int shared_inter) {
+  constexpr double kHalfRoundingUnit = 1.0 / 2048.0;
+  constexpr double kHalfSubnormalAbs = 1.0 / 33554432.0;
+  int bad = 0, nonfinite = 0;
+  double max_abs = 0.0, worst_ratio = 0.0, max_bound = 0.0;
+  std::vector<double> prod_g(hidden), prod_u(hidden);
+  for (int t = 0; t < tokens; ++t) {
+    for (int c = 0; c < shared_inter; ++c) {
+      for (int d = 0; d < hidden; ++d) {
+        const size_t xi = static_cast<size_t>(t) * hidden + d;
+        const size_t gi = static_cast<size_t>(c) * hidden + d;
+        const size_t ui = static_cast<size_t>(c + shared_inter) * hidden + d;
+        prod_g[d] = h_to_f64(x[xi]) * h_to_f64(sw[gi]);
+        prod_u[d] = h_to_f64(x[xi]) * h_to_f64(sw[ui]);
+      }
+      const DotAccumulation gate = hmma_dot_accumulation(prod_g);
+      const DotAccumulation up = hmma_dot_accumulation(prod_u);
+      const double g = gate.sum;
+      const double u = up.sum;
+      const double sig = 1.0 / (1.0 + std::exp(-g));
+      const double silu = g * sig;
+      const double dsilu = sig * (1.0 + g * (1.0 - sig));
+      const double ref = silu * u;
+      const double bound =
+          kHalfRoundingUnit *
+              (std::abs(g * dsilu * u) + 2.0 * std::abs(silu * u)) +
+          kHalfSubnormalAbs * (std::abs(dsilu * u) + std::abs(silu) + 1.0) +
+          std::abs(dsilu * u) * gate.error_bound +
+          std::abs(silu) * up.error_bound;
+      const double value =
+          h_to_f64(got[static_cast<size_t>(t) * shared_inter + c]);
+      if (!std::isfinite(value)) {
+        ++nonfinite;
+        continue;
+      }
+      const double err = std::abs(ref - value);
+      max_abs = std::max(max_abs, err);
+      max_bound = std::max(max_bound, bound);
+      worst_ratio = std::max(worst_ratio, err / bound);
+      if (err > bound) ++bad;
+    }
+  }
+  const bool ok = nonfinite == 0 && bad == 0;
+  std::printf(
+      "[%s] %-42s max_abs=%.6f max_bound=%.6f worst err/bound=%.3f "
+      "nonfinite=%d over_bound=%d\n",
+      ok ? "PASS" : "FAIL", name, max_abs, max_bound, worst_ratio, nonfinite,
+      bad);
   if (!ok) {
     ++g_failures;
   }
@@ -1424,7 +1566,9 @@ bool test_moe_router(OnecatSession sess, OnecatStream stream) {
   }
 
   // Regression [P0-16b]: Generic `onecat_moe_router_plan_shared_up`
-  // (non-flagship dims -> exercises `moe_shared_up_silu_generic_kernel`,
+  // (non-flagship dims; H is a multiple of 16, so the shared-up projection
+  // runs `moe_router_shared_up_hmma_generic_kernel`, not the scalar
+  // `moe_shared_up_silu_generic_kernel` used for unaligned dims; also
   // `moe_router_logits_generic_kernel`, and
   // `moe_router_plan_from_logits_generic_kernel`) + 16-bit slot overflow guard.
   {
@@ -1479,23 +1623,8 @@ bool test_moe_router(OnecatSession sess, OnecatStream stream) {
     CHECK_OK(copy_d2h(got_goff, d_goff.ptr, stream));
 
     // Verify shared_out against CPU FP64 reference.
-    std::vector<double> ref_sout(got_sout.size()), got_sout64(got_sout.size());
-    for (int t = 0; t < T; ++t) {
-      for (int c = 0; c < SI; ++c) {
-        double g = 0.0, u = 0.0;
-        for (int d = 0; d < H; ++d) {
-          const double xv = h_to_f64(h_x[static_cast<size_t>(t) * H + d]);
-          g += xv * h_to_f64(h_sw[static_cast<size_t>(c) * H + d]);
-          u += xv * h_to_f64(h_sw[static_cast<size_t>(c + SI) * H + d]);
-        }
-        ref_sout[static_cast<size_t>(t) * SI + c] =
-            (g / (1.0 + std::exp(-g))) * u;
-        got_sout64[static_cast<size_t>(t) * SI + c] =
-            h_to_f64(got_sout[static_cast<size_t>(t) * SI + c]);
-      }
-    }
-    check_metrics("moe_router_plan_shared_up generic shared_out",
-                  compare_f64(ref_sout, got_sout64), 5e-3, 0.9999);
+    check_shared_up_out("moe_router_plan_shared_up generic shared_out", h_x,
+                        h_sw, got_sout, T, H, SI);
 
     // Also verify exact router_out logits produced by fused HMMA generic kernel
     // and Flash-Next multi-row-block shape (T=10, E=512, H=2560, SI=160, K=10).
@@ -1568,23 +1697,8 @@ bool test_moe_router(OnecatSession sess, OnecatStream stream) {
       CHECK_OK(copy_d2h(got_fperm, d_fperm.ptr, stream));
       CHECK_OK(copy_d2h(got_fgids, d_fgids.ptr, stream));
       CHECK_OK(copy_d2h(got_fgoff, d_fgoff.ptr, stream));
-      std::vector<double> ref_fs(got_fsout.size()), got_fs(got_fsout.size());
-      for (int t = 0; t < FT; ++t) {
-        for (int c = 0; c < FSI; ++c) {
-          double g = 0.0, u = 0.0;
-          for (int d = 0; d < FH; ++d) {
-            const double xv = h_to_f64(fx[static_cast<size_t>(t) * FH + d]);
-            g += xv * h_to_f64(fsw[static_cast<size_t>(c) * FH + d]);
-            u += xv * h_to_f64(fsw[static_cast<size_t>(c + FSI) * FH + d]);
-          }
-          ref_fs[static_cast<size_t>(t) * FSI + c] =
-              (g / (1.0 + std::exp(-g))) * u;
-          got_fs[static_cast<size_t>(t) * FSI + c] =
-              h_to_f64(got_fsout[static_cast<size_t>(t) * FSI + c]);
-        }
-      }
-      check_metrics("moe_router_plan_shared_up flash_next shared_out",
-                    compare_f64(ref_fs, got_fs), 5e-3, 0.9999);
+      check_shared_up_out("moe_router_plan_shared_up flash_next shared_out",
+                          fx, fsw, got_fsout, FT, FH, FSI);
       std::vector<double> ref_fr(got_frout.size()), got_fr(got_frout.size());
       for (int t = 0; t < FT; ++t) {
         for (int e = 0; e < FE; ++e) {
@@ -2364,7 +2478,8 @@ bool test_bf16_linear_and_dense_moe(OnecatSession sess, OnecatStream stream) {
 }
 
 // ============================================================================
-// Test 9: INT8-QPN8 WMMA (`M=16, 32, 64`, TileCols=32/16, SplitK, SplitOut, BA)
+// Test 9: INT8-QPN8 WMMA (`M=16, 32, 64`, TileCols=32/16, SplitK, SplitOut, BA) and the
+// K=1024 single-row tile (`M<=8`, split and not)
 // ============================================================================
 
 bool test_int8_qpn8_wmma(OnecatSession sess, OnecatStream stream) {
@@ -2391,6 +2506,11 @@ bool test_int8_qpn8_wmma(OnecatSession sess, OnecatStream stream) {
       {8, 1920, 2560, 0, 0, 1.0f, "int8_qpn8_gen_k M=8 odd_kb15 2560x1920"},
       {8, 2176, 1024, 0, 0, 1.0f, "int8_qpn8_gen_k M=8 odd_kb17 1024x2176"},
       {16, 1920, 2560, 0, 0, 1.0f, "int8_qpn8_wmma M=16 odd_kb15 2560x1920"},
+      // K=1024 with M<=8 is the only shape of int8_qpn8_tile16_k1024_kernel (M>=9 goes to WMMA).
+      {1, 1024, 2560, 0, 0, 1.0f, "int8_qpn8_k1024 M=1 2560x1024"},
+      {3, 1024, 1280, 0, 0, 0.5f, "int8_qpn8_k1024 M=3 1280x1024"},
+      {8, 1024, 2560, 0, 0, 1.0f, "int8_qpn8_k1024 M=8 2560x1024"},
+      {8, 1024, 1280, 512, 0, 1.0f, "int8_qpn8_k1024 M=8 split2 1280+512x1024"},
   };
 
   for (const auto& tc : cases) {
@@ -2462,6 +2582,13 @@ bool test_int8_qpn8_wmma(OnecatSession sess, OnecatStream stream) {
                          double min_cos) {
       std::vector<half> h_o(static_cast<size_t>(tc.m) * n);
       CHECK_OK(copy_d2h(h_o, d_out_ptr, stream));
+      // FNV-1a of the output bits, to compare runs against another library build byte for byte.
+      uint64_t out_hash = 1469598103934665603ull;
+      for (const half& h : h_o) {
+        out_hash = (out_hash ^ h_to_u16(h)) * 1099511628211ull;
+      }
+      std::printf("       %s output fnv1a=%016llx\n", lbl,
+                  static_cast<unsigned long long>(out_hash));
       std::vector<double> ref(h_o.size(), 0.0), got(h_o.size(), 0.0);
       for (int i = 0; i < tc.m; ++i) {
         for (int j = 0; j < n; ++j) {
@@ -2485,7 +2612,7 @@ bool test_int8_qpn8_wmma(OnecatSession sess, OnecatStream stream) {
       return false;
     if (tc.n1 > 0) {
       if (!check_mat(h_w1, d_o1.ptr, tc.n1, tc.alpha,
-                     "int8_qpn8_wmma M=64 split out1", 0.03, 0.9995))
+                     "int8_qpn8 split out1", 0.03, 0.9995))
         return false;
     }
     if (tc.ba_n > 0) {

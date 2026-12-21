@@ -1,4 +1,5 @@
-// SPDX-License-Identifier: Apache-2.0
+// SPDX-License-Identifier: LicenseRef-MITNC-1.0
+// Copyright (c) 2025-2026 1CatAI and contributors
 // 1Cat-vLLM 2.3.0 — L2 Attention: MLA FP16 Sliding Window Ring, Per-64-Group
 // Symmetric INT8 Paged Latent KV, DCP-Sharded HMMA884 Attention & FP32 LSE /
 // Sink / Inverse-RoPE Combine (SM70 Volta AOT).
@@ -265,7 +266,7 @@ __device__ __forceinline__ void mla_dcp_load_kv_tile(
   }
 }
 
-template <bool UseSplitK, bool DirectPushOut = false>
+template <bool UseSplitK, bool DirectPushOut = false, int LocalH = 16>
 __global__ __launch_bounds__(256, 2) void mla_dcp_int8_hmma_kernel(
     const __half* __restrict__ q_fp16, const __half* __restrict__ win_ring_fp16,
     const __half* __restrict__ kv_normed_fp16,
@@ -287,8 +288,10 @@ __global__ __launch_bounds__(256, 2) void mla_dcp_int8_hmma_kernel(
     int32_t phys_dummy_block, float softmax_scale, int32_t num_splits) {
   static_assert(!(UseSplitK && DirectPushOut),
                 "DirectPushOut applies only to non-SplitK direct emit");
+  static_assert(LocalH == 16 || LocalH == 8);
   using namespace nvcuda;
-  constexpr int H = 16, D = 512, KLD = D + 8, KC = 32, SLD = 20, PLD = KC + 8;
+  constexpr int H = 16, OUT_H = LocalH, D = 512, KLD = D + 8, KC = 32, SLD = 20,
+                PLD = KC + 8;
   constexpr int NT = 256, TKW = 8;
 
   extern __shared__ __align__(128) unsigned char dsm[];
@@ -335,15 +338,17 @@ __global__ __launch_bounds__(256, 2) void mla_dcp_int8_hmma_kernel(
                          s_local_win_n, s_local_comp_n);
   }
 
-  // Stage Q[16, 512] for head-group `grp` and preload `qa[4]` into registers.
+  // Stage Q[OUT_H, 512] for head-group `grp` (zero-padding rows OUT_H..15) and
+  // preload `qa[4]` into registers.
   const half* qt =
       q_fp16 +
-      (static_cast<size_t>(grp) * num_tokens + tok) * H * D;
+      (static_cast<size_t>(grp) * num_tokens + tok) * OUT_H * D;
   for (int i = tid; i < H * (D / 8); i += NT) {
     const int h = i / (D / 8);
     const int c = (i % (D / 8)) * 8;
     *reinterpret_cast<uint4*>(ks + h * KLD + c) =
-        __ldg(reinterpret_cast<const uint4*>(qt + h * D + c));
+        (h < OUT_H) ? __ldg(reinterpret_cast<const uint4*>(qt + h * D + c))
+                    : make_uint4(0u, 0u, 0u, 0u);
   }
   if (tid < H) {
     run_m[tid] = -1e30f;
@@ -365,7 +370,7 @@ __global__ __launch_bounds__(256, 2) void mla_dcp_int8_hmma_kernel(
     if constexpr (UseSplitK) {
       const size_t sidx =
           (static_cast<size_t>(grp) * num_tokens + tok) * num_splits + split_id;
-      if (tid < H) split_lse_fp32[sidx * H + tid] = -1e30f;
+      if (tid < OUT_H) split_lse_fp32[sidx * OUT_H + tid] = -1e30f;
     } else if constexpr (DirectPushOut) {
       auto* out_slot = reinterpret_cast<__half*>(
           static_cast<uint8_t*>(mla_pick4(grp, peers.out)) +
@@ -373,15 +378,15 @@ __global__ __launch_bounds__(256, 2) void mla_dcp_int8_hmma_kernel(
       auto* lse_slot = reinterpret_cast<float*>(
           reinterpret_cast<uint8_t*>(mla_pick4(grp, peers.lse)) +
           static_cast<int64_t>(dcp_rank) * peer_stride_bytes);
-      if (tid < H) {
-        float* ls = lse_slot + static_cast<size_t>(tok) * H + tid;
+      if (tid < OUT_H) {
+        float* ls = lse_slot + static_cast<size_t>(tok) * OUT_H + tid;
         if (grp != dcp_rank) mla_st_cg_f32(ls, -1e30f);
         else *ls = -1e30f;
       }
       uint4* o_tok = reinterpret_cast<uint4*>(
-          out_slot + static_cast<size_t>(tok) * H * D);
+          out_slot + static_cast<size_t>(tok) * OUT_H * D);
       const uint4 z = make_uint4(0u, 0u, 0u, 0u);
-      for (int i = tid; i < H * (D / 8); i += NT) {
+      for (int i = tid; i < OUT_H * (D / 8); i += NT) {
         if (grp != dcp_rank) mla_st_cg_v4(o_tok + i, z);
         else o_tok[i] = z;
       }
@@ -392,9 +397,9 @@ __global__ __launch_bounds__(256, 2) void mla_dcp_int8_hmma_kernel(
       auto* lse_slot = reinterpret_cast<float*>(
           reinterpret_cast<uint8_t*>(lse_local_fp32) +
           static_cast<int64_t>(grp) * peer_stride_bytes);
-      if (tid < H) lse_slot[static_cast<size_t>(tok) * H + tid] = -1e30f;
-      __half* o_tok = out_slot + static_cast<size_t>(tok) * H * D;
-      for (int i = tid; i < H * (D / 8); i += NT) {
+      if (tid < OUT_H) lse_slot[static_cast<size_t>(tok) * OUT_H + tid] = -1e30f;
+      __half* o_tok = out_slot + static_cast<size_t>(tok) * OUT_H * D;
+      for (int i = tid; i < OUT_H * (D / 8); i += NT) {
         reinterpret_cast<uint4*>(o_tok)[i] = make_uint4(0u, 0u, 0u, 0u);
       }
     }
@@ -568,8 +573,8 @@ __global__ __launch_bounds__(256, 2) void mla_dcp_int8_hmma_kernel(
   if constexpr (UseSplitK) {
     const size_t sidx =
         (static_cast<size_t>(grp) * num_tokens + tok) * num_splits + split_id;
-    o_dst = split_o_fp16 + sidx * H * D;
-    lse_dst = split_lse_fp32 + sidx * H;
+    o_dst = split_o_fp16 + sidx * OUT_H * D;
+    lse_dst = split_lse_fp32 + sidx * OUT_H;
   } else if constexpr (DirectPushOut) {
     auto* out_slot = reinterpret_cast<__half*>(
         static_cast<uint8_t*>(mla_pick4(grp, peers.out)) +
@@ -577,8 +582,8 @@ __global__ __launch_bounds__(256, 2) void mla_dcp_int8_hmma_kernel(
     auto* lse_slot = reinterpret_cast<float*>(
         reinterpret_cast<uint8_t*>(mla_pick4(grp, peers.lse)) +
         static_cast<int64_t>(dcp_rank) * peer_stride_bytes);
-    o_dst = out_slot + static_cast<size_t>(tok) * H * D;
-    lse_dst = lse_slot + static_cast<size_t>(tok) * H;
+    o_dst = out_slot + static_cast<size_t>(tok) * OUT_H * D;
+    lse_dst = lse_slot + static_cast<size_t>(tok) * OUT_H;
   } else {
     auto* out_slot = reinterpret_cast<__half*>(
         static_cast<uint8_t*>(out_local_fp16) +
@@ -586,10 +591,10 @@ __global__ __launch_bounds__(256, 2) void mla_dcp_int8_hmma_kernel(
     auto* lse_slot = reinterpret_cast<float*>(
         reinterpret_cast<uint8_t*>(lse_local_fp32) +
         static_cast<int64_t>(grp) * peer_stride_bytes);
-    o_dst = out_slot + static_cast<size_t>(tok) * H * D;
-    lse_dst = lse_slot + static_cast<size_t>(tok) * H;
+    o_dst = out_slot + static_cast<size_t>(tok) * OUT_H * D;
+    lse_dst = lse_slot + static_cast<size_t>(tok) * OUT_H;
   }
-  if (tid < H) {
+  if (tid < OUT_H) {
     const float lv = run_l[tid];
     const float lse_v = (lv > 0.0f) ? (run_m[tid] + logf(lv)) : -1e30f;
     if constexpr (DirectPushOut) {
@@ -610,7 +615,7 @@ __global__ __launch_bounds__(256, 2) void mla_dcp_int8_hmma_kernel(
     for (int i = 0; i < 8; ++i) oacc[ti].x[i] *= invl[i];
     wmma::store_matrix_sync(stg, oacc[ti], 16, wmma::mem_row_major);
     __syncwarp();
-    for (int i = lane; i < 128; i += 32) {
+    for (int i = lane; i < OUT_H * 8; i += 32) {
       const int r = i >> 3;
       const int c2 = (i & 7) * 2;
       *reinterpret_cast<half2*>(o_write + r * D + tile * 16 + c2) =
@@ -622,7 +627,7 @@ __global__ __launch_bounds__(256, 2) void mla_dcp_int8_hmma_kernel(
     __syncthreads();
     const uint4* src_v = reinterpret_cast<const uint4*>(o_write);
     uint4* dst_v = reinterpret_cast<uint4*>(o_dst);
-    for (int i = tid; i < H * (D / 8); i += NT) {
+    for (int i = tid; i < OUT_H * (D / 8); i += NT) {
       const uint4 v = src_v[i];
       if (grp != dcp_rank) mla_st_cg_v4(dst_v + i, v);
       else dst_v[i] = v;
@@ -631,14 +636,15 @@ __global__ __launch_bounds__(256, 2) void mla_dcp_int8_hmma_kernel(
 }
 
 
-template <bool DirectPushOut = false>
+template <bool DirectPushOut = false, int LocalH = 16>
 __global__ __launch_bounds__(64, 8) void mla_dcp_splitk_reduce_kernel(
     const __half* __restrict__ split_o_fp16,
     const float* __restrict__ split_lse_fp32, void* __restrict__ out_local_fp16,
     float* __restrict__ lse_local_fp32, MlaP2pPeers4 peers,
     int64_t peer_stride_bytes, int32_t num_tokens, int32_t dcp_size,
     int32_t dcp_rank, int32_t num_splits) {
-  constexpr int H = 16;
+  static_assert(LocalH == 16 || LocalH == 8);
+  constexpr int H = LocalH;
   constexpr int D = 512;
   __shared__ float s_w[16];
   __shared__ float s_inv_z;
@@ -839,6 +845,8 @@ constexpr int kDynSmemHmma16 = static_cast<int>(
     sizeof(half) * (16 * 40));
 std::atomic<uint32_t> g_smem_mask_hmma0{0u};
 std::atomic<uint32_t> g_smem_mask_hmma1{0u};
+std::atomic<uint32_t> g_smem_mask_hmma0_h8{0u};
+std::atomic<uint32_t> g_smem_mask_hmma1_h8{0u};
 std::atomic<uint32_t> g_smem_mask_hmma_p2p{0u};
 
 }  // namespace
@@ -1064,7 +1072,8 @@ OnecatStatus onecat_attn_mla_dcp_int8(OnecatSession sess,
   const int32_t dcp_size = (desc->dcp_size > 0) ? desc->dcp_size : 1;
   if (!desc->q_fp16 || !desc->win_ring_fp16 || !desc->token_to_seq ||
       !desc->query_start_loc || !desc->state_slots || !desc->positions ||
-      !desc->out_local_fp16 || !desc->lse_local_fp32 || desc->local_q_heads != 16 ||
+      !desc->out_local_fp16 || !desc->lse_local_fp32 ||
+      (desc->local_q_heads != 16 && desc->local_q_heads != 8) ||
       desc->head_dim != 512 || desc->block_size <= 0 || desc->window_size <= 0 ||
       desc->win_ring_len <= 0 || (desc->ratio != 0 && desc->ratio != 1 && desc->ratio != 2) ||
       (desc->ratio > 0 && (!desc->block_table || desc->max_blocks_per_seq <= 0)) ||
@@ -1080,60 +1089,67 @@ OnecatStatus onecat_attn_mla_dcp_int8(OnecatSession sess,
     return onecat::detail::check_cuda(dev_guard.err, "onecat_attn_mla_dcp_int8");
   cudaStream_t cu_stream = onecat::detail::unwrap_stream(stream);
   const int32_t dcp_mask = dcp_size - 1, dcp_shift = mla_dcp_pow2_shift(dcp_size);
+  const size_t local_h = static_cast<size_t>(desc->local_q_heads);
   int32_t num_splits = 1;
   const int32_t base_ctas = desc->num_tokens * dcp_size;
   if (desc->ratio > 0 && base_ctas < 64 && desc->workspace != nullptr) {
     const int32_t desired = (base_ctas <= 8) ? 8 : ((base_ctas <= 32) ? 4 : 2);
     const size_t total_slots = static_cast<size_t>(base_ctas) * desired;
-    const size_t lse_bytes = ((total_slots * 16u * sizeof(float) + 255u) & ~size_t(255u));
-    if (lse_bytes + total_slots * 16u * 512u * sizeof(__half) <= desc->workspace_bytes)
+    const size_t lse_bytes = ((total_slots * local_h * sizeof(float) + 255u) & ~size_t(255u));
+    if (lse_bytes + total_slots * local_h * 512u * sizeof(__half) <= desc->workspace_bytes)
       num_splits = desired;
   }
   const uint32_t dev_bit = (target_dev >= 0 && target_dev < 32) ? (1u << target_dev) : 0u;
-  if (num_splits == 1 && dcp_size == 4 && desc->num_tokens >= 16) {
+  if (num_splits == 1 && desc->local_q_heads == 16 && dcp_size == 4 && desc->num_tokens >= 16) {
     return launch_mla_dcp_fused64_local(desc, target_dev, dcp_size, dcp_mask,
                                         dcp_shift, cu_stream);
   }
   const MlaP2pPeers4 empty_peers{};
-  if (num_splits > 1) {
-    mla_ensure_max_smem(mla_dcp_int8_hmma_kernel<true, false>, g_smem_mask_hmma1, dev_bit, kDynSmemHmma16);
-    const size_t total_slots = static_cast<size_t>(base_ctas) * num_splits;
-    const size_t lse_bytes = ((total_slots * 16u * sizeof(float) + 255u) & ~size_t(255u));
-    auto* ws = static_cast<uint8_t*>(desc->workspace);
-    auto* split_lse = reinterpret_cast<float*>(ws);
-    auto* split_o = reinterpret_cast<__half*>(ws + lse_bytes);
-    const dim3 grid(static_cast<unsigned int>(desc->num_tokens),
-                    static_cast<unsigned int>(dcp_size), static_cast<unsigned int>(num_splits));
-    mla_dcp_int8_hmma_kernel<true, false><<<grid, 256, kDynSmemHmma16, cu_stream>>>(
+  auto launch_local = [&]<int LocalH>() -> OnecatStatus {
+    auto& mask_sk = (LocalH == 8) ? g_smem_mask_hmma1_h8 : g_smem_mask_hmma1;
+    auto& mask_no = (LocalH == 8) ? g_smem_mask_hmma0_h8 : g_smem_mask_hmma0;
+    if (num_splits > 1) {
+      mla_ensure_max_smem(mla_dcp_int8_hmma_kernel<true, false, LocalH>, mask_sk, dev_bit, kDynSmemHmma16);
+      const size_t total_slots = static_cast<size_t>(base_ctas) * num_splits;
+      const size_t lse_bytes = ((total_slots * static_cast<size_t>(LocalH) * sizeof(float) + 255u) & ~size_t(255u));
+      auto* ws = static_cast<uint8_t*>(desc->workspace);
+      auto* split_lse = reinterpret_cast<float*>(ws);
+      auto* split_o = reinterpret_cast<__half*>(ws + lse_bytes);
+      const dim3 grid(static_cast<unsigned int>(desc->num_tokens),
+                      static_cast<unsigned int>(dcp_size), static_cast<unsigned int>(num_splits));
+      mla_dcp_int8_hmma_kernel<true, false, LocalH><<<grid, 256, kDynSmemHmma16, cu_stream>>>(
+          static_cast<const __half*>(desc->q_fp16), static_cast<const __half*>(desc->win_ring_fp16),
+          static_cast<const __half*>(desc->kv_normed_fp16), static_cast<const int8_t*>(desc->comp_cache_i8),
+          desc->comp_scales_fp32, desc->block_table, desc->token_to_seq, desc->query_start_loc,
+          desc->state_slots, desc->positions, desc->topk_indices, desc->out_local_fp16,
+          desc->lse_local_fp32, split_o, split_lse, empty_peers, desc->peer_stride_bytes,
+          desc->num_tokens, desc->token_offset, desc->max_blocks_per_seq, desc->block_size,
+          desc->ratio, desc->window_size, desc->win_ring_len, desc->topk, dcp_size, dcp_mask,
+          dcp_shift, desc->dcp_rank, desc->virtual_dummy_block, desc->phys_dummy_block,
+          desc->softmax_scale, num_splits);
+      OnecatStatus st = onecat::detail::check_cuda(cudaGetLastError(), "onecat_attn_mla_dcp_int8(splitk)");
+      if (st != ONECAT_OK) return st;
+      mla_dcp_splitk_reduce_kernel<false, LocalH><<<dim3(static_cast<unsigned int>(base_ctas), static_cast<unsigned int>(LocalH)), 64, 0, cu_stream>>>(
+          split_o, split_lse, desc->out_local_fp16, desc->lse_local_fp32, empty_peers,
+          desc->peer_stride_bytes, desc->num_tokens, dcp_size, desc->dcp_rank, num_splits);
+      return onecat::detail::check_cuda(cudaGetLastError(), "onecat_attn_mla_dcp_int8(reduce)");
+    }
+    mla_ensure_max_smem(mla_dcp_int8_hmma_kernel<false, false, LocalH>, mask_no, dev_bit, kDynSmemHmma16);
+    const dim3 grid(static_cast<unsigned int>(desc->num_tokens), static_cast<unsigned int>(dcp_size));
+    mla_dcp_int8_hmma_kernel<false, false, LocalH><<<grid, 256, kDynSmemHmma16, cu_stream>>>(
         static_cast<const __half*>(desc->q_fp16), static_cast<const __half*>(desc->win_ring_fp16),
         static_cast<const __half*>(desc->kv_normed_fp16), static_cast<const int8_t*>(desc->comp_cache_i8),
         desc->comp_scales_fp32, desc->block_table, desc->token_to_seq, desc->query_start_loc,
         desc->state_slots, desc->positions, desc->topk_indices, desc->out_local_fp16,
-        desc->lse_local_fp32, split_o, split_lse, empty_peers, desc->peer_stride_bytes,
+        desc->lse_local_fp32, nullptr, nullptr, empty_peers, desc->peer_stride_bytes,
         desc->num_tokens, desc->token_offset, desc->max_blocks_per_seq, desc->block_size,
         desc->ratio, desc->window_size, desc->win_ring_len, desc->topk, dcp_size, dcp_mask,
         dcp_shift, desc->dcp_rank, desc->virtual_dummy_block, desc->phys_dummy_block,
-        desc->softmax_scale, num_splits);
-    OnecatStatus st = onecat::detail::check_cuda(cudaGetLastError(), "onecat_attn_mla_dcp_int8(splitk)");
-    if (st != ONECAT_OK) return st;
-    mla_dcp_splitk_reduce_kernel<false><<<dim3(static_cast<unsigned int>(base_ctas), 16u), 64, 0, cu_stream>>>(
-        split_o, split_lse, desc->out_local_fp16, desc->lse_local_fp32, empty_peers,
-        desc->peer_stride_bytes, desc->num_tokens, dcp_size, desc->dcp_rank, num_splits);
-    return onecat::detail::check_cuda(cudaGetLastError(), "onecat_attn_mla_dcp_int8(reduce)");
-  }
-  mla_ensure_max_smem(mla_dcp_int8_hmma_kernel<false, false>, g_smem_mask_hmma0, dev_bit, kDynSmemHmma16);
-  const dim3 grid(static_cast<unsigned int>(desc->num_tokens), static_cast<unsigned int>(dcp_size));
-  mla_dcp_int8_hmma_kernel<false, false><<<grid, 256, kDynSmemHmma16, cu_stream>>>(
-      static_cast<const __half*>(desc->q_fp16), static_cast<const __half*>(desc->win_ring_fp16),
-      static_cast<const __half*>(desc->kv_normed_fp16), static_cast<const int8_t*>(desc->comp_cache_i8),
-      desc->comp_scales_fp32, desc->block_table, desc->token_to_seq, desc->query_start_loc,
-      desc->state_slots, desc->positions, desc->topk_indices, desc->out_local_fp16,
-      desc->lse_local_fp32, nullptr, nullptr, empty_peers, desc->peer_stride_bytes,
-      desc->num_tokens, desc->token_offset, desc->max_blocks_per_seq, desc->block_size,
-      desc->ratio, desc->window_size, desc->win_ring_len, desc->topk, dcp_size, dcp_mask,
-      dcp_shift, desc->dcp_rank, desc->virtual_dummy_block, desc->phys_dummy_block,
-      desc->softmax_scale, 1);
-  return onecat::detail::check_cuda(cudaGetLastError(), "onecat_attn_mla_dcp_int8");
+        desc->softmax_scale, 1);
+    return onecat::detail::check_cuda(cudaGetLastError(), "onecat_attn_mla_dcp_int8");
+  };
+  return (desc->local_q_heads == 8) ? launch_local.template operator()<8>()
+                                    : launch_local.template operator()<16>();
 }
 
 OnecatStatus onecat_attn_mla_dcp_combine_invrope(const OnecatMlaDcpCombineDesc* desc,

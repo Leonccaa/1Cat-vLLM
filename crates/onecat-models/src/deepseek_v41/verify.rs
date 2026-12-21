@@ -1,4 +1,5 @@
-// SPDX-License-Identifier: Apache-2.0
+// SPDX-License-Identifier: LicenseRef-MITNC-1.0
+// Copyright (c) 2025-2026 1CatAI and contributors
 // 1Cat-vLLM 2.0.0 — DeepSeek-V4.1 6-token speculative verify capture/replay, C2 rollback, & KV block copy.
 
 use anyhow::Result;
@@ -400,7 +401,10 @@ impl DeepseekV41Rank {
         }
 
         if !cross_pairs.is_empty() {
-            let tp_comm = require_comm(comm, "DCP cross-rank KV block copy")?;
+            let tp_comm = require_comm(
+                self.dcp_comm.as_ref().or(comm),
+                "DCP cross-rank KV block copy",
+            )?;
             let ws_mut = DeviceMutPtr::from_buf(&self.d_workspace);
             let ws_ptr = DevicePtr::from_buf(&self.d_workspace);
             for (svb, dvb) in cross_pairs {

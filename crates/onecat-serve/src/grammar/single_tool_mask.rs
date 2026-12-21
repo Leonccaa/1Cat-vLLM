@@ -1,4 +1,5 @@
-// SPDX-License-Identifier: Apache-2.0
+// SPDX-License-Identifier: LicenseRef-MITNC-1.0
+// Copyright (c) 2025-2026 1CatAI and contributors
 // 1Cat-vLLM 2.3.0 — Lightweight zero-BPE-distortion SingleToolStopMask for
 // `tool_choice: "auto"` + `parallel_tool_calls: false`.
 
