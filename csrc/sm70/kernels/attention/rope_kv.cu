@@ -679,13 +679,14 @@ __global__ __launch_bounds__(32, 16) void qk_norm_rope_kv_write_warp_fast_kernel
         static_cast<int64_t>(slot) * num_kv_heads + head_idx;
     const int64_t kv_base = slot_head_idx * kHeadDim;
     if constexpr (kCodec == ONECAT_KV_FP16) {
-      auto* dst = static_cast<__half*>(cache) + kv_base + lane * kElems;
+      // Index both FP16 outputs as uint4 from the aligned cache base. Going
+      // through half* produced four strided 32-bit stores on SM70.
       if constexpr (kElems == 8) {
         const half2 h0 = __floats2half2_rn(vals[0], vals[1]);
         const half2 h1 = __floats2half2_rn(vals[2], vals[3]);
         const half2 h2 = __floats2half2_rn(vals[4], vals[5]);
         const half2 h3 = __floats2half2_rn(vals[6], vals[7]);
-        *reinterpret_cast<uint4*>(dst) =
+        static_cast<uint4*>(cache)[slot_head_idx * warpSize + lane] =
             make_uint4(*reinterpret_cast<const uint32_t*>(&h0),
                        *reinterpret_cast<const uint32_t*>(&h1),
                        *reinterpret_cast<const uint32_t*>(&h2),
@@ -693,6 +694,7 @@ __global__ __launch_bounds__(32, 16) void qk_norm_rope_kv_write_warp_fast_kernel
       } else {
         const half2 h0 = __floats2half2_rn(vals[0], vals[1]);
         const half2 h1 = __floats2half2_rn(vals[2], vals[3]);
+        auto* dst = static_cast<__half*>(cache) + kv_base + lane * kElems;
         *reinterpret_cast<uint2*>(dst) =
             make_uint2(*reinterpret_cast<const uint32_t*>(&h0),
                        *reinterpret_cast<const uint32_t*>(&h1));
@@ -793,13 +795,14 @@ __global__ __launch_bounds__(32, 16) void qk_norm_rope_kv_write_warp_fast_kernel
         v + (static_cast<int64_t>(tok) * num_kv_heads + head_idx) * kHeadDim +
         lane * kElems;
     if constexpr (kCodec == ONECAT_KV_FP16) {
-      const int64_t kv_base =
-          (static_cast<int64_t>(slot) * num_kv_heads + head_idx) * kHeadDim;
-      auto* dst = static_cast<__half*>(v_cache) + kv_base + lane * kElems;
+      const int64_t slot_head_idx =
+          static_cast<int64_t>(slot) * num_kv_heads + head_idx;
       if constexpr (kElems == 8) {
-        *reinterpret_cast<uint4*>(dst) =
+        static_cast<uint4*>(v_cache)[slot_head_idx * warpSize + lane] =
             __ldg(reinterpret_cast<const uint4*>(v_src));
       } else {
+        auto* dst = static_cast<__half*>(v_cache) +
+                    slot_head_idx * kHeadDim + lane * kElems;
         *reinterpret_cast<uint2*>(dst) =
             __ldg(reinterpret_cast<const uint2*>(v_src));
       }
