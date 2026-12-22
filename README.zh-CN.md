@@ -372,14 +372,14 @@ Qwen4-35B-A3B NVFP4 搭配 DFlash2，上下文从 8K 增至 512K，每轮解码�
 
 ## 加入社区
 
-扫码加入 **1CatRT 交流群 10**，或[加入 1CatAI 官方 Discord](https://discord.gg/JXg75npf3e)，交流 V100 部署与模型适配。群码失效后，可添加微信 `YM_isi`，备注 **1CatRT** 获取邀请。
+扫码加入 **1CatRT 交流群 11**，或[加入 1CatAI 官方 Discord](https://discord.gg/JXg75npf3e)，交流 V100 部署与模型适配。群码失效后，可添加微信 `YM_isi`，备注 **1CatRT** 获取邀请。
 
 <table align="center">
 <tr>
 <td align="center" width="50%" valign="top">
-<b>1CatRT 交流群 10</b><br>
-<a href="docs/assets/wechat-group-qr-10-20261218.jpg"><img src="docs/assets/wechat-group-qr-10-20261218.jpg" alt="1CatRT 交流群 10 微信二维码" width="206"></a><br>
-<sub>请在 2026 年 12 月 25 日前扫码</sub>
+<b>1CatRT 交流群 11</b><br>
+<a href="docs/assets/wechat-group-qr-11-20261222.png"><img src="docs/assets/wechat-group-qr-11-20261222.png" alt="1CatRT 交流群 11 微信二维码" width="206"></a><br>
+<sub>请在 2026 年 12 月 29 日前扫码</sub>
 </td>
 <td align="center" width="50%" valign="top">
 <b>1CatAI 官方 Discord</b><br>
