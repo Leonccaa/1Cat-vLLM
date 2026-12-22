@@ -23,6 +23,31 @@ use super::host_state_slab::HostStateSlab;
 use super::sampler::SamplerBuffers;
 use super::types::{OverlapRankState, RankInitReport};
 
+// Each local communicator probes its own peer mesh. Check the main group
+// before allocating rank KV, and the second group before creating lane runners.
+pub(super) fn local_comms(
+    sessions: &[Session],
+    plan: &mut SM70ExecutionPlan,
+    role: &str,
+) -> Result<Vec<Option<Comm>>> {
+    if sessions.len() == 1 {
+        return Ok(vec![None]);
+    }
+    let comms = Comm::create_local_p2p(sessions)?;
+    if plan.prefill_lane.enabled
+        && !plan.nvlink_full_mesh
+        && !comms.iter().all(Comm::has_direct_p2p)
+    {
+        warn!(
+            role,
+            "Skipping PCIe Prefill Lane without verified direct P2P"
+        );
+        plan.prefill_lane
+            .disable(format!("{role} communicator lacks direct PCIe P2P"));
+    }
+    Ok(comms.into_iter().map(Some).collect())
+}
+
 pub(super) const MTP_GRAPH_BUCKETS: [usize; 10] = [1, 2, 4, 6, 8, 12, 16, 24, 32, 64];
 
 /// Persistent per-rank CUDA session, NCCL comm, and synchronization primitives kept across Sleep/Wake.

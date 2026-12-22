@@ -133,7 +133,7 @@ impl PrefillLanePlan {
             ))
         } else if tp_size > 1 && !all_p2p {
             Some(format!(
-                "TP={tp_size} Prefill Lane requires full-mesh NVLink P2P topology"
+                "TP={tp_size} Prefill Lane requires full-mesh NVLink P2P or an eligible opt-in PCIe lane"
             ))
         } else if free_vram_bytes < min_required_free {
             Some(format!(
@@ -201,13 +201,31 @@ impl PrefillLanePlan {
         nvlink_full_mesh: bool,
         post_weights_free_vram_bytes: u64,
     ) -> Self {
+        Self::resolve_for_transport(
+            config,
+            first_gpu,
+            model_cfg,
+            nvlink_full_mesh,
+            false,
+            post_weights_free_vram_bytes,
+        )
+    }
+
+    pub(crate) fn resolve_for_transport(
+        config: &EngineConfig,
+        first_gpu: &DeviceInfo,
+        model_cfg: &ModelConfig,
+        nvlink_full_mesh: bool,
+        pcie_lane: bool,
+        post_weights_free_vram_bytes: u64,
+    ) -> Self {
         let mut plan = Self::resolve(
             first_gpu.sm_count,
             first_gpu.sm_major,
             first_gpu.sm_minor,
             post_weights_free_vram_bytes,
             config.tp_size,
-            nvlink_full_mesh,
+            nvlink_full_mesh || pcie_lane,
             config.max_concurrency,
             true,
         );
@@ -318,7 +336,8 @@ impl PrefillLanePlan {
                         "insufficient SMs ({}) for 64-SM Qwen4 HC Main Decode + Prefill Lane split",
                         plan.full_sms
                     ));
-                } else if max_lane_aligned < MIN_QWEN4_LANE_SMS {
+                } else if max_lane_aligned < MIN_QWEN4_LANE_SMS && !pcie_lane {
+                    // Only an eligible PCIe opt-in trades long-prompt latency for decode continuity.
                     // V100-80SM leaves 16 SMs for the lane. 4x V100-SXM2-32GB, Qwen4-35B-A3B +
                     // DFlash2, replayed agent traffic: a cold long prompt's first token went from
                     // p50 7.9 s / p95 21 s (16-SM lane, 512-token chunks) to p50 3.1 s / p95 7.5 s
@@ -334,6 +353,9 @@ impl PrefillLanePlan {
                     ));
                 } else if plan.restricted_sms > max_lane_aligned {
                     plan.restricted_sms = max_lane_aligned;
+                    if plan.restricted_sms < MIN_QWEN4_LANE_SMS {
+                        plan.chunk_restricted = plan.chunk_restricted.min(512);
+                    }
                 }
             }
         } else if plan.enabled && model_cfg.family == ModelFamily::Mistral5 {

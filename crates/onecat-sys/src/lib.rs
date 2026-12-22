@@ -1010,6 +1010,11 @@ impl Comm {
     }
 
     #[inline]
+    pub fn has_direct_p2p(&self) -> bool {
+        unsafe { ffi::onecat_comm_has_direct_p2p(self.raw) }
+    }
+
+    #[inline]
     pub fn has_nvlink_p2p(&self) -> bool {
         unsafe { ffi::onecat_comm_has_nvlink_p2p(self.raw) }
     }

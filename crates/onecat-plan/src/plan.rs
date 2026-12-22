@@ -549,26 +549,27 @@ impl SM70ExecutionPlan {
         } else {
             0
         };
-
         let dcp_size = if enable_dcp {
             Self::resolve_default_dcp_size(model_cfg, config.tp_size)
         } else {
             1
         };
-
         // 5. Exact per-rank VRAM budget, Mini-PD Prefill Lane, and VRAM-aware concurrency.
         let first = selected_hw[0];
-        let spec_budget = (accel.spec.policy, mtp_steps);
         let budget = resolve_budget_and_concurrency(
             &effective,
             model_cfg,
             first,
-            crate::lane_policy::LanePolicy {
+            crate::lane_policy::LanePolicy::for_plan(
+                &effective,
+                model_cfg,
+                &selected_hw,
                 nvlink_full_mesh,
-                compact: scheduler.compact_prefill_lane,
-                enabled: scheduler.prefill_lane,
-            },
-            spec_budget,
+                dcp_size,
+                accel.spec.policy,
+                &scheduler,
+            ),
+            (accel.spec.policy, mtp_steps),
             (scheduler.prefix_state_vram_ratio, scheduler.qsa_index),
             dcp_size,
             min_total_vram,

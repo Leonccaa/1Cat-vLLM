@@ -581,3 +581,14 @@ fn invalid_short_prompt_flag_combinations_are_startup_errors() {
         }
     }
 }
+
+#[test]
+fn pcie_prefill_lane_is_opt_in_on_every_scheduler_command() {
+    for cmd in ["plan", "bench", "serve"] {
+        assert!(!scheduler_policy_of(cmd, &[]).unwrap().pcie_prefill_lane);
+        let opt = scheduler_policy_of(cmd, &["--pcie-prefill-lane"]).unwrap();
+        assert!(opt.prefill_lane && opt.pcie_prefill_lane);
+        assert!(!opt.compact_prefill_lane);
+        assert!(scheduler_policy_of(cmd, &["--pcie-prefill-lane", "--no-prefill-lane"]).is_err());
+    }
+}

@@ -57,6 +57,14 @@ Qwen4 的稀疏注意力（QSA）用一份压缩索引挑选要读的历史页�
 
 该选项与 `--kv-codec` 相互独立，启动后不会切换。分片要求模型带 QSA 索引且 KV 块为 16 token，不满足时启动失败并说明原因。两种分片都会改变选页的通信和耗时，部署前请用自己的负载比较速度和输出质量。
 
+#### PCIe 上的 Mini-PD（实验选项）
+
+四张 V100 32GB 运行 Flash-Next NVFP4（TP4、PP1、DCP2、INT8 KV、原生 MTP，无 DFlash2）时，可给 `onecat plan`、`onecat bench` 或 `onecat serve` 加 `--pcie-prefill-lane`。该选项默认关闭，适用于缺少完整 NVLink 互联的机器，自动使用紧凑分区。完整 NVLink 互联仍按原规则规划。升级时请同步更新 Rust 程序和 SM70 库。默认在主流预填。显式开启后才允许使用 16 个 SM 的预填通道。此开关与 `--no-prefill-lane` 互斥。
+
+`plan` 只做预算。启动时，主通信器和独立预填通信器都必须通过全卡两两直连验证。任一通信器回退到主机映射，服务就只用主路径。若第二次探测才回退，KV 池已分配，容量保持不变。检查日志中两次 `using verified direct PCIe P2P collectives` 和 rank 0 的 `hardware-disjoint SM partitions ready`。PCIe 直连不会启用 NVLink 专用融合。
+
+此选项适合优先保障后台流式输出连续性的场景。分区会减少可用 KV 容量，解码繁忙时长提示的首 token 等待时间可能明显增加。比较时请同时记录实际可用 KV、长提示耗时和后台输出停顿。
+
 ### 2. Qwen3.8-27B-NVFP4（内置 MTP-4，4×V100）
 
 ```bash

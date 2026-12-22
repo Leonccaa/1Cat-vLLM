@@ -54,6 +54,10 @@ pub(crate) struct SchedulerCliArgs {
     /// pieces; needs --short-prompt-chunk.
     #[arg(long)]
     pub(crate) short_prompt_threshold: Option<usize>,
+    /// Try a compact Flash-Next TP4 lane on PCIe. Requires verified direct GPU
+    /// peer access on both communicators at startup.
+    #[arg(long, conflicts_with = "no_prefill_lane")]
+    pub(crate) pcie_prefill_lane: bool,
 }
 
 impl SchedulerCliArgs {
@@ -91,6 +95,7 @@ impl SchedulerCliArgs {
                 self.short_prompt_chunk,
                 self.short_prompt_threshold,
             )?,
+            pcie_prefill_lane: self.pcie_prefill_lane,
         };
         cfg.validate()?;
         Ok(cfg)

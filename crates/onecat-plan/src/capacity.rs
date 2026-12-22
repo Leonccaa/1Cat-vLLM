@@ -388,7 +388,14 @@ impl SM70ExecutionPlan {
             self.prefill_chunk,
             self.enable_prefix_cache,
             k.sampler,
-            self.prefill_lane.summary_line(),
+            if self.prefill_lane.enabled && !self.nvlink_full_mesh {
+                format!(
+                    "{} (requires direct PCIe P2P at startup)",
+                    self.prefill_lane.summary_line()
+                )
+            } else {
+                self.prefill_lane.summary_line()
+            },
             self.accel.format_matrix(),
         )
     }

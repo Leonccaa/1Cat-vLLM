@@ -691,11 +691,19 @@ bool test_nvlink_p2p_collectives(int32_t dev_count) {
     CHECK_TRUE(onecat_comm_world_size(comms[static_cast<size_t>(r)]) == W,
                "comm world_size mismatch");
   }
-  std::printf("  Testing Local P2P Comm with world_size=%d (nvlink_p2p=%s)\n",
-              W, onecat_comm_has_nvlink_p2p(comms[0]) ? "true" : "false");
+  const bool direct = onecat_comm_has_direct_p2p(comms[0]);
+  CHECK_TRUE(!onecat_comm_has_direct_p2p(nullptr), "null comm reports P2P");
+  CHECK_TRUE(W > 1 || !direct, "single rank reports direct P2P");
+  std::printf(
+      "  Testing Local P2P Comm (world_size=%d, direct=%d, nvlink=%d)\n", W,
+      direct, onecat_comm_has_nvlink_p2p(comms[0]));
 
   // A direct PCIe transport must not advertise NVLink-only operations.
   for (int r = 0; r < W; ++r) {
+    CHECK_TRUE(onecat_comm_has_direct_p2p(comms[r]) == direct,
+               "inconsistent direct P2P across local ranks");
+    CHECK_TRUE(!onecat_comm_has_nvlink_p2p(comms[r]) || direct,
+               "local NVLink requires direct P2P");
     OnecatDeviceInfo info{};
     CHECK_OK(onecat_device_query(r, &info));
     const uint32_t peers = ((1u << W) - 1u) & ~(1u << r);

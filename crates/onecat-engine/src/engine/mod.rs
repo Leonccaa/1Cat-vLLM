@@ -31,9 +31,7 @@ use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail};
 use onecat_models::PoolingStrategy;
-use onecat_ops::{
-    Comm, Session, SmPartition, probe_all_devices, query_backend_info, verify_abi_version,
-};
+use onecat_ops::{Session, SmPartition, probe_all_devices, query_backend_info, verify_abi_version};
 use onecat_plan::{
     EngineConfig, ModelConfig, PdRole, SM70ExecutionPlan, SchedulerPolicyConfig, SpecAccelPolicy,
 };
@@ -52,6 +50,7 @@ use crate::tokenizer::OnecatTokenizer;
 use self::host_kv_slab::{SharedHostKvRegistry, effective_prefix_hicache_bytes};
 use self::pd_api::intersect_captured_spec_ks;
 use self::rank_worker::rank_worker_main;
+use self::rank_worker_init::local_comms;
 use self::single_node::coordinator_loop;
 use self::teardown_watchdog::{StartingRanks, shutdown_engine};
 pub use self::telemetry::{
@@ -208,14 +207,7 @@ impl OnecatEngine {
                 .collect::<Result<Vec<_>>>()?
         };
 
-        let mut comms: Vec<Option<Comm>> = if world_size > 1 {
-            Comm::create_local_p2p(&sessions)?
-                .into_iter()
-                .map(Some)
-                .collect()
-        } else {
-            vec![None]
-        };
+        let mut comms = local_comms(&sessions, &mut plan, "main")?;
         let boot_s = t_boot.elapsed().as_secs_f64();
 
         let graph_barrier = Arc::new(Barrier::new(world_size));

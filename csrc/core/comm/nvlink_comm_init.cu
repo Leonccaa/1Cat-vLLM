@@ -1053,6 +1053,10 @@ bool p2p_exchange_3ptrs_cached(OnecatComm comm, const void* p0, void* p1,
 
 extern "C" {
 
+bool onecat_comm_has_direct_p2p(OnecatComm comm) {
+  return comm && comm->p2p_group && comm->p2p_group->all_p2p;
+}
+
 OnecatStatus onecat_comm_create_local_p2p(const OnecatSession* sessions,
                                           int32_t world_size,
                                           OnecatComm* out_comms) {

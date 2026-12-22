@@ -188,6 +188,9 @@ pub struct SchedulerPolicyConfig {
     /// Smaller prefill chunks for short prompts (`None`: every prompt uses `--prefill-chunk`).
     #[serde(default)]
     pub short_prompt_chunking: Option<ShortPromptChunking>,
+    /// Plan a compact PCIe lane subject to live transport verification.
+    #[serde(default)]
+    pub pcie_prefill_lane: bool,
 }
 
 fn default_schedule_conservativeness() -> f32 {
@@ -220,6 +223,7 @@ impl Default for SchedulerPolicyConfig {
             auto_l2_state_pool: true,
             prefill_lane: true,
             short_prompt_chunking: None,
+            pcie_prefill_lane: false,
         }
     }
 }
