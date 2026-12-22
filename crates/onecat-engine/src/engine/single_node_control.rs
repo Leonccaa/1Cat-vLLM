@@ -487,8 +487,10 @@ fn execute_embed_request(
                             continue;
                         }
                         Ok(Ok(_)) => anyhow::anyhow!("rank {rank}: unexpected EmbedChunk reply"),
-                        Ok(Err(e)) => e.context(format!("rank {rank} failed during EmbedChunk")),
-                        Err(e) => anyhow::anyhow!(e).context(format!("rank {rank} EmbedChunk")),
+                        Ok(Err(e)) => anyhow::anyhow!("rank {rank} failed during EmbedChunk: {e}"),
+                        Err(_) => {
+                            anyhow::anyhow!("rank {rank} worker channel closed during EmbedChunk")
+                        }
                     };
                     first_err.get_or_insert(err);
                 }

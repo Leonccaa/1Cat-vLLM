@@ -237,7 +237,15 @@ fn coordinator_exit_guard_drains_queued_controls_and_rejects_post_exit_commands(
 
 #[test]
 fn control_embed_runs_chunked_gpu_hidden_pooling_frees_kv_and_maps_unsupported() {
-    for supported in [true, false] {
+    #[derive(Clone, Copy)]
+    enum Case {
+        Supported,
+        Unsupported,
+        RankError,
+        Closed,
+    }
+    use Case::*;
+    for case in [Supported, Unsupported, RankError, Closed] {
         let shared = Arc::new(SharedState::new(EngineStats::default()));
         let tok = dummy_tokenizer();
         let sched_cfg = control_test_sched_cfg(); // prefill_chunk=4, hidden_size=4
@@ -258,7 +266,17 @@ fn control_embed_runs_chunked_gpu_hidden_pooling_frees_kv_and_maps_unsupported()
                         WorkerCmd::EmbedChunk(chunk) => {
                             assert!(chunk.hostkv_bindings.is_empty());
                             let step = &chunk.step;
-                            let res = if !supported {
+                            if rank == 1 {
+                                match case {
+                                    RankError => {
+                                        let _ = done_tx.send(Err(anyhow::anyhow!("backend error")));
+                                        continue;
+                                    }
+                                    Closed => break,
+                                    _ => {}
+                                }
+                            }
+                            let res = if matches!(case, Unsupported) {
                                 WorkerResult::EmbedHidden(None)
                             } else if rank == 0 {
                                 // Emit deterministic per-token hidden vectors [3.0, 4.0, 0.0, 0.0]
@@ -308,7 +326,7 @@ fn control_embed_runs_chunked_gpu_hidden_pooling_frees_kv_and_maps_unsupported()
             .unwrap();
 
         let reply = embed_rx.recv_timeout(Duration::from_secs(5)).unwrap();
-        if supported {
+        if matches!(case, Supported) {
             let embs = reply.expect("supported runner must return pooled GPU embedding");
             assert_eq!(embs.len(), 1);
             assert_eq!(embs[0].1, 6);
@@ -317,11 +335,13 @@ fn control_embed_runs_chunked_gpu_hidden_pooling_frees_kv_and_maps_unsupported()
             assert!((embs[0].0[0] - 0.6).abs() < 1e-5);
             assert!((embs[0].0[1] - 0.8).abs() < 1e-5);
         } else {
-            let err = reply.expect_err("unsupported runner must return Err");
-            assert!(
-                err.to_string().starts_with("embeddings_unsupported:"),
-                "unexpected error prefix: {err}"
-            );
+            // HTTP classification and error display use only the outer message.
+            let msg = reply.unwrap_err().to_string();
+            match case {
+                RankError => assert_eq!(msg, "rank 1 failed during EmbedChunk: backend error"),
+                Closed => assert_eq!(msg, "rank 1 worker channel closed during EmbedChunk"),
+                _ => assert!(msg.starts_with("embeddings_unsupported:"), "{msg}"),
+            }
         }
 
         shared.shutdown.store(true, Ordering::SeqCst);
