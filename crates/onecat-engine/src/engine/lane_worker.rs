@@ -245,15 +245,14 @@ impl LaneWorkerPool {
             bail!("Prefill Lane pool cannot dispatch while suspended or busy");
         }
         let shared = Arc::new(chunk);
+        // Add: a rank that answered the last chunk may still be about to count itself off.
         self.pending_ranks
-            .store(self.rank_txs.len(), Ordering::Release);
-        if let Err(e) = self.send_all("dispatch", || LaneCmd::ExecuteChunk {
+            .fetch_add(self.rank_txs.len(), Ordering::AcqRel);
+        // A pool that fails to send is never used for another chunk.
+        self.send_all("dispatch", || LaneCmd::ExecuteChunk {
             chunk: Arc::clone(&shared),
             tier,
-        }) {
-            self.pending_ranks.store(0, Ordering::Release);
-            return Err(e);
-        }
+        })?;
         self.in_flight = Some(InFlightLaneChunk {
             req_id,
             next_computed_tokens,

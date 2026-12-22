@@ -141,6 +141,45 @@ fn lane_chunk_completion_wakes_condvar_immediately_on_final_tp_rank() {
     pool.shutdown();
 }
 
+/// A rank answers first and counts itself off afterwards. If it is late with that, the count of
+/// the next chunk must still reach zero with that chunk's last rank, not before.
+#[test]
+fn a_late_rank_of_one_chunk_does_not_count_for_the_next() {
+    let plan = PrefillLanePlan::resolve(80, 7, 0, 8 * GIB, 2, true, 8, true);
+    let (wake, pending) = (Arc::new(OnceLock::new()), Arc::new(AtomicUsize::new(0)));
+    let (tx0, _rx0) = std_mpsc::channel();
+    let (tx1, _rx1) = std_mpsc::channel();
+    let (ack0, acks0) = std_mpsc::channel();
+    let (ack1, acks1) = std_mpsc::channel();
+    let mut pool = LaneWorkerPool::from_test_channels_with_wake(
+        plan,
+        vec![tx0, tx1],
+        vec![acks0, acks1],
+        Vec::new(),
+        wake.clone(),
+        pending.clone(),
+    );
+    let rank_done = || notify_lane_rank_done(&pending, &wake);
+    pool.dispatch_chunk(1, 2, dummy_lane_chunk(), PrefillLaneTier::Full)
+        .unwrap();
+    ack0.send(LaneAck::Ok).unwrap();
+    rank_done();
+    ack1.send(LaneAck::Ok).unwrap();
+    // Rank 1 stops here. Its answer is enough to finish the first chunk and send the second.
+    assert!(pool.try_poll_done().unwrap().is_some());
+    pool.dispatch_chunk(1, 2, dummy_lane_chunk(), PrefillLaneTier::Full)
+        .unwrap();
+    rank_done();
+    ack0.send(LaneAck::Ok).unwrap();
+    rank_done();
+    assert!(!pool.has_ready_chunk(), "rank 1 has not answered");
+    assert!(pool.try_poll_done().unwrap().is_none());
+    ack1.send(LaneAck::Ok).unwrap();
+    rank_done();
+    assert!(pool.has_ready_chunk());
+    assert!(pool.try_poll_done().unwrap().is_some());
+}
+
 #[test]
 fn coordinator_lane_only_two_stream_completes_without_poll_bubble() {
     let world_size = 2;
