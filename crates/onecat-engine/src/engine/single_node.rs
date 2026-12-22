@@ -782,3 +782,7 @@ mod lane_stats_tests;
 #[cfg(test)]
 #[path = "single_node_lane_wake_tests.rs"]
 mod lane_wake_tests;
+
+#[cfg(test)]
+#[path = "single_node_lane_pool_tests.rs"]
+mod lane_pool_tests;

@@ -1,0 +1,362 @@
+// SPDX-License-Identifier: LicenseRef-MITNC-1.0
+// Copyright (c) 2025-2026 1CatAI and contributors
+//! The real coordinator loop with a Prefill Lane in a small block pool. Two simulated ranks
+//! answer Main at once. Lane chunks can be held back, rank by rank.
+
+use std::sync::OnceLock;
+use std::sync::atomic::{AtomicBool, AtomicUsize};
+use std::thread::{self, JoinHandle};
+
+use onecat_plan::{ModelFamily, PrefillLanePlan};
+use tokio::sync::mpsc::{UnboundedReceiver, unbounded_channel};
+
+use super::super::lane_worker::{LaneAck, LaneCmd, notify_lane_rank_done};
+use super::*;
+use crate::engine::EngineStats;
+use crate::request::{
+    CancellationToken, FinishReason, GenerateRequest, SamplingParams, TokenOutput,
+};
+
+const RANKS: usize = 2;
+const BLOCKS: usize = 1024;
+const LENGTH: FinishReason = FinishReason::Length;
+
+/// Blocks of the pool that are on the GPU. All of them, or a quarter as in the unified tier.
+#[derive(Clone, Copy, Debug)]
+enum Hot {
+    All,
+    Quarter,
+}
+
+struct Rig {
+    name: String,
+    shared: Arc<SharedState>,
+    txs: Vec<std_mpsc::Sender<WorkerCmd>>,
+    threads: Vec<JoinHandle<()>>,
+    /// Main steps and Lane chunks that rank 0 got.
+    steps: Arc<AtomicUsize>,
+    chunks: Arc<AtomicUsize>,
+    /// Chunks each rank may answer, unless all may pass.
+    passes: Vec<Arc<AtomicUsize>>,
+    open: Arc<AtomicBool>,
+    clients: Vec<(CancellationToken, UnboundedReceiver<TokenOutput>, usize)>,
+}
+
+fn tokenizer() -> Arc<Tokenizer> {
+    let entries: Vec<String> = (0..64u32).map(|i| format!("\"t{i}\":{i}")).collect();
+    let json = format!(
+        r#"{{"version":"1.0","truncation":null,"padding":null,"added_tokens":[],"normalizer":null,"pre_tokenizer":null,"post_processor":null,"decoder":null,"model":{{"type":"WordLevel","vocab":{{{}}},"unk_token":"t0"}}}}"#,
+        entries.join(",")
+    );
+    Arc::new(Tokenizer::from_bytes(json.as_bytes()).unwrap())
+}
+
+impl Rig {
+    fn new(hot: Hot, open: bool) -> Self {
+        let mut plan = PrefillLanePlan::resolve(80, 7, 0, 8 << 30, RANKS, true, 8, true);
+        plan.min_prompt_tokens = 2048;
+        plan.chunk_full = 2048;
+        plan.chunk_restricted = 512;
+        let cfg = SchedulerRebuildConfig {
+            block_size: 16,
+            max_concurrency: 4,
+            prefill_chunk: 2048,
+            max_context: BLOCKS * 16,
+            vocab_size: 64,
+            hidden_size: 4,
+            allow_prefix_reuse_base: false,
+            has_gdn: false,
+            model_family: ModelFamily::Qwen35Dense,
+            hicache_cpu_gb: 0.0,
+            spec_dynamic: false,
+            uses_ngram_drafter: false,
+            tp_size: RANKS,
+            dcp_size: 1,
+            eos_token_ids: vec![63],
+            prefill_lane: Some(plan.clone()),
+            scheduler_policy: Default::default(),
+        };
+        let hot = match hot {
+            Hot::All => BLOCKS,
+            Hot::Quarter => BLOCKS / 4,
+        };
+        let sched = cfg.build_tiered(BLOCKS, hot, 0, 32, 0, 33, 0, 0, 0, 0);
+        let count = || Arc::new(AtomicUsize::new(0));
+        static RIGS: AtomicUsize = AtomicUsize::new(0);
+        let mut rig = Self {
+            name: format!("coord-{}", RIGS.fetch_add(1, Ordering::Relaxed)),
+            shared: Arc::new(SharedState::new(EngineStats::default())),
+            txs: Vec::new(),
+            threads: Vec::new(),
+            steps: count(),
+            chunks: count(),
+            passes: (0..RANKS).map(|_| count()).collect(),
+            open: Arc::new(AtomicBool::new(open)),
+            clients: Vec::new(),
+        };
+        let mut done = Vec::new();
+        for rank in 0..RANKS {
+            let (tx, rx) = std_mpsc::channel();
+            let (done_tx, done_rx) = std_mpsc::channel();
+            let steps = rig.steps.clone();
+            rig.threads.push(thread::spawn(move || {
+                main_rank(rank, &rx, &done_tx, &steps)
+            }));
+            rig.txs.push(tx);
+            done.push(done_rx);
+        }
+        let (wake, pending) = (Arc::new(OnceLock::new()), count());
+        let (mut lane_txs, mut acks, mut lanes) = (Vec::new(), Vec::new(), Vec::new());
+        for rank in 0..RANKS {
+            let (tx, rx) = std_mpsc::channel();
+            let (ack_tx, ack_rx) = std_mpsc::channel();
+            let (wake, pending, open) = (wake.clone(), pending.clone(), rig.open.clone());
+            let (pass, chunks) = (rig.passes[rank].clone(), rig.chunks.clone());
+            lanes.push(thread::spawn(move || {
+                while let Ok(cmd) = rx.recv() {
+                    let chunk = match cmd {
+                        LaneCmd::Shutdown => break,
+                        LaneCmd::ExecuteChunk { .. } => true,
+                        _ => false,
+                    };
+                    if chunk {
+                        if rank == 0 {
+                            chunks.fetch_add(1, Ordering::AcqRel);
+                        }
+                        let take = |n: usize| n.checked_sub(1);
+                        while !open.load(Ordering::Acquire)
+                            && pass
+                                .fetch_update(Ordering::AcqRel, Ordering::Acquire, take)
+                                .is_err()
+                        {
+                            thread::sleep(Duration::from_millis(1));
+                        }
+                    }
+                    if ack_tx.send(LaneAck::Ok).is_err() {
+                        break;
+                    }
+                    if chunk {
+                        notify_lane_rank_done(&pending, &wake);
+                    }
+                }
+            }));
+            lane_txs.push(tx);
+            acks.push(ack_rx);
+        }
+        let pool = LaneWorkerPool::from_test_channels_with_wake(
+            plan, lane_txs, acks, lanes, wake, pending,
+        );
+        let (shared, txs) = (rig.shared.clone(), rig.txs.clone());
+        let coordinator = thread::Builder::new()
+            .name(rig.name.clone())
+            .spawn(move || {
+                coordinator_loop(
+                    sched,
+                    cfg,
+                    shared,
+                    tokenizer(),
+                    txs,
+                    done,
+                    vec![1, 2, 4],
+                    Vec::new(),
+                    0,
+                    (BLOCKS * 16) as i32,
+                    Some(pool),
+                );
+            });
+        rig.threads.insert(0, coordinator.unwrap());
+        rig
+    }
+
+    /// All prompts reach the coordinator in one wake-up. Returns the index of the first.
+    fn ask(&mut self, requests: &[(usize, usize)]) -> usize {
+        let first = self.clients.len();
+        let mut queue = self.shared.incoming.lock();
+        for &(len, max_tokens) in requests {
+            let (tx, rx) = unbounded_channel();
+            let cancel = CancellationToken::new();
+            queue.push(GenerateRequest {
+                lora_adapter: None,
+                id: self.clients.len() as u64 + 1,
+                prompt_tokens: vec![5; len],
+                vision_images: Vec::new(),
+                mrope_positions: None,
+                mrope_position_delta: 0,
+                sampling: SamplingParams {
+                    temperature: 0.0,
+                    max_tokens,
+                    ..SamplingParams::default()
+                },
+                token_mask: None,
+                prefix_leader_id: None,
+                cancel: cancel.clone(),
+                tx,
+            });
+            self.clients.push((cancel, rx, 0));
+        }
+        self.shared.has_incoming.store(true, Ordering::Release);
+        self.shared
+            .incoming_reqs
+            .store(queue.len(), Ordering::Release);
+        self.shared.wake.notify_one();
+        first
+    }
+
+    fn steps(&self) -> usize {
+        self.steps.load(Ordering::Acquire)
+    }
+
+    fn chunks(&self) -> usize {
+        self.chunks.load(Ordering::Acquire)
+    }
+
+    fn until(&self, what: &str, mut ok: impl FnMut(&Self) -> bool) {
+        let end = Instant::now() + Duration::from_secs(10);
+        while !ok(self) {
+            let (steps, chunks) = (self.steps(), self.chunks());
+            assert!(
+                Instant::now() < end,
+                "{what}: stopped at {steps} steps, {chunks} chunks"
+            );
+            thread::sleep(Duration::from_millis(1));
+        }
+    }
+
+    /// The end of a request, if it is there, and checks that as many tokens arrived as it says.
+    fn end(&mut self, at: usize) -> Option<(FinishReason, usize, usize)> {
+        let (_, rx, got) = &mut self.clients[at];
+        while let Ok(o) = rx.try_recv() {
+            *got += usize::from(o.token_id >= 0);
+            if let Some(reason) = o.finish_reason {
+                assert_eq!(*got, o.completion_tokens, "tokens sent and counted");
+                return Some((reason, o.prompt_tokens, o.completion_tokens));
+            }
+        }
+        None
+    }
+
+    fn wait_end(&mut self, at: usize) -> (FinishReason, usize, usize) {
+        let limit = Instant::now() + Duration::from_secs(10);
+        loop {
+            if let Some(end) = self.end(at) {
+                return end;
+            }
+            let (steps, chunks) = (self.steps(), self.chunks());
+            assert!(
+                Instant::now() < limit,
+                "request {at} never ended: {steps} steps, {chunks} chunks"
+            );
+            thread::sleep(Duration::from_millis(1));
+        }
+    }
+
+    fn finish(mut self) {
+        self.open.store(true, Ordering::Release);
+        self.shared.shutdown.store(true, Ordering::Release);
+        self.shared.wake.notify_all();
+        self.threads.remove(0).join().unwrap();
+        for tx in &self.txs {
+            let _ = tx.send(WorkerCmd::Shutdown);
+        }
+        for t in self.threads.drain(..) {
+            t.join().unwrap();
+        }
+    }
+}
+
+fn main_rank(
+    rank: usize,
+    rx: &std_mpsc::Receiver<WorkerCmd>,
+    done: &std_mpsc::Sender<Result<WorkerResult>>,
+    steps: &AtomicUsize,
+) {
+    let mut word = 0;
+    while let Ok(cmd) = rx.recv() {
+        let reply = match cmd {
+            WorkerCmd::Shutdown => break,
+            WorkerCmd::DrainPrimary(_) | WorkerCmd::SyncTieredKv { .. } => WorkerResult::Synced,
+            WorkerCmd::Step(step) => {
+                let mut tokens = Vec::new();
+                if rank == 0 {
+                    steps.fetch_add(1, Ordering::AcqRel);
+                    for _ in 0..step.input.num_seqs {
+                        // No short period, or the repetition guard ends the request.
+                        word += 1;
+                        tokens.push(1 + (7 * word + word / 61) % 61);
+                    }
+                }
+                WorkerResult::Tokens {
+                    tokens,
+                    logprobs: None,
+                    lookahead_launched: false,
+                }
+            }
+            _ => continue,
+        };
+        if done.send(Ok(reply)).is_err() {
+            break;
+        }
+    }
+}
+
+#[test]
+fn prompts_that_leave_room_all_run() {
+    for hot in [Hot::All, Hot::Quarter] {
+        let mut rig = Rig::new(hot, true);
+        rig.ask(&[(1000, 100), (7200, 8), (3000, 8)]);
+        for (at, want) in [(1000, 100), (7200, 8), (3000, 8)].into_iter().enumerate() {
+            assert_eq!(rig.wait_end(at), (LENGTH, want.0, want.1), "{hot:?}");
+        }
+        assert!(rig.chunks() > 0);
+        rig.finish();
+    }
+}
+
+/// Two long prompts take 900 of 1,024 blocks for the Lane. The request that already decodes
+/// needs 438 and gets them.
+#[test]
+fn a_decoder_outlives_lane_jobs_that_hold_the_pool() {
+    for hot in [Hot::All, Hot::Quarter] {
+        let mut rig = Rig::new(hot, true);
+        rig.ask(&[(1000, 6000)]);
+        rig.until("decoding", |r| r.steps() > 1);
+        rig.ask(&[(7200, 8), (7200, 8)]);
+        for (at, want) in [(1000, 6000), (7200, 8), (7200, 8)].into_iter().enumerate() {
+            assert_eq!(rig.wait_end(at), (LENGTH, want.0, want.1), "{hot:?}");
+        }
+        rig.finish();
+    }
+}
+
+/// The same with one chunk out until the decoder has used up everything else, and longer.
+#[test]
+fn a_decoder_waits_for_the_last_rank_of_a_chunk() {
+    let mut rig = Rig::new(Hot::All, false);
+    rig.ask(&[(1000, 12_000)]);
+    rig.until("decoding", |r| r.steps() > 1);
+    rig.ask(&[(7200, 8), (7200, 8)]);
+    let mut last = 0;
+    rig.until("the decoder to stop", |r| {
+        thread::sleep(Duration::from_millis(50));
+        let now = r.steps();
+        now > 900 && now == std::mem::replace(&mut last, now)
+    });
+    // It got the blocks of the job that had not started, but none of the other.
+    assert_eq!(1000 + last, (BLOCKS - 450) * 16 + 1);
+    assert_eq!(rig.chunks(), 1);
+    rig.passes[0].fetch_add(1, Ordering::AcqRel);
+    thread::sleep(Duration::from_millis(30));
+    assert_eq!(
+        (rig.steps(), rig.chunks()),
+        (last, 1),
+        "one rank is still out"
+    );
+    assert!(rig.end(0).is_none());
+    rig.passes[1].fetch_add(1, Ordering::AcqRel);
+    // Every later chunk stays out as well. The decoder must not need one.
+    assert_eq!(rig.wait_end(0), (LENGTH, 1000, 12_000));
+    rig.open.store(true, Ordering::Release);
+    assert_eq!(rig.wait_end(1), (LENGTH, 7200, 8));
+    assert_eq!(rig.wait_end(2), (LENGTH, 7200, 8));
+    rig.finish();
+}

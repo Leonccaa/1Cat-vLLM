@@ -91,7 +91,9 @@ impl ContinuousScheduler {
         let cancelled = job.req.cancel.is_cancelled() || job.req.tx.is_closed();
         let req_id = job.req.id;
         self.release_lane_job_slots(&mut job);
+        // Otherwise kept, as in `preempt_running_at`: the client may have output already.
         if cancelled {
+            self.detok_states.remove(&req_id);
             self.lane.aborted_jobs = self.lane.aborted_jobs.saturating_add(1);
             self.promote_prefix_leader_followers(req_id);
             return;
@@ -106,6 +108,34 @@ impl ContinuousScheduler {
             bypassed_by_long: false,
             preempted_generated_tokens: job.preempted_generated_tokens,
         });
+    }
+
+    /// Sends the idle job that has computed least back to `waiting`, the newest of equals.
+    pub(super) fn requeue_idle_lane_job(&mut self) -> bool {
+        let jobs = self.lane.jobs.iter().enumerate().rev();
+        let Some((idx, _)) = jobs
+            .filter(|(_, j)| !j.in_flight)
+            .min_by_key(|(_, j)| j.computed_tokens)
+        else {
+            return false;
+        };
+        let job = self.remove_lane_job_at(idx);
+        self.policy.record_preemption();
+        warn!(
+            seq_id = job.req.id,
+            computed_tokens = job.computed_tokens,
+            "KV pressure: moving a Prefill Lane job back to the waiting queue"
+        );
+        self.requeue_lane_job_to_waiting(job);
+        true
+    }
+
+    /// The only running request cannot decode its next token while Lane jobs hold blocks.
+    /// `make_decode_space` takes them back as soon as no chunk is in flight.
+    pub(super) fn decode_waits_for_lane(&self) -> bool {
+        !self.lane.jobs.is_empty()
+            && matches!(self.running.as_slice(), [s] if !s.is_prefilling())
+            && !self.decoders_fit()
     }
 
     /// Disables Prefill Lane offload and requeues any unfinished lane jobs back onto Main Path.
@@ -174,7 +204,6 @@ impl ContinuousScheduler {
         {
             hc.recycle_gdn_slot(dst_prefix_slot);
         }
-        self.detok_states.remove(&job.req.id);
         self.kv_pool.free_sequence(job.req.id);
         self.release_gdn_slot(job.gdn_slot);
         self.release_mtp_slot(job.mtp_slot);
@@ -315,6 +344,7 @@ impl ContinuousScheduler {
         let mut job = self.remove_lane_job_at(pos);
         let req_id = job.req.id;
         self.release_lane_job_slots(&mut job);
+        self.detok_states.remove(&req_id);
         self.lane.aborted_jobs = self.lane.aborted_jobs.saturating_add(1);
         self.promote_prefix_leader_followers(req_id);
     }
@@ -503,6 +533,9 @@ impl ContinuousScheduler {
 
     /// Picks the next idle `LaneJob` in round-robin order and slices one chunk sized for `tier`.
     pub fn next_lane_chunk(&mut self, tier: PrefillLaneTier) -> Option<LaneChunkTask> {
+        if self.decode_waits_for_lane() {
+            return None;
+        }
         let chunk_budget = self
             .lane
             .plan
@@ -1087,3 +1120,7 @@ mod tests;
 #[cfg(test)]
 #[path = "lane_demote_tests.rs"]
 mod demote_tests;
+
+#[cfg(test)]
+#[path = "lane_yield_tests.rs"]
+mod yield_tests;
