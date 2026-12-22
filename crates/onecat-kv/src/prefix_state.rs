@@ -5,6 +5,8 @@
 // (Qwen4, Qwen3.8-27B, Inkling2, DeepSeek-V4.1) synchronized with `UnifiedRadixCache`
 // via FlashStates `state_cost`, Unit Eviction, and optional session soft-protection.
 
+mod pins;
+
 use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -230,7 +232,7 @@ impl HybridPrefixCache {
             if self.checkpoint_level != HybridCheckpointLevel::Chunked
                 && let Some(old) = self.entries.get_mut(&old_hash)
                 && !old.is_fork
-                && old.ref_count == 0
+                && old.ref_count == old.holds
                 && old.tier == CheckpointTier::Endpoint
             {
                 old.tier = CheckpointTier::Superseded;
@@ -411,48 +413,6 @@ impl HybridPrefixCache {
         self.push_free_gdn_slot(slot);
     }
 
-    /// Pins a cached checkpoint so LRU eviction will not reclaim it while in flight.
-    pub fn pin(&mut self, block_hash: u64) -> bool {
-        let t = self.next_tick();
-        if let Some(e) = self.entries.get_mut(&block_hash) {
-            e.ref_count = e.ref_count.saturating_add(1);
-            e.lru_tick = t;
-            true
-        } else {
-            false
-        }
-    }
-
-    /// Releases one pin reference on a cached checkpoint.
-    pub fn unpin(&mut self, block_hash: u64) -> bool {
-        let t = self.next_tick();
-        if let Some(e) = self.entries.get_mut(&block_hash) {
-            e.ref_count = e.ref_count.saturating_sub(1);
-            e.lru_tick = t;
-            true
-        } else {
-            false
-        }
-    }
-
-    /// Pins a checkpoint whose own copy has not run yet, so that nothing reads or reuses its slot.
-    /// Unlike [`Self::pin`] this is no sign of a second reader.
-    pub fn pin_for_save(&mut self, block_hash: u64) -> bool {
-        let pinned = self.pin(block_hash);
-        if let Some(e) = self.entries.get_mut(&block_hash) {
-            e.save_pins += 1;
-        }
-        pinned
-    }
-
-    /// Releases one [`Self::pin_for_save`].
-    pub fn unpin_saved(&mut self, block_hash: u64) -> bool {
-        if let Some(e) = self.entries.get_mut(&block_hash) {
-            e.save_pins = e.save_pins.saturating_sub(1);
-        }
-        self.unpin(block_hash)
-    }
-
     /// Refreshes LRU recency and `state_cost` priority for `block_hash` without modifying `ref_count`.
     pub fn touch(&mut self, block_hash: u64) -> bool {
         let t = self.next_tick();
@@ -491,7 +451,7 @@ impl HybridPrefixCache {
     /// (SGLang `--hybrid-cache-checkpoints-level 2` / Issue #20144 semantics):
     /// - First linear extension of a non-fork unpinned `Endpoint` demotes `parent_hash` to
     ///   `CheckpointTier::Superseded` (reclaimed first under pressure, kept warm for retries).
-    /// - A second distinct child or a concurrent sibling pin (`ref_count > 0`) proves
+    /// - A second distinct child or a concurrent sibling pin (`readers() > 0`) proves
     ///   `parent_hash` is a shared branch point, promoting it to `is_fork = true` + `Endpoint`.
     pub fn mark_parent_extended(&mut self, parent_hash: u64, child_hash: u64) {
         if parent_hash == child_hash {
@@ -891,6 +851,7 @@ impl HybridPrefixCache {
                 lru_tick: t,
                 ref_count: 0,
                 save_pins: 0,
+                holds: 0,
                 tier: eff_tier,
                 is_fork,
                 hit_count: 1,

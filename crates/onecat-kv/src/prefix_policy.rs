@@ -131,6 +131,8 @@ pub struct HybridPrefixEntry {
     pub ref_count: u32,
     /// Those of `ref_count` that wait for this checkpoint's own copy to run. They are no readers.
     pub save_pins: u32,
+    /// Subset of ref_count protecting a handoff, not concurrent requests.
+    pub(crate) holds: u32,
     pub tier: CheckpointTier,
     /// True when this checkpoint is a shared-prefix fork/split boundary (never demoted to `Superseded`).
     pub is_fork: bool,
@@ -152,7 +154,7 @@ pub struct HybridPrefixEntry {
 impl HybridPrefixEntry {
     /// Requests that are restoring this checkpoint now.
     pub fn readers(&self) -> u32 {
-        self.ref_count.saturating_sub(self.save_pins)
+        self.ref_count.saturating_sub(self.save_pins + self.holds)
     }
 }
 

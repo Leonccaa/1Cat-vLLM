@@ -91,6 +91,22 @@ extract_rust_ffi_symbols() {
   ' "$ffi_rs" | sort -u
 }
 
+# Prints the lines of the given files that name `pattern` in code. Comments, string literals and
+# presence checks of the other backend (`x: None`, `x.is_none()`, `x.is_some()`) do not count.
+scan_backend_refs() {
+  local pattern="$1"
+  shift
+  awk -v pat="(^|[^A-Za-z0-9_])($pattern)" '
+  {
+    line = $0
+    if (line !~ /^[[:space:]]*#/) gsub(/"[^"]*"/, "", line)
+    sub(/\/\/.*$/, "", line)
+    gsub(/[a-z0-9_]+(: None|\.is_(none|some)\(\))/, "", line)
+    if (line ~ pat) print FILENAME ":" FNR ": " $0
+  }
+  ' "$@"
+}
+
 check_source() {
   local root="$1"
   local core="$root/csrc/core"
@@ -457,7 +473,7 @@ check_source() {
 
   # 15. Zero Production unwrap()/expect() & Zero V1 Zombie Bloat.
   local prod_rs_files=()
-  for crate_name in onecat-kv onecat-weights onecat-vision onecat-plan onecat-models onecat-engine onecat-serve onecat-cli; do
+  for crate_name in onecat-hostkv onecat-kv onecat-weights onecat-vision onecat-plan onecat-models onecat-engine onecat-serve onecat-cli; do
     local crate_src="$root/crates/$crate_name/src"
     if [ -d "$crate_src" ]; then
       while IFS= read -r f; do
@@ -525,7 +541,7 @@ check_source() {
       err "Forbidden production .unwrap()/.expect() found under crates/onecat-*/src/:"
       echo "$unwrap_hits" >&2
     else
-      ok "Zero production .unwrap()/.expect() across crates/onecat-{kv,weights,vision,plan,models,engine,serve,cli}/src/"
+      ok "Zero production .unwrap()/.expect() across crates/onecat-{hostkv,kv,weights,vision,plan,models,engine,serve,cli}/src/"
     fi
   fi
 
@@ -627,6 +643,42 @@ check_source() {
       echo "$sys_hits" >&2
     else
       ok "Strict crate DAG clean: ONLY onecat-ops directly depends on onecat-sys"
+    fi
+
+    # KV backend independence. The Host KV core depends on no other workspace crate, and the private
+    # files of Host KV and of the Unified tier do not name each other's modules, types or device
+    # entries. Files are chosen by name, so shared engine files may dispatch to both backends.
+    local core_toml="$root/crates/onecat-hostkv/Cargo.toml"
+    if [ -f "$core_toml" ]; then
+      local hostkv_files=() tier_files=()
+      while IFS= read -r f; do
+        case "${f##*/}" in
+          *tests.rs|*_rig.rs) ;; # Tests may compare both backends.
+          *tiered_kv*|state_tier*|host_kv_budget.rs|host_kv_slab.rs|host_state_slab.rs) tier_files+=("$f") ;;
+          *) hostkv_files+=("$f") ;;
+        esac
+      done < <(find "$root/crates" "${kernel_trees[@]}" "$hdr_dir" -path "$root/crates/target" -prune -o \
+        -type f \( -path '*/onecat-hostkv/src/*.rs' -o -name '*hostkv*' -o -name 'high_capacity*' \
+        -o -name 'history_io*' -o -name 'host_memory.rs' -o -name 'host_kv_budget.rs' \
+        -o -name 'host_*_slab.rs' -o -name '*tiered_kv*' -o -name 'state_tier*' \) -print 2>/dev/null | sort)
+      if [ "${#hostkv_files[@]}" -eq 0 ] || [ "${#tier_files[@]}" -eq 0 ]; then
+        err "KV backend independence: found no private files of one backend; update the names in this gate"
+      else
+        local core_deps to_tier to_hostkv
+        core_deps="$(grep -nHE '^[^#]*onecat[-_]' "$core_toml" | grep -vE ':name = "onecat-hostkv"$' || true)"
+        to_tier="$(scan_backend_refs \
+          'tiered_|TIERED_|state_tier|host_kv_budget|host_kv_slab|host_state_slab|SharedHostKvRegistry|(Onecat)?TieredKv|onecat_tiered_|ops_attention_tiered_|L2State|StateL2' \
+          "${hostkv_files[@]}")"
+        to_hostkv="$(scan_backend_refs \
+          'hostkv|HOSTKV_|high_capacity|history_io|OnecatHostKv|onecat_hostkv|ops_attention_hostkv|HostKv(Binding|Budget|Context|Device|Fit|Layer|Lend|Path|Pool|Snapshot|View)' \
+          "${tier_files[@]}")"
+        if [ -n "$core_deps$to_tier$to_hostkv" ]; then
+          err "Forbidden dependency between the Host KV and Unified tier backends:"
+          printf '%s\n' "$core_deps" "$to_tier" "$to_hostkv" | grep . >&2
+        else
+          ok "KV backends independent (${#hostkv_files[@]} Host KV, ${#tier_files[@]} Unified tier files)"
+        fi
+      fi
     fi
   fi
 

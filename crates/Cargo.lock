@@ -1302,6 +1302,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "onecat-hostkv"
+version = "2.0.1"
+
+[[package]]
 name = "onecat-kv"
 version = "2.0.1"
 dependencies = [

@@ -7,7 +7,7 @@ use std::collections::{HashMap, VecDeque};
 
 use anyhow::{Result, bail};
 
-use crate::backing::BlockTierState;
+use crate::backing::{AllocationUpdates, BlockTierState};
 use crate::hicache::{HiCacheEvictOp, HiCachePrefetchOp, L2HostHiCache};
 use crate::prefix_state::HybridStateKind;
 use crate::unified_radix::{
@@ -83,8 +83,7 @@ pub struct PagedKvPool {
     pub(crate) active_overflow_blocks: usize,
     /// Latched once any overflow block (`id >= l1_hot_blocks`) is used; resets once `seqs` & `radix` drain.
     pub(crate) overflow_mode_latched: bool,
-    /// Delta `(block_id, generation)` updates emitted since the last `drain_dirty_generations()`.
-    pub(crate) dirty_generations: Vec<(i32, u64)>,
+    pub(crate) allocation_updates: AllocationUpdates,
 }
 
 impl PagedKvPool {
@@ -121,7 +120,7 @@ impl PagedKvPool {
             next_generation: 2,
             active_overflow_blocks: 0,
             overflow_mode_latched: false,
-            dirty_generations: Vec::new(),
+            allocation_updates: AllocationUpdates::Generations(Vec::new()),
         }
     }
 
@@ -373,52 +372,53 @@ impl PagedKvPool {
         max_prefix_blocks: usize,
         lora_adapter_hash: u64,
     ) -> Result<PrefixMatch> {
+        let limit = (total_tokens.saturating_sub(1) / self.block_size)
+            .min(max_prefix_blocks)
+            .min(key.len());
+        let hit = self.register_prefix_unmetered(seq_id, key, limit, lora_adapter_hash)?;
+        self.prefix_hits += hit.cached_blocks as u64;
+        self.prefix_lookups += hit.cached_blocks as u64
+            + u64::from(self.enable_prefix_cache && hit.cached_blocks < limit);
+        Ok(hit)
+    }
+
+    /// Pin a native prefix for a temporary restore, without recording a request hit.
+    pub fn register_prefix_unmetered(
+        &mut self,
+        seq_id: u64,
+        key: &PrefixKey,
+        max_match: usize,
+        lora_adapter_hash: u64,
+    ) -> Result<PrefixMatch> {
         if self.seqs.contains_key(&seq_id) {
             bail!("sequence {seq_id} is already registered in PagedKvPool");
         }
 
-        let mut block_table = Vec::new();
-        let mut last_block_hash = root_prefix_seed(lora_adapter_hash);
-        let mut matched_blocks = 0usize;
-        let mut radix_leaf = None;
-
-        if self.enable_prefix_cache && max_prefix_blocks > 0 && total_tokens > self.block_size {
-            let max_match = ((total_tokens - 1) / self.block_size)
-                .min(max_prefix_blocks)
-                .min(key.len());
-            if max_match > 0 {
-                let m = self.radix.match_and_pin(key.as_slice(), max_match);
-                matched_blocks = m.blocks.len();
-                self.prefix_hits += matched_blocks as u64;
-                self.prefix_lookups +=
-                    matched_blocks as u64 + u64::from(matched_blocks < max_match);
-                for &phys_id in &m.blocks {
-                    self.inc_block_ref(phys_id);
-                }
-                block_table = m.blocks;
-                radix_leaf = m.last_node;
-                if let Some(h) = m.last_hash {
-                    last_block_hash = h;
-                }
-            }
+        let limit = max_match.min(key.len());
+        let hit = if self.enable_prefix_cache && limit > 0 {
+            self.radix.match_and_pin(key.as_slice(), limit)
+        } else {
+            Default::default()
+        };
+        for &id in &hit.blocks {
+            self.inc_block_ref(id);
         }
-
-        let cached_tokens = matched_blocks * self.block_size;
+        let cached_blocks = hit.blocks.len();
+        let cached_tokens = cached_blocks * self.block_size;
         self.seqs.insert(
             seq_id,
             SequenceKvState {
-                block_table,
+                block_table: hit.blocks,
                 committed_len: cached_tokens,
-                hashed_blocks: matched_blocks,
-                last_block_hash,
-                radix_leaf,
+                hashed_blocks: cached_blocks,
+                last_block_hash: hit.last_hash.unwrap_or(root_prefix_seed(lora_adapter_hash)),
+                radix_leaf: hit.last_node,
                 lora_adapter_hash,
             },
         );
-
         Ok(PrefixMatch {
             cached_tokens,
-            cached_blocks: matched_blocks,
+            cached_blocks,
         })
     }
 
@@ -835,7 +835,7 @@ impl PagedKvPool {
             self.overflow_mode_latched = true;
             BlockTierState::L1HotMirrored
         };
-        self.dirty_generations.push((id, block_gen));
+        self.record_allocation(id, block_gen);
         Some(id)
     }
 

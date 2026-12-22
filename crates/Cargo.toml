@@ -6,6 +6,7 @@ members = [
     "onecat-ops",
     "onecat-plan",
     "onecat-weights",
+    "onecat-hostkv",
     "onecat-kv",
     "onecat-vision",
     "onecat-models",
@@ -43,6 +44,7 @@ onecat-sys = { path = "onecat-sys" }
 onecat-ops = { path = "onecat-ops" }
 onecat-plan = { path = "onecat-plan" }
 onecat-weights = { path = "onecat-weights" }
+onecat-hostkv = { path = "onecat-hostkv" }
 onecat-kv = { path = "onecat-kv" }
 onecat-models = { path = "onecat-models" }
 onecat-engine = { path = "onecat-engine" }

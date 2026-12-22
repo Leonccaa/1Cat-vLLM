@@ -725,6 +725,11 @@ impl UnifiedRadixCache {
     /// Fast read-only O(matched_prefix_blocks) query returning contiguous matched prefix blocks
     /// (used for SGLang LPM scheduler queue sorting).
     pub fn match_prefix_len(&self, keys: &[u64]) -> usize {
+        self.visit_prefix_blocks(keys, |_| {})
+    }
+
+    /// Inspect canonical blocks without splitting edges, pinning or changing LRU.
+    pub(crate) fn visit_prefix_blocks(&self, keys: &[u64], mut visit: impl FnMut(&[i32])) -> usize {
         let mut cur = ROOT_ID;
         let mut matched = 0usize;
         while matched < keys.len() {
@@ -736,6 +741,7 @@ impl UnifiedRadixCache {
                 break;
             };
             let common = common_prefix_len(&child.keys, &keys[matched..]);
+            visit(&child.blocks[..common]);
             matched += common;
             if common < child.keys.len() {
                 break;

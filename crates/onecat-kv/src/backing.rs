@@ -9,6 +9,26 @@
 use crate::block_pool::PagedKvPool;
 use crate::hicache::L2HostHiCache;
 
+pub(crate) struct NewAllocations {
+    ids: Vec<i32>,
+    pending: Vec<bool>,
+}
+
+impl NewAllocations {
+    fn record(&mut self, id: i32) {
+        let pending = &mut self.pending[id as usize];
+        if !*pending {
+            *pending = true;
+            self.ids.push(id);
+        }
+    }
+}
+
+pub(crate) enum AllocationUpdates {
+    Generations(Vec<(i32, u64)>),
+    Ids(Box<NewAllocations>),
+}
+
 /// Residency state of one physical block in the unified L1 GPU <-> L2 Host hierarchy.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum BlockTierState {
@@ -143,7 +163,59 @@ impl PagedKvPool {
 
     /// Drains incremental `(block_id, generation)` updates since the previous drain.
     pub fn drain_dirty_generations(&mut self) -> Vec<(i32, u64)> {
-        std::mem::take(&mut self.dirty_generations)
+        match &mut self.allocation_updates {
+            AllocationUpdates::Generations(dirty) => std::mem::take(dirty),
+            AllocationUpdates::Ids(_) => Vec::new(),
+        }
+    }
+
+    /// Opt into allocation IDs at startup for the backend that uses its own bindings.
+    /// This replaces the Unified generation deltas. Enable before taking any blocks.
+    pub fn track_new_allocations(&mut self) {
+        if matches!(self.allocation_updates, AllocationUpdates::Generations(_)) {
+            self.allocation_updates = AllocationUpdates::Ids(Box::new(NewAllocations {
+                ids: Vec::with_capacity(self.num_blocks),
+                pending: vec![false; self.num_blocks],
+            }));
+        }
+    }
+
+    /// Unique IDs taken from or returned to the free list since the previous clear.
+    /// Read their current generation and [`Self::is_live_block`] separately.
+    pub fn new_allocations(&self) -> &[i32] {
+        match &self.allocation_updates {
+            AllocationUpdates::Generations(_) => &[],
+            AllocationUpdates::Ids(allocations) => &allocations.ids,
+        }
+    }
+
+    pub fn clear_new_allocations(&mut self) {
+        if let AllocationUpdates::Ids(allocations) = &mut self.allocation_updates {
+            for id in allocations.ids.drain(..) {
+                allocations.pending[id as usize] = false;
+            }
+        }
+    }
+
+    pub(crate) fn record_allocation(&mut self, id: i32, generation: u64) {
+        match &mut self.allocation_updates {
+            AllocationUpdates::Generations(dirty) => dirty.push((id, generation)),
+            AllocationUpdates::Ids(allocations) => allocations.record(id),
+        }
+    }
+
+    /// A live block has a sequence reference or remains in the native prefix tree.
+    pub fn is_live_block(&self, id: usize) -> bool {
+        self.blocks
+            .get(id)
+            .is_some_and(|block| block.ref_count != 0 || block.in_radix)
+    }
+
+    /// A private block has exactly one reference and has not been published.
+    pub fn is_private_block(&self, id: usize) -> bool {
+        self.blocks
+            .get(id)
+            .is_some_and(|block| block.ref_count == 1 && !block.in_radix)
     }
 
     #[inline]
@@ -167,5 +239,8 @@ impl PagedKvPool {
             self.free_unhashed_shards[shard].push_back(phys_id);
         }
         self.free_unhashed_count += 1;
+        if let AllocationUpdates::Ids(allocations) = &mut self.allocation_updates {
+            allocations.record(phys_id);
+        }
     }
 }
