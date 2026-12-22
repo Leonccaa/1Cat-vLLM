@@ -20,6 +20,9 @@ use super::linear::{linear_forward_fast, linear_forward_m8_or_fast};
 use super::shared::Qwen4ExecView;
 use super::types::{PackedM8Weight, Qwen4AttnWeights, TargetStepPtrs};
 
+#[path = "qsa_decode.rs"]
+mod decode;
+
 impl Qwen4ExecView<'_> {
     fn run_qsa_scorer_and_topk_auto(
         &self,
@@ -594,10 +597,6 @@ impl Qwen4ExecView<'_> {
                 && sh.qsa_indexer_dim == 128
             {
                 let budget = sh.qsa_indexer_budget;
-                let skip_dense_c1_sparse = self.allow_verify_gdn_3in1
-                    && num_seqs == 1
-                    && max_q_len > 1
-                    && sh.dflash2.is_some();
                 self.run_qsa_gated_scorer_and_topk(
                     sess,
                     comm,
@@ -614,7 +613,7 @@ impl Qwen4ExecView<'_> {
                 )?;
                 let attn_bt = resolve_bt(true)?;
                 sparse_desc.block_table = attn_bt.as_typed_ptr::<i32>();
-                if !skip_dense_c1_sparse {
+                let dense = |max_dense_kv_len| {
                     ops_attn::qsa_dense_decode_g4_m8_fp16(
                         &OnecatQsaDenseDecodeDesc {
                             q: sc.d_qkv.as_ptr(),
@@ -635,12 +634,14 @@ impl Qwen4ExecView<'_> {
                             num_kv_heads: sh.local_kv_heads,
                             block_size: sh.kv_arena.block_size,
                             softmax_scale,
-                            max_dense_kv_len: budget,
+                            max_dense_kv_len,
                         },
                         stream,
-                    )?;
-                }
-                ops_attn::qsa_sparse_decode_gated(sess, &sparse_desc, gate_ptr, budget, stream)?;
+                    )
+                };
+                decode::run_gated_decode(budget, dense, |min_len| {
+                    ops_attn::qsa_sparse_decode_gated(sess, &sparse_desc, gate_ptr, min_len, stream)
+                })?;
                 gate_fused = true;
             } else if can_union_prefill {
                 self.run_qsa_prefill_scorer_and_topk(
