@@ -631,6 +631,13 @@ pub(crate) async fn run_bench(cfg: EngineConfig, opts: BenchOptions<'_>) -> Resu
         let prefill = compute_prefill_metrics(&timings, decode.ttft_s)?;
 
         let stats_after = wait_settled_stats(&engine).await;
+        if let Some(traffic) = &stats_after.hostkv
+            && let (Some(bytes), Some(writes)) = (traffic.page_in_bytes, traffic.write_back_bytes)
+        {
+            eprintln!(
+                "hostkv_idle page_in_bytes={bytes} write_back_bytes={writes} cumulative=true"
+            );
+        }
         let tier_spec = stats_after.spec.delta(&stats_before.spec);
         let tier_round_samples = if st.mtp_steps > 0 {
             engine.drain_spec_round_samples()
@@ -777,7 +784,8 @@ async fn wait_settled_stats(engine: &OnecatEngine) -> onecat_engine::EngineStats
     let deadline = Instant::now() + std::time::Duration::from_millis(50);
     loop {
         let st = engine.stats();
-        if st.running_reqs == 0 || Instant::now() >= deadline {
+        let sampled = st.hostkv.as_ref().is_none_or(|h| h.page_in_bytes.is_some());
+        if (st.running_reqs == 0 && sampled) || Instant::now() >= deadline {
             return st;
         }
         tokio::task::yield_now().await;

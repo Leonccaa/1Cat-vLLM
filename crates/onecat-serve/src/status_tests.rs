@@ -5,7 +5,8 @@
 use std::sync::Arc;
 
 use onecat_engine::{
-    EngineStats, PleWarmupSnapshot, ResidentKvSummary, SpecTelemetryStats, StartupBreakdown,
+    EngineStats, HostKvStats, PleWarmupSnapshot, ResidentKvSummary, SpecTelemetryStats,
+    StartupBreakdown,
 };
 use serde_json::json;
 
@@ -602,4 +603,51 @@ fn scheduler_status_exposes_sglang_policy_phase_and_itl_quantiles() {
     assert_eq!(sched["itl_samples"], 64);
     assert!((sched["itl_p99_ms"].as_f64().unwrap() - 240.0).abs() < 1e-6);
     assert!((sched["prefill_time_share_pct"].as_f64().unwrap() - 25.0).abs() < 1e-6);
+}
+
+#[test]
+fn only_high_capacity_host_kv_adds_its_own_object() {
+    let startup = StartupBreakdown::default();
+    let status = |st: &EngineStats| build_kv_status(st, &startup, 16, 4096, 4);
+    let mut st = EngineStats::default();
+    let native = status(&st);
+    assert!(native.get("hostkv").is_none());
+
+    let mut hostkv = HostKvStats {
+        active_kv_bytes: 1,
+        pending: 2,
+        ..Default::default()
+    };
+    hostkv.prefix.saves = 3;
+    hostkv.prefix.extra_tokens = 4;
+    hostkv.prefix.native_tokens = 5;
+    hostkv.save.copy.copied_bytes = 6;
+    hostkv.save.copy.in_flight = 1;
+    hostkv.save.merged.superseded = 7;
+    hostkv.save.skipped.ram_budget = 8;
+    hostkv.restore.copy.completed = 9;
+    hostkv.restore.copy.copied_bytes = 10;
+    st.hostkv = Some(hostkv);
+    let mut kv = status(&st);
+    // The paths that the model-run scripts read.
+    for (path, value) in [
+        ("/active_kv_bytes", 1),
+        ("/pending", 2),
+        ("/prefix/saves", 3),
+        ("/prefix/extra_tokens", 4),
+        ("/prefix/native_tokens", 5),
+        ("/prefix/errors", 0),
+        ("/save/copied_bytes", 6),
+        ("/save/in_flight", 1),
+        ("/save/merged/superseded", 7),
+        ("/save/skipped/ram_budget", 8),
+        ("/restore/completed", 9),
+        ("/restore/copied_bytes", 10),
+    ] {
+        assert_eq!(kv["hostkv"].pointer(path), Some(&json!(value)), "{path}");
+    }
+    // Device traffic is not collected here. A missing key means unknown, zero would not.
+    assert!(kv["hostkv"].get("page_in_bytes").is_none());
+    kv.as_object_mut().unwrap().remove("hostkv");
+    assert_eq!(kv, native);
 }

@@ -47,6 +47,8 @@ onecat plan --model /path/to/models/Qwen3.8-27B-QUASAR-NVFP4 --tp 4 --json
 
 比较开关前后的 Mini-PD 分块、预留显存和实际 KV 容量。无论是否开启此选项，若任一卡在 CUDA Graph 捕获后的空闲显存低于独立预填区的预算，启动时会跳过该分区并记录原因。已分配的 KV 池保持原大小。
 
+选择 `--kv-backend hostkv` 时，若加载权重后或唤醒时的实测余量放不下独立预填区，所有卡会一起改为只用主路径，并在日志中记录原因。唤醒不改变已公布的 KV 块数。显式指定 `--compact-prefill-lane` 时不会这样回退，启动或唤醒会直接失败。
+
 Qwen4 的稀疏注意力（QSA）用一份压缩索引挑选要读的历史页。默认每张卡都保存整份 FP16 索引。TP2 和 TP4 可用 `--qsa-index` 把索引分散到各卡，省下的显存用于 KV：
 
 | `--qsa-index` | 每卡每层每 16 token（TP2 / TP4） | 说明 |
@@ -57,11 +59,32 @@ Qwen4 的稀疏注意力（QSA）用一份压缩索引挑选要读的历史页�
 
 该选项与 `--kv-codec` 相互独立，启动后不会切换。分片要求模型带 QSA 索引且 KV 块为 16 token，不满足时启动失败并说明原因。两种分片都会改变选页的通信和耗时，部署前请用自己的负载比较速度和输出质量。
 
+#### 高容量 Host KV
+
+长上下文受显存容量限制时，可在 `plan`、`bench` 或 `serve` 上显式选择 `--kv-backend hostkv`。默认 `native` 保留原有 GPU、HiCache 和 Unified 选择规则。一个实例只使用一套后端。高容量模式保留 GPU 前缀缓存，关闭原生主机池，不能同时指定正数 `--hicache-gb`。
+
+高容量模式在主机内存中为活动 KV 留出空间。GPU 保留热页、读窗口和 QSA 索引。注意力直接读命中的热页，缺页时才从主机补回。后端负责写回及前缀快照，等待恢复的请求要等所有卡完成，其他可运行请求可以继续。频繁缺页或同时保存前缀时，PCIe 流量可能拖慢解码。
+
+以下示例用同一组参数先估算容量，再启动服务。将 `MODEL` 指向本机的 Flash-Next NVFP4 模型。按实际主机余量调整 40 GiB 的实例预算。
+
+```bash
+MODEL=/path/to/Flash-Next-NVFP4
+args=(--model "$MODEL" --tp 4 --kv-backend hostkv --hostkv-ram-gb 40
+      --kv-codec int8 --mtp-steps 5 --max-context 262144 --max-concurrency 8)
+onecat plan "${args[@]}" --json
+onecat serve "${args[@]}" --host 127.0.0.1 --port 18000
+```
+
+- **适用范围**　单机 PP1，TP2/DCP1 或 TP4/DCP2，Qwen4 MoE 的全部注意力层带 QSA 索引，使用 GDN 状态及 16 token 的块。需开启前缀缓存。可选无草稿、单层原生 MTP 或带滑动窗口的 DFlash2。主 KV 可用 FP16、INT8、FP8 或 TQ4-NC，具体取决于模型和算子。索引精度由 `--qsa-index` 单独决定。
+- **主机内存**　`--hostkv-ram-gb` 只用于高容量模式，单位 GiB，所有卡合计。省略或传 0 时自动估算。引擎结合可见的主机与容器限额，从可用量中预留总量的 1/32（最少 4 GiB，最多 16 GiB），显式值再限制结果。活动 KV 优先，快照空间不足时可以少存或不存。这个预算只覆盖该后端。部署时请为权重、其他进程和系统留出空间，按机器设置锁页权限及 NUMA 亲和性。
+- **并发容量**　查看 `plan --json` 的 `high_capacity.blocks` 和 `full_context_seqs`。前者是可用块数，后者是独立满长序列的规划上限，可能低于 `--max-concurrency`。例如 524,288 个可用块可容纳 16 份各 524,288 token 的历史，每份都要给生成和草稿留位置。显存还要放索引、热页和窗口，加主机内存未必能提高上限。加载后以所有卡中余量最小的一张为准。
+- **核实效果**　服务就绪后查看 `/v1/1cat/status` 的 `kv.hostkv`。看 `ram_endpoints` 了解已发布的端点，看 `prefix.restores` 和 `prefix.extra_tokens` 确认请求实际利用了恢复结果。空闲时采集的 `page_in_bytes` 和 `write_back_bytes` 可用于比较活动页流量，缺字段表示暂无采样。休眠会清空历史，唤醒时重新检查内存和显存，保留已承诺的活动块数。
+
 #### PCIe 上的 Mini-PD（实验选项）
 
 四张 V100 32GB 运行 Flash-Next NVFP4（TP4、PP1、DCP2、INT8 KV、原生 MTP，无 DFlash2）时，可给 `onecat plan`、`onecat bench` 或 `onecat serve` 加 `--pcie-prefill-lane`。该选项默认关闭，适用于缺少完整 NVLink 互联的机器，自动使用紧凑分区。完整 NVLink 互联仍按原规则规划。升级时请同步更新 Rust 程序和 SM70 库。默认在主流预填。显式开启后才允许使用 16 个 SM 的预填通道。此开关与 `--no-prefill-lane` 互斥。
 
-`plan` 只做预算。启动时，主通信器和独立预填通信器都必须通过全卡两两直连验证。任一通信器回退到主机映射，服务就只用主路径。若第二次探测才回退，KV 池已分配，容量保持不变。检查日志中两次 `using verified direct PCIe P2P collectives` 和 rank 0 的 `hardware-disjoint SM partitions ready`。PCIe 直连不会启用 NVLink 专用融合。
+`plan` 只做预算。启动时，主通信器和独立预填通信器都必须通过全卡两两直连验证。任一通信器回退到主机映射，服务就只用主路径。若第二次探测才回退，KV 池已分配，容量保持不变。选择 `--kv-backend hostkv` 时，第一次探测就回退会按主路径重新计算 KV 容量。检查日志中两次 `using verified direct PCIe P2P collectives` 和 rank 0 的 `hardware-disjoint SM partitions ready`。PCIe 直连不会启用 NVLink 专用融合。
 
 此选项适合优先保障后台流式输出连续性的场景。分区会减少可用 KV 容量，解码繁忙时长提示的首 token 等待时间可能明显增加。比较时请同时记录实际可用 KV、长提示耗时和后台输出停顿。
 

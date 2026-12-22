@@ -11,12 +11,12 @@ use std::path::{Path, PathBuf};
 use anyhow::{Result, bail};
 use onecat_ops::DeviceInfo;
 use onecat_plan::{
-    EngineConfig, ModelConfig, QsaIndexer, SM70ExecutionPlan, SchedulerPolicyConfig,
+    EngineConfig, ModelConfig, ModelFamily, QsaIndexer, SM70ExecutionPlan, SchedulerPolicyConfig,
 };
 use onecat_weights::{
-    ExternalDraftKind, SourceFormat, WeightArena, probe_source_qsa_indexer,
-    synthesize_gguf_config_json, validate_mmproj_for_model, validate_onecw_pack_for_plan,
-    validate_overlays_for_source,
+    ExternalDraftKind, SourceFormat, WeightArena, inspect_qwen4_dflash2_geometry,
+    probe_source_qsa_indexer, synthesize_gguf_config_json, validate_mmproj_for_model,
+    validate_onecw_pack_for_plan, validate_overlays_for_source,
 };
 
 use crate::cache_cmd::{PackOverlayArgs, resolve_mtp_steps};
@@ -39,7 +39,9 @@ pub(crate) struct PreflightModel {
     /// Non-empty iff an existing `.1cw` pack is already on disk (`--pack-dir` or `.1cw` `--model`).
     pub(crate) existing_pack_dir: PathBuf,
     pub(crate) model_cfg: ModelConfig,
-    pub(crate) external_dflash2: bool,
+    /// Unpacked DFlash2 draft to be baked into the pack, with the target format that picks the
+    /// packer. `effective_model_dir` may hold an unrelated pack next to a named source file.
+    pub(crate) external_dflash2: Option<(SourceFormat, PathBuf)>,
 }
 
 /// Performs deterministic, read-only model/pack/overlay preflight validation.
@@ -90,22 +92,14 @@ pub(crate) fn preflight_model_and_overlays(input: &PreflightInput<'_>) -> Result
             effective_model_dir,
             existing_pack_dir: pack_dir.to_path_buf(),
             model_cfg,
-            external_dflash2: false,
+            external_dflash2: None,
         });
     }
 
     let fmt = SourceFormat::detect(input.model)?;
     match fmt {
         SourceFormat::Onecw => {
-            let pack_dir = if input.model.is_file() {
-                input
-                    .model
-                    .parent()
-                    .unwrap_or_else(|| Path::new("."))
-                    .to_path_buf()
-            } else {
-                input.model.to_path_buf()
-            };
+            let pack_dir = source_dir(input.model);
             validate_overlays_for_source(
                 input.model,
                 None,
@@ -125,19 +119,11 @@ pub(crate) fn preflight_model_and_overlays(input: &PreflightInput<'_>) -> Result
                 effective_model_dir: pack_dir.clone(),
                 existing_pack_dir: pack_dir,
                 model_cfg,
-                external_dflash2: false,
+                external_dflash2: None,
             })
         }
         SourceFormat::Safetensors => {
-            let model_dir = if input.model.is_file() {
-                input
-                    .model
-                    .parent()
-                    .unwrap_or_else(|| Path::new("."))
-                    .to_path_buf()
-            } else {
-                input.model.to_path_buf()
-            };
+            let model_dir = source_dir(input.model);
             let cfg = EngineConfig {
                 model_path: model_dir.clone(),
                 pack_dir: PathBuf::new(),
@@ -152,7 +138,9 @@ pub(crate) fn preflight_model_and_overlays(input: &PreflightInput<'_>) -> Result
                 input.overlays.embed_from.as_deref(),
                 Some(model_cfg.hidden_size),
             )?;
-            let external_dflash2 = apply_validated_overlays(&mut model_cfg, validated);
+            let external_dflash2 =
+                apply_validated_overlays(&mut model_cfg, validated, input.overlays)
+                    .map(|draft| (fmt, draft));
             model_cfg.qsa_indexer = probe_qsa_indexer(&model_dir, fmt, &model_cfg);
             Ok(PreflightModel {
                 effective_model_dir: model_dir,
@@ -172,7 +160,9 @@ pub(crate) fn preflight_model_and_overlays(input: &PreflightInput<'_>) -> Result
                 input.overlays.embed_from.as_deref(),
                 Some(model_cfg.hidden_size),
             )?;
-            let external_dflash2 = apply_validated_overlays(&mut model_cfg, validated);
+            let external_dflash2 =
+                apply_validated_overlays(&mut model_cfg, validated, input.overlays)
+                    .map(|draft| (fmt, draft));
             model_cfg.qsa_indexer = probe_qsa_indexer(input.model, fmt, &model_cfg);
             Ok(PreflightModel {
                 effective_model_dir: input.model.to_path_buf(),
@@ -209,7 +199,7 @@ pub(crate) fn resolve_preflight_plan_with_scheduler(
     hw: &[DeviceInfo],
     scheduler_policy: SchedulerPolicyConfig,
 ) -> Result<SM70ExecutionPlan> {
-    let default_k = if pre.external_dflash2 {
+    let default_k = if pre.external_dflash2.is_some() {
         7
     } else {
         EngineConfig::default().mtp_steps
@@ -217,13 +207,30 @@ pub(crate) fn resolve_preflight_plan_with_scheduler(
     cfg.mtp_steps = resolve_mtp_steps(requested_mtp_steps, &pre.existing_pack_dir, default_k)?;
     cfg.model_path = pre.effective_model_dir.clone();
     cfg.pack_dir = pre.existing_pack_dir.clone();
+    let mut model_cfg = pre.model_cfg.clone();
+    if let Some((format, draft)) = &pre.external_dflash2
+        && scheduler_policy.hostkv_ram_gb.is_some()
+        && cfg.mtp_steps > 0
+        && model_cfg.family == ModelFamily::Qwen4Moe
+    {
+        let geometry = inspect_qwen4_dflash2_geometry(*format, draft)?;
+        model_cfg.external_dflash2 = Some(geometry);
+    }
     SM70ExecutionPlan::resolve_with_scheduler_config(
         &cfg,
         hw,
-        &pre.model_cfg,
-        pre.model_cfg.dcp_enabled,
+        &model_cfg,
+        model_cfg.dcp_enabled,
         scheduler_policy,
     )
+}
+
+fn source_dir(path: &Path) -> PathBuf {
+    if path.is_file() {
+        path.parent().unwrap_or_else(|| Path::new(".")).to_owned()
+    } else {
+        path.to_owned()
+    }
 }
 
 fn validate_pack_headers(pack_dir: &Path, input: &PreflightInput<'_>) -> Result<()> {
@@ -245,12 +252,13 @@ fn probe_qsa_indexer(model: &Path, format: SourceFormat, model_cfg: &ModelConfig
 fn apply_validated_overlays(
     model_cfg: &mut ModelConfig,
     validated: onecat_weights::ValidatedOverlays,
-) -> bool {
-    let mut external_dflash2 = false;
+    overlays: &PackOverlayArgs,
+) -> Option<PathBuf> {
+    let mut external_dflash2 = None;
     match validated.draft {
         Some(ExternalDraftKind::DFlash2 { .. }) => {
             model_cfg.has_dflash2 = true;
-            external_dflash2 = true;
+            external_dflash2 = overlays.dflash2_dir.clone();
         }
         Some(ExternalDraftKind::Dmtp { .. }) => {
             model_cfg.mtp_num_hidden_layers = model_cfg.mtp_num_hidden_layers.max(1);
@@ -264,8 +272,8 @@ fn apply_validated_overlays(
 }
 
 #[cfg(test)]
-#[path = "preflight_qsa_tests.rs"]
-mod qsa_tests;
+#[path = "preflight_dflash2_tests.rs"]
+mod dflash2_tests;
 
 #[cfg(test)]
 mod tests {
@@ -632,7 +640,7 @@ mod tests {
             overlays: &valid_df_overlay,
         })
         .unwrap();
-        assert!(pre_df_ok.external_dflash2);
+        assert!(pre_df_ok.external_dflash2.is_some());
         let plan_df_ok = resolve_preflight_plan(
             &pre_df_ok,
             EngineConfig {
