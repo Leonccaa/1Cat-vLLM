@@ -67,6 +67,12 @@ struct State {
 
 pub(super) struct HostKvFitTable(Mutex<State>);
 
+// Wake reports only the outer rank error over HTTP. Log the capacity shortfall once,
+// while all ranks still share the fit result.
+fn report_fit_failure(error: &anyhow::Error) {
+    warn!(reason = %format_args!("{error:#}"), "Host KV capacity check failed");
+}
+
 /// Host bytes still available to the whole instance, and what the backend library can do.
 pub(super) fn probe(configured_gib: f64) -> Result<(u64, BackendCapabilities)> {
     // Nothing of this boot or wake is allocated yet, and sleep freed the previous arena.
@@ -360,7 +366,8 @@ impl HostKvFitTable {
             let fitted = gib
                 .context("Host KV RAM policy missing")
                 .and_then(probe)
-                .and_then(|(host_bytes, caps)| st.refit(host_bytes, caps));
+                .and_then(|(host_bytes, caps)| st.refit(host_bytes, caps))
+                .inspect_err(report_fit_failure);
             st.outcome = Some(fitted.map_err(|error| format!("{error:#}")));
         }
         if let Some(Err(error)) = &st.outcome {
@@ -441,7 +448,7 @@ impl HostKvFitTable {
         start: impl FnOnce(&HostKvBudget) -> Result<()>,
     ) -> Result<SM70ExecutionPlan> {
         let mut st = self.0.lock();
-        st.verify(probe)?;
+        st.verify(probe).inspect_err(report_fit_failure)?;
         start(
             st.plan
                 .high_capacity

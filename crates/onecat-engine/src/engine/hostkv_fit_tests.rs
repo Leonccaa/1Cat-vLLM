@@ -412,10 +412,10 @@ fn verify_rejects_a_rank_that_differs_from_the_common_plan() {
 fn wake_keeps_the_committed_blocks_or_fails_without_changing_the_plan() {
     let (table, plan) = booted();
     let need = device_bytes(&plan, 300, 0);
-    for (room, host) in [
-        (device_bytes(&plan, 299, 0), HOST),
-        (need, 64 << 20),
-        (need - 1, HOST),
+    for (room, host, reason) in [
+        (device_bytes(&plan, 299, 0), HOST, "Device permits 299"),
+        (need, 64 << 20, "RAM budget 67108864 B is below"),
+        (need - 1, HOST, "Device permits 299"),
     ] {
         table.begin_wake(Some(0));
         for error in load_all(&table, with_room(&plan, room), host)
@@ -423,6 +423,7 @@ fn wake_keeps_the_committed_blocks_or_fails_without_changing_the_plan() {
             .map(Result::unwrap_err)
         {
             assert!(error.to_string().contains("Wake"), "{error:#}");
+            assert!(error.to_string().contains(reason), "{error:#}");
         }
         let kept = table.0.lock().plan.clone();
         assert_eq!(budget(&kept).blocks, 300);
