@@ -363,6 +363,7 @@ pub(super) fn coordinator_loop<T: TokenizerDecode + 'static>(
                 if metrics.dirty {
                     metrics.publish(&shared, &scheduler, mtp_steps);
                 }
+                LaneWorkerPool::wait_chunk(&lane_pool, &shared);
                 continue;
             };
             if !dispatch_next!(work) {

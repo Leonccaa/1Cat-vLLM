@@ -182,6 +182,23 @@ impl LaneWorkerPool {
         self.in_flight.is_some() && self.pending_ranks.load(Ordering::Acquire) == 0
     }
 
+    /// For a coordinator without Main work. Sleeps until the chunk in flight is back or a client
+    /// or control message arrives. Cancellation wakes nobody, so 2 ms at most.
+    pub(super) fn wait_chunk(pool: &Option<Self>, shared: &SharedState) {
+        let Some(pool) = pool.as_ref().filter(|p| p.is_busy()) else {
+            return;
+        };
+        let mut incoming = shared.incoming.lock();
+        if !pool.has_ready_chunk()
+            && incoming.is_empty()
+            && !shared.has_control.load(Ordering::Acquire)
+            && !shared.shutdown.load(Ordering::Acquire)
+        {
+            let limit = std::time::Duration::from_millis(2);
+            shared.wake.wait_for(&mut incoming, limit);
+        }
+    }
+
     #[inline]
     pub(super) fn plan(&self) -> &PrefillLanePlan {
         &self.plan

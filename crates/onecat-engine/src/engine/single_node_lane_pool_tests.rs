@@ -264,6 +264,36 @@ impl Rig {
     }
 }
 
+/// CPU time of a thread, or none where the system does not tell.
+fn cpu_ns(thread: &str) -> Option<u64> {
+    let tasks = std::fs::read_dir("/proc/self/task").ok()?;
+    let named = tasks.flatten().filter(|t| {
+        std::fs::read_to_string(t.path().join("comm")).is_ok_and(|c| c.trim() == thread)
+    });
+    let ran = named.map(|t| std::fs::read_to_string(t.path().join("schedstat")).ok());
+    ran.map(|s| s?.split(' ').next()?.parse::<u64>().ok()).sum()
+}
+
+/// A short prompt waits for blocks while the only chunk is out: nothing to do but wait for it.
+#[test]
+fn the_coordinator_sleeps_until_the_chunk_is_back() {
+    let mut rig = Rig::new(Hot::All, false);
+    rig.ask(&[(7200, 8), (7200, 8), (1984, 8)]);
+    rig.until("a chunk", |r| r.chunks() == 1);
+    let (wall, before) = (Instant::now(), cpu_ns(&rig.name));
+    thread::sleep(Duration::from_millis(400));
+    let busy = cpu_ns(&rig.name)
+        .zip(before)
+        .map(|(now, then)| (now - then) as f64 / wall.elapsed().as_nanos() as f64);
+    assert_eq!((rig.steps(), rig.chunks()), (0, 1));
+    assert!(busy.is_none_or(|b| b < 0.5), "busy {busy:?}");
+    rig.open.store(true, Ordering::Release);
+    for (at, len) in [7200, 7200, 1984].into_iter().enumerate() {
+        assert_eq!(rig.wait_end(at), (LENGTH, len, 8));
+    }
+    rig.finish();
+}
+
 fn main_rank(
     rank: usize,
     rx: &std_mpsc::Receiver<WorkerCmd>,
