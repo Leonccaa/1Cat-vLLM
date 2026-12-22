@@ -150,6 +150,7 @@ fn mtp_round_dispatch_drop_recycles_large_block_table_once_last_arc_drops() {
         hicache_prefetch_ops: Vec::new(),
         state_l2_demote_ops: Vec::new(),
         state_l2_promote_ops: Vec::new(),
+        hostkv_bindings: Vec::new(),
         dirty_kv_generations: Vec::new(),
         kv_overflow_active: false,
         use_restricted_stream: false,
@@ -164,6 +165,85 @@ fn mtp_round_dispatch_drop_recycles_large_block_table_once_last_arc_drops() {
     let q = pool.lock();
     assert_eq!(q.len(), 1);
     assert!(q[0].is_empty() && q[0].capacity() >= 8_192);
+}
+
+#[test]
+fn dispatch_shares_binding_deltas_with_all_ranks() {
+    for mtp_steps in [0, 2] {
+        let cfg = test_mtp_sched_cfg();
+        let mut sched = cfg.build(64, 32, 0, 33, mtp_steps, 4, 0, 0);
+        let shared = SharedState::new(EngineStats::default());
+        let _output = push_greedy_req(&shared, 1, vec![1, 2, 3, 4], 6);
+        super::super::types::drain_incoming_fast(&shared, &mut sched);
+        let (tx0, rx0) = std_mpsc::channel();
+        let (tx1, rx1) = std_mpsc::channel();
+        let senders = [tx0, tx1];
+        for prefill in [true, false] {
+            let work = sched.schedule_next().unwrap();
+            let opts = DispatchOpts {
+                use_restricted_stream: !prefill,
+                prev_sync: None,
+                bt_recycle: None,
+                hostkv_bindings: vec![HostKvBinding {
+                    block: 1,
+                    page: 3,
+                    generation: if prefill { 1 } else { 2 },
+                }],
+                dirty_kv_generations: Vec::new(),
+                kv_overflow_active: false,
+            };
+            let delta = opts.hostkv_bindings[0];
+            let la = LookaheadCtx {
+                sched_cfg: &cfg,
+                scheduler: &sched,
+                shared: &shared,
+                seq_generated: &HashMap::new(),
+                limits: (128, mtp_steps, false),
+            };
+            let launched = dispatch_work(work, &senders, &[1], &[1], &la, opts).unwrap();
+            match (rx0.try_recv().unwrap(), rx1.try_recv().unwrap()) {
+                (WorkerCmd::Step(a), WorkerCmd::Step(b)) if prefill || mtp_steps == 0 => {
+                    assert!(Arc::ptr_eq(&a, &b));
+                    assert_eq!(a.hostkv_bindings, [delta]);
+                    assert_eq!(a.input.is_pure_decode, !prefill);
+                    assert_eq!(a.use_restricted_stream, !prefill);
+                }
+                (WorkerCmd::MtpRound(a), WorkerCmd::MtpRound(b)) if !prefill && mtp_steps > 0 => {
+                    assert!(Arc::ptr_eq(&a, &b));
+                    assert_eq!(a.hostkv_bindings, [delta]);
+                    assert!(a.use_restricted_stream);
+                }
+                _ => panic!("unexpected dispatch"),
+            }
+            if prefill {
+                let ScheduledWork::Standard(step) = launched.work else {
+                    panic!("expected prefill");
+                };
+                sched.commit_step_fast(&step, &[11]);
+            }
+        }
+    }
+}
+
+#[test]
+fn high_capacity_main_never_consumes_unified_generations_or_overflow() {
+    let cfg = test_mtp_sched_cfg();
+    let shared = SharedState::new(EngineStats::default());
+    let _output = push_greedy_req(&shared, 1, vec![1; 12], 6);
+    let mut sched = cfg.build_tiered(64, 1, 0, 32, 0, 33, 0, 0, 0, 0);
+    super::super::types::drain_incoming_fast(&shared, &mut sched);
+    assert!(sched.schedule_next().is_some());
+    assert!(sched.has_active_kv_overflow());
+
+    // Make accidental dependency on the Unified queue observable even with an
+    // overflow-capable fixture. Production Host KV does not allocate this queue.
+    let mut sched = sched.with_hostkv_main_window(Some(32));
+    assert_eq!(take_unified_dispatch_state(&mut sched), (vec![], false));
+    let mut sched = sched.with_hostkv_main_window(None);
+    let (dirty, overflow) = take_unified_dispatch_state(&mut sched);
+    assert!(overflow);
+    assert_eq!(dirty.len(), 3);
+    assert!(take_unified_dispatch_state(&mut sched).0.is_empty());
 }
 
 #[test]

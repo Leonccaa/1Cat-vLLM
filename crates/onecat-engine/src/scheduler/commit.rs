@@ -289,6 +289,7 @@ impl ContinuousScheduler {
         }
         let aborted_ids: Vec<u64> = scheduled.seqs.iter().map(|s| s.seq_id).collect();
         for &id in &aborted_ids {
+            self.hostkv_cancel_save(id);
             self.detok_states.remove(&id);
         }
         self.free_finished_seqs(&aborted_ids);
@@ -511,6 +512,8 @@ impl ContinuousScheduler {
         sampled_tokens: &[i32],
         logprobs: Option<&[Option<TokenLogprobInfo>]>,
     ) -> (StepCommitStats, Vec<DeferredToken>) {
+        self.hostkv_poll_save_cancellations();
+        self.hostkv_commit_restores(scheduled);
         let mut stats = StepCommitStats::default();
         let mut finished_ids = Vec::new();
         let mut deferred = Vec::with_capacity(scheduled.seqs.len());
@@ -572,18 +575,27 @@ impl ContinuousScheduler {
             }
 
             if !scheduled.input.is_pure_decode {
+                let start = seq.prompt_processed;
                 seq.prompt_processed += meta.chunk_tokens;
+                if let Some(state) = &mut self.hostkv {
+                    let end = seq.prompt_processed;
+                    state.draft_written(&self.kv_pool, meta.seq_id, start, end);
+                }
                 stats.prefill_tokens += meta.chunk_tokens;
-                super::vision_prefix::commit_prefill_kv_prefix(
-                    &mut self.kv_pool,
-                    hybrid_active,
-                    seq,
-                    &scheduled.pending_gdn_saves,
-                    self.mtp_prefix_next,
-                );
+                if self.hostkv.is_none() || !hybrid_active {
+                    super::vision_prefix::commit_prefill_kv_prefix(
+                        &mut self.kv_pool,
+                        hybrid_active,
+                        seq,
+                        &scheduled.pending_gdn_saves,
+                        self.mtp_prefix_next,
+                    );
+                }
                 if seq.req.cancel.is_cancelled() || seq.req.tx.is_closed() {
-                    self.detok_states.remove(&seq.req.id);
-                    finished_ids.push(seq.req.id);
+                    let id = seq.req.id;
+                    self.hostkv_cancel_save(id);
+                    self.detok_states.remove(&id);
+                    finished_ids.push(id);
                     continue;
                 }
                 if meta.produces_output && mtp_active && seq.mtp_slot >= 0 {
@@ -879,6 +891,8 @@ impl ContinuousScheduler {
         logprobs: Option<&[Option<TokenLogprobInfo>]>,
         bucket_size: Option<usize>,
     ) -> (StepCommitStats, Option<MtpSyncInput>, Vec<DeferredToken>) {
+        // Observe cancellation during verify before EOS can remove the save source.
+        self.hostkv_poll_save_cancellations();
         let mut stats = StepCommitStats::default();
         let k = scheduled.round.mtp_steps as usize;
         let k1 = k + 1;
@@ -975,8 +989,12 @@ impl ContinuousScheduler {
             stats.mtp_draft_delivered += emitted.min(j);
 
             seq.kv_len = old_kv_len + emitted;
-            if emitted < k1 && self.kv_pool.rollback_seq_len(seq.req.id, seq.kv_len) > 0 {
-                stats.rolled_back_kv_blocks = true;
+            if emitted < k1 {
+                stats.rolled_back_kv_blocks |=
+                    self.kv_pool.rollback_seq_len(seq.req.id, seq.kv_len) > 0;
+                if !finished && let Some(state) = &mut self.hostkv {
+                    state.bindings.trim(&self.kv_pool, seq.req.id, seq.kv_len);
+                }
             }
             super::vision_prefix::commit_decode_kv_prefix(
                 &mut self.kv_pool,
@@ -1070,6 +1088,8 @@ impl ContinuousScheduler {
             return (stats, sync_input);
         }
 
+        // Poll before synchronous emission: the client may close after receiving EOS.
+        self.hostkv_poll_save_cancellations();
         let mut stats = StepCommitStats::default();
         let k = scheduled.round.mtp_steps as usize;
         let k1 = k + 1;
@@ -1166,8 +1186,12 @@ impl ContinuousScheduler {
             stats.mtp_draft_delivered += emitted.min(j);
 
             seq.kv_len = old_kv_len + emitted;
-            if emitted < k1 && self.kv_pool.rollback_seq_len(seq.req.id, seq.kv_len) > 0 {
-                stats.rolled_back_kv_blocks = true;
+            if emitted < k1 {
+                stats.rolled_back_kv_blocks |=
+                    self.kv_pool.rollback_seq_len(seq.req.id, seq.kv_len) > 0;
+                if !finished && let Some(state) = &mut self.hostkv {
+                    state.bindings.trim(&self.kv_pool, seq.req.id, seq.kv_len);
+                }
             }
             super::vision_prefix::commit_decode_kv_prefix(
                 &mut self.kv_pool,

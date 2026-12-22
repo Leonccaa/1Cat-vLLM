@@ -8,7 +8,9 @@ use std::sync::{Arc, mpsc as std_mpsc};
 use std::time::{Duration, Instant};
 
 use anyhow::Result;
-use onecat_models::{CANCEL_PACER_MIN_TOKENS, MtpSyncInput, SpecGpuTiming, StepCancelGate};
+use onecat_models::{
+    CANCEL_PACER_MIN_TOKENS, HostKvBinding, MtpSyncInput, SpecGpuTiming, StepCancelGate,
+};
 #[cfg(test)]
 use tokenizers::Tokenizer;
 use tracing::error;
@@ -23,6 +25,23 @@ use super::types::{
     BtRecyclePool, LookaheadPlan, LoopMetrics, MtpRoundDispatch, SchedulerRebuildConfig,
     SharedState, StepDispatch, WorkerCmd, WorkerResult,
 };
+
+// A second request can immediately restore this checkpoint on the Lane.
+// Restricted Main and Lane use separate streams. Each Standard reply follows
+// that rank's prefill and checkpoint write. Primary already drains on handoff.
+pub(super) fn finish_standard_tail(
+    worker_done_rxs: &[std_mpsc::Receiver<Result<WorkerResult>>],
+    pending: &mut VecDeque<PendingAck>,
+    on_primary: bool,
+    step: &crate::scheduler::ScheduledStep,
+) -> bool {
+    if worker_done_rxs.len() > 1 {
+        pending.push_back(PendingAck::StandardTail);
+    }
+    on_primary
+        || step.pending_gdn_saves.is_empty()
+        || super::single_node_control::drain_pending_acks(worker_done_rxs, pending)
+}
 
 const PREFILL_CANCEL_POLL_INTERVAL: Duration = Duration::from_millis(2);
 // Long enough for immediate reconnect retries carrying 10K-32K prompts to complete HTTP ingress
@@ -57,6 +76,8 @@ pub(super) fn flush_deferred_sync(
     let Some((input, use_restricted_stream)) = deferred.take() else {
         return true;
     };
+    // The sync consumes the preceding round's verify buffers and installed bindings.
+    // In particular, do not take a fresh delta after commit rolled back rejected pages.
     if !broadcast_cmd(worker_txs, "MtpSync", || WorkerCmd::MtpSync {
         input: Arc::clone(&input),
         use_restricted_stream,
@@ -104,7 +125,7 @@ pub(super) fn plan_lookahead(
         || !scheduled.hicache_prefetch_ops.is_empty()
         || !scheduled.state_l2_demote_ops.is_empty()
         || !scheduled.state_l2_promote_ops.is_empty()
-        || ctx.scheduler.has_active_kv_overflow()
+        || (ctx.scheduler.hostkv_main_window().is_none() && ctx.scheduler.has_active_kv_overflow())
         || !ctx.scheduler.all_running_masks_unconstrained(2)
         || scheduled.input.max_kv_len + 1 > graph_max_kv_len
         || ctx.scheduler.running_count() != scheduled.seqs.len()
@@ -286,10 +307,23 @@ fn pick_bucket(buckets: &[usize], num_seqs: i32, kv_len: i32, max_kv: i32) -> Op
     })?
 }
 
+pub(super) fn take_unified_dispatch_state(
+    scheduler: &mut ContinuousScheduler,
+) -> (Vec<(i32, u64)>, bool) {
+    if scheduler.hostkv_main_window().is_some() {
+        return (Vec::new(), false);
+    }
+    (
+        scheduler.drain_dirty_kv_generations(),
+        scheduler.has_active_kv_overflow(),
+    )
+}
+
 pub(super) struct DispatchOpts {
     pub(super) use_restricted_stream: bool,
     pub(super) prev_sync: Option<Arc<MtpSyncInput>>,
     pub(super) bt_recycle: Option<BtRecyclePool>,
+    pub(super) hostkv_bindings: Vec<HostKvBinding>,
     pub(super) dirty_kv_generations: Vec<(i32, u64)>,
     pub(super) kv_overflow_active: bool,
 }
@@ -389,6 +423,7 @@ pub(super) fn dispatch_work(
                 hicache_prefetch_ops: scheduled.hicache_prefetch_ops.clone(),
                 state_l2_demote_ops: scheduled.state_l2_demote_ops.clone(),
                 state_l2_promote_ops: scheduled.state_l2_promote_ops.clone(),
+                hostkv_bindings: opts.hostkv_bindings,
                 dirty_kv_generations: opts.dirty_kv_generations,
                 kv_overflow_active: opts.kv_overflow_active,
                 ngram_prefix_seeds: scheduled.ngram_prefix_seeds.clone(),
@@ -472,6 +507,7 @@ pub(super) fn dispatch_work(
                 hicache_prefetch_ops: scheduled_mtp.hicache_prefetch_ops.clone(),
                 state_l2_demote_ops: scheduled_mtp.state_l2_demote_ops.clone(),
                 state_l2_promote_ops: scheduled_mtp.state_l2_promote_ops.clone(),
+                hostkv_bindings: opts.hostkv_bindings,
                 dirty_kv_generations: opts.dirty_kv_generations,
                 kv_overflow_active: opts.kv_overflow_active,
                 use_restricted_stream,

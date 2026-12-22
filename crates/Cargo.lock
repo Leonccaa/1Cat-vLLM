@@ -1287,6 +1287,7 @@ dependencies = [
  "anyhow",
  "base64 0.22.1",
  "fancy-regex",
+ "onecat-hostkv",
  "onecat-kv",
  "onecat-models",
  "onecat-ops",

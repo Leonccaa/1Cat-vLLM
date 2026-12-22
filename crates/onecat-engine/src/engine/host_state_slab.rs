@@ -55,6 +55,15 @@ pub(super) fn compute_state_chunk_geometry(slot_bytes: usize, max_slots: usize) 
     (spc, max_slots.div_ceil(spc))
 }
 
+/// Whether this plan may own a native Premix L2 state pool. The Host KV backend never does.
+#[inline]
+pub(super) fn state_pool_enabled(plan: &SM70ExecutionPlan, has_prefix_state: bool) -> bool {
+    plan.enable_prefix_cache
+        && has_prefix_state
+        && !plan.scheduler.is_hostkv()
+        && plan.prefix_state.l2_state_enabled()
+}
+
 /// Whether a rank keeps an L2 prefix-state slab: the model keeps per-sequence state outside the KV
 /// blocks and has a snapshot slot for it (otherwise prefix reuse is off), `plan.prefix_state`
 /// enables L2 state tiering (not with `--hicache-gb 0` or tight host RAM), and the runner can
@@ -65,10 +74,8 @@ pub(super) fn rank_state_slab_enabled(
     num_prefix_state_slots: usize,
     state_host_bytes_per_slot: usize,
 ) -> bool {
-    plan.enable_prefix_cache
-        && model_cfg.has_recurrent_prefix_state()
+    state_pool_enabled(plan, model_cfg.has_recurrent_prefix_state())
         && num_prefix_state_slots > 0
-        && plan.prefix_state.l2_state_enabled()
         && state_host_bytes_per_slot > 0
 }
 

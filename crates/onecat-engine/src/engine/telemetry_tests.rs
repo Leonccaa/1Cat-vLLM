@@ -376,3 +376,32 @@ fn rsi_0073_resident_kv_summary_reports_warm_prefix_streams_ceiling() {
     assert!(line.contains("prefix_gdn_slots=32"));
     assert!(line.contains("warm_prefix_streams=32 (gdn_prefix_slots)"));
 }
+
+/// Even if a plan still carries native host budgets, a Host KV rank must not read them back.
+#[test]
+fn hostkv_plan_masks_native_prefix_and_state_pools() {
+    use crate::engine::host_kv_slab::effective_prefix_hicache_bytes;
+    use crate::engine::host_state_slab::state_pool_enabled;
+
+    let mut plan = mock_qwen4_plan_16gb();
+    plan.prefix_state.host_bytes_per_slot = 1 << 20;
+    plan.prefix_state.l2_host_slots = 64;
+    plan.prefix_state.l2_host_bytes_per_rank = 64 << 20;
+    for (hicache_gb, total, per_rank) in [(8.0, 0, 2 << 30), (8.0, 8u64 << 30, 1u64 << 30)] {
+        plan.hicache_cpu_gb = hicache_gb;
+        plan.host_kv.total_host_ram_bytes = total;
+        plan.host_kv.prefix_hicache_bytes_per_rank = 1 << 30;
+        plan.scheduler.hostkv_ram_gb = None;
+        assert_eq!(
+            effective_prefix_hicache_bytes(&plan, 4, false) as u64,
+            per_rank
+        );
+        assert!(state_pool_enabled(&plan, true));
+        assert!(!state_pool_enabled(&plan, false));
+        for cap in [0.0, 144.0] {
+            plan.scheduler.hostkv_ram_gb = Some(cap);
+            assert_eq!(effective_prefix_hicache_bytes(&plan, 4, false), 0);
+            assert!(!state_pool_enabled(&plan, true));
+        }
+    }
+}

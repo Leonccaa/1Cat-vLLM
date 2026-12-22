@@ -7,8 +7,9 @@ use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Barrier};
 use std::time::Instant;
 
-use anyhow::{Result, bail};
+use anyhow::{Context, Result, bail};
 use onecat_models::blocks::GraphBucketPolicy;
+use onecat_models::qwen4_moe::measure_hostkv_rank;
 use onecat_models::{
     MTP_DRAFT_GRAPH_BASE, MTP_SYNC_GRAPH_BASE, MTP_VERIFY_GRAPH_BASE, ModelRunner,
     build_model_runner, spec_graph_key, start_rank_sidecar_prefetch,
@@ -20,6 +21,7 @@ use tracing::{info, warn};
 
 use super::host_kv_slab::{RankHiCacheHost, SharedHostKvRegistry};
 use super::host_state_slab::HostStateSlab;
+use super::hostkv_fit::{self, HostKvFitTable, LoadedMemory};
 use super::sampler::SamplerBuffers;
 use super::types::{OverlapRankState, RankInitReport};
 
@@ -66,6 +68,8 @@ pub(super) struct RankCtx {
     pub(super) mtp_graph_abort: Arc<AtomicBool>,
     pub(super) lockstep_failed_gen: Arc<AtomicU64>,
     pub(super) shared_host_kv: Arc<SharedHostKvRegistry>,
+    /// Present only for the Host KV backend.
+    pub(super) hostkv_fit: Option<Arc<HostKvFitTable>>,
 }
 
 /// Per-rank active GPU resources dropped atomically on `WorkerCmd::Sleep` and rebuilt on `Wake`.
@@ -393,47 +397,72 @@ pub(super) fn capture_mtp_bucket_lockstep(
     Ok(true)
 }
 
+/// Everything a rank does before its plan is final. No early return may skip `HostKvFitTable::join`.
+fn load_rank_weights(ctx: &RankCtx) -> Result<(WeightArena, LoadedMemory)> {
+    ctx.sess.bind_thread()?;
+
+    // Start optional rank-local sidecar page-cache warm-up BEFORE WeightArena loading
+    // so large host sidecar warm-up overlaps 100% with parallel `.1cw` H2D load.
+    start_rank_sidecar_prefetch(
+        &ctx.model_cfg,
+        &ctx.config.pack_dir,
+        ctx.rank,
+        ctx.plan.host_kv.total_host_ram_bytes,
+    );
+
+    let load_opts = LoadOptions {
+        loader_threads: ctx.config.loader_threads,
+        ring_slots: 4,
+        chunk_bytes: 16 * 1024 * 1024,
+        repack_qpn2: ctx.config.repack_qpn2_on_load,
+        strict_plan: ctx.config.strict_plan,
+    };
+
+    let arena = WeightArena::load_rank(
+        &ctx.sess,
+        ctx.comm.as_ref(),
+        &ctx.config.pack_dir,
+        ctx.rank,
+        ctx.world_size,
+        &load_opts,
+    )?;
+    let device = device_query(ctx.sess.device_id())?;
+    let memory = LoadedMemory {
+        arena_bytes: arena.manifest.arena_bytes,
+        free_bytes: device.free_vram_bytes,
+        total_bytes: device.total_vram_bytes,
+    };
+    Ok((arena, memory))
+}
+
 /// Barrier-safe rank initialization & eager CUDA Graph capture shared by boot and `Wake`.
 /// If any rank fails during weight load or buffer allocation, it sets `ctx.init_failed` and
 /// still participates in the post-init barrier so peer ranks abort cleanly without deadlocking.
 pub(super) fn rank_worker_init(ctx: &RankCtx) -> Result<(ActiveRankState, RankInitReport)> {
     let init_res = (|| -> Result<_> {
-        ctx.sess.bind_thread()?;
-
-        // Start optional rank-local sidecar page-cache warm-up BEFORE WeightArena loading
-        // so large host sidecar warm-up overlaps 100% with parallel `.1cw` H2D load.
-        start_rank_sidecar_prefetch(
-            &ctx.model_cfg,
-            &ctx.config.pack_dir,
-            ctx.rank,
-            ctx.plan.host_kv.total_host_ram_bytes,
-        );
-
-        let load_opts = LoadOptions {
-            loader_threads: ctx.config.loader_threads,
-            ring_slots: 4,
-            chunk_bytes: 16 * 1024 * 1024,
-            repack_qpn2: ctx.config.repack_qpn2_on_load,
-            strict_plan: ctx.config.strict_plan,
+        let loaded = load_rank_weights(ctx);
+        let (arena, rank_plan) = match &ctx.hostkv_fit {
+            Some(fit) => {
+                let measured = loaded.and_then(|(arena, memory)| {
+                    let plan = fit.rank_plan();
+                    let room = measure_hostkv_rank(&ctx.sess, &arena, &ctx.model_cfg, &plan)
+                        .context("measure the memory left for Host KV")?;
+                    Ok((arena, memory, room))
+                });
+                fit.join(ctx.rank, &ctx.graph_barrier, measured, hostkv_fit::probe)?
+            }
+            None => {
+                let (arena, memory) = loaded?;
+                let mut rank_plan = ctx.plan.clone();
+                rank_plan.vram = ctx.plan.vram.for_loaded_rank(
+                    memory.arena_bytes,
+                    memory.free_bytes,
+                    ctx.plan.block_size,
+                );
+                (arena, rank_plan)
+            }
         };
-
-        let arena = WeightArena::load_rank(
-            &ctx.sess,
-            ctx.comm.as_ref(),
-            &ctx.config.pack_dir,
-            ctx.rank,
-            ctx.world_size,
-            &load_opts,
-        )?;
         let timings = arena.timings.clone();
-
-        let mut rank_plan = ctx.plan.clone();
-        let after_load = device_query(ctx.sess.device_id())?;
-        rank_plan.vram = ctx.plan.vram.for_loaded_rank(
-            arena.manifest.arena_bytes,
-            after_load.free_vram_bytes,
-            ctx.plan.block_size,
-        );
         let mut runner =
             build_model_runner(&ctx.sess, arena, &ctx.model_cfg, &rank_plan, ctx.rank)?;
         // Different ranks may downsize the draft batch differently. Capture exactly the same
@@ -660,10 +689,18 @@ pub(super) fn rank_worker_init(ctx: &RankCtx) -> Result<(ActiveRankState, RankIn
     };
 
     let graph_s = t_graph.elapsed().as_secs_f64();
+    if let Some(device) = runner.hostkv_device() {
+        device.reset_traffic(stream)?;
+    }
     let after_graph = device_query(ctx.sess.device_id())?;
     let used = after_graph
         .total_vram_bytes
         .saturating_sub(after_graph.free_vram_bytes);
+    let history = ctx
+        .hostkv_fit
+        .as_ref()
+        .map(|fit| fit.captured(ctx.rank, after_graph.free_vram_bytes, runner.as_mut()))
+        .transpose()?;
     info!(
         rank = ctx.rank,
         usable_blocks = runner.usable_kv_blocks(),
@@ -673,6 +710,7 @@ pub(super) fn rank_worker_init(ctx: &RankCtx) -> Result<(ActiveRankState, RankIn
         "measured resident capacity after eager graph capture"
     );
     let report = RankInitReport {
+        history,
         accel: runner.accel_profile().cloned(),
         rank: ctx.rank,
         timings,

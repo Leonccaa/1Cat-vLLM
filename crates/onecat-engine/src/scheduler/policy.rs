@@ -731,6 +731,34 @@ pub(super) fn order_prefill_indices(
 }
 
 impl ContinuousScheduler {
+    pub(super) fn idle_capacity_victim(&mut self) -> Option<usize> {
+        if !self.running.is_empty() || self.has_active_lane_jobs() || self.waiting.is_empty() {
+            return None;
+        }
+        let admits =
+            |s: &Self| !s.free_gdn_slots.is_empty() && s.select_next_waiting_idx().is_some();
+        if admits(self)
+            || self.hostkv_pressure_can_clear()
+            || (self.hostkv.is_some()
+                && !self.free_gdn_slots.is_empty()
+                && self.hostkv_wait_for_save_on_idle())
+            || (self.hostkv_yield_published() && admits(self))
+        {
+            return None;
+        }
+        let mut eligible = self
+            .waiting
+            .iter()
+            .enumerate()
+            .filter(|(_, w)| !self.hostkv_waits(w));
+        eligible
+            .clone()
+            .filter(|(_, w)| w.wait_steps >= self.lpm_max_wait_steps)
+            .min_by_key(|(_, w)| w.enqueued_at_cycle)
+            .or_else(|| eligible.next())
+            .map(|(idx, _)| idx)
+    }
+
     pub(super) fn pp_prefill_tail_reserve(&self, budget: usize) -> (usize, bool) {
         const MAX_PP_TAIL_PACK_SEQS: usize = 8;
         const MAX_PP_TAIL_HOLD_BODY_TOKENS: usize = 160_000;
@@ -838,14 +866,22 @@ impl ContinuousScheduler {
                 >= 2
     }
 
-    /// Never preempt a partly ingested prompt just to make an optional interleaved step.
-    pub(super) fn decoders_fit(&self) -> bool {
+    /// Active decoder count and the blocks needed for their next ordinary step.
+    pub(super) fn decode_block_demand(&self) -> (usize, usize) {
         self.running
             .iter()
             .filter(|s| !s.is_prefilling())
-            .map(|s| self.extra_kv_blocks_needed(s.req.id, s.kv_len, 1))
-            .sum::<usize>()
-            <= self.kv_pool.free_blocks()
+            .fold((0, 0), |(count, blocks), s| {
+                (
+                    count + 1,
+                    blocks + self.extra_kv_blocks_needed(s.req.id, s.kv_len, 1),
+                )
+            })
+    }
+
+    /// Never preempt a partly ingested prompt just to make an optional interleaved step.
+    pub(super) fn decoders_fit(&self) -> bool {
+        self.decode_block_demand().1 <= self.kv_pool.free_blocks()
     }
 
     fn draft_width(&mut self, rows: &[usize]) -> Option<usize> {

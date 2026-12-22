@@ -5,10 +5,9 @@
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Barrier, mpsc as std_mpsc};
 
-use anyhow::Result;
-use onecat_kv::HiCacheEvictOp;
+use anyhow::{Context, Result};
 use onecat_models::blocks::step_io;
-use onecat_models::{ForwardOutcome, StepCancelContext, StepInput};
+use onecat_models::{ForwardOutcome, StepCancelContext};
 use onecat_ops::comm as ops_comm;
 use onecat_ops::{Comm, DeviceMutPtr, OnecatStream, Session, SmPartition, stream_sync};
 use onecat_plan::{EngineConfig, ModelConfig, SM70ExecutionPlan};
@@ -16,22 +15,20 @@ use tracing::{error, info};
 
 use crate::request::TokenLogprobInfo;
 
+use super::history_io;
 use super::host_kv_slab::SharedHostKvRegistry;
+use super::hostkv_fit::HostKvFitTable;
 use super::rank_worker_init::{ActiveRankState, RankCtx, query_used_vram, rank_worker_init};
-use super::sampler::{
-    execute_sparse_spec_rejection, execute_sparse_spec_rejection_masked, sample_standard_step,
-};
-use super::types::{
-    MtpRoundDispatch, OverlapRankState, RankInitReport, StepDispatch, WorkerCmd, WorkerResult,
-};
+use super::sampler::sample_standard_step;
+use super::types::{OverlapRankState, RankInitReport, StepDispatch, WorkerCmd, WorkerResult};
 
 #[path = "rank_worker_aux.rs"]
 mod rank_worker_aux;
 use rank_worker_aux::{
-    execute_hicache_lockstep, execute_state_l2_demotes_lockstep,
-    execute_state_l2_promotes_lockstep, execute_state_slab_to_hicache_handoff_lockstep,
-    prepare_step_lockstep, resolve_decode_graph_key, resolve_mtp_graph_bucket,
-    run_mtp_prefill_sync, sync_tiered_kv_lockstep,
+    execute_hicache_lockstep, execute_rank_embed_chunk, execute_rank_mtp_round,
+    execute_state_l2_demotes_lockstep, execute_state_l2_promotes_lockstep,
+    execute_state_slab_to_hicache_handoff_lockstep, prepare_step_lockstep,
+    resolve_decode_graph_key, run_mtp_prefill_sync, sync_hostkv_bindings, sync_tiered_kv_lockstep,
 };
 
 #[allow(clippy::too_many_arguments)]
@@ -50,6 +47,7 @@ pub(super) fn rank_worker_main(
     mtp_graph_abort: Arc<AtomicBool>,
     lockstep_failed_gen: Arc<AtomicU64>,
     shared_host_kv: Arc<SharedHostKvRegistry>,
+    hostkv_fit: Option<Arc<HostKvFitTable>>,
     init_tx: std_mpsc::Sender<Result<RankInitReport>>,
     cmd_rx: std_mpsc::Receiver<WorkerCmd>,
     done_tx: std_mpsc::Sender<Result<WorkerResult>>,
@@ -69,6 +67,7 @@ pub(super) fn rank_worker_main(
         mtp_graph_abort,
         lockstep_failed_gen,
         shared_host_kv,
+        hostkv_fit,
     };
 
     let (mut active, report) = match rank_worker_init(&ctx) {
@@ -122,6 +121,30 @@ pub(super) fn rank_worker_main(
                     stream,
                 );
             }
+            WorkerCmd::StartHostKv(payload, reply) => {
+                let result = active
+                    .as_mut()
+                    .context("host KV runner not loaded")
+                    .and_then(|st| history_io::start(st.runner.as_mut(), &ctx.sess, payload));
+                let _ = reply.send(result);
+            }
+            WorkerCmd::HostKvTraffic(reply) => {
+                let current = last_restricted;
+                let stream = select_stream(main_restricted.as_ref(), &mut last_restricted, current);
+                let snapshot = active
+                    .as_ref()
+                    .and_then(|st| st.runner.hostkv_device())
+                    .ok_or_else(|| anyhow::anyhow!("host KV device unavailable"))
+                    .and_then(|dev| dev.traffic(ctx.rank, stream));
+                let _ = reply.send(snapshot);
+            }
+            WorkerCmd::History(cmd) => {
+                // Every switch syncs the other Main stream, so the current one covers both.
+                let current = last_restricted;
+                let stream = select_stream(main_restricted.as_ref(), &mut last_restricted, current);
+                let store = active.as_mut().and_then(|st| st.runner.hostkv_snapshot());
+                cmd.run(&ctx.sess, store, stream);
+            }
             WorkerCmd::CreatePrefillLane {
                 lane_sess,
                 max_chunk_tokens,
@@ -164,6 +187,18 @@ pub(super) fn rank_worker_main(
                     break;
                 }
             }
+            WorkerCmd::HostKvLend(lending, changes) => {
+                let res = rank_worker_aux::hostkv_lend(
+                    primary_stream,
+                    main_restricted.as_ref(),
+                    active.as_mut(),
+                    lending,
+                    &changes,
+                );
+                if done_tx.send(res).is_err() {
+                    break;
+                }
+            }
             WorkerCmd::SyncTieredKv {
                 dirty_generations,
                 overflow_active,
@@ -197,6 +232,7 @@ pub(super) fn rank_worker_main(
                     if let Some(ref hc) = st.hicache_host {
                         let _ = hc.sync_stream();
                     }
+                    history_io::stop(st.runner.as_mut());
                 } else {
                     let _ = stream_sync(stream);
                 }
@@ -215,6 +251,7 @@ pub(super) fn rank_worker_main(
                     if let Some(ref hc) = st.hicache_host {
                         let _ = hc.sync_stream();
                     }
+                    history_io::stop(st.runner.as_mut());
                 }
                 if let Some(ref p) = main_restricted {
                     let _ = p.sync();
@@ -362,15 +399,10 @@ pub(super) fn rank_worker_main(
                     break;
                 }
             }
-            WorkerCmd::EmbedChunk {
-                step,
-                hicache_evict_ops,
-            } => {
+            WorkerCmd::EmbedChunk(chunk) => {
                 let stream = select_stream(main_restricted.as_ref(), &mut last_restricted, false);
                 let res = match active.as_mut() {
-                    Some(st) => {
-                        execute_rank_embed_chunk(&ctx, st, &step, &hicache_evict_ops, stream)
-                    }
+                    Some(st) => execute_rank_embed_chunk(&ctx, st, &chunk, stream),
                     None => Err(anyhow::anyhow!("rank {} worker is sleeping", ctx.rank)),
                 };
                 if done_tx.send(res).is_err() {
@@ -379,159 +411,6 @@ pub(super) fn rank_worker_main(
             }
         }
     }
-}
-
-fn execute_rank_embed_chunk(
-    ctx: &RankCtx,
-    st: &mut ActiveRankState,
-    step: &StepInput,
-    hicache_evict_ops: &[HiCacheEvictOp],
-    stream: OnecatStream,
-) -> Result<WorkerResult> {
-    if st.overlap.in_flight_slot.is_some() {
-        st.overlap.drain_streams(stream)?;
-    }
-    execute_state_slab_to_hicache_handoff_lockstep(ctx, st, hicache_evict_ops)?;
-    execute_hicache_lockstep(ctx, st, hicache_evict_ops, &[], stream)?;
-    let hidden = st
-        .runner
-        .embed_step(&ctx.sess, ctx.comm.as_ref(), step, stream)?;
-    stream_sync(stream)?;
-    Ok(WorkerResult::EmbedHidden(hidden))
-}
-
-fn execute_rank_mtp_round(
-    ctx: &RankCtx,
-    st: &mut ActiveRankState,
-    dispatch: &MtpRoundDispatch,
-    vocab_size: i32,
-    rank_gpu_timer: &mut super::telemetry::RankGpuTimer,
-    stream: OnecatStream,
-) -> Result<WorkerResult> {
-    if st.overlap.in_flight_slot.is_some() {
-        st.overlap.drain_streams(stream)?;
-    }
-    if let Some(ref prev_sync) = dispatch.prev_sync {
-        st.runner.execute_mtp_sync(
-            &ctx.sess,
-            ctx.comm.as_ref(),
-            &st.graph_cache,
-            prev_sync,
-            stream,
-        )?;
-    }
-    execute_state_slab_to_hicache_handoff_lockstep(ctx, st, &dispatch.hicache_evict_ops)?;
-    execute_state_l2_demotes_lockstep(ctx, st, &dispatch.state_l2_demote_ops, stream)?;
-    if !dispatch.tail_saves.is_empty() {
-        st.runner.save_state_tails(&dispatch.tail_saves, stream)?;
-    }
-    if !dispatch.released_gdn_slots.is_empty() {
-        st.runner.release_gdn_slots(&dispatch.released_gdn_slots);
-    }
-    sync_tiered_kv_lockstep(
-        ctx,
-        st,
-        &dispatch.dirty_kv_generations,
-        dispatch.kv_overflow_active,
-        stream,
-    )?;
-    execute_hicache_lockstep(
-        ctx,
-        st,
-        &dispatch.hicache_evict_ops,
-        &dispatch.hicache_prefetch_ops,
-        stream,
-    )?;
-    execute_state_l2_promotes_lockstep(ctx, st, &dispatch.state_l2_promote_ops, stream)?;
-    let k = dispatch.round.mtp_steps as usize;
-    let max_k = st.runner.mtp_steps();
-    let effective_bucket = resolve_mtp_graph_bucket(ctx, st, dispatch.bucket, k, max_k, stream)?;
-    let want_timing = ctx.rank == 0 && dispatch.record_gpu_timing;
-    st.runner.set_spec_gpu_timing(want_timing);
-    if want_timing {
-        rank_gpu_timer.mark_start(&ctx.sess, stream)?;
-    }
-    let (drafts, verify) = st.runner.execute_mtp_round(
-        &ctx.sess,
-        ctx.comm.as_ref(),
-        &st.graph_cache,
-        &dispatch.round,
-        effective_bucket,
-        stream,
-    )?;
-    if dispatch.all_pure_greedy {
-        let gpu_timing = super::telemetry::finish_rank_spec_timing(
-            want_timing,
-            st.runner.as_mut(),
-            rank_gpu_timer,
-            stream,
-        );
-        return Ok(WorkerResult::MtpRound {
-            drafts,
-            verify,
-            accepted_counts: None,
-            logprobs: None,
-            gpu_timing,
-            sync_launched_in_round: st.runner.mtp_sync_launched_in_round(),
-        });
-    }
-    let draft_dist = st.runner.take_last_draft_dist();
-    let (logits, sharded) = (st.runner.logits_ptr(), st.runner.lm_head_is_sharded());
-    let (n_seqs, k1) = (dispatch.round.num_seqs, dispatch.round.mtp_steps + 1);
-    let (counts, accepted_tokens, logprobs) = if dispatch.token_masks.is_empty() {
-        execute_sparse_spec_rejection(
-            &ctx.sess,
-            ctx.rank,
-            ctx.world_size,
-            ctx.comm.as_ref(),
-            logits,
-            sharded,
-            &st.sampler_bufs,
-            &drafts,
-            draft_dist.as_ref(),
-            &dispatch.sampling,
-            dispatch.penalty_csr.as_deref(),
-            n_seqs,
-            k1,
-            vocab_size,
-            &dispatch.seeds,
-            stream,
-        )?
-    } else {
-        execute_sparse_spec_rejection_masked(
-            &ctx.sess,
-            ctx.rank,
-            ctx.world_size,
-            ctx.comm.as_ref(),
-            logits,
-            sharded,
-            &st.sampler_bufs,
-            &drafts,
-            draft_dist.as_ref(),
-            &dispatch.sampling,
-            dispatch.penalty_csr.as_deref(),
-            &dispatch.token_masks,
-            n_seqs,
-            k1,
-            vocab_size,
-            &dispatch.seeds,
-            stream,
-        )?
-    };
-    let gpu_timing = super::telemetry::finish_rank_spec_timing(
-        want_timing,
-        st.runner.as_mut(),
-        rank_gpu_timer,
-        stream,
-    );
-    Ok(WorkerResult::MtpRound {
-        drafts,
-        verify: accepted_tokens,
-        accepted_counts: Some(counts),
-        logprobs,
-        gpu_timing,
-        sync_launched_in_round: st.runner.mtp_sync_launched_in_round(),
-    })
 }
 
 fn execute_rank_step(
@@ -571,6 +450,7 @@ fn execute_rank_step(
         st.runner
             .restore_gdn_states(&step.restore_gdn_copies, stream)?;
     }
+    sync_hostkv_bindings(st, &step.hostkv_bindings, stream)?;
     let allow_decode_graph = ctx
         .model_cfg
         .family

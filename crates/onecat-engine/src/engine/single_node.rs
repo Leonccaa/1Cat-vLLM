@@ -17,39 +17,26 @@ use tokenizers::Tokenizer;
 use crate::scheduler::{ContinuousScheduler, DeferredToken, ScheduledWork};
 use crate::tokenizer::TokenizerDecode;
 
+use super::hostkv_lend::return_when_idle;
 use super::lane_boot::{
-    CapturedGraphTracker, LanePumpCtx, LanePumpOpts, MainStreamDirty, prepare_main_dispatch_stream,
-    pump_prefill_lane,
+    CapturedGraphTracker, LanePumpCtx, LanePumpOpts, MainStreamDirty, poll_completions,
+    prepare_main_dispatch_stream, pump_prefill_lane,
 };
 use super::lane_worker::LaneWorkerPool;
 use super::single_node_control::{
-    CoordinatorExitGuard, PendingAck, PendingControls, absorb_awake_controls, drain_pending_acks,
-    process_awake_controls, recv_rank0_tokens, requeue_unexecuted_step_ops, run_sleeping_iteration,
+    CoordinatorExitGuard, PendingAck, PendingControls, PendingEmbed, absorb_awake_controls,
+    drain_pending_acks, process_awake_controls, recv_rank0_tokens, requeue_unexecuted_step_ops,
+    run_sleeping_iteration,
 };
 use super::single_node_dispatch::{
     DispatchOpts, InFlightWork, LookaheadCtx, RoundWakePacer, broadcast_cmd, commit_standard_step,
-    dispatch_work, flush_deferred_sync, plan_lookahead, recv_rank0_mtp_round_paced,
-    recv_rank0_tokens_with_adoption,
+    dispatch_work, finish_standard_tail, flush_deferred_sync, plan_lookahead,
+    recv_rank0_mtp_round_paced, recv_rank0_tokens_with_adoption, take_unified_dispatch_state,
 };
 use super::types::{
     BtRecyclePool, LoopMetrics, SchedulerRebuildConfig, SharedState, WorkerCmd, WorkerResult,
     drain_incoming_fast, reject_incoming_fast,
 };
-
-// A second request can immediately restore this checkpoint on the Lane.
-// Restricted Main and Lane use separate streams. Each Standard reply follows
-// that rank's prefill and checkpoint write. Primary already drains on handoff.
-fn finish_standard_tail(
-    worker_done_rxs: &[std_mpsc::Receiver<Result<WorkerResult>>],
-    pending: &mut VecDeque<PendingAck>,
-    on_primary: bool,
-    step: &crate::scheduler::ScheduledStep,
-) -> bool {
-    if worker_done_rxs.len() > 1 {
-        pending.push_back(PendingAck::StandardTail);
-    }
-    on_primary || step.pending_gdn_saves.is_empty() || drain_pending_acks(worker_done_rxs, pending)
-}
 
 const STATS_PUBLISH_INTERVAL: Duration = Duration::from_millis(50);
 
@@ -76,12 +63,16 @@ pub(super) fn coordinator_loop<T: TokenizerDecode + 'static>(
         pool.attach_wake(Arc::clone(&shared));
     }
 
+    let mut history = super::hostkv_progress::Progress::start(&scheduler, &worker_txs, &shared);
     let mut metrics = LoopMetrics::new();
     let mut pending_acks: VecDeque<PendingAck> = VecDeque::new();
     let mut pending_emissions: Vec<DeferredToken> = Vec::new();
     let mut seq_generated: HashMap<u64, usize> = HashMap::new();
     let mut inflight: Option<InFlightWork> = None;
     let mut pending_controls = PendingControls::default();
+    let mut handoff = false;
+    let tier =
+        |pool: &Option<LaneWorkerPool>| pool.as_ref().and_then(LaneWorkerPool::in_flight_tier);
     let mut is_sleeping = false;
     let mut main_dirty = MainStreamDirty::default();
     let mut captured_graphs = CapturedGraphTracker::default();
@@ -106,33 +97,46 @@ pub(super) fn coordinator_loop<T: TokenizerDecode + 'static>(
     macro_rules! pump_lane {
         ($admit:expr, $demote:expr, $on_prim:expr, $has_inf:expr, $can_drain:expr) => {{
             let (allow_admit, allow_demote) = ($admit, $demote);
-            if lane_pool.is_none()
-                || (!lane_pool.as_ref().is_some_and(LaneWorkerPool::is_busy)
-                    && !scheduler.has_active_lane_jobs()
-                    && (!allow_admit || scheduler.waiting_count() == 0)
-                    && (!allow_demote || !scheduler.has_demotable_long_prefill()))
+            let opts = LanePumpOpts {
+                allow_admit,
+                allow_demote,
+                primary_reserved: $on_prim,
+                main_has_in_flight: $has_inf,
+                can_drain_primary: $can_drain,
+            };
+            let busy = lane_pool.as_ref().is_some_and(LaneWorkerPool::is_busy);
+            let mut lctx = LanePumpCtx {
+                lane_pool: &mut lane_pool,
+                scheduler: &mut scheduler,
+                metrics: &mut metrics,
+                shared: &shared,
+                worker_txs: &worker_txs,
+                worker_done_rxs: &worker_done_rxs,
+                pending_acks: &mut pending_acks,
+                deferred_mtp_sync: &mut deferred_mtp_sync,
+                main_dirty: &mut main_dirty,
+            };
+            if let Err(error) = poll_completions(
+                &mut lctx,
+                history.as_mut(),
+                &pending_controls,
+                &sched_cfg,
+            ) {
+                tracing::error!(%error, "Host KV transfer failed");
+                fatal_exit = true;
+                break;
+            }
+            if lctx.lane_pool.is_none()
+                || (!busy
+                    && !lctx.lane_pool.as_ref().is_some_and(LaneWorkerPool::hostkv_lent)
+                    && !lctx.scheduler.has_active_lane_jobs()
+                    && (!allow_admit || lctx.scheduler.waiting_count() == 0)
+                    && (!allow_demote || !lctx.scheduler.has_demotable_long_prefill()))
             {
                 true
             } else {
-                let opts = LanePumpOpts {
-                    allow_admit,
-                    allow_demote,
-                    primary_reserved: $on_prim,
-                    main_has_in_flight: $has_inf,
-                    can_drain_primary: $can_drain,
-                };
-                let mut lctx = LanePumpCtx {
-                    lane_pool: &mut lane_pool,
-                    scheduler: &mut scheduler,
-                    metrics: &mut metrics,
-                    shared: &shared,
-                    worker_txs: &worker_txs,
-                    worker_done_rxs: &worker_done_rxs,
-                    pending_acks: &mut pending_acks,
-                    deferred_mtp_sync: &mut deferred_mtp_sync,
-                    main_dirty: &mut main_dirty,
-                };
-                let ok = pump_prefill_lane(&mut lctx, opts);
+                let ok = pump_prefill_lane(&mut lctx, opts)
+                    && return_when_idle(&mut lctx, opts.can_drain_primary);
                 if ok && metrics.dirty {
                     let active_reqs = scheduler
                         .running_count()
@@ -149,7 +153,7 @@ pub(super) fn coordinator_loop<T: TokenizerDecode + 'static>(
     }
 
     macro_rules! dispatch_next {
-        ($work:expr) => {{
+        ($work:expr) => {'dispatch: {
             let is_mtp = matches!(&$work, ScheduledWork::MtpRound(_));
             if !is_mtp && !flush_deferred_sync!() {
                 false
@@ -159,8 +163,8 @@ pub(super) fn coordinator_loop<T: TokenizerDecode + 'static>(
                 } else {
                     None
                 };
-                let dirty_kv_generations = scheduler.drain_dirty_kv_generations();
-                let kv_overflow_active = scheduler.has_active_kv_overflow();
+                let (dirty_kv_generations, kv_overflow_active) =
+                    take_unified_dispatch_state(&mut scheduler);
                 let mut needs_excl = captured_graphs.needs_exclusive_primary(
                     &$work,
                     &graph_buckets,
@@ -179,6 +183,16 @@ pub(super) fn coordinator_loop<T: TokenizerDecode + 'static>(
                     &shared,
                     needs_excl,
                 );
+                if lane_pool.as_ref().is_some_and(LaneWorkerPool::failed_to_drain) {
+                    break 'dispatch false;
+                }
+                let hostkv_bindings = match scheduler.hostkv_take_bindings(false) {
+                    Ok(updates) => updates,
+                    Err(e) => {
+                        tracing::error!(error = %format_args!("{e:#}"), "Main Host KV binding preparation failed");
+                        break 'dispatch false;
+                    }
+                };
                 let ctrl = pending_controls.sleep.is_some() || !pending_controls.embeds.is_empty();
                 let la_ctx = LookaheadCtx {
                     sched_cfg: &sched_cfg,
@@ -204,6 +218,7 @@ pub(super) fn coordinator_loop<T: TokenizerDecode + 'static>(
                         use_restricted_stream: use_restricted,
                         prev_sync,
                         bt_recycle: is_mtp.then(|| Arc::clone(&bt_recycle)),
+                        hostkv_bindings,
                         dirty_kv_generations,
                         kv_overflow_active,
                     },
@@ -220,7 +235,6 @@ pub(super) fn coordinator_loop<T: TokenizerDecode + 'static>(
             }
         }};
     }
-
     loop {
         let Some(mut cur) = inflight.take() else {
             mtp_pacer.reset();
@@ -257,6 +271,8 @@ pub(super) fn coordinator_loop<T: TokenizerDecode + 'static>(
                     break;
                 }
                 if !is_sleeping {
+                    history =
+                        super::hostkv_progress::Progress::start(&scheduler, &worker_txs, &shared);
                     main_dirty.clear();
                     captured_graphs.reset();
                     last_kv_overflow_active = false;
@@ -264,16 +280,19 @@ pub(super) fn coordinator_loop<T: TokenizerDecode + 'static>(
                 continue;
             }
 
+            if history.is_some() {
+                // Observe queued Sleep before the first chance to issue optional copies.
+                absorb_awake_controls(&shared, &mut pending_controls);
+            }
             let awake = pending_controls.sleep.is_none();
-            // Give admitted Main work first dispatch after Full, across both Lane polls.
-            let handoff = scheduler.running_count() != 0
-                && lane_pool.as_ref().and_then(LaneWorkerPool::in_flight_tier)
-                    == Some(PrefillLaneTier::Full);
+            // Give admitted Main work first dispatch after Full, even across a control retry.
+            handoff = scheduler.running_count() != 0
+                && (handoff || tier(&lane_pool) == Some(PrefillLaneTier::Full));
             if !pump_lane!(awake, awake && !handoff, handoff, false, true) {
                 fatal_exit = true;
                 break;
             }
-            if process_awake_controls(
+            match process_awake_controls(
                 &shared,
                 &sched_cfg,
                 &mut scheduler,
@@ -285,50 +304,33 @@ pub(super) fn coordinator_loop<T: TokenizerDecode + 'static>(
                 mtp_steps,
                 &mut is_sleeping,
             ) {
-                continue;
+                Ok(false) => {}
+                Ok(true) => continue,
+                Err(e) => {
+                    tracing::error!(error = %e, "awake control failed");
+                    fatal_exit = true;
+                    break;
+                }
             }
 
             if !scheduler.has_work() {
                 shared.record_progress(scheduler.has_active_lane_jobs());
+                if let Some(progress) = &mut history
+                    && pending_controls.can_sample(&shared)
+                {
+                    metrics.dirty |= progress.sample_idle(&mut scheduler, lane_pool.as_ref());
+                }
                 if metrics.dirty {
                     metrics.publish(&shared, &scheduler, mtp_steps);
                 }
-                let mut inc = shared.incoming.lock();
-                shared.has_incoming.store(false, Ordering::Release);
-                shared.incoming_reqs.store(0, Ordering::Release);
-                if inc.is_empty() && !scheduler.has_work() {
-                    if shared.shutdown.load(Ordering::Acquire) {
-                        break;
-                    }
-                    if shared.has_control.load(Ordering::Acquire)
-                        || (!pending_controls.embeds.is_empty()
-                            && !scheduler.has_active_lane_jobs())
-                        || lane_pool
-                            .as_ref()
-                            .is_some_and(LaneWorkerPool::has_ready_chunk)
-                    {
-                        continue;
-                    }
-                    let wait_ms = if lane_pool.as_ref().is_some_and(LaneWorkerPool::is_busy) {
-                        2
-                    } else {
-                        5
-                    };
-                    shared
-                        .wake
-                        .wait_for(&mut inc, Duration::from_millis(wait_ms));
-                    shared.has_incoming.store(false, Ordering::Release);
-                    shared.incoming_reqs.store(0, Ordering::Release);
-                    if shared.shutdown.load(Ordering::Acquire) && inc.is_empty() {
-                        break;
-                    }
-                }
-                if shared.sleeping.load(Ordering::Acquire) {
-                    inc.clear();
-                } else {
-                    for req in inc.drain(..) {
-                        scheduler.enqueue(req);
-                    }
+                if super::single_node_control::idle_incoming(
+                    &shared,
+                    &mut scheduler,
+                    &pending_controls,
+                    history.as_ref(),
+                    lane_pool.as_ref(),
+                ) {
+                    continue;
                 }
             } else if pending_controls.sleep.is_none() {
                 drain_incoming_fast(&shared, &mut scheduler);
@@ -336,6 +338,11 @@ pub(super) fn coordinator_loop<T: TokenizerDecode + 'static>(
 
             if shared.shutdown.load(Ordering::Acquire) {
                 break;
+            }
+            if history.is_some()
+                && (!scheduler.has_work() || absorb_awake_controls(&shared, &mut pending_controls))
+            {
+                continue; // Handle Sleep before copies. Late embeds can wait one generation step.
             }
             let awake = pending_controls.sleep.is_none();
             if !pump_lane!(awake, awake && !handoff, handoff, false, true) {
@@ -351,17 +358,23 @@ pub(super) fn coordinator_loop<T: TokenizerDecode + 'static>(
             if let Some(buf) = bt_recycle.lock().pop() {
                 scheduler.recycle_mtp_block_table(buf);
             }
-            let tier = lane_pool.as_ref().and_then(LaneWorkerPool::in_flight_tier);
-            let Some(work) = scheduler.schedule_with_lane(tier) else {
+            handoff = false;
+            let Some(work) = scheduler.schedule_with_lane(tier(&lane_pool)) else {
                 let deadline = pending_controls.sleep.as_ref().map(|(d, _)| *d);
+                if history.is_some() && metrics.dirty {
+                    metrics.publish(&shared, &scheduler, mtp_steps); // Before the wait below.
+                }
+                if let Some(progress) = &history
+                    && !lane_pool.as_ref().is_some_and(LaneWorkerPool::is_busy)
+                    && progress.wait(&shared, deadline)
+                {
+                    continue;
+                }
                 if scheduler.running_count() == 0
                     && scheduler.waiting_count() > 0
                     && !scheduler.has_active_lane_jobs()
                 {
-                    let rejected = scheduler.reject_unadmittable_waiting();
-                    if rejected > 0 {
-                        metrics.dirty = true;
-                    }
+                    metrics.dirty |= scheduler.reject_unadmittable_waiting() > 0;
                 }
                 if metrics.dirty {
                     metrics.publish(&shared, &scheduler, mtp_steps);
@@ -635,11 +648,8 @@ pub(super) fn coordinator_loop<T: TokenizerDecode + 'static>(
                         || commit_stats.rolled_back_kv_blocks
                         || commit_stats.freed_gdn_slots)
                 {
-                    // If a sequence finished, rolled back KV blocks, or recycled physical GDN/GDP
-                    // slots on `main_restricted` while an overlapped `MTP_SYNC_GRAPH` (or
-                    // stochastic `MtpSync`) may still be reading/writing them on GPU, force a
-                    // main-stream drain before the Prefill Lane can allocate those freshly-freed
-                    // resources onto `part_restricted`.
+                    // Drain Main before Lane reuses KV or GDN slots that an
+                    // overlapped MTP sync on the restricted stream may still touch.
                     main_dirty.mark(true);
                 }
                 if let Some(sync_input) = maybe_sync {
@@ -723,12 +733,13 @@ pub(super) fn coordinator_loop<T: TokenizerDecode + 'static>(
             fatal_exit = true;
             break;
         }
-        if !pending_controls.embeds.is_empty() {
-            let max_len = pending_controls
-                .embeds
-                .front()
-                .map_or(0, |e| e.token_seqs.iter().map(Vec::len).max().unwrap_or(0));
-            if !scheduler.has_work() || scheduler.can_alloc_temp_embed(max_len) {
+        if let Some(embed) = pending_controls.embeds.front() {
+            let max_len = embed.max_len();
+            if !scheduler.has_work()
+                || scheduler.can_alloc_temp_embed(max_len)
+                || (history.is_some()
+                    && max_len > PendingEmbed::hostkv_limit(&sched_cfg, &scheduler))
+            {
                 continue;
             }
         }
@@ -736,8 +747,7 @@ pub(super) fn coordinator_loop<T: TokenizerDecode + 'static>(
         if let Some(buf) = bt_recycle.lock().pop() {
             scheduler.recycle_mtp_block_table(buf);
         }
-        let tier = lane_pool.as_ref().and_then(LaneWorkerPool::in_flight_tier);
-        if let Some(next_work) = scheduler.schedule_with_lane(tier)
+        if let Some(next_work) = scheduler.schedule_with_lane(tier(&lane_pool))
             && !dispatch_next!(next_work)
         {
             fatal_exit = true;
@@ -745,9 +755,7 @@ pub(super) fn coordinator_loop<T: TokenizerDecode + 'static>(
         }
     }
 
-    // Immediately flip `is_alive() == false`, reject new submissions, fail pending control
-    // commands, terminate all active/waiting/lane requests without fabricating FinishReason::Stop,
-    // and publish clean zeroed queue/running stats BEFORE potentially slow lane/worker teardown.
+    // Reject submissions and clear requests/stats before potentially slow worker teardown.
     exit_guard.mark_exited_and_drain();
     drop(pending_controls);
     if !pending_emissions.is_empty() {
@@ -760,35 +768,30 @@ pub(super) fn coordinator_loop<T: TokenizerDecode + 'static>(
     if let Some(pool) = lane_pool.take() {
         pool.shutdown();
     }
-    if !fatal_exit && !pending_acks.is_empty() {
-        let _ = drain_pending_acks(&worker_done_rxs, &mut pending_acks);
+    let healthy = !fatal_exit && drain_pending_acks(&worker_done_rxs, &mut pending_acks);
+    if healthy && super::hostkv_progress::finish(history, &mut scheduler) {
+        metrics.publish(&shared, &scheduler, mtp_steps);
     }
 }
 
 #[cfg(test)]
-#[path = "single_node_tests.rs"]
-mod tests;
-
+#[path = "single_node_cancel_tests.rs"]
+mod cancel_tests;
 #[cfg(test)]
 #[path = "single_node_control_tests.rs"]
 mod control_tests;
-
-#[cfg(test)]
-#[path = "single_node_cancel_tests.rs"]
-mod cancel_tests;
-
-#[cfg(test)]
-#[path = "single_node_lifecycle_tests.rs"]
-mod lifecycle_tests;
-
-#[cfg(test)]
-#[path = "single_node_lane_stats_tests.rs"]
-mod lane_stats_tests;
-
-#[cfg(test)]
-#[path = "single_node_lane_wake_tests.rs"]
-mod lane_wake_tests;
-
 #[cfg(test)]
 #[path = "single_node_lane_pool_tests.rs"]
 mod lane_pool_tests;
+#[cfg(test)]
+#[path = "single_node_lane_stats_tests.rs"]
+mod lane_stats_tests;
+#[cfg(test)]
+#[path = "single_node_lane_wake_tests.rs"]
+mod lane_wake_tests;
+#[cfg(test)]
+#[path = "single_node_lifecycle_tests.rs"]
+mod lifecycle_tests;
+#[cfg(test)]
+#[path = "single_node_tests.rs"]
+mod tests;

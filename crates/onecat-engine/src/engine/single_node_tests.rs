@@ -8,7 +8,9 @@ use onecat_plan::ModelFamily;
 use onecat_weights::LoadTimings;
 use tokio::sync::mpsc as tokio_mpsc;
 
-use super::super::types::{ControlCmd, EngineStats, RankInitReport, SleepState};
+use super::super::types::{
+    ControlCmd, EngineStats, RankInitReport, SleepState, intersect_captured_spec_ks,
+};
 use super::*;
 use crate::request::{CancellationToken, FinishReason, GenerateRequest, SamplingParams};
 
@@ -43,8 +45,9 @@ fn test_sched_cfg() -> SchedulerRebuildConfig {
         scheduler_policy: Default::default(),
     }
 }
-fn mock_wake_report(rank: usize) -> RankInitReport {
+pub(super) fn mock_wake_report(rank: usize) -> RankInitReport {
     RankInitReport {
+        history: None,
         accel: None,
         rank,
         timings: LoadTimings::default(),
@@ -139,8 +142,12 @@ fn async_overlap_coordinator_tp2_standard_and_mtp_deterministic_output() {
             while let Ok(cmd) = cmd_rx.recv() {
                 match cmd {
                     WorkerCmd::Adapter(_)
+                    | WorkerCmd::History(_)
+                    | WorkerCmd::HostKvTraffic(_)
+                    | WorkerCmd::StartHostKv(..)
                     | WorkerCmd::CreatePrefillLane { .. }
                     | WorkerCmd::SetMainRestrictedPartition(_)
+                    | WorkerCmd::HostKvLend(..)
                     | WorkerCmd::DrainPrimary(_) => unreachable!(),
                     WorkerCmd::Shutdown => break,
                     WorkerCmd::Sleep => {
@@ -225,7 +232,7 @@ fn async_overlap_coordinator_tp2_standard_and_mtp_deterministic_output() {
                             break;
                         }
                     }
-                    WorkerCmd::EmbedChunk { .. } => {
+                    WorkerCmd::EmbedChunk(_) => {
                         if done_tx.send(Ok(WorkerResult::EmbedHidden(None))).is_err() {
                             break;
                         }
@@ -270,7 +277,6 @@ fn async_overlap_coordinator_tp2_standard_and_mtp_deterministic_output() {
         ]
     );
 
-    // Clean shutdown with zero hangs.
     shared.shutdown.store(true, Ordering::SeqCst);
     shared.wake.notify_all();
     coord.join().unwrap();
@@ -316,8 +322,12 @@ fn sleep_drains_rejects_and_wake_resumes_exact_generation() {
             while let Ok(cmd) = cmd_rx.recv() {
                 match cmd {
                     WorkerCmd::Adapter(_)
+                    | WorkerCmd::History(_)
+                    | WorkerCmd::HostKvTraffic(_)
+                    | WorkerCmd::StartHostKv(..)
                     | WorkerCmd::CreatePrefillLane { .. }
                     | WorkerCmd::SetMainRestrictedPartition(_)
+                    | WorkerCmd::HostKvLend(..)
                     | WorkerCmd::DrainPrimary(_) => unreachable!(),
                     WorkerCmd::Shutdown => break,
                     WorkerCmd::Sleep => {
@@ -384,7 +394,7 @@ fn sleep_drains_rejects_and_wake_resumes_exact_generation() {
                     WorkerCmd::MtpSync { .. } | WorkerCmd::SyncTieredKv { .. } => {
                         let _ = done_tx.send(Ok(WorkerResult::Synced));
                     }
-                    WorkerCmd::EmbedChunk { .. } => {
+                    WorkerCmd::EmbedChunk(_) => {
                         let _ = done_tx.send(Ok(WorkerResult::EmbedHidden(None)));
                     }
                 }
@@ -485,7 +495,6 @@ fn sleep_drains_rejects_and_wake_resumes_exact_generation() {
     let mut rx_after = push_test_req(&shared, 3, vec![1, 2, 3, 4, 5], 6);
     assert_eq!(collect_tokens(&mut rx_after, 6), expected);
 
-    // Clean shutdown.
     shared.shutdown.store(true, Ordering::SeqCst);
     shared.wake.notify_all();
     coord.join().unwrap();
@@ -541,6 +550,7 @@ fn run_overlap_v2_scenario(enable_lookahead: bool) -> (TokenStreamOut, TokenStre
                     WorkerCmd::Adapter(_)
                     | WorkerCmd::CreatePrefillLane { .. }
                     | WorkerCmd::SetMainRestrictedPartition(_)
+                    | WorkerCmd::HostKvLend(..)
                     | WorkerCmd::DrainPrimary(_) => unreachable!(),
                     WorkerCmd::Shutdown => break,
                     WorkerCmd::Step(step) => {
@@ -679,10 +689,7 @@ fn overlap_v2_lookahead_and_eos_rollback_bit_exact_with_sync_mode() {
 
 #[test]
 fn intersect_captured_spec_ks_intersects_across_ranks_and_sorts() {
-    use super::super::types::intersect_captured_spec_ks;
-
-    let mut r0 = mock_wake_report(0);
-    let mut r1 = mock_wake_report(1);
+    let (mut r0, mut r1) = (mock_wake_report(0), mock_wake_report(1));
     r0.mtp_steps = 7;
     r1.mtp_steps = 7;
     r0.captured_spec_ks = vec![(4, vec![1, 7, 3]), (1, vec![7, 3, 1]), (8, vec![7, 3])];

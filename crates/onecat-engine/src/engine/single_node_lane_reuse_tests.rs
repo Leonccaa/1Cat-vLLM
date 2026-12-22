@@ -2,7 +2,7 @@
 use super::*;
 use crate::engine::lane_worker::{LaneAck, LaneCmd};
 use onecat_models::blocks::gdn_pool::GdnSlotMapper;
-use onecat_plan::PrefillLanePlan;
+use onecat_plan::{PrefillLanePlan, PrefillLaneTier};
 
 fn setup() -> (ContinuousScheduler, PrefillLanePlan) {
     let mut plan = PrefillLanePlan::resolve(80, 7, 0, 8 << 30, 4, true, 8, true);
@@ -31,6 +31,11 @@ fn opts(can_drain_primary: bool) -> LanePumpOpts {
         main_has_in_flight: !can_drain_primary,
         can_drain_primary,
     }
+}
+
+fn pump(ctx: &mut LanePumpCtx<'_>, flags: LanePumpOpts) -> bool {
+    crate::engine::lane_boot::poll_lane_chunk(ctx);
+    pump_prefill_lane(ctx, flags)
 }
 
 #[test]
@@ -82,7 +87,7 @@ fn lane_cancellations_cannot_unmap_the_next_owner() {
             if id > 0 || deferred {
                 done.send(Ok(WorkerResult::Synced)).unwrap();
             }
-            assert!(pump_prefill_lane(&mut ctx, opts(true)));
+            assert!(pump(&mut ctx, opts(true)));
             if deferred {
                 assert!(matches!(
                     cmds.try_recv(),
@@ -104,17 +109,18 @@ fn lane_cancellations_cannot_unmap_the_next_owner() {
             let LaneCmd::ExecuteChunk { chunk, .. } = tasks.try_recv().unwrap() else {
                 panic!()
             };
-            let logical = chunk.step.reset_state_slots[0];
+            assert!(chunk.hostkv_bindings.is_empty());
+            let logical = chunk.input.step.reset_state_slots[0];
             let phys = map.acquire_or_reset(logical);
             if id != cancelled {
                 cancel.cancel();
             }
             ack.send(LaneAck::Ok).unwrap();
-            assert!(pump_prefill_lane(&mut ctx, opts(true)));
+            assert!(pump(&mut ctx, opts(true)));
             if id == cancelled {
                 while let Ok(LaneCmd::ExecuteChunk { .. }) = tasks.try_recv() {
                     ack.send(LaneAck::Ok).unwrap();
-                    assert!(pump_prefill_lane(&mut ctx, opts(true)));
+                    assert!(pump(&mut ctx, opts(true)));
                 }
                 let ScheduledWork::Standard(step) = ctx.scheduler.schedule_next().unwrap() else {
                     panic!()
@@ -134,6 +140,76 @@ fn lane_cancellations_cannot_unmap_the_next_owner() {
             }
         }
     }
+}
+
+#[test]
+fn hostkv_lane_defers_new_reservations_but_overlaps_reserved_chunks() {
+    let (sched, mut plan) = setup();
+    plan.prefer_main_when_idle = false;
+    let mut sched = sched
+        .with_prefill_lane(plan.clone())
+        .with_hostkv_main_window(Some(256));
+    let shared = SharedState::new(EngineStats::default());
+    let (cmd, cmds) = std_mpsc::channel();
+    let (done, replies) = std_mpsc::channel();
+    let (tx, chunks) = std_mpsc::channel();
+    let (ack, rx) = std_mpsc::channel();
+    let mut ctx = LanePumpCtx {
+        lane_pool: &mut Some(LaneWorkerPool::from_test_channels(
+            plan,
+            vec![tx],
+            vec![rx],
+            vec![],
+        )),
+        scheduler: &mut sched,
+        metrics: &mut LoopMetrics::new(),
+        shared: &shared,
+        worker_txs: &[cmd],
+        worker_done_rxs: &[replies],
+        pending_acks: &mut VecDeque::new(),
+        deferred_mtp_sync: &mut None,
+        main_dirty: &mut MainStreamDirty::default(),
+    };
+    let (cancel, _rx) = push_cancelable_req(&shared, 1, vec![1; 2049], 1);
+    drain_incoming_fast(&shared, ctx.scheduler);
+    let free = ctx.scheduler.kv_blocks_free();
+    assert!(pump(&mut ctx, opts(false)));
+    assert_eq!(ctx.scheduler.kv_blocks_free(), free);
+    assert_eq!(ctx.scheduler.lane_active_jobs(), 0);
+    assert!(chunks.try_recv().is_err());
+
+    // Rank 0 has replied. A new reservation must not cross the old restricted
+    // Main tail, even though the next chunk can run on the disjoint Lane stream.
+    let mut after_rank0 = opts(true);
+    after_rank0.main_has_in_flight = true;
+    done.send(Ok(WorkerResult::Synced)).unwrap();
+    assert!(pump(&mut ctx, after_rank0));
+    assert!(matches!(cmds.try_recv(), Ok(WorkerCmd::DrainPrimary(_))));
+    let LaneCmd::ExecuteChunk { chunk, tier } = chunks.try_recv().unwrap() else {
+        panic!("expected first chunk");
+    };
+    assert_eq!(tier, PrefillLaneTier::Restricted);
+    assert_eq!(chunk.input.step.positions[0], 0);
+    let free_after_reserve = ctx.scheduler.kv_blocks_free();
+    assert!(free_after_reserve < free);
+
+    ack.send(LaneAck::Ok).unwrap();
+    assert!(pump(&mut ctx, opts(false)));
+    let LaneCmd::ExecuteChunk { chunk, tier } = chunks.try_recv().unwrap() else {
+        panic!("expected continuation");
+    };
+    assert_eq!(tier, PrefillLaneTier::Restricted);
+    assert_eq!(chunk.input.step.positions[0], 512);
+    assert_eq!(ctx.scheduler.kv_blocks_free(), free_after_reserve);
+    assert!(cmds.try_recv().is_err());
+
+    cancel.cancel();
+    assert!(pump(&mut ctx, opts(false)));
+    assert_eq!(ctx.scheduler.kv_blocks_free(), free_after_reserve);
+    ack.send(LaneAck::Ok).unwrap();
+    assert!(pump(&mut ctx, opts(false)));
+    assert_eq!(ctx.scheduler.lane_active_jobs(), 0);
+    assert_eq!(ctx.scheduler.kv_blocks_free(), free);
 }
 
 #[test]
@@ -170,7 +246,7 @@ fn late_cancel_without_a_checkpoint_holds_lane_until_rank_tail() {
         deferred_mtp_sync: &mut None,
         main_dirty: &mut dirty,
     };
-    assert!(pump_prefill_lane(&mut ctx, opts(false)));
+    assert!(pump(&mut ctx, opts(false)));
     assert!(ctx.scheduler.has_pending_lane_work());
     assert!(!ctx.lane_pool.as_ref().unwrap().is_busy());
     tx1.send(Ok(WorkerResult::Tokens {
@@ -181,7 +257,7 @@ fn late_cancel_without_a_checkpoint_holds_lane_until_rank_tail() {
     .unwrap();
     tx0.send(Ok(WorkerResult::Synced)).unwrap();
     tx1.send(Ok(WorkerResult::Synced)).unwrap();
-    assert!(pump_prefill_lane(&mut ctx, opts(true)));
+    assert!(pump(&mut ctx, opts(true)));
     assert!(ctx.pending_acks.is_empty());
     assert!(ctx.lane_pool.as_ref().unwrap().is_busy());
 }

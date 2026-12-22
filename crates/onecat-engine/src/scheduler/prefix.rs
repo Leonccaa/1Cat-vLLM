@@ -333,16 +333,16 @@ impl ContinuousScheduler {
             return None;
         }
 
+        let is_eligible = |w: &super::WaitingRequest| {
+            !self.hostkv_waits(w) && !self.is_waiting_on_prefix_leader(w)
+        };
         // Strict FCFS mode: preserve arrival order directly (skipping LPM & SJF reordering).
         if self.policy.schedule_policy() == SchedulePolicy::Fcfs {
             return self
                 .waiting
                 .iter()
                 .enumerate()
-                .find(|(_, w)| {
-                    !self.is_waiting_on_prefix_leader(w)
-                        && !self.should_hold_long_waiting_for_lane(&w.req)
-                })
+                .find(|(_, w)| is_eligible(w) && !self.should_hold_long_waiting_for_lane(&w.req))
                 .and_then(|(idx, w)| self.can_admit_request(&w.req).then_some(idx));
         }
 
@@ -352,7 +352,7 @@ impl ContinuousScheduler {
             .iter()
             .enumerate()
             .filter(|(_, w)| {
-                !self.is_waiting_on_prefix_leader(w)
+                is_eligible(w)
                     && !self.should_hold_long_waiting_for_lane(&w.req)
                     && w.wait_steps >= self.lpm_max_wait_steps
             })
@@ -372,7 +372,7 @@ impl ContinuousScheduler {
             .iter()
             .enumerate()
             .filter(|(_, w)| {
-                !self.is_waiting_on_prefix_leader(w)
+                is_eligible(w)
                     && w.req.prompt_tokens.len() <= super::SJF_SHORT_PROMPT_TOKENS
                     && (w.wait_steps >= super::SJF_FAST_LANE_WAIT_STEPS || w.bypassed_by_long)
                     && self.can_admit_request(&w.req)
@@ -388,10 +388,7 @@ impl ContinuousScheduler {
                 .waiting
                 .iter()
                 .enumerate()
-                .find(|(_, w)| {
-                    !self.is_waiting_on_prefix_leader(w)
-                        && !self.should_hold_long_waiting_for_lane(&w.req)
-                })
+                .find(|(_, w)| is_eligible(w) && !self.should_hold_long_waiting_for_lane(&w.req))
                 .and_then(|(idx, w)| self.can_admit_request(&w.req).then_some(idx));
         }
 
@@ -406,7 +403,7 @@ impl ContinuousScheduler {
         let bs = self.kv_pool.block_size();
         let mut best: Option<LpmCandidate> = None;
         for (idx, w) in self.waiting.iter().enumerate() {
-            if self.is_waiting_on_prefix_leader(w) || !self.can_admit_request(&w.req) {
+            if !is_eligible(w) || !self.can_admit_request(&w.req) {
                 continue;
             }
             let score = self.waiting_lpm_score(&w.req);
@@ -469,14 +466,8 @@ impl ContinuousScheduler {
             .saturating_sub(self.pending_running_prefill_blocks())
     }
 
-    /// Checks whether enough free/evictable KV blocks exist to admit a prompt, honoring SGLang's
-    /// [`super::AdmissionWatermark`] (`--schedule-conservativeness`) to protect active decoders
-    /// from KV OOM preemption storms.
-    pub(super) fn can_admit_request(&self, req: &GenerateRequest) -> bool {
-        if self.should_hold_long_waiting_for_lane(req) {
-            return false;
-        }
-        let bs = self.kv_pool.block_size().max(1);
+    /// Whether nothing is running, and the free blocks left above [`super::AdmissionWatermark`].
+    fn admission_room(&self) -> (bool, usize) {
         let idle = self.running.is_empty() && !self.has_active_lane_jobs();
         let active_decoders = self.running.iter().filter(|s| !s.is_prefilling()).count();
         let watermark_reserve = if idle {
@@ -489,25 +480,50 @@ impl ContinuousScheduler {
         let free = self
             .effective_free_kv_blocks()
             .saturating_sub(watermark_reserve);
-        let fits = |avail: usize, required: usize| {
-            if idle {
-                avail >= required
-            } else {
-                avail > required
-            }
-        };
-        let demand_tokens = |uncached: usize| {
-            if idle {
-                uncached.min(self.prefill_chunk)
-            } else {
-                uncached
-            }
-        };
+        (idle, free)
+    }
+
+    /// `pinned` blocks plus the prompt past its first `matched` blocks.
+    fn admission_fits(&self, req: &GenerateRequest, pinned: usize, matched: usize) -> bool {
+        let bs = self.kv_pool.block_size().max(1);
+        let (idle, free) = self.admission_room();
+        let uncached = req
+            .prompt_tokens
+            .len()
+            .saturating_sub(matched.saturating_mul(bs));
+        if idle {
+            free >= pinned + uncached.min(self.prefill_chunk).div_ceil(bs)
+        } else {
+            free > pinned + uncached.div_ceil(bs)
+        }
+    }
+
+    /// Beside running work, a resident prefix never needs more blocks than a cold prompt.
+    /// True therefore settles admission without a lookup, but false does not.
+    pub(super) fn whole_prompt_fits(&self, req: &GenerateRequest) -> bool {
+        !self.admission_room().0 && self.admission_fits(req, 0, 0)
+    }
+
+    pub(super) fn resident_prefix_fits(&self, req: &GenerateRequest, resident: &[u64]) -> bool {
+        let matched = self.peek_matched_prefix_blocks(resident);
+        let newly_pinned = self
+            .kv_pool
+            .count_unpinned_prefix_blocks(&resident[..matched]);
+        self.admission_fits(req, newly_pinned, matched)
+    }
+
+    /// Checks whether enough free/evictable KV blocks exist to admit a prompt, honoring SGLang's
+    /// [`super::AdmissionWatermark`] (`--schedule-conservativeness`) to protect active decoders
+    /// from KV OOM preemption storms.
+    pub(super) fn can_admit_request(&self, req: &GenerateRequest) -> bool {
+        if self.should_hold_long_waiting_for_lane(req) {
+            return false;
+        }
         if !self.allow_prefix_reuse || self.disable_local_prefill_prefix_reuse {
-            let min_blocks = demand_tokens(req.prompt_tokens.len()).div_ceil(bs);
-            return fits(free, min_blocks);
+            return self.admission_fits(req, 0, 0);
         }
         if self.kv_pool.has_hicache() {
+            let (idle, free) = self.admission_room();
             let m =
                 self.peek_resident_with_l2(&req.prompt_tokens, &req.vision_images, req.lora_hash());
             let l1_matched = self.peek_matched_prefix_blocks(&m.hashes[..m.l1_blocks]);
@@ -526,26 +542,15 @@ impl ContinuousScheduler {
             } else {
                 0
             };
-            let matched_blocks = l1_matched + effective_l2;
-            let uncached = req
-                .prompt_tokens
-                .len()
-                .saturating_sub(matched_blocks.saturating_mul(bs));
-            let min_new_blocks = demand_tokens(uncached).div_ceil(bs);
-            return fits(free, newly_pinned + effective_l2 + min_new_blocks);
+            return self.admission_fits(
+                req,
+                newly_pinned + effective_l2,
+                l1_matched + effective_l2,
+            );
         }
         let resident =
             self.peek_resident_hashes(&req.prompt_tokens, &req.vision_images, req.lora_hash());
-        let matched_blocks = self.peek_matched_prefix_blocks(&resident);
-        let newly_pinned = self
-            .kv_pool
-            .count_unpinned_prefix_blocks(&resident[..matched_blocks]);
-        let uncached = req
-            .prompt_tokens
-            .len()
-            .saturating_sub(matched_blocks.saturating_mul(bs));
-        let min_new_blocks = demand_tokens(uncached).div_ceil(bs);
-        fits(free, newly_pinned + min_new_blocks)
+        self.resident_prefix_fits(req, &resident)
     }
 
     /// Detects shared-prefix split boundaries against BOTH the persistent RadixTree and currently
@@ -749,6 +754,7 @@ impl ContinuousScheduler {
             } else {
                 &l2_peek.hashes[..l2_peek.l1_blocks]
             };
+            let resident = &resident[..self.hostkv_native_limit(resident, tenant)];
             let hit = self.hybrid_cache.as_mut().and_then(|hc| {
                 hc.lookup_longest_prefix_mut(&self.kv_pool, resident)
                     .and_then(|(matched_blocks, entry)| match entry.state {
@@ -844,8 +850,10 @@ impl ContinuousScheduler {
                         touch_resident_ancestors(hc, resident, matched_blocks, bs);
                         hc.pin(boundary_hash);
                     }
-                    self.prefix_cache_hits += 1;
-                    self.prefix_cache_hit_tokens += m.cached_tokens as u64;
+                    if !self.hostkv_prefix_enabled() {
+                        self.prefix_cache_hits += 1;
+                        self.prefix_cache_hit_tokens += m.cached_tokens as u64;
+                    }
                     return Ok(AdmittedPrefixPlan {
                         cached_tokens: m.cached_tokens,
                         needs_gdn_reset: false,
@@ -887,8 +895,10 @@ impl ContinuousScheduler {
                             touch_resident_ancestors(hc, resident, shorter_blocks, bs);
                             hc.pin(shorter_hash);
                         }
-                        self.prefix_cache_hits += 1;
-                        self.prefix_cache_hit_tokens += m2.cached_tokens as u64;
+                        if !self.hostkv_prefix_enabled() {
+                            self.prefix_cache_hits += 1;
+                            self.prefix_cache_hit_tokens += m2.cached_tokens as u64;
+                        }
                         return Ok(AdmittedPrefixPlan {
                             cached_tokens: m2.cached_tokens,
                             needs_gdn_reset: false,
@@ -1146,6 +1156,14 @@ impl ContinuousScheduler {
         if let Some(dst_prefix_slot) = allocated {
             save_gdn_copies.push((src_gdn_slot, dst_prefix_slot));
             pending_gdn_saves.push((seq_id, end_len, dst_prefix_slot, boundary_hash, tier));
+        } else if self.hostkv.is_some() {
+            let seq = &self.running[seq_idx];
+            if self
+                .hostkv_save_kind(&seq.req, end_len, tier, &seq.split_checkpoints)
+                .is_some()
+            {
+                self.hostkv_note_source_unavailable();
+            }
         }
     }
 
@@ -1206,6 +1224,37 @@ impl ContinuousScheduler {
             return;
         }
         for &(seq_id, token_count, dst_prefix_slot, boundary_hash, tier) in pending {
+            let mut hostkv_source = None;
+            if self.hostkv.is_some() {
+                let exact = self
+                    .running
+                    .iter()
+                    .find(|s| s.req.id == seq_id)
+                    .and_then(|s| {
+                        if s.req.cancel.is_cancelled() || s.req.tx.is_closed() {
+                            return None;
+                        }
+                        let key = self.hostkv_checkpoint_key(
+                            &s.req,
+                            token_count,
+                            s.prompt_processed.min(s.kv_len),
+                            boundary_hash,
+                        )?;
+                        let kind =
+                            self.hostkv_save_kind(&s.req, token_count, tier, &s.split_checkpoints);
+                        Some((key, kind, s.req.sampling.session_id))
+                    });
+                if let Some((key, kind, session)) = exact
+                    && self.hostkv_commit_prefix(&key, seq_id)
+                {
+                    hostkv_source = kind.map(|kind| (key, kind, session));
+                } else {
+                    if let Some(cache) = &mut self.hybrid_cache {
+                        cache.recycle_gdn_slot(dst_prefix_slot);
+                    }
+                    continue;
+                }
+            }
             let seq_meta = self
                 .running
                 .iter()
@@ -1254,6 +1303,9 @@ impl ContinuousScheduler {
             }
             if attached {
                 self.kv_pool.attach_state_anchor(boundary_hash);
+            }
+            if let Some((key, kind, session)) = hostkv_source {
+                self.hostkv_queue_checkpoint(seq_id, key, kind, session);
             }
         }
         self.sync_state_unit_evictions(true);

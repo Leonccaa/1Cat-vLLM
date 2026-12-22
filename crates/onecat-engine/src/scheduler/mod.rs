@@ -8,6 +8,12 @@ mod adaptive_spec;
 mod batch;
 mod commit;
 mod detokenizer;
+pub mod hostkv;
+mod hostkv_bindings;
+pub(crate) mod hostkv_recall;
+mod hostkv_save;
+mod hostkv_state;
+mod hostkv_stats;
 mod lane;
 mod loop_guard;
 mod pd_handoff;
@@ -44,6 +50,8 @@ use crate::request::{
 pub use self::adaptive_spec::AdaptiveSpecController;
 use self::detokenizer::SeqDetokState;
 pub use self::detokenizer::{DeferredToken, decode_token_with_raw_bytes};
+pub use self::hostkv_recall::HostKvRecallStats;
+pub use self::hostkv_stats::HostKvStats;
 pub use self::lane::LaneChunkTask;
 pub use self::pd_handoff::{
     PdActivateDecodeSpec, PdDecodeReservation, PdDecodeReserveSpec, PdNewlyHeld, PdPrefillReady,
@@ -65,6 +73,7 @@ pub(super) const SJF_FAST_LANE_WAIT_STEPS: u64 = 2;
 pub(crate) const NGRAM_PREFIX_SEED_WINDOW: usize = 16_384;
 
 pub(super) struct WaitingRequest {
+    ram: hostkv_recall::RamWait,
     pub(super) req: GenerateRequest,
     pub(super) enqueued_at_cycle: u64,
     pub(super) enqueued_at: Instant,
@@ -259,6 +268,11 @@ pub struct StepCommitStats {
 }
 
 pub struct ContinuousScheduler {
+    #[allow(
+        private_interfaces,
+        reason = "the scheduler owns the adapter state type"
+    )]
+    pub(super) hostkv: Option<hostkv_state::HostKvState>,
     pub(super) kv_pool: PagedKvPool,
     pub(super) hybrid_cache: Option<HybridPrefixCache>,
     pub(super) l2_state_cache: Option<L2StateCache>,
@@ -284,6 +298,8 @@ pub struct ContinuousScheduler {
     pub(super) allow_prefix_reuse: bool,
     pub(super) disable_local_prefill_prefix_reuse: bool,
     pub(super) allow_jump_forward: bool,
+    /// High-capacity Main read window, `max(W, D)` usable pages (dummy excluded).
+    hostkv_main_window: Option<usize>,
     pub(super) mtp_steps: usize,
     pub(super) mtp_max_batch: usize,
     pub(super) adaptive_spec: AdaptiveSpecController,
@@ -344,6 +360,7 @@ impl ContinuousScheduler {
             free_mtp_slots.push_back(s as i32);
         }
         Self {
+            hostkv: None,
             kv_pool,
             hybrid_cache: None,
             l2_state_cache: None,
@@ -364,6 +381,7 @@ impl ContinuousScheduler {
             allow_prefix_reuse,
             disable_local_prefill_prefix_reuse: false,
             allow_jump_forward: true,
+            hostkv_main_window: None,
             mtp_steps,
             mtp_max_batch,
             adaptive_spec: AdaptiveSpecController::new(mtp_steps, false),
@@ -394,6 +412,15 @@ impl ContinuousScheduler {
             pd_newly_held: Vec::new(),
             pd_reserved_decodes: HashMap::new(),
         }
+    }
+
+    pub(crate) fn with_hostkv_main_window(mut self, window: Option<usize>) -> Self {
+        self.hostkv_main_window = window;
+        self
+    }
+
+    pub(crate) fn hostkv_main_window(&self) -> Option<usize> {
+        self.hostkv_main_window
     }
 
     /// Configures the model vocabulary size passed to `TokenMaskProvider::forced_tokens`.
@@ -874,6 +901,7 @@ impl ContinuousScheduler {
         let cycle = self.enqueue_seq;
         self.enqueue_seq += 1;
         self.waiting.push_back(WaitingRequest {
+            ram: Default::default(),
             req,
             enqueued_at_cycle: cycle,
             enqueued_at: Instant::now(),
@@ -892,6 +920,12 @@ impl ContinuousScheduler {
         }
         let bs = self.kv_pool.block_size().max(1);
         !self.free_gdn_slots.is_empty() && token_len.div_ceil(bs) <= self.kv_pool.free_blocks()
+    }
+
+    pub(crate) fn temp_embed_capacity(&self) -> usize {
+        self.kv_pool
+            .total_blocks()
+            .saturating_mul(self.kv_pool.block_size())
     }
 
     /// Allocates isolated temporary KV blocks (bypassing RadixCache) and a temporary recurrent
@@ -981,6 +1015,8 @@ impl ContinuousScheduler {
             if w.req.prefix_leader_id != Some(removed_id) {
                 continue;
             }
+            // The next poll must reconsider a follower even if every slot is taken.
+            w.ram.looked = None;
             if w.req.cancel.is_cancelled() || w.req.tx.is_closed() {
                 w.req.prefix_leader_id = None;
                 continue;
@@ -999,6 +1035,8 @@ impl ContinuousScheduler {
 
     /// Immediately evicts any cancelled or disconnected requests from both queues (<10ms).
     pub fn evict_cancelled(&mut self) {
+        self.hostkv_poll_save_cancellations();
+        let before = self.waiting.len();
         let mut w_idx = 0;
         while w_idx < self.waiting.len() {
             if self.waiting[w_idx].req.cancel.is_cancelled()
@@ -1014,6 +1052,9 @@ impl ContinuousScheduler {
             }
         }
 
+        if self.waiting.len() != before {
+            self.hostkv_prune_waiters();
+        }
         self.evict_cancelled_running();
         let _ = self.cancel_idle_lane_jobs();
     }
@@ -1023,6 +1064,7 @@ impl ContinuousScheduler {
         while i < self.running.len() {
             if self.running[i].req.cancel.is_cancelled() || self.running[i].req.tx.is_closed() {
                 let seq = self.running.remove(i);
+                self.hostkv_cancel_save(seq.req.id);
                 if let Some((_, pin_hash)) = seq.pending_gdn_restore {
                     self.unpin_hybrid_hash(pin_hash);
                 }
@@ -1051,11 +1093,13 @@ impl ContinuousScheduler {
             self.detok_states.remove(&entry.req.id);
             aborted += 1;
         }
+        self.hostkv_prune_waiters();
         let running_ids: Vec<u64> = self.running.iter().map(|s| s.req.id).collect();
         for seq in &self.running {
             seq.req.cancel.cancel();
         }
         for &id in &running_ids {
+            self.hostkv_cancel_save(id);
             self.detok_states.remove(&id);
         }
         self.free_finished_seqs(&running_ids);
@@ -1065,68 +1109,8 @@ impl ContinuousScheduler {
         aborted
     }
 
-    /// Defensive deadlock breaker: if the engine is idle yet `waiting` cannot be admitted,
-    /// rejects blocking head-of-line requests with `FinishReason::CapacityExceeded`.
-    pub fn reject_unadmittable_waiting(&mut self) -> usize {
-        if !self.running.is_empty() || self.has_active_lane_jobs() || self.waiting.is_empty() {
-            return 0;
-        }
-        if !self.free_gdn_slots.is_empty() && self.select_next_waiting_idx().is_some() {
-            return 0;
-        }
-        let mut rejected = 0usize;
-        while !self.waiting.is_empty() {
-            let victim_idx = self
-                .waiting
-                .iter()
-                .enumerate()
-                .filter(|(_, w)| w.wait_steps >= self.lpm_max_wait_steps)
-                .min_by_key(|(_, w)| w.enqueued_at_cycle)
-                .map_or(0, |(idx, _)| idx);
-            let Some(entry) = self.waiting.remove(victim_idx) else {
-                break;
-            };
-            let seq_id = entry.req.id;
-            warn!(
-                seq_id,
-                prompt_len = entry.req.prompt_tokens.len(),
-                free_blocks = self.kv_pool.free_blocks(),
-                total_blocks = self.kv_pool.total_blocks(),
-                free_gdn_slots = self.free_gdn_slots.len(),
-                "rejecting un-admittable waiting request on idle engine to prevent deadlock"
-            );
-            let (prompt_tokens, cached_tokens, text_delta) = self
-                .detok_states
-                .remove(&seq_id)
-                .map_or((entry.req.prompt_tokens.len(), 0, String::new()), |d| {
-                    let tail = d.decoded_text[d.emitted_len..].to_string();
-                    (d.prompt_len, d.cached_tokens, tail)
-                });
-            let _ = entry.req.tx.send(TokenOutput {
-                token_id: -1,
-                text_delta,
-                finish_reason: Some(FinishReason::CapacityExceeded),
-                prompt_tokens,
-                cached_tokens,
-                completion_tokens: entry.preempted_generated_tokens.len(),
-                logprob_info: None,
-                matched_stop: None,
-                telemetry: None,
-            });
-            self.fail_pending_pd_hold(seq_id, "capacity exceeded on idle engine");
-            self.promote_prefix_leader_followers(seq_id);
-            rejected += 1;
-            if !self.waiting.is_empty()
-                && !self.free_gdn_slots.is_empty()
-                && self.select_next_waiting_idx().is_some()
-            {
-                break;
-            }
-        }
-        rejected
-    }
-
-    pub(super) fn admit_waiting(&mut self) {
+    // Returns whether to defer saturated-queue aging until a step is constructed.
+    pub(super) fn admit_waiting(&mut self) -> bool {
         self.sync_hybrid_evictions();
 
         // 1. Immediately complete zero-token prompts or max_tokens == 0 and drop cancelled entries.
@@ -1136,6 +1120,7 @@ impl ContinuousScheduler {
                 if let Some(entry) = self.waiting.remove(i) {
                     self.detok_states.remove(&entry.req.id);
                     self.promote_prefix_leader_followers(entry.req.id);
+                    self.hostkv_prune_waiters();
                 }
                 continue;
             }
@@ -1200,6 +1185,7 @@ impl ContinuousScheduler {
 
             for idx in 0..self.waiting.len() {
                 if self.waiting[idx].req.prefix_leader_id == Some(chosen_id)
+                    || self.waiting[idx].ram.copying()
                     || self.is_waiting_on_prefix_leader(&self.waiting[idx])
                 {
                     continue;
@@ -1270,6 +1256,7 @@ impl ContinuousScheduler {
             let initial_uncached_tokens =
                 req.prompt_tokens.len().saturating_sub(plan.cached_tokens);
             let restored_prefix_hash = plan.pending_gdn_restore.map(|(_, h)| h);
+            self.hostkv_take_prefix(seq_id, entry.ram, plan.pending_gdn_restore);
             self.running.push(ActiveSequence {
                 req,
                 gdn_slot,
@@ -1298,12 +1285,21 @@ impl ContinuousScheduler {
             });
         }
 
-        // 3. Age waiting requests once per step when running slots are saturated.
+        // A poll while transfers hold capacity is not a scheduling step.
         if !admitted_any {
-            for idx in 0..self.waiting.len() {
-                if self.is_waiting_on_prefix_leader(&self.waiting[idx]) {
-                    continue;
-                }
+            if self.hostkv_pressure_can_clear() {
+                return true;
+            }
+            self.age_waiting();
+        }
+        false
+    }
+
+    fn age_waiting(&mut self) {
+        for idx in 0..self.waiting.len() {
+            if !self.waiting[idx].ram.copying()
+                && !self.is_waiting_on_prefix_leader(&self.waiting[idx])
+            {
                 self.waiting[idx].wait_steps = self.waiting[idx].wait_steps.saturating_add(1);
             }
         }
@@ -1316,17 +1312,19 @@ impl ContinuousScheduler {
     /// Admits waiting requests (LPM/FCFS + watermark + anti-starvation) and constructs the next
     /// Pure Prefill, Pure MTP Round, or Pure Decode step (never mixed P+D batching).
     pub fn schedule_next(&mut self) -> Option<ScheduledWork> {
+        self.evict_cancelled();
+        let age_on_step = self.admit_waiting();
         let work = self.schedule_next_inner();
         if let Some(ref w) = work {
+            if age_on_step {
+                self.age_waiting();
+            }
             Self::trace_scheduled_work(w);
         }
         work
     }
 
     fn schedule_next_inner(&mut self) -> Option<ScheduledWork> {
-        self.evict_cancelled();
-        self.admit_waiting();
-
         if self.running.is_empty() {
             self.policy.reset_turns();
             return None;
@@ -1352,7 +1350,11 @@ impl ContinuousScheduler {
                 self.policy.clear_prefill_turn();
             }
             let budget = self.policy.prefill_budget(self.prefill_chunk, mixed);
-            if let Some(step) = self.build_prefill_step(budget) {
+            let mut step = self.build_prefill_step(budget);
+            if step.is_none() && self.hostkv_yield_published() {
+                step = self.build_prefill_step(budget);
+            }
+            if let Some(step) = step {
                 let produces_output = step.seqs.iter().any(|s| s.produces_output);
                 let active_decoders = self.running.iter().filter(|s| !s.is_prefilling()).count();
                 self.policy
@@ -1360,6 +1362,13 @@ impl ContinuousScheduler {
                 return Some(ScheduledWork::Standard(step));
             }
             let any_decoding = self.running.iter().any(|s| !s.is_prefilling());
+            if self.hostkv_restore_in_flight() || self.hostkv_prefill_waits_for_save(budget) {
+                return if any_decoding {
+                    self.next_decode()
+                } else {
+                    None
+                };
+            }
             if any_decoding {
                 for idx in (0..self.running.len()).rev() {
                     if self.running[idx].is_prefilling() {
@@ -1388,6 +1397,14 @@ impl ContinuousScheduler {
         if let Some(jf_step) = self.build_jump_forward_step() {
             return Some(ScheduledWork::Standard(jf_step));
         }
+        if self.hostkv.is_some() && !self.decoders_fit() {
+            self.hostkv_yield_published();
+            // A copy frees nothing that a Lane job holds too. `make_decode_space` can.
+            let clears = self.hostkv_pressure_can_clear() && !self.decode_waits_for_lane();
+            if clears && !self.decoders_fit() {
+                return self.next_decode();
+            }
+        }
         self.make_decode_space()?;
         self.next_decode()
     }
@@ -1403,6 +1420,8 @@ pub(super) fn pack_block_tables(rows: &[Vec<i32>], max_blocks: usize) -> Vec<i32
 
 #[cfg(test)]
 mod hardening_tests;
+#[cfg(test)]
+mod hostkv_integration_tests;
 #[cfg(test)]
 mod hybrid_checkpoint_tests;
 #[cfg(test)]

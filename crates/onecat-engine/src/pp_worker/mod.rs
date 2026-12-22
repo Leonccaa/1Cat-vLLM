@@ -68,6 +68,7 @@ pub fn run_pp_worker_with_scheduler_config(
     config: EngineConfig,
     scheduler_policy: onecat_plan::SchedulerPolicyConfig,
 ) -> Result<()> {
+    let scheduler_policy = scheduler_policy.resolve_kv_backend(config.hicache_cpu_gb)?;
     let t_total = Instant::now();
     let t_boot = Instant::now();
 

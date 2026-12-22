@@ -7,10 +7,11 @@ use std::sync::atomic::Ordering;
 use std::sync::{Arc, mpsc as std_mpsc};
 use std::time::{Duration, Instant};
 
+use super::hostkv_lend::HostKvLend;
+use super::single_node_wake::{apply_wake_reports, execute_wake_workers};
 use anyhow::{Result, bail};
 use onecat_models::StepInput;
 use onecat_models::blocks::{PoolingStrategy, pool_and_normalize};
-use onecat_plan::SpecAccelPolicy;
 use tracing::{error, warn};
 
 use crate::request::{GenerateRequest, TokenLogprobInfo};
@@ -18,10 +19,11 @@ use crate::scheduler::{ContinuousScheduler, ScheduledStep};
 
 use super::lane_boot::{drain_any_lane_chunk, recreate_lane_runners_after_wake};
 use super::lane_worker::LaneWorkerPool;
+use super::single_node_dispatch::broadcast_cmd;
 use super::types::{
-    ControlCmd, EmbedReplyTx, LoopMetrics, RankInitReport, SchedulerRebuildConfig, SharedState,
-    SleepReport, SleepState, WakeReport, WorkerCmd, WorkerResult, intersect_captured_spec_ks,
-    reject_incoming_fast, take_control_cmd,
+    ControlCmd, EmbedChunkDispatch, EmbedReplyTx, LoopMetrics, SchedulerRebuildConfig, SharedState,
+    SleepReport, SleepState, WakeReport, WorkerCmd, WorkerResult, reject_incoming_fast,
+    take_control_cmd,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -149,6 +151,37 @@ pub(super) struct PendingControls {
     pub(super) embeds: VecDeque<PendingEmbed>,
 }
 
+impl PendingEmbed {
+    pub(super) fn max_len(&self) -> usize {
+        self.token_seqs.iter().map(Vec::len).max().unwrap_or(0)
+    }
+
+    pub(super) fn hostkv_limit(
+        sched_cfg: &SchedulerRebuildConfig,
+        scheduler: &ContinuousScheduler,
+    ) -> usize {
+        sched_cfg.max_context.min(scheduler.temp_embed_capacity())
+    }
+}
+
+impl PendingControls {
+    pub(super) fn can_sample(&self, shared: &SharedState) -> bool {
+        self.sleep.is_none()
+            && self.embeds.is_empty()
+            && !shared.has_control.load(Ordering::Acquire)
+            && !shared.has_incoming.load(Ordering::Acquire)
+    }
+
+    pub(super) fn hostkv_embed_len(
+        &self,
+        sched_cfg: &SchedulerRebuildConfig,
+        scheduler: &ContinuousScheduler,
+    ) -> Option<usize> {
+        let len = self.embeds.front()?.max_len();
+        (len <= PendingEmbed::hostkv_limit(sched_cfg, scheduler)).then_some(len)
+    }
+}
+
 impl Drop for PendingControls {
     fn drop(&mut self) {
         if let Some((_, reply_tx)) = self.sleep.take() {
@@ -230,14 +263,16 @@ pub(super) fn sleep_report(freed: u64, rem: u64) -> SleepReport {
     }
 }
 
-/// Absorbs all queued control commands while the engine is awake.
-pub(super) fn absorb_awake_controls(shared: &SharedState, pending: &mut PendingControls) {
+/// Absorbs all queued control commands while awake. Returns whether a new Sleep needs attention.
+pub(super) fn absorb_awake_controls(shared: &SharedState, pending: &mut PendingControls) -> bool {
+    let mut new_sleep = false;
     while let Some(cmd) = take_control_cmd(shared) {
         match cmd {
             ControlCmd::Sleep {
                 drain_timeout,
                 reply_tx,
             } => {
+                new_sleep = true;
                 shared.sleeping.store(true, Ordering::SeqCst);
                 if let Some((_, old_tx)) = pending
                     .sleep
@@ -268,6 +303,61 @@ pub(super) fn absorb_awake_controls(shared: &SharedState, pending: &mut PendingC
             ControlCmd::Pd(pd) => pd.fail("PD disaggregation requires PP > 1 mode"),
         }
     }
+    new_sleep
+}
+
+/// Wait with the ingress lock so no incoming request or background reply
+/// can slip between the readiness check and the condition-variable wait.
+/// Return true to process a completion or control before trying admission.
+pub(super) fn idle_incoming(
+    shared: &SharedState,
+    scheduler: &mut ContinuousScheduler,
+    pending: &PendingControls,
+    history: Option<&super::hostkv_progress::Progress>,
+    lane: Option<&LaneWorkerPool>,
+) -> bool {
+    let mut inc = shared.incoming.lock();
+    shared.has_incoming.store(false, Ordering::Release);
+    shared.incoming_reqs.store(0, Ordering::Release);
+    if inc.is_empty() {
+        if shared.shutdown.load(Ordering::Acquire) {
+            return false;
+        }
+        if history.is_some_and(|p| p.ready() || (!p.in_flight() && scheduler.hostkv_busy()))
+            || shared.has_control.load(Ordering::Acquire)
+            || (history.is_none()
+                && !pending.embeds.is_empty()
+                && !scheduler.has_active_lane_jobs())
+            || lane.is_some_and(LaneWorkerPool::has_ready_chunk)
+        {
+            return true;
+        }
+        let wait_ms = if lane.is_some_and(LaneWorkerPool::is_busy) {
+            2
+        } else {
+            5
+        };
+        let mut timeout = Duration::from_millis(wait_ms);
+        if history.is_some()
+            && let Some((deadline, _)) = &pending.sleep
+        {
+            timeout = timeout.min(deadline.saturating_duration_since(Instant::now()));
+        }
+        shared.wake.wait_for(&mut inc, timeout);
+        shared.has_incoming.store(false, Ordering::Release);
+        shared.incoming_reqs.store(0, Ordering::Release);
+        if shared.shutdown.load(Ordering::Acquire) && inc.is_empty() {
+            return false;
+        }
+    }
+    if shared.sleeping.load(Ordering::Acquire) {
+        inc.clear();
+    } else {
+        for req in inc.drain(..) {
+            scheduler.enqueue(req);
+        }
+    }
+    false
 }
 
 pub(super) fn execute_sleep_workers(
@@ -298,150 +388,23 @@ pub(super) fn execute_sleep_workers(
     Ok((total_freed, total_remaining))
 }
 
-pub(super) fn execute_wake_workers(
-    worker_txs: &[std_mpsc::Sender<WorkerCmd>],
-    worker_done_rxs: &[std_mpsc::Receiver<Result<WorkerResult>>],
-) -> Result<(f64, Vec<RankInitReport>)> {
-    let t0 = Instant::now();
-    for tx in worker_txs {
-        if tx.send(WorkerCmd::Wake).is_err() {
-            bail!("rank worker channel closed during Wake");
-        }
-    }
-    // Drain every response even after a peer error. An unread Woken reply would otherwise
-    // be consumed by the next wake attempt.
-    let mut reports = Vec::with_capacity(worker_done_rxs.len());
-    let mut failure = None;
-    for (rank, rx) in worker_done_rxs.iter().enumerate() {
-        let err = match rx.recv() {
-            Ok(Ok(WorkerResult::Woken(rep))) => {
-                reports.push(*rep);
-                continue;
-            }
-            Ok(Ok(_)) => {
-                anyhow::anyhow!("unexpected WorkerResult variant from rank {rank} during Wake")
-            }
-            Ok(Err(e)) => e.context(format!("rank {rank} failed to wake")),
-            Err(_) => bail!("rank {rank} worker channel closed during Wake"),
-        };
-        failure.get_or_insert(err);
-    }
-    if let Some(err) = failure {
-        if !reports.is_empty() {
-            execute_sleep_workers(worker_txs, worker_done_rxs)?;
-        }
-        return Err(err);
-    }
-    reports.sort_by_key(|r| r.rank);
-    Ok((t0.elapsed().as_secs_f64(), reports))
-}
-
-pub(super) fn apply_wake_reports(
-    reports: &[RankInitReport],
-    sched_cfg: &SchedulerRebuildConfig,
-    scheduler: &mut ContinuousScheduler,
-    graph_buckets: &mut Vec<usize>,
-    mtp_graph_buckets: &mut Vec<usize>,
-    mtp_steps: &mut usize,
-    graph_max_kv_len: &mut i32,
-) {
-    let Some(r0) = reports.first() else {
-        return;
-    };
-    *graph_buckets = r0.lazy_buckets.clone();
-    let reported_mtp = reports.iter().map(|r| r.mtp_steps).min().unwrap_or(0);
-    let active_mtp = sched_cfg.clamp_mtp_steps(reported_mtp);
-    let active_mtp_mb = reports.iter().map(|r| r.mtp_max_batch).min().unwrap_or(0);
-    *mtp_steps = active_mtp;
-    *mtp_graph_buckets = if active_mtp > 0 {
-        r0.mtp_lazy_buckets.clone()
-    } else {
-        Vec::new()
-    };
-    *graph_max_kv_len = reports
-        .iter()
-        .map(|r| r.graph_max_kv_len)
-        .min()
-        .unwrap_or(0);
-    let kv_blocks = reports
-        .iter()
-        .map(|r| r.usable_kv_blocks)
-        .min()
-        .unwrap_or(scheduler.kv_blocks_total());
-    let l1_hot_blocks = reports
-        .iter()
-        .map(|r| r.l1_hot_kv_blocks)
-        .min()
-        .unwrap_or(kv_blocks)
-        .min(kv_blocks);
-    let gdn_slots = reports
-        .iter()
-        .map(|r| r.usable_gdn_slots)
-        .min()
-        .unwrap_or(sched_cfg.max_concurrency);
-    let gdn_pfx = reports
-        .iter()
-        .map(|r| r.num_gdn_prefix_slots)
-        .min()
-        .unwrap_or(0);
-    let kv_host_bpb = reports
-        .iter()
-        .map(|r| r.kv_host_bytes_per_block)
-        .min()
-        .unwrap_or(0);
-    let gdn_host_bps = reports
-        .iter()
-        .map(|r| r.gdn_host_bytes_per_slot)
-        .min()
-        .unwrap_or(0);
-    let captured_spec_ks = intersect_captured_spec_ks(reports, active_mtp);
-    let uses_ngram = r0.accel.as_ref().map_or(sched_cfg.uses_ngram_drafter, |a| {
-        a.spec.policy == SpecAccelPolicy::NgramLookup && a.spec.active
-    });
-    let prefix_hicache_bytes = reports
-        .iter()
-        .map(|r| r.prefix_hicache_bytes_per_rank)
-        .min()
-        .unwrap_or_else(|| {
-            super::host_kv_slab::hicache_per_rank_bytes(sched_cfg.hicache_cpu_gb, sched_cfg.tp_size)
-        });
-    let l2_state_slots = reports.iter().map(|r| r.l2_state_slots).min().unwrap_or(0);
-    *scheduler = sched_cfg
-        .build_tiered(
-            kv_blocks,
-            l1_hot_blocks,
-            prefix_hicache_bytes,
-            gdn_slots,
-            gdn_pfx,
-            r0.gdn_prefix_slot_start,
-            active_mtp,
-            active_mtp_mb,
-            kv_host_bpb,
-            gdn_host_bps,
-        )
-        .with_l2_state_cache(l2_state_slots)
-        .with_ngram_prefix_seed(uses_ngram && active_mtp > 0)
-        .with_mtp_prefix_next(
-            sched_cfg
-                .model_family
-                .uses_shifted_mtp_prefix(r0.accel.as_ref()),
-        )
-        .with_captured_spec_ks(captured_spec_ks);
-}
-
 /// Runs real GPU last-layer hidden-state extraction for one batched `ControlCmd::Embed` using
 /// isolated temporary KV/state slots freed unconditionally after each input sequence.
 /// Caller MUST drain `pending_emissions` and `pending_acks` before calling.
-pub(super) fn execute_embed_request(
+fn execute_embed_request(
+    shared: &SharedState,
     req: &PendingEmbed,
     sched_cfg: &SchedulerRebuildConfig,
     scheduler: &mut ContinuousScheduler,
     worker_txs: &[std_mpsc::Sender<WorkerCmd>],
     worker_done_rxs: &[std_mpsc::Receiver<Result<WorkerResult>>],
+    unconfirmed_hostkv: &mut bool,
 ) -> Result<Vec<(Vec<f32>, usize)>> {
+    let high_capacity = scheduler.hostkv_main_window().is_some();
     let hidden_size = sched_cfg.hidden_size.max(1);
     let prefill_chunk = sched_cfg.prefill_chunk.max(1);
     let max_context = sched_cfg.max_context;
+    let mut hostkv_stale = high_capacity;
     let mut out = Vec::with_capacity(req.token_seqs.len());
 
     for tokens in &req.token_seqs {
@@ -466,7 +429,7 @@ pub(super) fn execute_embed_request(
             while start < tokens.len() {
                 let end = (start + prefill_chunk).min(tokens.len());
                 let chunk_len = end - start;
-                let step = Arc::new(StepInput {
+                let step = StepInput {
                     lora_adapter_ids: Vec::new(),
                     num_tokens: chunk_len as i32,
                     num_seqs: 1,
@@ -494,55 +457,46 @@ pub(super) fn execute_embed_request(
                     vision_inputs: Vec::new(),
                     mrope_positions: None,
                     rope_pos_deltas: Vec::new(),
+                };
+                // The delta is taken once. Do not reuse pages if any rank may
+                // have missed this update or still be accessing the temp sequence.
+                *unconfirmed_hostkv = high_capacity;
+                let chunk = Arc::new(EmbedChunkDispatch {
+                    step,
+                    hicache_evict_ops: std::mem::take(&mut first_evict_ops),
+                    hostkv_bindings: scheduler.hostkv_take_bindings(false)?,
                 });
-                let evict_ops = std::mem::take(&mut first_evict_ops);
-                for tx in worker_txs {
-                    if tx
-                        .send(WorkerCmd::EmbedChunk {
-                            step: Arc::clone(&step),
-                            hicache_evict_ops: evict_ops.clone(),
-                        })
-                        .is_err()
-                    {
-                        bail!("rank worker channel closed during EmbedChunk");
-                    }
+                // The dispatch ends the last idle traffic sample, and this loop blocks until
+                // the whole request is done. Publish once before a rank can start.
+                if std::mem::take(&mut hostkv_stale) {
+                    shared.stats.write().hostkv = scheduler.hostkv_stats();
                 }
-                let mut rank0_hidden: Option<Option<Vec<f32>>> = None;
+                if !broadcast_cmd(worker_txs, "EmbedChunk", || {
+                    WorkerCmd::EmbedChunk(Arc::clone(&chunk))
+                }) {
+                    bail!("rank worker channel closed during EmbedChunk");
+                }
+                let mut rank0_hidden = None;
                 let mut first_err: Option<anyhow::Error> = None;
                 for (rank, rx) in worker_done_rxs.iter().enumerate() {
-                    match rx.recv() {
+                    let err = match rx.recv() {
                         Ok(Ok(WorkerResult::EmbedHidden(opt))) => {
                             if rank == 0 {
-                                rank0_hidden = Some(opt);
+                                rank0_hidden = opt;
                             }
+                            continue;
                         }
-                        Ok(Ok(_)) => {
-                            if first_err.is_none() {
-                                first_err = Some(anyhow::anyhow!(
-                                    "unexpected WorkerResult variant from rank {rank} during EmbedChunk"
-                                ));
-                            }
-                        }
-                        Ok(Err(e)) => {
-                            if first_err.is_none() {
-                                first_err = Some(anyhow::anyhow!(
-                                    "rank {rank} failed during EmbedChunk: {e}"
-                                ));
-                            }
-                        }
-                        Err(_) => {
-                            if first_err.is_none() {
-                                first_err = Some(anyhow::anyhow!(
-                                    "rank {rank} worker channel closed during EmbedChunk"
-                                ));
-                            }
-                        }
-                    }
+                        Ok(Ok(_)) => anyhow::anyhow!("rank {rank}: unexpected EmbedChunk reply"),
+                        Ok(Err(e)) => e.context(format!("rank {rank} failed during EmbedChunk")),
+                        Err(e) => anyhow::anyhow!(e).context(format!("rank {rank} EmbedChunk")),
+                    };
+                    first_err.get_or_insert(err);
                 }
                 if let Some(err) = first_err {
                     return Err(err);
                 }
-                let Some(chunk_hidden) = rank0_hidden.flatten() else {
+                *unconfirmed_hostkv = false;
+                let Some(chunk_hidden) = rank0_hidden else {
                     bail!(
                         "embeddings_unsupported: model family {} does not support native GPU hidden-state embeddings",
                         sched_cfg.model_family.as_str()
@@ -596,30 +550,43 @@ pub(super) fn run_sleeping_iteration(
     if let Some(cmd) = take_control_cmd(shared) {
         match cmd {
             ControlCmd::Wake { reply_tx } => {
+                if let Some(fit) = &shared.hostkv_fit {
+                    fit.begin_wake(lane_pool.as_ref().map(|pool| pool.kept_bytes));
+                }
                 match execute_wake_workers(worker_txs, worker_done_rxs) {
-                    Ok((wake_s, reports)) => {
-                        if let Some(rank) = reports.iter().find(|r| {
-                            r.usable_kv_blocks.saturating_mul(sched_cfg.block_size)
-                                < sched_cfg.max_context
-                        }) {
-                            let res = execute_sleep_workers(worker_txs,worker_done_rxs).and_then(|_| {
-                                bail!("rank {} can no longer fit advertised max_context={} after wake ({} KV blocks). Release device memory and retry",rank.rank,sched_cfg.max_context,rank.usable_kv_blocks)
+                    Ok((wake_s, mut reports)) => {
+                        let mut fits = reports.iter().try_for_each(|r| r.check_context(sched_cfg));
+                        let mut lending = HostKvLend::Off;
+                        if let Some(fit) = &shared.hostkv_fit {
+                            fits = fits.and_then(|()| {
+                                lending =
+                                    HostKvLend::for_plan(&fit.activate(&mut reports, worker_txs)?);
+                                Ok(())
                             });
-                            let _ = reply_tx.send(res);
+                        }
+                        fits = fits.and_then(|_| {
+                            apply_wake_reports(
+                                &reports,
+                                sched_cfg,
+                                scheduler,
+                                graph_buckets,
+                                mtp_graph_buckets,
+                                mtp_steps,
+                                graph_max_kv_len,
+                            )
+                        });
+                        if let Err(e) = fits {
+                            let res = execute_sleep_workers(worker_txs, worker_done_rxs);
+                            let _ = reply_tx.send(res.and(Err(e)));
                             return true;
                         }
-                        apply_wake_reports(
-                            &reports,
-                            sched_cfg,
-                            scheduler,
-                            graph_buckets,
-                            mtp_graph_buckets,
-                            mtp_steps,
-                            graph_max_kv_len,
-                        );
                         if let Some(pool) = lane_pool.as_mut() {
-                            match recreate_lane_runners_after_wake(pool, worker_txs) {
-                                Ok(true) => {}
+                            let fit = shared.hostkv_fit.as_ref();
+                            let recreated = fit
+                                .map_or(Ok(()), |fit| fit.admit_lane())
+                                .and_then(|()| recreate_lane_runners_after_wake(pool, worker_txs));
+                            match recreated {
+                                Ok(true) => pool.hostkv_lend = lending,
                                 Ok(false) => {
                                     if let Some(p) = lane_pool.take() {
                                         p.shutdown();
@@ -692,7 +659,7 @@ pub(super) fn run_sleeping_iteration(
 }
 
 /// Processes queued GPU embeddings while streams/acks are drained, and handles pending Sleep
-/// drain transitions. Returns `true` if the coordinator entered Sleep and should restart the loop.
+/// drain transitions. `Ok(true)` restarts the loop; an error stops the engine.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn process_awake_controls(
     shared: &Arc<SharedState>,
@@ -705,35 +672,67 @@ pub(super) fn process_awake_controls(
     metrics: &mut LoopMetrics,
     mtp_steps: usize,
     is_sleeping: &mut bool,
-) -> bool {
+) -> Result<bool> {
     absorb_awake_controls(shared, pending_controls);
 
+    let high_capacity = scheduler.hostkv_main_window().is_some();
     while let Some(front) = pending_controls.embeds.front() {
-        let max_len = front.token_seqs.iter().map(Vec::len).max().unwrap_or(0);
-        if (scheduler.has_work() || scheduler.has_active_lane_jobs())
+        let max_len = front.max_len();
+        if high_capacity {
+            let limit = PendingEmbed::hostkv_limit(sched_cfg, scheduler);
+            if max_len > limit {
+                if let Some(embed) = pending_controls.embeds.pop_front() {
+                    let _ = embed.reply_tx.send(Err(anyhow::anyhow!(
+                        "embedding input length {max_len} exceeds Host KV embedding capacity {limit}"
+                    )));
+                }
+                continue;
+            }
+            scheduler.hostkv_yield_for_embed(max_len);
+        }
+        if (scheduler.has_work()
+            || scheduler.has_active_lane_jobs()
+            || (high_capacity && scheduler.hostkv_busy()))
             && !scheduler.can_alloc_temp_embed(max_len)
         {
             break;
         }
         if let Some(embed_req) = pending_controls.embeds.pop_front() {
             drain_any_lane_chunk(lane_pool, scheduler, metrics, shared);
+            if lane_pool
+                .as_ref()
+                .is_some_and(LaneWorkerPool::failed_to_drain)
+            {
+                bail!("Prefill Lane did not drain before EmbedChunk");
+            }
+            let mut unconfirmed_hostkv = false;
             let res = execute_embed_request(
+                shared,
                 &embed_req,
                 sched_cfg,
                 scheduler,
                 worker_txs,
                 worker_done_rxs,
+                &mut unconfirmed_hostkv,
             );
             let _ = embed_req.reply_tx.send(res);
+            if unconfirmed_hostkv {
+                bail!("EmbedChunk did not complete on every Host KV rank");
+            }
             metrics.dirty = true;
         }
     }
 
     if let Some((deadline, _)) = pending_controls.sleep.as_ref() {
         reject_incoming_fast(shared);
+        // Lane may have completed a checkpoint since the history pump.
+        if high_capacity {
+            metrics.dirty |= scheduler.hostkv_discard_queued_saves();
+        }
         if !scheduler.has_work()
             && !scheduler.has_active_lane_jobs()
             && pending_controls.embeds.is_empty()
+            && !scheduler.hostkv_busy()
         {
             if let Some((_, reply_tx)) = pending_controls.sleep.take() {
                 if let Some(pool) = lane_pool.as_mut()
@@ -758,6 +757,7 @@ pub(super) fn process_awake_controls(
                             .last_remaining_vram_bytes
                             .store(rem, Ordering::Release);
                         shared.sleeping.store(true, Ordering::SeqCst);
+                        scheduler.release_hostkv();
                         *is_sleeping = true;
                         metrics.publish(shared, scheduler, mtp_steps);
                         let _ = reply_tx.send(Ok(sleep_report(freed, rem)));
@@ -779,7 +779,7 @@ pub(super) fn process_awake_controls(
                     }
                 }
             }
-            return true;
+            return Ok(true);
         } else if Instant::now() >= *deadline
             && let Some((_, reply_tx)) = pending_controls.sleep.take()
         {
@@ -792,5 +792,5 @@ pub(super) fn process_awake_controls(
             )));
         }
     }
-    false
+    Ok(false)
 }

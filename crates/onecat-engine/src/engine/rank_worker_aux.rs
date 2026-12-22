@@ -7,7 +7,8 @@ use anyhow::{Result, bail};
 use onecat_kv::{HiCacheEvictOp, HiCachePrefetchOp, StateL2DemoteOp, StateL2PromoteOp};
 use onecat_models::blocks::TIERED_OVERFLOW_GRAPH_BIT;
 use onecat_models::{
-    MTP_DRAFT_GRAPH_BASE, MTP_SYNC_GRAPH_BASE, MTP_VERIFY_GRAPH_BASE, StepInput, spec_graph_key,
+    HostKvBinding, MTP_DRAFT_GRAPH_BASE, MTP_SYNC_GRAPH_BASE, MTP_VERIFY_GRAPH_BASE, StepInput,
+    spec_graph_key,
 };
 use onecat_ops::OnecatStream;
 use onecat_plan::SpecAccelPolicy;
@@ -15,8 +16,9 @@ use onecat_plan::SpecAccelPolicy;
 use super::super::rank_worker_init::{
     ActiveRankState, RankCtx, capture_decode_bucket_lockstep, capture_mtp_bucket_lockstep,
 };
+use super::super::sampler::{execute_sparse_spec_rejection, execute_sparse_spec_rejection_masked};
 use super::super::submit::build_ngram_seed_step;
-use super::super::types::StepDispatch;
+use super::super::types::{EmbedChunkDispatch, MtpRoundDispatch, StepDispatch, WorkerResult};
 
 /// Runs a potentially driver-synchronizing operation (e.g. `cudaMalloc`, `cudaFree`,
 /// `cudaMallocHost`, `cudaFreeHost`) in TP lockstep so no rank takes `libcuda`'s process-global
@@ -58,6 +60,9 @@ pub(super) fn sync_tiered_kv_lockstep(
     overflow_active: bool,
     stream: OnecatStream,
 ) -> Result<()> {
+    if ctx.plan.high_capacity.is_some() {
+        return Ok(());
+    }
     let entering_overflow = overflow_active && !st.runner.tiered_kv_overflow_active();
     if entering_overflow {
         let runner = st.runner.as_mut();
@@ -93,7 +98,7 @@ pub(super) fn resolve_decode_graph_key(
     let Some(bucket) = graph_bucket else {
         return Ok(None);
     };
-    let overflow = st.runner.tiered_kv_overflow_active();
+    let overflow = ctx.plan.high_capacity.is_none() && st.runner.tiered_kv_overflow_active();
     let key_bit = if overflow {
         TIERED_OVERFLOW_GRAPH_BIT
     } else {
@@ -155,7 +160,7 @@ pub(super) fn resolve_mtp_graph_bucket(
                 }
             },
         );
-    let overflow = st.runner.tiered_kv_overflow_active();
+    let overflow = ctx.plan.high_capacity.is_none() && st.runner.tiered_kv_overflow_active();
     let key_bit = if overflow {
         TIERED_OVERFLOW_GRAPH_BIT
     } else {
@@ -347,6 +352,190 @@ pub(super) fn drain_before_lane(
         state.runner.release_gdn_slots(slots);
     }
     Ok(super::WorkerResult::Synced)
+}
+
+/// Main is idle on both streams around the switch, so the runner may use either for write-back.
+pub(super) fn hostkv_lend(
+    primary: OnecatStream,
+    restricted: Option<&onecat_ops::SmPartition>,
+    active: Option<&mut ActiveRankState>,
+    lending: bool,
+    changes: &[HostKvBinding],
+) -> Result<super::WorkerResult> {
+    let Some(state) = active else {
+        bail!("Host KV hand-off on a sleeping rank");
+    };
+    drain_before_lane(primary, restricted, None, &[])?;
+    sync_hostkv_bindings(state, changes, primary)?;
+    state.runner.hostkv_lend(lending)?;
+    drain_before_lane(primary, restricted, None, &[])
+}
+
+pub(super) fn sync_hostkv_bindings(
+    st: &mut ActiveRankState,
+    updates: &[HostKvBinding],
+    stream: OnecatStream,
+) -> Result<()> {
+    if !updates.is_empty() {
+        st.runner.hostkv_sync_bindings(updates, stream)?;
+    }
+    Ok(())
+}
+
+pub(super) fn execute_rank_embed_chunk(
+    ctx: &RankCtx,
+    st: &mut ActiveRankState,
+    chunk: &EmbedChunkDispatch,
+    stream: OnecatStream,
+) -> Result<WorkerResult> {
+    if st.overlap.in_flight_slot.is_some() {
+        st.overlap.drain_streams(stream)?;
+    }
+    execute_state_slab_to_hicache_handoff_lockstep(ctx, st, &chunk.hicache_evict_ops)?;
+    execute_hicache_lockstep(ctx, st, &chunk.hicache_evict_ops, &[], stream)?;
+    sync_hostkv_bindings(st, &chunk.hostkv_bindings, stream)?;
+    let hidden = st
+        .runner
+        .embed_step(&ctx.sess, ctx.comm.as_ref(), &chunk.step, stream)?;
+    onecat_ops::stream_sync(stream)?;
+    Ok(WorkerResult::EmbedHidden(hidden))
+}
+
+pub(super) fn execute_rank_mtp_round(
+    ctx: &RankCtx,
+    st: &mut ActiveRankState,
+    dispatch: &MtpRoundDispatch,
+    vocab_size: i32,
+    rank_gpu_timer: &mut super::super::telemetry::RankGpuTimer,
+    stream: OnecatStream,
+) -> Result<WorkerResult> {
+    if st.overlap.in_flight_slot.is_some() {
+        st.overlap.drain_streams(stream)?;
+    }
+    // Enqueue the old round's sync before the new binding upload (or capture changes
+    // the verify metadata). The caller's stream selection drains on a Main stream switch.
+    if let Some(ref prev_sync) = dispatch.prev_sync {
+        st.runner.execute_mtp_sync(
+            &ctx.sess,
+            ctx.comm.as_ref(),
+            &st.graph_cache,
+            prev_sync,
+            stream,
+        )?;
+    }
+    execute_state_slab_to_hicache_handoff_lockstep(ctx, st, &dispatch.hicache_evict_ops)?;
+    execute_state_l2_demotes_lockstep(ctx, st, &dispatch.state_l2_demote_ops, stream)?;
+    if !dispatch.tail_saves.is_empty() {
+        st.runner.save_state_tails(&dispatch.tail_saves, stream)?;
+    }
+    if !dispatch.released_gdn_slots.is_empty() {
+        st.runner.release_gdn_slots(&dispatch.released_gdn_slots);
+    }
+    sync_tiered_kv_lockstep(
+        ctx,
+        st,
+        &dispatch.dirty_kv_generations,
+        dispatch.kv_overflow_active,
+        stream,
+    )?;
+    execute_hicache_lockstep(
+        ctx,
+        st,
+        &dispatch.hicache_evict_ops,
+        &dispatch.hicache_prefetch_ops,
+        stream,
+    )?;
+    execute_state_l2_promotes_lockstep(ctx, st, &dispatch.state_l2_promote_ops, stream)?;
+    sync_hostkv_bindings(st, &dispatch.hostkv_bindings, stream)?;
+    let k = dispatch.round.mtp_steps as usize;
+    let max_k = st.runner.mtp_steps();
+    let effective_bucket = resolve_mtp_graph_bucket(ctx, st, dispatch.bucket, k, max_k, stream)?;
+    let want_timing = ctx.rank == 0 && dispatch.record_gpu_timing;
+    st.runner.set_spec_gpu_timing(want_timing);
+    if want_timing {
+        rank_gpu_timer.mark_start(&ctx.sess, stream)?;
+    }
+    let (drafts, verify) = st.runner.execute_mtp_round(
+        &ctx.sess,
+        ctx.comm.as_ref(),
+        &st.graph_cache,
+        &dispatch.round,
+        effective_bucket,
+        stream,
+    )?;
+    if dispatch.all_pure_greedy {
+        let gpu_timing = super::super::telemetry::finish_rank_spec_timing(
+            want_timing,
+            st.runner.as_mut(),
+            rank_gpu_timer,
+            stream,
+        );
+        return Ok(WorkerResult::MtpRound {
+            drafts,
+            verify,
+            accepted_counts: None,
+            logprobs: None,
+            gpu_timing,
+            sync_launched_in_round: st.runner.mtp_sync_launched_in_round(),
+        });
+    }
+    let draft_dist = st.runner.take_last_draft_dist();
+    let (logits, sharded) = (st.runner.logits_ptr(), st.runner.lm_head_is_sharded());
+    let (n_seqs, k1) = (dispatch.round.num_seqs, dispatch.round.mtp_steps + 1);
+    let (counts, accepted_tokens, logprobs) = if dispatch.token_masks.is_empty() {
+        execute_sparse_spec_rejection(
+            &ctx.sess,
+            ctx.rank,
+            ctx.world_size,
+            ctx.comm.as_ref(),
+            logits,
+            sharded,
+            &st.sampler_bufs,
+            &drafts,
+            draft_dist.as_ref(),
+            &dispatch.sampling,
+            dispatch.penalty_csr.as_deref(),
+            n_seqs,
+            k1,
+            vocab_size,
+            &dispatch.seeds,
+            stream,
+        )?
+    } else {
+        execute_sparse_spec_rejection_masked(
+            &ctx.sess,
+            ctx.rank,
+            ctx.world_size,
+            ctx.comm.as_ref(),
+            logits,
+            sharded,
+            &st.sampler_bufs,
+            &drafts,
+            draft_dist.as_ref(),
+            &dispatch.sampling,
+            dispatch.penalty_csr.as_deref(),
+            &dispatch.token_masks,
+            n_seqs,
+            k1,
+            vocab_size,
+            &dispatch.seeds,
+            stream,
+        )?
+    };
+    let gpu_timing = super::super::telemetry::finish_rank_spec_timing(
+        want_timing,
+        st.runner.as_mut(),
+        rank_gpu_timer,
+        stream,
+    );
+    Ok(WorkerResult::MtpRound {
+        drafts,
+        verify: accepted_tokens,
+        accepted_counts: Some(counts),
+        logprobs,
+        gpu_timing,
+        sync_launched_in_round: st.runner.mtp_sync_launched_in_round(),
+    })
 }
 
 pub(super) fn run_mtp_prefill_sync(

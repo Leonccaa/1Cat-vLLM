@@ -6,7 +6,7 @@ use std::sync::OnceLock;
 use std::sync::atomic::AtomicUsize;
 use std::thread;
 
-use onecat_models::{PrefillLaneChunkInput, StepInput};
+use onecat_models::{HostKvBinding, PrefillLaneChunkInput, StepInput};
 use onecat_plan::{ModelFamily, PrefillLanePlan, PrefillLaneTier};
 use tokio::sync::mpsc as tokio_mpsc;
 
@@ -59,6 +59,50 @@ fn dummy_lane_chunk() -> PrefillLaneChunkInput {
 }
 
 #[test]
+fn lane_first_and_following_chunks_share_their_own_delta() {
+    let plan = PrefillLanePlan::resolve(80, 7, 0, 8 * GIB, 2, true, 8, true);
+    let (tx0, rx0) = std_mpsc::channel();
+    let (tx1, rx1) = std_mpsc::channel();
+    let (ack0, done0) = std_mpsc::channel();
+    let (ack1, done1) = std_mpsc::channel();
+    let mut pool =
+        LaneWorkerPool::from_test_channels(plan, vec![tx0, tx1], vec![done0, done1], vec![]);
+    for (chunk_id, tier) in [PrefillLaneTier::Full, PrefillLaneTier::Restricted]
+        .into_iter()
+        .enumerate()
+    {
+        let delta = HostKvBinding {
+            block: 0,
+            page: 1,
+            generation: chunk_id as u64 + 1,
+        };
+        pool.dispatch_chunk(1, 2 + chunk_id, dummy_lane_chunk(), tier, vec![delta])
+            .unwrap();
+        let LaneCmd::ExecuteChunk {
+            chunk: a,
+            tier: a_tier,
+        } = rx0.try_recv().unwrap()
+        else {
+            panic!("missing chunk on rank 0");
+        };
+        let LaneCmd::ExecuteChunk {
+            chunk: b,
+            tier: b_tier,
+        } = rx1.try_recv().unwrap()
+        else {
+            panic!("missing chunk on rank 1");
+        };
+        assert!(Arc::ptr_eq(&a, &b));
+        assert_eq!(a.hostkv_bindings, [delta]);
+        assert_eq!((a_tier, b_tier), (tier, tier));
+        ack0.send(LaneAck::Ok).unwrap();
+        assert!(pool.try_poll_done().unwrap().is_none());
+        ack1.send(LaneAck::Ok).unwrap();
+        assert_eq!(pool.try_poll_done().unwrap().unwrap().1, 2 + chunk_id);
+    }
+}
+
+#[test]
 fn lane_chunk_completion_wakes_condvar_immediately_on_final_tp_rank() {
     let plan = PrefillLanePlan::resolve(80, 7, 0, 8 * GIB, 2, true, 8, true);
     let shared = Arc::new(SharedState::new(EngineStats::default()));
@@ -106,7 +150,7 @@ fn lane_chunk_completion_wakes_condvar_immediately_on_final_tp_rank() {
         pending_ranks,
     );
     pool.attach_wake(Arc::clone(&shared));
-    pool.dispatch_chunk(1, 2, dummy_lane_chunk(), PrefillLaneTier::Full)
+    pool.dispatch_chunk(1, 2, dummy_lane_chunk(), PrefillLaneTier::Full, Vec::new())
         .unwrap();
     assert!(!pool.has_ready_chunk());
 
@@ -160,14 +204,14 @@ fn a_late_rank_of_one_chunk_does_not_count_for_the_next() {
         pending.clone(),
     );
     let rank_done = || notify_lane_rank_done(&pending, &wake);
-    pool.dispatch_chunk(1, 2, dummy_lane_chunk(), PrefillLaneTier::Full)
+    pool.dispatch_chunk(1, 2, dummy_lane_chunk(), PrefillLaneTier::Full, Vec::new())
         .unwrap();
     ack0.send(LaneAck::Ok).unwrap();
     rank_done();
     ack1.send(LaneAck::Ok).unwrap();
     // Rank 1 stops here. Its answer is enough to finish the first chunk and send the second.
     assert!(pool.try_poll_done().unwrap().is_some());
-    pool.dispatch_chunk(1, 2, dummy_lane_chunk(), PrefillLaneTier::Full)
+    pool.dispatch_chunk(1, 2, dummy_lane_chunk(), PrefillLaneTier::Full, Vec::new())
         .unwrap();
     rank_done();
     ack0.send(LaneAck::Ok).unwrap();

@@ -253,7 +253,7 @@ fn spawn_mock_lane_pool(
                 let ack = match cmd {
                     LaneCmd::ExecuteChunk { chunk, tier } => {
                         let ok = if pause.load(Ordering::Acquire) {
-                            let _ = ent_tx.send((rank, chunk.step.num_tokens as usize, tier));
+                            let _ = ent_tx.send((rank, chunk.input.step.num_tokens as usize, tier));
                             rel_rx.recv().unwrap_or(false)
                         } else {
                             true

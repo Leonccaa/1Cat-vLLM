@@ -13,6 +13,12 @@ use super::{
     ContinuousScheduler, ScheduledSeqMeta, ScheduledStep, pack_block_tables, vision_prefix,
 };
 
+#[cfg(test)]
+#[path = "batch_hostkv_tests.rs"]
+mod hostkv_tests;
+
+mod window;
+
 impl ContinuousScheduler {
     pub(super) fn build_prefill_step(&mut self, budget: usize) -> Option<ScheduledStep> {
         let mut token_ids = Vec::new();
@@ -42,6 +48,7 @@ impl ContinuousScheduler {
         let mut block_tables_tmp: Vec<Vec<i32>> = Vec::new();
 
         let mut remaining_budget = budget;
+        let mut window = self.hostkv_main_window;
         let mut max_q_len = 0i32;
         let mut max_kv_len = 0i32;
         let mut max_blocks = 1usize;
@@ -92,13 +99,8 @@ impl ContinuousScheduler {
                 continue;
             }
             let (chunk, passed) = self.choose_prefill_chunk(idx, eff_left, remaining_budget);
-            if !self.can_ensure_kv(seq_id, start, chunk) {
+            let Some(slots) = self.try_ensure_main_kv(&mut window, seq_id, start, chunk) else {
                 continue;
-            }
-
-            let slots = match self.ensure_kv_slots(seq_id, start, chunk) {
-                Ok(s) => s,
-                Err(_) => continue,
             };
 
             let end = start + chunk;
@@ -332,8 +334,9 @@ impl ContinuousScheduler {
         if !self.allow_jump_forward {
             return None;
         }
-        let mut candidates: Vec<(usize, Vec<i32>)> = Vec::new();
+        let mut candidates = Vec::new();
         let mut remaining_budget = self.prefill_chunk;
+        let mut window = self.hostkv_main_window;
 
         for idx in 0..self.running.len() {
             if remaining_budget < 2 {
@@ -378,10 +381,26 @@ impl ContinuousScheduler {
                     break;
                 }
             }
-            if forced.len() >= 2 && self.can_ensure_kv(seq.req.id, seq.kv_len, forced.len()) {
-                remaining_budget -= forced.len();
-                candidates.push((idx, forced));
+            if forced.len() < 2 {
+                continue;
             }
+            // With Host KV, reserve now so a failed allocation doesn't spend either budget.
+            // Without it, keep native/Unified's candidate scan before KV allocation.
+            let slots = if window.is_some() {
+                let Some(slots) =
+                    self.try_ensure_main_kv(&mut window, seq.req.id, seq.kv_len, forced.len())
+                else {
+                    continue;
+                };
+                Some(slots)
+            } else {
+                if !self.can_ensure_kv(seq.req.id, seq.kv_len, forced.len()) {
+                    continue;
+                }
+                None
+            };
+            remaining_budget -= forced.len();
+            candidates.push((idx, forced, slots));
         }
 
         if candidates.is_empty() {
@@ -410,13 +429,13 @@ impl ContinuousScheduler {
         let mut max_blocks = 1usize;
         let use_mtp = self.mtp_steps > 0;
 
-        for (idx, forced) in candidates {
+        for (idx, forced, slots) in candidates {
             let seq_id = self.running[idx].req.id;
             let start_pos = self.running[idx].kv_len;
             let chunk = forced.len();
-            let slots = match self.ensure_kv_slots(seq_id, start_pos, chunk) {
-                Ok(s) => s,
-                Err(_) => continue,
+            let Some(slots) = slots.or_else(|| self.ensure_kv_slots(seq_id, start_pos, chunk).ok())
+            else {
+                continue;
             };
             {
                 let seq = &mut self.running[idx];

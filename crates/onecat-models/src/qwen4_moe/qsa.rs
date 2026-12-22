@@ -12,7 +12,6 @@ use onecat_ops::{
     Comm, DeviceMutPtr, DevicePtr, OnecatGemmFp16MultiDesc, OnecatGemmInt8Qpn8Desc,
     OnecatPagedAttnDesc, OnecatQsaDenseDecodeDesc, OnecatQsaFusedPrepDesc, OnecatQsaPreIndexDesc,
     OnecatQsaScorerDesc, OnecatQsaSparseAttnDesc, OnecatQsaTopkPagesDesc, OnecatStream, Session,
-    attention as ops_attn, linear as ops_linear, norm_hc as ops_hc,
 };
 
 use crate::LinearWeight;

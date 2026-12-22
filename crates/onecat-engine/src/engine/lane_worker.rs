@@ -8,11 +8,12 @@ use std::thread::{self, JoinHandle};
 use std::time::Instant;
 
 use anyhow::{Context, Result, bail};
-use onecat_models::{PrefillLaneChunkInput, PrefillLaneRunner};
+use onecat_models::{HostKvBinding, PrefillLaneChunkInput, PrefillLaneRunner};
 use onecat_ops::{Comm, Session, SmPartition, stream_sync};
 use onecat_plan::{PrefillLanePlan, PrefillLaneTier};
 use tracing::info;
 
+use super::hostkv_lend::HostKvLend;
 use super::types::SharedState;
 
 /// Per-rank resources moved into a `LaneWorker` OS thread.
@@ -25,11 +26,18 @@ pub(super) struct LaneRankBundle {
     pub(super) lane_sess: Session,
 }
 
+pub(super) struct LaneChunkDispatch {
+    pub(super) input: PrefillLaneChunkInput,
+    pub(super) hostkv_bindings: Vec<HostKvBinding>,
+}
+
 pub(super) enum LaneCmd {
     ExecuteChunk {
-        chunk: Arc<PrefillLaneChunkInput>,
+        chunk: Arc<LaneChunkDispatch>,
         tier: PrefillLaneTier,
     },
+    /// Reports whether every Lane stream drained, keeping the runner.
+    Quiesce,
     Suspend,
     TakeSession,
     ReturnSession(Session),
@@ -66,6 +74,10 @@ pub(super) struct LaneWorkerPool {
     suspended: bool,
     wake_target: Arc<OnceLock<Arc<SharedState>>>,
     pending_ranks: Arc<AtomicUsize>,
+    pub(super) hostkv_lend: HostKvLend,
+    /// Memory that the sessions and communicators hold on every device, also during sleep.
+    /// Measured for Host KV only.
+    pub(super) kept_bytes: u64,
 }
 
 /// Decrements the in-flight rank counter after a lane rank posts its `LaneAck`, immediately
@@ -122,6 +134,8 @@ impl LaneWorkerPool {
             suspended: false,
             wake_target: Arc::clone(&wake_target),
             pending_ranks: Arc::clone(&pending_ranks),
+            hostkv_lend: HostKvLend::Off,
+            kept_bytes: 0,
         };
         let mut init_rxs = Vec::with_capacity(world_size);
 
@@ -213,6 +227,34 @@ impl LaneWorkerPool {
     }
 
     #[inline]
+    pub(super) fn hostkv_lent(&self) -> bool {
+        self.hostkv_lend.is_out()
+    }
+
+    pub(super) fn failed_to_drain(&self) -> bool {
+        matches!(self.hostkv_lend, HostKvLend::Failed { drained: false })
+    }
+
+    /// Even with no borrowed slots, Host KV shares RAM pages between Main and Lane.
+    pub(super) fn stop_failed(mut self, high_capacity: bool) -> Option<Self> {
+        let lent = self.hostkv_lent();
+        if !high_capacity && !lent {
+            self.shutdown();
+            return None;
+        }
+        let drained = self
+            .send_all("quiesce", || LaneCmd::Quiesce)
+            .and_then(|()| self.recv_ok_acks("quiesce"))
+            .is_ok();
+        if drained && !lent {
+            self.shutdown();
+            return None;
+        }
+        self.hostkv_lend = HostKvLend::Failed { drained };
+        Some(self)
+    }
+
+    #[inline]
     pub(super) fn in_flight_tier(&self) -> Option<PrefillLaneTier> {
         self.in_flight.as_ref().map(|s| s.tier)
     }
@@ -241,13 +283,17 @@ impl LaneWorkerPool {
         &mut self,
         req_id: u64,
         next_computed_tokens: usize,
-        chunk: PrefillLaneChunkInput,
+        input: PrefillLaneChunkInput,
         tier: PrefillLaneTier,
+        hostkv_bindings: Vec<HostKvBinding>,
     ) -> Result<()> {
         if self.suspended || self.in_flight.is_some() {
             bail!("Prefill Lane pool cannot dispatch while suspended or busy");
         }
-        let shared = Arc::new(chunk);
+        let shared = Arc::new(LaneChunkDispatch {
+            input,
+            hostkv_bindings,
+        });
         // Add: a rank that answered the last chunk may still be about to count itself off.
         self.pending_ranks
             .fetch_add(self.rank_txs.len(), Ordering::AcqRel);
@@ -361,6 +407,8 @@ impl LaneWorkerPool {
             suspended: false,
             wake_target,
             pending_ranks,
+            hostkv_lend: HostKvLend::Off,
+            kept_bytes: 0,
         }
     }
 
@@ -368,6 +416,9 @@ impl LaneWorkerPool {
     /// refs to weights/KV/GDN drop BEFORE Main Path `WorkerCmd::Sleep`.
     pub(super) fn suspend_for_sleep(&mut self) -> Result<()> {
         let _ = self.wait_in_flight()?;
+        if matches!(self.hostkv_lend, HostKvLend::Failed { .. }) {
+            bail!("Prefill Lane already failed");
+        }
         if self.suspended {
             return Ok(());
         }
@@ -548,12 +599,26 @@ fn lane_worker_main(
                         PrefillLaneTier::Full => part_full.stream(),
                         PrefillLaneTier::Restricted => part_restricted.stream(),
                     };
-                    r.execute_lane_chunk(sess, lane_comm.as_ref(), &chunk, stream)
-                        .and_then(|()| stream_sync(stream).map_err(anyhow::Error::from))
-                        .map_or_else(LaneAck::Err, |()| LaneAck::Ok)
+                    let res = (|| -> Result<()> {
+                        if !chunk.hostkv_bindings.is_empty() {
+                            r.hostkv_sync_bindings(&chunk.hostkv_bindings, stream)?;
+                        }
+                        r.execute_lane_chunk(sess, lane_comm.as_ref(), &chunk.input, stream)?;
+                        stream_sync(stream)?;
+                        Ok(())
+                    })();
+                    res.map_or_else(LaneAck::Err, |()| LaneAck::Ok)
                 }
                 _ => LaneAck::Err(anyhow::anyhow!("Prefill Lane rank {rank} is suspended")),
             },
+            LaneCmd::Quiesce => {
+                let session = lane_sess.as_ref().map_or(Ok(()), Session::sync);
+                part_restricted
+                    .sync()
+                    .and(part_full.sync())
+                    .and(session)
+                    .map_or_else(|e| LaneAck::Err(e.into()), |()| LaneAck::Ok)
+            }
             LaneCmd::Suspend => {
                 sync_and_drop_lane_runner(&part_restricted, &part_full, &mut runner, &lane_sess);
                 LaneAck::Ok

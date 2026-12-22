@@ -14,7 +14,8 @@ use onecat_kv::{
 };
 use onecat_models::blocks::{PoolingStrategy, step_io};
 use onecat_models::{
-    ModelRunner, MtpRoundInput, MtpSyncInput, PrefillLaneRunner, StepCancelGate, StepInput,
+    HostKvBinding, ModelRunner, MtpRoundInput, MtpSyncInput, PrefillLaneRunner, StepCancelGate,
+    StepInput,
 };
 use onecat_ops::{
     Comm, DeviceBuffer, DeviceMutPtr, DevicePtr, Event, GraphCache, OnecatStream, PinnedBuf,
@@ -26,7 +27,9 @@ use parking_lot::{Condvar, Mutex, RwLock};
 use serde::{Deserialize, Serialize};
 
 use crate::request::{GenerateRequest, SamplingParams, TokenLogprobInfo, TokenMaskProvider};
-use crate::scheduler::{ContinuousScheduler, PenaltyHistoryCsr, SchedulerMetricsSnapshot};
+use crate::scheduler::{
+    ContinuousScheduler, HostKvStats, PenaltyHistoryCsr, SchedulerMetricsSnapshot,
+};
 
 pub(super) use super::host_kv_slab::SchedulerRebuildConfig;
 
@@ -83,6 +86,8 @@ pub struct EngineStats {
     pub prefix_cache_lookups: u64,
     pub prefix_state_tiers: Option<HybridCacheTierMetrics>,
     pub prefix_state_l2: L2StateMetrics,
+    /// High-capacity Host KV only, and only while awake.
+    pub hostkv: Option<HostKvStats>,
     pub prefix_unit_eviction: UnitEvictionStats,
     pub hicache_l2_blocks: usize,
     /// Per-rank L2 budget in use, including the amortized state charge.
@@ -128,6 +133,7 @@ pub(super) struct StepDispatch {
     pub(super) hicache_prefetch_ops: Vec<HiCachePrefetchOp>,
     pub(super) state_l2_demote_ops: Vec<StateL2DemoteOp>,
     pub(super) state_l2_promote_ops: Vec<StateL2PromoteOp>,
+    pub(super) hostkv_bindings: Vec<HostKvBinding>,
     pub(super) dirty_kv_generations: Vec<(i32, u64)>,
     pub(super) kv_overflow_active: bool,
     pub(super) ngram_prefix_seeds: Vec<(i32, Vec<i32>)>,
@@ -152,6 +158,7 @@ pub(super) struct MtpRoundDispatch {
     pub(super) hicache_prefetch_ops: Vec<HiCachePrefetchOp>,
     pub(super) state_l2_demote_ops: Vec<StateL2DemoteOp>,
     pub(super) state_l2_promote_ops: Vec<StateL2PromoteOp>,
+    pub(super) hostkv_bindings: Vec<HostKvBinding>,
     pub(super) dirty_kv_generations: Vec<(i32, u64)>,
     pub(super) kv_overflow_active: bool,
     pub(super) use_restricted_stream: bool,
@@ -160,11 +167,23 @@ pub(super) struct MtpRoundDispatch {
     pub(super) bt_recycle: Option<BtRecyclePool>,
 }
 
+pub(super) struct EmbedChunkDispatch {
+    pub(super) step: StepInput,
+    pub(super) hicache_evict_ops: Vec<HiCacheEvictOp>,
+    pub(super) hostkv_bindings: Vec<HostKvBinding>,
+}
+
 pub(super) type CreateLaneReplyTx =
     std_mpsc::Sender<(Session, Result<Option<Box<dyn PrefillLaneRunner>>>)>;
 
 pub(super) enum WorkerCmd {
     Adapter(super::lora::Update),
+    /// Start the empty prefix store with the common post-capture budget.
+    StartHostKv(usize, std_mpsc::Sender<Result<()>>),
+    /// Hands Host KV prefix work to the copy threads. Has no `WorkerResult`.
+    History(super::history_io::HistoryCmd),
+    /// Cumulative counters only, read once when both paths have become idle.
+    HostKvTraffic(std_mpsc::Sender<Result<onecat_models::HostKvTraffic>>),
     CreatePrefillLane {
         lane_sess: Session,
         max_chunk_tokens: usize,
@@ -175,6 +194,8 @@ pub(super) enum WorkerCmd {
     /// `Restricted`/`Full` lane execution so overlapped GPU work never violates SM disjointness.
     /// Apply queued releases before a lane can reset a recycled logical slot.
     DrainPrimary(Vec<i32>),
+    /// Drains Main, then moves the extra Host KV hot slots to the Lane (`true`) or back.
+    HostKvLend(bool, Arc<[HostKvBinding]>),
     /// Synchronizes `TieredKvShared` generations and overflow state across all ranks in TP lockstep
     /// before launching a Mini-PD Prefill Lane chunk on an overflow-capable tiered KV pool.
     SyncTieredKv {
@@ -188,14 +209,12 @@ pub(super) enum WorkerCmd {
         batch_size: i32,
     },
     MtpRound(Arc<MtpRoundDispatch>),
+    /// Uses the bindings and verify metadata already installed by the preceding round.
     MtpSync {
         input: Arc<MtpSyncInput>,
         use_restricted_stream: bool,
     },
-    EmbedChunk {
-        step: Arc<StepInput>,
-        hicache_evict_ops: Vec<HiCacheEvictOp>,
-    },
+    EmbedChunk(Arc<EmbedChunkDispatch>),
     Sleep,
     Wake,
     Shutdown,
@@ -416,7 +435,9 @@ pub(crate) enum ControlCmd {
     Pd(Box<crate::pd_wire::PdControlCmd>),
 }
 
+#[cfg_attr(test, derive(Default))]
 pub(super) struct RankInitReport {
+    pub(super) history: Option<super::hostkv_progress::HistoryConfig>,
     pub(super) accel: Option<onecat_plan::AccelerationProfile>,
     pub(super) rank: usize,
     pub(super) timings: LoadTimings,
@@ -443,7 +464,24 @@ pub(super) struct RankInitReport {
     pub(super) has_vision_tower: bool,
 }
 
+impl RankInitReport {
+    /// A woken rank must still hold one request of the advertised length.
+    pub(super) fn check_context(&self, cfg: &SchedulerRebuildConfig) -> Result<()> {
+        if self.usable_kv_blocks.saturating_mul(cfg.block_size) < cfg.max_context {
+            bail!(
+                "rank {} can no longer fit advertised max_context={} after wake ({} KV blocks). Release device memory and retry",
+                self.rank,
+                cfg.max_context,
+                self.usable_kv_blocks
+            );
+        }
+        Ok(())
+    }
+}
+
 pub(crate) struct SharedState {
+    /// Common Host KV plan, refitted on wake. `None` for the other KV backends.
+    pub(super) hostkv_fit: Option<Arc<super::hostkv_fit::HostKvFitTable>>,
     pub(super) incoming: Mutex<Vec<GenerateRequest>>,
     pub(super) has_incoming: AtomicBool,
     pub(super) incoming_reqs: AtomicUsize,
@@ -479,6 +517,7 @@ pub(crate) type EngineShared = SharedState;
 impl SharedState {
     pub(super) fn new(stats: EngineStats) -> Self {
         Self {
+            hostkv_fit: None,
             incoming: Mutex::new(Vec::new()),
             has_incoming: AtomicBool::new(false),
             incoming_reqs: AtomicUsize::new(0),
@@ -632,74 +671,7 @@ impl SharedState {
     }
 }
 
-pub(super) struct LoopMetrics {
-    pub(super) total_prompt_tokens: u64,
-    pub(super) total_completion_tokens: u64,
-    pub(super) total_mtp_rounds: u64,
-    pub(super) total_mtp_accepted: u64,
-    pub(super) spec: SpecTelemetryStats,
-    pub(super) last_prefill_tps: f64,
-    pub(super) last_decode_tps: f64,
-    pub(super) last_published_running: usize,
-    pub(super) last_digest_key: (usize, usize, u64, u64),
-    pub(super) dirty: bool,
-    pub(super) last_publish: Instant,
-}
-
-impl LoopMetrics {
-    pub(super) fn new() -> Self {
-        Self {
-            total_prompt_tokens: 0,
-            total_completion_tokens: 0,
-            total_mtp_rounds: 0,
-            total_mtp_accepted: 0,
-            spec: SpecTelemetryStats::default(),
-            last_prefill_tps: 0.0,
-            last_decode_tps: 0.0,
-            last_published_running: 0,
-            last_digest_key: (usize::MAX, usize::MAX, u64::MAX, u64::MAX),
-            dirty: false,
-            last_publish: Instant::now(),
-        }
-    }
-
-    pub(super) fn publish(
-        &mut self,
-        shared: &Arc<SharedState>,
-        scheduler: &ContinuousScheduler,
-        mtp_steps: usize,
-    ) {
-        let digest_key = (
-            scheduler.l1_cached_blocks(),
-            scheduler.l2_cached_blocks(),
-            scheduler.prefix_cache_hits(),
-            scheduler.prefix_cache_lookups(),
-        );
-        let refresh = digest_key != self.last_digest_key;
-        update_stats(
-            shared,
-            scheduler,
-            self.total_prompt_tokens,
-            self.total_completion_tokens,
-            self.last_prefill_tps,
-            self.last_decode_tps,
-            mtp_steps,
-            self.total_mtp_rounds,
-            self.total_mtp_accepted,
-            &self.spec,
-            refresh,
-        );
-        if refresh {
-            self.last_digest_key = digest_key;
-        }
-        self.last_published_running = scheduler
-            .running_count()
-            .saturating_add(scheduler.lane_active_jobs());
-        self.dirty = false;
-        self.last_publish = Instant::now();
-    }
-}
-
+pub(super) use super::loop_metrics::LoopMetrics;
 pub(super) use super::pd_api::intersect_captured_spec_ks;
 pub(super) use super::submit::{drain_incoming_fast, reject_incoming_fast};
 
@@ -772,6 +744,7 @@ pub(super) fn update_stats(
     st.prefix_cache_lookups = scheduler.prefix_cache_lookups();
     st.prefix_state_tiers = scheduler.hybrid_cache_tier_metrics();
     st.prefix_state_l2 = scheduler.l2_state_metrics();
+    st.hostkv = scheduler.hostkv_stats();
     st.prefix_unit_eviction = scheduler.unit_eviction_stats();
     let hm = scheduler.hicache_metrics();
     st.hicache_l2_blocks = hm.l2_blocks_stored;

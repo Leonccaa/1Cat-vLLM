@@ -13,10 +13,12 @@ use tracing::{error, info, warn};
 
 use crate::scheduler::{ContinuousScheduler, ScheduledWork};
 
+use super::hostkv_fit::{free_bytes, least_taken};
+use super::hostkv_lend::{HostKvLend, lend_before_chunk};
 use super::lane_worker::{LaneRankBundle, LaneWorkerPool};
-use super::single_node_control::{PendingAck, drain_pending_acks};
+use super::single_node_control::{PendingAck, PendingControls, drain_pending_acks};
 use super::single_node_dispatch::flush_deferred_sync;
-use super::types::{LoopMetrics, SharedState, WorkerCmd, WorkerResult};
+use super::types::{LoopMetrics, SchedulerRebuildConfig, SharedState, WorkerCmd, WorkerResult};
 
 type LaneRunnersRes = Result<Option<Vec<Box<dyn PrefillLaneRunner>>>>;
 
@@ -105,6 +107,8 @@ pub(super) fn try_boot_prefill_lane(
     if !plan.prefill_lane.enabled || devices.is_empty() || devices.len() != worker_txs.len() {
         return None;
     }
+    let hostkv = plan.high_capacity.is_some();
+    let free_before = hostkv.then(|| free_bytes(devices)).flatten();
     let lane_sessions: Vec<Session> = match devices
         .iter()
         .map(|&d| Session::new(d))
@@ -128,6 +132,9 @@ pub(super) fn try_boot_prefill_lane(
             return None;
         }
     };
+    let kept_bytes = free_before.map_or(0, |before| {
+        free_bytes(devices).map_or(0, |after| least_taken(&before, &after))
+    });
 
     let (lane_sessions, runners_res) =
         create_lane_runners_via_workers(worker_txs, lane_sessions, plan.prefill_lane.chunk_full);
@@ -211,7 +218,11 @@ pub(super) fn try_boot_prefill_lane(
         )
         .collect();
     match LaneWorkerPool::start(bundles, plan.prefill_lane.clone()) {
-        Ok(pool) => Some(pool),
+        Ok(mut pool) => {
+            pool.hostkv_lend = HostKvLend::for_plan(plan);
+            pool.kept_bytes = kept_bytes;
+            Some(pool)
+        }
         Err(e) => {
             warn!(error = %e, "Prefill Lane SM partition boot failed; falling back to Main Path");
             for tx in worker_txs {
@@ -376,11 +387,15 @@ fn handle_lane_failure(
     reason: String,
 ) {
     shared.lane_step_tokens.store(0, Ordering::Release);
-    if let Some(p) = lane_pool.take() {
-        p.shutdown();
+    let high_capacity = scheduler.hostkv_main_window().is_some();
+    *lane_pool = lane_pool.take().and_then(|p| p.stop_failed(high_capacity));
+    if !lane_pool
+        .as_ref()
+        .is_some_and(LaneWorkerPool::failed_to_drain)
+    {
+        scheduler.disable_prefill_lane_and_requeue(reason);
+        metrics.dirty = true;
     }
-    scheduler.disable_prefill_lane_and_requeue(reason);
-    metrics.dirty = true;
 }
 
 /// Drains any in-flight `LaneWorkerPool` chunk (both `Restricted` and `Full` tiers) cleanly.
@@ -565,24 +580,7 @@ pub(super) fn drain_full_lane_chunk(
     if pool.in_flight_tier() != Some(PrefillLaneTier::Full) {
         return;
     }
-    match pool.wait_in_flight() {
-        Ok(Some((req_id, next_pos, elapsed_s))) => {
-            record_lane_chunk_done(scheduler, metrics, shared, req_id, next_pos, elapsed_s);
-        }
-        Ok(None) => {
-            shared.lane_step_tokens.store(0, Ordering::Release);
-        }
-        Err(e) => {
-            error!(error = %e, "Prefill Lane Full-tier drain failed; falling back to Main Path");
-            handle_lane_failure(
-                lane_pool,
-                scheduler,
-                metrics,
-                shared,
-                format!("lane drain failed: {e}"),
-            );
-        }
-    }
+    drain_any_lane_chunk(lane_pool, scheduler, metrics, shared);
 }
 
 /// Coordinator bundle for `pump_prefill_lane`, keeping call sites compact and enforcing strict
@@ -611,14 +609,40 @@ pub(super) struct LanePumpOpts {
     pub(super) can_drain_primary: bool,
 }
 
-/// Non-blocking Coordinator pump: polls completed chunks, cancels idle aborted jobs,
-/// admits waiting long prompts, and dispatches the next dynamic-tier chunk while enforcing
-/// strict 3-mode SM disjointness (`MainOnly 80` / `LaneOnly 80` / `DualDisjoint 32+48`).
-/// Returns `false` only if a rank worker channel fails during `DrainPrimary`.
-pub(super) fn pump_prefill_lane(ctx: &mut LanePumpCtx<'_>, opts: LanePumpOpts) -> bool {
+/// Consume a completed Lane checkpoint before choosing who must wait for RAM.
+/// A reply arriving after this poll belongs to the next scheduling decision.
+pub(super) fn poll_completions(
+    ctx: &mut LanePumpCtx<'_>,
+    history: Option<&mut super::hostkv_progress::Progress>,
+    controls: &PendingControls,
+    cfg: &SchedulerRebuildConfig,
+) -> Result<()> {
+    poll_lane_chunk(ctx);
+    if ctx
+        .lane_pool
+        .as_ref()
+        .is_some_and(LaneWorkerPool::failed_to_drain)
+    {
+        anyhow::bail!("Prefill Lane failed without draining its Host KV streams");
+    }
+    if let Some(history) = history {
+        let embed_len = controls.hostkv_embed_len(cfg, ctx.scheduler);
+        let accepting = controls.sleep.is_none() && !ctx.shared.shutdown.load(Ordering::Acquire);
+        ctx.metrics.dirty |= history.pump(ctx.scheduler, accepting, embed_len, || {
+            flush_deferred_sync(
+                ctx.deferred_mtp_sync,
+                ctx.worker_txs,
+                ctx.pending_acks,
+                ctx.main_dirty,
+            )
+        })?;
+    }
+    Ok(())
+}
+
+pub(super) fn poll_lane_chunk(ctx: &mut LanePumpCtx<'_>) {
     let Some(pool) = ctx.lane_pool.as_mut() else {
-        ctx.shared.lane_step_tokens.store(0, Ordering::Release);
-        return true;
+        return;
     };
     match pool.try_poll_done() {
         Ok(Some((req_id, next_pos, elapsed_s))) => {
@@ -641,8 +665,16 @@ pub(super) fn pump_prefill_lane(ctx: &mut LanePumpCtx<'_>, opts: LanePumpOpts) -
                 ctx.shared,
                 format!("lane execution failed: {e}"),
             );
-            return true;
         }
+    }
+}
+
+/// Admit jobs and dispatch the next chunk with disjoint SM allocations.
+/// Returns `false` on a rank drain or Host KV hand-off failure.
+pub(super) fn pump_prefill_lane(ctx: &mut LanePumpCtx<'_>, opts: LanePumpOpts) -> bool {
+    if ctx.lane_pool.is_none() {
+        ctx.shared.lane_step_tokens.store(0, Ordering::Release);
+        return true;
     }
     if ctx.scheduler.cancel_idle_lane_jobs() > 0 {
         ctx.metrics.dirty = true;
@@ -651,14 +683,25 @@ pub(super) fn pump_prefill_lane(ctx: &mut LanePumpCtx<'_>, opts: LanePumpOpts) -
         ctx.main_dirty.mark(true);
         ctx.metrics.dirty = true;
     }
-    if opts.allow_admit && ctx.scheduler.try_admit_to_lane() > 0 {
+    let high_capacity = ctx.scheduler.hostkv_main_window().is_some();
+    // Admission reserves the whole prompt, and can recycle a RAM page that an
+    // older Main binding still names for dirty-tail eviction. Do not reserve
+    // new Lane jobs during a Main step. Already-reserved chunks can overlap.
+    if opts.allow_admit
+        && (!high_capacity || opts.can_drain_primary)
+        && ctx.scheduler.try_admit_to_lane() > 0
+    {
+        if high_capacity && (opts.main_has_in_flight || ctx.main_dirty.restricted) {
+            // Rank 0 may have replied before the other ranks or the last async sync.
+            ctx.main_dirty.mark(true);
+        }
         ctx.metrics.dirty = true;
     }
     if ctx.scheduler.flush_ready_lane_jobs_if_needed() > 0 {
         ctx.metrics.dirty = true;
     }
     if !ctx.lane_pool.as_ref().is_some_and(LaneWorkerPool::is_busy) && !opts.primary_reserved {
-        let tiered_enabled = ctx.scheduler.has_tiered_kv();
+        let tiered_enabled = !high_capacity && ctx.scheduler.has_tiered_kv();
         let tier = if ctx.scheduler.running_count() == 0
             && !opts.main_has_in_flight
             && ctx.pending_acks.is_empty()
@@ -702,8 +745,8 @@ pub(super) fn pump_prefill_lane(ctx: &mut LanePumpCtx<'_>, opts: LanePumpOpts) -
                 return false;
             }
         }
-        if ctx.lane_pool.is_none() {
-            return true;
+        if let Some(done) = lend_before_chunk(ctx, opts.can_drain_primary) {
+            return done;
         }
         if let Some(task) = ctx.scheduler.next_lane_chunk(tier) {
             if tiered_enabled {
@@ -716,13 +759,24 @@ pub(super) fn pump_prefill_lane(ctx: &mut LanePumpCtx<'_>, opts: LanePumpOpts) -
             let Some(pool) = ctx.lane_pool.as_mut() else {
                 return true;
             };
+            let hostkv_bindings = match ctx.scheduler.hostkv_take_bindings(true) {
+                Ok(updates) => updates,
+                Err(e) => {
+                    error!(error = %format_args!("{e:#}"), "Lane Host KV binding preparation failed");
+                    return false;
+                }
+            };
             let chunk_tokens = task.input.step.num_tokens.max(0) as usize;
             ctx.shared
                 .lane_step_tokens
                 .store(chunk_tokens, Ordering::Release);
-            if let Err(e) =
-                pool.dispatch_chunk(task.req_id, task.next_computed_tokens, task.input, tier)
-            {
+            if let Err(e) = pool.dispatch_chunk(
+                task.req_id,
+                task.next_computed_tokens,
+                task.input,
+                tier,
+                hostkv_bindings,
+            ) {
                 error!(req_id = task.req_id, error = %e, "Prefill Lane dispatch failed; fallback");
                 handle_lane_failure(
                     ctx.lane_pool,

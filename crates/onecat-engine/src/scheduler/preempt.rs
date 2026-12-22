@@ -10,6 +10,48 @@ use crate::request::{FinishReason, TokenOutput};
 
 use super::{ContinuousScheduler, WaitingRequest};
 impl ContinuousScheduler {
+    /// Defensive deadlock breaker: if the engine is idle yet `waiting` cannot be admitted,
+    /// rejects blocking head-of-line requests with `FinishReason::CapacityExceeded`.
+    pub fn reject_unadmittable_waiting(&mut self) -> usize {
+        let mut rejected = 0usize;
+        while let Some(victim_idx) = self.idle_capacity_victim() {
+            let Some(entry) = self.waiting.remove(victim_idx) else {
+                break;
+            };
+            let seq_id = entry.req.id;
+            warn!(
+                seq_id,
+                prompt_len = entry.req.prompt_tokens.len(),
+                free_blocks = self.kv_pool.free_blocks(),
+                total_blocks = self.kv_pool.total_blocks(),
+                free_gdn_slots = self.free_gdn_slots.len(),
+                "rejecting un-admittable waiting request on idle engine to prevent deadlock"
+            );
+            let (prompt_tokens, cached_tokens, text_delta) = self
+                .detok_states
+                .remove(&seq_id)
+                .map_or((entry.req.prompt_tokens.len(), 0, String::new()), |d| {
+                    let tail = d.decoded_text[d.emitted_len..].to_string();
+                    (d.prompt_len, d.cached_tokens, tail)
+                });
+            let _ = entry.req.tx.send(TokenOutput {
+                token_id: -1,
+                text_delta,
+                finish_reason: Some(FinishReason::CapacityExceeded),
+                prompt_tokens,
+                cached_tokens,
+                completion_tokens: entry.preempted_generated_tokens.len(),
+                logprob_info: None,
+                matched_stop: None,
+                telemetry: None,
+            });
+            self.fail_pending_pd_hold(seq_id, "capacity exceeded on idle engine");
+            self.promote_prefix_leader_followers(seq_id);
+            rejected += 1;
+        }
+        rejected
+    }
+
     /// Preempts `self.running[idx]` back to the front of `self.waiting`, freeing its KV blocks,
     /// GDN slot, and MTP slot while preserving any tokens already generated.
     pub(super) fn preempt_running_at(&mut self, idx: usize) {
@@ -17,6 +59,7 @@ impl ContinuousScheduler {
             return;
         }
         let victim = self.running.remove(idx);
+        self.hostkv_cancel_save(victim.req.id);
         self.policy.record_preemption();
         warn!(
             seq_id = victim.req.id,
@@ -33,7 +76,9 @@ impl ContinuousScheduler {
         req.prompt_tokens = victim.all_tokens;
         let cycle = self.enqueue_seq;
         self.enqueue_seq += 1;
+        let ram = self.hostkv_requeue(req.id);
         self.waiting.push_front(WaitingRequest {
+            ram,
             req,
             enqueued_at_cycle: cycle,
             enqueued_at: Instant::now(),
@@ -125,6 +170,17 @@ impl ContinuousScheduler {
     }
 
     pub(super) fn make_decode_space(&mut self) -> Option<()> {
+        if self.hostkv.is_some() {
+            let need = self
+                .running
+                .iter()
+                .map(|s| self.extra_kv_blocks_needed(s.req.id, s.kv_len, 1))
+                .sum();
+            if self.hostkv_make_native_space(need) {
+                // Decode construction can still dispatch rows whose next token fits.
+                return Some(());
+            }
+        }
         // Ensure aggregate KV block demand fits; preempt newest running sequence under OOM pressure.
         while self.running.len() > 1 {
             let total_extra_blocks: usize = self

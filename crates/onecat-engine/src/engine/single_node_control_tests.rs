@@ -9,6 +9,7 @@ use onecat_models::blocks::PoolingStrategy;
 use onecat_plan::ModelFamily;
 use tokio::sync::mpsc as tokio_mpsc;
 
+use super::super::single_node_wake::apply_wake_reports;
 use super::super::types::ControlCmd;
 use super::*;
 use crate::engine::EngineStats;
@@ -254,7 +255,9 @@ fn control_embed_runs_chunked_gpu_hidden_pooling_frees_kv_and_maps_unsupported()
                 while let Ok(cmd) = cmd_rx.recv() {
                     match cmd {
                         WorkerCmd::Shutdown => break,
-                        WorkerCmd::EmbedChunk { step, .. } => {
+                        WorkerCmd::EmbedChunk(chunk) => {
+                            assert!(chunk.hostkv_bindings.is_empty());
+                            let step = &chunk.step;
                             let res = if !supported {
                                 WorkerResult::EmbedHidden(None)
                             } else if rank == 0 {
@@ -602,4 +605,50 @@ fn p0_8_overlap_lookahead_eos_requeues_released_gdn_slots_to_next_step() {
         seen_released.lock().contains(&0),
         "released GDN slot 0 from lookahead EOS must be requeued to the next WorkerCmd::Step"
     );
+}
+
+#[test]
+fn hostkv_boot_and_wake_rebuild_without_native_host_pool() {
+    let mut report = super::tests::mock_wake_report(0);
+    report.kv_host_bytes_per_block = 4096;
+    report.prefix_hicache_bytes_per_rank = 1 << 20;
+    for (hostkv_ram_gb, native_pool) in [(None, true), (Some(0.0), false), (Some(144.0), false)] {
+        let mut cfg = control_test_sched_cfg();
+        cfg.hicache_cpu_gb = 1.0;
+        cfg.scheduler_policy.hostkv_ram_gb = hostkv_ram_gb;
+        let mut sched = cfg.build(16, 8, 0, 9, 0, 0, 4096, 0);
+        assert_eq!(sched.hicache_metrics().l2_max_bytes > 0, native_pool);
+        assert!(sched.prefix_reuse_enabled(), "GPU prefix reuse must stay");
+
+        apply_wake_reports(
+            std::slice::from_ref(&report),
+            &cfg,
+            &mut sched,
+            &mut Vec::new(),
+            &mut Vec::new(),
+            &mut 0,
+            &mut 0,
+        )
+        .unwrap();
+        assert_eq!(sched.hicache_metrics().l2_max_bytes > 0, native_pool);
+        assert!(sched.prefix_reuse_enabled(), "GPU prefix reuse must stay");
+    }
+}
+
+#[test]
+fn hostkv_entry_points_reject_native_budget_before_touching_devices() {
+    let policy = onecat_plan::SchedulerPolicyConfig {
+        hostkv_ram_gb: Some(0.0),
+        ..Default::default()
+    };
+    let cfg = onecat_plan::EngineConfig {
+        hicache_cpu_gb: 1.0,
+        ..Default::default()
+    };
+    let main = crate::OnecatEngine::start_with_scheduler_config(cfg.clone(), policy).err();
+    let stage = crate::pp_worker::run_pp_worker_with_scheduler_config(cfg, policy).err();
+    for err in [main, stage] {
+        let msg = err.expect("conflict must fail").to_string();
+        assert!(msg.contains("--hicache-gb 1 conflicts"), "{msg}");
+    }
 }

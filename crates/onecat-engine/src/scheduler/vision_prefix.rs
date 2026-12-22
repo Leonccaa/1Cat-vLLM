@@ -12,6 +12,12 @@ use crate::request::{GenerateRequest, VisionImageInput};
 
 use super::ContinuousScheduler;
 
+#[cfg(test)]
+thread_local! {
+    /// Blocks hashed by `admission_prefix_key`, for tests of repeated work.
+    pub(super) static KEY_BLOCKS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 #[inline]
 pub(super) fn image_spans(images: &[VisionImageInput]) -> Vec<(usize, usize, u64)> {
     images.iter().map(VisionImageInput::token_span).collect()
@@ -234,6 +240,8 @@ impl ContinuousScheduler {
             return PrefixKey::default();
         }
         let end = ((prompt_tokens.len() - 1) / bs).min(max_blocks) * bs;
+        #[cfg(test)]
+        KEY_BLOCKS.with(|n| n.set(n.get() + end / bs));
         prefix_key_for_end(prompt_tokens, images, tenant, bs, end, self.mtp_prefix_next)
     }
 

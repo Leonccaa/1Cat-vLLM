@@ -224,6 +224,7 @@ impl SchedulerRebuildConfig {
             hicache_effective_block_bytes(kv_host_bytes_per_block, gdn_host_bytes_per_slot);
         let supports_hicache = hicache_carries_prefix_state(self.has_gdn, gdn_host_bytes_per_slot);
         if allow_prefix_reuse
+            && !self.scheduler_policy.is_hostkv()
             && supports_hicache
             && prefix_hicache_bytes_per_rank > 0
             && eff_bpb > 0
@@ -316,7 +317,9 @@ pub(super) fn effective_prefix_hicache_bytes(
     world_size: usize,
     host_backed: bool,
 ) -> usize {
-    if plan.host_kv.total_host_ram_bytes > 0 {
+    if plan.scheduler.is_hostkv() {
+        0
+    } else if plan.host_kv.total_host_ram_bytes > 0 {
         plan.host_kv.prefix_kv_bytes_per_rank(host_backed) as usize
     } else {
         hicache_per_rank_bytes(plan.hicache_cpu_gb, world_size)

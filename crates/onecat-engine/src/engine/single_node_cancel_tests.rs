@@ -767,3 +767,6 @@ fn restricted_prefill_waits_for_the_last_checkpoint_writer() {
 
 #[path = "single_node_lane_reuse_tests.rs"]
 mod lane_reuse;
+
+#[path = "single_node_hostkv_lend_tests.rs"]
+mod hostkv_lend;

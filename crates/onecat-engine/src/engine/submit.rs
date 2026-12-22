@@ -106,6 +106,53 @@ pub(super) fn reject_incoming_fast(shared: &SharedState) {
 pub type PromptChoiceSpec = (SamplingParams, Option<Arc<dyn TokenMaskProvider>>);
 
 impl OnecatEngine {
+    pub fn embed_token_sequences(
+        &self,
+        token_seqs: &[Vec<i32>],
+        dimensions: Option<usize>,
+    ) -> Result<Vec<(Vec<f32>, usize)>> {
+        if self.config.pp_size > 1 {
+            bail!(
+                "embeddings_unsupported: pp_size={} does not support native embeddings",
+                self.config.pp_size
+            );
+        }
+        if !self.is_alive() {
+            bail!("engine is unavailable");
+        }
+        if self.is_sleeping() {
+            bail!("engine is currently sleeping (GPU weights released)");
+        }
+        let hidden_size = self.model_cfg.hidden_size.max(1);
+        if let Some(dim) = dimensions
+            && (dim == 0 || dim > hidden_size)
+        {
+            bail!("dimensions must be in 1..={hidden_size} (got {dim})");
+        }
+        let (reply_tx, reply_rx) = std_mpsc::channel();
+        self.shared.push_control_cmd(ControlCmd::Embed {
+            token_seqs: token_seqs.to_vec(),
+            pooling: PoolingStrategy::Mean,
+            dimensions,
+            reply_tx,
+        })?;
+        reply_rx
+            .recv()
+            .context("scheduler coordinator stopped while computing embeddings")?
+    }
+
+    pub fn embed_texts(
+        &self,
+        inputs: &[String],
+        dimensions: Option<usize>,
+    ) -> Result<Vec<(Vec<f32>, usize)>> {
+        let mut token_seqs = Vec::with_capacity(inputs.len());
+        for text in inputs {
+            token_seqs.push(self.encode_raw(text)?);
+        }
+        self.embed_token_sequences(&token_seqs, dimensions)
+    }
+
     pub fn submit(&self, prompt_tokens: Vec<i32>, sampling: SamplingParams) -> GenerationHandle {
         self.submit_constrained(prompt_tokens, sampling, None)
     }

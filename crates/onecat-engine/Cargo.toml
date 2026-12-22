@@ -19,5 +19,6 @@ onecat-ops.workspace = true
 onecat-plan.workspace = true
 onecat-weights.workspace = true
 onecat-kv.workspace = true
+onecat-hostkv.workspace = true
 onecat-models.workspace = true
 onecat-vision = { path = "../onecat-vision" }

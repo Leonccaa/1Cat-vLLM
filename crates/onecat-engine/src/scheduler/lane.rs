@@ -28,7 +28,7 @@ pub(super) struct LaneJob {
     pub(super) needs_gdn_reset: bool,
     pub(super) pending_gdn_restore: Option<(i32, u64)>,
     pub(super) restored_prefix_hash: Option<u64>,
-    pub(super) in_flight_pin_hash: Option<u64>,
+    pub(super) in_flight_restore: Option<(i32, u64)>,
     pub(super) in_flight_gdn_save: Option<(usize, i32, u64, CheckpointTier)>,
     pub(super) checkpoint_targets: Vec<usize>,
     pub(super) periodic_checkpoints: Vec<usize>,
@@ -104,6 +104,7 @@ impl ContinuousScheduler {
     fn requeue_lane_job_to_waiting(&mut self, mut job: LaneJob) {
         let cancelled = job.req.cancel.is_cancelled() || job.req.tx.is_closed();
         let req_id = job.req.id;
+        self.hostkv_cancel_save(req_id);
         self.release_lane_job_slots(&mut job);
         // Otherwise kept, as in `preempt_running_at`: the client may have output already.
         if cancelled {
@@ -114,7 +115,9 @@ impl ContinuousScheduler {
         }
         let cycle = self.enqueue_seq;
         self.enqueue_seq += 1;
+        let ram = self.hostkv_requeue(req_id);
         self.waiting.push_front(WaitingRequest {
+            ram,
             req: job.req,
             enqueued_at_cycle: cycle,
             enqueued_at: Instant::now(),
@@ -210,7 +213,7 @@ impl ContinuousScheduler {
         if let Some((_, pin_hash)) = job.pending_gdn_restore.take() {
             self.unpin_hybrid_hash(pin_hash);
         }
-        if let Some(pin_hash) = job.in_flight_pin_hash.take() {
+        if let Some((_, pin_hash)) = job.in_flight_restore.take() {
             self.unpin_hybrid_hash(pin_hash);
         }
         if let Some((_, dst_prefix_slot, _, _)) = job.in_flight_gdn_save.take()
@@ -340,7 +343,7 @@ impl ContinuousScheduler {
         let mut long_waiting = 0usize;
         let mut short_waiting = 0usize;
         for w in &self.waiting {
-            if w.req.cancel.is_cancelled() || w.req.tx.is_closed() {
+            if self.hostkv_waits(w) || w.req.cancel.is_cancelled() || w.req.tx.is_closed() {
                 continue;
             }
             if w.req.prompt_tokens.len() >= min_prompt_tokens {
@@ -357,6 +360,7 @@ impl ContinuousScheduler {
     fn abort_lane_job_at(&mut self, pos: usize) {
         let mut job = self.remove_lane_job_at(pos);
         let req_id = job.req.id;
+        self.hostkv_cancel_save(req_id);
         self.release_lane_job_slots(&mut job);
         self.detok_states.remove(&req_id);
         self.lane.aborted_jobs = self.lane.aborted_jobs.saturating_add(1);
@@ -422,7 +426,13 @@ impl ContinuousScheduler {
         if plan.prefer_main_when_idle
             && self.running.is_empty()
             && self.lane.jobs.is_empty()
-            && self.waiting.len() == 1
+            && self
+                .waiting
+                .iter()
+                .filter(|w| !self.hostkv_waits(w))
+                .take(2)
+                .count()
+                == 1
         {
             return 0;
         }
@@ -452,7 +462,9 @@ impl ContinuousScheduler {
             }
             s.waiting
                 .iter()
-                .filter(|w| w.req.prompt_tokens.len() < plan.min_prompt_tokens)
+                .filter(|w| {
+                    !s.hostkv_waits(w) && w.req.prompt_tokens.len() < plan.min_prompt_tokens
+                })
                 .map(|w| w.req.prompt_tokens.len().min(prefill_chunk).div_ceil(bs))
                 .min()
         };
@@ -467,7 +479,8 @@ impl ContinuousScheduler {
             let headroom_blocks = short_blocks.unwrap_or(self.running.len());
             let w = &self.waiting[idx];
             let req = &w.req;
-            let eligible = !self.is_waiting_on_prefix_leader(w)
+            let eligible = !self.hostkv_waits(w)
+                && !self.is_waiting_on_prefix_leader(w)
                 && Self::is_pure_text_lane_candidate(req)
                 && self.lane_prefix_fits(req, &plan, headroom_blocks);
             if !eligible {
@@ -527,6 +540,7 @@ impl ContinuousScheduler {
             });
             let target_lane_tokens = self.target_lane_tokens_for(prompt_len, pfx.cached_tokens);
             let restored_prefix_hash = pfx.pending_gdn_restore.map(|(_, h)| h);
+            self.hostkv_take_prefix(seq_id, entry.ram, pfx.pending_gdn_restore);
             self.lane.jobs.push(LaneJob {
                 req: entry.req,
                 gdn_slot,
@@ -534,7 +548,7 @@ impl ContinuousScheduler {
                 needs_gdn_reset: pfx.needs_gdn_reset,
                 pending_gdn_restore: pfx.pending_gdn_restore,
                 restored_prefix_hash,
-                in_flight_pin_hash: None,
+                in_flight_restore: None,
                 in_flight_gdn_save: None,
                 checkpoint_targets: pfx.checkpoint_targets,
                 periodic_checkpoints: pfx.periodic_checkpoints,
@@ -563,8 +577,9 @@ impl ContinuousScheduler {
             .chunk_size_for_tier(tier)
             .max(1);
         let bs = self.kv_pool.block_size().max(1);
+        let mut waiting_for_save = Vec::new();
         let (chosen_idx, seq_id, start, end, slots) = loop {
-            let chosen_idx = self.pick_next_lane_job_idx()?;
+            let chosen_idx = self.pick_next_lane_job_idx(&waiting_for_save)?;
 
             let (seq_id, start, end) = {
                 let j = &self.lane.jobs[chosen_idx];
@@ -611,6 +626,13 @@ impl ContinuousScheduler {
                 (j.req.id, start, start + chunk)
             };
             let chunk_len = end - start;
+            if self.hostkv.is_some() {
+                let need = self.extra_kv_blocks_needed(seq_id, start, chunk_len);
+                if self.hostkv_make_native_space(need) {
+                    waiting_for_save.push(seq_id);
+                    continue;
+                }
+            }
             match self.ensure_kv_slots(seq_id, start, chunk_len) {
                 Ok(slots) => break (chosen_idx, seq_id, start, end, slots),
                 Err(e) => {
@@ -661,6 +683,14 @@ impl ContinuousScheduler {
                     } else if let Some(dst_prefix_slot) = hc.alloc_checkpoint_slot_with_tier(tier) {
                         save_gdn_copies.push((src_gdn_slot, dst_prefix_slot));
                         planned_gdn_save = Some((end, dst_prefix_slot, bh, tier));
+                    } else if self.hostkv.is_some() {
+                        let job = &self.lane.jobs[chosen_idx];
+                        if self
+                            .hostkv_save_kind(&job.req, end, tier, &job.split_checkpoints)
+                            .is_some()
+                        {
+                            self.hostkv_note_source_unavailable();
+                        }
                     }
                 }
                 self.sync_state_unit_evictions(false);
@@ -669,9 +699,10 @@ impl ContinuousScheduler {
 
         let job = &mut self.lane.jobs[chosen_idx];
         let (mut restore_gdn_copies, mut reset_state_slots) = (Vec::new(), Vec::new());
-        if let Some((src_prefix_slot, pin_hash)) = job.pending_gdn_restore.take() {
+        let restore = job.pending_gdn_restore.take();
+        if let Some((src_prefix_slot, _)) = restore {
             restore_gdn_copies.push((src_prefix_slot, job.gdn_slot));
-            job.in_flight_pin_hash = Some(pin_hash);
+            job.in_flight_restore = restore;
             job.needs_gdn_reset = false;
         } else if job.needs_gdn_reset {
             reset_state_slots.push(job.gdn_slot);
@@ -729,11 +760,13 @@ impl ContinuousScheduler {
         let Some(pos) = self.lane.jobs.iter().position(|j| j.req.id == req_id) else {
             return false;
         };
-        let delta = next_computed_tokens.saturating_sub(self.lane.jobs[pos].computed_tokens);
+        let start = self.lane.jobs[pos].computed_tokens;
+        let delta = next_computed_tokens.saturating_sub(start);
         self.lane.chunks_completed = self.lane.chunks_completed.saturating_add(1);
         self.lane.tokens_prefilled = self.lane.tokens_prefilled.saturating_add(delta as u64);
-        if let Some(pin_hash) = self.lane.jobs[pos].in_flight_pin_hash.take() {
-            self.unpin_hybrid_hash(pin_hash);
+        if let Some(restore) = self.lane.jobs[pos].in_flight_restore.take() {
+            self.unpin_hybrid_hash(restore.1);
+            self.hostkv_use_prefix(req_id, restore, start);
         }
         let pending_gdn_save = self.lane.jobs[pos].in_flight_gdn_save.take();
         self.lane.jobs[pos].computed_tokens = next_computed_tokens;
@@ -749,6 +782,9 @@ impl ContinuousScheduler {
             return false;
         }
 
+        if let Some(state) = &mut self.hostkv {
+            state.draft_written(&self.kv_pool, req_id, start, next_computed_tokens);
+        }
         if self.hybrid_cache.is_none() {
             commit_kv_prefix(
                 &mut self.kv_pool,
@@ -758,14 +794,36 @@ impl ContinuousScheduler {
                 &self.lane.jobs[pos].req.vision_images,
             );
         } else if let Some((token_count, dst_prefix_slot, boundary_hash, tier)) = pending_gdn_save {
-            commit_prefill_prefix_at(
-                &mut self.kv_pool,
-                req_id,
-                &self.lane.jobs[pos].req.prompt_tokens,
-                token_count,
-                &self.lane.jobs[pos].req.vision_images,
-                self.mtp_prefix_next,
-            );
+            let mut hostkv_source = None;
+            let register = if self.hostkv.is_some() {
+                let job = &self.lane.jobs[pos];
+                let key = self.hostkv_checkpoint_key(
+                    &job.req,
+                    token_count,
+                    next_computed_tokens,
+                    boundary_hash,
+                );
+                let kind =
+                    self.hostkv_save_kind(&job.req, token_count, tier, &job.split_checkpoints);
+                if let Some(key) = key
+                    && self.hostkv_commit_prefix(&key, req_id)
+                {
+                    hostkv_source = kind.map(|kind| (key, kind));
+                    true
+                } else {
+                    false
+                }
+            } else {
+                commit_prefill_prefix_at(
+                    &mut self.kv_pool,
+                    req_id,
+                    &self.lane.jobs[pos].req.prompt_tokens,
+                    token_count,
+                    &self.lane.jobs[pos].req.vision_images,
+                    self.mtp_prefix_next,
+                );
+                true
+            };
             let (splits, targets, parent_hash, session_id) = {
                 let job = &self.lane.jobs[pos];
                 (
@@ -775,16 +833,23 @@ impl ContinuousScheduler {
                     job.req.sampling.session_id,
                 )
             };
-            self.commit_lane_gdn_checkpoint(
-                boundary_hash,
-                token_count,
-                dst_prefix_slot,
-                tier,
-                &splits,
-                &targets,
-                parent_hash,
-                session_id,
-            );
+            if register {
+                self.commit_lane_gdn_checkpoint(
+                    boundary_hash,
+                    token_count,
+                    dst_prefix_slot,
+                    tier,
+                    &splits,
+                    &targets,
+                    parent_hash,
+                    session_id,
+                );
+                if let Some((key, kind)) = hostkv_source {
+                    self.hostkv_queue_checkpoint(req_id, key, kind, session_id);
+                }
+            } else if let Some(cache) = &mut self.hybrid_cache {
+                cache.recycle_gdn_slot(dst_prefix_slot);
+            }
         }
 
         let reached_target =
@@ -874,7 +939,8 @@ impl ContinuousScheduler {
             return false;
         };
         self.waiting.iter().any(|w| {
-            !w.req.cancel.is_cancelled()
+            !self.hostkv_waits(w)
+                && !w.req.cancel.is_cancelled()
                 && !w.req.tx.is_closed()
                 && w.req.sampling.max_tokens > 0
                 && w.req.prompt_tokens.len() < plan.min_prompt_tokens
@@ -1018,7 +1084,7 @@ impl ContinuousScheduler {
                         needs_gdn_reset: seq.needs_gdn_reset,
                         pending_gdn_restore: seq.pending_gdn_restore,
                         restored_prefix_hash: seq.restored_prefix_hash,
-                        in_flight_pin_hash: None,
+                        in_flight_restore: None,
                         in_flight_gdn_save: None,
                         checkpoint_targets: seq.checkpoint_targets,
                         periodic_checkpoints: seq.periodic_checkpoints,
@@ -1045,7 +1111,7 @@ impl ContinuousScheduler {
     }
 
     #[inline]
-    pub(super) fn pick_next_lane_job_idx(&mut self) -> Option<usize> {
+    fn pick_next_lane_job_idx(&mut self, waiting_for_save: &[u64]) -> Option<usize> {
         let n = self.lane.jobs.len();
         if n == 0 {
             return None;
@@ -1055,18 +1121,18 @@ impl ContinuousScheduler {
             .jobs
             .iter()
             .all(|j| j.target_lane_tokens <= self.prefill_chunk);
+        let ready = |i: usize| {
+            let j = &self.lane.jobs[i];
+            !j.in_flight
+                && j.computed_tokens < j.target_lane_tokens
+                && !waiting_for_save.contains(&j.req.id)
+        };
         if all_single_chunk {
-            (0..n).find(|&i| {
-                let j = &self.lane.jobs[i];
-                !j.in_flight && j.computed_tokens < j.target_lane_tokens
-            })
+            (0..n).find(|&i| ready(i))
         } else {
             let idx = (0..n)
                 .map(|off| (self.lane.rr_cursor + off) % n)
-                .find(|&i| {
-                    let j = &self.lane.jobs[i];
-                    !j.in_flight && j.computed_tokens < j.target_lane_tokens
-                })?;
+                .find(|&i| ready(i))?;
             self.lane.rr_cursor = (idx + 1) % n;
             Some(idx)
         }
