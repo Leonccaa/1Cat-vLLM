@@ -350,7 +350,9 @@ pub(super) fn coordinator_loop<T: TokenizerDecode + 'static>(
             if let Some(buf) = bt_recycle.lock().pop() {
                 scheduler.recycle_mtp_block_table(buf);
             }
-            let Some(work) = scheduler.schedule_next() else {
+            let tier = lane_pool.as_ref().and_then(LaneWorkerPool::in_flight_tier);
+            let Some(work) = scheduler.schedule_with_lane(tier) else {
+                let deadline = pending_controls.sleep.as_ref().map(|(d, _)| *d);
                 if scheduler.running_count() == 0
                     && scheduler.waiting_count() > 0
                     && !scheduler.has_active_lane_jobs()
@@ -363,7 +365,7 @@ pub(super) fn coordinator_loop<T: TokenizerDecode + 'static>(
                 if metrics.dirty {
                     metrics.publish(&shared, &scheduler, mtp_steps);
                 }
-                LaneWorkerPool::wait_chunk(&lane_pool, &shared);
+                LaneWorkerPool::wait_chunk(&lane_pool, &shared, deadline);
                 continue;
             };
             if !dispatch_next!(work) {
@@ -732,7 +734,8 @@ pub(super) fn coordinator_loop<T: TokenizerDecode + 'static>(
         if let Some(buf) = bt_recycle.lock().pop() {
             scheduler.recycle_mtp_block_table(buf);
         }
-        if let Some(next_work) = scheduler.schedule_next()
+        let tier = lane_pool.as_ref().and_then(LaneWorkerPool::in_flight_tier);
+        if let Some(next_work) = scheduler.schedule_with_lane(tier)
             && !dispatch_next!(next_work)
         {
             fatal_exit = true;

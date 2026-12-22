@@ -446,3 +446,33 @@ fn a_decoder_waits_for_the_last_rank_of_a_chunk() {
     assert_eq!(rig.wait_end(2), (LENGTH, 7200, 8));
     rig.finish();
 }
+
+/// The full chunk owns the GPU. Cancelling the second Lane request now makes
+/// the short prompt eligible, but a pending Sleep must still time out.
+#[test]
+fn a_newly_eligible_prompt_does_not_block_sleep_on_a_full_chunk() {
+    let mut rig = Rig::new(Hot::Quarter, false);
+    rig.ask(&[(7200, 8), (7200, 8), (1984, 8)]);
+    rig.until("a chunk", |r| r.chunks() == 1);
+    rig.clients[1].0.cancel();
+    let (reply_tx, rx) = std_mpsc::channel();
+    rig.shared.sleeping.store(true, Ordering::SeqCst);
+    rig.shared
+        .push_control_cmd(super::super::types::ControlCmd::Sleep {
+            drain_timeout: Duration::from_millis(20),
+            reply_tx,
+        })
+        .unwrap();
+    let result = rx.recv_timeout(Duration::from_secs(1));
+    let before_release = (rig.steps(), rig.chunks());
+    rig.open.store(true, Ordering::Release);
+    assert_eq!(before_release, (0, 1));
+    let error = result
+        .expect("Sleep blocked on the full chunk")
+        .unwrap_err();
+    assert!(error.to_string().contains("sleep timed out"));
+    for (at, len) in [(0, 7200), (2, 1984)] {
+        assert_eq!(rig.wait_end(at), (LENGTH, len, 8));
+    }
+    rig.finish();
+}

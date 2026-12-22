@@ -17,7 +17,7 @@ use super::detokenizer::SeqDetokState;
 use super::vision_prefix::{
     commit_kv_prefix, commit_prefill_prefix_at, common_multimodal_prefix_len,
 };
-use super::{ActiveSequence, ContinuousScheduler, WaitingRequest};
+use super::{ActiveSequence, ContinuousScheduler, ScheduledWork, WaitingRequest};
 
 /// One long-prompt request admitted into `WaitingForLane` with disjoint pre-allocated KV blocks,
 /// a logical GDN slot, and an optional MTP slot until `[0 .. target_lane_tokens)` finish on lane.
@@ -71,6 +71,20 @@ fn build_penalty_counts(req: &GenerateRequest, generated: &[i32]) -> HashMap<i32
 }
 
 impl ContinuousScheduler {
+    pub(crate) fn schedule_with_lane(
+        &mut self,
+        tier: Option<PrefillLaneTier>,
+    ) -> Option<ScheduledWork> {
+        if tier != Some(PrefillLaneTier::Full) {
+            return self.schedule_next();
+        }
+        // Admit now so the next chunk yields to Main. Building a step would
+        // force the coordinator to block on every rank before dispatch.
+        self.evict_cancelled();
+        self.admit_waiting();
+        None
+    }
+
     pub fn with_prefill_lane(mut self, plan: PrefillLanePlan) -> Self {
         self.lane.plan = Some(plan);
         self
@@ -430,16 +444,20 @@ impl ContinuousScheduler {
         let (bs, prefill_chunk) = (self.kv_pool.block_size().max(1), self.prefill_chunk);
         let (mut admitted, mut idx) = (0usize, 0usize);
 
+        // Skipping a candidate leaves the short queue unchanged. A successful
+        // admission can change who is waiting for a prefix, so refresh then.
+        let shortest = |s: &Self| {
+            if !s.running.is_empty() {
+                return None;
+            }
+            s.waiting
+                .iter()
+                .filter(|w| w.req.prompt_tokens.len() < plan.min_prompt_tokens)
+                .map(|w| w.req.prompt_tokens.len().min(prefill_chunk).div_ceil(bs))
+                .min()
+        };
+        let mut short_blocks = shortest(self);
         while idx < self.waiting.len() && self.lane.jobs.len() < plan.max_concurrent_jobs {
-            let short_blocks = if self.running.is_empty() {
-                self.waiting
-                    .iter()
-                    .filter(|w| w.req.prompt_tokens.len() < plan.min_prompt_tokens)
-                    .map(|w| w.req.prompt_tokens.len().min(prefill_chunk).div_ceil(bs))
-                    .min()
-            } else {
-                None
-            };
             let slot_headroom = usize::from(short_blocks.is_some());
             if self.running.len() + self.lane.jobs.len() + slot_headroom >= self.max_concurrency
                 || self.free_gdn_slots.len() <= slot_headroom
@@ -527,6 +545,7 @@ impl ContinuousScheduler {
                 in_flight: false,
             });
             admitted += 1;
+            short_blocks = shortest(self);
         }
         admitted
     }

@@ -184,7 +184,7 @@ impl LaneWorkerPool {
 
     /// For a coordinator without Main work. Sleeps until the chunk in flight is back or a client
     /// or control message arrives. Cancellation wakes nobody, so 2 ms at most.
-    pub(super) fn wait_chunk(pool: &Option<Self>, shared: &SharedState) {
+    pub(super) fn wait_chunk(pool: &Option<Self>, shared: &SharedState, deadline: Option<Instant>) {
         let Some(pool) = pool.as_ref().filter(|p| p.is_busy()) else {
             return;
         };
@@ -195,7 +195,10 @@ impl LaneWorkerPool {
             && !shared.shutdown.load(Ordering::Acquire)
         {
             let limit = std::time::Duration::from_millis(2);
-            shared.wake.wait_for(&mut incoming, limit);
+            let timeout = deadline.map_or(limit, |d| {
+                d.saturating_duration_since(Instant::now()).min(limit)
+            });
+            shared.wake.wait_for(&mut incoming, timeout);
         }
     }
 
