@@ -27,7 +27,7 @@ fn opts(can_drain_primary: bool) -> LanePumpOpts {
     LanePumpOpts {
         allow_admit: true,
         allow_demote: false,
-        main_in_flight_on_primary: false,
+        primary_reserved: false,
         main_has_in_flight: !can_drain_primary,
         can_drain_primary,
     }

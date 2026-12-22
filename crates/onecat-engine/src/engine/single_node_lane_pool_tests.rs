@@ -34,6 +34,7 @@ struct Rig {
     txs: Vec<std_mpsc::Sender<WorkerCmd>>,
     threads: Vec<JoinHandle<()>>,
     /// Main steps and Lane chunks that rank 0 got.
+    first: Arc<AtomicUsize>,
     steps: Arc<AtomicUsize>,
     chunks: Arc<AtomicUsize>,
     /// Chunks each rank may answer, unless all may pass.
@@ -53,13 +54,17 @@ fn tokenizer() -> Arc<Tokenizer> {
 
 impl Rig {
     fn new(hot: Hot, open: bool) -> Self {
+        Self::with_limit(hot, open, 4)
+    }
+
+    fn with_limit(hot: Hot, open: bool, max_concurrency: usize) -> Self {
         let mut plan = PrefillLanePlan::resolve(80, 7, 0, 8 << 30, RANKS, true, 8, true);
         plan.min_prompt_tokens = 2048;
         plan.chunk_full = 2048;
         plan.chunk_restricted = 512;
         let cfg = SchedulerRebuildConfig {
             block_size: 16,
-            max_concurrency: 4,
+            max_concurrency,
             prefill_chunk: 2048,
             max_context: BLOCKS * 16,
             vocab_size: 64,
@@ -88,6 +93,7 @@ impl Rig {
             shared: Arc::new(SharedState::new(EngineStats::default())),
             txs: Vec::new(),
             threads: Vec::new(),
+            first: count(),
             steps: count(),
             chunks: count(),
             passes: (0..RANKS).map(|_| count()).collect(),
@@ -98,9 +104,9 @@ impl Rig {
         for rank in 0..RANKS {
             let (tx, rx) = std_mpsc::channel();
             let (done_tx, done_rx) = std_mpsc::channel();
-            let steps = rig.steps.clone();
+            let (steps, first) = (rig.steps.clone(), rig.first.clone());
             rig.threads.push(thread::spawn(move || {
-                main_rank(rank, &rx, &done_tx, &steps)
+                main_rank(rank, &rx, &done_tx, &steps, &first)
             }));
             rig.txs.push(tx);
             done.push(done_rx);
@@ -178,7 +184,7 @@ impl Rig {
             queue.push(GenerateRequest {
                 lora_adapter: None,
                 id: self.clients.len() as u64 + 1,
-                prompt_tokens: vec![5; len],
+                prompt_tokens: vec![self.clients.len() as i32 + 1; len],
                 vision_images: Vec::new(),
                 mrope_positions: None,
                 mrope_position_delta: 0,
@@ -299,6 +305,7 @@ fn main_rank(
     rx: &std_mpsc::Receiver<WorkerCmd>,
     done: &std_mpsc::Sender<Result<WorkerResult>>,
     steps: &AtomicUsize,
+    first: &AtomicUsize,
 ) {
     let mut word = 0;
     while let Ok(cmd) = rx.recv() {
@@ -308,6 +315,9 @@ fn main_rank(
             WorkerCmd::Step(step) => {
                 let mut tokens = Vec::new();
                 if rank == 0 {
+                    if steps.load(Ordering::Relaxed) == 0 {
+                        first.store(step.input.token_ids[0] as usize, Ordering::Release);
+                    }
                     steps.fetch_add(1, Ordering::AcqRel);
                     for _ in 0..step.input.num_seqs {
                         // No short period, or the repetition guard ends the request.
@@ -475,4 +485,48 @@ fn a_newly_eligible_prompt_does_not_block_sleep_on_a_full_chunk() {
         assert_eq!(rig.wait_end(at), (LENGTH, len, 8));
     }
     rig.finish();
+}
+
+#[test]
+fn full_handoff_checks_main_overflow_before_dispatching_another_chunk() {
+    let mut rig = Rig::new(Hot::Quarter, false);
+    rig.ask(&[(2816, 8)]);
+    rig.until("full chunk", |r| r.chunks() == 1);
+    rig.ask(&[(1984, 8)]);
+    rig.until("short arrival", |r| {
+        r.shared.incoming_reqs.load(Ordering::Acquire) == 0
+    });
+    for permit in &rig.passes {
+        permit.store(1, Ordering::Release);
+    }
+    rig.until("first work", |r| r.steps() > 0 || r.chunks() > 1);
+    let first = rig.first.load(Ordering::Acquire);
+    rig.open.store(true, Ordering::Release);
+    for (i, len) in [2816, 1984].into_iter().enumerate() {
+        assert_eq!(rig.wait_end(i), (LENGTH, len, 8));
+    }
+    rig.finish();
+    assert_eq!(first, 2, "Main must run before another prefill chunk");
+}
+
+#[test]
+fn full_handoff_keeps_the_first_admitted_main_prompt_ahead_of_later_arrivals() {
+    let mut rig = Rig::with_limit(Hot::All, false, 8);
+    rig.ask(&[(2816, 8)]);
+    rig.until("full chunk", |r| r.chunks() == 1);
+    rig.ask(&[(2816, 8); 3]);
+    rig.until("long arrivals", |r| {
+        r.shared.incoming_reqs.load(Ordering::Acquire) == 0
+    });
+    rig.ask(&[(1024, 8); 2]);
+    rig.until("short arrivals", |r| {
+        r.shared.incoming_reqs.load(Ordering::Acquire) == 0
+    });
+    rig.open.store(true, Ordering::Release);
+    for (i, len) in [2816, 2816, 2816, 2816, 1024, 1024].into_iter().enumerate() {
+        assert_eq!(rig.wait_end(i), (LENGTH, len, 8));
+    }
+    let first = rig.first.load(Ordering::Acquire);
+    rig.finish();
+    assert_eq!(first, 2);
 }

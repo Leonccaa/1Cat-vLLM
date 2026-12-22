@@ -1,11 +1,6 @@
 // SPDX-License-Identifier: LicenseRef-MITNC-1.0
 // Copyright (c) 2025-2026 1CatAI and contributors
-// 1Cat-vLLM 2.0.0 — Single-Node TP1/TP2/TP4 CPU-GPU Async Overlap Coordinator Loop & Sleep/Wake.
-//
-// Overlaps Step N-1 CPU detokenization, SSE emission, non-zero TP rank ack draining,
-// MtpSync ack draining, throttled stats publishing, and lock-free incoming request intake
-// concurrently with GPU execution of Step N, while coordinating lockstep Sleep/Wake VRAM release
-// and isolated GPU hidden-state embedding extraction.
+//! Single-node coordinator. Overlap CPU work with the next step and drain all ranks for sleep.
 
 use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::Ordering;
@@ -14,6 +9,7 @@ use std::time::{Duration, Instant};
 
 use anyhow::Result;
 use onecat_models::MtpSyncInput;
+use onecat_plan::PrefillLaneTier;
 use parking_lot::Mutex;
 #[cfg(test)]
 use tokenizers::Tokenizer;
@@ -121,7 +117,7 @@ pub(super) fn coordinator_loop<T: TokenizerDecode + 'static>(
                 let opts = LanePumpOpts {
                     allow_admit,
                     allow_demote,
-                    main_in_flight_on_primary: $on_prim,
+                    primary_reserved: $on_prim,
                     main_has_in_flight: $has_inf,
                     can_drain_primary: $can_drain,
                 };
@@ -269,7 +265,11 @@ pub(super) fn coordinator_loop<T: TokenizerDecode + 'static>(
             }
 
             let awake = pending_controls.sleep.is_none();
-            if !pump_lane!(awake, awake, false, false, true) {
+            // Give admitted Main work first dispatch after Full, across both Lane polls.
+            let handoff = scheduler.running_count() != 0
+                && lane_pool.as_ref().and_then(LaneWorkerPool::in_flight_tier)
+                    == Some(PrefillLaneTier::Full);
+            if !pump_lane!(awake, awake && !handoff, handoff, false, true) {
                 fatal_exit = true;
                 break;
             }
@@ -337,7 +337,7 @@ pub(super) fn coordinator_loop<T: TokenizerDecode + 'static>(
                 break;
             }
             let awake = pending_controls.sleep.is_none();
-            if !pump_lane!(awake, awake, false, false, true) {
+            if !pump_lane!(awake, awake && !handoff, handoff, false, true) {
                 fatal_exit = true;
                 break;
             }
@@ -411,7 +411,6 @@ pub(super) fn coordinator_loop<T: TokenizerDecode + 'static>(
             break;
         }
 
-        // Phase A (Fast Commit & Zero-Bubble OverlapScheduler v2 Continuation / Next-Step Dispatch)
         match cur.work {
             ScheduledWork::Standard(scheduled) => {
                 mtp_pacer.reset();
