@@ -91,15 +91,16 @@ extract_rust_ffi_symbols() {
   ' "$ffi_rs" | sort -u
 }
 
-# Prints the lines of the given files that name `pattern` in code. Comments, string literals and
-# presence checks of the other backend (`x: None`, `x.is_none()`, `x.is_some()`) do not count.
+# Ignore line comments, inline block comments, strings and backend presence checks.
+# Keep quoted paths in C includes and Rust module attributes.
 scan_backend_refs() {
   local pattern="$1"
   shift
   awk -v pat="(^|[^A-Za-z0-9_])($pattern)" '
   {
     line = $0
-    if (line !~ /^[[:space:]]*#/) gsub(/"[^"]*"/, "", line)
+    if (line !~ /^[[:space:]]*#/) gsub(/"([^"\\]|\\.)*"/, " ", line)
+    gsub(/\/\*([^*]|\*+[^*\/])*\*+\//, " ", line)
     sub(/\/\/.*$/, "", line)
     gsub(/[a-z0-9_]+(: None|\.is_(none|some)\(\))/, "", line)
     if (line ~ pat) print FILENAME ":" FNR ": " $0
@@ -670,7 +671,7 @@ check_source() {
           'tiered_|TIERED_|state_tier|host_kv_budget|host_kv_slab|host_state_slab|SharedHostKvRegistry|(Onecat)?TieredKv|onecat_tiered_|ops_attention_tiered_|L2State|StateL2' \
           "${hostkv_files[@]}")"
         to_hostkv="$(scan_backend_refs \
-          'hostkv|HOSTKV_|high_capacity|history_io|OnecatHostKv|onecat_hostkv|ops_attention_hostkv|HostKv(Binding|Budget|Context|Device|Fit|Layer|Lend|Path|Pool|Snapshot|View)' \
+          'hostkv|(ONECAT_)?HOSTKV_|high_capacity|history_io|OnecatHostKv|onecat_hostkv|ops_attention_hostkv|HostKv(Binding|Budget|Context|Device|Fit|Layer|Lend|Path|Pool|Snapshot|View)' \
           "${tier_files[@]}")"
         if [ -n "$core_deps$to_tier$to_hostkv" ]; then
           err "Forbidden dependency between the Host KV and Unified tier backends:"
