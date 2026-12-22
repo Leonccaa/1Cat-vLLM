@@ -220,6 +220,14 @@ impl Qwen4MoeRank {
         let has_qsa_indexer = resolved_layers.has_qsa_indexer;
 
         let stream = sess.compute_stream();
+        // Main, Mini-PD lane and native MTP all read this table.
+        let (yarn_factor, yarn_original) = plan.qwen4_rope.map_or(
+            (
+                model_cfg.yarn_factor,
+                model_cfg.yarn_original_max_position_embeddings,
+            ),
+            |r| (r.yarn_factor, r.original_max_position_embeddings),
+        );
         let max_pos = plan.max_context.max(1024);
         let cos_sin_cache = sess.alloc_buffer(max_pos * (rotary_dim as usize) * 4)?;
         ops_attn::rope_init_fp64_cache_ex(
@@ -227,8 +235,8 @@ impl Qwen4MoeRank {
             max_pos as i32,
             rotary_dim,
             model_cfg.rope_theta,
-            model_cfg.yarn_factor,
-            model_cfg.yarn_original_max_position_embeddings as i32,
+            yarn_factor,
+            yarn_original as i32,
             stream,
         )?;
 
