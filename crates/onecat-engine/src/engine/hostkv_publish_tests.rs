@@ -17,9 +17,10 @@ fn stats(rig: &Rig) -> HostKvStats {
 fn published(rig: &Rig, seen: impl Fn(&HostKvStats) -> bool) -> HostKvStats {
     let deadline = Instant::now() + LONG;
     loop {
-        let st = stats(rig);
-        if seen(&st) {
-            return st;
+        // A fake rank can receive its first command before the coordinator publishes.
+        let st = rig.shared.snapshot_stats().hostkv;
+        if let Some(ready) = st.filter(&seen) {
+            return ready;
         }
         assert!(Instant::now() < deadline, "still published: {st:?}");
         thread::sleep(Duration::from_millis(1));
