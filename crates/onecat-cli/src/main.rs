@@ -44,7 +44,6 @@ use crate::verify_ci::{VerifyArgs, run_verify};
 
 #[tokio::main]
 async fn main() -> Result<()> {
-    onecat_ops::verify_abi_version()?;
     tracing_subscriber::fmt()
         .with_writer(std::io::stderr)
         .with_env_filter(
@@ -59,6 +58,7 @@ async fn main() -> Result<()> {
     ) {
         onecat_ops::ensure_eager_cuda_module_loading();
     }
+    onecat_ops::verify_abi_version()?;
     match cli.command {
         Commands::Image(args) => image::run(args),
         Commands::Doctor { min_sm_clock, json } => run_doctor(min_sm_clock, json),
