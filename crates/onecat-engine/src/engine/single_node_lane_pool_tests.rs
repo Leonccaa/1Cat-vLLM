@@ -299,6 +299,41 @@ fn main_rank(
     }
 }
 
+/// Two long prompts hold 900 blocks for the Lane and leave 124 to a short one. At 124 blocks it
+/// is one short of admission. With most of the pool behind the GPU, no chunk runs beside Main
+/// either, so the Lane has to go on alone.
+#[test]
+fn a_short_prompt_that_does_not_fit_never_stops_the_lane() {
+    for hot in [Hot::All, Hot::Quarter] {
+        for short in [1968, 1984, 2000] {
+            let mut rig = Rig::new(hot, true);
+            rig.ask(&[(7200, 8), (7200, 8), (short, 8)]);
+            for (at, len) in [7200, 7200, short].into_iter().enumerate() {
+                assert_eq!(rig.wait_end(at), (LENGTH, len, 8), "{hot:?} {short}");
+            }
+            rig.finish();
+        }
+    }
+}
+
+#[test]
+fn nor_one_that_comes_while_a_chunk_is_out() {
+    for hot in [Hot::All, Hot::Quarter] {
+        for short in [1968, 1984, 2000] {
+            let mut rig = Rig::new(hot, false);
+            rig.ask(&[(7200, 8), (7200, 8)]);
+            rig.until("a chunk", |r| r.chunks() == 1);
+            rig.ask(&[(short, 8)]);
+            thread::sleep(Duration::from_millis(5));
+            rig.open.store(true, Ordering::Release);
+            for (at, len) in [7200, 7200, short].into_iter().enumerate() {
+                assert_eq!(rig.wait_end(at), (LENGTH, len, 8), "{hot:?} {short}");
+            }
+            rig.finish();
+        }
+    }
+}
+
 #[test]
 fn prompts_that_leave_room_all_run() {
     for hot in [Hot::All, Hot::Quarter] {
@@ -309,6 +344,27 @@ fn prompts_that_leave_room_all_run() {
         }
         assert!(rig.chunks() > 0);
         rig.finish();
+    }
+}
+
+/// Needs both the blocks taken back from the Lane and the Lane that goes on alone: the short
+/// prompt comes when the decoder that pushed a Lane job out is about to end.
+#[test]
+fn a_short_prompt_at_the_end_of_a_long_answer_finds_the_lane_running() {
+    for hot in [Hot::All, Hot::Quarter] {
+        for short in [1968, 1984, 2000] {
+            let mut rig = Rig::new(hot, true);
+            rig.ask(&[(1000, 6000)]);
+            rig.until("decoding", |r| r.steps() > 1);
+            rig.ask(&[(7200, 8), (7200, 8)]);
+            rig.until("the last tokens", |r| r.steps() >= 5990);
+            rig.ask(&[(short, 8)]);
+            assert_eq!(rig.wait_end(0), (LENGTH, 1000, 6000), "{hot:?} {short}");
+            for (at, len) in [(1, 7200), (2, 7200), (3, short)] {
+                assert_eq!(rig.wait_end(at), (LENGTH, len, 8), "{hot:?} {short}");
+            }
+            rig.finish();
+        }
     }
 }
 

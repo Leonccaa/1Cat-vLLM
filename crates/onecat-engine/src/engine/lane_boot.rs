@@ -663,16 +663,17 @@ pub(super) fn pump_prefill_lane(ctx: &mut LanePumpCtx<'_>, opts: LanePumpOpts) -
     if !ctx.lane_pool.as_ref().is_some_and(LaneWorkerPool::is_busy)
         && !opts.main_in_flight_on_primary
     {
+        let tiered_enabled = ctx.scheduler.has_tiered_kv();
         let tier = if ctx.scheduler.running_count() == 0
             && !opts.main_has_in_flight
             && ctx.pending_acks.is_empty()
-            && !ctx.scheduler.has_waiting_short_prompt()
+            && !(ctx.scheduler.has_waiting_short_prompt()
+                && (!tiered_enabled || ctx.scheduler.can_admit_waiting()))
         {
             PrefillLaneTier::Full
         } else {
             PrefillLaneTier::Restricted
         };
-        let tiered_enabled = ctx.scheduler.has_tiered_kv();
         if tiered_enabled && tier == PrefillLaneTier::Restricted {
             // Never overlap concurrent Restricted Lane with Main when Active Sparse Host KV
             // overflow is engaged or imminent (shared GPU hot directory + lockstep L1->Host seed).
