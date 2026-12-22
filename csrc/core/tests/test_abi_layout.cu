@@ -18,8 +18,8 @@
 #include <string>
 
 int main() {
-  static_assert(ONECAT_ABI_VERSION == 20308u,
-                "expected 1CatRT 2.0.0 ABI 20308");
+  static_assert(ONECAT_ABI_VERSION == 20309u,
+                "expected 1CatRT 2.0.0 ABI 20309");
   static_assert(sizeof(OnecatMoeSkinnyW2Desc) == 144);
   static_assert(sizeof(OnecatMoeSkinnyNvfp4W2Desc) == 160);
   if (onecat_abi_version() != ONECAT_ABI_VERSION) {
@@ -115,8 +115,8 @@ int main() {
     return 1;
   }
 
-  if (num_structs != 151u) {
-    std::fprintf(stderr, "[FAIL] expected 151 guarded ABI structs, got %zu\n",
+  if (num_structs != 155u) {
+    std::fprintf(stderr, "[FAIL] expected 155 guarded ABI structs, got %zu\n",
                  num_structs);
     return 1;
   }
@@ -164,6 +164,10 @@ int main() {
       "OnecatCommSandwichNormDesc",
       "OnecatCommSegmentRmsDesc",
       "OnecatCommMoeRouteSumRmsNormDesc",
+      "OnecatHostKvBinding",
+      "OnecatHostKvLayerDesc",
+      "OnecatHostKvWriteDesc",
+      "OnecatHostKvReadDesc",
       "OnecatTieredKvPackDesc",
       "OnecatTieredKvLayerDesc",
       "OnecatTieredKvWriteDesc",
@@ -210,6 +214,10 @@ int main() {
   static_assert(sizeof(OnecatLayerNormDesc) > 0, "empty desc");
   static_assert(sizeof(OnecatDsaIndexerPrepDesc) > 0, "empty desc");
   static_assert(sizeof(OnecatDcpMqaKvWriteDesc) > 0, "empty desc");
+  static_assert(sizeof(OnecatHostKvBinding) == 16);
+  static_assert(sizeof(OnecatHostKvLayerDesc) == 152);
+  static_assert(sizeof(OnecatHostKvWriteDesc) == 32);
+  static_assert(sizeof(OnecatHostKvReadDesc) == 80);
   static_assert(sizeof(OnecatTieredKvPackDesc) > 0, "empty desc");
   static_assert(sizeof(OnecatTieredKvLayerDesc) > 0, "empty desc");
   static_assert(sizeof(OnecatTieredKvWriteDesc) > 0, "empty desc");

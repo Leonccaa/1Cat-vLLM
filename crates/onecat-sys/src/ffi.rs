@@ -6,7 +6,7 @@
 
 use std::ffi::{c_char, c_void};
 
-pub const ONECAT_ABI_VERSION: u32 = 20308;
+pub const ONECAT_ABI_VERSION: u32 = 20309;
 pub const ONECAT_NCCL_ID_BYTES: usize = 128;
 
 // ============================================================================
@@ -8356,6 +8356,117 @@ crate::onecat_ffi_dispatch! {
         merged: i32,
         hidden: i32,
         group: i32,
+        stream: OnecatStream,
+    ) -> OnecatStatus;
+}
+
+// --- ops_attention_hostkv.h ---
+/// Global native block, rank-local RAM page, and allocation generation.
+#[repr(C)]
+#[derive(Debug, Copy, Clone, Default)]
+pub struct OnecatHostKvBinding {
+    pub block: i32,
+    pub page: i32,
+    pub generation: u64,
+}
+
+/// One layer on one execution path. All pointers are device addresses.
+#[repr(C)]
+#[derive(Debug, Copy, Clone, Default)]
+pub struct OnecatHostKvLayerDesc {
+    pub k: *mut c_void,
+    pub v: *mut c_void,
+    pub k_scale: *mut c_void,
+    pub v_scale: *mut c_void,
+    pub ram: *mut c_void,
+    pub bindings: *const OnecatHostKvBinding,
+    pub tags: *mut c_void,
+    pub page_map: *mut i32,
+    pub state: *mut u32,
+    pub stats: *mut u64,
+    pub boundary: *const i32,
+    pub scratch: *mut i32,
+    pub data_bytes: i32,
+    pub scale_bytes: i32,
+    pub blocks: i32,
+    pub local_blocks: i32,
+    pub host_pages: i32,
+    pub dcp_size: i32,
+    pub dcp_rank: i32,
+    pub lane: i32,
+    pub hot_base: i32,
+    pub hot_count: i32,
+    pub window_base: i32,
+    pub window_count: i32,
+    pub staging_base: i32,
+    pub dummy: i32,
+}
+
+#[repr(C)]
+#[derive(Debug, Copy, Clone, Default)]
+pub struct OnecatHostKvWriteDesc {
+    pub logical_slots: *const i32,
+    pub physical_slots: *mut i32,
+    pub rows: i32,
+    pub writeback: i32,
+    pub stage_only: i32,
+}
+
+#[repr(C)]
+#[derive(Debug, Copy, Clone, Default)]
+pub struct OnecatHostKvReadDesc {
+    pub block_table: *const i32,
+    pub topk_pages: *const i32,
+    pub seq_lens: *const i32,
+    pub query_start: *const i32,
+    pub query_positions: *const i32,
+    pub token_to_seq: *const i32,
+    pub read_table: *mut i32,
+    pub seqs: i32,
+    pub rows: i32,
+    pub max_q: i32,
+    pub stride: i32,
+    pub topk: i32,
+    pub read_only: i32,
+}
+
+crate::onecat_ffi_dispatch! {
+    pub fn onecat_hostkv_bind(
+        changes: *const OnecatHostKvBinding,
+        count: i32,
+        bindings: *mut OnecatHostKvBinding,
+        blocks: i32,
+        dcp_size: i32,
+        dcp_rank: i32,
+        stream: OnecatStream,
+    ) -> OnecatStatus;
+    pub fn onecat_hostkv_trim(
+        trims: *const OnecatHostKvBinding,
+        count: i32,
+        first: *const OnecatHostKvLayerDesc,
+        main_layers: i32,
+        mtp_layers: i32,
+        stream: OnecatStream,
+    ) -> OnecatStatus;
+    pub fn onecat_hostkv_prepare(
+        layer: *const OnecatHostKvLayerDesc,
+        write: *const OnecatHostKvWriteDesc,
+        stream: OnecatStream,
+    ) -> OnecatStatus;
+    pub fn onecat_hostkv_writeback(
+        layer: *const OnecatHostKvLayerDesc,
+        write: *const OnecatHostKvWriteDesc,
+        stream: OnecatStream,
+    ) -> OnecatStatus;
+    pub fn onecat_hostkv_resolve(
+        layer: *const OnecatHostKvLayerDesc,
+        read: *const OnecatHostKvReadDesc,
+        stream: OnecatStream,
+    ) -> OnecatStatus;
+    pub fn onecat_hostkv_drain(
+        layer: *const OnecatHostKvLayerDesc,
+        first: i32,
+        end: i32,
         stream: OnecatStream,
     ) -> OnecatStatus;
 }

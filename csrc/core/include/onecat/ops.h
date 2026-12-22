@@ -16,6 +16,7 @@
 #include "onecat/ops_attention.h"
 #include "onecat/ops_attention_mla.h"
 #include "onecat/ops_attention_qsa_index.h"
+#include "onecat/ops_attention_hostkv.h"
 #include "onecat/ops_attention_tiered_kv.h"
 #include "onecat/ops_moe.h"
 #include "onecat/ops_ssm.h"

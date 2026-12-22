@@ -11527,6 +11527,261 @@ const EXPECTED_LAYOUT: &[(&str, Option<&str>, usize)] = &[
         offset_of!(ffi::OnecatDcpMqaKvWriteDesc, fp8_amax_floor),
     ),
     (
+        "OnecatHostKvBinding",
+        None,
+        size_of::<ffi::OnecatHostKvBinding>(),
+    ),
+    (
+        "OnecatHostKvBinding",
+        Some("block"),
+        offset_of!(ffi::OnecatHostKvBinding, block),
+    ),
+    (
+        "OnecatHostKvBinding",
+        Some("page"),
+        offset_of!(ffi::OnecatHostKvBinding, page),
+    ),
+    (
+        "OnecatHostKvBinding",
+        Some("generation"),
+        offset_of!(ffi::OnecatHostKvBinding, generation),
+    ),
+    (
+        "OnecatHostKvLayerDesc",
+        None,
+        size_of::<ffi::OnecatHostKvLayerDesc>(),
+    ),
+    (
+        "OnecatHostKvLayerDesc",
+        Some("k"),
+        offset_of!(ffi::OnecatHostKvLayerDesc, k),
+    ),
+    (
+        "OnecatHostKvLayerDesc",
+        Some("v"),
+        offset_of!(ffi::OnecatHostKvLayerDesc, v),
+    ),
+    (
+        "OnecatHostKvLayerDesc",
+        Some("k_scale"),
+        offset_of!(ffi::OnecatHostKvLayerDesc, k_scale),
+    ),
+    (
+        "OnecatHostKvLayerDesc",
+        Some("v_scale"),
+        offset_of!(ffi::OnecatHostKvLayerDesc, v_scale),
+    ),
+    (
+        "OnecatHostKvLayerDesc",
+        Some("ram"),
+        offset_of!(ffi::OnecatHostKvLayerDesc, ram),
+    ),
+    (
+        "OnecatHostKvLayerDesc",
+        Some("bindings"),
+        offset_of!(ffi::OnecatHostKvLayerDesc, bindings),
+    ),
+    (
+        "OnecatHostKvLayerDesc",
+        Some("tags"),
+        offset_of!(ffi::OnecatHostKvLayerDesc, tags),
+    ),
+    (
+        "OnecatHostKvLayerDesc",
+        Some("page_map"),
+        offset_of!(ffi::OnecatHostKvLayerDesc, page_map),
+    ),
+    (
+        "OnecatHostKvLayerDesc",
+        Some("state"),
+        offset_of!(ffi::OnecatHostKvLayerDesc, state),
+    ),
+    (
+        "OnecatHostKvLayerDesc",
+        Some("stats"),
+        offset_of!(ffi::OnecatHostKvLayerDesc, stats),
+    ),
+    (
+        "OnecatHostKvLayerDesc",
+        Some("boundary"),
+        offset_of!(ffi::OnecatHostKvLayerDesc, boundary),
+    ),
+    (
+        "OnecatHostKvLayerDesc",
+        Some("scratch"),
+        offset_of!(ffi::OnecatHostKvLayerDesc, scratch),
+    ),
+    (
+        "OnecatHostKvLayerDesc",
+        Some("data_bytes"),
+        offset_of!(ffi::OnecatHostKvLayerDesc, data_bytes),
+    ),
+    (
+        "OnecatHostKvLayerDesc",
+        Some("scale_bytes"),
+        offset_of!(ffi::OnecatHostKvLayerDesc, scale_bytes),
+    ),
+    (
+        "OnecatHostKvLayerDesc",
+        Some("blocks"),
+        offset_of!(ffi::OnecatHostKvLayerDesc, blocks),
+    ),
+    (
+        "OnecatHostKvLayerDesc",
+        Some("local_blocks"),
+        offset_of!(ffi::OnecatHostKvLayerDesc, local_blocks),
+    ),
+    (
+        "OnecatHostKvLayerDesc",
+        Some("host_pages"),
+        offset_of!(ffi::OnecatHostKvLayerDesc, host_pages),
+    ),
+    (
+        "OnecatHostKvLayerDesc",
+        Some("dcp_size"),
+        offset_of!(ffi::OnecatHostKvLayerDesc, dcp_size),
+    ),
+    (
+        "OnecatHostKvLayerDesc",
+        Some("dcp_rank"),
+        offset_of!(ffi::OnecatHostKvLayerDesc, dcp_rank),
+    ),
+    (
+        "OnecatHostKvLayerDesc",
+        Some("lane"),
+        offset_of!(ffi::OnecatHostKvLayerDesc, lane),
+    ),
+    (
+        "OnecatHostKvLayerDesc",
+        Some("hot_base"),
+        offset_of!(ffi::OnecatHostKvLayerDesc, hot_base),
+    ),
+    (
+        "OnecatHostKvLayerDesc",
+        Some("hot_count"),
+        offset_of!(ffi::OnecatHostKvLayerDesc, hot_count),
+    ),
+    (
+        "OnecatHostKvLayerDesc",
+        Some("window_base"),
+        offset_of!(ffi::OnecatHostKvLayerDesc, window_base),
+    ),
+    (
+        "OnecatHostKvLayerDesc",
+        Some("window_count"),
+        offset_of!(ffi::OnecatHostKvLayerDesc, window_count),
+    ),
+    (
+        "OnecatHostKvLayerDesc",
+        Some("staging_base"),
+        offset_of!(ffi::OnecatHostKvLayerDesc, staging_base),
+    ),
+    (
+        "OnecatHostKvLayerDesc",
+        Some("dummy"),
+        offset_of!(ffi::OnecatHostKvLayerDesc, dummy),
+    ),
+    (
+        "OnecatHostKvWriteDesc",
+        None,
+        size_of::<ffi::OnecatHostKvWriteDesc>(),
+    ),
+    (
+        "OnecatHostKvWriteDesc",
+        Some("logical_slots"),
+        offset_of!(ffi::OnecatHostKvWriteDesc, logical_slots),
+    ),
+    (
+        "OnecatHostKvWriteDesc",
+        Some("physical_slots"),
+        offset_of!(ffi::OnecatHostKvWriteDesc, physical_slots),
+    ),
+    (
+        "OnecatHostKvWriteDesc",
+        Some("rows"),
+        offset_of!(ffi::OnecatHostKvWriteDesc, rows),
+    ),
+    (
+        "OnecatHostKvWriteDesc",
+        Some("writeback"),
+        offset_of!(ffi::OnecatHostKvWriteDesc, writeback),
+    ),
+    (
+        "OnecatHostKvWriteDesc",
+        Some("stage_only"),
+        offset_of!(ffi::OnecatHostKvWriteDesc, stage_only),
+    ),
+    (
+        "OnecatHostKvReadDesc",
+        None,
+        size_of::<ffi::OnecatHostKvReadDesc>(),
+    ),
+    (
+        "OnecatHostKvReadDesc",
+        Some("block_table"),
+        offset_of!(ffi::OnecatHostKvReadDesc, block_table),
+    ),
+    (
+        "OnecatHostKvReadDesc",
+        Some("topk_pages"),
+        offset_of!(ffi::OnecatHostKvReadDesc, topk_pages),
+    ),
+    (
+        "OnecatHostKvReadDesc",
+        Some("seq_lens"),
+        offset_of!(ffi::OnecatHostKvReadDesc, seq_lens),
+    ),
+    (
+        "OnecatHostKvReadDesc",
+        Some("query_start"),
+        offset_of!(ffi::OnecatHostKvReadDesc, query_start),
+    ),
+    (
+        "OnecatHostKvReadDesc",
+        Some("query_positions"),
+        offset_of!(ffi::OnecatHostKvReadDesc, query_positions),
+    ),
+    (
+        "OnecatHostKvReadDesc",
+        Some("token_to_seq"),
+        offset_of!(ffi::OnecatHostKvReadDesc, token_to_seq),
+    ),
+    (
+        "OnecatHostKvReadDesc",
+        Some("read_table"),
+        offset_of!(ffi::OnecatHostKvReadDesc, read_table),
+    ),
+    (
+        "OnecatHostKvReadDesc",
+        Some("seqs"),
+        offset_of!(ffi::OnecatHostKvReadDesc, seqs),
+    ),
+    (
+        "OnecatHostKvReadDesc",
+        Some("rows"),
+        offset_of!(ffi::OnecatHostKvReadDesc, rows),
+    ),
+    (
+        "OnecatHostKvReadDesc",
+        Some("max_q"),
+        offset_of!(ffi::OnecatHostKvReadDesc, max_q),
+    ),
+    (
+        "OnecatHostKvReadDesc",
+        Some("stride"),
+        offset_of!(ffi::OnecatHostKvReadDesc, stride),
+    ),
+    (
+        "OnecatHostKvReadDesc",
+        Some("topk"),
+        offset_of!(ffi::OnecatHostKvReadDesc, topk),
+    ),
+    (
+        "OnecatHostKvReadDesc",
+        Some("read_only"),
+        offset_of!(ffi::OnecatHostKvReadDesc, read_only),
+    ),
+    (
         "OnecatTieredKvPackDesc",
         None,
         size_of::<ffi::OnecatTieredKvPackDesc>(),

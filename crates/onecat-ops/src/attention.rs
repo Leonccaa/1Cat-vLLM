@@ -15,6 +15,9 @@ use onecat_sys::ffi::{
 use onecat_sys::{Session, check, ffi};
 
 use crate::mem::{DeviceMutPtr, DevicePtr};
+use crate::{
+    OnecatHostKvBinding, OnecatHostKvLayerDesc, OnecatHostKvReadDesc, OnecatHostKvWriteDesc,
+};
 
 pub use crate::mla::*;
 pub use onecat_sys::ffi::OnecatDcpTokenSparseMqaDesc;
@@ -416,6 +419,100 @@ pub fn attn_dcp_token_sparse_mqa(
     stream: OnecatStream,
 ) -> Result<()> {
     check(unsafe { ffi::onecat_attn_dcp_token_sparse_mqa(desc, stream) })?;
+    Ok(())
+}
+
+/// Apply binding changes to the rank-local device table.
+/// Both buffers must remain valid until the stream completes the operation.
+#[inline]
+pub fn hostkv_bind(
+    changes: DevicePtr,
+    count: i32,
+    bindings: DeviceMutPtr,
+    blocks: i32,
+    dcp_size: i32,
+    dcp_rank: i32,
+    stream: OnecatStream,
+) -> Result<()> {
+    check(unsafe {
+        ffi::onecat_hostkv_bind(
+            changes.as_typed_ptr::<OnecatHostKvBinding>(),
+            count,
+            bindings.as_typed_mut_ptr::<OnecatHostKvBinding>(),
+            blocks,
+            dcp_size,
+            dcp_rank,
+            stream,
+        )
+    })?;
+    Ok(())
+}
+
+/// Apply accepted row limits to private Main tails before eviction or handoff.
+#[inline]
+pub fn hostkv_trim(
+    trims: DevicePtr,
+    count: i32,
+    first: &OnecatHostKvLayerDesc,
+    main_layers: i32,
+    mtp_layers: i32,
+    stream: OnecatStream,
+) -> Result<()> {
+    check(unsafe {
+        ffi::onecat_hostkv_trim(
+            trims.as_typed_ptr(),
+            count,
+            first,
+            main_layers,
+            mtp_layers,
+            stream,
+        )
+    })?;
+    Ok(())
+}
+
+/// Prepare physical slots for the KV writer, preserving needed tail rows.
+#[inline]
+pub fn hostkv_prepare(
+    layer: &OnecatHostKvLayerDesc,
+    write: &OnecatHostKvWriteDesc,
+    stream: OnecatStream,
+) -> Result<()> {
+    check(unsafe { ffi::onecat_hostkv_prepare(layer, write, stream) })?;
+    Ok(())
+}
+
+/// Write back KV after the writer has populated the prepared slots.
+#[inline]
+pub fn hostkv_writeback(
+    layer: &OnecatHostKvLayerDesc,
+    write: &OnecatHostKvWriteDesc,
+    stream: OnecatStream,
+) -> Result<()> {
+    check(unsafe { ffi::onecat_hostkv_writeback(layer, write, stream) })?;
+    Ok(())
+}
+
+/// Resolve the sparse selection or dense visible range to physical pages.
+#[inline]
+pub fn hostkv_resolve(
+    layer: &OnecatHostKvLayerDesc,
+    read: &OnecatHostKvReadDesc,
+    stream: OnecatStream,
+) -> Result<()> {
+    check(unsafe { ffi::onecat_hostkv_resolve(layer, read, stream) })?;
+    Ok(())
+}
+
+/// Enqueue a drain for the specified range on the stream.
+#[inline]
+pub fn hostkv_drain(
+    layer: &OnecatHostKvLayerDesc,
+    first: i32,
+    end: i32,
+    stream: OnecatStream,
+) -> Result<()> {
+    check(unsafe { ffi::onecat_hostkv_drain(layer, first, end, stream) })?;
     Ok(())
 }
 
