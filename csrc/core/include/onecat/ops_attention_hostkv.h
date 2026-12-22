@@ -55,7 +55,10 @@ typedef struct OnecatHostKvLayerDesc {
 enum {
   ONECAT_HOSTKV_WRITE_FULL = 0,
   ONECAT_HOSTKV_WRITE_HANDOFF = 1,
-  ONECAT_HOSTKV_WRITE_RETAIN = 2
+  ONECAT_HOSTKV_WRITE_RETAIN = 2,
+  // Another draft step on the same layer. Keep the preceding steps'
+  // pins until verification decides how many rows to keep.
+  ONECAT_HOSTKV_WRITE_CONTINUE = 3
 };
 
 typedef struct OnecatHostKvWriteDesc {

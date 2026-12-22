@@ -311,6 +311,37 @@ void test_private_pages(Rig& k) {
   }
 }
 
+void test_draft_pins(Rig& k) {
+  g_scene = "draft crosses a page with the cursor at its previous tail";
+  Seq seq;
+  auto write = [&](int n, bool more) {
+    Step st = k.grow(kMain, kMtp, {{&seq, n}});
+    st.retain = st.delay = st.hot = true;
+    st.more_draft = more;
+    k.run(st);
+  };
+  write(14, false);
+  // Fill the remaining slots, leaving the first one next in line.
+  std::vector<Seq> peers(kDecode - 1);
+  for (auto& peer : peers) {
+    k.restore(peer, kPage, kMtp, false);
+    k.run(reading(kMain, kMtp, {{&peer, 1}}));
+  }
+  const auto at = k.ram_at(kMtp, k.page_of[seq.blocks.front()]);
+  const std::vector<uint8_t> before(k.arena + at, k.arena + at + k.stride);
+  write(1, false);
+  write(1, true);
+  write(1, true);
+  REQUIRE(std::memcmp(k.arena + at, before.data(), k.stride) == 0,
+          "a draft step evicted the previous unverified page");
+  k.rollback(seq, 15);
+  k.bind();
+  k.trim_tail(seq);
+  write(1, false);
+  for (auto& peer : peers) k.drop(peer);
+  k.drop(seq);
+}
+
 void test_trim_before_eviction(Rig& k) {
   g_scene = "private tail evicted between rejection and reuse";
   // Advance the cursor so lending alone can displace the target.
@@ -490,6 +521,7 @@ int main() {
         if (!extra) scene(test_lane_without_slots);
         scene(test_lane_mtp);
         scene(test_private_pages);
+        scene(test_draft_pins);
         scene(test_trim_before_eviction);
         scene(test_graph);
         scene([](Rig& k) { test_random(k, 40); });

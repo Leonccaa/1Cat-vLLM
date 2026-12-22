@@ -135,6 +135,7 @@ struct Step {
   std::vector<Turn> turns;
   bool write = false, read = true, sparse = false;
   bool flush = false, retain = false, stage_only = false;
+  bool more_draft = false;
   bool hot = false;    // every written page has a slot
   bool delay = false;  // unfinished pages do not reach RAM yet
   bool pad = true;
@@ -589,7 +590,8 @@ struct Rig {
     const Inputs& d = in[st.path];
     const OnecatHostKvLayerDesc layer = layer_desc(st.path, st.layer);
     if (st.write) {
-      const int mode = st.retain ? ONECAT_HOSTKV_WRITE_RETAIN : int(st.flush);
+      int mode = st.retain ? ONECAT_HOSTKV_WRITE_RETAIN : int(st.flush);
+      if (st.more_draft) mode = ONECAT_HOSTKV_WRITE_CONTINUE;
       const OnecatHostKvWriteDesc w{d.slots, d.phys, st.rows, mode,
                                     st.stage_only};
       CHECK_OC(onecat_hostkv_prepare(&layer, &w, stream[st.path]));

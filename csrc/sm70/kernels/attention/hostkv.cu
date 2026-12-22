@@ -22,7 +22,9 @@ constexpr unsigned kMask = 0xffffffffu;
 // The low five bits hold 0 for clean, 1..16 for dirty rows, or this marker.
 constexpr unsigned kHandedOff = kPage + 1;
 __device__ __forceinline__ unsigned extent(int end, int mode) {
-  if (mode == ONECAT_HOSTKV_WRITE_RETAIN) return end;
+  if (mode == ONECAT_HOSTKV_WRITE_RETAIN ||
+      mode == ONECAT_HOSTKV_WRITE_CONTINUE)
+    return end;
   if (end == kPage) return 0;
   return mode == ONECAT_HOSTKV_WRITE_HANDOFF ? kHandedOff : unsigned(end);
 }
@@ -145,17 +147,23 @@ __global__ void trim_tails(const Binding* trims, Layer first, int main_layers,
   }
 }
 
-__device__ __forceinline__ void open_epoch(unsigned* state) {
+__device__ __forceinline__ void open_epoch(unsigned* state, bool extend) {
   // The low bits are reserved for the dirty extent. An old stamp equal
   // after wrap can at worst force use of the temporary window.
-  state[kEpoch] = (state[kEpoch] + 32u) ? state[kEpoch] + 32u : 32u;
+  // The full draft fits in D = batch * (K + 1) * top-k. A step
+  // crossing a page must not evict the previous, unverified tail.
+  if (!extend) {
+    state[kEpoch] = (state[kEpoch] + 32u) ? state[kEpoch] + 32u : 32u;
+    state[kPinned] = 0;
+  }
   state[kWindow] = 0;
   state[kMisses] = 0;
-  state[kPinned] = 0;
   state[kImported] = 0;
 }
 
-__global__ void begin_layer(unsigned* state) { open_epoch(state); }
+__global__ void begin_layer(unsigned* state, bool extend) {
+  open_epoch(state, extend);
+}
 
 // Copy a prefix of a page, including independent per-row scales. Using
 // the native storage bytes here keeps codecs and rounding out of the cache.
@@ -297,7 +305,7 @@ __device__ __forceinline__ void mark_row(const Layer& l, const Write& w,
   Stamp(tag(l, s).mark)
       .store(l.state[kEpoch] | extent(end, w.writeback),
              cuda::memory_order_relaxed);
-  atomicAdd(l.state + kPinned, 1u);
+  if ((stamp & ~31u) != l.state[kEpoch]) atomicAdd(l.state + kPinned, 1u);
   count(l, kWriteHits);
 }
 
@@ -333,7 +341,7 @@ constexpr int kOneBlockThreads = 256;
 
 __global__ void prepare_small(Layer l, Write w) {
   const int t = threadIdx.x;
-  if (!t) open_epoch(l.state);
+  if (!t) open_epoch(l.state, w.writeback == ONECAT_HOSTKV_WRITE_CONTINUE);
   __syncthreads();
   if (t < w.rows) mark_row(l, w, t);
   if (w.stage_only) return;
@@ -538,7 +546,7 @@ bool valid(const Layer* l) {
 
 bool valid_write(const Write* w) {
   return w && w->rows > 0 && w->physical_slots && w->logical_slots &&
-         unsigned(w->writeback) <= ONECAT_HOSTKV_WRITE_RETAIN;
+         unsigned(w->writeback) <= ONECAT_HOSTKV_WRITE_CONTINUE;
 }
 
 OnecatStatus invalid(const char* reason) {
@@ -593,7 +601,8 @@ OnecatStatus onecat_hostkv_prepare(const Layer* l, const Write* w,
       prepare_small<<<1, kOneBlockThreads, 0, s>>>(*l, *w);
       return;
     }
-    begin_layer<<<1, 1, 0, s>>>(l->state);
+    begin_layer<<<1, 1, 0, s>>>(l->state,
+                                w->writeback == ONECAT_HOSTKV_WRITE_CONTINUE);
     mark_writes<<<(w->rows + 127) / 128, 128, 0, s>>>(*l, *w);
     if (!w->stage_only)
       allocate_writes<<<(w->rows + 7) / 8, 256, 0, s>>>(*l, *w);
@@ -617,7 +626,7 @@ OnecatStatus onecat_hostkv_resolve(const Layer* l, const Read* r,
       (r->topk_pages && r->topk <= 0))
     return invalid("hostkv_resolve: invalid layer or read shape");
   return launch(stream, "hostkv_resolve", [&](cudaStream_t s) {
-    if (r->read_only) begin_layer<<<1, 1, 0, s>>>(l->state);
+    if (r->read_only) begin_layer<<<1, 1, 0, s>>>(l->state, false);
     if (r->rows <= 4) {
       int width = read_width(r->rows);
       resolve_small<<<1, r->rows * width, 0, s>>>(*l, *r);
