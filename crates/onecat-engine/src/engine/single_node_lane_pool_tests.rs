@@ -216,6 +216,19 @@ impl Rig {
         self.chunks.load(Ordering::Acquire)
     }
 
+    // The input queue empties before admission. With Full held, an awake reply
+    // in the next iteration confirms that the scheduler has seen these prompts.
+    fn wait_for_admission(&self) {
+        self.until("input drain", |r| {
+            r.shared.incoming_reqs.load(Ordering::Acquire) == 0
+        });
+        let (reply_tx, rx) = std_mpsc::channel();
+        self.shared
+            .push_control_cmd(super::super::types::ControlCmd::Wake { reply_tx })
+            .unwrap();
+        rx.recv_timeout(Duration::from_secs(2)).unwrap().unwrap();
+    }
+
     fn until(&self, what: &str, mut ok: impl FnMut(&Self) -> bool) {
         let end = Instant::now() + Duration::from_secs(10);
         while !ok(self) {
@@ -493,9 +506,7 @@ fn full_handoff_checks_main_overflow_before_dispatching_another_chunk() {
     rig.ask(&[(2816, 8)]);
     rig.until("full chunk", |r| r.chunks() == 1);
     rig.ask(&[(1984, 8)]);
-    rig.until("short arrival", |r| {
-        r.shared.incoming_reqs.load(Ordering::Acquire) == 0
-    });
+    rig.wait_for_admission();
     for permit in &rig.passes {
         permit.store(1, Ordering::Release);
     }
@@ -515,13 +526,9 @@ fn full_handoff_keeps_the_first_admitted_main_prompt_ahead_of_later_arrivals() {
     rig.ask(&[(2816, 8)]);
     rig.until("full chunk", |r| r.chunks() == 1);
     rig.ask(&[(2816, 8); 3]);
-    rig.until("long arrivals", |r| {
-        r.shared.incoming_reqs.load(Ordering::Acquire) == 0
-    });
+    rig.wait_for_admission();
     rig.ask(&[(1024, 8); 2]);
-    rig.until("short arrivals", |r| {
-        r.shared.incoming_reqs.load(Ordering::Acquire) == 0
-    });
+    rig.wait_for_admission();
     rig.open.store(true, Ordering::Release);
     for (i, len) in [2816, 2816, 2816, 2816, 1024, 1024].into_iter().enumerate() {
         assert_eq!(rig.wait_end(i), (LENGTH, len, 8));
