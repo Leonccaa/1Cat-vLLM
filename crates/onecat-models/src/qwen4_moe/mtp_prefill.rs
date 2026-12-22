@@ -228,7 +228,7 @@ impl Qwen4ExecView<'_> {
                     rms_eps: sh.rms_eps,
                     compute_q: false,
                     write_ring: true,
-                    ..Default::default()
+                    ..sh.pre_index_base()
                 },
                 stream,
             )?;
@@ -362,7 +362,7 @@ impl Qwen4ExecView<'_> {
                     rms_eps: sh.rms_eps,
                     compute_q: true,
                     write_ring: false,
-                    ..Default::default()
+                    ..sh.pre_index_base()
                 },
                 stream,
             )?;

@@ -11,9 +11,10 @@ use crate::compute_dynamic_prefix_gdn_slots_plan;
 use crate::config::{EngineConfig, KvCodecKind};
 use crate::lane_policy::LanePolicy;
 use crate::model_config::{ModelConfig, QuantScheme};
+use crate::qsa_index::{QSA_INDEX_DIM, QsaIndexMode};
 
 use super::vram_budget::{
-    CandidateEval, GIB, MIB, TIGHT_POST_BASE_BYTES, bytes_per_linear_param,
+    CachePolicy, CandidateEval, GIB, MIB, TIGHT_POST_BASE_BYTES, bytes_per_linear_param,
     estimate_dcp_scratch_bytes, gdn_slot_bytes_per_rank, target_min_kv_bytes,
 };
 
@@ -26,7 +27,7 @@ pub(crate) fn evaluate_qwen4_single(
     first_gpu: &DeviceInfo,
     lane_policy: LanePolicy,
     spec_budget: (SpecAccelPolicy, usize),
-    prefix_ratio: f32,
+    (prefix_ratio, qsa_index): CachePolicy,
     dcp_size: usize,
     prefill_chunk: usize,
     total_vram_bytes: u64,
@@ -38,7 +39,7 @@ pub(crate) fn evaluate_qwen4_single(
     let tp = config.tp_size.max(1);
     let num_gdn_layers = model_cfg.num_gdn_layers();
     let num_kv_layers = model_cfg.num_kv_layers().div_ceil(config.pp_size.max(1));
-    let has_qsa_indexer = pack_probe.map_or(model_cfg.has_qsa_layers(), |p| p.has_qsa_indexer);
+    let has_qsa_indexer = model_cfg.has_qsa_indexer(pack_probe);
     // On tight <24 GiB GPUs (#1930, #1951), reserve physical VRAM for post-query CUDA/cuBLAS/Comm
     // init + post-KV unbudgeted decode packs (m8 attn/GDN, sw_packed, SamplerBuffers) + 768 MiB
     // runtime churn headroom so `plan` stays aligned with post-load `buffers.rs` and never pushes
@@ -176,7 +177,7 @@ pub(crate) fn evaluate_qwen4_single(
         model_cfg,
         dcp_size,
         num_kv_layers,
-        has_qsa_indexer,
+        has_qsa_indexer.then_some(qsa_index),
         has_dflash2,
         pack_probe.and_then(|p| p.df_kv_geom),
         mtp_kv_layers,
@@ -289,7 +290,7 @@ fn compute_qwen4_kv_block_bytes(
     model_cfg: &ModelConfig,
     dcp_size: usize,
     local_full_layers: usize,
-    has_qsa_indexer: bool,
+    qsa_index: Option<QsaIndexMode>,
     has_dflash2: bool,
     df_kv_geom: Option<(usize, usize, usize)>,
     mtp_kv_layers: usize,
@@ -307,11 +308,10 @@ fn compute_qwen4_kv_block_bytes(
     };
     let dcp_div = dcp_size.max(1) as u64;
     let main_bytes = (qsa_layers * 2 * (data_per_kv + scale_per_kv)) / dcp_div;
-    let qsa_idx_bytes = if has_qsa_indexer {
-        (qsa_layers + mtp_kv_layers as u64) * (block_size / 4).max(1) * 256
-    } else {
-        0
-    };
+    let qsa_idx_bytes = qsa_index.map_or(0, |mode| {
+        let block = mode.block_bytes(config.tp_size, config.block_size, QSA_INDEX_DIM);
+        (qsa_layers + mtp_kv_layers as u64) * block as u64
+    });
     let (spec_kv_bytes, df_kv_bytes) = if has_dflash2 {
         // Mirror `qwen4_moe::buffers::effective_df_kv_codec`: DFlash2 retains INT8 under TQ4-NC.
         let df_codec = if config.kv_codec == KvCodecKind::Tq4Nc {

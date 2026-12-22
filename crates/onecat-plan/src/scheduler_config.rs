@@ -8,6 +8,8 @@
 use anyhow::{Result, bail};
 use serde::{Deserialize, Serialize};
 
+use crate::qsa_index::QsaIndexMode;
+
 /// Waiting-queue request ordering strategy (SGLang `--schedule-policy`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -170,6 +172,9 @@ pub struct SchedulerPolicyConfig {
     /// Cap private lane scratch while keeping the main prefill chunk unchanged.
     #[serde(default)]
     pub compact_prefill_lane: bool,
+    /// Storage of the QSA page index across tensor-parallel ranks.
+    #[serde(default)]
+    pub qsa_index: QsaIndexMode,
     /// Auto-enable lazy-pinned L2 CPU warm prefix-state pool when `--hicache-gb` is omitted
     /// (zero startup pinning, strictly bounded by container/PLE-safe available host RAM;
     /// explicitly disabled when the user passes `--hicache-gb 0`).
@@ -199,6 +204,7 @@ impl Default for SchedulerPolicyConfig {
             prefix_state_vram_ratio: DEFAULT_PREFIX_STATE_VRAM_RATIO,
             pd_role: PdRole::Colocated,
             compact_prefill_lane: false,
+            qsa_index: QsaIndexMode::ReplicatedFp16,
             auto_l2_state_pool: true,
         }
     }

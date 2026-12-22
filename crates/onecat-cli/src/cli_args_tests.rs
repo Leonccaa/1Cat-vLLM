@@ -348,6 +348,7 @@ fn sglang_scheduler_flags_parse_and_validate_across_plan_bench_serve() {
         );
         assert!((sched.schedule_conservativeness - 1.0).abs() < 1e-6);
         assert!((sched.prefix_state_vram_ratio - 0.50).abs() < 1e-6);
+        assert_eq!(sched.qsa_index, onecat_plan::QsaIndexMode::ReplicatedFp16);
 
         let custom = Cli::try_parse_from([
             "onecat",
@@ -356,6 +357,8 @@ fn sglang_scheduler_flags_parse_and_validate_across_plan_bench_serve() {
             "/m",
             "--schedule-policy",
             "fcfs",
+            "--qsa-index",
+            "sharded-int8",
             "--radix-eviction-policy",
             "lru",
             "--hybrid-checkpoints-level",
@@ -386,6 +389,7 @@ fn sglang_scheduler_flags_parse_and_validate_across_plan_bench_serve() {
         );
         assert!((sched2.schedule_conservativeness - 1.5).abs() < 1e-6);
         assert!((sched2.prefix_state_vram_ratio - 0.30).abs() < 1e-6);
+        assert_eq!(sched2.qsa_index, onecat_plan::QsaIndexMode::ShardedInt8);
     }
 
     let bad = Cli::try_parse_from([

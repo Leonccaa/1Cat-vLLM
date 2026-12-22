@@ -2,6 +2,7 @@
 // Copyright (c) 2025-2026 1CatAI and contributors
 // 1Cat-vLLM 2.3.0 — Speculative drafter presence detection and Axis-5 routing consistency.
 
+use std::collections::BTreeMap;
 use std::fs;
 use std::io::{Read, Seek, SeekFrom};
 use std::path::Path;
@@ -11,6 +12,7 @@ use serde_json::Value;
 
 use crate::config::EngineConfig;
 use crate::model_config::{ModelConfig, ModelFamily};
+use crate::qsa_index::QsaIndexer;
 
 use super::{AccelDecision, SpecAccelPolicy};
 
@@ -38,6 +40,8 @@ struct MinimalTensorMeta {
     dtype: String,
     #[serde(default)]
     layout: String,
+    #[serde(default)]
+    shape: Vec<i64>,
 }
 
 /// Resolved speculative drafter availability from `.1cw` manifests, pack metadata, model config,
@@ -57,7 +61,7 @@ pub(crate) struct OnecwPackProbe {
     pub(crate) drafters: DrafterPresence,
     pub(crate) arena_bytes: u64,
     pub(crate) use_hc: bool,
-    pub(crate) has_qsa_indexer: bool,
+    pub(crate) qsa_indexer: QsaIndexer,
     pub(crate) mtp_kv_layers: usize,
     pub(crate) has_raw_nvfp4_moe: bool,
     pub(crate) has_fp8_block_moe: bool,
@@ -111,7 +115,9 @@ pub(crate) fn probe_onecw_pack(pack_dir: &Path) -> Option<OnecwPackProbe> {
     let mut has_mtp_fc = false;
     let mut has_dspark_meta = false;
     let mut use_hc = false;
-    let mut has_qsa_indexer = false;
+    // QSA projection rows and norm width by main layer.
+    let mut qsa_rows = BTreeMap::<usize, usize>::new();
+    let mut qsa_dims = BTreeMap::<usize, usize>::new();
     let mut mtp_layer_mask: u16 = 0;
     let mut has_raw_nvfp4_moe = false;
     let mut has_fp8_block_moe = false;
@@ -148,11 +154,17 @@ pub(crate) fn probe_onecw_pack(pack_dir: &Path) -> Option<OnecwPackProbe> {
             "hyper_connection_mixer.hc_norm.weight" => use_hc = true,
             _ => {}
         }
-        if name.contains(".indexer.index_qk_proj.")
-            || name.contains(".indexer.k_proj.")
-            || name.contains(".indexer.wk.")
+        if let Some((layer, part)) = name
+            .strip_prefix("layers.")
+            .and_then(|rest| rest.split_once(".self_attn.indexer."))
+            && let Ok(layer) = layer.parse::<usize>()
         {
-            has_qsa_indexer = true;
+            let outer = t.shape.first().map_or(0, |&d| d.max(0) as usize);
+            if part.starts_with("index_qk_proj.") {
+                qsa_rows.insert(layer, outer);
+            } else if part == "q_layernorm.weight" {
+                qsa_dims.insert(layer, outer);
+            }
         }
         if let Some(rest) = name.strip_prefix("mtp.layers.")
             && let Some((idx_str, suffix)) = rest.split_once('.')
@@ -220,7 +232,11 @@ pub(crate) fn probe_onecw_pack(pack_dir: &Path) -> Option<OnecwPackProbe> {
             ),
         ),
         use_hc,
-        has_qsa_indexer,
+        qsa_indexer: QsaIndexer::from_last_layer(
+            qsa_rows
+                .last_key_value()
+                .map(|(layer, &rows)| (rows, qsa_dims.get(layer).copied().unwrap_or(0))),
+        ),
         mtp_kv_layers,
         has_raw_nvfp4_moe,
         has_fp8_block_moe,

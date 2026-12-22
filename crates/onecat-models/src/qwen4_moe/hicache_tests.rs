@@ -114,11 +114,11 @@ fn qwen4_recurrent_layout_gdn_plus_ple_and_empty_edge_cases() {
 #[test]
 fn qwen4_kv_block_layout_handles_qsa_k_idx_caches() {
     let kv_arena_bytes = 10 * 2 * 16 * 256 * 2;
-    let plain = Qwen4KvBlockHostLayout::new(kv_arena_bytes, false, 10, 4, 128);
+    let plain = Qwen4KvBlockHostLayout::new(kv_arena_bytes, false, 10, 1024);
     assert_eq!(plain.qsa_idx_bytes, 0);
     assert_eq!(plain.total_bytes, kv_arena_bytes);
 
-    let with_qsa = Qwen4KvBlockHostLayout::new(kv_arena_bytes, true, 10, 4, 128);
+    let with_qsa = Qwen4KvBlockHostLayout::new(kv_arena_bytes, true, 10, 1024);
     assert_eq!(with_qsa.qsa_idx_offset, kv_arena_bytes);
     assert_eq!(with_qsa.qsa_idx_block_bytes, 1024);
     assert_eq!(with_qsa.qsa_idx_bytes, 10_240);

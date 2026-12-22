@@ -5,7 +5,7 @@
 use anyhow::{Result, bail};
 use onecat_ops::mem as ops_mem;
 use onecat_ops::{DeviceBuffer, DeviceMutPtr, DevicePtr, OnecatQuantLayout, OnecatStream, Session};
-use onecat_plan::{KvCodecKind, SM70ExecutionPlan};
+use onecat_plan::{KvCodecKind, QsaIndexLayout, SM70ExecutionPlan};
 use onecat_weights::WeightArena;
 use tracing::info;
 
@@ -174,7 +174,8 @@ pub(super) struct Qwen4KvBudgetArgs {
     pub num_kv_layers: usize,
     pub num_gdn_layers: usize,
     pub has_qsa_indexer: bool,
-    pub qsa_page_size_idx: usize,
+    /// Index bytes of one block and layer on this rank.
+    pub qsa_idx_block_bytes: usize,
     pub qsa_indexer_dim: usize,
     pub gdn_k_heads_local: usize,
     pub gdn_v_heads_local: usize,
@@ -250,7 +251,7 @@ pub(super) fn compute_qwen4_kv_budget(a: &Qwen4KvBudgetArgs) -> Qwen4KvBudgetRes
     let main_kv_per_block =
         (a.num_kv_layers * 2 * (main_kv_data_per_block + main_kv_scale_per_block)) / dcp_div;
     let idx_per_block = if a.has_qsa_indexer {
-        (a.num_kv_layers + a.mtp_kv_layers) * a.qsa_page_size_idx * a.qsa_indexer_dim * 2
+        (a.num_kv_layers + a.mtp_kv_layers) * a.qsa_idx_block_bytes
     } else {
         0
     };
@@ -458,7 +459,7 @@ pub(super) fn alloc_kv_and_gdn_caches(
     num_kv_layers: usize,
     num_gdn_layers: usize,
     has_qsa_indexer: bool,
-    qsa_page_size_idx: i32,
+    qsa_index: &QsaIndexLayout,
     qsa_indexer_dim: i32,
     gdn_k_heads_local: i32,
     gdn_v_heads_local: i32,
@@ -546,7 +547,7 @@ pub(super) fn alloc_kv_and_gdn_caches(
         num_kv_layers,
         num_gdn_layers,
         has_qsa_indexer,
-        qsa_page_size_idx: qsa_page_size_idx as usize,
+        qsa_idx_block_bytes: qsa_index.block_bytes(),
         qsa_indexer_dim: qsa_indexer_dim as usize,
         gdn_k_heads_local: gdn_k_heads_local as usize,
         gdn_v_heads_local: gdn_v_heads_local as usize,
@@ -639,8 +640,7 @@ pub(super) fn alloc_kv_and_gdn_caches(
             dcp_size,
             dcp_rank,
             has_qsa_indexer,
-            qsa_page_size_idx as usize,
-            qsa_indexer_dim as usize,
+            qsa_index.block_bytes(),
             mtp_kv_layers,
             df_kv_per_block,
             max_step_tokens,
@@ -651,6 +651,7 @@ pub(super) fn alloc_kv_and_gdn_caches(
     if rank == 0 {
         info!(
             kv_codec = plan.kv_codec.as_str(),
+            qsa_index = plan.scheduler.qsa_index.as_str(),
             dcp_size,
             total_kv_blocks = idx_total_blocks,
             l1_hot_kv_blocks = kv_arena.usable_blocks,
@@ -690,7 +691,7 @@ pub(super) fn alloc_kv_and_gdn_caches(
     }
 
     let idx_cache_bytes = if has_qsa_indexer {
-        idx_total_blocks * (qsa_page_size_idx as usize) * (qsa_indexer_dim as usize) * 2
+        idx_total_blocks * qsa_index.block_bytes()
     } else {
         0
     };

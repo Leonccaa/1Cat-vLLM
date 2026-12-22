@@ -8,7 +8,7 @@ use std::sync::{Arc, OnceLock};
 use anyhow::{Result, bail};
 use onecat_ops::mem as ops_mem;
 use onecat_ops::{DeviceBuffer, DeviceMutPtr, DevicePtr, HcPeerPool, OnecatStream, Session};
-use onecat_plan::{AccelDecision, LmHeadAccelPolicy};
+use onecat_plan::{AccelDecision, LmHeadAccelPolicy, QsaIndexLayout};
 use onecat_weights::WeightArena;
 
 use crate::blocks::{
@@ -60,6 +60,7 @@ pub(super) struct Qwen4Shared {
     pub(super) qsa_indexer_budget: i32,
     pub(super) qsa_page_size_idx: i32,
     pub(super) qsa_topk_num_pages: i32,
+    pub(super) qsa_index: QsaIndexLayout,
     pub(super) has_qsa_indexer: bool,
     pub(super) gdn_sigmoid_output_gate: bool,
     pub(super) qsa_ring_slot_bytes: usize,

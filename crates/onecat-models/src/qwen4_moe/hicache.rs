@@ -78,8 +78,7 @@ impl Qwen4KvBlockHostLayout {
         kv_arena_bytes: usize,
         has_qsa_indexer: bool,
         num_qsa_idx_layers: usize,
-        qsa_page_size_idx: usize,
-        qsa_indexer_dim: usize,
+        qsa_idx_block_bytes: usize,
     ) -> Self {
         let qsa_idx_num_layers = if has_qsa_indexer {
             num_qsa_idx_layers
@@ -87,9 +86,7 @@ impl Qwen4KvBlockHostLayout {
             0
         };
         let qsa_idx_block_bytes = if qsa_idx_num_layers > 0 {
-            qsa_page_size_idx
-                .saturating_mul(qsa_indexer_dim)
-                .saturating_mul(2)
+            qsa_idx_block_bytes
         } else {
             0
         };
@@ -174,8 +171,7 @@ impl Qwen4MoeRank {
             sh.kv_arena.host_bytes_per_block(),
             sh.has_qsa_indexer,
             sh.k_idx_caches.len(),
-            sh.qsa_page_size_idx.max(0) as usize,
-            sh.qsa_indexer_dim.max(0) as usize,
+            sh.qsa_index.block_bytes(),
         )
     }
 

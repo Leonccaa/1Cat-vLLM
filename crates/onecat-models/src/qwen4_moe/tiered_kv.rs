@@ -38,8 +38,7 @@ pub(super) fn compute_qwen4_tiered_kv_geometry(
     head_dim: usize,
     kv_codec: KvCodecKind,
     dcp_size: usize,
-    qsa_page_size_idx: usize,
-    qsa_indexer_dim: usize,
+    qsa_idx_block_bytes: usize,
     mtp_kv_layers: usize,
     extra_gpu_per_vblock: usize,
 ) -> Option<(usize, usize)> {
@@ -59,12 +58,9 @@ pub(super) fn compute_qwen4_tiered_kv_geometry(
     let host_phys_blocks = (host_kv.active_host_bytes_per_rank as usize) / host_bytes_per_phys;
     let host_virt_blocks = host_phys_blocks.saturating_mul(dcp);
 
-    // Per-virtual-block GPU VRAM footprint: full FP16 QSA indexer + directory maps + any
+    // Per-virtual-block GPU VRAM footprint: this rank's QSA index rows + directory maps + any
     // non-ring draft/MTP KV kept GPU-resident.
-    let idx_bytes = (num_kv_layers + mtp_kv_layers)
-        .saturating_mul(qsa_page_size_idx)
-        .saturating_mul(qsa_indexer_dim)
-        .saturating_mul(2);
+    let idx_bytes = (num_kv_layers + mtp_kv_layers).saturating_mul(qsa_idx_block_bytes);
     let dir_per_vblock = (num_kv_layers * 8) / dcp + 8;
     let fixed_gpu_per_vblock = idx_bytes
         .saturating_add(dir_per_vblock)
@@ -113,8 +109,7 @@ pub(super) fn alloc_qwen4_kv_arena_and_tiered(
     dcp_size: usize,
     dcp_rank: usize,
     has_qsa_indexer: bool,
-    qsa_page_size_idx: usize,
-    qsa_indexer_dim: usize,
+    qsa_idx_block_bytes: usize,
     mtp_kv_layers: usize,
     df_kv_per_block: usize,
     max_step_tokens: usize,
@@ -140,8 +135,7 @@ pub(super) fn alloc_qwen4_kv_arena_and_tiered(
             head_dim,
             kv_codec,
             dcp_size,
-            qsa_page_size_idx,
-            qsa_indexer_dim,
+            qsa_idx_block_bytes,
             mtp_kv_layers,
             df_kv_per_block.saturating_add(mtp_kv_per_block),
         )

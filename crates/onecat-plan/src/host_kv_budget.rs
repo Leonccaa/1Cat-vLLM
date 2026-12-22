@@ -10,6 +10,7 @@ use serde::{Deserialize, Serialize};
 use crate::accel::{OnecwPackProbe, SpecAccelPolicy};
 use crate::config::KvCodecKind;
 use crate::model_config::{ModelConfig, ModelFamily};
+use crate::qsa_index::{QSA_INDEX_DIM, QsaIndexMode};
 
 const GIB: u64 = 1024 * 1024 * 1024;
 const MIN_L1_HOT_BLOCKS: usize = 256;
@@ -99,17 +100,6 @@ pub fn compact_kv_page_bytes(
     2 * (data + scales)
 }
 
-/// Exact GPU FP16 QSA indexer bytes per virtual block across all target + MTP QSA layers.
-#[inline]
-pub fn qsa_idx_bytes_per_virtual_block(
-    total_qsa_layers: usize,
-    block_size: usize,
-    idx_dim: usize,
-) -> usize {
-    let page_size_idx = (block_size / 4).max(1);
-    total_qsa_layers * page_size_idx * idx_dim * 2
-}
-
 /// Resolves the unified Host KV & HiCache plan from the single `--hicache-gb` budget,
 /// GPU VRAM budget, codec, TP/DCP geometry, and model capabilities.
 #[allow(clippy::too_many_arguments)]
@@ -127,8 +117,14 @@ pub(crate) fn resolve_host_kv_plan(
     pack_probe: Option<OnecwPackProbe>,
     avail_kv_vram_bytes: u64,
     native_gpu_blocks: usize,
+    qsa_index: QsaIndexMode,
 ) -> HostKvPlan {
-    let replica_group = kv_replica_group_size(model_cfg, tp_size, dcp_size);
+    // Prefix blocks carry index rows. Shards differ between ranks even where the KV is a copy.
+    let replica_group = if qsa_index.is_sharded() {
+        1
+    } else {
+        kv_replica_group_size(model_cfg, tp_size, dcp_size)
+    };
     if !hicache_cpu_gb.is_finite() || hicache_cpu_gb <= 0.0 || block_size == 0 {
         return HostKvPlan {
             mode: HostKvTierMode::Disabled,
@@ -164,7 +160,7 @@ pub(crate) fn resolve_host_kv_plan(
 
     // Active Sparse Host KV requires colocated PP1 sparse-indexed attention (QSA) with a
     // supported 16B-aligned KV codec and DCP in {1, 2}.
-    let has_qsa = pack_probe.map_or(model_cfg.has_qsa_layers(), |p| p.has_qsa_indexer);
+    let has_qsa = model_cfg.has_qsa_indexer(pack_probe);
     let codec_supported = matches!(
         kv_codec,
         KvCodecKind::Fp16
@@ -221,9 +217,8 @@ pub(crate) fn resolve_host_kv_plan(
 
     // Compute GPU-indexer-bounded virtual blocks while guaranteeing >= 40% of KV VRAM remains
     // for the GPU L1 hot pool (plus 24 bytes/page directory overhead per layer).
-    let idx_per_vblock = qsa_idx_bytes_per_virtual_block(total_qsa_layers, block_size, 128)
-        + (total_qsa_layers * 8) / dcp
-        + 8; // generations[B] u64
+    let idx_block = qsa_index.block_bytes(tp, block_size, QSA_INDEX_DIM);
+    let idx_per_vblock = total_qsa_layers * idx_block + (total_qsa_layers * 8) / dcp + 8; // generations[B] u64
     let max_idx_vram = ((avail_kv_vram_bytes as f64) * MAX_IDX_VRAM_FRACTION) as usize;
     let max_indexable_blocks = (i32::MAX as usize) / block_size - 1;
     let gpu_idx_virt_blocks = (max_idx_vram / idx_per_vblock.max(1)).min(max_indexable_blocks);
@@ -321,6 +316,7 @@ impl crate::SM70ExecutionPlan {
             pack_probe,
             self.vram.kv_cache_bytes,
             self.vram.num_kv_blocks,
+            self.scheduler.qsa_index,
         );
         self.hicache_cpu_gb = clamped_gb;
         self.host_kv = new_host_kv;
@@ -399,6 +395,7 @@ mod tests {
             None,
             avail_vram,
             native_blocks,
+            QsaIndexMode::ReplicatedFp16,
         );
         assert_eq!(small.mode, HostKvTierMode::PrefixHiCacheOnly);
         assert_eq!(small.total_virtual_blocks, native_blocks);
@@ -424,6 +421,7 @@ mod tests {
                 None,
                 avail_vram,
                 native_blocks,
+                QsaIndexMode::ReplicatedFp16,
             );
             assert_eq!(
                 plan.mode,
@@ -463,6 +461,7 @@ mod tests {
             None,
             10 * GIB,
             100_000,
+            QsaIndexMode::ReplicatedFp16,
         );
         assert_eq!(plan.mode, HostKvTierMode::PrefixHiCacheOnly);
         assert_eq!(plan.kv_replica_group_size, 2);
@@ -490,6 +489,7 @@ mod tests {
             None,
             8 * GIB,
             32_768,
+            QsaIndexMode::ReplicatedFp16,
         );
         assert_eq!(plan.mode, HostKvTierMode::PrefixHiCacheOnly);
         assert_eq!(plan.kv_replica_group_size, 2);

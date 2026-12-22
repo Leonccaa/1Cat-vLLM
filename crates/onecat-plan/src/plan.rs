@@ -236,6 +236,14 @@ impl SM70ExecutionPlan {
         for info in &selected_hw {
             let gpu_arch =
                 crate::backend::ArchBackend::from_compute_capability(info.sm_major, info.sm_minor);
+            if scheduler.qsa_index.is_sharded()
+                && gpu_arch != Some(crate::backend::ArchBackend::Sm70)
+            {
+                bail!(
+                    "--qsa-index {} requires SM70 on all selected devices",
+                    scheduler.qsa_index.as_str()
+                );
+            }
             if !matches!(
                 gpu_arch,
                 Some(crate::backend::ArchBackend::Sm70 | crate::backend::ArchBackend::Sm86)
@@ -417,6 +425,17 @@ impl SM70ExecutionPlan {
                  (repack without --dflash2-dir)"
             );
         }
+        let pack_dir = if config.pack_dir.as_os_str().is_empty() {
+            &model_cfg.sources.pack_dir
+        } else {
+            &config.pack_dir
+        };
+        model_cfg.check_qsa_index(
+            crate::accel::probe_onecw_pack(pack_dir),
+            scheduler.qsa_index,
+            config.tp_size,
+            config.block_size,
+        )?;
         // A fixed-layout family reports the codec it really stores instead of echoing the flag.
         let kv_codec = model_cfg.family.resolve_kv_codec(config.kv_codec)?;
         // Rank init drops a requested L2 HiCache budget for a family without host offload, so
@@ -541,7 +560,7 @@ impl SM70ExecutionPlan {
                 compact: scheduler.compact_prefill_lane,
             },
             spec_budget,
-            scheduler.prefix_state_vram_ratio,
+            (scheduler.prefix_state_vram_ratio, scheduler.qsa_index),
             dcp_size,
             min_total_vram,
             min_free_vram,
@@ -598,6 +617,7 @@ impl SM70ExecutionPlan {
             pack_probe,
             vram.kv_cache_bytes,
             vram.num_kv_blocks,
+            scheduler.qsa_index,
         );
         let mtp_kv_layers_est = if mtp_steps > 0 {
             pack_probe

@@ -33,6 +33,7 @@ mod ple_prefetch;
 mod prefill_lane;
 mod qsa;
 mod qsa_prefill;
+mod qsa_select;
 mod runner;
 mod shared;
 mod tiered_kv;
@@ -46,7 +47,8 @@ use onecat_ops::attention as ops_attn;
 use onecat_ops::mem as ops_mem;
 use onecat_ops::{DeviceBuffer, DeviceMutPtr, DevicePtr, HcPeerPool, Session};
 use onecat_plan::{
-    AccelDecision, AccelerationProfile, ModelConfig, SM70ExecutionPlan, SpecAccelPolicy,
+    AccelDecision, AccelerationProfile, ModelConfig, QsaIndexLayout, SM70ExecutionPlan,
+    SpecAccelPolicy,
 };
 use onecat_vision::resolve_mrope_config;
 use onecat_weights::WeightArena;
@@ -237,6 +239,20 @@ impl Qwen4MoeRank {
         let qsa_indexer_budget = 2048i32;
         let qsa_page_size_idx = (block_size / 4).max(1);
         let qsa_topk_num_pages = (qsa_indexer_budget + block_size - 1) / block_size + 1;
+        let qsa_index = QsaIndexLayout::new(
+            plan.scheduler.qsa_index,
+            tp_size,
+            rank,
+            block_size as usize,
+            qsa_indexer_dim.max(0) as usize,
+        )?;
+        if qsa_index.mode().is_sharded() {
+            anyhow::ensure!(
+                has_qsa_indexer && qsa_indexer_heads == 4,
+                "--qsa-index {} needs a 4-head QSA indexer in the checkpoint",
+                qsa_index.mode().as_str()
+            );
+        }
 
         let max_batch = resolve_max_batch(plan);
         let has_dflash2_weights = crate::blocks::dflash2::has_dflash2_weights(&arena);
@@ -342,7 +358,7 @@ impl Qwen4MoeRank {
             num_kv_layers,
             num_gdn_layers,
             has_qsa_indexer,
-            qsa_page_size_idx,
+            &qsa_index,
             qsa_indexer_dim,
             gdn_k_heads_local,
             gdn_v_heads_local,
@@ -449,8 +465,7 @@ impl Qwen4MoeRank {
                 block_size,
                 plan.kv_codec,
                 total_virtual_blocks + 1,
-                qsa_page_size_idx,
-                qsa_indexer_dim,
+                &qsa_index,
                 caches.qsa_ring_slot_bytes,
                 gdn_pool.total_slots,
                 max_step_tokens,
@@ -696,6 +711,7 @@ impl Qwen4MoeRank {
             qsa_indexer_budget,
             qsa_page_size_idx,
             qsa_topk_num_pages,
+            qsa_index,
             has_qsa_indexer,
             gdn_sigmoid_output_gate,
             qsa_ring_slot_bytes: caches.qsa_ring_slot_bytes,

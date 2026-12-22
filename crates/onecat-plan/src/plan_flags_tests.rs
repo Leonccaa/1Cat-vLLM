@@ -455,3 +455,36 @@ fn sm86_tp2_nvlink_plan_and_mixed_sm_rejection() {
     mixed[1].sm_minor = 0;
     assert!(SM70ExecutionPlan::resolve(&cfg, &mixed, &model).is_err());
 }
+
+#[test]
+fn sharded_qsa_needs_the_sm70_scorer_on_every_rank() {
+    let mut hw = full_mesh_v100s(2);
+    let mut model = qwen4_moe_cfg();
+    model.qsa_indexer = crate::QsaIndexer::Present {
+        rows: 640,
+        dim: 128,
+    };
+    let cfg = EngineConfig {
+        tp_size: 2,
+        strict_plan: false,
+        max_context: 4096,
+        ..EngineConfig::default()
+    };
+    let plan = |devices: &[DeviceInfo], qsa_index| {
+        let policy = crate::SchedulerPolicyConfig {
+            qsa_index,
+            ..Default::default()
+        };
+        SM70ExecutionPlan::resolve_with_scheduler_config(&cfg, devices, &model, true, policy)
+    };
+    use crate::QsaIndexMode::{ReplicatedFp16, ShardedFp16, ShardedInt8};
+    plan(&hw, ShardedFp16).unwrap();
+    for i in [1, 0] {
+        (hw[i].sm_major, hw[i].sm_minor) = (8, 6);
+        for mode in [ShardedFp16, ShardedInt8] {
+            let err = plan(&hw, mode).unwrap_err();
+            assert!(err.to_string().contains("requires SM70"), "{err}");
+        }
+    }
+    plan(&hw, ReplicatedFp16).unwrap();
+}

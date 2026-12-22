@@ -42,6 +42,7 @@ pub mod pack_wna16;
 mod pack_wna16_pack;
 mod pack_wna16_unpack;
 pub mod preflight;
+mod qsa_probe;
 pub mod rebalance_pp;
 pub mod safetensors;
 mod slice_io;
@@ -113,6 +114,7 @@ pub use preflight::{
     ExternalDraftKind, ValidatedOverlays, format_pack_mismatch_error, validate_onecw_pack_for_plan,
     validate_overlays_for_source,
 };
+pub use qsa_probe::probe_source_qsa_indexer;
 pub use rebalance_pp::{
     RebalanceRankSummary, RebalanceStageRequest, RebalanceSummary, rebalance_onecw_pp4,
     tensor_layer_idx,

@@ -223,6 +223,13 @@ typedef struct OnecatQsaPreIndexDesc {
   float rms_eps;
   bool compute_q;
   bool write_ring;
+  // Index rows (all zero: the replicated FP16 index). idx_codec 0 = FP16 rows
+  // of 256 B, 1 = INT8 rows of 132 B. Group g of a page is written only if
+  // g % idx_shard_count == idx_shard_rank, to row g / idx_shard_count of its
+  // block. A count of 0 or 1 keeps every group.
+  int32_t idx_codec;
+  int32_t idx_shard_rank;
+  int32_t idx_shard_count;
 } OnecatQsaPreIndexDesc;
 
 OnecatStatus onecat_attn_qsa_pre_index_fp16(
@@ -343,6 +350,10 @@ typedef struct OnecatQsaFusedPrepDesc {
   float rms_eps;
   bool gemma_norm;
   bool compute_q;
+  // Index rows, as in OnecatQsaPreIndexDesc.
+  int32_t idx_codec;
+  int32_t idx_shard_rank;
+  int32_t idx_shard_count;
 } OnecatQsaFusedPrepDesc;
 
 OnecatStatus onecat_qsa_qk_norm_rope_kv_write_and_pre_index_fp16(

@@ -15,6 +15,7 @@ use crate::lane::PrefillLanePlan;
 use crate::lane_policy::LanePolicy;
 use crate::mistral5_config::evaluate_mistral5_single;
 use crate::model_config::{ModelConfig, ModelFamily, QuantScheme};
+use crate::qsa_index::QsaIndexMode;
 use crate::qwen4_budget::evaluate_qwen4_single;
 
 pub const DEFAULT_AUTO_MAX_CONCURRENCY: usize = 64;
@@ -23,6 +24,9 @@ pub(crate) const GIB: u64 = 1024 * 1024 * 1024;
 pub(crate) const MIB: u64 = 1024 * 1024;
 pub(crate) const TIGHT_POST_BASE_BYTES: u64 = 6 * GIB;
 const MIN_128K_CTX: usize = 131_072;
+
+/// Prefix-state VRAM ratio and storage of the QSA index.
+pub(crate) type CachePolicy = (f32, QsaIndexMode);
 
 pub(crate) struct BudgetResolution {
     pub(crate) max_concurrency: usize,
@@ -57,7 +61,7 @@ pub(crate) fn resolve_budget_and_concurrency(
     first_gpu: &DeviceInfo,
     lane_policy: LanePolicy,
     spec_budget: (SpecAccelPolicy, usize),
-    prefix_ratio: f32,
+    cache_policy: CachePolicy,
     dcp_size: usize,
     total_vram_bytes: u64,
     free_vram_bytes: u64,
@@ -76,7 +80,7 @@ pub(crate) fn resolve_budget_and_concurrency(
             first_gpu,
             lane_policy,
             spec_budget,
-            prefix_ratio,
+            cache_policy,
             dcp_size,
             total_vram_bytes,
             free_vram_bytes,
@@ -101,7 +105,7 @@ pub(crate) fn resolve_budget_and_concurrency(
         first_gpu,
         lane_policy,
         spec_budget,
-        prefix_ratio,
+        cache_policy,
         dcp_size,
         total_vram_bytes,
         free_vram_bytes,
@@ -138,7 +142,7 @@ pub(crate) fn resolve_budget_and_concurrency(
                 first_gpu,
                 lane_policy,
                 spec_budget,
-                prefix_ratio,
+                cache_policy,
                 dcp_size,
                 total_vram_bytes,
                 free_vram_bytes,
@@ -207,7 +211,7 @@ fn evaluate_for_concurrency(
     first_gpu: &DeviceInfo,
     lane_policy: LanePolicy,
     spec_budget: (SpecAccelPolicy, usize),
-    prefix_ratio: f32,
+    cache_policy: CachePolicy,
     dcp_size: usize,
     total_vram_bytes: u64,
     free_vram_bytes: u64,
@@ -228,7 +232,7 @@ fn evaluate_for_concurrency(
         first_gpu,
         lane_policy,
         spec_budget,
-        prefix_ratio,
+        cache_policy,
         dcp_size,
         resolved_chunk,
         total_vram_bytes,
@@ -243,7 +247,7 @@ fn evaluate_for_concurrency(
             first_gpu,
             lane_policy,
             spec_budget,
-            prefix_ratio,
+            cache_policy,
             dcp_size,
             next_chunk,
             total_vram_bytes,
@@ -267,7 +271,7 @@ fn evaluate_single(
     first_gpu: &DeviceInfo,
     lane_policy: LanePolicy,
     spec_budget: (SpecAccelPolicy, usize),
-    prefix_ratio: f32,
+    cache_policy: CachePolicy,
     dcp_size: usize,
     prefill_chunk: usize,
     total_vram_bytes: u64,
@@ -281,7 +285,7 @@ fn evaluate_single(
             first_gpu,
             lane_policy,
             spec_budget,
-            prefix_ratio,
+            cache_policy,
             dcp_size,
             prefill_chunk,
             total_vram_bytes,
@@ -292,8 +296,9 @@ fn evaluate_single(
     if model_cfg.family == ModelFamily::Mistral5 {
         let hw = (first_gpu, lane_policy, total_vram_bytes, free_vram_bytes);
         let args = (spec_budget.0, spec_budget.1, dcp_size, prefill_chunk);
-        return evaluate_mistral5_single(config, model_cfg, hw, args, pack_probe, prefix_ratio);
+        return evaluate_mistral5_single(config, model_cfg, hw, args, pack_probe, cache_policy.0);
     }
+    let (prefix_ratio, _) = cache_policy;
     let (vram, non_gdn_prefix_slots) = compute_generic_vram_budget(
         config,
         model_cfg,

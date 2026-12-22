@@ -7,7 +7,7 @@ use std::path::PathBuf;
 use clap::{Args, Parser, Subcommand, ValueEnum};
 use onecat_plan::{
     DEFAULT_PREFIX_STATE_VRAM_RATIO, DEFAULT_SCHEDULE_CONSERVATIVENESS, HybridCheckpointLevelKind,
-    PdRole, RadixEvictionPolicyKind, SchedulePolicyKind, SchedulerPolicyConfig,
+    PdRole, QsaIndexMode, RadixEvictionPolicyKind, SchedulePolicyKind, SchedulerPolicyConfig,
 };
 
 /// SGLang-aligned scheduler & unified prefix-cache CLI knobs shared across `plan`, `bench`, and `serve`.
@@ -36,6 +36,10 @@ pub(crate) struct SchedulerCliArgs {
     /// Keeps the existing hardware requirements and restricted chunk size.
     #[arg(long)]
     pub(crate) compact_prefill_lane: bool,
+    /// QSA page index storage: `replicated-fp16` (default), `sharded-fp16`, or `sharded-int8`.
+    /// Shards need TP2 or TP4 and free index VRAM for KV. INT8 also rounds the index.
+    #[arg(long, default_value = "replicated-fp16")]
+    pub(crate) qsa_index: String,
 }
 
 impl SchedulerCliArgs {
@@ -66,6 +70,7 @@ impl SchedulerCliArgs {
             prefix_state_vram_ratio: self.prefix_state_vram_ratio,
             pd_role: PdRole::parse_str(&self.pd_role)?,
             compact_prefill_lane: self.compact_prefill_lane,
+            qsa_index: QsaIndexMode::parse_str(&self.qsa_index)?,
             auto_l2_state_pool,
         };
         cfg.validate()?;

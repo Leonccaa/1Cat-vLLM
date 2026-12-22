@@ -88,6 +88,8 @@ pub struct ModelSources {
 pub struct ModelConfig {
     #[serde(skip)]
     pub sources: Arc<ModelSources>,
+    #[serde(skip)]
+    pub qsa_indexer: crate::QsaIndexer,
     #[serde(default)]
     pub has_dflash2: bool,
     pub family: ModelFamily,
@@ -454,6 +456,7 @@ impl ModelConfig {
 
         let mut cfg = Self {
             sources: Arc::default(),
+            qsa_indexer: Default::default(),
             has_dflash2: false,
             family,
             architecture,

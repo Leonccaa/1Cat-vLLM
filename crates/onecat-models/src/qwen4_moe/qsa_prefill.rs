@@ -121,6 +121,19 @@ impl Qwen4ExecView<'_> {
     ) -> Result<()> {
         let sh = self.shared;
         let sc = self.scratch;
+        if sh.qsa_index.mode().is_sharded() {
+            return self.run_qsa_shard_select(
+                sess,
+                comm,
+                scorer_desc,
+                ptrs,
+                num_seqs,
+                gate_budget,
+                ws_ptr,
+                ws_bytes,
+                stream,
+            );
+        }
         let min_cblocks = if gate_budget > 0 {
             (gate_budget / 4).saturating_sub(1)
         } else {
@@ -278,6 +291,19 @@ impl Qwen4ExecView<'_> {
     ) -> Result<()> {
         let sh = self.shared;
         let sc = self.scratch;
+        if sh.qsa_index.mode().is_sharded() {
+            return self.run_qsa_shard_select(
+                sess,
+                comm,
+                scorer_desc,
+                ptrs,
+                num_seqs,
+                0,
+                ws_ptr,
+                ws_bytes,
+                stream,
+            );
+        }
         let topk_stride = sh.qsa_topk_num_pages as usize;
         let tp = sh.tp_size.max(1);
         let idx_lt = (num_tokens as usize).div_ceil(tp);

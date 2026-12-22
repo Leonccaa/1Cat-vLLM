@@ -10,7 +10,7 @@ use onecat_ops::DeviceInfo;
 use serde_json::json;
 
 use super::{SpecAccelPolicy, pack_has_dflash2};
-use crate::{EngineConfig, ModelConfig, SM70ExecutionPlan};
+use crate::{EngineConfig, ModelConfig, QsaIndexer, SM70ExecutionPlan};
 
 fn v100_32gb(idx: i32) -> DeviceInfo {
     DeviceInfo {
@@ -57,6 +57,10 @@ impl Drop for TempDir {
 /// Writes a valid 80-byte `.1cw` v1 header + minimal JSON tensor manifest.
 fn write_minimal_onecw(path: &Path, tensor_names: &[&str]) {
     let tensors: Vec<_> = tensor_names.iter().map(|n| json!({ "name": n })).collect();
+    write_onecw_manifest(path, &tensors);
+}
+
+fn write_onecw_manifest(path: &Path, tensors: &[serde_json::Value]) {
     let manifest = serde_json::to_vec(&json!({
         "format": "1cw-v1",
         "model_arch": "TestArch",
@@ -89,6 +93,52 @@ fn write_minimal_onecw(path: &Path, tensor_names: &[&str]) {
     out.extend_from_slice(&hdr);
     out.extend_from_slice(&manifest);
     fs::write(path, out).unwrap();
+}
+
+#[test]
+fn the_manifest_describes_the_main_layers_indexer_only() {
+    let tmp = TempDir::new("qsa_indexer");
+    let probe = |tensors: &[(&str, i64)]| {
+        let tensors: Vec<_> = tensors
+            .iter()
+            .map(|(name, outer)| json!({"name": name, "shape": [outer, 64]}))
+            .collect();
+        write_onecw_manifest(&tmp.0.join("rank0.1cw"), &tensors);
+        super::probe_onecw_pack(&tmp.0).unwrap().qsa_indexer
+    };
+    let present = |rows, dim| QsaIndexer::Present { rows, dim };
+    let (qk, norm) = ("index_qk_proj.weight", "q_layernorm.weight");
+    let main = |i: usize, part: &str| format!("layers.{i}.self_attn.indexer.{part}");
+    let draft = |part: &str| format!("mtp.layers.0.self_attn.indexer.{part}");
+
+    assert_eq!(
+        probe(&[("layers.3.self_attn.q_proj.weight", 64)]),
+        QsaIndexer::Absent
+    );
+    assert_eq!(
+        probe(&[(&draft(qk), 640), (&draft(norm), 128)]),
+        QsaIndexer::Absent
+    );
+    // GGUF packs write the norms first. The draft's shape does not leak in.
+    assert_eq!(
+        probe(&[
+            (&main(3, norm), 128),
+            (&main(3, qk), 640),
+            (&draft(qk), 384),
+            (&draft(norm), 64)
+        ]),
+        present(640, 128)
+    );
+    // Loading keeps the last layer's shape, whatever the order in the file.
+    assert_eq!(
+        probe(&[
+            (&main(11, qk), 640),
+            (&main(11, norm), 128),
+            (&main(3, qk), 384),
+            (&main(3, norm), 64)
+        ]),
+        present(640, 128)
+    );
 }
 
 fn write_qwen4_config(dir: &Path, num_layers: usize, mtp_layers: Option<usize>) {
