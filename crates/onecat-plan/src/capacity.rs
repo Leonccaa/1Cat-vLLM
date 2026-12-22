@@ -348,6 +348,19 @@ impl SM70ExecutionPlan {
                 r.source.as_str()
             )
         });
+        // Only the high-capacity planner exposes a usable block count excluding its dummy.
+        let (blocks, backend) = match &self.high_capacity {
+            Some(h) => (
+                h.blocks,
+                format!(
+                    " | backend=hostkv ram_budget={:.2} GiB full_context_seqs={} qsa_index={}",
+                    h.host_budget_bytes as f64 / gib,
+                    h.full_context_seqs,
+                    self.scheduler.qsa_index.as_str(),
+                ),
+            ),
+            None => (v.num_kv_blocks, String::new()),
+        };
         let ver = env!("CARGO_PKG_VERSION");
         format!(
             "=== 1Cat-vLLM {ver} SM70 Execution Plan ===\n\
@@ -357,7 +370,7 @@ impl SM70ExecutionPlan {
              [4] GEMM       : {}\n\
              [5] Attention  : {} | SSM: {}\n\
              [6] MoE        : {} | Comm: {}\n\
-             [7] KV Codec   : {} (block={}, pre-load est {} blocks = {} tokens, {kv_gib:.2} GiB)\n\
+             [7] KV Codec   : {} (block={}, pre-load est {} blocks = {} tokens, {kv_gib:.2} GiB){backend}\n\
              [8] VRAM/Rank  : total={tot_gib:.2} GiB usable={use_gib:.2} GiB weights~={w_gib:.2} GiB scratch={sc_gib:.2} GiB gdn={gdn_gib:.2} GiB\n\
              [9] Runtime    : max_ctx={} max_conc={} prefill_chunk={} short_prompt_chunk={short_prompt_str} prefix_cache={}{rope_str}\n\
              [10] Graphs    : buckets=[{buckets_str}] | Spec: {spec_str} | Sampler: {}\n\
@@ -381,7 +394,7 @@ impl SM70ExecutionPlan {
             k.comm,
             k.kv_codec,
             self.block_size,
-            v.num_kv_blocks,
+            blocks,
             v.kv_capacity_tokens,
             self.max_context,
             self.max_concurrency,

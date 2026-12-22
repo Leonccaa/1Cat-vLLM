@@ -155,6 +155,9 @@ impl PdRole {
     }
 }
 
+/// Largest accepted `--hostkv-ram-gb` (1 PiB), keeping the GiB to byte conversion exact.
+const MAX_HOSTKV_RAM_GB: f64 = (1u64 << 20) as f64;
+
 /// Strongly-typed SGLang-aligned scheduler & unified prefix-cache configuration.
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub struct SchedulerPolicyConfig {
@@ -188,6 +191,11 @@ pub struct SchedulerPolicyConfig {
     /// Smaller prefill chunks for short prompts (`None`: every prompt uses `--prefill-chunk`).
     #[serde(default)]
     pub short_prompt_chunking: Option<ShortPromptChunking>,
+    /// KV backend choice and its instance-wide host RAM cap in GiB, all ranks together.
+    /// `None` keeps the native backend, `Some(0.0)` selects the high-capacity Host KV backend
+    /// with automatic sizing, and a positive value also caps it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hostkv_ram_gb: Option<f64>,
     /// Plan a compact PCIe lane subject to live transport verification.
     #[serde(default)]
     pub pcie_prefill_lane: bool,
@@ -223,12 +231,37 @@ impl Default for SchedulerPolicyConfig {
             auto_l2_state_pool: true,
             prefill_lane: true,
             short_prompt_chunking: None,
+            hostkv_ram_gb: None,
             pcie_prefill_lane: false,
         }
     }
 }
 
 impl SchedulerPolicyConfig {
+    /// True when the high-capacity Host KV backend was selected explicitly.
+    #[inline]
+    pub const fn is_hostkv(&self) -> bool {
+        self.hostkv_ram_gb.is_some()
+    }
+
+    /// Separates the two KV backends before planning; the native policy is returned unchanged.
+    ///
+    /// Host KV owns its whole RAM budget, so it turns off the native automatic state pool and
+    /// refuses a positive `--hicache-gb`. Every CLI and engine entry point calls this, so a
+    /// policy built without the CLI gets the same treatment.
+    pub fn resolve_kv_backend(mut self, hicache_gb: f32) -> Result<Self> {
+        if self.is_hostkv() {
+            if hicache_gb > 0.0 {
+                bail!(
+                    "--hicache-gb {hicache_gb} conflicts with --kv-backend hostkv; \
+                     omit it or pass 0, and cap host RAM with --hostkv-ram-gb"
+                );
+            }
+            self.auto_l2_state_pool = false;
+        }
+        Ok(self)
+    }
+
     /// Validates numeric bounds before planning or engine startup.
     pub fn validate(&self) -> Result<()> {
         if !self.schedule_conservativeness.is_finite()
@@ -247,6 +280,11 @@ impl SchedulerPolicyConfig {
                 "--prefix-state-vram-ratio must be in [{MIN_PREFIX_STATE_VRAM_RATIO}, {MAX_PREFIX_STATE_VRAM_RATIO}] (got {})",
                 self.prefix_state_vram_ratio
             );
+        }
+        if let Some(gb) = self.hostkv_ram_gb
+            && !(0.0..=MAX_HOSTKV_RAM_GB).contains(&gb)
+        {
+            bail!("--hostkv-ram-gb must be in [0, {MAX_HOSTKV_RAM_GB}] GiB, 0 = auto (got {gb})");
         }
         Ok(())
     }
@@ -344,5 +382,56 @@ mod tests {
             ..SchedulerPolicyConfig::default()
         };
         assert!(edge.validate().is_ok());
+    }
+
+    #[test]
+    fn hostkv_field_defaults_to_native_and_round_trips() {
+        let native = SchedulerPolicyConfig::default();
+        assert!(!native.is_hostkv());
+        let json = serde_json::to_string(&native).unwrap();
+        assert!(!json.contains("hostkv_ram_gb"));
+        for old in ["{}", json.as_str(), r#"{"hostkv_ram_gb":null}"#] {
+            let parsed: SchedulerPolicyConfig = serde_json::from_str(old).unwrap();
+            assert_eq!(parsed, native);
+        }
+        for gb in [0.0, 96.5, MAX_HOSTKV_RAM_GB] {
+            let cfg = SchedulerPolicyConfig {
+                hostkv_ram_gb: Some(gb),
+                ..native
+            };
+            assert!(cfg.is_hostkv());
+            assert!(cfg.validate().is_ok());
+            let json = serde_json::to_string(&cfg).unwrap();
+            let parsed: SchedulerPolicyConfig = serde_json::from_str(&json).unwrap();
+            assert_eq!(parsed, cfg);
+        }
+        for gb in [-1.0, f64::NAN, f64::INFINITY, MAX_HOSTKV_RAM_GB * 2.0] {
+            let cfg = SchedulerPolicyConfig {
+                hostkv_ram_gb: Some(gb),
+                ..native
+            };
+            assert!(cfg.validate().is_err(), "expected error for ram cap {gb}");
+        }
+    }
+
+    #[test]
+    fn resolve_kv_backend_isolates_hostkv_and_keeps_native_unchanged() {
+        for auto in [true, false] {
+            let native = SchedulerPolicyConfig {
+                auto_l2_state_pool: auto,
+                ..SchedulerPolicyConfig::default()
+            };
+            for hicache in [0.0, 64.0] {
+                assert_eq!(native.resolve_kv_backend(hicache).unwrap(), native);
+            }
+            let hostkv = SchedulerPolicyConfig {
+                hostkv_ram_gb: Some(0.0),
+                ..native
+            };
+            let resolved = hostkv.resolve_kv_backend(0.0).unwrap();
+            assert!(!resolved.auto_l2_state_pool);
+            assert_eq!(resolved.hostkv_ram_gb, Some(0.0));
+            assert!(hostkv.resolve_kv_backend(0.5).is_err());
+        }
     }
 }

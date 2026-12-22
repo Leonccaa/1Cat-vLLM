@@ -114,8 +114,8 @@ pub use pack_wna16::{
     pack_wna16_to_onecw, prepack_wna16_to_qpn,
 };
 pub use preflight::{
-    ExternalDraftKind, ValidatedOverlays, format_pack_mismatch_error, validate_onecw_pack_for_plan,
-    validate_overlays_for_source,
+    ExternalDraftKind, ValidatedOverlays, format_pack_mismatch_error,
+    inspect_qwen4_dflash2_geometry, validate_onecw_pack_for_plan, validate_overlays_for_source,
 };
 pub use qsa_probe::probe_source_qsa_indexer;
 pub use rebalance_pp::{

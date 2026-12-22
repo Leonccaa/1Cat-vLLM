@@ -143,6 +143,17 @@ impl Default for EngineConfig {
 }
 
 impl EngineConfig {
+    pub(crate) fn effective_pack_dir<'a>(
+        &'a self,
+        model: &'a crate::ModelConfig,
+    ) -> &'a std::path::Path {
+        if self.pack_dir.as_os_str().is_empty() {
+            &model.sources.pack_dir
+        } else {
+            &self.pack_dir
+        }
+    }
+
     pub fn world_size(&self) -> usize {
         self.tp_size * self.pp_size
     }

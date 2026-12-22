@@ -7,6 +7,7 @@ use std::fs;
 use std::path::Path;
 
 use anyhow::{Context, Result, bail};
+use onecat_plan::DFlash2Geometry;
 use serde_json::Value;
 
 use crate::format::OnecwHeader;
@@ -14,6 +15,7 @@ use crate::loader::WeightArena;
 use crate::pack_dflash2::{
     DFlash2SourceKind, detect_dflash2_source, detect_dmtp_source, inspect_dflash2_spec,
 };
+use crate::pack_qwen4_aux::dflash2_config_meta;
 use crate::source::SourceFormat;
 use crate::st_reader::RawSafetensorsStore;
 
@@ -174,6 +176,28 @@ pub fn validate_overlays_for_source(
         has_dspark,
         has_embed_from,
     })
+}
+
+/// Draft geometry that packing `draft` with a Qwen4-MoE target of this `format` records, read by
+/// the packer's own parser so planning before and after the pack agrees. The caller passes the
+/// format it selected: a directory may hold a pack next to the source files.
+pub fn inspect_qwen4_dflash2_geometry(
+    format: SourceFormat,
+    draft: &Path,
+) -> Result<DFlash2Geometry> {
+    let meta = match format {
+        SourceFormat::Safetensors => fs::read(draft.join("config.json"))
+            .map_err(anyhow::Error::from)
+            .and_then(|raw| dflash2_config_meta(&serde_json::from_slice(&raw)?)),
+        _ => inspect_dflash2_spec(draft).map(|spec| spec.encode_meta_i32()),
+    }
+    .with_context(|| {
+        format!(
+            "--dflash2-dir '{}' lacks draft geometry needed to pack this Qwen4 target",
+            draft.display()
+        )
+    })?;
+    Ok(DFlash2Geometry::from_meta(&meta))
 }
 
 fn validate_external_draft(

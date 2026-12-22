@@ -12,7 +12,7 @@ use anyhow::{Result, bail, ensure};
 use serde::{Deserialize, Serialize};
 
 use crate::accel::OnecwPackProbe;
-use crate::model_config::{ModelConfig, ModelFamily};
+use crate::model_config::{LayerKind, ModelConfig, ModelFamily};
 
 /// Dimensions of one index row in every supported checkpoint.
 pub const QSA_INDEX_DIM: usize = 128;
@@ -103,6 +103,10 @@ impl QsaIndexer {
 }
 
 impl ModelConfig {
+    pub fn has_qsa_layers(&self) -> bool {
+        self.layer_types.contains(&LayerKind::QsaAttention)
+    }
+
     /// Prefers the pack's manifest over what the source checkpoint showed.
     fn qsa_indexer_with(&self, pack: Option<OnecwPackProbe>) -> QsaIndexer {
         pack.map_or(self.qsa_indexer, |p| p.qsa_indexer)

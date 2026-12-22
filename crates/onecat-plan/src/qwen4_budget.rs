@@ -8,7 +8,8 @@ use onecat_ops::DeviceInfo;
 use crate::accel::{OnecwPackProbe, SpecAccelPolicy};
 use crate::capacity::VramBudget;
 use crate::compute_dynamic_prefix_gdn_slots_plan;
-use crate::config::EngineConfig;
+use crate::config::{EngineConfig, KvCodecKind};
+use crate::lane::PrefillLanePlan;
 use crate::lane_policy::LanePolicy;
 use crate::model_config::{ModelConfig, QuantScheme};
 use crate::qsa_index::{QSA_INDEX_DIM, QsaIndexMode};
@@ -27,13 +28,93 @@ pub(crate) fn evaluate_qwen4_single(
     first_gpu: &DeviceInfo,
     lane_policy: LanePolicy,
     spec_budget: (SpecAccelPolicy, usize),
-    (prefix_ratio, qsa_index): CachePolicy,
+    cache_policy: CachePolicy,
     dcp_size: usize,
     prefill_chunk: usize,
     total_vram_bytes: u64,
     free_vram_bytes: u64,
     pack_probe: Option<OnecwPackProbe>,
 ) -> CandidateEval {
+    let base = estimate_qwen4_base(
+        config,
+        model_cfg,
+        first_gpu,
+        lane_policy,
+        spec_budget,
+        dcp_size,
+        prefill_chunk,
+        total_vram_bytes,
+        free_vram_bytes,
+        pack_probe,
+        true, // Preserve the native no-pack weight estimate.
+    )
+    .reserve_lane();
+    finish_native_qwen4(
+        config,
+        model_cfg,
+        spec_budget.1,
+        cache_policy,
+        dcp_size,
+        prefill_chunk,
+        pack_probe,
+        base,
+    )
+}
+
+#[derive(Clone)]
+pub(crate) struct Qwen4Base {
+    pub(crate) usable_vram_bytes: u64,
+    pub(crate) estimated_weights_bytes: u64,
+    pub(crate) activation_bytes: u64,
+    pub(crate) gdn_bytes: u64,
+    pub(crate) free_bytes: u64,
+    pub(crate) lane: PrefillLanePlan,
+    pub(crate) max_batch: usize,
+    pub(crate) spec_max_batch: usize,
+    pub(crate) phys_gdn_slots: usize,
+    total_vram_bytes: u64,
+    max_step_tokens: usize,
+    num_kv_layers: usize,
+    gdn_slot_bytes: u64,
+    mtp_kv_layers: usize,
+    has_qsa_indexer: bool,
+    has_dflash2: bool,
+}
+
+impl Qwen4Base {
+    /// Charge the selected Lane before fitting capacity. Until then, the base
+    /// retains the single-stream budget even if the topology permits Lane.
+    pub(crate) fn reserve_lane(mut self) -> Self {
+        if self.lane.enabled {
+            let slots = self.lane.max_concurrent_jobs;
+            let gdn_bytes = (slots as u64).saturating_mul(self.gdn_slot_bytes);
+            let reserve = self.lane.estimated_vram_reserve_bytes as u64;
+            self.phys_gdn_slots += slots;
+            self.gdn_bytes = self.gdn_bytes.saturating_add(gdn_bytes);
+            self.activation_bytes = self.activation_bytes.saturating_add(reserve);
+            self.free_bytes = self
+                .free_bytes
+                .saturating_sub(reserve.saturating_add(gdn_bytes));
+        }
+        self
+    }
+}
+
+/// Shared native weights, workspace and GDN, plus eligibility (not cost) for Lane.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn estimate_qwen4_base(
+    config: &EngineConfig,
+    model_cfg: &ModelConfig,
+    first_gpu: &DeviceInfo,
+    lane_policy: LanePolicy,
+    spec_budget: (SpecAccelPolicy, usize),
+    dcp_size: usize,
+    prefill_chunk: usize,
+    total_vram_bytes: u64,
+    free_vram_bytes: u64,
+    pack_probe: Option<OnecwPackProbe>,
+    estimate_vision: bool,
+) -> Qwen4Base {
     let (spec_policy, mtp_steps) = spec_budget;
     let requested_bytes = ((total_vram_bytes as f64) * f64::from(config.gpu_memory_util)) as u64;
     let tp = config.tp_size.max(1);
@@ -85,7 +166,14 @@ pub(crate) fn evaluate_qwen4_single(
 
     let estimated_weights_bytes = match pack_probe.filter(|p| p.arena_bytes > 0) {
         Some(p) => p.arena_bytes,
-        None => estimate_qwen4_weights_bytes(config, model_cfg, has_dflash2, mtp_kv_layers, use_hc),
+        None => estimate_qwen4_weights_bytes(
+            config,
+            model_cfg,
+            has_dflash2,
+            mtp_kv_layers,
+            use_hc,
+            estimate_vision,
+        ),
     };
 
     let max_batch = config.max_concurrency.max(1);
@@ -157,21 +245,57 @@ pub(crate) fn evaluate_qwen4_single(
         prefill_chunk,
         free_before_lane,
     );
-    let lane_extra_gdn_slots = if prefill_lane.enabled {
-        prefill_lane.max_concurrent_jobs
-    } else {
-        0
-    };
-    let lane_reserve_bytes = if prefill_lane.enabled {
-        prefill_lane.estimated_vram_reserve_bytes as u64
-    } else {
-        0
-    };
-    let lane_extra_gdn_bytes = (lane_extra_gdn_slots as u64).saturating_mul(gdn_slot_bytes);
-    let base_gdn_bytes = base_gdn_no_lane.saturating_add(lane_extra_gdn_bytes);
-    let free_after_base =
-        free_before_lane.saturating_sub(lane_reserve_bytes.saturating_add(lane_extra_gdn_bytes));
+    Qwen4Base {
+        total_vram_bytes,
+        usable_vram_bytes,
+        estimated_weights_bytes,
+        activation_bytes: runtime_and_scratch_bytes,
+        gdn_bytes: base_gdn_no_lane,
+        free_bytes: free_before_lane,
+        lane: prefill_lane,
+        max_batch,
+        spec_max_batch,
+        max_step_tokens,
+        phys_gdn_slots: phys_gdn_no_lane,
+        num_kv_layers,
+        gdn_slot_bytes,
+        mtp_kv_layers,
+        has_qsa_indexer,
+        has_dflash2,
+    }
+}
 
+#[allow(clippy::too_many_arguments)]
+fn finish_native_qwen4(
+    config: &EngineConfig,
+    model_cfg: &ModelConfig,
+    mtp_steps: usize,
+    (prefix_ratio, qsa_index): CachePolicy,
+    dcp_size: usize,
+    prefill_chunk: usize,
+    pack_probe: Option<OnecwPackProbe>,
+    base: Qwen4Base,
+) -> CandidateEval {
+    let Qwen4Base {
+        total_vram_bytes,
+        usable_vram_bytes,
+        estimated_weights_bytes,
+        activation_bytes,
+        gdn_bytes: base_gdn_bytes,
+        free_bytes: free_after_base,
+        lane: prefill_lane,
+        max_batch,
+        spec_max_batch,
+        max_step_tokens,
+        phys_gdn_slots,
+        num_kv_layers,
+        gdn_slot_bytes,
+        mtp_kv_layers,
+        has_qsa_indexer,
+        has_dflash2,
+    } = base;
+    let num_gdn_layers = model_cfg.num_gdn_layers();
+    let spec_rbuf_nmax = spec_max_batch.max(1);
     let (mut kv_block_bytes, df_kv_bytes) = compute_qwen4_kv_block_bytes(
         config,
         model_cfg,
@@ -201,8 +325,7 @@ pub(crate) fn evaluate_qwen4_single(
         (prefix_gdn_slots.min(16) as u64).saturating_mul(gdn_slot_bytes)
     };
     let gdn_state_bytes = base_gdn_bytes.saturating_add(charged_prefix_bytes);
-    let mut activation_workspace_bytes =
-        runtime_and_scratch_bytes.saturating_add(lane_reserve_bytes);
+    let mut activation_workspace_bytes = activation_bytes;
     let mut avail_kv_bytes = free_after_base.saturating_sub(charged_prefix_bytes);
     let mut exact_avail_kv = free_after_base.saturating_sub(prefix_gdn_budget_bytes);
     let mut num_kv_blocks = avail_kv_bytes.checked_div(kv_block_bytes).unwrap_or(0) as usize;
@@ -210,7 +333,6 @@ pub(crate) fn evaluate_qwen4_single(
 
     // Mirror `qwen4_moe::buffers::alloc_kv_and_gdn_caches` DFlash2 2048 sliding KV ring decoupling
     // when Mini-PD is inactive, PP==1, QSA+GDN are present, and `meta[10]` carries a positive window.
-    let phys_gdn_slots = phys_gdn_no_lane + lane_extra_gdn_slots;
     if has_dflash2
         && df_kv_bytes > 0
         && !prefill_lane.enabled
@@ -348,6 +470,7 @@ fn estimate_qwen4_weights_bytes(
     has_dflash2: bool,
     mtp_kv_layers: usize,
     use_hc: bool,
+    estimate_vision: bool,
 ) -> u64 {
     let tp = config.tp_size.max(1) as f64;
     let pp = config.pp_size.max(1) as f64;
@@ -414,7 +537,8 @@ fn estimate_qwen4_weights_bytes(
     } else {
         0.0
     };
-    let vision_bytes = if (model_cfg.num_experts >= 512 || model_cfg.has_qsa_layers())
+    let vision_bytes = if estimate_vision
+        && (model_cfg.num_experts >= 512 || model_cfg.has_qsa_layers())
         && model_cfg.architecture.contains("ConditionalGeneration")
     {
         856.0 * (MIB as f64)

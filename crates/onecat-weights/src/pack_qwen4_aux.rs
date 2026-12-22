@@ -13,7 +13,9 @@ use std::sync::{Condvar, Mutex, mpsc};
 use anyhow::{Result, bail};
 use serde_json::json;
 
-pub(crate) use self::dflash2::{emit_dflash2_replicated, emit_dflash2_sharded};
+pub(crate) use self::dflash2::{
+    dflash2_config_meta, emit_dflash2_replicated, emit_dflash2_sharded,
+};
 use crate::pack_qwen4::{Qwen4Spec, emit_rep_fp16, emit_rep_raw};
 use crate::safetensors::{bf16_to_fp16_slice, f32_to_fp16_slice};
 use crate::st_reader::{RawSafetensorsStore, RawStDtype};

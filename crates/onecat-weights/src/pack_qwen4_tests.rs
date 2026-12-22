@@ -410,7 +410,11 @@ fn synthetic_qwen4_moe_ple_dflash2_packs_tp2() {
         serde_json::to_vec(&json!({
             "num_hidden_layers": 1, "hidden_size": 16, "intermediate_size": 16,
             "num_attention_heads": 2, "num_key_value_heads": 2, "head_dim": 8,
-            "dflash_config": {"target_layer_ids": [0, 1], "mask_token_id": 248077}
+            "block_size": 8, "sliding_window": 2048,
+            "dflash_config": {
+                "target_layer_ids": [0, 1], "mask_token_id": 248077,
+                "block_size": 4, "sliding_window": 1024
+            }
         }))
         .unwrap(),
     )
@@ -572,6 +576,22 @@ fn synthetic_qwen4_moe_ple_dflash2_packs_tp2() {
         Some("ple_ngram_fp8.bin")
     );
     assert_eq!(f0.tensor("dflash2.config_meta").unwrap().shape, vec![22]);
+    // Preflight must read the draft exactly as this packer records it (`dflash_config` first).
+    let meta: Vec<i32> = f0
+        .read_tensor_bytes("dflash2.config_meta")
+        .unwrap()
+        .unwrap()
+        .chunks_exact(4)
+        .map(|b| i32::from_le_bytes(b.try_into().unwrap()))
+        .collect();
+    let geometry =
+        crate::inspect_qwen4_dflash2_geometry(crate::SourceFormat::Safetensors, &dfdir).unwrap();
+    assert_eq!(geometry, onecat_plan::DFlash2Geometry::from_meta(&meta));
+    assert_eq!(geometry.kv, Some((1, 2, 8)));
+    assert_eq!(
+        (geometry.max_steps, geometry.sliding_window),
+        (Some(3), Some(1024))
+    );
     assert_eq!(
         f1.tensor("dflash2.layers.0.mlp.gate_up_proj.weight")
             .unwrap()

@@ -14,7 +14,7 @@ use crate::config::EngineConfig;
 use crate::model_config::{ModelConfig, ModelFamily};
 use crate::qsa_index::QsaIndexer;
 
-use super::{AccelDecision, SpecAccelPolicy};
+use super::{AccelDecision, AccelerationProfile, SpecAccelPolicy};
 
 const ONECW_MAGIC: &[u8; 8] = b"1CW00001";
 const ONECW_VERSION: u32 = 1;
@@ -54,6 +54,32 @@ pub(crate) struct DrafterPresence {
     pub(crate) has_dspark: bool,
 }
 
+/// Draft fields of `dflash2.config_meta` that size KV and bound K, from a pack or from the draft
+/// source about to be packed.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct DFlash2Geometry {
+    /// `(layers, total KV heads, head dim)`.
+    pub kv: Option<(usize, usize, usize)>,
+    pub sliding_window: Option<i32>,
+    pub max_steps: Option<usize>,
+}
+
+impl DFlash2Geometry {
+    /// Decodes as many leading `config_meta` fields as are present.
+    pub fn from_meta(meta: &[i32]) -> Self {
+        let positive = |i: usize| meta.get(i).copied().filter(|&v| v > 0);
+        let kv = match (positive(0), positive(4), positive(5)) {
+            (Some(l), Some(h), Some(d)) => Some((l as usize, h as usize, d as usize)),
+            _ => None,
+        };
+        Self {
+            kv,
+            sliding_window: positive(10),
+            max_steps: meta.get(6).map(|&b| (b.max(2) as usize - 1).min(7)),
+        }
+    }
+}
+
 /// Read-only `.1cw` manifest summary from `rank0.1cw` used by both speculative routing and
 /// accurate pre-load VRAM budgeting without loading weights onto GPUs.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -61,6 +87,9 @@ pub(crate) struct OnecwPackProbe {
     pub(crate) drafters: DrafterPresence,
     pub(crate) arena_bytes: u64,
     pub(crate) use_hc: bool,
+    pub(crate) main_qsa_layers: usize,
+    pub(crate) mtp_qsa_layers: usize,
+    pub(crate) has_ple: bool,
     pub(crate) qsa_indexer: QsaIndexer,
     pub(crate) mtp_kv_layers: usize,
     pub(crate) has_raw_nvfp4_moe: bool,
@@ -69,6 +98,18 @@ pub(crate) struct OnecwPackProbe {
     pub(crate) df_kv_geom: Option<(usize, usize, usize)>,
     /// Optional DFlash2 sliding window (`meta[10]`) read from `dflash2.config_meta` when >= 44 B.
     pub(crate) df_sliding_window: Option<i32>,
+    /// Maximum draft count encoded by `dflash2.config_meta[6]`.
+    pub(crate) df_max_steps: Option<usize>,
+}
+
+impl OnecwPackProbe {
+    pub(crate) fn dflash2(&self) -> DFlash2Geometry {
+        DFlash2Geometry {
+            kv: self.df_kv_geom,
+            sliding_window: self.df_sliding_window,
+            max_steps: self.df_max_steps,
+        }
+    }
 }
 
 /// Inspects `rank0.1cw`'s 80-byte fixed header + JSON manifest when present to detect actual
@@ -115,6 +156,8 @@ pub(crate) fn probe_onecw_pack(pack_dir: &Path) -> Option<OnecwPackProbe> {
     let mut has_mtp_fc = false;
     let mut has_dspark_meta = false;
     let mut use_hc = false;
+    let mut mtp_qsa = std::collections::BTreeSet::new();
+    let mut has_ple = false;
     // QSA projection rows and norm width by main layer.
     let mut qsa_rows = BTreeMap::<usize, usize>::new();
     let mut qsa_dims = BTreeMap::<usize, usize>::new();
@@ -166,6 +209,13 @@ pub(crate) fn probe_onecw_pack(pack_dir: &Path) -> Option<OnecwPackProbe> {
                 qsa_dims.insert(layer, outer);
             }
         }
+        if let Some((layer, _)) = name
+            .strip_prefix("mtp.layers.")
+            .and_then(|n| n.split_once(".self_attn.indexer.index_qk_proj."))
+        {
+            mtp_qsa.insert(layer);
+        }
+        has_ple |= name.ends_with(".ple.conv1d.weight");
         if let Some(rest) = name.strip_prefix("mtp.layers.")
             && let Some((idx_str, suffix)) = rest.split_once('.')
             && matches!(
@@ -192,7 +242,7 @@ pub(crate) fn probe_onecw_pack(pack_dir: &Path) -> Option<OnecwPackProbe> {
         }
     }
     let has_dflash2 = has_df_meta && has_df_fc;
-    let (df_kv_geom, df_sliding_window) = if has_dflash2
+    let dflash2 = if has_dflash2
         && let Some((off, nbytes)) = df_meta_span
         && let Some(pos) = data_offset.checked_add(off)
     {
@@ -202,20 +252,16 @@ pub(crate) fn probe_onecw_pack(pack_dir: &Path) -> Option<OnecwPackProbe> {
             && file.seek(SeekFrom::Start(pos)).is_ok()
             && file.read_exact(&mut raw[..read_len]).is_ok()
         {
-            let r = |i: usize| i32::from_le_bytes([raw[i], raw[i + 1], raw[i + 2], raw[i + 3]]);
-            let (layers, kv_heads, head_dim) = (r(0), r(16), r(20));
-            let geom = if layers > 0 && kv_heads > 0 && head_dim > 0 {
-                Some((layers as usize, kv_heads as usize, head_dim as usize))
-            } else {
-                None
-            };
-            let win = (read_len >= 44).then(|| r(40)).filter(|&w| w > 0);
-            (geom, win)
+            let meta: Vec<i32> = raw[..read_len]
+                .chunks_exact(4)
+                .map(|b| i32::from_le_bytes([b[0], b[1], b[2], b[3]]))
+                .collect();
+            DFlash2Geometry::from_meta(&meta)
         } else {
-            (None, None)
+            DFlash2Geometry::default()
         }
     } else {
-        (None, None)
+        DFlash2Geometry::default()
     };
     let mtp_kv_layers = mtp_layer_mask.trailing_ones() as usize;
     Some(OnecwPackProbe {
@@ -232,6 +278,9 @@ pub(crate) fn probe_onecw_pack(pack_dir: &Path) -> Option<OnecwPackProbe> {
             ),
         ),
         use_hc,
+        main_qsa_layers: qsa_rows.len(),
+        mtp_qsa_layers: mtp_qsa.len(),
+        has_ple,
         qsa_indexer: QsaIndexer::from_last_layer(
             qsa_rows
                 .last_key_value()
@@ -240,8 +289,9 @@ pub(crate) fn probe_onecw_pack(pack_dir: &Path) -> Option<OnecwPackProbe> {
         mtp_kv_layers,
         has_raw_nvfp4_moe,
         has_fp8_block_moe,
-        df_kv_geom,
-        df_sliding_window,
+        df_kv_geom: dflash2.kv,
+        df_sliding_window: dflash2.sliding_window,
+        df_max_steps: dflash2.max_steps,
     })
 }
 
@@ -268,11 +318,7 @@ pub(crate) fn resolve_drafter_presence(
     config: &EngineConfig,
     model_cfg: &ModelConfig,
 ) -> DrafterPresence {
-    let pack_dir = if !config.pack_dir.as_os_str().is_empty() {
-        config.pack_dir.as_path()
-    } else {
-        model_cfg.sources.pack_dir.as_path()
-    };
+    let pack_dir = config.effective_pack_dir(model_cfg);
     let onecw = probe_onecw_drafters(pack_dir);
     let pack_meta = ModelConfig::pack_metadata(pack_dir);
     let meta_has_dflash2 = pack_meta
@@ -392,6 +438,27 @@ fn spec_mode_label(config: &EngineConfig, model_cfg: &ModelConfig, k: usize) -> 
         format!("dynamic K<={k}")
     } else {
         format!("fixed K={k}")
+    }
+}
+
+impl AccelerationProfile {
+    /// Restates Axis 5 for the draft width the KV backend admits, so the policy text and every
+    /// reported K agree.
+    pub(crate) fn limit_draft_steps(
+        &mut self,
+        config: &EngineConfig,
+        model_cfg: &ModelConfig,
+        steps: usize,
+    ) {
+        if steps == self.spec_draft_steps {
+            return;
+        }
+        let config = EngineConfig {
+            mtp_steps: steps,
+            ..config.clone()
+        };
+        let drafter = resolve_drafter_presence(&config, model_cfg);
+        (self.spec, self.spec_draft_steps) = resolve_spec(&config, model_cfg, false, drafter);
     }
 }
 

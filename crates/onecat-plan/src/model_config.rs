@@ -92,6 +92,8 @@ pub struct ModelConfig {
     pub qsa_indexer: crate::QsaIndexer,
     #[serde(default)]
     pub has_dflash2: bool,
+    #[serde(skip)] // Set only while planning ahead of the pack; a pack carries its own.
+    pub external_dflash2: Option<crate::DFlash2Geometry>,
     pub family: ModelFamily,
     pub architecture: String,
     pub model_type: String,
@@ -424,8 +426,7 @@ impl ModelConfig {
             .or_else(|| root.get("mtp_num_hidden_layers"))
             .or_else(|| root.get("num_nextn_predict_layers"))
             .and_then(|v| v.as_u64())
-            .map(|v| v as usize)
-            .unwrap_or(0);
+            .map_or(0, |v| v as usize);
         if mtp_num_hidden_layers == 0
             && let Some(mc) = root.get("mtp_config").or_else(|| text.get("mtp_config"))
         {
@@ -460,6 +461,7 @@ impl ModelConfig {
             sources: Arc::default(),
             qsa_indexer: Default::default(),
             has_dflash2: false,
+            external_dflash2: None,
             family,
             architecture,
             model_type,
@@ -542,10 +544,6 @@ impl ModelConfig {
             .iter()
             .filter(|&&k| k == LayerKind::LinearAttention)
             .count()
-    }
-
-    pub fn has_qsa_layers(&self) -> bool {
-        self.layer_types.contains(&LayerKind::QsaAttention)
     }
 
     pub fn gdn_qkv_dim(&self) -> usize {

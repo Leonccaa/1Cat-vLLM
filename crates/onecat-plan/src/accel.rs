@@ -18,7 +18,7 @@ use crate::model_config::{ModelConfig, ModelFamily, QuantScheme};
 #[path = "accel_spec.rs"]
 mod accel_spec;
 
-pub use accel_spec::pack_has_dflash2;
+pub use accel_spec::{DFlash2Geometry, pack_has_dflash2};
 pub(crate) use accel_spec::{OnecwPackProbe, probe_onecw_pack, spec_dynamic_active};
 
 macro_rules! impl_display_from_as_str {

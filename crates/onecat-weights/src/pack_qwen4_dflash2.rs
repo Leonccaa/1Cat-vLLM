@@ -12,11 +12,8 @@ use crate::pack_qwen4::{
 use crate::st_reader::RawSafetensorsStore;
 use crate::stream_writer::StreamingOnecwWriter;
 
-pub(crate) fn emit_dflash2_replicated(
-    writers: &mut [StreamingOnecwWriter],
-    df_store: &RawSafetensorsStore,
-    df_cfg: &Value,
-) -> Result<()> {
+/// `dflash2.config_meta` of a Qwen4 Safetensors pack; preflight reads the draft through it too.
+pub(crate) fn dflash2_config_meta(df_cfg: &Value) -> Result<Vec<i32>> {
     let df_layers = req_u(df_cfg, "num_hidden_layers")?;
     let dcfg = df_cfg.get("dflash_config").unwrap_or(df_cfg);
     let cfg_u = |k: &str| opt_u(dcfg, k).or_else(|| opt_u(df_cfg, k));
@@ -75,6 +72,16 @@ pub(crate) fn emit_dflash2_replicated(
         .filter(|t| t.is_finite() && *t > 0.0);
     meta.push(i32::from(is_causal));
     meta.push(rope_theta.map_or(0i32, |t| (t as f32).to_bits() as i32));
+    Ok(meta)
+}
+
+pub(crate) fn emit_dflash2_replicated(
+    writers: &mut [StreamingOnecwWriter],
+    df_store: &RawSafetensorsStore,
+    df_cfg: &Value,
+) -> Result<()> {
+    let df_layers = req_u(df_cfg, "num_hidden_layers")?;
+    let meta = dflash2_config_meta(df_cfg)?;
     let meta_bytes: Vec<u8> = meta.iter().flat_map(|v| v.to_le_bytes()).collect();
     emit_rep_raw(
         writers,

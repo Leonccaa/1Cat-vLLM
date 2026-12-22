@@ -1340,6 +1340,7 @@ name = "onecat-plan"
 version = "2.0.1"
 dependencies = [
  "anyhow",
+ "onecat-hostkv",
  "onecat-ops",
  "serde",
  "serde_json",

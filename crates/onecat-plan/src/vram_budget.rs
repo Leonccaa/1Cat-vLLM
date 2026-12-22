@@ -8,7 +8,7 @@ use anyhow::Result;
 use onecat_ops::DeviceInfo;
 use tracing::info;
 
-use crate::accel::{OnecwPackProbe, SpecAccelPolicy, probe_onecw_pack};
+use crate::accel::{OnecwPackProbe, SpecAccelPolicy};
 use crate::capacity::{VramBudget, extra_mtp_kv_layers};
 use crate::config::{EngineConfig, KvCodecKind};
 use crate::lane::PrefillLanePlan;
@@ -19,7 +19,7 @@ use crate::qsa_index::QsaIndexMode;
 use crate::qwen4_budget::evaluate_qwen4_single;
 
 pub const DEFAULT_AUTO_MAX_CONCURRENCY: usize = 64;
-const AUTO_CONCURRENCY_TIERS: [usize; 7] = [64, 32, 16, 8, 4, 2, 1];
+pub(crate) const AUTO_CONCURRENCY_TIERS: [usize; 7] = [64, 32, 16, 8, 4, 2, 1];
 pub(crate) const GIB: u64 = 1024 * 1024 * 1024;
 pub(crate) const MIB: u64 = 1024 * 1024;
 pub(crate) const TIGHT_POST_BASE_BYTES: u64 = 6 * GIB;
@@ -65,14 +65,8 @@ pub(crate) fn resolve_budget_and_concurrency(
     dcp_size: usize,
     total_vram_bytes: u64,
     free_vram_bytes: u64,
+    pack_probe: Option<OnecwPackProbe>,
 ) -> Result<BudgetResolution> {
-    let pack_dir = if !config.pack_dir.as_os_str().is_empty() {
-        config.pack_dir.as_path()
-    } else {
-        model_cfg.sources.pack_dir.as_path()
-    };
-    let pack_probe = probe_onecw_pack(pack_dir);
-
     if config.max_concurrency > 0 {
         let eval = evaluate_for_concurrency(
             config,

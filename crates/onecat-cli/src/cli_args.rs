@@ -95,6 +95,7 @@ impl SchedulerCliArgs {
                 self.short_prompt_chunk,
                 self.short_prompt_threshold,
             )?,
+            hostkv_ram_gb: None,
             pcie_prefill_lane: self.pcie_prefill_lane,
         };
         cfg.validate()?;
