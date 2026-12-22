@@ -35,22 +35,26 @@ use crate::request::GenerateRequest;
 /// Pinned staging of each direction, two halves.
 const STAGING_BYTES: usize = 2 * SNAPSHOT_HALF_BYTES as usize;
 
-/// Start both copy threads of this rank, with `payload_bytes` of pageable records.
+/// Copy settings of all ranks, each with `payload_bytes` of pageable records. Every call makes
+/// a new turn, so two engines never wait for each other.
+pub(super) fn config(payload_bytes: usize, serial_save: bool) -> HostKvSnapshotConfig {
+    HostKvSnapshotConfig {
+        staging_bytes_per_direction: STAGING_BYTES,
+        payload_cap_bytes: payload_bytes,
+        save_turn: serial_save.then(Arc::default),
+    }
+}
+
+/// Start both copy threads of this rank.
 pub(super) fn start(
     runner: &mut dyn ModelRunner,
     sess: &Session,
-    payload_bytes: usize,
+    config: HostKvSnapshotConfig,
 ) -> Result<()> {
     runner
         .hostkv_snapshot()
         .context("this model has no Host KV prefix checkpoints")?
-        .start(
-            sess,
-            HostKvSnapshotConfig {
-                staging_bytes_per_direction: STAGING_BYTES,
-                payload_cap_bytes: payload_bytes,
-            },
-        )
+        .start(sess, config)
         .context("start Host KV prefix copies")
 }
 

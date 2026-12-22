@@ -1,6 +1,10 @@
 // SPDX-License-Identifier: LicenseRef-MITNC-1.0
 // Copyright (c) 2025-2026 1CatAI and contributors
 
+use std::sync::atomic::AtomicUsize;
+use std::thread::JoinHandle;
+use std::time::Duration;
+
 use super::super::store::{Kind, PageShape, SnapshotStore, zeroed};
 use super::*;
 
@@ -327,5 +331,133 @@ fn restore_cancelled_during_first_stage_does_not_issue_dma() {
             assert_eq!(timing.copies, 0);
             assert!(dma.mem.iter().all(|&b| b == 0xee));
         }
+    }
+}
+
+type Turn = Option<Arc<Mutex<()>>>;
+
+/// A rank whose copies take real time. `busy` counts the ranks of one engine that copy now.
+struct Rank {
+    model: Model,
+    turn: Turn,
+    busy: Arc<[AtomicUsize; 2]>, // now, most at once
+    copying: bool,
+}
+
+impl Dma for Rank {
+    type Ready = ();
+    fn turn(&self) -> Turn {
+        self.turn.clone()
+    }
+    fn after(&mut self, _: &()) -> Result<()> {
+        Ok(())
+    }
+    fn d2h(&mut self, stage: usize, g: DeviceMutPtr, n: usize) -> Result<()> {
+        if !std::mem::replace(&mut self.copying, true) {
+            let now = self.busy[0].fetch_add(1, Ordering::SeqCst) + 1;
+            self.busy[1].fetch_max(now, Ordering::SeqCst);
+        }
+        self.model.d2h(stage, g, n)
+    }
+    fn h2d(&mut self, g: DeviceMutPtr, stage: usize, n: usize) -> Result<()> {
+        self.model.h2d(g, stage, n)
+    }
+    fn sync(&mut self, staging: &mut [u8]) -> Result<()> {
+        if std::mem::take(&mut self.copying) {
+            std::thread::sleep(Duration::from_millis(1));
+            self.busy[0].fetch_sub(1, Ordering::SeqCst);
+        }
+        self.model.sync(staging)
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum End {
+    Complete,
+    Enqueue,
+    Sync,
+    Cancel,
+}
+
+/// One rank's save of ten full chunks and a short one. Checks its result and its bytes.
+fn save(rank: usize, turn: &Turn, busy: &Arc<[AtomicUsize; 2]>, end: End) -> JoinHandle<()> {
+    const HALF: usize = 4096;
+    let (turn, busy) = (turn.clone(), busy.clone());
+    std::thread::spawn(move || {
+        let bytes = 10 * HALF + 77;
+        let src: Vec<u8> = (0..bytes).map(|i| (i * 7 + i / 251 + rank) as u8).collect();
+        let state = PageShape::new(bytes, 1).unwrap();
+        let mut store = SnapshotStore::new(state, state, 1 << 30).unwrap();
+        for (kind, n, bytes) in store.reserve(1, 0).unwrap().slabs {
+            store.add_slab(kind, n, zeroed(bytes).unwrap());
+        }
+        let mut slabs = SlabSet::default();
+        slabs.add(store.take(Kind::State, 1).unwrap().remove(0).slab);
+        let mut model = Model::new(src.clone());
+        model.fail_issue = (end == End::Enqueue).then_some(2);
+        model.fail_sync = end == End::Sync;
+        let segment = Segment {
+            gpu: gpu(0),
+            slab: 0,
+            off: 0,
+            bytes,
+            index: false,
+        };
+        let result = Pipe {
+            dma: &mut Rank {
+                model,
+                turn,
+                busy,
+                copying: false,
+            },
+            staging: &mut vec![0; 2 * HALF],
+            slabs: &slabs,
+            saving: true,
+            cancelled: &AtomicBool::new(end == End::Cancel),
+            timing: &mut HostKvSnapshotTiming::default(),
+            bytes: 0,
+        }
+        .run([segment].into_iter());
+        match (end, result) {
+            (End::Complete, Ok(n)) => {
+                assert_eq!(n, bytes as u64);
+                assert_eq!(slabs.get(0).unwrap().read()[..bytes], src);
+            }
+            (End::Enqueue, Err(PipeError::Drained(_)))
+            | (End::Sync, Err(PipeError::Fatal(_)))
+            | (End::Cancel, Err(PipeError::Cancelled)) => {}
+            (end, _) => panic!("rank {rank}: wrong result for {end:?}"),
+        }
+    })
+}
+
+#[test]
+fn cancelled_save_does_not_start_dma_when_its_turn_arrives() {
+    let busy = Arc::default();
+    save(0, &Some(Arc::default()), &busy, End::Cancel)
+        .join()
+        .unwrap();
+    assert_eq!(busy[1].load(Ordering::SeqCst), 0);
+}
+
+#[test]
+fn ranks_with_a_turn_copy_one_at_a_time_and_all_finish() {
+    let most = |turn: &Turn, end| {
+        let busy = Arc::default();
+        // Rank 1 may end early. The others still get their turns.
+        let ranks: Vec<_> = (0..4)
+            .map(|r| save(r, turn, &busy, if r == 1 { end } else { End::Complete }))
+            .collect();
+        ranks.into_iter().for_each(|r| r.join().unwrap());
+        assert_eq!(busy[0].load(Ordering::SeqCst), 0);
+        busy[1].load(Ordering::SeqCst)
+    };
+    assert!(
+        most(&None, End::Complete) > 1,
+        "the copies never overlapped"
+    );
+    let turn = Some(Arc::default());
+    for end in [End::Complete, End::Enqueue, End::Sync, End::Cancel] {
+        assert_eq!(most(&turn, end), 1, "{end:?}");
     }
 }

@@ -17,6 +17,8 @@ mod pipe;
 #[path = "hostkv_snapshot_store.rs"]
 mod store;
 
+use std::sync::{Arc, Mutex};
+
 use anyhow::Result;
 use onecat_ops::{DeviceMutPtr, OnecatStream, Session};
 
@@ -60,12 +62,14 @@ pub struct HostKvSnapshotLayout {
     pub index_page_bytes: usize,
 }
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Debug)]
 pub struct HostKvSnapshotConfig {
     /// Pinned staging of each direction, used as two halves.
     pub staging_bytes_per_direction: usize,
     /// Retained pageable payload, including holes and padding.
     pub payload_cap_bytes: usize,
+    /// Shared by the ranks of one engine that copy saves to the host one at a time.
+    pub save_turn: Option<Arc<Mutex<()>>>,
 }
 
 /// Upper bound of pageable RAM above `payload_cap_bytes` while records are repacked.

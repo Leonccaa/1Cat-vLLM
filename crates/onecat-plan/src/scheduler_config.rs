@@ -196,6 +196,9 @@ pub struct SchedulerPolicyConfig {
     /// with automatic sizing, and a positive value also caps it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub hostkv_ram_gb: Option<f64>,
+    /// Ranks take turns to copy Host KV prefix saves to host RAM.
+    #[serde(default)]
+    pub hostkv_serial_save: bool,
     /// Plan a compact PCIe lane subject to live transport verification.
     #[serde(default)]
     pub pcie_prefill_lane: bool,
@@ -232,6 +235,7 @@ impl Default for SchedulerPolicyConfig {
             prefill_lane: true,
             short_prompt_chunking: None,
             hostkv_ram_gb: None,
+            hostkv_serial_save: false,
             pcie_prefill_lane: false,
         }
     }
@@ -285,6 +289,9 @@ impl SchedulerPolicyConfig {
             && !(0.0..=MAX_HOSTKV_RAM_GB).contains(&gb)
         {
             bail!("--hostkv-ram-gb must be in [0, {MAX_HOSTKV_RAM_GB}] GiB, 0 = auto (got {gb})");
+        }
+        if self.hostkv_serial_save && !self.is_hostkv() {
+            bail!("--hostkv-serial-save requires --kv-backend hostkv");
         }
         Ok(())
     }

@@ -163,6 +163,7 @@ impl Rig {
         let cfg = HostKvSnapshotConfig {
             staging_bytes_per_direction: 2 * HALF,
             payload_cap_bytes: 256 << 20,
+            save_turn: None,
         };
         let (tx, replies) = channel();
         Ok(Self {

@@ -179,7 +179,10 @@ pub(super) type CreateLaneReplyTx =
 pub(super) enum WorkerCmd {
     Adapter(super::lora::Update),
     /// Start the empty prefix store with the common post-capture budget.
-    StartHostKv(usize, std_mpsc::Sender<Result<()>>),
+    StartHostKv(
+        onecat_models::HostKvSnapshotConfig,
+        std_mpsc::Sender<Result<()>>,
+    ),
     /// Hands Host KV prefix work to the copy threads. Has no `WorkerResult`.
     History(super::history_io::HistoryCmd),
     /// Cumulative counters only, read once when both paths have become idle.

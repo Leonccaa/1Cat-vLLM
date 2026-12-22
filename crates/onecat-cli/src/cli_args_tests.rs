@@ -681,6 +681,35 @@ fn kv_backend_flags_cover_every_hicache_entry_point() {
 }
 
 #[test]
+fn serial_saves_need_the_hostkv_backend() {
+    let hostkv = ["--kv-backend", "hostkv"];
+    for command in ["plan", "bench", "serve"] {
+        for (backend, on) in [(&hostkv[..], false), (&hostkv, true), (&[], true)] {
+            let flag = on.then_some("--hostkv-serial-save");
+            let args = ["onecat", command, "--model", "m"].into_iter();
+            let args = args.chain(backend.iter().copied()).chain(flag);
+            let scheduler = match Cli::try_parse_from(args).unwrap().command {
+                Commands::Plan { scheduler, .. }
+                | Commands::Bench { scheduler, .. }
+                | Commands::Serve { scheduler, .. } => scheduler,
+                other => panic!("unexpected {other:?}"),
+            };
+            match scheduler.into_policy_config_with_hicache(None) {
+                Ok(policy) => assert_eq!(
+                    (policy.hostkv_serial_save, policy.is_hostkv()),
+                    (on, true),
+                    "{command}"
+                ),
+                Err(error) => {
+                    assert!(backend.is_empty());
+                    assert!(error.to_string().contains("requires --kv-backend hostkv"));
+                }
+            }
+        }
+    }
+}
+
+#[test]
 fn pcie_prefill_lane_is_opt_in_on_every_scheduler_command() {
     for cmd in ["plan", "bench", "serve"] {
         assert!(!scheduler_policy_of(cmd, &[]).unwrap().pcie_prefill_lane);

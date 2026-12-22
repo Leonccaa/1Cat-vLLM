@@ -52,6 +52,11 @@ pub(crate) struct SchedulerCliArgs {
     /// Host RAM cap in GiB for `--kv-backend hostkv`, all ranks together (omitted or 0: auto).
     #[arg(long)]
     pub(crate) hostkv_ram_gb: Option<f64>,
+    /// Copy Host KV prefix saves to RAM from one GPU at a time. Needs `--kv-backend hostkv`.
+    /// Helps where concurrent GPU-to-host copies slow each other down. Slower where every GPU
+    /// has its own path to the host.
+    #[arg(long)]
+    pub(crate) hostkv_serial_save: bool,
     /// QSA page index storage: `replicated-fp16` (default), `sharded-fp16`, or `sharded-int8`.
     /// Shards need TP2 or TP4 and free index VRAM for KV. INT8 also rounds the index.
     #[arg(long, default_value = "replicated-fp16")]
@@ -118,6 +123,7 @@ impl SchedulerCliArgs {
                 self.short_prompt_threshold,
             )?,
             hostkv_ram_gb,
+            hostkv_serial_save: self.hostkv_serial_save,
             pcie_prefill_lane: self.pcie_prefill_lane,
         };
         cfg.validate()?;

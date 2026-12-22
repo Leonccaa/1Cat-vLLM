@@ -188,6 +188,49 @@ fn booted() -> (Arc<HostKvFitTable>, SM70ExecutionPlan) {
 #[path = "hostkv_fit_lane_tests.rs"]
 mod lane;
 
+/// The boot, then a wake after sleep: one turn for the ranks of an engine, a new one each time.
+#[test]
+fn serial_saves_share_one_turn_per_engine_and_survive_sleep() {
+    let mut turns = Vec::new();
+    for serial in [true, true, false] {
+        let mut boot = boot_plan();
+        boot.scheduler.hostkv_serial_save = serial;
+        let table = HostKvFitTable::for_plan(&boot).unwrap();
+        let mem = with_room(&boot, device_bytes(&boot, 300, 0));
+        for _ in 0..2 {
+            let plan = load_all(&table, mem, HOST).remove(0).unwrap().1;
+            capture_all(&table, captured(&plan));
+            let (txs, workers): (Vec<_>, Vec<_>) = (0..RANKS)
+                .map(|_| {
+                    let (tx, commands) = mpsc::channel();
+                    let worker = thread::spawn(move || match commands.recv().unwrap() {
+                        WorkerCmd::StartHostKv(config, reply) => {
+                            reply.send(Ok(())).unwrap();
+                            config.save_turn
+                        }
+                        _ => panic!("unexpected command"),
+                    });
+                    (tx, worker)
+                })
+                .unzip();
+            let plan = table.activate(&mut [], &txs).unwrap();
+            assert_eq!(plan.scheduler.hostkv_serial_save, serial);
+            let got: Vec<_> = workers.into_iter().map(|w| w.join().unwrap()).collect();
+            if serial {
+                let first = got[0].clone().unwrap();
+                let shared = |turn: &Option<_>| Arc::ptr_eq(turn.as_ref().unwrap(), &first);
+                assert!(got.iter().all(shared));
+                turns.push(first);
+            } else {
+                assert!(got.iter().all(Option::is_none));
+            }
+        }
+    }
+    for (i, turn) in turns.iter().enumerate() {
+        assert!(turns[..i].iter().all(|other| !Arc::ptr_eq(other, turn)));
+    }
+}
+
 #[test]
 fn other_backends_have_no_table() {
     let mut plan = boot_plan();

@@ -6,8 +6,8 @@
 //! The staging area is split in two halves. While DMA fills or drains one half, the copy
 //! thread moves the other half between staging and storage.
 
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Instant;
 
 use anyhow::{Context, Result};
@@ -159,6 +159,11 @@ impl<I: Iterator<Item = Segment>> Cursor<I> {
 pub(crate) trait Dma: Send + 'static {
     type Ready: Send + 'static;
 
+    /// Held from the first copy of a saved chunk until the stream is empty again.
+    fn turn(&self) -> Option<Arc<Mutex<()>>> {
+        None
+    }
+
     /// Wait on this thread for the batch's dependency. A stream that waits instead could
     /// hold back unrelated streams that share its hardware queue.
     fn after(&mut self, ready: &Self::Ready) -> Result<()>;
@@ -295,7 +300,21 @@ impl<D: Dma> Pipe<'_, D> {
         };
         let mut cpu = dma.clone();
         let mut i = 0;
-        if self.saving {
+        if self.saving
+            && let Some(turn) = self.dma.turn()
+        {
+            // No host copy under the lock: the other ranks use the bus meanwhile. An engine
+            // saves one batch at a time, so a rank waits at most for the rest of that batch.
+            while dma.has_next() {
+                let held = turn.lock().unwrap_or_else(PoisonError::into_inner);
+                self.stop_if_cancelled()?;
+                self.issue(dma.pieces(half), 0)?;
+                self.wait()?;
+                drop(held);
+                self.stop_if_cancelled()?;
+                self.host_copy(cpu.pieces(half), 0)?;
+            }
+        } else if self.saving {
             // The DMA of chunk i + 1 overlaps the host copy of chunk i.
             if dma.has_next() {
                 self.issue(dma.pieces(half), 0)?;

@@ -13,6 +13,7 @@
 
 use std::sync::{Arc, Barrier, mpsc};
 
+use super::history_io;
 use super::types::{RankInitReport, WorkerCmd};
 
 use anyhow::{Context, Result, bail, ensure};
@@ -301,6 +302,7 @@ impl State {
             extra_slots = budget.extra_slots,
             host_pages_per_rank = budget.host_pages,
             snapshot_bytes_per_rank = budget.snapshot_bytes,
+            serial_save = self.plan.scheduler.hostkv_serial_save,
             "Host KV plan holds on all ranks"
         );
         Ok(())
@@ -411,11 +413,13 @@ impl HostKvFitTable {
         reports: &mut [RankInitReport],
         workers: &[mpsc::Sender<WorkerCmd>],
     ) -> Result<SM70ExecutionPlan> {
+        let serial = self.0.lock().plan.scheduler.hostkv_serial_save;
         self.finish(probe_hostkv_budget, |budget| {
+            let copies = history_io::config(budget.snapshot_bytes, serial);
             let (tx, rx) = mpsc::channel();
             for worker in workers {
                 worker
-                    .send(WorkerCmd::StartHostKv(budget.snapshot_bytes, tx.clone()))
+                    .send(WorkerCmd::StartHostKv(copies.clone(), tx.clone()))
                     .map_err(|_| anyhow::anyhow!("Host KV worker stopped before startup"))?;
             }
             drop(tx);

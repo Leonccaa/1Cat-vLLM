@@ -3,7 +3,7 @@
 
 //! CUDA stream behind each copy direction.
 
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use anyhow::Result;
 use onecat_ops::{DeviceMutPtr, Event, OnecatStream, PinnedBuf, Session, Stream, mem};
@@ -20,10 +20,15 @@ pub(crate) type DeviceSnapshotIo = SnapshotIo<Event>;
 struct StreamDma {
     stream: Stream,
     staging: DeviceMutPtr,
+    turn: Option<Arc<Mutex<()>>>,
 }
 
 impl Dma for StreamDma {
     type Ready = Event;
+
+    fn turn(&self) -> Option<Arc<Mutex<()>>> {
+        self.turn.clone()
+    }
 
     fn after(&mut self, ready: &Event) -> Result<()> {
         Ok(ready.sync()?)
@@ -60,15 +65,21 @@ impl DeviceSnapshotIo {
         source: Arc<dyn SnapshotSource>,
         cfg: HostKvSnapshotConfig,
     ) -> Result<Self> {
-        let lane = || -> Result<_> {
+        let lane = |turn| -> Result<_> {
             let staging = PinnedBuf::<u8>::zeroed(cfg.staging_bytes_per_direction)?;
             let dma = StreamDma {
                 stream: Stream::new(sess, false)?,
                 staging: staging.as_device_mut_ptr(),
+                turn,
             };
             Ok((dma, staging))
         };
-        Self::new(source, cfg.payload_cap_bytes, lane()?, lane()?)
+        Self::new(
+            source,
+            cfg.payload_cap_bytes,
+            lane(cfg.save_turn)?,
+            lane(None)?,
+        )
     }
 
     /// Record the dependency on `ready` and queue the batch. `io` is `None` when the rank

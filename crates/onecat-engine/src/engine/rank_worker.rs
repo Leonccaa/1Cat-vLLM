@@ -121,11 +121,11 @@ pub(super) fn rank_worker_main(
                     stream,
                 );
             }
-            WorkerCmd::StartHostKv(payload, reply) => {
+            WorkerCmd::StartHostKv(config, reply) => {
                 let result = active
                     .as_mut()
                     .context("host KV runner not loaded")
-                    .and_then(|st| history_io::start(st.runner.as_mut(), &ctx.sess, payload));
+                    .and_then(|st| history_io::start(st.runner.as_mut(), &ctx.sess, config));
                 let _ = reply.send(result);
             }
             WorkerCmd::HostKvTraffic(reply) => {
