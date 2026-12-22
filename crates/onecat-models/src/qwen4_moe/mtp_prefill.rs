@@ -14,6 +14,7 @@ use onecat_ops::{
 use crate::StepInput;
 
 use super::super::Qwen4MoeRank;
+use super::super::kv_view::KvLayerRef;
 use super::super::linear::linear_forward_fast;
 use super::super::mtp_weights::{Qwen4MtpInputProj, Qwen4MtpShared, Qwen4MtpStepScratchRef};
 use super::super::shared::Qwen4ExecView;
@@ -156,14 +157,8 @@ impl Qwen4ExecView<'_> {
         )?;
 
         let li = attn.kv_layer_idx;
-        let kv = &mtp.kv_arena.layers[li];
-        let ks = DeviceMutPtr::from_opt_buf(kv.k_scales.as_ref());
-        let vs = DeviceMutPtr::from_opt_buf(kv.v_scales.as_ref());
-        let kv_slot_mapping = if let Some(dcp) = self.dcp {
-            dcp.map_slots(slot_mapping_ptr, num_tokens, &mtp.kv_arena, stream)?
-        } else {
-            slot_mapping_ptr
-        };
+        let layer = KvLayerRef::mtp(&mtp.kv_arena, li);
+        let kv_w = self.begin_kv_write(layer, slot_mapping_ptr, num_tokens, stream)?;
 
         ops_attn::qk_norm_rope_kv_write(
             &OnecatQkNormRopeKvDesc {
@@ -172,11 +167,11 @@ impl Qwen4ExecView<'_> {
                 k_norm_w: attn.k_norm_w.as_ptr(),
                 cos_sin_cache: sh.cos_sin_cache.as_ptr(),
                 positions: rope_positions_ptr.as_typed_ptr::<i32>(),
-                slot_mapping: kv_slot_mapping.as_typed_ptr::<i32>(),
-                k_cache: kv.k_cache.as_mut_ptr(),
-                v_cache: kv.v_cache.as_mut_ptr(),
-                k_scales: ks.as_mut_ptr(),
-                v_scales: vs.as_mut_ptr(),
+                slot_mapping: kv_w.slots.as_typed_ptr::<i32>(),
+                k_cache: kv_w.bases.k.as_mut_ptr(),
+                v_cache: kv_w.bases.v.as_mut_ptr(),
+                k_scales: kv_w.bases.k_scales.as_mut_ptr(),
+                v_scales: kv_w.bases.v_scales.as_mut_ptr(),
                 num_tokens,
                 num_kv_heads: sh.local_kv_heads,
                 head_dim: sh.head_dim,
@@ -233,7 +228,8 @@ impl Qwen4ExecView<'_> {
                 stream,
             )?;
         }
-        Ok(())
+        self.finish_kv_write(layer, slot_mapping_ptr, num_tokens, kv_w.tiered, stream)?;
+        self.end_hostkv_segment(stream)
     }
 
     /// Phase 2 of the 1-layer MTP prefill fast path: runs `q_proj` (+ `q_gate_proj`), Q-only
@@ -405,7 +401,8 @@ impl Qwen4ExecView<'_> {
             ws_ptr,
             ws_bytes,
             stream,
-        )
+        )?;
+        self.end_hostkv_segment(stream)
     }
 }
 
@@ -502,7 +499,9 @@ impl Qwen4MoeRank {
             {
                 let mtp = self.mtp_ref()?;
                 let mtp_sc = mtp.step_scratch_ref();
-                self.exec_view(false).run_mtp_prefill_kv_only(
+                let mut view = self.exec_view(false);
+                view.prefill = true;
+                view.run_mtp_prefill_kv_only(
                     sess,
                     comm,
                     &mtp.shared,

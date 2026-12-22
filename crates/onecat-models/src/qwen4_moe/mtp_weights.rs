@@ -473,9 +473,15 @@ pub(super) fn init_mtp_state(
     };
 
     // Dedicated MTP PagedKvArena matching target's block_table, DCP sharding & KV codec!
+    // Host KV holds the pages in its own pool and only needs the arena's geometry here.
+    let native_layers = if plan.high_capacity.is_some() {
+        0
+    } else {
+        num_layers
+    };
     let kv_arena = PagedKvArena::alloc_dcp(
         sess,
-        num_layers,
+        native_layers,
         total_kv_blocks,
         block_size as usize,
         local_kv_heads as usize,

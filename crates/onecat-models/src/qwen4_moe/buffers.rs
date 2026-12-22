@@ -5,8 +5,7 @@
 use anyhow::{Result, bail};
 use onecat_ops::mem as ops_mem;
 use onecat_ops::{DeviceBuffer, DeviceMutPtr, DevicePtr, OnecatQuantLayout, OnecatStream, Session};
-use onecat_plan::{KvCodecKind, QsaIndexLayout, SM70ExecutionPlan};
-use onecat_weights::WeightArena;
+use onecat_plan::{KvCodecKind, SM70ExecutionPlan};
 use tracing::info;
 
 use crate::blocks::gdn_pool::prefix_slots_with_ratio;
@@ -16,6 +15,8 @@ use crate::blocks::{
 };
 
 use super::Qwen4MoeRank;
+use super::high_capacity::{HostKvLoad, Qwen4HostKv};
+use super::load_shape::LoadShape;
 use super::tiered_kv::alloc_qwen4_kv_arena_and_tiered;
 use super::types::{MoeExpertFormat, MoeOrDenseMlp, Qwen4Layer};
 
@@ -140,17 +141,14 @@ pub(super) fn df_kv_buffer_layout(
 }
 
 pub(super) struct KvAndGdnCaches {
-    pub df_ring: Option<super::dflash2_ring::Layout>,
-    pub(super) workspace_bytes: usize,
+    pub(super) kv: KvPlacement,
     pub(super) qsa_ring_slot_bytes: usize,
-    pub(super) total_virtual_blocks: usize,
-    pub(super) kv_arena: PagedKvArena,
-    pub(super) tiered_kv: Option<TieredKvShared>,
     pub(super) gdn_pool: HybridGdnPool,
     pub(super) k_idx_caches: Vec<DeviceBuffer>,
     pub(super) qsa_raw_k_rings: Vec<DeviceBuffer>,
 }
 
+#[derive(Clone)]
 pub(super) struct Qwen4KvBudgetArgs {
     pub usable_vram_bytes: usize,
     pub total_vram_bytes: usize,
@@ -232,6 +230,22 @@ pub(super) fn compute_qwen4_gdn_slots(
     (usable, phys)
 }
 
+/// Per-rank conv and SSM bytes of one GDN layer's state slot.
+fn gdn_layer_slot_bytes(a: &Qwen4KvBudgetArgs) -> (usize, usize) {
+    let qkv_local =
+        2 * a.gdn_k_heads_local * a.gdn_k_head_dim + a.gdn_v_heads_local * a.gdn_v_head_dim;
+    (
+        qkv_local * a.gdn_conv_kernel.saturating_sub(1) * 2,
+        a.gdn_v_heads_local * a.gdn_k_head_dim * a.gdn_v_head_dim * 4,
+    )
+}
+
+/// Per-rank bytes of one GDN state slot over all layers.
+pub(super) fn gdn_slot_bytes(a: &Qwen4KvBudgetArgs) -> usize {
+    let (conv, ssm) = gdn_layer_slot_bytes(a);
+    a.num_gdn_layers * (conv + ssm)
+}
+
 /// Computes exact per-rank Qwen4-MoE / Qwen3.5-MoE KV block capacity from actual arena,
 /// decoupled physical GDN pool, dynamic GDN prefix pool, DCP scratch, activation/prepack
 /// buffers, and multi-tier runtime graph headroom.
@@ -259,9 +273,8 @@ pub(super) fn compute_qwen4_kv_budget(a: &Qwen4KvBudgetArgs) -> Qwen4KvBudgetRes
     // Exact base physical GDN pool VRAM (decoupled active + 1 dummy + 3-in-1 replay).
     let gdn_qkv_local =
         2 * a.gdn_k_heads_local * a.gdn_k_head_dim + a.gdn_v_heads_local * a.gdn_v_head_dim;
-    let gdn_conv_slot = gdn_qkv_local * a.gdn_conv_kernel.saturating_sub(1) * 2;
-    let gdn_ssm_slot = a.gdn_v_heads_local * a.gdn_k_head_dim * a.gdn_v_head_dim * 4;
-    let gdn_slot_bytes = a.num_gdn_layers * (gdn_conv_slot + gdn_ssm_slot);
+    let (gdn_conv_slot, gdn_ssm_slot) = gdn_layer_slot_bytes(a);
+    let gdn_slot_bytes = gdn_slot_bytes(a);
     let replay_eligible = a.spec_steps > 0
         && verify_replay_dims_eligible(
             a.num_gdn_layers,
@@ -437,44 +450,17 @@ pub(super) fn post_kv_physical_headroom_bytes(a: &Qwen4KvBudgetArgs) -> usize {
     gdn_m8 + attn_m8 + sw_pack + 280 * 1024 * 1024 + safety
 }
 
-#[allow(clippy::too_many_arguments)]
-pub(super) fn alloc_kv_and_gdn_caches(
-    sess: &Session,
-    arena: &WeightArena,
-    plan: &SM70ExecutionPlan,
-    rank: usize,
-    tp_size: usize,
-    vocab_size: i32,
-    hidden_size: i32,
-    top_k: i32,
-    block_size: i32,
-    local_q_heads: i32,
-    local_kv_heads: i32,
-    head_dim: i32,
-    use_hc: bool,
-    num_kv_layers: usize,
-    num_gdn_layers: usize,
-    has_qsa_indexer: bool,
-    qsa_index: &QsaIndexLayout,
-    qsa_indexer_dim: i32,
-    gdn_k_heads_local: i32,
-    gdn_v_heads_local: i32,
-    gdn_k_head_dim: i32,
-    gdn_v_head_dim: i32,
-    gdn_conv_kernel: i32,
-    max_step_tokens: usize,
-    max_batch: usize,
-    usable_gdn_slots: usize,
-    phys_gdn_slots: usize,
-    spec_steps: usize,
-    spec_rbuf_nmax: usize,
-    df_meta_early: Option<&[i32]>,
-    mtp_kv_layers: usize,
-    min_prepack_workspace_bytes: usize,
-    stream: OnecatStream,
-) -> Result<KvAndGdnCaches> {
+/// Limits the budget to the memory that was free after the weights were loaded.
+pub(super) fn limit_to_free_vram(a: &mut Qwen4KvBudgetArgs, free_vram_bytes: usize) {
+    let cap = a
+        .arena_bytes
+        .saturating_add(free_vram_bytes.saturating_sub(post_kv_physical_headroom_bytes(a)));
+    a.usable_vram_bytes = a.usable_vram_bytes.min(cap);
+}
+
+fn check_kv_codec(kv_codec: KvCodecKind) -> Result<()> {
     if !matches!(
-        plan.kv_codec,
+        kv_codec,
         KvCodecKind::Fp16
             | KvCodecKind::Fp8E4m3
             | KvCodecKind::Int8PerTokenHead
@@ -482,10 +468,10 @@ pub(super) fn alloc_kv_and_gdn_caches(
     ) {
         bail!(
             "Qwen4Moe KV cache supports fp16, fp8_e4m3, int8_per_token_head, or tq4_nc (got {})",
-            plan.kv_codec.as_str()
+            kv_codec.as_str()
         );
     }
-    if plan.kv_codec == KvCodecKind::Tq4Nc {
+    if kv_codec == KvCodecKind::Tq4Nc {
         let info = onecat_ops::runtime::query_backend_info()?;
         let caps = onecat_plan::BackendCapabilities::from_backend_info(&info);
         if !caps.contains(onecat_plan::BackendCapabilities::KV_TQ4_QSA_D256) {
@@ -497,86 +483,56 @@ pub(super) fn alloc_kv_and_gdn_caches(
             );
         }
     }
+    Ok(())
+}
 
+/// Allocated KV of the main layers, and what the state pool may use for snapshots.
+pub(super) struct KvPlacement {
+    pub df_ring: Option<super::dflash2_ring::Layout>,
+    pub workspace_bytes: usize,
+    pub total_virtual_blocks: usize,
+    pub kv_arena: PagedKvArena,
+    pub tiered_kv: Option<TieredKvShared>,
+    pub hostkv: Option<Qwen4HostKv>,
+    pub prefix_gdn_budget_bytes: usize,
+}
+
+/// Native GPU KV, or Unified when the plan extends it into host RAM.
+fn place_native_kv(
+    sess: &Session,
+    plan: &SM70ExecutionPlan,
+    rank: usize,
+    load: &LoadShape,
+    stream: OnecatStream,
+) -> Result<KvPlacement> {
     let dcp_size = plan.dcp_size.max(1);
-    let dcp_rank = plan.dcp_rank(rank);
-    let df_kv_codec = effective_df_kv_codec(plan.kv_codec);
-    let df_kv_per_block = super::types::df_kv_per_block_bytes(
-        df_meta_early,
-        block_size as usize,
-        tp_size,
-        df_kv_codec,
-    );
-
-    let prefill_lane_reserve_bytes = if plan.prefill_lane.enabled {
-        plan.prefill_lane.estimated_vram_reserve_bytes
-    } else {
-        0
-    };
-    let mut budget_args = Qwen4KvBudgetArgs {
-        usable_vram_bytes: plan.vram.usable_vram_bytes as usize,
-        total_vram_bytes: plan.vram.total_vram_bytes as usize,
-        nvlink_full_mesh: plan.nvlink_full_mesh,
-        arena_bytes: arena.manifest.arena_bytes as usize,
-        tp_size,
-        dcp_size,
-        vocab_size: vocab_size as usize,
-        hidden_size: hidden_size as usize,
-        local_q_heads: local_q_heads as usize,
-        local_kv_heads: local_kv_heads as usize,
-        head_dim: head_dim as usize,
-        block_size: block_size as usize,
-        kv_codec: plan.kv_codec,
-        top_k: top_k as usize,
-        use_hc,
-        num_kv_layers,
-        num_gdn_layers,
-        has_qsa_indexer,
-        qsa_idx_block_bytes: qsa_index.block_bytes(),
-        qsa_indexer_dim: qsa_indexer_dim as usize,
-        gdn_k_heads_local: gdn_k_heads_local as usize,
-        gdn_v_heads_local: gdn_v_heads_local as usize,
-        gdn_k_head_dim: gdn_k_head_dim as usize,
-        gdn_v_head_dim: gdn_v_head_dim as usize,
-        gdn_conv_kernel: gdn_conv_kernel as usize,
-        phys_gdn_slots,
-        enable_prefix_cache: plan.enable_prefix_cache,
-        max_step_tokens,
-        max_batch,
-        spec_steps,
-        spec_rbuf_nmax,
-        df_kv_per_block,
-        has_dflash2: df_meta_early.is_some(),
-        mtp_kv_layers,
-        min_prepack_workspace_bytes,
-        prefill_lane_reserve_bytes,
-        prefix_ratio: plan.scheduler.prefix_state_vram_ratio,
-        min_kv_tokens_for_ctx: plan.max_context,
-    };
-    let extra =
-        super::types::qwen4_extra_post_kv_headroom_bytes(plan.max_context, df_meta_early, arena);
-    let post_kv_headroom = post_kv_physical_headroom_bytes(&budget_args) + extra;
+    let mut a = load.budget.clone();
     if let Ok(info) = onecat_ops::runtime::device_query(sess.device_id()) {
-        let cap = (arena.manifest.arena_bytes as usize)
-            .saturating_add((info.free_vram_bytes as usize).saturating_sub(post_kv_headroom));
-        budget_args.usable_vram_bytes = budget_args.usable_vram_bytes.min(cap);
+        limit_to_free_vram(
+            &mut a,
+            (info.free_vram_bytes as usize).saturating_sub(load.native_aux),
+        );
     }
-    let mut budget = compute_qwen4_kv_budget(&budget_args);
+    let (block_size, spec_steps) = (a.block_size, a.spec_steps);
+    let df_kv_per_block = a.df_kv_per_block;
+    let mut budget = compute_qwen4_kv_budget(&a);
     // Keep prefix snapshot and lane reservations unchanged. Only the main arena scales
     // with context when a rank owns an independent per-sequence draft window.
-    let df_ring = df_meta_early
+    let df_ring = load
+        .df_meta
+        .as_deref()
         .and_then(|m| {
             if plan.prefill_lane.enabled
                 || plan.pp_size != 1
-                || !has_qsa_indexer
-                || num_gdn_layers == 0
+                || !a.has_qsa_indexer
+                || a.num_gdn_layers == 0
             {
                 return None;
             }
             super::dflash2_ring::Layout::new(
                 *m.get(10)?,
-                block_size as usize,
-                spec_rbuf_nmax + phys_gdn_slots + 1 + budget.prefix_gdn_slots,
+                block_size,
+                a.spec_rbuf_nmax + a.phys_gdn_slots + 1 + budget.prefix_gdn_slots,
                 spec_steps,
             )
         })
@@ -588,18 +544,18 @@ pub(super) fn alloc_kv_and_gdn_caches(
             } else {
                 budget.total_kv_blocks
             };
-            let table_bytes =
-                spec_rbuf_nmax * (plan.max_context.div_ceil(block_size as usize) + 1) * 4;
-            let reserved = r.blocks() * df_kv_per_block + table_bytes + max_step_tokens * 4 + 65536;
+            let table_bytes = a.spec_rbuf_nmax * (plan.max_context.div_ceil(block_size) + 1) * 4;
+            let reserved =
+                r.blocks() * df_kv_per_block + table_bytes + a.max_step_tokens * 4 + 65536;
             r.blocks() < cap_blocks && reserved * 2 < budget.avail_kv_bytes
         });
     if let Some(r) = df_ring {
-        let table_bytes = spec_rbuf_nmax * (plan.max_context.div_ceil(block_size as usize) + 1) * 4;
-        let reserved = r.blocks() * df_kv_per_block + table_bytes + max_step_tokens * 4 + 65536;
+        let table_bytes = a.spec_rbuf_nmax * (plan.max_context.div_ceil(block_size) + 1) * 4;
+        let reserved = r.blocks() * df_kv_per_block + table_bytes + a.max_step_tokens * 4 + 65536;
         budget.avail_kv_bytes = budget.avail_kv_bytes.saturating_sub(reserved);
         budget.total_per_block -= df_kv_per_block;
         budget.total_kv_blocks = (budget.avail_kv_bytes / budget.total_per_block)
-            .min(i32::MAX as usize / block_size as usize - 1);
+            .min(i32::MAX as usize / block_size - 1);
         if rank == 0 {
             info!(
                 window = r.window,
@@ -619,9 +575,9 @@ pub(super) fn alloc_kv_and_gdn_caches(
     } else {
         let host_df_codec = onecat_plan::resolve_dflash2_draft_kv_codec(plan.kv_codec, false, true);
         super::types::df_kv_per_block_bytes(
-            df_meta_early,
-            block_size as usize,
-            tp_size,
+            load.df_meta.as_deref(),
+            block_size,
+            a.tp_size,
             host_df_codec,
         )
     };
@@ -631,19 +587,19 @@ pub(super) fn alloc_kv_and_gdn_caches(
             &plan.host_kv,
             budget.avail_kv_bytes,
             native_total_kv_blocks,
-            num_kv_layers,
-            block_size as usize,
-            local_kv_heads as usize,
-            head_dim as usize,
+            a.num_kv_layers,
+            block_size,
+            a.local_kv_heads,
+            a.head_dim,
             plan.kv_codec,
             dcp_size,
-            dcp_rank,
-            has_qsa_indexer,
-            qsa_index.block_bytes(),
-            mtp_kv_layers,
+            plan.dcp_rank(rank),
+            a.has_qsa_indexer,
+            a.qsa_idx_block_bytes,
+            a.mtp_kv_layers,
             df_kv_per_block_tiered,
-            max_step_tokens,
-            max_batch,
+            a.max_step_tokens,
+            a.max_batch,
             rank,
             stream,
         )?;
@@ -662,43 +618,72 @@ pub(super) fn alloc_kv_and_gdn_caches(
             prefix_gdn_slots = budget.prefix_gdn_slots,
             workspace_mb = workspace_bytes / (1024 * 1024),
             scratch_reserve_mb = budget.runtime_and_scratch_bytes / (1024 * 1024),
-            prefill_lane_reserve_mb = prefill_lane_reserve_bytes / (1024 * 1024),
+            prefill_lane_reserve_mb = a.prefill_lane_reserve_bytes / (1024 * 1024),
             spec_steps,
-            mtp_kv_layers,
+            mtp_kv_layers = a.mtp_kv_layers,
             "budgeted Qwen4 KV cache blocks (exact VRAM audit + DCP + unified tiered Host KV)"
         );
     }
+    Ok(KvPlacement {
+        df_ring,
+        workspace_bytes,
+        total_virtual_blocks,
+        kv_arena,
+        tiered_kv,
+        hostkv: None,
+        prefix_gdn_budget_bytes: budget.prefix_gdn_budget_bytes,
+    })
+}
+
+pub(super) fn alloc_kv_and_gdn_caches(
+    sess: &Session,
+    plan: &SM70ExecutionPlan,
+    rank: usize,
+    load: &LoadShape,
+    hostkv: Option<&HostKvLoad>,
+    stream: OnecatStream,
+) -> Result<KvAndGdnCaches> {
+    check_kv_codec(plan.kv_codec)?;
+    let a = &load.budget;
+    let kv = match hostkv {
+        Some(planned) => planned.place(sess, plan, rank, a, stream)?,
+        None => place_native_kv(sess, plan, rank, load, stream)?,
+    };
 
     let mut gdn_pool = HybridGdnPool::alloc(
         sess,
         &GdnPoolConfig {
-            num_layers: num_gdn_layers,
-            k_heads_local: gdn_k_heads_local,
-            v_heads_local: gdn_v_heads_local,
-            k_head_dim: gdn_k_head_dim,
-            v_head_dim: gdn_v_head_dim,
-            conv_kernel: gdn_conv_kernel,
-            usable_slots: usable_gdn_slots,
-            phys_usable_slots: phys_gdn_slots,
+            num_layers: a.num_gdn_layers,
+            k_heads_local: a.gdn_k_heads_local as i32,
+            v_heads_local: a.gdn_v_heads_local as i32,
+            k_head_dim: a.gdn_k_head_dim as i32,
+            v_head_dim: a.gdn_v_head_dim as i32,
+            conv_kernel: a.gdn_conv_kernel as i32,
+            usable_slots: load.usable_gdn_slots,
+            phys_usable_slots: a.phys_gdn_slots,
             enable_prefix_cache: plan.enable_prefix_cache,
-            prefix_budget_bytes: budget.prefix_gdn_budget_bytes,
+            prefix_budget_bytes: kv.prefix_gdn_budget_bytes,
         },
         stream,
     )?;
-    if spec_steps > 0 {
-        gdn_pool.init_verify_replay(sess, rank, spec_rbuf_nmax, spec_steps + 1, false, stream)?;
+    if a.spec_steps > 0 {
+        gdn_pool.init_verify_replay(
+            sess,
+            rank,
+            a.spec_rbuf_nmax,
+            a.spec_steps + 1,
+            false,
+            stream,
+        )?;
     }
 
-    let idx_cache_bytes = if has_qsa_indexer {
-        idx_total_blocks * qsa_index.block_bytes()
-    } else {
-        0
-    };
-    let qsa_ring_slot_bytes = 4 * (qsa_indexer_dim as usize) * 2;
-    let mut k_idx_caches = Vec::with_capacity(num_kv_layers);
-    let mut qsa_raw_k_rings = Vec::with_capacity(num_kv_layers);
-    if has_qsa_indexer {
-        for _ in 0..num_kv_layers {
+    let qsa_ring_slot_bytes = load.raw_k_slot_bytes();
+    let mut k_idx_caches = Vec::with_capacity(a.num_kv_layers);
+    let mut qsa_raw_k_rings = Vec::with_capacity(a.num_kv_layers);
+    if a.has_qsa_indexer {
+        // Every rank holds the index of all blocks and of the dummy.
+        let idx_cache_bytes = (kv.total_virtual_blocks + 1) * a.qsa_idx_block_bytes;
+        for _ in 0..a.num_kv_layers {
             k_idx_caches.push(sess.alloc_zeroed(idx_cache_bytes, stream)?);
             qsa_raw_k_rings
                 .push(sess.alloc_zeroed(gdn_pool.total_slots * qsa_ring_slot_bytes, stream)?);
@@ -706,12 +691,8 @@ pub(super) fn alloc_kv_and_gdn_caches(
     }
 
     Ok(KvAndGdnCaches {
-        df_ring,
-        workspace_bytes,
+        kv,
         qsa_ring_slot_bytes,
-        total_virtual_blocks,
-        kv_arena,
-        tiered_kv,
         gdn_pool,
         k_idx_caches,
         qsa_raw_k_rings,

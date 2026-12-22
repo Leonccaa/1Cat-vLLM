@@ -14,13 +14,35 @@ use onecat_ops::{
 use onecat_weights::WeightArena;
 
 use super::{PagedKvArena, require_comm};
+use crate::hostkv_view::KvBases;
+
+/// KV storage and block table of one attention call.
+#[derive(Debug, Clone, Copy)]
+pub struct AttnKv {
+    pub bases: KvBases,
+    pub block_table: DevicePtr,
+    pub virtual_dummy: i32,
+    pub phys_dummy: i32,
+}
+
+impl AttnKv {
+    /// Layer `li` of the native arena.
+    pub fn native(arena: &PagedKvArena, li: usize, block_table: DevicePtr) -> Self {
+        Self {
+            bases: KvBases::from_layer(&arena.layers[li]),
+            block_table,
+            virtual_dummy: arena.dummy_block,
+            phys_dummy: arena.phys_dummy_block,
+        }
+    }
+}
 
 /// Inputs for one DCP-sharded paged / QSA-sparse attention dispatch.
 pub struct DcpAttentionArgs<'a> {
     pub q: DevicePtr,
+    /// Geometry and codec only; its layers may be empty.
     pub kv_arena: &'a PagedKvArena,
-    pub kv_layer_idx: usize,
-    pub block_table: DevicePtr,
+    pub kv: AttnKv,
     pub topk_pages: DevicePtr,
     pub seq_lens: DevicePtr,
     pub query_start_loc: DevicePtr,
@@ -213,9 +235,7 @@ impl DcpAttentionState {
             DevicePtr::from_buf_offset(&self.d_q_ag, self.group_base_rank * q_bytes)
         };
 
-        let kv = &args.kv_arena.layers[args.kv_layer_idx];
-        let ks = DevicePtr::from_opt_buf(kv.k_scales.as_ref());
-        let vs = DevicePtr::from_opt_buf(kv.v_scales.as_ref());
+        let kv = &args.kv.bases;
         let out_base = DeviceMutPtr::from_buf(&self.d_o_lse_send);
         let lse_base = DeviceMutPtr::from_buf_offset(&self.d_o_lse_send, o_slice_bytes);
 
@@ -223,11 +243,11 @@ impl DcpAttentionState {
             sess,
             &OnecatDcpPagedLseDesc {
                 q: q_group.as_ptr(),
-                k_cache: kv.k_cache.as_ptr(),
-                v_cache: kv.v_cache.as_ptr(),
-                k_scales: ks.as_typed_ptr::<f32>(),
-                v_scales: vs.as_typed_ptr::<f32>(),
-                block_table: args.block_table.as_typed_ptr::<i32>(),
+                k_cache: kv.k.as_ptr(),
+                v_cache: kv.v.as_ptr(),
+                k_scales: kv.k_scales.as_const().as_typed_ptr::<f32>(),
+                v_scales: kv.v_scales.as_const().as_typed_ptr::<f32>(),
+                block_table: args.kv.block_table.as_typed_ptr::<i32>(),
                 topk_pages: args.topk_pages.as_typed_ptr::<i32>(),
                 seq_lens: args.seq_lens.as_typed_ptr::<i32>(),
                 query_start_loc: args.query_start_loc.as_typed_ptr::<i32>(),
@@ -245,8 +265,8 @@ impl DcpAttentionState {
                 topk_num_pages: args.topk_num_pages,
                 dcp_size: self.dcp_size as i32,
                 dcp_rank: self.dcp_rank as i32,
-                virtual_dummy_block: args.kv_arena.dummy_block,
-                phys_dummy_block: args.kv_arena.phys_dummy_block,
+                virtual_dummy_block: args.kv.virtual_dummy,
+                phys_dummy_block: args.kv.phys_dummy,
                 local_q_heads: self.local_q_heads,
                 num_kv_heads: args.kv_arena.local_kv_heads,
                 head_dim: self.head_dim,

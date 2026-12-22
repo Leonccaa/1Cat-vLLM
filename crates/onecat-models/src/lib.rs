@@ -5,6 +5,10 @@
 pub mod blocks;
 pub mod deepseek_v41;
 pub mod gemma4;
+mod hostkv_active;
+mod hostkv_pool;
+mod hostkv_snapshot;
+mod hostkv_view;
 pub mod inkling2;
 mod linear_weight;
 pub mod llama_qwen;
@@ -28,6 +32,19 @@ pub use blocks::{
 };
 pub use deepseek_v41::DeepseekV41Rank;
 pub use gemma4::Gemma4Rank;
+pub use hostkv_active::{HostKvContext, HostKvDevice, HostKvTraffic};
+pub use hostkv_pool::{
+    HOSTKV_PHYS_DUMMY, HOSTKV_VIRTUAL_DUMMY, HostKvPath, HostKvPoolLayout, HostKvPoolShape,
+};
+pub use hostkv_snapshot::{
+    HOSTKV_SNAPSHOT_PACK_BYTES, HostKvSnapshotBatch, HostKvSnapshotConfig, HostKvSnapshotDirection,
+    HostKvSnapshotLayout, HostKvSnapshotOutcome, HostKvSnapshotReply, HostKvSnapshotResult,
+    HostKvSnapshotRunner, HostKvSnapshotTiming,
+};
+pub use hostkv_view::{
+    HostKvBinding, HostKvLayer, HostKvViews, KvBases, KvReadRequest, KvReadView, KvWriteRequest,
+    KvWriteView,
+};
 pub use inkling2::Inkling2Rank;
 pub use linear_weight::LinearWeight;
 pub use llama_qwen::LlamaQwenRank;
@@ -201,6 +218,28 @@ pub trait ModelRunner: Send {
     /// Releases physical recurrent-state slots owned by finished, cancelled, or preempted
     /// logical active slots back to the decoupled physical GDN pool.
     fn release_gdn_slots(&mut self, _slots: &[i32]) {}
+
+    /// Device counters are read only once both paths are idle.
+    fn hostkv_device(&self) -> Option<&HostKvDevice> {
+        None
+    }
+
+    /// Apply native block updates on this path before its next GPU use.
+    fn hostkv_sync_bindings(
+        &mut self,
+        _updates: &[crate::HostKvBinding],
+        _stream: OnecatStream,
+    ) -> Result<()> {
+        anyhow::bail!("model does not implement high-capacity KV bindings")
+    }
+
+    /// Moves the extra Host KV hot slots to the Prefill Lane (`true`) or back to Main (`false`),
+    /// writing back what the outgoing side still needs. The engine calls it on every rank with
+    /// all Main and Lane streams idle and syncs the Main streams before anyone uses the slots.
+    /// Work queued on any other stream must finish before this returns.
+    fn hostkv_lend(&mut self, _lending: bool) -> Result<()> {
+        Ok(())
+    }
 
     /// Active acceleration profile resolved for this model runner.
     fn accel_profile(&self) -> Option<&AccelerationProfile> {
@@ -456,6 +495,11 @@ pub trait ModelRunner: Send {
         _stream: OnecatStream,
     ) -> Result<()> {
         Ok(())
+    }
+
+    /// Host KV prefix checkpoints of this rank, when the family supports them.
+    fn hostkv_snapshot(&mut self) -> Option<&mut dyn HostKvSnapshotRunner> {
+        None
     }
 
     /// Whether Active Sparse Host KV overflow is currently engaged (selects overflow graph bit).

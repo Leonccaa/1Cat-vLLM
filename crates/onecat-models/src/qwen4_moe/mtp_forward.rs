@@ -13,8 +13,8 @@ use onecat_ops::mem as ops_mem;
 use onecat_ops::norm_hc as ops_hc;
 use onecat_ops::tensor as ops_tensor;
 use onecat_ops::{
-    Comm, DeviceBuffer, DeviceMutPtr, DevicePtr, OnecatHcNormDesc, OnecatRmsNormDesc, OnecatStream,
-    P2pLlHandle, Session,
+    Comm, DeviceBuffer, DeviceMutPtr, DevicePtr, OnecatHcNormDesc, OnecatQsaScorerDesc,
+    OnecatRmsNormDesc, OnecatStream, P2pLlHandle, Session,
 };
 
 use super::Qwen4MoeRank;
@@ -23,7 +23,7 @@ use super::mtp_weights::{
     Qwen4MtpInputProj, Qwen4MtpShared, Qwen4MtpState, Qwen4MtpStepScratchRef,
 };
 use super::shared::Qwen4ExecView;
-use super::types::{PackedM8Weight, Qwen4AttnBlock, Qwen4Layer};
+use super::types::{PackedM8Weight, Qwen4AttnBlock, Qwen4Layer, TargetStepPtrs};
 
 #[cfg(test)]
 pub(super) use mtp_prefill::{
@@ -46,6 +46,57 @@ pub(super) fn mtp_should_run_qsa_sparse(
 }
 
 impl Qwen4ExecView<'_> {
+    /// Runs chunked/TP-sharded QSA scoring + top-K page selection (never falls back to dense O(N^2)).
+    #[allow(clippy::too_many_arguments)]
+    fn run_mtp_qsa_scorer_topk(
+        &self,
+        sess: &Session,
+        comm: Option<&Comm>,
+        scorer_desc: &OnecatQsaScorerDesc,
+        qsa_ptrs: &TargetStepPtrs,
+        num_seqs: i32,
+        num_tokens: i32,
+        max_q_len: i32,
+        max_blocks_per_seq: i32,
+        score_bytes: usize,
+        gate_budget: i32,
+        ws_ptr: DeviceMutPtr,
+        ws_bytes: usize,
+        stream: OnecatStream,
+    ) -> Result<()> {
+        let sh = self.shared;
+        if max_q_len <= 8 && sh.qsa_indexer_heads == 4 && sh.qsa_indexer_dim == 128 {
+            self.run_qsa_gated_scorer_and_topk(
+                sess,
+                comm,
+                scorer_desc,
+                qsa_ptrs,
+                num_seqs,
+                num_tokens,
+                max_blocks_per_seq,
+                score_bytes,
+                gate_budget,
+                ws_ptr,
+                ws_bytes,
+                stream,
+            )
+        } else {
+            self.run_qsa_prefill_scorer_and_topk(
+                sess,
+                comm,
+                scorer_desc,
+                qsa_ptrs,
+                num_seqs,
+                num_tokens,
+                max_blocks_per_seq,
+                score_bytes,
+                ws_ptr,
+                ws_bytes,
+                stream,
+            )
+        }
+    }
+
     /// Broadcasts `[num_tokens, hidden_size]` FP16 tensor `src` across `hc_count` streams
     /// into `dst [num_tokens, hc_count * hidden_size]`.
     pub(super) fn expand_single_to_hyper(
@@ -621,6 +672,8 @@ impl Qwen4ExecView<'_> {
             comm,
             mtp,
             attn,
+            // The single draft layer sees sync at 0 and proposal steps at 1..K.
+            layer_idx > 1 && mtp.layers.len() == 1,
             positions_ptr,
             rope_positions_ptr,
             slot_mapping_ptr,
@@ -654,7 +707,8 @@ impl Qwen4ExecView<'_> {
             ws_ptr,
             ws_bytes,
             stream,
-        )
+        )?;
+        self.end_hostkv_segment(stream)
     }
 }
 

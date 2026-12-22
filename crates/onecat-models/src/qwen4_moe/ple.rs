@@ -137,7 +137,7 @@ pub(super) fn init_ple_state(
     let mut head_vocab_sizes = [0i64; 16];
     head_vocab_sizes.copy_from_slice(&vsiz_v);
 
-    let ple_conv_slot_bytes = (hyper_dim as usize) * 9 * 2;
+    let ple_conv_slot_bytes = super::load_shape::ple_conv_slot_bytes(hyper_dim);
     let conv_state = sess.alloc_zeroed(total_gdn_slots * ple_conv_slot_bytes, stream)?;
     let scratch = PleScratch::alloc(sess, hidden_size, hyper_dim, max_step_tokens, stream)?;
 

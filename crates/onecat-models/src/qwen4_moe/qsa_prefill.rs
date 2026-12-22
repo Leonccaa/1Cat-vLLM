@@ -12,6 +12,7 @@ use onecat_ops::{
 
 use crate::blocks::require_comm;
 
+use super::kv_view::KvWriteTarget;
 use super::shared::Qwen4ExecView;
 use super::types::{Qwen4AttnWeights, TargetStepPtrs};
 
@@ -22,15 +23,14 @@ impl Qwen4ExecView<'_> {
         attn: &Qwen4AttnWeights,
         kv_layer_idx: usize,
         ptrs: &TargetStepPtrs,
-        slot_mapping: DevicePtr,
+        kv_w: &KvWriteTarget,
         num_tokens: i32,
         stream: OnecatStream,
     ) -> Result<()> {
         let sh = self.shared;
         let sc = self.scratch;
-        let kv = &sh.kv_arena.layers[kv_layer_idx];
-        let ks = DeviceMutPtr::from_opt_buf(kv.k_scales.as_ref());
-        let vs = DeviceMutPtr::from_opt_buf(kv.v_scales.as_ref());
+        let (kv, slot_mapping) = (&kv_w.bases, kv_w.slots);
+        let (ks, vs) = (kv.k_scales, kv.v_scales);
         if sh.kv_arena.kv_codec_kind.has_scales() && (ks.is_null() || vs.is_null()) {
             bail!(
                 "Qwen4 quantized KV codec ({}) requires non-null k_scales/v_scales on layer {kv_layer_idx}",
@@ -47,8 +47,8 @@ impl Qwen4ExecView<'_> {
                 cos_sin_cache: sh.cos_sin_cache.as_ptr(),
                 mrope_positions: self.mrope_positions_ptr.as_typed_ptr::<i32>(),
                 slot_mapping: slot_mapping.as_typed_ptr::<i32>(),
-                k_cache: kv.k_cache.as_mut_ptr(),
-                v_cache: kv.v_cache.as_mut_ptr(),
+                k_cache: kv.k.as_mut_ptr(),
+                v_cache: kv.v.as_mut_ptr(),
                 k_scales: ks.as_mut_ptr(),
                 v_scales: vs.as_mut_ptr(),
                 rope_theta: f64::from(sh.rope_theta),
@@ -77,8 +77,8 @@ impl Qwen4ExecView<'_> {
                 cos_sin_cache: sh.cos_sin_cache.as_ptr(),
                 positions: ptrs.rope_positions.as_typed_ptr::<i32>(),
                 slot_mapping: slot_mapping.as_typed_ptr::<i32>(),
-                k_cache: kv.k_cache.as_mut_ptr(),
-                v_cache: kv.v_cache.as_mut_ptr(),
+                k_cache: kv.k.as_mut_ptr(),
+                v_cache: kv.v.as_mut_ptr(),
                 k_scales: ks.as_mut_ptr(),
                 v_scales: vs.as_mut_ptr(),
                 num_tokens,

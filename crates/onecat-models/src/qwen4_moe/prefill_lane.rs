@@ -16,14 +16,18 @@ use onecat_ops::mem as ops_mem;
 use onecat_ops::{Comm, DeviceBuffer, DeviceMutPtr, DevicePtr, HcPeerPool, OnecatStream, Session};
 
 use crate::blocks::{DcpAttentionState, StepDeviceStaging, StepStagingConfig, TieredKvLaneScratch};
-use crate::{PrefillLaneChunkInput, PrefillLaneRunner};
+use crate::hostkv_view::HostKvViews;
+use crate::{HostKvBinding, PrefillLaneChunkInput, PrefillLaneRunner};
 
+use super::high_capacity::sync_bindings;
 use super::mtp_weights::Qwen4LaneMtpScratch;
 use super::shared::{Qwen4ExecView, Qwen4Scratch, Qwen4Shared};
 use super::types::{PleScratch, Qwen4DFlash2CtxScratch, TargetStepPtrs};
 
 const MIN_QWEN4_LANE_WS_BYTES: usize = 64 * 1024 * 1024;
 const MAX_QWEN4_LANE_WS_BYTES: usize = 240 * 1024 * 1024;
+/// Largest batch of one lane chunk.
+pub(super) const MAX_LANE_SEQS: usize = 4;
 
 /// Computes the private Prefill Lane workspace size (`[64 MiB, 192 MiB]`) covering full
 /// single-pass FP8 MoE W2 strips and GDN WY tensor-core prefill up to `alloc_tokens = 4096`.
@@ -66,6 +70,8 @@ pub(super) struct Qwen4PrefillLaneRunner {
     // Drop `tiered_scratch` BEFORE `shared` so `write_behind_stream.sync()` always completes
     // before `TieredKvShared.host_layers` pinned buffers can be freed.
     tiered_scratch: Option<TieredKvLaneScratch>,
+    // The Lane's own views of the pool in `shared`, dropped before it like the scratch above.
+    hostkv: Option<Box<dyn HostKvViews>>,
     shared: Arc<Qwen4Shared>,
     scratch: Qwen4Scratch,
     step_io: StepDeviceStaging,
@@ -97,7 +103,7 @@ impl Qwen4PrefillLaneRunner {
         // Pad allocated scratch capacity to a multiple of 4 so TP4 SP-HC (`4 * ceil(T/4) <= cap`)
         // stays eligible for every chunk size while `max_chunk_tokens()` reports the exact cap.
         let alloc_tokens = max_chunk_tokens.next_multiple_of(4);
-        let max_lane_seqs = 4usize;
+        let max_lane_seqs = MAX_LANE_SEQS;
 
         let alloc_residual = !shared.use_hc || shared.mtp.as_ref().is_some_and(|m| !m.use_hc);
         let moe_decode_slots = 512usize.min(alloc_tokens).max(1) * (shared.top_k as usize).max(8);
@@ -211,6 +217,11 @@ impl Qwen4PrefillLaneRunner {
             None => None,
         };
 
+        let hostkv = match shared.hostkv.as_ref() {
+            Some(host) => Some(host.lane_views(lane_sess, max_chunk_tokens, stream)?),
+            None => None,
+        };
+
         let d_seq_lens_cblocks = lane_sess.alloc_zeroed(max_lane_seqs * 4, stream)?;
         let d_gdn_state_slots = lane_sess.alloc_zeroed(max_lane_seqs * 4, stream)?;
         let d_rope_positions = lane_sess.alloc_zeroed(alloc_tokens * 4, stream)?;
@@ -224,6 +235,7 @@ impl Qwen4PrefillLaneRunner {
             shared,
             scratch,
             tiered_scratch,
+            hostkv,
             step_io,
             dcp,
             d_embed_local_ids,
@@ -248,6 +260,8 @@ impl Qwen4PrefillLaneRunner {
             shared: &self.shared,
             scratch: &self.scratch,
             tiered_scratch: self.tiered_scratch.as_ref(),
+            hostkv: self.hostkv.as_deref().map(|h| h as &dyn HostKvViews),
+            prefill: true,
             dcp: self.dcp.as_ref(),
             d_block_table: &self.step_io.d_block_table,
             max_step_tokens: self.step_io.max_step_tokens,
@@ -267,6 +281,14 @@ impl Qwen4PrefillLaneRunner {
 }
 
 impl PrefillLaneRunner for Qwen4PrefillLaneRunner {
+    fn hostkv_sync_bindings(
+        &mut self,
+        updates: &[HostKvBinding],
+        stream: OnecatStream,
+    ) -> Result<()> {
+        sync_bindings(self.hostkv.as_deref_mut(), updates, stream)
+    }
+
     fn warmup_lane(
         &mut self,
         sess: &Session,

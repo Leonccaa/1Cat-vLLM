@@ -20,8 +20,13 @@ mod embed;
 mod gdn;
 mod hc;
 mod hicache;
+mod high_capacity;
+mod hostkv_snapshot;
+mod hostkv_snapshot_draft;
+mod kv_view;
 mod layers;
 mod linear;
+mod load_shape;
 mod moe;
 mod moe_fp8;
 mod mtp_forward;
@@ -48,7 +53,7 @@ use std::sync::{Arc, OnceLock};
 use anyhow::Result;
 use onecat_ops::attention as ops_attn;
 use onecat_ops::mem as ops_mem;
-use onecat_ops::{DeviceBuffer, DeviceMutPtr, DevicePtr, HcPeerPool, Session};
+use onecat_ops::{DeviceBuffer, DeviceMutPtr, HcPeerPool, OnecatStream, Session};
 use onecat_plan::{
     AccelDecision, AccelerationProfile, ModelConfig, QsaIndexLayout, SM70ExecutionPlan,
     SpecAccelPolicy,
@@ -57,6 +62,7 @@ use onecat_vision::resolve_mrope_config;
 use onecat_weights::WeightArena;
 use tracing::info;
 
+pub use self::high_capacity::{HostKvRankMemory, measure_hostkv_rank};
 use self::ple_prefetch::{
     PlePrefetchYieldGuard, decode_ple_rows_parallel, decode_ple_rows_serial, prefetch_ple_row,
     start_ple_prefetch_if_cold,
@@ -68,15 +74,15 @@ pub use self::ple_prefetch::{
 use crate::blocks::SplitSavePlan;
 use crate::blocks::{
     DcpAttentionState, LmHeadConfig, LmHeadWeight, StepDeviceStaging, StepStagingConfig,
-    TieredKvLaneScratch, UnifiedLmHead, VisionBridge, resolve_max_batch,
-    verify_replay_dims_eligible,
+    TieredKvLaneScratch, UnifiedLmHead, VisionBridge,
 };
+use crate::hostkv_view::HostKvViews;
 
-use self::buffers::{alloc_kv_and_gdn_caches, detect_moe_prepack_workspace_bytes};
+use self::buffers::alloc_kv_and_gdn_caches;
 use self::dflash2_weights::init_dflash2_state;
-use self::mtp_weights::{
-    Qwen4MtpState, count_mtp_layers, has_standalone_mtp_weights, init_mtp_state,
-};
+use self::high_capacity::HostKvLoad;
+use self::load_shape::LoadShape;
+use self::mtp_weights::{Qwen4MtpState, init_mtp_state};
 use self::pack::{pack_hc_and_attn_weights, prepack_moe_nvfp4, prepack_moe_qpn8};
 use self::ple::init_ple_state;
 use self::shared::{
@@ -90,6 +96,11 @@ pub struct Qwen4MoeRank {
     // Drop `tiered_scratch` BEFORE `shared` so `write_behind_stream.sync()` always completes
     // before `TieredKvShared.host_layers` pinned buffers can be freed.
     pub(super) tiered_scratch: Option<TieredKvLaneScratch>,
+    // Same order: its streams must drain before the KV they address is freed.
+    hostkv: Option<Box<dyn HostKvViews>>,
+    // Stream of the owning session, on which host KV slots are lent to the Prefill Lane.
+    compute_stream: OnecatStream,
+    hostkv_snapshots: Option<crate::hostkv_snapshot::DeviceSnapshotIo>,
     shared: Arc<Qwen4Shared>,
     scratch: Qwen4Scratch,
     pub(super) accel: AccelerationProfile,
@@ -126,6 +137,8 @@ impl Qwen4MoeRank {
             shared: &self.shared,
             scratch: &self.scratch,
             tiered_scratch: self.tiered_scratch.as_ref(),
+            hostkv: self.hostkv.as_deref().map(|h| h as &dyn HostKvViews),
+            prefill: false,
             dcp: self.dcp.as_ref(),
             d_block_table: &self.step_io.d_block_table,
             max_step_tokens: self.step_io.max_step_tokens,
@@ -198,11 +211,7 @@ impl Qwen4MoeRank {
         let rotary_dim = model_cfg.rotary_dim as i32;
         let block_size = plan.block_size as i32;
 
-        let gdn_k_heads_local = (model_cfg.linear_num_key_heads / tp_size) as i32;
         let gdn_v_heads_local = (model_cfg.linear_num_value_heads / tp_size) as i32;
-        let gdn_k_head_dim = model_cfg.linear_key_head_dim as i32;
-        let gdn_v_head_dim = model_cfg.linear_value_head_dim as i32;
-        let gdn_conv_kernel = model_cfg.linear_conv_kernel_dim as i32;
 
         let use_hc = arena.has("hyper_connection_mixer.hc_norm.weight");
         let mut final_hc = if use_hc {
@@ -222,12 +231,22 @@ impl Qwen4MoeRank {
         let mut embed_lm =
             resolve_embed_and_lm_head(&arena, model_cfg, rank, tp_size, vocab_size, use_hc)?;
         let resolved_layers = resolve_target_layers(&arena, model_cfg, use_hc)?;
+        let stream = sess.compute_stream();
+        let load = LoadShape::resolve(&arena, model_cfg, plan, &resolved_layers, use_hc, stream)?;
+        // Measures the same free memory as `measure_hostkv_rank`: nothing is allocated yet.
+        let planned_hostkv = HostKvLoad::resolve(
+            sess,
+            &arena,
+            model_cfg,
+            plan,
+            rank,
+            &load,
+            &resolved_layers,
+            hyper_dim,
+        )?;
         let mut layers = resolved_layers.layers;
-        let num_kv_layers = resolved_layers.num_kv_layers;
-        let num_gdn_layers = resolved_layers.num_gdn_layers;
         let has_qsa_indexer = resolved_layers.has_qsa_indexer;
 
-        let stream = sess.compute_stream();
         // Main, Mini-PD lane and native MTP all read this table.
         let (yarn_factor, yarn_original) = plan.qwen4_rope.map_or(
             (
@@ -268,131 +287,22 @@ impl Qwen4MoeRank {
             );
         }
 
-        let max_batch = resolve_max_batch(plan);
-        let has_dflash2_weights = crate::blocks::dflash2::has_dflash2_weights(&arena);
-        let df_meta_early: Option<Vec<i32>> = if has_dflash2_weights && plan.mtp_steps > 0 {
-            let (meta_t, meta_ptr) = arena
-                .get_opt("dflash2.config_meta")
-                .or_else(|| arena.get_opt("dflash2.meta"))
-                .ok_or_else(|| anyhow::anyhow!("missing dflash2 config_meta/meta tensor"))?;
-            Some(ops_mem::read_device_vec(
-                DevicePtr::from_raw(meta_ptr),
-                meta_t.shape[0] as usize,
-                stream,
-            )?)
-        } else {
-            None
-        };
-        let df_steps = if let Some(ref meta) = df_meta_early {
-            let df_block = meta.get(6).copied().unwrap_or(8).max(2) as usize;
-            let max_df_k = (df_block - 1).min(7);
-            plan.mtp_steps.min(max_df_k)
-        } else {
-            0
-        };
-        let has_mtp_weights = !has_dflash2_weights && has_standalone_mtp_weights(&arena);
-        let mtp_steps = if has_mtp_weights && plan.mtp_steps > 0 {
-            plan.mtp_steps.min(5)
-        } else {
-            0
-        };
-        let mtp_kv_layers = if mtp_steps > 0 {
-            count_mtp_layers(&arena)
-        } else {
-            0
-        };
-        let spec_steps = df_steps.max(mtp_steps);
-        // Dynamic VRAM-aware speculative batch cap: up to 64 on >=24 GiB GPUs (e.g. 32GB V100),
-        // up to 32 on 16 GiB GPUs (fits GDN + KV cleanly without OOM).
-        let spec_batch_cap = if plan.vram.total_vram_bytes >= 24 * 1024 * 1024 * 1024 {
-            64
-        } else {
-            32
-        };
-        let spec_max_batch = if spec_steps > 0 {
-            max_batch.clamp(1, spec_batch_cap)
-        } else {
-            0
-        };
-        let df_max_batch = if df_steps > 0 { spec_max_batch } else { 0 };
-        let lane_extra_gdn_slots = if plan.prefill_lane.enabled {
-            plan.prefill_lane.max_concurrent_jobs
-        } else {
-            0
-        };
-        let max_step_tokens = plan
-            .prefill_chunk
-            .max(max_batch)
-            .max(spec_max_batch * (spec_steps + 1))
-            .max(256);
+        let max_batch = load.budget.max_batch;
+        let max_step_tokens = load.budget.max_step_tokens;
+        let spec_steps = load.budget.spec_steps;
+        let spec_max_batch = load.spec_max_batch;
         let max_blocks_per_seq_cap = plan.max_context.div_ceil(plan.block_size) + 1;
         let graph_max_kv_len = plan.max_context.min(1_048_576) as i32;
-        let spec_rbuf_nmax = spec_max_batch.max(1);
-        let gdn_replay_eligible = spec_steps > 0
-            && verify_replay_dims_eligible(
-                num_gdn_layers,
-                gdn_k_head_dim,
-                gdn_v_head_dim,
-                gdn_conv_kernel,
-                gdn_v_heads_local,
-                spec_rbuf_nmax,
-                spec_steps + 1,
-            );
-        let (usable_gdn_slots, phys_gdn_slots) = buffers::compute_qwen4_gdn_slots(
-            max_batch,
-            spec_steps,
-            spec_max_batch,
-            lane_extra_gdn_slots,
-            gdn_replay_eligible,
-        );
         embed_lm
             .vocab_embed
             .alloc_scratch(sess, max_step_tokens, stream)?;
 
-        let min_prepack_workspace_bytes = detect_moe_prepack_workspace_bytes(
-            &layers,
-            num_experts as usize,
-            hidden_size as usize,
-            moe_inter_local as usize,
-        );
-        let caches = alloc_kv_and_gdn_caches(
-            sess,
-            &arena,
-            plan,
-            rank,
-            tp_size,
-            vocab_size,
-            hidden_size,
-            top_k,
-            block_size,
-            local_q_heads,
-            local_kv_heads,
-            head_dim,
-            use_hc,
-            num_kv_layers,
-            num_gdn_layers,
-            has_qsa_indexer,
-            &qsa_index,
-            qsa_indexer_dim,
-            gdn_k_heads_local,
-            gdn_v_heads_local,
-            gdn_k_head_dim,
-            gdn_v_head_dim,
-            gdn_conv_kernel,
-            max_step_tokens,
-            max_batch,
-            usable_gdn_slots,
-            phys_gdn_slots,
-            spec_steps,
-            spec_rbuf_nmax,
-            df_meta_early.as_deref(),
-            mtp_kv_layers,
-            min_prepack_workspace_bytes,
-            stream,
-        )?;
-        let kv_arena = caches.kv_arena;
-        let tiered_kv = caches.tiered_kv;
-        let total_virtual_blocks = caches.total_virtual_blocks;
+        let caches =
+            alloc_kv_and_gdn_caches(sess, plan, rank, &load, planned_hostkv.as_ref(), stream)?;
+        let kv = caches.kv;
+        let kv_arena = kv.kv_arena;
+        let tiered_kv = kv.tiered_kv;
+        let total_virtual_blocks = kv.total_virtual_blocks;
         let gdn_pool = caches.gdn_pool;
         let tiered_scratch = if tiered_kv.is_some() {
             Some(TieredKvLaneScratch::alloc(
@@ -437,10 +347,10 @@ impl Qwen4MoeRank {
             None => (None, None),
         };
 
-        let dflash2 = if let Some(ref meta) = df_meta_early {
+        let dflash2 = if let Some(ref meta) = load.df_meta {
             let df_kv_codec = onecat_plan::resolve_dflash2_draft_kv_codec(
                 plan.kv_codec,
-                caches.df_ring.is_some(),
+                kv.df_ring.is_some(),
                 tiered_kv.is_some(),
             );
             Some(init_dflash2_state(
@@ -454,21 +364,21 @@ impl Qwen4MoeRank {
                 df_kv_codec,
                 max_pos,
                 total_virtual_blocks + 1,
-                caches.df_ring,
+                kv.df_ring,
                 max_step_tokens,
                 max_batch,
                 max_blocks_per_seq_cap,
                 kv_arena.dummy_block,
                 gdn_pool.dummy_slot,
                 gdn_pool.phys_dummy_slot,
-                df_steps,
-                df_max_batch,
+                load.df_steps,
+                spec_max_batch,
                 stream,
             )?)
         } else {
             None
         };
-        let mtp = if mtp_steps > 0 {
+        let mtp = if load.mtp_steps > 0 {
             Some(init_mtp_state(
                 sess,
                 &arena,
@@ -489,7 +399,7 @@ impl Qwen4MoeRank {
                 gdn_pool.total_slots,
                 max_step_tokens,
                 spec_max_batch,
-                mtp_steps,
+                load.mtp_steps,
                 stream,
             )?)
         } else {
@@ -573,7 +483,7 @@ impl Qwen4MoeRank {
                 qsa_topk_num_pages,
                 max_tokens: max_step_tokens,
                 moe_decode_slots,
-                workspace_bytes: caches.workspace_bytes,
+                workspace_bytes: kv.workspace_bytes,
             },
             stream,
         )?;
@@ -744,6 +654,7 @@ impl Qwen4MoeRank {
             cos_sin_cache,
             kv_arena,
             tiered_kv,
+            hostkv: kv.hostkv,
             gdn_pool,
             k_idx_caches: caches.k_idx_caches,
             qsa_raw_k_rings: caches.qsa_raw_k_rings,
@@ -752,10 +663,17 @@ impl Qwen4MoeRank {
             mtp: mtp.as_ref().map(|m| Arc::clone(&m.shared)),
         });
 
-        Ok(Self {
+        let hostkv = match shared.hostkv.as_ref() {
+            Some(host) => Some(host.main_views(sess, stream)?),
+            None => None,
+        };
+        let mut runner = Self {
             shared,
             scratch,
             tiered_scratch,
+            hostkv: None,
+            compute_stream: stream,
+            hostkv_snapshots: None,
             accel,
             dcp,
             step_io,
@@ -776,6 +694,10 @@ impl Qwen4MoeRank {
             h_pad_seq_lens_cb: vec![0; max_batch],
             h_pad_gdn_state_slots: vec![phys_dummy_gdn_slot; max_batch],
             split,
-        })
+        };
+        if let Some(views) = hostkv {
+            runner.attach_hostkv(views)?;
+        }
+        Ok(runner)
     }
 }

@@ -14,10 +14,12 @@ use onecat_plan::AccelerationProfile;
 
 use crate::blocks::PoolingStrategy;
 use crate::{
-    GraphCaptureDims, ModelRunner, MtpRoundInput, MtpSyncInput, PrefillLaneRunner, StepInput,
+    GraphCaptureDims, HostKvBinding, HostKvSnapshotRunner, ModelRunner, MtpRoundInput,
+    MtpSyncInput, PrefillLaneRunner, StepInput,
 };
 
 use super::Qwen4MoeRank;
+use super::high_capacity::{lend, sync_bindings};
 use super::prefill_lane::Qwen4PrefillLaneRunner;
 
 impl ModelRunner for Qwen4MoeRank {
@@ -80,17 +82,13 @@ impl ModelRunner for Qwen4MoeRank {
         if let Some(ref mut sc_tkv) = self.tiered_scratch {
             sc_tkv.stage_query_start_loc(&input.query_start_loc);
         }
-        if !input.rope_pos_deltas.is_empty() && input.rope_pos_deltas.iter().any(|&d| d != 0) {
+        if input.rope_pos_deltas.iter().any(|&d| d != 0) {
+            let starts = &input.query_start_loc;
             for s in 0..num_seqs {
                 let delta = input.rope_pos_deltas.get(s).copied().unwrap_or(0);
-                let beg = input.query_start_loc.get(s).copied().unwrap_or(0).max(0) as usize;
-                let end = input
-                    .query_start_loc
-                    .get(s + 1)
-                    .copied()
-                    .unwrap_or(num_tokens as i32)
-                    .max(beg as i32) as usize;
-                for t in beg..end.min(num_tokens) {
+                let beg = starts.get(s).copied().unwrap_or(0).max(0) as usize;
+                let end = starts.get(s + 1).copied().unwrap_or(num_tokens as i32);
+                for t in beg..(end.max(0) as usize).min(num_tokens) {
                     self.h_rope_positions[t] = (input.positions[t] + delta).max(0);
                 }
             }
@@ -312,6 +310,8 @@ impl ModelRunner for Qwen4MoeRank {
         let split = self.split.take();
         let mut view = self.exec_view(sp_hc_graph_safe);
         view.split = split;
+        // Even a one-row prefill has an explicit (possibly empty) logit selection.
+        view.prefill = logit_token_indices.is_some();
         let completed = view.forward_target_layers_range_with_ptrs(
             sess,
             comm,
@@ -640,6 +640,22 @@ impl ModelRunner for Qwen4MoeRank {
         stream: OnecatStream,
     ) -> Result<()> {
         self.sync_tiered_kv_state_impl(sess, dirty_generations, overflow_active, stream)
+    }
+
+    fn hostkv_sync_bindings(&mut self, new: &[HostKvBinding], stream: OnecatStream) -> Result<()> {
+        sync_bindings(self.hostkv.as_deref_mut(), new, stream)
+    }
+
+    fn hostkv_lend(&mut self, lending: bool) -> Result<()> {
+        lend(self.hostkv.as_deref_mut(), lending, self.compute_stream)
+    }
+
+    fn hostkv_device(&self) -> Option<&crate::HostKvDevice> {
+        self.shared.hostkv.as_ref().map(|kv| &kv.device)
+    }
+
+    fn hostkv_snapshot(&mut self) -> Option<&mut dyn HostKvSnapshotRunner> {
+        Some(self)
     }
 
     fn tiered_kv_overflow_active(&self) -> bool {

@@ -116,11 +116,7 @@ impl Qwen4ExecView<'_> {
         let df_uses_hyper_mean = sh.use_hc && sh.dflash2.as_ref().is_some_and(|df| !df.is_causal);
         for i in layer_start..layer_end {
             if pacer.before_layer(i - layer_start)? {
-                if let Some(ple_scratch) = self.ple_scratch
-                    && ple_scratch.pending_async_wait.replace(false)
-                {
-                    ops_mem::stream_wait_event(stream, &ple_scratch.h2d_done)?;
-                }
+                self.abandon_layers(stream)?;
                 return Ok(false);
             }
             // Layer-1 PLE runs BEFORE Layer 1's attn_hyper_connection.mix!
@@ -475,11 +471,7 @@ impl Qwen4ExecView<'_> {
             pacer.after_layer(i - layer_start, stream)?;
         }
         if pacer.check_before_head(layer_end.saturating_sub(layer_start)) {
-            if let Some(ple_scratch) = self.ple_scratch
-                && ple_scratch.pending_async_wait.replace(false)
-            {
-                ops_mem::stream_wait_event(stream, &ple_scratch.h2d_done)?;
-            }
+            self.abandon_layers(stream)?;
             return Ok(false);
         }
 
@@ -535,7 +527,7 @@ impl Qwen4ExecView<'_> {
             )?;
         }
         if ran_qsa {
-            self.tiered_join_write_behind(stream)?;
+            self.end_kv_segment(stream)?;
         }
         Ok(true)
     }

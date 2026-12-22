@@ -5,6 +5,9 @@
 use std::ptr;
 
 use anyhow::Result;
+use onecat_ops::attention as ops_attn;
+use onecat_ops::linear as ops_linear;
+use onecat_ops::norm_hc as ops_hc;
 use onecat_ops::{
     Comm, DeviceMutPtr, DevicePtr, OnecatGemmFp16MultiDesc, OnecatGemmInt8Qpn8Desc,
     OnecatPagedAttnDesc, OnecatQsaDenseDecodeDesc, OnecatQsaFusedPrepDesc, OnecatQsaPreIndexDesc,
@@ -13,6 +16,7 @@ use onecat_ops::{
 };
 
 use crate::LinearWeight;
+use crate::blocks::AttnKv;
 
 use super::linear::{linear_forward_fast, linear_forward_m8_or_fast};
 use super::shared::Qwen4ExecView;
@@ -312,11 +316,8 @@ impl Qwen4ExecView<'_> {
         }
 
         let li = attn.kv_layer_idx;
-        let kv = &sh.kv_arena.layers[li];
-        let ks = DeviceMutPtr::from_opt_buf(kv.k_scales.as_ref());
-        let vs = DeviceMutPtr::from_opt_buf(kv.v_scales.as_ref());
-        let (kv_slot_mapping, tiered_on) =
-            self.tiered_prepare_kv_write(li, ptrs.slot_mapping, num_tokens, stream)?;
+        let layer = self.main_kv(li);
+        let kv_w = self.begin_kv_write(layer, ptrs.slot_mapping, num_tokens, stream)?;
         let kv_is_unscaled = !sh.kv_arena.kv_codec_kind.has_scales();
         let use_sparse = attn.indexer.is_some() && max_kv_len > sh.qsa_indexer_budget;
         let can_fuse_qk_pre_idx = !self.has_active_mrope
@@ -349,9 +350,9 @@ impl Qwen4ExecView<'_> {
                 k_norm_w: attn.k_norm_w.as_ptr(),
                 cos_sin_cache: sh.cos_sin_cache.as_ptr(),
                 positions: ptrs.positions.as_typed_ptr::<i32>(),
-                slot_mapping: kv_slot_mapping.as_typed_ptr::<i32>(),
-                k_cache: kv.k_cache.as_mut_ptr(),
-                v_cache: kv.v_cache.as_mut_ptr(),
+                slot_mapping: kv_w.slots.as_typed_ptr::<i32>(),
+                k_cache: kv_w.bases.k.as_mut_ptr(),
+                v_cache: kv_w.bases.v.as_mut_ptr(),
                 qk_raw: sc.d_idx_qk_raw.as_ptr(),
                 idx_q_norm_w: idx.q_norm_w.as_ptr(),
                 idx_k_norm_w: idx.k_norm_w.as_ptr(),
@@ -377,19 +378,12 @@ impl Qwen4ExecView<'_> {
             ops_attn::qsa_qk_norm_rope_kv_write_and_pre_index_quant(
                 &prep_desc,
                 sh.kv_arena.kv_codec,
-                ks,
-                vs,
+                kv_w.bases.k_scales,
+                kv_w.bases.v_scales,
                 stream,
             )?;
         } else {
-            self.run_qk_norm_rope_or_mrope_kv_write(
-                attn,
-                li,
-                ptrs,
-                kv_slot_mapping,
-                num_tokens,
-                stream,
-            )?;
+            self.run_qk_norm_rope_or_mrope_kv_write(attn, li, ptrs, &kv_w, num_tokens, stream)?;
 
             if let Some(ref idx) = attn.indexer {
                 if !idx_qk_done {
@@ -436,10 +430,18 @@ impl Qwen4ExecView<'_> {
             }
         }
         let pin_w =
-            self.tiered_after_kv_write(li, ptrs.slot_mapping, num_tokens, tiered_on, stream)?;
-        let resolve_bt = |sparse: bool| {
-            let dims = (num_seqs, num_tokens, max_blocks_per_seq);
-            self.tiered_resolve_attn_bt(li, sparse, ptrs, dims, (pin_w, tiered_on), stream)
+            self.finish_kv_write(layer, ptrs.slot_mapping, num_tokens, kv_w.tiered, stream)?;
+        let dims = (
+            num_seqs,
+            num_tokens,
+            max_q_len,
+            max_kv_len,
+            max_blocks_per_seq,
+        );
+        let flags = (pin_w, kv_w.tiered);
+        let resolve_kv = |sparse: bool| {
+            let ws = (ws_ptr, ws_bytes);
+            self.resolve_kv_read(layer, sparse, ptrs, dims, flags, ws, stream)
         };
         let gate_ptr = if attn.q_gate_proj.is_some() {
             DevicePtr::from_buf(&sc.d_z_or_gate)
@@ -447,13 +449,9 @@ impl Qwen4ExecView<'_> {
             DevicePtr::null()
         };
         let try_subchunk = || {
-            let dims = (
-                num_seqs,
-                num_tokens,
-                max_q_len,
-                max_kv_len,
-                max_blocks_per_seq,
-            );
+            if !kv_w.tiered {
+                return Ok(None);
+            }
             self.try_run_tiered_sparse_prefill_subchunked(
                 sess,
                 comm,
@@ -464,7 +462,7 @@ impl Qwen4ExecView<'_> {
                 softmax_scale,
                 ws_ptr,
                 ws_bytes,
-                (pin_w, tiered_on),
+                flags,
                 stream,
             )
         };
@@ -537,17 +535,11 @@ impl Qwen4ExecView<'_> {
                 use_sparse,
                 gate_ptr,
                 ptrs,
-                (
-                    num_seqs,
-                    num_tokens,
-                    max_q_len,
-                    max_kv_len,
-                    max_blocks_per_seq,
-                ),
+                dims,
                 softmax_scale,
                 ws_ptr,
                 ws_bytes,
-                (pin_w, tiered_on),
+                flags,
                 stream,
             )?;
         } else if use_sparse {
@@ -566,13 +558,13 @@ impl Qwen4ExecView<'_> {
                 max_pages: max_blocks_per_seq,
                 topk: 0,
             };
-            let mut sparse_desc = OnecatQsaSparseAttnDesc {
+            let make_sparse_desc = |kv: &AttnKv| OnecatQsaSparseAttnDesc {
                 q: sc.d_qkv.as_ptr(),
-                k_cache: kv.k_cache.as_ptr(),
-                v_cache: kv.v_cache.as_ptr(),
-                k_scales: ks.as_ptr(),
-                v_scales: vs.as_ptr(),
-                block_table: DevicePtr::from_buf(self.d_block_table).as_typed_ptr::<i32>(),
+                k_cache: kv.bases.k.as_ptr(),
+                v_cache: kv.bases.v.as_ptr(),
+                k_scales: kv.bases.k_scales.as_ptr(),
+                v_scales: kv.bases.v_scales.as_ptr(),
+                block_table: kv.block_table.as_typed_ptr::<i32>(),
                 topk_pages: DevicePtr::from_buf(&sc.d_topk_pages).as_typed_ptr::<i32>(),
                 token_to_seq: ptrs.tok_to_seq.as_typed_ptr::<i32>(),
                 seq_lens: ptrs.seq_lens.as_typed_ptr::<i32>(),
@@ -612,15 +604,14 @@ impl Qwen4ExecView<'_> {
                     ws_bytes,
                     stream,
                 )?;
-                let attn_bt = resolve_bt(true)?;
-                sparse_desc.block_table = attn_bt.as_typed_ptr::<i32>();
+                let kv = resolve_kv(true)?;
                 let dense = |max_dense_kv_len| {
                     ops_attn::qsa_dense_decode_g4_m8_fp16(
                         &OnecatQsaDenseDecodeDesc {
                             q: sc.d_qkv.as_ptr(),
-                            k_cache: kv.k_cache.as_ptr(),
-                            v_cache: kv.v_cache.as_ptr(),
-                            block_table: attn_bt.as_typed_ptr::<i32>(),
+                            k_cache: kv.bases.k.as_ptr(),
+                            v_cache: kv.bases.v.as_ptr(),
+                            block_table: kv.block_table.as_typed_ptr::<i32>(),
                             token_to_seq: ptrs.tok_to_seq.as_typed_ptr::<i32>(),
                             seq_lens: ptrs.seq_lens.as_typed_ptr::<i32>(),
                             query_positions: ptrs.positions.as_typed_ptr::<i32>(),
@@ -640,6 +631,7 @@ impl Qwen4ExecView<'_> {
                         stream,
                     )
                 };
+                let sparse_desc = make_sparse_desc(&kv);
                 decode::run_gated_decode(budget, dense, |min_len| {
                     ops_attn::qsa_sparse_decode_gated(sess, &sparse_desc, gate_ptr, min_len, stream)
                 })?;
@@ -661,10 +653,9 @@ impl Qwen4ExecView<'_> {
                 if let Some(gf) = try_subchunk()? {
                     gate_fused = gf;
                 } else {
-                    sparse_desc.block_table = resolve_bt(true)?.as_typed_ptr::<i32>();
                     ops_attn::qsa_sparse_prefill_union_d256_fp16(
                         sess,
-                        &sparse_desc,
+                        &make_sparse_desc(&resolve_kv(true)?),
                         gate_ptr,
                         stream,
                     )?;
@@ -690,18 +681,18 @@ impl Qwen4ExecView<'_> {
                 if let Some(gf) = try_subchunk()? {
                     gate_fused = gf;
                 } else {
-                    sparse_desc.block_table = resolve_bt(true)?.as_typed_ptr::<i32>();
-                    ops_attn::qsa_sparse_attention(sess, &sparse_desc, stream)?;
+                    let desc = make_sparse_desc(&resolve_kv(true)?);
+                    ops_attn::qsa_sparse_attention(sess, &desc, stream)?;
                 }
             }
         } else if can_g4_dense {
-            let attn_bt = resolve_bt(false)?;
+            let kv = resolve_kv(false)?;
             ops_attn::qsa_dense_decode_g4_m8_fp16(
                 &OnecatQsaDenseDecodeDesc {
                     q: sc.d_qkv.as_ptr(),
-                    k_cache: kv.k_cache.as_ptr(),
-                    v_cache: kv.v_cache.as_ptr(),
-                    block_table: attn_bt.as_typed_ptr::<i32>(),
+                    k_cache: kv.bases.k.as_ptr(),
+                    v_cache: kv.bases.v.as_ptr(),
+                    block_table: kv.block_table.as_typed_ptr::<i32>(),
                     token_to_seq: ptrs.tok_to_seq.as_typed_ptr::<i32>(),
                     seq_lens: ptrs.seq_lens.as_typed_ptr::<i32>(),
                     query_positions: ptrs.positions.as_typed_ptr::<i32>(),
@@ -722,14 +713,14 @@ impl Qwen4ExecView<'_> {
             )?;
             gate_fused = true;
         } else {
-            let attn_bt = resolve_bt(false)?;
+            let kv = resolve_kv(false)?;
             let pa_desc = OnecatPagedAttnDesc {
                 q: sc.d_qkv.as_ptr(),
-                k_cache: kv.k_cache.as_ptr(),
-                v_cache: kv.v_cache.as_ptr(),
-                k_scales: ks.as_ptr(),
-                v_scales: vs.as_ptr(),
-                block_table: attn_bt.as_typed_ptr::<i32>(),
+                k_cache: kv.bases.k.as_ptr(),
+                v_cache: kv.bases.v.as_ptr(),
+                k_scales: kv.bases.k_scales.as_ptr(),
+                v_scales: kv.bases.v_scales.as_ptr(),
+                block_table: kv.block_table.as_typed_ptr::<i32>(),
                 seq_lens: ptrs.seq_lens.as_typed_ptr::<i32>(),
                 query_start_loc: ptrs.q_start.as_typed_ptr::<i32>(),
                 output: sc.d_attn_out.as_mut_ptr(),

@@ -8,7 +8,7 @@ use onecat_ops::DeviceInfo;
 use crate::accel::{OnecwPackProbe, SpecAccelPolicy};
 use crate::capacity::VramBudget;
 use crate::compute_dynamic_prefix_gdn_slots_plan;
-use crate::config::{EngineConfig, KvCodecKind};
+use crate::config::EngineConfig;
 use crate::lane::PrefillLanePlan;
 use crate::lane_policy::LanePolicy;
 use crate::model_config::{ModelConfig, QuantScheme};

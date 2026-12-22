@@ -1317,6 +1317,7 @@ name = "onecat-models"
 version = "2.0.1"
 dependencies = [
  "anyhow",
+ "onecat-hostkv",
  "onecat-ops",
  "onecat-plan",
  "onecat-vision",

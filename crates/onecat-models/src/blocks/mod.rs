@@ -28,7 +28,7 @@ pub mod vision_bridge;
 pub use cancel_gate::{
     CANCEL_PACER_MIN_TOKENS, ForwardOutcome, LayerCancelPacer, StepCancelContext, StepCancelGate,
 };
-pub use dcp::{DcpAttentionArgs, DcpAttentionState, VocabParallelEmbed};
+pub use dcp::{AttnKv, DcpAttentionArgs, DcpAttentionState, VocabParallelEmbed};
 pub use dense_ops::{DenseGqaBuffers, DenseGqaDims, forward_dense_gqa_attn, forward_dense_mlp};
 pub use dflash2::{
     DFLASH2_LEGACY_META_LEN, DFLASH2_MAX_TARGETS, DFLASH2_META_LEN, DFlash2CtxScratch,

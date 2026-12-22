@@ -105,7 +105,7 @@ impl Qwen4KvBlockHostLayout {
 }
 
 #[inline]
-fn encode_ngram_ctx(ctx: [i64; 2]) -> [u8; PLE_NGRAM_SLOT_BYTES] {
+pub(super) fn encode_ngram_ctx(ctx: [i64; 2]) -> [u8; PLE_NGRAM_SLOT_BYTES] {
     let mut out = [0u8; PLE_NGRAM_SLOT_BYTES];
     out[..8].copy_from_slice(&ctx[0].to_le_bytes());
     out[8..16].copy_from_slice(&ctx[1].to_le_bytes());
@@ -113,7 +113,7 @@ fn encode_ngram_ctx(ctx: [i64; 2]) -> [u8; PLE_NGRAM_SLOT_BYTES] {
 }
 
 #[inline]
-fn decode_ngram_ctx(bytes: &[u8]) -> Result<[i64; 2]> {
+pub(super) fn decode_ngram_ctx(bytes: &[u8]) -> Result<[i64; 2]> {
     if bytes.len() < PLE_NGRAM_SLOT_BYTES {
         bail!(
             "Qwen4 PLE ngram_ctx host buffer too short: {} < {}",

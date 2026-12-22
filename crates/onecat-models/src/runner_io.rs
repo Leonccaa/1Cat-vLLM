@@ -171,6 +171,15 @@ pub struct PrefillLaneChunkInput {
 /// (separate `cublasHandle_t` + workspace) and optional dedicated TP `Comm`, sharing read-only
 /// weights and disjoint-slot KV/GDN arenas with the rank's main `ModelRunner`.
 pub trait PrefillLaneRunner: Send {
+    /// Apply native block updates on this path before its next GPU use.
+    fn hostkv_sync_bindings(
+        &mut self,
+        _updates: &[crate::HostKvBinding],
+        _stream: OnecatStream,
+    ) -> Result<()> {
+        anyhow::bail!("model does not implement high-capacity KV bindings")
+    }
+
     fn execute_lane_chunk(
         &mut self,
         sess: &Session,

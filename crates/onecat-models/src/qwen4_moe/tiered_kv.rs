@@ -14,7 +14,8 @@ use onecat_ops::{Comm, DeviceMutPtr, DevicePtr, OnecatQsaSparseAttnDesc, OnecatS
 use onecat_plan::{HostKvPlan, KvCodecKind, compact_kv_page_bytes};
 
 use crate::blocks::{
-    DcpAttentionArgs, PagedKvArena, TIERED_OVERFLOW_GRAPH_BIT, TieredKvConfig, TieredKvShared,
+    AttnKv, DcpAttentionArgs, PagedKvArena, TIERED_OVERFLOW_GRAPH_BIT, TieredKvConfig,
+    TieredKvShared,
 };
 
 use super::Qwen4MoeRank;
@@ -439,8 +440,7 @@ impl Qwen4ExecView<'_> {
                         &DcpAttentionArgs {
                             q: sub_q,
                             kv_arena: &sh.kv_arena,
-                            kv_layer_idx: li,
-                            block_table: attn_bt,
+                            kv: AttnKv::native(&sh.kv_arena, li, attn_bt),
                             topk_pages: sub_topk,
                             seq_lens: sub_seq_lens,
                             query_start_loc: sub_q_start,
@@ -495,87 +495,6 @@ impl Qwen4ExecView<'_> {
             }
         }
         Ok(Some(self.dcp.is_some()))
-    }
-
-    /// Runs DCP attention with automatic zero-overflow sub-chunking when Active Sparse Host KV
-    /// is active during long-context sparse prefill, or single-shot DCP attention otherwise.
-    #[allow(clippy::too_many_arguments)]
-    pub(super) fn run_qsa_dcp_attention(
-        &self,
-        sess: &Session,
-        comm: Option<&Comm>,
-        dcp: &crate::blocks::DcpAttentionState,
-        li: usize,
-        use_sparse: bool,
-        gate_ptr: DevicePtr,
-        ptrs: &TargetStepPtrs,
-        dims: (i32, i32, i32, i32, i32),
-        softmax_scale: f32,
-        ws_ptr: DeviceMutPtr,
-        ws_bytes: usize,
-        flags: (bool, bool),
-        stream: OnecatStream,
-    ) -> Result<bool> {
-        if use_sparse
-            && let Some(gf) = self.try_run_tiered_sparse_prefill_subchunked(
-                sess,
-                comm,
-                li,
-                gate_ptr,
-                ptrs,
-                dims,
-                softmax_scale,
-                ws_ptr,
-                ws_bytes,
-                flags,
-                stream,
-            )?
-        {
-            return Ok(gf);
-        }
-        let (num_seqs, num_tokens, max_q_len, max_kv_len, max_blocks_per_seq) = dims;
-        let sh = self.shared;
-        let sc = self.scratch;
-        let attn_bt = self.tiered_resolve_attn_bt(
-            li,
-            use_sparse,
-            ptrs,
-            (num_seqs, num_tokens, max_blocks_per_seq),
-            flags,
-            stream,
-        )?;
-        dcp.forward_attention(
-            sess,
-            comm,
-            &DcpAttentionArgs {
-                q: DevicePtr::from_buf(&sc.d_qkv),
-                kv_arena: &sh.kv_arena,
-                kv_layer_idx: li,
-                block_table: attn_bt,
-                topk_pages: if use_sparse {
-                    DevicePtr::from_buf(&sc.d_topk_pages)
-                } else {
-                    DevicePtr::null()
-                },
-                seq_lens: ptrs.seq_lens,
-                query_start_loc: ptrs.q_start,
-                query_positions: ptrs.positions,
-                q_gate: gate_ptr,
-                output: DeviceMutPtr::from_buf(&sc.d_attn_out),
-                workspace: ws_ptr,
-                workspace_bytes: ws_bytes,
-                num_seqs,
-                num_tokens,
-                max_q_len,
-                max_kv_len,
-                max_blocks_per_seq,
-                topk_num_pages: if use_sparse { sh.qsa_topk_num_pages } else { 0 },
-                softmax_scale,
-                is_causal: true,
-            },
-            stream,
-        )?;
-        Ok(true)
     }
 
     /// Closes the CUDA-Graph-safe write-behind fork-join edge at the end of a layer range.

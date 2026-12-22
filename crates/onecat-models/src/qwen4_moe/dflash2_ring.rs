@@ -35,6 +35,11 @@ impl Layout {
     pub fn spare(self) -> usize {
         self.pages * self.page - self.window
     }
+
+    /// Blocks of one slot.
+    pub fn slot_blocks(self) -> usize {
+        self.pages
+    }
     pub fn blocks(self) -> usize {
         self.pages * self.slots + 1
     }
@@ -228,6 +233,25 @@ impl Ring {
             }
         }
         Ok(())
+    }
+
+    /// Draft windows of the checkpoint slots, by physical slot: `(slot 0, bytes, slots)`.
+    pub(super) fn checkpoint_parts(
+        &self,
+        s: &Qwen4DFlash2Shared,
+    ) -> Result<Vec<(DeviceMutPtr, usize, usize)>> {
+        let slots = self
+            .layout
+            .slots
+            .checked_sub(self.active)
+            .ok_or_else(|| anyhow::anyhow!("draft ring has no checkpoint slots"))?;
+        let mut out = Vec::new();
+        self.visit(s, |buf, off, n| {
+            let base = DeviceMutPtr::from_buf_offset(buf, off + self.active * n);
+            out.push((base, n, slots));
+            Ok(())
+        })?;
+        Ok(out)
     }
 
     pub fn sync_prefix(
