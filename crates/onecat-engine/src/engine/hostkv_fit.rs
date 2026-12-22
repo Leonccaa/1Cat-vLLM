@@ -313,6 +313,12 @@ impl State {
             serial_save = self.plan.scheduler.hostkv_serial_save,
             "Host KV plan holds on all ranks"
         );
+        if budget.snapshot_bytes == 0 {
+            warn!(
+                blocks = budget.blocks,
+                "No RAM budget left for Host KV snapshots. Active KV and GPU prefix caching remain enabled, but prefixes cannot be restored from RAM."
+            );
+        }
         Ok(())
     }
 }
