@@ -17,8 +17,14 @@ pub(super) struct HostKvState {
 }
 
 impl HostKvState {
-    pub(super) fn draft_valid(&self, pool: &PagedKvPool, block: i32) -> bool {
-        self.draft_blocks.rows(pool, block) == pool.block_size()
+    // A physical eviction also removed the anchors of RAM-only ancestors.
+    // Only the newly inserted suffix needs to recover them.
+    pub(super) fn anchor_ram_parents(&self, pool: &mut PagedKvPool, inserted: &[u64]) {
+        for &key in inserted {
+            if self.history.has_endpoint(key) {
+                pool.attach_state_anchor(key);
+            }
+        }
     }
 
     /// Main prefill and Lane chunks write draft context for every row they compute. Call
@@ -47,6 +53,10 @@ impl HostKvState {
 pub(super) struct DraftBlocks(Vec<(u64, usize)>);
 
 impl DraftBlocks {
+    pub(super) fn valid(&self, pool: &PagedKvPool, block: i32) -> bool {
+        self.rows(pool, block) == pool.block_size()
+    }
+
     fn rows(&self, pool: &PagedKvPool, block: i32) -> usize {
         let id = block as usize;
         self.0
@@ -90,6 +100,23 @@ impl DraftBlocks {
 mod tests;
 
 impl super::ContinuousScheduler {
+    pub(super) fn hostkv_replace_draft_holes(&mut self, seq_id: u64, keys: &[u64]) {
+        if let (Some(s), Some(cache)) = (&self.hostkv, &self.hybrid_cache)
+            && s.draft.pages != 0
+        {
+            // If a peer still needs the old chain, canonicalization will
+            // reject the incomplete window and leave this sequence private.
+            let _ = onecat_kv::hostkv_restore::prepare_draft_prefix(
+                &mut self.kv_pool,
+                cache,
+                keys,
+                keys.len().saturating_sub(s.draft.pages),
+                Some(seq_id),
+                |pool, id| s.draft_blocks.valid(pool, id),
+            );
+        }
+    }
+
     /// Install only after all ranks agree on the allocated pool and snapshot sizes.
     /// Rebuilding the scheduler after wake starts an empty, independent history.
     pub(crate) fn enable_hostkv(
@@ -135,9 +162,18 @@ impl super::ContinuousScheduler {
     }
 
     pub(crate) fn hostkv_retired(&mut self) -> Vec<u64> {
-        self.hostkv
-            .as_mut()
-            .map_or_else(Vec::new, |s| s.history.take_retired())
+        let Some(s) = &mut self.hostkv else {
+            return Vec::new();
+        };
+        // Removal can race a new GPU checkpoint or a replacement RAM copy.
+        for key in s.history.take_lost_endpoints() {
+            if !s.history.has_endpoint(key)
+                && !self.hybrid_cache.as_ref().is_some_and(|c| c.contains(key))
+            {
+                onecat_kv::hostkv_restore::retire_checkpoint(&mut self.kv_pool, key);
+            }
+        }
+        s.history.take_retired()
     }
 
     pub(crate) fn hostkv_rank_complete(

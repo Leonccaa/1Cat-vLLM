@@ -301,7 +301,7 @@ impl ContinuousScheduler {
                         .get(resident[i - 1])
                         .is_some_and(|e| matches!(e.state, HybridStateKind::GdnSlot(_)))
                         && s.draft
-                            .ready(&table[..i], |id| s.draft_valid(&self.kv_pool, id))
+                            .ready(&table[..i], |id| s.draft_blocks.valid(&self.kv_pool, id))
                 })
             })
             .unwrap_or(0);
@@ -574,8 +574,16 @@ impl ContinuousScheduler {
         let Some(pages) = s.history.pages(keys) else {
             return Prepare::Shorter;
         };
-        let shared = self.kv_pool.match_prefix_len(keys);
-        let draft_start = n.saturating_sub(s.draft.pages);
+        let Some(shared) = onecat_kv::hostkv_restore::prepare_draft_prefix(
+            &mut self.kv_pool,
+            cache,
+            keys,
+            n.saturating_sub(s.draft.pages),
+            None,
+            |pool, id| s.draft_blocks.valid(pool, id),
+        ) else {
+            return Prepare::Shorter;
+        };
         // Exact owner feasibility after unrelated requests drain. Tail allocation is
         // still the native allocator's job and can use its normal owner fallback.
         let dcp = self.kv_pool.dcp_size();
@@ -605,46 +613,27 @@ impl ContinuousScheduler {
         }
         let seq_id = self.next_temp_embed_id;
         self.next_temp_embed_id = seq_id.wrapping_add(1);
-        // The native pool has no read-only page-table lookup. Probe only the
-        // shared draft window, without touching request admission counters.
-        let mut valid = HashSet::new();
-        if draft_start < shared {
-            if self
-                .kv_pool
-                .register_prefix_unmetered(seq_id, &target.key, shared, target.tenant)
-                .is_err()
-            {
-                return Prepare::Shorter;
-            }
-            if let Some(table) = self.kv_pool.block_table(seq_id) {
-                valid.extend(
-                    table
-                        .iter()
-                        .skip(draft_start)
-                        .copied()
-                        .filter(|&id| s.draft_valid(&self.kv_pool, id)),
-                );
-            }
-            self.kv_pool.free_sequence(seq_id);
-            if valid.len() != shared - draft_start {
-                return Prepare::Shorter;
-            }
-        }
         let (Some(s), Some(cache)) = (&mut self.hostkv, &mut self.hybrid_cache) else {
             return Prepare::Shorter;
         };
         if let Some(h) = fallback {
             cache.pin(h);
         }
+        let draft_blocks = &s.draft_blocks;
         let batch = RestoreRequest {
             seq_id,
             key: &target.key,
             blocks: n,
             lora_adapter_hash: target.tenant,
         }
-        .prepare(&mut s.history, &mut self.kv_pool, cache, s.draft, |id| {
-            valid.contains(&id)
-        });
+        .prepare(
+            &mut s.history,
+            &mut self.kv_pool,
+            cache,
+            shared,
+            s.draft,
+            |pool, id| draft_blocks.valid(pool, id),
+        );
         if let Some(b) = &batch {
             // Other requests can allocate blocks and run throughout the transfer.
             // The private targets get a RAM page only upon successful publication.
@@ -723,6 +712,9 @@ impl ContinuousScheduler {
     fn hostkv_publish_restore(&mut self, f: &Flight, adopted: bool) -> Result<Option<Ready>> {
         let keys = f.target.key.as_slice();
         let n = keys.len();
+        if adopted {
+            self.hostkv_replace_draft_holes(f.seq_id, keys);
+        }
         let shared = self.kv_pool.match_prefix_len(keys);
         let usable = self.hostkv_native_limit(&keys[..shared], f.target.tenant);
         let native = self.peek_matched_prefix_blocks(&keys[..usable]);
@@ -758,7 +750,7 @@ impl ContinuousScheduler {
                 rebuild_tokens: n * bs,
             },
             |pool, winners| {
-                if !s.draft.ready(winners, |id| s.draft_valid(pool, id)) {
+                if !s.draft.ready(winners, |id| s.draft_blocks.valid(pool, id)) {
                     return false;
                 }
                 // The native helper computes the winning chain before committing it.
@@ -773,6 +765,9 @@ impl ContinuousScheduler {
             cache.unpin(h);
         }
         bind_result?;
+        if result.is_ok() {
+            s.anchor_ram_parents(&mut self.kv_pool, &keys[shared..]);
+        }
         Ok(result.ok().map(|lease| Ready {
             target: Target {
                 key: f.target.key.clone(),

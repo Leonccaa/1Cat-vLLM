@@ -1095,13 +1095,30 @@ impl UnifiedRadixCache {
     /// Evicts up to `num_blocks` physical KV blocks strictly **leaf-first** in
     /// `(Orphan-First, LRU)` order.
     pub fn evict_blocks(&mut self, num_blocks: usize) -> EvictedBlocks {
+        self.evict_blocks_from(num_blocks, None)
+    }
+
+    /// For targeted eviction the caller supplies a single unpinned leaf
+    /// and at most that leaf's block count.
+    pub(crate) fn evict_blocks_from(
+        &mut self,
+        num_blocks: usize,
+        leaf: Option<NodeId>,
+    ) -> EvictedBlocks {
         let requires = self.requires_state_component;
         let mut block_ids = Vec::with_capacity(num_blocks);
         let mut hashes = Vec::with_capacity(num_blocks);
         let mut remaining = num_blocks;
 
         while remaining > 0 {
-            let Some(&(rank, tick, leaf_id)) = self.evictable_leaves.first() else {
+            let (rank, tick, leaf_id) = if let Some(id) = leaf {
+                let Some(node) = self.node(id) else { break };
+                debug_assert!(node.lock_ref == 0 && node.children.is_empty());
+                debug_assert!(remaining <= node.blocks.len());
+                (self.leaf_evict_rank(node), node.last_access_tick, id)
+            } else if let Some(&next) = self.evictable_leaves.first() {
+                next
+            } else {
                 break;
             };
             self.evictable_leaves.remove(&(rank, tick, leaf_id));

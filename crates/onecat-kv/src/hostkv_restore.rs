@@ -15,6 +15,74 @@
 
 use crate::{CheckpointTier, HybridPrefixCache, HybridStateKind, PagedKvPool, PrefixKey};
 
+/// The last state copy expired without an L2 offload.
+pub fn retire_checkpoint(pool: &mut PagedKvPool, key: u64) {
+    let blocks = pool.radix.detach_state_anchor_and_reclaim_unit(key);
+    for id in blocks.block_ids {
+        pool.recycle_radix_block(id);
+    }
+    pool.maybe_reset_overflow_latch();
+}
+
+/// A long restore may leave holes before its draft window. A shorter
+/// endpoint needs private destinations from the first hole onward.
+/// With no completed sequence this only limits sharing for the proposed
+/// restore. Recheck the entire conflicting subtree just before publishing
+/// a short prefill or restore. Live readers and GPU checkpoints win.
+pub fn prepare_draft_prefix(
+    pool: &mut PagedKvPool,
+    cache: &HybridPrefixCache,
+    keys: &[u64],
+    window_start: usize,
+    completed: Option<u64>,
+    valid: impl Fn(&PagedKvPool, i32) -> bool,
+) -> Option<usize> {
+    let mut scanned = 0;
+    let mut cut = None;
+    let shared = pool.radix.visit_prefix_blocks(keys, |blocks| {
+        if cut.is_none() {
+            let skip = window_start.saturating_sub(scanned).min(blocks.len());
+            cut = blocks[skip..]
+                .iter()
+                .position(|&id| !valid(pool, id))
+                .map(|i| scanned + skip + i);
+        }
+        scanned += blocks.len();
+    });
+    let Some(cut) = cut else { return Some(shared) };
+    let tree = &pool.radix;
+    let root = *tree.hash_to_node.get(&keys[cut])?;
+    let offset = tree.node(root)?.keys.iter().position(|&k| k == keys[cut])?;
+    let mut parts = vec![(root, offset)];
+    let mut i = 0;
+    while let Some(&(id, keep)) = parts.get(i) {
+        let node = tree.node(id)?;
+        if node.lock_ref != 0 || node.keys[keep..].iter().any(|&k| cache.contains(k)) {
+            return None;
+        }
+        parts.extend(node.children.values().map(|&child| (child, 0)));
+        i += 1;
+    }
+    let Some(seq) = completed else {
+        return Some(cut);
+    };
+    let replacement = pool.block_table(seq)?.get(cut..keys.len())?;
+    if pool.seq_len(seq) / pool.block_size() < keys.len()
+        || !replacement.iter().all(|&id| valid(pool, id))
+    {
+        return None;
+    }
+    // Remove children before their parents. Do not cross the shared boundary.
+    for (id, keep) in parts.into_iter().rev() {
+        let count = pool.radix.node(id)?.keys.len() - keep;
+        let evicted = pool.radix.evict_blocks_from(count, Some(id));
+        for id in evicted.block_ids {
+            pool.recycle_radix_block(id);
+        }
+    }
+    Some(cut)
+}
+
 /// A boundary that every participating rank reported as fully restored.
 #[derive(Debug, Clone, Copy)]
 pub struct RestoredBoundary<'a> {
@@ -85,7 +153,7 @@ impl RestoreLease {
     }
 }
 
-/// For paged draft KV, use this for ordinary prefill as well as RAM restore.
+/// Return the previously shared length on successful canonicalization.
 /// A long restore may have initialized only its last draft window. If an
 /// existing prefix would replace freshly computed draft blocks with holes,
 /// keep the private table and skip attaching a checkpoint for this turn.
@@ -94,10 +162,8 @@ pub fn try_commit_prefix_key(
     seq_id: u64,
     key: &PrefixKey,
     ready: impl FnOnce(&PagedKvPool, &[i32]) -> bool,
-) -> bool {
-    let Some(table) = pool.block_table(seq_id) else {
-        return false;
-    };
+) -> Option<usize> {
+    let table = pool.block_table(seq_id)?;
     let n = (pool.seq_len(seq_id) / pool.block_size()).min(key.len());
     let mut winners = Vec::new();
     let shared = pool
@@ -107,10 +173,10 @@ pub fn try_commit_prefix_key(
         });
     winners.extend_from_slice(&table[shared..n]);
     if !ready(pool, &winners) {
-        return false;
+        return None;
     }
     pool.commit_prefix_key(seq_id, key);
-    true
+    Some(shared)
 }
 
 /// Publishes a boundary after all ranks succeeded. Registration and both protections happen
@@ -139,7 +205,7 @@ pub fn publish_restored(
         return Err(RestoreMiss::Boundary);
     }
     let anchor = keys[b.blocks - 1];
-    if !try_commit_prefix_key(pool, b.seq_id, b.key, ready) {
+    if try_commit_prefix_key(pool, b.seq_id, b.key, ready).is_none() {
         abort_restore(pool, cache, b.seq_id, b.slot);
         return Err(RestoreMiss::IncompleteContext);
     }

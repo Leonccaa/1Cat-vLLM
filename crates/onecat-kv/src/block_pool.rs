@@ -221,11 +221,7 @@ impl PagedKvPool {
             {
                 self.pending_evict_ops.push(op);
             }
-            let blk = &mut self.blocks[phys_id as usize];
-            debug_assert!(blk.ref_count == 0 && blk.in_radix);
-            blk.in_radix = false;
-            blk.tier = BlockTierState::L2HostOnly;
-            self.push_free_unhashed(phys_id);
+            self.recycle_radix_block(phys_id);
         }
         if allow_l2_offload && self.hicache.is_some() {
             match state {
@@ -797,6 +793,14 @@ impl PagedKvPool {
         }
     }
 
+    pub(crate) fn recycle_radix_block(&mut self, phys_id: i32) {
+        let blk = &mut self.blocks[phys_id as usize];
+        debug_assert!(blk.ref_count == 0 && blk.in_radix);
+        blk.in_radix = false;
+        blk.tier = BlockTierState::L2HostOnly;
+        self.push_free_unhashed(phys_id);
+    }
+
     fn evict_one_radix_to_unhashed(&mut self) -> bool {
         let evicted = self.radix.evict_blocks(1);
         let Some(&id) = evicted.block_ids.first() else {
@@ -809,11 +813,7 @@ impl PagedKvPool {
             self.pending_evict_ops.push(op);
         }
         self.evicted_hashes.extend(evicted.hashes);
-        let blk = &mut self.blocks[id as usize];
-        debug_assert!(blk.ref_count == 0 && blk.in_radix);
-        blk.in_radix = false;
-        blk.tier = BlockTierState::L2HostOnly;
-        self.push_free_unhashed(id);
+        self.recycle_radix_block(id);
         self.maybe_reset_overflow_latch();
         true
     }

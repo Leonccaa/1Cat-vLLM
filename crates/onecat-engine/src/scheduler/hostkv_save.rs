@@ -331,6 +331,7 @@ impl ContinuousScheduler {
     /// Canonicalize only the pages covered by an exact completed checkpoint.
     /// For DFlash2, a pre-existing canonical peer must have the required draft window.
     pub(super) fn hostkv_commit_prefix(&mut self, key: &PrefixKey, seq_id: u64) -> bool {
+        self.hostkv_replace_draft_holes(seq_id, key.as_slice());
         let Some(state) = &mut self.hostkv else {
             return false;
         };
@@ -340,15 +341,18 @@ impl ContinuousScheduler {
             key,
             |pool, blocks| {
                 blocks.len() == key.len()
-                    && state.draft.ready(blocks, |id| state.draft_valid(pool, id))
+                    && state
+                        .draft
+                        .ready(blocks, |id| state.draft_blocks.valid(pool, id))
             },
         );
-        if ready {
+        if let Some(shared) = ready {
+            state.anchor_ram_parents(&mut self.kv_pool, &key.as_slice()[shared..]);
             self.recall_native_added();
         } else {
             state.saves.stats.draft_unavailable += 1;
         }
-        ready
+        ready.is_some()
     }
 
     pub(super) fn hostkv_checkpoint_key(
@@ -428,7 +432,7 @@ impl ContinuousScheduler {
                 return None;
             }
             let ready = state.draft.ready(source.blocks.blocks(), |id| {
-                state.draft_valid(&self.kv_pool, id)
+                state.draft_blocks.valid(&self.kv_pool, id)
             });
             if let Some(batch) = state.saves.submit(
                 source,

@@ -87,8 +87,10 @@ fn owner_shortfall_cannot_evict_even_the_last_unpinned_checkpoint() {
         lora_adapter_hash: 0,
     };
     assert!(
-        req.prepare(&mut h, &mut pool, &mut cache, draft, |_| true)
-            .is_none()
+        req.prepare(&mut h, &mut pool, &mut cache, req.blocks, draft, |_, _| {
+            true
+        })
+        .is_none()
     );
     assert!(pool.block_table(27).is_none());
     assert_eq!(pool.free_blocks(), 6);
@@ -120,12 +122,16 @@ fn partial_native_hit_restores_only_private_pages_and_does_not_count_admission()
         lora_adapter_hash: 0,
     };
     assert!(
-        req.prepare(&mut h, &mut pool, &mut cache, draft, |_| false)
-            .is_none()
+        req.prepare(&mut h, &mut pool, &mut cache, req.blocks, draft, |_, _| {
+            false
+        })
+        .is_none()
     );
     assert_eq!(cache.free_gdn_slots(), 1);
     let r = req
-        .prepare(&mut h, &mut pool, &mut cache, draft, |_| true)
+        .prepare(&mut h, &mut pool, &mut cache, req.blocks, draft, |_, _| {
+            true
+        })
         .unwrap();
     assert_eq!(r.direction, HostKvSnapshotDirection::Restore);
     assert_eq!(pool.prefix_hit_rate(), 0.0);
@@ -167,7 +173,9 @@ fn retired_ids_exclude_every_record_read_by_an_unanswered_restore() {
         lora_adapter_hash: 0,
     };
     let r = req
-        .prepare(&mut h, &mut pool, &mut cache, draft, |_| true)
+        .prepare(&mut h, &mut pool, &mut cache, req.blocks, draft, |_, _| {
+            true
+        })
         .unwrap();
     h.cancel(r.batch_id);
     // It takes the KV page at once. The state and index records are still being read.
@@ -236,40 +244,6 @@ fn saved_history(key: &PrefixKey) -> History {
 }
 
 #[test]
-fn missing_shared_draft_rejects_before_evicting_unrelated_blocks() {
-    let mut pool = PagedKvPool::new(136, 16, true);
-    pool.enable_state_unit_eviction();
-    let mut cache = HybridPrefixCache::new_gdn(8, 3);
-    let other = native_chain(&mut pool, &mut cache, &[9; 6 * 16]);
-    let long = native_chain(&mut pool, &mut cache, &[1; 130 * 16]);
-    let mut tokens = [1; 64];
-    tokens[32..].fill(2);
-    let key = PrefixKey::from_tokens(&tokens, 16);
-    let mut h = saved_history(&key);
-    let req = RestoreRequest {
-        seq_id: 27,
-        key: &key,
-        blocks: 4,
-        lora_adapter_hash: 0,
-    };
-    assert!(
-        req.prepare(
-            &mut h,
-            &mut pool,
-            &mut cache,
-            DraftWindow { pages: 128 },
-            |_| false
-        )
-        .is_none()
-    );
-    assert!(!h.restore_in_flight());
-    assert!(pool.block_table(27).is_none());
-    assert_eq!(pool.match_prefix_len(long.as_slice()), 130);
-    assert_eq!(pool.match_prefix_len(other.as_slice()), 6);
-    assert_eq!(cache.sync_evictions(&mut pool), 0);
-}
-
-#[test]
 fn restore_reuses_the_state_slot_of_the_evicted_block() {
     let mut pool = PagedKvPool::new(66, 16, true);
     pool.enable_state_unit_eviction();
@@ -289,12 +263,64 @@ fn restore_reuses_the_state_slot_of_the_evicted_block() {
             &mut h,
             &mut pool,
             &mut cache,
+            req.blocks,
             DraftWindow { pages: 0 },
-            |_| true,
+            |_, _| true,
         )
         .unwrap();
     assert_eq!(pool.match_prefix_len(x.as_slice()), 63);
     assert_eq!(b.states[0].0, 8);
     assert!(cache.get(a.as_slice()[1]).is_some());
     assert_eq!(cache.sync_evictions(&mut pool), 0);
+}
+
+#[test]
+fn draft_holes_only_cut_a_branch_if_every_child_is_idle() {
+    use onecat_kv::hostkv_restore::prepare_draft_prefix;
+    let mut pool = PagedKvPool::new(16, 16, true);
+    pool.enable_state_unit_eviction();
+    let mut cache = HybridPrefixCache::new_gdn(8, 3);
+    let key = native_chain(&mut pool, &mut cache, &[1; 8 * 16]);
+    let keys = key.as_slice();
+    let probe = |pool: &mut PagedKvPool, cache: &HybridPrefixCache| {
+        prepare_draft_prefix(pool, cache, &keys[..5], 2, None, |_, _| false)
+    };
+    assert_eq!(probe(&mut pool, &cache), None);
+    cache.invalidate_hash(keys[7]).unwrap();
+    pool.register_prefix_unmetered(22, &key, 5, 0).unwrap();
+    assert_eq!(probe(&mut pool, &cache), None);
+    pool.free_sequence(22);
+    let mut fork = [1; 6 * 16];
+    fork[4 * 16..].fill(2);
+    let branch = native_chain(&mut pool, &mut cache, &fork);
+    assert_eq!(probe(&mut pool, &cache), None);
+    cache.invalidate_hash(branch.as_slice()[5]).unwrap();
+    pool.register_prefix_unmetered(23, &branch, 6, 0).unwrap();
+    assert_eq!(probe(&mut pool, &cache), None);
+    pool.free_sequence(23);
+    assert_eq!(pool.match_prefix_len(keys), 8);
+    assert_eq!(pool.match_prefix_len(branch.as_slice()), 6);
+    // Both children and the rest of their shared edge can be reclaimed.
+    assert_eq!(probe(&mut pool, &cache), Some(2));
+    assert_eq!(pool.match_prefix_len(keys), 8);
+    pool.register_prefix_unmetered(99, &key, 2, 0).unwrap();
+    pool.append_slots(99, 3 * 16).unwrap();
+    assert_eq!(
+        prepare_draft_prefix(&mut pool, &cache, &keys[..5], 2, Some(99), |p, id| p
+            .is_private_block(id as usize)),
+        Some(2)
+    );
+    pool.free_sequence(99);
+    assert_eq!(pool.match_prefix_len(keys), 2);
+    assert_eq!(pool.match_prefix_len(branch.as_slice()), 2);
+    assert_eq!(pool.free_blocks(), 16);
+    assert_eq!(
+        pool.register_prefix_unmetered(33, &key, 8, 0)
+            .unwrap()
+            .cached_blocks,
+        2
+    );
+    pool.append_slots(33, 14 * 16).unwrap();
+    assert_eq!(pool.free_blocks(), 0);
+    pool.free_sequence(33);
 }

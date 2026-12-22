@@ -119,7 +119,7 @@ fn table(s: &ContinuousScheduler, id: u64) -> Vec<i32> {
 
 fn covered(s: &ContinuousScheduler, blocks: &[i32]) -> Vec<bool> {
     let state = s.hostkv.as_ref().unwrap();
-    let valid = |&id: &i32| state.draft_valid(&s.kv_pool, id);
+    let valid = |&id: &i32| state.draft_blocks.valid(&s.kv_pool, id);
     blocks.iter().map(valid).collect()
 }
 
@@ -236,7 +236,8 @@ fn a_short_revisit_keeps_its_own_blocks_over_the_holes_of_a_long_restore() {
                 !s.hostkv
                     .as_ref()
                     .unwrap()
-                    .draft_valid(&s.kv_pool, b.draft_blocks[0])
+                    .draft_blocks
+                    .valid(&s.kv_pool, b.draft_blocks[0])
             );
             vote(&mut s, &b, rank, true);
         }
@@ -375,4 +376,67 @@ fn no_paged_draft_keeps_native_deduplication_and_tracks_nothing() {
     assert_eq!(table(&s, 2)[..SHORT], restored[..SHORT]);
     assert!(next_save(&mut s).is_some());
     assert!(host(&mut s).draft_blocks.0.is_empty());
+}
+
+#[test]
+fn state_lifetime_a_short_revisit_can_replace_idle_blocks_with_missing_draft() {
+    for fork in [false, true] {
+        let mut s = scheduler(SHORT, 4096, false)
+            .with_hybrid_prefix_cache(16, 2)
+            .with_radix_eviction_policy(onecat_kv::RadixEvictionPolicy::Lru);
+        let mut runs = vec![vec![11; LONG * BS + 1]];
+        if fork {
+            // This window begins beyond the holes in the shared prefix.
+            runs.push(branch(SHORT));
+        }
+        runs.extend([
+            vec![33; 4 * BS + 1],
+            vec![44; 4 * BS + 1],
+            vec![11; SHORT * BS + 1],
+        ]);
+        for t in &runs {
+            ram_endpoint(&mut s, &t[..t.len() - 1]);
+        }
+        for (id, t) in (1..).zip(&runs) {
+            let client = request(&mut s, id, t);
+            let b = s
+                .hostkv_next_restore()
+                .unwrap()
+                .unwrap_or_else(|| panic!("no restore for {id}, fork={fork}"));
+            (0..TP).for_each(|rank| vote(&mut s, &b, rank, true));
+            assert_eq!(prefill(&mut s, id, false), (t.len() - 1) as i32);
+            close(&mut s, client);
+        }
+    }
+}
+
+#[test]
+fn state_lifetime_first_short_prefill_can_publish_over_idle_draft_holes() {
+    for lane in [false, true] {
+        let mut s = scheduler(SHORT, 4096, lane)
+            .with_hybrid_prefix_cache(16, 2)
+            .with_radix_eviction_policy(onecat_kv::RadixEvictionPolicy::Lru);
+        for (id, t) in (1..).zip([vec![11; LONG * BS + 1], vec![22; 65], vec![33; 65]]) {
+            ram_endpoint(&mut s, &t[..t.len() - 1]);
+            let c = request(&mut s, id, &t);
+            let b = s.hostkv_next_restore().unwrap().unwrap();
+            (0..TP).for_each(|rank| vote(&mut s, &b, rank, true));
+            assert_eq!(prefill(&mut s, id, false), (t.len() - 1) as i32);
+            close(&mut s, c);
+        }
+        // No RAM copy of S. Its first prefill must establish a usable native checkpoint.
+        let short = [11; SHORT * BS + 1];
+        let c = request(&mut s, 4, &short);
+        assert!(s.hostkv_next_restore().unwrap().is_none());
+        assert_eq!(prefill(&mut s, 4, lane), 0);
+        let b = next_save(&mut s).expect("fresh short endpoint");
+        for rank in 0..TP {
+            host(&mut s).history.complete(b.batch_id, rank, true);
+        }
+        s.hostkv_finish_save(b.batch_id, true);
+        close(&mut s, c);
+        let _again = request(&mut s, 5, &short);
+        assert!(s.hostkv_next_restore().unwrap().is_none());
+        assert_eq!(prefill(&mut s, 5, false), (SHORT * BS) as i32);
+    }
 }

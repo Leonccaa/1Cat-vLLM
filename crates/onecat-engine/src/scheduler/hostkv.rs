@@ -36,6 +36,7 @@ pub struct RestoreRequest<'a> {
 }
 
 impl RestoreRequest<'_> {
+    /// The caller limits sharing to the prefix with valid draft context.
     /// A successful batch owns the temporary sequence and its new state slot
     /// until the last rank replies. At that point bind the winning pages and
     /// publish, or abort both resources. The high-capacity backend has no
@@ -45,26 +46,23 @@ impl RestoreRequest<'_> {
         history: &mut History,
         pool: &mut PagedKvPool,
         cache: &mut HybridPrefixCache,
+        shared: usize,
         draft: DraftWindow,
-        valid: impl Fn(i32) -> bool,
+        valid: impl Fn(&PagedKvPool, i32) -> bool,
     ) -> Option<HostKvSnapshotBatch> {
-        if history.restore_in_flight() {
+        // The caller has pinned the fallback. If every remaining slot is
+        // held, don't evict resident KV for a transfer we cannot start.
+        if history.restore_in_flight() || !cache.can_alloc_checkpoint_slot() {
             return None;
         }
         let keys = self.key.as_slice().get(..self.blocks)?;
         let pages = history.pages(keys)?;
         let seq = self.seq_id;
         let first = pool
-            .register_prefix_unmetered(seq, self.key, self.blocks, self.lora_adapter_hash)
+            .register_prefix_unmetered(seq, self.key, shared, self.lora_adapter_hash)
             .ok()?
             .cached_blocks;
         let prepared = (|| {
-            // An older restore can leave the beginning of a shared prefix
-            // without draft KV. Check the overlap before evicting any pages.
-            let start = self.blocks.saturating_sub(draft.pages);
-            if start < first && !draft.ready(&pool.block_table(seq)?[start..first], &valid) {
-                return None;
-            }
             let owners: Vec<_> = pages[first..].iter().map(|p| p.owner).collect();
             // Taking the slot first could evict an unrelated checkpoint even
             // when a DCP owner cannot supply the missing blocks.
@@ -72,7 +70,7 @@ impl RestoreRequest<'_> {
             // The blocks just taken may already have freed a checkpoint slot.
             cache.sync_evictions(pool);
             let table = pool.block_table(seq)?;
-            let blocks = draft.restore(table, first, valid)?;
+            let blocks = draft.restore(table, first, |id| valid(pool, id))?;
             let slot = cache.alloc_checkpoint_slot()?;
             let Some(t) = history.begin_restore(keys, first, &table[first..], slot) else {
                 cache.recycle_gdn_slot(slot);

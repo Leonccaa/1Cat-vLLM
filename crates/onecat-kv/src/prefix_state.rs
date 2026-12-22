@@ -316,6 +316,15 @@ impl HybridPrefixCache {
         self.evictions
     }
 
+    /// Endpoint allocation can reuse any unpinned GDN slot as a last resort.
+    pub fn can_alloc_checkpoint_slot(&self) -> bool {
+        !self.free_gdn_slots.is_empty()
+            || self
+                .entries
+                .values()
+                .any(|e| e.ref_count == 0 && matches!(e.state, HybridStateKind::GdnSlot(_)))
+    }
+
     /// Allocates a free GDN checkpoint slot for an `Endpoint` checkpoint, reclaiming `Superseded`
     /// linear-parent turns first, then `Periodic` overflow above the reserve floor, then lowest
     /// `state_cost` unpinned `Endpoint` entries.

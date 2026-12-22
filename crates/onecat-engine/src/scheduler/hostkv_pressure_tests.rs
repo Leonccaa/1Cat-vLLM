@@ -285,6 +285,172 @@ fn busy_handoff_finishes_the_prompt_before_saving_its_checkpoint() {
     }
 }
 
+#[test]
+fn evicting_an_archived_checkpoint_keeps_resident_kv_until_block_pressure() {
+    for tp in [2, 4] {
+        let mut s = scheduler(tp, 256, 2, false, true);
+        let prompt = vec![11; 1025];
+        let key = save_turn(&mut s, tp, 1, &prompt);
+        save_turn(&mut s, tp, 2, &[22; 1025]);
+        save_turn(&mut s, tp, 3, &[33; 1025]);
+
+        // A third state displaced the first of two slots. The KV and index
+        // blocks still fit, so only the missing checkpoint should travel.
+        let _client = enqueue(&mut s, 4, prompt.clone(), None);
+        let restore = s.hostkv_next_restore().unwrap().unwrap();
+        assert_eq!(restore.indices.len(), 0);
+        assert_eq!(restore.states.len(), 1);
+        finish(&mut s, &restore, tp);
+        let w = step(&mut s, 4);
+        assert_eq!(w.restore_gdn_copies[0].0, restore.states[0].0);
+        commit(&mut s, &w, EOS);
+        assert!(!s.hostkv_has_saves());
+
+        // Reclaiming physical blocks must still work, including the orphan leaves.
+        evict_native(&mut s);
+        let _client = enqueue(&mut s, 5, prompt, None);
+        let restore = s.hostkv_next_restore().unwrap().unwrap();
+        assert_eq!(restore.indices.len(), key.len());
+        finish(&mut s, &restore, tp);
+    }
+}
+
+#[test]
+fn a_rejected_save_does_not_keep_an_unusable_prefix_resident() {
+    let mut s = scheduler(2, 256, 1, false, true);
+    let key = run_turn(&mut s, 1, &[11; 1025], None);
+    let save = s.hostkv_next_save().unwrap();
+    assert_eq!(vote(&mut s, &save, 0, true), None);
+    assert_eq!(vote(&mut s, &save, 1, false), Some(false));
+    assert_eq!(s.kv_pool.match_prefix_len(key.as_slice()), key.len());
+    save_turn(&mut s, 2, 2, &[22; 1025]);
+    assert_eq!(s.kv_pool.match_prefix_len(key.as_slice()), 0);
+    assert_eq!(history(&mut s).longest(key.as_slice()), None);
+}
+
+#[test]
+fn state_lifetime_a_cached_parent_survives_its_unarchived_child() {
+    let mut s = scheduler_with_budget(4, 256, 2, false, false, 256)
+        .with_radix_eviction_policy(onecat_kv::RadixEvictionPolicy::Lru);
+    let key = save_turn(&mut s, 4, 1, &[11; 65]);
+    for (i, t) in [11, 22, 33].into_iter().enumerate() {
+        run_turn(&mut s, i as u64 + 2, &[t; 129], None);
+        assert!(s.hostkv_next_save().is_none());
+        s.hostkv_retired();
+    }
+    assert_eq!(history(&mut s).longest(key.as_slice()), Some(4));
+    assert_eq!(s.kv_pool.match_prefix_len(key.as_slice()), 4);
+    let _client = enqueue(&mut s, 5, vec![11; 65], None);
+    let restore = s.hostkv_next_restore().unwrap().unwrap();
+    assert!(restore.indices.is_empty());
+    finish(&mut s, &restore, 4);
+    assert_eq!(step(&mut s, 5).input.positions[0], 64);
+}
+
+#[test]
+fn state_lifetime_a_last_copy_releases_idle_kv() {
+    let mut s = scheduler_with_budget(4, 256, 2, false, false, 512)
+        .with_radix_eviction_policy(onecat_kv::RadixEvictionPolicy::Lru);
+    let key = save_turn(&mut s, 4, 1, &[11; 65]);
+    save_turn(&mut s, 4, 2, &[22; 65]);
+    save_turn(&mut s, 4, 3, &[33; 65]);
+    assert_eq!(history(&mut s).longest(key.as_slice()), None);
+    assert!(!s.hostkv_retired().is_empty());
+    assert_eq!(s.kv_pool.match_prefix_len(key.as_slice()), 0);
+}
+
+#[test]
+fn state_lifetime_ram_eviction_preserves_a_live_gpu_checkpoint() {
+    let mut s = scheduler_with_budget(4, 256, 2, false, false, 256);
+    let key = save_turn(&mut s, 4, 1, &[11; 65]);
+    save_turn(&mut s, 4, 2, &[22; 65]);
+    assert_eq!(history(&mut s).longest(key.as_slice()), None);
+    assert!(!s.hostkv_retired().is_empty());
+    assert_eq!(s.kv_pool.match_prefix_len(key.as_slice()), 4);
+    let _client = enqueue(&mut s, 3, vec![11; 65], None);
+    assert!(s.hostkv_next_restore().unwrap().is_none());
+    assert_eq!(step(&mut s, 3).input.positions[0], 64);
+}
+
+#[test]
+fn state_lifetime_a_rebuilt_chain_recovers_its_ram_parent_anchor() {
+    let mut s = scheduler_with_budget(4, 256, 2, false, false, 512)
+        .with_radix_eviction_policy(onecat_kv::RadixEvictionPolicy::Lru);
+    let a = run_turn(&mut s, 1, &[11; 65], Some(9));
+    let save = s.hostkv_next_save().unwrap();
+    finish(&mut s, &save, 4);
+    let b = run_turn(&mut s, 2, &[11; 129], None);
+    let save = s.hostkv_next_save().unwrap();
+    assert_eq!(save.indices.len(), 4);
+    finish(&mut s, &save, 4);
+    evict_native(&mut s);
+    // Restore B, including A's four blocks, without restoring A's state.
+    let _long = enqueue(&mut s, 3, vec![11; 129], None);
+    let restore = s.hostkv_next_restore().unwrap().unwrap();
+    assert_eq!(restore.indices.len(), 8);
+    finish(&mut s, &restore, 4);
+    let w = step(&mut s, 3);
+    assert_eq!(w.input.positions[0], 128);
+    commit(&mut s, &w, EOS);
+    // A large uncached turn and a new turn in A's session displace B.
+    run_turn(&mut s, 4, &[33; 273], None);
+    assert!(s.hostkv_next_save().is_none());
+    run_turn(&mut s, 5, &[22; 65], Some(9));
+    let save = s.hostkv_next_save().unwrap();
+    finish(&mut s, &save, 4);
+    s.hostkv_retired();
+    assert_eq!(history(&mut s).longest(b.as_slice()), Some(4));
+    assert_eq!(s.kv_pool.match_prefix_len(a.as_slice()), 4);
+    let _parent = enqueue(&mut s, 6, vec![11; 65], None);
+    let restore = s.hostkv_next_restore().unwrap().unwrap();
+    assert!(restore.indices.is_empty());
+    finish(&mut s, &restore, 4);
+    assert_eq!(step(&mut s, 6).input.positions[0], 64);
+}
+
+#[test]
+fn state_lifetime_busy_saves_do_not_displace_kv_for_an_unstarted_restore() {
+    let mut seen = Vec::new();
+    for blocks in [256, 295, 296] {
+        let mut s = scheduler(2, blocks, 2, false, false)
+            .with_radix_eviction_policy(onecat_kv::RadixEvictionPolicy::Lru);
+        s.hostkv.as_mut().unwrap().draft = DraftWindow { pages: 128 };
+        save_turn(&mut s, 2, 1, &[11; 2049]);
+        let long = run_turn(&mut s, 2, &[11; 2561], None);
+        let save = s.hostkv_next_save().unwrap();
+        assert_eq!(save.indices.len(), 32);
+        finish(&mut s, &save, 2);
+        evict_native(&mut s);
+        let _long = enqueue(&mut s, 3, vec![11; 2561], None);
+        let restore = s.hostkv_next_restore().unwrap().unwrap();
+        finish(&mut s, &restore, 2);
+        let w = step(&mut s, 3);
+        assert_eq!(w.input.positions[0], 2560);
+        commit(&mut s, &w, EOS);
+
+        run_turn(&mut s, 4, &[22; 65], None);
+        let x = s.hostkv_next_save().unwrap();
+        run_turn(&mut s, 5, &[33; 65], None);
+        let (cancel, _short) = enqueue(&mut s, 6, vec![11; 2049], None);
+        assert_eq!(s.kv_pool.match_prefix_len(long.as_slice()), 160);
+        assert!(s.hostkv_next_restore().unwrap().is_none());
+        assert_eq!(s.hostkv_recall_stats().submitted, 1);
+        assert_eq!(s.kv_pool.free_blocks(), blocks - 8);
+        let resident = s.kv_pool.match_prefix_len(long.as_slice());
+        cancel.cancel();
+        s.evict_cancelled();
+        finish(&mut s, &x, 2);
+        let y = s.hostkv_next_save().unwrap();
+        finish(&mut s, &y, 2);
+        let _again = enqueue(&mut s, 7, vec![11; 2561], None);
+        let restore = s.hostkv_next_restore().unwrap().unwrap();
+        seen.push((resident, restore.indices.len()));
+        finish(&mut s, &restore, 2);
+        assert_eq!(step(&mut s, 7).input.positions[0], 2560);
+    }
+    assert_eq!(seen, [(160, 0); 3]);
+}
+
 /// A decoder takes the blocks of a Lane job whose checkpoint is on its way to RAM.
 #[test]
 fn a_lane_job_that_gives_way_leaves_its_save_alone() {

@@ -131,14 +131,23 @@ impl ContinuousScheduler {
     ///   into CPU L2 (`pending_state_l2_demotes`) while keeping ALL GPU L1 KV blocks warm in
     ///   `UnifiedRadixCache` (zero KV eviction, zero KV PCIe traffic). Only if L2 itself evicts
     ///   an unmirrored cold entry does `PagedKvPool` execute FlashStates Unit Eviction on it.
-    /// - When L2 State Tier is disabled (`--hicache-gb 0`), immediately executes FlashStates Unit
-    ///   Eviction in `PagedKvPool`.
+    /// - A published Host KV snapshot can restore the state alone. Its KV stays
+    ///   resident until the allocator actually needs the blocks.
+    /// - Otherwise immediately execute FlashStates Unit Eviction.
     pub(super) fn sync_state_unit_evictions(&mut self, allow_l2_offload: bool) {
         let detached = match self.hybrid_cache.as_mut() {
             Some(hc) => hc.drain_detached_evictions(),
             None => return,
         };
         for ev in detached {
+            if self
+                .hostkv
+                .as_ref()
+                .is_some_and(|s| s.history.has_endpoint(ev.block_hash))
+            {
+                // The RAM copy can still restore this boundary. Keep its anchor.
+                continue;
+            }
             if allow_l2_offload
                 && let Some(ref mut l2_st) = self.l2_state_cache
                 && let HybridStateKind::GdnSlot(slot) = ev.state

@@ -25,7 +25,8 @@ const MIN_FULL_SLAB: u64 = 512 << 10;
 const RANK_PAGE_BYTES: u64 = 8 + 8;
 /// Retired IDs: a doubling `Vec` while it moves, and the copy that all ranks share.
 const RETIRED_BYTES: u64 = 3 * 8 + 8;
-/// Beside the key chain: the endpoint in a doubling `HashMap`, old and new table together.
+/// Per endpoint besides the key chain, including old and new hash tables during
+/// growth and the terminal key queued on removal (at most 24 B per key).
 const ENDPOINT_BYTES: u64 = 1024;
 /// Lists of one save and one restore in flight, per page of a full-length chain. A rank
 /// has block and record IDs, leases, runs and, for a save, slots. The coordinator has page

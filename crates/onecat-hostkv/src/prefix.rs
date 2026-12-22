@@ -120,6 +120,7 @@ pub struct History {
     records: Table<Record>,
     endpoints: HashMap<u64, Endpoint>,
     retired: Vec<u64>,
+    lost_endpoints: Vec<u64>,
     serial: u64,
     capacity_skips: u64,
     // One active batch per direction. The engine owns waiting requests.
@@ -150,6 +151,7 @@ impl History {
             records,
             endpoints: HashMap::new(),
             retired: Vec::new(),
+            lost_endpoints: Vec::new(),
             serial: 0,
             capacity_skips: 0,
             saving: None,
@@ -234,14 +236,15 @@ impl History {
         )
     }
 
-    /// RAM of the record table, the key chains and the retired IDs. Once for all ranks, and
+    /// RAM of the record table, the key chains and both retirement queues. Once for all ranks, and
     /// at most what `Layout::snapshot_metadata` charges for the payload cap.
     pub fn directory_bytes(&self) -> usize {
         let restoring = self.restoring.as_ref().and_then(|r| r.yielded.as_ref());
         let copies = self.saving.iter().map(|s| &s.endpoint).chain(restoring);
         let endpoints = self.endpoints.values().chain(copies);
         let keys: usize = endpoints.map(|e| e.keys.len()).sum();
-        self.records.allocated_bytes() + (keys + self.retired.capacity()) * size_of::<u64>()
+        self.records.allocated_bytes()
+            + (keys + self.retired.capacity() + self.lost_endpoints.capacity()) * size_of::<u64>()
     }
 
     /// Records of published endpoints. `usage` also counts those that only an unpublished
@@ -354,6 +357,7 @@ impl History {
         } else if restore_helps {
             let r = self.restoring.as_mut()?;
             let endpoint = self.endpoints.remove(&r.key)?;
+            self.lost_endpoints.push(r.key);
             r.pending.keep = false;
             r.yielded.insert(endpoint).keys.clone()
         } else {
@@ -365,6 +369,7 @@ impl History {
 
     fn evict(&mut self, key: u64) {
         if let Some(endpoint) = self.endpoints.remove(&key) {
+            self.lost_endpoints.push(key);
             self.drop_pages(&endpoint.keys);
             self.retire(endpoint);
         }
@@ -457,6 +462,17 @@ impl History {
     /// Return these record IDs to all rank stores before submitting new copies.
     pub fn take_retired(&mut self) -> Vec<u64> {
         std::mem::take(&mut self.retired)
+    }
+
+    /// Checkpoint keys removed from the directory. In-flight record IDs are
+    /// retired separately, only once every rank has finished using them.
+    pub fn take_lost_endpoints(&mut self) -> Vec<u64> {
+        std::mem::take(&mut self.lost_endpoints)
+    }
+
+    /// Only published endpoints can replace a displaced GPU checkpoint.
+    pub fn has_endpoint(&self, key: u64) -> bool {
+        self.endpoints.contains_key(&key)
     }
 
     pub fn longest(&self, keys: &[u64]) -> Option<usize> {

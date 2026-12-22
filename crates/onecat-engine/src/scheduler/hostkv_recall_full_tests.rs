@@ -289,7 +289,7 @@ fn a_native_copy_displaced_by_a_later_restore_is_no_longer_relied_on() {
             no_restore(s);
             assert_eq!(d.firsts.until(s, 1), TURN as i32);
             let own = restore(s);
-            assert_eq!(own.indices.len(), 20);
+            assert!(own.indices.is_empty()); // Only the state slot was lost.
             finish(s, &own, 4);
             d.firsts.step(s, &[1]);
             assert_eq!(d.firsts.until(s, 2), LONG as i32);
@@ -314,7 +314,7 @@ fn a_displaced_request_restores_first_once_the_copy_ahead_of_it_is_drained() {
             vote(s, &d.batch, rank, true);
         }
         let own = restore(s);
-        assert_eq!((own.indices.len(), s.running_count()), (20, 1));
+        assert_eq!((own.indices.len(), s.running_count()), (0, 1));
         for rank in 0..4 {
             vote(s, &own, rank, adopted);
         }
