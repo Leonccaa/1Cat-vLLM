@@ -5,7 +5,7 @@
 // STRICT HYGIENE: Zero Torch / ATen / c10 / Python. Zero env lookups. lmem == 0.
 #pragma once
 
-#include "nvfp4_common.cuh"
+#include "kernels/gemm/nvfp4_common.cuh"
 
 namespace onecat::sm70::nvfp4_detail {
 

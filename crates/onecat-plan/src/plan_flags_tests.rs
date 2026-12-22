@@ -403,3 +403,55 @@ fn muse_glimmer_plan_resolves_nvfp4_and_bf16_defaults() {
     assert_eq!(plan_bf16.accel.spec.policy, SpecAccelPolicy::None);
     assert_eq!(plan_bf16.dcp_size, 1);
 }
+#[test]
+fn sm86_tp2_nvlink_plan_and_mixed_sm_rejection() {
+    use crate::{CommAccelPolicy, GemmAccelPolicy, QuantScheme};
+
+    let hw2: Vec<DeviceInfo> = (0..2)
+        .map(|id| DeviceInfo {
+            device_id: id,
+            sm_major: 8,
+            sm_minor: 6,
+            sm_count: 82,
+            sm_clock_mhz: 1695,
+            mem_clock_mhz: 9751,
+            total_vram_bytes: 48 * GIB,
+            free_vram_bytes: 47 * GIB,
+            nvlink_peers_mask: 0b11 & !(1u32 << id),
+            ecc_uncorrected: 0,
+            name: "NVIDIA GeForce RTX 3090".to_string(),
+        })
+        .collect();
+
+    let model = ModelConfig::from_json_value(&json!({
+        "architectures": ["Qwen3_5ForCausalLM"],
+        "model_type": "qwen3_5_text",
+        "vocab_size": 248320,
+        "hidden_size": 5120,
+        "intermediate_size": 17408,
+        "num_hidden_layers": 64,
+        "num_attention_heads": 24,
+        "num_key_value_heads": 4,
+        "head_dim": 256,
+        "quantization_config": {"quant_method": "fp8", "weight_block_size": [128, 128]}
+    }))
+    .unwrap();
+    assert_eq!(model.quant_scheme, QuantScheme::Fp8Block);
+
+    let cfg = EngineConfig {
+        tp_size: 2,
+        strict_plan: true,
+        ..EngineConfig::default()
+    };
+    let plan = SM70ExecutionPlan::resolve(&cfg, &hw2, &model).unwrap();
+    assert_eq!(plan.sm_version, "SM86");
+    assert!(plan.kernels.gemm.contains("sm86"));
+    assert_eq!(plan.accel.gemm.policy, GemmAccelPolicy::Fp8Qpn8);
+    assert_eq!(plan.accel.comm.policy, CommAccelPolicy::P2pLl1Rtt);
+
+    // Mixed SM70 + SM86 device group must fail strictly.
+    let mut mixed = hw2;
+    mixed[1].sm_major = 7;
+    mixed[1].sm_minor = 0;
+    assert!(SM70ExecutionPlan::resolve(&cfg, &mixed, &model).is_err());
+}

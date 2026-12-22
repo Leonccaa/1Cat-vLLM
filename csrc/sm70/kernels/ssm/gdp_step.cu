@@ -6,7 +6,7 @@
 // Compile-time silicon invariants: max_lmem == 0B, regs <= 128, CUDA-Graph safe.
 
 #include "gdp_chunk_prefill.cuh"
-#include "gdn_common.cuh"
+#include "kernels/ssm/gdn_common.cuh"
 
 #include <climits>
 #include <cmath>

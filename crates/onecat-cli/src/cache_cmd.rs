@@ -56,11 +56,11 @@ pub(crate) fn resolve_auto_tp(
         }
     }
     if let Ok(gpus) = onecat_ops::probe_all_devices() {
-        let sm70 = gpus
+        let native = gpus
             .iter()
-            .filter(|g| g.sm_major == 7 && g.sm_minor == 0)
+            .filter(|g| matches!((g.sm_major, g.sm_minor), (7, 0) | (8, 6)))
             .count();
-        let count = if sm70 > 0 { sm70 } else { gpus.len() };
+        let count = if native > 0 { native } else { gpus.len() };
         for &tp in &[8usize, 4, 2, 1] {
             if count >= tp {
                 return tp;

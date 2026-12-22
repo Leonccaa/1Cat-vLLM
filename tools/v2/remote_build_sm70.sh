@@ -39,12 +39,13 @@ CUDA_BIN="${ONECAT_CUDA_BIN:-/usr/local/cuda/bin}"
 
 cd "$(dirname "${BASH_SOURCE[0]}")/../.."
 
-echo "=== 1. Syncing csrc/sm70, crates, tools/v2 to ${host}:${REMOTE_SRC} ==="
+echo "=== 1. Syncing csrc/core, csrc/sm70, crates, tools/v2 to ${host}:${REMOTE_SRC} ==="
 ssh "$host" bash -s -- "$REMOTE_SRC" <<'EOS'
 set -euo pipefail
 mkdir -p "$1/csrc" "$1/tools"
 EOS
 
+rsync -az --delete --exclude 'build/' csrc/core "${host}:${REMOTE_SRC}/csrc/"
 rsync -az --delete --exclude 'build/' csrc/sm70 "${host}:${REMOTE_SRC}/csrc/"
 rsync -az --delete --exclude 'target/' crates "${host}:${REMOTE_SRC}/"
 rsync -az --delete tools/v2 "${host}:${REMOTE_SRC}/tools/"

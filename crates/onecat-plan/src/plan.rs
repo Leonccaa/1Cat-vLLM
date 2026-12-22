@@ -230,14 +230,36 @@ impl SM70ExecutionPlan {
         let mut min_clock = i32::MAX;
         let mut min_total_vram = u64::MAX;
         let mut min_free_vram = u64::MAX;
+        let first_sm = (selected_hw[0].sm_major, selected_hw[0].sm_minor);
+        let target_arch =
+            crate::backend::ArchBackend::from_compute_capability(first_sm.0, first_sm.1);
         for info in &selected_hw {
-            if info.sm_major != 7 || info.sm_minor != 0 {
+            let gpu_arch =
+                crate::backend::ArchBackend::from_compute_capability(info.sm_major, info.sm_minor);
+            if !matches!(
+                gpu_arch,
+                Some(crate::backend::ArchBackend::Sm70 | crate::backend::ArchBackend::Sm86)
+            ) {
                 strict_check(
                     format!(
-                        "GPU {} ({}) is SM{}{}, expected SM70 (Tesla V100)",
+                        "GPU {} ({}) is SM{}{}, expected SM70 (Volta) or SM86 (Ampere RTX 30 series)",
                         info.device_id, info.name, info.sm_major, info.sm_minor
                     ),
-                    "strict_plan=true forbids non-SM70 fallback",
+                    "strict_plan=true forbids unsupported SM fallback",
+                )?;
+            } else if (info.sm_major, info.sm_minor) != first_sm {
+                strict_check(
+                    format!(
+                        "GPU {} ({}) is SM{}{}, mismatching GPU {} SM{}{}",
+                        info.device_id,
+                        info.name,
+                        info.sm_major,
+                        info.sm_minor,
+                        selected_hw[0].device_id,
+                        first_sm.0,
+                        first_sm.1
+                    ),
+                    "strict_plan=true forbids mixed-SM device groups",
                 )?;
             }
             if info.sm_clock_mhz > 0 {
@@ -465,14 +487,25 @@ impl SM70ExecutionPlan {
             "pcie_ll_sm70"
         };
 
+        let arch_tag = target_arch
+            .map(crate::backend::ArchBackend::arch_name)
+            .unwrap_or("sm70");
+        let map_arch = |name: &str| -> String {
+            if arch_tag == "sm70" {
+                name.to_string()
+            } else {
+                name.replace("sm70", arch_tag)
+                    .replace("flash_v100", "flash_sm86")
+            }
+        };
         let kernels = KernelSelection {
-            gemm: gemm_kernel.to_string(),
-            attention: attn_kernel.to_string(),
-            moe: moe_kernel.to_string(),
-            ssm: ssm_kernel.to_string(),
+            gemm: map_arch(gemm_kernel),
+            attention: map_arch(attn_kernel),
+            moe: map_arch(moe_kernel),
+            ssm: map_arch(ssm_kernel),
             kv_codec: kv_codec.as_str().to_string(),
-            comm: comm_kernel.to_string(),
-            sampler: "sm70_gpu_sampler_topk_topp".to_string(),
+            comm: map_arch(comm_kernel),
+            sampler: map_arch("sm70_gpu_sampler_topk_topp"),
         };
 
         let accel = AccelerationRegistry::resolve(config, hw_infos, model_cfg);

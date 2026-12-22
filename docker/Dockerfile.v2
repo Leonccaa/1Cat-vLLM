@@ -23,6 +23,7 @@ COPY rust-toolchain.toml LICENSE ./
 RUN RUST_CHANNEL="$(awk -F'"' '/channel/{print $2; exit}' rust-toolchain.toml)" \
     && curl -sSf https://sh.rustup.rs | sh -s -- -y --default-toolchain "${RUST_CHANNEL:-1.95.0}" --profile minimal
 
+COPY csrc/core ./csrc/core
 COPY csrc/sm70 ./csrc/sm70
 COPY crates ./crates
 COPY tools/v2 ./tools/v2

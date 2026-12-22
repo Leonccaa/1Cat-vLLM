@@ -3,7 +3,7 @@
 // 1Cat-vLLM 2.0.0 — L2 FP8 E4M3 Prefill Dequant + cuBLAS Dispatcher (SM70).
 // STRICT HYGIENE: Zero Torch / ATen / c10 / Python. Zero env lookups. lmem == 0.
 
-#include "cublaslt_nn_cache.cuh"
+#include "kernels/gemm/cublaslt_nn_cache.cuh"
 #include "dense_tiled_hmma.cuh"
 #include "fp8_gemm_common.cuh"
 

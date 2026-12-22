@@ -6,7 +6,7 @@
 #pragma once
 
 #include "paged_attn_common.cuh"
-#include "tq4_nc_common.cuh"
+#include "kernels/attention/tq4_nc_common.cuh"
 
 #include <atomic>
 #include <type_traits>

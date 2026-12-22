@@ -5,7 +5,7 @@
 // Local/Global Radix Top-K live in `mla_indexer_topk.cu`.
 // STRICT HYGIENE: Zero Torch / Python / getenv, lmem == 0 on SM70.
 
-#include "mla_common.cuh"
+#include "kernels/attention/mla_common.cuh"
 #include <atomic>
 
 namespace {

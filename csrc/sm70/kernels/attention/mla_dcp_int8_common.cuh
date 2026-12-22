@@ -6,7 +6,7 @@
 #pragma once
 
 #include "comm/comm_internal.hpp"
-#include "mla_common.cuh"
+#include "kernels/attention/mla_common.cuh"
 
 namespace onecat::mla_detail {
 

@@ -9,6 +9,8 @@
 !crates/
 !crates/**
 !csrc/
+!csrc/core/
+!csrc/core/**
 !csrc/sm70/
 !csrc/sm70/**
 !tools/

@@ -76,6 +76,7 @@ extract_rust_ffi_symbols() {
   local ffi_rs="$1"
   awk '
   /extern[[:space:]]+"C"[[:space:]]*\{/ { in_ext = 1; next }
+  /onecat_ffi_dispatch![[:space:]]*\{/ { in_ext = 1; next }
   in_ext && /^\}/ { in_ext = 0; next }
   in_ext {
     line = $0
@@ -92,50 +93,67 @@ extract_rust_ffi_symbols() {
 
 check_source() {
   local root="$1"
+  local core="$root/csrc/core"
   local sm70="$root/csrc/sm70"
+  local sm86="$root/csrc/sm86"
+  local hdr_dir="$core/include/onecat"
+  [ -d "$hdr_dir" ] || hdr_dir="$sm70/include/onecat"
+
+  local csrc_trees=()
+  local kernel_trees=()
+  for t in "$core" "$sm70" "$sm86"; do
+    if [ -d "$t" ]; then
+      csrc_trees+=("$t")
+      if [ -d "$t/kernels" ]; then
+        kernel_trees+=("$t/kernels")
+      fi
+    fi
+  done
 
   # 1. Public C ABI headers must NEVER include CUDA, Torch, Python, or NCCL headers.
-  if [ -d "$sm70/include/onecat" ]; then
-    if grep -rnE '#include\s*[<"](cuda|cublas|nccl|torch|ATen|c10|Python|pybind)' "$sm70/include/onecat" >/dev/null 2>&1; then
-      err "Public C ABI headers under csrc/sm70/include/onecat/ leaked CUDA/Torch/Python headers:"
-      grep -rnE '#include\s*[<"](cuda|cublas|nccl|torch|ATen|c10|Python|pybind)' "$sm70/include/onecat" >&2
+  if [ -d "$hdr_dir" ]; then
+    if grep -rnE '#include\s*[<"](cuda|cublas|nccl|torch|ATen|c10|Python|pybind)' "$hdr_dir" >/dev/null 2>&1; then
+      err "Public C ABI headers under $hdr_dir leaked CUDA/Torch/Python headers:"
+      grep -rnE '#include\s*[<"](cuda|cublas|nccl|torch|ATen|c10|Python|pybind)' "$hdr_dir" >&2
     else
-      ok "Public C ABI headers (csrc/sm70/include/onecat/) are 100% pure C"
+      ok "Public C ABI headers (include/onecat/) are 100% pure C"
     fi
   fi
 
-  # 2. Entire csrc/sm70/ must contain ZERO Torch / ATen / c10 / Python includes.
-  if [ -d "$sm70" ]; then
-    if grep -rnE '#include\s*[<"](torch|ATen|c10|Python|pybind)' "$sm70" >/dev/null 2>&1; then
-      err "csrc/sm70/ contains forbidden Torch/Python includes:"
-      grep -rnE '#include\s*[<"](torch|ATen|c10|Python|pybind)' "$sm70" >&2
+  # 2. All csrc/{core,sm70,sm86}/ trees must contain ZERO Torch / ATen / c10 / Python includes.
+  if [ "${#csrc_trees[@]}" -gt 0 ]; then
+    if grep -rnE '#include\s*[<"](torch|ATen|c10|Python|pybind)' "${csrc_trees[@]}" >/dev/null 2>&1; then
+      err "csrc/ contains forbidden Torch/Python includes:"
+      grep -rnE '#include\s*[<"](torch|ATen|c10|Python|pybind)' "${csrc_trees[@]}" >&2
     else
-      ok "csrc/sm70/ has ZERO Torch / ATen / c10 / Python includes"
+      ok "csrc/{core,sm70,sm86}/ has ZERO Torch / ATen / c10 / Python includes"
     fi
   fi
 
-  # 3. Hot kernels under csrc/sm70/kernels/ must NEVER call getenv() (ignoring // comments).
-  if [ -d "$sm70/kernels" ]; then
+  # 3. Hot kernels under csrc/*/kernels/ must NEVER call getenv() (ignoring // comments).
+  if [ "${#kernel_trees[@]}" -gt 0 ]; then
     local getenv_hits
-    getenv_hits="$(grep -rnE '\bgetenv\s*\(' "$sm70/kernels" | grep -vE '^[^:]+:[0-9]+:[[:space:]]*//' || true)"
+    getenv_hits="$(grep -rnE '\bgetenv\s*\(' "${kernel_trees[@]}" | grep -vE '^[^:]+:[0-9]+:[[:space:]]*//' || true)"
     if [ -n "$getenv_hits" ]; then
-      err "csrc/sm70/kernels/ contains forbidden hot-path getenv() calls:"
+      err "csrc/*/kernels/ contains forbidden hot-path getenv() calls:"
       echo "$getenv_hits" >&2
     else
-      ok "csrc/sm70/kernels/ has ZERO hot-path getenv() calls"
+      ok "csrc/*/kernels/ has ZERO hot-path getenv() calls"
     fi
 
     # 4. Enforce capability-family directory taxonomy only (zero model-named kernel dirs!).
     local allowed="common gemm attention moe norm_quant ssm spec_decode vision"
-    for d in "$sm70/kernels"/*/; do
-      [ -d "$d" ] || continue
-      local base
-      base="$(basename "$d")"
-      if ! echo " $allowed " | grep -q " $base "; then
-        err "Forbidden kernel directory '$base' under csrc/sm70/kernels/ (allowed: $allowed)"
-      fi
+    for kt in "${kernel_trees[@]}"; do
+      for d in "$kt"/*/; do
+        [ -d "$d" ] || continue
+        local base
+        base="$(basename "$d")"
+        if ! echo " $allowed " | grep -q " $base "; then
+          err "Forbidden kernel directory '$base' under $kt (allowed: $allowed)"
+        fi
+      done
     done
-    ok "csrc/sm70/kernels/ follows strict capability-family taxonomy"
+    ok "csrc/*/kernels/ follows strict capability-family taxonomy"
   fi
 
   # 5. Enforce EngineConfig hard cap (<= 25 typed fields; zero env-var zoo).
@@ -325,8 +343,14 @@ check_source() {
   fi
 
   # 10. Anti-monolith CUDA kernel/comm file LOC cap (<= 1500 LOC).
-  local big_cu
-  big_cu="$(find "$sm70/kernels" "$sm70/comm" -type f \( -name '*.cu' -o -name '*.cuh' \) -exec wc -l {} + 2>/dev/null | awk '$2 != "total" && $1 > 1500 {print $2 ":" $1}' || true)"
+  local cuda_cap_dirs=("${kernel_trees[@]}")
+  for ct in "$core/comm" "$sm70/comm" "$sm86/comm"; do
+    [ -d "$ct" ] && cuda_cap_dirs+=("$ct")
+  done
+  local big_cu=""
+  if [ "${#cuda_cap_dirs[@]}" -gt 0 ]; then
+    big_cu="$(find "${cuda_cap_dirs[@]}" -type f \( -name '*.cu' -o -name '*.cuh' \) -exec wc -l {} + 2>/dev/null | awk '$2 != "total" && $1 > 1500 {print $2 ":" $1}' || true)"
+  fi
   if [ -n "$big_cu" ]; then
     err "CUDA monolith files exceeding 1500 LOC cap:"
     echo "$big_cu" >&2
@@ -336,7 +360,7 @@ check_source() {
 
   # 11. Anti-monolith public C ABI header LOC cap (<= 800 LOC).
   local big_hdr
-  big_hdr="$(find "$sm70/include/onecat" -name '*.h' -exec wc -l {} + 2>/dev/null | awk '$2 != "total" && $1 > 800 {print $2 ":" $1}' || true)"
+  big_hdr="$(find "$hdr_dir" -name '*.h' -exec wc -l {} + 2>/dev/null | awk '$2 != "total" && $1 > 800 {print $2 ":" $1}' || true)"
   if [ -n "$big_hdr" ]; then
     err "Public C ABI header exceeding 800 LOC cap:"
     echo "$big_hdr" >&2
@@ -395,7 +419,6 @@ check_source() {
   fi
 
   # 14. Zero Model/Shape-Prefixed C ABI & 1:1 Header<->FFI Symbol Parity.
-  local hdr_dir="$sm70/include/onecat"
   local ffi_rs="$root/crates/onecat-sys/src/ffi.rs"
   if [ -d "$hdr_dir" ]; then
     local c_syms
@@ -403,10 +426,10 @@ check_source() {
     local bad_abi
     bad_abi="$(printf '%s\n' "$c_syms" | grep -E 'onecat_(qwen|qwen4|v41|deepseek|dflash2|dspark|llama|inkling)_|_(h2048|e256|m8_g4|5l|tp4)($|_)' || true)"
     if [ -n "$bad_abi" ]; then
-      err "Forbidden model/shape-prefixed C ABI declarations under csrc/sm70/include/onecat/:"
+      err "Forbidden model/shape-prefixed C ABI declarations under include/onecat/:"
       echo "$bad_abi" >&2
     else
-      ok "Zero model/shape-prefixed C ABI declarations under csrc/sm70/include/onecat/"
+      ok "Zero model/shape-prefixed C ABI declarations under include/onecat/"
     fi
 
     if [ -f "$ffi_rs" ]; then
@@ -606,6 +629,56 @@ check_source() {
       ok "Strict crate DAG clean: ONLY onecat-ops directly depends on onecat-sys"
     fi
   fi
+
+  # 21. Multi-arch backend orthogonality:
+  #     - csrc/sm70/ must NEVER contain SM86 macros or references.
+  #     - csrc/sm86/ must NEVER include/reference ../sm70/ or Volta m8n8k4 PTX.
+  #     - csrc/core/ must NEVER contain Volta m8n8k4 PTX or #include sm70 headers.
+  #     - Upper Rust crates (models/engine/serve/kv/weights/vision) must NEVER hardcode SM86 features/branches.
+  local ortho_fail=0
+  if [ -d "$sm70" ]; then
+    local sm70_leak
+    sm70_leak="$(grep -rnE 'ONECAT_EXPERIMENTAL_SM86|ONECAT_SM86|lib1cat_sm86|\bsm86\b|\bSM86\b' "$sm70" 2>/dev/null || true)"
+    if [ -n "$sm70_leak" ]; then
+      err "Gate 21: SM86 macro/reference leaked into csrc/sm70/:"
+      echo "$sm70_leak" >&2
+      ortho_fail=1
+    fi
+  fi
+  if [ -d "$sm86" ]; then
+    local sm86_leak
+    sm86_leak="$(grep -rnE '\.\./sm70|csrc/sm70|m8n8k4|ONECAT_SM70_MMA' "$sm86" 2>/dev/null || true)"
+    if [ -n "$sm86_leak" ]; then
+      err "Gate 21: csrc/sm86/ references csrc/sm70/ or Volta m8n8k4 PTX:"
+      echo "$sm86_leak" >&2
+      ortho_fail=1
+    fi
+  fi
+  if [ -d "$core" ]; then
+    local core_leak
+    core_leak="$(grep -rnE 'm8n8k4|ONECAT_SM70_MMA|#include.*sm70' "$core" 2>/dev/null || true)"
+    if [ -n "$core_leak" ]; then
+      err "Gate 21: csrc/core/ contains Volta m8n8k4 PTX or sm70 header include:"
+      echo "$core_leak" >&2
+      ortho_fail=1
+    fi
+  fi
+  local rust_arch_hits=""
+  for c in onecat-models onecat-engine onecat-serve onecat-kv onecat-weights onecat-vision; do
+    if [ -d "$root/crates/$c/src" ]; then
+      local h
+      h="$(grep -rnE 'feature[[:space:]]*=[[:space:]]*"[^"]*sm86|EXPERIMENTAL_SM86|SM86_MARLIN' "$root/crates/$c/src" --include='*.rs' 2>/dev/null || true)"
+      [ -n "$h" ] && rust_arch_hits="${rust_arch_hits}${h}"$'\n'
+    fi
+  done
+  if [ -n "$rust_arch_hits" ]; then
+    err "Gate 21: Architecture-specific feature/branch leaked into upper Rust crates:"
+    echo "$rust_arch_hits" >&2
+    ortho_fail=1
+  fi
+  if [ "$ortho_fail" -eq 0 ]; then
+    ok "Gate 21: Multi-arch backend orthogonality clean (csrc/core, csrc/sm70, csrc/sm86, upper crates)"
+  fi
 }
 
 check_elf() {
@@ -621,7 +694,7 @@ check_elf() {
     else
       ok "ELF DT_NEEDED clean (0 libtorch, 0 libpython): $(basename "$bin")"
     fi
-  done < <(find "$build_dir" -maxdepth 3 \( -name 'lib1cat_sm70.so*' -o -name 'onecat' -o -name 'test_sm70_*' \) -type f -executable -print0 2>/dev/null)
+  done < <(find "$build_dir" -maxdepth 3 \( -name 'lib1cat_sm*.so*' -o -name 'onecat' -o -name 'test_*' \) -type f -executable -print0 2>/dev/null)
 
   if [ "$checked" -eq 0 ]; then
     err "No built v2 binaries found under $build_dir"

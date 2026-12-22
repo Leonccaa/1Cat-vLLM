@@ -16,7 +16,7 @@
 #pragma once
 
 #include "../common/sm70_weight_loaders.cuh"
-#include "nvfp4_common.cuh"
+#include "kernels/gemm/nvfp4_common.cuh"
 
 namespace onecat::sm70::dense_detail {
 

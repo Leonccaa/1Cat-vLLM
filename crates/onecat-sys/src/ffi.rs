@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: LicenseRef-MITNC-1.0
 // Copyright (c) 2025-2026 1CatAI and contributors
-// 1Cat-vLLM 2.0.0 — Exact C ABI FFI bindings matching csrc/sm70/include/onecat/*.h.
+// 1Cat-vLLM 2.0.0 — Exact C ABI FFI bindings matching csrc/core/include/onecat/*.h.
 
 #![allow(non_camel_case_types, dead_code)]
 
@@ -6175,10 +6175,10 @@ impl Default for OnecatSpecRnnMarkovDesc {
 }
 
 // ============================================================================
-// C ABI Functions (1:1 exact match with csrc/sm70/include/onecat/*.h)
+// C ABI Functions (1:1 exact match with csrc/core/include/onecat/*.h)
 // ============================================================================
 
-unsafe extern "C" {
+crate::onecat_ffi_dispatch! {
 
     // --- types.h ---
     pub fn onecat_abi_version() -> u32;
@@ -8226,7 +8226,7 @@ pub struct OnecatMgvNormDesc {
     pub write_x: bool,
 }
 
-unsafe extern "C" {
+crate::onecat_ffi_dispatch! {
     pub fn onecat_mgv_norm_f32(
         desc: *const OnecatMgvNormDesc,
         stream: OnecatStream,
@@ -8330,7 +8330,7 @@ pub struct OnecatTieredKvResolveDesc {
     pub is_causal: i32,
 }
 
-unsafe extern "C" {
+crate::onecat_ffi_dispatch! {
     pub fn onecat_tiered_kv_pack_blocks(
         desc: *const OnecatTieredKvPackDesc,
         stream: OnecatStream,

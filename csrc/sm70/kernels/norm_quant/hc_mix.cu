@@ -4,7 +4,7 @@
 // STRICT HYGIENE: Zero Torch / ATen / c10 / Python. Zero env lookups. lmem == 0.
 
 #include "hc_common.cuh"
-#include "hc_mix_generic.cuh"
+#include "kernels/norm_quant/hc_mix_generic.cuh"
 
 namespace {
 

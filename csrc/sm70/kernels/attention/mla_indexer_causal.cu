@@ -4,7 +4,7 @@
 // Causal MLA Indexer Partial Scorer (FP32/FP16) & Radix Top-K.
 // STRICT HYGIENE: Zero Torch / Python / getenv, lmem == 0 on SM70.
 
-#include "mla_common.cuh"
+#include "kernels/attention/mla_common.cuh"
 
 namespace {
 

@@ -6,7 +6,7 @@
 // Silicon invariants: max_lmem == 0B, regs <= 128, CUDA-Graph & Mini-PD safe.
 #pragma once
 
-#include "gdn_common.cuh"
+#include "kernels/ssm/gdn_common.cuh"
 
 #include <algorithm>
 #include <atomic>

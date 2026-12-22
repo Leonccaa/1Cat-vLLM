@@ -251,6 +251,8 @@ pub(crate) enum Commands {
         artifact: PathBuf,
         #[arg(long)]
         strict: bool,
+        #[arg(long, default_value = "auto")]
+        arch: String,
         #[arg(long, default_value_t = 128)]
         max_regs: u64,
         #[arg(long, default_value_t = 0)]

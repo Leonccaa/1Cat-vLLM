@@ -34,34 +34,41 @@ endif()
 
 find_package(CUDAToolkit 12.0 REQUIRED)
 
-# L0 Runtime sources
+set(ONECAT_CORE_DIR "${CMAKE_CURRENT_SOURCE_DIR}/../core")
+
+# L0 Shared Runtime + Volta SM70 Backend Identity
 set(ONECAT_RUNTIME_SRCS
-  "${CMAKE_CURRENT_SOURCE_DIR}/runtime/error.cpp"
-  "${CMAKE_CURRENT_SOURCE_DIR}/runtime/abi_layout.cpp"
-  "${CMAKE_CURRENT_SOURCE_DIR}/runtime/device_session.cpp"
-  "${CMAKE_CURRENT_SOURCE_DIR}/runtime/sm_partition.cpp"
-  "${CMAKE_CURRENT_SOURCE_DIR}/runtime/vram_pool.cpp"
-  "${CMAKE_CURRENT_SOURCE_DIR}/runtime/pinned_ring.cpp"
-  "${CMAKE_CURRENT_SOURCE_DIR}/runtime/graph_cache.cpp"
-  "${CMAKE_CURRENT_SOURCE_DIR}/runtime/abort_coordinator.cpp"
-  "${CMAKE_CURRENT_SOURCE_DIR}/runtime/cuda_trace.cpp"
+  "${ONECAT_CORE_DIR}/runtime/error.cpp"
+  "${ONECAT_CORE_DIR}/runtime/abi_layout.cpp"
+  "${ONECAT_CORE_DIR}/runtime/device_session.cpp"
+  "${ONECAT_CORE_DIR}/runtime/sm_partition.cpp"
+  "${ONECAT_CORE_DIR}/runtime/vram_pool.cpp"
+  "${ONECAT_CORE_DIR}/runtime/pinned_ring.cpp"
+  "${ONECAT_CORE_DIR}/runtime/graph_cache.cpp"
+  "${ONECAT_CORE_DIR}/runtime/abort_coordinator.cpp"
+  "${ONECAT_CORE_DIR}/runtime/cuda_trace.cpp"
+  "${CMAKE_CURRENT_SOURCE_DIR}/runtime/backend_info.cpp"
 )
 
-# L1 Communicator sources
+# L1 Shared Communicator sources
 file(GLOB ONECAT_COMM_SRCS CONFIGURE_DEPENDS
-  "${CMAKE_CURRENT_SOURCE_DIR}/comm/*.cu"
-  "${CMAKE_CURRENT_SOURCE_DIR}/comm/*.cpp"
+  "${ONECAT_CORE_DIR}/comm/*.cu"
+  "${ONECAT_CORE_DIR}/comm/*.cpp"
 )
 
-# L2 Capability-family AOT SM70 kernel sources
-file(GLOB_RECURSE ONECAT_KERNEL_SRCS CONFIGURE_DEPENDS
+# L2 Portable Core + Volta SM70 AOT kernel sources
+file(GLOB_RECURSE ONECAT_CORE_KERNEL_SRCS CONFIGURE_DEPENDS
+  "${ONECAT_CORE_DIR}/kernels/*.cu"
+)
+file(GLOB_RECURSE ONECAT_SM70_KERNEL_SRCS CONFIGURE_DEPENDS
   "${CMAKE_CURRENT_SOURCE_DIR}/kernels/*.cu"
 )
 
 add_library(1cat_sm70 SHARED
   ${ONECAT_RUNTIME_SRCS}
   ${ONECAT_COMM_SRCS}
-  ${ONECAT_KERNEL_SRCS}
+  ${ONECAT_CORE_KERNEL_SRCS}
+  ${ONECAT_SM70_KERNEL_SRCS}
 )
 
 set_target_properties(1cat_sm70 PROPERTIES
@@ -75,9 +82,10 @@ set_target_properties(1cat_sm70 PROPERTIES
 
 target_include_directories(1cat_sm70
   PUBLIC
-    "${CMAKE_CURRENT_SOURCE_DIR}/include"
+    "${ONECAT_CORE_DIR}/include"
   PRIVATE
     "${CMAKE_CURRENT_SOURCE_DIR}"
+    "${ONECAT_CORE_DIR}"
 )
 
 # Strict numerical accuracy: NEVER enable --use_fast_math globally.
@@ -106,12 +114,17 @@ function(onecat_add_test_if_exists target_name base_relpath)
     set(_src "${CMAKE_CURRENT_SOURCE_DIR}/${base_relpath}.cpp")
   elseif(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/${base_relpath}.cu")
     set(_src "${CMAKE_CURRENT_SOURCE_DIR}/${base_relpath}.cu")
+  elseif(EXISTS "${ONECAT_CORE_DIR}/${base_relpath}.cpp")
+    set(_src "${ONECAT_CORE_DIR}/${base_relpath}.cpp")
+  elseif(EXISTS "${ONECAT_CORE_DIR}/${base_relpath}.cu")
+    set(_src "${ONECAT_CORE_DIR}/${base_relpath}.cu")
   endif()
   if(_src)
     add_executable(${target_name} "${_src}")
     target_include_directories(${target_name} PRIVATE
-      "${CMAKE_CURRENT_SOURCE_DIR}/include"
+      "${ONECAT_CORE_DIR}/include"
       "${CMAKE_CURRENT_SOURCE_DIR}"
+      "${ONECAT_CORE_DIR}"
     )
     target_compile_options(${target_name} PRIVATE
       $<$<COMPILE_LANGUAGE:CXX>:-O3 -Wall -Wextra -Wno-unused-parameter>
@@ -161,11 +174,10 @@ if(TEST test_comm_allgather_stress)
 endif()
 onecat_add_test_if_exists(test_fp16_gemm_accuracy "tests/test_fp16_gemm_accuracy")
 
-# Benchmark (not a CTest): local Top-K of FP16 logit rows, time per launch and exactness.
 if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/bench_local_topk.cu")
   add_executable(bench_local_topk tests/bench_local_topk.cu)
   target_include_directories(bench_local_topk PRIVATE
-    "${CMAKE_CURRENT_SOURCE_DIR}/include" "${CMAKE_CURRENT_SOURCE_DIR}")
+    "${ONECAT_CORE_DIR}/include" "${CMAKE_CURRENT_SOURCE_DIR}" "${ONECAT_CORE_DIR}")
   target_compile_options(bench_local_topk PRIVATE
     $<$<COMPILE_LANGUAGE:CUDA>:-O3 -Wno-deprecated-gpu-targets --expt-relaxed-constexpr>)
   set_target_properties(bench_local_topk PROPERTIES
@@ -192,7 +204,7 @@ add_custom_target(v2_audit
           --all "${ONECAT_REPO_ROOT}" "${CMAKE_BINARY_DIR}"
   COMMAND "${CMAKE_COMMAND}" -E env
           "LD_LIBRARY_PATH=$<TARGET_FILE_DIR:1cat_sm70>:$ENV{LD_LIBRARY_PATH}"
-          "${ONECAT_BIN}" audit-ptx "$<TARGET_FILE:1cat_sm70>" --strict
+          "${ONECAT_BIN}" audit-ptx "$<TARGET_FILE:1cat_sm70>" --arch sm70 --strict
   DEPENDS 1cat_sm70
   WORKING_DIRECTORY "${ONECAT_REPO_ROOT}"
   COMMENT "Running 1Cat v2 source/ELF hygiene gate & SM70 PTX/SASS zero-spill audit"

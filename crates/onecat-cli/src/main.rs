@@ -115,12 +115,14 @@ async fn main() -> Result<()> {
         Commands::AuditPtx {
             artifact,
             strict,
+            arch,
             max_regs,
             max_lmem,
             json_out,
         } => run_audit_ptx(AuditPtxArgs {
             artifact,
             strict,
+            arch,
             max_regs,
             max_lmem,
             json_out,

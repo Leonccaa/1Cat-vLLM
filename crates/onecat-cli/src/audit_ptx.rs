@@ -43,9 +43,55 @@ pub(crate) struct KernelAuditRow {
 pub(crate) struct AuditPtxArgs {
     pub(crate) artifact: PathBuf,
     pub(crate) strict: bool,
+    pub(crate) arch: String,
     pub(crate) max_regs: u64,
     pub(crate) max_lmem: u64,
     pub(crate) json_out: Option<PathBuf>,
+}
+
+/// Hardware opt-in per-CTA shared memory ceiling on SM86 (99 KiB).
+pub(crate) const SM86_MAX_SHARED_BYTES: u64 = 99 * 1024;
+
+fn infer_sm_from_artifact_name(artifact: &Path) -> Option<&'static str> {
+    let name = artifact.file_name()?.to_string_lossy().to_ascii_lowercase();
+    for sm in ["70", "80", "86", "89", "90"] {
+        if name.contains(&format!("sm{sm}")) || name.contains(&format!("sm_{sm}")) {
+            return Some(sm);
+        }
+    }
+    None
+}
+
+pub(crate) fn resolve_expected_sm(
+    arch: &str,
+    artifact: &Path,
+    elf_sms: &[String],
+) -> Result<String> {
+    let norm = arch.trim().to_ascii_lowercase();
+    match norm.as_str() {
+        "" | "auto" => {
+            if let Some(sm) = infer_sm_from_artifact_name(artifact) {
+                Ok(sm.to_string())
+            } else if elf_sms.len() == 1 {
+                Ok(elf_sms[0].clone())
+            } else if elf_sms.is_empty() {
+                Ok("70".to_string())
+            } else {
+                bail!(
+                    "multiple cubin architectures {:?}; pass --arch explicitly",
+                    elf_sms
+                )
+            }
+        }
+        "sm70" | "70" => Ok("70".to_string()),
+        "sm80" | "80" => Ok("80".to_string()),
+        "sm86" | "86" => Ok("86".to_string()),
+        "sm89" | "89" => Ok("89".to_string()),
+        "sm90" | "90" => Ok("90".to_string()),
+        other => {
+            bail!("unsupported --arch '{other}' (expected auto, sm70, sm80, sm86, sm89, sm90)")
+        }
+    }
 }
 
 /// Extracts sorted unique SM architecture numbers from `sm_<digits>` occurrences in text.
@@ -223,35 +269,70 @@ pub(crate) fn build_json_report(artifact: &Path, sms: &[String], rows: &[KernelA
     })
 }
 
+#[cfg(test)]
 pub(crate) fn validate_strict_gates(
     sms: &[String],
     elf_sms: &[String],
     rows: &[KernelAuditRow],
 ) -> Result<()> {
-    let has_sm70 = sms.iter().any(|s| s == "70");
-    if !has_sm70 {
-        eprintln!("[sm70_ptx_audit] FAIL: sm_70 cubin missing from artifact!");
-        bail!("sm_70 cubin missing from artifact");
+    validate_strict_gates_for_sm("70", sms, elf_sms, rows)
+}
+
+pub(crate) fn validate_strict_gates_for_sm(
+    expected_sm: &str,
+    sms: &[String],
+    elf_sms: &[String],
+    rows: &[KernelAuditRow],
+) -> Result<()> {
+    let has_expected = sms.iter().any(|s| s == expected_sm);
+    if !has_expected {
+        eprintln!(
+            "[sm{expected_sm}_ptx_audit] FAIL: sm_{expected_sm} cubin missing from artifact!"
+        );
+        bail!("sm_{expected_sm} cubin missing from artifact");
     }
     let foreign: Vec<&str> = elf_sms
         .iter()
-        .filter(|s| s.as_str() != "70")
+        .filter(|s| s.as_str() != expected_sm)
         .map(String::as_str)
         .collect();
     if !foreign.is_empty() {
         eprintln!(
-            "[sm70_ptx_audit] FAIL: non-sm_70 cubin architecture(s) present: {:?}",
+            "[sm{expected_sm}_ptx_audit] FAIL: non-sm_{expected_sm} cubin architecture(s) present: {:?}",
             foreign
         );
-        bail!("non-sm_70 cubin architecture(s) present: {:?}", foreign);
+        bail!(
+            "non-sm_{expected_sm} cubin architecture(s) present: {:?}",
+            foreign
+        );
     }
     if rows.is_empty() {
-        eprintln!("[sm70_ptx_audit] FAIL: zero CUDA kernels found in artifact!");
+        eprintln!("[sm{expected_sm}_ptx_audit] FAIL: zero CUDA kernels found in artifact!");
         bail!("zero CUDA kernels found in artifact");
+    }
+    if expected_sm == "86" {
+        let smem_over: Vec<&KernelAuditRow> = rows
+            .iter()
+            .filter(|r| r.shared_bytes > SM86_MAX_SHARED_BYTES)
+            .collect();
+        if !smem_over.is_empty() {
+            for r in &smem_over {
+                eprintln!(
+                    "[sm86_ptx_audit] FAIL: {} shared={}B > {}B (SM86 99 KiB ceiling)",
+                    r.name, r.shared_bytes, SM86_MAX_SHARED_BYTES
+                );
+            }
+            bail!(
+                "{} kernel(s) exceeded SM86 99 KiB shared memory ceiling",
+                smem_over.len()
+            );
+        }
     }
     let fail_count = rows.iter().filter(|r| r.status == "FAIL").count();
     if fail_count > 0 {
-        eprintln!("[sm70_ptx_audit] FAIL: {fail_count} kernel(s) violated silicon budget!");
+        eprintln!(
+            "[sm{expected_sm}_ptx_audit] FAIL: {fail_count} kernel(s) violated silicon budget!"
+        );
         bail!("{fail_count} kernel(s) violated silicon budget");
     }
     Ok(())
@@ -329,7 +410,8 @@ pub(crate) fn run_audit_ptx(args: AuditPtxArgs) -> Result<()> {
     }
 
     if args.strict {
-        validate_strict_gates(&sms, &elf_sms, &rows)?;
+        let expected_sm = resolve_expected_sm(&args.arch, &args.artifact, &elf_sms)?;
+        validate_strict_gates_for_sm(&expected_sm, &sms, &elf_sms, &rows)?;
     }
     Ok(())
 }
@@ -446,5 +528,35 @@ Resource usage:
         assert_eq!(report["total_kernels"], json!(2));
         assert_eq!(report["fail_count"], json!(0));
         assert_eq!(report["kernels"][1]["status"], json!("ALLOW"));
+    }
+
+    #[test]
+    fn enforces_sm86_cubin_and_99kib_smem_ceiling() {
+        let sms = vec!["86".to_string()];
+        let ok_rows = parse_resource_usage(
+            " Function _Z12sm86_gemm_kv:
+  REG:96 STACK:0 SHARED:65536 LOCAL:0
+",
+            128,
+            0,
+        );
+        assert!(validate_strict_gates_for_sm("86", &sms, &sms, &ok_rows).is_ok());
+
+        let over_smem = parse_resource_usage(
+            " Function _Z14sm80_164k_kernv:
+  REG:96 STACK:0 SHARED:131072 LOCAL:0
+",
+            128,
+            0,
+        );
+        assert!(validate_strict_gates_for_sm("86", &sms, &sms, &over_smem).is_err());
+        let sm86_path = Path::new("/build/sm86/lib1cat_sm86.so");
+        let sm70_path = Path::new("/build/cpp/lib1cat_sm70.so");
+        assert_eq!(resolve_expected_sm("auto", sm86_path, &sms).unwrap(), "86");
+        assert_eq!(resolve_expected_sm("sm86", sm86_path, &sms).unwrap(), "86");
+        // Auto mode binds lib1cat_sm70.so to sm_70 so mismatched sm_86 cubins fail strictly.
+        let expected = resolve_expected_sm("auto", sm70_path, &sms).unwrap();
+        assert_eq!(expected, "70");
+        assert!(validate_strict_gates_for_sm(&expected, &sms, &sms, &ok_rows).is_err());
     }
 }

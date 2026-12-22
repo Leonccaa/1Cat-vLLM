@@ -1,8 +1,9 @@
 // SPDX-License-Identifier: LicenseRef-MITNC-1.0
 // Copyright (c) 2025-2026 1CatAI and contributors
-// 1Cat-vLLM 2.0.0 — Safe RAII wrappers around lib1cat_sm70.so C ABI.
+// 1CatRT V2 — Safe RAII wrappers around native lib1cat_<arch>.so C ABI.
 
 pub mod ffi;
+pub(crate) mod loader;
 pub mod os;
 
 use std::ffi::{CStr, CString, c_void};
@@ -63,7 +64,7 @@ pub enum OnecatError {
         detail: String,
     },
     #[error(
-        "ABI version mismatch: expected {expected}, lib1cat_sm70.so reported {actual}. Install onecat and lib1cat_sm70.so from the same build"
+        "ABI version mismatch: expected {expected}, backend plugin reported {actual}. Install onecat and lib1cat_<arch>.so from the same build"
     )]
     AbiVersionMismatch { expected: u32, actual: u32 },
     #[error("invalid argument: {0}")]
@@ -73,6 +74,11 @@ pub enum OnecatError {
 pub type Result<T> = std::result::Result<T, OnecatError>;
 
 pub fn last_error_message() -> String {
+    if let Some(ptr) = loader::take_missing_error_ptr() {
+        return unsafe { CStr::from_ptr(ptr) }
+            .to_string_lossy()
+            .into_owned();
+    }
     unsafe {
         let ptr = ffi::onecat_last_error();
         if ptr.is_null() {
@@ -99,6 +105,14 @@ pub fn abi_version() -> u32 {
 
 pub fn verify_abi_version() -> Result<u32> {
     let actual = abi_version();
+    if actual == 0
+        && let Some(err) = loader::backend_load_error()
+    {
+        return Err(OnecatError::Abi {
+            status: OnecatStatus::ONECAT_ERR_UNSUPPORTED,
+            detail: err.to_string(),
+        });
+    }
     if actual != ONECAT_ABI_VERSION {
         return Err(OnecatError::AbiVersionMismatch {
             expected: ONECAT_ABI_VERSION,

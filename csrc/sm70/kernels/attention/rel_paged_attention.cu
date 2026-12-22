@@ -698,7 +698,7 @@ __global__ __launch_bounds__(128, 2) void rel_paged_attn_combine_d128_kernel(
   output[static_cast<int64_t>(th) * 128LL + d] = __float2half_rn(val);
 }
 
-#include "rel_paged_attn_tq8.cuh"
+#include "kernels/attention/rel_paged_attn_tq8.cuh"
 
 // ============================================================================
 // 5. Volta SM70 HMMA884 TensorCore Prefill Kernel for D=128 (max_q_len >= 16)

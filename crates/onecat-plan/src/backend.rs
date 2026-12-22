@@ -16,8 +16,10 @@ use serde::{Deserialize, Serialize};
 pub enum ArchBackend {
     /// NVIDIA Volta (`sm_70`, e.g., V100).
     Sm70,
-    /// NVIDIA Ampere (`sm_80` / `sm_86`, e.g., A100 / A10 / RTX 3090).
+    /// NVIDIA Ampere datacenter (`sm_80`, e.g., A100).
     Sm80,
+    /// NVIDIA Ampere workstation/GeForce (`sm_86`, e.g., RTX 3090 / A40 / A10).
+    Sm86,
     /// NVIDIA Ada Lovelace (`sm_89`, e.g., L40S / RTX 4090).
     Sm89,
     /// NVIDIA Hopper (`sm_90`, e.g., H100 / H200).
@@ -30,7 +32,8 @@ impl ArchBackend {
     pub const fn from_compute_capability(major: i32, minor: i32) -> Option<Self> {
         match (major, minor) {
             (7, 0) => Some(Self::Sm70),
-            (8, 0) | (8, 6) => Some(Self::Sm80),
+            (8, 0) => Some(Self::Sm80),
+            (8, 6) => Some(Self::Sm86),
             (8, 9) => Some(Self::Sm89),
             (9, 0) => Some(Self::Sm90),
             _ => None,
@@ -43,6 +46,7 @@ impl ArchBackend {
         match self {
             Self::Sm70 => "sm70",
             Self::Sm80 => "sm80",
+            Self::Sm86 => "sm86",
             Self::Sm89 => "sm89",
             Self::Sm90 => "sm90",
         }
@@ -54,6 +58,7 @@ impl ArchBackend {
         match self {
             Self::Sm70 => "lib1cat_sm70.so",
             Self::Sm80 => "lib1cat_sm80.so",
+            Self::Sm86 => "lib1cat_sm86.so",
             Self::Sm89 => "lib1cat_sm89.so",
             Self::Sm90 => "lib1cat_sm90.so",
         }
@@ -65,6 +70,7 @@ impl ArchBackend {
         match self {
             Self::Sm70 => 70,
             Self::Sm80 => 80,
+            Self::Sm86 => 86,
             Self::Sm89 => 89,
             Self::Sm90 => 90,
         }
@@ -75,7 +81,8 @@ impl ArchBackend {
     pub const fn max_sm(self) -> u32 {
         match self {
             Self::Sm70 => 70,
-            Self::Sm80 => 86,
+            Self::Sm80 => 80,
+            Self::Sm86 => 86,
             Self::Sm89 => 89,
             Self::Sm90 => 90,
         }
@@ -139,7 +146,7 @@ impl BackendCapabilities {
                     | Self::LORA_BGMV
                     | Self::MOE_GEGLU
             }
-            ArchBackend::Sm80 => {
+            ArchBackend::Sm80 | ArchBackend::Sm86 => {
                 Self::WMMA_FP16
                     | Self::NVLINK_P2P_LL
                     | Self::FP8_EMULATED
@@ -218,9 +225,13 @@ pub fn resolve_backend_library(arch: ArchBackend, search_dirs: &[PathBuf]) -> Op
     let backend_dir = std::env::var_os("ONECAT_BACKEND_LIB_DIR")
         .filter(|v| !v.is_empty())
         .map(PathBuf::from);
-    let sm70_dir = std::env::var_os("ONECAT_SM70_LIB_DIR")
-        .filter(|v| !v.is_empty())
-        .map(PathBuf::from);
+    let arch_dir = match arch {
+        ArchBackend::Sm70 => std::env::var_os("ONECAT_SM70_LIB_DIR"),
+        ArchBackend::Sm86 => std::env::var_os("ONECAT_SM86_LIB_DIR"),
+        _ => None,
+    }
+    .filter(|v| !v.is_empty())
+    .map(PathBuf::from);
     let exe_dir = std::env::current_exe()
         .ok()
         .and_then(|p| p.parent().map(Path::to_path_buf));
@@ -228,7 +239,7 @@ pub fn resolve_backend_library(arch: ArchBackend, search_dirs: &[PathBuf]) -> Op
         arch,
         search_dirs,
         backend_dir.as_deref(),
-        sm70_dir.as_deref(),
+        arch_dir.as_deref(),
         exe_dir.as_deref(),
     )
 }
@@ -242,7 +253,7 @@ pub fn resolve_backend_library_with_env(
     exe_dir: Option<&Path>,
 ) -> Option<PathBuf> {
     let lib_name = arch.backend_lib_name();
-    let sm70_dir = sm70_dir_env.filter(|_| arch == ArchBackend::Sm70);
+    let sm70_dir = sm70_dir_env.filter(|_| matches!(arch, ArchBackend::Sm70 | ArchBackend::Sm86));
     for dir in search_dirs.iter().map(PathBuf::as_path) {
         let candidate = dir.join(lib_name);
         if candidate.is_file() {
@@ -287,7 +298,7 @@ mod tests {
         );
         assert_eq!(
             ArchBackend::from_compute_capability(8, 6),
-            Some(ArchBackend::Sm80)
+            Some(ArchBackend::Sm86)
         );
         assert_eq!(
             ArchBackend::from_compute_capability(8, 9),
@@ -309,6 +320,9 @@ mod tests {
         assert_eq!(ArchBackend::Sm70.max_sm(), 70);
 
         assert_eq!(ArchBackend::Sm80.backend_lib_name(), "lib1cat_sm80.so");
+        assert_eq!(ArchBackend::Sm86.backend_lib_name(), "lib1cat_sm86.so");
+        assert_eq!(ArchBackend::Sm86.min_sm(), 86);
+        assert_eq!(ArchBackend::Sm86.max_sm(), 86);
         assert_eq!(ArchBackend::Sm89.backend_lib_name(), "lib1cat_sm89.so");
         assert_eq!(ArchBackend::Sm90.backend_lib_name(), "lib1cat_sm90.so");
     }

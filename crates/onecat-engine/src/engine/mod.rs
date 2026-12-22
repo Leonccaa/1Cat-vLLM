@@ -28,7 +28,9 @@ use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail};
 use onecat_models::PoolingStrategy;
-use onecat_ops::{Comm, Session, SmPartition, probe_all_devices, verify_abi_version};
+use onecat_ops::{
+    Comm, Session, SmPartition, probe_all_devices, query_backend_info, verify_abi_version,
+};
 use onecat_plan::{
     EngineConfig, ModelConfig, PdRole, SM70ExecutionPlan, SchedulerPolicyConfig, SpecAccelPolicy,
 };
@@ -150,7 +152,29 @@ impl OnecatEngine {
             plan.prefill_lane.apply_driver_support(all_supported);
         }
         plan.print_manifest();
-        info!(abi_version = abi, "verified lib1cat_sm70.so ABI");
+        let backend_info = query_backend_info()?;
+        for &dev in &plan.devices {
+            if let Some(hw) = hw_infos.iter().find(|h| h.device_id == dev) {
+                let sm = (hw.sm_major.max(0) as u32) * 10 + (hw.sm_minor.max(0) as u32);
+                if sm < backend_info.min_sm || sm > backend_info.max_sm {
+                    bail!(
+                        "GPU {} ({}) is SM{}, outside loaded backend {} range SM{}..=SM{}",
+                        hw.device_id,
+                        hw.name,
+                        sm,
+                        backend_info.backend_lib,
+                        backend_info.min_sm,
+                        backend_info.max_sm
+                    );
+                }
+            }
+        }
+        info!(
+            abi_version = abi,
+            backend = %backend_info.backend_lib,
+            arch = %backend_info.arch_name,
+            "verified native backend ABI"
+        );
 
         if let Some(msg) = onecat_weights::detect_stale_gguf_tokenizer_pack(&config.pack_dir) {
             warn!("{msg}");
