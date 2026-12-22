@@ -491,89 +491,162 @@ __global__ __launch_bounds__(128, 10) void hc_up_mix_tc8_sm86_kernel(
   }
 }
 
-__global__ __launch_bounds__(128, 6) void hc_up_mix_prefill_sm86_kernel(
+__global__ __launch_bounds__(256, 3) void hc_up_mix_prefill_sm86_kernel(
     const half* __restrict__ lora, const half* __restrict__ w_up,
     const half* __restrict__ x_normed, half* __restrict__ out_hidden,
     int32_t num_tokens, int32_t hidden_size, int32_t lora_dim) {
-  // BM=64, BN=8, 4 warps = 4 branches, single launch over all num_tokens!
-  __shared__ uint4 s_lora[64][4];   // 64 rows x 32 halfs (4 KiB)
-  __shared__ float s_br[4][32][2];  // 1 KiB branch reduction buffer
-  const int32_t nt = static_cast<int32_t>(blockIdx.x);
-  const int32_t m_base = static_cast<int32_t>(blockIdx.y) * 64;
-  if (m_base >= num_tokens) return;
-  const int32_t tid = static_cast<int32_t>(threadIdx.x);
-  const int32_t br = tid >> 5;
-  const int32_t lane = tid & 31;
-  const int32_t g = lane >> 2;
-  const int32_t t = lane & 3;
+  // BM=64, BN=32, BK=32, 256 threads (8 warps = 2 M-groups x 4 branches).
+  // 2-stage cp.async double-buffered XOR-swizzled SMEM (24 KiB) aliased with
+  // 16 KiB epilogue reduction buffer (2 barriers total instead of 16).
+  union __align__(16) SmemHcUp {
+    struct {
+      uint4 s_lora[2][64][4];   // 8,192 B (64 rows x 32 halfs x 2 stages)
+      uint4 s_w[2][4][32][4];   // 16,384 B (4 branches x 32 cols x 32 halfs x 2 stages)
+    } main;
+    float s_ep[2][4][16][32];   // 16,384 B (2 M-groups x 4 branches x 16 rows x 32 cols)
+  };
+  __shared__ SmemHcUp sm;
 
-  const half* w_row =
-      w_up + (static_cast<size_t>(br) * hidden_size + (nt << 3) + g) * lora_dim;
-  float c[4][4];
+  const int32_t n_base = static_cast<int32_t>(blockIdx.x) * 32;
+  const int32_t m_base = static_cast<int32_t>(blockIdx.y) * 64;
+  if (m_base >= num_tokens || n_base >= hidden_size) return;
+
+  const int32_t tid = static_cast<int32_t>(threadIdx.x);
+  const int32_t warp = tid >> 5;   // 0..7
+  const int32_t lane = tid & 31;
+  const int32_t mg = warp >> 2;    // 0..1 (32 M-rows each = 2 x 16)
+  const int32_t br = warp & 3;     // 0..3 (4 HC branches)
+  const int32_t g = lane >> 2;     // 0..7
+  const int32_t t = lane & 3;      // 0..3
+
+  float c[2][4][4];
 #pragma unroll
-  for (int mt = 0; mt < 4; ++mt) {
-    c[mt][0] = 0.0f; c[mt][1] = 0.0f; c[mt][2] = 0.0f; c[mt][3] = 0.0f;
+  for (int mt = 0; mt < 2; ++mt) {
+#pragma unroll
+    for (int nb = 0; nb < 4; ++nb) {
+      c[mt][nb][0] = 0.0f; c[mt][nb][1] = 0.0f;
+      c[mt][nb][2] = 0.0f; c[mt][nb][3] = 0.0f;
+    }
   }
 
-  for (int32_t ks = 0; ks < lora_dim; ks += 32) {
+  const int lr_r = tid >> 2;
+  const int lr_k8 = tid & 3;
+  const int lr_sw = lr_k8 ^ (lr_r & 3);
+  const bool lr_ok = (m_base + lr_r < num_tokens);
+
+  auto issue_stage = [&](int32_t ks, int st) {
+    const half* lptr = lr_ok
+        ? (lora + static_cast<size_t>(m_base + lr_r) * lora_dim + ks + lr_k8 * 8)
+        : lora;
+    onecat::sm86::cp_async16_cg_zfill(&sm.main.s_lora[st][lr_r][lr_sw], lptr, lr_ok);
+
 #pragma unroll
-    for (int v = tid; v < 256; v += 128) {
-      const int r = v >> 2;
-      const int k8 = v & 3;
-      const int tok = m_base + r;
-      s_lora[r][k8] = (tok < num_tokens)
-          ? __ldg(reinterpret_cast<const uint4*>(lora + static_cast<size_t>(tok) * lora_dim + ks) + k8)
-          : make_uint4(0u, 0u, 0u, 0u);
+    for (int it = 0; it < 2; ++it) {
+      const int v = tid + it * 256;
+      const int w_br = v >> 7;
+      const int w_n = (v >> 2) & 31;
+      const int w_k8 = v & 3;
+      const int w_sw = w_k8 ^ (w_n & 3);
+      const bool w_ok = (n_base + w_n < hidden_size);
+      const half* wptr = w_ok
+          ? (w_up + (static_cast<size_t>(w_br) * hidden_size + (n_base + w_n)) * lora_dim + ks + w_k8 * 8)
+          : w_up;
+      onecat::sm86::cp_async16_cg_zfill(&sm.main.s_w[st][w_br][w_n][w_sw], wptr, w_ok);
+    }
+    onecat::sm86::cp_async_commit();
+  };
+
+  issue_stage(0, 0);
+  int st = 0;
+  for (int32_t ks = 0; ks < lora_dim; ks += 32) {
+    if (ks + 32 < lora_dim) {
+      issue_stage(ks + 32, st ^ 1);
+      onecat::sm86::cp_async_wait<1>();
+    } else {
+      onecat::sm86::cp_async_wait<0>();
     }
     __syncthreads();
 
 #pragma unroll
     for (int kk = 0; kk < 2; ++kk) {
-      const int k_off = ks + kk * 16;
-      const uint32_t b0 = __ldg(reinterpret_cast<const uint32_t*>(w_row + k_off + t * 2));
-      const uint32_t b1 = __ldg(reinterpret_cast<const uint32_t*>(w_row + k_off + t * 2 + 8));
-      const half* sh_base = reinterpret_cast<const half*>(s_lora);
+      uint4 a_frag[2];
 #pragma unroll
-      for (int mt = 0; mt < 4; ++mt) {
-        const int r0 = mt * 16 + g;
-        const int r1 = r0 + 8;
-        const uint32_t a0 = *reinterpret_cast<const uint32_t*>(sh_base + r0 * 32 + kk * 16 + t * 2);
-        const uint32_t a1 = *reinterpret_cast<const uint32_t*>(sh_base + r1 * 32 + kk * 16 + t * 2);
-        const uint32_t a2 = *reinterpret_cast<const uint32_t*>(sh_base + r0 * 32 + kk * 16 + t * 2 + 8);
-        const uint32_t a3 = *reinterpret_cast<const uint32_t*>(sh_base + r1 * 32 + kk * 16 + t * 2 + 8);
-        onecat::sm86::mma_m16n8k16_f16(
-            c[mt][0], c[mt][1], c[mt][2], c[mt][3], a0, a1, a2, a3, b0, b1);
+      for (int mt = 0; mt < 2; ++mt) {
+        const int r = mg * 32 + mt * 16 + (lane & 15);
+        const int k8 = kk * 2 + (lane >> 4);
+        a_frag[mt] = onecat::sm86::ldmatrix_x4<false>(
+            onecat::sm86::smem_u32_addr(&sm.main.s_lora[st][r][k8 ^ (r & 3)]));
+      }
+#pragma unroll
+      for (int nb = 0; nb < 4; nb += 2) {
+        const int n_row = nb * 8 + ((lane >> 4) * 8) + (lane & 7);
+        const int k8 = kk * 2 + ((lane >> 3) & 1);
+        const uint4 b_frag = onecat::sm86::ldmatrix_x4<false>(
+            onecat::sm86::smem_u32_addr(&sm.main.s_w[st][br][n_row][k8 ^ (n_row & 3)]));
+#pragma unroll
+        for (int mt = 0; mt < 2; ++mt) {
+          onecat::sm86::mma_m16n8k16_f16(
+              c[mt][nb][0], c[mt][nb][1], c[mt][nb][2], c[mt][nb][3],
+              a_frag[mt].x, a_frag[mt].y, a_frag[mt].z, a_frag[mt].w,
+              b_frag.x, b_frag.y);
+          onecat::sm86::mma_m16n8k16_f16(
+              c[mt][nb + 1][0], c[mt][nb + 1][1], c[mt][nb + 1][2], c[mt][nb + 1][3],
+              a_frag[mt].x, a_frag[mt].y, a_frag[mt].z, a_frag[mt].w,
+              b_frag.z, b_frag.w);
+        }
       }
     }
     __syncthreads();
+    st ^= 1;
   }
 
-  const int32_t col0 = (nt << 3) + 2 * t;
+  // 2-barrier coalesced epilogue across all 8 warps:
+  // Store sigmoid(fp16(c)) in SMEM first, then read x_normed with 16 consecutive
+  // half2 lanes (64B contiguous per row -> 4x fewer DRAM sectors!).
 #pragma unroll
-  for (int mt = 0; mt < 4; ++mt) {
-    const int32_t tok0 = m_base + mt * 16 + g;
-    const int32_t tok1 = tok0 + 8;
-    auto emit_half_row = [&](int32_t tok, float v_c0, float v_c1) {
-      float p0 = 0.0f, p1 = 0.0f;
-      if (tok < num_tokens) {
-        const size_t x_off = (static_cast<size_t>(tok) * 4u + br) * hidden_size + col0;
-        const float2 xf = __half22float2(__ldg(reinterpret_cast<const half2*>(x_normed + x_off)));
-        p0 = sigmoid_f32(__half2float(__float2half_rn(v_c0))) * xf.x;
-        p1 = sigmoid_f32(__half2float(__float2half_rn(v_c1))) * xf.y;
-      }
-      s_br[br][lane][0] = p0;
-      s_br[br][lane][1] = p1;
-      __syncthreads();
-      if (br == 0 && tok < num_tokens) {
-        const float s0 = (s_br[0][lane][0] + s_br[1][lane][0] + s_br[2][lane][0] + s_br[3][lane][0]) * 0.25f;
-        const float s1 = (s_br[0][lane][1] + s_br[1][lane][1] + s_br[2][lane][1] + s_br[3][lane][1]) * 0.25f;
-        *reinterpret_cast<half2*>(out_hidden + static_cast<size_t>(tok) * hidden_size + col0) =
+  for (int mt = 0; mt < 2; ++mt) {
+    const int32_t m_tile_base = m_base + mg * 32 + mt * 16;
+#pragma unroll
+    for (int nb = 0; nb < 4; ++nb) {
+      const int32_t col_loc = nb * 8 + 2 * t;
+      sm.s_ep[mg][br][g][col_loc] =
+          sigmoid_f32(__half2float(__float2half_rn(c[mt][nb][0])));
+      sm.s_ep[mg][br][g][col_loc + 1] =
+          sigmoid_f32(__half2float(__float2half_rn(c[mt][nb][1])));
+      sm.s_ep[mg][br][g + 8][col_loc] =
+          sigmoid_f32(__half2float(__float2half_rn(c[mt][nb][2])));
+      sm.s_ep[mg][br][g + 8][col_loc + 1] =
+          sigmoid_f32(__half2float(__float2half_rn(c[mt][nb][3])));
+    }
+    __syncthreads();
+
+    const int32_t col_h2 = lane & 15;
+    const int32_t r_sub = lane >> 4;
+    const int32_t col_c = col_h2 * 2;
+    const int32_t col_g = n_base + col_c;
+#pragma unroll
+    for (int rr = 0; rr < 2; ++rr) {
+      const int32_t row = br * 4 + rr * 2 + r_sub;
+      const int32_t tok = m_tile_base + row;
+      if (tok < num_tokens && col_g < hidden_size) {
+        const size_t x_tok_base = (static_cast<size_t>(tok) * 4u) * hidden_size + col_g;
+        const float2 x0 = __half22float2(__ldg(reinterpret_cast<const half2*>(x_normed + x_tok_base + 0u * hidden_size)));
+        const float2 x1 = __half22float2(__ldg(reinterpret_cast<const half2*>(x_normed + x_tok_base + 1u * hidden_size)));
+        const float2 x2 = __half22float2(__ldg(reinterpret_cast<const half2*>(x_normed + x_tok_base + 2u * hidden_size)));
+        const float2 x3 = __half22float2(__ldg(reinterpret_cast<const half2*>(x_normed + x_tok_base + 3u * hidden_size)));
+        const float s0 = (sm.s_ep[mg][0][row][col_c] * x0.x +
+                          sm.s_ep[mg][1][row][col_c] * x1.x +
+                          sm.s_ep[mg][2][row][col_c] * x2.x +
+                          sm.s_ep[mg][3][row][col_c] * x3.x) * 0.25f;
+        const float s1 = (sm.s_ep[mg][0][row][col_c + 1] * x0.y +
+                          sm.s_ep[mg][1][row][col_c + 1] * x1.y +
+                          sm.s_ep[mg][2][row][col_c + 1] * x2.y +
+                          sm.s_ep[mg][3][row][col_c + 1] * x3.y) * 0.25f;
+        *reinterpret_cast<half2*>(out_hidden + static_cast<size_t>(tok) * hidden_size + col_g) =
             __halves2half2(__float2half_rn(s0), __float2half_rn(s1));
       }
-      __syncthreads();
-    };
-    emit_half_row(tok0, c[mt][0], c[mt][1]);
-    emit_half_row(tok1, c[mt][2], c[mt][3]);
+    }
+    if (mt == 0) __syncthreads();
   }
 }
 
@@ -880,8 +953,8 @@ extern "C" OnecatStatus onecat_hc_up_mix(const void* lora, const void* w_up,
   if (dg.err != cudaSuccess) return onecat::detail::check_cuda(dg.err, "hcu");
   cudaStream_t cu_stream = onecat::detail::unwrap_stream(stream);
   if (num_tokens > 8) {
-    const dim3 grid(256u, static_cast<unsigned>(ceil_div(num_tokens, 64)));
-    hc_up_mix_prefill_sm86_kernel<<<grid, 128, 0, cu_stream>>>(
+    const dim3 grid(64u, static_cast<unsigned>(ceil_div(num_tokens, 64)));
+    hc_up_mix_prefill_sm86_kernel<<<grid, 256, 0, cu_stream>>>(
         static_cast<const half*>(lora), static_cast<const half*>(w_up),
         static_cast<const half*>(x_normed), static_cast<half*>(out_hidden),
         num_tokens, 2048, 256);

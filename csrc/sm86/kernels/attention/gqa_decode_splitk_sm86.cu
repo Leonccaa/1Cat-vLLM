@@ -668,6 +668,394 @@ static OnecatStatus dispatch_gqa_splitk(
   return ONECAT_OK;
 }
 
+
+// ============================================================================
+// 3. QSA Sparse Decode: GQA-Shared 3-Stage cp.async Split-K (FP16 KV)
+//    Splits topk_pages across max_splits CTAs per (tok, kv_head) so all 8 Q
+//    heads share each 16B-vectorized KV page load (8x less HBM traffic & full
+//    82-SM wave occupancy on 256K Qwen4 decode). M=1..8 invariant split tree.
+// ============================================================================
+
+template <int kDim, int kHeadsPerWarp>
+__global__ __launch_bounds__(256, 3) void gqa_sparse_decode_splitk_fp16_sm86_kernel(
+    const half* __restrict__ q, const half* __restrict__ k_cache,
+    const half* __restrict__ v_cache, const int32_t* __restrict__ block_table,
+    const int32_t* __restrict__ topk_pages,
+    const int32_t* __restrict__ token_to_seq,
+    const int32_t* __restrict__ seq_lens,
+    const int32_t* __restrict__ query_positions,
+    const half* __restrict__ q_gate, half* __restrict__ output,
+    float* __restrict__ part_o, float* __restrict__ part_lse,
+    int32_t num_tokens, int32_t topk_num_pages, int32_t max_blocks_per_seq,
+    int32_t num_q_heads, int32_t num_kv_heads, int32_t block_size,
+    float softmax_scale, int32_t min_sparse_kv_len, int32_t max_splits,
+    int32_t pages_per_split, int32_t live_splits) {
+  constexpr int kVecsPerTok = kDim / 8;
+  constexpr int kTile = 256 / kVecsPerTok;
+  constexpr int kElems = kDim / 32;
+  constexpr int kStages = 3;
+
+  alignas(16) __shared__ half s_k[kStages][kTile][kDim];
+  alignas(16) __shared__ half s_v[kStages][kTile][kDim];
+  __shared__ uint8_t s_valid[kStages][kTile];
+
+  const int32_t tok = static_cast<int32_t>(blockIdx.x);
+  const int32_t kvh = static_cast<int32_t>(blockIdx.y);
+  const int32_t sp = static_cast<int32_t>(blockIdx.z);
+  if (tok >= num_tokens || kvh >= num_kv_heads || sp >= live_splits) return;
+
+  const int32_t seq_idx = __ldg(token_to_seq + tok);
+  const int32_t seq_len = __ldg(seq_lens + seq_idx);
+  if (min_sparse_kv_len > 0 && seq_len <= min_sparse_kv_len) return;
+
+  const int32_t q_pos = (query_positions != nullptr)
+                            ? __ldg(query_positions + tok)
+                            : (seq_len - 1);
+  const int32_t kv_end = min(seq_len, q_pos + 1);
+
+  const int32_t tid = static_cast<int32_t>(threadIdx.x);
+  const int32_t warp = tid >> 5;
+  const int32_t lane = tid & 31;
+  const int32_t gqa_ratio = num_q_heads / num_kv_heads;
+
+  const int32_t p_beg_idx = sp * pages_per_split;
+  const int32_t p_end_idx = min(topk_num_pages, p_beg_idx + pages_per_split);
+
+  if (kv_end <= 0 || p_beg_idx >= p_end_idx) {
+    if (live_splits == 1) {
+#pragma unroll
+      for (int h = 0; h < kHeadsPerWarp; ++h) {
+        const int32_t g_loc = warp * kHeadsPerWarp + h;
+        if (g_loc < gqa_ratio) {
+          const size_t q_head_idx =
+              static_cast<size_t>(tok) * num_q_heads + kvh * gqa_ratio + g_loc;
+          half* out_ptr = output + q_head_idx * kDim + lane * kElems;
+#pragma unroll
+          for (int i = 0; i < kElems; ++i) out_ptr[i] = __float2half(0.0f);
+        }
+      }
+    } else if (lane == 0) {
+#pragma unroll
+      for (int h = 0; h < kHeadsPerWarp; ++h) {
+        const int32_t g_loc = warp * kHeadsPerWarp + h;
+        if (g_loc < gqa_ratio) {
+          const size_t q_head_idx =
+              static_cast<size_t>(tok) * num_q_heads + kvh * gqa_ratio + g_loc;
+          part_lse[q_head_idx * max_splits + sp] = kNegInf;
+        }
+      }
+    }
+    return;
+  }
+
+  float qr[kHeadsPerWarp][kElems];
+  float or_reg[kHeadsPerWarp][kElems];
+  float m_i[kHeadsPerWarp];
+  float l_i[kHeadsPerWarp];
+  bool active_h[kHeadsPerWarp];
+  bool warp_active = false;
+
+#pragma unroll
+  for (int h = 0; h < kHeadsPerWarp; ++h) {
+    const int32_t g_loc = warp * kHeadsPerWarp + h;
+    active_h[h] = (g_loc < gqa_ratio);
+    warp_active = warp_active || active_h[h];
+    m_i[h] = kNegInf;
+    l_i[h] = 0.0f;
+#pragma unroll
+    for (int i = 0; i < kElems; ++i) {
+      qr[h][i] = 0.0f;
+      or_reg[h][i] = 0.0f;
+    }
+    if (active_h[h]) {
+      const size_t q_head_idx =
+          static_cast<size_t>(tok) * num_q_heads + kvh * gqa_ratio + g_loc;
+      load_gmem_half_vec<kElems>(q + q_head_idx * kDim, lane, qr[h],
+                                 softmax_scale);
+    }
+  }
+
+  const int32_t* bt =
+      block_table + static_cast<size_t>(seq_idx) * max_blocks_per_seq;
+  const int32_t* tp = topk_pages + static_cast<size_t>(tok) * topk_num_pages;
+  const bool bs_pow2 = (block_size & (block_size - 1)) == 0;
+  const int32_t bs_shift = bs_pow2 ? (__ffs(block_size) - 1) : 0;
+  const int32_t bs_mask = block_size - 1;
+
+  const int32_t t_load = tid / kVecsPerTok;
+  const int32_t v_load = tid & (kVecsPerTok - 1);
+  const int32_t tok_cnt = (p_end_idx - p_beg_idx) * block_size;
+  const int32_t n_tiles = (tok_cnt + kTile - 1) / kTile;
+
+  auto issue_tile = [&](int32_t tile_idx, int stage) {
+    const int32_t s_off = tile_idx * kTile + t_load;
+    uint8_t valid = 0u;
+    if (s_off < tok_cnt) {
+      const int32_t p_rel = bs_pow2 ? (s_off >> bs_shift) : (s_off / block_size);
+      const int32_t boff = bs_pow2 ? (s_off & bs_mask) : (s_off % block_size);
+      const int32_t lpage = __ldg(tp + (p_beg_idx + p_rel));
+      if (lpage >= 0 && lpage < max_blocks_per_seq) {
+        const int32_t pblk = __ldg(bt + lpage);
+        const int32_t pos = lpage * block_size + boff;
+        if (pblk >= 0 && pos < kv_end) {
+          valid = 1u;
+          const size_t kv_base =
+              ((static_cast<size_t>(pblk) * block_size + boff) * num_kv_heads +
+               kvh) *
+              kDim;
+          const int32_t col = v_load * 8;
+          cp_async16_cg(&s_k[stage][t_load][col], k_cache + kv_base + col);
+          cp_async16_cg(&s_v[stage][t_load][col], v_cache + kv_base + col);
+        }
+      }
+    }
+    if (v_load == 0) s_valid[stage][t_load] = valid;
+    cp_async_commit();
+  };
+
+  issue_tile(0, 0);
+  if (n_tiles > 1) issue_tile(1, 1);
+
+  int cur = 0;
+  for (int32_t ti = 0; ti < n_tiles; ++ti) {
+    if (ti + 2 < n_tiles) {
+      int st_nxt = cur + 2;
+      if (st_nxt >= kStages) st_nxt -= kStages;
+      issue_tile(ti + 2, st_nxt);
+      cp_async_wait<2>();
+    } else if (ti + 1 < n_tiles) {
+      cp_async_wait<1>();
+    } else {
+      cp_async_wait<0>();
+    }
+    __syncthreads();
+
+    const int32_t t_lim = min(kTile, tok_cnt - ti * kTile);
+    if (warp_active) {
+      int32_t t = 0;
+      for (; t + 3 < t_lim; t += 4) {
+        const uint8_t v0 = s_valid[cur][t + 0];
+        const uint8_t v1 = s_valid[cur][t + 1];
+        const uint8_t v2 = s_valid[cur][t + 2];
+        const uint8_t v3 = s_valid[cur][t + 3];
+        if ((v0 & v1 & v2 & v3) != 0u) {
+          float sc0[kHeadsPerWarp], sc1[kHeadsPerWarp];
+          float sc2[kHeadsPerWarp], sc3[kHeadsPerWarp];
+#pragma unroll
+          for (int h = 0; h < kHeadsPerWarp; ++h) {
+            sc0[h] = 0.0f; sc1[h] = 0.0f; sc2[h] = 0.0f; sc3[h] = 0.0f;
+          }
+          {
+            float kf[kElems];
+            load_smem_half_vec<kElems>(s_k[cur][t + 0], lane, kf);
+#pragma unroll
+            for (int h = 0; h < kHeadsPerWarp; ++h)
+#pragma unroll
+              for (int i = 0; i < kElems; ++i) sc0[h] = fmaf(qr[h][i], kf[i], sc0[h]);
+            load_smem_half_vec<kElems>(s_k[cur][t + 1], lane, kf);
+#pragma unroll
+            for (int h = 0; h < kHeadsPerWarp; ++h)
+#pragma unroll
+              for (int i = 0; i < kElems; ++i) sc1[h] = fmaf(qr[h][i], kf[i], sc1[h]);
+            load_smem_half_vec<kElems>(s_k[cur][t + 2], lane, kf);
+#pragma unroll
+            for (int h = 0; h < kHeadsPerWarp; ++h)
+#pragma unroll
+              for (int i = 0; i < kElems; ++i) sc2[h] = fmaf(qr[h][i], kf[i], sc2[h]);
+            load_smem_half_vec<kElems>(s_k[cur][t + 3], lane, kf);
+#pragma unroll
+            for (int h = 0; h < kHeadsPerWarp; ++h)
+#pragma unroll
+              for (int i = 0; i < kElems; ++i) sc3[h] = fmaf(qr[h][i], kf[i], sc3[h]);
+          }
+          float p0[kHeadsPerWarp], p1[kHeadsPerWarp];
+          float p2[kHeadsPerWarp], p3[kHeadsPerWarp];
+#pragma unroll
+          for (int h = 0; h < kHeadsPerWarp; ++h) {
+            warp_reduce_sum4(sc0[h], sc1[h], sc2[h], sc3[h]);
+            const float m_blk = fmaxf(fmaxf(sc0[h], sc1[h]), fmaxf(sc2[h], sc3[h]));
+            const float m_new = fmaxf(m_i[h], m_blk);
+            const float eo = (m_i[h] > kNegInf * 0.5f) ? __expf(m_i[h] - m_new) : 0.0f;
+            p0[h] = __expf(sc0[h] - m_new);
+            p1[h] = __expf(sc1[h] - m_new);
+            p2[h] = __expf(sc2[h] - m_new);
+            p3[h] = __expf(sc3[h] - m_new);
+            l_i[h] = l_i[h] * eo + ((p0[h] + p1[h]) + (p2[h] + p3[h]));
+            m_i[h] = m_new;
+#pragma unroll
+            for (int i = 0; i < kElems; ++i) or_reg[h][i] *= eo;
+          }
+          {
+            float vf[kElems];
+            load_smem_half_vec<kElems>(s_v[cur][t + 0], lane, vf);
+#pragma unroll
+            for (int h = 0; h < kHeadsPerWarp; ++h)
+#pragma unroll
+              for (int i = 0; i < kElems; ++i) or_reg[h][i] = fmaf(p0[h], vf[i], or_reg[h][i]);
+            load_smem_half_vec<kElems>(s_v[cur][t + 1], lane, vf);
+#pragma unroll
+            for (int h = 0; h < kHeadsPerWarp; ++h)
+#pragma unroll
+              for (int i = 0; i < kElems; ++i) or_reg[h][i] = fmaf(p1[h], vf[i], or_reg[h][i]);
+            load_smem_half_vec<kElems>(s_v[cur][t + 2], lane, vf);
+#pragma unroll
+            for (int h = 0; h < kHeadsPerWarp; ++h)
+#pragma unroll
+              for (int i = 0; i < kElems; ++i) or_reg[h][i] = fmaf(p2[h], vf[i], or_reg[h][i]);
+            load_smem_half_vec<kElems>(s_v[cur][t + 3], lane, vf);
+#pragma unroll
+            for (int h = 0; h < kHeadsPerWarp; ++h)
+#pragma unroll
+              for (int i = 0; i < kElems; ++i) or_reg[h][i] = fmaf(p3[h], vf[i], or_reg[h][i]);
+          }
+        } else if ((v0 | v1 | v2 | v3) != 0u) {
+          for (int k = 0; k < 4; ++k) {
+            if (!s_valid[cur][t + k]) continue;
+            float kf[kElems], vf[kElems];
+            load_smem_half_vec<kElems>(s_k[cur][t + k], lane, kf);
+            load_smem_half_vec<kElems>(s_v[cur][t + k], lane, vf);
+#pragma unroll
+            for (int h = 0; h < kHeadsPerWarp; ++h) {
+              float dot = 0.0f;
+#pragma unroll
+              for (int i = 0; i < kElems; ++i) dot = fmaf(qr[h][i], kf[i], dot);
+#pragma unroll
+              for (int off = 16; off > 0; off >>= 1)
+                dot += __shfl_xor_sync(0xffffffffu, dot, off);
+              const float m_new = fmaxf(m_i[h], dot);
+              const float eo = (m_i[h] > kNegInf * 0.5f) ? __expf(m_i[h] - m_new) : 0.0f;
+              const float p = __expf(dot - m_new);
+              l_i[h] = l_i[h] * eo + p;
+              m_i[h] = m_new;
+#pragma unroll
+              for (int i = 0; i < kElems; ++i)
+                or_reg[h][i] = fmaf(p, vf[i], or_reg[h][i] * eo);
+            }
+          }
+        }
+      }
+      for (; t < t_lim; ++t) {
+        if (!s_valid[cur][t]) continue;
+        float kf[kElems], vf[kElems];
+        load_smem_half_vec<kElems>(s_k[cur][t], lane, kf);
+        load_smem_half_vec<kElems>(s_v[cur][t], lane, vf);
+#pragma unroll
+        for (int h = 0; h < kHeadsPerWarp; ++h) {
+          float dot = 0.0f;
+#pragma unroll
+          for (int i = 0; i < kElems; ++i) dot = fmaf(qr[h][i], kf[i], dot);
+#pragma unroll
+          for (int off = 16; off > 0; off >>= 1)
+            dot += __shfl_xor_sync(0xffffffffu, dot, off);
+          const float m_new = fmaxf(m_i[h], dot);
+          const float eo = (m_i[h] > kNegInf * 0.5f) ? __expf(m_i[h] - m_new) : 0.0f;
+          const float p = __expf(dot - m_new);
+          l_i[h] = l_i[h] * eo + p;
+          m_i[h] = m_new;
+#pragma unroll
+          for (int i = 0; i < kElems; ++i)
+            or_reg[h][i] = fmaf(p, vf[i], or_reg[h][i] * eo);
+        }
+      }
+    }
+    __syncthreads();
+    cur = (cur + 1 == kStages) ? 0 : (cur + 1);
+  }
+
+  if (!warp_active) return;
+
+#pragma unroll
+  for (int h = 0; h < kHeadsPerWarp; ++h) {
+    if (!active_h[h]) continue;
+    const int32_t g_loc = warp * kHeadsPerWarp + h;
+    const size_t q_head_idx =
+        static_cast<size_t>(tok) * num_q_heads + kvh * gqa_ratio + g_loc;
+    if (live_splits == 1) {
+      const float inv_l = (l_i[h] > 0.0f) ? (1.0f / l_i[h]) : 0.0f;
+      half* out_ptr = output + q_head_idx * kDim + lane * kElems;
+      const half* g_ptr = (q_gate != nullptr)
+                              ? (q_gate + q_head_idx * kDim + lane * kElems)
+                              : nullptr;
+#pragma unroll
+      for (int i = 0; i < kElems; ++i) {
+        const float val = or_reg[h][i] * inv_l;
+        out_ptr[i] = (g_ptr != nullptr)
+                         ? paged_attn_apply_gate_f32(val, __ldg(g_ptr + i))
+                         : __float2half(val);
+      }
+    } else if (l_i[h] > 0.0f) {
+      const float inv_l = 1.0f / l_i[h];
+      if (lane == 0) {
+        part_lse[q_head_idx * max_splits + sp] = m_i[h] + logf(l_i[h]);
+      }
+      float* po_row = part_o + (q_head_idx * max_splits + sp) * kDim;
+      store_part_o_vec<kElems>(po_row, lane, or_reg[h], inv_l);
+    } else {
+      if (lane == 0) {
+        part_lse[q_head_idx * max_splits + sp] = kNegInf;
+      }
+    }
+  }
+}
+
+template <int kDim>
+__global__ __launch_bounds__(256, 4) void gqa_sparse_decode_splitk_combine_sm86_kernel(
+    const float* __restrict__ part_o, const float* __restrict__ part_lse,
+    const int32_t* __restrict__ token_to_seq,
+    const int32_t* __restrict__ seq_lens, const half* __restrict__ q_gate,
+    half* __restrict__ output, int32_t num_tokens, int32_t num_q_heads,
+    int32_t min_sparse_kv_len, int32_t max_splits, int32_t live_splits) {
+  const int32_t tok = static_cast<int32_t>(blockIdx.x);
+  const int32_t qh = static_cast<int32_t>(blockIdx.y);
+  const int32_t d = static_cast<int32_t>(threadIdx.x);
+  if (tok >= num_tokens || qh >= num_q_heads || d >= kDim) return;
+
+  const int32_t seq_idx = __ldg(token_to_seq + tok);
+  const int32_t seq_len = __ldg(seq_lens + seq_idx);
+  if (min_sparse_kv_len > 0 && seq_len <= min_sparse_kv_len) return;
+
+  const size_t row = static_cast<size_t>(tok) * num_q_heads + qh;
+  const float* lse_row = part_lse + row * max_splits;
+
+  __shared__ float s_w[kMaxGqaSplits];
+  __shared__ float s_inv_denom;
+  if (d == 0) {
+    float max_lse = kNegInf;
+    for (int32_t s = 0; s < live_splits; ++s) {
+      const float v = __ldg(lse_row + s);
+      if (v > max_lse) max_lse = v;
+    }
+    float denom = 0.0f;
+    if (max_lse > kNegInf * 0.5f) {
+      for (int32_t s = 0; s < live_splits; ++s) {
+        const float v = __ldg(lse_row + s);
+        const float w = (v > kNegInf * 0.5f) ? __expf(v - max_lse) : 0.0f;
+        s_w[s] = w;
+        denom += w;
+      }
+    } else {
+      for (int32_t s = 0; s < live_splits; ++s) s_w[s] = 0.0f;
+    }
+    s_inv_denom = (denom > 0.0f) ? (1.0f / denom) : 0.0f;
+  }
+  __syncthreads();
+
+  const float inv_denom = s_inv_denom;
+  const float* po_base = part_o + (row * max_splits) * kDim + d;
+  float acc = 0.0f;
+  for (int32_t s = 0; s < live_splits; ++s) {
+    const float w = s_w[s];
+    if (w > 0.0f) {
+      acc = fmaf(w, po_base[static_cast<size_t>(s) * kDim], acc);
+    }
+  }
+  const float val = acc * inv_denom;
+  const size_t idx = row * kDim + d;
+  output[idx] = (q_gate != nullptr)
+                    ? paged_attn_apply_gate_f32(val, __ldg(q_gate + idx))
+                    : __float2half(val);
+}
+
 }  // namespace
 
 namespace onecat::sm86::attn_detail {
@@ -786,6 +1174,98 @@ OnecatStatus launch_qsa_dense_decode_gqa_splitk_sm86(
       desc->max_blocks_per_seq, desc->num_q_heads, desc->num_kv_heads,
       desc->block_size, 0, desc->max_dense_kv_len, desc->softmax_scale, true,
       max_sp, cu_stream);
+}
+
+
+OnecatStatus launch_qsa_sparse_decode_gqa_splitk_sm86(
+    const OnecatQsaSparseAttnDesc* desc, const void* q_gate,
+    int32_t min_sparse_kv_len, cudaStream_t cu_stream) {
+  if (!desc || desc->kv_codec != ONECAT_KV_FP16) return ONECAT_ERR_UNSUPPORTED;
+  if (desc->num_kv_heads <= 0 || desc->num_q_heads <= 0 ||
+      desc->topk_num_pages <= 0 || desc->block_size <= 0) {
+    return ONECAT_ERR_UNSUPPORTED;
+  }
+  if ((desc->num_q_heads % desc->num_kv_heads) != 0) {
+    return ONECAT_ERR_UNSUPPORTED;
+  }
+  const int32_t gqa = desc->num_q_heads / desc->num_kv_heads;
+  if (gqa < 2 || gqa > 8) return ONECAT_ERR_UNSUPPORTED;
+  if (desc->head_dim != 256 && desc->head_dim != 128) {
+    return ONECAT_ERR_UNSUPPORTED;
+  }
+  if (((reinterpret_cast<uintptr_t>(desc->q) & 15u) != 0) ||
+      ((reinterpret_cast<uintptr_t>(desc->k_cache) & 15u) != 0) ||
+      ((reinterpret_cast<uintptr_t>(desc->v_cache) & 15u) != 0)) {
+    return ONECAT_ERR_UNSUPPORTED;
+  }
+
+  const int32_t cap_kv = desc->topk_num_pages * desc->block_size;
+  int32_t max_sp = 1;
+  float* part_lse = nullptr;
+  float* part_o = nullptr;
+  compute_splitk_layout(desc->workspace, desc->workspace_bytes,
+                        desc->num_tokens, desc->num_q_heads, desc->num_kv_heads,
+                        desc->head_dim, cap_kv, max_sp, part_lse, part_o);
+  max_sp = std::min(max_sp, desc->topk_num_pages);
+  if (max_sp < 1) max_sp = 1;
+  const int32_t pages_per_split = (desc->topk_num_pages + max_sp - 1) / max_sp;
+  const int32_t live_splits =
+      (desc->topk_num_pages + pages_per_split - 1) / pages_per_split;
+
+  const dim3 grid(static_cast<unsigned>(desc->num_tokens),
+                  static_cast<unsigned>(desc->num_kv_heads),
+                  static_cast<unsigned>(live_splits));
+  if (desc->head_dim == 256) {
+    gqa_sparse_decode_splitk_fp16_sm86_kernel<256, 1>
+        <<<grid, 256, 0, cu_stream>>>(
+            static_cast<const half*>(desc->q),
+            static_cast<const half*>(desc->k_cache),
+            static_cast<const half*>(desc->v_cache), desc->block_table,
+            desc->topk_pages, desc->token_to_seq, desc->seq_lens,
+            desc->query_positions, static_cast<const half*>(q_gate),
+            static_cast<half*>(desc->output), part_o, part_lse,
+            desc->num_tokens, desc->topk_num_pages, desc->max_blocks_per_seq,
+            desc->num_q_heads, desc->num_kv_heads, desc->block_size,
+            desc->softmax_scale, min_sparse_kv_len, max_sp, pages_per_split,
+            live_splits);
+  } else {
+    gqa_sparse_decode_splitk_fp16_sm86_kernel<128, 1>
+        <<<grid, 256, 0, cu_stream>>>(
+            static_cast<const half*>(desc->q),
+            static_cast<const half*>(desc->k_cache),
+            static_cast<const half*>(desc->v_cache), desc->block_table,
+            desc->topk_pages, desc->token_to_seq, desc->seq_lens,
+            desc->query_positions, static_cast<const half*>(q_gate),
+            static_cast<half*>(desc->output), part_o, part_lse,
+            desc->num_tokens, desc->topk_num_pages, desc->max_blocks_per_seq,
+            desc->num_q_heads, desc->num_kv_heads, desc->block_size,
+            desc->softmax_scale, min_sparse_kv_len, max_sp, pages_per_split,
+            live_splits);
+  }
+  OnecatStatus st = check_kernel_launch("gqa_sparse_decode_splitk_fp16_sm86");
+  if (st != ONECAT_OK) return st;
+
+  if (live_splits > 1) {
+    const dim3 cgrid(static_cast<unsigned>(desc->num_tokens),
+                     static_cast<unsigned>(desc->num_q_heads));
+    if (desc->head_dim == 256) {
+      gqa_sparse_decode_splitk_combine_sm86_kernel<256>
+          <<<cgrid, 256, 0, cu_stream>>>(
+              part_o, part_lse, desc->token_to_seq, desc->seq_lens,
+              static_cast<const half*>(q_gate), static_cast<half*>(desc->output),
+              desc->num_tokens, desc->num_q_heads, min_sparse_kv_len, max_sp,
+              live_splits);
+    } else {
+      gqa_sparse_decode_splitk_combine_sm86_kernel<128>
+          <<<cgrid, 128, 0, cu_stream>>>(
+              part_o, part_lse, desc->token_to_seq, desc->seq_lens,
+              static_cast<const half*>(q_gate), static_cast<half*>(desc->output),
+              desc->num_tokens, desc->num_q_heads, min_sparse_kv_len, max_sp,
+              live_splits);
+    }
+    return check_kernel_launch("gqa_sparse_decode_splitk_combine_sm86");
+  }
+  return ONECAT_OK;
 }
 
 }  // namespace onecat::sm86::attn_detail

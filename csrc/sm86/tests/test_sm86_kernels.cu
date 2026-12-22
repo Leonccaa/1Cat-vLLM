@@ -572,6 +572,238 @@ static void test_gqa_splitk_decode_parity_and_roofline(OnecatSession sess,
 }
 
 
+
+static void test_fa2_v9_prefill_parity(OnecatSession sess, OnecatStream stream) {
+  constexpr int BS = 16;
+  auto check_case = [&](int D, int Hq, int Hkv, int Q, int past, int swa) {
+    const int KV = past + Q;
+    const int NB = (KV + BS - 1) / BS;
+    const int G = Hq / Hkv;
+    const size_t q_elems = static_cast<size_t>(Q) * Hq * D;
+    const size_t kv_elems = static_cast<size_t>(NB) * BS * Hkv * D;
+    const size_t ws_bytes = 32 * 1024 * 1024;
+    std::vector<__half> hq(q_elems), hk(kv_elems), hv(kv_elems), ho(q_elems);
+    for (size_t i = 0; i < q_elems; ++i)
+      hq[i] = __float2half(0.08f * std::sin(static_cast<float>(i * 7 % 101)));
+    for (size_t i = 0; i < kv_elems; ++i) {
+      hk[i] = __float2half(0.08f * std::cos(static_cast<float>(i * 11 % 97)));
+      hv[i] = __float2half(0.08f * std::sin(static_cast<float>(i * 13 % 89)));
+    }
+    std::vector<int32_t> hbt(NB);
+    for (int i = 0; i < NB; ++i) hbt[i] = (i * 7 + 3) % NB;
+    // Ensure permutation (gcd(7, NB) might not be 1 -> use simple reversal + swap).
+    for (int i = 0; i < NB; ++i) hbt[i] = NB - 1 - i;
+    int32_t hsl[1] = {KV}, hqsl[2] = {0, Q};
+
+    __half *dq = nullptr, *dk = nullptr, *dv = nullptr, *dout = nullptr;
+    void* dws = nullptr;
+    int32_t *dbt = nullptr, *dsl = nullptr, *dqsl = nullptr;
+    CHECK_CUDA(cudaMalloc(&dq, q_elems * 2));
+    CHECK_CUDA(cudaMalloc(&dk, kv_elems * 2));
+    CHECK_CUDA(cudaMalloc(&dv, kv_elems * 2));
+    CHECK_CUDA(cudaMalloc(&dout, q_elems * 2));
+    CHECK_CUDA(cudaMalloc(&dws, ws_bytes));
+    CHECK_CUDA(cudaMalloc(&dbt, NB * 4));
+    CHECK_CUDA(cudaMalloc(&dsl, 4));
+    CHECK_CUDA(cudaMalloc(&dqsl, 8));
+    CHECK_CUDA(cudaMemcpy(dq, hq.data(), q_elems * 2, cudaMemcpyHostToDevice));
+    CHECK_CUDA(cudaMemcpy(dk, hk.data(), kv_elems * 2, cudaMemcpyHostToDevice));
+    CHECK_CUDA(cudaMemcpy(dv, hv.data(), kv_elems * 2, cudaMemcpyHostToDevice));
+    CHECK_CUDA(cudaMemcpy(dbt, hbt.data(), NB * 4, cudaMemcpyHostToDevice));
+    CHECK_CUDA(cudaMemcpy(dsl, hsl, 4, cudaMemcpyHostToDevice));
+    CHECK_CUDA(cudaMemcpy(dqsl, hqsl, 8, cudaMemcpyHostToDevice));
+
+    const float scale = 1.0f / std::sqrt(static_cast<float>(D));
+    OnecatPagedAttnDesc d{};
+    d.q = dq; d.k_cache = dk; d.v_cache = dv; d.block_table = dbt;
+    d.seq_lens = dsl; d.query_start_loc = dqsl; d.output = dout;
+    d.workspace = dws; d.workspace_bytes = ws_bytes;
+    d.num_seqs = 1; d.num_tokens = Q; d.max_q_len = Q; d.max_kv_len = KV;
+    d.max_blocks_per_seq = NB; d.num_q_heads = Hq; d.num_kv_heads = Hkv;
+    d.head_dim = D; d.block_size = BS; d.sliding_window = swa;
+    d.softmax_scale = scale; d.kv_codec = ONECAT_KV_FP16; d.is_causal = true;
+    CHECK_OK(onecat_paged_attention(sess, &d, stream));
+    CHECK_OK(onecat_stream_sync(stream));
+    CHECK_CUDA(cudaMemcpy(ho.data(), dout, q_elems * 2, cudaMemcpyDeviceToHost));
+
+    float max_err = 0.0f;
+    const int probe_rows[] = {0, 1, 15, 63, 127, 128, Q - 2, Q - 1};
+    for (int qr : probe_rows) {
+      if (qr < 0 || qr >= Q) continue;
+      const int qpos = past + qr;
+      const int k_start = (swa > 0 && qpos + 1 > swa) ? (qpos + 1 - swa) : 0;
+      const int k_end = qpos + 1;
+      for (int h = 0; h < Hq; h += std::max(1, Hq / 4)) {
+        const int kvh = h / G;
+        std::vector<float> sc(k_end - k_start);
+        float mx = -1e30f;
+        for (int p = k_start; p < k_end; ++p) {
+          const int blk = hbt[p / BS], boff = p % BS;
+          const size_t base = ((static_cast<size_t>(blk) * BS + boff) * Hkv + kvh) * D;
+          float dot = 0.0f;
+          for (int dd = 0; dd < D; ++dd)
+            dot += __half2float(hq[(static_cast<size_t>(qr) * Hq + h) * D + dd]) *
+                   __half2float(hk[base + dd]);
+          dot *= scale;
+          sc[p - k_start] = dot;
+          mx = std::fmax(mx, dot);
+        }
+        float sm = 0.0f;
+        for (float& v : sc) { v = std::exp(v - mx); sm += v; }
+        for (int dd = 0; dd < D; ++dd) {
+          float acc = 0.0f;
+          for (int p = k_start; p < k_end; ++p) {
+            const int blk = hbt[p / BS], boff = p % BS;
+            const size_t base = ((static_cast<size_t>(blk) * BS + boff) * Hkv + kvh) * D;
+            acc += (sc[p - k_start] / sm) * __half2float(hv[base + dd]);
+          }
+          const float got = __half2float(ho[(static_cast<size_t>(qr) * Hq + h) * D + dd]);
+          max_err = std::fmax(max_err, std::fabs(got - acc));
+        }
+      }
+    }
+    if (max_err > 1.5e-3f) {
+      std::fprintf(stderr, "FA2 v9 Prefill FAIL (D=%d Hq=%d Hkv=%d Q=%d past=%d swa=%d): max_err=%f\n",
+                   D, Hq, Hkv, Q, past, swa, max_err);
+      std::exit(1);
+    }
+    std::printf("[PASS] fa2_v9_prefill D=%d Hq=%d Hkv=%d Q=%d past=%d swa=%d max_err=%.5f\n",
+                D, Hq, Hkv, Q, past, swa, max_err);
+    cudaFree(dq); cudaFree(dk); cudaFree(dv); cudaFree(dout); cudaFree(dws);
+    cudaFree(dbt); cudaFree(dsl); cudaFree(dqsl);
+  };
+  check_case(128, 16, 1, 256, 0, 0);
+  check_case(128, 16, 1, 256, 2048, 512);
+  check_case(256, 8, 1, 256, 4096, 0);
+  check_case(256, 12, 2, 256, 8192, 0);
+}
+
+static void test_qsa_sparse_decode_splitk_parity(OnecatSession sess, OnecatStream stream) {
+  constexpr int BS = 16, D = 256, Hq = 8, Hkv = 1, KV = 8192, TOPK = 256;
+  constexpr int NB = KV / BS;
+  constexpr int M5 = 5;
+  const size_t q5_elems = static_cast<size_t>(M5) * Hq * D;
+  const size_t kv_elems = static_cast<size_t>(NB) * BS * Hkv * D;
+  const size_t ws_bytes = 32 * 1024 * 1024;
+  std::vector<__half> hq(q5_elems), hg(q5_elems), hk(kv_elems), hv(kv_elems);
+  for (size_t i = 0; i < q5_elems; ++i) {
+    hq[i] = __float2half(0.11f * std::sin(static_cast<float>(i * 3 % 83)));
+    hg[i] = __float2half(0.25f * std::cos(static_cast<float>(i * 5 % 71)));
+  }
+  for (size_t i = 0; i < kv_elems; ++i) {
+    hk[i] = __float2half(0.09f * std::cos(static_cast<float>(i * 7 % 97)));
+    hv[i] = __float2half(0.09f * std::sin(static_cast<float>(i * 11 % 89)));
+  }
+  std::vector<int32_t> hbt(NB);
+  for (int i = 0; i < NB; ++i) hbt[i] = NB - 1 - i;
+  std::vector<int32_t> htopk(static_cast<size_t>(M5) * TOPK, -1);
+  for (int m = 0; m < M5; ++m) {
+    for (int k = 0; k < TOPK - 4; ++k) {
+      // Pick distinct logical pages spread across [0, NB-1], including final boundary page.
+      htopk[static_cast<size_t>(m) * TOPK + k] = (k == 0) ? (NB - 1) : ((k * 2) % (NB - 1));
+    }
+  }
+  int32_t hsl[1] = {KV};
+  int32_t ht2s[M5] = {0, 0, 0, 0, 0};
+  int32_t hpos[M5] = {KV - 5, KV - 4, KV - 3, KV - 2, KV - 1};
+
+  __half *dq = nullptr, *dg = nullptr, *dk = nullptr, *dv = nullptr, *do5 = nullptr, *do1 = nullptr;
+  void* dws = nullptr;
+  int32_t *dbt = nullptr, *dtopk = nullptr, *dt2s = nullptr, *dsl = nullptr, *dpos = nullptr;
+  CHECK_CUDA(cudaMalloc(&dq, q5_elems * 2));
+  CHECK_CUDA(cudaMalloc(&dg, q5_elems * 2));
+  CHECK_CUDA(cudaMalloc(&dk, kv_elems * 2));
+  CHECK_CUDA(cudaMalloc(&dv, kv_elems * 2));
+  CHECK_CUDA(cudaMalloc(&do5, q5_elems * 2));
+  CHECK_CUDA(cudaMalloc(&do1, static_cast<size_t>(Hq) * D * 2));
+  CHECK_CUDA(cudaMalloc(&dws, ws_bytes));
+  CHECK_CUDA(cudaMalloc(&dbt, NB * 4));
+  CHECK_CUDA(cudaMalloc(&dtopk, static_cast<size_t>(M5) * TOPK * 4));
+  CHECK_CUDA(cudaMalloc(&dt2s, M5 * 4));
+  CHECK_CUDA(cudaMalloc(&dsl, 4));
+  CHECK_CUDA(cudaMalloc(&dpos, M5 * 4));
+  CHECK_CUDA(cudaMemcpy(dq, hq.data(), q5_elems * 2, cudaMemcpyHostToDevice));
+  CHECK_CUDA(cudaMemcpy(dg, hg.data(), q5_elems * 2, cudaMemcpyHostToDevice));
+  CHECK_CUDA(cudaMemcpy(dk, hk.data(), kv_elems * 2, cudaMemcpyHostToDevice));
+  CHECK_CUDA(cudaMemcpy(dv, hv.data(), kv_elems * 2, cudaMemcpyHostToDevice));
+  CHECK_CUDA(cudaMemcpy(dbt, hbt.data(), NB * 4, cudaMemcpyHostToDevice));
+  CHECK_CUDA(cudaMemcpy(dtopk, htopk.data(), static_cast<size_t>(M5) * TOPK * 4, cudaMemcpyHostToDevice));
+  CHECK_CUDA(cudaMemcpy(dt2s, ht2s, M5 * 4, cudaMemcpyHostToDevice));
+  CHECK_CUDA(cudaMemcpy(dsl, hsl, 4, cudaMemcpyHostToDevice));
+  CHECK_CUDA(cudaMemcpy(dpos, hpos, M5 * 4, cudaMemcpyHostToDevice));
+
+  const float scale = 1.0f / std::sqrt(static_cast<float>(D));
+  OnecatQsaSparseAttnDesc d5{};
+  d5.q = dq; d5.k_cache = dk; d5.v_cache = dv; d5.block_table = dbt;
+  d5.topk_pages = dtopk; d5.token_to_seq = dt2s; d5.seq_lens = dsl;
+  d5.query_positions = dpos; d5.output = do5; d5.workspace = dws;
+  d5.workspace_bytes = ws_bytes; d5.num_seqs = 1; d5.num_tokens = M5;
+  d5.topk_num_pages = TOPK; d5.max_blocks_per_seq = NB;
+  d5.num_q_heads = Hq; d5.num_kv_heads = Hkv; d5.head_dim = D;
+  d5.block_size = BS; d5.softmax_scale = scale; d5.kv_codec = ONECAT_KV_FP16;
+  CHECK_OK(onecat_qsa_sparse_decode_gated(sess, &d5, dg, 1024, stream));
+
+  OnecatQsaSparseAttnDesc d1 = d5;
+  d1.num_tokens = 1;
+  d1.output = do1;
+  CHECK_OK(onecat_qsa_sparse_decode_gated(sess, &d1, dg, 1024, stream));
+  CHECK_OK(onecat_stream_sync(stream));
+
+  std::vector<__half> ho5(q5_elems), ho1(static_cast<size_t>(Hq) * D);
+  CHECK_CUDA(cudaMemcpy(ho5.data(), do5, q5_elems * 2, cudaMemcpyDeviceToHost));
+  CHECK_CUDA(cudaMemcpy(ho1.data(), do1, static_cast<size_t>(Hq) * D * 2, cudaMemcpyDeviceToHost));
+
+  int bit_diffs = 0;
+  for (int i = 0; i < Hq * D; ++i) {
+    if (__half_as_ushort(ho5[i]) != __half_as_ushort(ho1[i])) ++bit_diffs;
+  }
+
+  float max_err = 0.0f;
+  const int qpos = hpos[0];
+  for (int h = 0; h < Hq; ++h) {
+    std::vector<float> sc;
+    std::vector<int> pos_list;
+    float mx = -1e30f;
+    for (int k = 0; k < TOPK; ++k) {
+      const int lp = htopk[k];
+      if (lp < 0 || lp >= NB) continue;
+      const int blk = hbt[lp];
+      for (int boff = 0; boff < BS; ++boff) {
+        const int p = lp * BS + boff;
+        if (p > qpos) continue;
+        const size_t base = ((static_cast<size_t>(blk) * BS + boff) * Hkv) * D;
+        float dot = 0.0f;
+        for (int dd = 0; dd < D; ++dd)
+          dot += __half2float(hq[h * D + dd]) * __half2float(hk[base + dd]);
+        dot *= scale;
+        sc.push_back(dot);
+        pos_list.push_back(blk * BS + boff);
+        mx = std::fmax(mx, dot);
+      }
+    }
+    float sm = 0.0f;
+    for (float& v : sc) { v = std::exp(v - mx); sm += v; }
+    for (int dd = 0; dd < D; ++dd) {
+      float acc = 0.0f;
+      for (size_t j = 0; j < sc.size(); ++j) {
+        const size_t base = static_cast<size_t>(pos_list[j]) * Hkv * D;
+        acc += (sc[j] / sm) * __half2float(hv[base + dd]);
+      }
+      const float gval = __half2float(hg[h * D + dd]);
+      const float ref = acc / (1.0f + std::exp(-gval));
+      max_err = std::fmax(max_err, std::fabs(__half2float(ho1[h * D + dd]) - ref));
+    }
+  }
+  if (bit_diffs != 0 || max_err > 2e-3f) {
+    std::fprintf(stderr, "QSA Sparse SplitK FAIL: bit_diffs=%d max_err=%f\n", bit_diffs, max_err);
+    std::exit(1);
+  }
+  std::printf("[PASS] qsa_sparse_decode_splitk D=%d Hq=%d Hkv=%d kv=%d topk=%d bit_diffs=0 max_err=%.5f\n",
+              D, Hq, Hkv, KV, TOPK, max_err);
+  cudaFree(dq); cudaFree(dg); cudaFree(dk); cudaFree(dv); cudaFree(do5); cudaFree(do1);
+  cudaFree(dws); cudaFree(dbt); cudaFree(dtopk); cudaFree(dt2s); cudaFree(dsl); cudaFree(dpos);
+}
+
 int main() {
   test_backend_info();
   OnecatSession sess = nullptr;
@@ -582,6 +814,8 @@ int main() {
   test_nvfp4_and_roofline(sess, stream);
   test_paged_attn(sess, stream);
   test_gqa_splitk_decode_parity_and_roofline(sess, stream);
+  test_fa2_v9_prefill_parity(sess, stream);
+  test_qsa_sparse_decode_splitk_parity(sess, stream);
   onecat_stream_destroy(stream);
   onecat_session_destroy(sess);
   std::printf("[ALL SM86 KERNEL PARITY & ROOFLINE TESTS PASSED]\n");

@@ -23,6 +23,7 @@ const HIGH_REG_ALLOWLIST_PATTERNS: &[&str] = &[
     "nvfp4_qpn",
     "fp8_qpn",
     "flash_v100",
+    "flash_prefill_fa2_v9",
     "skinny_moe",
     "v41",
     "gdn_chunk",

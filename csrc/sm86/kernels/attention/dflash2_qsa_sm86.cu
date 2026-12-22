@@ -26,6 +26,9 @@ OnecatStatus try_launch_qsa_index_score_prefill_tc16_sm86(
 namespace onecat::sm86::attn_detail {
 OnecatStatus launch_qsa_dense_decode_gqa_splitk_sm86(
     const OnecatQsaDenseDecodeDesc* desc, cudaStream_t cu_stream);
+OnecatStatus launch_qsa_sparse_decode_gqa_splitk_sm86(
+    const OnecatQsaSparseAttnDesc* desc, const void* q_gate,
+    int32_t min_sparse_kv_len, cudaStream_t cu_stream);
 }  // namespace onecat::sm86::attn_detail
 
 namespace {
@@ -376,6 +379,105 @@ __global__ __launch_bounds__(128, 4) void qsa_index_score_sm86_kernel(
   }
 }
 
+
+// Fast 8-warp vectorized QSA Indexer Scorer for idx_heads == 4, idx_dim == 128.
+// Caches all 4 Q heads in registers (16 floats/lane via uint2), loads each
+// K_idx column ONCE via coalesced uint2 (4x less K traffic), and runs one
+// interleaved 4-way warp reduction (zero integer division for pow2 page_size).
+__global__ __launch_bounds__(256, 4) void qsa_index_score_h4_d128_sm86_kernel(
+    const half* __restrict__ q_idx, const half* __restrict__ k_idx_cache,
+    const int32_t* __restrict__ block_table,
+    const int32_t* __restrict__ token_to_seq,
+    const int32_t* __restrict__ seq_lens, float* __restrict__ out_scores,
+    int32_t num_rows, int32_t page_size, int32_t max_pages,
+    int32_t min_sparse_cblocks, int32_t shard_rank, int32_t shard_count) {
+  const int32_t row = static_cast<int32_t>(blockIdx.y);
+  const int32_t l_tile = static_cast<int32_t>(blockIdx.x);
+  if (row >= num_rows) return;
+
+  const int32_t total_cols = max_pages * page_size;
+  const int32_t global_tiles = (total_cols + 31) >> 5;
+  const int32_t local_tiles =
+      (shard_count > 1) ? ((global_tiles + shard_count - 1) / shard_count)
+                        : global_tiles;
+  if (l_tile >= local_tiles) return;
+  const int32_t out_stride = (shard_count > 1) ? (local_tiles * 32) : total_cols;
+
+  const int32_t seq = __ldg(token_to_seq + row);
+  const int32_t raw_vis = (seq >= 0) ? __ldg(seq_lens + seq) : 0;
+  const int32_t vis = max(0, min(raw_vis, total_cols));
+  if (min_sparse_cblocks > 0 && vis <= min_sparse_cblocks) return;
+
+  const int32_t g_tile =
+      (shard_count > 1) ? (l_tile * shard_count + shard_rank) : l_tile;
+  const int32_t g_col0 = g_tile * 32;
+  const int32_t l_col0 = l_tile * 32;
+  if (min_sparse_cblocks > 0 && g_col0 >= vis) return;
+
+  const int32_t warp = static_cast<int32_t>(threadIdx.x) >> 5;
+  const int32_t lane = static_cast<int32_t>(threadIdx.x) & 31;
+  const int32_t* bt =
+      (seq >= 0) ? (block_table + static_cast<size_t>(seq) * max_pages) : nullptr;
+  const half* q_base = q_idx + static_cast<size_t>(row) * 512u;
+
+  float q0[4], q1[4], q2[4], q3[4];
+  auto load_q4 = [&](int h, float dst[4]) {
+    const uint2 v =
+        __ldg(reinterpret_cast<const uint2*>(q_base + h * 128) + lane);
+    const half2* h2 = reinterpret_cast<const half2*>(&v);
+    const float2 f0 = __half22float2(h2[0]);
+    const float2 f1 = __half22float2(h2[1]);
+    dst[0] = f0.x; dst[1] = f0.y; dst[2] = f1.x; dst[3] = f1.y;
+  };
+  load_q4(0, q0);
+  load_q4(1, q1);
+  load_q4(2, q2);
+  load_q4(3, q3);
+
+  const bool ps_pow2 = (page_size & (page_size - 1)) == 0;
+  const int32_t ps_shift = ps_pow2 ? (__ffs(page_size) - 1) : 0;
+  const int32_t ps_mask = page_size - 1;
+
+#pragma unroll
+  for (int c_off = warp; c_off < 32; c_off += 8) {
+    const int32_t g_col = g_col0 + c_off;
+    const int32_t l_col = l_col0 + c_off;
+    if (g_col >= total_cols) continue;
+    if (g_col >= vis || bt == nullptr) {
+      if (lane == 0) {
+        out_scores[static_cast<size_t>(row) * out_stride + l_col] = -INFINITY;
+      }
+      continue;
+    }
+    const int32_t page = ps_pow2 ? (g_col >> ps_shift) : (g_col / page_size);
+    const int32_t poff = ps_pow2 ? (g_col & ps_mask) : (g_col % page_size);
+    const int32_t blk = __ldg(bt + page);
+    const half* kp =
+        k_idx_cache +
+        (static_cast<size_t>(blk) * page_size + poff) * 128u;
+    const uint2 kv = __ldg(reinterpret_cast<const uint2*>(kp) + lane);
+    const half2* kh2 = reinterpret_cast<const half2*>(&kv);
+    const float2 kf0 = __half22float2(kh2[0]);
+    const float2 kf1 = __half22float2(kh2[1]);
+
+    float d0 = fmaf(q0[0], kf0.x, fmaf(q0[1], kf0.y, fmaf(q0[2], kf1.x, q0[3] * kf1.y)));
+    float d1 = fmaf(q1[0], kf0.x, fmaf(q1[1], kf0.y, fmaf(q1[2], kf1.x, q1[3] * kf1.y)));
+    float d2 = fmaf(q2[0], kf0.x, fmaf(q2[1], kf0.y, fmaf(q2[2], kf1.x, q2[3] * kf1.y)));
+    float d3 = fmaf(q3[0], kf0.x, fmaf(q3[1], kf0.y, fmaf(q3[2], kf1.x, q3[3] * kf1.y)));
+#pragma unroll
+    for (int off = 16; off > 0; off >>= 1) {
+      d0 += __shfl_xor_sync(0xffffffffu, d0, off);
+      d1 += __shfl_xor_sync(0xffffffffu, d1, off);
+      d2 += __shfl_xor_sync(0xffffffffu, d2, off);
+      d3 += __shfl_xor_sync(0xffffffffu, d3, off);
+    }
+    if (lane == 0) {
+      out_scores[static_cast<size_t>(row) * out_stride + l_col] =
+          fmaxf(d0, 0.0f) + fmaxf(d1, 0.0f) + fmaxf(d2, 0.0f) + fmaxf(d3, 0.0f);
+    }
+  }
+}
+
 __global__ __launch_bounds__(256, 2) void qsa_score_topk_sm86_kernel(
     const float* __restrict__ scores, int32_t* __restrict__ out_topk,
     int32_t num_rows, int32_t total_cols, int32_t topk) {
@@ -667,13 +769,27 @@ OnecatStatus launch_qsa_score_common(OnecatSession sess,
   if (!ran_tc16) {
     const dim3 grid(static_cast<unsigned>(local_tiles),
                     static_cast<unsigned>(desc->num_rows));
-    qsa_index_score_sm86_kernel<<<grid, 128, 0, cu_stream>>>(
-        static_cast<const half*>(desc->q_idx),
-        static_cast<const half*>(desc->k_idx_cache), desc->block_table,
-        desc->token_to_seq, desc->seq_lens, desc->out_scores, desc->num_rows,
-        desc->idx_heads, desc->idx_dim, desc->page_size, desc->max_pages,
-        min_sparse_cblocks, shard_rank, shard_count);
-    st = check_kernel_launch("qsa_index_score_sm86");
+    const bool fast_h4_d128 =
+        (desc->idx_heads == 4 && desc->idx_dim == 128 &&
+         ((reinterpret_cast<uintptr_t>(desc->q_idx) & 7u) == 0u) &&
+         ((reinterpret_cast<uintptr_t>(desc->k_idx_cache) & 7u) == 0u));
+    if (fast_h4_d128) {
+      qsa_index_score_h4_d128_sm86_kernel<<<grid, 256, 0, cu_stream>>>(
+          static_cast<const half*>(desc->q_idx),
+          static_cast<const half*>(desc->k_idx_cache), desc->block_table,
+          desc->token_to_seq, desc->seq_lens, desc->out_scores, desc->num_rows,
+          desc->page_size, desc->max_pages, min_sparse_cblocks, shard_rank,
+          shard_count);
+      st = check_kernel_launch("qsa_index_score_h4_d128_sm86");
+    } else {
+      qsa_index_score_sm86_kernel<<<grid, 128, 0, cu_stream>>>(
+          static_cast<const half*>(desc->q_idx),
+          static_cast<const half*>(desc->k_idx_cache), desc->block_table,
+          desc->token_to_seq, desc->seq_lens, desc->out_scores, desc->num_rows,
+          desc->idx_heads, desc->idx_dim, desc->page_size, desc->max_pages,
+          min_sparse_cblocks, shard_rank, shard_count);
+      st = check_kernel_launch("qsa_index_score_sm86");
+    }
     if (st != ONECAT_OK) return st;
   }
 
@@ -703,11 +819,15 @@ OnecatStatus launch_qsa_sparse_common(OnecatSession sess,
   if (dg.err != cudaSuccess) {
     return onecat::detail::check_cuda(dg.err, "onecat_qsa_sparse_attention");
   }
+  cudaStream_t cu_stream = onecat::detail::unwrap_stream(stream);
+  OnecatStatus gqa_st =
+      onecat::sm86::attn_detail::launch_qsa_sparse_decode_gqa_splitk_sm86(
+          desc, q_gate, min_sparse_kv_len, cu_stream);
+  if (gqa_st != ONECAT_ERR_UNSUPPORTED) return gqa_st;
   const dim3 grid(static_cast<unsigned>(desc->num_tokens),
                   static_cast<unsigned>(desc->num_q_heads));
   const size_t smem = static_cast<size_t>(4) * desc->head_dim * sizeof(float);
-  qsa_sparse_attn_sm86_kernel<<<grid, 128, smem,
-                                onecat::detail::unwrap_stream(stream)>>>(
+  qsa_sparse_attn_sm86_kernel<<<grid, 128, smem, cu_stream>>>(
       static_cast<const half*>(desc->q), desc->k_cache, desc->v_cache,
       static_cast<const float*>(desc->k_scales),
       static_cast<const float*>(desc->v_scales), desc->block_table,
