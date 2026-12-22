@@ -434,16 +434,16 @@ impl HighCapacityInputs<'_> {
                 Some((Layout::new(geometry, main_shape, meta()).ok()?, wider))
             }),
         };
-        let fit_layout = |layout: Layout, wider: u64| {
-            let limits = Limits {
-                device_avail: base.free_bytes.saturating_sub(gdn_extra + rope),
-                host_budget,
-                native_blocks: native_blocks(&layout),
-                max_requests: c as u64,
-            };
-            HostKvBudget::fit(layout, limits, checkpoint + wider, None)
+        let limits = |layout: Layout| Limits {
+            device_avail: base.free_bytes.saturating_sub(gdn_extra + rope),
+            host_budget,
+            native_blocks: native_blocks(&layout),
+            max_requests: c as u64,
         };
-        let fit = if base.lane.enabled {
+        let fit_layout = |layout: Layout, wider: u64| {
+            HostKvBudget::fit(layout, limits(layout), checkpoint + wider, None)
+        };
+        let mut fit = if base.lane.enabled {
             let mut fit = fit_layout(Layout::new(geometry, shape, meta())?, 0)?;
             fit.main_only = Some(main);
             fit
@@ -451,6 +451,12 @@ impl HighCapacityInputs<'_> {
             main.fit(fit_layout, |fit| fit.blocks)?
         };
         let layout = *fit.layout().context("Host KV plan has no layout")?;
+        let prefix_gdn_slots_est = fit.reserve_batch(
+            &layout,
+            limits(layout),
+            gdn_slot + raw_k + ple_conv,
+            self.scheduler.prefix_state_vram_ratio,
+        )?;
         let mut vram = VramBudget {
             total_vram_bytes: self.total_vram,
             usable_vram_bytes: base.usable_vram_bytes,
@@ -469,7 +475,7 @@ impl HighCapacityInputs<'_> {
                 prefill_chunk: chunk,
                 vram,
                 prefill_lane: base.lane,
-                prefix_gdn_slots_est: FIRST_GPU_SNAPSHOT_SLOTS,
+                prefix_gdn_slots_est,
                 auto_concurrency: self.config.max_concurrency == 0,
             },
             fit,

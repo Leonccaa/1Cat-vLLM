@@ -134,7 +134,7 @@ fn dispatch_preserves_native_and_unified_and_does_not_clamp_hostkv_l() {
     assert_eq!(plan.host_kv.mode, HostKvTierMode::Disabled);
     assert!(!plan.scheduler.auto_l2_state_pool);
     assert_eq!(plan.prefix_state.l2_host_slots, 0);
-    assert_eq!(plan.prefix_state.l1_gpu_slots, 1);
+    assert_eq!(plan.prefix_state.l1_gpu_slots, 16);
     let manifest = plan.manifest_string();
     let hostkv = plan.high_capacity.unwrap();
     assert!(manifest.contains(&format!(
@@ -593,6 +593,7 @@ fn measured_rank_limit_and_wake_commitment_are_atomic() {
         device_bytes: &room,
         host_bytes: 144 * GIB,
         checkpoint_bytes: old.checkpoint_bytes as u64,
+        gpu_slot_bytes: plan.prefix_state.gpu_bytes_per_slot,
         layout: None,
         backend_caps: BackendCapabilities::default(),
     };
@@ -701,4 +702,67 @@ fn dflash2_source_and_pack_geometry_agree_on_width_text_and_pages() {
     let spec = (SpecAccelPolicy::DFlash2Parallel, 7);
     let error = DraftPlan::resolve(&cfg, &native, None, spec).err().unwrap();
     assert!(error.to_string().contains("sliding window"));
+}
+
+#[test]
+fn a_full_batch_can_hold_its_checkpoint_sources_before_lending_the_surplus() {
+    use crate::QsaIndexMode::{ShardedFp16, ShardedInt8};
+
+    let mut model = qfn();
+    model.qsa_indexer = crate::QsaIndexer::Present {
+        rows: 640,
+        dim: 128,
+    };
+    let cfg = EngineConfig {
+        mtp_steps: 5,
+        ..config(4)
+    };
+    let hw = test_devices(4, true);
+    for qsa_index in [ShardedFp16, ShardedInt8] {
+        let policy = SchedulerPolicyConfig {
+            qsa_index,
+            hostkv_ram_gb: Some(144.0),
+            ..Default::default()
+        };
+        let mut plan =
+            SM70ExecutionPlan::resolve_with_hostkv_probe(&cfg, &hw, &model, true, policy, |_| {
+                Ok(144 * GIB)
+            })
+            .unwrap();
+        let checkpoint = 29_062_160;
+        // PLE context is host-only. The first GPU slot is in the native floor.
+        let gpu_slot = checkpoint - 16;
+        let room = 4_315_428_864;
+        let ranks = [8 * GIB, room, 8 * GIB, 8 * GIB];
+        let measured = HostKvResources {
+            device_bytes: &ranks,
+            host_bytes: 144 * GIB,
+            checkpoint_bytes: checkpoint,
+            gpu_slot_bytes: gpu_slot,
+            layout: None,
+            backend_caps: BackendCapabilities::default(),
+        };
+        let old = plan.high_capacity.as_ref().unwrap();
+        let floor = plan.vram.gdn_state_bytes - old.extra_snapshot_bytes_per_rank;
+        for phase in [HostKvFit::Load, HostKvFit::Verify, HostKvFit::Wake] {
+            plan.fit_high_capacity(phase, measured).unwrap();
+            assert_eq!(plan.vram.gdn_state_bytes, floor + 15 * gpu_slot);
+            let fit = plan.high_capacity.as_ref().unwrap();
+            assert_eq!((fit.blocks, fit.full_context_seqs), (524_288, 16));
+            assert!(fit.extra_slots > 0);
+            let pool_limit = room - 15 * gpu_slot;
+            assert!(
+                fit.device_bytes_per_rank <= pool_limit,
+                "{qsa_index:?}: {} > {pool_limit}",
+                fit.device_bytes_per_rank
+            );
+            let next = fit
+                .layout()
+                .unwrap()
+                .device(524_288, fit.extra_slots as u64 + 1)
+                .unwrap();
+            assert!(next.total() > pool_limit);
+            assert_eq!(plan.prefix_state.l1_gpu_slots, 16);
+        }
+    }
 }

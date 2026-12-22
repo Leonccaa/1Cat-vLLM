@@ -435,3 +435,35 @@ fn the_directory_comes_out_of_the_snapshots_and_never_out_of_b() {
         }
     }
 }
+
+#[test]
+fn the_native_ratio_and_active_floor_limit_the_checkpoint_reservation() {
+    let slot = CHECKPOINT - 16;
+    for tp in [2, 4] {
+        let layout = qfn_layout(tp, true);
+        let active = layout.device(QFN_B, 0).unwrap().total();
+        let ram = layout.host(QFN_B, 0).unwrap().total() * tp;
+        for (spare, ratio, host, expected) in [
+            (slot - 1, 0.5, 144 << 30, 1),
+            (slot, 0.5, 144 << 30, 2),
+            (15 * slot, 0.5, 144 << 30, 16),
+            (15 * slot, 0.5, ram, 1),
+            (
+                15 * slot,
+                0.05,
+                144 << 30,
+                ((active + 16 * slot) / 20 / slot).min(16),
+            ),
+        ] {
+            let limits = limits(active + spare, host);
+            let mut budget = HostKvBudget::fit(layout, limits, CHECKPOINT, None).unwrap();
+            let slots = budget.reserve_batch(&layout, limits, slot, ratio).unwrap();
+            assert_eq!((budget.blocks, slots), (QFN_B as usize, expected as usize));
+            let reserve = (expected - 1) * slot;
+            assert_eq!(budget.extra_snapshot_bytes_per_rank, reserve);
+            assert!(budget.device_bytes_per_rank + reserve <= active + spare);
+            let next = layout.device(QFN_B, budget.extra_slots as u64 + 1).unwrap();
+            assert!(next.total() + reserve > active + spare);
+        }
+    }
+}

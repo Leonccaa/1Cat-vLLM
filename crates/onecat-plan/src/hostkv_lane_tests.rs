@@ -392,6 +392,7 @@ fn resources(plan: &SM70ExecutionPlan, room: &[u64; 4]) -> HostKvResources<'stat
         device_bytes: Vec::leak(room.to_vec()),
         host_bytes: 144 * GIB,
         checkpoint_bytes: fit_of(plan).checkpoint_bytes as u64,
+        gpu_slot_bytes: plan.prefix_state.gpu_bytes_per_slot,
         layout: None,
         backend_caps: BackendCapabilities::from_bits(BackendCapabilities::KV_TQ4_QSA_D256),
     }

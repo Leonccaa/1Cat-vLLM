@@ -587,6 +587,14 @@ impl Layout {
         }
     }
 
+    /// Largest borrowable partition for an already fitted active capacity.
+    pub fn extra_slots(&self, blocks: u64, available: u64) -> Result<u64, LayoutError> {
+        bounds(&[("blocks", blocks, 0, MAX_BLOCKS)])?;
+        Ok(largest_fit(self.lane_window(), |e| {
+            self.device_at(blocks, e).total() <= available
+        }))
+    }
+
     /// B with E = 0, then E from what remains; `Shortfall` if W does not fit.
     pub fn plan(&self, limits: &Limits) -> Result<Plan, LayoutError> {
         let w = self.context_pages();
@@ -612,9 +620,7 @@ impl Layout {
                 bound,
             });
         }
-        let extra = largest_fit(self.lane_window(), |e| {
-            self.device_at(blocks, e).total() <= limits.device_avail
-        });
+        let extra = self.extra_slots(blocks, limits.device_avail)?;
         let host = self.host_at(blocks, 0);
         Ok(Plan {
             blocks,

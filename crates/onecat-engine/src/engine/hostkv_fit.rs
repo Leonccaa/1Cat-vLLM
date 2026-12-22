@@ -177,6 +177,7 @@ impl State {
                 device_bytes: rooms,
                 host_bytes,
                 checkpoint_bytes: checkpoint_bytes.unwrap_or(0),
+                gpu_slot_bytes: measured.iter().map(|m| m.gpu_slot_bytes).max().unwrap_or(0),
                 layout: None,
                 backend_caps: caps,
             };
@@ -287,6 +288,7 @@ impl State {
                 .host_budget_bytes
                 .min(live.saturating_add(additional)),
             checkpoint_bytes,
+            gpu_slot_bytes: 0,
             layout: None,
             backend_caps: self.caps,
         };

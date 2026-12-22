@@ -59,6 +59,9 @@ pub struct HostKvBudget {
     pub host_arena_bytes_per_rank: u64,
     pub device_bytes_per_rank: u64,
     pub device_base_bytes_per_rank: u64,
+    /// GPU checkpoint sources reserved beyond the first, outside the KV pool.
+    #[serde(default)]
+    pub extra_snapshot_bytes_per_rank: u64,
     /// Calculation input, intentionally not a serialized ABI. A live loader can
     /// supply actual layout data; plan JSON describes the resolved dimensions.
     #[serde(skip)]
@@ -143,6 +146,9 @@ pub struct HostKvResources<'a> {
     pub host_bytes: u64,
     /// Largest actual per-rank complete state payload; excludes the QSA index.
     pub checkpoint_bytes: u64,
+    /// A native GPU state slot excluding host-only context and block-addressed draft KV.
+    /// Only needed before allocating a pool with a Lane.
+    pub gpu_slot_bytes: u64,
     /// Optional actual `Layout` from model/device allocations. Required if the
     /// plan came from JSON. Can update byte geometry; the execution shape stays
     /// fixed, except that an unbuilt Lane may be dropped on Load or Wake.
@@ -332,9 +338,43 @@ impl HostKvBudget {
             host_arena_bytes_per_rank: host_arena,
             device_bytes_per_rank: fitted.device.total(),
             device_base_bytes_per_rank: fitted.device_base.total(),
+            extra_snapshot_bytes_per_rank: 0,
             layout: Some(layout),
             main_only: None,
         })
+    }
+
+    /// Protect up to one batch of GPU checkpoint sources before lending surplus memory.
+    /// B is already fixed, and the native floor already pays for the first slot.
+    pub(crate) fn reserve_batch(
+        &mut self,
+        layout: &Layout,
+        limits: Limits,
+        slot: u64,
+        ratio: f32,
+    ) -> Result<usize> {
+        if self.extra_slots == 0 || self.snapshot_bytes == 0 {
+            return Ok(1);
+        }
+        let batch = limits.max_requests as usize;
+        let (slots, _) = crate::compute_unified_prefix_state_slots(
+            true,
+            slot,
+            limits.device_avail.saturating_add(slot),
+            batch,
+            self.device_base_bytes_per_rank,
+            ratio,
+        );
+        let target = slots.min(batch).max(1);
+        self.extra_snapshot_bytes_per_rank = (target - 1) as u64 * slot;
+        let available = limits.device_avail - self.extra_snapshot_bytes_per_rank;
+        if self.device_bytes_per_rank > available {
+            let blocks = self.blocks as u64;
+            let extra = layout.extra_slots(blocks, available)?;
+            self.extra_slots = extra as usize;
+            self.device_bytes_per_rank = layout.device(blocks, extra)?.total();
+        }
+        Ok(target)
     }
 
     pub(crate) fn update_vram(&self, vram: &mut VramBudget, layout: &Layout) {
@@ -344,6 +384,7 @@ impl HostKvBudget {
         vram.kv_capacity_tokens = self.blocks * layout.geometry.page.tokens as usize;
         vram.kv_block_bytes = layout.geometry.index_block_bytes();
         vram.kv_cache_bytes = self.device_bytes_per_rank;
+        vram.gdn_state_bytes += self.extra_snapshot_bytes_per_rank;
     }
 }
 
@@ -424,6 +465,14 @@ impl SM70ExecutionPlan {
         )?;
         fitted.main_only = old.main_only.filter(|_| layout.shape.lane);
         if phase != HostKvFit::Verify {
+            let slots = fitted.reserve_batch(
+                &layout,
+                limits,
+                resources.gpu_slot_bytes,
+                self.scheduler.prefix_state_vram_ratio,
+            )?;
+            self.vram.gdn_state_bytes -= old.extra_snapshot_bytes_per_rank;
+            self.prefix_state.l1_gpu_slots = slots;
             fitted.update_vram(&mut self.vram, &layout);
             if !layout.shape.lane && self.prefill_lane.enabled {
                 self.vram.activation_workspace_bytes = self

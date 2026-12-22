@@ -54,6 +54,8 @@ pub struct HostKvRankMemory {
     pub device_bytes_without_lane: u64,
     /// One complete state checkpoint without its index rows.
     pub checkpoint_bytes: u64,
+    /// Incremental GPU allocation for one more checkpoint beside a Lane.
+    pub gpu_slot_bytes: u64,
 }
 
 /// Measures a rank after `WeightArena::load_rank` and before its runner exists. The caller
@@ -94,6 +96,7 @@ pub fn measure_hostkv_rank(
         device_bytes,
         device_bytes_without_lane,
         checkpoint_bytes: checkpoint_bytes(&load, &state, ring)? as u64,
+        gpu_slot_bytes: state.slot() as u64,
     })
 }
 
@@ -278,15 +281,25 @@ impl HostKvLoad {
         );
         let shape = pool_shape(plan, rank, load)?;
         let charge = budget.device_bytes_per_rank as usize;
+        let with_margin = room.saturating_add(LOAD_DRIFT_BYTES);
         ensure!(
-            room.saturating_add(LOAD_DRIFT_BYTES) >= charge,
+            with_margin >= charge,
             "host KV: the plan needs {charge} B on rank {rank}, only {room} B are left after \
              its weights and native state. Fit the plan to all loaded ranks first"
         );
 
-        // Snapshots beyond the first take VRAM the common plan could not use on this rank.
+        // The common plan leaves room for a batch of sources when possible. This rank may fit more.
         let ring = planned_ring(budget, load, FIRST_SNAPSHOT_SLOTS)?;
         let slot_bytes = state.slot() + ring.map_or(0, |r| r.slot_blocks() * a.df_kv_per_block);
+        // Let the pool absorb small driver allocations only up to the reserved
+        // sources. The ratio and the 25% limit still use this rank's measured room.
+        let reserved = budget.extra_snapshot_bytes_per_rank as usize;
+        let pool_floor = if reserved > 0 && with_margin - charge >= reserved {
+            let extra = (plan.prefix_state.l1_gpu_slots - FIRST_SNAPSHOT_SLOTS) * slot_bytes;
+            charge.min(room.saturating_sub(extra))
+        } else {
+            charge
+        };
         let (spare_slots, _) = prefix_slots_with_ratio(
             true,
             1,
@@ -294,10 +307,18 @@ impl HostKvLoad {
             0,
             room + state.slot(),
             a.max_batch,
-            charge,
+            pool_floor,
             a.prefix_ratio,
         );
         let snapshot_slots = spare_slots.max(FIRST_SNAPSHOT_SLOTS);
+        if snapshot_slots < plan.prefix_state.l1_gpu_slots {
+            tracing::warn!(
+                rank,
+                planned = plan.prefix_state.l1_gpu_slots,
+                snapshot_slots,
+                "host KV: less room for checkpoint sources after the rank fit"
+            );
+        }
         Ok(Self {
             shape,
             blocks: budget.blocks,

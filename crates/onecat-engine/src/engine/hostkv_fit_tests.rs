@@ -116,6 +116,7 @@ fn with_room(plan: &SM70ExecutionPlan, room: u64) -> Loaded {
         device_bytes: room,
         device_bytes_without_lane: 0,
         checkpoint_bytes: budget(plan).checkpoint_bytes as u64,
+        gpu_slot_bytes: budget(plan).checkpoint_bytes as u64,
     };
     (mem, measured)
 }

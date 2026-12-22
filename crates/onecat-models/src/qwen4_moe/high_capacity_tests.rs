@@ -386,6 +386,7 @@ fn a_plan_that_was_not_fitted_to_this_rank_fails_before_allocation() {
             device_bytes: &[2 * room, 2 * room, room, 2 * room],
             host_bytes,
             checkpoint_bytes: checkpoint,
+            gpu_slot_bytes: state.slot() as u64,
             layout: None,
             backend_caps: BackendCapabilities::default(),
         },
@@ -426,6 +427,7 @@ fn dropping_the_lane_frees_its_reserve_and_state_slots() {
             device_bytes: &[room; 4],
             host_bytes,
             checkpoint_bytes: checkpoint,
+            gpu_slot_bytes: state.slot() as u64,
             layout: Some(layout),
             backend_caps: BackendCapabilities::default(),
         },
@@ -465,6 +467,7 @@ fn the_fallback_plan_matches_the_draft_ring_and_read_table_of_the_runner() {
                 device_bytes: &[8 * GIB; 4],
                 host_bytes: 2 * GIB,
                 checkpoint_bytes: checkpoint(&boot) as u64,
+                gpu_slot_bytes: 0,
                 layout: None,
                 backend_caps: BackendCapabilities::from_bits(BackendCapabilities::KV_TQ4_QSA_D256),
             };
@@ -578,4 +581,54 @@ fn updates_reach_the_views_and_never_vanish_on_native_kv() {
     assert!(sync_bindings(None, &update, stream).is_err());
     lend(None, false, stream).unwrap();
     assert!(lend(None, true, stream).is_err());
+}
+
+#[test]
+fn fitted_checkpoint_sources_survive_small_driver_allocations() {
+    let mut plan = plan_of(None, true, 0.9, |c| c.max_context = 32_768).unwrap();
+    let state = StateBytes::new(&load(&plan), PLE);
+    let room = (charge(&plan) + 3 * state.slot()) as u64;
+    let host_bytes = plan.high_capacity.as_ref().unwrap().host_budget_bytes;
+    // The custom ratio admits four sources at fit time, but only three after a 2 MiB drop.
+    let tight = (4 * state.slot()) as f32 / (room as usize + state.slot() - (1 << 20)) as f32;
+    assert!((0.05..0.25).contains(&tight));
+    for ratio in [0.5, tight] {
+        plan.scheduler.prefix_state_vram_ratio = ratio;
+        let load = load(&plan);
+        for phase in [HostKvFit::Load, HostKvFit::Wake] {
+            plan.fit_high_capacity(
+                phase,
+                HostKvResources {
+                    device_bytes: &[room; 4],
+                    host_bytes,
+                    checkpoint_bytes: checkpoint_bytes(&load, &state, None).unwrap() as u64,
+                    gpu_slot_bytes: state.slot() as u64,
+                    layout: None,
+                    backend_caps: BackendCapabilities::default(),
+                },
+            )
+            .unwrap();
+            let reserved = plan
+                .high_capacity
+                .as_ref()
+                .unwrap()
+                .extra_snapshot_bytes_per_rank as usize;
+            assert_eq!(plan.prefix_state.l1_gpu_slots, 4);
+            assert_eq!(reserved, 3 * state.slot());
+            let fitted = charge(&plan) + reserved;
+            assert_eq!(room as usize, fitted);
+            for drift in [0, 2 << 20, LOAD_DRIFT_BYTES] {
+                let host = hostkv(&plan, &load, fitted - drift).unwrap();
+                let expected = if ratio == tight && drift != 0 { 3 } else { 4 };
+                assert_eq!(
+                    host.snapshot_slots, expected,
+                    "drift {drift}, ratio {ratio}"
+                );
+                assert_eq!(host.snapshot_gdn_bytes, expected * state.gdn);
+                assert_eq!(pool_bytes(&host), charge(&plan));
+            }
+            let reduced = hostkv(&plan, &load, fitted - LOAD_DRIFT_BYTES - 1).unwrap();
+            assert!(reduced.snapshot_slots < 4);
+        }
+    }
 }
