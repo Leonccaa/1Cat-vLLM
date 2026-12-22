@@ -391,10 +391,12 @@ impl ContinuousScheduler {
         images: &[VisionImageInput],
         tenant: u64,
     ) -> PrefixL2Match {
-        if images.is_empty() && !self.mtp_prefix_next {
-            return self
-                .kv_pool
-                .peek_prefix_with_l2_for_lora(prompt_tokens, tenant);
+        if images.is_empty() {
+            return self.kv_pool.peek_text_prefix_with_l2(
+                prompt_tokens,
+                tenant,
+                self.mtp_prefix_next,
+            );
         }
         let key = self.admission_prefix_key(prompt_tokens, images, tenant, usize::MAX);
         self.kv_pool.peek_prefix_keys_with_l2(key.as_slice())

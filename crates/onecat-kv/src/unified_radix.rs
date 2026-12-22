@@ -194,10 +194,7 @@ impl PrefixKey {
                 h = hash_prefix_token(h, ptok);
             }
             if with_next {
-                h = fnv_byte(h, DOMAIN_NEXT_TOKEN);
-                for byte in tokens[base + block_size].to_le_bytes() {
-                    h = fnv_byte(h, byte);
-                }
+                h = hash_next_token(h, tokens[base + block_size]);
             }
             parent = h;
             block_hashes.push(parent);
@@ -274,6 +271,14 @@ pub fn hash_prefix_token_block(parent_hash: u64, tokens: &[PrefixToken]) -> u64 
         .fold(parent_hash, |h, &t| hash_prefix_token(h, t))
 }
 
+#[inline]
+fn hash_next_token(h: u64, token: i32) -> u64 {
+    token
+        .to_le_bytes()
+        .into_iter()
+        .fold(fnv_byte(h, DOMAIN_NEXT_TOKEN), fnv_byte)
+}
+
 /// Streaming zero-allocation iterator yielding chained block hashes for a text prompt.
 pub struct TextBlockHashIter<'a> {
     tokens: &'a [i32],
@@ -284,6 +289,27 @@ pub struct TextBlockHashIter<'a> {
 }
 
 impl<'a> TextBlockHashIter<'a> {
+    /// Keep one uncached token for logits. For shifted MTP that token also
+    /// belongs to the key of the preceding full block.
+    pub(crate) fn for_prompt(tokens: &'a [i32], block_size: usize, adapter: u64) -> Self {
+        let limit = tokens
+            .len()
+            .saturating_sub(1)
+            .checked_div(block_size)
+            .unwrap_or(0);
+        Self::new_with_lora(tokens, block_size, limit, adapter)
+    }
+
+    /// Fold each successor token into its block and into the seed of the next block.
+    pub(crate) fn shifted(mut self) -> impl Iterator<Item = u64> + 'a {
+        std::iter::from_fn(move || {
+            let h = self.next()?;
+            let next = *self.tokens.get(self.next_block * self.block_size)?;
+            self.parent = hash_next_token(h, next);
+            Some(self.parent)
+        })
+    }
+
     #[inline]
     pub fn new(tokens: &'a [i32], block_size: usize, max_blocks: usize) -> Self {
         Self::new_with_lora(tokens, block_size, max_blocks, 0)
@@ -719,33 +745,31 @@ impl UnifiedRadixCache {
         matched
     }
 
-    fn walk_iter<I: Iterator<Item = u64>, F: FnMut(u64)>(&self, mut keys: I, mut on_match: F) {
+    /// Return the first nonresident key so a second tier can resume at the same block.
+    pub(crate) fn walk_iter<I: Iterator<Item = u64>, F: FnMut(u64)>(
+        &self,
+        mut keys: I,
+        mut on_match: F,
+    ) -> Option<u64> {
         let mut cur = ROOT_ID;
-        let mut pending = keys.next();
-        while let Some(first_key) = pending {
-            let Some(&child_id) = self.node(cur).and_then(|n| n.children.get(&first_key)) else {
-                break;
+        while let Some(first) = keys.next() {
+            let Some(&child_id) = self.node(cur).and_then(|n| n.children.get(&first)) else {
+                return Some(first);
             };
             let Some(child) = self.node(child_id) else {
-                break;
+                return Some(first);
             };
-            on_match(first_key);
-            let mut full_edge = true;
+            on_match(first);
             for &expected in &child.keys[1..] {
-                match keys.next() {
-                    Some(k) if k == expected => on_match(k),
-                    _ => {
-                        full_edge = false;
-                        break;
-                    }
+                let actual = keys.next()?;
+                if actual != expected {
+                    return Some(actual);
                 }
-            }
-            if !full_edge {
-                break;
+                on_match(actual);
             }
             cur = child_id;
-            pending = keys.next();
         }
+        None
     }
 
     /// Zero-allocation streaming variant of [`Self::match_prefix_len`] stopping on first mismatch.

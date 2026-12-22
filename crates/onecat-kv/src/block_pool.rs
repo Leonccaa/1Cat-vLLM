@@ -436,22 +436,21 @@ impl PagedKvPool {
 
     /// LoRA-isolated streaming LPM query for text prompts, capped to leave >= 1 uncached token.
     #[inline]
-    pub fn match_prompt_prefix_blocks_for_lora(
-        &self,
-        prompt_tokens: &[i32],
-        lora_adapter_hash: u64,
-    ) -> usize {
-        if !self.enable_prefix_cache || prompt_tokens.len() <= self.block_size {
+    pub fn match_prompt_prefix_blocks_for_lora(&self, tokens: &[i32], adapter: u64) -> usize {
+        self.match_text_prefix(tokens, adapter, false)
+    }
+
+    /// Count resident text keys, optionally including the next raw token for MTP.
+    pub fn match_text_prefix(&self, tokens: &[i32], adapter: u64, with_next: bool) -> usize {
+        if !self.enable_prefix_cache {
             return 0;
         }
-        let max_match = (prompt_tokens.len() - 1) / self.block_size;
-        self.radix
-            .match_prefix_iter(TextBlockHashIter::new_with_lora(
-                prompt_tokens,
-                self.block_size,
-                max_match,
-                lora_adapter_hash,
-            ))
+        let keys = TextBlockHashIter::for_prompt(tokens, self.block_size, adapter);
+        if with_next {
+            self.radix.match_prefix_iter(keys.shifted())
+        } else {
+            self.radix.match_prefix_iter(keys)
+        }
     }
 
     /// Detects shared-prefix RadixTree split boundaries (in **token offsets**) for a text prompt.
@@ -523,22 +522,21 @@ impl PagedKvPool {
     }
 
     /// LoRA-isolated variant of [`Self::peek_prefix_hashes`].
-    pub fn peek_prefix_hashes_for_lora(
-        &self,
-        prompt_tokens: &[i32],
-        lora_adapter_hash: u64,
-    ) -> Vec<u64> {
-        if !self.enable_prefix_cache || prompt_tokens.len() <= self.block_size {
+    pub fn peek_prefix_hashes_for_lora(&self, tokens: &[i32], adapter: u64) -> Vec<u64> {
+        self.peek_text_prefix(tokens, adapter, false)
+    }
+
+    /// Collect resident text keys, optionally including the next raw token for MTP.
+    pub fn peek_text_prefix(&self, tokens: &[i32], adapter: u64, with_next: bool) -> Vec<u64> {
+        if !self.enable_prefix_cache {
             return Vec::new();
         }
-        let max_match = (prompt_tokens.len() - 1) / self.block_size;
-        self.radix
-            .peek_matched_hashes_iter(TextBlockHashIter::new_with_lora(
-                prompt_tokens,
-                self.block_size,
-                max_match,
-                lora_adapter_hash,
-            ))
+        let keys = TextBlockHashIter::for_prompt(tokens, self.block_size, adapter);
+        if with_next {
+            self.radix.peek_matched_hashes_iter(keys.shifted())
+        } else {
+            self.radix.peek_matched_hashes_iter(keys)
+        }
     }
 
     /// Returns `(hashed_blocks, last_block_hash)` for an active sequence if at least 1 full block
