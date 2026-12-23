@@ -32,6 +32,33 @@ const MAX_CHECKPOINT_SLOTS_PER_PROMPT: usize = 16;
 /// tail chunks and avoiding wasted slots adjacent to existing boundaries).
 const MIN_PERIODIC_BOUNDARY_GAP_TOKENS: usize = 256;
 
+/// Returns the block-aligned turn-end boundary strictly before `replay` when a prompt ends
+/// with a short generation-prompt suffix after the final turn-delimiter token (`eos_token_ids`).
+///
+/// Multi-turn chat templates (e.g. ChatML `<|im_end|>`, Llama `<|eot_id|>`, Gemma `<end_of_turn>`)
+/// append a short assistant/thinking header after the last turn delimiter. When that suffix crosses
+/// a `block_size` (16-token) boundary, `replay` lands one or two blocks past the delimiter, so the
+/// next turn diverging at that delimiter cannot rewind recurrent GDN/SSM state back from `replay`.
+pub(crate) fn trailing_turn_boundary(
+    prompt_tokens: &[i32],
+    eos_token_ids: &[i32],
+    block_size: usize,
+    cached_tokens: usize,
+) -> Option<usize> {
+    if block_size == 0 || prompt_tokens.len() <= block_size || eos_token_ids.is_empty() {
+        return None;
+    }
+    let replay = ((prompt_tokens.len() - 1) / block_size) * block_size;
+    let scan_start = replay.saturating_sub(block_size.saturating_mul(2));
+    let last_eos_idx = prompt_tokens[scan_start..]
+        .iter()
+        .rposition(|t| eos_token_ids.contains(t))
+        .map(|rel| scan_start + rel)?;
+    let boundary = (last_eos_idx / block_size) * block_size;
+    let min_offset = cached_tokens.saturating_add(block_size.saturating_mul(2));
+    (boundary >= min_offset && boundary < replay).then_some(boundary)
+}
+
 pub(super) struct AdmittedPrefixPlan {
     pub(super) cached_tokens: usize,
     pub(super) needs_gdn_reset: bool,
@@ -71,6 +98,7 @@ pub(crate) fn plan_multiscale_boundaries(
 ///   demoted to `Superseded`).
 /// - `periodic_targets`: interior periodic mid-prompt checkpoints (`CheckpointTier::Periodic`).
 /// - Remaining entries in `all_targets`: terminal replay endpoint (`CheckpointTier::Endpoint`).
+#[cfg(test)]
 pub(crate) fn plan_multiscale_boundaries_with_roles(
     prompt_len: usize,
     block_size: usize,
@@ -80,36 +108,81 @@ pub(crate) fn plan_multiscale_boundaries_with_roles(
     gdn_slot_capacity: usize,
     max_concurrency: usize,
 ) -> (Vec<usize>, Vec<usize>, Vec<usize>) {
+    plan_multiscale_boundaries_with_turn(
+        prompt_len,
+        block_size,
+        cached_tokens,
+        split_boundaries,
+        None,
+        policy,
+        gdn_slot_capacity,
+        max_concurrency,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn plan_multiscale_boundaries_with_turn(
+    prompt_len: usize,
+    block_size: usize,
+    cached_tokens: usize,
+    split_boundaries: &[usize],
+    turn_boundary: Option<usize>,
+    policy: SparseCheckpointPolicy,
+    gdn_slot_capacity: usize,
+    max_concurrency: usize,
+) -> (Vec<usize>, Vec<usize>, Vec<usize>) {
     if block_size == 0 || prompt_len <= block_size {
         return (Vec::new(), Vec::new(), Vec::new());
     }
     let replay = ((prompt_len - 1) / block_size) * block_size;
+    let min_split_offset = cached_tokens.saturating_add(block_size.saturating_mul(2));
     let mut split_targets = Vec::new();
     if policy.retain_split_boundaries {
         // Require >= 2 blocks past `cached_tokens` so 1-block RadixTree leaf stubs never chop
         // prefill into a decode-path M=16 step or consume an extra state endpoint slot.
-        let min_split_offset = cached_tokens.saturating_add(block_size.saturating_mul(2));
         for &b in split_boundaries {
             if b >= min_split_offset && b <= replay && b.is_multiple_of(block_size) {
                 split_targets.push(b);
             }
         }
-        split_targets.sort_unstable();
-        split_targets.dedup();
     }
+    // A trailing turn-delimiter block strictly before `replay` (within <= 2*block_size) replaces
+    // the adjacent `replay` endpoint as a fork-protected split target: zero extra slot over
+    // `max_total_slots`, zero M=16 prefill chop, and immune to session `Superseded` demotion.
+    let active_turn = turn_boundary.filter(|&tb| {
+        policy.retain_replay_boundary
+            && tb >= min_split_offset
+            && tb < replay
+            && tb.is_multiple_of(block_size)
+    });
+    if let Some(tb) = active_turn {
+        split_targets.push(tb);
+    }
+    split_targets.sort_unstable();
+    split_targets.dedup();
     if policy.retention_interval_tokens == 0 {
-        return (
-            policy.plan_boundaries(prompt_len, block_size, cached_tokens, split_boundaries),
-            Vec::new(),
-            split_targets,
-        );
+        let mut targets =
+            policy.plan_boundaries(prompt_len, block_size, cached_tokens, &split_targets);
+        if let Some(tb) = active_turn {
+            targets.retain(|&t| t != replay);
+            if targets.binary_search(&tb).is_err() {
+                targets.push(tb);
+                targets.sort_unstable();
+            }
+        }
+        return (targets, Vec::new(), split_targets);
     }
 
     let mut targets = split_targets.clone();
     let mut periodic_targets = Vec::new();
-    if policy.retain_replay_boundary && replay > cached_tokens && replay > 0 {
-        targets.push(replay);
-    }
+    let terminal_endpoint = if let Some(tb) = active_turn {
+        tb
+    } else {
+        if policy.retain_replay_boundary && replay > cached_tokens && replay > 0 {
+            targets.push(replay);
+        }
+        replay
+    };
 
     let target_docs = max_concurrency.max(1);
     let max_total_slots = if gdn_slot_capacity < 2 {
@@ -128,7 +201,7 @@ pub(crate) fn plan_multiscale_boundaries_with_roles(
     let min_gap = MIN_PERIODIC_BOUNDARY_GAP_TOKENS
         .min(base_grid)
         .max(block_size);
-    let periodic_limit = replay.saturating_sub(min_gap);
+    let periodic_limit = terminal_endpoint.saturating_sub(min_gap);
     if periodic_limit >= base_grid {
         let mut stride = base_grid;
         while periodic_limit / stride > max_periodic {
@@ -863,8 +936,8 @@ impl ContinuousScheduler {
                         }
                         self.pending_state_l2_promotes.extend(promote_op);
                         self.pending_hicache_prefetch.extend(prefetch_ops);
-                        let (targets, periodic, splits) = self.plan_hybrid_checkpoints(
-                            prompt_tokens.len(),
+                        let (targets, periodic, splits) = self.plan_hybrid_checkpoints_for_prompt(
+                            prompt_tokens,
                             bs,
                             m.cached_tokens,
                             &split_boundaries,
@@ -954,8 +1027,8 @@ impl ContinuousScheduler {
                     }
                     if let Some(promote_op) = promote_op {
                         self.pending_state_l2_promotes.push(promote_op);
-                        let (targets, periodic, splits) = self.plan_hybrid_checkpoints(
-                            prompt_tokens.len(),
+                        let (targets, periodic, splits) = self.plan_hybrid_checkpoints_for_prompt(
+                            prompt_tokens,
                             bs,
                             m.cached_tokens,
                             &split_boundaries,
@@ -997,8 +1070,8 @@ impl ContinuousScheduler {
                 let m =
                     self.register_kv_prefix(seq_id, prompt_tokens, images, tenant, matched_blocks)?;
                 if m.cached_blocks == matched_blocks && m.cached_tokens > 0 {
-                    let (targets, periodic, splits) = self.plan_hybrid_checkpoints(
-                        prompt_tokens.len(),
+                    let (targets, periodic, splits) = self.plan_hybrid_checkpoints_for_prompt(
+                        prompt_tokens,
                         bs,
                         m.cached_tokens,
                         &split_boundaries,
@@ -1040,8 +1113,8 @@ impl ContinuousScheduler {
                         shorter_blocks,
                     )?;
                     if m2.cached_blocks == shorter_blocks && m2.cached_tokens > 0 {
-                        let (targets, periodic, splits) = self.plan_hybrid_checkpoints(
-                            prompt_tokens.len(),
+                        let (targets, periodic, splits) = self.plan_hybrid_checkpoints_for_prompt(
+                            prompt_tokens,
                             bs,
                             m2.cached_tokens,
                             &split_boundaries,
@@ -1066,7 +1139,7 @@ impl ContinuousScheduler {
             }
             let m = self.register_kv_prefix(seq_id, prompt_tokens, images, tenant, 0)?;
             let (targets, periodic, splits) =
-                self.plan_hybrid_checkpoints(prompt_tokens.len(), bs, 0, &split_boundaries);
+                self.plan_hybrid_checkpoints_for_prompt(prompt_tokens, bs, 0, &split_boundaries);
             return Ok(AdmittedPrefixPlan {
                 cached_tokens: m.cached_tokens,
                 needs_gdn_reset: true,
@@ -1122,12 +1195,42 @@ impl ContinuousScheduler {
     // Sparse Multi-Scale Hybrid Checkpoint Planning, Saving & Commit
     // =========================================================================
 
+    pub(super) fn plan_hybrid_checkpoints_for_prompt(
+        &self,
+        prompt_tokens: &[i32],
+        bs: usize,
+        cached_tokens: usize,
+        split_boundaries: &[usize],
+    ) -> (Vec<usize>, Vec<usize>, Vec<usize>) {
+        let turn_boundary =
+            trailing_turn_boundary(prompt_tokens, &self.eos_token_ids, bs, cached_tokens);
+        self.plan_hybrid_checkpoints_inner(
+            prompt_tokens.len(),
+            bs,
+            cached_tokens,
+            split_boundaries,
+            turn_boundary,
+        )
+    }
+
+    #[cfg(test)]
     pub(super) fn plan_hybrid_checkpoints(
         &self,
         prompt_len: usize,
         bs: usize,
         cached_tokens: usize,
         split_boundaries: &[usize],
+    ) -> (Vec<usize>, Vec<usize>, Vec<usize>) {
+        self.plan_hybrid_checkpoints_inner(prompt_len, bs, cached_tokens, split_boundaries, None)
+    }
+
+    fn plan_hybrid_checkpoints_inner(
+        &self,
+        prompt_len: usize,
+        bs: usize,
+        cached_tokens: usize,
+        split_boundaries: &[usize],
+        turn_boundary: Option<usize>,
     ) -> (Vec<usize>, Vec<usize>, Vec<usize>) {
         let Some(ref hc) = self.hybrid_cache else {
             return (Vec::new(), Vec::new(), Vec::new());
@@ -1145,11 +1248,12 @@ impl ContinuousScheduler {
         } else {
             observed_docs.clamp(1, cap.max(1))
         };
-        plan_multiscale_boundaries_with_roles(
+        plan_multiscale_boundaries_with_turn(
             prompt_len,
             bs,
             cached_tokens,
             split_boundaries,
+            turn_boundary,
             hc.policy(),
             cap,
             effective_conc,
@@ -1363,3 +1467,7 @@ impl ContinuousScheduler {
 #[cfg(test)]
 #[path = "prefix_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+#[path = "turn_boundary_checkpoint_tests.rs"]
+mod turn_boundary_tests;
