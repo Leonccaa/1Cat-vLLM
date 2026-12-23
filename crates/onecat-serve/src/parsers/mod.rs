@@ -203,6 +203,7 @@ pub struct OutputStreamParser {
     buffer_incomplete_tool_calls: bool,
     active_tool_index: Option<usize>,
     truncated_tool_call: bool,
+    has_visible_content: bool,
 }
 
 impl OutputStreamParser {
@@ -254,6 +255,7 @@ impl OutputStreamParser {
             buffer_incomplete_tool_calls: false,
             active_tool_index: None,
             truncated_tool_call: false,
+            has_visible_content: false,
         }
     }
 
@@ -276,6 +278,7 @@ impl OutputStreamParser {
                 }
             }
         }
+        self.record_visible_content(&out);
         out
     }
 
@@ -320,6 +323,7 @@ impl OutputStreamParser {
         {
             self.truncated_tool_call = true;
         }
+        self.record_visible_content(&out);
         out
     }
 
@@ -348,6 +352,7 @@ impl OutputStreamParser {
             self.route_tool_delta(t_ev, &mut out);
         }
         self.pending_tool_events.clear();
+        self.record_visible_content(&out);
         out
     }
 
@@ -375,12 +380,29 @@ impl OutputStreamParser {
         self.truncated_tool_call
     }
 
+    /// A malformed trailing Mistral frame is only a hard error when the response has no
+    /// visible content outside it; text-bearing responses keep their content and drop the frame.
     pub(crate) fn invalid_tool_call(
         &self,
         finish: FinishReason,
         matched_stop: Option<&str>,
     ) -> bool {
-        finish == FinishReason::Stop && matched_stop.is_none() && self.tools.lost_all_calls()
+        finish == FinishReason::Stop
+            && matched_stop.is_none()
+            && !self.has_visible_content
+            && self.tools.lost_all_calls()
+    }
+
+    fn record_visible_content(&mut self, events: &[ParsedEvent]) {
+        if self.has_visible_content {
+            return;
+        }
+        if events.iter().any(|ev| match ev {
+            ParsedEvent::Content(text) => text.chars().any(|ch| !ch.is_whitespace()),
+            _ => false,
+        }) {
+            self.has_visible_content = true;
+        }
     }
 
     pub fn family(&self) -> ParserFamily {
@@ -529,11 +551,7 @@ pub fn parse_complete_with_finish_stop_and_tools(
         || (parse_reasoning
             && matches!(family.reasoning_style(), ReasoningStyle::ThinkTag { .. })
             && !text.contains("<think>")
-            && text.contains("</think>"))
-        || (parse_reasoning
-            && family.reasoning_style() == ReasoningStyle::MistralThink
-            && !text.contains("[THINK]")
-            && text.contains("[/THINK]"));
+            && text.contains("</think>"));
     let mut parser = OutputStreamParser::with_tool_schemas(
         family,
         effective_implicit,

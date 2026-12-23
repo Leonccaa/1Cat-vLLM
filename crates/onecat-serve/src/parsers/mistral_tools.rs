@@ -11,9 +11,15 @@ use super::reasoning::partial_tag_overlap;
 use super::tool_schema::ToolParamSchemaIndex;
 use super::tools::{ToolDelta, make_tool_call_id};
 
-const TOOL_CALLS_TAG: &str = "[TOOL_CALLS]";
-const CALL_ID_TAG: &str = "[CALL_ID]";
-const ARGS_TAG: &str = "[ARGS]";
+#[path = "mistral_args_recovery.rs"]
+mod args_recovery;
+#[path = "mistral_head_recovery.rs"]
+mod head_recovery;
+use head_recovery::*;
+
+pub(super) const TOOL_CALLS_TAG: &str = "[TOOL_CALLS]";
+pub(super) const CALL_ID_TAG: &str = "[CALL_ID]";
+pub(super) const ARGS_TAG: &str = "[ARGS]";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum State {
@@ -149,19 +155,26 @@ impl MistralToolStreamParser {
                         .into_iter()
                         .filter_map(|tag| self.buf.find(tag).map(|pos| (pos, tag)))
                         .min_by_key(|&(pos, _)| pos);
+                    let inline = inline_frame_delimiter_byte(&self.buf)
+                        .filter(|&(pos, _)| earliest.is_none_or(|(tag_pos, _)| pos < tag_pos));
+                    if let Some((pos, _)) = inline {
+                        let raw_head = self.buf[..pos].trim().to_string();
+                        let (name, call_id) = self.resolve_frame_head(&raw_head);
+                        self.state = State::InArgs { name, call_id };
+                        continue;
+                    }
                     match earliest {
                         Some((pos, CALL_ID_TAG)) => {
-                            let name = self.buf[..pos].trim().to_string();
+                            let raw_head = self.buf[..pos].trim().to_string();
+                            let (name, _) = self.resolve_frame_head(&raw_head);
                             self.buf.drain(..pos + CALL_ID_TAG.len());
                             self.state = State::InCallId { name };
                         }
                         Some((pos, ARGS_TAG)) => {
-                            let name = self.buf[..pos].trim().to_string();
+                            let raw_head = self.buf[..pos].trim().to_string();
+                            let (name, call_id) = self.resolve_frame_head(&raw_head);
                             self.buf.drain(..pos + ARGS_TAG.len());
-                            self.state = State::InArgs {
-                                name,
-                                call_id: None,
-                            };
+                            self.state = State::InArgs { name, call_id };
                         }
                         Some((pos, TOOL_CALLS_TAG)) => {
                             self.buf.drain(..pos + TOOL_CALLS_TAG.len());
@@ -178,6 +191,14 @@ impl MistralToolStreamParser {
                         .into_iter()
                         .filter_map(|tag| self.buf.find(tag).map(|pos| (pos, tag)))
                         .min_by_key(|&(pos, _)| pos);
+                    let inline = inline_frame_delimiter_byte(&self.buf)
+                        .filter(|&(pos, _)| earliest.is_none_or(|(tag_pos, _)| pos < tag_pos));
+                    if let Some((pos, _)) = inline {
+                        let raw_id = self.buf[..pos].trim().to_string();
+                        let call_id = (!raw_id.is_empty()).then_some(raw_id);
+                        self.state = State::InArgs { name, call_id };
+                        continue;
+                    }
                     match earliest {
                         Some((pos, ARGS_TAG)) => {
                             let raw_id = self.buf[..pos].trim().to_string();
@@ -224,16 +245,39 @@ impl MistralToolStreamParser {
                             let raw_args = self.buf[..end_idx].to_string();
                             self.buf.drain(..end_idx);
                             self.state = State::Outside;
-                            if serde_json::from_str::<Value>(&raw_args).is_ok() {
-                                self.emit_call(name, call_id, raw_args, &mut out);
+                            let args = if serde_json::from_str::<Value>(&raw_args).is_ok() {
+                                Some(raw_args)
+                            } else {
+                                self.salvage_args(&name, &raw_args)
+                            };
+                            if let Some(args) = args {
+                                self.emit_call(name, call_id, args, &mut out);
+                            }
+                        } else {
+                            self.state = State::InArgs { name, call_id };
+                            break;
+                        }
+                    } else if self.buf.starts_with('(') {
+                        if let Some(end_idx) = find_balanced_json_end(&self.buf, b'(', b')') {
+                            let raw = self.buf[1..end_idx - 1].trim().to_string();
+                            self.buf.drain(..end_idx);
+                            self.state = State::Outside;
+                            if let Ok(Value::Object(_)) = serde_json::from_str::<Value>(&raw) {
+                                self.emit_call(name, call_id, raw, &mut out);
+                            } else if let Some(args) = self.salvage_args(&name, &raw) {
+                                self.emit_call(name, call_id, args, &mut out);
                             }
                         } else {
                             self.state = State::InArgs { name, call_id };
                             break;
                         }
                     } else if let Some(pos) = self.buf.find(TOOL_CALLS_TAG) {
+                        let payload = self.buf[..pos].to_string();
                         self.buf.drain(..pos + TOOL_CALLS_TAG.len());
                         self.state = State::Detecting;
+                        if let Some(args) = self.salvage_args(&name, &payload) {
+                            self.emit_call(name, call_id, args, &mut out);
+                        }
                     } else {
                         self.state = State::InArgs { name, call_id };
                         break;
@@ -288,7 +332,8 @@ impl MistralToolStreamParser {
                 } else {
                     let is_frame = {
                         let tail = rem[TOOL_CALLS_TAG.len()..].trim();
-                        !tail.is_empty() && self.is_frame_name(tail)
+                        !tail.is_empty()
+                            && (self.is_frame_name(tail) || self.is_malformed_frame_head(tail))
                     };
                     if is_frame {
                         self.saw_frame = true;
@@ -298,7 +343,11 @@ impl MistralToolStreamParser {
                 }
             }
             // Complete objects have already been emitted by push().
-            State::InArgs { .. } => {}
+            State::InArgs { name, call_id } => {
+                if let Some(args) = self.salvage_args(&name, rem.trim()) {
+                    self.emit_call(name, call_id, args, &mut out);
+                }
+            }
             State::InJsonArray => {
                 self.emit_legacy_json_array(rem.trim(), &mut out);
             }
@@ -320,7 +369,8 @@ impl MistralToolStreamParser {
                     let tail = rem[TOOL_CALLS_TAG.len()..].trim();
                     tail.starts_with('[')
                         || tail.starts_with('{')
-                        || (!tail.is_empty() && self.is_frame_name(tail))
+                        || (!tail.is_empty()
+                            && (self.is_frame_name(tail) || self.is_malformed_frame_head(tail)))
                 };
                 if is_frame || rem.is_empty() {
                     Vec::new()
@@ -347,27 +397,60 @@ impl MistralToolStreamParser {
         if trimmed.starts_with('[') || trimmed.starts_with('{') {
             return PendingDecision::Frame;
         }
+        if self.malformed_marker_starts_with_quote(trimmed) {
+            return PendingDecision::Frame;
+        }
         let earliest = [CALL_ID_TAG, ARGS_TAG, TOOL_CALLS_TAG]
             .into_iter()
             .filter_map(|tag| trimmed.find(tag).map(|pos| (pos, tag)))
             .min_by_key(|&(pos, _)| pos);
+        if let Some((delim_pos, delim)) = inline_frame_delimiter_byte(trimmed)
+            && earliest.is_none_or(|(tag_pos, _)| delim_pos < tag_pos)
+        {
+            let head = trimmed[..delim_pos].trim();
+            if !self.is_frame_name(head) && !self.is_malformed_frame_head_before_tag(head) {
+                return PendingDecision::Prose;
+            }
+            if delim == '(' {
+                let inner = trimmed[delim_pos + 1..].trim_start();
+                if inner.is_empty() {
+                    return PendingDecision::Wait;
+                }
+                if !inner.starts_with('{') {
+                    return PendingDecision::Prose;
+                }
+            }
+            return PendingDecision::Frame;
+        }
         match earliest {
             Some((pos, _)) => {
-                let name = trimmed[..pos].trim();
-                if self.is_frame_name(name) {
+                let head = trimmed[..pos].trim();
+                if self.is_frame_name(head) || self.is_malformed_frame_head_before_tag(head) {
                     PendingDecision::Frame
                 } else {
                     PendingDecision::Prose
                 }
             }
             None => {
-                if Self::candidate_may_be_frame_name(trimmed) {
+                if Self::candidate_may_be_frame_name(trimmed)
+                    || self.is_malformed_frame_head_pending(trimmed)
+                {
                     PendingDecision::Wait
                 } else {
                     PendingDecision::Prose
                 }
             }
         }
+    }
+
+    fn salvage_args(&self, name: &str, payload: &str) -> Option<String> {
+        if payload.contains(ARGS_TAG)
+            || payload.contains(CALL_ID_TAG)
+            || payload.contains(TOOL_CALLS_TAG)
+        {
+            return None;
+        }
+        args_recovery::recover_args(name, payload, self.schemas.as_deref())
     }
 
     fn is_frame_name(&self, name: &str) -> bool {
@@ -382,6 +465,83 @@ impl MistralToolStreamParser {
             && !name
                 .chars()
                 .any(|c| c.is_whitespace() || c == '`' || c.is_control())
+    }
+
+    /// A declared tool name followed immediately by a quote is a garbled frame start
+    /// (e.g. a schema echo like `read":["path"] ...`), not prose.
+    fn malformed_marker_starts_with_quote(&self, trimmed: &str) -> bool {
+        let Some(schemas) = &self.schemas else {
+            return false;
+        };
+        Self::declared_tool_prefix(schemas, trimmed).is_some_and(|(_, tail)| tail.starts_with('"'))
+    }
+
+    fn is_malformed_frame_head(&self, head: &str) -> bool {
+        let Some(schemas) = &self.schemas else {
+            return false;
+        };
+        Self::declared_tool_prefix(schemas, head)
+            .is_some_and(|(_, tail)| !tail.is_empty() && is_malformed_frame_tail(tail))
+    }
+
+    /// Before `[ARGS]`/`[CALL_ID]` arrives (or while streaming a head), allow a
+    /// whitespace-separated single garbled token after a declared tool name
+    /// (e.g. `read εποχcall_placeholder[ARGS]{...}`) as a pending frame head.
+    fn is_malformed_frame_head_pending(&self, head: &str) -> bool {
+        let Some(schemas) = &self.schemas else {
+            return false;
+        };
+        Self::declared_tool_prefix(schemas, head)
+            .is_some_and(|(_, tail)| !tail.is_empty() && is_malformed_frame_tail_before_tag(tail))
+    }
+
+    fn is_malformed_frame_head_before_tag(&self, head: &str) -> bool {
+        self.is_malformed_frame_head_pending(head)
+    }
+
+    /// Some Tekken outputs garble the name/call-id boundary before `[ARGS]`
+    /// (e.g. `[TOOL_CALLS]bash<garbage>call_<id>[ARGS]{...}`). Recover the declared
+    /// tool name and trailing call id instead of leaking the frame as prose.
+    fn resolve_frame_head(&self, head: &str) -> (String, Option<String>) {
+        let head = head.trim();
+        if self.is_frame_name(head) {
+            return (head.to_string(), None);
+        }
+        if let Some(schemas) = &self.schemas
+            && let Some((name, tail)) = Self::declared_tool_prefix(schemas, head)
+            && !tail.is_empty()
+            && is_malformed_frame_tail_before_tag(tail)
+        {
+            return (
+                name.to_string(),
+                malformed_tail_call_id(tail).map(ToOwned::to_owned),
+            );
+        }
+        (head.to_string(), None)
+    }
+
+    fn declared_tool_prefix<'a>(
+        schemas: &ToolParamSchemaIndex,
+        text: &'a str,
+    ) -> Option<(&'a str, &'a str)> {
+        let max = text
+            .char_indices()
+            .nth(128)
+            .map_or(text.len(), |(idx, _)| idx);
+        let mut end = max;
+        loop {
+            let candidate = &text[..end];
+            if !candidate.is_empty() && schemas.contains_tool(candidate) {
+                return Some((candidate, &text[end..]));
+            }
+            if end == 0 {
+                return None;
+            }
+            end = text[..end]
+                .char_indices()
+                .next_back()
+                .map_or(0, |(idx, _)| idx);
+        }
     }
 
     fn candidate_may_be_frame_name(trimmed: &str) -> bool {
@@ -422,7 +582,7 @@ impl MistralToolStreamParser {
         let index = self.next_index;
         self.next_index += 1;
         let id = call_id
-            .filter(|s| !s.is_empty())
+            .filter(|s| acceptable_call_id(s))
             .unwrap_or_else(make_tool_call_id);
         out.push(ToolDelta::Start { index, id, name });
         out.push(ToolDelta::ArgsDelta {
@@ -451,65 +611,6 @@ impl MistralToolStreamParser {
             self.emit_call(name, call_id, args, out);
         }
     }
-}
-
-fn is_tag_prefix(s: &str) -> bool {
-    s.is_empty()
-        || CALL_ID_TAG.starts_with(s)
-        || ARGS_TAG.starts_with(s)
-        || TOOL_CALLS_TAG.starts_with(s)
-}
-
-// Some Tekken outputs substitute [ARGS] for [CALL_ID]. Only accept the
-// recognizable ID form immediately followed by [ARGS] and an object. Never
-// search inside an argument string or turn a missing object into an empty call.
-fn mislabeled_call_id(buf: &str) -> Option<(&str, &str)> {
-    if !buf.starts_with("call_") && !buf.starts_with("icall_") {
-        return None;
-    }
-    let (id, rest) = buf.split_once(ARGS_TAG)?;
-    let suffix = id
-        .strip_prefix("call_")
-        .or_else(|| id.strip_prefix("icall_"))?;
-    let args = rest.trim_start();
-    (!suffix.is_empty()
-        && id.len() <= 64
-        && suffix
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
-        && args.starts_with('{'))
-    .then_some((id, args))
-}
-
-fn parse_legacy_call_item(item: &Value) -> Option<(String, Option<String>, String)> {
-    let obj = item.as_object()?;
-    let name = obj
-        .get("name")
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|s| !s.is_empty())?
-        .to_string();
-    let call_id = obj
-        .get("id")
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(ToOwned::to_owned);
-    let args = match obj.get("arguments") {
-        None | Some(Value::Null) => "{}".to_string(),
-        Some(Value::String(s)) => {
-            let trimmed = s.trim();
-            if trimmed.is_empty() {
-                "{}".to_string()
-            } else if serde_json::from_str::<Value>(trimmed).is_ok() {
-                trimmed.to_string()
-            } else {
-                serde_json::to_string(s).unwrap_or_else(|_| "{}".to_string())
-            }
-        }
-        Some(other) => serde_json::to_string(other).unwrap_or_else(|_| "{}".to_string()),
-    };
-    Some((name, call_id, args))
 }
 
 /// Scans a JSON object (`{`/`}`) or array (`[`/`]`) respecting JSON string escapes, returning
@@ -562,7 +663,22 @@ pub(crate) fn has_mistral_closed_call(active: &str) -> bool {
         return find_balanced_json_end(trimmed, b'{', b'}').is_some();
     }
     let Some(args_pos) = rest.find(ARGS_TAG) else {
-        return false;
+        let Some((delim_pos, delim)) = inline_frame_delimiter_byte(rest) else {
+            return false;
+        };
+        let head = rest[..delim_pos].trim();
+        if head.is_empty() || head.chars().any(char::is_whitespace) {
+            return false;
+        }
+        let tail = &rest[delim_pos..];
+        return if delim == '{' {
+            find_balanced_json_end(tail, b'{', b'}').is_some()
+        } else {
+            let inner = tail[1..].trim_start();
+            inner.starts_with('{')
+                && find_balanced_json_end(tail, b'(', b')').is_some()
+                && find_balanced_json_end(inner, b'{', b'}').is_some()
+        };
     };
     let args_rest = rest[args_pos + ARGS_TAG.len()..].trim_start();
     let args_rest = if rest[..args_pos].contains(CALL_ID_TAG) {
@@ -579,3 +695,11 @@ pub(crate) fn has_mistral_closed_call(active: &str) -> bool {
 #[cfg(test)]
 #[path = "mistral_tools_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+#[path = "mistral_tools_parity_tests.rs"]
+mod parity_tests;
+
+#[cfg(test)]
+#[path = "mistral_malformed_args_tests.rs"]
+mod malformed_args_tests;
