@@ -48,6 +48,56 @@ static __device__ __forceinline__ float v41_attn_fp8_round(float value) {
   return copysignf(rounded, value);
 }
 
+namespace onecat::mla_detail {
+
+// SM count and compute capability of a device. Launch paths ask for them on every call, so the
+// driver is asked once per device and process. Lock-free: threads that race on the first call
+// of a device each query it and store the same word. A device that cannot be queried is an
+// error and is not cached; a device id beyond the table is queried on every call.
+struct V41DeviceCaps {
+  int32_t sm_count;
+  int32_t capability_major;
+  int32_t capability_minor;
+};
+inline constexpr int kV41DeviceCapsSlots = 16;
+
+inline OnecatStatus v41_device_caps_cached(int dev_id, V41DeviceCaps* out) {
+  // One word per device: SM count | major << 32 | minor << 48; 0 = not asked yet.
+  static std::atomic<uint64_t> cache[kV41DeviceCapsSlots]{};
+  const bool has_slot = dev_id >= 0 && dev_id < kV41DeviceCapsSlots;
+  uint64_t word = has_slot ? cache[dev_id].load(std::memory_order_relaxed) : 0u;
+  if (word == 0u) {
+    int32_t sms = 0;
+    int major = 0;
+    int minor = 0;
+    OnecatStatus status = onecat::detail::device_sm_count(dev_id, &sms);
+    if (status == ONECAT_OK) {
+      status = onecat::detail::check_cuda(
+          cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev_id),
+          "v41_device_caps_cached");
+    }
+    if (status == ONECAT_OK) {
+      status = onecat::detail::check_cuda(
+          cudaDeviceGetAttribute(&minor, cudaDevAttrComputeCapabilityMinor, dev_id),
+          "v41_device_caps_cached");
+    }
+    if (status != ONECAT_OK) {
+      return status;
+    }
+    word = static_cast<uint64_t>(sms) | static_cast<uint64_t>(major) << 32 |
+           static_cast<uint64_t>(minor) << 48;
+    if (has_slot) {
+      cache[dev_id].store(word, std::memory_order_relaxed);
+    }
+  }
+  out->sm_count = static_cast<int32_t>(word & 0xffffffffu);
+  out->capability_major = static_cast<int32_t>((word >> 32) & 0xffffu);
+  out->capability_minor = static_cast<int32_t>(word >> 48);
+  return ONECAT_OK;
+}
+
+}  // namespace onecat::mla_detail
+
 
 namespace onecat::mla_detail {
 

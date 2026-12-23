@@ -7067,6 +7067,12 @@ crate::onecat_ffi_dispatch! {
         desc: *const OnecatHcCollapseExpandDesc,
         stream: OnecatStream,
     ) -> OnecatStatus;
+    pub fn onecat_hc_mixes_collapse_norm_fp16(
+        mixes: *const OnecatHcMixesDesc,
+        norm_w_fp16: *const c_void,
+        out_fp16: *mut c_void,
+        stream: OnecatStream,
+    ) -> OnecatStatus;
     pub fn onecat_hc_expand_fp32(
         desc: *const OnecatHcCollapseExpandDesc,
         stream: OnecatStream,

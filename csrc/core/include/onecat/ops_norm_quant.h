@@ -345,6 +345,15 @@ typedef struct OnecatHcCollapseExpandDesc {
 OnecatStatus onecat_hc_collapse_norm_fp16(
     const OnecatHcCollapseExpandDesc* desc, OnecatStream stream);
 
+// Mixes of the streams of `mixes` followed by the collapse of one mHC block: the pre / post / comb
+// outputs of onecat_hc_mixes_fp32 and `out_fp16 = rms_norm(sum_s pre_s * hidden_s) * norm_w_fp16`
+// (eps = mixes->norm_eps), with the results of onecat_hc_mixes_fp32 followed by
+// onecat_hc_collapse_norm_fp16 bit for bit, in fewer launches.
+OnecatStatus onecat_hc_mixes_collapse_norm_fp16(const OnecatHcMixesDesc* mixes,
+                                                const void* norm_w_fp16,
+                                                void* out_fp16,
+                                                OnecatStream stream);
+
 OnecatStatus onecat_hc_expand_fp32(const OnecatHcCollapseExpandDesc* desc,
                                    OnecatStream stream);
 

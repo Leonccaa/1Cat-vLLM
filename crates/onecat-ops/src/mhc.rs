@@ -48,6 +48,28 @@ pub fn hc_collapse_norm_fp16(
     Ok(())
 }
 
+/// The mixes of the streams of `mixes` and the collapse of the block in one call: `out_fp16` (FP16
+/// `[T, hidden]`) is the RMS-normalised, `norm_w_fp16`-scaled sum of the streams weighted by the
+/// pre mixes, which land in `mixes.out_pre_fp32` next to the post and comb mixes. Same results as
+/// `hc_mixes_fp32` followed by `hc_collapse_norm_fp16` with `eps = mixes.norm_eps`.
+#[inline]
+pub fn hc_mixes_collapse_norm_fp16(
+    mixes: &OnecatHcMixesDesc,
+    norm_w_fp16: DevicePtr,
+    out_fp16: DeviceMutPtr,
+    stream: OnecatStream,
+) -> Result<()> {
+    check(unsafe {
+        ffi::onecat_hc_mixes_collapse_norm_fp16(
+            mixes,
+            norm_w_fp16.as_ptr(),
+            out_fp16.as_mut_ptr(),
+            stream,
+        )
+    })?;
+    Ok(())
+}
+
 #[inline]
 pub fn hc_expand_fp32(desc: &OnecatHcCollapseExpandDesc, stream: OnecatStream) -> Result<()> {
     check(unsafe { ffi::onecat_hc_expand_fp32(desc, stream) })?;

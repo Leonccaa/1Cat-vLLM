@@ -3,9 +3,19 @@
 // 1Cat-vLLM 2.0.0 — L2 Attention: DeepSeek-V4.1 FP32 4-Stream mHC Kernels.
 // STRICT HYGIENE: Zero Torch / Python / getenv, lmem == 0 on SM70.
 
+#include "kernels/attention/mla_mhc_mixes_dispatch.hpp"
 #include "mla_common.cuh"
 
 namespace {
+
+using onecat::sm70::kMhcMixCols;
+using onecat::sm70::kMhcProjWideCols;
+using onecat::sm70::mhc_mixes_on_wmma;
+using onecat::sm70::mhc_proj_plan;
+using onecat::sm70::mhc_proj_planned;
+using onecat::sm70::mhc_proj_wide;
+using onecat::sm70::MhcProjDevice;
+using onecat::sm70::MhcProjPlanned;
 
 // ----------------------------------------------------------------------------
 // 2. DeepSeek-V4.1 Exact FP32 4-Stream mHC Kernels
@@ -88,20 +98,94 @@ __global__ __launch_bounds__(256, 4) void v41_mhc_proj_norm_kernel(
   }
 }
 
-__global__ __launch_bounds__(32, 8) void v41_mhc_sinkhorn_kernel(
+// The kernel above for the kMhcProjWideCols columns of blockIdx.y in one CTA. Every column keeps
+// the accumulation order it has in a CTA of its own (one FMA chain per thread over the float4
+// strides of the row, warp tree, then the eight warp sums), so the mixes are the same bit for bit.
+__global__ __launch_bounds__(256, 4) void v41_mhc_proj_norm_wide_kernel(
+    const float* __restrict__ hidden_fp32, const __half* __restrict__ fn_fp16,
+    float* __restrict__ out_mixes_fp32, int32_t k_dim, float norm_eps) {
+  constexpr int kCols = kMhcProjWideCols;
+  static_assert(kMhcMixCols % kCols == 0);
+  __shared__ float s_part[kCols + 1][8];
+
+  const int32_t col0 = static_cast<int32_t>(blockIdx.y) * kCols;
+  const int32_t tok = static_cast<int32_t>(blockIdx.x);
+  const int32_t tid = static_cast<int32_t>(threadIdx.x);
+  const float* x_row = hidden_fp32 + static_cast<int64_t>(tok) * k_dim;
+  const __half* w_row0 = fn_fp16 + static_cast<int64_t>(col0) * k_dim;
+
+  // k_dim is four streams of the hidden size, so the float4 strides cover the whole row.
+  float dot[kCols] = {};
+  float sq = 0.0f;
+  const auto* x4 = reinterpret_cast<const float4*>(x_row);
+  for (int32_t i = tid; i < (k_dim >> 2); i += 256) {
+    const float4 xv = __ldg(x4 + i);
+#pragma unroll
+    for (int c = 0; c < kCols; ++c) {
+      const uint2 wu =
+          __ldg(reinterpret_cast<const uint2*>(w_row0 + static_cast<int64_t>(c) * k_dim) + i);
+      const float2 w0 = __half22float2(*reinterpret_cast<const half2*>(&wu.x));
+      const float2 w1 = __half22float2(*reinterpret_cast<const half2*>(&wu.y));
+      dot[c] = fmaf(xv.x, w0.x, dot[c]);
+      dot[c] = fmaf(xv.y, w0.y, dot[c]);
+      dot[c] = fmaf(xv.z, w1.x, dot[c]);
+      dot[c] = fmaf(xv.w, w1.y, dot[c]);
+    }
+    sq = fmaf(xv.x, xv.x, sq);
+    sq = fmaf(xv.y, xv.y, sq);
+    sq = fmaf(xv.z, xv.z, sq);
+    sq = fmaf(xv.w, xv.w, sq);
+  }
+
+  // The value of every reduction is that of `block_reduce_sum<8>` (warp tree, then the eight warp
+  // sums through one more warp tree); one barrier serves all of them.
+  const int32_t lane = tid & 31;
+  const int32_t warp = tid >> 5;
+#pragma unroll
+  for (int c = 0; c < kCols; ++c) {
+    dot[c] = warp_reduce_sum(dot[c]);
+    if (lane == 0) {
+      s_part[c][warp] = dot[c];
+    }
+  }
+  sq = warp_reduce_sum(sq);
+  if (lane == 0) {
+    s_part[kCols][warp] = sq;
+  }
+  __syncthreads();
+  if (warp == 0) {
+    float tot[kCols + 1];
+#pragma unroll
+    for (int c = 0; c <= kCols; ++c) {
+      tot[c] = warp_reduce_sum(lane < 8 ? s_part[c][lane] : 0.0f);
+    }
+    if (lane == 0) {
+      const float inv_rms = rsqrtf(tot[kCols] / static_cast<float>(k_dim) + norm_eps);
+#pragma unroll
+      for (int c = 0; c < kCols; ++c) {
+        out_mixes_fp32[static_cast<int64_t>(tok) * kMhcMixCols + col0 + c] = tot[c] * inv_rms;
+      }
+    }
+  }
+}
+
+// Logit of pre-mix weight `i` (0..3) of a token from its mixes row `m`; the weight is its sigmoid
+// plus hc_eps.
+static __device__ __forceinline__ float v41_mhc_pre_logit(
+    const float* __restrict__ m, const float* __restrict__ scale_fp32,
+    const float* __restrict__ base_fp32, int32_t i) {
+  return __ldg(m + i) * __ldg(scale_fp32 + 0) + __ldg(base_fp32 + i);
+}
+
+// One warp of one token: pre / post of the streams and the Sinkhorn-normalised comb matrix.
+static __device__ __forceinline__ void v41_mhc_sinkhorn_warp(
     const float* __restrict__ mixes_fp32, const float* __restrict__ scale_fp32,
     const float* __restrict__ base_fp32, float* __restrict__ out_pre_fp32,
     float* __restrict__ out_post_fp32, float* __restrict__ out_comb_fp32,
-    int32_t num_tokens, float hc_eps, int32_t sinkhorn_iters) {
-  const int32_t tok = static_cast<int32_t>(blockIdx.x);
-  const int32_t lane = static_cast<int32_t>(threadIdx.x);
-  if (tok >= num_tokens) {
-    return;
-  }
-  const float* m = mixes_fp32 + static_cast<int64_t>(tok) * 24;
+    int32_t tok, int32_t lane, float hc_eps, int32_t sinkhorn_iters) {
+  const float* m = mixes_fp32 + static_cast<int64_t>(tok) * kMhcMixCols;
   if (lane < 4) {
-    const float p = __ldg(m + lane) * __ldg(scale_fp32 + 0) +
-                    __ldg(base_fp32 + lane);
+    const float p = v41_mhc_pre_logit(m, scale_fp32, base_fp32, lane);
     const float q = __ldg(m + 4 + lane) * __ldg(scale_fp32 + 1) +
                     __ldg(base_fp32 + 4 + lane);
     out_pre_fp32[static_cast<int64_t>(tok) * 4 + lane] =
@@ -153,26 +237,68 @@ __global__ __launch_bounds__(32, 8) void v41_mhc_sinkhorn_kernel(
   }
 }
 
-__global__ __launch_bounds__(256, 2) void v41_mhc_collapse_norm_fp16_kernel(
-    const float* __restrict__ hidden_fp32, const float* __restrict__ pre_fp32,
-    const __half* __restrict__ norm_w_fp16, __half* __restrict__ out_fp16,
-    int32_t num_tokens, int32_t hidden_size, float eps) {
-  extern __shared__ float s_buf[];  // [hidden_size] when hidden_size <= 8192
-  __shared__ float s_red[8];
-
+__global__ __launch_bounds__(32, 8) void v41_mhc_sinkhorn_kernel(
+    const float* __restrict__ mixes_fp32, const float* __restrict__ scale_fp32,
+    const float* __restrict__ base_fp32, float* __restrict__ out_pre_fp32,
+    float* __restrict__ out_post_fp32, float* __restrict__ out_comb_fp32,
+    int32_t num_tokens, float hc_eps, int32_t sinkhorn_iters) {
   const int32_t tok = static_cast<int32_t>(blockIdx.x);
-  const int32_t tid = static_cast<int32_t>(threadIdx.x);
   if (tok >= num_tokens) {
     return;
   }
+  v41_mhc_sinkhorn_warp(mixes_fp32, scale_fp32, base_fp32, out_pre_fp32, out_post_fp32,
+                        out_comb_fp32, tok, static_cast<int32_t>(threadIdx.x), hc_eps,
+                        sinkhorn_iters);
+}
 
-  const float p0 = __ldg(pre_fp32 + static_cast<int64_t>(tok) * 4 + 0);
-  const float p1 = __ldg(pre_fp32 + static_cast<int64_t>(tok) * 4 + 1);
-  const float p2 = __ldg(pre_fp32 + static_cast<int64_t>(tok) * 4 + 2);
-  const float p3 = __ldg(pre_fp32 + static_cast<int64_t>(tok) * 4 + 3);
+// Threads of the collapse: eight warps that reduce over the block. The fused kernel runs the
+// Sinkhorn warp next to them, so its collapse threads wait on a named barrier of their own
+// (`__syncthreads` would wait for the Sinkhorn warp as well).
+constexpr int kMhcCollapseThreads = 256;
+constexpr int kMhcCollapseWarps = kMhcCollapseThreads / 32;
+// Largest hidden size whose collapsed row is cached in shared memory between the two passes.
+constexpr int32_t kMhcCollapseCacheMaxHidden = 8192;
 
+// Sum of `val` over the collapse threads, broadcast to all of them. Without the named barrier
+// this is `block_reduce_sum`; with it, the same steps in the same order behind barrier 1.
+template <bool kNamedBarrier>
+static __device__ __forceinline__ float v41_mhc_collapse_reduce_sum(float val, float* s_red) {
+  if constexpr (!kNamedBarrier) {
+    return v41_block_reduce_sum<kMhcCollapseWarps>(val, s_red);
+  } else {
+    const int32_t lane = threadIdx.x & 31;
+    const int32_t warp = threadIdx.x >> 5;
+    const auto barrier = []() {
+      asm volatile("bar.sync 1, %0;" ::"n"(kMhcCollapseThreads) : "memory");
+    };
+    val = warp_reduce_sum(val);
+    if (lane == 0) {
+      s_red[warp] = val;
+    }
+    barrier();
+    float total = 0.0f;
+    if (warp == 0) {
+      total = warp_reduce_sum(lane < kMhcCollapseWarps ? s_red[lane] : 0.0f);
+      if (lane == 0) {
+        s_red[0] = total;
+      }
+    }
+    barrier();
+    const float res = s_red[0];
+    barrier();
+    return res;
+  }
+}
+
+// out = rms_norm(sum_s pre_s * hidden_s) * norm_w for token `tok` by collapse thread `tid` (the
+// first kMhcCollapseThreads of the CTA). `s_buf` caches the collapsed row while it fits.
+template <bool kNamedBarrier>
+static __device__ __forceinline__ void v41_mhc_collapse_norm_row(
+    const float* hidden_fp32, float p0, float p1, float p2, float p3,
+    const __half* norm_w_fp16, __half* out_fp16, int32_t tok, int32_t tid,
+    int32_t hidden_size, float eps, float* s_buf, float* s_red) {
   const float* base = hidden_fp32 + static_cast<int64_t>(tok) * 4 * hidden_size;
-  const bool cache_smem = (hidden_size <= 8192);
+  const bool cache_smem = (hidden_size <= kMhcCollapseCacheMaxHidden);
   const bool vec4 = ((hidden_size & 3) == 0);
 
   float sq = 0.0f;
@@ -183,7 +309,7 @@ __global__ __launch_bounds__(256, 2) void v41_mhc_collapse_norm_fp16_kernel(
     const auto* b2 = reinterpret_cast<const float4*>(base + 2 * hidden_size);
     const auto* b3 = reinterpret_cast<const float4*>(base + 3 * hidden_size);
     auto* s4 = reinterpret_cast<float4*>(s_buf);
-    for (int32_t i = tid; i < h4; i += 256) {
+    for (int32_t i = tid; i < h4; i += kMhcCollapseThreads) {
       const float4 x0 = __ldg(b0 + i);
       const float4 x1 = __ldg(b1 + i);
       const float4 x2 = __ldg(b2 + i);
@@ -202,7 +328,7 @@ __global__ __launch_bounds__(256, 2) void v41_mhc_collapse_norm_fp16_kernel(
       sq = fmaf(v.w, v.w, sq);
     }
   } else {
-    for (int32_t d = tid; d < hidden_size; d += 256) {
+    for (int32_t d = tid; d < hidden_size; d += kMhcCollapseThreads) {
       float v = p0 * __ldg(base + d);
       v = fmaf(p1, __ldg(base + hidden_size + d), v);
       v = fmaf(p2, __ldg(base + 2 * hidden_size + d), v);
@@ -214,7 +340,7 @@ __global__ __launch_bounds__(256, 2) void v41_mhc_collapse_norm_fp16_kernel(
     }
   }
 
-  const float tot_sq = v41_block_reduce_sum<8>(sq, s_red);
+  const float tot_sq = v41_mhc_collapse_reduce_sum<kNamedBarrier>(sq, s_red);
   const float inv_rms =
       rsqrtf(tot_sq / static_cast<float>(hidden_size) + eps);
 
@@ -228,7 +354,7 @@ __global__ __launch_bounds__(256, 2) void v41_mhc_collapse_norm_fp16_kernel(
     const auto* s4 = reinterpret_cast<const float4*>(s_buf);
     const auto* w2 = reinterpret_cast<const uint2*>(norm_w_fp16);
     auto* o2 = reinterpret_cast<uint2*>(out_row);
-    for (int32_t i = tid; i < h4; i += 256) {
+    for (int32_t i = tid; i < h4; i += kMhcCollapseThreads) {
       float4 v;
       if (cache_smem) {
         v = s4[i];
@@ -253,7 +379,7 @@ __global__ __launch_bounds__(256, 2) void v41_mhc_collapse_norm_fp16_kernel(
                          *reinterpret_cast<const uint32_t*>(&h1));
     }
   } else {
-    for (int32_t d = tid; d < hidden_size; d += 256) {
+    for (int32_t d = tid; d < hidden_size; d += kMhcCollapseThreads) {
       float v;
       if (cache_smem) {
         v = s_buf[d];
@@ -267,6 +393,60 @@ __global__ __launch_bounds__(256, 2) void v41_mhc_collapse_norm_fp16_kernel(
       out_row[d] = __float2half_rn(v * inv_rms * w);
     }
   }
+}
+
+__global__ __launch_bounds__(kMhcCollapseThreads, 2) void v41_mhc_collapse_norm_fp16_kernel(
+    const float* __restrict__ hidden_fp32, const float* __restrict__ pre_fp32,
+    const __half* __restrict__ norm_w_fp16, __half* __restrict__ out_fp16,
+    int32_t num_tokens, int32_t hidden_size, float eps) {
+  extern __shared__ float s_buf[];  // [hidden_size] when hidden_size <= 8192
+  __shared__ float s_red[8];
+
+  const int32_t tok = static_cast<int32_t>(blockIdx.x);
+  const int32_t tid = static_cast<int32_t>(threadIdx.x);
+  if (tok >= num_tokens) {
+    return;
+  }
+
+  const float p0 = __ldg(pre_fp32 + static_cast<int64_t>(tok) * 4 + 0);
+  const float p1 = __ldg(pre_fp32 + static_cast<int64_t>(tok) * 4 + 1);
+  const float p2 = __ldg(pre_fp32 + static_cast<int64_t>(tok) * 4 + 2);
+  const float p3 = __ldg(pre_fp32 + static_cast<int64_t>(tok) * 4 + 3);
+  v41_mhc_collapse_norm_row<false>(hidden_fp32, p0, p1, p2, p3, norm_w_fp16, out_fp16, tok,
+                                   tid, hidden_size, eps, s_buf, s_red);
+}
+
+// The collapse of one mHC block after its mixes: warps 0-7 collapse the token's streams with the
+// pre weights straight from the mixes, warp 8 runs the Sinkhorn normalisation in the meantime (the
+// collapse does not need it; the expand after the block does). One launch and one pass of the
+// token's streams where the mixes were followed by a Sinkhorn kernel and a collapse kernel.
+__global__ __launch_bounds__(kMhcCollapseThreads + 32, 2)
+void v41_mhc_pre_sinkhorn_collapse_norm_kernel(
+    const float* __restrict__ hidden_fp32, const float* __restrict__ mixes_fp32,
+    const float* __restrict__ scale_fp32, const float* __restrict__ base_fp32,
+    const __half* __restrict__ norm_w_fp16, float* __restrict__ out_pre_fp32,
+    float* __restrict__ out_post_fp32, float* __restrict__ out_comb_fp32,
+    __half* __restrict__ out_fp16, int32_t hidden_size, float eps, float hc_eps,
+    int32_t sinkhorn_iters) {
+  extern __shared__ float s_buf[];  // mhc_collapse_smem_bytes(hidden_size)
+  __shared__ float s_red[kMhcCollapseWarps];
+
+  const int32_t tok = static_cast<int32_t>(blockIdx.x);
+  const int32_t tid = static_cast<int32_t>(threadIdx.x);
+  if (tid >= kMhcCollapseThreads) {
+    v41_mhc_sinkhorn_warp(mixes_fp32, scale_fp32, base_fp32, out_pre_fp32, out_post_fp32,
+                          out_comb_fp32, tok, tid & 31, hc_eps, sinkhorn_iters);
+    return;
+  }
+  // The pre weights the Sinkhorn warp stores, computed here as well: the collapse does not wait.
+  const float* m = mixes_fp32 + static_cast<int64_t>(tok) * kMhcMixCols;
+  float pre[4];
+#pragma unroll
+  for (int i = 0; i < 4; ++i) {
+    pre[i] = v41_sigmoid_f32(v41_mhc_pre_logit(m, scale_fp32, base_fp32, i)) + hc_eps;
+  }
+  v41_mhc_collapse_norm_row<true>(hidden_fp32, pre[0], pre[1], pre[2], pre[3], norm_w_fp16,
+                                  out_fp16, tok, tid, hidden_size, eps, s_buf, s_red);
 }
 
 template <bool BlockOutFp32>
@@ -816,6 +996,62 @@ __global__ __launch_bounds__(256, 4) void v41_rms_scale_fp32_to_fp16_kernel(
                  *reinterpret_cast<const uint32_t*>(&h1));
 }
 
+// Dynamic shared memory of the collapse kernels: the collapsed row while it fits the cache.
+size_t mhc_collapse_smem_bytes(int32_t hidden_size) {
+  const bool cached = hidden_size <= kMhcCollapseCacheMaxHidden;
+  return cached ? static_cast<size_t>(hidden_size) * sizeof(float) : 0u;
+}
+
+// Whether `num_tokens` tokens run on the wide CTA on `device`, by the rule itself and out of line:
+// the first projection on a device (its plan goes to `plan_slot`) and those the plan cannot tell.
+__attribute__((noinline, cold)) OnecatStatus mhc_proj_wide_by_rule(
+    int32_t num_tokens, int device, std::atomic<uint64_t>* plan_slot, bool* wide) {
+  onecat::mla_detail::V41DeviceCaps caps{};
+  const OnecatStatus status = onecat::mla_detail::v41_device_caps_cached(device, &caps);
+  if (status == ONECAT_OK) {
+    const MhcProjDevice proj_device{caps.sm_count, caps.capability_major, caps.capability_minor};
+    if (plan_slot != nullptr) {
+      plan_slot->store(mhc_proj_plan(proj_device), std::memory_order_relaxed);
+    }
+    *wide = mhc_proj_wide(num_tokens, proj_device);
+  }
+  return status;
+}
+
+// The mixes projection of `desc` into desc->ws_mixes_fp32 (token-major `[T, 24]`) on `device`,
+// the device of `stream`. Part of its caller, and the kernel is a bit of the device's plan, so
+// the launch of the kernel with one column per CTA makes the calls it made before the wide CTA.
+__forceinline__ OnecatStatus launch_mhc_proj(const OnecatHcMixesDesc* desc, int device,
+                                             cudaStream_t stream, const char* what) {
+  // One plan per device and process (0: none yet); a device id beyond the table asks the rule.
+  static std::atomic<uint64_t> plans[onecat::mla_detail::kV41DeviceCapsSlots]{};
+  const bool has_slot = device >= 0 && device < onecat::mla_detail::kV41DeviceCapsSlots;
+  const uint64_t plan = has_slot ? plans[device].load(std::memory_order_relaxed) : 0u;
+  const MhcProjPlanned planned =
+      plan != 0u ? mhc_proj_planned(plan, desc->num_tokens) : MhcProjPlanned::kAskRule;
+  bool wide = planned == MhcProjPlanned::kWide;
+  if (planned == MhcProjPlanned::kAskRule) {
+    bool by_rule = false;
+    const OnecatStatus status = mhc_proj_wide_by_rule(
+        desc->num_tokens, device, has_slot && plan == 0u ? &plans[device] : nullptr, &by_rule);
+    if (status != ONECAT_OK) return status;
+    wide = by_rule;
+  }
+  const auto* fn = static_cast<const __half*>(desc->fn_weight_fp16);
+  const auto tokens = static_cast<unsigned int>(desc->num_tokens);
+  if (wide) {
+    const dim3 grid(tokens, static_cast<unsigned int>(kMhcMixCols / kMhcProjWideCols));
+    v41_mhc_proj_norm_wide_kernel<<<grid, 256, 0, stream>>>(
+        desc->hidden_fp32, fn, desc->ws_mixes_fp32, desc->hidden_size * 4, desc->norm_eps);
+  } else {
+    const dim3 grid(tokens, static_cast<unsigned int>(kMhcMixCols));
+    v41_mhc_proj_norm_kernel<<<grid, 256, 0, stream>>>(
+        desc->hidden_fp32, fn, desc->ws_mixes_fp32, desc->num_tokens, desc->hidden_size * 4,
+        desc->norm_eps);
+  }
+  return onecat::detail::check_cuda(cudaGetLastError(), what);
+}
+
 // Fast Decode/Verify Split-80 mHC Projection (k_dim == 20480, M <= 64):
 // 80 CTAs/tile (exact V100 SM match), 1 __syncthreads(), reads W and X ONCE!
 
@@ -867,13 +1103,13 @@ OnecatStatus onecat_hc_mixes_fp32(const OnecatHcMixesDesc* desc,
     onecat::detail::set_last_error("onecat_hc_mixes_fp32: invalid args");
     return ONECAT_ERR_INVALID_ARG;
   }
-  onecat::detail::ScopedDevice dev_guard(
-      onecat::detail::unwrap_stream_device(stream));
+  const int device = onecat::detail::unwrap_stream_device(stream);
+  onecat::detail::ScopedDevice dev_guard(device);
   if (dev_guard.err != cudaSuccess) {
     return onecat::detail::check_cuda(dev_guard.err, "onecat_hc_mixes_fp32");
   }
   cudaStream_t cu_stream = onecat::detail::unwrap_stream(stream);
-  if (desc->num_tokens >= 128 && (desc->hidden_size & 63) == 0) {
+  if (mhc_mixes_on_wmma(desc->num_tokens, desc->hidden_size)) {
     const unsigned blocks = static_cast<unsigned>((desc->num_tokens + 15) / 16);
     v41_mhc_transition_wmma_kernel<false, false, false>
         <<<blocks, 256, 0, cu_stream>>>(
@@ -886,13 +1122,7 @@ OnecatStatus onecat_hc_mixes_fp32(const OnecatHcMixesDesc* desc,
     return onecat::detail::check_cuda(cudaGetLastError(),
                                       "onecat_hc_mixes_fp32(wmma)");
   }
-  const dim3 grid_proj(static_cast<unsigned int>(desc->num_tokens), 24u);
-  v41_mhc_proj_norm_kernel<<<grid_proj, 256, 0, cu_stream>>>(
-      desc->hidden_fp32, static_cast<const __half*>(desc->fn_weight_fp16),
-      desc->ws_mixes_fp32, desc->num_tokens, desc->hidden_size * 4,
-      desc->norm_eps);
-  OnecatStatus st = onecat::detail::check_cuda(cudaGetLastError(),
-                                               "onecat_hc_mixes_fp32(proj)");
+  OnecatStatus st = launch_mhc_proj(desc, device, cu_stream, "onecat_hc_mixes_fp32(proj)");
   if (st != ONECAT_OK) {
     return st;
   }
@@ -926,12 +1156,9 @@ OnecatStatus onecat_hc_collapse_norm_fp16(
     return onecat::detail::check_cuda(dev_guard.err,
                                       "onecat_hc_collapse_norm_fp16");
   }
-  const size_t smem =
-      (desc->hidden_size <= 8192)
-          ? static_cast<size_t>(desc->hidden_size) * sizeof(float)
-          : 0u;
   v41_mhc_collapse_norm_fp16_kernel<<<
-      static_cast<unsigned int>(desc->num_tokens), 256, smem,
+      static_cast<unsigned int>(desc->num_tokens), kMhcCollapseThreads,
+      mhc_collapse_smem_bytes(desc->hidden_size),
       onecat::detail::unwrap_stream(stream)>>>(
       desc->hidden_fp32, desc->pre_fp32,
       static_cast<const __half*>(desc->norm_w_fp16),
@@ -939,6 +1166,54 @@ OnecatStatus onecat_hc_collapse_norm_fp16(
       desc->eps);
   return onecat::detail::check_cuda(cudaGetLastError(),
                                     "onecat_hc_collapse_norm_fp16");
+}
+
+OnecatStatus onecat_hc_mixes_collapse_norm_fp16(const OnecatHcMixesDesc* desc,
+                                                const void* norm_w_fp16, void* out_fp16,
+                                                OnecatStream stream) {
+  if (desc == nullptr) {
+    onecat::detail::set_last_error("onecat_hc_mixes_collapse_norm_fp16: null desc");
+    return ONECAT_ERR_INVALID_ARG;
+  }
+  if (desc->num_tokens <= 0) return ONECAT_OK;
+  if (!desc->hidden_fp32 || !desc->fn_weight_fp16 || !desc->scale_fp32 || !desc->base_fp32 ||
+      !desc->out_pre_fp32 || !desc->out_post_fp32 || !desc->out_comb_fp32 ||
+      !desc->ws_mixes_fp32 || !norm_w_fp16 || !out_fp16 || desc->hidden_size <= 0 ||
+      desc->sinkhorn_iters <= 0) {
+    onecat::detail::set_last_error("onecat_hc_mixes_collapse_norm_fp16: invalid args");
+    return ONECAT_ERR_INVALID_ARG;
+  }
+  if (mhc_mixes_on_wmma(desc->num_tokens, desc->hidden_size)) {
+    // Prefill batches: the tensor-core mixes kernel, then the collapse.
+    OnecatStatus st = onecat_hc_mixes_fp32(desc, stream);
+    if (st != ONECAT_OK) return st;
+    OnecatHcCollapseExpandDesc collapse{};
+    collapse.hidden_fp32 = desc->hidden_fp32;
+    collapse.pre_fp32 = desc->out_pre_fp32;
+    collapse.norm_w_fp16 = norm_w_fp16;
+    collapse.out_fp16 = out_fp16;
+    collapse.num_tokens = desc->num_tokens;
+    collapse.hidden_size = desc->hidden_size;
+    collapse.eps = desc->norm_eps;
+    return onecat_hc_collapse_norm_fp16(&collapse, stream);
+  }
+  const int device = onecat::detail::unwrap_stream_device(stream);
+  onecat::detail::ScopedDevice dev_guard(device);
+  if (dev_guard.err != cudaSuccess) {
+    return onecat::detail::check_cuda(dev_guard.err, "onecat_hc_mixes_collapse_norm_fp16");
+  }
+  cudaStream_t cu_stream = onecat::detail::unwrap_stream(stream);
+  OnecatStatus st =
+      launch_mhc_proj(desc, device, cu_stream, "onecat_hc_mixes_collapse_norm_fp16(proj)");
+  if (st != ONECAT_OK) return st;
+  v41_mhc_pre_sinkhorn_collapse_norm_kernel<<<
+      static_cast<unsigned int>(desc->num_tokens), kMhcCollapseThreads + 32,
+      mhc_collapse_smem_bytes(desc->hidden_size), cu_stream>>>(
+      desc->hidden_fp32, desc->ws_mixes_fp32, desc->scale_fp32, desc->base_fp32,
+      static_cast<const __half*>(norm_w_fp16), desc->out_pre_fp32, desc->out_post_fp32,
+      desc->out_comb_fp32, static_cast<__half*>(out_fp16), desc->hidden_size, desc->norm_eps,
+      desc->hc_eps, desc->sinkhorn_iters);
+  return onecat::detail::check_cuda(cudaGetLastError(), "onecat_hc_mixes_collapse_norm_fp16");
 }
 
 OnecatStatus onecat_hc_expand_fp32(const OnecatHcCollapseExpandDesc* desc,
@@ -1004,7 +1279,7 @@ OnecatStatus onecat_hc_expand_and_mixes_fp32(const OnecatHcTransitionDesc* desc,
                                       "onecat_hc_expand_and_mixes_fp32");
   }
   cudaStream_t cu_stream = onecat::detail::unwrap_stream(stream);
-  if (desc->num_tokens >= 128 && (desc->hidden_size & 63) == 0) {
+  if (mhc_mixes_on_wmma(desc->num_tokens, desc->hidden_size)) {
     const unsigned blocks = static_cast<unsigned>((desc->num_tokens + 15) / 16);
     if (desc->prev_block_out_fp32) {
       v41_mhc_transition_wmma_kernel<true, true, false>
@@ -1106,7 +1381,7 @@ OnecatStatus onecat_hc_transition_fp32(const OnecatHcTransitionDesc* desc,
     return onecat::detail::check_cuda(cudaGetLastError(),
                                       "onecat_hc_transition_fp32(scale)");
   }
-  if (num_tokens >= 128 && (hidden_size & 63) == 0) {
+  if (mhc_mixes_on_wmma(num_tokens, hidden_size)) {
     const unsigned blocks = static_cast<unsigned>((num_tokens + 15) / 16);
     if (desc->prev_block_out_fp32) {
       v41_mhc_transition_wmma_kernel<true, true, true>

@@ -14,8 +14,6 @@
 #include "comm/nvlink_comm_common.cuh"
 #include "mla_common.cuh"
 
-#include <atomic>
-
 namespace onecat::mla_detail {
 
 __device__ __forceinline__ float v41_mhc_ld_cg_f32(const float* p) {
@@ -1005,20 +1003,15 @@ inline void preload_v41_ll_ar_mhc_fused() {
   preload_v41_ll_ar_mhc_fused_world<8>();
 }
 
+// The SM count out of the per-device cache (`v41_device_caps_cached`); 0 for a device beyond
+// its table or one that cannot be queried.
 inline int v41_device_sm_count_cached(int dev_id) {
-  static std::atomic<int> cache[16]{};
-  if (dev_id >= 0 && dev_id < 16) {
-    int v = cache[dev_id].load(std::memory_order_relaxed);
-    if (v > 0) return v;
-    int sm = 0;
-    if (cudaDeviceGetAttribute(&sm, cudaDevAttrMultiProcessorCount, dev_id) ==
-            cudaSuccess &&
-        sm > 0) {
-      cache[dev_id].store(sm, std::memory_order_relaxed);
-      return sm;
-    }
+  V41DeviceCaps caps{};
+  if (dev_id < 0 || dev_id >= kV41DeviceCapsSlots ||
+      v41_device_caps_cached(dev_id, &caps) != ONECAT_OK) {
+    return 0;
   }
-  return 0;
+  return caps.sm_count;
 }
 
 inline OnecatStatus launch_v41_ll_ar_mhc_expand_only(
