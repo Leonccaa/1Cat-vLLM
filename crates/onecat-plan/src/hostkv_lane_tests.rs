@@ -217,7 +217,7 @@ fn auto_concurrency_reserves_post_load_memory_before_picking_a_tier() {
         ..config(4)
     };
     let hw = test_devices(4, false);
-    let input = HighCapacityInputs {
+    let mut input = HighCapacityInputs {
         config: &cfg,
         model: &model,
         scheduler: &SchedulerPolicyConfig::default(),
@@ -237,6 +237,16 @@ fn auto_concurrency_reserves_post_load_memory_before_picking_a_tier() {
     let (plan, fit, l) = input.resolve(|| Ok(96 * GIB)).unwrap();
     assert_eq!((plan.max_concurrency, l), (16, 262_144));
     assert!(fit.blocks >= 16_384);
+    // Deduct the decode packs and post-load reserve once. A second
+    // deduction still fits the same tier, so the tier alone is insufficient.
+    assert_eq!(plan.vram.usable_vram_bytes, 31_941_459_968);
+
+    let mut explicit = cfg.clone();
+    explicit.max_concurrency = 32;
+    input.config = &explicit;
+    let (fixed, ..) = input.resolve(|| Ok(96 * GIB)).unwrap();
+    assert_eq!(fixed.max_concurrency, 32);
+    assert_eq!(fixed.vram.usable_vram_bytes, 32_573_365_985);
 }
 
 /// QFN INT8, native MTP and 16 x 512Ki on four V100-32GB without NVLink.
@@ -673,4 +683,44 @@ fn draft_layout_capacity_does_not_fall_at_the_ring_page_threshold() {
     assert_eq!(fit_of(&small).blocks, 1_431);
     assert_eq!(draft_context(&small), DraftContext::Blocks); // Tie below 2,861 ring pages.
     assert!(lose_lane(&committed, HostKvFit::Wake, 1_053_353_983).is_err());
+}
+
+#[test]
+fn hostkv_keeps_the_v100_lane_opt_in() {
+    let mut model = qfn_review_shape();
+    model.qsa_indexer = crate::QsaIndexer::Present {
+        rows: 640,
+        dim: 128,
+    };
+    let cfg = EngineConfig {
+        mtp_steps: 5,
+        max_context: 32768,
+        max_concurrency: 8,
+        ..config(4)
+    };
+    for mesh in [false, true] {
+        let mut hw = test_devices(4, mesh);
+        for device in &mut hw {
+            device.sm_count = 80;
+        }
+        for opt_in in [false, true] {
+            let policy = SchedulerPolicyConfig {
+                hostkv_ram_gb: Some(48.0),
+                qsa_index: crate::QsaIndexMode::ShardedFp16,
+                pcie_prefill_lane: opt_in,
+                ..Default::default()
+            };
+            let plan = SM70ExecutionPlan::resolve_with_hostkv_probe(
+                &cfg,
+                &hw,
+                &model,
+                true,
+                policy,
+                |_| Ok(48 * GIB),
+            )
+            .unwrap();
+            assert_eq!(plan.nvlink_full_mesh, mesh);
+            assert_eq!(plan.prefill_lane.enabled, opt_in && !mesh);
+        }
+    }
 }
