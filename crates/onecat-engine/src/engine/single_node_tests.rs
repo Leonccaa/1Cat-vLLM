@@ -34,6 +34,7 @@ fn test_sched_cfg() -> SchedulerRebuildConfig {
         model_family: ModelFamily::Qwen35Dense,
         hicache_cpu_gb: 0.0,
         spec_dynamic: false,
+        configured_mtp_steps: 0,
         uses_ngram_drafter: false,
         tp_size: 2,
         dcp_size: 1,

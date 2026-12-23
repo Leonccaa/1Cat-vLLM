@@ -316,7 +316,17 @@ impl OnecatEngine {
         reports.sort_by_key(|r| r.rank);
         let total_ready_s = t_total.elapsed().as_secs_f64();
         let lazy_buckets = reports[0].lazy_buckets.clone();
-        let active_mtp_steps = reports.iter().map(|r| r.mtp_steps).min().unwrap_or(0);
+        let reported_mtp_steps = reports.iter().map(|r| r.mtp_steps).min().unwrap_or(0);
+        // Worker-reported mtp_steps is the pack-native draft width (`max_spec_steps`).
+        // Clamp to the configured `--mtp-steps` (`plan.mtp_steps`, pre-overwrite) when
+        // non-zero so CLI widths below pack-native are honored; default configs
+        // (`configured >= reported` or `0`) remain unchanged.
+        let configured_mtp_steps = plan.mtp_steps;
+        let active_mtp_steps = if configured_mtp_steps > 0 {
+            reported_mtp_steps.min(configured_mtp_steps)
+        } else {
+            reported_mtp_steps
+        };
         if let Some(accel) = &reports[0].accel {
             plan.accel = accel.clone();
         }
@@ -425,6 +435,9 @@ impl OnecatEngine {
             model_family: model_cfg.family,
             hicache_cpu_gb: plan.hicache_cpu_gb,
             spec_dynamic: plan.spec_dynamic,
+            // Configured width captured before clamping `plan.mtp_steps`; mirrored
+            // on the wake path via `min(worker_reported, configured_mtp_steps)`.
+            configured_mtp_steps,
             uses_ngram_drafter,
             tp_size: world_size,
             dcp_size: plan.dcp_size,

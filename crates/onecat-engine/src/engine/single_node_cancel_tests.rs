@@ -36,6 +36,7 @@ fn large_prefill_cfg(tp_size: usize) -> SchedulerRebuildConfig {
         model_family: ModelFamily::Qwen35Dense,
         hicache_cpu_gb: 0.0,
         spec_dynamic: false,
+        configured_mtp_steps: 0,
         uses_ngram_drafter: false,
         tp_size,
         dcp_size: 1,

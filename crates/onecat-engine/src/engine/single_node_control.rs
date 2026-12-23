@@ -349,7 +349,8 @@ pub(super) fn apply_wake_reports(
         return;
     };
     *graph_buckets = r0.lazy_buckets.clone();
-    let active_mtp = reports.iter().map(|r| r.mtp_steps).min().unwrap_or(0);
+    let reported_mtp = reports.iter().map(|r| r.mtp_steps).min().unwrap_or(0);
+    let active_mtp = sched_cfg.clamp_mtp_steps(reported_mtp);
     let active_mtp_mb = reports.iter().map(|r| r.mtp_max_batch).min().unwrap_or(0);
     *mtp_steps = active_mtp;
     *mtp_graph_buckets = if active_mtp > 0 {

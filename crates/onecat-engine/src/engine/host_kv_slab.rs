@@ -116,6 +116,10 @@ pub(super) struct SchedulerRebuildConfig {
     pub(super) model_family: ModelFamily,
     pub(super) hicache_cpu_gb: f32,
     pub(super) spec_dynamic: bool,
+    /// Configured scheduler draft width (`--mtp-steps`, reconciled at boot).
+    /// When non-zero, clamps the pack-native worker-reported width to
+    /// `min(reported, configured_mtp_steps)`. `0` disables clamping.
+    pub(super) configured_mtp_steps: usize,
     pub(super) uses_ngram_drafter: bool,
     pub(super) tp_size: usize,
     pub(super) dcp_size: usize,
@@ -125,6 +129,16 @@ pub(super) struct SchedulerRebuildConfig {
 }
 
 impl SchedulerRebuildConfig {
+    /// Clamps pack-native worker-reported `mtp_steps` to `configured_mtp_steps` when non-zero.
+    #[inline]
+    pub(super) fn clamp_mtp_steps(&self, reported: usize) -> usize {
+        if self.configured_mtp_steps > 0 {
+            reported.min(self.configured_mtp_steps)
+        } else {
+            reported
+        }
+    }
+
     #[cfg(test)]
     #[allow(clippy::too_many_arguments)]
     pub(super) fn build(
