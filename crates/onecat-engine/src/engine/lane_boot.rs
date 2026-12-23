@@ -7,7 +7,7 @@ use std::sync::{Arc, mpsc as std_mpsc};
 
 use anyhow::Result;
 use onecat_models::PrefillLaneRunner;
-use onecat_ops::{Comm, Session, SmPartition};
+use onecat_ops::{Session, SmPartition};
 use onecat_plan::{PrefillLaneTier, SM70ExecutionPlan};
 use tracing::{error, info, warn};
 
@@ -118,18 +118,15 @@ pub(super) fn try_boot_prefill_lane(
             return None;
         }
     };
-    let lane_comms: Vec<Option<Comm>> = if devices.len() > 1 {
-        match Comm::create_local_p2p(&lane_sessions) {
-            Ok(cs) => cs.into_iter().map(Some).collect(),
-            Err(e) => {
-                warn!(error = %e, "Prefill Lane P2P comm init failed; disabling");
-                plan.prefill_lane
-                    .disable(format!("lane P2P comm init failed: {e}"));
-                return None;
-            }
+    let lane_comms = match super::local_comms(&lane_sessions, plan, "lane") {
+        Ok(cs) if plan.prefill_lane.enabled => cs,
+        Ok(_) => return None,
+        Err(e) => {
+            warn!(error = %e, "Prefill Lane P2P comm init failed; disabling");
+            plan.prefill_lane
+                .disable(format!("lane P2P comm init failed: {e}"));
+            return None;
         }
-    } else {
-        vec![None]
     };
 
     let (lane_sessions, runners_res) =

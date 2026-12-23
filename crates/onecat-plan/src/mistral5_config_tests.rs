@@ -490,6 +490,7 @@ fn budgets_realistic_4x32gb_and_4x16gb_vram_and_exact_kv_indexer_bytes() {
 
     let compact = crate::lane_policy::LanePolicy {
         nvlink_full_mesh: true,
+        pcie_lane: false,
         compact: true,
         enabled: true,
     }
@@ -501,6 +502,7 @@ fn budgets_realistic_4x32gb_and_4x16gb_vram_and_exact_kv_indexer_bytes() {
 
     let disabled = crate::lane_policy::LanePolicy {
         nvlink_full_mesh: true,
+        pcie_lane: false,
         compact: false,
         enabled: false,
     }

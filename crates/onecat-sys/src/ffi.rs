@@ -6,7 +6,7 @@
 
 use std::ffi::{c_char, c_void};
 
-pub const ONECAT_ABI_VERSION: u32 = 20309;
+pub const ONECAT_ABI_VERSION: u32 = 20311;
 pub const ONECAT_NCCL_ID_BYTES: usize = 128;
 
 // ============================================================================
@@ -6441,6 +6441,7 @@ crate::onecat_ffi_dispatch! {
     pub fn onecat_comm_destroy(comm: OnecatComm);
     pub fn onecat_comm_rank(comm: OnecatComm) -> i32;
     pub fn onecat_comm_world_size(comm: OnecatComm) -> i32;
+    pub fn onecat_comm_has_direct_p2p(comm: OnecatComm) -> bool;
     pub fn onecat_comm_has_nvlink_p2p(comm: OnecatComm) -> bool;
     pub fn onecat_comm_set_copy_path(comm: OnecatComm, enabled: bool) -> OnecatStatus;
     pub fn onecat_comm_all_reduce(

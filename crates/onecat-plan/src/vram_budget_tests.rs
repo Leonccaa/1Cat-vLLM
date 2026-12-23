@@ -707,6 +707,7 @@ fn compact_lane_preserves_wider_restricted_chunks_and_explicit_small_caps() {
     };
     let policy = crate::lane_policy::LanePolicy {
         nvlink_full_mesh: true,
+        pcie_lane: false,
         compact: true,
         enabled: true,
     };
@@ -792,3 +793,6 @@ fn sharded_index_needs_a_qsa_model() {
         .to_string();
     assert!(err.contains("QSA indexer"), "{err}");
 }
+
+#[path = "pcie_lane_tests.rs"]
+mod pcie_lane;

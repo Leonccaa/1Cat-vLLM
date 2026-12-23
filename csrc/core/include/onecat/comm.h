@@ -37,6 +37,8 @@ OnecatStatus onecat_comm_create_local_p2p(const OnecatSession* sessions,
 void onecat_comm_destroy(OnecatComm comm);
 int32_t onecat_comm_rank(OnecatComm comm);
 int32_t onecat_comm_world_size(OnecatComm comm);
+// Verified local GPU peer mesh (PCIe or NVLink), excluding host staging.
+bool onecat_comm_has_direct_p2p(OnecatComm comm);
 // NVLink fast-path eligibility. Direct PCIe transport returns false.
 bool onecat_comm_has_nvlink_p2p(OnecatComm comm);
 
