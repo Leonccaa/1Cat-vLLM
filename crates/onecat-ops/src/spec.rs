@@ -257,6 +257,30 @@ pub fn spec_scatter_draft_tokens(
     Ok(())
 }
 
+/// Step-major draft scatter (Inkling-2 RNN-Markov B-2 path): `draft_ids` is
+/// `[k, num_seqs]` (the autoregressive Markov loop's natural output layout);
+/// scattered to `ver_tokens[seq * (k + 1) + 1 + j]` (anchor slot j=0 left to the
+/// caller, as for the seq-major variant).
+#[inline]
+pub fn spec_scatter_draft_tokens_stepmajor(
+    draft_ids: DevicePtr,
+    ver_tokens: DeviceMutPtr,
+    num_seqs: i32,
+    k: i32,
+    stream: OnecatStream,
+) -> Result<()> {
+    check(unsafe {
+        ffi::onecat_spec_scatter_draft_tokens_stepmajor(
+            draft_ids.as_typed_ptr::<i32>(),
+            ver_tokens.as_typed_mut_ptr::<i32>(),
+            num_seqs,
+            k,
+            stream,
+        )
+    })?;
+    Ok(())
+}
+
 // ============================================================================
 // Aux Capture, Draft Attention & Markov Speculative Ops
 // ============================================================================

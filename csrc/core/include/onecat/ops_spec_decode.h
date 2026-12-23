@@ -174,6 +174,13 @@ OnecatStatus onecat_spec_scatter_draft_tokens(const int32_t* draft_ids,
                                               int32_t num_seqs, int32_t k,
                                               OnecatStream stream);
 
+// Step-major draft variant (Inkling-2 RNN-Markov): `draft_ids` is [k, num_seqs]
+// (draft_ids[step * num_seqs + seq]); scattered to ver_tokens[seq * (k + 1) + 1 + j].
+OnecatStatus onecat_spec_scatter_draft_tokens_stepmajor(const int32_t* draft_ids,
+                                              int32_t* ver_tokens,
+                                              int32_t num_seqs, int32_t k,
+                                              OnecatStream stream);
+
 typedef struct OnecatSpecMarkovDesc {
   const void* base_logits_fp16;
   const void* markov_embed_fp16;

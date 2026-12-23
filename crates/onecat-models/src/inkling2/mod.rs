@@ -5,6 +5,7 @@
 
 mod attn_res;
 mod dspark;
+mod dspark_graph;
 mod dspark_load;
 mod dspark_markov;
 mod forward;
@@ -96,6 +97,10 @@ pub struct Inkling2Rank {
     pub(super) vision: VisionBridge,
     attn_res_stack: Option<AttnResStackState>,
     dspark: Option<Inkling2DSparkState>,
+    /// Active speculative draft width `k` selected by the engine via `set_mtp_capture_width`
+    /// during multi-tier CUDA Graph warmup (B-2.2). Baked into each captured Draft/Verify tier;
+    /// read back through `active_capture_k()` (clamped to `[1, mtp_steps()]`).
+    pub(super) capture_spec_k: usize,
     pub(super) ngram_drafter: Option<NgramLookupDrafter>,
     sconv_states: Vec<SConvStateStorage>,
     pub(super) d_unit_q_start: DeviceBuffer,
@@ -656,6 +661,10 @@ impl Inkling2Rank {
             model_cfg.mrope_interleaved,
         );
 
+        // B-2.2: default the capture width to the widest DSpark tier; the engine overrides it via
+        // `set_mtp_capture_width` during multi-tier graph warmup.
+        let capture_spec_k = dspark.as_ref().map_or(0, |d| d.steps());
+
         Ok(Self {
             _arena: arena,
             rank,
@@ -701,6 +710,7 @@ impl Inkling2Rank {
             vision,
             attn_res_stack,
             dspark,
+            capture_spec_k,
             ngram_drafter,
             sconv_states,
             d_unit_q_start,
@@ -740,5 +750,18 @@ impl Inkling2Rank {
             d_moe_out,
             d_workspace,
         })
+    }
+
+    /// B-2.2: the active speculative draft width `k` being captured / replayed, clamped to
+    /// `[1, mtp_steps()]`. The engine sets it via `set_mtp_capture_width` during multi-tier
+    /// graph warmup; the Draft/Verify capture hooks read it through this accessor.
+    #[inline]
+    pub(super) fn active_capture_k(&self) -> usize {
+        let max_k = self.dspark.as_ref().map_or(0, |d| d.steps());
+        if max_k == 0 {
+            0
+        } else {
+            self.capture_spec_k.clamp(1, max_k)
+        }
     }
 }

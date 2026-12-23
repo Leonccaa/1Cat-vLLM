@@ -8016,6 +8016,13 @@ crate::onecat_ffi_dispatch! {
         k: i32,
         stream: OnecatStream,
     ) -> OnecatStatus;
+    pub fn onecat_spec_scatter_draft_tokens_stepmajor(
+        draft_ids: *const i32,
+        ver_tokens: *mut i32,
+        num_seqs: i32,
+        k: i32,
+        stream: OnecatStream,
+    ) -> OnecatStatus;
     pub fn onecat_spec_markov_step_local_argmax_bf16(
         desc: *const OnecatSpecMarkovDesc,
         stream: OnecatStream,

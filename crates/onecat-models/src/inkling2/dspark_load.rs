@@ -8,8 +8,8 @@ use onecat_ops::mem as ops_mem;
 use onecat_ops::spec as ops_spec;
 use onecat_ops::tensor as ops_tensor;
 use onecat_ops::{
-    DeviceBuffer, DeviceMutPtr, DevicePtr, OnecatDtype, OnecatQkNormRopeKvDesc,
-    OnecatSpecMixRmsNormDesc, OnecatSplit4WayDesc, OnecatStream, Session,
+    DeviceBuffer, DeviceMutPtr, DevicePtr, Event, OnecatDtype, OnecatQkNormRopeKvDesc,
+    OnecatSpecMixRmsNormDesc, OnecatSplit4WayDesc, OnecatStream, PinnedBuf, Session,
 };
 use onecat_plan::SM70ExecutionPlan;
 use onecat_weights::WeightArena;
@@ -115,6 +115,17 @@ pub(super) struct Inkling2DSparkState {
     pub(super) d_markov_gather_pair: DeviceBuffer,
     pub(super) d_markov_state_ws: DeviceBuffer,
     pub(super) d_draft_out: DeviceBuffer,
+
+    // B-2.1 zero-bubble draft->verify handoff (RNN-Markov device-resident drafts).
+    /// Recorded on the main stream once the draft phase finishes writing `d_draft_out`;
+    /// the `copy_stream` overlapped draft-ID D2H waits on it so the readback hides behind
+    /// Target Verify with zero host bubble (mirrors DFlash2 `draft_ids_ready_ev`).
+    pub(super) draft_ids_ready_ev: Event,
+    /// Pinned host scratch for the overlapped step-major `[k, actual_b]` draft D2H;
+    /// transposed to the seq-major `[actual_b, k]` layout the rejection sampler expects.
+    pub(super) h_draft_stepmajor: PinnedBuf<i32>,
+    /// True while an overlapped draft-ID D2H is in flight on the copy stream.
+    pub(super) draft_d2h_pending: bool,
 
     // Last verify step metadata for post-verify context KV & `f_rnn` commit
     pub(super) last_verify_slots: Vec<i32>,
@@ -520,6 +531,9 @@ impl Inkling2DSparkState {
             d_markov_gather_pair,
             d_markov_state_ws,
             d_draft_out,
+            draft_ids_ready_ev: Event::new(sess, false)?,
+            h_draft_stepmajor: PinnedBuf::filled(max_draft_tokens, 0i32)?,
+            draft_d2h_pending: false,
             last_verify_slots: Vec::new(),
             last_verify_swa_slots: Vec::new(),
             last_verify_positions: Vec::new(),

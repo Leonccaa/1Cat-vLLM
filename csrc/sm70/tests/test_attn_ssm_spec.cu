@@ -7014,12 +7014,134 @@ bool test_sampler_edge_temps_and_rejection_guard(OnecatSession sess,
   return true;
 }
 
+// B-2.1/B-2.2: onecat_spec_scatter_draft_tokens_stepmajor — direct-launch
+// correctness across shapes (incl. non-multiple-of-64 totals) plus CUDA-graph
+// capture/replay through the production graph-cache API. This kernel is node
+// #0 of the captured Inkling2 DSpark Verify graph (B-2.2), so both the raw
+// launch and the capture/replay pointer semantics are gated here.
+bool test_spec_scatter_draft_tokens_stepmajor(OnecatSession sess,
+                                              OnecatStream st) {
+  std::printf("[RUN ] test_spec_scatter_draft_tokens_stepmajor "
+              "(step-major scatter + graph capture/replay)\n");
+  const int32_t seqs_list[] = {1, 4, 5, 16};
+  const int32_t ks[] = {1, 3, 7};
+  for (int32_t num_seqs : seqs_list) {
+    for (int32_t k : ks) {
+      const int32_t total = num_seqs * k;
+      const int32_t ver_len = num_seqs * (k + 1);
+      // Step-major source: draft_ids[j * num_seqs + s] (Markov loop layout).
+      std::vector<int32_t> h_draft(static_cast<size_t>(total));
+      for (int32_t j = 0; j < k; ++j) {
+        for (int32_t s = 0; s < num_seqs; ++s) {
+          h_draft[static_cast<size_t>(j) * num_seqs + s] =
+              1000 * j + 10 * s + (j % 7);
+        }
+      }
+      // Seq-major destination with anchor sentinels: the kernel owns only
+      // slots [seq*(k+1)+1 .. seq*(k+1)+k]; anchors (j=0) stay caller-owned.
+      std::vector<int32_t> h_ver(static_cast<size_t>(ver_len), -12345);
+      for (int32_t s = 0; s < num_seqs; ++s) {
+        h_ver[static_cast<size_t>(s) * (k + 1)] = 777 + s;
+      }
+      DevBuf<int32_t> d_draft(sess, static_cast<size_t>(total));
+      DevBuf<int32_t> d_ver(sess, static_cast<size_t>(ver_len));
+      CHECK_TRUE(d_draft.upload(h_draft, st) && d_ver.upload(h_ver, st),
+                 "ul scatter stepmajor");
+      CHECK_OK(onecat_spec_scatter_draft_tokens_stepmajor(
+          d_draft.ptr, d_ver.ptr, num_seqs, k, st));
+      std::vector<int32_t> h_out;
+      CHECK_TRUE(d_ver.download(h_out, st), "dl scatter stepmajor");
+      CHECK_TRUE(static_cast<int32_t>(h_out.size()) == ver_len,
+                 "scatter output length");
+      for (int32_t s = 0; s < num_seqs; ++s) {
+        CHECK_TRUE(h_out[static_cast<size_t>(s) * (k + 1)] == 777 + s,
+                   "scatter anchor slot untouched");
+        for (int32_t j = 0; j < k; ++j) {
+          const int32_t got =
+              h_out[static_cast<size_t>(s) * (k + 1) + 1 + j];
+          const int32_t want =
+              h_draft[static_cast<size_t>(j) * num_seqs + s];
+          CHECK_TRUE(got == want, "scatter step-major -> seq-major mapping");
+        }
+      }
+    }
+  }
+
+  // Graph capture/replay via the production cache API (B-2.2 Verify node #0):
+  // capture the launch once, then replay with UPDATED draft-buffer content and
+  // verify the graph reads the new values (pointer-capture semantics, no
+  // stale copy) — exactly how execute_dspark_round_graph_impl replays it.
+  {
+    const int32_t num_seqs = 4, k = 7;
+    const int32_t total = num_seqs * k, ver_len = num_seqs * (k + 1);
+    DevBuf<int32_t> d_draft(sess, static_cast<size_t>(total));
+    DevBuf<int32_t> d_ver(sess, static_cast<size_t>(ver_len));
+    std::vector<int32_t> h_draft(static_cast<size_t>(total), -1);
+    for (size_t i = 0; i < h_draft.size(); ++i) {
+      h_draft[i] = 500 + static_cast<int32_t>(i);
+    }
+    std::vector<int32_t> h_ver0(static_cast<size_t>(ver_len), 0);
+    for (int32_t s = 0; s < num_seqs; ++s) {
+      h_ver0[static_cast<size_t>(s) * (k + 1)] = 42 + s;
+    }
+    CHECK_TRUE(d_draft.upload(h_draft, st) && d_ver.upload(h_ver0, st),
+               "ul scatter graph");
+    OnecatGraphCache cache = nullptr;
+    CHECK_OK(onecat_graph_cache_create(sess, &cache));
+    const uint64_t key = 0xB2C0DE0000000001ull;
+    CHECK_OK(onecat_graph_begin_capture(cache, st));
+    CHECK_OK(onecat_spec_scatter_draft_tokens_stepmajor(
+        d_draft.ptr, d_ver.ptr, num_seqs, k, st));
+    CHECK_OK(onecat_graph_end_capture(cache, key, st));
+    CHECK_TRUE(onecat_graph_has(cache, key), "scatter graph captured");
+    // Replay 1: unchanged buffers.
+    CHECK_OK(onecat_graph_launch(cache, key, st));
+    CHECK_OK(onecat_stream_sync(st));
+    std::vector<int32_t> h_out;
+    CHECK_TRUE(d_ver.download(h_out, st), "dl scatter graph r1");
+    for (int32_t s = 0; s < num_seqs; ++s) {
+      CHECK_TRUE(h_out[static_cast<size_t>(s) * (k + 1)] == 42 + s,
+                 "graph replay anchor untouched");
+      for (int32_t j = 0; j < k; ++j) {
+        CHECK_TRUE(
+            h_out[static_cast<size_t>(s) * (k + 1) + 1 + j] ==
+                h_draft[static_cast<size_t>(j) * num_seqs + s],
+            "graph replay r1 mapping");
+      }
+    }
+    // Replay 2: overwrite the draft buffer, replay, expect the graph to read
+    // the updated content (the Markov sampler writes d_draft_out in-graph).
+    for (size_t i = 0; i < h_draft.size(); ++i) {
+      h_draft[i] = 9000 + static_cast<int32_t>(i) * 3;
+    }
+    CHECK_TRUE(d_draft.upload(h_draft, st), "ul scatter graph r2");
+    CHECK_OK(onecat_graph_launch(cache, key, st));
+    CHECK_OK(onecat_stream_sync(st));
+    CHECK_TRUE(d_ver.download(h_out, st), "dl scatter graph r2");
+    for (int32_t s = 0; s < num_seqs; ++s) {
+      for (int32_t j = 0; j < k; ++j) {
+        CHECK_TRUE(
+            h_out[static_cast<size_t>(s) * (k + 1) + 1 + j] ==
+                h_draft[static_cast<size_t>(j) * num_seqs + s],
+            "graph replay r2 reads updated draft buffer");
+      }
+    }
+    onecat_graph_cache_destroy(cache);
+  }
+
+  std::printf("       Step-major scatter (12 shapes) + graph capture/replay "
+              "PASSED!\n");
+  return true;
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
   const bool tq4_only = (argc > 1 && std::strcmp(argv[1], "--tq4-only") == 0);
   const bool dcp_sparse_only =
       (argc > 1 && std::strcmp(argv[1], "--dcp-sparse-only") == 0);
+  const bool scatter_only =
+      (argc > 1 && std::strcmp(argv[1], "--scatter-only") == 0);
   int32_t dev_count = 0;
   if (onecat_device_count(&dev_count) != ONECAT_OK || dev_count <= 0) {
     std::printf("[SKIP] No CUDA GPU detected; skipping test_attn_ssm_spec.\n");
@@ -7039,6 +7161,8 @@ int main(int argc, char** argv) {
     ok &= test_tq4_nc_kv_and_qsa_attention(sess, st);
   } else if (dcp_sparse_only) {
     ok &= test_dcp_token_sparse_mqa_d256(sess, st);
+  } else if (scatter_only) {
+    ok &= test_spec_scatter_draft_tokens_stepmajor(sess, st);
   } else {
     ok &= test_rope_init_fp64_cache(sess, st);
     ok &= test_qk_norm_rope_kv_write(sess, st);
@@ -7059,6 +7183,7 @@ int main(int argc, char** argv) {
     ok &= test_tq4_nc_kv_and_qsa_attention(sess, st);
     ok &= test_dcp_token_sparse_mqa_d256(sess, st);
     ok &= test_sampler_edge_temps_and_rejection_guard(sess, st);
+    ok &= test_spec_scatter_draft_tokens_stepmajor(sess, st);
   }
 
   onecat_session_destroy(sess);

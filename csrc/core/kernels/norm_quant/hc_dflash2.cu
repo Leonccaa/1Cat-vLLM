@@ -633,6 +633,25 @@ __global__ __launch_bounds__(64, 8) void dflash2_scatter_draft_tokens_kernel(
   ver_tokens[seq * (k + 1) + 1 + j] = __ldg(draft_ids + idx);
 }
 
+// Step-major variant for Inkling-2 RNN-Markov drafts (B-2 device-resident draft path):
+// `draft_ids` is step-major [k, num_seqs] (draft_ids[step * num_seqs + seq], the natural
+// output layout of the autoregressive Markov loop), scattered into the seq-major verify
+// token slab at j = 1..k (anchor slot j = 0 is pre-filled by the host staging pass, exactly
+// as for the seq-major `onecat_spec_scatter_draft_tokens`). Same 1-load/1-store profile:
+// lmem == 0, no spills, SM70-only, CUDA-Graph safe.
+__global__ __launch_bounds__(64, 8) void dflash2_scatter_draft_tokens_stepmajor_kernel(
+    const int32_t* __restrict__ draft_ids, int32_t* __restrict__ ver_tokens,
+    int32_t num_seqs, int32_t k) {
+  const int32_t idx =
+      static_cast<int32_t>(blockIdx.x) * static_cast<int32_t>(blockDim.x) +
+      static_cast<int32_t>(threadIdx.x);
+  const int32_t total = num_seqs * k;
+  if (idx >= total) return;
+  const int32_t seq = idx / k;
+  const int32_t j = idx - seq * k;
+  ver_tokens[seq * (k + 1) + 1 + j] = __ldg(draft_ids + j * num_seqs + seq);
+}
+
 __global__ __launch_bounds__(256, 4) void qwen4_dflash2_scale_rows_fp16_kernel(
     __half* __restrict__ x_inout, const float* __restrict__ row_scales,
     int32_t num_tokens, int32_t hidden_size, float inv_residual_scale) {
@@ -929,6 +948,31 @@ OnecatStatus onecat_spec_scatter_draft_tokens(const int32_t* draft_ids,
       draft_ids, ver_tokens, num_seqs, k);
   return onecat::detail::check_cuda(cudaGetLastError(),
                                     "onecat_spec_scatter_draft_tokens");
+}
+
+OnecatStatus onecat_spec_scatter_draft_tokens_stepmajor(const int32_t* draft_ids,
+                                               int32_t* ver_tokens,
+                                               int32_t num_seqs, int32_t k,
+                                               OnecatStream stream) {
+  if (num_seqs <= 0 || k <= 0) return ONECAT_OK;
+  if (draft_ids == nullptr || ver_tokens == nullptr) {
+    onecat::detail::set_last_error(
+        "onecat_spec_scatter_draft_tokens_stepmajor: null pointer");
+    return ONECAT_ERR_INVALID_ARG;
+  }
+  onecat::detail::ScopedDevice dev_guard(
+      onecat::detail::unwrap_stream_device(stream));
+  if (dev_guard.err != cudaSuccess) {
+    return onecat::detail::check_cuda(dev_guard.err,
+                                      "onecat_spec_scatter_draft_tokens_stepmajor");
+  }
+  cudaStream_t cu_stream = onecat::detail::unwrap_stream(stream);
+  const int32_t total = num_seqs * k;
+  const unsigned int blocks = static_cast<unsigned int>((total + 63) / 64);
+  dflash2_scatter_draft_tokens_stepmajor_kernel<<<blocks, 64u, 0, cu_stream>>>(
+      draft_ids, ver_tokens, num_seqs, k);
+  return onecat::detail::check_cuda(cudaGetLastError(),
+                                    "onecat_spec_scatter_draft_tokens_stepmajor");
 }
 
 OnecatStatus onecat_hc_stream_mean_fp16(const void* hyper_in, void* out_fp16,

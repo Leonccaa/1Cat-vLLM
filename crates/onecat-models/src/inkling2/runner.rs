@@ -439,22 +439,49 @@ impl ModelRunner for Inkling2Rank {
         }
     }
 
+    /// B-2.2: DSpark captures the discrete Zero-Eager width schedule (e.g. max_k=7 -> [7,3,1])
+    /// so K=3 and K=7 rounds both hit a captured Draft+Verify tier at low-concurrency buckets.
+    /// N-gram keeps the default single-width schedule.
+    fn spec_capture_widths(&self) -> Vec<usize> {
+        if self.dspark.is_some() {
+            crate::blocks::dflash2::discrete_spec_capture_widths(self.mtp_steps())
+        } else {
+            let k = self.mtp_steps();
+            if k > 0 { vec![k] } else { Vec::new() }
+        }
+    }
+
+    fn set_mtp_capture_width(&mut self, k: usize) {
+        let max_k = self.mtp_steps().max(1);
+        self.capture_spec_k = k.clamp(1, max_k);
+    }
+
     fn prepare_mtp_draft_capture(
         &mut self,
         _sess: &Session,
-        _bucket_size: usize,
-        _stream: OnecatStream,
+        bucket_size: usize,
+        stream: OnecatStream,
     ) -> Result<()> {
+        if self.dspark.is_some() {
+            // B-2.2: DSpark Draft tier — neutralized dummy inputs in bucket geometry + sconv
+            // fusability guard (a non-fusable sconv op fails the tier -> eager fallback).
+            let k = self.active_capture_k();
+            return self.prepare_dspark_draft_capture_impl(bucket_size, k, stream);
+        }
         Ok(())
     }
 
     fn forward_mtp_draft_prepared(
         &mut self,
-        _sess: &Session,
-        _comm: Option<&Comm>,
-        _bucket_size: usize,
+        sess: &Session,
+        comm: Option<&Comm>,
+        bucket_size: usize,
         stream: OnecatStream,
     ) -> Result<()> {
+        if self.dspark.is_some() {
+            // B-2.2: DSpark Draft graph body (embeddings + draft layers + RNN-Markov sampler).
+            return self.forward_dspark_draft_prepared_impl(sess, comm, bucket_size, stream);
+        }
         ops_mem::memset_async(
             DeviceMutPtr::from_buf(&self.lm_head.d_verify_tokens),
             0,
@@ -469,7 +496,13 @@ impl ModelRunner for Inkling2Rank {
         bucket_size: usize,
         stream: OnecatStream,
     ) -> Result<()> {
-        if self.dspark.is_some() || !self.sconv_states.is_empty() {
+        if self.dspark.is_some() {
+            // B-2.2: DSpark Verify tier — dummy verify meta in bucket geometry + neutralized
+            // sconv out-slots (the fused verify kernels read them from device memory).
+            let k = self.active_capture_k();
+            return self.prepare_dspark_verify_capture_impl(bucket_size, k, stream);
+        }
+        if !self.sconv_states.is_empty() {
             return Ok(());
         }
         let k1 = self.mtp_steps() + 1;
@@ -492,7 +525,11 @@ impl ModelRunner for Inkling2Rank {
         bucket_size: usize,
         stream: OnecatStream,
     ) -> Result<()> {
-        if self.dspark.is_some() || !self.sconv_states.is_empty() {
+        if self.dspark.is_some() {
+            // B-2.2: DSpark Verify graph body — step-major scatter (node #0) + target backbone.
+            return self.forward_dspark_verify_prepared_impl(sess, comm, bucket_size, stream);
+        }
+        if !self.sconv_states.is_empty() {
             return ops_mem::memset_async(
                 DeviceMutPtr::from_buf(&self.lm_head.d_verify_tokens),
                 0,

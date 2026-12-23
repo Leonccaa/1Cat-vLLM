@@ -360,19 +360,67 @@ impl RnnMarkovHead {
 }
 
 impl Inkling2Rank {
+    /// Stages the two host-dependent RNN-Markov inputs that cannot live inside a CUDA Graph:
+    /// the per-seq `f_rnn` gather (`d_seq_f_rnn[round.mtp_seq_slots[b]]` -> `d_batch_f_rnn[b]`,
+    /// host-chosen d2d source offsets) and the `prev_tokens = last_accepted_tokens` seed H2D.
+    /// B-2.2: called eagerly before the Draft graph launch; padded rows `actual_b..eff_b` are
+    /// zeroed so replays are bit-deterministic regardless of history (their drafts are discarded).
+    pub(super) fn stage_dspark_rnn_markov_inputs(
+        &self,
+        round: &MtpRoundInput,
+        actual_b: usize,
+        eff_b: usize,
+        stream: OnecatStream,
+    ) -> Result<()> {
+        let ds = self
+            .dspark
+            .as_ref()
+            .ok_or_else(|| anyhow::anyhow!("DSpark drafter missing"))?;
+        let Some(mk) = ds.rnn_markov.as_ref() else {
+            return Ok(());
+        };
+        let row_bytes = (self.hidden_size as usize) * 2;
+        for b in 0..actual_b {
+            let slot = round
+                .mtp_seq_slots
+                .get(b)
+                .copied()
+                .unwrap_or(0)
+                .clamp(0, (mk.max_batch - 1) as i32) as usize;
+            ops_mem::memcpy_d2d_async(
+                DeviceMutPtr::from_buf_offset(&mk.d_batch_f_rnn, b * row_bytes),
+                DevicePtr::from_buf_offset(&mk.d_seq_f_rnn, slot * row_bytes),
+                row_bytes,
+                stream,
+            )?;
+        }
+        if eff_b > actual_b {
+            ops_mem::memset_async(
+                DeviceMutPtr::from_buf_offset(&mk.d_batch_f_rnn, actual_b * row_bytes),
+                0,
+                (eff_b - actual_b) * row_bytes,
+                stream,
+            )?;
+        }
+        Ok(())
+    }
+
     /// Samples `k` draft tokens per sequence from DSpark mask rows `1..k1` (`sample_from_anchor = false`)
     /// using the exact `v1.6.1` folded `rnn_hidden` Markov head.
+    ///
+    /// B-2.2: pure-device kernel sequence (capturable into the Draft graph). The host-dependent
+    /// `f_rnn` gather is staged by [`Self::stage_dspark_rnn_markov_inputs`] and the
+    /// `prev_tokens` seed H2D by the caller's round staging before launch.
     #[allow(clippy::too_many_arguments)]
     pub(super) fn sample_rnn_markov_drafts(
         &self,
         sess: &Session,
         comm: Option<&Comm>,
-        round: &MtpRoundInput,
-        actual_b: usize,
+        eff_b: usize,
         k: usize,
         k1: usize,
         stream: OnecatStream,
-    ) -> Result<Vec<i32>> {
+    ) -> Result<()> {
         let ds = self
             .dspark
             .as_ref()
@@ -391,29 +439,19 @@ impl Inkling2Rank {
         let row_bytes = h_usize * 2;
         let vl = self.lm_head.vocab_local;
 
-        // 1. Extract MASK rows `1..k1` from `ds.d_hidden [actual_b, k1, H]` -> `mk.d_mask_hidden [actual_b, k, H]`.
-        for b in 0..actual_b {
+        // 1. Extract MASK rows `1..k1` from `ds.d_hidden [eff_b, k1, H]` -> `mk.d_mask_hidden [eff_b, k, H]`.
+        //    (The per-seq `f_rnn` gather was hoisted to `stage_dspark_rnn_markov_inputs`: its
+        //    d2d source offset is a host decision from `round.mtp_seq_slots`.)
+        for b in 0..eff_b {
             ops_mem::memcpy_d2d_async(
                 DeviceMutPtr::from_buf_offset(&mk.d_mask_hidden, b * k * row_bytes),
                 DevicePtr::from_buf_offset(&ds.d_hidden, (b * k1 + 1) * row_bytes),
                 k * row_bytes,
                 stream,
             )?;
-            let slot = round
-                .mtp_seq_slots
-                .get(b)
-                .copied()
-                .unwrap_or(0)
-                .clamp(0, (mk.max_batch - 1) as i32) as usize;
-            ops_mem::memcpy_d2d_async(
-                DeviceMutPtr::from_buf_offset(&mk.d_batch_f_rnn, b * row_bytes),
-                DevicePtr::from_buf_offset(&mk.d_seq_f_rnn, slot * row_bytes),
-                row_bytes,
-                stream,
-            )?;
         }
 
-        // 2. FP32 base logits over all `actual_b * k` mask rows: `[B * k, H] @ [vocab_local, H]^T`.
+        // 2. FP32 base logits over all `eff_b * k` mask rows: `[B * k, H] @ [vocab_local, H]^T`.
         ops_linear::gemm_fp16(
             sess,
             &OnecatGemmFp16Desc {
@@ -421,7 +459,7 @@ impl Inkling2Rank {
                 b: lm_head_fp16.as_ptr(),
                 bias: std::ptr::null(),
                 c: mk.d_base_logits_f32.as_mut_ptr(),
-                m: (actual_b * k) as i32,
+                m: (eff_b * k) as i32,
                 n: vl,
                 k: h,
                 alpha: 1.0,
@@ -432,18 +470,16 @@ impl Inkling2Rank {
             stream,
         )?;
 
-        // 3. Zero recurrent state and seed `prev_tokens = last_accepted_tokens`.
+        // 3. Zero recurrent state (`prev_tokens` already seeded by round staging).
         ops_mem::memset_async(
             DeviceMutPtr::from_buf(&mk.d_state_f32),
             0,
-            actual_b * (mk.rank as usize) * 4,
+            eff_b * (mk.rank as usize) * 4,
             stream,
         )?;
-        mk.d_prev_tokens
-            .copy_from_host_slice(&round.last_accepted_tokens[..actual_b], stream)?;
 
         // 4. Autoregressive Markov loop over draft steps `0..k`.
-        let b_i32 = actual_b as i32;
+        let b_i32 = eff_b as i32;
         for step in 0..k {
             ops_tensor::tensor_slice_copy_fp16(
                 &OnecatSliceCopyDesc {
@@ -544,27 +580,24 @@ impl Inkling2Rank {
                 ops_mem::memcpy_d2d_async(
                     DeviceMutPtr::from_buf(&mk.d_prev_tokens),
                     DevicePtr::from_buf(&self.lm_head.d_local_max_ids),
-                    actual_b * 4,
+                    eff_b * 4,
                     stream,
                 )?;
             }
             ops_mem::memcpy_d2d_async(
-                DeviceMutPtr::from_buf_offset(&ds.d_draft_out, step * actual_b * 4),
+                DeviceMutPtr::from_buf_offset(&ds.d_draft_out, step * eff_b * 4),
                 DevicePtr::from_buf(&mk.d_prev_tokens),
-                actual_b * 4,
+                eff_b * 4,
                 stream,
             )?;
         }
 
-        let mut step_major = vec![0i32; k * actual_b];
-        ds.d_draft_out.copy_to_host_slice(&mut step_major, stream)?;
-        ops_mem::stream_sync(stream)?;
-        let mut drafts = vec![0i32; actual_b * k];
-        for step in 0..k {
-            for b in 0..actual_b {
-                drafts[b * k + step] = step_major[step * actual_b + b];
-            }
-        }
-        Ok(drafts)
+        // B-2.1/B-2.2: drafts remain device-resident in `ds.d_draft_out` (step-major
+        // [k, eff_b]). The caller scatters them into the verify token slab with
+        // `onecat_spec_scatter_draft_tokens_stepmajor` (zero host sync on the draft->verify
+        // handoff — captured as node #0 of the Verify graph in B-2.2) and reads them back once
+        // at the end of the round. This removes the mid-round D2H + stream_sync host
+        // round-trip that forced the eager draft->verify bubble.
+        Ok(())
     }
 }
