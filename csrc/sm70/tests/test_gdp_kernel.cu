@@ -66,6 +66,13 @@ struct DiffStats {
   size_t non_finite = 0;
 };
 
+// The test fills and clears device buffers with cudaMemcpy / cudaMemset on the legacy
+// default stream; a memset or a pageable upload can return before the device has executed it.
+// The session compute stream is non-blocking and does not wait for the default stream, so a
+// kernel launched on it can run before such a write lands: it reads stale input or has its
+// output overwritten. Called before every library call that follows default-stream writes.
+cudaError_t drain_default_stream() { return cudaDeviceSynchronize(); }
+
 uint16_t half_to_bits(__half h) {
   uint16_t bits = 0;
   std::memcpy(&bits, &h, sizeof(bits));
@@ -769,6 +776,7 @@ bool run_gdp_case(OnecatSession sess, OnecatStream stream,
   desc.norm_before_gate = cfg.norm_before_gate;
   desc.per_channel_norm_weight = cfg.per_channel_norm_weight;
 
+  EXPECT_CUDA(drain_default_stream());
   EXPECT_OK(onecat_gdp_forward(sess, &desc, stream));
   EXPECT_OK(onecat_stream_sync(stream));
 
@@ -973,6 +981,7 @@ bool test_bit_exact_prefix_and_spec_parity(OnecatSession sess,
   EXPECT_CUDA(
       cudaMemcpy(d_qsl, qsl_full, 2 * sizeof(int32_t), cudaMemcpyHostToDevice));
   OnecatGdpStepDesc d_full = make_base_desc(0, T, d_conv_a, d_ssm_a, d_out_a, nullptr);
+  EXPECT_CUDA(drain_default_stream());
   EXPECT_OK(onecat_gdp_forward(sess, &d_full, stream));
   EXPECT_OK(onecat_stream_sync(stream));
 
@@ -981,6 +990,7 @@ bool test_bit_exact_prefix_and_spec_parity(OnecatSession sess,
       cudaMemcpy(d_qsl, qsl_a1, 2 * sizeof(int32_t), cudaMemcpyHostToDevice));
   OnecatGdpStepDesc d_a1 =
       make_base_desc(0, T1_aligned, d_conv_b, d_ssm_b, d_out_b, nullptr);
+  EXPECT_CUDA(drain_default_stream());
   EXPECT_OK(onecat_gdp_forward(sess, &d_a1, stream));
   EXPECT_OK(onecat_stream_sync(stream));
 
@@ -990,6 +1000,7 @@ bool test_bit_exact_prefix_and_spec_parity(OnecatSession sess,
   OnecatGdpStepDesc d_a2 = make_base_desc(
       T1_aligned, T2_aligned, d_conv_b, d_ssm_b,
       d_out_b + static_cast<size_t>(T1_aligned) * out_dim, nullptr);
+  EXPECT_CUDA(drain_default_stream());
   EXPECT_OK(onecat_gdp_forward(sess, &d_a2, stream));
   EXPECT_OK(onecat_stream_sync(stream));
 
@@ -1031,6 +1042,7 @@ bool test_bit_exact_prefix_and_spec_parity(OnecatSession sess,
   EXPECT_CUDA(
       cudaMemcpy(d_qsl, qsl_p1, 2 * sizeof(int32_t), cudaMemcpyHostToDevice));
   OnecatGdpStepDesc d_p1 = make_base_desc(0, T1, d_conv_b, d_ssm_b, d_out_b, nullptr);
+  EXPECT_CUDA(drain_default_stream());
   EXPECT_OK(onecat_gdp_forward(sess, &d_p1, stream));
   EXPECT_OK(onecat_stream_sync(stream));
 
@@ -1040,6 +1052,7 @@ bool test_bit_exact_prefix_and_spec_parity(OnecatSession sess,
   OnecatGdpStepDesc d_p2 = make_base_desc(
       T1, T2, d_conv_b, d_ssm_b,
       d_out_b + static_cast<size_t>(T1) * out_dim, nullptr);
+  EXPECT_CUDA(drain_default_stream());
   EXPECT_OK(onecat_gdp_forward(sess, &d_p2, stream));
   EXPECT_OK(onecat_stream_sync(stream));
 
@@ -1077,12 +1090,14 @@ bool test_bit_exact_prefix_and_spec_parity(OnecatSession sess,
       cudaMemcpy(d_qsl, qsl_s, 2 * sizeof(int32_t), cudaMemcpyHostToDevice));
   OnecatGdpStepDesc d_sfull =
       make_base_desc(0, TS, d_conv_a, d_ssm_a, d_out_a, nullptr);
+  EXPECT_CUDA(drain_default_stream());
   EXPECT_OK(onecat_gdp_forward(sess, &d_sfull, stream));
   EXPECT_OK(onecat_stream_sync(stream));
   EXPECT_CUDA(
       cudaMemcpy(d_qsl, qsl_s1, 2 * sizeof(int32_t), cudaMemcpyHostToDevice));
   OnecatGdpStepDesc d_sp1 =
       make_base_desc(0, TS1, d_conv_b, d_ssm_b, d_out_b, nullptr);
+  EXPECT_CUDA(drain_default_stream());
   EXPECT_OK(onecat_gdp_forward(sess, &d_sp1, stream));
   EXPECT_OK(onecat_stream_sync(stream));
   EXPECT_CUDA(
@@ -1090,6 +1105,7 @@ bool test_bit_exact_prefix_and_spec_parity(OnecatSession sess,
   OnecatGdpStepDesc d_sp2 = make_base_desc(
       TS1, TS2, d_conv_b, d_ssm_b,
       d_out_b + static_cast<size_t>(TS1) * out_dim, nullptr);
+  EXPECT_CUDA(drain_default_stream());
   EXPECT_OK(onecat_gdp_forward(sess, &d_sp2, stream));
   EXPECT_OK(onecat_stream_sync(stream));
   std::vector<__half> sout_a(static_cast<size_t>(TS) * out_dim);
@@ -1136,6 +1152,7 @@ bool test_bit_exact_prefix_and_spec_parity(OnecatSession sess,
                          cudaMemcpyHostToDevice));
   OnecatGdpStepDesc d_v4 =
       make_base_desc(0, 4, d_conv_a, d_ssm_a, d_out_a, d_out_slots);
+  EXPECT_CUDA(drain_default_stream());
   EXPECT_OK(onecat_gdp_forward(sess, &d_v4, stream));
   EXPECT_OK(onecat_stream_sync(stream));
 
@@ -1372,6 +1389,7 @@ bool benchmark_gdp_point(OnecatSession sess, OnecatStream stream,
   desc.norm_before_gate = false;
   desc.per_channel_norm_weight = true;
 
+  EXPECT_CUDA(drain_default_stream());
   for (int32_t i = 0; i < warmup_iters; ++i) {
     EXPECT_OK(onecat_gdp_forward(sess, &desc, stream));
   }
@@ -1554,6 +1572,7 @@ bool run_wy_vs_seq_case(OnecatSession sess, OnecatStream stream,
   desc.per_channel_norm_weight = true;
 
   // Chunkwise Parallel WY HMMA884 Prefill (with session workspace).
+  EXPECT_CUDA(drain_default_stream());
   EXPECT_OK(onecat_gdp_forward(sess, &desc, stream));
   EXPECT_OK(onecat_stream_sync(stream));
 
@@ -1696,6 +1715,7 @@ bool benchmark_gdp_wy_vs_seq(OnecatSession sess, OnecatStream stream,
   EXPECT_CUDA(cudaMemcpy(d_ssm, h_ssm.data(), h_ssm.size() * 4, cudaMemcpyHostToDevice));
   EXPECT_CUDA(cudaMemcpy(d_slots, h_slots, sizeof(h_slots), cudaMemcpyHostToDevice));
   EXPECT_CUDA(cudaMemcpy(d_qsl, h_qsl, sizeof(h_qsl), cudaMemcpyHostToDevice));
+  EXPECT_CUDA(drain_default_stream());
 
   OnecatGdpStepDesc desc{};
   desc.qkv_raw = d_qkvz;

@@ -10,6 +10,7 @@ use crate::{EngineConfig, ModelConfig};
 pub(crate) struct LanePolicy {
     pub nvlink_full_mesh: bool,
     pub compact: bool,
+    pub enabled: bool,
 }
 
 impl LanePolicy {
@@ -28,7 +29,13 @@ impl LanePolicy {
         let resolve = |cfg: &EngineConfig| {
             PrefillLanePlan::resolve_for_plan(cfg, gpu, model, self.nvlink_full_mesh, free_bytes)
         };
-        let plan = resolve(&cfg);
+        let mut plan = resolve(&cfg);
+        if !self.enabled {
+            if config.pp_size <= 1 {
+                plan.disable("--no-prefill-lane: every prompt is prefilled on the main stream");
+            }
+            return plan;
+        }
         let cap = DEFAULT_CHUNK_RESTRICTED.max(plan.chunk_restricted);
         if !self.compact || !plan.enabled || plan.chunk_full <= cap {
             return plan;

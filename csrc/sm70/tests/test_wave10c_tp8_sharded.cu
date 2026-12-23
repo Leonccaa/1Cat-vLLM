@@ -97,6 +97,13 @@ inline uint8_t rand_fp8_byte(XorShift64& rng) {
   return static_cast<uint8_t>(sign | (exp << 3) | man);
 }
 
+// The test fills and clears device buffers with cudaMemcpy / cudaMemset on the legacy
+// default stream; a memset or a pageable upload can return before the device has executed it.
+// The session compute stream is non-blocking and does not wait for the default stream, so a
+// kernel launched on it can run before such a write lands: it reads stale input or has its
+// output overwritten. Called before every library call that follows default-stream writes.
+cudaError_t drain_default_stream() { return cudaDeviceSynchronize(); }
+
 struct DevBuf {
   void* ptr = nullptr;
   size_t bytes = 0;
@@ -190,6 +197,7 @@ bool test_t1_wo_ab_coal32(OnecatSession sess, OnecatStream stream) {
                       cudaMemcpyHostToDevice));
   CHECK_CU(cudaMemcpy(d_s2.ptr, h_s2.data(), h_s2.size() * 4,
                       cudaMemcpyHostToDevice));
+  CHECK_CU(drain_default_stream());
   CHECK_OK(onecat_moe_fp8_qpn8_prepack(d_w1_raw.ptr, d_w1_qpn.ptr, 1, N1, K1,
                                        stream));
   CHECK_OK(onecat_moe_fp8_qpn8_prepack(d_w2_raw.ptr, d_w2_qpn.ptr, 1, N2, N1,
@@ -251,6 +259,7 @@ bool test_t1_wo_ab_coal32(OnecatSession sess, OnecatStream stream) {
       return true;
     };
 
+    CHECK_CU(drain_default_stream());
     if (!run_got()) return false;
     CHECK_OK(onecat_stream_sync(stream));
     OnecatGraphCache gc = nullptr;
@@ -373,6 +382,7 @@ bool test_t2_dspark_draft_attn(OnecatSession sess, OnecatStream stream) {
     desc.max_position = MAX_POS;
     desc.softmax_scale = scale;
 
+    CHECK_CU(drain_default_stream());
     CHECK_OK(onecat_spec_draft_attn_invrope_fp16(sess, &desc, stream));
     CHECK_OK(onecat_stream_sync(stream));
     OnecatGraphCache gc = nullptr;
@@ -521,6 +531,7 @@ bool test_t3_markov_5step(OnecatSession sess, OnecatStream stream) {
   md.vocab_start = 0;
   md.rank_dim = RD;
 
+  CHECK_CU(drain_default_stream());
   CHECK_OK(onecat_spec_markov_multi_step_bf16(&md, stream));
   CHECK_OK(onecat_stream_sync(stream));
 
@@ -664,6 +675,7 @@ bool run_8gpu_suite() {
         cudaMemcpy(didx_r.ptr, h_idx.data(), h_idx.size(), cudaMemcpyHostToDevice);
         cudaMemcpy(dsidx.ptr, h_sidx.data(), h_sidx.size() * 4, cudaMemcpyHostToDevice);
         cudaMemcpy(dqnw.ptr, h_qnw.data(), 1280 * 2, cudaMemcpyHostToDevice);
+        drain_default_stream();
         onecat_moe_fp8_qpn8_prepack(dwqa_r.ptr, dwqa.ptr, 1, 1280, 5120, stream[r]);
         onecat_moe_fp8_qpn8_prepack(dwkv_r.ptr, dwkv.ptr, 1, 512, 5120, stream[r]);
         onecat_moe_fp8_qpn8_prepack(dwqb_r.ptr, dwqb.ptr, 1, 4096, 1280, stream[r]);
@@ -674,6 +686,7 @@ bool run_8gpu_suite() {
           for (int m : {1, 6, 8}) {
             cudaMemcpy(dx.ptr, h_x.data(), static_cast<size_t>(m) * 5120 * 2,
                        cudaMemcpyHostToDevice);
+            drain_default_stream();
             bar.wait();
             auto run_tp8 = [&]() -> OnecatStatus {
               return onecat_dense_fp8_qpn8_qkv_chain_sharded_m8(
@@ -864,12 +877,14 @@ bool run_8gpu_suite() {
           cudaMemcpy(dsgu.ptr, h_sgu.data(), h_sgu.size() * 4, cudaMemcpyHostToDevice);
           cudaMemcpy(drw.ptr, h_rw.data(), h_rw.size() * 2, cudaMemcpyHostToDevice);
           cudaMemcpy(dbias.ptr, h_bias.data(), E * 4, cudaMemcpyHostToDevice);
+          drain_default_stream();
           onecat_moe_fp8_qpn8_prepack(dgu_r.ptr, dgu.ptr, 1, 2 * I_SH, H, stream[r]);
           onecat_stream_sync(stream[r]);
 
           for (int m : {1, 5, 6, 8}) {
             cudaMemcpy(dx.ptr, h_x.data(), static_cast<size_t>(m) * H * 2,
                        cudaMemcpyHostToDevice);
+            drain_default_stream();
             OnecatMoeRouterSqrtSpDesc rt_ref{};
             rt_ref.x_fp16 = dx.ptr;
             rt_ref.w_fp16 = drw.ptr;
@@ -1043,12 +1058,14 @@ bool run_8gpu_suite() {
         }
         cudaMemcpy(dw_r.ptr, h_w.data(), h_w.size(), cudaMemcpyHostToDevice);
         cudaMemcpy(ds.ptr, h_s.data(), h_s.size() * 4, cudaMemcpyHostToDevice);
+        drain_default_stream();
         onecat_moe_fp8_qpn8_prepack(dw_r.ptr, dw.ptr, 1, N, K, stream[r]);
         onecat_stream_sync(stream[r]);
 
         for (int m : {1, 6, 8}) {
           cudaMemcpy(da.ptr, h_a.data(), static_cast<size_t>(m) * K * 2,
                      cudaMemcpyHostToDevice);
+          drain_default_stream();
           auto run_tp8 = [&]() -> OnecatStatus {
             return onecat_dense_fp8_qpn8_sharded_ag_m8(
                 sess[r], comm[r], da.ptr, dw.ptr,
@@ -1176,6 +1193,7 @@ bool run_8gpu_suite() {
         for (int m : {1, 6, 8}) {
           cudaMemcpy(dx.ptr, h_x.data(), static_cast<size_t>(m) * 5120 * 2,
                      cudaMemcpyHostToDevice);
+          drain_default_stream();
           bar.wait();
           if (onecat_dense_fp16_compressor_sharded_m8(
                   sess[r], comm[r], dx.ptr, dwkv.ptr, dwg.ptr,
@@ -1290,6 +1308,7 @@ bool run_8gpu_suite() {
         d_opo.alloc(16u * 4 * 4); d_opo.zero();
         d_oc.alloc(16u * 16 * 4); d_oc.zero();
         d_ws.alloc(2u * 1024u * 1024u); d_ws.zero();
+        drain_default_stream();
 
         for (bool is_fp32 : {false, true}) {
           for (int m : {6, 10}) {

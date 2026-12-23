@@ -126,6 +126,13 @@ float max_abs_diff_f32(const std::vector<float>& a, const std::vector<float>& b)
   return m;
 }
 
+// The test fills and clears device buffers with cudaMemcpy / cudaMemset on the legacy
+// default stream; a memset or a pageable upload can return before the device has executed it.
+// The session compute stream is non-blocking and does not wait for the default stream, so a
+// kernel launched on it can run before such a write lands: it reads stale input or has its
+// output overwritten. Called before every library call that follows default-stream writes.
+cudaError_t drain_default_stream() { return cudaDeviceSynchronize(); }
+
 // ============================================================================
 // Test 1: Balanced Shared_GU(SK=2) + Router(SK=5) + Fused TopK/Plan/ShSwiGLU
 // ============================================================================
@@ -186,6 +193,7 @@ bool test_shared_gu_router_case(OnecatSession sess, OnecatStream stream, int E,
                       cudaMemcpyHostToDevice));
   CHECK_CU(cudaMemcpy(d_rb.ptr, h_rb.data(), h_rb.size() * 4,
                       cudaMemcpyHostToDevice));
+  CHECK_CU(drain_default_stream());
   CHECK_OK(onecat_moe_fp8_qpn8_prepack(d_gu_raw.ptr, d_gu_qpn.ptr, 1, gu_n, H,
                                        stream));
   CHECK_OK(onecat_stream_sync(stream));
@@ -259,6 +267,7 @@ bool test_shared_gu_router_case(OnecatSession sess, OnecatStream stream, int E,
       return true;
     };
 
+    CHECK_CU(drain_default_stream());
     if (!run_fused()) return false;
     CHECK_OK(onecat_stream_sync(stream));
 
@@ -442,6 +451,7 @@ bool test_moe_fused_shared_w13_ks4(OnecatSession sess, OnecatStream stream) {
   p13.num_experts = E;
   p13.n_rows = 2 * I;
   p13.k_cols = H;
+  CHECK_CU(drain_default_stream());
   CHECK_OK(onecat_moe_mxfp4_qpn_prepack(sess, &p13, stream));
 
   OnecatMoeMxfp4PrepackDesc p2 = p13;
@@ -490,6 +500,7 @@ bool test_moe_fused_shared_w13_ks4(OnecatSession sess, OnecatStream stream) {
     CHECK_CU(cudaMemcpy(d_perm.ptr, h_perm.data(), S * 4, cudaMemcpyHostToDevice));
     CHECK_CU(cudaMemcpy(d_gids.ptr, h_gids.data(), ng_max * 4, cudaMemcpyHostToDevice));
     CHECK_CU(cudaMemcpy(d_goff.ptr, h_goff.data(), (ng_max + 1) * 4, cudaMemcpyHostToDevice));
+    CHECK_CU(drain_default_stream());
 
     // Compute reference d_sh = shared_down(d_sh_mid) via dense_linear_ex.
     const void* dn_w[1] = {d_dn_qpn.ptr};
@@ -686,6 +697,7 @@ bool test_fp8_chain2_case(OnecatSession sess, OnecatStream stream, int K1,
   CHECK_CU(cudaMemcpy(d_s1.ptr, h_s1.data(), h_s1.size() * 4, cudaMemcpyHostToDevice));
   CHECK_CU(cudaMemcpy(d_w2r.ptr, h_w2.data(), h_w2.size(), cudaMemcpyHostToDevice));
   CHECK_CU(cudaMemcpy(d_s2.ptr, h_s2.data(), h_s2.size() * 4, cudaMemcpyHostToDevice));
+  CHECK_CU(drain_default_stream());
   CHECK_OK(onecat_moe_fp8_qpn8_prepack(d_w1r.ptr, d_w1q.ptr, 1, N1, K1, stream));
   CHECK_OK(onecat_moe_fp8_qpn8_prepack(d_w2r.ptr, d_w2q.ptr, 1, N2, N1, stream));
   CHECK_OK(onecat_stream_sync(stream));
@@ -744,6 +756,7 @@ bool test_fp8_chain2_case(OnecatSession sess, OnecatStream stream, int K1,
       return true;
     };
 
+    CHECK_CU(drain_default_stream());
     if (!run_fused()) return false;
     CHECK_OK(onecat_stream_sync(stream));
 
@@ -871,6 +884,7 @@ bool test_dspark_ctx_3l(OnecatSession sess, OnecatStream stream) {
     CHECK_CU(cudaMemcpy(d_wr[li].ptr, hw.data(), hw.size(), cudaMemcpyHostToDevice));
     CHECK_CU(cudaMemcpy(d_wscl[li].ptr, hs.data(), hs.size() * 4, cudaMemcpyHostToDevice));
     CHECK_CU(cudaMemcpy(d_kvn[li].ptr, hkvn.data(), hkvn.size() * 2, cudaMemcpyHostToDevice));
+    CHECK_CU(drain_default_stream());
     CHECK_OK(onecat_moe_fp8_qpn8_prepack(d_wr[li].ptr, d_wq[li].ptr, 1, D, K, stream));
   }
   CHECK_OK(onecat_stream_sync(stream));
@@ -956,6 +970,7 @@ bool test_dspark_ctx_3l(OnecatSession sess, OnecatStream stream) {
     return true;
   };
 
+  CHECK_CU(drain_default_stream());
   if (!run_ref() || !run_fused()) return false;
   CHECK_OK(onecat_stream_sync(stream));
 
@@ -979,6 +994,7 @@ bool test_dspark_ctx_3l(OnecatSession sess, OnecatStream stream) {
   for (int li = 0; li < 3; ++li) {
     CHECK_CU(cudaMemset(d_ring_got[li].ptr, 0, ring_elems * 2));
   }
+  CHECK_CU(drain_default_stream());
   CHECK_OK(onecat_spec_ctx_prep_ring_multi_fp16(
       same_kv, kv_nw_3l, ring_3l, static_cast<const float*>(d_cs.ptr),
       static_cast<const int32_t*>(d_slots.ptr),
@@ -1084,6 +1100,7 @@ bool test_fp8_qkv_chain(OnecatSession sess, OnecatStream stream, bool has_idx) {
   CHECK_CU(cudaMemcpy(d_qbs.ptr, s_qb.data(), s_qb.size() * 4, cudaMemcpyHostToDevice));
   CHECK_CU(cudaMemcpy(d_ixr.ptr, h_ix.data(), h_ix.size(), cudaMemcpyHostToDevice));
   CHECK_CU(cudaMemcpy(d_ixs.ptr, s_ix.data(), s_ix.size() * 4, cudaMemcpyHostToDevice));
+  CHECK_CU(drain_default_stream());
   CHECK_OK(onecat_moe_fp8_qpn8_prepack(d_qar.ptr, d_qaq.ptr, 1, QL, H, stream));
   CHECK_OK(onecat_moe_fp8_qpn8_prepack(d_kvr.ptr, d_kvq.ptr, 1, KVL, H, stream));
   CHECK_OK(onecat_moe_fp8_qpn8_prepack(d_qbr.ptr, d_qbq.ptr, 1, QO, QL, stream));
@@ -1094,6 +1111,7 @@ bool test_fp8_qkv_chain(OnecatSession sess, OnecatStream stream, bool has_idx) {
     std::vector<half> h_x(static_cast<size_t>(m) * H);
     for (auto& v : h_x) v = __float2half_rn(rng.uniform(-0.8f, 0.8f));
     CHECK_CU(cudaMemcpy(d_x.ptr, h_x.data(), h_x.size() * 2, cudaMemcpyHostToDevice));
+    CHECK_CU(drain_default_stream());
 
     const void* p1_w[2] = {d_qaq.ptr, d_kvq.ptr};
     const void* p1_s[2] = {d_qas.ptr, d_kvs.ptr};

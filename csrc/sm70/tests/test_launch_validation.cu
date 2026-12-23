@@ -195,6 +195,9 @@ void test_markov_multi_step(OnecatSession session) {
     desc.full_vocab = kVocab;
     desc.vocab_start = 0;
     desc.rank_dim = kRank;
+    // The uploads and memsets above run on the default stream and may still be in flight; the
+    // non-blocking session stream does not wait for them.
+    CHECK(cudaDeviceSynchronize() == cudaSuccess, "cudaDeviceSynchronize");
     const OnecatStatus status = onecat_spec_markov_multi_step_bf16(&desc, stream);
     CHECK(status == ONECAT_OK, "onecat_spec_markov_multi_step_bf16");
     CHECK(onecat_stream_sync(stream) == ONECAT_OK, "markov stream sync");

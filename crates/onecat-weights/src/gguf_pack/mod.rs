@@ -9,19 +9,22 @@ use std::path::Path;
 use std::time::Instant;
 
 use anyhow::{Context, Result, bail};
-use serde_json::{Map, Value, json};
+use serde_json::json;
 use tracing::info;
 
 use crate::auto_pack::PackSummary;
 use crate::gguf::{GgufSource, GgufValue};
+use crate::gguf_mmproj::MmprojSource;
 use crate::onecw_writer::{OnecwWriteStats, OnecwWriter};
 use crate::pack_dflash2::{
     detect_dflash2_source, detect_dmtp_source, pack_dflash2_replicated_phase,
     pack_dflash2_sharded_phase, pack_dmtp_replicated_phase, pack_dmtp_sharded_phase,
 };
 use crate::pack_ops::copy_hf_aux_files;
+use crate::pack_vision::pack_vision_tensors_to_writers;
 use crate::source::{SourceDtype, WeightSource};
 
+mod config_json;
 #[cfg(test)]
 mod tests;
 mod tokenizer;
@@ -31,6 +34,8 @@ mod tokenizer_tests;
 mod writer;
 mod writer_hybrid;
 
+pub use config_json::synthesize_gguf_config_json;
+use config_json::write_gguf_config_json;
 pub use tokenizer::{
     GGUF_TOKENIZER_SCHEMA_VERSION, detect_stale_gguf_tokenizer_pack,
     is_gguf_pack_tokenizer_current, synthesize_gguf_tokenizer_json,
@@ -100,7 +105,39 @@ pub fn pack_gguf_to_onecw_with_dflash2(
     dedup_replicated: bool,
     dflash2_dir: Option<&Path>,
 ) -> Result<PackSummary> {
+    let sidecars = GgufPackSidecars {
+        dflash2_dir,
+        mmproj: None,
+    };
+    pack_gguf_to_onecw_with_sidecars(
+        gguf_path,
+        out_dir,
+        tp_size,
+        pp_size,
+        dedup_replicated,
+        sidecars,
+    )
+}
+
+/// Optional files packed with a GGUF backbone: a DFlash2 / DMTP drafter and a llama.cpp
+/// `mmproj-*.gguf` vision projector (emitted as replicated FP16 `visual.*` tensors).
+#[derive(Debug, Clone, Copy, Default)]
+pub struct GgufPackSidecars<'a> {
+    pub dflash2_dir: Option<&'a Path>,
+    pub mmproj: Option<&'a Path>,
+}
+
+/// Variant of `pack_gguf_to_onecw` embedding the optional [`GgufPackSidecars`].
+pub fn pack_gguf_to_onecw_with_sidecars(
+    gguf_path: &Path,
+    out_dir: &Path,
+    tp_size: usize,
+    pp_size: usize,
+    dedup_replicated: bool,
+    sidecars: GgufPackSidecars<'_>,
+) -> Result<PackSummary> {
     let t0 = Instant::now();
+    let dflash2_dir = sidecars.dflash2_dir;
     if !matches!(tp_size, 1 | 2 | 4 | 8) {
         bail!("tp_size must be 1, 2, 4, or 8 (got {tp_size})");
     }
@@ -112,6 +149,10 @@ pub fn pack_gguf_to_onecw_with_dflash2(
 
     let src = GgufSource::open(gguf_path)?;
     let spec = extract_gguf_spec(&src, tp_size)?;
+    let mmproj = sidecars
+        .mmproj
+        .map(|p| MmprojSource::open_for_text(p, &spec.gguf_arch, spec.hidden_size))
+        .transpose()?;
     #[derive(Clone, Copy, PartialEq, Eq)]
     enum DraftKind {
         None,
@@ -143,6 +184,7 @@ pub fn pack_gguf_to_onecw_with_dflash2(
         experts = spec.num_experts,
         tp = tp_size,
         has_draft = draft_kind != DraftKind::None,
+        has_vision = mmproj.is_some(),
         "packing GGUF weights to native .1cw in pure Rust"
     );
 
@@ -190,6 +232,9 @@ pub fn pack_gguf_to_onecw_with_dflash2(
             DraftKind::None => {}
         }
     }
+    if let Some(ref mm) = mmproj {
+        pack_vision_tensors_to_writers(mm, &mut writers, tp_size, dedup_replicated)?;
+    }
     for w in &mut writers {
         w.finish_replicated_phase()?;
     }
@@ -235,7 +280,7 @@ pub fn pack_gguf_to_onecw_with_dflash2(
         .unwrap_or_default();
     let copied_tok_cfg = copied.iter().any(|f| f == "tokenizer_config.json");
     let copied_tok_json = copied.iter().any(|f| f == "tokenizer.json");
-    write_gguf_config_json(out_dir, &spec)?;
+    write_gguf_config_json(out_dir, &spec, src.metadata(), mmproj.as_ref())?;
     let tok_pre = tokenizer::maybe_write_gguf_tokenizer_files(
         out_dir,
         src.metadata(),
@@ -268,6 +313,8 @@ pub fn pack_gguf_to_onecw_with_dflash2(
         "lm_head_sharded": spec.lm_head_sharded,
         "has_mtp": has_mtp,
         "has_dflash2": has_dflash2,
+        "has_vision": mmproj.is_some(),
+        "mmproj": mmproj.as_ref().map(|m| m.path().display().to_string()),
         "total_disk_bytes": total_disk_bytes,
         "elapsed_s": (elapsed_s * 1000.0).round() / 1000.0,
     });
@@ -659,114 +706,4 @@ pub(super) fn can_pack_native_gguf(
     let tag = dtype.onecw_gguf_dtype_str()?;
     let blk = dtype.block_elements();
     (col_start.is_multiple_of(blk) && col_count.is_multiple_of(blk)).then_some(tag)
-}
-
-/// Read-only GGUF metadata inspection that synthesizes HuggingFace `config.json` in memory
-/// without writing any `.1cw` pack files or loading tensor payloads (used by `onecat plan`).
-pub fn synthesize_gguf_config_json(gguf_path: &Path, tp_size: usize) -> Result<Value> {
-    if !matches!(tp_size, 1 | 2 | 4 | 8) {
-        bail!("tp_size must be 1, 2, 4, or 8 (got {tp_size})");
-    }
-    let src = GgufSource::open(gguf_path)?;
-    let spec = extract_gguf_spec(&src, tp_size)?;
-    Ok(build_gguf_config_json(&spec))
-}
-
-fn build_gguf_config_json(spec: &GgufModelSpec) -> Value {
-    let mut obj = Map::new();
-    obj.insert("architectures".into(), json!([spec.hf_arch]));
-    obj.insert("model_type".into(), json!(spec.model_type));
-    obj.insert("gguf_architecture".into(), json!(spec.gguf_arch));
-    obj.insert("vocab_size".into(), json!(spec.vocab_size));
-    obj.insert("hidden_size".into(), json!(spec.hidden_size));
-    obj.insert("intermediate_size".into(), json!(spec.intermediate_size));
-    obj.insert("num_hidden_layers".into(), json!(spec.num_layers));
-    obj.insert("num_attention_heads".into(), json!(spec.num_heads));
-    obj.insert("num_key_value_heads".into(), json!(spec.num_kv_heads));
-    obj.insert("head_dim".into(), json!(spec.head_dim));
-    obj.insert("rms_norm_eps".into(), json!(spec.rms_norm_eps));
-    obj.insert("rope_theta".into(), json!(spec.rope_theta));
-    obj.insert(
-        "partial_rotary_factor".into(),
-        json!(spec.partial_rotary_factor),
-    );
-    obj.insert(
-        "max_position_embeddings".into(),
-        json!(spec.max_position_embeddings),
-    );
-    obj.insert("tie_word_embeddings".into(), json!(!spec.has_output_weight));
-    obj.insert("attn_output_gate".into(), json!(spec.attn_output_gate));
-    obj.insert("layer_types".into(), json!(spec.layer_types));
-    obj.insert("torch_dtype".into(), json!("float16"));
-    if spec.num_experts > 0 {
-        obj.insert("num_experts".into(), json!(spec.num_experts));
-        obj.insert(
-            "num_experts_per_tok".into(),
-            json!(spec.num_experts_per_tok),
-        );
-        obj.insert(
-            "moe_intermediate_size".into(),
-            json!(spec.moe_intermediate_size),
-        );
-        if spec.shared_expert_intermediate_size > 0 {
-            obj.insert(
-                "shared_expert_intermediate_size".into(),
-                json!(spec.shared_expert_intermediate_size),
-            );
-        }
-    }
-    if spec.linear_num_value_heads > 0 {
-        obj.insert(
-            "linear_num_key_heads".into(),
-            json!(spec.linear_num_key_heads),
-        );
-        obj.insert(
-            "linear_num_value_heads".into(),
-            json!(spec.linear_num_value_heads),
-        );
-        obj.insert(
-            "linear_key_head_dim".into(),
-            json!(spec.linear_key_head_dim),
-        );
-        obj.insert(
-            "linear_value_head_dim".into(),
-            json!(spec.linear_value_head_dim),
-        );
-        obj.insert(
-            "linear_conv_kernel_dim".into(),
-            json!(spec.linear_conv_kernel_dim),
-        );
-    }
-    if spec.hc_count > 0 {
-        obj.insert("hc_count".into(), json!(spec.hc_count));
-        obj.insert("hc_lowrank".into(), json!(spec.hc_lowrank));
-    }
-    if let Some(ref qname) = spec.primary_ggml_quant {
-        obj.insert(
-            "quantization_config".into(),
-            json!({
-                "quant_method": "gguf",
-                "ggml_type": qname,
-                "avg_bits_per_weight": (spec.avg_bits_per_weight * 100.0).round() / 100.0,
-            }),
-        );
-    }
-    if let Some(bos) = spec.bos_token_id {
-        obj.insert("bos_token_id".into(), json!(bos));
-    }
-    if spec.eos_token_ids.len() == 1 {
-        obj.insert("eos_token_id".into(), json!(spec.eos_token_ids[0]));
-    } else if !spec.eos_token_ids.is_empty() {
-        obj.insert("eos_token_id".into(), json!(spec.eos_token_ids));
-    }
-    Value::Object(obj)
-}
-
-fn write_gguf_config_json(out_dir: &Path, spec: &GgufModelSpec) -> Result<()> {
-    let val = build_gguf_config_json(spec);
-    fs::write(
-        out_dir.join("config.json"),
-        serde_json::to_vec_pretty(&val)?,
-    )
-    .context("failed to write synthesized config.json from GGUF metadata")
 }

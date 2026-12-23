@@ -27,7 +27,7 @@ pub(super) fn pp_coordinator_loop(
     graph_max_kv_len: i32,
     mtp_steps: usize,
 ) {
-    let _exit_guard = super::single_node_control::CoordinatorExitGuard::new(&shared);
+    let exit_guard = super::single_node_control::CoordinatorExitGuard::new(&shared);
     let vocab_size = pp_coord.vocab_size();
     let mut total_prompt_tokens = 0u64;
     let mut total_completion_tokens = 0u64;
@@ -444,9 +444,22 @@ pub(super) fn pp_coordinator_loop(
         );
     }
 
-    let aborted = scheduler.abort_all_requests();
-    if aborted > 0 {
-        error!(aborted, "aborted in-flight PP requests on coordinator exit");
-    }
-    pp_coord.shutdown();
+    end_pp_coordinator(&exit_guard, || {
+        let aborted = scheduler.abort_all_requests();
+        if aborted > 0 {
+            error!(aborted, "aborted in-flight PP requests on coordinator exit");
+        }
+        pp_coord.shutdown();
+    });
+}
+
+/// The end of the coordinator loop. It is marked as ended before its teardown, as in the
+/// single-process loop: a coordinator that failed and then hangs in the teardown of its stage is
+/// seen as dead by the server, and the engine shutdown counts it as a failure.
+pub(super) fn end_pp_coordinator(
+    exit_guard: &super::single_node_control::CoordinatorExitGuard<'_>,
+    teardown: impl FnOnce(),
+) {
+    exit_guard.mark_exited_and_drain();
+    teardown();
 }

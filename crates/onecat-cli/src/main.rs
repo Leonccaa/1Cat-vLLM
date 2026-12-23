@@ -80,6 +80,7 @@ async fn main() -> Result<()> {
             dflash2_dir,
             dspark_dir,
             embed_from,
+            mmproj,
             qpn2,
             no_dedup_replicated,
             refresh_tokenizer,
@@ -93,6 +94,7 @@ async fn main() -> Result<()> {
             dflash2_dir,
             dspark_dir,
             embed_from,
+            mmproj,
             qpn2,
             dedup_replicated: !no_dedup_replicated,
             refresh_tokenizer,
@@ -178,6 +180,7 @@ async fn main() -> Result<()> {
             dflash2_dir,
             dspark_dir,
             embed_from,
+            mmproj,
             tp,
             pp,
             devices,
@@ -201,6 +204,7 @@ async fn main() -> Result<()> {
                 dflash2_dir,
                 dspark_dir,
                 embed_from,
+                mmproj,
                 prepack_qpn2: true,
             };
             let pre = preflight_model_and_overlays(&PreflightInput {
@@ -244,6 +248,7 @@ async fn main() -> Result<()> {
             dflash2_dir,
             dspark_dir,
             embed_from,
+            mmproj,
             model,
             tp,
             pp,
@@ -287,6 +292,7 @@ async fn main() -> Result<()> {
                 dflash2_dir,
                 dspark_dir,
                 embed_from,
+                mmproj,
                 prepack_qpn2: !no_repack_qpn2,
             };
             let pre = preflight_model_and_overlays(&PreflightInput {
@@ -391,6 +397,7 @@ async fn main() -> Result<()> {
             dflash2_dir,
             dspark_dir,
             embed_from,
+            mmproj,
             model,
             served_name,
             tp,
@@ -444,6 +451,7 @@ async fn main() -> Result<()> {
                 dflash2_dir,
                 dspark_dir,
                 embed_from,
+                mmproj,
                 prepack_qpn2: !no_repack_qpn2,
             };
             let pre = preflight_model_and_overlays(&PreflightInput {

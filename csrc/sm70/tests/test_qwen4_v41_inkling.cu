@@ -61,6 +61,13 @@ int g_failures = 0;
     }                                                                        \
   } while (0)
 
+// The test fills and clears device buffers with cudaMemcpy / cudaMemset on the legacy
+// default stream; a memset or a pageable upload can return before the device has executed it.
+// The session compute stream is non-blocking and does not wait for the default stream, so a
+// kernel launched on it can run before such a write lands: it reads stale input or has its
+// output overwritten. Called before every library call that follows default-stream writes.
+cudaError_t drain_default_stream() { return cudaDeviceSynchronize(); }
+
 inline half f32_to_h(float x) { return __float2half_rn(x); }
 inline double h_to_f64(half h) { return static_cast<double>(__half2float(h)); }
 inline uint16_t h_to_u16(half h) {
@@ -3072,6 +3079,7 @@ bool test_mla_dcp_int8_ring_pruning(OnecatSession sess, OnecatStream stream,
   __half* d_dummy_q = nullptr;
   cudaMalloc(&d_dummy_q, static_cast<size_t>(kTotalTok) * kLocalH * 512 * sizeof(__half));
   cudaMemset(d_dummy_q, 0, static_cast<size_t>(kTotalTok) * kLocalH * 512 * sizeof(__half));
+  CHECK_COND(drain_default_stream() == cudaSuccess, "drain default stream");
   OnecatMlaPrepDesc ref_prep{};
   ref_prep.q_inout = d_dummy_q;
   ref_prep.kv_raw_fp16 = d_win_raw;
@@ -3600,6 +3608,7 @@ bool test_mla_dcp_int8_p2p_multigpu(int32_t dev_count) {
     cudaMemcpy(d_ss[r], h_ss.data(), h_ss.size() * sizeof(int32_t), cudaMemcpyHostToDevice);
     cudaMemcpy(d_pos[r], h_pos.data(), h_pos.size() * sizeof(int32_t), cudaMemcpyHostToDevice);
     cudaMemcpy(d_tk[r], h_tk.data(), h_tk.size() * sizeof(int32_t), cudaMemcpyHostToDevice);
+    CHECK_COND(drain_default_stream() == cudaSuccess, "drain default stream");
   }
 
   std::atomic<int> err_flag{0};

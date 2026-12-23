@@ -45,6 +45,8 @@ pub use self::pd_ctrl::{PdClusterTransferReport, PdClusterTransport};
 #[allow(unused_imports)]
 pub(crate) use self::wire::{PpStepResult, PpStepWire, PrefixControlDelta, widest_draft_count};
 
+use crate::engine::teardown_watchdog::TeardownWatchdog;
+
 use self::block_table_sync::SlotBlockTableSync;
 use self::stage_worker::LocalPpStagePool;
 use self::wire::{
@@ -296,9 +298,7 @@ pub fn run_pp_worker_with_scheduler_config(
         reader_aborted || loop_err.is_some() || worker_failed.load(Ordering::Acquire);
     // Bound teardown on BOTH abnormal exit (5s) and TAG_SHUTDOWN (10s) so an in-flight
     // peer IB send (`ncclSend` -> dead downstream stage) can never hang `pool.shutdown()`.
-    let exit_code = i32::from(abnormal_exit);
-    let timeout_secs = if abnormal_exit { 5 } else { 10 };
-    spawn_teardown_watchdog(pp_stage, timeout_secs, exit_code);
+    let _stays_armed = TeardownWatchdog::for_exit(pp_stage, abnormal_exit);
     if reader_aborted {
         pool.abort_ib_recv("PP worker reader stopped");
     }
@@ -315,22 +315,6 @@ pub fn run_pp_worker_with_scheduler_config(
         bail!("PP stage {pp_stage} worker exited after step execution error");
     }
     Ok(())
-}
-
-/// Ends the process with `exit_code` if it is still alive `timeout_secs` from now.
-fn spawn_teardown_watchdog(pp_stage: usize, timeout_secs: u64, exit_code: i32) {
-    let _ = std::thread::Builder::new()
-        .name(format!("onecat-pp{pp_stage}-exit-wd"))
-        .spawn(move || {
-            std::thread::sleep(Duration::from_secs(timeout_secs));
-            error!(
-                pp_stage,
-                timeout_secs, "PP stage teardown timed out; forcing process exit to release VRAM"
-            );
-            // Not `std::process::exit`: the teardown may be stuck inside the driver, and the exit
-            // handlers of the CUDA runtime would wait for it.
-            onecat_ops::host::exit_without_handlers(exit_code);
-        });
 }
 
 /// Prevents 62 GiB host page-cache LRU thrashing when 4 TP ranks stream ~70 GiB total:
@@ -408,6 +392,3 @@ fn host_mem_total_gib() -> u64 {
     }
     0
 }
-
-#[cfg(test)]
-mod exit_watchdog_tests;

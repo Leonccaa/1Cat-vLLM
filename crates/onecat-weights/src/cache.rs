@@ -76,7 +76,11 @@ fn hash_source(path: &Path, h: &mut Fnv1a128) -> Result<()> {
 /// Include every overlay in its role, using the same cheap fingerprint as the main weights.
 pub(crate) fn pack_tag(base: &str, opts: &HfPackOptions) -> Result<String> {
     let sources = [&opts.dflash2_dir, &opts.dspark_dir, &opts.embed_from];
-    if sources.iter().all(|p| p.is_none()) && opts.dedup_replicated && opts.layer_split.is_none() {
+    if sources.iter().all(|p| p.is_none())
+        && opts.mmproj.is_none()
+        && opts.dedup_replicated
+        && opts.layer_split.is_none()
+    {
         // Preserve the original cache identity for ordinary packs without overlays.
         return Ok(if opts.prepack_qpn2 {
             format!("{base}_{:016x}", fnv1a_64(b"|||1"))
@@ -95,6 +99,14 @@ pub(crate) fn pack_tag(base: &str, opts: &HfPackOptions) -> Result<String> {
             h.update_lp(path.as_os_str().as_encoded_bytes());
             hash_source(&path, &mut h)?;
         }
+    }
+    // Hashed only when present, so packs without a vision projector keep their identity.
+    if let Some(path) = &opts.mmproj {
+        let path = fs::canonicalize(path)
+            .with_context(|| format!("cannot resolve --mmproj '{}'", path.display()))?;
+        h.update(b"mmproj\0");
+        h.update_lp(path.as_os_str().as_encoded_bytes());
+        hash_source(&path, &mut h)?;
     }
     Ok(format!("{base}_{:032x}", h.0))
 }

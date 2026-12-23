@@ -707,6 +707,7 @@ fn compact_lane_preserves_wider_restricted_chunks_and_explicit_small_caps() {
     let policy = crate::lane_policy::LanePolicy {
         nvlink_full_mesh: true,
         compact: true,
+        enabled: true,
     };
     let plan = policy.resolve(&cfg, gpu, &model, 4096, 16 * GIB);
     assert!(plan.enabled);

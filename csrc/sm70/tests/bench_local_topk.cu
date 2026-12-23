@@ -157,6 +157,9 @@ int run_topk(Device& dev, int device, int vocab, int rows, int top_k, const std:
   CHECK_CU(cudaMemcpy(d_logits, c.logits.data(), c.logits.size() * 2, cudaMemcpyHostToDevice));
   CHECK_CU(cudaMemcpy(d_probe_ids, c.probe_ids.data(), rows * 4, cudaMemcpyHostToDevice));
   CHECK_CU(cudaMemcpy(d_temps, temps.data(), rows * 4, cudaMemcpyHostToDevice));
+  // A copy from pageable memory returns once the data is staged; the DMA may still be running
+  // while the call under test launches on its own non-blocking stream.
+  CHECK_CU(cudaDeviceSynchronize());
   const auto launch = [&]() {
     OnecatLocalTopkDesc t{};
     t.logits = d_logits;

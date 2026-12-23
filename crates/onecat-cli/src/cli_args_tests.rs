@@ -56,6 +56,7 @@ fn cli_phase1_commercial_defaults_and_flags_parse() {
         "--hicache-gb",
         "32.5",
         "--no-spec-dynamic",
+        "--no-prefill-lane",
         "--otel-endpoint",
         "http://127.0.0.1:4318/v1/traces",
         "--max-concurrency",
@@ -68,10 +69,13 @@ fn cli_phase1_commercial_defaults_and_flags_parse() {
             no_spec_dynamic,
             otel_endpoint,
             max_concurrency,
+            scheduler,
             ..
         } => {
             assert_eq!(hicache_gb, Some(32.5));
             assert!(no_spec_dynamic);
+            assert!(scheduler.no_prefill_lane);
+            assert!(!scheduler.into_policy_config().unwrap().prefill_lane);
             assert_eq!(
                 otel_endpoint.as_deref(),
                 Some("http://127.0.0.1:4318/v1/traces")
@@ -483,4 +487,93 @@ fn pd_disaggregation_serve_and_router_flags_parse_cleanly() {
     assert_eq!(prefill, vec!["http://127.0.0.1:18001".to_string()]);
     assert_eq!(decode, vec!["http://127.0.0.1:18002".to_string()]);
     assert_eq!(port, 18000);
+}
+
+#[test]
+fn mmproj_flag_parses_on_every_packing_subcommand() {
+    let mm = || Some(PathBuf::from("/m/mmproj-F16.gguf"));
+    let parse = |sub: &str, extra: &[&str]| {
+        let mut args = vec!["onecat", sub, "--model", "/m/q.gguf"];
+        args.extend_from_slice(extra);
+        args.extend_from_slice(&["--mmproj", "/m/mmproj-F16.gguf"]);
+        Cli::try_parse_from(args).unwrap().command
+    };
+    assert!(matches!(parse("serve", &[]), Commands::Serve { mmproj, .. } if mmproj == mm()));
+    assert!(matches!(parse("bench", &[]), Commands::Bench { mmproj, .. } if mmproj == mm()));
+    assert!(matches!(parse("plan", &[]), Commands::Plan { mmproj, .. } if mmproj == mm()));
+    assert!(matches!(
+        parse("pack", &["--out", "/p"]),
+        Commands::Pack { mmproj, .. } if mmproj == mm()
+    ));
+    let none = Cli::try_parse_from(["onecat", "serve", "--model", "/m/q.gguf"]).unwrap();
+    assert!(matches!(none.command, Commands::Serve { mmproj: None, .. }));
+}
+
+/// Parses `onecat <command> --model m <extra...>` and returns the resolved scheduler policy.
+fn scheduler_policy_of(
+    command: &str,
+    extra: &[&str],
+) -> anyhow::Result<onecat_plan::SchedulerPolicyConfig> {
+    let args = ["onecat", command, "--model", "m"]
+        .into_iter()
+        .chain(extra.iter().copied());
+    match Cli::try_parse_from(args)?.command {
+        Commands::Serve { scheduler, .. }
+        | Commands::Plan { scheduler, .. }
+        | Commands::Bench { scheduler, .. } => scheduler.into_policy_config(),
+        other => panic!("expected a command with scheduler flags, got {other:?}"),
+    }
+}
+
+#[test]
+fn short_prompt_flags_are_off_by_default_and_parse_on_every_scheduler_command() {
+    for command in ["serve", "plan", "bench"] {
+        let default = scheduler_policy_of(command, &[]).unwrap();
+        assert_eq!(default.short_prompt_chunking, None, "{command}");
+        let short = scheduler_policy_of(
+            command,
+            &[
+                "--short-prompt-chunk",
+                "512",
+                "--short-prompt-threshold",
+                "12288",
+            ],
+        )
+        .unwrap()
+        .short_prompt_chunking
+        .unwrap();
+        assert_eq!(
+            (short.chunk_tokens, short.threshold_tokens),
+            (512, 12288),
+            "{command}"
+        );
+    }
+}
+
+#[test]
+fn invalid_short_prompt_flag_combinations_are_startup_errors() {
+    for command in ["serve", "plan", "bench"] {
+        let invalid: [&[&str]; 4] = [
+            &["--short-prompt-chunk", "512"],
+            &["--short-prompt-threshold", "12288"],
+            &[
+                "--short-prompt-chunk",
+                "0",
+                "--short-prompt-threshold",
+                "100",
+            ],
+            &[
+                "--short-prompt-chunk",
+                "512",
+                "--short-prompt-threshold",
+                "0",
+            ],
+        ];
+        for flags in invalid {
+            assert!(
+                scheduler_policy_of(command, flags).is_err(),
+                "{command} {flags:?}"
+            );
+        }
+    }
 }

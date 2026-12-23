@@ -64,6 +64,9 @@ class DevVec {
   void upload(const std::vector<T>& v) const {
     MUST(cudaMemcpy(ptr_, v.data(), v.size() * sizeof(T), cudaMemcpyHostToDevice) == cudaSuccess,
          "upload");
+    // A copy from pageable memory returns once the data is staged; the DMA may still be running
+    // while the call under test launches on the non-blocking session stream.
+    MUST(cudaDeviceSynchronize() == cudaSuccess, "upload sync");
   }
   std::vector<T> download() const {
     std::vector<T> v(count_);

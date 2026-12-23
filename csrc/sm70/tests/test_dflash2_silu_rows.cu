@@ -107,6 +107,9 @@ bool run(OnecatStream stream, const std::vector<__half>& input, int offset_halve
     ++g_failures;
     return false;
   }
+  // The upload and the memset above run on the default stream and may still be in flight; the
+  // non-blocking session stream does not wait for them.
+  CHECK(cudaDeviceSynchronize() == cudaSuccess, "cudaDeviceSynchronize");
   const OnecatStatus status = onecat_spec_silu_mul_sm70(d_in + offset_halves, d_out + offset_halves,
                                                         d_scale, d_scratch, scratch_bytes, kRowCount,
                                                         kNCols, 1.0f, stream);

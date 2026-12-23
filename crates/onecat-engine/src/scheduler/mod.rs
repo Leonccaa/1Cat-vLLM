@@ -14,6 +14,7 @@ mod pd_handoff;
 mod policy;
 mod preempt;
 pub(crate) mod prefix;
+mod prefix_boundaries;
 mod spec_cost;
 mod tail_snapshot;
 mod vision_prefix;
@@ -31,6 +32,7 @@ use onecat_kv::{
 use onecat_models::{MtpRoundInput, StepInput};
 use onecat_plan::{
     HybridCheckpointLevelKind, ModelFamily, RadixEvictionPolicyKind, SchedulerPolicyConfig,
+    ShortPromptChunking,
 };
 use tracing::warn;
 
@@ -273,6 +275,7 @@ pub struct ContinuousScheduler {
     pub(super) free_mtp_slots: VecDeque<i32>,
     pub(super) max_concurrency: usize,
     pub(super) prefill_chunk: usize,
+    short_prompt_chunking: Option<ShortPromptChunking>,
     pub(super) max_context: usize,
     pub(super) allow_prefix_reuse: bool,
     pub(super) disable_local_prefill_prefix_reuse: bool,
@@ -351,6 +354,7 @@ impl ContinuousScheduler {
             free_mtp_slots,
             max_concurrency: max_conc,
             prefill_chunk: prefill_chunk.max(1),
+            short_prompt_chunking: None,
             max_context,
             allow_prefix_reuse,
             disable_local_prefill_prefix_reuse: false,
@@ -444,10 +448,19 @@ impl ContinuousScheduler {
             HybridCheckpointLevelKind::ForkEndpoint => HybridCheckpointLevel::ForkEndpoint,
             HybridCheckpointLevelKind::Chunked => HybridCheckpointLevel::Chunked,
         };
+        self.short_prompt_chunking = cfg.short_prompt_chunking;
         self = self
             .with_radix_eviction_policy(evict)
             .with_hybrid_checkpoint_level(level);
         self
+    }
+
+    /// Largest prefill chunk a prompt of `prompt_len` tokens may use in one step.
+    pub(super) fn prefill_chunk_limit(&self, prompt_len: usize) -> usize {
+        self.short_prompt_chunking
+            .map_or(self.prefill_chunk, |short| {
+                short.chunk_limit(prompt_len, self.prefill_chunk)
+            })
     }
 
     /// Enables or disables Adaptive Speculative Decoding (`plan.spec_dynamic`).
@@ -1362,44 +1375,7 @@ impl ContinuousScheduler {
                     }
                     return None;
                 }
-                if let Some(seq) = self.running.pop() {
-                    warn!(
-                        seq_id = seq.req.id,
-                        prompt_len = seq.req.prompt_tokens.len(),
-                        free_blocks = self.kv_pool.free_blocks(),
-                        total_blocks = self.kv_pool.total_blocks(),
-                        "KV pressure: failing single prefilling sequence that exceeds free KV capacity"
-                    );
-                    if let Some((_, pin_hash)) = seq.pending_gdn_restore {
-                        self.unpin_hybrid_hash(pin_hash);
-                    }
-                    self.kv_pool.free_sequence(seq.req.id);
-                    self.fail_pending_pd_hold(
-                        seq.req.id,
-                        "KV pool capacity exceeded during prefill",
-                    );
-                    self.adaptive_spec.remove_seq(seq.req.id);
-                    let (prompt_tokens, cached_tokens, text_delta) = self
-                        .detok_states
-                        .remove(&seq.req.id)
-                        .map_or((seq.req.prompt_tokens.len(), 0, String::new()), |d| {
-                            let tail = d.decoded_text[d.emitted_len..].to_string();
-                            (d.prompt_len, d.cached_tokens, tail)
-                        });
-                    self.release_gdn_slot(seq.gdn_slot);
-                    self.release_mtp_slot(seq.mtp_slot);
-                    let _ = seq.req.tx.send(TokenOutput {
-                        token_id: -1,
-                        text_delta,
-                        finish_reason: Some(FinishReason::CapacityExceeded),
-                        prompt_tokens,
-                        cached_tokens,
-                        completion_tokens: seq.generated_tokens.len(),
-                        logprob_info: None,
-                        matched_stop: None,
-                        telemetry: None,
-                    });
-                }
+                self.fail_single_prefill_capacity_exceeded();
                 return None;
             }
         }
@@ -1421,29 +1397,18 @@ pub(super) fn pack_block_tables(rows: &[Vec<i32>], max_blocks: usize) -> Vec<i32
 }
 
 #[cfg(test)]
-#[path = "mtp_tests.rs"]
-mod mtp_tests;
-
-#[cfg(test)]
-#[path = "hardening_tests.rs"]
 mod hardening_tests;
-
 #[cfg(test)]
-#[path = "ngram_seed_tests.rs"]
-mod ngram_seed_tests;
-
-#[cfg(test)]
-#[path = "hybrid_checkpoint_tests.rs"]
 mod hybrid_checkpoint_tests;
-
 #[cfg(test)]
-#[path = "prefix_share_tests.rs"]
-mod prefix_share_tests;
-
-#[cfg(test)]
-#[path = "state_tier_tests.rs"]
-mod state_tier_tests;
-
-#[cfg(test)]
-#[path = "ignore_eos_tests.rs"]
 mod ignore_eos_tests;
+#[cfg(test)]
+mod mtp_tests;
+#[cfg(test)]
+mod ngram_seed_tests;
+#[cfg(test)]
+mod prefix_share_tests;
+#[cfg(test)]
+mod short_prompt_chunking_tests;
+#[cfg(test)]
+mod state_tier_tests;

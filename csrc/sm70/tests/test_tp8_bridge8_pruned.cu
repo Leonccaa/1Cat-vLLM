@@ -56,6 +56,13 @@ int g_failures = 0;
 inline half f32_to_h(float x) { return __float2half_rn(x); }
 inline double h_to_f64(half h) { return static_cast<double>(__half2float(h)); }
 
+// The test fills and clears device buffers with cudaMemcpy / cudaMemset on the legacy
+// default stream; a memset or a pageable upload can return before the device has executed it.
+// The session compute stream is non-blocking and does not wait for the default stream, so a
+// kernel launched on it can run before such a write lands: it reads stale input or has its
+// output overwritten. Called before every library call that follows default-stream writes.
+cudaError_t drain_default_stream() { return cudaDeviceSynchronize(); }
+
 // Fast deterministic PRNG for filling large (~1.8 GB) 384-expert MXFP4 buffers.
 struct XorShift64 {
   uint64_t s;
@@ -720,6 +727,7 @@ bool test_tp8_dual_island_and_i288_suite(int32_t dev_count) {
         cudaMemcpy(dss[r], hss.data(), 4, cudaMemcpyHostToDevice);
         cudaMemcpy(dpos[r], hpos.data(), M * 4, cudaMemcpyHostToDevice);
         cudaMemcpy(dtk[r], htk.data(), htk.size() * 4, cudaMemcpyHostToDevice);
+        CHECK_COND(drain_default_stream() == cudaSuccess, "drain default stream");
       }
       std::atomic<int> ef{0};
       float mo[W4] = {}, ml[W4] = {};
@@ -859,6 +867,7 @@ bool test_tp8_dual_island_and_i288_suite(int32_t dev_count) {
             cudaMemcpy(dkvn, hkvn.data(), D * 2, cudaMemcpyHostToDevice);
             cudaMemcpy(dcs, hcs.data(), hcs.size() * 4, cudaMemcpyHostToDevice);
             cudaMemcpy(dsink, hsink.data(), H8 * 4, cudaMemcpyHostToDevice);
+            drain_default_stream();
 
             OnecatMlaRingPrepDesc rp_ref{};
             rp_ref.q_inout = dq_a; rp_ref.kv_raw_fp16 = dkv; rp_ref.kv_norm_w_fp16 = dkvn;
@@ -956,6 +965,7 @@ bool test_tp8_dual_island_and_i288_suite(int32_t dev_count) {
               cudaMemcpy(dix, hix.data(), hix.size() * 2, cudaMemcpyHostToDevice);
               cudaMemcpy(diwp, hiwp.data(), hiwp.size() * 2, cudaMemcpyHostToDevice);
               cudaMemcpy(du_in, hu.data(), U64N * 8, cudaMemcpyHostToDevice);
+              drain_default_stream();
               OnecatRopeTailDesc rt{};
               rt.x_inout = diq_r; rt.cos_sin_cache = dcs; rt.positions = dpos[r];
               rt.num_tokens = M; rt.num_heads = IH; rt.head_dim = ID; rt.max_position = 512;

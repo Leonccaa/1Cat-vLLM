@@ -23,6 +23,19 @@ use super::Inkling2Rank;
 use super::sconv::VerifySconvCtx;
 
 impl Inkling2Rank {
+    /// B-2.2: the active speculative draft width `k` being captured / replayed, clamped to
+    /// `[1, mtp_steps()]`. The engine sets it via `set_mtp_capture_width` during multi-tier
+    /// graph warmup; the Draft/Verify capture hooks read it through this accessor.
+    #[inline]
+    pub(super) fn active_capture_k(&self) -> usize {
+        let max_k = self.dspark.as_ref().map_or(0, |d| d.steps());
+        if max_k == 0 {
+            0
+        } else {
+            self.capture_spec_k.clamp(1, max_k)
+        }
+    }
+
     pub(super) fn execute_ngram_round_impl(
         &mut self,
         sess: &Session,

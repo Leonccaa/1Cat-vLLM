@@ -37,6 +37,8 @@ pub struct KernelSelection {
     pub sampler: String,
 }
 
+pub use crate::inkling2_layout::LoopBlendSelection;
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SM70ExecutionPlan {
     pub model_family: ModelFamily,
@@ -74,6 +76,8 @@ pub struct SM70ExecutionPlan {
     pub prefix_state: PrefixStateBudget,
     #[serde(default)]
     pub scheduler: SchedulerPolicyConfig,
+    #[serde(default)]
+    pub loop_blend: LoopBlendSelection,
 }
 
 impl SM70ExecutionPlan {
@@ -545,6 +549,7 @@ impl SM70ExecutionPlan {
             crate::lane_policy::LanePolicy {
                 nvlink_full_mesh,
                 compact: scheduler.compact_prefill_lane,
+                enabled: scheduler.prefill_lane,
             },
             spec_budget,
             scheduler.prefix_state_vram_ratio,
@@ -554,6 +559,10 @@ impl SM70ExecutionPlan {
         )?;
         let resolved_max_concurrency = budget.max_concurrency;
         let resolved_prefill_chunk = budget.prefill_chunk;
+        // The planner may step the chunk down to fit VRAM; the cap is checked against that value.
+        if let Some(short) = scheduler.short_prompt_chunking {
+            short.validate(resolved_prefill_chunk)?;
+        }
         let vram = budget.vram;
         let prefill_lane = budget.prefill_lane;
         if vram.num_kv_blocks < 16 {
@@ -730,6 +739,7 @@ impl SM70ExecutionPlan {
             host_kv,
             prefix_state,
             scheduler,
+            loop_blend: LoopBlendSelection::Auto,
         })
     }
 }
@@ -765,3 +775,7 @@ mod tests;
 #[cfg(test)]
 #[path = "plan_flags_tests.rs"]
 mod flag_tests;
+
+#[cfg(test)]
+#[path = "plan_short_prompt_tests.rs"]
+mod short_prompt_tests;

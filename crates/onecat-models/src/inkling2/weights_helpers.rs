@@ -505,3 +505,31 @@ pub(super) fn resolve_rel_attn_layer(
         kv_layer_indices,
     })
 }
+
+pub(super) fn compute_workspace_bytes(
+    hidden_size: usize,
+    inter_local: usize,
+    q_kv_cols: usize,
+    sconv_cols: usize,
+    max_step_tokens: usize,
+    moe_top_k: Option<usize>,
+) -> usize {
+    let largest_n = (2 * inter_local)
+        .max(q_kv_cols)
+        .max(2 * sconv_cols)
+        .max(hidden_size);
+    let largest_weight_fp16 = largest_n * hidden_size * 2;
+    let moe_ws = moe_top_k.map_or(0, |top_k| {
+        let tk = max_step_tokens * top_k;
+        tk * (2 * inter_local) * 2 + tk * hidden_size * 2 + 16 * 1024 * 1024
+    });
+    let prefill_ws =
+        (largest_weight_fp16 + max_step_tokens * (2 * inter_local) * 2 + 4096).max(moe_ws);
+    prefill_ws
+        .saturating_add(4 * 1024 * 1024)
+        .max(if moe_top_k.is_some() {
+            128 * 1024 * 1024
+        } else {
+            64 * 1024 * 1024
+        })
+}

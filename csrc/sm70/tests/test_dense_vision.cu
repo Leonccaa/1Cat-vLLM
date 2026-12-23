@@ -25,6 +25,13 @@ struct Fixture {
   half gamma[257], mod[9 * 257];
 };
 
+// The test fills and clears device buffers with cudaMemcpy / cudaMemset on the legacy
+// default stream; a memset or a pageable upload can return before the device has executed it.
+// The session compute stream is non-blocking and does not wait for the default stream, so a
+// kernel launched on it can run before such a write lands: it reads stale input or has its
+// output overwritten. Called before every library call that follows default-stream writes.
+cudaError_t drain_default_stream() { return cudaDeviceSynchronize(); }
+
 float det_val(int idx) {
   uint32_t h = static_cast<uint32_t>(idx) * 2654435761u;
   h ^= h >> 16;
@@ -175,9 +182,7 @@ bool check_sdpa_case(OnecatSession session, OnecatStream stream, int batch,
     cudaMalloc(&d_scores,
                size_t(batch) * heads * seq * ((seq + 7) & ~7) * sizeof(half));
   }
-  // Ensure default-stream H2D copies complete before launching on the
-  // non-blocking session compute stream.
-  cudaDeviceSynchronize();
+  if (drain_default_stream() != cudaSuccess) return false;
   OnecatStatus st = onecat_vision_dense_sdpa(
       session, d_in, d_qw, d_kw, d_rope, d_qkv, d_scores, d_out, batch, seq,
       heads, kv, dim, pairs, 1e-5f, interleaved, causal, stream);
@@ -269,6 +274,7 @@ int main() {
                      cudaMemcpyHostToDevice) == cudaSuccess);
     CHECK(cudaMemcpy(dm, hmod.data(), hmod.size() * 2,
                      cudaMemcpyHostToDevice) == cudaSuccess);
+    CHECK(drain_default_stream() == cudaSuccess);
     CHECK(onecat_vision_segment_rms(dx, dg, dm, dy, 3, w, 1, 1e-5f, stream) ==
           ONECAT_OK);
     CHECK(onecat_vision_segment_add(dy, dx, dm + 2 * w, 3, w, 1, stream) ==
@@ -367,6 +373,7 @@ int main() {
     desc.prefix = prefix;
     desc.eps = 1e-5f;
     desc.sp_residual = false;
+    CHECK(drain_default_stream() == cudaSuccess);
     CHECK(onecat_comm_all_reduce_segment_rms_fp16(nullptr, &desc, stream) ==
           ONECAT_OK);
     CHECK(onecat_stream_sync(stream) == ONECAT_OK);
@@ -462,6 +469,8 @@ int main() {
                    cudaMemcpyHostToDevice);
         cudaMemcpy(d_mod[r], h_mod.data(), h_mod.size() * 2,
                    cudaMemcpyHostToDevice);
+        // Device r is current: both all-reduce steps below run on its compute stream.
+        if (drain_default_stream() != cudaSuccess) std::abort();
       }
       // Step 1: Fused AR + add + norm (SP when sp_mode, fallback when !sp_mode)
       {

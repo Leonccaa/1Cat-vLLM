@@ -13,7 +13,7 @@ use tracing::info;
 
 use crate::cache::{PackCache, PackCacheKey, pack_tag};
 use crate::format::ONECW_VERSION;
-use crate::gguf_pack::{is_gguf_pack_tokenizer_current, pack_gguf_to_onecw_with_dflash2};
+use crate::gguf_pack::{GgufPackSidecars, is_gguf_pack_tokenizer_current};
 use crate::hf_linear::RankCtx;
 use crate::onecw_writer::{OnecwWriteStats, OnecwWriter};
 use crate::pack_dflash2::{
@@ -40,6 +40,8 @@ pub struct HfPackOptions {
     pub dflash2_dir: Option<PathBuf>,
     pub dspark_dir: Option<PathBuf>,
     pub embed_from: Option<PathBuf>,
+    /// llama.cpp `mmproj-*.gguf` vision projector packed with a GGUF backbone.
+    pub mmproj: Option<PathBuf>,
     pub prepack_qpn2: bool,
     pub dedup_replicated: bool,
 }
@@ -54,6 +56,7 @@ impl Default for HfPackOptions {
             dflash2_dir: None,
             dspark_dir: None,
             embed_from: None,
+            mmproj: None,
             prepack_qpn2: false,
             dedup_replicated: true,
         }
@@ -193,13 +196,16 @@ pub fn resolve_or_prepare_pack_dir_with_options(
         SourceFormat::Safetensors => {
             pack_hf_safetensors_with_options(model_path, staging.path(), opts)?
         }
-        SourceFormat::Gguf => pack_gguf_to_onecw_with_dflash2(
+        SourceFormat::Gguf => crate::gguf_pack::pack_gguf_to_onecw_with_sidecars(
             model_path,
             staging.path(),
             tp_size,
             pp_size,
             opts.dedup_replicated,
-            opts.dflash2_dir.as_deref(),
+            GgufPackSidecars {
+                dflash2_dir: opts.dflash2_dir.as_deref(),
+                mmproj: opts.mmproj.as_deref(),
+            },
         )?,
         SourceFormat::Onecw => unreachable!(),
     };
@@ -254,6 +260,9 @@ pub fn pack_hf_safetensors_with_options(
     let dedup_replicated = opts.dedup_replicated;
     if !matches!(tp_size, 1 | 2 | 4 | 8) {
         bail!("tp_size must be 1, 2, 4, or 8 (got {tp_size})");
+    }
+    if opts.mmproj.is_some() {
+        bail!("--mmproj only applies to GGUF models; Safetensors carry their own visual.* tensors");
     }
     let cfg_dir = if model_path.is_file() {
         model_path.parent().unwrap_or_else(|| Path::new("."))

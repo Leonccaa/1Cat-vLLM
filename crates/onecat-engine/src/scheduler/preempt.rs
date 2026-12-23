@@ -85,6 +85,45 @@ impl ContinuousScheduler {
         });
     }
 
+    /// Fails the sole prefilling sequence cleanly when its prompt exceeds the entire free KV pool.
+    pub(super) fn fail_single_prefill_capacity_exceeded(&mut self) {
+        if let Some(seq) = self.running.pop() {
+            warn!(
+                seq_id = seq.req.id,
+                prompt_len = seq.req.prompt_tokens.len(),
+                free_blocks = self.kv_pool.free_blocks(),
+                total_blocks = self.kv_pool.total_blocks(),
+                "KV pressure: failing single prefilling sequence that exceeds free KV capacity"
+            );
+            if let Some((_, pin_hash)) = seq.pending_gdn_restore {
+                self.unpin_hybrid_hash(pin_hash);
+            }
+            self.kv_pool.free_sequence(seq.req.id);
+            self.fail_pending_pd_hold(seq.req.id, "KV pool capacity exceeded during prefill");
+            self.adaptive_spec.remove_seq(seq.req.id);
+            let (prompt_tokens, cached_tokens, text_delta) = self
+                .detok_states
+                .remove(&seq.req.id)
+                .map_or((seq.req.prompt_tokens.len(), 0, String::new()), |d| {
+                    let tail = d.decoded_text[d.emitted_len..].to_string();
+                    (d.prompt_len, d.cached_tokens, tail)
+                });
+            self.release_gdn_slot(seq.gdn_slot);
+            self.release_mtp_slot(seq.mtp_slot);
+            let _ = seq.req.tx.send(TokenOutput {
+                token_id: -1,
+                text_delta,
+                finish_reason: Some(FinishReason::CapacityExceeded),
+                prompt_tokens,
+                cached_tokens,
+                completion_tokens: seq.generated_tokens.len(),
+                logprob_info: None,
+                matched_stop: None,
+                telemetry: None,
+            });
+        }
+    }
+
     pub(super) fn make_decode_space(&mut self) -> Option<()> {
         // Ensure aggregate KV block demand fits; preempt newest running sequence under OOM pressure.
         while self.running.len() > 1 {

@@ -13,7 +13,7 @@ use onecat_ops::DeviceInfo;
 use onecat_plan::{EngineConfig, ModelConfig, SM70ExecutionPlan, SchedulerPolicyConfig};
 use onecat_weights::{
     ExternalDraftKind, SourceFormat, WeightArena, synthesize_gguf_config_json,
-    validate_onecw_pack_for_plan, validate_overlays_for_source,
+    validate_mmproj_for_model, validate_onecw_pack_for_plan, validate_overlays_for_source,
 };
 
 use crate::cache_cmd::{PackOverlayArgs, resolve_mtp_steps};
@@ -48,6 +48,9 @@ pub(crate) fn preflight_model_and_overlays(input: &PreflightInput<'_>) -> Result
     }
     if input.pp == 0 {
         bail!("pp_size must be >= 1 (got 0)");
+    }
+    if let Some(mmproj) = input.overlays.mmproj.as_deref() {
+        validate_mmproj_for_model(input.model, input.pack_dir, mmproj)?;
     }
 
     if let Some(pack_dir) = input.pack_dir {

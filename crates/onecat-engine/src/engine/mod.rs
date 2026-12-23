@@ -20,6 +20,7 @@ pub use lora::LoraAdapter;
 mod single_node;
 mod single_node_control;
 mod single_node_dispatch;
+pub(crate) mod teardown_watchdog;
 pub mod telemetry;
 pub(crate) mod types;
 
@@ -51,6 +52,7 @@ use self::host_kv_slab::{SharedHostKvRegistry, effective_prefix_hicache_bytes};
 use self::pd_api::intersect_captured_spec_ks;
 use self::rank_worker::rank_worker_main;
 use self::single_node::coordinator_loop;
+use self::teardown_watchdog::{StartingRanks, shutdown_engine};
 pub use self::telemetry::{
     RadixDigestInfo, ResidentKvSummary, SpecGpuTimingSample, SpecGpuTimingSummary, SpecRoundSample,
     SpecSteadySummary, SpecTelemetryStats, StartupBreakdown,
@@ -67,27 +69,6 @@ pub(crate) use self::submit::build_ngram_seed_step;
 
 const DEFAULT_SLEEP_DRAIN_TIMEOUT: Duration = Duration::from_secs(60);
 const BYTES_PER_MIB: f64 = 1024.0 * 1024.0;
-
-/// Own TP threads during all fallible boot operations. On failure the CUDA resources
-/// must be released before the caller can retry or the process starts unloading CUDA.
-#[derive(Default)]
-struct StartingRanks {
-    txs: Vec<std_mpsc::Sender<WorkerCmd>>,
-    handles: Vec<JoinHandle<()>>,
-}
-fn stop_ranks(txs: &[std_mpsc::Sender<WorkerCmd>], handles: &mut Vec<JoinHandle<()>>) {
-    for tx in txs {
-        let _ = tx.send(WorkerCmd::Shutdown);
-    }
-    for worker in handles.drain(..) {
-        let _ = worker.join();
-    }
-}
-impl Drop for StartingRanks {
-    fn drop(&mut self) {
-        stop_ranks(&self.txs, &mut self.handles);
-    }
-}
 
 pub struct OnecatEngine {
     loras: lora::Registry,
@@ -243,7 +224,11 @@ impl OnecatEngine {
         let lockstep_failed_gen = Arc::new(AtomicU64::new(0));
         let shared_host_kv = SharedHostKvRegistry::new();
         let (init_tx, init_rx) = std_mpsc::channel::<Result<RankInitReport>>();
-        let mut starting = StartingRanks::default();
+        let mut starting = StartingRanks {
+            pp_stage: config.pp_stage,
+            txs: Vec::with_capacity(world_size),
+            handles: Vec::with_capacity(world_size),
+        };
         let mut worker_done_rxs = Vec::with_capacity(world_size);
         // On a spawn error the guard unlocks before StartingRanks drops. No partial
         // group may enter a collective or wait at a full-world barrier.
@@ -771,16 +756,15 @@ impl OnecatEngine {
     }
 
     pub fn shutdown(&mut self) {
-        if self.shared.shutdown.swap(true, Ordering::SeqCst) {
-            return;
-        }
-        // Shut down cross-cluster PD IB RDMA workers before dropping stage VRAM!
-        self.pd_orchestrator.shutdown_transport();
-        self.shared.wake.notify_all();
-        if let Some(coord) = self.coordinator.take() {
-            let _ = coord.join();
-        }
-        stop_ranks(&self.worker_txs, &mut self.workers);
+        shutdown_engine(
+            &self.shared,
+            self.config.pp_stage,
+            // Shut down cross-cluster PD IB RDMA workers before dropping stage VRAM!
+            || self.pd_orchestrator.shutdown_transport(),
+            &mut self.coordinator,
+            &self.worker_txs,
+            &mut self.workers,
+        );
     }
 }
 

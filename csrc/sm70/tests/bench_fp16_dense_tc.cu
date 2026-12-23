@@ -228,7 +228,12 @@ Case build_case(OnecatSession session, OnecatStream stream, const Shape& sh, int
     d.accumulate_fp32 = sh.accumulate_fp32;
     CHECK_OK(onecat_gemm_fp16(session, &d, stream));
   };
-  c.clear_output = [=] { CHECK_CU(cudaMemset(d_out, 0xFF, out_bytes)); };
+  c.clear_output = [=] {
+    CHECK_CU(cudaMemset(d_out, 0xFF, out_bytes));
+    // A memset on the default stream may still be pending when the call under test launches on
+    // its own non-blocking stream; it could then overwrite the result.
+    CHECK_CU(cudaDeviceSynchronize());
+  };
   c.verify = [=, &w, x = std::move(x)]() -> std::string {
     std::vector<uint8_t> out(out_bytes);
     CHECK_CU(cudaMemcpy(out.data(), d_out, out_bytes, cudaMemcpyDeviceToHost));

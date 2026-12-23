@@ -344,6 +344,9 @@ bool test_paged_attn_v37_vs_bm96_for_heads(OnecatSession sess,
   EXPECT_CUDA(cudaMemcpy(d_sl, &sl, 4, cudaMemcpyHostToDevice));
   EXPECT_CUDA(cudaMemcpy(d_qsl_b, qsl_b, 8, cudaMemcpyHostToDevice));
   EXPECT_CUDA(cudaMemcpy(d_qsl_s, qsl_s, 8, cudaMemcpyHostToDevice));
+  // Stream-0 pageable H2D may still be in flight when launching on the
+  // non-blocking session compute stream; drain stream 0 before launching.
+  EXPECT_CUDA(cudaDeviceSynchronize());
 
   bool ok = true;
   for (OnecatKvCodec codec :
@@ -470,11 +473,16 @@ bool test_gdn_wy_cross_chunk_for_heads(OnecatSession sess, OnecatStream stream,
     EXPECT_CUDA(cudaMemcpy(ddtb, dtb.data(), dtb.size() * 4, cudaMemcpyHostToDevice));
     const int32_t zero = 0;
     EXPECT_CUDA(cudaMemcpy(dslot, &zero, 4, cudaMemcpyHostToDevice));
+    // The session stream is non-blocking: it does not wait for the legacy-stream
+    // memsets and copies above, so the kernels could start on half-initialised
+    // state, slots and offsets (state garbage, illegal addresses under load).
+    EXPECT_CUDA(cudaDeviceSynchronize());
 
     int32_t off = 0;
     for (int32_t len : lens) {
       const int32_t qsl[2] = {0, len};
       EXPECT_CUDA(cudaMemcpy(dqsl, qsl, 8, cudaMemcpyHostToDevice));
+      EXPECT_CUDA(cudaDeviceSynchronize());  // same reason as above
       OnecatGdnStepDesc gd{};
       gd.qkv = dqkv + static_cast<size_t>(off) * kQkvDim;
       gd.z = dz + static_cast<size_t>(off) * kNvh * kVd;

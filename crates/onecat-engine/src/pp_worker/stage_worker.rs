@@ -362,9 +362,16 @@ impl LocalPpStagePool {
 
         let mut reports = Vec::with_capacity(world_size);
         for _ in 0..world_size {
-            let rep = init_rx
+            let rep = match init_rx
                 .recv()
-                .context("PP stage rank worker closed unexpectedly during init")??;
+                .context("PP stage rank worker closed unexpectedly during init")
+            {
+                Ok(Ok(rep)) => rep,
+                Ok(Err(e)) | Err(e) => {
+                    cmd_bus.stop_ranks_of_failed_start(config.pp_stage, &e, threads);
+                    return Err(e);
+                }
+            };
             reports.push(rep);
         }
         reports.sort_by_key(|r| r.rank);

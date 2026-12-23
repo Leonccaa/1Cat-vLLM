@@ -11,6 +11,7 @@ pub mod gguf;
 pub mod gguf_dequant;
 mod gguf_dequant_iq;
 pub mod gguf_meta;
+pub mod gguf_mmproj;
 pub mod gguf_pack;
 mod hf_attn;
 mod hf_fp8;
@@ -66,10 +67,12 @@ pub use gguf::{
     dequant_q3_k_to_f16, dequant_q4_0_to_f16, dequant_q4_k_to_f16, dequant_q5_k_to_f16,
     dequant_q6_k_to_f16, dequant_q8_0_to_f16, dequant_to_f16, f16_to_f32, f32_to_f16,
 };
+pub use gguf_mmproj::{MmprojSource, MmprojVisionSpec, validate_mmproj_for_model};
 pub use gguf_pack::{
-    GGUF_TOKENIZER_SCHEMA_VERSION, detect_stale_gguf_tokenizer_pack,
+    GGUF_TOKENIZER_SCHEMA_VERSION, GgufPackSidecars, detect_stale_gguf_tokenizer_pack,
     is_gguf_pack_tokenizer_current, pack_gguf_to_onecw, pack_gguf_to_onecw_with_dflash2,
-    refresh_gguf_tokenizer_in_pack, synthesize_gguf_config_json, synthesize_gguf_tokenizer_json,
+    pack_gguf_to_onecw_with_sidecars, refresh_gguf_tokenizer_in_pack, synthesize_gguf_config_json,
+    synthesize_gguf_tokenizer_json,
 };
 pub use loader::{
     LoadOptions, LoadTimings, LoadedTensor, WeightArena, resolve_local_ple_sidecar_path,

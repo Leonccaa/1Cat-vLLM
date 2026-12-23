@@ -167,3 +167,78 @@ fn test_pos_embed_of_a_large_grid_is_the_same_row_by_row() {
         }
     }
 }
+
+/// A GGUF pack built with `--mmproj` must resolve to the Qwen-VL adapter with the checkpoint's
+/// span tokens and interleaved `[11, 11, 10]` M-RoPE, exactly like the HuggingFace config.
+#[test]
+fn test_gguf_mmproj_config_resolves_qwen_vl_adapter() {
+    use std::collections::HashMap;
+
+    use onecat_weights::gguf_mmproj::add_mmproj_vision_config;
+    use onecat_weights::{GgufMetadata, GgufValue, MmprojVisionSpec};
+
+    let mut toks: Vec<GgufValue> = (0..8).map(|i| GgufValue::String(format!("t{i}"))).collect();
+    for (i, t) in [
+        (3, "<|vision_start|>"),
+        (4, "<|vision_end|>"),
+        (5, "<|image_pad|>"),
+    ] {
+        toks[i] = GgufValue::String(t.into());
+    }
+    let md = GgufMetadata::from_map(HashMap::from([
+        ("tokenizer.ggml.tokens".to_string(), GgufValue::Array(toks)),
+        (
+            "qwen35.rope.dimension_sections".to_string(),
+            GgufValue::Array([11, 11, 10, 0].map(GgufValue::I32).to_vec()),
+        ),
+        (
+            "qwen35.rope.dimension_count".to_string(),
+            GgufValue::U32(64),
+        ),
+    ]));
+    let spec = MmprojVisionSpec {
+        projector_type: "qwen3vl_merger".into(),
+        hidden_size: 1152,
+        intermediate_size: 4304,
+        num_layers: 27,
+        num_heads: 16,
+        patch_size: 16,
+        spatial_merge_size: 2,
+        image_size: 768,
+        num_position_embeddings: 2304,
+        projection_dim: 5120,
+        layer_norm_eps: 1e-6,
+    };
+    let mut cfg = serde_json::json!({
+        "architectures": ["Qwen3_5ForConditionalGeneration"],
+        "model_type": "qwen3_5_text",
+        "gguf_architecture": "qwen35",
+        "rope_theta": 10_000_000.0,
+        "partial_rotary_factor": 0.25,
+    });
+    add_mmproj_vision_config(&mut cfg, &spec, &md).unwrap();
+
+    let adapter = crate::arch::VisionAdapterConfig::from_config_json(&cfg, 64);
+    assert_eq!(adapter.arch, VisionArch::QwenVl);
+    assert_eq!(adapter.mrope_section, [11, 11, 10]);
+    assert!(adapter.interleaved_mrope && adapter.use_mrope_3d);
+
+    let dir = std::env::temp_dir().join(format!("onecat_vision_mmproj_{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("config.json"), serde_json::to_vec(&cfg).unwrap()).unwrap();
+    let meta = VisionModelMetadata::from_model_dirs(&dir, &dir);
+    let _ = std::fs::remove_dir_all(&dir);
+    assert_eq!(meta.arch, VisionArch::QwenVl);
+    assert_eq!(
+        (meta.patch_size, meta.temporal_patch_size, meta.merge_size),
+        (16, 2, 2)
+    );
+    assert_eq!(
+        (
+            meta.vision_start_token_id,
+            meta.vision_end_token_id,
+            meta.image_token_id
+        ),
+        (3, 4, 5)
+    );
+}

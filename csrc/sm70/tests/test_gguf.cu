@@ -84,6 +84,13 @@ int g_failures = 0;
     }                                                                        \
   } while (0)
 
+// The test fills and clears device buffers with cudaMemcpy / cudaMemset on the legacy
+// default stream; a memset or a pageable upload can return before the device has executed it.
+// The session compute stream is non-blocking and does not wait for the default stream, so a
+// kernel launched on it can run before such a write lands: it reads stale input or has its
+// output overwritten. Called before every library call that follows default-stream writes.
+cudaError_t drain_default_stream() { return cudaDeviceSynchronize(); }
+
 struct FormatSpec {
   OnecatGgmlType type;
   const char* name;
@@ -669,6 +676,7 @@ bool test_all15_dequant(OnecatStream stream) {
     void* d_w = nullptr;
     CHECK_CUDA(cudaMalloc(&d_w, h_w.size()));
     CHECK_CUDA(cudaMemcpy(d_w, h_w.data(), h_w.size(), cudaMemcpyHostToDevice));
+    CHECK_CUDA(drain_default_stream());
 
     CHECK_OK(onecat_dequant_gguf_to_fp16(d_w, d_out, N, K, spec.type, stream));
     CHECK_OK(onecat_stream_sync(stream));
@@ -746,6 +754,7 @@ bool test_all15_gemm(OnecatSession sess, OnecatStream stream) {
     void* d_w = nullptr;
     CHECK_CUDA(cudaMalloc(&d_w, h_w.size()));
     CHECK_CUDA(cudaMemcpy(d_w, h_w.data(), h_w.size(), cudaMemcpyHostToDevice));
+    CHECK_CUDA(drain_default_stream());
 
     double worst_cos = 1.0;
     double worst_rel = 0.0;
@@ -975,6 +984,7 @@ bool run_one_moe_case(OnecatSession sess, OnecatStream stream,
   desc.w13_type = w13_type;
   desc.w2_type = w2_type;
 
+  CHECK_CUDA(drain_default_stream());
   CHECK_OK(onecat_moe_gguf_forward(sess, &desc, stream));
   CHECK_OK(onecat_stream_sync(stream));
 
@@ -1081,6 +1091,7 @@ bool test_all15_splitk_m1(OnecatSession sess, OnecatStream stream) {
   CHECK_CUDA(cudaMemcpy(d_x, h_x.data(), K * sizeof(half), cudaMemcpyHostToDevice));
   CHECK_CUDA(cudaMemcpy(d_bias, h_bias.data(), N * sizeof(half),
                         cudaMemcpyHostToDevice));
+  CHECK_CUDA(drain_default_stream());
   CHECK_OK(onecat_gguf_quantize_q8_1(d_x, d_q8, 1, K, stream));
 
   for (const auto& spec : kAll15Formats) {
@@ -1092,6 +1103,7 @@ bool test_all15_splitk_m1(OnecatSession sess, OnecatStream stream) {
     void* d_w = nullptr;
     CHECK_CUDA(cudaMalloc(&d_w, h_w.size()));
     CHECK_CUDA(cudaMemcpy(d_w, h_w.data(), h_w.size(), cudaMemcpyHostToDevice));
+    CHECK_CUDA(drain_default_stream());
 
     double worst_cos = 1.0;
     for (int fuse = 0; fuse < 2; ++fuse) {
@@ -1209,6 +1221,7 @@ bool bench_v100_hbm_bandwidth(OnecatSession sess, OnecatStream stream) {
     void* d_w = nullptr;
     CHECK_CUDA(cudaMalloc(&d_w, w_bytes));
     CHECK_CUDA(cudaMemset(d_w, 0x11, w_bytes));
+    CHECK_CUDA(drain_default_stream());
 
     OnecatGemmGgufDesc desc{};
     desc.input = d_x;
