@@ -8,6 +8,7 @@ use onecat_ops::mem as ops_mem;
 use onecat_ops::spec as ops_spec;
 use onecat_ops::{Comm, DeviceMutPtr, DevicePtr, GraphCache, OnecatStream, Session};
 
+use crate::blocks::should_run_stochastic_draft;
 use crate::{
     MTP_DRAFT_GRAPH_BASE, MTP_SYNC_GRAPH_BASE, MTP_VERIFY_GRAPH_BASE, MtpRoundInput, spec_graph_key,
 };
@@ -432,7 +433,16 @@ impl Qwen4MoeRank {
             }
         }
 
-        let use_split_verify = use_graph
+        let use_stochastic = {
+            let mtp = self.mtp_ref()?;
+            let active_lm = mtp.own_lm_head.as_ref().unwrap_or(&self.lm_head);
+            should_run_stochastic_draft(round.materialize_logits, &round.draft_sampling, active_lm)
+        };
+        if let Some(ref mut mtp) = self.mtp {
+            mtp.last_draft_dist = None;
+        }
+        let use_split_verify = !use_stochastic
+            && use_graph
             && self.shared.use_hc
             && self.shared.ple.as_ref().is_some_and(|p| p.layer_idx == 1)
             && self.shared.layers.len() > 1
@@ -449,7 +459,21 @@ impl Qwen4MoeRank {
         // 2. Draft + Target Verify (zero mid-round host sync when PLE is absent or Split-Verify active!)
         let mut drafts_on_host = false;
         self.spec_timer.mark_start(sess, stream)?;
-        if use_graph {
+        if use_stochastic {
+            self.run_mtp_draft_steps_stochastic_dmtp(
+                sess,
+                comm,
+                actual_b,
+                eff_b,
+                k,
+                round.max_kv_len,
+                dst_stride as i32,
+                draft_rope_steps.as_deref(),
+                &round.draft_sampling,
+                stream,
+            )?;
+            drafts_on_host = true;
+        } else if use_graph {
             graph_cache.launch(draft_key, stream)?;
         } else {
             self.run_mtp_draft_steps_dmtp(
@@ -520,7 +544,7 @@ impl Qwen4MoeRank {
             }
         } else {
             if self.shared.ple.is_some() {
-                {
+                if !drafts_on_host {
                     let mtp = self.mtp_mut()?;
                     ops_mem::memcpy_d2h_slice_async(
                         &mut mtp.h_round_out[..actual_b * k],
@@ -528,8 +552,8 @@ impl Qwen4MoeRank {
                         stream,
                     )?;
                     ops_mem::stream_sync(stream)?;
+                    drafts_on_host = true;
                 }
-                drafts_on_host = true;
                 let mut v_tokens = vec![0i32; verify_tokens];
                 {
                     let mtp = self.mtp_ref()?;

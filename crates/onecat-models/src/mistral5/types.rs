@@ -19,7 +19,7 @@ use crate::blocks::{SplitSave, SplitSavePlan};
 use crate::{DraftTopKDist, LinearWeight};
 
 use super::m8_pack::{PackedDsaFusedM8, PackedFp16M8};
-use super::mtp_stochastic::MtpStochasticScratch;
+use crate::blocks::SpecStochasticScratch;
 
 /// Resolved decoder-block topology pairing each mixer (`M`=GDP, `*`=DSA) with its optional
 /// following FFN (`-`=Dense at `i+1`, `E`=Shortcut LatentMoE folded into checkpoint `layers.{i}`).
@@ -438,7 +438,7 @@ pub(super) struct Mistral5MtpState {
     /// Cached `(eff_b, k1)` currently resident in `step_io.d_token_to_seq`.
     pub(super) last_t2s_key: Option<(usize, usize)>,
     /// Lazy scratch & last-round Top-32 draft distribution for lossless stochastic drafting (`T > 0`).
-    pub(super) stochastic: Option<MtpStochasticScratch>,
+    pub(super) stochastic: Option<SpecStochasticScratch>,
     pub(super) last_draft_dist: Option<DraftTopKDist>,
 }
 

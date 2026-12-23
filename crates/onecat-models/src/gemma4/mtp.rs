@@ -23,8 +23,14 @@ use onecat_ops::{
     OnecatPagedAttnDesc, OnecatQkNormRopeKvDesc, OnecatStream, Session,
 };
 
-use crate::blocks::{SpecRoundHelpers, finish_ngram_verify_lm_head};
-use crate::{MTP_VERIFY_GRAPH_BASE, MtpRoundInput, MtpSyncInput, StepInput};
+use crate::blocks::{
+    STOCHASTIC_DRAFT_TOPK, SpecRoundHelpers, SpecStochasticScratch, finish_ngram_verify_lm_head,
+    sample_qpn8_draft_step, should_run_stochastic_draft,
+};
+use crate::{
+    DraftSamplingSpec, DraftTopKDist, MTP_VERIFY_GRAPH_BASE, MtpRoundInput, MtpSyncInput,
+    StepInput, spec_graph_key,
+};
 
 use super::Gemma4Rank;
 use super::types::Gemma4MtpWeights;
@@ -47,6 +53,8 @@ pub(super) struct Gemma4MtpState {
     pub(super) d_draft_h: DeviceBuffer,
     pub(super) d_draft_out: DeviceBuffer,
     pub(super) d_draft_tok_out: DeviceBuffer,
+    pub(super) stochastic: Option<SpecStochasticScratch>,
+    pub(super) last_draft_dist: Option<DraftTopKDist>,
 }
 
 impl Gemma4MtpState {
@@ -75,6 +83,8 @@ impl Gemma4MtpState {
             d_draft_h: sess.alloc_buffer(mb * draft_h * 2)?,
             d_draft_out: sess.alloc_buffer(mb * backbone_hidden * 2)?,
             d_draft_tok_out: sess.alloc_zeroed(mb * 4, stream)?,
+            stochastic: None,
+            last_draft_dist: None,
         })
     }
 }
@@ -164,6 +174,25 @@ impl Gemma4Rank {
         }
 
         // 2. Run K sequential Q-only MTP draft steps reading backbone's committed KV caches!
+        let use_stochastic = should_run_stochastic_draft(
+            round.materialize_logits,
+            &round.draft_sampling,
+            &self.lm_head,
+        );
+        if let Some(ref mut mtp) = self.gemma4_mtp {
+            mtp.last_draft_dist = None;
+        }
+        let mut dist = if use_stochastic {
+            let total = actual_b * k;
+            Some(DraftTopKDist {
+                draft_tokens: vec![0i32; total],
+                ids: vec![-1i32; total * STOCHASTIC_DRAFT_TOPK],
+                probs: vec![0.0f32; total * STOCHASTIC_DRAFT_TOPK],
+                top_k: STOCHASTIC_DRAFT_TOPK,
+            })
+        } else {
+            None
+        };
         let mut cur_tokens = round.last_accepted_tokens[..actual_b].to_vec();
         let mut drafts = vec![0i32; actual_b * k];
         let q_start: Vec<i32> = (0..=actual_b).map(|i| i as i32).collect();
@@ -185,6 +214,14 @@ impl Gemma4Rank {
                 &q_start,
                 round.max_kv_len,
                 round.max_blocks_per_seq,
+                k,
+                step,
+                if use_stochastic {
+                    Some(&round.draft_sampling)
+                } else {
+                    None
+                },
+                dist.as_mut(),
                 &mut step_out,
                 stream,
             )?;
@@ -193,15 +230,17 @@ impl Gemma4Rank {
                 cur_tokens[b] = step_out[b];
             }
         }
+        if let (Some(d), Some(mtp)) = (dist, self.gemma4_mtp.as_mut()) {
+            mtp.last_draft_dist = Some(d);
+        }
 
         // 3. Target Verify over `[last_accepted, draft_0..draft_{K-1}]` (`actual_b * (K+1)` tokens).
-        let use_graph = k == max_k
-            && bucket_size.is_some_and(|b| {
-                b >= actual_b
-                    && b <= max_b
-                    && round.max_kv_len <= self.graph_max_kv_len
-                    && graph_cache.has(MTP_VERIFY_GRAPH_BASE + b as u64)
-            });
+        let use_graph = bucket_size.is_some_and(|b| {
+            b >= actual_b
+                && b <= max_b
+                && round.max_kv_len <= self.graph_max_kv_len
+                && graph_cache.has(spec_graph_key(MTP_VERIFY_GRAPH_BASE, b, k, max_k))
+        });
         let eff_b = if use_graph {
             bucket_size.unwrap_or(actual_b)
         } else {
@@ -221,7 +260,10 @@ impl Gemma4Rank {
             stream,
         )?;
         if use_graph {
-            graph_cache.launch(MTP_VERIFY_GRAPH_BASE + eff_b as u64, stream)?;
+            graph_cache.launch(
+                spec_graph_key(MTP_VERIFY_GRAPH_BASE, eff_b, k, max_k),
+                stream,
+            )?;
         } else {
             self.forward_backbone_tokens(
                 sess,
@@ -233,6 +275,26 @@ impl Gemma4Rank {
                 dst_stride as i32,
                 stream,
             )?;
+        }
+        if !round.materialize_logits && self.lm_head.qpn8_target().is_some() {
+            let n_toks = (actual_b * k1) as i32;
+            self.lm_head.run_qpn8_certify_argmax(
+                sess,
+                comm,
+                DevicePtr::from_buf(&self.bufs.d_hidden),
+                n_toks,
+                DeviceMutPtr::from_buf(&self.lm_head.d_verify_tokens),
+                true,
+                DeviceMutPtr::from_buf(&self.bufs.d_workspace),
+                self.bufs.d_workspace.len(),
+                stream,
+            )?;
+            let mut verify_tokens = vec![0i32; actual_b * k1];
+            self.lm_head
+                .d_verify_tokens
+                .copy_to_host_slice(&mut verify_tokens, stream)?;
+            ops_mem::stream_sync(stream)?;
+            return Ok((drafts, verify_tokens));
         }
         let out = finish_ngram_verify_lm_head(
             sess,
@@ -283,7 +345,7 @@ impl Gemma4Rank {
 
     #[allow(clippy::too_many_arguments)]
     fn run_gemma4_mtp_step(
-        &self,
+        &mut self,
         sess: &Session,
         comm: Option<&Comm>,
         tokens: &[i32],
@@ -292,6 +354,10 @@ impl Gemma4Rank {
         q_start: &[i32],
         max_kv_len: i32,
         max_blocks_per_seq: i32,
+        k_steps: usize,
+        step: usize,
+        draft_sampling: Option<&[DraftSamplingSpec]>,
+        dist: Option<&mut DraftTopKDist>,
         out_tokens: &mut [i32],
         stream: OnecatStream,
     ) -> Result<()> {
@@ -542,25 +608,67 @@ impl Gemma4Rank {
             },
             stream,
         )?;
-        self.lm_head.project_and_local_argmax(
-            sess,
-            DevicePtr::from_buf(&mtp.d_draft_out),
-            b,
-            ws_ptr,
-            ws_bytes,
-            0,
-            0,
-            stream,
-        )?;
-        self.lm_head.finish_greedy_argmax(
-            comm,
-            b,
-            DeviceMutPtr::from_buf(&mtp.d_draft_tok_out),
-            true,
-            true,
-            false,
-            stream,
-        )?;
+        if let (Some(specs), Some(d)) = (draft_sampling, dist) {
+            let actual_b = tokens.len();
+            let softcap = self.meta.final_logit_softcapping;
+            let mtp_mut = self
+                .gemma4_mtp
+                .as_mut()
+                .ok_or_else(|| anyhow::anyhow!("Gemma 4 MTP missing during stochastic draft"))?;
+            let h_out = DevicePtr::from_buf(&mtp_mut.d_draft_out);
+            let tok_out = DeviceMutPtr::from_buf(&mtp_mut.d_draft_tok_out);
+            sample_qpn8_draft_step(
+                &mut mtp_mut.stochastic,
+                sess,
+                comm,
+                &self.lm_head,
+                h_out,
+                specs,
+                actual_b,
+                k_steps,
+                step,
+                softcap,
+                tok_out,
+                d,
+                stream,
+            )?;
+            for (idx, dst) in out_tokens.iter_mut().enumerate().take(actual_b) {
+                *dst = d.draft_tokens[idx * k_steps + step];
+            }
+            return Ok(());
+        }
+        if self.lm_head.qpn4_draft().is_some() || self.lm_head.qpn8_target().is_some() {
+            self.lm_head.run_qpn_draft_argmax(
+                sess,
+                comm,
+                DevicePtr::from_buf(&mtp.d_draft_out),
+                b,
+                DeviceMutPtr::from_buf(&mtp.d_draft_tok_out),
+                ws_ptr,
+                ws_bytes,
+                stream,
+            )?;
+        } else {
+            self.lm_head.project_and_local_argmax(
+                sess,
+                DevicePtr::from_buf(&mtp.d_draft_out),
+                b,
+                ws_ptr,
+                ws_bytes,
+                0,
+                0,
+                stream,
+            )?;
+            self.lm_head.finish_greedy_argmax(
+                comm,
+                b,
+                DeviceMutPtr::from_buf(&mtp.d_draft_tok_out),
+                true,
+                true,
+                false,
+                stream,
+            )?;
+        }
         mtp.d_draft_tok_out.copy_to_host_slice(out_tokens, stream)?;
         ops_mem::stream_sync(stream)
     }

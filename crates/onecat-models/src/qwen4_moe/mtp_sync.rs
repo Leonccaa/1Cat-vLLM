@@ -5,6 +5,8 @@
 
 #[path = "mtp_capture.rs"]
 mod mtp_capture;
+#[path = "mtp_stochastic.rs"]
+mod mtp_stochastic;
 
 use anyhow::Result;
 use onecat_ops::spec as ops_spec;

@@ -15,8 +15,8 @@ use onecat_ops::{
 use onecat_plan::AccelerationProfile;
 
 use crate::blocks::{
-    NgramLookupDrafter, PoolingStrategy, build_dummy_embed_step, pool_and_normalize,
-    read_fp16_hidden_f32,
+    NgramLookupDrafter, PoolingStrategy, build_dummy_embed_step,
+    init_qpn8_qpn4_lockstep_if_headroom, pool_and_normalize, read_fp16_hidden_f32,
 };
 use crate::{GraphCaptureDims, ModelRunner, MtpRoundInput, MtpSyncInput, StepInput};
 
@@ -249,6 +249,28 @@ impl ModelRunner for Gemma4Rank {
         }
     }
 
+    #[inline]
+    fn spec_capture_widths(&self) -> Vec<usize> {
+        if self.gemma4_mtp.is_some() {
+            crate::blocks::dflash2::discrete_spec_capture_widths(self.mtp_steps())
+        } else {
+            let k = self.mtp_steps();
+            if k == 0 { Vec::new() } else { vec![k] }
+        }
+    }
+
+    #[inline]
+    fn set_mtp_capture_width(&mut self, k: usize) {
+        let max_k = self.mtp_steps().max(1);
+        self.capture_spec_k = k.clamp(1, max_k);
+    }
+
+    fn take_last_draft_dist(&mut self) -> Option<crate::DraftTopKDist> {
+        self.gemma4_mtp
+            .as_mut()
+            .and_then(|m| m.last_draft_dist.take())
+    }
+
     fn prepare_mtp_draft_capture(
         &mut self,
         _sess: &Session,
@@ -279,7 +301,8 @@ impl ModelRunner for Gemma4Rank {
         bucket_size: usize,
         stream: OnecatStream,
     ) -> Result<()> {
-        let k1 = self.mtp_steps() + 1;
+        let max_k = self.mtp_steps().max(1);
+        let k1 = self.capture_spec_k.clamp(1, max_k) + 1;
         self.pending_vision.clear();
         self.ple_clamped_uploaded = false;
         if self.ple_global.is_some() {
@@ -310,7 +333,8 @@ impl ModelRunner for Gemma4Rank {
         bucket_size: usize,
         stream: OnecatStream,
     ) -> Result<()> {
-        let k1 = self.mtp_steps() + 1;
+        let max_k = self.mtp_steps().max(1);
+        let k1 = self.capture_spec_k.clamp(1, max_k) + 1;
         self.forward_backbone_tokens(
             sess,
             comm,
@@ -584,12 +608,23 @@ impl ModelRunner for Gemma4Rank {
 
     fn warmup_comm(
         &mut self,
-        _sess: &Session,
+        sess: &Session,
         comm: Option<&Comm>,
-        _stream: OnecatStream,
+        stream: OnecatStream,
     ) -> Result<()> {
         if self.lm_head.is_sharded() {
             let _ = self.lm_head.ensure_p2p_ll_ready(comm, false)?;
+        }
+        if self.gemma4_mtp.is_some() {
+            // Lockstep QPN8/QPN4 init for Gemma 4 Q-only MTP fast draft + certified verify + stochastic T>0.
+            init_qpn8_qpn4_lockstep_if_headroom(
+                sess,
+                comm,
+                &mut self.lm_head,
+                1024 * 1024 * 1024,
+                true,
+                stream,
+            )?;
         }
         Ok(())
     }

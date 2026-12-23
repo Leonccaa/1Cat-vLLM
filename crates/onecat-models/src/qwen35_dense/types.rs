@@ -253,6 +253,8 @@ pub(super) struct MtpRunnerState {
     // Lazily packed INT4-QPN4 Target Verify coarse LM head (exact FP16 Stage-2 certified, M <= 8)
     pub(super) qpn4_verify_head: Option<PackedQpnWeight>,
     pub(super) qpn4_verify_initialized: bool,
+    pub(super) stochastic: Option<crate::blocks::SpecStochasticScratch>,
+    pub(super) last_draft_dist: Option<crate::DraftTopKDist>,
 }
 
 impl MtpRunnerState {

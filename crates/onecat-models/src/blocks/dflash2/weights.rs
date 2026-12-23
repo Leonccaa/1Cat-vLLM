@@ -497,6 +497,8 @@ impl SharedDFlash2Engine {
             candidate_selector,
             draft_ring: None,
             draft_ring_slots: Vec::new(),
+            stochastic: None,
+            last_draft_dist: None,
         })
     }
 }

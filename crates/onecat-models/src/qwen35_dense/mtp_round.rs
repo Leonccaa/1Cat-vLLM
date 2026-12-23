@@ -2,6 +2,9 @@
 // Copyright (c) 2025-2026 1CatAI and contributors
 // 1Cat-vLLM 2.0.0 — Qwen3.5 / Qwen3.8 Dense MTP prefill sync, speculative round, and post-verify sync.
 
+#[path = "mtp_stochastic.rs"]
+mod mtp_stochastic;
+
 use anyhow::{Result, bail};
 use onecat_ops::mem as ops_mem;
 use onecat_ops::spec as ops_spec;
@@ -9,6 +12,7 @@ use onecat_ops::{
     Comm, DeviceMutPtr, DevicePtr, GraphCache, OnecatMtpCommitSyncDesc, OnecatStream, Session,
 };
 
+use crate::blocks::should_run_stochastic_draft;
 use crate::{
     MTP_DRAFT_GRAPH_BASE, MTP_SYNC_GRAPH_BASE, MTP_VERIFY_GRAPH_BASE, MtpRoundInput, MtpSyncInput,
     StepInput, spec_graph_key,
@@ -431,7 +435,15 @@ impl Qwen35DenseRank {
             mtp.verify_done_ev.record(copy_stream)?;
             ops_mem::stream_wait_event(stream, &mtp.verify_done_ev)?;
         }
-        if split_graphs.is_none() {
+        let use_stochastic = should_run_stochastic_draft(
+            round.materialize_logits,
+            &round.draft_sampling,
+            &self.lm_head,
+        );
+        if let Some(ref mut mtp) = self.mtp {
+            mtp.last_draft_dist = None;
+        }
+        if split_graphs.is_none() || use_stochastic {
             self.launch_mtp_prep_round(eff_b as i32, k as i32, stream)?;
         }
 
@@ -439,7 +451,32 @@ impl Qwen35DenseRank {
         // off, and reports exact CUDA-Graph `draft_p50`/`verify_p50` with `--spec-gpu-timing`.
         self.last_spec_fused = false;
         self.spec_timer.mark_start(sess, stream)?;
-        if let Some((dk, vk)) = split_graphs {
+        if use_stochastic {
+            self.run_mtp_draft_steps_stochastic(
+                sess,
+                comm,
+                actual_b,
+                eff_b,
+                k,
+                max_kv_len,
+                dst_stride as i32,
+                &round.draft_sampling,
+                stream,
+            )?;
+            self.spec_timer.mark_after_draft(stream)?;
+            match if use_graph { verify_key } else { None } {
+                Some(key) if graph_cache.has(key) => graph_cache.launch(key, stream)?,
+                _ => self.forward_mtp_verify_inner(
+                    sess,
+                    comm,
+                    eff_b,
+                    k,
+                    max_kv_len,
+                    dst_stride as i32,
+                    stream,
+                )?,
+            }
+        } else if let Some((dk, vk)) = split_graphs {
             graph_cache.launch(dk, stream)?;
             self.spec_timer.mark_after_draft(stream)?;
             graph_cache.launch(vk, stream)?;
@@ -514,12 +551,14 @@ impl Qwen35DenseRank {
             )?;
             self.spec_timer.mark_after_verify(stream)?;
             let mtp = self.mtp_mut()?;
-            ops_mem::memcpy_d2h_slice_async(
-                &mut mtp.h_round_out[..n_drafts],
-                DevicePtr::from_buf(&mtp.d_round_out),
-                stream,
-            )?;
-            ops_mem::stream_sync(stream)?;
+            if !use_stochastic {
+                ops_mem::memcpy_d2h_slice_async(
+                    &mut mtp.h_round_out[..n_drafts],
+                    DevicePtr::from_buf(&mtp.d_round_out),
+                    stream,
+                )?;
+                ops_mem::stream_sync(stream)?;
+            }
             return Ok((mtp.h_round_out[..n_drafts].to_vec(), Vec::new()));
         }
 

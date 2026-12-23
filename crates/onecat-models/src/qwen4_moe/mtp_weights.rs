@@ -222,6 +222,8 @@ pub(super) struct Qwen4MtpState {
     pub(super) last_verify_k: usize,
     pub(super) last_verify_eff_b: usize,
     pub(super) last_verify_used_graph: bool,
+    pub(super) stochastic: Option<crate::blocks::SpecStochasticScratch>,
+    pub(super) last_draft_dist: Option<crate::DraftTopKDist>,
 }
 
 impl Qwen4MtpState {
@@ -618,5 +620,7 @@ pub(super) fn init_mtp_state(
         last_verify_k: 0,
         last_verify_eff_b: 0,
         last_verify_used_graph: false,
+        stochastic: None,
+        last_draft_dist: None,
     })
 }

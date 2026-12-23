@@ -133,6 +133,8 @@ pub(super) fn init_mtp_runner_state(
         sync_launched_in_round: false,
         qpn4_verify_head: None,
         qpn4_verify_initialized: false,
+        stochastic: None,
+        last_draft_dist: None,
     })
 }
 

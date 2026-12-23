@@ -354,6 +354,12 @@ fn config_has_num_mtp_layers(config: &EngineConfig, model_cfg: &ModelConfig) -> 
         .is_some_and(|n| n > 0)
 }
 
+fn dspark_candidate_has_rank0(dir: &Path) -> bool {
+    dir.join("rank0.1cw").is_file()
+        || dir.join("stage0").join("rank0.1cw").is_file()
+        || dir.join("dsv41_dspark").join("rank0.1cw").is_file()
+}
+
 fn has_dspark_sidecar(pack_dir: &Path) -> bool {
     let explicit = std::env::var_os("ONECAT_DSPARK_DIR")
         .filter(|v| !v.is_empty())
@@ -368,7 +374,7 @@ fn has_dspark_sidecar(pack_dir: &Path) -> bool {
     candidates
         .into_iter()
         .flatten()
-        .any(|d| d.join("rank0.1cw").is_file())
+        .any(|d| dspark_candidate_has_rank0(&d))
 }
 
 /// Returns true iff adaptive dynamic-K speculative scheduling is active for width `k`.
@@ -598,5 +604,22 @@ pub(crate) fn resolve_spec(
                 k,
             )
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::dspark_candidate_has_rank0;
+
+    #[test]
+    fn dspark_candidate_detects_flat_stage0_and_sidecar_layouts() {
+        let base = std::env::temp_dir().join(format!("onecat_plan_dspark_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let stage0 = base.join("nested").join("stage0");
+        std::fs::create_dir_all(&stage0).expect("mkdir stage0");
+        std::fs::write(stage0.join("rank0.1cw"), b"ok").expect("write rank0");
+        assert!(dspark_candidate_has_rank0(&base.join("nested")));
+        assert!(!dspark_candidate_has_rank0(&base.join("missing")));
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

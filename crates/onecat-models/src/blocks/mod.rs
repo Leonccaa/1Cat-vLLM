@@ -17,6 +17,7 @@ pub mod lora;
 pub mod moe_dispatch;
 pub mod spec_driver;
 pub mod spec_selector;
+pub mod spec_stochastic;
 pub mod spec_timing;
 pub mod split_save;
 pub mod step_io;
@@ -52,6 +53,11 @@ pub use moe_dispatch::{MoeExpertDims, MoeExperts, MoeForwardArgs, forward_moe_ex
 pub use spec_driver::{NgramLookupDrafter, SpecRoundHelpers, SpecRoundOutcome, SpeculativeDriver};
 pub use spec_selector::{
     DEFAULT_SELECTOR_TOP_K, SelectorBufferBytes, SelectorLayout, SpecCandidateSelector,
+};
+pub use spec_stochastic::{
+    STOCHASTIC_DRAFT_MAX_ROWS, STOCHASTIC_DRAFT_TOPK, SpecStochasticScratch,
+    can_run_stochastic_qpn8, init_qpn8_qpn4_lockstep_if_headroom, merge_filter_sample_draft_row,
+    sample_qpn8_draft_parallel, sample_qpn8_draft_step, should_run_stochastic_draft,
 };
 pub use spec_timing::{SpecGpuTimer, SpecGpuTiming};
 pub use split_save::{SplitSave, SplitSavePlan};
