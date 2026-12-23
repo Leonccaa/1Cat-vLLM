@@ -1137,23 +1137,50 @@ bool test_fp8_qkv_chain(OnecatSession sess, OnecatStream stream, bool has_idx) {
       CHECK_OK(onecat_dense_linear_ex_rmsnorm(sess, &d2, d_qn.ptr, eps, stream));
       return true;
     };
-    auto run_fused = [&]() -> bool {
-      CHECK_OK(onecat_dense_fp8_qpn8_qkv_chain_m8(
+    auto run_fused = [&]() -> OnecatStatus {
+      return onecat_dense_fp8_qpn8_qkv_chain_m8(
           sess, d_x.ptr, d_qaq.ptr, static_cast<const float*>(d_qas.ptr),
           d_kvq.ptr, static_cast<const float*>(d_kvs.ptr), d_qn.ptr, d_qbq.ptr,
           static_cast<const float*>(d_qbs.ptr), has_idx ? d_ixq.ptr : nullptr,
           has_idx ? static_cast<const float*>(d_ixs.ptr) : nullptr, d_ql_g.ptr,
           d_kvl_g.ptr, d_qo_g.ptr, has_idx ? d_ixo_g.ptr : nullptr,
-          static_cast<float*>(d_ws.ptr), d_ws.bytes, m, bn, bk, eps, stream));
-      return true;
+          static_cast<float*>(d_ws.ptr), d_ws.bytes, m, bn, bk, eps, stream);
     };
 
-    if (!run_fused()) return false;
+    {
+      OnecatStatus _qkv_st = run_fused();
+      if (_qkv_st != ONECAT_OK) {
+        const char* _qkv_err = onecat_last_error();
+        // The fused qkv_chain kernel needs all 224 CTAs co-resident for its
+        // grid barrier. On a device that cannot host them (e.g. 72-SM Volta at
+        // 3 CTAs/SM = 216 < 224) it correctly returns ONECAT_ERR_UNSUPPORTED
+        // to avoid a deadlock, and production (deepseek_v41/mla_proj.rs) falls
+        // back to the reference path. SKIP -- but ONLY for the residency
+        // rejection; a different UNSUPPORTED reason (e.g. "unsupported shape")
+        // must still fail so real geometry bugs are not masked.
+        if (_qkv_st == ONECAT_ERR_UNSUPPORTED && _qkv_err != nullptr &&
+            strstr(_qkv_err, "insufficient resident CTAs") != nullptr) {
+          std::printf(
+              "[SKIP] test_fp8_qkv_chain(has_idx=%d): %s -- device cannot "
+              "co-reside the 224-CTA grid barrier; production falls back to "
+              "the reference path\n",
+              (int)has_idx, _qkv_err);
+          return true;
+        }
+        std::fprintf(stderr,
+                     "[FAIL] %s:%d: onecat_dense_fp8_qpn8_qkv_chain_m8 -> "
+                     "status=%d err='%s'\n",
+                     __FILE__, __LINE__, static_cast<int>(_qkv_st),
+                     _qkv_err != nullptr ? _qkv_err : "");
+        ++g_failures;
+        return false;
+      }
+    }
     CHECK_OK(onecat_stream_sync(stream));
     OnecatGraphCache gc = nullptr;
     CHECK_OK(onecat_graph_cache_create(sess, &gc));
     CHECK_OK(onecat_graph_begin_capture(gc, stream));
-    if (!run_fused()) return false;
+    CHECK_OK(run_fused());
     CHECK_OK(onecat_graph_end_capture(gc, 1u, stream));
     for (int rep = 0; rep < 9; ++rep) CHECK_OK(onecat_graph_launch(gc, 1u, stream));
     CHECK_OK(onecat_stream_sync(stream));
