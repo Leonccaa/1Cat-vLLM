@@ -2,15 +2,15 @@
 // Copyright (c) 2025-2026 1CatAI and contributors
 // 1Cat-vLLM 2.1.0 — DeepSeek-V4.1 / V3.2 DSML Lark + JSON-Schema tool grammar builder.
 
-use std::collections::HashSet;
 use std::fmt::Write as _;
 
-use serde_json::{Map, Value, json};
+use serde_json::{Map, Value};
 
 use super::tool_grammar::{
     ToolDefinition, ToolGrammarOptions, append_think_tag_rules, escape_lark_regex_literal,
-    lark_literal, normalize_schema_object,
+    lark_literal,
 };
+use super::tool_grammar_xml::{XmlCallNeeds, XmlCallStyle, emit_tool_call_rules};
 
 #[path = "tool_grammar_str.rs"]
 mod str_spec;
@@ -96,60 +96,26 @@ pub(super) fn build_dsml_lark(
     let alts: Vec<String> = (0..tools.len()).map(|i| format!("call_{i}")).collect();
     let _ = writeln!(g, "tool_invoke: {}", alts.join(" | "));
 
-    let mut needs_str_close = false;
-    let mut needs_any_param = false;
     let pclose_esc = escape_lark_regex_literal(tags.param_close);
-
-    for (i, tool) in tools.iter().enumerate() {
-        let inv_open = format!("{}name=\"{}\">", tags.invoke_open_prefix, tool.name);
-        let inv_close = format!("\n{}", tags.invoke_close);
-        let variants = collect_top_level_variants(&tool.parameters, &tool.parameters, 0);
-        if variants.len() <= 1 {
-            let eff_schema = variants.first().unwrap_or(&tool.parameters);
-            let (param_refs, param_rules, used_str, used_any) = build_dsml_param_rules(
-                &i.to_string(),
-                eff_schema,
-                &tool.parameters,
-                tags,
-                &pclose_esc,
-            )?;
-            needs_str_close |= used_str;
-            needs_any_param |= used_any;
-            emit_dsml_call_rule(
-                &mut g,
-                &format!("call_{i}"),
-                &inv_open,
-                &inv_close,
-                &param_refs,
-                &param_rules,
-            );
-        } else {
-            let var_names: Vec<String> = (0..variants.len())
-                .map(|v| format!("call_{i}_v{v}"))
-                .collect();
-            let _ = writeln!(g, "call_{i}: {}", var_names.join(" | "));
-            for (v, var_schema) in variants.iter().enumerate() {
-                let tag_id = format!("{i}_v{v}");
-                let (param_refs, param_rules, used_str, used_any) = build_dsml_param_rules(
-                    &tag_id,
-                    var_schema,
-                    &tool.parameters,
-                    tags,
-                    &pclose_esc,
-                )?;
-                needs_str_close |= used_str;
-                needs_any_param |= used_any;
-                emit_dsml_call_rule(
-                    &mut g,
-                    &format!("call_{i}_v{v}"),
-                    &inv_open,
-                    &inv_close,
-                    &param_refs,
-                    &param_rules,
-                );
-            }
-        }
-    }
+    let style = XmlCallStyle {
+        call_open: &|name| format!("{}name=\"{name}\">", tags.invoke_open_prefix),
+        call_close: &format!("\n{}", tags.invoke_close),
+        param_open: &|key, is_str| {
+            format!(
+                "\n{}name=\"{key}\" string=\"{is_str}\">",
+                tags.param_open_prefix
+            )
+        },
+        param_close: tags.param_close,
+        forbidden_close: tags.param_close,
+        forbid_frame_tags: false,
+        str_close_rule: "dsml_str_close",
+        any_param_rule: "dsml_any_param",
+    };
+    let XmlCallNeeds {
+        str_close: mut needs_str_close,
+        any_param: needs_any_param,
+    } = emit_tool_call_rules(&mut g, tools, &style)?;
 
     if needs_any_param {
         needs_str_close = true;
@@ -167,33 +133,6 @@ pub(super) fn build_dsml_lark(
         append_think_tag_rules(&mut g);
     }
     Ok(g)
-}
-
-fn emit_dsml_call_rule(
-    g: &mut String,
-    rule_name: &str,
-    inv_open: &str,
-    inv_close: &str,
-    param_refs: &[String],
-    param_rules: &str,
-) {
-    if param_refs.is_empty() {
-        let _ = writeln!(
-            g,
-            "{rule_name}: {} {}",
-            lark_literal(inv_open),
-            lark_literal(inv_close)
-        );
-    } else {
-        let _ = writeln!(
-            g,
-            "{rule_name}: {} {} {}",
-            lark_literal(inv_open),
-            param_refs.join(" "),
-            lark_literal(inv_close)
-        );
-    }
-    g.push_str(param_rules);
 }
 
 fn lookup_json_pointer<'a>(root: &'a Value, pointer: &str) -> Option<&'a Value> {
@@ -287,147 +226,6 @@ pub(super) fn collect_top_level_variants(schema: &Value, root: &Value, depth: us
     vec![resolved]
 }
 
-fn build_dsml_param_rules(
-    rule_tag: &str,
-    schema: &Value,
-    root_schema: &Value,
-    tags: DsmlTags,
-    pclose_esc: &str,
-) -> Result<(Vec<String>, String, bool, bool), String> {
-    let props = schema.get("properties").and_then(Value::as_object);
-    let required: HashSet<&str> = schema
-        .get("required")
-        .and_then(Value::as_array)
-        .map(|arr| arr.iter().filter_map(Value::as_str).collect())
-        .unwrap_or_default();
-
-    let Some(prop_map) = props else {
-        return Ok(empty_props_fallback(schema));
-    };
-    if prop_map.is_empty() {
-        return Ok(empty_props_fallback(schema));
-    }
-
-    let mut keys: Vec<&String> = prop_map.keys().collect();
-    keys.sort_by(|a, b| {
-        let ar = required.contains(a.as_str());
-        let br = required.contains(b.as_str());
-        br.cmp(&ar).then_with(|| a.cmp(b))
-    });
-
-    let defs_val = root_schema
-        .get("$defs")
-        .or_else(|| schema.get("$defs"))
-        .cloned();
-    let legacy_defs_val = root_schema
-        .get("definitions")
-        .or_else(|| schema.get("definitions"))
-        .cloned();
-
-    let mut refs = Vec::with_capacity(keys.len());
-    let mut rules = String::new();
-    let mut used_str_close = false;
-
-    for (j, key) in keys.iter().enumerate() {
-        let raw_prop = prop_map.get(*key).cloned().unwrap_or_else(|| json!({}));
-        let prop_schema = resolve_local_ref(&raw_prop, root_schema, 0);
-        let is_req = required.contains(key.as_str());
-        let is_str = schema_is_string(&prop_schema);
-        let str_attr = if is_str { "true" } else { "false" };
-
-        let p_rule = format!("p_{rule_tag}_{j}");
-        let open_tag = format!(
-            "\n{}name=\"{key}\" string=\"{str_attr}\">",
-            tags.param_open_prefix
-        );
-
-        if is_str {
-            let str_ctx = StringValContext {
-                rule_tag,
-                param_idx: j,
-                root_schema,
-                pclose_esc,
-                forbidden_close: tags.param_close,
-                close_literal: tags.param_close,
-                forbid_qwen4_frame_tags: false,
-            };
-            match build_dsml_string_val_spec(&str_ctx, &prop_schema)? {
-                DsmlStrSpec::GenericClose => {
-                    used_str_close = true;
-                    let _ = writeln!(
-                        rules,
-                        "{p_rule}: {} dsml_str_close",
-                        lark_literal(&open_tag)
-                    );
-                }
-                DsmlStrSpec::EmptyOnly => {
-                    let _ = writeln!(
-                        rules,
-                        "{p_rule}: {} {}",
-                        lark_literal(&open_tag),
-                        lark_literal(tags.param_close),
-                    );
-                }
-                DsmlStrSpec::RuleRhs { rhs, extra_term } => {
-                    let v_rule = format!("pv_{rule_tag}_{j}");
-                    let _ = writeln!(
-                        rules,
-                        "{p_rule}: {} {v_rule} {}\n{v_rule}: {rhs}",
-                        lark_literal(&open_tag),
-                        lark_literal(tags.param_close),
-                    );
-                    if let Some(term_line) = extra_term {
-                        rules.push_str(&term_line);
-                    }
-                }
-                DsmlStrSpec::ClosedRule { rhs, extra_term } => {
-                    let v_rule = format!("pv_{rule_tag}_{j}");
-                    let _ = writeln!(
-                        rules,
-                        "{p_rule}: {} {v_rule}\n{v_rule}: {rhs}",
-                        lark_literal(&open_tag),
-                    );
-                    rules.push_str(&extra_term);
-                }
-            }
-        } else {
-            let v_rule = format!("pv_{rule_tag}_{j}");
-            let eff = attach_root_defs(
-                normalize_schema_object(prop_schema),
-                defs_val.as_ref(),
-                legacy_defs_val.as_ref(),
-            );
-            let eff_str = serde_json::to_string(&eff).unwrap_or_else(|_| "{}".to_string());
-            let _ = writeln!(
-                rules,
-                "{p_rule}: {} {v_rule} {}\n{v_rule}: %json {eff_str}",
-                lark_literal(&open_tag),
-                lark_literal(tags.param_close),
-            );
-        }
-
-        if is_req {
-            refs.push(p_rule);
-        } else {
-            refs.push(format!("{p_rule}?"));
-        }
-    }
-
-    Ok((refs, rules, used_str_close, false))
-}
-
-fn empty_props_fallback(schema: &Value) -> (Vec<String>, String, bool, bool) {
-    if schema.get("additionalProperties") == Some(&Value::Bool(false)) {
-        return (Vec::new(), String::new(), false, false);
-    }
-    (
-        vec!["(dsml_any_param)*".to_string()],
-        String::new(),
-        false,
-        true,
-    )
-}
-
 pub(super) enum DsmlStrSpec {
     GenericClose,
     EmptyOnly,
@@ -489,6 +287,7 @@ mod tests {
     use super::*;
     use crate::grammar::{ToolChoice, compile_tool_grammar};
     use crate::parsers::ParserFamily;
+    use serde_json::json;
 
     #[test]
     fn test_dsml_regex_preserves_already_escaped_slashes() {

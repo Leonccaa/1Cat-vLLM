@@ -32,6 +32,7 @@ pub(crate) fn close_think_candidates(family: ParserFamily) -> &'static [&'static
         | ParserFamily::Qwen4
         | ParserFamily::DeepSeekV41
         | ParserFamily::DeepSeekV32
+        | ParserFamily::Glm
         | ParserFamily::Generic => &["</think>", "<|/content_thinking|>", "<channel|>"],
     }
 }
@@ -50,6 +51,7 @@ pub(crate) fn open_think_candidates(family: ParserFamily) -> &'static [&'static 
         | ParserFamily::Qwen4
         | ParserFamily::DeepSeekV41
         | ParserFamily::DeepSeekV32
+        | ParserFamily::Glm
         | ParserFamily::Generic => &["<think>"],
     }
 }

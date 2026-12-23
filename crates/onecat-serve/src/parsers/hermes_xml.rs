@@ -65,7 +65,7 @@ fn is_proper_prefix(s: &str, tag: &str) -> bool {
 }
 
 /// Appends RFC 8259 JSON-escaped string contents (without outer quotes) into `out`.
-fn json_escape_contents(s: &str) -> String {
+pub(super) fn json_escape_contents(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
     for ch in s.chars() {
         match ch {
@@ -114,7 +114,7 @@ fn is_keyword_followed_by_ws(s: &str, kw: &str) -> bool {
         .is_some_and(|rest| rest.bytes().all(|b| b.is_ascii_whitespace()))
 }
 
-fn emit_param_key_prefix(
+pub(super) fn emit_param_key_prefix(
     index: usize,
     param_count: &mut usize,
     param_name: &str,
@@ -248,6 +248,50 @@ pub(super) fn find_xml_close_tag_with_schema(
     None
 }
 
+/// Closes a call whose arguments were streamed: the closing brace and `Complete`.
+pub(super) fn emit_streamed_call_close(index: usize, out: &mut Vec<ToolDelta>) {
+    out.push(ToolDelta::ArgsDelta {
+        index,
+        delta: "}".to_string(),
+    });
+    out.push(ToolDelta::Complete { index });
+}
+
+/// Emits a call that was collected whole: formats `raw_params` against the tool's schema
+/// (union and strict schemas included) and emits Start, arguments and Complete when the result
+/// is valid JSON. Returns whether a call was emitted.
+pub(super) fn emit_assembled_xml_call(
+    name: String,
+    raw_params: &[(String, String)],
+    tool_schemas: Option<&ToolParamSchemaIndex>,
+    next_index: &mut usize,
+    out: &mut Vec<ToolDelta>,
+) -> bool {
+    if name.is_empty() {
+        return false;
+    }
+    let args = match tool_schemas {
+        Some(idx) => match idx.format_xml_call_args(&name, raw_params) {
+            Ok(a) => a,
+            Err(_) => return false,
+        },
+        None => format_flat_xml_params(raw_params, |_| ParamTypeHint::Any),
+    };
+    if serde_json::from_str::<Value>(&args).is_err() {
+        return false;
+    }
+    let index = *next_index;
+    *next_index += 1;
+    out.push(ToolDelta::Start {
+        index,
+        id: make_tool_call_id(),
+        name,
+    });
+    out.push(ToolDelta::ArgsDelta { index, delta: args });
+    out.push(ToolDelta::Complete { index });
+    true
+}
+
 pub(super) fn emit_completed_xml_call(
     xml: &mut XmlCallState,
     next_index: &mut usize,
@@ -261,34 +305,11 @@ pub(super) fn emit_completed_xml_call(
     xml.active_param = None;
     xml.started = false;
     if let Some(index) = streamed_idx {
-        out.push(ToolDelta::ArgsDelta {
-            index,
-            delta: "}".to_string(),
-        });
-        out.push(ToolDelta::Complete { index });
+        emit_streamed_call_close(index, out);
         xml.completed_any = true;
         return;
     }
-    if name.is_empty() {
-        return;
-    }
-    let args = match tool_schemas {
-        Some(idx) => match idx.format_xml_call_args(&name, &raw_params) {
-            Ok(a) => a,
-            Err(_) => return,
-        },
-        None => format_flat_xml_params(&raw_params, |_| ParamTypeHint::Any),
-    };
-    if serde_json::from_str::<Value>(&args).is_ok() {
-        let index = *next_index;
-        *next_index += 1;
-        out.push(ToolDelta::Start {
-            index,
-            id: make_tool_call_id(),
-            name,
-        });
-        out.push(ToolDelta::ArgsDelta { index, delta: args });
-        out.push(ToolDelta::Complete { index });
+    if emit_assembled_xml_call(name, &raw_params, tool_schemas, next_index, out) {
         xml.completed_any = true;
     }
 }

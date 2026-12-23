@@ -9,7 +9,11 @@ pub mod single_tool_mask;
 mod tests;
 pub mod tool_grammar;
 mod tool_grammar_dsml;
+mod tool_grammar_glm;
+#[cfg(test)]
+mod tool_grammar_glm_tests;
 mod tool_grammar_qwen4;
+mod tool_grammar_xml;
 #[cfg(test)]
 mod transition_tests;
 
