@@ -14,6 +14,7 @@ use onecat_vision::{
     plan_pixtral_grid, resize_rgb_bicubic, smart_resize_grid,
 };
 
+use super::vision_cache::PreparedPicture;
 use super::{AUDIO_PLACEHOLDER, VIDEO_PLACEHOLDER, VISION_PLACEHOLDER};
 
 pub(super) fn split_media_placeholders(text: &str) -> Vec<&str> {
@@ -37,7 +38,33 @@ pub(super) fn split_media_placeholders(text: &str) -> Vec<&str> {
     }
 }
 
-pub(super) fn hash_video_frames(frames: &[RgbImage]) -> u64 {
+/// Hashes and resizes one decoded picture or video and lays out its tokens.
+pub(super) fn prepare_media_item(
+    is_video: bool,
+    frames: Vec<RgbImage>,
+    eff: &VisionModelMetadata,
+) -> Result<PreparedPicture> {
+    let first = frames
+        .first()
+        .context("video media item contains zero frames")?;
+    let base_hash = if is_video {
+        hash_video_frames(&frames)
+    } else {
+        fnv1a_64_image(first)
+    };
+    let decoded_bytes = frames.iter().map(|f| f.data.len()).sum();
+    let mut tokens = Vec::new();
+    let (input, grid_thw) =
+        expand_single_media_item(is_video, frames, eff, base_hash, &mut tokens)?;
+    Ok(PreparedPicture {
+        tokens,
+        input,
+        grid_thw,
+        decoded_bytes,
+    })
+}
+
+fn hash_video_frames(frames: &[RgbImage]) -> u64 {
     let mut acc = 0xcbf2_9ce4_8422_2325u64 ^ (frames.len() as u64);
     for frame in frames {
         acc ^= fnv1a_64_image(frame);
@@ -110,13 +137,13 @@ fn push_vision_span(tokens: &mut Vec<i32>, meta: &VisionModelMetadata, count: us
     offset
 }
 
-pub(super) fn expand_single_media_item(
+fn expand_single_media_item(
     is_video: bool,
     mut frames: Vec<RgbImage>,
     eff: &VisionModelMetadata,
     base_hash: u64,
     prompt_tokens: &mut Vec<i32>,
-) -> Result<(VisionImageInput, usize, [i32; 3])> {
+) -> Result<(VisionImageInput, [i32; 3])> {
     let first = frames
         .first()
         .context("video media item contains zero frames")?;
@@ -128,7 +155,7 @@ pub(super) fn expand_single_media_item(
         let toff = push_vision_span(prompt_tokens, eff, n_tok);
         let mut v = VisionImageInput::new(prepped, chash, toff, n_tok);
         v.grid_thw = Some(gthw);
-        return Ok((v, toff, gthw));
+        return Ok((v, gthw));
     }
     if !is_video && eff.arch == VisionArch::MistralPixtral {
         let max_edge = if eff.max_image_edge > 0 {
@@ -154,7 +181,7 @@ pub(super) fn expand_single_media_item(
         let resized = resize_rgb_bicubic(&frames.remove(0), pg.height, pg.width)?;
         let mut v = VisionImageInput::new(resized, chash, toff, n_prompt);
         v.grid_thw = Some(gthw);
-        return Ok((v, toff, gthw));
+        return Ok((v, gthw));
     }
     if eff.arch == VisionArch::MuseGlimmer {
         anyhow::ensure!(
@@ -182,7 +209,7 @@ pub(super) fn expand_single_media_item(
         };
         let mut v = VisionImageInput::new(img, chash, toff, n_tok);
         v.grid_thw = Some(gthw);
-        return Ok((v, toff, gthw));
+        return Ok((v, gthw));
     }
     if !is_video && eff.arch == VisionArch::DeepSeekVl {
         let dg = plan_deepseek_v41_grid(
@@ -199,7 +226,7 @@ pub(super) fn expand_single_media_item(
         let toff = push_vision_span(prompt_tokens, eff, dg.num_tokens);
         let mut v = VisionImageInput::new(frames.remove(0), chash, toff, dg.num_tokens);
         v.grid_thw = Some(gthw);
-        return Ok((v, toff, gthw));
+        return Ok((v, gthw));
     }
     let g = smart_resize_grid(
         first.height,
@@ -239,7 +266,7 @@ pub(super) fn expand_single_media_item(
         v.grid_thw = Some(gthw);
         v
     };
-    Ok((entry, toff, gthw))
+    Ok((entry, gthw))
 }
 
 fn check_vit_item(tokens: usize) -> Result<()> {

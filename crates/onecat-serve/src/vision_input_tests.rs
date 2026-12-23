@@ -4,7 +4,7 @@
 
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-use onecat_vision::decode_image_data_url;
+use onecat_vision::{decode_image_data_url, fnv1a_64_image};
 use serde_json::json;
 use tokio::io::AsyncWriteExt;
 use tokio::net::TcpListener;
@@ -12,7 +12,7 @@ use tokio::net::TcpListener;
 use super::*;
 use crate::chat_template::{extract_content_and_images, parse_anthropic_image_source};
 
-fn encode_solid_png(width: u32, height: u32, rgb: [u8; 3]) -> Vec<u8> {
+pub(super) fn encode_solid_png(width: u32, height: u32, rgb: [u8; 3]) -> Vec<u8> {
     fn push_chunk(out: &mut Vec<u8>, tag: &[u8; 4], body: &[u8]) {
         out.extend_from_slice(&(body.len() as u32).to_be_bytes());
         let start = out.len();
@@ -59,7 +59,7 @@ fn encode_solid_png(width: u32, height: u32, rgb: [u8; 3]) -> Vec<u8> {
     png
 }
 
-fn test_vision_meta() -> VisionModelMetadata {
+pub(super) fn test_vision_meta() -> VisionModelMetadata {
     VisionModelMetadata {
         arch: onecat_vision::VisionArch::QwenVl,
         patch_size: 16,
