@@ -900,7 +900,7 @@ bool run_paged_attn_case(OnecatSession sess, OnecatStream st, const char* label,
                          const std::vector<int32_t>& q_lens,
                          const std::vector<int32_t>& kv_lens,
                          int32_t sliding_window, OnecatKvCodec codec,
-                         bool with_workspace) {
+                         bool with_workspace, bool drop_mid_block = false) {
   const int32_t num_seqs = static_cast<int32_t>(q_lens.size());
   const int32_t num_q_heads = 8;
   const int32_t num_kv_heads = 2;
@@ -928,6 +928,9 @@ bool run_paged_attn_case(OnecatSession sess, OnecatStream st, const char* label,
     const int32_t nb = (kv_lens[s] + block_size - 1) / block_size;
     for (int32_t b = 0; b < nb; ++b) {
       h_bt[s * max_blocks + b] = perm[p_idx++];
+    }
+    if (drop_mid_block && nb >= 3) {
+      h_bt[s * max_blocks + nb / 2] = -1;
     }
   }
 
@@ -1466,6 +1469,35 @@ bool test_paged_attention_all(OnecatSession sess, OnecatStream st) {
     return false;
   if (!run_paged_attn_case(sess, st, "prefill D=128 FP16 sliding=12", 128, 16,
                            {29}, {45}, 12, ONECAT_KV_FP16, false))
+    return false;
+  // q_len >= 128 and bs=16 take the d128 v5 prefill kernel: ragged tail tiles,
+  // a cached prefix, multi-seq, and a sliding window.
+  if (!run_paged_attn_case(sess, st, "prefill D=128 FP16 bs=16 q=257", 128, 16,
+                           {257, 130}, {257, 130}, 0, ONECAT_KV_FP16, false))
+    return false;
+  if (!run_paged_attn_case(sess, st, "prefill D=128 FP16 bs=16 prefix", 128, 16,
+                           {200, 150}, {712, 481}, 0, ONECAT_KV_FP16, false))
+    return false;
+  if (!run_paged_attn_case(sess, st, "prefill D=128 FP16 bs=16 sliding=100",
+                           128, 16, {300}, {620}, 100, ONECAT_KV_FP16, false))
+    return false;
+  if (!run_paged_attn_case(sess, st, "prefill D=128 FP16 bs=16 q=127", 128, 16,
+                           {127}, {127}, 0, ONECAT_KV_FP16, false))
+    return false;
+  if (!run_paged_attn_case(sess, st, "prefill D=128 FP16 bs=16 q=128", 128, 16,
+                           {128}, {128}, 0, ONECAT_KV_FP16, false))
+    return false;
+  if (!run_paged_attn_case(sess, st, "prefill D=128 FP16 bs=16 q=129 kv=193",
+                           128, 16, {129}, {193}, 0, ONECAT_KV_FP16, false))
+    return false;
+  if (!run_paged_attn_case(sess, st, "prefill D=128 FP16 bs=16 mixed", 128, 16,
+                           {200, 17}, {200, 97}, 0, ONECAT_KV_FP16, false))
+    return false;
+  if (!run_paged_attn_case(sess, st, "prefill D=128 FP16 bs=16 sliding=32",
+                           128, 16, {200}, {288}, 32, ONECAT_KV_FP16, false))
+    return false;
+  if (!run_paged_attn_case(sess, st, "prefill D=128 FP16 bs=16 bt-hole", 128,
+                           16, {200}, {288}, 0, ONECAT_KV_FP16, false, true))
     return false;
   if (!run_paged_attn_case(sess, st, "decode Split-K D=128 FP16 kv=520", 128,
                            32, {1, 1}, {520, 310}, 0, ONECAT_KV_FP16, true))
