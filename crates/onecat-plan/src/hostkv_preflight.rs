@@ -340,6 +340,7 @@ impl HighCapacityInputs<'_> {
             self.free_vram,
             self.pack,
             estimate_vision,
+            self.config.max_concurrency == 0,
         );
         // An explicit compact-Lane request keeps its existing eligibility and
         // fit behavior. Otherwise, try both placements at this C before lowering it.

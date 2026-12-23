@@ -384,7 +384,12 @@ fn finds_the_first_concurrency_tier_using_actual_draft_and_preserves_explicit_c(
         max_concurrency: 64,
         ..cfg.clone()
     };
+    // For an explicit tier the measured free memory after loading remains
+    // authoritative. Probe the same one-byte boundary without the auto reserve.
     input.config = &explicit;
+    input.free_vram = at.vram.usable_vram_bytes;
+    assert_eq!(input.resolve(|| Ok(host)).unwrap().0.max_concurrency, 64);
+    input.free_vram -= 1;
     assert!(input.resolve(|| Ok(host)).is_err());
     for enable_cudagraph in [true, false] {
         for c in [17, 23, 24, 31, 32] {

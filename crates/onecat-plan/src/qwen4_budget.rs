@@ -47,6 +47,7 @@ pub(crate) fn evaluate_qwen4_single(
         free_vram_bytes,
         pack_probe,
         true, // Preserve the native no-pack weight estimate.
+        false,
     )
     .reserve_lane();
     finish_native_qwen4(
@@ -114,6 +115,7 @@ pub(crate) fn estimate_qwen4_base(
     free_vram_bytes: u64,
     pack_probe: Option<OnecwPackProbe>,
     estimate_vision: bool,
+    auto_hostkv: bool,
 ) -> Qwen4Base {
     let (spec_policy, mtp_steps) = spec_budget;
     let requested_bytes = ((total_vram_bytes as f64) * f64::from(config.gpu_memory_util)) as u64;
@@ -121,11 +123,11 @@ pub(crate) fn estimate_qwen4_base(
     let num_gdn_layers = model_cfg.num_gdn_layers();
     let num_kv_layers = model_cfg.num_kv_layers().div_ceil(config.pp_size.max(1));
     let has_qsa_indexer = model_cfg.has_qsa_indexer(pack_probe);
-    // On tight <24 GiB GPUs (#1930, #1951), reserve physical VRAM for post-query CUDA/cuBLAS/Comm
-    // init + post-KV unbudgeted decode packs (m8 attn/GDN, sw_packed, SamplerBuffers) + 768 MiB
-    // runtime churn headroom so `plan` stays aligned with post-load `buffers.rs` and never pushes
-    // 16 GiB cards to 98% physical occupancy at `--gpu-memory-util 0.90`.
-    let tight_vram_cap = if total_vram_bytes > 0 && total_vram_bytes < 24 * GIB {
+    // Keep the native cap on small cards (#1930, #1951). Host KV also needs the
+    // post-load cap on larger cards when selecting concurrency: once weights
+    // are loaded the pool may shrink, but the chosen tier can no longer change.
+    let tight = total_vram_bytes > 0 && total_vram_bytes < 24 * GIB;
+    let physical_cap = if tight || auto_hostkv {
         let gdn_qkv = model_cfg.gdn_qkv_dim() / tp;
         let gdn_v = model_cfg.gdn_v_dim() / tp;
         let h = model_cfg.hidden_size;
@@ -137,8 +139,8 @@ pub(crate) fn estimate_qwen4_base(
                 * (((3 * q_dim + 2 * kv_dim + idx_dim) * h + 128 * 1024) as u64);
         let sw_pack =
             ((num_kv_layers + num_gdn_layers) as u64) * ((4 / tp).clamp(1, 4) as u64) * MIB;
-        // Post-query CUDA/cuBLAS/Comm init (~350 MiB) + SamplerBuffers/Comm warmup (280 MiB) + 768 MiB margin.
-        let fixed_reserve = (350 + 280 + 768) * MIB;
+        // CUDA/cuBLAS/Comm init, buffers and the margin in post_kv_physical_headroom_bytes.
+        let fixed_reserve = (350 + 280 + if tight { 768 } else { 384 }) * MIB;
         free_vram_bytes.saturating_sub(
             attn_m8
                 .saturating_add(sw_pack)
@@ -147,7 +149,7 @@ pub(crate) fn estimate_qwen4_base(
     } else {
         free_vram_bytes
     };
-    let usable_vram_bytes = requested_bytes.min(tight_vram_cap);
+    let usable_vram_bytes = requested_bytes.min(physical_cap);
 
     let has_dflash2 = spec_policy == SpecAccelPolicy::DFlash2Parallel && mtp_steps > 0;
     let use_hc = pack_probe.map_or(

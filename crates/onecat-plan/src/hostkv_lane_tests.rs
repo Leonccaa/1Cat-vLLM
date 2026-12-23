@@ -137,6 +137,7 @@ fn retries_optional_lane_at_the_same_tier_on_the_same_mesh() {
                 ..pack
             }),
             true,
+            false,
         )
     };
     let mut low = 16 * GIB;
@@ -187,17 +188,8 @@ fn retries_optional_lane_at_the_same_tier_on_the_same_mesh() {
     ));
 }
 
-/// QFN INT8, native MTP and 16 x 512Ki on four V100-32GB without NVLink.
-#[test]
-fn pcie_lane_shares_the_plan_and_returns_its_blocks_only_before_allocation() {
-    let model = qfn_review_shape();
-    let cfg = EngineConfig {
-        max_context: 524_288,
-        ..config(4)
-    };
-    let hw = test_devices(4, false);
-    let devices: Vec<_> = hw.iter().collect();
-    let pack = OnecwPackProbe {
+fn qfn_mtp_pack() -> OnecwPackProbe {
+    OnecwPackProbe {
         arena_bytes: 23_821_057_280,
         main_qsa_layers: 12,
         qsa_indexer: crate::QsaIndexer::Present {
@@ -210,7 +202,54 @@ fn pcie_lane_shares_the_plan_and_returns_its_blocks_only_before_allocation() {
         mtp_qsa_layers: 1,
         mtp_kv_layers: 1,
         ..Default::default()
+    }
+}
+
+#[test]
+fn auto_concurrency_reserves_post_load_memory_before_picking_a_tier() {
+    let model = qfn_review_shape();
+    let cfg = EngineConfig {
+        max_concurrency: 0,
+        gpu_memory_util: 0.956,
+        prefill_chunk: 4096,
+        kv_codec: KvCodecKind::Fp16,
+        mtp_steps: 4,
+        ..config(4)
     };
+    let hw = test_devices(4, false);
+    let input = HighCapacityInputs {
+        config: &cfg,
+        model: &model,
+        scheduler: &SchedulerPolicyConfig::default(),
+        devices: &hw.iter().collect::<Vec<_>>(),
+        lane_policy: LanePolicy {
+            enabled: true,
+            pcie_lane: false,
+            nvlink_full_mesh: false,
+            compact: false,
+        },
+        spec: (SpecAccelPolicy::MtpAutoregressive, 4),
+        dcp_size: 2,
+        total_vram: 34_072_559_616,
+        free_vram: 33_745_534_976,
+        pack: Some(qfn_mtp_pack()),
+    };
+    let (plan, fit, l) = input.resolve(|| Ok(96 * GIB)).unwrap();
+    assert_eq!((plan.max_concurrency, l), (16, 262_144));
+    assert!(fit.blocks >= 16_384);
+}
+
+/// QFN INT8, native MTP and 16 x 512Ki on four V100-32GB without NVLink.
+#[test]
+fn pcie_lane_shares_the_plan_and_returns_its_blocks_only_before_allocation() {
+    let model = qfn_review_shape();
+    let cfg = EngineConfig {
+        max_context: 524_288,
+        ..config(4)
+    };
+    let hw = test_devices(4, false);
+    let devices: Vec<_> = hw.iter().collect();
+    let pack = qfn_mtp_pack();
     let policy = SchedulerPolicyConfig {
         pcie_prefill_lane: true,
         ..Default::default()
@@ -339,20 +378,7 @@ fn no_pack_weight_estimate_counts_vision_only_when_loaded() {
     assert!(fit.blocks >= 32_768);
 
     let packed = HighCapacityInputs {
-        pack: Some(OnecwPackProbe {
-            arena_bytes: 23_821_057_280,
-            main_qsa_layers: 12,
-            qsa_indexer: crate::QsaIndexer::Present {
-                rows: 640,
-                dim: 128,
-            },
-            use_hc: true,
-            has_ple: true,
-            has_raw_nvfp4_moe: true,
-            mtp_qsa_layers: 1,
-            mtp_kv_layers: 1,
-            ..Default::default()
-        }),
+        pack: Some(qfn_mtp_pack()),
         ..input
     };
     for estimate_vision in [true, false] {
