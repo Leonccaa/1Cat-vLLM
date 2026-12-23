@@ -3,6 +3,7 @@
 // 1Cat-vLLM 2.0.0 — L0 Runtime ABI version & thread-local error state.
 #include "runtime/internal.hpp"
 
+#include <atomic>
 #include <cstdarg>
 #include <cstdio>
 #include <cstring>
@@ -109,6 +110,20 @@ OnecatStatus check_cublas(cublasStatus_t st, const char* file, int line) {
 }
 
 OnecatStatus device_sm_count(int device, int32_t* out_sms) {
+  // Launchers shape their grid by it on every call and the count of a device
+  // is fixed: the first answer per device is kept.
+  constexpr int kRememberedDevices = 64;
+  static std::atomic<int32_t> remembered[kRememberedDevices];
+  std::atomic<int32_t>* const slot =
+      device >= 0 && device < kRememberedDevices ? &remembered[device]
+                                                 : nullptr;
+  if (slot != nullptr) {
+    const int32_t known = slot->load(std::memory_order_relaxed);
+    if (known > 0) {
+      *out_sms = known;
+      return ONECAT_OK;
+    }
+  }
   int sms = 0;
   const OnecatStatus status = check_cuda(
       cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, device),
@@ -124,6 +139,9 @@ OnecatStatus device_sm_count(int device, int32_t* out_sms) {
     return ONECAT_ERR_CUDA;
   }
   *out_sms = static_cast<int32_t>(sms);
+  if (slot != nullptr) {
+    slot->store(*out_sms, std::memory_order_relaxed);
+  }
   return ONECAT_OK;
 }
 

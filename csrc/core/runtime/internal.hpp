@@ -52,7 +52,8 @@ void set_last_error(const char* fmt, ...);
 OnecatStatus check_cuda(cudaError_t err, const char* file, int line = 0);
 OnecatStatus check_cublas(cublasStatus_t st, const char* file, int line = 0);
 
-// Number of SMs of `device`; a device that cannot be queried is an error, not a guessed count.
+// Number of SMs of `device`, asked of the driver once per device; a device that cannot be queried
+// is an error, not a guessed count.
 OnecatStatus device_sm_count(int device, int32_t* out_sms);
 
 cudaStream_t unwrap_stream(OnecatStream s);

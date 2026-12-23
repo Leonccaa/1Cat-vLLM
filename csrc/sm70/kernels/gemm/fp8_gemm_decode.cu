@@ -3,6 +3,9 @@
 // 1Cat-vLLM 2.0.0 — L2 FP8 E4M3 Decode / Small-M Direct GEMV & QPN8 HMMA884 (SM70).
 // STRICT HYGIENE: Zero Torch / ATen / c10 / Python. Zero env lookups. lmem == 0.
 
+#if !defined(ONECAT_TARGET_SM75)
+#include "fp8_dense_tc.h"
+#endif
 #include "fp8_gemm_common.cuh"
 
 namespace {
@@ -433,6 +436,28 @@ OnecatStatus launch_fp8_direct_kernel(const OnecatGemmFp8Desc* desc,
     }
     return check_kernel_launch("fp8_qpn8_hmma_sm70_kernel");
   }
+
+#if !defined(ONECAT_TARGET_SM75)
+  // Tensor cores from M = 2 (fp8_dense_tc.h): one MMA serves 8 tokens, the
+  // CUDA-core GEMV below pays every token on its own. Volta only: the Turing
+  // library (ONECAT_TARGET_SM75) keeps the GEMV until it has a kernel of its
+  // own.
+  if (fp8_tc_decode_served(desc, block_k)) {
+    // The CTA shape follows the SMs of the device the call runs on, which the
+    // caller made current.
+    int device = 0;
+    if (const cudaError_t err = cudaGetDevice(&device); err != cudaSuccess) {
+      return onecat::detail::check_cuda(err, "fp8 tensor-core decode");
+    }
+    int32_t sm_count = 0;
+    if (const OnecatStatus status =
+            onecat::detail::device_sm_count(device, &sm_count);
+        status != ONECAT_OK) {
+      return status;
+    }
+    return launch_fp8_tc_decode(desc, block_n, block_k, sm_count, stream);
+  }
+#endif
 
   // Blockwise row-major FP8 E4M3 (supports arbitrary 32x32, 128x128, etc.).
   const bool can_vec8 = ((k & 7) == 0) && ((block_k & 7) == 0) &&
