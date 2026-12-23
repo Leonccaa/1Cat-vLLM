@@ -214,6 +214,12 @@ pub trait ModelRunner: Send {
         0
     }
 
+    /// Can any speculative round replay its graphs on this communicator?
+    /// All ranks must agree before starting a collective capture.
+    fn can_replay_mtp_graphs(&self, _comm: Option<&Comm>) -> bool {
+        true
+    }
+
     /// Discrete speculative draft widths (`k`, sorted descending starting with `mtp_steps()`)
     /// eligible for multi-tier Zero-Eager CUDA Graph capture.
     fn spec_capture_widths(&self) -> Vec<usize> {
