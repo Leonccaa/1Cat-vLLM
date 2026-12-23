@@ -1184,6 +1184,16 @@ OnecatStatus dispatch_paged_attn_dim_codec(OnecatSession sess,
     return onecat::paged_attn_detail::launch_paged_prefill(desc, cur_dev,
                                                            cu_stream);
   }
+  if constexpr (kHeadDim == 128) {
+    int cur_dev = 0;
+    cudaGetDevice(&cur_dev);
+    bool handled = false;
+    const OnecatStatus st = onecat::paged_attn_detail::try_launch_paged_prefill_d128(
+        desc, cur_dev, cu_stream, handled);
+    if (st != ONECAT_OK || handled) {
+      return st;
+    }
+  }
   return onecat::paged_attn_detail::launch_paged_prefill(desc, 0, cu_stream);
 }
 

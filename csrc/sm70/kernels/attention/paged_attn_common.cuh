@@ -351,4 +351,9 @@ static __device__ __forceinline__ void pv_accumulate_4tiles(
   }
 }
 
-
+namespace onecat::paged_attn_detail {
+// Prefill at head_dim 128 with all query heads of a KV head in one tile and split KV.
+// `handled` stays false when the request is not one it takes.
+OnecatStatus try_launch_paged_prefill_d128(const OnecatPagedAttnDesc* desc, int cur_dev,
+                                           cudaStream_t cu_stream, bool& handled);
+}  // namespace onecat::paged_attn_detail
