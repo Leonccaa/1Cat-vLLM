@@ -442,6 +442,18 @@ impl ContinuousScheduler {
         }
     }
 
+    /// The longest prefix that reaches into HiCache and has its state on the host as well:
+    /// `(blocks, hash)`. The state left the GPU either with its KV block (attached to the HiCache
+    /// entry) or before it (`L2StateCache`).
+    fn host_state_boundary(&self, m: &PrefixL2Match) -> Option<(usize, u64)> {
+        let l2 = self.kv_pool.hicache()?;
+        let states = self.l2_state_cache.as_ref();
+        (m.l1_blocks + 1..=m.total_blocks())
+            .rev()
+            .map(|blocks| (blocks, m.hashes[blocks - 1]))
+            .find(|&(_, h)| l2.has_gdn_snapshot(h) || states.is_some_and(|st| st.contains(h)))
+    }
+
     /// Returns `(l1_reusable, l2_reusable, total_kv_match)` for SGLang LPM sorting:
     /// L1 GPU hits strictly outrank L2 warm hits, and L2 warm hits strictly outrank cold prompts.
     fn waiting_lpm_score(&self, req: &GenerateRequest) -> (usize, usize, usize) {
@@ -453,16 +465,9 @@ impl ContinuousScheduler {
                 self.peek_resident_with_l2(&req.prompt_tokens, &req.vision_images, req.lora_hash());
             if self.hybrid_cache.is_some() {
                 let l1_reuse = self.peek_matched_prefix_blocks(&m.hashes[..m.l1_blocks]);
-                let l2_reuse = if m.l2_blocks > 0
-                    && let Some(l2) = self.kv_pool.hicache()
-                {
-                    (m.l1_blocks + 1..=m.total_blocks())
-                        .rev()
-                        .find(|&blocks| l2.has_gdn_snapshot(m.hashes[blocks - 1]))
-                        .map_or(0, |blocks| blocks.saturating_sub(m.l1_blocks))
-                } else {
-                    0
-                };
+                let l2_reuse = self
+                    .host_state_boundary(&m)
+                    .map_or(0, |(blocks, _)| blocks - m.l1_blocks);
                 return (l1_reuse, l2_reuse, m.total_blocks());
             }
             return (m.l1_blocks, m.l2_blocks, m.total_blocks());
@@ -671,16 +676,8 @@ impl ContinuousScheduler {
                 .kv_pool
                 .count_unpinned_prefix_blocks(&m.hashes[..l1_matched]);
             let l2_matched = if self.hybrid_cache.is_some() {
-                if m.l2_blocks > 0
-                    && let Some(l2) = self.kv_pool.hicache()
-                {
-                    (m.l1_blocks + 1..=m.total_blocks())
-                        .rev()
-                        .find(|&blocks| l2.has_gdn_snapshot(m.hashes[blocks - 1]))
-                        .map_or(0, |blocks| blocks.saturating_sub(m.l1_blocks))
-                } else {
-                    0
-                }
+                self.host_state_boundary(&m)
+                    .map_or(0, |(blocks, _)| blocks - m.l1_blocks)
             } else {
                 m.l2_blocks
             };
@@ -816,18 +813,18 @@ impl ContinuousScheduler {
                 }
             };
 
-            let l2_gdn_hit = if l2_peek.l2_blocks > 0
-                && let Some(l2) = self.kv_pool.hicache()
-            {
-                (l2_peek.l1_blocks + 1..=l2_peek.total_blocks())
-                    .rev()
-                    .find(|&blocks| l2.has_gdn_snapshot(l2_peek.hashes[blocks - 1]))
-                    .map(|blocks| (blocks, l2_peek.hashes[blocks - 1]))
-            } else {
-                None
-            };
+            let l2_gdn_hit = self.host_state_boundary(&l2_peek);
             let mut l2_attempted = false;
             if let Some((l2_total_blocks, boundary_hash)) = l2_gdn_hit {
+                // Which tier holds the state: HiCache restores it with the KV blocks, the state
+                // tier promotes it beside them.
+                let with_kv = self
+                    .kv_pool
+                    .hicache()
+                    .is_some_and(|l2| l2.has_gdn_snapshot(boundary_hash));
+                if !with_kv && let Some(ref mut st) = self.l2_state_cache {
+                    st.set_protected_hash(Some(boundary_hash));
+                }
                 let newly_pinned = self
                     .kv_pool
                     .count_unpinned_prefix_blocks(&l2_peek.hashes[..l2_peek.l1_blocks]);
@@ -846,11 +843,23 @@ impl ContinuousScheduler {
                         images,
                         tenant,
                         l2_total_blocks,
-                        |h| (h == boundary_hash).then_some(dst_slot as usize),
+                        |h| (with_kv && h == boundary_hash).then_some(dst_slot as usize),
                     )?;
                     let _ = self.kv_pool.take_prefetch_ops();
                     self.sync_hybrid_evictions();
-                    if m.cached_blocks == l2_total_blocks && m.cached_tokens > 0 {
+                    let restored = m.cached_blocks == l2_total_blocks && m.cached_tokens > 0;
+                    let promote_op = if restored && !with_kv {
+                        self.l2_state_cache
+                            .as_mut()
+                            .and_then(|st| st.plan_promote(boundary_hash, dst_slot as usize))
+                    } else {
+                        None
+                    };
+                    if restored && (with_kv || promote_op.is_some()) {
+                        if let Some(ref mut st) = self.l2_state_cache {
+                            st.set_protected_hash(None);
+                        }
+                        self.pending_state_l2_promotes.extend(promote_op);
                         self.pending_hicache_prefetch.extend(prefetch_ops);
                         let (targets, periodic, splits) = self.plan_hybrid_checkpoints(
                             prompt_tokens.len(),
@@ -888,6 +897,9 @@ impl ContinuousScheduler {
                         hc.recycle_gdn_slot(dst_slot);
                     }
                     self.kv_pool.free_sequence(seq_id);
+                }
+                if let Some(ref mut st) = self.l2_state_cache {
+                    st.set_protected_hash(None);
                 }
             }
 
