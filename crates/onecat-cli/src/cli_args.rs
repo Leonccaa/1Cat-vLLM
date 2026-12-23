@@ -57,9 +57,14 @@ pub(crate) struct SchedulerCliArgs {
     /// has its own path to the host.
     #[arg(long)]
     pub(crate) hostkv_serial_save: bool,
-    /// QSA page index storage: `replicated-fp16` (default), `sharded-fp16`, or `sharded-int8`.
-    /// Shards need TP2 or TP4 and free index VRAM for KV. INT8 also rounds the index.
-    #[arg(long, default_value = "replicated-fp16")]
+    /// QSA page index storage: sharded-fp16 for --kv-backend hostkv, replicated-fp16 otherwise.
+    /// Shards need TP2 or TP4. The optional sharded-int8 also rounds the index.
+    #[arg(
+        long,
+        default_value = "replicated-fp16",
+        default_value_if("kv_backend", "hostkv", "sharded-fp16"),
+        hide_default_value = true
+    )]
     pub(crate) qsa_index: String,
     /// Disable the Same-GPU Mini-PD Prefill Lane and prefill every prompt on the main stream.
     #[arg(long)]

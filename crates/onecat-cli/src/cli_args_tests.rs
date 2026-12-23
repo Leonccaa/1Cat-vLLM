@@ -681,6 +681,33 @@ fn kv_backend_flags_cover_every_hicache_entry_point() {
 }
 
 #[test]
+fn qsa_index_defaults_to_sharding_only_for_hostkv() {
+    use onecat_plan::QsaIndexMode::{ReplicatedFp16, ShardedFp16, ShardedInt8};
+
+    for sub in ["plan", "bench", "serve"] {
+        let index = |flags: &[&str]| {
+            let args = ["onecat", sub, "--model", "/m"];
+            let cli = Cli::try_parse_from(args.iter().chain(flags)).unwrap();
+            let scheduler = match cli.command {
+                Commands::Plan { scheduler, .. }
+                | Commands::Bench { scheduler, .. }
+                | Commands::Serve { scheduler, .. } => scheduler,
+                _ => unreachable!(),
+            };
+            scheduler.into_policy_config().unwrap().qsa_index
+        };
+        assert_eq!(index(&["--hicache-gb", "64"]), ReplicatedFp16);
+        assert_eq!(index(&["--kv-backend", "hostkv"]), ShardedFp16);
+        for mode in [ReplicatedFp16, ShardedInt8] {
+            assert_eq!(
+                index(&["--kv-backend", "hostkv", "--qsa-index", mode.as_str()]),
+                mode
+            );
+        }
+    }
+}
+
+#[test]
 fn serial_saves_need_the_hostkv_backend() {
     let hostkv = ["--kv-backend", "hostkv"];
     for command in ["plan", "bench", "serve"] {
