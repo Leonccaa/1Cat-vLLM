@@ -330,9 +330,11 @@ pub(crate) fn unfold_multi_sse(
             }
         }
     });
-    Sse::new(sse)
-        .keep_alive(KeepAlive::new().interval(Duration::from_secs(15)))
-        .into_response()
+    crate::progress_timeout::with_sse_headers(
+        Sse::new(sse)
+            .keep_alive(KeepAlive::new().interval(Duration::from_secs(15)))
+            .into_response(),
+    )
 }
 
 pub(crate) struct MultiChatMeta {
@@ -381,7 +383,7 @@ pub(crate) fn stream_multi_chat_sse(
 ) -> Response {
     let (tx, rx) = mpsc::unbounded_channel::<MultiSseMsg>();
     let (cancel_tx, cancel_rx_root) = watch::channel(false);
-    let deadline = tokio::time::Instant::now() + meta.request_timeout;
+    let request_timeout = meta.request_timeout;
     for (choice_idx, mut handle) in handles.into_iter().enumerate() {
         let tx_c = tx.clone();
         let mut cancel_rx = cancel_rx_root.clone();
@@ -410,8 +412,6 @@ pub(crate) fn stream_multi_chat_sse(
             let mut completion_tokens = 0usize;
             let mut cached_tokens = 0usize;
             let mut error: Option<MultiChoiceError> = None;
-            let sleep = tokio::time::sleep_until(deadline);
-            tokio::pin!(sleep);
             loop {
                 let step = tokio::select! {
                     biased;
@@ -419,8 +419,11 @@ pub(crate) fn stream_multi_chat_sse(
                         handle.cancel();
                         return;
                     }
-                    _ = &mut sleep => Err(()),
-                    res = handle.next_token() => Ok(res),
+                    res = crate::progress_timeout::next_token_with_progress(
+                        &mut handle,
+                        request_timeout,
+                        || engine_c.step_progress_counter(),
+                    ) => res,
                 };
                 match step {
                     Ok(Some(tok)) => {
@@ -557,7 +560,7 @@ pub(crate) fn stream_multi_completion_sse(
 ) -> Response {
     let (tx, rx) = mpsc::unbounded_channel::<MultiSseMsg>();
     let (cancel_tx, cancel_rx_root) = watch::channel(false);
-    let deadline = tokio::time::Instant::now() + meta.request_timeout;
+    let request_timeout = meta.request_timeout;
     let n_per = meta.n_per_prompt.max(1);
     for (choice_idx, mut handle) in handles.into_iter().enumerate() {
         let prompt_idx = choice_idx / n_per;
@@ -585,8 +588,6 @@ pub(crate) fn stream_multi_completion_sse(
             let mut completion_tokens = 0usize;
             let mut cached_tokens = 0usize;
             let mut error: Option<MultiChoiceError> = None;
-            let sleep = tokio::time::sleep_until(deadline);
-            tokio::pin!(sleep);
             loop {
                 let step = tokio::select! {
                     biased;
@@ -594,8 +595,11 @@ pub(crate) fn stream_multi_completion_sse(
                         handle.cancel();
                         return;
                     }
-                    _ = &mut sleep => Err(()),
-                    res = handle.next_token() => Ok(res),
+                    res = crate::progress_timeout::next_token_with_progress(
+                        &mut handle,
+                        request_timeout,
+                        || engine_c.step_progress_counter(),
+                    ) => res,
                 };
                 match step {
                     Ok(Some(tok)) => {

@@ -451,17 +451,19 @@ pub async fn anthropic_messages_handler(
             t_submit,
             prompt_len,
             req_timeout,
+            crate::progress_timeout::engine_progress_probe(&state.engine),
             span,
         );
     }
 
-    let (guard, collected) = match collect_anthropic_nonstream(
+    let (guard, collected) = match collect_anthropic_nonstream_with_progress(
         handle,
         guard,
         &span,
         prompt_len,
         t_submit,
         (req_timeout, state.ops.config.request_timeout_secs),
+        crate::progress_timeout::engine_progress_probe(&state.engine),
     )
     .await
     {
@@ -514,13 +516,35 @@ pub(crate) struct CollectedAnthropic {
     pub cached_tokens: usize,
 }
 
+#[cfg(test)]
 pub(crate) async fn collect_anthropic_nonstream(
+    handle: GenerationHandle,
+    guard: ActiveRequestGuard,
+    span: &ActiveRequestSpan,
+    prompt_len: usize,
+    t_submit: Instant,
+    timeout: (Duration, u64),
+) -> Result<(ActiveRequestGuard, CollectedAnthropic), Box<Response>> {
+    collect_anthropic_nonstream_with_progress(
+        handle,
+        guard,
+        span,
+        prompt_len,
+        t_submit,
+        timeout,
+        std::sync::Arc::new(|| 0),
+    )
+    .await
+}
+
+pub(crate) async fn collect_anthropic_nonstream_with_progress(
     mut handle: GenerationHandle,
     guard: ActiveRequestGuard,
     span: &ActiveRequestSpan,
     prompt_len: usize,
     t_submit: Instant,
     timeout: (Duration, u64),
+    progress: crate::progress_timeout::ProgressProbe,
 ) -> Result<(ActiveRequestGuard, CollectedAnthropic), Box<Response>> {
     let mut full_text = String::new();
     let mut finish: Option<FinishReason> = None;
@@ -530,36 +554,37 @@ pub(crate) async fn collect_anthropic_nonstream(
     let mut first_tok_t: Option<Instant> = None;
     let mut last_tok_t: Option<Instant> = None;
 
-    let collect_res = tokio::time::timeout(timeout.0, async {
-        while let Some(tok) = handle.next_token().await {
-            let now = Instant::now();
-            match last_tok_t {
-                None => {
-                    first_tok_t = Some(now);
-                    let ttft = now.duration_since(t_submit);
-                    guard.metrics().observe_ttft(ttft);
-                    span.record_prefill(ttft);
+    let collect_res =
+        crate::progress_timeout::timeout_with_progress(timeout.0, move || progress(), async {
+            while let Some(tok) = handle.next_token().await {
+                let now = Instant::now();
+                match last_tok_t {
+                    None => {
+                        first_tok_t = Some(now);
+                        let ttft = now.duration_since(t_submit);
+                        guard.metrics().observe_ttft(ttft);
+                        span.record_prefill(ttft);
+                    }
+                    Some(prev) => {
+                        let tpot = now.duration_since(prev);
+                        guard.metrics().observe_tpot(tpot);
+                        span.record_decode(tpot);
+                    }
                 }
-                Some(prev) => {
-                    let tpot = now.duration_since(prev);
-                    guard.metrics().observe_tpot(tpot);
-                    span.record_decode(tpot);
+                last_tok_t = Some(now);
+                cached_tokens = cached_tokens.max(tok.cached_tokens);
+                full_text.push_str(&tok.text_delta);
+                completion_tokens = tok.completion_tokens;
+                if tok.matched_stop.is_some() {
+                    matched_stop = tok.matched_stop;
+                }
+                if let Some(fr) = tok.finish_reason {
+                    finish = Some(fr);
+                    break;
                 }
             }
-            last_tok_t = Some(now);
-            cached_tokens = cached_tokens.max(tok.cached_tokens);
-            full_text.push_str(&tok.text_delta);
-            completion_tokens = tok.completion_tokens;
-            if tok.matched_stop.is_some() {
-                matched_stop = tok.matched_stop;
-            }
-            if let Some(fr) = tok.finish_reason {
-                finish = Some(fr);
-                break;
-            }
-        }
-    })
-    .await;
+        })
+        .await;
 
     if collect_res.is_err() {
         handle.cancel();

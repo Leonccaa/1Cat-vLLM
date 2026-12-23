@@ -10,10 +10,8 @@
 
 use std::sync::Arc;
 
-use serde_json::{Map, Value};
-
 use super::reasoning::partial_tag_overlap;
-use super::tool_schema::{ParamTypeHint, ToolParamSchemaIndex};
+use super::tool_schema::{ParamTypeHint, ToolParamSchemaIndex, format_flat_xml_params};
 use super::tools::{ToolDelta, make_tool_call_id};
 
 const ATEM_OPEN: &str = "<atem:function_calls>";
@@ -337,7 +335,7 @@ fn parse_atem_params(
     inner: &str,
     schemas: Option<&ToolParamSchemaIndex>,
 ) -> String {
-    let mut map = Map::new();
+    let mut params: Vec<(String, String)> = Vec::new();
     let mut cursor = inner;
     while let Some(p_start) = cursor.find("<atem:parameter") {
         let after = &cursor[p_start + "<atem:parameter".len()..];
@@ -354,17 +352,14 @@ fn parse_atem_params(
         let Some(pname) = extract_name_attr(attrs).map(unescape_xml) else {
             continue;
         };
-        let hint = schemas.map(|s| s.param_hint(tool_name, &pname));
-        let val = match hint {
-            Some(ParamTypeHint::String) => Value::String(val_raw.to_string()),
-            _ => match serde_json::from_str::<Value>(val_raw.trim()) {
-                Ok(v) if !matches!(v, Value::String(_)) => v,
-                _ => Value::String(val_raw.to_string()),
-            },
-        };
-        map.insert(pname, val);
+        params.push((pname, val_raw.to_string()));
     }
-    Value::Object(map).to_string()
+    match schemas {
+        Some(s) => s
+            .format_xml_call_args(tool_name, &params)
+            .unwrap_or_else(|_| format_flat_xml_params(&params, |p| s.param_hint(tool_name, p))),
+        None => format_flat_xml_params(&params, |_| ParamTypeHint::Any),
+    }
 }
 
 #[cfg(test)]
@@ -467,5 +462,48 @@ mod tests {
         let parsed = parse_complete(ParserFamily::MuseGlimmer, raw, false, true, false);
         assert!(parsed.reasoning.is_none());
         assert_eq!(parsed.content, "Hello world!");
+    }
+
+    #[test]
+    fn issue_2003_atem_preserves_string_for_anyof_nullable_string_schema() {
+        let tools = vec![serde_json::json!({
+            "type": "function",
+            "function": {
+                "name": "deploy",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "version": { "anyOf": [{ "type": "string" }, { "type": "null" }] },
+                        "tag": { "type": ["string", "null"] },
+                        "note": { "anyOf": [{ "type": "string" }, { "type": "null" }] },
+                        "retries": { "type": "integer" }
+                    }
+                }
+            }
+        })];
+        let schemas = super::ToolParamSchemaIndex::from_raw_tools(Some(&tools));
+        let raw = "<atem:function_calls><atem:invoke name=\"deploy\">\
+            <atem:parameter name=\"version\">10.10</atem:parameter>\
+            <atem:parameter name=\"tag\">true</atem:parameter>\
+            <atem:parameter name=\"note\">null</atem:parameter>\
+            <atem:parameter name=\"retries\">3</atem:parameter>\
+            </atem:invoke></atem:function_calls>";
+        let parsed = crate::parsers::parse_complete_with_finish_stop_and_tools(
+            ParserFamily::MuseGlimmer,
+            raw,
+            false,
+            true,
+            true,
+            onecat_engine::FinishReason::Stop,
+            None,
+            schemas,
+        );
+        assert_eq!(parsed.tool_calls.len(), 1);
+        let args: serde_json::Value =
+            serde_json::from_str(&parsed.tool_calls[0].arguments).unwrap();
+        assert_eq!(args["version"], serde_json::json!("10.10"));
+        assert_eq!(args["tag"], serde_json::json!("true"));
+        assert_eq!(args["note"], serde_json::Value::Null);
+        assert_eq!(args["retries"], serde_json::json!(3));
     }
 }

@@ -637,6 +637,7 @@ pub(crate) fn stream_responses_sse(
     t_submit: Instant,
     prompt_len: usize,
     request_timeout: Duration,
+    progress: crate::progress_timeout::ProgressProbe,
     span: ActiveRequestSpan,
     store_commit: Option<ResponseStoreCommit>,
 ) -> Response {
@@ -646,7 +647,8 @@ pub(crate) fn stream_responses_sse(
         driver: ResponsesStreamDriver,
         pending: VecDeque<Event>,
         t_submit: Instant,
-        deadline: tokio::time::Instant,
+        request_timeout: Duration,
+        progress: crate::progress_timeout::ProgressProbe,
         first_tok_t: Option<Instant>,
         last_tok_t: Option<Instant>,
         done: bool,
@@ -667,7 +669,8 @@ pub(crate) fn stream_responses_sse(
         driver,
         pending,
         t_submit,
-        deadline: tokio::time::Instant::now() + request_timeout,
+        request_timeout,
+        progress,
         first_tok_t: None,
         last_tok_t: None,
         done: false,
@@ -685,7 +688,13 @@ pub(crate) fn stream_responses_sse(
             if st.done {
                 return None;
             }
-            match tokio::time::timeout_at(st.deadline, st.handle.next_token()).await {
+            match crate::progress_timeout::next_token_with_progress(
+                &mut st.handle,
+                st.request_timeout,
+                || (st.progress)(),
+            )
+            .await
+            {
                 Ok(Some(tok)) => {
                     let now = Instant::now();
                     match st.last_tok_t {
@@ -779,9 +788,11 @@ pub(crate) fn stream_responses_sse(
         }
     });
 
-    Sse::new(sse_stream)
-        .keep_alive(KeepAlive::new().interval(Duration::from_secs(15)))
-        .into_response()
+    crate::progress_timeout::with_sse_headers(
+        Sse::new(sse_stream)
+            .keep_alive(KeepAlive::new().interval(Duration::from_secs(15)))
+            .into_response(),
+    )
 }
 
 #[cfg(test)]

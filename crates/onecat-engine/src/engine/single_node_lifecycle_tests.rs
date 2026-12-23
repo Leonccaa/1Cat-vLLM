@@ -401,3 +401,35 @@ fn rsi_0011_mtp_round_fatal_error_aborts_cleanly_while_healthy_eos_succeeds() {
         worker.join().unwrap();
     }
 }
+
+#[test]
+fn issue_2122_reap_cancelled_incoming_and_stall_detection() {
+    let shared = Arc::new(SharedState::new(EngineStats::default()));
+    let (req1, rx1) = make_req(10, vec![1, 2, 3], 4);
+    let (req2, _rx2) = make_req(11, vec![4, 5, 6], 4);
+    let cancel1 = req1.cancel.clone();
+    assert!(enqueue_if_accepting(&shared, req1));
+    assert!(enqueue_if_accepting(&shared, req2));
+    assert_eq!(shared.snapshot_stats().waiting_reqs, 2);
+
+    // Cancelling or dropping a client handle immediately reaps detached incoming entries (#2122).
+    cancel1.cancel();
+    drop(rx1);
+    assert_eq!(shared.snapshot_stats().waiting_reqs, 1);
+
+    // While busy without step progress, `is_stalled` flips true once `max_stall` elapses.
+    std::thread::sleep(Duration::from_millis(25));
+    assert!(shared.is_stalled(Duration::from_millis(10)));
+
+    // Recording coordinator progress immediately clears the stall window.
+    shared.record_progress(true);
+    assert!(!shared.is_stalled(Duration::from_secs(10)));
+
+    // When idle, `is_stalled` stays false even after arbitrary idle time.
+    shared.incoming.lock().clear();
+    shared.incoming_reqs.store(0, Ordering::Release);
+    shared.has_incoming.store(false, Ordering::Release);
+    shared.record_progress(false);
+    std::thread::sleep(Duration::from_millis(15));
+    assert!(!shared.is_stalled(Duration::from_millis(5)));
+}

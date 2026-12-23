@@ -39,9 +39,11 @@ pub(super) fn enqueue_if_accepting(shared: &SharedState, req: GenerateRequest) -
             drop(req);
             return false;
         }
+        q.retain(|r| !r.cancel.is_cancelled() && !r.tx.is_closed());
         q.push(req);
         shared.incoming_reqs.store(q.len(), Ordering::Release);
         shared.has_incoming.store(true, Ordering::Release);
+        shared.mark_busy_if_idle();
     }
     shared.wake.notify_one();
     true
@@ -68,9 +70,11 @@ pub(super) fn enqueue_batch_if_accepting(shared: &SharedState, reqs: Vec<Generat
             }
             return false;
         }
+        q.retain(|r| !r.cancel.is_cancelled() && !r.tx.is_closed());
         q.extend(reqs);
         shared.incoming_reqs.store(q.len(), Ordering::Release);
         shared.has_incoming.store(true, Ordering::Release);
+        shared.mark_busy_if_idle();
     }
     shared.wake.notify_one();
     true

@@ -296,7 +296,13 @@ pub async fn chat_completions_handler(
             t_submit,
         )
     });
-    let Ok(collected) = tokio::time::timeout(req_timeout, join_all(futs)).await else {
+    let Ok(collected) = crate::progress_timeout::timeout_with_progress(
+        req_timeout,
+        || state.engine.step_progress_counter(),
+        join_all(futs),
+    )
+    .await
+    else {
         guard.metrics().record_tokens(prompt_len, 0);
         guard.finish_err();
         return gateway_timeout_error(state.ops.config.request_timeout_secs);
@@ -658,7 +664,13 @@ pub async fn completions_handler(
             t_submit,
         )
     });
-    let Ok(collected) = tokio::time::timeout(req_timeout, join_all(futs)).await else {
+    let Ok(collected) = crate::progress_timeout::timeout_with_progress(
+        req_timeout,
+        || state.engine.step_progress_counter(),
+        join_all(futs),
+    )
+    .await
+    else {
         guard.metrics().record_tokens(prompt_len, 0);
         guard.finish_err();
         return gateway_timeout_error(state.ops.config.request_timeout_secs);

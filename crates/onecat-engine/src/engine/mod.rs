@@ -676,6 +676,16 @@ impl OnecatEngine {
             && !self.shared.shutdown.load(Ordering::Acquire)
     }
 
+    /// Monotonic counter incremented on every completed coordinator step, MTP round, or lane chunk.
+    pub fn step_progress_counter(&self) -> u64 {
+        self.shared.step_counter.load(Ordering::Acquire)
+    }
+
+    /// Returns `true` when work is pending/running yet no GPU step has completed for `max_stall`.
+    pub fn is_stalled(&self, max_stall: Duration) -> bool {
+        self.shared.is_stalled(max_stall)
+    }
+
     pub fn sleep_state(&self) -> SleepState {
         *self.shared.sleep_state.read()
     }

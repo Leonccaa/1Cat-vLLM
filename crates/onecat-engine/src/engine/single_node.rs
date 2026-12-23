@@ -289,6 +289,7 @@ pub(super) fn coordinator_loop<T: TokenizerDecode + 'static>(
             }
 
             if !scheduler.has_work() {
+                shared.record_progress(scheduler.has_active_lane_jobs());
                 if metrics.dirty {
                     metrics.publish(&shared, &scheduler, mtp_steps);
                 }
@@ -446,6 +447,7 @@ pub(super) fn coordinator_loop<T: TokenizerDecode + 'static>(
                         (&mut pending_emissions, &mut seq_generated, &mut metrics),
                         cur.started_at.elapsed().as_secs_f64(),
                     );
+                    shared.record_progress(true);
                     if lookahead_launched {
                         let prev_b = scheduled.input.num_seqs;
                         let can_cont = !shared.shutdown.load(Ordering::Acquire)
@@ -699,6 +701,7 @@ pub(super) fn coordinator_loop<T: TokenizerDecode + 'static>(
                 if round_s > 0.0 && commit_stats.decode_tokens > 0 {
                     metrics.last_decode_tps = commit_stats.decode_tokens as f64 / round_s;
                 }
+                shared.record_progress(true);
                 metrics.dirty = true;
             }
         }

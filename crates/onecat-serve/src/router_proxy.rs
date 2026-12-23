@@ -24,8 +24,8 @@ use crate::openai_types::openai_error;
 use crate::ops_middleware::{X_REQUEST_ID, validate_api_key_headers};
 use crate::router::{
     PrefixAwareRouter, RADIX_DIGEST_HEARTBEAT_MS, RadixDigestResponse, WorkerInflightGuard,
-    WorkerTelemetry, add_worker_handler, delete_worker_handler, list_workers_handler,
-    parse_worker_status_json,
+    WorkerTelemetry, add_worker_handler, delete_worker_handler, extract_session_affinity_key,
+    list_workers_handler, parse_worker_status_json,
 };
 
 static X_ONECAT_WORKER: HeaderName = HeaderName::from_static("x-onecat-worker");
@@ -414,10 +414,13 @@ async fn proxy_post_with_affinity(
         }
     };
 
-    let chunks = if use_prefix_affinity {
-        state.extract_request_hashes(&body_bytes)
+    let (chunks, session_key) = if use_prefix_affinity {
+        (
+            state.extract_request_hashes(&body_bytes),
+            extract_session_affinity_key(&headers, &body_bytes),
+        )
     } else {
-        Vec::new()
+        (Vec::new(), None)
     };
 
     let mut excluded_urls: Vec<String> = Vec::new();
@@ -425,7 +428,8 @@ async fn proxy_post_with_affinity(
     let timeout = Duration::from_secs(state.config().request_timeout_secs.max(1));
 
     for _attempt in 0..max_attempts {
-        let Some(selected) = state.select_worker_excluding_urls(&chunks, &excluded_urls) else {
+        let Some(selected) = state.select_worker_with_session(&chunks, session_key, &excluded_urls)
+        else {
             break;
         };
         let target = format!("{}{}", selected.guard.worker_url(), path_q);
@@ -458,6 +462,7 @@ async fn proxy_post_with_affinity(
                 }
                 if use_prefix_affinity && upstream.status().is_success() {
                     selected.commit_prefix(&chunks);
+                    state.record_session_affinity(session_key, selected.guard.worker_url());
                 }
                 return stream_upstream_response(
                     upstream,
@@ -533,6 +538,10 @@ fn stream_upstream_response(
         },
     );
 
+    let is_sse = content_type
+        .as_ref()
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|ct| ct.to_ascii_lowercase().starts_with("text/event-stream"));
     let mut builder = Response::builder().status(status);
     if let Some(ct) = content_type {
         builder = builder.header(header::CONTENT_TYPE, ct);
@@ -543,7 +552,12 @@ fn stream_upstream_response(
     if let Ok(hv) = HeaderValue::from_str(&worker_url) {
         builder = builder.header(X_ONECAT_WORKER.clone(), hv);
     }
-    builder
+    let resp = builder
         .body(Body::from_stream(guarded))
-        .unwrap_or_else(|_| StatusCode::BAD_GATEWAY.into_response())
+        .unwrap_or_else(|_| StatusCode::BAD_GATEWAY.into_response());
+    if is_sse {
+        crate::progress_timeout::with_sse_headers(resp)
+    } else {
+        resp
+    }
 }

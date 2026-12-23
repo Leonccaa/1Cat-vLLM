@@ -3,7 +3,7 @@
 // 1Cat-vLLM 2.2.1 — SGLang-style Prefix-Aware DP Load Balancer (`onecat router`).
 
 use std::cmp::Reverse;
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, RwLock, RwLockReadGuard, RwLockWriteGuard};
@@ -15,15 +15,18 @@ use tokenizers::Tokenizer;
 use tokio::sync::watch;
 use tracing::{info, warn};
 
+use crate::chat_template::ChatTemplateRenderer;
 use crate::ops_middleware::{DEFAULT_MAX_BODY_BYTES, DEFAULT_REQUEST_TIMEOUT_SECS};
+use crate::router_hash::{PrefixTrie, SessionAffinityTable};
 
 #[path = "router_admin.rs"]
 mod router_admin;
 
 pub use crate::router_hash::{
     DEFAULT_TOKEN_BLOCK_SIZE, HASH_KIND_BYTE_CHUNK, HASH_KIND_TOKEN_CHAIN, chunk_hash_bytes,
-    extract_canonical_prompt_text, extract_prefix_chunks, extract_token_prefix_hashes,
-    hash_token_blocks_chain, load_router_tokenizer,
+    extract_canonical_prompt_text, extract_prefix_chunks, extract_session_affinity_key,
+    extract_token_prefix_hashes, extract_token_prefix_hashes_with_renderer,
+    hash_token_blocks_chain, load_router_chat_renderer, load_router_tokenizer,
 };
 pub use crate::router_proxy::{
     build_dp_router, poll_radix_digests_once, spawn_radix_digest_heartbeat,
@@ -100,65 +103,6 @@ impl Default for RouterConfig {
             request_timeout_secs: DEFAULT_REQUEST_TIMEOUT_SECS,
             fail_threshold: 3,
         }
-    }
-}
-
-#[derive(Default)]
-struct TrieNode {
-    children: HashMap<u64, usize>,
-}
-
-/// Bounded per-worker chunk-hash prefix trie for O(prefix_chunks) KV affinity matching.
-struct PrefixTrie {
-    nodes: Vec<TrieNode>,
-    max_nodes: usize,
-}
-
-impl PrefixTrie {
-    fn new(max_nodes: usize) -> Self {
-        Self {
-            nodes: vec![TrieNode::default()],
-            max_nodes: max_nodes.max(64),
-        }
-    }
-
-    fn longest_prefix_match(&self, chunks: &[u64]) -> usize {
-        let mut cur = 0usize;
-        let mut matched = 0usize;
-        for &fp in chunks {
-            let Some(&next) = self.nodes[cur].children.get(&fp) else {
-                break;
-            };
-            cur = next;
-            matched += 1;
-        }
-        matched
-    }
-
-    fn insert(&mut self, chunks: &[u64]) {
-        if chunks.is_empty() {
-            return;
-        }
-        if self.nodes.len() + chunks.len() >= self.max_nodes {
-            self.nodes.clear();
-            self.nodes.push(TrieNode::default());
-        }
-        let mut cur = 0usize;
-        for &fp in chunks {
-            if let Some(&next) = self.nodes[cur].children.get(&fp) {
-                cur = next;
-            } else {
-                let next_idx = self.nodes.len();
-                self.nodes.push(TrieNode::default());
-                self.nodes[cur].children.insert(fp, next_idx);
-                cur = next_idx;
-            }
-        }
-    }
-
-    fn clear(&mut self) {
-        self.nodes.clear();
-        self.nodes.push(TrieNode::default());
     }
 }
 
@@ -357,6 +301,14 @@ impl WorkerSlot {
         if let Ok(d) = self.digest.lock()
             && d.active
         {
+            // `token_chain_v1` hashes are cumulatively chained, so a hit at index `i`
+            // guarantees all prefix blocks `0..=i` match even when top-K digests contain leaves.
+            if self.expected_hash_kind == HASH_KIND_TOKEN_CHAIN {
+                return chunks
+                    .iter()
+                    .rposition(|h| d.hot_hashes.contains(h))
+                    .map_or(0, |idx| idx + 1);
+            }
             return chunks.iter().filter(|h| d.hot_hashes.contains(h)).count();
         }
         self.trie
@@ -432,6 +384,8 @@ impl SelectedWorker {
 pub struct PrefixAwareRouter {
     config: RouterConfig,
     tokenizer: Option<Arc<Tokenizer>>,
+    chat_renderer: Option<Arc<ChatTemplateRenderer>>,
+    session_affinity: Mutex<SessionAffinityTable>,
     hash_kind: &'static str,
     token_block_size: AtomicUsize,
     workers: Arc<RwLock<Vec<Arc<WorkerSlot>>>>,
@@ -444,18 +398,33 @@ pub struct PrefixAwareRouter {
 
 impl PrefixAwareRouter {
     pub fn new(config: RouterConfig) -> Result<Arc<Self>> {
-        let tokenizer = match config.tokenizer_path.as_deref() {
-            Some(path) => Some(load_router_tokenizer(path)?),
-            None => None,
+        let (tokenizer, chat_renderer) = match config.tokenizer_path.as_deref() {
+            Some(path) => (
+                Some(load_router_tokenizer(path)?),
+                load_router_chat_renderer(path),
+            ),
+            None => (None, None),
         };
-        Self::build(config, tokenizer)
+        Self::build(config, tokenizer, chat_renderer)
     }
 
     pub fn with_tokenizer(config: RouterConfig, tokenizer: Arc<Tokenizer>) -> Result<Arc<Self>> {
-        Self::build(config, Some(tokenizer))
+        Self::build(config, Some(tokenizer), None)
     }
 
-    fn build(mut config: RouterConfig, tokenizer: Option<Arc<Tokenizer>>) -> Result<Arc<Self>> {
+    pub fn with_tokenizer_and_renderer(
+        config: RouterConfig,
+        tokenizer: Arc<Tokenizer>,
+        chat_renderer: Arc<ChatTemplateRenderer>,
+    ) -> Result<Arc<Self>> {
+        Self::build(config, Some(tokenizer), Some(chat_renderer))
+    }
+
+    fn build(
+        mut config: RouterConfig,
+        tokenizer: Option<Arc<Tokenizer>>,
+        chat_renderer: Option<Arc<ChatTemplateRenderer>>,
+    ) -> Result<Arc<Self>> {
         config.api_key = config.api_key.filter(|s| !s.trim().is_empty());
         let urls: Vec<String> = config
             .workers
@@ -485,6 +454,8 @@ impl PrefixAwareRouter {
         Ok(Arc::new(Self {
             config,
             tokenizer,
+            chat_renderer,
+            session_affinity: Mutex::new(SessionAffinityTable::default()),
             hash_kind,
             token_block_size: AtomicUsize::new(DEFAULT_TOKEN_BLOCK_SIZE),
             workers: Arc::new(RwLock::new(workers)),
@@ -523,9 +494,22 @@ impl PrefixAwareRouter {
     /// Extracts prefix hashes from a JSON inference payload using this router's active hash domain.
     pub fn extract_request_hashes(&self, body: &[u8]) -> Vec<u64> {
         if let Some(ref tok) = self.tokenizer {
-            extract_token_prefix_hashes(tok, body, self.token_block_size())
+            extract_token_prefix_hashes_with_renderer(
+                tok,
+                self.chat_renderer.as_deref(),
+                body,
+                self.token_block_size(),
+            )
         } else {
             extract_prefix_chunks(body)
+        }
+    }
+
+    pub fn record_session_affinity(&self, session_key: Option<u64>, worker_url: &str) {
+        if let Some(key) = session_key
+            && let Ok(mut table) = self.session_affinity.lock()
+        {
+            table.record(key, worker_url);
         }
     }
 
@@ -662,7 +646,7 @@ impl PrefixAwareRouter {
     ///   over to under-loaded replicas instead of triggering KV OOM preemption, while preserving
     ///   deterministic tie-breaking and failover when all workers are heavily loaded.
     pub fn select_worker(&self, chunks: &[u64], exclude: &[usize]) -> Option<SelectedWorker> {
-        self.select_worker_filtered(chunks, |idx, _| !exclude.contains(&idx))
+        self.select_worker_filtered(chunks, None, |idx, _| !exclude.contains(&idx))
     }
 
     /// Selects a worker excluding any worker URLs already attempted during proxy failover.
@@ -671,10 +655,33 @@ impl PrefixAwareRouter {
         chunks: &[u64],
         exclude_urls: &[String],
     ) -> Option<SelectedWorker> {
-        self.select_worker_filtered(chunks, |_, w| !exclude_urls.iter().any(|u| u == &w.url))
+        self.select_worker_with_session(chunks, None, exclude_urls)
     }
 
-    fn select_worker_filtered<P>(&self, chunks: &[u64], allow: P) -> Option<SelectedWorker>
+    /// Selects a worker using prefix match, KV pressure, and optional sticky Agent session affinity.
+    pub fn select_worker_with_session(
+        &self,
+        chunks: &[u64],
+        session_key: Option<u64>,
+        exclude_urls: &[String],
+    ) -> Option<SelectedWorker> {
+        let sticky_url = session_key.and_then(|k| {
+            self.session_affinity
+                .lock()
+                .ok()
+                .and_then(|t| t.get(k).map(ToOwned::to_owned))
+        });
+        self.select_worker_filtered(chunks, sticky_url.as_deref(), |_, w| {
+            !exclude_urls.iter().any(|u| u == &w.url)
+        })
+    }
+
+    fn select_worker_filtered<P>(
+        &self,
+        chunks: &[u64],
+        sticky_url: Option<&str>,
+        allow: P,
+    ) -> Option<SelectedWorker>
     where
         P: Fn(usize, &WorkerSlot) -> bool,
     {
@@ -700,7 +707,7 @@ impl PrefixAwareRouter {
         let max_load = candidates.iter().map(|c| c.1).max().unwrap_or(0);
         let imbalanced = max_load.saturating_sub(min_load) > self.config.balance_threshold;
 
-        let mut best: Option<(usize, usize, i64, bool, usize, u64)> = None;
+        let mut best: Option<(usize, usize, i64, bool, bool, usize, u64)> = None;
         for (idx, load, kv, routed) in candidates {
             let matched = pool[idx].prefix_match(chunks);
             let match_ratio = if chunks.is_empty() {
@@ -708,17 +715,19 @@ impl PrefixAwareRouter {
             } else {
                 matched as f64 / chunks.len() as f64
             };
-            let score = compute_kv_load_score(match_ratio, load, kv);
             let kv_saturated = kv >= KV_PRESSURE_HIGH_WATERMARK;
+            let sticky_hit = !kv_saturated && sticky_url == Some(pool[idx].url.as_str());
+            let score = compute_kv_load_score(match_ratio, load, kv);
             let better = match best {
                 None => true,
-                Some((b_idx, b_matched, b_score, b_sat, b_load, b_routed)) => {
+                Some((b_idx, b_matched, b_score, b_sat, b_sticky, b_load, b_routed)) => {
                     if imbalanced {
                         (
                             !kv_saturated,
                             Reverse(load),
                             score,
                             matched,
+                            sticky_hit,
                             Reverse(routed),
                             Reverse(idx),
                         ) > (
@@ -726,27 +735,35 @@ impl PrefixAwareRouter {
                             Reverse(b_load),
                             b_score,
                             b_matched,
+                            b_sticky,
                             Reverse(b_routed),
                             Reverse(b_idx),
                         )
                     } else {
-                        (score, matched, Reverse(load), Reverse(routed), Reverse(idx))
-                            > (
-                                b_score,
-                                b_matched,
-                                Reverse(b_load),
-                                Reverse(b_routed),
-                                Reverse(b_idx),
-                            )
+                        (
+                            score,
+                            matched,
+                            sticky_hit,
+                            Reverse(load),
+                            Reverse(routed),
+                            Reverse(idx),
+                        ) > (
+                            b_score,
+                            b_matched,
+                            b_sticky,
+                            Reverse(b_load),
+                            Reverse(b_routed),
+                            Reverse(b_idx),
+                        )
                     }
                 }
             };
             if better {
-                best = Some((idx, matched, score, kv_saturated, load, routed));
+                best = Some((idx, matched, score, kv_saturated, sticky_hit, load, routed));
             }
         }
 
-        let (idx, matched, _, _, _, _) = best?;
+        let (idx, matched, _, _, _, _, _) = best?;
         let worker = Arc::clone(&pool[idx]);
         worker.in_flight.fetch_add(1, Ordering::SeqCst);
         worker.total_routed.fetch_add(1, Ordering::Relaxed);

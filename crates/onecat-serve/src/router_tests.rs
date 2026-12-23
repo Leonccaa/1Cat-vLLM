@@ -579,3 +579,132 @@ async fn test_router_proxy_no_pre_2xx_trie_mutation_embeddings_and_x_api_key() {
 
     s0.abort();
 }
+
+#[test]
+fn router_chat_template_token_chain_deepest_match_and_sticky_session_spillover() {
+    use crate::chat_template::{
+        ChatTemplateRenderer, RenderOptions, TemplateFamily, TemplateMessage,
+    };
+
+    let words = [
+        "<|im_start|>",
+        "system",
+        "user",
+        "assistant",
+        "<|im_end|>",
+        "You",
+        "are",
+        "helpful",
+        "alpha",
+        "beta",
+        "gamma",
+        "delta",
+        "epsilon",
+        "zeta",
+        "eta",
+        "theta",
+        "<unk>",
+    ];
+    let entries: Vec<String> = words
+        .iter()
+        .enumerate()
+        .map(|(i, w)| format!("\"{w}\":{i}"))
+        .collect();
+    let tok_json = format!(
+        r#"{{"version":"1.0","truncation":null,"padding":null,"added_tokens":[],"normalizer":null,"pre_tokenizer":{{"type":"WhitespaceSplit"}},"post_processor":null,"decoder":null,"model":{{"type":"WordLevel","vocab":{{{}}},"unk_token":"<unk>"}}}}"#,
+        entries.join(",")
+    );
+    let tok = Arc::new(Tokenizer::from_bytes(tok_json.as_bytes()).unwrap());
+
+    let renderer = Arc::new(ChatTemplateRenderer::from_template_str(
+        None,
+        "",
+        "",
+        TemplateFamily::QwenChatMl,
+    ));
+    let router = PrefixAwareRouter::with_tokenizer_and_renderer(
+        RouterConfig {
+            workers: vec![
+                "http://127.0.0.1:28001".to_string(),
+                "http://127.0.0.1:28002".to_string(),
+            ],
+            ..Default::default()
+        },
+        Arc::clone(&tok),
+        Arc::clone(&renderer),
+    )
+    .unwrap();
+
+    // 1. Router hashes rendered ChatTemplate text identically to a worker's RadixCache.
+    let body = serde_json::json!({
+        "model": "qwen",
+        "prompt_cache_key": "agent-session-42",
+        "messages": [
+            {"role": "system", "content": "You are helpful"},
+            {"role": "user", "content": "alpha beta gamma delta epsilon zeta eta theta"}
+        ]
+    });
+    let raw_body = serde_json::to_vec(&body).unwrap();
+    let router_hashes = router.extract_request_hashes(&raw_body);
+
+    let worker_rendered = renderer.render(
+        &[
+            TemplateMessage::simple("system", "You are helpful"),
+            TemplateMessage::simple("user", "alpha beta gamma delta epsilon zeta eta theta"),
+        ],
+        &RenderOptions {
+            add_generation_prompt: true,
+            ..RenderOptions::default()
+        },
+    );
+    let worker_ids: Vec<i32> = tok
+        .encode(worker_rendered.text.as_str(), false)
+        .unwrap()
+        .get_ids()
+        .iter()
+        .map(|&id| id as i32)
+        .collect();
+    let worker_hashes = hash_token_blocks_chain(&worker_ids, 4);
+    assert!(worker_hashes.len() >= 3);
+
+    // Apply worker 1's digest with block_size=4 containing ONLY the deepest leaf hash!
+    router.apply_worker_radix_digest(
+        1,
+        RadixDigestResponse {
+            worker_id: "w1".to_string(),
+            block_size: 4,
+            hash_kind: HASH_KIND_TOKEN_CHAIN.to_string(),
+            l1_blocks: worker_hashes.len(),
+            l2_blocks: 0,
+            hot_hashes: vec![*worker_hashes.last().unwrap()],
+        },
+    );
+    let aligned_hashes = router.extract_request_hashes(&raw_body);
+    assert_eq!(aligned_hashes, worker_hashes);
+    assert_ne!(router_hashes, aligned_hashes); // block_size updated from 16 -> 4 by digest!
+
+    // Deepest chained match (`rposition`) credits all `worker_hashes.len()` blocks, routing to w1.
+    let sel = router.select_worker(&aligned_hashes, &[]).unwrap();
+    assert_eq!(sel.index, 1);
+    assert_eq!(sel.matched_chunks, worker_hashes.len());
+    drop(sel);
+
+    // 2. Sticky session affinity pins cold follow-up requests to w1 until KV >= 90% triggers spillover.
+    let skey = extract_session_affinity_key(&axum::http::HeaderMap::new(), &raw_body);
+    assert!(skey.is_some());
+    router.record_session_affinity(skey, "http://127.0.0.1:28002");
+    let sticky_sel = router.select_worker_with_session(&[], skey, &[]).unwrap();
+    assert_eq!(sticky_sel.index, 1);
+    drop(sticky_sel);
+
+    router.update_worker_telemetry(
+        1,
+        WorkerTelemetry {
+            kv_usage_ratio: 0.95,
+            waiting_requests: 0,
+            running_requests: 0,
+        },
+    );
+    let spill_sel = router.select_worker_with_session(&[], skey, &[]).unwrap();
+    assert_eq!(spill_sel.index, 0);
+}

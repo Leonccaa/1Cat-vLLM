@@ -467,6 +467,10 @@ pub(crate) struct SharedState {
     pub(super) spec_round_samples: Mutex<Vec<SpecRoundSample>>,
     #[allow(dead_code)]
     pub radix_digest_hashes: Arc<RwLock<Vec<u64>>>,
+    pub(super) boot_instant: Instant,
+    pub(super) step_counter: AtomicU64,
+    pub(super) last_progress_ms: AtomicU64,
+    pub(super) busy_since_ms: AtomicU64,
 }
 
 #[allow(dead_code)]
@@ -497,7 +501,93 @@ impl SharedState {
             spec_gpu_samples: Mutex::new(Vec::new()),
             spec_round_samples: Mutex::new(Vec::new()),
             radix_digest_hashes: Arc::new(RwLock::new(Vec::new())),
+            boot_instant: Instant::now(),
+            step_counter: AtomicU64::new(0),
+            last_progress_ms: AtomicU64::new(0),
+            busy_since_ms: AtomicU64::new(0),
         }
+    }
+
+    /// Monotonic elapsed milliseconds since engine boot (`>= 1` once running).
+    #[inline]
+    pub(crate) fn elapsed_ms(&self) -> u64 {
+        self.boot_instant.elapsed().as_millis() as u64
+    }
+
+    /// Records forward step/chunk/idle progress from the coordinator loop so serving
+    /// timeouts (#1979) and stall health checks (#2122/#2039) distinguish active long-context
+    /// prefills from a genuinely wedged engine.
+    #[inline]
+    pub(crate) fn record_progress(&self, busy: bool) {
+        let now = self.elapsed_ms();
+        self.step_counter.fetch_add(1, Ordering::Release);
+        self.last_progress_ms.store(now, Ordering::Release);
+        if !busy {
+            self.busy_since_ms.store(0, Ordering::Release);
+        } else {
+            let _ = self.busy_since_ms.compare_exchange(
+                0,
+                now.max(1),
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            );
+        }
+    }
+
+    /// Marks the engine busy at arrival time if previously idle so stall timers start cleanly.
+    #[inline]
+    pub(crate) fn mark_busy_if_idle(&self) {
+        let now = self.elapsed_ms().max(1);
+        let _ = self
+            .busy_since_ms
+            .compare_exchange(0, now, Ordering::AcqRel, Ordering::Acquire);
+    }
+
+    /// Drops already-cancelled or closed requests still queued in `incoming` so timed-out
+    /// clients never leave detached ghost entries inflating `waiting_reqs` (#2122).
+    pub(crate) fn reap_cancelled_incoming(&self) {
+        if !self.has_incoming.load(Ordering::Acquire) {
+            return;
+        }
+        let mut q = self.incoming.lock();
+        q.retain(|req| !req.cancel.is_cancelled() && !req.tx.is_closed());
+        let len = q.len();
+        self.incoming_reqs.store(len, Ordering::Release);
+        if len == 0 {
+            self.has_incoming.store(false, Ordering::Release);
+        }
+    }
+
+    /// Returns `true` when work is pending/running, the engine is awake and alive, yet zero
+    /// coordinator steps or chunks have completed for at least `max_stall`.
+    pub(crate) fn is_stalled(&self, max_stall: Duration) -> bool {
+        if self.coordinator_exited.load(Ordering::Acquire)
+            || self.shutdown.load(Ordering::Acquire)
+            || self.sleeping.load(Ordering::Acquire)
+        {
+            return false;
+        }
+        self.reap_cancelled_incoming();
+        let busy_since = self.busy_since_ms.load(Ordering::Acquire);
+        if busy_since == 0 {
+            return false;
+        }
+        let st = self.stats.read();
+        let active = st
+            .running_reqs
+            .saturating_add(st.waiting_reqs)
+            .saturating_add(self.incoming_reqs.load(Ordering::Acquire));
+        drop(st);
+        if active == 0 {
+            self.busy_since_ms.store(0, Ordering::Release);
+            return false;
+        }
+        let now = self.elapsed_ms();
+        let last = self
+            .last_progress_ms
+            .load(Ordering::Acquire)
+            .max(busy_since);
+        now.saturating_sub(last) >= max_stall.as_millis() as u64
     }
 
     pub(super) fn push_spec_gpu_sample(&self, sample: SpecGpuTimingSample) {
@@ -509,6 +599,7 @@ impl SharedState {
     }
 
     pub(crate) fn snapshot_stats(&self) -> EngineStats {
+        self.reap_cancelled_incoming();
         let mut st = self.stats.read().clone();
         st.waiting_reqs = st
             .waiting_reqs
@@ -697,8 +788,10 @@ pub(super) fn update_stats(
     st.gpu_step_tokens = gpu_toks;
     st.gpu_step_in_flight = gpu_toks > 0;
     st.scheduler = scheduler.scheduler_telemetry();
+    let busy = st.running_reqs > 0 || st.waiting_reqs > 0;
     drop(st);
+    shared.record_progress(busy);
     if refresh_digest {
-        *shared.radix_digest_hashes.write() = scheduler.radix_digest(64);
+        *shared.radix_digest_hashes.write() = scheduler.radix_digest(512);
     }
 }

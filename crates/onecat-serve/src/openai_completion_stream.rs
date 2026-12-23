@@ -76,7 +76,7 @@ pub(crate) fn stream_completion_sse(
         offset_tracker: CompletionOffsetTracker,
         pending: VecDeque<Event>,
         t_submit: Instant,
-        deadline: tokio::time::Instant,
+        request_timeout: Duration,
         first_tok_t: Option<Instant>,
         last_tok_t: Option<Instant>,
         sent_done: bool,
@@ -102,7 +102,7 @@ pub(crate) fn stream_completion_sse(
         offset_tracker: CompletionOffsetTracker::with_initial_offset(initial_offset),
         pending: VecDeque::new(),
         t_submit,
-        deadline: tokio::time::Instant::now() + request_timeout,
+        request_timeout,
         first_tok_t: None,
         last_tok_t: None,
         sent_done: false,
@@ -120,7 +120,13 @@ pub(crate) fn stream_completion_sse(
             if st.sent_done {
                 return None;
             }
-            match tokio::time::timeout_at(st.deadline, st.handle.next_token()).await {
+            match crate::progress_timeout::next_token_with_progress(
+                &mut st.handle,
+                st.request_timeout,
+                || st.engine.step_progress_counter(),
+            )
+            .await
+            {
                 Ok(Some(tok)) => {
                     let now = Instant::now();
                     match st.last_tok_t {
@@ -286,7 +292,9 @@ pub(crate) fn stream_completion_sse(
         }
     });
 
-    Sse::new(sse_stream)
-        .keep_alive(KeepAlive::new().interval(Duration::from_secs(15)))
-        .into_response()
+    crate::progress_timeout::with_sse_headers(
+        Sse::new(sse_stream)
+            .keep_alive(KeepAlive::new().interval(Duration::from_secs(15)))
+            .into_response(),
+    )
 }

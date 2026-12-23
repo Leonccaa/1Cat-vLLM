@@ -3,14 +3,14 @@
 // 1Cat-vLLM 2.0.0 — OpenAI Responses API (/v1/responses) DTOs & HTTP handler.
 
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
 use crate::json_extract::ApiJson;
 use axum::extract::State;
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::{Extension, Json};
-use onecat_engine::{FinishReason, GenerationHandle};
+use onecat_engine::FinishReason;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use uuid::Uuid;
@@ -31,17 +31,12 @@ use crate::grammar::{
 };
 use crate::lora_api::resolve_requested_lora;
 use crate::metrics::{ActiveRequestGuard, EndpointKind};
-use crate::openai::openai_prompt::{
-    ReasoningParse, openai_finish_reason_error, resolve_reasoning_parse, validate_kv_capacity,
-};
+use crate::openai::openai_prompt::{ReasoningParse, resolve_reasoning_parse, validate_kv_capacity};
 use crate::openai::{
     SamplingInput, SamplingValidationInput, build_sampling_params_with_defaults,
     resolve_openai_thinking_controls, validate_sampling_input, wrap_thinking_budget,
 };
-use crate::openai_types::{
-    StopParam, inject_constraint_instruction, openai_error, openai_stream_eof_error,
-};
-use crate::ops_middleware::gateway_timeout_error;
+use crate::openai_types::{StopParam, inject_constraint_instruction, openai_error};
 use crate::otel::ActiveRequestSpan;
 use crate::parsers::{
     OutputStreamParser, ParsedOutput, ParserFamily, ReasoningStyle, ToolParamSchemaIndex,
@@ -585,18 +580,20 @@ pub async fn responses_handler(
             t_submit,
             prompt_len,
             req_timeout,
+            crate::progress_timeout::engine_progress_probe(&state.engine),
             span,
             store_commit,
         );
     }
 
-    let (guard, collected) = match collect_responses_nonstream(
+    let (guard, collected) = match collect_responses_nonstream_with_progress(
         handle,
         guard,
         &span,
         prompt_len,
         t_submit,
         (req_timeout, state.ops.config.request_timeout_secs),
+        crate::progress_timeout::engine_progress_probe(&state.engine),
     )
     .await
     {
@@ -668,105 +665,13 @@ pub async fn responses_handler(
     Json(body).into_response()
 }
 
-pub(crate) struct CollectedResponse {
-    pub full_text: String,
-    pub finish: FinishReason,
-    pub matched_stop: Option<String>,
-    pub completion_tokens: usize,
-    pub cached_tokens: usize,
-}
-
-pub(crate) async fn collect_responses_nonstream(
-    mut handle: GenerationHandle,
-    guard: ActiveRequestGuard,
-    span: &ActiveRequestSpan,
-    prompt_len: usize,
-    t_submit: Instant,
-    timeout: (Duration, u64),
-) -> Result<(ActiveRequestGuard, CollectedResponse), Box<Response>> {
-    let mut full_text = String::new();
-    let mut finish: Option<FinishReason> = None;
-    let mut matched_stop: Option<String> = None;
-    let mut completion_tokens = 0usize;
-    let mut cached_tokens = 0usize;
-    let mut first_tok_t: Option<Instant> = None;
-    let mut last_tok_t: Option<Instant> = None;
-
-    let collect_res = tokio::time::timeout(timeout.0, async {
-        while let Some(tok) = handle.next_token().await {
-            let now = Instant::now();
-            match last_tok_t {
-                None => {
-                    first_tok_t = Some(now);
-                    let ttft = now.duration_since(t_submit);
-                    guard.metrics().observe_ttft(ttft);
-                    span.record_prefill(ttft);
-                }
-                Some(prev) => {
-                    let tpot = now.duration_since(prev);
-                    guard.metrics().observe_tpot(tpot);
-                    span.record_decode(tpot);
-                }
-            }
-            last_tok_t = Some(now);
-            cached_tokens = cached_tokens.max(tok.cached_tokens);
-            full_text.push_str(&tok.text_delta);
-            completion_tokens = tok.completion_tokens;
-            if tok.matched_stop.is_some() {
-                matched_stop = tok.matched_stop;
-            }
-            if let Some(fr) = tok.finish_reason {
-                finish = Some(fr);
-                break;
-            }
-        }
-    })
-    .await;
-
-    if collect_res.is_err() {
-        handle.cancel();
-        span.record_tokens(prompt_len, completion_tokens);
-        guard.metrics().record_tokens(prompt_len, completion_tokens);
-        guard.finish_err();
-        return Err(Box::new(gateway_timeout_error(timeout.1)));
-    }
-
-    let Some(finish) = finish else {
-        return Err(Box::new(openai_stream_eof_error(
-            guard,
-            span,
-            prompt_len,
-            completion_tokens,
-        )));
-    };
-    if finish.is_error() {
-        return Err(Box::new(openai_finish_reason_error(
-            finish,
-            guard,
-            span,
-            prompt_len,
-            completion_tokens,
-        )));
-    }
-
-    if let Some(ft) = first_tok_t {
-        let pf = ft.duration_since(t_submit);
-        let dec = last_tok_t.map_or(Duration::ZERO, |lt| lt.saturating_duration_since(ft));
-        guard.metrics().record_request_timing(pf, dec);
-    }
-    span.record_tokens(prompt_len, completion_tokens);
-    guard.metrics().record_tokens(prompt_len, completion_tokens);
-    Ok((
-        guard,
-        CollectedResponse {
-            full_text,
-            finish,
-            matched_stop,
-            completion_tokens,
-            cached_tokens,
-        },
-    ))
-}
+#[cfg(test)]
+pub(crate) use crate::progress_timeout::collect_responses_nonstream;
+use crate::progress_timeout::{CollectedResponse, collect_responses_nonstream_with_progress};
+#[cfg(test)]
+use onecat_engine::GenerationHandle;
+#[cfg(test)]
+use std::time::Duration;
 
 pub(crate) fn resolve_responses_implicit_thinking(
     family: ParserFamily,

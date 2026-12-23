@@ -242,10 +242,7 @@ fn rsi_0094_flash_next_auto_concurrency_matches_exact_arena_and_preserves_overri
     let hw = v100_ecc_on_32gb(4);
     let model = flash_next_model_cfg();
 
-    // 1. Default auto (`max_concurrency = 0`): resolves to 32 (NOT 64 and NOT downgraded to 4),
-    //    preserves FP16 KV and the full 262,144 context. V100 leaves 16 SMs beside the 64-SM HC
-    //    Main Decode partition, so there is no Mini-PD lane and its reserve goes to KV: ~358K
-    //    (358,048 measured on 4x V100-SXM2-32GB; ~299K with the lane).
+    // 1. Default auto (`max_concurrency = 0`): resolves to 32 on V100-80SM (no 16-SM lane -> ~358K KV).
     let auto_cfg = EngineConfig {
         pack_dir: tmp.clone(),
         tp_size: 4,
@@ -510,8 +507,7 @@ fn rsi_0094_dflash2_config_meta_kv_heads_prevent_fp16_prefix_starvation() {
     };
     let plan = SM70ExecutionPlan::resolve(&cfg, &hw, &model).unwrap();
     assert_eq!(plan.vram.kv_block_bytes, 188 * 1024);
-    // No Mini-PD lane on V100-80SM (16 SMs beside the HC partition): 32, where the lane's
-    // reserve held it to 8.
+    // No Mini-PD lane on V100-80SM (16 SMs beside HC partition): resolves to 32.
     assert_eq!(plan.max_concurrency, 32);
     assert_eq!(plan.max_context, 262_144);
     assert!(plan.vram.kv_capacity_tokens >= 262_144);
@@ -570,15 +566,9 @@ fn qwen4_budget_syncs_tq4_nc_dflash2_int8_and_sliding_ring() {
     let mut model = flash_next_model_cfg();
     model.has_dflash2 = true;
 
-    // 1. NVLink + Mini-PD enabled -> DFlash2 stays full-context at INT8 under TQ4-NC. V100's 80
-    //    SMs leave 16 beside the 64-SM HC partition, too few for a lane, so this case uses a card
-    //    with 108 SMs (44 left for the lane):
-    //    main TQ4-NC (12L / DCP2 * 2 * (2048+64) = 25,344 B) + QSA idx (12,288 B) +
-    //    DFlash2 INT8 (5L * 2 * (4096+128) = 42,240 B) = 79,872 B = 78 KiB/block.
+    // 1. NVLink + Mini-PD enabled on 108-SM card -> DFlash2 INT8 under TQ4-NC (79,872 B/block).
     let mut hw_nv = v100_ecc_on_32gb(4);
-    for d in &mut hw_nv {
-        d.sm_count = 108;
-    }
+    hw_nv.iter_mut().for_each(|d| d.sm_count = 108);
     let cfg_nv = EngineConfig {
         pack_dir: tmp.clone(),
         tp_size: 4,
@@ -672,12 +662,9 @@ fn issue_1930_4x16gb_pcie_plan_fits_and_occupied_vram_oom_reports_free_breakdown
 
 #[test]
 fn compact_lane_reclaims_kv_without_changing_main_chunk_or_topology() {
-    // A V100 leaves 16 SMs beside the 64-SM Main Decode partition, too few for a lane, so the
-    // compact lane is checked on the same cards with 108 SMs.
+    // Compact lane checked on 108-SM cards (V100-80SM leaves only 16 SMs beside 64-SM HC).
     let mut hw = v100_ecc_on_32gb(4);
-    for d in &mut hw {
-        d.sm_count = 108;
-    }
+    hw.iter_mut().for_each(|d| d.sm_count = 108);
     let model = flash_next_model_cfg();
     let cfg = EngineConfig {
         tp_size: 4,
