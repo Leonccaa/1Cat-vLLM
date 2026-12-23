@@ -4,15 +4,18 @@
 
 use std::ptr;
 
-use anyhow::Result;
+use anyhow::{Result, ensure};
 use onecat_ops::linear as ops_linear;
 use onecat_ops::ssm as ops_ssm;
 use onecat_ops::{
-    DeviceMutPtr, DevicePtr, OnecatGdnSplitDesc, OnecatGdnStepDesc, OnecatGdnVerify3In1Desc,
-    OnecatGemmFp16Desc, OnecatGemmFp16MultiDesc, OnecatGemmInt8Qpn8Desc, OnecatStream, Session,
+    DeviceBuffer, DeviceMutPtr, DevicePtr, OnecatGdnSplitDesc, OnecatGdnStepDesc,
+    OnecatGdnVerify3In1Desc, OnecatGemmFp16Desc, OnecatGemmFp16MultiDesc, OnecatGemmInt8Qpn8Desc,
+    OnecatStream, Session,
 };
 
 use crate::LinearWeight;
+use crate::StepInput;
+use crate::blocks::SplitSave;
 
 use super::Qwen4MoeRank;
 use super::linear::{linear_forward_fast, linear_forward_m8_or_fast};
@@ -432,40 +435,50 @@ impl Qwen4ExecView<'_> {
                 stream,
             )?;
         } else {
-            let gdn_desc = OnecatGdnStepDesc {
-                qkv: sc.d_qkv.as_ptr(),
-                z: sc.d_z_or_gate.as_ptr(),
-                b: sc.d_b.as_ptr(),
-                a: sc.d_a.as_ptr(),
-                conv_weight: gdn.conv_weight.as_ptr(),
-                conv_bias: gdn.conv_bias.as_ptr(),
-                a_log: gdn.a_log.as_ptr(),
-                dt_bias: gdn.dt_bias.as_ptr(),
-                norm_weight: gdn.norm_weight.as_ptr(),
-                conv_state: state.conv_state.as_mut_ptr(),
-                ssm_state: state.ssm_state.as_mut_ptr(),
-                state_slots: ptrs.gdn_state_slots.as_typed_ptr::<i32>(),
-                out_state_slots: ptrs.out_state_slots.as_typed_ptr::<i32>(),
-                query_start_loc: ptrs.q_start.as_typed_ptr::<i32>(),
-                output: sc.d_attn_out.as_mut_ptr(),
-                workspace: ws_ptr.as_mut_ptr(),
-                workspace_bytes: ws_bytes,
-                num_seqs,
-                num_tokens,
-                num_k_heads: sh.gdn_pool.k_heads_local,
-                num_v_heads: sh.gdn_pool.v_heads_local,
-                k_head_dim: sh.gdn_pool.k_head_dim,
-                v_head_dim: sh.gdn_pool.v_head_dim,
-                conv_kernel: sh.gdn_pool.conv_kernel,
-                rms_eps: gdn_rms_eps,
-                dt_bias_fp32: true,
-                gemma_norm: false,
+            let pool = &sh.gdn_pool;
+            let at = |buf: &DeviceBuffer, first: i32, width: i32| {
+                DeviceMutPtr::from_buf_offset(buf, (first * width) as usize * 2).as_mut_ptr()
             };
-            if sh.gdn_pool.verify_replay_enabled() {
-                ops_ssm::gdn_forward_vk(sess, &gdn_desc, stream)?;
-            } else {
-                ops_ssm::gdn_forward(sess, &gdn_desc, stream)?;
-            }
+            let step = |first: i32, rows: i32, starts: DevicePtr| {
+                let desc = OnecatGdnStepDesc {
+                    qkv: at(&sc.d_qkv, first, pool.qkv_dim_local),
+                    z: at(&sc.d_z_or_gate, first, pool.v_dim_local),
+                    b: at(&sc.d_b, first, pool.v_heads_local),
+                    a: at(&sc.d_a, first, pool.v_heads_local),
+                    conv_weight: gdn.conv_weight.as_ptr(),
+                    conv_bias: gdn.conv_bias.as_ptr(),
+                    a_log: gdn.a_log.as_ptr(),
+                    dt_bias: gdn.dt_bias.as_ptr(),
+                    norm_weight: gdn.norm_weight.as_ptr(),
+                    conv_state: state.conv_state.as_mut_ptr(),
+                    ssm_state: state.ssm_state.as_mut_ptr(),
+                    state_slots: ptrs.gdn_state_slots.as_typed_ptr::<i32>(),
+                    out_state_slots: ptrs.out_state_slots.as_typed_ptr::<i32>(),
+                    query_start_loc: starts.as_typed_ptr::<i32>(),
+                    output: at(&sc.d_attn_out, first, pool.v_dim_local),
+                    workspace: ws_ptr.as_mut_ptr(),
+                    workspace_bytes: ws_bytes,
+                    num_seqs,
+                    num_tokens: rows,
+                    num_k_heads: pool.k_heads_local,
+                    num_v_heads: pool.v_heads_local,
+                    k_head_dim: pool.k_head_dim,
+                    v_head_dim: pool.v_head_dim,
+                    conv_kernel: pool.conv_kernel,
+                    rms_eps: gdn_rms_eps,
+                    dt_bias_fp32: true,
+                    gemma_norm: false,
+                };
+                if pool.verify_replay_enabled() {
+                    ops_ssm::gdn_forward_vk(sess, &desc, stream)
+                } else {
+                    ops_ssm::gdn_forward(sess, &desc, stream)
+                }
+            };
+            SplitSave::run(self.split.as_ref(), num_tokens, ptrs.q_start, step, |s| {
+                let (src, dst) = s.physical;
+                pool.copy_layer_slot(gdn.gdn_state_idx, src, dst, stream)
+            })?;
         }
 
         let mut attn_oproj_fused_qpn8: Option<&'a PackedM8Weight> = None;
@@ -500,6 +513,32 @@ impl Qwen4ExecView<'_> {
 }
 
 impl Qwen4MoeRank {
+    /// The GDN layers and the per-layer embedding's convolution are saved on the way through the pass.
+    /// The QSA rings need no copy: a prefix ends on a whole 4-token group, and the next pass then reads
+    /// nothing from them. The draft window is copied after the pass, as far back as its ring has room.
+    pub(super) fn plan_split_save_impl(
+        &mut self,
+        slots: [i32; 2],
+        rows: i32,
+        input: &StepInput,
+        stream: OnecatStream,
+    ) -> Result<()> {
+        let sh = &self.shared;
+        let ring = self.dflash2.as_ref().and_then(|d| d.ring.as_ref());
+        ensure!(
+            rows >= 2
+                && ring.is_none_or(|r| (input.num_tokens - rows) as usize <= r.layout.spare()),
+            "qwen4 split save after {rows} of {} tokens",
+            input.num_tokens
+        );
+        if let Some(ple) = &sh.ple {
+            let last = |i: i32| input.token_ids[(rows - i) as usize] as i64;
+            ple.set_ctx(slots[1], [last(2), last(1)]);
+        }
+        self.split
+            .set(&sh.gdn_pool, slots, rows, input.num_tokens, stream)
+    }
+
     /// Restores ALL Qwen4 recurrent states (30-layer GDN conv/ssm, 10-layer QSA raw-K rings,
     /// standalone MTP QSA rings, and Layer-1 PLE dilated conv + CPU n-gram history) from dedicated
     /// prefix-snapshot slots `(src_prefix, dst_active_log)` BEFORE `prepare_step` runs.

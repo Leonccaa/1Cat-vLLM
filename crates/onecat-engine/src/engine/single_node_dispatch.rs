@@ -382,6 +382,7 @@ pub(super) fn dispatch_work(
                 seeds,
                 restore_gdn_copies: scheduled.restore_gdn_copies.clone(),
                 save_gdn_copies: scheduled.save_gdn_copies.clone(),
+                split_save: scheduled.split_save,
                 released_gdn_slots: scheduled.released_gdn_slots.clone(),
                 tail_saves: scheduled.tail_saves.clone(),
                 hicache_evict_ops: scheduled.hicache_evict_ops.clone(),

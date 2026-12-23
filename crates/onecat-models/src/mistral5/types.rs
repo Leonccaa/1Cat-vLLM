@@ -15,6 +15,7 @@ use crate::blocks::{
     HybridGdnPool, LmHeadWeight, ModelContext, SpecGpuTimer, StepDeviceStaging, UnifiedLmHead,
     VocabParallelEmbed,
 };
+use crate::blocks::{SplitSave, SplitSavePlan};
 use crate::{DraftTopKDist, LinearWeight};
 
 use super::m8_pack::{PackedDsaFusedM8, PackedFp16M8};
@@ -646,9 +647,16 @@ impl StaticM8Dims {
     }
 }
 
+/// `num_tokens` rounded up to equal shares for `tp_size` ranks.
+#[inline]
+pub(super) fn even_rows(num_tokens: i32, tp_size: usize) -> i32 {
+    (num_tokens as usize).next_multiple_of(tp_size.max(1)) as i32
+}
+
 /// Zero-copy borrowed execution view uniting shared weights/arenas with per-lane private scratch
 /// (`Mistral5Rank` sets `allow_fused_1stage_ar = true`; `Mistral5PrefillLaneRunner` sets `false`).
 pub(super) struct Mistral5ExecView<'a> {
+    pub(super) split: Option<SplitSave>,
     pub(super) shared: &'a Mistral5Shared,
     pub(super) scratch: &'a Mistral5Scratch,
     pub(super) step_io: &'a StepDeviceStaging,
@@ -693,6 +701,7 @@ pub struct Mistral5Rank {
     pub(super) d_gdn_state_slots: DeviceBuffer,
     pub(super) h_gdn_state_slots: PinnedBuf<i32>,
     pub(super) d_verify_out_gdn_slots: DeviceBuffer,
+    pub(super) split: SplitSavePlan,
     // Saved pre-KV free VRAM & post-warmup floor for TP-lockstep warmup_comm gates.
     pub(super) pre_kv_free_bytes: usize,
     pub(super) warmup_floor_bytes: usize,
@@ -703,6 +712,7 @@ impl Mistral5Rank {
     #[inline]
     pub(super) fn exec_view(&self) -> Mistral5ExecView<'_> {
         Mistral5ExecView {
+            split: None,
             shared: &self.shared,
             scratch: &self.scratch,
             step_io: &self.step_io,

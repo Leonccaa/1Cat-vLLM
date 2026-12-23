@@ -25,7 +25,7 @@ use super::m8_pack::{
     forward_m8_packed_dual_a, forward_m8_packed_fp32, forward_m8_packed_relu2,
     forward_m8_packed_split_dual_a_relu2, forward_m8_packed_split_fp32_mask,
 };
-use super::types::{Mistral5ExecView, Mistral5LatentMoEWeights};
+use super::types::{Mistral5ExecView, Mistral5LatentMoEWeights, even_rows};
 
 /// Bytes for `d_moe_normed`: holds either `[max_tokens, latent]` FP16 or up to `64` tokens of
 /// deferred FP32 routed-expert partials (`64 * top_k * latent * 4`) for 1-stage NVLink route-sum AR.
@@ -389,7 +389,8 @@ impl Mistral5ExecView<'_> {
         } else if (tp == 2 || tp == 4)
             && comm.is_some_and(|c| c.has_nvlink_p2p())
             && num_tokens > 64
-            && (num_tokens as usize).is_multiple_of(tp)
+            && even_rows(num_tokens, tp) as usize * sh.moe_latent_dim as usize * 2
+                <= sc.d_moe_out.len()
             && (sh.moe_latent_dim & 7) == 0
             && sh.moe_latent_dim <= 8192
             && let Some(c) = comm
@@ -399,7 +400,7 @@ impl Mistral5ExecView<'_> {
                 residual_inout: ptr::null_mut(),
                 norm_weight: moe.routed_norm.as_ptr(),
                 k16_output: ptr::null_mut(),
-                num_tokens,
+                num_tokens: even_rows(num_tokens, tp),
                 hidden_size: sh.moe_latent_dim,
                 eps: sh.ctx.rms_eps,
                 gemma_style: false,

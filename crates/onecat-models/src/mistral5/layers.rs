@@ -11,18 +11,19 @@ use onecat_ops::linear as ops_linear;
 use onecat_ops::norm_hc as ops_norm;
 use onecat_ops::ssm as ops_ssm;
 use onecat_ops::{
-    Comm, DeviceMutPtr, DevicePtr, OnecatCommWideResDesc, OnecatDtype, OnecatGdpStepDesc,
-    OnecatGemmFp16Desc, OnecatRmsNormDesc, OnecatStream, OnecatWideResDesc, Session,
+    Comm, DeviceBuffer, DeviceMutPtr, DevicePtr, OnecatCommWideResDesc, OnecatDtype,
+    OnecatGdpStepDesc, OnecatGemmFp16Desc, OnecatRmsNormDesc, OnecatStream, OnecatWideResDesc,
+    Session,
 };
 
 use crate::GraphCaptureDims;
-use crate::blocks::{LayerCancelPacer, StepCancelContext, require_comm};
+use crate::blocks::{LayerCancelPacer, SplitSave, StepCancelContext, require_comm};
 
 use super::dsa::DsaLayerArgs;
 use super::m8_pack::{M8_PACKED_MAX_TOKENS, forward_m8_packed, forward_m8_packed_relu2};
 use super::types::{
     Mistral5BlockWeights, Mistral5DenseFfnWeights, Mistral5ExecView, Mistral5FfnWeights,
-    Mistral5GdpWeights, Mistral5MixerWeights, WideResLogits,
+    Mistral5GdpWeights, Mistral5MixerWeights, WideResLogits, even_rows,
 };
 
 struct WideReadPair {
@@ -222,7 +223,7 @@ impl Mistral5ExecView<'_> {
 
     /// Fuses TP2/TP4 NVLink AllReduce directly into Wide Residual write+read+RMSNorm:
     /// - `fuse_ar_decode` (`M <= 64`): 1-stage sentinel-push AllReduce + Wide-Res + RMSNorm
-    /// - `fuse_ar_prefill` (`M > 64`, `M % TP == 0`): sequence-parallel RS + 1/TP Wide-Res + RMSNorm + AG
+    /// - `fuse_ar_prefill` (`M > 64`, rounded up to `M % TP == 0`): sequence-parallel RS + 1/TP Wide-Res + RMSNorm + AG
     #[allow(clippy::too_many_arguments)]
     fn wide_res_ar_step(
         &self,
@@ -252,7 +253,11 @@ impl Mistral5ExecView<'_> {
                 read_logit2: reads.r2.as_typed_ptr::<f32>(),
                 norm_weight2: reads.nw2.as_ptr(),
                 out2: reads.o2.as_mut_ptr(),
-                num_tokens,
+                num_tokens: if fuse_ar_prefill {
+                    even_rows(num_tokens, sh.ctx.tp_size)
+                } else {
+                    num_tokens
+                },
                 num_streams: sh.wide_streams,
                 hidden_size: h,
                 max_forget: sh.wide_max_forget,
@@ -328,9 +333,12 @@ impl Mistral5ExecView<'_> {
             && (h & 7) == 0
             && h <= 6144;
         let fuse_ar_decode = self.allow_fused_1stage_ar && wide_res_comm_ok && num_tokens <= 64;
+        // The fused prompt AllReduce takes rows in equal shares: up to `tp_size - 1` stale rows
+        // behind the last token go with them, and nothing reads those.
+        let ar_tokens = even_rows(num_tokens, sh.ctx.tp_size);
         let fuse_ar_prefill = wide_res_comm_ok
             && num_tokens > 64
-            && (num_tokens as usize).is_multiple_of(sh.ctx.tp_size);
+            && ar_tokens as usize * h as usize * 2 <= sc.d_hidden.len();
         let fuse_ar = fuse_ar_decode || fuse_ar_prefill;
         let mut mode_a_compacted = false;
         let mut pacer = LayerCancelPacer::new(cancel, num_tokens);
@@ -517,16 +525,19 @@ impl Mistral5ExecView<'_> {
             )?;
         }
 
-        let gdp_desc = OnecatGdpStepDesc {
-            qkv_raw: sc.d_qkv_gate.as_ptr(),
-            gate_z: DevicePtr::from_buf_offset(&sc.d_qkv_gate, (conv_dim as usize) * 2).as_ptr(),
-            decay_raw: DevicePtr::from_buf_offset(&sc.d_qkv_gate, (qkv_gate_dim as usize) * 2)
-                .as_ptr(),
-            beta_raw: DevicePtr::from_buf_offset(
-                &sc.d_qkv_gate,
-                ((qkv_gate_dim + sh.local_v_heads) as usize) * 2,
-            )
-            .as_ptr(),
+        // The step over `rows` tokens from `first` on, whose query starts are at `starts`.
+        let qkv = |first: i32, col: i32| {
+            let off = (first * fused_stride + col) as usize * 2;
+            DevicePtr::from_buf_offset(&sc.d_qkv_gate, off).as_ptr()
+        };
+        let from = |buf: &DeviceBuffer, first: i32, stride: i32| {
+            DeviceMutPtr::from_buf_offset(buf, (first * stride) as usize * 2).as_mut_ptr()
+        };
+        let step = |first: i32, rows: i32, starts: DevicePtr| OnecatGdpStepDesc {
+            qkv_raw: qkv(first, 0),
+            gate_z: qkv(first, conv_dim),
+            decay_raw: qkv(first, qkv_gate_dim),
+            beta_raw: qkv(first, qkv_gate_dim + sh.local_v_heads),
             conv_weight: gdp.conv1d_weight.as_ptr(),
             conv_bias: gdp.conv1d_bias.as_ptr(),
             a_log: gdp.a_log.as_ptr(),
@@ -536,13 +547,12 @@ impl Mistral5ExecView<'_> {
             ssm_state: state.ssm_state.as_mut_ptr(),
             state_slots: DevicePtr::from_buf(self.d_gdn_state_slots).as_typed_ptr::<i32>(),
             out_state_slots: DevicePtr::from_opt(out_state_slots).as_typed_ptr::<i32>(),
-            query_start_loc: DevicePtr::from_buf(&self.step_io.d_query_start_loc)
-                .as_typed_ptr::<i32>(),
-            qkv_conv_scratch: sc.d_conv_scratch.as_mut_ptr(),
+            query_start_loc: starts.as_typed_ptr::<i32>(),
+            qkv_conv_scratch: from(&sc.d_conv_scratch, first, conv_dim),
             o_f32_scratch: DeviceMutPtr::from_buf(&sc.d_o_f32).as_typed_mut_ptr::<f32>(),
-            output: sc.d_gdp_out.as_mut_ptr(),
+            output: from(&sc.d_gdp_out, first, out_dim),
             num_seqs,
-            num_tokens,
+            num_tokens: rows,
             num_k_heads: sh.local_k_heads,
             num_v_heads: sh.local_v_heads,
             k_head_dim: sh.gdp_k_dim,
@@ -561,7 +571,16 @@ impl Mistral5ExecView<'_> {
             norm_before_gate: false,
             per_channel_norm_weight: true,
         };
-        ops_ssm::gdp_forward(sess, &gdp_desc, stream)?;
+        SplitSave::run(
+            self.split.as_ref(),
+            num_tokens,
+            DevicePtr::from_buf(&self.step_io.d_query_start_loc),
+            |first, rows, starts| ops_ssm::gdp_forward(sess, &step(first, rows, starts), stream),
+            |s| {
+                let (src, dst) = s.physical;
+                sh.gdn_pool.copy_layer_slot(gdp_layer_idx, src, dst, stream)
+            },
+        )?;
 
         if (1..=M8_PACKED_MAX_TOKENS).contains(&num_tokens)
             && let Some(ref m8) = gdp.o_proj_m8

@@ -12,9 +12,7 @@ use onecat_ops::{
 };
 use onecat_plan::AccelerationProfile;
 
-use crate::blocks::{
-    PoolingStrategy, build_dummy_embed_step, pool_and_normalize, read_fp16_hidden_f32,
-};
+use crate::blocks::PoolingStrategy;
 use crate::{
     GraphCaptureDims, ModelRunner, MtpRoundInput, MtpSyncInput, PrefillLaneRunner, StepInput,
 };
@@ -29,6 +27,7 @@ impl ModelRunner for Qwen4MoeRank {
         input: &StepInput,
         stream: OnecatStream,
     ) -> Result<()> {
+        self.split.take();
         self.step_io.validate_step(input)?;
         self.vision.clear_pending();
         self.shared.gdn_pool.reclaim_abandoned_verify_round_shared();
@@ -310,25 +309,26 @@ impl ModelRunner for Qwen4MoeRank {
         let ptrs = self.resolve_target_step_ptrs(false, DevicePtr::null())?;
         let p2p_ll = self.lm_head.ensure_p2p_ll_ready(comm, true)?;
         let sp_hc_graph_safe = self.dflash2.is_some() || self.mtp.is_some();
-        let completed = self
-            .exec_view(sp_hc_graph_safe)
-            .forward_target_layers_range_with_ptrs(
-                sess,
-                comm,
-                p2p_ll,
-                &ptrs,
-                0,
-                self.shared.layers.len(),
-                true,
-                true,
-                num_seqs,
-                num_tokens,
-                max_q_len,
-                max_kv_len,
-                max_blocks_per_seq,
-                cancel,
-                stream,
-            )?;
+        let split = self.split.take();
+        let mut view = self.exec_view(sp_hc_graph_safe);
+        view.split = split;
+        let completed = view.forward_target_layers_range_with_ptrs(
+            sess,
+            comm,
+            p2p_ll,
+            &ptrs,
+            0,
+            self.shared.layers.len(),
+            true,
+            true,
+            num_seqs,
+            num_tokens,
+            max_q_len,
+            max_kv_len,
+            max_blocks_per_seq,
+            cancel,
+            stream,
+        )?;
         self.vision.clear_pending();
         if !completed {
             return Ok(crate::ForwardOutcome::Aborted);
@@ -418,6 +418,16 @@ impl ModelRunner for Qwen4MoeRank {
 
     fn save_gdn_states(&mut self, copies: &[(i32, i32)], stream: OnecatStream) -> Result<()> {
         self.save_gdn_states_impl(copies, stream)
+    }
+
+    fn plan_split_save(
+        &mut self,
+        slots: [i32; 2],
+        rows: i32,
+        input: &StepInput,
+        stream: OnecatStream,
+    ) -> Result<()> {
+        self.plan_split_save_impl(slots, rows, input, stream)
     }
 
     fn release_gdn_slots(&mut self, slots: &[i32]) {
@@ -681,29 +691,7 @@ impl ModelRunner for Qwen4MoeRank {
         step: &StepInput,
         stream: OnecatStream,
     ) -> Result<Option<Vec<f32>>> {
-        self.prepare_step(sess, step, stream)?;
-        let dims = step.forward_dims();
-        self.forward_target_layers(
-            sess,
-            comm,
-            dims.num_seqs,
-            dims.num_tokens,
-            dims.max_q_len,
-            dims.max_kv_len,
-            dims.max_blocks_per_seq,
-            DevicePtr::null(),
-            false,
-            stream,
-        )?;
-        self.vision.clear_pending();
-        let hidden = read_fp16_hidden_f32(
-            &self.scratch.d_hidden,
-            dims.num_tokens as usize,
-            self.shared.hidden_size as usize,
-            self.shared.rank,
-            stream,
-        )?;
-        Ok(Some(hidden))
+        self.embed_step_impl(sess, comm, step, stream)
     }
 
     fn embed_tokens(
@@ -715,28 +703,7 @@ impl ModelRunner for Qwen4MoeRank {
         dimensions: Option<usize>,
         stream: OnecatStream,
     ) -> Result<Option<Vec<f32>>> {
-        if token_ids.is_empty() {
-            return Ok(Some(Vec::new()));
-        }
-        let step = build_dummy_embed_step(
-            token_ids,
-            self.active_dummy_kv_block(),
-            self.shared.kv_arena.block_size,
-            self.shared.gdn_pool.dummy_slot,
-        )?;
-        let Some(hidden) = self.embed_step(sess, comm, &step, stream)? else {
-            return Ok(None);
-        };
-        if self.shared.rank != 0 {
-            return Ok(Some(Vec::new()));
-        }
-        Ok(Some(pool_and_normalize(
-            &hidden,
-            token_ids.len(),
-            self.shared.hidden_size as usize,
-            pooling,
-            dimensions,
-        )))
+        self.embed_tokens_impl(sess, comm, token_ids, pooling, dimensions, stream)
     }
 
     fn has_vision_tower(&self) -> bool {

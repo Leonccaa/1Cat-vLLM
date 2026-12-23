@@ -42,6 +42,7 @@ impl ModelRunner for Mistral5Rank {
         input: &StepInput,
         stream: OnecatStream,
     ) -> Result<()> {
+        self.split.take();
         self.step_io.validate_step(input)?;
         self.vision
             .stage_prefill(input.is_pure_decode, &input.vision_inputs)?;
@@ -97,7 +98,9 @@ impl ModelRunner for Mistral5Rank {
         cancel: Option<StepCancelContext<'_>>,
         stream: OnecatStream,
     ) -> Result<ForwardOutcome> {
+        let split = self.split.take();
         let ev = Mistral5ExecView {
+            split,
             shared: &self.shared,
             scratch: &self.scratch,
             step_io: &self.step_io,
@@ -289,6 +292,17 @@ impl ModelRunner for Mistral5Rank {
 
     fn save_gdn_states(&mut self, copies: &[(i32, i32)], stream: OnecatStream) -> Result<()> {
         self.shared.gdn_pool.save_prefix_states(copies, stream)
+    }
+
+    fn plan_split_save(
+        &mut self,
+        slots: [i32; 2],
+        rows: i32,
+        input: &StepInput,
+        stream: OnecatStream,
+    ) -> Result<()> {
+        let pool = &self.shared.gdn_pool;
+        self.split.set(pool, slots, rows, input.num_tokens, stream)
     }
 
     fn release_gdn_slots(&mut self, slots: &[i32]) {
@@ -526,6 +540,7 @@ impl ModelRunner for Mistral5Rank {
         self.prepare_step(sess, step, stream)?;
         let dims = step.forward_dims();
         let ev = Mistral5ExecView {
+            split: None,
             shared: &self.shared,
             scratch: &self.scratch,
             step_io: &self.step_io,

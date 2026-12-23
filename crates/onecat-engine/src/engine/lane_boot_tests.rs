@@ -34,6 +34,7 @@ fn dummy_step(num_seqs: i32, is_pure_decode: bool) -> ScheduledWork {
         seqs: Vec::new(),
         restore_gdn_copies: Vec::new(),
         save_gdn_copies: Vec::new(),
+        split_save: None,
         pending_gdn_saves: Vec::new(),
         deferred_tail_saves: Vec::new(),
         pinned_restore_hashes: Vec::new(),

@@ -451,17 +451,26 @@ impl HybridGdnPool {
     }
 
     fn copy_slot_d2d(&self, src_s: usize, dst_s: usize, stream: OnecatStream) -> Result<()> {
-        for gl in &self.layers {
+        (0..self.layers.len()).try_for_each(|li| self.copy_layer_slot(li, src_s, dst_s, stream))
+    }
+
+    /// Copies one layer's state between two physical slots.
+    pub fn copy_layer_slot(
+        &self,
+        layer: usize,
+        src_s: usize,
+        dst_s: usize,
+        stream: OnecatStream,
+    ) -> Result<()> {
+        let gl = &self.layers[layer];
+        for (buf, n) in [
+            (&gl.conv_state, self.conv_slot_bytes),
+            (&gl.ssm_state, self.ssm_slot_bytes),
+        ] {
             ops_mem::memcpy_d2d_async(
-                DeviceMutPtr::from_buf_offset(&gl.conv_state, dst_s * self.conv_slot_bytes),
-                DevicePtr::from_buf_offset(&gl.conv_state, src_s * self.conv_slot_bytes),
-                self.conv_slot_bytes,
-                stream,
-            )?;
-            ops_mem::memcpy_d2d_async(
-                DeviceMutPtr::from_buf_offset(&gl.ssm_state, dst_s * self.ssm_slot_bytes),
-                DevicePtr::from_buf_offset(&gl.ssm_state, src_s * self.ssm_slot_bytes),
-                self.ssm_slot_bytes,
+                DeviceMutPtr::from_buf_offset(buf, dst_s * n),
+                DevicePtr::from_buf_offset(buf, src_s * n),
+                n,
                 stream,
             )?;
         }
@@ -538,31 +547,31 @@ impl HybridGdnPool {
         if copies.is_empty() || self.layers.is_empty() {
             return Ok(());
         }
-        let mut phys_pairs = Vec::with_capacity(copies.len());
-        {
-            let mapper = self.lock_mapper()?;
-            let prefix_start = mapper.logical_prefix_start();
-            for &(src_active_log, dst_prefix) in copies {
-                if dst_prefix < prefix_start || (dst_prefix as usize) >= self.total_slots {
-                    bail!(
-                        "save_gdn_states: invalid dst_prefix {dst_prefix} (valid {prefix_start}..{})",
-                        self.total_slots
-                    );
-                }
-                let src_phys = mapper.translate(src_active_log);
-                let dst_phys = mapper.translate(dst_prefix);
-                if src_phys < 0 || (src_phys as usize) >= self.phys_usable_slots {
-                    bail!(
-                        "save_gdn_states: invalid src_active_log {src_active_log} -> phys {src_phys}"
-                    );
-                }
-                phys_pairs.push((src_phys as usize, dst_phys as usize));
-            }
-        }
-        for (src_s, dst_s) in phys_pairs {
+        let slots = copies
+            .iter()
+            .map(|&(src, dst)| self.snapshot_slots(src, dst))
+            .collect::<Result<Vec<_>>>()?;
+        for (src_s, dst_s) in slots {
             self.copy_slot_d2d(src_s, dst_s, stream)?;
         }
         Ok(())
+    }
+
+    /// Physical `(src, dst)` slots of a snapshot of active slot `src_active_log` into `dst_prefix`.
+    pub fn snapshot_slots(&self, src_active_log: i32, dst_prefix: i32) -> Result<(usize, usize)> {
+        let mapper = self.lock_mapper()?;
+        let prefix_start = mapper.logical_prefix_start();
+        if dst_prefix < prefix_start || (dst_prefix as usize) >= self.total_slots {
+            bail!(
+                "save_gdn_states: invalid dst_prefix {dst_prefix} (valid {prefix_start}..{})",
+                self.total_slots
+            );
+        }
+        let src_phys = mapper.translate(src_active_log);
+        if src_phys < 0 || (src_phys as usize) >= self.phys_usable_slots {
+            bail!("save_gdn_states: invalid src_active_log {src_active_log} -> phys {src_phys}");
+        }
+        Ok((src_phys as usize, mapper.translate(dst_prefix) as usize))
     }
 }
 

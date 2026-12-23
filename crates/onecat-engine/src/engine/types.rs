@@ -121,6 +121,7 @@ pub(super) struct StepDispatch {
     pub(super) seeds: Vec<u64>,
     pub(super) restore_gdn_copies: Vec<(i32, i32)>,
     pub(super) save_gdn_copies: Vec<(i32, i32)>,
+    pub(super) split_save: Option<(i32, i32, i32)>,
     pub(super) released_gdn_slots: Vec<i32>,
     pub(super) tail_saves: Vec<(i32, i32, i32)>,
     pub(super) hicache_evict_ops: Vec<HiCacheEvictOp>,

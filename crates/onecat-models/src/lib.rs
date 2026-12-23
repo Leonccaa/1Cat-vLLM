@@ -175,6 +175,19 @@ pub trait ModelRunner: Send {
         Ok(())
     }
 
+    /// Makes the next forward pass copy the recurrent state of `slots[0]` into the prefix slot
+    /// `slots[1]` as it stands after the first `rows` tokens of `input`. Called after
+    /// `prepare_step(input)`, only for families whose `max_rows_after_saved_state` is not 0.
+    fn plan_split_save(
+        &mut self,
+        _slots: [i32; 2],
+        _rows: i32,
+        _input: &StepInput,
+        _stream: OnecatStream,
+    ) -> Result<()> {
+        anyhow::bail!("this model cannot save its state inside a pass")
+    }
+
     /// Saves the window tail of `src_active` as it stood at `token_count` into `dst_prefix`, for
     /// each `(src_active, dst_prefix, token_count)`, before those slots are released.
     fn save_state_tails(

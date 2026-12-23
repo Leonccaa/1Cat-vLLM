@@ -16,6 +16,7 @@ mod dflash2_forward;
 mod dflash2_ring;
 mod dflash2_round;
 mod dflash2_weights;
+mod embed;
 mod gdn;
 mod hc;
 mod hicache;
@@ -29,6 +30,7 @@ mod mtp_sync;
 mod mtp_weights;
 mod pack;
 mod ple;
+mod ple_conv;
 mod ple_lock;
 mod ple_prefetch;
 mod prefill_lane;
@@ -63,6 +65,7 @@ pub use self::ple_prefetch::{
     PleWarmupSnapshot, join_ple_prefetch, ple_warmup_status, start_ple_prefetch_for_pack_dir,
 };
 
+use crate::blocks::SplitSavePlan;
 use crate::blocks::{
     DcpAttentionState, LmHeadConfig, LmHeadWeight, StepDeviceStaging, StepStagingConfig,
     TieredKvLaneScratch, UnifiedLmHead, VisionBridge, resolve_max_batch,
@@ -113,6 +116,7 @@ pub struct Qwen4MoeRank {
     pub(super) h_seq_lens_cblocks: Vec<i32>,
     pub(super) h_pad_seq_lens_cb: Vec<i32>,
     pub(super) h_pad_gdn_state_slots: Vec<i32>,
+    pub(super) split: SplitSavePlan,
 }
 
 impl Qwen4MoeRank {
@@ -135,6 +139,7 @@ impl Qwen4MoeRank {
             df_aux_taps: self.dflash2.as_ref().map(|d| d.d_aux_taps.as_slice()),
             allow_verify_gdn_3in1: true,
             sp_hc_graph_safe,
+            split: None,
         }
     }
 
@@ -536,6 +541,7 @@ impl Qwen4MoeRank {
 
         let d_seq_lens_cblocks = sess.alloc_zeroed(max_batch * 4, stream)?;
         let d_gdn_state_slots = sess.alloc_zeroed(max_batch * 4, stream)?;
+        let split = SplitSavePlan::alloc(sess, stream)?;
         let d_rope_positions = sess.alloc_zeroed(max_step_tokens * 4, stream)?;
 
         let gdn_sigmoid_output_gate = use_hc;
@@ -769,6 +775,7 @@ impl Qwen4MoeRank {
             h_seq_lens_cblocks: vec![0; max_batch],
             h_pad_seq_lens_cb: vec![0; max_batch],
             h_pad_gdn_state_slots: vec![phys_dummy_gdn_slot; max_batch],
+            split,
         })
     }
 }

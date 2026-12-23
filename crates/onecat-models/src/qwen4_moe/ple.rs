@@ -12,7 +12,7 @@ use onecat_ops::mem::decode_fp8_row_lut;
 use onecat_ops::norm_hc as ops_hc;
 use onecat_ops::{
     DeviceMutPtr, DevicePtr, OnecatGemmFp16MultiDesc, OnecatGemmInt8Qpn8Desc, OnecatHcNormDesc,
-    OnecatNgramDilatedConvDesc, OnecatNgramGateDesc, OnecatStream, Session,
+    OnecatNgramGateDesc, OnecatStream, Session,
 };
 use onecat_weights::WeightArena;
 use tracing::info;
@@ -729,24 +729,14 @@ impl Qwen4ExecView<'_> {
                 stream,
             )?;
         }
-        // Dilated causal Conv1D (d=3, k=4, state=9) + SiLU + hyper += gated_val + conv_out
-        ops_hc::ngram_embed_dilated_conv_add_fp16(
-            &OnecatNgramDilatedConvDesc {
-                conv_in: self.scratch.d_hc_normed.as_ptr(),
-                gated_value: ple_scratch.d_gated_val.as_ptr(),
-                conv_weight: ple.conv_weight.as_ptr(),
-                conv_state: ple.conv_state.as_mut_ptr(),
-                state_slots: state_slots_ptr.as_typed_ptr::<i32>(),
-                out_state_slots: out_state_slots.as_typed_ptr::<i32>(),
-                query_start_loc: query_start_loc_ptr.as_typed_ptr::<i32>(),
-                hyper_inout: self.scratch.d_hyper.as_mut_ptr(),
-                num_seqs,
-                num_tokens,
-                channels: self.shared.hyper_dim,
-            },
+        self.ple_dilated_conv(
+            ple,
+            &ple_scratch.d_gated_val,
+            num_seqs,
+            num_tokens,
+            [state_slots_ptr, out_state_slots, query_start_loc_ptr],
             stream,
-        )?;
-        Ok(())
+        )
     }
 }
 

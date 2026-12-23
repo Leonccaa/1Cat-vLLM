@@ -31,6 +31,10 @@ impl Layout {
             slots,
         })
     }
+    /// Tokens the ring keeps beyond one window.
+    pub fn spare(self) -> usize {
+        self.pages * self.page - self.window
+    }
     pub fn blocks(self) -> usize {
         self.pages * self.slots + 1
     }
@@ -61,8 +65,9 @@ impl Layout {
                 slot < self.slots && start <= end && end <= slots.len() && len >= end - start,
                 "invalid draft prefill range"
             );
-            // Never let multiple CTAs race for the same slot in a long chunk.
-            let count = (end - start).min(self.window);
+            // Never let multiple CTAs race for the same slot in a long chunk. All pages, not only the
+            // window: a snapshot up to `spare` tokens back from the end needs the older ones.
+            let count = (end - start).min(self.pages * self.page);
             for (j, x) in slots[end - count..end].iter_mut().enumerate() {
                 *x = self.token(slot, len - count + j);
             }
@@ -330,6 +335,17 @@ impl Qwen4MoeRank {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn holds_every_state_a_pass_may_run_past() {
+        let past = onecat_plan::ModelFamily::Qwen4Moe.max_rows_after_saved_state();
+        for k in 1..=8 {
+            let spare = Layout::new(2048, 16, 1, k).unwrap().spare();
+            assert!(
+                past <= spare,
+                "{past} tokens past a save, {spare} spare at k={k}"
+            );
+        }
+    }
     #[test]
     fn wraps_and_rejects_without_overwriting_visible_tokens() {
         let l = Layout::new(2048, 16, 4, 7).unwrap();

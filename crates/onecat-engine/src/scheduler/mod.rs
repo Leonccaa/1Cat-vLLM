@@ -157,6 +157,8 @@ pub struct ScheduledStep {
     pub restore_gdn_copies: Vec<(i32, i32)>,
     /// `(src_active_gdn_slot, dst_prefix_gdn_slot)` async D2D copies run AFTER forward.
     pub save_gdn_copies: Vec<(i32, i32)>,
+    /// `(src_active, dst_prefix, rows)`: state to save INSIDE a prompt pass, after `rows` tokens.
+    pub split_save: Option<(i32, i32, i32)>,
     /// Logical GDN slots released by finished/cancelled/preempted sequences since the previous step.
     pub released_gdn_slots: Vec<i32>,
     /// `(src_active, dst_prefix, token_count)` window tails saved before those slots are released.
@@ -266,6 +268,8 @@ pub struct ContinuousScheduler {
     pub(super) pending_released_gdn_slots: Vec<i32>,
     /// Window snapshots at the end of answers (`tail_snapshot.rs`).
     pub(super) tail_snapshots: bool,
+    /// Tokens a prompt pass may run past a checkpoint it saves on the way (`split_save`); 0 = never.
+    pub(super) split_saves: usize,
     pub(super) pending_tail_saves: Vec<(i32, i32, i32)>,
     pub(super) pending_tail_save_pins: Vec<(i32, u64)>,
     /// Scheduler-level L2 -> L1 HiCache DMA prefetch ops unconditionally drained into the very
@@ -348,6 +352,7 @@ impl ContinuousScheduler {
             free_gdn_slots,
             pending_released_gdn_slots: Vec::new(),
             tail_snapshots: false,
+            split_saves: 0,
             pending_tail_saves: Vec::new(),
             pending_tail_save_pins: Vec::new(),
             pending_hicache_prefetch: Vec::new(),

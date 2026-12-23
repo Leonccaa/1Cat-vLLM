@@ -1005,26 +1005,33 @@ impl ContinuousScheduler {
     /// Selects the prefill chunk length for `seq_idx` using sparse checkpoint scheduling:
     /// batches across discarded intermediate blocks at full `prefill_chunk` GEMM efficiency and
     /// stops ONLY at uncached `checkpoint_targets` (detected RadixTree splits & replay boundary).
+    /// The second value is the checkpoint the chunk runs over, to be saved on the way through.
     pub(super) fn choose_prefill_chunk(
         &self,
         seq_idx: usize,
         left: usize,
         remaining_budget: usize,
-    ) -> usize {
+    ) -> (usize, Option<usize>) {
         let seq = &self.running[seq_idx];
         // The cap depends on the whole prompt length, so a long prompt with a large cached part
         // stays long. Checkpoint targets below only ever shorten the chunk further.
         let mut chunk = left
             .min(remaining_budget)
             .min(self.prefill_chunk_limit(seq.req.prompt_tokens.len()));
+        let mut passed = None;
         let Some(ref hc) = self.hybrid_cache else {
-            return chunk;
+            return (chunk, passed);
         };
         if self.tail_snapshots {
-            return chunk;
+            return (chunk, passed);
         }
         let start = seq.prompt_processed;
         let planned_end = start + chunk;
+        // The first checkpoint inside a pass of its own is saved on the way through.
+        // A native MTP drafter lags one token behind, so its state is saved at the end of a pass only.
+        let mut on_the_way = !self.mtp_prefix_next
+            && self.policy.pp_stages() <= 1
+            && self.running.iter().filter(|s| s.is_prefilling()).count() == 1;
 
         for &target in &seq.checkpoint_targets {
             if target <= start {
@@ -1036,11 +1043,32 @@ impl ContinuousScheduler {
             if let Some(h) = self.checkpoint_hash(&seq.req, target)
                 && !hc.contains(h)
             {
+                let rows = (target - start, planned_end - target);
+                if std::mem::take(&mut on_the_way) && rows.0 >= 2 && rows.1 <= self.split_saves {
+                    passed = Some(target);
+                    continue;
+                }
                 chunk = target - start;
                 break;
             }
         }
-        chunk
+        (chunk, passed)
+    }
+
+    /// Plans the save of the checkpoint `target` that [`Self::choose_prefill_chunk`] ran the chunk
+    /// from `start` over: `(src_active, dst_prefix, rows before it)`. Only that one: making room for
+    /// the chunk may have evicted another it counted as cached, further back than a pass may save.
+    pub(super) fn plan_split_save(
+        &mut self,
+        seq_idx: usize,
+        start: usize,
+        target: usize,
+        pending_gdn_saves: &mut Vec<(u64, usize, i32, u64, CheckpointTier)>,
+    ) -> Option<(i32, i32, i32)> {
+        let mut copies = Vec::new();
+        self.maybe_plan_gdn_save(seq_idx, target, &mut copies, pending_gdn_saves);
+        let (src, dst) = copies.pop()?;
+        Some((src, dst, (target - start) as i32))
     }
 
     /// Plans an async post-forward state snapshot D2D copy ONLY when a prefill chunk lands on a

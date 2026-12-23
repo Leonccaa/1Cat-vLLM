@@ -194,6 +194,18 @@ impl ModelFamily {
         matches!(self, Self::MuseGlimmer)
     }
 
+    /// How many tokens a prompt pass may run past a prefix checkpoint whose recurrent state it saves
+    /// on the way through. 0: the family saves only at the end of a pass, so a checkpoint cuts it.
+    pub const fn max_rows_after_saved_state(self) -> usize {
+        match self {
+            Self::Mistral5 => usize::MAX,
+            // The draft window is saved after the pass, from a ring with at least one 16-token block
+            // to spare: `dflash2_ring::Layout::spare`.
+            Self::Qwen4Moe => 16,
+            _ => 0,
+        }
+    }
+
     pub const fn has_non_gdn_recurrent_prefix_state(self) -> bool {
         self.capabilities().has_non_gdn_recurrent_prefix_state
     }

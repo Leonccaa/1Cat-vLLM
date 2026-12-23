@@ -21,6 +21,13 @@ impl ContinuousScheduler {
         self
     }
 
+    /// Saves a prompt checkpoint inside the pass that runs over it, up to `max_rows` tokens past it,
+    /// instead of cutting the pass there.
+    pub fn with_split_saves(mut self, max_rows: usize) -> Self {
+        self.split_saves = max_rows;
+        self
+    }
+
     /// `(src_active_slot, dst_prefix_slot, token_count)` copies queued since the last dispatch.
     /// They must run on the workers before the same dispatch's released slots are freed.
     pub(crate) fn take_tail_saves(&mut self) -> Vec<(i32, i32, i32)> {

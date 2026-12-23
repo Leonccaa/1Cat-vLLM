@@ -357,8 +357,10 @@ pub(super) fn run_mtp_prefill_sync(
     if save_after_mtp {
         st.runner.save_gdn_states(&step.save_gdn_copies, stream)?;
     }
+    let mut saves = step.save_gdn_copies.clone();
+    saves.extend(step.split_save.map(|(src, dst, _)| (src, dst)));
     st.runner
-        .draft_prefix_sync(&step.input, &step.save_gdn_copies, false, stream)
+        .draft_prefix_sync(&step.input, &saves, false, stream)
 }
 
 #[cfg(test)]

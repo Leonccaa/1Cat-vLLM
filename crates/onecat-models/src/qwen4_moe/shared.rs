@@ -11,6 +11,7 @@ use onecat_ops::{DeviceBuffer, DeviceMutPtr, DevicePtr, HcPeerPool, OnecatStream
 use onecat_plan::{AccelDecision, LmHeadAccelPolicy, QsaIndexLayout};
 use onecat_weights::WeightArena;
 
+use crate::blocks::SplitSave;
 use crate::blocks::{
     DcpAttentionState, HybridGdnPool, PagedKvArena, TieredKvLaneScratch, TieredKvShared,
     UnifiedLmHead, VisionBridge, VocabParallelEmbed,
@@ -253,6 +254,7 @@ pub(super) struct Qwen4ExecView<'a> {
     pub(super) df_aux_taps: Option<&'a [DeviceBuffer]>,
     pub(super) allow_verify_gdn_3in1: bool,
     pub(super) sp_hc_graph_safe: bool,
+    pub(super) split: Option<SplitSave>,
 }
 
 /// Returns `true` when `run_skinny_*_single_pass` is eligible: strictly on Main Path decode /

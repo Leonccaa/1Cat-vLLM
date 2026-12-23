@@ -29,7 +29,7 @@ use onecat_ops::{Comm, DeviceMutPtr, DevicePtr, OnecatDtype, OnecatStream, Sessi
 use onecat_plan::{LayerKind, ModelConfig, SM70ExecutionPlan};
 use onecat_weights::WeightArena;
 
-use crate::blocks::{ModelContext, SpecGpuTimer};
+use crate::blocks::{ModelContext, SpecGpuTimer, SplitSavePlan};
 
 use buffers::MIB;
 use m8_pack::{MIN_FREE_AFTER_STATIC_M8, estimate_static_m8_bytes};
@@ -356,6 +356,7 @@ impl Mistral5Rank {
             d_gdn_state_slots: alloc.d_gdn_state_slots,
             h_gdn_state_slots: alloc.h_gdn_state_slots,
             d_verify_out_gdn_slots: alloc.d_verify_out_gdn_slots,
+            split: SplitSavePlan::alloc(sess, stream)?,
             pre_kv_free_bytes: alloc.pre_kv_free_bytes,
             warmup_floor_bytes: alloc.warmup_floor_bytes,
             vision,

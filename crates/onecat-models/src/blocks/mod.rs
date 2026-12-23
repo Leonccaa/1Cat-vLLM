@@ -18,6 +18,7 @@ pub mod moe_dispatch;
 pub mod spec_driver;
 pub mod spec_selector;
 pub mod spec_timing;
+pub mod split_save;
 pub mod step_io;
 mod step_io_ring;
 pub mod tiered_kv;
@@ -53,6 +54,7 @@ pub use spec_selector::{
     DEFAULT_SELECTOR_TOP_K, SelectorBufferBytes, SelectorLayout, SpecCandidateSelector,
 };
 pub use spec_timing::{SpecGpuTimer, SpecGpuTiming};
+pub use split_save::{SplitSave, SplitSavePlan};
 pub use step_io::{StepDeviceStaging, StepStagingConfig};
 pub use tiered_kv::{
     TIERED_OVERFLOW_GRAPH_BIT, TieredKvConfig, TieredKvLaneScratch, TieredKvShared,

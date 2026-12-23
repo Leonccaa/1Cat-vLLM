@@ -206,6 +206,7 @@ impl SchedulerRebuildConfig {
             scheduler = scheduler
                 .with_hybrid_prefix_cache(gdn_prefix_slot_start, num_gdn_prefix_slots)
                 .with_tail_snapshots(self.model_family.snapshots_window_at_request_end())
+                .with_split_saves(self.model_family.max_rows_after_saved_state())
                 .with_sparse_checkpoint_policy(policy);
         }
         scheduler = scheduler.with_scheduler_policy_config(&self.scheduler_policy);

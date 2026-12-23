@@ -118,6 +118,7 @@ impl Mistral5PrefillLaneRunner {
     #[inline]
     fn exec_view(&self) -> Mistral5ExecView<'_> {
         Mistral5ExecView {
+            split: None,
             shared: &self.shared,
             scratch: &self.scratch,
             step_io: &self.step_io,

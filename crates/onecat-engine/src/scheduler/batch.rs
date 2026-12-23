@@ -33,6 +33,7 @@ impl ContinuousScheduler {
         let mut has_mrope = false;
         let mut restore_gdn_copies = Vec::new();
         let mut save_gdn_copies = Vec::new();
+        let mut split_save = None;
         let mut pinned_restore_hashes = Vec::new();
         let mut pending_gdn_saves = Vec::new();
         let mut deferred_tail_saves = Vec::new();
@@ -90,7 +91,7 @@ impl ContinuousScheduler {
             if eff_left == 0 {
                 continue;
             }
-            let chunk = self.choose_prefill_chunk(idx, eff_left, remaining_budget);
+            let (chunk, passed) = self.choose_prefill_chunk(idx, eff_left, remaining_budget);
             if !self.can_ensure_kv(seq_id, start, chunk) {
                 continue;
             }
@@ -246,6 +247,9 @@ impl ContinuousScheduler {
                     &mut deferred_tail_saves,
                 );
             } else {
+                if let Some(target) = passed {
+                    split_save = self.plan_split_save(idx, start, target, &mut pending_gdn_saves);
+                }
                 self.maybe_plan_gdn_save(idx, end, &mut save_gdn_copies, &mut pending_gdn_saves);
             }
             let bt = self.kv_pool.block_table(seq_id).unwrap_or(&[]).to_vec();
@@ -307,6 +311,7 @@ impl ContinuousScheduler {
             penalty_csr,
             restore_gdn_copies,
             save_gdn_copies,
+            split_save,
             released_gdn_slots: self.take_released_gdn_slots(),
             tail_saves: self.take_tail_saves(),
             hicache_evict_ops,
@@ -552,6 +557,7 @@ impl ContinuousScheduler {
             penalty_csr: None,
             restore_gdn_copies: Vec::new(),
             save_gdn_copies: Vec::new(),
+            split_save: None,
             released_gdn_slots: self.take_released_gdn_slots(),
             tail_saves: self.take_tail_saves(),
             hicache_evict_ops,
@@ -730,6 +736,7 @@ impl ContinuousScheduler {
             penalty_csr,
             restore_gdn_copies: Vec::new(),
             save_gdn_copies: Vec::new(),
+            split_save: None,
             released_gdn_slots: self.take_released_gdn_slots(),
             tail_saves: self.take_tail_saves(),
             hicache_evict_ops,

@@ -261,6 +261,7 @@ impl Qwen4PrefillLaneRunner {
             df_aux_taps: self.df_scratch.as_ref().map(|s| s.d_aux_taps.as_slice()),
             allow_verify_gdn_3in1: false,
             sp_hc_graph_safe: false,
+            split: None,
         }
     }
 }

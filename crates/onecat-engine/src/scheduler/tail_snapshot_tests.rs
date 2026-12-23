@@ -8,7 +8,7 @@ use tokio::sync::mpsc;
 
 use super::super::prefix::DEFAULT_HYBRID_RETENTION_INTERVAL_TOKENS;
 use super::super::{ContinuousScheduler, ScheduledWork};
-use crate::request::{CancellationToken, GenerateRequest, SamplingParams};
+use crate::request::{CancellationToken, GenerateRequest, SamplingParams, TokenOutput};
 
 const ACTIVE: usize = 16;
 const PREFIX_START: i32 = 16;
@@ -49,16 +49,13 @@ struct Run {
     tail_saves: Vec<(i32, i32, i32)>,
 }
 
-fn run(s: &mut ContinuousScheduler, id: u64, prompt: Vec<i32>, max_tokens: usize) -> Run {
-    let mut r = steps(s, id, prompt, max_tokens);
-    r.tail_saves.extend(s.take_tail_saves());
-    r
-}
-
-/// [`run`] that leaves the answer's copy to the next request's first step, as the engine does.
-fn steps(s: &mut ContinuousScheduler, id: u64, prompt: Vec<i32>, max_tokens: usize) -> Run {
-    let (tx, mut rx) = mpsc::unbounded_channel();
-    s.enqueue(GenerateRequest {
+fn request(
+    id: u64,
+    prompt: Vec<i32>,
+    max_tokens: usize,
+    tx: mpsc::UnboundedSender<TokenOutput>,
+) -> GenerateRequest {
+    GenerateRequest {
         lora_adapter: None,
         id,
         prompt_tokens: prompt,
@@ -74,7 +71,19 @@ fn steps(s: &mut ContinuousScheduler, id: u64, prompt: Vec<i32>, max_tokens: usi
         prefix_leader_id: None,
         cancel: CancellationToken::new(),
         tx,
-    });
+    }
+}
+
+fn run(s: &mut ContinuousScheduler, id: u64, prompt: Vec<i32>, max_tokens: usize) -> Run {
+    let mut r = steps(s, id, prompt, max_tokens);
+    r.tail_saves.extend(s.take_tail_saves());
+    r
+}
+
+/// [`run`] that leaves the answer's copy to the next request's first step, as the engine does.
+fn steps(s: &mut ContinuousScheduler, id: u64, prompt: Vec<i32>, max_tokens: usize) -> Run {
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    s.enqueue(request(id, prompt, max_tokens, tx));
     let tok = tokenizer();
     let mut r = Run::default();
     while let Some(ScheduledWork::Standard(step)) = s.schedule_next() {
@@ -169,6 +178,92 @@ fn prompt_checkpoints_do_not_cut_the_prefill_chunk() {
         assert_eq!(first_chunk, if tail { 100 } else { 96 });
         s.commit_step(&step, &[7], &tok);
     }
+}
+
+#[test]
+fn a_split_save_keeps_the_prompt_in_one_pass_and_the_next_turn_starts_from_it() {
+    // Four tokens follow the checkpoint: 3 allowed cut the pass, 4 do not.
+    for (rows, split) in [(0, false), (3, false), (4, true), (usize::MAX, true)] {
+        let mut s = sched(false).with_split_saves(rows);
+        let (tx, _rx) = mpsc::unbounded_channel();
+        s.enqueue(request(1, prompt(100, 9), 1, tx));
+        let mut passes = Vec::new();
+        while let Some(ScheduledWork::Standard(step)) = s.schedule_next() {
+            passes.push((step.input.num_tokens, step.split_save.map(|c| c.2)));
+            s.commit_step(&step, &vec![7i32; step.seqs.len()], &tokenizer());
+        }
+        let want = if split {
+            vec![(100, Some(96))]
+        } else {
+            vec![(96, None), (4, None)]
+        };
+        assert_eq!(passes, want);
+        let mut next = prompt(100, 9);
+        next.extend(prompt(50, 21));
+        assert_eq!(run(&mut s, 2, next, 1).cached, 96);
+    }
+}
+
+#[test]
+fn two_prompts_in_one_step_are_cut_at_their_checkpoints() {
+    let mut s = sched(false).with_split_saves(64);
+    let mut keep = Vec::new();
+    for id in 1..=2 {
+        let (tx, rx) = mpsc::unbounded_channel();
+        s.enqueue(request(id, prompt(100, id as i32 * 7), 1, tx));
+        keep.push(rx);
+    }
+    while let Some(ScheduledWork::Standard(step)) = s.schedule_next() {
+        assert!(step.split_save.is_none() || step.input.num_seqs == 1);
+        s.commit_step(&step, &vec![7i32; step.seqs.len()], &tokenizer());
+    }
+}
+
+/// The first turn's prompt is cached whole; the next one leaves it 48 tokens before its own last
+/// whole block.
+#[test]
+fn a_pass_runs_no_further_past_a_saved_state_than_qwen4_can_go_back() {
+    let rows = onecat_plan::ModelFamily::Qwen4Moe.max_rows_after_saved_state();
+    let mut s = sched(false).with_split_saves(rows);
+    let first = prompt(1000, 9);
+    run(&mut s, 1, first.clone(), 1);
+    let mut next = first[..950].to_vec();
+    next.extend(prompt(50, 21));
+    let (tx, _rx) = mpsc::unbounded_channel();
+    s.enqueue(request(2, next, 1, tx));
+    let mut passes = Vec::new();
+    while let Some(ScheduledWork::Standard(step)) = s.schedule_next() {
+        let past = step.split_save.map(|c| step.input.num_tokens - c.2);
+        assert!(
+            past.is_none_or(|n| n <= 16),
+            "{past:?} tokens past the save"
+        );
+        passes.push(step.input.num_tokens);
+        s.commit_step(&step, &vec![7i32; step.seqs.len()], &tokenizer());
+    }
+    assert!(!passes.is_empty());
+}
+
+#[test]
+fn a_checkpoint_evicted_after_the_cut_was_chosen_is_not_saved_in_that_pass() {
+    let mut s = sched(false).with_split_saves(16);
+    run(&mut s, 1, prompt(100, 9), 1);
+    let mut next = prompt(100, 9);
+    next.extend(prompt(50, 21));
+    let (tx, _rx) = mpsc::unbounded_channel();
+    s.enqueue(request(2, next, 1, tx));
+    let Some(ScheduledWork::Standard(_)) = s.schedule_next() else {
+        panic!("no step");
+    };
+    // Back to the start of a prompt whose first checkpoint, 96, is still cached.
+    s.running[0].prompt_processed = 0;
+    s.running[0].checkpoint_targets = vec![96, 144];
+    let (chunk, passed) = s.choose_prefill_chunk(0, 150, 4096);
+    assert_eq!((chunk, passed), (150, Some(144)));
+    let hash = s.checkpoint_hash(&s.running[0].req, 96).unwrap();
+    s.hybrid_cache.as_mut().unwrap().invalidate_hash(hash);
+    let saved = s.plan_split_save(0, 0, passed.unwrap(), &mut Vec::new());
+    assert_eq!(saved.map(|c| c.2), Some(144));
 }
 
 /// Four turns of one conversation; `keep_answers` false is a chat template that drops each answer's
