@@ -398,13 +398,13 @@ pub(super) fn init_dflash2_state(
     Ok(DFlash2State {
         ring: layout
             .map(|l| {
-                let head_count = block_size as usize * df_local_kv as usize;
-                let data = head_count * df_head_dim as usize * kv_codec.bytes_per_elem_x2() / 2;
-                let scale = if kv_codec.has_scales() {
-                    head_count * 4
-                } else {
-                    0
-                };
+                // The ring stores the drafter's codec, INT8 under a TQ4-NC main KV.
+                let (data, scale) = super::dflash2_ring::df_block_bytes(
+                    block_size as usize,
+                    df_local_kv as usize,
+                    df_head_dim as usize,
+                    kv_codec,
+                );
                 super::dflash2_ring::Ring::alloc(
                     sess,
                     l,
