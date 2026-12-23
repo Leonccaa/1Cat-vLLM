@@ -39,7 +39,8 @@ pub use runtime::{
 /// Configures `CUDA_MODULE_LOADING=EAGER` once before the first CUDA driver/runtime call when
 /// the caller did not already specify `CUDA_MODULE_LOADING`.
 ///
-/// Single-node TP (`pp == 1`) calls this before `probe_all_devices()` / `Session::new()` so
+/// ABI verification can call `cuInit` during backend detection. Single-node TP
+/// (`pp == 1`) must select the loading mode before that first driver call so
 /// CUDA 12 lazy module loading (`cuLibraryGetModule`) never acquires `libcudart`/context locks
 /// while concurrent TP or Mini-PD NVLink P2P collectives are spinning on the same GPU.
 /// Intentionally skipped for multi-node `pp > 1` (which dynamically loads `libnccl.so.2`).
