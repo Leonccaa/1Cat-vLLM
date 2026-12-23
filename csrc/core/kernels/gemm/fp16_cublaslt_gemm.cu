@@ -39,6 +39,8 @@ OnecatStatus check_fp16_gemm(cublasStatus_t status, const char* caller,
 // chunks is promised, so the heuristic's fastest algo within the FP32-partial reduction schemes
 // is used (see the cache key and `use_lt` below).
 constexpr int kFp16LtDecodeMaxRows = 8;
+// Workspace the row-invariant algorithms are picked for.
+constexpr size_t kFp16LtInvariantWorkspace = 16ULL * 1024ULL * 1024ULL;
 
 struct Fp16LtAlgoKey {
   int dev;
@@ -179,25 +181,94 @@ struct Fp16LtTileCand {
   int stages_id;
 };
 
-// Selects an M-invariant Volta SM70 HMMA884 (`algo_id = 21`) configuration whose
-// K-reduction order (`split_k` fixed by `(n, k)`) is identical across all tile
-// shapes (`tile_id` 5/11/15/17/18/20), guaranteeing 0-bit-diff row invariance
-// across `M = 9..65536` (eliminating prefix-chunk divergence) while preserving
-// peak V100 TensorCore latency at every batch width.
+// Time of a row-invariant call on a V100 (80 SMs) by algorithm and block shape, in microseconds:
+//   waves * (wave_k * K' + wave) + blocks / 80 * share_k * K' + read * (N + M) * K / 1e6 + fixed
+// with K' = K / split_k, blocks = ceil(N / block_n) * ceil(M / block_m) * split_k and
+// waves = ceil(blocks / (80 * per_sm)). Least squares over 1,176 measured sizes (N 64..4096,
+// K 512..10240, M 9..4096), mean error 5 to 12%.
+struct Fp16LtTileCost {
+  int algo_id;
+  Fp16LtTileCand tile;
+  int block_n;
+  int block_m;
+  int per_sm;
+  float wave_k;
+  float wave;
+  float share_k;
+  float read;
+  float fixed;
+  bool offer;  // may replace the usual choice; the other rows only estimate that choice
+};
+constexpr Fp16LtTileCost kV100TileCosts[] = {
+    {21, {5, 14}, 16, 16, 4, 0.003681f, 0.1464f, 0.0009693f, 1.457f, 4.028f, true},
+    {21, {11, 14}, 32, 32, 1, 0.005663f, 0.0f, 0.0f, 1.781f, 4.732f, false},
+    {21, {15, 0}, 64, 64, 2, 0.01169f, 0.4651f, 0.005036f, 3.3f, 1.293f, false},
+    {21, {20, 0}, 128, 128, 1, 0.02353f, 1.362f, 0.004629f, 2.721f, 4.975f, false},
+    {3, {15, 0}, 64, 64, 2, 0.01169f, 0.0f, 0.005336f, 3.221f, 1.181f, true},
+    {3, {20, 7}, 128, 128, 1, 0.02348f, 1.847f, 0.006067f, 1.461f, 3.38f, true},
+};
+// The estimate has to be this much below that of the usual choice before it replaces it.
+constexpr float kV100TileGain = 0.92f;
+
+static bool is_v100(int dev) {
+  int major = 0, minor = 0;
+  cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev);
+  cudaDeviceGetAttribute(&minor, cudaDevAttrComputeCapabilityMinor, dev);
+  return major == 7 && minor == 0;
+}
+
+static float v100_tile_us(const Fp16LtTileCost& t, int n, int m, int k,
+                          int split_k) {
+  const int blocks = ((n + t.block_n - 1) / t.block_n) *
+                     ((m + t.block_m - 1) / t.block_m) * split_k;
+  const int per_wave = 80 * t.per_sm;
+  const int waves = (blocks + per_wave - 1) / per_wave;
+  const float part_k = static_cast<float>(k) / static_cast<float>(split_k);
+  const float reads = static_cast<float>(n + m) * static_cast<float>(k) * 1e-6f;
+  return static_cast<float>(waves) * (t.wave_k * part_k + t.wave) +
+         static_cast<float>(blocks) / 80.0f * t.share_k * part_k +
+         t.read * reads + t.fixed;
+}
+
+// Parts the K products of a row-invariant call are added up in. Partial sums change the rounding,
+// so this depends on (N, K) alone and never on M. A narrow N with a long K gives the GPU too few
+// blocks: N = 320, K = 10240 (a hyper-connection's down projection) takes 200 us in two parts and
+// 134 us in five for 1,024 rows on a V100, and 133 and 68 us for 150 rows.
+static int batch_invariant_split_k(int dev, int n, int k, size_t ws_bytes) {
+  if (ws_bytes < kFp16LtInvariantWorkspace) {
+    return 1;
+  }
+  if (n >= 192 && n <= 512 && k >= 8192 && is_v100(dev)) {
+    return 5;
+  }
+  return (n >= 256 && n <= 384 && k >= 4096) ? 2 : 1;
+}
+
+// Rows of one call whose FP32 partial sums (split_k x M x N) fit the workspace.
+static int batch_invariant_max_rows(int split_k, int n, size_t ws_bytes) {
+  if (split_k <= 1) {
+    return 1 << 30;
+  }
+  const size_t rows = ws_bytes / (static_cast<size_t>(split_k) * n * sizeof(float));
+  return static_cast<int>(rows / 128 * 128);
+}
+
+// Selects an M-invariant Volta HMMA884 configuration (`algo_id` 21 or 3) whose K-reduction order
+// (`split_k` fixed by `(n, k)`) is identical across all tile shapes (`tile_id` 5/11/15/17/18/20),
+// guaranteeing 0-bit-diff row invariance across `M = 9..65536` (eliminating prefix-chunk
+// divergence) while preserving peak V100 TensorCore latency at every batch width.
 //
 // `m` is the upper bound of the row bucket, so the choice is the same for every
 // row count of the bucket, on every rank and in every run. The tiles give
 // bit-identical results, so the choice only moves speed: for N <= 512 the
 // 128x128 tile (20) pays once one wave of it covers at least half of the SMs;
 // below that the 64x64 tile (15) is faster (measured on V100, 80 SMs, for
-// N 128..512, K 2048..10240, M 512..16384).
+// N 128..512, K 2048..10240, M 512..16384). On a V100 kV100TileCosts then moves
+// a call to another shape where that is clearly faster, mostly below 512 rows.
 static bool try_init_batch_invariant_lt_algo(
     cublasLtHandle_t lt, const Fp16LtCachedDescs& d, int dev, int n, int m,
     int k, size_t ws_bytes, cublasLtMatmulAlgo_t* out_algo) {
-  const int want_sk =
-      (n >= 256 && n <= 384 && k >= 4096 && ws_bytes >= 16ULL * 1024ULL * 1024ULL)
-          ? 2
-          : 1;
+  const int want_sk = batch_invariant_split_k(dev, n, k, ws_bytes);
   const uint32_t red_scheme = (want_sk > 1)
                                   ? CUBLASLT_REDUCTION_SCHEME_COMPUTE_TYPE
                                   : CUBLASLT_REDUCTION_SCHEME_NONE;
@@ -232,41 +303,63 @@ static bool try_init_batch_invariant_lt_algo(
     }
   }
 
-  cublasLtMatmulAlgo_t base{};
-  if (cublasLtMatmulAlgoInit(lt, CUBLAS_COMPUTE_32F, CUDA_R_32F, CUDA_R_16F,
-                             CUDA_R_16F, CUDA_R_16F, CUDA_R_16F, 21,
-                             &base) != CUBLAS_STATUS_SUCCESS) {
-    return false;
-  }
-  for (int i = 0; i < num_cands; ++i) {
-    cublasLtMatmulAlgo_t cand = base;
-    int tile_id = cands[i].tile_id;
-    int stages_id = cands[i].stages_id;
+  const auto configure = [&](int algo_id, const Fp16LtTileCand& tile,
+                             cublasLtMatmulAlgo_t* algo) -> bool {
+    int tile_id = tile.tile_id;
+    int stages_id = tile.stages_id;
     int sk = want_sk;
-    if (cublasLtMatmulAlgoConfigSetAttribute(
-            &cand, CUBLASLT_ALGO_CONFIG_TILE_ID, &tile_id, sizeof(tile_id)) !=
-        CUBLAS_STATUS_SUCCESS) {
-      continue;
+    if (cublasLtMatmulAlgoInit(lt, CUBLAS_COMPUTE_32F, CUDA_R_32F, CUDA_R_16F,
+                               CUDA_R_16F, CUDA_R_16F, CUDA_R_16F, algo_id,
+                               algo) != CUBLAS_STATUS_SUCCESS ||
+        cublasLtMatmulAlgoConfigSetAttribute(
+            algo, CUBLASLT_ALGO_CONFIG_TILE_ID, &tile_id, sizeof(tile_id)) !=
+            CUBLAS_STATUS_SUCCESS) {
+      return false;
     }
     if (stages_id > 0) {
       cublasLtMatmulAlgoConfigSetAttribute(
-          &cand, CUBLASLT_ALGO_CONFIG_STAGES_ID, &stages_id, sizeof(stages_id));
+          algo, CUBLASLT_ALGO_CONFIG_STAGES_ID, &stages_id, sizeof(stages_id));
     }
     cublasLtMatmulHeuristicResult_t chk{};
-    if (cublasLtMatmulAlgoConfigSetAttribute(
-            &cand, CUBLASLT_ALGO_CONFIG_SPLITK_NUM, &sk, sizeof(sk)) ==
-            CUBLAS_STATUS_SUCCESS &&
-        cublasLtMatmulAlgoConfigSetAttribute(
-            &cand, CUBLASLT_ALGO_CONFIG_REDUCTION_SCHEME, &red_scheme,
-            sizeof(red_scheme)) == CUBLAS_STATUS_SUCCESS &&
-        cublasLtMatmulAlgoCheck(lt, d.opDesc, d.layA, d.layB, d.layC, d.layC,
-                                &cand, &chk) == CUBLAS_STATUS_SUCCESS &&
-        chk.state == CUBLAS_STATUS_SUCCESS && chk.workspaceSize <= ws_bytes) {
-      *out_algo = cand;
-      return true;
+    return cublasLtMatmulAlgoConfigSetAttribute(
+               algo, CUBLASLT_ALGO_CONFIG_SPLITK_NUM, &sk, sizeof(sk)) ==
+               CUBLAS_STATUS_SUCCESS &&
+           cublasLtMatmulAlgoConfigSetAttribute(
+               algo, CUBLASLT_ALGO_CONFIG_REDUCTION_SCHEME, &red_scheme,
+               sizeof(red_scheme)) == CUBLAS_STATUS_SUCCESS &&
+           cublasLtMatmulAlgoCheck(lt, d.opDesc, d.layA, d.layB, d.layC,
+                                   d.layC, algo, &chk) ==
+               CUBLAS_STATUS_SUCCESS &&
+           chk.state == CUBLAS_STATUS_SUCCESS && chk.workspaceSize <= ws_bytes;
+  };
+
+  int picked = 0;
+  while (picked < num_cands && !configure(21, cands[picked], out_algo)) {
+    ++picked;
+  }
+  if (picked == num_cands) {
+    return false;
+  }
+  // From N = 4096 on the usual choice is already the fastest one or close to it. K < 512 and
+  // sums in two parts are outside of what the costs were fitted to.
+  if (n >= 4096 || k < 512 || want_sk == 2 || !is_v100(dev)) {
+    return true;
+  }
+  float best_us = -1.0f;
+  for (const Fp16LtTileCost& t : kV100TileCosts) {
+    if (t.algo_id == 21 && t.tile.tile_id == cands[picked].tile_id) {
+      best_us = kV100TileGain * v100_tile_us(t, n, m, k, want_sk);
     }
   }
-  return false;
+  for (const Fp16LtTileCost& t : kV100TileCosts) {
+    const float us = v100_tile_us(t, n, m, k, want_sk);
+    cublasLtMatmulAlgo_t cand{};
+    if (t.offer && us < best_us && configure(t.algo_id, t.tile, &cand)) {
+      *out_algo = cand;
+      best_us = us;
+    }
+  }
+  return true;
 }
 
 // Upper bound of the row bucket of a call without row invariance: two buckets per octave
@@ -402,7 +495,7 @@ static OnecatStatus try_fp16_cublaslt_tn(OnecatSession sess, int dev, int n,
   // gets the whole session workspace, as plain cublasGemmEx does: FP32 partial sums need twice
   // the bytes of the FP16 ones, and a split that does not fit is lowered.
   const size_t ws_bytes =
-      row_invariant ? std::min<size_t>(raw_ws_bytes, 16ULL * 1024ULL * 1024ULL)
+      row_invariant ? std::min(raw_ws_bytes, kFp16LtInvariantWorkspace)
                     : raw_ws_bytes;
 
   Fp16LtCachedDescs d{};
@@ -417,8 +510,10 @@ static OnecatStatus try_fp16_cublaslt_tn(OnecatSession sess, int dev, int n,
   const int m_bucket = !row_invariant              ? fp16_lt_speed_bucket(m)
                        : (m <= kFp16LtDecodeMaxRows) ? m
                        : (m <= 16)  ? 16
+                       : (m <= 32)  ? 32
                        : (m <= 64)  ? 64
                        : (m <= 128) ? 128
+                       : (m <= 256)  ? 256
                        : (m <= 512)  ? 512
                        : (m <= 1024) ? 1024
                        : (m <= 2048) ? 2048
@@ -641,6 +736,36 @@ OnecatStatus onecat::sm70::fp16_detail::gemm_fp16_tn_fp32acc(
       !out_fp32 && m >= 1 &&
       (!row_invariant || ((beta == 0.0f || beta == 1.0f) && n >= 8 &&
                           k >= 64 && (n & 7) == 0 && (k & 7) == 0));
+  if (use_lt && row_invariant && m > kFp16LtDecodeMaxRows) {
+    // Partial sums that do not fit the workspace would need another split, and with it other
+    // bits: such a call is made in slices of its rows, none of them as short as a decode step.
+    size_t ws_bytes = 0;
+    onecat::detail::unwrap_cublas_ws(sess, &ws_bytes);
+    ws_bytes = std::min(ws_bytes, kFp16LtInvariantWorkspace);
+    const int max_rows = batch_invariant_max_rows(
+        batch_invariant_split_k(dev, n, k, ws_bytes), n, ws_bytes);
+    if (m > max_rows) {
+      const int slices = (m + max_rows - 1) / max_rows;
+      const int slice_rows = ((m + slices - 1) / slices + 127) / 128 * 128;
+      for (int row = 0; row < m;) {
+        int rows = std::min(m - row, slice_rows);
+        const int left = m - row - rows;
+        if (left > 0 && left <= kFp16LtDecodeMaxRows) {
+          rows -= 128;
+        }
+        const OnecatStatus st = gemm_fp16_tn_fp32acc(
+            sess, cublas, dev, rows, n, k, alpha, beta,
+            static_cast<const __half*>(a) + static_cast<size_t>(row) * k, b,
+            static_cast<__half*>(c) + static_cast<size_t>(row) * ldc, ldc,
+            out_fp32, row_invariant, caller, cu_stream);
+        if (st != ONECAT_OK) {
+          return st;
+        }
+        row += rows;
+      }
+      return ONECAT_OK;
+    }
+  }
   if (use_lt) {
     bool lt_handled = false;
     const OnecatStatus st = try_fp16_cublaslt_tn(

@@ -11,6 +11,8 @@
 // output type (CUBLASLT_REDUCTION_SCHEME_OUTPUT_TYPE); on the V100 such a call is 15 to 47 times
 // over this bound (the twelve failing cases of the unfixed library: N = 320, K = 4096 / 4104, with
 // and without accumulation, and N = 288, K = 1536, each at M = 5, 7, 8).
+// A row must also have the same bits whatever the number of rows of its call (M >= 9): the prefix
+// cache joins the chunks of one prompt with the chunks of another one.
 // STRICT HYGIENE: Zero Torch / ATen / c10 / Python. Zero env lookups.
 
 #include "onecat/ops.h"
@@ -24,6 +26,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <random>
 #include <vector>
 
@@ -87,6 +90,8 @@ struct Shape {
 // the 32 / 64 of the decode kernels.
 const Shape kShapes[] = {
     {"glm router", 288, 4096, true, 1.0f, 0.0f},
+    {"flash hc down", 320, 10240, false, 1.0f, 0.0f},
+    {"qwen4 hc down", 256, 8192, false, 1.0f, 0.0f},
     {"glm kda bfg_a", 320, 4096, false, 1.0f, 0.0f},
     {"glm kda bfg_a ragged K", 320, 4104, false, 1.0f, 0.0f},
     {"narrow N, K 1536", 288, 1536, false, 1.0f, 0.0f},
@@ -201,6 +206,79 @@ void check_shape(const Ctx& c, const Shape& s, int m, std::mt19937_64& rng) {
   if (!ok) ++g_failures;
 }
 
+struct RowShape {
+  const char* name;
+  int n, k;
+};
+
+// The prefill projections of Flash-Next and Qwen4: hyper-connection down (narrow N, long K, split
+// into partial sums), the GDN projections and the shared expert.
+const RowShape kRowShapes[] = {
+    {"flash hc down", 320, 10240},   {"qwen4 hc down", 256, 8192},
+    {"narrow N, K 8192", 512, 8192}, {"glm kda bfg_a", 320, 4096},
+    {"flash gdn in", 2560, 2560},    {"flash shared up", 320, 2560},
+    {"qwen4 gdn gate", 1024, 2048},
+};
+
+// One call of kRowsMax rows against calls of the same rows in parts.
+constexpr int kRowsMax = 8192;
+constexpr int kRowParts[] = {9, 16, 33, 64, 150, 200, 512, 600, 1024, 2048, 4096, 5000};
+
+void check_rows(const Ctx& c, const RowShape& s, std::mt19937_64& rng) {
+  const size_t weights = static_cast<size_t>(s.n) * s.k;
+  const size_t inputs = static_cast<size_t>(kRowsMax) * s.k;
+  const size_t outputs = static_cast<size_t>(kRowsMax) * s.n;
+  std::normal_distribution<float> dist(0.0f, 1.0f);
+  // A table of random values is enough: 84M inputs from the generator take seconds per shape.
+  std::vector<__half> pool(1 << 20);
+  for (auto& v : pool) v = __float2half_rn(dist(rng));
+  std::vector<__half> w(weights), x(inputs);
+  const float scale = 1.0f / std::sqrt(static_cast<float>(s.k));
+  for (size_t i = 0; i < weights; ++i) {
+    w[i] = __float2half_rn(scale * __half2float(pool[(i * 7 + i / 911) & ((1 << 20) - 1)]));
+  }
+  for (size_t i = 0; i < inputs; ++i) x[i] = pool[(i * 5 + i / 1021) & ((1 << 20) - 1)];
+
+  DevBuf d_w(c.sess, weights * sizeof(__half));
+  DevBuf d_x(c.sess, inputs * sizeof(__half));
+  DevBuf d_out(c.sess, outputs * sizeof(__half));
+  upload(c, d_w.ptr, w);
+  upload(c, d_x.ptr, x);
+
+  const auto run = [&](int first, int m) {
+    OnecatGemmFp16Desc desc{};
+    desc.a = static_cast<const __half*>(d_x.ptr) + static_cast<size_t>(first) * s.k;
+    desc.b = d_w.ptr;
+    desc.c = d_out.ptr;
+    desc.m = m;
+    desc.n = s.n;
+    desc.k = s.k;
+    desc.alpha = 1.0f;
+    desc.beta = 0.0f;
+    desc.out_fp32 = false;
+    desc.accumulate_fp32 = true;
+    MUST_OK(onecat_gemm_fp16(c.sess, &desc, c.stream));
+    return download<__half>(c, d_out.ptr, static_cast<size_t>(m) * s.n);
+  };
+  const std::vector<__half> whole = run(0, kRowsMax);
+  int different = 0;
+  for (const int m : kRowParts) {
+    for (const int first : {0, 1000, kRowsMax - m}) {
+      if (first + m > kRowsMax) continue;
+      const std::vector<__half> part = run(first, m);
+      if (std::memcmp(part.data(), whole.data() + static_cast<size_t>(first) * s.n,
+                      part.size() * sizeof(__half)) != 0) {
+        ++different;
+        std::printf("  %s: rows %d..%d in a call of %d differ from the call of %d\n", s.name,
+                    first, first + m - 1, m, kRowsMax);
+      }
+    }
+  }
+  std::printf("%-24s N=%-5d K=%-5d rows are the same in every call%s\n", s.name, s.n, s.k,
+              different == 0 ? "" : "  FAIL");
+  if (different != 0) ++g_failures;
+}
+
 }  // namespace
 
 int main() {
@@ -217,6 +295,7 @@ int main() {
   for (const Shape& s : kShapes) {
     for (const int m : kRows) check_shape(c, s, m, rng);
   }
+  for (const RowShape& s : kRowShapes) check_rows(c, s, rng);
   onecat_session_sync(c.sess);
   onecat_session_destroy(c.sess);
   if (g_failures != 0) {
