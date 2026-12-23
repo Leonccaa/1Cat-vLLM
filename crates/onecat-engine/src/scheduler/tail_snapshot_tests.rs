@@ -50,6 +50,13 @@ struct Run {
 }
 
 fn run(s: &mut ContinuousScheduler, id: u64, prompt: Vec<i32>, max_tokens: usize) -> Run {
+    let mut r = steps(s, id, prompt, max_tokens);
+    r.tail_saves.extend(s.take_tail_saves());
+    r
+}
+
+/// [`run`] that leaves the answer's copy to the next request's first step, as the engine does.
+fn steps(s: &mut ContinuousScheduler, id: u64, prompt: Vec<i32>, max_tokens: usize) -> Run {
     let (tx, mut rx) = mpsc::unbounded_channel();
     s.enqueue(GenerateRequest {
         lora_adapter: None,
@@ -77,7 +84,6 @@ fn run(s: &mut ContinuousScheduler, id: u64, prompt: Vec<i32>, max_tokens: usize
         let sampled = vec![7i32; step.seqs.len()];
         s.commit_step(&step, &sampled, &tok);
     }
-    r.tail_saves.extend(s.take_tail_saves());
     while let Ok(out) = rx.try_recv() {
         r.cached = out.cached_tokens;
     }
@@ -162,5 +168,40 @@ fn prompt_checkpoints_do_not_cut_the_prefill_chunk() {
         // Without tail copies the chunk stops at the checkpoint (96); with them it reads all 100.
         assert_eq!(first_chunk, if tail { 100 } else { 96 });
         s.commit_step(&step, &[7], &tok);
+    }
+}
+
+/// Four turns of one conversation; `keep_answers` false is a chat template that drops each answer's
+/// reasoning, so the next turn starts from the prompt's state and not from the answer's.
+fn talk(keep_answers: bool) -> onecat_kv::HybridCacheTierMetrics {
+    let mut s = sched(true);
+    let mut p = prompt(100, 3);
+    for turn in 0..4 {
+        let r = steps(&mut s, turn, p.clone(), 60);
+        assert!(
+            turn == 0 || r.cached > 0,
+            "turn {turn} read everything again"
+        );
+        if keep_answers {
+            p.extend(std::iter::repeat_n(7, 60));
+        }
+        p.extend(prompt(40, 11 + turn as i32));
+    }
+    s.hybrid_cache
+        .as_ref()
+        .expect("prefix cache")
+        .tier_metrics()
+}
+
+#[test]
+fn a_turn_leaves_two_states_and_neither_makes_its_start_a_fork() {
+    for keep_answers in [true, false] {
+        let m = talk(keep_answers);
+        // Only the last turn's two states are worth protecting, one of them will be continued.
+        assert_eq!(
+            (m.fork_count, m.endpoint_count),
+            (0, 2),
+            "{keep_answers} {m:?}"
+        );
     }
 }

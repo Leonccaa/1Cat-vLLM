@@ -435,6 +435,24 @@ impl HybridPrefixCache {
         }
     }
 
+    /// Pins a checkpoint whose own copy has not run yet, so that nothing reads or reuses its slot.
+    /// Unlike [`Self::pin`] this is no sign of a second reader.
+    pub fn pin_for_save(&mut self, block_hash: u64) -> bool {
+        let pinned = self.pin(block_hash);
+        if let Some(e) = self.entries.get_mut(&block_hash) {
+            e.save_pins += 1;
+        }
+        pinned
+    }
+
+    /// Releases one [`Self::pin_for_save`].
+    pub fn unpin_saved(&mut self, block_hash: u64) -> bool {
+        if let Some(e) = self.entries.get_mut(&block_hash) {
+            e.save_pins = e.save_pins.saturating_sub(1);
+        }
+        self.unpin(block_hash)
+    }
+
     /// Refreshes LRU recency and `state_cost` priority for `block_hash` without modifying `ref_count`.
     pub fn touch(&mut self, block_hash: u64) -> bool {
         let t = self.next_tick();
@@ -487,12 +505,15 @@ impl HybridPrefixCache {
                     parent.last_child_hash = Some(child_hash);
                     if self.checkpoint_level != HybridCheckpointLevel::Chunked
                         && !parent.is_fork
-                        && parent.ref_count == 0
+                        && parent.readers() == 0
                         && parent.tier == CheckpointTier::Endpoint
                     {
                         parent.tier = CheckpointTier::Superseded;
                         parent.cost_priority = clock;
-                    } else if parent.ref_count > 0 {
+                        if let Some(twin) = parent.twin {
+                            self.supersede(twin);
+                        }
+                    } else if parent.readers() > 0 {
                         parent.is_fork = true;
                         parent.tier = CheckpointTier::Endpoint;
                         parent.lru_tick = t;
@@ -511,6 +532,28 @@ impl HybridPrefixCache {
                 }
                 Some(_) => {}
             }
+        }
+    }
+
+    /// Notes that one turn left both checkpoints, at the end of its prompt and of its answer: when
+    /// the next turn extends either, [`Self::mark_parent_extended`] supersedes the other too.
+    pub fn pair_turn_checkpoints(&mut self, a: u64, b: u64) {
+        for (hash, twin) in [(a, b), (b, a)] {
+            if let Some(e) = self.entries.get_mut(&hash) {
+                e.twin = Some(twin);
+            }
+        }
+    }
+
+    fn supersede(&mut self, block_hash: u64) {
+        let clock = self.aging_clock;
+        if let Some(e) = self.entries.get_mut(&block_hash)
+            && !e.is_fork
+            && e.readers() == 0
+            && e.tier == CheckpointTier::Endpoint
+        {
+            e.tier = CheckpointTier::Superseded;
+            e.cost_priority = clock;
         }
     }
 
@@ -637,8 +680,8 @@ impl HybridPrefixCache {
             let e = self.entries.get_mut(&h)?;
             e.lru_tick = t;
             e.hit_count = e.hit_count.saturating_add(1);
-            // Concurrent hit while already pinned proves a shared branch point!
-            if e.ref_count > 0 {
+            // Concurrent hit while another request restores it proves a shared branch point!
+            if e.readers() > 0 {
                 e.is_fork = true;
                 e.tier = CheckpointTier::Endpoint;
             } else if e.tier == CheckpointTier::Superseded {
@@ -847,12 +890,14 @@ impl HybridPrefixCache {
                 token_count,
                 lru_tick: t,
                 ref_count: 0,
+                save_pins: 0,
                 tier: eff_tier,
                 is_fork,
                 hit_count: 1,
                 rebuild_tokens: effective_rebuild,
                 cost_priority,
                 last_child_hash: None,
+                twin: None,
                 session_id: None,
             },
         );
