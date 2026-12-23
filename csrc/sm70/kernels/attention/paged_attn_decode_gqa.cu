@@ -17,6 +17,33 @@ namespace {
 // all 80 V100 SMs saturated at 1K-32K context and C1-C16 batch. lmem == 0!
 // ============================================================================
 
+// pv_accumulate_4tiles with the V rows fully unrolled; this kernel has the
+// register headroom for it.
+__device__ __forceinline__ void pv_accumulate_4tiles_unrolled(
+    MmaTile8x32& t0, MmaTile8x32& t1, MmaTile8x32& t2, MmaTile8x32& t3,
+    const __half* __restrict__ s_p_row, const __half* __restrict__ s_kv,
+    int32_t base_c4, int32_t v_k_sub) {
+#pragma unroll
+  for (int32_t kt = 0; kt < 32; kt += 4) {
+    const uint2 pa = *reinterpret_cast<const uint2*>(s_p_row + kt);
+    const int32_t v_row = kt + v_k_sub;
+    const __half* v_ptr = s_kv + v_row * 128;
+    const int32_t vm = swizzle_c4(v_row, 0);
+    const uint2 vb0 =
+        *reinterpret_cast<const uint2*>(v_ptr + ((0 + base_c4) ^ vm) * 4);
+    const uint2 vb1 =
+        *reinterpret_cast<const uint2*>(v_ptr + ((8 + base_c4) ^ vm) * 4);
+    const uint2 vb2 =
+        *reinterpret_cast<const uint2*>(v_ptr + ((16 + base_c4) ^ vm) * 4);
+    const uint2 vb3 =
+        *reinterpret_cast<const uint2*>(v_ptr + ((24 + base_c4) ^ vm) * 4);
+    t0.mma_rr(pa.x, pa.y, vb0.x, vb0.y);
+    t1.mma_rr(pa.x, pa.y, vb1.x, vb1.y);
+    t2.mma_rr(pa.x, pa.y, vb2.x, vb2.y);
+    t3.mma_rr(pa.x, pa.y, vb3.x, vb3.y);
+  }
+}
+
 template <int kHeadDim, OnecatKvCodec kCodec>
 __global__
 __launch_bounds__(128, (kHeadDim <= 128) ? 3 : 2) void flash_v100_paged_gqa_decode_kernel(
@@ -439,9 +466,16 @@ __launch_bounds__(128, (kHeadDim <= 128) ? 3 : 2) void flash_v100_paged_gqa_deco
       }
     } else if constexpr (kHeadDim == 128) {
       if (warp_active) {
-        pv_accumulate_4tiles(o_acc.t0, o_acc.t1, o_acc.t2, o_acc.t3,
-                             &s_p[q_row_smem][0], &s_kv[0][0], pv_base_c4,
-                             v_k_sub);
+        if constexpr (kCodec == ONECAT_KV_FP16 ||
+                      kCodec == ONECAT_KV_INT8_PER_TOKEN_HEAD) {
+          pv_accumulate_4tiles_unrolled(o_acc.t0, o_acc.t1, o_acc.t2, o_acc.t3,
+                                        &s_p[q_row_smem][0], &s_kv[0][0],
+                                        pv_base_c4, v_k_sub);
+        } else {
+          pv_accumulate_4tiles(o_acc.t0, o_acc.t1, o_acc.t2, o_acc.t3,
+                               &s_p[q_row_smem][0], &s_kv[0][0], pv_base_c4,
+                               v_k_sub);
+        }
       }
     } else {
       if (warp_active) {
