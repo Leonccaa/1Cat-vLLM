@@ -21,7 +21,7 @@ use tracing::info;
 
 use crate::format::{ONECW_FLAG_REPLICATED_OMITTED, OnecwHeader, OnecwManifest};
 use crate::loader_io::{
-    advise_dontneed, advise_sequential, infer_wna16_group_sizes, pread_parallel,
+    PayloadChecks, advise_dontneed, advise_sequential, infer_wna16_group_sizes,
     repack_nvfp4_in_arena, repack_wna16_in_arena, should_evict_page_cache,
 };
 use crate::loader_vision::{drop_for_load, next_read};
@@ -163,6 +163,7 @@ impl WeightArena {
         }
         let header_s = t_hdr.elapsed().as_secs_f64();
         let skips = drop_for_load(&mut manifest, header.data_bytes, rank).skips;
+        let mut checks = PayloadChecks::new(&manifest, &skips, header.data_bytes, &path)?;
 
         let arena_bytes = manifest.arena_bytes as usize;
         let arena = sess.alloc_buffer(arena_bytes).with_context(|| {
@@ -215,9 +216,8 @@ impl WeightArena {
                 let file_off = header.data_offset + done as u64;
                 let (slot_idx, host_ptr) = ring.acquire()?;
 
-                // Balanced pread directly into the acquired pinned host buffer.
-                pread_parallel(&file, host_ptr, file_off, this_len, n_threads)?;
-
+                // Balanced pread directly into the acquired pinned host buffer, hashed on arrival.
+                checks.pread(&file, host_ptr, file_off, done, this_len, n_threads)?;
                 if low_ram_evict {
                     // Low-RAM host/container (<32 GiB): drop each chunk immediately to avoid OOM pressure.
                     advise_dontneed(&file, file_off, this_len as u64);
@@ -238,6 +238,7 @@ impl WeightArena {
                 ops_mem::pinned_ring_submit_h2d(&ring, slot_idx, dst_dev, this_len, copy_stream)?;
                 done += this_len;
             }
+            checks.finish()?;
             ring.sync_all()?;
             stream_sync(copy_stream)?;
             if low_ram_evict {

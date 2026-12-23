@@ -627,6 +627,11 @@ fn mistral5_nvfp4_repack_skip_mtp_shard_embed_and_normalized_config() {
         ("nvfp4_e2m1", "nvfp4_raw")
     );
     assert_eq!(w1.shape, vec![4, 64, 16]);
+    // `checksum` covers the expert codes: hashed as they stream, compared on read.
+    for name in ["layers.2.experts.w1.weight", "layers.2.experts.w2.weight"] {
+        assert_ne!(f0.tensor(name).unwrap().fnv64, 0, "{name}");
+        assert!(f0.read_tensor_bytes(name).unwrap().is_some(), "{name}");
+    }
     let s1 = f0.tensor("layers.2.experts.w1.weight_scale").unwrap();
     assert_eq!(
         (s1.dtype.as_str(), s1.layout.as_str()),

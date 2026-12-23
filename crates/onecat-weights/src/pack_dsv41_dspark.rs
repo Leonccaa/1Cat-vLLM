@@ -240,7 +240,7 @@ pub fn pack_deepseek_v41_dspark(
         };
         write_sharded_entries_parallel(&mut writers, &[sink_entry], opts.checksum)?;
         emit_shared_expert_fp8(&mut writers, &store, &sp, &dp, opts.checksum)?;
-        emit_mxfp4_experts_streaming(&mut writers, &store, &sp, &dp, num_experts)?;
+        emit_mxfp4_experts_streaming(&mut writers, &store, &sp, &dp, num_experts, opts.checksum)?;
         write_ranks_parallel(&mut writers, |_r, w| w.flush_data())?;
     }
 

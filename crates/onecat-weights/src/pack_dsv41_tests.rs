@@ -339,4 +339,18 @@ fn synthetic_dsv41_stage_and_dspark5_pack_tp2_pp2() {
         ds_f0.tensor("markov_head.weight").unwrap().shape,
         vec![4, 16]
     );
+
+    // `checksum` covers the routed experts too: the codes are hashed as they stream.
+    for file in [&f0, &ds_f0] {
+        let experts: Vec<&str> = file
+            .tensor_names()
+            .into_iter()
+            .filter(|name| name.contains(".experts."))
+            .collect();
+        assert_eq!(experts.len(), 4, "{experts:?}");
+        for name in experts {
+            assert_ne!(file.tensor(name).unwrap().fnv64, 0, "{name}");
+            assert!(file.read_tensor_bytes(name).unwrap().is_some(), "{name}");
+        }
+    }
 }

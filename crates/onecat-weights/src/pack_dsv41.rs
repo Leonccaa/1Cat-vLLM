@@ -480,7 +480,7 @@ pub fn pack_deepseek_v41_stage(
         let lp = format!("layers.{l}");
         let entries = prepare_v41_non_expert_sharded_layer(&store, &lp, tp)?;
         write_sharded_entries_parallel(&mut writers, &entries, opts.checksum)?;
-        emit_mxfp4_experts_streaming(&mut writers, &store, &lp, &lp, num_experts)?;
+        emit_mxfp4_experts_streaming(&mut writers, &store, &lp, &lp, num_experts, opts.checksum)?;
         store.release_shard(&format!("{lp}.attn.wq_b.weight"));
         write_ranks_parallel(&mut writers, |_r, w| w.flush_data())?;
     }

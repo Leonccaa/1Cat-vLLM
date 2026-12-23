@@ -11,8 +11,9 @@ use anyhow::{Context, Result, bail};
 use serde::Serialize;
 
 use crate::format::{
-    ONECW_DATA_ALIGN, ONECW_FLAG_REPLICATED_OMITTED, ONECW_HEADER_BYTES, ONECW_MAGIC,
-    ONECW_TENSOR_ALIGN, ONECW_VERSION, OnecwHeader, OnecwTensorMeta, align_up, fnv1a_64,
+    FNV1A_64_BASIS, ONECW_DATA_ALIGN, ONECW_FLAG_REPLICATED_OMITTED, ONECW_HEADER_BYTES,
+    ONECW_MAGIC, ONECW_TENSOR_ALIGN, ONECW_VERSION, OnecwHeader, OnecwTensorMeta, align_up,
+    fnv1a_64, fnv1a_64_update,
 };
 use crate::gguf_dequant::{bf16_to_f32, f16_to_f32};
 use crate::onecw_writer::{ONECW_RESERVED_PREFIX, OnecwWriteStats, TempFileGuard, temp_path_for};
@@ -33,6 +34,8 @@ struct StreamedTensorState {
     shape: Vec<i64>,
     replicated: bool,
     global_scale: f32,
+    /// FNV-1a state over the chunks written so far; `None` when no checksum is recorded.
+    running_fnv: Option<u64>,
 }
 
 #[derive(Serialize)]
@@ -225,6 +228,7 @@ impl StreamingOnecwWriter {
         total_nbytes: u64,
         replicated: bool,
         global_scale: f32,
+        compute_checksum: bool,
     ) -> Result<()> {
         if self.stream_state.is_some() {
             bail!("nested streamed tensor not allowed");
@@ -252,6 +256,7 @@ impl StreamingOnecwWriter {
             shape,
             replicated,
             global_scale,
+            running_fnv: (compute_checksum && !omit).then_some(FNV1A_64_BASIS),
         });
         Ok(())
     }
@@ -264,10 +269,20 @@ impl StreamingOnecwWriter {
         let n = chunk.len() as u64;
         self.file_cursor += n;
         st.written += n;
+        // Hashed while it is written: a streamed tensor is never held whole and not read back.
+        st.running_fnv = st.running_fnv.map(|state| fnv1a_64_update(state, chunk));
         Ok(())
     }
 
-    pub(crate) fn end_streamed_tensor(&mut self, fnv64: u64) -> Result<()> {
+    /// Ends the streamed tensor with the hash of the chunks written (0, "no checksum recorded",
+    /// when `begin_streamed_tensor` was not asked for one).
+    pub(crate) fn end_streamed_tensor(&mut self) -> Result<()> {
+        let fnv64 = self.stream_state.as_ref().and_then(|st| st.running_fnv);
+        self.end_streamed_tensor_with(fnv64.unwrap_or(0))
+    }
+
+    /// Ends the streamed tensor with the hash its source recorded (bytes copied as they are).
+    pub(crate) fn end_streamed_tensor_with(&mut self, fnv64: u64) -> Result<()> {
         let st = self
             .stream_state
             .take()

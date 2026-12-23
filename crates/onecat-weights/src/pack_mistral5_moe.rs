@@ -207,7 +207,7 @@ impl ExpertLayout<'_> {
         let wsh = vec![e_cnt as i64, lr as i64, lc as i64];
         for w in writers.iter_mut() {
             let nb = (e_cnt * lr * lc) as u64;
-            w.begin_streamed_tensor(&wn, c_dt, c_lay, wsh.clone(), nb, false, 1.0)?;
+            w.begin_streamed_tensor(&wn, c_dt, c_lay, wsh.clone(), nb, false, 1.0, self.checksum)?;
         }
         run_ordered_pipeline(
             e_cnt.div_ceil(EXPERT_BATCH),
@@ -271,7 +271,7 @@ impl ExpertLayout<'_> {
         let gn = format!("{}.experts.{mat}.weight_scale_2", self.dst_lp);
         let ssh = vec![e_cnt as i64, lr as i64, ls as i64];
         write_ranks_parallel(writers, |r, w| {
-            w.end_streamed_tensor(0)?;
+            w.end_streamed_tensor()?;
             let nb = scales[r].len() as u64;
             w.add_tensor(
                 &sn,

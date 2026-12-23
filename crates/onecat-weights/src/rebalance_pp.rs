@@ -264,6 +264,7 @@ fn build_stage_rank(rank: usize, req: &RebalanceStageRequest) -> Result<Rebalanc
             tm.nbytes,
             true,
             tm.global_scale,
+            false,
         )?;
         if !writer.omits_replicated_bytes() {
             let src_rel = tm.offset - sf.manifest().file_data_offset_in_arena;
@@ -275,7 +276,7 @@ fn build_stage_rank(rank: usize, req: &RebalanceStageRequest) -> Result<Rebalanc
                 &mut copy_buf,
             )?;
         }
-        writer.end_streamed_tensor(tm.fnv64)?;
+        writer.end_streamed_tensor_with(tm.fnv64)?;
     }
     writer.finish_replicated_phase()?;
 
@@ -291,6 +292,7 @@ fn build_stage_rank(rank: usize, req: &RebalanceStageRequest) -> Result<Rebalanc
             tm.nbytes,
             false,
             tm.global_scale,
+            false,
         )?;
         let src_rel = tm.offset - sf.manifest().file_data_offset_in_arena;
         stream_copy_exact(
@@ -300,7 +302,7 @@ fn build_stage_rank(rank: usize, req: &RebalanceStageRequest) -> Result<Rebalanc
             &mut writer,
             &mut copy_buf,
         )?;
-        writer.end_streamed_tensor(tm.fnv64)?;
+        writer.end_streamed_tensor_with(tm.fnv64)?;
     }
 
     writer.flush_data()?;
@@ -337,6 +339,7 @@ fn stream_copy_exact(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::format::fnv1a_64;
     use std::path::Path;
     use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -507,6 +510,17 @@ mod tests {
         assert_eq!(
             f1.read_tensor_bytes("layers.2.attn.wq_b.weight").unwrap(),
             Some(vec![22u8; 64])
+        );
+        // The copied tensors keep the hashes their sources recorded.
+        let hash = |f: &OnecwFile, name: &str| f.tensor(name).unwrap().fnv64;
+        assert_eq!(hash(&f0, "layers.1.attn_norm.weight"), fnv1a_64(&[2u8; 32]));
+        assert_eq!(
+            hash(&f0, "layers.2.attn.wq_b.weight"),
+            fnv1a_64(&[21u8; 64])
+        );
+        assert_eq!(
+            hash(&f1, "layers.2.attn.wq_b.weight"),
+            fnv1a_64(&[22u8; 64])
         );
     }
 

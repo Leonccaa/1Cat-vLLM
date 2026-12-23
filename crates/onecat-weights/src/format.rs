@@ -263,14 +263,22 @@ pub struct OnecwManifest {
     pub tensors: Vec<OnecwTensorMeta>,
 }
 
+/// FNV-1a 64-bit offset basis: the hash of no bytes.
+pub(crate) const FNV1A_64_BASIS: u64 = 14695981039346656037;
+
+/// Continues an FNV-1a 64-bit hash `state` over `data`; feeding a tensor in pieces gives the hash
+/// of the whole.
+pub(crate) fn fnv1a_64_update(mut state: u64, data: &[u8]) -> u64 {
+    for &b in data {
+        state ^= b as u64;
+        state = state.wrapping_mul(1099511628211);
+    }
+    state
+}
+
 /// FNV-1a 64-bit hash (matches diw_format.hpp and pack_1cw.py).
 pub fn fnv1a_64(data: &[u8]) -> u64 {
-    let mut h: u64 = 14695981039346656037;
-    for &b in data {
-        h ^= b as u64;
-        h = h.wrapping_mul(1099511628211);
-    }
-    h
+    fnv1a_64_update(FNV1A_64_BASIS, data)
 }
 
 pub fn align_up(value: u64, align: u64) -> u64 {
