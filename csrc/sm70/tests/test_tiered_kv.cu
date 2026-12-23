@@ -37,6 +37,15 @@
     }                                                                     \
   } while (0)
 
+// The test fills and clears device buffers with cudaMemcpy / cudaMemset on the legacy
+// default stream; a memset or a small upload can return before the device has executed it.
+// The session compute stream is non-blocking and does not wait for the default stream,
+// so a kernel launched on it can run before such a write and be overwritten by it.
+// Called before every library call that follows default-stream writes.
+static void drain_default_stream() {
+  CHECK_CUDA(cudaDeviceSynchronize());
+}
+
 static void test_pack_unpack_codec(OnecatStream stream, const char* name,
                                    int32_t data_bytes, int32_t scale_bytes) {
   constexpr int32_t kLayers = 6;
@@ -119,6 +128,7 @@ static void test_pack_unpack_codec(OnecatStream stream, const char* name,
   desc.data_bytes_per_block = data_bytes;
   desc.scale_bytes_per_block = scale_bytes;
   desc.pack_to_staging = 1;
+  drain_default_stream();
   CHECK_OC(onecat_tiered_kv_pack_blocks(&desc, stream));
   CHECK_CUDA(cudaDeviceSynchronize());
 
@@ -132,6 +142,7 @@ static void test_pack_unpack_codec(OnecatStream stream, const char* name,
     }
   }
   desc.pack_to_staging = 0;
+  drain_default_stream();
   CHECK_OC(onecat_tiered_kv_pack_blocks(&desc, stream));
   CHECK_CUDA(cudaDeviceSynchronize());
 
@@ -269,6 +280,7 @@ static void test_active_tiered_lifecycle(OnecatStream stream, const char* name,
   layer.virtual_host_dummy = kVirtDummy;
   layer.phys_hot_dummy = kHotCap;
 
+  drain_default_stream();
   CHECK_OC(onecat_tiered_kv_init_directory(&layer, 0, stream));
 
   // Write 8 owned host pages (2x hot_capacity!) in batches of 8 tokens per step
@@ -291,6 +303,7 @@ static void test_active_tiered_lifecycle(OnecatStream stream, const char* name,
       CHECK_CUDA(cudaMemcpy(d_vslots, h_vslots, sizeof(h_vslots),
                             cudaMemcpyHostToDevice));
       OnecatTieredKvWriteDesc wd{d_vslots, d_pslots, 8};
+      drain_default_stream();
       CHECK_OC(onecat_tiered_kv_prepare_writes(&layer, &wd, stream));
       CHECK_CUDA(cudaDeviceSynchronize());
 
@@ -344,6 +357,7 @@ static void test_active_tiered_lifecycle(OnecatStream stream, const char* name,
                       tvs.data(), tok_scale);
         }
       }
+      drain_default_stream();
       CHECK_OC(onecat_tiered_kv_flush_writes(&layer, &wd, stream));
       CHECK_CUDA(cudaDeviceSynchronize());
     }
@@ -396,6 +410,7 @@ static void test_active_tiered_lifecycle(OnecatStream stream, const char* name,
   rd.topk_num_pages = 3;
   rd.is_causal = 1;
 
+  drain_default_stream();
   CHECK_OC(onecat_tiered_kv_resolve_read(&layer, &rd, stream));
   CHECK_CUDA(cudaDeviceSynchronize());
 
@@ -442,6 +457,7 @@ static void test_active_tiered_lifecycle(OnecatStream stream, const char* name,
   uint64_t new_gen = 2ULL;
   CHECK_CUDA(cudaMemcpy(d_gens + dcp_rank, &new_gen, sizeof(uint64_t),
                         cudaMemcpyHostToDevice));
+  drain_default_stream();
   CHECK_OC(onecat_tiered_kv_resolve_read(&layer, &rd, stream));
   CHECK_CUDA(cudaDeviceSynchronize());
   uint64_t cnt_gen[8];
@@ -456,6 +472,7 @@ static void test_active_tiered_lifecycle(OnecatStream stream, const char* name,
   int32_t* d_inv = nullptr;
   CHECK_CUDA(cudaMalloc(&d_inv, sizeof(int32_t)));
   CHECK_CUDA(cudaMemcpy(d_inv, &inv_vb, sizeof(int32_t), cudaMemcpyHostToDevice));
+  drain_default_stream();
   CHECK_OC(onecat_tiered_kv_invalidate_pages(&layer, d_inv, 1, stream));
   CHECK_OC(onecat_tiered_kv_resolve_read(&layer, &rd, stream));
   CHECK_CUDA(cudaDeviceSynchronize());
