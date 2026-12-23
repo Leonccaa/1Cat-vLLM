@@ -127,13 +127,13 @@ __global__ __launch_bounds__(256, IS_INT4 ? 4 : 3) void lm_head_qpn_scan_sm86_ke
       } else {
         const uint4* cp = static_cast<const uint4*>(codes) + tile_base +
                           static_cast<size_t>(g0) * 32u;
-        uint4 q_cur = __ldcs(cp);
-#pragma unroll
+        // With the loop fully unrolled ptxas needs more than the 80 registers
+        // __launch_bounds__(256, 3) allows and spills 8 B (audit-ptx rejects
+        // it). Two groups per step; the summation order is unchanged.
+#pragma unroll 2
         for (int s = 0; s < 8; ++s) {
-          uint4 q_nxt =
-              (s < 7) ? __ldcs(cp + (s + 1) * 32u) : make_uint4(0u, 0u, 0u, 0u);
-          acc += lm_dot16_i8_scaled_h2(q_cur, sc2, a_row + (g0 + s) * 2);
-          q_cur = q_nxt;
+          acc += lm_dot16_i8_scaled_h2(__ldcs(cp + s * 32u), sc2,
+                                       a_row + (g0 + s) * 2);
         }
       }
     }
