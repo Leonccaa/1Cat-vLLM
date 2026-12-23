@@ -622,3 +622,137 @@ fn pp_spec_commit_counts_each_sequence_by_its_own_verify_round() {
     assert_eq!(cs.mtp_accepted_tokens, 4 + 1);
     assert_eq!(cs.decode_tokens, 4 + 1 + 1);
 }
+
+#[test]
+fn commit_driven_thinking_budget_keeps_mtp_fast_path_before_and_after_boundary() {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+    use crate::request::TokenMaskProvider;
+
+    struct CommitDrivenBudgetMask {
+        budget: usize,
+        close_tok: i32,
+        steps: AtomicUsize,
+        closed: AtomicBool,
+    }
+
+    impl TokenMaskProvider for CommitDrivenBudgetMask {
+        fn on_token_committed(&self, token_id: i32) {
+            if self.closed.load(Ordering::Acquire) {
+                return;
+            }
+            if token_id == self.close_tok {
+                self.closed.store(true, Ordering::Release);
+            } else {
+                self.steps.fetch_add(1, Ordering::AcqRel);
+            }
+        }
+
+        fn is_unconstrained_for_next(&self, _prefix: &str, num_positions: usize) -> bool {
+            self.closed.load(Ordering::Acquire)
+                || self.steps.load(Ordering::Acquire) + num_positions <= self.budget
+        }
+
+        fn supports_spec_verify(&self, _prefix: &str) -> bool {
+            true
+        }
+
+        fn allowed_token_mask(&self, _prefix: &str, vocab_size: usize) -> Option<Vec<u8>> {
+            if !self.closed.load(Ordering::Acquire)
+                && self.steps.load(Ordering::Acquire) >= self.budget
+            {
+                let mut m = vec![0u8; vocab_size];
+                m[self.close_tok as usize] = 1;
+                Some(m)
+            } else {
+                None
+            }
+        }
+
+        fn spec_verify_bitmasks(
+            &self,
+            _prefix: &str,
+            draft_tokens: &[i32],
+            vocab_size: usize,
+        ) -> Option<Vec<Option<Vec<u32>>>> {
+            if self.closed.load(Ordering::Acquire) {
+                return None;
+            }
+            let base = self.steps.load(Ordering::Acquire);
+            let words = vocab_size.div_ceil(32);
+            let mut out = Vec::with_capacity(draft_tokens.len() + 1);
+            for j in 0..=draft_tokens.len() {
+                if j > 0 && draft_tokens[j - 1] == self.close_tok {
+                    out.resize_with(draft_tokens.len() + 1, || None);
+                    break;
+                }
+                if base + j >= self.budget {
+                    let mut bits = vec![0u32; words];
+                    bits[(self.close_tok as usize) >> 5] |=
+                        1u32 << ((self.close_tok as usize) & 31);
+                    out.push(Some(bits));
+                } else {
+                    out.push(None);
+                }
+            }
+            out.iter().any(Option::is_some).then_some(out)
+        }
+    }
+
+    let tok = mtp_test_tokenizer();
+    let mask = Arc::new(CommitDrivenBudgetMask {
+        budget: 8,
+        close_tok: 99,
+        steps: AtomicUsize::new(0),
+        closed: AtomicBool::new(false),
+    });
+    let kv = PagedKvPool::new(64, 4, false);
+    let mut sched = ContinuousScheduler::new(kv, 32, 4, 32, 128, false, 4, 4, vec![127]);
+    let (mut req, _rx) = make_mtp_req(1, vec![1, 2, 3], 32);
+    req.token_mask = Some(Arc::clone(&mask) as Arc<dyn TokenMaskProvider>);
+    sched.enqueue(req);
+
+    // 1. Prefill (step 0 < 8): stays on unconstrained fast path (no token_mask, no sync detok).
+    let ScheduledWork::Standard(p) = sched.schedule_next().unwrap() else {
+        panic!("expected prefill");
+    };
+    assert!(p.seqs[0].token_mask.is_none());
+    assert!(!p.needs_sync_detok());
+    let _ = sched.commit_step_fast(&p, &[10]);
+    assert_eq!(mask.steps.load(Ordering::Acquire), 1);
+
+    // 2. MTP round 1 (1 + 5 = 6 <= 8): pure greedy fast path, zero bitmask overhead!
+    let ScheduledWork::MtpRound(r1) = sched.schedule_next().unwrap() else {
+        panic!("expected MTP round 1");
+    };
+    assert!(r1.all_pure_greedy);
+    assert!(r1.token_masks.is_empty());
+    assert!(!r1.has_stop_strings);
+    let _ = sched.commit_mtp_round_fast(&r1, &[11, 12, 13, 14], &[11, 12, 13, 14, 15], Some(1));
+    assert_eq!(mask.steps.load(Ordering::Acquire), 6);
+
+    // 3. MTP round 2 (6 + 5 = 11 > 8, boundary round): activates spec_verify_bitmasks!
+    let ScheduledWork::MtpRound(r2) = sched.schedule_next().unwrap() else {
+        panic!("expected MTP round 2");
+    };
+    assert!(!r2.all_pure_greedy);
+    assert_eq!(r2.token_masks.len(), 1);
+    let (prov, pfx) = r2.token_masks[0].as_ref().unwrap();
+    let per_pos = prov
+        .spec_verify_bitmasks(pfx, &[16, 17, 18, 19], 128)
+        .unwrap();
+    assert!(per_pos[0].is_none());
+    assert!(per_pos[1].is_none());
+    assert!(per_pos[2].is_some());
+    let _ = sched.commit_mtp_round(&r2, &[16, 17, 18, 19], &[16, 17, 99, 0, 0], Some(1), &tok);
+    assert!(mask.closed.load(Ordering::Acquire));
+
+    // 4. MTP round 3 (post-</think> answer): immediately returns to pure greedy fast path!
+    let ScheduledWork::MtpRound(r3) = sched.schedule_next().unwrap() else {
+        panic!("expected MTP round 3");
+    };
+    assert!(r3.all_pure_greedy);
+    assert!(r3.token_masks.is_empty());
+    assert!(!r3.has_stop_strings);
+}

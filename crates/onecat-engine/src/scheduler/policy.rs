@@ -862,10 +862,18 @@ impl ContinuousScheduler {
             let all_greedy = rows
                 .iter()
                 .all(|&i| self.running[i].req.sampling.is_greedy());
-            if rows
-                .iter()
-                .any(|&i| self.running[i].req.token_mask.is_some())
-            {
+            let max_k = allowed.iter().copied().max().unwrap_or(self.mtp_steps);
+            let any_active_mask = rows.iter().any(|&i| {
+                let seq = &self.running[i];
+                seq.req.token_mask.as_ref().is_some_and(|m| {
+                    let prefix = self
+                        .detok_states
+                        .get(&seq.req.id)
+                        .map_or("", |d| d.decoded_text.as_str());
+                    !m.is_unconstrained_for_next(prefix, max_k + 1)
+                })
+            });
+            if any_active_mask {
                 self.adaptive_spec.active_k_for_batch_in(&ids, &allowed)
             } else if all_greedy {
                 self.adaptive_spec.deterministic_width_in(&ids, &allowed)

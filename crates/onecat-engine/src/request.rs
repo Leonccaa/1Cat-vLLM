@@ -61,6 +61,23 @@ pub trait TokenMaskProvider: Send + Sync {
     /// Committed token IDs temporarily withheld by the incremental UTF-8 decoder.
     /// A new snapshot replaces the previous suffix. It never includes draft tokens.
     fn set_pending_tokens(&self, _tokens: &[u32]) {}
+
+    /// Notifies the provider that `token_id` was committed to the sequence output.
+    /// Called once per committed output token on the coordinator across standard decode,
+    /// Jump-Forward, MTP/DFlash2 speculative rounds, and PP speculative steps so stateful
+    /// token budgets stay exact without mutating state inside mask queries.
+    fn on_token_committed(&self, _token_id: i32) {}
+
+    /// Returns `true` when this provider is guaranteed unconstrained for the next
+    /// `num_positions` generated token positions (`1` for standard decode; `k + 1` for an
+    /// MTP/DFlash2 verify round) starting from `prefix`.
+    ///
+    /// When `true`, the scheduler keeps the sequence on the 0%-overhead unconstrained fast
+    /// path (skipping synchronous detokenization, greedy-argmax bypass, and bitmask H2D /
+    /// NVLink broadcast) while still invoking [`Self::on_token_committed`] for every output.
+    fn is_unconstrained_for_next(&self, _prefix: &str, _num_positions: usize) -> bool {
+        false
+    }
 }
 
 #[derive(Debug, Clone)]

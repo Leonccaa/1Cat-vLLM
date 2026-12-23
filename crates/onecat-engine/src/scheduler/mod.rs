@@ -548,6 +548,22 @@ impl ContinuousScheduler {
         self.kv_pool.has_active_overflow()
     }
 
+    /// Returns `true` when every running sequence's optional `token_mask` is guaranteed
+    /// unconstrained across the next `num_positions` generated tokens (used to guard
+    /// `OverlapScheduler v2` lookahead so step `N+1` never overshoots a thinking budget).
+    #[inline]
+    pub fn all_running_masks_unconstrained(&self, num_positions: usize) -> bool {
+        self.running.iter().all(|seq| {
+            seq.req.token_mask.as_ref().is_none_or(|mask| {
+                let prefix = self
+                    .detok_states
+                    .get(&seq.req.id)
+                    .map_or("", |d| d.decoded_text.as_str());
+                mask.is_unconstrained_for_next(prefix, num_positions)
+            })
+        })
+    }
+
     /// Returns `true` when Unified Active Sparse Host KV is configured (`l1_hot < total`).
     #[inline]
     pub fn has_tiered_kv(&self) -> bool {

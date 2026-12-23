@@ -60,12 +60,22 @@ fn document_block_extracts_text_and_rejects_binary_pdf_cleanly() {
 #[test]
 fn thinking_budget_mask_forces_close_tag_at_budget() {
     let mask = ThinkingBudgetMask::new(2, 3, "</think>", true, None);
+    assert!(mask.supports_spec_verify("step0"));
+    assert!(mask.is_unconstrained_for_next("", 2));
+    assert!(!mask.is_unconstrained_for_next("", 3));
     assert!(mask.allowed_token_mask("step0", 16).is_none());
+    mask.on_token_committed(10);
+    assert!(mask.is_unconstrained_for_next("step0", 1));
+    assert!(!mask.is_unconstrained_for_next("step0", 2));
     assert!(mask.allowed_token_mask("step0 step1", 16).is_none());
+    mask.on_token_committed(11);
+    assert!(!mask.is_unconstrained_for_next("step0 step1", 1));
     let forced = mask.allowed_token_mask("step0 step1 step2", 16).unwrap();
     assert_eq!(forced[3], 1);
     assert_eq!(forced.iter().filter(|&&v| v == 1).count(), 1);
-    // Once </think> appears, mask stops constraining.
+    // Once </think> is committed, mask stops constraining and stays on fast path forever.
+    mask.on_token_committed(3);
+    assert!(mask.is_unconstrained_for_next("step0 step1</think>", 8));
     assert!(mask.allowed_token_mask("step0</think>answer", 16).is_none());
 }
 
@@ -213,8 +223,10 @@ fn family_close_think_token_and_step0_open_and_spec_verify() {
 
     // Implicit thinking spec_verify_bitmasks: budget=2, drafts=[0, 0, 0] -> pos 0,1 None, pos 2,3 force close (3).
     let spec_mask = ThinkingBudgetMask::new(2, 3, "</think>", true, Some(Arc::new(OnlyBraceMask)));
-    assert!(!spec_mask.supports_spec_verify("thinking"));
+    assert!(spec_mask.supports_spec_verify("thinking"));
     assert!(spec_mask.supports_spec_verify("done</think>"));
+    // Inner grammar present -> cannot bypass spec_verify during thinking (close tag may land mid-round).
+    assert!(!spec_mask.is_unconstrained_for_next("thinking", 1));
     let verify = spec_mask
         .spec_verify_bitmasks("thinking", &[0, 0, 0], 16)
         .unwrap();
@@ -223,6 +235,21 @@ fn family_close_think_token_and_step0_open_and_spec_verify() {
     assert!(verify[1].is_none());
     assert_eq!(verify[2].as_deref(), Some(&[1u32 << 3][..]));
     assert_eq!(verify[3].as_deref(), Some(&[1u32 << 3][..]));
+
+    // Explicit open-think without inner grammar still enforces budget when draft[0] opens <think>.
+    let explicit_no_inner =
+        ThinkingBudgetMask::new(1, 3, "</think>", false, None).with_open_think_token(Some(2));
+    assert!(explicit_no_inner.supports_spec_verify(""));
+    assert!(explicit_no_inner.is_unconstrained_for_next("", 1));
+    assert!(!explicit_no_inner.is_unconstrained_for_next("", 2));
+    let open_verify = explicit_no_inner
+        .spec_verify_bitmasks("", &[2, 7, 8], 16)
+        .unwrap();
+    assert_eq!(open_verify.len(), 4);
+    assert!(open_verify[0].is_none());
+    assert!(open_verify[1].is_none());
+    assert_eq!(open_verify[2].as_deref(), Some(&[1u32 << 3][..]));
+    assert_eq!(open_verify[3].as_deref(), Some(&[1u32 << 3][..]));
 
     // Mid-round close tag at draft[0] = 3 engages inner mask at pos 1 and 2.
     let mid = spec_mask
@@ -314,11 +341,14 @@ fn openai_thinking_token_budget_deserializes_aliases_and_resolves_controls() {
         resolve_openai_thinking_controls(None, None, Some(&th)),
         (Some(true), Some(48))
     );
-    // `wrap_thinking_budget` forces close tag at the budget boundary.
+    // `wrap_thinking_budget` forces close tag at the budget boundary and preserves spec verify.
     let wrapped = wrap_thinking_budget(None, Some(2), Some((9, "</think>")), None, true)
         .expect("budget mask must wrap when close token exists");
+    assert!(wrapped.supports_spec_verify(""));
     assert!(wrapped.allowed_token_bitmask("step0", 16).is_none());
+    wrapped.on_token_committed(4);
     assert!(wrapped.allowed_token_bitmask("step1", 16).is_none());
+    wrapped.on_token_committed(5);
     assert_eq!(
         wrapped.allowed_token_bitmask("step2", 16).as_deref(),
         Some(&[1u32 << 9][..])

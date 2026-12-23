@@ -528,10 +528,13 @@ mod tests {
 
         let mask =
             ThinkingBudgetMask::new(1, 35, "[/THINK]", false, None).with_open_think_token(Some(34));
-        assert!(mask.allowed_token_mask("[THINK]step0", 40).is_none());
-        let forced = mask.allowed_token_mask("[THINK]step0 step1", 40).unwrap();
+        mask.on_token_committed(34);
+        assert!(mask.allowed_token_mask("[THINK]", 40).is_none());
+        mask.on_token_committed(10);
+        let forced = mask.allowed_token_mask("[THINK]step0", 40).unwrap();
         assert_eq!(forced[35], 1);
         assert_eq!(forced.iter().filter(|&&b| b == 1).count(), 1);
+        mask.on_token_committed(35);
         assert!(
             mask.allowed_token_mask("[THINK]step0[/THINK]answer", 40)
                 .is_none()

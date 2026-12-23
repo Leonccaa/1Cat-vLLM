@@ -254,25 +254,27 @@ pub(super) fn build_bitmask_batch(
     batch_size: usize,
     vocab_size: usize,
     words: usize,
-) -> (Vec<u32>, Vec<i32>) {
-    let mut bitmask = vec![0u32; batch_size * words];
+) -> Option<(Vec<u32>, Vec<i32>)> {
+    let mut bitmask: Option<Vec<u32>> = None;
     let mut row_idx = vec![-1i32; batch_size];
     for r in 0..batch_size {
         if let Some(Some((provider, prefix))) = token_masks.get(r)
             && let Some(bits) = provider.allowed_token_bitmask(prefix, vocab_size)
         {
-            let dst = &mut bitmask[r * words..(r + 1) * words];
+            let buf = bitmask.get_or_insert_with(|| vec![0u32; batch_size * words]);
+            let dst = &mut buf[r * words..(r + 1) * words];
             let copy_n = bits.len().min(words);
             dst[..copy_n].copy_from_slice(&bits[..copy_n]);
             row_idx[r] = r as i32;
         }
     }
-    (bitmask, row_idx)
+    bitmask.map(|b| (b, row_idx))
 }
 
 /// Builds packed `[num_seqs * verify_k, words]` compact `u32` grammar bitmasks and
 /// `row_bitmask_indices` (`-1` = unconstrained, `row as i32` = constrained verify row)
 /// for a speculative verify round with `draft_tokens` (`[num_seqs, verify_k - 1]`).
+/// Returns `None` without allocating the full-vocab bitmask when every row is unconstrained.
 pub(super) fn build_spec_bitmask_batch(
     token_masks: &[Option<(Arc<dyn TokenMaskProvider>, String)>],
     draft_tokens: &[i32],
@@ -280,11 +282,11 @@ pub(super) fn build_spec_bitmask_batch(
     verify_k: usize,
     vocab_size: usize,
     words: usize,
-) -> (Vec<u32>, Vec<i32>) {
+) -> Option<(Vec<u32>, Vec<i32>)> {
     let vk = verify_k.max(1);
     let total_rows = num_seqs * vk;
     let k = vk.saturating_sub(1);
-    let mut bitmask = vec![0u32; total_rows * words];
+    let mut bitmask: Option<Vec<u32>> = None;
     let mut row_idx = vec![-1i32; total_rows];
 
     for s in 0..num_seqs {
@@ -302,14 +304,15 @@ pub(super) fn build_spec_bitmask_batch(
         for j in 0..vk {
             if let Some(Some(bits)) = per_pos.get(j) {
                 let row = s * vk + j;
-                let dst = &mut bitmask[row * words..(row + 1) * words];
+                let buf = bitmask.get_or_insert_with(|| vec![0u32; total_rows * words]);
+                let dst = &mut buf[row * words..(row + 1) * words];
                 let copy_n = bits.len().min(words);
                 dst[..copy_n].copy_from_slice(&bits[..copy_n]);
                 row_idx[row] = row as i32;
             }
         }
     }
-    (bitmask, row_idx)
+    bitmask.map(|b| (b, row_idx))
 }
 
 #[inline]
@@ -448,6 +451,7 @@ pub(super) fn apply_penalties_bias_and_mask(
         }
     }
 
+    let mut active_mask_applied = false;
     if has_masks {
         let words = sb.bitmask_words;
         let vk = verify_k.max(1) as usize;
@@ -458,8 +462,9 @@ pub(super) fn apply_penalties_bias_and_mask(
                 sb.max_rows
             );
         }
+        let need_tp_bcast = sharded && world_size > 1;
         if rank == 0 {
-            let (bitmask, row_idx) = if vk > 1 {
+            let built = if vk > 1 {
                 build_spec_bitmask_batch(
                     token_masks,
                     draft_tokens,
@@ -471,11 +476,22 @@ pub(super) fn apply_penalties_bias_and_mask(
             } else {
                 build_bitmask_batch(token_masks, b, vocab_size as usize, words)
             };
-            sb.d_row_bitmask_idx
-                .copy_from_host_slice(&row_idx, stream)?;
-            sb.d_bitmask.copy_from_host_slice(&bitmask, stream)?;
+            if let Some((bitmask, row_idx)) = built {
+                sb.d_row_bitmask_idx
+                    .copy_from_host_slice(&row_idx, stream)?;
+                sb.d_bitmask.copy_from_host_slice(&bitmask, stream)?;
+                active_mask_applied = true;
+            } else if need_tp_bcast {
+                // Keep TP collective lockstep while skipping full-vocab bitmask alloc + H2D.
+                let all_none = vec![-1i32; total_rows];
+                sb.d_row_bitmask_idx
+                    .copy_from_host_slice(&all_none, stream)?;
+                active_mask_applied = true;
+            }
+        } else if need_tp_bcast {
+            active_mask_applied = true;
         }
-        if sharded && world_size > 1 {
+        if need_tp_bcast {
             let c = comm.ok_or_else(|| anyhow::anyhow!("TP > 1 requires Comm"))?;
             ops_comm::broadcast(
                 c,
@@ -492,12 +508,14 @@ pub(super) fn apply_penalties_bias_and_mask(
                 stream,
             )?;
         }
-        desc.grammar_bitmask = sb.d_bitmask.as_ptr() as *const u32;
-        desc.row_bitmask_indices = sb.d_row_bitmask_idx.as_ptr() as *const i32;
-        desc.bitmask_words = words as i32;
+        if active_mask_applied {
+            desc.grammar_bitmask = sb.d_bitmask.as_ptr() as *const u32;
+            desc.row_bitmask_indices = sb.d_row_bitmask_idx.as_ptr() as *const i32;
+            desc.bitmask_words = words as i32;
+        }
     }
 
-    if active_rank {
+    if active_rank && (has_penalties || has_bias || active_mask_applied) {
         ops_spec::apply_penalties_and_mask_fp16(&desc, stream)?;
     }
     // Keep overflow buffers alive until the stream finishes consuming them.

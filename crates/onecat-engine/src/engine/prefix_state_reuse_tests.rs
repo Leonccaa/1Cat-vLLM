@@ -137,6 +137,7 @@ fn single_node_scheduler(model_cfg: &ModelConfig, num_prefix_slots: usize) -> Co
         model_family: model_cfg.family,
         hicache_cpu_gb: 0.0,
         spec_dynamic: false,
+        configured_mtp_steps: 0,
         uses_ngram_drafter: false,
         tp_size: 1,
         dcp_size: 1,

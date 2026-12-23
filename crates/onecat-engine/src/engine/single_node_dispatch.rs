@@ -105,6 +105,7 @@ pub(super) fn plan_lookahead(
         || !scheduled.state_l2_demote_ops.is_empty()
         || !scheduled.state_l2_promote_ops.is_empty()
         || ctx.scheduler.has_active_kv_overflow()
+        || !ctx.scheduler.all_running_masks_unconstrained(2)
         || scheduled.input.max_kv_len + 1 > graph_max_kv_len
         || ctx.scheduler.running_count() != scheduled.seqs.len()
         || ctx.scheduler.waiting_count() > 0

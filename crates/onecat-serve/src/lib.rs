@@ -37,6 +37,7 @@ pub mod router_pd;
 mod router_proxy;
 pub mod sampling_defaults;
 pub mod status;
+pub mod thinking_budget;
 pub mod vision_input;
 
 use std::sync::{Arc, OnceLock};

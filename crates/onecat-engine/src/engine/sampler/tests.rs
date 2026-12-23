@@ -31,10 +31,11 @@ impl TokenMaskProvider for TestBitmask {
 fn bitmask_and_bias_csr_pack_exact() {
     let p: Arc<dyn TokenMaskProvider> = Arc::new(TestBitmask(vec![0b1011, 0b0100]));
     let masks = vec![Some((p, "a".to_string())), None];
-    let (bits, idx) = build_bitmask_batch(&masks, 2, 64, 2);
+    let (bits, idx) = build_bitmask_batch(&masks, 2, 64, 2).unwrap();
     assert_eq!(idx, vec![0, -1]);
     assert_eq!(&bits[0..2], &[0b1011, 0b0100]);
     assert_eq!(&bits[2..4], &[0, 0]);
+    assert!(build_bitmask_batch(&[None, None], 2, 64, 2).is_none());
 
     let sp = SamplingParams {
         logit_bias: vec![(42, -3.5), (7, 0.0), (10, 2.0)],
@@ -82,7 +83,10 @@ fn spec_verify_bitmask_batch_packs_per_row_for_penalty_mask_desc() {
     let words = vocab_size.div_ceil(32);
 
     let (bitmask, row_idx) =
-        build_spec_bitmask_batch(&token_masks, &draft_tokens, 2, 4, vocab_size, words);
+        build_spec_bitmask_batch(&token_masks, &draft_tokens, 2, 4, vocab_size, words).unwrap();
+    assert!(
+        build_spec_bitmask_batch(&[None, None], &draft_tokens, 2, 4, vocab_size, words).is_none()
+    );
     assert_eq!(bitmask.len(), 2 * 4 * words);
     assert_eq!(row_idx, vec![0, 1, 2, 3, -1, -1, -1, -1]);
 

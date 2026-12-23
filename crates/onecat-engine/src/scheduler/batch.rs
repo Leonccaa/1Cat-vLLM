@@ -93,8 +93,18 @@ impl ContinuousScheduler {
 
             let end = start + chunk;
             let produces_output = end == prompt_len;
+            let raw_prefix = self
+                .detok_states
+                .get(&seq_id)
+                .map_or("", |d| d.decoded_text.as_str());
+            let mask_active = produces_output
+                && self.running[idx]
+                    .req
+                    .token_mask
+                    .as_ref()
+                    .is_some_and(|m| !m.is_unconstrained_for_next(raw_prefix, 1));
             let generated_prefix =
-                if produces_output && let Some(mask) = &self.running[idx].req.token_mask {
+                if mask_active && let Some(mask) = &self.running[idx].req.token_mask {
                     self.detok_states
                         .get(&seq_id)
                         .map(|d| d.mask_prefix(mask.as_ref()).to_owned())
@@ -195,7 +205,7 @@ impl ContinuousScheduler {
                     }
                 }
                 engram_prefix_seeds.push(seed3);
-                let token_mask = if produces_output {
+                let token_mask = if mask_active {
                     seq.req.token_mask.clone()
                 } else {
                     None
@@ -572,14 +582,26 @@ impl ContinuousScheduler {
                 Ok(s) => s,
                 Err(_) => continue,
             };
-            let generated_prefix = if let Some(mask) = &self.running[idx].req.token_mask {
-                self.detok_states
-                    .get(&seq_id)
-                    .map(|d| d.mask_prefix(mask.as_ref()).to_owned())
-                    .unwrap_or_default()
-            } else {
-                String::new()
-            };
+            // PP DSpark5 speculatively verifies up to 6+ positions per decode dispatch on stage
+            // workers; require unconstrained headroom across those positions when PP > 1.
+            let decode_mask_positions = if self.policy.pp_stages() > 1 { 8 } else { 1 };
+            let raw_prefix = self
+                .detok_states
+                .get(&seq_id)
+                .map_or("", |d| d.decoded_text.as_str());
+            let mask_active =
+                self.running[idx].req.token_mask.as_ref().is_some_and(|m| {
+                    !m.is_unconstrained_for_next(raw_prefix, decode_mask_positions)
+                });
+            let generated_prefix =
+                if mask_active && let Some(mask) = &self.running[idx].req.token_mask {
+                    self.detok_states
+                        .get(&seq_id)
+                        .map(|d| d.mask_prefix(mask.as_ref()).to_owned())
+                        .unwrap_or_default()
+                } else {
+                    String::new()
+                };
             {
                 let seq = &mut self.running[idx];
                 seq.kv_len = pos + 1;
@@ -628,7 +650,11 @@ impl ContinuousScheduler {
                     chunk_tokens: 1,
                     produces_output: true,
                     sampling: seq.req.sampling.clone(),
-                    token_mask: seq.req.token_mask.clone(),
+                    token_mask: if mask_active {
+                        seq.req.token_mask.clone()
+                    } else {
+                        None
+                    },
                     generated_prefix,
                     jump_forward_tokens: Vec::new(),
                     cancel: seq.req.cancel.clone(),
