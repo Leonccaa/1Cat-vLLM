@@ -30,6 +30,7 @@ pub(crate) struct CompletionSseMeta {
     pub(crate) continuous_usage_stats: bool,
     pub(crate) want_logprobs: bool,
     pub(crate) return_token_ids: bool,
+    pub(crate) return_tokens_as_token_ids: bool,
     pub(crate) echo_prefix: Option<String>,
     pub(crate) t_submit: Instant,
     pub(crate) prompt_len: usize,
@@ -51,6 +52,7 @@ pub(crate) fn stream_completion_sse(
         continuous_usage_stats,
         want_logprobs,
         return_token_ids,
+        return_tokens_as_token_ids,
         echo_prefix,
         t_submit,
         prompt_len,
@@ -69,6 +71,7 @@ pub(crate) fn stream_completion_sse(
         continuous_usage_stats: bool,
         want_logprobs: bool,
         return_token_ids: bool,
+        return_tokens_as_token_ids: bool,
         pending_echo: Option<String>,
         offset_tracker: CompletionOffsetTracker,
         pending: VecDeque<Event>,
@@ -94,6 +97,7 @@ pub(crate) fn stream_completion_sse(
         continuous_usage_stats,
         want_logprobs,
         return_token_ids,
+        return_tokens_as_token_ids,
         pending_echo: echo_prefix.filter(|s| !s.is_empty()),
         offset_tracker: CompletionOffsetTracker::with_initial_offset(initial_offset),
         pending: VecDeque::new(),
@@ -179,6 +183,7 @@ pub(crate) fn stream_completion_sse(
                                 &st.engine,
                                 &tok,
                                 &mut st.offset_tracker,
+                                st.return_tokens_as_token_ids,
                             )
                         })
                         .flatten();

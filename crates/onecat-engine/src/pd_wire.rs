@@ -152,6 +152,8 @@ pub struct PdSamplingWire {
     pub logprobs: bool,
     pub top_logprobs: usize,
     pub stop_token_ids: Vec<i32>,
+    #[serde(default)]
+    pub ignore_eos: bool,
     pub session_id: Option<u64>,
 }
 
@@ -170,6 +172,7 @@ impl PdSamplingWire {
             logprobs: p.logprobs,
             top_logprobs: p.top_logprobs,
             stop_token_ids: p.stop_token_ids.clone(),
+            ignore_eos: p.ignore_eos,
             session_id: p.session_id,
         }
     }
@@ -182,6 +185,7 @@ impl PdSamplingWire {
             max_tokens: 1,
             stop_token_ids: self.stop_token_ids.clone(),
             stop_strings: Vec::new(),
+            ignore_eos: self.ignore_eos,
             seed: self.seed,
             repetition_penalty: self.repetition_penalty,
             presence_penalty: self.presence_penalty,
@@ -454,6 +458,7 @@ mod tests {
             logit_bias: vec![(42, -2.5)],
             logprobs: true,
             top_logprobs: 5,
+            ignore_eos: true,
             ..SamplingParams::default()
         };
         let wire = PdSamplingWire::from_params(&sp);
@@ -463,6 +468,7 @@ mod tests {
         assert_eq!(back.repetition_penalty, 1.1);
         assert_eq!(back.logit_bias, vec![(42, -2.5)]);
         assert_eq!(back.top_logprobs, 5);
+        assert!(back.ignore_eos);
 
         let img = RgbImage::solid(16, 16, [10, 20, 30]).unwrap();
         let vi = VisionImageInput::new(img, 0xDEAD_BEEF, 4, 8);

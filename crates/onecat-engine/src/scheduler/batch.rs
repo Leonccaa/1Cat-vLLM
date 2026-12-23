@@ -366,7 +366,7 @@ impl ContinuousScheduler {
                 if tok < 0 || (tok as usize) >= self.vocab_size {
                     break;
                 }
-                let is_stop = self.eos_token_ids.contains(&tok)
+                let is_stop = (!seq.req.sampling.ignore_eos && self.eos_token_ids.contains(&tok))
                     || seq.req.sampling.stop_token_ids.contains(&tok);
                 forced.push(tok);
                 if is_stop {

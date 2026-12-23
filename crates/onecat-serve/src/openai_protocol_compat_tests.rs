@@ -327,6 +327,7 @@ async fn rsi0088_completions_echo_offset_and_suffix_best_of_validation() {
         metrics,
         true,
         true,
+        false,
         initial_offset,
         Instant::now(),
         |tid| match tid {
@@ -470,4 +471,157 @@ fn rsi0089_chat_logprobs_raw_bytes_reconstruct_split_utf8_and_distinguish_specia
     let (sp_eos_lbl, sp_eos_bytes) = decode_token_with_raw_bytes(&sp_tok, 4);
     assert_eq!(sp_eos_lbl, "</s>");
     assert!(sp_eos_bytes.is_none());
+}
+
+#[tokio::test]
+async fn completion_return_tokens_as_token_ids_formats_logprob_keys() {
+    use crate::openai_multi_stream::{
+        CompletionOffsetTracker, format_completion_token_logprob_tracked_with,
+    };
+
+    let req: CompletionRequest = serde_json::from_value(json!({
+        "model": "qwen",
+        "prompt": "hi",
+        "logprobs": 2,
+        "return_tokens_as_token_ids": true
+    }))
+    .unwrap();
+    assert_eq!(req.return_tokens_as_token_ids, Some(true));
+
+    let tok0 = TokenOutput {
+        token_id: 11751,
+        text_delta: " Paris".to_string(),
+        finish_reason: None,
+        prompt_tokens: 5,
+        cached_tokens: 0,
+        completion_tokens: 1,
+        logprob_info: Some(TokenLogprobInfo {
+            logprob: -0.5,
+            top_logprobs: vec![(11751, -0.5), (99, -2.25)],
+        }),
+        matched_stop: None,
+        telemetry: None,
+    };
+    let tok1 = TokenOutput {
+        token_id: 13,
+        text_delta: ".".to_string(),
+        finish_reason: Some(FinishReason::Stop),
+        prompt_tokens: 5,
+        cached_tokens: 0,
+        completion_tokens: 2,
+        logprob_info: Some(TokenLogprobInfo {
+            logprob: -0.125,
+            top_logprobs: vec![(13, -0.125), (11, -1.75)],
+        }),
+        matched_stop: None,
+        telemetry: None,
+    };
+
+    // Streaming SSE chunk formatter: token_id:<id> labels while preserving real char offsets.
+    let mut tracker = CompletionOffsetTracker::new();
+    let decode = |tid| match tid {
+        11751 => " Paris".to_string(),
+        13 => ".".to_string(),
+        _ => "?".to_string(),
+    };
+    let c0 =
+        format_completion_token_logprob_tracked_with(&tok0, &mut tracker, true, decode, |ids| {
+            ids.iter().map(|&id| decode(id)).collect()
+        })
+        .unwrap();
+    assert_eq!(c0["text_offset"], json!([0]));
+    assert_eq!(c0["tokens"], json!(["token_id:11751"]));
+    assert_eq!(c0["top_logprobs"][0]["token_id:11751"], json!(-0.5));
+    assert_eq!(c0["top_logprobs"][0]["token_id:99"], json!(-2.25));
+
+    let c1 =
+        format_completion_token_logprob_tracked_with(&tok1, &mut tracker, true, decode, |ids| {
+            ids.iter().map(|&id| decode(id)).collect()
+        })
+        .unwrap();
+    assert_eq!(c1["text_offset"], json!([6]));
+    assert_eq!(c1["tokens"], json!(["token_id:13"]));
+    assert_eq!(c1["top_logprobs"][0]["token_id:13"], json!(-0.125));
+    assert_eq!(c1["top_logprobs"][0]["token_id:11"], json!(-1.75));
+
+    // Non-streaming collector: identical token_id:<id> labels + character offsets.
+    let (tx, rx) = mpsc::unbounded_channel();
+    tx.send(tok0).unwrap();
+    tx.send(tok1).unwrap();
+    drop(tx);
+    let collected = collect_completion_handle_with(
+        GenerationHandle::from_channel(99, rx, CancellationToken::new()),
+        Arc::new(ServeMetrics::new()),
+        true,
+        true,
+        true,
+        0,
+        Instant::now(),
+        decode,
+        |ids| ids.iter().map(|&id| decode(id)).collect(),
+    )
+    .await;
+    assert_eq!(collected.lp_tokens, vec!["token_id:11751", "token_id:13"]);
+    assert_eq!(collected.lp_text_offsets, vec![0, 6]);
+    assert!(collected.lp_top_logprobs[0].contains_key("token_id:11751"));
+    assert!(collected.lp_top_logprobs[0].contains_key("token_id:99"));
+    assert!(collected.lp_top_logprobs[1].contains_key("token_id:13"));
+    assert!(collected.lp_top_logprobs[1].contains_key("token_id:11"));
+
+    // Sentinel negative token_id keeps both tokens and top_logprobs keys consistently decoded.
+    let sentinel = TokenOutput {
+        token_id: -1,
+        text_delta: "?".to_string(),
+        finish_reason: Some(FinishReason::InternalError),
+        prompt_tokens: 5,
+        cached_tokens: 0,
+        completion_tokens: 1,
+        logprob_info: Some(TokenLogprobInfo {
+            logprob: -0.5,
+            top_logprobs: vec![(11751, -0.5)],
+        }),
+        matched_stop: None,
+        telemetry: None,
+    };
+    let mut sentinel_tracker = CompletionOffsetTracker::new();
+    let cs = format_completion_token_logprob_tracked_with(
+        &sentinel,
+        &mut sentinel_tracker,
+        true,
+        decode,
+        |ids| ids.iter().map(|&id| decode(id)).collect(),
+    )
+    .unwrap();
+    assert_eq!(cs["tokens"], json!(["?"]));
+    assert!(cs["top_logprobs"][0].get(" Paris").is_some());
+    assert!(cs["top_logprobs"][0].get("token_id:11751").is_none());
+}
+
+#[test]
+fn openai_requests_deserialize_ignore_eos_option() {
+    let chat_default: crate::openai_types::ChatCompletionRequest = serde_json::from_value(json!({
+        "messages": [{"role": "user", "content": "hi"}]
+    }))
+    .unwrap();
+    assert_eq!(chat_default.ignore_eos, None);
+
+    let chat_true: crate::openai_types::ChatCompletionRequest = serde_json::from_value(json!({
+        "messages": [{"role": "user", "content": "hi"}],
+        "ignore_eos": true
+    }))
+    .unwrap();
+    assert_eq!(chat_true.ignore_eos, Some(true));
+
+    let comp_default: CompletionRequest = serde_json::from_value(json!({
+        "prompt": "hello"
+    }))
+    .unwrap();
+    assert_eq!(comp_default.ignore_eos, None);
+
+    let comp_true: CompletionRequest = serde_json::from_value(json!({
+        "prompt": "hello",
+        "ignore_eos": true
+    }))
+    .unwrap();
+    assert_eq!(comp_true.ignore_eos, Some(true));
 }

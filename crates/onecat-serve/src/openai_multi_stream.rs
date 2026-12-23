@@ -80,13 +80,24 @@ impl CompletionOffsetTracker {
 pub(crate) fn format_completion_token_logprob_tracked_with(
     tok: &TokenOutput,
     tracker: &mut CompletionOffsetTracker,
+    return_tokens_as_token_ids: bool,
     mut decode_raw: impl FnMut(i32) -> String,
     decode_slice: impl FnMut(&[i32]) -> String,
 ) -> Option<Value> {
     let lp = tok.logprob_info.as_ref()?;
-    let (token_str, text_offset) =
+    let (decoded_str, text_offset) =
         tracker.next_token_label_and_offset(tok, &mut decode_raw, decode_slice);
-    let top_map = format_completion_top_logprobs_with(lp, decode_raw);
+    let use_token_ids = return_tokens_as_token_ids && tok.token_id >= 0;
+    let token_str = if use_token_ids {
+        format!("token_id:{}", tok.token_id)
+    } else {
+        decoded_str
+    };
+    let top_map = if use_token_ids {
+        format_completion_top_logprobs_with(lp, |tid| format!("token_id:{tid}"))
+    } else {
+        format_completion_top_logprobs_with(lp, decode_raw)
+    };
     Some(json!({
         "text_offset": [text_offset],
         "tokens": [token_str],
@@ -99,10 +110,12 @@ pub(crate) fn format_completion_token_logprob_tracked(
     engine: &OnecatEngine,
     tok: &TokenOutput,
     tracker: &mut CompletionOffsetTracker,
+    return_tokens_as_token_ids: bool,
 ) -> Option<Value> {
     format_completion_token_logprob_tracked_with(
         tok,
         tracker,
+        return_tokens_as_token_ids,
         |tid| engine.decode_raw(&[tid]).unwrap_or_default(),
         |ids| engine.decode(ids).unwrap_or_default(),
     )
@@ -529,6 +542,7 @@ pub(crate) struct MultiCompletionMeta {
     pub(crate) n_per_prompt: usize,
     pub(crate) want_logprobs: bool,
     pub(crate) return_token_ids: bool,
+    pub(crate) return_tokens_as_token_ids: bool,
     pub(crate) echo_prefixes: Vec<String>,
     pub(crate) t_submit: Instant,
     pub(crate) request_timeout: Duration,
@@ -556,6 +570,7 @@ pub(crate) fn stream_multi_completion_sse(
         let created = meta.created;
         let want_logprobs = meta.want_logprobs;
         let return_token_ids = meta.return_token_ids;
+        let return_tokens_as_token_ids = meta.return_tokens_as_token_ids;
         let echo_prefix = meta
             .echo_prefixes
             .get(prompt_idx)
@@ -628,6 +643,7 @@ pub(crate) fn stream_multi_completion_sse(
                                     &engine_c,
                                     &tok,
                                     &mut offset_tracker,
+                                    return_tokens_as_token_ids,
                                 )
                             })
                             .flatten();

@@ -753,6 +753,7 @@ pub fn render_prometheus_with_serve(
             stats.prefix_cache_hit_tokens,
             stats.prefix_cache_total_prompt_tokens,
         );
+        super::metrics_spec::append_vllm_spec_compat(&mut out, &escaped, &stats.spec);
     }
     super::metrics_spec::append_scheduler_telemetry(&mut out, &escaped, &stats.scheduler);
 

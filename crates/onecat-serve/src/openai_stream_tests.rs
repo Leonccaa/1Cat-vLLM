@@ -458,6 +458,7 @@ fn test_rsi0013_unmatched_stop_holdback_preserves_completion_labels_and_offsets(
             let chunk_lp = format_completion_token_logprob_tracked_with(
                 &tok,
                 &mut tracker,
+                false,
                 decode_raw,
                 decode_slice,
             )

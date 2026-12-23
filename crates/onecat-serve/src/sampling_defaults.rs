@@ -249,7 +249,6 @@ pub(crate) fn build_sampling_params(inp: SamplingInput<'_>) -> SamplingParams {
         top_p: inp.top_p.unwrap_or(1.0).clamp(1e-6, 1.0),
         top_k: inp.top_k.unwrap_or(-1),
         max_tokens: inp.max_tokens.max(1),
-        stop_token_ids: Vec::new(),
         stop_strings: inp.stop_strings,
         seed: inp.seed.unwrap_or_else(random_request_seed),
         repetition_penalty: inp.repetition_penalty.unwrap_or(1.0).max(1e-4),
@@ -261,6 +260,7 @@ pub(crate) fn build_sampling_params(inp: SamplingInput<'_>) -> SamplingParams {
         top_logprobs: inp.top_logprobs.unwrap_or(0).min(MAX_TOP_LOGPROBS),
         n: inp.n.unwrap_or(1).clamp(1, MAX_CHOICES_N),
         session_id: inp.session_id,
+        ..SamplingParams::default()
     }
 }
 

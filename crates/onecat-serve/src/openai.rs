@@ -161,7 +161,7 @@ pub async fn chat_completions_handler(
         return bad_request(guard, msg);
     }
     let return_token_ids = req.return_token_ids.unwrap_or(false);
-    let sampling = build_sampling_params_with_defaults(
+    let mut sampling = build_sampling_params_with_defaults(
         &state.default_sampling,
         SamplingInput {
             temperature: req.temperature,
@@ -181,6 +181,7 @@ pub async fn chat_completions_handler(
             session_id: hash_session_key(req.session_id.as_deref().or(req.user.as_deref())),
         },
     );
+    sampling.ignore_eos = req.ignore_eos.unwrap_or(false);
     let seeds = derive_choice_seeds(req.seed, sampling.n);
     let active_mask_constraint =
         resolve_active_mask_constraint(&tool_choice, tool_constraint.as_ref(), constraint.as_ref());
@@ -535,6 +536,7 @@ pub async fn completions_handler(
     span.record_tokens(prompt_len, 0);
 
     let return_token_ids = req.return_token_ids.unwrap_or(false);
+    let return_tokens_as_token_ids = req.return_tokens_as_token_ids.unwrap_or(false);
     let include_usage = req.stream_options.as_ref().is_some_and(|o| o.include_usage);
     let continuous_usage_stats = req
         .stream_options
@@ -544,7 +546,7 @@ pub async fn completions_handler(
         Some(lp) => lp.resolve(req.top_logprobs),
         None => (None, req.top_logprobs),
     };
-    let sampling = build_sampling_params_with_defaults(
+    let mut sampling = build_sampling_params_with_defaults(
         &state.default_sampling,
         SamplingInput {
             temperature: req.temperature,
@@ -564,6 +566,7 @@ pub async fn completions_handler(
             session_id: hash_session_key(req.session_id.as_deref().or(req.user.as_deref())),
         },
     );
+    sampling.ignore_eos = req.ignore_eos.unwrap_or(false);
     let n_per_prompt = sampling.n.max(1);
 
     let want_logprobs = sampling.logprobs || sampling.top_logprobs > 0;
@@ -606,6 +609,7 @@ pub async fn completions_handler(
                     continuous_usage_stats,
                     want_logprobs,
                     return_token_ids,
+                    return_tokens_as_token_ids,
                     echo_prefix: echo_prefixes.into_iter().next(),
                     t_submit,
                     prompt_len,
@@ -629,6 +633,7 @@ pub async fn completions_handler(
                 n_per_prompt,
                 want_logprobs,
                 return_token_ids,
+                return_tokens_as_token_ids,
                 echo_prefixes,
                 t_submit,
                 request_timeout: req_timeout,
@@ -648,6 +653,7 @@ pub async fn completions_handler(
             Arc::clone(&state.metrics),
             want_logprobs,
             return_token_ids,
+            return_tokens_as_token_ids,
             initial_offset,
             t_submit,
         )

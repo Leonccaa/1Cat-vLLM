@@ -154,6 +154,8 @@ pub struct ChatCompletionRequest {
     pub max_pixels: Option<usize>,
     pub return_token_ids: Option<bool>,
     #[serde(default)]
+    pub ignore_eos: Option<bool>,
+    #[serde(default)]
     pub user: Option<String>,
     #[serde(default)]
     pub session_id: Option<String>,
@@ -249,6 +251,9 @@ pub struct CompletionRequest {
     pub suffix: Option<String>,
     pub best_of: Option<usize>,
     pub return_token_ids: Option<bool>,
+    pub return_tokens_as_token_ids: Option<bool>,
+    #[serde(default)]
+    pub ignore_eos: Option<bool>,
     #[serde(default)]
     pub user: Option<String>,
     #[serde(default)]
@@ -712,12 +717,14 @@ pub(crate) struct CollectedCompletionChoice {
     pub last_tok_t: Option<Instant>,
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(crate) async fn collect_completion_handle(
     handle: GenerationHandle,
     engine: Arc<OnecatEngine>,
     metrics: Arc<ServeMetrics>,
     want_logprobs: bool,
     want_token_ids: bool,
+    return_tokens_as_token_ids: bool,
     initial_offset: usize,
     t_submit: Instant,
 ) -> CollectedCompletionChoice {
@@ -726,6 +733,7 @@ pub(crate) async fn collect_completion_handle(
         metrics,
         want_logprobs,
         want_token_ids,
+        return_tokens_as_token_ids,
         initial_offset,
         t_submit,
         |tid| engine.decode_raw(&[tid]).unwrap_or_default(),
@@ -740,6 +748,7 @@ pub(crate) async fn collect_completion_handle_with(
     metrics: Arc<ServeMetrics>,
     want_logprobs: bool,
     want_token_ids: bool,
+    return_tokens_as_token_ids: bool,
     initial_offset: usize,
     t_submit: Instant,
     mut raw: impl FnMut(i32) -> String,
@@ -759,12 +768,22 @@ pub(crate) async fn collect_completion_handle_with(
             out.token_ids.push(tok.token_id);
         }
         if want_logprobs && let Some(ref lp) = tok.logprob_info {
-            let (chosen_tok, tok_offset) =
+            let (decoded_tok, tok_offset) =
                 offset_tracker.next_token_label_and_offset(&tok, &mut raw, &mut slice);
+            let use_token_ids = return_tokens_as_token_ids && tok.token_id >= 0;
+            let chosen_tok = if use_token_ids {
+                format!("token_id:{}", tok.token_id)
+            } else {
+                decoded_tok
+            };
             out.lp_tokens.push(chosen_tok);
             out.lp_vals.push(lp.logprob);
-            out.lp_top_logprobs
-                .push(format_completion_top_logprobs_with(lp, &mut raw));
+            let top = if use_token_ids {
+                format_completion_top_logprobs_with(lp, |tid| format!("token_id:{tid}"))
+            } else {
+                format_completion_top_logprobs_with(lp, &mut raw)
+            };
+            out.lp_top_logprobs.push(top);
             out.lp_text_offsets.push(tok_offset);
         }
         out.full_text.push_str(&tok.text_delta);

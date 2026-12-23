@@ -19,8 +19,8 @@ use crate::pd_wire::{
     PdSendRequest, PdVisionImageWire, current_preferred_prefill_peer,
 };
 use crate::request::{
-    CancellationToken, FinishReason, GenerateRequest, TokenLogprobInfo, TokenOutput,
-    VisionImageInput,
+    CancellationToken, FinishReason, GenerateRequest, SamplingParams, TokenLogprobInfo,
+    TokenOutput, VisionImageInput,
 };
 use crate::scheduler::{
     PdActivateDecodeSpec, PdDecodeReserveSpec, PdReserveOutcome, decode_token_with_raw_bytes,
@@ -282,12 +282,11 @@ impl PdOrchestrator {
             .last_prefill_ms_bits
             .store(prefill_resp.prefill_ms.to_bits(), Ordering::Relaxed);
 
-        let first_is_eos = self.eos_token_ids.contains(&prefill_resp.first_token)
-            || req
-                .sampling
-                .stop_token_ids
-                .contains(&prefill_resp.first_token);
-        if first_is_eos || req.sampling.max_tokens == 1 {
+        if let Some(finish_reason) = pd_first_token_finish_reason(
+            prefill_resp.first_token,
+            &self.eos_token_ids,
+            &req.sampling,
+        ) {
             let _ = cfg
                 .transport
                 .release(
@@ -297,7 +296,7 @@ impl PdOrchestrator {
                     },
                 )
                 .await;
-            let text_delta = if first_is_eos {
+            let text_delta = if finish_reason == FinishReason::Stop {
                 String::new()
             } else {
                 decode_single_token(&self.tokenizer, prefill_resp.first_token)
@@ -305,11 +304,7 @@ impl PdOrchestrator {
             let _ = req.tx.send(TokenOutput {
                 token_id: prefill_resp.first_token,
                 text_delta,
-                finish_reason: Some(if first_is_eos {
-                    FinishReason::Stop
-                } else {
-                    FinishReason::Length
-                }),
+                finish_reason: Some(finish_reason),
                 prompt_tokens: prompt_len,
                 cached_tokens: prefill_resp.prefill_cached_tokens,
                 completion_tokens: 1,
@@ -612,11 +607,75 @@ fn resolve_prefill_peer(
     peers.get(idx).cloned().unwrap_or_default()
 }
 
+/// Decides whether the prefill-emitted first token terminates the request immediately on the
+/// zero-KV-transfer fast path (`Some(FinishReason)`) or must proceed to KV transfer (`None`).
+fn pd_first_token_finish_reason(
+    first_token: i32,
+    eos_token_ids: &[i32],
+    sampling: &SamplingParams,
+) -> Option<FinishReason> {
+    let first_is_eos = (!sampling.ignore_eos && eos_token_ids.contains(&first_token))
+        || sampling.stop_token_ids.contains(&first_token);
+    if first_is_eos {
+        Some(FinishReason::Stop)
+    } else if sampling.max_tokens == 1 {
+        Some(FinishReason::Length)
+    } else {
+        None
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use std::sync::atomic::AtomicUsize;
 
-    use super::resolve_prefill_peer;
+    use super::{pd_first_token_finish_reason, resolve_prefill_peer};
+    use crate::request::{FinishReason, SamplingParams};
+
+    #[test]
+    fn pd_first_token_respects_ignore_eos_and_stop_token_ids() {
+        let eos = [63];
+        // Default (ignore_eos = false): model EOS short-circuits with Stop.
+        let default_sp = SamplingParams {
+            max_tokens: 8,
+            ..SamplingParams::default()
+        };
+        assert_eq!(
+            pd_first_token_finish_reason(63, &eos, &default_sp),
+            Some(FinishReason::Stop)
+        );
+
+        // ignore_eos = true with max_tokens > 1: model EOS must proceed to KV transfer (None).
+        let ignore_sp = SamplingParams {
+            max_tokens: 8,
+            ignore_eos: true,
+            ..SamplingParams::default()
+        };
+        assert_eq!(pd_first_token_finish_reason(63, &eos, &ignore_sp), None);
+
+        // ignore_eos = true with max_tokens == 1 still short-circuits with Length.
+        let one_tok_sp = SamplingParams {
+            max_tokens: 1,
+            ignore_eos: true,
+            ..SamplingParams::default()
+        };
+        assert_eq!(
+            pd_first_token_finish_reason(63, &eos, &one_tok_sp),
+            Some(FinishReason::Length)
+        );
+
+        // Explicit stop_token_ids still short-circuit with Stop even when ignore_eos = true.
+        let stop_sp = SamplingParams {
+            max_tokens: 8,
+            ignore_eos: true,
+            stop_token_ids: vec![42],
+            ..SamplingParams::default()
+        };
+        assert_eq!(
+            pd_first_token_finish_reason(42, &eos, &stop_sp),
+            Some(FinishReason::Stop)
+        );
+    }
 
     #[test]
     fn select_prefill_peer_allows_only_configured_peers() {

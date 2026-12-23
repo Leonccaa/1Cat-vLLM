@@ -139,6 +139,21 @@ pub(super) fn append_spec_telemetry(out: &mut String, escaped: &str, sp: &SpecTe
     );
 }
 
+/// Appends vLLM-compatible speculative-decoding draft/accepted token counters so
+/// Prometheus scrapers and benchmark harnesses reading `vllm:spec_decode_*` work out of the box.
+pub(super) fn append_vllm_spec_compat(out: &mut String, escaped: &str, sp: &SpecTelemetryStats) {
+    let _ = write!(
+        out,
+        "# HELP vllm:spec_decode_num_draft_tokens_total Cumulative draft tokens proposed (vLLM compat).\n\
+         # TYPE vllm:spec_decode_num_draft_tokens_total counter\n\
+         vllm:spec_decode_num_draft_tokens_total{{model_name=\"{escaped}\"}} {}\n\
+         # HELP vllm:spec_decode_num_accepted_tokens_total Cumulative draft tokens accepted (vLLM compat).\n\
+         # TYPE vllm:spec_decode_num_accepted_tokens_total counter\n\
+         vllm:spec_decode_num_accepted_tokens_total{{model_name=\"{escaped}\"}} {}\n",
+        sp.draft_proposed, sp.draft_accepted,
+    );
+}
+
 /// Appends SGLang-aligned scheduler phase, preemption, queue-wait & Decode ITL Prometheus metrics.
 pub(super) fn append_scheduler_telemetry(
     out: &mut String,

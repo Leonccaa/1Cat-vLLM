@@ -191,6 +191,7 @@ async fn test_rsi0011_collect_chat_and_completion_eof_vs_stop() {
         Arc::clone(&metrics),
         false,
         false,
+        false,
         0,
         Instant::now(),
         |_| String::new(),
@@ -224,6 +225,7 @@ async fn test_rsi0011_collect_chat_and_completion_eof_vs_stop() {
     let comp_partial = collect_completion_handle_with(
         GenerationHandle::from_channel(4, rx, CancellationToken::new()),
         Arc::clone(&metrics),
+        false,
         false,
         false,
         0,
@@ -262,6 +264,7 @@ async fn test_rsi0011_collect_chat_and_completion_eof_vs_stop() {
     let comp_eos = collect_completion_handle_with(
         GenerationHandle::from_channel(6, rx, CancellationToken::new()),
         Arc::clone(&metrics),
+        false,
         false,
         false,
         0,
@@ -360,6 +363,7 @@ async fn test_rsi0011_nonstream_multi_choice_anthropic_eof_503_and_client_cancel
         collect_completion_handle_with(
             h,
             Arc::clone(&metrics),
+            false,
             false,
             false,
             0,

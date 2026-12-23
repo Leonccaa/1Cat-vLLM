@@ -450,7 +450,7 @@ impl ContinuousScheduler {
         eos_token_ids: &[i32],
         max_context: usize,
     ) -> DeferredToken {
-        let is_eos = eos_token_ids.contains(&next_tok)
+        let is_eos = (!seq.req.sampling.ignore_eos && eos_token_ids.contains(&next_tok))
             || seq.req.sampling.stop_token_ids.contains(&next_tok);
         seq.generated_tokens.push(next_tok);
         seq.all_tokens.push(next_tok);
@@ -469,7 +469,8 @@ impl ContinuousScheduler {
             || seq.all_tokens.len() >= max_context
         {
             Some(FinishReason::Length)
-        } else if seq.req.token_mask.is_none()
+        } else if !seq.req.sampling.ignore_eos
+            && seq.req.token_mask.is_none()
             && let Some((period, repeats)) =
                 super::loop_guard::check_verbatim_loop(&seq.generated_tokens)
         {
