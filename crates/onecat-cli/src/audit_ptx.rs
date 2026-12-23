@@ -25,6 +25,7 @@ const HIGH_REG_ALLOWLIST_PATTERNS: &[&str] = &[
     "flash_v100",
     "flash_prefill_fa2_v9",
     "fa2_prefill_d128",
+    "varlen_flash_sdpa",
     "skinny_moe",
     "v41",
     "gdn_chunk",
@@ -487,6 +488,20 @@ Resource usage:
 
         assert_eq!(rows[2].status, "FAIL");
         assert!(rows[2].reason.contains("regs 256 > 128"));
+    }
+
+    #[test]
+    fn allows_the_picture_encoder_attention_only_without_a_spill() {
+        let dump = "\
+ Function _ZN6onecat13vision_detail24varlen_flash_sdpa_kernelILi128EEEv:
+  REG:255 STACK:0 SHARED:0 LOCAL:0
+ Function _ZN6onecat13vision_detail24varlen_flash_sdpa_kernelILi72EEEv:
+  REG:244 STACK:16 SHARED:0 LOCAL:0
+";
+        let rows = parse_resource_usage(dump, 128, 0);
+        assert_eq!(rows[0].status, "ALLOW", "{}", rows[0].reason);
+        assert_eq!(rows[1].status, "FAIL");
+        assert!(rows[1].reason.contains("16B > 0B"));
     }
 
     #[test]
