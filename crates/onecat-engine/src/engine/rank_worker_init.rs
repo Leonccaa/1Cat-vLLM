@@ -63,6 +63,66 @@ pub(super) struct ActiveRankState {
     pub(super) captured_overflow_mtp_tiers: HashSet<(usize, usize)>,
     pub(super) failed_overflow_mtp_tiers: HashSet<(usize, usize)>,
     pub(super) lockstep_gen: u64,
+    /// Minimum SM count assumed when capturing decode/MTP CUDA Graphs on this rank
+    /// (`0` = full-GPU graphs, incompatible with restricted Green Context replay).
+    pub(super) captured_sm_floor: i32,
+}
+
+/// Returns `true` iff a complementary Green Context partition with `granted_sms`
+/// satisfies the SM floor assumed when the rank's decode/MTP graphs were captured.
+#[inline]
+pub(super) fn validate_restricted_partition_sm_floor(
+    captured_sm_floor: i32,
+    granted_sms: i32,
+) -> bool {
+    captured_sm_floor > 0 && granted_sms >= captured_sm_floor
+}
+
+/// Validates a complementary Green Context partition against `captured_sm_floor`,
+/// returning `Some(mp)` if safe for restricted graph replay or `None` otherwise.
+pub(super) fn validate_or_reject_restricted_partition(
+    rank: usize,
+    captured_sm_floor: i32,
+    part: Option<onecat_ops::SmPartition>,
+) -> Option<onecat_ops::SmPartition> {
+    let mp = part?;
+    match mp.info() {
+        Ok(info) if validate_restricted_partition_sm_floor(captured_sm_floor, info.granted_sms) => {
+            info!(
+                rank,
+                captured_sm_floor,
+                granted_sms = info.granted_sms,
+                total_sms = info.total_sms,
+                "validated Main Decode complementary Green Context partition against captured graph SM floor"
+            );
+            Some(mp)
+        }
+        Ok(info) => {
+            let reason = if captured_sm_floor <= 0 {
+                "graphs captured without restricted SM floor (ineligible for restricted replay)"
+            } else {
+                "granted_sms < captured_sm_floor"
+            };
+            warn!(
+                rank,
+                captured_sm_floor,
+                granted_sms = info.granted_sms,
+                total_sms = info.total_sms,
+                reason,
+                "rejecting restricted replay partition (keeping primary stream)"
+            );
+            None
+        }
+        Err(e) => {
+            warn!(
+                rank,
+                captured_sm_floor,
+                error = %e,
+                "rejecting restricted replay partition: failed to query partition info (keeping primary stream)"
+            );
+            None
+        }
+    }
 }
 
 /// Resolves the sorted-descending discrete draft widths (`1..=max_k`) eligible for CUDA Graph
@@ -441,6 +501,16 @@ pub(super) fn rank_worker_init(ctx: &RankCtx) -> Result<(ActiveRankState, RankIn
         max_batch,
     ) = init_res?;
     let stream = ctx.sess.compute_stream();
+    // When Same-GPU Mini-PD is enabled, captured decode graphs replay on the complementary
+    // Green Context (`decode_reserved_sms`). Advertise that SM cap before capture so every
+    // cooperative-barrier kernel (QSA CoopMerge, NVLink fused collectives) sizes its grid
+    // to stay 100% co-resident and deadlock-free on the complementary partition.
+    let exec_sm_cap = if ctx.plan.prefill_lane.enabled {
+        ctx.plan.prefill_lane.decode_reserved_sms()
+    } else {
+        0
+    };
+    ctx.sess.set_exec_sm_cap(exec_sm_cap)?;
     // Eagerly initialize rank-lockstep P2P collective pools (e.g. Qwen4 HcPeerPool) at boot/wake
     // before any concurrent Mini-PD Prefill Lane starts, eliminating runtime cudaMalloc/cudaMemset.
     runner.warmup_comm(&ctx.sess, ctx.comm.as_ref(), stream)?;
@@ -624,6 +694,7 @@ pub(super) fn rank_worker_init(ctx: &RankCtx) -> Result<(ActiveRankState, RankIn
         captured_overflow_mtp_tiers: HashSet::new(),
         failed_overflow_mtp_tiers: HashSet::new(),
         lockstep_gen: 0,
+        captured_sm_floor: exec_sm_cap,
     };
     Ok((state, report))
 }
@@ -631,7 +702,21 @@ pub(super) fn rank_worker_init(ctx: &RankCtx) -> Result<(ActiveRankState, RankIn
 #[cfg(test)]
 mod tests {
     use super::super::host_kv_slab::should_clear_gdn_buf_on_evict;
-    use super::resolve_spec_capture_widths;
+    use super::{resolve_spec_capture_widths, validate_restricted_partition_sm_floor};
+
+    #[test]
+    fn restricted_partition_replay_enforces_captured_sm_floor() {
+        // Full-GPU graphs (floor=0) must never replay on a restricted Green Context.
+        assert!(!validate_restricted_partition_sm_floor(0, 28));
+        assert!(!validate_restricted_partition_sm_floor(0, 64));
+        // Smaller-than-planned partition must be rejected.
+        assert!(!validate_restricted_partition_sm_floor(28, 24));
+        assert!(!validate_restricted_partition_sm_floor(28, 0));
+        // Exact or larger partition is safe for replay.
+        assert!(validate_restricted_partition_sm_floor(28, 28));
+        assert!(validate_restricted_partition_sm_floor(28, 32));
+        assert!(validate_restricted_partition_sm_floor(64, 64));
+    }
 
     #[test]
     fn gdn_host_buf_cleared_only_when_l2_slot_reassigned_to_different_hash() {

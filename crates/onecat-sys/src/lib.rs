@@ -273,6 +273,10 @@ impl Session {
         check(unsafe { ffi::onecat_session_sync(self.raw) })
     }
 
+    pub fn set_exec_sm_cap(&self, max_sms: i32) -> Result<()> {
+        check(unsafe { ffi::onecat_session_set_exec_sm_cap(self.raw, max_sms) })
+    }
+
     #[track_caller]
     pub fn alloc_buffer(&self, nbytes: usize) -> Result<DeviceBuffer> {
         DeviceBuffer::alloc(self, nbytes)

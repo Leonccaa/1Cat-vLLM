@@ -41,6 +41,7 @@ use tokio::sync::mpsc as tokio_mpsc;
 use tracing::{info, warn};
 
 use crate::pd_disagg::PdOrchestrator;
+use crate::prompt_token_cache::PromptTokenCache;
 use crate::request::{
     CancellationToken, GenerateRequest, GenerationHandle, SamplingParams, TokenMaskProvider,
     VisionImageInput,
@@ -77,6 +78,7 @@ pub struct OnecatEngine {
     plan: SM70ExecutionPlan,
     startup: StartupBreakdown,
     tokenizer: Arc<OnecatTokenizer>,
+    prompt_tokens: PromptTokenCache,
     eos_token_ids: Vec<i32>,
     shared: Arc<SharedState>,
     pd_orchestrator: Arc<PdOrchestrator>,
@@ -495,6 +497,7 @@ impl OnecatEngine {
             model_cfg,
             plan,
             startup,
+            prompt_tokens: PromptTokenCache::new(&tokenizer),
             tokenizer,
             eos_token_ids,
             shared,
@@ -507,7 +510,7 @@ impl OnecatEngine {
     }
 
     pub fn encode_raw(&self, text: &str) -> Result<Vec<i32>> {
-        let ids = self.tokenizer.encode_prompt(text)?;
+        let ids = self.prompt_tokens.encode_prompt(&self.tokenizer, text)?;
         Ok(ids.into_iter().map(|id| id as i32).collect())
     }
 
@@ -530,7 +533,9 @@ impl OnecatEngine {
 
     pub fn encode(&self, text: &str) -> Result<Vec<i32>> {
         let formatted = self.model_cfg.family.format_prompt(text);
-        let ids = self.tokenizer.encode_prompt(formatted.as_ref())?;
+        let ids = self
+            .prompt_tokens
+            .encode_prompt(&self.tokenizer, formatted.as_ref())?;
         Ok(ids.into_iter().map(|id| id as i32).collect())
     }
 

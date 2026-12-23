@@ -417,6 +417,11 @@ impl Qwen4MoeRank {
         };
 
         let dflash2 = if let Some(ref meta) = df_meta_early {
+            let df_kv_codec = onecat_plan::resolve_dflash2_draft_kv_codec(
+                plan.kv_codec,
+                caches.df_ring.is_some(),
+                tiered_kv.is_some(),
+            );
             Some(init_dflash2_state(
                 sess,
                 &arena,
@@ -425,7 +430,7 @@ impl Qwen4MoeRank {
                 rank,
                 tp_size,
                 block_size,
-                plan.kv_codec,
+                df_kv_codec,
                 max_pos,
                 total_virtual_blocks + 1,
                 caches.df_ring,
@@ -456,7 +461,7 @@ impl Qwen4MoeRank {
                 local_kv_heads,
                 head_dim,
                 block_size,
-                plan.kv_codec,
+                tiered_kv::mtp_kv_codec(plan.kv_codec, plan.dcp_size, tiered_kv.is_some()),
                 total_virtual_blocks + 1,
                 qsa_page_size_idx,
                 qsa_indexer_dim,

@@ -4,6 +4,7 @@
 // Zero getenv, regs <= 128, LOCAL == 0 on SM70.
 
 #include "qsa_common.cuh"
+#include "comm/nvlink_comm_common.cuh"
 
 #include <atomic>
 
@@ -1264,11 +1265,36 @@ OnecatStatus onecat_qsa_dense_decode_g4_m8_fp16(
       use_h1 ? (num_seqs * num_q_heads) : (num_seqs * num_g4);
   const int32_t rt_per_group = use_h1 ? 8 : kQsaDenseRT;
   int32_t eff_splits = kQsaDenseMaxSplits;
-  // Cap CoopMerge grid at 128 CTAs (64 SMs x 2 CTAs/SM) so captured Qwen4 decode
-  // graphs remain 100% simultaneously resident inside 64-SM complementary Green Contexts.
-  if (groups * eff_splits > 128) {
-    eff_splits = 128 / groups;
-    if (eff_splits < 1) eff_splits = 1;
+  // Fail-closed SM query + explicit barrier-using vs. barrier-free launch contract:
+  //   - use_h1=true  (qsa_dense_h1_m8_w8_kernel: REG=120, SHARED=26.1 KiB -> 2 CTAs/SM on SM70)
+  //     uses CoopMerge spin-barrier when active_splits >= 7, so groups * eff_splits <= max_coop_ctas.
+  //   - use_h1=false (qsa_dense_g4_m8_w8_kernel: REG=128, SHARED=44.9 KiB -> 2 CTAs/SM at 96 KiB
+  //     SMEM carveout on SM70) is barrier-free (atomic last-arrival-reduces, zero spin-wait).
+  //   - On SM query failure or stream_sms <= 0, return error (never fail open to 64 SMs).
+  int32_t stream_sms = 0;
+  const OnecatStatus sms_st =
+      onecat::comm::query_onecat_stream_sm_count(target_dev, stream,
+                                                 &stream_sms);
+  if (sms_st != ONECAT_OK) {
+    return sms_st;
+  }
+  if (stream_sms <= 0) {
+    onecat::detail::set_last_error(
+        "onecat_qsa_dense_decode_g4_m8_fp16: nonpositive stream SM count");
+    return ONECAT_ERR_INVALID_ARG;
+  }
+  const int32_t max_coop_ctas = std::min<int32_t>(128, stream_sms * 2);
+  if (groups <= max_coop_ctas) {
+    if (groups * eff_splits > max_coop_ctas) {
+      eff_splits = max_coop_ctas / groups;
+      if (eff_splits < 1) eff_splits = 1;
+    }
+  } else {
+    // Explicitly barrier-free (eff_splits = 1 < 7 -> zero spin-wait).
+    eff_splits = 1;
+  }
+  if (use_h1 && eff_splits >= 7 && groups * eff_splits > max_coop_ctas) {
+    eff_splits = std::max<int32_t>(1, std::min<int32_t>(6, max_coop_ctas / groups));
   }
   const size_t per_split_bytes =
       static_cast<size_t>(groups) *

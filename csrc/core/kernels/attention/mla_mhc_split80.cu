@@ -1314,11 +1314,14 @@ OnecatStatus onecat_comm_ll_ar_mhc_transition_fp32(
     return ONECAT_ERR_INVALID_ARG;
   }
   const bool p2p_ok = comm->p2p_group != nullptr && comm->has_nvlink_p2p;
-  const bool fused_ok =
-      num_tokens <= 24 &&
-      onecat::mla_detail::v41_device_sm_count_cached(comm->device_id) >=
-          onecat::comm::kLlArBlocks;
-  if (!p2p_ok ||
+  int32_t stream_sms = 0;
+  if (p2p_ok &&
+      onecat::comm::query_onecat_stream_sm_count(comm->device_id, stream,
+                                                 &stream_sms) != ONECAT_OK) {
+    stream_sms = 0;
+  }
+  const bool fused_ok = num_tokens <= 24 && stream_sms >= onecat::comm::kLlArBlocks;
+  if (!p2p_ok || stream_sms * 4 < onecat::comm::kLlArBlocks ||
       (comm->world_size != 2 && comm->world_size != 4 && comm->world_size != 8) ||
       desc->hidden_size != 5120 || num_tokens > 64 ||
       (final_only && !expand_only && !fused_ok) ||
@@ -1454,14 +1457,19 @@ OnecatStatus onecat_comm_ll_ar_mhc_w2_sg4_transition_fp32(
     return ONECAT_ERR_INVALID_ARG;
   }
   const bool p2p_ok = comm->p2p_group != nullptr && comm->has_nvlink_p2p;
+  int32_t stream_sms = 0;
+  if (p2p_ok &&
+      onecat::comm::query_onecat_stream_sm_count(comm->device_id, stream,
+                                                 &stream_sms) != ONECAT_OK) {
+    stream_sms = 0;
+  }
   if (!p2p_ok ||
       (comm->world_size != 2 && comm->world_size != 4 && comm->world_size != 8) ||
       desc->hidden_size != 5120 || num_tokens > 24 ||
       ((reinterpret_cast<uintptr_t>(prev_w2_sg4_fp32) & 15u) != 0u) ||
       (prev_shared_fp16 != nullptr &&
        ((reinterpret_cast<uintptr_t>(prev_shared_fp16) & 7u) != 0u)) ||
-      onecat::mla_detail::v41_device_sm_count_cached(comm->device_id) <
-          onecat::comm::kLlArBlocks) {
+      stream_sms < onecat::comm::kLlArBlocks) {
     onecat::detail::set_last_error(
         "onecat_comm_ll_ar_mhc_w2_sg4_transition_fp32: requires NVLink P2P "
         "TP2/TP4/TP8, H=5120, M<=24, >=80 SMs, aligned buffers");

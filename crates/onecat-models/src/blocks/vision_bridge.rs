@@ -331,6 +331,17 @@ pub struct VisionBridge {
 }
 
 impl VisionBridge {
+    /// Post-KV physical VRAM reserve for lazy `VisionWorkspace` growth (`384 MiB`) when `.1cw`
+    /// packs `VisionTower` weights; returns `0` on text-only packs.
+    #[inline]
+    pub fn estimated_post_kv_workspace_bytes(arena: &WeightArena) -> usize {
+        if onecat_vision::has_vision_weights(arena) {
+            onecat_plan::VISION_WORKSPACE_HEADROOM_BYTES
+        } else {
+            0
+        }
+    }
+
     /// Auto-loads `VisionTower` or `Inkling2VisionTower` weights from `arena` when present.
     pub fn from_arena(
         sess: &Session,

@@ -37,7 +37,8 @@ pub(super) fn budget_shared_kv_blocks(
     let (df_per_blk, df_scratch) = match df_meta {
         Some(dm) => (
             dm.kv_bytes_per_block(tp, block_size, plan.kv_codec),
-            dm.estimate_scratch_vram_bytes(tp, df_max_batch, max_step_tokens),
+            dm.estimate_scratch_vram_bytes(tp, df_max_batch, max_step_tokens)
+                .saturating_add(dm.rope_table_bytes(plan.max_context.max(4096))),
         ),
         None => (0, 0),
     };

@@ -4,6 +4,7 @@
 // Decode (Page16, D=256, FP16). Zero getenv, regs <= 128, LOCAL == 0 on SM70.
 
 #include "qsa_common.cuh"
+#include "comm/nvlink_comm_common.cuh"
 
 #include <atomic>
 
@@ -972,12 +973,41 @@ OnecatStatus onecat_qsa_sparse_decode_gated(
     const int32_t max_rows_per_seq =
         (desc->num_seqs == 1) ? desc->num_tokens : 8;
     const int32_t u_stride = max_rows_per_seq * desc->topk_num_pages;
-    // B=1: 80 CTAs (S=20 <= 128 resident on 64 SMs @ 2 CTAs/SM);
-    // B=2..16: 128-CTA 2-CTA/SM budget (100% resident inside 64-SM complementary Green Context).
-    int32_t eff_splits =
-        (desc->num_seqs == 1) ? (80 / desc->num_q_heads) : (128 / total_groups);
-    if (eff_splits > kQsaDenseMaxSplits) eff_splits = kQsaDenseMaxSplits;
-    if (eff_splits < 1) eff_splits = 1;
+    // Fail-closed SM query + explicit barrier-using vs. barrier-free launch contract:
+    //   - On SM query failure or stream_sms <= 0, return error (never fail open to 64 SMs).
+    //   - qsa_sparse_m8_h1_page16_tc_kernel uses REG=120, SHARED=26.1 KiB -> 2 CTAs/SM on SM70.
+    //   - Barrier-using CoopMerge (eff_splits >= 7) requires total_groups * eff_splits <= max_coop_ctas.
+    //   - When total_groups > max_coop_ctas (or total_groups * 7 > max_coop_ctas), explicitly
+    //     select the barrier-free path (eff_splits <= 6, down to 1 -> zero spin-wait).
+    int32_t stream_sms = 0;
+    const OnecatStatus sms_st =
+        onecat::comm::query_onecat_stream_sm_count(target_dev, stream,
+                                                   &stream_sms);
+    if (sms_st != ONECAT_OK) {
+      return sms_st;
+    }
+    if (stream_sms <= 0) {
+      onecat::detail::set_last_error(
+          "onecat_qsa_sparse_decode_gated: nonpositive stream SM count");
+      return ONECAT_ERR_INVALID_ARG;
+    }
+    const int32_t max_coop_ctas = std::min<int32_t>(128, stream_sms * 2);
+    const int32_t b1_coop_ctas = std::min<int32_t>(80, max_coop_ctas);
+    int32_t eff_splits = 1;
+    if (total_groups <= max_coop_ctas) {
+      eff_splits = (desc->num_seqs == 1)
+                       ? (b1_coop_ctas / desc->num_q_heads)
+                       : (max_coop_ctas / total_groups);
+      if (eff_splits > kQsaDenseMaxSplits) eff_splits = kQsaDenseMaxSplits;
+      if (eff_splits < 1) eff_splits = 1;
+    } else {
+      // Explicitly barrier-free (eff_splits = 1 < 7 -> atomic last-arrival-reduces, zero spin).
+      eff_splits = 1;
+    }
+    // Invariant guard: never enter the CoopMerge spin-barrier (eff_splits >= 7) over CTA budget.
+    if (eff_splits >= 7 && total_groups * eff_splits > max_coop_ctas) {
+      eff_splits = std::max<int32_t>(1, std::min<int32_t>(6, max_coop_ctas / total_groups));
+    }
     const size_t total_u_elems =
         static_cast<size_t>(desc->num_seqs) * static_cast<size_t>(u_stride);
     const size_t u_pages_bytes =

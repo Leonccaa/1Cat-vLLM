@@ -150,6 +150,7 @@ pub(super) fn start_pp_engine(
         model_cfg,
         plan,
         startup,
+        prompt_tokens: crate::prompt_token_cache::PromptTokenCache::new(&tokenizer),
         tokenizer,
         eos_token_ids,
         shared,

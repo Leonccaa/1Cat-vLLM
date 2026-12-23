@@ -681,7 +681,15 @@ OnecatStatus p2p_broadcast(OnecatComm comm, void* buf, size_t nbytes,
   // On-device push-write broadcast (NVLink P2P or host-mapped zero-copy PCIe;
   // zero CPU barriers, safe for CUDA Graphs across all sizes!).
   if (g.has_device_comm()) {
-    const int blocks = (nbytes <= 4096u) ? 1 : choose_ar_blocks(nbytes, 16);
+    int32_t stream_sms = 0;
+    if (const OnecatStatus sms_st =
+            query_onecat_stream_sm_count(comm->device_id, stream, &stream_sms);
+        sms_st != ONECAT_OK) {
+      return sms_st;
+    }
+    const int blocks = (nbytes <= 4096u)
+                           ? 1
+                           : choose_ar_blocks_for_sms(nbytes, 16, stream_sms);
     const int threads =
         (nbytes <= 128u) ? 32 : ((nbytes <= 4096u) ? 128 : kThreadsPerBlock);
     dispatch_broadcast_push(W, blocks, threads, cu_stream, g.dev_tables[self],
@@ -875,11 +883,17 @@ OnecatStatus p2p_all_to_all(OnecatComm comm, const void* send_buf,
   ONECAT_CUDA_CHECK(sd.err);
 
   if (g.has_device_comm()) {
+    int32_t stream_sms = 0;
+    if (const OnecatStatus sms_st =
+            query_onecat_stream_sm_count(comm->device_id, stream, &stream_sms);
+        sms_st != ONECAT_OK) {
+      return sms_st;
+    }
     const P2PDevTable* tbl = g.dev_tables[self];
     const auto* sb = static_cast<const uint8_t*>(send_buf);
     auto* rb = static_cast<uint8_t*>(recv_buf);
     if ((W == 2 || W == 4) && slice_bytes >= 8u && (slice_bytes & 7u) == 0u &&
-        (slice_bytes >> 3) <= kAgLlChanU4) {
+        (slice_bytes >> 3) <= kAgLlChanU4 && stream_sms * 4 >= kAgLlBlocks) {
       if (W == 4) {
         p2p_alltoall_ll_kernel<4><<<kAgLlBlocks, kAgLlThreads, 0, cu_stream>>>(
             tbl, sb, rb, slice_bytes, self);
@@ -891,7 +905,9 @@ OnecatStatus p2p_all_to_all(OnecatComm comm, const void* send_buf,
       return ONECAT_OK;
     }
     const int blocks =
-        (slice_bytes <= 4096u) ? 1 : choose_ar_blocks(slice_bytes, 16);
+        (slice_bytes <= 4096u)
+            ? 1
+            : choose_ar_blocks_for_sms(slice_bytes, 16, stream_sms);
     const int threads = (slice_bytes <= 128u)
                             ? 32
                             : ((slice_bytes <= 4096u) ? 128 : kThreadsPerBlock);

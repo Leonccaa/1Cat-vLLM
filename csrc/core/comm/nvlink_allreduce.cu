@@ -1181,6 +1181,12 @@ OnecatStatus p2p_all_reduce(OnecatComm comm, const void* send_buf,
   }
 
   cudaStream_t cu_stream = detail::unwrap_stream(stream);
+  int32_t stream_sms = 0;
+  if (const OnecatStatus sms_st =
+          query_onecat_stream_sm_count(comm->device_id, stream, &stream_sms);
+      sms_st != ONECAT_OK) {
+    return sms_st;
+  }
   const P2PDevTable* tbl = g.dev_tables[comm->rank];
   const int self = comm->rank;
   const int W = g.world_size;
@@ -1191,10 +1197,11 @@ OnecatStatus p2p_all_reduce(OnecatComm comm, const void* send_buf,
 
   // 1-RTT zero-barrier sentinel-push LL AllReduce for small/medium TP2/TP4
   // tensors (<= 1,920 KiB, 16B aligned): tuned for full-mesh NVLink (80 CTAs).
-  // Host-mapped PCIe skips the fixed 80-CTA spin grid to avoid PCIe Root
-  // Complex contention and uses compact 1-shot / RS+AG instead (3x-9x faster).
+  // Require stream_sms * 4 >= kLlArBlocks so all 80 CTAs stay 1-wave resident
+  // under Green Context / exec_sm_cap partitions.
   if (g.all_p2p && (W == 2 || W == 4) && ptrs_vec16 && (total_bytes & 15u) == 0u &&
-      (total_bytes >> 4) <= kLlArMaxPayloadU4) {
+      (total_bytes >> 4) <= kLlArMaxPayloadU4 &&
+      stream_sms * 4 >= kLlArBlocks) {
     const int npack = static_cast<int>(total_bytes >> 4);
     const uint4* in_v = static_cast<const uint4*>(send_buf);
     uint4* out_v = static_cast<uint4*>(recv_buf);
@@ -1225,7 +1232,8 @@ OnecatStatus p2p_all_reduce(OnecatComm comm, const void* send_buf,
 
   if (!rs_ag_serves(count)) {
     if (dtype == ONECAT_DTYPE_FP16) {
-      const int blocks = choose_ar_blocks(count, ptrs_vec16 ? 8 : 1);
+      const int blocks =
+          choose_ar_blocks_for_sms(count, ptrs_vec16 ? 8 : 1, stream_sms);
       if (ptrs_vec16) {
         dispatch_oneshot_fp16<true>(
             W, blocks, cu_stream, tbl, static_cast<const __half*>(send_buf),
@@ -1236,7 +1244,8 @@ OnecatStatus p2p_all_reduce(OnecatComm comm, const void* send_buf,
             static_cast<__half*>(recv_buf), count, self);
       }
     } else {
-      const int blocks = choose_ar_blocks(count, ptrs_vec16 ? 4 : 1);
+      const int blocks =
+          choose_ar_blocks_for_sms(count, ptrs_vec16 ? 4 : 1, stream_sms);
       if (ptrs_vec16) {
         dispatch_oneshot_fp32<true>(W, blocks, cu_stream, tbl,
                                     static_cast<const float*>(send_buf),
@@ -1258,7 +1267,8 @@ OnecatStatus p2p_all_reduce(OnecatComm comm, const void* send_buf,
     const size_t max_chunk = kStageSlotBytes / sizeof(__half);
     const size_t slice_elems =
         std::min<size_t>(count, max_chunk) / static_cast<size_t>(W);
-    const int blocks = choose_ar_blocks(slice_elems, ptrs_vec16 ? 8 : 1);
+    const int blocks =
+        choose_ar_blocks_for_sms(slice_elems, ptrs_vec16 ? 8 : 1, stream_sms);
     if (ptrs_vec16) {
       dispatch_rs_ag_fp16<true>(W, blocks, cu_stream, tbl,
                                 static_cast<const __half*>(send_buf),
@@ -1272,7 +1282,8 @@ OnecatStatus p2p_all_reduce(OnecatComm comm, const void* send_buf,
     const size_t max_chunk = kStageSlotBytes / sizeof(float);
     const size_t slice_elems =
         std::min<size_t>(count, max_chunk) / static_cast<size_t>(W);
-    const int blocks = choose_ar_blocks(slice_elems, ptrs_vec16 ? 4 : 1);
+    const int blocks =
+        choose_ar_blocks_for_sms(slice_elems, ptrs_vec16 ? 4 : 1, stream_sms);
     if (ptrs_vec16) {
       dispatch_rs_ag_fp32<true>(W, blocks, cu_stream, tbl,
                                 static_cast<const float*>(send_buf),
@@ -1316,13 +1327,20 @@ OnecatStatus p2p_all_gather(OnecatComm comm, const void* send_buf,
   if (g.has_device_comm() &&
       (slice_bytes <= kStageSlotBytes ||
        ((slice_bytes & 15u) == 0u && ptrs_a16))) {
+    int32_t stream_sms = 0;
+    if (const OnecatStatus sms_st =
+            query_onecat_stream_sm_count(comm->device_id, stream, &stream_sms);
+        sms_st != ONECAT_OK) {
+      return sms_st;
+    }
     const P2PDevTable* tbl = g.dev_tables[self];
     const auto* sb = static_cast<const uint8_t*>(send_buf);
     auto* rb = static_cast<uint8_t*>(recv_buf);
     if (g.all_p2p && (W == 2 || W == 4) &&
         (dtype == ONECAT_DTYPE_FP16 || dtype == ONECAT_DTYPE_FP32) &&
         ptrs_a16 && (slice_bytes & 15u) == 0u &&
-        (slice_bytes >> 4) <= kLlArMaxPayloadU4) {
+        (slice_bytes >> 4) <= kLlArMaxPayloadU4 &&
+        stream_sms * 4 >= kLlArBlocks) {
       const int npack = static_cast<int>(slice_bytes >> 4);
       const auto* iv = static_cast<const uint4*>(send_buf);
       auto* ov = static_cast<uint4*>(recv_buf);
@@ -1334,13 +1352,15 @@ OnecatStatus p2p_all_gather(OnecatComm comm, const void* send_buf,
       return ONECAT_OK;
     }
     if ((W == 2 || W == 4) && slice_bytes >= 8u && (slice_bytes & 7u) == 0u &&
-        (slice_bytes >> 3) <= kAgLlChanU4) {
+        (slice_bytes >> 3) <= kAgLlChanU4 && stream_sms * 4 >= kAgLlBlocks) {
       if (W == 4) p2p_allgather_ll_kernel<4><<<kAgLlBlocks, kAgLlThreads, 0, cu_stream>>>(tbl, sb, rb, slice_bytes, self);
       else p2p_allgather_ll_kernel<2><<<kAgLlBlocks, kAgLlThreads, 0, cu_stream>>>(tbl, sb, rb, slice_bytes, self);
       ONECAT_CUDA_CHECK(cudaGetLastError());
       return ONECAT_OK;
     }
-    int blocks = (slice_bytes <= 4096u) ? 1 : choose_ar_blocks(slice_bytes, 16);
+    int blocks = (slice_bytes <= 4096u)
+                     ? 1
+                     : choose_ar_blocks_for_sms(slice_bytes, 16, stream_sms);
     int threads = (slice_bytes <= 128u)
                       ? 32
                       : ((slice_bytes <= 4096u) ? 128 : kThreadsPerBlock);

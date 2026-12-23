@@ -254,7 +254,8 @@ impl Inkling2Rank {
             640 * 1024 * 1024
         } else {
             256 * 1024 * 1024
-        }) + (if has_loop { 192 * 1024 * 1024 } else { 0 });
+        }) + (if has_loop { 192 * 1024 * 1024 } else { 0 })
+            + VisionBridge::estimated_post_kv_workspace_bytes(&arena);
         let avail_kv_bytes = (plan.vram.kv_cache_bytes as usize).saturating_sub(
             weight_delta
                 .saturating_add(extra_scratch)

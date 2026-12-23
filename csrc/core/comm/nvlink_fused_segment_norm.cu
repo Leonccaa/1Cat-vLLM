@@ -486,8 +486,8 @@ extern "C" OnecatStatus onecat_comm_all_reduce_segment_rms_fp16(
     ONECAT_CUDA_CHECK(sd.err);
     cudaStream_t cu_stream = onecat::detail::unwrap_stream(stream);
     int32_t stream_sms = 0;
-    const OnecatStatus sms_st = onecat::comm::query_stream_sm_count(
-        comm->device_id, cu_stream, &stream_sms);
+    const OnecatStatus sms_st = onecat::comm::query_onecat_stream_sm_count(
+        comm->device_id, stream, &stream_sms);
     if (sms_st != ONECAT_OK) return sms_st;
 
     const int32_t total_tpr = (desc->num_tokens + W - 1) / W;

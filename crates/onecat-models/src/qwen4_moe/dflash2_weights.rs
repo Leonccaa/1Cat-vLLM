@@ -341,6 +341,7 @@ pub(super) fn init_dflash2_state(
 
     let shared = Arc::new(Qwen4DFlash2Shared {
         kv_blocks: total_kv_blocks,
+        kv_codec_kind: df_kv_codec,
         steps: df_steps,
         max_batch: df_max_batch,
         num_layers: df_num_layers,

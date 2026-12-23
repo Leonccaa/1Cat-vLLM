@@ -6,7 +6,7 @@
 
 use std::ffi::{c_char, c_void};
 
-pub const ONECAT_ABI_VERSION: u32 = 20306;
+pub const ONECAT_ABI_VERSION: u32 = 20307;
 pub const ONECAT_NCCL_ID_BYTES: usize = 128;
 
 // ============================================================================
@@ -6199,6 +6199,7 @@ crate::onecat_ffi_dispatch! {
     pub fn onecat_session_comm_stream(sess: OnecatSession) -> OnecatStream;
     pub fn onecat_session_bind_thread(sess: OnecatSession) -> OnecatStatus;
     pub fn onecat_session_sync(sess: OnecatSession) -> OnecatStatus;
+    pub fn onecat_session_set_exec_sm_cap(sess: OnecatSession, max_sms: i32) -> OnecatStatus;
     pub fn onecat_stream_create(
         sess: OnecatSession,
         high_priority: i32,

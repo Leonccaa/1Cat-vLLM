@@ -389,16 +389,17 @@ __launch_bounds__(384, 1) void p2p_prefill_push_rs_wide_res_rmsnorm_ag_kernel(
 template <int WS, bool R1, bool R2>
 OnecatStatus launch_prefill_wide_res(OnecatComm comm,
                                      const PrefillWideResArgs& args,
-                                     cudaStream_t cu_stream) {
+                                     OnecatStream stream) {
   auto& g = *comm->p2p_group;
   const P2PDevTable* tbl = g.dev_tables[comm->rank];
   const int32_t total_tpr = args.num_tokens / WS;
   int32_t stream_sms = 0;
   {
     const OnecatStatus sms_status =
-        query_stream_sm_count(comm->device_id, cu_stream, &stream_sms);
+        query_onecat_stream_sm_count(comm->device_id, stream, &stream_sms);
     if (sms_status != ONECAT_OK) return sms_status;
   }
+  cudaStream_t cu_stream = onecat::detail::unwrap_stream(stream);
   // Strictly cap to <= 1 CTA/SM (<= 64 CTAs) matching nvlink_fused_norm.cu so
   // inter-rank p2p_block_barrier is 100% co-resident and deadlock-free even
   // with 25 KiB SMEM (HAS_READ2=true) or concurrent Green Context partitions.
@@ -466,7 +467,6 @@ OnecatStatus onecat_comm_prefill_push_rs_wide_res_rmsnorm_ag_fp16(
 
   onecat::detail::ScopedDevice sd(comm->device_id);
   ONECAT_CUDA_CHECK(sd.err);
-  cudaStream_t cu_stream = onecat::detail::unwrap_stream(stream);
 
   onecat::comm::PrefillWideResArgs args{};
   args.streams_in = static_cast<const __half*>(desc->streams_in);
@@ -489,25 +489,25 @@ OnecatStatus onecat_comm_prefill_push_rs_wide_res_rmsnorm_ag_fp16(
   if (W == 4) {
     if (has_r1 && has_r2) {
       return onecat::comm::launch_prefill_wide_res<4, true, true>(comm, args,
-                                                                  cu_stream);
+                                                                  stream);
     }
     if (has_r1) {
       return onecat::comm::launch_prefill_wide_res<4, true, false>(comm, args,
-                                                                   cu_stream);
+                                                                   stream);
     }
     return onecat::comm::launch_prefill_wide_res<4, false, false>(comm, args,
-                                                                  cu_stream);
+                                                                  stream);
   }
   if (has_r1 && has_r2) {
     return onecat::comm::launch_prefill_wide_res<2, true, true>(comm, args,
-                                                                cu_stream);
+                                                                stream);
   }
   if (has_r1) {
     return onecat::comm::launch_prefill_wide_res<2, true, false>(comm, args,
-                                                                 cu_stream);
+                                                                 stream);
   }
   return onecat::comm::launch_prefill_wide_res<2, false, false>(comm, args,
-                                                                cu_stream);
+                                                                stream);
 }
 
 }  // extern "C"

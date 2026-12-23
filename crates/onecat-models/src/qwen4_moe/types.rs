@@ -329,6 +329,7 @@ pub(super) struct DFlash2LayerWeights {
 /// (`Send + Sync`, shared via `Arc<Qwen4DFlash2Shared>` between Main Path and Prefill Lane).
 pub(super) struct Qwen4DFlash2Shared {
     pub(super) kv_blocks: usize,
+    pub(super) kv_codec_kind: onecat_plan::KvCodecKind,
     pub(super) steps: usize,
     pub(super) max_batch: usize,
     pub(super) num_layers: usize,
@@ -559,4 +560,46 @@ pub(super) struct TargetStepPtrs {
     pub(super) gdn_replay_lens: DevicePtr,
     pub(super) gdn_rmap: DevicePtr,
     pub(super) out_state_slots: DevicePtr,
+}
+
+/// Extra post-KV physical VRAM headroom delegating to `onecat_plan::post_kv_aux_headroom_bytes`
+/// (DFlash2 RoPE cos/sin table + lazy `VisionWorkspace` scratch when vision weights are packed).
+#[inline]
+pub(super) fn qwen4_extra_post_kv_headroom_bytes(
+    max_context: usize,
+    df_meta_early: Option<&[i32]>,
+    arena: &onecat_weights::WeightArena,
+) -> usize {
+    onecat_plan::post_kv_aux_headroom_bytes(
+        max_context,
+        df_meta_early
+            .and_then(|m| m.get(5).copied())
+            .map(|d| d as usize),
+        onecat_vision::has_vision_weights(arena),
+    )
+}
+
+/// Computes GPU KV bytes per virtual block across all DFlash2 draft layers for `df_kv_codec`.
+#[inline]
+pub(super) fn df_kv_per_block_bytes(
+    df_meta_early: Option<&[i32]>,
+    block_size: usize,
+    tp_size: usize,
+    df_kv_codec: onecat_plan::KvCodecKind,
+) -> usize {
+    let Some(meta) = df_meta_early else {
+        return 0;
+    };
+    let df_num_layers = meta[0] as usize;
+    let df_kv_heads_total = meta[4] as usize;
+    let df_head_dim = meta[5] as usize;
+    let df_local_kv = (df_kv_heads_total / tp_size).max(1);
+    let df_data_per_block =
+        (block_size * df_local_kv * df_head_dim * df_kv_codec.bytes_per_elem_x2()) / 2;
+    let df_scale_per_block = if df_kv_codec.has_scales() {
+        block_size * df_local_kv * std::mem::size_of::<f32>()
+    } else {
+        0
+    };
+    df_num_layers * 2 * (df_data_per_block + df_scale_per_block)
 }

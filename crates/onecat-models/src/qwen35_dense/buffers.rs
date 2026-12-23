@@ -316,6 +316,8 @@ pub(super) fn budget_kv_blocks_for_dflash2(
         0
     };
     let main_kv_per_block = num_kv_layers * 2 * (main_data + main_scale);
+    let vision_ws = crate::blocks::VisionBridge::estimated_post_kv_workspace_bytes(arena);
+    let graph_and_vision = multitier_graph_headroom.saturating_add(vision_ws);
     let Some(meta) = df_meta else {
         let mtp_kv_per_block = if df_max_batch > 0 {
             if plan.kv_codec == KvCodecKind::Fp16 {
@@ -337,7 +339,7 @@ pub(super) fn budget_kv_blocks_for_dflash2(
             0,
             false,
             extra_gdn_vram_bytes,
-            multitier_graph_headroom,
+            graph_and_vision,
             0,
             0,
             prefill_lane_reserve_bytes,
@@ -359,7 +361,9 @@ pub(super) fn budget_kv_blocks_for_dflash2(
     let df_kv_per_block = meta.kv_bytes_per_block(tp_size, block_size, plan.kv_codec);
     let weight_delta = (arena.manifest.arena_bytes as usize)
         .saturating_sub(plan.vram.estimated_weights_bytes as usize);
-    let df_scratch = meta.estimate_scratch_vram_bytes(tp_size, df_max_batch, max_step_tokens);
+    let df_scratch = meta
+        .estimate_scratch_vram_bytes(tp_size, df_max_batch, max_step_tokens)
+        .saturating_add(meta.rope_table_bytes(plan.max_context.max(4096)));
     let budgeted = compute_qwen35_kv_blocks_budget(
         plan.vram.kv_cache_bytes as usize,
         plan.vram.num_kv_blocks,
@@ -368,7 +372,7 @@ pub(super) fn budget_kv_blocks_for_dflash2(
         df_kv_per_block,
         true,
         extra_gdn_vram_bytes,
-        multitier_graph_headroom,
+        graph_and_vision,
         weight_delta,
         df_scratch,
         prefill_lane_reserve_bytes,

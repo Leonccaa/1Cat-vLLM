@@ -507,6 +507,28 @@ impl OnecatTokenizer {
         )
     }
 
+    /// The special tokens (text and id) that cut a prompt into pieces encoded independently of each other,
+    /// or `None` when this tokenizer's normalizer, pre-tokenizer or special-token flags look across a cut.
+    pub fn independent_specials(&self) -> Option<Vec<(String, u32)>> {
+        let t = match self {
+            Self::Tekken(t) => {
+                return Some(t.special_by_first_byte.iter().flatten().cloned().collect());
+            }
+            Self::HuggingFace(t) => t,
+        };
+        let normalizer = serde_json::to_value(t.get_normalizer()).ok()?;
+        let normalizer_ok = normalizer.is_null() || normalizer["type"] == "NFC";
+        let pre_tokenizer = serde_json::to_string(&t.get_pre_tokenizer()).ok()?;
+        let added = t.get_added_tokens_decoder();
+        let plain = added
+            .values()
+            .all(|a| !(a.normalized || a.lstrip || a.rstrip || a.single_word));
+        let pre_ok = !pre_tokenizer.contains("Metaspace")
+            && !pre_tokenizer.contains("\"add_prefix_space\":true");
+        (normalizer_ok && pre_ok && plain)
+            .then(|| added.into_iter().map(|(id, a)| (a.content, id)).collect())
+    }
+
     pub fn is_tekken(&self) -> bool {
         matches!(self, Self::Tekken(_))
     }

@@ -504,3 +504,14 @@ fn issue_1951_16gb_nvlink_reserves_post_kv_m8_and_runtime_safety_margin() {
     );
     assert!(res.prefix_gdn_slots >= 8);
 }
+
+#[test]
+fn qwen4_extra_post_kv_headroom_accounts_for_1m_dflash2_rope_and_vision_ws() {
+    let mib = 1024 * 1024;
+    let extra_1m = onecat_plan::post_kv_aux_headroom_bytes(1_048_576, Some(128), true);
+    let extra_256k = onecat_plan::post_kv_aux_headroom_bytes(262_144, Some(128), true);
+    let extra_text_only = onecat_plan::post_kv_aux_headroom_bytes(1_048_576, None, false);
+    assert_eq!(extra_text_only, 0);
+    assert_eq!(extra_1m, (1_048_576 + 16) * 128 * 4 + 384 * mib);
+    assert!(extra_1m > extra_256k + 380 * mib);
+}

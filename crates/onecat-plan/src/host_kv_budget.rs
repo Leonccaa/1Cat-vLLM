@@ -126,6 +126,51 @@ pub fn qsa_idx_bytes_per_virtual_block(
     total_qsa_layers * page_size_idx * idx_dim * 2
 }
 
+/// Canonical KV codec for autoregressive MTP draft layers (Qwen4 / Flash-Next).
+///
+/// Under a host-backed Active Sparse KV pool (`--hicache-gb`) with DCP active (`dcp_size > 1`),
+/// MTP draft layers keep a GPU-resident page for every virtual block (no CPU tier). Compressing
+/// FP16 draft KV to per-token-head INT8 halves that GPU overhead and expands pool capacity by
+/// ~23–36% with zero output-distribution drift (the target verifies every draft token) and no
+/// decode slowdown (DCP attention natively executes INT8). Non-DCP MTP retains FP16 so the fast
+/// unscaled fused decode kernel stays active; GPU-only pools and already-quantized codecs keep
+/// `target`.
+#[inline]
+pub const fn resolve_mtp_draft_kv_codec(
+    target: KvCodecKind,
+    dcp_size: usize,
+    host_backed: bool,
+) -> KvCodecKind {
+    match target {
+        KvCodecKind::Tq4Nc => KvCodecKind::Int8PerTokenHead,
+        KvCodecKind::Fp16 if host_backed && dcp_size > 1 => KvCodecKind::Int8PerTokenHead,
+        _ => target,
+    }
+}
+
+/// Canonical KV codec for DFlash2 parallel block draft layers (Qwen4 / Flash-Next / Qwen3.5).
+///
+/// - Under `Tq4Nc` target KV, DFlash2 always uses `Int8PerTokenHead` (no TQ4-NC DFlash2 kernels).
+/// - When DFlash2 uses its fixed-size sliding KV ring (`uses_sliding_ring == true`), its VRAM cost
+///   is constant (`0 B` per virtual KV block), so FP16 stays active to preserve both fused Volta
+///   fast paths (`m8_all_ctx_kv` 2-launch and `dflash2_gqa` k1=8/d=128).
+/// - When DFlash2 is unringed (`uses_sliding_ring == false`, e.g., Mini-PD ON or PP > 1) behind a
+///   host-backed Active Sparse KV pool (`host_backed == true`), its 5 draft layers allocate GPU
+///   pages for every virtual block (~40 KiB/block in FP16); auto-selecting `Int8PerTokenHead`
+///   halves per-virtual-block draft VRAM with zero output-distribution drift.
+#[inline]
+pub const fn resolve_dflash2_draft_kv_codec(
+    target: KvCodecKind,
+    uses_sliding_ring: bool,
+    host_backed: bool,
+) -> KvCodecKind {
+    match target {
+        KvCodecKind::Tq4Nc => KvCodecKind::Int8PerTokenHead,
+        KvCodecKind::Fp16 if host_backed && !uses_sliding_ring => KvCodecKind::Int8PerTokenHead,
+        _ => target,
+    }
+}
+
 /// Resolves the unified Host KV & HiCache plan from the single `--hicache-gb` budget,
 /// GPU VRAM budget, codec, TP/DCP geometry, and model capabilities.
 #[allow(clippy::too_many_arguments)]
@@ -516,5 +561,38 @@ mod tests {
         assert_eq!(safe_pinned_host_ram_cap_bytes(3 * GIB), 0);
         assert_eq!(safe_pinned_host_ram_cap_bytes(12 * GIB), 8 * GIB);
         assert_eq!(safe_pinned_host_ram_cap_bytes(64 * GIB), 48 * GIB);
+    }
+
+    #[test]
+    fn speculative_draft_kv_codec_policy_balances_host_kv_capacity_and_fast_kernels() {
+        use KvCodecKind::{Fp8E4m3, Fp16, Int8PerTokenHead, Tq4Nc};
+
+        // MTP: compress FP16 -> INT8 only behind a host-backed pool when DCP is active.
+        assert_eq!(resolve_mtp_draft_kv_codec(Fp16, 2, true), Int8PerTokenHead);
+        assert_eq!(resolve_mtp_draft_kv_codec(Fp16, 2, false), Fp16);
+        assert_eq!(resolve_mtp_draft_kv_codec(Fp16, 1, true), Fp16);
+        assert_eq!(resolve_mtp_draft_kv_codec(Fp8E4m3, 2, true), Fp8E4m3);
+        assert_eq!(
+            resolve_mtp_draft_kv_codec(Tq4Nc, 1, false),
+            Int8PerTokenHead
+        );
+
+        // DFlash2: keep FP16 on sliding ring (0 B/vblock, preserves fused Volta kernels) or
+        // GPU-only pools; auto-compress FP16 -> INT8 when unringed behind a host-backed pool.
+        assert_eq!(resolve_dflash2_draft_kv_codec(Fp16, true, true), Fp16);
+        assert_eq!(resolve_dflash2_draft_kv_codec(Fp16, true, false), Fp16);
+        assert_eq!(resolve_dflash2_draft_kv_codec(Fp16, false, false), Fp16);
+        assert_eq!(
+            resolve_dflash2_draft_kv_codec(Fp16, false, true),
+            Int8PerTokenHead
+        );
+        assert_eq!(
+            resolve_dflash2_draft_kv_codec(Fp8E4m3, false, true),
+            Fp8E4m3
+        );
+        assert_eq!(
+            resolve_dflash2_draft_kv_codec(Tq4Nc, true, false),
+            Int8PerTokenHead
+        );
     }
 }

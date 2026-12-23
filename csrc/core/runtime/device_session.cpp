@@ -79,6 +79,10 @@ cudaStream_t unwrap_stream(OnecatStream s) { return s ? s->stream : nullptr; }
 
 int unwrap_stream_device(OnecatStream s) { return s ? s->device_id : -1; }
 
+int32_t unwrap_stream_exec_sm_cap(OnecatStream s) {
+  return s ? s->exec_sm_cap : 0;
+}
+
 int unwrap_device(OnecatSession s) { return s ? s->device_id : -1; }
 
 cublasHandle_t unwrap_cublas(OnecatSession s) {
@@ -502,6 +506,16 @@ OnecatStatus onecat_session_sync(OnecatSession sess) {
   onecat::detail::ScopedDevice sd(sess->device_id);
   ONECAT_CUDA_CHECK(sd.err);
   ONECAT_CUDA_CHECK(cudaDeviceSynchronize());
+  return ONECAT_OK;
+}
+
+OnecatStatus onecat_session_set_exec_sm_cap(OnecatSession sess, int32_t max_sms) {
+  if (!sess || max_sms < 0) {
+    onecat::detail::set_last_error(
+        "onecat_session_set_exec_sm_cap: invalid sess or max_sms");
+    return ONECAT_ERR_INVALID_ARG;
+  }
+  sess->compute_stream.exec_sm_cap = max_sms;
   return ONECAT_OK;
 }
 

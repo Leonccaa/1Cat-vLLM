@@ -281,6 +281,39 @@ int main() {
               &session_stream_sms) == ONECAT_OK,
           "query_stream_sm_count on the session stream");
     CHECK(session_stream_sms == attr, "the session stream sees the whole SM count of its device");
+
+    // Verify exec_sm_cap clamping, reset, and fail-closed invalid arguments.
+    OnecatStream comp = onecat_session_compute_stream(session);
+    CHECK(onecat_session_set_exec_sm_cap(session, -1) == ONECAT_ERR_INVALID_ARG,
+          "negative exec_sm_cap must fail closed");
+    CHECK(onecat_session_set_exec_sm_cap(nullptr, 28) == ONECAT_ERR_INVALID_ARG,
+          "null session exec_sm_cap must fail closed");
+    const int32_t cap = (attr > 28) ? 28 : (attr / 2);
+    CHECK(onecat_session_set_exec_sm_cap(session, cap) == ONECAT_OK,
+          "set valid exec_sm_cap");
+    int32_t capped_sms = -1;
+    CHECK(onecat::comm::query_onecat_stream_sm_count(device, comp, &capped_sms) == ONECAT_OK,
+          "query_onecat_stream_sm_count with cap");
+    CHECK(capped_sms == cap, "query_onecat_stream_sm_count must clamp to exec_sm_cap");
+    // Cap larger than device SM count must not inflate above hardware SM count.
+    CHECK(onecat_session_set_exec_sm_cap(session, attr + 64) == ONECAT_OK,
+          "set exec_sm_cap above device SMs");
+    int32_t high_cap_sms = -1;
+    CHECK(onecat::comm::query_onecat_stream_sm_count(device, comp, &high_cap_sms) == ONECAT_OK,
+          "query_onecat_stream_sm_count with cap > attr");
+    CHECK(high_cap_sms == attr, "cap > attr must not exceed hardware SM count");
+    // Reset to 0 restores full-device SM count.
+    CHECK(onecat_session_set_exec_sm_cap(session, 0) == ONECAT_OK,
+          "reset exec_sm_cap to 0");
+    int32_t uncapped_sms = -1;
+    CHECK(onecat::comm::query_onecat_stream_sm_count(device, comp, &uncapped_sms) == ONECAT_OK,
+          "query_onecat_stream_sm_count after reset");
+    CHECK(uncapped_sms == attr, "reset exec_sm_cap restores full device SMs");
+    // Unknown device must fail closed (never fall back to 64).
+    int32_t bad_dev_sms = -99;
+    CHECK(onecat::comm::query_onecat_stream_sm_count(9999, comp, &bad_dev_sms) != ONECAT_OK,
+          "query_onecat_stream_sm_count on unknown device must fail closed");
+    CHECK(bad_dev_sms == -99, "failed query_onecat_stream_sm_count must not clobber out_sms");
   }
   test_sm_count_of_an_unknown_device_fails();
   test_markov_multi_step(session);

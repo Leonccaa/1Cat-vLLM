@@ -129,14 +129,21 @@ impl DFlash2Meta {
         block_size: usize,
         kv_codec: KvCodecKind,
     ) -> usize {
+        let eff_codec = onecat_plan::resolve_dflash2_draft_kv_codec(kv_codec, true, false);
         df_kv_bytes_per_block(
             self.num_layers,
             self.num_key_value_heads,
             self.head_dim as usize,
             tp_size,
             block_size,
-            kv_codec,
+            eff_codec,
         )
+    }
+
+    /// Physical VRAM bytes required for DFlash2's FP32 RoPE cos/sin table allocated after KV sizing.
+    #[inline]
+    pub fn rope_table_bytes(&self, max_pos: usize) -> usize {
+        onecat_plan::dflash2_rope_table_bytes(max_pos, Some(self.head_dim as usize))
     }
 
     /// Conservative VRAM estimate for DFlash2 runtime scratch, aux tap buffers, and QPN8 weights.

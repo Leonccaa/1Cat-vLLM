@@ -906,8 +906,8 @@ OnecatStatus onecat_comm_prefill_push_rs_rms_norm_ag_fp16(
   const int total_tpr = num_tokens / W;
   int32_t stream_sms = 0;
   {
-    const OnecatStatus sms_status = onecat::comm::query_stream_sm_count(
-        comm->device_id, cu_stream, &stream_sms);
+    const OnecatStatus sms_status = onecat::comm::query_onecat_stream_sm_count(
+        comm->device_id, stream, &stream_sms);
     if (sms_status != ONECAT_OK) return sms_status;
   }
   if (hidden_size == 5120) {

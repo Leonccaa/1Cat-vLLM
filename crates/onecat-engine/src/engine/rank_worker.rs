@@ -147,7 +147,10 @@ pub(super) fn rank_worker_main(
                     let _ = prev.sync();
                 }
                 last_restricted = false;
-                main_restricted = part;
+                let floor = active.as_ref().map_or(0, |st| st.captured_sm_floor);
+                main_restricted = super::rank_worker_init::validate_or_reject_restricted_partition(
+                    ctx.rank, floor, part,
+                );
             }
             WorkerCmd::DrainPrimary(slots) => {
                 let res = rank_worker_aux::drain_before_lane(
@@ -250,6 +253,17 @@ pub(super) fn rank_worker_main(
                 }
                 ctx.graph_barrier.wait();
                 let res = rank_worker_init(&ctx).map(|(state, rep)| {
+                    if main_restricted.is_some() {
+                        main_restricted =
+                            super::rank_worker_init::validate_or_reject_restricted_partition(
+                                ctx.rank,
+                                state.captured_sm_floor,
+                                main_restricted.take(),
+                            );
+                        if main_restricted.is_none() {
+                            last_restricted = false;
+                        }
+                    }
                     active = Some(state);
                     WorkerResult::Woken(Box::new(rep))
                 });

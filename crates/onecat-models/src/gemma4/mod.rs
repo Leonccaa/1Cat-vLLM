@@ -138,7 +138,9 @@ impl Gemma4Rank {
             &meta,
             &resolved.schedule,
             plan,
-            arena.arena_bytes(),
+            arena
+                .arena_bytes()
+                .saturating_add(VisionBridge::estimated_post_kv_workspace_bytes(&arena)),
             max_step_tokens,
             resolved.max_mlp_inter_local,
             resolved.moe_inter_local,

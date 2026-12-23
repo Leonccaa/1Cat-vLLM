@@ -669,13 +669,20 @@ OnecatStatus p2p_bridge8_all_reduce(OnecatComm comm, const void* send_buf,
   const size_t total_bytes =
       count * ((dtype == ONECAT_DTYPE_FP16) ? sizeof(__half) : sizeof(float));
 
+  int32_t stream_sms = 0;
+  if (const OnecatStatus sms_st =
+          query_onecat_stream_sm_count(comm->device_id, stream, &stream_sms);
+      sms_st != ONECAT_OK) {
+    return sms_st;
+  }
   // Fast 80-CTA zero-barrier dual-island bridge LL AllReduce (<= 1,920 KiB):
   //   - <= 160 KiB (decode/verify M<=8 FP32, M<=16 FP16): 2-hop symmetric
   //     bridge-first + intra-island exchange (~11-15 us, zero owner straggler!).
   //   - > 160 KiB (M>=12 FP32, M>=20 FP16): 3-hop 2:2:1:1 weighted bridge
   //     (0.75x vs 2.00x bottleneck 1-link NVLink traffic -> -9.5 us at 240 KiB!).
   if (ptrs_vec16 && (total_bytes & 15u) == 0u &&
-      (total_bytes >> 4) <= kLlArMaxPayloadU4) {
+      (total_bytes >> 4) <= kLlArMaxPayloadU4 &&
+      stream_sms * 4 >= kLlArBlocks) {
     const int npack = static_cast<int>(total_bytes >> 4);
     const auto* in_v = static_cast<const uint4*>(send_buf);
     auto* out_v = static_cast<uint4*>(recv_buf);
@@ -708,8 +715,8 @@ OnecatStatus p2p_bridge8_all_reduce(OnecatComm comm, const void* send_buf,
         (12u * 1024u * 1024u) /
         ((dtype == ONECAT_DTYPE_FP16) ? sizeof(__half) : sizeof(float));
     const size_t slice_elems = std::min<size_t>(count, max_chunk_elems) / 4u;
-    const int blocks =
-        choose_ar_blocks(slice_elems, (dtype == ONECAT_DTYPE_FP16) ? 8 : 4);
+    const int blocks = choose_ar_blocks_for_sms(
+        slice_elems, (dtype == ONECAT_DTYPE_FP16) ? 8 : 4, stream_sms);
     if (dtype == ONECAT_DTYPE_FP16) {
       p2p_bridge8_rs_ag_kernel<true><<<blocks, kThreadsPerBlock, 0, cu_stream>>>(
           tbl, static_cast<const uint8_t*>(send_buf),
@@ -736,9 +743,14 @@ OnecatStatus p2p_bridge8_broadcast(OnecatComm comm, void* buf, size_t nbytes,
   detail::ScopedDevice sd(comm->device_id);
   ONECAT_CUDA_CHECK(sd.err);
   cudaStream_t cu_stream = detail::unwrap_stream(stream);
-  // Cap at kLlArBlocks (80) so all CTAs are 1-wave resident on V100's 80 SMs
-  // and never serialize across 2 barrier waves when nbytes > 1 MiB.
-  const int raw_blocks = (nbytes <= 4096u) ? 1 : choose_ar_blocks(nbytes, 16);
+  int32_t stream_sms = 0;
+  if (const OnecatStatus sms_st =
+          query_onecat_stream_sm_count(comm->device_id, stream, &stream_sms);
+      sms_st != ONECAT_OK) {
+    return sms_st;
+  }
+  const int raw_blocks =
+      (nbytes <= 4096u) ? 1 : choose_ar_blocks_for_sms(nbytes, 16, stream_sms);
   const int blocks = (raw_blocks > kLlArBlocks) ? kLlArBlocks : raw_blocks;
   const int threads =
       (nbytes <= 128u) ? 32 : ((nbytes <= 4096u) ? 128 : kThreadsPerBlock);
@@ -762,8 +774,16 @@ OnecatStatus p2p_bridge8_all_gather(OnecatComm comm, const void* send_buf,
   detail::ScopedDevice sd(comm->device_id);
   ONECAT_CUDA_CHECK(sd.err);
   cudaStream_t cu_stream = detail::unwrap_stream(stream);
+  int32_t stream_sms = 0;
+  if (const OnecatStatus sms_st =
+          query_onecat_stream_sm_count(comm->device_id, stream, &stream_sms);
+      sms_st != ONECAT_OK) {
+    return sms_st;
+  }
   const int raw_blocks =
-      (slice_bytes <= 4096u) ? 1 : choose_ar_blocks(slice_bytes, 16);
+      (slice_bytes <= 4096u)
+          ? 1
+          : choose_ar_blocks_for_sms(slice_bytes, 16, stream_sms);
   const int blocks = (raw_blocks > kLlArBlocks) ? kLlArBlocks : raw_blocks;
   const int threads = (slice_bytes <= 128u)
                           ? 32

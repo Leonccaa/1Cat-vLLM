@@ -131,10 +131,11 @@ impl LlamaQwenRank {
         )?;
 
         // 3. Allocate shared PagedKvArena (1 reserved dummy block; clamped by actual loaded arena)
+        let vision_ws = VisionBridge::estimated_post_kv_workspace_bytes(&arena);
         let total_kv_blocks = resolve_llama_qwen_kv_blocks(
             plan,
             arena.manifest.arena_bytes as usize,
-            plan.vram.activation_workspace_bytes as usize,
+            (plan.vram.activation_workspace_bytes as usize).saturating_add(vision_ws),
             num_layers,
             block_size as usize,
             local_kv_heads as usize,

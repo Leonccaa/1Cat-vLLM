@@ -19,6 +19,7 @@
 struct OnecatStreamImpl {
   cudaStream_t stream = nullptr;
   int32_t device_id = -1;
+  int32_t exec_sm_cap = 0;
   bool owned = true;
   bool mla_topk_preallocated = false;
   uint32_t* mla_topk_part_hist = nullptr;
@@ -65,6 +66,7 @@ OnecatStatus device_sm_count(int device, int32_t* out_sms);
 
 cudaStream_t unwrap_stream(OnecatStream s);
 int unwrap_stream_device(OnecatStream s);
+int32_t unwrap_stream_exec_sm_cap(OnecatStream s);
 int unwrap_device(OnecatSession s);
 cublasHandle_t unwrap_cublas(OnecatSession s);
 cublasLtHandle_t unwrap_cublaslt(OnecatSession s);

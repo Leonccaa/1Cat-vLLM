@@ -24,6 +24,7 @@ OnecatStream onecat_session_copy_stream(OnecatSession sess);
 OnecatStream onecat_session_comm_stream(OnecatSession sess);
 OnecatStatus onecat_session_bind_thread(OnecatSession sess);
 OnecatStatus onecat_session_sync(OnecatSession sess);
+OnecatStatus onecat_session_set_exec_sm_cap(OnecatSession sess, int32_t max_sms);
 
 // ---- Streams & Hardware Cross-Stream Events ----
 OnecatStatus onecat_stream_create(OnecatSession sess, int32_t high_priority,

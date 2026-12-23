@@ -8,7 +8,7 @@ use onecat_ops::DeviceInfo;
 use crate::accel::{OnecwPackProbe, SpecAccelPolicy};
 use crate::capacity::VramBudget;
 use crate::compute_dynamic_prefix_gdn_slots_plan;
-use crate::config::{EngineConfig, KvCodecKind};
+use crate::config::EngineConfig;
 use crate::lane_policy::LanePolicy;
 use crate::model_config::{ModelConfig, QuantScheme};
 
@@ -313,12 +313,9 @@ fn compute_qwen4_kv_block_bytes(
         0
     };
     let (spec_kv_bytes, df_kv_bytes) = if has_dflash2 {
-        // Mirror `qwen4_moe::buffers::effective_df_kv_codec`: DFlash2 retains INT8 under TQ4-NC.
-        let df_codec = if config.kv_codec == KvCodecKind::Tq4Nc {
-            KvCodecKind::Int8PerTokenHead
-        } else {
-            config.kv_codec
-        };
+        // Use the canonical architecture-level draft KV codec policy (`Tq4Nc -> Int8PerTokenHead`).
+        let df_codec =
+            crate::host_kv_budget::resolve_dflash2_draft_kv_codec(config.kv_codec, true, false);
         let (df_layers, df_kv_total, df_hd) =
             df_kv_geom.unwrap_or((5, model_cfg.num_key_value_heads, 128));
         let df_local_kv = (df_kv_total / config.tp_size.max(1)).max(1) as u64;
