@@ -527,7 +527,7 @@ impl Qwen4MoeRank {
                 max_logit_rows,
                 max_full_logit_rows: max_batch.max(1),
                 max_last_hidden_rows: max_logit_rows,
-                alloc_packed_argmax: tp_size == 2 || tp_size == 4,
+                alloc_packed_argmax: matches!(tp_size, 1 | 2 | 4),
                 alloc_verify_tokens: 0,
                 lm_head_policy: plan.accel.lm_head.policy,
                 top1_policy: plan.accel.lm_head_top1.policy,

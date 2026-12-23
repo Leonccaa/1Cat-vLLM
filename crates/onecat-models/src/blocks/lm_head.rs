@@ -235,7 +235,8 @@ impl UnifiedLmHead {
 
     #[inline]
     pub fn can_capture_argmax(&self, comm: Option<&Comm>) -> bool {
-        self.vocab_owned() && (self.tp_size == 1 || comm.is_none_or(|c| c.has_nvlink_p2p()))
+        self.vocab_owned()
+            && (self.tp_size == 1 || comm.is_none_or(|c| c.has_nvlink_p2p() || c.is_local_p2p()))
     }
 
     /// Returns the already-initialized TP4 NVLink P2P-LL handle, if probed and available.

@@ -323,8 +323,9 @@ impl SharedDFlash2Engine {
         self.prepare_verify_capture_with_k(bucket_size, active_k, d_block_table, stream)
     }
 
-    /// Lazily builds the FR-Spec QPN4+QPN8 Draft Hot Vocabulary for TP4 `H=2048` 248K-vocab runners
-    /// (no-op for other geometries; Qwen3.5/3.8 `H=5120` uses `UnifiedLmHead::ensure_hot_nvfp4_draft_ready`).
+    /// Lazily builds the FR-Spec QPN4+QPN8 Draft Hot Vocabulary for TP1/TP2/TP4 `H=2048`
+    /// 248K-vocab runners (no-op for other geometries; Qwen3.5/3.8 `H=5120` uses
+    /// `UnifiedLmHead::ensure_hot_nvfp4_draft_ready`).
     pub fn ensure_hot_qpn_draft_head(
         &self,
         sess: &Session,
@@ -337,10 +338,11 @@ impl SharedDFlash2Engine {
         if lm_head.has_hot_qpn_draft() {
             return Ok(());
         }
-        if !(lm_head.is_sharded()
-            && sh.host.tp_size == 4
+        let tp = sh.host.tp_size;
+        if !(lm_head.vocab_owned()
+            && matches!(tp, 1 | 2 | 4)
             && sh.host.vocab_size == 248_320
-            && lm_head.vocab_local == 62_080
+            && lm_head.vocab_local == 248_320 / (tp as i32)
             && sh.hidden_size == 2048)
         {
             return Ok(());
@@ -348,21 +350,65 @@ impl SharedDFlash2Engine {
         let Some(lm_head_fp16) = lm_head.weight.as_fp16_ptr() else {
             return Ok(());
         };
-        let Some(c) = comm else {
+        if tp > 1 && comm.is_none() {
             return Ok(());
-        };
+        }
         const HOT_TOTAL: usize = 147_456;
         const SPECIAL_START: i32 = 248_044;
         const SPECIAL_END: i32 = 248_077;
         const N_BPE: usize = HOT_TOTAL - ((SPECIAL_END - SPECIAL_START) as usize);
-        let hot_local = HOT_TOTAL / 4;
-        let hot_fp16_bytes = hot_local * (sh.hidden_size as usize) * 2;
-        if d_workspace.len() < hot_fp16_bytes {
+        let hot_local = HOT_TOTAL / tp;
+        let h = sh.hidden_size as usize;
+        let hot_fp16_bytes = hot_local * h * 2;
+        let q4_bytes = (hot_local * h) / 2 + (h / 64) * hot_local * 2;
+        let q8_bytes = hot_local * h + (h / 64) * hot_local * 2;
+        let temp_extra = if d_workspace.len() >= hot_fp16_bytes {
+            0
+        } else {
+            hot_fp16_bytes
+        };
+        let required_free = q4_bytes
+            .saturating_add(q8_bytes)
+            .saturating_add(temp_extra)
+            .saturating_add(512 * 1024 * 1024);
+        let local_ok: i32 = i32::from(
+            onecat_ops::runtime::device_query(sess.device_id())
+                .ok()
+                .is_none_or(|info| (info.free_vram_bytes as usize) >= required_free),
+        );
+        let all_ok = if let (true, Some(c)) = (tp > 1, comm) {
+            lm_head
+                .d_local_max_ids
+                .copy_from_host_slice(&[local_ok], stream)?;
+            ops_comm::all_gather(
+                c,
+                DevicePtr::from_buf(&lm_head.d_local_max_ids),
+                DeviceMutPtr::from_buf(&lm_head.d_gather_max_ids),
+                1,
+                OnecatDtype::ONECAT_DTYPE_INT32,
+                stream,
+            )?;
+            let mut flags = vec![0i32; tp];
+            lm_head
+                .d_gather_max_ids
+                .copy_to_host_slice(&mut flags, stream)?;
+            ops_mem::stream_sync(stream)?;
+            flags.into_iter().all(|f| f != 0)
+        } else {
+            local_ok != 0
+        };
+        if !all_ok {
             return Ok(());
         }
+        let temp_hot_fp16 = if d_workspace.len() < hot_fp16_bytes {
+            Some(sess.alloc_buffer(hot_fp16_bytes)?)
+        } else {
+            None
+        };
+        let d_hot_fp16_base = DeviceMutPtr::from_buf(temp_hot_fp16.as_ref().unwrap_or(d_workspace));
 
         let mut my_hot_ids = Vec::with_capacity(hot_local);
-        for g_idx in (sh.host.rank..HOT_TOTAL).step_by(4) {
+        for g_idx in (sh.host.rank..HOT_TOTAL).step_by(tp) {
             let gid = if g_idx < N_BPE {
                 g_idx as i32
             } else {
@@ -372,65 +418,94 @@ impl SharedDFlash2Engine {
         }
 
         const CHUNK_ROWS: usize = 4096;
-        let row_bytes = (sh.hidden_size as usize) * 2;
-        let d_bcast = sess.alloc_buffer(CHUNK_ROWS * row_bytes)?;
+        let row_bytes = h * 2;
         let d_src_idx = sess.alloc_buffer(CHUNK_ROWS * 4)?;
         let mut h_src_idx = Vec::with_capacity(CHUNK_ROWS);
-        let d_hot_fp16_base = DeviceMutPtr::from_buf(d_workspace);
         let shard_rows = lm_head.vocab_local as usize;
 
-        let mut cur_j = 0usize;
-        for owner in 0..4usize {
-            let owner_start = (owner * shard_rows) as i32;
+        if tp == 1 {
+            let mut cur_j = 0usize;
             let mut off = 0usize;
             while off < shard_rows {
                 let cnt = (shard_rows - off).min(CHUNK_ROWS);
-                let lo = owner_start + (off as i32);
+                let lo = off as i32;
                 let hi = lo + (cnt as i32);
-                let need_chunk = lo < (N_BPE as i32) || (hi > SPECIAL_START && lo < SPECIAL_END);
-                if need_chunk {
-                    if sh.host.rank == owner {
-                        ops_mem::memcpy_d2d_async(
-                            DeviceMutPtr::from_buf(&d_bcast),
-                            lm_head_fp16.byte_add(off * row_bytes),
-                            cnt * row_bytes,
-                            stream,
-                        )?;
-                    }
-                    ops_comm::broadcast(
-                        c,
-                        DeviceMutPtr::from_buf(&d_bcast),
-                        cnt * row_bytes,
-                        owner as i32,
+                h_src_idx.clear();
+                let j_begin = cur_j;
+                while cur_j < hot_local && my_hot_ids[cur_j] >= lo && my_hot_ids[cur_j] < hi {
+                    h_src_idx.push(my_hot_ids[cur_j] - lo);
+                    cur_j += 1;
+                }
+                if !h_src_idx.is_empty() {
+                    d_src_idx.copy_from_host_slice(&h_src_idx, stream)?;
+                    ops_tensor::qpn_gather_rows_fp16(
+                        lm_head_fp16.byte_add(off * row_bytes),
+                        DevicePtr::from_buf(&d_src_idx),
+                        d_hot_fp16_base.byte_add(j_begin * row_bytes),
+                        h_src_idx.len() as i32,
+                        sh.hidden_size,
                         stream,
                     )?;
-                    h_src_idx.clear();
-                    let j_begin = cur_j;
-                    while cur_j < hot_local && my_hot_ids[cur_j] >= lo && my_hot_ids[cur_j] < hi {
-                        h_src_idx.push(my_hot_ids[cur_j] - lo);
-                        cur_j += 1;
-                    }
-                    if !h_src_idx.is_empty() {
-                        d_src_idx.copy_from_host_slice(&h_src_idx, stream)?;
-                        ops_tensor::qpn_gather_rows_fp16(
-                            DevicePtr::from_buf(&d_bcast),
-                            DevicePtr::from_buf(&d_src_idx),
-                            d_hot_fp16_base.byte_add(j_begin * row_bytes),
-                            h_src_idx.len() as i32,
-                            sh.hidden_size,
-                            stream,
-                        )?;
-                    }
                 }
                 off += cnt;
+            }
+        } else if let Some(c) = comm {
+            let d_bcast = sess.alloc_buffer(CHUNK_ROWS * row_bytes)?;
+            let mut cur_j = 0usize;
+            for owner in 0..tp {
+                let owner_start = (owner * shard_rows) as i32;
+                let mut off = 0usize;
+                while off < shard_rows {
+                    let cnt = (shard_rows - off).min(CHUNK_ROWS);
+                    let lo = owner_start + (off as i32);
+                    let hi = lo + (cnt as i32);
+                    let need_chunk =
+                        lo < (N_BPE as i32) || (hi > SPECIAL_START && lo < SPECIAL_END);
+                    if need_chunk {
+                        if sh.host.rank == owner {
+                            ops_mem::memcpy_d2d_async(
+                                DeviceMutPtr::from_buf(&d_bcast),
+                                lm_head_fp16.byte_add(off * row_bytes),
+                                cnt * row_bytes,
+                                stream,
+                            )?;
+                        }
+                        ops_comm::broadcast(
+                            c,
+                            DeviceMutPtr::from_buf(&d_bcast),
+                            cnt * row_bytes,
+                            owner as i32,
+                            stream,
+                        )?;
+                        h_src_idx.clear();
+                        let j_begin = cur_j;
+                        while cur_j < hot_local && my_hot_ids[cur_j] >= lo && my_hot_ids[cur_j] < hi
+                        {
+                            h_src_idx.push(my_hot_ids[cur_j] - lo);
+                            cur_j += 1;
+                        }
+                        if !h_src_idx.is_empty() {
+                            d_src_idx.copy_from_host_slice(&h_src_idx, stream)?;
+                            ops_tensor::qpn_gather_rows_fp16(
+                                DevicePtr::from_buf(&d_bcast),
+                                DevicePtr::from_buf(&d_src_idx),
+                                d_hot_fp16_base.byte_add(j_begin * row_bytes),
+                                h_src_idx.len() as i32,
+                                sh.hidden_size,
+                                stream,
+                            )?;
+                        }
+                    }
+                    off += cnt;
+                }
             }
         }
 
         let d_hot_ids = sess.alloc_buffer(hot_local * 4)?;
         d_hot_ids.copy_from_host_slice(&my_hot_ids, stream)?;
 
-        let q4_codes = sess.alloc_buffer((hot_local * (sh.hidden_size as usize)) / 2)?;
-        let q4_scales = sess.alloc_buffer(((sh.hidden_size as usize) / 64) * hot_local * 2)?;
+        let q4_codes = sess.alloc_buffer((hot_local * h) / 2)?;
+        let q4_scales = sess.alloc_buffer((h / 64) * hot_local * 2)?;
         ops_linear::int4_qpn4_quant_pack_fp16(
             d_hot_fp16_base.as_const(),
             DeviceMutPtr::from_buf(&q4_codes),
@@ -447,9 +522,11 @@ impl SharedDFlash2Engine {
         )?
         .ok_or_else(|| anyhow::anyhow!("hot QPN8 pack requires valid aligned dims"))?;
         ops_mem::stream_sync(stream)?;
+        drop(temp_hot_fp16);
 
         if sh.host.rank == 0 {
             info!(
+                tp,
                 hot_total = HOT_TOTAL,
                 hot_per_rank = hot_local,
                 "initialized FR-Spec Draft Hot Vocab (QPN4+QPN8, 100% lossless on target)"

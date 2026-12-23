@@ -931,6 +931,7 @@ impl Drop for AbortCoord {
 
 pub struct Comm {
     raw: ffi::OnecatComm,
+    local_p2p: bool,
 }
 
 unsafe impl Send for Comm {}
@@ -949,7 +950,13 @@ impl Comm {
                 raw_comms.as_mut_ptr(),
             )
         })?;
-        Ok(raw_comms.into_iter().map(|raw| Self { raw }).collect())
+        Ok(raw_comms
+            .into_iter()
+            .map(|raw| Self {
+                raw,
+                local_p2p: true,
+            })
+            .collect())
     }
 
     pub fn new(
@@ -981,7 +988,10 @@ impl Comm {
                 &mut raw,
             )
         })?;
-        Ok(Self { raw })
+        Ok(Self {
+            raw,
+            local_p2p: false,
+        })
     }
 
     #[inline]
@@ -1002,6 +1012,14 @@ impl Comm {
     #[inline]
     pub fn has_nvlink_p2p(&self) -> bool {
         unsafe { ffi::onecat_comm_has_nvlink_p2p(self.raw) }
+    }
+
+    /// Returns `true` when this communicator was created via local P2P (NVLink, direct PCIe P2P,
+    /// or SM70 host-mapped zero-copy PCIe LL), where on-device `all_gather`/`broadcast` kernels
+    /// are CUDA-Graph capture safe without host barriers.
+    #[inline]
+    pub fn is_local_p2p(&self) -> bool {
+        self.local_p2p
     }
 
     /// Routes this communicator's all-reduces through the copy engines; see
