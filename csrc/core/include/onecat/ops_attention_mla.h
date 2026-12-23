@@ -149,8 +149,8 @@ typedef struct OnecatMlaTopkLocalDesc {
   int32_t num_rows;
   int32_t score_stride;
   int32_t max_owned_blocks;
-  int32_t page_size_comp;          // 8 or 16 (tokens), or 2 (8-tok blocks when elem_group_size == 8)
-  int32_t ratio;                   // 1 or 2
+  int32_t page_size_comp;          // 4, 8 or 16 (tokens), or 2 (8-tok blocks when elem_group_size == 8)
+  int32_t ratio;                   // 1, 2 or 4 (4: Mode A with elem_group_size 1 only)
   int32_t elem_group_size;         // 1 (tokens) or 8 (8-tok candidate blocks)
   int32_t num_cand_blocks;         // Mode B count (0 in Mode A)
   int32_t topk;                    // 512 or 2048

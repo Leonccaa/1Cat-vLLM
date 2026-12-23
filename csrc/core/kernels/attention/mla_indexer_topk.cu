@@ -1022,9 +1022,17 @@ OnecatStatus onecat_attn_mla_index_topk_local(
   }
   if (desc->num_rows <= 0 || desc->topk <= 0) return ONECAT_OK;
   const bool mode_b = (desc->cand_blocks != nullptr);
+  // A pool of four tokens (ratio 4) only limits the visible columns, which all
+  // three local kernels derive as (pos + 1) / ratio. It is taken for token
+  // scores in Mode A only: no scorer writes Mode B candidate scores or block
+  // maxima (elem_group_size 8) at that ratio, and the kernels map a group of
+  // eight to a block as page_size_comp >> 3, which four pools per block lack.
+  const bool ratio_supported =
+      desc->ratio == 1 || desc->ratio == 2 ||
+      (desc->ratio == 4 && !mode_b && desc->elem_group_size == 1);
   if (!desc->scores_fp16 || !desc->token_to_seq || !desc->positions ||
       (!desc->out_topk_i32 && !desc->out_pairs_u64) ||
-      desc->score_stride <= 0 || (desc->ratio != 1 && desc->ratio != 2) ||
+      desc->score_stride <= 0 || !ratio_supported ||
       (desc->elem_group_size != 1 && desc->elem_group_size != 8) ||
       (!mode_b && (!desc->owned_lb || !desc->owned_counts ||
                    desc->max_owned_blocks <= 0 || desc->page_size_comp <= 0)) ||
