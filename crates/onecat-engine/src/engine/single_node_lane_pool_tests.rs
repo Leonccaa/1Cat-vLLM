@@ -7,7 +7,7 @@ use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, AtomicUsize};
 use std::thread::{self, JoinHandle};
 
-use onecat_plan::{ModelFamily, PrefillLanePlan};
+use onecat_plan::{ModelFamily, PrefillLanePlan, SchedulePolicyKind, SchedulerPolicyConfig};
 use tokio::sync::mpsc::{UnboundedReceiver, unbounded_channel};
 
 use super::super::lane_worker::{LaneAck, LaneCmd, notify_lane_rank_done};
@@ -54,10 +54,15 @@ fn tokenizer() -> Arc<Tokenizer> {
 
 impl Rig {
     fn new(hot: Hot, open: bool) -> Self {
-        Self::with_limit(hot, open, 4)
+        Self::with_limit(hot, open, 4, SchedulePolicyKind::default())
     }
 
-    fn with_limit(hot: Hot, open: bool, max_concurrency: usize) -> Self {
+    fn with_limit(
+        hot: Hot,
+        open: bool,
+        max_concurrency: usize,
+        schedule_policy: SchedulePolicyKind,
+    ) -> Self {
         let mut plan = PrefillLanePlan::resolve(80, 7, 0, 8 << 30, RANKS, true, 8, true);
         plan.min_prompt_tokens = 2048;
         plan.chunk_full = 2048;
@@ -80,7 +85,10 @@ impl Rig {
             dcp_size: 1,
             eos_token_ids: vec![63],
             prefill_lane: Some(plan.clone()),
-            scheduler_policy: Default::default(),
+            scheduler_policy: SchedulerPolicyConfig {
+                schedule_policy,
+                ..Default::default()
+            },
         };
         let hot = match hot {
             Hot::All => BLOCKS,
@@ -521,20 +529,24 @@ fn full_handoff_checks_main_overflow_before_dispatching_another_chunk() {
     assert_eq!(first, 2, "Main must run before another prefill chunk");
 }
 
+/// FCFS keeps the prompts Main has admitted in their order. By default the prompt with the least left
+/// goes first, here the one whose first chunk just came back.
 #[test]
 fn full_handoff_keeps_the_first_admitted_main_prompt_ahead_of_later_arrivals() {
-    let mut rig = Rig::with_limit(Hot::All, false, 8);
-    rig.ask(&[(2816, 8)]);
-    rig.until("full chunk", |r| r.chunks() == 1);
-    rig.ask(&[(2816, 8); 3]);
-    rig.wait_for_admission();
-    rig.ask(&[(1024, 8); 2]);
-    rig.wait_for_admission();
-    rig.open.store(true, Ordering::Release);
-    for (i, len) in [2816, 2816, 2816, 2816, 1024, 1024].into_iter().enumerate() {
-        assert_eq!(rig.wait_end(i), (LENGTH, len, 8));
+    for (policy, want) in [(SchedulePolicyKind::Fcfs, 2), (SchedulePolicyKind::Lpm, 1)] {
+        let mut rig = Rig::with_limit(Hot::All, false, 8, policy);
+        rig.ask(&[(2816, 8)]);
+        rig.until("full chunk", |r| r.chunks() == 1);
+        rig.ask(&[(2816, 8); 3]);
+        rig.wait_for_admission();
+        rig.ask(&[(1024, 8); 2]);
+        rig.wait_for_admission();
+        rig.open.store(true, Ordering::Release);
+        for (i, len) in [2816, 2816, 2816, 2816, 1024, 1024].into_iter().enumerate() {
+            assert_eq!(rig.wait_end(i), (LENGTH, len, 8));
+        }
+        let first = rig.first.load(Ordering::Acquire);
+        rig.finish();
+        assert_eq!(first, want, "{policy:?}");
     }
-    let first = rig.first.load(Ordering::Acquire);
-    rig.finish();
-    assert_eq!(first, 2);
 }
