@@ -61,6 +61,7 @@ struct Case {
   OnecatKvCodec codec;
   float peak;  // multiplies the softmax scale: 1 is flat, 12 puts most weight on a few tokens
   int32_t window = 0;
+  bool holes = false;  // every fifth KV block is missing from the table
 };
 
 struct Problem {
@@ -80,6 +81,7 @@ struct Problem {
     std::iota(perm.begin(), perm.end(), 0);
     std::shuffle(perm.begin(), perm.end(), rng);
     table.assign(perm.begin(), perm.begin() + blocks);
+    for (int32_t b = 2; c.holes && b < blocks; b += 5) table[b] = -1;
     const size_t slots = perm.size() * c.block * c.kv_heads;
     const bool half = c.codec == ONECAT_KV_FP16;
     k.resize(slots * kD * (half ? 2 : 1));
@@ -193,6 +195,10 @@ void exact(OnecatSession s, OnecatStream st, const Case& c, size_t ws_bytes) {
       std::vector<size_t> slot(hi);
       double m = -std::numeric_limits<double>::infinity(), sum = 0.0;
       for (int32_t t = lo; t < hi; ++t) {
+        if (p.table[t / c.block] < 0) {  // no KV there: no weight
+          w[t] = -std::numeric_limits<double>::infinity();
+          continue;
+        }
         slot[t] = (static_cast<size_t>(p.table[t / c.block]) * c.block + t % c.block) * c.kv_heads + h / gqa;
         double dot = 0.0;
         for (int32_t d = 0; d < kD; ++d) dot += __half2float(p.q[at + d]) * p.at(p.k, p.ks, slot[t], d);
@@ -214,8 +220,9 @@ void exact(OnecatSession s, OnecatStream st, const Case& c, size_t ws_bytes) {
   for (int32_t h = 0; h < c.heads; ++h) threads.emplace_back(check_head, h);
   for (auto& t : threads) t.join();
   const double worst = *std::max_element(head_worst.begin(), head_worst.end());
-  std::printf("  exact %-4s q=%-5d kv=%-6d heads=%d/%d block=%-2d window=%-4d peak=%-4.0f ws=%-3zuM max_err=%.2e\n", name(c.codec),
-              c.q_len, c.kv_len, c.heads, c.kv_heads, c.block, c.window, c.peak, ws_bytes >> 20, worst);
+  std::printf("  exact %-4s q=%-5d kv=%-6d heads=%d/%d block=%-2d window=%-4d peak=%-4.0f ws=%-3zuM%s max_err=%.2e\n", name(c.codec),
+              c.q_len, c.kv_len, c.heads, c.kv_heads, c.block, c.window, c.peak, ws_bytes >> 20,
+              c.holes ? " holes" : "", worst);
   CHECK(worst < 2e-3, "wrong answer");
 }
 
@@ -269,20 +276,28 @@ int main(int argc, char** argv) {
       exact(s, st, {900, 5000, 8, 1, 16, codec, peak, 300}, kWs);
       exact(s, st, {40, 700, 8, 2, 16, codec, peak, 2048}, kWs);
       exact(s, st, {2500, 2600, 8, 1, 16, codec, peak, 512}, kWs);
+      // First rows unsplit in full waves, the rest split; then without a workspace to split in.
+      exact(s, st, {1500, 6000, 8, 1, 16, codec, peak}, kWs);
+      exact(s, st, {2100, 9001, 8, 2, 16, codec, peak}, kWs);
+      exact(s, st, {1500, 6000, 8, 1, 16, codec, peak}, 0);
+      exact(s, st, {513, 4700, 8, 1, 16, codec, peak, 0, true}, kWs);
+      exact(s, st, {900, 5000, 8, 2, 16, codec, peak, 300, true}, kWs);
     }
   }
   for (auto codec : {I, F}) {
     if (!part(name(codec))) continue;
-    speed(s, st, {4096, 4096, 8, 1, 16, codec, 4.0f}, kWs, 1.0);
-    speed(s, st, {4096, 32768, 8, 1, 16, codec, 4.0f}, kWs, 1.5);
-    speed(s, st, {4096, 131072, 8, 1, 16, codec, 4.0f}, kWs, 1.5);
-    speed(s, st, {512, 16384, 8, 1, 16, codec, 4.0f}, kWs, 2.0);
+    // The general FP16 path is the much faster paged_attn_prefill_d128_v5.cuh.
+    const bool half = codec == F;
+    speed(s, st, {4096, 4096, 8, 1, 16, codec, 4.0f}, kWs, half ? 0.9 : 2.1);
+    speed(s, st, {4096, 32768, 8, 1, 16, codec, 4.0f}, kWs, half ? 1.1 : 2.7);
+    speed(s, st, {4096, 131072, 8, 1, 16, codec, 4.0f}, kWs, half ? 1.1 : 2.7);
+    speed(s, st, {512, 16384, 8, 1, 16, codec, 4.0f}, kWs, half ? 1.5 : 2.0);
     speed(s, st, {512, 65536, 8, 1, 16, codec, 4.0f}, kWs, 2.0);
     speed(s, st, {512, 282000, 8, 1, 16, codec, 4.0f}, kWs, 2.0);
     speed(s, st, {64, 131072, 8, 1, 16, codec, 4.0f}, kWs, 2.0);
     speed(s, st, {20, 131072, 8, 1, 16, codec, 4.0f}, kWs, 2.0);
-    speed(s, st, {4096, 32768, 8, 1, 16, codec, 4.0f, 2048}, kWs, 1.5);
-    speed(s, st, {512, 32768, 8, 1, 16, codec, 4.0f, 2048}, kWs, 1.0);
+    speed(s, st, {4096, 32768, 8, 1, 16, codec, 4.0f, 2048}, kWs, half ? 0.9 : 1.5);
+    speed(s, st, {512, 32768, 8, 1, 16, codec, 4.0f, 2048}, kWs, half ? 0.9 : 1.0);
   }
   onecat_session_destroy(s);
   std::printf(g_failures ? "FAILED: %d\n" : "all passed\n", g_failures);
