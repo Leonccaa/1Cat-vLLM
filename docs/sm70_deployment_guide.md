@@ -1,6 +1,6 @@
-# 1CatRT 2.0.0 SM70 (Tesla V100) 部署指南
+# 1CatRT V2 SM70 (Tesla V100) 部署指南
 
-本文档面向 **1CatRT 2.0.0（ABI `20302`）**，覆盖基于纯 Rust 2024 单二进制 `onecat` 与预编译 AOT SM70 CUDA 算子库 `lib1cat_sm70.so` 的完整生产部署流程。
+本文档面向 **1CatRT V2**，覆盖基于纯 Rust 2024 单二进制 `onecat` 与预编译 AOT SM70 CUDA 算子库 `lib1cat_sm70.so` 的完整生产部署流程。
 
 > 旧版 Python/PyTorch V1（`vllm serve`）已只读归档至 `release/v1.6` 分支与 `v1.6.1` Tag。V2 无需 Python 运行时、无需 PyTorch、无需配置 `VLLM_SM70_*` 环境变量。
 
@@ -10,7 +10,7 @@
 
 - **GPU**：NVIDIA Tesla V100（SM70，16GB / 32GB，SXM2 NVLink 或 PCIe），驱动支持 CUDA 12.x
 - **构建依赖**（仅源码编译需要）：CUDA Toolkit 12.8（最低 12.0）、CMake >= 3.20、Ninja、Rust `1.95.0`（见 `rust-toolchain.toml`）
-- **配对升级**：`onecat` 与 `lib1cat_sm70.so` 必须同版本配对部署（2.0.0 强制校验 ABI `20302`）
+- **配对升级**：`onecat` 与 `lib1cat_sm70.so` 必须同版本配对部署，启动时强制校验 ABI
 
 启动服务前先运行硬件体检（检查 SM70 型号、显存、ECC、时钟频率与 NVLink 拓扑）：
 
