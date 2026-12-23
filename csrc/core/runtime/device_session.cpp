@@ -57,6 +57,7 @@ struct OnecatSessionImpl {
     onecat::detail::free_mla_topk_mcta_scratch(comm_stream);
     onecat::detail::free_mla_topk_mcta_scratch(copy_stream);
     onecat::detail::free_mla_topk_mcta_scratch(compute_stream);
+    onecat::detail::free_stream_branch(compute_stream);
     if (comm_stream.stream != nullptr) {
       (void)cudaStreamDestroy(comm_stream.stream);
       comm_stream.stream = nullptr;
@@ -153,6 +154,51 @@ void free_mla_topk_mcta_scratch(OnecatStreamImpl& s) noexcept {
     s.mla_topk_part_hist = nullptr;
   }
   s.mla_topk_preallocated = false;
+}
+
+OnecatStatus alloc_stream_branch(OnecatStreamImpl& s) {
+  if (s.branch_stream != nullptr) return ONECAT_OK;
+  ScopedDevice sd(s.device_id);
+  ONECAT_CUDA_CHECK(sd.err);
+  cudaStream_t stream = nullptr;
+  cudaEvent_t fork = nullptr;
+  cudaEvent_t join = nullptr;
+  // The second half runs at the priority of the stream it branches from.
+  int priority = 0;
+  cudaError_t err = cudaStreamGetPriority(s.stream, &priority);
+  if (err == cudaSuccess)
+    err = cudaStreamCreateWithPriority(&stream, cudaStreamNonBlocking,
+                                       priority);
+  if (err == cudaSuccess)
+    err = cudaEventCreateWithFlags(&fork, cudaEventDisableTiming);
+  if (err == cudaSuccess)
+    err = cudaEventCreateWithFlags(&join, cudaEventDisableTiming);
+  if (err != cudaSuccess) {
+    if (join != nullptr) (void)cudaEventDestroy(join);
+    if (fork != nullptr) (void)cudaEventDestroy(fork);
+    if (stream != nullptr) (void)cudaStreamDestroy(stream);
+    return check_cuda(err, __FILE__, __LINE__);
+  }
+  s.branch_stream = stream;
+  s.branch_fork = fork;
+  s.branch_join = join;
+  return ONECAT_OK;
+}
+
+void free_stream_branch(OnecatStreamImpl& s) noexcept {
+  if (s.branch_stream == nullptr) return;
+  ScopedDevice sd(s.device_id);
+  (void)cudaEventDestroy(s.branch_join);
+  (void)cudaEventDestroy(s.branch_fork);
+  (void)cudaStreamDestroy(s.branch_stream);
+  s.branch_stream = nullptr;
+  s.branch_fork = nullptr;
+  s.branch_join = nullptr;
+}
+
+StreamBranch stream_branch(OnecatStream s) {
+  if (s == nullptr) return StreamBranch{nullptr, nullptr, nullptr};
+  return StreamBranch{s->branch_stream, s->branch_fork, s->branch_join};
 }
 
 void unwrap_mla_topk_mcta_scratch(OnecatStream s, uint32_t** out_hist,
@@ -410,6 +456,13 @@ OnecatStatus onecat_session_create(int32_t device_id, OnecatSession* out_sess) {
     return st;
   }
 
+  // The compute stream runs the decode MoE, which forks into a second stream;
+  // the resources exist before any graph capture, like the scratch above.
+  st = onecat::detail::alloc_stream_branch(impl->compute_stream);
+  if (st != ONECAT_OK) {
+    return st;
+  }
+
   *out_sess = impl.release();
   return ONECAT_OK;
 }
@@ -483,6 +536,11 @@ OnecatStatus onecat_stream_create(OnecatSession sess, int32_t high_priority,
     ONECAT_CUDA_CHECK(
         cudaStreamCreateWithFlags(&impl->stream, cudaStreamNonBlocking));
   }
+  OnecatStatus branch_st = onecat::detail::alloc_stream_branch(*impl);
+  if (branch_st != ONECAT_OK) {
+    (void)cudaStreamDestroy(impl->stream);
+    return branch_st;
+  }
 
   *out_stream = impl.release();
   return ONECAT_OK;
@@ -494,6 +552,7 @@ void onecat_stream_destroy(OnecatStream stream) {
   }
   onecat::detail::ScopedDevice sd(stream->device_id);
   onecat::detail::free_mla_topk_mcta_scratch(*stream);
+  onecat::detail::free_stream_branch(*stream);
   if (stream->stream != nullptr) {
     (void)cudaStreamDestroy(stream->stream);
   }

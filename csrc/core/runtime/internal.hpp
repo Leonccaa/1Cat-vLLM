@@ -23,6 +23,13 @@ struct OnecatStreamImpl {
   bool mla_topk_preallocated = false;
   uint32_t* mla_topk_part_hist = nullptr;
   uint32_t* mla_topk_meta = nullptr;
+  // Fork/join resources of this stream (see alloc_stream_branch): either all
+  // three exist or none. Streams that never get them (copy and comm streams,
+  // SM partition streams) cannot branch: a plain second stream would leave a
+  // partition.
+  cudaStream_t branch_stream = nullptr;
+  cudaEvent_t branch_fork = nullptr;
+  cudaEvent_t branch_join = nullptr;
 };
 
 namespace onecat::detail {
@@ -68,6 +75,21 @@ OnecatStatus alloc_mla_topk_mcta_scratch(OnecatStreamImpl& s);
 void free_mla_topk_mcta_scratch(OnecatStreamImpl& s) noexcept;
 void unwrap_mla_topk_mcta_scratch(OnecatStream s, uint32_t** out_hist,
                                   uint32_t** out_meta);
+
+// A second stream plus a fork and a join event for `s`, so one operation can
+// run two independent halves concurrently, also inside CUDA graph capture. They
+// are created together with the stream (never during a capture); a stream is
+// only ever enqueued to by one thread at a time, so they need no lock.
+struct StreamBranch {
+  cudaStream_t stream;
+  cudaEvent_t fork;
+  cudaEvent_t join;
+};
+OnecatStatus alloc_stream_branch(OnecatStreamImpl& s);
+void free_stream_branch(OnecatStreamImpl& s) noexcept;
+// The resources of `s`; `stream` is nullptr when `s` is the default stream
+// (NULL) or has none.
+StreamBranch stream_branch(OnecatStream s);
 
 // One-time init check for ONECAT_DISABLE_NVLINK=1 (simulates PCIe-only topology
 // on NVLink hardware and provides an explicit escape hatch on flaky PCIe/ACS hosts).

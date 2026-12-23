@@ -7,7 +7,10 @@
 // top-8; DeepSeek-V4.1: 384 experts, top-6 and 128 experts, top-3; GLM-5.3: 288 experts, top-8),
 // uniform, skewed onto a few hot experts, and with ids outside the expert range. The group ids, the group offsets and the
 // cursors must be identical; inside one group the selections are placed in the order of an atomic
-// cursor, so their positions are compared sorted. `test_skinny_moe_plan --bench` prints
+// cursor, so their positions are compared sorted. The two-window layout of the grouped forward
+// (first half of the groups at index 0, the rest from the middle of the capacity on) is compared
+// against the same serial plan moved by the host, down to two windows with one group and with none.
+// `test_skinny_moe_plan --bench` prints
 // microseconds per call of both plans (CUDA graph of 100 calls).
 // STRICT HYGIENE: Zero Torch / ATen / c10 / Python. Zero env lookups.
 
@@ -77,7 +80,9 @@ __global__ __launch_bounds__(256, 2) void serial_plan_kernel(
 struct Case {
   const char* model;
   int tokens, experts, top_k;
-  const char* pattern;  // "uniform", "skewed" (a few hot experts), "invalid" (ids outside 0..E)
+  // "uniform", "skewed" (a few hot experts), "invalid" (some ids outside 0..E), "same" (every
+  // selection the same expert), "none" (every id outside 0..E)
+  const char* pattern;
 };
 
 const Case kCases[] = {
@@ -91,6 +96,9 @@ const Case kCases[] = {
     {"glm5.3", 7, 288, 8, "uniform"},   {"glm5.3", 8, 288, 8, "skewed"},
     {"odd", 7, 64, 8, "uniform"},       {"odd", 7, 600, 8, "uniform"},
     {"odd", 33, 1100, 4, "skewed"},     {"odd", 3, 31, 8, "skewed"},
+    {"odd", 1, 31, 1, "uniform"},  // a capacity of one group: one window
+    {"odd", 2, 31, 1, "same"},     // two windows, one group: the second window is empty
+    {"odd", 4, 31, 2, "none"},     // two windows, no group
 };
 
 struct Rng {
@@ -141,6 +149,33 @@ std::vector<int32_t> read_plan(const Plan& p, int S, int E, int max_groups) {
   return all;
 }
 
+// The plan `all` (read_plan layout) laid out as two windows: the first ceil(n / 2) groups stay at
+// index 0, the others move to index `split_at` on, the groups between them are empty (offset =
+// where the second window starts, the total when the second window is empty) and the tail ends at
+// the total.
+std::vector<int32_t> split_windows(const std::vector<int32_t>& all, int S, int E, int max_groups,
+                                   int split_at) {
+  std::vector<int32_t> out = all;
+  const auto gids = out.begin() + S;
+  const auto goff = gids + max_groups;
+  const auto counts = goff + (max_groups + 1);
+  int n = 0;
+  for (int e = 0; e < E; ++e) n += counts[e] >= 0;
+  const int first = (n + 1) / 2;
+  const int total = all[S + max_groups + n];
+  const std::vector<int32_t> ids(all.begin() + S, all.begin() + S + n);
+  const std::vector<int32_t> offsets(all.begin() + S + max_groups,
+                                     all.begin() + S + max_groups + n);
+  for (int g = first; g < max_groups; ++g) gids[g] = 0;
+  const int second_begin = first < n ? offsets[first] : total;
+  for (int g = first; g <= max_groups; ++g) goff[g] = g <= split_at ? second_begin : total;
+  for (int i = first; i < n; ++i) {
+    gids[split_at + i - first] = ids[i];
+    goff[split_at + i - first] = offsets[i];
+  }
+  return out;
+}
+
 template <class Launch>
 float microseconds(cudaStream_t stream, const Launch& launch) {
   cudaGraph_t graph;
@@ -178,29 +213,46 @@ bool run_case(cudaStream_t stream, const Case& c, bool bench) {
   std::vector<int32_t> ids(S);
   const bool skewed = std::strcmp(c.pattern, "skewed") == 0;
   const bool invalid = std::strcmp(c.pattern, "invalid") == 0;
+  const bool same = std::strcmp(c.pattern, "same") == 0;
+  const bool none = std::strcmp(c.pattern, "none") == 0;
   for (int i = 0; i < S; ++i) {
     int32_t e = static_cast<int32_t>(rng.next() % static_cast<uint64_t>(E));
     if (skewed && (rng.next() & 1)) e = e % 5;
     if (invalid && (rng.next() % 5) == 0) e = (rng.next() & 1) ? -1 : E + 3;
+    if (same) e = 7;
+    if (none) e = (i & 1) ? -1 : E + 3;
     ids[i] = e;
   }
   int32_t* d_ids = nullptr;
   CHECK_CU(cudaMalloc(&d_ids, S * sizeof(int32_t)));
   CHECK_CU(cudaMemcpy(d_ids, ids.data(), S * sizeof(int32_t), cudaMemcpyHostToDevice));
-  Plan serial(S, E, max_groups), parallel(S, E, max_groups);
+  Plan serial(S, E, max_groups), parallel(S, E, max_groups), windows(S, E, max_groups);
   const auto run_serial = [&](cudaStream_t s) {
     serial_plan_kernel<<<1, 256, 0, s>>>(d_ids, serial.counts, serial.perm, serial.gids,
                                          serial.goff, S, E, max_groups);
   };
+  // Without a split the plan is the plan of the serial kernel.
   const auto run_parallel = [&](cudaStream_t s) {
     onecat::sm70::skinny_moe_detail::moe_nvfp4_compact_plan_kernel<<<
         1, onecat::sm70::skinny_moe_detail::kPlanThreads, 0, s>>>(
-        d_ids, parallel.counts, parallel.perm, parallel.gids, parallel.goff, S, E, max_groups);
+        d_ids, parallel.counts, parallel.perm, parallel.gids, parallel.goff, S, E, max_groups,
+        onecat::sm70::skinny_moe_detail::PlanLayout::kOneWindow);
   };
+  // The split plan: every plan is laid out as two windows (one group: the second window is empty).
+  // Where the second window starts is worked out here, not read from the kernel's header.
+  const int split_at = (max_groups + 1) / 2;
   run_serial(stream);
   run_parallel(stream);
+  onecat::sm70::skinny_moe_detail::moe_nvfp4_compact_plan_kernel<<<
+      1, onecat::sm70::skinny_moe_detail::kPlanThreads, 0, stream>>>(
+      d_ids, windows.counts, windows.perm, windows.gids, windows.goff, S, E, max_groups,
+      onecat::sm70::skinny_moe_detail::PlanLayout::kTwoWindows);
   CHECK_CU(cudaStreamSynchronize(stream));
-  const bool ok = read_plan(serial, S, E, max_groups) == read_plan(parallel, S, E, max_groups);
+  const std::vector<int32_t> reference = read_plan(serial, S, E, max_groups);
+  const bool unsplit_ok = reference == read_plan(parallel, S, E, max_groups);
+  const bool split_ok = split_windows(reference, S, E, max_groups, split_at) ==
+                        read_plan(windows, S, E, max_groups);
+  const bool ok = unsplit_ok && split_ok;
   if (bench) {
     std::printf("%-7s %-8s M=%-3d E=%-4d top-%d  serial %6.2f us  parallel %6.2f us  %s\n",
                 c.model, c.pattern, c.tokens, E, c.top_k, microseconds(stream, run_serial),
