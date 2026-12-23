@@ -545,7 +545,7 @@ bool test_rope_2d(OnecatSession sess, OnecatStream st) {
 }
 
 // ============================================================================
-// Test 5: Variable-Length Multi-Image Flash SDPA (D = 64, 72, 80, 128, 96)
+// Test 5: Variable-Length Multi-Image Flash SDPA (D = 64, 72, 80, 96, 128)
 // ============================================================================
 
 bool test_varlen_sdpa(OnecatSession sess, OnecatStream st) {
@@ -565,7 +565,15 @@ bool test_varlen_sdpa(OnecatSession sess, OnecatStream st) {
       {"varlen_sdpa(D=72,4imgs_unaligned)", 16, 72, {5, 13, 0, 37, 105}},
       {"varlen_sdpa(D=80,4imgs)", 16, 80, {16, 64, 144, 196}},
       {"varlen_sdpa(D=128,4imgs)", 8, 128, {12, 36, 77, 131}},
-      {"varlen_sdpa_generic(D=96,4imgs)", 8, 96, {7, 25, 41, 63}},
+      {"varlen_sdpa(D=96,4imgs)", 8, 96, {7, 25, 41, 63}},
+      // Long enough for the HMMA kernel (128-row blocks, 64-row key steps):
+      // images that share a block, end inside a step or on its edge, and one
+      // that covers whole blocks.
+      {"varlen_flash(D=64,3imgs)", 4, 64, {129, 64, 320}},
+      {"varlen_flash(D=72,5imgs)", 4, 72, {100, 1, 0, 129, 555}},
+      {"varlen_flash(D=80,2imgs)", 4, 80, {193, 255}},
+      {"varlen_flash(D=96,3imgs)", 4, 96, {77, 128, 387}},
+      {"varlen_flash(D=128,3imgs)", 4, 128, {130, 254, 512}},
   };
 
   for (const auto& tc : cases) {
@@ -665,17 +673,23 @@ bool test_varlen_sdpa(OnecatSession sess, OnecatStream st) {
         (flops / 1e12) / (us * 1e-6));
   }
 
-  // Throughput benchmark on realistic 4-image high-res ViT batch (4 x 576 tok).
-  {
-    const int32_t num_images = 4;
-    const int32_t seq_per_img = 576;
+  // Throughput on realistic ViT batches: four 576-patch images, and one
+  // full-size picture of Qwen, Muse Glimmer and Pixtral.
+  struct Bench {
+    int32_t num_images, seq_per_img, num_heads, head_dim;
+  };
+  for (const Bench& bc : {Bench{4, 576, 16, 72}, Bench{1, 5000, 16, 72},
+                          Bench{1, 12100, 4, 96}, Bench{1, 12100, 4, 128}}) {
+    const int32_t num_images = bc.num_images;
+    const int32_t seq_per_img = bc.seq_per_img;
     const int32_t total_tokens = num_images * seq_per_img;
-    const int32_t num_heads = 16;
-    const int32_t head_dim = 72;
+    const int32_t num_heads = bc.num_heads;
+    const int32_t head_dim = bc.head_dim;
     const float scale = 1.0f / std::sqrt(static_cast<float>(head_dim));
     const size_t elems =
         static_cast<size_t>(total_tokens) * num_heads * head_dim;
-    std::vector<int32_t> cu = {0, 576, 1152, 1728, 2304};
+    std::vector<int32_t> cu(num_images + 1, 0);
+    for (int32_t i = 0; i < num_images; ++i) cu[i + 1] = cu[i] + seq_per_img;
     DevBuf<half> d_q(sess, elems), d_k(sess, elems), d_v(sess, elems),
         d_o(sess, elems);
     DevBuf<int32_t> d_cu(sess, cu.size());
@@ -702,8 +716,9 @@ bool test_varlen_sdpa(OnecatSession sess, OnecatStream st) {
                          static_cast<double>(seq_per_img) * seq_per_img *
                          head_dim;
     std::printf(
-        "[BENCH] varlen_sdpa(4x576 tok, H=16, D=72): %.1f us (%.2f TFLOPS)\n",
-        us, (flops / 1e12) / (us * 1e-6));
+        "[BENCH] varlen_sdpa(%dx%d tok, H=%d, D=%d): %.1f us (%.2f TFLOPS)\n",
+        num_images, seq_per_img, num_heads, head_dim, us,
+        (flops / 1e12) / (us * 1e-6));
   }
   return true;
 }

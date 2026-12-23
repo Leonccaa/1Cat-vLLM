@@ -245,4 +245,13 @@ OnecatStatus launch_dense_flash_sdpa(const __half* q, const __half* k,
   return check_kernel_launch("dense_flash_sdpa_generic_sm86");
 }
 
+// No HMMA kernel for the variable-length ViT attention here yet: the caller
+// keeps its generic one.
+OnecatStatus launch_varlen_flash_sdpa(const __half*, const __half*,
+                                      const __half*, const int32_t*, __half*,
+                                      int32_t, int32_t, int32_t, int32_t,
+                                      float, int32_t, cudaStream_t) {
+  return ONECAT_ERR_UNSUPPORTED;
+}
+
 }  // namespace onecat::vision_detail

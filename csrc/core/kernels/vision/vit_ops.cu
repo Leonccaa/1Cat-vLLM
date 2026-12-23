@@ -16,6 +16,18 @@
 
 #include <cfloat>
 
+namespace onecat::vision_detail {
+
+// HMMA FlashAttention-2 of the architecture backend. ONECAT_ERR_UNSUPPORTED,
+// with nothing launched, when it has no kernel for this head_dim.
+OnecatStatus launch_varlen_flash_sdpa(
+    const __half* q, const __half* k, const __half* v,
+    const int32_t* cu_seqlens, __half* output, int32_t total_tokens,
+    int32_t num_images, int32_t num_heads, int32_t head_dim,
+    float softmax_scale, int32_t cur_dev, cudaStream_t cu);
+
+}  // namespace onecat::vision_detail
+
 namespace {
 
 using onecat::sm70::block_reduce_sum;
@@ -947,6 +959,15 @@ extern "C" OnecatStatus onecat_vision_varlen_sdpa_fp16(
   const auto* vh = static_cast<const half*>(desc->v);
   auto* oh = static_cast<half*>(desc->output);
 
+  // Its blocks take 128 query rows at a time, so very short images (which it
+  // would visit one after another) stay on the 8-row kernels below.
+  constexpr int64_t kFlashMinMeanTokens = 64;
+  if (aligned16 && total_tokens >= kFlashMinMeanTokens * num_images) {
+    const OnecatStatus st = onecat::vision_detail::launch_varlen_flash_sdpa(
+        qh, kh, vh, desc->cu_seqlens, oh, total_tokens, num_images, num_heads,
+        head_dim, scale, onecat::detail::unwrap_stream_device(stream), cu);
+    if (st != ONECAT_ERR_UNSUPPORTED) return st;
+  }
   if (aligned16) {
     if (head_dim == 64) {
       vision_varlen_sdpa_fast_kernel<64><<<grid, 256, 0, cu>>>(
