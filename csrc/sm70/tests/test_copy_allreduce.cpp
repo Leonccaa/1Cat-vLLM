@@ -1,0 +1,750 @@
+// SPDX-License-Identifier: Apache-2.0
+// 1Cat-vLLM 2.0.0 — L1 host-mapped all-reduce on the copy engines (onecat_comm_set_copy_path).
+// Pure C++20 consuming ONLY the pure C ABI headers (onecat/*.h).
+//
+// Registered with ONECAT_DISABLE_NVLINK=1 (CMakeLists.txt), so the two ranks form a host-mapped group
+// on any machine with two GPUs; without a second GPU the test skips (exit code 77).
+#include "onecat/comm.h"
+#include "onecat/runtime.h"
+#include "onecat/types.h"
+
+#include <algorithm>
+#include <atomic>
+#include <chrono>
+#include <cmath>
+#include <cstdint>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <random>
+#include <string>
+#include <thread>
+#include <vector>
+
+namespace {
+
+constexpr int32_t kRanks = 2;
+// Just above 2 MiB, with a size that is no multiple of the 16-byte chunk rounding:
+// 2 MiB + 6 B in FP16, 2 MiB + 4 B in FP32.
+constexpr size_t kFp16Count = (2u * 1024u * 1024u + 6u) / 2u;
+constexpr size_t kFp32Count = (2u * 1024u * 1024u + 4u) / 4u;
+
+int g_failures = 0;
+
+#define EXPECT(cond, msg)                                                       \
+  do {                                                                          \
+    if (!(cond)) {                                                              \
+      std::fprintf(stderr, "[FAIL] %s:%d: %s (last_error='%s')\n", __FILE__,    \
+                   __LINE__, (msg), onecat_last_error());                       \
+      ++g_failures;                                                             \
+      return false;                                                             \
+    }                                                                           \
+  } while (0)
+
+#define EXPECT_OK(expr) EXPECT((expr) == ONECAT_OK, #expr " failed")
+
+size_t elem_bytes(OnecatDtype dtype) { return dtype == ONECAT_DTYPE_FP16 ? 2u : 4u; }
+
+// Value k/64 for the integer k in [-1000, 1000] derived from rank, round and element: the sum of two
+// ranks is exact in FP16 and FP32, so the FP64 reference must match bit for bit.
+float value_of(int32_t rank, int round, size_t i) {
+  const uint32_t h = static_cast<uint32_t>(i) * 2654435761u +
+                     static_cast<uint32_t>(rank) * 40503u +
+                     static_cast<uint32_t>(round) * 9973u;
+  return static_cast<float>(static_cast<int32_t>(h % 2001u) - 1000) / 64.0f;
+}
+
+// IEEE-754 binary16 of a value that is exactly representable (zero or a normal number).
+uint16_t half_of(float f) {
+  if (f == 0.0f) return 0;
+  int e = 0;
+  const float m = std::frexp(std::fabs(f), &e);  // m in [0.5, 1)
+  const uint16_t sign = f < 0.0f ? 0x8000u : 0u;
+  const uint16_t exp = static_cast<uint16_t>(e - 1 + 15);
+  const uint16_t mant = static_cast<uint16_t>((m * 2.0f - 1.0f) * 1024.0f);
+  return static_cast<uint16_t>(sign | (exp << 10) | mant);
+}
+
+float float_of(uint16_t h) {
+  const uint32_t exp = (h >> 10) & 0x1Fu;
+  if (exp == 0) return 0.0f;
+  const float mag = std::ldexp(1.0f + static_cast<float>(h & 0x3FFu) / 1024.0f,
+                               static_cast<int>(exp) - 15);
+  return (h & 0x8000u) ? -mag : mag;
+}
+
+struct Group {
+  OnecatSession sess[kRanks] = {};
+  OnecatComm comm[kRanks] = {};
+  OnecatStream compute[kRanks] = {};
+
+  bool create() {
+    for (int32_t r = 0; r < kRanks; ++r) {
+      EXPECT_OK(onecat_session_create(r, &sess[r]));
+      compute[r] = onecat_session_compute_stream(sess[r]);
+    }
+    EXPECT_OK(onecat_comm_create_local_p2p(sess, kRanks, comm));
+    return true;
+  }
+  void destroy() {
+    for (int32_t r = 0; r < kRanks; ++r) onecat_comm_destroy(comm[r]);
+    for (int32_t r = 0; r < kRanks; ++r) onecat_session_destroy(sess[r]);
+  }
+  bool set_copy_path(bool enabled) {
+    for (int32_t r = 0; r < kRanks; ++r) EXPECT_OK(onecat_comm_set_copy_path(comm[r], enabled));
+    return true;
+  }
+};
+
+// Runs `fn(rank)` on one thread per rank: the copy path meets the ranks on the host.
+bool run_ranks(auto&& fn) {
+  std::atomic<bool> ok{true};
+  std::vector<std::thread> threads;
+  for (int32_t r = 0; r < kRanks; ++r) {
+    threads.emplace_back([&, r]() {
+      if (!fn(r)) ok.store(false);
+    });
+  }
+  for (auto& t : threads) t.join();
+  return ok.load();
+}
+
+// run_ranks for calls where one rank fails alone: a rank that still waits after `seconds` would
+// wait for ever and cannot be joined, so the whole test fails at once.
+bool run_ranks_within(int seconds, auto&& fn) {
+  std::atomic<bool> done{false};
+  std::thread watchdog([&]() {
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(seconds);
+    while (!done.load() && std::chrono::steady_clock::now() < deadline) {
+      std::this_thread::sleep_for(std::chrono::milliseconds(100));
+    }
+    if (!done.load()) {
+      std::fprintf(stderr, "[FAIL] a rank still waits after %d s\n", seconds);
+      std::_Exit(1);
+    }
+  });
+  const bool ok = run_ranks(fn);
+  done.store(true);
+  watchdog.join();
+  return ok;
+}
+
+struct RankBuf {
+  void* dev = nullptr;
+  OnecatDtype dtype = ONECAT_DTYPE_FP16;
+  size_t count = 0;
+  size_t bytes() const { return count * elem_bytes(dtype); }
+};
+
+bool alloc_bufs(const Group& g, RankBuf (&bufs)[kRanks], OnecatDtype dtype, size_t count) {
+  for (int32_t r = 0; r < kRanks; ++r) {
+    bufs[r].dtype = dtype;
+    bufs[r].count = count;
+    EXPECT_OK(onecat_vram_alloc(g.sess[r], bufs[r].bytes(), &bufs[r].dev));
+  }
+  return true;
+}
+
+void free_bufs(const Group& g, RankBuf (&bufs)[kRanks]) {
+  for (int32_t r = 0; r < kRanks; ++r) onecat_vram_free(g.sess[r], bufs[r].dev);
+}
+
+bool upload(const RankBuf& b, const std::vector<uint8_t>& host, OnecatStream stream) {
+  EXPECT_OK(onecat_memcpy_h2d_async(b.dev, host.data(), b.bytes(), stream));
+  EXPECT_OK(onecat_stream_sync(stream));
+  return true;
+}
+
+bool download(const RankBuf& b, std::vector<uint8_t>& host, OnecatStream stream) {
+  host.resize(b.bytes());
+  EXPECT_OK(onecat_memcpy_d2h_async(host.data(), b.dev, b.bytes(), stream));
+  EXPECT_OK(onecat_stream_sync(stream));
+  return true;
+}
+
+// The exact values of `round` for rank `r`.
+std::vector<uint8_t> exact_values(int32_t r, const RankBuf& b, int round) {
+  std::vector<uint8_t> host(b.bytes());
+  for (size_t i = 0; i < b.count; ++i) {
+    const float v = value_of(r, round, i);
+    if (b.dtype == ONECAT_DTYPE_FP16) {
+      const uint16_t h = half_of(v);
+      std::memcpy(host.data() + i * 2, &h, 2);
+    } else {
+      std::memcpy(host.data() + i * 4, &v, 4);
+    }
+  }
+  return host;
+}
+
+bool fill(int32_t r, const RankBuf& b, int round, OnecatStream stream) {
+  return upload(b, exact_values(r, b, round), stream);
+}
+
+// Compares the buffer of rank `r` with the FP64 sum of all ranks' values of `round`.
+bool matches_reference(int32_t r, const RankBuf& b, int round, OnecatStream stream,
+                       const char* what) {
+  std::vector<uint8_t> host;
+  if (!download(b, host, stream)) return false;
+  for (size_t i = 0; i < b.count; ++i) {
+    double ref = 0.0;
+    for (int32_t p = 0; p < kRanks; ++p) ref += static_cast<double>(value_of(p, round, i));
+    double got = 0.0;
+    if (b.dtype == ONECAT_DTYPE_FP16) {
+      uint16_t h = 0;
+      std::memcpy(&h, host.data() + i * 2, 2);
+      got = static_cast<double>(float_of(h));
+    } else {
+      float f = 0.0f;
+      std::memcpy(&f, host.data() + i * 4, 4);
+      got = static_cast<double>(f);
+    }
+    if (got != ref) {
+      std::fprintf(stderr, "[FAIL] %s: rank %d element %zu: got %.9g expected %.9g\n", what, r, i,
+                   got, ref);
+      ++g_failures;
+      return false;
+    }
+  }
+  return true;
+}
+
+enum class Inputs { kRandom, kNonFinite, kNegativeZeros };
+
+// Random bit patterns. kRandom: every finite value (both zeros, subnormals, the largest values
+// whose sum overflows to infinity). kNonFinite: every pattern, and in each group of 16 elements one
+// signed infinity and one NaN with a random payload besides.
+std::vector<uint8_t> random_bits(OnecatDtype dtype, size_t count, Inputs kind, uint32_t seed) {
+  std::mt19937 rng(seed);
+  const bool finite_only = kind == Inputs::kRandom;
+  const bool fp16 = dtype == ONECAT_DTYPE_FP16;
+  const uint32_t sign = fp16 ? 0x8000u : 0x80000000u;
+  const uint32_t exp_all_ones = fp16 ? 0x7C00u : 0x7F800000u;
+  std::vector<uint8_t> host(count * elem_bytes(dtype));
+  for (size_t i = 0; i < count; ++i) {
+    uint32_t bits = 0;
+    do {
+      bits = fp16 ? (rng() & 0xFFFFu) : static_cast<uint32_t>(rng());
+    } while (finite_only && (bits & exp_all_ones) == exp_all_ones);
+    // Every 16th element is a signed zero, so sums of two negative zeros occur.
+    if ((i & 15u) == 0u) bits &= sign;
+    if (!finite_only && (i & 15u) == 1u) bits = (bits & sign) | exp_all_ones;
+    if (!finite_only && (i & 15u) == 2u) bits |= exp_all_ones | 1u;
+    std::memcpy(host.data() + i * elem_bytes(dtype), &bits, elem_bytes(dtype));
+  }
+  return host;
+}
+
+// Every element a negative zero: the one input whose sum depends on where the kernels start it
+// (-0 from rank 0's value, +0 from +0.0f).
+std::vector<uint8_t> negative_zeros(OnecatDtype dtype, size_t count) {
+  std::vector<uint8_t> host(count * elem_bytes(dtype), 0);
+  for (size_t i = 0; i < count; ++i) host[(i + 1) * elem_bytes(dtype) - 1] = 0x80u;
+  return host;
+}
+
+// Whether the copy path takes an in-place all-reduce of `bufs`: it refuses the default stream on
+// every rank, the kernels run on it.
+bool copy_path_takes(const Group& g, RankBuf (&bufs)[kRanks], bool& takes) {
+  std::atomic<int> refused{0};
+  std::atomic<int> ran{0};
+  EXPECT(run_ranks([&](int32_t r) {
+           const OnecatStatus st = onecat_comm_all_reduce(g.comm[r], bufs[r].dev, bufs[r].dev,
+                                                          bufs[r].count, bufs[r].dtype, nullptr);
+           if (st == ONECAT_ERR_UNSUPPORTED &&
+               std::string(onecat_last_error()).find("default stream") != std::string::npos) {
+             refused.fetch_add(1);
+           } else if (st == ONECAT_OK && onecat_session_sync(g.sess[r]) == ONECAT_OK) {
+             ran.fetch_add(1);
+           }
+           return true;
+         }),
+         "routing probe failed");
+  EXPECT(refused.load() == kRanks || ran.load() == kRanks, "the ranks disagree about the route");
+  takes = refused.load() == kRanks;
+  return true;
+}
+
+// The copy path gives the bytes of the kernels for the same inputs, in place, with the buffers
+// `offset` bytes past a 16-byte boundary (0: the vectorised kernel bodies; else the scalar ones).
+bool test_same_bytes_as_kernels(OnecatDtype dtype, size_t count, size_t offset, Inputs kind,
+                                const char* name) {
+  Group g;
+  if (!g.create()) return false;
+  RankBuf alloc[kRanks];
+  EXPECT(alloc_bufs(g, alloc, dtype, count + 16u / elem_bytes(dtype)), "allocation failed");
+  RankBuf bufs[kRanks];
+  std::vector<uint8_t> inputs[kRanks];
+  for (int32_t r = 0; r < kRanks; ++r) {
+    bufs[r] = {static_cast<uint8_t*>(alloc[r].dev) + offset, dtype, count};
+    inputs[r] = kind == Inputs::kNegativeZeros
+                    ? negative_zeros(dtype, count)
+                    : random_bits(dtype, count, kind,
+                                  1234u + static_cast<uint32_t>(r) * 77u +
+                                      static_cast<uint32_t>(count + offset));
+  }
+  std::vector<uint8_t> out[2][kRanks];
+  for (const bool copy : {false, true}) {
+    if (!g.set_copy_path(copy)) return false;
+    bool takes = false;
+    if (!copy_path_takes(g, bufs, takes)) return false;
+    EXPECT(takes == copy, "the copy path must take this all-reduce exactly while it is on");
+    EXPECT(run_ranks([&](int32_t r) {
+             return upload(bufs[r], inputs[r], g.compute[r]) &&
+                    onecat_comm_all_reduce(g.comm[r], bufs[r].dev, bufs[r].dev, count, dtype,
+                                           g.compute[r]) == ONECAT_OK &&
+                    download(bufs[r], out[copy ? 1 : 0][r], g.compute[r]);
+           }),
+           "all-reduce failed");
+  }
+  size_t differing = 0;
+  for (int32_t r = 0; r < kRanks; ++r) {
+    for (size_t i = 0; i < out[0][r].size(); ++i) differing += out[0][r][i] != out[1][r][i];
+  }
+  EXPECT(out[0][0] == out[0][1], "the kernels gave the ranks different bytes");
+  if (differing != 0) {
+    std::fprintf(stderr, "[FAIL] %s: %zu bytes differ between kernels and copy path\n", name,
+                 differing);
+    // The first elements that differ, as bit patterns: both inputs, kernels, copy path.
+    const size_t eb = elem_bytes(dtype);
+    int shown = 0;
+    for (size_t i = 0; i < count && shown < 4; ++i) {
+      if (std::memcmp(out[0][0].data() + i * eb, out[1][0].data() + i * eb, eb) == 0) continue;
+      uint32_t v[4] = {};
+      std::memcpy(&v[0], inputs[0].data() + i * eb, eb);
+      std::memcpy(&v[1], inputs[1].data() + i * eb, eb);
+      std::memcpy(&v[2], out[0][0].data() + i * eb, eb);
+      std::memcpy(&v[3], out[1][0].data() + i * eb, eb);
+      std::fprintf(stderr, "  element %zu: in %08x + %08x, kernels %08x, copy path %08x\n", i,
+                   v[0], v[1], v[2], v[3]);
+      ++shown;
+    }
+    ++g_failures;
+    return false;
+  }
+  free_bufs(g, alloc);
+  g.destroy();
+  std::printf("  [ok] %s: copy path and kernels give the same bytes\n", name);
+  return true;
+}
+
+// The copy path takes the all-reduces from 1 MiB on (kCopyPathMinBytes of the library), in FP16
+// and FP32 alike, and leaves the one element smaller call to the kernels.
+bool test_route_starts_at_one_mib() {
+  constexpr size_t kMinBytes = 1u << 20;
+  Group g;
+  if (!g.create() || !g.set_copy_path(true)) return false;
+  for (const OnecatDtype dtype : {ONECAT_DTYPE_FP16, ONECAT_DTYPE_FP32}) {
+    const size_t at_min = kMinBytes / elem_bytes(dtype);
+    for (const size_t count : {at_min - 1u, at_min}) {
+      RankBuf bufs[kRanks];
+      EXPECT(alloc_bufs(g, bufs, dtype, count), "allocation failed");
+      bool takes = false;
+      if (!copy_path_takes(g, bufs, takes)) return false;
+      EXPECT(takes == (count == at_min), "the copy path must start at 1 MiB");
+      free_bufs(g, bufs);
+    }
+  }
+  g.destroy();
+  std::printf("  [ok] the copy path starts at 1 MiB (FP16, FP32)\n");
+  return true;
+}
+
+// In-place all-reduces of sizes that are no multiple of 8 elements, on two issuing streams per
+// rank that alternate, each with fresh data: the copy path keeps a slot per issuing stream.
+bool test_odd_sizes_and_alternating_streams(OnecatDtype dtype, size_t count, const char* name) {
+  Group g;
+  if (!g.create() || !g.set_copy_path(true)) return false;
+  OnecatStream second[kRanks] = {};
+  RankBuf bufs[kRanks];
+  EXPECT(alloc_bufs(g, bufs, dtype, count), "allocation failed");
+  for (int32_t r = 0; r < kRanks; ++r) EXPECT_OK(onecat_stream_create(g.sess[r], 0, &second[r]));
+  constexpr int kRounds = 8;
+  for (int round = 0; round < kRounds; ++round) {
+    const bool use_second = (round % 2) == 1;
+    EXPECT(run_ranks([&](int32_t r) {
+             const OnecatStream s = use_second ? second[r] : g.compute[r];
+             return fill(r, bufs[r], round, s) &&
+                    onecat_comm_all_reduce(g.comm[r], bufs[r].dev, bufs[r].dev, count, dtype, s) ==
+                        ONECAT_OK &&
+                    matches_reference(r, bufs[r], round, s, name);
+           }),
+           "alternating-stream all-reduce does not match the FP64 reference");
+  }
+  free_bufs(g, bufs);
+  for (int32_t r = 0; r < kRanks; ++r) onecat_stream_destroy(second[r]);
+  g.destroy();
+  std::printf("  [ok] %s: %d in-place rounds on two alternating streams\n", name, kRounds);
+  return true;
+}
+
+// Switching back to the kernels gives the same result as the copy path.
+bool test_switch_off_returns_to_kernels() {
+  Group g;
+  if (!g.create()) return false;
+  RankBuf bufs[kRanks];
+  EXPECT(alloc_bufs(g, bufs, ONECAT_DTYPE_FP16, kFp16Count), "allocation failed");
+  for (const bool copy : {false, true, false}) {
+    if (!g.set_copy_path(copy)) return false;
+    EXPECT(run_ranks([&](int32_t r) {
+             return fill(r, bufs[r], 3, g.compute[r]) &&
+                    onecat_comm_all_reduce(g.comm[r], bufs[r].dev, bufs[r].dev, kFp16Count,
+                                           ONECAT_DTYPE_FP16, g.compute[r]) == ONECAT_OK &&
+                    matches_reference(r, bufs[r], 3, g.compute[r], copy ? "copy" : "kernels");
+           }),
+           "result differs after switching the copy path");
+  }
+  free_bufs(g, bufs);
+  g.destroy();
+  std::printf("  [ok] kernels, copy path and kernels again give the reference\n");
+  return true;
+}
+
+// A graph capture keeps the kernels even with the copy path on, and replays correctly.
+bool test_capture_stays_on_kernels() {
+  Group g;
+  if (!g.create() || !g.set_copy_path(true)) return false;
+  RankBuf bufs[kRanks];
+  EXPECT(alloc_bufs(g, bufs, ONECAT_DTYPE_FP16, kFp16Count), "allocation failed");
+  OnecatGraphCache cache[kRanks] = {};
+  EXPECT(run_ranks([&](int32_t r) {
+           if (onecat_graph_cache_create(g.sess[r], &cache[r]) != ONECAT_OK) return false;
+           if (onecat_graph_begin_capture(cache[r], g.compute[r]) != ONECAT_OK) return false;
+           const OnecatStatus st = onecat_comm_all_reduce(
+               g.comm[r], bufs[r].dev, bufs[r].dev, kFp16Count, ONECAT_DTYPE_FP16, g.compute[r]);
+           const OnecatStatus end = onecat_graph_end_capture(cache[r], 1u, g.compute[r]);
+           return st == ONECAT_OK && end == ONECAT_OK;
+         }),
+         "all-reduce failed inside a graph capture");
+  EXPECT(run_ranks([&](int32_t r) {
+           return fill(r, bufs[r], 5, g.compute[r]) &&
+                  onecat_graph_launch(cache[r], 1u, g.compute[r]) == ONECAT_OK &&
+                  matches_reference(r, bufs[r], 5, g.compute[r], "graph replay");
+         }),
+         "graph replay does not match the FP64 reference");
+  for (int32_t r = 0; r < kRanks; ++r) onecat_graph_cache_destroy(cache[r]);
+  free_bufs(g, bufs);
+  g.destroy();
+  std::printf("  [ok] capture stays on the kernels and replays correctly\n");
+  return true;
+}
+
+// One all-reduce per rank on the given streams; counts the ranks that returned `want` with a last
+// error containing `needle`.
+int count_status(const Group& g, RankBuf (&bufs)[kRanks], const OnecatStream (&streams)[kRanks],
+                 OnecatStatus want, const char* needle) {
+  std::atomic<int> hits{0};
+  (void)run_ranks([&](int32_t r) {
+    const OnecatStatus st = onecat_comm_all_reduce(g.comm[r], bufs[r].dev, bufs[r].dev,
+                                                   bufs[r].count, bufs[r].dtype, streams[r]);
+    if (st == want && std::string(onecat_last_error()).find(needle) != std::string::npos) {
+      hits.fetch_add(1);
+    }
+    if (st == ONECAT_OK) (void)onecat_stream_sync(streams[r]);
+    return true;
+  });
+  return hits.load();
+}
+
+// A rank can issue from four distinct streams for the life of the group; the fifth is refused on
+// every rank and the group stays usable. A failure of one rank alone reaches every rank of the
+// call (none waits for ever). The default stream is refused; length zero needs no stream.
+bool test_stream_slots_and_failures() {
+  Group g;
+  if (!g.create() || !g.set_copy_path(true)) return false;
+  RankBuf bufs[kRanks];
+  EXPECT(alloc_bufs(g, bufs, ONECAT_DTYPE_FP16, kFp16Count), "allocation failed");
+  for (int round = 0; round < 12; ++round) {
+    EXPECT(count_status(g, bufs, g.compute, ONECAT_OK, "") == kRanks,
+           "twelve calls on one stable stream must all succeed");
+  }
+  OnecatStream extra[3][kRanks] = {};
+  for (int s = 0; s < 3; ++s) {
+    for (int32_t r = 0; r < kRanks; ++r) EXPECT_OK(onecat_stream_create(g.sess[r], 0, &extra[s][r]));
+    EXPECT(count_status(g, bufs, extra[s], ONECAT_OK, "") == kRanks,
+           "the second to fourth distinct stream must be accepted");
+  }
+  OnecatStream fifth[kRanks] = {};
+  for (int32_t r = 0; r < kRanks; ++r) EXPECT_OK(onecat_stream_create(g.sess[r], 0, &fifth[r]));
+  EXPECT(count_status(g, bufs, fifth, ONECAT_ERR_UNSUPPORTED, "issuing streams") == kRanks,
+         "the fifth distinct stream must be refused on every rank");
+  EXPECT(count_status(g, bufs, g.compute, ONECAT_OK, "") == kRanks,
+         "a refused call must leave the group usable");
+  // Only rank 1 takes a fifth stream: rank 1 fails, rank 0 must learn it instead of waiting.
+  const OnecatStream one_bad[kRanks] = {g.compute[0], fifth[1]};
+  std::atomic<int> own{0};
+  std::atomic<int> peer{0};
+  (void)run_ranks([&](int32_t r) {
+    const OnecatStatus st = onecat_comm_all_reduce(g.comm[r], bufs[r].dev, bufs[r].dev,
+                                                   kFp16Count, ONECAT_DTYPE_FP16, one_bad[r]);
+    const std::string err = onecat_last_error();
+    if (r == 1 && st == ONECAT_ERR_UNSUPPORTED && err.find("issuing streams") != std::string::npos) {
+      own.fetch_add(1);
+    }
+    if (r == 0 && st == ONECAT_ERR_COMM && err.find("rank 1 of the group failed") != std::string::npos) {
+      peer.fetch_add(1);
+    }
+    return true;
+  });
+  EXPECT(own.load() == 1 && peer.load() == 1,
+         "a failure of rank 1 alone must reach rank 0 as an error");
+  EXPECT(count_status(g, bufs, g.compute, ONECAT_OK, "") == kRanks,
+         "the group must stay usable after a refused call of one rank");
+  const OnecatStream none[kRanks] = {nullptr, nullptr};
+  EXPECT(count_status(g, bufs, none, ONECAT_ERR_UNSUPPORTED, "default stream") == kRanks,
+         "the default stream must be refused on every rank");
+  for (int32_t r = 0; r < kRanks; ++r) {
+    EXPECT_OK(onecat_comm_all_reduce(g.comm[r], bufs[r].dev, bufs[r].dev, 0, ONECAT_DTYPE_FP16,
+                                     nullptr));
+  }
+  EXPECT(onecat_comm_set_copy_path(nullptr, true) == ONECAT_ERR_INVALID_ARG,
+         "NULL comm must be INVALID_ARG");
+  for (int32_t r = 0; r < kRanks; ++r) {
+    for (auto& s : extra) onecat_stream_destroy(s[r]);
+    onecat_stream_destroy(fifth[r]);
+  }
+  free_bufs(g, bufs);
+  g.destroy();
+  std::printf("  [ok] four stream slots, fifth stream and one-rank failure reach every rank\n");
+  return true;
+}
+
+// An all-reduce whose staging does not fit the card fails with ONECAT_ERR_OOM on every rank, and
+// the group goes on with calls that fit.
+bool test_too_large_for_the_staging() {
+  Group g;
+  if (!g.create() || !g.set_copy_path(true)) return false;
+  OnecatDeviceInfo info[kRanks] = {};
+  size_t big_bytes = SIZE_MAX;
+  for (int32_t r = 0; r < kRanks; ++r) {
+    EXPECT_OK(onecat_device_query(r, &info[r]));
+    big_bytes = std::min<size_t>(big_bytes, info[r].free_vram_bytes / 5u * 3u);
+  }
+  // The staging holds kRanks copies, more than is left beside the input.
+  RankBuf big[kRanks];
+  EXPECT(alloc_bufs(g, big, ONECAT_DTYPE_FP16, big_bytes / 2u), "allocation of the input failed");
+  std::atomic<int> oom{0};
+  (void)run_ranks([&](int32_t r) {
+    const OnecatStatus st = onecat_comm_all_reduce(g.comm[r], big[r].dev, big[r].dev, big[r].count,
+                                                   ONECAT_DTYPE_FP16, g.compute[r]);
+    if (st == ONECAT_ERR_OOM &&
+        std::string(onecat_last_error()).find("cudaMalloc(stage)") != std::string::npos) {
+      oom.fetch_add(1);
+    }
+    return true;
+  });
+  free_bufs(g, big);
+  EXPECT(oom.load() == kRanks, "staging that does not fit must be ONECAT_ERR_OOM on every rank");
+  RankBuf bufs[kRanks];
+  EXPECT(alloc_bufs(g, bufs, ONECAT_DTYPE_FP16, kFp16Count), "allocation failed");
+  EXPECT(run_ranks([&](int32_t r) {
+           return fill(r, bufs[r], 7, g.compute[r]) &&
+                  onecat_comm_all_reduce(g.comm[r], bufs[r].dev, bufs[r].dev, kFp16Count,
+                                         ONECAT_DTYPE_FP16, g.compute[r]) == ONECAT_OK &&
+                  matches_reference(r, bufs[r], 7, g.compute[r], "after OOM");
+         }),
+         "a call that fits must succeed after the failed one");
+  free_bufs(g, bufs);
+  g.destroy();
+  std::printf("  [ok] staging of %.1f GiB per rank refused with ONECAT_ERR_OOM, group goes on\n",
+              static_cast<double>(big_bytes) * kRanks / (1024.0 * 1024.0 * 1024.0));
+  return true;
+}
+
+// The host and staging buffers of a slot grow with the largest call so far, behind the first
+// rendezvous. Four calls of changing size are issued back to back on one stream without a host
+// wait in between, so the growing calls find the copies of the call before them still queued.
+bool test_changing_sizes_back_to_back() {
+  const size_t counts[] = {kFp16Count, 3u * 1024u * 1024u / 2u, kFp16Count, 5u * 1024u * 1024u / 2u};
+  constexpr int kCalls = 4;
+  constexpr int kPasses = 4;
+  for (int pass = 0; pass < kPasses; ++pass) {
+    Group g;
+    if (!g.create() || !g.set_copy_path(true)) return false;
+    RankBuf bufs[kCalls][kRanks];
+    for (int k = 0; k < kCalls; ++k) {
+      EXPECT(alloc_bufs(g, bufs[k], ONECAT_DTYPE_FP16, counts[k]), "allocation failed");
+    }
+    EXPECT(run_ranks([&](int32_t r) {
+             for (int k = 0; k < kCalls; ++k) {
+               if (!fill(r, bufs[k][r], 20 + k, g.compute[r])) return false;
+             }
+             for (int k = 0; k < kCalls; ++k) {
+               if (onecat_comm_all_reduce(g.comm[r], bufs[k][r].dev, bufs[k][r].dev, counts[k],
+                                          ONECAT_DTYPE_FP16, g.compute[r]) != ONECAT_OK) {
+                 return false;
+               }
+             }
+             for (int k = 0; k < kCalls; ++k) {
+               if (!matches_reference(r, bufs[k][r], 20 + k, g.compute[r], "changing sizes")) {
+                 return false;
+               }
+             }
+             return true;
+           }),
+           "calls of changing size do not match the FP64 reference");
+    for (int k = 0; k < kCalls; ++k) free_bufs(g, bufs[k]);
+    g.destroy();
+  }
+  std::printf("  [ok] 2 MiB + 6 B, 3 MiB, 2 MiB + 6 B, 5 MiB back to back, %d fresh groups\n", kPasses);
+  return true;
+}
+
+// Two groups on the same devices on the copy path at once: first one thread per rank issues the
+// two groups alternately, then one thread per rank and group issues concurrently.
+bool test_two_groups() {
+  Group a;
+  Group b;
+  if (!a.create() || !b.create() || !a.set_copy_path(true) || !b.set_copy_path(true)) return false;
+  RankBuf bufs_a[kRanks];
+  RankBuf bufs_b[kRanks];
+  EXPECT(alloc_bufs(a, bufs_a, ONECAT_DTYPE_FP16, kFp16Count), "allocation failed");
+  EXPECT(alloc_bufs(b, bufs_b, ONECAT_DTYPE_FP32, kFp32Count), "allocation failed");
+  constexpr int kRounds = 6;
+  for (int round = 0; round < kRounds; ++round) {
+    EXPECT(run_ranks([&](int32_t r) {
+             return fill(r, bufs_a[r], 40 + round, a.compute[r]) &&
+                    fill(r, bufs_b[r], 60 + round, b.compute[r]) &&
+                    onecat_comm_all_reduce(a.comm[r], bufs_a[r].dev, bufs_a[r].dev, kFp16Count,
+                                           ONECAT_DTYPE_FP16, a.compute[r]) == ONECAT_OK &&
+                    onecat_comm_all_reduce(b.comm[r], bufs_b[r].dev, bufs_b[r].dev, kFp32Count,
+                                           ONECAT_DTYPE_FP32, b.compute[r]) == ONECAT_OK &&
+                    matches_reference(r, bufs_a[r], 40 + round, a.compute[r], "group A") &&
+                    matches_reference(r, bufs_b[r], 60 + round, b.compute[r], "group B");
+           }),
+           "two groups issued from one thread per rank do not match the FP64 reference");
+  }
+  for (int round = 0; round < kRounds; ++round) {
+    std::atomic<bool> ok_a{true};
+    std::atomic<bool> ok_b{true};
+    std::thread group_a([&]() {
+      ok_a = run_ranks([&](int32_t r) {
+        return fill(r, bufs_a[r], 80 + round, a.compute[r]) &&
+               onecat_comm_all_reduce(a.comm[r], bufs_a[r].dev, bufs_a[r].dev, kFp16Count,
+                                      ONECAT_DTYPE_FP16, a.compute[r]) == ONECAT_OK &&
+               matches_reference(r, bufs_a[r], 80 + round, a.compute[r], "group A concurrent");
+      });
+    });
+    std::thread group_b([&]() {
+      ok_b = run_ranks([&](int32_t r) {
+        return fill(r, bufs_b[r], 100 + round, b.compute[r]) &&
+               onecat_comm_all_reduce(b.comm[r], bufs_b[r].dev, bufs_b[r].dev, kFp32Count,
+                                      ONECAT_DTYPE_FP32, b.compute[r]) == ONECAT_OK &&
+               matches_reference(r, bufs_b[r], 100 + round, b.compute[r], "group B concurrent");
+      });
+    });
+    group_a.join();
+    group_b.join();
+    EXPECT(ok_a.load() && ok_b.load(), "two groups issued concurrently do not match the reference");
+  }
+  free_bufs(a, bufs_a);
+  free_bufs(b, bufs_b);
+  b.destroy();
+  a.destroy();
+  std::printf("  [ok] two groups on the copy path, alternating and concurrent, %d rounds each\n",
+              kRounds);
+  return true;
+}
+
+// Only rank 0 issues on the default stream: it is refused at the first rendezvous, so rank 1
+// returns an error instead of waiting for ever, and the group goes on.
+bool test_default_stream_on_one_rank() {
+  Group g;
+  if (!g.create() || !g.set_copy_path(true)) return false;
+  RankBuf bufs[kRanks];
+  EXPECT(alloc_bufs(g, bufs, ONECAT_DTYPE_FP16, kFp16Count), "allocation failed");
+  const OnecatStream one_default[kRanks] = {nullptr, g.compute[1]};
+  std::atomic<int> own{0};
+  std::atomic<int> peer{0};
+  (void)run_ranks_within(60, [&](int32_t r) {
+    const OnecatStatus st = onecat_comm_all_reduce(g.comm[r], bufs[r].dev, bufs[r].dev,
+                                                   kFp16Count, ONECAT_DTYPE_FP16, one_default[r]);
+    const std::string err = onecat_last_error();
+    if (r == 0 && st == ONECAT_ERR_UNSUPPORTED && err.find("default stream") != std::string::npos) {
+      own.fetch_add(1);
+    }
+    if (r == 1 && st == ONECAT_ERR_COMM && err.find("rank 0 of the group failed") != std::string::npos) {
+      peer.fetch_add(1);
+    }
+    return true;
+  });
+  EXPECT(own.load() == 1 && peer.load() == 1,
+         "the default stream on rank 0 alone must reach rank 1 as an error");
+  EXPECT(count_status(g, bufs, g.compute, ONECAT_OK, "") == kRanks,
+         "the group must stay usable after the default stream on one rank");
+  free_bufs(g, bufs);
+  g.destroy();
+  std::printf("  [ok] the default stream on one rank reaches the other rank as an error\n");
+  return true;
+}
+
+// A single-GPU communicator has no copy path and says so.
+bool test_single_gpu_refuses() {
+  OnecatSession sess = nullptr;
+  OnecatComm comm = nullptr;
+  EXPECT_OK(onecat_session_create(0, &sess));
+  EXPECT_OK(onecat_comm_create_local_p2p(&sess, 1, &comm));
+  EXPECT(onecat_comm_set_copy_path(comm, true) == ONECAT_ERR_UNSUPPORTED &&
+             std::string(onecat_last_error()).find("host-mapped") != std::string::npos,
+         "a single-GPU communicator must refuse the copy path");
+  onecat_comm_destroy(comm);
+  onecat_session_destroy(sess);
+  std::printf("  [ok] a single-GPU communicator refuses the copy path\n");
+  return true;
+}
+
+}  // namespace
+
+int main() {
+  std::printf("=== 1Cat-vLLM 2.0.0 L1 host-mapped copy-path all-reduce ===\n");
+  int32_t dev_count = 0;
+  if (onecat_device_count(&dev_count) != ONECAT_OK || dev_count < kRanks) {
+    std::printf("[SKIP] needs %d CUDA devices, found %d\n", kRanks, dev_count);
+    return 77;
+  }
+  bool ok = true;
+  ok = ok && test_route_starts_at_one_mib();
+  // Random bit patterns: whole vector bodies, several 16 MiB kernel chunks, scalar tails.
+  constexpr Inputs kRand = Inputs::kRandom;
+  constexpr Inputs kNegZero = Inputs::kNegativeZeros;
+  constexpr auto kF16 = ONECAT_DTYPE_FP16;
+  constexpr auto kF32 = ONECAT_DTYPE_FP32;
+  ok = ok && test_same_bytes_as_kernels(kF16, 4194312u, 0u, kRand, "FP16 8 MiB + 16 B");
+  ok = ok && test_same_bytes_as_kernels(kF16, 10485765u, 0u, kRand, "FP16 20 MiB + 10 B");
+  ok = ok && test_same_bytes_as_kernels(kF32, 3145731u, 0u, kRand, "FP32 12 MiB + 12 B");
+  ok = ok && test_same_bytes_as_kernels(kF16, 524293u, 0u, kRand, "FP16 1 MiB + 10 B");
+  ok = ok && test_same_bytes_as_kernels(kF32, 262147u, 0u, kRand, "FP32 1 MiB + 12 B");
+  ok = ok && test_same_bytes_as_kernels(kF16, 524293u, 2u, kRand, "FP16 1 MiB + 10 B, unaligned");
+  ok = ok && test_same_bytes_as_kernels(kF32, 262147u, 4u, kRand, "FP32 1 MiB + 12 B, unaligned");
+  ok = ok && test_same_bytes_as_kernels(kF16, 10485765u, 2u, kRand, "FP16 20 MiB + 10 B, unaligned");
+  // Infinities and NaNs with random payloads, aligned and unaligned.
+  constexpr Inputs kNonFin = Inputs::kNonFinite;
+  ok = ok && test_same_bytes_as_kernels(kF16, 4194312u, 0u, kNonFin, "Inf/NaN FP16 8 MiB + 16 B");
+  ok = ok && test_same_bytes_as_kernels(kF16, 524293u, 2u, kNonFin, "Inf/NaN FP16 1 MiB, unaligned");
+  ok = ok && test_same_bytes_as_kernels(kF32, 3145731u, 0u, kNonFin, "Inf/NaN FP32 12 MiB + 12 B");
+  ok = ok && test_same_bytes_as_kernels(kF32, 262147u, 4u, kNonFin, "Inf/NaN FP32 1 MiB, unaligned");
+  // Only negative zeros, in every body: vectorised and tail (5 FP16 / 3 FP32 elements), aligned
+  // and unaligned, one and two kernel chunks.
+  ok = ok && test_same_bytes_as_kernels(kF16, 524293u, 0u, kNegZero, "-0 FP16 1 MiB + 10 B");
+  ok = ok && test_same_bytes_as_kernels(kF16, 524293u, 2u, kNegZero, "-0 FP16 1 MiB, unaligned");
+  ok = ok && test_same_bytes_as_kernels(kF32, 262147u, 0u, kNegZero, "-0 FP32 1 MiB + 12 B");
+  ok = ok && test_same_bytes_as_kernels(kF32, 262147u, 4u, kNegZero, "-0 FP32 1 MiB, unaligned");
+  ok = ok && test_same_bytes_as_kernels(kF16, 10485765u, 0u, kNegZero, "-0 FP16 20 MiB + 10 B");
+  ok = ok && test_same_bytes_as_kernels(kF32, 5242883u, 4u, kNegZero, "-0 FP32 20 MiB + 12 B, unaligned");
+  ok = ok && test_odd_sizes_and_alternating_streams(ONECAT_DTYPE_FP16, kFp16Count, "FP16 2 MiB + 6 B");
+  ok = ok && test_odd_sizes_and_alternating_streams(ONECAT_DTYPE_FP32, kFp32Count, "FP32 2 MiB + 4 B");
+  ok = ok && test_switch_off_returns_to_kernels();
+  ok = ok && test_capture_stays_on_kernels();
+  ok = ok && test_stream_slots_and_failures();
+  ok = ok && test_default_stream_on_one_rank();
+  ok = ok && test_too_large_for_the_staging();
+  ok = ok && test_changing_sizes_back_to_back();
+  ok = ok && test_two_groups();
+  ok = ok && test_single_gpu_refuses();
+  if (!ok || g_failures > 0) {
+    std::fprintf(stderr, "=== FAILED (%d failure(s)) ===\n", g_failures);
+    return 1;
+  }
+  std::printf("=== ALL COPY-PATH ALL-REDUCE TESTS PASSED ===\n");
+  return 0;
+}

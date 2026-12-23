@@ -172,6 +172,12 @@ onecat_add_test_if_exists(test_dsa_indexer_prep "tests/test_dsa_indexer_prep")
 onecat_add_test_if_exists(test_wave10_megafused "tests/test_wave10_megafused")
 onecat_add_test_if_exists(test_wave10c_tp8_sharded "tests/test_wave10c_tp8_sharded")
 onecat_add_test_if_exists(test_tp8_bridge8_pruned "tests/test_tp8_bridge8_pruned")
+# Host-mapped group on any machine with two GPUs: the copy path only exists there.
+onecat_add_test_if_exists(test_copy_allreduce "tests/test_copy_allreduce")
+if(TEST test_copy_allreduce)
+  set_tests_properties(test_copy_allreduce PROPERTIES
+    ENVIRONMENT "ONECAT_DISABLE_NVLINK=1" SKIP_RETURN_CODE 77)
+endif()
 onecat_add_test_if_exists(test_comm_allgather_stress "tests/test_comm_allgather_stress")
 if(TEST test_comm_allgather_stress)
   set_tests_properties(test_comm_allgather_stress PROPERTIES SKIP_RETURN_CODE 77)
@@ -179,6 +185,15 @@ endif()
 onecat_add_test_if_exists(test_fp16_gemm_accuracy "tests/test_fp16_gemm_accuracy")
 onecat_add_test_if_exists(test_fp8_block_prefill_accuracy "tests/test_fp8_block_prefill_accuracy")
 onecat_add_test_if_exists(test_moe_nvfp4_group_split "tests/test_moe_nvfp4_group_split")
+
+# Benchmark (not a CTest): all-reduce of a host-mapped pair on the kernels and on the copy path.
+if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/bench_copy_allreduce.cpp")
+  add_executable(bench_copy_allreduce tests/bench_copy_allreduce.cpp)
+  target_include_directories(bench_copy_allreduce PRIVATE "${ONECAT_CORE_DIR}/include")
+  target_compile_options(bench_copy_allreduce PRIVATE -O3)
+  set_target_properties(bench_copy_allreduce PROPERTIES BUILD_RPATH "\$ORIGIN")
+  target_link_libraries(bench_copy_allreduce PRIVATE 1cat_sm70 pthread)
+endif()
 
 if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/bench_local_topk.cu")
   add_executable(bench_local_topk tests/bench_local_topk.cu)

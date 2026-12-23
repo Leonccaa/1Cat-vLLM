@@ -40,6 +40,20 @@ int32_t onecat_comm_world_size(OnecatComm comm);
 // NVLink fast-path eligibility. Direct PCIe transport returns false.
 bool onecat_comm_has_nvlink_p2p(OnecatComm comm);
 
+// Routes the large all-reduces of a host-mapped group (no peer access) through the copy engines
+// instead of the SM kernels: pinned host staging in chunks, a small summing kernel, the same bytes.
+// The SMs stay free for another stream. It takes the calls from a minimum size on (where it was
+// measured faster than the kernels); smaller and graph-captured all-reduces keep the kernels.
+// Per communicator, off by default; every rank of the group switches it at the same point of its
+// call sequence. An all-reduce on the copy path needs a non-default stream and at most 4 distinct
+// issuing streams per rank and group; every rank calls it from its own thread, as the ranks meet
+// on the host. Switch, size and graph capture must be alike on all ranks of a call, as each rank
+// picks the route alone. A failure of one rank inside the call, the default stream included, is
+// returned by every rank of the call; after a failure at a point where peers may already read a
+// rank's staging, the group refuses the copy path.
+// ONECAT_ERR_UNSUPPORTED on a group that is not host-mapped (peer access, NVLink, NCCL, one GPU).
+OnecatStatus onecat_comm_set_copy_path(OnecatComm comm, bool enabled);
+
 // High-speed NVLink P2P / NCCL AllReduce (sum) in FP16 or FP32.
 OnecatStatus onecat_comm_all_reduce(OnecatComm comm, const void* send_buf,
                                     void* recv_buf, size_t count,

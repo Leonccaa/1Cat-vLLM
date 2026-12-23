@@ -1000,6 +1000,12 @@ impl Comm {
         unsafe { ffi::onecat_comm_has_nvlink_p2p(self.raw) }
     }
 
+    /// Routes this communicator's all-reduces through the copy engines; see
+    /// `onecat_comm_set_copy_path`. Every rank of the group switches at the same point.
+    pub fn set_copy_path(&self, enabled: bool) -> Result<()> {
+        check(unsafe { ffi::onecat_comm_set_copy_path(self.raw, enabled) })
+    }
+
     /// # Safety
     /// `send_buf` and `recv_buf` must point to valid device buffers of `count` elements of `dtype`.
     pub unsafe fn all_reduce(

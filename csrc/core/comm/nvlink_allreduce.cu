@@ -3,6 +3,7 @@
 // 1Cat-vLLM 2.0.0 — L1 Full-Mesh NVLink P2P AllReduce (1-Shot & RS+AG) & AllGather (SM70).
 // SILICON HYGIENE: Zero local-memory spill (lmem == 0), <= 64 regs, 100% AOT sm_70.
 #include "comm/nvlink_comm_common.cuh"
+#include "comm/rs_ag_order.cuh"
 
 namespace onecat::comm {
 
@@ -1170,15 +1171,21 @@ OnecatStatus p2p_all_reduce(OnecatComm comm, const void* send_buf,
 
   detail::ScopedDevice sd(comm->device_id);
   ONECAT_CUDA_CHECK(sd.err);
+  bool copy_path = false;
+  const OnecatStatus route =
+      p2p_copy_path_route(comm, count * dtype_element_bytes(dtype), stream, &copy_path);
+  if (route != ONECAT_OK) return route;
+  if (copy_path) {
+    return p2p_all_reduce_host_copy(comm, send_buf, recv_buf, count, dtype,
+                                    stream);
+  }
 
   cudaStream_t cu_stream = detail::unwrap_stream(stream);
   const P2PDevTable* tbl = g.dev_tables[comm->rank];
   const int self = comm->rank;
   const int W = g.world_size;
 
-  const bool ptrs_vec16 = (((reinterpret_cast<uintptr_t>(send_buf) |
-                             reinterpret_cast<uintptr_t>(recv_buf)) &
-                            15u) == 0u);
+  const bool ptrs_vec16 = rs_ag_vectorised(send_buf, recv_buf);
   const size_t total_bytes =
       count * ((dtype == ONECAT_DTYPE_FP16) ? sizeof(__half) : sizeof(float));
 
@@ -1216,7 +1223,7 @@ OnecatStatus p2p_all_reduce(OnecatComm comm, const void* send_buf,
     return ONECAT_OK;
   }
 
-  if (count <= kOneShotMaxElems) {
+  if (!rs_ag_serves(count)) {
     if (dtype == ONECAT_DTYPE_FP16) {
       const int blocks = choose_ar_blocks(count, ptrs_vec16 ? 8 : 1);
       if (ptrs_vec16) {

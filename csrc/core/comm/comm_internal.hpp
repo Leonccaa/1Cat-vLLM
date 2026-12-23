@@ -49,6 +49,14 @@ OnecatStatus p2p_all_reduce(OnecatComm comm, const void* send_buf,
                             void* recv_buf, size_t count, OnecatDtype dtype,
                             OnecatStream stream);
 
+// Copy path of host-mapped groups (nvlink_copy_allreduce.cu); both run with the rank's device
+// current. Sets `*take` when `p2p_all_reduce` hands this call to `p2p_all_reduce_host_copy`.
+OnecatStatus p2p_copy_path_route(OnecatComm comm, size_t bytes,
+                                 OnecatStream stream, bool* take);
+OnecatStatus p2p_all_reduce_host_copy(OnecatComm comm, const void* send_buf,
+                                      void* recv_buf, size_t count,
+                                      OnecatDtype dtype, OnecatStream stream);
+
 OnecatStatus p2p_broadcast(OnecatComm comm, void* buf, size_t nbytes,
                            int32_t root_rank, OnecatStream stream);
 

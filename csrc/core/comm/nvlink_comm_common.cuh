@@ -131,6 +131,91 @@ struct PairMailbox {
   cudaEvent_t done_ev = nullptr;
 };
 
+// Host rendezvous of the copy path that also agrees on success: a rank that failed still arrives,
+// so every rank learns of the failure at the same rendezvous and none waits for ever.
+struct AgreeingBarrier {
+  std::mutex mu;
+  std::condition_variable cv;
+  int32_t arrived = 0;
+  uint64_t generation = 0;
+  int32_t round_failed_rank = -1;  // lowest failed rank of the open round, -1 if none
+  int32_t last_failed_rank = -1;   // the same for the last completed round
+
+  // Returns -1 if every rank arrived with `ok`, else the lowest rank that did not.
+  int32_t arrive_and_agree(int32_t world_size, int32_t rank, bool ok) {
+    std::unique_lock<std::mutex> lk(mu);
+    const uint64_t my_gen = generation;
+    if (!ok && (round_failed_rank < 0 || rank < round_failed_rank)) {
+      round_failed_rank = rank;
+    }
+    if (++arrived == world_size) {
+      arrived = 0;
+      last_failed_rank = round_failed_rank;
+      round_failed_rank = -1;
+      ++generation;
+      cv.notify_all();
+    } else {
+      cv.wait(lk, [&]() { return generation != my_gen; });
+    }
+    // The next round cannot complete before this rank arrives at it, so the value is this round's.
+    return last_failed_rank;
+  }
+};
+
+// Copy path of the host-mapped all-reduce (`onecat_comm_set_copy_path`, nvlink_copy_allreduce.cu):
+// the input of every rank goes device -> pinned host -> every peer's device in chunks on two helper
+// streams per slot, on the copy engines, and a small kernel sums the stacked copies. A slot belongs
+// to one issuing stream of a rank for the life of the group.
+struct CopyPath {
+  static constexpr int32_t kMaxStreams = 4;
+  static constexpr int32_t kChunks = 16;
+  // Helper streams and events of a slot: all of them exist or none.
+  struct Handles {
+    cudaStream_t d2h = nullptr;
+    cudaStream_t h2d = nullptr;
+    cudaEvent_t in_ev = nullptr;
+    cudaEvent_t chunk_ev[kChunks] = {};  // chunk is in the host buffer
+    cudaEvent_t done_ev = nullptr;       // every peer chunk is on the device
+
+    // The caller has made the rank's device current.
+    void destroy() {
+      if (d2h) (void)cudaStreamDestroy(d2h);
+      if (h2d) (void)cudaStreamDestroy(h2d);
+      if (in_ev) (void)cudaEventDestroy(in_ev);
+      if (done_ev) (void)cudaEventDestroy(done_ev);
+      for (cudaEvent_t ev : chunk_ev) {
+        if (ev) (void)cudaEventDestroy(ev);
+      }
+      *this = Handles{};
+    }
+  };
+  struct Slot {
+    cudaStream_t issuing = nullptr;
+    void* stage = nullptr;  // [world_size][bytes] on the rank's device, input of the reduction
+    size_t stage_bytes = 0;
+    void* host = nullptr;  // pinned copy of the rank's input that the peers read
+    size_t host_bytes = 0;
+    Handles handles;
+  };
+  Slot slot[kMaxStreams][kMaxP2PRanks];
+  const Slot* published[kMaxP2PRanks] = {};  // slot each rank uses in the current call
+  bool enabled[kMaxP2PRanks] = {};
+  // Set by every rank once a call failed after the peers may have queued copies that read its host
+  // buffer: later calls refuse the copy path instead of reusing buffers those copies may still read.
+  bool failed[kMaxP2PRanks] = {};
+  AgreeingBarrier barrier;
+
+  // Frees what rank `r` created; the caller has made its device current.
+  void release_rank(int32_t r) {
+    for (int32_t st = 0; st < kMaxStreams; ++st) {
+      Slot& s = slot[st][r];
+      if (s.stage) (void)cudaFree(s.stage);
+      if (s.host) (void)cudaFreeHost(s.host);
+      s.handles.destroy();
+    }
+  }
+};
+
 struct P2PGroup {
   int32_t world_size = 0;
   bool all_p2p = false;
@@ -177,6 +262,9 @@ struct P2PGroup {
   size_t bcast_nbytes = 0;
   cudaEvent_t bcast_ready_ev[2][kMaxP2PRanks] = {};
   cudaEvent_t bcast_done_ev[2][kMaxP2PRanks] = {};
+
+  // Copy-engine all-reduce of a host-mapped group; empty until a rank switches it on.
+  CopyPath copy_path;
 
   // AllGather & Direct-P2P pointer exchange coordination + graph-safe cache.
   struct P2pPtrPairCache {
@@ -245,6 +333,7 @@ struct P2PGroup {
       if (sh_ll_seq[r]) (void)cudaFree(sh_ll_seq[r]);
       if (dev_tables[r]) (void)cudaFree(dev_tables[r]);
       if (fallback_stage[r]) (void)cudaFree(fallback_stage[r]);
+      copy_path.release_rank(r);
       for (int32_t p = 0; p < world_size; ++p) {
         if (mailboxes[r][p].ready_ev) {
           (void)cudaEventDestroy(mailboxes[r][p].ready_ev);
