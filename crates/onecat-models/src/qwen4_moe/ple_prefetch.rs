@@ -15,6 +15,8 @@ use onecat_ops::mem as ops_mem;
 use onecat_ops::mem::{MmapReadOnly, decode_fp8_row_lut, prefetch_t0};
 use tracing::info;
 
+use super::ple_lock::lock_table_early;
+
 const PLE_WARM_CHUNK_BYTES: usize = 64 * 1024 * 1024;
 const PLE_WARM_READ_SLICE: usize = 1024 * 1024;
 const PLE_YIELD_POLL_INTERVAL: Duration = Duration::from_millis(2);
@@ -667,13 +669,15 @@ pub(crate) fn start_ple_prefetch_if_cold(path: &Path, mmap: &MmapReadOnly) {
 }
 
 /// Starts asynchronous multi-threaded PLE page-cache warm-up before `WeightArena` loading
-/// so 20 GB `ple_ngram_fp8.bin` warm-up overlaps 100% with 4-rank `.1cw` H2D loading.
-pub fn start_ple_prefetch_for_pack_dir(pack_dir: &Path) {
+/// so 20 GB `ple_ngram_fp8.bin` warm-up overlaps 100% with 4-rank `.1cw` H2D loading, and locks
+/// what is read, so that the `pinned_later` bytes of a KV pool in host RAM cannot push it out again.
+pub fn start_ple_prefetch_for_pack_dir(pack_dir: &Path, pinned_later: u64) {
     let Some(bin_path) = resolve_ple_bin_path(pack_dir) else {
         return;
     };
     if let Ok(mmap) = MmapReadOnly::open_random(&bin_path) {
         start_ple_prefetch_if_cold(&bin_path, &mmap);
+        lock_table_early(&bin_path, pinned_later);
     }
 }
 

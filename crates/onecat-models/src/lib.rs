@@ -566,9 +566,15 @@ pub trait ModelRunner: Send {
 
 /// Starts optional rank-local sidecar prefetch (e.g., PLE n-gram page-cache warm-up)
 /// prior to `WeightArena::load_rank` so host I/O overlaps with `.1cw` H2D loading.
-pub fn start_rank_sidecar_prefetch(model_cfg: &ModelConfig, pack_dir: &Path, rank: usize) {
+/// `pinned_later`: host RAM the engine pins after the weights (`HostKvPlan::total_host_ram_bytes`).
+pub fn start_rank_sidecar_prefetch(
+    model_cfg: &ModelConfig,
+    pack_dir: &Path,
+    rank: usize,
+    pinned_later: u64,
+) {
     if rank == 0 && model_cfg.family == ModelFamily::Qwen4Moe {
-        qwen4_moe::start_ple_prefetch_for_pack_dir(pack_dir);
+        qwen4_moe::start_ple_prefetch_for_pack_dir(pack_dir, pinned_later);
     }
 }
 

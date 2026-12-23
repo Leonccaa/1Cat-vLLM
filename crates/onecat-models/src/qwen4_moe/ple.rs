@@ -8,7 +8,7 @@ use std::sync::atomic::AtomicI64;
 use anyhow::{Context, Result};
 use onecat_ops::linear as ops_linear;
 use onecat_ops::mem as ops_mem;
-use onecat_ops::mem::{MmapReadOnly, decode_fp8_row_lut};
+use onecat_ops::mem::decode_fp8_row_lut;
 use onecat_ops::norm_hc as ops_hc;
 use onecat_ops::{
     DeviceMutPtr, DevicePtr, OnecatGemmFp16MultiDesc, OnecatGemmInt8Qpn8Desc, OnecatHcNormDesc,
@@ -20,6 +20,7 @@ use tracing::info;
 use crate::LinearWeight;
 
 use super::linear::{linear_forward_fast, pack_m8_concat};
+use super::ple_lock::{lock_table_when_warm, open_shared_table};
 use super::shared::Qwen4ExecView;
 use super::types::{PleScratch, PleShared, PleTable};
 use super::{
@@ -109,7 +110,7 @@ pub(super) fn init_ple_state(
         .checked_mul(ple_row_dim)
         .filter(|&n| n > 0)
         .ok_or_else(|| anyhow::anyhow!("invalid PLE table shape {ple_num_rows}x{ple_row_dim}"))?;
-    let mmap = MmapReadOnly::open_random(&table_path).with_context(|| {
+    let mmap = open_shared_table(&table_path).with_context(|| {
         format!(
             "failed to mmap local PLE sidecar '{}'",
             table_path.display()
@@ -126,6 +127,7 @@ pub(super) fn init_ple_state(
     );
     if rank == 0 {
         start_ple_prefetch_if_cold(&table_path, &mmap);
+        lock_table_when_warm(&table_path, &mmap);
     }
 
     let mut multipliers = [0i64; 3];
@@ -759,7 +761,7 @@ mod tests {
         let name = format!("onecat_ple_par_{}.bin", std::process::id());
         let path = std::env::temp_dir().join(name);
         std::fs::write(&path, &bytes).unwrap();
-        let mmap = MmapReadOnly::open_random(&path).unwrap();
+        let mmap = Arc::new(ops_mem::MmapReadOnly::open_random(&path).unwrap());
         let _ = std::fs::remove_file(&path);
         let table = PleTable {
             mmap,

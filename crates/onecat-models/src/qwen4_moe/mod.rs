@@ -29,6 +29,7 @@ mod mtp_sync;
 mod mtp_weights;
 mod pack;
 mod ple;
+mod ple_lock;
 mod ple_prefetch;
 mod prefill_lane;
 mod qsa;

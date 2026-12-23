@@ -317,7 +317,12 @@ pub(super) fn rank_worker_init(ctx: &RankCtx) -> Result<(ActiveRankState, RankIn
 
         // Start optional rank-local sidecar page-cache warm-up BEFORE WeightArena loading
         // so large host sidecar warm-up overlaps 100% with parallel `.1cw` H2D load.
-        start_rank_sidecar_prefetch(&ctx.model_cfg, &ctx.config.pack_dir, ctx.rank);
+        start_rank_sidecar_prefetch(
+            &ctx.model_cfg,
+            &ctx.config.pack_dir,
+            ctx.rank,
+            ctx.plan.host_kv.total_host_ram_bytes,
+        );
 
         let load_opts = LoadOptions {
             loader_threads: ctx.config.loader_threads,

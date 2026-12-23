@@ -5,6 +5,7 @@
 use std::ffi::c_void;
 use std::fs::File;
 use std::mem::size_of;
+use std::os::unix::fs::FileExt;
 use std::os::unix::io::AsRawFd;
 use std::path::Path;
 use std::ptr;
@@ -305,6 +306,49 @@ impl MmapReadOnly {
         self.len == 0
     }
 
+    /// Reads the mapped `file` in and locks it in RAM (`mlock(2)`), so the kernel cannot drop pages of
+    /// it. Piece by piece, and what is missing of a piece is read just before its lock: when the cache
+    /// is full, reading all of it first would push out the pieces read before. It needs a memlock limit
+    /// (`RLIMIT_MEMLOCK`) as large as the mapping; when it fails nothing stays locked.
+    pub fn lock_in_ram(&self, file: &File) -> std::io::Result<()> {
+        const STEP: usize = 64 << 20;
+        let mut buf = vec![0u8; 4 << 20];
+        for off in (0..self.len).step_by(STEP) {
+            let n = STEP.min(self.len - off);
+            for at in (off..off + n).step_by(buf.len()) {
+                let take = buf.len().min(off + n - at);
+                if !self.is_range_resident(at, take) {
+                    file.read_exact_at(&mut buf[..take], at as u64)?;
+                }
+            }
+            // SAFETY: `off + n <= len`, inside the mapping this value owns.
+            if unsafe { libc::mlock(self.ptr.add(off) as *const c_void, n) } != 0 {
+                let err = std::io::Error::last_os_error();
+                unsafe {
+                    let _ = libc::munlock(self.ptr as *const c_void, off + n);
+                }
+                return Err(err);
+            }
+        }
+        Ok(())
+    }
+
+    /// Bytes of the mapping that are locked in RAM, from `/proc/self/smaps`; 0 where that cannot be read.
+    pub fn locked_bytes(&self) -> usize {
+        let (start, end) = (self.ptr as usize, self.ptr as usize + self.len);
+        let (mut ours, mut kib) = (false, 0usize);
+        let smaps = std::fs::read_to_string("/proc/self/smaps").unwrap_or_default();
+        for line in smaps.lines() {
+            let (word, rest) = line.split_once(' ').unwrap_or((line, ""));
+            if word == "Locked:" && ours {
+                kib += rest.trim_end_matches("kB").trim().parse().unwrap_or(0);
+            } else if let Some((lo, _)) = word.split_once('-') {
+                ours = usize::from_str_radix(lo, 16).is_ok_and(|lo| (start..end).contains(&lo));
+            }
+        }
+        kib * 1024
+    }
+
     /// Samples `samples` evenly-spaced 4KB pages via `mincore(2)` and returns
     /// `(resident_pages, sampled_pages)`. Always returns `(samples, samples)` on non-Linux.
     pub fn sampled_residency(&self, samples: usize) -> (usize, usize) {
@@ -578,6 +622,41 @@ pub fn available_host_ram_bytes() -> Option<u64> {
     }
 }
 
+/// What a NUMA node can still give, free or file cache, from its `/sys/devices/system/node/nodeN/meminfo`.
+#[cfg(any(target_os = "linux", test))]
+fn parse_node_available_bytes(content: &str) -> Option<u64> {
+    let kib = |name: &str| -> Option<u64> {
+        let line = content.lines().find(|line| line.contains(name))?;
+        line.split_whitespace().rev().nth(1)?.parse().ok()
+    };
+    Some((kib("MemFree:")? + kib("Active(file):")? + kib("Inactive(file):")?) * 1024)
+}
+
+/// `available_host_ram_bytes`, counted only on the NUMA nodes this process may take memory from
+/// (`docker run --cpuset-mems`): the kernel fails or swaps there while another node has plenty.
+pub fn available_bound_ram_bytes() -> Option<u64> {
+    let host = available_host_ram_bytes();
+    #[cfg(target_os = "linux")]
+    {
+        let status = std::fs::read_to_string("/proc/self/status").unwrap_or_default();
+        let list = status
+            .lines()
+            .find_map(|l| l.strip_prefix("Mems_allowed_list:"));
+        let mask = list.and_then(parse_numa_online_mask).unwrap_or(0);
+        let nodes = (0..usize::BITS).filter(|n| mask >> n & 1 == 1);
+        let bound: Option<u64> = nodes
+            .map(|n| {
+                let path = format!("/sys/devices/system/node/node{n}/meminfo");
+                parse_node_available_bytes(&std::fs::read_to_string(path).ok()?)
+            })
+            .sum();
+        if let (Some(host), Some(bound @ 1..)) = (host, bound) {
+            return Some(host.min(bound));
+        }
+    }
+    host
+}
+
 /// Fast 8x-unrolled byte-to-u16 LUT decode (`dst[i] = lut[src[i]]`) with zero bounds checks in the hot loop.
 #[inline(always)]
 pub fn decode_fp8_row_lut(src: &[u8], dst: &mut [u16], lut: &[u16; 256]) {
@@ -608,7 +687,7 @@ pub fn decode_fp8_row_lut(src: &[u8], dst: &mut [u16], lut: &[u16; 256]) {
 mod tests {
     use super::{
         MmapReadOnly, parse_cgroup_available_bytes, parse_meminfo_available_bytes,
-        parse_numa_online_mask,
+        parse_node_available_bytes, parse_numa_online_mask,
     };
 
     #[test]
@@ -628,6 +707,19 @@ mod tests {
             parse_cgroup_available_bytes("17179869184\n", "4294967296\n"),
             Some(12 * 1024 * 1024 * 1024)
         );
+    }
+
+    #[test]
+    fn a_node_can_give_its_free_memory_and_its_file_cache() {
+        let node = "Node 1 MemTotal:       264189952 kB\nNode 1 MemFree:         1757812 kB\n\
+                    Node 1 Active:          1900000 kB\nNode 1 Inactive:       220000000 kB\n\
+                    Node 1 Active(anon):       1000 kB\nNode 1 Active(file):    1953125 kB\n\
+                    Node 1 Inactive(file): 209082031 kB\nNode 1 Unevictable:        3072 kB\n";
+        assert_eq!(
+            parse_node_available_bytes(node),
+            Some((1_757_812 + 1_953_125 + 209_082_031) * 1024)
+        );
+        assert_eq!(parse_node_available_bytes("Node 1 MemFree: 5 kB\n"), None);
     }
 
     #[test]
@@ -662,6 +754,21 @@ mod tests {
         assert!(mmap.is_range_resident(0, data.len()));
         #[cfg(not(target_os = "linux"))]
         assert!(!mmap.is_range_resident(0, data.len()));
+        drop(mmap);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_locked_mapping_is_locked_to_its_last_page() {
+        let path =
+            std::env::temp_dir().join(format!("onecat_host_mlock_test_{}.bin", std::process::id()));
+        std::fs::write(&path, vec![0x3Cu8; 65 * 1024]).unwrap();
+        let mmap = MmapReadOnly::open_random(&path).unwrap();
+        assert_eq!(mmap.locked_bytes(), 0);
+        mmap.lock_in_ram(&std::fs::File::open(&path).unwrap())
+            .unwrap();
+        assert_eq!(mmap.locked_bytes(), 68 * 1024);
         drop(mmap);
         let _ = std::fs::remove_file(&path);
     }
