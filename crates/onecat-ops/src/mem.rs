@@ -305,6 +305,21 @@ impl<T: Copy + Send> PinnedBuf<T> {
         })
     }
 
+    /// Zeroed memory whose pages are touched before the driver registers them, by several threads when
+    /// the block is big: it takes a fraction of the time, and kernels that run meanwhile hardly wait.
+    pub fn prefaulted(device_id: i32, len: usize) -> Result<Self> {
+        let bytes = len
+            .checked_mul(size_of::<T>())
+            .context("PinnedBuf byte size overflow")?;
+        let mut raw: *mut c_void = ptr::null_mut();
+        check(unsafe { ffi::onecat_pinned_alloc_prefault(device_id, &mut raw, bytes) })?;
+        Ok(Self {
+            ptr: raw as *mut T,
+            len,
+            _marker: PhantomData,
+        })
+    }
+
     pub fn filled(len: usize, val: T) -> Result<Self> {
         let typed = Self::alloc_raw(len)?;
         if len > 0 {

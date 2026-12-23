@@ -6291,6 +6291,11 @@ crate::onecat_ffi_dispatch! {
     pub fn onecat_pinned_ring_sync_all(ring: OnecatPinnedRing) -> OnecatStatus;
     pub fn onecat_pinned_alloc(out_ptr: *mut *mut c_void, bytes: usize) -> OnecatStatus;
     pub fn onecat_pinned_free(ptr: *mut c_void) -> OnecatStatus;
+    pub fn onecat_pinned_alloc_prefault(
+        device_id: i32,
+        out_ptr: *mut *mut c_void,
+        bytes: usize,
+    ) -> OnecatStatus;
     pub fn onecat_graph_cache_create(
         sess: OnecatSession,
         out_cache: *mut OnecatGraphCache,

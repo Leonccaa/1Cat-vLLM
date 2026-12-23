@@ -110,6 +110,9 @@ struct ScopedDevice {
   ScopedDevice& operator=(const ScopedDevice&) = delete;
 };
 
+// Unregisters and unmaps memory of onecat_pinned_alloc_prefault; *ours is false for any other pointer.
+cudaError_t release_prefaulted(void* ptr, bool* ours);
+
 }  // namespace onecat::detail
 
 #define ONECAT_CUDA_CHECK(expr)                                             \

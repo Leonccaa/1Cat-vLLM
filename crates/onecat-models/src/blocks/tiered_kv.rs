@@ -197,7 +197,8 @@ impl TieredKvShared {
             let _numa = NumaInterleaveGuard::enter();
             let total_gib = (num_layers * layer_host_bytes) as f64 / (1024.0 * 1024.0 * 1024.0);
             for li in 0..num_layers {
-                host_layers.push(PinnedBuf::zeroed(layer_host_bytes).with_context(|| {
+                let pages = PinnedBuf::prefaulted(sess.device_id(), layer_host_bytes);
+                host_layers.push(pages.with_context(|| {
                     format!(
                         "failed to pin {:.2} GiB Host RAM for Active Sparse Host KV (rank={rank}, \
                          layer={li}/{num_layers}); check available host RAM, container memory limit, \

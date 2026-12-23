@@ -4,6 +4,7 @@
 // STRICT HYGIENE: Zero Torch / ATen / c10 / Python. Zero env lookups. lmem == 0.
 
 #include "kernels/gemm/fp16_gemm_core.cuh"
+#include "runtime/internal.hpp"
 
 namespace {
 
@@ -980,5 +981,8 @@ extern "C" OnecatStatus onecat_pinned_free(void* ptr) {
   if (ptr == nullptr) {
     return ONECAT_OK;
   }
-  return onecat::detail::check_cuda(cudaFreeHost(ptr), "onecat_pinned_free");
+  bool prefaulted = false;
+  const cudaError_t err = onecat::detail::release_prefaulted(ptr, &prefaulted);
+  return onecat::detail::check_cuda(prefaulted ? err : cudaFreeHost(ptr),
+                                    "onecat_pinned_free");
 }
