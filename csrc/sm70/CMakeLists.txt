@@ -172,6 +172,8 @@ onecat_add_test_if_exists(test_dsa_indexer_prep "tests/test_dsa_indexer_prep")
 onecat_add_test_if_exists(test_wave10_megafused "tests/test_wave10_megafused")
 onecat_add_test_if_exists(test_wave10c_tp8_sharded "tests/test_wave10c_tp8_sharded")
 onecat_add_test_if_exists(test_tp8_bridge8_pruned "tests/test_tp8_bridge8_pruned")
+onecat_add_test_if_exists(test_qsa_fused_prep_index "tests/test_qsa_fused_prep_index")
+onecat_add_test_if_exists(test_qsa_index_shard "tests/test_qsa_index_shard")
 # Host-mapped group on any machine with two GPUs: the copy path only exists there.
 onecat_add_test_if_exists(test_copy_allreduce "tests/test_copy_allreduce")
 if(TEST test_copy_allreduce)

@@ -137,7 +137,7 @@ __launch_bounds__(384, 1) void p2p_push_rs_segment_add_rms_ag_fp16_kernel(
       }
     }
 
-    p2p_block_barrier<WORLD_SIZE>(tbl->ready_flags[slot], self, WORLD_SIZE,
+    p2p_block_barrier<WORLD_SIZE>(tbl, tbl->ready_flags[slot], self, WORLD_SIZE,
                                   gen);
 
     // Phase 2: Reduce own shard (symmetric FP32) + Gated Segment Add +
@@ -240,8 +240,8 @@ __launch_bounds__(384, 1) void p2p_push_rs_segment_add_rms_ag_fp16_kernel(
       }
     }
 
-    p2p_block_barrier<WORLD_SIZE>(tbl->gather_flags[slot], self, WORLD_SIZE,
-                                  gen);
+    p2p_block_barrier<WORLD_SIZE>(tbl, tbl->gather_flags[slot], self,
+                                  WORLD_SIZE, gen);
 
     // Phase 3: Burst copy of remote peers' shards from local stage_out[slot]
     // into hidden_inout (HAS_NORM) or residual_inout (!HAS_NORM).

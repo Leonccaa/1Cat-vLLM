@@ -170,7 +170,7 @@ pub fn run_pp_worker_with_scheduler_config(
     // Split TCP reading from step reply collection so incoming `TAG_STEP` frames immediately feed
     // the non-blocking `PpIbRecvWorker` (`ncclRecv` for micro-batch `m+1` overlaps 100% with GPU
     // compute of `m` and `ncclSend` of `m-1`) while the reply thread streams `TAG_TOKENS` full-duplex.
-    let collector = pool.take_reply_collector()?;
+    let mut collector = pool.take_reply_collector()?;
     let reply_shared = pool.ib_recv_shared();
     let mut master_tx = if is_last_stage {
         Some(

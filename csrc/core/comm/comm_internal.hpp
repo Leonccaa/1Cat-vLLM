@@ -86,6 +86,8 @@ OnecatStatus p2p_all_reduce_rms_norm_fp16(OnecatComm comm, void* hidden_inout,
                                           OnecatStream stream);
 
 OnecatStatus p2p_barrier(OnecatComm comm, OnecatStream stream);
+// Sets the abort word of the comm's group: the spin-waits of its ranks trap.
+OnecatStatus p2p_abort(OnecatComm comm);
 
 // Standalone zero-spill SM70 residual-add + RMSNorm FP16 kernel (used for
 // world_size == 1, large-batch fused fallback, and NCCL backend).

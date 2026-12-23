@@ -980,23 +980,27 @@ __global__ __launch_bounds__(256, 2) void v41_ll_ar_mhc_transition_h5120_kernel(
           if constexpr (WORLD_SIZE == 2) {
             const uint4 own_v =
                 ll_ar_escape_u4<false>(in_u4[static_cast<int64_t>(tok) * H4 + idx4]);
-            const uint4 v0 = (self == 0) ? own_v : ll_ar_poll_peer<false>(mine + loc);
+            const uint4 v0 =
+                (self == 0) ? own_v : ll_ar_poll_peer<false>(tbl, mine + loc);
             const uint4 v1 =
-                (self == 1) ? own_v : ll_ar_poll_peer<false>(mine + kChanU4 + loc);
+                (self == 1) ? own_v
+                            : ll_ar_poll_peer<false>(tbl, mine + kChanU4 + loc);
             sum_u4 = ll_ar_sum2<false>(v0, v1);
             st_volatile_v4_u32(mine + static_cast<size_t>(p1) * kChanU4 + loc, kEmpty);
           } else if constexpr (WORLD_SIZE == 4) {
             const uint4 own_v =
                 ll_ar_escape_u4<false>(in_u4[static_cast<int64_t>(tok) * H4 + idx4]);
-            const uint4 v0 = (self == 0) ? own_v : ll_ar_poll_peer<false>(mine + loc);
+            const uint4 v0 =
+                (self == 0) ? own_v : ll_ar_poll_peer<false>(tbl, mine + loc);
             const uint4 v1 =
-                (self == 1) ? own_v : ll_ar_poll_peer<false>(mine + kChanU4 + loc);
-            const uint4 v2 = (self == 2)
-                                 ? own_v
-                                 : ll_ar_poll_peer<false>(mine + 2u * kChanU4 + loc);
-            const uint4 v3 = (self == 3)
-                                 ? own_v
-                                 : ll_ar_poll_peer<false>(mine + 3u * kChanU4 + loc);
+                (self == 1) ? own_v
+                            : ll_ar_poll_peer<false>(tbl, mine + kChanU4 + loc);
+            const uint4 v2 = (self == 2) ? own_v
+                                         : ll_ar_poll_peer<false>(
+                                               tbl, mine + 2u * kChanU4 + loc);
+            const uint4 v3 = (self == 3) ? own_v
+                                         : ll_ar_poll_peer<false>(
+                                               tbl, mine + 3u * kChanU4 + loc);
             sum_u4 = ll_ar_sum4<false>(v0, v1, v2, v3);
             st_volatile_v4_u32(mine + static_cast<size_t>(p1) * kChanU4 + loc, kEmpty);
             st_volatile_v4_u32(mine + static_cast<size_t>(p2) * kChanU4 + loc, kEmpty);
@@ -1017,23 +1021,27 @@ __global__ __launch_bounds__(256, 2) void v41_ll_ar_mhc_transition_h5120_kernel(
           if constexpr (WORLD_SIZE == 2) {
             const uint4 own_v = ll_ar_escape_u4<true>(
                 in_u4[static_cast<int64_t>(tok) * H_FP16_U4 + col_u4_fp16 + sub]);
-            const uint4 v0 = (self == 0) ? own_v : ll_ar_poll_peer<true>(mine + loc);
+            const uint4 v0 =
+                (self == 0) ? own_v : ll_ar_poll_peer<true>(tbl, mine + loc);
             const uint4 v1 =
-                (self == 1) ? own_v : ll_ar_poll_peer<true>(mine + kChanU4 + loc);
+                (self == 1) ? own_v
+                            : ll_ar_poll_peer<true>(tbl, mine + kChanU4 + loc);
             sum_u4 = ll_ar_sum2<true>(v0, v1);
             st_volatile_v4_u32(mine + static_cast<size_t>(p1) * kChanU4 + loc, kEmpty);
           } else if constexpr (WORLD_SIZE == 4) {
             const uint4 own_v = ll_ar_escape_u4<true>(
                 in_u4[static_cast<int64_t>(tok) * H_FP16_U4 + col_u4_fp16 + sub]);
-            const uint4 v0 = (self == 0) ? own_v : ll_ar_poll_peer<true>(mine + loc);
+            const uint4 v0 =
+                (self == 0) ? own_v : ll_ar_poll_peer<true>(tbl, mine + loc);
             const uint4 v1 =
-                (self == 1) ? own_v : ll_ar_poll_peer<true>(mine + kChanU4 + loc);
-            const uint4 v2 = (self == 2)
-                                 ? own_v
-                                 : ll_ar_poll_peer<true>(mine + 2u * kChanU4 + loc);
-            const uint4 v3 = (self == 3)
-                                 ? own_v
-                                 : ll_ar_poll_peer<true>(mine + 3u * kChanU4 + loc);
+                (self == 1) ? own_v
+                            : ll_ar_poll_peer<true>(tbl, mine + kChanU4 + loc);
+            const uint4 v2 = (self == 2) ? own_v
+                                         : ll_ar_poll_peer<true>(
+                                               tbl, mine + 2u * kChanU4 + loc);
+            const uint4 v3 = (self == 3) ? own_v
+                                         : ll_ar_poll_peer<true>(
+                                               tbl, mine + 3u * kChanU4 + loc);
             sum_u4 = ll_ar_sum4<true>(v0, v1, v2, v3);
             st_volatile_v4_u32(mine + static_cast<size_t>(p1) * kChanU4 + loc, kEmpty);
             st_volatile_v4_u32(mine + static_cast<size_t>(p2) * kChanU4 + loc, kEmpty);

@@ -7,10 +7,10 @@ use onecat_sys::ffi::{
     OnecatDcpLseCombineDesc, OnecatDcpPagedLseDesc, OnecatDcpSlotMapDesc,
     OnecatKvClipNormWriteDesc, OnecatKvCodec, OnecatPagedAttnDesc, OnecatQkNormMropeKvDesc,
     OnecatQkNormRopeKvDesc, OnecatQrClipScaleDesc, OnecatQsaDenseDecodeDesc,
-    OnecatQsaFusedPrepDesc, OnecatQsaPreIndexDesc, OnecatQsaScorerDesc, OnecatQsaSparseAttnDesc,
-    OnecatQsaTopkPagesDesc, OnecatRelPagedAttnDesc, OnecatSpecCtxKvWriteDesc,
-    OnecatSpecPagedGqaDesc, OnecatStream, OnecatTieredKvLayerDesc, OnecatTieredKvPackDesc,
-    OnecatTieredKvResolveDesc, OnecatTieredKvWriteDesc,
+    OnecatQsaFusedPrepDesc, OnecatQsaPreIndexDesc, OnecatQsaScorerDesc, OnecatQsaShardSelectDesc,
+    OnecatQsaSparseAttnDesc, OnecatQsaTopkPagesDesc, OnecatRelPagedAttnDesc,
+    OnecatSpecCtxKvWriteDesc, OnecatSpecPagedGqaDesc, OnecatStream, OnecatTieredKvLayerDesc,
+    OnecatTieredKvPackDesc, OnecatTieredKvResolveDesc, OnecatTieredKvWriteDesc,
 };
 use onecat_sys::{Session, check, ffi};
 
@@ -257,6 +257,31 @@ pub fn qsa_topk_pages_merge_sharded(
     check(unsafe {
         ffi::onecat_qsa_topk_pages_merge_sharded(desc, gathered_pairs.as_ptr(), shard_count, stream)
     })?;
+    Ok(())
+}
+
+/// Scores the index groups this rank stores.
+#[inline]
+pub fn qsa_shard_select_score(
+    sess: &Session,
+    desc: &OnecatQsaShardSelectDesc,
+    stream: OnecatStream,
+) -> Result<()> {
+    check(unsafe { ffi::onecat_qsa_shard_select_score(sess.raw(), desc, stream) })?;
+    Ok(())
+}
+
+/// Lists this rank's best pages, tail page excluded, as `(score, page)` pairs.
+#[inline]
+pub fn qsa_shard_select_local(desc: &OnecatQsaShardSelectDesc, stream: OnecatStream) -> Result<()> {
+    check(unsafe { ffi::onecat_qsa_shard_select_local(desc, stream) })?;
+    Ok(())
+}
+
+/// Merges the candidates of all ranks: the tail page, then the best pages.
+#[inline]
+pub fn qsa_shard_select_merge(desc: &OnecatQsaShardSelectDesc, stream: OnecatStream) -> Result<()> {
+    check(unsafe { ffi::onecat_qsa_shard_select_merge(desc, stream) })?;
     Ok(())
 }
 

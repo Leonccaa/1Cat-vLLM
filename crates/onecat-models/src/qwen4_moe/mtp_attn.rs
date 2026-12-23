@@ -690,6 +690,7 @@ impl Qwen4ExecView<'_> {
                     rms_eps: sh.rms_eps,
                     gemma_norm: sh.gemma_rms_norm,
                     compute_q: use_sparse,
+                    ..sh.fused_prep_base()
                 },
                 mtp.kv_arena.kv_codec,
                 ks,
@@ -765,6 +766,7 @@ impl Qwen4ExecView<'_> {
                         rms_eps: sh.rms_eps,
                         compute_q: use_sparse,
                         write_ring: true,
+                        ..sh.pre_index_base()
                     },
                     stream,
                 )?;

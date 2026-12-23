@@ -461,7 +461,7 @@ fn parse_qwen4_spec(model_dir: &Path, store: &RawSafetensorsStore, tp: usize) ->
     })
 }
 
-fn detect_prefix(store: &RawSafetensorsStore) -> String {
+pub(crate) fn detect_prefix(store: &RawSafetensorsStore) -> String {
     for (needle, pref) in [
         ("model.language_model.layers.", "model.language_model"),
         ("language_model.model.layers.", "language_model.model"),

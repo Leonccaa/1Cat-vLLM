@@ -5,13 +5,11 @@
 use std::ptr;
 
 use anyhow::Result;
-use onecat_ops::attention as ops_attn;
-use onecat_ops::linear as ops_linear;
-use onecat_ops::norm_hc as ops_hc;
 use onecat_ops::{
     Comm, DeviceMutPtr, DevicePtr, OnecatGemmFp16MultiDesc, OnecatGemmInt8Qpn8Desc,
     OnecatPagedAttnDesc, OnecatQsaDenseDecodeDesc, OnecatQsaFusedPrepDesc, OnecatQsaPreIndexDesc,
     OnecatQsaScorerDesc, OnecatQsaSparseAttnDesc, OnecatQsaTopkPagesDesc, OnecatStream, Session,
+    attention as ops_attn, linear as ops_linear, norm_hc as ops_hc,
 };
 
 use crate::LinearWeight;
@@ -57,7 +55,8 @@ impl Qwen4ExecView<'_> {
                 stream,
             );
         }
-        if score_bytes + 4096 <= ws_bytes
+        if !sh.qsa_index.mode().is_sharded()
+            && score_bytes + 4096 <= ws_bytes
             && !((sh.tp_size == 2 || sh.tp_size == 4) && comm.is_some() && num_tokens >= 256)
         {
             if sh.qsa_indexer_heads == 4 && sh.qsa_indexer_dim == 128 {
@@ -373,6 +372,7 @@ impl Qwen4ExecView<'_> {
                 rms_eps: sh.rms_eps,
                 gemma_norm: sh.gemma_rms_norm,
                 compute_q: use_sparse,
+                ..sh.fused_prep_base()
             };
             ops_attn::qsa_qk_norm_rope_kv_write_and_pre_index_quant(
                 &prep_desc,
@@ -429,6 +429,7 @@ impl Qwen4ExecView<'_> {
                         rms_eps: sh.rms_eps,
                         compute_q: use_sparse,
                         write_ring: true,
+                        ..sh.pre_index_base()
                     },
                     stream,
                 )?;

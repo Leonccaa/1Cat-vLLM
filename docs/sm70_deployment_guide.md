@@ -1,6 +1,6 @@
-# 1CatRT 2.0.0 SM70 (Tesla V100) 部署指南
+# 1CatRT V2 SM70 (Tesla V100) 部署指南
 
-本文档面向 **1CatRT 2.0.0（ABI `20302`）**，覆盖基于纯 Rust 2024 单二进制 `onecat` 与预编译 AOT SM70 CUDA 算子库 `lib1cat_sm70.so` 的完整生产部署流程。
+本文档面向 **1CatRT V2**，覆盖基于纯 Rust 2024 单二进制 `onecat` 与预编译 AOT SM70 CUDA 算子库 `lib1cat_sm70.so` 的完整生产部署流程。
 
 > 旧版 Python/PyTorch V1（`vllm serve`）已只读归档至 `release/v1.6` 分支与 `v1.6.1` Tag。V2 无需 Python 运行时、无需 PyTorch、无需配置 `VLLM_SM70_*` 环境变量。
 
@@ -10,7 +10,7 @@
 
 - **GPU**：NVIDIA Tesla V100（SM70，16GB / 32GB，SXM2 NVLink 或 PCIe），驱动支持 CUDA 12.x
 - **构建依赖**（仅源码编译需要）：CUDA Toolkit 12.8（最低 12.0）、CMake >= 3.20、Ninja、Rust `1.95.0`（见 `rust-toolchain.toml`）
-- **配对升级**：`onecat` 与 `lib1cat_sm70.so` 必须同版本配对部署（2.0.0 强制校验 ABI `20302`）
+- **配对升级**：`onecat` 与 `lib1cat_sm70.so` 必须同版本配对部署，启动时强制校验 ABI
 
 启动服务前先运行硬件体检（检查 SM70 型号、显存、ECC、时钟频率与 NVLink 拓扑）：
 
@@ -46,6 +46,16 @@ onecat plan --model /path/to/models/Qwen3.8-27B-QUASAR-NVFP4 --tp 4 --json
 如果执行计划已启用同卡 Mini-PD，可在 `onecat plan`、`onecat bench` 和 `onecat serve` 中加上 `--compact-prefill-lane`。该选项默认关闭。它将独立预填区的全卡分块上限设为 1024 token 与受限分块中的较大值，保留原有硬件要求和 SM 分配。若分块因此缩小，单独到达的长请求会先用主路径的大分块，出现短请求竞争时可在分块边界转入独立预填区。多条长请求同时到达时，较小的分块可能延长预填时间。
 
 比较开关前后的 Mini-PD 分块、预留显存和实际 KV 容量。无论是否开启此选项，若任一卡在 CUDA Graph 捕获后的空闲显存低于独立预填区的预算，启动时会跳过该分区并记录原因。已分配的 KV 池保持原大小。
+
+Qwen4 的稀疏注意力（QSA）用一份压缩索引挑选要读的历史页。默认每张卡都保存整份 FP16 索引。TP2 和 TP4 可用 `--qsa-index` 把索引分散到各卡，省下的显存用于 KV：
+
+| `--qsa-index` | 每卡每层每 16 token（TP2 / TP4） | 说明 |
+|---|---:|---|
+| `replicated-fp16`（默认） | 1024 B / 1024 B | 沿用原有的选页方式，部分批次仍会跨卡汇总 |
+| `sharded-fp16` | 512 B / 256 B | 保存相同的索引值，选页时每个查询分块跨卡汇总一次 |
+| `sharded-int8` | 264 B / 132 B | 占用最小，汇总次数相同；索引经过 INT8 舍入，可能选中不同的页 |
+
+该选项与 `--kv-codec` 相互独立，启动后不会切换。分片要求模型带 QSA 索引且 KV 块为 16 token，不满足时启动失败并说明原因。两种分片都会改变选页的通信和耗时，部署前请用自己的负载比较速度和输出质量。
 
 ### 2. Qwen3.8-27B-NVFP4（内置 MTP-4，4×V100）
 

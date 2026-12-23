@@ -2,6 +2,7 @@
 // Copyright (c) 2025-2026 1CatAI and contributors
 // 1Cat-vLLM 2.0.0 — Local TP4 PP Stage Worker Pool, Dedicated IB Streams & Async Recv Queue.
 
+use std::collections::VecDeque;
 use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, Barrier, mpsc as std_mpsc};
 use std::thread::{self, JoinHandle};
@@ -113,37 +114,54 @@ pub(super) enum StageRankReply {
     },
 }
 
+/// The reply of one rank to one step, tagged with the rank.
+pub(super) type RankDone = (usize, Result<StageRankReply>);
+
 /// Collects per-step replies across all local TP ranks in strict submission order.
 /// On Stages `1..PP-1`, moved to a dedicated reply thread so the TCP reader NEVER stalls on GPUs!
+///
+/// All ranks reply into one channel, so the first error of any rank ends the collection at once:
+/// the peers of a failed rank may never reply to that step (they wait for it inside a collective
+/// until the aborted group traps their kernels, or at a host barrier). A failed step ends the
+/// stage, and the replies of the ranks no longer line up after it, so every later collection fails.
 pub(super) struct StageReplyCollector {
-    done_rxs: Vec<std_mpsc::Receiver<Result<StageRankReply>>>,
+    done_rx: std_mpsc::Receiver<RankDone>,
+    /// Replies of ranks that are ahead of the slowest one, per rank in submission order.
+    queued: Vec<VecDeque<StageRankReply>>,
+    /// The first error of the stage.
+    failed: Option<String>,
 }
 
 impl StageReplyCollector {
-    pub(super) fn collect_next(&self) -> Result<StageStepReply> {
-        let mut rank0_reply: Option<StageRankReply> = None;
-        let mut first_err: Option<anyhow::Error> = None;
-        for (rank, rx) in self.done_rxs.iter().enumerate() {
-            match rx.recv() {
-                Ok(Ok(rep)) => {
-                    if rank == 0 {
-                        rank0_reply = Some(rep);
-                    }
-                }
-                Ok(Err(e)) => {
-                    if first_err.is_none() {
-                        first_err = Some(e);
-                    }
-                }
-                Err(_) => {
-                    if first_err.is_none() {
-                        first_err = Some(anyhow::anyhow!("PP stage rank {rank} channel closed"));
-                    }
-                }
-            }
+    pub(super) fn new(done_rx: std_mpsc::Receiver<RankDone>, world_size: usize) -> Self {
+        Self {
+            done_rx,
+            queued: (0..world_size).map(|_| VecDeque::new()).collect(),
+            failed: None,
         }
-        if let Some(e) = first_err {
-            return Err(e);
+    }
+
+    pub(super) fn collect_next(&mut self) -> Result<StageStepReply> {
+        if let Some(first) = &self.failed {
+            bail!("the PP stage failed in an earlier step: {first}");
+        }
+        while self.queued.iter().any(VecDeque::is_empty) {
+            let error = match self.done_rx.recv() {
+                Ok((rank, Ok(reply))) => {
+                    self.queued[rank].push_back(reply);
+                    continue;
+                }
+                // One line with the whole chain: the reply thread logs and forwards the error
+                // by its `Display`.
+                Ok((rank, Err(error))) => anyhow::anyhow!("PP stage rank {rank}: {error:#}"),
+                Err(_) => anyhow::anyhow!("every PP stage rank worker ended"),
+            };
+            self.failed = Some(format!("{error:#}"));
+            return Err(error);
+        }
+        let rank0_reply = self.queued[0].pop_front();
+        for queue in &mut self.queued[1..] {
+            queue.pop_front();
         }
         match rank0_reply {
             Some(StageRankReply::Ready(reply)) => Ok(reply),
@@ -189,6 +207,17 @@ impl StageReplyCollector {
             }
             None => Ok(StageStepReply::Empty),
         }
+    }
+}
+
+/// A rank whose step failed releases its peers before it reports: they may wait inside collectives
+/// of the same step for data this rank will never send, and those kernels trap once the group is
+/// aborted. Every step error ends the stage, so the group is not needed afterwards.
+fn abort_tp_group(rank: usize, tp_comm: Option<&Comm>) {
+    if let Some(comm) = tp_comm
+        && let Err(error) = onecat_ops::comm::abort(comm)
+    {
+        tracing::warn!(rank, error = %error, "could not abort the TP group after a failed step");
     }
 }
 
@@ -308,7 +337,7 @@ impl LocalPpStagePool {
         let recv_ok = Arc::new(AtomicBool::new(true));
         let (init_tx, init_rx) = std_mpsc::channel::<Result<StageRankInit>>();
         let cmd_bus = Arc::new(StageCmdBus::new(world_size));
-        let mut done_rxs = Vec::with_capacity(world_size);
+        let (all_done_tx, done_rx) = std_mpsc::channel::<RankDone>();
         let mut threads = Vec::with_capacity(world_size);
 
         for rank in 0..world_size {
@@ -319,8 +348,7 @@ impl LocalPpStagePool {
             let send_stream = pp_send_streams.remove(0);
             let recv_shared = ib_recv_shared.clone();
             let cmd_bus_c = Arc::clone(&cmd_bus);
-            let (done_tx, done_rx) = std_mpsc::channel::<Result<StageRankReply>>();
-            done_rxs.push(done_rx);
+            let done_tx = all_done_tx.clone();
 
             let cfg_c = config.clone();
             let dspark_dir = dspark_dir.clone();
@@ -359,6 +387,7 @@ impl LocalPpStagePool {
             threads.push(h);
         }
         drop(init_tx);
+        drop(all_done_tx);
 
         let mut reports = Vec::with_capacity(world_size);
         for _ in 0..world_size {
@@ -472,7 +501,7 @@ impl LocalPpStagePool {
 
         Ok(Self {
             cmd_bus,
-            collector: Some(StageReplyCollector { done_rxs }),
+            collector: Some(StageReplyCollector::new(done_rx, world_size)),
             ib_recv_worker,
             ib_recv_shared,
             pd_xfer_pool,
@@ -555,9 +584,9 @@ impl LocalPpStagePool {
         Ok(mb_id)
     }
 
-    pub(super) fn collect_local_step(&self) -> Result<StageStepReply> {
+    pub(super) fn collect_local_step(&mut self) -> Result<StageStepReply> {
         self.collector
-            .as_ref()
+            .as_mut()
             .ok_or_else(|| anyhow::anyhow!("LocalPpStagePool reply collector already taken"))?
             .collect_next()
     }
@@ -608,7 +637,7 @@ fn stage_rank_worker_main(
     recv_ok: Arc<AtomicBool>,
     init_tx: std_mpsc::Sender<Result<StageRankInit>>,
     cmd_bus: Arc<StageCmdBus>,
-    done_tx: std_mpsc::Sender<Result<StageRankReply>>,
+    done_tx: std_mpsc::Sender<RankDone>,
 ) {
     let init_res = stage_rank_init(
         rank,
@@ -690,7 +719,10 @@ fn stage_rank_worker_main(
                     stream,
                     raw_send_stream,
                 );
-                if done_tx.send(res).is_err() {
+                if res.is_err() {
+                    abort_tp_group(rank, tp_comm.as_ref());
+                }
+                if done_tx.send((rank, res)).is_err() {
                     break;
                 }
             }
@@ -702,3 +734,7 @@ fn stage_rank_worker_main(
     }
     drop(pp_send_stream);
 }
+
+#[cfg(test)]
+#[path = "reply_collector_tests.rs"]
+mod reply_collector_tests;

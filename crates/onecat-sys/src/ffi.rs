@@ -6,7 +6,7 @@
 
 use std::ffi::{c_char, c_void};
 
-pub const ONECAT_ABI_VERSION: u32 = 20307;
+pub const ONECAT_ABI_VERSION: u32 = 20308;
 pub const ONECAT_NCCL_ID_BYTES: usize = 128;
 
 // ============================================================================
@@ -2437,6 +2437,10 @@ pub struct OnecatQsaPreIndexDesc {
     pub rms_eps: f32,
     pub compute_q: bool,
     pub write_ring: bool,
+    /// 0 = FP16 rows, 1 = INT8 rows.
+    pub idx_codec: i32,
+    pub idx_shard_rank: i32,
+    pub idx_shard_count: i32,
 }
 
 impl Default for OnecatQsaPreIndexDesc {
@@ -2464,6 +2468,9 @@ impl Default for OnecatQsaPreIndexDesc {
             rms_eps: 0.0,
             compute_q: false,
             write_ring: false,
+            idx_codec: 0,
+            idx_shard_rank: 0,
+            idx_shard_count: 0,
         }
     }
 }
@@ -2631,6 +2638,10 @@ pub struct OnecatQsaFusedPrepDesc {
     pub rms_eps: f32,
     pub gemma_norm: bool,
     pub compute_q: bool,
+    /// 0 = FP16 rows, 1 = INT8 rows.
+    pub idx_codec: i32,
+    pub idx_shard_rank: i32,
+    pub idx_shard_count: i32,
 }
 
 impl Default for OnecatQsaFusedPrepDesc {
@@ -2666,6 +2677,62 @@ impl Default for OnecatQsaFusedPrepDesc {
             rms_eps: 0.0,
             gemma_norm: false,
             compute_q: false,
+            idx_codec: 0,
+            idx_shard_rank: 0,
+            idx_shard_count: 0,
+        }
+    }
+}
+
+/// One step of page selection on a tensor-parallel shard of the QSA index.
+#[repr(C)]
+#[derive(Debug, Copy, Clone)]
+pub struct OnecatQsaShardSelectDesc {
+    pub q_idx: *const c_void,
+    pub k_idx_shard: *const c_void,
+    pub block_table: *const i32,
+    pub token_to_seq: *const i32,
+    pub query_positions: *const i32,
+    pub seq_lens: *const i32,
+    pub seq_lens_cb: *const i32,
+    pub scores: *mut f32,
+    pub local_pairs: *mut c_void,
+    pub gathered_pairs: *const c_void,
+    pub out_topk_pages: *mut i32,
+    pub num_seqs: i32,
+    pub num_rows: i32,
+    pub max_pages: i32,
+    pub block_size: i32,
+    pub topk_num_pages: i32,
+    pub min_sparse_kv_len: i32,
+    pub shard_rank: i32,
+    pub shard_count: i32,
+    pub idx_codec: i32,
+}
+
+impl Default for OnecatQsaShardSelectDesc {
+    fn default() -> Self {
+        Self {
+            q_idx: std::ptr::null(),
+            k_idx_shard: std::ptr::null(),
+            block_table: std::ptr::null(),
+            token_to_seq: std::ptr::null(),
+            query_positions: std::ptr::null(),
+            seq_lens: std::ptr::null(),
+            seq_lens_cb: std::ptr::null(),
+            scores: std::ptr::null_mut(),
+            local_pairs: std::ptr::null_mut(),
+            gathered_pairs: std::ptr::null(),
+            out_topk_pages: std::ptr::null_mut(),
+            num_seqs: 0,
+            num_rows: 0,
+            max_pages: 0,
+            block_size: 0,
+            topk_num_pages: 0,
+            min_sparse_kv_len: 0,
+            shard_rank: 0,
+            shard_count: 0,
+            idx_codec: 0,
         }
     }
 }
@@ -6436,6 +6503,7 @@ crate::onecat_ffi_dispatch! {
         stream: OnecatStream,
     ) -> OnecatStatus;
     pub fn onecat_comm_barrier(comm: OnecatComm, stream: OnecatStream) -> OnecatStatus;
+    pub fn onecat_comm_abort(comm: OnecatComm) -> OnecatStatus;
     pub fn onecat_comm_get_direct_push_mailbox(
         comm: OnecatComm,
         out_slot0_peers: *mut *mut c_void,
@@ -7344,6 +7412,19 @@ crate::onecat_ffi_dispatch! {
     ) -> OnecatStatus;
     pub fn onecat_qsa_qk_norm_rope_kv_write_and_pre_index_fp16(
         desc: *const OnecatQsaFusedPrepDesc,
+        stream: OnecatStream,
+    ) -> OnecatStatus;
+    pub fn onecat_qsa_shard_select_score(
+        sess: OnecatSession,
+        desc: *const OnecatQsaShardSelectDesc,
+        stream: OnecatStream,
+    ) -> OnecatStatus;
+    pub fn onecat_qsa_shard_select_local(
+        desc: *const OnecatQsaShardSelectDesc,
+        stream: OnecatStream,
+    ) -> OnecatStatus;
+    pub fn onecat_qsa_shard_select_merge(
+        desc: *const OnecatQsaShardSelectDesc,
         stream: OnecatStream,
     ) -> OnecatStatus;
     pub fn onecat_qsa_qk_norm_rope_kv_write_and_pre_index_quant(

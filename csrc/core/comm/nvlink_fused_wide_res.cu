@@ -239,7 +239,7 @@ __launch_bounds__(384, 1) void p2p_prefill_push_rs_wide_res_rmsnorm_ag_kernel(
       }
     }
 
-    p2p_block_barrier<WORLD_SIZE>(tbl->ready_flags[slot], self, WORLD_SIZE,
+    p2p_block_barrier<WORLD_SIZE>(tbl, tbl->ready_flags[slot], self, WORLD_SIZE,
                                   gen);
 
     // Phase 2: Reduce own shard + 3-stream Wide-Res update (ONLY own 1/W rows!)
@@ -352,8 +352,8 @@ __launch_bounds__(384, 1) void p2p_prefill_push_rs_wide_res_rmsnorm_ag_kernel(
     }
 
     if constexpr (HAS_READ1) {
-      p2p_block_barrier<WORLD_SIZE>(tbl->gather_flags[slot], self, WORLD_SIZE,
-                                    gen);
+      p2p_block_barrier<WORLD_SIZE>(tbl, tbl->gather_flags[slot], self,
+                                    WORLD_SIZE, gen);
 
       // Phase 3: Copy peers' normalized shards from local stage_out into out1[/out2].
       const uint4* local_out =

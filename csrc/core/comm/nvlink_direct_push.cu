@@ -64,11 +64,10 @@ __launch_bounds__(768, 1) void p2p_allreduce_push_rms_norm_fp16_kernel(
 
   auto recv_reduce_and_reset = [&](size_t row_u4, int col_i, uint4 own_esc,
                                    float& a0, float& a1, float& a2, float& a3,
-                                   float& a4, float& a5, float& a6,
-                                   float& a7) {
-    p2p_recv_reduce_and_reset_u4<WORLD_SIZE>(self_rx, p1, p2, p3, row_u4, col_i,
-                                             own_esc, a0, a1, a2, a3, a4, a5,
-                                             a6, a7);
+                                   float& a4, float& a5, float& a6, float& a7) {
+    p2p_recv_reduce_and_reset_u4<WORLD_SIZE>(tbl, self_rx, p1, p2, p3, row_u4,
+                                             col_i, own_esc, a0, a1, a2, a3, a4,
+                                             a5, a6, a7);
   };
 
   auto commit_push_gen_post_barrier = [&]() {
@@ -438,8 +437,8 @@ __launch_bounds__(768, 1) void p2p_allreduce_push_wide_res_rmsnorm_fp16_kernel(
   auto recv_reduce_to_u4_and_reset = [&](size_t row_u4, int col_i,
                                          uint4 own_esc) -> uint4 {
     uint4 v1, v2, v3;
-    p2p_recv_peers_and_reset_u4<WORLD_SIZE>(self_rx, p1, p2, p3, row_u4, col_i,
-                                            v1, v2, v3);
+    p2p_recv_peers_and_reset_u4<WORLD_SIZE>(tbl, self_rx, p1, p2, p3, row_u4,
+                                            col_i, v1, v2, v3);
     if constexpr (WORLD_SIZE == 2) {
       return make_uint4(reduce2_h2_u32(own_esc.x, v1.x),
                         reduce2_h2_u32(own_esc.y, v1.y),
@@ -702,9 +701,9 @@ void p2p_allreduce_push_moe_route_sum_rms_norm_fp16_kernel(
       }
       vw = __ldg(weight_v + tid);
       float a0, a1, a2, a3, a4, a5, a6, a7;
-      p2p_recv_reduce_and_reset_u4<WORLD_SIZE>(self_rx, p1, p2, p3, row_u4, tid,
-                                               own_esc, a0, a1, a2, a3, a4, a5,
-                                               a6, a7);
+      p2p_recv_reduce_and_reset_u4<WORLD_SIZE>(tbl, self_rx, p1, p2, p3, row_u4,
+                                               tid, own_esc, a0, a1, a2, a3, a4,
+                                               a5, a6, a7);
       out_h = pack_f8_to_u4(a0, a1, a2, a3, a4, a5, a6, a7);
       sum_sq = sum_sq_u4(out_h);
     }
@@ -783,8 +782,9 @@ __global__ __launch_bounds__(512, 1) void p2p_top1x_argmax_kernel(
         __threadfence_system();
         const uint32_t* const p_rx =
             reinterpret_cast<const uint32_t*>(self_buf + slot);
-        while (ld_acquire_sys_u32(&p_rx[1]) != tag ||
-               ld_acquire_sys_u32(&p_rx[3]) != tag) {
+        for (uint32_t misses = 0u; ld_acquire_sys_u32(&p_rx[1]) != tag ||
+                                   ld_acquire_sys_u32(&p_rx[3]) != tag;) {
+          spin_miss(tbl, misses);
         }
         __threadfence_system();
         ov = __uint_as_float(ld_global_cv_u32(&p_rx[0]));
@@ -792,10 +792,11 @@ __global__ __launch_bounds__(512, 1) void p2p_top1x_argmax_kernel(
       } else {
         st_volatile_v4_u32(tbl->top1x_buf[partner] + slot,
                            make_uint4(__float_as_uint(v), tag, id, tag));
-        uint4 w;
-        do {
+        uint4 w = ld_volatile_v4_u32(self_buf + slot);
+        for (uint32_t misses = 0u; w.y != tag || w.w != tag;) {
+          spin_miss(tbl, misses);
           w = ld_volatile_v4_u32(self_buf + slot);
-        } while (w.y != tag || w.w != tag);
+        }
         ov = __uint_as_float(w.x);
         oid = w.z;
       }

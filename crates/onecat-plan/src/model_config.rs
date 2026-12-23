@@ -88,6 +88,8 @@ pub struct ModelSources {
 pub struct ModelConfig {
     #[serde(skip)]
     pub sources: Arc<ModelSources>,
+    #[serde(skip)]
+    pub qsa_indexer: crate::QsaIndexer,
     #[serde(default)]
     pub has_dflash2: bool,
     pub family: ModelFamily,
@@ -456,6 +458,7 @@ impl ModelConfig {
 
         let mut cfg = Self {
             sources: Arc::default(),
+            qsa_indexer: Default::default(),
             has_dflash2: false,
             family,
             architecture,
@@ -749,43 +752,31 @@ fn parse_layer_types(
     }
 
     let interval = get_usize(text, "full_attention_interval", 4).max(1);
-    let mut out = Vec::with_capacity(num_layers);
-    for i in 0..num_layers {
-        let kind = match family {
-            ModelFamily::Qwen35Dense if is_hybrid_qwen35 => {
-                if (i + 1) % interval == 0 {
-                    LayerKind::FullAttention
-                } else {
+    let out = (0..num_layers)
+        .map(|i| {
+            let is_full = (i + 1).is_multiple_of(interval);
+            match family {
+                ModelFamily::Qwen35Dense if is_hybrid_qwen35 && !is_full => {
                     LayerKind::LinearAttention
                 }
+                ModelFamily::Qwen4Moe | ModelFamily::Mistral5 if is_full => LayerKind::QsaAttention,
+                ModelFamily::Qwen4Moe | ModelFamily::Mistral5 => LayerKind::LinearAttention,
+                ModelFamily::DeepseekV41 => LayerKind::MlaAttention,
+                _ => LayerKind::FullAttention,
             }
-            ModelFamily::Qwen35Dense => LayerKind::FullAttention,
-            ModelFamily::Qwen4Moe | ModelFamily::Mistral5 => {
-                if (i + 1) % interval == 0 {
-                    LayerKind::QsaAttention
-                } else {
-                    LayerKind::LinearAttention
-                }
-            }
-            ModelFamily::DeepseekV41 => LayerKind::MlaAttention,
-            ModelFamily::Inkling2 | ModelFamily::Gemma4 | ModelFamily::MuseGlimmer => {
-                LayerKind::FullAttention
-            }
-        };
-        out.push(kind);
-    }
+        })
+        .collect();
     Ok(out)
 }
 
 fn get_usize(v: &Value, key: &str, default: usize) -> usize {
     v.get(key)
-        .and_then(|x| x.as_u64())
-        .map(|x| x as usize)
-        .unwrap_or(default)
+        .and_then(Value::as_u64)
+        .map_or(default, |x| x as usize)
 }
 
 fn get_f64(v: &Value, key: &str, default: f64) -> f64 {
-    v.get(key).and_then(|x| x.as_f64()).unwrap_or(default)
+    v.get(key).and_then(Value::as_f64).unwrap_or(default)
 }
 
 fn parse_token_ids(v: Option<&Value>) -> Vec<i32> {

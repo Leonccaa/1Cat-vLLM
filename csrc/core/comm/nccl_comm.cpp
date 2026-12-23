@@ -733,4 +733,21 @@ OnecatStatus onecat_comm_barrier(OnecatComm comm, OnecatStream stream) {
       "ncclAllReduce(barrier)");
 }
 
+OnecatStatus onecat_comm_abort(OnecatComm comm) {
+  if (!comm) {
+    onecat::detail::set_last_error("onecat_comm_abort: comm is NULL");
+    return ONECAT_ERR_INVALID_ARG;
+  }
+  if (comm->backend == onecat::comm::CommBackend::SINGLE_GPU) {
+    return ONECAT_OK;
+  }
+  if (comm->backend == onecat::comm::CommBackend::LOCAL_P2P) {
+    return onecat::comm::p2p_abort(comm);
+  }
+  onecat::detail::set_last_error(
+      "onecat_comm_abort: only the local P2P backend can abort its "
+      "collectives");
+  return ONECAT_ERR_UNSUPPORTED;
+}
+
 }  // extern "C"

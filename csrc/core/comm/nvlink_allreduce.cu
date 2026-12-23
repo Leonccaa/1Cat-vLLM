@@ -17,7 +17,8 @@ namespace {
 // Single-pass push+poll loop avoids double HBM reads and overlaps NVLink flight
 // across waves (all kLlArBlocks = 80 CTAs are simultaneously resident on V100).
 template <int WORLD_SIZE, bool HALF>
-__global__ __launch_bounds__(kLlArThreads) void p2p_ll_allreduce_kernel(
+__global__
+__launch_bounds__(kLlArThreads, kLlMinBlocksPerSm) void p2p_ll_allreduce_kernel(
     const P2PDevTable* __restrict__ tbl, const uint4* __restrict__ in_v,
     uint4* __restrict__ out_v, int npack, int self) {
   static_assert(WORLD_SIZE == 2 || WORLD_SIZE == 4);
@@ -54,17 +55,17 @@ __global__ __launch_bounds__(kLlArThreads) void p2p_ll_allreduce_kernel(
         st_volatile_v4_u32(tx2 + s_off, zero_v);
         st_volatile_v4_u32(tx3 + s_off, zero_v);
       }
-      (void)ll_ar_poll_peer<HALF>(mine + static_cast<size_t>(p1) * kChanU4 +
-                                  s_off);
+      (void)ll_ar_poll_peer<HALF>(
+          tbl, mine + static_cast<size_t>(p1) * kChanU4 + s_off);
       st_volatile_v4_u32(mine + static_cast<size_t>(p1) * kChanU4 + s_off,
                          kEmpty);
       if constexpr (WORLD_SIZE == 4) {
-        (void)ll_ar_poll_peer<HALF>(mine + static_cast<size_t>(p2) * kChanU4 +
-                                    s_off);
+        (void)ll_ar_poll_peer<HALF>(
+            tbl, mine + static_cast<size_t>(p2) * kChanU4 + s_off);
         st_volatile_v4_u32(mine + static_cast<size_t>(p2) * kChanU4 + s_off,
                            kEmpty);
-        (void)ll_ar_poll_peer<HALF>(mine + static_cast<size_t>(p3) * kChanU4 +
-                                    s_off);
+        (void)ll_ar_poll_peer<HALF>(
+            tbl, mine + static_cast<size_t>(p3) * kChanU4 + s_off);
         st_volatile_v4_u32(mine + static_cast<size_t>(p3) * kChanU4 + s_off,
                            kEmpty);
       }
@@ -80,23 +81,25 @@ __global__ __launch_bounds__(kLlArThreads) void p2p_ll_allreduce_kernel(
       }
       if constexpr (WORLD_SIZE == 2) {
         const uint4 r0 =
-            (self == 0) ? own_v : ll_ar_poll_peer<HALF>(mine + loc);
-        const uint4 r1 =
-            (self == 1) ? own_v : ll_ar_poll_peer<HALF>(mine + kChanU4 + loc);
+            (self == 0) ? own_v : ll_ar_poll_peer<HALF>(tbl, mine + loc);
+        const uint4 r1 = (self == 1)
+                             ? own_v
+                             : ll_ar_poll_peer<HALF>(tbl, mine + kChanU4 + loc);
         out_v[p] = ll_ar_sum2<HALF>(r0, r1);
         st_volatile_v4_u32(mine + static_cast<size_t>(p1) * kChanU4 + loc,
                            kEmpty);
       } else {
         const uint4 r0 =
-            (self == 0) ? own_v : ll_ar_poll_peer<HALF>(mine + loc);
-        const uint4 r1 =
-            (self == 1) ? own_v : ll_ar_poll_peer<HALF>(mine + kChanU4 + loc);
-        const uint4 r2 = (self == 2)
+            (self == 0) ? own_v : ll_ar_poll_peer<HALF>(tbl, mine + loc);
+        const uint4 r1 = (self == 1)
                              ? own_v
-                             : ll_ar_poll_peer<HALF>(mine + 2u * kChanU4 + loc);
-        const uint4 r3 = (self == 3)
-                             ? own_v
-                             : ll_ar_poll_peer<HALF>(mine + 3u * kChanU4 + loc);
+                             : ll_ar_poll_peer<HALF>(tbl, mine + kChanU4 + loc);
+        const uint4 r2 =
+            (self == 2) ? own_v
+                        : ll_ar_poll_peer<HALF>(tbl, mine + 2u * kChanU4 + loc);
+        const uint4 r3 =
+            (self == 3) ? own_v
+                        : ll_ar_poll_peer<HALF>(tbl, mine + 3u * kChanU4 + loc);
         out_v[p] = ll_ar_sum4<HALF>(r0, r1, r2, r3);
         st_volatile_v4_u32(mine + static_cast<size_t>(p1) * kChanU4 + loc,
                            kEmpty);
@@ -118,7 +121,8 @@ __global__ __launch_bounds__(kLlArThreads) void p2p_ll_allreduce_kernel(
 // Shares strictly disjoint 80-block sub-channels in `ll_ar_buf[0/1]` & `ll_ar_counter[0..79]`
 // with `p2p_ll_allreduce_kernel`: zero 2x LL tag bloat, full 16B payload/packet, 80-SM saturation!
 template <int WORLD_SIZE, bool HALF>
-__global__ __launch_bounds__(kLlArThreads) void p2p_ll_allgather_fp_kernel(
+__global__
+__launch_bounds__(kLlArThreads, kLlMinBlocksPerSm) void p2p_ll_allgather_fp_kernel(
     const P2PDevTable* __restrict__ tbl, const uint4* __restrict__ in_v,
     uint4* __restrict__ out_v, int npack, int self) {
   static_assert(WORLD_SIZE == 2 || WORLD_SIZE == 4);
@@ -155,12 +159,15 @@ __global__ __launch_bounds__(kLlArThreads) void p2p_ll_allgather_fp_kernel(
         st_volatile_v4_u32(tx2 + s_off, zero_v);
         st_volatile_v4_u32(tx3 + s_off, zero_v);
       }
-      (void)ll_ar_poll_peer<HALF>(mine + static_cast<size_t>(p1) * kChanU4 + s_off);
+      (void)ll_ar_poll_peer<HALF>(
+          tbl, mine + static_cast<size_t>(p1) * kChanU4 + s_off);
       st_volatile_v4_u32(mine + static_cast<size_t>(p1) * kChanU4 + s_off, kEmpty);
       if constexpr (WORLD_SIZE == 4) {
-        (void)ll_ar_poll_peer<HALF>(mine + static_cast<size_t>(p2) * kChanU4 + s_off);
+        (void)ll_ar_poll_peer<HALF>(
+            tbl, mine + static_cast<size_t>(p2) * kChanU4 + s_off);
         st_volatile_v4_u32(mine + static_cast<size_t>(p2) * kChanU4 + s_off, kEmpty);
-        (void)ll_ar_poll_peer<HALF>(mine + static_cast<size_t>(p3) * kChanU4 + s_off);
+        (void)ll_ar_poll_peer<HALF>(
+            tbl, mine + static_cast<size_t>(p3) * kChanU4 + s_off);
         st_volatile_v4_u32(mine + static_cast<size_t>(p3) * kChanU4 + s_off, kEmpty);
       }
     }
@@ -185,12 +192,12 @@ __global__ __launch_bounds__(kLlArThreads) void p2p_ll_allgather_fp_kernel(
     uint4* const r3 = (WORLD_SIZE == 4) ? (mine + static_cast<size_t>(p3) * kChanU4) : nullptr;
     loc = blk_off + static_cast<size_t>(threadIdx.x);
     for (int p = first; p < npack; p += stride, loc += kLlArThreads) {
-      d1[p] = ll_ar_poll_peer<HALF>(r1 + loc);
+      d1[p] = ll_ar_poll_peer<HALF>(tbl, r1 + loc);
       st_volatile_v4_u32(r1 + loc, kEmpty);
       if constexpr (WORLD_SIZE == 4) {
-        d2[p] = ll_ar_poll_peer<HALF>(r2 + loc);
+        d2[p] = ll_ar_poll_peer<HALF>(tbl, r2 + loc);
         st_volatile_v4_u32(r2 + loc, kEmpty);
-        d3[p] = ll_ar_poll_peer<HALF>(r3 + loc);
+        d3[p] = ll_ar_poll_peer<HALF>(tbl, r3 + loc);
         st_volatile_v4_u32(r3 + loc, kEmpty);
       }
     }
@@ -229,7 +236,7 @@ __global__ void p2p_allreduce_oneshot_fp16_kernel(
       self_stage_s[i] = src_s[i];
     }
 
-    p2p_block_barrier<WORLD_SIZE>(tbl->ready_flags[slot], self, world_size,
+    p2p_block_barrier<WORLD_SIZE>(tbl, tbl->ready_flags[slot], self, world_size,
                                   gen);
 
     uint4* dst_v = reinterpret_cast<uint4*>(recv_buf);
@@ -261,7 +268,7 @@ __global__ void p2p_allreduce_oneshot_fp16_kernel(
       self_stage_s[i] = src_s[i];
     }
 
-    p2p_block_barrier<WORLD_SIZE>(tbl->ready_flags[slot], self, world_size,
+    p2p_block_barrier<WORLD_SIZE>(tbl, tbl->ready_flags[slot], self, world_size,
                                   gen);
 
     const int W = (WORLD_SIZE > 0) ? WORLD_SIZE : world_size;
@@ -306,7 +313,7 @@ __global__ void p2p_allreduce_oneshot_fp32_kernel(
       self_stage_s[i] = send_buf[i];
     }
 
-    p2p_block_barrier<WORLD_SIZE>(tbl->ready_flags[slot], self, world_size,
+    p2p_block_barrier<WORLD_SIZE>(tbl, tbl->ready_flags[slot], self, world_size,
                                   gen);
 
     uint4* dst_v = reinterpret_cast<uint4*>(recv_buf);
@@ -340,7 +347,7 @@ __global__ void p2p_allreduce_oneshot_fp32_kernel(
       self_stage_s[i] = send_buf[i];
     }
 
-    p2p_block_barrier<WORLD_SIZE>(tbl->ready_flags[slot], self, world_size,
+    p2p_block_barrier<WORLD_SIZE>(tbl, tbl->ready_flags[slot], self, world_size,
                                   gen);
 
     const int W = (WORLD_SIZE > 0) ? WORLD_SIZE : world_size;
@@ -496,8 +503,8 @@ void p2p_allreduce_rs_ag_fp16_kernel(
         }
       }
 
-      p2p_block_barrier<WORLD_SIZE>(tbl->ready_flags[slot], self, world_size,
-                                    cur_gen);
+      p2p_block_barrier<WORLD_SIZE>(tbl, tbl->ready_flags[slot], self,
+                                    world_size, cur_gen);
 
       // Phase 2: Local HBM2 reduce (rank 0..W-1 order) + NVLink P2P PUSH to peers' stage_out.
       const uint4* my_in_v =
@@ -549,8 +556,8 @@ void p2p_allreduce_rs_ag_fp16_kernel(
         }
       }
 
-      p2p_block_barrier<WORLD_SIZE>(tbl->gather_flags[slot], self, world_size,
-                                    cur_gen);
+      p2p_block_barrier<WORLD_SIZE>(tbl, tbl->gather_flags[slot], self,
+                                    world_size, cur_gen);
 
       // Phase 3: Local HBM2 gather from own stage_out (zero remote P2P reads!).
       const uint4* my_out_v =
@@ -578,7 +585,8 @@ void p2p_allreduce_rs_ag_fp16_kernel(
         const size_t s_base = static_cast<size_t>(s) * kMaxSliceScalar;
         for (size_t k = tid; k < se - sb; k += stride) self_in_s[s_base + k] = src_s[sb + k];
       }
-      p2p_block_barrier<WORLD_SIZE>(tbl->ready_flags[slot], self, world_size, cur_gen);
+      p2p_block_barrier<WORLD_SIZE>(tbl, tbl->ready_flags[slot], self,
+                                    world_size, cur_gen);
       const size_t my_sb = (chunk * static_cast<size_t>(self)) / static_cast<size_t>(W);
       const size_t my_se = (chunk * static_cast<size_t>(self + 1)) / static_cast<size_t>(W);
       const size_t my_base = static_cast<size_t>(self) * kMaxSliceScalar;
@@ -593,7 +601,8 @@ void p2p_allreduce_rs_ag_fp16_kernel(
         c_recv[my_sb + k] = res;
         self_out_h[k] = res;
       }
-      p2p_block_barrier<WORLD_SIZE>(tbl->gather_flags[slot], self, world_size, cur_gen);
+      p2p_block_barrier<WORLD_SIZE>(tbl, tbl->gather_flags[slot], self,
+                                    world_size, cur_gen);
       uint16_t* dst_s = reinterpret_cast<uint16_t*>(c_recv);
       for (int step = 1; step < W; ++step) {
         const int p = (self + step < W) ? (self + step) : (self + step - W);
@@ -654,8 +663,8 @@ void p2p_allreduce_rs_ag_fp32_kernel(
         }
       }
 
-      p2p_block_barrier<WORLD_SIZE>(tbl->ready_flags[slot], self, world_size,
-                                    cur_gen);
+      p2p_block_barrier<WORLD_SIZE>(tbl, tbl->ready_flags[slot], self,
+                                    world_size, cur_gen);
 
       const uint4* my_in_v =
           reinterpret_cast<const uint4*>(tbl->stage_in[slot][self]);
@@ -705,8 +714,8 @@ void p2p_allreduce_rs_ag_fp32_kernel(
         }
       }
 
-      p2p_block_barrier<WORLD_SIZE>(tbl->gather_flags[slot], self, world_size,
-                                    cur_gen);
+      p2p_block_barrier<WORLD_SIZE>(tbl, tbl->gather_flags[slot], self,
+                                    world_size, cur_gen);
 
       const uint4* my_out_v =
           reinterpret_cast<const uint4*>(tbl->stage_out[slot][self]);
@@ -737,8 +746,8 @@ void p2p_allreduce_rs_ag_fp32_kernel(
         }
       }
 
-      p2p_block_barrier<WORLD_SIZE>(tbl->ready_flags[slot], self, world_size,
-                                    cur_gen);
+      p2p_block_barrier<WORLD_SIZE>(tbl, tbl->ready_flags[slot], self,
+                                    world_size, cur_gen);
 
       const size_t my_sb =
           (chunk * static_cast<size_t>(self)) / static_cast<size_t>(W);
@@ -760,8 +769,8 @@ void p2p_allreduce_rs_ag_fp32_kernel(
         self_out_s[k] = acc;
       }
 
-      p2p_block_barrier<WORLD_SIZE>(tbl->gather_flags[slot], self, world_size,
-                                    cur_gen);
+      p2p_block_barrier<WORLD_SIZE>(tbl, tbl->gather_flags[slot], self,
+                                    world_size, cur_gen);
 
       uint32_t* dst_u = reinterpret_cast<uint32_t*>(c_recv);
       for (int step = 1; step < W; ++step) {
@@ -833,7 +842,7 @@ __global__ __launch_bounds__(kAgLlThreads, 4) void p2p_allgather_ll_kernel(
 #pragma unroll
     for (int step = 1; step < W; ++step) {
       const int p = (self + step < W) ? (self + step) : (self + step - W);
-      (void)p2p_ll_poll(my_ag + sb + static_cast<size_t>(p) * stride, gen);
+      (void)p2p_ll_poll(tbl, my_ag + sb + static_cast<size_t>(p) * stride, gen);
     }
   }
   for (size_t i = tid; i < n8; i += stride) {
@@ -841,7 +850,8 @@ __global__ __launch_bounds__(kAgLlThreads, 4) void p2p_allgather_ll_kernel(
     for (int step = 1; step < W; ++step) {
       const int p = (self + step < W) ? (self + step) : (self + step - W);
       p2p_st_u2(recv_buf + static_cast<size_t>(p) * slice_bytes, i,
-                p2p_ll_poll(my_ag + static_cast<size_t>(p) * kAgLlChanU4 + i, gen),
+                p2p_ll_poll(
+                    tbl, my_ag + static_cast<size_t>(p) * kAgLlChanU4 + i, gen),
                 recv_a8);
     }
   }
@@ -907,7 +917,8 @@ __global__ __launch_bounds__(256, 4) void p2p_allgather_oneshot_kernel(
           st_cg_v4_u32(b3 + i, v);
           if (self_dst != src_v) self_dst[i] = v;
         }
-        p2p_block_barrier<WORLD_SIZE>(tbl->ready_flags[slot], self, world_size, cur_gen);
+        p2p_block_barrier<WORLD_SIZE>(tbl, tbl->ready_flags[slot], self,
+                                      world_size, cur_gen);
         const uint4* my_box = reinterpret_cast<const uint4*>(tbl->stage_in[slot][self]);
         const uint4* r1 = my_box + static_cast<size_t>(p1) * peer_stride;
         const uint4* r2 = my_box + static_cast<size_t>(p2) * peer_stride;
@@ -931,7 +942,8 @@ __global__ __launch_bounds__(256, 4) void p2p_allgather_oneshot_kernel(
                          v);
           }
         }
-        p2p_block_barrier<WORLD_SIZE>(tbl->ready_flags[slot], self, world_size, cur_gen);
+        p2p_block_barrier<WORLD_SIZE>(tbl, tbl->ready_flags[slot], self,
+                                      world_size, cur_gen);
         const uint4* my_box = reinterpret_cast<const uint4*>(tbl->stage_in[slot][self]);
         for (int step = 1; step < W; ++step) {
           const int p = (self + step < W) ? (self + step) : (self + step - W);
@@ -961,7 +973,8 @@ __global__ __launch_bounds__(256, 4) void p2p_allgather_oneshot_kernel(
   if (blockIdx.x == 0)
     for (size_t k = tail_base + threadIdx.x; k < slice_bytes; k += blockDim.x)
       self_stage[k] = send_buf[k];
-  p2p_block_barrier<WORLD_SIZE>(tbl->ready_flags[slot], self, world_size, cur_gen);
+  p2p_block_barrier<WORLD_SIZE>(tbl, tbl->ready_flags[slot], self, world_size,
+                                cur_gen);
   for (int step = 0; step < W; ++step) {
     const int p = (self + step < W) ? (self + step) : (self + step - W);
     uint8_t* dst_b = recv_buf + static_cast<size_t>(p) * slice_bytes;

@@ -108,6 +108,16 @@ OnecatStatus onecat_comm_all_reduce_rms_norm_fp16(
 
 OnecatStatus onecat_comm_barrier(OnecatComm comm, OnecatStream stream);
 
+// Aborts the collectives of the comm's group after a rank failed: every rank
+// that waits for data of a peer inside a kernel of the group (graph or not)
+// traps well within a second, so its next stream synchronisation reports
+// an error instead of hanging. The group is dead afterwards (there is no reset;
+// the device contexts of the ranks that waited are unusable too). Only the
+// first abort of a group prints who aborted it. Local P2P groups that run their
+// collectives on the devices only: ONECAT_ERR_UNSUPPORTED for NCCL and for a
+// group that runs them on the host; a single-GPU comm has nothing to abort.
+OnecatStatus onecat_comm_abort(OnecatComm comm);
+
 // Direct-push NVLink mailbox + 1-stage fused push-AllReduce-RMSNorm (SM70).
 OnecatStatus onecat_comm_get_direct_push_mailbox(
     OnecatComm comm, void** out_slot0_peers, void** out_slot1_peers,

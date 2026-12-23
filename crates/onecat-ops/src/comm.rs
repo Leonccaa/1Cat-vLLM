@@ -319,6 +319,17 @@ pub fn barrier(comm: &Comm, stream: OnecatStream) -> Result<()> {
     Ok(())
 }
 
+/// Aborts the collectives of `comm`'s group after a rank failed: every rank that waits inside a
+/// kernel of the group for data of a peer traps well within a second, so its next stream
+/// synchronisation reports an error instead of hanging. The group is dead afterwards, and so are
+/// the device contexts of the ranks that were waiting. Only the first abort of a group prints who
+/// aborted it. Unsupported for NCCL and for a group that runs its collectives on the host.
+#[inline]
+pub fn abort(comm: &Comm) -> Result<()> {
+    check(unsafe { ffi::onecat_comm_abort(comm.raw()) })?;
+    Ok(())
+}
+
 // ============================================================================
 // NVLink DirectPush & P2P-LL Fused Collectives
 // ============================================================================

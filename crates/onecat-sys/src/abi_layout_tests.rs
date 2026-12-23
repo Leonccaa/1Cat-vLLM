@@ -1093,6 +1093,21 @@ const EXPECTED_LAYOUT: &[(&str, Option<&str>, usize)] = &[
         offset_of!(ffi::OnecatQsaPreIndexDesc, write_ring),
     ),
     (
+        "OnecatQsaPreIndexDesc",
+        Some("idx_codec"),
+        offset_of!(ffi::OnecatQsaPreIndexDesc, idx_codec),
+    ),
+    (
+        "OnecatQsaPreIndexDesc",
+        Some("idx_shard_rank"),
+        offset_of!(ffi::OnecatQsaPreIndexDesc, idx_shard_rank),
+    ),
+    (
+        "OnecatQsaPreIndexDesc",
+        Some("idx_shard_count"),
+        offset_of!(ffi::OnecatQsaPreIndexDesc, idx_shard_count),
+    ),
+    (
         "OnecatQsaTopkPagesDesc",
         None,
         size_of::<ffi::OnecatQsaTopkPagesDesc>(),
@@ -1496,6 +1511,126 @@ const EXPECTED_LAYOUT: &[(&str, Option<&str>, usize)] = &[
         "OnecatQsaFusedPrepDesc",
         Some("compute_q"),
         offset_of!(ffi::OnecatQsaFusedPrepDesc, compute_q),
+    ),
+    (
+        "OnecatQsaFusedPrepDesc",
+        Some("idx_codec"),
+        offset_of!(ffi::OnecatQsaFusedPrepDesc, idx_codec),
+    ),
+    (
+        "OnecatQsaFusedPrepDesc",
+        Some("idx_shard_rank"),
+        offset_of!(ffi::OnecatQsaFusedPrepDesc, idx_shard_rank),
+    ),
+    (
+        "OnecatQsaFusedPrepDesc",
+        Some("idx_shard_count"),
+        offset_of!(ffi::OnecatQsaFusedPrepDesc, idx_shard_count),
+    ),
+    (
+        "OnecatQsaShardSelectDesc",
+        None,
+        size_of::<ffi::OnecatQsaShardSelectDesc>(),
+    ),
+    (
+        "OnecatQsaShardSelectDesc",
+        Some("q_idx"),
+        offset_of!(ffi::OnecatQsaShardSelectDesc, q_idx),
+    ),
+    (
+        "OnecatQsaShardSelectDesc",
+        Some("k_idx_shard"),
+        offset_of!(ffi::OnecatQsaShardSelectDesc, k_idx_shard),
+    ),
+    (
+        "OnecatQsaShardSelectDesc",
+        Some("block_table"),
+        offset_of!(ffi::OnecatQsaShardSelectDesc, block_table),
+    ),
+    (
+        "OnecatQsaShardSelectDesc",
+        Some("token_to_seq"),
+        offset_of!(ffi::OnecatQsaShardSelectDesc, token_to_seq),
+    ),
+    (
+        "OnecatQsaShardSelectDesc",
+        Some("query_positions"),
+        offset_of!(ffi::OnecatQsaShardSelectDesc, query_positions),
+    ),
+    (
+        "OnecatQsaShardSelectDesc",
+        Some("seq_lens"),
+        offset_of!(ffi::OnecatQsaShardSelectDesc, seq_lens),
+    ),
+    (
+        "OnecatQsaShardSelectDesc",
+        Some("seq_lens_cb"),
+        offset_of!(ffi::OnecatQsaShardSelectDesc, seq_lens_cb),
+    ),
+    (
+        "OnecatQsaShardSelectDesc",
+        Some("scores"),
+        offset_of!(ffi::OnecatQsaShardSelectDesc, scores),
+    ),
+    (
+        "OnecatQsaShardSelectDesc",
+        Some("local_pairs"),
+        offset_of!(ffi::OnecatQsaShardSelectDesc, local_pairs),
+    ),
+    (
+        "OnecatQsaShardSelectDesc",
+        Some("gathered_pairs"),
+        offset_of!(ffi::OnecatQsaShardSelectDesc, gathered_pairs),
+    ),
+    (
+        "OnecatQsaShardSelectDesc",
+        Some("out_topk_pages"),
+        offset_of!(ffi::OnecatQsaShardSelectDesc, out_topk_pages),
+    ),
+    (
+        "OnecatQsaShardSelectDesc",
+        Some("num_seqs"),
+        offset_of!(ffi::OnecatQsaShardSelectDesc, num_seqs),
+    ),
+    (
+        "OnecatQsaShardSelectDesc",
+        Some("num_rows"),
+        offset_of!(ffi::OnecatQsaShardSelectDesc, num_rows),
+    ),
+    (
+        "OnecatQsaShardSelectDesc",
+        Some("max_pages"),
+        offset_of!(ffi::OnecatQsaShardSelectDesc, max_pages),
+    ),
+    (
+        "OnecatQsaShardSelectDesc",
+        Some("block_size"),
+        offset_of!(ffi::OnecatQsaShardSelectDesc, block_size),
+    ),
+    (
+        "OnecatQsaShardSelectDesc",
+        Some("topk_num_pages"),
+        offset_of!(ffi::OnecatQsaShardSelectDesc, topk_num_pages),
+    ),
+    (
+        "OnecatQsaShardSelectDesc",
+        Some("min_sparse_kv_len"),
+        offset_of!(ffi::OnecatQsaShardSelectDesc, min_sparse_kv_len),
+    ),
+    (
+        "OnecatQsaShardSelectDesc",
+        Some("shard_rank"),
+        offset_of!(ffi::OnecatQsaShardSelectDesc, shard_rank),
+    ),
+    (
+        "OnecatQsaShardSelectDesc",
+        Some("shard_count"),
+        offset_of!(ffi::OnecatQsaShardSelectDesc, shard_count),
+    ),
+    (
+        "OnecatQsaShardSelectDesc",
+        Some("idx_codec"),
+        offset_of!(ffi::OnecatQsaShardSelectDesc, idx_codec),
     ),
     (
         "OnecatSpecCtxKvWriteDesc",

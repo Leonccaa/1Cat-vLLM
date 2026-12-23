@@ -99,9 +99,9 @@ __global__ __launch_bounds__(1024, 1) void p2p_allreduce_push_sandwich_norm_fp16
         vr = res_v[tid];
         vw = __ldg(post_w_v + tid);
         float a0, a1, a2, a3, a4, a5, a6, a7;
-        p2p_recv_reduce_and_reset_u4<WORLD_SIZE>(
-            self_rx, p1, p2, p3, row_u4, tid, own_esc, a0, a1, a2, a3, a4, a5,
-            a6, a7);
+        p2p_recv_reduce_and_reset_u4<WORLD_SIZE>(tbl, self_rx, p1, p2, p3,
+                                                 row_u4, tid, own_esc, a0, a1,
+                                                 a2, a3, a4, a5, a6, a7);
         x_u4 = pack_f8_to_u4(a0, a1, a2, a3, a4, a5, a6, a7);
         sum_sq1 = sum_sq_u4(x_u4);
       }
@@ -146,9 +146,9 @@ __global__ __launch_bounds__(1024, 1) void p2p_allreduce_push_sandwich_norm_fp16
           }
         }
         float a0, a1, a2, a3, a4, a5, a6, a7;
-        p2p_recv_reduce_and_reset_u4<WORLD_SIZE>(
-            self_rx, p1, p2, p3, row_u4, i, own_esc, a0, a1, a2, a3, a4, a5, a6,
-            a7);
+        p2p_recv_reduce_and_reset_u4<WORLD_SIZE>(tbl, self_rx, p1, p2, p3,
+                                                 row_u4, i, own_esc, a0, a1, a2,
+                                                 a3, a4, a5, a6, a7);
         const uint4 x_u4 = pack_f8_to_u4(a0, a1, a2, a3, a4, a5, a6, a7);
         hidden_v[i] = x_u4;
         sum_sq1 += sum_sq_u4(x_u4);

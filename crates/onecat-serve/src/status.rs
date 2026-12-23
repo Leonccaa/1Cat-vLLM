@@ -469,6 +469,7 @@ fn acceleration_paths(state: &ServeState, steps: usize) -> (Vec<&'static str>, V
                 "enabled": true,
                 "kernel": plan.kernels.attention,
                 "kv_codec": plan.kv_codec.as_str(),
+                "qsa_index": plan.scheduler.qsa_index.as_str(),
                 "dcp_size": plan.dcp_size,
             },
             "moe": moe_path,

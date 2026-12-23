@@ -10,10 +10,13 @@ use std::path::{Path, PathBuf};
 
 use anyhow::{Result, bail};
 use onecat_ops::DeviceInfo;
-use onecat_plan::{EngineConfig, ModelConfig, SM70ExecutionPlan, SchedulerPolicyConfig};
+use onecat_plan::{
+    EngineConfig, ModelConfig, QsaIndexer, SM70ExecutionPlan, SchedulerPolicyConfig,
+};
 use onecat_weights::{
-    ExternalDraftKind, SourceFormat, WeightArena, synthesize_gguf_config_json,
-    validate_mmproj_for_model, validate_onecw_pack_for_plan, validate_overlays_for_source,
+    ExternalDraftKind, SourceFormat, WeightArena, probe_source_qsa_indexer,
+    synthesize_gguf_config_json, validate_mmproj_for_model, validate_onecw_pack_for_plan,
+    validate_overlays_for_source,
 };
 
 use crate::cache_cmd::{PackOverlayArgs, resolve_mtp_steps};
@@ -150,6 +153,7 @@ pub(crate) fn preflight_model_and_overlays(input: &PreflightInput<'_>) -> Result
                 Some(model_cfg.hidden_size),
             )?;
             let external_dflash2 = apply_validated_overlays(&mut model_cfg, validated);
+            model_cfg.qsa_indexer = probe_qsa_indexer(&model_dir, fmt, &model_cfg);
             Ok(PreflightModel {
                 effective_model_dir: model_dir,
                 existing_pack_dir: PathBuf::new(),
@@ -169,6 +173,7 @@ pub(crate) fn preflight_model_and_overlays(input: &PreflightInput<'_>) -> Result
                 Some(model_cfg.hidden_size),
             )?;
             let external_dflash2 = apply_validated_overlays(&mut model_cfg, validated);
+            model_cfg.qsa_indexer = probe_qsa_indexer(input.model, fmt, &model_cfg);
             Ok(PreflightModel {
                 effective_model_dir: input.model.to_path_buf(),
                 existing_pack_dir: PathBuf::new(),
@@ -229,6 +234,14 @@ fn validate_pack_headers(pack_dir: &Path, input: &PreflightInput<'_>) -> Result<
     }
 }
 
+/// Unreadable headers leave the question to packing and loading, which report the cause.
+fn probe_qsa_indexer(model: &Path, format: SourceFormat, model_cfg: &ModelConfig) -> QsaIndexer {
+    probe_source_qsa_indexer(model, format, model_cfg).unwrap_or_else(|e| {
+        tracing::warn!("QSA indexer not checked before packing, the planned KV capacity may leave it out: {e:#}");
+        QsaIndexer::Unknown
+    })
+}
+
 fn apply_validated_overlays(
     model_cfg: &mut ModelConfig,
     validated: onecat_weights::ValidatedOverlays,
@@ -251,6 +264,10 @@ fn apply_validated_overlays(
 }
 
 #[cfg(test)]
+#[path = "preflight_qsa_tests.rs"]
+mod qsa_tests;
+
+#[cfg(test)]
 mod tests {
     use std::fs::{self, File};
     use std::io::Write;
@@ -267,9 +284,9 @@ mod tests {
 
     const GIB: u64 = 1024 * 1024 * 1024;
 
-    struct TmpGuard(PathBuf);
+    pub(super) struct TmpGuard(pub(super) PathBuf);
     impl TmpGuard {
-        fn new(tag: &str) -> Self {
+        pub(super) fn new(tag: &str) -> Self {
             static SEQ: AtomicU64 = AtomicU64::new(0);
             let n = SEQ.fetch_add(1, Ordering::Relaxed);
             let p = std::env::temp_dir().join(format!(
@@ -287,7 +304,7 @@ mod tests {
         }
     }
 
-    fn full_mesh_v100s(n: usize) -> Vec<DeviceInfo> {
+    pub(super) fn full_mesh_v100s(n: usize) -> Vec<DeviceInfo> {
         let all_bits = (1u32 << n) - 1;
         (0..n as i32)
             .map(|id| DeviceInfo {
@@ -306,7 +323,7 @@ mod tests {
             .collect()
     }
 
-    fn write_dummy_1cw(path: &Path, rank: u32, tp_size: u32) {
+    pub(super) fn write_dummy_1cw(path: &Path, rank: u32, tp_size: u32) {
         let hdr = OnecwHeader {
             magic: ONECW_MAGIC,
             version: ONECW_VERSION,
@@ -329,7 +346,7 @@ mod tests {
         fs::write(path, buf).unwrap();
     }
 
-    fn write_min_st(path: &Path, tensors: &[(&str, Vec<usize>)]) {
+    pub(super) fn write_min_st(path: &Path, tensors: &[(&str, Vec<usize>)]) {
         let mut hdr = serde_json::Map::new();
         let mut payload = Vec::new();
         for (name, shape) in tensors {

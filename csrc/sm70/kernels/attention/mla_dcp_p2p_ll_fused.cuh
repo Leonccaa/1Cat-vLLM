@@ -123,21 +123,21 @@ __global__ __launch_bounds__(64, 8) void mla_ring_prep_dcp_ag_fp16_kernel(
           base_loc + static_cast<size_t>(k) * 64u + static_cast<size_t>(tid);
       {
         const size_t l1 = static_cast<size_t>(p1) * kChanU4 + loc;
-        const uint4 pv = ll_ar_poll_peer<true>(mine + l1);
+        const uint4 pv = ll_ar_poll_peer<true>(tbl, mine + l1);
         st_volatile_v4_u32(mine + l1, kEmpty);
         q_ag_u4[((static_cast<size_t>(p1) * num_tokens + tok) * 8 + h) * 64 +
                 tid] = pv;
       }
       {
         const size_t l2 = static_cast<size_t>(p2) * kChanU4 + loc;
-        const uint4 pv = ll_ar_poll_peer<true>(mine + l2);
+        const uint4 pv = ll_ar_poll_peer<true>(tbl, mine + l2);
         st_volatile_v4_u32(mine + l2, kEmpty);
         q_ag_u4[((static_cast<size_t>(p2) * num_tokens + tok) * 8 + h) * 64 +
                 tid] = pv;
       }
       {
         const size_t l3 = static_cast<size_t>(p3) * kChanU4 + loc;
-        const uint4 pv = ll_ar_poll_peer<true>(mine + l3);
+        const uint4 pv = ll_ar_poll_peer<true>(tbl, mine + l3);
         st_volatile_v4_u32(mine + l3, kEmpty);
         q_ag_u4[((static_cast<size_t>(p3) * num_tokens + tok) * 8 + h) * 64 +
                 tid] = pv;
@@ -336,7 +336,7 @@ mla_dcp_splitk_reduce_ll_combine_invrope_h8_kernel(
       if (sub != self) {
         const size_t lloc = static_cast<size_t>(sub) * kChanU4 + base_loc +
                             static_cast<size_t>(kh) * 65u + 64u;
-        const uint4 lp = ll_ar_poll_peer<false>(mine + lloc);
+        const uint4 lp = ll_ar_poll_peer<false>(tbl, mine + lloc);
         st_volatile_v4_u32(mine + lloc, kEmpty);
         lv = __uint_as_float(lp.x);
       }
@@ -383,7 +383,7 @@ mla_dcp_splitk_reduce_ll_combine_invrope_h8_kernel(
       const size_t h_base = base_loc + static_cast<size_t>(kh) * 65u;
       auto poll_clear = [&](int p) -> uint4 {
         const size_t loc = static_cast<size_t>(p) * kChanU4 + h_base + sub;
-        const uint4 pv = ll_ar_poll_peer<true>(mine + loc);
+        const uint4 pv = ll_ar_poll_peer<true>(tbl, mine + loc);
         st_volatile_v4_u32(mine + loc, kEmpty);
         return pv;
       };
@@ -580,7 +580,7 @@ __global__ __launch_bounds__(128, 4) void mla_idx_rope_qw_dcp_ag_kernel(
       for (int k = 0; k < 3; ++k) {
         const int p = peers[k];
         const size_t pl = static_cast<size_t>(p) * kChanU4 + loc;
-        const uint4 pv = ll_ar_poll_peer<true>(mine + pl);
+        const uint4 pv = ll_ar_poll_peer<true>(tbl, mine + pl);
         st_volatile_v4_u32(mine + pl, kEmpty);
         q_ag_u4[((static_cast<size_t>(p) * num_tokens + tok) * 8 + h) * 16 +
                 tid] = pv;
@@ -593,7 +593,7 @@ __global__ __launch_bounds__(128, 4) void mla_idx_rope_qw_dcp_ag_kernel(
       const int32_t h = h0 + kh;
       const size_t wl = static_cast<size_t>(p) * kChanU4 + base_loc +
                         static_cast<size_t>(kh) * 17u + 16u;
-      const uint4 pv = ll_ar_poll_peer<false>(mine + wl);
+      const uint4 pv = ll_ar_poll_peer<false>(tbl, mine + wl);
       st_volatile_v4_u32(mine + wl, kEmpty);
       w_ag_out_fp32[(static_cast<size_t>(p) * num_tokens + tok) * 8 + h] =
           __uint_as_float(pv.x);
@@ -652,13 +652,13 @@ void mla_dcp_ll_all_gather_u64_kernel(
   loc = blk_off + static_cast<size_t>(tid);
   for (int32_t idx = q_id * kThreads + tid; idx < n_u4;
        idx += kStride, loc += kThreads) {
-    const uint4 v1 = ll_ar_poll_peer<false>(r1 + loc);
+    const uint4 v1 = ll_ar_poll_peer<false>(tbl, r1 + loc);
     st_volatile_v4_u32(r1 + loc, kEmpty);
     dst_u4[static_cast<size_t>(p1) * n_u4 + idx] = v1;
-    const uint4 v2 = ll_ar_poll_peer<false>(r2 + loc);
+    const uint4 v2 = ll_ar_poll_peer<false>(tbl, r2 + loc);
     st_volatile_v4_u32(r2 + loc, kEmpty);
     dst_u4[static_cast<size_t>(p2) * n_u4 + idx] = v2;
-    const uint4 v3 = ll_ar_poll_peer<false>(r3 + loc);
+    const uint4 v3 = ll_ar_poll_peer<false>(tbl, r3 + loc);
     st_volatile_v4_u32(r3 + loc, kEmpty);
     dst_u4[static_cast<size_t>(p3) * n_u4 + idx] = v3;
   }

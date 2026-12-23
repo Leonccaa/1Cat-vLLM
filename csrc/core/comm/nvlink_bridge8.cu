@@ -50,24 +50,27 @@ __global__ __launch_bounds__(kLlArThreads, 2) void p2p_bridge8_ll_allreduce_kern
       uint4* const tx_owner = tbl->ll_ar_buf[parity][owner_rank] +
                               static_cast<size_t>(local) * kChanU4;
       st_volatile_v4_u32(tx_owner + loc, own_v);
-      const uint4 res = ll_ar_poll_peer<HALF>(mine + 5u * kChanU4 + loc);
+      const uint4 res = ll_ar_poll_peer<HALF>(tbl, mine + 5u * kChanU4 + loc);
       st_volatile_v4_u32(mine + 5u * kChanU4 + loc, kEmpty);
       return res;
     }
-    const uint4 r0 = (local == 0) ? own_v : ll_ar_poll_peer<HALF>(mine + loc);
+    const uint4 r0 =
+        (local == 0) ? own_v : ll_ar_poll_peer<HALF>(tbl, mine + loc);
     const uint4 r1 =
-        (local == 1) ? own_v : ll_ar_poll_peer<HALF>(mine + kChanU4 + loc);
+        (local == 1) ? own_v : ll_ar_poll_peer<HALF>(tbl, mine + kChanU4 + loc);
     const uint4 r2 =
-        (local == 2) ? own_v : ll_ar_poll_peer<HALF>(mine + 2u * kChanU4 + loc);
+        (local == 2) ? own_v
+                     : ll_ar_poll_peer<HALF>(tbl, mine + 2u * kChanU4 + loc);
     const uint4 r3 =
-        (local == 3) ? own_v : ll_ar_poll_peer<HALF>(mine + 3u * kChanU4 + loc);
+        (local == 3) ? own_v
+                     : ll_ar_poll_peer<HALF>(tbl, mine + 3u * kChanU4 + loc);
     st_volatile_v4_u32(mine + static_cast<size_t>(p1) * kChanU4 + loc, kEmpty);
     st_volatile_v4_u32(mine + static_cast<size_t>(p2) * kChanU4 + loc, kEmpty);
     st_volatile_v4_u32(mine + static_cast<size_t>(p3) * kChanU4 + loc, kEmpty);
 
     const uint4 is_esc = ll_ar_escape_u4<HALF>(ll_ar_sum4<HALF>(r0, r1, r2, r3));
     st_volatile_v4_u32(tbl->ll_ar_buf[parity][br] + 4u * kChanU4 + loc, is_esc);
-    const uint4 peer_is = ll_ar_poll_peer<HALF>(mine + 4u * kChanU4 + loc);
+    const uint4 peer_is = ll_ar_poll_peer<HALF>(tbl, mine + 4u * kChanU4 + loc);
     st_volatile_v4_u32(mine + 4u * kChanU4 + loc, kEmpty);
 
     const uint4 total = (island == 0) ? ll_ar_sum2<HALF>(is_esc, peer_is)
@@ -139,7 +142,7 @@ __global__ __launch_bounds__(kLlArThreads, 2) void p2p_bridge8_ll_allreduce_2hop
 
   auto step_packet = [&](uint4 own_v, size_t loc) -> uint4 {
     st_volatile_v4_u32(tx_br + loc, own_v);
-    const uint4 peer_br = ll_ar_poll_peer<HALF>(mine + 4u * kChanU4 + loc);
+    const uint4 peer_br = ll_ar_poll_peer<HALF>(tbl, mine + 4u * kChanU4 + loc);
     st_volatile_v4_u32(mine + 4u * kChanU4 + loc, kEmpty);
     const uint4 pair_sum = (island == 0) ? ll_ar_sum2<HALF>(own_v, peer_br)
                                          : ll_ar_sum2<HALF>(peer_br, own_v);
@@ -149,13 +152,17 @@ __global__ __launch_bounds__(kLlArThreads, 2) void p2p_bridge8_ll_allreduce_2hop
     st_volatile_v4_u32(tx2 + loc, pair_esc);
     st_volatile_v4_u32(tx3 + loc, pair_esc);
 
-    const uint4 r0 = (local == 0) ? pair_esc : ll_ar_poll_peer<HALF>(mine + loc);
-    const uint4 r1 =
-        (local == 1) ? pair_esc : ll_ar_poll_peer<HALF>(mine + kChanU4 + loc);
+    const uint4 r0 =
+        (local == 0) ? pair_esc : ll_ar_poll_peer<HALF>(tbl, mine + loc);
+    const uint4 r1 = (local == 1)
+                         ? pair_esc
+                         : ll_ar_poll_peer<HALF>(tbl, mine + kChanU4 + loc);
     const uint4 r2 =
-        (local == 2) ? pair_esc : ll_ar_poll_peer<HALF>(mine + 2u * kChanU4 + loc);
+        (local == 2) ? pair_esc
+                     : ll_ar_poll_peer<HALF>(tbl, mine + 2u * kChanU4 + loc);
     const uint4 r3 =
-        (local == 3) ? pair_esc : ll_ar_poll_peer<HALF>(mine + 3u * kChanU4 + loc);
+        (local == 3) ? pair_esc
+                     : ll_ar_poll_peer<HALF>(tbl, mine + 3u * kChanU4 + loc);
     st_volatile_v4_u32(mine + static_cast<size_t>(p1) * kChanU4 + loc, kEmpty);
     st_volatile_v4_u32(mine + static_cast<size_t>(p2) * kChanU4 + loc, kEmpty);
     st_volatile_v4_u32(mine + static_cast<size_t>(p3) * kChanU4 + loc, kEmpty);
@@ -263,7 +270,7 @@ __global__ __launch_bounds__(256, 2) void p2p_bridge8_rs_ag_kernel(
       }
     }
 
-    p2p_island4_barrier(tbl->ready_flags[slot], self, cur_gen);
+    p2p_island4_barrier(tbl, tbl->ready_flags[slot], self, cur_gen);
 
     // Phase 2: Local 4-rank reduce -> push across bridge into br's stage_out[slot][0].
     const uint4* my_in = reinterpret_cast<const uint4*>(tbl->stage_in[slot][self]);
@@ -320,7 +327,7 @@ __global__ __launch_bounds__(256, 2) void p2p_bridge8_rs_ag_kernel(
     }
 
     // Disjoint index (`br = self ^ 4`) inside `ready_flags[slot]`.
-    p2p_bridge_pair_barrier(tbl->ready_flags[slot], self, cur_gen);
+    p2p_bridge_pair_barrier(tbl, tbl->ready_flags[slot], self, cur_gen);
 
     // Phase 3: Canonical is0 + is1 sum -> write own dst_v & push to 3 intra-island peers.
     const uint4* my_br_box =
@@ -377,7 +384,7 @@ __global__ __launch_bounds__(256, 2) void p2p_bridge8_rs_ag_kernel(
       }
     }
 
-    p2p_island4_barrier(tbl->gather_flags[slot], self, cur_gen);
+    p2p_island4_barrier(tbl, tbl->gather_flags[slot], self, cur_gen);
 
     // Phase 4: Local gather of the other 3 slices from own stage_out[slot].
     const uint4* r1 = my_br_box + static_cast<size_t>(1 + p1_loc) * kSliceMaxVec;
@@ -405,7 +412,7 @@ __global__ __launch_bounds__(256, 2) void p2p_bridge8_rs_ag_kernel(
       }
     }
     // Bridge-pair ack ensures neither island can overtake slot reuse on next chunk/call.
-    p2p_bridge_pair_barrier(tbl->gather_flags[slot], self, cur_gen);
+    p2p_bridge_pair_barrier(tbl, tbl->gather_flags[slot], self, cur_gen);
   }
   p2p_commit_generation(tbl, cur_gen - 1u);
 }
@@ -458,7 +465,7 @@ __global__ __launch_bounds__(256, 4) void p2p_bridge8_broadcast_kernel(
               cur_gen);
         }
       }
-      p2p_island4_barrier(tbl->ready_flags[slot], self, cur_gen);
+      p2p_island4_barrier(tbl, tbl->ready_flags[slot], self, cur_gen);
       if (self != root_rank) {
         const uint4* my_box =
             reinterpret_cast<const uint4*>(tbl->stage_in[slot][self]);
@@ -472,7 +479,9 @@ __global__ __launch_bounds__(256, 4) void p2p_bridge8_broadcast_kernel(
         if (threadIdx.x == 0) {
           const uint32_t* ack =
               &tbl->gather_flags[slot][self][fbase + static_cast<uint32_t>(bridge_root)];
-          while (static_cast<int32_t>(ld_acquire_sys_u32(ack) - cur_gen) < 0) {
+          for (uint32_t misses = 0u;
+               static_cast<int32_t>(ld_acquire_sys_u32(ack) - cur_gen) < 0;) {
+            spin_miss(tbl, misses);
           }
         }
         __syncthreads();
@@ -482,7 +491,10 @@ __global__ __launch_bounds__(256, 4) void p2p_bridge8_broadcast_kernel(
         if (threadIdx.x == 0) {
           const uint32_t* my_flag =
               &tbl->ready_flags[slot][self][fbase + static_cast<uint32_t>(root_rank)];
-          while (static_cast<int32_t>(ld_acquire_sys_u32(my_flag) - cur_gen) < 0) {
+          for (uint32_t misses = 0u;
+               static_cast<int32_t>(ld_acquire_sys_u32(my_flag) - cur_gen) <
+               0;) {
+            spin_miss(tbl, misses);
           }
         }
         __syncthreads();
@@ -509,7 +521,7 @@ __global__ __launch_bounds__(256, 4) void p2p_bridge8_broadcast_kernel(
               cur_gen);
         }
       }
-      p2p_island4_barrier(tbl->ready_flags[slot], self, cur_gen);
+      p2p_island4_barrier(tbl, tbl->ready_flags[slot], self, cur_gen);
       if (self != bridge_root) {
         const uint4* my_box =
             reinterpret_cast<const uint4*>(tbl->stage_in[slot][self]);
@@ -572,8 +584,8 @@ __global__ __launch_bounds__(256, 2) void p2p_bridge8_allgather_kernel(
     }
 
     // Intra-island & bridge slots are disjoint inside `ready_flags[slot]`.
-    p2p_island4_barrier(tbl->ready_flags[slot], self, cur_gen);
-    p2p_bridge_pair_barrier(tbl->ready_flags[slot], self, cur_gen);
+    p2p_island4_barrier(tbl, tbl->ready_flags[slot], self, cur_gen);
+    p2p_bridge_pair_barrier(tbl, tbl->ready_flags[slot], self, cur_gen);
 
     const uint4* my_in = reinterpret_cast<const uint4*>(tbl->stage_in[slot][self]);
     const uint4* my_out = reinterpret_cast<const uint4*>(tbl->stage_out[slot][self]);
@@ -603,7 +615,7 @@ __global__ __launch_bounds__(256, 2) void p2p_bridge8_allgather_kernel(
       st_cg_v4_u32(f3 + i, bv);
     }
 
-    p2p_island4_barrier(tbl->gather_flags[slot], self, cur_gen);
+    p2p_island4_barrier(tbl, tbl->gather_flags[slot], self, cur_gen);
 
     uint4* d_r1 = reinterpret_cast<uint4*>(
         recv_buf + static_cast<size_t>(rem_ib0 | p1_loc) * slice_bytes + off);
@@ -619,7 +631,7 @@ __global__ __launch_bounds__(256, 2) void p2p_bridge8_allgather_kernel(
       d_r2[i] = ld_global_cv_v4_u32(rf2 + i);
       d_r3[i] = ld_global_cv_v4_u32(rf3 + i);
     }
-    p2p_bridge_pair_barrier(tbl->gather_flags[slot], self, cur_gen);
+    p2p_bridge_pair_barrier(tbl, tbl->gather_flags[slot], self, cur_gen);
   }
   p2p_commit_generation(tbl, cur_gen - 1u);
 }
@@ -629,9 +641,9 @@ __global__ void p2p_bridge8_barrier_kernel(const P2PDevTable* __restrict__ tbl,
                                            int self) {
   const uint32_t gen = ld_global_cv_u32(tbl->local_gen) + 1u;
   const uint32_t slot = gen & 1u;
-  p2p_island4_barrier(tbl->ready_flags[slot], self, gen);
-  p2p_bridge_pair_barrier(tbl->ready_flags[slot], self, gen);
-  p2p_island4_barrier(tbl->gather_flags[slot], self, gen);
+  p2p_island4_barrier(tbl, tbl->ready_flags[slot], self, gen);
+  p2p_bridge_pair_barrier(tbl, tbl->ready_flags[slot], self, gen);
+  p2p_island4_barrier(tbl, tbl->gather_flags[slot], self, gen);
   if (threadIdx.x == 0) {
     *tbl->local_gen = gen;
     __threadfence();

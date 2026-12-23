@@ -17,6 +17,7 @@ pub mod model_config;
 pub mod plan;
 mod prefix_budget;
 pub use prefix_budget::compute_dynamic_prefix_gdn_slots_plan;
+pub mod qsa_index;
 mod qwen4_budget;
 mod qwen4_rope;
 pub mod scheduler_config;
@@ -39,7 +40,7 @@ pub use capacity::{
 pub use config::{EngineConfig, KvCodecKind};
 pub use host_kv_budget::{
     HostKvPlan, HostKvTierMode, compact_kv_page_bytes, kv_replica_group_size,
-    qsa_idx_bytes_per_virtual_block, resolve_dflash2_draft_kv_codec, resolve_mtp_draft_kv_codec,
+    resolve_dflash2_draft_kv_codec, resolve_mtp_draft_kv_codec,
 };
 pub use inkling2_layout::{Inkling2CacheLayout, LoopBlendSelection};
 pub use lane::{PrefillLanePlan, PrefillLaneTier};
@@ -47,6 +48,7 @@ pub use model_config::{LayerKind, ModelConfig, ModelFamily, QuantScheme};
 pub use plan::{
     ContextCapacityBounds, DEFAULT_GRAPH_BUCKETS, KernelSelection, SM70ExecutionPlan, VramBudget,
 };
+pub use qsa_index::{QSA_INDEX_DIM, QsaIndexLayout, QsaIndexMode, QsaIndexer, QsaSelectPlan};
 pub use qwen4_rope::{Qwen4Rope, Qwen4RopeSource};
 pub use scheduler_config::{
     DEFAULT_PREFIX_STATE_VRAM_RATIO, DEFAULT_SCHEDULE_CONSERVATIVENESS, HybridCheckpointLevelKind,

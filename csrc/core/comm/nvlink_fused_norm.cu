@@ -91,7 +91,7 @@ __launch_bounds__(512, 1) void p2p_prefill_push_rs_rms_norm_ag_fp16_kernel(
       }
     }
 
-    p2p_block_barrier<WORLD_SIZE>(tbl->ready_flags[slot], self, WORLD_SIZE,
+    p2p_block_barrier<WORLD_SIZE>(tbl, tbl->ready_flags[slot], self, WORLD_SIZE,
                                   gen);
 
     // Phase 2: Reduce own shard in FP32 + Residual Add + RMSNorm + PUSH AG.
@@ -176,8 +176,8 @@ __launch_bounds__(512, 1) void p2p_prefill_push_rs_rms_norm_ag_fp16_kernel(
       }
     }
 
-    p2p_block_barrier<WORLD_SIZE>(tbl->gather_flags[slot], self, WORLD_SIZE,
-                                  gen);
+    p2p_block_barrier<WORLD_SIZE>(tbl, tbl->gather_flags[slot], self,
+                                  WORLD_SIZE, gen);
 
     // Phase 3: Copy remote peers' normalized shards from local stage_out[slot]
     // into hidden_inout (100% local HBM2 copy @ ~800 GB/s).
@@ -325,7 +325,7 @@ __global__ __launch_bounds__(320, 2) void p2p_prefill_push_rs_rms_norm_ag_h5120_
       }
     }
 
-    p2p_block_barrier<WORLD_SIZE>(tbl->ready_flags[slot], self, WORLD_SIZE,
+    p2p_block_barrier<WORLD_SIZE>(tbl, tbl->ready_flags[slot], self, WORLD_SIZE,
                                   gen);
 
     // Phase 2: Reduce own shard (bit-exact order) + Residual Add + RMSNorm +
@@ -433,8 +433,8 @@ __global__ __launch_bounds__(320, 2) void p2p_prefill_push_rs_rms_norm_ag_h5120_
       }
     }
 
-    p2p_block_barrier<WORLD_SIZE>(tbl->gather_flags[slot], self, WORLD_SIZE,
-                                  gen);
+    p2p_block_barrier<WORLD_SIZE>(tbl, tbl->gather_flags[slot], self,
+                                  WORLD_SIZE, gen);
 
     // Phase 3: Pipelined burst copy of remote peers' normalized shards into
     // hidden_inout (bypass L1 via ld.global.cv so reused double-buffered slots
@@ -522,7 +522,7 @@ __global__ void p2p_allreduce_rms_norm_fp16_kernel(
       self_stage_v[i] = hidden_v[i];
     }
 
-    p2p_block_barrier<WORLD_SIZE>(tbl->ready_flags[slot], self, world_size,
+    p2p_block_barrier<WORLD_SIZE>(tbl, tbl->ready_flags[slot], self, world_size,
                                   gen);
 
     uint4 reg_x0 = make_uint4(0u, 0u, 0u, 0u);
@@ -567,7 +567,7 @@ __global__ void p2p_allreduce_rms_norm_fp16_kernel(
       self_stage_row[d] = hidden_row_u16[d];
     }
 
-    p2p_block_barrier<WORLD_SIZE>(tbl->ready_flags[slot], self, world_size,
+    p2p_block_barrier<WORLD_SIZE>(tbl, tbl->ready_flags[slot], self, world_size,
                                   gen);
 
     __half* target_mid = (residual_inout != nullptr)

@@ -4,6 +4,7 @@
 // NeoX RoPE + KV Write + Pre-Index Kernels. Zero getenv, LOCAL == 0 on SM70.
 
 #include "kernels/attention/qsa_core.cuh"
+#include "qsa_index_codec.cuh"
 #include "tq4_nc_common.cuh"
 
 namespace {
@@ -107,9 +108,10 @@ __launch_bounds__(128, 4) void qsa_pre_index_k_compress_d128_r64_kernel(
     const int32_t* __restrict__ block_table,
     const int32_t* __restrict__ state_slots,
     const __half* __restrict__ raw_k_ring,  // [max_slots, 4, 128]
-    __half* __restrict__ k_idx_cache,  // [num_blocks, page_size_idx, 1, 128]
+    void* __restrict__ k_idx_cache,         // see qsa_index_codec.cuh
     int32_t num_seqs, int32_t num_tokens, int32_t idx_heads,
-    int32_t page_size_idx, int32_t max_pages, float rms_eps) {
+    int32_t page_size_idx, int32_t max_pages, float rms_eps,
+    onecat::qsa_index::Codec idx_codec) {
   const int32_t warp = static_cast<int32_t>(threadIdx.x >> 5);
   const int32_t lane = static_cast<int32_t>(threadIdx.x & 31);
   const int32_t tok = static_cast<int32_t>(blockIdx.x) * 4 + warp;
@@ -180,13 +182,8 @@ __launch_bounds__(128, 4) void qsa_pre_index_k_compress_d128_r64_kernel(
 
   const half2 o01 = __floats2half2_rn(a0, a1);
   const half2 o23 = __floats2half2_rn(a2, a3);
-  uint2 out_v;
-  out_v.x = *reinterpret_cast<const unsigned int*>(&o01);
-  out_v.y = *reinterpret_cast<const unsigned int*>(&o23);
-  const int64_t dst_off =
-      (static_cast<int64_t>(phys_block) * page_size_idx + page_off) * 128 +
-      lane * 4;
-  *reinterpret_cast<uint2*>(k_idx_cache + dst_off) = out_v;
+  onecat::qsa_index::store_row(k_idx_cache, phys_block, page_off, page_size_idx,
+                               o01, o23, lane, idx_codec);
 }
 
 __global__ __launch_bounds__(128, 4) void qsa_pre_index_k_ring_update_kernel(
@@ -293,10 +290,10 @@ __launch_bounds__(256, 4) void qsa_pre_index_decode_fused_d128_r64_kernel(
     const int32_t* __restrict__ block_table,
     const int32_t* __restrict__ state_slots,
     const int32_t* __restrict__ out_state_slots,
-    __half* __restrict__ raw_k_ring, __half* __restrict__ k_idx_cache,
+    __half* __restrict__ raw_k_ring, void* __restrict__ k_idx_cache,
     __half* __restrict__ q_idx_out, int32_t num_seqs, int32_t num_tokens,
     int32_t idx_heads, int32_t page_size_idx, int32_t max_pages,
-    int32_t q_blocks, float rms_eps) {
+    int32_t q_blocks, float rms_eps, onecat::qsa_index::Codec idx_codec) {
   __shared__ __align__(16) uint2 s_old[4][32];
   __shared__ __align__(16) uint2 s_new[8][32];
   __shared__ int32_t s_pos[8];
@@ -423,14 +420,9 @@ __launch_bounds__(256, 4) void qsa_pre_index_decode_fused_d128_r64_kernel(
                 rms_eps);
             const half2 o01 = __floats2half2_rn(v0, v1);
             const half2 o23 = __floats2half2_rn(v2, v3);
-            uint2 out_v;
-            out_v.x = *reinterpret_cast<const unsigned int*>(&o01);
-            out_v.y = *reinterpret_cast<const unsigned int*>(&o23);
-            const int64_t dst_off =
-                (static_cast<int64_t>(phys_block) * page_size_idx + page_off) *
-                    128 +
-                lane * 4;
-            *reinterpret_cast<uint2*>(k_idx_cache + dst_off) = out_v;
+            onecat::qsa_index::store_row(k_idx_cache, phys_block, page_off,
+                                         page_size_idx, o01, o23, lane,
+                                         idx_codec);
           }
         }
       }
@@ -532,14 +524,9 @@ __launch_bounds__(256, 4) void qsa_pre_index_decode_fused_d128_r64_kernel(
                 rms_eps);
             const half2 o01 = __floats2half2_rn(v0, v1);
             const half2 o23 = __floats2half2_rn(v2, v3);
-            uint2 out_v;
-            out_v.x = *reinterpret_cast<const unsigned int*>(&o01);
-            out_v.y = *reinterpret_cast<const unsigned int*>(&o23);
-            const int64_t dst_off =
-                (static_cast<int64_t>(phys_block) * page_size_idx + page_off) *
-                    128 +
-                lane * 4;
-            *reinterpret_cast<uint2*>(k_idx_cache + dst_off) = out_v;
+            onecat::qsa_index::store_row(k_idx_cache, phys_block, page_off,
+                                         page_size_idx, o01, o23, lane,
+                                         idx_codec);
           }
         }
       }
@@ -617,11 +604,12 @@ qsa_qk_norm_rope_kv_write_and_pre_index_d256_r64_kernel(
     const int32_t* __restrict__ block_table,
     const int32_t* __restrict__ state_slots,
     const int32_t* __restrict__ out_state_slots,
-    __half* __restrict__ raw_k_ring, __half* __restrict__ k_idx_cache,
+    __half* __restrict__ raw_k_ring, void* __restrict__ k_idx_cache,
     __half* __restrict__ q_idx_out, int32_t num_seqs, int32_t num_tokens,
     int32_t num_q_heads, int32_t num_kv_heads, int32_t idx_heads,
     int32_t page_size_idx, int32_t max_pages, int32_t kv_blocks,
-    int32_t q_blocks, float rms_eps, bool gemma_norm) {
+    int32_t q_blocks, float rms_eps, bool gemma_norm,
+    onecat::qsa_index::Codec idx_codec) {
   __shared__ union {
     struct {
       float buf[256];
@@ -950,14 +938,9 @@ qsa_qk_norm_rope_kv_write_and_pre_index_d256_r64_kernel(
               cos_sin_cache + static_cast<int64_t>(pos - 3) * 64, lane, rms_eps);
           const half2 o01 = __floats2half2_rn(v0, v1);
           const half2 o23 = __floats2half2_rn(v2, v3);
-          uint2 out_v;
-          out_v.x = *reinterpret_cast<const unsigned int*>(&o01);
-          out_v.y = *reinterpret_cast<const unsigned int*>(&o23);
-          const int64_t dst_off =
-              (static_cast<int64_t>(phys_block) * page_size_idx + page_off) *
-                  128 +
-              lane * 4;
-          *reinterpret_cast<uint2*>(k_idx_cache + dst_off) = out_v;
+          onecat::qsa_index::store_row(k_idx_cache, phys_block, page_off,
+                                       page_size_idx, o01, o23, lane,
+                                       idx_codec);
         }
       }
     }
@@ -1040,6 +1023,14 @@ OnecatStatus onecat_attn_qsa_pre_index_fp16(const OnecatQsaPreIndexDesc* desc,
         "onecat_attn_qsa_pre_index_fp16: null pointer");
     return ONECAT_ERR_INVALID_ARG;
   }
+  onecat::qsa_index::Codec idx_codec{};
+  if (!onecat::qsa_index::resolve_codec(desc->idx_codec, desc->idx_shard_rank,
+                                        desc->idx_shard_count, page_size_idx,
+                                        idx_codec)) {
+    onecat::detail::set_last_error(
+        "onecat_attn_qsa_pre_index_fp16: invalid index codec");
+    return ONECAT_ERR_INVALID_ARG;
+  }
 
   onecat::detail::ScopedDevice dev_guard(
       onecat::detail::unwrap_stream_device(stream));
@@ -1063,9 +1054,9 @@ OnecatStatus onecat_attn_qsa_pre_index_fp16(const OnecatQsaPreIndexDesc* desc,
         static_cast<const float*>(desc->cos_sin_cache), desc->positions,
         desc->query_start_loc, desc->block_table, desc->state_slots,
         desc->out_state_slots, static_cast<__half*>(desc->raw_k_ring),
-        static_cast<__half*>(desc->k_idx_cache),
-        static_cast<__half*>(desc->q_idx_out), num_seqs, num_tokens, idx_heads,
-        page_size_idx, max_pages, q_blocks, rms_eps);
+        desc->k_idx_cache, static_cast<__half*>(desc->q_idx_out), num_seqs,
+        num_tokens, idx_heads, page_size_idx, max_pages, q_blocks, rms_eps,
+        idx_codec);
     return onecat::detail::check_cuda(
         cudaGetLastError(), "onecat_attn_qsa_pre_index_fp16(fused)");
   }
@@ -1091,9 +1082,8 @@ OnecatStatus onecat_attn_qsa_pre_index_fp16(const OnecatQsaPreIndexDesc* desc,
       static_cast<const __half*>(desc->k_norm_w),
       static_cast<const float*>(desc->cos_sin_cache), desc->positions,
       desc->query_start_loc, desc->block_table, desc->state_slots,
-      static_cast<const __half*>(desc->raw_k_ring),
-      static_cast<__half*>(desc->k_idx_cache), num_seqs, num_tokens, idx_heads,
-      page_size_idx, max_pages, rms_eps);
+      static_cast<const __half*>(desc->raw_k_ring), desc->k_idx_cache, num_seqs,
+      num_tokens, idx_heads, page_size_idx, max_pages, rms_eps, idx_codec);
   OnecatStatus st2 = onecat::detail::check_cuda(
       cudaGetLastError(), "onecat_attn_qsa_pre_index_fp16(k_compress)");
   if (st2 != ONECAT_OK) {
@@ -1145,6 +1135,15 @@ OnecatStatus onecat_qsa_qk_norm_rope_kv_write_and_pre_index_quant(
         "onecat_qsa_qk_norm_rope_kv_write_and_pre_index_quant: null pointer");
     return ONECAT_ERR_INVALID_ARG;
   }
+  onecat::qsa_index::Codec idx_codec{};
+  if (!onecat::qsa_index::resolve_codec(desc->idx_codec, desc->idx_shard_rank,
+                                        desc->idx_shard_count,
+                                        desc->page_size_idx, idx_codec)) {
+    onecat::detail::set_last_error(
+        "onecat_qsa_qk_norm_rope_kv_write_and_pre_index_quant: invalid index "
+        "codec");
+    return ONECAT_ERR_INVALID_ARG;
+  }
   onecat::detail::ScopedDevice dev_guard(
       onecat::detail::unwrap_stream_device(stream));
   if (dev_guard.err != cudaSuccess) {
@@ -1172,11 +1171,11 @@ OnecatStatus onecat_qsa_qk_norm_rope_kv_write_and_pre_index_quant(
         static_cast<const __half*>(desc->idx_k_norm_w), desc->query_start_loc,
         desc->block_table, desc->state_slots, desc->out_state_slots,
         static_cast<__half*>(desc->raw_k_ring),
-        static_cast<__half*>(desc->k_idx_cache),
+        desc->k_idx_cache,
         static_cast<__half*>(desc->q_idx_out), num_seqs, num_tokens,
         desc->num_q_heads, desc->num_kv_heads, desc->idx_heads,
         desc->page_size_idx, desc->max_pages, kv_blocks, q_blocks,
-        desc->rms_eps, desc->gemma_norm);
+        desc->rms_eps, desc->gemma_norm, idx_codec);
   };
   if (kv_codec == ONECAT_KV_INT8_PER_TOKEN_HEAD) {
     launch(std::integral_constant<OnecatKvCodec, ONECAT_KV_INT8_PER_TOKEN_HEAD>{});
