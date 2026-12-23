@@ -180,10 +180,10 @@ impl ContinuousScheduler {
         images: &[VisionImageInput],
         tenant: u64,
     ) -> Vec<u64> {
-        if images.is_empty() && !self.mtp_prefix_next {
+        if images.is_empty() {
             return self
                 .kv_pool
-                .peek_prefix_hashes_for_lora(prompt_tokens, tenant);
+                .peek_text_prefix(prompt_tokens, tenant, self.mtp_prefix_next);
         }
         let key = self.admission_prefix_key(prompt_tokens, images, tenant, usize::MAX);
         let matched = self.kv_pool.match_prefix_len(key.as_slice());
@@ -196,10 +196,10 @@ impl ContinuousScheduler {
         images: &[VisionImageInput],
         tenant: u64,
     ) -> usize {
-        if images.is_empty() && !self.mtp_prefix_next {
+        if images.is_empty() {
             return self
                 .kv_pool
-                .match_prompt_prefix_blocks_for_lora(prompt_tokens, tenant);
+                .match_text_prefix(prompt_tokens, tenant, self.mtp_prefix_next);
         }
         let key = self.admission_prefix_key(prompt_tokens, images, tenant, usize::MAX);
         self.kv_pool.match_prefix_len(key.as_slice())
@@ -636,5 +636,70 @@ mod tests {
         assert_eq!(s3.input.positions[0], 4);
         assert_eq!(s3.input.vision_inputs.len(), 1);
         sched.commit_step(&s3, &[7], &tok);
+    }
+
+    #[test]
+    fn text_residency_queries_match_canonical_prefix_keys() {
+        let input: Vec<_> = (1..=113).collect();
+        for next in [false, true] {
+            let key = prefix_key_for_end(&input, &[], 77, 16, 64, next);
+            let mut pool = PagedKvPool::new(12, 16, true);
+            pool.register_sequence_with_key_for_lora(1, &key, input.len(), 0, 77)
+                .unwrap();
+            pool.append_slots(1, 64).unwrap();
+            pool.commit_prefix_key(1, &key);
+            pool.free_sequence(1);
+
+            // L1 holds 0..4. The L2 gap at 5 must hide block 6.
+            let all = prefix_key_for_end(&input, &[], 77, 16, 112, next);
+            // Token 32 is also block 1's successor in MTP. The branch leaves
+            // the compressed edge at that block, or at block 2 without MTP.
+            let mut branch = input.clone();
+            branch[32] = -1;
+            let first = if next { 1 } else { 2 };
+            let alternate = prefix_key_for_end(&branch, &[], 77, 16, 112, next);
+            pool.enable_hicache(8192, 1024);
+            let l2 = pool.hicache_mut().unwrap();
+            for (key, indices) in [
+                (&all, &[4, 6][..]),
+                (&alternate, &[first, first + 1, first + 3][..]),
+            ] {
+                for &i in indices {
+                    l2.record_evict(key.as_slice()[i], i, None, None).unwrap();
+                }
+            }
+
+            let s = ContinuousScheduler::new(pool, 8, 4, 32, 128, true, 5, 4, vec![999])
+                .with_hybrid_prefix_cache(8, 4)
+                .with_mtp_prefix_next(next);
+            assert_eq!(s.mtp_prefix_next, next);
+            let both = s.peek_resident_with_l2(&input, &[], 77);
+            assert_eq!((both.l1_blocks, both.l2_blocks), (4, 1));
+            let m = s.peek_resident_with_l2(&branch, &[], 77);
+            assert_eq!((m.l1_blocks, m.l2_blocks), (first, 2));
+            assert_eq!(m.hashes, alternate.as_slice()[..first + 2]);
+
+            for end in 0..=input.len() {
+                for changed in [None, Some(0), Some(16), Some(32), Some(64), Some(80)] {
+                    let mut tokens = input[..end].to_vec();
+                    if let Some(i) = changed.filter(|&i| i < end) {
+                        tokens[i] = -1;
+                    }
+                    for tenant in [77, 78] {
+                        let full = s.admission_prefix_key(&tokens, &[], tenant, usize::MAX);
+                        let n = s.kv_pool.match_prefix_len(full.as_slice());
+                        assert_eq!(
+                            s.peek_resident_with_l2(&tokens, &[], tenant),
+                            s.kv_pool.peek_prefix_keys_with_l2(full.as_slice()),
+                        );
+                        assert_eq!(s.match_req_prefix_blocks(&tokens, &[], tenant), n);
+                        assert_eq!(
+                            s.peek_resident_hashes(&tokens, &[], tenant),
+                            full.as_slice()[..n]
+                        );
+                    }
+                }
+            }
+        }
     }
 }
