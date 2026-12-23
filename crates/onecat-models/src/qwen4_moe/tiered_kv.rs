@@ -186,6 +186,35 @@ pub(super) fn alloc_qwen4_kv_arena_and_tiered(
     Ok((kv_arena, tiered_kv, total_virt, idx_blocks))
 }
 
+/// How many queries of a prompt pass one sparse attention call may take so that every page they read
+/// has one of the `avail_read` hot slots; `None` when the whole pass fits in one call.
+///
+/// A sequence never reads more pages than it has blocks, however many queries read them. Only
+/// `queries * topk` would cut a pass over a short conversation into dozens of calls. `kv_blocks` is the
+/// longest sequence's; its blocks are counted as if one DCP rank held them all.
+fn prefill_sub_queries(
+    avail_read: usize,
+    topk: usize,
+    num_seqs: usize,
+    num_tokens: usize,
+    kv_blocks: usize,
+) -> Option<usize> {
+    let raw_sub = (avail_read / topk.max(1)).max(1);
+    if num_tokens <= raw_sub || num_seqs * kv_blocks <= avail_read {
+        return None;
+    }
+    if kv_blocks <= avail_read {
+        return Some(num_tokens);
+    }
+    Some(if raw_sub >= 64 {
+        ((raw_sub / 64) * 64).min(256)
+    } else if raw_sub >= 16 {
+        (raw_sub / 16) * 16
+    } else {
+        raw_sub
+    })
+}
+
 impl Qwen4ExecView<'_> {
     /// Returns `(kv_slot_mapping, tiered_active)` for layer `li`.
     /// Fast Path (`!overflow_active`) executes ZERO extra kernels and matches native GPU/DCP.
@@ -340,17 +369,17 @@ impl Qwen4ExecView<'_> {
             ((num_tokens as usize) / blk_sz + (num_seqs as usize) * 2).div_ceil(dcp) + 16;
         let avail_read = part_hot.saturating_sub(write_pages);
         let topk_num = sh.qsa_topk_num_pages.max(1) as usize;
-        let raw_sub = (avail_read / topk_num).max(1);
-        if (num_tokens as usize) <= raw_sub {
+        let kv_blocks = (max_kv_len.max(1) as usize).div_ceil(blk_sz);
+        let Some(safe_sub_q) = prefill_sub_queries(
+            avail_read,
+            topk_num,
+            num_seqs as usize,
+            num_tokens as usize,
+            kv_blocks,
+        ) else {
             return Ok(None);
-        }
-        let safe_sub_q = if raw_sub >= 64 {
-            ((raw_sub / 64) * 64).min(256)
-        } else if raw_sub >= 16 {
-            (raw_sub / 16) * 16
-        } else {
-            raw_sub
-        } as i32;
+        };
+        let safe_sub_q = safe_sub_q as i32;
 
         let q_dim_local = (sh.local_q_heads * sh.head_dim) as usize;
         let kv = &sh.kv_arena.layers[li];
@@ -644,5 +673,38 @@ impl Qwen4MoeRank {
             }
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::prefill_sub_queries;
+
+    // Qwen 3.8 Flash-Next: 6,968 hot slots, 81 of them for the pass's own writes, 129 pages a query.
+    const AVAIL: usize = 6_887;
+    const TOPK: usize = 129;
+
+    #[test]
+    fn a_prompt_whose_blocks_all_fit_is_read_in_one_call() {
+        assert_eq!(prefill_sub_queries(AVAIL, TOPK, 1, 2_048, 650), None);
+        assert_eq!(prefill_sub_queries(AVAIL, TOPK, 1, 2_048, AVAIL), None);
+        assert_eq!(prefill_sub_queries(AVAIL, TOPK, 4, 2_048, 1_700), None);
+    }
+
+    #[test]
+    fn prompts_that_fit_alone_but_not_together_are_read_one_by_one() {
+        assert_eq!(
+            prefill_sub_queries(AVAIL, TOPK, 4, 2_048, 1_800),
+            Some(2_048)
+        );
+    }
+
+    #[test]
+    fn a_longer_prompt_is_cut_so_that_its_queries_fit() {
+        for (avail, topk) in [(AVAIL, TOPK), (40_000, TOPK), (1_000, TOPK), (6_887, 33)] {
+            let n = prefill_sub_queries(avail, topk, 1, 4_096, avail + 1).unwrap();
+            assert!((1..=256).contains(&n) && n * topk <= avail, "{n} queries");
+        }
+        assert_eq!(prefill_sub_queries(AVAIL, TOPK, 1, 48, 60_000), None);
     }
 }
