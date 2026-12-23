@@ -329,6 +329,7 @@ impl ContinuousScheduler {
                     ev.rebuild_tokens,
                     ev.is_fork,
                     slot as usize,
+                    &self.pending_state_l2_promotes,
                 );
                 if let Some(op) = demote_op {
                     self.pending_state_l2_demotes.push(op);

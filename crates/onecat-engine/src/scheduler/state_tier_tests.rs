@@ -313,3 +313,42 @@ fn reasoning_turn_prompt_checkpoint_survives_via_l2_when_turn2_strips_thought_to
         "Premix L2 must preserve GPU L1 KV with zero unit evictions"
     );
 }
+
+#[test]
+fn a_step_never_writes_the_host_slot_one_of_its_promotions_reads() {
+    let tok = TestTok;
+    // Two GPU state slots, three host ones: p4 and p5 end on the GPU, p1, p2 and p3 on the host.
+    let kv = PagedKvPool::new(128, 4, true);
+    let mut sched = ContinuousScheduler::new(kv, 8, 4, 32, 128, true, 0, 0, vec![999])
+        .with_hybrid_prefix_cache(9, 2)
+        .with_l2_state_cache(3);
+    let prompt = |n: i32| (100 * n..100 * n + 12).collect::<Vec<i32>>();
+    let (mut demotes, mut promotes, mut rxs) = (Vec::new(), Vec::new(), Vec::new());
+    for n in 1..=5 {
+        let (req, rx) = make_req(n as u64, prompt(n), 1);
+        rxs.push(rx);
+        sched.enqueue(req);
+        run_to_completion(&mut sched, &tok, &mut demotes, &mut promotes);
+    }
+    assert_eq!(sched.l2_state_metrics().used, 3);
+
+    // p1 and p3 come back in one step. A worker runs its demotions before its promotions, so the
+    // room made for p3 must not be the slot p1's state is still read from.
+    for (id, n) in [(6, 1), (7, 3)] {
+        let (req, rx) = make_req(id, prompt(n), 1);
+        rxs.push(rx);
+        sched.enqueue(req);
+    }
+    let Some(ScheduledWork::Standard(step)) = sched.schedule_next() else {
+        panic!("expected Standard step");
+    };
+    assert_eq!(step.state_l2_promote_ops.len(), 2);
+    for up in &step.state_l2_promote_ops {
+        for down in &step.state_l2_demote_ops {
+            assert!(
+                down.l2_state_slot != up.l2_state_slot,
+                "{down:?} overwrites what {up:?} reads"
+            );
+        }
+    }
+}
