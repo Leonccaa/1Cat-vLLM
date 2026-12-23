@@ -156,6 +156,7 @@ fn dummy_evict_op() -> onecat_kv::HiCacheEvictOp {
         l1_block_id: 0,
         l2_slot_id: 0,
         gdn_snapshot_slot: None,
+        src_state_slab_slot: None,
     }
 }
 

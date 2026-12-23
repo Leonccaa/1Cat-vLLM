@@ -6,6 +6,10 @@
 use base64::Engine as _;
 use serde_json::Value;
 
+use crate::vision_input::vision_expand::{
+    escape_literal_media_placeholders, unescape_literal_media_placeholders,
+};
+
 /// Maximum decoded byte size for inline UTF-8 text attachments (`file` / `input_file`).
 const MAX_INLINE_TEXT_FILE_BYTES: usize = 16 * 1024 * 1024;
 
@@ -119,7 +123,7 @@ pub fn try_extract_content_and_media(
             let (mut text, mut media) = (String::new(), Vec::new());
             for (idx, part) in parts.iter().enumerate() {
                 if let Some(s) = part.as_str() {
-                    text.push_str(s);
+                    text.push_str(&escape_literal_media_placeholders(s));
                     continue;
                 }
                 let Some(part_obj) = part.as_object() else {
@@ -141,7 +145,7 @@ pub fn try_extract_content_and_media(
                 match kind {
                     "text" | "input_text" | "output_text" => {
                         let t = require_text_str(part.get("text"), idx, kind)?;
-                        text.push_str(t);
+                        text.push_str(&escape_literal_media_placeholders(t));
                     }
                     "refusal" => {
                         let r = match part.get("refusal") {
@@ -157,7 +161,7 @@ pub fn try_extract_content_and_media(
                                 ));
                             }
                         };
-                        text.push_str(r);
+                        text.push_str(&escape_literal_media_placeholders(r));
                     }
                     "image_url" | "input_image" => {
                         let inner = part.get("image_url");
@@ -194,7 +198,7 @@ pub fn try_extract_content_and_media(
                         if !text.is_empty() && !text.ends_with('\n') && !file_text.is_empty() {
                             text.push('\n');
                         }
-                        text.push_str(&file_text);
+                        text.push_str(&escape_literal_media_placeholders(&file_text));
                     }
                     "document" => {
                         let doc_text = crate::sampling_defaults::extract_anthropic_document_text(
@@ -205,12 +209,15 @@ pub fn try_extract_content_and_media(
                         if !text.is_empty() && !text.ends_with('\n') && !doc_text.is_empty() {
                             text.push('\n');
                         }
-                        text.push_str(&doc_text);
+                        text.push_str(&escape_literal_media_placeholders(&doc_text));
                     }
                     other => {
                         return Err(format!("unsupported content[{idx}] type '{other}'"));
                     }
                 }
+            }
+            if media.is_empty() {
+                text = unescape_literal_media_placeholders(&text).into_owned();
             }
             Ok((text, media))
         }

@@ -917,6 +917,7 @@ impl HybridPrefixCache {
         }
         match &removed.state {
             HybridStateKind::GdnSlot(slot) => self.push_free_gdn_slot(*slot),
+            HybridStateKind::HostStateSlot(_) => {}
             HybridStateKind::CompactBoundary(bytes) => {
                 self.boundary_bytes_used = self.boundary_bytes_used.saturating_sub(bytes.len());
             }

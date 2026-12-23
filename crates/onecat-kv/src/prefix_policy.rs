@@ -99,6 +99,9 @@ pub struct HybridCacheTierMetrics {
 pub enum HybridStateKind {
     /// Dedicated checkpoint snapshot slot in the GPU GDN state pool (disjoint from active slots).
     GdnSlot(i32),
+    /// State snapshot already resident in CPU `HostStateSlab` slot `s`, ready for zero-PCIe
+    /// host-to-host spillover into `L2HostHiCache` when evicted from `L2StateCache`.
+    HostStateSlot(usize),
     /// Compact serialized CPU boundary state (DeepSeek-V4.1 `<= 128`-token C2 + Engram history).
     CompactBoundary(Vec<u8>),
 }
@@ -281,7 +284,7 @@ pub(crate) fn prefill_cost_units(rebuild_tokens: usize, is_fork: bool, hit_count
 #[inline]
 pub(crate) fn boundary_len(state: &HybridStateKind) -> usize {
     match state {
-        HybridStateKind::GdnSlot(_) => 0,
+        HybridStateKind::GdnSlot(_) | HybridStateKind::HostStateSlot(_) => 0,
         HybridStateKind::CompactBoundary(b) => b.len(),
     }
 }

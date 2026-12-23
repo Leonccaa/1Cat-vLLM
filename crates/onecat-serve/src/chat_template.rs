@@ -292,8 +292,12 @@ impl ChatTemplateRenderer {
     /// Renders `messages` into a model-ready prompt string.
     /// Automatically falls back to the built-in family template if a HuggingFace
     /// template uses unsupported Python methods at render time.
-    pub fn render(&self, messages: &[TemplateMessage], opts: &RenderOptions<'_>) -> RenderedPrompt {
-        let image_count: usize = messages
+    pub fn render(
+        &self,
+        raw_messages: &[TemplateMessage],
+        raw_opts: &RenderOptions<'_>,
+    ) -> RenderedPrompt {
+        let image_count: usize = raw_messages
             .iter()
             .map(|m| {
                 if m.media.is_empty() {
@@ -303,6 +307,38 @@ impl ChatTemplateRenderer {
                 }
             })
             .sum();
+        let escaped_msgs_buf;
+        let escaped_tools_buf;
+        let escaped_extra_buf;
+        let opts_owned;
+        let (messages, opts) = if image_count > 0 {
+            escaped_msgs_buf =
+                crate::vision_input::vision_expand::escape_template_messages_for_media(
+                    raw_messages,
+                );
+            escaped_tools_buf = raw_opts.tools.map(|t| {
+                let mut v = t.to_vec();
+                for item in &mut v {
+                    crate::vision_input::vision_expand::escape_json_strings_in_place(item);
+                }
+                v
+            });
+            escaped_extra_buf = raw_opts.extra_kwargs.map(|m| {
+                let mut cloned = m.clone();
+                for v in cloned.values_mut() {
+                    crate::vision_input::vision_expand::escape_json_strings_in_place(v);
+                }
+                cloned
+            });
+            opts_owned = RenderOptions {
+                tools: escaped_tools_buf.as_deref(),
+                extra_kwargs: escaped_extra_buf.as_ref(),
+                ..*raw_opts
+            };
+            (escaped_msgs_buf.as_slice(), &opts_owned)
+        } else {
+            (raw_messages, raw_opts)
+        };
         let plan = plan_positional_tool_alignment(messages);
         let is_reordered = plan.is_reordered();
         let needs_adjust = is_reordered || !plan.content_overrides.is_empty();
@@ -369,24 +405,19 @@ impl ChatTemplateRenderer {
         plan: &PositionalToolPlan,
         opts: &RenderOptions<'_>,
     ) -> Value {
-        let msgs_val = if plan.content_overrides.is_empty() {
-            let ordered: Vec<&TemplateMessage> =
-                plan.order.iter().map(|&idx| &messages[idx]).collect();
-            serde_json::to_value(&ordered).unwrap_or_else(|_| Value::Array(Vec::new()))
-        } else {
-            let adjusted: Vec<TemplateMessage> = plan
-                .order
-                .iter()
-                .map(|&idx| {
-                    let mut cloned = messages[idx].clone();
-                    if let Some(ov) = plan.content_overrides.get(&idx) {
-                        cloned.content.clone_from(ov);
-                    }
-                    cloned
-                })
-                .collect();
-            serde_json::to_value(&adjusted).unwrap_or_else(|_| Value::Array(Vec::new()))
-        };
+        let ordered_msgs: Vec<TemplateMessage> = plan
+            .order
+            .iter()
+            .map(|&idx| {
+                let mut cloned = messages[idx].clone();
+                if let Some(ov) = plan.content_overrides.get(&idx) {
+                    cloned.content.clone_from(ov);
+                }
+                cloned
+            })
+            .collect();
+        let msgs_val =
+            serde_json::to_value(&ordered_msgs).unwrap_or_else(|_| Value::Array(Vec::new()));
         self.build_context_value(msgs_val, opts)
     }
 

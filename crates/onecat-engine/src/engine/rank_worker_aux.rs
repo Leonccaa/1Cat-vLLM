@@ -207,6 +207,30 @@ pub(super) fn resolve_mtp_graph_bucket(
     }))
 }
 
+pub(super) fn execute_state_slab_to_hicache_handoff_lockstep(
+    ctx: &RankCtx,
+    st: &mut ActiveRankState,
+    evict_ops: &[HiCacheEvictOp],
+) -> Result<()> {
+    if !evict_ops.iter().any(|op| op.src_state_slab_slot.is_some()) {
+        return Ok(());
+    }
+    let (Some(hc), Some(slab)) = (&mut st.hicache_host, &st.state_slab) else {
+        return Ok(());
+    };
+    if hc.needs_state_slab_capture_alloc(evict_ops) {
+        run_lockstep_cuda_alloc(
+            ctx.world_size,
+            &ctx.graph_barrier,
+            &ctx.lockstep_failed_gen,
+            &mut st.lockstep_gen,
+            || hc.capture_state_slab_snapshots(slab, evict_ops),
+        )
+    } else {
+        hc.capture_state_slab_snapshots(slab, evict_ops)
+    }
+}
+
 pub(super) fn execute_state_l2_demotes_lockstep(
     ctx: &RankCtx,
     st: &mut ActiveRankState,

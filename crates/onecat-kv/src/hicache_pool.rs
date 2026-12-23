@@ -25,6 +25,14 @@ impl PagedKvPool {
         }
     }
 
+    /// Caps concurrent host GDN/SWA snapshots tracked in L2 to match `RankHiCacheHost`.
+    #[inline]
+    pub fn set_hicache_max_gdn_snapshots(&mut self, max_gdn_snapshots: usize) {
+        if let Some(ref mut l2) = self.hicache {
+            l2.set_max_gdn_snapshots(max_gdn_snapshots);
+        }
+    }
+
     #[inline]
     pub fn has_hicache(&self) -> bool {
         self.hicache.is_some()
@@ -118,6 +126,46 @@ impl PagedKvPool {
                 l1_block_id: HICACHE_SKIP_KV_EVICT_L1_BLOCK,
                 l2_slot_id,
                 gdn_snapshot_slot: Some(gdn_snapshot_slot),
+                src_state_slab_slot: None,
+            });
+        }
+        true
+    }
+
+    /// Attaches an already-host-resident `HostStateSlab` slot to a block hash in L2 HiCache,
+    /// updating any matching pending evict op (or emitting a state-only host-to-host copy op when
+    /// the KV block itself was already resident in L2).
+    pub fn attach_evicted_state_slab_snapshot(
+        &mut self,
+        block_hash: u64,
+        state_slab_slot: usize,
+    ) -> bool {
+        let Some(ref mut l2) = self.hicache else {
+            return false;
+        };
+        let had_gdn = l2.has_gdn_snapshot(block_hash);
+        if !l2.attach_gdn_snapshot(block_hash, usize::MAX, None) {
+            return false;
+        }
+        let mut updated_existing = false;
+        for op in self.pending_evict_ops.iter_mut().rev() {
+            if op.block_hash == block_hash {
+                op.gdn_snapshot_slot = None;
+                op.src_state_slab_slot = Some(state_slab_slot);
+                updated_existing = true;
+                break;
+            }
+        }
+        if !updated_existing
+            && !had_gdn
+            && let Some(l2_slot_id) = l2.slot_of(block_hash)
+        {
+            self.pending_evict_ops.push(HiCacheEvictOp {
+                block_hash,
+                l1_block_id: HICACHE_SKIP_KV_EVICT_L1_BLOCK,
+                l2_slot_id,
+                gdn_snapshot_slot: None,
+                src_state_slab_slot: Some(state_slab_slot),
             });
         }
         true

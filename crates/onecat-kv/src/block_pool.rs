@@ -233,6 +233,9 @@ impl PagedKvPool {
                 HybridStateKind::GdnSlot(slot) if *slot >= 0 => {
                     self.attach_evicted_gdn_snapshot(block_hash, *slot as usize, None);
                 }
+                HybridStateKind::HostStateSlot(slab_slot) => {
+                    self.attach_evicted_state_slab_snapshot(block_hash, *slab_slot);
+                }
                 HybridStateKind::CompactBoundary(bytes) => {
                     self.attach_evicted_gdn_snapshot(block_hash, 0, Some(bytes.clone()));
                 }

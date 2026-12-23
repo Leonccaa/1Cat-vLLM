@@ -8,7 +8,7 @@
 //   - Single-process `kv_replica_group` host RAM deduplication & leader-only D2H writes
 //   - Linux NUMA interleave guard preventing Socket-0 exhaustion on multi-socket nodes
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::sync::Arc;
 
 use anyhow::{Context, Result, bail};
@@ -44,6 +44,16 @@ pub(super) fn hicache_effective_block_bytes(kv_bpb: usize, gdn_bps: usize) -> us
     } else {
         kv_bpb.saturating_add(gdn_bps / 16)
     }
+}
+
+/// Shared cap on concurrent pinned host GDN/SWA snapshot buffers per rank, used identically by
+/// `SchedulerRebuildConfig` (`L2HostHiCache`) and `RankHiCacheHost` so metadata and buffers stay
+/// strictly in lockstep.
+#[inline]
+pub(super) fn hicache_max_gdn_host_bufs(per_rank_bytes: usize, gdn_slot_bytes: usize) -> usize {
+    (per_rank_bytes / 2)
+        .checked_div(gdn_slot_bytes)
+        .map_or(0, |n| n.max(16))
 }
 
 /// A prefix hit must restore the per-sequence state a model keeps outside the KV blocks, and only a
@@ -220,6 +230,13 @@ impl SchedulerRebuildConfig {
             && prefix_hicache_bytes_per_rank >= eff_bpb
         {
             scheduler.enable_hicache(prefix_hicache_bytes_per_rank, eff_bpb);
+            if gdn_host_bytes_per_slot > 0 {
+                let cap = hicache_max_gdn_host_bufs(
+                    prefix_hicache_bytes_per_rank,
+                    gdn_host_bytes_per_slot,
+                );
+                scheduler.set_hicache_max_gdn_snapshots(cap);
+            }
         }
         if let Some(ref lane_plan) = self.prefill_lane {
             scheduler = scheduler.with_prefill_lane(lane_plan.clone());
@@ -317,6 +334,7 @@ pub(super) struct RankHiCacheHost {
     is_replica_leader: bool,
     slot_hashes: HashMap<usize, u64>,
     gdn_bufs: HashMap<usize, PinnedBuf<u8>>,
+    gdn_buf_order: VecDeque<usize>,
     gdn_free_bufs: Vec<PinnedBuf<u8>>,
     dma_stream: Stream,
     compute_ready_ev: Event,
@@ -391,9 +409,7 @@ impl RankHiCacheHost {
             gdn_slot_kb = format_args!("{:.1}", gdn_slot_bytes as f64 / 1024.0),
             "allocated unified L2 pinned CPU host HiCache slab (batched page_first DMA)"
         );
-        let max_gdn_host_bufs = (per_rank_bytes / 2)
-            .checked_div(gdn_slot_bytes)
-            .map_or(0, |n| n.max(16));
+        let max_gdn_host_bufs = hicache_max_gdn_host_bufs(per_rank_bytes, gdn_slot_bytes);
         Ok(Some(Self {
             kv_slab,
             kv_block_bytes,
@@ -404,6 +420,7 @@ impl RankHiCacheHost {
             is_replica_leader,
             slot_hashes: HashMap::new(),
             gdn_bufs: HashMap::new(),
+            gdn_buf_order: VecDeque::new(),
             gdn_free_bufs: Vec::new(),
             dma_stream,
             compute_ready_ev,
@@ -414,6 +431,73 @@ impl RankHiCacheHost {
     #[inline]
     pub(super) fn replica_group_size(&self) -> usize {
         self.replica_group_size
+    }
+
+    /// True if capturing `src_state_slab_slot` snapshots may invoke `cudaHostAlloc` (`PinnedBuf`).
+    pub(super) fn needs_state_slab_capture_alloc(&self, evict_ops: &[HiCacheEvictOp]) -> bool {
+        if self.gdn_slot_bytes == 0 || !self.gdn_free_bufs.is_empty() {
+            return false;
+        }
+        evict_ops.iter().any(|op| {
+            op.src_state_slab_slot.is_some()
+                && !self.gdn_bufs.contains_key(&op.l2_slot_id)
+                && self.gdn_bufs.len() < self.max_gdn_host_bufs
+        })
+    }
+
+    fn alloc_or_reuse_gdn_buf(&mut self, l2_slot_id: usize) -> Result<&mut PinnedBuf<u8>> {
+        if !self.gdn_bufs.contains_key(&l2_slot_id) {
+            if self.gdn_bufs.len() >= self.max_gdn_host_bufs {
+                while let Some(oldest_slot) = self.gdn_buf_order.pop_front() {
+                    if let Some(recycled) = self.gdn_bufs.remove(&oldest_slot) {
+                        self.gdn_free_bufs.push(recycled);
+                        break;
+                    }
+                }
+            }
+            let fresh = match self.gdn_free_bufs.pop() {
+                Some(b) => b,
+                None => PinnedBuf::zeroed(self.gdn_slot_bytes)?,
+            };
+            self.gdn_bufs.insert(l2_slot_id, fresh);
+            self.gdn_buf_order.push_back(l2_slot_id);
+        }
+        self.gdn_bufs
+            .get_mut(&l2_slot_id)
+            .ok_or_else(|| anyhow::anyhow!("HiCache gdn_buf missing for l2_slot_id {l2_slot_id}"))
+    }
+
+    /// Copies host-resident hybrid state snapshots from `HostStateSlab` into `RankHiCacheHost`
+    /// BEFORE `HostStateSlab::execute_demotes` overwrites the evicted `src_state_slab_slot`.
+    pub(super) fn capture_state_slab_snapshots(
+        &mut self,
+        state_slab: &super::host_state_slab::HostStateSlab,
+        evict_ops: &[HiCacheEvictOp],
+    ) -> Result<()> {
+        if self.gdn_slot_bytes == 0 || !evict_ops.iter().any(|op| op.src_state_slab_slot.is_some())
+        {
+            return Ok(());
+        }
+        // Finish any prior async D2H into `state_slab` and any prior H2D reading recycled `gdn_bufs`.
+        state_slab.sync_stream()?;
+        self.dma_stream.sync()?;
+        let slot_bytes = self.gdn_slot_bytes;
+        for op in evict_ops {
+            let Some(slab_slot) = op.src_state_slab_slot else {
+                continue;
+            };
+            if op.l2_slot_id >= self.max_slots {
+                bail!(
+                    "HiCache state-slab capture l2_slot_id {} >= max_slots {}",
+                    op.l2_slot_id,
+                    self.max_slots
+                );
+            }
+            let buf = self.alloc_or_reuse_gdn_buf(op.l2_slot_id)?;
+            state_slab.copy_slot_to_slice(slab_slot, &mut buf[..slot_bytes])?;
+            self.slot_hashes.insert(op.l2_slot_id, op.block_hash);
+        }
+        Ok(())
     }
 
     pub(super) fn execute_ops(
@@ -461,21 +545,15 @@ impl RankHiCacheHost {
         // 2. Evict any hybrid GDN/QSA-ring/PLE checkpoint slots (per-rank sharded state).
         for op in evict_ops {
             let prev_hash = self.slot_hashes.get(&op.l2_slot_id).copied();
+            if op.src_state_slab_slot.is_some() {
+                // Already captured host-to-host from `HostStateSlab` before demotes overwrote it.
+                self.slot_hashes.insert(op.l2_slot_id, op.block_hash);
+                continue;
+            }
             if let Some(gdn_slot) = op.gdn_snapshot_slot
                 && self.gdn_slot_bytes > 0
-                && (self.gdn_bufs.contains_key(&op.l2_slot_id)
-                    || self.gdn_bufs.len() < self.max_gdn_host_bufs)
             {
-                let buf = match self.gdn_bufs.entry(op.l2_slot_id) {
-                    std::collections::hash_map::Entry::Occupied(e) => e.into_mut(),
-                    std::collections::hash_map::Entry::Vacant(v) => {
-                        let fresh = match self.gdn_free_bufs.pop() {
-                            Some(b) => b,
-                            None => PinnedBuf::zeroed(self.gdn_slot_bytes)?,
-                        };
-                        v.insert(fresh)
-                    }
-                };
+                let buf = self.alloc_or_reuse_gdn_buf(op.l2_slot_id)?;
                 runner.evict_gdn_slot_to_host_async(
                     gdn_slot,
                     buf.as_host_mut_ptr(),

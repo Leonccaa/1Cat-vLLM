@@ -136,15 +136,21 @@ impl L2StateCache {
 
     /// Records an L1 GPU state eviction demoting into L2 CPU host memory.
     ///
-    /// Returns `(demote_dma_op, truly_evicted_l2_hash)`:
+    /// Returns `(demote_dma_op, truly_evicted)`:
     /// - If `block_hash` is already cleanly mirrored in L2, transitions `mirrored_in_l1 = false`
     ///   with **zero PCIe D2H copy** (`demote_dma_op == None`).
-    /// - Otherwise allocates an L2 slot (evicting the lowest MARCONI-cost entry when full,
-    ///   returning its `block_hash` for true `UnifiedRadixCache` detachment) and emits
-    ///   `Some(StateL2DemoteOp)`.
+    /// - Otherwise allocates an L2 slot (evicting the lowest MARCONI-cost entry when full) and
+    ///   emits `Some(StateL2DemoteOp)`. When an unmirrored cold entry is evicted from slot `s`,
+    ///   `truly_evicted` returns `Some((victim_hash, Some(s)))` so callers with an active
+    ///   `L2HostHiCache` can spill both its KV blocks and its already-host-resident state snapshot
+    ///   from `HostStateSlab[s]` into `L2HostHiCache` before the demote overwrites `s`.
+    /// - When `capacity == 0` or every L2 slot is pinned by `reads`/`pending_demotes` in this step,
+    ///   returns `(None, Some((block_hash, None)))` so the caller can fall back to direct GPU
+    ///   offload/reclaim of the incoming `block_hash`.
     ///
-    /// `reads` are the promotions planned but not run yet. A worker runs a step's demotions before
-    /// its promotions, so a slot one of them still reads is never given out here.
+    /// `reads` are the promotions and `pending_demotes` are the demotions planned for this step
+    /// that have not run yet; slots referenced by either are never given out here.
+    #[allow(clippy::too_many_arguments)]
     pub fn record_demote(
         &mut self,
         block_hash: u64,
@@ -153,9 +159,10 @@ impl L2StateCache {
         is_fork: bool,
         src_l1_slot: usize,
         reads: &[StateL2PromoteOp],
-    ) -> (Option<StateL2DemoteOp>, Option<u64>) {
+        pending_demotes: &[StateL2DemoteOp],
+    ) -> (Option<StateL2DemoteOp>, Option<(u64, Option<usize>)>) {
         if self.capacity == 0 {
-            return (None, Some(block_hash));
+            return (None, Some((block_hash, None)));
         }
         let t = self.next_tick();
         let clock = self.aging_clock;
@@ -175,18 +182,21 @@ impl L2StateCache {
             return (None, None);
         }
 
-        let mut evicted_hash = None;
-        let idle = |slot: usize| reads.iter().all(|r| r.l2_state_slot != slot);
+        let mut evicted: Option<(u64, Option<usize>)> = None;
+        let idle = |slot: usize| {
+            reads.iter().all(|r| r.l2_state_slot != slot)
+                && pending_demotes.iter().all(|d| d.l2_state_slot != slot)
+        };
         let free = self.free_slots.iter().position(|&s| idle(s));
         let l2_state_slot = match free.and_then(|i| self.free_slots.remove(i)) {
             Some(s) => s,
             None => {
                 let Some((victim_hash, victim_slot)) = self.evict_one_by_cost(idle) else {
-                    return (None, Some(block_hash));
+                    return (None, Some((block_hash, None)));
                 };
-                // Only tell UnifiedRadixCache to detach the anchor if the victim is NOT still
+                // Only tell UnifiedRadixCache to detach/spill the anchor if the victim is NOT still
                 // resident in GPU L1 (an entry mirrored in L1 keeps its live L1 anchor).
-                evicted_hash = victim_hash;
+                evicted = victim_hash.map(|h| (h, Some(victim_slot)));
                 victim_slot
             }
         };
@@ -213,7 +223,7 @@ impl L2StateCache {
                 src_l1_slot,
                 l2_state_slot,
             }),
-            evicted_hash,
+            evicted,
         )
     }
 
@@ -332,13 +342,13 @@ mod tests {
     fn demote_promote_zero_copy_mirror_and_marconi_eviction() {
         let mut l2 = L2StateCache::new(2);
         // Demote short 4K prompt (slot 10) and long 64K prompt (slot 11).
-        let (op_short, ev0) = l2.record_demote(0x100, 4096, 4096, false, 10, &[]);
+        let (op_short, ev0) = l2.record_demote(0x100, 4096, 4096, false, 10, &[], &[]);
         assert!(ev0.is_none());
         let op_short = op_short.unwrap();
         assert_eq!(op_short.src_l1_slot, 10);
         assert_eq!(op_short.l2_state_slot, 0);
 
-        let (op_long, ev1) = l2.record_demote(0x200, 65_536, 65_536, false, 11, &[]);
+        let (op_long, ev1) = l2.record_demote(0x200, 65_536, 65_536, false, 11, &[], &[]);
         assert!(ev1.is_none());
         assert_eq!(op_long.unwrap().l2_state_slot, 1);
 
@@ -348,14 +358,15 @@ mod tests {
         assert_eq!(prom.dst_l1_slot, 12);
 
         // Re-demoting 0x200 from L1 -> 0 PCIe bytes copied!
-        let (re_op, re_ev) = l2.record_demote(0x200, 65_536, 65_536, false, 12, &[]);
+        let (re_op, re_ev) = l2.record_demote(0x200, 65_536, 65_536, false, 12, &[], &[]);
         assert!(re_op.is_none());
         assert!(re_ev.is_none());
         assert_eq!(l2.metrics().zero_copy_demotes, 1);
 
-        // Demoting a 3rd 32K prompt must evict the low-FLOP 4K entry (0x100), protecting 64K (0x200)!
-        let (op3, evicted) = l2.record_demote(0x300, 32_768, 32_768, false, 13, &[]);
-        assert_eq!(evicted, Some(0x100));
+        // Demoting a 3rd 32K prompt must evict the low-FLOP 4K entry (0x100) from slot 0,
+        // returning both its hash and host slot for zero-PCIe HiCache spillover!
+        let (op3, evicted) = l2.record_demote(0x300, 32_768, 32_768, false, 13, &[], &[]);
+        assert_eq!(evicted, Some((0x100, Some(0))));
         assert_eq!(op3.unwrap().l2_state_slot, 0);
         assert!(l2.contains(0x200));
         assert!(l2.contains(0x300));
@@ -366,8 +377,8 @@ mod tests {
     fn longest_prefix_lookup_handles_large_resident_slices_and_invalidation() {
         let mut l2 = L2StateCache::new(4);
         let hashes: Vec<u64> = (1..=64).collect();
-        let _ = l2.record_demote(hashes[15], 16 * 16, 16 * 16, true, 1, &[]);
-        let _ = l2.record_demote(hashes[47], 48 * 16, 48 * 16, false, 2, &[]);
+        let _ = l2.record_demote(hashes[15], 16 * 16, 16 * 16, true, 1, &[], &[]);
+        let _ = l2.record_demote(hashes[47], 48 * 16, 48 * 16, false, 2, &[], &[]);
 
         let (matched, h, _) = l2.lookup_longest_prefix(&hashes, 16).unwrap();
         assert_eq!(matched, 48);
@@ -380,21 +391,26 @@ mod tests {
     }
 
     #[test]
-    fn a_slot_a_planned_promotion_still_reads_is_not_given_out() {
+    fn a_slot_a_planned_promotion_or_demotion_still_uses_is_not_given_out() {
         let mut l2 = L2StateCache::new(2);
-        let _ = l2.record_demote(1, 4096, 4096, false, 10, &[]);
-        let _ = l2.record_demote(2, 65_536, 65_536, false, 11, &[]);
+        let _ = l2.record_demote(1, 4096, 4096, false, 10, &[], &[]);
+        let _ = l2.record_demote(2, 65_536, 65_536, false, 11, &[], &[]);
         let up = l2.plan_promote(1, 12).unwrap();
         assert_eq!(up.l2_state_slot, 0);
 
         // Entry 1 has a copy on the GPU again and is the cheaper one, but its slot is still read.
-        let (down, gone) = l2.record_demote(3, 4096, 4096, false, 13, &[up]);
-        assert_eq!((down.unwrap().l2_state_slot, gone), (1, Some(2)));
-        // Freed or not, the slot waits for the copy.
+        let (down, gone) = l2.record_demote(3, 4096, 4096, false, 13, &[up], &[]);
+        let d3 = down.unwrap();
+        assert_eq!((d3.l2_state_slot, gone), (1, Some((2, Some(1)))));
+        // Same step: slot 0 is read by `up` and slot 1 is written by `d3` -> cannot reuse either!
+        let (down_blocked, fallback) = l2.record_demote(99, 4096, 4096, false, 16, &[up], &[d3]);
+        assert!(down_blocked.is_none());
+        assert_eq!(fallback, Some((99, None)));
+        // Freed or not, slot 0 still waits for `up`.
         assert!(l2.invalidate(1));
-        let (down, gone) = l2.record_demote(4, 4096, 4096, false, 14, &[up]);
-        assert_eq!((down.unwrap().l2_state_slot, gone), (1, Some(3)));
-        let (down, gone) = l2.record_demote(5, 4096, 4096, false, 15, &[]);
+        let (down, gone) = l2.record_demote(4, 4096, 4096, false, 14, &[up], &[]);
+        assert_eq!((down.unwrap().l2_state_slot, gone), (1, Some((3, Some(1)))));
+        let (down, gone) = l2.record_demote(5, 4096, 4096, false, 15, &[], &[]);
         assert_eq!((down.unwrap().l2_state_slot, gone), (0, None));
     }
 }

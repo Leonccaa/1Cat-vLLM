@@ -31,7 +31,7 @@ mod audio_input;
 #[path = "vision_cache.rs"]
 mod vision_cache;
 #[path = "vision_expand.rs"]
-mod vision_expand;
+pub(crate) mod vision_expand;
 
 pub use crate::chat_template::{
     MediaPart, VIDEO_PLACEHOLDER, VISION_PLACEHOLDER, VisionPixelBounds, extract_content_and_media,
@@ -617,7 +617,9 @@ where
     let mut media_spans: Vec<(usize, [i32; 3])> = Vec::with_capacity(decoded_media.len());
 
     if decoded_media.is_empty() {
-        prompt_tokens.extend(encode_segment(rendered_text)?);
+        prompt_tokens.extend(encode_segment(
+            &vision_expand::unescape_literal_media_placeholders(rendered_text),
+        )?);
     } else {
         let segments = vision_expand::split_media_placeholders(rendered_text);
         let placeholder_count = segments.len().saturating_sub(1);
@@ -629,7 +631,9 @@ where
         }
         for (idx, item) in decoded_media.into_iter().enumerate() {
             if !segments[idx].is_empty() {
-                prompt_tokens.extend(encode_segment(segments[idx])?);
+                prompt_tokens.extend(encode_segment(
+                    &vision_expand::unescape_literal_media_placeholders(segments[idx]),
+                )?);
             }
             let prepare = |is_video, frames, bounds: VisionPixelBounds| {
                 let eff = bounds.or(request_bounds).apply_to(meta)?;
@@ -654,7 +658,9 @@ where
         if let Some(tail) = segments.last()
             && !tail.is_empty()
         {
-            prompt_tokens.extend(encode_segment(tail)?);
+            prompt_tokens.extend(encode_segment(
+                &vision_expand::unescape_literal_media_placeholders(tail),
+            )?);
         }
     }
     let (mrope_positions, mrope_position_delta) =
@@ -726,8 +732,7 @@ pub async fn prepare_multimodal_prompt_async(
     prepare_media_prompt_async(state, &media_parts, rendered_text, request_bounds).await
 }
 
-/// Rejects image/video media parts upfront when the running model did not load a vision tower
-/// (avoids unnecessary fetches/decodes and prevents invalid multimodal inputs from reaching PP/TP workers).
+/// Rejects image/video media parts when the running model has no vision tower.
 pub fn validate_media_support(
     media_parts: &[MediaPart],
     has_vision_tower: bool,
@@ -744,9 +749,7 @@ pub fn validate_media_support(
     Ok(())
 }
 
-/// Non-blocking async preparation for mixed `MediaPart` lists (static images + multi-frame videos)
-/// with bounded fetch concurrency, `MAX_REQUEST_DECODED_BYTES` OOM protection, and zero hardcoded
-/// cap on image/frame count.
+/// Non-blocking async preparation for mixed `MediaPart` lists with bounded fetch concurrency.
 pub async fn prepare_media_prompt_async(
     state: &ServeState,
     media_parts: &[MediaPart],
@@ -775,8 +778,7 @@ pub async fn prepare_media_prompt_async(
     expand_decoded_media_async(state, decoded_media, rendered_text, request_bounds).await
 }
 
-/// Backward-compatible wrapper returning `(prompt_tokens, Vec<VisionImageInput>)`, backed by
-/// the bounded async decode/resize pool (`prepare_multimodal_prompt_async`).
+/// Backward-compatible wrapper returning `(prompt_tokens, Vec<VisionImageInput>)`.
 pub async fn prepare_multimodal_prompt(
     state: &ServeState,
     msgs: &[TemplateMessage],
@@ -789,9 +791,8 @@ pub async fn prepare_multimodal_prompt(
 }
 
 #[cfg(test)]
-#[path = "vision_input_tests.rs"]
-mod tests;
-
-#[cfg(test)]
 #[path = "picture_cache_tests.rs"]
 mod picture_cache_tests;
+#[cfg(test)]
+#[path = "vision_input_tests.rs"]
+mod tests;

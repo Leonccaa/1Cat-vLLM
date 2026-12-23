@@ -44,6 +44,12 @@ impl ContinuousScheduler {
         }
     }
 
+    /// Caps concurrent host GDN/SWA snapshots tracked in L2 HiCache to match `RankHiCacheHost`.
+    pub fn set_hicache_max_gdn_snapshots(&mut self, max_gdn_snapshots: usize) {
+        self.kv_pool
+            .set_hicache_max_gdn_snapshots(max_gdn_snapshots);
+    }
+
     /// Attaches a GPU state prefix-snapshot checkpoint cache covering dedicated slots
     /// `[slot_start .. slot_start + num_prefix_slots)` disjoint from active slots, and enables
     /// FlashStates Unit Eviction + Orphan-First KV eviction on `PagedKvPool`.
@@ -138,23 +144,39 @@ impl ContinuousScheduler {
                 && let HybridStateKind::GdnSlot(slot) = ev.state
                 && slot >= 0
             {
-                let (demote_op, truly_evicted_hash) = l2_st.record_demote(
+                let (demote_op, truly_evicted) = l2_st.record_demote(
                     ev.block_hash,
                     ev.token_count,
                     ev.rebuild_tokens,
                     ev.is_fork,
                     slot as usize,
                     &self.pending_state_l2_promotes,
+                    &self.pending_state_l2_demotes,
                 );
                 if let Some(op) = demote_op {
                     self.pending_state_l2_demotes.push(op);
                 }
-                if let Some(evicted_l2_hash) = truly_evicted_hash {
-                    self.kv_pool.reclaim_unit_evicted_state(
-                        evicted_l2_hash,
-                        &HybridStateKind::GdnSlot(-1),
-                        false,
-                    );
+                match truly_evicted {
+                    Some((evicted_l2_hash, Some(evicted_l2_slot))) => {
+                        let offload = self.kv_pool.has_hicache();
+                        let state = if offload {
+                            HybridStateKind::HostStateSlot(evicted_l2_slot)
+                        } else {
+                            HybridStateKind::GdnSlot(-1)
+                        };
+                        self.kv_pool
+                            .reclaim_unit_evicted_state(evicted_l2_hash, &state, offload);
+                    }
+                    Some((_, None)) => {
+                        // Every HostStateSlab slot is pinned by in-flight ops in this step;
+                        // fall back to direct GPU unit offload/reclaim of the incoming entry.
+                        self.kv_pool.reclaim_unit_evicted_state(
+                            ev.block_hash,
+                            &ev.state,
+                            allow_l2_offload,
+                        );
+                    }
+                    None => {}
                 }
                 continue;
             }
@@ -1171,7 +1193,7 @@ impl ContinuousScheduler {
         if attached {
             self.kv_pool.attach_state_anchor(boundary_hash);
         }
-        self.sync_state_unit_evictions(false);
+        self.sync_state_unit_evictions(true);
     }
 
     /// Commits materialized post-forward state snapshots into `HybridPrefixCache` once their KV

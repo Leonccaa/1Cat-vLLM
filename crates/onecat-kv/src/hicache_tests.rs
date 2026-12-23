@@ -34,6 +34,7 @@ fn l2_hicache_o1_lru_eviction_slot_reuse_and_metrics() {
             l1_block_id: 0,
             l2_slot_id: 0,
             gdn_snapshot_slot: None,
+            src_state_slab_slot: None,
         }
     );
     assert_eq!(op2.l2_slot_id, 1);
@@ -478,4 +479,50 @@ fn hicache_dcp4_prefetch_aborts_cleanly_when_required_shard_exhausted() {
     assert_eq!(pool.free_blocks(), 8);
     assert_eq!(pool.free_blocks(), scan_free_blocks(&pool));
     pool.radix.assert_invariants();
+}
+
+#[test]
+fn state_slab_unit_eviction_spills_kv_and_host_state_atomically_to_l2() {
+    let bpb = 1024usize;
+    let mut pool = PagedKvPool::new(8, 4, true);
+    pool.enable_state_unit_eviction();
+    pool.enable_hicache(32 * bpb, bpb);
+    pool.set_hicache_max_gdn_snapshots(2);
+
+    let p1 = vec![10, 11, 12, 13, 14, 15, 16, 17, 18];
+    let _ = pool.register_sequence(1, &p1, true).unwrap();
+    pool.append_slots(1, p1.len()).unwrap();
+    pool.commit_prefix_blocks(1, &p1);
+    let hashes1 = pool.peek_prefix_hashes(&p1);
+    assert_eq!(hashes1.len(), 2);
+    assert!(pool.attach_state_anchor(hashes1[1]));
+    pool.free_sequence(1);
+
+    // Spill from Premix HostStateSlab slot 7 into L2HostHiCache (#2086).
+    let reclaimed = pool.reclaim_unit_evicted_state(
+        hashes1[1],
+        &crate::HybridStateKind::HostStateSlot(7),
+        true,
+    );
+    assert_eq!(reclaimed, 2);
+    assert_eq!(pool.l2_cached_blocks(), 2);
+    assert!(pool.hicache().unwrap().has_gdn_snapshot(hashes1[1]));
+    let evict_ops = pool.take_evict_ops();
+    let anchor_op = evict_ops
+        .iter()
+        .find(|op| op.block_hash == hashes1[1])
+        .expect("anchor block must emit HiCacheEvictOp");
+    assert_eq!(anchor_op.gdn_snapshot_slot, None);
+    assert_eq!(anchor_op.src_state_slab_slot, Some(7));
+
+    // Verify bounded snapshot cap stays strictly <= 2 as additional snapshots arrive.
+    let mut l2 = L2HostHiCache::new(16 * bpb, bpb);
+    l2.set_max_gdn_snapshots(2);
+    for h in [0xA1u64, 0xA2, 0xA3] {
+        let _ = l2.record_evict(h, 0, Some(1), None);
+    }
+    assert_eq!(l2.gdn_snapshot_count(), 2);
+    assert!(!l2.has_gdn_snapshot(0xA1));
+    assert!(l2.has_gdn_snapshot(0xA2));
+    assert!(l2.has_gdn_snapshot(0xA3));
 }

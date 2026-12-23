@@ -300,3 +300,67 @@ fn a_turn_leaves_two_states_and_neither_makes_its_start_a_fork() {
         );
     }
 }
+
+#[test]
+fn gdn_l2_state_eviction_spills_unit_into_l2_hicache_and_restores_on_reprobe() {
+    // Reproduces #2086: tight L1 GDN slots (2) + tight L2 HostStateSlab (2) + L2 HostHiCache.
+    // Pushing 6 unique prompts overflows L1 -> L2 HostStateSlab -> L2HostHiCache without dropping KV.
+    let kv = PagedKvPool::new(256, 16, true);
+    let mut s = ContinuousScheduler::new(kv, ACTIVE, 4, 4096, 4096, true, 0, 1, vec![])
+        .with_hybrid_prefix_cache(PREFIX_START, 2)
+        .with_l2_state_cache(2)
+        .with_hicache(512 * 1024, 1024);
+    s.set_hicache_max_gdn_snapshots(32);
+
+    let mut prompts = Vec::new();
+    let mut saw_state_slab_spill = false;
+    for i in 0..6u64 {
+        let p = prompt(80, 100 + (i as i32) * 37);
+        prompts.push(p.clone());
+        let (tx, _rx) = mpsc::unbounded_channel();
+        s.enqueue(request(i + 1, p, 1, tx));
+        while let Some(ScheduledWork::Standard(step)) = s.schedule_next() {
+            if step
+                .hicache_evict_ops
+                .iter()
+                .any(|op| op.src_state_slab_slot.is_some())
+            {
+                saw_state_slab_spill = true;
+            }
+            s.commit_step(&step, &vec![7i32; step.seqs.len()], &tokenizer());
+        }
+    }
+    assert!(
+        saw_state_slab_spill,
+        "overflowing L2 HostStateSlab must emit host-to-host HiCacheEvictOp spillover (#2086)"
+    );
+    assert!(
+        s.kv_pool.l2_cached_blocks() > 0,
+        "GDN L2 HiCache KV blocks must be > 0 after HostStateSlab overflow"
+    );
+
+    // Re-probe the oldest spilled prompt (prompts[0]) -> must restore BOTH KV blocks and GDN snapshot from L2!
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    s.enqueue(request(99, prompts[0].clone(), 1, tx));
+    let mut restored_from_l2 = false;
+    while let Some(ScheduledWork::Standard(step)) = s.schedule_next() {
+        if step
+            .hicache_prefetch_ops
+            .iter()
+            .any(|op| op.dst_gdn_snapshot_slot.is_some())
+        {
+            restored_from_l2 = true;
+        }
+        s.commit_step(&step, &vec![7i32; step.seqs.len()], &tokenizer());
+    }
+    let mut cached_on_reprobe = 0usize;
+    while let Ok(out) = rx.try_recv() {
+        cached_on_reprobe = cached_on_reprobe.max(out.cached_tokens);
+    }
+    assert!(
+        restored_from_l2,
+        "re-probing spilled GDN prompt must prefetch KV + state snapshot from L2 HiCache"
+    );
+    assert_eq!(cached_on_reprobe, 64);
+    assert!(s.kv_pool.hicache_metrics().l2_prefetch_hits > 0);
+}

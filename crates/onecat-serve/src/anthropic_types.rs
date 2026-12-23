@@ -315,7 +315,9 @@ fn convert_anthropic_blocks(
             "text" | "input_text" | "output_text" => {
                 let t = require_anthropic_text(blk.text, "content", blk_idx, &blk.kind)?;
                 saw_text_block = true;
-                text.push_str(&t);
+                text.push_str(
+                    &crate::vision_input::vision_expand::escape_literal_media_placeholders(&t),
+                );
             }
             "thinking" => {
                 if let Some(th) = blk.thinking {
@@ -416,7 +418,11 @@ fn convert_anthropic_blocks(
                 if !text.is_empty() && !doc_text.is_empty() {
                     text.push('\n');
                 }
-                text.push_str(&doc_text);
+                text.push_str(
+                    &crate::vision_input::vision_expand::escape_literal_media_placeholders(
+                        &doc_text,
+                    ),
+                );
             }
             other => {
                 return Err(format!("unsupported content[{blk_idx}] type '{other}'"));
@@ -435,6 +441,10 @@ fn convert_anthropic_blocks(
         || !images.is_empty()
         || !media.is_empty()
     {
+        if media.is_empty() && images.is_empty() {
+            text = crate::vision_input::vision_expand::unescape_literal_media_placeholders(&text)
+                .into_owned();
+        }
         out.push(TemplateMessage {
             role: role.to_string(),
             content: text,

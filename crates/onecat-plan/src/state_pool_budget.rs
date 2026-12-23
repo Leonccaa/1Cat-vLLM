@@ -285,10 +285,10 @@ pub fn resolve_l2_state_pool_budget(
 
     if explicit_prefix_hicache_bytes_per_rank > 0 {
         let target_bytes = if supports_full_kv_hicache {
-            let third = explicit_prefix_hicache_bytes_per_rank / 3;
+            // Hybrid GDN/SWA models use Premix HostStateSlab as their primary zero-KV-DMA L2 tier
+            // and spill evicted units into L2HostHiCache (#2086); split 50/50 up to the slot cap.
             let half = explicit_prefix_hicache_bytes_per_rank / 2;
-            let desired_min = host_bytes_per_slot.saturating_mul(32);
-            third.max(desired_min).min(half).min(max_bytes_cap)
+            half.min(max_bytes_cap)
         } else {
             explicit_prefix_hicache_bytes_per_rank.min(max_bytes_cap)
         };

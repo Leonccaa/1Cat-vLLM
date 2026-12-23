@@ -29,8 +29,9 @@ use super::types::{
 mod rank_worker_aux;
 use rank_worker_aux::{
     execute_hicache_lockstep, execute_state_l2_demotes_lockstep,
-    execute_state_l2_promotes_lockstep, prepare_step_lockstep, resolve_decode_graph_key,
-    resolve_mtp_graph_bucket, run_mtp_prefill_sync, sync_tiered_kv_lockstep,
+    execute_state_l2_promotes_lockstep, execute_state_slab_to_hicache_handoff_lockstep,
+    prepare_step_lockstep, resolve_decode_graph_key, resolve_mtp_graph_bucket,
+    run_mtp_prefill_sync, sync_tiered_kv_lockstep,
 };
 
 #[allow(clippy::too_many_arguments)]
@@ -390,6 +391,7 @@ fn execute_rank_embed_chunk(
     if st.overlap.in_flight_slot.is_some() {
         st.overlap.drain_streams(stream)?;
     }
+    execute_state_slab_to_hicache_handoff_lockstep(ctx, st, hicache_evict_ops)?;
     execute_hicache_lockstep(ctx, st, hicache_evict_ops, &[], stream)?;
     let hidden = st
         .runner
@@ -418,6 +420,7 @@ fn execute_rank_mtp_round(
             stream,
         )?;
     }
+    execute_state_slab_to_hicache_handoff_lockstep(ctx, st, &dispatch.hicache_evict_ops)?;
     execute_state_l2_demotes_lockstep(ctx, st, &dispatch.state_l2_demote_ops, stream)?;
     if !dispatch.tail_saves.is_empty() {
         st.runner.save_state_tails(&dispatch.tail_saves, stream)?;
@@ -541,6 +544,7 @@ fn execute_rank_step(
     if st.overlap.in_flight_slot.is_some() {
         st.overlap.drain_streams(stream)?;
     }
+    execute_state_slab_to_hicache_handoff_lockstep(ctx, st, &step.hicache_evict_ops)?;
     execute_state_l2_demotes_lockstep(ctx, st, &step.state_l2_demote_ops, stream)?;
     if !step.tail_saves.is_empty() {
         st.runner.save_state_tails(&step.tail_saves, stream)?;

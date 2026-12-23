@@ -229,6 +229,40 @@ impl HostStateSlab {
         Ok(chunk.as_host_ptr().byte_add(in_chunk * self.slot_bytes))
     }
 
+    /// Synchronizes all prior D2H demotions on `dma_stream` so host-to-host spillover reads land
+    /// on finished pinned bytes before the slot is overwritten by the next step's demotes.
+    pub(super) fn sync_stream(&self) -> Result<()> {
+        self.dma_stream.sync()?;
+        Ok(())
+    }
+
+    /// Copies one materialized host state slot into `dst` (pure CPU RAM-to-RAM memcpy, 0 PCIe).
+    pub(super) fn copy_slot_to_slice(&self, l2_state_slot: usize, dst: &mut [u8]) -> Result<()> {
+        if l2_state_slot >= self.max_slots {
+            bail!(
+                "HostStateSlab::copy_slot_to_slice: slot {l2_state_slot} >= max_slots {}",
+                self.max_slots
+            );
+        }
+        if dst.len() < self.slot_bytes {
+            bail!(
+                "HostStateSlab::copy_slot_to_slice: dst len {} < slot_bytes {}",
+                dst.len(),
+                self.slot_bytes
+            );
+        }
+        let chunk_idx = l2_state_slot / self.slots_per_chunk;
+        let in_chunk = l2_state_slot % self.slots_per_chunk;
+        let chunk = self.chunks[chunk_idx].as_ref().ok_or_else(|| {
+            anyhow::anyhow!(
+                "HostStateSlab::copy_slot_to_slice: slot {l2_state_slot} chunk {chunk_idx} never materialized"
+            )
+        })?;
+        let off = in_chunk * self.slot_bytes;
+        dst[..self.slot_bytes].copy_from_slice(&chunk[off..off + self.slot_bytes]);
+        Ok(())
+    }
+
     /// Executes L1 -> L2 state demotions on `dma_stream` BEFORE `tail_saves`, promotes, or
     /// `save_gdn_states` can overwrite the recycled L1 slot (zero WAR hazard).
     pub(super) fn execute_demotes(
