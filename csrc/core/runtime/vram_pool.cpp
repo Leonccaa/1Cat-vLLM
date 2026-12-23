@@ -28,6 +28,29 @@ struct LiveBlock {
   size_t size = 0;
 };
 
+// A cudaMalloc of `requested` bytes on `device` (the current device) said out of memory. Names
+// the request and what the card had left, so a budget that misses an allocation shows by how
+// much. The failure is returned as the status; it must not stay the runtime's last error, where
+// the next launch check would report it as its own.
+OnecatStatus report_device_oom(const char* op, int device, size_t requested) {
+  (void)cudaGetLastError();
+  size_t free_bytes = 0;
+  size_t total_bytes = 0;
+  const cudaError_t info = cudaMemGetInfo(&free_bytes, &total_bytes);
+  if (info != cudaSuccess) {
+    (void)cudaGetLastError();
+    onecat::detail::set_last_error(
+        "%s: out of memory on GPU %d: requested %zu B; free bytes unknown "
+        "(cudaMemGetInfo: %s)",
+        op, device, requested, cudaGetErrorName(info));
+    return ONECAT_ERR_OOM;
+  }
+  onecat::detail::set_last_error(
+      "%s: out of memory on GPU %d: requested %zu B, %zu B free of %zu B", op,
+      device, requested, free_bytes, total_bytes);
+  return ONECAT_ERR_OOM;
+}
+
 }  // namespace
 
 struct OnecatVramPoolImpl {
@@ -84,9 +107,14 @@ OnecatStatus onecat_vram_alloc(OnecatSession sess, size_t nbytes,
   if (nbytes == 0) {
     return ONECAT_OK;
   }
-  onecat::detail::ScopedDevice sd(onecat::detail::unwrap_device(sess));
+  const int device = onecat::detail::unwrap_device(sess);
+  onecat::detail::ScopedDevice sd(device);
   ONECAT_CUDA_CHECK(sd.err);
-  ONECAT_CUDA_CHECK(cudaMalloc(out_ptr, nbytes));
+  const cudaError_t err = cudaMalloc(out_ptr, nbytes);
+  if (err == cudaErrorMemoryAllocation) {
+    return report_device_oom("onecat_vram_alloc", device, nbytes);
+  }
+  ONECAT_CUDA_CHECK(err);
   return ONECAT_OK;
 }
 
@@ -200,7 +228,11 @@ OnecatStatus onecat_vram_pool_create(OnecatSession sess, size_t capacity_bytes,
   impl->capacity_bytes = aligned_cap;
 
   void* raw_ptr = nullptr;
-  ONECAT_CUDA_CHECK(cudaMalloc(&raw_ptr, aligned_cap));
+  const cudaError_t err = cudaMalloc(&raw_ptr, aligned_cap);
+  if (err == cudaErrorMemoryAllocation) {
+    return report_device_oom("onecat_vram_pool_create", dev_id, aligned_cap);
+  }
+  ONECAT_CUDA_CHECK(err);
   impl->base_ptr = static_cast<uint8_t*>(raw_ptr);
   impl->insert_free_block(0, aligned_cap);
 
@@ -284,11 +316,16 @@ OnecatStatus onecat_vram_pool_alloc(OnecatVramPool pool, size_t nbytes,
     return ONECAT_OK;
   }
 
+  // The largest free block tells a fragmented pool (enough free bytes, no block that holds the
+  // request) from a full one.
+  const size_t largest_free_block =
+      pool->free_by_size.empty() ? 0 : pool->free_by_size.rbegin()->first;
   onecat::detail::set_last_error(
       "onecat_vram_pool_alloc: OOM requesting %zu bytes (aligned %zu, "
-      "alignment=%zu, allocated=%zu/%zu, free_blocks=%zu)",
+      "alignment=%zu, allocated=%zu/%zu, free_blocks=%zu, "
+      "largest_free_block=%zu)",
       nbytes, need, eff_align, pool->allocated_bytes, pool->capacity_bytes,
-      pool->free_by_offset.size());
+      pool->free_by_offset.size(), largest_free_block);
   return ONECAT_ERR_OOM;
 }
 

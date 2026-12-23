@@ -348,6 +348,88 @@ bool test_vram_pool() {
   return true;
 }
 
+// Reads the number that follows `key` in `text`; false if `key` is missing.
+bool number_after(const std::string& text, const std::string& key,
+                  unsigned long long* out) {
+  const size_t at = text.find(key);
+  if (at == std::string::npos) {
+    return false;
+  }
+  *out = std::strtoull(text.c_str() + at + key.size(), nullptr, 10);
+  return true;
+}
+
+// ---- Test 3b: an allocation that does not fit names its numbers ----
+bool test_vram_oom_message() {
+  OnecatSession sess = nullptr;
+  CHECK_OK(onecat_session_create(0, &sess));
+  const int32_t device = onecat_session_device_id(sess);
+  OnecatDeviceInfo info{};
+  CHECK_OK(onecat_device_query(device, &info));
+  const std::string gpu = "GPU " + std::to_string(device);
+
+  // More than the card has: cudaMalloc fails with out of memory.
+  const unsigned long long too_much = info.total_vram_bytes + (1ull << 30);
+  void* ptr = nullptr;
+  CHECK_TRUE(onecat_vram_alloc(sess, too_much, &ptr) == ONECAT_ERR_OOM,
+             "onecat_vram_alloc beyond the card must return ONECAT_ERR_OOM");
+  CHECK_TRUE(ptr == nullptr, "a failed allocation must leave out_ptr NULL");
+  std::string text = onecat_last_error();
+  CHECK_TRUE(text.find("onecat_vram_alloc: out of memory on " + gpu + ":") !=
+                 std::string::npos,
+             "the message must name the call and the device: " + text);
+  unsigned long long requested = 0;
+  unsigned long long free_bytes = 0;
+  unsigned long long total_bytes = 0;
+  CHECK_TRUE(number_after(text, "requested ", &requested) &&
+                 number_after(text, " B, ", &free_bytes) &&
+                 number_after(text, " B free of ", &total_bytes),
+             "the message must name requested, free and total bytes: " + text);
+  CHECK_TRUE(requested == too_much, "requested bytes: " + text);
+  CHECK_TRUE(total_bytes == info.total_vram_bytes, "total bytes: " + text);
+  CHECK_TRUE(free_bytes > 0 && free_bytes < total_bytes,
+             "free bytes must be the card's free memory: " + text);
+
+  // The card still serves an allocation that fits after the failed one.
+  CHECK_OK(onecat_vram_alloc(sess, 1ull << 20, &ptr));
+  onecat_vram_free(sess, ptr);
+
+  OnecatVramPool pool = nullptr;
+  CHECK_TRUE(onecat_vram_pool_create(sess, too_much, &pool) == ONECAT_ERR_OOM,
+             "a pool beyond the card must return ONECAT_ERR_OOM");
+  CHECK_TRUE(pool == nullptr, "a failed pool must leave out_pool NULL");
+  text = onecat_last_error();
+  // The pool asks for its capacity rounded up to 256 B.
+  const unsigned long long pool_bytes = (too_much + 255ull) & ~255ull;
+  CHECK_TRUE(text.find("onecat_vram_pool_create: out of memory on " + gpu +
+                       ": requested " + std::to_string(pool_bytes) + " B, ") !=
+                 std::string::npos,
+             "the pool message must name the device and the capacity: " + text);
+
+  // A fragmented pool: 8 MiB free in two 4 MiB blocks, so 6 MiB does not fit.
+  constexpr size_t kBlock = 4ull * 1024ull * 1024ull;
+  CHECK_OK(onecat_vram_pool_create(sess, 4 * kBlock, &pool));
+  void* blocks[4] = {};
+  for (void*& block : blocks) {
+    CHECK_OK(onecat_vram_pool_alloc(pool, kBlock, 256, &block));
+  }
+  CHECK_OK(onecat_vram_pool_free(pool, blocks[0]));
+  CHECK_OK(onecat_vram_pool_free(pool, blocks[2]));
+  CHECK_TRUE(onecat_vram_pool_alloc(pool, 6ull * 1024ull * 1024ull, 256, &ptr) ==
+                 ONECAT_ERR_OOM,
+             "6 MiB must not fit two separate 4 MiB blocks");
+  text = onecat_last_error();
+  CHECK_TRUE(text.find("free_blocks=2, largest_free_block=" +
+                       std::to_string(kBlock) + ")") != std::string::npos,
+             "the pool message must name the largest free block: " + text);
+  onecat_vram_pool_destroy(pool);
+
+  onecat_session_destroy(sess);
+  std::printf("[PASS] test_vram_oom_message (%llu B requested, %llu B free)\n",
+              requested, free_bytes);
+  return true;
+}
+
 // ---- Test 4: PinnedRing H2D Integrity & Streaming Bandwidth ----
 bool test_pinned_ring() {
   OnecatSession sess = nullptr;
@@ -2404,6 +2486,7 @@ int main() {
   bool ok = true;
   ok &= test_device_session_events(dev_count);
   ok &= test_vram_pool();
+  ok &= test_vram_oom_message();
   ok &= test_pinned_ring();
   ok &= test_graph_cache();
   ok &= test_abort_coordinator();
