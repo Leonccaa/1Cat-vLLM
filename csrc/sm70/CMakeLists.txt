@@ -173,6 +173,7 @@ if(TEST test_comm_allgather_stress)
   set_tests_properties(test_comm_allgather_stress PROPERTIES SKIP_RETURN_CODE 77)
 endif()
 onecat_add_test_if_exists(test_fp16_gemm_accuracy "tests/test_fp16_gemm_accuracy")
+onecat_add_test_if_exists(test_fp8_block_prefill_accuracy "tests/test_fp8_block_prefill_accuracy")
 
 if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/bench_local_topk.cu")
   add_executable(bench_local_topk tests/bench_local_topk.cu)

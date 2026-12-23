@@ -5,6 +5,7 @@
 
 #include "kernels/gemm/cublaslt_nn_cache.cuh"
 #include "dense_tiled_hmma.cuh"
+#include "fp16_gemm_common.cuh"
 #include "fp8_gemm_common.cuh"
 
 namespace {
@@ -16,6 +17,7 @@ using onecat::sm70::check_kernel_launch;
 using onecat::sm70::fp8_e4m3_to_f32;
 using onecat::sm70::fp8x4_linear_to_half2x2_unscaled;
 using onecat::sm70::fp8x8_qpn8_to_half2x4_unscaled;
+using onecat::sm70::fp16_detail::gemm_fp16_tn_fp32acc;
 using onecat::sm70::qpn8_col_from_lane;
 using onecat::sm70::fp8_detail::launch_fp8_direct_kernel;
 using onecat::sm70::gemm_detail::cublaslt_nn_f16_f32acc;
@@ -448,11 +450,15 @@ extern "C" OnecatStatus onecat_gemm_fp8(OnecatSession sess,
   //   - QPN8 + 16B-aligned workspace: transposed [K, cur] dequant + per-device
   //     cached cuBLASLt(OP_N, OP_N, FP32-accum) (~108 TFLOPS Volta s884gemm,
   //     balanced chunking, zero cold autotune spike).
-  //   - Blockwise / unaligned fallback: [cur, K] dequant + cuBLAS(OP_T, OP_N).
+  //   - Blockwise / unaligned fallback: [cur, K] dequant + the FP32-accumulating
+  //     cuBLASLt GEMM shared with onecat_gemm_fp16 (never an FP16 split-K
+  //     reduction; no way back to cublasGemmEx, which may pick one). Full
+  //     chunks are multiples of 8 columns, so that a weight whose N is one
+  //     never gives the GEMM a ragged chunk width.
   const int m = desc->m;
   const int n = desc->n;
   const int k = desc->k;
-  const int n_align = (desc->layout == ONECAT_LAYOUT_FP8_QPN8) ? 32 : 1;
+  const int n_align = (desc->layout == ONECAT_LAYOUT_FP8_QPN8) ? 32 : 8;
   const size_t bytes_per_row = static_cast<size_t>(k) * sizeof(half);
   size_t chunk_n = desc->workspace_bytes / bytes_per_row;
   chunk_n =
@@ -491,8 +497,6 @@ extern "C" OnecatStatus onecat_gemm_fp8(OnecatSession sess,
     }
   }
 
-  const float alpha = 1.0f;
-  const float beta = 0.0f;
   const bool can_vec8 = ((k & 7) == 0) && ((block_k & 7) == 0) &&
                         ((reinterpret_cast<uintptr_t>(codes) & 7u) == 0u) &&
                         ((reinterpret_cast<uintptr_t>(w_buf) & 15u) == 0u);
@@ -548,17 +552,12 @@ extern "C" OnecatStatus onecat_gemm_fp8(OnecatSession sess,
         return st;
       }
 
-      cublasStatus_t cst = cublasGemmEx(
-          cublas, CUBLAS_OP_T, CUBLAS_OP_N, cur, m, k, &alpha, w_buf,
-          CUDA_R_16F, k, desc->input, CUDA_R_16F, k, &beta, out_ptr + n0,
-          CUDA_R_16F, n, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP);
-      if (cst == CUBLAS_STATUS_NOT_SUPPORTED) {
-        cst = cublasGemmEx(cublas, CUBLAS_OP_T, CUBLAS_OP_N, cur, m, k, &alpha,
-                           w_buf, CUDA_R_16F, k, desc->input, CUDA_R_16F, k,
-                           &beta, out_ptr + n0, CUDA_R_16F, n,
-                           CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT);
-      }
-      st = check_cublas(cst, "onecat_gemm_fp8 prefill cublasGemmEx");
+      // Row-major out[:, n0:n0+cur] = input[m, k] @ w_buf[cur, k]^T. Plain
+      // cublasGemmEx reduced the partial sums of a split-K in FP16 here for a
+      // narrow chunk and a long K (test_fp8_block_prefill_accuracy).
+      st = gemm_fp16_tn_fp32acc(sess, cublas, dev_id, m, cur, k, 1.0f, 0.0f,
+                                desc->input, w_buf, out_ptr + n0, n, false,
+                                false, "onecat_gemm_fp8 prefill", cu_stream);
       if (st != ONECAT_OK) {
         return st;
       }

@@ -82,6 +82,24 @@ OnecatStatus try_launch_fp16_decode(OnecatSession sess,
                                     const OnecatGemmFp16Desc* desc,
                                     cudaStream_t cu_stream, bool* handled);
 
+// Internal cross-TU cuBLAS GEMM with FP16 operands and FP32 accumulation, the one behind
+// onecat_gemm_fp16: row-major C[M, N] = alpha * A[M, K] @ B[N, K]^T + beta * C[M, N]. The N
+// output columns are written with a row stride of `ldc` (N for a whole output; wider when the
+// caller fills a column range of a larger one). `cublas` is the session handle, already bound
+// to `cu_stream`. An FP16 output never takes a split-K whose partial sums are reduced in FP16.
+// `row_invariant` asks for an algorithm whose result for a row does not depend on M
+// (onecat_gemm_fp16); a call it has no such algorithm for takes cublasGemmEx, as before.
+// Without it the algorithm is the first one the cuBLASLt heuristic offers for the row bucket
+// of the call, with its partial sums in FP32 (the FP8 block prefill, which was never
+// row-invariant); such a call never takes cublasGemmEx for an FP16 output, it fails instead.
+// `caller` names the entry point in error texts.
+OnecatStatus gemm_fp16_tn_fp32acc(OnecatSession sess, cublasHandle_t cublas,
+                                  int dev, int m, int n, int k, float alpha,
+                                  float beta, const void* a, const void* b,
+                                  void* c, int ldc, bool out_fp32,
+                                  bool row_invariant, const char* caller,
+                                  cudaStream_t cu_stream);
+
 // Internal cross-TU host launcher for bank-free BK=128 (with tail64) TileN=32
 // M<=8 HMMA884 (256 threads / 8 warps) with optional deterministic Split-K.
 OnecatStatus launch_fp16_bk64_n32_m8_splitk(

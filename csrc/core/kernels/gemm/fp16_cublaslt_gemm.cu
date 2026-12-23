@@ -1,0 +1,665 @@
+// SPDX-License-Identifier: LicenseRef-MITNC-1.0
+// Copyright (c) 2025-2026 1CatAI and contributors
+// 1Cat-vLLM 2.0.0 — L2 FP16 cuBLASLt GEMM with FP32 accumulation (SM70), the prefill and
+// large-N engine behind onecat_gemm_fp16 (moved out of fp16_cublas.cu).
+// STRICT HYGIENE: Zero Torch / ATen / c10 / Python. Zero env lookups. lmem == 0.
+
+#include "kernels/gemm/fp16_gemm_core.cuh"
+
+#include <cublasLt.h>
+
+#include <algorithm>
+#include <cstdio>
+#include <mutex>
+#include <unordered_map>
+
+namespace {
+
+using onecat::sm70::check_cublas;
+
+// The error text names the entry point the call came from (`caller`).
+OnecatStatus check_fp16_gemm(cublasStatus_t status, const char* caller,
+                             const char* call) {
+  if (status == CUBLAS_STATUS_SUCCESS) {
+    return ONECAT_OK;
+  }
+  char what[96];
+  std::snprintf(what, sizeof(what), "%s %s", caller, call);
+  return check_cublas(status, what);
+}
+
+// ============================================================================
+// Autotuned cuBLASLt FP32-Accumulation GEMM for Large-N FP16 (lm_head M>16 &
+// Prefill). Zero Torch, zero getenv, graph-capture safe: autotunes during eager
+// warmup before CUDA Graph capture and caches optimal algo by (dev, m_bucket,
+// k, n).
+// ============================================================================
+
+// Rows up to which a call is a decode / verify step: no row invariance against the prefill
+// chunks is promised, so the heuristic's fastest algo within the FP32-partial reduction schemes
+// is used (see the cache key and `use_lt` below).
+constexpr int kFp16LtDecodeMaxRows = 8;
+
+struct Fp16LtAlgoKey {
+  int dev;
+  int m_bucket;
+  int k;
+  int n;
+  int has_beta;
+  int row_invariant;
+  bool operator==(const Fp16LtAlgoKey& o) const {
+    return dev == o.dev && m_bucket == o.m_bucket && k == o.k && n == o.n &&
+           has_beta == o.has_beta && row_invariant == o.row_invariant;
+  }
+};
+struct Fp16LtAlgoKeyHash {
+  size_t operator()(const Fp16LtAlgoKey& s) const noexcept {
+    size_t h = static_cast<size_t>(s.dev);
+    h = h * 1315423911ULL ^ static_cast<size_t>(s.m_bucket);
+    h = h * 1315423911ULL ^ static_cast<size_t>(s.k);
+    h = h * 1315423911ULL ^ static_cast<size_t>(s.n);
+    h = h * 1315423911ULL ^ static_cast<size_t>(s.has_beta);
+    h = h * 1315423911ULL ^ static_cast<size_t>(s.row_invariant);
+    return h;
+  }
+};
+
+struct Fp16LtDescKey {
+  int dev;
+  int m;
+  int k;
+  int n;
+  int ldc;
+  bool operator==(const Fp16LtDescKey& o) const {
+    return dev == o.dev && m == o.m && k == o.k && n == o.n && ldc == o.ldc;
+  }
+};
+struct Fp16LtDescKeyHash {
+  size_t operator()(const Fp16LtDescKey& s) const noexcept {
+    size_t h = static_cast<size_t>(s.dev);
+    h = h * 1315423911ULL ^ static_cast<size_t>(s.m);
+    h = h * 1315423911ULL ^ static_cast<size_t>(s.k);
+    h = h * 1315423911ULL ^ static_cast<size_t>(s.n);
+    h = h * 1315423911ULL ^ static_cast<size_t>(s.ldc);
+    return h;
+  }
+};
+
+struct Fp16LtCachedAlgo {
+  cublasLtMatmulAlgo_t algo;
+  bool valid = false;
+};
+
+struct Fp16LtCachedDescs {
+  cublasLtMatmulDesc_t opDesc = nullptr;
+  cublasLtMatrixLayout_t layA = nullptr;
+  cublasLtMatrixLayout_t layB = nullptr;
+  cublasLtMatrixLayout_t layC = nullptr;
+};
+
+static std::mutex g_fp16_lt_mu;
+static std::unordered_map<Fp16LtAlgoKey, Fp16LtCachedAlgo, Fp16LtAlgoKeyHash>
+    g_fp16_lt_algo_cache;
+static std::unordered_map<Fp16LtDescKey, Fp16LtCachedDescs, Fp16LtDescKeyHash>
+    g_fp16_lt_desc_cache;
+
+static void destroy_fp16_lt_descs(Fp16LtCachedDescs& d) {
+  if (d.layA) cublasLtMatrixLayoutDestroy(d.layA);
+  if (d.layB) cublasLtMatrixLayoutDestroy(d.layB);
+  if (d.layC) cublasLtMatrixLayoutDestroy(d.layC);
+  if (d.opDesc) cublasLtMatmulDescDestroy(d.opDesc);
+  d = Fp16LtCachedDescs{};
+}
+
+// `ldc` is the row stride of the row-major output: N for a whole output, the full width when
+// the call writes N columns of a wider one.
+static bool create_fp16_lt_descs(int m, int k, int n, int ldc,
+                                 Fp16LtCachedDescs& d) {
+  d = Fp16LtCachedDescs{};
+  if (cublasLtMatmulDescCreate(&d.opDesc, CUBLAS_COMPUTE_32F, CUDA_R_32F) !=
+      CUBLAS_STATUS_SUCCESS) {
+    return false;
+  }
+  cublasOperation_t opT = CUBLAS_OP_T;
+  cublasOperation_t opN = CUBLAS_OP_N;
+  cublasLtMatmulDescSetAttribute(d.opDesc, CUBLASLT_MATMUL_DESC_TRANSA, &opT,
+                                 sizeof(opT));
+  cublasLtMatmulDescSetAttribute(d.opDesc, CUBLASLT_MATMUL_DESC_TRANSB, &opN,
+                                 sizeof(opN));
+  if (cublasLtMatrixLayoutCreate(&d.layA, CUDA_R_16F, k, n, k) !=
+          CUBLAS_STATUS_SUCCESS ||
+      cublasLtMatrixLayoutCreate(&d.layB, CUDA_R_16F, k, m, k) !=
+          CUBLAS_STATUS_SUCCESS ||
+      cublasLtMatrixLayoutCreate(&d.layC, CUDA_R_16F, n, m, ldc) !=
+          CUBLAS_STATUS_SUCCESS) {
+    destroy_fp16_lt_descs(d);
+    return false;
+  }
+  return true;
+}
+
+static bool get_fp16_lt_descs_locked(int dev, int m, int k, int n, int ldc,
+                                     Fp16LtCachedDescs& out, bool& transient) {
+  const Fp16LtDescKey key{dev, m, k, n, ldc};
+  auto it = g_fp16_lt_desc_cache.find(key);
+  if (it != g_fp16_lt_desc_cache.end()) {
+    out = it->second;
+    transient = false;
+    return true;
+  }
+  Fp16LtCachedDescs d{};
+  if (!create_fp16_lt_descs(m, k, n, ldc, d)) {
+    return false;
+  }
+  if (g_fp16_lt_desc_cache.size() >= 512) {
+    // Never destroy cached descriptors while sibling TP threads may still use
+    // them; return caller-owned transient descriptors instead.
+    out = d;
+    transient = true;
+    return true;
+  }
+  g_fp16_lt_desc_cache[key] = d;
+  out = d;
+  transient = false;
+  return true;
+}
+
+struct Fp16LtTransientDescGuard {
+  Fp16LtCachedDescs* descs;
+  bool active;
+  ~Fp16LtTransientDescGuard() {
+    if (active && descs != nullptr) {
+      destroy_fp16_lt_descs(*descs);
+    }
+  }
+};
+
+struct Fp16LtTileCand {
+  int tile_id;
+  int stages_id;
+};
+
+// Selects an M-invariant Volta SM70 HMMA884 (`algo_id = 21`) configuration whose
+// K-reduction order (`split_k` fixed by `(n, k)`) is identical across all tile
+// shapes (`tile_id` 5/11/15/17/18/20), guaranteeing 0-bit-diff row invariance
+// across `M = 9..65536` (eliminating prefix-chunk divergence) while preserving
+// peak V100 TensorCore latency at every batch width.
+//
+// `m` is the upper bound of the row bucket, so the choice is the same for every
+// row count of the bucket, on every rank and in every run. The tiles give
+// bit-identical results, so the choice only moves speed: for N <= 512 the
+// 128x128 tile (20) pays once one wave of it covers at least half of the SMs;
+// below that the 64x64 tile (15) is faster (measured on V100, 80 SMs, for
+// N 128..512, K 2048..10240, M 512..16384).
+static bool try_init_batch_invariant_lt_algo(
+    cublasLtHandle_t lt, const Fp16LtCachedDescs& d, int dev, int n, int m,
+    int k, size_t ws_bytes, cublasLtMatmulAlgo_t* out_algo) {
+  const int want_sk =
+      (n >= 256 && n <= 384 && k >= 4096 && ws_bytes >= 16ULL * 1024ULL * 1024ULL)
+          ? 2
+          : 1;
+  const uint32_t red_scheme = (want_sk > 1)
+                                  ? CUBLASLT_REDUCTION_SCHEME_COMPUTE_TYPE
+                                  : CUBLASLT_REDUCTION_SCHEME_NONE;
+
+  static constexpr Fp16LtTileCand kSmallM[] = {
+      {5, 14}, {11, 14}, {15, 0}, {17, 0}, {20, 0}};
+  static constexpr Fp16LtTileCand kMidM[] = {
+      {11, 14}, {15, 0}, {17, 0}, {20, 0}};
+  static constexpr Fp16LtTileCand kMedM[] = {{15, 0}, {17, 0}, {20, 0}};
+  static constexpr Fp16LtTileCand kLargeM[] = {
+      {20, 0}, {18, 0}, {17, 0}, {15, 0}};
+
+  const Fp16LtTileCand* cands = kLargeM;
+  int num_cands = 4;
+  if (m <= 16) {
+    cands = kSmallM;
+    num_cands = 5;
+  } else if (m <= 64 && n < 16384) {
+    cands = kMidM;
+    num_cands = 4;
+  } else if (m <= 128) {
+    cands = kMedM;
+    num_cands = 3;
+  } else if (n <= 512) {
+    int sms = 80;
+    cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, dev);
+    const long large_ctas =
+        static_cast<long>((n + 127) / 128) * ((m + 127) / 128) * want_sk;
+    if (2 * large_ctas < sms) {
+      cands = kMedM;
+      num_cands = 3;
+    }
+  }
+
+  cublasLtMatmulAlgo_t base{};
+  if (cublasLtMatmulAlgoInit(lt, CUBLAS_COMPUTE_32F, CUDA_R_32F, CUDA_R_16F,
+                             CUDA_R_16F, CUDA_R_16F, CUDA_R_16F, 21,
+                             &base) != CUBLAS_STATUS_SUCCESS) {
+    return false;
+  }
+  for (int i = 0; i < num_cands; ++i) {
+    cublasLtMatmulAlgo_t cand = base;
+    int tile_id = cands[i].tile_id;
+    int stages_id = cands[i].stages_id;
+    int sk = want_sk;
+    if (cublasLtMatmulAlgoConfigSetAttribute(
+            &cand, CUBLASLT_ALGO_CONFIG_TILE_ID, &tile_id, sizeof(tile_id)) !=
+        CUBLAS_STATUS_SUCCESS) {
+      continue;
+    }
+    if (stages_id > 0) {
+      cublasLtMatmulAlgoConfigSetAttribute(
+          &cand, CUBLASLT_ALGO_CONFIG_STAGES_ID, &stages_id, sizeof(stages_id));
+    }
+    cublasLtMatmulHeuristicResult_t chk{};
+    if (cublasLtMatmulAlgoConfigSetAttribute(
+            &cand, CUBLASLT_ALGO_CONFIG_SPLITK_NUM, &sk, sizeof(sk)) ==
+            CUBLAS_STATUS_SUCCESS &&
+        cublasLtMatmulAlgoConfigSetAttribute(
+            &cand, CUBLASLT_ALGO_CONFIG_REDUCTION_SCHEME, &red_scheme,
+            sizeof(red_scheme)) == CUBLAS_STATUS_SUCCESS &&
+        cublasLtMatmulAlgoCheck(lt, d.opDesc, d.layA, d.layB, d.layC, d.layC,
+                                &cand, &chk) == CUBLAS_STATUS_SUCCESS &&
+        chk.state == CUBLAS_STATUS_SUCCESS && chk.workspaceSize <= ws_bytes) {
+      *out_algo = cand;
+      return true;
+    }
+  }
+  return false;
+}
+
+// Upper bound of the row bucket of a call without row invariance: two buckets per octave
+// (24, 32, 48, 64, 96, ...), so that the algorithm follows the row count closely and the
+// cache stays small for arbitrary prefill row counts.
+static int fp16_lt_speed_bucket(int m) {
+  int hi = 32;
+  while (hi < m && hi < (1 << 30)) hi <<= 1;
+  const int mid = hi - hi / 4;
+  return (m <= mid) ? mid : hi;
+}
+
+// The first algorithm of the unrestricted cuBLASLt heuristic for a call, with its split-K
+// partial sums in FP32 instead of the FP16 output type. `bucket` describes the call with
+// `m_bucket` rows, the upper bound of its row bucket: the heuristic is asked for that row count
+// and every candidate must fit the workspace for it, so the choice holds for every row count of
+// the bucket (the FP32 partials take parts x M x N x 4 bytes) and does not depend on which one
+// came first. Tile and split stay where cuBLAS accepts them with FP32 partials; otherwise see
+// below.
+static bool try_init_default_lt_algo_fp32_partials(
+    cublasLtHandle_t lt, const Fp16LtCachedDescs& bucket, int m_bucket,
+    size_t ws_bytes, cublasLtMatmulAlgo_t* out_algo) {
+  cublasLtMatmulHeuristicResult_t first{};
+  int found = 0;
+  cublasLtMatmulPreference_t pref = nullptr;
+  if (cublasLtMatmulPreferenceCreate(&pref) == CUBLAS_STATUS_SUCCESS) {
+    cublasLtMatmulPreferenceSetAttribute(
+        pref, CUBLASLT_MATMUL_PREF_MAX_WORKSPACE_BYTES, &ws_bytes,
+        sizeof(ws_bytes));
+    if (cublasLtMatmulAlgoGetHeuristic(lt, bucket.opDesc, bucket.layA,
+                                       bucket.layB, bucket.layC, bucket.layC,
+                                       pref, 1, &first, &found) !=
+            CUBLAS_STATUS_SUCCESS ||
+        first.state != CUBLAS_STATUS_SUCCESS) {
+      found = 0;
+    }
+    cublasLtMatmulPreferenceDestroy(pref);
+  }
+  if (found < 1) {
+    return false;
+  }
+  int split_k = 1;
+  size_t sz = 0;
+  cublasLtMatmulAlgoConfigGetAttribute(&first.algo,
+                                       CUBLASLT_ALGO_CONFIG_SPLITK_NUM,
+                                       &split_k, sizeof(split_k), &sz);
+  split_k = std::max(split_k, 1);
+  // `base` with `sk` parts and FP32 partial sums, when cuBLAS accepts it and it fits.
+  const auto fp32_partials = [&](cublasLtMatmulAlgo_t base, int sk) {
+    const uint32_t red = (sk > 1) ? CUBLASLT_REDUCTION_SCHEME_COMPUTE_TYPE
+                                  : CUBLASLT_REDUCTION_SCHEME_NONE;
+    cublasLtMatmulHeuristicResult_t chk{};
+    if (cublasLtMatmulAlgoConfigSetAttribute(
+            &base, CUBLASLT_ALGO_CONFIG_SPLITK_NUM, &sk, sizeof(sk)) !=
+            CUBLAS_STATUS_SUCCESS ||
+        cublasLtMatmulAlgoConfigSetAttribute(
+            &base, CUBLASLT_ALGO_CONFIG_REDUCTION_SCHEME, &red, sizeof(red)) !=
+            CUBLAS_STATUS_SUCCESS ||
+        cublasLtMatmulAlgoCheck(lt, bucket.opDesc, bucket.layA, bucket.layB,
+                                bucket.layC, bucket.layC, &base,
+                                &chk) != CUBLAS_STATUS_SUCCESS ||
+        chk.state != CUBLAS_STATUS_SUCCESS || chk.workspaceSize > ws_bytes) {
+      return false;
+    }
+    *out_algo = base;
+    return true;
+  };
+  if (fp32_partials(first.algo, split_k)) {
+    return true;
+  }
+  // Not every algorithm offers FP32 partials for its split (seen on V100: algo 3 with stages 7
+  // at M = 256, N = 2128, K = 6144). The HMMA884 algo (21) takes the same split with the tile
+  // cuBLAS picks for the neighbouring shapes: 128x128 (20) above 128 rows, else 11. After
+  // that the split of the first algorithm is lowered until its partials fit.
+  cublasLtMatmulAlgo_t hmma{};
+  const Fp16LtTileCand tile =
+      (m_bucket > 128) ? Fp16LtTileCand{20, 0} : Fp16LtTileCand{11, 14};
+  int tile_id = tile.tile_id;
+  int stages_id = tile.stages_id;
+  if (split_k > 1 &&
+      cublasLtMatmulAlgoInit(lt, CUBLAS_COMPUTE_32F, CUDA_R_32F, CUDA_R_16F,
+                             CUDA_R_16F, CUDA_R_16F, CUDA_R_16F, 21,
+                             &hmma) == CUBLAS_STATUS_SUCCESS &&
+      cublasLtMatmulAlgoConfigSetAttribute(
+          &hmma, CUBLASLT_ALGO_CONFIG_TILE_ID, &tile_id, sizeof(tile_id)) ==
+          CUBLAS_STATUS_SUCCESS &&
+      (stages_id == 0 ||
+       cublasLtMatmulAlgoConfigSetAttribute(
+           &hmma, CUBLASLT_ALGO_CONFIG_STAGES_ID, &stages_id,
+           sizeof(stages_id)) == CUBLAS_STATUS_SUCCESS) &&
+      fp32_partials(hmma, split_k)) {
+    return true;
+  }
+  for (int sk = split_k - 1; sk >= 1; --sk) {
+    if (fp32_partials(first.algo, sk)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+// Every algorithm cublasLt runs here has its reduction scheme restricted to NONE / COMPUTE_TYPE
+// (FP32 partial sums), by the mask of the heuristic below or set explicitly: when none is left,
+// or the chosen one fails, the call fails with an error; it never runs an FP16 split-K
+// reduction.
+// `*handled` is false when cublasLt is unavailable for a row-invariant call (no handle, no
+// descriptors, no preference object): onecat_gemm_fp16 then uses cublasGemmEx. A call without
+// row invariance has no such way back, because cublasGemmEx may pick the FP16 reduction again:
+// for it an unavailable cublasLt is an error. `caller` names the entry point in error texts.
+static OnecatStatus try_fp16_cublaslt_tn(OnecatSession sess, int dev, int n,
+                                         int m, int k, int ldc,
+                                         bool row_invariant, const char* caller,
+                                         float alpha, float beta,
+                                         const void* b_ptr, const void* a_ptr,
+                                         void* c_ptr, cudaStream_t stream,
+                                         bool* handled) {
+  *handled = false;
+  const auto unavailable = [&](const char* what) -> OnecatStatus {
+    if (row_invariant) {
+      return ONECAT_OK;
+    }
+    *handled = true;
+    onecat::detail::set_last_error("%s: cublasLt %s", caller, what);
+    return ONECAT_ERR_CUDA;
+  };
+  cublasLtHandle_t lt = onecat::detail::unwrap_cublaslt(sess);
+  size_t raw_ws_bytes = 0;
+  void* ws = onecat::detail::unwrap_cublas_ws(sess, &raw_ws_bytes);
+  if (lt == nullptr) {
+    return unavailable("has no handle in this session");
+  }
+  // The row-invariant algorithms are picked for 16 MiB. A call that follows the choice of cuBLAS
+  // gets the whole session workspace, as plain cublasGemmEx does: FP32 partial sums need twice
+  // the bytes of the FP16 ones, and a split that does not fit is lowered.
+  const size_t ws_bytes =
+      row_invariant ? std::min<size_t>(raw_ws_bytes, 16ULL * 1024ULL * 1024ULL)
+                    : raw_ws_bytes;
+
+  Fp16LtCachedDescs d{};
+  bool transient_descs = false;
+  Fp16LtCachedAlgo cached{};
+  bool from_cache = false;
+  const int has_beta = (beta != 0.0f) ? 1 : 0;
+  // Decode rows (M <= 8) keep one cached algo per M: they take the heuristic below, whose
+  // pick depends on M, while M >= 9 shares the M-invariant algo of its bucket.
+  // A call without row invariance (`row_invariant` false) follows the algorithm cuBLAS picks for
+  // its row bucket instead.
+  const int m_bucket = !row_invariant              ? fp16_lt_speed_bucket(m)
+                       : (m <= kFp16LtDecodeMaxRows) ? m
+                       : (m <= 16)  ? 16
+                       : (m <= 64)  ? 64
+                       : (m <= 128) ? 128
+                       : (m <= 512)  ? 512
+                       : (m <= 1024) ? 1024
+                       : (m <= 2048) ? 2048
+                       : (m <= 4096) ? 4096
+                                     : 8192;
+  const Fp16LtAlgoKey algo_key{dev, m_bucket, k,
+                               n,   has_beta, row_invariant ? 1 : 0};
+  // Without row invariance the algorithm is chosen for `m_bucket` rows (`bucket_descs`), not
+  // for the rows of the call that happens to come first: it is cached per bucket, and what
+  // fits the workspace for the upper bound fits every row count below it.
+  Fp16LtCachedDescs bucket_descs{};
+  bool transient_bucket = false;
+  bool have_descs = false;
+  bool choose_for_bucket = false;
+  {
+    std::lock_guard<std::mutex> lk(g_fp16_lt_mu);
+    have_descs =
+        get_fp16_lt_descs_locked(dev, m, k, n, ldc, d, transient_descs);
+    auto it = g_fp16_lt_algo_cache.find(algo_key);
+    if (it != g_fp16_lt_algo_cache.end()) {
+      cached = it->second;
+      from_cache = cached.valid;
+    }
+    choose_for_bucket =
+        have_descs && !row_invariant && !cached.valid && m_bucket != m;
+    if (choose_for_bucket) {
+      have_descs = get_fp16_lt_descs_locked(dev, m_bucket, k, n, ldc,
+                                            bucket_descs, transient_bucket);
+    }
+  }
+  Fp16LtTransientDescGuard desc_guard{&d, transient_descs};
+  Fp16LtTransientDescGuard bucket_guard{&bucket_descs, transient_bucket};
+  if (!have_descs) {
+    return unavailable("cannot create the descriptors of this call");
+  }
+  const Fp16LtCachedDescs& sel = choose_for_bucket ? bucket_descs : d;
+
+  if (!cached.valid && row_invariant && m > kFp16LtDecodeMaxRows &&
+      try_init_batch_invariant_lt_algo(lt, d, dev, n, m_bucket, k, ws_bytes,
+                                       &cached.algo)) {
+    cached.valid = true;
+  }
+  if (!cached.valid && !row_invariant &&
+      try_init_default_lt_algo_fp32_partials(lt, sel, m_bucket, ws_bytes,
+                                             &cached.algo)) {
+    cached.valid = true;
+  }
+
+  if (!cached.valid) {
+    cublasLtMatmulPreference_t pref = nullptr;
+    if (cublasLtMatmulPreferenceCreate(&pref) != CUBLAS_STATUS_SUCCESS) {
+      return unavailable("cannot create a preference object");
+    }
+    cublasLtMatmulPreferenceSetAttribute(
+        pref, CUBLASLT_MATMUL_PREF_MAX_WORKSPACE_BYTES, &ws_bytes,
+        sizeof(ws_bytes));
+    const uint32_t red_mask =
+        CUBLASLT_REDUCTION_SCHEME_NONE | CUBLASLT_REDUCTION_SCHEME_COMPUTE_TYPE;
+    cublasLtMatmulPreferenceSetAttribute(
+        pref, CUBLASLT_MATMUL_PREF_REDUCTION_SCHEME_MASK, &red_mask,
+        sizeof(red_mask));
+    constexpr int kMax = 64;
+    cublasLtMatmulHeuristicResult_t res[kMax];
+    int nFound = 0;
+    if (cublasLtMatmulAlgoGetHeuristic(lt, sel.opDesc, sel.layA, sel.layB,
+                                       sel.layC, sel.layC, pref, kMax, res,
+                                       &nFound) != CUBLAS_STATUS_SUCCESS) {
+      nFound = 0;
+    }
+    cublasLtMatmulPreferenceDestroy(pref);
+
+    if (nFound > 0) {
+      // Deterministic SM70 TN tile selection with ZERO runtime
+      // cudaEventSynchronize autotuning (safe for concurrent Green Context
+      // streams & CUDA Graph capture, zero cold-start stall).
+      int picked = -1;
+      int best_sk = 1 << 30;
+      int picked_alt = -1;
+      int best_alt_sk = 1 << 30;
+      int first_valid = -1;
+      for (int i = 0; i < nFound; ++i) {
+        if (res[i].state != CUBLAS_STATUS_SUCCESS ||
+            res[i].workspaceSize > ws_bytes) {
+          continue;
+        }
+        if (has_beta != 0) {
+          uint32_t rscheme = CUBLASLT_REDUCTION_SCHEME_NONE;
+          size_t rsz = 0;
+          cublasLtMatmulAlgoConfigGetAttribute(
+              &res[i].algo, CUBLASLT_ALGO_CONFIG_REDUCTION_SCHEME, &rscheme,
+              sizeof(rscheme), &rsz);
+          if (rscheme == CUBLASLT_REDUCTION_SCHEME_INPLACE) {
+            continue;
+          }
+        }
+        if (first_valid < 0) first_valid = i;
+        if (!row_invariant) {
+          break;  // the first valid entry of the heuristic is taken
+        }
+        if (m > 128 && n >= 512) {
+          int algo_id = 0, tile_id = 0, split_k = 1;
+          size_t sz = 0;
+          cublasLtMatmulAlgoConfigGetAttribute(
+              &res[i].algo, CUBLASLT_ALGO_CONFIG_ID, &algo_id, sizeof(algo_id),
+              &sz);
+          cublasLtMatmulAlgoConfigGetAttribute(
+              &res[i].algo, CUBLASLT_ALGO_CONFIG_TILE_ID, &tile_id,
+              sizeof(tile_id), &sz);
+          cublasLtMatmulAlgoConfigGetAttribute(
+              &res[i].algo, CUBLASLT_ALGO_CONFIG_SPLITK_NUM, &split_k,
+              sizeof(split_k), &sz);
+          if (algo_id == 21 && tile_id == 20 && split_k < best_sk) {
+            picked = i;
+            best_sk = split_k;
+          } else if (algo_id == 21 && (tile_id == 19 || tile_id == 18) &&
+                     split_k < best_alt_sk) {
+            picked_alt = i;
+            best_alt_sk = split_k;
+          }
+        } else if (m >= 256 && n >= 256 && n < 512 && k >= 4096) {
+          // Tall-K skinny-N (e.g. HC down M=512..1024, N=256..320, K=8192..10240):
+          // split_k=1 under-populates V100's 80 SMs (~24-40 CTAs); prefer split_k in [2, 4].
+          int algo_id = 0, split_k = 1;
+          size_t sz = 0;
+          cublasLtMatmulAlgoConfigGetAttribute(
+              &res[i].algo, CUBLASLT_ALGO_CONFIG_ID, &algo_id, sizeof(algo_id),
+              &sz);
+          cublasLtMatmulAlgoConfigGetAttribute(
+              &res[i].algo, CUBLASLT_ALGO_CONFIG_SPLITK_NUM, &split_k,
+              sizeof(split_k), &sz);
+          if (algo_id == 21 && split_k >= 2 && split_k <= 4 &&
+              (picked < 0 || split_k > best_sk)) {
+            picked = i;
+            best_sk = split_k;
+          } else if (split_k >= 2 && split_k <= 4 &&
+                     (picked_alt < 0 || split_k > best_alt_sk)) {
+            picked_alt = i;
+            best_alt_sk = split_k;
+          }
+        }
+      }
+      if (picked < 0) picked = (picked_alt >= 0) ? picked_alt : first_valid;
+      if (picked >= 0) {
+        cached.algo = res[picked].algo;
+        // If heuristic returned split_k=1 for tall-K skinny-N, promote split_k=4 when supported.
+        if (row_invariant && m >= 256 && n >= 256 && n < 512 && k >= 4096 &&
+            ws != nullptr &&
+            ws_bytes >= static_cast<size_t>(m) * n * 4u) {
+          int cur_sk = 1;
+          size_t sz = 0;
+          cublasLtMatmulAlgoConfigGetAttribute(
+              &cached.algo, CUBLASLT_ALGO_CONFIG_SPLITK_NUM, &cur_sk,
+              sizeof(cur_sk), &sz);
+          if (cur_sk < 2) {
+            for (int try_sk : {4, 3, 2}) {
+              cublasLtMatmulAlgo_t cand = cached.algo;
+              uint32_t red_scheme = CUBLASLT_REDUCTION_SCHEME_COMPUTE_TYPE;
+              cublasLtMatmulHeuristicResult_t chk{};
+              if (cublasLtMatmulAlgoConfigSetAttribute(
+                      &cand, CUBLASLT_ALGO_CONFIG_SPLITK_NUM, &try_sk,
+                      sizeof(try_sk)) == CUBLAS_STATUS_SUCCESS &&
+                  cublasLtMatmulAlgoConfigSetAttribute(
+                      &cand, CUBLASLT_ALGO_CONFIG_REDUCTION_SCHEME, &red_scheme,
+                      sizeof(red_scheme)) == CUBLAS_STATUS_SUCCESS &&
+                  cublasLtMatmulAlgoCheck(lt, d.opDesc, d.layA, d.layB, d.layC,
+                                          d.layC, &cand, &chk) ==
+                      CUBLAS_STATUS_SUCCESS &&
+                  chk.state == CUBLAS_STATUS_SUCCESS &&
+                  chk.workspaceSize <= ws_bytes) {
+                cached.algo = cand;
+                break;
+              }
+            }
+          }
+        }
+        cached.valid = true;
+      }
+    }
+  }
+
+  *handled = true;
+  if (!cached.valid) {
+    onecat::detail::set_last_error(
+        "%s: cublasLt offers no algorithm with an FP32 reduction scheme for "
+        "this call",
+        caller);
+    return ONECAT_ERR_UNSUPPORTED;
+  }
+
+  cublasStatus_t status = cublasLtMatmul(
+      lt, d.opDesc, &alpha, b_ptr, d.layA, a_ptr, d.layB, &beta, c_ptr, d.layC,
+      c_ptr, d.layC, &cached.algo, ws, ws_bytes, stream);
+  if (status == CUBLAS_STATUS_SUCCESS && !from_cache) {
+    std::lock_guard<std::mutex> lk(g_fp16_lt_mu);
+    if (g_fp16_lt_algo_cache.size() < 512) {
+      g_fp16_lt_algo_cache[algo_key] = cached;
+    }
+  }
+  return check_fp16_gemm(status, caller, "cublasLtMatmul");
+}
+
+}  // namespace
+
+// Plain cublasGemmEx picks split-K for a narrow N and a long K whose partial sums are reduced in
+// the FP16 output type, although the compute type is FP32. Against FP64 such a call is far over
+// the FP16 rounding bound: 15-47x in test_fp16_gemm_accuracy (N = 320, K = 4096..4104 and
+// N = 288, K = 1536, M = 5..8), 30-111x for the dequantised FP8 block weights of
+// test_fp8_block_prefill_accuracy (M = 17..1024). The Lt path restricts the reduction to NONE /
+// COMPUTE_TYPE (FP32 partials).
+// A row-invariant call (onecat_gemm_fp16) takes it for beta 0 or 1, N >= 8, K >= 64 and N, K
+// multiples of 8, the calls its algorithms are chosen for; its other calls take cublasGemmEx.
+// A call without row invariance takes it always, so that no FP16 output of it can meet the FP16
+// reduction, whatever its shape. An FP32 output takes cublasGemmEx: it has no FP16 reduction.
+OnecatStatus onecat::sm70::fp16_detail::gemm_fp16_tn_fp32acc(
+    OnecatSession sess, cublasHandle_t cublas, int dev, int m, int n, int k,
+    float alpha, float beta, const void* a, const void* b, void* c, int ldc,
+    bool out_fp32, bool row_invariant, const char* caller,
+    cudaStream_t cu_stream) {
+  const bool use_lt =
+      !out_fp32 && m >= 1 &&
+      (!row_invariant || ((beta == 0.0f || beta == 1.0f) && n >= 8 &&
+                          k >= 64 && (n & 7) == 0 && (k & 7) == 0));
+  if (use_lt) {
+    bool lt_handled = false;
+    const OnecatStatus st = try_fp16_cublaslt_tn(
+        sess, dev, n, m, k, ldc, row_invariant, caller, alpha, beta, b, a, c,
+        cu_stream, &lt_handled);
+    if (st != ONECAT_OK || lt_handled) {
+      return st;
+    }
+  }
+  const cudaDataType_t c_type = out_fp32 ? CUDA_R_32F : CUDA_R_16F;
+  cublasStatus_t cb_st = cublasGemmEx(
+      cublas, CUBLAS_OP_T, CUBLAS_OP_N, n, m, k, &alpha, b, CUDA_R_16F, k, a,
+      CUDA_R_16F, k, &beta, c, c_type, ldc, CUBLAS_COMPUTE_32F,
+      CUBLAS_GEMM_DEFAULT_TENSOR_OP);
+  if (cb_st == CUBLAS_STATUS_NOT_SUPPORTED) {
+    cb_st =
+        cublasGemmEx(cublas, CUBLAS_OP_T, CUBLAS_OP_N, n, m, k, &alpha, b,
+                     CUDA_R_16F, k, a, CUDA_R_16F, k, &beta, c, c_type, ldc,
+                     CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT);
+  }
+  return check_fp16_gemm(cb_st, caller, "cublasGemmEx(FP32)");
+}
