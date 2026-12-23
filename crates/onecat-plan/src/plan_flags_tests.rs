@@ -455,3 +455,44 @@ fn sm86_tp2_nvlink_plan_and_mixed_sm_rejection() {
     mixed[1].sm_minor = 0;
     assert!(SM70ExecutionPlan::resolve(&cfg, &mixed, &model).is_err());
 }
+
+/// With the KV pool itself backed by host RAM, cached text stays in that pool, and what runs out
+/// first is the recurrent states that make it usable. The prefix share of the budget is theirs.
+#[test]
+fn a_host_backed_kv_pool_leaves_its_prefix_share_to_the_states() {
+    let q4 = |hicache_cpu_gb: f32| {
+        SM70ExecutionPlan::resolve(
+            &EngineConfig {
+                tp_size: 4,
+                hicache_cpu_gb,
+                ..EngineConfig::default()
+            },
+            &full_mesh_v100s(4),
+            &qwen4_moe_cfg(),
+        )
+        .unwrap()
+    };
+    let plan = q4(120.0);
+    assert!(plan.host_kv.active_sparse_enabled());
+    let share = plan.host_kv.prefix_hicache_bytes_per_rank;
+    assert_eq!(share * 4, 30 * GIB, "a quarter of the budget");
+    assert_eq!(plan.host_kv.prefix_kv_bytes_per_rank(true), 0);
+    // The runner measures again and may keep the pool on the GPU: evicted text then needs its
+    // copies, and has the share the pool would have taken.
+    assert_eq!(plan.host_kv.prefix_kv_bytes_per_rank(false) * 4, 90 * GIB);
+    let state = &plan.prefix_state;
+    assert!(state.l2_host_bytes_per_rank <= share);
+    assert!(state.l2_host_bytes_per_rank + state.host_bytes_per_slot > share);
+
+    // A budget too small to back the pool keeps both kinds of entries in the prefix share.
+    let small = q4(2.0);
+    assert!(!small.host_kv.active_sparse_enabled());
+    assert_eq!(
+        small.host_kv.prefix_kv_bytes_per_rank(false),
+        small.host_kv.prefix_hicache_bytes_per_rank
+    );
+    assert!(
+        small.prefix_state.l2_host_bytes_per_rank * 2
+            <= small.host_kv.prefix_hicache_bytes_per_rank
+    );
+}

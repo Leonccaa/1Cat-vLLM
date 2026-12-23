@@ -291,10 +291,15 @@ impl SharedHostKvRegistry {
 
 /// Resolves the per-rank L2 Prefix HiCache CPU RAM budget (bytes) from the unified `HostKvPlan`
 /// (or falls back to `hicache_per_rank_bytes` if `HostKvPlan` was left default in unit tests).
+/// `host_backed`: the KV pool itself lives in host RAM (`l1_hot < usable`).
 #[inline]
-pub(super) fn effective_prefix_hicache_bytes(plan: &SM70ExecutionPlan, world_size: usize) -> usize {
+pub(super) fn effective_prefix_hicache_bytes(
+    plan: &SM70ExecutionPlan,
+    world_size: usize,
+    host_backed: bool,
+) -> usize {
     if plan.host_kv.total_host_ram_bytes > 0 {
-        plan.host_kv.prefix_hicache_bytes_per_rank as usize
+        plan.host_kv.prefix_kv_bytes_per_rank(host_backed) as usize
     } else {
         hicache_per_rank_bytes(plan.hicache_cpu_gb, world_size)
     }
@@ -335,7 +340,8 @@ impl RankHiCacheHost {
             return Ok(None);
         }
         let kv_block_bytes = runner.kv_host_bytes_per_block();
-        let per_rank_bytes = effective_prefix_hicache_bytes(plan, world_size);
+        let host_backed = runner.l1_hot_kv_blocks() < runner.usable_kv_blocks();
+        let per_rank_bytes = effective_prefix_hicache_bytes(plan, world_size, host_backed);
         let eff_bpb = hicache_effective_block_bytes(kv_block_bytes, gdn_slot_bytes);
         if per_rank_bytes == 0 || eff_bpb == 0 || per_rank_bytes < eff_bpb {
             return Ok(None);

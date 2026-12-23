@@ -596,6 +596,7 @@ pub(super) fn rank_worker_init(ctx: &RankCtx) -> Result<(ActiveRankState, RankIn
         prefix_hicache_bytes_per_rank: super::host_kv_slab::effective_prefix_hicache_bytes(
             &ctx.plan,
             ctx.world_size,
+            runner.l1_hot_kv_blocks() < runner.usable_kv_blocks(),
         ),
         l2_state_slots: state_slab.as_ref().map_or(0, HostStateSlab::max_slots),
         supports_embeddings: runner.supports_embeddings(),

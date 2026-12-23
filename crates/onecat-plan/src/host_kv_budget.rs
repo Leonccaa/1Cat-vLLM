@@ -39,7 +39,8 @@ pub struct HostKvPlan {
     pub total_host_ram_bytes: u64,
     /// Per-rank active sparse host KV budget (bytes; 0 unless `UnifiedActiveSparse`).
     pub active_host_bytes_per_rank: u64,
-    /// Per-rank L2 Prefix/Session HiCache budget (bytes).
+    /// Per-rank L2 Prefix/Session HiCache budget (bytes). In `UnifiedActiveSparse` it holds
+    /// prefix states only, see [`HostKvPlan::prefix_kv_bytes_per_rank`].
     pub prefix_hicache_bytes_per_rank: u64,
     /// Total planned virtual KV blocks (L1 + overflow) across all DCP shards.
     pub total_virtual_blocks: usize,
@@ -59,6 +60,21 @@ impl HostKvPlan {
     pub fn active_sparse_enabled(&self) -> bool {
         self.mode == HostKvTierMode::UnifiedActiveSparse
             && self.total_virtual_blocks > self.l1_hot_virtual_blocks
+    }
+
+    /// The part of the budget that may hold copies of evicted KV blocks: none when the KV pool
+    /// itself is backed by host RAM (`host_backed`, what the runner really built). The plan only
+    /// estimates that: when the runner finds the GPU pool as large and keeps it there, the share
+    /// planned for the host-backed pool is free, and the copies get it.
+    #[inline]
+    pub fn prefix_kv_bytes_per_rank(&self, host_backed: bool) -> u64 {
+        if !self.active_sparse_enabled() {
+            self.prefix_hicache_bytes_per_rank
+        } else if host_backed {
+            0
+        } else {
+            self.active_host_bytes_per_rank
+        }
     }
 }
 
@@ -182,12 +198,13 @@ pub(crate) fn resolve_host_kv_plan(
         return prefix_only;
     }
 
-    // Reserve a slice of the unified host RAM budget for L2 Prefix HiCache when prefix cache
-    // is enabled (25%, clamped to [2 GiB, 16 GiB], and never more than half when small).
+    // Reserve a slice of the unified host RAM budget for prefix states when prefix cache is
+    // enabled (25%, clamped to [2 GiB, 32 GiB], and never more than half when small). Cached KV
+    // blocks stay in the host-backed pool itself, so they need no second copy here.
     let prefix_total_bytes = if enable_prefix_cache {
         let quarter = total_host_ram_bytes / 4;
         quarter
-            .clamp(2 * GIB, 16 * GIB)
+            .clamp(2 * GIB, 32 * GIB)
             .min(total_host_ram_bytes / 2)
     } else {
         0

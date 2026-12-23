@@ -627,7 +627,7 @@ impl SM70ExecutionPlan {
         let (l2_host_slots, l2_host_bytes_per_rank, l2_auto_enabled) = resolve_l2_state_pool_budget(
             state_kind,
             model_cfg.family.supports_l2_state_offload(),
-            model_cfg.family.supports_l2_hicache(),
+            model_cfg.family.supports_l2_hicache() && !host_kv.active_sparse_enabled(),
             config.enable_prefix_cache,
             host_slot_bytes,
             config.tp_size,

@@ -350,7 +350,8 @@ impl OnecatEngine {
             .min()
             .unwrap_or(usable_kv_blocks)
             .min(usable_kv_blocks);
-        let prefix_hicache_bytes = effective_prefix_hicache_bytes(&plan, world_size);
+        let prefix_hicache_bytes =
+            effective_prefix_hicache_bytes(&plan, world_size, l1_hot_kv_blocks < usable_kv_blocks);
         plan.reconcile_context(&config, usable_kv_blocks)?;
         let usable_gdn_slots = reports
             .iter()
