@@ -102,8 +102,12 @@ impl ContinuousScheduler {
         if self.running.len() == 1 {
             let need =
                 self.extra_kv_blocks_needed(self.running[0].req.id, self.running[0].kv_len, 1);
-            if need > self.kv_pool.free_blocks() {
-                self.finish_sequence_kv_exhausted(0);
+            // The last block of a Lane prompt is never shared, so one job back is enough.
+            if need > self.kv_pool.free_blocks() && !self.requeue_idle_lane_job() {
+                // A chunk in flight still writes to its blocks. Decide when it is back.
+                if !self.has_active_lane_jobs() {
+                    self.finish_sequence_kv_exhausted(0);
+                }
                 return None;
             }
         }

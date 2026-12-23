@@ -592,6 +592,15 @@ impl ContinuousScheduler {
         best.map(|b| b.idx)
     }
 
+    /// Whether the next schedule can start a waiting request. If Main is idle and it cannot, only
+    /// the Lane frees blocks. The unified tier starts nothing but a `Full` chunk near its GPU
+    /// limit, so its Lane must not hold back for such a request.
+    pub(crate) fn can_admit_waiting(&self) -> bool {
+        self.running.len() + self.lane_active_jobs() < self.max_concurrency
+            && !self.free_gdn_slots.is_empty()
+            && self.select_next_waiting_idx().is_some()
+    }
+
     /// Total unallocated KV blocks still required to finish remaining prompts of already-admitted
     /// `running` prefilling sequences.
     pub(super) fn pending_running_prefill_blocks(&self) -> usize {

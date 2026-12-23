@@ -182,6 +182,26 @@ impl LaneWorkerPool {
         self.in_flight.is_some() && self.pending_ranks.load(Ordering::Acquire) == 0
     }
 
+    /// For a coordinator without Main work. Sleeps until the chunk in flight is back or a client
+    /// or control message arrives. Cancellation wakes nobody, so 2 ms at most.
+    pub(super) fn wait_chunk(pool: &Option<Self>, shared: &SharedState, deadline: Option<Instant>) {
+        let Some(pool) = pool.as_ref().filter(|p| p.is_busy()) else {
+            return;
+        };
+        let mut incoming = shared.incoming.lock();
+        if !pool.has_ready_chunk()
+            && incoming.is_empty()
+            && !shared.has_control.load(Ordering::Acquire)
+            && !shared.shutdown.load(Ordering::Acquire)
+        {
+            let limit = std::time::Duration::from_millis(2);
+            let timeout = deadline.map_or(limit, |d| {
+                d.saturating_duration_since(Instant::now()).min(limit)
+            });
+            shared.wake.wait_for(&mut incoming, timeout);
+        }
+    }
+
     #[inline]
     pub(super) fn plan(&self) -> &PrefillLanePlan {
         &self.plan
@@ -228,15 +248,14 @@ impl LaneWorkerPool {
             bail!("Prefill Lane pool cannot dispatch while suspended or busy");
         }
         let shared = Arc::new(chunk);
+        // Add: a rank that answered the last chunk may still be about to count itself off.
         self.pending_ranks
-            .store(self.rank_txs.len(), Ordering::Release);
-        if let Err(e) = self.send_all("dispatch", || LaneCmd::ExecuteChunk {
+            .fetch_add(self.rank_txs.len(), Ordering::AcqRel);
+        // A pool that fails to send is never used for another chunk.
+        self.send_all("dispatch", || LaneCmd::ExecuteChunk {
             chunk: Arc::clone(&shared),
             tier,
-        }) {
-            self.pending_ranks.store(0, Ordering::Release);
-            return Err(e);
-        }
+        })?;
         self.in_flight = Some(InFlightLaneChunk {
             req_id,
             next_computed_tokens,

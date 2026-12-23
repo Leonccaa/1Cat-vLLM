@@ -1,11 +1,6 @@
 // SPDX-License-Identifier: LicenseRef-MITNC-1.0
 // Copyright (c) 2025-2026 1CatAI and contributors
-// 1Cat-vLLM 2.0.0 — Single-Node TP1/TP2/TP4 CPU-GPU Async Overlap Coordinator Loop & Sleep/Wake.
-//
-// Overlaps Step N-1 CPU detokenization, SSE emission, non-zero TP rank ack draining,
-// MtpSync ack draining, throttled stats publishing, and lock-free incoming request intake
-// concurrently with GPU execution of Step N, while coordinating lockstep Sleep/Wake VRAM release
-// and isolated GPU hidden-state embedding extraction.
+//! Single-node coordinator. Overlap CPU work with the next step and drain all ranks for sleep.
 
 use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::Ordering;
@@ -14,6 +9,7 @@ use std::time::{Duration, Instant};
 
 use anyhow::Result;
 use onecat_models::MtpSyncInput;
+use onecat_plan::PrefillLaneTier;
 use parking_lot::Mutex;
 #[cfg(test)]
 use tokenizers::Tokenizer;
@@ -121,7 +117,7 @@ pub(super) fn coordinator_loop<T: TokenizerDecode + 'static>(
                 let opts = LanePumpOpts {
                     allow_admit,
                     allow_demote,
-                    main_in_flight_on_primary: $on_prim,
+                    primary_reserved: $on_prim,
                     main_has_in_flight: $has_inf,
                     can_drain_primary: $can_drain,
                 };
@@ -269,7 +265,11 @@ pub(super) fn coordinator_loop<T: TokenizerDecode + 'static>(
             }
 
             let awake = pending_controls.sleep.is_none();
-            if !pump_lane!(awake, awake, false, false, true) {
+            // Give admitted Main work first dispatch after Full, across both Lane polls.
+            let handoff = scheduler.running_count() != 0
+                && lane_pool.as_ref().and_then(LaneWorkerPool::in_flight_tier)
+                    == Some(PrefillLaneTier::Full);
+            if !pump_lane!(awake, awake && !handoff, handoff, false, true) {
                 fatal_exit = true;
                 break;
             }
@@ -337,7 +337,7 @@ pub(super) fn coordinator_loop<T: TokenizerDecode + 'static>(
                 break;
             }
             let awake = pending_controls.sleep.is_none();
-            if !pump_lane!(awake, awake, false, false, true) {
+            if !pump_lane!(awake, awake && !handoff, handoff, false, true) {
                 fatal_exit = true;
                 break;
             }
@@ -350,7 +350,9 @@ pub(super) fn coordinator_loop<T: TokenizerDecode + 'static>(
             if let Some(buf) = bt_recycle.lock().pop() {
                 scheduler.recycle_mtp_block_table(buf);
             }
-            let Some(work) = scheduler.schedule_next() else {
+            let tier = lane_pool.as_ref().and_then(LaneWorkerPool::in_flight_tier);
+            let Some(work) = scheduler.schedule_with_lane(tier) else {
+                let deadline = pending_controls.sleep.as_ref().map(|(d, _)| *d);
                 if scheduler.running_count() == 0
                     && scheduler.waiting_count() > 0
                     && !scheduler.has_active_lane_jobs()
@@ -363,6 +365,7 @@ pub(super) fn coordinator_loop<T: TokenizerDecode + 'static>(
                 if metrics.dirty {
                     metrics.publish(&shared, &scheduler, mtp_steps);
                 }
+                LaneWorkerPool::wait_chunk(&lane_pool, &shared, deadline);
                 continue;
             };
             if !dispatch_next!(work) {
@@ -408,7 +411,6 @@ pub(super) fn coordinator_loop<T: TokenizerDecode + 'static>(
             break;
         }
 
-        // Phase A (Fast Commit & Zero-Bubble OverlapScheduler v2 Continuation / Next-Step Dispatch)
         match cur.work {
             ScheduledWork::Standard(scheduled) => {
                 mtp_pacer.reset();
@@ -731,7 +733,8 @@ pub(super) fn coordinator_loop<T: TokenizerDecode + 'static>(
         if let Some(buf) = bt_recycle.lock().pop() {
             scheduler.recycle_mtp_block_table(buf);
         }
-        if let Some(next_work) = scheduler.schedule_next()
+        let tier = lane_pool.as_ref().and_then(LaneWorkerPool::in_flight_tier);
+        if let Some(next_work) = scheduler.schedule_with_lane(tier)
             && !dispatch_next!(next_work)
         {
             fatal_exit = true;
@@ -782,3 +785,7 @@ mod lane_stats_tests;
 #[cfg(test)]
 #[path = "single_node_lane_wake_tests.rs"]
 mod lane_wake_tests;
+
+#[cfg(test)]
+#[path = "single_node_lane_pool_tests.rs"]
+mod lane_pool_tests;

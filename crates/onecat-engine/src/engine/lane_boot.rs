@@ -609,7 +609,7 @@ pub(super) struct LanePumpCtx<'a> {
 pub(super) struct LanePumpOpts {
     pub(super) allow_admit: bool,
     pub(super) allow_demote: bool,
-    pub(super) main_in_flight_on_primary: bool,
+    pub(super) primary_reserved: bool,
     pub(super) main_has_in_flight: bool,
     pub(super) can_drain_primary: bool,
 }
@@ -660,19 +660,18 @@ pub(super) fn pump_prefill_lane(ctx: &mut LanePumpCtx<'_>, opts: LanePumpOpts) -
     if ctx.scheduler.flush_ready_lane_jobs_if_needed() > 0 {
         ctx.metrics.dirty = true;
     }
-    if !ctx.lane_pool.as_ref().is_some_and(LaneWorkerPool::is_busy)
-        && !opts.main_in_flight_on_primary
-    {
+    if !ctx.lane_pool.as_ref().is_some_and(LaneWorkerPool::is_busy) && !opts.primary_reserved {
+        let tiered_enabled = ctx.scheduler.has_tiered_kv();
         let tier = if ctx.scheduler.running_count() == 0
             && !opts.main_has_in_flight
             && ctx.pending_acks.is_empty()
-            && !ctx.scheduler.has_waiting_short_prompt()
+            && !(ctx.scheduler.has_waiting_short_prompt()
+                && (!tiered_enabled || ctx.scheduler.can_admit_waiting()))
         {
             PrefillLaneTier::Full
         } else {
             PrefillLaneTier::Restricted
         };
-        let tiered_enabled = ctx.scheduler.has_tiered_kv();
         if tiered_enabled && tier == PrefillLaneTier::Restricted {
             // Never overlap concurrent Restricted Lane with Main when Active Sparse Host KV
             // overflow is engaged or imminent (shared GPU hot directory + lockstep L1->Host seed).
