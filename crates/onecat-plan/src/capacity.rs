@@ -296,6 +296,15 @@ impl SM70ExecutionPlan {
             v.activation_workspace_bytes as f64 / gib,
             v.gdn_state_bytes as f64 / gib,
         );
+        let rope_str = self.qwen4_rope.map_or_else(String::new, |r| {
+            format!(
+                " | RoPE: factor={} original={} coverage={} source={}",
+                r.yarn_factor,
+                r.original_max_position_embeddings,
+                r.max_position_embeddings,
+                r.source.as_str()
+            )
+        });
         let ver = env!("CARGO_PKG_VERSION");
         format!(
             "=== 1Cat-vLLM {ver} SM70 Execution Plan ===\n\
@@ -307,7 +316,7 @@ impl SM70ExecutionPlan {
              [6] MoE        : {} | Comm: {}\n\
              [7] KV Codec   : {} (block={}, pre-load est {} blocks = {} tokens, {kv_gib:.2} GiB)\n\
              [8] VRAM/Rank  : total={tot_gib:.2} GiB usable={use_gib:.2} GiB weights~={w_gib:.2} GiB scratch={sc_gib:.2} GiB gdn={gdn_gib:.2} GiB\n\
-             [9] Runtime    : max_ctx={} max_conc={} prefill_chunk={} prefix_cache={}\n\
+             [9] Runtime    : max_ctx={} max_conc={} prefill_chunk={} prefix_cache={}{rope_str}\n\
              [10] Graphs    : buckets=[{buckets_str}] | Spec: {spec_str} | Sampler: {}\n\
              [11] Mini-PD   : {}\n\
              {}",
@@ -406,12 +415,14 @@ mod tests {
         .unwrap()
     }
 
+    // Same family, shape and budget as Qwen4-35B. The Qwen3.5 name keeps the Qwen4 position
+    // limit out of tests that request lengths near the physical KV ceiling.
     fn qwen4_moe_cfg() -> ModelConfig {
         ModelConfig::from_json_value(&json!({
-            "architectures": ["Qwen4MoeForConditionalGeneration"],
+            "architectures": ["Qwen3_5MoeForConditionalGeneration"],
             "quantization_config": {"quant_method": "fp8", "weight_block_size": [128, 128]},
             "text_config": {
-                "model_type": "qwen4_moe_text",
+                "model_type": "qwen3_5_moe_text",
                 "vocab_size": 248320,
                 "hidden_size": 2048,
                 "intermediate_size": 4096,

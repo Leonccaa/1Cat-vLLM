@@ -14,6 +14,7 @@ use crate::config::{EngineConfig, KvCodecKind};
 use crate::host_kv_budget::{HostKvPlan, resolve_host_kv_plan};
 use crate::lane::PrefillLanePlan;
 use crate::model_config::{ModelConfig, ModelFamily, QuantScheme};
+use crate::qwen4_rope::Qwen4Rope;
 use crate::scheduler_config::SchedulerPolicyConfig;
 use crate::state_pool_budget::{
     PrefixStateBudget, estimate_prefix_state_slot_bytes, probe_safe_host_ram_bytes,
@@ -52,6 +53,9 @@ pub struct SM70ExecutionPlan {
     pub kv_codec: KvCodecKind,
     pub block_size: usize,
     pub max_context: usize,
+    /// Static Qwen4 position policy; `None` keeps the parsed model config.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub qwen4_rope: Option<Qwen4Rope>,
     pub max_concurrency: usize,
     pub prefill_chunk: usize,
     pub enable_cudagraph: bool,
@@ -159,6 +163,8 @@ impl SM70ExecutionPlan {
         scheduler: SchedulerPolicyConfig,
     ) -> Result<Self> {
         scheduler.validate()?;
+        // Fixed before any capacity decision so every KV backend gets the same positions.
+        let qwen4_rope = model_cfg.resolve_qwen4_rope(config.max_context)?;
         if !matches!(config.tp_size, 1 | 2 | 4 | 8) {
             bail!("tp_size must be 1, 2, 4, or 8 (got {})", config.tp_size);
         }
@@ -708,6 +714,7 @@ impl SM70ExecutionPlan {
             kv_codec,
             block_size: config.block_size,
             max_context: resolved_max_context,
+            qwen4_rope,
             max_concurrency: resolved_max_concurrency,
             prefill_chunk: resolved_prefill_chunk,
             enable_cudagraph: config.enable_cudagraph,

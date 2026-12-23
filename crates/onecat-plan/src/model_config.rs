@@ -116,6 +116,8 @@ pub struct ModelConfig {
     pub yarn_factor: f64,
     #[serde(default)]
     pub yarn_original_max_position_embeddings: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rope_scaling: Option<Value>,
     #[serde(default)]
     pub mrope_section: Option<[i32; 3]>,
     #[serde(default)]
@@ -477,6 +479,7 @@ impl ModelConfig {
             rotary_dim,
             yarn_factor,
             yarn_original_max_position_embeddings,
+            rope_scaling: crate::qwen4_rope::explicit_scaling(root, text, family),
             mrope_section,
             mrope_interleaved,
             attn_output_gate,

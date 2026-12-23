@@ -18,6 +18,7 @@ pub mod plan;
 mod prefix_budget;
 pub use prefix_budget::compute_dynamic_prefix_gdn_slots_plan;
 mod qwen4_budget;
+mod qwen4_rope;
 pub mod scheduler_config;
 pub mod state_pool_budget;
 pub mod vision_switch;
@@ -42,6 +43,7 @@ pub use model_config::{LayerKind, ModelConfig, ModelFamily, QuantScheme};
 pub use plan::{
     ContextCapacityBounds, DEFAULT_GRAPH_BUCKETS, KernelSelection, SM70ExecutionPlan, VramBudget,
 };
+pub use qwen4_rope::{Qwen4Rope, Qwen4RopeSource};
 pub use scheduler_config::{
     DEFAULT_PREFIX_STATE_VRAM_RATIO, DEFAULT_SCHEDULE_CONSERVATIVENESS, HybridCheckpointLevelKind,
     MAX_PREFIX_STATE_VRAM_RATIO, MAX_SCHEDULE_CONSERVATIVENESS, MIN_PREFIX_STATE_VRAM_RATIO,
