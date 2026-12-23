@@ -32,8 +32,8 @@ pub struct ModelCapabilities {
     pub supports_decode_graph_with_rope_deltas: bool,
     /// Whether multi-node Pipeline Parallel (`pp_size > 1`) stage workers support this family.
     pub supports_pipeline_parallel: bool,
-    /// Whether this family maintains non-GDN recurrent prefix state (e.g. SConv) when
-    /// `num_gdn_prefix_slots > 0`.
+    /// Whether this family maintains non-GDN recurrent prefix state (e.g. SConv), which prefix
+    /// reuse can only restore from snapshot slots.
     pub has_non_gdn_recurrent_prefix_state: bool,
     /// Additional EOS token IDs required beyond `config.json` / `generation_config.json`.
     pub extra_eos_token_ids: &'static [i32],
@@ -305,12 +305,12 @@ impl ModelConfig {
         }
     }
 
-    /// Returns `true` when this model maintains recurrent prefix-cache snapshot state
-    /// (GDN linear-attention layers or family-declared non-GDN recurrent state such as SConv).
+    /// Returns `true` when this model keeps per-sequence state outside the KV blocks (GDN
+    /// linear-attention layers or family-declared non-GDN state such as SConv), so a reused prefix
+    /// must restore that state from a snapshot slot. This holds whatever the snapshot slot count.
     #[inline]
-    pub fn has_recurrent_prefix_state(&self, num_gdn_prefix_slots: usize) -> bool {
-        self.num_gdn_layers() > 0
-            || (self.family.has_non_gdn_recurrent_prefix_state() && num_gdn_prefix_slots > 0)
+    pub fn has_recurrent_prefix_state(&self) -> bool {
+        self.num_gdn_layers() > 0 || self.family.has_non_gdn_recurrent_prefix_state()
     }
 }
 

@@ -19,6 +19,7 @@ use crate::scheduler::{
 use crate::tokenizer::OnecatTokenizer;
 
 use super::OnecatEngine;
+use super::host_kv_slab::prefix_state_restorable;
 use super::pp_loop::pp_coordinator_loop;
 use super::telemetry::{ResidentKvSummary, print_ready_and_kv_banner};
 use super::types::{ControlCmd, EngineStats, RankInitReport, SharedState};
@@ -173,13 +174,12 @@ pub(super) fn build_pp_scheduler(
     eos_token_ids: &[i32],
 ) -> ContinuousScheduler {
     let pd_role = plan.scheduler.pd_role;
-    let has_recurrent_prefix_state = model_cfg.has_recurrent_prefix_state(num_prefix_slots);
+    let has_recurrent_prefix_state = model_cfg.has_recurrent_prefix_state();
     let allow_prefix_reuse = if pd_role == PdRole::Decode {
         plan.enable_prefix_cache
     } else {
         plan.enable_prefix_cache
-            && (model_cfg.num_gdn_layers() == 0
-                || (has_recurrent_prefix_state && num_prefix_slots > 0))
+            && prefix_state_restorable(has_recurrent_prefix_state, num_prefix_slots)
     };
     plan.enable_prefix_cache = allow_prefix_reuse;
 

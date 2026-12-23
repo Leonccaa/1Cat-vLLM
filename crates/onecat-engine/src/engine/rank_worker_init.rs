@@ -371,15 +371,12 @@ pub(super) fn rank_worker_init(ctx: &RankCtx) -> Result<(ActiveRankState, RankIn
         let max_rows =
             max_batch.max(runner.mtp_max_batch().max(16) * (runner.mtp_steps().max(7) + 1));
         let overlap = OverlapRankState::alloc(&ctx.sess, max_batch, stream)?;
-        let has_recurrent_prefix_state = ctx
-            .model_cfg
-            .has_recurrent_prefix_state(runner.num_gdn_prefix_slots());
         let hicache_host = RankHiCacheHost::alloc(
             &ctx.sess,
             ctx.rank,
             ctx.world_size,
             &ctx.plan,
-            has_recurrent_prefix_state,
+            &ctx.model_cfg,
             runner.as_mut(),
             Some(ctx.shared_host_kv.as_ref()),
             stream,
@@ -388,7 +385,7 @@ pub(super) fn rank_worker_init(ctx: &RankCtx) -> Result<(ActiveRankState, RankIn
             &ctx.sess,
             ctx.rank,
             &ctx.plan,
-            has_recurrent_prefix_state,
+            &ctx.model_cfg,
             runner.as_mut(),
             stream,
         )?;

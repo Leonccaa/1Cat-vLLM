@@ -16,7 +16,7 @@ use onecat_models::blocks::PagedKvArena;
 use onecat_ops::host::{reset_thread_numa_policy, set_thread_numa_interleave};
 use onecat_ops::mem as ops_mem;
 use onecat_ops::{Event, HostMutPtr, HostPtr, OnecatStream, PinnedBuf, Session, Stream};
-use onecat_plan::SM70ExecutionPlan;
+use onecat_plan::{ModelConfig, SM70ExecutionPlan};
 use tracing::info;
 
 const TARGET_CHUNK_BYTES: usize = 128 * 1024 * 1024;
@@ -52,6 +52,23 @@ pub(super) fn compute_state_chunk_geometry(slot_bytes: usize, max_slots: usize) 
     (spc, max_slots.div_ceil(spc))
 }
 
+/// Whether a rank keeps an L2 prefix-state slab: the model keeps per-sequence state outside the KV
+/// blocks and has a snapshot slot for it (otherwise prefix reuse is off), `plan.prefix_state`
+/// enables L2 state tiering (not with `--hicache-gb 0` or tight host RAM), and the runner can
+/// offload the state (`gdn_host_bytes_per_slot > 0`).
+pub(super) fn rank_state_slab_enabled(
+    plan: &SM70ExecutionPlan,
+    model_cfg: &ModelConfig,
+    num_prefix_state_slots: usize,
+    state_host_bytes_per_slot: usize,
+) -> bool {
+    plan.enable_prefix_cache
+        && model_cfg.has_recurrent_prefix_state()
+        && num_prefix_state_slots > 0
+        && plan.prefix_state.l2_state_enabled()
+        && state_host_bytes_per_slot > 0
+}
+
 /// Per-rank bounded, chunked, lazy-pinned L2 CPU host slab for Premix decoupled prefix states.
 pub(super) struct HostStateSlab {
     slot_bytes: usize,
@@ -65,21 +82,17 @@ pub(super) struct HostStateSlab {
 
 impl HostStateSlab {
     /// Initializes a lazy-pinned L2 CPU state slab with zero bytes pinned at startup.
-    /// Returns `Ok(None)` when the model has no L2 state offload hook (`gdn_host_bytes_per_slot == 0`)
-    /// or `plan.prefix_state` disabled L2 state tiering (e.g. `--hicache-gb 0` or tight host RAM).
+    /// Returns `Ok(None)` unless [`rank_state_slab_enabled`] holds for this rank.
     pub(super) fn alloc(
         sess: &Session,
         rank: usize,
         plan: &SM70ExecutionPlan,
-        has_prefix_state: bool,
+        model_cfg: &ModelConfig,
         runner: &mut dyn ModelRunner,
         stream: OnecatStream,
     ) -> Result<Option<Self>> {
-        if !plan.enable_prefix_cache || !has_prefix_state || !plan.prefix_state.l2_state_enabled() {
-            return Ok(None);
-        }
         let slot_bytes = runner.gdn_host_bytes_per_slot();
-        if slot_bytes == 0 {
+        if !rank_state_slab_enabled(plan, model_cfg, runner.num_gdn_prefix_slots(), slot_bytes) {
             return Ok(None);
         }
         let budget_bytes = plan.prefix_state.l2_host_bytes_per_rank as usize;

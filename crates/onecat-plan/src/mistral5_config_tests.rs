@@ -197,7 +197,7 @@ fn parses_official_nemochonk_params_json_and_layer_counts() {
     assert!((cfg.dsa_norm_eps - 1e-6).abs() < 1e-9);
     assert_eq!(cfg.bos_token_id, Some(1));
     assert_eq!(cfg.eos_token_ids, vec![2]);
-    assert!(cfg.has_recurrent_prefix_state(0));
+    assert!(cfg.has_recurrent_prefix_state());
     assert_eq!(mistral5_gdp_slot_bytes_per_rank(&cfg, 4), 7_102_464);
     assert_eq!(mistral5_gdp_slot_bytes_per_rank(&cfg, 1), 28_409_856);
     for tp in [1usize, 2, 4, 8] {

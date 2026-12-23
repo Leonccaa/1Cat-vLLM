@@ -21,7 +21,9 @@ use onecat_models::blocks::PagedKvArena;
 use onecat_ops::host::{reset_thread_numa_policy, set_thread_numa_interleave};
 use onecat_ops::mem as ops_mem;
 use onecat_ops::{Event, HostMutPtr, HostPtr, OnecatStream, PinnedBuf, Session, Stream};
-use onecat_plan::{ModelFamily, PrefillLanePlan, SM70ExecutionPlan, SchedulerPolicyConfig};
+use onecat_plan::{
+    ModelConfig, ModelFamily, PdRole, PrefillLanePlan, SM70ExecutionPlan, SchedulerPolicyConfig,
+};
 use parking_lot::Mutex;
 use tracing::info;
 
@@ -42,6 +44,63 @@ pub(super) fn hicache_effective_block_bytes(kv_bpb: usize, gdn_bps: usize) -> us
     } else {
         kv_bpb.saturating_add(gdn_bps / 16)
     }
+}
+
+/// A prefix hit must restore the per-sequence state a model keeps outside the KV blocks, and only a
+/// prefix snapshot slot holds it; a model without such state has nothing to restore.
+#[inline]
+pub(super) fn prefix_state_restorable(
+    has_recurrent_prefix_state: bool,
+    num_prefix_state_slots: usize,
+) -> bool {
+    !has_recurrent_prefix_state || num_prefix_state_slots > 0
+}
+
+/// An L2 HiCache block of a model with per-sequence state must carry that state to the host.
+#[inline]
+pub(super) fn hicache_carries_prefix_state(
+    has_recurrent_prefix_state: bool,
+    state_host_bytes_per_slot: usize,
+) -> bool {
+    !has_recurrent_prefix_state || state_host_bytes_per_slot > 0
+}
+
+/// Whether a rank pins an L2 HiCache slab: only where `build_tiered` can enable the HiCache, so no
+/// pinned host RAM is held while prefix reuse is off for lack of state snapshot slots.
+pub(super) fn rank_hicache_slab_enabled(
+    plan: &SM70ExecutionPlan,
+    model_cfg: &ModelConfig,
+    num_prefix_state_slots: usize,
+    state_host_bytes_per_slot: usize,
+) -> bool {
+    let has_state = model_cfg.has_recurrent_prefix_state();
+    plan.enable_prefix_cache
+        && plan.hicache_cpu_gb > 0.0
+        && prefix_state_restorable(has_state, num_prefix_state_slots)
+        && hicache_carries_prefix_state(has_state, state_host_bytes_per_slot)
+}
+
+/// Startup note when the prefix cache is off because the model keeps per-sequence state outside the
+/// KV blocks and has no snapshot slot to restore it. A PD decode node resolves 0 slots by design and
+/// keeps its radix cache; GDN models report 0 slots in the tight-capacity warning with a VRAM fix.
+pub(super) fn prefix_state_restore_note(
+    model_cfg: &ModelConfig,
+    plan: &SM70ExecutionPlan,
+    num_prefix_state_slots: usize,
+) -> Option<String> {
+    let has_state = model_cfg.has_recurrent_prefix_state();
+    if !plan.enable_prefix_cache
+        || plan.scheduler.pd_role == PdRole::Decode
+        || model_cfg.num_gdn_layers() > 0
+        || prefix_state_restorable(has_state, num_prefix_state_slots)
+    {
+        return None;
+    }
+    Some(format!(
+        "Prefix cache is off for {}: 0 prefix state snapshot slots are available, so a prefix hit \
+         could not restore the per-sequence state this family keeps outside the KV blocks",
+        model_cfg.family.as_str()
+    ))
 }
 
 #[derive(Clone)]
@@ -107,8 +166,8 @@ impl SchedulerRebuildConfig {
         kv_host_bytes_per_block: usize,
         gdn_host_bytes_per_slot: usize,
     ) -> ContinuousScheduler {
-        let allow_prefix_reuse =
-            self.allow_prefix_reuse_base && (!self.has_gdn || num_gdn_prefix_slots > 0);
+        let allow_prefix_reuse = self.allow_prefix_reuse_base
+            && prefix_state_restorable(self.has_gdn, num_gdn_prefix_slots);
         let kv_pool = PagedKvPool::new(usable_kv_blocks, self.block_size, allow_prefix_reuse)
             .with_dcp_size(self.dcp_size)
             .with_l1_hot_blocks(l1_hot_kv_blocks);
@@ -138,7 +197,7 @@ impl SchedulerRebuildConfig {
         scheduler = scheduler.with_scheduler_policy_config(&self.scheduler_policy);
         let eff_bpb =
             hicache_effective_block_bytes(kv_host_bytes_per_block, gdn_host_bytes_per_slot);
-        let supports_hicache = !self.has_gdn || gdn_host_bytes_per_slot > 0;
+        let supports_hicache = hicache_carries_prefix_state(self.has_gdn, gdn_host_bytes_per_slot);
         if allow_prefix_reuse
             && supports_hicache
             && prefix_hicache_bytes_per_rank > 0
@@ -251,19 +310,17 @@ impl RankHiCacheHost {
         rank: usize,
         world_size: usize,
         plan: &SM70ExecutionPlan,
-        has_recurrent_prefix_state: bool,
+        model_cfg: &ModelConfig,
         runner: &mut dyn ModelRunner,
         shared_registry: Option<&SharedHostKvRegistry>,
         stream: OnecatStream,
     ) -> Result<Option<Self>> {
-        if !plan.enable_prefix_cache || plan.hicache_cpu_gb <= 0.0 {
+        let gdn_slot_bytes = runner.gdn_host_bytes_per_slot();
+        let num_prefix_state_slots = runner.num_gdn_prefix_slots();
+        if !rank_hicache_slab_enabled(plan, model_cfg, num_prefix_state_slots, gdn_slot_bytes) {
             return Ok(None);
         }
         let kv_block_bytes = runner.kv_host_bytes_per_block();
-        let gdn_slot_bytes = runner.gdn_host_bytes_per_slot();
-        if has_recurrent_prefix_state && gdn_slot_bytes == 0 {
-            return Ok(None);
-        }
         let per_rank_bytes = effective_prefix_hicache_bytes(plan, world_size);
         let eff_bpb = hicache_effective_block_bytes(kv_block_bytes, gdn_slot_bytes);
         if per_rank_bytes == 0 || eff_bpb == 0 || per_rank_bytes < eff_bpb {

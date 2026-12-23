@@ -10,6 +10,7 @@ use onecat_plan::{EngineConfig, ModelConfig, SM70ExecutionPlan, format_tight_cap
 use serde::Serialize;
 use tracing::{info, warn};
 
+use super::host_kv_slab::prefix_state_restore_note;
 use super::types::RankInitReport;
 
 /// Summary of RadixCache / HiCache block residency exposed on `GET /v1/radix_digest`.
@@ -300,6 +301,9 @@ pub(super) fn print_ready_and_kv_banner(
         plan.kv_codec,
     ) {
         warn!("{msg}");
+    }
+    if let Some(note) = prefix_state_restore_note(model_cfg, plan, kv.prefix_gdn_slots) {
+        warn!("{note}");
     }
 }
 
