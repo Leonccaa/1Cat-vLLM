@@ -4,7 +4,6 @@
 
 use super::*;
 
-static TEST_LOCK: Mutex<()> = Mutex::new(());
 static TEST_FILE_SEQ: AtomicUsize = AtomicUsize::new(0);
 
 struct TempFile(PathBuf);
@@ -178,37 +177,58 @@ fn prefetch_yields_to_foreground_read_and_completes_without_join() {
     reset_global_state();
 }
 
+/// Short foreground guards 12ms apart against a warm-up with `cooldown_ms`, for longer than one
+/// cooldown: the warm-up must stay at 0 bytes. Returns `false` when this thread was not scheduled
+/// for a whole cooldown, because the warm-up then may rightly have started to read.
+fn warmup_stays_paused_between_guards(key: &Path, file_len: u64, cooldown_ms: u64) -> bool {
+    reset_global_state();
+    // Never later than the foreground stamp of the previous round, so the elapsed time measured
+    // against it bounds how long the warm-up has seen no foreground.
+    let mut previous_stamp = monotonic_ms();
+    PLE_PREFETCH_LAST_FG_MS.store(previous_stamp, Ordering::Release);
+    assert!(spawn_ple_prefetch_with_slice(
+        key.to_path_buf(),
+        file_len,
+        64 * 1024,
+        4096,
+        cooldown_ms
+    ));
+    for _ in 0..10 {
+        let this_stamp = monotonic_ms();
+        let guarded = PlePrefetchYieldGuard::enter().is_active();
+        thread::sleep(Duration::from_millis(12));
+        let snap = ple_warmup_status().unwrap();
+        if monotonic_ms() - previous_stamp >= cooldown_ms {
+            return false;
+        }
+        // The guard is inactive only once the warm-up is over.
+        assert!(guarded);
+        assert!(snap.active);
+        assert_eq!(snap.bytes_done, 0);
+        previous_stamp = this_stamp;
+    }
+    true
+}
+
 #[test]
 fn foreground_cooldown_pauses_background_between_short_decode_rounds() {
     let _guard = TEST_LOCK
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
-    reset_global_state();
 
     let file_len = 256 * 1024usize;
     let data = vec![0xA5u8; file_len];
     let tmp = TempFile::new("fg_cooldown", &data);
     let key = fs::canonicalize(&tmp.0).unwrap_or_else(|_| tmp.0.clone());
 
-    // Simulate active decoding: short <1ms foreground guards spaced 12ms apart
-    // while cooldown is 80ms -> background I/O must stay completely paused at 0 bytes.
-    PLE_PREFETCH_LAST_FG_MS.store(monotonic_ms(), Ordering::Release);
-    assert!(spawn_ple_prefetch_with_slice(
-        key,
-        file_len as u64,
-        64 * 1024,
-        4096,
-        80
-    ));
-    for _ in 0..4 {
-        {
-            let g = PlePrefetchYieldGuard::enter();
-            assert!(g.is_active());
-        }
-        thread::sleep(Duration::from_millis(12));
-        let snap = ple_warmup_status().unwrap();
-        assert!(snap.active);
-        assert_eq!(snap.bytes_done, 0);
+    // Simulate active decoding: the guards keep renewing the 80ms cooldown, so background I/O
+    // must stay completely paused. Attempts the scheduler interrupted are repeated.
+    let attempts_end = Instant::now() + Duration::from_secs(60);
+    while !warmup_stays_paused_between_guards(&key, file_len as u64, 80) {
+        assert!(
+            Instant::now() < attempts_end,
+            "no attempt ran without a scheduling gap of 80ms"
+        );
     }
 
     // Once foreground stops touching PLE, cooldown expires and warm-up completes cleanly.

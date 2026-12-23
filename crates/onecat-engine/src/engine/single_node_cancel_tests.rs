@@ -290,6 +290,12 @@ fn coordinator_publishes_inflight_prefill_state_and_aborts_tp2_in_lockstep() {
     assert!(step_entered.load(Ordering::Acquire));
 
     // 2. Verify live visibility WHILE the 640-token prefill step is STILL in flight on GPU!
+    // The coordinator wakes the workers before it publishes the stats of the step it dispatched,
+    // so a worker being inside the step does not yet mean that the stats show it.
+    let publish_deadline = Instant::now() + Duration::from_secs(3);
+    while shared.stats.read().running_reqs != 1 && Instant::now() < publish_deadline {
+        thread::sleep(Duration::from_millis(1));
+    }
     let mut mid_stats = shared.stats.read().clone();
     mid_stats.gpu_step_tokens = shared.gpu_step_tokens.load(Ordering::Acquire);
     mid_stats.gpu_step_in_flight = mid_stats.gpu_step_tokens > 0;

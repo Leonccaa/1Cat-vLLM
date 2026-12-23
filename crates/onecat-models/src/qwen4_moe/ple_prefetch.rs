@@ -707,6 +707,10 @@ pub fn join_ple_prefetch() {
     }
 }
 
+/// Held by every test that starts a warm-up: the warm-up state above is one per process.
+#[cfg(test)]
+pub(super) static TEST_LOCK: Mutex<()> = Mutex::new(());
+
 #[cfg(test)]
 #[path = "ple_prefetch_tests.rs"]
 mod tests;

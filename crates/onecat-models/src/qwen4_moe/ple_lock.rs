@@ -132,6 +132,7 @@ fn lock_table(path: &Path, table: &MmapReadOnly) {
 #[cfg(test)]
 #[cfg(target_os = "linux")]
 mod tests {
+    use super::super::ple_prefetch::TEST_LOCK;
     use super::super::start_ple_prefetch_for_pack_dir;
     use super::*;
 
@@ -166,6 +167,9 @@ mod tests {
 
     #[test]
     fn a_table_is_locked_while_the_weights_load_if_the_pool_fits_beside_it() {
+        let _guard = TEST_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let dir = std::env::temp_dir().join(format!("onecat_ple_early_{}", std::process::id()));
         fs::create_dir_all(&dir).unwrap();
         let path = dir.join("ple_ngram_fp8.bin");
