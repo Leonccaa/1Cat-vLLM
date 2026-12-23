@@ -533,6 +533,16 @@ pub fn fadvise_willneed(file: &File, offset: i64, len: i64) {
     onecat_sys::os::fadvise_willneed(file, offset, len);
 }
 
+/// Ends the process at once with `code`, without the exit handlers of the loaded libraries.
+///
+/// `std::process::exit` runs them, the CUDA runtime's among them. They wait for what a thread that
+/// is stuck inside the driver holds, so a process that is ended because of such a thread would
+/// never end.
+pub fn exit_without_handlers(code: i32) -> ! {
+    // SAFETY: `_exit` takes no pointer and does not return.
+    unsafe { libc::_exit(code) }
+}
+
 /// Non-faulting L1 cache prefetch hint at `slice[offset]`.
 #[inline(always)]
 pub fn prefetch_t0(slice: &[u8], offset: usize) {
