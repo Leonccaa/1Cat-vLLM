@@ -11,7 +11,7 @@ use onecat_vision::deepseek_vit::plan_deepseek_v41_grid;
 use onecat_vision::{
     PIXTRAL_DEFAULT_IMAGE_BREAK_TOKEN_ID, PIXTRAL_DEFAULT_IMAGE_END_TOKEN_ID,
     PIXTRAL_DEFAULT_MAX_IMAGE_EDGE, RgbImage, VisionArch, VisionModelMetadata, fnv1a_64_image,
-    plan_pixtral_grid, resize_rgb_bicubic, resize_rgb_bilinear, smart_resize_grid,
+    plan_pixtral_grid, resize_rgb_bicubic, smart_resize_grid,
 };
 
 use super::{AUDIO_PLACEHOLDER, VIDEO_PLACEHOLDER, VISION_PLACEHOLDER};
@@ -68,7 +68,7 @@ fn resize_if_needed(img: RgbImage, h: usize, w: usize) -> Result<RgbImage> {
     if img.height == h && img.width == w {
         Ok(img)
     } else {
-        resize_rgb_bilinear(&img, h, w)
+        resize_rgb_bicubic(&img, h, w)
     }
 }
 
@@ -257,12 +257,30 @@ mod tests {
 
     #[test]
     fn single_item_must_fit_one_vision_subbatch() {
-        for tokens in [1, 1279, 1280] {
+        for tokens in [1, 1280, 4096] {
             check_vit_item(tokens).unwrap();
         }
-        for tokens in [1281, 4096, 33 * 256, 16384] {
+        for tokens in [4097, 33 * 256, 16384] {
             let err = check_vit_item(tokens).unwrap_err().to_string();
             assert!(err.contains("max_pixels") && err.contains("frames"));
+        }
+    }
+
+    #[test]
+    fn a_picture_made_smaller_keeps_its_thin_lines() {
+        // One white column in four: a quarter of the light, wherever the samples fall.
+        let (w, h) = (1024usize, 256usize);
+        let data = (0..h * w * 3)
+            .map(|i| if (i / 3) % w % 4 == 1 { 255 } else { 0 })
+            .collect();
+        let img = resize_if_needed(RgbImage::new(w, h, data).unwrap(), 64, 256).unwrap();
+        let inner = |y: usize, x: usize| i32::from(img.data[(y * 256 + x) * 3]);
+        for x in 8..248 {
+            assert!(
+                (inner(32, x) - 64).abs() <= 24,
+                "column {x}: {}",
+                inner(32, x)
+            );
         }
     }
 

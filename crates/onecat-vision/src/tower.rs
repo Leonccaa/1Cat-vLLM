@@ -188,6 +188,14 @@ impl VisionTower {
             );
         }
         ws.ensure_capacity(sess, &self.config, batch.total_patches, batch.num_images)?;
+        if self
+            .weights
+            .blocks
+            .iter()
+            .any(|b| matches!(b.mlp, VisionMlpWeights::SwiGlu { .. }))
+        {
+            ws.ensure_gated_mlp_capacity(sess, &self.config, batch.total_patches)?;
+        }
 
         // 1. Async H2D upload of packed RGB pixels, varlen boundaries, grids, 2D RoPE, and pos_embed.
         ops_mem::memcpy_h2d_slice_async(
@@ -687,7 +695,7 @@ mod tests {
         cfg.validate().unwrap();
         assert_eq!((cfg.patch_dim(), cfg.merged_dim()), (1536, 4608));
         let est = VisionWorkspace::estimated_vram_bytes(&cfg, 2304, 4);
-        assert_eq!(est, 160_213_300);
+        assert_eq!(est, 100_714_804);
 
         let mut bad = cfg.clone();
         bad.head_dim = 64;

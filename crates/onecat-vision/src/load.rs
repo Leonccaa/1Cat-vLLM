@@ -14,6 +14,7 @@ use serde_json::Value;
 use tracing::info;
 
 use crate::arch::VisionArch;
+use crate::pil_resample::fill_rows;
 use crate::tower::{
     VisionBlockWeights, VisionLayerNormWeights, VisionLinear, VisionMlpWeights, VisionTower,
     VisionTowerConfig, VisionTowerWeights,
@@ -80,32 +81,7 @@ pub fn interpolate_pos_embed_fp16(
         .iter()
         .map(|g| (g[0].max(0) as usize) * (g[1].max(0) as usize))
         .sum();
-    let mut out = Vec::with_capacity(total_patches * d);
-
-    let emit_interp = |hi: f32, wi: f32, out: &mut Vec<u16>| {
-        let hf = (hi.floor() as usize).min(n - 1);
-        let wf = (wi.floor() as usize).min(n - 1);
-        let hc = (hf + 1).min(n - 1);
-        let wc = (wf + 1).min(n - 1);
-        let dh = hi - (hf as f32);
-        let dw = wi - (wf as f32);
-
-        let w11 = dh * dw;
-        let w10 = dh - w11;
-        let w01 = dw - w11;
-        let w00 = 1.0f32 - dh - w01;
-
-        let r00 = &pe.table_f32[(hf * n + wf) * d..(hf * n + wf + 1) * d];
-        let r01 = &pe.table_f32[(hf * n + wc) * d..(hf * n + wc + 1) * d];
-        let r10 = &pe.table_f32[(hc * n + wf) * d..(hc * n + wf + 1) * d];
-        let r11 = &pe.table_f32[(hc * n + wc) * d..(hc * n + wc + 1) * d];
-
-        for k in 0..d {
-            let v = w00 * r00[k] + w01 * r01[k] + w10 * r10[k] + w11 * r11[k];
-            out.push(f32_to_f16(v));
-        }
-    };
-
+    let mut coords = Vec::with_capacity(total_patches);
     for pair in grid_hw.as_chunks::<2>().0 {
         let gh = usize::try_from(pair[0]).context("negative grid_h")?;
         let gw = usize::try_from(pair[1]).context("negative grid_w")?;
@@ -116,27 +92,42 @@ pub fn interpolate_pos_embed_fp16(
         }
         let h_idxs = linspace_f32(n - 1, gh);
         let w_idxs = linspace_f32(n - 1, gw);
-
-        if merge_grouped {
-            for bh in 0..(gh / merge_size) {
-                for bw in 0..(gw / merge_size) {
-                    for mh in 0..merge_size {
-                        for mw in 0..merge_size {
-                            let y = bh * merge_size + mh;
-                            let x = bw * merge_size + mw;
-                            emit_interp(h_idxs[y], w_idxs[x], &mut out);
-                        }
-                    }
-                }
-            }
-        } else {
-            for &hi in &h_idxs {
-                for &wi in &w_idxs {
-                    emit_interp(hi, wi, &mut out);
+        let m = if merge_grouped { merge_size } else { 1 };
+        for bh in (0..gh).step_by(m) {
+            for bw in (0..gw).step_by(m) {
+                for &h in &h_idxs[bh..bh + m] {
+                    coords.extend(w_idxs[bw..bw + m].iter().map(|&w| (h, w)));
                 }
             }
         }
     }
+
+    let mut out = vec![0u16; total_patches * d];
+    fill_rows(&mut out, d, |first, part| {
+        for (dst, &(hi, wi)) in part.chunks_exact_mut(d).zip(&coords[first..]) {
+            let hf = (hi.floor() as usize).min(n - 1);
+            let wf = (wi.floor() as usize).min(n - 1);
+            let hc = (hf + 1).min(n - 1);
+            let wc = (wf + 1).min(n - 1);
+            let dh = hi - (hf as f32);
+            let dw = wi - (wf as f32);
+
+            let w11 = dh * dw;
+            let w10 = dh - w11;
+            let w01 = dw - w11;
+            let w00 = 1.0f32 - dh - w01;
+
+            let r00 = &pe.table_f32[(hf * n + wf) * d..(hf * n + wf + 1) * d];
+            let r01 = &pe.table_f32[(hf * n + wc) * d..(hf * n + wc + 1) * d];
+            let r10 = &pe.table_f32[(hc * n + wf) * d..(hc * n + wf + 1) * d];
+            let r11 = &pe.table_f32[(hc * n + wc) * d..(hc * n + wc + 1) * d];
+
+            for (k, o) in dst.iter_mut().enumerate() {
+                let v = w00 * r00[k] + w01 * r01[k] + w10 * r10[k] + w11 * r11[k];
+                *o = f32_to_f16(v);
+            }
+        }
+    });
     Ok(out)
 }
 

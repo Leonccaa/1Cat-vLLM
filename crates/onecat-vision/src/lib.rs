@@ -26,7 +26,7 @@ pub mod tower;
 mod tower_types;
 
 /// The ViT batcher can split between items, never inside a single image or video.
-pub const MAX_VIT_SUBBATCH_MERGED_TOKENS: usize = 1280;
+pub const MAX_VIT_SUBBATCH_MERGED_TOKENS: usize = 4096;
 
 pub use arch::{VisionAdapterConfig, VisionArch};
 pub use audio::{

@@ -8,7 +8,7 @@ use anyhow::{Context, Result, bail};
 
 use crate::preprocess::{
     PreparedVisionBatch, PreprocessConfig, RgbImage, build_rope_2d_tables, pack_rgb_patches,
-    resize_rgb_bilinear, smart_resize_grid,
+    smart_resize_grid,
 };
 
 /// Packs one temporal slice of `temporal_patch_size` equally-sized RGB frames into Conv3d-aligned
@@ -149,7 +149,9 @@ fn append_video_frames(
         if f.height == target_h && f.width == target_w {
             resized.push(Cow::Borrowed(f));
         } else {
-            resized.push(Cow::Owned(resize_rgb_bilinear(f, target_h, target_w)?));
+            resized.push(Cow::Owned(crate::resize_rgb_bicubic(
+                f, target_h, target_w,
+            )?));
         }
     }
 
@@ -242,7 +244,7 @@ pub fn prepare_media_step_batch(
                             g.num_merged_tokens()
                         );
                     }
-                    let r = resize_rgb_bilinear(image, g.height, g.width)?;
+                    let r = crate::resize_rgb_bicubic(image, g.height, g.width)?;
                     pack_rgb_patches(
                         &r,
                         cfg.patch_size,

@@ -3,7 +3,7 @@
 // 1Cat-vLLM 2.3.0 — Pixtral / Mistral 5 Vision Geometry, Bicubic Resize & 2D RoPE Helpers.
 // Strictly zero `unsafe`, zero `.unwrap()/.expect()`.
 
-use anyhow::{Context, Result, bail};
+use anyhow::{Result, bail};
 
 use crate::preprocess::RgbImage;
 
@@ -128,7 +128,7 @@ pub fn plan_pixtral_grid(
     })
 }
 
-/// Resizes an `RgbImage` with bicubic (Catmull-Rom) interpolation matching PIL/Pixtral.
+/// Resizes a picture the way Qwen's and Pixtral's processors do (`PIL.Image.BICUBIC`, exactly).
 pub fn resize_rgb_bicubic(img: &RgbImage, target_h: usize, target_w: usize) -> Result<RgbImage> {
     if target_h == 0 || target_w == 0 {
         bail!("resize_rgb_bicubic: target dims must be positive");
@@ -136,15 +136,9 @@ pub fn resize_rgb_bicubic(img: &RgbImage, target_h: usize, target_w: usize) -> R
     if img.height == target_h && img.width == target_w {
         return Ok(img.clone());
     }
-    let src = image::RgbImage::from_raw(img.width as u32, img.height as u32, img.data.clone())
-        .context("resize_rgb_bicubic: invalid RGB buffer length")?;
-    let resized = image::imageops::resize(
-        &src,
-        target_w as u32,
-        target_h as u32,
-        image::imageops::FilterType::CatmullRom,
-    );
-    RgbImage::new(target_w, target_h, resized.into_raw())
+    let out =
+        crate::pil_resample::pil_bicubic_rgb(&img.data, img.width, img.height, target_w, target_h);
+    RgbImage::new(target_w, target_h, out)
 }
 
 /// Builds Pixtral 2D RoPE `(cos, sin)` tables `[total_patches, head_dim / 2]` matching

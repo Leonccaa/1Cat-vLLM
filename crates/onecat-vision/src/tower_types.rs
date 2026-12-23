@@ -388,8 +388,8 @@ impl VisionWorkspace {
             + max_patches * half_dim * 8
             + max_patches * patch_dim * 2
             + max_patches * cfg.hidden_size * 20
-            // Two intermediate tensors plus the double-width fused gate/up tensor.
-            + max_patches * cfg.intermediate_size * 8
+            // A gated MLP takes three times as much again (`ensure_gated_mlp_capacity`).
+            + max_patches * cfg.intermediate_size * 2
             + max_merged * (cfg.merged_dim() + cfg.projector_hidden_size + cfg.text_hidden_size) * 2
             + max_merged * 4
     }
@@ -426,16 +426,6 @@ impl VisionWorkspace {
             &mut self.d_mlp_mid,
             num_patches * cfg.intermediate_size * 2,
         )?;
-        ensure_buf(
-            sess,
-            &mut self.d_mlp_aux,
-            num_patches * cfg.intermediate_size * 2,
-        )?;
-        ensure_buf(
-            sess,
-            &mut self.d_mlp_gate_up,
-            num_patches * cfg.intermediate_size * 4,
-        )?;
         ensure_buf(sess, &mut self.d_merged, num_merged * cfg.merged_dim() * 2)?;
         ensure_buf(
             sess,
@@ -449,6 +439,18 @@ impl VisionWorkspace {
         )?;
         ensure_buf(sess, &mut self.d_vision_positions, num_merged * 4)?;
         Ok(())
+    }
+
+    /// The two further buffers of a gated MLP (`VisionMlpWeights::SwiGlu`).
+    pub fn ensure_gated_mlp_capacity(
+        &mut self,
+        sess: &Session,
+        cfg: &VisionTowerConfig,
+        num_patches: usize,
+    ) -> Result<()> {
+        let mid = num_patches * cfg.intermediate_size * 2;
+        ensure_buf(sess, &mut self.d_mlp_aux, mid)?;
+        ensure_buf(sess, &mut self.d_mlp_gate_up, mid * 2)
     }
 
     #[inline]
