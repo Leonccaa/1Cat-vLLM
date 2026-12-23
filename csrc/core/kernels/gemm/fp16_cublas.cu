@@ -34,6 +34,34 @@ __global__ void fp16_gemm_add_bias_kernel(void* __restrict__ c,
   }
 }
 
+__global__ __launch_bounds__(256, 4) void fp16_gemm_add_bias_vec8_kernel(
+    half* __restrict__ c, const half* __restrict__ bias, int m, int n8) {
+  const uint4* __restrict__ b_vec = reinterpret_cast<const uint4*>(bias);
+  for (int row = static_cast<int>(blockIdx.y); row < m;
+       row += static_cast<int>(gridDim.y)) {
+    uint4* __restrict__ c_row = reinterpret_cast<uint4*>(
+        c + static_cast<size_t>(row) * (static_cast<size_t>(n8) << 3));
+    for (int col8 = static_cast<int>(blockIdx.x) * blockDim.x + threadIdx.x;
+         col8 < n8; col8 += static_cast<int>(gridDim.x) * blockDim.x) {
+      const uint4 cv = c_row[col8];
+      const uint4 bv = __ldg(b_vec + col8);
+      auto add2 = [](uint32_t cu, uint32_t bu) -> uint32_t {
+        half2 ch, bh;
+        memcpy(&ch, &cu, sizeof(ch));
+        memcpy(&bh, &bu, sizeof(bh));
+        const float2 cf = __half22float2(ch);
+        const float2 bf = __half22float2(bh);
+        const half2 oh = __floats2half2_rn(cf.x + bf.x, cf.y + bf.y);
+        uint32_t out;
+        memcpy(&out, &oh, sizeof(out));
+        return out;
+      };
+      c_row[col8] = make_uint4(add2(cv.x, bv.x), add2(cv.y, bv.y),
+                               add2(cv.z, bv.z), add2(cv.w, bv.w));
+    }
+  }
+}
+
 template <bool OutFp32>
 __global__ void fp16_gemm_k0_kernel(void* __restrict__ c,
                                     const half* __restrict__ bias, int m, int n,
@@ -353,6 +381,21 @@ extern "C" OnecatStatus onecat_gemm_fp16(OnecatSession sess,
   }
 
   if (desc->bias != nullptr) {
+    if (!desc->out_fp32 && (desc->n & 7) == 0 &&
+        (reinterpret_cast<uintptr_t>(desc->c) & 15u) == 0u &&
+        (reinterpret_cast<uintptr_t>(desc->bias) & 15u) == 0u) {
+      const int n8 = desc->n >> 3;
+      const int threads = 256;
+      const unsigned int gx =
+          static_cast<unsigned int>(std::min(ceil_div(n8, threads), 64));
+      const unsigned int gy =
+          static_cast<unsigned int>(std::min(desc->m, 65535));
+      fp16_gemm_add_bias_vec8_kernel<<<dim3(gx, gy, 1u), threads, 0,
+                                       cu_stream>>>(
+          static_cast<half*>(desc->c), static_cast<const half*>(desc->bias),
+          desc->m, n8);
+      return check_kernel_launch("fp16_gemm_add_bias_vec8_kernel");
+    }
     const size_t total = static_cast<size_t>(desc->m) * desc->n;
     const int threads = 256;
     const int blocks = static_cast<int>(

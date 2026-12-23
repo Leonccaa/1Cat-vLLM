@@ -330,6 +330,7 @@ pub struct OnecatCommSegmentRmsDesc {
     pub gate: *const c_void,
     pub norm_weight: *const c_void,
     pub modulation: *const c_void,
+    pub row_slots: *const i32,
     pub num_tokens: i32,
     pub hidden_size: i32,
     pub prefix: i32,
@@ -345,6 +346,7 @@ impl Default for OnecatCommSegmentRmsDesc {
             gate: std::ptr::null(),
             norm_weight: std::ptr::null(),
             modulation: std::ptr::null(),
+            row_slots: std::ptr::null(),
             num_tokens: 0,
             hidden_size: 0,
             prefix: 0,
@@ -8359,6 +8361,165 @@ crate::onecat_ffi_dispatch! {
         layer: *const OnecatTieredKvLayerDesc,
         virtual_block_ids: *const i32,
         num_blocks: i32,
+        stream: OnecatStream,
+    ) -> OnecatStatus;
+}
+
+// --- ops_vision.h (AV VAE & Indexed Segment Modulation) ---
+#[repr(C)]
+#[derive(Debug, Copy, Clone)]
+pub struct OnecatTemporalGnSiluDesc {
+    pub input: *const c_void,
+    pub gamma: *const c_void,
+    pub beta: *const c_void,
+    pub output: *mut c_void,
+    pub num_frames: i32,
+    pub spatial_size: i32,
+    pub channels: i32,
+    pub num_groups: i32,
+    pub eps: f32,
+    pub apply_silu: bool,
+}
+
+#[repr(C)]
+#[derive(Debug, Copy, Clone)]
+pub struct OnecatPad3dIm2colDesc {
+    pub input: *const c_void,
+    pub output: *mut c_void,
+    pub in_t: i32,
+    pub in_h: i32,
+    pub in_w: i32,
+    pub channels: i32,
+    pub kt: i32,
+    pub kh: i32,
+    pub kw: i32,
+    pub stride_t: i32,
+    pub stride_h: i32,
+    pub stride_w: i32,
+    pub pad_t_front: i32,
+    pub pad_h_top: i32,
+    pub pad_h_bottom: i32,
+    pub pad_w_left: i32,
+    pub pad_w_right: i32,
+    pub out_row_start: i32,
+    pub out_row_count: i32,
+}
+
+#[repr(C)]
+#[derive(Debug, Copy, Clone)]
+pub struct OnecatAudioConv1dDesc {
+    pub input: *const f32,
+    pub weight: *const f32,
+    pub bias: *const f32,
+    pub output: *mut f32,
+    pub workspace: *mut f32,
+    pub workspace_bytes: usize,
+    pub batch: i32,
+    pub in_channels: i32,
+    pub out_channels: i32,
+    pub in_len: i32,
+    pub kernel_size: i32,
+    pub stride: i32,
+    pub dilation: i32,
+    pub pad_left: i32,
+    pub pad_right: i32,
+    pub groups: i32,
+    pub replicate_pad: bool,
+    pub residual_add: bool,
+}
+
+#[repr(C)]
+#[derive(Debug, Copy, Clone)]
+pub struct OnecatAudioConvTranspose1dDesc {
+    pub input: *const f32,
+    pub weight: *const f32,
+    pub bias: *const f32,
+    pub output: *mut f32,
+    pub workspace: *mut f32,
+    pub workspace_bytes: usize,
+    pub batch: i32,
+    pub in_channels: i32,
+    pub out_channels: i32,
+    pub in_len: i32,
+    pub kernel_size: i32,
+    pub stride: i32,
+    pub pad_left: i32,
+    pub pad_right: i32,
+    pub pre_replicate_pad: i32,
+    pub groups: i32,
+    pub output_scale: f32,
+}
+
+crate::onecat_ffi_dispatch! {
+    pub fn onecat_vision_indexed_segment_rms(
+        x: *const c_void,
+        gamma: *const c_void,
+        modulation: *const c_void,
+        row_slots: *const i32,
+        y: *mut c_void,
+        rows: i32,
+        width: i32,
+        slot_stride_vecs: i32,
+        eps: f32,
+        stream: OnecatStream,
+    ) -> OnecatStatus;
+    pub fn onecat_vision_scatter_rows_fp16(
+        src: *const c_void,
+        dst_indices: *const i32,
+        dst: *mut c_void,
+        num_rows: i32,
+        dst_rows: i32,
+        hidden_size: i32,
+        accumulate: bool,
+        stream: OnecatStream,
+    ) -> OnecatStatus;
+    pub fn onecat_vision_temporal_gn_silu_fp16(
+        desc: *const OnecatTemporalGnSiluDesc,
+        stream: OnecatStream,
+    ) -> OnecatStatus;
+    pub fn onecat_vision_pad3d_im2col_fp16(
+        desc: *const OnecatPad3dIm2colDesc,
+        stream: OnecatStream,
+    ) -> OnecatStatus;
+    pub fn onecat_audio_conv1d_f32(
+        sess: OnecatSession,
+        desc: *const OnecatAudioConv1dDesc,
+        stream: OnecatStream,
+    ) -> OnecatStatus;
+    pub fn onecat_audio_conv_transpose1d_f32(
+        sess: OnecatSession,
+        desc: *const OnecatAudioConvTranspose1dDesc,
+        stream: OnecatStream,
+    ) -> OnecatStatus;
+    pub fn onecat_audio_snake_f32(
+        input: *const f32,
+        alpha: *const f32,
+        beta: *const f32,
+        output: *mut f32,
+        batch: i32,
+        channels: i32,
+        length: i32,
+        log_scale: bool,
+        stream: OnecatStream,
+    ) -> OnecatStatus;
+    pub fn onecat_audio_axpby_f32(
+        y: *mut f32,
+        x: *const f32,
+        numel: i64,
+        a: f32,
+        b: f32,
+        stream: OnecatStream,
+    ) -> OnecatStatus;
+    pub fn onecat_vision_tail_query_sdpa_fp16(
+        qkv: *const c_void,
+        rope: *const f32,
+        out_tail: *mut c_void,
+        seq: i32,
+        tail_queries: i32,
+        heads: i32,
+        dim: i32,
+        pairs: i32,
+        eps: f32,
         stream: OnecatStream,
     ) -> OnecatStatus;
 }

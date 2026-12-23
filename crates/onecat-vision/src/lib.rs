@@ -66,3 +66,4 @@ pub use tower::{
     VisionTowerConfig, VisionTowerWeights, VisionWorkspace,
 };
 pub mod h3_image;
+pub mod h3_video;

@@ -14,6 +14,7 @@ mod preflight;
 mod verify_ci;
 mod verify_prefix;
 mod verify_prefix_fixture;
+mod video;
 
 use std::sync::Arc;
 
@@ -61,6 +62,7 @@ async fn main() -> Result<()> {
     }
     match cli.command {
         Commands::Image(args) => image::run(args),
+        Commands::Video(args) => video::run(args),
         Commands::Doctor { min_sm_clock, json } => run_doctor(min_sm_clock, json),
         Commands::Engram {
             model,

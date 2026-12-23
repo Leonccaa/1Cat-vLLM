@@ -116,9 +116,10 @@ OnecatStatus onecat_comm_prefill_push_rs_rms_norm_ag_fp16(
 typedef struct OnecatCommSegmentRmsDesc {
   void* hidden_inout;      // [num_tokens, hidden_size] FP16 (in: partial, out: normed if norm_weight != NULL)
   void* residual_inout;    // [num_tokens, hidden_size] FP16 (updated in place)
-  const void* gate;        // Optional [hidden_size] (+6*hidden_size when prefix > 0) FP16
+  const void* gate;        // Optional [hidden_size] (+slot*6*hidden_size) FP16
   const void* norm_weight; // Optional [hidden_size] FP16 (NULL = finalize residual add)
-  const void* modulation;  // Optional [2*hidden_size] (+6*hidden_size when prefix > 0) FP16
+  const void* modulation;  // Optional [2*hidden_size] (+slot*6*hidden_size) FP16
+  const int32_t* row_slots; // Optional [num_tokens] INT32 slot indices (NULL = row < prefix ? 1 : 0)
   int32_t num_tokens;
   int32_t hidden_size;
   int32_t prefix;

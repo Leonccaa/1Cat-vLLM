@@ -60,6 +60,8 @@ __launch_bounds__(512, 1) void p2p_prefill_push_rs_rms_norm_ag_fp16_kernel(
   }
 
   uint32_t gen = ld_global_cv_u32(tbl->local_gen);
+  const size_t shard_u4 =
+      static_cast<size_t>(max_tpr_chunk) * static_cast<size_t>(vec_h);
 
   for (int base_lrow = 0; base_lrow < total_tpr; base_lrow += max_tpr_chunk) {
     ++gen;
@@ -67,8 +69,6 @@ __launch_bounds__(512, 1) void p2p_prefill_push_rs_rms_norm_ag_fp16_kernel(
     const int cur_tpr = ((total_tpr - base_lrow) < max_tpr_chunk)
                             ? (total_tpr - base_lrow)
                             : max_tpr_chunk;
-    const size_t shard_u4 =
-        static_cast<size_t>(cur_tpr) * static_cast<size_t>(vec_h);
 
     // Phase 1: PUSH each peer's owned rows directly into peer's stage_in[slot].
     for (int lrow = static_cast<int>(blockIdx.x); lrow < cur_tpr;
@@ -258,6 +258,8 @@ __global__ __launch_bounds__(320, 2) void p2p_prefill_push_rs_rms_norm_ag_h5120_
                        : kMaxTprChunk;
   const int push_rot = (WORLD_SIZE == 4) ? (static_cast<int>(blockIdx.x) % 3) : 0;
   (void)push_rot;
+  const size_t shard_u4 =
+      static_cast<size_t>(tpr_step) * static_cast<size_t>(kVecH);
 
   for (int base_lrow = 0; base_lrow < total_tpr; base_lrow += tpr_step) {
     ++gen;
@@ -265,8 +267,6 @@ __global__ __launch_bounds__(320, 2) void p2p_prefill_push_rs_rms_norm_ag_h5120_
     const int cur_tpr = ((total_tpr - base_lrow) < tpr_step)
                             ? (total_tpr - base_lrow)
                             : tpr_step;
-    const size_t shard_u4 =
-        static_cast<size_t>(cur_tpr) * static_cast<size_t>(kVecH);
 
     // Phase 1: Peer-staggered cross-peer burst-load (__ldcs) + interleaved
     // streaming PUSH to peers' stage_in[slot] to prevent 3-to-1 NVLink incast.

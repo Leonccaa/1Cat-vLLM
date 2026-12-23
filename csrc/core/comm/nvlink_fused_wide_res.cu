@@ -207,16 +207,17 @@ __launch_bounds__(384, 1) void p2p_prefill_push_rs_wide_res_rmsnorm_ag_kernel(
   (void)s2;
   (void)s3;
 
+  const size_t shard_u4 =
+      static_cast<size_t>(max_tpr_chunk) * static_cast<size_t>(vec_h);
+  const size_t out_half_u4 =
+      static_cast<size_t>(WORLD_SIZE - 1) * shard_u4;
+
   for (int base_lrow = 0; base_lrow < total_tpr; base_lrow += max_tpr_chunk) {
     ++gen;
     const uint32_t slot = gen & 1u;
     const int cur_tpr = ((total_tpr - base_lrow) < max_tpr_chunk)
                             ? (total_tpr - base_lrow)
                             : max_tpr_chunk;
-    const size_t shard_u4 =
-        static_cast<size_t>(cur_tpr) * static_cast<size_t>(vec_h);
-    const size_t out_half_u4 =
-        static_cast<size_t>(WORLD_SIZE - 1) * shard_u4;
 
     // Phase 1: PUSH each peer's owned partial rows directly into peer stage_in.
     for (int lrow = static_cast<int>(blockIdx.x); lrow < cur_tpr;

@@ -53,6 +53,134 @@ pub struct Segment<'a> {
     /// Offset in vectors to modulation coefficients for this sublayer.
     pub coefficients: Option<(&'a Buffer, usize)>,
 }
+
+pub struct IndexedSegmentNorm<'a> {
+    pub rows: usize,
+    pub width: usize,
+    pub slot_stride_vecs: usize,
+    pub eps: f32,
+    pub modulation: Option<(&'a Buffer, usize)>,
+    pub row_slots: Option<&'a Buffer>,
+}
+
+impl IndexedSegmentNorm<'_> {
+    pub fn run(&self, sess: &Session, x: &Buffer, gamma: &Buffer, y: &Buffer) -> Result<()> {
+        ensure!(
+            self.rows > 0
+                && self.width > 0
+                && self.rows <= i32::MAX as usize / self.width
+                && self.eps > 0.0,
+            "invalid indexed segment norm shape"
+        );
+        ensure!(
+            x.len() >= self.rows * self.width * 2
+                && y.len() >= self.rows * self.width * 2
+                && gamma.len() >= self.width * 2,
+            "short indexed segment norm buffer"
+        );
+        let mod_ptr = if let Some((c, off)) = self.modulation {
+            ensure!(
+                c.len() >= (off + 2) * self.width * 2,
+                "short modulation buffer"
+            );
+            c.as_ptr()
+                .cast::<u8>()
+                .wrapping_add(off * self.width * 2)
+                .cast()
+        } else {
+            null()
+        };
+        let slots_ptr = if let Some(s) = self.row_slots {
+            ensure!(s.len() >= self.rows * 4, "short row_slots buffer");
+            s.as_ptr().cast::<i32>()
+        } else {
+            null()
+        };
+        check(unsafe {
+            ffi::onecat_vision_indexed_segment_rms(
+                x.as_ptr(),
+                gamma.as_ptr(),
+                mod_ptr,
+                slots_ptr,
+                y.as_mut_ptr(),
+                self.rows as i32,
+                self.width as i32,
+                self.slot_stride_vecs as i32,
+                self.eps,
+                sess.compute_stream(),
+            )
+        })?;
+        Ok(())
+    }
+}
+
+pub fn indexed_reduce_add_norm(
+    sess: &Session,
+    hidden_inout: &Buffer,
+    residual_inout: &Buffer,
+    row_slots: Option<&Buffer>,
+    rows: usize,
+    width: usize,
+    op: SegmentReduce<'_>,
+) -> Result<()> {
+    let SegmentReduce {
+        comm,
+        gate,
+        next_norm,
+        sp_residual,
+    } = op;
+    ensure!(
+        rows > 0 && width > 0 && rows <= i32::MAX as usize / width,
+        "invalid indexed segment shape"
+    );
+    ensure!(
+        hidden_inout.len() >= rows * width * 2 && residual_inout.len() >= rows * width * 2,
+        "short indexed segment buffer"
+    );
+    let slots_ptr = if let Some(s) = row_slots {
+        ensure!(s.len() >= rows * 4, "short row_slots buffer");
+        s.as_ptr().cast::<i32>()
+    } else {
+        null()
+    };
+    let gate_ptr = if let Some((c, off)) = gate {
+        ensure!(c.len() >= (off + 1) * width * 2, "short gate buffer");
+        c.as_ptr().cast::<u8>().wrapping_add(off * width * 2).cast()
+    } else {
+        null()
+    };
+    let (norm_ptr, mod_ptr, eps) = if let Some(SegmentNextNorm {
+        gamma,
+        modulation,
+        eps,
+    }) = next_norm
+    {
+        ensure!(gamma.len() >= width * 2 && eps > 0.0, "invalid next norm");
+        let mp = if let Some((c, off)) = modulation {
+            ensure!(c.len() >= (off + 2) * width * 2, "short modulation buffer");
+            c.as_ptr().cast::<u8>().wrapping_add(off * width * 2).cast()
+        } else {
+            null()
+        };
+        (gamma.as_ptr(), mp, eps)
+    } else {
+        (null(), null(), 0.0)
+    };
+    let desc = OnecatCommSegmentRmsDesc {
+        hidden_inout: hidden_inout.as_mut_ptr(),
+        residual_inout: residual_inout.as_mut_ptr(),
+        gate: gate_ptr,
+        norm_weight: norm_ptr,
+        modulation: mod_ptr,
+        row_slots: slots_ptr,
+        num_tokens: rows as i32,
+        hidden_size: width as i32,
+        prefix: 0,
+        eps,
+        sp_residual,
+    };
+    crate::comm::all_reduce_segment_rms_fp16(comm, &desc, sess.compute_stream())
+}
 pub struct SegmentNextNorm<'a> {
     pub gamma: &'a Buffer,
     pub modulation: Option<(&'a Buffer, usize)>,
@@ -200,6 +328,7 @@ impl Segment<'_> {
             gate: gate_ptr,
             norm_weight: norm_ptr,
             modulation: mod_ptr,
+            row_slots: null(),
             num_tokens: rows as i32,
             hidden_size: width as i32,
             prefix: prefix as i32,

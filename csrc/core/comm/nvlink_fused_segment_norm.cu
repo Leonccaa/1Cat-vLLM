@@ -70,12 +70,13 @@ __device__ __forceinline__ uint4 seg_gated_res_add_f8(
 // ============================================================================
 template <int WORLD_SIZE, bool HAS_NORM>
 __global__
-__launch_bounds__(384, 2) void p2p_push_rs_segment_add_rms_ag_fp16_kernel(
+__launch_bounds__(384, 1) void p2p_push_rs_segment_add_rms_ag_fp16_kernel(
     const P2PDevTable* __restrict__ tbl, __half* __restrict__ hidden_inout,
     __half* __restrict__ residual_inout, const __half* __restrict__ gate,
     const __half* __restrict__ norm_weight,
-    const __half* __restrict__ modulation, int32_t num_tokens,
-    int32_t hidden_size, int32_t prefix, float eps, int self) {
+    const __half* __restrict__ modulation, const int32_t* __restrict__ row_slots,
+    int32_t num_tokens, int32_t hidden_size, int32_t prefix, float eps,
+    int self) {
   static_assert(WORLD_SIZE == 2 || WORLD_SIZE == 4,
                 "NVLink SP segment fused kernel supports WORLD_SIZE 2 or 4");
   const int tid = static_cast<int>(threadIdx.x);
@@ -98,6 +99,12 @@ __launch_bounds__(384, 2) void p2p_push_rs_segment_add_rms_ag_fp16_kernel(
   const int tpr_step = (num_chunks > 0)
                            ? ((total_tpr + num_chunks - 1) / num_chunks)
                            : max_tpr_chunk;
+  // Loop-invariant per-peer shard stride: per-block barriers allow different
+  // CTAs to overlap adjacent slots across the final partial chunk, so every
+  // chunk MUST use the fixed `tpr_step * vec_h` stride to keep CTA footprints
+  // strictly disjoint in `stage_in` and `stage_out`.
+  const size_t shard_u4 =
+      static_cast<size_t>(tpr_step) * static_cast<size_t>(vec_h);
 
 #pragma unroll 1
   for (int base_lrow = 0; base_lrow < total_tpr; base_lrow += tpr_step) {
@@ -106,8 +113,6 @@ __launch_bounds__(384, 2) void p2p_push_rs_segment_add_rms_ag_fp16_kernel(
     const int cur_tpr = ((total_tpr - base_lrow) < tpr_step)
                             ? (total_tpr - base_lrow)
                             : tpr_step;
-    const size_t shard_u4 =
-        static_cast<size_t>(cur_tpr) * static_cast<size_t>(vec_h);
 
     // Phase 1: Peer-staggered streaming PUSH of each peer's owned rows.
     for (int lrow = static_cast<int>(blockIdx.x); lrow < cur_tpr;
@@ -139,14 +144,6 @@ __launch_bounds__(384, 2) void p2p_push_rs_segment_add_rms_ag_fp16_kernel(
     // Optional Modulated Segment RMSNorm + Peer-staggered PUSH AG.
     const uint4* local_in =
         reinterpret_cast<const uint4*>(tbl->stage_in[slot][self]);
-    const int p1 = (self + 1) & (WORLD_SIZE - 1);
-    const int s1 = (p1 < self) ? p1 : (p1 - 1);
-    const int p2 = (self + 2) & 3;
-    const int s2 = (p2 < self) ? p2 : (p2 - 1);
-    const int p3 = (self + 3) & 3;
-    const int s3 = (p3 < self) ? p3 : (p3 - 1);
-    (void)s2;
-    (void)s3;
 
     for (int lrow = static_cast<int>(blockIdx.x); lrow < cur_tpr;
          lrow += static_cast<int>(gridDim.x)) {
@@ -156,9 +153,12 @@ __launch_bounds__(384, 2) void p2p_push_rs_segment_add_rms_ag_fp16_kernel(
           static_cast<size_t>(row_idx) * static_cast<size_t>(vec_h);
       const size_t lrow_u4 =
           static_cast<size_t>(lrow) * static_cast<size_t>(vec_h);
-      const int seg_off = (row_idx < prefix) ? (6 * hidden_size) : 0;
+      const int32_t slot_id =
+          row_slots ? row_slots[row_idx] : ((row_idx < prefix) ? 1 : 0);
+      const size_t seg_u4 =
+          static_cast<size_t>(slot_id) * 6u * static_cast<size_t>(vec_h);
       const uint4* gate_v =
-          has_gate ? reinterpret_cast<const uint4*>(gate + seg_off) : nullptr;
+          has_gate ? (reinterpret_cast<const uint4*>(gate) + seg_u4) : nullptr;
 
       uint4 reg_x0 = z4;
       uint4 reg_x1 = z4;
@@ -172,6 +172,12 @@ __launch_bounds__(384, 2) void p2p_push_rs_segment_add_rms_ag_fp16_kernel(
           unpack_u4_to_f8(v0, a0, a1, a2, a3, a4, a5, a6, a7);
           add_u4_to_f8(v1, a0, a1, a2, a3, a4, a5, a6, a7);
         } else {
+          const int p1 = (self + 1) & 3;
+          const int s1 = (p1 < self) ? p1 : (p1 - 1);
+          const int p2 = (self + 2) & 3;
+          const int s2 = (p2 < self) ? p2 : (p2 - 1);
+          const int p3 = (self + 3) & 3;
+          const int s3 = (p3 < self) ? p3 : (p3 - 1);
           const uint4 v1 = ld_global_cv_v4_u32(
               local_in + static_cast<size_t>(s1) * shard_u4 + lrow_u4 + c);
           const uint4 v2 = ld_global_cv_v4_u32(
@@ -208,11 +214,7 @@ __launch_bounds__(384, 2) void p2p_push_rs_segment_add_rms_ag_fp16_kernel(
             rsqrtf(total_sum_sq / static_cast<float>(hidden_size) + eps);
         const uint4* weight_v = reinterpret_cast<const uint4*>(norm_weight);
         const uint4* sh_v =
-            has_mod ? reinterpret_cast<const uint4*>(modulation + seg_off)
-                    : nullptr;
-        const uint4* sc_v =
-            has_mod ? reinterpret_cast<const uint4*>(modulation + seg_off +
-                                                     hidden_size)
+            has_mod ? (reinterpret_cast<const uint4*>(modulation) + seg_u4)
                     : nullptr;
 
         for (int c = tid, iter = 0; c < vec_h; c += 384, ++iter) {
@@ -220,7 +222,7 @@ __launch_bounds__(384, 2) void p2p_push_rs_segment_add_rms_ag_fp16_kernel(
               (iter == 0) ? reg_x0 : ((iter == 1) ? reg_x1 : res_v[row_u4 + c]);
           const uint4 w_u4 = __ldg(weight_v + c);
           const uint4 sh_u4 = has_mod ? __ldg(sh_v + c) : z4;
-          const uint4 sc_u4 = has_mod ? __ldg(sc_v + c) : z4;
+          const uint4 sc_u4 = has_mod ? __ldg(sh_v + vec_h + c) : z4;
           const uint4 norm_u4 =
               seg_norm_mod_u4(x_u4, w_u4, sh_u4, sc_u4, inv_rms, has_mod);
           hidden_v[row_u4 + c] = norm_u4;
@@ -280,11 +282,14 @@ template <bool VEC16, bool HAS_NORM>
 __global__ __launch_bounds__(384, 2) void local_segment_add_rms_fp16_kernel(
     __half* __restrict__ hidden_inout, __half* __restrict__ residual_inout,
     const __half* __restrict__ gate, const __half* __restrict__ norm_weight,
-    const __half* __restrict__ modulation, int32_t hidden_size, int32_t prefix,
-    float eps) {
+    const __half* __restrict__ modulation, const int32_t* __restrict__ row_slots,
+    int32_t hidden_size, int32_t prefix, float eps) {
   const int row = static_cast<int>(blockIdx.x);
   const int tid = static_cast<int>(threadIdx.x);
-  const bool is_prefix = (row < prefix);
+  const int64_t seg_off =
+      static_cast<int64_t>(row_slots ? row_slots[row]
+                                     : ((row < prefix) ? 1 : 0)) *
+      6 * hidden_size;
   const bool has_gate = (gate != nullptr);
   const bool has_mod = HAS_NORM && (modulation != nullptr);
 
@@ -295,9 +300,7 @@ __global__ __launch_bounds__(384, 2) void local_segment_add_rms_fp16_kernel(
     uint4* hidden_v = reinterpret_cast<uint4*>(hidden_inout) + row_u4;
     uint4* res_v = reinterpret_cast<uint4*>(residual_inout) + row_u4;
     const uint4* gate_v =
-        has_gate ? reinterpret_cast<const uint4*>(
-                       gate + (is_prefix ? 6 * hidden_size : 0))
-                 : nullptr;
+        has_gate ? reinterpret_cast<const uint4*>(gate + seg_off) : nullptr;
     const uint4 z4 = make_uint4(0u, 0u, 0u, 0u);
 
     uint4 reg_x0 = z4;
@@ -323,8 +326,7 @@ __global__ __launch_bounds__(384, 2) void local_segment_add_rms_fp16_kernel(
       const float inv_rms =
           rsqrtf(total_sum_sq / static_cast<float>(hidden_size) + eps);
       const uint4* weight_v = reinterpret_cast<const uint4*>(norm_weight);
-      const __half* mod_row =
-          has_mod ? (modulation + (is_prefix ? 6 * hidden_size : 0)) : nullptr;
+      const __half* mod_row = has_mod ? (modulation + seg_off) : nullptr;
       const uint4* sh_v =
           has_mod ? reinterpret_cast<const uint4*>(mod_row) : nullptr;
       const uint4* sc_v =
@@ -345,8 +347,7 @@ __global__ __launch_bounds__(384, 2) void local_segment_add_rms_fp16_kernel(
         static_cast<size_t>(row) * static_cast<size_t>(hidden_size);
     __half* h_row = hidden_inout + row_off;
     __half* r_row = residual_inout + row_off;
-    const __half* g_row =
-        has_gate ? (gate + (is_prefix ? 6 * hidden_size : 0)) : nullptr;
+    const __half* g_row = has_gate ? (gate + seg_off) : nullptr;
     float sum_sq = 0.0f;
     for (int d = tid; d < hidden_size; d += 384) {
       const float g = has_gate ? __half2float(__ldg(g_row + d)) : 1.0f;
@@ -363,8 +364,7 @@ __global__ __launch_bounds__(384, 2) void local_segment_add_rms_fp16_kernel(
       const float total_sum_sq = block_reduce_sum(sum_sq);
       const float inv_rms =
           rsqrtf(total_sum_sq / static_cast<float>(hidden_size) + eps);
-      const __half* m_row =
-          has_mod ? (modulation + (is_prefix ? 6 * hidden_size : 0)) : nullptr;
+      const __half* m_row = has_mod ? (modulation + seg_off) : nullptr;
       for (int d = tid; d < hidden_size; d += 384) {
         float v = __half2float(r_row[d]) * inv_rms *
                   __half2float(__ldg(norm_weight + d));
@@ -403,15 +403,15 @@ OnecatStatus launch_local_segment_add_rms(int32_t device_id,
           static_cast<__half*>(desc->residual_inout),
           static_cast<const __half*>(desc->gate),
           static_cast<const __half*>(desc->norm_weight),
-          static_cast<const __half*>(desc->modulation), desc->hidden_size,
-          desc->prefix, desc->eps);
+          static_cast<const __half*>(desc->modulation), desc->row_slots,
+          desc->hidden_size, desc->prefix, desc->eps);
     } else {
       local_segment_add_rms_fp16_kernel<true, false>
           <<<grid, 384, 0, cu_stream>>>(
               static_cast<__half*>(desc->hidden_inout),
               static_cast<__half*>(desc->residual_inout),
               static_cast<const __half*>(desc->gate), nullptr, nullptr,
-              desc->hidden_size, desc->prefix, desc->eps);
+              desc->row_slots, desc->hidden_size, desc->prefix, desc->eps);
     }
   } else {
     if (has_norm) {
@@ -421,15 +421,15 @@ OnecatStatus launch_local_segment_add_rms(int32_t device_id,
               static_cast<__half*>(desc->residual_inout),
               static_cast<const __half*>(desc->gate),
               static_cast<const __half*>(desc->norm_weight),
-              static_cast<const __half*>(desc->modulation), desc->hidden_size,
-              desc->prefix, desc->eps);
+              static_cast<const __half*>(desc->modulation), desc->row_slots,
+              desc->hidden_size, desc->prefix, desc->eps);
     } else {
       local_segment_add_rms_fp16_kernel<false, false>
           <<<grid, 384, 0, cu_stream>>>(
               static_cast<__half*>(desc->hidden_inout),
               static_cast<__half*>(desc->residual_inout),
               static_cast<const __half*>(desc->gate), nullptr, nullptr,
-              desc->hidden_size, desc->prefix, desc->eps);
+              desc->row_slots, desc->hidden_size, desc->prefix, desc->eps);
     }
   }
   ONECAT_CUDA_CHECK(cudaGetLastError());
@@ -506,16 +506,17 @@ extern "C" OnecatStatus onecat_comm_all_reduce_segment_rms_fp16(
                 static_cast<__half*>(desc->residual_inout),
                 static_cast<const __half*>(desc->gate),
                 static_cast<const __half*>(desc->norm_weight),
-                static_cast<const __half*>(desc->modulation), desc->num_tokens,
-                desc->hidden_size, desc->prefix, desc->eps, self);
+                static_cast<const __half*>(desc->modulation), desc->row_slots,
+                desc->num_tokens, desc->hidden_size, desc->prefix, desc->eps,
+                self);
       } else {
         onecat::comm::p2p_push_rs_segment_add_rms_ag_fp16_kernel<4, false>
             <<<blocks, 384, 0, cu_stream>>>(
                 tbl, static_cast<__half*>(desc->hidden_inout),
                 static_cast<__half*>(desc->residual_inout),
                 static_cast<const __half*>(desc->gate), nullptr, nullptr,
-                desc->num_tokens, desc->hidden_size, desc->prefix, desc->eps,
-                self);
+                desc->row_slots, desc->num_tokens, desc->hidden_size,
+                desc->prefix, desc->eps, self);
       }
     } else {
       if (has_norm) {
@@ -525,16 +526,17 @@ extern "C" OnecatStatus onecat_comm_all_reduce_segment_rms_fp16(
                 static_cast<__half*>(desc->residual_inout),
                 static_cast<const __half*>(desc->gate),
                 static_cast<const __half*>(desc->norm_weight),
-                static_cast<const __half*>(desc->modulation), desc->num_tokens,
-                desc->hidden_size, desc->prefix, desc->eps, self);
+                static_cast<const __half*>(desc->modulation), desc->row_slots,
+                desc->num_tokens, desc->hidden_size, desc->prefix, desc->eps,
+                self);
       } else {
         onecat::comm::p2p_push_rs_segment_add_rms_ag_fp16_kernel<2, false>
             <<<blocks, 384, 0, cu_stream>>>(
                 tbl, static_cast<__half*>(desc->hidden_inout),
                 static_cast<__half*>(desc->residual_inout),
                 static_cast<const __half*>(desc->gate), nullptr, nullptr,
-                desc->num_tokens, desc->hidden_size, desc->prefix, desc->eps,
-                self);
+                desc->row_slots, desc->num_tokens, desc->hidden_size,
+                desc->prefix, desc->eps, self);
       }
     }
     ONECAT_CUDA_CHECK(cudaGetLastError());

@@ -173,7 +173,8 @@ __global__ void unpack_aligned(const int8_t* codes, const float* scales,
 // covering width <= 6144 at 384 threads with zero HBM re-reads).
 __global__ __launch_bounds__(384, 2) void segment_rms_vec8(
     const half* __restrict__ x, const half* __restrict__ gamma,
-    const half* __restrict__ mod, half* __restrict__ y, int width, int prefix,
+    const half* __restrict__ mod, const int32_t* __restrict__ row_slots,
+    half* __restrict__ y, int width, int prefix, int slot_stride_vecs,
     float eps) {
   __shared__ float sums[12];
   const int row = static_cast<int>(blockIdx.x);
@@ -183,8 +184,10 @@ __global__ __launch_bounds__(384, 2) void segment_rms_vec8(
   uint4* yv = reinterpret_cast<uint4*>(y + static_cast<int64_t>(row) * width);
   const uint4* gv = reinterpret_cast<const uint4*>(gamma);
   const bool has_mod = (mod != nullptr);
+  const int64_t slot = row_slots ? static_cast<int64_t>(row_slots[row])
+                                 : (row < prefix ? 1 : 0);
   const half* mod_row =
-      has_mod ? (mod + (row < prefix ? 6 * width : 0)) : nullptr;
+      has_mod ? (mod + slot * slot_stride_vecs * width) : nullptr;
   const uint4* shv =
       has_mod ? reinterpret_cast<const uint4*>(mod_row) : nullptr;
   const uint4* scv =
@@ -213,11 +216,17 @@ __global__ __launch_bounds__(384, 2) void segment_rms_vec8(
 }
 
 __global__ void segment_rms_scalar(const half* x, const half* gamma,
-                                   const half* mod, half* y, int width,
-                                   int prefix, float eps) {
+                                   const half* mod, const int32_t* row_slots,
+                                   half* y, int width, int prefix,
+                                   int slot_stride_vecs, float eps) {
   __shared__ float sums[8];
-  const int64_t base = static_cast<int64_t>(blockIdx.x) * width;
-  if (mod && static_cast<int>(blockIdx.x) < prefix) mod += 6 * width;
+  const int row = static_cast<int>(blockIdx.x);
+  const int64_t base = static_cast<int64_t>(row) * width;
+  if (mod) {
+    const int64_t slot = row_slots ? static_cast<int64_t>(row_slots[row])
+                                   : (row < prefix ? 1 : 0);
+    mod += slot * slot_stride_vecs * width;
+  }
   float sq = 0.0f;
   for (int i = threadIdx.x; i < width; i += 256) {
     const float v = __half2float(x[base + i]);
@@ -280,9 +289,9 @@ __global__ __launch_bounds__(256, 4) void prepare_flash_vec(
 
   const int warp = static_cast<int>(threadIdx.x) >> 5;
   const int lane = static_cast<int>(threadIdx.x) & 31;
-  const int h = static_cast<int>(blockIdx.x) * 8 + warp;
+  const int t = static_cast<int>(blockIdx.x);
+  const int h = static_cast<int>(blockIdx.y) * 8 + warp;
   if (h >= heads) return;
-  const int t = static_cast<int>(blockIdx.y);
   const int b = static_cast<int>(blockIdx.z);
 
   const int64_t src_row =
@@ -550,15 +559,43 @@ extern "C" OnecatStatus onecat_vision_segment_rms(
   if (vec8) {
     segment_rms_vec8<<<rows, 384, 0, cu>>>(
         static_cast<const half*>(x), static_cast<const half*>(gamma),
-        static_cast<const half*>(modulation), static_cast<half*>(y), width,
-        prefix, eps);
+        static_cast<const half*>(modulation), nullptr, static_cast<half*>(y),
+        width, prefix, 6, eps);
     return check_kernel_launch("vision_segment_rms_vec8");
   }
   segment_rms_scalar<<<rows, 256, 0, cu>>>(
       static_cast<const half*>(x), static_cast<const half*>(gamma),
-      static_cast<const half*>(modulation), static_cast<half*>(y), width,
-      prefix, eps);
+      static_cast<const half*>(modulation), nullptr, static_cast<half*>(y),
+      width, prefix, 6, eps);
   return check_kernel_launch("vision_segment_rms_scalar");
+}
+
+extern "C" OnecatStatus onecat_vision_indexed_segment_rms(
+    const void* x, const void* gamma, const void* modulation,
+    const int32_t* row_slots, void* y, int32_t rows, int32_t width,
+    int32_t slot_stride_vecs, float eps, OnecatStream stream) {
+  if (!x || !gamma || !y || rows <= 0 || width <= 0 || rows > INT_MAX / width ||
+      slot_stride_vecs < 0 || !(eps > 0))
+    return ONECAT_ERR_INVALID_ARG;
+  onecat::detail::ScopedDevice guard(
+      onecat::detail::unwrap_stream_device(stream));
+  ONECAT_CUDA_CHECK(guard.err);
+  auto cu = unwrap_stream(stream);
+  const bool vec8 = ((width & 7) == 0) && is_aligned16(x) &&
+                    is_aligned16(gamma) && is_aligned16(y) &&
+                    (modulation == nullptr || is_aligned16(modulation));
+  if (vec8) {
+    segment_rms_vec8<<<rows, 384, 0, cu>>>(
+        static_cast<const half*>(x), static_cast<const half*>(gamma),
+        static_cast<const half*>(modulation), row_slots, static_cast<half*>(y),
+        width, 0, slot_stride_vecs, eps);
+    return check_kernel_launch("vision_indexed_segment_rms_vec8");
+  }
+  segment_rms_scalar<<<rows, 256, 0, cu>>>(
+      static_cast<const half*>(x), static_cast<const half*>(gamma),
+      static_cast<const half*>(modulation), row_slots, static_cast<half*>(y),
+      width, 0, slot_stride_vecs, eps);
+  return check_kernel_launch("vision_indexed_segment_rms_scalar");
 }
 
 extern "C" OnecatStatus onecat_vision_segment_add(void* x, const void* update,
@@ -621,8 +658,8 @@ static OnecatStatus dense_sdpa(bool pad, OnecatSession sess, const void* input,
     auto* q = static_cast<half*>(qkv);
     auto* k = q + bh_s_d;
     auto* v = k + bh_s_d;
-    const dim3 prep_grid(static_cast<unsigned int>((heads + 7) / 8),
-                         static_cast<unsigned int>(seq),
+    const dim3 prep_grid(static_cast<unsigned int>(seq),
+                         static_cast<unsigned int>((heads + 7) / 8),
                          static_cast<unsigned int>(batch));
     if (dim == 128) {
       prepare_flash_vec<128><<<prep_grid, 256, 0, cu>>>(

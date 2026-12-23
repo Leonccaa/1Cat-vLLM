@@ -145,6 +145,127 @@ OnecatStatus onecat_vision_segment_rms(const void* x, const void* gamma,
                                        int32_t prefix, float eps,
                                        OnecatStream stream);
 
+// RMSNorm with arbitrary per-row modulation slot table (`row_slots[row] *
+// slot_stride_vecs * width`). When `row_slots == NULL`, slot 0 is used.
+OnecatStatus onecat_vision_indexed_segment_rms(
+    const void* x, const void* gamma, const void* modulation,
+    const int32_t* row_slots, void* y, int32_t rows, int32_t width,
+    int32_t slot_stride_vecs, float eps, OnecatStream stream);
+
+// Scatter (or accumulate-add when `accumulate == true`) `src[i, :]` into
+// `dst[dst_indices[i], :]` (FP16, `num_rows x hidden_size`).
+OnecatStatus onecat_vision_scatter_rows_fp16(
+    const void* src, const int32_t* dst_indices, void* dst, int32_t num_rows,
+    int32_t dst_rows, int32_t hidden_size, bool accumulate,
+    OnecatStream stream);
+
+// Per-frame Temporal-Isolated GroupNorm + optional SiLU on NDHWC [T, H*W, C] FP16.
+typedef struct OnecatTemporalGnSiluDesc {
+  const void* input;   // [num_frames, spatial_size, channels] FP16
+  const void* gamma;   // [channels] FP16
+  const void* beta;    // [channels] FP16
+  void* output;        // [num_frames, spatial_size, channels] FP16
+  int32_t num_frames;
+  int32_t spatial_size;
+  int32_t channels;
+  int32_t num_groups;
+  float eps;
+  bool apply_silu;
+} OnecatTemporalGnSiluDesc;
+
+OnecatStatus onecat_vision_temporal_gn_silu_fp16(
+    const OnecatTemporalGnSiluDesc* desc, OnecatStream stream);
+
+// Causal-temporal (zero front pad) + reflect-spatial 3D im2col on NDHWC FP16.
+// Writes `[out_row_count, kt * kh * kw * channels]` FP16 for output pixels
+// `[out_row_start, out_row_start + out_row_count)` in `(ot, oh, ow)` order.
+typedef struct OnecatPad3dIm2colDesc {
+  const void* input;  // [in_t, in_h, in_w, channels] FP16
+  void* output;       // [out_row_count, kt * kh * kw * channels] FP16
+  int32_t in_t;
+  int32_t in_h;
+  int32_t in_w;
+  int32_t channels;
+  int32_t kt;
+  int32_t kh;
+  int32_t kw;
+  int32_t stride_t;
+  int32_t stride_h;
+  int32_t stride_w;
+  int32_t pad_t_front;
+  int32_t pad_h_top;
+  int32_t pad_h_bottom;
+  int32_t pad_w_left;
+  int32_t pad_w_right;
+  int32_t out_row_start;
+  int32_t out_row_count;
+} OnecatPad3dIm2colDesc;
+
+OnecatStatus onecat_vision_pad3d_im2col_fp16(const OnecatPad3dIm2colDesc* desc,
+                                             OnecatStream stream);
+
+// Exact FP32 1D Convolution on [batch, in_channels, in_len] -> [batch, out_channels, out_len].
+// Supports dense (groups == 1, via cuBLAS SGEMM) and depthwise (groups == in_channels).
+typedef struct OnecatAudioConv1dDesc {
+  const float* input;     // [batch, in_channels, in_len] FP32
+  const float* weight;    // [out_channels, in_channels / groups, kernel_size] FP32
+  const float* bias;      // Optional [out_channels] FP32
+  float* output;          // [batch, out_channels, out_len] FP32
+  float* workspace;       // Scratch for dense im2col (NULL allowed when depthwise or k==1)
+  size_t workspace_bytes;
+  int32_t batch;
+  int32_t in_channels;
+  int32_t out_channels;
+  int32_t in_len;
+  int32_t kernel_size;
+  int32_t stride;
+  int32_t dilation;
+  int32_t pad_left;
+  int32_t pad_right;
+  int32_t groups;
+  bool replicate_pad;
+  bool residual_add;
+} OnecatAudioConv1dDesc;
+
+OnecatStatus onecat_audio_conv1d_f32(OnecatSession sess,
+                                     const OnecatAudioConv1dDesc* desc,
+                                     OnecatStream stream);
+
+// Exact FP32 1D Transposed Convolution on [batch, in_channels, in_len] -> [batch, out_channels, out_len].
+// Supports dense (groups == 1, via cuBLAS SGEMM + col2im) and depthwise (groups == in_channels)
+// with optional replicate pre-padding, asymmetric output cropping, and scalar multiplier.
+typedef struct OnecatAudioConvTranspose1dDesc {
+  const float* input;     // [batch, in_channels, in_len] FP32
+  const float* weight;    // [in_channels, out_channels / groups, kernel_size] FP32
+  const float* bias;      // Optional [out_channels] FP32
+  float* output;          // [batch, out_channels, out_len] FP32
+  float* workspace;       // Scratch for dense GEMM output (NULL when depthwise)
+  size_t workspace_bytes;
+  int32_t batch;
+  int32_t in_channels;
+  int32_t out_channels;
+  int32_t in_len;
+  int32_t kernel_size;
+  int32_t stride;
+  int32_t pad_left;
+  int32_t pad_right;
+  int32_t pre_replicate_pad;
+  int32_t groups;
+  float output_scale;
+} OnecatAudioConvTranspose1dDesc;
+
+OnecatStatus onecat_audio_conv_transpose1d_f32(
+    OnecatSession sess, const OnecatAudioConvTranspose1dDesc* desc,
+    OnecatStream stream);
+
+// Exact FP32 Snake / SnakeBeta activation: x + sin^2(a * x) / (b + 1e-9).
+// When `log_scale` is true, a = exp(alpha), b = exp(beta); when `beta == NULL`, b = a.
+OnecatStatus onecat_audio_snake_f32(const float* input, const float* alpha,
+                                    const float* beta, float* output,
+                                    int32_t batch, int32_t channels,
+                                    int32_t length, bool log_scale,
+                                    OnecatStream stream);
+
 // Scaled residual add. Prefix rows use the gate at +6*width.
 OnecatStatus onecat_vision_segment_add(void* x, const void* update,
                                        const void* gate, int32_t rows,
@@ -201,6 +322,19 @@ OnecatStatus onecat_mgv_gelu_erf_fp16(const void* input, void* output, int64_t n
 OnecatStatus onecat_mgv_pixel_shuffle(const void* input, const int32_t* src_rows, void* output,
                                       int32_t merged, int32_t hidden, int32_t group,
                                       OnecatStream stream);
+
+// Exact FP32 in-place elementwise `y[i] = a * y[i] + b * x[i]` (`x` may be NULL if `b == 0`).
+OnecatStatus onecat_audio_axpby_f32(float* y, const float* x, int64_t numel, float a, float b,
+                                    OnecatStream stream);
+
+// Trailing-query bidirectional SDPA for interleaved QKV `[seq, heads * 3 * dim]` FP16
+// (weightless Q/K RMSNorm + partial split-half RoPE, `dim == 64`): computes exact attention
+// ONLY for the last `tail_queries` rows attending over all `seq` keys/values.
+OnecatStatus onecat_vision_tail_query_sdpa_fp16(const void* qkv, const float* rope,
+                                                void* out_tail, int32_t seq,
+                                                int32_t tail_queries, int32_t heads,
+                                                int32_t dim, int32_t pairs, float eps,
+                                                OnecatStream stream);
 
 #ifdef __cplusplus
 }

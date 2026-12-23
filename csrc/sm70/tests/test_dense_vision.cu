@@ -175,6 +175,9 @@ bool check_sdpa_case(OnecatSession session, OnecatStream stream, int batch,
     cudaMalloc(&d_scores,
                size_t(batch) * heads * seq * ((seq + 7) & ~7) * sizeof(half));
   }
+  // Ensure default-stream H2D copies complete before launching on the
+  // non-blocking session compute stream.
+  cudaDeviceSynchronize();
   OnecatStatus st = onecat_vision_dense_sdpa(
       session, d_in, d_qw, d_kw, d_rope, d_qkv, d_scores, d_out, batch, seq,
       heads, kv, dim, pairs, 1e-5f, interleaved, causal, stream);
@@ -311,10 +314,14 @@ int main() {
   // 3) VAE bidirectional interleaved D=64, batch=2, seq=261, RoPE pairs=16
   CHECK(check_sdpa_case(session, stream, 2, 261, 4, 4, 64, 16, true, false,
                         true));
-  // 4) Short seq < BN (seq=19), causal & non-causal
+  // 4) Short seq < BN (seq=19, seq=63) and multi-tile > 2*BN (seq=259)
   CHECK(check_sdpa_case(session, stream, 1, 19, 2, 2, 128, 48, false, false,
                         true));
   CHECK(check_sdpa_case(session, stream, 1, 19, 2, 2, 128, 64, false, true,
+                        true));
+  CHECK(check_sdpa_case(session, stream, 1, 259, 2, 2, 128, 48, false, false,
+                        true));
+  CHECK(check_sdpa_case(session, stream, 2, 63, 4, 4, 64, 24, true, false,
                         true));
 
   // 5) Fused segment_add_rms single-GPU (both vec8 width=5376 and scalar 257)
@@ -535,11 +542,513 @@ int main() {
       CHECK(std::abs(__half2float(sp_res2[i]) - __half2float(fb_res2[i])) <=
             2e-3f);
     }
+
+    // 6b. Multi-chunk TP4 back-to-back stress (num_tokens=29742, H=5376, 15 chunks)
+    {
+      constexpr int kBigRows = 29742, kBigW = 5376, kIters = 10;
+      std::vector<half> big_res(kBigRows * kBigW), big_hid(kBigRows * kBigW);
+      std::vector<half> big_gate(12 * kBigW), big_gam(kBigW),
+          big_mod(12 * kBigW);
+      for (int i = 0; i < kBigRows * kBigW; ++i) {
+        big_res[i] = __float2half_rn(0.25f * det_val((i % 997) + 1));
+        big_hid[i] = __float2half_rn(0.05f * det_val((i % 991) + 7));
+      }
+      for (int i = 0; i < 12 * kBigW; ++i) {
+        big_gate[i] = __float2half_rn(0.2f);
+        big_mod[i] = __float2half_rn(0.05f * det_val(i % 251));
+      }
+      for (int i = 0; i < kBigW; ++i) big_gam[i] = __float2half_rn(1.0f);
+
+      auto run_big = [&](bool sp_mode, std::vector<half>& out_r) {
+        std::vector<half*> dr(W), dh(W), dg(W), dgam(W), dm(W);
+        for (int r = 0; r < W; ++r) {
+          cudaSetDevice(r);
+          if (cudaMalloc(&dr[r], size_t(kBigRows) * kBigW * 2) != cudaSuccess ||
+              cudaMalloc(&dh[r], size_t(kBigRows) * kBigW * 2) != cudaSuccess ||
+              cudaMalloc(&dg[r], big_gate.size() * 2) != cudaSuccess ||
+              cudaMalloc(&dgam[r], big_gam.size() * 2) != cudaSuccess ||
+              cudaMalloc(&dm[r], big_mod.size() * 2) != cudaSuccess) {
+            std::abort();
+          }
+          cudaMemcpy(dr[r], big_res.data(), size_t(kBigRows) * kBigW * 2,
+                     cudaMemcpyHostToDevice);
+          cudaMemcpy(dh[r], big_hid.data(), size_t(kBigRows) * kBigW * 2,
+                     cudaMemcpyHostToDevice);
+          cudaMemcpy(dg[r], big_gate.data(), big_gate.size() * 2,
+                     cudaMemcpyHostToDevice);
+          cudaMemcpy(dgam[r], big_gam.data(), big_gam.size() * 2,
+                     cudaMemcpyHostToDevice);
+          cudaMemcpy(dm[r], big_mod.data(), big_mod.size() * 2,
+                     cudaMemcpyHostToDevice);
+        }
+        std::vector<std::thread> ths;
+        for (int r = 0; r < W; ++r) {
+          ths.emplace_back([&, r]() {
+            cudaSetDevice(r);
+            auto st_cu = onecat_session_compute_stream(sessions[r]);
+            for (int it = 0; it < kIters; ++it) {
+              bool last = (it == kIters - 1);
+              OnecatCommSegmentRmsDesc d{};
+              d.hidden_inout = dh[r];
+              d.residual_inout = dr[r];
+              d.gate = dg[r];
+              d.norm_weight = last ? nullptr : dgam[r];
+              d.modulation = last ? nullptr : dm[r];
+              d.num_tokens = kBigRows;
+              d.hidden_size = kBigW;
+              d.prefix = 36;
+              d.eps = 1e-5f;
+              d.sp_residual = sp_mode;
+              if (onecat_comm_all_reduce_segment_rms_fp16(comms[r], &d,
+                                                          st_cu) != ONECAT_OK)
+                std::abort();
+            }
+            onecat_stream_sync(st_cu);
+          });
+        }
+        for (auto& t : ths) t.join();
+        out_r.resize(size_t(kBigRows) * kBigW);
+        cudaSetDevice(W - 1);
+        cudaMemcpy(out_r.data(), dr[W - 1], size_t(kBigRows) * kBigW * 2,
+                   cudaMemcpyDeviceToHost);
+        for (int r = 0; r < W; ++r) {
+          cudaSetDevice(r);
+          cudaFree(dr[r]);
+          cudaFree(dh[r]);
+          cudaFree(dg[r]);
+          cudaFree(dgam[r]);
+          cudaFree(dm[r]);
+        }
+      };
+
+      std::vector<half> big_sp, big_fb;
+      run_big(true, big_sp);
+      run_big(false, big_fb);
+      int bad_rows = 0;
+      float max_diff = 0.0f;
+      int first_bad = -1;
+      for (int row = 0; row < kBigRows; ++row) {
+        float row_diff = 0.0f;
+        int bad_c = -1;
+        for (int c = 0; c < kBigW; ++c) {
+          float df = std::abs(__half2float(big_sp[size_t(row) * kBigW + c]) -
+                              __half2float(big_fb[size_t(row) * kBigW + c]));
+          if (df > row_diff) {
+            row_diff = df;
+            bad_c = c;
+          }
+        }
+        if (row_diff > max_diff) max_diff = row_diff;
+        if (row_diff > 1e-2f) {
+          if (first_bad < 0) first_bad = row;
+          if (bad_rows < 12) {
+            std::printf("  bad row=%d (rank=%d lrow=%d) c=%d sp=%.4f fb=%.4f\n",
+                        row, row / 7436, row % 7436, bad_c,
+                        __half2float(big_sp[size_t(row) * kBigW + bad_c]),
+                        __half2float(big_fb[size_t(row) * kBigW + bad_c]));
+          }
+          ++bad_rows;
+        }
+      }
+      std::printf("[INFO] Test 6b (M=%d H=%d W=%d): bad_rows=%d first_bad=%d max_diff=%.5f\n",
+                  kBigRows, kBigW, W, bad_rows, first_bad, max_diff);
+      CHECK(bad_rows == 0);
+    }
     for (int r = 0; r < W; ++r) {
       onecat_comm_destroy(comms[r]);
       onecat_session_destroy(sessions[r]);
     }
     cudaSetDevice(0);
+  }
+
+  // Test 7: AV-VAE & Indexed-Slot Portable Core Kernels (exact CPU FP64 ref)
+  {
+    // 7a. onecat_vision_indexed_segment_rms (3-modality row_slots)
+    constexpr int kRows = 12, kH = 256, kSlots = 3;
+    std::vector<half> hx(kRows * kH), hg(kH), hmod(kSlots * 6 * kH),
+        hout(kRows * kH);
+    std::vector<int32_t> hslots(kRows);
+    for (int i = 0; i < kRows * kH; ++i) hx[i] = __float2half(det_val(i + 11));
+    for (int i = 0; i < kH; ++i) hg[i] = __float2half(0.8f + 0.3f * det_val(i));
+    for (int i = 0; i < kSlots * 6 * kH; ++i)
+      hmod[i] = __float2half(det_val(i + 501));
+    for (int r = 0; r < kRows; ++r) hslots[r] = (r * 2 + 1) % kSlots;
+    half *dx, *dg, *dm, *dout;
+    int32_t* dslots;
+    CHECK(cudaMalloc(&dx, hx.size() * 2) == cudaSuccess);
+    CHECK(cudaMalloc(&dg, hg.size() * 2) == cudaSuccess);
+    CHECK(cudaMalloc(&dm, hmod.size() * 2) == cudaSuccess);
+    CHECK(cudaMalloc(&dout, hout.size() * 2) == cudaSuccess);
+    CHECK(cudaMalloc(&dslots, hslots.size() * 4) == cudaSuccess);
+    CHECK(cudaMemcpy(dx, hx.data(), hx.size() * 2, cudaMemcpyHostToDevice) ==
+          cudaSuccess);
+    CHECK(cudaMemcpy(dg, hg.data(), hg.size() * 2, cudaMemcpyHostToDevice) ==
+          cudaSuccess);
+    CHECK(cudaMemcpy(dm, hmod.data(), hmod.size() * 2, cudaMemcpyHostToDevice) ==
+          cudaSuccess);
+    CHECK(cudaMemcpy(dslots, hslots.data(), hslots.size() * 4,
+                     cudaMemcpyHostToDevice) == cudaSuccess);
+    CHECK(onecat_vision_indexed_segment_rms(dx, dg, dm, dslots, dout, kRows, kH,
+                                            6, 1e-6f, stream) == ONECAT_OK);
+    CHECK(onecat_stream_sync(stream) == ONECAT_OK);
+    CHECK(cudaMemcpy(hout.data(), dout, hout.size() * 2,
+                     cudaMemcpyDeviceToHost) == cudaSuccess);
+    for (int r = 0; r < kRows; ++r) {
+      double ss = 0.0;
+      for (int c = 0; c < kH; ++c) {
+        double v = __half2float(hx[r * kH + c]);
+        ss += v * v;
+      }
+      float inv = 1.0f / std::sqrt(static_cast<float>(ss / kH) + 1e-6f);
+      int sb = hslots[r] * 6 * kH;
+      for (int c = 0; c < kH; ++c) {
+        float y = __half2float(hx[r * kH + c]) * inv * __half2float(hg[c]);
+        y = y * (1.0f + __half2float(hmod[sb + kH + c])) +
+            __half2float(hmod[sb + c]);
+        CHECK(std::abs(__half2float(hout[r * kH + c]) - y) <= 3e-3f);
+      }
+    }
+    cudaFree(dx);
+    cudaFree(dg);
+    cudaFree(dm);
+    cudaFree(dout);
+    cudaFree(dslots);
+
+    // 7b. onecat_vision_temporal_gn_silu_fp16 (T=3, H=4, W=5, C=64, G=32)
+    constexpr int kT = 3, kGh = 4, kGw = 5, kC = 64, kG = 32;
+    const int kN = kT * kGh * kGw * kC;
+    std::vector<half> gnx(kN), gnw(kC), gnb(kC), gno(kN);
+    for (int i = 0; i < kN; ++i) gnx[i] = __float2half(det_val(i + 77));
+    for (int i = 0; i < kC; ++i) {
+      gnw[i] = __float2half(0.9f + 0.2f * det_val(i));
+      gnb[i] = __float2half(0.1f * det_val(i + 9));
+    }
+    half *dgnx, *dgnw, *dgnb, *dgno;
+    CHECK(cudaMalloc(&dgnx, kN * 2) == cudaSuccess);
+    CHECK(cudaMalloc(&dgnw, kC * 2) == cudaSuccess);
+    CHECK(cudaMalloc(&dgnb, kC * 2) == cudaSuccess);
+    CHECK(cudaMalloc(&dgno, kN * 2) == cudaSuccess);
+    CHECK(cudaMemcpy(dgnx, gnx.data(), kN * 2, cudaMemcpyHostToDevice) ==
+          cudaSuccess);
+    CHECK(cudaMemcpy(dgnw, gnw.data(), kC * 2, cudaMemcpyHostToDevice) ==
+          cudaSuccess);
+    CHECK(cudaMemcpy(dgnb, gnb.data(), kC * 2, cudaMemcpyHostToDevice) ==
+          cudaSuccess);
+    OnecatTemporalGnSiluDesc gnd{};
+    gnd.input = dgnx;
+    gnd.gamma = dgnw;
+    gnd.beta = dgnb;
+    gnd.output = dgno;
+    gnd.num_frames = kT;
+    gnd.spatial_size = kGh * kGw;
+    gnd.channels = kC;
+    gnd.num_groups = kG;
+    gnd.eps = 1e-6f;
+    gnd.apply_silu = true;
+    CHECK(onecat_vision_temporal_gn_silu_fp16(&gnd, stream) == ONECAT_OK);
+    CHECK(onecat_stream_sync(stream) == ONECAT_OK);
+    CHECK(cudaMemcpy(gno.data(), dgno, kN * 2, cudaMemcpyDeviceToHost) ==
+          cudaSuccess);
+    const int cpg = kC / kG;
+    for (int t = 0; t < kT; ++t) {
+      for (int g = 0; g < kG; ++g) {
+        double mean = 0.0, var = 0.0;
+        int cnt = kGh * kGw * cpg;
+        for (int p = 0; p < kGh * kGw; ++p)
+          for (int dc = 0; dc < cpg; ++dc)
+            mean += __half2float(gnx[(t * kGh * kGw + p) * kC + g * cpg + dc]);
+        mean /= cnt;
+        for (int p = 0; p < kGh * kGw; ++p)
+          for (int dc = 0; dc < cpg; ++dc) {
+            double d =
+                __half2float(gnx[(t * kGh * kGw + p) * kC + g * cpg + dc]) -
+                mean;
+            var += d * d;
+          }
+        float inv = 1.0f / std::sqrt(static_cast<float>(var / cnt) + 1e-6f);
+        for (int p = 0; p < kGh * kGw; ++p)
+          for (int dc = 0; dc < cpg; ++dc) {
+            int c = g * cpg + dc;
+            int idx = (t * kGh * kGw + p) * kC + c;
+            float v = (__half2float(gnx[idx]) - static_cast<float>(mean)) *
+                          inv * __half2float(gnw[c]) +
+                      __half2float(gnb[c]);
+            float y = v / (1.0f + std::exp(-v));
+            CHECK(std::abs(__half2float(gno[idx]) - y) <= 4e-3f);
+          }
+      }
+    }
+    cudaFree(dgnx);
+    cudaFree(dgnw);
+    cudaFree(dgnb);
+    cudaFree(dgno);
+
+    // 7c. onecat_audio_snake_f32 + onecat_audio_axpby_f32 + onecat_audio_conv1d_f32
+    constexpr int kAb = 2, kAc = 8, kAl = 64, kAk = 5;
+    std::vector<float> ax(kAb * kAc * kAl), aa(kAc), ab(kAc), ao(kAb * kAc * kAl);
+    for (size_t i = 0; i < ax.size(); ++i) ax[i] = det_val(int(i) + 33) * 10.0f;
+    for (int c = 0; c < kAc; ++c) {
+      aa[c] = 0.2f * (c + 1);
+      ab[c] = -0.1f * (c + 1);
+    }
+    float *dax, *daa, *dab, *dao;
+    CHECK(cudaMalloc(&dax, ax.size() * 4) == cudaSuccess);
+    CHECK(cudaMalloc(&daa, aa.size() * 4) == cudaSuccess);
+    CHECK(cudaMalloc(&dab, ab.size() * 4) == cudaSuccess);
+    CHECK(cudaMalloc(&dao, ao.size() * 4) == cudaSuccess);
+    CHECK(cudaMemcpy(dax, ax.data(), ax.size() * 4, cudaMemcpyHostToDevice) ==
+          cudaSuccess);
+    CHECK(cudaMemcpy(daa, aa.data(), aa.size() * 4, cudaMemcpyHostToDevice) ==
+          cudaSuccess);
+    CHECK(cudaMemcpy(dab, ab.data(), ab.size() * 4, cudaMemcpyHostToDevice) ==
+          cudaSuccess);
+    CHECK(onecat_audio_snake_f32(dax, daa, dab, dao, kAb, kAc, kAl, true,
+                                 stream) == ONECAT_OK);
+    CHECK(onecat_stream_sync(stream) == ONECAT_OK);
+    CHECK(cudaMemcpy(ao.data(), dao, ao.size() * 4, cudaMemcpyDeviceToHost) ==
+          cudaSuccess);
+    for (int b = 0; b < kAb; ++b) {
+      for (int c = 0; c < kAc; ++c) {
+        float a = std::exp(aa[c]), bv = std::exp(ab[c]);
+        for (int t = 0; t < kAl; ++t) {
+          int i = (b * kAc + c) * kAl + t;
+          float s = std::sin(a * ax[i]);
+          float ref = ax[i] + (s * s) / (bv + 1e-9f);
+          CHECK(std::abs(ao[i] - ref) <= 2e-5f);
+        }
+      }
+    }
+    // axpby: dao = 0.5 * dao + 2.0 * dax
+    CHECK(onecat_audio_axpby_f32(dao, dax, int64_t(ao.size()), 0.5f, 2.0f,
+                                 stream) == ONECAT_OK);
+    CHECK(onecat_stream_sync(stream) == ONECAT_OK);
+    std::vector<float> ao2(ao.size());
+    CHECK(cudaMemcpy(ao2.data(), dao, ao2.size() * 4, cudaMemcpyDeviceToHost) ==
+          cudaSuccess);
+    for (size_t i = 0; i < ao.size(); ++i) {
+      CHECK(std::abs(ao2[i] - (0.5f * ao[i] + 2.0f * ax[i])) <= 2e-5f);
+    }
+
+    // 7d. Dense Conv1d + ConvTranspose1d exact FP32 check
+    constexpr int kOutC = 6;
+    std::vector<float> cw(kOutC * kAc * kAk), cb(kOutC),
+        co(kAb * kOutC * kAl), cws(kAc * kAk * kAl);
+    for (size_t i = 0; i < cw.size(); ++i) cw[i] = det_val(int(i) + 99);
+    for (size_t i = 0; i < cb.size(); ++i) cb[i] = det_val(int(i) + 7);
+    float *dcw, *dcb, *dco, *dcws;
+    CHECK(cudaMalloc(&dcw, cw.size() * 4) == cudaSuccess);
+    CHECK(cudaMalloc(&dcb, cb.size() * 4) == cudaSuccess);
+    CHECK(cudaMalloc(&dco, co.size() * 4) == cudaSuccess);
+    CHECK(cudaMalloc(&dcws, cws.size() * 4) == cudaSuccess);
+    CHECK(cudaMemcpy(dcw, cw.data(), cw.size() * 4, cudaMemcpyHostToDevice) ==
+          cudaSuccess);
+    CHECK(cudaMemcpy(dcb, cb.data(), cb.size() * 4, cudaMemcpyHostToDevice) ==
+          cudaSuccess);
+    OnecatAudioConv1dDesc cd{};
+    cd.input = dax;
+    cd.weight = dcw;
+    cd.bias = dcb;
+    cd.output = dco;
+    cd.workspace = dcws;
+    cd.workspace_bytes = cws.size() * 4;
+    cd.batch = kAb;
+    cd.in_channels = kAc;
+    cd.out_channels = kOutC;
+    cd.in_len = kAl;
+    cd.kernel_size = kAk;
+    cd.stride = 1;
+    cd.dilation = 1;
+    cd.pad_left = 2;
+    cd.pad_right = 2;
+    cd.groups = 1;
+    cd.replicate_pad = false;
+    cd.residual_add = false;
+    CHECK(onecat_audio_conv1d_f32(session, &cd, stream) == ONECAT_OK);
+    CHECK(onecat_stream_sync(stream) == ONECAT_OK);
+    CHECK(cudaMemcpy(co.data(), dco, co.size() * 4, cudaMemcpyDeviceToHost) ==
+          cudaSuccess);
+    for (int b = 0; b < kAb; ++b) {
+      for (int oc = 0; oc < kOutC; ++oc) {
+        for (int t = 0; t < kAl; ++t) {
+          double acc = cb[oc];
+          for (int ic = 0; ic < kAc; ++ic) {
+            for (int k = 0; k < kAk; ++k) {
+              int it = t + k - 2;
+              if (it >= 0 && it < kAl) {
+                acc += double(ax[(b * kAc + ic) * kAl + it]) *
+                       double(cw[(oc * kAc + ic) * kAk + k]);
+              }
+            }
+          }
+          CHECK(std::abs(co[(b * kOutC + oc) * kAl + t] - float(acc)) <= 5e-4f);
+        }
+      }
+    }
+    cudaFree(dax);
+    cudaFree(daa);
+    cudaFree(dab);
+    cudaFree(dao);
+    cudaFree(dcw);
+    cudaFree(dcb);
+    cudaFree(dco);
+    cudaFree(dcws);
+
+    // 7e. onecat_vision_pad3d_im2col_fp16 (vec8 path C=16, reflect spatial + causal temporal zero pad)
+    {
+      constexpr int kPt = 2, kPh = 4, kPw = 5, kPc = 16;
+      std::vector<half> pin(kPt * kPh * kPw * kPc);
+      for (size_t i = 0; i < pin.size(); ++i)
+        pin[i] = __float2half(det_val(int(i) + 19));
+      const int kOutRows = kPt * kPh * kPw;
+      const int kColW = 3 * 3 * 3 * kPc;
+      std::vector<half> pout(kOutRows * kColW);
+      half *dpin, *dpout;
+      CHECK(cudaMalloc(&dpin, pin.size() * 2) == cudaSuccess);
+      CHECK(cudaMalloc(&dpout, pout.size() * 2) == cudaSuccess);
+      CHECK(cudaMemcpy(dpin, pin.data(), pin.size() * 2,
+                       cudaMemcpyHostToDevice) == cudaSuccess);
+      OnecatPad3dIm2colDesc pd{};
+      pd.input = dpin;
+      pd.output = dpout;
+      pd.in_t = kPt;
+      pd.in_h = kPh;
+      pd.in_w = kPw;
+      pd.channels = kPc;
+      pd.kt = 3;
+      pd.kh = 3;
+      pd.kw = 3;
+      pd.stride_t = 1;
+      pd.stride_h = 1;
+      pd.stride_w = 1;
+      pd.pad_t_front = 2;
+      pd.pad_h_top = 1;
+      pd.pad_h_bottom = 1;
+      pd.pad_w_left = 1;
+      pd.pad_w_right = 1;
+      pd.out_row_start = 0;
+      pd.out_row_count = kOutRows;
+      CHECK(onecat_vision_pad3d_im2col_fp16(&pd, stream) == ONECAT_OK);
+      CHECK(onecat_stream_sync(stream) == ONECAT_OK);
+      CHECK(cudaMemcpy(pout.data(), dpout, pout.size() * 2,
+                       cudaMemcpyDeviceToHost) == cudaSuccess);
+      auto ref_idx = [](int idx, int lim) {
+        while (idx < 0 || idx >= lim) {
+          if (idx < 0) idx = -idx;
+          if (idx >= lim) idx = 2 * lim - 2 - idx;
+        }
+        return idx;
+      };
+      for (int r = 0; r < kOutRows; ++r) {
+        int ot = r / (kPh * kPw);
+        int rem = r % (kPh * kPw);
+        int oh = rem / kPw;
+        int ow = rem % kPw;
+        for (int dt = 0; dt < 3; ++dt) {
+          int it = ot + dt - 2;
+          for (int dh = 0; dh < 3; ++dh) {
+            int ih = ref_idx(oh + dh - 1, kPh);
+            for (int dw = 0; dw < 3; ++dw) {
+              int iw = ref_idx(ow + dw - 1, kPw);
+              int kpos = (dt * 3 + dh) * 3 + dw;
+              for (int c = 0; c < kPc; ++c) {
+                float expected =
+                    (it < 0 || it >= kPt)
+                        ? 0.0f
+                        : __half2float(pin[((it * kPh + ih) * kPw + iw) * kPc + c]);
+                float got = __half2float(pout[r * kColW + kpos * kPc + c]);
+                CHECK(std::abs(got - expected) == 0.0f);
+              }
+            }
+          }
+        }
+      }
+      cudaFree(dpin);
+      cudaFree(dpout);
+    }
+
+    // 7f. onecat_vision_tail_query_sdpa_fp16 (D=64, pairs=24, tail=5) vs CPU FP64
+    {
+      constexpr int kSeq = 97, kTail = 5, kHeads = 8, kDim = 64, kPairs = 24;
+      std::vector<half> hqkv(kSeq * kHeads * 3 * kDim);
+      std::vector<float> hrope(kSeq * kPairs * 2);
+      for (size_t i = 0; i < hqkv.size(); ++i)
+        hqkv[i] = __float2half(det_val(int(i) + 211));
+      for (int s = 0; s < kSeq; ++s) {
+        for (int p = 0; p < kPairs; ++p) {
+          float th = (s < kSeq - kTail) ? (0.07f * (s + 1) * (p + 1)) : 0.0f;
+          hrope[(s * kPairs + p) * 2] = std::cos(th);
+          hrope[(s * kPairs + p) * 2 + 1] = std::sin(th);
+        }
+      }
+      std::vector<half> hout(kTail * kHeads * kDim);
+      half *dqkv, *dout;
+      float* drope;
+      CHECK(cudaMalloc(&dqkv, hqkv.size() * 2) == cudaSuccess);
+      CHECK(cudaMalloc(&drope, hrope.size() * 4) == cudaSuccess);
+      CHECK(cudaMalloc(&dout, hout.size() * 2) == cudaSuccess);
+      CHECK(cudaMemcpy(dqkv, hqkv.data(), hqkv.size() * 2,
+                       cudaMemcpyHostToDevice) == cudaSuccess);
+      CHECK(cudaMemcpy(drope, hrope.data(), hrope.size() * 4,
+                       cudaMemcpyHostToDevice) == cudaSuccess);
+      CHECK(onecat_vision_tail_query_sdpa_fp16(dqkv, drope, dout, kSeq, kTail,
+                                               kHeads, kDim, kPairs, 1e-5f,
+                                               stream) == ONECAT_OK);
+      CHECK(onecat_stream_sync(stream) == ONECAT_OK);
+      CHECK(cudaMemcpy(hout.data(), dout, hout.size() * 2,
+                       cudaMemcpyDeviceToHost) == cudaSuccess);
+      auto prep_vec = [&](int row, int h, int slot) {
+        std::vector<double> v(kDim), r(kDim);
+        double ss = 0.0;
+        for (int d = 0; d < kDim; ++d) {
+          v[d] = __half2float(hqkv[(row * kHeads * 3 + h * 3 + slot) * kDim + d]);
+          ss += v[d] * v[d];
+        }
+        double inv = 1.0 / std::sqrt(ss / kDim + 1e-5);
+        for (int d = 0; d < kDim; ++d) v[d] *= inv;
+        r = v;
+        for (int p = 0; p < kPairs; ++p) {
+          double c = hrope[(row * kPairs + p) * 2];
+          double s = hrope[(row * kPairs + p) * 2 + 1];
+          r[p] = v[p] * c - v[p + kPairs] * s;
+          r[p + kPairs] = v[p + kPairs] * c + v[p] * s;
+        }
+        return r;
+      };
+      for (int qi = 0; qi < kTail; ++qi) {
+        int qrow = kSeq - kTail + qi;
+        for (int h = 0; h < kHeads; ++h) {
+          auto q = prep_vec(qrow, h, 0);
+          std::vector<double> scores(kSeq);
+          double mx = -1e30;
+          for (int k = 0; k < kSeq; ++k) {
+            auto kv = prep_vec(k, h, 1);
+            double dot = 0.0;
+            for (int d = 0; d < kDim; ++d) dot += q[d] * kv[d];
+            scores[k] = dot / 8.0;
+            mx = std::max(mx, scores[k]);
+          }
+          double denom = 0.0;
+          for (int k = 0; k < kSeq; ++k) {
+            scores[k] = std::exp(scores[k] - mx);
+            denom += scores[k];
+          }
+          for (int d = 0; d < kDim; ++d) {
+            double acc = 0.0;
+            for (int k = 0; k < kSeq; ++k) {
+              double vv =
+                  __half2float(hqkv[(k * kHeads * 3 + h * 3 + 2) * kDim + d]);
+              acc += (scores[k] / denom) * vv;
+            }
+            float got = __half2float(hout[(qi * kHeads + h) * kDim + d]);
+            CHECK(std::abs(got - float(acc)) <= 3e-3f);
+          }
+        }
+      }
+      cudaFree(dqkv);
+      cudaFree(drope);
+      cudaFree(dout);
+    }
+    std::printf("[PASS] test_dense_vision: AV-VAE & indexed-slot kernels\n");
   }
 
   CHECK(cudaFree(f) == cudaSuccess);

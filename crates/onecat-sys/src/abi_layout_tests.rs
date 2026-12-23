@@ -94,6 +94,11 @@ const EXPECTED_LAYOUT: &[(&str, Option<&str>, usize)] = &[
     ),
     (
         "OnecatCommSegmentRmsDesc",
+        Some("row_slots"),
+        offset_of!(ffi::OnecatCommSegmentRmsDesc, row_slots),
+    ),
+    (
+        "OnecatCommSegmentRmsDesc",
         Some("num_tokens"),
         offset_of!(ffi::OnecatCommSegmentRmsDesc, num_tokens),
     ),
@@ -11665,6 +11670,346 @@ const EXPECTED_LAYOUT: &[(&str, Option<&str>, usize)] = &[
         "OnecatTieredKvResolveDesc",
         Some("is_causal"),
         offset_of!(ffi::OnecatTieredKvResolveDesc, is_causal),
+    ),
+    (
+        "OnecatTemporalGnSiluDesc",
+        None,
+        size_of::<ffi::OnecatTemporalGnSiluDesc>(),
+    ),
+    (
+        "OnecatTemporalGnSiluDesc",
+        Some("input"),
+        offset_of!(ffi::OnecatTemporalGnSiluDesc, input),
+    ),
+    (
+        "OnecatTemporalGnSiluDesc",
+        Some("gamma"),
+        offset_of!(ffi::OnecatTemporalGnSiluDesc, gamma),
+    ),
+    (
+        "OnecatTemporalGnSiluDesc",
+        Some("beta"),
+        offset_of!(ffi::OnecatTemporalGnSiluDesc, beta),
+    ),
+    (
+        "OnecatTemporalGnSiluDesc",
+        Some("output"),
+        offset_of!(ffi::OnecatTemporalGnSiluDesc, output),
+    ),
+    (
+        "OnecatTemporalGnSiluDesc",
+        Some("num_frames"),
+        offset_of!(ffi::OnecatTemporalGnSiluDesc, num_frames),
+    ),
+    (
+        "OnecatTemporalGnSiluDesc",
+        Some("spatial_size"),
+        offset_of!(ffi::OnecatTemporalGnSiluDesc, spatial_size),
+    ),
+    (
+        "OnecatTemporalGnSiluDesc",
+        Some("channels"),
+        offset_of!(ffi::OnecatTemporalGnSiluDesc, channels),
+    ),
+    (
+        "OnecatTemporalGnSiluDesc",
+        Some("num_groups"),
+        offset_of!(ffi::OnecatTemporalGnSiluDesc, num_groups),
+    ),
+    (
+        "OnecatTemporalGnSiluDesc",
+        Some("eps"),
+        offset_of!(ffi::OnecatTemporalGnSiluDesc, eps),
+    ),
+    (
+        "OnecatTemporalGnSiluDesc",
+        Some("apply_silu"),
+        offset_of!(ffi::OnecatTemporalGnSiluDesc, apply_silu),
+    ),
+    (
+        "OnecatPad3dIm2colDesc",
+        None,
+        size_of::<ffi::OnecatPad3dIm2colDesc>(),
+    ),
+    (
+        "OnecatPad3dIm2colDesc",
+        Some("input"),
+        offset_of!(ffi::OnecatPad3dIm2colDesc, input),
+    ),
+    (
+        "OnecatPad3dIm2colDesc",
+        Some("output"),
+        offset_of!(ffi::OnecatPad3dIm2colDesc, output),
+    ),
+    (
+        "OnecatPad3dIm2colDesc",
+        Some("in_t"),
+        offset_of!(ffi::OnecatPad3dIm2colDesc, in_t),
+    ),
+    (
+        "OnecatPad3dIm2colDesc",
+        Some("in_h"),
+        offset_of!(ffi::OnecatPad3dIm2colDesc, in_h),
+    ),
+    (
+        "OnecatPad3dIm2colDesc",
+        Some("in_w"),
+        offset_of!(ffi::OnecatPad3dIm2colDesc, in_w),
+    ),
+    (
+        "OnecatPad3dIm2colDesc",
+        Some("channels"),
+        offset_of!(ffi::OnecatPad3dIm2colDesc, channels),
+    ),
+    (
+        "OnecatPad3dIm2colDesc",
+        Some("kt"),
+        offset_of!(ffi::OnecatPad3dIm2colDesc, kt),
+    ),
+    (
+        "OnecatPad3dIm2colDesc",
+        Some("kh"),
+        offset_of!(ffi::OnecatPad3dIm2colDesc, kh),
+    ),
+    (
+        "OnecatPad3dIm2colDesc",
+        Some("kw"),
+        offset_of!(ffi::OnecatPad3dIm2colDesc, kw),
+    ),
+    (
+        "OnecatPad3dIm2colDesc",
+        Some("stride_t"),
+        offset_of!(ffi::OnecatPad3dIm2colDesc, stride_t),
+    ),
+    (
+        "OnecatPad3dIm2colDesc",
+        Some("stride_h"),
+        offset_of!(ffi::OnecatPad3dIm2colDesc, stride_h),
+    ),
+    (
+        "OnecatPad3dIm2colDesc",
+        Some("stride_w"),
+        offset_of!(ffi::OnecatPad3dIm2colDesc, stride_w),
+    ),
+    (
+        "OnecatPad3dIm2colDesc",
+        Some("pad_t_front"),
+        offset_of!(ffi::OnecatPad3dIm2colDesc, pad_t_front),
+    ),
+    (
+        "OnecatPad3dIm2colDesc",
+        Some("pad_h_top"),
+        offset_of!(ffi::OnecatPad3dIm2colDesc, pad_h_top),
+    ),
+    (
+        "OnecatPad3dIm2colDesc",
+        Some("pad_h_bottom"),
+        offset_of!(ffi::OnecatPad3dIm2colDesc, pad_h_bottom),
+    ),
+    (
+        "OnecatPad3dIm2colDesc",
+        Some("pad_w_left"),
+        offset_of!(ffi::OnecatPad3dIm2colDesc, pad_w_left),
+    ),
+    (
+        "OnecatPad3dIm2colDesc",
+        Some("pad_w_right"),
+        offset_of!(ffi::OnecatPad3dIm2colDesc, pad_w_right),
+    ),
+    (
+        "OnecatPad3dIm2colDesc",
+        Some("out_row_start"),
+        offset_of!(ffi::OnecatPad3dIm2colDesc, out_row_start),
+    ),
+    (
+        "OnecatPad3dIm2colDesc",
+        Some("out_row_count"),
+        offset_of!(ffi::OnecatPad3dIm2colDesc, out_row_count),
+    ),
+    (
+        "OnecatAudioConv1dDesc",
+        None,
+        size_of::<ffi::OnecatAudioConv1dDesc>(),
+    ),
+    (
+        "OnecatAudioConv1dDesc",
+        Some("input"),
+        offset_of!(ffi::OnecatAudioConv1dDesc, input),
+    ),
+    (
+        "OnecatAudioConv1dDesc",
+        Some("weight"),
+        offset_of!(ffi::OnecatAudioConv1dDesc, weight),
+    ),
+    (
+        "OnecatAudioConv1dDesc",
+        Some("bias"),
+        offset_of!(ffi::OnecatAudioConv1dDesc, bias),
+    ),
+    (
+        "OnecatAudioConv1dDesc",
+        Some("output"),
+        offset_of!(ffi::OnecatAudioConv1dDesc, output),
+    ),
+    (
+        "OnecatAudioConv1dDesc",
+        Some("workspace"),
+        offset_of!(ffi::OnecatAudioConv1dDesc, workspace),
+    ),
+    (
+        "OnecatAudioConv1dDesc",
+        Some("workspace_bytes"),
+        offset_of!(ffi::OnecatAudioConv1dDesc, workspace_bytes),
+    ),
+    (
+        "OnecatAudioConv1dDesc",
+        Some("batch"),
+        offset_of!(ffi::OnecatAudioConv1dDesc, batch),
+    ),
+    (
+        "OnecatAudioConv1dDesc",
+        Some("in_channels"),
+        offset_of!(ffi::OnecatAudioConv1dDesc, in_channels),
+    ),
+    (
+        "OnecatAudioConv1dDesc",
+        Some("out_channels"),
+        offset_of!(ffi::OnecatAudioConv1dDesc, out_channels),
+    ),
+    (
+        "OnecatAudioConv1dDesc",
+        Some("in_len"),
+        offset_of!(ffi::OnecatAudioConv1dDesc, in_len),
+    ),
+    (
+        "OnecatAudioConv1dDesc",
+        Some("kernel_size"),
+        offset_of!(ffi::OnecatAudioConv1dDesc, kernel_size),
+    ),
+    (
+        "OnecatAudioConv1dDesc",
+        Some("stride"),
+        offset_of!(ffi::OnecatAudioConv1dDesc, stride),
+    ),
+    (
+        "OnecatAudioConv1dDesc",
+        Some("dilation"),
+        offset_of!(ffi::OnecatAudioConv1dDesc, dilation),
+    ),
+    (
+        "OnecatAudioConv1dDesc",
+        Some("pad_left"),
+        offset_of!(ffi::OnecatAudioConv1dDesc, pad_left),
+    ),
+    (
+        "OnecatAudioConv1dDesc",
+        Some("pad_right"),
+        offset_of!(ffi::OnecatAudioConv1dDesc, pad_right),
+    ),
+    (
+        "OnecatAudioConv1dDesc",
+        Some("groups"),
+        offset_of!(ffi::OnecatAudioConv1dDesc, groups),
+    ),
+    (
+        "OnecatAudioConv1dDesc",
+        Some("replicate_pad"),
+        offset_of!(ffi::OnecatAudioConv1dDesc, replicate_pad),
+    ),
+    (
+        "OnecatAudioConv1dDesc",
+        Some("residual_add"),
+        offset_of!(ffi::OnecatAudioConv1dDesc, residual_add),
+    ),
+    (
+        "OnecatAudioConvTranspose1dDesc",
+        None,
+        size_of::<ffi::OnecatAudioConvTranspose1dDesc>(),
+    ),
+    (
+        "OnecatAudioConvTranspose1dDesc",
+        Some("input"),
+        offset_of!(ffi::OnecatAudioConvTranspose1dDesc, input),
+    ),
+    (
+        "OnecatAudioConvTranspose1dDesc",
+        Some("weight"),
+        offset_of!(ffi::OnecatAudioConvTranspose1dDesc, weight),
+    ),
+    (
+        "OnecatAudioConvTranspose1dDesc",
+        Some("bias"),
+        offset_of!(ffi::OnecatAudioConvTranspose1dDesc, bias),
+    ),
+    (
+        "OnecatAudioConvTranspose1dDesc",
+        Some("output"),
+        offset_of!(ffi::OnecatAudioConvTranspose1dDesc, output),
+    ),
+    (
+        "OnecatAudioConvTranspose1dDesc",
+        Some("workspace"),
+        offset_of!(ffi::OnecatAudioConvTranspose1dDesc, workspace),
+    ),
+    (
+        "OnecatAudioConvTranspose1dDesc",
+        Some("workspace_bytes"),
+        offset_of!(ffi::OnecatAudioConvTranspose1dDesc, workspace_bytes),
+    ),
+    (
+        "OnecatAudioConvTranspose1dDesc",
+        Some("batch"),
+        offset_of!(ffi::OnecatAudioConvTranspose1dDesc, batch),
+    ),
+    (
+        "OnecatAudioConvTranspose1dDesc",
+        Some("in_channels"),
+        offset_of!(ffi::OnecatAudioConvTranspose1dDesc, in_channels),
+    ),
+    (
+        "OnecatAudioConvTranspose1dDesc",
+        Some("out_channels"),
+        offset_of!(ffi::OnecatAudioConvTranspose1dDesc, out_channels),
+    ),
+    (
+        "OnecatAudioConvTranspose1dDesc",
+        Some("in_len"),
+        offset_of!(ffi::OnecatAudioConvTranspose1dDesc, in_len),
+    ),
+    (
+        "OnecatAudioConvTranspose1dDesc",
+        Some("kernel_size"),
+        offset_of!(ffi::OnecatAudioConvTranspose1dDesc, kernel_size),
+    ),
+    (
+        "OnecatAudioConvTranspose1dDesc",
+        Some("stride"),
+        offset_of!(ffi::OnecatAudioConvTranspose1dDesc, stride),
+    ),
+    (
+        "OnecatAudioConvTranspose1dDesc",
+        Some("pad_left"),
+        offset_of!(ffi::OnecatAudioConvTranspose1dDesc, pad_left),
+    ),
+    (
+        "OnecatAudioConvTranspose1dDesc",
+        Some("pad_right"),
+        offset_of!(ffi::OnecatAudioConvTranspose1dDesc, pad_right),
+    ),
+    (
+        "OnecatAudioConvTranspose1dDesc",
+        Some("pre_replicate_pad"),
+        offset_of!(ffi::OnecatAudioConvTranspose1dDesc, pre_replicate_pad),
+    ),
+    (
+        "OnecatAudioConvTranspose1dDesc",
+        Some("groups"),
+        offset_of!(ffi::OnecatAudioConvTranspose1dDesc, groups),
+    ),
+    (
+        "OnecatAudioConvTranspose1dDesc",
+        Some("output_scale"),
+        offset_of!(ffi::OnecatAudioConvTranspose1dDesc, output_scale),
     ),
 ];
 

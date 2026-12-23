@@ -115,8 +115,8 @@ int main() {
     return 1;
   }
 
-  if (num_structs != 146u) {
-    std::fprintf(stderr, "[FAIL] expected 146 guarded ABI structs, got %zu\n",
+  if (num_structs != 150u) {
+    std::fprintf(stderr, "[FAIL] expected 150 guarded ABI structs, got %zu\n",
                  num_structs);
     return 1;
   }
@@ -168,6 +168,10 @@ int main() {
       "OnecatTieredKvLayerDesc",
       "OnecatTieredKvWriteDesc",
       "OnecatTieredKvResolveDesc",
+      "OnecatTemporalGnSiluDesc",
+      "OnecatPad3dIm2colDesc",
+      "OnecatAudioConv1dDesc",
+      "OnecatAudioConvTranspose1dDesc",
   };
   for (const char* req : kRequiredStructs) {
     if (seen_structs.find(req) == seen_structs.end()) {
@@ -188,7 +192,7 @@ int main() {
                     offsetof(OnecatMoeSkinnyW2Desc, top_k),
                 "OnecatMoeSkinnyW2Desc::num_experts must follow top_k");
   static_assert(sizeof(OnecatCommRmsNormDesc) > 0, "empty desc");
-  static_assert(sizeof(OnecatCommSegmentRmsDesc) == 64,
+  static_assert(sizeof(OnecatCommSegmentRmsDesc) == 72,
                 "OnecatCommSegmentRmsDesc size");
   static_assert(sizeof(OnecatCommSandwichNormDesc) == 64,
                 "OnecatCommSandwichNormDesc size");
@@ -217,6 +221,10 @@ int main() {
                     offsetof(OnecatGdnVerify3In1Desc, out_k16),
                 "OnecatGdnVerify3In1Desc::o_f32_scratch must follow out_k16");
   static_assert(sizeof(OnecatVisionSdpaDesc) > 0, "empty desc");
+  static_assert(sizeof(OnecatTemporalGnSiluDesc) > 0, "empty desc");
+  static_assert(sizeof(OnecatPad3dIm2colDesc) > 0, "empty desc");
+  static_assert(sizeof(OnecatAudioConv1dDesc) > 0, "empty desc");
+  static_assert(sizeof(OnecatAudioConvTranspose1dDesc) > 0, "empty desc");
 
   std::printf(
       "[PASS] test_abi_layout: verified %zu ABI structs "
