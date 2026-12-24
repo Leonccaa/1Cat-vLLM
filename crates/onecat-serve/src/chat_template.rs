@@ -512,7 +512,8 @@ impl ChatTemplateRenderer {
                 return (text, Some(order));
             }
             TemplateFamily::Mistral5 => {
-                return (render_mistral5_chat(messages, opts), None);
+                let (text, order) = render_mistral5_chat(messages, opts);
+                return (text, Some(order));
             }
             TemplateFamily::MuseGlimmer => {
                 return (render_muse_glimmer_chat(messages, opts), None);
