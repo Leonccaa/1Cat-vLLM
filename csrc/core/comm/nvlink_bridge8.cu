@@ -248,13 +248,15 @@ __global__ __launch_bounds__(256, 2) void p2p_bridge8_rs_ag_kernel(
     uint4* b2 = reinterpret_cast<uint4*>(tbl->stage_in[slot][ip2]) + self_off;
     uint4* b3 = reinterpret_cast<uint4*>(tbl->stage_in[slot][ip3]) + self_off;
     const uint32_t lmin = vc >> 2;
-    for (uint32_t k = static_cast<uint32_t>(tid); k < lmin;
-         k += static_cast<uint32_t>(stride)) {
-      st_cg_v4_u32(b1 + k, src_v[sb1 + k]);
-      st_cg_v4_u32(b2 + k, src_v[sb2 + k]);
-      st_cg_v4_u32(b3 + k, src_v[sb3 + k]);
+    uint32_t last = static_cast<uint32_t>(tid);
+    for (; last < lmin; last += static_cast<uint32_t>(stride)) {
+      st_cg_v4_u32(b1 + last, src_v[sb1 + last]);
+      st_cg_v4_u32(b2 + last, src_v[sb2 + last]);
+      st_cg_v4_u32(b3 + last, src_v[sb3 + last]);
     }
-    if (tid == 0) {
+    // A slice's odd last vector belongs to the block that sums it on the peer: a
+    // block waits for the same block of its peers only.
+    if (last == lmin) {
       if (se1 - sb1 > lmin) st_cg_v4_u32(b1 + lmin, src_v[sb1 + lmin]);
       if (se2 - sb2 > lmin) st_cg_v4_u32(b2 + lmin, src_v[sb2 + lmin]);
       if (se3 - sb3 > lmin) st_cg_v4_u32(b3 + lmin, src_v[sb3 + lmin]);
@@ -396,7 +398,7 @@ __global__ __launch_bounds__(256, 2) void p2p_bridge8_rs_ag_kernel(
       dst_v[sb2 + k] = ld_global_cv_v4_u32(r2 + k);
       dst_v[sb3 + k] = ld_global_cv_v4_u32(r3 + k);
     }
-    if (tid == 0) {
+    if (last == lmin) {
       if (se1 - sb1 > lmin) dst_v[sb1 + lmin] = ld_global_cv_v4_u32(r1 + lmin);
       if (se2 - sb2 > lmin) dst_v[sb2 + lmin] = ld_global_cv_v4_u32(r2 + lmin);
       if (se3 - sb3 > lmin) dst_v[sb3 + lmin] = ld_global_cv_v4_u32(r3 + lmin);
