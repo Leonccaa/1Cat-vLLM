@@ -526,10 +526,7 @@ fn a_second_restore_can_finish_while_a_shared_one_drains() {
     s.hostkv_batch_sent();
     let first = pair[0].take().unwrap();
     assert_eq!(first.indices.len(), 2);
-    assert_eq!(
-        stats(&s).restore.copy.in_flight as usize,
-        onecat_hostkv::prefix::COPY_DEPTH
-    );
+    assert_eq!(stats(&s).restore.copy.in_flight, 2);
     a.0.cancel();
     s.evict_cancelled();
     for rank in 0..3 {
@@ -537,11 +534,6 @@ fn a_second_restore_can_finish_while_a_shared_one_drains() {
     }
     peer.0.cancel();
     s.evict_cancelled();
-    if onecat_hostkv::prefix::COPY_DEPTH == 1 {
-        assert!(pair[1].is_none());
-        assert_eq!(vote(&mut s, &first, 3, true), Some(false));
-        pair[1] = s.hostkv_next_restore().unwrap();
-    }
     let other = pair[1].take().unwrap();
     assert_eq!(other.indices.len(), 3);
     for rank in 0..4 {
@@ -550,9 +542,7 @@ fn a_second_restore_can_finish_while_a_shared_one_drains() {
     let work = step(&mut s, 5);
     assert_eq!(work.input.positions, [48]);
     commit(&mut s, &work, EOS);
-    if onecat_hostkv::prefix::COPY_DEPTH == 2 {
-        assert_eq!(vote(&mut s, &first, 3, true), Some(false));
-    }
+    assert_eq!(vote(&mut s, &first, 3, true), Some(false));
     let st = stats(&s);
     assert_eq!(
         (st.restore.copy.submitted, st.restore.published, st.pending),

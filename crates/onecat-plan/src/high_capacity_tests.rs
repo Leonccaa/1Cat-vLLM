@@ -209,18 +209,11 @@ fn verify_can_trim_the_unallocated_store_but_keeps_the_mapped_history() {
     }
 }
 
-/// `--hostkv-ram-gb 0.2873999550938606 --max-context 8192 --max-concurrency 1` leaves room for
-/// one block and its state, to the byte.
-// Extra descriptors come out of the optional history budget. Keep
-// exact byte checks for both builds, including the one-byte cutoff.
-const fn by_depth<T: Copy>(one: T, two: T) -> T {
-    [one, two][onecat_hostkv::prefix::COPY_DEPTH - 1]
-}
-
+// The budget fits one block and its state with no byte to spare.
 #[test]
 fn ram_below_the_first_endpoint_plans_no_payload_and_the_same_active_blocks() {
     const FIRST: u64 = QFN_STATE + 16_384;
-    const RAM: u64 = 4 * by_depth(77_148_338, 78_237_874);
+    const RAM: u64 = 4 * 78_237_874;
     let base = qfn_layout(4, false);
     let shape = Shape {
         context: 8192,
@@ -238,10 +231,7 @@ fn ram_below_the_first_endpoint_plans_no_payload_and_the_same_active_blocks() {
 
     let full = fit(RAM, CHECKPOINT, None);
     assert_eq!(full.host_arena_bytes_per_rank, 46_649_344);
-    assert_eq!(
-        layout.snapshot_metadata(FIRST, CHECKPOINT),
-        by_depth(1_417_394, 2_506_930)
-    );
+    assert_eq!(layout.snapshot_metadata(FIRST, CHECKPOINT), 2_506_930);
     let short = fit(RAM - 1, CHECKPOINT, None);
     for phase in [HostKvFit::Load, HostKvFit::Wake, HostKvFit::Verify] {
         assert_eq!(
@@ -303,18 +293,18 @@ fn qfn_tp4_512k_144_gib_sizes_snapshots_for_all_mapped_pages() {
             8192,
             0,
             36_860,
-            by_depth(159_749, 159_734),
-            by_depth(34_054_717_728, 34_051_521_888),
-            by_depth(4_543_938_560, 4_543_467_520),
+            159_734,
+            34_051_521_888,
+            4_543_467_520,
             14_039_646_208,
         ),
         (
             4096,
             64,
             154_063,
-            by_depth(281_940, 281_913),
-            by_depth(30_532_866_944, 30_529_936_576),
-            by_depth(8_029_614_080, 8_028_880_896),
+            281_913,
+            30_529_936_576,
+            8_028_880_896,
             7_169_376_256,
         ),
     ] {
@@ -353,9 +343,9 @@ fn qfn_tp4_512k_144_gib_sizes_snapshots_for_all_mapped_pages() {
         // These caps used to reject even C1. The full active request still fits,
         // along with a shorter checkpoint but not the full-length snapshot.
         let (gib, short_cap) = if scale == 0 {
-            (14, by_depth(236_814_336, 233_172_992))
+            (14, 233_172_992)
         } else {
-            (8, by_depth(342_712_320, 339_070_976))
+            (8, 339_070_976)
         };
         let low = Limits {
             max_requests: 1,
@@ -413,26 +403,26 @@ fn the_directory_comes_out_of_the_snapshots_and_never_out_of_b() {
             false,
             262_144,
             131_072,
-            by_depth(634_249_216, 630_751_232),
-            by_depth(41_687_768, 45_185_450),
+            630_751_232,
+            45_185_450,
         ),
         (
             36 << 30,
             16,
             false,
             524_288,
-            by_depth(339_617, 339_584),
-            by_depth(1_775_988_736, 1_775_943_680),
-            by_depth(100_819_172, 104_487_092),
+            339_584,
+            1_775_943_680,
+            104_487_092,
         ),
         (
             36 << 30,
             16,
             true,
             524_288,
-            by_depth(339_580, 339_547),
-            by_depth(1_775_849_472, 1_775_755_264),
-            by_depth(100_812_582, 104_477_080),
+            339_547,
+            1_775_755_264,
+            104_477_080,
         ),
         // Just the active requests: nothing is left to save prefixes.
         (floor, 8, false, 262_144, 131_072, 0, 0),

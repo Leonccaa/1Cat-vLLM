@@ -33,14 +33,12 @@ impl History {
         if self.unpublished().next().is_none() {
             return true;
         }
-        if COPY_DEPTH == 1
-            || self.saving.iter().any(|s| {
-                keys.last() == Some(&s.key)
-                    || keys
-                        .get(s.shared)
-                        .is_some_and(|k| s.endpoint.keys.get(s.shared) == Some(k))
-            })
-        {
+        if self.saving.iter().any(|s| {
+            keys.last() == Some(&s.key)
+                || keys
+                    .get(s.shared)
+                    .is_some_and(|k| s.endpoint.keys.get(s.shared) == Some(k))
+        }) {
             return false;
         }
         let known = first_failing(keys.len(), |i| self.records.contains_key(&keys[i]));

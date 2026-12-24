@@ -528,18 +528,16 @@ fn a_lane_job_that_gives_way_leaves_its_save_alone() {
 }
 
 #[test]
-fn only_the_conflicting_save_waits_for_a_yielded_restore_in_a_wider_window() {
+fn only_the_conflicting_save_waits_for_a_yielded_restore() {
     let mut t = Yielded::new();
     let mut batches = [None, None];
     t.s.hostkv_poll_saves(&mut batches);
-    let mut issued = batches.into_iter().flatten();
-    if onecat_hostkv::prefix::COPY_DEPTH == 2 {
-        let other = issued.next().unwrap();
-        assert_eq!(other.indices.len(), 1);
-        finish(&mut t.s, &other, 2);
-        assert_eq!(history(&mut t.s).longest(t.keys[1].as_slice()), Some(1));
-    }
-    assert!(issued.next().is_none());
+    let [Some(other), None] = batches else {
+        panic!("expected only the independent save");
+    };
+    assert_eq!(other.indices.len(), 1);
+    finish(&mut t.s, &other, 2);
+    assert_eq!(history(&mut t.s).longest(t.keys[1].as_slice()), Some(1));
     t.drain_restore();
     t.save_next(0);
 }

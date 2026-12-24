@@ -218,21 +218,13 @@ fn a_second_save_can_publish_while_the_first_waits_for_a_rank() {
     let first = rig.copy(0, Direction::Save, 2);
     let last = rig.copy(1, Direction::Save, 2);
     copied(first, Direction::Save, 7);
-    let mut last = Some(last);
-    if onecat_hostkv::prefix::COPY_DEPTH == 1 {
-        let st = published(&rig, |st| st.save.copy.copied_bytes == 7);
-        assert_eq!((st.save.queued, st.ram_endpoints), (1, 0));
-        copied(last.take().unwrap(), Direction::Save, 8);
-    }
     for rank in 0..2 {
         copied(rig.copy(rank, Direction::Save, 3), Direction::Save, 11);
     }
-    if let Some(last) = last {
-        let st = published(&rig, |st| st.ram_endpoints == 1);
-        assert_eq!((st.indexed_blocks, st.pending), (3, 1));
-        assert_eq!(st.active_kv_bytes, 2 * PAGE_BYTES);
-        copied(last, Direction::Save, 8);
-    }
+    let st = published(&rig, |st| st.ram_endpoints == 1);
+    assert_eq!((st.indexed_blocks, st.pending), (3, 1));
+    assert_eq!(st.active_kv_bytes, 2 * PAGE_BYTES);
+    copied(last, Direction::Save, 8);
     let st = published(&rig, |st| st.ram_endpoints == 2);
     assert_eq!(
         (st.save.copy.copied_bytes, st.save.copy.peak_batch_bytes),

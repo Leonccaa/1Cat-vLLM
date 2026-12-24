@@ -5,8 +5,9 @@
 mod batches;
 mod retention;
 mod segment;
-/// The measured baseline has one outstanding copy per direction.
-pub const COPY_DEPTH: usize = 1 + cfg!(feature = "two-batches") as usize;
+
+/// Maximum in-flight batches per direction on the existing rank workers.
+pub const COPY_DEPTH: usize = 2;
 
 pub use retention::Checkpoint;
 pub use segment::StateSegment;

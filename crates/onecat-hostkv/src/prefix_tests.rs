@@ -699,11 +699,7 @@ fn every_active_block_gets_a_page_whatever_the_copies_keep() {
                 let owner = b % dcp;
                 assert!(local < 0 || h.release(Page { owner, local }));
             };
-            let slot = if COPY_DEPTH == 1 {
-                0
-            } else {
-                2 * rand(COPY_DEPTH)
-            };
+            let slot = 2 * rand(COPY_DEPTH);
             match rand(8) {
                 0..=3 => {
                     let b = rand(BLOCKS);
@@ -790,6 +786,5 @@ fn every_active_block_gets_a_page_whatever_the_copies_keep() {
 #[path = "prefix/retention_tests.rs"]
 mod retention;
 
-#[cfg(feature = "two-batches")]
 #[path = "prefix/batches_tests.rs"]
 mod batches;
