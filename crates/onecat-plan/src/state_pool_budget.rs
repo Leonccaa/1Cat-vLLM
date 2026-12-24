@@ -180,14 +180,40 @@ pub fn compute_unified_prefix_state_slots(
     (slots, (slots as u64).saturating_mul(slot_bytes))
 }
 
-/// Probes container-aware (cgroup v2) and host (`/proc/meminfo`) available RAM in bytes,
-/// deducting OS headroom and weight/PLE mmap page-cache reserve so pinned L2 slabs never
-/// evict PLE tables or trigger the host OOM killer.
+/// Probes container-aware (cgroup v2), `RLIMIT_MEMLOCK` (`/proc/self/limits`), and host
+/// (`/proc/meminfo`) available RAM in bytes, deducting OS headroom and weight/PLE mmap
+/// page-cache reserve so pinned L2 slabs never evict PLE tables or fail `cudaHostRegister`.
 pub fn probe_safe_host_ram_bytes(estimated_weights_bytes: u64, has_ple_mmap: bool) -> u64 {
     let Some((total_ram, avail_ram)) = read_linux_ram_bounds() else {
         return 0;
     };
-    compute_safe_host_ram_bytes(total_ram, avail_ram, estimated_weights_bytes, has_ple_mmap)
+    let ram_safe =
+        compute_safe_host_ram_bytes(total_ram, avail_ram, estimated_weights_bytes, has_ple_mmap);
+    match read_linux_memlock_limit_bytes() {
+        // Reserve 25% of finite `RLIMIT_MEMLOCK` for CUDA/NCCL/IB/pinned I/O buffers.
+        Some(limit) => ram_safe.min((limit / 4).saturating_mul(3)),
+        None => ram_safe,
+    }
+}
+
+/// Reads the soft `RLIMIT_MEMLOCK` limit (`Max locked memory`) from `/proc/self/limits` in pure
+/// safe Rust (zero `unsafe`). Returns `None` when unlimited or unavailable.
+pub fn read_linux_memlock_limit_bytes() -> Option<u64> {
+    let limits = fs::read_to_string("/proc/self/limits").ok()?;
+    parse_memlock_limit_from_proc_limits(&limits)
+}
+
+pub(crate) fn parse_memlock_limit_from_proc_limits(proc_limits: &str) -> Option<u64> {
+    for line in proc_limits.lines() {
+        if let Some(rest) = line.strip_prefix("Max locked memory") {
+            let soft = rest.split_whitespace().next()?;
+            if soft.eq_ignore_ascii_case("unlimited") {
+                return None;
+            }
+            return soft.parse::<u64>().ok();
+        }
+    }
+    None
 }
 
 /// Pure deterministic safe-host-RAM formula shared by live probing and unit tests.
@@ -466,6 +492,20 @@ mod tests {
         let (dsv41, _) =
             compute_unified_prefix_state_slots(true, 1_536 * 1024, 10 * GIB, 64, 4 * GIB, 0.50);
         assert_eq!(dsv41, MAX_L1_SMALL_STATE_SLOTS);
+    }
+
+    #[test]
+    fn parse_proc_limits_memlock_handles_numeric_and_unlimited() {
+        let unlimited = "Limit                     Soft Limit           Hard Limit           Units\n\
+                         Max locked memory         unlimited            unlimited            bytes\n";
+        assert_eq!(parse_memlock_limit_from_proc_limits(unlimited), None);
+
+        let tight = "Limit                     Soft Limit           Hard Limit           Units\n\
+                     Max locked memory         67108864             67108864             bytes\n";
+        assert_eq!(
+            parse_memlock_limit_from_proc_limits(tight),
+            Some(67_108_864)
+        );
     }
 
     #[test]

@@ -343,6 +343,7 @@ fn rsi_0048_and_0049_full_formatted_bench_report_preserves_verify_ci_parser() {
         kv_full_ctx_slots: 3,
         usable_gdn_slots: 16,
         prefix_gdn_slots: 12,
+        has_recurrent_prefix_state: true,
         ..ResidentKvSummary::default()
     };
     let (kv1, kv2) = format_kv_startup_lines(&kv);

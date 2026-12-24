@@ -20,7 +20,7 @@ use onecat_ops::mem as ops_mem;
 use onecat_ops::{Event, HostMutPtr, HostPtr, OnecatStream, PinnedBuf, Session, Stream};
 use onecat_plan::{ModelConfig, SM70ExecutionPlan};
 use std::sync::mpsc::{Receiver, sync_channel};
-use tracing::info;
+use tracing::{info, warn};
 
 const TARGET_CHUNK_BYTES: usize = 128 * 1024 * 1024;
 const MIN_SLOTS_PER_CHUNK: usize = 4;
@@ -106,13 +106,47 @@ impl<T: Send + 'static> ChunkFeeder<T> {
     }
 }
 
+/// Host memory chunk for `HostStateSlab`: prefers prefaulted pinned RAM, and degrades
+/// cleanly to pageable heap RAM when `RLIMIT_MEMLOCK` or host pin quota is exhausted mid-run
+/// (`[V-P0-2]`), so L2 caching never kills an active serving engine.
+enum HostChunkBuf {
+    Pinned(PinnedBuf<u8>),
+    Pageable(Vec<u8>),
+}
+
+impl HostChunkBuf {
+    #[inline]
+    fn as_host_mut_ptr(&mut self) -> HostMutPtr {
+        match self {
+            Self::Pinned(b) => b.as_host_mut_ptr(),
+            Self::Pageable(v) => HostMutPtr::from_mut_slice(v),
+        }
+    }
+
+    #[inline]
+    fn as_host_ptr(&self) -> HostPtr {
+        match self {
+            Self::Pinned(b) => b.as_host_ptr(),
+            Self::Pageable(v) => HostPtr::from_slice(v),
+        }
+    }
+
+    #[inline]
+    fn as_slice(&self) -> &[u8] {
+        match self {
+            Self::Pinned(b) => b,
+            Self::Pageable(v) => v,
+        }
+    }
+}
+
 /// Per-rank bounded, chunked, lazy-pinned L2 CPU host slab for Premix decoupled prefix states.
 pub(super) struct HostStateSlab {
     slot_bytes: usize,
     max_slots: usize,
     slots_per_chunk: usize,
-    chunks: Vec<Option<PinnedBuf<u8>>>,
-    feeder: ChunkFeeder<PinnedBuf<u8>>,
+    chunks: Vec<Option<HostChunkBuf>>,
+    feeder: ChunkFeeder<HostChunkBuf>,
     dma_stream: Stream,
     compute_ready_ev: Event,
     dma_done_ev: Event,
@@ -166,7 +200,18 @@ impl HostStateSlab {
         let device_id = sess.device_id();
         let feeder = ChunkFeeder::start(format!("state-pin-{rank}"), num_chunks, move || {
             let _numa = NumaInterleaveGuard::enter();
-            PinnedBuf::prefaulted(device_id, chunk_bytes)
+            match PinnedBuf::prefaulted(device_id, chunk_bytes) {
+                Ok(buf) => Ok(HostChunkBuf::Pinned(buf)),
+                Err(e) => {
+                    warn!(
+                        rank,
+                        chunk_mb = chunk_bytes / (1024 * 1024),
+                        error = %e,
+                        "HostStateSlab pinned alloc failed (check ulimit -l); degrading chunk to pageable host RAM"
+                    );
+                    Ok(HostChunkBuf::Pageable(vec![0u8; chunk_bytes]))
+                }
+            }
         })?;
         Ok(Some(Self {
             slot_bytes,
@@ -259,7 +304,7 @@ impl HostStateSlab {
             )
         })?;
         let off = in_chunk * self.slot_bytes;
-        dst[..self.slot_bytes].copy_from_slice(&chunk[off..off + self.slot_bytes]);
+        dst[..self.slot_bytes].copy_from_slice(&chunk.as_slice()[off..off + self.slot_bytes]);
         Ok(())
     }
 

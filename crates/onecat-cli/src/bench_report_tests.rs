@@ -158,6 +158,7 @@ fn rsi_0073_kv_startup_lines_report_hybrid_gdn_warm_prefix_ceiling() {
         kv_full_ctx_slots: 1,
         usable_gdn_slots: 64,
         prefix_gdn_slots: 32,
+        has_recurrent_prefix_state: true,
         ..ResidentKvSummary::default()
     };
     let (_, kv2) = format_kv_startup_lines(&kv);

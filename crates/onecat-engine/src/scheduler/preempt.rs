@@ -62,9 +62,11 @@ impl ContinuousScheduler {
             self.unpin_hybrid_hash(pin_hash);
         }
         self.kv_pool.free_sequence(seq_id);
+        self.fail_pending_pd_hold(seq_id, "KV pool exhausted for sole running sequence");
         self.adaptive_spec.remove_seq(seq_id);
         self.release_gdn_slot(victim.gdn_slot);
         self.release_mtp_slot(victim.mtp_slot);
+        self.promote_prefix_leader_followers(seq_id);
         let (prompt_tokens, cached_tokens, text_delta) = self.detok_states.remove(&seq_id).map_or(
             (victim.req.prompt_tokens.len(), 0, String::new()),
             |d| {
@@ -110,6 +112,7 @@ impl ContinuousScheduler {
                 });
             self.release_gdn_slot(seq.gdn_slot);
             self.release_mtp_slot(seq.mtp_slot);
+            self.promote_prefix_leader_followers(seq.req.id);
             let _ = seq.req.tx.send(TokenOutput {
                 token_id: -1,
                 text_delta,

@@ -208,11 +208,11 @@ impl ModelRunner for Gemma4Rank {
 
     #[inline]
     fn usable_gdn_slots(&self) -> usize {
-        if let Some(ref mtp) = self.gemma4_mtp {
-            mtp.max_batch
-        } else if let Some(ref d) = self.ngram_drafter {
+        if let Some(ref d) = self.ngram_drafter {
             self.max_batch + 2 + d.max_batch() * (d.steps() + 1)
         } else {
+            // Gemma 4 has no recurrent GDN slots; Q-only MTP caps draft batches internally via
+            // `mtp_max_batch` without artificially throttling scheduler admission (`max_batch`).
             self.max_batch
         }
     }

@@ -735,6 +735,13 @@ impl ModelRunner for Qwen4MoeRank {
         comm: Option<&Comm>,
         stream: OnecatStream,
     ) -> Result<()> {
+        self.lm_head
+            .reconcile_optional_packs_lockstep(sess, comm, stream)?;
+        if let Some(ref mut mtp) = self.mtp
+            && let Some(ref mut own) = mtp.own_lm_head
+        {
+            own.reconcile_optional_packs_lockstep(sess, comm, stream)?;
+        }
         let sh = &self.shared;
         if sh.use_hc
             && sh.tp_size == 4

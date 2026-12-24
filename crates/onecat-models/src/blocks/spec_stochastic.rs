@@ -173,6 +173,7 @@ pub fn init_qpn8_qpn4_lockstep_if_headroom(
     if all_q8_ok {
         lm_head.init_qpn8_qpn4_heads(sess, all_q4_ok, stream)?;
         ops_mem::stream_sync(stream)?;
+        lm_head.reconcile_optional_packs_lockstep(sess, comm, stream)?;
     }
     Ok(())
 }

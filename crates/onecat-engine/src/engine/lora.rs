@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: LicenseRef-MITNC-1.0
 // Copyright (c) 2025-2026 1CatAI and contributors
 //! An adapter is visible to requests only after every TP worker has installed it.
-use super::{OnecatEngine, WorkerCmd};
+use super::{ControlCmd, OnecatEngine, WorkerCmd};
 use anyhow::{Result, bail, ensure};
 use onecat_models::{LoraAdapterSummary, ModelRunner};
 use onecat_ops::{OnecatStream, Session, stream_sync};
@@ -69,6 +69,58 @@ impl Registry {
     }
 }
 
+/// Coordinator-serialized LoRA adapter load/unload request (`[R-P0-4]`).
+pub(crate) struct ControlAdapterReq {
+    name: String,
+    path: Option<PathBuf>,
+    reply_tx: mpsc::Sender<Result<Option<LoraAdapterSummary>>>,
+}
+
+impl ControlAdapterReq {
+    pub(super) fn fail(self, msg: &str) {
+        let _ = self.reply_tx.send(Err(anyhow::anyhow!("{msg}")));
+    }
+
+    /// Fans out `WorkerCmd::Adapter` in strict coordinator lockstep (after draining in-flight
+    /// steps and Mini-PD lane chunks) so `cudaMalloc` never races peer P2P collectives.
+    pub(super) fn execute_lockstep(self, worker_txs: &[mpsc::Sender<WorkerCmd>]) {
+        let res = (|| -> Result<Option<LoraAdapterSummary>> {
+            let (reply, rx) = mpsc::channel();
+            for tx in worker_txs {
+                tx.send(WorkerCmd::Adapter(Update {
+                    name: self.name.clone(),
+                    path: self.path.clone(),
+                    reply: reply.clone(),
+                }))
+                .map_err(|_| anyhow::anyhow!("adapter worker stopped"))?;
+            }
+            drop(reply);
+            let results: Vec<_> = rx.into_iter().collect();
+            ensure!(
+                results.len() == worker_txs.len(),
+                "missing adapter worker reply"
+            );
+            let mut agreed = None;
+            for result in results {
+                let value = result?;
+                ensure!(
+                    value.is_some() == self.path.is_some(),
+                    "unexpected adapter acknowledgement"
+                );
+                if let Some(existing) = &agreed {
+                    ensure!(
+                        Some(existing) == value.as_ref(),
+                        "adapter metadata differs between TP ranks"
+                    );
+                }
+                agreed = value;
+            }
+            Ok(agreed)
+        })();
+        let _ = self.reply_tx.send(res);
+    }
+}
+
 pub(super) struct Update {
     name: String,
     path: Option<PathBuf>,
@@ -104,43 +156,22 @@ impl Update {
 }
 
 impl OnecatEngine {
-    /// Separate replies keep control traffic out of the scheduler's in-flight step acknowledgements.
+    /// Routes LoRA load/unload through `ControlCmd::Adapter` on `coordinator_loop` so GPU
+    /// allocations never race in-flight TP P2P collectives or Prefill Lane chunks (`[R-P0-4]`).
     fn update_workers(
         &self,
         name: &str,
         path: Option<&Path>,
     ) -> Result<Option<LoraAdapterSummary>> {
-        let (reply, rx) = mpsc::channel();
-        for tx in &self.worker_txs {
-            tx.send(WorkerCmd::Adapter(Update {
+        let (reply_tx, rx) = mpsc::channel();
+        self.shared
+            .push_control_cmd(ControlCmd::Adapter(ControlAdapterReq {
                 name: name.to_owned(),
                 path: path.map(Path::to_owned),
-                reply: reply.clone(),
-            }))
-            .map_err(|_| anyhow::anyhow!("adapter worker stopped"))?;
-        }
-        drop(reply);
-        let results: Vec<_> = rx.into_iter().collect();
-        ensure!(
-            results.len() == self.worker_txs.len(),
-            "missing adapter worker reply"
-        );
-        let mut agreed = None;
-        for result in results {
-            let value = result?;
-            ensure!(
-                value.is_some() == path.is_some(),
-                "unexpected adapter acknowledgement"
-            );
-            if let Some(existing) = &agreed {
-                ensure!(
-                    Some(existing) == value.as_ref(),
-                    "adapter metadata differs between TP ranks"
-                );
-            }
-            agreed = value;
-        }
-        Ok(agreed)
+                reply_tx,
+            }))?;
+        rx.recv()
+            .map_err(|_| anyhow::anyhow!("engine coordinator stopped during adapter update"))?
     }
 
     pub fn load_lora_adapter(&self, name: &str, path: &Path) -> Result<AdapterInfo> {

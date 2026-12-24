@@ -53,12 +53,13 @@ pub(super) fn budget_shared_kv_blocks(
         256 * 1024 * 1024
     };
     let weight_delta = (arena.manifest.arena_bytes as usize)
+        .saturating_add(extra_weight_bytes)
         .saturating_sub(plan.vram.estimated_weights_bytes as usize);
+    // `plan.vram.kv_cache_bytes` already deducts QPN8/QPN4 LM-head, vision workspace, DFlash2
+    // scratch/RoPE, and graph headroom inside `plan.vram.activation_workspace_bytes`; avoid
+    // double-subtracting them here while keeping `live_budget` as the hard physical VRAM guard.
     let plan_budget = (plan.vram.kv_cache_bytes as usize)
         .saturating_sub(weight_delta)
-        .saturating_sub(extra_weight_bytes)
-        .saturating_sub(df_scratch)
-        .saturating_sub(graph_headroom)
         .saturating_sub(swa_fixed_bytes);
     let live_budget = free_now
         .saturating_sub(df_scratch)

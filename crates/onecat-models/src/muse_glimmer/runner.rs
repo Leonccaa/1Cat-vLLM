@@ -529,4 +529,18 @@ impl ModelRunner for MuseGlimmerRank {
         }
         Ok(copied)
     }
+
+    fn warmup_comm(
+        &mut self,
+        sess: &Session,
+        comm: Option<&Comm>,
+        stream: OnecatStream,
+    ) -> Result<()> {
+        self.lm_head
+            .reconcile_optional_packs_lockstep(sess, comm, stream)?;
+        if self.lm_head.is_sharded() {
+            let _ = self.lm_head.ensure_p2p_ll_ready(comm, false)?;
+        }
+        Ok(())
+    }
 }

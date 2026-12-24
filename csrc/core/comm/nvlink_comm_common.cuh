@@ -121,18 +121,28 @@ struct CpuBarrier {
   std::condition_variable cv;
   int32_t arrived = 0;
   uint64_t generation = 0;
+  bool aborted = false;
 
-  uint64_t arrive_and_wait(int32_t world_size) {
+  void abort() {
+    std::lock_guard<std::mutex> lk(mu);
+    aborted = true;
+    cv.notify_all();
+  }
+
+  bool arrive_and_wait(int32_t world_size, uint64_t* out_gen = nullptr) {
     std::unique_lock<std::mutex> lk(mu);
+    if (aborted) return false;
     const uint64_t my_gen = generation;
     if (++arrived == world_size) {
       arrived = 0;
       ++generation;
       cv.notify_all();
     } else {
-      cv.wait(lk, [&]() { return generation != my_gen; });
+      cv.wait(lk, [&]() { return generation != my_gen || aborted; });
     }
-    return my_gen;
+    if (aborted) return false;
+    if (out_gen) *out_gen = my_gen;
+    return true;
   }
 };
 
@@ -144,8 +154,15 @@ struct PairMailbox {
   bool pending = false;
   bool done_recorded = false;
   bool size_mismatch = false;
+  bool aborted = false;
   cudaEvent_t ready_ev = nullptr;
   cudaEvent_t done_ev = nullptr;
+
+  void abort() {
+    std::lock_guard<std::mutex> lk(mu);
+    aborted = true;
+    cv.notify_all();
+  }
 };
 
 // Host rendezvous of the copy path that also agrees on success: a rank that failed still arrives,

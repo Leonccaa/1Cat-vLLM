@@ -417,6 +417,7 @@ pub(super) fn pp_coordinator_loop(
         }
         total_prompt_tokens += commit_stats.prefill_tokens as u64;
         total_completion_tokens += commit_stats.decode_tokens as u64;
+        shared.record_progress(true);
         if step_s > 0.0 {
             let step_us = (step_s.max(0.0) * 1_000_000.0).round() as u64;
             scheduler.observe_step_timing(scheduled.input.is_pure_decode, step_us);

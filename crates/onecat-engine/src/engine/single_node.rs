@@ -179,7 +179,7 @@ pub(super) fn coordinator_loop<T: TokenizerDecode + 'static>(
                     &shared,
                     needs_excl,
                 );
-                let ctrl = pending_controls.sleep.is_some() || !pending_controls.embeds.is_empty();
+                let ctrl = pending_controls.has_pending();
                 let la_ctx = LookaheadCtx {
                     sched_cfg: &sched_cfg,
                     scheduler: &scheduler,
@@ -289,7 +289,8 @@ pub(super) fn coordinator_loop<T: TokenizerDecode + 'static>(
             }
 
             if !scheduler.has_work() {
-                shared.record_progress(scheduler.has_active_lane_jobs());
+                seq_generated.clear();
+                shared.update_busy_state(scheduler.has_active_lane_jobs());
                 if metrics.dirty {
                     metrics.publish(&shared, &scheduler, mtp_steps);
                 }
@@ -301,6 +302,7 @@ pub(super) fn coordinator_loop<T: TokenizerDecode + 'static>(
                         break;
                     }
                     if shared.has_control.load(Ordering::Acquire)
+                        || !pending_controls.adapters.is_empty()
                         || (!pending_controls.embeds.is_empty()
                             && !scheduler.has_active_lane_jobs())
                         || lane_pool
@@ -342,7 +344,7 @@ pub(super) fn coordinator_loop<T: TokenizerDecode + 'static>(
                 fatal_exit = true;
                 break;
             }
-            if (shared.has_control.load(Ordering::Acquire) || !pending_controls.embeds.is_empty())
+            if (shared.has_control.load(Ordering::Acquire) || pending_controls.has_pending())
                 && !scheduler.has_work()
             {
                 continue;
@@ -453,8 +455,7 @@ pub(super) fn coordinator_loop<T: TokenizerDecode + 'static>(
                         let can_cont = !shared.shutdown.load(Ordering::Acquire)
                             && !shared.has_incoming.load(Ordering::Acquire)
                             && !shared.has_control.load(Ordering::Acquire)
-                            && pending_controls.sleep.is_none()
-                            && pending_controls.embeds.is_empty();
+                            && !pending_controls.has_pending();
                         match scheduler.schedule_next() {
                             Some(ScheduledWork::Standard(mut sched_n1))
                                 if can_cont
@@ -635,11 +636,7 @@ pub(super) fn coordinator_loop<T: TokenizerDecode + 'static>(
                         || commit_stats.rolled_back_kv_blocks
                         || commit_stats.freed_gdn_slots)
                 {
-                    // If a sequence finished, rolled back KV blocks, or recycled physical GDN/GDP
-                    // slots on `main_restricted` while an overlapped `MTP_SYNC_GRAPH` (or
-                    // stochastic `MtpSync`) may still be reading/writing them on GPU, force a
-                    // main-stream drain before the Prefill Lane can allocate those freshly-freed
-                    // resources onto `part_restricted`.
+                    // Drain main stream before Prefill Lane reuses freshly-freed KV/GDN slots.
                     main_dirty.mark(true);
                 }
                 if let Some(sync_input) = maybe_sync {
@@ -701,6 +698,9 @@ pub(super) fn coordinator_loop<T: TokenizerDecode + 'static>(
                 if round_s > 0.0 && commit_stats.decode_tokens > 0 {
                     metrics.last_decode_tps = commit_stats.decode_tokens as f64 / round_s;
                 }
+                if seq_generated.len() > scheduler.running_count() {
+                    seq_generated.retain(|&id, _| scheduler.active_generated_len(id).is_some());
+                }
                 shared.record_progress(true);
                 metrics.dirty = true;
             }
@@ -722,6 +722,9 @@ pub(super) fn coordinator_loop<T: TokenizerDecode + 'static>(
         if !pump_lane!(awake, awake, false, !pending_acks.is_empty(), true) {
             fatal_exit = true;
             break;
+        }
+        if !pending_controls.adapters.is_empty() {
+            continue;
         }
         if !pending_controls.embeds.is_empty() {
             let max_len = pending_controls
@@ -745,9 +748,7 @@ pub(super) fn coordinator_loop<T: TokenizerDecode + 'static>(
         }
     }
 
-    // Immediately flip `is_alive() == false`, reject new submissions, fail pending control
-    // commands, terminate all active/waiting/lane requests without fabricating FinishReason::Stop,
-    // and publish clean zeroed queue/running stats BEFORE potentially slow lane/worker teardown.
+    // Drain/terminate active & queued requests before worker teardown.
     exit_guard.mark_exited_and_drain();
     drop(pending_controls);
     if !pending_emissions.is_empty() {

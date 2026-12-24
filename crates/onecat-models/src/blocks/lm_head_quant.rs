@@ -50,7 +50,42 @@ pub struct HotQpnDraftHead {
     pub qpn8: PackedQpnWeight,
 }
 
-/// Builds the mathematically bit-exact W8A8 `__dp4a` bounded Target Verify `lm_head`
+/// Reconciles an optional-feature presence bitmask across all TP ranks via lockstep `all_gather`
+/// and bitwise AND so no rank can enter a quantized LM-head collective while a tight-VRAM peer
+/// fell back to FP16 (`[Q-P0-3]`).
+pub fn reconcile_tp_pack_bitmask(
+    sess: &Session,
+    comm: Option<&Comm>,
+    tp_size: usize,
+    local_mask: u32,
+    stream: OnecatStream,
+) -> Result<u32> {
+    if tp_size <= 1 {
+        return Ok(local_mask);
+    }
+    let Some(c) = comm else {
+        return Ok(local_mask);
+    };
+    let d_local = sess.alloc_buffer(4)?;
+    let d_gather = sess.alloc_buffer(tp_size * 4)?;
+    d_local.copy_from_host_slice(&[local_mask as i32], stream)?;
+    ops_comm::all_gather(
+        c,
+        DevicePtr::from_buf(&d_local),
+        DeviceMutPtr::from_buf(&d_gather),
+        1,
+        OnecatDtype::ONECAT_DTYPE_INT32,
+        stream,
+    )?;
+    let mut gathered = vec![0i32; tp_size];
+    d_gather.copy_to_host_slice(&mut gathered, stream)?;
+    ops_mem::stream_sync(stream)?;
+    Ok(gathered
+        .into_iter()
+        .fold(u32::MAX, |acc, v| acc & (v as u32)))
+}
+
+/// Initializes the lossless W8A8 `__dp4a` bounded Target Verify head (Qwen3.5/3.8 MTP).
 /// when MTP is enabled and `lm_head` owns a disjoint vocabulary slice (sharded on TP>1 or full on TP=1)
 /// with `hidden_size % 512 == 0`.
 #[allow(clippy::too_many_arguments)]
@@ -557,4 +592,29 @@ pub fn build_hot_nvfp4_draft_head(
         vocab_local: per_rank as i32,
         weight,
     }))
+}
+
+pub(super) fn reconcile_optional_packs(
+    sess: &Session,
+    comm: Option<&Comm>,
+    tp_size: usize,
+    bounded_w8a8: &mut Option<BoundedW8A8State>,
+    qpn8_target: &mut Option<PackedQpnWeight>,
+    qpn4_draft: &mut Option<PackedQpnWeight>,
+    stream: OnecatStream,
+) -> Result<()> {
+    let mask = u32::from(bounded_w8a8.is_some())
+        | (u32::from(qpn8_target.is_some()) << 1)
+        | (u32::from(qpn4_draft.is_some()) << 2);
+    let agreed = reconcile_tp_pack_bitmask(sess, comm, tp_size, mask, stream)?;
+    if (agreed & 1) == 0 {
+        *bounded_w8a8 = None;
+    }
+    if (agreed & 2) == 0 {
+        *qpn8_target = None;
+    }
+    if (agreed & 4) == 0 {
+        *qpn4_draft = None;
+    }
+    Ok(())
 }

@@ -34,22 +34,18 @@ use super::telemetry::{
     SpecGpuTimingSample, SpecRoundSample, SpecTelemetryStats, push_bounded_sample,
 };
 
-/// Sleep lifecycle state of a running `OnecatEngine`.
+/// Sleep lifecycle state, reports, and engine runtime telemetry.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum SleepState {
     Awake,
     Sleeping { freed_vram_bytes: u64 },
 }
-
-/// JSON report returned by `OnecatEngine::sleep()` / `POST /v1/sleep`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SleepReport {
     pub sleeping: bool,
     pub freed_vram_mb: f64,
     pub remaining_vram_mb: f64,
 }
-
-/// JSON report returned by `OnecatEngine::wake()` / `POST /v1/wake`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct WakeReport {
     pub sleeping: bool,
@@ -413,6 +409,7 @@ pub(crate) enum ControlCmd {
         dimensions: Option<usize>,
         reply_tx: EmbedReplyTx,
     },
+    Adapter(super::lora::ControlAdapterReq),
     Pd(Box<crate::pd_wire::PdControlCmd>),
 }
 
@@ -448,6 +445,7 @@ pub(crate) struct SharedState {
     pub(super) incoming: Mutex<Vec<GenerateRequest>>,
     pub(super) has_incoming: AtomicBool,
     pub(super) incoming_reqs: AtomicUsize,
+    pub(super) active_embeds: AtomicUsize,
     pub(super) gpu_step_tokens: AtomicUsize,
     pub(super) lane_step_tokens: AtomicUsize,
     pub(super) wake: Condvar,
@@ -483,6 +481,7 @@ impl SharedState {
             incoming: Mutex::new(Vec::new()),
             has_incoming: AtomicBool::new(false),
             incoming_reqs: AtomicUsize::new(0),
+            active_embeds: AtomicUsize::new(0),
             gpu_step_tokens: AtomicUsize::new(0),
             lane_step_tokens: AtomicUsize::new(0),
             wake: Condvar::new(),
@@ -515,33 +514,32 @@ impl SharedState {
         self.boot_instant.elapsed().as_millis() as u64
     }
 
-    /// Records forward step/chunk/idle progress from the coordinator loop so serving
-    /// timeouts (#1979) and stall health checks (#2122/#2039) distinguish active long-context
-    /// prefills from a genuinely wedged engine.
+    /// Records real GPU forward progress (Step / MTP round / Lane chunk / Embed chunk).
     #[inline]
     pub(crate) fn record_progress(&self, busy: bool) {
         let now = self.elapsed_ms();
         self.step_counter.fetch_add(1, Ordering::Release);
         self.last_progress_ms.store(now, Ordering::Release);
+        self.update_busy_state(busy);
+    }
+
+    /// Updates busy/idle state WITHOUT bumping `step_counter` or `last_progress_ms` (`[R-P0-3]`).
+    #[inline]
+    pub(crate) fn update_busy_state(&self, busy: bool) {
         if !busy {
             self.busy_since_ms.store(0, Ordering::Release);
         } else {
-            let _ = self.busy_since_ms.compare_exchange(
-                0,
-                now.max(1),
-                Ordering::AcqRel,
-                Ordering::Acquire,
-            );
+            let now = self.elapsed_ms().max(1);
+            let _ =
+                self.busy_since_ms
+                    .compare_exchange(0, now, Ordering::AcqRel, Ordering::Acquire);
         }
     }
 
     /// Marks the engine busy at arrival time if previously idle so stall timers start cleanly.
     #[inline]
     pub(crate) fn mark_busy_if_idle(&self) {
-        let now = self.elapsed_ms().max(1);
-        let _ = self
-            .busy_since_ms
-            .compare_exchange(0, now, Ordering::AcqRel, Ordering::Acquire);
+        self.update_busy_state(true);
     }
 
     /// Drops already-cancelled or closed requests still queued in `incoming` so timed-out
@@ -577,7 +575,8 @@ impl SharedState {
         let active = st
             .running_reqs
             .saturating_add(st.waiting_reqs)
-            .saturating_add(self.incoming_reqs.load(Ordering::Acquire));
+            .saturating_add(self.incoming_reqs.load(Ordering::Acquire))
+            .saturating_add(self.active_embeds.load(Ordering::Acquire));
         drop(st);
         if active == 0 {
             self.busy_since_ms.store(0, Ordering::Release);
@@ -594,7 +593,6 @@ impl SharedState {
     pub(super) fn push_spec_gpu_sample(&self, sample: SpecGpuTimingSample) {
         push_bounded_sample(&mut self.spec_gpu_samples.lock(), sample);
     }
-
     pub(super) fn push_spec_round_sample(&self, sample: SpecRoundSample) {
         push_bounded_sample(&mut self.spec_round_samples.lock(), sample);
     }
@@ -606,13 +604,12 @@ impl SharedState {
             .waiting_reqs
             .saturating_add(self.incoming_reqs.load(Ordering::Acquire));
         let lane_toks = self.lane_step_tokens.load(Ordering::Acquire);
-        let gpu_toks = self
+        st.prefill_lane_step_tokens = lane_toks;
+        st.gpu_step_tokens = self
             .gpu_step_tokens
             .load(Ordering::Acquire)
             .saturating_add(lane_toks);
-        st.prefill_lane_step_tokens = lane_toks;
-        st.gpu_step_tokens = gpu_toks;
-        st.gpu_step_in_flight = gpu_toks > 0;
+        st.gpu_step_in_flight = st.gpu_step_tokens > 0;
         st
     }
 
@@ -789,9 +786,11 @@ pub(super) fn update_stats(
     st.gpu_step_tokens = gpu_toks;
     st.gpu_step_in_flight = gpu_toks > 0;
     st.scheduler = scheduler.scheduler_telemetry();
-    let busy = st.running_reqs > 0 || st.waiting_reqs > 0;
+    let busy = st.running_reqs > 0
+        || st.waiting_reqs > 0
+        || shared.active_embeds.load(Ordering::Acquire) > 0;
     drop(st);
-    shared.record_progress(busy);
+    shared.update_busy_state(busy);
     if refresh_digest {
         *shared.radix_digest_hashes.write() = scheduler.radix_digest(512);
     }

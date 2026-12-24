@@ -142,6 +142,9 @@ impl Gemma4Buffers {
             + rope_bytes
             + ws_bytes
             + 512 * 1024 * 1024;
+        let live_free_cap = onecat_ops::runtime::device_query(sess.device_id())
+            .ok()
+            .map(|q| (q.free_vram_bytes as usize).saturating_sub(act_bytes));
         let total_blocks = compute_shared_kv_blocks(
             plan,
             meta,
@@ -150,6 +153,7 @@ impl Gemma4Buffers {
             full_kv_local,
             block_size,
             arena_bytes.saturating_add(act_bytes),
+            live_free_cap,
         );
         onecat_plan::VramBudget::require_blocks(total_blocks, 16)?;
         let sliding_kv_arena = if schedule.num_sliding_kv_layers > 0 {
@@ -430,6 +434,7 @@ pub(super) fn compute_shared_kv_blocks(
     full_kv_local: usize,
     block_size: usize,
     reserved_non_kv_bytes: usize,
+    live_free_kv_bytes: Option<usize>,
 ) -> usize {
     let elem_x2 = plan.kv_codec.bytes_per_elem_x2();
     let scale_b = if plan.kv_codec.has_scales() {
@@ -448,10 +453,13 @@ pub(super) fn compute_shared_kv_blocks(
 
     let avail_from_usable =
         (plan.vram.usable_vram_bytes as usize).saturating_sub(reserved_non_kv_bytes);
-    let kv_budget = if plan.vram.usable_vram_bytes > 0 && reserved_non_kv_bytes > 0 {
+    let mut kv_budget = if plan.vram.usable_vram_bytes > 0 && reserved_non_kv_bytes > 0 {
         (plan.vram.kv_cache_bytes as usize).min(avail_from_usable)
     } else {
         plan.vram.kv_cache_bytes as usize
     };
+    if let Some(live) = live_free_kv_bytes {
+        kv_budget = kv_budget.min(live);
+    }
     kv_budget.checked_div(combined_per_blk).unwrap_or(0)
 }

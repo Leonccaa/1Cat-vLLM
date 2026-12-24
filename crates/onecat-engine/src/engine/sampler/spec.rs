@@ -191,7 +191,9 @@ pub(in crate::engine) fn execute_sparse_spec_rejection_masked(
             .d_full_spec_logits
             .lock()
             .map_err(|_| anyhow::anyhow!("SamplerBuffers d_full_spec_logits lock poisoned"))?;
-        let need_bytes = if rank == 0 && batch_gather_ok && chunk_rows_cap > 1 {
+        // Allocate identical scratch sizing across all TP ranks so rank 0 never hits a
+        // rank-only OOM before the lockstep `all_gather` collective (`[R-P0-7]`).
+        let need_bytes = if batch_gather_ok && chunk_rows_cap > 1 {
             transpose_dst_off + chunk_bytes_cap
         } else {
             chunk_bytes_cap
