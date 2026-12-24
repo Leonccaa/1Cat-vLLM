@@ -74,12 +74,26 @@ impl Layout {
         rank + shared.div_ceil(tp)
     }
 
+    /// A mapped state needs a key chain and an endpoint, but no slab or
+    /// additional index room. Allow one header per rank for the segment
+    /// lists and their ID maps, including growth.
+    pub fn mapped_metadata(&self, count: u64) -> u64 {
+        count
+            * (SLAB_META_BYTES
+                + (self.context_pages() * 8 + ENDPOINT_BYTES + RETIRED_BYTES)
+                    .div_ceil(self.geometry.tp))
+    }
+
+    pub(crate) fn slab_capacity(&self, room: u64, state: u64) -> u64 {
+        let fits = |payload| payload + self.snapshot_metadata(payload, state) <= room;
+        GRANULE * largest_fit(room / GRANULE, |n| fits(n * GRANULE))
+    }
+
     /// Largest slab payload that fits `room` bytes per rank together with its metadata.
     /// Zero if that cannot hold the smallest endpoint, one block and its state: nothing is
     /// saved then.
     pub fn snapshot_payload(&self, room: u64, state: u64) -> u64 {
-        let fits = |payload| payload + self.snapshot_metadata(payload, state) <= room;
-        let payload = GRANULE * largest_fit(room / GRANULE, |n| fits(n * GRANULE));
+        let payload = self.slab_capacity(room, state);
         // State and index records never share a slab, so each rounds up by itself.
         let first = align_up(state, GRANULE) + align_up(self.geometry.index_block_bytes(), GRANULE);
         if payload < first { 0 } else { payload }

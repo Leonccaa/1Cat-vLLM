@@ -1,13 +1,14 @@
 // SPDX-License-Identifier: LicenseRef-MITNC-1.0
 // Copyright (c) 2025-2026 1CatAI and contributors
 
-//! One state may occupy the unused tail of every rank's existing KV mapping.
-//! The normal allocator takes pages at the other end of the free list.
+//! Whole segments outside the active floor. An idle segment can become
+//! one checkpoint or replenish all owners' KV free lists.
 
+use std::collections::{HashMap, VecDeque};
 use std::ops::Range;
 
 use super::{Budget, History};
-use crate::layout::{Layout, MAX_BYTES};
+use crate::layout::{Layout, MAX_BYTES, largest_fit};
 use crate::store::PageShape;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -19,6 +20,11 @@ pub struct StateSegment {
 }
 
 impl StateSegment {
+    /// In a plan, the first segment describes the entire elastic tail.
+    pub fn count(self, pages: usize) -> usize {
+        (pages - self.first) / self.pages
+    }
+
     /// Split a piece at layer boundaries without staging the entire state.
     pub(crate) fn visit<P: 'static>(
         self,
@@ -65,17 +71,37 @@ impl Layout {
         let ordinary = self.snapshot_payload(room, state);
         let g = &self.geometry;
         let needed = state.div_ceil(g.page_bytes());
-        if needed == 0 || needed > pages.saturating_sub(g.local_blocks(blocks)) {
+        let spare = pages.saturating_sub(g.local_blocks(blocks));
+        if needed == 0 || needed > spare || g.index_block_bytes() == 0 {
             return (ordinary, None);
         }
-        let payload = self.snapshot_payload(room + state, state);
-        let segment = (payload > ordinary).then_some(StateSegment {
-            first: (pages - needed) as usize,
-            pages: needed as usize,
-            page_bytes: g.page.total() as usize,
-            state_bytes: state as usize,
+        // Each distinct endpoint needs at least one index record. These
+        // always live in ordinary slabs, even for a mapped checkpoint.
+        let Ok(index) = PageShape::new(g.index_block_bytes() as usize, 1) else {
+            return (ordinary, None);
+        };
+        let count = largest_fit(spare / needed, |n| {
+            let bytes = index.packed_bytes(n);
+            bytes <= room as u128
+                && bytes as u64
+                    + self.snapshot_metadata(bytes as u64, state)
+                    + self.mapped_metadata(n)
+                    <= room
         });
-        (payload, segment)
+        let slabs = self.slab_capacity(room - self.mapped_metadata(count), state);
+        let payload = slabs + count * state;
+        if count == 0 || payload <= ordinary {
+            return (ordinary, None);
+        }
+        (
+            payload,
+            Some(StateSegment {
+                first: (pages - count * needed) as usize,
+                pages: needed as usize,
+                page_bytes: g.page.total() as usize,
+                state_bytes: state as usize,
+            }),
+        )
     }
 }
 
@@ -83,7 +109,8 @@ pub(super) struct Loan {
     states: PageShape,
     indices: PageShape,
     segment: StateSegment,
-    state: Option<u64>,
+    idle: VecDeque<usize>,
+    taken: HashMap<u64, usize>,
 }
 
 impl History {
@@ -116,96 +143,125 @@ impl History {
 
     /// Use the same layout decision as the rank-local stores.
     pub fn new_with_segment(tp: usize, b: Budget, segment: Option<StateSegment>) -> Option<Self> {
-        let mut history = Self::new(tp, b)?;
-        if let Some(segment) = segment {
-            if segment.first + segment.pages != b.pages_per_owner
-                || segment.state_bytes * tp != b.state_bytes
-                || b.prefix_bytes < b.state_bytes
-            {
-                return None;
-            }
-            history.loan = Some(Loan {
-                states: PageShape::new(segment.state_bytes, 1).ok()?,
-                indices: PageShape::new(b.index_bytes / tp, 1).ok()?,
-                state: None,
-                segment,
-            });
+        let Some(segment) = segment else {
+            return Self::new(tp, b);
+        };
+        let n = b.pages_per_owner;
+        if segment.first >= n
+            || !(n - segment.first).is_multiple_of(segment.pages)
+            || segment.state_bytes * tp != b.state_bytes
+        {
+            return None;
         }
+        let lent = segment.count(n) * b.state_bytes;
+        // Only the pageable part can contain index records.
+        let mut history = Self::new(
+            tp,
+            Budget {
+                prefix_bytes: b.prefix_bytes.checked_sub(lent)?,
+                ..b
+            },
+        )?;
+        history.budget = b;
+        for shard in &mut history.owners {
+            shard.free.drain(..n - segment.first);
+        }
+        history.loan = Some(Loan {
+            states: PageShape::new(segment.state_bytes, 1).ok()?,
+            indices: PageShape::new(b.index_bytes / tp, 1).ok()?,
+            idle: (segment.first..n).step_by(segment.pages).collect(),
+            taken: HashMap::new(),
+            segment,
+        });
         Some(history)
     }
 
-    /// Mapped pages in use for states, across all DCP owners.
     pub fn loaned_pages(&self) -> usize {
         self.loan
             .as_ref()
-            .filter(|l| l.state.is_some())
-            .map_or(0, |l| l.segment.pages * self.owners.len())
+            .map_or(0, |l| l.taken.len() * l.segment.pages * self.owners.len())
     }
 
-    /// Across all ranks, excluding bytes already in the mapped arena.
+    pub(super) fn idle_pages(&self) -> usize {
+        self.loan
+            .as_ref()
+            .map_or(0, |l| l.idle.len() * l.segment.pages * self.owners.len())
+    }
+
+    /// Only on an empty free stack. Once converted, even a released KV
+    /// page could have a device binding in flight. Never lend it back.
+    pub(super) fn grow_kv(&mut self) -> Option<()> {
+        let loan = self.loan.as_mut()?;
+        let first = loan.idle.pop_front()?;
+        // This segment is now KV on all owners. Keep the pageable cap
+        // unchanged and stop advertising its state in the snapshot budget.
+        self.budget.prefix_bytes -= self.budget.state_bytes;
+        for shard in &mut self.owners {
+            shard
+                .free
+                .extend((first as i32..(first + loan.segment.pages) as i32).rev());
+        }
+        Some(())
+    }
+
     pub fn pageable_bytes(&self) -> usize {
-        self.budget.prefix_bytes - usize::from(self.loan.is_some()) * self.budget.state_bytes
+        let b = self.budget;
+        let count = self
+            .loan
+            .as_ref()
+            .map_or(0, |l| l.idle.len() + l.taken.len());
+        b.prefix_bytes - count * b.state_bytes
     }
 
-    /// None if the next save cannot fit. Otherwise, does it need the mapped state?
-    pub(super) fn placement(&self, states: usize, indices: usize) -> Option<bool> {
+    /// Simulate the exact survivors before evicting anything. An existing
+    /// state never changes its placement to make room for the new one.
+    pub(super) fn placement(
+        &self,
+        states: usize,
+        indices: usize,
+        keep: Option<&[u64]>,
+    ) -> Option<bool> {
         let b = self.budget;
         let Some(loan) = &self.loan else {
             let size = states * b.state_bytes + indices * b.index_bytes;
             return (size <= b.prefix_bytes).then_some(false);
         };
+        let mapped = keep.map_or(loan.taken.len(), |keys| {
+            keys.iter()
+                .filter(|k| loan.taken.contains_key(&self.endpoints[k].state))
+                .count()
+        });
         let cap = self.pageable_bytes() / self.rank_mask.count_ones() as usize;
         let room = (cap as u128).checked_sub(loan.indices.packed_bytes(indices as u64))?;
-        if loan.states.packed_bytes(states as u64) <= room {
+        let regular = states - mapped;
+        if loan.states.packed_bytes(regular as u64) <= room {
             return Some(false);
         }
-        if loan.states.packed_bytes((states - 1) as u64) > room {
-            return None;
-        }
-        if loan.state.is_some() {
-            return Some(true);
-        }
-        // A retired binding may still be visible to a device stream. Only
-        // lend the untouched tail. This also ensures it is contiguous at
-        // the bottom of every free stack, including after return_segment.
-        (self.kv_high_water <= loan.segment.first).then_some(true)
+        (mapped < loan.taken.len() + loan.idle.len()
+            && loan.states.packed_bytes((regular - 1) as u64) <= room)
+            .then_some(true)
     }
 
-    pub(super) fn place_state(&mut self, state: u64) {
-        // make_room checked the tail, or the previous loan was just returned.
-        // Eviction can only append free KV pages at the opposite end.
-        if let Some(loan) = &mut self.loan
-            && loan.state.is_none()
-        {
-            for shard in &mut self.owners {
-                // Remove the bottom of the stack in time proportional to the loan.
-                for i in (0..loan.segment.pages).rev() {
-                    shard.free.swap_remove(i);
-                }
-            }
-            loan.state = Some(state);
-        }
+    pub(super) fn place_state(&mut self, state: u64) -> Option<()> {
+        let loan = self.loan.as_mut()?;
+        let first = loan.idle.pop_back()?;
+        loan.taken.insert(state, first);
+        Some(())
     }
 
     pub fn state_segment(&self, state: u64) -> Option<StateSegment> {
         let loan = self.loan.as_ref()?;
-        (loan.state == Some(state)).then_some(loan.segment)
+        Some(StateSegment {
+            first: *loan.taken.get(&state)?,
+            ..loan.segment
+        })
     }
 
     pub(super) fn return_segment(&mut self, state: u64) {
         if let Some(loan) = &mut self.loan
-            && loan.state == Some(state)
+            && let Some(first) = loan.taken.remove(&state)
         {
-            for shard in &mut self.owners {
-                // Undo swap_remove even if active allocations changed the stack length.
-                let tail = loan.segment.first..self.budget.pages_per_owner;
-                for (i, page) in tail.rev().enumerate() {
-                    let end = shard.free.len();
-                    shard.free.push(page as i32);
-                    shard.free.swap(i, end);
-                }
-            }
-            loan.state = None;
+            loan.idle.push_back(first);
         }
     }
 }

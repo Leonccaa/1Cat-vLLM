@@ -3,7 +3,6 @@
 //! One scheduler owns the directory. Rank-local stores hold the opaque snapshot
 //! and encoded-index payloads. No operation here allocates a native block number.
 mod segment;
-
 pub use segment::StateSegment;
 use std::collections::HashMap;
 
@@ -132,7 +131,6 @@ pub struct Budget {
 pub struct History {
     owners: Vec<Shard>,
     loan: Option<segment::Loan>,
-    kv_high_water: usize,
     budget: Budget,
     records: Table<Record>,
     endpoints: HashMap<u64, Endpoint>,
@@ -159,7 +157,6 @@ impl History {
         let records = Table::new(records.unwrap_or(usize::MAX).min(dcp * n))?;
         Some(Self {
             loan: None,
-            kv_high_water: 0,
             owners: (0..dcp)
                 .map(|_| Shard {
                     refs: vec![0; n],
@@ -185,7 +182,6 @@ impl History {
         }
         let shard = &mut self.owners[owner];
         let id = shard.free.pop()?;
-        self.kv_high_water = self.kv_high_water.max(id as usize + 1);
         shard.refs[id as usize] = 1;
         Some(id)
     }
@@ -242,7 +238,8 @@ impl History {
         self.owners
             .iter()
             .map(|s| s.refs.len() - s.free.len())
-            .sum()
+            .sum::<usize>()
+            - self.idle_pages()
     }
 
     /// Published endpoints, retained pages, payload bytes including pending saves.
@@ -285,9 +282,12 @@ impl History {
         self.records.len() + common.saturating_sub(saved) - unpublished
     }
 
-    /// Free at least one page of this owner, or give up one copy that keeps some. Cached
-    /// endpoints go first, then the turn a save would replace, then the save, then the restore.
+    /// Open an idle segment before sacrificing cached endpoints or in-flight copies.
+    #[inline(never)]
     fn reclaim_page(&mut self, owner: usize) -> Option<()> {
+        if self.grow_kv().is_some() {
+            return Some(());
+        }
         let Some((depth, hash)) = self
             .victim(owner, true)
             .or_else(|| self.victim(owner, false))
@@ -417,7 +417,7 @@ impl History {
                 .iter()
                 .filter(|k| !self.records.contains_key(k))
                 .count();
-        if let Some(mapped) = self.placement(states, indices) {
+        if let Some(mapped) = self.placement(states, indices, None) {
             return Some(mapped);
         }
         let mut keep = fallback.to_vec();
@@ -440,7 +440,7 @@ impl History {
                 .unwrap_or(0);
             pages += chain.len() - overlap;
         }
-        self.placement(1 + keep.len(), pages)?;
+        self.placement(1 + keep.len(), pages, Some(&keep))?;
         loop {
             let (&victim, e) = self
                 .endpoints
@@ -456,7 +456,7 @@ impl History {
             states -= 1;
             indices -= released;
             self.evict(victim);
-            if let Some(mapped) = self.placement(states, indices) {
+            if let Some(mapped) = self.placement(states, indices, None) {
                 return Some(mapped);
             }
         }
@@ -609,7 +609,7 @@ impl History {
         self.serial += 1;
         let state = self.serial;
         if mapped {
-            self.place_state(state);
+            self.place_state(state)?;
         }
         let mut indices = Vec::with_capacity(fresh);
         // New records are unreachable by lookup until the endpoint is published.

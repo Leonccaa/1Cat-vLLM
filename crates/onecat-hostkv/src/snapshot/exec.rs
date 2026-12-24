@@ -161,7 +161,7 @@ impl<D: Dma, S: DerefMut<Target = [u8]> + Send + 'static> Lane<D, S> {
         if let Some(segment) = job.segment
             && result.is_ok()
         {
-            store.mapped = Some((job.states[0].id, segment));
+            store.mapped.insert(job.states[0].id, segment);
         }
         for (kind, id, slot) in slots {
             store.settle(kind, id, slot, result.is_ok());
@@ -213,7 +213,9 @@ impl<D: Dma, S: DerefMut<Target = [u8]> + Send + 'static> Lane<D, S> {
             if job.ids().any(|id| store.contains(id)) {
                 return Err("Host KV RAM record already exists".into());
             }
-            if job.segment.is_some() && store.mapped.is_some() {
+            if let Some(segment) = job.segment
+                && store.mapped.values().any(|&s| s == segment)
+            {
                 return Err("Host KV mapped state already occupied".into());
             }
             store.reserve(count, job.indices.len())?
@@ -313,7 +315,7 @@ impl<D: Dma, S: DerefMut<Target = [u8]> + Send + 'static> Lane<D, S> {
         self.check(job)?;
         let mut store = lock(&self.shared.store);
         let states = if let Some(segment) = job.segment {
-            if store.mapped != Some((job.states[0].id, segment)) {
+            if store.mapped.get(&job.states[0].id) != Some(&segment) {
                 return Err("Host KV mapped checkpoint unavailable".into());
             }
             Vec::new()

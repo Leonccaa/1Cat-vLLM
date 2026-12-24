@@ -759,9 +759,8 @@ fn capture_only_credits_mapped_pages_and_starts_with_the_tighter_cap() {
     capture_all(&table, captured(&loaded));
     let old = budget(&loaded);
     let layout = old.layout().unwrap();
-    let host = layout
-        .host(old.blocks as u64, old.host_pages as u64)
-        .unwrap();
+    let (blocks, pages) = (old.blocks as u64, old.host_pages as u64);
+    let host = layout.host(blocks, pages).unwrap();
     let fixed = host.total() * RANKS as u64;
     let mapped = host.kv * RANKS as u64;
     // Even after giving up all optional storage, one missing byte is fatal.
@@ -773,9 +772,11 @@ fn capture_only_credits_mapped_pages_and_starts_with_the_tighter_cap() {
 
     let headroom = 64 << 20;
     let state = old.checkpoint_bytes as u64;
-    let payload = layout.snapshot_payload(headroom + state, state);
+    let (payload, segments) = layout.snapshot_capacity(blocks, pages, headroom, state);
+    let n = segments.unwrap().count(old.host_pages) as u64;
+    let slabs = payload - n * state;
     assert!(payload > headroom);
-    assert!(payload - state + layout.snapshot_metadata(payload, state) <= headroom);
+    assert!(slabs + layout.snapshot_metadata(slabs, state) + layout.mapped_metadata(n) <= headroom);
     let new_limit = fixed + headroom * RANKS as u64;
     assert!(new_limit < old.host_budget_bytes);
     let fit = table
@@ -786,7 +787,7 @@ fn capture_only_credits_mapped_pages_and_starts_with_the_tighter_cap() {
                 Ok(new_limit - live)
             },
             |adjusted| {
-                assert_eq!(adjusted.pageable_bytes() as u64, payload - state);
+                assert_eq!(adjusted.pageable_bytes() as u64, slabs);
                 assert_eq!(adjusted.host_budget_bytes, new_limit);
                 assert_eq!(adjusted.host_pages, old.host_pages);
                 Ok(())

@@ -98,7 +98,10 @@ fn annex_qfn_exact_active_reservation() {
     assert!(
         4 * (rich.host_arena_bytes_per_rank
             + rich.pageable_bytes() as u64
-            + layout.snapshot_metadata(rich.snapshot_bytes as u64, CHECKPOINT))
+            + layout.snapshot_metadata(rich.pageable_bytes() as u64, CHECKPOINT)
+            + layout.mapped_metadata(
+                ((rich.snapshot_bytes - rich.pageable_bytes()) as u64) / CHECKPOINT
+            ))
             <= rich.host_budget_bytes
     );
     assert!(layout.device(QFN_B, 322).unwrap().total() > target);
@@ -320,9 +323,11 @@ fn qfn_tp4_512k_144_gib_sizes_snapshots_for_all_mapped_pages() {
         assert_eq!((fit.blocks, fit.host_pages), (blocks, pages));
         assert_eq!(layout.snapshot_payload(share - arena, CHECKPOINT), cap);
         assert!(fit.snapshot_bytes as u64 > cap);
+        let count = (pages as u64 - layout.geometry.local_blocks(blocks as u64))
+            / CHECKPOINT.div_ceil(layout.geometry.page_bytes());
         assert_eq!(
             fit.snapshot_bytes - fit.pageable_bytes(),
-            CHECKPOINT as usize
+            (count * CHECKPOINT) as usize
         );
         assert_eq!(fit.host_arena_bytes_per_rank, arena);
         assert_eq!(fit.limit, HostKvLimit::Device);
@@ -330,7 +335,9 @@ fn qfn_tp4_512k_144_gib_sizes_snapshots_for_all_mapped_pages() {
         let target = |p: u64| (2 * p).div_ceil(w) * QFN_STATE + align_up(2 * p * index, 4096);
         let charged = |bytes: u64| bytes + layout.snapshot_metadata(bytes, CHECKPOINT);
         assert!(target(fit.host_pages as u64) <= cap);
-        assert!(arena + charged(fit.snapshot_bytes as u64) - CHECKPOINT <= share);
+        assert!(
+            arena + charged(fit.pageable_bytes() as u64) + layout.mapped_metadata(count) <= share
+        );
         let next = fit.host_pages as u64 + 1;
         assert!(layout.host(blocks as u64, next).unwrap().total() + charged(target(next)) > share);
 
@@ -430,14 +437,15 @@ fn the_directory_comes_out_of_the_snapshots_and_never_out_of_b() {
         assert_eq!((fit.blocks, fit.host_pages), (blocks, pages));
         let room = share - fit.host_arena_bytes_per_rank;
         assert_eq!(layout.snapshot_payload(room, CHECKPOINT), cap);
-        let extra = if c == 16 { CHECKPOINT } else { 0 };
+        let count = (pages as u64 - layout.geometry.local_blocks(blocks as u64))
+            / CHECKPOINT.div_ceil(layout.geometry.page_bytes());
         assert_eq!(
-            fit.snapshot_bytes as u64,
-            layout.snapshot_payload(room + extra, CHECKPOINT)
+            fit.snapshot_bytes - fit.pageable_bytes(),
+            (count * CHECKPOINT) as usize
         );
-        assert_eq!(fit.snapshot_bytes - fit.pageable_bytes(), extra as usize);
         assert_eq!(layout.snapshot_metadata(cap, CHECKPOINT), directory);
-        let directory = layout.snapshot_metadata(fit.snapshot_bytes as u64, CHECKPOINT);
+        let directory = layout.snapshot_metadata(fit.pageable_bytes() as u64, CHECKPOINT)
+            + layout.mapped_metadata(count);
         let unused = room - fit.pageable_bytes() as u64 - directory;
         assert!(unused < 2 * 4096, "{unused} B");
         if c == 16 {
@@ -448,7 +456,7 @@ fn the_directory_comes_out_of_the_snapshots_and_never_out_of_b() {
             )
             .unwrap();
             let all = 16 * u128::from(QFN_STATE) + index.packed_bytes(QFN_B);
-            assert!(all < u128::from(cap));
+            assert!(all < fit.pageable_bytes() as u128);
         }
     }
 }

@@ -401,8 +401,8 @@ struct Record {
 const _: () = assert!(size_of::<Option<(u64, Record)>>() as u64 == RANK_ENTRY_BYTES);
 
 pub(crate) struct SnapshotStore {
-    /// One published state outside the ordinary slabs.
-    pub mapped: Option<(u64, crate::prefix::StateSegment)>,
+    /// Published states outside the ordinary slabs.
+    pub mapped: std::collections::HashMap<u64, crate::prefix::StateSegment>,
     states: Pool,
     indices: Pool,
     /// Sized for all pages that the cap admits.
@@ -424,7 +424,7 @@ impl SnapshotStore {
         let pages = |shape: PageShape| cap.checked_div(shape.bytes).unwrap_or(0);
         let full = |shape: PageShape| cap.checked_div(shape.slab_bytes(shape.full)).unwrap_or(0);
         Ok(Self {
-            mapped: None,
+            mapped: Default::default(),
             states: Pool::new(state),
             indices: Pool::new(index),
             records: Table::new(pages(state).saturating_add(pages(index)))
@@ -446,7 +446,7 @@ impl SnapshotStore {
     }
 
     pub fn contains(&self, id: u64) -> bool {
-        self.records.contains_key(&id) || self.mapped.is_some_and(|(k, _)| k == id)
+        self.records.contains_key(&id) || self.mapped.contains_key(&id)
     }
 
     fn slabs(&self) -> usize {
@@ -456,11 +456,10 @@ impl SnapshotStore {
     /// Unknown IDs are fine: another rank may have kept what this one refused.
     pub fn remove(&mut self, ids: &[u64]) {
         for id in ids {
-            if self.mapped.is_some_and(|(key, _)| key == *id) {
-                self.mapped = None;
-            }
             if let Some(Record { kind, slot }) = self.records.remove(id) {
                 self.pool(kind).release(slot);
+            } else {
+                self.mapped.remove(id);
             }
         }
     }

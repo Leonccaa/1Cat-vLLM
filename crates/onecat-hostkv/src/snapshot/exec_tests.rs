@@ -684,8 +684,27 @@ fn a_mapped_snapshot_spans_layers_and_only_its_indices_need_a_slab() {
     for l in 0..LAYERS {
         assert_eq!(r.row(l, 19), original_row(l, 7));
     }
+    let other = crate::prefix::StateSegment {
+        first: 0,
+        ..segment
+    };
+    assert!(matches!(
+        send(&mut r, Save, 5, (3, 4), 19),
+        Outcome::NotAccepted(_)
+    ));
+    r.segment = Some(other);
+    assert!(done(&send(&mut r, Save, 5, (5, 6), 19)));
+    assert!(matches!(
+        send(&mut r, Restore, 6, (1, 2), 8),
+        Outcome::NotAccepted(_)
+    ));
     r.io.remove(&[1, 2]);
+    r.segment = Some(segment);
     assert!(done(&send(&mut r, Save, 5, (3, 4), 19)));
+    r.segment = Some(other);
+    assert!(done(&send(&mut r, Restore, 6, (5, 6), 8)));
+    assert_eq!(r.state(6), original(2 * STATE, STATE));
+    r.segment = Some(segment);
     assert!(matches!(
         send(&mut r, Restore, 6, (1, 4), 8),
         Outcome::NotAccepted(_)

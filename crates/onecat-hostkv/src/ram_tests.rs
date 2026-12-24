@@ -242,8 +242,7 @@ fn slabs_in_use_cannot_pile_up() {
 /// Leave room for the index and directory but no pageable state.
 fn tight_history(blocks: u64, pages: u64, state: u64) -> History {
     let l = layout();
-    let payload = state.next_multiple_of(4096) + 4096;
-    let room = payload - state + l.snapshot_metadata(payload, state);
+    let room = 8192 + l.snapshot_metadata(8192, state) + l.mapped_metadata(1);
     let cap = (l.host(blocks, pages).unwrap().total() + room) * TP as u64;
     assert_eq!(l.snapshot_payload(room, state), 0);
     History::from_layout(&l, blocks, pages, state, cap).unwrap()
@@ -265,10 +264,7 @@ fn one_checkpoint_uses_the_same_tail_until_the_last_restore_reply() {
     let segment = h.state_segment(save.state).unwrap();
     assert_eq!(h.occupied_pages(), 5);
     assert_eq!(h.loaned_pages(), 4);
-    assert_eq!(
-        h.pageable_bytes(),
-        (bytes.next_multiple_of(4096) + 4096 - bytes) as usize * TP
-    );
+    assert_eq!(h.pageable_bytes(), 8192 * TP);
     let mut ram = vec![vec![0xaa; 6 * page]; LAYERS];
     for (layer, range) in segment.ranges() {
         assert_eq!(range.start, 4 * page);
@@ -355,7 +351,10 @@ fn ordinary_state_first_and_no_second_charge_for_the_mapped_state() {
     let pageable = h.pageable_bytes() / TP;
     let payload = h.budget().prefix_bytes / TP;
     assert_eq!(payload - pageable, STATE);
-    assert!(pageable as u64 + l.snapshot_metadata(payload as u64, state) <= room);
+    assert!(
+        pageable as u64 + l.snapshot_metadata(pageable as u64, state) + l.mapped_metadata(1)
+            <= room
+    );
     let mut store = SnapshotStore::new(
         PageShape::new(STATE, 1).unwrap(),
         PageShape::new(LAYERS * WIDTH, LAYERS).unwrap(),
@@ -390,10 +389,10 @@ fn ordinary_state_first_and_no_second_charge_for_the_mapped_state() {
 
 #[test]
 fn a_partial_state_needs_its_own_rounded_slab() {
-    // 4,097 B plus one index fits in 8,191 B by raw size, but the slabs need
+    // 4,097 B plus one index fits in 8,192 B by raw size, but the slabs need
     // 8,192 + 4,096 B. Only the index can live in ordinary RAM.
     let mut h = tight_history(2, 2, 4097);
-    assert_eq!(h.pageable_bytes() / TP, 8191);
+    assert_eq!(h.pageable_bytes() / TP, 8192);
     let local = h.bind_fresh(0).unwrap();
     let save = h
         .begin_save(&[1], &[0], &[local], 0, (SaveKind::Turn, None))
@@ -413,4 +412,55 @@ fn a_returned_kv_page_is_not_proof_of_a_drained_device_binding() {
             .is_none()
     );
     assert_eq!(h.bind_fresh(1), Some(1));
+}
+
+#[test]
+fn a_returned_segment_can_go_to_another_state_or_to_kv() {
+    let l = layout();
+    let state = l.geometry.page_bytes();
+    let room = 8192 + l.snapshot_metadata(8192, state) + l.mapped_metadata(3);
+    let cap = (l.host(8, 7).unwrap().total() + room) * TP as u64;
+    let mut h = History::from_layout(&l, 8, 7, state, cap).unwrap();
+    let mut saved = Vec::new();
+    for key in 1..=4 {
+        let local = h.bind_fresh(0).unwrap();
+        let t = h
+            .begin_save(&[key], &[0], &[local], 0, (SaveKind::Turn, None))
+            .unwrap();
+        let s = h.state_segment(t.state).unwrap();
+        if key <= 3 {
+            assert!(!saved.contains(&s));
+            saved.push(s);
+        } else {
+            // Touch the first state below so the second is evicted first.
+            assert_eq!(saved[1], s);
+            assert!(!h.has_endpoint(2));
+        }
+        for rank in 0..TP {
+            h.complete(t.batch_id, rank, true);
+        }
+        assert!(h.release(Page { owner: 0, local }));
+        if key == 3 {
+            let read = h.begin_restore(&[1], 0, &[0], 1).unwrap();
+            for rank in 0..TP {
+                h.complete(read.batch_id, rank, true);
+            }
+        }
+    }
+    assert_eq!(h.loaned_pages(), 6);
+    // Three pages on owner 0 are retained by published endpoints.
+    assert!(h.bind_fresh(0).unwrap() < 4);
+    for _ in 0..4 {
+        assert!(h.bind_fresh(1).unwrap() < 4);
+    }
+    assert!(h.bind_fresh(1).is_none());
+    // Evicting on owner 0 returns its KV page and one whole segment.
+    assert!(h.bind_fresh(0).unwrap() < 4);
+    let before = h.budget().prefix_bytes;
+    let page = h.bind_fresh(1).unwrap();
+    assert_eq!(h.budget().prefix_bytes, before - state as usize * TP);
+    assert_eq!(h.pageable_bytes(), 8192 * TP);
+    assert!(page >= 4);
+    assert_eq!(h.bind_fresh(0), Some(page));
+    assert_eq!(h.loaned_pages(), 4);
 }

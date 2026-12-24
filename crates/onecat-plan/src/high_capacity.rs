@@ -185,7 +185,8 @@ pub(crate) fn native_blocks(layout: &Layout) -> u64 {
 
 impl HostKvBudget {
     pub fn pageable_bytes(&self) -> usize {
-        self.snapshot_bytes - usize::from(self.state_segment.is_some()) * self.checkpoint_bytes
+        self.snapshot_bytes
+            - self.state_segment.map_or(0, |s| s.count(self.host_pages)) * self.checkpoint_bytes
     }
 
     pub fn layout(&self) -> Option<&Layout> {
