@@ -24,8 +24,8 @@ use super::ple_lock::{lock_table_when_warm, open_shared_table};
 use super::shared::Qwen4ExecView;
 use super::types::{PleScratch, PleShared, PleTable};
 use super::{
-    PlePrefetchYieldGuard, decode_ple_rows_parallel, decode_ple_rows_serial, prefetch_ple_row,
-    start_ple_prefetch_if_cold,
+    PlePrefetchYieldGuard, decode_ple_rows_parallel, decode_ple_rows_serial, decodes_in_parallel,
+    prefetch_ple_row, start_ple_prefetch_if_cold,
 };
 
 // ============================================================================
@@ -302,13 +302,8 @@ impl PleShared {
         let emb_dim = 16 * self.table.row_dim;
         let slot_idx = {
             let ple_yield = PlePrefetchYieldGuard::enter();
-            let table_unlocked = self.table.mmap.locked_bytes() < self.table.mmap.len();
-            // When the 20 GB PLE n-gram table is NOT locked in RAM (e.g. Docker default memlock),
-            // even short multi-turn incremental prefills (8..255 tokens = 128..4080 random 4KB
-            // lookups) benefit dramatically from parallel fanout across NVMe/NAS queue depth.
-            let use_parallel = (table_unlocked && num_tokens >= 8)
-                || (ple_yield.is_active() && num_tokens > 16)
-                || num_tokens >= 256;
+            let use_parallel =
+                decodes_in_parallel(&self.table.mmap, num_tokens, ple_yield.is_active());
             let (slot_idx, h_buf) = ops_mem::pinned_ring_acquire_slice::<u16>(
                 &mut scratch.pinned_ring,
                 num_tokens * emb_dim,

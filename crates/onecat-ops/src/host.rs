@@ -9,6 +9,7 @@ use std::os::unix::fs::FileExt;
 use std::os::unix::io::AsRawFd;
 use std::path::Path;
 use std::ptr;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use anyhow::{Context, Result, bail};
 
@@ -248,6 +249,7 @@ pub struct MmapReadOnly {
     _file: File,
     ptr: *const u8,
     len: usize,
+    locked: AtomicBool,
 }
 
 unsafe impl Send for MmapReadOnly {}
@@ -284,6 +286,7 @@ impl MmapReadOnly {
             _file: file,
             ptr: mapped as *const u8,
             len,
+            locked: AtomicBool::new(false),
         })
     }
 
@@ -330,10 +333,18 @@ impl MmapReadOnly {
                 return Err(err);
             }
         }
+        self.locked.store(true, Ordering::Release);
         Ok(())
     }
 
+    /// Did [`Self::lock_in_ram`] lock the mapping? Costs nothing, so a step may ask.
+    #[inline]
+    pub fn is_locked(&self) -> bool {
+        self.locked.load(Ordering::Acquire)
+    }
+
     /// Bytes of the mapping that are locked in RAM, from `/proc/self/smaps`; 0 where that cannot be read.
+    /// Not for a step: the kernel walks every page of the process, a second with large pinned pools.
     pub fn locked_bytes(&self) -> usize {
         let (start, end) = (self.ptr as usize, self.ptr as usize + self.len);
         let (mut ours, mut kib) = (false, 0usize);
