@@ -55,6 +55,39 @@ pub(super) struct MtpStepScratch<'a> {
     pub(super) d_res: &'a DeviceBuffer,
 }
 
+/// A prompt that ends in this step: what a draft goes on from is the hidden state of its last row.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct FinishedPrompt {
+    pub(super) slot: usize,
+    pub(super) seq: usize,
+    pub(super) row: usize,
+}
+
+/// The sequences whose next token this step gives, in the order of their rows.
+pub(super) fn finished_prompts(
+    (num_seqs, num_tokens): (usize, usize),
+    gives_token: &[bool],
+    slots: &[i32],
+    last_rows: &[i32],
+    max_slots: usize,
+) -> Vec<FinishedPrompt> {
+    let gives = |&seq: &usize| gives_token.get(seq) == Some(&true);
+    (0..num_seqs)
+        .filter(gives)
+        .filter_map(|seq| {
+            let below = |of: &[i32], end: usize| {
+                let at = of.get(seq).and_then(|&x| usize::try_from(x).ok());
+                at.filter(|&x| x < end)
+            };
+            Some(FinishedPrompt {
+                slot: below(slots, max_slots)?,
+                seq,
+                row: below(last_rows, num_tokens)?,
+            })
+        })
+        .collect()
+}
+
 impl MtpStepArgs {
     #[inline]
     pub(super) fn from_step_io(
@@ -551,60 +584,65 @@ impl Mistral5Rank {
             d_x_m,
             dims,
         );
-        let mut finished = Vec::new();
-        for s in 0..num_seqs {
-            if !input.mtp_produces_output.get(s).copied().unwrap_or(false) {
-                continue;
-            }
-            let (slot, tok) = (
-                input.mtp_seq_slots.get(s).copied().unwrap_or(-1),
-                input.logit_token_indices.get(s).copied().unwrap_or(-1),
-            );
-            if slot >= 0 && (slot as usize) < max_slots && tok >= 0 && (tok as usize) < num_tokens {
-                finished.push((slot as usize, tok as usize));
-            }
-        }
+        let finished = finished_prompts(
+            (num_seqs, num_tokens),
+            &input.mtp_produces_output,
+            &input.mtp_seq_slots,
+            &input.logit_token_indices,
+            max_slots,
+        );
         // RadixCache prefix-hit boundary note: this chunk only carries `target_hidden[start..end)`
         // and `positions[start..end)`, so MTP writes strictly to `[start..end)` and leaves cached
         // prefix slot `start - 1` untouched (never mutating shared read-only prefix blocks; exact
         // boundary recomputation would require storing `target_hidden[start - 1]` in RadixCache).
+        let (mtp, view) = (self.mtp_ref()?, self.exec_view());
+        view.forward_mtp_kv_only(sess, comm, &step_args, &mtp.d_eh_cat, &mtp.d_x, stream)?;
         if finished.is_empty() {
-            let mtp_s = self.mtp_ref()?;
-            return self.exec_view().forward_mtp_kv_only(
-                sess,
-                comm,
-                &step_args,
-                &mtp_s.d_eh_cat,
-                &mtp_s.d_x,
-                stream,
-            );
+            return Ok(());
         }
-        self.forward_mtp_step(sess, comm, &step_args, stream)?;
+        // Every row leaves its keys and values, but a draft goes on from the last one of a prompt:
+        // those move to the front and alone take the rest of the layer. The rows are in order, so
+        // none is written over before it has moved.
+        let ctrl = self.mtp_ctrl_ptrs(finished.len())?;
         let row_b = (self.shared.ctx.hidden_size as usize) * 2;
-        {
-            let mtp = self.mtp_ref()?;
-            for (r, &(slot, tok)) in finished.iter().enumerate() {
-                let src = DevicePtr::from_buf_offset(&mtp.d_x, tok * row_b);
-                let h_dst = DeviceMutPtr::from_buf_offset(&mtp.d_hidden_slots, slot * row_b);
-                let l_dst = DeviceMutPtr::from_buf_offset(&self.lm_head.d_last_hidden, r * row_b);
-                ops_mem::memcpy_d2d_async(h_dst, src, row_b, stream)?;
-                ops_mem::memcpy_d2d_async(l_dst, src, row_b, stream)?;
+        for (to, from) in finished.iter().map(|f| f.row).enumerate() {
+            for buf in [&self.scratch.d_norm1, &mtp.d_x] {
+                if to != from {
+                    let src = DevicePtr::from_buf_offset(buf, from * row_b);
+                    let dst = DeviceMutPtr::from_buf_offset(buf, to * row_b);
+                    ops_mem::memcpy_d2d_async(dst, src, row_b, stream)?;
+                }
             }
         }
-        let ctrl = self.mtp_ctrl_ptrs(finished.len())?;
+        let pos: Vec<i32> = finished.iter().map(|f| input.positions[f.row]).collect();
+        let seqs: Vec<i32> = finished.iter().map(|f| f.seq as i32).collect();
+        ops_mem::memcpy_h2d_slice_async(ctrl.d_pos, &pos, stream)?;
+        ops_mem::memcpy_h2d_slice_async(ctrl.d_q_start, &seqs, stream)?;
+        let last_rows = MtpStepArgs {
+            t2s: ctrl.d_q_start.as_const(),
+            pos: ctrl.d_pos.as_const(),
+            dims: (dims.0, finished.len() as i32, 1, dims.3, dims.4),
+            ..step_args
+        };
+        let mtp_sc = MtpStepScratch {
+            d_eh_cat: &mtp.d_eh_cat,
+            d_x: &mtp.d_x,
+            d_res: &mtp.d_res,
+        };
+        view.forward_mtp_post_prologue(sess, comm, &last_rows, &mtp_sc, stream)?;
+        for (i, f) in finished.iter().enumerate() {
+            let src = DevicePtr::from_buf_offset(&mtp.d_x, i * row_b);
+            let h_dst = DeviceMutPtr::from_buf_offset(&mtp.d_hidden_slots, f.slot * row_b);
+            let l_dst = DeviceMutPtr::from_buf_offset(&self.lm_head.d_last_hidden, i * row_b);
+            ops_mem::memcpy_d2d_async(h_dst, src, row_b, stream)?;
+            ops_mem::memcpy_d2d_async(l_dst, src, row_b, stream)?;
+        }
         let lm_in = DevicePtr::from_buf(&self.lm_head.d_last_hidden);
-        self.run_mtp_lm_head_argmax(
-            sess,
-            comm,
-            lm_in,
-            finished.len() as i32,
-            ctrl.d_next_tok,
-            stream,
-        )?;
-        let mtp = self.mtp_ref()?;
-        for (r, &(slot, _)) in finished.iter().enumerate() {
-            let dst = DeviceMutPtr::from_buf_offset(&mtp.d_draft0_tokens, slot * 4);
-            ops_mem::memcpy_d2d_async(dst, ctrl.d_next_tok.as_const().byte_add(r * 4), 4, stream)?;
+        let n = finished.len() as i32;
+        self.run_mtp_lm_head_argmax(sess, comm, lm_in, n, ctrl.d_next_tok, stream)?;
+        for (i, f) in finished.iter().enumerate() {
+            let dst = DeviceMutPtr::from_buf_offset(&mtp.d_draft0_tokens, f.slot * 4);
+            ops_mem::memcpy_d2d_async(dst, ctrl.d_next_tok.as_const().byte_add(i * 4), 4, stream)?;
         }
         Ok(())
     }
