@@ -10,6 +10,8 @@ mod commit;
 mod detokenizer;
 mod dp_commit;
 pub mod dp_coordinator;
+pub mod dp_policy;
+mod dp_step_builder;
 mod lane;
 mod loop_guard;
 mod pd_handoff;
@@ -47,8 +49,10 @@ use crate::request::{
 pub use self::adaptive_spec::AdaptiveSpecController;
 use self::detokenizer::SeqDetokState;
 pub use self::detokenizer::{DeferredToken, decode_token_with_raw_bytes};
-pub use self::dp_coordinator::{
-    DpLockstepScheduler, DpSchedulerConfig, DpSchedulerSnapshot, PlannedLockstepStep,
+pub use self::dp_coordinator::{DpLockstepScheduler, DpSchedulerConfig, PlannedLockstepStep};
+pub use self::dp_policy::{
+    DpSchedulerSnapshot, DpSotaPolicyConfig, PrefillLane, classify_prefill_lane, coalesce_window,
+    decode_bucket_for, min_decode_quantum_for, should_live_rebalance,
 };
 pub use self::lane::LaneChunkTask;
 pub use self::pd_handoff::{

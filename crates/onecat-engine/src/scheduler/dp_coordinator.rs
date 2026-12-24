@@ -2,9 +2,13 @@
 // Copyright (c) 2025-2026 1CatAI and contributors
 // 1CatRT V2 — Lockstep Attention-DP x Global-EP Continuous Batching Coordinator.
 //
-// Manages `dp_size` independent KV pools and slot arenas under a single lockstep scheduler so
-// every Attention-DP group enters global MoE EP All-to-All together with zero straggler stalls,
-// prefix-aware DP routing, cross-DP hot-prefix migration, and pure-phase prefill/decode control.
+// Coordinates `dp_size` independent KV pools and slot arenas under a single lockstep scheduler:
+//   - Strict pure-phase Prefill / Decode separation (never mixes prefill & decode on one step)
+//   - Anti-HoL 3-Lane admission (`ShortWarm <= 512` / `WarmSuffix <= 16K` / `ColdHeavy > 16K`)
+//     with SGLang LPM prefix grouping and `cold_defer_cap` starvation protection
+//   - `Min-Decode-Quantum` + adaptive micro-batch coalescing window `W_coalesce(active)`
+//   - Decode-time step-boundary cross-DP skew live rebalance (`CROSS_DP_MIGRATE`)
+//   - TinyLFU short-prompt L1 admission filter, linear turn-chain compaction & idle tier-down.
 
 use std::collections::{HashMap, VecDeque};
 use std::time::Instant;
@@ -12,15 +16,17 @@ use std::time::Instant;
 use onecat_kv::{
     DpPrefixDirectory, DpRoutingDecision, DpRoutingPolicy, L3NvmeKvCache, PagedKvPool, PrefixKey,
 };
-use onecat_ops::{
-    CompiledDpBatch, CompiledKvTransfer, CompiledStepRequest, OnecatCompiledStepKind,
-    OnecatDpSeqDesc, OnecatKvTransferKind,
-};
+use onecat_ops::{CompiledKvTransfer, CompiledStepRequest, OnecatKvTransferKind};
 use onecat_plan::TopologyConfig;
 
 use crate::request::{FinishReason, GenerateRequest, TokenOutput};
 
 use super::detokenizer::SeqDetokState;
+use super::dp_policy::{
+    DpRollingWindow, DpSchedulerSnapshot, DpSotaPolicyConfig, PrefillLane, WaitingOrderKey,
+    classify_prefill_lane, coalesce_window, min_decode_quantum_for, rank_waiting_candidates,
+};
+use super::policy::SchedulerPhase;
 
 #[cfg(test)]
 #[path = "dp_coordinator_tests.rs"]
@@ -38,6 +44,7 @@ pub struct DpSchedulerConfig {
     pub spec_max_k: usize,
     pub eos_token_ids: Vec<i32>,
     pub enable_prefix_cache: bool,
+    pub sota: DpSotaPolicyConfig,
 }
 
 /// One admitted request executing on a specific DP group and physical request slot.
@@ -47,6 +54,8 @@ pub(super) struct DpActiveSeq {
     pub(super) req_slot: i32,
     pub(super) prompt_processed: usize,
     pub(super) kv_len: usize,
+    pub(super) parent_prefix_hash: Option<u64>,
+    pub(super) last_token_at: Option<Instant>,
     pub(super) generated_tokens: Vec<i32>,
     pub(super) all_tokens: Vec<i32>,
     pub(super) detok: SeqDetokState,
@@ -54,16 +63,16 @@ pub(super) struct DpActiveSeq {
 
 impl DpActiveSeq {
     #[inline]
-    fn is_prefilling(&self) -> bool {
+    pub(super) fn is_prefilling(&self) -> bool {
         self.prompt_processed < self.req.prompt_tokens.len()
     }
 }
 
 /// Per-DP physical request-slot allocator and paged KV pool.
-struct DpPartition {
-    kv_pool: PagedKvPool,
+pub(super) struct DpPartition {
+    pub(super) kv_pool: PagedKvPool,
     free_slots: Vec<i32>,
-    active_count: usize,
+    pub(super) active_count: usize,
 }
 
 impl DpPartition {
@@ -82,34 +91,16 @@ impl DpPartition {
         }
     }
 
-    fn alloc_slot(&mut self) -> Option<i32> {
+    pub(super) fn alloc_slot(&mut self) -> Option<i32> {
         let slot = self.free_slots.pop()?;
         self.active_count = self.active_count.saturating_add(1);
         Some(slot)
     }
 
-    fn free_slot(&mut self, slot: i32) {
+    pub(super) fn free_slot(&mut self, slot: i32) {
         self.free_slots.push(slot);
         self.active_count = self.active_count.saturating_sub(1);
     }
-}
-
-/// Snapshot of scheduler load and KV cache metrics for `EngineStats`.
-#[derive(Debug, Clone, Copy, Default)]
-pub struct DpSchedulerSnapshot {
-    pub running_reqs: usize,
-    pub waiting_reqs: usize,
-    pub kv_blocks_free: usize,
-    pub kv_blocks_total: usize,
-    pub total_prompt_tokens: u64,
-    pub total_completion_tokens: u64,
-    pub prefix_cache_hit_tokens: u64,
-    pub prefix_cache_total_prompt_tokens: u64,
-    pub prefix_cache_hits: u64,
-    pub prefix_cache_lookups: u64,
-    pub spec_rounds: u64,
-    pub spec_accepted_tokens: u64,
-    pub migrations_planned: u64,
 }
 
 /// Output produced when stepping [`DpLockstepScheduler::build_next_step`].
@@ -122,13 +113,17 @@ pub struct PlannedLockstepStep {
 /// Lockstep Attention-DP x Global-EP scheduler driving any [`onecat_ops::CompiledRunner`].
 pub struct DpLockstepScheduler {
     pub(super) cfg: DpSchedulerConfig,
-    partitions: Vec<DpPartition>,
-    prefix_dir: DpPrefixDirectory,
+    pub(super) partitions: Vec<DpPartition>,
+    pub(super) prefix_dir: DpPrefixDirectory,
     l3_nvme: L3NvmeKvCache,
     waiting: VecDeque<(GenerateRequest, Instant)>,
     pub(super) active: HashMap<u64, DpActiveSeq>,
     pending_kv_transfers: Vec<CompiledKvTransfer>,
-    next_step_id: u64,
+    pub(super) next_step_id: u64,
+    pub(super) decode_quantum_steps: u32,
+    cold_defer_waves: u32,
+    pub(super) steps_since_rebalance: u32,
+    phase: SchedulerPhase,
     total_prompt_tokens: u64,
     pub(super) total_completion_tokens: u64,
     prefix_cache_hit_tokens: u64,
@@ -137,6 +132,18 @@ pub struct DpLockstepScheduler {
     prefix_cache_lookups: u64,
     pub(super) spec_rounds: u64,
     pub(super) spec_accepted_tokens: u64,
+    pub(super) spec_draft_proposed: u64,
+    pub(super) decode_batch_steps: u64,
+    pub(super) live_rebalances: u64,
+    hol_bypasses: u64,
+    idle_offloads_planned: u64,
+    pub(super) prefill_time_us: u64,
+    pub(super) decode_time_us: u64,
+    pub(super) last_device_step_ms: f64,
+    pub(super) last_comm_ms: f64,
+    pub(super) last_bucket_used: u32,
+    pub(super) queue_wait_window: DpRollingWindow,
+    pub(super) itl_window: DpRollingWindow,
 }
 
 impl DpLockstepScheduler {
@@ -173,6 +180,10 @@ impl DpLockstepScheduler {
             active: HashMap::new(),
             pending_kv_transfers: Vec::new(),
             next_step_id: 1,
+            decode_quantum_steps: 0,
+            cold_defer_waves: 0,
+            steps_since_rebalance: u32::MAX / 2,
+            phase: SchedulerPhase::Idle,
             total_prompt_tokens: 0,
             total_completion_tokens: 0,
             prefix_cache_hit_tokens: 0,
@@ -181,6 +192,18 @@ impl DpLockstepScheduler {
             prefix_cache_lookups: 0,
             spec_rounds: 0,
             spec_accepted_tokens: 0,
+            spec_draft_proposed: 0,
+            decode_batch_steps: 0,
+            live_rebalances: 0,
+            hol_bypasses: 0,
+            idle_offloads_planned: 0,
+            prefill_time_us: 0,
+            decode_time_us: 0,
+            last_device_step_ms: 0.0,
+            last_comm_ms: 0.0,
+            last_bucket_used: 0,
+            queue_wait_window: DpRollingWindow::new(256),
+            itl_window: DpRollingWindow::new(256),
         }
     }
 
@@ -206,6 +229,38 @@ impl DpLockstepScheduler {
         std::mem::take(&mut self.pending_kv_transfers)
     }
 
+    /// Plans background L1 -> L2/L3 tier-down offloads strictly during idle windows so active
+    /// decode steps never suffer synchronous offload latency spikes.
+    pub fn plan_idle_offload(&mut self) -> Vec<CompiledKvTransfer> {
+        if self.has_work() || !self.cfg.enable_prefix_cache || self.cfg.sota.idle_offload_batch == 0
+        {
+            return Vec::new();
+        }
+        let mut ops = Vec::new();
+        let dp_size = self.partitions.len();
+        for dp in 0..dp_size {
+            let candidates = self
+                .prefix_dir
+                .plan_idle_demotes(dp, self.cfg.sota.idle_offload_batch);
+            for hash in candidates {
+                self.prefix_dir.mark_l2_mirrored(dp, hash);
+                let _ = self.l3_nvme.plan_demote(hash, dp);
+                self.idle_offloads_planned = self.idle_offloads_planned.saturating_add(1);
+                ops.push(CompiledKvTransfer {
+                    kind: OnecatKvTransferKind::ONECAT_KV_XFER_L1_TO_L2,
+                    src_dp: dp as u32,
+                    dst_dp: dp as u32,
+                    src_slot: -1,
+                    dst_slot: -1,
+                    prefix_hash: hash,
+                    src_pages: Vec::new(),
+                    dst_pages: Vec::new(),
+                });
+            }
+        }
+        ops
+    }
+
     pub fn snapshot(&self) -> DpSchedulerSnapshot {
         let kv_blocks_free: usize = self
             .partitions
@@ -217,6 +272,8 @@ impl DpLockstepScheduler {
             .iter()
             .map(|p| p.kv_pool.total_blocks())
             .sum();
+        let (qw_p50, qw_p95, _) = self.queue_wait_window.percentiles();
+        let (itl_p50, itl_p95, itl_p99) = self.itl_window.percentiles();
         DpSchedulerSnapshot {
             running_reqs: self.active.len(),
             waiting_reqs: self.waiting.len(),
@@ -230,7 +287,29 @@ impl DpLockstepScheduler {
             prefix_cache_lookups: self.prefix_cache_lookups,
             spec_rounds: self.spec_rounds,
             spec_accepted_tokens: self.spec_accepted_tokens,
+            spec_draft_proposed: self.spec_draft_proposed,
+            decode_batch_steps: self.decode_batch_steps,
             migrations_planned: self.prefix_dir.total_migrations_planned(),
+            live_rebalances: self.live_rebalances,
+            hol_bypasses: self.hol_bypasses,
+            tiny_lfu_rejects: self.prefix_dir.tiny_lfu_rejects(),
+            linear_compactions: self.prefix_dir.linear_compactions(),
+            idle_offloads_planned: self.idle_offloads_planned,
+            prefill_time_us: self.prefill_time_us,
+            decode_time_us: self.decode_time_us,
+            last_device_step_ms: self.last_device_step_ms,
+            last_comm_ms: self.last_comm_ms,
+            last_bucket_used: self.last_bucket_used,
+            last_queue_wait_ms: self.queue_wait_window.last_ms(),
+            avg_queue_wait_ms: self.queue_wait_window.avg_ms(),
+            queue_wait_p50_ms: qw_p50,
+            queue_wait_p95_ms: qw_p95,
+            itl_p50_ms: itl_p50,
+            itl_p95_ms: itl_p95,
+            itl_p99_ms: itl_p99,
+            itl_max_ms: self.itl_window.max_ms(),
+            itl_samples: self.itl_window.total_samples(),
+            phase: self.phase,
         }
     }
 
@@ -243,6 +322,7 @@ impl DpLockstepScheduler {
         for seq_id in ids {
             self.release_seq(seq_id, false);
         }
+        self.phase = SchedulerPhase::Idle;
     }
 
     /// Prunes client-cancelled requests and releases their physical KV pages and request slots.
@@ -262,473 +342,338 @@ impl DpLockstepScheduler {
     }
 
     /// Admits waiting requests onto optimal DP partitions and builds the next lockstep step.
-    /// Strictly enforces pure-phase separation: a step is either `PREFILL` or `DECODE`/`SPEC_ROUND`.
+    /// Strictly enforces pure-phase separation (`PREFILL` vs `DECODE`/`SPEC_ROUND`) while using
+    /// `Min-Decode-Quantum` + adaptive coalescing and Anti-HoL 3-lane admission.
     pub fn build_next_step(&mut self) -> Option<PlannedLockstepStep> {
         self.prune_cancelled();
         let mut kv_transfers = std::mem::take(&mut self.pending_kv_transfers);
-        kv_transfers.extend(self.admit_waiting());
+
+        let active_prefilling = self.active.values().any(DpActiveSeq::is_prefilling);
+        let active_decoders = self.active.values().filter(|s| !s.is_prefilling()).count();
+        let defer_admit = !active_prefilling
+            && active_decoders > 0
+            && self.should_defer_admit_for_coalesce(active_decoders);
+
+        if defer_admit {
+            self.phase = SchedulerPhase::DecodeCoalescing;
+        } else {
+            kv_transfers.extend(self.admit_waiting());
+        }
 
         let has_prefill = self.active.values().any(DpActiveSeq::is_prefilling);
         if has_prefill {
+            self.decode_quantum_steps = 0;
+            self.phase = SchedulerPhase::PrefillBurst;
             return self.build_prefill_wave(kv_transfers);
         }
         if !self.active.is_empty() {
+            if !defer_admit {
+                self.phase = SchedulerPhase::Decode;
+            }
             return self.build_decode_step(&mut kv_transfers);
         }
+        self.phase = SchedulerPhase::Idle;
         None
+    }
+
+    fn should_defer_admit_for_coalesce(&self, active_decoders: usize) -> bool {
+        if self.waiting.is_empty() || active_decoders == 0 {
+            return false;
+        }
+        let dp_size = self.partitions.len().max(1);
+        if self.waiting.len() >= dp_size {
+            let total_uncached: usize = self
+                .waiting
+                .iter()
+                .map(|(r, _)| {
+                    let (matched, _) = self.prefix_dir.estimate_best_match(&r.prompt_tokens, 0);
+                    r.prompt_tokens.len().saturating_sub(matched)
+                })
+                .sum();
+            if total_uncached >= self.cfg.prefill_chunk_per_dp || self.waiting.len() >= dp_size * 2
+            {
+                return false;
+            }
+        }
+        let quantum = min_decode_quantum_for(active_decoders);
+        if self.decode_quantum_steps < quantum {
+            return true;
+        }
+        let window = coalesce_window(active_decoders);
+        let oldest_wait = self
+            .waiting
+            .iter()
+            .map(|(_, t)| t.elapsed())
+            .max()
+            .unwrap_or_default();
+        oldest_wait < window
     }
 
     fn admit_waiting(&mut self) -> Vec<CompiledKvTransfer> {
         let mut transfers = Vec::new();
+        if self.waiting.is_empty() {
+            return transfers;
+        }
+
+        let mut valid_queue: Vec<(GenerateRequest, Instant)> =
+            Vec::with_capacity(self.waiting.len());
+        while let Some((req, enq)) = self.waiting.pop_front() {
+            if req.prompt_tokens.is_empty() || req.prompt_tokens.len() > self.cfg.max_context {
+                let _ = req.tx.send(TokenOutput {
+                    token_id: -1,
+                    text_delta: String::new(),
+                    finish_reason: Some(FinishReason::CapacityExceeded),
+                    prompt_tokens: req.prompt_tokens.len(),
+                    cached_tokens: 0,
+                    completion_tokens: 0,
+                    logprob_info: None,
+                    matched_stop: None,
+                    telemetry: None,
+                });
+            } else {
+                valid_queue.push((req, enq));
+            }
+        }
+        if valid_queue.is_empty() {
+            return transfers;
+        }
+
+        let mut keys: Vec<WaitingOrderKey> = valid_queue
+            .iter()
+            .enumerate()
+            .map(|(idx, (req, _))| {
+                let (matched, grp_hash) =
+                    self.prefix_dir.estimate_best_match(&req.prompt_tokens, 0);
+                let uncached = req.prompt_tokens.len().saturating_sub(matched);
+                WaitingOrderKey {
+                    lane: classify_prefill_lane(uncached),
+                    prefix_group_hash: grp_hash,
+                    matched_tokens: matched,
+                    uncached_tokens: uncached,
+                    fifo_idx: idx,
+                }
+            })
+            .collect();
+
+        let has_warm = keys.iter().any(|k| k.lane != PrefillLane::ColdHeavy);
+        let has_cold = keys.iter().any(|k| k.lane == PrefillLane::ColdHeavy);
+        let force_cold = has_cold && self.cold_defer_waves >= self.cfg.sota.cold_defer_cap;
+        let warm_bypass_cold = has_warm && has_cold && !force_cold;
+
+        rank_waiting_candidates(&mut keys, force_cold);
+
         let dp_size = self.partitions.len();
         let mut loads: Vec<usize> = self.partitions.iter().map(|p| p.active_count).collect();
+        let mut slots: Vec<Option<(GenerateRequest, Instant)>> =
+            valid_queue.into_iter().map(Some).collect();
+        let mut admitted_warm = false;
+        let mut admitted_cold = false;
 
-        while let Some((req, _)) = self.waiting.front() {
-            if req.prompt_tokens.is_empty() || req.prompt_tokens.len() > self.cfg.max_context {
-                if let Some((bad, _)) = self.waiting.pop_front() {
-                    let _ = bad.tx.send(TokenOutput {
-                        token_id: -1,
-                        text_delta: String::new(),
-                        finish_reason: Some(FinishReason::CapacityExceeded),
-                        prompt_tokens: bad.prompt_tokens.len(),
-                        cached_tokens: 0,
-                        completion_tokens: 0,
-                        logprob_info: None,
-                        matched_stop: None,
-                        telemetry: None,
-                    });
-                }
+        for key in &keys {
+            if warm_bypass_cold && key.lane == PrefillLane::ColdHeavy {
                 continue;
             }
+            let Some((req_ref, _)) = slots[key.fifo_idx].as_ref() else {
+                continue;
+            };
             let decision =
                 self.prefix_dir
-                    .route(&req.prompt_tokens, 0, &loads, self.cfg.max_slots_per_dp);
+                    .route(&req_ref.prompt_tokens, 0, &loads, self.cfg.max_slots_per_dp);
             let Some(decision) = decision else {
                 break;
             };
             let target_dp = decision.target_dp();
-            let prompt_blocks = req.prompt_tokens.len().div_ceil(self.cfg.block_size);
-            if self.partitions[target_dp].kv_pool.free_blocks() < prompt_blocks.min(4) {
-                break;
+            let uncached_blocks = key.uncached_tokens.div_ceil(self.cfg.block_size).max(1);
+            let needed_blocks = uncached_blocks.min(self.cfg.usable_kv_pages_per_dp.max(1));
+            if self.partitions[target_dp].kv_pool.free_blocks() < needed_blocks {
+                continue;
             }
-            let Some((req, enqueued_at)) = self.waiting.pop_front() else {
-                break;
-            };
             let Some(req_slot) = self.partitions[target_dp].alloc_slot() else {
-                self.waiting.push_front((req, enqueued_at));
-                break;
+                continue;
+            };
+            let Some((req, enqueued_at)) = slots[key.fifo_idx].take() else {
+                self.partitions[target_dp].free_slot(req_slot);
+                continue;
             };
 
-            let seq_id = req.id;
-            let prompt_len = req.prompt_tokens.len();
-            self.prefix_cache_lookups = self.prefix_cache_lookups.saturating_add(1);
-            self.prefix_cache_total_prompt_tokens = self
-                .prefix_cache_total_prompt_tokens
-                .saturating_add(prompt_len as u64);
-
-            let mut cached_tokens = 0usize;
-            if self.cfg.enable_prefix_cache {
-                match decision {
-                    DpRoutingDecision::DirectAdmit { .. } => {
-                        if let Ok(m) = self.partitions[target_dp].kv_pool.register_sequence(
-                            seq_id,
-                            &req.prompt_tokens,
-                            true,
-                        ) {
-                            cached_tokens = m.cached_tokens.min(prompt_len.saturating_sub(1));
-                            let matched_blocks = cached_tokens / self.cfg.block_size;
-                            if matched_blocks > 0
-                                && let Some(pages) =
-                                    self.partitions[target_dp].kv_pool.block_table(seq_id)
-                            {
-                                let count = matched_blocks.min(pages.len());
-                                let key = PrefixKey::from_tokens(
-                                    &req.prompt_tokens[..count * self.cfg.block_size],
-                                    self.cfg.block_size,
-                                );
-                                let last_hash = key.block_hashes.last().copied().unwrap_or(0);
-                                transfers.push(CompiledKvTransfer {
-                                    kind: OnecatKvTransferKind::ONECAT_KV_XFER_L1_ATTACH,
-                                    src_dp: target_dp as u32,
-                                    dst_dp: target_dp as u32,
-                                    src_slot: -1,
-                                    dst_slot: req_slot,
-                                    prefix_hash: last_hash,
-                                    src_pages: Vec::new(),
-                                    dst_pages: pages[..count].to_vec(),
-                                });
-                            }
-                        }
-                    }
-                    DpRoutingDecision::MigrateAndAdmit(plan) => {
-                        let mig_blocks = plan
-                            .matched_blocks
-                            .min(prompt_len.saturating_sub(1) / self.cfg.block_size);
-                        let mig_tokens = mig_blocks * self.cfg.block_size;
-                        let reg_ok = self.partitions[target_dp]
-                            .kv_pool
-                            .register_sequence(seq_id, &req.prompt_tokens, false)
-                            .is_ok();
-                        let mut tmp_slots = Vec::new();
-                        let alloc_ok = reg_ok
-                            && (mig_tokens == 0
-                                || self.partitions[target_dp]
-                                    .kv_pool
-                                    .ensure_slots_into(seq_id, 0, mig_tokens, &mut tmp_slots)
-                                    .is_ok());
-                        if alloc_ok && mig_blocks > 0 {
-                            let dst_pages = self.partitions[target_dp]
-                                .kv_pool
-                                .block_table(seq_id)
-                                .map(<[i32]>::to_vec)
-                                .unwrap_or_default();
-                            let count = mig_blocks.min(dst_pages.len());
-                            if count > 0 {
-                                let last_hash =
-                                    plan.prefix_hashes.get(count - 1).copied().unwrap_or(0);
-                                transfers.push(CompiledKvTransfer {
-                                    kind: OnecatKvTransferKind::ONECAT_KV_XFER_CROSS_DP_MIGRATE,
-                                    src_dp: plan.src_dp as u32,
-                                    dst_dp: target_dp as u32,
-                                    src_slot: -1,
-                                    dst_slot: req_slot,
-                                    prefix_hash: last_hash,
-                                    src_pages: Vec::new(),
-                                    dst_pages: dst_pages[..count].to_vec(),
-                                });
-                                cached_tokens = count * self.cfg.block_size;
-                            }
-                        }
-                    }
-                }
+            self.queue_wait_window
+                .record(enqueued_at.elapsed().as_secs_f64() * 1000.0);
+            if key.lane == PrefillLane::ColdHeavy {
+                admitted_cold = true;
             } else {
-                let _ = self.partitions[target_dp].kv_pool.register_sequence(
-                    seq_id,
-                    &req.prompt_tokens,
-                    false,
-                );
-            }
-            let evicted = self.partitions[target_dp].kv_pool.take_evicted_hashes();
-            if !evicted.is_empty() {
-                self.prefix_dir.record_evicted(target_dp, &evicted);
+                admitted_warm = true;
             }
 
-            if cached_tokens > 0 {
-                self.prefix_cache_hits = self.prefix_cache_hits.saturating_add(1);
-                self.prefix_cache_hit_tokens = self
-                    .prefix_cache_hit_tokens
-                    .saturating_add(cached_tokens as u64);
-            }
-            self.total_prompt_tokens = self.total_prompt_tokens.saturating_add(prompt_len as u64);
-
-            loads[target_dp] = self.partitions[target_dp].active_count;
-            let all_tokens = req.prompt_tokens.clone();
-            let detok = SeqDetokState::new(
-                prompt_len,
-                cached_tokens,
-                req.sampling.stop_strings.clone(),
-                req.tx.clone(),
-            )
-            .with_queued_at(enqueued_at);
-            self.active.insert(
-                seq_id,
-                DpActiveSeq {
-                    req,
-                    dp_rank: target_dp,
-                    req_slot,
-                    prompt_processed: cached_tokens,
-                    kv_len: cached_tokens,
-                    generated_tokens: Vec::new(),
-                    all_tokens,
-                    detok,
-                },
+            self.admit_one_seq(
+                req,
+                enqueued_at,
+                target_dp,
+                req_slot,
+                decision,
+                &mut transfers,
             );
+            loads[target_dp] = self.partitions[target_dp].active_count;
             if loads.iter().all(|&l| l >= self.cfg.max_slots_per_dp) && dp_size > 0 {
                 break;
             }
         }
+
+        for item in slots.into_iter().flatten() {
+            self.waiting.push_back(item);
+        }
+
+        if admitted_cold {
+            self.cold_defer_waves = 0;
+        } else if warm_bypass_cold && admitted_warm {
+            self.cold_defer_waves = self.cold_defer_waves.saturating_add(1);
+            self.hol_bypasses = self.hol_bypasses.saturating_add(1);
+        }
+
         transfers
     }
 
-    fn build_prefill_wave(
+    fn admit_one_seq(
         &mut self,
-        kv_transfers: Vec<CompiledKvTransfer>,
-    ) -> Option<PlannedLockstepStep> {
-        let dp_size = self.partitions.len();
-        let mut batches: Vec<CompiledDpBatch> = (0..dp_size)
-            .map(|d| CompiledDpBatch {
-                dp_rank: d as u32,
-                ..CompiledDpBatch::default()
-            })
-            .collect();
-        let mut dp_budget = vec![self.cfg.prefill_chunk_per_dp.max(1); dp_size];
-        let mut active_dp_mask = 0u32;
-        let mut expected_outputs = 0usize;
+        req: GenerateRequest,
+        enqueued_at: Instant,
+        target_dp: usize,
+        req_slot: i32,
+        decision: DpRoutingDecision,
+        transfers: &mut Vec<CompiledKvTransfer>,
+    ) {
+        let seq_id = req.id;
+        let prompt_len = req.prompt_tokens.len();
+        self.prefix_cache_lookups = self.prefix_cache_lookups.saturating_add(1);
+        self.prefix_cache_total_prompt_tokens = self
+            .prefix_cache_total_prompt_tokens
+            .saturating_add(prompt_len as u64);
 
-        // Aging-SRPT: prioritize shorter remaining uncached prompts to prevent HOL blocking.
-        let mut candidates: Vec<(usize, u64)> = self
-            .active
-            .iter()
-            .filter_map(|(&id, s)| {
-                if s.is_prefilling() {
-                    Some((
-                        s.req.prompt_tokens.len().saturating_sub(s.prompt_processed),
-                        id,
-                    ))
-                } else {
-                    None
+        let mut cached_tokens = 0usize;
+        let mut parent_prefix_hash: Option<u64> = None;
+
+        if self.cfg.enable_prefix_cache {
+            match decision {
+                DpRoutingDecision::DirectAdmit { .. } => {
+                    if let Ok(m) = self.partitions[target_dp].kv_pool.register_sequence(
+                        seq_id,
+                        &req.prompt_tokens,
+                        true,
+                    ) {
+                        cached_tokens = m.cached_tokens.min(prompt_len.saturating_sub(1));
+                        let matched_blocks = cached_tokens / self.cfg.block_size;
+                        if matched_blocks > 0
+                            && let Some(pages) =
+                                self.partitions[target_dp].kv_pool.block_table(seq_id)
+                        {
+                            let count = matched_blocks.min(pages.len());
+                            let key = PrefixKey::from_tokens(
+                                &req.prompt_tokens[..count * self.cfg.block_size],
+                                self.cfg.block_size,
+                            );
+                            let last_hash = key.block_hashes.last().copied().unwrap_or(0);
+                            if last_hash != 0 {
+                                parent_prefix_hash = Some(last_hash);
+                                self.prefix_dir.pin_prefix(target_dp, last_hash);
+                            }
+                            transfers.push(CompiledKvTransfer {
+                                kind: OnecatKvTransferKind::ONECAT_KV_XFER_L1_ATTACH,
+                                src_dp: target_dp as u32,
+                                dst_dp: target_dp as u32,
+                                src_slot: -1,
+                                dst_slot: req_slot,
+                                prefix_hash: last_hash,
+                                src_pages: Vec::new(),
+                                dst_pages: pages[..count].to_vec(),
+                            });
+                        }
+                    }
                 }
-            })
-            .collect();
-        candidates.sort_unstable();
-        let solo_cp_mult = if candidates.len() == 1 && dp_size > 1 {
-            dp_size
+                DpRoutingDecision::MigrateAndAdmit(plan) => {
+                    let mig_blocks = plan
+                        .matched_blocks
+                        .min(prompt_len.saturating_sub(1) / self.cfg.block_size);
+                    let mig_tokens = mig_blocks * self.cfg.block_size;
+                    let reg_ok = self.partitions[target_dp]
+                        .kv_pool
+                        .register_sequence(seq_id, &req.prompt_tokens, false)
+                        .is_ok();
+                    let mut tmp_slots = Vec::new();
+                    let alloc_ok = reg_ok
+                        && (mig_tokens == 0
+                            || self.partitions[target_dp]
+                                .kv_pool
+                                .ensure_slots_into(seq_id, 0, mig_tokens, &mut tmp_slots)
+                                .is_ok());
+                    if alloc_ok && mig_blocks > 0 {
+                        let dst_pages = self.partitions[target_dp]
+                            .kv_pool
+                            .block_table(seq_id)
+                            .map(<[i32]>::to_vec)
+                            .unwrap_or_default();
+                        let count = mig_blocks.min(dst_pages.len());
+                        if count > 0 {
+                            let last_hash = plan.prefix_hashes.get(count - 1).copied().unwrap_or(0);
+                            if last_hash != 0 {
+                                parent_prefix_hash = Some(last_hash);
+                            }
+                            transfers.push(CompiledKvTransfer {
+                                kind: OnecatKvTransferKind::ONECAT_KV_XFER_CROSS_DP_MIGRATE,
+                                src_dp: plan.src_dp as u32,
+                                dst_dp: target_dp as u32,
+                                src_slot: -1,
+                                dst_slot: req_slot,
+                                prefix_hash: last_hash,
+                                src_pages: Vec::new(),
+                                dst_pages: dst_pages[..count].to_vec(),
+                            });
+                            cached_tokens = count * self.cfg.block_size;
+                        }
+                    }
+                }
+            }
         } else {
-            1
-        };
-
-        for (_, seq_id) in candidates {
-            let Some(seq) = self.active.get_mut(&seq_id) else {
-                continue;
-            };
-            let dp = seq.dp_rank;
-            if dp_budget[dp] == 0 {
-                continue;
-            }
-            let start = seq.prompt_processed;
-            let total = seq.req.prompt_tokens.len();
-            let eff_budget = dp_budget[dp].saturating_mul(solo_cp_mult);
-            let chunk = (total - start).min(eff_budget);
-            if chunk == 0 {
-                continue;
-            }
-            let mut tmp_slots = Vec::new();
-            if self.partitions[dp]
-                .kv_pool
-                .ensure_slots_into(seq_id, start, chunk, &mut tmp_slots)
-                .is_err()
-            {
-                continue;
-            }
-            let evicted = self.partitions[dp].kv_pool.take_evicted_hashes();
-            if !evicted.is_empty() {
-                self.prefix_dir.record_evicted(dp, &evicted);
-            }
-            let pages = self.partitions[dp]
-                .kv_pool
-                .block_table(seq_id)
-                .map(<[i32]>::to_vec)
-                .unwrap_or_default();
-
-            let b = &mut batches[dp];
-            let token_offset = b.token_ids.len() as u32;
-            b.token_ids
-                .extend_from_slice(&seq.req.prompt_tokens[start..start + chunk]);
-            let kv_pages_offset = b.kv_page_ids.len() as u32;
-            b.kv_page_ids.extend_from_slice(&pages);
-
-            let prev3 = [
-                if start >= 3 {
-                    seq.req.prompt_tokens[start - 3]
-                } else {
-                    -1
-                },
-                if start >= 2 {
-                    seq.req.prompt_tokens[start - 2]
-                } else {
-                    -1
-                },
-                if start >= 1 {
-                    seq.req.prompt_tokens[start - 1]
-                } else {
-                    -1
-                },
-            ];
-            let is_final = start + chunk == total;
-            let greedy = seq.req.sampling.temperature <= 1e-6;
-            let mut flags = 0u32;
-            if is_final {
-                flags |= 1 << 0;
-                expected_outputs += 1;
-            }
-            if greedy {
-                flags |= 1 << 2;
-            }
-
-            b.seqs.push(OnecatDpSeqDesc {
+            let _ = self.partitions[target_dp].kv_pool.register_sequence(
                 seq_id,
-                seed: seq.req.sampling.seed,
-                media_handle: 0,
-                req_slot: seq.req_slot,
-                start_pos: start as i32,
-                token_offset,
-                num_tokens: chunk as u32,
-                prompt_total: total as u32,
-                prev3,
-                kv_pages_offset,
-                num_kv_pages: pages.len() as u32,
-                flags,
-                temperature: seq.req.sampling.temperature,
-                top_p: seq.req.sampling.top_p,
-                top_k: seq.req.sampling.top_k,
-                repetition_penalty: seq.req.sampling.repetition_penalty,
-                presence_penalty: seq.req.sampling.presence_penalty,
-                frequency_penalty: seq.req.sampling.frequency_penalty,
-                reserved: [0u32; 4],
-            });
-            seq.prompt_processed = start + chunk;
-            seq.kv_len = seq.prompt_processed;
-            dp_budget[dp] = dp_budget[dp].saturating_sub(chunk);
-            active_dp_mask |= 1u32 << dp;
+                &req.prompt_tokens,
+                false,
+            );
+        }
+        let evicted = self.partitions[target_dp].kv_pool.take_evicted_hashes();
+        if !evicted.is_empty() {
+            self.prefix_dir.record_evicted(target_dp, &evicted);
         }
 
-        if active_dp_mask == 0 {
-            return None;
+        if cached_tokens > 0 {
+            self.prefix_cache_hits = self.prefix_cache_hits.saturating_add(1);
+            self.prefix_cache_hit_tokens = self
+                .prefix_cache_hit_tokens
+                .saturating_add(cached_tokens as u64);
         }
-        let step_id = self.next_step_id;
-        self.next_step_id = self.next_step_id.saturating_add(1);
-        let step_flags = if self.active.len() == 1 { 1u32 } else { 0u32 };
-        Some(PlannedLockstepStep {
-            kv_transfers,
-            step_req: CompiledStepRequest {
-                step_kind: OnecatCompiledStepKind::ONECAT_STEP_PREFILL,
-                step_id,
-                active_dp_mask,
-                spec_k: 0,
-                flags: step_flags,
-                dp_batches: batches,
+        self.total_prompt_tokens = self.total_prompt_tokens.saturating_add(prompt_len as u64);
+
+        let all_tokens = req.prompt_tokens.clone();
+        let detok = SeqDetokState::new(
+            prompt_len,
+            cached_tokens,
+            req.sampling.stop_strings.clone(),
+            req.tx.clone(),
+        )
+        .with_queued_at(enqueued_at);
+        self.active.insert(
+            seq_id,
+            DpActiveSeq {
+                req,
+                dp_rank: target_dp,
+                req_slot,
+                prompt_processed: cached_tokens,
+                kv_len: cached_tokens,
+                parent_prefix_hash,
+                last_token_at: None,
+                generated_tokens: Vec::new(),
+                all_tokens,
+                detok,
             },
-            expected_outputs: expected_outputs.max(1),
-        })
-    }
-
-    fn build_decode_step(
-        &mut self,
-        kv_transfers: &mut Vec<CompiledKvTransfer>,
-    ) -> Option<PlannedLockstepStep> {
-        let dp_size = self.partitions.len();
-        let mut batches: Vec<CompiledDpBatch> = (0..dp_size)
-            .map(|d| CompiledDpBatch {
-                dp_rank: d as u32,
-                ..CompiledDpBatch::default()
-            })
-            .collect();
-        let mut active_dp_mask = 0u32;
-        let mut expected_outputs = 0usize;
-        let use_spec = self.cfg.spec_max_k > 0;
-        let extra_tokens = if use_spec { self.cfg.spec_max_k + 1 } else { 1 };
-
-        let mut seq_ids: Vec<(usize, i32, u64)> = self
-            .active
-            .iter()
-            .filter_map(|(&id, s)| (!s.is_prefilling()).then_some((s.dp_rank, s.req_slot, id)))
-            .collect();
-        seq_ids.sort_unstable();
-
-        for (dp, _, seq_id) in seq_ids {
-            let Some(seq) = self.active.get(&seq_id) else {
-                continue;
-            };
-            let mut tmp_slots = Vec::new();
-            if self.partitions[dp]
-                .kv_pool
-                .ensure_slots_into(seq_id, seq.kv_len, extra_tokens, &mut tmp_slots)
-                .is_err()
-            {
-                continue;
-            }
-            let evicted = self.partitions[dp].kv_pool.take_evicted_hashes();
-            if !evicted.is_empty() {
-                self.prefix_dir.record_evicted(dp, &evicted);
-            }
-            let pages = self.partitions[dp]
-                .kv_pool
-                .block_table(seq_id)
-                .map(<[i32]>::to_vec)
-                .unwrap_or_default();
-            let last_tok = seq.all_tokens.last().copied().unwrap_or(0);
-            let n_all = seq.all_tokens.len();
-            let prev3 = [
-                if n_all >= 4 {
-                    seq.all_tokens[n_all - 4]
-                } else {
-                    -1
-                },
-                if n_all >= 3 {
-                    seq.all_tokens[n_all - 3]
-                } else {
-                    -1
-                },
-                if n_all >= 2 {
-                    seq.all_tokens[n_all - 2]
-                } else {
-                    -1
-                },
-            ];
-            let greedy = seq.req.sampling.temperature <= 1e-6;
-            let flags = if greedy { 1u32 << 2 } else { 0u32 };
-
-            let b = &mut batches[dp];
-            let token_offset = b.token_ids.len() as u32;
-            b.token_ids.push(last_tok);
-            let kv_pages_offset = b.kv_page_ids.len() as u32;
-            b.kv_page_ids.extend_from_slice(&pages);
-
-            b.seqs.push(OnecatDpSeqDesc {
-                seq_id,
-                seed: seq
-                    .req
-                    .sampling
-                    .seed
-                    .wrapping_add(seq.generated_tokens.len() as u64),
-                media_handle: 0,
-                req_slot: seq.req_slot,
-                start_pos: seq.kv_len as i32,
-                token_offset,
-                num_tokens: 1,
-                prompt_total: seq.req.prompt_tokens.len() as u32,
-                prev3,
-                kv_pages_offset,
-                num_kv_pages: pages.len() as u32,
-                flags,
-                temperature: seq.req.sampling.temperature,
-                top_p: seq.req.sampling.top_p,
-                top_k: seq.req.sampling.top_k,
-                repetition_penalty: seq.req.sampling.repetition_penalty,
-                presence_penalty: seq.req.sampling.presence_penalty,
-                frequency_penalty: seq.req.sampling.frequency_penalty,
-                reserved: [0u32; 4],
-            });
-            active_dp_mask |= 1u32 << dp;
-            expected_outputs += 1;
-        }
-
-        if active_dp_mask == 0 {
-            return None;
-        }
-        let step_id = self.next_step_id;
-        self.next_step_id = self.next_step_id.saturating_add(1);
-        let step_kind = if use_spec {
-            OnecatCompiledStepKind::ONECAT_STEP_SPEC_ROUND
-        } else {
-            OnecatCompiledStepKind::ONECAT_STEP_DECODE
-        };
-        Some(PlannedLockstepStep {
-            kv_transfers: std::mem::take(kv_transfers),
-            step_req: CompiledStepRequest {
-                step_kind,
-                step_id,
-                active_dp_mask,
-                spec_k: if use_spec {
-                    self.cfg.spec_max_k as u32
-                } else {
-                    0
-                },
-                flags: 0,
-                dp_batches: batches,
-            },
-            expected_outputs,
-        })
+        );
     }
 
     pub(super) fn release_seq(&mut self, seq_id: u64, cache_prefix: bool) {
@@ -736,30 +681,45 @@ impl DpLockstepScheduler {
             return;
         };
         let dp = seq.dp_rank;
+        if let Some(ph) = seq.parent_prefix_hash {
+            self.prefix_dir.unpin_prefix(dp, ph);
+        }
         if cache_prefix && seq.kv_len >= self.cfg.block_size {
             let commit_tokens = &seq.all_tokens[..seq.kv_len.min(seq.all_tokens.len())];
             let full_blocks = commit_tokens.len() / self.cfg.block_size;
-            self.partitions[dp]
-                .kv_pool
-                .commit_prefix_blocks(seq_id, commit_tokens);
             let key = PrefixKey::from_tokens(commit_tokens, self.cfg.block_size);
-            if full_blocks > 0
-                && let Some(pages) = self.partitions[dp].kv_pool.block_table(seq_id)
-                && let Some(&last_hash) = key.block_hashes.last()
+            let tip_hash = key.block_hashes.last().copied().unwrap_or(0);
+            if tip_hash != 0
+                && self
+                    .prefix_dir
+                    .should_admit_l1(tip_hash, commit_tokens.len())
             {
-                let count = full_blocks.min(pages.len());
-                self.pending_kv_transfers.push(CompiledKvTransfer {
-                    kind: OnecatKvTransferKind::ONECAT_KV_XFER_L1_SAVE,
-                    src_dp: dp as u32,
-                    dst_dp: dp as u32,
-                    src_slot: seq.req_slot,
-                    dst_slot: -1,
-                    prefix_hash: last_hash,
-                    src_pages: pages[..count].to_vec(),
-                    dst_pages: Vec::new(),
-                });
+                self.partitions[dp]
+                    .kv_pool
+                    .commit_prefix_blocks(seq_id, commit_tokens);
+                if full_blocks > 0
+                    && let Some(pages) = self.partitions[dp].kv_pool.block_table(seq_id)
+                {
+                    let count = full_blocks.min(pages.len());
+                    self.pending_kv_transfers.push(CompiledKvTransfer {
+                        kind: OnecatKvTransferKind::ONECAT_KV_XFER_L1_SAVE,
+                        src_dp: dp as u32,
+                        dst_dp: dp as u32,
+                        src_slot: seq.req_slot,
+                        dst_slot: -1,
+                        prefix_hash: tip_hash,
+                        src_pages: pages[..count].to_vec(),
+                        dst_pages: Vec::new(),
+                    });
+                }
+                self.prefix_dir.record_resident(dp, &key.block_hashes);
+                let _ = self.prefix_dir.record_turn_extension(
+                    dp,
+                    seq.parent_prefix_hash,
+                    tip_hash,
+                    commit_tokens.len(),
+                );
             }
-            self.prefix_dir.record_resident(dp, &key.block_hashes);
         }
         self.partitions[dp].kv_pool.free_sequence(seq_id);
         let evicted = self.partitions[dp].kv_pool.take_evicted_hashes();

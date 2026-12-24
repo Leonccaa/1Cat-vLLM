@@ -19,7 +19,7 @@ use tracing::{error, info};
 
 use crate::pd_disagg::PdOrchestrator;
 use crate::prompt_token_cache::PromptTokenCache;
-use crate::scheduler::{DpLockstepScheduler, DpSchedulerConfig};
+use crate::scheduler::{DpLockstepScheduler, DpSchedulerConfig, DpSotaPolicyConfig};
 use crate::tokenizer::OnecatTokenizer;
 
 use super::OnecatEngine;
@@ -166,6 +166,16 @@ pub(super) fn start_compiled_engine(
         plan.prefill_chunk.max(eff_block_size)
     };
     plan.prefill_chunk = eff_prefill_chunk;
+    let mut sota = DpSotaPolicyConfig::default();
+    if !info.decode_buckets.is_empty() {
+        sota.decode_buckets = info
+            .decode_buckets
+            .iter()
+            .map(|&b| ((b as usize).div_ceil(eff_dp)).max(1))
+            .collect();
+        sota.decode_buckets.sort_unstable();
+        sota.decode_buckets.dedup();
+    }
     let sched_cfg = DpSchedulerConfig {
         topology: onecat_plan::TopologyConfig {
             dp_size: eff_dp,
@@ -179,6 +189,7 @@ pub(super) fn start_compiled_engine(
         spec_max_k: plan.mtp_steps,
         eos_token_ids: eos_token_ids.clone(),
         enable_prefix_cache: plan.enable_prefix_cache,
+        sota,
     };
 
     let coord_shared = Arc::clone(&shared);
@@ -253,6 +264,10 @@ fn compiled_coordinator_loop(
         drain_incoming_dp(&shared, &mut scheduler);
 
         let Some(planned) = scheduler.build_next_step() else {
+            let idle_ops = scheduler.plan_idle_offload();
+            if !idle_ops.is_empty() {
+                let _ = runner.kv_transfer(&idle_ops);
+            }
             if last_running != 0 {
                 publish_dp_stats(&shared, &scheduler, 0.0, 0.0);
                 last_running = 0;
@@ -312,7 +327,7 @@ fn compiled_coordinator_loop(
             (0.0, step_tokens as f64 / elapsed_s)
         };
 
-        scheduler.commit_step(&outcome, tokenizer.as_ref());
+        scheduler.commit_step_with_phase(&outcome, tokenizer.as_ref(), is_prefill);
         let post_kv = scheduler.take_pending_kv_transfers();
         if !post_kv.is_empty()
             && let Err(e) = runner.kv_transfer(&post_kv)
@@ -369,4 +384,32 @@ fn publish_dp_stats(
     if snap.spec_rounds > 0 {
         st.avg_accept_len = snap.spec_accepted_tokens as f64 / snap.spec_rounds as f64;
     }
+    let draft_accepted = snap.spec_accepted_tokens.saturating_sub(snap.spec_rounds);
+    st.spec.spec_batch_rounds = snap.decode_batch_steps;
+    st.spec.spec_seq_rounds = snap.spec_rounds;
+    st.spec.spec_round_wall_us = snap.decode_time_us;
+    st.spec.draft_proposed = snap.spec_draft_proposed;
+    st.spec.draft_accepted = draft_accepted;
+    st.spec.draft_delivered = draft_accepted;
+    st.spec.delivered_tokens = snap.spec_accepted_tokens;
+    st.spec.verified_tokens = snap.spec_draft_proposed.saturating_add(snap.spec_rounds);
+    st.last_queue_wait_ms = snap.last_queue_wait_ms;
+    st.avg_queue_wait_ms = snap.avg_queue_wait_ms;
+    let total_us = snap.prefill_time_us.saturating_add(snap.decode_time_us);
+    st.scheduler.phase = snap.phase.as_str();
+    st.scheduler.prefill_time_us = snap.prefill_time_us;
+    st.scheduler.decode_time_us = snap.decode_time_us;
+    if total_us > 0 {
+        st.scheduler.prefill_time_share_pct =
+            (snap.prefill_time_us as f64) * 100.0 / (total_us as f64);
+        st.scheduler.decode_time_share_pct =
+            (snap.decode_time_us as f64) * 100.0 / (total_us as f64);
+    }
+    st.scheduler.queue_wait_p50_ms = snap.queue_wait_p50_ms;
+    st.scheduler.queue_wait_p95_ms = snap.queue_wait_p95_ms;
+    st.scheduler.itl_p50_ms = snap.itl_p50_ms;
+    st.scheduler.itl_p95_ms = snap.itl_p95_ms;
+    st.scheduler.itl_p99_ms = snap.itl_p99_ms;
+    st.scheduler.itl_max_ms = snap.itl_max_ms;
+    st.scheduler.itl_samples = snap.itl_samples;
 }
