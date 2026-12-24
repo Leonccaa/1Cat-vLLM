@@ -36,7 +36,7 @@ struct Source {
     host: Mutex<Vec<[u8; HOST]>>,
 }
 
-impl SnapshotSource for Source {
+impl SnapshotSource<DeviceMutPtr> for Source {
     fn layout(&self) -> HostKvSnapshotLayout {
         HostKvSnapshotLayout {
             state_bytes: self.state.iter().map(|&(_, n)| n).sum::<usize>() + HOST,
@@ -51,8 +51,10 @@ impl SnapshotSource for Source {
         (&self.layers, BLOCKS - 1)
     }
 
-    fn state_parts(&self, slot: i32, _: &[i32]) -> Result<Vec<StatePiece>> {
-        ensure!((0..SLOTS as i32).contains(&slot), "bad slot");
+    fn state_parts(&self, slot: i32, _: &[i32]) -> CopyResult<Vec<StatePiece>> {
+        if !(0..SLOTS as i32).contains(&slot) {
+            return Err("bad slot".into());
+        }
         Ok(self
             .state
             .iter()
@@ -67,7 +69,7 @@ impl SnapshotSource for Source {
         self.host.lock().unwrap()[slot as usize].to_vec()
     }
 
-    fn set_host_state(&self, slot: i32, state: &[u8]) -> Result<()> {
+    fn set_host_state(&self, slot: i32, state: &[u8]) -> CopyResult<()> {
         self.host.lock().unwrap()[slot as usize] = state.try_into()?;
         Ok(())
     }
@@ -167,7 +169,7 @@ impl Rig {
         };
         let (tx, replies) = channel();
         Ok(Self {
-            io: DeviceSnapshotIo::on_device(&sess, source.clone(), cfg)?,
+            io: on_device(&sess, source.clone(), cfg)?,
             stall: Stall::new(&sess)?,
             source,
             replies,
@@ -215,7 +217,7 @@ impl Rig {
     ) -> u64 {
         self.next += 1;
         let tx = self.tx.clone();
-        DeviceSnapshotIo::submit_after(
+        submit_after(
             Some(&self.io),
             &self.sess,
             HostKvSnapshotBatch {
@@ -458,5 +460,5 @@ fn cuda_directions_progress_past_each_other() -> Result<()> {
         "12 rounds in {:?}, copy threads busy {overlap} us",
         start.elapsed()
     );
-    rig.io.close()
+    rig.io.close().map_err(anyhow::Error::from_boxed)
 }

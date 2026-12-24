@@ -5,13 +5,13 @@ use std::sync::atomic::AtomicUsize;
 use std::thread::JoinHandle;
 use std::time::Duration;
 
-use super::super::store::{Kind, PageShape, SnapshotStore, zeroed};
 use super::*;
+use crate::store::{Kind, PageShape, SnapshotStore, zeroed};
 
-const BASE: u64 = 0x7f00_0000_0000;
+const BASE: usize = 0x7f00_0000_0000;
 
-fn gpu(off: usize) -> DeviceMutPtr {
-    DeviceMutPtr::from_raw_u64(BASE + off as u64)
+fn gpu(off: usize) -> usize {
+    BASE + off
 }
 
 /// Copies run at `sync`. Touching a half whose DMA is still queued sees stale bytes.
@@ -34,7 +34,9 @@ impl Model {
 
     fn issue(&mut self, op: (bool, usize, usize, usize)) -> Result<()> {
         if let Some(left) = &mut self.fail_issue {
-            anyhow::ensure!(*left > 0, "injected enqueue failure");
+            if *left == 0 {
+                return Err("injected enqueue failure".into());
+            }
             *left -= 1;
         }
         self.queued.push(op);
@@ -43,18 +45,24 @@ impl Model {
 }
 
 impl Dma for Model {
+    type Ptr = usize;
+    fn offset(ptr: usize, bytes: usize) -> usize {
+        ptr + bytes
+    }
     type Ready = ();
     fn after(&mut self, _: &()) -> Result<()> {
         Ok(())
     }
-    fn d2h(&mut self, stage: usize, g: DeviceMutPtr, n: usize) -> Result<()> {
-        self.issue((true, stage, (g.as_u64() - BASE) as usize, n))
+    fn d2h(&mut self, stage: usize, g: usize, n: usize) -> Result<()> {
+        self.issue((true, stage, g - BASE, n))
     }
-    fn h2d(&mut self, g: DeviceMutPtr, stage: usize, n: usize) -> Result<()> {
-        self.issue((false, stage, (g.as_u64() - BASE) as usize, n))
+    fn h2d(&mut self, g: usize, stage: usize, n: usize) -> Result<()> {
+        self.issue((false, stage, g - BASE, n))
     }
     fn sync(&mut self, staging: &mut [u8]) -> Result<()> {
-        anyhow::ensure!(!self.fail_sync, "injected sync failure");
+        if self.fail_sync {
+            return Err("injected sync failure".into());
+        }
         for (d2h, stage, g, n) in self.queued.drain(..) {
             if d2h {
                 staging[stage..stage + n].copy_from_slice(&self.mem[g..g + n]);
@@ -70,9 +78,9 @@ fn run(
     dma: &mut Model,
     staging: &mut [u8],
     slabs: &SlabSet,
-    segments: impl Iterator<Item = Segment> + Clone,
+    segments: impl Iterator<Item = Segment<usize>> + Clone,
     saving: bool,
-) -> (Result<u64, PipeError>, HostKvSnapshotTiming) {
+) -> (Result<u64, Stop>, HostKvSnapshotTiming) {
     let mut timing = HostKvSnapshotTiming::default();
     let result = Pipe {
         dma,
@@ -150,7 +158,7 @@ fn a_32k_endpoint_round_trips_whatever_the_page_order() {
             let segments = parts
                 .iter()
                 .copied()
-                .chain(index_segments(&runs, &bases, width));
+                .chain(index_segments::<Model>(&runs, &bases, width));
 
             let mut dma = Model::new(src.clone());
             let (saved, timing) = run(&mut dma, &mut staging, &slabs, segments.clone(), true);
@@ -187,7 +195,7 @@ fn a_32k_endpoint_round_trips_whatever_the_page_order() {
     }
 }
 
-fn small() -> (SnapshotStore, SlabSet, Vec<Segment>) {
+fn small() -> (SnapshotStore, SlabSet, Vec<Segment<usize>>) {
     let mut store = SnapshotStore::new(
         PageShape::new(300, 1).unwrap(),
         PageShape::new(8, 1).unwrap(),
@@ -275,7 +283,7 @@ fn an_enqueue_failure_drains_and_a_sync_failure_is_fatal() {
             segments.iter().copied(),
             saving,
         );
-        assert!(matches!(r, Err(PipeError::Drained(_))) && dma.queued.is_empty());
+        assert!(matches!(r, Err(Stop::Drained(_))) && dma.queued.is_empty());
         let mut dma = Model::new(vec![1; 600]);
         dma.fail_sync = true;
         let (r, _) = run(
@@ -285,7 +293,7 @@ fn an_enqueue_failure_drains_and_a_sync_failure_is_fatal() {
             segments.iter().copied(),
             saving,
         );
-        assert!(matches!(r, Err(PipeError::Fatal(_))));
+        assert!(matches!(r, Err(Stop::Fatal(_))));
     }
     let past = [Segment {
         gpu: gpu(0),
@@ -296,7 +304,7 @@ fn an_enqueue_failure_drains_and_a_sync_failure_is_fatal() {
     }];
     let mut dma = Model::new(vec![1; 600]);
     let (r, _) = run(&mut dma, &mut [0; 32], &slabs, past.into_iter(), true);
-    assert!(matches!(r, Err(PipeError::Drained(_))) && dma.queued.is_empty());
+    assert!(matches!(r, Err(Stop::Drained(_))) && dma.queued.is_empty());
     let (r, t) = run(&mut dma, &mut [0; 32], &slabs, std::iter::empty(), true);
     assert!(r.is_ok() && t == HostKvSnapshotTiming::default());
 }
@@ -324,7 +332,7 @@ fn restore_cancelled_during_first_stage_does_not_issue_dma() {
                 cancelled.store(true, Ordering::Release);
             }
         }));
-        assert!(matches!(result, Err(PipeError::Cancelled)));
+        assert!(matches!(result, Err(Stop::Cancelled)));
         assert_eq!(timing.dma_bytes, issued);
         assert!(dma.queued.is_empty());
         if issued == 0 {
@@ -345,6 +353,10 @@ struct Rank {
 }
 
 impl Dma for Rank {
+    type Ptr = usize;
+    fn offset(ptr: usize, bytes: usize) -> usize {
+        ptr + bytes
+    }
     type Ready = ();
     fn turn(&self) -> Turn {
         self.turn.clone()
@@ -352,14 +364,14 @@ impl Dma for Rank {
     fn after(&mut self, _: &()) -> Result<()> {
         Ok(())
     }
-    fn d2h(&mut self, stage: usize, g: DeviceMutPtr, n: usize) -> Result<()> {
+    fn d2h(&mut self, stage: usize, g: usize, n: usize) -> Result<()> {
         if !std::mem::replace(&mut self.copying, true) {
             let now = self.busy[0].fetch_add(1, Ordering::SeqCst) + 1;
             self.busy[1].fetch_max(now, Ordering::SeqCst);
         }
         self.model.d2h(stage, g, n)
     }
-    fn h2d(&mut self, g: DeviceMutPtr, stage: usize, n: usize) -> Result<()> {
+    fn h2d(&mut self, g: usize, stage: usize, n: usize) -> Result<()> {
         self.model.h2d(g, stage, n)
     }
     fn sync(&mut self, staging: &mut [u8]) -> Result<()> {
@@ -423,9 +435,9 @@ fn save(rank: usize, turn: &Turn, busy: &Arc<[AtomicUsize; 2]>, end: End) -> Joi
                 assert_eq!(n, bytes as u64);
                 assert_eq!(slabs.get(0).unwrap().read()[..bytes], src);
             }
-            (End::Enqueue, Err(PipeError::Drained(_)))
-            | (End::Sync, Err(PipeError::Fatal(_)))
-            | (End::Cancel, Err(PipeError::Cancelled)) => {}
+            (End::Enqueue, Err(Stop::Drained(_)))
+            | (End::Sync, Err(Stop::Fatal(_)))
+            | (End::Cancel, Err(Stop::Cancelled)) => {}
             (end, _) => panic!("rank {rank}: wrong result for {end:?}"),
         }
     })

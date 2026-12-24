@@ -15,7 +15,7 @@ use crate::blocks::{
 };
 
 use super::Qwen4MoeRank;
-use super::high_capacity::{HostKvLoad, Qwen4HostKv};
+use super::high_capacity::HostKvLoad;
 use super::load_shape::LoadShape;
 use super::tiered_kv::alloc_qwen4_kv_arena_and_tiered;
 use super::types::{MoeExpertFormat, MoeOrDenseMlp, Qwen4Layer};
@@ -493,7 +493,7 @@ pub(super) struct KvPlacement {
     pub total_virtual_blocks: usize,
     pub kv_arena: PagedKvArena,
     pub tiered_kv: Option<TieredKvShared>,
-    pub hostkv: Option<Qwen4HostKv>,
+    pub hostkv: Option<crate::HostKvDevice>,
     pub prefix_gdn_budget_bytes: usize,
 }
 

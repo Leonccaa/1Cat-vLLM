@@ -12,7 +12,12 @@ use serde_json::json;
 
 use super::super::load_shape::LoadedWeights;
 use super::*;
-use crate::hostkv_view::{KvReadRequest, KvReadView, KvWriteRequest, KvWriteView};
+use crate::HostKvPath;
+use crate::hostkv_view::{
+    HostKvBinding, HostKvViews, KvReadRequest, KvReadView, KvWriteRequest, KvWriteView, lend,
+    sync_bindings,
+};
+use anyhow::bail;
 
 const GIB: u64 = 1 << 30;
 /// PLE convolution state of one slot: 4 streams of 2560 channels.

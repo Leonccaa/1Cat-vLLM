@@ -2,10 +2,13 @@
 // Copyright (c) 2025-2026 1CatAI and contributors
 
 //! Retain native save sources across the scheduler/transfer handoff.
-use std::collections::VecDeque;
 use std::time::Instant;
 
-use onecat_hostkv::{draft::DraftWindow, prefix::History};
+use onecat_hostkv::{
+    draft::DraftWindow,
+    prefix::History,
+    queue::{Candidate, SaveQueue, Skipped},
+};
 use onecat_kv::{
     HybridPrefixCache, HybridStateKind, PagedKvPool, PrefixKey, hostkv_save::PrefixSource,
 };
@@ -92,16 +95,14 @@ struct InFlight {
 }
 
 pub(super) struct HostKvSaves {
-    queue: VecDeque<SaveSource>,
+    queue: SaveQueue<SaveSource>,
     in_flight: Option<InFlight>,
-    max_slots: usize,
-    max_blocks: usize,
     stats: HostKvSaveStats,
 }
 
 impl HostKvSaves {
     pub(super) fn queued(&self) -> usize {
-        self.queue.len()
+        self.queue.pending.len()
     }
 
     pub(super) fn cancelled_in_flight(&self) -> bool {
@@ -112,33 +113,10 @@ impl HostKvSaves {
     /// admits exact RAM payload bytes when the next transfer is prepared.
     pub(super) fn new(max_slots: usize, max_blocks: usize) -> Self {
         Self {
-            queue: VecDeque::new(),
+            queue: SaveQueue::new(max_slots, max_blocks),
             in_flight: None,
-            max_slots,
-            max_blocks,
             stats: HostKvSaveStats::default(),
         }
-    }
-
-    fn fits(&self, len: usize, omit: Option<usize>) -> bool {
-        let held =
-            self.queue.len() + usize::from(self.in_flight.is_some()) - usize::from(omit.is_some());
-        let Some(remaining) = self.max_blocks.checked_sub(len) else {
-            return false;
-        };
-        // Each source owns a key and a block table even when their contents are shared.
-        // The admitted chains already sum to at most max_blocks, so the sum cannot overflow.
-        held < self.max_slots
-            && self
-                .queue
-                .iter()
-                .enumerate()
-                .filter(|(i, _)| Some(*i) != omit)
-                .map(|(_, source)| source)
-                .chain(self.in_flight.iter().map(|batch| &batch.source))
-                .map(|source| source.key.len())
-                .sum::<usize>()
-                <= remaining
     }
 
     fn enqueue(
@@ -150,49 +128,42 @@ impl HostKvSaves {
         kind: SaveKind,
         session: Option<u64>,
     ) {
-        let mut replace = session.filter(|_| kind.is_turn()).and_then(|session| {
-            self.queue
-                .iter()
-                .position(|old| old.session == Some(session) && !old.kind.is_fork())
-        });
-        if !self.fits(key.len(), replace) {
-            replace = if kind.is_turn() && replace.is_none() {
-                self.queue
-                    .back()
-                    .filter(|last| !last.kind.is_turn())
-                    .map(|_| self.queue.len() - 1)
-            } else {
-                None
-            };
-            if replace.is_none() || !self.fits(key.len(), replace) {
+        let issued = self.in_flight.as_ref().map(|f| f.source.key.len());
+        let old = self.queue.enqueue(
+            Candidate {
+                kind,
+                session,
+                blocks: key.len(),
+            },
+            issued,
+            |s| Candidate {
+                kind: s.kind,
+                session: s.session,
+                blocks: s.key.len(),
+            },
+            || SaveSource::acquire(pool, cache, seq_id, key, kind, session),
+        );
+        match old {
+            Err(Skipped::Budget) => {
                 self.stats.source_budget += 1;
                 return;
             }
-        }
-        // Keep the old source until its replacement is successfully pinned.
-        let Some(source) = SaveSource::acquire(pool, cache, seq_id, key, kind, session) else {
-            self.stats.source_unavailable += 1;
-            return;
-        };
-        if let Some(old) = replace.and_then(|i| self.queue.remove(i)) {
-            if !old.kind.is_turn() {
-                self.stats.source_budget += 1;
-            } else {
-                self.stats.superseded += 1;
+            Err(Skipped::Unavailable) => {
+                self.stats.source_unavailable += 1;
+                return;
             }
-            old.release(pool, cache);
+            Ok(Some(old)) => {
+                if old.kind.is_turn() {
+                    self.stats.superseded += 1;
+                } else {
+                    self.stats.source_budget += 1;
+                }
+                old.release(pool, cache);
+            }
+            Ok(None) => {}
         }
-        let index = if !source.kind.is_turn() {
-            self.queue.len()
-        } else {
-            self.queue
-                .iter()
-                .position(|s| !s.kind.is_turn())
-                .unwrap_or(self.queue.len())
-        };
-        self.queue.insert(index, source);
         self.stats.queued += 1;
-        let held = self.queue.len() + usize::from(self.in_flight.is_some());
+        let held = self.queued() + usize::from(self.in_flight.is_some());
         self.stats.peak_held = self.stats.peak_held.max(held as u64);
     }
 
@@ -255,13 +226,13 @@ impl HostKvSaves {
         cache: &mut HybridPrefixCache,
         mut cancelled: impl FnMut(u64) -> bool,
     ) {
-        for _ in 0..self.queue.len() {
-            if let Some(source) = self.queue.pop_front() {
+        for _ in 0..self.queued() {
+            if let Some(source) = self.queue.pending.pop_front() {
                 if cancelled(source.seq_id) {
                     self.stats.cancelled += 1;
                     source.release(pool, cache);
                 } else {
-                    self.queue.push_back(source);
+                    self.queue.pending.push_back(source);
                 }
             }
         }
@@ -411,21 +382,18 @@ impl ContinuousScheduler {
         }
         let state = self.hostkv.as_mut()?;
         let cache = self.hybrid_cache.as_mut()?;
-        while let Some(source) = state.saves.queue.pop_front() {
+        while let Some(source) = state.saves.queue.pending.pop_front_if(|source| {
             // Don't make active decoders wait through a prefix reload and
             // the outgoing copy of that same checkpoint at once. Finish the
             // last prompt block first. The queued source can still yield.
-            if self.running.iter().any(|s| !s.is_prefilling())
+            !(self.running.iter().any(|s| !s.is_prefilling())
                 && self.running.iter().any(|s| {
                     s.req.id == source.seq_id
                         && s.is_prefilling()
                         && s.req.prompt_tokens.len() - s.prompt_processed
                             <= self.kv_pool.block_size()
-                })
-            {
-                state.saves.queue.push_front(source);
-                return None;
-            }
+                }))
+        }) {
             let ready = state.draft.ready(source.blocks.blocks(), |id| {
                 state.draft_blocks.valid(&self.kv_pool, id)
             });
@@ -469,18 +437,18 @@ impl ContinuousScheduler {
         let (Some(state), Some(cache)) = (&mut self.hostkv, &mut self.hybrid_cache) else {
             return false;
         };
-        let dropped = state.saves.queue.len() as u64;
+        let dropped = state.saves.queued() as u64;
         state.saves.stats.cancelled += dropped;
-        for source in state.saves.queue.drain(..) {
+        for source in state.saves.queue.pending.drain(..) {
             source.release(&mut self.kv_pool, cache);
         }
         dropped != 0
     }
 
     pub(crate) fn hostkv_has_saves(&self) -> bool {
-        self.hostkv
-            .as_ref()
-            .is_some_and(|state| state.history.save_in_flight() || !state.saves.queue.is_empty())
+        self.hostkv.as_ref().is_some_and(|state| {
+            state.history.save_in_flight() || !state.saves.queue.pending.is_empty()
+        })
     }
 
     pub(crate) fn hostkv_save_stats(&self) -> Option<HostKvSaveStats> {
@@ -570,7 +538,7 @@ impl ContinuousScheduler {
         let (Some(state), Some(cache)) = (&mut self.hostkv, &mut self.hybrid_cache) else {
             return false;
         };
-        let Some(source) = state.saves.queue.pop_back() else {
+        let Some(source) = state.saves.queue.pending.pop_back() else {
             return false;
         };
         state.saves.stats.native_pressure += 1;

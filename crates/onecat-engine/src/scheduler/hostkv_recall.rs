@@ -311,18 +311,20 @@ impl ContinuousScheduler {
         usable
     }
 
-    /// Requests that can use this endpoint as it is. One with a longer endpoint in RAM
-    /// waits for its own restore instead, except the owner, which already passed it over.
     fn recall_matches(&self, w: &WaitingRequest, target: &Target) -> bool {
         if w.ram.miss.is_some() || !Self::recall_live(&w.req) || w.req.lora_hash() != target.tenant
         {
             return false;
         }
-        let end = target.key.as_slice();
-        let (key, bound) = self.recall_key(w);
-        key.as_slice().starts_with(end)
-            && (w.req.id == target.owner
-                || self.recall_longest(&key.as_slice()[..bound]) <= end.len())
+        self.hostkv.as_ref().is_some_and(|s| {
+            let (key, bound) = self.recall_key(w);
+            s.history.can_join_restore(
+                target.key.as_slice(),
+                key.as_slice(),
+                bound,
+                w.req.id == target.owner,
+            )
+        })
     }
 
     fn release_waiters(&mut self, target: &Target, attempted: bool) -> bool {
@@ -687,8 +689,9 @@ impl ContinuousScheduler {
         if adopted && let Some(s) = &mut self.hostkv {
             s.draft_blocks.restored(&self.kv_pool, &f.draft_blocks);
         }
-        let result = self.hostkv_publish_restore(&f, adopted);
-        if let Some(h) = f.fallback {
+        let fallback = f.fallback;
+        let result = self.hostkv_publish_restore(f, adopted);
+        if let Some(h) = fallback {
             self.unpin_hybrid_hash(h);
         }
         if let Some(s) = &mut self.hostkv
@@ -711,7 +714,7 @@ impl ContinuousScheduler {
         Ok(())
     }
 
-    fn hostkv_publish_restore(&mut self, f: &Flight, adopted: bool) -> Result<Option<Ready>> {
+    fn hostkv_publish_restore(&mut self, f: Flight, adopted: bool) -> Result<Option<Ready>> {
         let keys = f.target.key.as_slice();
         let n = keys.len();
         if adopted {
@@ -771,11 +774,7 @@ impl ContinuousScheduler {
             s.anchor_ram_parents(&mut self.kv_pool, &keys[shared..]);
         }
         Ok(result.ok().map(|lease| Ready {
-            target: Target {
-                key: f.target.key.clone(),
-                tenant: f.target.tenant,
-                owner: f.target.owner,
-            },
+            target: f.target,
             lease,
             native_tokens: native * bs,
         }))

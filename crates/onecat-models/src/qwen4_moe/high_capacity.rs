@@ -7,7 +7,7 @@
 //! The runner then allocates what the plan says. The native arenas keep geometry and block
 //! numbers but no pages, and only the GPU snapshot slots depend on the memory of this rank.
 
-use anyhow::{Context, Result, bail, ensure};
+use anyhow::{Context, Result, ensure};
 use onecat_ops::{OnecatStream, Session};
 use onecat_plan::{HostKvBudget, ModelConfig, SM70ExecutionPlan};
 use onecat_weights::WeightArena;
@@ -16,8 +16,7 @@ use tracing::info;
 use crate::blocks::PagedKvArena;
 use crate::blocks::gdn_pool::prefix_slots_with_ratio;
 use crate::hostkv_active::HostKvDevice;
-use crate::hostkv_pool::{HostKvPath, HostKvPoolShape};
-use crate::hostkv_view::{HostKvBinding, HostKvViews};
+use crate::hostkv_pool::HostKvPoolShape;
 use crate::linear_weight::LinearWeight;
 
 use super::buffers::{
@@ -376,10 +375,7 @@ impl HostKvLoad {
             total_virtual_blocks: self.blocks,
             kv_arena,
             tiered_kv: None,
-            hostkv: Some(Qwen4HostKv {
-                device,
-                lane_write_rows: self.shape.lane_write_rows,
-            }),
+            hostkv: Some(device),
             prefix_gdn_budget_bytes: self.snapshot_gdn_bytes,
         })
     }
@@ -458,69 +454,4 @@ fn pool_shape(plan: &SM70ExecutionPlan, rank: usize, load: &LoadShape) -> Result
         dcp_size: a.dcp_size,
         dcp_rank: plan.dcp_rank(rank),
     })
-}
-
-/// The rank's pool, shared by the Main runner and the Prefill Lane.
-pub(super) struct Qwen4HostKv {
-    pub(super) device: HostKvDevice,
-    lane_write_rows: usize,
-}
-
-impl Qwen4HostKv {
-    pub(super) fn main_views(
-        &self,
-        sess: &Session,
-        stream: OnecatStream,
-    ) -> Result<Box<dyn HostKvViews>> {
-        Ok(Box::new(self.device.path(
-            sess,
-            HostKvPath::Main,
-            stream,
-        )?))
-    }
-
-    pub(super) fn lane_views(
-        &self,
-        lane_sess: &Session,
-        max_chunk_tokens: usize,
-        stream: OnecatStream,
-    ) -> Result<Box<dyn HostKvViews>> {
-        ensure!(
-            max_chunk_tokens <= self.lane_write_rows,
-            "host KV: Lane chunks of {max_chunk_tokens} tokens exceed the planned {} rows",
-            self.lane_write_rows
-        );
-        Ok(Box::new(self.device.path(
-            lane_sess,
-            HostKvPath::Lane,
-            stream,
-        )?))
-    }
-}
-
-/// Views of one path. `'static` because they own their part of the pool.
-type Views<'a> = Option<&'a mut (dyn HostKvViews + 'static)>;
-
-/// Bindings of another KV backend must not get lost silently.
-pub(super) fn sync_bindings(
-    views: Views<'_>,
-    updates: &[HostKvBinding],
-    stream: OnecatStream,
-) -> Result<()> {
-    match views {
-        Some(views) => views.sync_bindings(updates, stream),
-        None if updates.is_empty() => Ok(()),
-        None => bail!(
-            "{} host KV bindings for a runner on native KV",
-            updates.len()
-        ),
-    }
-}
-
-pub(super) fn lend(views: Views<'_>, lending: bool, stream: OnecatStream) -> Result<()> {
-    match views {
-        Some(views) => views.lend(lending, stream),
-        None if !lending => Ok(()),
-        None => bail!("a runner on native KV has no host KV slots to lend"),
-    }
 }

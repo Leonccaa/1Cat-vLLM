@@ -10,16 +10,13 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Instant;
 
-use anyhow::{Context, Result};
-use onecat_ops::DeviceMutPtr;
-
-use super::HostKvSnapshotTiming;
-use super::store::{Lease, Slab};
+use super::{CopyError, CopyResult as Result, HostKvSnapshotTiming, Stop};
+use crate::store::{Lease, Slab};
 
 /// One contiguous GPU range and its bytes in a slab.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) struct Segment {
-    pub gpu: DeviceMutPtr,
+pub(crate) struct Segment<P> {
+    pub gpu: P,
     /// Position in the batch's slab list.
     pub slab: usize,
     pub off: usize,
@@ -57,7 +54,7 @@ impl SlabSet {
         self.0
             .get(i)
             .map(Arc::as_ref)
-            .context("missing Host KV slab")
+            .ok_or_else(|| "missing Host KV slab".into())
     }
 }
 
@@ -91,14 +88,14 @@ pub(crate) fn index_runs(
 
 /// Layer by layer in GPU block order, generated on demand: a scattered 512K-token
 /// endpoint has hundreds of thousands of segments.
-pub(crate) fn index_segments<'a>(
+pub(crate) fn index_segments<'a, D: Dma>(
     runs: &'a [IndexRun],
-    layers: &'a [DeviceMutPtr],
+    layers: &'a [D::Ptr],
     width: usize,
-) -> impl Iterator<Item = Segment> + Clone + 'a {
+) -> impl Iterator<Item = Segment<D::Ptr>> + Clone + 'a {
     layers.iter().enumerate().flat_map(move |(layer, gpu)| {
         runs.iter().map(move |r| Segment {
-            gpu: gpu.byte_add(r.block * width),
+            gpu: D::offset(*gpu, r.block * width),
             slab: r.slab,
             off: (layer * r.capacity + r.page) * width,
             bytes: r.len * width,
@@ -108,20 +105,20 @@ pub(crate) fn index_segments<'a>(
 }
 
 #[derive(Clone, Copy)]
-struct Piece {
-    seg: Segment,
+struct Piece<P> {
+    seg: Segment<P>,
     stage: usize,
 }
 
 /// DMA and host copies walk the same segments independently. A cursor holds at most one
 /// pending segment, possibly the rest of one split at a half boundary.
 #[derive(Clone)]
-struct Cursor<I> {
+struct Cursor<I, P> {
     segments: I,
-    pending: Option<Segment>,
+    pending: Option<Segment<P>>,
 }
 
-impl<I: Iterator<Item = Segment>> Cursor<I> {
+impl<I: Iterator<Item = Segment<P>>, P: Copy> Cursor<I, P> {
     fn has_next(&mut self) -> bool {
         if self.pending.is_none() {
             self.pending = self.segments.find(|seg| seg.bytes != 0);
@@ -129,7 +126,7 @@ impl<I: Iterator<Item = Segment>> Cursor<I> {
         self.pending.is_some()
     }
 
-    fn pieces(&mut self, half: usize) -> impl Iterator<Item = Piece> + '_ {
+    fn pieces<D: Dma<Ptr = P>>(&mut self, half: usize) -> impl Iterator<Item = Piece<P>> + '_ {
         let mut used = 0;
         std::iter::from_fn(move || {
             if used == half || !self.has_next() {
@@ -139,7 +136,7 @@ impl<I: Iterator<Item = Segment>> Cursor<I> {
             let bytes = seg.bytes.min(half - used);
             if bytes < seg.bytes {
                 self.pending = Some(Segment {
-                    gpu: seg.gpu.byte_add(bytes),
+                    gpu: D::offset(seg.gpu, bytes),
                     off: seg.off + bytes,
                     bytes: seg.bytes - bytes,
                     ..seg
@@ -156,8 +153,14 @@ impl<I: Iterator<Item = Segment>> Cursor<I> {
 }
 
 /// One direction's stream. Tests replace it with a CPU model.
-pub(crate) trait Dma: Send + 'static {
+pub trait Dma: Send + 'static {
+    /// Opaque device range base. Only the adapter knows how to advance it.
+    type Ptr: Copy + Eq + Send + Sync + 'static;
+    fn offset(ptr: Self::Ptr, bytes: usize) -> Self::Ptr;
+
     type Ready: Send + 'static;
+
+    fn report(_result: &super::HostKvSnapshotResult, _states: usize, _pages: usize) {}
 
     /// Held from the first copy of a saved chunk until the stream is empty again.
     fn turn(&self) -> Option<Arc<Mutex<()>>> {
@@ -167,19 +170,10 @@ pub(crate) trait Dma: Send + 'static {
     /// Wait on this thread for the batch's dependency. A stream that waits instead could
     /// hold back unrelated streams that share its hardware queue.
     fn after(&mut self, ready: &Self::Ready) -> Result<()>;
-    fn d2h(&mut self, stage: usize, gpu: DeviceMutPtr, bytes: usize) -> Result<()>;
-    fn h2d(&mut self, gpu: DeviceMutPtr, stage: usize, bytes: usize) -> Result<()>;
+    fn d2h(&mut self, stage: usize, gpu: Self::Ptr, bytes: usize) -> Result<()>;
+    fn h2d(&mut self, gpu: Self::Ptr, stage: usize, bytes: usize) -> Result<()>;
     /// Wait for every issued copy. `staging` is the host view of the staging area.
     fn sync(&mut self, staging: &mut [u8]) -> Result<()>;
-}
-
-pub(crate) enum PipeError {
-    /// Cancelled between chunks. Every issued copy has finished.
-    Cancelled,
-    /// The stream is idle again.
-    Drained(anyhow::Error),
-    /// The device may still use the staging area and the GPU ranges.
-    Fatal(anyhow::Error),
 }
 
 pub(crate) struct Pipe<'a, D> {
@@ -201,27 +195,28 @@ impl<D: Dma> Pipe<'_, D> {
         self.staging.len() / 2
     }
 
-    fn drain_then(&mut self, err: anyhow::Error) -> PipeError {
+    fn drain_then(&mut self, err: CopyError) -> Stop {
         match self.dma.sync(self.staging) {
             Ok(()) => {
                 self.timing.dma_bytes = self.bytes;
-                PipeError::Drained(err)
+                Stop::Drained(err)
             }
-            Err(sync) => PipeError::Fatal(sync.context(format!(
-                "Host KV copy failed and its stream could not drain: {err:#}"
-            ))),
+            Err(sync) => Stop::Fatal(
+                format!("Host KV copy failed and its stream could not drain: {err:#}: {sync:#}")
+                    .into(),
+            ),
         }
     }
 
-    fn issue(&mut self, chunk: impl Iterator<Item = Piece>, i: usize) -> Result<(), PipeError> {
+    fn issue(&mut self, chunk: impl Iterator<Item = Piece<D::Ptr>>, i: usize) -> Result<(), Stop> {
         let base = (i % 2) * self.half();
         let start = Instant::now();
         let mut pieces = chunk.peekable();
         while let Some(mut p) = pieces.next() {
             // The dummy block at the end of each layer keeps two layers from touching.
             while p.seg.index
-                && let Some(next) =
-                    pieces.next_if(|n| n.seg.index && n.seg.gpu == p.seg.gpu.byte_add(p.seg.bytes))
+                && let Some(next) = pieces
+                    .next_if(|n| n.seg.index && n.seg.gpu == D::offset(p.seg.gpu, p.seg.bytes))
             {
                 p.seg.bytes += next.seg.bytes;
             }
@@ -241,18 +236,22 @@ impl<D: Dma> Pipe<'_, D> {
         Ok(())
     }
 
-    fn wait(&mut self) -> Result<(), PipeError> {
+    fn wait(&mut self) -> Result<(), Stop> {
         let start = Instant::now();
-        self.dma
-            .sync(self.staging)
-            .map_err(|e| PipeError::Fatal(e.context("Host KV copy stream could not drain")))?;
+        self.dma.sync(self.staging).map_err(|e| {
+            Stop::Fatal(format!("Host KV copy stream could not drain: {e:#}").into())
+        })?;
         self.timing.copy_wait_us += us(start);
         self.timing.dma_bytes = self.bytes;
         self.timing.chunks += 1;
         Ok(())
     }
 
-    fn host_copy(&mut self, chunk: impl Iterator<Item = Piece>, i: usize) -> Result<(), PipeError> {
+    fn host_copy(
+        &mut self,
+        chunk: impl Iterator<Item = Piece<D::Ptr>>,
+        i: usize,
+    ) -> Result<(), Stop> {
         let base = (i % 2) * self.half();
         let start = Instant::now();
         for p in chunk {
@@ -265,25 +264,25 @@ impl<D: Dma> Pipe<'_, D> {
         Ok(())
     }
 
-    fn copy_piece(&mut self, seg: Segment, stage: std::ops::Range<usize>) -> Result<()> {
+    fn copy_piece(&mut self, seg: Segment<D::Ptr>, stage: std::ops::Range<usize>) -> Result<()> {
         let host = seg.off..seg.off + seg.bytes;
         let slab = self.slabs.get(seg.slab)?;
         let short = "Host KV copy exceeds its slab";
         if self.saving {
             let mut ram = slab.write();
             ram.get_mut(host)
-                .context(short)?
+                .ok_or(short)?
                 .copy_from_slice(&self.staging[stage]);
         } else {
-            self.staging[stage].copy_from_slice(slab.read().get(host).context(short)?);
+            self.staging[stage].copy_from_slice(slab.read().get(host).ok_or(short)?);
         }
         Ok(())
     }
 
     /// The stream is idle here, so the remaining chunks can simply be dropped.
-    fn stop_if_cancelled(&self) -> Result<(), PipeError> {
+    fn stop_if_cancelled(&self) -> Result<(), Stop> {
         if self.cancelled.load(Ordering::Acquire) {
-            return Err(PipeError::Cancelled);
+            return Err(Stop::Cancelled);
         }
         Ok(())
     }
@@ -291,8 +290,8 @@ impl<D: Dma> Pipe<'_, D> {
     /// Returns the bytes copied, with every copy finished.
     pub fn run(
         mut self,
-        segments: impl Iterator<Item = Segment> + Clone,
-    ) -> Result<u64, PipeError> {
+        segments: impl Iterator<Item = Segment<D::Ptr>> + Clone,
+    ) -> Result<u64, Stop> {
         let half = self.half();
         let mut dma = Cursor {
             segments,
@@ -308,36 +307,36 @@ impl<D: Dma> Pipe<'_, D> {
             while dma.has_next() {
                 let held = turn.lock().unwrap_or_else(PoisonError::into_inner);
                 self.stop_if_cancelled()?;
-                self.issue(dma.pieces(half), 0)?;
+                self.issue(dma.pieces::<D>(half), 0)?;
                 self.wait()?;
                 drop(held);
                 self.stop_if_cancelled()?;
-                self.host_copy(cpu.pieces(half), 0)?;
+                self.host_copy(cpu.pieces::<D>(half), 0)?;
             }
         } else if self.saving {
             // The DMA of chunk i + 1 overlaps the host copy of chunk i.
             if dma.has_next() {
-                self.issue(dma.pieces(half), 0)?;
+                self.issue(dma.pieces::<D>(half), 0)?;
             }
             while cpu.has_next() {
                 self.wait()?;
                 self.stop_if_cancelled()?;
                 if dma.has_next() {
-                    self.issue(dma.pieces(half), i + 1)?;
+                    self.issue(dma.pieces::<D>(half), i + 1)?;
                 }
-                self.host_copy(cpu.pieces(half), i)?;
+                self.host_copy(cpu.pieces::<D>(half), i)?;
                 i += 1;
             }
         } else {
             // The host copy of chunk i + 1 overlaps the DMA of chunk i.
             if cpu.has_next() {
-                self.host_copy(cpu.pieces(half), 0)?;
+                self.host_copy(cpu.pieces::<D>(half), 0)?;
                 self.stop_if_cancelled()?;
             }
             while dma.has_next() {
-                self.issue(dma.pieces(half), i)?;
+                self.issue(dma.pieces::<D>(half), i)?;
                 if cpu.has_next() {
-                    self.host_copy(cpu.pieces(half), i + 1)?;
+                    self.host_copy(cpu.pieces::<D>(half), i + 1)?;
                 }
                 self.wait()?;
                 self.stop_if_cancelled()?;
@@ -349,5 +348,5 @@ impl<D: Dma> Pipe<'_, D> {
 }
 
 #[cfg(test)]
-#[path = "hostkv_snapshot_pipe_tests.rs"]
+#[path = "pipe_tests.rs"]
 mod tests;

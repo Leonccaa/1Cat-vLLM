@@ -157,7 +157,7 @@ fn a_device_error_stays_readable_after_the_engine_gives_up() {
     // Keep the other rank's reply: dropping it would answer for that rank.
     let mut replies = r.taken();
     let (_, reply) = replies.remove(0);
-    reply(answer(1, Save, Failed(anyhow!("copy failed")), 40));
+    reply(answer(1, Save, Failed("copy failed".into()), 40));
     assert!(r.pump().is_err());
     let st = r.published();
     assert_eq!((st.prefix.errors, st.prefix.saves), (1, 0));

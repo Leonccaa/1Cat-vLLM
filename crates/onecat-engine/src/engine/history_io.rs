@@ -119,10 +119,10 @@ impl ReplyTo {
 impl Drop for ReplyTo {
     fn drop(&mut self) {
         if let Some(inbox) = self.inbox.take() {
-            let error = anyhow!("rank {} dropped Host KV batch {}", self.rank, self.batch_id);
+            let error = format!("rank {} dropped Host KV batch {}", self.rank, self.batch_id);
             inbox.push(RankReply {
                 rank: self.rank,
-                result: self.without_copy(HostKvSnapshotOutcome::Failed(error)),
+                result: self.without_copy(HostKvSnapshotOutcome::Failed(error.into())),
             });
         }
     }

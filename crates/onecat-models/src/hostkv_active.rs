@@ -148,7 +148,7 @@ impl Geometry {
         } else if more_draft {
             Writeback::Continue
         } else {
-            // Qwen4 publishes prompt checkpoints only. Decode is private to
+            // Only prompt checkpoints are published. Decode is private to
             // Main and a speculative page can become partial again on rollback.
             Writeback::Retain
         }
@@ -416,6 +416,28 @@ impl HostKvDevice {
         Ok(Self {
             pool: Arc::new(pool),
         })
+    }
+
+    pub(crate) fn main_views(
+        &self,
+        sess: &Session,
+        stream: OnecatStream,
+    ) -> Result<Box<dyn HostKvViews>> {
+        Ok(Box::new(self.path(sess, HostKvPath::Main, stream)?))
+    }
+
+    pub(crate) fn lane_views(
+        &self,
+        sess: &Session,
+        max_chunk_tokens: usize,
+        stream: OnecatStream,
+    ) -> Result<Box<dyn HostKvViews>> {
+        let rows = self.pool.geometry.write_rows(HostKvPath::Lane);
+        ensure!(
+            max_chunk_tokens <= rows,
+            "host KV: Lane chunks of {max_chunk_tokens} tokens exceed the planned {rows} rows"
+        );
+        Ok(Box::new(self.path(sess, HostKvPath::Lane, stream)?))
     }
 
     /// Views of one path. A path has one writer, so one context at a time.

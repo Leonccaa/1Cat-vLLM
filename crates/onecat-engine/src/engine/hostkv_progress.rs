@@ -188,7 +188,7 @@ impl Progress {
                 }
                 Outcome::Cancelled => false,
                 Outcome::Failed(e) => {
-                    return Err(e)
+                    return Err(anyhow::Error::from_boxed(e))
                         .with_context(|| format!("Host KV transfer {id} failed on rank {rank}"));
                 }
             };

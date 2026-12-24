@@ -19,8 +19,8 @@ use crate::{
 };
 
 use super::Qwen4MoeRank;
-use super::high_capacity::{lend, sync_bindings};
 use super::prefill_lane::Qwen4PrefillLaneRunner;
+use crate::hostkv_view::{lend, sync_bindings};
 
 impl ModelRunner for Qwen4MoeRank {
     fn prepare_step(
@@ -651,7 +651,7 @@ impl ModelRunner for Qwen4MoeRank {
     }
 
     fn hostkv_device(&self) -> Option<&crate::HostKvDevice> {
-        self.shared.hostkv.as_ref().map(|kv| &kv.device)
+        self.shared.hostkv.as_ref()
     }
 
     fn hostkv_snapshot(&mut self) -> Option<&mut dyn HostKvSnapshotRunner> {

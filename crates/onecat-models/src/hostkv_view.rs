@@ -10,7 +10,7 @@
 //! All calls enqueue work on `stream` and may run inside graph capture: returned
 //! addresses must stay fixed for a given graph key, only device tables change.
 
-use anyhow::Result;
+use anyhow::{Result, bail};
 use onecat_ops::{DeviceMutPtr, DevicePtr, OnecatStream};
 
 use crate::blocks::KvLayerStorage;
@@ -129,4 +129,31 @@ pub trait HostKvViews: Send {
     /// Joins outstanding work into `stream`. Also called when a step is
     /// cancelled between layers.
     fn end_segment(&self, stream: OnecatStream) -> Result<()>;
+}
+
+/// Views of one path. `'static` because they own their part of the pool.
+type Views<'a> = Option<&'a mut (dyn HostKvViews + 'static)>;
+
+/// Bindings of another KV backend must not get lost silently.
+pub(crate) fn sync_bindings(
+    views: Views<'_>,
+    updates: &[HostKvBinding],
+    stream: OnecatStream,
+) -> Result<()> {
+    match views {
+        Some(views) => views.sync_bindings(updates, stream),
+        None if updates.is_empty() => Ok(()),
+        None => bail!(
+            "{} host KV bindings for a runner on native KV",
+            updates.len()
+        ),
+    }
+}
+
+pub(crate) fn lend(views: Views<'_>, lending: bool, stream: OnecatStream) -> Result<()> {
+    match views {
+        Some(views) => views.lend(lending, stream),
+        None if !lending => Ok(()),
+        None => bail!("a runner on native KV has no host KV slots to lend"),
+    }
 }

@@ -11,16 +11,13 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError, mpsc};
 use std::thread::JoinHandle;
 use std::time::Instant;
 
-use anyhow::{Context, Result, ensure};
-
-use super::pipe::{
-    Dma, IndexRun, Pipe, PipeError, Segment, SlabSet, index_runs, index_segments, us,
-};
-use super::store::{Kind, PageShape, Slot, SnapshotStore, zeroed};
+use super::pipe::{Dma, IndexRun, Pipe, Segment, SlabSet, index_runs, index_segments, us};
 use super::{
-    HostKvSnapshotBatch, HostKvSnapshotDirection, HostKvSnapshotOutcome as Outcome,
-    HostKvSnapshotReply, HostKvSnapshotResult, HostKvSnapshotTiming, SnapshotSource, StatePiece,
+    CopyResult as Result, HostKvSnapshotBatch, HostKvSnapshotDirection,
+    HostKvSnapshotOutcome as Outcome, HostKvSnapshotReply, HostKvSnapshotResult,
+    HostKvSnapshotTiming, SnapshotSource, StatePiece, Stop,
 };
+use crate::store::{Kind, PageShape, Slot, SnapshotStore, zeroed};
 
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(PoisonError::into_inner)
@@ -43,44 +40,49 @@ struct Reply {
 
 impl Reply {
     fn send(mut self, outcome: Outcome) {
-        self.finish(outcome);
+        self.finish(outcome, |_| {});
     }
 
-    fn finish(&mut self, outcome: Outcome) {
-        let Some(send) = self.send.take() else {
-            return;
-        };
-        lock(&self.shared.open).remove(&self.batch_id);
-        send(HostKvSnapshotResult {
+    fn finish(&mut self, outcome: Outcome, report: impl FnOnce(&HostKvSnapshotResult)) {
+        let result = HostKvSnapshotResult {
             batch_id: self.batch_id,
             direction: self.direction,
             outcome,
             timing: self.timing,
-        });
+        };
+        report(&result);
+        let Some(send) = self.send.take() else {
+            return;
+        };
+        lock(&self.shared.open).remove(&self.batch_id);
+        send(result);
     }
 }
 
 impl Drop for Reply {
     fn drop(&mut self) {
-        self.finish(Outcome::Failed(anyhow::anyhow!(
-            "Host KV copy thread stopped before batch {} finished",
-            self.batch_id
-        )));
+        if self.send.is_some() {
+            let msg = format!(
+                "Host KV copy thread stopped before batch {} finished",
+                self.batch_id
+            );
+            self.finish(Outcome::Failed(msg.into()), |_| {});
+        }
     }
 }
 
-struct State {
+struct State<P> {
     slot: i32,
     id: u64,
-    parts: Vec<StatePiece>,
+    parts: Vec<StatePiece<P>>,
     host: Vec<u8>,
 }
 
-struct Job<R> {
-    states: Vec<State>,
+struct Job<D: Dma> {
+    states: Vec<State<D::Ptr>>,
     /// `(global block, record)`, ascending once accepted.
     indices: Vec<(i32, u64)>,
-    ready: R,
+    ready: D::Ready,
     cancelled: Arc<AtomicBool>,
     queued: Instant,
     reply: Reply,
@@ -88,50 +90,31 @@ struct Job<R> {
 
 /// What a copy thread receives, in order. Removals go to the save thread, the only one
 /// that takes and returns pages.
-enum Work<R> {
-    Copy(Job<R>),
+enum Work<D: Dma> {
+    Copy(Job<D>),
     Remove(Vec<u64>),
 }
 
 /// The slabs and copies of an accepted batch.
-struct Plan {
+struct Plan<P> {
     slabs: SlabSet,
     states: Vec<(usize, usize)>, // slab and offset of each state
-    segments: Vec<Segment>,
+    segments: Vec<Segment<P>>,
     runs: Vec<IndexRun>,
     /// Pages a save has to publish or return.
     slots: Vec<(Kind, u64, Slot)>,
 }
 
 /// One direction: its thread owns the stream and the staging area.
-struct Lane<D, S> {
+struct Lane<D: Dma, S> {
     dma: D,
     staging: S,
-    source: Arc<dyn SnapshotSource>,
+    source: Arc<dyn SnapshotSource<D::Ptr>>,
     shared: Arc<Shared>,
 }
 
-/// Why a batch ended without completing.
-enum Stop {
-    NotAccepted(anyhow::Error),
-    Cancelled,
-    Failed(anyhow::Error),
-    /// The device may still own the staging area and the GPU ranges.
-    Lost(anyhow::Error),
-}
-
-impl From<PipeError> for Stop {
-    fn from(err: PipeError) -> Self {
-        match err {
-            PipeError::Cancelled => Self::Cancelled,
-            PipeError::Drained(err) => Self::Failed(err),
-            PipeError::Fatal(err) => Self::Lost(err),
-        }
-    }
-}
-
 impl<D: Dma, S: DerefMut<Target = [u8]> + Send + 'static> Lane<D, S> {
-    fn run(mut self, queue: mpsc::Receiver<Work<D::Ready>>) {
+    fn run(mut self, queue: mpsc::Receiver<Work<D>>) {
         while let Ok(work) = queue.recv() {
             let mut job = match work {
                 Work::Copy(job) => job,
@@ -148,27 +131,16 @@ impl<D: Dma, S: DerefMut<Target = [u8]> + Send + 'static> Lane<D, S> {
             } else {
                 self.restore(&mut job)
             };
-            let mut lost = false;
+            let lost = matches!(result, Err(Stop::Fatal(_)));
             let outcome = match result {
                 Ok(bytes) => Outcome::Completed { bytes },
                 Err(Stop::NotAccepted(err)) => Outcome::NotAccepted(format!("{err:#}")),
                 Err(Stop::Cancelled) => Outcome::Cancelled,
-                Err(Stop::Failed(err)) => Outcome::Failed(err),
-                Err(Stop::Lost(err)) => {
-                    lost = true;
-                    Outcome::Failed(err)
-                }
+                Err(Stop::Drained(err) | Stop::Fatal(err)) => Outcome::Failed(err),
             };
-            tracing::debug!(
-                batch = job.reply.batch_id,
-                direction = ?job.reply.direction,
-                states = job.states.len(),
-                pages = job.indices.len(),
-                timing = ?job.reply.timing,
-                ?outcome,
-                "hostkv_snapshot"
-            );
-            job.reply.send(outcome);
+            job.reply.finish(outcome, |result| {
+                D::report(result, job.states.len(), job.indices.len())
+            });
             if lost {
                 // Never free memory the device might still write.
                 std::mem::forget(self);
@@ -179,7 +151,7 @@ impl<D: Dma, S: DerefMut<Target = [u8]> + Send + 'static> Lane<D, S> {
 
     /// Reserve, copy and publish on this rank. Zeroing new slabs happens here, outside
     /// the store lock. Records appear only once their bytes are complete.
-    fn save(&mut self, job: &mut Job<D::Ready>) -> Result<u64, Stop> {
+    fn save(&mut self, job: &mut Job<D>) -> Result<u64, Stop> {
         let mut plan = self.accept_save(job).map_err(Stop::NotAccepted)?;
         let result = self.fill(job, &plan);
         let slots = std::mem::take(&mut plan.slots);
@@ -191,9 +163,9 @@ impl<D: Dma, S: DerefMut<Target = [u8]> + Send + 'static> Lane<D, S> {
         result
     }
 
-    fn fill(&mut self, job: &mut Job<D::Ready>, plan: &Plan) -> Result<u64, Stop> {
+    fn fill(&mut self, job: &mut Job<D>, plan: &Plan<D::Ptr>) -> Result<u64, Stop> {
         for (state, &(slab, at)) in job.states.iter().zip(&plan.states) {
-            let mut ram = plan.slabs.get(slab).map_err(Stop::Failed)?.write();
+            let mut ram = plan.slabs.get(slab).map_err(Stop::Drained)?.write();
             let ram = &mut ram[at..];
             let mut off = 0;
             for part in &state.parts {
@@ -208,37 +180,30 @@ impl<D: Dma, S: DerefMut<Target = [u8]> + Send + 'static> Lane<D, S> {
         self.copy(job, plan, true)
     }
 
-    fn accept_save(&mut self, job: &mut Job<D::Ready>) -> Result<Plan> {
+    fn accept_save(&mut self, job: &mut Job<D>) -> Result<Plan<D::Ptr>> {
         self.check(job)?;
         let grow = {
             let mut store = lock(&self.shared.store);
-            ensure!(
-                job.ids().all(|id| !store.contains(id)),
-                "Host KV RAM record already exists"
-            );
+            if job.ids().any(|id| store.contains(id)) {
+                return Err("Host KV RAM record already exists".into());
+            }
             store.reserve(job.states.len(), job.indices.len())?
         };
         let start = Instant::now();
         let mut slabs = Vec::with_capacity(grow.slabs.len());
-        let mut failed = None;
-        for (kind, capacity, bytes) in grow.slabs {
-            match zeroed(bytes) {
-                Ok(data) => slabs.push((kind, capacity, data)),
-                Err(err) => {
-                    failed = Some(err);
-                    break;
-                }
-            }
-        }
+        let allocated = grow
+            .slabs
+            .into_iter()
+            .try_for_each(|(kind, capacity, bytes)| {
+                zeroed(bytes).map(|data| slabs.push((kind, capacity, data)))
+            });
         job.reply.timing.alloc_us = us(start);
         let mut store = lock(&self.shared.store);
         // Memory obtained before a failure stays for the next batch.
         for (kind, capacity, data) in slabs {
             store.add_slab(kind, capacity, data);
         }
-        if let Some(err) = failed {
-            return Err(err.into());
-        }
+        allocated?;
         let states = store.take(Kind::State, job.states.len())?;
         let indices = store.take(Kind::Index, job.indices.len())?;
         let slots = job
@@ -260,43 +225,43 @@ impl<D: Dma, S: DerefMut<Target = [u8]> + Send + 'static> Lane<D, S> {
     }
 
     /// Large index lists are checked here, not on the forward thread.
-    fn check(&self, job: &mut Job<D::Ready>) -> Result<()> {
+    fn check(&self, job: &mut Job<D>) -> Result<()> {
         let mut ids = HashSet::with_capacity(job.states.len() + job.indices.len());
         for id in job.ids() {
-            ensure!(ids.insert(id), "duplicate Host KV RAM record {id}");
+            if !ids.insert(id) {
+                return Err(format!("duplicate Host KV RAM record {id}").into());
+            }
         }
         job.indices.sort_unstable();
-        ensure!(
-            job.indices.windows(2).all(|w| w[0].0 != w[1].0),
-            "duplicate Host KV index block"
-        );
+        if job.indices.windows(2).any(|w| w[0].0 == w[1].0) {
+            return Err("duplicate Host KV index block".into());
+        }
         let (_, blocks) = self.source.index();
         for &(block, _) in [job.indices.first(), job.indices.last()]
             .into_iter()
             .flatten()
         {
-            ensure!(
-                usize::try_from(block).is_ok_and(|b| b < blocks),
-                "invalid Host KV index block {block}"
-            );
+            if block < 0 || block as usize >= blocks {
+                return Err(format!("invalid Host KV index block {block}").into());
+            }
         }
         Ok(())
     }
 
     /// The caller keeps the records until the reply, so holding their slabs is enough.
-    fn restore(&mut self, job: &mut Job<D::Ready>) -> Result<u64, Stop> {
+    fn restore(&mut self, job: &mut Job<D>) -> Result<u64, Stop> {
         let plan = self.accept_restore(job).map_err(Stop::NotAccepted)?;
         let bytes = self.copy(job, &plan, false)?;
         for (state, &(slab, at)) in job.states.iter().zip(&plan.states) {
-            let ram = plan.slabs.get(slab).map_err(Stop::Failed)?.read();
+            let ram = plan.slabs.get(slab).map_err(Stop::Drained)?.read();
             self.source
                 .set_host_state(state.slot, &ram[at..][state.host_range()])
-                .map_err(Stop::Failed)?;
+                .map_err(Stop::Drained)?;
         }
         Ok(bytes)
     }
 
-    fn accept_restore(&mut self, job: &mut Job<D::Ready>) -> Result<Plan> {
+    fn accept_restore(&mut self, job: &mut Job<D>) -> Result<Plan<D::Ptr>> {
         self.check(job)?;
         let mut store = lock(&self.shared.store);
         let states = store.read(Kind::State, job.states.iter().map(|s| s.id))?;
@@ -305,22 +270,21 @@ impl<D: Dma, S: DerefMut<Target = [u8]> + Send + 'static> Lane<D, S> {
     }
 
     /// Bytes moved between GPU and RAM.
-    fn copy(&mut self, job: &mut Job<D::Ready>, plan: &Plan, saving: bool) -> Result<u64, Stop> {
+    fn copy(&mut self, job: &mut Job<D>, plan: &Plan<D::Ptr>, saving: bool) -> Result<u64, Stop> {
         let start = Instant::now();
-        self.dma.after(&job.ready).map_err(Stop::Failed)?;
+        self.dma.after(&job.ready).map_err(Stop::Drained)?;
         job.reply.timing.ready_wait_us = us(start);
         if job.cancelled.load(Ordering::Acquire) {
             return Err(Stop::Cancelled);
         }
-        let source = self.source.clone();
-        let (layers, _) = source.index();
-        let width = source.layout().index_block_bytes_per_layer;
+        let (layers, _) = self.source.index();
+        let width = self.source.layout().index_block_bytes_per_layer;
         let segments = plan
             .segments
             .iter()
             .copied()
-            .chain(index_segments(&plan.runs, layers, width));
-        let bytes = Pipe {
+            .chain(index_segments::<D>(&plan.runs, layers, width));
+        Pipe {
             dma: &mut self.dma,
             staging: &mut self.staging,
             slabs: &plan.slabs,
@@ -329,12 +293,11 @@ impl<D: Dma, S: DerefMut<Target = [u8]> + Send + 'static> Lane<D, S> {
             timing: &mut job.reply.timing,
             bytes: 0,
         }
-        .run(segments)?;
-        Ok(bytes)
+        .run(segments)
     }
 }
 
-impl State {
+impl<P> State<P> {
     /// Host-side state follows the GPU parts in RAM.
     fn host_range(&self) -> std::ops::Range<usize> {
         let start = self.parts.iter().map(|p| p.bytes).sum::<usize>();
@@ -342,7 +305,7 @@ impl State {
     }
 }
 
-impl<R> Job<R> {
+impl<D: Dma> Job<D> {
     fn ids(&self) -> impl Iterator<Item = u64> + '_ {
         self.states
             .iter()
@@ -351,11 +314,11 @@ impl<R> Job<R> {
     }
 }
 
-impl Plan {
-    fn new<R>(
-        job: &Job<R>,
-        states: Vec<super::store::Lease>,
-        indices: Vec<super::store::Lease>,
+impl<P: Copy> Plan<P> {
+    fn new<D: Dma<Ptr = P>>(
+        job: &Job<D>,
+        states: Vec<crate::store::Lease>,
+        indices: Vec<crate::store::Lease>,
     ) -> Self {
         let mut plan = Self {
             slabs: SlabSet::default(),
@@ -389,15 +352,15 @@ impl Plan {
 }
 
 /// Both directions of one rank. Dropping it finishes accepted batches first.
-pub(crate) struct SnapshotIo<R> {
-    source: Arc<dyn SnapshotSource>,
+pub struct SnapshotIo<D: Dma> {
+    source: Arc<dyn SnapshotSource<D::Ptr>>,
     shared: Arc<Shared>,
-    save: Option<mpsc::Sender<Work<R>>>,
-    restore: Option<mpsc::Sender<Work<R>>>,
+    save: Option<mpsc::Sender<Work<D>>>,
+    restore: Option<mpsc::Sender<Work<D>>>,
     threads: Vec<JoinHandle<()>>,
 }
 
-impl<R> SnapshotIo<R> {
+impl<D: Dma> SnapshotIo<D> {
     /// Finish accepted batches and join both threads. Later batches are refused.
     pub fn close(&mut self) -> Result<()> {
         // Queued jobs outlive their senders, so closing first still runs all of them.
@@ -407,29 +370,29 @@ impl<R> SnapshotIo<R> {
         for thread in self.threads.drain(..) {
             ok &= thread.join().is_ok();
         }
-        ensure!(ok, "Host KV copy thread panicked");
-        Ok(())
+        if ok {
+            Ok(())
+        } else {
+            Err("Host KV copy thread panicked".into())
+        }
     }
-}
 
-impl<R: Send + 'static> SnapshotIo<R> {
     /// `save` and `restore` are each a stream and its staging area.
-    pub fn new<D, S>(
-        source: Arc<dyn SnapshotSource>,
+    pub fn new<S>(
+        source: Arc<dyn SnapshotSource<D::Ptr>>,
         cap: usize,
         save: (D, S),
         restore: (D, S),
     ) -> Result<Self>
     where
-        D: Dma<Ready = R>,
         S: DerefMut<Target = [u8]> + Send + 'static,
     {
         let layout = source.layout();
-        ensure!(
-            layout.index_page_bytes == layout.index_layers * layout.index_block_bytes_per_layer
-                && source.index().0.len() == layout.index_layers,
-            "inconsistent Host KV snapshot layout"
-        );
+        if layout.index_page_bytes != layout.index_layers * layout.index_block_bytes_per_layer
+            || source.index().0.len() != layout.index_layers
+        {
+            return Err("inconsistent Host KV snapshot layout".into());
+        }
         let store = SnapshotStore::new(
             PageShape::new(layout.state_bytes, 1)?,
             PageShape::new(layout.index_page_bytes, layout.index_layers.max(1))?,
@@ -450,15 +413,13 @@ impl<R: Send + 'static> SnapshotIo<R> {
         Ok(io)
     }
 
-    fn spawn<D, S>(&mut self, name: &str, (dma, staging): (D, S)) -> Result<mpsc::Sender<Work<R>>>
+    fn spawn<S>(&mut self, name: &str, (dma, staging): (D, S)) -> Result<mpsc::Sender<Work<D>>>
     where
-        D: Dma<Ready = R>,
         S: DerefMut<Target = [u8]> + Send + 'static,
     {
-        ensure!(
-            staging.len() >= 2 && staging.len().is_multiple_of(2),
-            "Host KV staging area needs two equal halves"
-        );
+        if staging.len() < 2 || !staging.len().is_multiple_of(2) {
+            return Err("Host KV staging area needs two equal halves".into());
+        }
         let lane = Lane {
             dma,
             staging,
@@ -470,7 +431,7 @@ impl<R: Send + 'static> SnapshotIo<R> {
             std::thread::Builder::new()
                 .name(name.into())
                 .spawn(move || lane.run(rx))
-                .context("start Host KV copy thread")?,
+                .map_err(|e| format!("start Host KV copy thread: {e}"))?,
         );
         Ok(tx)
     }
@@ -480,7 +441,7 @@ impl<R: Send + 'static> SnapshotIo<R> {
     pub fn submit(
         &self,
         batch: HostKvSnapshotBatch,
-        ready: impl FnOnce() -> Result<R>,
+        ready: impl FnOnce() -> Result<D::Ready>,
         reply: HostKvSnapshotReply,
     ) {
         let (batch_id, direction) = (batch.batch_id, batch.direction);
@@ -535,21 +496,22 @@ impl<R: Send + 'static> SnapshotIo<R> {
     }
 
     /// Slot mapping and host-side state belong to the caller's thread.
-    fn states(&self, states: &[(i32, u64)], draft: &[i32]) -> Result<Vec<State>> {
+    fn states(&self, states: &[(i32, u64)], draft: &[i32]) -> Result<Vec<State<D::Ptr>>> {
         let layout = self.source.layout();
         let pages = layout.draft_window_pages;
-        ensure!(
-            draft.len() == states.len() * pages,
-            "Host KV batch lists {} draft blocks for {} states of {pages}",
-            draft.len(),
-            states.len()
-        );
-        let mut out: Vec<State> = Vec::with_capacity(states.len());
+        if draft.len() != states.len() * pages {
+            return Err(format!(
+                "Host KV batch lists {} draft blocks for {} states of {pages}",
+                draft.len(),
+                states.len()
+            )
+            .into());
+        }
+        let mut out: Vec<State<D::Ptr>> = Vec::with_capacity(states.len());
         for (i, &(slot, id)) in states.iter().enumerate() {
-            ensure!(
-                out.iter().all(|s| s.slot != slot),
-                "duplicate prefix snapshot slot {slot}"
-            );
+            if out.iter().any(|s| s.slot == slot) {
+                return Err(format!("duplicate prefix snapshot slot {slot}").into());
+            }
             let state = State {
                 slot,
                 id,
@@ -558,10 +520,11 @@ impl<R: Send + 'static> SnapshotIo<R> {
                     .state_parts(slot, &draft[i * pages..(i + 1) * pages])?,
                 host: self.source.host_state(slot),
             };
-            ensure!(
-                state.host_range().end == layout.state_bytes,
-                "prefix snapshot slot {slot} does not match its layout"
-            );
+            if state.host_range().end != layout.state_bytes {
+                return Err(
+                    format!("prefix snapshot slot {slot} does not match its layout").into(),
+                );
+            }
             out.push(state);
         }
         Ok(out)
@@ -581,14 +544,14 @@ impl<R: Send + 'static> SnapshotIo<R> {
     }
 }
 
-impl<R> Drop for SnapshotIo<R> {
+impl<D: Dma> Drop for SnapshotIo<D> {
     fn drop(&mut self) {
         if let Err(err) = self.close() {
-            tracing::error!("{err:#}");
+            eprintln!("{err:#}");
         }
     }
 }
 
 #[cfg(test)]
-#[path = "hostkv_snapshot_exec_tests.rs"]
+#[path = "exec_tests.rs"]
 mod tests;

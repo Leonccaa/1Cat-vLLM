@@ -6,8 +6,6 @@ use std::sync::atomic::AtomicUsize;
 use std::sync::mpsc::{Receiver, RecvTimeoutError, channel};
 use std::time::Duration;
 
-use onecat_ops::DeviceMutPtr;
-
 use super::super::HostKvSnapshotLayout;
 use super::*;
 
@@ -21,12 +19,12 @@ const INDEX_AT: usize = SLOTS * STATE;
 const DRAFT_AT: usize = INDEX_AT + LAYERS * BLOCKS * WIDTH;
 const DRAFT: usize = 300; // draft context of one block
 const MEM: usize = DRAFT_AT + BLOCKS * DRAFT;
-const BASE: u64 = 0x7f00_0000_0000;
+const BASE: usize = 0x7f00_0000_0000;
 const SOON: Duration = Duration::from_secs(20);
 const QUIET: Duration = Duration::from_millis(60);
 
-fn gpu(off: usize) -> DeviceMutPtr {
-    DeviceMutPtr::from_raw_u64(BASE + off as u64)
+fn gpu(off: usize) -> usize {
+    BASE + off
 }
 
 /// GPU work the test releases by hand.
@@ -58,28 +56,29 @@ struct Model {
 }
 
 impl Dma for Model {
+    type Ptr = usize;
+    fn offset(ptr: usize, bytes: usize) -> usize {
+        ptr + bytes
+    }
     type Ready = Arc<Gate>;
     fn after(&mut self, ready: &Arc<Gate>) -> Result<()> {
         ready.wait();
         Ok(())
     }
-    fn d2h(&mut self, stage: usize, g: DeviceMutPtr, n: usize) -> Result<()> {
+    fn d2h(&mut self, stage: usize, g: usize, n: usize) -> Result<()> {
         self.issued.fetch_add(1, Ordering::Relaxed);
-        self.queued
-            .push((true, stage, (g.as_u64() - BASE) as usize, n));
+        self.queued.push((true, stage, g - BASE, n));
         Ok(())
     }
-    fn h2d(&mut self, g: DeviceMutPtr, stage: usize, n: usize) -> Result<()> {
+    fn h2d(&mut self, g: usize, stage: usize, n: usize) -> Result<()> {
         self.issued.fetch_add(1, Ordering::Relaxed);
-        self.queued
-            .push((false, stage, (g.as_u64() - BASE) as usize, n));
+        self.queued.push((false, stage, g - BASE, n));
         Ok(())
     }
     fn sync(&mut self, staging: &mut [u8]) -> Result<()> {
-        ensure!(
-            !self.fail_sync.load(Ordering::Acquire),
-            "injected device error"
-        );
+        if self.fail_sync.load(Ordering::Acquire) {
+            return Err("injected device error".into());
+        }
         let mut mem = lock(&self.mem);
         for (d2h, stage, g, n) in self.queued.drain(..) {
             if d2h {
@@ -93,12 +92,12 @@ impl Dma for Model {
 }
 
 struct Source {
-    layers: Vec<DeviceMutPtr>,
+    layers: Vec<usize>,
     host: Mutex<Vec<[u8; HOST]>>,
     window: usize,
 }
 
-impl SnapshotSource for Source {
+impl SnapshotSource<usize> for Source {
     fn layout(&self) -> HostKvSnapshotLayout {
         HostKvSnapshotLayout {
             state_bytes: STATE + self.window * DRAFT + HOST,
@@ -108,11 +107,13 @@ impl SnapshotSource for Source {
             index_page_bytes: LAYERS * WIDTH,
         }
     }
-    fn index(&self) -> (&[DeviceMutPtr], usize) {
+    fn index(&self) -> (&[usize], usize) {
         (&self.layers, BLOCKS - 1)
     }
-    fn state_parts(&self, slot: i32, draft: &[i32]) -> Result<Vec<StatePiece>> {
-        ensure!((0..SLOTS as i32).contains(&slot), "bad slot");
+    fn state_parts(&self, slot: i32, draft: &[i32]) -> Result<Vec<StatePiece<usize>>> {
+        if !(0..SLOTS as i32).contains(&slot) {
+            return Err("bad slot".into());
+        }
         let at = slot as usize * STATE;
         let piece = |gpu, bytes| StatePiece { gpu, bytes };
         let mut out = vec![
@@ -138,7 +139,7 @@ impl SnapshotSource for Source {
 const AMPLE: usize = 1 << 20;
 
 struct Rig {
-    io: SnapshotIo<Arc<Gate>>,
+    io: SnapshotIo<Model>,
     mem: Mem,
     source: Arc<Source>,
     replies: Receiver<HostKvSnapshotResult>,

@@ -16,10 +16,9 @@ use onecat_ops::mem as ops_mem;
 use onecat_ops::{Comm, DeviceBuffer, DeviceMutPtr, DevicePtr, HcPeerPool, OnecatStream, Session};
 
 use crate::blocks::{DcpAttentionState, StepDeviceStaging, StepStagingConfig, TieredKvLaneScratch};
-use crate::hostkv_view::HostKvViews;
+use crate::hostkv_view::{HostKvViews, sync_bindings};
 use crate::{HostKvBinding, PrefillLaneChunkInput, PrefillLaneRunner};
 
-use super::high_capacity::sync_bindings;
 use super::mtp_weights::Qwen4LaneMtpScratch;
 use super::shared::{Qwen4ExecView, Qwen4Scratch, Qwen4Shared};
 use super::types::{PleScratch, Qwen4DFlash2CtxScratch, TargetStepPtrs};

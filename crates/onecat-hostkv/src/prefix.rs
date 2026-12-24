@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: LicenseRef-MITNC-1.0
 // Copyright (c) 2025-2026 1CatAI and contributors
-//! One scheduler owns the directory. The model owns the opaque snapshot and
-//! encoded-index payloads. No operation here allocates a native block number.
+//! One scheduler owns the directory. Rank-local stores hold the opaque snapshot
+//! and encoded-index payloads. No operation here allocates a native block number.
 use std::collections::HashMap;
 
 use crate::directory::Table;

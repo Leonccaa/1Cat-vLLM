@@ -7,13 +7,14 @@
 use std::sync::Arc;
 
 use anyhow::{Context, Result, ensure};
+use onecat_hostkv::snapshot::CopyResult;
 use onecat_ops::{DeviceBuffer, DeviceMutPtr, OnecatStream, Session};
 
 use super::Qwen4MoeRank;
 use super::hicache::{decode_ngram_ctx, encode_ngram_ctx};
 use super::hostkv_snapshot_draft::DraftWindow;
 use super::shared::Qwen4Shared;
-use crate::hostkv_snapshot::{DeviceSnapshotIo, SnapshotSource, StatePiece};
+use crate::hostkv_snapshot::{self, SnapshotSource, StatePiece};
 use crate::{
     HostKvSnapshotBatch, HostKvSnapshotConfig, HostKvSnapshotLayout, HostKvSnapshotReply,
     HostKvSnapshotRunner,
@@ -168,7 +169,7 @@ impl Qwen4MoeRank {
     }
 }
 
-impl SnapshotSource for Qwen4SnapshotSource {
+impl SnapshotSource<DeviceMutPtr> for Qwen4SnapshotSource {
     fn layout(&self) -> HostKvSnapshotLayout {
         self.layout
     }
@@ -177,24 +178,21 @@ impl SnapshotSource for Qwen4SnapshotSource {
         (&self.index, self.shared.kv_arena.usable_blocks)
     }
 
-    fn state_parts(&self, slot: i32, draft_blocks: &[i32]) -> Result<Vec<StatePiece>> {
+    fn state_parts(&self, slot: i32, draft_blocks: &[i32]) -> CopyResult<Vec<StatePiece>> {
         let gdn = &self.shared.gdn_pool;
         let logical = usize::try_from(slot).context("negative Host KV snapshot slot")?;
-        ensure!(
-            (gdn.usable_slots + 1..gdn.total_slots).contains(&logical),
-            "slot {slot} is not a prefix snapshot slot"
-        );
-        if let Some(ple) = &self.shared.ple {
-            ensure!(
-                logical < ple.ngram_ctx.len(),
-                "no PLE context for snapshot slot {slot}"
-            );
+        if !(gdn.usable_slots + 1..gdn.total_slots).contains(&logical) {
+            return Err(format!("slot {slot} is not a prefix snapshot slot").into());
+        }
+        if let Some(ple) = &self.shared.ple
+            && logical >= ple.ngram_ctx.len()
+        {
+            return Err(format!("no PLE context for snapshot slot {slot}").into());
         }
         let physical = gdn.translate_slot(slot);
-        ensure!(
-            physical > gdn.phys_dummy_slot,
-            "snapshot slot {slot} maps outside the prefix pool"
-        );
+        if physical <= gdn.phys_dummy_slot {
+            return Err(format!("snapshot slot {slot} maps outside the prefix pool").into());
+        }
         let mut out = self
             .parts
             .iter()
@@ -213,7 +211,7 @@ impl SnapshotSource for Qwen4SnapshotSource {
             .map_or_else(Vec::new, |ple| encode_ngram_ctx(ple.ctx_at(slot)).to_vec())
     }
 
-    fn set_host_state(&self, slot: i32, state: &[u8]) -> Result<()> {
+    fn set_host_state(&self, slot: i32, state: &[u8]) -> CopyResult<()> {
         if let Some(ple) = &self.shared.ple {
             ple.set_ctx(slot, decode_ngram_ctx(state)?);
         }
@@ -232,7 +230,7 @@ impl HostKvSnapshotRunner for Qwen4MoeRank {
             "Host KV snapshots already run on this rank"
         );
         let source = Arc::new(self.hostkv_snapshot_source()?);
-        self.hostkv_snapshots = Some(DeviceSnapshotIo::on_device(sess, source, cfg)?);
+        self.hostkv_snapshots = Some(hostkv_snapshot::on_device(sess, source, cfg)?);
         Ok(())
     }
 
@@ -243,7 +241,7 @@ impl HostKvSnapshotRunner for Qwen4MoeRank {
         ready: OnecatStream,
         reply: HostKvSnapshotReply,
     ) {
-        DeviceSnapshotIo::submit_after(self.hostkv_snapshots.as_ref(), sess, batch, ready, reply);
+        hostkv_snapshot::submit_after(self.hostkv_snapshots.as_ref(), sess, batch, ready, reply);
     }
 
     fn cancel(&self, batch_id: u64) {
@@ -259,9 +257,9 @@ impl HostKvSnapshotRunner for Qwen4MoeRank {
     }
 
     fn stop(&mut self) -> Result<()> {
-        self.hostkv_snapshots
-            .take()
-            .map_or(Ok(()), |mut io| io.close())
+        self.hostkv_snapshots.take().map_or(Ok(()), |mut io| {
+            io.close().map_err(anyhow::Error::from_boxed)
+        })
     }
 }
 

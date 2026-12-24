@@ -23,13 +23,13 @@ pub(crate) const SLAB_BYTES: usize = 1024 * 1024;
 pub const PACK_BYTES: usize = 2 * SLAB_BYTES;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub enum Kind {
+pub(crate) enum Kind {
     State,
     Index,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
-pub struct Slot {
+pub(crate) struct Slot {
     slab: usize,
     pub page: usize,
 }
@@ -109,7 +109,7 @@ fn rounded(bytes: usize) -> usize {
 
 /// Fails instead of aborting when the host cannot provide the pages. Writing the zeros
 /// is the first touch, so this belongs on the copy thread and outside the store lock.
-pub fn zeroed(bytes: usize) -> Result<Vec<u8>> {
+pub(crate) fn zeroed(bytes: usize) -> Result<Vec<u8>> {
     let mut buf = Vec::new();
     buf.try_reserve_exact(bytes)
         .map_err(|e| Error::other(format!("allocate {bytes} B of Host KV prefix RAM: {e}")))?;
@@ -117,7 +117,7 @@ pub fn zeroed(bytes: usize) -> Result<Vec<u8>> {
     Ok(buf)
 }
 
-pub struct Slab {
+pub(crate) struct Slab {
     data: RwLock<Vec<u8>>,
     capacity: usize,
 }
@@ -400,7 +400,7 @@ struct Record {
 
 const _: () = assert!(size_of::<Option<(u64, Record)>>() as u64 == RANK_ENTRY_BYTES);
 
-pub struct SnapshotStore {
+pub(crate) struct SnapshotStore {
     states: Pool,
     indices: Pool,
     /// Sized for all pages that the cap admits.
@@ -412,7 +412,7 @@ pub struct SnapshotStore {
 }
 
 /// A record and the slab a batch must hold while using it.
-pub struct Lease {
+pub(crate) struct Lease {
     pub slot: Slot,
     pub slab: Arc<Slab>,
 }
@@ -438,7 +438,7 @@ impl SnapshotStore {
         }
     }
 
-    pub fn bytes(&self) -> usize {
+    fn bytes(&self) -> usize {
         self.states.bytes() + self.indices.bytes()
     }
 
@@ -610,7 +610,7 @@ impl SnapshotStore {
 }
 
 /// Slabs still to be allocated, as `(kind, capacity, bytes)`.
-pub struct Reservation {
+pub(crate) struct Reservation {
     pub slabs: Vec<(Kind, usize, usize)>,
 }
 

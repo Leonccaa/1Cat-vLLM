@@ -88,7 +88,7 @@ impl Rig {
     }
 
     fn next(&mut self, draft: DraftWindow, ready: bool) -> Option<HostKvSnapshotBatch> {
-        let source = self.saves.queue.pop_front().unwrap();
+        let source = self.saves.queue.pending.pop_front().unwrap();
         self.saves.submit(
             source,
             &mut self.history,
@@ -129,7 +129,7 @@ fn two_producers_drain_in_order_and_keep_sources_until_the_last_rank() {
             first.draft_blocks,
             first.indices.iter().map(|&(id, _)| id).collect::<Vec<_>>()
         );
-        assert_eq!(r.saves.queue.len(), 1);
+        assert_eq!(r.saves.queue.pending.len(), 1);
         assert_eq!(r.pool.free_blocks(), 4);
         assert_eq!(r.cache.alloc_checkpoint_slot(), None);
 
@@ -176,7 +176,7 @@ fn cancelling_a_queued_and_a_submitted_source_releases_at_the_right_boundaries()
         .cancel(&mut r.history, &mut r.pool, &mut r.cache, |_| true);
     assert_eq!(r.saves.stats.cancelled, 2);
     assert_eq!(r.pool.free_blocks(), 6);
-    assert!(r.saves.queue.is_empty());
+    assert!(r.saves.queue.pending.is_empty());
     for rank in [2, 0] {
         assert_eq!(r.history.complete(batch.batch_id, rank, true), None);
         assert_eq!(r.pool.free_blocks(), 6);
@@ -210,7 +210,7 @@ fn same_key_holds_the_winning_slot_and_still_obeys_the_candidate_cap() {
     assert_eq!(winner, first);
     r.boundary(3, 1, 3);
     assert_eq!(r.saves.stats.source_budget, 1, "only the count is full");
-    assert_eq!(r.saves.queue.len(), 2);
+    assert_eq!(r.saves.queue.pending.len(), 2);
     assert_eq!(r.pool.free_blocks(), 6);
     assert_eq!(r.cache.free_gdn_slots(), 1);
     r.saves
@@ -233,7 +233,7 @@ fn newer_queued_turn_replaces_old_source_without_removing_other_sessions() {
     r.boundary(2, 1, 22);
     let (new, _) = r.boundary(3, 3, 22);
     assert_eq!(r.saves.stats.superseded, 1);
-    assert_eq!(r.saves.queue.front().unwrap().key, new);
+    assert_eq!(r.saves.queue.pending.front().unwrap().key, new);
     assert_eq!(r.saves.in_flight.as_ref().unwrap().batch_id, first.batch_id);
 
     // A later recognition that cannot pin its source must not remove the queued turn.
@@ -246,7 +246,7 @@ fn newer_queued_turn_replaces_old_source_without_removing_other_sessions() {
         Some(22),
     );
     assert_eq!(r.saves.stats.source_unavailable, 1);
-    assert_eq!(r.saves.queue.front().unwrap().key, new);
+    assert_eq!(r.saves.queue.pending.front().unwrap().key, new);
     r.publish(&first, 2);
     let second = r.next(DraftWindow { pages: 0 }, true).unwrap();
     r.publish(&second, 2);
@@ -341,8 +341,8 @@ fn new_turn_displaces_only_the_queued_fork_under_chain_pressure() {
     tokens[16..].fill(9);
     let (latest, _) = r.checkpoint(3, &tokens, SaveKind::Turn, 1);
     assert_eq!(r.saves.queued(), 2);
-    assert_eq!(r.saves.queue[0].key, protected);
-    assert_eq!(r.saves.queue[1].key, latest);
+    assert_eq!(r.saves.queue.pending[0].key, protected);
+    assert_eq!(r.saves.queue.pending[1].key, latest);
     assert_eq!(r.saves.stats.source_budget, 1);
     assert_eq!(r.saves.stats.superseded, 0);
     assert_eq!(r.pool.free_blocks(), 6);
