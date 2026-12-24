@@ -4118,6 +4118,16 @@ const EXPECTED_LAYOUT: &[(&str, Option<&str>, usize)] = &[
         offset_of!(ffi::OnecatMoeSkinnyW2Desc, num_experts),
     ),
     (
+        "OnecatMoeSkinnyW2Desc",
+        Some("tile_counters"),
+        offset_of!(ffi::OnecatMoeSkinnyW2Desc, tile_counters),
+    ),
+    (
+        "OnecatMoeSkinnyW2Desc",
+        Some("tile_counter_bytes"),
+        offset_of!(ffi::OnecatMoeSkinnyW2Desc, tile_counter_bytes),
+    ),
+    (
         "OnecatMoeSkinnyPrefillDesc",
         None,
         size_of::<ffi::OnecatMoeSkinnyPrefillDesc>(),
@@ -4286,6 +4296,16 @@ const EXPECTED_LAYOUT: &[(&str, Option<&str>, usize)] = &[
         "OnecatMoeRouterPlanDesc",
         Some("top_k"),
         offset_of!(ffi::OnecatMoeRouterPlanDesc, top_k),
+    ),
+    (
+        "OnecatMoeRouterPlanDesc",
+        Some("scratch"),
+        offset_of!(ffi::OnecatMoeRouterPlanDesc, scratch),
+    ),
+    (
+        "OnecatMoeRouterPlanDesc",
+        Some("scratch_bytes"),
+        offset_of!(ffi::OnecatMoeRouterPlanDesc, scratch_bytes),
     ),
     (
         "OnecatMoeMxfp4PrepackDesc",
@@ -4976,6 +4996,16 @@ const EXPECTED_LAYOUT: &[(&str, Option<&str>, usize)] = &[
         "OnecatMoeSkinnyNvfp4W2Desc",
         Some("vec4_packed"),
         offset_of!(ffi::OnecatMoeSkinnyNvfp4W2Desc, vec4_packed),
+    ),
+    (
+        "OnecatMoeSkinnyNvfp4W2Desc",
+        Some("tile_counters"),
+        offset_of!(ffi::OnecatMoeSkinnyNvfp4W2Desc, tile_counters),
+    ),
+    (
+        "OnecatMoeSkinnyNvfp4W2Desc",
+        Some("tile_counter_bytes"),
+        offset_of!(ffi::OnecatMoeSkinnyNvfp4W2Desc, tile_counter_bytes),
     ),
     (
         "OnecatMoeNvfp4GroupedDesc",

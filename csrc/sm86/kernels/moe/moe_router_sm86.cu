@@ -388,6 +388,9 @@ extern "C" OnecatStatus onecat_router_pack_fp16_weights(
   return check_kernel_launch("router_pack_copy_u4");
 }
 
+// This backend works in its own logits buffers and takes no caller scratch.
+extern "C" size_t onecat_moe_router_scratch_bytes(int32_t, int32_t, int32_t, int32_t) { return 0; }
+
 extern "C" OnecatStatus onecat_moe_router_plan_shared_up(
     const OnecatMoeRouterPlanDesc* desc, OnecatStream stream) {
   if (!desc || !desc->x || !desc->rw_packed || !desc->sw_packed ||

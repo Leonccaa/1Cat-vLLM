@@ -2954,7 +2954,11 @@ bool test_nvfp4_skinny_and_grouped_moe(OnecatSession sess,
         w13.vec4_interleaved = true;
         CHECK_OK(onecat_moe_skinny_nvfp4_w13_swiglu(&w13, stream));
 
+        DevBuf d_counters(sess, onecat_moe_skinny_w2_counter_bytes(H, I, top_k));
+        CHECK_OK(onecat_memset_async(d_counters.ptr, 0, d_counters.bytes, stream));
         OnecatMoeSkinnyNvfp4W2Desc w2{};
+        w2.tile_counters = d_counters.ptr;
+        w2.tile_counter_bytes = d_counters.bytes;
         w2.inter_slots = d_inter.ptr;
         w2.w2_qcodes = d_w2_v4.ptr;
         w2.w2_qscales = d_s2_v4.ptr;
@@ -3586,6 +3590,8 @@ bool test_qwen4_and_flashnext_singlepass_moe_m512(OnecatSession sess,
       for (int M : ms) {
         const int S = M * K;
         const int max_groups = std::min(S, E);
+        DevBuf d_router_scratch(sess, onecat_moe_router_scratch_bytes(E, H, I, K));
+        CHECK_OK(onecat_memset_async(d_router_scratch.ptr, 0, d_router_scratch.bytes, stream));
         OnecatMoeRouterPlanDesc rdesc{};
         rdesc.x = d_in.ptr;
         rdesc.rw_packed = d_rw_use.ptr;
@@ -3601,6 +3607,8 @@ bool test_qwen4_and_flashnext_singlepass_moe_m512(OnecatSession sess,
         rdesc.hidden_size = H;
         rdesc.shared_inter = I;
         rdesc.top_k = K;
+        rdesc.scratch = d_router_scratch.ptr;
+        rdesc.scratch_bytes = d_router_scratch.bytes;
         CHECK_OK(onecat_moe_router_plan_shared_up(&rdesc, stream));
 
         OnecatMoeSkinnyNvfp4W13Desc w13{};
@@ -3622,7 +3630,11 @@ bool test_qwen4_and_flashnext_singlepass_moe_m512(OnecatSession sess,
         w13.vec4_interleaved = true;
         CHECK_OK(onecat_moe_skinny_nvfp4_w13_swiglu(&w13, stream));
 
+        DevBuf d_counters(sess, onecat_moe_skinny_w2_counter_bytes(H, I, K));
+        CHECK_OK(onecat_memset_async(d_counters.ptr, 0, d_counters.bytes, stream));
         OnecatMoeSkinnyNvfp4W2Desc w2{};
+        w2.tile_counters = d_counters.ptr;
+        w2.tile_counter_bytes = d_counters.bytes;
         w2.inter_slots = d_inter.ptr;
         w2.w2_qcodes = d_w2_v4.ptr;
         w2.w2_qscales = d_s2_v4.ptr;
@@ -3838,6 +3850,8 @@ bool test_qwen4_and_flashnext_singlepass_moe_m512(OnecatSession sess,
       for (int M : ms) {
         const int S = M * K;
         const int max_groups = std::min(S, E);
+        DevBuf d_router_scratch(sess, onecat_moe_router_scratch_bytes(E, H, I, K));
+        CHECK_OK(onecat_memset_async(d_router_scratch.ptr, 0, d_router_scratch.bytes, stream));
         OnecatMoeRouterPlanDesc rdesc{};
         rdesc.x = d_in.ptr;
         rdesc.rw_packed = d_rw_use.ptr;
@@ -3853,6 +3867,8 @@ bool test_qwen4_and_flashnext_singlepass_moe_m512(OnecatSession sess,
         rdesc.hidden_size = H;
         rdesc.shared_inter = I;
         rdesc.top_k = K;
+        rdesc.scratch = d_router_scratch.ptr;
+        rdesc.scratch_bytes = d_router_scratch.bytes;
         CHECK_OK(onecat_moe_router_plan_shared_up(&rdesc, stream));
 
         OnecatMoeSkinnyW13Desc w13{};
@@ -3871,7 +3887,11 @@ bool test_qwen4_and_flashnext_singlepass_moe_m512(OnecatSession sess,
         w13.swiglu_limit = 0.0f;
         CHECK_OK(onecat_moe_skinny_fp8_w13_silu(&w13, stream));
 
+        DevBuf d_counters(sess, onecat_moe_skinny_w2_counter_bytes(H, I, K));
+        CHECK_OK(onecat_memset_async(d_counters.ptr, 0, d_counters.bytes, stream));
         OnecatMoeSkinnyW2Desc w2{};
+        w2.tile_counters = d_counters.ptr;
+        w2.tile_counter_bytes = d_counters.bytes;
         w2.inter_slots = d_inter.ptr;
         w2.w2_qcodes = d_w2_q.ptr;
         w2.w2_scales_f16 = d_s2_f16.ptr;
@@ -4985,7 +5005,6 @@ bool test_mini_pd_concurrent_bss_isolation(OnecatSession sess,
   }
 
   // 15b. Concurrent 2-stream moe_router_plan_shared_up: M=8 vs M=16 isolation
-  //      (RSI-0001 / RSI-0020: split g_rsp_m16_done_counter from g_rsp_done_counter)
   {
     const int H = 2048, E = 256, I = 128, K = 8;
     std::vector<half> h_rw(static_cast<size_t>(E) * H);
@@ -5026,6 +5045,12 @@ bool test_mini_pd_concurrent_bss_isolation(OnecatSession sess,
     CHECK_OK(onecat_stream_sync(stream));
     CHECK_OK(onecat_stream_sync(stream2));
 
+    // Each stream brings its own scratch (test_moe_router_streams covers equal row counts).
+    const size_t scratch_bytes = onecat_moe_router_scratch_bytes(E, H, I, K);
+    DevBuf d_scratch8(sess, scratch_bytes), d_scratch16(sess2, scratch_bytes);
+    CHECK_OK(onecat_memset_async(d_scratch8.ptr, 0, scratch_bytes, stream));
+    CHECK_OK(onecat_memset_async(d_scratch16.ptr, 0, scratch_bytes, stream2));
+
     OnecatMoeRouterPlanDesc d8{};
     d8.x = d_x8.ptr;
     d8.rw_packed = d_rw_p.ptr;
@@ -5041,6 +5066,8 @@ bool test_mini_pd_concurrent_bss_isolation(OnecatSession sess,
     d8.hidden_size = H;
     d8.shared_inter = I;
     d8.top_k = K;
+    d8.scratch = d_scratch8.ptr;
+    d8.scratch_bytes = scratch_bytes;
 
     OnecatMoeRouterPlanDesc d16{};
     d16.x = d_x16.ptr;
@@ -5057,6 +5084,8 @@ bool test_mini_pd_concurrent_bss_isolation(OnecatSession sess,
     d16.hidden_size = H;
     d16.shared_inter = I;
     d16.top_k = K;
+    d16.scratch = d_scratch16.ptr;
+    d16.scratch_bytes = scratch_bytes;
 
     // Serial baselines
     CHECK_OK(onecat_moe_router_plan_shared_up(&d8, stream));

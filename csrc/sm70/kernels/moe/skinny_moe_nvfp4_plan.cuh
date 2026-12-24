@@ -9,6 +9,8 @@
 
 #include <cuda_runtime.h>
 
+#include "skinny_moe_common.cuh"
+
 namespace onecat::sm70::skinny_moe_detail {
 namespace {  // internal linkage: the library and the test each hold their copy
 
@@ -56,10 +58,17 @@ __device__ __forceinline__ int warp_inclusive_scan(int v) {
 // the empty groups in between (offset = where the second window starts).
 // Each window reads its own `gids + start`, `goff + start`; the order of the selections inside a
 // group and the summation order of the later stages do not depend on the split.
+//
+// `kW2Tiles` > 0: the arrival counters of the one-launch W2 that follows in the same call lie directly
+// in front of `counts`. Other ops write that workspace, so every call clears them here: next to the
+// last writes of the plan, where the stores do not delay the call. As the first or the last thing the
+// kernel does they make it measurably slower.
+template <int kW2Tiles>
 __global__ __launch_bounds__(kPlanThreads, 2) void moe_nvfp4_compact_plan_kernel(
     const int32_t* __restrict__ expert_ids, int32_t* __restrict__ counts,
     int32_t* __restrict__ perm, int32_t* __restrict__ gids,
     int32_t* __restrict__ goff, int S, int E, int max_groups, PlanLayout layout) {
+  static_assert(kW2Tiles <= kPlanThreads);
   __shared__ int s_warp_groups[kPlanThreads / 32];
   __shared__ int s_warp_selections[kPlanThreads / 32];
   __shared__ int s_second_begin;
@@ -147,6 +156,9 @@ __global__ __launch_bounds__(kPlanThreads, 2) void moe_nvfp4_compact_plan_kernel
     group_base += pass_groups;
     selection_base += pass_selections;
     __syncthreads();  // the warp sums are rewritten by the next pass
+  }
+  if constexpr (kW2Tiles > 0) {
+    if (tid < kW2Tiles) reinterpret_cast<W2TileCounter*>(counts)[tid - kW2Tiles][0] = 0u;
   }
   // Groups that do not exist: the gap between the windows ends where the second window starts,
   // everything behind the last group ends at the total (the whole plan when nothing is split).

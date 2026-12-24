@@ -442,6 +442,9 @@ int check_w2_stage_routes(OnecatSession sess, OnecatStream stream) {
   DevBuf zeros(sess, kZeros), out(sess, kFull), workspace(sess, kFull);
   fill_device(zeros.ptr, 0, kZeros);
   fill_device(workspace.ptr, 0, kFull);
+  // Arrival counters for the fused M8 route.
+  DevBuf counters(sess, onecat_moe_skinny_w2_counter_bytes(2048, 128, 8));
+  fill_device(counters.ptr, 0, counters.bytes);
   int failures = 0;
   for (const StageCase& c : cases) {
     OnecatMoeSkinnyNvfp4W2Desc w2{};
@@ -466,6 +469,8 @@ int check_w2_stage_routes(OnecatSession sess, OnecatStream stream) {
     w2.top_k = c.top_k;
     w2.num_experts = c.top_k;
     w2.vec4_packed = true;
+    w2.tile_counters = counters.ptr;
+    w2.tile_counter_bytes = counters.bytes;
     const OnecatStatus st =
         launch_skinny_nvfp4_w2_ex(&w2, nullptr, stream, c.stage);
     CHECK_OK(onecat_stream_sync(stream));
@@ -645,15 +650,19 @@ int run_shape(const Shape& s, OnecatSession sess, OnecatStream stream,
       fill_device(d_ws.ptr, workspace_fill, kWorkspace);
       fill_device(d_out.ptr, 0xFF, out_bytes);
     };
+    // The fused M8 route keeps its arrival counters in front of the plan.
+    const char* const plan_base =
+        static_cast<const char*>(d_ws.ptr) +
+        (w2_uses_fused_m8(rows, s.hidden, s.inter, s.top_k)
+             ? onecat_moe_skinny_w2_counter_bytes(s.hidden, s.inter, s.top_k)
+             : 0);
     const auto read_plan = [&] {
       PlanArrays p;
       p.gids.resize(max_groups);
       p.goff.resize(max_groups + 1);
-      CHECK_CU(cudaMemcpy(p.gids.data(),
-                          static_cast<const char*>(d_ws.ptr) + layout.gids,
+      CHECK_CU(cudaMemcpy(p.gids.data(), plan_base + layout.gids,
                           max_groups * 4, cudaMemcpyDeviceToHost));
-      CHECK_CU(cudaMemcpy(p.goff.data(),
-                          static_cast<const char*>(d_ws.ptr) + layout.goff,
+      CHECK_CU(cudaMemcpy(p.goff.data(), plan_base + layout.goff,
                           (max_groups + 1) * 4, cudaMemcpyDeviceToHost));
       return p;
     };

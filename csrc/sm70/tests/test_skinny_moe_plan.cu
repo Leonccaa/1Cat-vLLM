@@ -233,7 +233,7 @@ bool run_case(cudaStream_t stream, const Case& c, bool bench) {
   };
   // Without a split the plan is the plan of the serial kernel.
   const auto run_parallel = [&](cudaStream_t s) {
-    onecat::sm70::skinny_moe_detail::moe_nvfp4_compact_plan_kernel<<<
+    onecat::sm70::skinny_moe_detail::moe_nvfp4_compact_plan_kernel<0><<<
         1, onecat::sm70::skinny_moe_detail::kPlanThreads, 0, s>>>(
         d_ids, parallel.counts, parallel.perm, parallel.gids, parallel.goff, S, E, max_groups,
         onecat::sm70::skinny_moe_detail::PlanLayout::kOneWindow);
@@ -243,7 +243,7 @@ bool run_case(cudaStream_t stream, const Case& c, bool bench) {
   const int split_at = (max_groups + 1) / 2;
   run_serial(stream);
   run_parallel(stream);
-  onecat::sm70::skinny_moe_detail::moe_nvfp4_compact_plan_kernel<<<
+  onecat::sm70::skinny_moe_detail::moe_nvfp4_compact_plan_kernel<0><<<
       1, onecat::sm70::skinny_moe_detail::kPlanThreads, 0, stream>>>(
       d_ids, windows.counts, windows.perm, windows.gids, windows.goff, S, E, max_groups,
       onecat::sm70::skinny_moe_detail::PlanLayout::kTwoWindows);

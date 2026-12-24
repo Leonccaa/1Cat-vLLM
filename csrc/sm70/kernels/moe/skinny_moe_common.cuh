@@ -143,4 +143,78 @@ inline size_t align256(size_t v) {
   return (v + 255u) & ~static_cast<size_t>(255u);
 }
 
+// The W2 of up to 8 rows that computes and sums the expert outputs in one launch. The outputs lie in
+// the caller's workspace, tile by tile ([32-column tile][slot][32], then the shared expert's
+// [tile][row][32]); the last block to arrive at a tile sums it. The tiles count their arrivals in the
+// caller's counters, each on an L2 line of its own, and set them back to zero.
+constexpr int32_t kOneLaunchW2MaxRows = 8;
+constexpr int kTileCounterStride = 32;  // uint32 per tile
+
+struct W2ModelShape {
+  int32_t hidden_size, inter_size, top_k;
+};
+
+// The model shape the arguments stand for: a value <= 0 means the default of the W2 descriptors.
+inline W2ModelShape w2_model_shape(int32_t hidden_size, int32_t inter_size, int32_t top_k) {
+  return {hidden_size > 0 ? hidden_size : 2048, inter_size > 0 ? inter_size : 128,
+          top_k > 0 ? top_k : 8};
+}
+
+inline bool fp8_w2_one_launch_shape(int32_t H, int32_t I, int32_t top_k) {
+  return H == 2048 && (I == 128 || I == 256 || I == 512) && top_k == 8;
+}
+
+inline bool nvfp4_w2_one_launch_shape(int32_t H, int32_t I, int32_t top_k) {
+  return (H == 2048 && I == 128 && top_k == 8) ||
+         (H == 2560 && I == 160 && top_k == 10);
+}
+
+inline size_t tile_counter_bytes(int32_t H) {
+  return static_cast<size_t>(H >> 5) * kTileCounterStride * sizeof(uint32_t);
+}
+
+// One 32-column tile of that memory. The strides are those of the largest call,
+// whatever its rows: with strides that depend on the rows the compiler computes
+// a 64-bit address of its own for every load of the sum, and the kernels get
+// slower.
+template <int kTopK>
+using W2SlotTile = half[kOneLaunchW2MaxRows * kTopK][32];
+using W2SharedTile = half[kOneLaunchW2MaxRows][32];
+using W2TileCounter = uint32_t[kTileCounterStride];
+
+// The kernels take the three as separate __restrict__ parameters: nvcc drops
+// what it knows about aliasing when they arrive inside a struct.
+template <int kTopK>
+struct OneLaunchW2Memory {
+  W2SlotTile<kTopK>* slots;
+  W2SharedTile* shared;
+  W2TileCounter* counters;
+};
+
+inline size_t one_launch_w2_bytes(int32_t H, int32_t top_k, bool has_shared) {
+  return static_cast<size_t>(kOneLaunchW2MaxRows) *
+         (top_k + (has_shared ? 1 : 0)) * H * sizeof(half);
+}
+
+// The memory of a call, or false (with the error set) when the caller passed too little.
+template <int kTopK>
+inline bool one_launch_w2_memory(void* workspace, size_t workspace_bytes,
+                                 void* counters, size_t counter_bytes,
+                                 int32_t H, bool has_shared,
+                                 OneLaunchW2Memory<kTopK>* memory) {
+  if (workspace == nullptr ||
+      workspace_bytes < one_launch_w2_bytes(H, kTopK, has_shared) ||
+      counters == nullptr || counter_bytes < tile_counter_bytes(H)) {
+    onecat::detail::set_last_error(
+        "skinny W2 of up to 8 rows: needs a workspace of 8 * (top_k + 1) * "
+        "hidden_size halves and counters of "
+        "onecat_moe_skinny_w2_counter_bytes");
+    return false;
+  }
+  memory->slots = static_cast<W2SlotTile<kTopK>*>(workspace);
+  memory->shared = reinterpret_cast<W2SharedTile*>(memory->slots + (H >> 5));
+  memory->counters = static_cast<W2TileCounter*>(counters);
+  return true;
+}
+
 }  // namespace onecat::sm70::skinny_moe_detail

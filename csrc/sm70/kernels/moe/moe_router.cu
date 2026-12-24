@@ -429,9 +429,12 @@ __global__ __launch_bounds__(256, 4) void skinny_moe_router_pack_fp16_kernel(
 // 3. Single-Launch Fused Router + SharedUp + Top8 Softmax + RoutePlan (E=256)
 // ============================================================================
 
-__device__ __align__(128) float4 g_rsp_r4_part[2][2][8][32];
-__device__ __align__(128) int g_rsp_done_counter = 0;
-__device__ __align__(128) int g_rsp_m16_done_counter = 0;
+// Caller scratch of the single-launch kernels. Launches on one stream run one after the other, so
+// both kernels count in the same `done`; the last block sets it back to zero.
+struct RouterScratch {
+  __align__(128) float4 part[2][2][8][32];  // split-K partial logits: [K half][column half][row][tile]
+  __align__(128) int done;                  // router blocks that have written their logits
+};
 
 // (64 + kInter/8)-CTA 1-counter split-K=2 router + fused Gate/Up shared_up +
 // exact ballot-insert Top-8 + CSR plan kernel (1 <= M <= 8, H=2048, E=256,
@@ -443,7 +446,7 @@ __global__ __launch_bounds__(256, 4) void skinny_moe_router_80cta_m8_kernel(
     const half* __restrict__ sw, half* __restrict__ router_out,
     half* __restrict__ shared_out, float* __restrict__ weights,
     int* __restrict__ perm, int* __restrict__ gids, int* __restrict__ goff,
-    int m) {
+    int m, RouterScratch* __restrict__ scratch) {
   constexpr int K = 2048;
   constexpr int HALF_TILES = kInter / 32;
   constexpr int ROUTER_N = 256;
@@ -531,7 +534,7 @@ __global__ __launch_bounds__(256, 4) void skinny_moe_router_80cta_m8_kernel(
           }
           asm volatile("st.global.cg.v4.f32 [%0], {%1,%2,%3,%4};"
                        :
-                       : "l"(&g_rsp_r4_part[kh][lh][rr][col_tile]), "f"(s0),
+                       : "l"(&scratch->part[kh][lh][rr][col_tile]), "f"(s0),
                          "f"(s1), "f"(s2), "f"(s3)
                        : "memory");
         }
@@ -540,8 +543,8 @@ __global__ __launch_bounds__(256, 4) void skinny_moe_router_80cta_m8_kernel(
       __syncwarp();
       if (tid == 0) {
         int last = 0;
-        if (rsp_atom_add_acq_rel(&g_rsp_done_counter, 1) == 63) {
-          atomicExch(&g_rsp_done_counter, 0);
+        if (rsp_atom_add_acq_rel(&scratch->done, 1) == 63) {
+          atomicExch(&scratch->done, 0);
           last = 1;
         }
         s_is_last = last;
@@ -553,10 +556,10 @@ __global__ __launch_bounds__(256, 4) void skinny_moe_router_80cta_m8_kernel(
     if (warp < m) {
       const int row = warp;
       const int base_id = lane * 8;
-      const float4 a0 = __ldcg(&g_rsp_r4_part[0][0][row][lane]);
-      const float4 a1 = __ldcg(&g_rsp_r4_part[0][1][row][lane]);
-      const float4 b0 = __ldcg(&g_rsp_r4_part[1][0][row][lane]);
-      const float4 b1 = __ldcg(&g_rsp_r4_part[1][1][row][lane]);
+      const float4 a0 = __ldcg(&scratch->part[0][0][row][lane]);
+      const float4 a1 = __ldcg(&scratch->part[0][1][row][lane]);
+      const float4 b0 = __ldcg(&scratch->part[1][0][row][lane]);
+      const float4 b1 = __ldcg(&scratch->part[1][1][row][lane]);
       half h8[8] = {
           __float2half_rn(__fadd_rn(a0.x, b0.x)),
           __float2half_rn(__fadd_rn(a0.y, b0.y)),
@@ -742,7 +745,7 @@ void skinny_moe_router_shared_up_plan_m64_kernel(
     const half* __restrict__ sw, half* __restrict__ router_out,
     half* __restrict__ shared_out, float* __restrict__ weights,
     int* __restrict__ perm, int* __restrict__ gids, int* __restrict__ goff,
-    int m) {
+    int m, RouterScratch* __restrict__ scratch) {
   constexpr int K = 2048;
   constexpr int HALF_TILES = kInter / 32;
   constexpr int ROUTER_N = 256;
@@ -844,9 +847,9 @@ void skinny_moe_router_shared_up_plan_m64_kernel(
     __syncthreads();
     if (tid == 0) {
       const int total_router_ctas = 32 * static_cast<int>(gridDim.y);
-      const int done = rsp_atom_add_acq_rel(&g_rsp_m16_done_counter, 1);
+      const int done = rsp_atom_add_acq_rel(&scratch->done, 1);
       const int last = (done == total_router_ctas - 1) ? 1 : 0;
-      if (last) atomicExch(&g_rsp_m16_done_counter, 0);
+      if (last) atomicExch(&scratch->done, 0);
       sm.plan.is_last = last;
     }
     __syncthreads();
@@ -1037,6 +1040,25 @@ void skinny_moe_router_shared_up_plan_m64_kernel(
 
 #include "moe_router_generic.cuh"
 
+// Shapes of the kernels with packed weights.
+bool is_flagship_router_shape(int32_t num_experts, int32_t hidden_size,
+                              int32_t shared_inter, int32_t top_k) {
+  return num_experts == 256 && hidden_size == 2048 &&
+         (shared_inter == 128 || shared_inter == 256 || shared_inter == 512) &&
+         top_k == 8;
+}
+
+struct RouterModelShape {
+  int32_t num_experts, hidden_size, shared_inter, top_k;
+};
+
+// The model shape the arguments stand for: a value <= 0 means the default of OnecatMoeRouterPlanDesc.
+RouterModelShape router_model_shape(int32_t num_experts, int32_t hidden_size,
+                                    int32_t shared_inter, int32_t top_k) {
+  return {num_experts > 0 ? num_experts : 256, hidden_size > 0 ? hidden_size : 2048,
+          shared_inter > 0 ? shared_inter : 128, top_k > 0 ? top_k : 8};
+}
+
 template <int kInter>
 OnecatStatus launch_flagship_router_shared_up(
     const OnecatMoeRouterPlanDesc* desc, cudaStream_t cu_stream) {
@@ -1047,10 +1069,17 @@ OnecatStatus launch_flagship_router_shared_up(
   const auto* sw = static_cast<const half*>(desc->sw_packed);
   auto* rout = static_cast<half*>(desc->router_out);
   auto* sout = static_cast<half*>(desc->shared_out);
+  auto* scratch = static_cast<RouterScratch*>(desc->scratch);
+  if (m <= 16 && (scratch == nullptr || desc->scratch_bytes < sizeof(RouterScratch))) {
+    onecat::detail::set_last_error(
+        "onecat_moe_router_plan_shared_up: scratch below "
+        "onecat_moe_router_scratch_bytes");
+    return ONECAT_ERR_INVALID_ARG;
+  }
   if (m <= 8) {
     skinny_moe_router_80cta_m8_kernel<kInter><<<64u + su_ctas, 256, 0, cu_stream>>>(
         x, rw, sw, rout, sout, desc->weights, desc->perm, desc->gids,
-        desc->goff, m);
+        desc->goff, m, scratch);
     return check_kernel_launch("skinny_moe_router_80cta_m8_kernel");
   }
   if (m <= 16) {
@@ -1058,7 +1087,7 @@ OnecatStatus launch_flagship_router_shared_up(
     skinny_moe_router_shared_up_plan_m64_kernel<2, kInter, true, 3>
         <<<dim3(32u + su_ctas, grid_y), 256, 0, cu_stream>>>(
             x, rw, sw, rout, sout, desc->weights, desc->perm, desc->gids,
-            desc->goff, m);
+            desc->goff, m, scratch);
     return check_kernel_launch("skinny_moe_router_shared_up_plan_m64_kernel");
   }
   const unsigned grid_y = static_cast<unsigned>(std::min((m + 15) / 16, 4));
@@ -1071,7 +1100,7 @@ OnecatStatus launch_flagship_router_shared_up(
     skinny_moe_router_shared_up_plan_m64_kernel<2, kInter, false, 2>
         <<<dim3(32u + su_ctas, grid_y), 256, 0, cu_stream>>>(
             x, rw, sw, rout, sout, desc->weights, desc->perm, desc->gids,
-            desc->goff, m);
+            desc->goff, m, scratch);
     st = check_kernel_launch("skinny_moe_router_shared_up_plan_m64_kernel");
   }
   if (st != ONECAT_OK) return st;
@@ -1218,6 +1247,16 @@ OnecatStatus onecat_router_pack_fp16_weights(const void* src_rw, void* dst_rw,
   return check_kernel_launch("skinny_moe_router_pack_fp16_kernel");
 }
 
+size_t onecat_moe_router_scratch_bytes(int32_t num_experts, int32_t hidden_size,
+                                       int32_t shared_inter, int32_t top_k) {
+  const RouterModelShape shape =
+      router_model_shape(num_experts, hidden_size, shared_inter, top_k);
+  return is_flagship_router_shape(shape.num_experts, shape.hidden_size, shape.shared_inter,
+                                  shape.top_k)
+             ? sizeof(RouterScratch)
+             : 0;
+}
+
 OnecatStatus onecat_moe_router_plan_shared_up(
     const OnecatMoeRouterPlanDesc* desc, OnecatStream stream) {
   if (desc == nullptr) {
@@ -1226,15 +1265,10 @@ OnecatStatus onecat_moe_router_plan_shared_up(
     return ONECAT_ERR_INVALID_ARG;
   }
   const int32_t num_tokens = desc->num_tokens;
-  const int32_t num_experts = (desc->num_experts > 0) ? desc->num_experts : 256;
-  const int32_t hidden_size = (desc->hidden_size > 0) ? desc->hidden_size : 2048;
-  const int32_t shared_inter =
-      (desc->shared_inter > 0) ? desc->shared_inter : 128;
-  const int32_t top_k = (desc->top_k > 0) ? desc->top_k : 8;
+  const auto [num_experts, hidden_size, shared_inter, top_k] = router_model_shape(
+      desc->num_experts, desc->hidden_size, desc->shared_inter, desc->top_k);
   const bool is_flagship_shape =
-      (num_experts == 256 && hidden_size == 2048 &&
-       (shared_inter == 128 || shared_inter == 256 || shared_inter == 512) &&
-       top_k == 8);
+      is_flagship_router_shape(num_experts, hidden_size, shared_inter, top_k);
   if (desc->x == nullptr || desc->rw_packed == nullptr ||
       desc->sw_packed == nullptr ||
       ((!is_flagship_shape || num_tokens > 8) && desc->router_out == nullptr) ||

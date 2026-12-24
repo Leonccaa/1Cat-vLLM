@@ -57,11 +57,10 @@ inline bool w13_uses_vec4_dispatch(bool vec4_interleaved, int32_t hidden,
 }
 
 // The 1-kernel fused W2 path of the flagship / Flash-Next shapes; it has no
-// workspace stage.
+// separate stages.
 inline bool w2_uses_fused_m8(int32_t M, int32_t H, int32_t I, int32_t tk) {
-  const bool flagship = (H == 2048 && I == 128 && tk == 8);
-  const bool flashnext = (H == 2560 && tk == 10 && I == 160);
-  return M <= 8 && (flagship || flashnext);
+  using namespace onecat::sm70::skinny_moe_detail;
+  return M <= kOneLaunchW2MaxRows && nvfp4_w2_one_launch_shape(H, I, tk);
 }
 
 // 32-column tiles of the W2 workspace that fit one strip (all tiles = one
