@@ -142,8 +142,8 @@ __global__ __launch_bounds__(128, 4) void moe_latent_qpn_decode_bm16_kernel(
     for (int it = 0; it < n_iters; ++it) {
       const uint2 q0 = __ldcs(cb);
       const uint2 q1 = __ldcs(cb + 32);
-      const uint8_t s0 = __ldg(sb);
-      const uint8_t s1 = IsNvfp4 ? __ldg(sb + 32) : s0;
+      const uint8_t s0 = __ldcs(sb);
+      const uint8_t s1 = IsNvfp4 ? __ldcs(sb + 32) : s0;
       cb += 64;
       sb += (IsNvfp4 ? 64 : 32);
 

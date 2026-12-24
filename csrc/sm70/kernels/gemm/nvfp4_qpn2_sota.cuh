@@ -12,9 +12,10 @@ namespace onecat::sm70::nvfp4_detail {
 // ============================================================================
 // 1-Ahead Software-Pipelined SM70 QPN2 HMMA884 K-Loop (M = 1..8, lmem == 0)
 //
-// Uses 1-ahead __ldcs(uint2) codes + __ldg(uint8_t) scales (caches 32B scale
-// sectors in L1/TEX, keeps live regs <= 60 for 32 warps/SM, and eliminates
-// 2-group drain stalls on short SplitK=16/20 loops; proven faster 5/5 shapes).
+// Uses 1-ahead __ldcs loads for codes (uint2) and scales (uint8_t): a round
+// reads each weight once, and evict-first reads leave the machine code of its
+// other kernels in the L2. Keeps live regs <= 60 for 32 warps/SM and eliminates
+// 2-group drain stalls on short SplitK=16/20 loops.
 // ============================================================================
 
 // 11-op PRMT-based exact E2M1x8 QPN2 dequant (bit-identical to
@@ -68,7 +69,7 @@ static __device__ __forceinline__ void qpn2_hmma_kloop_m8(
 
   if (n_groups >= 1) {
     uint2 q0 = __ldcs(code_ptr);
-    uint8_t s0 = __ldg(scale_ptr);
+    uint8_t s0 = __ldcs(scale_ptr);
     code_ptr += 32;
     scale_ptr += 32;
     const int body = n_groups - 1;
@@ -76,7 +77,7 @@ static __device__ __forceinline__ void qpn2_hmma_kloop_m8(
 #pragma unroll kUnroll
     for (int it = 0; it < body; ++it) {
       const uint2 q1 = __ldcs(code_ptr);
-      const uint8_t s1 = __ldg(scale_ptr);
+      const uint8_t s1 = __ldcs(scale_ptr);
       code_ptr += 32;
       scale_ptr += 32;
       compute_group(q0, s0);

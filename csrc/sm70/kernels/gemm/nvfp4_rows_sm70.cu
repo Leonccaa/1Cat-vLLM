@@ -143,7 +143,7 @@ __global__ __launch_bounds__(Units* S * 32, 1) void nvfp4_rows_sm70_kernel(
 #pragma unroll
       for (int c = 0; c < C; ++c) {
         q[p][c] = __ldcs(code[c] + p * S * 32);
-        sc[p][c] = __ldg(scale[c] + p * S * 32);
+        sc[p][c] = __ldcs(scale[c] + p * S * 32);
       }
     }
 #pragma unroll
@@ -222,7 +222,7 @@ __global__ __launch_bounds__(Units* S * 32, 1) void nvfp4_rows_sm70_kernel(
           for (int c = 0; c < C; ++c) {
             if (!kNearEnd || group + kAhead * S < groups) {
               q[slot][c] = __ldcs(code[c] + (p * S * 32 + kBack));
-              sc[slot][c] = __ldg(scale[c] + (p * S * 32 + kBack));
+              sc[slot][c] = __ldcs(scale[c] + (p * S * 32 + kBack));
             }
           }
         }

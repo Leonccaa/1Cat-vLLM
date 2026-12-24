@@ -136,7 +136,7 @@ void mla_index_score_int8_h4_kernel(
         const uint4* src =
             reinterpret_cast<const uint4*>(k_idx_cache_i8 + at * kIdx4Dim);
         scale[c] =
-            __ldg(reinterpret_cast<const float2*>(k_idx_scales_fp32) + at);
+            __ldcs(reinterpret_cast<const float2*>(k_idx_scales_fp32) + at);
         if (krow[c] < 0) scale[c] = make_float2(0.0f, 0.0f);
 #pragma unroll
         for (int u = 0; u < 8; ++u) raw[c][u] = __ldcs(src + u);

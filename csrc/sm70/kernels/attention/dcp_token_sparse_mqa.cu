@@ -603,7 +603,7 @@ __device__ __forceinline__ void q16_load_fp16_tile_to_smem(
     const int32_t r = (p << 2) + warp;
     const uint4 raw =
         (r < n_tile)
-            ? __ldg(reinterpret_cast<const uint4*>(base + (tile_slots[r] << 8) +
+            ? __ldcs(reinterpret_cast<const uint4*>(base + (tile_slots[r] << 8) +
                                                    (lane << 3)))
             : z4;
     __half* dst = s_kv + (r << 8);
@@ -631,7 +631,7 @@ __device__ __forceinline__ void q16_load_q8_tile_to_smem(
     const int32_t r = r0 + (p << 3);
     const uint4 raw =
         (r < n_tile)
-            ? __ldg(reinterpret_cast<const uint4*>(
+            ? __ldcs(reinterpret_cast<const uint4*>(
                   base + (tile_slots[r] << 8) + col))
             : z4;
     __half* dst = s_kv + (r << 8);

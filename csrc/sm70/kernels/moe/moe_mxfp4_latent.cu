@@ -269,12 +269,12 @@ void moe_latent_qpn_decode_gemm_kernel(
       if constexpr (kPingPong) {
         if constexpr (std::is_same_v<decltype(pf_arg), std::true_type>) {
           cur0 = __ldcs(cb + 128);
-          cs0 = __ldg(sb + (IsNvfp4 ? 128 : 64));
+          cs0 = __ldcs(sb + (IsNvfp4 ? 128 : 64));
         }
       } else {
         if (pf_arg) {
           cur0 = __ldcs(cb + 64);
-          cs0 = __ldg(sb + (IsNvfp4 ? 64 : 32));
+          cs0 = __ldcs(sb + (IsNvfp4 ? 64 : 32));
         }
       }
       const uint4 a3 = __ldg(xr_u4 + 3);
@@ -284,14 +284,14 @@ void moe_latent_qpn_decode_gemm_kernel(
       if constexpr (kPingPong) {
         if constexpr (std::is_same_v<decltype(pf_arg), std::true_type>) {
           cur1 = __ldcs(cb + 160);
-          if constexpr (IsNvfp4) cs1 = __ldg(sb + 160);
+          if constexpr (IsNvfp4) cs1 = __ldcs(sb + 160);
           cb += 64;
           sb += (IsNvfp4 ? 64 : 32);
         }
       } else {
         if (pf_arg) {
           cur1 = __ldcs(cb + 96);
-          if constexpr (IsNvfp4) cs1 = __ldg(sb + 96);
+          if constexpr (IsNvfp4) cs1 = __ldcs(sb + 96);
           cb += 64;
           sb += (IsNvfp4 ? 64 : 32);
         }
@@ -304,15 +304,15 @@ void moe_latent_qpn_decode_gemm_kernel(
       // branch-free 2-deep ping-pong register prefetch (q0/q1 + p0/p1).
       uint2 q0 = __ldcs(cb);
       uint2 q1 = __ldcs(cb + 32);
-      uint8_t s0 = __ldg(sb);
+      uint8_t s0 = __ldcs(sb);
       uint8_t s1 = 0u;
-      if constexpr (IsNvfp4) s1 = __ldg(sb + 32);
+      if constexpr (IsNvfp4) s1 = __ldcs(sb + 32);
 
       uint2 p0 = __ldcs(cb + 64);
       uint2 p1 = __ldcs(cb + 96);
-      uint8_t ps0 = __ldg(sb + (IsNvfp4 ? 64 : 32));
+      uint8_t ps0 = __ldcs(sb + (IsNvfp4 ? 64 : 32));
       uint8_t ps1 = 0u;
-      if constexpr (IsNvfp4) ps1 = __ldg(sb + 96);
+      if constexpr (IsNvfp4) ps1 = __ldcs(sb + 96);
 
 #pragma unroll 1
       for (int it = 0; it < n_iters - 2; it += 2) {
@@ -330,9 +330,9 @@ void moe_latent_qpn_decode_gemm_kernel(
       // (K % 128) == 64 fallback: n_iters >= 1 (may be 1 or odd).
       uint2 q0 = __ldcs(cb);
       uint2 q1 = __ldcs(cb + 32);
-      uint8_t s0 = __ldg(sb);
+      uint8_t s0 = __ldcs(sb);
       uint8_t s1 = 0u;
-      if constexpr (IsNvfp4) s1 = __ldg(sb + 32);
+      if constexpr (IsNvfp4) s1 = __ldcs(sb + 32);
 
 #pragma unroll 1
       for (int it = 0; it < n_iters; ++it) {
