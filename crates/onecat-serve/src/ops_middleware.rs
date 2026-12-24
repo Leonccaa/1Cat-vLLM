@@ -55,6 +55,9 @@ pub struct ServeOpsConfig {
     pub default_max_tokens: Option<usize>,
     /// When `true`, force greedy sampling (`temperature=0.0`) when clients omit sampling params instead of reading `generation_config.json`.
     pub default_greedy: bool,
+    /// When `true`, streaming responses always terminate with a usage chunk even if the client
+    /// omitted `stream_options.include_usage` (1Cat-vLLM v1 `--enable-force-include-usage` parity).
+    pub force_include_usage: bool,
     /// Optional default Jinja chat-template kwargs merged under per-request `chat_template_kwargs` (request wins).
     pub default_chat_template_kwargs: Option<serde_json::Map<String, serde_json::Value>>,
     /// Value for `Access-Control-Allow-Origin` (`Some("*")` by default; `None` disables CORS headers).
@@ -78,6 +81,7 @@ impl Default for ServeOpsConfig {
             otel_endpoint: None,
             default_max_tokens: None,
             default_greedy: false,
+            force_include_usage: false,
             default_chat_template_kwargs: None,
             cors_allow_origin: Some("*".to_string()),
             media_policy: MediaSecurityPolicy::default(),

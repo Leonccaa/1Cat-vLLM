@@ -224,7 +224,8 @@ pub async fn chat_completions_handler(
 
     let req_id = format!("chatcmpl-{}", Uuid::new_v4().simple());
     let created = unix_now();
-    let include_usage = req.stream_options.as_ref().is_some_and(|o| o.include_usage);
+    let include_usage = req.stream_options.as_ref().is_some_and(|o| o.include_usage)
+        || state.ops.config.force_include_usage;
     let continuous_usage_stats = req
         .stream_options
         .as_ref()
@@ -543,8 +544,9 @@ pub async fn completions_handler(
     span.record_tokens(prompt_len, 0);
 
     let return_token_ids = req.return_token_ids.unwrap_or(false);
+    let include_usage = req.stream_options.as_ref().is_some_and(|o| o.include_usage)
+        || state.ops.config.force_include_usage;
     let return_tokens_as_token_ids = req.return_tokens_as_token_ids.unwrap_or(false);
-    let include_usage = req.stream_options.as_ref().is_some_and(|o| o.include_usage);
     let continuous_usage_stats = req
         .stream_options
         .as_ref()

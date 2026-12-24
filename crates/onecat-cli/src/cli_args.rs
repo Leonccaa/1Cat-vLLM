@@ -427,6 +427,9 @@ pub(crate) enum Commands {
 
     /// Launch OpenAI/Anthropic/Responses HTTP/SSE serving endpoint (/health, /ready, /v1/*, /metrics).
     Serve {
+        /// Always emit the terminal usage chunk in streaming responses even when the client omits stream_options.include_usage (1Cat-vLLM v1 --enable-force-include-usage parity).
+        #[arg(long)]
+        force_include_usage: bool,
         #[arg(long)]
         pack_dir: Option<PathBuf>,
         #[arg(long)]
