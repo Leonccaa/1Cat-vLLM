@@ -15,6 +15,7 @@ mod prefill_lane;
 mod runner;
 pub mod types;
 mod vision;
+mod warmup;
 mod weights;
 
 #[cfg(test)]
@@ -23,9 +24,7 @@ mod tests;
 use std::sync::Arc;
 
 use anyhow::{Result, bail, ensure};
-use onecat_ops::comm as ops_comm;
-use onecat_ops::mem as ops_mem;
-use onecat_ops::{Comm, DeviceMutPtr, DevicePtr, OnecatDtype, OnecatStream, Session};
+use onecat_ops::{DevicePtr, OnecatStream, Session};
 use onecat_plan::{LayerKind, ModelConfig, SM70ExecutionPlan};
 use onecat_weights::WeightArena;
 
@@ -124,49 +123,6 @@ pub(super) fn validate_mistral5_config(
         );
     }
     Ok(blocks)
-}
-
-/// Synchronizes `[pre_kv_free, live_free, req_a, req_b, floor]` across all TP ranks via
-/// `all_gather`, returning global `(min_pre, min_live, max_a, max_b, max_floor)` so optional
-/// VRAM-gated allocations (QPN8/QPN4 LM-head, static M8 packs) decide in 100% lockstep.
-pub(super) fn comm_sync_vram_bounds(
-    sess: &Session,
-    comm: Option<&Comm>,
-    tp_size: usize,
-    local: [usize; 5],
-    stream: OnecatStream,
-) -> Result<[usize; 5]> {
-    if tp_size <= 1 {
-        return Ok(local);
-    }
-    let Some(comm_ref) = comm else {
-        return Ok(local);
-    };
-    let send = local.map(|v| v as u64);
-    let msg_bytes = std::mem::size_of_val(&send);
-    let d_in = sess.alloc_buffer(msg_bytes)?;
-    let d_out = sess.alloc_buffer(tp_size * msg_bytes)?;
-    d_in.copy_from_host_slice(&send, stream)?;
-    ops_comm::all_gather(
-        comm_ref,
-        DevicePtr::from_buf(&d_in),
-        DeviceMutPtr::from_buf(&d_out),
-        msg_bytes,
-        OnecatDtype::ONECAT_DTYPE_UINT8,
-        stream,
-    )?;
-    let mut gathered = vec![0u64; tp_size * 5];
-    d_out.copy_to_host_slice(&mut gathered, stream)?;
-    ops_mem::stream_sync(stream)?;
-    let mut out = send;
-    for chunk in gathered.chunks_exact(5) {
-        out[0] = out[0].min(chunk[0]);
-        out[1] = out[1].min(chunk[1]);
-        out[2] = out[2].max(chunk[2]);
-        out[3] = out[3].max(chunk[3]);
-        out[4] = out[4].max(chunk[4]);
-    }
-    Ok(out.map(|v| v as usize))
 }
 
 /// Exact `(qpn8_bytes, qpn4_bytes)` for a vocab-owned FP16 LM head matching `lm_head_quant.rs`.

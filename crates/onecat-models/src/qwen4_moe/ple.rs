@@ -12,7 +12,7 @@ use onecat_ops::mem::decode_fp8_row_lut;
 use onecat_ops::norm_hc as ops_hc;
 use onecat_ops::{
     DeviceMutPtr, DevicePtr, OnecatGemmFp16MultiDesc, OnecatGemmInt8Qpn8Desc, OnecatHcNormDesc,
-    OnecatNgramGateDesc, OnecatStream, Session,
+    OnecatNgramGateDesc, OnecatStream, PinnedRing, Session,
 };
 use onecat_weights::WeightArena;
 use tracing::info;
@@ -23,10 +23,7 @@ use super::linear::{linear_forward_fast, pack_m8_concat};
 use super::ple_lock::{lock_table_when_warm, open_shared_table};
 use super::shared::Qwen4ExecView;
 use super::types::{PleScratch, PleShared, PleTable};
-use super::{
-    PlePrefetchYieldGuard, decode_ple_rows_parallel, decode_ple_rows_serial, prefetch_ple_row,
-    start_ple_prefetch_if_cold,
-};
+use super::{PlePrefetchYieldGuard, prefetch_ple_row, start_ple_prefetch_if_cold};
 
 // ============================================================================
 // Exact OCP FP8 E4M3FN -> IEEE FP16 Conversion for Precomputed PLE LUT
@@ -217,7 +214,13 @@ pub(super) fn init_ple_state(
 
 impl PleTable {
     #[inline(always)]
-    fn compute_token_row_offs(&self, current: i64, prev1: i64, prev2: i64, out_offs: &mut [usize]) {
+    pub(super) fn compute_token_row_offs(
+        &self,
+        current: i64,
+        prev1: i64,
+        prev2: i64,
+        out_offs: &mut [usize],
+    ) {
         let eos = self.eos_token_id;
         let p2 = if prev1 == eos { eos } else { prev2 };
         let mixed2 =
@@ -251,8 +254,9 @@ impl PleTable {
 
 impl PleScratch {
     #[inline]
-    fn submit_ple_h2d(
+    pub(super) fn submit_ple_h2d(
         &self,
+        ring: &PinnedRing,
         slot_idx: u32,
         nbytes: usize,
         wait_compute_stream: Option<OnecatStream>,
@@ -268,7 +272,7 @@ impl PleScratch {
             ops_mem::stream_wait_event(h2d_stream, &self.d_emb_safe)?;
         }
         ops_mem::pinned_ring_submit_h2d(
-            &self.pinned_ring,
+            ring,
             slot_idx,
             DeviceMutPtr::from_buf(&self.d_emb),
             nbytes,
@@ -285,83 +289,6 @@ impl PleScratch {
 }
 
 impl PleShared {
-    #[allow(clippy::too_many_arguments)]
-    pub(super) fn prepare_batch_embeddings(
-        &self,
-        scratch: &mut PleScratch,
-        token_ids: &[i32],
-        query_start_loc: &[i32],
-        state_slots: &[i32],
-        out_state_slots: Option<&[i32]>,
-        num_seqs: usize,
-        num_tokens: usize,
-        compute_stream: OnecatStream,
-        h2d_stream: OnecatStream,
-        overlap_layer0: bool,
-    ) -> Result<()> {
-        let emb_dim = 16 * self.table.row_dim;
-        let slot_idx = {
-            let ple_yield = PlePrefetchYieldGuard::enter();
-            let table_unlocked = self.table.mmap.locked_bytes() < self.table.mmap.len();
-            // When the 20 GB PLE n-gram table is NOT locked in RAM (e.g. Docker default memlock),
-            // even short multi-turn incremental prefills (8..255 tokens = 128..4080 random 4KB
-            // lookups) benefit dramatically from parallel fanout across NVMe/NAS queue depth.
-            let use_parallel = (table_unlocked && num_tokens >= 8)
-                || (ple_yield.is_active() && num_tokens > 16)
-                || num_tokens >= 256;
-            let (slot_idx, h_buf) = ops_mem::pinned_ring_acquire_slice::<u16>(
-                &mut scratch.pinned_ring,
-                num_tokens * emb_dim,
-            )?;
-
-            let row_dim = self.table.row_dim;
-            let total_rows = num_tokens * 16;
-            if total_rows > scratch.row_offs.len() {
-                scratch.row_offs.resize(total_rows, 0);
-            }
-            let row_offs = &mut scratch.row_offs[..total_rows];
-            for s in 0..num_seqs {
-                let start = query_start_loc[s] as usize;
-                let end = query_start_loc[s + 1] as usize;
-                let mut ctx = self.ctx_at(state_slots[s]);
-                for tok in start..end {
-                    let cur = token_ids[tok] as i64;
-                    let base = tok * 16;
-                    self.table.compute_token_row_offs(
-                        cur,
-                        ctx[1],
-                        ctx[0],
-                        &mut row_offs[base..base + 16],
-                    );
-                    ctx = [ctx[1], cur];
-                    if let Some(out_slots) = out_state_slots {
-                        self.set_ctx(out_slots[tok], ctx);
-                    }
-                }
-                if out_state_slots.is_none() {
-                    self.set_ctx(state_slots[s], ctx);
-                }
-            }
-
-            let table = self.table.mmap.as_slice();
-            let lut = &self.table.fp8_lut;
-            if use_parallel {
-                decode_ple_rows_parallel(table, row_offs, row_dim, lut, h_buf, num_tokens);
-            } else {
-                decode_ple_rows_serial(table, row_offs, row_dim, lut, h_buf);
-            }
-            slot_idx
-        };
-
-        scratch.submit_ple_h2d(
-            slot_idx,
-            num_tokens * emb_dim * 2,
-            Some(compute_stream),
-            h2d_stream,
-            overlap_layer0,
-        )
-    }
-
     /// Split-Verify zero-bubble PLE preparation: hides yield-guard entry, `pinned_ring.acquire`,
     /// anchor (`j == 0`) tokens, and padded bucket rows inside `MTP_DRAFT_GRAPH` BEFORE
     /// `wait_for_draft_ids()` syncs `copy_stream`, leaving only `actual_b * k` drafted tokens
@@ -499,7 +426,14 @@ impl PleShared {
             slot_idx
         };
 
-        scratch.submit_ple_h2d(slot_idx, total * emb_dim * 2, None, h2d_stream, true)
+        scratch.submit_ple_h2d(
+            &scratch.pinned_ring,
+            slot_idx,
+            total * emb_dim * 2,
+            None,
+            h2d_stream,
+            true,
+        )
     }
 
     pub(super) fn prepare_padded_decode_embeddings(
@@ -535,7 +469,14 @@ impl PleShared {
             }
             slot_idx
         };
-        scratch.submit_ple_h2d(slot_idx, bucket_size * emb_dim * 2, None, h2d_stream, false)
+        scratch.submit_ple_h2d(
+            &scratch.pinned_ring,
+            slot_idx,
+            bucket_size * emb_dim * 2,
+            None,
+            h2d_stream,
+            false,
+        )
     }
 }
 
@@ -748,6 +689,7 @@ impl Qwen4ExecView<'_> {
 
 #[cfg(test)]
 mod tests {
+    use super::super::{decode_ple_rows_parallel, decode_ple_rows_serial};
     use super::*;
 
     #[test]

@@ -189,7 +189,7 @@ fn shared_ancestors_canonicalize_and_pinned_same_key_peer_keeps_its_slot() {
         // A native request publishes 4 shared ancestor blocks while the restore is in flight.
         pool.register_sequence(200, &[], false).unwrap();
         pool.append_slots(200, 4 * BS).unwrap();
-        pool.commit_prefix_key(200, &key);
+        pool.commit_prefix_keys(200, key.as_slice());
         assert_eq!(pool.match_prefix_len(key.as_slice()), 4);
         // ... and a pinned same-key checkpoint already sits in the directory.
         let peer = cache.alloc_checkpoint_slot().unwrap();
@@ -230,7 +230,7 @@ fn unpinned_same_key_peer_is_replaced_and_full_native_duplicate_reuses_blocks() 
         // A native request publishes the whole chain and an unpinned checkpoint meanwhile.
         pool.register_sequence(300, &[], false).unwrap();
         pool.append_slots(300, 1000 * BS).unwrap();
-        pool.commit_prefix_key(300, &key);
+        pool.commit_prefix_keys(300, key.as_slice());
         let old = cache.alloc_checkpoint_slot().unwrap();
         let _ = cache.insert_checkpoint(anchor, 1000 * BS, HybridStateKind::GdnSlot(old));
         assert_eq!(pool.free_blocks(), TOTAL - 2000);
@@ -412,7 +412,7 @@ fn canonical_winner_without_draft_context_cannot_publish_a_checkpoint() {
         // A concurrent native sequence published the same chain during the copy.
         pool.register_sequence_with_key(200, &key, 129, 0).unwrap();
         pool.append_slots(200, 128).unwrap();
-        pool.commit_prefix_key(200, &key);
+        pool.commit_prefix_keys(200, key.as_slice());
         let peer = pool.block_table(200).unwrap()[7];
         assert_ne!(peer, target);
         let b = boundary(TEMP, &key, 8, slot);
@@ -440,7 +440,7 @@ fn rejected_partial_canonical_chain_never_publishes_suffix() {
         let targets = pool.block_table(TEMP).unwrap().to_vec();
         pool.register_sequence_with_key(200, &key, 65, 0).unwrap();
         pool.append_slots(200, 64).unwrap();
-        pool.commit_prefix_key(200, &key);
+        pool.commit_prefix_keys(200, key.as_slice());
         assert_eq!(pool.match_prefix_len(key.as_slice()), 4);
         let b = boundary(TEMP, &key, 8, slot);
         let result = publish_restored(&mut pool, &mut cache, b, |pool, table| {

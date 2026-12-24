@@ -6,6 +6,7 @@ pub mod anthropic;
 mod anthropic_stream;
 mod anthropic_types;
 pub mod chat_template;
+mod chat_template_lists;
 mod chat_template_pycompat;
 mod chat_templates_builtin;
 mod chat_templates_deepseek;
@@ -39,6 +40,7 @@ mod router_prompt;
 mod router_proxy;
 pub mod sampling_defaults;
 pub mod status;
+mod text_scan;
 pub mod thinking_budget;
 pub mod vision_input;
 

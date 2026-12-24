@@ -5,7 +5,7 @@
 // and shared `skinny_moe_w2_ws.cuh`.
 // Covers:
 //   - M <= 8 flagship (H=2048, I in {128, 256, 512}, K=8) 1-kernel fused W2 +
-//     shared + DirectHcxPush (256 KiB scratch)
+//     shared + DirectHcxPush
 //   - M = 9..512 (and Flash-Next H=2560, I=160, K=10) workspace-backed ZERO-ATOMIC
 //     single-pass W2 (16-row weight reuse + 2-stage SW prefetch + HMMA884 shared)
 //     + parallel multi-warp reduction (+ DirectHcxPush for M <= 64 flagship; ZERO
@@ -22,9 +22,16 @@ using onecat::sm70::ceil_div;
 using onecat::sm70::check_kernel_launch;
 using onecat::sm70::skinny_moe_detail::align256;
 using onecat::sm70::skinny_moe_detail::apply_swiglu_limit;
+using onecat::sm70::skinny_moe_detail::fp8_w2_one_launch_shape;
 using onecat::sm70::skinny_moe_detail::fp8x8_to_half2x4;
+using onecat::sm70::skinny_moe_detail::kOneLaunchW2MaxRows;
 using onecat::sm70::skinny_moe_detail::launch_skinny_moe_w2_ws_reduce;
+using onecat::sm70::skinny_moe_detail::one_launch_w2_memory;
+using onecat::sm70::skinny_moe_detail::OneLaunchW2Memory;
 using onecat::sm70::skinny_moe_detail::skinny_moe_w2_shared_expert_ws_block;
+using onecat::sm70::skinny_moe_detail::W2SharedTile;
+using onecat::sm70::skinny_moe_detail::W2SlotTile;
+using onecat::sm70::skinny_moe_detail::W2TileCounter;
 using onecat::sm70::skinny_moe_detail::w2_escape_sentinel_u4;
 using onecat::sm70::skinny_moe_detail::w2_fma8_u4;
 using onecat::sm70::skinny_moe_detail::w2_ld_cg_u4_novol;
@@ -34,12 +41,8 @@ using onecat::sm70::skinny_moe_detail::w2_st_vol_u4;
 using onecat::sm70::wload::mma_k16_fp8_qpn8;
 
 // ============================================================================
-// 1. M <= 8 Ultra-Low-Latency 1-Kernel Fused W2 (Tiny 256 KiB Scratch)
+// 1. M <= 8 Ultra-Low-Latency 1-Kernel Fused W2 (caller workspace + counters)
 // ============================================================================
-
-__device__ __align__(16) half g_skinny_w2_tile_y[64][64][32];
-__device__ __align__(16) half g_skinny_w2_tile_sh[64][8][32];
-__device__ __align__(128) unsigned g_skinny_w2_tile_done[64][32];
 
 template <bool DirectHcxPush, int kInter, int MinBlocks>
 __global__ __launch_bounds__(128, MinBlocks)
@@ -52,7 +55,10 @@ void skinny_moe_fp8_w2_fused_1k_kernel(
     const half* __restrict__ shared_gate_w, half* __restrict__ out, int tokens,
     int max_groups, uint4* __restrict__ hcx_ar_p1,
     uint4* __restrict__ hcx_ar_p2, uint4* __restrict__ hcx_ar_p3,
-    const uint32_t* __restrict__ hcx_seq, int hcx_rank) {
+    const uint32_t* __restrict__ hcx_seq, int hcx_rank,
+    W2SlotTile<8>* __restrict__ tile_slots,
+    W2SharedTile* __restrict__ tile_shared,
+    W2TileCounter* __restrict__ tile_counters) {
   constexpr int kHidden = 2048;
   constexpr int kNTiles = 64;
   constexpr int kWP = 4;
@@ -69,6 +75,7 @@ void skinny_moe_fp8_w2_fused_1k_kernel(
   const int qp = (lane >> 2) & 3;
   const int r = (lane & 3) + ((lane & 16) ? 4 : 0);
   const int tile = static_cast<int>(blockIdx.x) * kWP + warp;
+  constexpr int kMaxSlots = kOneLaunchW2MaxRows * kTopK;
   unsigned my_inc = 0u;
 
   if (blockIdx.y == 0) {
@@ -157,7 +164,7 @@ void skinny_moe_fp8_w2_fused_1k_kernel(
     if (lane < tokens * 4) {
       const int tok = lane >> 2;
       const int c8 = (lane & 3) * 8;
-      w2_st_cg_u4(&g_skinny_w2_tile_sh[tile][tok][c8],
+      w2_st_cg_u4(&tile_shared[tile][tok][c8],
                   *reinterpret_cast<const uint4*>(&s_y[warp][tok][c8]));
     }
     my_inc = 1u;
@@ -239,9 +246,9 @@ void skinny_moe_fp8_w2_fused_1k_kernel(
       const int out_row = lane >> 2;
       const int out_sl = __shfl_sync(0xffffffffu, my_slot,
                                      (out_row & 3) | ((out_row & 4) << 2));
-      if (out_row < cnt && out_sl >= 0 && out_sl < 64) {
+      if (out_row < cnt && out_sl >= 0 && out_sl < kMaxSlots) {
         const int c8 = (lane & 3) * 8;
-        w2_st_cg_u4(&g_skinny_w2_tile_y[tile][out_sl][c8],
+        w2_st_cg_u4(&tile_slots[tile][out_sl][c8],
                     *reinterpret_cast<const uint4*>(&s_y[warp][out_row][c8]));
       }
       __syncwarp();
@@ -256,7 +263,7 @@ void skinny_moe_fp8_w2_fused_1k_kernel(
   if (lane == 0) {
     const unsigned target_done =
         static_cast<unsigned>(__ldg(goff + max_groups)) + 1u;
-    unsigned* cptr = &g_skinny_w2_tile_done[tile][0];
+    unsigned* cptr = &tile_counters[tile][0];
     const unsigned prev = atomicAdd(cptr, my_inc);
     const bool last = (prev + my_inc == target_done);
     if (last) {
@@ -287,15 +294,15 @@ void skinny_moe_fp8_w2_fused_1k_kernel(
         __ldg(reinterpret_cast<const float4*>(topk_weights + sbase + 4));
     float acc[8] = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
 
-    const uint4 y0 = w2_ld_cg_u4_novol(&g_skinny_w2_tile_y[tile][sbase + 0][c8]);
-    const uint4 y1 = w2_ld_cg_u4_novol(&g_skinny_w2_tile_y[tile][sbase + 1][c8]);
-    const uint4 y2 = w2_ld_cg_u4_novol(&g_skinny_w2_tile_y[tile][sbase + 2][c8]);
-    const uint4 y3 = w2_ld_cg_u4_novol(&g_skinny_w2_tile_y[tile][sbase + 3][c8]);
-    const uint4 y4 = w2_ld_cg_u4_novol(&g_skinny_w2_tile_y[tile][sbase + 4][c8]);
-    const uint4 y5 = w2_ld_cg_u4_novol(&g_skinny_w2_tile_y[tile][sbase + 5][c8]);
-    const uint4 y6 = w2_ld_cg_u4_novol(&g_skinny_w2_tile_y[tile][sbase + 6][c8]);
-    const uint4 y7 = w2_ld_cg_u4_novol(&g_skinny_w2_tile_y[tile][sbase + 7][c8]);
-    const uint4 sh4 = w2_ld_cg_u4_novol(&g_skinny_w2_tile_sh[tile][tok][c8]);
+    const uint4 y0 = w2_ld_cg_u4_novol(&tile_slots[tile][sbase + 0][c8]);
+    const uint4 y1 = w2_ld_cg_u4_novol(&tile_slots[tile][sbase + 1][c8]);
+    const uint4 y2 = w2_ld_cg_u4_novol(&tile_slots[tile][sbase + 2][c8]);
+    const uint4 y3 = w2_ld_cg_u4_novol(&tile_slots[tile][sbase + 3][c8]);
+    const uint4 y4 = w2_ld_cg_u4_novol(&tile_slots[tile][sbase + 4][c8]);
+    const uint4 y5 = w2_ld_cg_u4_novol(&tile_slots[tile][sbase + 5][c8]);
+    const uint4 y6 = w2_ld_cg_u4_novol(&tile_slots[tile][sbase + 6][c8]);
+    const uint4 y7 = w2_ld_cg_u4_novol(&tile_slots[tile][sbase + 7][c8]);
+    const uint4 sh4 = w2_ld_cg_u4_novol(&tile_shared[tile][tok][c8]);
     w2_fma8_u4(acc, y0, tw03.x);
     w2_fma8_u4(acc, y1, tw03.y);
     w2_fma8_u4(acc, y2, tw03.z);
@@ -571,6 +578,7 @@ OnecatStatus launch_fp8_w2_1k(const OnecatMoeSkinnyW2Desc* desc,
                               int32_t max_groups, bool direct_push,
                               uint4* ar_p1, uint4* ar_p2, uint4* ar_p3,
                               const uint32_t* hcx_seq, int rk,
+                              const OneLaunchW2Memory<8>& memory,
                               cudaStream_t cu_stream) {
   constexpr int kMinBlocks = (kInter == 128) ? 8 : 4;
   constexpr int kMaxGridY = (kInter == 128) ? 31 : 20;
@@ -590,14 +598,16 @@ OnecatStatus launch_fp8_w2_1k(const OnecatMoeSkinnyW2Desc* desc,
                                       desc->perm, desc->gids, desc->goff, hx,
                                       sa, sd, sg, out, desc->num_tokens,
                                       max_groups, ar_p1, ar_p2, ar_p3, hcx_seq,
-                                      rk);
+                                      rk, memory.slots, memory.shared,
+                                      memory.counters);
   } else {
     skinny_moe_fp8_w2_fused_1k_kernel<false, kInter, kMinBlocks>
         <<<grid, 128, 0, cu_stream>>>(qc, sc, inter, desc->topk_weights,
                                       desc->perm, desc->gids, desc->goff, hx,
                                       sa, sd, sg, out, desc->num_tokens,
                                       max_groups, nullptr, nullptr, nullptr,
-                                      nullptr, 0);
+                                      nullptr, 0, memory.slots, memory.shared,
+                                      memory.counters);
   }
   return check_kernel_launch("skinny_moe_fp8_w2_fused_1k_kernel");
 }
@@ -616,9 +626,8 @@ OnecatStatus onecat_moe_skinny_fp8_w2_fused_hcx(
     return ONECAT_ERR_INVALID_ARG;
   }
   const int32_t num_tokens = desc->num_tokens;
-  const int32_t hidden_size = (desc->hidden_size > 0) ? desc->hidden_size : 2048;
-  const int32_t inter_size = (desc->inter_size > 0) ? desc->inter_size : 128;
-  const int32_t top_k = (desc->top_k > 0) ? desc->top_k : 8;
+  const auto [hidden_size, inter_size, top_k] = onecat::sm70::skinny_moe_detail::w2_model_shape(
+      desc->hidden_size, desc->inter_size, desc->top_k);
   if (desc->inter_slots == nullptr || desc->w2_qcodes == nullptr ||
       desc->w2_scales_f16 == nullptr || desc->topk_weights == nullptr ||
       desc->perm == nullptr || desc->gids == nullptr || desc->goff == nullptr ||
@@ -632,10 +641,9 @@ OnecatStatus onecat_moe_skinny_fp8_w2_fused_hcx(
 
   const bool has_shared =
       (desc->shared_act != nullptr && desc->shared_down_w != nullptr);
-  const bool is_flagship_inter =
-      (inter_size == 128 || inter_size == 256 || inter_size == 512);
-  const bool flagship_hcx = (hidden_size == 2048 && is_flagship_inter &&
-                             top_k == 8 && num_tokens <= 64);
+  const bool flagship_hcx =
+      fp8_w2_one_launch_shape(hidden_size, inter_size, top_k) &&
+      num_tokens <= 64;
   if (!flagship_hcx && desc->p2p_ll_handle != nullptr) {
     onecat::detail::set_last_error(
         "onecat_moe_skinny_fp8_w2_fused_hcx: direct HCX push requires flagship "
@@ -674,19 +682,25 @@ OnecatStatus onecat_moe_skinny_fp8_w2_fused_hcx(
   }
 
   // Fast 1-kernel path for M <= 8 flagship (I in {128, 256, 512}) with shared
-  // expert (256 KiB scratch).
-  if (flagship_hcx && num_tokens <= 8 && has_shared &&
+  // expert.
+  if (flagship_hcx && num_tokens <= kOneLaunchW2MaxRows && has_shared &&
       desc->hidden_x != nullptr && desc->shared_gate_w != nullptr) {
+    OneLaunchW2Memory<8> memory{};
+    if (!one_launch_w2_memory(desc->workspace, desc->workspace_bytes,
+                              desc->tile_counters, desc->tile_counter_bytes,
+                              hidden_size, has_shared, &memory)) {
+      return ONECAT_ERR_INVALID_ARG;
+    }
     if (inter_size == 128) {
       return launch_fp8_w2_1k<128>(desc, max_groups, direct_push, ar_p1, ar_p2,
-                                   ar_p3, bufs.seq, rk, cu_stream);
+                                   ar_p3, bufs.seq, rk, memory, cu_stream);
     }
     if (inter_size == 256) {
       return launch_fp8_w2_1k<256>(desc, max_groups, direct_push, ar_p1, ar_p2,
-                                   ar_p3, bufs.seq, rk, cu_stream);
+                                   ar_p3, bufs.seq, rk, memory, cu_stream);
     }
     return launch_fp8_w2_1k<512>(desc, max_groups, direct_push, ar_p1, ar_p2,
-                                 ar_p3, bufs.seq, rk, cu_stream);
+                                 ar_p3, bufs.seq, rk, memory, cu_stream);
   }
 
   // Workspace-backed ZERO-ATOMIC single-pass W2 + parallel multi-warp reduce

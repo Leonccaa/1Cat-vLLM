@@ -172,6 +172,37 @@ impl ContinuousScheduler {
         }
     }
 
+    /// Fails a request whose KV prefix registration errored during `admit_waiting()` with an
+    /// explicit `FinishReason::InternalError` instead of silently dropping its response channel.
+    pub(super) fn fail_admission_internal_error(
+        &mut self,
+        req: crate::request::GenerateRequest,
+        completion_tokens: usize,
+        reason: &str,
+    ) {
+        let seq_id = req.id;
+        self.fail_pending_pd_hold(seq_id, reason);
+        let (prompt_tokens, cached_tokens, text_delta) = self.detok_states.remove(&seq_id).map_or(
+            (req.prompt_tokens.len(), 0, String::new()),
+            |d| {
+                let tail = d.decoded_text[d.emitted_len..].to_string();
+                (d.prompt_len, d.cached_tokens, tail)
+            },
+        );
+        let _ = req.tx.send(TokenOutput {
+            token_id: -1,
+            text_delta,
+            finish_reason: Some(FinishReason::InternalError),
+            prompt_tokens,
+            cached_tokens,
+            completion_tokens,
+            logprob_info: None,
+            matched_stop: None,
+            telemetry: None,
+        });
+        self.promote_prefix_leader_followers(seq_id);
+    }
+
     pub(super) fn make_decode_space(&mut self) -> Option<()> {
         if self.hostkv.is_some() {
             let need = self
@@ -194,12 +225,18 @@ impl ContinuousScheduler {
             if total_extra_blocks <= self.kv_pool.free_blocks() {
                 break;
             }
+            if self.unpin_tail_save_blocks() {
+                continue;
+            }
             let last_idx = self.running.len() - 1;
             self.preempt_running_at(last_idx);
         }
         if self.running.len() == 1 {
             let need =
                 self.extra_kv_blocks_needed(self.running[0].req.id, self.running[0].kv_len, 1);
+            if need > self.kv_pool.free_blocks() {
+                self.unpin_tail_save_blocks();
+            }
             // The last block of a Lane prompt is never shared, so one job back is enough.
             if need > self.kv_pool.free_blocks() && !self.requeue_idle_lane_job() {
                 // A chunk in flight still writes to its blocks. Decide when it is back.
@@ -211,5 +248,81 @@ impl ContinuousScheduler {
         }
 
         Some(())
+    }
+
+    /// Immediately evicts any cancelled or disconnected requests from both queues (<10ms).
+    pub fn evict_cancelled(&mut self) {
+        self.hostkv_poll_save_cancellations();
+        let before = self.waiting.len();
+        let mut w_idx = 0;
+        while w_idx < self.waiting.len() {
+            if self.waiting[w_idx].req.cancel.is_cancelled()
+                || self.waiting[w_idx].req.tx.is_closed()
+            {
+                if let Some(entry) = self.waiting.remove(w_idx) {
+                    self.fail_pending_pd_hold(entry.req.id, "request cancelled in queue");
+                    self.detok_states.remove(&entry.req.id);
+                    self.promote_prefix_leader_followers(entry.req.id);
+                }
+            } else {
+                w_idx += 1;
+            }
+        }
+
+        if self.waiting.len() != before {
+            self.hostkv_prune_waiters();
+        }
+        self.evict_cancelled_running();
+        let _ = self.cancel_idle_lane_jobs();
+    }
+
+    pub(super) fn evict_cancelled_running(&mut self) {
+        let mut i = 0;
+        while i < self.running.len() {
+            if self.running[i].req.cancel.is_cancelled() || self.running[i].req.tx.is_closed() {
+                let seq = self.running.remove(i);
+                self.hostkv_cancel_save(seq.req.id);
+                if let Some((_, pin_hash)) = seq.pending_gdn_restore {
+                    self.unpin_hybrid_hash(pin_hash);
+                }
+                self.fail_pending_pd_hold(seq.req.id, "request cancelled while running");
+                self.detok_states.remove(&seq.req.id);
+                self.adaptive_spec.remove_seq(seq.req.id);
+                self.kv_pool.free_sequence(seq.req.id);
+                self.release_gdn_slot(seq.gdn_slot);
+                self.release_mtp_slot(seq.mtp_slot);
+                self.promote_prefix_leader_followers(seq.req.id);
+            } else {
+                i += 1;
+            }
+        }
+    }
+
+    /// Aborts and clears every in-flight (`running`, `waiting`, and Prefill Lane) request when
+    /// the coordinator exits abnormally or shuts down, releasing all KV/GDN/MTP slots.
+    pub fn abort_all_requests(&mut self) -> usize {
+        if self.has_active_lane_jobs() {
+            self.disable_prefill_lane_and_requeue("coordinator exiting");
+        }
+        let mut aborted = 0usize;
+        while let Some(entry) = self.waiting.pop_front() {
+            entry.req.cancel.cancel();
+            self.detok_states.remove(&entry.req.id);
+            aborted += 1;
+        }
+        self.hostkv_prune_waiters();
+        let running_ids: Vec<u64> = self.running.iter().map(|s| s.req.id).collect();
+        for seq in &self.running {
+            seq.req.cancel.cancel();
+        }
+        for &id in &running_ids {
+            self.hostkv_cancel_save(id);
+            self.detok_states.remove(&id);
+        }
+        self.free_finished_seqs(&running_ids);
+        aborted += running_ids.len();
+        aborted += self.abort_all_pd_state();
+        self.detok_states.clear();
+        aborted
     }
 }

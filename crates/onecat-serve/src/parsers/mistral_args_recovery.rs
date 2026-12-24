@@ -42,21 +42,34 @@ pub(super) fn recover_args(
             pos = next;
             continue;
         }
-        let Some((key, after_key)) = parse_key(payload, pos) else {
+        let key_was_quoted = matches!(ch, '"' | '\'');
+        let Some((raw_key, after_key)) = parse_key(payload, pos) else {
             break;
         };
+        let key = resolve_key(raw_key, declared.as_ref());
         pos = skip_ws(payload, after_key);
         let Some((sep, sep_end)) = char_at(payload, pos) else {
             break;
         };
-        if sep != ':' && sep != '=' {
+        let hint = schemas.map_or(ParamTypeHint::Any, |index| {
+            index.param_hint(tool_name, &key)
+        });
+        let (raw, after_value) = if sep == ':' || sep == '=' {
+            pos = skip_ws(payload, sep_end);
+            let Some(parsed) = parse_value(payload, pos) else {
+                break;
+            };
+            parsed
+        } else if key_was_quoted
+            && is_missing_colon_key(&key, declared.as_ref())
+            && !matches!(hint, ParamTypeHint::Json(_))
+            && let Some(parsed) = parse_missing_colon_string(payload, pos)
+        {
+            parsed
+        } else {
             // A bare token with no separator (e.g. `limit` in the garbled
             // `limit placeholder="x"` sequence). Leave `pos` at the next token.
             continue;
-        }
-        pos = skip_ws(payload, sep_end);
-        let Some((raw, after_value)) = parse_value(payload, pos) else {
-            break;
         };
         pos = after_value;
         if let Some(names) = &declared
@@ -64,9 +77,6 @@ pub(super) fn recover_args(
         {
             continue;
         }
-        let hint = schemas.map_or(ParamTypeHint::Any, |index| {
-            index.param_hint(tool_name, &key)
-        });
         if let Some(value) = coerce_value(raw, hint) {
             out.insert(key, value);
         }
@@ -213,9 +223,69 @@ fn parse_single_quoted(s: &str, pos: usize) -> Option<(String, usize)> {
     Some((out, end))
 }
 
+fn resolve_key(raw: String, declared: Option<&HashSet<String>>) -> String {
+    if declared.is_some_and(|names| names.contains(&raw)) {
+        return raw;
+    }
+    let trimmed = raw.trim();
+    if !trimmed.is_empty()
+        && trimmed.len() != raw.len()
+        && declared.is_none_or(|names| names.contains(trimmed))
+    {
+        return trimmed.to_string();
+    }
+    raw
+}
+
+fn is_missing_colon_key(key: &str, declared: Option<&HashSet<String>>) -> bool {
+    match declared {
+        Some(names) => names.contains(key),
+        None => !key.is_empty() && key.chars().all(is_key_char),
+    }
+}
+
+/// Recovers Tekken v15 missing-colon string parameter shapes (#1961) after a quoted key:
+/// - `{"path""/a/b.md", ...}` / `{"path" "/a/b.md", ...}` (dropped `:`)
+/// - `{"path"/a/b.md", ...}` / `{"path "/a/b.md", ...}` (dropped `: "` BPE token)
+///
+/// Only accepts values cleanly terminated by EOF or `,`/`}`/`]`/`;` (never `:`/`=`), so
+/// an adjacent `"next_key": ...` pair is never misread as the preceding key's value.
+fn parse_missing_colon_string(s: &str, pos: usize) -> Option<(RawValue, usize)> {
+    let (ch, _) = char_at(s, pos)?;
+    if ch == '"' || ch == '\'' {
+        let (val, end) = if ch == '"' {
+            parse_double_quoted(s, pos)?
+        } else {
+            parse_single_quoted(s, pos)?
+        };
+        return is_pair_boundary(s, end).then_some((RawValue::Quoted(val), end));
+    }
+    if matches!(ch, ',' | '}' | ']' | ';' | '{' | '[' | ':' | '=') {
+        return None;
+    }
+    let end = find_closing_quote_from(s, pos, '"')?;
+    let raw = &s[pos..end - 1];
+    if raw.is_empty() || !is_pair_boundary(s, end) {
+        return None;
+    }
+    let decoded = serde_json::from_str::<String>(&format!("\"{raw}\"")).ok()?;
+    Some((RawValue::Quoted(decoded), end))
+}
+
+fn is_pair_boundary(s: &str, pos: usize) -> bool {
+    match char_at(s, skip_ws(s, pos)) {
+        None => true,
+        Some((ch, _)) => matches!(ch, ',' | '}' | ']' | ';'),
+    }
+}
+
 fn find_closing_quote(s: &str, pos: usize, quote: char) -> Option<usize> {
+    find_closing_quote_from(s, pos + 1, quote)
+}
+
+fn find_closing_quote_from(s: &str, start: usize, quote: char) -> Option<usize> {
     let mut escaped = false;
-    for (idx, ch) in s[pos + 1..].char_indices() {
+    for (idx, ch) in s[start..].char_indices() {
         if escaped {
             escaped = false;
             continue;
@@ -225,7 +295,7 @@ fn find_closing_quote(s: &str, pos: usize, quote: char) -> Option<usize> {
             continue;
         }
         if ch == quote {
-            return Some(pos + 1 + idx + ch.len_utf8());
+            return Some(start + idx + ch.len_utf8());
         }
     }
     None

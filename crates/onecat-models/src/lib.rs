@@ -16,10 +16,13 @@ pub mod mistral5;
 pub mod muse_glimmer;
 pub mod qwen35_dense;
 pub mod qwen4_moe;
+pub mod recipe;
 mod runner_io;
 
 use std::ffi::c_void;
 use std::path::Path;
+use std::sync::Barrier;
+use std::sync::atomic::AtomicBool;
 
 use anyhow::{Result, bail};
 use onecat_ops::{Comm, Event, GraphCache, HostMutPtr, HostPtr, OnecatStream, Session};
@@ -52,6 +55,7 @@ pub use mistral5::Mistral5Rank;
 pub use muse_glimmer::MuseGlimmerRank;
 pub use qwen4_moe::{PleWarmupSnapshot, Qwen4MoeRank, ple_warmup_status};
 pub use qwen35_dense::Qwen35DenseRank;
+pub use recipe::{AttentionKind, MacroBlockDesc, ModelRecipe, ResidualKind, SpecDraftKind};
 pub use runner_io::{
     DraftSamplingSpec, DraftTopKDist, GraphCaptureDims, LoraAdapterSummary, MtpRoundInput,
     MtpSyncInput, PrefillLaneChunkInput, PrefillLaneRunner, StepInput, VisionStepInput,
@@ -183,6 +187,13 @@ pub trait ModelRunner: Send {
     /// Restores recurrent states from dedicated prefix-snapshot slots `(src_prefix, dst_active_log)`
     /// via async D2D copies BEFORE a step prepares/executes.
     fn restore_gdn_states(&mut self, _copies: &[(i32, i32)], _stream: OnecatStream) -> Result<()> {
+        Ok(())
+    }
+
+    /// Called once the passes of prompt step `input` are launched, with the prompt tokens that most
+    /// likely follow those of its first sequence: time to prepare host data for them while the GPU
+    /// works. The next step may still bring other tokens.
+    fn prepare_ahead(&mut self, _input: &StepInput, _next: &[i32]) -> Result<()> {
         Ok(())
     }
 
@@ -611,6 +622,19 @@ pub trait ModelRunner: Send {
         _stream: OnecatStream,
     ) -> Result<()> {
         Ok(())
+    }
+
+    /// Optional collective warmup with explicit TP lockstep around driver allocations and copies.
+    /// Other model families retain their existing warmup behavior.
+    fn warmup_comm_lockstep(
+        &mut self,
+        sess: &Session,
+        comm: Option<&Comm>,
+        stream: OnecatStream,
+        _barrier: &Barrier,
+        _abort: &AtomicBool,
+    ) -> Result<()> {
+        self.warmup_comm(sess, comm, stream)
     }
 
     /// Creates a concurrent Same-GPU Mini-PD `PrefillLaneRunner` sharing this rank's read-only

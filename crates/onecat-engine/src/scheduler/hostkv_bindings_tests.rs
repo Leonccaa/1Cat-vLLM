@@ -142,7 +142,7 @@ fn a_finished_request_unbinds_its_private_blocks_but_not_its_cached_prefix() {
     // Verify positions 42..48, accept one token and stop there.
     let blocks = allocate(&mut pool, 1, 42);
     pool.append_slots(1, 6).unwrap();
-    pool.commit_prefix_key(1, &key);
+    pool.commit_prefix_keys(1, key.as_slice());
     bindings.sync(&mut pool, &mut history).unwrap();
     assert_eq!(bindings.take(false).len(), 3);
     bindings.take(true);
@@ -280,7 +280,7 @@ fn restore_uses_the_saved_owner_local_page_in_a_never_bound_block_and_a_new_gene
     assert_eq!(lane[0].generation, previous_generation);
     assert!(history.release(source));
     // A published block remains live and cannot subsequently be rebound as a private target.
-    pool.commit_prefix_key(2, &key);
+    pool.commit_prefix_keys(2, key.as_slice());
     assert!(bindings.restore(&pool, &mut history, 1, source).is_err());
     assert_eq!(history.occupied_pages(), 1);
 
@@ -419,7 +419,7 @@ fn canonical_prefix_keeps_its_binding_and_unbound_duplicate_takes_no_page() {
     let mut bindings = HostKvBindings::new(&mut pool, true);
     let key = PrefixKey::from_tokens(&[7; 16], 16);
     let winner = allocate(&mut pool, 1, 16)[0];
-    pool.commit_prefix_key(1, &key);
+    pool.commit_prefix_keys(1, key.as_slice());
     pool.free_sequence(1);
     bindings.sync(&mut pool, &mut history).unwrap();
     let canonical = bindings.take(false);
@@ -427,7 +427,7 @@ fn canonical_prefix_keeps_its_binding_and_unbound_duplicate_takes_no_page() {
 
     let duplicate = allocate(&mut pool, 2, 16)[0];
     assert_ne!(duplicate, winner);
-    pool.commit_prefix_key(2, &key);
+    pool.commit_prefix_keys(2, key.as_slice());
     assert_eq!(pool.block_table(2).unwrap(), &[winner]);
     bindings.sync(&mut pool, &mut history).unwrap();
     assert_eq!(history.occupied_pages(), 1);
@@ -618,7 +618,7 @@ impl Tight {
         let key = PrefixKey {
             block_hashes: keys.to_vec(),
         };
-        self.pool.commit_prefix_key(seq, &key);
+        self.pool.commit_prefix_keys(seq, key.as_slice());
     }
 
     fn save(&mut self, seq: u64, keys: &[u64], session: u64) -> u64 {

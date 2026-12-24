@@ -297,6 +297,14 @@ typedef struct OnecatQsaDenseDecodeDesc {
 OnecatStatus onecat_qsa_dense_decode_g4_m8_fp16(
     const OnecatQsaDenseDecodeDesc* desc, OnecatStream stream);
 
+// DFlash2 paged GQA attention over `[context KV | query block]` (split-K,
+// single launch; the last CTA of a head group merges the splits).
+//   split_counters: caller-owned device memory of `split_counter_slots` uint32
+//     counters, zero at allocation. The op restores them to zero when it
+//     finishes, so they need no per-call clearing, and it keeps no global
+//     state: every stream or session that can run this op concurrently on a
+//     card passes its own counters (and workspace). Needs
+//     `split_counter_slots >= num_seqs * num_q_heads`.
 typedef struct OnecatSpecPagedGqaDesc {
   const void* q;
   const void* k_cache;
@@ -306,6 +314,8 @@ typedef struct OnecatSpecPagedGqaDesc {
   void* output;
   void* workspace;
   size_t workspace_bytes;
+  uint32_t* split_counters;
+  int32_t split_counter_slots;
   int32_t num_seqs;
   int32_t max_blocks_per_seq;
   int32_t num_q_heads;
@@ -354,6 +364,10 @@ typedef struct OnecatQsaFusedPrepDesc {
   int32_t idx_codec;
   int32_t idx_shard_rank;
   int32_t idx_shard_count;
+  // Places of the tokens in the rotary tables, which differ from `positions`
+  // behind a picture. Only Q and K turn by them; KV slots, index pages and the
+  // index's own rotation keep `positions`. NULL: `positions`.
+  const int32_t* rope_positions;
 } OnecatQsaFusedPrepDesc;
 
 OnecatStatus onecat_qsa_qk_norm_rope_kv_write_and_pre_index_fp16(

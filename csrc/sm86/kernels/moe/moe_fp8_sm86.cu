@@ -810,6 +810,9 @@ extern "C" OnecatStatus onecat_moe_skinny_fp8_w13_silu(
   return check_kernel_launch("skinny_fp8_w13_silu_sm86");
 }
 
+// The W2 kernels of this backend sum in one warp and count no arrivals.
+extern "C" size_t onecat_moe_skinny_w2_counter_bytes(int32_t, int32_t, int32_t) { return 0; }
+
 extern "C" OnecatStatus onecat_moe_skinny_fp8_w2_fused_hcx(
     const OnecatMoeSkinnyW2Desc* desc, OnecatStream stream) {
   if (!desc || !desc->inter_slots || !desc->w2_qcodes || !desc->w2_scales_f16 ||

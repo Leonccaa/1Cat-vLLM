@@ -150,6 +150,7 @@ pub struct AnthropicStreamDriver {
     saw_tool_use: bool,
     started: bool,
     finished: bool,
+    pub(crate) invalid_tool_call: bool,
     input_tokens: usize,
     cached_tokens: usize,
     output_tokens: usize,
@@ -172,6 +173,7 @@ impl AnthropicStreamDriver {
             saw_tool_use: false,
             started: false,
             finished: false,
+            invalid_tool_call: false,
             input_tokens,
             cached_tokens: 0,
             output_tokens: 0,
@@ -267,6 +269,22 @@ impl AnthropicStreamDriver {
                 .finish_with_stop(fr, self.matched_stop.as_deref())
             {
                 self.handle_event(ev, &mut out);
+            }
+            if self
+                .parser
+                .invalid_tool_call(fr, self.matched_stop.as_deref())
+            {
+                self.invalid_tool_call = true;
+                tracing::warn!(
+                    req_id = %self.msg_id,
+                    model = %self.model,
+                    finish = ?fr,
+                    matched_stop = ?self.matched_stop.as_deref(),
+                    "model emitted a malformed tool call; no complete call was produced"
+                );
+                let err = crate::openai_multi_stream::MultiChoiceError::INVALID_TOOL_CALL;
+                out.extend(self.finish_error(err.err_type, err.message));
+                return out;
             }
             self.emit_message_end(fr, &mut out);
             self.finished = true;
@@ -572,7 +590,9 @@ pub(crate) fn stream_anthropic_sse(
                         st.guard
                             .metrics()
                             .record_tokens(st.prompt_tokens, st.completion_tokens);
-                        if tok.finish_reason.is_some_and(FinishReason::is_error) {
+                        if tok.finish_reason.is_some_and(FinishReason::is_error)
+                            || st.driver.invalid_tool_call
+                        {
                             st.guard.mark_err();
                         } else {
                             st.guard.mark_ok();
@@ -719,3 +739,7 @@ mod tests {
         assert_eq!(delta["delta"]["stop_reason"], "max_tokens");
     }
 }
+
+#[cfg(test)]
+#[path = "invalid_tool_call_tests.rs"]
+mod invalid_tool_call_tests;

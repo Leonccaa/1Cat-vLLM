@@ -636,6 +636,16 @@ pub async fn responses_handler(
     .with_buffered_tool_calls();
     let mut events = parser.push(&full_text);
     events.extend(parser.finish_with_stop(finish, matched_stop.as_deref()));
+    if let Some(resp) = responses_invalid_tool_call_response(
+        parser.invalid_tool_call(finish, matched_stop.as_deref()),
+        &resp_id,
+        &model,
+        finish,
+        matched_stop.as_deref(),
+    ) {
+        guard.finish_err();
+        return resp;
+    }
     let had_truncated_tool_call = parser.had_truncated_tool_call();
     let mut parsed = collect_parsed_events(parser_family, events);
     let stop_truncated_strict = matched_stop.is_some()
@@ -681,6 +691,31 @@ pub async fn responses_handler(
         resp.headers_mut().insert(X_ONECAT_RESPONSE_ID.clone(), hv);
     }
     resp
+}
+
+pub(crate) fn responses_invalid_tool_call_response(
+    invalid_tool_call: bool,
+    req_id: &str,
+    model: &str,
+    finish: FinishReason,
+    matched_stop: Option<&str>,
+) -> Option<Response> {
+    if !invalid_tool_call {
+        return None;
+    }
+    tracing::warn!(
+        req_id = %req_id,
+        model = %model,
+        finish = ?finish,
+        matched_stop = ?matched_stop,
+        "model emitted a malformed tool call; no complete call was produced"
+    );
+    let err = crate::openai_multi_stream::MultiChoiceError::INVALID_TOOL_CALL;
+    Some(openai_error(
+        StatusCode::INTERNAL_SERVER_ERROR,
+        err.err_type,
+        err.message,
+    ))
 }
 
 #[cfg(test)]

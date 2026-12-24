@@ -327,3 +327,92 @@ fn mistral_loose_args_do_not_mask_prose_or_declared_tool_mentions() {
         json!({"path": "/ok.md"})
     );
 }
+
+#[test]
+fn mistral_missing_colon_string_args_recover_issue_1961_variants() {
+    let schemas = ToolParamSchemaIndex::from_raw_tools(Some(&[json!({
+        "type": "function",
+        "function": {
+            "name": "read",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "path": {"type": "string"},
+                    "offset": {"type": "integer"},
+                    "limit": {"type": "integer"}
+                },
+                "required": ["path"]
+            }
+        }
+    })]));
+
+    // Issue #1961 Variant A (dropped `: "` -> `"path"/Users/...`),
+    // Variant B (space before quote + dropped `: "` -> `"path "/Users/...`),
+    // and Variant C (dropped `:` only -> `"path""/Users/..."` / `"path" "/Users/..."`).
+    let cases = [
+        (
+            r#"[TOOL_CALLS]read[ARGS]{"path"/Users/test/.pi/agent/sessions/a.jsonl", "offset": 101, "limit": 30}"#,
+            json!({"path": "/Users/test/.pi/agent/sessions/a.jsonl", "offset": 101, "limit": 30}),
+        ),
+        (
+            r#"[TOOL_CALLS]read[ARGS]{"path "/Users/test/.pi/agent/sessions/b.jsonl", "offset": 110, "limit": 20}"#,
+            json!({"path": "/Users/test/.pi/agent/sessions/b.jsonl", "offset": 110, "limit": 20}),
+        ),
+        (
+            r#"[TOOL_CALLS]read[ARGS]{"path""/Users/test/c.jsonl", "offset": 10, "limit": 5}"#,
+            json!({"path": "/Users/test/c.jsonl", "offset": 10, "limit": 5}),
+        ),
+        (
+            r#"[TOOL_CALLS]read[ARGS]{"path" "/Users/test/d.jsonl", "offset": 12}"#,
+            json!({"path": "/Users/test/d.jsonl", "offset": 12}),
+        ),
+        (
+            r#"[TOOL_CALLS]read[ARGS]{"path"/Users/test/only.md"}"#,
+            json!({"path": "/Users/test/only.md"}),
+        ),
+    ];
+
+    for (raw, expected) in cases {
+        let parsed = parse_stop(raw, schemas.clone());
+        assert!(!parsed.invalid_tool_call, "{raw}");
+        assert_eq!(parsed.tool_calls.len(), 1, "{raw}");
+        assert_eq!(parsed.tool_calls[0].name, "read", "{raw}");
+        assert_eq!(
+            serde_json::from_str::<Value>(&parsed.tool_calls[0].arguments).unwrap(),
+            expected,
+            "{raw}"
+        );
+
+        let streamed = stream_events(raw, schemas.clone());
+        assert_eq!(streamed.tool_calls.len(), 1, "stream {raw}");
+        assert_eq!(
+            serde_json::from_str::<Value>(&streamed.tool_calls[0].arguments).unwrap(),
+            expected,
+            "stream {raw}"
+        );
+    }
+
+    // Guardrail 1: adjacent `"offset": 101` must NEVER be swallowed as the value of `"path"`.
+    let adjacent = parse_stop(
+        r#"[TOOL_CALLS]read[ARGS]{"path" "offset": 101, "limit": 20}"#,
+        schemas.clone(),
+    );
+    assert!(!adjacent.invalid_tool_call);
+    assert_eq!(
+        serde_json::from_str::<Value>(&adjacent.tool_calls[0].arguments).unwrap(),
+        json!({"offset": 101, "limit": 20})
+    );
+
+    // Guardrail 2: truncated missing-colon string without closing quote must still fail cleanly.
+    let truncated = parse_stop(
+        r#"[TOOL_CALLS]read[ARGS]{"path"/Users/unclosed"#,
+        schemas.clone(),
+    );
+    assert!(truncated.invalid_tool_call);
+    assert!(truncated.tool_calls.is_empty());
+
+    // Guardrail 3: non-string integer field never coerces a missing-colon string.
+    let wrong_type = parse_stop(r#"[TOOL_CALLS]read[ARGS]{"offset"abc"}"#, schemas);
+    assert!(wrong_type.invalid_tool_call);
+    assert!(wrong_type.tool_calls.is_empty());
+}

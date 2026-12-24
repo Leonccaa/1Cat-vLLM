@@ -24,6 +24,8 @@ pub enum ArchBackend {
     Sm89,
     /// NVIDIA Hopper (`sm_90`, e.g., H100 / H200).
     Sm90,
+    /// Intel Habana Gaudi 2 (`hl225`, whole-step compiled graph backend).
+    Gaudi2,
 }
 
 impl ArchBackend {
@@ -49,6 +51,7 @@ impl ArchBackend {
             Self::Sm86 => "sm86",
             Self::Sm89 => "sm89",
             Self::Sm90 => "sm90",
+            Self::Gaudi2 => "gaudi2",
         }
     }
 
@@ -61,10 +64,11 @@ impl ArchBackend {
             Self::Sm86 => "lib1cat_sm86.so",
             Self::Sm89 => "lib1cat_sm89.so",
             Self::Sm90 => "lib1cat_sm90.so",
+            Self::Gaudi2 => "lib1cat_gaudi2.so",
         }
     }
 
-    /// Minimum SM version supported by this backend (`major * 10 + minor`).
+    /// Minimum SM version supported by this backend (`major * 10 + minor`, `0` for non-CUDA).
     #[inline]
     pub const fn min_sm(self) -> u32 {
         match self {
@@ -73,10 +77,11 @@ impl ArchBackend {
             Self::Sm86 => 86,
             Self::Sm89 => 89,
             Self::Sm90 => 90,
+            Self::Gaudi2 => 0,
         }
     }
 
-    /// Maximum SM version supported by this backend (`major * 10 + minor`).
+    /// Maximum SM version supported by this backend (`major * 10 + minor`, `0` for non-CUDA).
     #[inline]
     pub const fn max_sm(self) -> u32 {
         match self {
@@ -85,6 +90,7 @@ impl ArchBackend {
             Self::Sm86 => 86,
             Self::Sm89 => 89,
             Self::Sm90 => 90,
+            Self::Gaudi2 => 0,
         }
     }
 }
@@ -112,6 +118,12 @@ impl BackendCapabilities {
     pub const MOE_GEGLU: u32 = OnecatBackendCaps::ONECAT_CAP_MOE_GEGLU as u32;
     pub const GREEN_CTX_LANE: u32 = OnecatBackendCaps::ONECAT_CAP_GREEN_CTX_LANE as u32;
     pub const KV_TQ4_QSA_D256: u32 = OnecatBackendCaps::ONECAT_CAP_KV_TQ4_QSA_D256 as u32;
+    pub const COMPILED_GRAPH_BACKEND: u32 =
+        OnecatBackendCaps::ONECAT_CAP_COMPILED_GRAPH_BACKEND as u32;
+    pub const LOCKSTEP_DP_EP: u32 = OnecatBackendCaps::ONECAT_CAP_LOCKSTEP_DP_EP as u32;
+    pub const PHASE_SEPARATED_ONLY: u32 = OnecatBackendCaps::ONECAT_CAP_PHASE_SEPARATED_ONLY as u32;
+    pub const L3_NVME_KV: u32 = OnecatBackendCaps::ONECAT_CAP_L3_NVME_KV as u32;
+    pub const CROSS_DP_KV_MIGRATE: u32 = OnecatBackendCaps::ONECAT_CAP_CROSS_DP_KV_MIGRATE as u32;
 
     #[inline]
     pub const fn from_bits(bits: u32) -> Self {
@@ -170,6 +182,15 @@ impl BackendCapabilities {
                     | Self::LORA_BGMV
                     | Self::MOE_GEGLU
             }
+            ArchBackend::Gaudi2 => {
+                Self::FP8_NATIVE_TC
+                    | Self::BF16_NATIVE
+                    | Self::COMPILED_GRAPH_BACKEND
+                    | Self::LOCKSTEP_DP_EP
+                    | Self::PHASE_SEPARATED_ONLY
+                    | Self::L3_NVME_KV
+                    | Self::CROSS_DP_KV_MIGRATE
+            }
         };
         Self { bits }
     }
@@ -213,6 +234,31 @@ impl BackendCapabilities {
     pub const fn has_moe_geglu(self) -> bool {
         self.contains(Self::MOE_GEGLU)
     }
+
+    #[inline]
+    pub const fn is_compiled_graph_backend(self) -> bool {
+        self.contains(Self::COMPILED_GRAPH_BACKEND)
+    }
+
+    #[inline]
+    pub const fn has_lockstep_dp_ep(self) -> bool {
+        self.contains(Self::LOCKSTEP_DP_EP)
+    }
+
+    #[inline]
+    pub const fn requires_phase_separation(self) -> bool {
+        self.contains(Self::PHASE_SEPARATED_ONLY)
+    }
+
+    #[inline]
+    pub const fn has_l3_nvme_kv(self) -> bool {
+        self.contains(Self::L3_NVME_KV)
+    }
+
+    #[inline]
+    pub const fn has_cross_dp_kv_migrate(self) -> bool {
+        self.contains(Self::CROSS_DP_KV_MIGRATE)
+    }
 }
 
 /// Resolve the on-disk shared library path for `arch` using deterministic search priority:
@@ -228,6 +274,7 @@ pub fn resolve_backend_library(arch: ArchBackend, search_dirs: &[PathBuf]) -> Op
     let arch_dir = match arch {
         ArchBackend::Sm70 => std::env::var_os("ONECAT_SM70_LIB_DIR"),
         ArchBackend::Sm86 => std::env::var_os("ONECAT_SM86_LIB_DIR"),
+        ArchBackend::Gaudi2 => std::env::var_os("ONECAT_GAUDI2_LIB_DIR"),
         _ => None,
     }
     .filter(|v| !v.is_empty())
@@ -253,7 +300,12 @@ pub fn resolve_backend_library_with_env(
     exe_dir: Option<&Path>,
 ) -> Option<PathBuf> {
     let lib_name = arch.backend_lib_name();
-    let sm70_dir = sm70_dir_env.filter(|_| matches!(arch, ArchBackend::Sm70 | ArchBackend::Sm86));
+    let sm70_dir = sm70_dir_env.filter(|_| {
+        matches!(
+            arch,
+            ArchBackend::Sm70 | ArchBackend::Sm86 | ArchBackend::Gaudi2
+        )
+    });
     for dir in search_dirs.iter().map(PathBuf::as_path) {
         let candidate = dir.join(lib_name);
         if candidate.is_file() {

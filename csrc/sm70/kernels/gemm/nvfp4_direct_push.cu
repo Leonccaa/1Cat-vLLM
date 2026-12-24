@@ -152,7 +152,7 @@ __device__ __forceinline__ float dot8_u4_w_f32(uint4 a4, float2 w0, float2 w1,
 //   or 8 (2 warps/col) so BA CTAs fit inside the 160-CTA 2-wave envelope and
 //   drain in ~2-3 us with zero scalar straggler or PTX CALLs (regs <= 64,
 //   lmem == 0).
-// - Direct 1-CTA/tile QPN2 (1-ahead + __ldg(scale), 0 global atomics) for qkvz.
+// - Direct 1-CTA/tile QPN2 (1-ahead + __ldcs(scale), 0 global atomics) for qkvz.
 template <int FixedK, int BaColsPerCta>
 __global__ __launch_bounds__(512, 2) void nvfp4_qpn2_qkvz_ba_m8_sm70_kernel(
     const uint8_t* __restrict__ qkvz_codes,
@@ -307,14 +307,14 @@ __global__ __launch_bounds__(128, 8) void nvfp4_qpn2_m1_argmax_remap_sm70_kernel
   float acc = 0.0f;
   if (per_warp > 0) {
     uint2 cur_q = __ldcs(code_ptr);
-    uint8_t cur_s = __ldg(scale_ptr);
+    uint8_t cur_s = __ldcs(scale_ptr);
     code_ptr += 32;
     scale_ptr += 32;
     const int loop_iters = per_warp - 1;
 #pragma unroll 4
     for (int it = 0; it < loop_iters; ++it) {
       const uint2 next_q = __ldcs(code_ptr);
-      const uint8_t next_s = __ldg(scale_ptr);
+      const uint8_t next_s = __ldcs(scale_ptr);
       code_ptr += 32;
       scale_ptr += 32;
       step16(cur_q, cur_s, a_ptr, acc);
@@ -551,14 +551,14 @@ __global__ __launch_bounds__(Split* TileCols, MinBlocks)
     const size_t a_step = static_cast<size_t>(m) * 16u;
     const half* a_group = input_k16 + static_cast<size_t>(g_begin) * a_step;
     uint2 cur_q = __ldcs(code_ptr);
-    uint8_t cur_s = __ldg(scale_ptr);
+    uint8_t cur_s = __ldcs(scale_ptr);
     code_ptr += 32;
     scale_ptr += 32;
     const int loop_iters = (g_end - g_begin) - 1;
 #pragma unroll 1
     for (int it = 0; it < loop_iters; ++it) {
       const uint2 next_q = __ldcs(code_ptr);
-      const uint8_t next_s = __ldg(scale_ptr);
+      const uint8_t next_s = __ldcs(scale_ptr);
       code_ptr += 32;
       scale_ptr += 32;
       const half2 sc7 = fp8_e4m3_to_half2_pow7_dup(cur_s);
@@ -753,14 +753,14 @@ __global__ __launch_bounds__(128, 4)
     const size_t a_step = static_cast<size_t>(m) * 16u;
     const half* a_group = input_k16 + static_cast<size_t>(g_begin) * a_step;
     uint2 cur_q = __ldcs(code_ptr);
-    uint8_t cur_s = __ldg(scale_ptr);
+    uint8_t cur_s = __ldcs(scale_ptr);
     code_ptr += 32;
     scale_ptr += 32;
     const int loop_iters = (g_end - g_begin) - 1;
 #pragma unroll 1
     for (int it = 0; it < loop_iters; ++it) {
       const uint2 next_q = __ldcs(code_ptr);
-      const uint8_t next_s = __ldg(scale_ptr);
+      const uint8_t next_s = __ldcs(scale_ptr);
       code_ptr += 32;
       scale_ptr += 32;
       const half2 sc7 = fp8_e4m3_to_half2_pow7_dup(cur_s);

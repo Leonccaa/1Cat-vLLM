@@ -390,12 +390,15 @@ __device__ __forceinline__ void p2p_rs_ag_push_slices_v4(
     uint4* b2 = reinterpret_cast<uint4*>(stage_in_slot[p2]) + self_off;
     uint4* b3 = reinterpret_cast<uint4*>(stage_in_slot[p3]) + self_off;
     const uint32_t t32 = static_cast<uint32_t>(tid), s32 = static_cast<uint32_t>(stride);
-    for (uint32_t k = t32; k < lmin; k += s32) {
+    uint32_t k = t32;
+    for (; k < lmin; k += s32) {
       st_cg_v4_u32(b1 + k, src_v[sb1 + k]);
       st_cg_v4_u32(b2 + k, src_v[sb2 + k]);
       st_cg_v4_u32(b3 + k, src_v[sb3 + k]);
     }
-    if (tid == 0 && (vc & 3u) != 0u) {
+    // Slices can be one vector longer than `lmin`. It has to come from the block
+    // that sums it on the peer: a block waits for the same block of its peers only.
+    if (k == lmin && (vc & 3u) != 0u) {
       for (int step = 1; step < 4; ++step) {
         const int p = (self + step) & 3;
         const uint32_t sb = (vc * static_cast<uint32_t>(p)) >> 2;

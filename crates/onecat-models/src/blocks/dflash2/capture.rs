@@ -2,7 +2,7 @@
 // Copyright (c) 2025-2026 1CatAI and contributors
 // 1Cat-vLLM 2.2.1 — Shared DFlash2 target hidden-state capture & CUDA Graph prep (safe Rust).
 
-use anyhow::Result;
+use anyhow::{Result, ensure};
 use onecat_ops::comm as ops_comm;
 use onecat_ops::linear as ops_linear;
 use onecat_ops::mem as ops_mem;
@@ -45,9 +45,15 @@ impl DFlash2Shared {
         let tp = self.host.tp_size;
         let total_toks = num_tokens as usize;
 
-        if used_prefill_sp && tp > 1 && total_toks.is_multiple_of(tp) {
+        if used_prefill_sp && tp > 1 {
             let comm_ref = require_comm(comm, "DFlash2 capture_target_hidden SP all_gather")?;
-            let tpr = total_toks / tp;
+            // Equal shares: up to `tp - 1` rows behind the last token are gathered with it.
+            let tpr = total_toks.div_ceil(tp);
+            let bytes = tpr * tp * h * 2;
+            ensure!(
+                bytes <= d_residual.len() && bytes <= d_aux_taps[tap_slot].len(),
+                "DFlash2 capture_target_hidden: {tp} shares of {tpr} rows do not fit the buffers"
+            );
             let rank_off_bytes = self.host.rank * tpr * h * 2;
             ops_comm::all_gather(
                 comm_ref,

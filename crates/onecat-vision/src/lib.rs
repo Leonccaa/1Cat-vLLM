@@ -25,6 +25,9 @@ mod preprocess_video;
 pub mod tower;
 mod tower_types;
 
+#[cfg(test)]
+mod sdpa_select_tests;
+
 /// The ViT batcher can split between items, never inside a single image or video.
 pub const MAX_VIT_SUBBATCH_MERGED_TOKENS: usize = 4096;
 

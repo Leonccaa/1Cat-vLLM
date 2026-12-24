@@ -111,7 +111,7 @@ fn partial_native_hit_restores_only_private_pages_and_does_not_count_admission()
     let mut pool = PagedKvPool::new(12, 16, true).with_dcp_size(2);
     pool.register_sequence_with_key(1, &key, 65, 4).unwrap();
     pool.append_slots(1, 32).unwrap();
-    pool.commit_prefix_key(1, &key);
+    pool.commit_prefix_keys(1, key.as_slice());
     pool.free_sequence(1);
     let mut cache = HybridPrefixCache::new_gdn(10, 1);
     let req = RestoreRequest {
@@ -214,7 +214,7 @@ fn native_chain(
     pool.register_sequence_with_key(1, &key, tokens.len() + 1, 0)
         .unwrap();
     pool.append_slots(1, tokens.len()).unwrap();
-    pool.commit_prefix_key(1, &key);
+    pool.commit_prefix_keys(1, key.as_slice());
     pool.free_sequence(1);
     let slot = cache.alloc_checkpoint_slot().unwrap();
     let hash = *key.as_slice().last().unwrap();

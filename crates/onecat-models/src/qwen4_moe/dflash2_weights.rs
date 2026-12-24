@@ -219,6 +219,8 @@ pub(super) fn init_dflash2_state(
 
     let k1 = df_steps + 1;
     let max_df_toks = df_max_batch * k1;
+    // Split-K counters of the draft attention: one per query head of the largest batch.
+    let attn_split_counter_slots = i32::try_from(df_max_batch)? * df_local_q;
     let ctx_chunk_cap = max_step_tokens.min(1024).max(max_df_toks).max(1);
     let mut d_aux_taps = Vec::with_capacity(target_layer_ids.len());
     for _ in 0..target_layer_ids.len() {
@@ -445,6 +447,11 @@ pub(super) fn init_dflash2_state(
             i32::try_from(max_df_toks)?,
             df_inter_local,
         ))?,
+        d_draft_attn_split_counters: sess.alloc_zeroed(
+            attn_split_counter_slots as usize * std::mem::size_of::<u32>(),
+            stream,
+        )?,
+        attn_split_counter_slots,
         d_draft_hidden: sess.alloc_buffer(max_df_toks * (df_hidden as usize) * 2)?,
         d_draft_conv_delta: sess.alloc_buffer(max_df_toks * df_conv_delta_cols * 2)?,
         d_draft_conv_out: sess.alloc_buffer(max_df_toks * (df_hidden as usize) * 2)?,
@@ -472,7 +479,5 @@ pub(super) fn init_dflash2_state(
         prev_round_synced_async: false,
         last_verify_eff_b: 0,
         last_verify_k: df_steps,
-        stochastic: None,
-        last_draft_dist: None,
     })
 }

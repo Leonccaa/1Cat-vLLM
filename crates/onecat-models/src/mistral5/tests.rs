@@ -2,6 +2,10 @@
 // Copyright (c) 2025-2026 1CatAI and contributors
 // 1Cat-vLLM 2.3.0 — Unit tests for Mistral 5 (NemoChonk) block topology & DCP/KV sizing math.
 
+use std::sync::Barrier;
+use std::sync::atomic::{AtomicBool, Ordering};
+
+use anyhow::bail;
 use onecat_ops::OnecatKvCodec;
 use onecat_plan::{KvCodecKind, ModelConfig};
 use serde_json::json;
@@ -14,13 +18,40 @@ use super::buffers::{
 use super::dsa::resolve_idx_active_stride_and_chunk;
 use super::m8_pack::{M8_PACKED_MAX_TOKENS, pick_m8_geom};
 use super::moe::{can_fuse_route_sum_ar, can_fuse_router_plan, moe_normed_scratch_bytes};
+use super::mtp::{FinishedPrompt, finished_prompts};
 use super::types::{build_mistral5_blocks, compute_bt_row_delta, trim_trailing_neg_one};
+use super::warmup::lockstep_phase;
 use super::{qpn8_qpn4_bytes, validate_mistral5_config};
 
 const OFFICIAL_NEMOCHONK_PATTERN: &str =
     "M-M-M*EMEMEM*EMEMEMEM*EMEMEMEM*EMEMEMEM*EMEMEMEM*EMEMEMEM*EMEMEM*EMEM-M-";
 const GIB: usize = 1024 * 1024 * 1024;
 const MIB: usize = 1024 * 1024;
+
+#[test]
+fn lockstep_phase_propagates_single_rank_error_to_tp4() {
+    let barrier = Barrier::new(4);
+    let abort = AtomicBool::new(false);
+    std::thread::scope(|scope| {
+        let mut handles = Vec::new();
+        for rank in 0..4 {
+            let barrier = &barrier;
+            let abort = &abort;
+            handles.push(scope.spawn(move || {
+                lockstep_phase(barrier, abort, || {
+                    if rank == 2 {
+                        bail!("injected rank failure");
+                    }
+                    Ok(rank)
+                })
+            }));
+        }
+        for handle in handles {
+            assert!(handle.join().unwrap().is_err());
+        }
+    });
+    assert!(abort.load(Ordering::Acquire));
+}
 
 #[test]
 fn build_blocks_matches_official_72_char_nemochonk_pattern() {
@@ -478,4 +509,24 @@ fn delta_block_table_upload_preserves_full_row_invariant() {
     let r10: Vec<i32> = (0..10).collect();
     assert_eq!(sim.apply(&r10), (0, 150));
     assert_eq!(sim.dirty, 10);
+}
+
+#[test]
+fn only_the_last_row_of_a_finished_prompt_goes_through_the_draft_layer() {
+    // Two answers under way, a prompt that ends here and one that goes on in the next step.
+    let gives_token = [true, true, true, false];
+    let find = |rows, slots| {
+        let (slot_of, last_rows) = ([5, 0, 3, 4], [0, 1, 1001, 1501]);
+        finished_prompts((4, rows), &gives_token, &slot_of, &last_rows, slots)
+    };
+    let at = |slot, seq, row| FinishedPrompt { slot, seq, row };
+    let all = [at(5, 0, 0), at(0, 1, 1), at(3, 2, 1001)];
+    assert_eq!(find(1502, 24), all);
+
+    // A slot past the last one or a row past the step isn't followed.
+    assert_eq!(find(1502, 5), all[1..]);
+    assert_eq!(find(1001, 24), all[..2]);
+
+    // A step that asks for no logits names no rows.
+    assert_eq!(finished_prompts((1, 4096), &[false], &[0], &[], 24), []);
 }

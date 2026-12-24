@@ -19,8 +19,6 @@ use crate::tokenizer::OnecatTokenizer;
 
 /// Text and ids kept per generation; two generations are alive at once.
 const GENERATION_BYTES: usize = 256 << 20;
-/// Shorter pieces are encoded each time: that costs about as much as looking them up.
-const MIN_CACHED_BYTES: usize = 32;
 /// Below this much unseen text one thread is as fast as several.
 const PARALLEL_MIN_BYTES: usize = 64 << 10;
 const MAX_THREADS: usize = 8;
@@ -95,9 +93,7 @@ impl PromptTokenCache {
         {
             let mut kept = self.kept.lock();
             for (slot, piece) in found.iter_mut().zip(&pieces) {
-                if let Piece::Text(t) = piece
-                    && t.len() >= MIN_CACHED_BYTES
-                {
+                if let Piece::Text(t) = piece {
                     *slot = kept.get(t, self.generation_bytes);
                 }
             }
@@ -113,9 +109,7 @@ impl PromptTokenCache {
         let fresh = encode_pieces(tokenizer, &missing)?;
         let mut kept = self.kept.lock();
         for ((i, t), ids) in missing.iter().zip(fresh) {
-            if t.len() >= MIN_CACHED_BYTES {
-                kept.insert(Arc::from(*t), Arc::clone(&ids), self.generation_bytes);
-            }
+            kept.insert(Arc::from(*t), Arc::clone(&ids), self.generation_bytes);
             found[*i] = Some(ids);
         }
         drop(kept);
@@ -138,11 +132,15 @@ impl PromptTokenCache {
 struct Specials {
     ids: HashMap<Box<[u8]>, u32>,
     by_first: Vec<Candidates>,
+    /// The bytes they start with.
+    firsts: Vec<u8>,
 }
 
 #[derive(Clone, Default)]
 struct Candidates {
     shared: Vec<u8>,
+    /// One bit per byte that can come second. Text is full of `<` and `[`, and few of them go on.
+    seconds: [u64; 4],
     /// Longest first.
     lengths: Vec<usize>,
 }
@@ -166,17 +164,45 @@ impl Specials {
             if !c.lengths.contains(&bytes.len()) {
                 c.lengths.push(bytes.len());
             }
+            match bytes.get(1) {
+                Some(&b) => c.seconds[usize::from(b >> 6)] |= 1 << (b & 63),
+                None => c.seconds = [u64::MAX; 4],
+            }
             ids.insert(bytes.into_boxed_slice(), id);
         }
         for c in &mut by_first {
             c.lengths.sort_unstable_by(|a, b| b.cmp(a));
         }
-        Self { ids, by_first }
+        let starts = |b: &u8| !by_first[usize::from(*b)].lengths.is_empty();
+        let firsts = (0..=u8::MAX).filter(starts).collect();
+        Self {
+            ids,
+            by_first,
+            firsts,
+        }
+    }
+
+    /// The next place at or after `from` where a special token may start.
+    fn next_start(&self, bytes: &[u8], from: usize) -> Option<usize> {
+        let rest = &bytes[from..];
+        let ahead = match self.firsts[..] {
+            [] => None,
+            [a] => memchr::memchr(a, rest),
+            [a, b] => memchr::memchr2(a, b, rest),
+            [a, b, c] => memchr::memchr3(a, b, c, rest),
+            _ => rest.iter().position(|b| self.firsts.contains(b)),
+        };
+        Some(from + ahead?)
     }
 
     /// The longest special token `rest` starts with: its length and id.
     fn at(&self, rest: &[u8]) -> Option<(usize, u32)> {
         let c = &self.by_first[*rest.first()? as usize];
+        if let Some(&b) = rest.get(1)
+            && c.seconds[usize::from(b >> 6)] >> (b & 63) & 1 == 0
+        {
+            return None;
+        }
         if c.lengths.is_empty() || !rest.starts_with(&c.shared) {
             return None;
         }
@@ -189,7 +215,8 @@ fn split_at_specials<'a>(specials: &Specials, text: &'a str) -> Vec<Piece<'a>> {
     let bytes = text.as_bytes();
     let mut pieces = Vec::new();
     let (mut pos, mut start) = (0usize, 0usize);
-    while pos < bytes.len() {
+    while let Some(at) = specials.next_start(bytes, pos) {
+        pos = at;
         let Some((len, id)) = specials.at(&bytes[pos..]) else {
             pos += 1;
             continue;

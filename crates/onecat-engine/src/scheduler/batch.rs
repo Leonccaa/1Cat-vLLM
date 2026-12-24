@@ -21,6 +21,7 @@ mod window;
 
 impl ContinuousScheduler {
     pub(super) fn build_prefill_step(&mut self, budget: usize) -> Option<ScheduledStep> {
+        let mut next_tokens = Vec::new();
         let mut token_ids = Vec::new();
         let mut positions = Vec::new();
         let mut slot_mapping = Vec::new();
@@ -172,6 +173,10 @@ impl ContinuousScheduler {
                         }
                     }
                 }
+                if seqs.is_empty() {
+                    let next_end = prompt_len.min(end + budget);
+                    next_tokens.extend_from_slice(&seq.req.prompt_tokens[end..next_end]);
+                }
                 seq.kv_len = end;
                 slot_mapping.extend_from_slice(&slots);
 
@@ -276,6 +281,7 @@ impl ContinuousScheduler {
         let (state_l2_demote_ops, state_l2_promote_ops) = self.take_state_l2_ops();
 
         Some(ScheduledStep {
+            next_tokens,
             input: StepInput {
                 lora_adapter_ids: super::adapter_ids(&seqs),
                 num_tokens: token_ids.len() as i32,
@@ -539,6 +545,7 @@ impl ContinuousScheduler {
         let hicache_prefetch_ops = std::mem::take(&mut self.pending_hicache_prefetch);
         let (state_l2_demote_ops, state_l2_promote_ops) = self.take_state_l2_ops();
         Some(ScheduledStep {
+            next_tokens: Vec::new(),
             input: StepInput {
                 lora_adapter_ids: super::adapter_ids(&seqs),
                 num_tokens: token_ids.len() as i32,
@@ -718,6 +725,7 @@ impl ContinuousScheduler {
         let (state_l2_demote_ops, state_l2_promote_ops) = self.take_state_l2_ops();
 
         Some(ScheduledStep {
+            next_tokens: Vec::new(),
             input: StepInput {
                 lora_adapter_ids: super::adapter_ids(&seqs),
                 num_tokens: actual_seqs as i32,

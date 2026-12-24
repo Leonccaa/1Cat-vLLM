@@ -2,6 +2,8 @@
 // Copyright (c) 2025-2026 1CatAI and contributors
 // 1Cat-vLLM 2.0.0 — Rank Worker Initialization, Barrier-Safe Lockstep Graph Capture & L2 HiCache DMA.
 
+mod rank_worker_warmup;
+
 use std::collections::HashSet;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Barrier};
@@ -25,32 +27,8 @@ use super::hostkv_fit::{self, HostKvFitTable, LoadedMemory};
 use super::sampler::SamplerBuffers;
 use super::types::{OverlapRankState, RankInitReport};
 
-// Each local communicator probes its own peer mesh. Check the main group
-// before allocating rank KV, and the second group before creating lane runners.
-pub(super) fn local_comms(
-    sessions: &[Session],
-    plan: &mut SM70ExecutionPlan,
-    role: &str,
-) -> Result<Vec<Option<Comm>>> {
-    if sessions.len() == 1 {
-        return Ok(vec![None]);
-    }
-    let comms = Comm::create_local_p2p(sessions)?;
-    if plan.prefill_lane.enabled
-        && !plan.nvlink_full_mesh
-        && !comms.iter().all(Comm::has_direct_p2p)
-    {
-        warn!(
-            role,
-            "Skipping PCIe Prefill Lane without verified direct P2P"
-        );
-        plan.prefill_lane
-            .disable(format!("{role} communicator lacks direct PCIe P2P"));
-    }
-    Ok(comms.into_iter().map(Some).collect())
-}
-
-pub(super) const MTP_GRAPH_BUCKETS: [usize; 10] = [1, 2, 4, 6, 8, 12, 16, 24, 32, 64];
+pub(super) const MTP_GRAPH_BUCKETS: [usize; 16] =
+    [1, 2, 3, 4, 5, 6, 7, 8, 10, 12, 14, 16, 20, 24, 32, 64];
 
 /// Persistent per-rank CUDA session, NCCL comm, and synchronization primitives kept across Sleep/Wake.
 pub(super) struct RankCtx {
@@ -565,10 +543,7 @@ pub(super) fn rank_worker_init(ctx: &RankCtx) -> Result<(ActiveRankState, RankIn
         0
     };
     ctx.sess.set_exec_sm_cap(exec_sm_cap)?;
-    // Eagerly initialize rank-lockstep P2P collective pools (e.g. Qwen4 HcPeerPool) at boot/wake
-    // before any concurrent Mini-PD Prefill Lane starts, eliminating runtime cudaMalloc/cudaMemset.
-    runner.warmup_comm(&ctx.sess, ctx.comm.as_ref(), stream)?;
-    stream_sync(stream)?;
+    rank_worker_warmup::warmup(ctx, runner.as_mut(), stream)?;
 
     // 1. Priority Eager capture ONLY [1, 2, 4] at boot; larger buckets capture lazily on first use.
     let before_graph = query_used_vram(ctx.sess.device_id());
@@ -766,7 +741,22 @@ pub(super) fn rank_worker_init(ctx: &RankCtx) -> Result<(ActiveRankState, RankIn
 #[cfg(test)]
 mod tests {
     use super::super::host_kv_slab::should_clear_gdn_buf_on_evict;
-    use super::{resolve_spec_capture_widths, validate_restricted_partition_sm_floor};
+    use super::{
+        MTP_GRAPH_BUCKETS, resolve_spec_capture_widths, validate_restricted_partition_sm_floor,
+    };
+
+    /// A round of 3 streams used to replay the recording for 4, one of 5 that for 6. A place
+    /// without a stream costs as much time as one with a stream.
+    #[test]
+    fn a_round_of_up_to_eight_streams_is_not_padded_and_a_larger_one_by_a_quarter_at_most() {
+        for n in 1..=24usize {
+            let b = MTP_GRAPH_BUCKETS.into_iter().find(|&b| b >= n).unwrap();
+            assert!(
+                if n <= 8 { b == n } else { 4 * b <= 5 * n },
+                "{n} streams run as {b}"
+            );
+        }
+    }
 
     #[test]
     fn restricted_partition_replay_enforces_captured_sm_floor() {

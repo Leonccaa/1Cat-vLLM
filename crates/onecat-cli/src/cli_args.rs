@@ -8,7 +8,7 @@ use clap::{Args, Parser, Subcommand, ValueEnum};
 use onecat_plan::{
     DEFAULT_PREFIX_STATE_VRAM_RATIO, DEFAULT_SCHEDULE_CONSERVATIVENESS, HybridCheckpointLevelKind,
     PdRole, QsaIndexMode, RadixEvictionPolicyKind, SchedulePolicyKind, SchedulerPolicyConfig,
-    ShortPromptChunking,
+    ShortPromptChunking, TopologyConfig,
 };
 
 /// Where active KV lives (`--kv-backend`).
@@ -83,6 +83,21 @@ pub(crate) struct SchedulerCliArgs {
     /// peer access on both communicators at startup.
     #[arg(long, conflicts_with = "no_prefill_lane")]
     pub(crate) pcie_prefill_lane: bool,
+    /// Lockstep Attention Data-Parallel replica groups (`1` = standard TP, `2` = DP2xTP4).
+    #[arg(long, default_value_t = 1)]
+    pub(crate) dp: usize,
+    /// Global Expert-Parallel shard count spanning lockstep ranks (`1` = disabled, `8` = EP8).
+    #[arg(long, default_value_t = 1)]
+    pub(crate) ep: usize,
+    /// L3 NVMe KV cache capacity in GiB (`0.0` disables L3 NVMe tiering).
+    #[arg(long, default_value_t = 0.0)]
+    pub(crate) l3_nvme_gb: f32,
+    /// Disable fast intra-node cross-DP KV migration when running lockstep DP > 1.
+    #[arg(long)]
+    pub(crate) no_dp_kv_migrate: bool,
+    /// Enforce pure Prefill/Decode phase separation (disable mixed chunked-prefill steps).
+    #[arg(long)]
+    pub(crate) phase_separated_only: bool,
 }
 
 impl SchedulerCliArgs {
@@ -130,6 +145,14 @@ impl SchedulerCliArgs {
             hostkv_ram_gb,
             hostkv_serial_save: self.hostkv_serial_save,
             pcie_prefill_lane: self.pcie_prefill_lane,
+            topology: TopologyConfig {
+                dp_size: self.dp,
+                ep_size: self.ep,
+                dp_kv_migrate: !self.no_dp_kv_migrate,
+                dp_kv_migrate_min_tokens: 4096,
+                l3_nvme_gb: self.l3_nvme_gb,
+                phase_separated_only: self.phase_separated_only,
+            },
         };
         cfg.validate()?;
         cfg.resolve_kv_backend(hicache_gb.unwrap_or(0.0))
@@ -466,6 +489,9 @@ pub(crate) enum Commands {
 
     /// Launch OpenAI/Anthropic/Responses HTTP/SSE serving endpoint (/health, /ready, /v1/*, /metrics).
     Serve {
+        /// Always emit the terminal usage chunk in streaming responses even when the client omits stream_options.include_usage (1Cat-vLLM v1 --enable-force-include-usage parity).
+        #[arg(long)]
+        force_include_usage: bool,
         #[arg(long)]
         pack_dir: Option<PathBuf>,
         #[arg(long)]

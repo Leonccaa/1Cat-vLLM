@@ -234,6 +234,9 @@ fn source_dir(path: &Path) -> PathBuf {
 }
 
 fn validate_pack_headers(pack_dir: &Path, input: &PreflightInput<'_>) -> Result<()> {
+    if pack_dir.join("rank0.diw").is_file() {
+        return Ok(());
+    }
     if input.strict_stage {
         WeightArena::validate_pack(pack_dir, input.tp, input.pp, input.pp_stage)
     } else {

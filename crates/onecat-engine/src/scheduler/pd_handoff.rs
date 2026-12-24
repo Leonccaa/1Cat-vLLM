@@ -438,6 +438,7 @@ impl ContinuousScheduler {
         // Commit all received full prompt KV blocks into Decode's UnifiedRadixCache!
         commit_kv_prefix(
             &mut self.kv_pool,
+            &self.prompt_keys,
             spec.seq_id,
             &spec.req.prompt_tokens,
             prompt_len,

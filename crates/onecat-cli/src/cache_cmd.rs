@@ -102,6 +102,29 @@ pub(crate) fn resolve_model_and_pack(
     pp_stage: usize,
     overlays: PackOverlayArgs,
 ) -> Result<(PathBuf, PathBuf, Option<String>)> {
+    if let Some(pack_dir) = explicit_pack_dir
+        && pack_dir.join("rank0.diw").is_file()
+    {
+        let effective_model_dir = if model.is_dir() && model.join("config.json").is_file() {
+            model.to_path_buf()
+        } else if pack_dir.join("config.json").is_file() {
+            pack_dir.to_path_buf()
+        } else {
+            model.to_path_buf()
+        };
+        let effective_served_name = if served_name.is_some() {
+            served_name
+        } else if effective_model_dir.as_path() != model {
+            model.file_name().and_then(|n| n.to_str()).map(String::from)
+        } else {
+            None
+        };
+        return Ok((
+            effective_model_dir,
+            pack_dir.to_path_buf(),
+            effective_served_name,
+        ));
+    }
     let opts = HfPackOptions {
         tp_size: tp,
         pp_size: pp,

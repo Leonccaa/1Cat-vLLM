@@ -121,6 +121,19 @@ impl ContinuousScheduler {
         }
     }
 
+    /// Lets KV eviction take the blocks of copies that are still to be made: a copy is worth less
+    /// than the request that would end for want of them. Returns whether any were held.
+    pub(super) fn unpin_tail_save_blocks(&mut self) -> bool {
+        let mut held = false;
+        for (_, hash, pinned_kv) in &mut self.pending_tail_save_pins {
+            if std::mem::take(pinned_kv) {
+                self.kv_pool.unpin_prefix_hash(*hash);
+                held = true;
+            }
+        }
+        held
+    }
+
     /// Queues the copies of a finished step's prompt checkpoints that were registered.
     /// Pins each target hash in BOTH `HybridPrefixCache` and `UnifiedRadixCache` until the next
     /// step finishes `save_state_tails` so KV eviction, Premix L2 demotion, or slot reuse can
@@ -154,17 +167,14 @@ impl ContinuousScheduler {
         if end <= seq.req.prompt_tokens.len() {
             return;
         }
-        let Some(boundary_hash) = super::vision_prefix::prefix_key_for_end(
-            &seq.all_tokens,
+        let Some(boundary_hash) = self.prompt_keys.with(
+            &seq.all_tokens[..end],
             &seq.req.vision_images,
             seq.req.lora_hash(),
             bs,
-            end,
             false,
-        )
-        .as_slice()
-        .last()
-        .copied() else {
+            |keys| keys.last().copied(),
+        ) else {
             return;
         };
         let allocated = match self.hybrid_cache.as_mut() {
@@ -181,6 +191,7 @@ impl ContinuousScheduler {
         };
         super::vision_prefix::commit_kv_prefix(
             &mut self.kv_pool,
+            &self.prompt_keys,
             seq.req.id,
             &seq.all_tokens,
             end,

@@ -327,11 +327,11 @@ struct DcpKvPrefillBuf {
     const int32_t col = (lane & 15) << 4;
     const uint4 z4 = make_uint4(0u, 0u, 0u, 0u);
     r0 = s_valid[row0]
-             ? __ldg(reinterpret_cast<const uint4*>(
+             ? __ldcs(reinterpret_cast<const uint4*>(
                    base + (s_slot_head[row0] << 8) + col))
              : z4;
     r1 = s_valid[row1]
-             ? __ldg(reinterpret_cast<const uint4*>(
+             ? __ldcs(reinterpret_cast<const uint4*>(
                    base + (s_slot_head[row1] << 8) + col))
              : z4;
   }
@@ -387,7 +387,7 @@ struct DcpKvPrefillBuf<ONECAT_KV_FP16> {
     const int32_t col = lane << 3;
     const uint4 z4 = make_uint4(0u, 0u, 0u, 0u);
     auto ld = [&](int32_t r) -> uint4 {
-      return s_valid[r] ? __ldg(reinterpret_cast<const uint4*>(
+      return s_valid[r] ? __ldcs(reinterpret_cast<const uint4*>(
                               base + (s_slot_head[r] << 8) + col))
                         : z4;
     };
@@ -434,11 +434,11 @@ struct DcpKvPrefillBuf<ONECAT_KV_TQ4_NC> {
     const int32_t col = (lane & 15) << 3;
     const uint2 z2 = make_uint2(0u, 0u);
     r0 = s_valid[row0]
-             ? __ldg(reinterpret_cast<const uint2*>(
+             ? __ldcs(reinterpret_cast<const uint2*>(
                    base + (s_slot_head[row0] << 7) + col))
              : z2;
     r1 = s_valid[row1]
-             ? __ldg(reinterpret_cast<const uint2*>(
+             ? __ldcs(reinterpret_cast<const uint2*>(
                    base + (s_slot_head[row1] << 7) + col))
              : z2;
   }

@@ -45,8 +45,10 @@ enum ActiveResponseItem {
     },
 }
 
-pub(crate) struct PendingResponseTerminal {
-    incomplete_reason: Option<&'static str>,
+pub(crate) enum PendingResponseTerminal {
+    Completed,
+    Incomplete(&'static str),
+    InvalidToolCall,
 }
 
 /// Pure SSE state machine for `/v1/responses` (unit-testable without GPU).
@@ -209,20 +211,25 @@ impl ResponsesStreamDriver {
                 .as_ref()
                 .is_some_and(|c| validate_json_response(c, &self.full_output_text).is_err());
         let stop_truncated = self.parser.had_truncated_tool_call() || stop_truncated_strict;
-        let incomplete_reason = if finish == FinishReason::Length {
-            Some("max_output_tokens")
+        let invalid_tool_call = self
+            .parser
+            .invalid_tool_call(finish, self.matched_stop.as_deref());
+        let pending = if invalid_tool_call {
+            PendingResponseTerminal::InvalidToolCall
+        } else if finish == FinishReason::Length {
+            PendingResponseTerminal::Incomplete("max_output_tokens")
         } else if stop_truncated {
-            Some("stop_sequence")
+            PendingResponseTerminal::Incomplete("stop_sequence")
         } else {
-            None
+            PendingResponseTerminal::Completed
         };
-        let close_status = if incomplete_reason.is_some() {
-            "incomplete"
-        } else {
+        let close_status = if matches!(pending, PendingResponseTerminal::Completed) {
             "completed"
+        } else {
+            "incomplete"
         };
         self.close_active(close_status, &mut out);
-        (out, PendingResponseTerminal { incomplete_reason })
+        (out, pending)
     }
 
     pub(crate) fn emit_terminal(
@@ -233,13 +240,17 @@ impl ResponsesStreamDriver {
         if self.finished {
             return out;
         }
-        let (status, incomplete_details, event_name) = match pending.incomplete_reason {
-            Some(reason) => (
+        let (status, incomplete_details, event_name) = match pending {
+            PendingResponseTerminal::InvalidToolCall => {
+                let err = crate::openai_multi_stream::MultiChoiceError::INVALID_TOOL_CALL;
+                return self.emit_failed_after_items(err.err_type, err.message);
+            }
+            PendingResponseTerminal::Incomplete(reason) => (
                 "incomplete",
                 Some(json!({ "reason": reason })),
                 "response.incomplete",
             ),
-            None => ("completed", None, "response.completed"),
+            PendingResponseTerminal::Completed => ("completed", None, "response.completed"),
         };
         let resp = ResponsesResponse {
             id: self.resp_id.clone(),
@@ -480,18 +491,14 @@ impl ResponsesStreamDriver {
                         text: String::new(),
                     };
                 }
-                let meta = if let ActiveResponseItem::Reasoning {
+                if let ActiveResponseItem::Reasoning {
                     item_id,
                     output_index,
                     text,
                 } = &mut self.active
                 {
                     text.push_str(&r);
-                    Some((item_id.clone(), *output_index))
-                } else {
-                    None
-                };
-                if let Some((id_c, idx_c)) = meta {
+                    let (id_c, idx_c) = (item_id.clone(), *output_index);
                     self.push_ev(
                         out,
                         "response.reasoning_text.delta",
@@ -529,7 +536,7 @@ impl ResponsesStreamDriver {
                         text: String::new(),
                     };
                 }
-                let meta = if let ActiveResponseItem::Message {
+                if let ActiveResponseItem::Message {
                     item_id,
                     output_index,
                     text,
@@ -537,11 +544,7 @@ impl ResponsesStreamDriver {
                 {
                     text.push_str(&c);
                     self.full_output_text.push_str(&c);
-                    Some((item_id.clone(), *output_index))
-                } else {
-                    None
-                };
-                if let Some((id_c, idx_c)) = meta {
+                    let (id_c, idx_c) = (item_id.clone(), *output_index);
                     self.push_ev(
                         out,
                         "response.output_text.delta",
@@ -571,7 +574,7 @@ impl ResponsesStreamDriver {
                 };
             }
             ParsedEvent::ToolArgsDelta { delta, .. } => {
-                let meta = if let ActiveResponseItem::FunctionCall {
+                if let ActiveResponseItem::FunctionCall {
                     item_id,
                     output_index,
                     arguments,
@@ -579,11 +582,7 @@ impl ResponsesStreamDriver {
                 } = &mut self.active
                 {
                     arguments.push_str(&delta);
-                    Some((item_id.clone(), *output_index))
-                } else {
-                    None
-                };
-                if let Some((id_c, idx_c)) = meta {
+                    let (id_c, idx_c) = (item_id.clone(), *output_index);
                     self.push_ev(
                         out,
                         "response.function_call_arguments.delta",
@@ -616,6 +615,17 @@ pub(crate) fn finalize_responses_stream_turn(
         return (driver.finish_error(err_type, err_msg), false);
     }
     let (mut out, pending) = driver.finish_items(finish);
+    if matches!(pending, PendingResponseTerminal::InvalidToolCall) {
+        tracing::warn!(
+            req_id = %driver.resp_id,
+            model = %driver.model,
+            finish = ?finish,
+            matched_stop = ?driver.matched_stop.as_deref(),
+            "model emitted a malformed tool call; no complete call was produced"
+        );
+        out.extend(driver.emit_terminal(pending));
+        return (out, false);
+    }
     if let Some(commit) = store_commit {
         let assistant_msg = driver.to_assistant_message();
         if let Err(err) = commit.commit_into(store, assistant_msg) {
@@ -754,25 +764,15 @@ pub(crate) fn stream_responses_sse(
                         st.done = true;
                     }
                 }
-                Ok(None) => {
-                    for (ev_name, data) in st.driver.finish_eof() {
-                        st.pending
-                            .push_back(Event::default().event(ev_name).data(data));
-                    }
-                    st.span
-                        .record_tokens(st.prompt_tokens, st.completion_tokens);
-                    st.guard
-                        .metrics()
-                        .record_tokens(st.prompt_tokens, st.completion_tokens);
-                    st.guard.mark_err();
-                    st.done = true;
-                }
-                Err(_) => {
-                    st.handle.cancel();
-                    for (ev_name, data) in st
-                        .driver
-                        .finish_error("timeout_error", "request exceeded configured timeout")
-                    {
+                other => {
+                    let evs = if other.is_err() {
+                        st.handle.cancel();
+                        st.driver
+                            .finish_error("timeout_error", "request exceeded configured timeout")
+                    } else {
+                        st.driver.finish_eof()
+                    };
+                    for (ev_name, data) in evs {
                         st.pending
                             .push_back(Event::default().event(ev_name).data(data));
                     }

@@ -22,7 +22,7 @@ use anyhow::Result;
 use onecat_ops::{DeviceBuffer, DeviceMutPtr, DevicePtr, Event, OnecatKvCodec, PinnedBuf, Session};
 use onecat_plan::KvCodecKind;
 
-use crate::{DraftTopKDist, LinearWeight};
+use crate::LinearWeight;
 
 pub use weights::{detect_dflash2_meta, has_dflash2_weights, parse_dflash2_meta_slice};
 
@@ -410,6 +410,10 @@ pub struct SharedDFlash2Engine {
     pub d_draft_row_scales: DeviceBuffer,
     /// Caller-owned scratch of the SwiGLU (`ops_spec::silu_mul_scratch_bytes`).
     pub d_draft_silu_scratch: DeviceBuffer,
+    /// Split-K arrival counters of the draft attention (zero at allocation, restored to zero by
+    /// every launch), one per query head of the largest batch.
+    pub d_draft_attn_split_counters: DeviceBuffer,
+    pub attn_split_counter_slots: i32,
     pub d_draft_hidden: DeviceBuffer,
     pub d_draft_conv_delta: DeviceBuffer,
     pub d_draft_conv_out: DeviceBuffer,
@@ -445,9 +449,6 @@ pub struct SharedDFlash2Engine {
     pub draft_ring: Option<DFlash2DraftRing>,
     /// Ring slots the draft block writes this round (`eff_b * k1`), staged by the host model.
     pub draft_ring_slots: Vec<i32>,
-    /// Lazy scratch & last-round Top-32 draft distribution for lossless stochastic drafting (`T > 0`).
-    pub stochastic: Option<crate::blocks::SpecStochasticScratch>,
-    pub last_draft_dist: Option<DraftTopKDist>,
 }
 
 /// Where the drafter's KV lives when the host keeps it in a sliding-window ring: the ring's
@@ -594,6 +595,19 @@ mod spec_graph_tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn spec_paged_gqa_takes_shapes_up_to_1024_head_groups() {
+        use super::forward::spec_paged_gqa_takes;
+        // 128 sequences x 32 query heads = 1024 groups of four; one more sequence is above.
+        assert!(spec_paged_gqa_takes(128, 8, 128, 32, 8));
+        assert!(!spec_paged_gqa_takes(129, 8, 128, 32, 8));
+        assert!(spec_paged_gqa_takes(512, 8, 128, 8, 2));
+        assert!(!spec_paged_gqa_takes(513, 8, 128, 8, 2));
+        assert!(!spec_paged_gqa_takes(1, 7, 128, 32, 8));
+        assert!(!spec_paged_gqa_takes(1, 8, 64, 32, 8));
+        assert!(!spec_paged_gqa_takes(1, 8, 128, 32, 16));
     }
 
     #[test]

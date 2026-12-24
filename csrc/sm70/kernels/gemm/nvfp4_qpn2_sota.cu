@@ -5,6 +5,7 @@
 
 #include "dense_tiled_hmma.cuh"
 #include "nvfp4_qpn2_sota.cuh"
+#include "nvfp4_rows_sm70.cuh"
 
 namespace {
 
@@ -360,13 +361,13 @@ __global__ __launch_bounds__(
     // Software-pipelined K-loop with peeled final iteration (zero branch inside
     // loop).
     uint2 cur_codes = reader.load_and_advance();
-    uint8_t cur_scale = __ldg(scale_ptr);
+    uint8_t cur_scale = __ldcs(scale_ptr);
     scale_ptr += 32;
     const int loop_iters = (g_end - g_begin) - 1;
 #pragma unroll 1
     for (int it = 0; it < loop_iters; ++it) {
       const uint2 next_codes = reader.load_and_advance();
-      const uint8_t next_scale = __ldg(scale_ptr);
+      const uint8_t next_scale = __ldcs(scale_ptr);
       scale_ptr += 32;
       compute_group(cur_codes, cur_scale);
       cur_codes = next_codes;
@@ -849,10 +850,10 @@ __global__ __launch_bounds__(Split * 32, MinBlocks)
   for (int group = g_begin; group < g_end; ++group) {
     const uint2 q0 = __ldcs(c0_base + static_cast<size_t>(group) * 32);
     const half2 sc0 = fp8_e4m3_to_half2_pow7_dup(
-        __ldg(s0_base + static_cast<size_t>(group) * 32));
+        __ldcs(s0_base + static_cast<size_t>(group) * 32));
     const uint2 q1 = __ldcs(c1_base + static_cast<size_t>(group) * 32);
     const half2 sc1 = fp8_e4m3_to_half2_pow7_dup(
-        __ldg(s1_base + static_cast<size_t>(group) * 32));
+        __ldcs(s1_base + static_cast<size_t>(group) * 32));
 
     half2 w0, w1, w2, w3;
     dequant_e2m1x8_qpn2<true>(q0.x, sc0, w0, w1, w2, w3);
@@ -1043,7 +1044,7 @@ OnecatStatus launch_nvfp4_qpn2_sota(
   constexpr int kSmCount = 80;  // Tesla V100 SM70
 
   // --------------------------------------------------------------------------
-  // Path 1: M = 1..8 (1-ahead + __ldg(scale) HMMA884, 32-col DirectPush)
+  // Path 1: M = 1..8 (1-ahead + __ldcs(scale) HMMA884, 32-col DirectPush)
   // --------------------------------------------------------------------------
   if (m <= 8) {
     if (fuse_silu_mul) {
@@ -1166,6 +1167,24 @@ OnecatStatus launch_nvfp4_qpn2_sota(
     return ONECAT_ERR_UNSUPPORTED;
   }
 
+  onecat::sm70::dense_detail::MultiOutPod mo{};
+  mo.outs[0] = output;
+  mo.out_n[0] = n_out;
+  mo.out_end[0] = n_out;
+  mo.num_outs = 1;
+
+  // --------------------------------------------------------------------------
+  // Path 2: M = 17..512 in one launch, for the shapes where that is the fastest
+  // --------------------------------------------------------------------------
+  if (!direct_push) {
+    const OnecatStatus st = onecat::sm70::dense_detail::launch_nvfp4_rows(
+        codes, scales, global_scale, a_fp16, mo, out_k16, fuse_silu_mul, m,
+        n_out, k, stream);
+    if (st != ONECAT_ERR_UNSUPPORTED) {
+      return st;
+    }
+  }
+
   // --------------------------------------------------------------------------
   // Path 2a: M = 41..512 (Unified Single-Pass SMEM-Staged Volta HMMA884)
   //   Eliminates 3-4x HBM2 weight re-reads & pack_k16 overhead on C=8/16/32!
@@ -1181,11 +1200,6 @@ OnecatStatus launch_nvfp4_qpn2_sota(
       mw.w_end[0] = mw.w_n[0];
       mw.num_weights = 1;
       mw.total_n = mw.w_n[0];
-      onecat::sm70::dense_detail::MultiOutPod mo{};
-      mo.outs[0] = output;
-      mo.out_n[0] = n_out;
-      mo.out_end[0] = n_out;
-      mo.num_outs = 1;
       return onecat::sm70::dense_detail::launch_nvfp4_tiled_hmma(
           a_fp16, mw, mo, out_k16, workspace, workspace_bytes, mb,
           direct_push ? push_world : 0, fuse_silu_mul, m, n_out, k, stream);

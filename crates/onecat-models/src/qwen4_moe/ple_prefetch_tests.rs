@@ -331,6 +331,34 @@ fn start_ple_prefetch_if_cold_skips_when_already_warm() {
     reset_global_state();
 }
 
+/// Bytes this thread has read with system calls so far, this look included the next time.
+#[cfg(target_os = "linux")]
+fn bytes_read_by_this_thread() -> u64 {
+    let io = fs::read_to_string("/proc/thread-self/io").unwrap();
+    let rchar = io.lines().find_map(|l| l.strip_prefix("rchar: "));
+    rchar.unwrap().trim().parse().unwrap()
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn a_step_knows_whether_the_table_is_locked_without_asking_the_kernel() {
+    let name = format!("onecat_ple_step_{}.bin", std::process::id());
+    let path = std::env::temp_dir().join(name);
+    fs::write(&path, vec![0x5Au8; 256 * 1024]).unwrap();
+    let table = MmapReadOnly::open_random(&path).unwrap();
+    let from = |warming| (0..).find(|&n| decodes_in_parallel(&table, n, warming));
+    assert_eq!((from(false), from(true)), (Some(8), Some(8)));
+    table.lock_in_ram(&File::open(&path).unwrap()).unwrap();
+    assert_eq!((from(false), from(true)), (Some(256), Some(17)));
+
+    // `/proc/self/smaps` has the answer too, after a walk over every page of the process.
+    let before = bytes_read_by_this_thread();
+    from(false);
+    let read = bytes_read_by_this_thread() - before;
+    assert!(read < 1024, "257 questions read {read} bytes");
+    let _ = fs::remove_file(&path);
+}
+
 #[test]
 fn decode_ple_rows_parallel_matches_serial_across_token_counts() {
     let num_rows = 256usize;

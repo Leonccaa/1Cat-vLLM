@@ -196,8 +196,9 @@ static __device__ __forceinline__ void load_kv_chunk_to_smem(
   constexpr int32_t kTotal8 = 32 * kCols8;  // 256 (D=64) or 512 (D>=128)
 
   // Fast 4-way burst MLP path (kThreads=128, kDChunk=128):
-  // Uses __ldg for decode (pairs with zero-reg L2 prefetch!) and 2x2 burst
-  // __ldcs for D=256 BM=32 prefill (keeps prefill <=168 regs, stack=0B).
+  // One burst of 4 rows for decode (after a zero-reg L2 prefetch) and 2x2 for
+  // D=256 BM=32 prefill (keeps prefill <=168 regs, stack=0B). __ldcs: KV is read
+  // once a pass and must not push the round's machine code out of the L2.
   if constexpr (kThreads == 128 && kDChunk == 128) {
     const int32_t r0 = tid >> 4;  // 0..7
     const int32_t r1 = r0 + 8;    // 8..15
@@ -219,13 +220,13 @@ static __device__ __forceinline__ void load_kv_chunk_to_smem(
         const int64_t o2 = s_slot_head[r2] * kHeadDim + col_off;
         const int64_t o3 = s_slot_head[r3] * kHeadDim + col_off;
         const uint4 raw0 =
-            v0 ? __ldg(reinterpret_cast<const uint4*>(base_h + o0)) : z4;
+            v0 ? __ldcs(reinterpret_cast<const uint4*>(base_h + o0)) : z4;
         const uint4 raw1 =
-            v1 ? __ldg(reinterpret_cast<const uint4*>(base_h + o1)) : z4;
+            v1 ? __ldcs(reinterpret_cast<const uint4*>(base_h + o1)) : z4;
         const uint4 raw2 =
-            v2 ? __ldg(reinterpret_cast<const uint4*>(base_h + o2)) : z4;
+            v2 ? __ldcs(reinterpret_cast<const uint4*>(base_h + o2)) : z4;
         const uint4 raw3 =
-            v3 ? __ldg(reinterpret_cast<const uint4*>(base_h + o3)) : z4;
+            v3 ? __ldcs(reinterpret_cast<const uint4*>(base_h + o3)) : z4;
         __half* d0 = s_kv + r0 * 128;
         __half* d1 = s_kv + r1 * 128;
         __half* d2 = s_kv + r2 * 128;
@@ -301,20 +302,16 @@ static __device__ __forceinline__ void load_kv_chunk_to_smem(
       const int8_t* base_i8 = static_cast<const int8_t*>(cache);
       const uint2 z2 = make_uint2(0u, 0u);
       const uint2 raw0 =
-          v0 ? (kBurst4 ? __ldg(reinterpret_cast<const uint2*>(base_i8 + o0))
-                        : __ldcs(reinterpret_cast<const uint2*>(base_i8 + o0)))
+          v0 ? __ldcs(reinterpret_cast<const uint2*>(base_i8 + o0))
              : z2;
       const uint2 raw1 =
-          v1 ? (kBurst4 ? __ldg(reinterpret_cast<const uint2*>(base_i8 + o1))
-                        : __ldcs(reinterpret_cast<const uint2*>(base_i8 + o1)))
+          v1 ? __ldcs(reinterpret_cast<const uint2*>(base_i8 + o1))
              : z2;
       const uint2 raw2 =
-          v2 ? (kBurst4 ? __ldg(reinterpret_cast<const uint2*>(base_i8 + o2))
-                        : __ldcs(reinterpret_cast<const uint2*>(base_i8 + o2)))
+          v2 ? __ldcs(reinterpret_cast<const uint2*>(base_i8 + o2))
              : z2;
       const uint2 raw3 =
-          v3 ? (kBurst4 ? __ldg(reinterpret_cast<const uint2*>(base_i8 + o3))
-                        : __ldcs(reinterpret_cast<const uint2*>(base_i8 + o3)))
+          v3 ? __ldcs(reinterpret_cast<const uint2*>(base_i8 + o3))
              : z2;
 
       __half* d0 = s_kv + r0 * 128;
@@ -365,20 +362,16 @@ static __device__ __forceinline__ void load_kv_chunk_to_smem(
       const int64_t o3 = (s_slot_head[r3] * kHeadDim + col_off) >> 1;
       const uint8_t* base_u8 = static_cast<const uint8_t*>(cache);
       const uint32_t raw0 =
-          v0 ? (kBurst4 ? __ldg(reinterpret_cast<const uint32_t*>(base_u8 + o0))
-                        : __ldcs(reinterpret_cast<const uint32_t*>(base_u8 + o0)))
+          v0 ? __ldcs(reinterpret_cast<const uint32_t*>(base_u8 + o0))
              : 0u;
       const uint32_t raw1 =
-          v1 ? (kBurst4 ? __ldg(reinterpret_cast<const uint32_t*>(base_u8 + o1))
-                        : __ldcs(reinterpret_cast<const uint32_t*>(base_u8 + o1)))
+          v1 ? __ldcs(reinterpret_cast<const uint32_t*>(base_u8 + o1))
              : 0u;
       const uint32_t raw2 =
-          v2 ? (kBurst4 ? __ldg(reinterpret_cast<const uint32_t*>(base_u8 + o2))
-                        : __ldcs(reinterpret_cast<const uint32_t*>(base_u8 + o2)))
+          v2 ? __ldcs(reinterpret_cast<const uint32_t*>(base_u8 + o2))
              : 0u;
       const uint32_t raw3 =
-          v3 ? (kBurst4 ? __ldg(reinterpret_cast<const uint32_t*>(base_u8 + o3))
-                        : __ldcs(reinterpret_cast<const uint32_t*>(base_u8 + o3)))
+          v3 ? __ldcs(reinterpret_cast<const uint32_t*>(base_u8 + o3))
              : 0u;
       const uint2 z2 = make_uint2(0u, 0u);
       auto store_row = [&](int32_t r, bool vld, uint32_t raw) {
@@ -405,20 +398,16 @@ static __device__ __forceinline__ void load_kv_chunk_to_smem(
       const uint8_t* base_fp8 = static_cast<const uint8_t*>(cache);
       const uint2 z2 = make_uint2(0u, 0u);
       const uint2 raw0 =
-          v0 ? (kBurst4 ? __ldg(reinterpret_cast<const uint2*>(base_fp8 + o0))
-                        : __ldcs(reinterpret_cast<const uint2*>(base_fp8 + o0)))
+          v0 ? __ldcs(reinterpret_cast<const uint2*>(base_fp8 + o0))
              : z2;
       const uint2 raw1 =
-          v1 ? (kBurst4 ? __ldg(reinterpret_cast<const uint2*>(base_fp8 + o1))
-                        : __ldcs(reinterpret_cast<const uint2*>(base_fp8 + o1)))
+          v1 ? __ldcs(reinterpret_cast<const uint2*>(base_fp8 + o1))
              : z2;
       const uint2 raw2 =
-          v2 ? (kBurst4 ? __ldg(reinterpret_cast<const uint2*>(base_fp8 + o2))
-                        : __ldcs(reinterpret_cast<const uint2*>(base_fp8 + o2)))
+          v2 ? __ldcs(reinterpret_cast<const uint2*>(base_fp8 + o2))
              : z2;
       const uint2 raw3 =
-          v3 ? (kBurst4 ? __ldg(reinterpret_cast<const uint2*>(base_fp8 + o3))
-                        : __ldcs(reinterpret_cast<const uint2*>(base_fp8 + o3)))
+          v3 ? __ldcs(reinterpret_cast<const uint2*>(base_fp8 + o3))
              : z2;
 
       __half* d0 = s_kv + r0 * 128;
@@ -470,7 +459,7 @@ static __device__ __forceinline__ void load_kv_chunk_to_smem(
         if constexpr (kCodec == ONECAT_KV_FP16) {
           const __half* ptr = static_cast<const __half*>(cache) + elem_off;
           if ((reinterpret_cast<uintptr_t>(ptr) & 15u) == 0u) {
-            const uint4 raw = __ldg(reinterpret_cast<const uint4*>(ptr));
+            const uint4 raw = __ldcs(reinterpret_cast<const uint4*>(ptr));
             u_lo = make_uint2(raw.x, raw.y);
             u_hi = make_uint2(raw.z, raw.w);
           } else {
@@ -485,14 +474,14 @@ static __device__ __forceinline__ void load_kv_chunk_to_smem(
           }
         } else if constexpr (kCodec == ONECAT_KV_INT8_PER_TOKEN_HEAD) {
           const int8_t* ptr = static_cast<const int8_t*>(cache) + elem_off;
-          const uint2 raw = __ldg(reinterpret_cast<const uint2*>(ptr));
+          const uint2 raw = __ldcs(reinterpret_cast<const uint2*>(ptr));
           u_lo = make_uint2(int8x2_to_half2_div128(raw.x, 0x4140u),
                             int8x2_to_half2_div128(raw.x, 0x4342u));
           u_hi = make_uint2(int8x2_to_half2_div128(raw.y, 0x4140u),
                             int8x2_to_half2_div128(raw.y, 0x4342u));
         } else {
           const uint8_t* ptr = static_cast<const uint8_t*>(cache) + elem_off;
-          const uint2 raw = __ldg(reinterpret_cast<const uint2*>(ptr));
+          const uint2 raw = __ldcs(reinterpret_cast<const uint2*>(ptr));
           u_lo = make_uint2(e4m3x2_to_half2_div256(raw.x, 0x4140u),
                             e4m3x2_to_half2_div256(raw.x, 0x4342u));
           u_hi = make_uint2(e4m3x2_to_half2_div256(raw.y, 0x4140u),

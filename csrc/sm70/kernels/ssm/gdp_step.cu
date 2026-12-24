@@ -461,11 +461,7 @@ struct GdpStateLane<128> {
   float4 s;
 
   __device__ __forceinline__ void load(const float* row_base, int32_t lane) {
-    s = reinterpret_cast<const float4*>(row_base)[lane];
-  }
-
-  __device__ __forceinline__ void store(float* row_base, int32_t lane) const {
-    reinterpret_cast<float4*>(row_base)[lane] = s;
+    s = __ldcs(reinterpret_cast<const float4*>(row_base) + lane);
   }
 
   __device__ __forceinline__ void store_cs(float* row_base,
@@ -528,11 +524,7 @@ struct GdpStateLane<64> {
   float2 s;
 
   __device__ __forceinline__ void load(const float* row_base, int32_t lane) {
-    s = reinterpret_cast<const float2*>(row_base)[lane];
-  }
-
-  __device__ __forceinline__ void store(float* row_base, int32_t lane) const {
-    reinterpret_cast<float2*>(row_base)[lane] = s;
+    s = __ldcs(reinterpret_cast<const float2*>(row_base) + lane);
   }
 
   __device__ __forceinline__ void store_cs(float* row_base,
@@ -737,9 +729,9 @@ void gdp_recurrence_vec_kernel(
 
   // 5. Persist final state once in-place when out_state_slots == nullptr.
   if (out_state_slots == nullptr) {
-    st.store(ssm_state + static_cast<int64_t>(slot) * state_slot_stride +
-                 state_row_offset,
-             lane);
+    st.store_cs(ssm_state + static_cast<int64_t>(slot) * state_slot_stride +
+                    state_row_offset,
+                lane);
   }
 }
 

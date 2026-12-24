@@ -30,7 +30,7 @@ fn register(pool: &mut PagedKvPool, seq: u64, key: &PrefixKey) -> usize {
 fn cache_native(pool: &mut PagedKvPool, seq: u64, key: &PrefixKey) {
     let hit = register(pool, seq, key);
     pool.append_slots(seq, (key.len() - hit) * BS).unwrap();
-    pool.commit_prefix_key(seq, key);
+    pool.commit_prefix_keys(seq, key.as_slice());
     pool.free_sequence(seq);
 }
 
@@ -196,7 +196,7 @@ fn restored_63489_token_prompt_is_taken_over_with_one_extra_block() {
             assert_eq!(p.used_blocks(), BLOCKS);
             assert_eq!(p.match_prefix_len(k.as_slice()), native);
 
-            p.commit_prefix_key(TEMP, &k);
+            p.commit_prefix_keys(TEMP, k.as_slice());
             let table = p.block_table(TEMP).unwrap().to_vec();
             let taken = p
                 .register_sequence_with_key(7, &k, INPUT, BLOCKS)
@@ -239,7 +239,7 @@ fn only_real_requests_count_native_prefix_lookups() {
     // A real request leaves its first two pages resident.
     assert_eq!(register(&mut p, 1, &k), 0);
     p.append_slots(1, 2 * BS).unwrap();
-    p.commit_prefix_key(1, &k);
+    p.commit_prefix_keys(1, k.as_slice());
     p.free_sequence(1);
     assert_eq!((p.prefix_hits, p.prefix_lookups), (0, 1));
     for limit in [1, 4] {

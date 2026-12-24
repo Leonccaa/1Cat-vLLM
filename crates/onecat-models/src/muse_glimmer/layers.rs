@@ -69,6 +69,19 @@ pub(super) fn forward_backbone(
     } else {
         None
     };
+    // Decided once a pass: both kinds of sandwich norm cannot share one residual.
+    let split_rows = splits_rows(
+        sh.tp_size,
+        comm.is_some_and(Comm::has_nvlink_p2p),
+        num_tokens as usize,
+        h as usize,
+        dp.as_ref().map_or(0, |mb| mb.max_elems.max(0) as usize),
+        df_aux_taps
+            .unwrap_or_default()
+            .iter()
+            .map(DeviceBuffer::len)
+            .fold(sc.d_residual.len(), usize::min),
+    );
     let mut pacer = LayerCancelPacer::new(cancel, num_tokens);
     if pacer.before_layer(0)? {
         return Ok(false);
@@ -237,6 +250,7 @@ pub(super) fn forward_backbone(
             h,
             did_attn_dp,
             want_mlp_k16,
+            split_rows,
             stream,
         )?;
 
@@ -293,6 +307,7 @@ pub(super) fn forward_backbone(
             h,
             did_mlp_dp,
             want_next_k16,
+            split_rows,
             stream,
         )?;
 
@@ -303,7 +318,7 @@ pub(super) fn forward_backbone(
                 &sc.d_residual,
                 taps,
                 num_tokens,
-                false,
+                split_rows,
                 comm,
                 stream,
             )?;
@@ -468,7 +483,7 @@ fn forward_row_parallel_dp(
 ) -> Result<bool> {
     if let Some(mb) = dp
         && num_tokens > 0
-        && num_tokens <= 256
+        && num_tokens <= MAX_PUSH_ROWS as i32
         && (num_tokens as i64) * (hidden_size as i64) <= mb.max_elems
     {
         let ws = [w];
@@ -530,6 +545,33 @@ fn forward_row_parallel_dp(
     Ok(false)
 }
 
+/// The most rows `o_proj` and `down_proj` push straight into the peers' mailboxes.
+const MAX_PUSH_ROWS: usize = 256;
+
+/// Whether the ranks share out the rows of a pass in its sandwich norms
+/// (`ops_comm::prefill_sandwich_norm_fp16`): every rank finishes `ceil(num_tokens / tp_size)` rows
+/// for all of them and keeps the residual of these rows only. Passes whose projections may push
+/// (`push_elems`: what a mailbox holds) keep whole residuals. `buffer_bytes` is the smallest of the
+/// residual and the drafter's taps, which are gathered in equal shares.
+fn splits_rows(
+    tp_size: usize,
+    nvlink: bool,
+    num_tokens: usize,
+    hidden_size: usize,
+    push_elems: usize,
+    buffer_bytes: usize,
+) -> bool {
+    let pushes = num_tokens <= MAX_PUSH_ROWS && num_tokens * hidden_size <= push_elems;
+    let rows = num_tokens.div_ceil(tp_size.max(1)) * tp_size;
+    matches!(tp_size, 2 | 4)
+        && nvlink
+        && num_tokens > 64
+        && !pushes
+        && hidden_size.is_multiple_of(8)
+        && hidden_size <= 8192
+        && rows * hidden_size * 2 <= buffer_bytes
+}
+
 #[allow(clippy::too_many_arguments)]
 #[inline]
 fn ar_sandwich_norm(
@@ -545,10 +587,31 @@ fn ar_sandwich_norm(
     hidden_size: i32,
     did_direct_push: bool,
     want_k16: bool,
+    split_rows: bool,
     stream: OnecatStream,
 ) -> Result<bool> {
     if tp_size > 1 {
         let comm_ref = require_comm(comm, "MuseGlimmer ar_sandwich_norm")?;
+        if split_rows {
+            ops_comm::prefill_sandwich_norm_fp16(
+                comm_ref,
+                &OnecatCommSandwichNormDesc {
+                    hidden_inout: sc.d_hidden.as_mut_ptr(),
+                    residual_inout: sc.d_residual.as_mut_ptr(),
+                    post_norm_weight: post_ln_w.as_ptr(),
+                    next_norm_weight: next_ln_w.as_ptr(),
+                    num_tokens,
+                    hidden_size,
+                    post_eps,
+                    next_eps,
+                    post_gemma_style: true,
+                    next_gemma_style: next_gemma,
+                    ..Default::default()
+                },
+                stream,
+            )?;
+            return Ok(false);
+        }
         if (did_direct_push || num_tokens <= 64)
             && (num_tokens as i64) * (hidden_size as i64) <= 1_310_720
         {
@@ -639,4 +702,41 @@ fn rms_norm_inplace_or_copy(
         },
         stream,
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::splits_rows;
+
+    const H: usize = 6_656;
+    const MAILBOX: usize = 1_310_720;
+    const BUFFER: usize = 4_096 * H * 2;
+
+    #[test]
+    fn rows_are_shared_out_once_no_projection_can_push() {
+        // 196 rows of 6,656 are the most a mailbox holds.
+        assert!(!splits_rows(4, true, 196, H, MAILBOX, BUFFER));
+        assert!(splits_rows(4, true, 197, H, MAILBOX, BUFFER));
+        assert!(splits_rows(4, true, 4_096, H, MAILBOX, BUFFER));
+        // A narrower model may push up to 256 rows; without a mailbox nothing is pushed.
+        assert!(!splits_rows(2, true, 256, 2_048, MAILBOX, BUFFER));
+        assert!(splits_rows(2, true, 257, 2_048, MAILBOX, BUFFER));
+        assert!(splits_rows(4, true, 65, H, 0, BUFFER));
+        assert!(!splits_rows(4, true, 64, H, 0, BUFFER));
+    }
+
+    #[test]
+    fn equal_shares_must_fit_the_residual_and_the_taps() {
+        assert!(splits_rows(4, true, 4_093, H, MAILBOX, BUFFER));
+        assert!(!splits_rows(4, true, 4_093, H, MAILBOX, 4_095 * H * 2));
+    }
+
+    #[test]
+    fn needs_nvlink_between_two_or_four_ranks_and_a_width_the_kernel_takes() {
+        assert!(!splits_rows(4, false, 4_096, H, MAILBOX, BUFFER));
+        assert!(!splits_rows(1, true, 4_096, H, MAILBOX, BUFFER));
+        assert!(!splits_rows(8, true, 4_096, H, MAILBOX, BUFFER));
+        assert!(!splits_rows(4, true, 1_024, H + 4, MAILBOX, BUFFER));
+        assert!(!splits_rows(4, true, 1_024, 8_200, MAILBOX, BUFFER));
+    }
 }

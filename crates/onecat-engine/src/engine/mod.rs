@@ -3,6 +3,7 @@
 // 1Cat-vLLM 2.0.0 — Single-Process Multi-Thread TP1/TP2/TP4 Engine with Fixed-Bucket CUDA Graphs
 // and Full MTP k=1..4 Speculative Decoding.
 
+mod compiled_loop;
 mod history_io;
 mod host_kv_slab;
 mod host_state_slab;
@@ -37,9 +38,12 @@ use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail};
 use onecat_models::PoolingStrategy;
-use onecat_ops::{Session, SmPartition, probe_all_devices, query_backend_info, verify_abi_version};
+use onecat_ops::{
+    Comm, Session, SmPartition, probe_all_devices, query_backend_info, verify_abi_version,
+};
 use onecat_plan::{
-    EngineConfig, ModelConfig, PdRole, SM70ExecutionPlan, SchedulerPolicyConfig, SpecAccelPolicy,
+    BackendCapabilities, EngineConfig, ModelConfig, PdRole, SM70ExecutionPlan,
+    SchedulerPolicyConfig, SpecAccelPolicy,
 };
 use tokio::sync::mpsc as tokio_mpsc;
 use tracing::{info, warn};
@@ -56,7 +60,6 @@ use crate::tokenizer::OnecatTokenizer;
 use self::host_kv_slab::{SharedHostKvRegistry, effective_prefix_hicache_bytes};
 use self::pd_api::intersect_captured_spec_ks;
 use self::rank_worker::rank_worker_main;
-use self::rank_worker_init::local_comms;
 use self::single_node::coordinator_loop;
 use self::teardown_watchdog::{StartingRanks, shutdown_engine};
 pub use self::telemetry::{
@@ -75,6 +78,31 @@ pub(crate) use self::submit::build_ngram_seed_step;
 
 const DEFAULT_SLEEP_DRAIN_TIMEOUT: Duration = Duration::from_secs(60);
 const BYTES_PER_MIB: f64 = 1024.0 * 1024.0;
+
+// Each local communicator probes its own peer mesh. Check the main group
+// before allocating rank KV, and the second group before creating lane runners.
+fn local_comms(
+    sessions: &[Session],
+    plan: &mut SM70ExecutionPlan,
+    role: &str,
+) -> Result<Vec<Option<Comm>>> {
+    if sessions.len() == 1 {
+        return Ok(vec![None]);
+    }
+    let comms = Comm::create_local_p2p(sessions)?;
+    if plan.prefill_lane.enabled
+        && !plan.nvlink_full_mesh
+        && !comms.iter().all(Comm::has_direct_p2p)
+    {
+        warn!(
+            role,
+            "Skipping PCIe Prefill Lane without verified direct P2P"
+        );
+        plan.prefill_lane
+            .disable(format!("{role} communicator lacks direct PCIe P2P"));
+    }
+    Ok(comms.into_iter().map(Some).collect())
+}
 
 pub struct OnecatEngine {
     loras: lora::Registry,
@@ -144,22 +172,8 @@ impl OnecatEngine {
         }
         plan.print_manifest();
         let backend_info = query_backend_info()?;
-        for &dev in &plan.devices {
-            if let Some(hw) = hw_infos.iter().find(|h| h.device_id == dev) {
-                let sm = (hw.sm_major.max(0) as u32) * 10 + (hw.sm_minor.max(0) as u32);
-                if sm < backend_info.min_sm || sm > backend_info.max_sm {
-                    bail!(
-                        "GPU {} ({}) is SM{}, outside loaded backend {} range SM{}..=SM{}",
-                        hw.device_id,
-                        hw.name,
-                        sm,
-                        backend_info.backend_lib,
-                        backend_info.min_sm,
-                        backend_info.max_sm
-                    );
-                }
-            }
-        }
+        let backend_caps = BackendCapabilities::from_backend_info(&backend_info);
+        compiled_loop::validate_backend_sm_range(&backend_info, &plan.devices, &hw_infos)?;
         info!(
             abi_version = abi,
             backend = %backend_info.backend_lib,
@@ -180,6 +194,18 @@ impl OnecatEngine {
             if !eos_token_ids.contains(&id) {
                 eos_token_ids.push(id);
             }
+        }
+
+        // Whole-step compiled graph & lockstep DPxEP backend path (e.g. Gaudi 2).
+        if backend_caps.is_compiled_graph_backend() {
+            return compiled_loop::start_compiled_engine(
+                config,
+                model_cfg,
+                plan,
+                tokenizer,
+                eos_token_ids,
+                t_total,
+            );
         }
 
         // Multi-node Pipeline-Parallel path (PP > 1, Stage 0 coordinator).

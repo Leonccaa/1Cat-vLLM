@@ -319,6 +319,8 @@ impl SharedDFlash2Engine {
 
         let k1 = df_steps + 1;
         let max_df_toks = df_max_batch * k1;
+        // Split-K counters of the draft attention: one per query head of the largest batch.
+        let attn_split_counter_slots = i32::try_from(df_max_batch)? * df_local_q;
         let df_q_dim = (df_local_q * df_head_dim) as usize;
         let df_kv_dim = (df_local_kv * df_head_dim) as usize;
         let df_conv_delta_cols = (2 * meta.conv_taps * df_conv_num_groups) as usize;
@@ -465,6 +467,11 @@ impl SharedDFlash2Engine {
                 i32::try_from(max_df_toks)?,
                 df_inter_local,
             ))?,
+            d_draft_attn_split_counters: sess.alloc_zeroed(
+                attn_split_counter_slots as usize * std::mem::size_of::<u32>(),
+                stream,
+            )?,
+            attn_split_counter_slots,
             d_draft_hidden: sess.alloc_buffer(max_df_toks * (df_hidden as usize) * 2)?,
             d_draft_conv_delta: sess.alloc_buffer(max_df_toks * df_conv_delta_cols * 2)?,
             d_draft_conv_out: sess.alloc_buffer(max_df_toks * (df_hidden as usize) * 2)?,
@@ -497,8 +504,6 @@ impl SharedDFlash2Engine {
             candidate_selector,
             draft_ring: None,
             draft_ring_slots: Vec::new(),
-            stochastic: None,
-            last_draft_dist: None,
         })
     }
 }

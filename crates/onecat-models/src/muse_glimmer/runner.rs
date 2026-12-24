@@ -388,12 +388,6 @@ impl ModelRunner for MuseGlimmerRank {
         self.dflash2_prefill_sync(sess, input, stream)
     }
 
-    fn take_last_draft_dist(&mut self) -> Option<crate::DraftTopKDist> {
-        self.dflash2
-            .as_mut()
-            .and_then(SharedDFlash2Engine::take_last_draft_dist)
-    }
-
     fn execute_mtp_round(
         &mut self,
         sess: &Session,

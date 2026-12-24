@@ -7,7 +7,9 @@ use std::path::Path;
 
 use anyhow::{Context, Result, bail};
 use serde_json::Value;
+use tracing::info;
 
+use crate::gguf_pack::is_gguf_pack_tokenizer_current;
 use crate::hf_linear::has_linear;
 use crate::pack_dsv41::{
     DsparkPackOptions, Dsv41PackOptions, pack_deepseek_v41_dspark, pack_deepseek_v41_stage,
@@ -18,7 +20,7 @@ use crate::pack_mistral5::{Mistral5PackOptions, is_mistral5_params_json, pack_mi
 use crate::pack_muse_glimmer::{MuseGlimmerPackOptions, pack_muse_glimmer_to_onecw};
 use crate::pack_qwen4::{Qwen4PackOptions, pack_qwen4_to_onecw};
 use crate::safetensors::SafetensorsSource;
-use crate::source::WeightSource;
+use crate::source::{SourceFormat, WeightSource};
 
 use super::{HfPackOptions, PackSummary};
 
@@ -403,4 +405,19 @@ pub(super) fn dispatch_specialized_family(
         return Ok(Some(pack_qwen4_to_onecw(cfg_dir, out_dir, &q4_opts)?));
     }
     Ok(None)
+}
+
+/// Whether a cached pack can be used as it is: a GGUF pack needs its config and a current tokenizer, and a pack that
+/// left out a vision tower the packer now packs is a miss while vision is on.
+pub(super) fn is_reusable(hit: &Path, fmt: SourceFormat) -> bool {
+    if fmt == SourceFormat::Gguf
+        && !(hit.join("config.json").is_file() && is_gguf_pack_tokenizer_current(hit))
+    {
+        return false;
+    }
+    let stale = crate::loader_vision::pack_needs_vision_repack(hit);
+    if stale {
+        info!(pack_dir = %hit.display(), "cached pack has no vision tower (packed before vision was packed); packing again with it");
+    }
+    !stale
 }

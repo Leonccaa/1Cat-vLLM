@@ -157,6 +157,7 @@ impl Qwen4MoeRank {
                     dummy_slot + (j as i32).min(block_size - 1);
                 df.h_ver_meta_slab[5 * s + i * k1 + j] = i as i32;
                 df.h_ver_meta_slab[11 * s + i * k1 + j] = dummy_gdn;
+                df.h_ver_meta_slab[12 * s + i * k1 + j] = j as i32;
             }
         }
         df.h_ver_meta_slab[6 * s + bucket_size] = total as i32;
@@ -171,7 +172,7 @@ impl Qwen4MoeRank {
         }
         df.h_ver_meta_slab[13 * s..13 * s + total].fill(-1);
         df.d_ver_meta_slab
-            .copy_from_host_slice(&df.h_ver_meta_slab[..df.verify_slots(false) * s], stream)?;
+            .copy_from_host_slice(&df.h_ver_meta_slab[..df.verify_slots() * s], stream)?;
         self.step_io
             .d_block_table
             .copy_from_host_slice(&df.h_ver_block_table[..bucket_size * stride], stream)?;

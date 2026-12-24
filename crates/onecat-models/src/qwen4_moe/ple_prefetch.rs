@@ -213,6 +213,12 @@ pub(super) fn decode_ple_rows_serial(
     }
 }
 
+/// Are the rows of `num_tokens` tokens worth several threads? Rows that may have to come from the disk
+/// are from 8 tokens on, because it reads many pages at once as fast as one. Asked at every step.
+pub(super) fn decodes_in_parallel(table: &MmapReadOnly, num_tokens: usize, warming: bool) -> bool {
+    (!table.is_locked() && num_tokens >= 8) || (warming && num_tokens > 16) || num_tokens >= 256
+}
+
 /// Decodes only the current request's needed PLE rows in parallel across up to 8 threads
 /// (`min(8, total_rows / 64)`) so cold page faults exploit concurrent NVMe/NAS queue depth even
 /// on short multi-turn incremental prefills (`8..255` tokens).

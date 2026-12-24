@@ -56,7 +56,7 @@ impl Rig {
             .register_sequence_with_key(id, &key, tokens.len() + 1, 0)
             .unwrap();
         self.pool.append_slots(id, tokens.len()).unwrap();
-        self.pool.commit_prefix_key(id, &key);
+        self.pool.commit_prefix_keys(id, key.as_slice());
         for &b in self.pool.block_table(id).unwrap() {
             if self.bindings[b as usize] < 0 {
                 self.bindings[b as usize] = self

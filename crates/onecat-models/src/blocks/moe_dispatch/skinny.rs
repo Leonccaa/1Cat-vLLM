@@ -24,6 +24,12 @@ pub struct SkinnyMoeCommonArgs {
     pub sw_packed: DevicePtr,
     /// `[num_tokens, num_experts]` FP16 router logits buffer (used when `M >= 9` or non-flagship).
     pub router_logits: DeviceMutPtr,
+    /// Router scratch of this runner (`moe_router_scratch_bytes`, zero at allocation).
+    pub router_scratch: DeviceMutPtr,
+    pub router_scratch_bytes: usize,
+    /// W2 arrival counters of this runner (`moe_skinny_w2_counter_bytes`, zero at allocation).
+    pub w2_counters: DeviceMutPtr,
+    pub w2_counter_bytes: usize,
     /// `[num_tokens, shared_inter]` FP16 shared-expert SwiGLU activations.
     pub shared_act: DeviceMutPtr,
     /// `[hidden_size, shared_inter]` FP16 shared-expert down weight.
@@ -42,7 +48,8 @@ pub struct SkinnyMoeCommonArgs {
     pub inter_slots: DeviceMutPtr,
     /// `[num_tokens, hidden_size]` FP16 output buffer.
     pub output: DeviceMutPtr,
-    /// Caller scratch workspace for zero-atomic W2 (`M > 8`, needs `M * top_k * H * 2` bytes).
+    /// Caller scratch workspace for W2: `M > 8` needs `M * top_k * H * 2` bytes, `M <= 8` always
+    /// `8 * (top_k + 1) * H * 2`.
     pub workspace: DeviceMutPtr,
     pub workspace_bytes: usize,
     /// Optional TP4 P2P-LL handle for DirectHcxPush (`M <= 64`, flagship shape only).
@@ -106,6 +113,8 @@ fn run_router_plan_shared_up(args: &SkinnyMoeCommonArgs, stream: OnecatStream) -
             hidden_size: args.hidden_size,
             shared_inter: args.shared_inter,
             top_k: args.top_k,
+            scratch: args.router_scratch.as_mut_ptr(),
+            scratch_bytes: args.router_scratch_bytes,
         },
         stream,
     )
@@ -166,6 +175,8 @@ pub fn run_skinny_fp8_single_pass(
         inter_size: args.inter_size,
         top_k: args.top_k,
         num_experts: args.num_experts,
+        tile_counters: args.w2_counters.as_mut_ptr(),
+        tile_counter_bytes: args.w2_counter_bytes,
     };
     if direct_hcx_push && !args.p2p_ll_handle.is_null() {
         ops_moe::moe_skinny_fp8_w2_fused_hcx(&w2_desc, stream)
@@ -236,6 +247,8 @@ pub fn run_skinny_nvfp4_single_pass(
             top_k: args.top_k,
             num_experts: args.num_experts,
             vec4_packed: w.vec4_interleaved,
+            tile_counters: args.w2_counters.as_mut_ptr(),
+            tile_counter_bytes: args.w2_counter_bytes,
         },
         stream,
     )

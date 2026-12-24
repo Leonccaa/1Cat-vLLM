@@ -97,6 +97,17 @@ typedef struct OnecatMoeSkinnyW13Desc {
 OnecatStatus onecat_moe_skinny_fp8_w13_silu(
     const OnecatMoeSkinnyW13Desc* desc, OnecatStream stream);
 
+/* Bytes of the arrival counters the W2 of up to 8 rows (onecat_moe_skinny_fp8_w2_fused[_hcx],
+ * onecat_moe_skinny_nvfp4_w2) needs for this model shape (0: the shape needs none). That route sums the
+ * expert outputs in the launch that computes them: it keeps them in `workspace`, which must hold
+ * 8 * (top_k + 1) * hidden_size halves for every num_tokens (without a shared expert 8 * top_k *
+ * hidden_size), and the last block to arrive sums a tile. The counters are zero at allocation; every
+ * completed launch leaves them at zero, so they need no clearing between calls. The ops keep no global
+ * state: every stream or session that can run them concurrently on a card passes its own workspace and
+ * counters. */
+size_t onecat_moe_skinny_w2_counter_bytes(int32_t hidden_size, int32_t inter_size,
+                                          int32_t top_k);
+
 typedef struct OnecatMoeSkinnyW2Desc {
   void* p2p_ll_handle;  // Optional P2P-LL handle for direct-push HCX (NULL disables)
   const void* inter_slots;
@@ -111,13 +122,15 @@ typedef struct OnecatMoeSkinnyW2Desc {
   const void* shared_down_w;
   const void* shared_gate_w;
   void* output;
-  void* workspace;         // Optional zero-atomic W2 scratch workspace (NULL -> fallback)
+  void* workspace;         // W2 scratch, 16-byte aligned (NULL -> fallback; up to 8 rows need it)
   size_t workspace_bytes;  // Size in bytes of `workspace`
   int32_t num_tokens;
   int32_t hidden_size;  // <= 0 defaults to 2048
   int32_t inter_size;   // <= 0 defaults to 128
   int32_t top_k;        // <= 0 defaults to 8 (must be <= 32)
   int32_t num_experts;  // <= 0 defaults to S = num_tokens * top_k
+  void* tile_counters;  // onecat_moe_skinny_w2_counter_bytes, zero at allocation
+  size_t tile_counter_bytes;
 } OnecatMoeSkinnyW2Desc;
 
 OnecatStatus onecat_moe_skinny_fp8_w2_fused(
@@ -151,6 +164,14 @@ OnecatStatus onecat_router_pack_fp16_weights(const void* src_rw, void* dst_rw,
                                              const void* src_sw, void* dst_sw,
                                              OnecatStream stream);
 
+/* Bytes of caller scratch onecat_moe_router_plan_shared_up needs for this model shape (0: none), enough
+ * for every num_tokens. The scratch is zero at allocation and holds the arrival counter of the
+ * launches that end in one merging block; every completed launch leaves the counter at zero, so it needs
+ * no clearing between calls. The op keeps no global state: every stream or session that can run it
+ * concurrently on a card passes its own scratch. */
+size_t onecat_moe_router_scratch_bytes(int32_t num_experts, int32_t hidden_size,
+                                       int32_t shared_inter, int32_t top_k);
+
 typedef struct OnecatMoeRouterPlanDesc {
   const void* x;
   const void* rw_packed;
@@ -166,6 +187,8 @@ typedef struct OnecatMoeRouterPlanDesc {
   int32_t hidden_size;   // <= 0 defaults to 2048
   int32_t shared_inter;  // <= 0 defaults to 128
   int32_t top_k;         // <= 0 defaults to 8
+  void* scratch;         // onecat_moe_router_scratch_bytes, zero at allocation, 16-byte aligned
+  size_t scratch_bytes;
 } OnecatMoeRouterPlanDesc;
 
 OnecatStatus onecat_moe_router_plan_shared_up(
@@ -386,7 +409,7 @@ typedef struct OnecatMoeSkinnyNvfp4W2Desc {
   const void* shared_down_w;   // Optional [hidden_size, inter_size] FP16
   const void* shared_gate_w;   // Optional [hidden_size] FP16
   void* output;                // [num_tokens, hidden_size] FP16
-  void* workspace;             // Optional zero-atomic W2 scratch workspace (NULL -> fallback)
+  void* workspace;             // W2 scratch, 16-byte aligned (NULL -> fallback; up to 8 rows need it)
   size_t workspace_bytes;      // Size in bytes of `workspace`
   int32_t num_tokens;
   int32_t hidden_size;
@@ -394,6 +417,8 @@ typedef struct OnecatMoeSkinnyNvfp4W2Desc {
   int32_t top_k;
   int32_t num_experts;
   bool vec4_packed;            // true = K-pair VEC4 QPN2 layout
+  void* tile_counters;         // onecat_moe_skinny_w2_counter_bytes, zero at allocation
+  size_t tile_counter_bytes;
 } OnecatMoeSkinnyNvfp4W2Desc;
 
 OnecatStatus onecat_moe_skinny_nvfp4_w2(

@@ -175,7 +175,7 @@ pub fn try_commit_prefix_key(
     if !ready(pool, &winners) {
         return None;
     }
-    pool.commit_prefix_key(seq_id, key);
+    pool.commit_prefix_keys(seq_id, key.as_slice());
     Some(shared)
 }
 

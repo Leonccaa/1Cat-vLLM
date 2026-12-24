@@ -10,6 +10,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::qsa_index::QsaIndexMode;
 use crate::short_prompt_chunking::ShortPromptChunking;
+use crate::topology::TopologyConfig;
 
 /// Waiting-queue request ordering strategy (SGLang `--schedule-policy`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -202,6 +203,9 @@ pub struct SchedulerPolicyConfig {
     /// Plan a compact PCIe lane subject to live transport verification.
     #[serde(default)]
     pub pcie_prefill_lane: bool,
+    /// Lockstep Attention-DP x Global-EP and L3 NVMe topology knobs.
+    #[serde(default)]
+    pub topology: TopologyConfig,
 }
 
 fn default_schedule_conservativeness() -> f32 {
@@ -237,6 +241,7 @@ impl Default for SchedulerPolicyConfig {
             hostkv_ram_gb: None,
             hostkv_serial_save: false,
             pcie_prefill_lane: false,
+            topology: TopologyConfig::default(),
         }
     }
 }

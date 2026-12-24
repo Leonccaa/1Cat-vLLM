@@ -139,7 +139,7 @@ __global__ __launch_bounds__(128, 3) void qsa_score_4h_128d_hmma_kernel(
 #pragma unroll
           for (int p4 = 0; p4 < 4; ++p4) {
             const int d8 = (p4 * 4 + vec_sub) * 8;
-            kv_out[p4] = __ldg(reinterpret_cast<const uint4*>(kp + d8));
+            kv_out[p4] = __ldcs(reinterpret_cast<const uint4*>(kp + d8));
           }
         }
       }

@@ -20,16 +20,17 @@ use onecat_ops::{
 
 use crate::LinearWeight;
 use crate::blocks::dflash2::forward as shared;
+use crate::blocks::dflash2::forward::spec_paged_gqa_takes;
 use crate::blocks::require_comm;
 
 use super::Qwen4MoeRank;
 use super::linear::{linear_forward_fast, linear_forward_m8_or_fast};
 
 impl Qwen4MoeRank {
-    /// Runs DFlash2 5-layer parallel block backbone for `eff_b * (active_k + 1)` tokens
-    /// and returns the gathered `[eff_b * active_k, hidden_size]` mask hidden pointer.
+    /// Runs DFlash2 5-layer parallel block forward pass for `eff_b * (active_k + 1)` tokens
+    /// (`[anchor, mask_1..mask_K]` per seq) -> `lm_head` + `local_argmax_fp16` on the `eff_b * active_k` mask positions.
     #[allow(clippy::too_many_arguments)]
-    pub(super) fn forward_dflash2_draft_backbone(
+    pub(super) fn forward_dflash2_draft_inner(
         &self,
         sess: &Session,
         comm: Option<&Comm>,
@@ -38,7 +39,7 @@ impl Qwen4MoeRank {
         max_kv_len: i32,
         max_blocks_per_seq: i32,
         stream: OnecatStream,
-    ) -> Result<DevicePtr> {
+    ) -> Result<()> {
         let df = self.dflash2_ref()?;
         let s = &df.shared;
         let sh = &self.shared;
@@ -328,12 +329,7 @@ impl Qwen4MoeRank {
             // Sliding-window paged attention honoring `s.is_causal` from `dflash2.config_meta`.
             // FP8/INT8 quantized KV codecs take the unified `paged_attention` path with scale pointers.
             if !kv_codec_kind.has_scales()
-                && k1 == 8
-                && s.head_dim == 128
-                && (s.local_q_heads & 3) == 0
-                && s.local_kv_heads > 0
-                && (s.local_q_heads % s.local_kv_heads) == 0
-                && ((s.local_q_heads / s.local_kv_heads) & 3) == 0
+                && spec_paged_gqa_takes(num_seqs, k1, s.head_dim, s.local_q_heads, s.local_kv_heads)
             {
                 ops_attn::spec_paged_gqa_fp16(
                     &OnecatSpecPagedGqaDesc {
@@ -345,6 +341,8 @@ impl Qwen4MoeRank {
                         output: df.d_draft_attn_out.as_mut_ptr(),
                         workspace: ws_ptr.as_mut_ptr(),
                         workspace_bytes: ws_bytes,
+                        split_counters: df.d_draft_attn_split_counters.as_mut_ptr().cast(),
+                        split_counter_slots: df.attn_split_counter_slots,
                         num_seqs,
                         max_blocks_per_seq,
                         num_q_heads: s.local_q_heads,
@@ -739,10 +737,11 @@ impl Qwen4MoeRank {
             }
         }
 
+        // 3. Gather mask rows [1..=K] -> CandidateSelector (when present) or full-vocab QPN argmax.
         let row_bytes = (h as usize) * 2;
         let total_draft_rows = eff_b * k;
-        if eff_b == 1 {
-            Ok(DevicePtr::from_buf_offset(&df.d_draft_hidden, row_bytes))
+        let mask_hidden_ptr = if eff_b == 1 {
+            DevicePtr::from_buf_offset(&df.d_draft_hidden, row_bytes)
         } else {
             let row_ids_ptr =
                 DevicePtr::from_buf_offset(&df.d_draft_mask_row_ids, k * df.draft_mask_stride * 4);
@@ -754,31 +753,46 @@ impl Qwen4MoeRank {
                 h,
                 stream,
             )?;
-            Ok(DevicePtr::from_buf(&df.d_draft_mask_hidden))
+            DevicePtr::from_buf(&df.d_draft_mask_hidden)
+        };
+        if let Some(ref selector) = df.candidate_selector
+            && self.lm_head.vocab_owned()
+        {
+            return selector.select_greedy(
+                sess,
+                comm,
+                &self.lm_head,
+                mask_hidden_ptr,
+                df.df_slot_ptr(0),
+                k1 as i32,
+                eff_b,
+                k,
+                DeviceMutPtr::from_buf(&df.d_draft_out_ids),
+                ws_ptr,
+                ws_bytes,
+                stream,
+            );
         }
-    }
-
-    /// Runs DFlash2 5-layer parallel block forward + greedy draft LM head into `df.d_draft_out_ids`.
-    #[allow(clippy::too_many_arguments)]
-    pub(super) fn forward_dflash2_draft_inner(
-        &self,
-        sess: &Session,
-        comm: Option<&Comm>,
-        eff_b: usize,
-        active_k: usize,
-        max_kv_len: i32,
-        max_blocks_per_seq: i32,
-        stream: OnecatStream,
-    ) -> Result<()> {
-        let mask_hidden_ptr = self.forward_dflash2_draft_backbone(
-            sess,
-            comm,
-            eff_b,
-            active_k,
-            max_kv_len,
-            max_blocks_per_seq,
-            stream,
-        )?;
-        self.run_dflash2_draft_greedy_head(sess, comm, mask_hidden_ptr, eff_b, active_k, stream)
+        let chunk_max = if total_draft_rows <= 128 {
+            64
+        } else {
+            total_draft_rows
+        };
+        let mut row_off = 0usize;
+        while row_off < total_draft_rows {
+            let chunk = (total_draft_rows - row_off).min(chunk_max);
+            self.lm_head.run_qpn_draft_argmax(
+                sess,
+                comm,
+                mask_hidden_ptr.byte_add(row_off * row_bytes),
+                chunk as i32,
+                DeviceMutPtr::from_buf_offset(&df.d_draft_out_ids, row_off * 4),
+                ws_ptr,
+                ws_bytes,
+                stream,
+            )?;
+            row_off += chunk;
+        }
+        Ok(())
     }
 }

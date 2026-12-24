@@ -653,7 +653,11 @@ impl Qwen4MoeRank {
         use_ver_slab: bool,
         stream: OnecatStream,
     ) -> Result<()> {
-        let ptrs = self.resolve_target_step_ptrs(use_ver_slab, out_state_slots)?;
+        let mut ptrs = self.resolve_target_step_ptrs(use_ver_slab, out_state_slots)?;
+        // The verify pass of an MTP round has rotary positions of its own.
+        if let (false, false, Some(mtp)) = (use_ver_slab, out_state_slots.is_null(), &self.mtp) {
+            ptrs.rope_positions = mtp.verify_rope_ptr(num_seqs as usize, max_q_len as usize - 1);
+        }
         let p2p_ll = self.lm_head.ensure_p2p_ll_ready(comm, true)?;
         // When DFlash2/MTP graphs exist (or inside verify), keep `hc_peer` 100% GPU-self-clocked
         // (`skip_stage = false`, `write_to_d_hidden = true`) so host bank parity is never captured.
@@ -690,11 +694,7 @@ impl Qwen4MoeRank {
             Ok(TargetStepPtrs {
                 token_ids: df.ver_slot_ptr(0),
                 positions: df.ver_slot_ptr(1),
-                rope_positions: if self.has_rope_pos_delta {
-                    df.ver_slot_ptr(12)
-                } else {
-                    df.ver_slot_ptr(1)
-                },
+                rope_positions: df.ver_slot_ptr(12),
                 slot_mapping: df.ver_slot_ptr(2),
                 seq_lens: df.ver_slot_ptr(3),
                 seq_lens_cb: df.ver_slot_ptr(4),

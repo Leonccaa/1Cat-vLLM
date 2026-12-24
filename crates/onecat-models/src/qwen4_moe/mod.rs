@@ -35,6 +35,7 @@ mod mtp_sync;
 mod mtp_weights;
 mod pack;
 mod ple;
+mod ple_batch;
 mod ple_conv;
 mod ple_lock;
 mod ple_prefetch;
@@ -64,8 +65,8 @@ use tracing::info;
 
 pub use self::high_capacity::{HostKvRankMemory, measure_hostkv_rank};
 use self::ple_prefetch::{
-    PlePrefetchYieldGuard, decode_ple_rows_parallel, decode_ple_rows_serial, prefetch_ple_row,
-    start_ple_prefetch_if_cold,
+    PlePrefetchYieldGuard, decode_ple_rows_parallel, decode_ple_rows_serial, decodes_in_parallel,
+    prefetch_ple_row, start_ple_prefetch_if_cold,
 };
 pub use self::ple_prefetch::{
     PleWarmupSnapshot, join_ple_prefetch, ple_warmup_status, start_ple_prefetch_for_pack_dir,
@@ -143,7 +144,6 @@ impl Qwen4MoeRank {
             d_block_table: &self.step_io.d_block_table,
             max_step_tokens: self.step_io.max_step_tokens,
             has_active_mrope: self.step_io.has_active_mrope,
-            has_rope_pos_delta: self.has_rope_pos_delta,
             mrope_positions_ptr: self.step_io.mrope_positions_ptr(),
             vision: Some(&self.vision),
             d_embed_local_ids: None,

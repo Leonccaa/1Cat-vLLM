@@ -12,15 +12,20 @@
 
 namespace onecat::sm70::moe_detail {
 
-__device__ __forceinline__ float bm16_apply_clamped_relu2(float x,
-                                                          float limit) {
-  const float xf = __half2float(__float2half_rn(x));
+// `xf` holds an FP16 value.
+__device__ __forceinline__ float bm16_clamped_relu2_of_half(float xf,
+                                                            float limit) {
   if (isnan(xf)) return xf;
   if (xf <= 0.0f) return 0.0f;
   const float c = (limit > 0.0f) ? (limit * tanhf(xf / limit)) : xf;
   if (isnan(c)) return c;
   const float r = fmaxf(0.0f, __half2float(__float2half_rn(c)));
   return r * r;
+}
+
+__device__ __forceinline__ float bm16_apply_clamped_relu2(float x,
+                                                          float limit) {
+  return bm16_clamped_relu2_of_half(__half2float(__float2half_rn(x)), limit);
 }
 
 __device__ __forceinline__ int bm16_fast_div_topk(int slot, int topk) {
@@ -137,8 +142,8 @@ __global__ __launch_bounds__(128, 4) void moe_latent_qpn_decode_bm16_kernel(
     for (int it = 0; it < n_iters; ++it) {
       const uint2 q0 = __ldcs(cb);
       const uint2 q1 = __ldcs(cb + 32);
-      const uint8_t s0 = __ldg(sb);
-      const uint8_t s1 = IsNvfp4 ? __ldg(sb + 32) : s0;
+      const uint8_t s0 = __ldcs(sb);
+      const uint8_t s1 = IsNvfp4 ? __ldcs(sb + 32) : s0;
       cb += 64;
       sb += (IsNvfp4 ? 64 : 32);
 

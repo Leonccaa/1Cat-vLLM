@@ -74,7 +74,7 @@ fn paged_pool_radix_split_multimodal_and_leaf_first_eviction() {
     pool.register_sequence_with_key(1, &key_a, toks_a.len(), usize::MAX)
         .unwrap();
     pool.append_slots(1, toks_a.len()).unwrap(); // 4 blocks allocated, 3 full blocks committed
-    pool.commit_prefix_key(1, &key_a);
+    pool.commit_prefix_keys(1, key_a.as_slice());
     pool.free_sequence(1);
     assert_eq!(pool.radix_cached_blocks(), 3);
     assert_eq!(pool.radix_node_count(), 1);
@@ -90,7 +90,7 @@ fn paged_pool_radix_split_multimodal_and_leaf_first_eviction() {
     assert_eq!(pool.radix_node_count(), 2); // edge split at block 1!
     pool.append_slots(2, toks_b.len() - mb.cached_tokens)
         .unwrap(); // needs 3 more blocks
-    pool.commit_prefix_key(2, &key_b);
+    pool.commit_prefix_keys(2, key_b.as_slice());
     assert_eq!(pool.radix_node_count(), 3);
     // Active seq 2 pins root block 0 + branch B (blocks 1,2); branch A's 2 suffix blocks remain evictable!
     assert_eq!(pool.radix_evictable_blocks(), 2);

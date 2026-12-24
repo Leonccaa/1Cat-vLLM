@@ -15,6 +15,7 @@ use crate::blocks::{STOCHASTIC_DRAFT_TOPK, sample_qpn8_draft_step};
 use crate::{DraftSamplingSpec, DraftTopKDist};
 
 use super::super::Qwen4MoeRank;
+use super::super::mtp_round::mtp_round_meta_offsets;
 
 impl Qwen4MoeRank {
     /// Executes lossless Leviathan stochastic drafting (`step 0..k`) for standalone Qwen4 /
@@ -30,10 +31,10 @@ impl Qwen4MoeRank {
         k: usize,
         base_max_kv_len: i32,
         max_blocks_per_seq: i32,
-        rope_pos_steps: Option<&[Vec<i32>]>,
         specs: &[DraftSamplingSpec],
         stream: OnecatStream,
     ) -> Result<()> {
+        let off = mtp_round_meta_offsets(eff_b, k);
         let (seq_h_bytes, use_hc) = {
             let mtp = self.mtp_ref()?;
             let dim = mtp.shared.seq_hidden_dim;
@@ -174,12 +175,6 @@ impl Qwen4MoeRank {
         }
 
         for step in 1..k {
-            if let Some(steps_rope) = rope_pos_steps
-                && let Some(step_rope) = steps_rope.get(step - 1)
-            {
-                self.d_rope_positions
-                    .copy_from_host_slice(step_rope, stream)?;
-            }
             let step_off = (step - 1) * eff_b * 4;
             let (
                 tok_p,
@@ -195,17 +190,11 @@ impl Qwen4MoeRank {
                 out_ss,
             ) = {
                 let mtp = self.mtp_ref()?;
-                let pos_p = DevicePtr::from_buf(&mtp.d_positions);
-                let rope_pos_p = if rope_pos_steps.is_some() {
-                    DevicePtr::from_buf(&self.d_rope_positions)
-                } else {
-                    pos_p
-                };
                 (
                     DevicePtr::from_buf(&mtp.d_tokens),
                     DevicePtr::from_buf(&mtp.d_in_hidden),
-                    pos_p,
-                    rope_pos_p,
+                    DevicePtr::from_buf(&mtp.d_positions),
+                    DevicePtr::from_buf_offset(&mtp.d_round_meta, off.d_rope * 4 + step_off),
                     DevicePtr::from_buf(&mtp.d_slots),
                     DevicePtr::from_buf(&mtp.d_seq_lens),
                     DevicePtr::from_buf_offset(&mtp.d_seq_lens_cb, step_off),

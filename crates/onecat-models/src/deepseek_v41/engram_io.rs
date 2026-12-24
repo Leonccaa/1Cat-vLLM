@@ -20,10 +20,21 @@ pub(super) const DSV41_ENGRAM_CACHE_SIZE: usize = 1 << DSV41_ENGRAM_CACHE_BITS;
 
 /// Locate Engram sidecars shipped with the pack or model (or their `engram/`
 /// subdirectories), with an optional `ONECAT_ENGRAM_DIR` fallback.
+///
+/// `ONECAT_ENGRAM_DISABLE=1` is an explicit refuse-all switch for a stage that must not own
+/// an Engram layer (e.g. PP3 stage 2, layers 28-39): the fallback search below would
+/// otherwise pick up engram files that happen to sit next to the pack or model. A stage
+/// whose layer range does contain an Engram layer fails loudly here instead of reading disk.
 pub(super) fn engram_paths(
     sources: &ModelSources,
     layer: usize,
 ) -> Result<(PathBuf, PathBuf, PathBuf)> {
+    if std::env::var_os("ONECAT_ENGRAM_DISABLE").is_some_and(|v| !v.is_empty() && v != "0") {
+        bail!(
+            "DeepSeek layer {layer} needs the Engram table but ONECAT_ENGRAM_DISABLE is set \
+             (a stage without Engram layers must not load one; check the pipeline layer split)"
+        );
+    }
     let filename = format!("engram-{layer:02}.rows");
     let model = &sources.model_dir;
     let pack = &sources.pack_dir;

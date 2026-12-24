@@ -17,7 +17,6 @@ use onecat_models::HostKvSnapshotBatch;
 use super::{
     ContinuousScheduler,
     hostkv::{SaveKind, SaveRequest},
-    vision_prefix::prefix_key_for_end,
 };
 use crate::request::GenerateRequest;
 
@@ -350,13 +349,11 @@ impl ContinuousScheduler {
         {
             return None;
         }
-        let key = prefix_key_for_end(
+        let key = self.admission_prefix_key(
             &req.prompt_tokens,
             &req.vision_images,
             req.lora_hash(),
-            bs,
-            end,
-            self.mtp_prefix_next,
+            end / bs,
         );
         (key.len() == end / bs && key.as_slice().last() == Some(&hash)).then_some(key)
     }

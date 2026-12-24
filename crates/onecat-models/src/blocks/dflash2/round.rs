@@ -7,12 +7,10 @@ use onecat_ops::mem as ops_mem;
 use onecat_ops::spec as ops_spec;
 use onecat_ops::{Comm, DeviceBuffer, DeviceMutPtr, DevicePtr, GraphCache, OnecatStream, Session};
 
-use crate::blocks::{
-    HybridGdnPool, UnifiedLmHead, sample_qpn8_draft_parallel, should_run_stochastic_draft,
-};
+use crate::blocks::{HybridGdnPool, UnifiedLmHead};
 use crate::{
-    DraftTopKDist, MTP_DRAFT_GRAPH_BASE, MTP_SYNC_GRAPH_BASE, MTP_VERIFY_GRAPH_BASE, MtpRoundInput,
-    MtpSyncInput, spec_graph_key,
+    MTP_DRAFT_GRAPH_BASE, MTP_SYNC_GRAPH_BASE, MTP_VERIFY_GRAPH_BASE, MtpRoundInput, MtpSyncInput,
+    spec_graph_key,
 };
 
 use super::{DFlash2RoundLayout, SharedDFlash2Engine};
@@ -186,61 +184,6 @@ impl SharedDFlash2Engine {
         })
     }
 
-    #[inline]
-    pub fn take_last_draft_dist(&mut self) -> Option<DraftTopKDist> {
-        self.last_draft_dist.take()
-    }
-
-    /// Runs DFlash2 backbone + lossless QPN8 Top-32 stochastic sampling across `actual_b * active_k`
-    /// mask positions, populates `self.d_draft_out_ids` and `self.h_draft_ids`, and records
-    /// `self.last_draft_dist` for exact Leviathan verification in `onecat-engine`.
-    #[allow(clippy::too_many_arguments)]
-    pub fn forward_draft_stochastic(
-        &mut self,
-        sess: &Session,
-        comm: Option<&Comm>,
-        embed_tokens: DevicePtr,
-        lm_head: &UnifiedLmHead,
-        d_block_table: &DeviceBuffer,
-        d_workspace: &DeviceBuffer,
-        round: &MtpRoundInput,
-        layout: DFlash2RoundLayout,
-        stream: OnecatStream,
-    ) -> Result<()> {
-        let mask_hidden = self.forward_draft_backbone(
-            sess,
-            comm,
-            embed_tokens,
-            lm_head,
-            d_block_table,
-            d_workspace,
-            layout.eff_b,
-            layout.active_k,
-            round.max_kv_len,
-            layout.dst_stride as i32,
-            stream,
-        )?;
-        let out_ptr = DeviceMutPtr::from_buf(&self.d_draft_out_ids);
-        let dist = sample_qpn8_draft_parallel(
-            &mut self.stochastic,
-            sess,
-            comm,
-            lm_head,
-            mask_hidden,
-            &round.draft_sampling,
-            layout.actual_b,
-            layout.active_k,
-            lm_head.final_logit_softcapping,
-            out_ptr,
-            stream,
-        )?;
-        let n_drafts = layout.actual_b * layout.active_k;
-        self.h_draft_ids[..n_drafts].copy_from_slice(&dist.draft_tokens[..n_drafts]);
-        self.draft_d2h_pending = false;
-        self.last_draft_dist = Some(dist);
-        Ok(())
-    }
-
     /// Standard single-call host hook: prepares draft metadata, runs DFlash2 parallel draft
     /// (CUDA Graph when Fixed-K + bucketed, eager otherwise — including Dynamic-K), reads drafted
     /// tokens to host, fills the 13-slot Target Verify slab (with optional `HybridGdnPool` 3-in-1
@@ -260,26 +203,11 @@ impl SharedDFlash2Engine {
         d_workspace: &DeviceBuffer,
         stream: OnecatStream,
     ) -> Result<DFlash2RoundLayout> {
-        self.last_draft_dist = None;
         let layout =
             self.prepare_draft_round(sess, graph_cache, round, bucket_size, d_block_table, stream)?;
-        let use_stochastic =
-            should_run_stochastic_draft(round.materialize_logits, &round.draft_sampling, lm_head);
 
         self.spec_timer.mark_start(sess, stream)?;
-        if use_stochastic {
-            self.forward_draft_stochastic(
-                sess,
-                comm,
-                embed_tokens,
-                lm_head,
-                d_block_table,
-                d_workspace,
-                round,
-                layout,
-                stream,
-            )?;
-        } else if layout.use_graph {
+        if layout.use_graph {
             let draft_key = spec_graph_key(
                 MTP_DRAFT_GRAPH_BASE,
                 layout.eff_b,
@@ -304,9 +232,7 @@ impl SharedDFlash2Engine {
         }
         self.spec_timer.mark_after_draft(stream)?;
 
-        if !use_stochastic {
-            self.read_draft_ids_to_host(layout.eff_b, layout.active_k, stream)?;
-        }
+        self.read_draft_ids_to_host(layout.eff_b, layout.active_k, stream)?;
         self.fill_verify_meta_slab(gdn_pool, round, layout, true);
         self.upload_verify_meta_slab(layout.has_rope_delta, stream)?;
         Ok(layout)
@@ -355,28 +281,13 @@ impl SharedDFlash2Engine {
         scatter_in_verify_graph: bool,
         stream: OnecatStream,
     ) -> Result<DFlash2RoundLayout> {
-        self.last_draft_dist = None;
         let layout =
             self.prepare_draft_round(sess, graph_cache, round, bucket_size, d_block_table, stream)?;
-        let use_stochastic =
-            should_run_stochastic_draft(round.materialize_logits, &round.draft_sampling, lm_head);
         let copy_stream = sess.copy_stream();
 
         self.ver_meta_safe_ev.record(stream)?;
         self.spec_timer.mark_start(sess, stream)?;
-        if use_stochastic {
-            self.forward_draft_stochastic(
-                sess,
-                comm,
-                embed_tokens,
-                lm_head,
-                d_block_table,
-                d_workspace,
-                round,
-                layout,
-                stream,
-            )?;
-        } else if layout.use_graph {
+        if layout.use_graph {
             let draft_key = spec_graph_key(
                 MTP_DRAFT_GRAPH_BASE,
                 layout.eff_b,
@@ -400,12 +311,10 @@ impl SharedDFlash2Engine {
             )?;
         }
         self.spec_timer.mark_after_draft(stream)?;
-        if !use_stochastic {
-            self.draft_ids_ready_ev.record(stream)?;
-        }
+        self.draft_ids_ready_ev.record(stream)?;
 
         // Build verify metadata on CPU while GPU executes Draft (j = 1..k1 tokens scattered on GPU).
-        self.fill_verify_meta_slab(gdn_pool, round, layout, use_stochastic);
+        self.fill_verify_meta_slab(gdn_pool, round, layout, false);
 
         // Upload `d_ver_meta_slab` on `copy_stream` once prior round's MTP_SYNC finishes reading it.
         ops_mem::stream_wait_event(copy_stream, &self.ver_meta_safe_ev)?;
@@ -419,13 +328,11 @@ impl SharedDFlash2Engine {
         }
 
         // Overlap D2H readback of drafted token IDs on `copy_stream` behind 64-layer Target Verify.
-        if !use_stochastic {
-            ops_mem::stream_wait_event(copy_stream, &self.draft_ids_ready_ev)?;
-            let draft_count = layout.actual_b * layout.active_k;
-            self.d_draft_out_ids
-                .copy_to_host_slice(&mut self.h_draft_ids[..draft_count], copy_stream)?;
-            self.draft_d2h_pending = true;
-        }
+        ops_mem::stream_wait_event(copy_stream, &self.draft_ids_ready_ev)?;
+        let draft_count = layout.actual_b * layout.active_k;
+        self.d_draft_out_ids
+            .copy_to_host_slice(&mut self.h_draft_ids[..draft_count], copy_stream)?;
+        self.draft_d2h_pending = true;
         Ok(layout)
     }
 
