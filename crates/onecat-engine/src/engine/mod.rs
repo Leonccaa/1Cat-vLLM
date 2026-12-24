@@ -447,6 +447,10 @@ impl OnecatEngine {
             prefill_lane: plan.prefill_lane.enabled.then(|| plan.prefill_lane.clone()),
             scheduler_policy: plan.scheduler,
         };
+        let split_saves_override = reports
+            .iter()
+            .filter_map(|r| r.max_rows_after_saved_state)
+            .min();
         let mut scheduler = sched_cfg
             .build_tiered(
                 usable_kv_blocks,
@@ -464,6 +468,9 @@ impl OnecatEngine {
             .with_l2_state_cache(l2_state_slots)
             .with_mtp_prefix_next(model_cfg.family.uses_shifted_mtp_prefix(Some(&plan.accel)))
             .with_captured_spec_ks(captured_spec_ks);
+        if let Some(max_rows) = split_saves_override {
+            scheduler = scheduler.with_split_saves(max_rows);
+        }
 
         hostkv_progress::configure(&mut scheduler, &reports, lane_pool.is_some())?;
         shared.stats.write().hostkv = scheduler.hostkv_stats();

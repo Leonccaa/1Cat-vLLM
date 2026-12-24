@@ -1,7 +1,6 @@
 // SPDX-License-Identifier: LicenseRef-MITNC-1.0
 // Copyright (c) 2025-2026 1CatAI and contributors
 
-use super::single_node_control::execute_sleep_workers;
 use super::types::{
     RankInitReport, SchedulerRebuildConfig, WorkerCmd, WorkerResult, intersect_captured_spec_ks,
 };
@@ -10,6 +9,34 @@ use anyhow::{Result, bail};
 use onecat_plan::SpecAccelPolicy;
 use std::sync::mpsc as std_mpsc;
 use std::time::Instant;
+
+pub(super) fn execute_sleep_workers(
+    worker_txs: &[std_mpsc::Sender<WorkerCmd>],
+    worker_done_rxs: &[std_mpsc::Receiver<Result<WorkerResult>>],
+) -> Result<(u64, u64)> {
+    for tx in worker_txs {
+        if tx.send(WorkerCmd::Sleep).is_err() {
+            bail!("rank worker channel closed during Sleep");
+        }
+    }
+    let mut total_freed = 0u64;
+    let mut total_remaining = 0u64;
+    for (rank, rx) in worker_done_rxs.iter().enumerate() {
+        match rx.recv() {
+            Ok(Ok(WorkerResult::Slept {
+                freed_vram_bytes,
+                remaining_vram_bytes,
+            })) => {
+                total_freed = total_freed.saturating_add(freed_vram_bytes);
+                total_remaining = total_remaining.saturating_add(remaining_vram_bytes);
+            }
+            Ok(Ok(_)) => bail!("unexpected WorkerResult variant from rank {rank} during Sleep"),
+            Ok(Err(e)) => bail!("rank {rank} failed to sleep: {e}"),
+            Err(_) => bail!("rank {rank} worker channel closed during Sleep"),
+        }
+    }
+    Ok((total_freed, total_remaining))
+}
 
 pub(super) fn execute_wake_workers(
     worker_txs: &[std_mpsc::Sender<WorkerCmd>],
@@ -119,6 +146,11 @@ pub(super) fn apply_wake_reports(
             super::host_kv_slab::hicache_per_rank_bytes(sched_cfg.hicache_cpu_gb, sched_cfg.tp_size)
         });
     let l2_state_slots = reports.iter().map(|r| r.l2_state_slots).min().unwrap_or(0);
+    let split_saves = reports
+        .iter()
+        .filter_map(|r| r.max_rows_after_saved_state)
+        .min()
+        .unwrap_or_else(|| sched_cfg.model_family.max_rows_after_saved_state());
     let mut rebuilt = sched_cfg
         .build_tiered(
             kv_blocks,
@@ -132,6 +164,7 @@ pub(super) fn apply_wake_reports(
             kv_host_bpb,
             gdn_host_bps,
         )
+        .with_split_saves(split_saves)
         .with_hostkv_main_window(r0.history.map(|c| c.main_window))
         .with_l2_state_cache(l2_state_slots)
         .with_ngram_prefix_seed(uses_ngram && active_mtp > 0)

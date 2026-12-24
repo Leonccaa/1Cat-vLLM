@@ -213,8 +213,13 @@ impl SchedulerRebuildConfig {
         if allow_prefix_reuse && self.has_gdn && num_gdn_prefix_slots > 0 {
             let policy = SparseCheckpointPolicy::sparse_default()
                 .with_retention_interval(DEFAULT_HYBRID_RETENTION_INTERVAL_TOKENS);
+            let pure_swa = self.model_family.snapshots_window_at_request_end();
             scheduler = scheduler
-                .with_hybrid_prefix_cache(gdn_prefix_slot_start, num_gdn_prefix_slots)
+                .with_hybrid_prefix_cache_kind(
+                    gdn_prefix_slot_start,
+                    num_gdn_prefix_slots,
+                    pure_swa,
+                )
                 .with_tail_snapshots(self.model_family.snapshots_window_at_request_end())
                 .with_split_saves(self.model_family.max_rows_after_saved_state())
                 .with_sparse_checkpoint_policy(policy);
@@ -326,6 +331,39 @@ pub(super) fn effective_prefix_hicache_bytes(
     }
 }
 
+/// Host buffer for one L2 HiCache GDN/SWA state snapshot: prefers pinned RAM and degrades
+/// gracefully to pageable host RAM if mid-inference `cudaHostAlloc` hits `RLIMIT_MEMLOCK`.
+enum HostSlotBuf {
+    Pinned(PinnedBuf<u8>),
+    Pageable(Vec<u8>),
+}
+
+impl HostSlotBuf {
+    #[inline]
+    fn as_host_mut_ptr(&mut self) -> HostMutPtr {
+        match self {
+            Self::Pinned(b) => b.as_host_mut_ptr(),
+            Self::Pageable(v) => HostMutPtr::from_mut_slice(v),
+        }
+    }
+
+    #[inline]
+    fn as_host_ptr(&self) -> HostPtr {
+        match self {
+            Self::Pinned(b) => b.as_host_ptr(),
+            Self::Pageable(v) => HostPtr::from_slice(v),
+        }
+    }
+
+    #[inline]
+    fn as_mut_slice(&mut self) -> &mut [u8] {
+        match self {
+            Self::Pinned(b) => b,
+            Self::Pageable(v) => v,
+        }
+    }
+}
+
 /// Per-rank pinned CPU host slab & dedicated async DMA stream for batched `page_first` L2 HiCache.
 pub(super) struct RankHiCacheHost {
     kv_slab: Arc<PinnedBuf<u8>>,
@@ -336,9 +374,9 @@ pub(super) struct RankHiCacheHost {
     replica_group_size: usize,
     is_replica_leader: bool,
     slot_hashes: HashMap<usize, u64>,
-    gdn_bufs: HashMap<usize, PinnedBuf<u8>>,
+    gdn_bufs: HashMap<usize, HostSlotBuf>,
     gdn_buf_order: VecDeque<usize>,
-    gdn_free_bufs: Vec<PinnedBuf<u8>>,
+    gdn_free_bufs: Vec<HostSlotBuf>,
     dma_stream: Stream,
     compute_ready_ev: Event,
     dma_done_ev: Event,
@@ -431,11 +469,6 @@ impl RankHiCacheHost {
         }))
     }
 
-    #[inline]
-    pub(super) fn replica_group_size(&self) -> usize {
-        self.replica_group_size
-    }
-
     /// True if capturing `src_state_slab_slot` snapshots may invoke `cudaHostAlloc` (`PinnedBuf`).
     pub(super) fn needs_state_slab_capture_alloc(&self, evict_ops: &[HiCacheEvictOp]) -> bool {
         if self.gdn_slot_bytes == 0 || !self.gdn_free_bufs.is_empty() {
@@ -448,7 +481,20 @@ impl RankHiCacheHost {
         })
     }
 
-    fn alloc_or_reuse_gdn_buf(&mut self, l2_slot_id: usize) -> Result<&mut PinnedBuf<u8>> {
+    fn apply_gdn_drops(&mut self, evict_ops: &[HiCacheEvictOp]) {
+        for op in evict_ops {
+            if op.l1_block_id == onecat_kv::HICACHE_DROP_GDN_ONLY_L1_BLOCK {
+                self.gdn_buf_order.retain(|&s| s != op.l2_slot_id);
+                if let Some(old) = self.gdn_bufs.remove(&op.l2_slot_id)
+                    && self.gdn_free_bufs.len() < MAX_RECYCLED_GDN_HOST_BUFS
+                {
+                    self.gdn_free_bufs.push(old);
+                }
+            }
+        }
+    }
+
+    fn alloc_or_reuse_gdn_buf(&mut self, l2_slot_id: usize) -> Result<&mut HostSlotBuf> {
         if !self.gdn_bufs.contains_key(&l2_slot_id) {
             if self.gdn_bufs.len() >= self.max_gdn_host_bufs {
                 while let Some(oldest_slot) = self.gdn_buf_order.pop_front() {
@@ -460,9 +506,20 @@ impl RankHiCacheHost {
             }
             let fresh = match self.gdn_free_bufs.pop() {
                 Some(b) => b,
-                None => PinnedBuf::zeroed(self.gdn_slot_bytes)?,
+                None => match PinnedBuf::zeroed(self.gdn_slot_bytes) {
+                    Ok(b) => HostSlotBuf::Pinned(b),
+                    Err(e) => {
+                        tracing::warn!(
+                            slot_mb = self.gdn_slot_bytes / (1024 * 1024),
+                            error = %e,
+                            "RankHiCacheHost GDN pinned alloc failed (check ulimit -l); degrading slot to pageable host RAM"
+                        );
+                        HostSlotBuf::Pageable(vec![0u8; self.gdn_slot_bytes])
+                    }
+                },
             };
             self.gdn_bufs.insert(l2_slot_id, fresh);
+            self.gdn_buf_order.retain(|&s| s != l2_slot_id);
             self.gdn_buf_order.push_back(l2_slot_id);
         }
         self.gdn_bufs
@@ -484,6 +541,7 @@ impl RankHiCacheHost {
         // Finish any prior async D2H into `state_slab` and any prior H2D reading recycled `gdn_bufs`.
         state_slab.sync_stream()?;
         self.dma_stream.sync()?;
+        self.apply_gdn_drops(evict_ops);
         let slot_bytes = self.gdn_slot_bytes;
         for op in evict_ops {
             let Some(slab_slot) = op.src_state_slab_slot else {
@@ -497,7 +555,7 @@ impl RankHiCacheHost {
                 );
             }
             let buf = self.alloc_or_reuse_gdn_buf(op.l2_slot_id)?;
-            state_slab.copy_slot_to_slice(slab_slot, &mut buf[..slot_bytes])?;
+            state_slab.copy_slot_to_slice(slab_slot, &mut buf.as_mut_slice()[..slot_bytes])?;
             self.slot_hashes.insert(op.l2_slot_id, op.block_hash);
         }
         Ok(())
@@ -517,11 +575,18 @@ impl RankHiCacheHost {
         ops_mem::event_record(&self.compute_ready_ev, compute_stream)?;
         ops_mem::stream_wait_event(dma_raw, &self.compute_ready_ev)?;
 
+        // 0. Apply scheduler-driven host GDN snapshot drop directives first so recycled buffers
+        //    stay 1:1 synchronized with `L2HostHiCache::enforce_gdn_snapshot_cap`.
+        self.apply_gdn_drops(evict_ops);
+
         // 1. Batch all L1 -> L2 KV evictions into ONE GPU `page_first` gather + coalesced DMA.
         //    When TP ranks share a deduplicated `kv_replica_group` host slab, only the group
         //    leader executes the D2H write, cutting redundant PCIe traffic by 2x-4x.
         let mut kv_evict_batch: Vec<(usize, HostMutPtr)> = Vec::with_capacity(evict_ops.len());
         for op in evict_ops {
+            if op.l1_block_id == onecat_kv::HICACHE_DROP_GDN_ONLY_L1_BLOCK {
+                continue;
+            }
             if op.l2_slot_id >= self.max_slots {
                 bail!(
                     "HiCache evict l2_slot_id {} >= max_slots {}",
@@ -547,6 +612,9 @@ impl RankHiCacheHost {
 
         // 2. Evict any hybrid GDN/QSA-ring/PLE checkpoint slots (per-rank sharded state).
         for op in evict_ops {
+            if op.l1_block_id == onecat_kv::HICACHE_DROP_GDN_ONLY_L1_BLOCK {
+                continue;
+            }
             let prev_hash = self.slot_hashes.get(&op.l2_slot_id).copied();
             if op.src_state_slab_slot.is_some() {
                 // Already captured host-to-host from `HostStateSlab` before demotes overwrote it.
@@ -563,11 +631,13 @@ impl RankHiCacheHost {
                     dma_raw,
                     &self.dma_done_ev,
                 )?;
-            } else if should_clear_gdn_buf_on_evict(prev_hash, op.block_hash)
-                && let Some(old) = self.gdn_bufs.remove(&op.l2_slot_id)
-                && self.gdn_free_bufs.len() < MAX_RECYCLED_GDN_HOST_BUFS
-            {
-                self.gdn_free_bufs.push(old);
+            } else if should_clear_gdn_buf_on_evict(prev_hash, op.block_hash) {
+                self.gdn_buf_order.retain(|&s| s != op.l2_slot_id);
+                if let Some(old) = self.gdn_bufs.remove(&op.l2_slot_id)
+                    && self.gdn_free_bufs.len() < MAX_RECYCLED_GDN_HOST_BUFS
+                {
+                    self.gdn_free_bufs.push(old);
+                }
             }
             self.slot_hashes.insert(op.l2_slot_id, op.block_hash);
         }

@@ -1109,13 +1109,14 @@ OnecatStatus p2p_all_reduce_non_p2p_fallback(OnecatComm comm,
     g.fallback_stage_bytes[self] = stacked_bytes;
   }
 
-  const uint64_t gen0 = g.fallback_barrier.arrive_and_wait(W);
+  uint64_t gen0 = 0;
+  if (!g.fallback_barrier.arrive_and_wait(W, &gen0)) return ONECAT_ERR_COMM;
   const int ev_slot = static_cast<int>(gen0 & 1u);
 
   g.fallback_src_ptrs[self] = send_buf;
   ONECAT_CUDA_CHECK(
       cudaEventRecord(g.fallback_ready_ev[ev_slot][self], cu_stream));
-  (void)g.fallback_barrier.arrive_and_wait(W);
+  if (!g.fallback_barrier.arrive_and_wait(W)) return ONECAT_ERR_COMM;
 
   uint8_t* dst_stack = static_cast<uint8_t*>(g.fallback_stage[self]);
   for (int32_t p = 0; p < W; ++p) {
@@ -1133,7 +1134,7 @@ OnecatStatus p2p_all_reduce_non_p2p_fallback(OnecatComm comm,
   }
   ONECAT_CUDA_CHECK(
       cudaEventRecord(g.fallback_done_ev[ev_slot][self], cu_stream));
-  (void)g.fallback_barrier.arrive_and_wait(W);
+  if (!g.fallback_barrier.arrive_and_wait(W)) return ONECAT_ERR_COMM;
 
   for (int32_t p = 0; p < W; ++p) {
     if (p != self) {
@@ -1387,10 +1388,12 @@ OnecatStatus p2p_all_gather(OnecatComm comm, const void* send_buf,
         p2p_bridge8_all_gather(comm, send_buf, recv_buf, slice_bytes, stream);
     if (bst != ONECAT_ERR_UNSUPPORTED) return bst;
   }
-  const int ev_slot = static_cast<int>(g.gather_barrier.arrive_and_wait(W) & 1u);
+  uint64_t ggen = 0;
+  if (!g.gather_barrier.arrive_and_wait(W, &ggen)) return ONECAT_ERR_COMM;
+  const int ev_slot = static_cast<int>(ggen & 1u);
   g.gather_send_ptrs[self] = send_buf;
   ONECAT_CUDA_CHECK(cudaEventRecord(g.gather_ready_ev[ev_slot][self], cu_stream));
-  (void)g.gather_barrier.arrive_and_wait(W);
+  if (!g.gather_barrier.arrive_and_wait(W)) return ONECAT_ERR_COMM;
   uint8_t* dst_base = static_cast<uint8_t*>(recv_buf);
   for (int32_t p = 0; p < W; ++p) {
     uint8_t* dst_slice = dst_base + static_cast<size_t>(p) * slice_bytes;
@@ -1404,7 +1407,7 @@ OnecatStatus p2p_all_gather(OnecatComm comm, const void* send_buf,
     }
   }
   ONECAT_CUDA_CHECK(cudaEventRecord(g.gather_done_ev[ev_slot][self], cu_stream));
-  (void)g.gather_barrier.arrive_and_wait(W);
+  if (!g.gather_barrier.arrive_and_wait(W)) return ONECAT_ERR_COMM;
   for (int32_t p = 0; p < W; ++p)
     if (p != self) ONECAT_CUDA_CHECK(cudaStreamWaitEvent(cu_stream, g.gather_done_ev[ev_slot][p], 0));
   return ONECAT_OK;

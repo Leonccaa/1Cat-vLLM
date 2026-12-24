@@ -367,11 +367,18 @@ impl ContinuousScheduler {
         self.promote_prefix_leader_followers(req_id);
     }
 
-    fn rollback_lane_prefix(&mut self, seq_id: u64, restore: Option<(i32, u64)>) {
+    fn rollback_lane_prefix(
+        &mut self,
+        seq_id: u64,
+        restore: Option<(i32, u64)>,
+        cached_tokens: usize,
+        prompt_len: usize,
+    ) {
         self.kv_pool.free_sequence(seq_id);
         if let Some((_, pin_hash)) = restore {
             self.unpin_hybrid_hash(pin_hash);
         }
+        self.rollback_prefix_lookup_stats(cached_tokens, prompt_len);
     }
 
     fn lane_prefix_fits(
@@ -385,6 +392,12 @@ impl ContinuousScheduler {
             return false;
         }
         let (toks, imgs, tenant) = (&req.prompt_tokens, &req.vision_images, req.lora_hash());
+        // Prompts requiring Premix CPU L2 state promotion MUST run on Main Path where
+        // `execute_state_l2_promotes_lockstep` materializes the promoted GPU slot before
+        // `restore_gdn_copies` reads it.
+        if self.allow_prefix_reuse && self.has_l2_state_hit_beyond_l1(toks, imgs, tenant) {
+            return false;
+        }
         let (cached_blocks, newly_pinned) = if !self.allow_prefix_reuse {
             (0, 0)
         } else if self.kv_pool.has_hicache() {
@@ -513,13 +526,23 @@ impl ContinuousScheduler {
                     .ensure_kv_slots(seq_id, pfx.cached_tokens, need_tokens)
                     .is_err()
             {
-                self.rollback_lane_prefix(seq_id, pfx.pending_gdn_restore);
+                self.rollback_lane_prefix(
+                    seq_id,
+                    pfx.pending_gdn_restore,
+                    pfx.cached_tokens,
+                    prompt_len,
+                );
                 self.waiting.insert(idx, entry);
                 idx += 1;
                 continue;
             }
             let Some(gdn_slot) = self.free_gdn_slots.pop_front() else {
-                self.rollback_lane_prefix(seq_id, pfx.pending_gdn_restore);
+                self.rollback_lane_prefix(
+                    seq_id,
+                    pfx.pending_gdn_restore,
+                    pfx.cached_tokens,
+                    prompt_len,
+                );
                 self.waiting.insert(idx, entry);
                 break;
             };
@@ -677,12 +700,21 @@ impl ContinuousScheduler {
                     .jobs
                     .iter()
                     .any(|j| j.in_flight_gdn_save.is_some_and(|(_, _, h, _)| h == bh));
+                let has_l2_offload = self.l2_state_cache.is_some() || self.kv_pool.has_hicache();
                 if !already_in_flight && let Some(ref mut hc) = self.hybrid_cache {
                     if hc.contains(bh) {
                         hc.touch(bh);
-                    } else if let Some(dst_prefix_slot) = hc.alloc_checkpoint_slot_with_tier(tier) {
+                    } else if (!has_l2_offload || hc.free_gdn_slots() > 0)
+                        && let Some(dst_prefix_slot) = hc.alloc_checkpoint_slot_with_tier(tier)
+                    {
+                        // When L2 offload is active, Prefill Lane only consumes uncontested free
+                        // slots so it never triggers destructive `allow_l2_offload=false` eviction
+                        // or races with Main Path L2 demote/evict reads on an evicted slot.
                         save_gdn_copies.push((src_gdn_slot, dst_prefix_slot));
                         planned_gdn_save = Some((end, dst_prefix_slot, bh, tier));
+                        if !has_l2_offload {
+                            self.sync_state_unit_evictions(false);
+                        }
                     } else if self.hostkv.is_some() {
                         let job = &self.lane.jobs[chosen_idx];
                         if self
@@ -693,7 +725,6 @@ impl ContinuousScheduler {
                         }
                     }
                 }
-                self.sync_state_unit_evictions(false);
             }
         }
 

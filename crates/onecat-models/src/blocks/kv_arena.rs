@@ -85,6 +85,89 @@ macro_rules! delegate_kv_arena_hicache {
             self.$($field).+.prefetch_blocks_batch_from_host_async(ops, dma_stream, done_event)
         }
     };
+    ($($field:ident).+; draft_bytes = |$tb:ident| $db:expr, draft_evict = |$te:ident, $be:ident, $dst:ident, $ste:ident| $de:expr, draft_prefetch = |$tp:ident, $src:ident, $bp:ident, $stp:ident| $dp:expr, extra_init = |$ti:ident, $si:ident, $sti:ident| $extra:expr) => {
+        #[inline]
+        fn kv_host_bytes_per_block(&self) -> usize {
+            let $tb = self;
+            let draft_b: usize = $db;
+            self.$($field).+.host_bytes_per_block().saturating_add(draft_b)
+        }
+        fn init_hicache_packer(
+            &mut self,
+            sess: &onecat_ops::Session,
+            stream: onecat_ops::OnecatStream,
+        ) -> anyhow::Result<()> {
+            self.$($field).+.init_page_first_packer(sess, stream)?;
+            let $ti = &*self;
+            let $si = sess;
+            let $sti = stream;
+            $extra
+        }
+        fn evict_kv_block_to_host_async(
+            &self,
+            block_id: usize,
+            dst_host_buf: onecat_ops::HostMutPtr,
+            dma_stream: onecat_ops::OnecatStream,
+            done_event: &onecat_ops::Event,
+        ) -> anyhow::Result<usize> {
+            self.evict_kv_blocks_batch_to_host_async(&[(block_id, dst_host_buf)], dma_stream, done_event)
+        }
+        fn prefetch_kv_block_from_host_async(
+            &self,
+            src_host_buf: onecat_ops::HostPtr,
+            block_id: usize,
+            dma_stream: onecat_ops::OnecatStream,
+            done_event: &onecat_ops::Event,
+        ) -> anyhow::Result<usize> {
+            self.prefetch_kv_blocks_batch_from_host_async(&[(src_host_buf, block_id)], dma_stream, done_event)
+        }
+        fn evict_kv_blocks_batch_to_host_async(
+            &self,
+            ops: &[(usize, onecat_ops::HostMutPtr)],
+            dma_stream: onecat_ops::OnecatStream,
+            done_event: &onecat_ops::Event,
+        ) -> anyhow::Result<usize> {
+            let mut total = self.$($field).+.evict_blocks_batch_to_host_async(ops, dma_stream, done_event)?;
+            let $tb = self;
+            let draft_b: usize = $db;
+            if draft_b > 0 {
+                let base_off = self.$($field).+.host_bytes_per_block();
+                let $te = self;
+                let $ste = dma_stream;
+                for &(block_id, dst_host_buf) in ops {
+                    let $be = block_id;
+                    let $dst = dst_host_buf.byte_add(base_off);
+                    let added: usize = $de?;
+                    total += added;
+                }
+                onecat_ops::mem::event_record(done_event, dma_stream)?;
+            }
+            Ok(total)
+        }
+        fn prefetch_kv_blocks_batch_from_host_async(
+            &self,
+            ops: &[(onecat_ops::HostPtr, usize)],
+            dma_stream: onecat_ops::OnecatStream,
+            done_event: &onecat_ops::Event,
+        ) -> anyhow::Result<usize> {
+            let mut total = self.$($field).+.prefetch_blocks_batch_from_host_async(ops, dma_stream, done_event)?;
+            let $tb = self;
+            let draft_b: usize = $db;
+            if draft_b > 0 {
+                let base_off = self.$($field).+.host_bytes_per_block();
+                let $tp = self;
+                let $stp = dma_stream;
+                for &(src_host_buf, block_id) in ops {
+                    let $src = src_host_buf.byte_add(base_off);
+                    let $bp = block_id;
+                    let added: usize = $dp?;
+                    total += added;
+                }
+                onecat_ops::mem::event_record(done_event, dma_stream)?;
+            }
+            Ok(total)
+        }
+    };
 }
 
 /// Device storage for one full-attention layer's paged K/V cache (and optional quant scales).
@@ -147,6 +230,111 @@ impl KvLayerStorage {
         self.v_scales
             .as_ref()
             .map_or(ptr::null_mut(), DeviceBuffer::as_mut_ptr)
+    }
+
+    /// Host byte footprint for one physical KV block in this single-layer storage (K+V + scales).
+    #[inline]
+    pub fn host_bytes_per_block(&self, data_bytes: usize, scale_bytes: usize) -> usize {
+        let sc = if self.k_scales.is_some() && self.v_scales.is_some() {
+            scale_bytes
+        } else {
+            0
+        };
+        2usize.saturating_mul(data_bytes.saturating_add(sc))
+    }
+
+    /// Asynchronously copies one physical KV block from this single-layer storage to host.
+    pub fn evict_block_to_host_async(
+        &self,
+        block_id: usize,
+        data_bytes: usize,
+        scale_bytes: usize,
+        dst_host_buf: HostMutPtr,
+        dma_stream: OnecatStream,
+    ) -> Result<usize> {
+        let data_off = block_id * data_bytes;
+        let mut host_off = 0usize;
+        ops_mem::memcpy_d2h_host_async(
+            dst_host_buf.byte_add(host_off),
+            DevicePtr::from_buf_offset(&self.k_cache, data_off),
+            data_bytes,
+            dma_stream,
+        )?;
+        host_off += data_bytes;
+        ops_mem::memcpy_d2h_host_async(
+            dst_host_buf.byte_add(host_off),
+            DevicePtr::from_buf_offset(&self.v_cache, data_off),
+            data_bytes,
+            dma_stream,
+        )?;
+        host_off += data_bytes;
+        if scale_bytes > 0
+            && let (Some(ks), Some(vs)) = (&self.k_scales, &self.v_scales)
+        {
+            let scale_off = block_id * scale_bytes;
+            ops_mem::memcpy_d2h_host_async(
+                dst_host_buf.byte_add(host_off),
+                DevicePtr::from_buf_offset(ks, scale_off),
+                scale_bytes,
+                dma_stream,
+            )?;
+            host_off += scale_bytes;
+            ops_mem::memcpy_d2h_host_async(
+                dst_host_buf.byte_add(host_off),
+                DevicePtr::from_buf_offset(vs, scale_off),
+                scale_bytes,
+                dma_stream,
+            )?;
+            host_off += scale_bytes;
+        }
+        Ok(host_off)
+    }
+
+    /// Asynchronously restores one physical KV block into this single-layer storage from host.
+    pub fn prefetch_block_from_host_async(
+        &self,
+        src_host_buf: HostPtr,
+        block_id: usize,
+        data_bytes: usize,
+        scale_bytes: usize,
+        dma_stream: OnecatStream,
+    ) -> Result<usize> {
+        let data_off = block_id * data_bytes;
+        let mut host_off = 0usize;
+        ops_mem::memcpy_h2d_host_async(
+            DeviceMutPtr::from_buf_offset(&self.k_cache, data_off),
+            src_host_buf.byte_add(host_off),
+            data_bytes,
+            dma_stream,
+        )?;
+        host_off += data_bytes;
+        ops_mem::memcpy_h2d_host_async(
+            DeviceMutPtr::from_buf_offset(&self.v_cache, data_off),
+            src_host_buf.byte_add(host_off),
+            data_bytes,
+            dma_stream,
+        )?;
+        host_off += data_bytes;
+        if scale_bytes > 0
+            && let (Some(ks), Some(vs)) = (&self.k_scales, &self.v_scales)
+        {
+            let scale_off = block_id * scale_bytes;
+            ops_mem::memcpy_h2d_host_async(
+                DeviceMutPtr::from_buf_offset(ks, scale_off),
+                src_host_buf.byte_add(host_off),
+                scale_bytes,
+                dma_stream,
+            )?;
+            host_off += scale_bytes;
+            ops_mem::memcpy_h2d_host_async(
+                DeviceMutPtr::from_buf_offset(vs, scale_off),
+                src_host_buf.byte_add(host_off),
+                scale_bytes,
+                dma_stream,
+            )?;
+            host_off += scale_bytes;
+        }
+        Ok(host_off)
     }
 }
 

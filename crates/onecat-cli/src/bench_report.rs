@@ -97,7 +97,7 @@ pub(crate) fn format_kv_startup_lines(kv: &ResidentKvSummary) -> (String, String
         kv.planned_kv_blocks,
         kv.planned_kv_capacity_tokens,
     );
-    let gdn_note = if kv.usable_gdn_slots > 0 {
+    let gdn_note = if kv.has_recurrent_prefix_state {
         format!(
             " prefix_gdn_slots={} warm_prefix_streams={} (limited_by={})",
             kv.prefix_gdn_slots,

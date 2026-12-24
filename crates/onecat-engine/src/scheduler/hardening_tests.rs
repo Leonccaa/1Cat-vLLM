@@ -235,10 +235,8 @@ fn p0_3_hybrid_partial_l2_restore_never_resets_gdn_mid_prompt() {
         sched.commit_step(&s, &vec![6; n], &tok);
     }
 
-    // Exercise the partial L2 hybrid fallback: a 2-slot L2 cache holds [h0, h1] (GDN on h1)
-    // while L1 holds 3 evictable filler blocks + 1 free unhashed block. Restoring h0 consumes
-    // the free unhashed block and pins h0, then restoring h1 evicts a filler block into 2-slot L2
-    // which evicts unpinned h1 before plan_prefetch(h1), yielding m.cached_blocks == 1 < 2!
+    // 1. Candidate pinning prevents L2 self-eviction: a 2-slot L2 holding [h0, h1] (GDN on h1)
+    //    pins both candidates across L1 allocation so evicting a filler block cannot clobber h1.
     let mut kv2 = PagedKvPool::new(4, 4, true);
     kv2.enable_hicache(2 * bpb, bpb);
     let mut sched2 = ContinuousScheduler::new(kv2, 8, 2, 32, 128, true, 0, 0, vec![127])
@@ -258,8 +256,6 @@ fn p0_3_hybrid_partial_l2_restore_never_resets_gdn_mid_prompt() {
         let n = s.seqs.len();
         sched2.commit_step(&s, &vec![5; n], &tok);
     }
-    // Evict both blocks of p_a into the 2-slot L2 cache using a 13-token filler (4 blocks:
-    // 3 full cached blocks + 1 partial block that frees back as 1 unhashed L1 block on finish).
     let (rf, _rxf) = make_req(
         11,
         (400..413).collect(),
@@ -278,18 +274,50 @@ fn p0_3_hybrid_partial_l2_restore_never_resets_gdn_mid_prompt() {
     p_a2.extend_from_slice(&[20, 21]);
     let plan = sched2.register_admitted_prefix(12, &p_a2, &[], 0).unwrap();
     assert!(
-        plan.needs_gdn_reset,
+        !plan.needs_gdn_reset && plan.cached_tokens == 8 && plan.pending_gdn_restore.is_some(),
+        "candidate pinning must keep h1 alive in 2-slot L2 and restore full [h0, h1] cleanly"
+    );
+    if let Some((_, pin_hash)) = plan.pending_gdn_restore {
+        sched2.unpin_hybrid_hash(pin_hash);
+    }
+    sched2.kv_pool.free_sequence(12);
+    sched2.pending_hicache_prefetch.clear();
+
+    // 2. Evict [h0, h1] back into L2, then hold 2 of 4 L1 blocks with active seq 13 so L1 free
+    //    capacity cannot hold both L2 blocks + 1 tail. Atomic rollback must leave GDN reset, 0
+    //    cached tokens, and ZERO dangling prefetch ops!
+    let (rf2, _rxf2) = make_req(
+        13,
+        (600..613).collect(),
+        SamplingParams {
+            max_tokens: 1,
+            ..SamplingParams::default()
+        },
+        None,
+    );
+    sched2.enqueue(rf2);
+    while let Some(ScheduledWork::Standard(s)) = sched2.schedule_next() {
+        let n = s.seqs.len();
+        sched2.commit_step(&s, &vec![6; n], &tok);
+    }
+    sched2
+        .kv_pool
+        .register_sequence(14, &[900, 901, 902, 903, 904], false)
+        .unwrap();
+    sched2.kv_pool.append_slots(14, 5).unwrap();
+    let plan_partial = sched2.register_admitted_prefix(15, &p_a2, &[], 0).unwrap();
+    assert!(
+        plan_partial.needs_gdn_reset,
         "partial L2 restore without L1 checkpoint must fall back to GDN reset"
     );
     assert_eq!(
-        plan.cached_tokens, 0,
+        plan_partial.cached_tokens, 0,
         "Invariant violation: needs_gdn_reset == true MUST imply cached_tokens == 0"
     );
-    assert!(plan.pending_gdn_restore.is_none());
-    assert_eq!(sched2.pending_hicache_prefetch.len(), 1);
-    assert_eq!(
-        sched2.pending_hicache_prefetch[0].dst_gdn_snapshot_slot,
-        None
+    assert!(plan_partial.pending_gdn_restore.is_none());
+    assert!(
+        sched2.pending_hicache_prefetch.is_empty(),
+        "atomic rollback must leave zero dangling prefetch ops"
     );
     // Verify the full scheduler run on sched (regular L2 hit) also upholds the invariant.
     let mut p_check: Vec<i32> = (1..=12).collect();

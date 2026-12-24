@@ -1,6 +1,5 @@
 // SPDX-License-Identifier: LicenseRef-MITNC-1.0
 // Copyright (c) 2025-2026 1CatAI and contributors
-// 1Cat-vLLM 2.0.0 — Unit tests for Single-Node TP async overlap coordinator loop & Sleep/Wake.
 use std::sync::atomic::{AtomicBool, AtomicUsize};
 use std::thread;
 
@@ -70,6 +69,7 @@ pub(super) fn mock_wake_report(rank: usize) -> RankInitReport {
         gdn_host_bytes_per_slot: 0,
         prefix_hicache_bytes_per_rank: 0,
         l2_state_slots: 0,
+        max_rows_after_saved_state: None,
         supports_embeddings: true,
         has_vision_tower: false,
     }

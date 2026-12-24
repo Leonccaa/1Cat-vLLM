@@ -426,6 +426,187 @@ impl DFlash2Shared {
     }
 }
 
+/// Per-block byte strides `(data_per_block, scale_per_block)` for one paged DFlash2 K or V buffer.
+#[inline]
+pub fn dflash2_paged_kv_block_strides(
+    block_size: usize,
+    local_kv_heads: usize,
+    head_dim: usize,
+    kv_codec: onecat_plan::KvCodecKind,
+) -> (usize, usize) {
+    let data = (block_size * local_kv_heads * head_dim * kv_codec.bytes_per_elem_x2()) / 2;
+    let scale = if kv_codec.has_scales() {
+        block_size * local_kv_heads * std::mem::size_of::<f32>()
+    } else {
+        0
+    };
+    (data, scale)
+}
+
+/// Copies one paged physical KV block across all DFlash2 draft layers (K + V + optional scales)
+/// from GPU into `dst_host_buf` on `dma_stream`.
+#[allow(clippy::too_many_arguments)]
+pub fn evict_dflash2_paged_kv_block_async(
+    k_caches: &[DeviceBuffer],
+    v_caches: &[DeviceBuffer],
+    block_id: usize,
+    data_per_block: usize,
+    scale_offset: usize,
+    scale_per_block: usize,
+    dst_host_buf: onecat_ops::HostMutPtr,
+    dma_stream: OnecatStream,
+) -> Result<usize> {
+    let data_off = block_id * data_per_block;
+    let scale_off = scale_offset + block_id * scale_per_block;
+    let mut host_off = 0usize;
+    for (kc, vc) in k_caches.iter().zip(v_caches.iter()) {
+        onecat_ops::mem::memcpy_d2h_host_async(
+            dst_host_buf.byte_add(host_off),
+            DevicePtr::from_buf_offset(kc, data_off),
+            data_per_block,
+            dma_stream,
+        )?;
+        host_off += data_per_block;
+        onecat_ops::mem::memcpy_d2h_host_async(
+            dst_host_buf.byte_add(host_off),
+            DevicePtr::from_buf_offset(vc, data_off),
+            data_per_block,
+            dma_stream,
+        )?;
+        host_off += data_per_block;
+        if scale_per_block > 0 {
+            onecat_ops::mem::memcpy_d2h_host_async(
+                dst_host_buf.byte_add(host_off),
+                DevicePtr::from_buf_offset(kc, scale_off),
+                scale_per_block,
+                dma_stream,
+            )?;
+            host_off += scale_per_block;
+            onecat_ops::mem::memcpy_d2h_host_async(
+                dst_host_buf.byte_add(host_off),
+                DevicePtr::from_buf_offset(vc, scale_off),
+                scale_per_block,
+                dma_stream,
+            )?;
+            host_off += scale_per_block;
+        }
+    }
+    Ok(host_off)
+}
+
+/// Restores one paged physical KV block across all DFlash2 draft layers (K + V + optional scales)
+/// from `src_host_buf` onto GPU on `dma_stream`.
+#[allow(clippy::too_many_arguments)]
+pub fn prefetch_dflash2_paged_kv_block_async(
+    k_caches: &[DeviceBuffer],
+    v_caches: &[DeviceBuffer],
+    src_host_buf: onecat_ops::HostPtr,
+    block_id: usize,
+    data_per_block: usize,
+    scale_offset: usize,
+    scale_per_block: usize,
+    dma_stream: OnecatStream,
+) -> Result<usize> {
+    let data_off = block_id * data_per_block;
+    let scale_off = scale_offset + block_id * scale_per_block;
+    let mut host_off = 0usize;
+    for (kc, vc) in k_caches.iter().zip(v_caches.iter()) {
+        onecat_ops::mem::memcpy_h2d_host_async(
+            DeviceMutPtr::from_buf_offset(kc, data_off),
+            src_host_buf.byte_add(host_off),
+            data_per_block,
+            dma_stream,
+        )?;
+        host_off += data_per_block;
+        onecat_ops::mem::memcpy_h2d_host_async(
+            DeviceMutPtr::from_buf_offset(vc, data_off),
+            src_host_buf.byte_add(host_off),
+            data_per_block,
+            dma_stream,
+        )?;
+        host_off += data_per_block;
+        if scale_per_block > 0 {
+            onecat_ops::mem::memcpy_h2d_host_async(
+                DeviceMutPtr::from_buf_offset(kc, scale_off),
+                src_host_buf.byte_add(host_off),
+                scale_per_block,
+                dma_stream,
+            )?;
+            host_off += scale_per_block;
+            onecat_ops::mem::memcpy_h2d_host_async(
+                DeviceMutPtr::from_buf_offset(vc, scale_off),
+                src_host_buf.byte_add(host_off),
+                scale_per_block,
+                dma_stream,
+            )?;
+            host_off += scale_per_block;
+        }
+    }
+    Ok(host_off)
+}
+
+impl DFlash2Shared {
+    /// Total paged context KV bytes per physical block across all draft layers (K + V + scales).
+    #[inline]
+    pub fn paged_kv_bytes_per_block(&self) -> usize {
+        let (data, scale) = dflash2_paged_kv_block_strides(
+            self.host.block_size as usize,
+            self.local_kv_heads as usize,
+            self.head_dim as usize,
+            self.host.kv_codec,
+        );
+        self.num_layers * 2 * (data + scale)
+    }
+
+    pub fn evict_paged_kv_block_to_host_async(
+        &self,
+        block_id: usize,
+        dst_host_buf: onecat_ops::HostMutPtr,
+        dma_stream: OnecatStream,
+    ) -> Result<usize> {
+        let (data, scale) = dflash2_paged_kv_block_strides(
+            self.host.block_size as usize,
+            self.local_kv_heads as usize,
+            self.head_dim as usize,
+            self.host.kv_codec,
+        );
+        evict_dflash2_paged_kv_block_async(
+            &self.k_caches,
+            &self.v_caches,
+            block_id,
+            data,
+            self.df_scale_off,
+            scale,
+            dst_host_buf,
+            dma_stream,
+        )
+    }
+
+    pub fn prefetch_paged_kv_block_from_host_async(
+        &self,
+        src_host_buf: onecat_ops::HostPtr,
+        block_id: usize,
+        dma_stream: OnecatStream,
+    ) -> Result<usize> {
+        let (data, scale) = dflash2_paged_kv_block_strides(
+            self.host.block_size as usize,
+            self.local_kv_heads as usize,
+            self.head_dim as usize,
+            self.host.kv_codec,
+        );
+        prefetch_dflash2_paged_kv_block_async(
+            &self.k_caches,
+            &self.v_caches,
+            src_host_buf,
+            block_id,
+            data,
+            self.df_scale_off,
+            scale,
+            dma_stream,
+        )
+    }
+}
+
 impl SharedDFlash2Engine {
     /// Populates DFlash2's context KV caches across all draft layers from Main Path's `d_aux_taps`.
     #[allow(clippy::too_many_arguments)]

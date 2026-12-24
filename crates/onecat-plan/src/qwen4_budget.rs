@@ -35,31 +35,90 @@ pub(crate) fn evaluate_qwen4_single(
     free_vram_bytes: u64,
     pack_probe: Option<OnecwPackProbe>,
 ) -> CandidateEval {
-    let base = estimate_qwen4_base(
-        config,
-        model_cfg,
-        first_gpu,
-        lane_policy,
-        spec_budget,
-        dcp_size,
-        prefill_chunk,
-        total_vram_bytes,
-        free_vram_bytes,
-        pack_probe,
-        true, // Preserve the native no-pack weight estimate.
-        false,
-    )
-    .reserve_lane();
-    finish_native_qwen4(
-        config,
-        model_cfg,
-        spec_budget.1,
-        cache_policy,
-        dcp_size,
-        prefill_chunk,
-        pack_probe,
-        base,
-    )
+    let has_dflash2 = spec_budget.0 == SpecAccelPolicy::DFlash2Parallel && spec_budget.1 > 0;
+    let has_vision = pack_probe.map_or(
+        model_cfg.architecture.contains("ConditionalGeneration")
+            && crate::vision_switch::vision_switched_on(),
+        |p| p.has_vision_weights,
+    );
+    let df_head_dim = if has_dflash2 {
+        Some(pack_probe.and_then(|p| p.df_kv_geom).map_or(128, |g| g.2))
+    } else {
+        None
+    };
+    let native_ctx = if model_cfg.max_position_embeddings > 0 {
+        model_cfg.max_position_embeddings
+    } else {
+        32_768
+    };
+    let ctx_aux_reserve = |ctx_tokens: usize| -> u64 {
+        let extra_aux =
+            crate::post_kv_aux_headroom_bytes(ctx_tokens, df_head_dim, has_vision) as u64;
+        // Target 1D RoPE table (`[ctx, rotary_dim]` FP32, rotary_dim = head_dim / 4 = 64).
+        let rotary_dim = (model_cfg.head_dim / 4).max(64) as u64;
+        let target_rope = (ctx_tokens.max(4096) as u64)
+            .saturating_mul(rotary_dim)
+            .saturating_mul(4);
+        extra_aux.saturating_add(target_rope)
+    };
+    let eval_with_ctx = |ctx| {
+        let base = estimate_qwen4_base(
+            config,
+            model_cfg,
+            first_gpu,
+            lane_policy,
+            spec_budget,
+            dcp_size,
+            prefill_chunk,
+            total_vram_bytes,
+            free_vram_bytes.saturating_sub(ctx_aux_reserve(ctx)),
+            pack_probe,
+            true, // Preserve the native no-pack weight estimate.
+            true,
+        )
+        .reserve_lane();
+        finish_native_qwen4(
+            config,
+            model_cfg,
+            spec_budget.1,
+            cache_policy,
+            dcp_size,
+            prefill_chunk,
+            pack_probe,
+            base,
+        )
+    };
+    let max_rope_ctx = native_ctx.max(1_048_576);
+    let pass1 = eval_with_ctx(4096);
+    let c_hi = pass1
+        .vram
+        .kv_capacity_tokens
+        .min(max_rope_ctx)
+        .max(config.block_size);
+    if c_hi <= 4096 {
+        return pass1;
+    }
+    // Monotonic fixed-point pass: charge exact RoPE + DFlash2 RoPE headroom for `c_hi` so
+    // INT8/TQ4 auto-context converges to a physically feasible KV budget without 0-block OOM
+    // while keeping `cap` vs `cap + 1` strictly monotonic.
+    let pass_hi = eval_with_ctx(c_hi);
+    let c_lo = pass_hi.vram.kv_capacity_tokens;
+    let rope_ctx = if config.max_context > 0 {
+        if config.max_context <= c_lo {
+            config.max_context
+        } else {
+            return pass_hi;
+        }
+    } else if native_ctx >= c_hi {
+        return pass_hi;
+    } else {
+        native_ctx
+    }
+    .max(config.block_size);
+    if rope_ctx <= 4096 {
+        return pass1;
+    }
+    eval_with_ctx(rope_ctx)
 }
 
 #[derive(Clone)]
@@ -115,7 +174,7 @@ pub(crate) fn estimate_qwen4_base(
     free_vram_bytes: u64,
     pack_probe: Option<OnecwPackProbe>,
     estimate_vision: bool,
-    auto_hostkv: bool,
+    reserve_post_kv: bool,
 ) -> Qwen4Base {
     let (spec_policy, mtp_steps) = spec_budget;
     let requested_bytes = ((total_vram_bytes as f64) * f64::from(config.gpu_memory_util)) as u64;
@@ -123,11 +182,10 @@ pub(crate) fn estimate_qwen4_base(
     let num_gdn_layers = model_cfg.num_gdn_layers();
     let num_kv_layers = model_cfg.num_kv_layers().div_ceil(config.pp_size.max(1));
     let has_qsa_indexer = model_cfg.has_qsa_indexer(pack_probe);
-    // Keep the native cap on small cards (#1930, #1951). Host KV also needs the
-    // post-load cap on larger cards when selecting concurrency: once weights
-    // are loaded the pool may shrink, but the chosen tier can no longer change.
+    // Native estimates deduct the context-dependent buffers at the call site.
+    // Host KV budgets its own RoPE separately and caps automatic concurrency here.
     let tight = total_vram_bytes > 0 && total_vram_bytes < 24 * GIB;
-    let physical_cap = if tight || auto_hostkv {
+    let physical_cap = if tight || reserve_post_kv {
         let gdn_qkv = model_cfg.gdn_qkv_dim() / tp;
         let gdn_v = model_cfg.gdn_v_dim() / tp;
         let h = model_cfg.hidden_size;
@@ -685,3 +743,7 @@ fn estimate_moe_prepack_ws(
     }
     need
 }
+
+#[cfg(test)]
+#[path = "qwen4_budget_tests.rs"]
+mod tests;

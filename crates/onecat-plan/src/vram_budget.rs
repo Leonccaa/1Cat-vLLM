@@ -530,7 +530,7 @@ fn compute_generic_vram_budget(
             .ceil() as u64;
     let estimated_weights_bytes =
         match pack_probe.filter(|p| p.arena_bytes > 0 && config.pp_size <= 1) {
-            Some(p) => p.arena_bytes,
+            Some(p) => p.arena_bytes.saturating_add(p.vision_sidecar_bytes),
             None => formula_weights_bytes,
         };
 
@@ -556,7 +556,13 @@ fn compute_generic_vram_budget(
             .max(fp8_prepack_ws)
             .saturating_add(4 * MIB),
     );
-    let cuda_runtime_overhead: u64 = 512 * MIB;
+    let cuda_runtime_overhead: u64 =
+        if model_cfg.family == ModelFamily::MuseGlimmer && mtp_steps > 0 && config.enable_cudagraph
+        {
+            1024 * MIB
+        } else {
+            512 * MIB
+        };
     let local_q = (model_cfg.num_attention_heads / config.tp_size).max(1);
     let dcp_scratch_bytes = estimate_dcp_scratch_bytes(
         config.tp_size,
@@ -565,8 +571,20 @@ fn compute_generic_vram_budget(
         local_q,
         model_cfg.head_dim,
     );
-    let activation_workspace_bytes =
+    let native_ctx = if model_cfg.max_position_embeddings > 0 {
+        model_cfg.max_position_embeddings
+    } else {
+        32_768
+    };
+    let family_aux_bytes = |ctx_tokens: usize| -> u64 {
+        crate::glimmer_budget::family_aux_headroom_bytes(
+            model_cfg, config, pack_probe, mtp_steps, max_tokens, ctx_tokens,
+        )
+    };
+    let ctx_est0 = 4096usize;
+    let base_act_bytes =
         act_buffers + logits_bytes + dequant_workspace + cuda_runtime_overhead + dcp_scratch_bytes;
+    let activation_workspace_bytes = base_act_bytes.saturating_add(family_aux_bytes(ctx_est0));
 
     let gdn_replay = mtp_steps > 0
         && mtp_steps < 8
@@ -746,17 +764,51 @@ fn compute_generic_vram_budget(
             0usize,
         )
     };
-    let num_kv_blocks = eff_kv_bytes.checked_div(kv_block_bytes).unwrap_or(0) as usize;
+    // Monotonic fixed-point on context-proportional RoPE tables: compute the physically
+    // achievable ceiling `c_lo = kv_cap(c_hi)` independent of `config.max_context` (bounded by
+    // `max_rope_ctx = native_ctx.max(1_048_576)` so huge `--max-context` requests still reach
+    // `validate_requested_max_context`, and `cap` vs `cap + 1` stays strictly monotonic across
+    // `strict_plan` and `--no-strict`).
+    let kv_blocks_for_ctx = |ctx: usize| -> (usize, u64) {
+        let extra = family_aux_bytes(ctx).saturating_sub(family_aux_bytes(ctx_est0));
+        let blks = eff_kv_bytes
+            .saturating_sub(extra)
+            .checked_div(kv_block_bytes)
+            .unwrap_or(0) as usize;
+        (blks, extra)
+    };
+    let (base_blocks, _) = kv_blocks_for_ctx(ctx_est0);
+    let base_cap = base_blocks
+        .saturating_sub(1)
+        .saturating_mul(config.block_size);
+    let max_rope_ctx = native_ctx.max(1_048_576);
+    let c_hi = base_cap.min(max_rope_ctx).max(config.block_size);
+    let (lo_blocks, _) = kv_blocks_for_ctx(c_hi);
+    let c_lo = lo_blocks
+        .saturating_sub(1)
+        .saturating_mul(config.block_size);
+    let rope_ctx = if config.max_context > 0 {
+        if config.max_context <= c_lo {
+            config.max_context
+        } else {
+            c_hi
+        }
+    } else {
+        native_ctx.min(c_hi)
+    }
+    .max(config.block_size);
+    let (num_kv_blocks, extra_rope) = kv_blocks_for_ctx(rope_ctx);
     let kv_capacity_tokens = num_kv_blocks
         .saturating_sub(1)
         .saturating_mul(config.block_size);
+    let final_act_bytes = activation_workspace_bytes.saturating_add(extra_rope);
 
     (
         VramBudget {
             total_vram_bytes,
             usable_vram_bytes,
             estimated_weights_bytes,
-            activation_workspace_bytes,
+            activation_workspace_bytes: final_act_bytes,
             gdn_state_bytes,
             kv_cache_bytes: (num_kv_blocks as u64)
                 .saturating_mul(kv_block_bytes)

@@ -305,16 +305,12 @@ OnecatStatus onecat_comm_create(OnecatSession sess, int32_t rank,
     return onecat::detail::check_cuda(cerr, __FILE__, __LINE__);
   }
 
-  OnecatDeviceInfo info{};
-  bool has_p2p = false;
-  if (local_world_size > 1 && onecat_device_query(dev_id, &info) == ONECAT_OK) {
-    has_p2p = (info.nvlink_peers_mask != 0u);
-  }
-
+  // `has_nvlink_p2p` gates direct-P2P kernel paths that require `CommBackend::LOCAL_P2P`
+  // (`p2p_group != nullptr`), so an NCCL communicator must always report `false`.
   impl->backend = onecat::comm::CommBackend::NCCL;
   impl->nccl_comm = nccl_handle;
   impl->nccl_barrier_buf = barrier_buf;
-  impl->has_nvlink_p2p = has_p2p;
+  impl->has_nvlink_p2p = false;
   *out_comm = impl.release();
   return ONECAT_OK;
 }
@@ -584,11 +580,17 @@ OnecatStatus onecat_comm_pair_exchange(OnecatComm comm, const void* send_buf,
   st = check_nccl(g_nccl.send(send_buf, nbytes, ncclUint8, peer_rank, nc,
                               cu_stream),
                   "ncclSend");
-  if (st != ONECAT_OK) return st;
+  if (st != ONECAT_OK) {
+    (void)g_nccl.groupEnd();
+    return st;
+  }
   st = check_nccl(g_nccl.recv(recv_buf, nbytes, ncclUint8, peer_rank, nc,
                               cu_stream),
                   "ncclRecv");
-  if (st != ONECAT_OK) return st;
+  if (st != ONECAT_OK) {
+    (void)g_nccl.groupEnd();
+    return st;
+  }
   return check_nccl(g_nccl.groupEnd(), "ncclGroupEnd");
 }
 

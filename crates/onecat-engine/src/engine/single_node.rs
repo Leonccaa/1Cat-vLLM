@@ -193,7 +193,7 @@ pub(super) fn coordinator_loop<T: TokenizerDecode + 'static>(
                         break 'dispatch false;
                     }
                 };
-                let ctrl = pending_controls.sleep.is_some() || !pending_controls.embeds.is_empty();
+                let ctrl = pending_controls.has_pending();
                 let la_ctx = LookaheadCtx {
                     sched_cfg: &sched_cfg,
                     scheduler: &scheduler,
@@ -314,7 +314,8 @@ pub(super) fn coordinator_loop<T: TokenizerDecode + 'static>(
             }
 
             if !scheduler.has_work() {
-                shared.record_progress(scheduler.has_active_lane_jobs());
+                seq_generated.clear();
+                shared.update_busy_state(scheduler.has_active_lane_jobs());
                 if let Some(progress) = &mut history
                     && pending_controls.can_sample(&shared)
                 {
@@ -349,7 +350,7 @@ pub(super) fn coordinator_loop<T: TokenizerDecode + 'static>(
                 fatal_exit = true;
                 break;
             }
-            if (shared.has_control.load(Ordering::Acquire) || !pending_controls.embeds.is_empty())
+            if (shared.has_control.load(Ordering::Acquire) || pending_controls.has_pending())
                 && !scheduler.has_work()
             {
                 continue;
@@ -389,7 +390,6 @@ pub(super) fn coordinator_loop<T: TokenizerDecode + 'static>(
             continue;
         };
 
-        // Phase B (CPU-GPU Async Overlap)
         if !pending_emissions.is_empty() {
             scheduler.flush_emissions(std::mem::take(&mut pending_emissions), &tokenizer);
         }
@@ -411,9 +411,8 @@ pub(super) fn coordinator_loop<T: TokenizerDecode + 'static>(
         } else if !cur.lookahead_armed {
             drain_incoming_fast(&shared, &mut scheduler);
         }
-        // Never demote `scheduler.running` while `cur` is uncommitted/in-flight on GPU (RSI-0084):
-        // removing an in-flight sequence makes `all_step_seqs_cancelled()` falsely abort it,
-        // freeing its KV blocks while leaving the orphaned `LaneJob` livelocked in `lane.jobs`.
+        // Never demote in-flight sequences. Cancellation would free their KV
+        // while the Lane job still references it (RSI-0084).
         if !pump_lane!(
             pending_controls.sleep.is_none() && !cur.lookahead_armed,
             false,
@@ -466,8 +465,7 @@ pub(super) fn coordinator_loop<T: TokenizerDecode + 'static>(
                         let can_cont = !shared.shutdown.load(Ordering::Acquire)
                             && !shared.has_incoming.load(Ordering::Acquire)
                             && !shared.has_control.load(Ordering::Acquire)
-                            && pending_controls.sleep.is_none()
-                            && pending_controls.embeds.is_empty();
+                            && !pending_controls.has_pending();
                         match scheduler.schedule_next() {
                             Some(ScheduledWork::Standard(mut sched_n1))
                                 if can_cont
@@ -711,6 +709,9 @@ pub(super) fn coordinator_loop<T: TokenizerDecode + 'static>(
                 if round_s > 0.0 && commit_stats.decode_tokens > 0 {
                     metrics.last_decode_tps = commit_stats.decode_tokens as f64 / round_s;
                 }
+                if seq_generated.len() > scheduler.running_count() {
+                    seq_generated.retain(|&id, _| scheduler.active_generated_len(id).is_some());
+                }
                 shared.record_progress(true);
                 metrics.dirty = true;
             }
@@ -732,6 +733,9 @@ pub(super) fn coordinator_loop<T: TokenizerDecode + 'static>(
         if !pump_lane!(awake, awake, false, !pending_acks.is_empty(), true) {
             fatal_exit = true;
             break;
+        }
+        if !pending_controls.adapters.is_empty() {
+            continue;
         }
         if let Some(embed) = pending_controls.embeds.front() {
             let max_len = embed.max_len();
@@ -755,7 +759,6 @@ pub(super) fn coordinator_loop<T: TokenizerDecode + 'static>(
         }
     }
 
-    // Reject submissions and clear requests/stats before potentially slow worker teardown.
     exit_guard.mark_exited_and_drain();
     drop(pending_controls);
     if !pending_emissions.is_empty() {

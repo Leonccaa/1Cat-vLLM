@@ -8,7 +8,7 @@ use std::sync::{Arc, mpsc as std_mpsc};
 use std::time::{Duration, Instant};
 
 use super::hostkv_lend::HostKvLend;
-use super::single_node_wake::{apply_wake_reports, execute_wake_workers};
+use super::single_node_wake::{apply_wake_reports, execute_sleep_workers, execute_wake_workers};
 use anyhow::{Result, bail};
 use onecat_models::StepInput;
 use onecat_models::blocks::{PoolingStrategy, pool_and_normalize};
@@ -33,35 +33,32 @@ pub(super) enum PendingAck {
     MtpSyncAll,
 }
 
-/// Re-queues side-effect ops (released GDN slots & HiCache DMA ops) that were drained into a
-/// `ScheduledStep` consumed locally via OverlapScheduler v2 without sending `WorkerCmd::Step`.
 pub(super) fn requeue_unexecuted_step_ops(
     scheduler: &mut ContinuousScheduler,
     step: &mut ScheduledStep,
 ) -> bool {
-    let had_ops = !step.released_gdn_slots.is_empty()
-        || !step.tail_saves.is_empty()
-        || !step.hicache_evict_ops.is_empty()
-        || !step.hicache_prefetch_ops.is_empty()
-        || !step.state_l2_demote_ops.is_empty()
-        || !step.state_l2_promote_ops.is_empty();
+    let mut had_ops = false;
     if !step.tail_saves.is_empty() {
         scheduler.requeue_tail_saves(&step.tail_saves);
         step.tail_saves.clear();
+        had_ops = true;
     }
     if !step.released_gdn_slots.is_empty() {
         scheduler.requeue_released_gdn_slots(&step.released_gdn_slots);
         step.released_gdn_slots.clear();
+        had_ops = true;
     }
     if !step.hicache_evict_ops.is_empty() || !step.hicache_prefetch_ops.is_empty() {
         scheduler.requeue_hicache_ops(&step.hicache_evict_ops, &step.hicache_prefetch_ops);
         step.hicache_evict_ops.clear();
         step.hicache_prefetch_ops.clear();
+        had_ops = true;
     }
     if !step.state_l2_demote_ops.is_empty() || !step.state_l2_promote_ops.is_empty() {
         scheduler.requeue_state_l2_ops(&step.state_l2_demote_ops, &step.state_l2_promote_ops);
         step.state_l2_demote_ops.clear();
         step.state_l2_promote_ops.clear();
+        had_ops = true;
     }
     had_ops
 }
@@ -83,10 +80,7 @@ pub(super) fn recv_rank0_tokens(
             None
         }
         _ => {
-            error!(
-                rank = 0,
-                "rank 0 worker channel closed or unexpected variant"
-            );
+            error!(rank = 0, "rank 0 worker channel closed or unexpected");
             None
         }
     }
@@ -133,6 +127,7 @@ pub(super) fn drain_pending_acks(
 }
 
 const BYTES_PER_MIB: f64 = 1024.0 * 1024.0;
+const SLEEPING_ERR: &str = "engine is currently sleeping (GPU weights released)";
 
 pub(super) type PendingSleep = (Instant, std_mpsc::Sender<Result<SleepReport>>);
 
@@ -143,12 +138,12 @@ pub(super) struct PendingEmbed {
     pub(super) reply_tx: EmbedReplyTx,
 }
 
-/// Holds in-flight coordinator control commands; `Drop` guarantees callers receive an immediate
-/// error instead of hanging if the coordinator exits or unwinds unexpectedly.
+/// Holds in-flight coordinator control commands; `Drop` fails callers instead of hanging.
 #[derive(Default)]
 pub(super) struct PendingControls {
     pub(super) sleep: Option<PendingSleep>,
     pub(super) embeds: VecDeque<PendingEmbed>,
+    pub(super) adapters: VecDeque<super::lora::ControlAdapterReq>,
 }
 
 impl PendingEmbed {
@@ -165,9 +160,12 @@ impl PendingEmbed {
 }
 
 impl PendingControls {
+    pub(super) fn has_pending(&self) -> bool {
+        self.sleep.is_some() || !self.embeds.is_empty() || !self.adapters.is_empty()
+    }
+
     pub(super) fn can_sample(&self, shared: &SharedState) -> bool {
-        self.sleep.is_none()
-            && self.embeds.is_empty()
+        !self.has_pending()
             && !shared.has_control.load(Ordering::Acquire)
             && !shared.has_incoming.load(Ordering::Acquire)
     }
@@ -184,19 +182,20 @@ impl PendingControls {
 
 impl Drop for PendingControls {
     fn drop(&mut self) {
-        if let Some((_, reply_tx)) = self.sleep.take() {
-            let _ = reply_tx.send(Err(anyhow::anyhow!("engine shut down")));
+        if let Some((_, tx)) = self.sleep.take() {
+            let _ = tx.send(Err(anyhow::anyhow!("engine shut down")));
         }
-        while let Some(embed) = self.embeds.pop_front() {
+        for embed in self.embeds.drain(..) {
             let _ = embed
                 .reply_tx
                 .send(Err(anyhow::anyhow!("engine shut down")));
         }
+        for adapter in self.adapters.drain(..) {
+            adapter.fail("engine shut down");
+        }
     }
 }
 
-/// RAII guard installed at the top of `coordinator_loop` that atomically marks
-/// `shared.coordinator_exited = true` and drains all queued `control_cmd` & `incoming` entries.
 pub(super) struct CoordinatorExitGuard<'a> {
     shared: &'a SharedState,
 }
@@ -206,8 +205,6 @@ impl<'a> CoordinatorExitGuard<'a> {
         Self { shared }
     }
 
-    /// Idempotently marks the coordinator dead, fails queued control commands, and cancels/drops
-    /// queued incoming requests so no caller hangs waiting on a stopped coordinator.
     pub(super) fn mark_exited_and_drain(&self) {
         self.shared.gpu_step_tokens.store(0, Ordering::Release);
         self.shared.lane_step_tokens.store(0, Ordering::Release);
@@ -228,7 +225,6 @@ impl<'a> CoordinatorExitGuard<'a> {
         };
         for req in drained_inc {
             req.cancel.cancel();
-            drop(req);
         }
         self.shared.wake.notify_all();
     }
@@ -251,6 +247,7 @@ pub(super) fn fail_control_cmd(cmd: ControlCmd, msg: &str) {
         ControlCmd::Embed { reply_tx, .. } => {
             let _ = reply_tx.send(Err(anyhow::anyhow!("{msg}")));
         }
+        ControlCmd::Adapter(req) => req.fail(msg),
         ControlCmd::Pd(pd) => pd.fail(msg),
     }
 }
@@ -293,6 +290,7 @@ pub(super) fn absorb_awake_controls(shared: &SharedState, pending: &mut PendingC
                 dimensions,
                 reply_tx,
             } => {
+                shared.mark_busy_if_idle();
                 pending.embeds.push_back(PendingEmbed {
                     token_seqs,
                     pooling,
@@ -300,6 +298,7 @@ pub(super) fn absorb_awake_controls(shared: &SharedState, pending: &mut PendingC
                     reply_tx,
                 });
             }
+            ControlCmd::Adapter(req) => pending.adapters.push_back(req),
             ControlCmd::Pd(pd) => pd.fail("PD disaggregation requires PP > 1 mode"),
         }
     }
@@ -325,6 +324,7 @@ pub(super) fn idle_incoming(
         }
         if history.is_some_and(|p| p.ready() || (!p.in_flight() && scheduler.hostkv_busy()))
             || shared.has_control.load(Ordering::Acquire)
+            || !pending.adapters.is_empty()
             || (history.is_none()
                 && !pending.embeds.is_empty()
                 && !scheduler.has_active_lane_jobs())
@@ -358,34 +358,6 @@ pub(super) fn idle_incoming(
         }
     }
     false
-}
-
-pub(super) fn execute_sleep_workers(
-    worker_txs: &[std_mpsc::Sender<WorkerCmd>],
-    worker_done_rxs: &[std_mpsc::Receiver<Result<WorkerResult>>],
-) -> Result<(u64, u64)> {
-    for tx in worker_txs {
-        if tx.send(WorkerCmd::Sleep).is_err() {
-            bail!("rank worker channel closed during Sleep");
-        }
-    }
-    let mut total_freed = 0u64;
-    let mut total_remaining = 0u64;
-    for (rank, rx) in worker_done_rxs.iter().enumerate() {
-        match rx.recv() {
-            Ok(Ok(WorkerResult::Slept {
-                freed_vram_bytes,
-                remaining_vram_bytes,
-            })) => {
-                total_freed = total_freed.saturating_add(freed_vram_bytes);
-                total_remaining = total_remaining.saturating_add(remaining_vram_bytes);
-            }
-            Ok(Ok(_)) => bail!("unexpected WorkerResult variant from rank {rank} during Sleep"),
-            Ok(Err(e)) => bail!("rank {rank} failed to sleep: {e}"),
-            Err(_) => bail!("rank {rank} worker channel closed during Sleep"),
-        }
-    }
-    Ok((total_freed, total_remaining))
 }
 
 /// Runs real GPU last-layer hidden-state extraction for one batched `ControlCmd::Embed` using
@@ -636,11 +608,10 @@ pub(super) fn run_sleeping_iteration(
                 let _ = reply_tx.send(Ok(sleep_report(freed, rem)));
             }
             ControlCmd::Embed { reply_tx, .. } => {
-                let _ = reply_tx.send(Err(anyhow::anyhow!(
-                    "engine is currently sleeping (GPU weights released)"
-                )));
+                let _ = reply_tx.send(Err(anyhow::anyhow!(SLEEPING_ERR)));
             }
-            ControlCmd::Pd(pd) => pd.fail("engine is currently sleeping (GPU weights released)"),
+            ControlCmd::Adapter(req) => req.fail(SLEEPING_ERR),
+            ControlCmd::Pd(pd) => pd.fail(SLEEPING_ERR),
         }
         return true;
     }
@@ -677,6 +648,18 @@ pub(super) fn process_awake_controls(
 ) -> Result<bool> {
     absorb_awake_controls(shared, pending_controls);
 
+    while let Some(adapter) = pending_controls.adapters.pop_front() {
+        drain_any_lane_chunk(lane_pool, scheduler, metrics, shared);
+        if lane_pool
+            .as_ref()
+            .is_some_and(LaneWorkerPool::failed_to_drain)
+        {
+            adapter.fail("Prefill Lane did not drain before adapter update");
+            bail!("Prefill Lane did not drain before adapter update");
+        }
+        adapter.execute_lockstep(worker_txs);
+    }
+
     let high_capacity = scheduler.hostkv_main_window().is_some();
     while let Some(front) = pending_controls.embeds.front() {
         let max_len = front.max_len();
@@ -708,6 +691,7 @@ pub(super) fn process_awake_controls(
                 bail!("Prefill Lane did not drain before EmbedChunk");
             }
             let mut unconfirmed_hostkv = false;
+            shared.active_embeds.fetch_add(1, Ordering::AcqRel);
             let res = execute_embed_request(
                 shared,
                 &embed_req,
@@ -717,6 +701,8 @@ pub(super) fn process_awake_controls(
                 worker_done_rxs,
                 &mut unconfirmed_hostkv,
             );
+            shared.active_embeds.fetch_sub(1, Ordering::AcqRel);
+            shared.record_progress(scheduler.has_work());
             let _ = embed_req.reply_tx.send(res);
             if unconfirmed_hostkv {
                 bail!("EmbedChunk did not complete on every Host KV rank");

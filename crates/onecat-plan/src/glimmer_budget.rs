@@ -11,12 +11,80 @@
 //! than hardcoded to 16, scaling smoothly with free VRAM while preserving the KV context floor.
 
 use crate::Inkling2CacheLayout;
+use crate::accel::OnecwPackProbe;
 use crate::config::EngineConfig;
 use crate::model_config::{ModelConfig, ModelFamily};
 use crate::state_pool_budget::compute_unified_prefix_state_slots;
-use crate::vram_budget::target_min_kv_bytes;
+use crate::vram_budget::{MIB, target_min_kv_bytes};
 
 const WINDOW: usize = 2048;
+
+/// Context-proportional RoPE tables and family-specific post-KV allocations (Muse-Glimmer
+/// QPN8/QPN4 LM-head + vision workspace + DFlash2 scratch/RoPE; Gemma 4 dual RoPE tables).
+pub(crate) fn family_aux_headroom_bytes(
+    model_cfg: &ModelConfig,
+    config: &EngineConfig,
+    pack_probe: Option<OnecwPackProbe>,
+    mtp_steps: usize,
+    max_tokens: u64,
+    ctx_tokens: usize,
+) -> u64 {
+    let h_u64 = model_cfg.hidden_size as u64;
+    let mut aux = match model_cfg.family {
+        ModelFamily::Gemma4 => {
+            let gd = model_cfg.head_dim.max(512) as u64;
+            (ctx_tokens.max(1024) as u64)
+                .saturating_mul((model_cfg.head_dim as u64) + gd)
+                .saturating_mul(4)
+        }
+        ModelFamily::MuseGlimmer => {
+            let local_v = (model_cfg.vocab_size as u64).div_ceil(config.tp_size.max(1) as u64);
+            let qpn_lm = if !model_cfg.tie_word_embeddings {
+                (local_v.saturating_mul(h_u64) * 3) / 2
+            } else {
+                0
+            };
+            let vision_extra = if pack_probe.is_some_and(|p| p.has_vision_weights) {
+                crate::VISION_WORKSPACE_HEADROOM_BYTES as u64
+            } else if pack_probe.is_none()
+                && model_cfg.architecture.contains("ConditionalGeneration")
+                && crate::vision_switch::vision_switched_on()
+            {
+                (1024 * MIB) + (crate::VISION_WORKSPACE_HEADROOM_BYTES as u64)
+            } else {
+                0
+            };
+            let df_extra = if mtp_steps > 0 {
+                let df_hd = pack_probe.and_then(|p| p.df_kv_geom).map_or(128, |g| g.2);
+                let df_rope =
+                    crate::dflash2_rope_table_bytes(ctx_tokens.max(4096), Some(df_hd)) as u64;
+                let df_scratch = (max_tokens * (h_u64 * 10 + 4096) * 2).max(512 * MIB);
+                df_rope.saturating_add(df_scratch)
+            } else {
+                0
+            };
+            let target_rope = (ctx_tokens.max(4096) as u64)
+                .saturating_mul(model_cfg.head_dim as u64)
+                .saturating_mul(4);
+            qpn_lm
+                .saturating_add(vision_extra)
+                .saturating_add(df_extra)
+                .saturating_add(target_rope)
+        }
+        _ => {
+            let rdim = model_cfg.rotary_dim.max(64) as u64;
+            (ctx_tokens.max(4096) as u64)
+                .saturating_mul(rdim)
+                .saturating_mul(4)
+        }
+    };
+    if model_cfg.family != ModelFamily::MuseGlimmer
+        && pack_probe.is_some_and(|p| p.has_vision_weights)
+    {
+        aux = aux.saturating_add(crate::VISION_WORKSPACE_HEADROOM_BYTES as u64);
+    }
+    aux
+}
 
 /// Resolved Muse-Glimmer ring/global KV split with dynamic prefix-state slot budget.
 pub(crate) struct GlimmerRingSplit {

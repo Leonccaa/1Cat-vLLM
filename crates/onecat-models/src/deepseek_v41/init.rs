@@ -540,6 +540,18 @@ impl DeepseekV41Rank {
         } else {
             2_147_483_648
         };
+        let dsv41_vision = (start_layer == 0)
+            .then(|| {
+                onecat_vision::deepseek_vit::DeepseekV41VisionTower::try_load_from_model_dir(
+                    sess,
+                    &model_cfg.sources.model_dir,
+                    hidden_size,
+                    stream,
+                )
+            })
+            .transpose()?
+            .flatten()
+            .map(Box::new);
         let pre_ring_info = device_query(sess.device_id())?;
         let num_prefix_slots = resolve_dsv41_prefix_snapshot_slots(
             plan.enable_prefix_cache && plan.scheduler.pd_role != onecat_plan::PdRole::Decode,
@@ -601,20 +613,9 @@ impl DeepseekV41Rank {
             },
             stream,
         )?;
-        let (has_vision, dsv41_vision) = if start_layer == 0 {
-            let mut hv = step_io.attach_vision_from_arena(sess, &arena, hidden_size, stream)?;
-            let dv = onecat_vision::deepseek_vit::DeepseekV41VisionTower::try_load_from_model_dir(
-                sess,
-                &model_cfg.sources.model_dir,
-                hidden_size,
-                stream,
-            )?
-            .map(Box::new);
-            hv |= dv.is_some();
-            (hv, dv)
-        } else {
-            (false, None)
-        };
+        let has_vision = start_layer == 0
+            && (step_io.attach_vision_from_arena(sess, &arena, hidden_size, stream)?
+                || dsv41_vision.is_some());
 
         let mut comp_kv_i8 = Vec::with_capacity(comp_cache_ratios.len());
         let mut comp_kv_scales = Vec::with_capacity(comp_cache_ratios.len());

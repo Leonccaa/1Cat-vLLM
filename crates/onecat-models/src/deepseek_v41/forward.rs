@@ -744,6 +744,8 @@ impl ModelRunner for DeepseekV41Rank {
         comm: Option<&Comm>,
         stream: OnecatStream,
     ) -> Result<()> {
+        self.lm_head
+            .reconcile_optional_packs_lockstep(sess, comm, stream)?;
         let _ = self.ensure_lm_head_p2p_ll_ready(comm)?;
         if let Some(tp_comm) = comm
             && tp_comm.has_nvlink_p2p()

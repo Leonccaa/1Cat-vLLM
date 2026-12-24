@@ -26,6 +26,8 @@ struct MinimalOnecwManifest {
     #[serde(default)]
     arena_bytes: u64,
     #[serde(default)]
+    tp_size: usize,
+    #[serde(default)]
     tensors: Vec<MinimalTensorMeta>,
 }
 
@@ -98,6 +100,10 @@ pub(crate) struct OnecwPackProbe {
     pub(crate) df_kv_geom: Option<(usize, usize, usize)>,
     /// Optional DFlash2 sliding window (`meta[10]`) read from `dflash2.config_meta` when >= 44 B.
     pub(crate) df_sliding_window: Option<i32>,
+    /// Optional vision sidecar (`vision_tp{N}/rank0.1cw`) GPU arena bytes when vision is enabled.
+    pub(crate) vision_sidecar_bytes: u64,
+    /// True when the main `rank0.1cw` pack contains active vision weights (vision enabled).
+    pub(crate) has_vision_weights: bool,
     /// Maximum draft count encoded by `dflash2.config_meta[6]`.
     pub(crate) df_max_steps: Option<usize>,
 }
@@ -264,6 +270,20 @@ pub(crate) fn probe_onecw_pack(pack_dir: &Path) -> Option<OnecwPackProbe> {
         DFlash2Geometry::default()
     };
     let mtp_kv_layers = mtp_layer_mask.trailing_ones() as usize;
+    let vision_left_out = crate::vision_switch::vision_bytes_left_out(
+        manifest.tensors.iter().map(|t| (t.name.as_str(), t.nbytes)),
+    );
+    let has_vision_in_manifest = manifest
+        .tensors
+        .iter()
+        .any(|t| crate::vision_switch::is_vision_tensor(&t.name));
+    let vision_sidecar_bytes = if crate::vision_switch::vision_switched_on() && manifest.tp_size > 0
+    {
+        probe_onecw_arena_bytes(&pack_dir.join(format!("vision_tp{}/rank0.1cw", manifest.tp_size)))
+            .unwrap_or(0)
+    } else {
+        0
+    };
     Some(OnecwPackProbe {
         drafters: DrafterPresence {
             has_dflash2,
@@ -272,11 +292,7 @@ pub(crate) fn probe_onecw_pack(pack_dir: &Path) -> Option<OnecwPackProbe> {
             has_dspark: has_dspark_meta,
         },
         // With `ONECAT_VISION` off the loader leaves the vision tensors out of the arena.
-        arena_bytes: manifest.arena_bytes.saturating_sub(
-            crate::vision_switch::vision_bytes_left_out(
-                manifest.tensors.iter().map(|t| (t.name.as_str(), t.nbytes)),
-            ),
-        ),
+        arena_bytes: manifest.arena_bytes.saturating_sub(vision_left_out),
         use_hc,
         main_qsa_layers: qsa_rows.len(),
         mtp_qsa_layers: mtp_qsa.len(),
@@ -292,7 +308,33 @@ pub(crate) fn probe_onecw_pack(pack_dir: &Path) -> Option<OnecwPackProbe> {
         df_kv_geom: dflash2.kv,
         df_sliding_window: dflash2.sliding_window,
         df_max_steps: dflash2.max_steps,
+        vision_sidecar_bytes,
+        has_vision_weights: (has_vision_in_manifest && vision_left_out == 0)
+            || vision_sidecar_bytes > 0,
     })
+}
+
+fn probe_onecw_arena_bytes(path: &Path) -> Option<u64> {
+    let mut file = fs::File::open(path).ok()?;
+    let mut hdr = [0u8; 80];
+    file.read_exact(&mut hdr).ok()?;
+    if &hdr[0..8] != ONECW_MAGIC {
+        return None;
+    }
+    let manifest_offset = u64::from_le_bytes([
+        hdr[16], hdr[17], hdr[18], hdr[19], hdr[20], hdr[21], hdr[22], hdr[23],
+    ]);
+    let manifest_bytes = u64::from_le_bytes([
+        hdr[24], hdr[25], hdr[26], hdr[27], hdr[28], hdr[29], hdr[30], hdr[31],
+    ]);
+    if manifest_bytes == 0 || manifest_bytes > MAX_ONECW_MANIFEST_BYTES {
+        return None;
+    }
+    file.seek(SeekFrom::Start(manifest_offset)).ok()?;
+    let mut buf = vec![0u8; manifest_bytes as usize];
+    file.read_exact(&mut buf).ok()?;
+    let manifest: MinimalOnecwManifest = serde_json::from_slice(&buf).ok()?;
+    Some(manifest.arena_bytes)
 }
 
 pub(crate) fn probe_onecw_drafters(pack_dir: &Path) -> Option<DrafterPresence> {
@@ -349,7 +391,7 @@ pub(crate) fn resolve_drafter_presence(
     let has_dspark = match model_cfg.family {
         ModelFamily::DeepseekV41 => {
             if let Some(v) = meta_has_dspark {
-                v
+                v || has_dspark_sidecar(pack_dir)
             } else if onecw.is_some()
                 || (!pack_dir.as_os_str().is_empty()
                     && (pack_dir.join("rank0.1cw").is_file()

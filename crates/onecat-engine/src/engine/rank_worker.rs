@@ -25,8 +25,8 @@ use super::types::{OverlapRankState, RankInitReport, StepDispatch, WorkerCmd, Wo
 #[path = "rank_worker_aux.rs"]
 mod rank_worker_aux;
 use rank_worker_aux::{
-    execute_hicache_lockstep, execute_rank_embed_chunk, execute_rank_mtp_round,
-    execute_state_l2_demotes_lockstep, execute_state_l2_promotes_lockstep,
+    execute_hicache_evicts_lockstep, execute_hicache_prefetches_lockstep, execute_rank_embed_chunk,
+    execute_rank_mtp_round, execute_state_l2_demotes_lockstep, execute_state_l2_promotes_lockstep,
     execute_state_slab_to_hicache_handoff_lockstep, prepare_step_lockstep,
     resolve_decode_graph_key, run_mtp_prefill_sync, sync_hostkv_bindings, sync_tiered_kv_lockstep,
 };
@@ -322,7 +322,7 @@ pub(super) fn rank_worker_main(
                 if let Err(ref e) = res {
                     error!(rank = ctx.rank, error = %e, "rank worker step failed");
                 }
-                if done_tx.send(res).is_err() {
+                if send_worker_res(&ctx, &done_tx, res) {
                     break;
                 }
             }
@@ -343,7 +343,7 @@ pub(super) fn rank_worker_main(
                     ),
                     None => Err(anyhow::anyhow!("rank {} worker is sleeping", ctx.rank)),
                 };
-                if done_tx.send(res).is_err() {
+                if send_worker_res(&ctx, &done_tx, res) {
                     break;
                 }
             }
@@ -364,12 +364,11 @@ pub(super) fn rank_worker_main(
                     ),
                     None => Err(anyhow::anyhow!("rank {} worker is sleeping", ctx.rank)),
                 };
-                // Drop `Arc<MtpRoundDispatch>` before waking coordinator to recycle `block_table`.
                 if let Err(ref e) = res {
                     error!(rank = ctx.rank, error = %e, "rank worker mtp round failed");
                 }
                 drop(dispatch);
-                if done_tx.send(res).is_err() {
+                if send_worker_res(&ctx, &done_tx, res) {
                     break;
                 }
             }
@@ -395,7 +394,7 @@ pub(super) fn rank_worker_main(
                         .map(|()| WorkerResult::Synced),
                     None => Err(anyhow::anyhow!("rank {} worker is sleeping", ctx.rank)),
                 };
-                if done_tx.send(res).is_err() {
+                if send_worker_res(&ctx, &done_tx, res) {
                     break;
                 }
             }
@@ -405,12 +404,23 @@ pub(super) fn rank_worker_main(
                     Some(st) => execute_rank_embed_chunk(&ctx, st, &chunk, stream),
                     None => Err(anyhow::anyhow!("rank {} worker is sleeping", ctx.rank)),
                 };
-                if done_tx.send(res).is_err() {
+                if send_worker_res(&ctx, &done_tx, res) {
                     break;
                 }
             }
         }
     }
+}
+
+fn send_worker_res(
+    ctx: &RankCtx,
+    tx: &std_mpsc::Sender<Result<WorkerResult>>,
+    res: Result<WorkerResult>,
+) -> bool {
+    if let (Err(_), Some(c)) = (&res, ctx.comm.as_ref()) {
+        let _ = onecat_ops::comm::abort(c);
+    }
+    tx.send(res).is_err()
 }
 
 fn execute_rank_step(
@@ -425,12 +435,6 @@ fn execute_rank_step(
     }
     execute_state_slab_to_hicache_handoff_lockstep(ctx, st, &step.hicache_evict_ops)?;
     execute_state_l2_demotes_lockstep(ctx, st, &step.state_l2_demote_ops, stream)?;
-    if !step.tail_saves.is_empty() {
-        st.runner.save_state_tails(&step.tail_saves, stream)?;
-    }
-    if !step.released_gdn_slots.is_empty() {
-        st.runner.release_gdn_slots(&step.released_gdn_slots);
-    }
     sync_tiered_kv_lockstep(
         ctx,
         st,
@@ -438,13 +442,14 @@ fn execute_rank_step(
         step.kv_overflow_active,
         stream,
     )?;
-    execute_hicache_lockstep(
-        ctx,
-        st,
-        &step.hicache_evict_ops,
-        &step.hicache_prefetch_ops,
-        stream,
-    )?;
+    execute_hicache_evicts_lockstep(ctx, st, &step.hicache_evict_ops, stream)?;
+    if !step.tail_saves.is_empty() {
+        st.runner.save_state_tails(&step.tail_saves, stream)?;
+    }
+    if !step.released_gdn_slots.is_empty() {
+        st.runner.release_gdn_slots(&step.released_gdn_slots);
+    }
+    execute_hicache_prefetches_lockstep(ctx, st, &step.hicache_prefetch_ops, stream)?;
     execute_state_l2_promotes_lockstep(ctx, st, &step.state_l2_promote_ops, stream)?;
     if !step.restore_gdn_copies.is_empty() {
         st.runner

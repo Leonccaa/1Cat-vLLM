@@ -242,31 +242,30 @@ impl WorkerSlot {
     }
 
     pub fn digest_snapshot(&self) -> RadixDigestResponse {
-        if let Ok(d) = self.digest.lock() {
-            let mut hashes: Vec<u64> = d.hot_hashes.iter().copied().collect();
-            hashes.sort_unstable();
-            RadixDigestResponse {
-                worker_id: if d.worker_id.is_empty() {
-                    self.url.clone()
-                } else {
-                    d.worker_id.clone()
-                },
-                block_size: d.block_size,
-                hash_kind: if d.hash_kind.is_empty() {
-                    self.expected_hash_kind.to_string()
-                } else {
-                    d.hash_kind.clone()
-                },
-                l1_blocks: d.l1_blocks,
-                l2_blocks: d.l2_blocks,
-                hot_hashes: hashes,
-            }
-        } else {
-            RadixDigestResponse {
+        let Ok(d) = self.digest.lock() else {
+            return RadixDigestResponse {
                 worker_id: self.url.clone(),
                 hash_kind: self.expected_hash_kind.to_string(),
                 ..RadixDigestResponse::default()
-            }
+            };
+        };
+        let mut hashes: Vec<u64> = d.hot_hashes.iter().copied().collect();
+        hashes.sort_unstable();
+        RadixDigestResponse {
+            worker_id: if d.worker_id.is_empty() {
+                self.url.clone()
+            } else {
+                d.worker_id.clone()
+            },
+            block_size: d.block_size,
+            hash_kind: if d.hash_kind.is_empty() {
+                self.expected_hash_kind.to_string()
+            } else {
+                d.hash_kind.clone()
+            },
+            l1_blocks: d.l1_blocks,
+            l2_blocks: d.l2_blocks,
+            hot_hashes: hashes,
         }
     }
 
@@ -318,6 +317,7 @@ impl WorkerSlot {
     }
 
     fn record_prefix(&self, chunks: &[u64]) {
+        const MAX_AUTHORITATIVE_HOT_HASHES: usize = 16_384;
         if chunks.is_empty() {
             return;
         }
@@ -325,6 +325,9 @@ impl WorkerSlot {
             && d.active
         {
             for &h in chunks {
+                if d.hot_hashes.len() >= MAX_AUTHORITATIVE_HOT_HASHES {
+                    break;
+                }
                 d.hot_hashes.insert(h);
             }
             return;

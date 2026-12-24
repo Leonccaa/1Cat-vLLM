@@ -317,6 +317,7 @@ impl Qwen35DenseRank {
                         non_gdn_reserved,
                     );
                 let kv_blocks = budget_kv_blocks_for_dflash2(
+                    sess,
                     &arena,
                     plan,
                     rank,

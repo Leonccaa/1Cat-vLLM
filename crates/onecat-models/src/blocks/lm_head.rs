@@ -28,6 +28,7 @@ use crate::LinearWeight;
 use super::lm_head_quant::{
     BoundedW8A8State, HotNvfp4DraftHead, HotQpnDraftHead, PackedQpnWeight,
     build_hot_nvfp4_draft_head, init_bounded_w8a8, pack_qpn8_qpn4_lm_heads,
+    reconcile_optional_packs,
 };
 use super::require_comm;
 
@@ -322,20 +323,35 @@ impl UnifiedLmHead {
         Ok(())
     }
 
+    /// Reconciles optional quantized LM-head packs across TP ranks via lockstep AND (`[Q-P0-3]`).
+    pub fn reconcile_optional_packs_lockstep(
+        &mut self,
+        sess: &Session,
+        comm: Option<&Comm>,
+        stream: OnecatStream,
+    ) -> Result<()> {
+        reconcile_optional_packs(
+            sess,
+            comm,
+            self.tp_size,
+            &mut self.bounded_w8a8,
+            &mut self.qpn8_target,
+            &mut self.qpn4_draft,
+            stream,
+        )
+    }
+
     pub fn set_hot_qpn_draft(&mut self, hot: HotQpnDraftHead) {
         self.hot_qpn_draft = Some(hot);
     }
-
     #[inline]
     pub fn has_hot_qpn_draft(&self) -> bool {
         self.hot_qpn_draft.is_some()
     }
-
     #[inline]
     pub fn qpn8_target(&self) -> Option<&PackedQpnWeight> {
         self.qpn8_target.as_ref()
     }
-
     #[inline]
     pub fn qpn4_draft(&self) -> Option<&PackedQpnWeight> {
         self.qpn4_draft.as_ref()
@@ -735,57 +751,4 @@ impl UnifiedLmHead {
     }
 }
 
-/// Finishes an N-gram speculative verify round's LM-head step (exact logits or greedy argmax+D2H).
-#[allow(clippy::too_many_arguments)]
-pub fn finish_ngram_verify_lm_head(
-    sess: &Session,
-    comm: Option<&Comm>,
-    lm_head: &UnifiedLmHead,
-    d_hidden: &DeviceBuffer,
-    d_workspace: &DeviceBuffer,
-    actual_tokens: i32,
-    materialize_logits: bool,
-    drafts: Vec<i32>,
-    stream: OnecatStream,
-) -> Result<(Vec<i32>, Vec<i32>)> {
-    let ws_ptr = DeviceMutPtr::from_buf(d_workspace);
-    let ws_bytes = d_workspace.len();
-    if materialize_logits {
-        lm_head.project_logits_only(
-            sess,
-            DevicePtr::from_buf(d_hidden),
-            actual_tokens,
-            ws_ptr,
-            ws_bytes,
-            0,
-            0,
-            stream,
-        )?;
-        return Ok((drafts, vec![0i32; actual_tokens as usize]));
-    }
-    lm_head.project_and_local_argmax(
-        sess,
-        DevicePtr::from_buf(d_hidden),
-        actual_tokens,
-        ws_ptr,
-        ws_bytes,
-        0,
-        0,
-        stream,
-    )?;
-    lm_head.finish_greedy_argmax(
-        comm,
-        actual_tokens,
-        DeviceMutPtr::from_buf(&lm_head.d_verify_tokens),
-        true,
-        true,
-        false,
-        stream,
-    )?;
-    let mut verify_tokens = vec![0i32; actual_tokens as usize];
-    lm_head
-        .d_verify_tokens
-        .copy_to_host_slice(&mut verify_tokens, stream)?;
-    ops_mem::stream_sync(stream)?;
-    Ok((drafts, verify_tokens))
-}
+pub use super::lm_head_fast::finish_ngram_verify_lm_head;

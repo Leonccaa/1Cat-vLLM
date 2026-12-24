@@ -709,7 +709,8 @@ OnecatStatus p2p_broadcast(OnecatComm comm, void* buf, size_t nbytes,
   }
 
   // Barrier 0 ensures all previous round's shared root pointers are retired.
-  const uint64_t gen0 = g.bcast_barrier.arrive_and_wait(W);
+  uint64_t gen0 = 0;
+  if (!g.bcast_barrier.arrive_and_wait(W, &gen0)) return ONECAT_ERR_COMM;
   const int ev_slot = static_cast<int>(gen0 & 1u);
 
   if (self == root_rank) {
@@ -721,7 +722,7 @@ OnecatStatus p2p_broadcast(OnecatComm comm, void* buf, size_t nbytes,
   }
 
   // Barrier 1 makes root buffer pointer and root_ready_ev visible to all peers.
-  (void)g.bcast_barrier.arrive_and_wait(W);
+  if (!g.bcast_barrier.arrive_and_wait(W)) return ONECAT_ERR_COMM;
 
   if (self != root_rank) {
     ONECAT_CUDA_CHECK(cudaStreamWaitEvent(
@@ -734,7 +735,7 @@ OnecatStatus p2p_broadcast(OnecatComm comm, void* buf, size_t nbytes,
   }
 
   // Barrier 2 ensures peer done events are recorded before root waits on them.
-  (void)g.bcast_barrier.arrive_and_wait(W);
+  if (!g.bcast_barrier.arrive_and_wait(W)) return ONECAT_ERR_COMM;
 
   if (self == root_rank) {
     for (int32_t p = 0; p < W; ++p) {
@@ -764,7 +765,8 @@ OnecatStatus p2p_send(OnecatComm comm, const void* buf, size_t nbytes,
 
   PairMailbox& m = g.mailboxes[comm->rank][peer_rank];
   std::unique_lock<std::mutex> lk(m.mu);
-  m.cv.wait(lk, [&]() { return !m.pending; });
+  m.cv.wait(lk, [&]() { return !m.pending || m.aborted; });
+  if (m.aborted) return ONECAT_ERR_COMM;
 
   ONECAT_CUDA_CHECK(cudaEventRecord(m.ready_ev, cu_stream));
   m.src_buf = buf;
@@ -774,7 +776,8 @@ OnecatStatus p2p_send(OnecatComm comm, const void* buf, size_t nbytes,
   m.pending = true;
   m.cv.notify_all();
 
-  m.cv.wait(lk, [&]() { return m.done_recorded; });
+  m.cv.wait(lk, [&]() { return m.done_recorded || m.aborted; });
+  if (m.aborted) return ONECAT_ERR_COMM;
   const bool mismatch = m.size_mismatch;
   if (!mismatch) {
     ONECAT_CUDA_CHECK(cudaStreamWaitEvent(cu_stream, m.done_ev, 0));
@@ -807,7 +810,8 @@ OnecatStatus p2p_recv(OnecatComm comm, void* buf, size_t nbytes,
 
   PairMailbox& m = g.mailboxes[peer_rank][comm->rank];
   std::unique_lock<std::mutex> lk(m.mu);
-  m.cv.wait(lk, [&]() { return m.pending && !m.done_recorded; });
+  m.cv.wait(lk, [&]() { return (m.pending && !m.done_recorded) || m.aborted; });
+  if (m.aborted) return ONECAT_ERR_COMM;
 
   if (m.nbytes != nbytes) {
     m.size_mismatch = true;
@@ -830,17 +834,17 @@ OnecatStatus p2p_recv(OnecatComm comm, void* buf, size_t nbytes,
 }
 
 OnecatStatus p2p_abort(OnecatComm comm) {
-  if (!comm->p2p_group->abort_word) {
-    detail::set_last_error("onecat_comm_abort: group runs on the host");
-    return ONECAT_ERR_UNSUPPORTED;
-  }
-  // Release-ordered, so peers see what the failing rank wrote before. Only the
-  // first abort prints; later ones come from peers whose kernels trapped.
-  if (__atomic_exchange_n(comm->p2p_group->abort_word, 1u, __ATOMIC_ACQ_REL) == 0u) {
+  auto& g = *comm->p2p_group;
+  if (g.abort_word &&
+      __atomic_exchange_n(g.abort_word, 1u, __ATOMIC_ACQ_REL) == 0u) {
     std::fprintf(stderr, "[1cat-comm] TP group aborted by rank %d\n", static_cast<int>(comm->rank));
   }
-  // Also wake any peer blocked on the copy-path host rendezvous (#2068).
-  comm->p2p_group->copy_path.barrier.abort(comm->rank);
+  g.copy_path.barrier.abort(comm->rank);
+  g.fallback_barrier.abort();
+  g.bcast_barrier.abort();
+  g.gather_barrier.abort();
+  for (int32_t r = 0; r < g.world_size; ++r)
+    for (int32_t p = 0; p < g.world_size; ++p) g.mailboxes[r][p].abort();
   return ONECAT_OK;
 }
 
@@ -848,8 +852,7 @@ OnecatStatus p2p_barrier(OnecatComm comm, OnecatStream stream) {
   auto& g = *comm->p2p_group;
   if (!g.has_device_comm()) {
     if (g.dual_island_p2p) return p2p_bridge8_barrier(comm, stream);
-    (void)g.fallback_barrier.arrive_and_wait(g.world_size);
-    return ONECAT_OK;
+    return g.fallback_barrier.arrive_and_wait(g.world_size) ? ONECAT_OK : ONECAT_ERR_COMM;
   }
   detail::ScopedDevice sd(comm->device_id);
   ONECAT_CUDA_CHECK(sd.err);
@@ -906,11 +909,13 @@ OnecatStatus p2p_all_to_all(OnecatComm comm, const void* send_buf,
   }
 
   // Non-P2P host-coordinated fallback.
-  const int ev_slot = static_cast<int>(g.gather_barrier.arrive_and_wait(W) & 1u);
+  uint64_t ggen = 0;
+  if (!g.gather_barrier.arrive_and_wait(W, &ggen)) return ONECAT_ERR_COMM;
+  const int ev_slot = static_cast<int>(ggen & 1u);
   g.gather_send_ptrs[self] = send_buf;
   ONECAT_CUDA_CHECK(
       cudaEventRecord(g.gather_ready_ev[ev_slot][self], cu_stream));
-  (void)g.gather_barrier.arrive_and_wait(W);
+  if (!g.gather_barrier.arrive_and_wait(W)) return ONECAT_ERR_COMM;
   uint8_t* dst_base = static_cast<uint8_t*>(recv_buf);
   for (int32_t p = 0; p < W; ++p) {
     uint8_t* dst_slice = dst_base + static_cast<size_t>(p) * slice_bytes;
@@ -935,7 +940,7 @@ OnecatStatus p2p_all_to_all(OnecatComm comm, const void* send_buf,
   }
   ONECAT_CUDA_CHECK(
       cudaEventRecord(g.gather_done_ev[ev_slot][self], cu_stream));
-  (void)g.gather_barrier.arrive_and_wait(W);
+  if (!g.gather_barrier.arrive_and_wait(W)) return ONECAT_ERR_COMM;
   for (int32_t p = 0; p < W; ++p) {
     if (p != self) {
       ONECAT_CUDA_CHECK(
@@ -961,14 +966,13 @@ bool p2p_exchange_3ptrs(OnecatComm comm, const void* p0, void* p1, void* p2,
   g.xchg_p0[comm->rank] = p0;
   g.xchg_p1[comm->rank] = p1;
   g.xchg_p2[comm->rank] = p2;
-  (void)g.gather_barrier.arrive_and_wait(W);
+  if (!g.gather_barrier.arrive_and_wait(W)) return false;
   for (int32_t r = 0; r < W; ++r) {
     out_p0[r] = g.xchg_p0[r];
     out_p1[r] = g.xchg_p1[r];
     out_p2[r] = g.xchg_p2[r];
   }
-  (void)g.gather_barrier.arrive_and_wait(W);
-  return true;
+  return g.gather_barrier.arrive_and_wait(W);
 }
 
 bool p2p_exchange_3ptrs_cached(OnecatComm comm, const void* p0, void* p1,

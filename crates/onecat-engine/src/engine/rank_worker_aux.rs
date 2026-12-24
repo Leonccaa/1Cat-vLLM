@@ -278,48 +278,52 @@ pub(super) fn execute_state_l2_promotes_lockstep(
     slab.execute_promotes(runner, promote_ops, stream)
 }
 
-pub(super) fn execute_hicache_lockstep(
+/// Runs L1 -> L2 HiCache D2H evictions under a TP lockstep barrier BEFORE `save_state_tails`
+/// and `release_gdn_slots` so newly saved window/GDN tails can never overwrite an evicted GPU
+/// prefix slot before its snapshot is read into host RAM.
+pub(super) fn execute_hicache_evicts_lockstep(
     ctx: &RankCtx,
     st: &mut ActiveRankState,
     evict_ops: &[HiCacheEvictOp],
-    prefetch_ops: &[HiCachePrefetchOp],
     stream: OnecatStream,
 ) -> Result<()> {
-    if evict_ops.is_empty() && prefetch_ops.is_empty() {
+    if evict_ops.is_empty() {
         return Ok(());
     }
     let Some(ref mut hc) = st.hicache_host else {
         return Ok(());
     };
-    let split_shared_replica =
-        hc.replica_group_size() > 1 && !evict_ops.is_empty() && !prefetch_ops.is_empty();
     let runner = st.runner.as_ref();
-    if split_shared_replica {
-        // When TP ranks share a deduplicated host slab, complete leader D2H evictions across
-        // a lockstep barrier BEFORE any follower rank reads prefetches from that shared slab.
-        run_lockstep_cuda_alloc(
-            ctx.world_size,
-            &ctx.graph_barrier,
-            &ctx.lockstep_failed_gen,
-            &mut st.lockstep_gen,
-            || hc.execute_ops(runner, evict_ops, &[], stream),
-        )?;
-        run_lockstep_cuda_alloc(
-            ctx.world_size,
-            &ctx.graph_barrier,
-            &ctx.lockstep_failed_gen,
-            &mut st.lockstep_gen,
-            || hc.execute_ops(runner, &[], prefetch_ops, stream),
-        )
-    } else {
-        run_lockstep_cuda_alloc(
-            ctx.world_size,
-            &ctx.graph_barrier,
-            &ctx.lockstep_failed_gen,
-            &mut st.lockstep_gen,
-            || hc.execute_ops(runner, evict_ops, prefetch_ops, stream),
-        )
+    run_lockstep_cuda_alloc(
+        ctx.world_size,
+        &ctx.graph_barrier,
+        &ctx.lockstep_failed_gen,
+        &mut st.lockstep_gen,
+        || hc.execute_ops(runner, evict_ops, &[], stream),
+    )
+}
+
+/// Runs L2 -> L1 HiCache H2D prefetches under a TP lockstep barrier AFTER evictions and tail saves.
+pub(super) fn execute_hicache_prefetches_lockstep(
+    ctx: &RankCtx,
+    st: &mut ActiveRankState,
+    prefetch_ops: &[HiCachePrefetchOp],
+    stream: OnecatStream,
+) -> Result<()> {
+    if prefetch_ops.is_empty() {
+        return Ok(());
     }
+    let Some(ref mut hc) = st.hicache_host else {
+        return Ok(());
+    };
+    let runner = st.runner.as_ref();
+    run_lockstep_cuda_alloc(
+        ctx.world_size,
+        &ctx.graph_barrier,
+        &ctx.lockstep_failed_gen,
+        &mut st.lockstep_gen,
+        || hc.execute_ops(runner, &[], prefetch_ops, stream),
+    )
 }
 
 pub(super) fn prepare_step_lockstep(
@@ -392,7 +396,7 @@ pub(super) fn execute_rank_embed_chunk(
         st.overlap.drain_streams(stream)?;
     }
     execute_state_slab_to_hicache_handoff_lockstep(ctx, st, &chunk.hicache_evict_ops)?;
-    execute_hicache_lockstep(ctx, st, &chunk.hicache_evict_ops, &[], stream)?;
+    execute_hicache_evicts_lockstep(ctx, st, &chunk.hicache_evict_ops, stream)?;
     sync_hostkv_bindings(st, &chunk.hostkv_bindings, stream)?;
     let hidden = st
         .runner
@@ -425,12 +429,6 @@ pub(super) fn execute_rank_mtp_round(
     }
     execute_state_slab_to_hicache_handoff_lockstep(ctx, st, &dispatch.hicache_evict_ops)?;
     execute_state_l2_demotes_lockstep(ctx, st, &dispatch.state_l2_demote_ops, stream)?;
-    if !dispatch.tail_saves.is_empty() {
-        st.runner.save_state_tails(&dispatch.tail_saves, stream)?;
-    }
-    if !dispatch.released_gdn_slots.is_empty() {
-        st.runner.release_gdn_slots(&dispatch.released_gdn_slots);
-    }
     sync_tiered_kv_lockstep(
         ctx,
         st,
@@ -438,13 +436,14 @@ pub(super) fn execute_rank_mtp_round(
         dispatch.kv_overflow_active,
         stream,
     )?;
-    execute_hicache_lockstep(
-        ctx,
-        st,
-        &dispatch.hicache_evict_ops,
-        &dispatch.hicache_prefetch_ops,
-        stream,
-    )?;
+    execute_hicache_evicts_lockstep(ctx, st, &dispatch.hicache_evict_ops, stream)?;
+    if !dispatch.tail_saves.is_empty() {
+        st.runner.save_state_tails(&dispatch.tail_saves, stream)?;
+    }
+    if !dispatch.released_gdn_slots.is_empty() {
+        st.runner.release_gdn_slots(&dispatch.released_gdn_slots);
+    }
+    execute_hicache_prefetches_lockstep(ctx, st, &dispatch.hicache_prefetch_ops, stream)?;
     execute_state_l2_promotes_lockstep(ctx, st, &dispatch.state_l2_promote_ops, stream)?;
     sync_hostkv_bindings(st, &dispatch.hostkv_bindings, stream)?;
     let k = dispatch.round.mtp_steps as usize;

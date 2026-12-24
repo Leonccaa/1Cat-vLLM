@@ -282,6 +282,7 @@ impl ContinuousScheduler {
             self.unpin_hybrid_hash(pin_hash);
         }
         self.release_tail_save_pins(&scheduled.tail_saves);
+        self.drain_deferred_gdn_slot_recycles();
         if let Some(ref mut hc) = self.hybrid_cache {
             for &(_, _, dst_prefix_slot, _, _) in &scheduled.pending_gdn_saves {
                 hc.recycle_gdn_slot(dst_prefix_slot);
@@ -530,6 +531,7 @@ impl ContinuousScheduler {
             self.unpin_hybrid_hash(pin_hash);
         }
         self.release_tail_save_pins(&scheduled.tail_saves);
+        self.drain_deferred_gdn_slot_recycles();
 
         for (i, meta) in scheduled.seqs.iter().enumerate() {
             let Some(seq) = self.running.iter_mut().find(|s| s.req.id == meta.seq_id) else {
@@ -714,6 +716,8 @@ impl ContinuousScheduler {
             self.kv_pool
                 .unpin_hicache_prefetch_ops(&scheduled.hicache_prefetch_ops);
         }
+        self.release_tail_save_pins(&scheduled.tail_saves);
+        self.drain_deferred_gdn_slot_recycles();
 
         for (i, meta) in scheduled.seqs.iter().enumerate() {
             let Some(idx) = self.running.iter().position(|s| s.req.id == meta.seq_id) else {
@@ -912,6 +916,7 @@ impl ContinuousScheduler {
                 .unpin_hicache_prefetch_ops(&scheduled.hicache_prefetch_ops);
         }
         self.release_tail_save_pins(&scheduled.tail_saves);
+        self.drain_deferred_gdn_slot_recycles();
 
         for i in 0..b {
             let cand_slice = &scheduled.round.out_state_slots[i * k1..(i + 1) * k1];
@@ -1108,6 +1113,7 @@ impl ContinuousScheduler {
                 .unpin_hicache_prefetch_ops(&scheduled.hicache_prefetch_ops);
         }
         self.release_tail_save_pins(&scheduled.tail_saves);
+        self.drain_deferred_gdn_slot_recycles();
 
         for i in 0..b {
             let cand_slice = &scheduled.round.out_state_slots[i * k1..(i + 1) * k1];

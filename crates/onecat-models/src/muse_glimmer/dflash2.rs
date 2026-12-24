@@ -323,11 +323,35 @@ impl MuseGlimmerRank {
                 false,
                 stream,
             )?;
+            let sync_key =
+                spec_graph_key(MTP_SYNC_GRAPH_BASE, layout.eff_b, layout.active_k, max_k);
             let df = self
                 .dflash2
                 .as_mut()
                 .ok_or_else(|| anyhow::anyhow!("MuseGlimmer DFlash-2 state not initialized"))?;
             df.spec_timer.mark_after_verify(stream)?;
+            // Populate DFlash2 draft ring context KV before returning so finishing stochastic
+            // rounds (where `any_alive == false` skips `execute_dflash2_sync`) still have fully
+            // materialized draft tails for `save_state_tails` prefix snapshotting.
+            if layout.use_graph && graph_cache.has(sync_key) {
+                graph_cache.launch(sync_key, stream)?;
+            } else {
+                let pos_ptr = if layout.has_rope_delta {
+                    df.ver_slot_ptr(12)
+                } else {
+                    df.ver_slot_ptr(1)
+                };
+                df.populate_context_kv(
+                    sess,
+                    (layout.eff_b * layout.k1) as i32,
+                    pos_ptr,
+                    df.ctx_slot_ptr(),
+                    &self.scratch.d_workspace,
+                    stream,
+                )?;
+            }
+            df.sync_launched_in_round = true;
+            df.prev_round_synced_async = true;
             df.finish_pending_draft_d2h(sess)?;
             return Ok((
                 df.collect_draft_tokens(layout.actual_b, layout.active_k),

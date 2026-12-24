@@ -7,7 +7,8 @@ use std::collections::HashMap;
 
 use crate::block_pool::PagedKvPool;
 use crate::hicache::{
-    HICACHE_SKIP_KV_EVICT_L1_BLOCK, HiCacheEvictOp, HiCachePrefetchOp, L2HostHiCache,
+    HICACHE_DROP_GDN_ONLY_L1_BLOCK, HICACHE_SKIP_KV_EVICT_L1_BLOCK, HiCacheEvictOp,
+    HiCachePrefetchOp, L2HostHiCache,
 };
 use crate::prefix_state::{HybridPrefixCache, HybridStateKind};
 use crate::radix_cache::PrefixKey;
@@ -525,4 +526,85 @@ fn state_slab_unit_eviction_spills_kv_and_host_state_atomically_to_l2() {
     assert!(!l2.has_gdn_snapshot(0xA1));
     assert!(l2.has_gdn_snapshot(0xA2));
     assert!(l2.has_gdn_snapshot(0xA3));
+}
+
+#[test]
+fn enforce_gdn_snapshot_cap_emits_explicit_drop_op_and_skips_pinned_entries() {
+    let bpb = 1024usize;
+    let mut l2 = L2HostHiCache::new(16 * bpb, bpb);
+    l2.set_max_gdn_snapshots(2);
+
+    let op1 = l2.record_evict(0xD1, 0, Some(1), None).unwrap();
+    let op2 = l2.record_evict(0xD2, 1, Some(2), None).unwrap();
+    // Pin oldest snapshot 0xD1 so cap enforcement MUST skip 0xD1 and drop 0xD2 instead!
+    let pf1 = l2.plan_prefetch(0xD1, 5, Some(9)).unwrap();
+    let _op3 = l2.record_evict(0xD3, 2, Some(3), None).unwrap();
+
+    assert!(l2.has_gdn_snapshot(0xD1));
+    assert!(!l2.has_gdn_snapshot(0xD2));
+    assert!(l2.has_gdn_snapshot(0xD3));
+
+    let drops = l2.take_pending_gdn_drops();
+    assert_eq!(drops.len(), 1);
+    assert_eq!(drops[0].block_hash, 0xD2);
+    assert_eq!(drops[0].l1_block_id, HICACHE_DROP_GDN_ONLY_L1_BLOCK);
+    assert_eq!(drops[0].l2_slot_id, op2.l2_slot_id);
+    assert_ne!(drops[0].l2_slot_id, op1.l2_slot_id);
+    l2.unpin_prefetch_ops(&[pf1]);
+}
+
+#[test]
+fn atomic_l2_restore_rolls_back_partial_alloc_with_zero_orphans_or_dangling_prefetches() {
+    let bpb = 1024usize;
+    // L1 has 4 blocks (block_size=4). Seed 3 blocks into L2.
+    let mut pool = PagedKvPool::new(4, 4, true);
+    pool.enable_hicache(16 * bpb, bpb);
+
+    let prompt_a: Vec<i32> = (1..=13).collect(); // 3 full blocks
+    pool.register_sequence(1, &prompt_a, true).unwrap();
+    pool.append_slots(1, prompt_a.len()).unwrap();
+    pool.commit_prefix_blocks(1, &prompt_a);
+    let hashes_a = pool.compute_block_hashes(&prompt_a);
+    assert_eq!(hashes_a.len(), 3);
+    pool.free_sequence(1);
+
+    // Evict all 3 blocks into L2 using Prompt B.
+    let prompt_b: Vec<i32> = (500..516).collect();
+    pool.register_sequence(2, &prompt_b, true).unwrap();
+    pool.append_slots(2, prompt_b.len()).unwrap();
+    let _ = pool.take_evict_ops();
+    pool.free_sequence(2);
+    assert_eq!(pool.l2_cached_blocks(), 3);
+
+    // Hold 2 L1 blocks with active seq 3, leaving only 2 free blocks (< 3 needed + 1 tail).
+    pool.register_sequence(3, &[900, 901, 902, 903, 904], false)
+        .unwrap();
+    pool.append_slots(3, 5).unwrap();
+    assert_eq!(pool.free_blocks(), 2);
+
+    let key_a = PrefixKey::from_tokens(&prompt_a[..12], 4);
+    let (pm, prefetch_ops) = pool
+        .register_sequence_with_l2_key_atomic_for_lora(
+            10,
+            &key_a,
+            prompt_a.len(),
+            3,
+            0,
+            true,
+            |_| None,
+        )
+        .unwrap();
+    // Atomic rollback MUST leave 0 cached blocks, 0 prefetch ops, 0 Radix entries, and 0 L2 pins!
+    assert_eq!(pm.cached_blocks, 0);
+    assert!(prefetch_ops.is_empty());
+    assert_eq!(pool.radix_cached_blocks(), 0);
+    assert_eq!(pool.free_blocks(), 2);
+    assert_eq!(pool.free_blocks(), scan_free_blocks(&pool));
+    for &h in &hashes_a {
+        assert_eq!(pool.hicache().unwrap().in_flight_pins(h), 0);
+    }
+    pool.free_sequence(10);
+    pool.free_sequence(3);
+    assert_eq!(pool.free_blocks(), 4);
+    pool.radix.assert_invariants();
 }

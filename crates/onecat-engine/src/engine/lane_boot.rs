@@ -376,6 +376,7 @@ fn record_lane_chunk_done(
     if delta > 0 && elapsed_s > 0.0 {
         metrics.last_prefill_tps = delta as f64 / elapsed_s;
     }
+    shared.record_progress(true);
     metrics.dirty = true;
 }
 

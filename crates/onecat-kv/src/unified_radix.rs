@@ -1,17 +1,8 @@
 // onecat-loc-exempt: Cohesive UnifiedRadixCache tree topology, pin/split, and FlashStates Unit Eviction
 // SPDX-License-Identifier: LicenseRef-MITNC-1.0
 // Copyright (c) 2025-2026 1CatAI and contributors
-// 1Cat-vLLM 2.3.1 — Pure-Rust SGLang-style UnifiedRadixCache with FlashStates Unit Eviction.
-//
-// Safe, arena-backed compressed RadixTree unifying KV block topology and state-anchor liveness:
-// - Block-aligned text (`PrefixToken::Text`) and multimodal (`PrefixToken::ImageHash`) keys
-// - LoRA adapter namespace isolation via `root_prefix_seed(lora_adapter_hash)`
-// - Arbitrary compressed-edge node splitting preserving active `NodeId` handles & state counts
-// - Root-to-leaf reference pinning (`lock_ref`) + Orphan-First Leaf-LRU eviction
-// - SGLang FlashStates Unit Eviction (PR #50951): detaching an evicted state checkpoint
-//   immediately reclaims its exclusive trailing unpinned KV blocks back to the physical block pool
-// - O(matched_blocks) read-only `match_prefix_len` for SGLang LPM scheduler admission
-// - Shared-prefix split boundary detection for sparse recurrent-state checkpointing
+//! Compressed radix tree for block-aligned text and image keys, isolated by LoRA adapter.
+//! Stable node handles, orphan-first LRU and FlashStates unit eviction (SGLang #50951).
 
 use std::collections::{BTreeSet, HashMap, HashSet};
 
@@ -722,8 +713,7 @@ impl UnifiedRadixCache {
         evicted
     }
 
-    /// Fast read-only O(matched_prefix_blocks) query returning contiguous matched prefix blocks
-    /// (used for SGLang LPM scheduler queue sorting).
+    /// Read-only O(matched blocks) query for LPM queue sorting.
     pub fn match_prefix_len(&self, keys: &[u64]) -> usize {
         self.visit_prefix_blocks(keys, |_| {})
     }
@@ -1019,6 +1009,28 @@ impl UnifiedRadixCache {
             adopted,
             canonical,
         )
+    }
+
+    /// Pins the RadixTree node (and its ancestors) holding `block_hash` against KV eviction.
+    pub fn pin_hash(&mut self, block_hash: u64) -> bool {
+        let Some(&nid) = self.hash_to_node.get(&block_hash) else {
+            return false;
+        };
+        if nid == ROOT_ID || self.node(nid).is_none() {
+            return false;
+        }
+        self.inc_lock_ref(nid);
+        true
+    }
+
+    /// Releases one eviction pin acquired via [`Self::pin_hash`].
+    pub fn unpin_hash(&mut self, block_hash: u64) {
+        if let Some(&nid) = self.hash_to_node.get(&block_hash)
+            && nid != ROOT_ID
+            && self.node(nid).is_some()
+        {
+            self.dec_lock_ref(nid);
+        }
     }
 
     pub fn inc_lock_ref(&mut self, leaf_id: NodeId) {

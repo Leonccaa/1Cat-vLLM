@@ -709,3 +709,58 @@ impl UnifiedLmHead {
         )
     }
 }
+
+/// Finishes an N-gram speculative verify round's LM-head step (exact logits or greedy argmax+D2H).
+#[allow(clippy::too_many_arguments)]
+pub fn finish_ngram_verify_lm_head(
+    sess: &Session,
+    comm: Option<&Comm>,
+    lm_head: &UnifiedLmHead,
+    d_hidden: &onecat_ops::DeviceBuffer,
+    d_workspace: &onecat_ops::DeviceBuffer,
+    actual_tokens: i32,
+    materialize_logits: bool,
+    drafts: Vec<i32>,
+    stream: OnecatStream,
+) -> Result<(Vec<i32>, Vec<i32>)> {
+    let ws_ptr = DeviceMutPtr::from_buf(d_workspace);
+    let ws_bytes = d_workspace.len();
+    if materialize_logits {
+        lm_head.project_logits_only(
+            sess,
+            DevicePtr::from_buf(d_hidden),
+            actual_tokens,
+            ws_ptr,
+            ws_bytes,
+            0,
+            0,
+            stream,
+        )?;
+        return Ok((drafts, vec![0i32; actual_tokens as usize]));
+    }
+    lm_head.project_and_local_argmax(
+        sess,
+        DevicePtr::from_buf(d_hidden),
+        actual_tokens,
+        ws_ptr,
+        ws_bytes,
+        0,
+        0,
+        stream,
+    )?;
+    lm_head.finish_greedy_argmax(
+        comm,
+        actual_tokens,
+        DeviceMutPtr::from_buf(&lm_head.d_verify_tokens),
+        true,
+        true,
+        false,
+        stream,
+    )?;
+    let mut verify_tokens = vec![0i32; actual_tokens as usize];
+    lm_head
+        .d_verify_tokens
+        .copy_to_host_slice(&mut verify_tokens, stream)?;
+    onecat_ops::stream_sync(stream)?;
+    Ok((drafts, verify_tokens))
+}

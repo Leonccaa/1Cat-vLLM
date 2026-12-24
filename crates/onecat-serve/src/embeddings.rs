@@ -308,7 +308,9 @@ pub async fn embeddings_handler(
     let engine = Arc::clone(&state.engine);
 
     let t_embed = Instant::now();
-    let result = tokio::task::spawn_blocking(move || {
+    let timeout_secs = state.ops.config.request_timeout_secs;
+    let progress = crate::progress_timeout::engine_progress_probe(&state.engine);
+    let task = tokio::task::spawn_blocking(move || {
         let token_seqs =
             prepare_embedding_token_sequences_with(normalized, max_context, vocab_size, |t| {
                 engine.encode_raw(t).map_err(|e| e.to_string())
@@ -317,8 +319,17 @@ pub async fn embeddings_handler(
         engine
             .embed_token_sequences(&token_seqs, dimensions)
             .map_err(|e| EmbedExecError::Engine(e.to_string()))
-    })
-    .await;
+    });
+    let Ok(result) = crate::progress_timeout::timeout_with_progress(
+        std::time::Duration::from_secs(timeout_secs),
+        move || progress(),
+        task,
+    )
+    .await
+    else {
+        state.metrics.record_error();
+        return crate::ops_middleware::gateway_timeout_error(timeout_secs);
+    };
 
     match result {
         Ok(Ok(embeddings)) => {

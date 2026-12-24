@@ -49,17 +49,24 @@ where
     let slice = idle_timeout
         .min(PROGRESS_CHECK_SLICE)
         .max(Duration::from_millis(5));
+    let started_at = Instant::now();
+    let max_wall = idle_timeout.saturating_mul(6);
     let mut last_step = progress();
     let mut stall_since = Instant::now();
     tokio::pin!(fut);
     loop {
-        let remaining = idle_timeout.saturating_sub(stall_since.elapsed());
+        let idle_rem = idle_timeout.saturating_sub(stall_since.elapsed());
+        let wall_rem = max_wall.saturating_sub(started_at.elapsed());
+        let remaining = idle_rem.min(wall_rem);
         if remaining.is_zero() {
             return Err(());
         }
         match tokio::time::timeout(slice.min(remaining), &mut fut).await {
             Ok(val) => return Ok(val),
             Err(_) => {
+                if started_at.elapsed() >= max_wall {
+                    return Err(());
+                }
                 let cur = progress();
                 if cur != last_step {
                     last_step = cur;

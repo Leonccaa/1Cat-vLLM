@@ -88,6 +88,7 @@ pub struct ResidentKvSummary {
     pub kv_full_ctx_slots: usize,
     pub usable_gdn_slots: usize,
     pub prefix_gdn_slots: usize,
+    pub has_recurrent_prefix_state: bool,
     pub per_rank_usable_kv_blocks: Vec<usize>,
 }
 
@@ -101,9 +102,6 @@ impl ResidentKvSummary {
         prefix_gdn_slots: usize,
     ) -> Self {
         let usable_kv_capacity_tokens = usable_kv_blocks.saturating_mul(plan.block_size);
-        let kv_full_ctx_slots = usable_kv_capacity_tokens
-            .checked_div(plan.max_context)
-            .unwrap_or(0);
         Self {
             block_size: plan.block_size,
             planned_kv_blocks: plan.vram.num_kv_blocks,
@@ -114,28 +112,33 @@ impl ResidentKvSummary {
             graph_padding_blocks_excluded: 1,
             effective_max_context: plan.max_context,
             configured_max_concurrency: plan.max_concurrency,
-            kv_full_ctx_slots,
+            kv_full_ctx_slots: usable_kv_capacity_tokens
+                .checked_div(plan.max_context)
+                .unwrap_or(0),
             usable_gdn_slots,
             prefix_gdn_slots,
+            has_recurrent_prefix_state: plan.prefix_state.kind.has_prefix_state()
+                || prefix_gdn_slots > 0,
             per_rank_usable_kv_blocks,
         }
     }
 
-    /// Sustainable concurrent independent warm-prefix streams (capped by dedicated GDN prefix
-    /// snapshot slots on hybrid GDN models, or by `configured_max_concurrency` on pure-attention).
+    /// Sustainable concurrent independent warm-prefix streams.
     #[inline]
     pub fn warm_prefix_streams(&self) -> usize {
-        if self.usable_gdn_slots > 0 {
+        if self.has_recurrent_prefix_state {
             self.prefix_gdn_slots.min(self.configured_max_concurrency)
         } else {
             self.configured_max_concurrency
         }
     }
 
-    /// Names the binding constraint on concurrent independent warm-prefix retention (RSI-0073).
+    /// Binding constraint on concurrent independent warm-prefix retention (RSI-0073).
     #[inline]
     pub fn warm_prefix_limited_by(&self) -> &'static str {
-        if self.usable_gdn_slots > 0 && self.prefix_gdn_slots < self.configured_max_concurrency {
+        if self.has_recurrent_prefix_state
+            && self.prefix_gdn_slots < self.configured_max_concurrency
+        {
             "gdn_prefix_slots"
         } else {
             "configured_max_conc"
@@ -143,7 +146,7 @@ impl ResidentKvSummary {
     }
 
     pub fn summary_line(&self) -> String {
-        let gdn_suffix = if self.usable_gdn_slots > 0 {
+        let gdn_suffix = if self.has_recurrent_prefix_state {
             format!(
                 " | prefix_gdn_slots={} | warm_prefix_streams={} ({})",
                 self.prefix_gdn_slots,
@@ -741,21 +744,18 @@ impl SpecGpuTimingSummary {
         min_batch: usize,
         expected_k: Option<usize>,
     ) -> Self {
-        let filtered: Vec<SpecGpuTimingSample> = samples
-            .iter()
-            .copied()
-            .filter(|s| {
-                (s.active_batch as usize) >= min_batch.max(1)
-                    && expected_k.is_none_or(|k| (s.active_k as usize) == k)
-                    && !s.overlapped_with_lane
-                    && !s.had_trim
-            })
-            .collect();
+        let ok = |s: &&SpecGpuTimingSample| {
+            (s.active_batch as usize) >= min_batch.max(1)
+                && expected_k.is_none_or(|k| (s.active_k as usize) == k)
+                && !s.overlapped_with_lane
+                && !s.had_trim
+        };
+        let filtered: Vec<_> = samples.iter().filter(ok).copied().collect();
         Self::from_samples(&filtered)
     }
 }
 
-/// Fallback per-rank whole-round CUDA Event pair for speculative runners without internal split events.
+/// Fallback per-rank whole-round CUDA Event pair when a runner lacks split events.
 #[derive(Default)]
 pub(super) struct RankGpuTimer {
     events: Option<(Event, Event)>,

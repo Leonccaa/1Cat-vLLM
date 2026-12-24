@@ -732,6 +732,15 @@ impl ModelRunner for Qwen4MoeRank {
         self.embed_tokens_impl(sess, comm, token_ids, pooling, dimensions, stream)
     }
 
+    fn max_rows_after_saved_state(&self) -> Option<usize> {
+        Some(
+            self.dflash2
+                .as_ref()
+                .and_then(|d| d.ring.as_ref())
+                .map_or(usize::MAX, |r| r.layout.spare()),
+        )
+    }
+
     fn has_vision_tower(&self) -> bool {
         self.vision.has_vision()
     }
@@ -742,6 +751,13 @@ impl ModelRunner for Qwen4MoeRank {
         comm: Option<&Comm>,
         stream: OnecatStream,
     ) -> Result<()> {
+        self.lm_head
+            .reconcile_optional_packs_lockstep(sess, comm, stream)?;
+        if let Some(ref mut mtp) = self.mtp
+            && let Some(ref mut own) = mtp.own_lm_head
+        {
+            own.reconcile_optional_packs_lockstep(sess, comm, stream)?;
+        }
         let sh = &self.shared;
         if sh.use_hc
             && sh.tp_size == 4

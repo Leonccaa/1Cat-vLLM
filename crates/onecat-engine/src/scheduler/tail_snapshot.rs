@@ -108,9 +108,12 @@ impl ContinuousScheduler {
             if let Some(pos) = self
                 .pending_tail_save_pins
                 .iter()
-                .position(|&(slot, _)| slot == dst)
+                .position(|&(slot, _, _)| slot == dst)
             {
-                let (_, hash) = self.pending_tail_save_pins.remove(pos);
+                let (_, hash, pinned_kv) = self.pending_tail_save_pins.remove(pos);
+                if pinned_kv {
+                    self.kv_pool.unpin_prefix_hash(hash);
+                }
                 if let Some(ref mut hc) = self.hybrid_cache {
                     let _ = hc.unpin_saved(hash);
                 }
@@ -119,8 +122,9 @@ impl ContinuousScheduler {
     }
 
     /// Queues the copies of a finished step's prompt checkpoints that were registered.
-    /// Pins each target hash until the next step finishes `save_state_tails` so Premix L2
-    /// demotion or slot reuse can never read or overwrite an unmaterialized GPU tail slot.
+    /// Pins each target hash in BOTH `HybridPrefixCache` and `UnifiedRadixCache` until the next
+    /// step finishes `save_state_tails` so KV eviction, Premix L2 demotion, or slot reuse can
+    /// never read or overwrite an unmaterialized GPU tail slot.
     pub(super) fn queue_prompt_tail_saves(&mut self, deferred: &[(i32, i32, i32, u64)]) {
         for &(src, dst, tokens, hash) in deferred {
             if self
@@ -128,9 +132,12 @@ impl ContinuousScheduler {
                 .as_ref()
                 .is_some_and(|hc| holds(hc, hash, dst))
             {
+                let pinned_kv = self.kv_pool.pin_prefix_hash(hash);
                 if let Some(ref mut hc) = self.hybrid_cache {
                     let _ = hc.pin_for_save(hash);
-                    self.pending_tail_save_pins.push((dst, hash));
+                    self.pending_tail_save_pins.push((dst, hash, pinned_kv));
+                } else if pinned_kv {
+                    self.kv_pool.unpin_prefix_hash(hash);
                 }
                 self.pending_tail_saves.push((src, dst, tokens));
             }
@@ -205,10 +212,13 @@ impl ContinuousScheduler {
             .as_ref()
             .is_some_and(|hc| holds(hc, boundary_hash, dst_prefix_slot))
         {
+            let pinned_kv = self.kv_pool.pin_prefix_hash(boundary_hash);
             if let Some(ref mut hc) = self.hybrid_cache {
                 let _ = hc.pin_for_save(boundary_hash);
                 self.pending_tail_save_pins
-                    .push((dst_prefix_slot, boundary_hash));
+                    .push((dst_prefix_slot, boundary_hash, pinned_kv));
+            } else if pinned_kv {
+                self.kv_pool.unpin_prefix_hash(boundary_hash);
             }
             self.pending_tail_saves
                 .push((seq.gdn_slot, dst_prefix_slot, end as i32));

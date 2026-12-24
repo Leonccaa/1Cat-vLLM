@@ -306,6 +306,7 @@ fn rsi_0048_and_0049_status_kv_and_speculative_json_contract() {
             kv_full_ctx_slots: 3,
             usable_gdn_slots: 16,
             prefix_gdn_slots: 48,
+            has_recurrent_prefix_state: true,
             per_rank_usable_kv_blocks: vec![25_800, 25_790, 25_805, 25_801],
         },
         ..StartupBreakdown::default()

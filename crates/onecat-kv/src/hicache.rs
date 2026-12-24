@@ -15,6 +15,11 @@ pub const DEFAULT_HICACHE_MAX_BYTES: usize = 4 * 1024 * 1024 * 1024;
 /// in L2 and only the attached GDN snapshot slot needs D2H offload.
 pub const HICACHE_SKIP_KV_EVICT_L1_BLOCK: usize = usize::MAX;
 
+/// Sentinel `l1_block_id` on [`HiCacheEvictOp`] instructing workers to release the host GDN
+/// snapshot buffer attached to `l2_slot_id` after `L2HostHiCache::enforce_gdn_snapshot_cap`
+/// stripped it (keeps worker `gdn_bufs` 1:1 locked to scheduler metadata).
+pub const HICACHE_DROP_GDN_ONLY_L1_BLOCK: usize = usize::MAX - 1;
+
 /// DMA transfer plan for offloading one evicted L1 GPU KV block (+ optional hybrid state snapshot) to L2.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct HiCacheEvictOp {
@@ -126,6 +131,7 @@ pub struct L2HostHiCache {
     max_gdn_snapshots: usize,
     gdn_snapshot_order: VecDeque<u64>,
     gdn_snapshot_count: usize,
+    pending_gdn_drops: Vec<HiCacheEvictOp>,
     next_gen: u64,
     tick: u64,
     l2_bytes_used: usize,
@@ -154,6 +160,7 @@ impl L2HostHiCache {
             max_gdn_snapshots: 0,
             gdn_snapshot_order: VecDeque::new(),
             gdn_snapshot_count: 0,
+            pending_gdn_drops: Vec::new(),
             next_gen: 0,
             tick: 0,
             l2_bytes_used: 0,
@@ -531,6 +538,30 @@ impl L2HostHiCache {
         }
     }
 
+    /// Temporarily pins candidate L2 hashes so L1 block allocation during a multi-block restore
+    /// cannot LRU-evict later candidates in the same prefix.
+    pub fn pin_hashes(&mut self, hashes: &[u64]) {
+        for &h in hashes {
+            if let Some(entry) = self.entries.get_mut(&h) {
+                entry.in_flight_pins = entry.in_flight_pins.saturating_add(1);
+            }
+        }
+    }
+
+    /// Releases temporary pins acquired via [`Self::pin_hashes`].
+    pub fn unpin_hashes(&mut self, hashes: &[u64]) {
+        for &h in hashes {
+            if let Some(entry) = self.entries.get_mut(&h) {
+                entry.in_flight_pins = entry.in_flight_pins.saturating_sub(1);
+            }
+        }
+    }
+
+    /// Drains host GDN snapshot drop directives emitted by [`Self::enforce_gdn_snapshot_cap`].
+    pub fn take_pending_gdn_drops(&mut self) -> Vec<HiCacheEvictOp> {
+        std::mem::take(&mut self.pending_gdn_drops)
+    }
+
     /// Explicitly removes `block_hash` from L2, freeing its slot and byte budget.
     pub fn remove(&mut self, block_hash: u64) -> Option<usize> {
         let removed = self.entries.remove(&block_hash)?;
@@ -659,10 +690,18 @@ impl L2HostHiCache {
                 continue;
             }
             let payload_bytes = entry.gdn_payload.as_ref().map_or(0, Vec::len);
+            let slot_id = entry.slot_id;
             entry.gdn_snapshot_slot = None;
             entry.gdn_payload = None;
             self.l2_bytes_used = self.l2_bytes_used.saturating_sub(payload_bytes);
             self.gdn_snapshot_count = self.gdn_snapshot_count.saturating_sub(1);
+            self.pending_gdn_drops.push(HiCacheEvictOp {
+                block_hash: h,
+                l1_block_id: HICACHE_DROP_GDN_ONLY_L1_BLOCK,
+                l2_slot_id: slot_id,
+                gdn_snapshot_slot: None,
+                src_state_slab_slot: None,
+            });
         }
     }
 

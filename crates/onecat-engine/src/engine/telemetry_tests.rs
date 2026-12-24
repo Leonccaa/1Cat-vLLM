@@ -368,6 +368,7 @@ fn rsi_0073_resident_kv_summary_reports_warm_prefix_streams_ceiling() {
         kv_full_ctx_slots: 1,
         usable_gdn_slots: 328,
         prefix_gdn_slots: 32,
+        has_recurrent_prefix_state: true,
         per_rank_usable_kv_blocks: vec![29_514; 4],
     };
     assert_eq!(kv.warm_prefix_streams(), 32);
@@ -375,6 +376,18 @@ fn rsi_0073_resident_kv_summary_reports_warm_prefix_streams_ceiling() {
     let line = kv.summary_line();
     assert!(line.contains("prefix_gdn_slots=32"));
     assert!(line.contains("warm_prefix_streams=32 (gdn_prefix_slots)"));
+
+    // Pure-KV models (e.g. Gemma 4) with `usable_gdn_slots == max_batch` and
+    // `has_recurrent_prefix_state == false` must NOT print bogus `warm_prefix_streams=0`.
+    let pure_kv = ResidentKvSummary {
+        usable_gdn_slots: 64,
+        prefix_gdn_slots: 0,
+        has_recurrent_prefix_state: false,
+        ..kv
+    };
+    assert_eq!(pure_kv.warm_prefix_streams(), 64);
+    assert_eq!(pure_kv.warm_prefix_limited_by(), "configured_max_conc");
+    assert!(!pure_kv.summary_line().contains("prefix_gdn_slots"));
 }
 
 /// Even if a plan still carries native host budgets, a Host KV rank must not read them back.

@@ -271,6 +271,7 @@ pub(super) fn compute_qwen35_kv_blocks_budget(
     if !has_dflash2 {
         let extra_total = extra_gdn_vram_bytes
             .saturating_add(multitier_graph_headroom)
+            .saturating_add(weight_delta)
             .saturating_add(prefill_lane_reserve_bytes);
         if extra_total == 0 {
             return plan_num_kv_blocks;
@@ -293,6 +294,7 @@ pub(super) fn compute_qwen35_kv_blocks_budget(
 /// Mini-PD prefill-lane VRAM reserve, and runtime scratch/QPN8 weights.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn budget_kv_blocks_for_dflash2(
+    sess: &Session,
     arena: &WeightArena,
     plan: &SM70ExecutionPlan,
     rank: usize,
@@ -318,80 +320,73 @@ pub(super) fn budget_kv_blocks_for_dflash2(
         0
     };
     let main_kv_per_block = num_kv_layers * 2 * (main_data + main_scale);
-    let vision_ws = crate::blocks::VisionBridge::estimated_post_kv_workspace_bytes(arena);
-    let graph_and_vision = multitier_graph_headroom.saturating_add(vision_ws);
-    let Some(meta) = df_meta else {
-        let mtp_kv_per_block = if df_max_batch > 0 {
-            if plan.kv_codec == KvCodecKind::Fp16 {
-                let int8_data = block_size * local_kv_heads * head_dim;
-                let int8_scale = block_size * local_kv_heads * std::mem::size_of::<f32>();
-                2 * (int8_data + int8_scale)
-            } else {
-                2 * (main_data + main_scale)
-            }
-        } else {
-            0
-        };
-        let per_block = (main_kv_per_block + mtp_kv_per_block).max(1);
-        let budgeted = compute_qwen35_kv_blocks_budget(
-            plan.vram.kv_cache_bytes as usize,
-            plan.vram.num_kv_blocks,
-            main_kv_per_block,
-            per_block,
-            0,
-            false,
-            extra_gdn_vram_bytes,
-            graph_and_vision,
-            0,
-            0,
-            prefill_lane_reserve_bytes,
-        );
-        if log_budget && rank == 0 {
-            info!(
-                kv_codec = plan.kv_codec.as_str(),
-                mtp_max_batch = df_max_batch,
-                total_kv_blocks = budgeted,
-                plan_kv_blocks = plan.vram.num_kv_blocks,
-                prefix_gdn_slots,
-                gdn_extra_mb = extra_gdn_vram_bytes / (1024 * 1024),
-                prefill_lane_reserve_mb = prefill_lane_reserve_bytes / (1024 * 1024),
-                "budgeted Qwen35Dense KV cache blocks + dynamic GDN prefix pool"
-            );
-        }
-        return budgeted;
-    };
-    let df_kv_per_block = meta.kv_bytes_per_block(tp_size, block_size, plan.kv_codec);
+    let graph_and_vision = multitier_graph_headroom
+        .saturating_add(crate::blocks::VisionBridge::estimated_post_kv_workspace_bytes(arena));
     let weight_delta = (arena.manifest.arena_bytes as usize)
         .saturating_sub(plan.vram.estimated_weights_bytes as usize);
-    let df_scratch = meta
-        .estimate_scratch_vram_bytes(tp_size, df_max_batch, max_step_tokens)
-        .saturating_add(meta.rope_table_bytes(plan.max_context.max(4096)));
-    let budgeted = compute_qwen35_kv_blocks_budget(
+    let (has_df, df_kv_per_block, mtp_or_main_per_block, df_scratch) = match df_meta {
+        Some(meta) => (
+            true,
+            meta.kv_bytes_per_block(tp_size, block_size, plan.kv_codec),
+            main_kv_per_block,
+            meta.estimate_scratch_vram_bytes(tp_size, df_max_batch, max_step_tokens)
+                .saturating_add(meta.rope_table_bytes(plan.max_context.max(4096))),
+        ),
+        None => {
+            let mtp_b = if df_max_batch == 0 {
+                0
+            } else if plan.kv_codec == KvCodecKind::Fp16 {
+                2 * (block_size * local_kv_heads * (head_dim + std::mem::size_of::<f32>()))
+            } else {
+                2 * (main_data + main_scale)
+            };
+            (false, 0, (main_kv_per_block + mtp_b).max(1), 0)
+        }
+    };
+    let plan_budgeted = compute_qwen35_kv_blocks_budget(
         plan.vram.kv_cache_bytes as usize,
         plan.vram.num_kv_blocks,
         main_kv_per_block,
-        main_kv_per_block,
+        mtp_or_main_per_block,
         df_kv_per_block,
-        true,
+        has_df,
         extra_gdn_vram_bytes,
         graph_and_vision,
         weight_delta,
         df_scratch,
         prefill_lane_reserve_bytes,
     );
+    let live_per_block = if has_df {
+        (main_kv_per_block + df_kv_per_block).max(1)
+    } else {
+        mtp_or_main_per_block
+    };
+    let live_reserve = extra_gdn_vram_bytes
+        .saturating_add(graph_and_vision)
+        .saturating_add(df_scratch)
+        .saturating_add(prefill_lane_reserve_bytes)
+        .saturating_add(512 * 1024 * 1024);
+    let live_blocks = onecat_ops::runtime::device_query(sess.device_id())
+        .ok()
+        .map_or(usize::MAX, |q| {
+            (q.free_vram_bytes as usize)
+                .saturating_sub(live_reserve)
+                .checked_div(live_per_block)
+                .unwrap_or(0)
+        });
+    let budgeted = plan_budgeted.min(live_blocks);
     if log_budget && rank == 0 {
         info!(
             kv_codec = plan.kv_codec.as_str(),
             df_max_batch,
+            has_dflash2 = has_df,
             total_kv_blocks = budgeted,
             plan_kv_blocks = plan.vram.num_kv_blocks,
             prefix_gdn_slots,
-            main_kb = main_kv_per_block / 1024,
-            df_kb = df_kv_per_block / 1024,
             df_scratch_mb = df_scratch / (1024 * 1024),
             gdn_extra_mb = extra_gdn_vram_bytes / (1024 * 1024),
             prefill_lane_reserve_mb = prefill_lane_reserve_bytes / (1024 * 1024),
-            "budgeted Qwen35Dense KV cache blocks for DFlash2 sidecar + dynamic GDN prefix pool"
+            "budgeted Qwen35Dense KV cache blocks + dynamic GDN prefix pool"
         );
     }
     budgeted

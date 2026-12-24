@@ -364,3 +364,123 @@ fn gdn_l2_state_eviction_spills_unit_into_l2_hicache_and_restores_on_reprobe() {
     assert_eq!(cached_on_reprobe, 64);
     assert!(s.kv_pool.hicache_metrics().l2_prefetch_hits > 0);
 }
+
+#[test]
+fn pending_tail_save_pins_kv_radix_leaf_until_gpu_copy_completes() {
+    // Tiny KV pool (12 blocks * 16 = 192 tokens) with tail snapshots enabled.
+    let kv = PagedKvPool::new(12, 16, true);
+    let mut s = ContinuousScheduler::new(kv, ACTIVE, 4, 4096, 4096, true, 0, 0, vec![63])
+        .with_hybrid_prefix_cache(PREFIX_START, 16)
+        .with_tail_snapshots(true);
+
+    // Run request 1 (80 prompt + 20 generated -> tail checkpoint at 96 tokens = 6 blocks).
+    // Leave pending tail save queued (not yet executed by GPU worker).
+    let p1 = prompt(80, 17);
+    let _ = steps(&mut s, 1, p1, 20);
+    assert!(
+        !s.pending_tail_saves.is_empty(),
+        "answer tail save must be queued until next GPU step executes it"
+    );
+    let (_, pending_dst, _) = s.pending_tail_saves[0];
+    let pending_hash = s
+        .pending_tail_save_pins
+        .iter()
+        .find(|&&(slot, _, _)| slot == pending_dst)
+        .map(|&(_, h, pinned_kv)| {
+            assert!(pinned_kv, "pending tail save must pin KV radix leaf");
+            h
+        })
+        .expect("pending tail save pin must exist");
+
+    // Enqueue a second unrelated prompt (80 tokens = 5 blocks) forcing KV pressure; because
+    // the pending tail-save leaf is pinned in UnifiedRadixCache, its KV block + GDN slot cannot
+    // be evicted before the next step drains `pending_tail_saves`!
+    let (tx2, _rx2) = mpsc::unbounded_channel();
+    s.enqueue(request(2, prompt(80, 91), 1, tx2));
+    let Some(ScheduledWork::Standard(step2)) = s.schedule_next() else {
+        panic!("expected step for req 2");
+    };
+    assert!(
+        step2
+            .tail_saves
+            .iter()
+            .any(|&(_, dst, _)| dst == pending_dst),
+        "pending tail save must still be intact and dispatched on next step"
+    );
+    assert!(
+        s.hybrid_cache
+            .as_ref()
+            .is_some_and(|hc| hc.contains(pending_hash)),
+        "pending tail-save checkpoint must not be invalidated before GPU execution"
+    );
+    s.commit_step(&step2, &vec![7i32; step2.seqs.len()], &tokenizer());
+    assert!(
+        !s.pending_tail_save_pins
+            .iter()
+            .any(|&(slot, _, _)| slot == pending_dst),
+        "req 1 tail save pin must be released after step commit"
+    );
+}
+
+#[test]
+fn pure_sliding_window_cache_skips_state_unit_eviction_of_global_kv() {
+    let kv = PagedKvPool::new(64, 16, true);
+    let mut s = ContinuousScheduler::new(kv, ACTIVE, 4, 4096, 4096, true, 0, 0, vec![63])
+        .with_hybrid_prefix_cache_kind(PREFIX_START, 2, true)
+        .with_tail_snapshots(true);
+    let p1 = prompt(80, 1);
+    let p2 = prompt(80, 100);
+    let p3 = prompt(80, 200);
+    let _ = run(&mut s, 1, p1.clone(), 1);
+    let _ = run(&mut s, 2, p2, 1);
+    let _ = run(&mut s, 3, p3, 1);
+    // Even though SWA snapshot slots (cap=2) evicted p1's state, Global KV blocks MUST remain
+    // resident in L1 RadixCache (not destroyed by state-unit eviction).
+    assert!(
+        s.kv_pool.match_prompt_prefix_blocks(&p1) >= 4,
+        "pure SWA models must not unit-evict Global KV when SWA snapshot slots roll over"
+    );
+}
+
+#[test]
+fn prefill_lane_defers_prompts_with_premix_l2_state_hit_to_main_path() {
+    let kv = PagedKvPool::new(256, 16, true);
+    let mut s = ContinuousScheduler::new(kv, ACTIVE, 4, 4096, 4096, true, 0, 1, vec![])
+        .with_hybrid_prefix_cache(PREFIX_START, 1)
+        .with_l2_state_cache(4)
+        .with_prefill_lane(onecat_plan::PrefillLanePlan {
+            enabled: true,
+            restricted_sms: 16,
+            full_sms: 64,
+            min_prompt_tokens: 64,
+            chunk_restricted: 64,
+            chunk_full: 64,
+            max_concurrent_jobs: 2,
+            prefer_main_when_idle: false,
+            estimated_vram_reserve_bytes: 0,
+            disabled_reason: None,
+        });
+
+    // Seed p1 (128 tokens) into L1 GDN slot 0, then push p2 (128 tokens) to demote p1's state
+    // into Premix CPU L2 state cache while keeping p1's KV blocks warm in GPU L1.
+    let p1 = prompt(128, 7);
+    let p2 = prompt(128, 55);
+    let _ = run(&mut s, 1, p1.clone(), 1);
+    let _ = run(&mut s, 2, p2, 1);
+    assert!(
+        s.l2_state_metrics().used >= 1,
+        "p1 state must be demoted to Premix L2 state cache"
+    );
+
+    // Enqueue p1_ext (p1 + 128 new tokens = 256 tokens >= min_prompt_tokens).
+    // `try_admit_to_lane` MUST reject it so Main Path runs `StateL2PromoteOp` first!
+    let mut p1_ext = p1;
+    p1_ext.extend(prompt(128, 88));
+    let (tx, _rx) = mpsc::unbounded_channel();
+    s.enqueue(request(3, p1_ext, 1, tx));
+    assert_eq!(
+        s.try_admit_to_lane(),
+        0,
+        "Prefill Lane must not admit a prompt requiring Premix L2 state promotion"
+    );
+}
