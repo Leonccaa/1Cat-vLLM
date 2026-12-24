@@ -203,7 +203,10 @@ impl MuseGlimmerRank {
             },
             stream,
         )?
-        .with_unpadded_vocab_size(unpadded_vocab_size);
+        .with_unpadded_vocab_size(unpadded_vocab_size)
+        .with_final_logit_softcapping(
+            (meta.final_logit_softcapping > 0.0).then_some(meta.final_logit_softcapping),
+        );
         if lm_head.weight.as_fp16_ptr().is_some() {
             lm_head.init_qpn8_qpn4_heads(sess, true, stream)?;
         }

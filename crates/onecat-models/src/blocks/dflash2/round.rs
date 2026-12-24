@@ -230,7 +230,7 @@ impl SharedDFlash2Engine {
             &round.draft_sampling,
             layout.actual_b,
             layout.active_k,
-            None,
+            lm_head.final_logit_softcapping,
             out_ptr,
             stream,
         )?;

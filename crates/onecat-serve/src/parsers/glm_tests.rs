@@ -459,13 +459,14 @@ fn typed_arguments_stay_a_prefix_and_keep_their_type() {
     );
 }
 
-/// Python-style literals are not JSON; the V2 schema formatter keeps them as strings, so the
-/// stream still extends to valid JSON.
+/// Python scalar literals (`True`/`False`/`None`) normalize to JSON scalars when the schema
+/// declares a matching non-string type; unparseable non-JSON literals still degrade to valid
+/// JSON strings so the stream extends cleanly.
 #[test]
 fn non_json_literals_degrade_to_valid_string_arguments() {
     typed_body_case(
         "<arg_key>flag</arg_key><arg_value>True</arg_value>",
-        json!({"flag": "True"}),
+        json!({"flag": true}),
     );
     typed_body_case(
         "<arg_key>items</arg_key><arg_value>['a', 'b']</arg_value>",

@@ -68,7 +68,7 @@ __device__ __forceinline__ void topk_insert4(float val, int32_t id, float& b1,
 template <bool kDirectAll>
 __global__ __launch_bounds__(256, 4) void lm_head_int8_qpn8_topk_stage1_kernel(
     const uint8_t* __restrict__ codes, const half* __restrict__ group_scales,
-    const half* __restrict__ input, int n, int m, int k, int vocab_offset) {
+    const half* __restrict__ input, int n, int valid_n, int m, int k, int vocab_offset) {
   alignas(16) __shared__ float s_part[8][8][33];
 
   const int bid = static_cast<int>(blockIdx.x);
@@ -149,12 +149,15 @@ __global__ __launch_bounds__(256, 4) void lm_head_int8_qpn8_topk_stage1_kernel(
 
     const int out_row = row_tile_base + warp;
     if (out_row < m) {
-      float val = (s_part[0][warp][lane] + s_part[1][warp][lane]) +
-                  (s_part[2][warp][lane] + s_part[3][warp][lane]) +
-                  (s_part[4][warp][lane] + s_part[5][warp][lane]) +
-                  (s_part[6][warp][lane] + s_part[7][warp][lane]);
+      const bool col_ok = (col_base + lane) < valid_n;
+      float val = col_ok
+          ? ((s_part[0][warp][lane] + s_part[1][warp][lane]) +
+             (s_part[2][warp][lane] + s_part[3][warp][lane]) +
+             (s_part[4][warp][lane] + s_part[5][warp][lane]) +
+             (s_part[6][warp][lane] + s_part[7][warp][lane]))
+          : kQpn8NegInf;
       if (isnan(val)) val = kQpn8NegInf;
-      const int32_t id = vocab_offset + col_base + lane;
+      int32_t id = col_ok ? (vocab_offset + col_base + lane) : 0x7fffffff;
       if constexpr (kDirectAll) {
         g_qpn8_topk_flat_val[out_row][col_base + lane] = val;
         g_qpn8_topk_flat_id[out_row][col_base + lane] = id;
@@ -182,6 +185,7 @@ __global__ __launch_bounds__(256, 4) void lm_head_int8_qpn8_topk_stage1_kernel(
           }
           if (lane == win_lane) {
             val = kQpn8NegInf;
+            id = 0x7fffffff;
           }
         }
       }
@@ -287,6 +291,7 @@ __global__ __launch_bounds__(256, 4) void lm_head_qpn8_topk_stage2_kernel(
         }
         if (fp >= 0) {
           s_val[fp] = kQpn8NegInf;
+          s_id[fp] = 0x7fffffff;
         }
       }
     }
@@ -379,6 +384,7 @@ __global__ __launch_bounds__(32, 8) void lm_head_sort_top32_write_kernel(
     }
     if (lane == win_lane) {
       v = kQpn8NegInf;
+      id = 0x7fffffff;
     }
   }
 }
@@ -415,6 +421,10 @@ extern "C" OnecatStatus onecat_lm_head_int8_qpn8_topk_sm70(
 
   const int n_tiles32 = n >> 5;
   const int row_tiles = (m + 7) >> 3;
+  const int rem_v = desc->unpadded_vocab_size - desc->vocab_offset;
+  const int valid_n = (desc->unpadded_vocab_size > 0)
+                          ? (rem_v <= 0 ? 0 : (rem_v < n ? rem_v : n))
+                          : n;
   int total_cands = 0;
   if (n_tiles32 <= 40) {
     total_cands = n;
@@ -422,7 +432,7 @@ extern "C" OnecatStatus onecat_lm_head_int8_qpn8_topk_sm70(
         <<<dim3(n_tiles32, row_tiles), 256, 0, cu_stream>>>(
             static_cast<const uint8_t*>(desc->codes),
             static_cast<const half*>(desc->scales_f16),
-            static_cast<const half*>(desc->input), n, m, k, desc->vocab_offset);
+            static_cast<const half*>(desc->input), n, valid_n, m, k, desc->vocab_offset);
   } else {
     const int num_ctas =
         (n_tiles32 < kQpn8TopkGridX) ? n_tiles32 : kQpn8TopkGridX;
@@ -431,7 +441,7 @@ extern "C" OnecatStatus onecat_lm_head_int8_qpn8_topk_sm70(
         <<<dim3(num_ctas, row_tiles), 256, 0, cu_stream>>>(
             static_cast<const uint8_t*>(desc->codes),
             static_cast<const half*>(desc->scales_f16),
-            static_cast<const half*>(desc->input), n, m, k, desc->vocab_offset);
+            static_cast<const half*>(desc->input), n, valid_n, m, k, desc->vocab_offset);
   }
   OnecatStatus st = check_kernel_launch("lm_head_int8_qpn8_topk_stage1");
   if (st != ONECAT_OK) return st;

@@ -8,7 +8,7 @@
 template <bool kTop2>
 __global__ __launch_bounds__(256, 4) void lm_head_int8_qpn8_generic_stage1_kernel(
     const uint8_t* __restrict__ codes, const half* __restrict__ group_scales,
-    const half* __restrict__ input, int n, int m, int k, int vocab_offset) {
+    const half* __restrict__ input, int n, int valid_n, int m, int k, int vocab_offset) {
   alignas(16) __shared__ float s_part[8][8][33];
 
   const int bid = static_cast<int>(blockIdx.x);
@@ -85,11 +85,14 @@ __global__ __launch_bounds__(256, 4) void lm_head_int8_qpn8_generic_stage1_kerne
 
     const int out_row = row_tile_base + warp;
     if (out_row < m) {
-      const float val = (s_part[0][warp][lane] + s_part[1][warp][lane]) +
-                        (s_part[2][warp][lane] + s_part[3][warp][lane]) +
-                        (s_part[4][warp][lane] + s_part[5][warp][lane]) +
-                        (s_part[6][warp][lane] + s_part[7][warp][lane]);
-      int32_t id = vocab_offset + col_base + lane;
+      const bool col_ok = (col_base + lane) < valid_n;
+      const float val = col_ok
+          ? ((s_part[0][warp][lane] + s_part[1][warp][lane]) +
+             (s_part[2][warp][lane] + s_part[3][warp][lane]) +
+             (s_part[4][warp][lane] + s_part[5][warp][lane]) +
+             (s_part[6][warp][lane] + s_part[7][warp][lane]))
+          : -3.402823466e+38f;
+      int32_t id = col_ok ? (vocab_offset + col_base + lane) : 0x7fffffff;
       if constexpr (kTop2) {
         float v1 = val, v2 = -3.402823466e+38f;
         int32_t i1 = id, i2 = 0x7fffffff;
@@ -170,7 +173,7 @@ template <int RowGroups, bool kTop2>
 __global__ __launch_bounds__(256, RowGroups <= 1 ? 4 : (RowGroups <= 2 ? 3 : 2))
 void lm_head_int4_qpn4_generic_stage1_kernel(
     const uint8_t* __restrict__ codes, const half* __restrict__ group_scales,
-    const half* __restrict__ input, int n, int m, int k, int vocab_offset) {
+    const half* __restrict__ input, int n, int valid_n, int m, int k, int vocab_offset) {
   constexpr int kSmRows = (RowGroups > 1) ? (RowGroups * 8) : 1;
   alignas(16) __shared__ float s_part[8][8][33];
   __shared__ float s_best_v[kSmRows];
@@ -282,12 +285,14 @@ void lm_head_int4_qpn4_generic_stage1_kernel(
       __syncthreads();
       const int out_row = row_tile_base + mg * 8 + warp;
       if (out_row < m) {
-        const float orig_val =
-            (s_part[0][warp][lane] + s_part[1][warp][lane]) +
-            (s_part[2][warp][lane] + s_part[3][warp][lane]) +
-            (s_part[4][warp][lane] + s_part[5][warp][lane]) +
-            (s_part[6][warp][lane] + s_part[7][warp][lane]);
-        const int32_t orig_id = vocab_offset + col_base + lane;
+        const bool col_ok = (col_base + lane) < valid_n;
+        const float orig_val = col_ok
+            ? ((s_part[0][warp][lane] + s_part[1][warp][lane]) +
+               (s_part[2][warp][lane] + s_part[3][warp][lane]) +
+               (s_part[4][warp][lane] + s_part[5][warp][lane]) +
+               (s_part[6][warp][lane] + s_part[7][warp][lane]))
+            : -3.402823466e+38f;
+        const int32_t orig_id = col_ok ? (vocab_offset + col_base + lane) : 0x7fffffff;
         float val = orig_val;
         int32_t id = orig_id;
 #pragma unroll
@@ -809,7 +814,7 @@ __device__ __forceinline__ void qpn4_store_sb_tile(
 template <int BM, bool kTop2>
 __global__ __launch_bounds__(256, 2) void lm_head_int4_qpn4_tiled_stage1_kernel(
     const uint8_t* __restrict__ codes, const half* __restrict__ group_scales,
-    const half* __restrict__ input, int n, int m, int k, int vocab_offset) {
+    const half* __restrict__ input, int n, int valid_n, int m, int k, int vocab_offset) {
   static_assert(BM == 32 || BM == 64);
   constexpr int kPartCols = (BM == 32) ? 130 : 66;
   union SmemBuf {
@@ -996,8 +1001,8 @@ __global__ __launch_bounds__(256, 2) void lm_head_int4_qpn4_tiled_stage1_kernel(
     auto reduce_chunk32 = [&](int s_r, int sm_c0, int glob_c0) {
       const int gc = glob_c0 + lane;
       const float orig_val =
-          (gc < n) ? smem.sPart[s_r][sm_c0 + lane] : -3.402823466e+38f;
-      const int32_t orig_id = (gc < n) ? (vocab_offset + gc) : 0x7fffffff;
+          (gc < valid_n) ? smem.sPart[s_r][sm_c0 + lane] : -3.402823466e+38f;
+      const int32_t orig_id = (gc < valid_n) ? (vocab_offset + gc) : 0x7fffffff;
       float val = orig_val;
       int32_t id = orig_id;
 #pragma unroll

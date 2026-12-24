@@ -1174,17 +1174,22 @@ extern "C" OnecatStatus onecat_bounded_int8_lm_head_phase1(
   const size_t workspace_bytes = desc->workspace_bytes;
   void* out_packed = desc->out_packed;
   const int32_t m = desc->m;
-  const int32_t n_local = desc->n_local;
+  const int32_t raw_n_local = desc->n_local;
   const int32_t k = desc->k;
   const int32_t vocab_offset = desc->vocab_offset;
   if (x_fp16 == nullptr || w_fp16 == nullptr || w_i8 == nullptr ||
       s_g128_fp16 == nullptr || e_row_l2 == nullptr || workspace == nullptr ||
-      out_packed == nullptr || m <= 0 || m > 256 || n_local <= 0 || k <= 0 ||
+      out_packed == nullptr || m <= 0 || m > 256 || raw_n_local <= 0 || k <= 0 ||
       (k & 511) != 0) {
     onecat::detail::set_last_error(
         "onecat_bounded_int8_lm_head_phase1: invalid arguments");
     return ONECAT_ERR_INVALID_ARG;
   }
+  const int32_t rem_v = desc->unpadded_vocab_size - vocab_offset;
+  const int32_t n_local =
+      (desc->unpadded_vocab_size > 0)
+          ? (rem_v <= 0 ? 0 : (rem_v < raw_n_local ? rem_v : raw_n_local))
+          : raw_n_local;
   onecat::detail::ScopedDevice dev_guard(
       onecat::detail::unwrap_stream_device(stream));
   if (dev_guard.err != cudaSuccess) {
@@ -1195,8 +1200,9 @@ extern "C" OnecatStatus onecat_bounded_int8_lm_head_phase1(
   // M <= 8: 4 CTAs/SM x 80 SMs = 320 CTAs (__dp4a).
   // M = 9..80 or 129..160: 3 CTAs/SM x 80 SMs = 240 CTAs (W8A16 HMMA884).
   // M = 81..128 or 161..256: 2 CTAs/SM x 80 SMs = 160 CTAs (BM=128 HMMA884).
-  const int32_t num_wg =
+  const int32_t raw_wg =
       (m <= 8) ? ceil_div(n_local, 8) : ceil_div(n_local, 64);
+  const int32_t num_wg = (raw_wg > 1) ? raw_wg : 1;
   const int32_t max_ctas =
       (m <= 8) ? 320 : (((m > 80 && m <= 128) || m > 160) ? 160 : 240);
   const int32_t num_ctas = (num_wg < max_ctas) ? num_wg : max_ctas;
@@ -1318,16 +1324,21 @@ extern "C" OnecatStatus onecat_bounded_int8_lm_head_phase2(
   void* out_packed = desc->out_packed;
   const int32_t tp_size = desc->tp_size;
   const int32_t m = desc->m;
-  const int32_t n_local = desc->n_local;
+  const int32_t raw_n_local = desc->n_local;
   const int32_t k = desc->k;
   const int32_t vocab_offset = desc->vocab_offset;
   if (x_fp16 == nullptr || w_fp16 == nullptr || gather_packed == nullptr ||
       workspace == nullptr || out_packed == nullptr || tp_size <= 0 || m <= 0 ||
-      m > 256 || n_local <= 0 || k <= 0 || (k & 255) != 0) {
+      m > 256 || raw_n_local <= 0 || k <= 0 || (k & 255) != 0) {
     onecat::detail::set_last_error(
         "onecat_bounded_int8_lm_head_phase2: invalid arguments");
     return ONECAT_ERR_INVALID_ARG;
   }
+  const int32_t rem_v = desc->unpadded_vocab_size - vocab_offset;
+  const int32_t n_local =
+      (desc->unpadded_vocab_size > 0)
+          ? (rem_v <= 0 ? 0 : (rem_v < raw_n_local ? rem_v : raw_n_local))
+          : raw_n_local;
   onecat::detail::ScopedDevice dev_guard(
       onecat::detail::unwrap_stream_device(stream));
   if (dev_guard.err != cudaSuccess) {
@@ -1335,8 +1346,9 @@ extern "C" OnecatStatus onecat_bounded_int8_lm_head_phase2(
                                       "onecat_bounded_int8_lm_head_phase2");
   }
 
-  const int32_t num_wg =
+  const int32_t raw_wg =
       (m <= 8) ? ceil_div(n_local, 8) : ceil_div(n_local, 64);
+  const int32_t num_wg = (raw_wg > 1) ? raw_wg : 1;
   const int32_t max_ctas =
       (m <= 8) ? 320 : (((m > 80 && m <= 128) || m > 160) ? 160 : 240);
   const int32_t num_ctas = (num_wg < max_ctas) ? num_wg : max_ctas;

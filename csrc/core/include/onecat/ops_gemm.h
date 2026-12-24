@@ -152,6 +152,7 @@ typedef struct OnecatBoundedLmHeadDesc {
   int32_t n_local;
   int32_t k;
   int32_t vocab_offset;
+  int32_t unpadded_vocab_size;  // <= 0 means full vocab_offset + n_local
 } OnecatBoundedLmHeadDesc;
 
 OnecatStatus onecat_bounded_int8_lm_head_phase1(
@@ -371,6 +372,7 @@ typedef struct OnecatLmHeadQpnDesc {
   int32_t n;
   int32_t k;
   int32_t vocab_offset;
+  int32_t unpadded_vocab_size;  // <= 0 means full vocab_offset + n
 } OnecatLmHeadQpnDesc;
 
 OnecatStatus onecat_lm_head_int8_qpn8_argmax_sm70(

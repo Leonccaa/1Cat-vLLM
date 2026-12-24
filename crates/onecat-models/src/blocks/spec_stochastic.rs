@@ -210,7 +210,9 @@ pub fn merge_filter_sample_draft_row(
                 let v = f32::from_bits(gathered[base + row * k + *cur]);
                 let id = gathered[base + num_rows * k + row * k + *cur] as i32;
                 if id < 0
+                    || id == i32::MAX
                     || !v.is_finite()
+                    || v <= -1.0e38
                     || (unpadded_vocab_size > 0 && id >= unpadded_vocab_size)
                 {
                     *cur += 1;
@@ -390,6 +392,7 @@ fn sample_qpn8_chunk(
             n: vocab_local,
             k: hidden,
             vocab_offset,
+            unpadded_vocab_size: unpadded,
             ..Default::default()
         };
         ops_lm_head::lm_head_int8_qpn8_topk_sm70(&desc, k_top as i32, stream)?;

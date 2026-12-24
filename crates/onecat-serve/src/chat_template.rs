@@ -307,35 +307,46 @@ impl ChatTemplateRenderer {
                 }
             })
             .sum();
+        let has_user_ctrl =
+            crate::vision_input::vision_expand::has_user_control_tokens(raw_messages);
         let escaped_msgs_buf;
         let escaped_tools_buf;
         let escaped_extra_buf;
         let opts_owned;
-        let (messages, opts) = if image_count > 0 {
-            escaped_msgs_buf =
-                crate::vision_input::vision_expand::escape_template_messages_for_media(
-                    raw_messages,
-                );
-            escaped_tools_buf = raw_opts.tools.map(|t| {
-                let mut v = t.to_vec();
-                for item in &mut v {
-                    crate::vision_input::vision_expand::escape_json_strings_in_place(item);
-                }
-                v
-            });
-            escaped_extra_buf = raw_opts.extra_kwargs.map(|m| {
-                let mut cloned = m.clone();
-                for v in cloned.values_mut() {
-                    crate::vision_input::vision_expand::escape_json_strings_in_place(v);
-                }
-                cloned
-            });
-            opts_owned = RenderOptions {
-                tools: escaped_tools_buf.as_deref(),
-                extra_kwargs: escaped_extra_buf.as_ref(),
-                ..*raw_opts
+        let (messages, opts) = if image_count > 0 || has_user_ctrl {
+            let mut msgs = if image_count > 0 {
+                crate::vision_input::vision_expand::escape_template_messages_for_media(raw_messages)
+            } else {
+                raw_messages.to_vec()
             };
-            (escaped_msgs_buf.as_slice(), &opts_owned)
+            if has_user_ctrl {
+                crate::vision_input::vision_expand::escape_user_control_tokens_in_place(&mut msgs);
+            }
+            escaped_msgs_buf = msgs;
+            if image_count > 0 {
+                escaped_tools_buf = raw_opts.tools.map(|t| {
+                    let mut v = t.to_vec();
+                    for item in &mut v {
+                        crate::vision_input::vision_expand::escape_json_strings_in_place(item);
+                    }
+                    v
+                });
+                escaped_extra_buf = raw_opts.extra_kwargs.map(|m| {
+                    let mut cloned = m.clone();
+                    for v in cloned.values_mut() {
+                        crate::vision_input::vision_expand::escape_json_strings_in_place(v);
+                    }
+                    cloned
+                });
+                opts_owned = RenderOptions {
+                    tools: escaped_tools_buf.as_deref(),
+                    extra_kwargs: escaped_extra_buf.as_ref(),
+                    ..*raw_opts
+                };
+                (escaped_msgs_buf.as_slice(), &opts_owned)
+            } else {
+                (escaped_msgs_buf.as_slice(), raw_opts)
+            }
         } else {
             (raw_messages, raw_opts)
         };
@@ -382,6 +393,10 @@ impl ChatTemplateRenderer {
         let text = if self.fallback_family == TemplateFamily::MuseGlimmer && image_count > 0 {
             text.replace(&VISION_PLACEHOLDER.replace("<|", "< |"), VISION_PLACEHOLDER)
                 .replace(&VIDEO_PLACEHOLDER.replace("<|", "< |"), VIDEO_PLACEHOLDER)
+                .replace(
+                    &crate::vision_input::AUDIO_PLACEHOLDER.replace("<|", "< |"),
+                    crate::vision_input::AUDIO_PLACEHOLDER,
+                )
         } else {
             text
         };

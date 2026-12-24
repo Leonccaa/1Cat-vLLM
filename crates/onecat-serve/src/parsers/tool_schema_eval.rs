@@ -2,14 +2,150 @@
 // Copyright (c) 2025-2026 1CatAI and contributors
 // 1Cat-vLLM 2.3.0 — Object-union branch matching and JSON Schema value validation for XML/DSML tool args.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 use serde_json::{Map, Value};
 
 use super::{
-    AdditionalPropsPolicy, BranchPropSchema, ObjectBranchSchema, ObjectUnionSpec, ParamTypeHint,
-    UnionKind, format_xml_param_value,
+    AdditionalPropsPolicy, BranchPropSchema, JSON_TYPE_ANY_NON_STR, JSON_TYPE_ARR, JSON_TYPE_BOOL,
+    JSON_TYPE_INT, JSON_TYPE_NULL, JSON_TYPE_NUM, JSON_TYPE_OBJ, ObjectBranchSchema,
+    ObjectUnionSpec, ParamTypeHint, UnionKind, format_xml_param_value,
 };
+
+fn value_matches_json_mask(val: &Value, mask: u8) -> bool {
+    match val {
+        Value::Bool(_) => (mask & JSON_TYPE_BOOL) != 0,
+        Value::Null => (mask & JSON_TYPE_NULL) != 0,
+        Value::Array(_) => (mask & JSON_TYPE_ARR) != 0,
+        Value::Object(_) => (mask & JSON_TYPE_OBJ) != 0,
+        Value::Number(n) => {
+            if (mask & JSON_TYPE_NUM) != 0 {
+                true
+            } else if (mask & JSON_TYPE_INT) != 0 {
+                n.is_i64()
+                    || n.is_u64()
+                    || n.as_f64()
+                        .is_some_and(|f| f.is_finite() && f.fract() == 0.0)
+            } else {
+                false
+            }
+        }
+        Value::String(_) => false,
+    }
+}
+
+fn normalize_python_or_scalar_for_mask(candidate: &str, mask: u8) -> Option<String> {
+    if (mask & JSON_TYPE_BOOL) != 0 {
+        if candidate.eq_ignore_ascii_case("true") {
+            return Some("true".to_string());
+        }
+        if candidate.eq_ignore_ascii_case("false") {
+            return Some("false".to_string());
+        }
+    }
+    if (mask & JSON_TYPE_NULL) != 0
+        && (candidate.eq_ignore_ascii_case("null") || candidate.eq_ignore_ascii_case("none"))
+    {
+        return Some("null".to_string());
+    }
+    if let Ok(parsed) = serde_json::from_str::<Value>(candidate)
+        && value_matches_json_mask(&parsed, mask)
+    {
+        return Some(candidate.to_string());
+    }
+    None
+}
+
+fn normalize_exact_python_literal(trimmed: &str) -> Option<&'static str> {
+    match trimmed {
+        "True" => Some("true"),
+        "False" => Some("false"),
+        "None" => Some("null"),
+        _ => None,
+    }
+}
+
+pub(super) fn format_xml_param_value_typed(raw_val: &str, hint: ParamTypeHint) -> String {
+    match hint {
+        ParamTypeHint::String => {
+            serde_json::to_string(raw_val).unwrap_or_else(|_| "\"\"".to_string())
+        }
+        ParamTypeHint::FlexibleString { allow_null } => {
+            let trimmed = raw_val.trim();
+            if allow_null && (trimmed == "null" || trimmed == "None") {
+                return "null".to_string();
+            }
+            if trimmed.starts_with('"')
+                && trimmed.ends_with('"')
+                && matches!(serde_json::from_str::<Value>(trimmed), Ok(Value::String(_)))
+            {
+                return trimmed.to_string();
+            }
+            serde_json::to_string(raw_val).unwrap_or_else(|_| "\"\"".to_string())
+        }
+        ParamTypeHint::Json(mask) => {
+            let trimmed = raw_val.trim();
+            match serde_json::from_str::<Value>(trimmed) {
+                Ok(Value::String(inner)) => {
+                    if let Some(norm) = normalize_python_or_scalar_for_mask(inner.trim(), mask) {
+                        norm
+                    } else {
+                        trimmed.to_string()
+                    }
+                }
+                Ok(_) => trimmed.to_string(),
+                Err(_) => normalize_python_or_scalar_for_mask(trimmed, mask).unwrap_or_else(|| {
+                    serde_json::to_string(raw_val).unwrap_or_else(|_| "\"\"".to_string())
+                }),
+            }
+        }
+        ParamTypeHint::Any => {
+            let trimmed = raw_val.trim();
+            if serde_json::from_str::<Value>(trimmed).is_ok() {
+                return trimmed.to_string();
+            }
+            if let Some(lit) = normalize_exact_python_literal(trimmed) {
+                return lit.to_string();
+            }
+            serde_json::to_string(raw_val).unwrap_or_else(|_| "\"\"".to_string())
+        }
+    }
+}
+
+pub(super) fn normalize_and_validate_json_object(
+    tool_name: &str,
+    args_json: &str,
+    flat_hints: &HashMap<String, ParamTypeHint>,
+    root_schema: &Value,
+    strict: bool,
+) -> Result<String, String> {
+    let mut parsed = serde_json::from_str::<Value>(args_json)
+        .map_err(|e| format!("tool `{tool_name}` arguments are not valid JSON: {e}"))?;
+    let mut modified = false;
+    if let Value::Object(ref mut map) = parsed {
+        for (k, v) in map.iter_mut() {
+            if let Some(&ParamTypeHint::Json(mask)) = flat_hints.get(k)
+                && let Value::String(ref inner) = *v
+                && let Some(norm) = normalize_python_or_scalar_for_mask(inner.trim(), mask)
+                && let Ok(nv) = serde_json::from_str::<Value>(&norm)
+            {
+                *v = nv;
+                modified = true;
+            }
+        }
+    }
+    if strict && !validate_value_against_schema(&parsed, root_schema, root_schema, 0) {
+        return Err(format!(
+            "tool `{tool_name}` arguments violate declared strict JSON schema"
+        ));
+    }
+    if modified {
+        serde_json::to_string(&parsed)
+            .map_err(|e| format!("failed to serialize normalized tool `{tool_name}` args: {e}"))
+    } else {
+        Ok(args_json.to_string())
+    }
+}
 
 fn lookup_json_pointer<'a>(root: &'a Value, pointer: &str) -> Option<&'a Value> {
     let rel = pointer.strip_prefix("#/")?;
@@ -125,7 +261,7 @@ fn evaluate_object_branch(
                 AdditionalPropsPolicy::AllowAny => {
                     let hint = match dsml_is_str {
                         Some(true) => ParamTypeHint::String,
-                        Some(false) => ParamTypeHint::Json,
+                        Some(false) => ParamTypeHint::Json(JSON_TYPE_ANY_NON_STR),
                         None => ParamTypeHint::Any,
                     };
                     let val_json = format_xml_param_value(raw_val, hint);
@@ -171,20 +307,21 @@ fn format_and_validate_branch_prop(
             }
             Some((val_json, val))
         }
-        ParamTypeHint::Json => {
-            let trimmed = raw_val.trim();
-            let val = serde_json::from_str::<Value>(trimmed).ok()?;
+        ParamTypeHint::Json(mask) => {
+            let val_json = format_xml_param_value(raw_val, ParamTypeHint::Json(mask));
+            let val = serde_json::from_str::<Value>(&val_json).ok()?;
             if !validate_value_against_schema(&val, &prop.schema, root_schema, 0) {
                 return None;
             }
-            Some((trimmed.to_string(), val))
+            Some((val_json, val))
         }
         ParamTypeHint::Any => {
             let trimmed = raw_val.trim();
-            let json_cand = serde_json::from_str::<Value>(trimmed)
+            let norm_tok = normalize_exact_python_literal(trimmed).unwrap_or(trimmed);
+            let json_cand = serde_json::from_str::<Value>(norm_tok)
                 .ok()
                 .filter(|v| validate_value_against_schema(v, &prop.schema, root_schema, 0))
-                .map(|v| (trimmed.to_string(), v));
+                .map(|v| (norm_tok.to_string(), v));
             let str_val = Value::String(raw_val.to_string());
             let str_cand = if validate_value_against_schema(&str_val, &prop.schema, root_schema, 0)
             {

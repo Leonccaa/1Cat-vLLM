@@ -387,6 +387,7 @@ impl SpecCandidateSelector {
                         n: lm_head.vocab_local,
                         k: lm_head.hidden_size,
                         vocab_offset: lm_head.vocab_offset,
+                        unpadded_vocab_size: lm_head.unpadded_vocab_size,
                         ..Default::default()
                     },
                     self.top_k,
@@ -422,6 +423,7 @@ impl SpecCandidateSelector {
                         n: lm_head.vocab_local,
                         k: lm_head.hidden_size,
                         vocab_offset: lm_head.vocab_offset,
+                        unpadded_vocab_size: lm_head.unpadded_vocab_size,
                         ..Default::default()
                     },
                     self.top_k,

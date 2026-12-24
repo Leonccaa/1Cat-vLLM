@@ -185,7 +185,8 @@ impl Gemma4Rank {
                 weight: LmHeadWeight::Linear(resolved.lm_head),
             },
             stream,
-        )?;
+        )?
+        .with_final_logit_softcapping(meta.final_logit_softcapping);
 
         let gemma4_mtp = match resolved.mtp {
             Some(mtp_w) if spec_k > 0 => Some(Gemma4MtpState::alloc(

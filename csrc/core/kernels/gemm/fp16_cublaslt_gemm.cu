@@ -49,9 +49,11 @@ struct Fp16LtAlgoKey {
   int n;
   int has_beta;
   int row_invariant;
+  int ldc_aligned8;
   bool operator==(const Fp16LtAlgoKey& o) const {
     return dev == o.dev && m_bucket == o.m_bucket && k == o.k && n == o.n &&
-           has_beta == o.has_beta && row_invariant == o.row_invariant;
+           has_beta == o.has_beta && row_invariant == o.row_invariant &&
+           ldc_aligned8 == o.ldc_aligned8;
   }
 };
 struct Fp16LtAlgoKeyHash {
@@ -62,6 +64,7 @@ struct Fp16LtAlgoKeyHash {
     h = h * 1315423911ULL ^ static_cast<size_t>(s.n);
     h = h * 1315423911ULL ^ static_cast<size_t>(s.has_beta);
     h = h * 1315423911ULL ^ static_cast<size_t>(s.row_invariant);
+    h = h * 1315423911ULL ^ static_cast<size_t>(s.ldc_aligned8);
     return h;
   }
 };
@@ -519,8 +522,10 @@ static OnecatStatus try_fp16_cublaslt_tn(OnecatSession sess, int dev, int n,
                        : (m <= 2048) ? 2048
                        : (m <= 4096) ? 4096
                                      : 8192;
-  const Fp16LtAlgoKey algo_key{dev, m_bucket, k,
-                               n,   has_beta, row_invariant ? 1 : 0};
+  const int ldc_aligned8 = ((ldc & 7) == 0) ? 1 : 0;
+  const Fp16LtAlgoKey algo_key{dev,      m_bucket, k,
+                               n,        has_beta, row_invariant ? 1 : 0,
+                               ldc_aligned8};
   // Without row invariance the algorithm is chosen for `m_bucket` rows (`bucket_descs`), not
   // for the rows of the call that happens to come first: it is cached per bucket, and what
   // fits the workspace for the upper bound fits every row count below it.
@@ -537,8 +542,7 @@ static OnecatStatus try_fp16_cublaslt_tn(OnecatSession sess, int dev, int n,
       cached = it->second;
       from_cache = cached.valid;
     }
-    choose_for_bucket =
-        have_descs && !row_invariant && !cached.valid && m_bucket != m;
+    choose_for_bucket = have_descs && !cached.valid && m_bucket != m;
     if (choose_for_bucket) {
       have_descs = get_fp16_lt_descs_locked(dev, m_bucket, k, n, ldc,
                                             bucket_descs, transient_bucket);
@@ -658,10 +662,12 @@ static OnecatStatus try_fp16_cublaslt_tn(OnecatSession sess, int dev, int n,
       if (picked < 0) picked = (picked_alt >= 0) ? picked_alt : first_valid;
       if (picked >= 0) {
         cached.algo = res[picked].algo;
-        // If heuristic returned split_k=1 for tall-K skinny-N, promote split_k=4 when supported.
-        if (row_invariant && m >= 256 && n >= 256 && n < 512 && k >= 4096 &&
-            ws != nullptr &&
-            ws_bytes >= static_cast<size_t>(m) * n * 4u) {
+        // If heuristic returned split_k=1 for tall-K skinny-N, promote split_k=4 when supported
+        // for the full bucket upper bound `m_bucket` so larger M in the same cache bucket never
+        // overflows `ws_bytes`.
+        if (row_invariant && m_bucket >= 256 && n >= 256 && n < 512 &&
+            k >= 4096 && ws != nullptr &&
+            ws_bytes >= static_cast<size_t>(m_bucket) * n * 4u) {
           int cur_sk = 1;
           size_t sz = 0;
           cublasLtMatmulAlgoConfigGetAttribute(
@@ -678,8 +684,8 @@ static OnecatStatus try_fp16_cublaslt_tn(OnecatSession sess, int dev, int n,
                   cublasLtMatmulAlgoConfigSetAttribute(
                       &cand, CUBLASLT_ALGO_CONFIG_REDUCTION_SCHEME, &red_scheme,
                       sizeof(red_scheme)) == CUBLAS_STATUS_SUCCESS &&
-                  cublasLtMatmulAlgoCheck(lt, d.opDesc, d.layA, d.layB, d.layC,
-                                          d.layC, &cand, &chk) ==
+                  cublasLtMatmulAlgoCheck(lt, sel.opDesc, sel.layA, sel.layB,
+                                          sel.layC, sel.layC, &cand, &chk) ==
                       CUBLAS_STATUS_SUCCESS &&
                   chk.state == CUBLAS_STATUS_SUCCESS &&
                   chk.workspaceSize <= ws_bytes) {

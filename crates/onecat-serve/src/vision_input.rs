@@ -716,7 +716,7 @@ async fn expand_decoded_media_async(
     let text = rendered_text.to_owned();
     run_bounded_blocking(move || {
         expand_media_prompt_with(&text, decoded_media, &meta, request_bounds, |seg| {
-            engine.encode_raw(seg)
+            vision_expand::encode_rendered_text_safe(&engine, seg, false)
         })
     })
     .await

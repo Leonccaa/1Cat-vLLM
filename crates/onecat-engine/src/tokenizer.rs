@@ -574,6 +574,60 @@ impl OnecatTokenizer {
         }
     }
 
+    /// Encodes literal user text strictly as ordinary subword tokens without matching any
+    /// added special/control tokens (prevents literal `<|vision_pad|>` / `<|im_end|>` in user
+    /// text from emitting untrained media-pad IDs or breaking chat framing).
+    pub fn encode_ordinary(&self, text: &str) -> Result<Vec<u32>> {
+        if text.is_empty() {
+            return Ok(Vec::new());
+        }
+        match self {
+            Self::Tekken(t) => t.encode(text, false),
+            Self::HuggingFace(t) => {
+                let specials: Vec<String> = t
+                    .get_added_tokens_decoder()
+                    .into_values()
+                    .map(|a| a.content)
+                    .filter(|c| !c.is_empty() && text.contains(c.as_str()))
+                    .collect();
+                if specials.is_empty() {
+                    let enc = t
+                        .encode(text, false)
+                        .map_err(|e| anyhow::anyhow!("tokenizer encode failed: {e}"))?;
+                    return Ok(enc.get_ids().to_vec());
+                }
+                let mut out = Vec::new();
+                let mut rem = text;
+                while !rem.is_empty() {
+                    let earliest = specials
+                        .iter()
+                        .filter_map(|s| rem.find(s.as_str()).map(|pos| (pos, s.as_str())))
+                        .min_by_key(|(pos, s)| (*pos, std::cmp::Reverse(s.len())));
+                    let Some((pos, matched)) = earliest else {
+                        let enc = t
+                            .encode(rem, false)
+                            .map_err(|e| anyhow::anyhow!("tokenizer encode failed: {e}"))?;
+                        out.extend_from_slice(enc.get_ids());
+                        break;
+                    };
+                    if pos > 0 {
+                        let enc = t
+                            .encode(&rem[..pos], false)
+                            .map_err(|e| anyhow::anyhow!("tokenizer encode failed: {e}"))?;
+                        out.extend_from_slice(enc.get_ids());
+                    }
+                    let ch_len = matched.chars().next().map_or(1, char::len_utf8);
+                    let enc = t
+                        .encode(&rem[pos..pos + ch_len], false)
+                        .map_err(|e| anyhow::anyhow!("tokenizer encode failed: {e}"))?;
+                    out.extend_from_slice(enc.get_ids());
+                    rem = &rem[pos + ch_len..];
+                }
+                Ok(out)
+            }
+        }
+    }
+
     pub fn decode(&self, ids: &[u32], skip_special_tokens: bool) -> Result<String> {
         match self {
             Self::HuggingFace(t) => t

@@ -425,8 +425,9 @@ __global__ __launch_bounds__(kSelThreads, 1) void qsa_shard_local_topk_kernel(
     __syncthreads();
     if (s_tie_base >= take_ties) break;
   }
-  // Pad if the row had fewer real candidates than topk.
-  const uint32_t filled = min(gt + take_ties, static_cast<uint32_t>(topk));
+  // Pad if the row had fewer real candidates than topk (including tau == 0 where no ties emit).
+  const uint32_t filled =
+      min(gt + min(s_tie_base, take_ties), static_cast<uint32_t>(topk));
   for (uint32_t i = filled + static_cast<uint32_t>(tid);
        i < static_cast<uint32_t>(topk); i += kSelThreads) {
     out[i] = 0ULL;
@@ -533,7 +534,7 @@ int32_t select_shard_grid_x(int32_t row_groups, int32_t col_tiles) {
 OnecatStatus check_desc(const OnecatQsaShardSelectDesc* d, const char* what,
                         ShardGeom& gm) {
   if (d == nullptr || d->num_rows < 0 || d->max_pages < 0 || d->num_seqs < 0 ||
-      d->block_size <= 0 || d->topk_num_pages <= 0 ||
+      d->block_size != 16 || d->topk_num_pages <= 0 ||
       d->topk_num_pages > kMergeCap / 4 ||
       !(d->shard_count == 1 || d->shard_count == 2 || d->shard_count == 4) ||
       d->shard_rank < 0 || d->shard_rank >= d->shard_count ||

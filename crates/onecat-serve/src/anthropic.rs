@@ -334,7 +334,11 @@ pub async fn anthropic_messages_handler(
             }
         } else {
             let t_tok = Instant::now();
-            match state.engine.encode(&rendered.text) {
+            match vision_input::vision_expand::encode_rendered_text_safe(
+                &state.engine,
+                &rendered.text,
+                true,
+            ) {
                 Ok(toks) => {
                     span.record_tokenize(t_tok.elapsed());
                     (toks, Vec::new(), None, 0)

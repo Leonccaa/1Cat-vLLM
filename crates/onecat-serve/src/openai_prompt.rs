@@ -395,10 +395,12 @@ pub(super) async fn encode_chat_prompt(
         })
     } else {
         let t_tok = Instant::now();
-        let prompt_tokens = state
-            .engine
-            .encode(&rendered.text)
-            .map_err(|e| e.to_string())?;
+        let prompt_tokens = vision_input::vision_expand::encode_rendered_text_safe(
+            &state.engine,
+            &rendered.text,
+            true,
+        )
+        .map_err(|e| e.to_string())?;
         span.record_tokenize(t_tok.elapsed());
         Ok(EncodedChatPrompt {
             prompt_tokens,

@@ -313,7 +313,7 @@ pub async fn embeddings_handler(
     let task = tokio::task::spawn_blocking(move || {
         let token_seqs =
             prepare_embedding_token_sequences_with(normalized, max_context, vocab_size, |t| {
-                engine.encode_raw(t).map_err(|e| e.to_string())
+                engine.encode(t).map_err(|e| e.to_string())
             })
             .map_err(EmbedExecError::BadRequest)?;
         engine

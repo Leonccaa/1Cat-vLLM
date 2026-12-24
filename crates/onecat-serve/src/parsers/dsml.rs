@@ -7,7 +7,9 @@ use std::sync::Arc;
 use serde_json::Value;
 
 use super::reasoning::{max_partial_tag_overlap, partial_tag_overlap};
-use super::tool_schema::{ParamTypeHint, ToolParamSchemaIndex, format_flat_dsml_params};
+use super::tool_schema::{
+    JSON_TYPE_ANY_NON_STR, ParamTypeHint, ToolParamSchemaIndex, format_flat_dsml_params,
+};
 use super::tools::{ToolDelta, make_tool_call_id};
 
 #[derive(Debug, Clone, Copy)]
@@ -408,7 +410,7 @@ fn emit_completed_dsml_call(
             if is_str {
                 ParamTypeHint::String
             } else {
-                ParamTypeHint::Json
+                ParamTypeHint::Json(JSON_TYPE_ANY_NON_STR)
             }
         }),
     };

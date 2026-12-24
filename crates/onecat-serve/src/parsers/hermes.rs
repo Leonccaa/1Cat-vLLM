@@ -7,8 +7,9 @@ use std::sync::Arc;
 use serde_json::Value;
 
 use super::hermes_xml::{
-    TC_END, XML_FN_END, XML_FN_START, XML_PARAM_START, XmlCallState, emit_completed_xml_call,
-    find_xml_close_tag_with_schema, step_xml_slice,
+    TC_END, XML_FN_END, XML_FN_START, XML_PARAM_START, XmlCallState,
+    decode_partial_json_string_body, emit_completed_xml_call, find_xml_close_tag_with_schema,
+    step_xml_slice,
 };
 use super::reasoning::partial_tag_overlap;
 use super::tool_schema::ToolParamSchemaIndex;
@@ -567,57 +568,6 @@ fn step_json_slice(
             });
         }
     }
-}
-
-/// Incrementally unescapes complete JSON string body bytes (after opening `"`) until an
-/// unescaped closing `"` or an incomplete escape sequence at the tail.
-fn decode_partial_json_string_body(src: &str) -> (String, usize, bool) {
-    let bytes = src.as_bytes();
-    let mut out = String::new();
-    let mut i = 0usize;
-    let mut plain_start = 0usize;
-    while i < bytes.len() {
-        match bytes[i] {
-            b'"' => {
-                out.push_str(&src[plain_start..i]);
-                return (out, i + 1, true);
-            }
-            b'\\' => {
-                out.push_str(&src[plain_start..i]);
-                if i + 1 >= bytes.len() {
-                    return (out, i, false);
-                }
-                let esc = bytes[i + 1];
-                let step = if esc == b'u' {
-                    if i + 6 > bytes.len() {
-                        return (out, i, false);
-                    }
-                    let hex_ok = u16::from_str_radix(&src[i + 2..i + 6], 16).ok();
-                    if let Some(u) = hex_ok
-                        && (0xD800..=0xDBFF).contains(&u)
-                    {
-                        if i + 12 > bytes.len() {
-                            return (out, i, false);
-                        }
-                        12
-                    } else {
-                        6
-                    }
-                } else {
-                    2
-                };
-                let quoted = format!("\"{}\"", &src[i..i + step]);
-                if let Ok(decoded) = serde_json::from_str::<String>(&quoted) {
-                    out.push_str(&decoded);
-                }
-                i += step;
-                plain_start = i;
-            }
-            _ => i += 1,
-        }
-    }
-    out.push_str(&src[plain_start..i]);
-    (out, i, false)
 }
 
 fn find_json_field_value_start(src: &str, key: &str) -> Option<usize> {

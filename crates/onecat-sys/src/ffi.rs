@@ -6,7 +6,7 @@
 
 use std::ffi::{c_char, c_void};
 
-pub const ONECAT_ABI_VERSION: u32 = 20308;
+pub const ONECAT_ABI_VERSION: u32 = 20309;
 pub const ONECAT_NCCL_ID_BYTES: usize = 128;
 
 // ============================================================================
@@ -697,6 +697,7 @@ pub struct OnecatBoundedLmHeadDesc {
     pub n_local: i32,
     pub k: i32,
     pub vocab_offset: i32,
+    pub unpadded_vocab_size: i32,
 }
 
 impl Default for OnecatBoundedLmHeadDesc {
@@ -716,6 +717,7 @@ impl Default for OnecatBoundedLmHeadDesc {
             n_local: 0,
             k: 0,
             vocab_offset: 0,
+            unpadded_vocab_size: 0,
         }
     }
 }
@@ -1084,6 +1086,7 @@ pub struct OnecatLmHeadQpnDesc {
     pub n: i32,
     pub k: i32,
     pub vocab_offset: i32,
+    pub unpadded_vocab_size: i32,
 }
 
 impl Default for OnecatLmHeadQpnDesc {
@@ -1100,6 +1103,7 @@ impl Default for OnecatLmHeadQpnDesc {
             n: 0,
             k: 0,
             vocab_offset: 0,
+            unpadded_vocab_size: 0,
         }
     }
 }

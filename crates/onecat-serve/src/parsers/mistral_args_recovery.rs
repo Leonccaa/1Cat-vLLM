@@ -136,12 +136,22 @@ fn coerce_value(raw: RawValue, hint: ParamTypeHint) -> Option<Value> {
             RawValue::Structured(Value::Null) if allow_null => Some(Value::Null),
             RawValue::Structured(_) => None,
         },
-        ParamTypeHint::Json => match raw {
+        ParamTypeHint::Json(mask) => match raw {
             RawValue::Bare(s) => {
-                let value = serde_json::from_str::<Value>(&s).ok()?;
-                (!value.is_string()).then_some(value)
+                let normalized = match s.trim() {
+                    "True" | "TRUE" => "true",
+                    "False" | "FALSE" => "false",
+                    "None" | "NONE" | "NULL" => "null",
+                    other => other,
+                };
+                let value = serde_json::from_str::<Value>(normalized).ok()?;
+                (!value.is_string() && value_matches_json_mask(&value, mask)).then_some(value)
             }
-            RawValue::Structured(value) if !value.is_string() => Some(value),
+            RawValue::Structured(value)
+                if !value.is_string() && value_matches_json_mask(&value, mask) =>
+            {
+                Some(value)
+            }
             RawValue::Quoted(_) | RawValue::Structured(_) => None,
         },
         ParamTypeHint::Any => match raw {
@@ -151,6 +161,23 @@ fn coerce_value(raw: RawValue, hint: ParamTypeHint) -> Option<Value> {
             }
             RawValue::Structured(value) => Some(value),
         },
+    }
+}
+
+fn value_matches_json_mask(v: &Value, mask: u8) -> bool {
+    use crate::parsers::tool_schema::{
+        JSON_TYPE_ARR, JSON_TYPE_BOOL, JSON_TYPE_INT, JSON_TYPE_NULL, JSON_TYPE_NUM, JSON_TYPE_OBJ,
+    };
+    match v {
+        Value::Bool(_) => (mask & JSON_TYPE_BOOL) != 0,
+        Value::Null => (mask & JSON_TYPE_NULL) != 0,
+        Value::Object(_) => (mask & JSON_TYPE_OBJ) != 0,
+        Value::Array(_) => (mask & JSON_TYPE_ARR) != 0,
+        Value::Number(n) => {
+            (mask & JSON_TYPE_NUM) != 0
+                || ((mask & JSON_TYPE_INT) != 0 && (n.is_i64() || n.is_u64()))
+        }
+        Value::String(_) => false,
     }
 }
 
