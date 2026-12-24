@@ -148,6 +148,32 @@ pub(crate) fn span(done: u64, skips: &[(u64, u64)], data_bytes: u64) -> Span {
     }
 }
 
+/// True for a Mistral 5 pack made before its packer packed the vision tower (upstream #1953, 19 Dec
+/// 2026): its `pack_meta.json` counts `skipped_vision_tensors` and has no `has_vision`, which every
+/// later Mistral 5 pack writes. The cache key carries no vision bit, so such a pack stays a cache hit
+/// and the model would serve text only. With vision switched on, auto-pack takes it for a miss and
+/// packs the model again under the same key (the commit swaps the directory, so a running engine
+/// keeps its files); with vision off the text-only pack is still used.
+pub(crate) fn pack_left_vision_out(pack_meta: &str) -> bool {
+    let Ok(meta) = serde_json::from_str::<serde_json::Value>(pack_meta) else {
+        return false;
+    };
+    meta.get("model_arch").and_then(serde_json::Value::as_str)
+        == Some("Mistral5ForConditionalGeneration")
+        && meta.get("has_vision").is_none()
+        && meta
+            .get("skipped_vision_tensors")
+            .and_then(serde_json::Value::as_u64)
+            .is_some_and(|n| n > 0)
+}
+
+/// [`pack_left_vision_out`] for the pack in `pack_dir`, when vision is switched on.
+pub(crate) fn pack_needs_vision_repack(pack_dir: &std::path::Path) -> bool {
+    vision_switched_on()
+        && std::fs::read_to_string(pack_dir.join("pack_meta.json"))
+            .is_ok_and(|meta| pack_left_vision_out(&meta))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -253,5 +279,21 @@ mod tests {
                 .map(|t| t.offset),
             Some(1024)
         );
+    }
+
+    #[test]
+    fn text_only_mistral5_pack_of_before_its_vision_packer_is_packed_again() {
+        let old = r#"{"model_arch": "Mistral5ForConditionalGeneration", "has_mtp": true, "skipped_vision_tensors": 276}"#;
+        let new_vis = r#"{"model_arch": "Mistral5ForConditionalGeneration", "has_vision": true, "skipped_vision_tensors": 0}"#;
+        let new_incomplete = r#"{"model_arch": "Mistral5ForConditionalGeneration", "has_vision": false, "skipped_vision_tensors": 12}"#;
+        let text_model =
+            r#"{"model_arch": "Mistral5ForConditionalGeneration", "skipped_vision_tensors": 0}"#;
+        let glimmer = r#"{"model_arch": "MuseGlimmerForConditionalGeneration", "skipped_vision_tensors": 400}"#;
+        assert!(pack_left_vision_out(old));
+        assert!(!pack_left_vision_out(new_vis));
+        assert!(!pack_left_vision_out(new_incomplete));
+        assert!(!pack_left_vision_out(text_model));
+        assert!(!pack_left_vision_out(glimmer));
+        assert!(!pack_left_vision_out("not json"));
     }
 }

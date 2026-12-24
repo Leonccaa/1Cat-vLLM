@@ -13,7 +13,7 @@ use tracing::info;
 
 use crate::cache::{PackCache, PackCacheKey, pack_tag};
 use crate::format::ONECW_VERSION;
-use crate::gguf_pack::{GgufPackSidecars, is_gguf_pack_tokenizer_current};
+use crate::gguf_pack::GgufPackSidecars;
 use crate::hf_linear::RankCtx;
 use crate::onecw_writer::{OnecwWriteStats, OnecwWriter};
 use crate::pack_dflash2::{
@@ -27,7 +27,7 @@ use crate::source::{SourceFormat, WeightSource};
 mod detect;
 mod pack;
 
-use detect::{build_hf_spec, dispatch_specialized_family};
+use detect::{build_hf_spec, dispatch_specialized_family, is_reusable};
 use pack::{create_hf_writer, emit_hf_replicated_phase, emit_hf_sharded_phase, pack_hf_rank};
 
 /// Extended options for pure-Rust HuggingFace Safetensors -> `.1cw` packing across all families.
@@ -168,8 +168,7 @@ pub fn resolve_or_prepare_pack_dir_with_options(
     };
 
     if let Some(hit) = cache.lookup(&key)?
-        && (fmt != SourceFormat::Gguf
-            || (hit.join("config.json").is_file() && is_gguf_pack_tokenizer_current(&hit)))
+        && is_reusable(&hit, fmt)
     {
         info!(pack_dir = %hit.display(), format = fmt.as_str(), tp = tp_size, "cache HIT: reusing pre-packed .1cw weights");
         return Ok(hit);
@@ -177,8 +176,7 @@ pub fn resolve_or_prepare_pack_dir_with_options(
 
     let _lock = cache.acquire_lock(&key)?;
     if let Some(hit) = cache.lookup(&key)?
-        && (fmt != SourceFormat::Gguf
-            || (hit.join("config.json").is_file() && is_gguf_pack_tokenizer_current(&hit)))
+        && is_reusable(&hit, fmt)
     {
         info!(pack_dir = %hit.display(), format = fmt.as_str(), tp = tp_size, "cache HIT after lock: reusing pre-packed .1cw weights");
         return Ok(hit);
