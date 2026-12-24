@@ -15,12 +15,21 @@ impl PrefixSource {
         &self.blocks
     }
 
-    /// Source pages without any other sequence or transfer reference.
-    pub fn reclaimable_blocks(&self, pool: &PagedKvPool) -> usize {
-        self.blocks
-            .iter()
-            .filter(|&&block| pool.blocks[block as usize].ref_count == 1)
-            .count()
+    /// Count a canonical shared block once if both saves together free it.
+    pub fn reclaimable_blocks(&self, pool: &PagedKvPool, other: Option<&Self>) -> usize {
+        let refs = |id: i32| pool.blocks[id as usize].ref_count;
+        let private = |ids: &[i32]| ids.iter().filter(|&&id| refs(id) == 1).count();
+        let mut total = private(&self.blocks);
+        if let Some(b) = other {
+            total += private(&b.blocks);
+            total += self
+                .blocks
+                .iter()
+                .zip(&b.blocks)
+                .filter(|&(a, b)| a == b && refs(*a) == 2)
+                .count();
+        }
+        total
     }
 
     pub fn release(self, pool: &mut PagedKvPool) {

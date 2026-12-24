@@ -2,7 +2,7 @@
 // Copyright (c) 2025-2026 1CatAI and contributors
 //! Retention concerns completed checkpoints only. A scheduler split is a
 //! candidate, not proof that two accepted continuations actually differ.
-use super::{Endpoint, History, SaveKind};
+use super::{COPY_DEPTH, Endpoint, History, SaveKind};
 use std::collections::HashMap;
 
 /// A candidate split may still turn out to be a duplicate or a linear extension.
@@ -73,7 +73,7 @@ impl History {
     /// Pass (session, request) only when this is also the new turn boundary.
     pub fn used(&mut self, key: u64, next: &[i32], turn: Option<(u64, u64)>) {
         let published = self.endpoints.get_mut(&key);
-        let pending = self.saving.as_mut().filter(|s| s.key == key);
+        let pending = self.saving.iter_mut().find(|s| s.key == key);
         let Some(e) = published.or_else(|| pending.map(|s| &mut s.endpoint)) else {
             return;
         };
@@ -83,7 +83,7 @@ impl History {
         if let Some((session, request)) = turn
             && e.latest_for.is_none_or(|id| id == session)
         {
-            if let Some(save) = self.saving.as_mut().filter(|s| s.key == key) {
+            if let Some(save) = self.saving.iter_mut().find(|s| s.key == key) {
                 if request >= save.endpoint.request {
                     save.session = Some(session);
                     save.endpoint.latest_for = Some(session);
@@ -140,9 +140,10 @@ impl History {
             old.superseded = !old.fork;
         }
         // A previous save may finish after a newer turn reused a published state.
-        if let Some(s) = &mut self.saving
-            && s.endpoint.latest_for == Some(session)
-            && s.endpoint.request <= request
+        for s in self
+            .saving
+            .iter_mut()
+            .filter(|s| s.endpoint.latest_for == Some(session) && s.endpoint.request <= request)
         {
             s.endpoint.latest_for = None;
             s.endpoint.superseded = !s.endpoint.fork;
@@ -157,18 +158,22 @@ impl History {
     // Only the last directory user of an otherwise unbound page can
     // return it to this shard. A protected chain pins its entire prefix.
     pub(super) fn victim(&self, owner: usize, keep_turn: bool) -> Option<(usize, u64)> {
-        let turn = self
+        let mut turns = [None; COPY_DEPTH];
+        if keep_turn {
+            for (turn, save) in turns.iter_mut().zip(&self.saving) {
+                *turn = save
+                    .session
+                    .and_then(|id| self.published_turn(id))
+                    .map(|k| self.endpoints[&k].keys.as_ref());
+            }
+        }
+        let protected = self
             .saving
-            .as_ref()
-            .filter(|_| keep_turn)
-            .and_then(|s| s.session)
-            .and_then(|id| self.published_turn(id));
-        // The pending chain already protects every page of its shared ancestor.
-        let saving = self.saving.iter().filter(|s| !s.yielded);
-        let protected = saving
+            .iter()
+            .filter(|s| !s.yielded)
             .map(|s| s.endpoint.keys.as_ref())
-            .chain(turn.map(|k| self.endpoints[&k].keys.as_ref()))
-            .chain(std::iter::once(self.restore_keys()));
+            .chain(turns.into_iter().flatten())
+            .chain(self.restore_keys());
         // Only shared victims need grouping. Charge the strongest retention
         // class among all users. If one can release a deeper page instead,
         // the ancestor is not a candidate on this pass.

@@ -6,9 +6,43 @@
 //! A poll can then only start a restore ahead of time. All else it decides matters once a
 //! running request leaves, and the poll that follows looks at everyone again.
 
-use super::{Arc, ContinuousScheduler, HashMap, PrefixKey, Target};
+use super::*;
+
+impl RecallState {
+    pub(super) fn reserved_tail(&self) -> usize {
+        self.flight
+            .iter()
+            .map(|f| f.target.tail)
+            .chain(self.ready.iter().map(|r| r.target.tail))
+            .sum()
+    }
+}
 
 impl ContinuousScheduler {
+    /// Call before selecting Main or Lane work, after draining ready completions.
+    /// A returned batch must be completed (including synthetic refusal replies)
+    /// even if no worker accepts it. Temporary blocks/slot belong to this batch.
+    pub fn hostkv_next_restore(&mut self) -> Result<Option<HostKvSnapshotBatch>> {
+        let mut batch = None;
+        self.hostkv_poll_restore(std::slice::from_mut(&mut batch));
+        Ok(batch)
+    }
+
+    pub fn hostkv_pause_restore(&mut self) {
+        self.hostkv_poll_restore(&mut []);
+    }
+
+    pub(super) fn recall_busy(&self, id: u64, key: &[u64]) -> bool {
+        self.hostkv.as_ref().is_some_and(|s| {
+            let conflicts = |t: &Target| {
+                let i = key.len().min(t.key.len()) - 1;
+                t.owner == id || t.key.as_slice()[i] == key[i]
+            };
+            s.recall.flight.iter().any(|f| conflicts(&f.target))
+                || s.recall.ready.iter().any(|r| conflicts(&r.target))
+        })
+    }
+
     /// A request that is already cancelled leaves without another poll in between.
     pub(super) fn recall_full(&self) -> bool {
         self.running.len() + self.lane_active_jobs() >= self.max_concurrency
@@ -122,14 +156,37 @@ impl ContinuousScheduler {
     /// A caller with no retry left can still use a shorter copy. Compare it to
     /// the caller's full native hit, not just checkpoints inside the copied span.
     pub(super) fn recall_join(&mut self, i: usize, key: &[u64], tenant: u64) {
-        let Some(f) = self.hostkv.as_ref().and_then(|s| s.recall.flight.as_ref()) else {
+        let Some(s) = self.hostkv.as_ref() else {
             return;
         };
-        let end = f.target.key.as_slice();
-        if !f.cancelled && f.target.tenant == tenant && key.starts_with(end) {
-            let n = end.len();
+        if let Some(n) = s
+            .recall
+            .flight
+            .iter()
+            .filter(|f| {
+                !f.cancelled
+                    && f.target.tenant == tenant
+                    && key.starts_with(f.target.key.as_slice())
+            })
+            .map(|f| f.target.key.len())
+            .max()
+        {
             let native = self.recall_native(key, tenant);
             self.recall_answer(i, (native < n).then_some(false), &key[..native]);
+        }
+    }
+
+    // A cancelled or settled batch can only release its own borrowers.
+    pub(super) fn recheck_borrower(&mut self, i: usize) {
+        self.waiting[i].ram.blocked = None;
+        if self
+            .hostkv
+            .as_ref()
+            .is_some_and(|s| s.recall.flight.iter().any(|f| !f.cancelled))
+        {
+            let w = &self.waiting[i];
+            let (key, _) = self.recall_key(w);
+            self.recall_join(i, key.as_slice(), w.req.lora_hash());
         }
     }
 

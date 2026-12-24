@@ -7,6 +7,7 @@ use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::Arc;
 
 use anyhow::Result;
+use onecat_hostkv::prefix::COPY_DEPTH;
 use onecat_kv::{
     HybridStateKind, PrefixKey,
     hostkv_restore::{RestoreLease, RestoredBoundary, abort_restore, publish_restored},
@@ -45,8 +46,8 @@ impl RamWait {
 
 #[derive(Default)]
 pub(crate) struct RecallState {
-    flight: Option<Flight>,
-    ready: Option<Ready>,
+    flight: Vec<Flight>,
+    ready: Vec<Ready>,
     /// The capacity wait that reached the native limit. Nobody else is admitted while
     /// running work or a save can still free what it needs.
     hold: Option<u64>,
@@ -78,6 +79,7 @@ struct Target {
     tenant: u64,
     /// The request that chose this endpoint. It may have had to pass over a longer one.
     owner: u64,
+    tail: usize,
 }
 
 struct Flight {
@@ -143,18 +145,18 @@ impl ContinuousScheduler {
     }
 
     /// A published prefix still holds its blocks and slot for a waiting request.
-    pub(super) fn hostkv_restore_ready(&self) -> bool {
-        self.hostkv
-            .as_ref()
-            .is_some_and(|s| s.recall.ready.is_some())
+    pub(super) fn hostkv_restore_ready(&self) -> usize {
+        self.hostkv.as_ref().map_or(0, |s| s.recall.ready.len())
     }
 
     /// Call after pruning waiters to cancel device work, not to recycle targets.
     pub fn hostkv_restore_cancelled(&self, batch_id: u64) -> bool {
-        self.hostkv
-            .as_ref()
-            .and_then(|s| s.recall.flight.as_ref())
-            .is_some_and(|f| f.batch_id == batch_id && f.cancelled)
+        self.hostkv.as_ref().is_some_and(|s| {
+            s.recall
+                .flight
+                .iter()
+                .any(|f| f.batch_id == batch_id && f.cancelled)
+        })
     }
 
     #[cfg(test)]
@@ -171,7 +173,7 @@ impl ContinuousScheduler {
             w.ram.blocked.is_some()
                 || (r.hold.is_some()
                     && self.hostkv_others_progress()
-                    && !(r.ready.is_some() && w.ram.tried))
+                    && (r.ready.is_empty() || !w.ram.tried))
         })
     }
 
@@ -183,6 +185,8 @@ impl ContinuousScheduler {
     /// Checkpoint slots pinned by a save or an unread restore come back within a few steps.
     fn hostkv_slots_return_soon(&self) -> bool {
         self.hostkv_has_saves()
+            || self.hostkv_restore_in_flight()
+            || self.hostkv_restore_ready() > 0
             || self.running.iter().any(|r| r.pending_gdn_restore.is_some())
             || self
                 .lane
@@ -335,9 +339,9 @@ impl ContinuousScheduler {
                 ram.blocked = None;
                 ram.tried |= attempted;
                 found = true;
-            } else if self.waiting[i].ram.tried {
+            } else if self.waiting[i].ram.tried && self.waiting[i].ram.copying() {
                 // It could borrow this prefix, but not keep the batch alive.
-                self.waiting[i].ram.blocked = None;
+                self.recheck_borrower(i);
             }
         }
         found
@@ -345,67 +349,66 @@ impl ContinuousScheduler {
 
     pub(super) fn hostkv_prune_waiters(&mut self) {
         let Some(s) = &self.hostkv else { return };
-        let cancel = s
-            .recall
-            .flight
-            .as_ref()
-            .filter(|f| !f.cancelled && !self.recall_wanted(&f.target))
-            .map(|f| f.batch_id);
-        let ready = s.recall.ready.as_ref();
-        let release = ready.is_some_and(|r| !self.recall_wanted(&r.target));
-        if let Some(s) = &mut self.hostkv
-            && let Some(f) = s.recall.flight.as_mut()
-            && cancel == Some(f.batch_id)
-        {
-            f.cancelled = true;
-            s.history.cancel(f.batch_id);
-            // The copy still owns its destinations, but no longer helps a caller
-            // that used its one attempt. It can take its turn before the next poll.
-            for w in &mut self.waiting {
-                if w.ram.tried && w.ram.copying() {
-                    w.ram.blocked = None;
+        let mut cancelled = false;
+        for i in 0..s.recall.flight.len() {
+            let Some(s) = &self.hostkv else { return };
+            let f = &s.recall.flight[i];
+            if !f.cancelled
+                && !self.recall_wanted(&f.target)
+                && let Some(s) = &mut self.hostkv
+            {
+                let f = &mut s.recall.flight[i];
+                f.cancelled = true;
+                s.history.cancel(f.batch_id);
+                cancelled = true;
+            }
+        }
+        if cancelled {
+            for i in 0..self.waiting.len() {
+                if self.waiting[i].ram.tried && self.waiting[i].ram.copying() {
+                    self.recheck_borrower(i);
                 }
             }
         }
-        if release {
-            self.hostkv_yield_published();
+        while let Some(i) = self.hostkv.as_ref().and_then(|s| {
+            s.recall
+                .ready
+                .iter()
+                .position(|r| !self.recall_wanted(&r.target))
+        }) {
+            self.release_ready(i);
         }
     }
 
-    /// Give native pressure first claim on a published lease if nothing else can run.
-    pub(super) fn hostkv_yield_published(&mut self) -> bool {
-        let Some(s) = &mut self.hostkv else {
-            return false;
-        };
-        let Some(ready) = s.recall.ready.take() else {
-            return false;
-        };
+    fn release_ready(&mut self, i: usize) {
+        let Some(s) = &mut self.hostkv else { return };
+        let ready = s.recall.ready.swap_remove(i);
         self.release_waiters(&ready.target, true);
         if let Some(cache) = &mut self.hybrid_cache {
             ready.lease.release(&mut self.kv_pool, cache);
         }
-        true
     }
 
-    /// Call before selecting Main or Lane work, after draining ready completions.
-    /// A returned batch must be completed (including synthetic refusal replies)
-    /// even if no worker accepts it. Temporary blocks/slot belong to this batch.
-    pub fn hostkv_next_restore(&mut self) -> Result<Option<HostKvSnapshotBatch>> {
-        Ok(self.hostkv_poll_restore(true))
+    /// Native pressure takes priority over unread restore leases.
+    pub(super) fn hostkv_yield_published(&mut self) -> bool {
+        let count = self.hostkv_restore_ready();
+        for i in (0..count).rev() {
+            self.release_ready(i);
+        }
+        count != 0
     }
 
-    /// Instead of `hostkv_next_restore` while draining for sleep/shutdown.
-    /// Keep actual in-flight dependencies, but let unsubmitted waiters fall back.
-    pub fn hostkv_pause_restore(&mut self) {
-        let _ = self.hostkv_poll_restore(false);
-    }
-
-    fn hostkv_poll_restore(&mut self, accept: bool) -> Option<HostKvSnapshotBatch> {
+    /// Fill available positions in a single scan. An empty slice drains
+    /// sleep/shutdown dependencies without starting any new transfer.
+    pub(crate) fn hostkv_poll_restore(&mut self, batches: &mut [Option<HostKvSnapshotBatch>]) {
+        let accept = !batches.is_empty();
         if !self.hostkv_prefix_enabled() {
-            return None;
+            return;
         }
         self.hostkv_prune_waiters();
-        let s = self.hostkv.as_mut()?;
+        let (Some(s), Some(cache)) = (&mut self.hostkv, &self.hybrid_cache) else {
+            return;
+        };
         let active = |id: &u64| {
             self.running.iter().any(|r| r.req.id == *id)
                 || self.lane.jobs.iter().any(|j| j.req.id == *id)
@@ -416,27 +419,35 @@ impl ContinuousScheduler {
             .credit
             .retain(|id, _| active(id) || self.waiting.iter().any(|w| w.req.id == *id));
         s.recall.hold = None;
-        let idle = !s.history.restore_in_flight() && s.recall.ready.is_none();
+        let busy = s.recall.flight.len() + s.recall.ready.len();
+        let idle = busy == 0;
         if idle && (!accept || (!s.history.save_in_flight() && s.history.usage().0 == 0)) {
             s.recall.keys.clear();
             for w in &mut self.waiting {
                 w.ram.blocked = None;
                 w.ram.looked = None;
             }
-            return None;
+            return;
         }
-        let mut may_start = accept && idle;
+        // The caller supplies the total window, including outstanding leases.
+        let width = batches.len().min(COPY_DEPTH);
+        // With no checkpoint slots, still look up the first candidate so
+        // prepare can fall back to native admission instead of waiting.
+        let slots = width
+            .min(cache.gdn_slot_capacity().max(1))
+            .saturating_sub(busy);
+        let mut may_start = slots > 0;
         self.recall_check_native(false);
         let full = accept && self.recall_full();
         // One cached u64 per active block in total. Count short keys as at least
         // 16 words for the Arc and map entry. A miss here never rules out a restore.
         let mut words = self.kv_pool.total_blocks();
         let mut keys = HashMap::new();
-        let mut batch = None;
+        let mut started = 0;
         let mut checked = 0;
         // Wait for a longer RAM prefix even when another restore is ahead of us.
         for i in 0..self.waiting.len() {
-            let can_start = idle && batch.is_none();
+            let can_start = started < slots;
             if full && self.recall_settled(i, can_start) {
                 may_start &= !self.recall_held();
                 continue;
@@ -463,12 +474,12 @@ impl ContinuousScheduler {
                     // A leased endpoint can outlive its directory entry.
                     s.recall
                         .flight
-                        .as_ref()
-                        .is_some_and(|f| key.starts_with(f.target.key.as_slice()))
+                        .iter()
+                        .any(|f| key.starts_with(f.target.key.as_slice()))
                         || s.recall
                             .ready
-                            .as_ref()
-                            .is_some_and(|r| key.starts_with(r.target.key.as_slice()))
+                            .iter()
+                            .any(|r| key.starts_with(r.target.key.as_slice()))
                 })
             {
                 self.waiting[i].ram.miss = key.first().map(|v| *v as u8);
@@ -479,7 +490,7 @@ impl ContinuousScheduler {
             }
             if w.ram.tried || !accept {
                 // A newly started batch is handled once for the whole queue below.
-                if batch.is_none() {
+                if started == 0 {
                     self.recall_join(i, key, tenant);
                 }
                 continue;
@@ -501,7 +512,9 @@ impl ContinuousScheduler {
                         may_start = !self.recall_yields_to(&self.waiting[checked]);
                         checked += 1;
                     }
-                    if !may_start {
+                    // A caller must not reserve a second destination for its
+                    // own fallback, or for a copy that a peer already issued.
+                    if !may_start || self.recall_busy(id, &key[..n]) {
                         wait = Some(counting);
                         break;
                     }
@@ -511,11 +524,13 @@ impl ContinuousScheduler {
                         },
                         tenant,
                         owner: id,
+                        tail: prompt_len.div_ceil(self.kv_pool.block_size()) - n,
                     };
-                    match self.hostkv_prepare_restore(target, native, prompt_len) {
+                    match self.hostkv_prepare_restore(target, native) {
                         Prepare::Started(b) => {
-                            batch = Some(b);
-                            may_start = false;
+                            batches[started] = Some(b);
+                            started += 1;
+                            may_start = started < slots;
                             wait = Some(false);
                         }
                         Prepare::Wait { placement } => {
@@ -548,16 +563,10 @@ impl ContinuousScheduler {
             }
             self.recall_answer(i, wait, &key[..native]);
         }
-        self.recall_scanned(keys, batch.is_some());
-        batch
+        self.recall_scanned(keys, started != 0);
     }
 
-    fn hostkv_prepare_restore(
-        &mut self,
-        target: Target,
-        native: usize,
-        prompt_len: usize,
-    ) -> Prepare {
+    fn hostkv_prepare_restore(&mut self, target: Target, native: usize) -> Prepare {
         let (Some(s), Some(cache)) = (&self.hostkv, &self.hybrid_cache) else {
             return Prepare::Shorter;
         };
@@ -567,7 +576,9 @@ impl ContinuousScheduler {
         if cache.gdn_slot_capacity() <= usize::from(fallback.is_some()) {
             return Prepare::Shorter;
         }
-        let independent = self.hostkv_others_progress();
+        let independent = self.hostkv_others_progress()
+            || s.history.restore_in_flight()
+            || !s.recall.ready.is_empty();
         let shortage = |placement| {
             if independent {
                 Prepare::Wait { placement }
@@ -605,7 +616,8 @@ impl ContinuousScheduler {
             return Prepare::Shorter;
         }
         let pin = self.kv_pool.count_unpinned_prefix_blocks(&keys[..shared]);
-        let tail = prompt_len.div_ceil(self.kv_pool.block_size()) - n;
+        // Don't give the next destination the space an earlier taker needs.
+        let tail = target.tail + s.recall.reserved_tail();
         let (decoders, next_decode_blocks) = self.decode_block_demand();
         let reserve = next_decode_blocks.max(
             self.policy
@@ -646,7 +658,7 @@ impl ContinuousScheduler {
                     .reserve_restore(&self.kv_pool, &mut s.history, block);
             }
             s.recall.stats.submitted += 1;
-            s.recall.flight = Some(Flight {
+            s.recall.flight.push(Flight {
                 target,
                 seq_id,
                 slot: b.states[0].0,
@@ -670,17 +682,13 @@ impl ContinuousScheduler {
         let Some(s) = &mut self.hostkv else {
             return Ok(());
         };
-        if s.recall
-            .flight
-            .as_ref()
-            .is_none_or(|f| f.batch_id != batch_id)
-            || s.history.restore_in_flight()
-        {
+        if s.history.restoring_batch(batch_id) {
             return Ok(());
         }
-        let Some(f) = s.recall.flight.take() else {
+        let Some(i) = s.recall.flight.iter().position(|f| f.batch_id == batch_id) else {
             return Ok(());
         };
+        let f = s.recall.flight.swap_remove(i);
         // A request joining after cancellation still gets its own attempt.
         let members = self.release_waiters(&f.target, !f.cancelled);
         self.sync_hybrid_evictions();
@@ -709,7 +717,7 @@ impl ContinuousScheduler {
         if let Some(ready) = result?
             && let Some(s) = &mut self.hostkv
         {
-            s.recall.ready = Some(ready);
+            s.recall.ready.push(ready);
         }
         Ok(())
     }

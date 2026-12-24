@@ -710,3 +710,31 @@ fn a_mapped_snapshot_spans_layers_and_only_its_indices_need_a_slab() {
         Outcome::NotAccepted(_)
     ));
 }
+
+#[test]
+fn cancelling_a_pair_leaves_the_next_job_on_each_thread_intact() {
+    let mut rig = Rig::new(AMPLE);
+    assert!(done(&rig.now(Save, &[(0, 1)], &[])));
+    let gate = Arc::new(Gate::default());
+    let a = rig.submit(Save, &[(1, 2)], &[], &gate);
+    let b = rig.submit(Restore, &[(5, 1)], &[], &gate);
+    let c = rig.submit(Save, &[(2, 3)], &[], &opened());
+    let d = rig.submit(Restore, &[(6, 1)], &[], &opened());
+    rig.quiet();
+    rig.io.cancel(a);
+    rig.io.cancel(b);
+    gate.open();
+    let mut results = (0..4).map(|_| rig.reply()).collect::<Vec<_>>();
+    results.sort_by_key(|r| r.batch_id);
+    for (result, id) in results.iter().zip([a, b, c, d]) {
+        assert_eq!(result.batch_id, id);
+        if id == a || id == b {
+            assert!(matches!(result.outcome, Outcome::Cancelled));
+        } else {
+            assert!(done(&result.outcome));
+        }
+    }
+    assert_eq!(rig.state(6), original(0, STATE));
+    assert!(done(&rig.now(Restore, &[(7, 3)], &[])));
+    assert_eq!(rig.state(7), original(2 * STATE, STATE));
+}

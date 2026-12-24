@@ -40,13 +40,14 @@ impl ContinuousScheduler {
             s.recall.counted.insert(seq_id);
         }
         if let Some(restore) = restore
-            && s.recall
+            && let Some(i) = s
+                .recall
                 .ready
-                .as_ref()
-                .is_some_and(|r| restore == (r.lease.slot(), r.lease.anchor()))
-            && let Some(ready) = s.recall.ready.take()
+                .iter()
+                .position(|r| restore == (r.lease.slot(), r.lease.anchor()))
             && let Some(cache) = &mut self.hybrid_cache
         {
+            let ready = s.recall.ready.swap_remove(i);
             s.recall.tried.insert(seq_id);
             let ram_tokens = ready.lease.tokens().saturating_sub(ready.native_tokens);
             if let Some(&block) = self

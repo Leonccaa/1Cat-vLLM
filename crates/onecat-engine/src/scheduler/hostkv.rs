@@ -53,10 +53,10 @@ impl RestoreRequest<'_> {
     ) -> Option<HostKvSnapshotBatch> {
         // The caller has pinned the fallback. If every remaining slot is
         // held, don't evict resident KV for a transfer we cannot start.
-        if history.restore_in_flight() || !cache.can_alloc_checkpoint_slot() {
+        let keys = self.key.as_slice().get(..self.blocks)?;
+        if !history.restore_ready(keys) || !cache.can_alloc_checkpoint_slot() {
             return None;
         }
-        let keys = self.key.as_slice().get(..self.blocks)?;
         let pages = history.pages(keys)?;
         let seq = self.seq_id;
         let first = pool

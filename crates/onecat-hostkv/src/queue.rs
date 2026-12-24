@@ -49,7 +49,7 @@ impl<T> SaveQueue<T> {
     pub fn enqueue(
         &mut self,
         next: Candidate,
-        issued: Option<usize>,
+        issued: impl Iterator<Item = usize>,
         describe: impl Fn(&T) -> Candidate,
         pin: impl FnOnce() -> Option<T>,
     ) -> Result<Option<T>, Skipped> {
@@ -58,7 +58,7 @@ impl<T> SaveQueue<T> {
             .max_blocks
             .checked_sub(next.blocks)
             .ok_or(Skipped::Budget)?;
-        let held = q.len() + usize::from(issued.is_some());
+        let (held, issued) = issued.fold((q.len(), 0), |(n, used), len| (n + 1, used + len));
         let fits = |omit: Option<usize>| {
             held - usize::from(omit.is_some()) < self.max_slots
                 && q.iter()
@@ -66,7 +66,7 @@ impl<T> SaveQueue<T> {
                     .filter(|(i, _)| Some(*i) != omit)
                     .map(|(_, s)| describe(s).blocks)
                     .sum::<usize>()
-                    + issued.unwrap_or(0)
+                    + issued
                     <= available
         };
         let turn = next.kind.is_turn();

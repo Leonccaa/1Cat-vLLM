@@ -235,7 +235,7 @@ fn newer_queued_turn_replaces_old_source_without_removing_other_sessions() {
     let (new, _) = r.boundary(3, 3, 22);
     assert_eq!(r.saves.stats.superseded, 1);
     assert_eq!(r.saves.queue.pending.front().unwrap().key, new);
-    assert_eq!(r.saves.in_flight.as_ref().unwrap().batch_id, first.batch_id);
+    assert_eq!(r.saves.in_flight.first().unwrap().batch_id, first.batch_id);
 
     // A later recognition that cannot pin its source must not remove the queued turn.
     r.saves.enqueue(

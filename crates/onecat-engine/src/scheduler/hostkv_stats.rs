@@ -7,7 +7,6 @@
 //! one, so every counter restarts at zero together with the RAM history it describes.
 //! A snapshot costs a few reads. It visits no blocks and asks no rank.
 
-use onecat_models::{HostKvSnapshotBatch, HostKvSnapshotDirection};
 use serde::Serialize;
 
 use super::ContinuousScheduler;
@@ -50,7 +49,7 @@ pub struct HostKvStats {
     /// Saves and restores that still hold native blocks or snapshot slots: queued, copying,
     /// or restored and waiting for a request to take them.
     pub pending: u64,
-    /// Most batches that were copying at once. Two means both directions overlapped.
+    /// Most batches that were copying at once.
     pub peak_in_flight: u64,
     pub prefix: HostKvPrefixStats,
     pub save: HostKvSaveCounts,
@@ -132,7 +131,7 @@ pub struct HostKvRestoreCounts {
     pub copy: HostKvCopyCounts,
     /// Completed batches that added a boundary to the native prefix cache.
     pub published: u64,
-    /// Such a boundary is still protected for the request that waited for it (0 or 1).
+    /// Such a boundary is still protected for the request that waited for it.
     pub waiting_for_use: u64,
 }
 
@@ -142,16 +141,14 @@ struct Direction {
     cancelled: u64,
     failed: u64,
     copied_bytes: u64,
-    /// Bytes of the batch in flight. Each direction has at most one.
-    batch_bytes: u64,
     peak_batch_bytes: u64,
 }
 
 impl Direction {
-    fn counts(&self, submitted: u64, in_flight: bool) -> HostKvCopyCounts {
+    fn counts(&self, submitted: u64, in_flight: u64) -> HostKvCopyCounts {
         HostKvCopyCounts {
             submitted,
-            in_flight: u64::from(in_flight),
+            in_flight,
             completed: self.completed,
             cancelled: self.cancelled,
             failed: self.failed,
@@ -170,8 +167,6 @@ pub(super) struct Transfers {
     kv_page_bytes: u64,
     save: Direction,
     restore: Direction,
-    /// Private targets of the restore in flight. They have no RAM page of their own yet.
-    restore_targets: usize,
     peak_in_flight: u64,
     errors: u64,
 }
@@ -201,11 +196,6 @@ impl Transfers {
         } else {
             d.failed += 1;
         }
-        d.peak_batch_bytes = d.peak_batch_bytes.max(d.batch_bytes);
-        d.batch_bytes = 0;
-        if !save {
-            self.restore_targets = 0;
-        }
     }
 }
 
@@ -232,23 +222,19 @@ impl ContinuousScheduler {
     }
 
     /// Call when a prepared batch goes to the ranks.
-    pub(crate) fn hostkv_batch_sent(&mut self, batch: &HostKvSnapshotBatch) {
-        let restoring = self.hostkv_restore_in_flight();
+    pub(crate) fn hostkv_batch_sent(&mut self) {
         if let Some(s) = &mut self.hostkv {
-            if batch.direction == HostKvSnapshotDirection::Restore {
-                s.transfers.restore_targets = batch.indices.len();
-            }
-            let copying = u64::from(s.history.save_in_flight()) + u64::from(restoring);
+            let copying = (s.history.saving() + s.history.restoring()) as u64;
             s.transfers.peak_in_flight = s.transfers.peak_in_flight.max(copying);
         }
     }
 
     /// Bytes one rank finished. Call before `hostkv_rank_complete` settles the batch.
-    pub(crate) fn hostkv_bytes_copied(&mut self, save: bool, bytes: u64) {
+    pub(crate) fn hostkv_bytes_copied(&mut self, id: u64, save: bool, bytes: u64) {
         if let Some(s) = &mut self.hostkv {
             let d = s.transfers.direction(save);
             d.copied_bytes += bytes;
-            d.batch_bytes += bytes;
+            d.peak_batch_bytes = d.peak_batch_bytes.max(s.history.record_bytes(id, bytes));
         }
     }
 
@@ -264,25 +250,20 @@ impl ContinuousScheduler {
         let t = &s.transfers;
         let save = self.hostkv_save_stats()?;
         let recall = self.hostkv_recall_stats();
-        let (saving, restoring) = (s.history.save_in_flight(), s.history.restore_in_flight());
+        let (saving, restoring) = (s.history.saving() as u64, s.history.restoring() as u64);
         let queued = s.saves.queued() as u64;
-        let waiting_for_use = u64::from(self.hostkv_restore_ready());
+        let waiting_for_use = self.hostkv_restore_ready() as u64;
 
         let used = self.kv_pool.used_blocks();
         let occupied = s.history.occupied_pages() - s.history.loaned_pages();
-        let active = used.saturating_sub(t.restore_targets);
+        let (targets, sources) = s.history.restore_targets();
+        let active = used.saturating_sub(targets);
         let prefix = occupied.saturating_sub(active);
-        // One source per target, unless active blocks already took the pages of the restore.
-        let sources = if s.history.restore_yielded() {
-            0
-        } else {
-            t.restore_targets
-        };
         let kv_bytes = |pages: usize| pages as u64 * t.kv_page_bytes;
         let (endpoints, _, snapshot_used) = s.history.usage();
 
         // `save.cancelled` also counts a submitted batch, from the moment it is cancelled.
-        let draining = u64::from(s.saves.cancelled_in_flight());
+        let draining = s.saves.cancelled_in_flight() as u64;
         let withdrawn = save
             .cancelled
             .saturating_sub(t.save.cancelled)
@@ -323,7 +304,7 @@ impl ContinuousScheduler {
             snapshot_used_bytes: snapshot_used as u64,
             ram_endpoints: endpoints as u64,
             indexed_blocks: s.history.indexed_blocks() as u64,
-            pending: queued + u64::from(saving) + u64::from(restoring) + waiting_for_use,
+            pending: queued + saving + restoring + waiting_for_use,
             peak_in_flight: t.peak_in_flight,
             prefix: HostKvPrefixStats {
                 saves: save.published,

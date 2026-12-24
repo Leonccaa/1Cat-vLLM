@@ -2,8 +2,12 @@
 // Copyright (c) 2025-2026 1CatAI and contributors
 //! One scheduler owns the directory. Rank-local stores hold the opaque snapshot
 //! and encoded-index payloads. No operation here allocates a native block number.
+mod batches;
 mod retention;
 mod segment;
+/// The measured baseline has one outstanding copy per direction.
+pub const COPY_DEPTH: usize = 1 + cfg!(feature = "two-batches") as usize;
+
 pub use retention::Checkpoint;
 pub use segment::StateSegment;
 use std::collections::HashMap;
@@ -54,6 +58,8 @@ struct Pending {
     remaining: u8,
     keep: bool,
     notify_cancel: bool,
+    bytes: u64,
+    slot: i32,
 }
 
 impl Pending {
@@ -80,6 +86,7 @@ struct Save {
 }
 
 struct Restore {
+    targets: usize,
     pending: Pending,
     key: u64,
     /// The endpoint, withdrawn from the directory, once its KV pages were given up.
@@ -143,9 +150,9 @@ pub struct History {
     lost_endpoints: Vec<u64>,
     serial: u64,
     capacity_skips: u64,
-    // One active batch per direction. The engine owns waiting requests.
-    saving: Option<Save>,
-    restoring: Option<Restore>,
+    // Bounded by COPY_DEPTH. Waiting requests stay in the engine.
+    saving: Vec<Save>,
+    restoring: Vec<Restore>,
     rank_mask: u8,
 }
 
@@ -156,8 +163,8 @@ impl History {
         }
         let dcp = tp / 2;
         let n = budget.pages_per_owner;
-        // The payload cap admits no more records. Every one of them has a mapped page when a
-        // save starts, because none does while a copy that gave its pages up is draining.
+        // Count draining records toward this limit even after they yielded
+        // their pages. A concurrent save can use only remaining entries.
         let records = budget.prefix_bytes.checked_div(budget.index_bytes);
         let records = Table::new(records.unwrap_or(usize::MAX).min(dcp * n))?;
         Some(Self {
@@ -175,8 +182,8 @@ impl History {
             lost_endpoints: Vec::new(),
             serial: 0,
             capacity_skips: 0,
-            saving: None,
-            restoring: None,
+            saving: Vec::new(),
+            restoring: Vec::new(),
             rank_mask: (1 << tp) - 1,
         })
     }
@@ -249,7 +256,7 @@ impl History {
 
     /// Published endpoints, retained pages, payload bytes including pending saves.
     pub fn usage(&self) -> (usize, usize, usize) {
-        let draining = usize::from(self.saving.is_some()) + usize::from(self.restore_yielded());
+        let draining = self.unpublished().count();
         (
             self.endpoints.len(),
             self.records.len(),
@@ -261,30 +268,10 @@ impl History {
     /// RAM of the record table, the key chains and both retirement queues. Once for all ranks, and
     /// at most what `Layout::snapshot_metadata` charges for the payload cap.
     pub fn directory_bytes(&self) -> usize {
-        let restoring = self.restoring.as_ref().and_then(|r| r.yielded.as_ref());
-        let copies = self.saving.iter().map(|s| &s.endpoint).chain(restoring);
-        let endpoints = self.endpoints.values().chain(copies);
+        let endpoints = self.endpoints.values().chain(self.unpublished());
         let keys: usize = endpoints.map(|e| e.keys.len()).sum();
         self.records.allocated_bytes()
             + (keys + self.retired.capacity() + self.lost_endpoints.capacity()) * size_of::<u64>()
-    }
-
-    /// Records of published endpoints. `usage` also counts those that only an unpublished
-    /// save or a yielded restore keeps until its last reply. Chained keys make them the tail
-    /// of that copy's chain, so a few lookups find where it starts.
-    pub fn indexed_blocks(&self) -> usize {
-        let save = self.saving.as_ref().map(|s| &s.endpoint);
-        let restore = self.restoring.as_ref().and_then(|r| r.yielded.as_ref());
-        let [save, restore] = [save, restore].map(|e| e.map_or(&[][..], |e| &e.keys));
-        let common = first_failing(save.len().min(restore.len()), |i| save[i] == restore[i]);
-        let [saved, restored] = [save, restore].map(|keys| {
-            first_failing(keys.len(), |i| {
-                self.records[&keys[i]].users > 1 + usize::from(i < common)
-            })
-        });
-        let unpublished = save.len() - saved + restore.len() - restored;
-        // Both copies can keep the same record.
-        self.records.len() + common.saturating_sub(saved) - unpublished
     }
 
     /// Open an idle segment before sacrificing cached endpoints or in-flight copies.
@@ -317,48 +304,6 @@ impl History {
         page.owner == owner && self.owners[owner].refs[page.local as usize] == 1
     }
 
-    /// Keys of the restore that still keeps its KV pages.
-    fn restore_keys(&self) -> &[u64] {
-        self.restoring
-            .as_ref()
-            .filter(|r| r.yielded.is_none())
-            .map_or(&[], |r| &self.endpoints[&r.key].keys)
-    }
-
-    /// The restore in flight gave its KV pages to active blocks. `begin_save` refuses new
-    /// copies until its last reply, so the caller should keep its candidates until then.
-    pub fn restore_yielded(&self) -> bool {
-        self.restoring.as_ref().is_some_and(|r| r.yielded.is_some())
-    }
-
-    /// Cancel a copy that keeps an unbound page of this owner and drop its hold on every
-    /// KV page. Records it reads or writes stay until the last reply. Prefer the save,
-    /// unless it could only give up pages that the restore keeps as well.
-    fn yield_copy(&mut self, owner: usize) -> Option<()> {
-        let restore = self.restore_keys();
-        let restore_helps = restore.iter().any(|&k| self.unbound(owner, k));
-        let save_helps = self.saving.as_ref().is_some_and(|s| {
-            let mut keys = s.endpoint.keys.iter().enumerate();
-            !s.yielded && keys.any(|(i, &k)| restore.get(i) != Some(&k) && self.unbound(owner, k))
-        });
-        let keys = if save_helps {
-            let s = self.saving.as_mut()?;
-            s.yielded = true;
-            s.pending.keep = false;
-            s.endpoint.keys.clone()
-        } else if restore_helps {
-            let r = self.restoring.as_mut()?;
-            let endpoint = self.endpoints.remove(&r.key)?;
-            self.lost_endpoints.push(r.key);
-            r.pending.keep = false;
-            r.yielded.insert(endpoint).keys.clone()
-        } else {
-            return None;
-        };
-        self.drop_pages(&keys);
-        Some(())
-    }
-
     fn evict(&mut self, key: u64) {
         if let Some(endpoint) = self.endpoints.remove(&key) {
             self.lost_endpoints.push(key);
@@ -382,8 +327,7 @@ impl History {
     // Chained keys can overlap only in a common prefix. Count each protected
     // chain's distinct suffix once, including a restore awaiting its last rank.
     fn make_room(&mut self, keys: &[u64], fallback: &[u64]) -> Option<bool> {
-        // No other save or yielded restore is draining at this point.
-        let mut states = self.endpoints.len() + 1;
+        let mut states = self.endpoints.len() + self.unpublished().count() + 1;
         let mut indices = self.records.len()
             + keys
                 .iter()
@@ -392,11 +336,16 @@ impl History {
         if let Some(mapped) = self.placement(states, indices, None) {
             return Some(mapped);
         }
+        // A second writer only borrows spare capacity. Never evict the
+        // first writer's fallback or reuse records still waiting for replies.
+        if self.unpublished().next().is_some() {
+            return None;
+        }
         let mut keep = fallback.to_vec();
-        if let Some(r) = &self.restoring
-            && !keep.contains(&r.key)
-        {
-            keep.push(r.key);
+        for r in &self.restoring {
+            if !keep.contains(&r.key) {
+                keep.push(r.key);
+            }
         }
         let mut pages = keys.len();
         for (i, k) in keep.iter().enumerate() {
@@ -501,7 +450,7 @@ impl History {
             next,
         } = source.into();
         let turn = session.filter(|_| kind.is_turn());
-        let pending = self.saving.as_ref().filter(|s| s.key == last);
+        let pending = self.saving.iter().find(|s| s.key == last);
         if let Some(e) = self
             .endpoints
             .get(&last)
@@ -512,7 +461,7 @@ impl History {
             }
             return None;
         }
-        if self.saving.is_some() || blocks.len() < keys.len() {
+        if self.saving.len() >= COPY_DEPTH || blocks.len() < keys.len() || self.slot_busy(slot) {
             return None;
         }
         // Validate the native snapshot before changing references or evicting.
@@ -523,9 +472,7 @@ impl History {
                 return None;
             }
         }
-        // Active blocks just took the pages of a restore that is still draining. Its
-        // records may have lost their page, and RAM is too short for another copy.
-        if self.restore_yielded() {
+        if !self.save_ready(keys) {
             self.capacity_skips += 1;
             return None;
         }
@@ -581,12 +528,14 @@ impl History {
                 indices.push((block, self.serial));
             }
         }
-        self.saving = Some(Save {
+        self.saving.push(Save {
             pending: Pending {
                 id: state,
                 remaining: self.rank_mask,
                 keep: true,
                 notify_cancel: false,
+                bytes: 0,
+                slot,
             },
             key: last,
             shared: known,
@@ -640,12 +589,13 @@ impl History {
     /// the caller already holds its own page references for native publication.
     pub fn complete(&mut self, id: u64, rank: usize, success: bool) -> Option<bool> {
         let keep = self.pending().find(|p| p.id == id)?.report(rank, success)?;
-        if self.restoring.as_ref().is_some_and(|r| r.pending.id == id) {
-            if let Some(endpoint) = self.restoring.take()?.yielded {
+        if let Some(i) = self.restoring.iter().position(|r| r.pending.id == id) {
+            if let Some(endpoint) = self.restoring.swap_remove(i).yielded {
                 self.retire(endpoint);
             }
         } else {
-            let mut save = self.saving.take()?;
+            let i = self.saving.iter().position(|s| s.pending.id == id)?;
+            let mut save = self.saving.swap_remove(i);
             if keep {
                 let session = save.endpoint.latest_for.take();
                 let request = save.endpoint.request;
@@ -665,11 +615,11 @@ impl History {
     }
 
     pub fn save_in_flight(&self) -> bool {
-        self.saving.is_some()
+        !self.saving.is_empty()
     }
 
     pub fn restore_in_flight(&self) -> bool {
-        self.restoring.is_some()
+        !self.restoring.is_empty()
     }
 
     /// Inspect the immutable history before reserving native IDs. The caller
@@ -693,7 +643,7 @@ impl History {
         blocks: &[i32],
         slot: i32,
     ) -> Option<Transfer> {
-        if self.restoring.is_some() {
+        if !self.restore_ready(keys) || self.slot_busy(slot) {
             return None;
         }
         let key = *keys.last()?;
@@ -711,12 +661,15 @@ impl History {
             })
             .collect::<Option<Vec<_>>>()?;
         self.serial += 1;
-        self.restoring = Some(Restore {
+        self.restoring.push(Restore {
+            targets: blocks.len(),
             pending: Pending {
                 id: self.serial,
                 remaining: self.rank_mask,
                 keep: true,
                 notify_cancel: false,
+                bytes: 0,
+                slot,
             },
             key,
             yielded: None,

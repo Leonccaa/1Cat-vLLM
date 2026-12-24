@@ -18,12 +18,16 @@ fn stats(s: &ContinuousScheduler) -> HostKvStats {
 
 fn next_save(s: &mut ContinuousScheduler) -> HostKvSnapshotBatch {
     let batch = s.hostkv_next_save().unwrap();
-    s.hostkv_batch_sent(&batch);
+    s.hostkv_batch_sent();
     batch
 }
 
 fn copied(s: &mut ContinuousScheduler, batch: &HostKvSnapshotBatch, rank: usize, bytes: u64) {
-    s.hostkv_bytes_copied(batch.direction == HostKvSnapshotDirection::Save, bytes);
+    s.hostkv_bytes_copied(
+        batch.batch_id,
+        batch.direction == HostKvSnapshotDirection::Save,
+        bytes,
+    );
     vote(s, batch, rank, true);
 }
 
@@ -77,7 +81,7 @@ fn a_saved_and_recalled_prefix_is_counted_from_queue_to_use() {
     let idle = stats(&s);
     let _client = enqueue(&mut s, 2, vec![11; 65], None);
     let restore = s.hostkv_next_restore().unwrap().unwrap();
-    s.hostkv_batch_sent(&restore);
+    s.hostkv_batch_sent();
     // Targets gave up the pages of their last use and have no new ones yet. The RAM sources
     // stay, but cannot be reclaimed.
     let st = stats(&s);
@@ -174,7 +178,7 @@ fn a_waiter_that_leaves_cancels_the_restore_without_a_hit() {
     evict_native(&mut s);
     let waiter = enqueue(&mut s, 2, vec![11; 65], None);
     let restore = s.hostkv_next_restore().unwrap().unwrap();
-    s.hostkv_batch_sent(&restore);
+    s.hostkv_batch_sent();
     copied(&mut s, &restore, 0, 9);
     waiter.0.cancel();
     s.evict_cancelled();
@@ -255,7 +259,7 @@ fn a_yielded_restore_frees_its_sources_and_leaves_the_index_count_at_once() {
 
     let _waiter = enqueue(&mut s, 3, long, None);
     let restore = s.hostkv_next_restore().unwrap().unwrap();
-    s.hostkv_batch_sent(&restore);
+    s.hostkv_batch_sent();
     assert_eq!(restore.indices.len(), 1);
     let st = stats(&s);
     assert_eq!((st.ram_endpoints, st.indexed_blocks), (2, 2));
@@ -357,7 +361,7 @@ fn revisit(s: &mut ContinuousScheduler) -> (CancellationToken, UnboundedReceiver
 
 fn next_restore(s: &mut ContinuousScheduler) -> HostKvSnapshotBatch {
     let batch = s.hostkv_next_restore().unwrap().unwrap();
-    s.hostkv_batch_sent(&batch);
+    s.hostkv_batch_sent();
     batch
 }
 
@@ -506,4 +510,54 @@ fn real_prompt_successors_decide_whether_a_replay_survives_pressure() {
             assert_eq!(history(&mut s).longest(a.as_slice()).is_some(), change);
         }
     }
+}
+
+#[test]
+fn a_second_restore_can_finish_while_a_shared_one_drains() {
+    let mut s = metered(4, 64, 6);
+    save_turn(&mut s, 4, 1, &[11; 33]);
+    save_turn(&mut s, 4, 2, &[22; 49]);
+    evict_native(&mut s);
+    let a = enqueue(&mut s, 3, vec![11; 33], None);
+    let peer = enqueue(&mut s, 4, vec![11; 33], None);
+    let _b = enqueue(&mut s, 5, vec![22; 49], None);
+    let mut pair = [None, None];
+    s.hostkv_poll_restore(&mut pair);
+    s.hostkv_batch_sent();
+    let first = pair[0].take().unwrap();
+    assert_eq!(first.indices.len(), 2);
+    assert_eq!(
+        stats(&s).restore.copy.in_flight as usize,
+        onecat_hostkv::prefix::COPY_DEPTH
+    );
+    a.0.cancel();
+    s.evict_cancelled();
+    for rank in 0..3 {
+        copied(&mut s, &first, rank, 7);
+    }
+    peer.0.cancel();
+    s.evict_cancelled();
+    if onecat_hostkv::prefix::COPY_DEPTH == 1 {
+        assert!(pair[1].is_none());
+        assert_eq!(vote(&mut s, &first, 3, true), Some(false));
+        pair[1] = s.hostkv_next_restore().unwrap();
+    }
+    let other = pair[1].take().unwrap();
+    assert_eq!(other.indices.len(), 3);
+    for rank in 0..4 {
+        copied(&mut s, &other, rank, 10);
+    }
+    let work = step(&mut s, 5);
+    assert_eq!(work.input.positions, [48]);
+    commit(&mut s, &work, EOS);
+    if onecat_hostkv::prefix::COPY_DEPTH == 2 {
+        assert_eq!(vote(&mut s, &first, 3, true), Some(false));
+    }
+    let st = stats(&s);
+    assert_eq!(
+        (st.restore.copy.submitted, st.restore.published, st.pending),
+        (2, 1, 0)
+    );
+    assert_eq!((st.prefix.restores, st.prefix.extra_tokens), (1, 48));
+    assert_eq!(st.restore.copy.peak_batch_bytes, 40);
 }

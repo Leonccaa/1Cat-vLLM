@@ -318,8 +318,7 @@ impl<D: Dma> Pipe<'_, D> {
         if self.saving
             && let Some(turn) = self.dma.turn()
         {
-            // No host copy under the lock: the other ranks use the bus meanwhile. An engine
-            // saves one batch at a time, so a rank waits at most for the rest of that batch.
+            // No host copy under the lock: the other ranks use the bus meanwhile.
             while dma.has_next() {
                 let held = turn.lock().unwrap_or_else(PoisonError::into_inner);
                 self.stop_if_cancelled()?;

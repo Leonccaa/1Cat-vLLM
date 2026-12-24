@@ -38,9 +38,10 @@ fn ram_key(s: &mut ContinuousScheduler, tp: usize, key: &PrefixKey, owners: &[us
         blocks.push(block as i32);
         pages.push(Page { owner, local });
     }
+    // This synthetic RAM writer must not reuse a native restore slot.
     let kind = (SaveKind::Turn, None);
     let t = h
-        .begin_save(key.as_slice(), &blocks, &bindings, 16, kind)
+        .begin_save(key.as_slice(), &blocks, &bindings, i32::MAX, kind)
         .unwrap();
     for rank in 0..tp {
         h.complete(t.batch_id, rank, true);
@@ -181,17 +182,18 @@ fn sixteen_distinct_revisits_all_hit_and_end_up_running_together() {
         let _clients: Vec<_> = (0..16)
             .map(|n| long_running(&mut s, n as u64, prompt(n, TURN + 1)))
             .collect();
-        let (mut current, mut decoded) = (None::<HostKvSnapshotBatch>, 0);
+        let (mut current, mut decoded) = (Vec::<HostKvSnapshotBatch>::new(), 0);
         for turn in 0..200 {
-            if let Some(b) = current.take_if(|_| turn % 3 == 0) {
-                finish(&mut s, &b, tp);
+            if turn % 3 == 0 {
+                for b in current.drain(..).rev() {
+                    finish(&mut s, &b, tp);
+                }
             }
-            if let Some(b) = s.hostkv_next_restore().unwrap() {
-                assert!(current.replace(b).is_none(), "one restore at a time");
-            }
-            let w = firsts
-                .step(&mut s, &[])
-                .expect("the decoder can always run");
+            let mut offers = [None, None];
+            s.hostkv_poll_restore(&mut offers);
+            current.extend(offers.into_iter().flatten());
+            assert!(current.len() <= onecat_hostkv::prefix::COPY_DEPTH);
+            let w = firsts.step(&mut s, &[]).expect("decoder stays runnable");
             decoded += usize::from(w.seqs.iter().any(|q| q.seq_id == 99));
             if s.waiting_count() == 0 && s.running.iter().all(|r| !r.is_prefilling()) {
                 break;

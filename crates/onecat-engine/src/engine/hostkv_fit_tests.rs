@@ -738,7 +738,7 @@ fn each_wake_starts_the_published_counters_at_zero() {
         fresh.ram_kv_bytes,
         2 * budget(&plan).host_pages as u64 * fresh.kv_page_bytes
     );
-    scheduler.hostkv_bytes_copied(true, 9);
+    scheduler.hostkv_bytes_copied(0, true, 9);
     scheduler.hostkv_note_error();
     let used = published(&scheduler).unwrap();
     assert_eq!((used.save.copy.copied_bytes, used.prefix.errors), (9, 1));

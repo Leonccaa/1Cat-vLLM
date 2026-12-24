@@ -8,7 +8,10 @@ use std::sync::{Arc, atomic::Ordering, mpsc::Sender};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, ensure};
-use onecat_hostkv::{draft::DraftWindow, prefix::Budget};
+use onecat_hostkv::{
+    draft::DraftWindow,
+    prefix::{Budget, COPY_DEPTH},
+};
 use onecat_models::{
     HostKvSnapshotBatch, HostKvSnapshotDirection as Direction, HostKvSnapshotLayout,
     HostKvSnapshotOutcome as Outcome,
@@ -183,7 +186,7 @@ impl Progress {
             let rank = reply.rank;
             let save = result.direction == Direction::Save;
             let t = result.timing;
-            scheduler.hostkv_bytes_copied(save, t.dma_bytes);
+            scheduler.hostkv_bytes_copied(id, save, t.dma_bytes);
             let ok = match result.outcome {
                 Outcome::Completed { .. } => true,
                 Outcome::NotAccepted(reason) => {
@@ -236,35 +239,32 @@ impl Progress {
             self.reap(scheduler)
                 .inspect_err(|_| scheduler.hostkv_note_error())?;
         }
-        let restore = if accepting {
-            scheduler.hostkv_next_restore()?
-        } else {
-            scheduler.hostkv_pause_restore();
-            None
-        };
+        let mut restores = [const { None }; COPY_DEPTH];
+        let mut saves = [const { None }; COPY_DEPTH];
         let mut dropped = false;
-        let save = if !accepting {
+        if !accepting {
+            scheduler.hostkv_pause_restore();
             dropped = scheduler.hostkv_discard_queued_saves();
-            None
         } else {
+            scheduler.hostkv_poll_restore(&mut restores);
             // Yield conflicting unissued saves before a head embed can be
             // forced to wait for an otherwise optional transfer.
             if let Some(len) = embed_len {
                 scheduler.hostkv_yield_for_embed(len);
             }
-            scheduler.hostkv_next_save()
-        };
+            scheduler.hostkv_poll_saves(&mut saves);
+        }
         // Preparation can evict records too. Order removal on each store's
         // queue ahead of any replacement that needs the reclaimed space.
         self.io.remove(scheduler.hostkv_retired());
-        let submitting = restore.is_some() || save.is_some();
+        let submitting = restores[0].is_some() || saves[0].is_some();
         if submitting {
             ensure!(
                 flush(),
                 "could not enqueue deferred sync before Host KV transfer"
             );
-            for batch in restore.into_iter().chain(save) {
-                scheduler.hostkv_batch_sent(&batch);
+            scheduler.hostkv_batch_sent();
+            for batch in restores.into_iter().chain(saves).flatten() {
                 self.submit(batch);
             }
         }

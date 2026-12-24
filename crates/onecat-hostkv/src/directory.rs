@@ -11,7 +11,7 @@
 use std::ops::Index;
 
 use crate::layout::{Layout, align_up, largest_fit};
-use crate::prefix::RECORD_ENTRY_BYTES;
+use crate::prefix::{COPY_DEPTH, RECORD_ENTRY_BYTES};
 
 /// Entry of a rank's record table. The snapshot store checks its own type against this.
 pub const RANK_ENTRY_BYTES: u64 = 32;
@@ -28,10 +28,9 @@ const RETIRED_BYTES: u64 = 3 * 8 + 8;
 /// Per endpoint besides the key chain, including old and new hash tables during
 /// growth and the terminal key queued on removal (at most 24 B per key).
 const ENDPOINT_BYTES: u64 = 1024;
-/// Lists of one save and one restore in flight, per page of a full-length chain. A rank
-/// has block and record IDs, leases, runs and, for a save, slots. The coordinator has page
-/// and target lists.
-const RANK_TRANSFER_BYTES: u64 = (16 + 24 + 40 + 32) + (16 + 24 + 40);
+/// Each outstanding pair carries (block, record) IDs. Only the job running
+/// on each thread also holds leases, runs and, for a save, slots.
+const RANK_TRANSFER_BYTES: u64 = COPY_DEPTH as u64 * 2 * 16 + 2 * (24 + 40) + 32;
 const SHARED_TRANSFER_BYTES: u64 = 192;
 /// State pieces of both batches, a paged draft window included.
 const RANK_FIXED_BYTES: u64 = 1 << 20;
@@ -66,11 +65,11 @@ impl Layout {
             + records * RANK_PAGE_BYTES
             + slabs * SLAB_META_BYTES
             + chain * RANK_TRANSFER_BYTES
-            + RANK_FIXED_BYTES;
+            + RANK_FIXED_BYTES * COPY_DEPTH as u64;
         let shared = table_bytes(blocks, RECORD_ENTRY_BYTES)
             + records * RETIRED_BYTES
             + states * (chain * 8 + ENDPOINT_BYTES)
-            + chain * SHARED_TRANSFER_BYTES;
+            + chain * SHARED_TRANSFER_BYTES * COPY_DEPTH as u64;
         rank + shared.div_ceil(tp)
     }
 

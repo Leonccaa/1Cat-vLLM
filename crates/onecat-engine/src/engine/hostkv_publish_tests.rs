@@ -57,7 +57,7 @@ fn copying_and_queued(mut s: ContinuousScheduler) -> (Rig, (u64, ReplyTo)) {
 #[test]
 fn sleep_publishes_the_dropped_queue_before_the_issued_save_is_done() {
     for drain in [LONG, QUIET] {
-        let (rig, last) = copying_and_queued(scheduler());
+        let (rig, last) = copying_and_queued(scheduler_with_payload(96));
         let slept = rig.sleep(drain);
         if drain == QUIET {
             let timeout = slept.recv_timeout(LONG).unwrap().unwrap_err();
@@ -84,7 +84,7 @@ fn sleep_publishes_the_dropped_queue_before_the_issued_save_is_done() {
 
 #[test]
 fn sleep_publishes_the_dropped_queue_while_a_request_waits_for_its_restore() {
-    let mut s = scheduler();
+    let mut s = scheduler_with_payload(192);
     seed_endpoint(&mut s, 33);
     let (rig, last) = copying_and_queued(s);
     let (recall, _client) = req(4, 11, 33);
@@ -207,4 +207,37 @@ fn generation_runs_between_embeddings_that_arrive_during_each_other() {
     rig.step(0, EOS);
     rig.run_embed(PAGE);
     second.recv_timeout(LONG).unwrap().unwrap();
+}
+
+#[test]
+fn a_second_save_can_publish_while_the_first_waits_for_a_rank() {
+    let mut s = scheduler();
+    queue_save(&mut s, 1, 11, 33);
+    queue_save(&mut s, 2, 22, 49);
+    let mut rig = Rig::start(s, shared());
+    let first = rig.copy(0, Direction::Save, 2);
+    let last = rig.copy(1, Direction::Save, 2);
+    copied(first, Direction::Save, 7);
+    let mut last = Some(last);
+    if onecat_hostkv::prefix::COPY_DEPTH == 1 {
+        let st = published(&rig, |st| st.save.copy.copied_bytes == 7);
+        assert_eq!((st.save.queued, st.ram_endpoints), (1, 0));
+        copied(last.take().unwrap(), Direction::Save, 8);
+    }
+    for rank in 0..2 {
+        copied(rig.copy(rank, Direction::Save, 3), Direction::Save, 11);
+    }
+    if let Some(last) = last {
+        let st = published(&rig, |st| st.ram_endpoints == 1);
+        assert_eq!((st.indexed_blocks, st.pending), (3, 1));
+        assert_eq!(st.active_kv_bytes, 2 * PAGE_BYTES);
+        copied(last, Direction::Save, 8);
+    }
+    let st = published(&rig, |st| st.ram_endpoints == 2);
+    assert_eq!(
+        (st.save.copy.copied_bytes, st.save.copy.peak_batch_bytes),
+        (37, 22)
+    );
+    rig.request_shutdown();
+    assert_eq!(rig.exited().pending, 0);
 }

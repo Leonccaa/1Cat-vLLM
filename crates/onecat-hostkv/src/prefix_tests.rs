@@ -685,7 +685,7 @@ fn every_active_block_gets_a_page_whatever_the_copies_keep() {
         let mut h = history(tp, BLOCKS / dcp, 80);
         // The page of each block and, once saved or restored, its content key.
         let mut bound = [(-1, 0); BLOCKS];
-        let mut copies: [Option<Copy>; 2] = [None, None];
+        let mut copies: [Option<Copy>; 2 * COPY_DEPTH] = Default::default();
         let mut x = seed * 7919 + 1;
         let mut rand = |n: usize| {
             x = x
@@ -699,6 +699,11 @@ fn every_active_block_gets_a_page_whatever_the_copies_keep() {
                 let owner = b % dcp;
                 assert!(local < 0 || h.release(Page { owner, local }));
             };
+            let slot = if COPY_DEPTH == 1 {
+                0
+            } else {
+                2 * rand(COPY_DEPTH)
+            };
             match rand(8) {
                 0..=3 => {
                     let b = rand(BLOCKS);
@@ -708,7 +713,7 @@ fn every_active_block_gets_a_page_whatever_the_copies_keep() {
                     }
                 }
                 // A few short chains, computed again in arbitrary blocks and owners.
-                4 if copies[0].is_none() => {
+                4 if copies[slot].is_none() => {
                     let (n, start) = (1 + rand(4), rand(BLOCKS));
                     let mut keys: Vec<_> = (1..=n as u64).collect();
                     keys[n - 1] += 10 * rand(3) as u64;
@@ -719,15 +724,17 @@ fn every_active_block_gets_a_page_whatever_the_copies_keep() {
                     if blocks.iter().zip(&keys).all(ready) {
                         let ids: Vec<_> = blocks.iter().map(|&b| b as i32).collect();
                         let source = (SaveKind::Turn, Some(rand(2) as u64));
-                        if let Some(t) = h.begin_save(&keys, &ids, &bound.map(|b| b.0), 0, source) {
+                        if let Some(t) =
+                            h.begin_save(&keys, &ids, &bound.map(|b| b.0), slot as i32, source)
+                        {
                             for (&b, &k) in blocks.iter().zip(&keys) {
                                 bound[b].1 = k;
                             }
-                            copies[0] = Some((t.batch_id, blocks, Vec::new()));
+                            copies[slot] = Some((t.batch_id, blocks, Vec::new()));
                         }
                     }
                 }
-                5 if copies[1].is_none() && !h.endpoints.is_empty() => {
+                5 if copies[slot + 1].is_none() && !h.endpoints.is_empty() => {
                     let mut chains: Vec<_> = h.endpoints.values().map(|e| &e.keys).collect();
                     chains.sort_unstable();
                     let keys = chains[rand(chains.len())].clone();
@@ -738,16 +745,16 @@ fn every_active_block_gets_a_page_whatever_the_copies_keep() {
                         targets.extend(ids.find(|b| !held.contains(b) && !targets.contains(b)));
                     }
                     let ids: Vec<_> = targets.iter().map(|&b| b as i32).collect();
-                    if let Some(t) = h.begin_restore(&keys, first, &ids, 1) {
+                    if let Some(t) = h.begin_restore(&keys, first, &ids, slot as i32 + 1) {
                         for &b in &targets {
                             unbind(&mut h, b, bound[b].0);
                             bound[b] = (-1, 0);
                         }
-                        copies[1] = Some((t.batch_id, targets, keys[first..].to_vec()));
+                        copies[slot + 1] = Some((t.batch_id, targets, keys[first..].to_vec()));
                     }
                 }
                 n @ (6 | 7) => {
-                    if let Some((id, blocks, keys)) = copies[n - 6].take() {
+                    if let Some((id, blocks, keys)) = copies[slot + n - 6].take() {
                         let done = (0..tp).find_map(|rank| h.complete(id, rank, true));
                         outcomes[2 * (n - 6) + usize::from(done.unwrap())] += 1;
                         for (&b, &k) in blocks.iter().zip(&keys).filter(|_| done == Some(true)) {
@@ -782,3 +789,7 @@ fn every_active_block_gets_a_page_whatever_the_copies_keep() {
 
 #[path = "prefix/retention_tests.rs"]
 mod retention;
+
+#[cfg(feature = "two-batches")]
+#[path = "prefix/batches_tests.rs"]
+mod batches;

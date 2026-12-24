@@ -6,7 +6,7 @@ use std::time::Instant;
 
 use onecat_hostkv::{
     draft::DraftWindow,
-    prefix::{Checkpoint, History},
+    prefix::{COPY_DEPTH, Checkpoint, History},
     queue::{SaveQueue, Skipped},
 };
 use onecat_kv::{
@@ -90,7 +90,7 @@ struct InFlight {
 
 pub(super) struct HostKvSaves {
     queue: SaveQueue<SaveSource>,
-    in_flight: Option<InFlight>,
+    in_flight: Vec<InFlight>,
     stats: HostKvSaveStats,
 }
 
@@ -99,8 +99,11 @@ impl HostKvSaves {
         self.queue.pending.len()
     }
 
-    pub(super) fn cancelled_in_flight(&self) -> bool {
-        self.in_flight.as_ref().is_some_and(|batch| batch.cancelled)
+    pub(super) fn cancelled_in_flight(&self) -> usize {
+        self.in_flight
+            .iter()
+            .filter(|batch| batch.cancelled)
+            .count()
     }
 
     /// Source limits cover queued and issued work together. History separately
@@ -108,7 +111,7 @@ impl HostKvSaves {
     pub(super) fn new(max_slots: usize, max_blocks: usize) -> Self {
         Self {
             queue: SaveQueue::new(max_slots, max_blocks),
-            in_flight: None,
+            in_flight: Vec::new(),
             stats: HostKvSaveStats::default(),
         }
     }
@@ -120,7 +123,7 @@ impl HostKvSaves {
         key: PrefixKey,
         checkpoint: Checkpoint,
     ) {
-        let issued = self.in_flight.as_ref().map(|f| f.source.key.len());
+        let issued = self.in_flight.iter().map(|f| f.source.key.len());
         let old = self.queue.enqueue(
             checkpoint.candidate(key.len()),
             issued,
@@ -151,7 +154,7 @@ impl HostKvSaves {
             Ok(None) => {}
         }
         self.stats.queued += 1;
-        let held = self.queued() + usize::from(self.in_flight.is_some());
+        let held = self.queued() + self.in_flight.len();
         self.stats.peak_held = self.stats.peak_held.max(held as u64);
     }
 
@@ -188,7 +191,7 @@ impl HostKvSaves {
                 self.stats.submitted += 1;
                 let queue_us = source.held_since.elapsed().as_micros() as u64;
                 self.stats.max_queue_us = self.stats.max_queue_us.max(queue_us);
-                self.in_flight = Some(InFlight {
+                self.in_flight.push(InFlight {
                     batch_id: batch.batch_id,
                     source,
                     cancelled: false,
@@ -226,9 +229,10 @@ impl HostKvSaves {
                 }
             }
         }
-        if let Some(batch) = &mut self.in_flight
-            && !batch.cancelled
-            && cancelled(batch.source.checkpoint.request)
+        for batch in self
+            .in_flight
+            .iter_mut()
+            .filter(|b| !b.cancelled && cancelled(b.source.checkpoint.request))
         {
             batch.cancelled = true;
             history.cancel(batch.batch_id);
@@ -243,12 +247,8 @@ impl HostKvSaves {
         batch_id: u64,
         adopted: bool,
     ) {
-        if self
-            .in_flight
-            .as_ref()
-            .is_some_and(|batch| batch.batch_id == batch_id)
-            && let Some(batch) = self.in_flight.take()
-        {
+        if let Some(i) = self.in_flight.iter().position(|b| b.batch_id == batch_id) {
+            let batch = self.in_flight.swap_remove(i);
             if adopted {
                 self.stats.published += 1;
             } else if !batch.cancelled {
@@ -377,34 +377,57 @@ impl ContinuousScheduler {
             .enqueue(&mut self.kv_pool, cache, key, checkpoint);
     }
 
-    /// Poll after staging the real bindings, before more dispatches or sleeping.
-    /// Once returned, the source is held until the all-rank completion callback.
+    #[cfg(test)]
     pub(crate) fn hostkv_next_save(&mut self) -> Option<HostKvSnapshotBatch> {
+        let mut batch = None;
+        self.hostkv_poll_saves(std::slice::from_mut(&mut batch));
+        batch
+    }
+
+    /// Fill the free part of the caller's window after staging the bindings.
+    /// Sources remain pinned until each batch gets its last reply.
+    pub(crate) fn hostkv_poll_saves(&mut self, batches: &mut [Option<HostKvSnapshotBatch>]) {
         self.hostkv_poll_save_cancellations();
-        let state = self.hostkv.as_ref()?;
-        if state.history.save_in_flight() {
-            return None;
+        let Some(state) = self.hostkv.as_ref() else {
+            return;
+        };
+        let width = batches.len().min(COPY_DEPTH);
+        let free = width.saturating_sub(state.history.saving());
+        if free == 0 {
+            return;
         }
-        // A new copy would be refused until this restore drains, so keep the queue. Decoders
-        // wait for a running restore before they reclaim queued sources: do it for them here.
         if state.history.restore_yielded() {
             self.hostkv_yield_queued_saves(self.decode_block_demand().1);
-            return None;
+            if width == 1 {
+                return;
+            }
         }
-        let state = self.hostkv.as_mut()?;
-        let cache = self.hybrid_cache.as_mut()?;
-        while let Some(source) = state.saves.queue.pending.pop_front_if(|source| {
-            // Don't make active decoders wait through a prefix reload and
-            // the outgoing copy of that same checkpoint at once. Finish the
-            // last prompt block first. The queued source can still yield.
-            !(self.running.iter().any(|s| !s.is_prefilling())
+        let (Some(state), Some(cache)) = (&mut self.hostkv, &mut self.hybrid_cache) else {
+            return;
+        };
+        let (mut i, mut sent) = (0, 0);
+        while sent < free && i < state.saves.queue.pending.len() {
+            let source = &state.saves.queue.pending[i];
+            // Let Main finish its last prompt block before copying the checkpoint.
+            let handoff = self.running.iter().any(|s| !s.is_prefilling())
                 && self.running.iter().any(|s| {
                     s.req.id == source.checkpoint.request
                         && s.is_prefilling()
                         && s.req.prompt_tokens.len() - s.prompt_processed
                             <= self.kv_pool.block_size()
-                }))
-        }) {
+                });
+            if handoff || !state.history.save_ready(source.key.as_slice()) {
+                // Keep the original single-batch FIFO. A wider window can skip
+                // a conflict without moving the source or dropping its pins.
+                if width == 1 {
+                    break;
+                }
+                i += 1;
+                continue;
+            }
+            let Some(source) = state.saves.queue.pending.remove(i) else {
+                break;
+            };
             let ready = state.draft.ready(source.blocks.blocks(), |id| {
                 state.draft_blocks.valid(&self.kv_pool, id)
             });
@@ -417,17 +440,20 @@ impl ContinuousScheduler {
                 state.draft,
                 ready,
             ) {
-                return Some(batch);
+                batches[sent] = Some(batch);
+                sent += 1;
             }
         }
-        None
     }
 
     /// Call only after History::complete returns its final verdict.
     pub(crate) fn hostkv_finish_save(&mut self, batch_id: u64, adopted: bool) {
         if let (Some(state), Some(cache)) = (&mut self.hostkv, &mut self.hybrid_cache) {
-            if let Some(batch) = &state.saves.in_flight
-                && batch.batch_id == batch_id
+            if let Some(batch) = state
+                .saves
+                .in_flight
+                .iter()
+                .find(|b| b.batch_id == batch_id)
             {
                 let published = if adopted {
                     batch.source.key.as_slice()
@@ -467,10 +493,12 @@ impl ContinuousScheduler {
     }
 
     pub(crate) fn hostkv_save_cancelled(&self, id: u64) -> bool {
-        self.hostkv
-            .as_ref()
-            .and_then(|s| s.saves.in_flight.as_ref())
-            .is_some_and(|b| b.batch_id == id && b.cancelled)
+        self.hostkv.as_ref().is_some_and(|s| {
+            s.saves
+                .in_flight
+                .iter()
+                .any(|b| b.batch_id == id && b.cancelled)
+        })
     }
 
     pub(super) fn hostkv_cancel_save(&mut self, seq_id: u64) {
@@ -558,12 +586,14 @@ impl ContinuousScheduler {
     }
 
     pub(super) fn hostkv_reclaimable_save_blocks(&self) -> usize {
-        self.hostkv
-            .as_ref()
-            .and_then(|state| state.saves.in_flight.as_ref())
-            .map_or(0, |batch| {
-                batch.source.blocks.reclaimable_blocks(&self.kv_pool)
-            })
+        let Some(s) = &self.hostkv else {
+            return 0;
+        };
+        let mut sources = s.saves.in_flight.iter().map(|b| &b.source.blocks);
+        let Some(first) = sources.next() else {
+            return 0;
+        };
+        first.reclaimable_blocks(&self.kv_pool, sources.next())
     }
 }
 

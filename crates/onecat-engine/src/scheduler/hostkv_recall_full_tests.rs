@@ -116,7 +116,7 @@ fn a_copy_is_kept_for_its_owner_without_hashing_the_prompts_ahead_of_it() {
     assert_eq!(hashed(|| s.hostkv_poll_cancellations()), 0);
     finish(&mut s, &batch, 4);
     assert_eq!(hashed(|| no_restore(&mut s)), 0);
-    assert!(s.hostkv_restore_ready());
+    assert_eq!(s.hostkv_restore_ready(), 1);
 }
 
 /// Each copy overlaps the request before it, also for prompts outside the key budget.
@@ -653,4 +653,22 @@ fn a_new_checkpoint_is_found_with_a_cached_key_or_a_free_slot() {
             assert_eq!(first, (2, long as i32), "Lane {lane}, {filler} words");
         }
     }
+}
+
+#[test]
+fn the_second_destination_leaves_the_first_prompt_room_to_finish() {
+    let mut s = sized(2, 10, 3, 2);
+    for n in 1..=2 {
+        ram_turn(&mut s, 2, &prompt(n, TURN));
+    }
+    // Four restored blocks each. The first prompt needs two further
+    // blocks and the second needs one. Only one can start in a ten-block pool.
+    let _a = long_running(&mut s, 1, prompt(1, TURN + PAGE + 1));
+    let _b = long_running(&mut s, 2, prompt(2, TURN + 1));
+    let mut offered = [None, None];
+    s.hostkv_poll_restore(&mut offered);
+    assert!(offered[1].is_none());
+    finish(&mut s, offered[0].as_ref().unwrap(), 2);
+    let w = step(&mut s, 1);
+    assert_eq!(w.input.positions[0], TURN as i32);
 }

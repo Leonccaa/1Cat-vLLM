@@ -112,11 +112,20 @@ fn wake_report(rank: usize) -> RankInitReport {
 }
 
 fn scheduler() -> ContinuousScheduler {
+    scheduler_with_payload(1 << 20)
+}
+
+// Force the second save to queue even with a spare copy slot.
+fn scheduler_with_payload(payload: usize) -> ContinuousScheduler {
     let mut scheduler = config()
         .build(BLOCKS, 2, 3, 2, 0, 0, 0, 0)
         .with_hybrid_checkpoint_level(HybridCheckpointLevel::Minimal)
         .with_hostkv_main_window(Some(BLOCKS));
-    configure(&mut scheduler, &[wake_report(0), wake_report(1)], false).unwrap();
+    let mut reports = [wake_report(0), wake_report(1)];
+    for r in &mut reports {
+        r.history.as_mut().unwrap().payload = payload;
+    }
+    configure(&mut scheduler, &reports, false).unwrap();
     scheduler
 }
 
@@ -540,7 +549,7 @@ fn queued_sleep_wins_over_first_optional_save() {
 
 #[test]
 fn sleep_drains_issued_save_and_wake_starts_cold() {
-    let mut s = scheduler();
+    let mut s = scheduler_with_payload(96);
     queue_save(&mut s, 1, 11, 33);
     queue_save(&mut s, 2, 22, 33);
     let rig = Rig::start(s, shared());
@@ -639,7 +648,7 @@ fn delayed_traffic_sample_does_not_block_control_or_generation() {
 
 #[test]
 fn shutdown_settles_the_issued_save_and_drops_the_queued_one() {
-    let mut s = scheduler();
+    let mut s = scheduler_with_payload(96);
     queue_save(&mut s, 1, 11, 33);
     queue_save(&mut s, 2, 22, 33);
     let mut rig = Rig::start(s, shared());
