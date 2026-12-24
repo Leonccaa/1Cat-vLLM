@@ -264,6 +264,7 @@ fn one_checkpoint_uses_the_same_tail_until_the_last_restore_reply() {
         .unwrap();
     let segment = h.state_segment(save.state).unwrap();
     assert_eq!(h.occupied_pages(), 5);
+    assert_eq!(h.loaned_pages(), 4);
     assert_eq!(
         h.pageable_bytes(),
         (bytes.next_multiple_of(4096) + 4096 - bytes) as usize * TP
@@ -308,6 +309,7 @@ fn one_checkpoint_uses_the_same_tail_until_the_last_restore_reply() {
     }
     assert_eq!(h.complete(restore.batch_id, TP - 1, true), Some(false));
     assert_eq!(h.state_segment(restore.state), None);
+    assert_eq!(h.loaned_pages(), 0);
     for owner in 0..2 {
         assert_eq!(h.bind_fresh(owner), Some(4));
         assert_eq!(h.bind_fresh(owner), Some(5));
@@ -397,4 +399,18 @@ fn a_partial_state_needs_its_own_rounded_slab() {
         .begin_save(&[1], &[0], &[local], 0, (SaveKind::Turn, None))
         .unwrap();
     assert!(h.state_segment(save.state).is_some());
+}
+
+#[test]
+fn a_returned_kv_page_is_not_proof_of_a_drained_device_binding() {
+    let mut h = tight_history(2, 2, 4097);
+    let local = h.bind_fresh(0).unwrap();
+    assert_eq!(h.bind_fresh(1), Some(0));
+    assert_eq!(h.bind_fresh(1), Some(1));
+    assert!(h.release(Page { owner: 1, local: 1 }));
+    assert!(
+        h.begin_save(&[1], &[0], &[local], 0, (SaveKind::Turn, None))
+            .is_none()
+    );
+    assert_eq!(h.bind_fresh(1), Some(1));
 }

@@ -132,6 +132,7 @@ pub struct Budget {
 pub struct History {
     owners: Vec<Shard>,
     loan: Option<segment::Loan>,
+    kv_high_water: usize,
     budget: Budget,
     records: Table<Record>,
     endpoints: HashMap<u64, Endpoint>,
@@ -158,6 +159,7 @@ impl History {
         let records = Table::new(records.unwrap_or(usize::MAX).min(dcp * n))?;
         Some(Self {
             loan: None,
+            kv_high_water: 0,
             owners: (0..dcp)
                 .map(|_| Shard {
                     refs: vec![0; n],
@@ -183,6 +185,7 @@ impl History {
         }
         let shard = &mut self.owners[owner];
         let id = shard.free.pop()?;
+        self.kv_high_water = self.kv_high_water.max(id as usize + 1);
         shard.refs[id as usize] = 1;
         Some(id)
     }

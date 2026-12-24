@@ -387,6 +387,7 @@ fn zero_snapshot_ram_skips_only_the_save_and_counts_the_attempt() {
                     index_bytes: 512 * tp,
                     prefix_bytes: cap_per_rank * tp,
                 },
+                None,
                 DraftWindow { pages: 0 },
                 false,
             )

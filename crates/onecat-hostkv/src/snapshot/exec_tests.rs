@@ -92,6 +92,7 @@ impl Dma for Model {
 }
 
 struct Source {
+    mapped: Mutex<Vec<Vec<u8>>>,
     layers: Vec<usize>,
     host: Mutex<Vec<[u8; HOST]>>,
     window: usize,
@@ -126,6 +127,15 @@ impl SnapshotSource<usize> for Source {
         }));
         Ok(out)
     }
+    fn mapped_range(
+        &self,
+        layer: usize,
+        range: std::ops::Range<usize>,
+        visit: &mut dyn FnMut(&mut [u8]),
+    ) -> Result<()> {
+        visit(&mut lock(&self.mapped)[layer][range]);
+        Ok(())
+    }
     fn host_state(&self, slot: i32) -> Vec<u8> {
         lock(&self.host)[slot as usize].to_vec()
     }
@@ -139,6 +149,7 @@ impl SnapshotSource<usize> for Source {
 const AMPLE: usize = 1 << 20;
 
 struct Rig {
+    segment: Option<crate::prefix::StateSegment>,
     io: SnapshotIo<Model>,
     mem: Mem,
     source: Arc<Source>,
@@ -169,6 +180,7 @@ impl Rig {
     fn with_window(cap: usize, window: usize) -> Self {
         let mem: Mem = Arc::new(Mutex::new((0..MEM).map(pattern).collect()));
         let source = Arc::new(Source {
+            mapped: Mutex::default(),
             layers: (0..LAYERS)
                 .map(|l| gpu(INDEX_AT + l * BLOCKS * WIDTH))
                 .collect(),
@@ -188,6 +200,7 @@ impl Rig {
         };
         let (tx, replies) = channel();
         Self {
+            segment: None,
             io: SnapshotIo::new(source.clone(), cap, lane(&fail[0]), lane(&fail[1])).unwrap(),
             mem,
             source,
@@ -223,6 +236,7 @@ impl Rig {
         let (tx, ready) = (self.tx.clone(), gate.clone());
         self.io.submit(
             HostKvSnapshotBatch {
+                segment: self.segment,
                 batch_id: self.next,
                 direction,
                 states: states.to_vec(),
@@ -606,4 +620,74 @@ fn draft_windows_travel_with_their_endpoint_and_gaps_stay_untouched() {
         let got = go(&mut rig, Restore, &[(7, 2)], bad);
         assert!(matches!(got, Outcome::NotAccepted(_)), "{got:?}");
     }
+}
+
+#[test]
+fn a_mapped_snapshot_spans_layers_and_only_its_indices_need_a_slab() {
+    // The host-only suffix straddles a layer boundary, as do the GPU payload
+    // and the second staging chunk. Leave a prefix in each layer for live KV.
+    let mut r = Rig::with_window(4096, 2);
+    let n = STATE + 2 * DRAFT + HOST;
+    let width = (n - HOST / 2) / 2;
+    let segment = crate::prefix::StateSegment {
+        first: 1,
+        pages: 1,
+        page_bytes: width,
+        state_bytes: n,
+    };
+    *lock(&r.source.mapped) = vec![vec![0x77; 2 * width]; 3];
+    r.segment = Some(segment);
+    let send = |r: &mut Rig, dir, slot, (id, index), block| {
+        r.submit_draft(
+            dir,
+            &[(slot, id)],
+            &[(block, index)],
+            &[-1, block],
+            &opened(),
+        );
+        r.reply().outcome
+    };
+    let gate = Arc::new(Gate::default());
+    let id = r.submit_draft(Save, &[(2, 90)], &[], &[-1, 7], &gate);
+    r.io.cancel(id);
+    gate.open();
+    assert!(matches!(r.reply().outcome, Outcome::Cancelled));
+    assert!(lock(&r.source.mapped).iter().flatten().all(|&b| b == 0x77));
+    assert!(done(&send(&mut r, Save, 2, (1, 2), 7)));
+    {
+        let ram = lock(&r.source.mapped);
+        let mut expected = original(2 * STATE, STATE);
+        expected.extend([0; DRAFT]);
+        expected.extend(original(DRAFT_AT + 7 * DRAFT, DRAFT));
+        expected.extend([102; HOST]);
+        let data: Vec<_> = segment
+            .ranges()
+            .flat_map(|(l, range)| ram[l][range].iter().copied())
+            .collect();
+        assert_eq!(data, expected);
+        assert!(ram.iter().all(|l| l[..width].iter().all(|&b| b == 0x77)));
+        assert!(ram[2][width + HOST / 2..].iter().all(|&b| b == 0x77));
+    }
+    r.poison();
+    assert!(matches!(
+        send(&mut r, Restore, 4, (99, 2), 19),
+        Outcome::NotAccepted(_)
+    ));
+    assert!(done(&send(&mut r, Restore, 5, (1, 2), 19)));
+    assert_eq!(r.state(5), original(2 * STATE, STATE));
+    assert_eq!(lock(&r.source.host)[5], [102; HOST]);
+    let at = DRAFT_AT + 19 * DRAFT;
+    assert_eq!(
+        lock(&r.mem)[at..at + DRAFT],
+        original(DRAFT_AT + 7 * DRAFT, DRAFT)
+    );
+    for l in 0..LAYERS {
+        assert_eq!(r.row(l, 19), original_row(l, 7));
+    }
+    r.io.remove(&[1, 2]);
+    assert!(done(&send(&mut r, Save, 5, (3, 4), 19)));
+    assert!(matches!(
+        send(&mut r, Restore, 6, (1, 4), 8),
+        Outcome::NotAccepted(_)
+    ));
 }

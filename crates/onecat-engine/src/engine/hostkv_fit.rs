@@ -430,7 +430,7 @@ impl HostKvFitTable {
     ) -> Result<SM70ExecutionPlan> {
         let serial = self.0.lock().plan.scheduler.hostkv_serial_save;
         self.finish(probe_hostkv_budget, |budget| {
-            let copies = history_io::config(budget.snapshot_bytes, serial);
+            let copies = history_io::config(budget.pageable_bytes(), serial);
             let (tx, rx) = mpsc::channel();
             for worker in workers {
                 worker

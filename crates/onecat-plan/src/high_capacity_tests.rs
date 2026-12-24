@@ -96,7 +96,10 @@ fn annex_qfn_exact_active_reservation() {
     assert_eq!((rich.blocks, rich.extra_slots), (524_288, 321));
     assert!(rich.host_pages > fit.host_pages && rich.snapshot_bytes > fit.snapshot_bytes);
     assert!(
-        4 * (rich.host_arena_bytes_per_rank + rich.snapshot_bytes as u64) <= rich.host_budget_bytes
+        4 * (rich.host_arena_bytes_per_rank
+            + rich.pageable_bytes() as u64
+            + layout.snapshot_metadata(rich.snapshot_bytes as u64, CHECKPOINT))
+            <= rich.host_budget_bytes
     );
     assert!(layout.device(QFN_B, 322).unwrap().total() > target);
 }
@@ -314,17 +317,20 @@ fn qfn_tp4_512k_144_gib_sizes_snapshots_for_all_mapped_pages() {
         .unwrap();
         assert_eq!(layout.host(w, 0).unwrap().total() * 4, floor);
         let fit = HostKvBudget::fit(layout, limits(device, ram), CHECKPOINT, None).unwrap();
+        assert_eq!((fit.blocks, fit.host_pages), (blocks, pages));
+        assert_eq!(layout.snapshot_payload(share - arena, CHECKPOINT), cap);
+        assert!(fit.snapshot_bytes as u64 > cap);
         assert_eq!(
-            (fit.blocks, fit.host_pages, fit.snapshot_bytes),
-            (blocks, pages, cap)
+            fit.snapshot_bytes - fit.pageable_bytes(),
+            CHECKPOINT as usize
         );
         assert_eq!(fit.host_arena_bytes_per_rank, arena);
         assert_eq!(fit.limit, HostKvLimit::Device);
         let index = layout.geometry.index_block_bytes();
         let target = |p: u64| (2 * p).div_ceil(w) * QFN_STATE + align_up(2 * p * index, 4096);
         let charged = |bytes: u64| bytes + layout.snapshot_metadata(bytes, CHECKPOINT);
-        assert!(target(fit.host_pages as u64) <= cap as u64);
-        assert!(arena + charged(cap as u64) <= share);
+        assert!(target(fit.host_pages as u64) <= cap);
+        assert!(arena + charged(fit.snapshot_bytes as u64) - CHECKPOINT <= share);
         let next = fit.host_pages as u64 + 1;
         assert!(layout.host(blocks as u64, next).unwrap().total() + charged(target(next)) > share);
 
@@ -421,12 +427,18 @@ fn the_directory_comes_out_of_the_snapshots_and_never_out_of_b() {
             ..limits(u64::MAX, 4 * share)
         };
         let fit = HostKvBudget::fit(layout, limits, CHECKPOINT, None).unwrap();
+        assert_eq!((fit.blocks, fit.host_pages), (blocks, pages));
+        let room = share - fit.host_arena_bytes_per_rank;
+        assert_eq!(layout.snapshot_payload(room, CHECKPOINT), cap);
+        let extra = if c == 16 { CHECKPOINT } else { 0 };
         assert_eq!(
-            (fit.blocks, fit.host_pages, fit.snapshot_bytes as u64),
-            (blocks, pages, cap)
+            fit.snapshot_bytes as u64,
+            layout.snapshot_payload(room + extra, CHECKPOINT)
         );
+        assert_eq!(fit.snapshot_bytes - fit.pageable_bytes(), extra as usize);
         assert_eq!(layout.snapshot_metadata(cap, CHECKPOINT), directory);
-        let unused = share - fit.host_arena_bytes_per_rank - cap - directory;
+        let directory = layout.snapshot_metadata(fit.snapshot_bytes as u64, CHECKPOINT);
+        let unused = room - fit.pageable_bytes() as u64 - directory;
         assert!(unused < 2 * 4096, "{unused} B");
         if c == 16 {
             // All 16 full-length histories fit with one endpoint each.

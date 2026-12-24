@@ -12,9 +12,10 @@ use onecat_kv::{
 };
 use onecat_models::{HostKvSnapshotBatch, HostKvSnapshotDirection};
 
-fn batch(t: Transfer, draft_blocks: Vec<i32>) -> HostKvSnapshotBatch {
+fn batch(history: &History, t: Transfer, draft_blocks: Vec<i32>) -> HostKvSnapshotBatch {
     HostKvSnapshotBatch {
         batch_id: t.batch_id,
+        segment: history.state_segment(t.state),
         direction: if t.save {
             HostKvSnapshotDirection::Save
         } else {
@@ -76,7 +77,7 @@ impl RestoreRequest<'_> {
                 cache.recycle_gdn_slot(slot);
                 return None;
             };
-            Some(batch(t, blocks))
+            Some(batch(history, t, blocks))
         })();
         if prepared.is_none() {
             pool.free_sequence(seq);
@@ -115,7 +116,7 @@ impl SaveRequest<'_> {
             self.slot,
             (self.kind, self.session),
         )?;
-        Some(batch(t, draft_blocks))
+        Some(batch(history, t, draft_blocks))
     }
 }
 

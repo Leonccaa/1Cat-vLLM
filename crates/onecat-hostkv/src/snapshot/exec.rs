@@ -79,6 +79,7 @@ struct State<P> {
 }
 
 struct Job<D: Dma> {
+    segment: Option<crate::prefix::StateSegment>,
     states: Vec<State<D::Ptr>>,
     /// `(global block, record)`, ascending once accepted.
     indices: Vec<(i32, u64)>,
@@ -98,7 +99,7 @@ enum Work<D: Dma> {
 /// The slabs and copies of an accepted batch.
 struct Plan<P> {
     slabs: SlabSet,
-    states: Vec<(usize, usize)>, // slab and offset of each state
+    states: Vec<(usize, usize)>, // slab and offset of each pageable state
     segments: Vec<Segment<P>>,
     runs: Vec<IndexRun>,
     /// Pages a save has to publish or return.
@@ -157,6 +158,11 @@ impl<D: Dma, S: DerefMut<Target = [u8]> + Send + 'static> Lane<D, S> {
         let slots = std::mem::take(&mut plan.slots);
         drop(plan); // let go of the slabs before the next save may pack them
         let mut store = lock(&self.shared.store);
+        if let Some(segment) = job.segment
+            && result.is_ok()
+        {
+            store.mapped = Some((job.states[0].id, segment));
+        }
         for (kind, id, slot) in slots {
             store.settle(kind, id, slot, result.is_ok());
         }
@@ -167,27 +173,50 @@ impl<D: Dma, S: DerefMut<Target = [u8]> + Send + 'static> Lane<D, S> {
         for (state, &(slab, at)) in job.states.iter().zip(&plan.states) {
             let mut ram = plan.slabs.get(slab).map_err(Stop::Drained)?.write();
             let ram = &mut ram[at..];
-            let mut off = 0;
-            for part in &state.parts {
-                // A reused slot must not pass old bytes off as this endpoint's.
-                if part.gpu.is_none() {
-                    ram[off..off + part.bytes].fill(0);
-                }
-                off += part.bytes;
+            for gap in state.holes() {
+                ram[gap].fill(0);
             }
             ram[state.host_range()].copy_from_slice(&state.host);
         }
-        self.copy(job, plan, true)
+        let bytes = self.copy(job, plan, true)?;
+        // The ready event and every DMA have completed before touching the
+        // mapped holes and the host-only suffix.
+        if let Some(segment) = job.segment {
+            let state = &job.states[0];
+            let source = self.source.as_ref();
+            for gap in state.holes() {
+                segment
+                    .visit(source, gap.start, gap.len(), |_, ram| ram.fill(0))
+                    .map_err(Stop::Drained)?;
+            }
+            segment
+                .visit(
+                    source,
+                    state.host_range().start,
+                    state.host.len(),
+                    |part, ram| ram.copy_from_slice(&state.host[part]),
+                )
+                .map_err(Stop::Drained)?;
+        }
+        Ok(bytes)
     }
 
     fn accept_save(&mut self, job: &mut Job<D>) -> Result<Plan<D::Ptr>> {
         self.check(job)?;
+        let count = if job.segment.is_some() {
+            0
+        } else {
+            job.states.len()
+        };
         let grow = {
             let mut store = lock(&self.shared.store);
             if job.ids().any(|id| store.contains(id)) {
                 return Err("Host KV RAM record already exists".into());
             }
-            store.reserve(job.states.len(), job.indices.len())?
+            if job.segment.is_some() && store.mapped.is_some() {
+                return Err("Host KV mapped state already occupied".into());
+            }
+            store.reserve(count, job.indices.len())?
         };
         let start = Instant::now();
         let mut slabs = Vec::with_capacity(grow.slabs.len());
@@ -204,7 +233,7 @@ impl<D: Dma, S: DerefMut<Target = [u8]> + Send + 'static> Lane<D, S> {
             store.add_slab(kind, capacity, data);
         }
         allocated?;
-        let states = store.take(Kind::State, job.states.len())?;
+        let states = store.take(Kind::State, count)?;
         let indices = store.take(Kind::Index, job.indices.len())?;
         let slots = job
             .states
@@ -226,6 +255,11 @@ impl<D: Dma, S: DerefMut<Target = [u8]> + Send + 'static> Lane<D, S> {
 
     /// Large index lists are checked here, not on the forward thread.
     fn check(&self, job: &mut Job<D>) -> Result<()> {
+        if let Some(segment) = job.segment
+            && (job.states.len() != 1 || segment.state_bytes != self.source.layout().state_bytes)
+        {
+            return Err("invalid Host KV mapped checkpoint".into());
+        }
         let mut ids = HashSet::with_capacity(job.states.len() + job.indices.len());
         for id in job.ids() {
             if !ids.insert(id) {
@@ -252,6 +286,20 @@ impl<D: Dma, S: DerefMut<Target = [u8]> + Send + 'static> Lane<D, S> {
     fn restore(&mut self, job: &mut Job<D>) -> Result<u64, Stop> {
         let plan = self.accept_restore(job).map_err(Stop::NotAccepted)?;
         let bytes = self.copy(job, &plan, false)?;
+        if let Some(segment) = job.segment {
+            let state = &mut job.states[0];
+            segment
+                .visit(
+                    self.source.as_ref(),
+                    state.host_range().start,
+                    state.host.len(),
+                    |part, ram| state.host[part].copy_from_slice(ram),
+                )
+                .map_err(Stop::Drained)?;
+            self.source
+                .set_host_state(state.slot, &state.host)
+                .map_err(Stop::Drained)?;
+        }
         for (state, &(slab, at)) in job.states.iter().zip(&plan.states) {
             let ram = plan.slabs.get(slab).map_err(Stop::Drained)?.read();
             self.source
@@ -264,7 +312,14 @@ impl<D: Dma, S: DerefMut<Target = [u8]> + Send + 'static> Lane<D, S> {
     fn accept_restore(&mut self, job: &mut Job<D>) -> Result<Plan<D::Ptr>> {
         self.check(job)?;
         let mut store = lock(&self.shared.store);
-        let states = store.read(Kind::State, job.states.iter().map(|s| s.id))?;
+        let states = if let Some(segment) = job.segment {
+            if store.mapped != Some((job.states[0].id, segment)) {
+                return Err("Host KV mapped checkpoint unavailable".into());
+            }
+            Vec::new()
+        } else {
+            store.read(Kind::State, job.states.iter().map(|s| s.id))?
+        };
         let indices = store.read(Kind::Index, job.indices.iter().map(|&(_, id)| id))?;
         Ok(Plan::new(job, states, indices))
     }
@@ -285,6 +340,7 @@ impl<D: Dma, S: DerefMut<Target = [u8]> + Send + 'static> Lane<D, S> {
             .copied()
             .chain(index_segments::<D>(&plan.runs, layers, width));
         Pipe {
+            mapped: job.segment.map(|s| (s, self.source.as_ref())),
             dma: &mut self.dma,
             staging: &mut self.staging,
             slabs: &plan.slabs,
@@ -298,6 +354,16 @@ impl<D: Dma, S: DerefMut<Target = [u8]> + Send + 'static> Lane<D, S> {
 }
 
 impl<P> State<P> {
+    /// Do not pass old bytes off as part of a shorter draft window.
+    fn holes(&self) -> impl Iterator<Item = std::ops::Range<usize>> {
+        let mut at = 0;
+        self.parts.iter().filter_map(move |p| {
+            let start = at;
+            at += p.bytes;
+            p.gpu.is_none().then_some(start..at)
+        })
+    }
+
     /// Host-side state follows the GPU parts in RAM.
     fn host_range(&self) -> std::ops::Range<usize> {
         let start = self.parts.iter().map(|p| p.bytes).sum::<usize>();
@@ -327,10 +393,19 @@ impl<P: Copy> Plan<P> {
             runs: Vec::new(),
             slots: Vec::new(),
         };
-        for (state, lease) in job.states.iter().zip(states) {
-            let mut off = lease.slot.page * state.host_range().end;
-            let slab = plan.slabs.add(lease.slab);
-            plan.states.push((slab, off));
+        let mut leases = states.into_iter();
+        for state in &job.states {
+            let (slab, mut off) = if let Some(lease) = leases.next() {
+                let loc = (
+                    plan.slabs.add(lease.slab),
+                    lease.slot.page * state.host_range().end,
+                );
+                plan.states.push(loc);
+                loc
+            } else {
+                debug_assert!(job.segment.is_some());
+                (0, 0) // mapped state offsets are relative to the segment
+            };
             for part in &state.parts {
                 plan.segments.extend(part.gpu.map(|gpu| Segment {
                     gpu,
@@ -478,6 +553,7 @@ impl<D: Dma> SnapshotIo<D> {
             Err(err) => return reply.send(Outcome::Failed(err)),
         };
         let job = Job {
+            segment: batch.segment,
             states,
             indices: batch.indices,
             ready,

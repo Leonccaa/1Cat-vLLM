@@ -36,7 +36,7 @@ impl Rig {
             prefix_bytes: 1 << 20,
         };
         scheduler
-            .enable_hostkv(2, budget, DraftWindow { pages: 0 }, false)
+            .enable_hostkv(2, budget, None, DraftWindow { pages: 0 }, false)
             .unwrap();
         let (txs, ranks): (Vec<_>, Vec<_>) = (0..2).map(|_| mpsc::channel()).unzip();
         let shared = shared();

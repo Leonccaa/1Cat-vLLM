@@ -123,10 +123,11 @@ impl super::ContinuousScheduler {
         &mut self,
         tp: usize,
         budget: onecat_hostkv::prefix::Budget,
+        segment: Option<onecat_hostkv::prefix::StateSegment>,
         draft: DraftWindow,
         lane: bool,
     ) -> anyhow::Result<()> {
-        let history = History::new(tp, budget)
+        let history = History::new_with_segment(tp, budget, segment)
             .ok_or_else(|| anyhow::anyhow!("invalid Host KV geometry for TP{tp}"))?;
         let slots = self
             .hybrid_cache

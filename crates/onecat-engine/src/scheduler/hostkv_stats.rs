@@ -41,7 +41,7 @@ pub struct HostKvStats {
     pub prefix_kv_bytes: u64,
     /// The prefix part without the sources that a running restore still keeps.
     pub reclaimable_prefix_kv_bytes: u64,
-    /// Pageable store of state checkpoints and index rows, separate from the KV history.
+    /// State and index payload, including any state lent space in the mapping.
     pub snapshot_budget_bytes: u64,
     pub snapshot_used_bytes: u64,
     /// Complete boundaries that can be recalled from RAM, and the blocks they index.
@@ -269,7 +269,7 @@ impl ContinuousScheduler {
         let waiting_for_use = u64::from(self.hostkv_restore_ready());
 
         let used = self.kv_pool.used_blocks();
-        let occupied = s.history.occupied_pages();
+        let occupied = s.history.occupied_pages() - s.history.loaned_pages();
         let active = used.saturating_sub(t.restore_targets);
         let prefix = occupied.saturating_sub(active);
         // One source per target, unless active blocks already took the pages of the restore.

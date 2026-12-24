@@ -68,6 +68,7 @@ fn config() -> SchedulerRebuildConfig {
 fn wake_report(rank: usize) -> RankInitReport {
     RankInitReport {
         history: Some(HistoryConfig {
+            segment: None,
             layout: HostKvSnapshotLayout {
                 state_bytes: 64,
                 draft_window_pages: 0,

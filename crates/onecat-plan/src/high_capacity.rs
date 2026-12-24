@@ -46,10 +46,12 @@ pub struct HostKvBudget {
     pub lane_window: usize,
     pub main_write_rows: usize,
     pub lane_write_rows: usize,
-    /// Pageable snapshot store cap per rank (state and index, in 4 KiB granules).
+    /// Total snapshot payload per rank, including any state in spare mapped pages.
     /// Zero if one block and its state do not fit. Its directory
     /// (`Layout::snapshot_metadata`) and the pinned staging are charged separately.
     pub snapshot_bytes: usize,
+    #[serde(skip)]
+    pub state_segment: Option<onecat_hostkv::prefix::StateSegment>,
     /// Estimated/actual bytes for one complete state checkpoint, before its index rows.
     pub checkpoint_bytes: usize,
     pub full_context_seqs: usize,
@@ -182,6 +184,10 @@ pub(crate) fn native_blocks(layout: &Layout) -> u64 {
 }
 
 impl HostKvBudget {
+    pub fn pageable_bytes(&self) -> usize {
+        self.snapshot_bytes - usize::from(self.state_segment.is_some()) * self.checkpoint_bytes
+    }
+
     pub fn layout(&self) -> Option<&Layout> {
         self.layout.as_ref()
     }
@@ -248,7 +254,13 @@ impl HostKvBudget {
             // Fit the captured state to the committed budget. The payload of the estimated
             // state is no limit: it may be zero where the captured one can be saved.
             let share = verified.host_budget_bytes / tp;
-            let cap = layout.snapshot_payload(share.saturating_sub(host), checkpoint_bytes);
+            let (cap, segment) = layout.snapshot_capacity(
+                fitted.blocks,
+                old.host_pages as u64,
+                share.saturating_sub(host),
+                checkpoint_bytes,
+            );
+            verified.state_segment = segment;
             verified.snapshot_bytes = usize::try_from(cap)?;
             verified.checkpoint_bytes = usize::try_from(checkpoint_bytes)?;
             return Ok(verified);
@@ -282,7 +294,8 @@ impl HostKvBudget {
             }
         }
         let host_arena = layout.host(fitted.blocks, pages)?.total();
-        let snapshot_cap = layout.snapshot_payload(share - host_arena, checkpoint_bytes);
+        let (snapshot_cap, state_segment) =
+            layout.snapshot_capacity(fitted.blocks, pages, share - host_arena, checkpoint_bytes);
         let limit = match cap {
             Some((old, _))
                 if fitted.bound == BlockBound::Native && fitted.blocks == old.blocks as u64 =>
@@ -301,6 +314,7 @@ impl HostKvBudget {
             main_write_rows: layout.shape.main_write_rows as usize,
             lane_write_rows: layout.shape.lane_write_rows as usize,
             snapshot_bytes: usize::try_from(snapshot_cap)?,
+            state_segment,
             checkpoint_bytes: checkpoint_bytes as usize,
             full_context_seqs: fitted.full_requests as usize,
             limit,

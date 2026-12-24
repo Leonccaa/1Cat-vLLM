@@ -47,6 +47,8 @@ pub struct HostKvSnapshotBatch {
     pub direction: HostKvSnapshotDirection,
     /// `(native prefix snapshot slot, RAM record)`.
     pub states: Vec<(i32, u64)>,
+    /// A single state in idle mapped pages. Index records always use ordinary slabs.
+    pub segment: Option<crate::prefix::StateSegment>,
     /// `(global native block, RAM record)`. Every rank stores its index share of every
     /// block, whichever DCP rank owns the block's KV.
     pub indices: Vec<(i32, u64)>,
@@ -145,6 +147,16 @@ pub trait SnapshotSource<P>: Send + Sync + 'static {
     /// GPU parts of a prefix snapshot slot and its draft window, in payload order. Called
     /// on the thread that owns the slot mapping.
     fn state_parts(&self, slot: i32, draft_blocks: &[i32]) -> CopyResult<Vec<StatePiece<P>>>;
+
+    /// Called only for the range reserved by History, until this batch replies.
+    fn mapped_range(
+        &self,
+        _layer: usize,
+        _range: std::ops::Range<usize>,
+        _visit: &mut dyn FnMut(&mut [u8]),
+    ) -> CopyResult<()> {
+        Err("Host KV mapped state unavailable".into())
+    }
 
     /// Host-side state of the slot, stored after the GPU parts.
     fn host_state(&self, slot: i32) -> Vec<u8>;

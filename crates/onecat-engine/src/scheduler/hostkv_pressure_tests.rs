@@ -12,7 +12,7 @@ fn tight_scheduler(blocks: usize, slots: usize) -> ContinuousScheduler {
         state_bytes: STATE_BYTES,
         prefix_bytes: 1 << 24,
     };
-    s.enable_hostkv(2, budget, DraftWindow { pages: 0 }, false)
+    s.enable_hostkv(2, budget, None, DraftWindow { pages: 0 }, false)
         .unwrap();
     s
 }

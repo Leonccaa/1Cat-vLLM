@@ -204,6 +204,20 @@ impl SnapshotSource<DeviceMutPtr> for Qwen4SnapshotSource {
         Ok(out)
     }
 
+    fn mapped_range(
+        &self,
+        layer: usize,
+        range: std::ops::Range<usize>,
+        visit: &mut dyn FnMut(&mut [u8]),
+    ) -> CopyResult<()> {
+        Ok(self
+            .shared
+            .hostkv
+            .as_ref()
+            .context("missing Host KV mapping")?
+            .mapped_range(layer, range, visit)?)
+    }
+
     fn host_state(&self, slot: i32) -> Vec<u8> {
         self.shared
             .ple

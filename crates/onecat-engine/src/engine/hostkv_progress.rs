@@ -24,6 +24,7 @@ pub(super) struct HistoryConfig {
     layout: HostKvSnapshotLayout,
     host_pages: usize,
     payload: usize,
+    segment: Option<onecat_hostkv::prefix::StateSegment>,
     ram_budget_bytes: u64,
     /// KV of one native block on all ranks that store it.
     kv_page_bytes: u64,
@@ -34,6 +35,7 @@ pub(super) struct HistoryConfig {
 impl HistoryConfig {
     pub(super) fn apply_budget(&mut self, budget: &HostKvBudget) {
         self.payload = budget.snapshot_bytes;
+        self.segment = budget.state_segment;
         self.ram_budget_bytes = budget.host_budget_bytes;
     }
 
@@ -46,6 +48,7 @@ impl HistoryConfig {
             layout,
             host_pages: budget.host_pages,
             payload: budget.snapshot_bytes,
+            segment: budget.state_segment,
             ram_budget_bytes: budget.host_budget_bytes,
             kv_page_bytes: geometry.page_bytes() * (geometry.tp / geometry.dcp()),
             main_window: budget.main_window,
@@ -75,6 +78,7 @@ pub(super) fn configure(
         scheduler.enable_hostkv(
             tp,
             budget,
+            config.segment,
             DraftWindow {
                 pages: config.layout.draft_window_pages,
             },

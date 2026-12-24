@@ -176,7 +176,11 @@ pub trait Dma: Send + 'static {
     fn sync(&mut self, staging: &mut [u8]) -> Result<()>;
 }
 
-pub(crate) struct Pipe<'a, D> {
+pub(crate) struct Pipe<'a, D: Dma> {
+    pub mapped: Option<(
+        crate::prefix::StateSegment,
+        &'a dyn super::SnapshotSource<D::Ptr>,
+    )>,
     pub dma: &'a mut D,
     pub staging: &'a mut [u8],
     pub slabs: &'a SlabSet,
@@ -265,6 +269,18 @@ impl<D: Dma> Pipe<'_, D> {
     }
 
     fn copy_piece(&mut self, seg: Segment<D::Ptr>, stage: std::ops::Range<usize>) -> Result<()> {
+        if !seg.index
+            && let Some((segment, source)) = self.mapped
+        {
+            let buf = &mut self.staging[stage];
+            return segment.visit(source, seg.off, seg.bytes, |part, ram| {
+                if self.saving {
+                    ram.copy_from_slice(&buf[part]);
+                } else {
+                    buf[part].copy_from_slice(ram);
+                }
+            });
+        }
         let host = seg.off..seg.off + seg.bytes;
         let slab = self.slabs.get(seg.slab)?;
         let short = "Host KV copy exceeds its slab";

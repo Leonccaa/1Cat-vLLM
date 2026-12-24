@@ -12,13 +12,35 @@ use crate::store::PageShape;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct StateSegment {
-    first: usize,
-    pages: usize,
-    page_bytes: usize,
-    state_bytes: usize,
+    pub(crate) first: usize,
+    pub(crate) pages: usize,
+    pub(crate) page_bytes: usize,
+    pub(crate) state_bytes: usize,
 }
 
 impl StateSegment {
+    /// Split a piece at layer boundaries without staging the entire state.
+    pub(crate) fn visit<P: 'static>(
+        self,
+        source: &dyn crate::snapshot::SnapshotSource<P>,
+        mut at: usize,
+        len: usize,
+        mut f: impl FnMut(Range<usize>, &mut [u8]),
+    ) -> crate::snapshot::CopyResult<()> {
+        let width = self.pages * self.page_bytes;
+        let mut done = 0;
+        while done < len {
+            let start = self.first * self.page_bytes + at % width;
+            let n = (len - done).min(width - at % width);
+            source.mapped_range(at / width, start..start + n, &mut |ram| {
+                f(done..done + n, ram)
+            })?;
+            at += n;
+            done += n;
+        }
+        Ok(())
+    }
+
     /// In state byte order, one contiguous host range per layer touched.
     /// The final layer may end partway through a page.
     pub fn ranges(self) -> impl Iterator<Item = (usize, Range<usize>)> {
@@ -28,6 +50,32 @@ impl StateSegment {
             .step_by(width)
             .enumerate()
             .map(move |(layer, at)| (layer, start..start + width.min(self.state_bytes - at)))
+    }
+}
+
+impl Layout {
+    /// Per-rank payload, including the state already paid for in the mapping.
+    pub fn snapshot_capacity(
+        &self,
+        blocks: u64,
+        pages: u64,
+        room: u64,
+        state: u64,
+    ) -> (u64, Option<StateSegment>) {
+        let ordinary = self.snapshot_payload(room, state);
+        let g = &self.geometry;
+        let needed = state.div_ceil(g.page_bytes());
+        if needed == 0 || needed > pages.saturating_sub(g.local_blocks(blocks)) {
+            return (ordinary, None);
+        }
+        let payload = self.snapshot_payload(room + state, state);
+        let segment = (payload > ordinary).then_some(StateSegment {
+            first: (pages - needed) as usize,
+            pages: needed as usize,
+            page_bytes: g.page.total() as usize,
+            state_bytes: state as usize,
+        });
+        (payload, segment)
     }
 }
 
@@ -50,41 +98,48 @@ impl History {
     ) -> Option<Self> {
         let g = &layout.geometry;
         g.validate().ok()?;
-        let spare = pages.checked_sub(g.local_blocks(blocks))?;
+        pages.checked_sub(g.local_blocks(blocks))?;
         let arena = layout.host(blocks, pages).ok()?.total();
         let room = (host_bytes / g.tp).checked_sub(arena)?;
         if state == 0 || state > MAX_BYTES || host_bytes > MAX_BYTES {
             return None;
         }
-        let needed = state.div_ceil(g.page_bytes());
-        let ordinary = layout.snapshot_payload(room, state);
-        let payload = if needed <= spare {
-            layout.snapshot_payload(room + state, state)
-        } else {
-            ordinary
-        };
+        let (payload, segment) = layout.snapshot_capacity(blocks, pages, room, state);
         let budget = Budget {
             pages_per_owner: pages as usize,
             state_bytes: (state * g.tp) as usize,
             index_bytes: (g.index_block_bytes() * g.tp) as usize,
             prefix_bytes: (payload * g.tp) as usize,
         };
-        let mut history = Self::new(g.tp as usize, budget)?;
-        if payload > ordinary {
+        Self::new_with_segment(g.tp as usize, budget, segment)
+    }
+
+    /// Use the same layout decision as the rank-local stores.
+    pub fn new_with_segment(tp: usize, b: Budget, segment: Option<StateSegment>) -> Option<Self> {
+        let mut history = Self::new(tp, b)?;
+        if let Some(segment) = segment {
+            if segment.first + segment.pages != b.pages_per_owner
+                || segment.state_bytes * tp != b.state_bytes
+                || b.prefix_bytes < b.state_bytes
+            {
+                return None;
+            }
             history.loan = Some(Loan {
-                states: PageShape::new(state as usize, 1).ok()?,
-                indices: PageShape::new(g.index_block_bytes() as usize, g.layers() as usize)
-                    .ok()?,
+                states: PageShape::new(segment.state_bytes, 1).ok()?,
+                indices: PageShape::new(b.index_bytes / tp, 1).ok()?,
                 state: None,
-                segment: StateSegment {
-                    first: (pages - needed) as usize,
-                    pages: needed as usize,
-                    page_bytes: g.page.total() as usize,
-                    state_bytes: state as usize,
-                },
+                segment,
             });
         }
         Some(history)
+    }
+
+    /// Mapped pages in use for states, across all DCP owners.
+    pub fn loaned_pages(&self) -> usize {
+        self.loan
+            .as_ref()
+            .filter(|l| l.state.is_some())
+            .map_or(0, |l| l.segment.pages * self.owners.len())
     }
 
     /// Across all ranks, excluding bytes already in the mapped arena.
@@ -110,21 +165,10 @@ impl History {
         if loan.state.is_some() {
             return Some(true);
         }
-        // Test every owner before taking a single page. Leave fragmented tails alone.
-        let end = self.budget.pages_per_owner as i32;
-        let tail = (loan.segment.first as i32..end).rev();
-        for shard in &self.owners {
-            if !shard
-                .free
-                .iter()
-                .take(loan.segment.pages)
-                .copied()
-                .eq(tail.clone())
-            {
-                return None;
-            }
-        }
-        Some(true)
+        // A retired binding may still be visible to a device stream. Only
+        // lend the untouched tail. This also ensures it is contiguous at
+        // the bottom of every free stack, including after return_segment.
+        (self.kv_high_water <= loan.segment.first).then_some(true)
     }
 
     pub(super) fn place_state(&mut self, state: u64) {

@@ -349,6 +349,22 @@ impl HostKvTraffic {
 }
 
 impl HostKvDevice {
+    /// The scheduler holds these pages out of all KV bindings until the
+    /// last copy replies. Only borrow that subrange, never the live prefix.
+    pub(crate) fn mapped_range(
+        &self,
+        layer: usize,
+        range: std::ops::Range<usize>,
+        visit: &mut dyn FnMut(&mut [u8]),
+    ) -> Result<()> {
+        let ram = self.pool.ram.get(layer).context("invalid Host KV layer")?;
+        ensure!(range.end <= ram.len(), "Host KV mapped state exceeds layer");
+        ram.as_host_mut_ptr()
+            .byte_add(range.start)
+            .with_mut_slice(range.len(), visit);
+        Ok(())
+    }
+
     /// Discard any warm-up work before serving the first request.
     pub fn reset_traffic(&self, stream: OnecatStream) -> Result<()> {
         for t in std::iter::once(&self.pool.main).chain(&self.pool.lane) {

@@ -221,6 +221,7 @@ impl Rig {
             Some(&self.io),
             &self.sess,
             HostKvSnapshotBatch {
+                segment: None,
                 batch_id: self.next,
                 direction,
                 states: states.to_vec(),

@@ -684,7 +684,7 @@ fn a_failed_check_returns_to_sleep_and_can_be_retried() {
 fn each_wake_starts_the_published_counters_at_zero() {
     let (_, plan) = booted();
     let layout = onecat_models::HostKvSnapshotLayout {
-        state_bytes: 512,
+        state_bytes: budget(&plan).checkpoint_bytes,
         draft_window_pages: 0,
         index_layers: 12,
         index_block_bytes_per_layer: 8,
@@ -758,9 +758,8 @@ fn capture_only_credits_mapped_pages_and_starts_with_the_tighter_cap() {
     let loaded = load_all(&table, mem, HOST).remove(0).unwrap().1;
     capture_all(&table, captured(&loaded));
     let old = budget(&loaded);
-    let host = old
-        .layout()
-        .unwrap()
+    let layout = old.layout().unwrap();
+    let host = layout
         .host(old.blocks as u64, old.host_pages as u64)
         .unwrap();
     let fixed = host.total() * RANKS as u64;
@@ -773,10 +772,10 @@ fn capture_only_credits_mapped_pages_and_starts_with_the_tighter_cap() {
     assert!(err.unwrap_err().to_string().contains("after graph capture"));
 
     let headroom = 64 << 20;
-    let layout = old.layout().unwrap();
-    let payload = layout.snapshot_payload(headroom, old.checkpoint_bytes as u64);
-    // The directory shares the headroom with the payload.
-    assert!(payload > 0 && payload < headroom);
+    let state = old.checkpoint_bytes as u64;
+    let payload = layout.snapshot_payload(headroom + state, state);
+    assert!(payload > headroom);
+    assert!(payload - state + layout.snapshot_metadata(payload, state) <= headroom);
     let new_limit = fixed + headroom * RANKS as u64;
     assert!(new_limit < old.host_budget_bytes);
     let fit = table
@@ -787,7 +786,7 @@ fn capture_only_credits_mapped_pages_and_starts_with_the_tighter_cap() {
                 Ok(new_limit - live)
             },
             |adjusted| {
-                assert_eq!(adjusted.snapshot_bytes as u64, payload);
+                assert_eq!(adjusted.pageable_bytes() as u64, payload - state);
                 assert_eq!(adjusted.host_budget_bytes, new_limit);
                 assert_eq!(adjusted.host_pages, old.host_pages);
                 Ok(())

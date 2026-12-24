@@ -123,6 +123,7 @@ fn ranks(n: usize) -> (HistoryIo, Vec<Rank>) {
 
 fn batch(batch_id: u64, direction: HostKvSnapshotDirection) -> HostKvSnapshotBatch {
     HostKvSnapshotBatch {
+        segment: None,
         batch_id,
         direction,
         states: vec![(9, 100)],

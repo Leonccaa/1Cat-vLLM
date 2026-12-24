@@ -83,6 +83,7 @@ fn run(
 ) -> (Result<u64, Stop>, HostKvSnapshotTiming) {
     let mut timing = HostKvSnapshotTiming::default();
     let result = Pipe {
+        mapped: None,
         dma,
         staging,
         slabs,
@@ -319,6 +320,7 @@ fn restore_cancelled_during_first_stage_does_not_issue_dma() {
         let cancelled = AtomicBool::new(false);
         let mut timing = HostKvSnapshotTiming::default();
         let result = Pipe {
+            mapped: None,
             dma: &mut dma,
             staging: &mut [0; 128],
             slabs: &slabs,
@@ -416,6 +418,7 @@ fn save(rank: usize, turn: &Turn, busy: &Arc<[AtomicUsize; 2]>, end: End) -> Joi
             index: false,
         };
         let result = Pipe {
+            mapped: None,
             dma: &mut Rank {
                 model,
                 turn,

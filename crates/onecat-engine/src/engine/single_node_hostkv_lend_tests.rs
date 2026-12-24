@@ -180,6 +180,7 @@ fn enable_history(scheduler: &mut ContinuousScheduler) {
                 state_bytes: 64,
                 prefix_bytes: 16384,
             },
+            None,
             DraftWindow { pages: 0 },
             true,
         )

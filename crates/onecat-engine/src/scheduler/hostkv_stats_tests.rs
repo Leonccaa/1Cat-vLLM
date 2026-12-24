@@ -236,7 +236,7 @@ fn a_yielded_restore_frees_its_sources_and_leaves_the_index_count_at_once() {
         state_bytes: STATE_BYTES,
         prefix_bytes: 1 << 24,
     };
-    s.enable_hostkv(2, budget, DraftWindow { pages: 0 }, false)
+    s.enable_hostkv(2, budget, None, DraftWindow { pages: 0 }, false)
         .unwrap();
     s.hostkv_set_ram_sizes(1 << 30, PAGE_BYTES);
     let snapshots = |states, rows| (states * STATE_BYTES + rows * INDEX_BYTES) as u64;

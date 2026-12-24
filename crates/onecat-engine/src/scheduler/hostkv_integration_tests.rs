@@ -66,6 +66,7 @@ fn scheduler_with_budget(
             state_bytes: STATE_BYTES,
             prefix_bytes: bytes,
         },
+        None,
         DraftWindow { pages: 0 },
         lane,
     )
