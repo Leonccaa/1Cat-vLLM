@@ -26,40 +26,38 @@ union SharedW13AllN {
   half s_out[32][kInter + 8];              // 10,752 B (I=160) /  8,704 B (I=128)
 };
 
-// Low-register HMMA884 k=32 step (holds 1 B-tile uint4 + 1 A uint4 at a time
-// -> saves 8 regs vs holding ba+bb+a0..a2 simultaneously; guarantees lmem == 0B
-// within SM70's 96-reg/thread ceiling for 640-thread CTAs).
+// HMMA884 half-step of k = 16 (columns g * 16 .. + 15): this warp's 8 rows in
+// each of kBands bands against its gate tile and its up tile. Both B tiles stay
+// in registers while the bands go by, so every row of A is read from shared
+// memory once for the two of them: 5 loads per 12 HMMAs with three bands instead
+// of 8. Shared memory gives an SM 128 B per clock, and with 8 loads that, not the
+// tensor cores, set the time of a full tile.
 template <int kBands, int kBsTiles, int kBM, int kAsStride>
-__device__ __forceinline__ void nvfp4_pf_mma_k32_all_n(
+__device__ __forceinline__ void nvfp4_pf_mma_k16_all_n(
     float (&cg)[3][8], float (&cu)[3][8], const half (&As)[kBM][kAsStride],
     const uint4 (&Bs_lo)[kBsTiles][2][32],
-    const uint4 (&Bs_hi)[kBsTiles][2][32], int b0_idx, int lane, int rr0) {
-  auto k8_half = [&](float (&acc)[3][8], const uint4& bv, int col) {
-    {
-      const uint4 a0 = *reinterpret_cast<const uint4*>(&As[rr0][col]);
-      mma_m8n8k4_f32(acc[0], a0.x, a0.y, bv.x, bv.y);
-      mma_m8n8k4_f32(acc[0], a0.z, a0.w, bv.z, bv.w);
-    }
-    if constexpr (kBands >= 2) {
-      const uint4 a1 = *reinterpret_cast<const uint4*>(&As[rr0 + 32][col]);
-      mma_m8n8k4_f32(acc[1], a1.x, a1.y, bv.x, bv.y);
-      mma_m8n8k4_f32(acc[1], a1.z, a1.w, bv.z, bv.w);
-    }
-    if constexpr (kBands >= 3) {
-      const uint4 a2 = *reinterpret_cast<const uint4*>(&As[rr0 + 64][col]);
-      mma_m8n8k4_f32(acc[2], a2.x, a2.y, bv.x, bv.y);
-      mma_m8n8k4_f32(acc[2], a2.z, a2.w, bv.z, bv.w);
-    }
+    const uint4 (&Bs_hi)[kBsTiles][2][32], int b0_idx, int g, int lane,
+    int rr0) {
+  auto k8 = [&](const uint4& bg, const uint4& bu, int col) {
+    auto band = [&](float (&acc_g)[8], float (&acc_u)[8], int row) {
+      const uint4 a = *reinterpret_cast<const uint4*>(&As[row][col]);
+      mma_m8n8k4_f32(acc_g, a.x, a.y, bg.x, bg.y);
+      mma_m8n8k4_f32(acc_u, a.x, a.y, bu.x, bu.y);
+      mma_m8n8k4_f32(acc_g, a.z, a.w, bg.z, bg.w);
+      mma_m8n8k4_f32(acc_u, a.z, a.w, bu.z, bu.w);
+    };
+    band(cg[0], cu[0], rr0);
+    if constexpr (kBands >= 2) band(cg[1], cu[1], rr0 + 32);
+    if constexpr (kBands >= 3) band(cg[2], cu[2], rr0 + 64);
   };
-  const int b1_idx = b0_idx + 1;
-  k8_half(cg, Bs_lo[b0_idx][0][lane], 0);
-  k8_half(cu, Bs_lo[b1_idx][0][lane], 0);
-  k8_half(cg, Bs_hi[b0_idx][0][lane], 8);
-  k8_half(cu, Bs_hi[b1_idx][0][lane], 8);
-  k8_half(cg, Bs_lo[b0_idx][1][lane], 16);
-  k8_half(cu, Bs_lo[b1_idx][1][lane], 16);
-  k8_half(cg, Bs_hi[b0_idx][1][lane], 24);
-  k8_half(cu, Bs_hi[b1_idx][1][lane], 24);
+  {
+    const uint4 bg = Bs_lo[b0_idx][g][lane], bu = Bs_lo[b0_idx + 1][g][lane];
+    k8(bg, bu, g * 16);
+  }
+  {
+    const uint4 bg = Bs_hi[b0_idx][g][lane], bu = Bs_hi[b0_idx + 1][g][lane];
+    k8(bg, bu, g * 16 + 8);
+  }
 }
 
 template <bool Vec4, bool IsGeglu, int kHalfTiles>
@@ -98,136 +96,177 @@ __global__ __launch_bounds__(kHalfTiles * 128, 1) void nvfp4_pf_w13_all_n_kernel
     s_meta[3] = n_ksteps;
   }
 
-  // Single-pass cooperative A load: tid < 384 covers all 96 rows x 32 halfs.
-  const half* a_row_ptr = nullptr;
+  // Where this thread reads, as unsigned 32-bit positions: a CTA of 640 threads
+  // has 96 registers a thread, and three pointers would take six of them.
+  // A: threads 0..383 cover all 96 rows x 32 halfs of a step.
+  constexpr uint32_t kNoRow = ~0u;
+  uint32_t a_pos = kNoRow;
   if (tid < 384) {
     const int a_r = tid >> 2;
     if (a_r < rows) {
-      a_row_ptr = x + static_cast<size_t>(__ldg(sorted_tok + m_start + a_r)) * K +
-                  (tid & 3) * 8;
+      a_pos = static_cast<uint32_t>(__ldg(sorted_tok + m_start + a_r)) * K +
+              (tid & 3) * 8;
     }
   }
-
-  // Exact 1:1 cooperative B load across all kHalfTiles*4 warps:
-  // kNTiles (gate+up) x 2 K-groups (k+0..15, k+16..31).
-  const int G = K >> 4;
-  const uint4* cb_v4 = nullptr;
-  const uint32_t* sb_v4 = nullptr;
-  const uint2* cb_q2 = nullptr;
-  const uint8_t* sb_q2 = nullptr;
-  {
-    const int lane0 = tid & 31;
-    const int wid0 = tid >> 5;
-    const int b_tile0 = wid0 >> 1;
-    const int b_tg = b_tile0 >> 1;
-    const int b_is_up = b_tile0 & 1;
-    if constexpr (Vec4) {
-      const size_t tb = static_cast<size_t>(e) * kHalfTiles + b_tg;
-      cb_v4 = reinterpret_cast<const uint4*>(qcodes) + tb * G * 32u + lane0;
-      sb_v4 = reinterpret_cast<const uint32_t*>(qscales) +
-              tb * n_ksteps * 32u + lane0;
-    } else {
-      const int b_phys_tile = b_tg + b_is_up * kHalfTiles;
-      const size_t tb = static_cast<size_t>(e) * kNTiles + b_phys_tile;
-      cb_q2 = reinterpret_cast<const uint2*>(qcodes) + tb * G * 32u + lane0;
-      sb_q2 = qscales + tb * G * 32u + lane0;
-    }
-  }
-
-  // Re-derive warp/lane bitfields from hardware threadIdx.x to keep live
-  // scalar register count <= 88 (zero local/stack spill on 640-thread CTAs).
-  auto load_b_raw = [&](int ks, uint2& q_out, uint8_t& sc_out) {
-    const int wid_b = static_cast<int>(threadIdx.x) >> 5;
-    const int b_g = wid_b & 1;
-    if constexpr (Vec4) {
-      const int b_is_up = (wid_b >> 1) & 1;
-      const uint4 q4 = __ldg(cb_v4 + (ks * 2 + b_g) * 32);
-      q_out = b_is_up ? make_uint2(q4.z, q4.w) : make_uint2(q4.x, q4.y);
-      const uint32_t s4 = __ldg(sb_v4 + ks * 32);
-      sc_out = static_cast<uint8_t>((s4 >> ((b_g * 2 + b_is_up) * 8)) & 0xFFu);
-    } else {
-      const int g_off = (ks * 2 + b_g) * 32;
-      q_out = __ldg(cb_q2 + g_off);
-      sc_out = __ldg(sb_q2 + g_off);
-    }
+  // B, vec4: 16 bytes hold a gate column and its up column, so one warp unpacks
+  // both, and half of the warps bring in the even steps, half the odd ones.
+  // B, qpn2: every warp has a load of its own in every step.
+  constexpr int kTurns = Vec4 ? 2 : 1;
+  constexpr int kTasks = kHalfTiles * 4 / kTurns;
+  auto b_task = [](int thread) {
+    const int warp = thread >> 5;
+    return kTurns == 1 ? warp : warp % kTasks;
   };
-
-  auto store_b_dequant = [&](int buf, uint2 q_reg, uint8_t sc_reg) {
+  uint32_t b_pos;
+  {
+    const int task = b_task(tid);
+    if constexpr (Vec4) {
+      b_pos = (e * kHalfTiles + (task >> 1)) * n_ksteps * 32;
+    } else {
+      const int b_tile = (task >> 2) + ((task >> 1) & 1) * kHalfTiles;
+      b_pos = (e * kNTiles + b_tile) * n_ksteps * 64 + (task & 1) * 32 +
+              (tid & 31);
+    }
+  }
+  // One step's worth of this warp's weight loads.
+  struct BLoad {
+    uint4 q;
+    uint32_t sc;
+  };
+  auto load_b = [&](int ks, BLoad& r) {
     const int tx = static_cast<int>(threadIdx.x);
-    const int wid_b = tx >> 5;
-    nvfp4_dequant16_to_smem(q_reg, sc_reg,
-                            smem->ml.Bs_lo[buf][wid_b >> 1][wid_b & 1][tx & 31],
-                            smem->ml.Bs_hi[buf][wid_b >> 1][wid_b & 1][tx & 31]);
+    if constexpr (Vec4) {
+      const uint32_t at = b_pos + ks * 32;
+      r.q = __ldg(reinterpret_cast<const uint4*>(qcodes) + at * 2 + (tx & 63));
+      r.sc = __ldg(reinterpret_cast<const uint32_t*>(qscales) + at + (tx & 31));
+    } else {
+      const uint32_t at = b_pos + ks * 64;
+      const uint2 q2 = __ldg(reinterpret_cast<const uint2*>(qcodes) + at);
+      r.q.x = q2.x;
+      r.q.y = q2.y;
+      r.sc = __ldg(qscales + at);
+    }
   };
-
-  {
-    const int a_thr_lim = (rows > 64) ? 384 : ((rows > 32) ? 256 : 128);
-    uint4 a_reg = make_uint4(0u, 0u, 0u, 0u);
-    if (tid < a_thr_lim && a_row_ptr != nullptr) {
-      a_reg = __ldg(reinterpret_cast<const uint4*>(a_row_ptr));
+  auto store_b = [&](int buf, const BLoad& r) {
+    const int tx = static_cast<int>(threadIdx.x);
+    const int g = (tx >> 5) & 1, lane_b = tx & 31;
+    const int task = b_task(tx);
+    auto put = [&](int tile, uint32_t qx, uint32_t qy, uint32_t sc) {
+      nvfp4_dequant16_to_smem(make_uint2(qx, qy), static_cast<uint8_t>(sc),
+                              smem->ml.Bs_lo[buf][tile][g][lane_b],
+                              smem->ml.Bs_hi[buf][tile][g][lane_b]);
+    };
+    if constexpr (Vec4) {
+      const uint32_t s2 = r.sc >> (g * 16);
+      put(task & ~1, r.q.x, r.q.y, s2 & 0xFFu);
+      put(task | 1, r.q.z, r.q.w, (s2 >> 8) & 0xFFu);
+    } else {
+      put(task >> 1, r.q.x, r.q.y, r.sc);
     }
-    uint2 q_reg{};
-    uint8_t sc_reg = 0u;
-    load_b_raw(0, q_reg, sc_reg);
-    if (tid < a_thr_lim) {
-      *reinterpret_cast<uint4*>(&smem->ml.As[0][tid >> 2][(tid & 3) * 8]) =
-          a_reg;
-    }
-    store_b_dequant(0, q_reg, sc_reg);
-  }
-  __syncthreads();
+  };
 
   float cg[3][8] = {};
   float cu[3][8] = {};
 
-  // 4 M-warps x kHalfTiles N-warps (computed once, kept as 2 compact ints).
-  const int wid_m = static_cast<int>(threadIdx.x) >> 5;
+  // 4 M-warps x kHalfTiles N-warps. The N-warp is worked out again where it is
+  // used, which leaves a register free.
   const int lane_m = static_cast<int>(threadIdx.x) & 31;
-  const int wm_init = wid_m / kHalfTiles;
-  const int b0_idx = (wid_m - wm_init * kHalfTiles) * 2;
+  const int wm_init = (static_cast<int>(threadIdx.x) >> 5) / kHalfTiles;
   const int rr0 = wm_init * 8 + (lane_m & 3) + ((lane_m & 16) ? 4 : 0);
 
-  auto run_kloop = [&]<int kBands>() {
-    constexpr int kLoadThr = kBands * 128;
-    const int k_end = s_meta[3];
-    int cur = 0;
-    for (int ks = 0; ks < k_end; ++ks) {
-      const int nxt = cur ^ 1;
-      const bool has_next = (ks + 1 < k_end);
-      uint4 a_reg = make_uint4(0u, 0u, 0u, 0u);
-      uint2 q_reg{};
-      uint8_t sc_reg = 0u;
-      if (has_next) {
-        if (static_cast<int>(threadIdx.x) < kLoadThr && a_row_ptr != nullptr) {
-          a_reg = __ldg(
-              reinterpret_cast<const uint4*>(a_row_ptr + (ks + 1) * BK));
-        }
-        load_b_raw(ks + 1, q_reg, sc_reg);
+  // Rows wm * 8 .. + 7 of a band are this warp's. A tile whose last band is not
+  // full leaves some warps with a band less, and they skip it.
+  const int my_rows = rows - wm_init * 8;
+
+  // Each step waits in registers on its way from HBM2, kAhead steps of A and of
+  // B. It goes to shared memory between the two halves of the multiply before it,
+  // so the unpacking runs beside the tensor cores.
+  auto load_a = [&](int ks, uint4& r) {
+    if (a_pos != kNoRow) {
+      const uint32_t at = a_pos + ks * BK;
+      r = __ldg(reinterpret_cast<const uint4*>(x + at));
+    }
+  };
+  auto store_a = [&](int buf, const uint4& r) {
+    if (a_pos != kNoRow) {
+      const int tx = static_cast<int>(threadIdx.x);
+      *reinterpret_cast<uint4*>(&smem->ml.As[buf][tx >> 2][(tx & 3) * 8]) = r;
+    }
+  };
+
+  auto run_kloop = [&]<int kBands, int kAhead>() {
+    static_assert(kAhead == 1 || kAhead == 2, "one or two steps ahead");
+    constexpr int kBAhead = kAhead > kTurns ? kAhead / kTurns : 1;
+    const bool has_last_band = my_rows > (kBands - 1) * 32;
+    // This warp brings in the weights of steps `turn`, `turn` + kTurns, ...
+    const int warp_b = static_cast<int>(threadIdx.x) >> 5;
+    const int turn = kTurns == 1 ? 0 : warp_b / kTasks;
+    uint4 a_pf[kAhead];
+    BLoad b_pf[kBAhead];
+    {
+      uint4 a_reg;
+      BLoad b_reg;
+      load_a(0, a_reg);
+      if (turn == 0) load_b(0, b_reg);
+      for (int i = 0; i < kAhead; ++i) {
+        if (i + 1 < n_ksteps) load_a(i + 1, a_pf[i]);
       }
+      for (int i = 0; i < kBAhead; ++i) {
+        const int ks = turn == 0 ? (i + 1) * kTurns : i * kTurns + 1;
+        if (ks < n_ksteps) load_b(ks, b_pf[i]);
+      }
+      store_a(0, a_reg);
+      if (turn == 0) store_b(0, b_reg);
+    }
+    __syncthreads();
 
-      nvfp4_pf_mma_k32_all_n<kBands>(cg, cu, smem->ml.As[cur],
-                                     smem->ml.Bs_lo[cur], smem->ml.Bs_hi[cur],
-                                     b0_idx, static_cast<int>(threadIdx.x) & 31,
-                                     rr0);
-
-      if (has_next) {
-        const int tx = static_cast<int>(threadIdx.x);
-        if (tx < kLoadThr) {
-          *reinterpret_cast<uint4*>(&smem->ml.As[nxt][tx >> 2][(tx & 3) * 8]) =
-              a_reg;
+    auto mma_half = [&](int cur, int g) {
+      const int tx = static_cast<int>(threadIdx.x);
+      const int ln = tx & 31;
+      const int b0_idx = ((tx >> 5) - (rr0 >> 3) * kHalfTiles) * 2;
+      if (has_last_band) {
+        nvfp4_pf_mma_k16_all_n<kBands>(cg, cu, smem->ml.As[cur],
+                                       smem->ml.Bs_lo[cur], smem->ml.Bs_hi[cur],
+                                       b0_idx, g, ln, rr0);
+      } else if constexpr (kBands >= 2) {
+        nvfp4_pf_mma_k16_all_n<kBands - 1>(
+            cg, cu, smem->ml.As[cur], smem->ml.Bs_lo[cur], smem->ml.Bs_hi[cur],
+            b0_idx, g, ln, rr0);
+      }
+    };
+    // kSlot = ks % kAhead: which registers hold step ks + 1.
+    auto step = [&]<int kSlot>(int ks) {
+      const int cur = kAhead == 1 ? ks & 1 : kSlot & 1;
+      const int next = ks + 1;
+      mma_half(cur, 0);
+      if (next < n_ksteps) {
+        store_a(cur ^ 1, a_pf[kSlot]);
+        if (next + kAhead < n_ksteps) load_a(next + kAhead, a_pf[kSlot]);
+        if (kTurns == 1 || (next & 1) == turn) {
+          BLoad& b = b_pf[(kSlot / kTurns) % kBAhead];
+          store_b(cur ^ 1, b);
+          if (next + kBAhead * kTurns < n_ksteps) {
+            load_b(next + kBAhead * kTurns, b);
+          }
         }
-        store_b_dequant(nxt, q_reg, sc_reg);
-        __syncthreads();
-        cur = nxt;
+      }
+      mma_half(cur, 1);
+      if (next < n_ksteps) __syncthreads();
+    };
+    for (int ks = 0; ks < n_ksteps; ks += kAhead) {
+      step.template operator()<0>(ks);
+      if constexpr (kAhead == 2) {
+        if (ks + 1 < n_ksteps) step.template operator()<1>(ks + 1);
       }
     }
   };
   if (rows > 64) {
-    run_kloop.template operator()<3>();
+    run_kloop.template operator()<3, 1>();
   } else if (rows > 32) {
-    run_kloop.template operator()<2>();
+    run_kloop.template operator()<2, 1>();
   } else {
-    run_kloop.template operator()<1>();
+    // One band is computed faster than its weights arrive.
+    run_kloop.template operator()<1, 2>();
   }
 
   // Banded 32-row epilogue: 32 * kVecsPerRow == kThreads (exact 1:1 store).

@@ -2641,9 +2641,12 @@ bool test_nvfp4_skinny_and_grouped_moe(OnecatSession sess,
   std::uniform_real_distribution<float> act_dist(-0.25f, 0.25f);
   std::uniform_int_distribution<int> byte_dist(0, 255);
 
+  // `uneven` (E = 4 * top_k): 5, 40, 90 and all other tokens share their experts,
+  // so the prompt path gets tiles of one, two and three bands of 32 rows, with
+  // and without a short last band.
   auto run_case = [&](int E, int top_k, int H, int I,
                       const std::vector<int>& ms, bool test_standalone_shared,
-                      const char* tag) -> bool {
+                      const char* tag, bool uneven = false) -> bool {
     std::vector<uint8_t> h_w13(static_cast<size_t>(E) * 2 * I * (H / 2));
     std::vector<uint8_t> h_s13(static_cast<size_t>(E) * 2 * I * (H / 16));
     std::vector<uint8_t> h_w2(static_cast<size_t>(E) * H * (I / 2));
@@ -2728,8 +2731,9 @@ bool test_nvfp4_skinny_and_grouped_moe(OnecatSession sess,
     CHECK_OK(prepack(d_w2_raw.ptr, d_s2_raw.ptr, d_w2_v4.ptr, d_s2_v4.ptr, H, I,
                      true, false));
 
-    // Workspace sized so M=96 prefill exercises multi-strip W2 loop.
-    DevBuf d_ws(sess, 4u * 1024u * 1024u);
+    // Workspace sized so M=96 prefill exercises multi-strip W2 loop. The uneven
+    // case has room for all columns at once, as the engine does.
+    DevBuf d_ws(sess, (uneven ? 16u : 4u) * 1024u * 1024u);
     const float lim = 10.0f;
 
     for (int M : ms) {
@@ -2744,8 +2748,10 @@ bool test_nvfp4_skinny_and_grouped_moe(OnecatSession sess,
       std::vector<float> ews(static_cast<size_t>(M) * top_k);
       for (int t = 0; t < M; ++t) {
         double wsum = 0.0;
+        const int group = (t >= 5) + (t >= 45) + (t >= 135);
         for (int k = 0; k < top_k; ++k) {
-          eids[t * top_k + k] = (t * 3 + k * 2) % E;
+          eids[t * top_k + k] =
+              uneven ? group * top_k + k : (t * 3 + k * 2) % E;
           ews[t * top_k + k] = 1.0f / static_cast<float>(k + 1);
           wsum += ews[t * top_k + k];
         }
@@ -2848,6 +2854,43 @@ bool test_nvfp4_skinny_and_grouped_moe(OnecatSession sess,
         std::snprintf(lbl, sizeof(lbl), "nvfp4_moe_%s %s M=%d", tag, mname, M);
         check_metrics(lbl, compare_f64(ref_with_sh, got),
                       8e-3 * rmax + 2e-2, 0.9998);
+
+        if (uneven) {
+          // The same tokens in reverse order land in other rows, bands and tiles:
+          // every token must still give the same bits.
+          auto reversed = [M](auto rows) {
+            const size_t n = rows.size() / static_cast<size_t>(M);
+            for (int t = 0; t < M / 2; ++t) {
+              std::swap_ranges(rows.begin() + t * n, rows.begin() + (t + 1) * n,
+                               rows.begin() + (M - 1 - t) * n);
+            }
+            return rows;
+          };
+          const auto r_in = reversed(h_in), r_sh_out = reversed(h_sh_out),
+                     r_sh_gl = reversed(h_sh_gl);
+          const auto r_eids = reversed(eids);
+          const auto r_ews = reversed(ews);
+          CHECK_OK(copy_h2d(d_in.ptr, r_in, stream));
+          CHECK_OK(copy_h2d(d_eids.ptr, r_eids, stream));
+          CHECK_OK(copy_h2d(d_ews.ptr, r_ews, stream));
+          CHECK_OK(copy_h2d(d_sh_out.ptr, r_sh_out, stream));
+          CHECK_OK(copy_h2d(d_sh_gl.ptr, r_sh_gl, stream));
+          CHECK_OK(onecat_moe_nvfp4_grouped_forward(sess, &gd, stream));
+          std::vector<half> h_rev(h_out.size());
+          CHECK_OK(copy_d2h(h_rev, d_out.ptr, stream));
+          h_rev = reversed(h_rev);
+          if (std::memcmp(h_rev.data(), h_out.data(),
+                          h_out.size() * sizeof(half)) != 0) {
+            std::printf("  [FAIL] %s: tokens in reverse order give other bits\n",
+                        lbl);
+            return false;
+          }
+          CHECK_OK(copy_h2d(d_in.ptr, h_in, stream));
+          CHECK_OK(copy_h2d(d_eids.ptr, eids, stream));
+          CHECK_OK(copy_h2d(d_ews.ptr, ews, stream));
+          CHECK_OK(copy_h2d(d_sh_out.ptr, h_sh_out, stream));
+          CHECK_OK(copy_h2d(d_sh_gl.ptr, h_sh_gl, stream));
+        }
       }
 
       // Also test standalone skinny W13 + W2 WITH fused shared expert (shared_act/down/gate)!
@@ -2976,6 +3019,9 @@ bool test_nvfp4_skinny_and_grouped_moe(OnecatSession sess,
   if (!run_case(12, 8, 256, 128, {544}, false, "pf_k8")) return false;
   if (!run_case(12, 10, 256, 160, {544}, false, "pf_k10_i160")) return false;
   if (!run_case(12, 10, 160, 96, {544}, false, "pf_k10_odd")) return false;
+  if (!run_case(32, 8, 512, 128, {600}, false, "pf_uneven", true)) return false;
+  if (!run_case(40, 10, 640, 160, {600}, false, "pf_uneven_i160", true))
+    return false;
   return true;
 }
 
