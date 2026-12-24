@@ -8,7 +8,9 @@ use tokio::sync::mpsc;
 
 use super::super::prefix::DEFAULT_HYBRID_RETENTION_INTERVAL_TOKENS;
 use super::super::{ContinuousScheduler, ScheduledWork};
-use crate::request::{CancellationToken, GenerateRequest, SamplingParams, TokenOutput};
+use crate::request::{
+    CancellationToken, FinishReason, GenerateRequest, SamplingParams, TokenOutput,
+};
 
 const ACTIVE: usize = 16;
 const PREFIX_START: i32 = 16;
@@ -420,6 +422,90 @@ fn pending_tail_save_pins_kv_radix_leaf_until_gpu_copy_completes() {
             .any(|&(slot, _, _)| slot == pending_dst),
         "req 1 tail save pin must be released after step commit"
     );
+}
+
+fn small_pool(blocks: usize, chunk: usize) -> ContinuousScheduler {
+    let kv = PagedKvPool::new(blocks, 16, true);
+    ContinuousScheduler::new(kv, ACTIVE, 4, chunk, 4096, true, 0, 0, vec![63])
+        .with_hybrid_prefix_cache(PREFIX_START, 16)
+        .with_tail_snapshots(true)
+}
+
+/// Runs `requests` (prompt, answer length) side by side until nothing is left to schedule and checks
+/// that each gets its whole answer. Returns whether a pending copy ever held the last free blocks.
+fn all_are_answered(s: &mut ContinuousScheduler, requests: Vec<(Vec<i32>, usize)>) -> bool {
+    let mut rxs = Vec::new();
+    for (i, (prompt, max_tokens)) in requests.into_iter().enumerate() {
+        let (tx, rx) = mpsc::unbounded_channel();
+        s.enqueue(request(100 + i as u64, prompt, max_tokens, tx));
+        rxs.push((rx, max_tokens));
+    }
+    let mut full = false;
+    while let Some(ScheduledWork::Standard(step)) = s.schedule_next() {
+        s.commit_step(&step, &vec![7i32; step.seqs.len()], &tokenizer());
+        full |= !s.pending_tail_save_pins.is_empty() && s.kv_pool.free_blocks() == 0;
+    }
+    for (i, (rx, max_tokens)) in rxs.iter_mut().enumerate() {
+        let mut last = None;
+        while let Ok(out) = rx.try_recv() {
+            last = Some(out);
+        }
+        let last = last.unwrap_or_else(|| panic!("request {i} got no answer"));
+        assert_eq!(
+            last.finish_reason,
+            Some(FinishReason::Length),
+            "request {i}"
+        );
+        assert_eq!(last.completion_tokens, *max_tokens, "request {i}");
+    }
+    full
+}
+
+#[test]
+fn an_idle_engine_reads_a_prompt_that_needs_the_blocks_of_a_pending_copy() {
+    let mut s = small_pool(12, 4096);
+    // 80 prompt + 20 answer tokens: the state at 96 waits for its copy and holds six blocks.
+    let _ = steps(&mut s, 1, prompt(80, 17), 20);
+    assert!(!s.pending_tail_saves.is_empty(), "a copy must be pending");
+    // The next prompt needs nine, and so does the one after it, for which the state of that one waits.
+    for seed in [91, 53, 37] {
+        all_are_answered(&mut s, vec![(prompt(130, seed), 1)]);
+    }
+}
+
+#[test]
+fn a_prompt_read_halfway_goes_on_when_its_neighbour_ends() {
+    // Prompt and answer steps take turns, 16 tokens each prompt step. The answer ends when the
+    // prompt still needs up to three blocks more than the pool has left; the sizes around that
+    // point let it end a little earlier and later too.
+    let mut full = false;
+    for blocks in 66..=74 {
+        let mut s = small_pool(blocks, 16);
+        let requests = vec![(prompt(32, 17), 65), (prompt((blocks - 3) * 16, 91), 1)];
+        full |= all_are_answered(&mut s, requests);
+    }
+    assert!(full, "a pending copy must have held the last free blocks");
+}
+
+#[test]
+fn an_answer_goes_on_when_its_neighbours_copy_holds_the_last_blocks() {
+    // Both read 80 tokens. The first ends at 96 of them, just when the other needs a new block.
+    let mut s = small_pool(12, 4096);
+    let two = vec![(prompt(80, 17), 17), (prompt(80, 91), 40)];
+    assert!(all_are_answered(&mut s, two));
+}
+
+#[test]
+fn no_answer_is_preempted_for_the_blocks_of_a_pending_copy() {
+    // As above with two answers that go on.
+    let mut s = small_pool(18, 4096);
+    let three = vec![
+        (prompt(80, 17), 17),
+        (prompt(80, 91), 40),
+        (prompt(80, 53), 40),
+    ];
+    assert!(all_are_answered(&mut s, three));
+    assert_eq!(s.policy.telemetry_snapshot(&s.running).preemptions_total, 0);
 }
 
 #[test]

@@ -121,6 +121,19 @@ impl ContinuousScheduler {
         }
     }
 
+    /// Lets KV eviction take the blocks of copies that are still to be made: a copy is worth less
+    /// than the request that would end for want of them. Returns whether any were held.
+    pub(super) fn unpin_tail_save_blocks(&mut self) -> bool {
+        let mut held = false;
+        for (_, hash, pinned_kv) in &mut self.pending_tail_save_pins {
+            if std::mem::take(pinned_kv) {
+                self.kv_pool.unpin_prefix_hash(*hash);
+                held = true;
+            }
+        }
+        held
+    }
+
     /// Queues the copies of a finished step's prompt checkpoints that were registered.
     /// Pins each target hash in BOTH `HybridPrefixCache` and `UnifiedRadixCache` until the next
     /// step finishes `save_state_tails` so KV eviction, Premix L2 demotion, or slot reuse can

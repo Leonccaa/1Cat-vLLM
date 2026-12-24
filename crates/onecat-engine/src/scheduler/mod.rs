@@ -1190,6 +1190,13 @@ impl ContinuousScheduler {
             && !self.waiting.is_empty()
         {
             let Some(best_idx) = self.select_next_waiting_idx() else {
+                // An idle engine takes no step that would make the copies and free their blocks.
+                if self.running.is_empty()
+                    && !self.has_active_lane_jobs()
+                    && self.unpin_tail_save_blocks()
+                {
+                    continue;
+                }
                 break;
             };
             let Some(entry) = self.waiting.remove(best_idx) else {
@@ -1387,6 +1394,11 @@ impl ContinuousScheduler {
                         self.preempt_running_at(0);
                     }
                     return None;
+                }
+                if self.unpin_tail_save_blocks()
+                    && let Some(step) = self.build_prefill_step(self.prefill_chunk)
+                {
+                    return Some(ScheduledWork::Standard(step));
                 }
                 self.fail_single_prefill_capacity_exceeded();
                 return None;
