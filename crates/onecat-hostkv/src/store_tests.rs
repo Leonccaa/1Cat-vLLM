@@ -428,6 +428,9 @@ fn packing_a_production_store_stays_within_its_bound() {
 
 #[test]
 fn a_full_slab_has_the_least_padding() {
+    assert_eq!(PageShape::new(13 * 1024, 13).unwrap().full, 76);
+    assert_eq!(PageShape::new(QFN_STATE, 1).unwrap().full, 1);
+    assert_eq!(PageShape::new(13 * 132, 13).unwrap().full, 475);
     for bytes in (1..3_000).chain([6_864, 13_312, 26_624, 300_000, SLAB_BYTES, QFN_STATE]) {
         let shape = PageShape::new(bytes, 1).unwrap();
         let full = shape.slab_bytes(shape.full);

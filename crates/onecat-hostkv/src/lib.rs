@@ -6,3 +6,4 @@ pub mod directory;
 pub mod draft;
 pub mod layout;
 pub mod prefix;
+pub mod store;

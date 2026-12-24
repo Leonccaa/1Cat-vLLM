@@ -14,12 +14,11 @@ mod device;
 mod exec;
 #[path = "hostkv_snapshot_pipe.rs"]
 mod pipe;
-#[path = "hostkv_snapshot_store.rs"]
-mod store;
 
 use std::sync::{Arc, Mutex};
 
 use anyhow::Result;
+use onecat_hostkv::store;
 use onecat_ops::{DeviceMutPtr, OnecatStream, Session};
 
 pub(crate) use device::DeviceSnapshotIo;

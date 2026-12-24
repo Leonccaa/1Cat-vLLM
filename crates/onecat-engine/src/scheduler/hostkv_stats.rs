@@ -238,7 +238,7 @@ impl ContinuousScheduler {
             if batch.direction == HostKvSnapshotDirection::Restore {
                 s.transfers.restore_targets = batch.indices.len();
             }
-            let copying = u64::from(s.saves.active()) + u64::from(restoring);
+            let copying = u64::from(s.history.save_in_flight()) + u64::from(restoring);
             s.transfers.peak_in_flight = s.transfers.peak_in_flight.max(copying);
         }
     }
@@ -264,7 +264,7 @@ impl ContinuousScheduler {
         let t = &s.transfers;
         let save = self.hostkv_save_stats()?;
         let recall = self.hostkv_recall_stats();
-        let (saving, restoring) = (s.saves.active(), self.hostkv_restore_in_flight());
+        let (saving, restoring) = (s.history.save_in_flight(), s.history.restore_in_flight());
         let queued = s.saves.queued() as u64;
         let waiting_for_use = u64::from(self.hostkv_restore_ready());
 

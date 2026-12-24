@@ -139,7 +139,7 @@ impl ContinuousScheduler {
     pub fn hostkv_restore_in_flight(&self) -> bool {
         self.hostkv
             .as_ref()
-            .is_some_and(|s| s.recall.flight.is_some())
+            .is_some_and(|s| s.history.restore_in_flight())
     }
 
     /// A published prefix still holds its blocks and slot for a waiting request.
@@ -192,7 +192,9 @@ impl ContinuousScheduler {
     }
 
     pub(super) fn hostkv_pressure_can_clear(&self) -> bool {
-        self.hostkv_restore_in_flight() || self.hostkv.as_ref().is_some_and(|s| s.saves.active())
+        self.hostkv
+            .as_ref()
+            .is_some_and(|s| s.history.restore_in_flight() || s.history.save_in_flight())
     }
 
     pub(super) fn hostkv_prefix_enabled(&self) -> bool {
@@ -412,8 +414,8 @@ impl ContinuousScheduler {
             .credit
             .retain(|id, _| active(id) || self.waiting.iter().any(|w| w.req.id == *id));
         s.recall.hold = None;
-        let idle = s.recall.flight.is_none() && s.recall.ready.is_none();
-        if idle && (!accept || (!s.saves.active() && s.history.usage().0 == 0)) {
+        let idle = !s.history.restore_in_flight() && s.recall.ready.is_none();
+        if idle && (!accept || (!s.history.save_in_flight() && s.history.usage().0 == 0)) {
             s.recall.keys.clear();
             for w in &mut self.waiting {
                 w.ram.blocked = None;

@@ -3,9 +3,9 @@
 
 //! All RAM of an instance against its budget: mapped pages, slabs and both directories.
 
-use onecat_hostkv::directory::SLAB_META_BYTES;
-use onecat_hostkv::layout::{Draft, Geometry, IndexBytes, Layout, MetaBytes, PageBytes, Shape};
-use onecat_hostkv::prefix::{Budget, History, Page, SaveKind};
+use crate::directory::SLAB_META_BYTES;
+use crate::layout::{Draft, Geometry, IndexBytes, Layout, MetaBytes, PageBytes, Shape};
+use crate::prefix::{Budget, History, Page, SaveKind};
 
 use super::*;
 

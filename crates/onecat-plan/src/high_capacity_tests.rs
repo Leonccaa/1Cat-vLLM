@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: LicenseRef-MITNC-1.0
 // Copyright (c) 2025-2026 1CatAI and contributors
 
-use onecat_hostkv::layout::{Draft, Geometry, IndexBytes, PageBytes, Shape};
+use onecat_hostkv::layout::{Draft, Geometry, IndexBytes, PageBytes, Shape, align_up};
 
 use super::*;
 
@@ -256,21 +256,22 @@ fn ram_below_the_first_endpoint_plans_no_payload_and_the_same_active_blocks() {
 #[test]
 fn pageable_pools_round_their_own_slabs() {
     let layout = qfn_layout(4, false);
-    let index = SnapshotPool::new(layout.geometry.index_block_bytes());
-    let state = SnapshotPool::new(CHECKPOINT);
-    assert_eq!(index.slab_records, 76);
-    assert_eq!(state.slab_records, 1);
-    assert_eq!(index.bytes(0) + state.bytes(0), 0);
-    assert_eq!(index.bytes(1), 4 * 4096);
-    assert_eq!(index.bytes(4), 13 * 4096);
-    assert_eq!(index.bytes(77), 19 * 13 * 4096 + 4 * 4096);
-    assert_eq!(state.bytes(2), 2 * u128::from(QFN_STATE));
-    assert_eq!(index.bytes(32_768), u128::from(QFN_INDEX));
+    let index = PageShape::new(
+        layout.geometry.index_block_bytes() as usize,
+        layout.geometry.layers() as usize,
+    )
+    .unwrap();
+    let state = PageShape::new(CHECKPOINT as usize, 1).unwrap();
+    assert_eq!(index.packed_bytes(0) + state.packed_bytes(0), 0);
+    assert_eq!(index.packed_bytes(1), 4 * 4096);
+    assert_eq!(index.packed_bytes(4), 13 * 4096);
+    assert_eq!(index.packed_bytes(77), 19 * 13 * 4096 + 4 * 4096);
+    assert_eq!(state.packed_bytes(2), 2 * u128::from(QFN_STATE));
+    assert_eq!(index.packed_bytes(32_768), u128::from(QFN_INDEX));
 
     // A non-4K-aligned full slab still rounds before the next slab starts.
-    let sharded = SnapshotPool::new(13 * 132);
-    assert_eq!(sharded.slab_records, 475);
-    assert_eq!(sharded.bytes(951), 2 * 815_104 + 4096);
+    let sharded = PageShape::new(13 * 132, 13).unwrap();
+    assert_eq!(sharded.packed_bytes(951), 2 * 815_104 + 4096);
 }
 
 #[test]
@@ -429,8 +430,12 @@ fn the_directory_comes_out_of_the_snapshots_and_never_out_of_b() {
         assert!(unused < 2 * 4096, "{unused} B");
         if c == 16 {
             // All 16 full-length histories fit with one endpoint each.
-            let index = SnapshotPool::new(layout.geometry.index_block_bytes());
-            let all = 16 * u128::from(QFN_STATE) + index.bytes(QFN_B);
+            let index = PageShape::new(
+                layout.geometry.index_block_bytes() as usize,
+                layout.geometry.layers() as usize,
+            )
+            .unwrap();
+            let all = 16 * u128::from(QFN_STATE) + index.packed_bytes(QFN_B);
             assert!(all < u128::from(cap));
         }
     }

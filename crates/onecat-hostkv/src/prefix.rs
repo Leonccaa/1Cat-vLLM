@@ -21,6 +21,17 @@ pub enum SaveKind {
     TurnAtFork,
 }
 
+impl SaveKind {
+    /// A turn can replace an older turn in its session, but a fork stays shared.
+    pub fn is_turn(self) -> bool {
+        self != Self::Fork
+    }
+
+    pub fn is_fork(self) -> bool {
+        self != Self::Turn
+    }
+}
+
 /// IDs for the state and encoded index records are never reused within an arena.
 #[derive(Debug, Clone)]
 pub struct Transfer {
@@ -38,6 +49,7 @@ struct Pending {
     id: u64,
     remaining: u8,
     keep: bool,
+    notify_cancel: bool,
 }
 
 impl Pending {
@@ -513,8 +525,8 @@ impl History {
     ) -> Option<Transfer> {
         let last = *keys.last()?;
         let (kind, session) = source;
-        let fork = kind != SaveKind::Turn;
-        let turn = kind != SaveKind::Fork;
+        let fork = kind.is_fork();
+        let turn = kind.is_turn();
         if let Some(e) = self.endpoints.get_mut(&last) {
             self.serial += 1;
             e.touch = self.serial;
@@ -620,6 +632,7 @@ impl History {
                 id: state,
                 remaining: self.rank_mask,
                 keep: true,
+                notify_cancel: false,
             },
             key: last,
             endpoint: Endpoint {
@@ -642,23 +655,26 @@ impl History {
         })
     }
 
-    fn pending(&mut self, id: u64) -> Option<&mut Pending> {
-        if let Some(s) = &mut self.saving
-            && s.pending.id == id
-        {
-            return Some(&mut s.pending);
-        }
-        self.restoring
-            .as_mut()
-            .map(|r| &mut r.pending)
-            .filter(|p| p.id == id)
+    fn pending(&mut self) -> impl Iterator<Item = &mut Pending> {
+        self.saving
+            .iter_mut()
+            .map(|s| &mut s.pending)
+            .chain(self.restoring.iter_mut().map(|r| &mut r.pending))
+    }
+
+    /// Pass explicit cancellations to the copy workers once. A declined rank
+    /// blocks publication but does not request cancellation on other ranks.
+    pub fn take_cancellations(&mut self) -> impl Iterator<Item = u64> + '_ {
+        self.pending()
+            .filter_map(|p| std::mem::take(&mut p.notify_cancel).then_some(p.id))
     }
 
     /// Cancel publication, keeping source and target references until the last reply.
     /// An unbound KV page can still leave earlier if an active block needs it.
     pub fn cancel(&mut self, id: u64) {
-        if let Some(p) = self.pending(id) {
+        if let Some(p) = self.pending().find(|p| p.id == id) {
             p.keep = false;
+            p.notify_cancel = true;
         }
     }
 
@@ -666,7 +682,7 @@ impl History {
     /// that declined submission must also report false. On restore success
     /// the caller already holds its own page references for native publication.
     pub fn complete(&mut self, id: u64, rank: usize, success: bool) -> Option<bool> {
-        let keep = self.pending(id)?.report(rank, success)?;
+        let keep = self.pending().find(|p| p.id == id)?.report(rank, success)?;
         if self.restoring.as_ref().is_some_and(|r| r.pending.id == id) {
             if let Some(endpoint) = self.restoring.take()?.yielded {
                 self.retire(endpoint);
@@ -686,6 +702,10 @@ impl History {
             }
         }
         Some(keep)
+    }
+
+    pub fn save_in_flight(&self) -> bool {
+        self.saving.is_some()
     }
 
     pub fn restore_in_flight(&self) -> bool {
@@ -737,6 +757,7 @@ impl History {
                 id: self.serial,
                 remaining: self.rank_mask,
                 keep: true,
+                notify_cancel: false,
             },
             key,
             yielded: None,

@@ -100,10 +100,6 @@ pub(super) struct HostKvSaves {
 }
 
 impl HostKvSaves {
-    pub(super) fn active(&self) -> bool {
-        self.in_flight.is_some()
-    }
-
     pub(super) fn queued(&self) -> usize {
         self.queue.len()
     }
@@ -125,7 +121,8 @@ impl HostKvSaves {
     }
 
     fn fits(&self, len: usize, omit: Option<usize>) -> bool {
-        let held = self.queue.len() + usize::from(self.active()) - usize::from(omit.is_some());
+        let held =
+            self.queue.len() + usize::from(self.in_flight.is_some()) - usize::from(omit.is_some());
         let Some(remaining) = self.max_blocks.checked_sub(len) else {
             return false;
         };
@@ -153,18 +150,16 @@ impl HostKvSaves {
         kind: SaveKind,
         session: Option<u64>,
     ) {
-        let mut replace = session
-            .filter(|_| kind != SaveKind::Fork)
-            .and_then(|session| {
-                self.queue
-                    .iter()
-                    .position(|old| old.session == Some(session) && old.kind == SaveKind::Turn)
-            });
+        let mut replace = session.filter(|_| kind.is_turn()).and_then(|session| {
+            self.queue
+                .iter()
+                .position(|old| old.session == Some(session) && !old.kind.is_fork())
+        });
         if !self.fits(key.len(), replace) {
-            replace = if kind != SaveKind::Fork && replace.is_none() {
+            replace = if kind.is_turn() && replace.is_none() {
                 self.queue
                     .back()
-                    .filter(|last| last.kind == SaveKind::Fork)
+                    .filter(|last| !last.kind.is_turn())
                     .map(|_| self.queue.len() - 1)
             } else {
                 None
@@ -180,24 +175,24 @@ impl HostKvSaves {
             return;
         };
         if let Some(old) = replace.and_then(|i| self.queue.remove(i)) {
-            if old.kind == SaveKind::Fork {
+            if !old.kind.is_turn() {
                 self.stats.source_budget += 1;
             } else {
                 self.stats.superseded += 1;
             }
             old.release(pool, cache);
         }
-        let index = if source.kind == SaveKind::Fork {
+        let index = if !source.kind.is_turn() {
             self.queue.len()
         } else {
             self.queue
                 .iter()
-                .position(|s| s.kind == SaveKind::Fork)
+                .position(|s| !s.kind.is_turn())
                 .unwrap_or(self.queue.len())
         };
         self.queue.insert(index, source);
         self.stats.queued += 1;
-        let held = self.queue.len() + usize::from(self.active());
+        let held = self.queue.len() + usize::from(self.in_flight.is_some());
         self.stats.peak_held = self.stats.peak_held.max(held as u64);
     }
 
@@ -405,7 +400,7 @@ impl ContinuousScheduler {
     pub(crate) fn hostkv_next_save(&mut self) -> Option<HostKvSnapshotBatch> {
         self.hostkv_poll_save_cancellations();
         let state = self.hostkv.as_ref()?;
-        if state.saves.in_flight.is_some() {
+        if state.history.save_in_flight() {
             return None;
         }
         // A new copy would be refused until this restore drains, so keep the queue. Decoders
@@ -485,7 +480,7 @@ impl ContinuousScheduler {
     pub(crate) fn hostkv_has_saves(&self) -> bool {
         self.hostkv
             .as_ref()
-            .is_some_and(|state| state.saves.in_flight.is_some() || !state.saves.queue.is_empty())
+            .is_some_and(|state| state.history.save_in_flight() || !state.saves.queue.is_empty())
     }
 
     pub(crate) fn hostkv_save_stats(&self) -> Option<HostKvSaveStats> {

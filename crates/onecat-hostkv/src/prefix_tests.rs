@@ -73,6 +73,7 @@ fn declined_extension_preserves_session_and_shared_fallback() {
     assert!(release.contains(&unrelated));
     assert!(!release.contains(&a) && !release.contains(&shared));
     assert_eq!(h.complete(t.batch_id, 0, false), None);
+    assert_eq!(h.take_cancellations().next(), None);
     assert!(h.take_retired().is_empty());
     assert_eq!(h.complete(t.batch_id, 1, true), Some(false));
     assert_eq!(h.take_retired(), [t.state, t.indices[0].1]);
@@ -98,6 +99,9 @@ fn cancel_does_not_release_a_live_reader_or_revoke_the_next_batch() {
         .begin_save(&[2], &[1], &b, 2, (SaveKind::Turn, None))
         .unwrap();
     h.cancel(r.batch_id);
+    assert!(h.take_cancellations().eq([r.batch_id]));
+    assert_eq!(h.take_cancellations().next(), None);
+    assert!(h.save_in_flight() && h.restore_in_flight());
     assert_eq!(h.complete(r.batch_id, 0, true), None);
     finish(&mut h, w.batch_id);
     assert_eq!(h.longest(&[2]), Some(1));
@@ -123,6 +127,7 @@ fn cancelled_save_releases_on_last_reply() {
     assert_eq!(h.complete(t.batch_id, 1, true), None);
     assert_eq!(h.occupied_pages(), 1);
     assert_eq!(h.complete(t.batch_id, 0, true), Some(false));
+    assert_eq!(h.take_cancellations().next(), None);
     assert_eq!(h.occupied_pages(), 0);
     assert_eq!(h.usage(), (0, 0, 0));
 }

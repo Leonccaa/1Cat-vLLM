@@ -11,31 +11,32 @@
 use std::cmp::Reverse;
 use std::sync::{Arc, PoisonError, RwLock, RwLockReadGuard, RwLockWriteGuard};
 
-use anyhow::{Context, Result, ensure};
-use onecat_hostkv::directory::{RANK_ENTRY_BYTES, SPARE_SLABS, Table};
+use std::io::{Error, Result};
+
+use crate::directory::{RANK_ENTRY_BYTES, SPARE_SLABS, Table};
 
 /// Allocation granule. The cap counts whole granules, including holes and padding.
-const HOST_PAGE_BYTES: usize = 4096;
-const SLAB_BYTES: usize = 1024 * 1024;
+pub(crate) const HOST_PAGE_BYTES: usize = 4096;
+pub(crate) const SLAB_BYTES: usize = 1024 * 1024;
 /// Upper bound of transient payload above the cap: a slab being filled beside the one it
 /// replaces.
-pub(super) const PACK_BYTES: usize = 2 * SLAB_BYTES;
+pub const PACK_BYTES: usize = 2 * SLAB_BYTES;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub(crate) enum Kind {
+pub enum Kind {
     State,
     Index,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
-pub(crate) struct Slot {
-    pub slab: usize,
+pub struct Slot {
+    slab: usize,
     pub page: usize,
 }
 
 /// Page payload split into equal stripes (index layers). States use one stripe.
 #[derive(Clone, Copy, Debug)]
-pub(crate) struct PageShape {
+pub struct PageShape {
     bytes: usize,
     stripes: usize,
     /// Pages of a full slab. No smaller slab stores a page in fewer bytes, so merging
@@ -49,10 +50,11 @@ impl PageShape {
     }
 
     fn within(slab: usize, bytes: usize, stripes: usize) -> Result<Self> {
-        ensure!(
-            stripes > 0 && bytes.is_multiple_of(stripes),
-            "Host KV record of {bytes} B does not split into {stripes} stripes"
-        );
+        if stripes == 0 || !bytes.is_multiple_of(stripes) {
+            return Err(Error::other(format!(
+                "Host KV record of {bytes} B does not split into {stripes} stripes"
+            )));
+        }
         // Least padding per page, then the largest.
         let full = (1..=slab.checked_div(bytes).unwrap_or(1).max(1))
             .min_by(|&a, &b| {
@@ -67,7 +69,7 @@ impl PageShape {
         })
     }
 
-    pub fn width(self) -> usize {
+    fn width(self) -> usize {
         self.bytes / self.stripes
     }
 
@@ -88,8 +90,16 @@ impl PageShape {
             .min(self.full)
     }
 
+    /// Packed footprint including padding on each slab. A candidate in the
+    /// planner's search may be larger than the address space.
+    pub fn packed_bytes(self, pages: u64) -> u128 {
+        let full = self.full as u64;
+        u128::from(pages / full) * self.slab_bytes(self.full) as u128
+            + self.slab_bytes((pages % full) as usize) as u128
+    }
+
     fn cost(self, pages: usize) -> usize {
-        pages / self.full * self.slab_bytes(self.full) + self.slab_bytes(pages % self.full)
+        self.packed_bytes(pages as u64) as usize
     }
 }
 
@@ -99,15 +109,15 @@ fn rounded(bytes: usize) -> usize {
 
 /// Fails instead of aborting when the host cannot provide the pages. Writing the zeros
 /// is the first touch, so this belongs on the copy thread and outside the store lock.
-pub(crate) fn zeroed(bytes: usize) -> Result<Vec<u8>> {
+pub fn zeroed(bytes: usize) -> Result<Vec<u8>> {
     let mut buf = Vec::new();
     buf.try_reserve_exact(bytes)
-        .with_context(|| format!("allocate {bytes} B of Host KV prefix RAM"))?;
+        .map_err(|e| Error::other(format!("allocate {bytes} B of Host KV prefix RAM: {e}")))?;
     buf.resize(bytes, 0);
     Ok(buf)
 }
 
-pub(crate) struct Slab {
+pub struct Slab {
     data: RwLock<Vec<u8>>,
     capacity: usize,
 }
@@ -135,7 +145,7 @@ impl Slab {
         let (old, width, len) = (self.capacity, shape.width(), shape.slab_bytes(new));
         let data = self.data_mut();
         data.try_reserve_exact(len.saturating_sub(data.len()))
-            .context("extend Host KV index slab")?;
+            .map_err(|e| Error::other(format!("extend Host KV index slab: {e}")))?;
         data.resize(len, 0);
         for s in (1..shape.stripes).rev() {
             data.copy_within(s * old * width..(s + 1) * old * width, s * new * width);
@@ -173,7 +183,7 @@ impl Entry {
     fn grow(&mut self, shape: PageShape, new: usize) -> Result<()> {
         let old = self.slab.capacity;
         Arc::get_mut(&mut self.slab)
-            .context("Host KV slab layout is in use")?
+            .ok_or_else(|| Error::other("Host KV slab layout is in use"))?
             .grow(shape, new)?;
         self.free += new - old;
         self.owners.reserve_exact(new - old);
@@ -214,7 +224,7 @@ impl Pool {
         self.slabs
             .get_mut(slab)
             .and_then(Option::as_mut)
-            .context("missing Host KV slab")
+            .ok_or_else(|| Error::other("missing Host KV slab"))
     }
 
     fn bytes(&self) -> usize {
@@ -390,7 +400,7 @@ struct Record {
 
 const _: () = assert!(size_of::<Option<(u64, Record)>>() as u64 == RANK_ENTRY_BYTES);
 
-pub(crate) struct SnapshotStore {
+pub struct SnapshotStore {
     states: Pool,
     indices: Pool,
     /// Sized for all pages that the cap admits.
@@ -402,7 +412,7 @@ pub(crate) struct SnapshotStore {
 }
 
 /// A record and the slab a batch must hold while using it.
-pub(crate) struct Lease {
+pub struct Lease {
     pub slot: Slot,
     pub slab: Arc<Slab>,
 }
@@ -415,7 +425,7 @@ impl SnapshotStore {
             states: Pool::new(state),
             indices: Pool::new(index),
             records: Table::new(pages(state).saturating_add(pages(index)))
-                .context("allocate the Host KV record table")?,
+                .ok_or_else(|| Error::other("allocate the Host KV record table"))?,
             cap,
             max_slabs: 2 * (full(state) + full(index)) + SPARE_SLABS as usize,
         })
@@ -523,18 +533,19 @@ impl SnapshotStore {
             None => {
                 // Decide before moving anything: a save that cannot fit changes nothing.
                 let packed = self.states.packed_bytes(states) + self.indices.packed_bytes(pages);
-                ensure!(
-                    packed <= self.cap,
-                    "Host KV prefix RAM limit: {packed} B needed, {} B allowed",
-                    self.cap
-                );
+                if packed > self.cap {
+                    return Err(Error::other(format!(
+                        "Host KV prefix RAM limit: {packed} B needed, {} B allowed",
+                        self.cap
+                    )));
+                }
                 // Often enough by itself, and leaves the most room for packing.
                 self.states.release_empty(states);
                 self.indices.release_empty(pages);
                 self.pack(Kind::State, states, pages)?;
                 self.pack(Kind::Index, states, pages)?;
                 self.growth(states, pages)
-                    .context("Host KV prefix RAM limit after packing")?
+                    .ok_or_else(|| Error::other("Host KV prefix RAM limit after packing"))?
             }
         };
         for (kind, growth) in [(Kind::State, &grow.0), (Kind::Index, &grow.1)] {
@@ -562,10 +573,9 @@ impl SnapshotStore {
     /// Take free pages, lowest first. `reserve` made them available.
     pub fn take(&mut self, kind: Kind, count: usize) -> Result<Vec<Lease>> {
         let pool = self.pool(kind);
-        ensure!(
-            pool.free() >= count,
-            "Host KV reservation is short of pages"
-        );
+        if pool.free() < count {
+            return Err(Error::other("Host KV reservation is short of pages"));
+        }
         let mut leases = Vec::with_capacity(count);
         for slot in pool.take(count) {
             leases.push(pool.lease(slot)?);
@@ -591,7 +601,7 @@ impl SnapshotStore {
         for id in ids {
             let record = self.records.get(&id).filter(|r| r.kind == kind);
             let slot = record
-                .with_context(|| format!("Host KV RAM record {id} is not available"))?
+                .ok_or_else(|| Error::other(format!("Host KV RAM record {id} is not available")))?
                 .slot;
             leases.push(self.pool(kind).lease(slot)?);
         }
@@ -600,14 +610,14 @@ impl SnapshotStore {
 }
 
 /// Slabs still to be allocated, as `(kind, capacity, bytes)`.
-pub(crate) struct Reservation {
+pub struct Reservation {
     pub slabs: Vec<(Kind, usize, usize)>,
 }
 
 #[cfg(test)]
-#[path = "hostkv_snapshot_store_tests.rs"]
+#[path = "store_tests.rs"]
 mod tests;
 
 #[cfg(test)]
-#[path = "hostkv_snapshot_ram_tests.rs"]
+#[path = "ram_tests.rs"]
 mod ram_tests;

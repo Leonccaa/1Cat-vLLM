@@ -4,7 +4,8 @@
 //! allocation arithmetic; this module applies instance-wide budget policy.
 
 use anyhow::{Context, Result, ensure};
-use onecat_hostkv::layout::{BlockBound, Draft, Layout, Limits, MAX_BLOCKS, MAX_BYTES, align_up};
+use onecat_hostkv::layout::{BlockBound, Draft, Layout, Limits, MAX_BLOCKS, MAX_BYTES};
+use onecat_hostkv::store::PageShape;
 use serde::{Deserialize, Serialize};
 
 use crate::{BackendCapabilities, KvCodecKind, SM70ExecutionPlan, VramBudget};
@@ -175,40 +176,6 @@ pub fn probe_hostkv_budget(configured_gib: f64, live_hostkv_bytes: u64) -> Resul
     crate::host_memory::hostkv_available_bytes(cap)
 }
 
-const SNAPSHOT_PAGE_BYTES: u64 = 4096;
-const SNAPSHOT_SLAB_BYTES: u64 = 1 << 20;
-
-/// Packed size of one pageable pool. Match `hostkv_snapshot_store::PageShape`:
-/// use the slab capacity with least padding per record, preferring larger slabs
-/// on ties. Large state records occupy their own slabs.
-struct SnapshotPool {
-    record_bytes: u64,
-    slab_records: u64,
-}
-
-impl SnapshotPool {
-    fn new(record_bytes: u64) -> Self {
-        let rounded = |n| align_up(n * record_bytes, SNAPSHOT_PAGE_BYTES);
-        let max = SNAPSHOT_SLAB_BYTES
-            .checked_div(record_bytes)
-            .unwrap_or(1)
-            .max(1);
-        let slab_records = (1..=max)
-            .min_by(|&a, &b| (rounded(a) * b).cmp(&(rounded(b) * a)).then(b.cmp(&a)))
-            .unwrap_or(1);
-        Self {
-            record_bytes,
-            slab_records,
-        }
-    }
-
-    fn bytes(&self, records: u64) -> u128 {
-        let rounded = |n| u128::from(align_up(n * self.record_bytes, SNAPSHOT_PAGE_BYTES));
-        let full = u128::from(records / self.slab_records);
-        full * rounded(self.slab_records) + rounded(records % self.slab_records)
-    }
-}
-
 /// Native token offsets and dummy index must fit in signed 32-bit fields.
 pub(crate) fn native_blocks(layout: &Layout) -> u64 {
     (i32::MAX as u64 / layout.geometry.page.tokens - 1).min(MAX_BLOCKS)
@@ -289,8 +256,11 @@ impl HostKvBudget {
         // All mapped pages can turn into prefix history, including those that
         // guarantee B. If the active floor already leaves too little for the
         // target ratio, don't reduce B: let the store keep what fits or decline.
-        let state = SnapshotPool::new(checkpoint_bytes);
-        let index = SnapshotPool::new(layout.geometry.index_block_bytes());
+        let state = PageShape::new(usize::try_from(checkpoint_bytes)?, 1)?;
+        let index = PageShape::new(
+            usize::try_from(layout.geometry.index_block_bytes())?,
+            usize::try_from(layout.geometry.layers())?,
+        )?;
         let mut pages = layout.geometry.local_blocks(fitted.blocks);
         let mut high = MAX_BLOCKS;
         while pages < high {
@@ -298,8 +268,8 @@ impl HostKvBudget {
             // KV pages are local to an owner. Every rank stores its index for
             // every global page, regardless of which owner holds the KV.
             let global_pages = candidate * layout.geometry.dcp();
-            let snapshots =
-                state.bytes(global_pages.div_ceil(context_pages)) + index.bytes(global_pages);
+            let snapshots = state.packed_bytes(global_pages.div_ceil(context_pages))
+                + index.packed_bytes(global_pages);
             let host = layout.host(fitted.blocks, candidate)?.total();
             let fits = u128::from(host) + snapshots <= u128::from(share) && {
                 let snapshots = snapshots as u64;

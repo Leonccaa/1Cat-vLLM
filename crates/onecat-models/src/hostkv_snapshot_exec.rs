@@ -237,7 +237,7 @@ impl<D: Dma, S: DerefMut<Target = [u8]> + Send + 'static> Lane<D, S> {
             store.add_slab(kind, capacity, data);
         }
         if let Some(err) = failed {
-            return Err(err);
+            return Err(err.into());
         }
         let states = store.take(Kind::State, job.states.len())?;
         let indices = store.take(Kind::Index, job.indices.len())?;

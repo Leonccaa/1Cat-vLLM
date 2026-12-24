@@ -88,10 +88,6 @@ pub(super) fn configure(
 pub(super) struct Progress {
     io: HistoryIo,
     traffic: Option<TrafficSample>,
-    // Keep one cancellable transfer in each direction. The scheduler holds
-    // the actual references until the final reply, even after cancellation.
-    saving: Option<u64>,
-    restoring: Option<u64>,
 }
 
 impl Progress {
@@ -103,8 +99,6 @@ impl Progress {
         scheduler.hostkv_main_window().map(|_| Self {
             io: HistoryIo::new(workers.to_vec(), Arc::clone(shared)),
             traffic: None,
-            saving: None,
-            restoring: None,
         })
     }
 
@@ -167,11 +161,6 @@ impl Progress {
 
     fn submit(&mut self, batch: HostKvSnapshotBatch) {
         let save = batch.direction == Direction::Save;
-        if save {
-            self.saving = Some(batch.batch_id);
-        } else {
-            self.restoring = Some(batch.batch_id);
-        }
         tracing::debug!(
             batch_id = batch.batch_id,
             save,
@@ -219,26 +208,11 @@ impl Progress {
                 "hostkv_snapshot"
             );
             if let Some(adopted) = scheduler.hostkv_rank_complete(id, rank, save, ok)? {
-                if save {
-                    self.saving = None;
-                } else {
-                    self.restoring = None;
-                }
                 tracing::debug!(batch_id = id, save, adopted, "hostkv_complete");
             }
         }
-        for (pending, save) in [(&mut self.saving, true), (&mut self.restoring, false)] {
-            if let Some(id) = *pending {
-                let cancelled = if save {
-                    scheduler.hostkv_save_cancelled(id)
-                } else {
-                    scheduler.hostkv_restore_cancelled(id)
-                };
-                if cancelled {
-                    self.io.cancel(id);
-                    *pending = None;
-                }
-            }
+        for id in scheduler.hostkv_take_cancellations() {
+            self.io.cancel(id);
         }
         Ok(())
     }

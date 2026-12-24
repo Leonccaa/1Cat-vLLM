@@ -20,7 +20,7 @@ pub const SLAB_META_BYTES: u64 = 512;
 /// Slabs a store may always have, beyond twice the full ones that its cap can hold.
 pub const SPARE_SLABS: u64 = 16;
 /// A full slab of small records is larger than this: twice as many pages never pad more.
-const MIN_FULL_SLAB: u64 = 512 << 10;
+const MIN_FULL_SLAB: u64 = crate::store::SLAB_BYTES as u64 / 2;
 /// Record on a slab page, and one ID on its way to the save thread.
 const RANK_PAGE_BYTES: u64 = 8 + 8;
 /// Retired IDs: a doubling `Vec` while it moves, and the copy that all ranks share.
@@ -37,7 +37,7 @@ const SHARED_TRANSFER_BYTES: u64 = 192;
 const RANK_FIXED_BYTES: u64 = 1 << 20;
 
 /// The payload cap counts whole pages of this size.
-const GRANULE: u64 = 4096;
+const GRANULE: u64 = crate::store::HOST_PAGE_BYTES as u64;
 
 const fn slots(capacity: usize) -> usize {
     // One in five stays empty, and at least one, which ends every probe.

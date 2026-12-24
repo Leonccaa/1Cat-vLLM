@@ -161,6 +161,12 @@ impl super::ContinuousScheduler {
         self.hostkv_poll_save_cancellations();
     }
 
+    pub(crate) fn hostkv_take_cancellations(&mut self) -> impl Iterator<Item = u64> + '_ {
+        self.hostkv
+            .iter_mut()
+            .flat_map(|s| s.history.take_cancellations())
+    }
+
     pub(crate) fn hostkv_retired(&mut self) -> Vec<u64> {
         let Some(s) = &mut self.hostkv else {
             return Vec::new();
