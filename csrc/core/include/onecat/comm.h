@@ -178,6 +178,15 @@ typedef struct OnecatCommSandwichNormDesc {
 OnecatStatus onecat_comm_1stage_push_sandwich_norm_fp16(
     OnecatComm comm, const OnecatCommSandwichNormDesc* desc, OnecatStream stream);
 
+// The same step for prompts of any length (full-mesh NVLink, 2 or 4 ranks):
+// every rank reads the peers' partial sums of its own ceil(num_tokens / ranks)
+// rows straight out of their `hidden_inout`, finishes them and writes them into
+// all ranks' `hidden_inout`. Only its own rows of `residual_inout` are updated;
+// `hidden_inout` must be the same buffer of a rank whenever its address is.
+// `k16_output` and `recv_only` are not supported.
+OnecatStatus onecat_comm_prefill_sandwich_norm_fp16(
+    OnecatComm comm, const OnecatCommSandwichNormDesc* desc, OnecatStream stream);
+
 // 1-stage zero-barrier sentinel-push AllReduce + multi-stream wide residual
 // write + optional dual-read RMSNorm (FP16).
 typedef struct OnecatCommWideResDesc {

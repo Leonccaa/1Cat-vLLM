@@ -109,6 +109,7 @@ pub(super) struct LookaheadPlan {
 
 pub(super) struct StepDispatch {
     pub(super) input: StepInput,
+    pub(super) next_tokens: Vec<i32>,
     pub(super) graph_bucket: Option<usize>,
     pub(super) lookahead: Option<LookaheadPlan>,
     pub(super) sampling: Vec<SamplingParams>,

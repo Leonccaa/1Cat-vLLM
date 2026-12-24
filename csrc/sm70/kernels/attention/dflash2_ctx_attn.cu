@@ -20,11 +20,7 @@ namespace {
 constexpr int kDfGqaDim = 128;
 constexpr int kDfGqaTileK = 16;
 constexpr int kDfGqaSmemLd = 136;
-constexpr int kDfGqaMaxGroups = 1024;
 constexpr int kDfGqaMaxSplits = 80;
-
-__device__ unsigned g_dflash2_gqa_done[kDfGqaMaxGroups];
-__device__ unsigned g_dflash2_gqa_h1_done[kDfGqaMaxGroups];
 
 __device__ __forceinline__ void df_bar_sync_wp64(int wp) {
   switch (wp) {
@@ -77,6 +73,8 @@ struct DfPagedGqaM8Args {
   __half* out;
   __half* ws_o;
   float2* ws_ml;
+  unsigned* done;  // split-K arrival counters of the caller (zero on entry,
+                   // zero again on exit)
   int64_t sq_tok, sq_head, so_tok, so_head;
   int64_t sk_block, sk_tok, sk_head, sv_block, sv_tok, sv_head;
   int32_t bt_stride, bt_cols;
@@ -555,14 +553,13 @@ __global__ __launch_bounds__(128, 4) void dflash2_paged_gqa_m8_h1_kt16_w4_kernel
   __syncthreads();
 
   if (tid == 0) {
-    const unsigned prev =
-        df_atomic_add_acq_rel_gpu(&g_dflash2_gqa_h1_done[group_idx], 1u);
+    const unsigned prev = df_atomic_add_acq_rel_gpu(&a.done[group_idx], 1u);
     const bool last = (prev == static_cast<unsigned>(active_splits - 1));
     s_is_last = last;
     if (last) {
       asm volatile("st.global.cg.u32 [%0], 0;"
                    :
-                   : "l"(&g_dflash2_gqa_h1_done[group_idx])
+                   : "l"(&a.done[group_idx])
                    : "memory");
     }
   }
@@ -989,13 +986,12 @@ __global__ __launch_bounds__(256, 2) void dflash2_paged_gqa_m8_g4_kt16_w8_kernel
   __syncthreads();
   const int32_t kv_group_idx = req * (a.Hq >> 2) + qgrp;
   if (tid == 0) {
-    const unsigned prev =
-        df_atomic_add_acq_rel_gpu(&g_dflash2_gqa_done[kv_group_idx], 1u);
+    const unsigned prev = df_atomic_add_acq_rel_gpu(&a.done[kv_group_idx], 1u);
     s_is_last = (prev == static_cast<unsigned>(active_splits - 1));
     if (s_is_last) {
       asm volatile("st.global.cg.u32 [%0], 0;"
                    :
-                   : "l"(&g_dflash2_gqa_done[kv_group_idx])
+                   : "l"(&a.done[kv_group_idx])
                    : "memory");
     }
   }
@@ -1209,10 +1205,12 @@ OnecatStatus onecat_spec_paged_gqa_fp16(const OnecatSpecPagedGqaDesc* desc,
   if (desc->q == nullptr || desc->k_cache == nullptr ||
       desc->v_cache == nullptr || desc->block_table == nullptr ||
       desc->seq_lens == nullptr || desc->output == nullptr ||
-      desc->workspace == nullptr || num_seqs < 0 || num_q_heads <= 0 ||
-      num_kv_heads <= 0 || (num_q_heads % num_kv_heads) != 0 ||
-      (num_q_heads & 3) != 0 || ((num_q_heads / num_kv_heads) & 3) != 0 ||
-      block_size <= 0 || num_seqs * (num_q_heads >> 2) > kDfGqaMaxGroups) {
+      desc->workspace == nullptr || desc->split_counters == nullptr ||
+      num_seqs < 0 || num_q_heads <= 0 || num_kv_heads <= 0 ||
+      (num_q_heads % num_kv_heads) != 0 || (num_q_heads & 3) != 0 ||
+      ((num_q_heads / num_kv_heads) & 3) != 0 || block_size <= 0 ||
+      static_cast<int64_t>(desc->split_counter_slots) <
+          static_cast<int64_t>(num_seqs) * num_q_heads) {
     onecat::detail::set_last_error(
         "onecat_spec_paged_gqa_fp16: invalid arguments");
     return ONECAT_ERR_INVALID_ARG;
@@ -1233,9 +1231,7 @@ OnecatStatus onecat_spec_paged_gqa_fp16(const OnecatSpecPagedGqaDesc* desc,
           : max_kv_cap;
   // Switch to G=4 when effective KV span > 16384 (4x less KV traffic at long
   // context) or when num_seqs > 2.
-  const bool use_h1 =
-      (num_seqs <= 2 && num_seqs * num_q_heads <= kDfGqaMaxGroups &&
-       eff_kv_span <= 16384);
+  const bool use_h1 = (num_seqs <= 2 && eff_kv_span <= 16384);
   {
     static onecat::sm70::FuncAttrOnce h1_carveout;
     static onecat::sm70::FuncAttrOnce g4_carveout;
@@ -1297,6 +1293,7 @@ OnecatStatus onecat_spec_paged_gqa_fp16(const OnecatSpecPagedGqaDesc* desc,
   a.out = static_cast<__half*>(desc->output);
   a.ws_o = reinterpret_cast<__half*>(ws_base);
   a.ws_ml = reinterpret_cast<float2*>(ws_base + ws_o_bytes);
+  a.done = desc->split_counters;
   a.sq_head = kDfGqaDim;
   a.sq_tok = static_cast<int64_t>(num_q_heads) * kDfGqaDim;
   a.so_head = kDfGqaDim;

@@ -2581,6 +2581,8 @@ pub struct OnecatSpecPagedGqaDesc {
     pub output: *mut c_void,
     pub workspace: *mut c_void,
     pub workspace_bytes: usize,
+    pub split_counters: *mut u32,
+    pub split_counter_slots: i32,
     pub num_seqs: i32,
     pub max_blocks_per_seq: i32,
     pub num_q_heads: i32,
@@ -2602,6 +2604,8 @@ impl Default for OnecatSpecPagedGqaDesc {
             output: std::ptr::null_mut(),
             workspace: std::ptr::null_mut(),
             workspace_bytes: 0,
+            split_counters: std::ptr::null_mut(),
+            split_counter_slots: 0,
             num_seqs: 0,
             max_blocks_per_seq: 0,
             num_q_heads: 0,
@@ -6558,6 +6562,11 @@ crate::onecat_ffi_dispatch! {
         stream: OnecatStream,
     ) -> OnecatStatus;
     pub fn onecat_comm_1stage_push_sandwich_norm_fp16(
+        comm: OnecatComm,
+        desc: *const OnecatCommSandwichNormDesc,
+        stream: OnecatStream,
+    ) -> OnecatStatus;
+    pub fn onecat_comm_prefill_sandwich_norm_fp16(
         comm: OnecatComm,
         desc: *const OnecatCommSandwichNormDesc,
         stream: OnecatStream,

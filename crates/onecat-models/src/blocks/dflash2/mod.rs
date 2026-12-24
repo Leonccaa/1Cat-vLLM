@@ -410,6 +410,10 @@ pub struct SharedDFlash2Engine {
     pub d_draft_row_scales: DeviceBuffer,
     /// Caller-owned scratch of the SwiGLU (`ops_spec::silu_mul_scratch_bytes`).
     pub d_draft_silu_scratch: DeviceBuffer,
+    /// Split-K arrival counters of the draft attention (zero at allocation, restored to zero by
+    /// every launch), one per query head of the largest batch.
+    pub d_draft_attn_split_counters: DeviceBuffer,
+    pub attn_split_counter_slots: i32,
     pub d_draft_hidden: DeviceBuffer,
     pub d_draft_conv_delta: DeviceBuffer,
     pub d_draft_conv_out: DeviceBuffer,
@@ -591,6 +595,19 @@ mod spec_graph_tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn spec_paged_gqa_takes_shapes_up_to_1024_head_groups() {
+        use super::forward::spec_paged_gqa_takes;
+        // 128 sequences x 32 query heads = 1024 groups of four; one more sequence is above.
+        assert!(spec_paged_gqa_takes(128, 8, 128, 32, 8));
+        assert!(!spec_paged_gqa_takes(129, 8, 128, 32, 8));
+        assert!(spec_paged_gqa_takes(512, 8, 128, 8, 2));
+        assert!(!spec_paged_gqa_takes(513, 8, 128, 8, 2));
+        assert!(!spec_paged_gqa_takes(1, 7, 128, 32, 8));
+        assert!(!spec_paged_gqa_takes(1, 8, 64, 32, 8));
+        assert!(!spec_paged_gqa_takes(1, 8, 128, 32, 16));
     }
 
     #[test]

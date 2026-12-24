@@ -161,6 +161,9 @@ pub struct ScheduledSeqMeta {
 
 pub struct ScheduledStep {
     pub input: StepInput,
+    /// Prompt tokens after those of `input` for its first sequence, if its prompt goes on: what
+    /// the next step most likely starts with.
+    pub next_tokens: Vec<i32>,
     pub seqs: Vec<ScheduledSeqMeta>,
     pub penalty_csr: Option<Arc<PenaltyHistoryCsr>>,
     /// `(src_prefix_gdn_slot, dst_active_gdn_slot)` async D2D copies run BEFORE forward.

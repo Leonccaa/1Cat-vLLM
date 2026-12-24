@@ -399,6 +399,18 @@ pub fn push_1stage_sandwich_norm_fp16(
     Ok(())
 }
 
+/// The sandwich norm for prompts of any length over full-mesh NVLink: a rank finishes its own
+/// `ceil(num_tokens / ranks)` rows for all ranks and updates `residual_inout` in these rows only.
+#[inline]
+pub fn prefill_sandwich_norm_fp16(
+    comm: &Comm,
+    desc: &OnecatCommSandwichNormDesc,
+    stream: OnecatStream,
+) -> Result<()> {
+    check(unsafe { ffi::onecat_comm_prefill_sandwich_norm_fp16(comm.raw(), desc, stream) })?;
+    Ok(())
+}
+
 #[inline]
 pub fn push_1stage_wide_res_rmsnorm_fp16(
     comm: &Comm,

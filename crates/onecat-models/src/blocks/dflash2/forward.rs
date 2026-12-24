@@ -35,6 +35,30 @@ use super::{DFlash2DraftHeadMode, SharedDFlash2Engine};
 /// `spec_paged_gqa_fp16`'s H=1 path (which reads KV 4x for `num_seqs <= 2`).
 pub const DFLASH2_G4_LONG_CTX_THRESHOLD: i32 = 16_384;
 
+/// Head groups (sequences x query heads / 4) up to which the drafter attention takes
+/// `spec_paged_gqa_fp16`. Above it `paged_attention` is faster: `spec_paged_gqa_fp16` took 1.03 to
+/// 1.15 (V100) and 1.14 to 1.17 (RTX 8000) of its time at 1040 to 2048 head groups.
+pub const DFLASH2_SPEC_GQA_MAX_HEAD_GROUPS: i32 = 1024;
+
+/// Calls `spec_paged_gqa_fp16` takes: eight query rows per sequence, head_dim 128, query heads in
+/// groups of four per KV head, at most `DFLASH2_SPEC_GQA_MAX_HEAD_GROUPS` head groups. Both
+/// DFlash2 engines route by it.
+pub(crate) fn spec_paged_gqa_takes(
+    num_seqs: i32,
+    k1: usize,
+    head_dim: i32,
+    q_heads: i32,
+    kv_heads: i32,
+) -> bool {
+    k1 == 8
+        && head_dim == 128
+        && (q_heads & 3) == 0
+        && kv_heads > 0
+        && (q_heads % kv_heads) == 0
+        && ((q_heads / kv_heads) & 3) == 0
+        && num_seqs * (q_heads >> 2) <= DFLASH2_SPEC_GQA_MAX_HEAD_GROUPS
+}
+
 pub(crate) const DFLASH_SM70_GATE_UP_INPUT_SCALE: f32 = 32.0;
 pub(crate) const DFLASH_SM70_WIDE_OUTPUT_SCALE: f32 = 256.0;
 
@@ -125,13 +149,13 @@ impl SharedDFlash2Engine {
         };
         let prefer_g4_long_ctx = num_seqs <= 2 && effective_ctx_len > DFLASH2_G4_LONG_CTX_THRESHOLD;
         let use_spec_paged_gqa = sh.kv_codec == OnecatKvCodec::ONECAT_KV_FP16
-            && k1 == 8
-            && sh.head_dim == 128
-            && (sh.local_q_heads & 3) == 0
-            && sh.local_kv_heads > 0
-            && (sh.local_q_heads % sh.local_kv_heads) == 0
-            && ((sh.local_q_heads / sh.local_kv_heads) & 3) == 0
-            && num_seqs * (sh.local_q_heads >> 2) <= 1024
+            && spec_paged_gqa_takes(
+                num_seqs,
+                k1,
+                sh.head_dim,
+                sh.local_q_heads,
+                sh.local_kv_heads,
+            )
             && !prefer_g4_long_ctx;
         let conv_side1_bytes = (sh.conv_taps as usize) * (h as usize) * 2;
 
@@ -230,6 +254,8 @@ impl SharedDFlash2Engine {
                         output: self.d_draft_attn_out.as_mut_ptr(),
                         workspace: ws_ptr.as_mut_ptr(),
                         workspace_bytes: ws_bytes,
+                        split_counters: self.d_draft_attn_split_counters.as_mut_ptr().cast(),
+                        split_counter_slots: self.attn_split_counter_slots,
                         num_seqs,
                         max_blocks_per_seq,
                         num_q_heads: sh.local_q_heads,

@@ -20,6 +20,7 @@ use onecat_ops::{
 
 use crate::LinearWeight;
 use crate::blocks::dflash2::forward as shared;
+use crate::blocks::dflash2::forward::spec_paged_gqa_takes;
 use crate::blocks::require_comm;
 
 use super::Qwen4MoeRank;
@@ -328,12 +329,7 @@ impl Qwen4MoeRank {
             // Sliding-window paged attention honoring `s.is_causal` from `dflash2.config_meta`.
             // FP8/INT8 quantized KV codecs take the unified `paged_attention` path with scale pointers.
             if !kv_codec_kind.has_scales()
-                && k1 == 8
-                && s.head_dim == 128
-                && (s.local_q_heads & 3) == 0
-                && s.local_kv_heads > 0
-                && (s.local_q_heads % s.local_kv_heads) == 0
-                && ((s.local_q_heads / s.local_kv_heads) & 3) == 0
+                && spec_paged_gqa_takes(num_seqs, k1, s.head_dim, s.local_q_heads, s.local_kv_heads)
             {
                 ops_attn::spec_paged_gqa_fp16(
                     &OnecatSpecPagedGqaDesc {
@@ -345,6 +341,8 @@ impl Qwen4MoeRank {
                         output: df.d_draft_attn_out.as_mut_ptr(),
                         workspace: ws_ptr.as_mut_ptr(),
                         workspace_bytes: ws_bytes,
+                        split_counters: df.d_draft_attn_split_counters.as_mut_ptr().cast(),
+                        split_counter_slots: df.attn_split_counter_slots,
                         num_seqs,
                         max_blocks_per_seq,
                         num_q_heads: s.local_q_heads,

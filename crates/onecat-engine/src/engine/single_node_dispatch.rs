@@ -374,6 +374,7 @@ pub(super) fn dispatch_work(
             let step_tokens = inp.num_tokens.max(0) as usize;
             let dispatch = Arc::new(StepDispatch {
                 input: scheduled.input.clone(),
+                next_tokens: scheduled.next_tokens.clone(),
                 graph_bucket,
                 lookahead,
                 sampling,

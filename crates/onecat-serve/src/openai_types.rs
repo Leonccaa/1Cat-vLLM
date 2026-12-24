@@ -292,39 +292,9 @@ pub use crate::openai::openai_prompt::{
 };
 pub(crate) use crate::openai::openai_prompt::{openai_error, openai_stream_eof_error};
 
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
-pub struct Usage {
-    pub prompt_tokens: usize,
-    pub completion_tokens: usize,
-    pub total_tokens: usize,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub prompt_tokens_details: Option<PromptTokensDetails>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub timings: Option<UsageTimings>,
-}
-
-impl Usage {
-    pub fn with_cache(
-        prompt_tokens: usize,
-        cached_tokens: usize,
-        completion_tokens: usize,
-    ) -> Self {
-        Self {
-            prompt_tokens,
-            completion_tokens,
-            total_tokens: prompt_tokens + completion_tokens,
-            prompt_tokens_details: Some(PromptTokensDetails {
-                cached_tokens: cached_tokens.min(prompt_tokens),
-            }),
-            timings: None,
-        }
-    }
-
-    pub fn with_timings(mut self, timings: Option<UsageTimings>) -> Self {
-        self.timings = timings;
-        self
-    }
-}
+#[path = "openai_usage.rs"]
+mod openai_usage;
+pub use openai_usage::Usage;
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct OpenAiFunctionCall {

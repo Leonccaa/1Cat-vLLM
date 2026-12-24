@@ -654,6 +654,7 @@ fn execute_rank_step(
         if needs_mtp_prefill_sync {
             run_mtp_prefill_sync(ctx, st, step, &dummy_tokens, save_after_mtp, stream)?;
         }
+        st.runner.prepare_ahead(&step.input, &step.next_tokens)?;
         stream_sync(stream)?;
         return Ok(WorkerResult::Tokens {
             tokens: if ctx.rank == 0 {

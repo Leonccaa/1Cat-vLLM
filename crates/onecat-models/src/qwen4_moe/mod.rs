@@ -30,6 +30,7 @@ mod mtp_sync;
 mod mtp_weights;
 mod pack;
 mod ple;
+mod ple_batch;
 mod ple_conv;
 mod ple_lock;
 mod ple_prefetch;

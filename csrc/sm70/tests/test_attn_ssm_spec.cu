@@ -5100,6 +5100,12 @@ bool test_qsa_batched_b1_to_16_and_dflash_g4(OnecatSession sess,
     gd.output = d_out.ptr;
     gd.workspace = d_ws.ptr;
     gd.workspace_bytes = d_ws.count;
+    DevBuf<uint32_t> d_split_counters(sess, kB * kDFQ);
+    CHECK_OK(onecat_memset_async(d_split_counters.ptr, 0,
+                                 d_split_counters.count * sizeof(uint32_t),
+                                 st));
+    gd.split_counters = d_split_counters.ptr;
+    gd.split_counter_slots = static_cast<int32_t>(d_split_counters.count);
     gd.num_seqs = kB;
     gd.max_blocks_per_seq = kMaxBlk;
     gd.num_q_heads = kDFQ;

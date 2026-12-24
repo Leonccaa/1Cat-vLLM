@@ -134,3 +134,22 @@ fn pp_concurrent_long_prompts_stream_full_body_waves_then_finish_together() {
     assert_eq!(intermediate_steps, 7);
     assert_eq!(finishing_steps, 1);
 }
+
+#[test]
+fn a_prompt_chunk_names_the_tokens_of_the_chunk_after_it() {
+    let kv = PagedKvPool::new(256, 16, false);
+    let mut sched = ContinuousScheduler::new(kv, 16, 4, 32, 256, false, 3, 4, vec![63]);
+    let (req, _rx) = make_req(1, 70);
+    let mut expected = req.prompt_tokens[..32].to_vec();
+    sched.enqueue(req);
+
+    for named in [32, 6, 0] {
+        let ScheduledWork::Standard(step) = sched.schedule_next().unwrap() else {
+            panic!("expected a prompt chunk");
+        };
+        assert_eq!(step.input.token_ids, expected);
+        assert_eq!(step.next_tokens.len(), named);
+        expected.clone_from(&step.next_tokens);
+        let _ = sched.commit_step_fast(&step, &[0]);
+    }
+}

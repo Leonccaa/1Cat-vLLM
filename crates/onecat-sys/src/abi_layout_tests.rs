@@ -1319,6 +1319,16 @@ const EXPECTED_LAYOUT: &[(&str, Option<&str>, usize)] = &[
     ),
     (
         "OnecatSpecPagedGqaDesc",
+        Some("split_counters"),
+        offset_of!(ffi::OnecatSpecPagedGqaDesc, split_counters),
+    ),
+    (
+        "OnecatSpecPagedGqaDesc",
+        Some("split_counter_slots"),
+        offset_of!(ffi::OnecatSpecPagedGqaDesc, split_counter_slots),
+    ),
+    (
+        "OnecatSpecPagedGqaDesc",
         Some("num_seqs"),
         offset_of!(ffi::OnecatSpecPagedGqaDesc, num_seqs),
     ),

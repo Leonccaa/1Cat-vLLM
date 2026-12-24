@@ -171,6 +171,13 @@ pub trait ModelRunner: Send {
         Ok(())
     }
 
+    /// Called once the passes of prompt step `input` are launched, with the prompt tokens that most
+    /// likely follow those of its first sequence: time to prepare host data for them while the GPU
+    /// works. The next step may still bring other tokens.
+    fn prepare_ahead(&mut self, _input: &StepInput, _next: &[i32]) -> Result<()> {
+        Ok(())
+    }
+
     /// Saves recurrent states from active slots into dedicated prefix-snapshot slots
     /// `(src_active_log, dst_prefix)` via async D2D copies AFTER forward completes.
     fn save_gdn_states(&mut self, _copies: &[(i32, i32)], _stream: OnecatStream) -> Result<()> {

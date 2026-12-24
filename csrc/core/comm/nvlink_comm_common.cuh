@@ -1149,6 +1149,7 @@ void preload_comm_allreduce_module(int world_size);
 void preload_comm_fused_norm_module(int world_size);
 void preload_comm_direct_push_module(int world_size);
 void preload_comm_sandwich_norm_module(int world_size);
+void preload_comm_prefill_sandwich_module(int world_size);
 void preload_comm_bridge8_module();
 
 // Dual-island 8-GPU NVLink bridge collectives (implemented in nvlink_bridge8.cu).

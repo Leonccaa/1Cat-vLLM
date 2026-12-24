@@ -160,6 +160,7 @@ constexpr OnecatAbiLayoutEntry kAbiLayoutTable[] = {
     ONECAT_ABI_FIELD(OnecatSpecPagedGqaDesc, v_cache), ONECAT_ABI_FIELD(OnecatSpecPagedGqaDesc, block_table),
     ONECAT_ABI_FIELD(OnecatSpecPagedGqaDesc, seq_lens), ONECAT_ABI_FIELD(OnecatSpecPagedGqaDesc, output),
     ONECAT_ABI_FIELD(OnecatSpecPagedGqaDesc, workspace), ONECAT_ABI_FIELD(OnecatSpecPagedGqaDesc, workspace_bytes),
+    ONECAT_ABI_FIELD(OnecatSpecPagedGqaDesc, split_counters), ONECAT_ABI_FIELD(OnecatSpecPagedGqaDesc, split_counter_slots),
     ONECAT_ABI_FIELD(OnecatSpecPagedGqaDesc, num_seqs), ONECAT_ABI_FIELD(OnecatSpecPagedGqaDesc, max_blocks_per_seq),
     ONECAT_ABI_FIELD(OnecatSpecPagedGqaDesc, num_q_heads), ONECAT_ABI_FIELD(OnecatSpecPagedGqaDesc, num_kv_heads),
     ONECAT_ABI_FIELD(OnecatSpecPagedGqaDesc, block_size), ONECAT_ABI_FIELD(OnecatSpecPagedGqaDesc, sliding_window),
