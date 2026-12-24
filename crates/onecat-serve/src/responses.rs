@@ -7,13 +7,18 @@ use std::time::Instant;
 
 use crate::json_extract::ApiJson;
 use axum::extract::State;
-use axum::http::{HeaderMap, StatusCode};
+use axum::http::{HeaderMap, HeaderName, HeaderValue, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::{Extension, Json};
 use onecat_engine::FinishReason;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use uuid::Uuid;
+
+/// Emitted on `/v1/responses` replies so multi-worker routers pin follow-up `previous_response_id`
+/// turns to the owning worker immediately from response headers without buffering SSE streams.
+pub(crate) static X_ONECAT_RESPONSE_ID: HeaderName =
+    HeaderName::from_static("x-onecat-response-id");
 
 #[path = "responses_store.rs"]
 pub(crate) mod responses_store;
@@ -562,7 +567,7 @@ pub async fn responses_handler(
                 .with_items(storable_items)
         });
         let driver = ResponsesStreamDriver::new(
-            resp_id,
+            resp_id.clone(),
             model,
             created_at,
             prompt_len,
@@ -577,7 +582,7 @@ pub async fn responses_handler(
         .with_previous_response_id(resolved_prev_id)
         .with_store(should_store)
         .with_strict_constraint(constraint);
-        return stream_responses_sse(
+        let mut resp = stream_responses_sse(
             handle,
             guard,
             driver,
@@ -588,6 +593,10 @@ pub async fn responses_handler(
             span,
             store_commit,
         );
+        if should_store && let Ok(hv) = HeaderValue::from_str(&resp_id) {
+            resp.headers_mut().insert(X_ONECAT_RESPONSE_ID.clone(), hv);
+        }
+        return resp;
     }
 
     let (guard, collected) = match collect_responses_nonstream_with_progress(
@@ -654,6 +663,7 @@ pub async fn responses_handler(
         completion_tokens,
     );
     body.previous_response_id = resolved_prev_id;
+    let resp_id_hdr = resp_id.clone();
     let commit = should_store.then(|| {
         ResponseStoreCommit::new(scope, resp_id, conversation_turns).with_items(storable_items)
     });
@@ -666,7 +676,11 @@ pub async fn responses_handler(
             }
         };
     guard.finish_ok();
-    Json(body).into_response()
+    let mut resp = Json(body).into_response();
+    if should_store && let Ok(hv) = HeaderValue::from_str(&resp_id_hdr) {
+        resp.headers_mut().insert(X_ONECAT_RESPONSE_ID.clone(), hv);
+    }
+    resp
 }
 
 #[cfg(test)]

@@ -60,6 +60,15 @@ impl Registry {
     pub(super) fn is_empty(&self) -> bool {
         self.0.read().entries.is_empty()
     }
+
+    pub(super) fn prefix_seeds(&self) -> std::collections::HashMap<String, u64> {
+        self.0
+            .read()
+            .entries
+            .iter()
+            .map(|(name, res)| (name.clone(), res.cache_id))
+            .collect()
+    }
     pub(super) fn owns(&self, a: &LoraAdapter) -> bool {
         self.0
             .read()

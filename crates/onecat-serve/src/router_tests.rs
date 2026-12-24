@@ -162,6 +162,7 @@ fn test_radix_digest_eliminates_eviction_drift_misrouting() {
             l1_blocks: 32,
             l2_blocks: 0,
             hot_hashes: vec![0xDEAD_BEEF],
+            ..Default::default()
         },
     );
     router.apply_worker_radix_digest(
@@ -173,6 +174,7 @@ fn test_radix_digest_eliminates_eviction_drift_misrouting() {
             l1_blocks: 16,
             l2_blocks: 64,
             hot_hashes: chunks.clone(),
+            ..Default::default()
         },
     );
 
@@ -193,6 +195,7 @@ fn test_radix_digest_eliminates_eviction_drift_misrouting() {
             l1_blocks: 16,
             l2_blocks: 0,
             hot_hashes: Vec::new(),
+            ..Default::default()
         },
     );
     router.apply_worker_radix_digest(
@@ -204,6 +207,7 @@ fn test_radix_digest_eliminates_eviction_drift_misrouting() {
             l1_blocks: 0,
             l2_blocks: 48,
             hot_hashes: chunks.clone(),
+            ..Default::default()
         },
     );
     let sel2 = router.select_worker(&chunks, &[]).unwrap();
@@ -274,6 +278,7 @@ fn test_router_tokenizer_mode_matches_radix_cache_and_routes_warm_worker() {
             l1_blocks: 0,
             l2_blocks: 0,
             hot_hashes: Vec::new(),
+            ..Default::default()
         },
     );
     router.apply_worker_radix_digest(
@@ -285,6 +290,7 @@ fn test_router_tokenizer_mode_matches_radix_cache_and_routes_warm_worker() {
             l1_blocks: 2,
             l2_blocks: 4,
             hot_hashes,
+            ..Default::default()
         },
     );
 
@@ -326,6 +332,7 @@ fn test_router_without_tokenizer_preserves_byte_trie_on_token_chain_digest() {
             l1_blocks: 24,
             l2_blocks: 64,
             hot_hashes: vec![0x1111, 0x2222],
+            ..Default::default()
         },
     );
 
@@ -365,6 +372,7 @@ async fn test_radix_digest_http_heartbeat_reroutes_after_worker_eviction() {
         l1_blocks: 12,
         l2_blocks: 20,
         hot_hashes: chunks.clone(),
+        ..Default::default()
     }));
     let d1 = Arc::new(Mutex::new(RadixDigestResponse {
         worker_id: "w1".to_string(),
@@ -373,6 +381,7 @@ async fn test_radix_digest_http_heartbeat_reroutes_after_worker_eviction() {
         l1_blocks: 4,
         l2_blocks: 0,
         hot_hashes: Vec::new(),
+        ..Default::default()
     }));
 
     let l0 = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -677,6 +686,7 @@ fn router_chat_template_token_chain_deepest_match_and_sticky_session_spillover()
             l1_blocks: worker_hashes.len(),
             l2_blocks: 0,
             hot_hashes: vec![*worker_hashes.last().unwrap()],
+            ..Default::default()
         },
     );
     let aligned_hashes = router.extract_request_hashes(&raw_body);

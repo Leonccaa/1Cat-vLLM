@@ -296,6 +296,9 @@ pub(crate) fn prepare_chat_prompt(
     let has_tools = tools_slice.is_some_and(|t| !t.is_empty());
     let parse_tools = has_tools && tool_choice != ToolChoice::None;
 
+    if input.messages.is_empty() {
+        return Err("messages must not be empty".to_string());
+    }
     let mut tmpl_msgs = ChatMessage::try_into_template_messages(input.messages)?;
     validate_tool_result_references(&tmpl_msgs)?;
     if let Some(ref c) = constraint {

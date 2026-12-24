@@ -39,6 +39,7 @@ fn test_kv_load_aware_spillover_and_healthy_prefix_affinity() {
             l1_blocks: 16,
             l2_blocks: 32,
             hot_hashes: chunks.clone(),
+            ..Default::default()
         },
     );
     router.apply_worker_radix_digest(
@@ -50,6 +51,7 @@ fn test_kv_load_aware_spillover_and_healthy_prefix_affinity() {
             l1_blocks: 4,
             l2_blocks: 0,
             hot_hashes: Vec::new(),
+            ..Default::default()
         },
     );
 
@@ -142,6 +144,7 @@ async fn test_live_status_telemetry_polling_drives_kv_spillover() {
                             l1_blocks: 10,
                             l2_blocks: 20,
                             hot_hashes: h,
+                            ..Default::default()
                         })
                     }
                 }),
@@ -181,6 +184,7 @@ async fn test_live_status_telemetry_polling_drives_kv_spillover() {
                         l1_blocks: 2,
                         l2_blocks: 0,
                         hot_hashes: Vec::new(),
+                        ..Default::default()
                     })
                 }),
             )

@@ -32,9 +32,14 @@ use uuid::Uuid;
 use crate::openai_types::openai_error;
 use crate::ops_middleware::{DEFAULT_DRAIN_TIMEOUT_SECS, X_REQUEST_ID, validate_api_key_headers};
 use crate::pd_api::{X_ONECAT_PD_DECODE, X_ONECAT_PD_PREFILL};
+use crate::responses::X_ONECAT_RESPONSE_ID;
 use crate::router::{
     PrefixAwareRouter, RadixDigestResponse, RouterConfig, WorkerInflightGuard,
     spawn_radix_digest_heartbeat,
+};
+use crate::router_hash::RoutingRequestPlan;
+use crate::router_proxy::{
+    classify_upstream_503, forward_proxy_headers, record_response_id_affinity,
 };
 
 /// Dual-pool PD disaggregated router unifying `M` Prefill clusters and `N` Decode clusters.
@@ -477,14 +482,18 @@ async fn proxy_pd_post(state: Arc<PdDisaggRouter>, req: Request, is_inference: b
         }
     };
 
-    let chunks = if is_inference {
-        state.decode.extract_request_hashes(&body_bytes)
+    let plan = if is_inference {
+        state.decode.prepare_routing_plan(&headers, &body_bytes)
     } else {
-        Vec::new()
+        RoutingRequestPlan::default()
     };
 
     let selected_prefill = if is_inference {
-        match state.prefill.select_worker(&chunks, &[]) {
+        let mut p_plan = plan.clone();
+        if let Some(ref mut sk) = p_plan.session {
+            sk.stateful = false;
+        }
+        match state.prefill.select_worker_for_plan(&p_plan, &[]) {
             Some(sel) => Some(sel),
             None => {
                 state.prefill.record_rejected_503();
@@ -500,69 +509,78 @@ async fn proxy_pd_post(state: Arc<PdDisaggRouter>, req: Request, is_inference: b
     };
 
     let mut excluded_decode: Vec<String> = Vec::new();
-    let max_attempts = state.decode.worker_count().clamp(1, 3);
+    let mut last_capacity_503: Option<(Option<HeaderValue>, Bytes)> = None;
+    let max_attempts = state.decode.worker_count().clamp(1, 8);
     let timeout = Duration::from_secs(state.config.request_timeout_secs.max(1));
 
     for _ in 0..max_attempts {
-        let Some(sel_decode) = state
-            .decode
-            .select_worker_excluding_urls(&chunks, &excluded_decode)
-        else {
+        let Some(sel_decode) = state.decode.select_worker_for_plan(&plan, &excluded_decode) else {
             break;
         };
         let target = format!("{}{}", sel_decode.guard.worker_url(), path_q);
-        let mut rb = state
-            .decode
-            .client()
-            .post(&target)
-            .header(header::CONTENT_TYPE, "application/json")
-            .body(body_bytes.clone());
-        let prefill_url_opt = selected_prefill
-            .as_ref()
-            .map(|p| p.guard.worker_url().to_string());
-        if let Some(ref p_url) = prefill_url_opt {
-            rb = rb.header(X_ONECAT_PD_PREFILL.clone(), p_url.as_str());
-        }
-        let api_key_hdr = headers.get("x-api-key");
-        if let Some(auth) = headers.get(header::AUTHORIZATION) {
-            rb = rb.header(header::AUTHORIZATION, auth.clone());
-        } else if api_key_hdr.is_none()
-            && let Some(ref k) = state.config.api_key
-        {
-            rb = rb.bearer_auth(k);
-        }
-        if let Some(ak) = api_key_hdr {
-            rb = rb.header("x-api-key", ak.clone());
-        }
-        if let Some(rid) = headers.get(&X_REQUEST_ID) {
-            rb = rb.header(X_REQUEST_ID.clone(), rid.clone());
+        let mut rb = forward_proxy_headers(
+            state
+                .decode
+                .client()
+                .post(&target)
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(body_bytes.clone()),
+            &headers,
+            state.config.api_key.as_deref(),
+        );
+        if let Some(ref p) = selected_prefill {
+            rb = rb.header(X_ONECAT_PD_PREFILL.clone(), p.guard.worker_url());
         }
 
         match tokio::time::timeout(timeout, rb.send()).await {
             Ok(Ok(upstream)) => {
                 if upstream.status() == StatusCode::SERVICE_UNAVAILABLE {
-                    state.decode.record_probe_for_worker(
-                        sel_decode.guard.worker_slot(),
-                        false,
-                        true,
-                    );
+                    let (trip_breaker, cap_resp) = classify_upstream_503(upstream).await;
+                    if trip_breaker {
+                        state.decode.record_probe_for_worker(
+                            sel_decode.guard.worker_slot(),
+                            false,
+                            true,
+                        );
+                    } else if cap_resp.is_some() {
+                        last_capacity_503 = cap_resp;
+                    }
                     excluded_decode.push(sel_decode.guard.worker_url().to_string());
                     continue;
                 }
                 if is_inference && upstream.status().is_success() {
-                    sel_decode.commit_prefix(&chunks);
+                    sel_decode.commit_prefix_for_plan(
+                        &plan,
+                        state.decode.token_block_size(),
+                        state.decode.uses_shifted_mtp_prefix(),
+                    );
+                    state.decode.record_session_affinity(
+                        plan.session.map(|s| s.key),
+                        sel_decode.guard.worker_url(),
+                    );
+                    record_response_id_affinity(
+                        &state.decode,
+                        upstream.headers(),
+                        sel_decode.guard.worker_url(),
+                    );
                     if let Some(ref p) = selected_prefill {
-                        p.commit_prefix(&chunks);
+                        p.commit_prefix_for_plan(
+                            &plan,
+                            state.prefill.token_block_size(),
+                            state.prefill.uses_shifted_mtp_prefix(),
+                        );
+                        state.prefill.record_session_affinity(
+                            plan.session.map(|s| s.key),
+                            p.guard.worker_url(),
+                        );
                     }
                 }
-                let prefill_url_hdr = selected_prefill
-                    .as_ref()
-                    .map(|p| p.guard.worker_url().to_string());
-                drop(selected_prefill);
+                let prefill_guard = selected_prefill.map(|p| p.guard);
                 return stream_pd_response(
                     upstream,
                     sel_decode.guard,
-                    prefill_url_hdr,
+                    prefill_guard,
+                    timeout,
                     state.decode.subscribe_force_shutdown(),
                 );
             }
@@ -591,6 +609,13 @@ async fn proxy_pd_post(state: Arc<PdDisaggRouter>, req: Request, is_inference: b
     }
 
     state.decode.record_rejected_503();
+    if let Some((ct, body)) = last_capacity_503 {
+        let mut resp = (StatusCode::SERVICE_UNAVAILABLE, body).into_response();
+        if let Some(ct_val) = ct {
+            resp.headers_mut().insert(header::CONTENT_TYPE, ct_val);
+        }
+        return resp;
+    }
     openai_error(
         StatusCode::SERVICE_UNAVAILABLE,
         "service_unavailable",
@@ -601,48 +626,81 @@ async fn proxy_pd_post(state: Arc<PdDisaggRouter>, req: Request, is_inference: b
 fn stream_pd_response(
     upstream: reqwest::Response,
     decode_guard: WorkerInflightGuard,
-    prefill_url: Option<String>,
+    prefill_guard: Option<WorkerInflightGuard>,
+    stream_idle_timeout: Duration,
     force_rx: tokio::sync::watch::Receiver<bool>,
 ) -> Response {
     let status = upstream.status();
     let content_type = upstream.headers().get(header::CONTENT_TYPE).cloned();
     let cache_control = upstream.headers().get(header::CACHE_CONTROL).cloned();
+    let response_id = upstream.headers().get(&X_ONECAT_RESPONSE_ID).cloned();
     let decode_url = decode_guard.worker_url().to_string();
+    let prefill_url = prefill_guard.as_ref().map(|g| g.worker_url().to_string());
 
-    let byte_stream = Box::pin(upstream.bytes_stream());
+    let byte_stream = Some(Box::pin(upstream.bytes_stream()));
     let guarded = stream::unfold(
-        (byte_stream, Some(decode_guard), force_rx),
-        |(mut s, g, mut rx)| async move {
+        (
+            byte_stream,
+            Some(decode_guard),
+            prefill_guard,
+            force_rx,
+            stream_idle_timeout,
+        ),
+        |(mut s_opt, dg, mut pg, mut rx, idle_to)| async move {
+            let mut s = s_opt.take()?;
             if *rx.borrow() {
                 drop(s);
-                drop(g);
+                drop(pg);
+                drop(dg);
                 return None;
             }
             tokio::select! {
                 biased;
                 _ = crate::ops_middleware::wait_for_force_shutdown(&mut rx) => {
                     drop(s);
-                    drop(g);
+                    drop(pg);
+                    drop(dg);
                     None
                 }
-                item = s.next() => match item {
-                    Some(Ok(chunk)) => Some((Ok::<Bytes, std::io::Error>(chunk), (s, g, rx))),
-                    Some(Err(e)) => Some((Err(std::io::Error::other(e.to_string())), (s, g, rx))),
-                    None => {
-                        drop(g);
+                timed = tokio::time::timeout(idle_to, s.next()) => match timed {
+                    Ok(Some(Ok(chunk))) => {
+                        // Prefill + KV transfer completed once the first response bytes arrive.
+                        drop(pg.take());
+                        Some((Ok::<Bytes, std::io::Error>(chunk), (Some(s), dg, pg, rx, idle_to)))
+                    }
+                    Ok(Some(Err(e))) => {
+                        drop(pg.take());
+                        Some((Err(std::io::Error::other(e.to_string())), (Some(s), dg, pg, rx, idle_to)))
+                    }
+                    Ok(None) => {
+                        drop(pg);
+                        drop(dg);
                         None
+                    }
+                    Err(_) => {
+                        drop(s);
+                        drop(pg);
+                        drop(dg);
+                        Some((Err(std::io::Error::new(std::io::ErrorKind::TimedOut, "PD upstream stream idle timeout")), (None, None, None, rx, idle_to)))
                     }
                 }
             }
         },
     );
 
+    let is_sse = content_type
+        .as_ref()
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|ct| ct.to_ascii_lowercase().starts_with("text/event-stream"));
     let mut builder = Response::builder().status(status);
     if let Some(ct) = content_type {
         builder = builder.header(header::CONTENT_TYPE, ct);
     }
     if let Some(cc) = cache_control {
         builder = builder.header(header::CACHE_CONTROL, cc);
+    }
+    if let Some(rid) = response_id {
+        builder = builder.header(X_ONECAT_RESPONSE_ID.clone(), rid);
     }
     if let Ok(hv) = HeaderValue::from_str(&decode_url) {
         builder = builder.header(X_ONECAT_PD_DECODE.clone(), hv);
@@ -652,9 +710,14 @@ fn stream_pd_response(
     {
         builder = builder.header(X_ONECAT_PD_PREFILL.clone(), hv);
     }
-    builder
+    let resp = builder
         .body(Body::from_stream(guarded))
-        .unwrap_or_else(|_| StatusCode::BAD_GATEWAY.into_response())
+        .unwrap_or_else(|_| StatusCode::BAD_GATEWAY.into_response());
+    if is_sse {
+        crate::progress_timeout::with_sse_headers(resp)
+    } else {
+        resp
+    }
 }
 
 #[cfg(test)]

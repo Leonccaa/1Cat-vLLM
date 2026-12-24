@@ -609,18 +609,18 @@ impl OnecatEngine {
         self.config.effective_served_name()
     }
 
-    /// Returns a lightweight digest of this worker's KV / RadixCache / L2 HiCache block state.
     pub fn radix_digest_info(&self) -> RadixDigestInfo {
         let st = self.stats();
-        let l1_blocks = st.kv_blocks_total.saturating_sub(st.kv_blocks_free);
-        let hot_hashes = self.shared.radix_digest_hashes.read().clone();
+        let fam = self.model_cfg.family;
         RadixDigestInfo {
             worker_id: self.served_name(),
             block_size: self.plan.block_size,
             hash_kind: "token_chain_v1".to_string(),
-            l1_blocks,
+            l1_blocks: st.kv_blocks_total.saturating_sub(st.kv_blocks_free),
             l2_blocks: st.hicache_l2_blocks,
-            hot_hashes,
+            hot_hashes: self.shared.radix_digest_hashes.read().clone(),
+            uses_shifted_mtp_prefix: fam.uses_shifted_mtp_prefix(Some(&self.plan.accel)),
+            lora_prefix_seeds: self.loras.prefix_seeds(),
         }
     }
 

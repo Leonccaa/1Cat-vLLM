@@ -143,6 +143,9 @@ pub(crate) fn prepare_anthropic_prompt(
         && input.parallel_tool_calls.unwrap_or(true);
     let parse_tools = has_tools && tool_choice != ToolChoice::None;
 
+    if input.messages.is_empty() {
+        return Err("messages must not be empty".to_string());
+    }
     let mut tmpl_msgs = try_anthropic_to_template_messages(input.system, input.messages)?;
     validate_tool_result_references(&tmpl_msgs)?;
     if let Some(ref c) = constraint {
