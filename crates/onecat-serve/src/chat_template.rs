@@ -19,6 +19,7 @@ use self::mistral_chat::{is_mistral_ident, render_mistral5_chat};
 use self::muse_glimmer_chat::render_muse_glimmer_chat;
 use crate::parsers::muse_glimmer::is_muse_glimmer_ident;
 
+use crate::chat_template_lists::{APPEND, append, name_tool_results, with_fast_lists};
 use crate::chat_template_pycompat::pycompat_unknown_method;
 use crate::chat_templates_builtin::{
     GEMMA4_TEMPLATE, INKLING2_TEMPLATE, LLAMA3_TEMPLATE, PositionalToolPlan, QWEN_CHATML_TEMPLATE,
@@ -257,7 +258,7 @@ impl ChatTemplateRenderer {
             .as_deref()
             .is_some_and(|t| t.contains("tool_call_id"));
         let hf_template = hf_template.filter(|s| !s.trim().is_empty()).and_then(|tpl| {
-            match compile_hf(tpl) {
+            match compile_hf(with_fast_lists(&tpl)).or_else(|_| compile_hf(tpl)) {
                 Ok(compiled) => Some(compiled),
                 Err(e) => {
                     warn!(
@@ -436,7 +437,10 @@ impl ChatTemplateRenderer {
         self.build_context_value(msgs_val, opts)
     }
 
-    fn build_context_value(&self, msgs_val: Value, opts: &RenderOptions<'_>) -> Value {
+    fn build_context_value(&self, mut msgs_val: Value, opts: &RenderOptions<'_>) -> Value {
+        if self.fallback_family == TemplateFamily::MuseGlimmer {
+            name_tool_results(&mut msgs_val);
+        }
         let mut map = Map::new();
         map.insert("messages".to_string(), msgs_val);
         map.insert(
@@ -579,6 +583,7 @@ fn make_env<'s>() -> Environment<'s> {
     let mut env = Environment::new();
     env.set_undefined_behavior(UndefinedBehavior::Chainable);
     env.set_unknown_method_callback(pycompat_unknown_method);
+    env.add_filter(APPEND, append);
     env.add_function(
         "raise_exception",
         |msg: String| -> Result<String, MiniJinjaError> {

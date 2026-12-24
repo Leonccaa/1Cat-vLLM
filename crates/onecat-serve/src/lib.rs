@@ -6,6 +6,7 @@ pub mod anthropic;
 mod anthropic_stream;
 mod anthropic_types;
 pub mod chat_template;
+mod chat_template_lists;
 mod chat_template_pycompat;
 mod chat_templates_builtin;
 mod chat_templates_deepseek;
