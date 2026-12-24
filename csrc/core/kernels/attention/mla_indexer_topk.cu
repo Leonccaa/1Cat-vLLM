@@ -1143,6 +1143,11 @@ OnecatStatus onecat_attn_mla_index_topk_merge(
         "onecat_attn_mla_index_topk_merge: invalid args");
     return ONECAT_ERR_INVALID_ARG;
   }
+  if (desc->sort_ascending != 0 && desc->topk > 2048) {
+    onecat::detail::set_last_error(
+        "onecat_attn_mla_index_topk_merge: sort_ascending requires topk <= 2048");
+    return ONECAT_ERR_UNSUPPORTED;
+  }
   onecat::detail::ScopedDevice dev_guard(
       onecat::detail::unwrap_stream_device(stream));
   if (dev_guard.err != cudaSuccess) {

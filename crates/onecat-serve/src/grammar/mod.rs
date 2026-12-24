@@ -8,6 +8,7 @@ pub mod single_tool_mask;
 #[cfg(test)]
 mod tests;
 pub mod tool_grammar;
+mod tool_grammar_atem;
 mod tool_grammar_dsml;
 mod tool_grammar_glm;
 #[cfg(test)]

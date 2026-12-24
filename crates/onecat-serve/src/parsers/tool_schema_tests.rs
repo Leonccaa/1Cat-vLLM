@@ -7,7 +7,7 @@ use std::sync::Arc;
 use onecat_engine::FinishReason;
 use serde_json::{Value, json};
 
-use super::{ParamTypeHint, ToolParamSchemaIndex, format_xml_param_value};
+use super::{JSON_TYPE_ANY_NON_STR, ParamTypeHint, ToolParamSchemaIndex, format_xml_param_value};
 use crate::anthropic_stream::{AnthropicStreamDriver, build_anthropic_response_with_stop};
 use crate::openai_stream::ChatSseDriver;
 use crate::parsers::{
@@ -287,7 +287,10 @@ fn nullable_ref_and_oneof_schemas_classify_and_format_cleanly() {
         "\"123456789012345678901\""
     );
     assert_eq!(
-        format_xml_param_value("123456789012345678901", ParamTypeHint::Json),
+        format_xml_param_value(
+            "123456789012345678901",
+            ParamTypeHint::Json(JSON_TYPE_ANY_NON_STR)
+        ),
         "123456789012345678901"
     );
 }
@@ -412,4 +415,80 @@ fn three_apis_wire_precision_stream_and_non_stream() {
         !resp_sse_wire.contains("e+20"),
         "resp_sse_wire={resp_sse_wire}"
     );
+}
+
+#[test]
+fn qwen4_xml_normalizes_python_bool_none_and_quoted_scalars() {
+    let tools = vec![json!({
+        "type": "function",
+        "function": {
+            "name": "list_nodes",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "include_idle": { "type": "boolean" },
+                    "dry_run": { "type": "boolean" },
+                    "filter": { "anyOf": [{ "type": "integer" }, { "type": "null" }] },
+                    "limit": { "type": "integer" },
+                    "label": { "type": "string" }
+                }
+            }
+        }
+    })];
+    let schemas = ToolParamSchemaIndex::from_raw_tools(Some(&tools));
+    let raw = "<tool_call>\n<function=list_nodes>\n\
+        <parameter=include_idle>True</parameter>\n\
+        <parameter=dry_run>False</parameter>\n\
+        <parameter=filter>None</parameter>\n\
+        <parameter=limit>\"42\"</parameter>\n\
+        <parameter=label>True</parameter>\n\
+        </function>\n</tool_call>";
+    for chunked in [false, true] {
+        let mut p = OutputStreamParser::with_tool_schemas(
+            ParserFamily::Qwen4,
+            false,
+            false,
+            true,
+            schemas.clone(),
+        );
+        let mut args_buf = String::new();
+        let pieces: Vec<String> = if chunked {
+            raw.chars().map(|c| c.to_string()).collect()
+        } else {
+            vec![raw.to_string()]
+        };
+        for piece in pieces {
+            for ev in p.push(&piece) {
+                if let ParsedEvent::ToolArgsDelta { delta, .. } = ev {
+                    args_buf.push_str(&delta);
+                }
+            }
+        }
+        for ev in p.finish() {
+            if let ParsedEvent::ToolArgsDelta { delta, .. } = ev {
+                args_buf.push_str(&delta);
+            }
+        }
+        let v: serde_json::Value = serde_json::from_str(&args_buf).unwrap();
+        assert_eq!(v["include_idle"], json!(true), "chunked={chunked}");
+        assert_eq!(v["dry_run"], json!(false), "chunked={chunked}");
+        assert_eq!(v["filter"], serde_json::Value::Null, "chunked={chunked}");
+        assert_eq!(v["limit"], json!(42), "chunked={chunked}");
+        assert_eq!(v["label"], json!("True"), "chunked={chunked}");
+    }
+}
+
+#[test]
+fn hermes_partial_json_string_body_utf8_and_surrogates_never_panic() {
+    use crate::parsers::hermes_xml::decode_partial_json_string_body;
+    let (s, consumed, closed) =
+        decode_partial_json_string_body("\\中\\u中\\uD800\\u0041\\uD83D\\uDE00\"");
+    assert!(closed);
+    assert_eq!(consumed, "\\中\\u中\\uD800\\u0041\\uD83D\\uDE00\"".len());
+    assert_eq!(s, "中u中\u{FFFD}A😀");
+    // Unpaired trailing high surrogate at non-closed end holds back cleanly.
+    let (s2, c2, closed2) = decode_partial_json_string_body("ok\\uD83D");
+    assert!(!closed2);
+    assert_eq!(s2, "ok");
+    assert_eq!(c2, 2);
 }

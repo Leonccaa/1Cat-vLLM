@@ -136,7 +136,9 @@ impl ToolCallStreamParser {
                 DualToolReindexer::default(),
             ))),
             ToolParserKind::Inkling2 => ParserInner::Inkling(InklingToolStreamParser::new(true)),
-            ToolParserKind::Gemma4 => ParserInner::Gemma4(Gemma4ToolStreamParser::new()),
+            ToolParserKind::Gemma4 => {
+                ParserInner::Gemma4(Gemma4ToolStreamParser::with_tool_schemas(tool_schemas))
+            }
             ToolParserKind::Mistral => {
                 ParserInner::Mistral(MistralToolStreamParser::new(tool_schemas))
             }

@@ -89,6 +89,8 @@ pub struct UnifiedLmHead {
     pub vocab_size: i32,
     /// Original unpadded vocab size (`0` = `vocab_size`). Ranks owning tail rows mask to `-inf`.
     pub unpadded_vocab_size: i32,
+    /// Optional final logit softcapping (`cap * tanh(x / cap)`), plumbed to speculative drafters.
+    pub final_logit_softcapping: Option<f32>,
     pub hidden_size: i32,
     pub vocab_local: i32,
     pub vocab_offset: i32,
@@ -164,6 +166,7 @@ impl UnifiedLmHead {
             tp_size: cfg.tp_size,
             vocab_size: cfg.vocab_size,
             unpadded_vocab_size: 0,
+            final_logit_softcapping: None,
             hidden_size: cfg.hidden_size,
             vocab_local: cfg.vocab_local,
             vocab_offset: cfg.vocab_offset,
@@ -195,6 +198,12 @@ impl UnifiedLmHead {
     #[inline]
     pub fn with_unpadded_vocab_size(mut self, unpadded: i32) -> Self {
         self.unpadded_vocab_size = unpadded.clamp(0, self.vocab_size);
+        self
+    }
+
+    #[inline]
+    pub fn with_final_logit_softcapping(mut self, cap: Option<f32>) -> Self {
+        self.final_logit_softcapping = cap.filter(|&c| c > 0.0 && c.is_finite());
         self
     }
 

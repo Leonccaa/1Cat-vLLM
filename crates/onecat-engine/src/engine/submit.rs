@@ -148,7 +148,7 @@ impl OnecatEngine {
     ) -> Result<Vec<(Vec<f32>, usize)>> {
         let mut token_seqs = Vec::with_capacity(inputs.len());
         for text in inputs {
-            token_seqs.push(self.encode_raw(text)?);
+            token_seqs.push(self.encode(text)?);
         }
         self.embed_token_sequences(&token_seqs, dimensions)
     }

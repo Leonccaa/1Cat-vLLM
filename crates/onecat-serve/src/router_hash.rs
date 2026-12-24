@@ -1,21 +1,22 @@
 // SPDX-License-Identifier: LicenseRef-MITNC-1.0
 // Copyright (c) 2025-2026 1CatAI and contributors
-// 1Cat-vLLM 2.3.1 — Prefix-Aware Router canonical prompt extraction, ChatTemplate-aligned
-// `token_chain_v1` hashing, and bounded sticky session affinity.
+// 1Cat-vLLM 2.3.1 — Prefix-Aware Router canonical hashing, shifted-MTP/LoRA alignment,
+// prefix trie, and bounded LRU+TTL sticky session affinity.
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::HashMap;
 use std::path::Path;
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use anyhow::Result;
 use axum::http::HeaderMap;
+use onecat_engine::{ModelFamily, OnecatTokenizer};
 use onecat_kv::PrefixKey;
 use serde_json::Value;
 use tokenizers::Tokenizer;
 
-use crate::chat_template::{
-    ChatTemplateRenderer, RenderOptions, TemplateFunctionCall, TemplateMessage, TemplateToolCall,
-};
+use crate::chat_template::ChatTemplateRenderer;
+use crate::router_prompt::{MAX_TOKEN_PREFIX_BYTES, extract_router_prompt_tokens};
 
 /// Hash domain identifier when the router hashes 16-byte canonical prompt chunks (no tokenizer).
 pub const HASH_KIND_BYTE_CHUNK: &str = "byte_chunk_v1";
@@ -26,17 +27,108 @@ pub const DEFAULT_TOKEN_BLOCK_SIZE: usize = 16;
 
 const PREFIX_CHUNK_BYTES: usize = 16;
 const MAX_PREFIX_CHUNKS: usize = 256;
-/// 512 KiB covers 128K+ token multi-turn Agent prompts + tool schemas for exact prefix routing.
-const MAX_TOKEN_PREFIX_BYTES: usize = 512 * 1024;
 const MAX_TOKEN_BLOCKS: usize = 8192;
 const MAX_SESSION_AFFINITY_ENTRIES: usize = 4096;
+const DEFAULT_SESSION_AFFINITY_TTL: Duration = Duration::from_secs(1800);
 
-/// Bounded FIFO table mapping sticky Agent session keys (`prompt_cache_key`, `session_id`,
-/// `previous_response_id`, `x-session-id`) to their last warm worker URL.
-#[derive(Default)]
+/// Extracted session affinity key distinguishing stateful conversation IDs (`previous_response_id`)
+/// from soft cache-warmth session keys (`prompt_cache_key`, `session_id`, `x-session-id`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct SessionAffinityKey {
+    pub key: u64,
+    pub stateful: bool,
+}
+
+/// Precomputed per-request routing metadata shared across failover attempts.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct RoutingRequestPlan {
+    pub chunks: Vec<u64>,
+    pub tokens: Option<Vec<i32>>,
+    pub model: Option<String>,
+    pub session: Option<SessionAffinityKey>,
+}
+
+struct AffinityEntry {
+    worker_url: String,
+    last_used: Instant,
+    seq: u64,
+}
+
+/// Bounded LRU + TTL table mapping sticky Agent session keys and `/v1/responses` response IDs
+/// to their owning warm worker URL.
 pub(crate) struct SessionAffinityTable {
-    map: HashMap<u64, String>,
-    order: VecDeque<u64>,
+    map: HashMap<u64, AffinityEntry>,
+    next_seq: u64,
+    ttl: Duration,
+    max_entries: usize,
+}
+
+impl Default for SessionAffinityTable {
+    fn default() -> Self {
+        Self::with_limits(MAX_SESSION_AFFINITY_ENTRIES, DEFAULT_SESSION_AFFINITY_TTL)
+    }
+}
+
+impl SessionAffinityTable {
+    pub(crate) fn with_limits(max_entries: usize, ttl: Duration) -> Self {
+        Self {
+            map: HashMap::new(),
+            next_seq: 0,
+            ttl,
+            max_entries: max_entries.max(1),
+        }
+    }
+
+    /// Looks up `key`, refreshing its LRU recency when present and unexpired.
+    pub(crate) fn get(&mut self, key: u64) -> Option<String> {
+        let now = Instant::now();
+        let expired = self
+            .map
+            .get(&key)
+            .is_some_and(|e| now.duration_since(e.last_used) >= self.ttl);
+        if expired {
+            self.map.remove(&key);
+            return None;
+        }
+        let entry = self.map.get_mut(&key)?;
+        self.next_seq = self.next_seq.wrapping_add(1);
+        entry.last_used = now;
+        entry.seq = self.next_seq;
+        Some(entry.worker_url.clone())
+    }
+
+    pub(crate) fn record(&mut self, key: u64, worker_url: &str) {
+        let now = Instant::now();
+        self.next_seq = self.next_seq.wrapping_add(1);
+        let seq = self.next_seq;
+        if let Some(existing) = self.map.get_mut(&key) {
+            if existing.worker_url != worker_url {
+                existing.worker_url.clear();
+                existing.worker_url.push_str(worker_url);
+            }
+            existing.last_used = now;
+            existing.seq = seq;
+            return;
+        }
+        if self.map.len() >= self.max_entries {
+            self.map
+                .retain(|_, v| now.duration_since(v.last_used) < self.ttl);
+        }
+        while self.map.len() >= self.max_entries {
+            let Some((&lru_key, _)) = self.map.iter().min_by_key(|(_, v)| v.seq) else {
+                break;
+            };
+            self.map.remove(&lru_key);
+        }
+        self.map.insert(
+            key,
+            AffinityEntry {
+                worker_url: worker_url.to_string(),
+                last_used: now,
+                seq,
+            },
+        );
+    }
 }
 
 #[derive(Default)]
@@ -98,31 +190,6 @@ impl PrefixTrie {
     }
 }
 
-impl SessionAffinityTable {
-    pub(crate) fn get(&self, key: u64) -> Option<&str> {
-        self.map.get(&key).map(String::as_str)
-    }
-
-    pub(crate) fn record(&mut self, key: u64, worker_url: &str) {
-        if let Some(existing) = self.map.get_mut(&key) {
-            if existing != worker_url {
-                existing.clear();
-                existing.push_str(worker_url);
-            }
-            return;
-        }
-        while self.map.len() >= MAX_SESSION_AFFINITY_ENTRIES {
-            let Some(oldest) = self.order.pop_front() else {
-                self.map.clear();
-                break;
-            };
-            self.map.remove(&oldest);
-        }
-        self.map.insert(key, worker_url.to_string());
-        self.order.push_back(key);
-    }
-}
-
 /// Loads a HuggingFace `tokenizer.json` from either a direct file path or a model directory.
 pub fn load_router_tokenizer(path: &Path) -> Result<Arc<Tokenizer>> {
     let resolved = if path.is_dir() {
@@ -130,13 +197,12 @@ pub fn load_router_tokenizer(path: &Path) -> Result<Arc<Tokenizer>> {
     } else {
         path.to_path_buf()
     };
-    let tok = onecat_engine::OnecatTokenizer::load_hf_for_inference(&resolved)?;
+    let tok = OnecatTokenizer::load_hf_for_inference(&resolved)?;
     Ok(Arc::new(tok))
 }
 
 /// Loads the model's [`ChatTemplateRenderer`] when `path` is (or resides inside) a model
 /// directory containing `tokenizer_config.json`, `chat_template.jinja`, or `config.json`.
-/// Enables exact `token_chain_v1` hash alignment between router and workers on Chat/Anthropic/Responses.
 pub fn load_router_chat_renderer(path: &Path) -> Option<Arc<ChatTemplateRenderer>> {
     let dir = if path.is_dir() { path } else { path.parent()? };
     let has_meta = dir.join("tokenizer_config.json").is_file()
@@ -178,7 +244,21 @@ fn read_model_arch_hint(dir: &Path) -> String {
 
 /// Computes chained 64-bit FNV-1a token block hashes identical to `onecat_kv::RadixCache`.
 pub fn hash_token_blocks_chain(tokens: &[i32], block_size: usize) -> Vec<u64> {
-    let mut hashes = PrefixKey::from_tokens(tokens, block_size).block_hashes;
+    hash_token_blocks_aligned(tokens, block_size, false, 0)
+}
+
+/// Computes chained token block hashes supporting shifted-MTP next-token hashing and LoRA seeds.
+pub fn hash_token_blocks_aligned(
+    tokens: &[i32],
+    block_size: usize,
+    uses_shifted_mtp_prefix: bool,
+    lora_adapter_hash: u64,
+) -> Vec<u64> {
+    let mut hashes = if uses_shifted_mtp_prefix {
+        PrefixKey::from_tokens_with_next(tokens, &[], block_size, lora_adapter_hash).block_hashes
+    } else {
+        PrefixKey::from_tokens_for_lora(tokens, block_size, lora_adapter_hash).block_hashes
+    };
     hashes.truncate(MAX_TOKEN_BLOCKS);
     hashes
 }
@@ -189,8 +269,7 @@ pub fn extract_canonical_prompt_text(body: &[u8]) -> String {
     String::from_utf8_lossy(&bytes).into_owned()
 }
 
-/// Encodes canonical prompt text with `tokenizer` and hashes full `block_size`-token blocks using
-/// the exact chained FNV-1a domain (`token_chain_v1`) reported by workers on `/v1/radix_digest`.
+/// Encodes canonical prompt text with `tokenizer` and hashes full `block_size`-token blocks.
 pub fn extract_token_prefix_hashes(
     tokenizer: &Tokenizer,
     body: &[u8],
@@ -199,9 +278,8 @@ pub fn extract_token_prefix_hashes(
     extract_token_prefix_hashes_with_renderer(tokenizer, None, body, block_size)
 }
 
-/// Encodes prompts using `renderer` when present (so Chat/Anthropic/Responses requests including
-/// `tools` and `enable_thinking` produce identical tokens and `token_chain_v1` hashes to workers),
-/// falling back to canonical text extraction for raw `/v1/completions` or tokenizer-only configs.
+/// Encodes prompts using `renderer` when present so Chat/Anthropic/Responses requests match
+/// workers bit-for-bit, falling back to canonical text extraction for raw `/v1/completions`.
 pub fn extract_token_prefix_hashes_with_renderer(
     tokenizer: &Tokenizer,
     renderer: Option<&ChatTemplateRenderer>,
@@ -211,26 +289,45 @@ pub fn extract_token_prefix_hashes_with_renderer(
     if block_size == 0 {
         return Vec::new();
     }
-    let rendered = renderer.and_then(|r| {
-        let val = serde_json::from_slice::<Value>(body).ok()?;
-        render_structured_prompt(&val, r)
-    });
-    let text = rendered.unwrap_or_else(|| extract_canonical_prompt_text(body));
-    if text.is_empty() {
-        return Vec::new();
-    }
-    let bounded = truncate_utf8_bytes(&text, MAX_TOKEN_PREFIX_BYTES);
-    let Ok(enc) = tokenizer.encode(bounded, false) else {
-        return Vec::new();
-    };
-    let tokens: Vec<i32> = enc.get_ids().iter().map(|&id| id as i32).collect();
-    hash_token_blocks_chain(&tokens, block_size)
+    let ot = OnecatTokenizer::from_hf(tokenizer.clone());
+    extract_token_prefix_hashes_aligned(&ot, renderer, None, body, block_size, false)
 }
 
-/// Extracts a sticky Agent session affinity key from HTTP headers (`x-prompt-cache-key`,
-/// `x-session-id`) or JSON fields (`prompt_cache_key`, `session_id`, `conversation_id`,
-/// `previous_response_id`).
-pub fn extract_session_affinity_key(headers: &HeaderMap, body: &[u8]) -> Option<u64> {
+pub(crate) fn extract_token_prefix_hashes_aligned(
+    tokenizer: &OnecatTokenizer,
+    renderer: Option<&ChatTemplateRenderer>,
+    family: Option<ModelFamily>,
+    body: &[u8],
+    block_size: usize,
+    uses_shifted_mtp_prefix: bool,
+) -> Vec<u64> {
+    if block_size == 0 {
+        return Vec::new();
+    }
+    let Some(tokens) = extract_router_prompt_tokens(tokenizer, renderer, family, body) else {
+        return Vec::new();
+    };
+    hash_token_blocks_aligned(&tokens, block_size, uses_shifted_mtp_prefix, 0)
+}
+
+/// Extracts a sticky Agent session affinity key (marking `previous_response_id` as stateful).
+pub(crate) fn extract_session_affinity(
+    headers: &HeaderMap,
+    body: &[u8],
+) -> Option<SessionAffinityKey> {
+    let val = serde_json::from_slice::<Value>(body).ok();
+    if let Some(ref v) = val
+        && let Some(prev_id) = v
+            .get("previous_response_id")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty() && s.len() <= 256)
+    {
+        return Some(SessionAffinityKey {
+            key: fnv1a_64_str(prev_id),
+            stateful: true,
+        });
+    }
     for hdr in ["x-prompt-cache-key", "x-session-id"] {
         if let Some(s) = headers
             .get(hdr)
@@ -238,172 +335,41 @@ pub fn extract_session_affinity_key(headers: &HeaderMap, body: &[u8]) -> Option<
             .map(str::trim)
             .filter(|s| !s.is_empty() && s.len() <= 256)
         {
-            return Some(fnv1a_64_str(s));
+            return Some(SessionAffinityKey {
+                key: fnv1a_64_str(s),
+                stateful: false,
+            });
         }
     }
-    let val = serde_json::from_slice::<Value>(body).ok()?;
-    for field in [
-        "prompt_cache_key",
-        "session_id",
-        "conversation_id",
-        "previous_response_id",
-    ] {
-        if let Some(s) = val
+    let v = val?;
+    for field in ["prompt_cache_key", "session_id", "conversation_id"] {
+        if let Some(s) = v
             .get(field)
             .and_then(Value::as_str)
             .map(str::trim)
             .filter(|s| !s.is_empty() && s.len() <= 256)
         {
-            return Some(fnv1a_64_str(s));
+            return Some(SessionAffinityKey {
+                key: fnv1a_64_str(s),
+                stateful: false,
+            });
         }
     }
     None
 }
 
-fn fnv1a_64_str(s: &str) -> u64 {
+/// Extracts a sticky Agent session affinity key from HTTP headers or JSON fields.
+pub fn extract_session_affinity_key(headers: &HeaderMap, body: &[u8]) -> Option<u64> {
+    extract_session_affinity(headers, body).map(|k| k.key)
+}
+
+pub(crate) fn fnv1a_64_str(s: &str) -> u64 {
     let mut h: u64 = 0xcbf2_9ce4_8422_2325;
     for &b in s.as_bytes() {
         h ^= u64::from(b);
         h = h.wrapping_mul(0x0000_0100_0000_01b3);
     }
     h
-}
-
-fn truncate_utf8_bytes(s: &str, max_bytes: usize) -> &str {
-    if s.len() <= max_bytes {
-        return s;
-    }
-    let mut end = max_bytes;
-    while end > 0 && !s.is_char_boundary(end) {
-        end -= 1;
-    }
-    &s[..end]
-}
-
-fn render_structured_prompt(val: &Value, renderer: &ChatTemplateRenderer) -> Option<String> {
-    let mut msgs = Vec::new();
-    if let Some(sys) = val.get("system") {
-        let mut s = Vec::new();
-        append_text_value(sys, &mut s, MAX_TOKEN_PREFIX_BYTES);
-        if !s.is_empty() {
-            msgs.push(TemplateMessage::simple(
-                "system",
-                String::from_utf8_lossy(&s).into_owned(),
-            ));
-        }
-    }
-    if let Some(inst) = val.get("instructions").and_then(Value::as_str)
-        && !inst.is_empty()
-    {
-        msgs.push(TemplateMessage::simple("system", inst));
-    }
-    if let Some(raw_msgs) = val.get("messages").and_then(Value::as_array) {
-        for m in raw_msgs {
-            if let Some(tm) = parse_router_template_message(m) {
-                msgs.push(tm);
-            }
-        }
-    } else if let Some(input) = val.get("input") {
-        match input {
-            Value::String(s) => msgs.push(TemplateMessage::simple("user", s)),
-            Value::Array(items) => {
-                for item in items {
-                    if let Some(tm) = parse_router_template_message(item) {
-                        msgs.push(tm);
-                    }
-                }
-            }
-            _ => return None,
-        }
-    } else {
-        return None;
-    }
-    if msgs.is_empty() {
-        return None;
-    }
-    let tools = val
-        .get("tools")
-        .and_then(Value::as_array)
-        .map(Vec::as_slice);
-    let enable_thinking = val.get("enable_thinking").and_then(Value::as_bool);
-    let reasoning_effort = val
-        .get("reasoning_effort")
-        .and_then(Value::as_str)
-        .or_else(|| {
-            val.get("reasoning")
-                .and_then(|r| r.get("effort"))
-                .and_then(Value::as_str)
-        });
-    let extra_kwargs = val.get("chat_template_kwargs").and_then(Value::as_object);
-    let rendered = renderer.render(
-        &msgs,
-        &RenderOptions {
-            add_generation_prompt: true,
-            enable_thinking,
-            reasoning_effort,
-            tools,
-            extra_kwargs,
-        },
-    );
-    Some(rendered.text)
-}
-
-fn parse_router_template_message(m: &Value) -> Option<TemplateMessage> {
-    if let Some(s) = m.as_str() {
-        return Some(TemplateMessage::simple("user", s));
-    }
-    let obj = m.as_object()?;
-    let role = obj.get("role").and_then(Value::as_str).unwrap_or("user");
-    let mut text = Vec::new();
-    if let Some(content) = obj.get("content") {
-        append_text_value(content, &mut text, MAX_TOKEN_PREFIX_BYTES);
-    } else if let Some(t) = obj.get("text").and_then(Value::as_str) {
-        text.extend_from_slice(t.as_bytes());
-    }
-    let mut tm = TemplateMessage::simple(role, String::from_utf8_lossy(&text).into_owned());
-    tm.name = obj
-        .get("name")
-        .and_then(Value::as_str)
-        .map(ToOwned::to_owned);
-    tm.tool_call_id = obj
-        .get("tool_call_id")
-        .and_then(Value::as_str)
-        .map(ToOwned::to_owned);
-    tm.reasoning_content = obj
-        .get("reasoning_content")
-        .and_then(Value::as_str)
-        .map(ToOwned::to_owned);
-    if let Some(tcs) = obj.get("tool_calls").and_then(Value::as_array) {
-        let mut parsed = Vec::with_capacity(tcs.len());
-        for tc in tcs {
-            let Some(func) = tc.get("function") else {
-                continue;
-            };
-            let Some(name) = func.get("name").and_then(Value::as_str) else {
-                continue;
-            };
-            parsed.push(TemplateToolCall {
-                id: tc
-                    .get("id")
-                    .and_then(Value::as_str)
-                    .unwrap_or_default()
-                    .to_string(),
-                kind: tc
-                    .get("type")
-                    .and_then(Value::as_str)
-                    .unwrap_or("function")
-                    .to_string(),
-                function: TemplateFunctionCall {
-                    name: name.to_string(),
-                    arguments: func.get("arguments").cloned().unwrap_or(Value::Null),
-                },
-            });
-        }
-        if !parsed.is_empty() {
-            tm.tool_calls = Some(parsed);
-        }
-    }
-    Some(tm)
 }
 
 /// Extracts canonical 16-byte chunk hashes (`byte_chunk_v1`) from JSON inference payloads.

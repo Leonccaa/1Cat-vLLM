@@ -139,6 +139,7 @@ impl UnifiedLmHead {
                     n_local: self.vocab_local,
                     k: self.hidden_size,
                     vocab_offset: self.vocab_offset,
+                    unpadded_vocab_size: self.unpadded_vocab_size,
                     ..Default::default()
                 },
                 stream,
@@ -170,6 +171,7 @@ impl UnifiedLmHead {
                     n_local: self.vocab_local,
                     k: self.hidden_size,
                     vocab_offset: self.vocab_offset,
+                    unpadded_vocab_size: self.unpadded_vocab_size,
                     ..Default::default()
                 },
                 stream,
@@ -359,6 +361,7 @@ impl UnifiedLmHead {
                     n: self.vocab_local,
                     k: self.hidden_size,
                     vocab_offset: self.vocab_offset,
+                    unpadded_vocab_size: self.unpadded_vocab_size,
                     ..Default::default()
                 },
                 stream,
@@ -394,6 +397,7 @@ impl UnifiedLmHead {
                     n: self.vocab_local,
                     k: self.hidden_size,
                     vocab_offset: self.vocab_offset,
+                    unpadded_vocab_size: self.unpadded_vocab_size,
                     ..Default::default()
                 },
                 stream,
@@ -505,6 +509,7 @@ impl UnifiedLmHead {
                         n: self.vocab_local,
                         k: self.hidden_size,
                         vocab_offset: self.vocab_offset,
+                        unpadded_vocab_size: self.unpadded_vocab_size,
                         ..Default::default()
                     },
                     stream,
@@ -534,6 +539,7 @@ impl UnifiedLmHead {
                         n: self.vocab_local,
                         k: self.hidden_size,
                         vocab_offset: self.vocab_offset,
+                        unpadded_vocab_size: self.unpadded_vocab_size,
                         ..Default::default()
                     },
                     stream,
@@ -597,6 +603,7 @@ impl UnifiedLmHead {
                     n: self.vocab_local,
                     k: self.hidden_size,
                     vocab_offset: self.vocab_offset,
+                    unpadded_vocab_size: self.unpadded_vocab_size,
                     ..Default::default()
                 },
                 stream,

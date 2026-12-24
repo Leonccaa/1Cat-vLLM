@@ -146,8 +146,7 @@ pub(crate) fn build_throughput_status(st: &EngineStats, metrics: &ServeMetrics) 
     })
 }
 
-/// Builds the `/v1/1cat/status` `startup` payload, preserving all existing timing/bucket fields
-/// while surfacing asynchronous PLE page-cache warm-up observability for routers/load balancers.
+/// Report startup timings, graph buckets and asynchronous PLE page-cache warm-up.
 pub(crate) fn build_startup_status(
     startup: &StartupBreakdown,
     ple_warmup: Option<PleWarmupSnapshot>,
@@ -632,10 +631,12 @@ pub async fn anthropic_count_tokens_handler(
         .await
         .map(|p| p.prompt_tokens.len())
     } else {
-        state
-            .engine
-            .encode(&prepared.rendered.text)
-            .map(|toks| toks.len())
+        vision_input::vision_expand::encode_rendered_text_safe(
+            &state.engine,
+            &prepared.rendered.text,
+            true,
+        )
+        .map(|toks| toks.len())
     };
     match count_res {
         Ok(input_tokens) => (

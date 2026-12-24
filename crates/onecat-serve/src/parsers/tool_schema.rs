@@ -12,20 +12,24 @@ mod eval;
 
 use self::eval::{resolve_local_ref, resolve_union_call_args};
 
+/// Non-string JSON type bitmask for [`ParamTypeHint::Json`].
+pub const JSON_TYPE_BOOL: u8 = 1 << 0;
+pub const JSON_TYPE_INT: u8 = 1 << 1;
+pub const JSON_TYPE_NUM: u8 = 1 << 2;
+pub const JSON_TYPE_NULL: u8 = 1 << 3;
+pub const JSON_TYPE_OBJ: u8 = 1 << 4;
+pub const JSON_TYPE_ARR: u8 = 1 << 5;
+pub const JSON_TYPE_ANY_NON_STR: u8 = 0x3F;
+
 /// Expected JSON type category for a single `(tool_name, param_name)` parameter.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ParamTypeHint {
-    /// Strictly unquoted string (`type: "string"`, `type: ["string"]`, `const: "..."`,
-    /// or string-only `enum`). Always JSON-string-encoded verbatim without parsing as JSON.
+    /// Strictly unquoted string (`type: "string"`, `const: "..."`, or string-only `enum`).
     String,
-    /// String schema that may arrive either JSON-quoted (from `%json` grammar on
-    /// `type: ["string", "null"]`, `anyOf`/`oneOf`, or `allOf`) or unquoted (from unconstrained
-    /// `auto` mode). Preserves `null` only when `allow_null` is true; never coerces digits,
-    /// booleans, arrays, or objects into non-string JSON values.
+    /// String schema that may arrive JSON-quoted or unquoted (optional `null`).
     FlexibleString { allow_null: bool },
-    /// Strictly non-string JSON (`integer`, `number`, `boolean`, `null`, `array`, `object`).
-    /// Parses and validates as JSON, preserving exact numeric tokens without f64 rounding.
-    Json,
+    /// Strictly non-string JSON carrying bitmask of allowed `JSON_TYPE_*` types.
+    Json(u8),
     /// Mixed string + non-string union or untyped fallback.
     Any,
 }
@@ -84,8 +88,7 @@ pub struct ToolParamSchemaIndex {
 #[derive(Debug, Clone, Copy, Default)]
 struct TypeFlags {
     string: bool,
-    null: bool,
-    other_json: bool,
+    json_mask: u8,
     unconstrained: bool,
 }
 
@@ -93,14 +96,13 @@ impl TypeFlags {
     fn union(self, other: Self) -> Self {
         Self {
             string: self.string || other.string,
-            null: self.null || other.null,
-            other_json: self.other_json || other.other_json,
+            json_mask: self.json_mask | other.json_mask,
             unconstrained: self.unconstrained || other.unconstrained,
         }
     }
 
     fn has_any_type(self) -> bool {
-        self.string || self.null || self.other_json
+        self.string || self.json_mask != 0
     }
 }
 
@@ -118,13 +120,13 @@ impl ParamAccum {
         if self.flags.unconstrained {
             return ParamTypeHint::Any;
         }
-        if self.flags.string && !self.flags.other_json {
-            return ParamTypeHint::FlexibleString {
-                allow_null: self.flags.null,
-            };
+        let non_null_json = self.flags.json_mask & !JSON_TYPE_NULL;
+        let allow_null = (self.flags.json_mask & JSON_TYPE_NULL) != 0;
+        if self.flags.string && non_null_json == 0 {
+            return ParamTypeHint::FlexibleString { allow_null };
         }
-        if !self.flags.string && (self.flags.other_json || self.flags.null) {
-            return ParamTypeHint::Json;
+        if !self.flags.string && self.flags.json_mask != 0 {
+            return ParamTypeHint::Json(self.flags.json_mask);
         }
         ParamTypeHint::Any
     }
@@ -293,7 +295,7 @@ impl ToolParamSchemaIndex {
                 if is_str {
                     ParamTypeHint::String
                 } else {
-                    ParamTypeHint::Json
+                    ParamTypeHint::Json(JSON_TYPE_ANY_NON_STR)
                 }
             }));
         };
@@ -315,7 +317,7 @@ impl ToolParamSchemaIndex {
                     if is_str {
                         ParamTypeHint::String
                     } else {
-                        ParamTypeHint::Json
+                        ParamTypeHint::Json(JSON_TYPE_ANY_NON_STR)
                     }
                 }
                 hint => hint,
@@ -337,36 +339,32 @@ impl ToolParamSchemaIndex {
         }
         Ok(formatted)
     }
+
+    /// Normalizes quoted scalars on strictly non-string properties and enforces `strict: true`
+    /// for JSON-native tool dialects (e.g. Gemma 4).
+    pub(crate) fn normalize_and_validate_json_args(
+        &self,
+        tool_name: &str,
+        args_json: &str,
+    ) -> Result<String, String> {
+        let Some(entry) = self.tools.get(tool_name) else {
+            return Ok(args_json.to_string());
+        };
+        eval::normalize_and_validate_json_object(
+            tool_name,
+            args_json,
+            &entry.flat_hints,
+            &entry.root_schema,
+            entry.strict,
+        )
+    }
 }
 
 /// Formats an extracted XML/DSML parameter value into a valid JSON value token according to its
-/// schema [`ParamTypeHint`], preserving exact string bytes and arbitrary-precision JSON numbers.
+/// schema [`ParamTypeHint`], preserving exact string bytes, arbitrary-precision JSON numbers,
+/// and Python `True`/`False`/`None` + quoted scalar normalization on non-string fields.
 pub(crate) fn format_xml_param_value(raw_val: &str, hint: ParamTypeHint) -> String {
-    match hint {
-        ParamTypeHint::String => {
-            serde_json::to_string(raw_val).unwrap_or_else(|_| "\"\"".to_string())
-        }
-        ParamTypeHint::FlexibleString { allow_null } => {
-            let trimmed = raw_val.trim();
-            if allow_null && trimmed == "null" {
-                return "null".to_string();
-            }
-            if trimmed.starts_with('"')
-                && trimmed.ends_with('"')
-                && matches!(serde_json::from_str::<Value>(trimmed), Ok(Value::String(_)))
-            {
-                return trimmed.to_string();
-            }
-            serde_json::to_string(raw_val).unwrap_or_else(|_| "\"\"".to_string())
-        }
-        ParamTypeHint::Json | ParamTypeHint::Any => {
-            let trimmed = raw_val.trim();
-            match serde_json::from_str::<Value>(trimmed) {
-                Ok(_) => trimmed.to_string(),
-                Err(_) => serde_json::to_string(raw_val).unwrap_or_else(|_| "\"\"".to_string()),
-            }
-        }
-    }
+    eval::format_xml_param_value_typed(raw_val, hint)
 }
 
 pub(crate) fn format_flat_xml_params(
@@ -662,41 +660,37 @@ fn is_direct_string_schema(schema: &Value) -> bool {
 }
 
 fn flag_for_type_name(name: &str) -> TypeFlags {
+    let mut f = TypeFlags::default();
     match name {
-        "string" => TypeFlags {
-            string: true,
-            ..TypeFlags::default()
-        },
-        "null" => TypeFlags {
-            null: true,
-            ..TypeFlags::default()
-        },
-        "integer" | "number" | "boolean" | "array" | "object" => TypeFlags {
-            other_json: true,
-            ..TypeFlags::default()
-        },
-        _ => TypeFlags {
-            unconstrained: true,
-            ..TypeFlags::default()
-        },
+        "string" => f.string = true,
+        "boolean" => f.json_mask = JSON_TYPE_BOOL,
+        "integer" => f.json_mask = JSON_TYPE_INT,
+        "number" => f.json_mask = JSON_TYPE_NUM,
+        "null" => f.json_mask = JSON_TYPE_NULL,
+        "object" => f.json_mask = JSON_TYPE_OBJ,
+        "array" => f.json_mask = JSON_TYPE_ARR,
+        _ => f.unconstrained = true,
     }
+    f
 }
 
 fn flag_for_value(v: &Value) -> TypeFlags {
+    let mut f = TypeFlags::default();
     match v {
-        Value::String(_) => TypeFlags {
-            string: true,
-            ..TypeFlags::default()
-        },
-        Value::Null => TypeFlags {
-            null: true,
-            ..TypeFlags::default()
-        },
-        _ => TypeFlags {
-            other_json: true,
-            ..TypeFlags::default()
-        },
+        Value::String(_) => f.string = true,
+        Value::Bool(_) => f.json_mask = JSON_TYPE_BOOL,
+        Value::Null => f.json_mask = JSON_TYPE_NULL,
+        Value::Number(n) => {
+            f.json_mask = if n.is_i64() || n.is_u64() {
+                JSON_TYPE_INT
+            } else {
+                JSON_TYPE_NUM
+            };
+        }
+        Value::Array(_) => f.json_mask = JSON_TYPE_ARR,
+        Value::Object(_) => f.json_mask = JSON_TYPE_OBJ,
     }
+    f
 }
 
 fn collect_type_flags(schema: &Value, root: &Value, depth: usize) -> TypeFlags {
@@ -762,8 +756,7 @@ fn collect_type_flags(schema: &Value, root: &Value, depth: usize) -> TypeFlags {
                 None => sub,
                 Some(cur) => TypeFlags {
                     string: cur.string && sub.string,
-                    null: cur.null && sub.null,
-                    other_json: cur.other_json && sub.other_json,
+                    json_mask: cur.json_mask & sub.json_mask,
                     unconstrained: false,
                 },
             });
@@ -775,13 +768,15 @@ fn collect_type_flags(schema: &Value, root: &Value, depth: usize) -> TypeFlags {
         }
     }
 
-    if resolved.get("properties").is_some()
-        || resolved.get("additionalProperties").is_some()
-        || resolved.get("items").is_some()
-        || resolved.get("prefixItems").is_some()
-    {
+    if resolved.get("properties").is_some() || resolved.get("additionalProperties").is_some() {
         return TypeFlags {
-            other_json: true,
+            json_mask: JSON_TYPE_OBJ,
+            ..TypeFlags::default()
+        };
+    }
+    if resolved.get("items").is_some() || resolved.get("prefixItems").is_some() {
+        return TypeFlags {
+            json_mask: JSON_TYPE_ARR,
             ..TypeFlags::default()
         };
     }

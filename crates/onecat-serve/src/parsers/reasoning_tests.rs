@@ -315,3 +315,34 @@ fn test_mistral_reasoning_implicit_tool_start_and_stray_close() {
     assert_eq!(r, "r");
     assert_eq!(c, "[TOOL_CALLS]f[ARGS]{\"a\":1}tail");
 }
+
+#[test]
+fn test_multi_block_reasoning_reentry_for_gemma4_inkling_and_muse_glimmer() {
+    let (r, c) = run_style_chunks(
+        ReasoningStyle::Gemma4,
+        &["<|channel>thought\nfirst<channel|>mid<|channel>thought\nsecond<channel|>end"],
+        false,
+    );
+    assert_eq!(r, "firstsecond");
+    assert_eq!(c, "midend");
+
+    let (r, c) = run_style_chunks(
+        ReasoningStyle::Inkling,
+        &[
+            "<|content_thinking|>plan1<|end_message|><|content_text|>mid<|content_thinking|>plan2<|end_message|>end",
+        ],
+        false,
+    );
+    assert_eq!(r, "plan1plan2");
+    assert_eq!(c, "<|content_text|>midend");
+
+    let (r, c) = run_style_chunks(
+        ReasoningStyle::MuseGlimmer,
+        &[
+            "<|start|>assistant to=self<|message|>r1<|eom|>mid<|start|>assistant to=self<|message|>r2<|eom|>end",
+        ],
+        false,
+    );
+    assert_eq!(r, "r1r2");
+    assert_eq!(c, "midend");
+}

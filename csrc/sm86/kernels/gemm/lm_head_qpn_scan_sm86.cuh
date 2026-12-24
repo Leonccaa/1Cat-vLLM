@@ -82,7 +82,7 @@ template <bool IS_INT4>
 __global__ __launch_bounds__(256, IS_INT4 ? 4 : 3) void lm_head_qpn_scan_sm86_kernel(
     const half* __restrict__ input, const void* __restrict__ codes,
     const half* __restrict__ scales_f16, float* __restrict__ cta_vals,
-    int32_t* __restrict__ cta_ids, int m, int n, int k, int cand_k) {
+    int32_t* __restrict__ cta_ids, int m, int n, int valid_n, int k, int cand_k) {
   constexpr int kWarps = 8;
   constexpr int kSubG = IS_INT4 ? 4 : 8;
   __shared__ float s_acc[kWarps][32];
@@ -140,11 +140,14 @@ __global__ __launch_bounds__(256, IS_INT4 ? 4 : 3) void lm_head_qpn_scan_sm86_ke
     s_acc[warp][lane] = acc;
     __syncthreads();
     if (warp == 0) {
-      float v = ((s_acc[0][lane] + s_acc[1][lane]) +
-                 (s_acc[2][lane] + s_acc[3][lane])) +
-                ((s_acc[4][lane] + s_acc[5][lane]) +
-                 (s_acc[6][lane] + s_acc[7][lane]));
-      int32_t id = col;
+      const bool col_ok = col < valid_n;
+      float v = col_ok
+          ? (((s_acc[0][lane] + s_acc[1][lane]) +
+              (s_acc[2][lane] + s_acc[3][lane])) +
+             ((s_acc[4][lane] + s_acc[5][lane]) +
+              (s_acc[6][lane] + s_acc[7][lane])))
+          : -1e30f;
+      int32_t id = col_ok ? col : 0x7fffffff;
       const float thresh = s_best_v[cand_k - 1];
       if (__any_sync(0xffffffffu, v > thresh)) {
         const int take = (cand_k < 4) ? cand_k : 4;
@@ -190,8 +193,8 @@ template <bool IS_INT4>
 __global__ __launch_bounds__(256, 4) void lm_head_qpn_scan_tc8_sm86_kernel(
     const half* __restrict__ input, const void* __restrict__ codes,
     const half* __restrict__ scales_f16, float* __restrict__ cta_vals,
-    int32_t* __restrict__ cta_ids, int m_chunk, int m_off, int n, int k,
-    int cand_k) {
+    int32_t* __restrict__ cta_ids, int m_chunk, int m_off, int n, int valid_n,
+    int k, int cand_k) {
   constexpr int kWarps = 8;
   constexpr int kSubG = IS_INT4 ? 4 : 8;
   __shared__ float s_red[kWarps][8][32];
@@ -303,11 +306,15 @@ __global__ __launch_bounds__(256, 4) void lm_head_qpn_scan_tc8_sm86_kernel(
     __syncthreads();
 
     if (warp < m_chunk) {
-      float v = ((s_red[0][warp][lane] + s_red[1][warp][lane]) +
-                 (s_red[2][warp][lane] + s_red[3][warp][lane])) +
-                ((s_red[4][warp][lane] + s_red[5][warp][lane]) +
-                 (s_red[6][warp][lane] + s_red[7][warp][lane]));
-      int32_t id = tile * 32 + lane;
+      const int col_idx = tile * 32 + lane;
+      const bool col_ok = col_idx < valid_n;
+      float v = col_ok
+          ? (((s_red[0][warp][lane] + s_red[1][warp][lane]) +
+              (s_red[2][warp][lane] + s_red[3][warp][lane])) +
+             ((s_red[4][warp][lane] + s_red[5][warp][lane]) +
+              (s_red[6][warp][lane] + s_red[7][warp][lane])))
+          : -1e30f;
+      int32_t id = col_ok ? col_idx : 0x7fffffff;
       const float thresh = s_best_v[warp][cand_k - 1];
       if (__any_sync(0xffffffffu, v > thresh)) {
         const int take = (cand_k < 4) ? cand_k : 4;

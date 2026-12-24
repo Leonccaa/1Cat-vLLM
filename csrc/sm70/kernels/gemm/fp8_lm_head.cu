@@ -60,7 +60,7 @@ template <int RowGroups, bool kTop2>
 __global__ __launch_bounds__(256, RowGroups <= 1 ? 4 : (RowGroups <= 2 ? 3 : 2))
 void lm_head_int8_qpn8_argmax_stage1_kernel(
     const uint8_t* __restrict__ codes, const half* __restrict__ group_scales,
-    const half* __restrict__ input, int n, int m, int vocab_offset) {
+    const half* __restrict__ input, int n, int valid_n, int m, int vocab_offset) {
   constexpr int kK = 2048;
   alignas(16) __shared__ float s_part[8][8][33];
   __shared__ float s_best_v[RowGroups * 8];
@@ -181,12 +181,14 @@ void lm_head_int8_qpn8_argmax_stage1_kernel(
       __syncthreads();
       const int out_row = row_tile_base + mg * 8 + warp;
       if (out_row < m) {
-        const float orig_val =
-            (s_part[0][warp][lane] + s_part[1][warp][lane]) +
-            (s_part[2][warp][lane] + s_part[3][warp][lane]) +
-            (s_part[4][warp][lane] + s_part[5][warp][lane]) +
-            (s_part[6][warp][lane] + s_part[7][warp][lane]);
-        const int32_t orig_id = vocab_offset + col_base + lane;
+        const bool col_ok = (col_base + lane) < valid_n;
+        const float orig_val = col_ok
+            ? ((s_part[0][warp][lane] + s_part[1][warp][lane]) +
+               (s_part[2][warp][lane] + s_part[3][warp][lane]) +
+               (s_part[4][warp][lane] + s_part[5][warp][lane]) +
+               (s_part[6][warp][lane] + s_part[7][warp][lane]))
+            : -3.402823466e+38f;
+        const int32_t orig_id = col_ok ? (vocab_offset + col_base + lane) : 0x7fffffff;
         float val = orig_val;
         int32_t id = orig_id;
 #pragma unroll
@@ -234,7 +236,7 @@ void lm_head_int8_qpn8_argmax_stage1_kernel(
           }
         } else if constexpr (kTop2) {
           const int s_r = mg * 8 + warp;
-          if (val > s_best_v2[s_r]) {
+          if (val > s_best_v2[s_r] || (val == s_best_v2[s_r] && id < s_best_i2[s_r])) {
             float val2 = (orig_id == id) ? -3.402823466e+38f : orig_val;
             int32_t id2 = (orig_id == id) ? 0x7fffffff : orig_id;
 #pragma unroll
@@ -649,7 +651,7 @@ template <int RowGroups, bool kTop2, int kK = 2048>
 __global__ __launch_bounds__(256, RowGroups <= 1 ? 4 : (RowGroups <= 2 ? 3 : 2))
 void lm_head_int4_qpn4_argmax_stage1_kernel(
     const uint8_t* __restrict__ codes, const half* __restrict__ group_scales,
-    const half* __restrict__ input, int n, int m, int vocab_offset) {
+    const half* __restrict__ input, int n, int valid_n, int m, int vocab_offset) {
   static_assert((kK % 512) == 0, "kK must be a multiple of 512 (8 warps x 64)");
   constexpr int kGroups32 = kK >> 5;
   constexpr int kKbPerWarp = (kK >> 6) / 8;
@@ -790,12 +792,14 @@ void lm_head_int4_qpn4_argmax_stage1_kernel(
       __syncthreads();
       const int out_row = row_tile_base + mg * 8 + warp;
       if (out_row < m) {
-        const float orig_val =
-            (s_part[0][warp][lane] + s_part[1][warp][lane]) +
-            (s_part[2][warp][lane] + s_part[3][warp][lane]) +
-            (s_part[4][warp][lane] + s_part[5][warp][lane]) +
-            (s_part[6][warp][lane] + s_part[7][warp][lane]);
-        const int32_t orig_id = vocab_offset + col_base + lane;
+        const bool col_ok = (col_base + lane) < valid_n;
+        const float orig_val = col_ok
+            ? ((s_part[0][warp][lane] + s_part[1][warp][lane]) +
+               (s_part[2][warp][lane] + s_part[3][warp][lane]) +
+               (s_part[4][warp][lane] + s_part[5][warp][lane]) +
+               (s_part[6][warp][lane] + s_part[7][warp][lane]))
+            : -3.402823466e+38f;
+        const int32_t orig_id = col_ok ? (vocab_offset + col_base + lane) : 0x7fffffff;
         float val = orig_val;
         int32_t id = orig_id;
 #pragma unroll
@@ -1231,6 +1235,10 @@ OnecatStatus dispatch_qpn_lm_head(const OnecatLmHeadQpnDesc* desc,
   const auto* sc = static_cast<const half*>(desc->scales_f16);
   const auto* wh = static_cast<const half*>(desc->fp16_weight);
   const int32_t voff = hot_mode ? 0 : desc->vocab_offset;
+  const int32_t rem_v = desc->unpadded_vocab_size - voff;
+  const int32_t vn = (!hot_mode && desc->unpadded_vocab_size > 0)
+                         ? (rem_v <= 0 ? 0 : (rem_v < n ? rem_v : n))
+                         : n;
 
   for (int32_t m_off = 0; m_off < total_m; m_off += 64) {
     const int32_t m = (total_m - m_off > 64) ? 64 : (total_m - m_off);
@@ -1242,73 +1250,47 @@ OnecatStatus dispatch_qpn_lm_head(const OnecatLmHeadQpnDesc* desc,
     if (k == 2048) {
       if constexpr (kInt4) {
         if (m <= 8) {
-          lm_head_int4_qpn4_argmax_stage1_kernel<1, kTop2, 2048>
-              <<<dim3(kQpn8LmGridX, 1u, 1u), 256u, 0, cu_stream>>>(cw, sc, ah,
-                                                                   n, m, voff);
+          lm_head_int4_qpn4_argmax_stage1_kernel<1, kTop2, 2048><<<dim3(kQpn8LmGridX, 1u, 1u), 256u, 0, cu_stream>>>(cw, sc, ah, n, vn, m, voff);
         } else if (m <= 16) {
-          lm_head_int4_qpn4_argmax_stage1_kernel<2, kTop2, 2048>
-              <<<dim3(kQpn8LmGridX, 1u, 1u), 256u, 0, cu_stream>>>(cw, sc, ah,
-                                                                   n, m, voff);
+          lm_head_int4_qpn4_argmax_stage1_kernel<2, kTop2, 2048><<<dim3(kQpn8LmGridX, 1u, 1u), 256u, 0, cu_stream>>>(cw, sc, ah, n, vn, m, voff);
         } else {
           const unsigned int gy = static_cast<unsigned int>((m + 31) / 32);
-          lm_head_int4_qpn4_argmax_stage1_kernel<4, kTop2, 2048>
-              <<<dim3(kQpn8LmGridX, gy, 1u), 256u, 0, cu_stream>>>(cw, sc, ah,
-                                                                   n, m, voff);
+          lm_head_int4_qpn4_argmax_stage1_kernel<4, kTop2, 2048><<<dim3(kQpn8LmGridX, gy, 1u), 256u, 0, cu_stream>>>(cw, sc, ah, n, vn, m, voff);
         }
       } else {
         if (m <= 8) {
-          lm_head_int8_qpn8_argmax_stage1_kernel<1, kTop2>
-              <<<dim3(kQpn8LmGridX, 1u, 1u), 256u, 0, cu_stream>>>(cw, sc, ah,
-                                                                   n, m, voff);
+          lm_head_int8_qpn8_argmax_stage1_kernel<1, kTop2><<<dim3(kQpn8LmGridX, 1u, 1u), 256u, 0, cu_stream>>>(cw, sc, ah, n, vn, m, voff);
         } else if (m <= 16) {
-          lm_head_int8_qpn8_argmax_stage1_kernel<2, kTop2>
-              <<<dim3(kQpn8LmGridX, 1u, 1u), 256u, 0, cu_stream>>>(cw, sc, ah,
-                                                                   n, m, voff);
+          lm_head_int8_qpn8_argmax_stage1_kernel<2, kTop2><<<dim3(kQpn8LmGridX, 1u, 1u), 256u, 0, cu_stream>>>(cw, sc, ah, n, vn, m, voff);
         } else {
           const unsigned int gy = static_cast<unsigned int>((m + 31) / 32);
-          lm_head_int8_qpn8_argmax_stage1_kernel<4, kTop2>
-              <<<dim3(kQpn8LmGridX, gy, 1u), 256u, 0, cu_stream>>>(cw, sc, ah,
-                                                                   n, m, voff);
+          lm_head_int8_qpn8_argmax_stage1_kernel<4, kTop2><<<dim3(kQpn8LmGridX, gy, 1u), 256u, 0, cu_stream>>>(cw, sc, ah, n, vn, m, voff);
         }
       }
     } else if (k == 2560) {
       if constexpr (kInt4) {
         if (m <= 8) {
-          lm_head_int4_qpn4_argmax_stage1_kernel<1, kTop2, 2560>
-              <<<dim3(kQpn8LmGridX, 1u, 1u), 256u, 0, cu_stream>>>(cw, sc, ah,
-                                                                   n, m, voff);
+          lm_head_int4_qpn4_argmax_stage1_kernel<1, kTop2, 2560><<<dim3(kQpn8LmGridX, 1u, 1u), 256u, 0, cu_stream>>>(cw, sc, ah, n, vn, m, voff);
         } else if (m <= 16) {
-          lm_head_int4_qpn4_argmax_stage1_kernel<2, kTop2, 2560>
-              <<<dim3(kQpn8LmGridX, 1u, 1u), 256u, 0, cu_stream>>>(cw, sc, ah,
-                                                                   n, m, voff);
+          lm_head_int4_qpn4_argmax_stage1_kernel<2, kTop2, 2560><<<dim3(kQpn8LmGridX, 1u, 1u), 256u, 0, cu_stream>>>(cw, sc, ah, n, vn, m, voff);
         } else {
           const unsigned int gy = static_cast<unsigned int>((m + 31) / 32);
-          lm_head_int4_qpn4_argmax_stage1_kernel<4, kTop2, 2560>
-              <<<dim3(kQpn8LmGridX, gy, 1u), 256u, 0, cu_stream>>>(cw, sc, ah,
-                                                                   n, m, voff);
+          lm_head_int4_qpn4_argmax_stage1_kernel<4, kTop2, 2560><<<dim3(kQpn8LmGridX, gy, 1u), 256u, 0, cu_stream>>>(cw, sc, ah, n, vn, m, voff);
         }
       } else {
         const unsigned int gy = static_cast<unsigned int>((m + 7) / 8);
-        lm_head_int8_qpn8_generic_stage1_kernel<kTop2>
-            <<<dim3(kQpn8LmGridX, gy, 1u), 256u, 0, cu_stream>>>(
-                cw, sc, ah, n, m, k, voff);
+        lm_head_int8_qpn8_generic_stage1_kernel<kTop2><<<dim3(kQpn8LmGridX, gy, 1u), 256u, 0, cu_stream>>>(cw, sc, ah, n, vn, m, k, voff);
       }
     } else {
       if constexpr (kInt4) {
         const bool aligned16 = ((reinterpret_cast<uintptr_t>(ah) & 15u) == 0u);
         if (m <= 8 || !aligned16) {
           const unsigned int gy = static_cast<unsigned int>((m + 7) / 8);
-          lm_head_int4_qpn4_generic_stage1_kernel<1, kTop2>
-              <<<dim3(kQpn8LmGridX, gy, 1u), 256u, 0, cu_stream>>>(
-                  cw, sc, ah, n, m, k, voff);
+          lm_head_int4_qpn4_generic_stage1_kernel<1, kTop2><<<dim3(kQpn8LmGridX, gy, 1u), 256u, 0, cu_stream>>>(cw, sc, ah, n, vn, m, k, voff);
         } else if (m <= 16) {
-          lm_head_int4_qpn4_generic_stage1_kernel<2, kTop2>
-              <<<dim3(kQpn8LmGridX, 1u, 1u), 256u, 0, cu_stream>>>(
-                  cw, sc, ah, n, m, k, voff);
+          lm_head_int4_qpn4_generic_stage1_kernel<2, kTop2><<<dim3(kQpn8LmGridX, 1u, 1u), 256u, 0, cu_stream>>>(cw, sc, ah, n, vn, m, k, voff);
         } else if (m <= 32) {
-          lm_head_int4_qpn4_tiled_stage1_kernel<32, kTop2>
-              <<<dim3(kQpn8LmGridX, 1u, 1u), 256u, 0, cu_stream>>>(
-                  cw, sc, ah, n, m, k, voff);
+          lm_head_int4_qpn4_tiled_stage1_kernel<32, kTop2><<<dim3(kQpn8LmGridX, 1u, 1u), 256u, 0, cu_stream>>>(cw, sc, ah, n, vn, m, k, voff);
         } else {
           static std::atomic<uint32_t> qpn4_carve_mask{0u};
           const int dev_id = onecat::detail::unwrap_stream_device(stream);
@@ -1324,15 +1306,11 @@ OnecatStatus dispatch_qpn_lm_head(const OnecatLmHeadQpnDesc* desc,
               qpn4_carve_mask.fetch_or(dbit, std::memory_order_relaxed);
             }
           }
-          lm_head_int4_qpn4_tiled_stage1_kernel<64, kTop2>
-              <<<dim3(kQpn8LmGridX, 1u, 1u), 256u, 0, cu_stream>>>(
-                  cw, sc, ah, n, m, k, voff);
+          lm_head_int4_qpn4_tiled_stage1_kernel<64, kTop2><<<dim3(kQpn8LmGridX, 1u, 1u), 256u, 0, cu_stream>>>(cw, sc, ah, n, vn, m, k, voff);
         }
       } else {
         const unsigned int gy = static_cast<unsigned int>((m + 7) / 8);
-        lm_head_int8_qpn8_generic_stage1_kernel<kTop2>
-            <<<dim3(kQpn8LmGridX, gy, 1u), 256u, 0, cu_stream>>>(
-                cw, sc, ah, n, m, k, voff);
+        lm_head_int8_qpn8_generic_stage1_kernel<kTop2><<<dim3(kQpn8LmGridX, gy, 1u), 256u, 0, cu_stream>>>(cw, sc, ah, n, vn, m, k, voff);
       }
     }
     OnecatStatus st = check_kernel_launch(fn_name);

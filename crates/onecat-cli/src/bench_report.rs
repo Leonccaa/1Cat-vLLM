@@ -7,9 +7,22 @@
 use std::time::Instant;
 
 use onecat_engine::{
-    EngineStats, ResidentKvSummary, SpecGpuTimingSummary, SpecSteadySummary, SpecTelemetryStats,
+    EngineStats, OnecatEngine, ResidentKvSummary, SpecGpuTimingSummary, SpecSteadySummary,
+    SpecTelemetryStats,
 };
 use onecat_plan::SM70ExecutionPlan;
+
+pub(crate) async fn wait_settled_stats(engine: &OnecatEngine) -> EngineStats {
+    let deadline = Instant::now() + std::time::Duration::from_millis(50);
+    loop {
+        let st = engine.stats();
+        let sampled = st.hostkv.as_ref().is_none_or(|h| h.page_in_bytes.is_some());
+        if (st.running_reqs == 0 && sampled) || Instant::now() >= deadline {
+            return st;
+        }
+        tokio::task::yield_now().await;
+    }
+}
 
 /// Client-side decode interval overlap metrics across concurrent benchmark streams.
 #[derive(Debug, Clone, Copy, PartialEq)]

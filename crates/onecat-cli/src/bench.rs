@@ -17,6 +17,7 @@ use crate::bench_report::{
     format_bench_spec_tag, format_decode_breakdown_line, format_kv_startup_lines,
     format_mtp_summary_line, format_spec_detail_line, format_spec_gpu_steady_line,
     format_spec_gpu_timing_line, format_spec_steady_line, format_stream_concurrency_line,
+    wait_settled_stats,
 };
 use crate::cli_args::BenchPrefixMode;
 
@@ -535,11 +536,19 @@ pub(crate) async fn run_bench(cfg: EngineConfig, opts: BenchOptions<'_>) -> Resu
         );
     }
 
-    let seed_tokens = engine.encode("The quick brown fox jumps over the lazy dog. ")?;
+    let seed_text = "The quick brown fox jumps over the lazy dog. ";
+    let seed_tokens = engine.encode_raw(seed_text)?;
     ensure!(
         !seed_tokens.is_empty(),
         "tokenizer returned an empty benchmark prompt"
     );
+    let formatted_seed = engine.encode(seed_text)?;
+    let bos_len = formatted_seed.len().saturating_sub(seed_tokens.len());
+    let leading_bos: Vec<i32> = if bos_len > 0 && formatted_seed[bos_len..] == seed_tokens[..] {
+        formatted_seed[..bos_len].to_vec()
+    } else {
+        Vec::new()
+    };
     println!(
         "Timing scope: TTFT = submit_batch to last 1st token. Prefill tok/s = new uncached tokens / TTFT (logical_input_tps = logical tokens / TTFT). Decode tok/s = post-first tokens / (last token - earliest 1st token). TPOT and ms/round use summed per-stream decode times."
     );
@@ -596,7 +605,9 @@ pub(crate) async fn run_bench(cfg: EngineConfig, opts: BenchOptions<'_>) -> Resu
                 }
                 None => None,
             };
-            let pfx = prefix_tokens.as_deref();
+            let pfx = prefix_tokens
+                .as_deref()
+                .or_else(|| (!leading_bos.is_empty()).then_some(leading_bos.as_slice()));
             let synthetic = assemble_synthetic_prompt(pfx, &seed_tokens, plen);
             let mut params = bench_sampling.clone();
             params.max_tokens = decode_steps;
@@ -778,18 +789,6 @@ pub(crate) async fn run_bench(cfg: EngineConfig, opts: BenchOptions<'_>) -> Resu
     }
 
     Ok(())
-}
-
-async fn wait_settled_stats(engine: &OnecatEngine) -> onecat_engine::EngineStats {
-    let deadline = Instant::now() + std::time::Duration::from_millis(50);
-    loop {
-        let st = engine.stats();
-        let sampled = st.hostkv.as_ref().is_none_or(|h| h.page_in_bytes.is_some());
-        if (st.running_reqs == 0 && sampled) || Instant::now() >= deadline {
-            return st;
-        }
-        tokio::task::yield_now().await;
-    }
 }
 
 #[cfg(test)]

@@ -3,8 +3,10 @@
 // 1Cat-vLLM 2.2.1 — Streaming Gemma 4 tool-call parser (`<|tool_call>call:name{...}<tool_call|>`).
 
 use std::fmt::Write as _;
+use std::sync::Arc;
 
 use super::reasoning::partial_tag_overlap;
+use super::tool_schema::ToolParamSchemaIndex;
 use super::tools::{ToolDelta, make_tool_call_id};
 
 const OPEN_TAG: &str = "<|tool_call>";
@@ -22,15 +24,31 @@ pub(crate) struct Gemma4ToolStreamParser {
     state: State,
     buf: String,
     next_index: usize,
+    tool_schemas: Option<Arc<ToolParamSchemaIndex>>,
 }
 
 impl Gemma4ToolStreamParser {
+    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn new() -> Self {
+        Self::with_tool_schemas(None)
+    }
+
+    pub(crate) fn with_tool_schemas(tool_schemas: Option<Arc<ToolParamSchemaIndex>>) -> Self {
         Self {
             state: State::Outside,
             buf: String::new(),
             next_index: 0,
+            tool_schemas,
         }
+    }
+
+    fn parse_call_checked(&self, payload: &str) -> Option<(String, String)> {
+        let (name, args_json) = parse_gemma4_call(payload)?;
+        let validated = match self.tool_schemas.as_deref() {
+            Some(s) => s.normalize_and_validate_json_args(&name, &args_json).ok()?,
+            None => args_json,
+        };
+        Some((name, validated))
     }
 
     pub(crate) fn has_in_flight_tool_call(&self) -> bool {
@@ -67,7 +85,7 @@ impl Gemma4ToolStreamParser {
                         let payload = self.buf[..pos].trim().to_string();
                         self.buf.drain(..pos + CLOSE_TAG.len());
                         self.state = State::Outside;
-                        if let Some((name, args_json)) = parse_gemma4_call(&payload) {
+                        if let Some((name, args_json)) = self.parse_call_checked(&payload) {
                             let index = self.next_index;
                             self.next_index += 1;
                             out.push(ToolDelta::Start {
@@ -102,7 +120,7 @@ impl Gemma4ToolStreamParser {
             State::Inside => {
                 self.state = State::Outside;
                 let trimmed = rem.trim();
-                if let Some((name, args_json)) = parse_gemma4_call(trimmed) {
+                if let Some((name, args_json)) = self.parse_call_checked(trimmed) {
                     let index = self.next_index;
                     self.next_index += 1;
                     vec![
@@ -306,7 +324,12 @@ fn gemma4_object_to_json(src: &str) -> Option<String> {
                 out.push_str(ident);
                 out.push('"');
             } else {
-                out.push_str(ident);
+                match ident {
+                    "True" | "TRUE" => out.push_str("true"),
+                    "False" | "FALSE" => out.push_str("false"),
+                    "None" | "NONE" | "NULL" => out.push_str("null"),
+                    _ => out.push_str(ident),
+                }
             }
             continue;
         }
@@ -364,5 +387,44 @@ mod tests {
         let v: serde_json::Value = serde_json::from_str(&args_mixed).unwrap();
         assert_eq!(v["url"], "https://example.com:8080/x");
         assert_eq!(v["label"], "a\u{0007}\u{001b}b");
+    }
+
+    #[test]
+    fn test_gemma4_python_literals_and_strict_schema_validation() {
+        let tools = vec![serde_json::json!({
+            "type": "function",
+            "function": {
+                "name": "probe",
+                "strict": true,
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "include_idle": { "type": "boolean" },
+                        "dry_run": { "type": "boolean" },
+                        "note": { "type": "null" }
+                    },
+                    "required": ["include_idle", "dry_run"]
+                }
+            }
+        })];
+        let schemas = ToolParamSchemaIndex::from_raw_tools(Some(&tools));
+        let mut p = Gemma4ToolStreamParser::with_tool_schemas(schemas.clone());
+        let ok_raw =
+            "<|tool_call>call:probe{include_idle:True,dry_run:False,note:None}<tool_call|>";
+        let mut args = String::new();
+        for ev in p.push(ok_raw) {
+            if let ToolDelta::ArgsDelta { delta, .. } = ev {
+                args.push_str(&delta);
+            }
+        }
+        let v: serde_json::Value = serde_json::from_str(&args).unwrap();
+        assert_eq!(v["include_idle"], serde_json::json!(true));
+        assert_eq!(v["dry_run"], serde_json::json!(false));
+        assert_eq!(v["note"], serde_json::Value::Null);
+
+        // Missing required field under strict: true must NOT emit a malformed tool call.
+        let mut p_strict = Gemma4ToolStreamParser::with_tool_schemas(schemas);
+        let bad_evs = p_strict.push("<|tool_call>call:probe{include_idle:True}<tool_call|>");
+        assert!(!bad_evs.iter().any(|e| matches!(e, ToolDelta::Start { .. })));
     }
 }

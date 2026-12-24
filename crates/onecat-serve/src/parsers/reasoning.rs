@@ -501,18 +501,44 @@ impl ReasoningStreamParser {
         }
         self.state = State::After { strip_newlines };
 
-        if self.style == ReasoningStyle::MistralThink {
-            let tags = [MISTRAL_THINK_START, MISTRAL_THINK_END];
-            let earliest = tags
+        let reentry_tags: Option<(&[&str], &[&str])> = match self.style {
+            ReasoningStyle::MistralThink => Some((
+                &[MISTRAL_THINK_START],
+                &[MISTRAL_THINK_START, MISTRAL_THINK_END],
+            )),
+            ReasoningStyle::MuseGlimmer => Some((&[MUSE_SELF_START_FULL], &[MUSE_SELF_START_FULL])),
+            ReasoningStyle::Gemma4 => Some((
+                &[GEMMA4_THINK_START, "<|channel>thought"],
+                &[GEMMA4_THINK_START, "<|channel>thought"],
+            )),
+            ReasoningStyle::Inkling => Some((
+                &[INKLING_MODEL_THINK_START, INKLING_THINK_START],
+                &[INKLING_MODEL_THINK_START, INKLING_THINK_START],
+            )),
+            _ => None,
+        };
+        if let Some((start_tags, scan_tags)) = reentry_tags {
+            let earliest = scan_tags
                 .iter()
                 .filter_map(|&tag| self.buf.find(tag).map(|pos| (pos, tag)))
-                .min_by_key(|(pos, _)| *pos);
+                .min_by_key(|(pos, tag)| (*pos, std::cmp::Reverse(tag.len())));
             if let Some((pos, tag)) = earliest {
+                // For Gemma 4, wait if "<|channel>thought" sits at buffer end so we can consume "\n".
+                if self.style == ReasoningStyle::Gemma4
+                    && tag == "<|channel>thought"
+                    && pos + tag.len() == self.buf.len()
+                {
+                    if pos > 0 {
+                        out.push(ReasoningDelta::Content(self.buf[..pos].to_string()));
+                        self.buf.drain(..pos);
+                    }
+                    return false;
+                }
                 if pos > 0 {
                     out.push(ReasoningDelta::Content(self.buf[..pos].to_string()));
                 }
                 self.buf.drain(..pos + tag.len());
-                if tag == MISTRAL_THINK_START {
+                if start_tags.contains(&tag) {
                     self.state = State::Inside {
                         at_think_start: false,
                         implicit: false,
@@ -520,7 +546,7 @@ impl ReasoningStreamParser {
                 }
                 return !self.buf.is_empty();
             }
-            let keep = max_partial_tag_overlap(&self.buf, &tags);
+            let keep = max_partial_tag_overlap(&self.buf, scan_tags);
             let emit_len = self.buf.len() - keep;
             if emit_len > 0 {
                 out.push(ReasoningDelta::Content(self.buf[..emit_len].to_string()));

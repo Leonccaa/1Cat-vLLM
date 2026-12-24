@@ -538,47 +538,44 @@ impl OnecatEngine {
         Ok(ids.into_iter().map(|id| id as i32).collect())
     }
 
+    pub fn encode_ordinary(&self, text: &str) -> Result<Vec<i32>> {
+        let ids = self.tokenizer.encode_ordinary(text)?;
+        Ok(ids.into_iter().map(|id| id as i32).collect())
+    }
+
     pub fn eos_token_ids(&self) -> &[i32] {
         &self.eos_token_ids
     }
 
     pub fn vocab_pieces(&self) -> Vec<String> {
-        let vs = self.model_cfg.vocab_size;
-        let mut pieces = Vec::with_capacity(vs);
-        for id in 0..vs {
-            pieces.push(
+        (0..self.model_cfg.vocab_size)
+            .map(|id| {
                 self.tokenizer
                     .decode(&[id as u32], false)
-                    .unwrap_or_default(),
-            );
-        }
-        pieces
+                    .unwrap_or_default()
+            })
+            .collect()
     }
 
     pub fn encode(&self, text: &str) -> Result<Vec<i32>> {
         let formatted = self.model_cfg.family.format_prompt(text);
-        let ids = self
-            .prompt_tokens
-            .encode_prompt(&self.tokenizer, formatted.as_ref())?;
-        Ok(ids.into_iter().map(|id| id as i32).collect())
+        self.encode_raw(formatted.as_ref())
+    }
+
+    fn decode_inner(&self, token_ids: &[i32], skip_special: bool) -> Result<String> {
+        let ids: Vec<u32> = token_ids
+            .iter()
+            .filter_map(|&t| u32::try_from(t).ok())
+            .collect();
+        self.tokenizer.decode(&ids, skip_special)
     }
 
     pub fn decode(&self, token_ids: &[i32]) -> Result<String> {
-        let ids: Vec<u32> = token_ids
-            .iter()
-            .filter(|&&t| t >= 0)
-            .map(|&t| t as u32)
-            .collect();
-        self.tokenizer.decode(&ids, true)
+        self.decode_inner(token_ids, true)
     }
 
     pub fn decode_raw(&self, token_ids: &[i32]) -> Result<String> {
-        let ids: Vec<u32> = token_ids
-            .iter()
-            .filter(|&&t| t >= 0)
-            .map(|&t| t as u32)
-            .collect();
-        self.tokenizer.decode(&ids, false)
+        self.decode_inner(token_ids, false)
     }
 
     pub fn decode_token_with_raw_bytes(&self, token_id: i32) -> (String, Option<Vec<u8>>) {
@@ -629,18 +626,18 @@ impl OnecatEngine {
         self.config.effective_served_name()
     }
 
-    /// Returns a lightweight digest of this worker's KV / RadixCache / L2 HiCache block state.
     pub fn radix_digest_info(&self) -> RadixDigestInfo {
         let st = self.stats();
-        let l1_blocks = st.kv_blocks_total.saturating_sub(st.kv_blocks_free);
-        let hot_hashes = self.shared.radix_digest_hashes.read().clone();
+        let fam = self.model_cfg.family;
         RadixDigestInfo {
             worker_id: self.served_name(),
             block_size: self.plan.block_size,
             hash_kind: "token_chain_v1".to_string(),
-            l1_blocks,
+            l1_blocks: st.kv_blocks_total.saturating_sub(st.kv_blocks_free),
             l2_blocks: st.hicache_l2_blocks,
-            hot_hashes,
+            hot_hashes: self.shared.radix_digest_hashes.read().clone(),
+            uses_shifted_mtp_prefix: fam.uses_shifted_mtp_prefix(Some(&self.plan.accel)),
+            lora_prefix_seeds: self.loras.prefix_seeds(),
         }
     }
 

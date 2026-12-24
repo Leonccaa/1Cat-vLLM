@@ -8,6 +8,7 @@ use serde_json::{Value, json};
 
 use crate::parsers::ParserFamily;
 
+use super::tool_grammar_atem::{append_muse_harmony_json_rules, build_muse_glimmer_atem_lark};
 use super::tool_grammar_dsml::{DSML_V32_TAGS, DSML_V41_TAGS, build_dsml_lark};
 use super::tool_grammar_glm::build_glm_xml_lark;
 use super::tool_grammar_qwen4::build_qwen4_xml_lark;
@@ -271,7 +272,7 @@ pub fn build_tool_lark(
         ParserFamily::Inkling2 => Ok(build_inkling2_lark(tools, require_call, opts)),
         ParserFamily::Gemma4 => Ok(build_gemma4_lark(tools, require_call, opts)),
         ParserFamily::Mistral5 => Ok(build_mistral5_lark(tools, require_call, opts)),
-        ParserFamily::MuseGlimmer => Ok(build_hermes_qwen_lark(tools, require_call, opts)),
+        ParserFamily::MuseGlimmer => build_muse_glimmer_atem_lark(tools, require_call, opts),
         ParserFamily::Glm => build_glm_xml_lark(tools, require_call, opts),
     }
 }
@@ -310,11 +311,11 @@ pub fn build_json_with_optional_thinking_lark(schema: &Value, family: ParserFami
             append_mistral_think_rules(&mut g);
             g.push_str("WS: /[ \\t\\r\\n]+/\n");
         }
+        ParserFamily::MuseGlimmer => append_muse_harmony_json_rules(&mut g, &schema_str),
         ParserFamily::Qwen
         | ParserFamily::Qwen4
         | ParserFamily::DeepSeekV41
         | ParserFamily::DeepSeekV32
-        | ParserFamily::MuseGlimmer
         | ParserFamily::Glm
         | ParserFamily::Generic => {
             let _ = writeln!(g, "start: think_block? WS? body");

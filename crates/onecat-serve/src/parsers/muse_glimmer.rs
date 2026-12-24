@@ -240,7 +240,9 @@ impl MuseGlimmerAtemStreamParser {
             let Some(name) = extract_name_attr(attrs).map(unescape_xml) else {
                 continue;
             };
-            let args_json = parse_atem_params(&name, inner, self.schemas.as_deref());
+            let Some(args_json) = parse_atem_params(&name, inner, self.schemas.as_deref()) else {
+                continue;
+            };
             let idx = self.next_index;
             self.next_index += 1;
             out.push(ToolDelta::Start {
@@ -334,7 +336,7 @@ fn parse_atem_params(
     tool_name: &str,
     inner: &str,
     schemas: Option<&ToolParamSchemaIndex>,
-) -> String {
+) -> Option<String> {
     let mut params: Vec<(String, String)> = Vec::new();
     let mut cursor = inner;
     while let Some(p_start) = cursor.find("<atem:parameter") {
@@ -355,10 +357,8 @@ fn parse_atem_params(
         params.push((pname, val_raw.to_string()));
     }
     match schemas {
-        Some(s) => s
-            .format_xml_call_args(tool_name, &params)
-            .unwrap_or_else(|_| format_flat_xml_params(&params, |p| s.param_hint(tool_name, p))),
-        None => format_flat_xml_params(&params, |_| ParamTypeHint::Any),
+        Some(s) => s.format_xml_call_args(tool_name, &params).ok(),
+        None => Some(format_flat_xml_params(&params, |_| ParamTypeHint::Any)),
     }
 }
 
@@ -505,5 +505,59 @@ mod tests {
         assert_eq!(args["tag"], serde_json::json!("true"));
         assert_eq!(args["note"], serde_json::Value::Null);
         assert_eq!(args["retries"], serde_json::json!(3));
+    }
+
+    #[test]
+    fn atem_normalizes_python_bool_and_drops_strict_schema_violations() {
+        let tools = vec![serde_json::json!({
+            "type": "function",
+            "function": {
+                "name": "deploy",
+                "strict": true,
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "include_idle": { "type": "boolean" },
+                        "retries": { "type": "integer" }
+                    },
+                    "required": ["include_idle", "retries"]
+                }
+            }
+        })];
+        let schemas = super::ToolParamSchemaIndex::from_raw_tools(Some(&tools));
+        let ok_raw = "<atem:function_calls><atem:invoke name=\"deploy\">\
+            <atem:parameter name=\"include_idle\">True</atem:parameter>\
+            <atem:parameter name=\"retries\">3</atem:parameter>\
+            </atem:invoke></atem:function_calls>";
+        let parsed = crate::parsers::parse_complete_with_finish_stop_and_tools(
+            ParserFamily::MuseGlimmer,
+            ok_raw,
+            false,
+            true,
+            true,
+            onecat_engine::FinishReason::Stop,
+            None,
+            schemas.clone(),
+        );
+        assert_eq!(parsed.tool_calls.len(), 1);
+        let args: serde_json::Value =
+            serde_json::from_str(&parsed.tool_calls[0].arguments).unwrap();
+        assert_eq!(args["include_idle"], serde_json::json!(true));
+        assert_eq!(args["retries"], serde_json::json!(3));
+
+        let bad_raw = "<atem:function_calls><atem:invoke name=\"deploy\">\
+            <atem:parameter name=\"include_idle\">True</atem:parameter>\
+            </atem:invoke></atem:function_calls>";
+        let bad_parsed = crate::parsers::parse_complete_with_finish_stop_and_tools(
+            ParserFamily::MuseGlimmer,
+            bad_raw,
+            false,
+            true,
+            true,
+            onecat_engine::FinishReason::Stop,
+            None,
+            schemas,
+        );
+        assert!(bad_parsed.tool_calls.is_empty());
     }
 }

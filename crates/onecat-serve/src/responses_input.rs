@@ -237,11 +237,28 @@ fn apply_responses_item(
             let (text, media) = try_extract_content_and_media(item.get("content"))?;
             if role == "assistant" {
                 push_or_merge_assistant(msgs, |m| {
+                    let prev_has_media = !m.media.is_empty() || !m.images.is_empty();
+                    let new_has_media = !media.is_empty();
+                    if new_has_media && !prev_has_media && !m.content.is_empty() {
+                        m.content =
+                            crate::vision_input::vision_expand::escape_literal_media_placeholders(
+                                &m.content,
+                            )
+                            .into_owned();
+                    }
                     if !text.is_empty() {
                         if !m.content.is_empty() {
                             m.content.push('\n');
                         }
-                        m.content.push_str(&text);
+                        if prev_has_media && !new_has_media {
+                            m.content.push_str(
+                                &crate::vision_input::vision_expand::escape_literal_media_placeholders(
+                                    &text,
+                                ),
+                            );
+                        } else {
+                            m.content.push_str(&text);
+                        }
                     }
                     m.images.extend(media_to_images(&media));
                     m.media.extend(media);

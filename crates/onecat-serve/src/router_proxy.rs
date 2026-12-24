@@ -22,14 +22,93 @@ use uuid::Uuid;
 
 use crate::openai_types::openai_error;
 use crate::ops_middleware::{X_REQUEST_ID, validate_api_key_headers};
+use crate::responses::X_ONECAT_RESPONSE_ID;
 use crate::router::{
     PrefixAwareRouter, RADIX_DIGEST_HEARTBEAT_MS, RadixDigestResponse, WorkerInflightGuard,
-    WorkerTelemetry, add_worker_handler, delete_worker_handler, extract_session_affinity_key,
-    list_workers_handler, parse_worker_status_json,
+    WorkerTelemetry, add_worker_handler, delete_worker_handler, list_workers_handler,
+    parse_worker_status_json,
 };
+use crate::router_hash::{RoutingRequestPlan, fnv1a_64_str};
 
 static X_ONECAT_WORKER: HeaderName = HeaderName::from_static("x-onecat-worker");
 const RADIX_DIGEST_POLL_TIMEOUT_MS: u64 = 400;
+const MAX_FAILOVER_ATTEMPTS: usize = 8;
+const FORWARDED_PASSTHROUGH_HEADERS: &[&str] = &[
+    "anthropic-version",
+    "anthropic-beta",
+    "x-session-id",
+    "x-prompt-cache-key",
+    "traceparent",
+    "tracestate",
+];
+
+pub(crate) fn forward_proxy_headers(
+    mut rb: reqwest::RequestBuilder,
+    headers: &axum::http::HeaderMap,
+    fallback_api_key: Option<&str>,
+) -> reqwest::RequestBuilder {
+    let api_key_hdr = headers.get("x-api-key");
+    if let Some(auth) = headers.get(header::AUTHORIZATION) {
+        rb = rb.header(header::AUTHORIZATION, auth.clone());
+    } else if api_key_hdr.is_none()
+        && let Some(k) = fallback_api_key
+    {
+        rb = rb.bearer_auth(k);
+    }
+    if let Some(ak) = api_key_hdr {
+        rb = rb.header("x-api-key", ak.clone());
+    }
+    if let Some(rid) = headers.get(&X_REQUEST_ID) {
+        rb = rb.header(X_REQUEST_ID.clone(), rid.clone());
+    }
+    for &name in FORWARDED_PASSTHROUGH_HEADERS {
+        if let Some(val) = headers.get(name) {
+            rb = rb.header(name, val.clone());
+        }
+    }
+    rb
+}
+
+/// Inspects an upstream `503 Service Unavailable` response. Single-request capacity overflows
+/// (`kv_capacity_exceeded`) exclude the worker for this request only WITHOUT tripping the
+/// circuit breaker; draining/sleeping/unavailable 503s trip the breaker immediately.
+pub(crate) async fn classify_upstream_503(
+    upstream: reqwest::Response,
+) -> (bool, Option<(Option<HeaderValue>, Bytes)>) {
+    let ct = upstream.headers().get(header::CONTENT_TYPE).cloned();
+    let Ok(body) = upstream.bytes().await else {
+        return (true, None);
+    };
+    let is_capacity = serde_json::from_slice::<Value>(&body)
+        .ok()
+        .and_then(|v| {
+            v.get("error")
+                .and_then(|e| e.get("type"))
+                .and_then(Value::as_str)
+                .map(|t| t == "kv_capacity_exceeded")
+        })
+        .unwrap_or(false);
+    if is_capacity {
+        (false, Some((ct, body)))
+    } else {
+        (true, None)
+    }
+}
+
+pub(crate) fn record_response_id_affinity(
+    pool: &PrefixAwareRouter,
+    upstream_headers: &axum::http::HeaderMap,
+    worker_url: &str,
+) {
+    if let Some(resp_id) = upstream_headers
+        .get(&X_ONECAT_RESPONSE_ID)
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && s.len() <= 256)
+    {
+        pool.record_session_affinity(Some(fnv1a_64_str(resp_id)), worker_url);
+    }
+}
 
 /// Polls `GET /v1/radix_digest` and `GET /v1/1cat/status` concurrently across all healthy active
 /// backend workers, refreshing authoritative L1+L2 `hot_hashes` and live KV/queue telemetry.
@@ -414,59 +493,64 @@ async fn proxy_post_with_affinity(
         }
     };
 
-    let (chunks, session_key) = if use_prefix_affinity {
-        (
-            state.extract_request_hashes(&body_bytes),
-            extract_session_affinity_key(&headers, &body_bytes),
-        )
+    let plan = if use_prefix_affinity {
+        state.prepare_routing_plan(&headers, &body_bytes)
     } else {
-        (Vec::new(), None)
+        RoutingRequestPlan::default()
     };
 
     let mut excluded_urls: Vec<String> = Vec::new();
-    let max_attempts = state.worker_count().clamp(1, 3);
+    let mut last_capacity_503: Option<(Option<HeaderValue>, Bytes)> = None;
+    let max_attempts = state.worker_count().clamp(1, MAX_FAILOVER_ATTEMPTS);
     let timeout = Duration::from_secs(state.config().request_timeout_secs.max(1));
 
     for _attempt in 0..max_attempts {
-        let Some(selected) = state.select_worker_with_session(&chunks, session_key, &excluded_urls)
-        else {
+        let Some(selected) = state.select_worker_for_plan(&plan, &excluded_urls) else {
             break;
         };
         let target = format!("{}{}", selected.guard.worker_url(), path_q);
-        let mut rb = state
-            .client()
-            .post(&target)
-            .header(header::CONTENT_TYPE, "application/json")
-            .body(body_bytes.clone());
-        let api_key_hdr = headers.get("x-api-key");
-        if let Some(auth) = headers.get(header::AUTHORIZATION) {
-            rb = rb.header(header::AUTHORIZATION, auth.clone());
-        } else if api_key_hdr.is_none()
-            && let Some(ref k) = state.config().api_key
-        {
-            rb = rb.bearer_auth(k);
-        }
-        if let Some(ak) = api_key_hdr {
-            rb = rb.header("x-api-key", ak.clone());
-        }
-        if let Some(rid) = headers.get(&X_REQUEST_ID) {
-            rb = rb.header(X_REQUEST_ID.clone(), rid.clone());
-        }
+        let rb = forward_proxy_headers(
+            state
+                .client()
+                .post(&target)
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(body_bytes.clone()),
+            &headers,
+            state.config().api_key.as_deref(),
+        );
 
         match tokio::time::timeout(timeout, rb.send()).await {
             Ok(Ok(upstream)) => {
                 if upstream.status() == StatusCode::SERVICE_UNAVAILABLE {
-                    state.record_probe_for_worker(selected.guard.worker_slot(), false, true);
+                    let (trip_breaker, cap_resp) = classify_upstream_503(upstream).await;
+                    if trip_breaker {
+                        state.record_probe_for_worker(selected.guard.worker_slot(), false, true);
+                    } else if cap_resp.is_some() {
+                        last_capacity_503 = cap_resp;
+                    }
                     excluded_urls.push(selected.guard.worker_url().to_string());
                     continue;
                 }
                 if use_prefix_affinity && upstream.status().is_success() {
-                    selected.commit_prefix(&chunks);
-                    state.record_session_affinity(session_key, selected.guard.worker_url());
+                    selected.commit_prefix_for_plan(
+                        &plan,
+                        state.token_block_size(),
+                        state.uses_shifted_mtp_prefix(),
+                    );
+                    state.record_session_affinity(
+                        plan.session.map(|s| s.key),
+                        selected.guard.worker_url(),
+                    );
+                    record_response_id_affinity(
+                        &state,
+                        upstream.headers(),
+                        selected.guard.worker_url(),
+                    );
                 }
                 return stream_upstream_response(
                     upstream,
                     selected.guard,
+                    timeout,
                     state.subscribe_force_shutdown(),
                 );
             }
@@ -493,6 +577,13 @@ async fn proxy_post_with_affinity(
     }
 
     state.record_rejected_503();
+    if let Some((ct, body)) = last_capacity_503 {
+        let mut resp = (StatusCode::SERVICE_UNAVAILABLE, body).into_response();
+        if let Some(ct_val) = ct {
+            resp.headers_mut().insert(header::CONTENT_TYPE, ct_val);
+        }
+        return resp;
+    }
     openai_error(
         StatusCode::SERVICE_UNAVAILABLE,
         "service_unavailable",
@@ -503,17 +594,20 @@ async fn proxy_post_with_affinity(
 fn stream_upstream_response(
     upstream: reqwest::Response,
     guard: WorkerInflightGuard,
+    stream_idle_timeout: Duration,
     force_rx: tokio::sync::watch::Receiver<bool>,
 ) -> Response {
     let status = upstream.status();
     let content_type = upstream.headers().get(header::CONTENT_TYPE).cloned();
     let cache_control = upstream.headers().get(header::CACHE_CONTROL).cloned();
+    let response_id = upstream.headers().get(&X_ONECAT_RESPONSE_ID).cloned();
     let worker_url = guard.worker_url().to_string();
 
-    let byte_stream = Box::pin(upstream.bytes_stream());
+    let byte_stream = Some(Box::pin(upstream.bytes_stream()));
     let guarded = stream::unfold(
-        (byte_stream, Some(guard), force_rx),
-        |(mut s, g, mut rx)| async move {
+        (byte_stream, Some(guard), force_rx, stream_idle_timeout),
+        |(mut s_opt, g, mut rx, idle_to)| async move {
+            let mut s = s_opt.take()?;
             if *rx.borrow() {
                 drop(s);
                 drop(g);
@@ -526,12 +620,17 @@ fn stream_upstream_response(
                     drop(g);
                     None
                 }
-                item = s.next() => match item {
-                    Some(Ok(chunk)) => Some((Ok::<Bytes, std::io::Error>(chunk), (s, g, rx))),
-                    Some(Err(e)) => Some((Err(std::io::Error::other(e.to_string())), (s, g, rx))),
-                    None => {
+                timed = tokio::time::timeout(idle_to, s.next()) => match timed {
+                    Ok(Some(Ok(chunk))) => Some((Ok::<Bytes, std::io::Error>(chunk), (Some(s), g, rx, idle_to))),
+                    Ok(Some(Err(e))) => Some((Err(std::io::Error::other(e.to_string())), (Some(s), g, rx, idle_to))),
+                    Ok(None) => {
                         drop(g);
                         None
+                    }
+                    Err(_) => {
+                        drop(s);
+                        drop(g);
+                        Some((Err(std::io::Error::new(std::io::ErrorKind::TimedOut, "upstream stream idle timeout")), (None, None, rx, idle_to)))
                     }
                 }
             }
@@ -548,6 +647,9 @@ fn stream_upstream_response(
     }
     if let Some(cc) = cache_control {
         builder = builder.header(header::CACHE_CONTROL, cc);
+    }
+    if let Some(rid) = response_id {
+        builder = builder.header(X_ONECAT_RESPONSE_ID.clone(), rid);
     }
     if let Ok(hv) = HeaderValue::from_str(&worker_url) {
         builder = builder.header(X_ONECAT_WORKER.clone(), hv);

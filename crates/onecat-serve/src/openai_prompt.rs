@@ -296,6 +296,9 @@ pub(crate) fn prepare_chat_prompt(
     let has_tools = tools_slice.is_some_and(|t| !t.is_empty());
     let parse_tools = has_tools && tool_choice != ToolChoice::None;
 
+    if input.messages.is_empty() {
+        return Err("messages must not be empty".to_string());
+    }
     let mut tmpl_msgs = ChatMessage::try_into_template_messages(input.messages)?;
     validate_tool_result_references(&tmpl_msgs)?;
     if let Some(ref c) = constraint {
@@ -395,10 +398,12 @@ pub(super) async fn encode_chat_prompt(
         })
     } else {
         let t_tok = Instant::now();
-        let prompt_tokens = state
-            .engine
-            .encode(&rendered.text)
-            .map_err(|e| e.to_string())?;
+        let prompt_tokens = vision_input::vision_expand::encode_rendered_text_safe(
+            &state.engine,
+            &rendered.text,
+            true,
+        )
+        .map_err(|e| e.to_string())?;
         span.record_tokenize(t_tok.elapsed());
         Ok(EncodedChatPrompt {
             prompt_tokens,

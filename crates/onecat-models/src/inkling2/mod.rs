@@ -422,7 +422,12 @@ impl Inkling2Rank {
                 weight: LmHeadWeight::Linear(resolved.lm_head),
             },
             stream,
-        )?;
+        )?
+        .with_unpadded_vocab_size(unpadded_vocab_size)
+        .with_final_logit_softcapping(
+            (resolved.meta.final_logit_softcapping > 0.0)
+                .then_some(resolved.meta.final_logit_softcapping),
+        );
 
         let vision = VisionBridge::from_arena(sess, &arena, hidden_size, stream)?;
         let num_core_layers = resolved

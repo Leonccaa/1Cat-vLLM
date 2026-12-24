@@ -277,6 +277,7 @@ impl Qwen35DenseRank {
                     n: self.lm_head.vocab_local,
                     k: self.lm_head.hidden_size,
                     vocab_offset: self.lm_head.vocab_offset,
+                    unpadded_vocab_size: self.lm_head.unpadded_vocab_size,
                     ..Default::default()
                 },
                 stream,

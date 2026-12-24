@@ -1,15 +1,17 @@
 // SPDX-License-Identifier: LicenseRef-MITNC-1.0
 // Copyright (c) 2025-2026 1CatAI and contributors
-// 1Cat-vLLM 2.2.1 — SGLang-style Prefix-Aware DP Load Balancer (`onecat router`).
+// 1Cat-vLLM 2.3.1 — SGLang-style Prefix-Aware DP Load Balancer (`onecat router`).
 
 use std::cmp::Reverse;
-use std::collections::HashSet;
+use std::collections::HashMap;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, RwLock, RwLockReadGuard, RwLockWriteGuard};
 use std::time::Duration;
 
 use anyhow::{Result, bail};
+use axum::http::HeaderMap;
+use onecat_engine::{ModelFamily, OnecatTokenizer};
 use serde::{Deserialize, Serialize};
 use tokenizers::Tokenizer;
 use tokio::sync::watch;
@@ -17,10 +19,18 @@ use tracing::{info, warn};
 
 use crate::chat_template::ChatTemplateRenderer;
 use crate::ops_middleware::{DEFAULT_MAX_BODY_BYTES, DEFAULT_REQUEST_TIMEOUT_SECS};
-use crate::router_hash::{PrefixTrie, SessionAffinityTable};
+use crate::router_hash::{
+    RoutingRequestPlan, SessionAffinityKey, SessionAffinityTable, extract_session_affinity,
+    hash_token_blocks_aligned,
+};
+use crate::router_prompt::{
+    extract_requested_model, extract_router_prompt_tokens, load_router_onecat_tokenizer,
+};
 
 #[path = "router_admin.rs"]
 mod router_admin;
+#[path = "router_slot.rs"]
+mod router_slot;
 
 pub use crate::router_hash::{
     DEFAULT_TOKEN_BLOCK_SIZE, HASH_KIND_BYTE_CHUNK, HASH_KIND_TOKEN_CHAIN, chunk_hash_bytes,
@@ -40,6 +50,7 @@ pub use router_admin::{
 pub(crate) use router_admin::{
     add_worker_handler, delete_worker_handler, list_workers_handler, router_shutdown_signal,
 };
+pub use router_slot::{SelectedWorker, WorkerInflightGuard, WorkerSlot};
 
 fn lock_read<T>(lock: &RwLock<T>) -> RwLockReadGuard<'_, T> {
     lock.read()
@@ -51,7 +62,9 @@ fn lock_write<T>(lock: &RwLock<T>) -> RwLockWriteGuard<'_, T> {
         .unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
-const DEFAULT_TRIE_MAX_NODES: usize = 8192;
+/// Soft sticky-session score bonus (~3 in-flight requests) so `load = 1` does not break warm
+/// Agent affinity while still yielding to `KV >= 90%` spillover and `balance_threshold`.
+const STICKY_SESSION_SCORE_BONUS: i64 = 150_000;
 /// Default interval (in ms) for polling `GET /v1/radix_digest` from every healthy worker.
 pub const RADIX_DIGEST_HEARTBEAT_MS: u64 = 500;
 
@@ -65,20 +78,21 @@ pub struct RadixDigestResponse {
     pub l1_blocks: usize,
     pub l2_blocks: usize,
     pub hot_hashes: Vec<u64>,
+    #[serde(default)]
+    pub uses_shifted_mtp_prefix: bool,
+    #[serde(default)]
+    pub lora_prefix_seeds: HashMap<String, u64>,
 }
 
 /// Configuration for the prefix-aware DP router (`onecat router`).
 #[derive(Debug, Clone)]
 pub struct RouterConfig {
     pub workers: Vec<String>,
-    /// Prefill cluster URLs for PD-disaggregated routing (`--prefill`).
     pub prefill_workers: Vec<String>,
-    /// Decode cluster URLs for PD-disaggregated routing (`--decode`).
     pub decode_workers: Vec<String>,
     pub host: String,
     pub port: u16,
     pub api_key: Option<String>,
-    /// Optional `tokenizer.json` file or model directory for exact `token_chain_v1` hash alignment.
     pub tokenizer_path: Option<PathBuf>,
     pub health_interval_secs: u64,
     pub balance_threshold: usize,
@@ -106,291 +120,16 @@ impl Default for RouterConfig {
     }
 }
 
-#[derive(Default)]
-struct AuthoritativeDigest {
-    active: bool,
-    worker_id: String,
-    block_size: usize,
-    hash_kind: String,
-    l1_blocks: usize,
-    l2_blocks: usize,
-    hot_hashes: HashSet<u64>,
-}
-
-/// Per-worker runtime state: prefix trie, authoritative radix digest, KV telemetry, load & health.
-pub struct WorkerSlot {
-    pub url: String,
-    expected_hash_kind: &'static str,
-    in_flight: AtomicUsize,
-    healthy: AtomicBool,
-    draining: AtomicBool,
-    consecutive_failures: AtomicU32,
-    total_routed: AtomicU64,
-    prefix_hits: AtomicU64,
-    digest_updates: AtomicU64,
-    kv_usage_bits: AtomicU64,
-    waiting_requests: AtomicUsize,
-    running_requests: AtomicUsize,
-    trie: Mutex<PrefixTrie>,
-    digest: Mutex<AuthoritativeDigest>,
-}
-
-impl WorkerSlot {
-    fn new(url: String, expected_hash_kind: &'static str) -> Self {
-        Self {
-            url: url.trim_end_matches('/').to_string(),
-            expected_hash_kind,
-            in_flight: AtomicUsize::new(0),
-            healthy: AtomicBool::new(true),
-            draining: AtomicBool::new(false),
-            consecutive_failures: AtomicU32::new(0),
-            total_routed: AtomicU64::new(0),
-            prefix_hits: AtomicU64::new(0),
-            digest_updates: AtomicU64::new(0),
-            kv_usage_bits: AtomicU64::new(0.0_f64.to_bits()),
-            waiting_requests: AtomicUsize::new(0),
-            running_requests: AtomicUsize::new(0),
-            trie: Mutex::new(PrefixTrie::new(DEFAULT_TRIE_MAX_NODES)),
-            digest: Mutex::new(AuthoritativeDigest::default()),
-        }
-    }
-
-    pub fn is_healthy(&self) -> bool {
-        self.healthy.load(Ordering::Acquire)
-    }
-
-    pub fn is_draining(&self) -> bool {
-        self.draining.load(Ordering::SeqCst)
-    }
-
-    pub fn in_flight(&self) -> usize {
-        self.in_flight.load(Ordering::SeqCst)
-    }
-
-    pub fn kv_usage_ratio(&self) -> f64 {
-        f64::from_bits(self.kv_usage_bits.load(Ordering::Acquire))
-    }
-
-    pub fn waiting_requests(&self) -> usize {
-        self.waiting_requests.load(Ordering::Acquire)
-    }
-
-    pub fn running_requests(&self) -> usize {
-        self.running_requests.load(Ordering::Acquire)
-    }
-
-    pub fn effective_load(&self) -> usize {
-        self.in_flight()
-            .max(self.running_requests())
-            .saturating_add(self.waiting_requests())
-    }
-
-    pub fn update_telemetry(&self, telemetry: WorkerTelemetry) {
-        let kv = if telemetry.kv_usage_ratio.is_finite() {
-            telemetry.kv_usage_ratio.clamp(0.0, 1.0)
-        } else {
-            0.0
-        };
-        self.kv_usage_bits.store(kv.to_bits(), Ordering::Release);
-        self.waiting_requests
-            .store(telemetry.waiting_requests, Ordering::Release);
-        self.running_requests
-            .store(telemetry.running_requests, Ordering::Release);
-    }
-
-    pub fn total_routed(&self) -> u64 {
-        self.total_routed.load(Ordering::Relaxed)
-    }
-
-    pub fn prefix_hits(&self) -> u64 {
-        self.prefix_hits.load(Ordering::Relaxed)
-    }
-
-    pub fn digest_updates(&self) -> u64 {
-        self.digest_updates.load(Ordering::Acquire)
-    }
-
-    pub fn has_authoritative_digest(&self) -> bool {
-        self.digest.lock().map(|d| d.active).unwrap_or(false)
-    }
-
-    pub fn l1_blocks(&self) -> usize {
-        self.digest.lock().map(|d| d.l1_blocks).unwrap_or(0)
-    }
-
-    pub fn l2_blocks(&self) -> usize {
-        self.digest.lock().map(|d| d.l2_blocks).unwrap_or(0)
-    }
-
-    pub fn radix_blocks(&self) -> usize {
-        self.l1_blocks().saturating_add(self.l2_blocks())
-    }
-
-    pub fn admin_info(&self) -> WorkerAdminInfo {
-        WorkerAdminInfo {
-            url: self.url.clone(),
-            healthy: self.is_healthy(),
-            inflight: self.in_flight(),
-            kv_usage_ratio: self.kv_usage_ratio(),
-            waiting_requests: self.waiting_requests(),
-            running_requests: self.running_requests(),
-            radix_blocks: self.radix_blocks(),
-            total_requests: self.total_routed(),
-            prefix_hits: self.prefix_hits(),
-            draining: self.is_draining(),
-        }
-    }
-
-    pub fn digest_snapshot(&self) -> RadixDigestResponse {
-        let Ok(d) = self.digest.lock() else {
-            return RadixDigestResponse {
-                worker_id: self.url.clone(),
-                hash_kind: self.expected_hash_kind.to_string(),
-                ..RadixDigestResponse::default()
-            };
-        };
-        let mut hashes: Vec<u64> = d.hot_hashes.iter().copied().collect();
-        hashes.sort_unstable();
-        RadixDigestResponse {
-            worker_id: if d.worker_id.is_empty() {
-                self.url.clone()
-            } else {
-                d.worker_id.clone()
-            },
-            block_size: d.block_size,
-            hash_kind: if d.hash_kind.is_empty() {
-                self.expected_hash_kind.to_string()
-            } else {
-                d.hash_kind.clone()
-            },
-            l1_blocks: d.l1_blocks,
-            l2_blocks: d.l2_blocks,
-            hot_hashes: hashes,
-        }
-    }
-
-    /// Applies an authoritative `/v1/radix_digest` snapshot.
-    /// When `resp.hash_kind` matches this router's hash domain (`token_chain_v1` or
-    /// `byte_chunk_v1`), replaces local approximate trie state with `resp.hot_hashes`.
-    /// When domains differ (e.g., worker sends `token_chain_v1` while router runs without a
-    /// tokenizer), updates L1/L2 stats without wiping the local byte-chunk prefix trie.
-    pub fn apply_radix_digest(&self, resp: RadixDigestResponse) {
-        let domain_matches = resp.hash_kind == self.expected_hash_kind;
-        if let Ok(mut d) = self.digest.lock() {
-            d.worker_id = resp.worker_id;
-            d.block_size = resp.block_size;
-            d.hash_kind = resp.hash_kind;
-            d.l1_blocks = resp.l1_blocks;
-            d.l2_blocks = resp.l2_blocks;
-            if domain_matches {
-                d.hot_hashes = resp.hot_hashes.into_iter().collect();
-                d.active = true;
-            }
-        }
-        if domain_matches && let Ok(mut t) = self.trie.lock() {
-            t.clear();
-        }
-        self.digest_updates.fetch_add(1, Ordering::Release);
-    }
-
-    fn prefix_match(&self, chunks: &[u64]) -> usize {
-        if chunks.is_empty() {
-            return 0;
-        }
-        if let Ok(d) = self.digest.lock()
-            && d.active
-        {
-            // `token_chain_v1` hashes are cumulatively chained, so a hit at index `i`
-            // guarantees all prefix blocks `0..=i` match even when top-K digests contain leaves.
-            if self.expected_hash_kind == HASH_KIND_TOKEN_CHAIN {
-                return chunks
-                    .iter()
-                    .rposition(|h| d.hot_hashes.contains(h))
-                    .map_or(0, |idx| idx + 1);
-            }
-            return chunks.iter().filter(|h| d.hot_hashes.contains(h)).count();
-        }
-        self.trie
-            .lock()
-            .map(|t| t.longest_prefix_match(chunks))
-            .unwrap_or(0)
-    }
-
-    fn record_prefix(&self, chunks: &[u64]) {
-        const MAX_AUTHORITATIVE_HOT_HASHES: usize = 16_384;
-        if chunks.is_empty() {
-            return;
-        }
-        if let Ok(mut d) = self.digest.lock()
-            && d.active
-        {
-            for &h in chunks {
-                if d.hot_hashes.len() >= MAX_AUTHORITATIVE_HOT_HASHES {
-                    break;
-                }
-                d.hot_hashes.insert(h);
-            }
-            return;
-        }
-        if let Ok(mut t) = self.trie.lock() {
-            t.insert(chunks);
-        }
-    }
-}
-
-/// RAII guard holding a worker's `in_flight` count until the proxied stream completes or drops.
-pub struct WorkerInflightGuard {
-    worker: Arc<WorkerSlot>,
-    pool: Arc<RwLock<Vec<Arc<WorkerSlot>>>>,
-}
-
-impl WorkerInflightGuard {
-    pub fn worker_url(&self) -> &str {
-        &self.worker.url
-    }
-
-    pub fn worker_slot(&self) -> &Arc<WorkerSlot> {
-        &self.worker
-    }
-}
-
-impl Drop for WorkerInflightGuard {
-    fn drop(&mut self) {
-        let prev = self.worker.in_flight.fetch_sub(1, Ordering::SeqCst);
-        if prev == 1 && self.worker.draining.load(Ordering::SeqCst) {
-            let mut pool = lock_write(&self.pool);
-            pool.retain(|w| {
-                !Arc::ptr_eq(w, &self.worker)
-                    || !w.draining.load(Ordering::SeqCst)
-                    || w.in_flight.load(Ordering::SeqCst) > 0
-            });
-        }
-    }
-}
-
-/// Result of prefix-aware worker selection.
-pub struct SelectedWorker {
-    pub index: usize,
-    pub matched_chunks: usize,
-    pub match_ratio: f64,
-    pub guard: WorkerInflightGuard,
-}
-
-impl SelectedWorker {
-    /// Commits prefix ownership to this worker's routing table once the upstream request succeeds.
-    pub fn commit_prefix(&self, chunks: &[u64]) {
-        self.guard.worker.record_prefix(chunks);
-    }
-}
-
 /// SGLang-style Prefix-Aware & KV-Load-Aware Data-Parallel Router unifying multiple 1Cat-vLLM nodes.
 pub struct PrefixAwareRouter {
     config: RouterConfig,
-    tokenizer: Option<Arc<Tokenizer>>,
+    tokenizer: Option<Arc<OnecatTokenizer>>,
     chat_renderer: Option<Arc<ChatTemplateRenderer>>,
+    model_family: Option<ModelFamily>,
     session_affinity: Mutex<SessionAffinityTable>,
     hash_kind: &'static str,
     token_block_size: AtomicUsize,
+    uses_shifted_mtp_prefix: AtomicBool,
     workers: Arc<RwLock<Vec<Arc<WorkerSlot>>>>,
     client: reqwest::Client,
     requests_total: AtomicU64,
@@ -401,18 +140,23 @@ pub struct PrefixAwareRouter {
 
 impl PrefixAwareRouter {
     pub fn new(config: RouterConfig) -> Result<Arc<Self>> {
-        let (tokenizer, chat_renderer) = match config.tokenizer_path.as_deref() {
-            Some(path) => (
-                Some(load_router_tokenizer(path)?),
-                load_router_chat_renderer(path),
-            ),
-            None => (None, None),
+        let (tokenizer, chat_renderer, model_family) = match config.tokenizer_path.as_deref() {
+            Some(path) => {
+                let (tok, fam) = load_router_onecat_tokenizer(path)?;
+                (Some(tok), load_router_chat_renderer(path), fam)
+            }
+            None => (None, None, None),
         };
-        Self::build(config, tokenizer, chat_renderer)
+        Self::build(config, tokenizer, chat_renderer, model_family)
     }
 
     pub fn with_tokenizer(config: RouterConfig, tokenizer: Arc<Tokenizer>) -> Result<Arc<Self>> {
-        Self::build(config, Some(tokenizer), None)
+        Self::build(
+            config,
+            Some(Arc::new(OnecatTokenizer::from_hf_arc(tokenizer))),
+            None,
+            None,
+        )
     }
 
     pub fn with_tokenizer_and_renderer(
@@ -420,13 +164,28 @@ impl PrefixAwareRouter {
         tokenizer: Arc<Tokenizer>,
         chat_renderer: Arc<ChatTemplateRenderer>,
     ) -> Result<Arc<Self>> {
-        Self::build(config, Some(tokenizer), Some(chat_renderer))
+        Self::build(
+            config,
+            Some(Arc::new(OnecatTokenizer::from_hf_arc(tokenizer))),
+            Some(chat_renderer),
+            None,
+        )
+    }
+
+    pub fn with_onecat_tokenizer_renderer_and_family(
+        config: RouterConfig,
+        tokenizer: Arc<OnecatTokenizer>,
+        chat_renderer: Option<Arc<ChatTemplateRenderer>>,
+        model_family: Option<ModelFamily>,
+    ) -> Result<Arc<Self>> {
+        Self::build(config, Some(tokenizer), chat_renderer, model_family)
     }
 
     fn build(
         mut config: RouterConfig,
-        tokenizer: Option<Arc<Tokenizer>>,
+        tokenizer: Option<Arc<OnecatTokenizer>>,
         chat_renderer: Option<Arc<ChatTemplateRenderer>>,
+        model_family: Option<ModelFamily>,
     ) -> Result<Arc<Self>> {
         config.api_key = config.api_key.filter(|s| !s.trim().is_empty());
         let urls: Vec<String> = config
@@ -458,9 +217,11 @@ impl PrefixAwareRouter {
             config,
             tokenizer,
             chat_renderer,
+            model_family,
             session_affinity: Mutex::new(SessionAffinityTable::default()),
             hash_kind,
             token_block_size: AtomicUsize::new(DEFAULT_TOKEN_BLOCK_SIZE),
+            uses_shifted_mtp_prefix: AtomicBool::new(false),
             workers: Arc::new(RwLock::new(workers)),
             client,
             requests_total: AtomicU64::new(0),
@@ -494,17 +255,66 @@ impl PrefixAwareRouter {
         self.token_block_size.load(Ordering::Acquire)
     }
 
-    /// Extracts prefix hashes from a JSON inference payload using this router's active hash domain.
+    pub fn uses_shifted_mtp_prefix(&self) -> bool {
+        self.uses_shifted_mtp_prefix.load(Ordering::Acquire)
+    }
+
     pub fn extract_request_hashes(&self, body: &[u8]) -> Vec<u64> {
         if let Some(ref tok) = self.tokenizer {
-            extract_token_prefix_hashes_with_renderer(
+            let Some(tokens) = extract_router_prompt_tokens(
                 tok,
                 self.chat_renderer.as_deref(),
+                self.model_family,
                 body,
+            ) else {
+                return Vec::new();
+            };
+            hash_token_blocks_aligned(
+                &tokens,
                 self.token_block_size(),
+                self.uses_shifted_mtp_prefix(),
+                0,
             )
         } else {
             extract_prefix_chunks(body)
+        }
+    }
+
+    pub(crate) fn prepare_routing_plan(
+        &self,
+        headers: &HeaderMap,
+        body: &[u8],
+    ) -> RoutingRequestPlan {
+        let session = extract_session_affinity(headers, body);
+        let model = extract_requested_model(body);
+        if let Some(ref tok) = self.tokenizer {
+            let tokens = extract_router_prompt_tokens(
+                tok,
+                self.chat_renderer.as_deref(),
+                self.model_family,
+                body,
+            );
+            let chunks = tokens.as_deref().map_or_else(Vec::new, |t| {
+                hash_token_blocks_aligned(
+                    t,
+                    self.token_block_size(),
+                    self.uses_shifted_mtp_prefix(),
+                    0,
+                )
+            });
+            RoutingRequestPlan {
+                chunks,
+                tokens,
+                model,
+                session,
+            }
+        } else {
+            RoutingRequestPlan {
+                chunks: extract_prefix_chunks(body),
+                tokens: None,
+                model,
+                session,
+            }
         }
     }
 
@@ -583,17 +393,17 @@ impl PrefixAwareRouter {
     }
 
     fn apply_digest_to_slot(&self, w: &WorkerSlot, digest: RadixDigestResponse) {
-        if self.hash_kind == HASH_KIND_TOKEN_CHAIN
-            && digest.hash_kind == HASH_KIND_TOKEN_CHAIN
-            && digest.block_size > 0
-        {
-            self.token_block_size
-                .store(digest.block_size, Ordering::Release);
+        if self.hash_kind == HASH_KIND_TOKEN_CHAIN && digest.hash_kind == HASH_KIND_TOKEN_CHAIN {
+            if digest.block_size > 0 {
+                self.token_block_size
+                    .store(digest.block_size, Ordering::Release);
+            }
+            self.uses_shifted_mtp_prefix
+                .store(digest.uses_shifted_mtp_prefix, Ordering::Release);
         }
         w.apply_radix_digest(digest);
     }
 
-    /// Applies worker `idx`'s authoritative `/v1/radix_digest` snapshot.
     pub fn apply_worker_radix_digest(&self, idx: usize, digest: RadixDigestResponse) {
         let pool = lock_read(&self.workers);
         if let Some(w) = pool.get(idx) {
@@ -601,7 +411,6 @@ impl PrefixAwareRouter {
         }
     }
 
-    /// Applies a worker's authoritative `/v1/radix_digest` snapshot matched by worker URL.
     pub fn apply_worker_radix_digest_by_url(&self, url: &str, digest: RadixDigestResponse) {
         let pool = lock_read(&self.workers);
         if let Some(w) = pool.iter().find(|w| w.url == url) {
@@ -609,7 +418,6 @@ impl PrefixAwareRouter {
         }
     }
 
-    /// Polls `GET /v1/radix_digest` and `/v1/1cat/status` once across healthy active workers.
     pub async fn poll_radix_digests_once(&self) {
         poll_radix_digests_once(self).await;
     }
@@ -642,17 +450,14 @@ impl PrefixAwareRouter {
         }
     }
 
-    /// KV-load-aware prefix scoring policy:
-    /// - Excludes unhealthy and draining workers.
-    /// - Maximizes RadixCache prefix hits while KV occupancy is healthy (`< 90%`).
-    /// - Strongly penalizes KV-saturated workers (`kv_usage_ratio >= 0.90`) so requests spill
-    ///   over to under-loaded replicas instead of triggering KV OOM preemption, while preserving
-    ///   deterministic tie-breaking and failover when all workers are heavily loaded.
     pub fn select_worker(&self, chunks: &[u64], exclude: &[usize]) -> Option<SelectedWorker> {
-        self.select_worker_filtered(chunks, None, |idx, _| !exclude.contains(&idx))
+        let plan = RoutingRequestPlan {
+            chunks: chunks.to_vec(),
+            ..Default::default()
+        };
+        self.select_worker_filtered(&plan, None, false, |idx, _| !exclude.contains(&idx))
     }
 
-    /// Selects a worker excluding any worker URLs already attempted during proxy failover.
     pub fn select_worker_excluding_urls(
         &self,
         chunks: &[u64],
@@ -661,28 +466,45 @@ impl PrefixAwareRouter {
         self.select_worker_with_session(chunks, None, exclude_urls)
     }
 
-    /// Selects a worker using prefix match, KV pressure, and optional sticky Agent session affinity.
     pub fn select_worker_with_session(
         &self,
         chunks: &[u64],
         session_key: Option<u64>,
         exclude_urls: &[String],
     ) -> Option<SelectedWorker> {
-        let sticky_url = session_key.and_then(|k| {
+        let plan = RoutingRequestPlan {
+            chunks: chunks.to_vec(),
+            session: session_key.map(|key| SessionAffinityKey {
+                key,
+                stateful: false,
+            }),
+            ..Default::default()
+        };
+        self.select_worker_for_plan(&plan, exclude_urls)
+    }
+
+    pub(crate) fn select_worker_for_plan(
+        &self,
+        plan: &RoutingRequestPlan,
+        exclude_urls: &[String],
+    ) -> Option<SelectedWorker> {
+        let sticky_url = plan.session.and_then(|sk| {
             self.session_affinity
                 .lock()
                 .ok()
-                .and_then(|t| t.get(k).map(ToOwned::to_owned))
+                .and_then(|mut t| t.get(sk.key))
         });
-        self.select_worker_filtered(chunks, sticky_url.as_deref(), |_, w| {
+        let stateful = plan.session.is_some_and(|sk| sk.stateful);
+        self.select_worker_filtered(plan, sticky_url.as_deref(), stateful, |_, w| {
             !exclude_urls.iter().any(|u| u == &w.url)
         })
     }
 
     fn select_worker_filtered<P>(
         &self,
-        chunks: &[u64],
+        plan: &RoutingRequestPlan,
         sticky_url: Option<&str>,
+        stateful_sticky: bool,
         allow: P,
     ) -> Option<SelectedWorker>
     where
@@ -706,67 +528,108 @@ impl PrefixAwareRouter {
             return None;
         }
 
+        let block_size = self.token_block_size();
+        let shifted = self.uses_shifted_mtp_prefix();
         let min_load = candidates.iter().map(|c| c.1).min().unwrap_or(0);
         let max_load = candidates.iter().map(|c| c.1).max().unwrap_or(0);
         let imbalanced = max_load.saturating_sub(min_load) > self.config.balance_threshold;
 
-        let mut best: Option<(usize, usize, i64, bool, bool, usize, u64)> = None;
+        #[derive(Clone, Copy)]
+        struct CandidateScore {
+            idx: usize,
+            matched: usize,
+            denom: usize,
+            score: i64,
+            kv_saturated: bool,
+            hard_pin: bool,
+            sticky_hit: bool,
+            load: usize,
+            routed: u64,
+        }
+        let mut best: Option<CandidateScore> = None;
         for (idx, load, kv, routed) in candidates {
-            let matched = pool[idx].prefix_match(chunks);
-            let match_ratio = if chunks.is_empty() {
+            let (matched, denom) = pool[idx].prefix_match_plan(
+                &plan.chunks,
+                plan.tokens.as_deref(),
+                plan.model.as_deref(),
+                block_size,
+                shifted,
+            );
+            let match_ratio = if denom == 0 {
                 0.0
             } else {
-                matched as f64 / chunks.len() as f64
+                matched as f64 / denom as f64
             };
             let kv_saturated = kv >= KV_PRESSURE_HIGH_WATERMARK;
-            let sticky_hit = !kv_saturated && sticky_url == Some(pool[idx].url.as_str());
-            let score = compute_kv_load_score(match_ratio, load, kv);
+            let url_matches = sticky_url == Some(pool[idx].url.as_str());
+            let hard_pin = stateful_sticky && url_matches;
+            let sticky_hit = !kv_saturated && url_matches;
+            let base_score = compute_kv_load_score(match_ratio, load, kv);
+            let score = if sticky_hit {
+                base_score.saturating_add(STICKY_SESSION_SCORE_BONUS)
+            } else {
+                base_score
+            };
+            let cand = CandidateScore {
+                idx,
+                matched,
+                denom,
+                score,
+                kv_saturated,
+                hard_pin,
+                sticky_hit,
+                load,
+                routed,
+            };
             let better = match best {
                 None => true,
-                Some((b_idx, b_matched, b_score, b_sat, b_sticky, b_load, b_routed)) => {
-                    if imbalanced {
+                Some(b) => {
+                    if cand.hard_pin != b.hard_pin {
+                        cand.hard_pin
+                    } else if imbalanced {
                         (
-                            !kv_saturated,
-                            Reverse(load),
-                            score,
-                            matched,
-                            sticky_hit,
-                            Reverse(routed),
-                            Reverse(idx),
+                            !cand.kv_saturated,
+                            Reverse(cand.load),
+                            cand.score,
+                            cand.matched,
+                            cand.sticky_hit,
+                            Reverse(cand.routed),
+                            Reverse(cand.idx),
                         ) > (
-                            !b_sat,
-                            Reverse(b_load),
-                            b_score,
-                            b_matched,
-                            b_sticky,
-                            Reverse(b_routed),
-                            Reverse(b_idx),
+                            !b.kv_saturated,
+                            Reverse(b.load),
+                            b.score,
+                            b.matched,
+                            b.sticky_hit,
+                            Reverse(b.routed),
+                            Reverse(b.idx),
                         )
                     } else {
                         (
-                            score,
-                            matched,
-                            sticky_hit,
-                            Reverse(load),
-                            Reverse(routed),
-                            Reverse(idx),
+                            cand.score,
+                            cand.matched,
+                            cand.sticky_hit,
+                            Reverse(cand.load),
+                            Reverse(cand.routed),
+                            Reverse(cand.idx),
                         ) > (
-                            b_score,
-                            b_matched,
-                            b_sticky,
-                            Reverse(b_load),
-                            Reverse(b_routed),
-                            Reverse(b_idx),
+                            b.score,
+                            b.matched,
+                            b.sticky_hit,
+                            Reverse(b.load),
+                            Reverse(b.routed),
+                            Reverse(b.idx),
                         )
                     }
                 }
             };
             if better {
-                best = Some((idx, matched, score, kv_saturated, sticky_hit, load, routed));
+                best = Some(cand);
             }
         }
 
-        let (idx, matched, _, _, _, _, _) = best?;
+        let best = best?;
+        let (idx, matched, denom) = (best.idx, best.matched, best.denom);
         let worker = Arc::clone(&pool[idx]);
         worker.in_flight.fetch_add(1, Ordering::SeqCst);
         worker.total_routed.fetch_add(1, Ordering::Relaxed);
@@ -774,10 +637,10 @@ impl PrefixAwareRouter {
             worker.prefix_hits.fetch_add(1, Ordering::Relaxed);
         }
         drop(pool);
-        let match_ratio = if chunks.is_empty() {
+        let match_ratio = if denom == 0 {
             0.0
         } else {
-            matched as f64 / chunks.len() as f64
+            matched as f64 / denom as f64
         };
         Some(SelectedWorker {
             index: idx,
@@ -798,3 +661,7 @@ mod tests;
 #[cfg(test)]
 #[path = "router_admin_tests.rs"]
 mod admin_tests;
+
+#[cfg(test)]
+#[path = "router_wave6d_tests.rs"]
+mod wave6d_tests;

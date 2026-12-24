@@ -474,19 +474,23 @@ OnecatStatus dispatch_lm_head_qpn_sm86(const OnecatLmHeadQpnDesc* desc,
   OnecatStatus st = ensure_lm_scratch(dev, need, &d_v, &d_i);
   if (st != ONECAT_OK) return st;
 
+  const int32_t valid_n =
+      (!hot_mode && desc->unpadded_vocab_size > 0)
+          ? std::max<int32_t>(0, std::min<int32_t>(desc->n, desc->unpadded_vocab_size - desc->vocab_offset))
+          : desc->n;
   if (desc->m == 1) {
     const dim3 grid(static_cast<unsigned>(kLmCtas), 1u);
     lm_head_qpn_scan_sm86_kernel<IS_INT4><<<grid, 256, 0, cu_stream>>>(
         static_cast<const half*>(desc->input), desc->codes,
         static_cast<const half*>(desc->scales_f16), d_v, d_i, 1, desc->n,
-        desc->k, cand_k);
+        valid_n, desc->k, cand_k);
   } else {
     for (int32_t m0 = 0; m0 < desc->m; m0 += 8) {
       const int32_t bm = std::min<int32_t>(8, desc->m - m0);
       lm_head_qpn_scan_tc8_sm86_kernel<IS_INT4><<<kLmCtas, 256, 0, cu_stream>>>(
           static_cast<const half*>(desc->input), desc->codes,
           static_cast<const half*>(desc->scales_f16), d_v, d_i, bm, m0,
-          desc->n, desc->k, cand_k);
+          desc->n, valid_n, desc->k, cand_k);
     }
   }
   st = check_kernel_launch(tag);
@@ -1157,6 +1161,10 @@ extern "C" OnecatStatus onecat_bounded_int8_lm_head_phase1(
   cudaStream_t cu_stream = onecat::detail::unwrap_stream(stream);
   const int32_t m = desc->m;
   const int32_t k = desc->k;
+  const int32_t eff_n_local =
+      (desc->unpadded_vocab_size > 0)
+          ? std::max<int32_t>(0, std::min<int32_t>(desc->n_local, desc->unpadded_vocab_size - desc->vocab_offset))
+          : desc->n_local;
   const int32_t groups = k >> 7;
   const size_t x_i8_bytes = onecat::sm70::align_up_size(static_cast<size_t>(m) * k, 256u);
   const size_t x_sc_bytes =
@@ -1201,7 +1209,7 @@ extern "C" OnecatStatus onecat_bounded_int8_lm_head_phase1(
             static_cast<const half*>(desc->w_fp16),
             static_cast<const int8_t*>(desc->w_i8),
             static_cast<const half*>(desc->s_g128_fp16), desc->e_row_l2, x_i8,
-            x_sc, x_l2, x_err_l2, g_lb, cta_best, bm, m0, m, desc->n_local, k,
+            x_sc, x_l2, x_err_l2, g_lb, cta_best, bm, m0, m, eff_n_local, k,
             desc->vocab_offset, num_ctas);
       };
       if (bm == 1) launch_scan(std::integral_constant<int, 1>{});
@@ -1221,7 +1229,7 @@ extern "C" OnecatStatus onecat_bounded_int8_lm_head_phase1(
                                         cu_stream>>>(
       static_cast<const half*>(desc->x_fp16),
       static_cast<const half*>(desc->w_fp16),
-      static_cast<uint2*>(desc->out_packed), m, desc->n_local, k,
+      static_cast<uint2*>(desc->out_packed), m, eff_n_local, k,
       desc->vocab_offset);
   return check_kernel_launch("bounded_lm_head_exact_argmax");
 }

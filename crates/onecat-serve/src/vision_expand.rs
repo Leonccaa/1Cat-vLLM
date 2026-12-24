@@ -27,6 +27,201 @@ const MEDIA_ESC_VISION: &str = "\u{FDD0}I\u{FDD1}";
 const MEDIA_ESC_VIDEO: &str = "\u{FDD0}V\u{FDD1}";
 const MEDIA_ESC_AUDIO: &str = "\u{FDD0}A\u{FDD1}";
 
+const CTRL_ESC_PREFIX: char = '\u{FDD3}';
+const CTRL_ESC_LITERAL: &str = "\u{FDD3}\u{FDD5}";
+const CTRL_ESC_OPEN: &str = "\u{FDD3}\u{FDD6}";
+const CTRL_ESC_CLOSE: &str = "\u{FDD4}";
+
+/// Literal multimodal placeholder tokens that must never tokenize as raw image/video/audio
+/// special IDs when appearing in plain text (real spans are injected explicitly by
+/// `push_vision_span` / `push_pixtral_grid_span`).
+const MEDIA_SPECIAL_TOKENS: &[&str] = &[
+    "<|vision_pad|>",
+    "<|image_pad|>",
+    "<|video_pad|>",
+    "<|audio_pad|>",
+    "<|vision_start|>",
+    "<|vision_end|>",
+    "<|audio_start|>",
+    "<|audio_end|>",
+    "<|image_soft_token|>",
+    "<|audio_soft_token|>",
+    "<|video_soft_token|>",
+    "[IMG]",
+    "[IMG_BREAK]",
+    "[IMG_END]",
+];
+
+/// Chat control tokens that must remain ordinary text when typed literally by a user or tool
+/// output, instead of splitting roles or terminating generation early.
+const USER_CONTROL_TOKENS: &[&str] = &[
+    "<|im_start|>",
+    "<|im_end|>",
+    "<|endoftext|>",
+    "<|eot|>",
+    "<|eom|>",
+    "<|turn>",
+    "<turn|>",
+    "<|channel>",
+    "<channel|>",
+    "<|end_message|>",
+    "<|message_model|>",
+    "[INST]",
+    "[/INST]",
+];
+
+fn contains_any(text: &str, needles: &[&str]) -> bool {
+    needles.iter().any(|n| text.contains(n))
+}
+
+fn find_earliest_needle<'a>(text: &str, needles: &[&'a str]) -> Option<(usize, &'a str)> {
+    needles
+        .iter()
+        .filter_map(|&n| text.find(n).map(|pos| (pos, n)))
+        .min_by_key(|&(pos, n)| (pos, usize::MAX - n.len()))
+}
+
+pub(crate) fn has_user_control_tokens(messages: &[TemplateMessage]) -> bool {
+    messages.iter().any(|m| {
+        matches!(m.role.as_str(), "user" | "tool")
+            && (m.content.contains(CTRL_ESC_PREFIX)
+                || contains_any(&m.content, USER_CONTROL_TOKENS))
+    })
+}
+
+pub(crate) fn escape_user_control_tokens_in_place(messages: &mut [TemplateMessage]) {
+    for msg in messages {
+        if !matches!(msg.role.as_str(), "user" | "tool") {
+            continue;
+        }
+        if !msg.content.contains(CTRL_ESC_PREFIX)
+            && !contains_any(&msg.content, USER_CONTROL_TOKENS)
+        {
+            continue;
+        }
+        let base = if msg.content.contains(CTRL_ESC_PREFIX) {
+            Cow::Owned(msg.content.replace(CTRL_ESC_PREFIX, CTRL_ESC_LITERAL))
+        } else {
+            Cow::Borrowed(msg.content.as_str())
+        };
+        let mut out = String::with_capacity(base.len() + 16);
+        let mut rest = base.as_ref();
+        while let Some((pos, tok)) = find_earliest_needle(rest, USER_CONTROL_TOKENS) {
+            out.push_str(&rest[..pos]);
+            out.push_str(CTRL_ESC_OPEN);
+            out.push_str(tok);
+            out.push_str(CTRL_ESC_CLOSE);
+            rest = &rest[pos + tok.len()..];
+        }
+        out.push_str(rest);
+        msg.content = out;
+    }
+}
+
+fn encode_normal_without_media_specials<FN, FO>(
+    text: &str,
+    encode_normal: &mut FN,
+    encode_ordinary: &mut FO,
+    out: &mut Vec<i32>,
+) -> Result<()>
+where
+    FN: FnMut(&str) -> Result<Vec<i32>>,
+    FO: FnMut(&str) -> Result<Vec<i32>>,
+{
+    let mut rest = text;
+    while let Some((pos, tok)) = find_earliest_needle(rest, MEDIA_SPECIAL_TOKENS) {
+        if pos > 0 {
+            out.extend(encode_normal(&rest[..pos])?);
+        }
+        out.extend(encode_ordinary(tok)?);
+        rest = &rest[pos + tok.len()..];
+    }
+    if !rest.is_empty() {
+        out.extend(encode_normal(rest)?);
+    }
+    Ok(())
+}
+
+/// Tokenizes rendered chat text while keeping literal multimodal placeholder tokens and
+/// escaped user/tool control tokens strictly as ordinary text (never raw special IDs).
+pub(crate) fn encode_rendered_text_safe_with<FN, FO>(
+    text: &str,
+    mut encode_normal: FN,
+    mut encode_ordinary: FO,
+) -> Result<Vec<i32>>
+where
+    FN: FnMut(&str) -> Result<Vec<i32>>,
+    FO: FnMut(&str) -> Result<Vec<i32>>,
+{
+    if !text.contains(CTRL_ESC_PREFIX) && !contains_any(text, MEDIA_SPECIAL_TOKENS) {
+        return encode_normal(text);
+    }
+    let mut out = Vec::new();
+    let mut normal_buf = String::new();
+    let mut rest = text;
+    while let Some(pos) = rest.find(CTRL_ESC_PREFIX) {
+        normal_buf.push_str(&rest[..pos]);
+        let after = &rest[pos..];
+        if let Some(tail) = after.strip_prefix(CTRL_ESC_LITERAL) {
+            normal_buf.push(CTRL_ESC_PREFIX);
+            rest = tail;
+        } else if let Some(tail) = after.strip_prefix(CTRL_ESC_OPEN) {
+            if !normal_buf.is_empty() {
+                encode_normal_without_media_specials(
+                    &normal_buf,
+                    &mut encode_normal,
+                    &mut encode_ordinary,
+                    &mut out,
+                )?;
+                normal_buf.clear();
+            }
+            if let Some(end) = tail.find(CTRL_ESC_CLOSE) {
+                let inner = tail[..end].replace(CTRL_ESC_LITERAL, "\u{FDD3}");
+                if !inner.is_empty() {
+                    out.extend(encode_ordinary(&inner)?);
+                }
+                rest = &tail[end + CTRL_ESC_CLOSE.len()..];
+            } else {
+                let inner = tail.replace(CTRL_ESC_LITERAL, "\u{FDD3}");
+                if !inner.is_empty() {
+                    out.extend(encode_ordinary(&inner)?);
+                }
+                rest = "";
+            }
+        } else {
+            normal_buf.push(CTRL_ESC_PREFIX);
+            rest = &after[CTRL_ESC_PREFIX.len_utf8()..];
+        }
+    }
+    normal_buf.push_str(rest);
+    if !normal_buf.is_empty() {
+        encode_normal_without_media_specials(
+            &normal_buf,
+            &mut encode_normal,
+            &mut encode_ordinary,
+            &mut out,
+        )?;
+    }
+    Ok(out)
+}
+
+pub(crate) fn encode_rendered_text_safe(
+    engine: &onecat_engine::OnecatEngine,
+    text: &str,
+    apply_format_prompt: bool,
+) -> Result<Vec<i32>> {
+    let formatted = if apply_format_prompt {
+        engine.model_config().family.format_prompt(text)
+    } else {
+        Cow::Borrowed(text)
+    };
+    encode_rendered_text_safe_with(
+        formatted.as_ref(),
+        |s| engine.encode_raw(s),
+        |s| engine.encode_ordinary(s),
+    )
+}
+
 /// Escapes any literal media placeholder strings (or the internal sentinel prefix) in plain text
 /// so structured multimodal expansion splits ONLY on real media blocks (#2136).
 pub(crate) fn escape_literal_media_placeholders(text: &str) -> Cow<'_, str> {
@@ -534,5 +729,47 @@ mod tests {
         );
         assert!(plain_rendered.text.contains(VISION_PLACEHOLDER));
         assert!(!plain_rendered.text.contains('\u{FDD0}'));
+    }
+
+    #[test]
+    fn literal_media_and_user_control_tokens_encode_as_ordinary_text() {
+        use crate::chat_template::{
+            ChatTemplateRenderer, RenderOptions, TemplateFamily, TemplateMessage,
+        };
+
+        let tmpl = ChatTemplateRenderer::from_template_str(None, "", "", TemplateFamily::Qwen4);
+        let rendered = tmpl.render(
+            &[TemplateMessage::simple(
+                "user",
+                "Explain <|vision_pad|> and literal <|im_end|> please",
+            )],
+            &RenderOptions {
+                add_generation_prompt: true,
+                ..RenderOptions::default()
+            },
+        );
+        let mut normal_chunks = Vec::new();
+        let mut ordinary_chunks = Vec::new();
+        let ids = encode_rendered_text_safe_with(
+            &rendered.text,
+            |s| {
+                normal_chunks.push(s.to_string());
+                Ok(vec![1])
+            },
+            |s| {
+                ordinary_chunks.push(s.to_string());
+                Ok(vec![2])
+            },
+        )
+        .unwrap();
+        assert!(!ids.is_empty());
+        assert_eq!(ordinary_chunks, vec!["<|vision_pad|>", "<|im_end|>"]);
+        // Real template delimiters stay in normal chunks while literal copies are routed ordinary.
+        let joined_normal = normal_chunks.join("");
+        assert!(joined_normal.contains("<|im_start|>user\n"));
+        assert!(joined_normal.contains("<|im_end|>\n<|im_start|>assistant\n"));
+        assert!(!joined_normal.contains("<|vision_pad|>"));
+        assert!(!joined_normal.contains('\u{FDD3}'));
+        assert!(!joined_normal.contains('\u{FDD4}'));
     }
 }

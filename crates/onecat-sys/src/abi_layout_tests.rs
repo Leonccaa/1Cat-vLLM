@@ -2763,6 +2763,11 @@ const EXPECTED_LAYOUT: &[(&str, Option<&str>, usize)] = &[
         offset_of!(ffi::OnecatBoundedLmHeadDesc, vocab_offset),
     ),
     (
+        "OnecatBoundedLmHeadDesc",
+        Some("unpadded_vocab_size"),
+        offset_of!(ffi::OnecatBoundedLmHeadDesc, unpadded_vocab_size),
+    ),
+    (
         "OnecatNvfp4Qpn2ExDesc",
         None,
         size_of::<ffi::OnecatNvfp4Qpn2ExDesc>(),
@@ -3471,6 +3476,11 @@ const EXPECTED_LAYOUT: &[(&str, Option<&str>, usize)] = &[
         "OnecatLmHeadQpnDesc",
         Some("vocab_offset"),
         offset_of!(ffi::OnecatLmHeadQpnDesc, vocab_offset),
+    ),
+    (
+        "OnecatLmHeadQpnDesc",
+        Some("unpadded_vocab_size"),
+        offset_of!(ffi::OnecatLmHeadQpnDesc, unpadded_vocab_size),
     ),
     (
         "OnecatGemmWna16Desc",

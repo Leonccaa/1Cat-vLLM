@@ -3,6 +3,8 @@
 // 1Cat-vLLM 2.3.0 — Post-load resident KV capacity summary (RSI-0048), per-tier speculative vs
 // regular decode accounting, active batch-width histograms, and optional GPU stage timing (RSI-0049).
 
+use std::collections::HashMap;
+
 use anyhow::Result;
 use onecat_models::{ModelRunner, SpecGpuTiming};
 use onecat_ops::{Event, OnecatStream, Session};
@@ -22,6 +24,8 @@ pub struct RadixDigestInfo {
     pub l1_blocks: usize,
     pub l2_blocks: usize,
     pub hot_hashes: Vec<u64>,
+    pub uses_shifted_mtp_prefix: bool,
+    pub lora_prefix_seeds: HashMap<String, u64>,
 }
 
 /// Maximum optional per-round GPU timing samples retained per engine session before oldest-drop.
@@ -67,7 +71,7 @@ impl StartupBreakdown {
             self.total_ready_s,
             self.captured_buckets,
             self.mtp_steps,
-            self.mtp_captured_buckets
+            self.mtp_captured_buckets,
         )
     }
 }
@@ -690,12 +694,8 @@ impl SpecGpuTimingSummary {
         let mut lane_overlap_samples = 0usize;
 
         for s in samples {
-            if s.fused_super_graph {
-                fused_samples += 1;
-            }
-            if s.overlapped_with_lane {
-                lane_overlap_samples += 1;
-            }
+            fused_samples += usize::from(s.fused_super_graph);
+            lane_overlap_samples += usize::from(s.overlapped_with_lane);
             if s.total_gpu_us.is_finite() && s.total_gpu_us >= 0.0 {
                 round_ms.push(s.total_gpu_us as f64 / 1000.0);
             }
@@ -712,10 +712,9 @@ impl SpecGpuTimingSummary {
                 verify_ms.push(v as f64 / 1000.0);
             }
         }
-        draft_ms.sort_by(f64::total_cmp);
-        verify_ms.sort_by(f64::total_cmp);
-        round_ms.sort_by(f64::total_cmp);
-        wall_ms.sort_by(f64::total_cmp);
+        for v in [&mut draft_ms, &mut verify_ms, &mut round_ms, &mut wall_ms] {
+            v.sort_by(f64::total_cmp);
+        }
         let wall_mean_ms =
             (!wall_ms.is_empty()).then(|| wall_ms.iter().sum::<f64>() / wall_ms.len() as f64);
 
