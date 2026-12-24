@@ -797,7 +797,7 @@ impl ContinuousScheduler {
         self.lane.tokens_prefilled = self.lane.tokens_prefilled.saturating_add(delta as u64);
         if let Some(restore) = self.lane.jobs[pos].in_flight_restore.take() {
             self.unpin_hybrid_hash(restore.1);
-            self.hostkv_use_prefix(req_id, restore, start);
+            self.hostkv_use_prefix(restore, pos, true);
         }
         let pending_gdn_save = self.lane.jobs[pos].in_flight_gdn_save.take();
         self.lane.jobs[pos].computed_tokens = next_computed_tokens;
@@ -834,12 +834,12 @@ impl ContinuousScheduler {
                     next_computed_tokens,
                     boundary_hash,
                 );
-                let kind =
-                    self.hostkv_save_kind(&job.req, token_count, tier, &job.split_checkpoints);
+                let checkpoint =
+                    self.hostkv_checkpoint(&job.req, token_count, tier, &job.split_checkpoints);
                 if let Some(key) = key
                     && self.hostkv_commit_prefix(&key, req_id)
                 {
-                    hostkv_source = kind.map(|kind| (key, kind));
+                    hostkv_source = checkpoint.map(|checkpoint| (key, checkpoint));
                     true
                 } else {
                     false
@@ -875,8 +875,8 @@ impl ContinuousScheduler {
                     parent_hash,
                     session_id,
                 );
-                if let Some((key, kind)) = hostkv_source {
-                    self.hostkv_queue_checkpoint(req_id, key, kind, session_id);
+                if let Some((key, checkpoint)) = hostkv_source {
+                    self.hostkv_queue_checkpoint(key, checkpoint);
                 }
             } else if let Some(cache) = &mut self.hybrid_cache {
                 cache.recycle_gdn_slot(dst_prefix_slot);

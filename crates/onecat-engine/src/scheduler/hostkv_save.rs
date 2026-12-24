@@ -6,8 +6,8 @@ use std::time::Instant;
 
 use onecat_hostkv::{
     draft::DraftWindow,
-    prefix::History,
-    queue::{Candidate, SaveQueue, Skipped},
+    prefix::{Checkpoint, History},
+    queue::{SaveQueue, Skipped},
 };
 use onecat_kv::{
     HybridPrefixCache, HybridStateKind, PagedKvPool, PrefixKey, hostkv_save::PrefixSource,
@@ -45,13 +45,11 @@ pub(crate) struct HostKvSaveStats {
 }
 
 struct SaveSource {
-    seq_id: u64,
+    checkpoint: Checkpoint,
     key: PrefixKey,
     blocks: PrefixSource,
     anchor: u64,
     slot: i32,
-    kind: SaveKind,
-    session: Option<u64>,
     held_since: Instant,
 }
 
@@ -59,25 +57,21 @@ impl SaveSource {
     fn acquire(
         pool: &mut PagedKvPool,
         cache: &mut HybridPrefixCache,
-        seq_id: u64,
         key: PrefixKey,
-        kind: SaveKind,
-        session: Option<u64>,
+        checkpoint: Checkpoint,
     ) -> Option<Self> {
         let &anchor = key.as_slice().last()?;
         let HybridStateKind::GdnSlot(slot) = cache.get(anchor)?.state else {
             return None;
         };
-        let blocks = pool.hold_prefix_source(seq_id, &key)?;
+        let blocks = pool.hold_prefix_source(checkpoint.request, &key)?;
         cache.hold(anchor);
         Some(Self {
-            seq_id,
+            checkpoint,
             key,
             blocks,
             anchor,
             slot,
-            kind,
-            session,
             held_since: Instant::now(),
         })
     }
@@ -123,27 +117,21 @@ impl HostKvSaves {
         &mut self,
         pool: &mut PagedKvPool,
         cache: &mut HybridPrefixCache,
-        seq_id: u64,
         key: PrefixKey,
-        kind: SaveKind,
-        session: Option<u64>,
+        checkpoint: Checkpoint,
     ) {
         let issued = self.in_flight.as_ref().map(|f| f.source.key.len());
         let old = self.queue.enqueue(
-            Candidate {
-                kind,
-                session,
-                blocks: key.len(),
-            },
+            checkpoint.candidate(key.len()),
             issued,
-            |s| Candidate {
-                kind: s.kind,
-                session: s.session,
-                blocks: s.key.len(),
-            },
-            || SaveSource::acquire(pool, cache, seq_id, key, kind, session),
+            |s| s.checkpoint.candidate(s.key.len()),
+            || SaveSource::acquire(pool, cache, key, checkpoint),
         );
         match old {
+            Err(Skipped::Superseded) => {
+                self.stats.superseded += 1;
+                return;
+            }
             Err(Skipped::Budget) => {
                 self.stats.source_budget += 1;
                 return;
@@ -153,7 +141,7 @@ impl HostKvSaves {
                 return;
             }
             Ok(Some(old)) => {
-                if old.kind.is_turn() {
+                if old.checkpoint.kind.is_turn() {
                     self.stats.superseded += 1;
                 } else {
                     self.stats.source_budget += 1;
@@ -173,7 +161,7 @@ impl HostKvSaves {
     )]
     fn submit(
         &mut self,
-        source: SaveSource,
+        mut source: SaveSource,
         history: &mut History,
         pool: &mut PagedKvPool,
         cache: &mut HybridPrefixCache,
@@ -190,8 +178,10 @@ impl HostKvSaves {
                 keys,
                 blocks,
                 slot: source.slot,
-                session: source.session,
-                kind: source.kind,
+                checkpoint: Checkpoint {
+                    next: std::mem::take(&mut source.checkpoint.next),
+                    ..source.checkpoint
+                },
             })
             .prepare(history, bindings, draft, |_| draft_ready)
             {
@@ -228,7 +218,7 @@ impl HostKvSaves {
     ) {
         for _ in 0..self.queued() {
             if let Some(source) = self.queue.pending.pop_front() {
-                if cancelled(source.seq_id) {
+                if cancelled(source.checkpoint.request) {
                     self.stats.cancelled += 1;
                     source.release(pool, cache);
                 } else {
@@ -238,7 +228,7 @@ impl HostKvSaves {
         }
         if let Some(batch) = &mut self.in_flight
             && !batch.cancelled
-            && cancelled(batch.source.seq_id)
+            && cancelled(batch.source.checkpoint.request)
         {
             batch.cancelled = true;
             history.cancel(batch.batch_id);
@@ -276,6 +266,34 @@ impl ContinuousScheduler {
         }
     }
 
+    // MTP already includes the first successor in the key. Only the next
+    // block can diverge at this boundary. Never inspect speculative output.
+    pub(super) fn hostkv_successor<'a>(&self, req: &'a GenerateRequest, end: usize) -> &'a [i32] {
+        let start = end + usize::from(self.mtp_prefix_next);
+        let tail = req.prompt_tokens.get(start..).unwrap_or_default();
+        &tail[..tail.len().min(self.kv_pool.block_size())]
+    }
+
+    pub(super) fn hostkv_turn(&self, req: &GenerateRequest, end: usize) -> bool {
+        let bs = self.kv_pool.block_size();
+        end == (req.prompt_tokens.len().saturating_sub(1) / bs) * bs
+    }
+
+    pub(super) fn hostkv_checkpoint(
+        &self,
+        req: &GenerateRequest,
+        end: usize,
+        tier: onecat_kv::CheckpointTier,
+        splits: &[usize],
+    ) -> Option<Checkpoint> {
+        Some(Checkpoint {
+            kind: self.hostkv_save_kind(req, end, tier, splits)?,
+            request: req.id,
+            session: req.sampling.session_id,
+            next: self.hostkv_successor(req, end).into(),
+        })
+    }
+
     pub(super) fn hostkv_save_kind(
         &self,
         req: &GenerateRequest,
@@ -283,8 +301,7 @@ impl ContinuousScheduler {
         tier: onecat_kv::CheckpointTier,
         splits: &[usize],
     ) -> Option<SaveKind> {
-        let bs = self.kv_pool.block_size();
-        let turn = end == (req.prompt_tokens.len().saturating_sub(1) / bs) * bs;
+        let turn = self.hostkv_turn(req, end);
         match (turn, splits.binary_search(&end).is_ok()) {
             (true, true) => Some(SaveKind::TurnAtFork),
             (true, false) => Some(SaveKind::Turn),
@@ -344,13 +361,7 @@ impl ContinuousScheduler {
         (key.len() == end / bs && key.as_slice().last() == Some(&hash)).then_some(key)
     }
 
-    pub(super) fn hostkv_queue_checkpoint(
-        &mut self,
-        seq_id: u64,
-        key: PrefixKey,
-        kind: SaveKind,
-        session: Option<u64>,
-    ) {
+    pub(super) fn hostkv_queue_checkpoint(&mut self, key: PrefixKey, checkpoint: Checkpoint) {
         let (Some(state), Some(cache)) = (&mut self.hostkv, &mut self.hybrid_cache) else {
             return;
         };
@@ -363,7 +374,7 @@ impl ContinuousScheduler {
         }
         state
             .saves
-            .enqueue(&mut self.kv_pool, cache, seq_id, key, kind, session);
+            .enqueue(&mut self.kv_pool, cache, key, checkpoint);
     }
 
     /// Poll after staging the real bindings, before more dispatches or sleeping.
@@ -388,7 +399,7 @@ impl ContinuousScheduler {
             // last prompt block first. The queued source can still yield.
             !(self.running.iter().any(|s| !s.is_prefilling())
                 && self.running.iter().any(|s| {
-                    s.req.id == source.seq_id
+                    s.req.id == source.checkpoint.request
                         && s.is_prefilling()
                         && s.req.prompt_tokens.len() - s.prompt_processed
                             <= self.kv_pool.block_size()

@@ -74,9 +74,8 @@ impl ContinuousScheduler {
         }
         let restores = step.restore_gdn_copies.iter();
         for (&(src, dst), &hash) in restores.zip(&step.pinned_restore_hashes) {
-            if let Some(seq) = self.running.iter().find(|s| s.gdn_slot == dst) {
-                let (id, tokens) = (seq.req.id, seq.prompt_processed);
-                self.hostkv_use_prefix(id, (src, hash), tokens);
+            if let Some(i) = self.running.iter().position(|s| s.gdn_slot == dst) {
+                self.hostkv_use_prefix((src, hash), i, false);
             }
         }
     }
@@ -85,13 +84,27 @@ impl ContinuousScheduler {
     /// stays, so an aborted step claims nothing and a retry still knows its source.
     pub(in crate::scheduler) fn hostkv_use_prefix(
         &mut self,
-        seq_id: u64,
         restore: (i32, u64),
-        tokens: usize,
+        position: usize,
+        lane: bool,
     ) {
         if !self.hostkv_prefix_enabled() {
             return;
         }
+        let (req, tokens) = if lane {
+            let job = &self.lane.jobs[position];
+            (&job.req, job.computed_tokens)
+        } else {
+            let seq = &self.running[position];
+            (&seq.req, seq.prompt_processed)
+        };
+        let seq_id = req.id;
+        let next = self.hostkv_successor(req, tokens);
+        let turn = req
+            .sampling
+            .session_id
+            .filter(|_| self.hostkv_turn(req, tokens))
+            .map(|id| (id, seq_id));
         let Some(s) = &mut self.hostkv else { return };
         let extra = s
             .recall
@@ -108,6 +121,7 @@ impl ContinuousScheduler {
             })
             .map_or(0, |credit| credit.ram_tokens.min(tokens));
         if s.recall.counted.insert(seq_id) {
+            s.history.used(restore.1, next, turn);
             self.prefix_cache_hits += 1;
             self.prefix_cache_hit_tokens += tokens as u64;
             s.recall.stats.used += u64::from(extra > 0);

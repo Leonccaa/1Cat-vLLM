@@ -479,3 +479,31 @@ fn a_lane_chunk_claims_the_prefix_when_it_completes() {
         assert_eq!(hits(&s), RAM_HIT, "{case}");
     }
 }
+
+// Only a different accepted continuation makes the reused state worth
+// keeping ahead of a current turn. Leave just enough RAM for two states.
+#[test]
+fn real_prompt_successors_decide_whether_a_replay_survives_pressure() {
+    for mtp in [false, true] {
+        for change in [false, true] {
+            let mut s =
+                scheduler_with_budget(2, 32, 6, false, mtp, 2 * (STATE_BYTES + 2 * INDEX_BYTES));
+            let mut tokens = vec![11; 2 * PAGE + 3];
+            let a = save_turn(&mut s, 2, 1, &tokens);
+            if change {
+                tokens[2 * PAGE + usize::from(mtp)] += 1;
+            }
+            let _client = enqueue(&mut s, 2, tokens, None);
+            let w = step(&mut s, 2);
+            assert_eq!(w.restore_gdn_copies.len(), 1);
+            commit(&mut s, &w, EOS);
+            assert!(!s.hostkv_has_saves());
+            for id in [3, 4] {
+                run_turn(&mut s, id, &[id as i32; 2 * PAGE + 3], Some(id));
+                let batch = s.hostkv_next_save().unwrap();
+                finish(&mut s, &batch, 2);
+            }
+            assert_eq!(history(&mut s).longest(a.as_slice()).is_some(), change);
+        }
+    }
+}

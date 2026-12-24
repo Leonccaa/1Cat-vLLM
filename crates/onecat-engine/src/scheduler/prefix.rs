@@ -1351,14 +1351,14 @@ impl ContinuousScheduler {
                             s.prompt_processed.min(s.kv_len),
                             boundary_hash,
                         )?;
-                        let kind =
-                            self.hostkv_save_kind(&s.req, token_count, tier, &s.split_checkpoints);
-                        Some((key, kind, s.req.sampling.session_id))
+                        let checkpoint =
+                            self.hostkv_checkpoint(&s.req, token_count, tier, &s.split_checkpoints);
+                        Some((key, checkpoint))
                     });
-                if let Some((key, kind, session)) = exact
+                if let Some((key, checkpoint)) = exact
                     && self.hostkv_commit_prefix(&key, seq_id)
                 {
-                    hostkv_source = kind.map(|kind| (key, kind, session));
+                    hostkv_source = checkpoint.map(|checkpoint| (key, checkpoint));
                 } else {
                     if let Some(cache) = &mut self.hybrid_cache {
                         cache.recycle_gdn_slot(dst_prefix_slot);
@@ -1415,8 +1415,8 @@ impl ContinuousScheduler {
             if attached {
                 self.kv_pool.attach_state_anchor(boundary_hash);
             }
-            if let Some((key, kind, session)) = hostkv_source {
-                self.hostkv_queue_checkpoint(seq_id, key, kind, session);
+            if let Some((key, checkpoint)) = hostkv_source {
+                self.hostkv_queue_checkpoint(key, checkpoint);
             }
         }
         self.sync_state_unit_evictions(true);

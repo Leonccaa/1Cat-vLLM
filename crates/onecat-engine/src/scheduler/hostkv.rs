@@ -95,13 +95,12 @@ pub struct SaveRequest<'a> {
     pub keys: &'a [u64],
     pub blocks: &'a [i32],
     pub slot: i32,
-    pub session: Option<u64>,
-    pub kind: SaveKind,
+    pub checkpoint: onecat_hostkv::prefix::Checkpoint,
 }
 
 impl SaveRequest<'_> {
     pub fn prepare(
-        &self,
+        self,
         history: &mut History,
         bindings: &[i32],
         draft: DraftWindow,
@@ -109,13 +108,7 @@ impl SaveRequest<'_> {
     ) -> Option<HostKvSnapshotBatch> {
         let blocks = self.blocks.get(..self.keys.len())?;
         let draft_blocks = draft.save(blocks, valid)?;
-        let t = history.begin_save(
-            self.keys,
-            blocks,
-            bindings,
-            self.slot,
-            (self.kind, self.session),
-        )?;
+        let t = history.begin_save(self.keys, blocks, bindings, self.slot, self.checkpoint)?;
         Some(batch(history, t, draft_blocks))
     }
 }

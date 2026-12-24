@@ -1,18 +1,31 @@
 // SPDX-License-Identifier: LicenseRef-MITNC-1.0
 // Copyright (c) 2025-2026 1CatAI and contributors
 //! Pending endpoints. The engine owns native resources and request admission.
-use crate::prefix::{History, SaveKind};
+use crate::prefix::{Checkpoint, History, SaveKind};
 use std::collections::VecDeque;
 
 pub struct Candidate {
     pub kind: SaveKind,
     pub session: Option<u64>,
+    pub request: u64,
     pub blocks: usize,
+}
+
+impl Checkpoint {
+    pub fn candidate(&self, blocks: usize) -> Candidate {
+        Candidate {
+            kind: self.kind,
+            session: self.session,
+            request: self.request,
+            blocks,
+        }
+    }
 }
 
 pub enum Skipped {
     Budget,
     Unavailable,
+    Superseded,
 }
 
 /// Each entry owns its source. No second queue or copy of the prefix key.
@@ -63,6 +76,9 @@ impl<T> SaveQueue<T> {
                 old.session == Some(session) && !old.kind.is_fork()
             })
         });
+        if replace.is_some_and(|i| describe(&q[i]).request > next.request) {
+            return Err(Skipped::Superseded);
+        }
         if !fits(replace) {
             // Under pressure a turn can displace the last fork-only candidate.
             if !turn || replace.is_some() || q.back().is_none_or(|s| describe(s).kind.is_turn()) {

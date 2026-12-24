@@ -226,6 +226,9 @@ fn discovering_a_fork_does_not_require_another_copy() {
         h.begin_save(&[1], &b, &b, 0, (SaveKind::Fork, Some(9)))
             .is_none()
     );
+    assert!(!h.endpoints[&1].fork);
+    h.used(1, &[2], None);
+    h.used(1, &[3], None);
     assert!(h.endpoints[&1].fork && !h.endpoints[&1].superseded);
 }
 
@@ -386,6 +389,8 @@ fn current_turn_can_reuse_an_earlier_fork_without_copying() {
             finish(&mut h, a.batch_id);
             assert!(h.begin_save(&[1, 2, 3], &b, &b, 0, fork).is_none());
             let f = h.begin_save(&[1, 2], &b, &b, 1, fork).unwrap();
+            h.used(2, &[3], None);
+            h.used(2, &[4], None);
             if !pending {
                 finish(&mut h, f.batch_id);
             }
@@ -774,3 +779,6 @@ fn every_active_block_gets_a_page_whatever_the_copies_keep() {
     // Saves and restores, each both given up and completed.
     assert!(outcomes.iter().all(|&n| n > 0), "{outcomes:?}");
 }
+
+#[path = "prefix/retention_tests.rs"]
+mod retention;

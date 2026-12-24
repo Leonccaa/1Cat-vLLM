@@ -78,10 +78,11 @@ impl Rig {
         self.saves.enqueue(
             &mut self.pool,
             &mut self.cache,
-            id,
             key.clone(),
-            kind,
-            Some(session),
+            Checkpoint {
+                request: id,
+                ..(kind, Some(session)).into()
+            },
         );
         self.pool.free_sequence(id);
         (key, winner)
@@ -240,10 +241,11 @@ fn newer_queued_turn_replaces_old_source_without_removing_other_sessions() {
     r.saves.enqueue(
         &mut r.pool,
         &mut r.cache,
-        4,
         PrefixKey::from_tokens(&[4; 32], 16),
-        SaveKind::Turn,
-        Some(22),
+        Checkpoint {
+            request: 4,
+            ..(SaveKind::Turn, Some(22)).into()
+        },
     );
     assert_eq!(r.saves.stats.source_unavailable, 1);
     assert_eq!(r.saves.queue.pending.front().unwrap().key, new);
@@ -485,5 +487,19 @@ fn rank_refusal_keeps_the_source_until_drain_and_preserves_the_next_candidate() 
     }
     r.finish(second.batch_id, true);
     assert_eq!(r.history.longest(b.as_slice()), Some(2));
+    assert_eq!(r.pool.free_blocks(), 8);
+}
+
+#[test]
+fn a_late_older_turn_cannot_displace_its_queued_successor() {
+    let mut r = Rig::new(2, 48, 3);
+    let (new, _) = r.boundary(7, 1, 22);
+    r.boundary(3, 2, 22);
+    assert_eq!(r.saves.queued(), 1);
+    assert_eq!(r.saves.stats.superseded, 1);
+    assert_eq!(r.saves.queue.pending[0].key, new);
+    let batch = r.next(DraftWindow { pages: 0 }, true).unwrap();
+    r.publish(&batch, 2);
+    assert_eq!(r.history.longest(new.as_slice()), Some(new.len()));
     assert_eq!(r.pool.free_blocks(), 8);
 }

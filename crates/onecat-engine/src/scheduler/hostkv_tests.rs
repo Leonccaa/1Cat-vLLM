@@ -32,8 +32,7 @@ fn save<'a>(keys: &'a [u64], blocks: &'a [i32], kind: SaveKind) -> SaveRequest<'
         keys,
         blocks,
         slot: 9,
-        session: Some(3),
-        kind,
+        checkpoint: (kind, Some(3)).into(),
     }
 }
 
@@ -180,12 +179,15 @@ fn retired_ids_exclude_every_record_read_by_an_unanswered_restore() {
     h.cancel(r.batch_id);
     // It takes the KV page at once. The state and index records are still being read.
     assert!(h.bind_fresh(0).is_some());
-    let mut replacement = save(&[999], &[4], SaveKind::Turn);
-    replacement.session = Some(4);
+    let replacement = || {
+        let mut req = save(&[999], &[4], SaveKind::Turn);
+        req.checkpoint.session = Some(4);
+        req
+    };
     for rank in [2, 1, 0] {
         assert_eq!(h.complete(r.batch_id, rank, rank != 2), None);
         assert!(
-            replacement
+            replacement()
                 .prepare(&mut h, &bindings, draft, |_| true)
                 .is_none()
         );
@@ -193,7 +195,7 @@ fn retired_ids_exclude_every_record_read_by_an_unanswered_restore() {
     }
     assert_eq!(h.complete(r.batch_id, 3, true), Some(false));
     abort_restore(&mut pool, &mut cache, 27, r.states[0].0);
-    let next = replacement
+    let next = replacement()
         .prepare(&mut h, &bindings, draft, |_| true)
         .unwrap();
     let mut expected = vec![r.states[0].1];

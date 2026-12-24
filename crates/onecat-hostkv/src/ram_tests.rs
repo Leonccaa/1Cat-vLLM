@@ -445,6 +445,7 @@ fn a_returned_segment_can_go_to_another_state_or_to_kv() {
             for rank in 0..TP {
                 h.complete(read.batch_id, rank, true);
             }
+            h.used(1, &[], None);
         }
     }
     assert_eq!(h.loaned_pages(), 6);

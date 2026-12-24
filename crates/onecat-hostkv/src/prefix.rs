@@ -2,7 +2,9 @@
 // Copyright (c) 2025-2026 1CatAI and contributors
 //! One scheduler owns the directory. Rank-local stores hold the opaque snapshot
 //! and encoded-index payloads. No operation here allocates a native block number.
+mod retention;
 mod segment;
+pub use retention::Checkpoint;
 pub use segment::StateSegment;
 use std::collections::HashMap;
 
@@ -69,6 +71,7 @@ impl Pending {
 struct Save {
     pending: Pending,
     key: u64,
+    shared: usize,
     endpoint: Endpoint,
     // The published turn to protect can change while this copy drains.
     session: Option<u64>,
@@ -100,6 +103,8 @@ struct Endpoint {
     // A session's current turn can also be a fork. Saving an intermediate
     // fork does not advance the turn, even if its copy finishes later.
     latest_for: Option<u64>,
+    request: u64,
+    next: Box<[i32]>,
     fork: bool,
     superseded: bool,
     touch: u64,
@@ -306,39 +311,6 @@ impl History {
         Some(())
     }
 
-    // Only the last directory user of an otherwise unbound page can
-    // return it to this shard. A protected chain pins its entire prefix.
-    fn victim(&self, owner: usize, keep_turn: bool) -> Option<(usize, u64)> {
-        let turn = self
-            .saving
-            .as_ref()
-            .filter(|_| keep_turn)
-            .and_then(|s| s.session)
-            .and_then(|id| self.published_turn(id));
-        // The pending chain already protects every page of its shared ancestor.
-        let saving = self.saving.iter().filter(|s| !s.yielded);
-        let protected = saving
-            .map(|s| s.endpoint.keys.as_ref())
-            .chain(turn.map(|k| self.endpoints[&k].keys.as_ref()))
-            .chain(std::iter::once(self.restore_keys()));
-        self.endpoints
-            .values()
-            .filter_map(|e| {
-                for (i, &k) in e.keys.iter().enumerate().rev() {
-                    if protected.clone().any(|keys| keys.get(i) == Some(&k)) {
-                        break;
-                    }
-                    if self.unbound(owner, k) {
-                        let users = self.records[&k].users;
-                        return Some(((users, !e.superseded, e.touch), i, k));
-                    }
-                }
-                None
-            })
-            .min_by_key(|v| v.0)
-            .map(|(_, depth, hash)| (depth, hash))
-    }
-
     /// The directory holds the only reference to this record's page.
     fn unbound(&self, owner: usize, key: u64) -> bool {
         let page = self.records[&key].page;
@@ -442,11 +414,21 @@ impl History {
         }
         self.placement(1 + keep.len(), pages, Some(&keep))?;
         loop {
+            // Would the existing ordinary states and the new indices fit even
+            // if the next state were free? Otherwise giving back a mapped
+            // slot can only help if its last index is also released.
+            let need_bytes =
+                self.loan.is_some() && self.placement(states - 1, indices, None) != Some(false);
             let (&victim, e) = self
                 .endpoints
                 .iter()
                 .filter(|(k, _)| !keep.contains(k))
-                .min_by_key(|(_, e)| (!e.superseded, e.touch))?;
+                .filter(|(k, e)| {
+                    !need_bytes
+                        || self.state_segment(e.state).is_none()
+                        || (self.records[k].users == 1 && keys.get(e.keys.len() - 1) != Some(k))
+                })
+                .min_by_key(|(_, e)| e.retention())?;
             let released = e
                 .keys
                 .iter()
@@ -500,24 +482,6 @@ impl History {
         })
     }
 
-    fn published_turn(&self, session: u64) -> Option<u64> {
-        self.endpoints
-            .iter()
-            .find_map(|(&k, e)| (e.latest_for == Some(session)).then_some(k))
-    }
-
-    fn supersede_previous(&mut self, key: u64, session: u64) {
-        // An earlier copy can still be in flight when a newer turn reuses
-        // an existing checkpoint. Its last reply must not undo this choice.
-        let pending = self.saving.iter_mut().map(|s| (&s.key, &mut s.endpoint));
-        for (&id, old) in self.endpoints.iter_mut().chain(pending) {
-            if id != key && old.latest_for == Some(session) {
-                old.latest_for = None;
-                old.superseded = !old.fork;
-            }
-        }
-    }
-
     /// Supply the post-dedup native table, with chained, scoped keys.
     /// A fork alone never changes the current turn.
     /// Pin the source blocks, snapshot slot and bindings until the last reply.
@@ -527,47 +491,28 @@ impl History {
         blocks: &[i32],
         bindings: &[i32],
         slot: i32,
-        source: (SaveKind, Option<u64>),
+        source: impl Into<Checkpoint>,
     ) -> Option<Transfer> {
         let last = *keys.last()?;
-        let (kind, session) = source;
-        let fork = kind.is_fork();
-        let turn = kind.is_turn();
-        if let Some(e) = self.endpoints.get_mut(&last) {
-            self.serial += 1;
-            e.touch = self.serial;
-            if fork {
-                e.fork = true;
-                e.superseded = false;
-            }
-            if turn
-                && let Some(session) = session
-                && (e.latest_for.is_none() || e.latest_for == Some(session))
-            {
-                // A complete fork can become a turn without a second copy.
-                e.latest_for = Some(session);
-                e.superseded = false;
-                self.supersede_previous(last, session);
+        let Checkpoint {
+            kind,
+            session,
+            request,
+            next,
+        } = source.into();
+        let turn = session.filter(|_| kind.is_turn());
+        let pending = self.saving.as_ref().filter(|s| s.key == last);
+        if let Some(e) = self
+            .endpoints
+            .get(&last)
+            .or_else(|| pending.map(|s| &s.endpoint))
+        {
+            if e.keys.as_ref() == keys && (request == 0 || e.request != request) {
+                self.used(last, &next, turn.map(|id| (id, request)));
             }
             return None;
         }
-        if let Some(save) = &mut self.saving {
-            if save.key == last {
-                self.serial += 1;
-                let e = &mut save.endpoint;
-                e.touch = self.serial;
-                e.fork |= fork;
-                if turn && e.latest_for.is_none() && session.is_some() {
-                    e.latest_for = session;
-                    save.session = session;
-                }
-                if e.fork || e.latest_for.is_some() {
-                    e.superseded = false;
-                }
-            }
-            return None;
-        }
-        if blocks.len() < keys.len() {
+        if self.saving.is_some() || blocks.len() < keys.len() {
             return None;
         }
         // Validate the native snapshot before changing references or evicting.
@@ -644,11 +589,14 @@ impl History {
                 notify_cancel: false,
             },
             key: last,
+            shared: known,
             endpoint: Endpoint {
                 state,
                 keys: keys.into(),
-                latest_for: if turn { session } else { None },
-                fork,
+                latest_for: turn,
+                request,
+                next,
+                fork: false,
                 superseded: false,
                 touch: state,
             },
@@ -697,12 +645,15 @@ impl History {
                 self.retire(endpoint);
             }
         } else {
-            let save = self.saving.take()?;
+            let mut save = self.saving.take()?;
             if keep {
-                if let Some(session) = save.endpoint.latest_for {
-                    self.supersede_previous(save.key, session);
-                }
+                let session = save.endpoint.latest_for.take();
+                let request = save.endpoint.request;
                 self.endpoints.insert(save.key, save.endpoint);
+                self.check_branch(save.key, save.shared);
+                if let Some(session) = session {
+                    self.advance_turn(save.key, session, request);
+                }
             } else {
                 if !save.yielded {
                     self.drop_pages(&save.endpoint.keys);
@@ -746,7 +697,7 @@ impl History {
             return None;
         }
         let key = *keys.last()?;
-        let endpoint = self.endpoints.get_mut(&key)?;
+        let endpoint = self.endpoints.get(&key)?;
         if keys != endpoint.keys.as_ref() || first.checked_add(blocks.len())? != keys.len() {
             return None;
         }
@@ -760,7 +711,6 @@ impl History {
             })
             .collect::<Option<Vec<_>>>()?;
         self.serial += 1;
-        endpoint.touch = self.serial;
         self.restoring = Some(Restore {
             pending: Pending {
                 id: self.serial,
