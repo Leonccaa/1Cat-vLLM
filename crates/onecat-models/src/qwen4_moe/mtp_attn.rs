@@ -38,12 +38,13 @@ impl Qwen4ExecView<'_> {
         max_blocks_per_seq: i32,
         score_bytes: usize,
         gate_budget: i32,
+        union: bool,
         ws_ptr: DeviceMutPtr,
         ws_bytes: usize,
         stream: OnecatStream,
     ) -> Result<()> {
         let sh = self.shared;
-        if max_q_len <= 8 && sh.qsa_indexer_heads == 4 && sh.qsa_indexer_dim == 128 {
+        if !union && max_q_len <= 8 && sh.qsa_indexer_heads == 4 && sh.qsa_indexer_dim == 128 {
             self.run_qsa_gated_scorer_and_topk(
                 sess,
                 comm,
@@ -165,11 +166,11 @@ impl Qwen4ExecView<'_> {
             max_pages: max_blocks_per_seq,
             topk: 0,
         };
-        let make_dense_g4_desc = |max_dense_kv_len: i32| OnecatQsaDenseDecodeDesc {
+        let make_dense_g4_desc = |bt: DevicePtr, max_dense_kv_len: i32| OnecatQsaDenseDecodeDesc {
             q: sc.d_qkv.as_ptr(),
             k_cache: kv.k_cache.as_ptr(),
             v_cache: kv.v_cache.as_ptr(),
-            block_table: DevicePtr::from_buf(self.d_block_table).as_typed_ptr::<i32>(),
+            block_table: bt.as_typed_ptr::<i32>(),
             token_to_seq: tok_to_seq_ptr.as_typed_ptr::<i32>(),
             seq_lens: seq_lens_ptr.as_typed_ptr::<i32>(),
             query_positions: positions_ptr.as_typed_ptr::<i32>(),
@@ -187,33 +188,52 @@ impl Qwen4ExecView<'_> {
             max_dense_kv_len,
         };
 
+        // Score virtual pages before mapping the selected pages into hot slots.
+        let gated = can_g4_dense
+            && self.allow_verify_gdn_3in1
+            && sh.qsa_indexer_heads == 4
+            && sh.qsa_indexer_dim == 128;
+        if use_sparse {
+            let gate = if self.dcp.is_some() {
+                self.allow_verify_gdn_3in1
+                    && sh.qsa_indexer_budget <= sh.qsa_topk_num_pages * mtp.kv_arena.block_size
+            } else {
+                gated
+            };
+            let union = self.dcp.is_none() && can_union_prefill && !gated;
+            self.run_mtp_qsa_scorer_topk(
+                sess,
+                comm,
+                &make_scorer_desc(),
+                &qsa_ptrs,
+                num_seqs,
+                num_tokens,
+                max_q_len,
+                max_blocks_per_seq,
+                score_bytes,
+                if gate { sh.qsa_indexer_budget } else { 0 },
+                union,
+                ws_ptr,
+                ws_bytes,
+                stream,
+            )?;
+        }
+        let bt = self.resolve_arena_read(
+            (&mtp.kv_arena, mtp.tiered_kv.as_ref()),
+            li,
+            use_sparse,
+            &qsa_ptrs,
+            (num_seqs, num_tokens, max_blocks_per_seq),
+            (
+                false,
+                mtp.tiered_kv
+                    .as_ref()
+                    .is_some_and(|t| t.is_overflow_active()),
+            ),
+            stream,
+        )?;
         let mut gate_fused = false;
         if let Some(dcp) = self.dcp {
-            if use_sparse {
-                let scorer_desc = make_scorer_desc();
-                let gate_budget = if self.allow_verify_gdn_3in1
-                    && sh.qsa_indexer_budget <= sh.qsa_topk_num_pages * mtp.kv_arena.block_size
-                {
-                    sh.qsa_indexer_budget
-                } else {
-                    0
-                };
-                self.run_mtp_qsa_scorer_topk(
-                    sess,
-                    comm,
-                    &scorer_desc,
-                    &qsa_ptrs,
-                    num_seqs,
-                    num_tokens,
-                    max_q_len,
-                    max_blocks_per_seq,
-                    score_bytes,
-                    gate_budget,
-                    ws_ptr,
-                    ws_bytes,
-                    stream,
-                )?;
-            }
             dcp.forward_attention(
                 sess,
                 comm,
@@ -221,7 +241,7 @@ impl Qwen4ExecView<'_> {
                     q: DevicePtr::from_buf(&sc.d_qkv),
                     kv_arena: &mtp.kv_arena,
                     kv_layer_idx: li,
-                    block_table: DevicePtr::from_buf(self.d_block_table),
+                    block_table: bt,
                     topk_pages: if use_sparse {
                         DevicePtr::from_buf(&sc.d_topk_pages)
                     } else {
@@ -247,14 +267,13 @@ impl Qwen4ExecView<'_> {
             )?;
             gate_fused = true;
         } else if use_sparse {
-            let scorer_desc = make_scorer_desc();
             let sparse_desc = OnecatQsaSparseAttnDesc {
                 q: sc.d_qkv.as_ptr(),
                 k_cache: kv.k_cache.as_ptr(),
                 v_cache: kv.v_cache.as_ptr(),
                 k_scales: ks.as_ptr(),
                 v_scales: vs.as_ptr(),
-                block_table: DevicePtr::from_buf(self.d_block_table).as_typed_ptr::<i32>(),
+                block_table: bt.as_typed_ptr(),
                 topk_pages: DevicePtr::from_buf(&sc.d_topk_pages).as_typed_ptr::<i32>(),
                 token_to_seq: tok_to_seq_ptr.as_typed_ptr::<i32>(),
                 seq_lens: seq_lens_ptr.as_typed_ptr::<i32>(),
@@ -273,65 +292,19 @@ impl Qwen4ExecView<'_> {
                 softmax_scale,
                 kv_codec: mtp.kv_arena.kv_codec,
             };
-            if can_g4_dense
-                && self.allow_verify_gdn_3in1
-                && sh.qsa_indexer_heads == 4
-                && sh.qsa_indexer_dim == 128
-            {
+            if gated {
                 let budget = sh.qsa_indexer_budget;
-                ops_attn::qsa_dense_decode_g4_m8_fp16(&make_dense_g4_desc(budget), stream)?;
-                self.run_qsa_gated_scorer_and_topk(
-                    sess,
-                    comm,
-                    &scorer_desc,
-                    &qsa_ptrs,
-                    num_seqs,
-                    num_tokens,
-                    max_blocks_per_seq,
-                    score_bytes,
-                    budget,
-                    ws_ptr,
-                    ws_bytes,
-                    stream,
-                )?;
+                ops_attn::qsa_dense_decode_g4_m8_fp16(&make_dense_g4_desc(bt, budget), stream)?;
                 ops_attn::qsa_sparse_decode_gated(sess, &sparse_desc, gate_ptr, budget, stream)?;
                 gate_fused = true;
             } else if can_union_prefill {
-                self.run_qsa_prefill_scorer_and_topk(
-                    sess,
-                    comm,
-                    &scorer_desc,
-                    &qsa_ptrs,
-                    num_seqs,
-                    num_tokens,
-                    max_blocks_per_seq,
-                    score_bytes,
-                    ws_ptr,
-                    ws_bytes,
-                    stream,
-                )?;
                 ops_attn::qsa_sparse_prefill_union_d256_fp16(sess, &sparse_desc, gate_ptr, stream)?;
                 gate_fused = true;
             } else {
-                self.run_mtp_qsa_scorer_topk(
-                    sess,
-                    comm,
-                    &scorer_desc,
-                    &qsa_ptrs,
-                    num_seqs,
-                    num_tokens,
-                    max_q_len,
-                    max_blocks_per_seq,
-                    score_bytes,
-                    0,
-                    ws_ptr,
-                    ws_bytes,
-                    stream,
-                )?;
                 ops_attn::qsa_sparse_attention(sess, &sparse_desc, stream)?;
             }
         } else if can_g4_dense {
-            ops_attn::qsa_dense_decode_g4_m8_fp16(&make_dense_g4_desc(0), stream)?;
+            ops_attn::qsa_dense_decode_g4_m8_fp16(&make_dense_g4_desc(bt, 0), stream)?;
             gate_fused = true;
         } else {
             let pa_desc = OnecatPagedAttnDesc {
@@ -340,7 +313,7 @@ impl Qwen4ExecView<'_> {
                 v_cache: kv.v_cache.as_ptr(),
                 k_scales: ks.as_ptr(),
                 v_scales: vs.as_ptr(),
-                block_table: DevicePtr::from_buf(self.d_block_table).as_typed_ptr::<i32>(),
+                block_table: bt.as_typed_ptr(),
                 seq_lens: seq_lens_ptr.as_typed_ptr::<i32>(),
                 query_start_loc: q_start_ptr.as_typed_ptr::<i32>(),
                 output: sc.d_attn_out.as_mut_ptr(),
@@ -623,11 +596,14 @@ impl Qwen4ExecView<'_> {
         let kv = &mtp.kv_arena.layers[li];
         let ks = DeviceMutPtr::from_opt_buf(kv.k_scales.as_ref());
         let vs = DeviceMutPtr::from_opt_buf(kv.v_scales.as_ref());
-        let kv_slot_mapping = if let Some(dcp) = self.dcp {
-            dcp.map_slots(slot_mapping_ptr, num_tokens, &mtp.kv_arena, stream)?
-        } else {
-            slot_mapping_ptr
-        };
+        let (kv_slot_mapping, _) = self.prepare_arena_write(
+            &mtp.kv_arena,
+            mtp.tiered_kv.as_ref(),
+            li,
+            slot_mapping_ptr,
+            num_tokens,
+            stream,
+        )?;
 
         let use_sparse = mtp_should_run_qsa_sparse(
             attn.indexer.is_some(),
@@ -773,6 +749,7 @@ impl Qwen4ExecView<'_> {
             }
         }
 
+        mtp.flush_tiered_writes(self.tiered_scratch, slot_mapping_ptr, num_tokens, stream)?;
         self.run_mtp_attn_compute_and_oproj(
             sess,
             comm,

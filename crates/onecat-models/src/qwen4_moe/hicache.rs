@@ -344,10 +344,18 @@ impl Qwen4MoeRank {
                     .iter()
                     .map(|&(bid, dst)| (bid, dst.byte_add(layout.draft_kv_offset)))
                     .collect();
-                total_bytes += mtp
-                    .shared
-                    .kv_arena
-                    .evict_blocks_batch_to_host_async(&mtp_ops, dma_stream, done_event)?;
+                if let Some(tier) = &mtp.shared.tiered_kv
+                    && tier.is_overflow_active()
+                {
+                    for &(bid, dst) in &mtp_ops {
+                        total_bytes += tier.copy_virtual_block_host_to_prefix(bid, dst)?;
+                    }
+                } else {
+                    total_bytes += mtp
+                        .shared
+                        .kv_arena
+                        .evict_blocks_batch_to_host_async(&mtp_ops, dma_stream, done_event)?;
+                }
             }
         }
         ops_mem::event_record(done_event, dma_stream)?;
@@ -448,10 +456,21 @@ impl Qwen4MoeRank {
                     .iter()
                     .map(|&(src, bid)| (src.byte_add(layout.draft_kv_offset), bid))
                     .collect();
-                total_bytes += mtp
-                    .shared
-                    .kv_arena
-                    .prefetch_blocks_batch_from_host_async(&mtp_ops, dma_stream, done_event)?;
+                if let Some(tier) = &mtp.shared.tiered_kv
+                    && tier.is_overflow_active()
+                {
+                    let mut ids = Vec::with_capacity(mtp_ops.len());
+                    for &(src, bid) in &mtp_ops {
+                        total_bytes += tier.copy_prefix_to_virtual_block_host(src, bid)?;
+                        ids.push(bid as i32);
+                    }
+                    tier.invalidate_virtual_blocks(&mtp.shared.kv_arena, &ids, dma_stream)?;
+                } else {
+                    total_bytes += mtp
+                        .shared
+                        .kv_arena
+                        .prefetch_blocks_batch_from_host_async(&mtp_ops, dma_stream, done_event)?;
+                }
             }
         }
         ops_mem::event_record(done_event, dma_stream)?;

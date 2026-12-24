@@ -14,7 +14,8 @@ use tracing::info;
 
 use crate::LinearWeight;
 use crate::blocks::{
-    BucketedGraphRunner, GraphBucketPolicy, LmHeadConfig, LmHeadWeight, PagedKvArena, UnifiedLmHead,
+    BucketedGraphRunner, GraphBucketPolicy, LmHeadConfig, LmHeadWeight, PagedKvArena,
+    TieredKvConfig, TieredKvShared, UnifiedLmHead,
 };
 
 use super::mtp_round::mtp_round_meta_offsets;
@@ -49,6 +50,26 @@ pub(super) fn count_mtp_layers(arena: &WeightArena) -> usize {
         }
     }
     n
+}
+
+/// A single indexed draft layer writes the prefill chunk, then reads just
+/// the final queries. During sync, all K+1 queries can pick disjoint pages
+/// on the same DCP rank. Size for the larger operation before enabling it.
+pub(super) fn tier_min_hot_pages(
+    arena: &WeightArena,
+    layers: usize,
+    max_tokens: usize,
+    block: usize,
+    batch: usize,
+    steps: usize,
+    topk: usize,
+) -> Option<usize> {
+    if layers != 1 {
+        return None;
+    }
+    LinearWeight::resolve_opt(arena, "mtp.layers.0.self_attn.indexer.index_qk_proj")?;
+    let writes = max_tokens.div_ceil(block) + 2 * batch;
+    Some(writes.max(batch * (steps + 1) * topk))
 }
 
 /// Input projection scheme for standalone MTP.
@@ -88,9 +109,30 @@ pub(super) struct Qwen4MtpShared {
     pub(super) final_norm: DevicePtr,
 
     pub(super) kv_arena: PagedKvArena,
+    pub(super) tiered_kv: Option<TieredKvShared>,
     pub(super) k_idx_caches: Vec<DeviceBuffer>,
     pub(super) qsa_raw_k_rings: Vec<DeviceBuffer>,
     pub(super) has_qsa_indexer: bool,
+}
+
+impl Qwen4MtpShared {
+    // The next draft step immediately reuses the lane's write slots. Join
+    // before reuse, including the KV-only prefill path with no attention.
+    pub(super) fn flush_tiered_writes(
+        &self,
+        scratch: Option<&crate::blocks::TieredKvLaneScratch>,
+        slots: DevicePtr,
+        tokens: i32,
+        stream: OnecatStream,
+    ) -> Result<()> {
+        if let (Some(tier), Some(lane)) = (&self.tiered_kv, scratch)
+            && tier.is_overflow_active()
+            && lane.flush_layer_writes(tier, &self.kv_arena, 0, slots, tokens, stream)?
+        {
+            lane.join_write_behind(tier, stream)?;
+        }
+        Ok(())
+    }
 }
 
 /// Borrowed scratch view for `Qwen4ExecView::forward_mtp_step_core`.
@@ -267,6 +309,7 @@ pub(super) fn init_mtp_state(
     block_size: i32,
     kv_codec: KvCodecKind,
     total_kv_blocks: usize,
+    tier: Option<TieredKvConfig>,
     qsa_index: &QsaIndexLayout,
     qsa_ring_slot_bytes: usize,
     total_gdn_slots: usize,
@@ -479,11 +522,11 @@ pub(super) fn init_mtp_state(
         None
     };
 
-    // Dedicated MTP PagedKvArena matching target's block_table, DCP sharding & KV codec!
+    // The QSA index always uses virtual IDs, even when K/V use hot slots.
     let kv_arena = PagedKvArena::alloc_dcp(
         sess,
         num_layers,
-        total_kv_blocks,
+        tier.map_or(total_kv_blocks, |cfg| cfg.l1_hot_virtual_blocks + 1),
         block_size as usize,
         local_kv_heads as usize,
         head_dim as usize,
@@ -493,6 +536,12 @@ pub(super) fn init_mtp_state(
         stream,
     )?;
 
+    if tier.is_some() && (num_layers != 1 || !has_qsa_indexer) {
+        bail!("tiered MTP requires a single QSA draft layer");
+    }
+    let tiered_kv = tier
+        .map(|cfg| TieredKvShared::alloc(sess, &kv_arena, cfg, rank, stream))
+        .transpose()?;
     let mut k_idx_caches = Vec::new();
     let mut qsa_raw_k_rings = Vec::new();
     if has_qsa_indexer {
@@ -527,6 +576,7 @@ pub(super) fn init_mtp_state(
     if rank == 0 {
         info!(
             mtp_layers = num_layers,
+            tiered_mtp = tiered_kv.is_some(),
             mtp_steps = effective_steps,
             use_hc,
             hc_count,
@@ -548,6 +598,7 @@ pub(super) fn init_mtp_state(
         final_hc,
         final_norm,
         kv_arena,
+        tiered_kv,
         k_idx_caches,
         qsa_raw_k_rings,
         has_qsa_indexer,

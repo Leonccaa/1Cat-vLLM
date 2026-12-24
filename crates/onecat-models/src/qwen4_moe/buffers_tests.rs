@@ -515,3 +515,52 @@ fn qwen4_extra_post_kv_headroom_accounts_for_1m_dflash2_rope_and_vision_ws() {
     assert_eq!(extra_1m, (1_048_576 + 16) * 128 * 4 + 384 * mib);
     assert!(extra_1m > extra_256k + 380 * mib);
 }
+
+#[test]
+fn tiered_mtp_charges_the_effective_draft_codec_and_keeps_dcp_shards_aligned() {
+    use super::super::tiered_kv::{compute_qwen4_tiered_kv_geometry, mtp_kv_codec};
+    use KvCodecKind::{Fp8E4m3, Fp16, Int8PerTokenHead, Tq4Nc};
+    use onecat_plan::{HostKvPlan, HostKvTierMode, compact_kv_page_bytes};
+
+    for codec in [Fp16, Fp8E4m3, Int8PerTokenHead, Tq4Nc] {
+        for dcp in [1, 2] {
+            let target = compact_kv_page_bytes(16, 1, 256, codec);
+            let draft = compact_kv_page_bytes(16, 1, 256, mtp_kv_codec(codec, dcp, true));
+            let stride = 12 * target + draft;
+            let geometry = |bytes, resident, native| {
+                let plan = HostKvPlan {
+                    mode: HostKvTierMode::UnifiedActiveSparse,
+                    active_host_bytes_per_rank: bytes as u64,
+                    total_virtual_blocks: 100_000,
+                    ..Default::default()
+                };
+                compute_qwen4_tiered_kv_geometry(
+                    &plan,
+                    3 << 30,
+                    native,
+                    12,
+                    16,
+                    target,
+                    dcp,
+                    1024,
+                    1,
+                    if resident { draft / dcp } else { 0 },
+                    if resident { 0 } else { draft },
+                )
+            };
+            let limit = 30_000 * stride;
+            let (blocks, hot) = geometry(limit, false, 1024).unwrap();
+            assert_eq!(blocks, 30_000 * dcp);
+            assert_eq!(hot % dcp, 0);
+            assert_eq!(geometry(limit - 1, false, 1024).unwrap().0, blocks - dcp);
+            assert!(geometry(limit, false, blocks).is_none());
+            // When RAM binds, keeping the draft on GPU wins. When index VRAM
+            // binds, tiering it gives strictly more room in the same budget.
+            assert!(geometry(limit, true, 1024).unwrap().0 > blocks);
+            let large = 32usize << 30;
+            assert!(
+                geometry(large, false, 1024).unwrap().0 > geometry(large, true, 1024).unwrap().0
+            );
+        }
+    }
+}

@@ -387,6 +387,15 @@ impl Qwen4MoeRank {
             spec_rbuf_nmax,
             df_meta_early.as_deref(),
             mtp_kv_layers,
+            mtp_weights::tier_min_hot_pages(
+                &arena,
+                mtp_kv_layers,
+                max_step_tokens,
+                block_size as usize,
+                spec_max_batch,
+                mtp_steps,
+                qsa_topk_num_pages as usize,
+            ),
             min_prepack_workspace_bytes,
             stream,
         )?;
@@ -484,6 +493,7 @@ impl Qwen4MoeRank {
                 block_size,
                 tiered_kv::mtp_kv_codec(plan.kv_codec, plan.dcp_size, tiered_kv.is_some()),
                 total_virtual_blocks + 1,
+                caches.mtp_tier_config,
                 &qsa_index,
                 caches.qsa_ring_slot_bytes,
                 gdn_pool.total_slots,
