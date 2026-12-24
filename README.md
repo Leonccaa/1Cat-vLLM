@@ -7,14 +7,14 @@
 
 <h1 align="center">1CatRT</h1>
 
-<p align="center"><strong>Make Volta Fast Again.</strong></p>
+<p align="center"><strong>Toward a general-purpose inference runtime</strong></p>
 
 <p align="center"><strong>English</strong> · <a href="README.zh-CN.md">简体中文</a></p>
 
 <p align="center">
-  <a href="https://github.com/1CatAI/1CatRT/releases/tag/v2.0.0"><img src="https://img.shields.io/badge/version-v2.0.0-1a7f37?style=flat-square" alt="1CatRT · v2.0.0"></a>
-  <a href="https://1catai.com/results/2.0.0/"><img src="https://img.shields.io/badge/benchmarks-V100-9a4b00?style=flat-square" alt="V100 benchmarks"></a>
-  <img src="https://img.shields.io/badge/GPU-Tesla%20V100%20%7C%20SM70-3d6b0b?style=flat-square&logo=nvidia&logoColor=white" alt="Tesla V100 / SM70">
+  <a href="https://github.com/1CatAI/1CatRT/releases/tag/v2.0.0"><img src="https://img.shields.io/badge/release-v2.0.0%20%28SM70%29-1a7f37?style=flat-square" alt="1CatRT · v2.0.0 · SM70"></a>
+  <a href="https://1catai.com/results/2.0.0/"><img src="https://img.shields.io/badge/SM70-Tesla%20V100-3d6b0b?style=flat-square&logo=nvidia&logoColor=white" alt="SM70 · Tesla V100"></a>
+  <a href="https://1catai.com/results/SM86/"><img src="https://img.shields.io/badge/SM86-RTX%203090-3d6b0b?style=flat-square&logo=nvidia&logoColor=white" alt="SM86 · RTX 3090"></a>
   <img src="https://img.shields.io/badge/CUDA-12.8-3d6b0b?style=flat-square" alt="CUDA 12.8">
   <a href="https://github.com/1CatAI/1CatRT/blob/v2.0.0/rust-toolchain.toml"><img src="https://img.shields.io/badge/Rust-2024-b7410e?style=flat-square&logo=rust&logoColor=white" alt="Rust 2024"></a>
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-MITNC--1.0-b42318?style=flat-square" alt="MIT + NO CLAUDE (MITNC-1.0)"></a>
@@ -25,13 +25,14 @@
   <a href="https://discord.gg/JXg75npf3e"><img src="https://img.shields.io/badge/Discord-Join%20Community-4854c5?style=flat-square&logo=discord&logoColor=white" alt="Join the official Discord"></a>
 </p>
 
-<p align="center"><strong><a href="https://github.com/1CatAI/1CatRT/releases/tag/v2.0.0">Download v2.0.0</a> · <a href="https://1catai.com/results/2.0.0/">Benchmarks</a> · <a href="https://1catai.com/results/2.0.0/#sec-start">Launch commands</a> · <a href="https://github.com/1CatAI/1CatRT/releases/download/v2.0.0/report-2.0.0.html">Offline report</a></strong></p>
+1CatRT (formerly 1Cat-vLLM) is a native inference engine for large language models. We currently optimize for **NVIDIA Volta (SM70)** and **Ampere (SM86)**.
 
-**Run Qwen on four GPUs or serve DeepSeek from an 18U rack.**
+Both architectures share a serving API, model implementations, scheduler and KV cache manager written in Rust 2024. `onecat` loads precompiled CUDA kernels for the detected GPU architecture. Inference runs without Python, PyTorch, vLLM or Triton JIT.
 
-1CatRT (formerly 1Cat-vLLM) is an inference engine for NVIDIA Tesla V100 (SM70). Its Rust 2024 runtime schedules requests and manages the cache. Ahead-of-time CUDA kernels run the model on Volta without Python, PyTorch, vLLM or Triton JIT.
+- **Tesla V100 · SM70** · [Install v2.0.0](#install-on-sm70) · [Four-GPU Qwen](#qwen-on-four-gpus) · [DeepSeek rack](#deepseek-rack) · [Benchmarks](https://1catai.com/results/2.0.0/)
+- **RTX 3090 · SM86** · [Build from source](#build-for-sm86) · [256K on two GPUs](#dual-rtx-3090) · [Benchmarks](https://1catai.com/results/SM86/)
 
-[Quick start](#quick-start) · [Development updates](#development-updates) · [Hardware demos](#hardware-demos) · [Architecture](#architecture) · [GPU scaling](#gpu-scaling) · [Validation](#validation) · [Community](#join-the-community)
+[Benchmark highlights](#benchmark-highlights) · [Development updates](#development-updates) · [Hardware demos](#hardware-demos) · [Architecture](#architecture) · [V100 scaling](#gpu-scaling) · [Validation](#validation) · [Community](#join-the-community)
 
 <a name="no-anthropic"></a>
 
@@ -54,15 +55,20 @@ That is why 1CatRT has adopted the [MIT + NO CLAUDE License (MITNC-1.0)](LICENSE
 
 ## Benchmark highlights
 
-| Server and VRAM | v2.0.0 benchmarks |
+| Hardware and VRAM | Measured result |
 | --- | --- |
-| [Qwen on four GPUs](#qwen-on-four-gpus)<br>4 × 32 GB | **6.40 → 7.06 ms/round** for one stream<br>Qwen4-35B-A3B NVFP4 with DFlash2 as context grows from 8K to 512K. |
-| [Qwen on four GPUs](#qwen-on-four-gpus)<br>4 × 16 GB | **37.3% more KV capacity**<br>The Qwen4 ring buffer cuts draft KV memory per GPU by 91.6%. |
-| [DeepSeek rack](#deepseek-rack)<br>16 × 32 GB | **1,347.9 output tok/s** across 32 streams<br>DeepSeek-V4.1-Flash on four nodes in an 18U rack with a 512K context limit. |
+| [Qwen on four GPUs](#qwen-on-four-gpus)<br>4 × V100 32 GB | **6.40 → 7.06 ms/round** for one stream<br>Qwen4-35B-A3B NVFP4 with DFlash2 as context grows from 8K to 512K. |
+| [Qwen on four GPUs](#qwen-on-four-gpus)<br>4 × V100 16 GB | **37.3% more KV capacity**<br>The Qwen4 ring buffer cuts draft KV memory per GPU by 91.6%. |
+| [DeepSeek rack](#deepseek-rack)<br>16 × V100 32 GB | **1,347.9 output tok/s** across 32 streams<br>DeepSeek-V4.1-Flash on four nodes in an 18U rack with a 512K context limit. |
+| [Dual RTX 3090](#dual-rtx-3090)<br>2 × 48 GiB | **471.4 output tok/s** with DFlash2-7<br>Qwen4-35B-A3B FP8 at 256K context, up from 159.3 tok/s with base decoding. |
+
+V100 results come from the [v2.0.0 release report](https://1catai.com/results/2.0.0/). RTX 3090 results come from the [SM86 development build](https://1catai.com/results/SM86/). A speculative round may produce several tokens, so its duration alone cannot give the output rate.
 
 ## Quick start
 
-The installation examples, architecture diagram and release measurements refer to **v2.0.0**. Community tests and development snapshots are labeled separately.
+**The v2.0.0 packages target SM70 only.** For RTX 3090, [build the SM86 backend from source](#build-for-sm86).
+
+### Install on SM70
 
 On **Ubuntu 22.04 or 24.04 (x86_64)**, install an NVIDIA driver compatible with CUDA 12. The default package includes the CUDA runtime. The installer verifies the archive with SHA-256.
 
@@ -75,6 +81,8 @@ onecat doctor
 With the weight cache warm, a fresh process was ready in **4.4–4.6 s** for Qwen2.5-7B on one GPU, **7.0 s** for Qwen3.8-27B on four and **9.3 s** for Qwen4-35B on four. Download the weights before first use and allow extra time for the initial pack.
 
 [Ubuntu .deb](https://github.com/1CatAI/1CatRT/releases/download/v2.0.0/1catrt_2.0.0_amd64.deb) · [Portable .tar.gz](https://github.com/1CatAI/1CatRT/releases/download/v2.0.0/1catrt-2.0.0-linux-x86_64-sm70.tar.gz) · [Checksums](https://github.com/1CatAI/1CatRT/releases/download/v2.0.0/SHA256SUMS) · [Multi-node deployment](https://github.com/1CatAI/1CatRT/blob/v2.0.0/docs/sm70_deployment_guide.md?plain=1#L109-L138)
+
+[V100 launch command generator](https://1catai.com/results/2.0.0/#sec-start) · [Offline v2.0.0 report](https://github.com/1CatAI/1CatRT/releases/download/v2.0.0/report-2.0.0.html)
 
 <details>
 <summary><strong>Start Qwen4 on four V100s and send a request</strong></summary>
@@ -153,15 +161,25 @@ onecat doctor
 
 The gateway supports OpenAI Chat Completions and Responses, Anthropic Messages, tool calling, MCP, LoRA adapters and Prometheus metrics at `/metrics`. Clients include Claude Code, Cursor and Open WebUI. Point OpenAI-compatible clients at `http://127.0.0.1:18000/v1` for the example above.
 
+### Build for SM86
+
+To build the revision used in the [SM86 report](https://1catai.com/results/SM86/), extract the [`ba4f7f6` source archive](https://github.com/1CatAI/1CatRT/archive/ba4f7f6994e140d1fd1ac059b59037c57e85b9b9.tar.gz) and run the commands below from its root. Use Linux x86_64 with CUDA Toolkit 12.8, CMake 3.20+, Ninja, GCC with C++20 support and Rust 1.95.0.
+
+```bash
+cmake -S csrc/sm86 -B build/sm86 -G Ninja -DCMAKE_BUILD_TYPE=Release
+cmake --build build/sm86 --target 1cat_sm86 -j 8
+cargo build --manifest-path crates/Cargo.toml --release --locked --bin onecat
+
+export ONECAT_SM86_LIB_DIR="$PWD/build/sm86"
+./crates/target/release/onecat doctor
+```
+
+Check that `doctor` reports `lib1cat_sm86.so`. Keep using the `onecat` binary from this build with its matching backend. A system installation of v2.0.0 uses a different ABI.
+
 ## Development updates
 
-The [2.0.1 development snapshot](https://github.com/1CatAI/1CatRT/blob/651a55f5cdd95c78b13f4ad3e6e8a390ddc46fae/RELEASE.md) (`651a55f`) includes the changes below. The install commands above download the **v2.0.0 release**.
-
-- **Models.** Mistral 5 Nano (95B-A7B, MXFP4) supports Pixtral vision. Muse-Glimmer 1.5 (30B, NVFP4 / BF16) supports TP2 / TP4 and DFlash2.
-- **Multi-node inference.** DeepSeek-V4.1 can run in a PP2 × TP8 layout on two servers with eight V100s each.
-- **Memory and communication.** The development build reserves extra headroom on 16 GB V100s, improves PCIe P2P communication and fixes tool-call parsing.
-
-**Keep `onecat` and `lib1cat_sm70.so` together.** The v2.0.0 release uses C ABI `20302`. The development snapshot uses [`20303`](https://github.com/1CatAI/1CatRT/blob/651a55f5cdd95c78b13f4ad3e6e8a390ddc46fae/csrc/sm70/include/onecat/types.h#L15). The two pairs are incompatible.
+- **SM86** · The [runtime backend loader](https://github.com/1CatAI/1CatRT/pull/2060) is on `main`. [Attention optimizations](https://github.com/1CatAI/1CatRT/pull/2088) cut 256K prefill time for Qwen4-35B-A3B FP8 on two RTX 3090s from **27.39 s to 23.08 s**.
+- **SM70** · The [2.0.1 development snapshot](https://github.com/1CatAI/1CatRT/blob/651a55f5cdd95c78b13f4ad3e6e8a390ddc46fae/RELEASE.md) adds Mistral 5 Nano (95B-A7B, MXFP4), Muse-Glimmer 1.5 (30B, NVFP4 / BF16) and two-node PP2 × TP8 for DeepSeek-V4.1. It also improves memory management on 16 GB V100s and PCIe peer transfers.
 
 ## Hardware demos
 
@@ -184,7 +202,13 @@ These videos show earlier builds. See the [V2 benchmarks](#qwen-on-four-gpus) fo
 
 ## Architecture
 
-**v2.0.0** · **Rust batches work and reuses state. CUDA runs the model on V100.** The `onecat` executable and `lib1cat_sm70.so` share C ABI `20302`. Upgrade them together. All **2,127 SM70 kernels** passed [`onecat audit-ptx --strict`](https://github.com/1CatAI/1CatRT/releases/tag/v2.0.0) with `max_lmem = 0 B`.
+**One serving API, with a compute backend selected for the GPU.** On `main`, the Rust scheduler batches requests and reuses cached KV blocks. Models call operators through a common C ABI. At startup, the [loader](crates/onecat-sys/src/loader.rs) detects the GPU architecture and selects the matching library.
+
+- The [shared core](csrc/core) provides the C interface, memory pools, CUDA Graphs and multi-GPU communication. New hardware backends can reuse the model code, scheduler and gateway.
+- [SM70](csrc/sm70) · `lib1cat_sm70.so` uses Volta Tensor Cores for chunked GDN prefill on V100 and decodes FP8 weights in software.
+- [SM86](csrc/sm86) · `lib1cat_sm86.so` uses FlashAttention-2 for prefill. For Qwen4, QSA Split-K processes selected KV pages in parallel, cutting [256K base decode latency](https://github.com/1CatAI/1CatRT/pull/2088) from **11.98 to 6.28 ms/token**.
+
+**The diagram below shows the SM70 backend in v2.0.0.** That release uses C ABI `20302`. All **2,127 SM70 kernels** passed the [strict PTX audit](https://github.com/1CatAI/1CatRT/releases/tag/v2.0.0) with `max_lmem = 0 B`.
 
 [![1CatRT architecture. Ten Rust crates connect through the C ABI to the native SM70 backend. Five stages trace a request from the gateway to a streamed response.](docs/assets/1catrt-architecture.en.png)](docs/assets/1catrt-architecture.en.png)
 
@@ -193,7 +217,7 @@ These videos show earlier builds. See the [V2 benchmarks](#qwen-on-four-gpus) fo
 - **Separate prefill and decode clusters** let long documents enter one pool while another keeps generating. The [PD router](https://github.com/1CatAI/1CatRT/pull/1923) supports 1P1D and mPnD over 16 InfiniBand RDMA channels. Both sides recorded prefix hit rates above 95%. Skipping redundant state snapshots freed about 3 GiB per decode GPU.
 
 <details>
-<summary><strong>Expand the architecture notes and source links for Rust, the C ABI and CUDA</strong></summary>
+<summary><strong>Explore v2.0.0 Rust crates, the C ABI and SM70 kernels</strong></summary>
 
 **Rust 2024 · 10 crates · 6 model families · native SM70 backend**
 
@@ -247,6 +271,24 @@ SM70 kernels compile ahead of time. V100 handles low-precision weights with soft
 The [scheduler](https://github.com/1CatAI/1CatRT/blob/v2.0.0/crates/onecat-engine/src/scheduler/policy.rs#L242-L269) alternates prefill and decode according to phase budgets. UnifiedRadixCache and 2,048 prefix state slots preserve reusable state across turns. The [1CPD binary format](https://github.com/1CatAI/1CatRT/pull/1927) reduced multimodal request payloads by a factor of more than 3.5 in the reported test.
 
 </details>
+
+## Dual RTX 3090
+
+The [SM86 report](https://1catai.com/results/SM86/) tested **2 × RTX 3090 48 GiB** with unlocked Tensor Cores, NVLink NV4 and TP2 on [`ba4f7f6`](https://github.com/1CatAI/1CatRT/pull/2088). The report does not cover 24 GB cards or PCIe-only systems.
+
+**256K context** · Each of the seven configurations across five models used 262,000 input tokens. Prefill measures input speed. Decode measures output speed with speculation disabled.
+
+| Model and weights | Prefill<br>tok/s | Decode<br>tok/s |
+| --- | ---: | ---: |
+| **Qwen4-35B-A3B**<br>FP8 | **11,352** | **159.3** |
+| Qwen3.5-35B-A3B<br>FP8 | 5,536 | 113.7 |
+| Qwen3.8-27B<br>NVFP4 | 1,690 | 42.7 |
+| Qwen3.8-27B<br>FP8 | 1,689 | 33.5 |
+| NemoChonk-95B-A7B<br>MXFP4 | 7,324 | 120.5 |
+| Muse-Glimmer-30B<br>NVFP4 | 2,200 | 56.5 |
+| Muse-Glimmer-30B<br>BF16 | 2,288 | 25.6 |
+
+**Speculative decoding** · Qwen4 FP8 with DFlash2-7 generated **792.0 tok/s** with a 256-token prompt and **471.4 tok/s** at 256K. Qwen3.5 FP8 reached **158.9 tok/s** with MTP-4 at 256K.
 
 ## Qwen on four GPUs
 
@@ -354,6 +396,7 @@ The [TP1 / TP2 / TP4 comparison](https://github.com/1CatAI/1CatRT/blob/89191659d
 
 ## Validation
 
+- [SM86 long-context retrieval](https://1catai.com/results/SM86/) · Qwen4 FP8 and Muse-Glimmer NVFP4 recovered the exact target number from inputs of 249,956 and 209,210 tokens respectively.
 - [Model agreement](https://1catai.com/results/2.0.0/#sec-agents) · Qwen3.8-27B NVFP4 and FP8 each matched the top token from the vLLM reference on **141/141** checks. On 161 MultiPL-E problems, 1CatRT passed **147** at both one and four streams. The reference passed 146 and 147 respectively.
 - [DeepSeek](https://github.com/1CatAI/1CatRT/pull/1875) · **576/576** concurrent tool calls passed. In [282K and 378K code reviews](https://github.com/1CatAI/1CatRT/pull/1921), both runs recovered all planted targets and finished without repetition loops.
 - [Release checks](https://github.com/1CatAI/1CatRT/releases/tag/v2.0.0) · 54 QA rounds recorded no P0 incidents. All nine SM70 CTest targets passed on Ubuntu 24.04. The 22.04 container checks covered package installation and dynamic dependencies.
@@ -372,7 +415,7 @@ The [TP1 / TP2 / TP4 comparison](https://github.com/1CatAI/1CatRT/blob/89191659d
 
 ## Join the community
 
-Scan the WeChat code or [join the 1CatAI Discord](https://discord.gg/JXg75npf3e) to discuss V100 setups and model support. If the WeChat code expires, add `YM_isi` and mention **1CatRT** for a new invite.
+Scan the WeChat code or [join the 1CatAI Discord](https://discord.gg/JXg75npf3e) to discuss deployments on V100 and RTX 3090 and share model results. If the WeChat code expires, add `YM_isi` and mention **1CatRT** for a new invite.
 
 <table align="center">
 <tr>
@@ -397,7 +440,7 @@ The 1Cat-vLLM Python engine remains available on [release/v1.6](https://github.c
 
 Thanks to [@yangzhuxinyzx](https://github.com/yangzhuxinyzx), [@TCat2003](https://github.com/TCat2003), [@kabishou11](https://github.com/kabishou11), [@youyoulyz](https://github.com/youyoulyz), [@Jozkah](https://github.com/Jozkah) and everyone who tested the release and reported issues.
 
-[Model validation](https://github.com/1CatAI/1CatRT/blob/v2.0.0/RELEASE.md#verification-status-matrix) · [Deployment guide](https://github.com/1CatAI/1CatRT/blob/v2.0.0/docs/sm70_deployment_guide.md) · [Architecture](docs/design/v2-codebase-guide-and-roadmap.md) · [Changelog](CHANGELOG.md)
+[SM70 validation](https://github.com/1CatAI/1CatRT/blob/v2.0.0/RELEASE.md#verification-status-matrix) · [SM70 deployment](https://github.com/1CatAI/1CatRT/blob/v2.0.0/docs/sm70_deployment_guide.md) · [SM86 benchmarks](https://1catai.com/results/SM86/) · [Architecture](docs/design/v2-codebase-guide-and-roadmap.md) · [Changelog](CHANGELOG.md)
 
 [Discord](https://discord.gg/JXg75npf3e) · [GitHub Issues](https://github.com/1CatAI/1CatRT/issues) · [Contributing](CONTRIBUTING.md) · [MITNC-1.0](LICENSE) · [Third-party notices](NOTICE)
 

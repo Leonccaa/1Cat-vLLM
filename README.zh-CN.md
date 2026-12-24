@@ -7,14 +7,14 @@
 
 <h1 align="center">1CatRT</h1>
 
-<p align="center"><strong>Make Volta Fast Again.</strong></p>
+<p align="center"><strong>迈向通用推理底座</strong></p>
 
 <p align="center"><a href="README.md">English</a> · <strong>简体中文</strong></p>
 
 <p align="center">
-  <a href="https://github.com/1CatAI/1CatRT/releases/tag/v2.0.0"><img src="https://img.shields.io/badge/version-v2.0.0-1a7f37?style=flat-square" alt="1CatRT · v2.0.0"></a>
-  <a href="https://1catai.com/results/2.0.0/"><img src="https://img.shields.io/badge/benchmarks-V100-9a4b00?style=flat-square" alt="V100 性能实测"></a>
-  <img src="https://img.shields.io/badge/GPU-Tesla%20V100%20%7C%20SM70-3d6b0b?style=flat-square&logo=nvidia&logoColor=white" alt="Tesla V100 / SM70">
+  <a href="https://github.com/1CatAI/1CatRT/releases/tag/v2.0.0"><img src="https://img.shields.io/badge/release-v2.0.0%20%28SM70%29-1a7f37?style=flat-square" alt="1CatRT · v2.0.0 · SM70"></a>
+  <a href="https://1catai.com/results/2.0.0/"><img src="https://img.shields.io/badge/SM70-Tesla%20V100-3d6b0b?style=flat-square&logo=nvidia&logoColor=white" alt="SM70 · Tesla V100"></a>
+  <a href="https://1catai.com/results/SM86/"><img src="https://img.shields.io/badge/SM86-RTX%203090-3d6b0b?style=flat-square&logo=nvidia&logoColor=white" alt="SM86 · RTX 3090"></a>
   <img src="https://img.shields.io/badge/CUDA-12.8-3d6b0b?style=flat-square" alt="CUDA 12.8">
   <a href="https://github.com/1CatAI/1CatRT/blob/v2.0.0/rust-toolchain.toml"><img src="https://img.shields.io/badge/Rust-2024-b7410e?style=flat-square&logo=rust&logoColor=white" alt="Rust 2024"></a>
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-MITNC--1.0-b42318?style=flat-square" alt="MIT + NO CLAUDE (MITNC-1.0)"></a>
@@ -25,13 +25,14 @@
   <a href="https://discord.gg/JXg75npf3e"><img src="https://img.shields.io/badge/Discord-%E5%AE%98%E6%96%B9%E7%A4%BE%E5%8C%BA-4854c5?style=flat-square&logo=discord&logoColor=white" alt="Discord 官方社区"></a>
 </p>
 
-<p align="center"><strong><a href="https://github.com/1CatAI/1CatRT/releases/tag/v2.0.0">下载 v2.0.0</a> · <a href="https://1catai.com/results/2.0.0/">白皮书</a> · <a href="https://1catai.com/results/2.0.0/#sec-start">命令生成器</a> · <a href="https://github.com/1CatAI/1CatRT/releases/download/v2.0.0/report-2.0.0.html">离线报告</a></strong></p>
+1CatRT（原 1Cat-vLLM）是一款原生大模型推理引擎，目前重点优化 **NVIDIA Volta（SM70）** 和 **Ampere（SM86）**。
 
-**四卡跑千问，整柜部署 DeepSeek。**
+两种架构共用 Rust 2024 编写的服务接口、模型实现、调度器和 KV 缓存管理器。`onecat` 根据 GPU 架构加载预编译的 CUDA 内核，推理无需 Python、PyTorch、vLLM 或 Triton JIT。
 
-1CatRT（原 1Cat-vLLM）是为 NVIDIA Tesla V100（SM70）打造的推理引擎。Rust 2024 负责调度与缓存，预编译的 CUDA 内核在 Volta 上执行推理。运行时无需 Python、PyTorch、vLLM 或 Triton JIT。
+- **Tesla V100 · SM70**　[安装 v2.0.0](#sm70-安装) · [千问四卡机](#千问四卡机) · [DeepSeek 柜机](#deepseek-柜机) · [性能报告](https://1catai.com/results/2.0.0/)
+- **RTX 3090 · SM86**　[源码构建](#sm86-源码构建) · [双卡 256K 实测](#rtx-3090-双卡) · [性能报告](https://1catai.com/results/SM86/)
 
-[快速开始](#快速开始) · [开发进展](#开发进展) · [实机演示](#实机演示) · [引擎架构](#引擎架构) · [单卡与双卡](#单卡与双卡对照) · [质量验收](#质量验收) · [加入社区](#加入社区)
+[实测概览](#实测概览) · [开发进展](#开发进展) · [实机演示](#实机演示) · [引擎架构](#引擎架构) · [V100 单双卡](#单卡与双卡对照) · [质量验收](#质量验收) · [加入社区](#加入社区)
 
 <a name="no-anthropic"></a>
 
@@ -54,15 +55,20 @@ Anthropic 多次主张加强对华芯片出口管制，其 CEO 甚至断言，�
 
 ## 实测概览
 
-| 部署与显存 | v2.0.0 实测 |
+| 部署与显存 | 实测结果 |
 | --- | --- |
-| [千问四卡机](#千问四卡机)<br>4 × 32 GB | **6.40 → 7.06 毫秒/轮**（单路）<br>Qwen4-35B-A3B NVFP4 搭配 DFlash2，上下文从 8K 增至 512K。 |
-| [千问四卡机](#千问四卡机)<br>4 × 16 GB | **总 KV 容量增加 37.3%**<br>Qwen4 使用环形缓存，每卡草稿 KV 占用减少 91.6%。 |
-| [DeepSeek 柜机](#deepseek-柜机)<br>16 × 32 GB | **1,347.9 tok/s**（32 路总输出）<br>18U 四节点运行 DeepSeek-V4.1-Flash，配置 512K 窗口。 |
+| [千问四卡机](#千问四卡机)<br>4 × V100 32 GB | **6.40 → 7.06 毫秒/轮**（单路）<br>Qwen4-35B-A3B NVFP4 搭配 DFlash2，上下文从 8K 增至 512K。 |
+| [千问四卡机](#千问四卡机)<br>4 × V100 16 GB | **总 KV 容量增加 37.3%**<br>Qwen4 使用环形缓存，每卡草稿 KV 占用减少 91.6%。 |
+| [DeepSeek 柜机](#deepseek-柜机)<br>16 × V100 32 GB | **1,347.9 tok/s**（32 路总输出）<br>18U 四节点运行 DeepSeek-V4.1-Flash，配置 512K 窗口。 |
+| [RTX 3090 双卡](#rtx-3090-双卡)<br>2 × 48 GiB | **471.4 tok/s**（DFlash2-7）<br>Qwen4-35B-A3B FP8，256K 上下文，基础解码为 159.3 tok/s。 |
+
+V100 数据来自 [v2.0.0 发行报告](https://1catai.com/results/2.0.0/)，RTX 3090 数据来自 [SM86 开发版实测](https://1catai.com/results/SM86/)。投机解码每轮可输出多个 token，不能用轮耗时直接换算生成速度。
 
 ## 快速开始
 
-以下部署示例、架构图和发行测试数据对应 **v2.0.0 正式版**。社区测试与开发快照另行注明。
+**v2.0.0 安装包仅适用于 SM70。** RTX 3090 用户请直接看 [SM86 源码构建](#sm86-源码构建)。
+
+### SM70 安装
 
 **Ubuntu 22.04 / 24.04（x86_64）** 需要兼容 CUDA 12 的 NVIDIA 驱动。默认包自带 CUDA 运行库，安装脚本会校验压缩包的 SHA-256。
 
@@ -75,6 +81,8 @@ onecat doctor
 **权重已缓存时的冷启动** · 单卡 Qwen2.5-7B 需 **4.4–4.6 秒**，四卡 Qwen3.8-27B 需 **7.0 秒**，四卡 Qwen4-35B 需 **9.3 秒**。首次使用请先下载权重，并为引擎首次打包预留时间。
 
 [Ubuntu 安装包 .deb](https://github.com/1CatAI/1CatRT/releases/download/v2.0.0/1catrt_2.0.0_amd64.deb) · [便携包 .tar.gz](https://github.com/1CatAI/1CatRT/releases/download/v2.0.0/1catrt-2.0.0-linux-x86_64-sm70.tar.gz) · [校验值](https://github.com/1CatAI/1CatRT/releases/download/v2.0.0/SHA256SUMS) · [柜机多节点部署](https://github.com/1CatAI/1CatRT/blob/v2.0.0/docs/sm70_deployment_guide.md?plain=1#L109-L138)
+
+[V100 启动命令生成器](https://1catai.com/results/2.0.0/#sec-start) · [下载 v2.0.0 离线报告](https://github.com/1CatAI/1CatRT/releases/download/v2.0.0/report-2.0.0.html)
 
 <details>
 <summary><strong>在四张 V100 上启动千问 4，发送第一条消息</strong></summary>
@@ -153,15 +161,25 @@ onecat doctor
 
 网关支持 OpenAI Chat Completions / Responses 和 Anthropic Messages，内置工具调用、MCP、动态 LoRA 与 Prometheus 监控（`/metrics`）。可接入 Claude Code、Cursor 和 Open WebUI。按上例启动后，OpenAI 兼容客户端的 API 地址为 `http://127.0.0.1:18000/v1`。
 
+### SM86 源码构建
+
+要构建[实测报告](https://1catai.com/results/SM86/)使用的版本，请解压 [`ba4f7f6` 源码包](https://github.com/1CatAI/1CatRT/archive/ba4f7f6994e140d1fd1ac059b59037c57e85b9b9.tar.gz)。在 Linux x86_64 上准备 CUDA Toolkit 12.8、CMake 3.20+、Ninja、支持 C++20 的 GCC 和 Rust 1.95.0，然后在源码根目录执行。
+
+```bash
+cmake -S csrc/sm86 -B build/sm86 -G Ninja -DCMAKE_BUILD_TYPE=Release
+cmake --build build/sm86 --target 1cat_sm86 -j 8
+cargo build --manifest-path crates/Cargo.toml --release --locked --bin onecat
+
+export ONECAT_SM86_LIB_DIR="$PWD/build/sm86"
+./crates/target/release/onecat doctor
+```
+
+确认 `doctor` 显示 `lib1cat_sm86.so`。`onecat` 与后端库须来自同一版本，不能与 v2.0.0 的文件混用。
+
 ## 开发进展
 
-[2.0.1 开发快照](https://github.com/1CatAI/1CatRT/blob/651a55f5cdd95c78b13f4ad3e6e8a390ddc46fae/RELEASE.md)（`651a55f`）包含以下改进。上面的安装命令下载 **v2.0.0 正式版**。
-
-- **模型**　新增 Mistral 5 Nano（95B-A7B，MXFP4）与 Muse-Glimmer 1.5（30B，NVFP4 / BF16）。前者支持 Pixtral 视觉输入，后者支持 TP2 / TP4 与 DFlash2。
-- **多机**　DeepSeek-V4.1 新增 PP2 × TP8 拓扑，适用于两台各有八张 V100 的服务器。
-- **显存与通信**　为 16 GB V100 预留更多运行时显存，优化 PCIe P2P 通信，修复部分工具调用解析问题。
-
-**升级时请成对替换** `onecat` 和 `lib1cat_sm70.so`。v2.0.0 的 C ABI 为 `20302`，上述开发快照为 [`20303`](https://github.com/1CatAI/1CatRT/blob/651a55f5cdd95c78b13f4ad3e6e8a390ddc46fae/csrc/sm70/include/onecat/types.h#L15)，两者不可混用。
+- **SM86**　主分支已支持[按 GPU 架构加载后端](https://github.com/1CatAI/1CatRT/pull/2060)。[注意力优化](https://github.com/1CatAI/1CatRT/pull/2088)将双卡 RTX 3090 上 Qwen4-35B-A3B FP8 的 256K 预填充时间从 **27.39 秒缩短至 23.08 秒**。
+- **SM70**　[2.0.1 开发快照](https://github.com/1CatAI/1CatRT/blob/651a55f5cdd95c78b13f4ad3e6e8a390ddc46fae/RELEASE.md)新增 Mistral 5 Nano（95B-A7B，MXFP4）和 Muse-Glimmer 1.5（30B，NVFP4 / BF16），支持 DeepSeek-V4.1 双机 PP2 × TP8，改进了 16 GB V100 的显存管理与 PCIe P2P 通信。
 
 ## 实机演示
 
@@ -184,7 +202,13 @@ onecat doctor
 
 ## 引擎架构
 
-**v2.0.0** · **Rust 决定哪些请求一起算、哪些状态可以复用，CUDA 负责在 V100 上执行模型。** `onecat` 与 `lib1cat_sm70.so` 通过 C ABI `20302` 连接，升级时请成对替换。全部 **2,127 个 SM70 内核**通过 [`onecat audit-ptx --strict` 审计](https://github.com/1CatAI/1CatRT/releases/tag/v2.0.0)，`max_lmem = 0 B`。
+**同一套推理服务，按 GPU 加载计算后端。** 在主分支上，应用通过相同的 API 提交请求。Rust 调度器组织批次、复用 KV 缓存，模型通过统一的 C ABI 调用算子。启动时，[加载器](crates/onecat-sys/src/loader.rs)识别 GPU 架构，选择匹配的动态库。
+
+- [共享层](csrc/core)提供 C 接口、显存池、CUDA Graph 和多卡通信。新增硬件后端时，模型逻辑、调度器和服务网关可以复用。
+- [SM70](csrc/sm70) · `lib1cat_sm70.so` 在 V100 上用 Volta Tensor Core 加速 GDN 分块预填充，并通过软件解码处理 FP8 权重。
+- [SM86](csrc/sm86) · `lib1cat_sm86.so` 用 FlashAttention-2 加速预填充。Qwen4 解码时，QSA Split-K 并行处理选中的 KV 页，在 [256K 测试](https://github.com/1CatAI/1CatRT/pull/2088)中将基础解码耗时从 **11.98 降至 6.28 毫秒/token**。
+
+**下图展示 v2.0.0 的 SM70 架构。** 该版本使用 C ABI `20302`，全部 **2,127 个 SM70 内核**通过 [严格 PTX 审计](https://github.com/1CatAI/1CatRT/releases/tag/v2.0.0)，`max_lmem = 0 B`。
 
 [![1CatRT 引擎架构与模块分布。10 个 Rust 模块通过 C ABI 调用 V100 SM70 原生 CUDA 后端，底部展示请求从接入到流式返回的五个步骤。](docs/assets/1catrt-architecture.zh-CN.png)](docs/assets/1catrt-architecture.zh-CN.png)
 
@@ -193,7 +217,7 @@ onecat doctor
 - **跨集群预填充与解码分离**（PD）让一组节点读长文，另一组节点持续生成。[PD 路由器](https://github.com/1CatAI/1CatRT/pull/1923)支持 1P1D 和多组预填充、解码节点（mPnD），通过 16 路 InfiniBand RDMA 只传缺失的缓存块。两侧前缀命中率均超过 95%。解码端省去重复的状态快照，每卡释放约 3 GiB 显存。
 
 <details>
-<summary><strong>展开架构文字版与源码索引 · Rust 模块、C ABI 和 CUDA 算子</strong></summary>
+<summary><strong>展开 v2.0.0 架构与源码索引 · Rust 模块、C ABI 和 SM70 算子</strong></summary>
 
 **Rust 2024 · 10 个 crate · 6 个模型家族 · SM70 原生后端**
 
@@ -247,6 +271,24 @@ SM70 算子在构建时编译。V100 通过软件解码等方式处理低精度�
 [调度器](https://github.com/1CatAI/1CatRT/blob/v2.0.0/crates/onecat-engine/src/scheduler/policy.rs#L242-L269)按阶段预算交替处理预填充和解码。UnifiedRadixCache 配合 2,048 个前缀状态槽，保留多轮会话的可复用状态。[1CPD 二进制协议](https://github.com/1CatAI/1CatRT/pull/1927)将测试中多模态请求的传输体积压缩到原来的 29% 以下。
 
 </details>
+
+## RTX 3090 双卡
+
+[SM86 实测报告](https://1catai.com/results/SM86/)使用 **2 × RTX 3090 48 GiB**（Tensor Core 已解锁、NVLink NV4、TP2），对应 [`ba4f7f6`](https://github.com/1CatAI/1CatRT/pull/2088)。报告未覆盖 24 GB 显卡或仅通过 PCIe 互联的配置。
+
+**256K 上下文** · 5 款模型、7 组配置，每次输入 262,000 个 token。预填充列统计输入速度，解码列统计关闭投机解码后的输出速度。
+
+| 模型与权重 | 预填充<br>tok/s | 解码<br>tok/s |
+| --- | ---: | ---: |
+| **Qwen4-35B-A3B**<br>FP8 | **11,352** | **159.3** |
+| Qwen3.5-35B-A3B<br>FP8 | 5,536 | 113.7 |
+| Qwen3.8-27B<br>NVFP4 | 1,690 | 42.7 |
+| Qwen3.8-27B<br>FP8 | 1,689 | 33.5 |
+| NemoChonk-95B-A7B<br>MXFP4 | 7,324 | 120.5 |
+| Muse-Glimmer-30B<br>NVFP4 | 2,200 | 56.5 |
+| Muse-Glimmer-30B<br>BF16 | 2,288 | 25.6 |
+
+**投机解码** · Qwen4 FP8 启用 DFlash2-7 后，输入 256 个 token 时生成速度为 **792.0 tok/s**，输入增至 256K 时为 **471.4 tok/s**。Qwen3.5 FP8 在 256K 下使用 MTP-4 达到 **158.9 tok/s**。
 
 ## 千问四卡机
 
@@ -354,6 +396,7 @@ Qwen4-35B-A3B NVFP4 搭配 DFlash2，上下文从 8K 增至 512K，每轮解码�
 
 ## 质量验收
 
+- [SM86 长文检索](https://1catai.com/results/SM86/) · Qwen4 FP8 和 Muse-Glimmer NVFP4 分别从 249,956 和 209,210 个输入 token 中准确找回预埋数字。
 - [模型对齐](https://1catai.com/results/2.0.0/#sec-agents) · Qwen3.8-27B 的 NVFP4 与 FP8 两种格式各做 141 次对照，首选 token 均与官方 vLLM 一致。MultiPL-E 共 161 题，1CatRT 单路和 4 路均通过 **147 题**，对应的 vLLM 对照组通过 146 题和 147 题。
 - [DeepSeek 工具调用](https://github.com/1CatAI/1CatRT/pull/1875) · 并发压测通过 **576/576** 次。[282K 与 378K 多轮代码审查](https://github.com/1CatAI/1CatRT/pull/1921)均找回全部预埋信息，未出现重复生成循环。
 - [发行验收](https://github.com/1CatAI/1CatRT/releases/tag/v2.0.0) · 54 轮回归未发现 P0 故障。Ubuntu 24.04 实机通过 9 组 SM70 CTest，Ubuntu 22.04 容器完成安装与动态依赖检查。
@@ -372,7 +415,7 @@ Qwen4-35B-A3B NVFP4 搭配 DFlash2，上下文从 8K 增至 512K，每轮解码�
 
 ## 加入社区
 
-扫码加入 **1CatRT 交流群 11**，或[加入 1CatAI 官方 Discord](https://discord.gg/JXg75npf3e)，交流 V100 部署与模型适配。群码失效后，可添加微信 `YM_isi`，备注 **1CatRT** 获取邀请。
+扫码加入 **1CatRT 交流群 11**，或[加入 1CatAI 官方 Discord](https://discord.gg/JXg75npf3e)，交流 V100、RTX 3090 部署与模型适配。群码失效后，可添加微信 `YM_isi`，备注 **1CatRT** 获取邀请。
 
 <table align="center">
 <tr>
@@ -397,7 +440,7 @@ Qwen4-35B-A3B NVFP4 搭配 DFlash2，上下文从 8K 增至 512K，每轮解码�
 
 感谢 [@yangzhuxinyzx](https://github.com/yangzhuxinyzx)、[@TCat2003](https://github.com/TCat2003)、[@kabishou11](https://github.com/kabishou11)、[@youyoulyz](https://github.com/youyoulyz)、[@Jozkah](https://github.com/Jozkah) 和参与实测、排障与反馈的社区成员。
 
-[模型支持与验收](https://github.com/1CatAI/1CatRT/blob/v2.0.0/RELEASE.md#verification-status-matrix) · [部署指南](https://github.com/1CatAI/1CatRT/blob/v2.0.0/docs/sm70_deployment_guide.md) · [架构与源码](docs/design/v2-codebase-guide-and-roadmap.md) · [更新日志](CHANGELOG.md)
+[SM70 模型验收](https://github.com/1CatAI/1CatRT/blob/v2.0.0/RELEASE.md#verification-status-matrix) · [SM70 部署指南](https://github.com/1CatAI/1CatRT/blob/v2.0.0/docs/sm70_deployment_guide.md) · [SM86 报告](https://1catai.com/results/SM86/) · [架构与源码](docs/design/v2-codebase-guide-and-roadmap.md) · [更新日志](CHANGELOG.md)
 
 [Discord](https://discord.gg/JXg75npf3e) · [GitHub Issues](https://github.com/1CatAI/1CatRT/issues) · [贡献指南](CONTRIBUTING.md) · [MITNC-1.0](LICENSE) · [第三方声明](NOTICE)
 
