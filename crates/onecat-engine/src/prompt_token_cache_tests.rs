@@ -70,6 +70,75 @@ fn gives_the_same_ids_as_the_tokenizer_cold_warm_and_in_parallel() {
 }
 
 #[test]
+fn keeps_short_pieces_too() {
+    let tok = hf("null", BYTE_LEVEL, PLAIN);
+    let cache = PromptTokenCache::new(&tok);
+    cache.encode_prompt(&tok, "<|a|>he<think>{}<|a|>").unwrap();
+    let mut kept = cache.kept.lock();
+    for piece in ["he", "{}"] {
+        assert!(kept.get(piece, GENERATION_BYTES).is_some(), "{piece:?}");
+    }
+}
+
+#[test]
+fn finds_the_special_tokens_a_look_at_every_byte_finds() {
+    let sets: [&[&str]; 6] = [
+        &["<s>", "</s>", "[A]", "[/A]", "[A]b"],
+        &["<|a|>", "<|ab|>"],
+        &["<s>", "[A]", "{b}"],
+        &["<s>", "[A]", "{b}", "é|", "]"],
+        &["<", "<s>"],
+        &[],
+    ];
+    let mut seed = 1u64;
+    for set in sets {
+        let list = set.iter().zip(0u32..).map(|(s, id)| (s.to_string(), id));
+        let specials = Specials::new(list.collect());
+        let parts = [
+            "<", "[", "s>", "/", "A]", "b", "{", "|a|>", "é", "|", "x ", "]",
+        ];
+        for i in 0..600 {
+            let text: String = (0..i % 12)
+                .map(|_| {
+                    seed = seed.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1);
+                    let r = (seed >> 33) as usize;
+                    match set.len() {
+                        n if n > 0 && r.is_multiple_of(3) => set[r / 3 % n],
+                        _ => parts[r / 3 % parts.len()],
+                    }
+                })
+                .collect();
+            let (mut want, mut plain, mut pos) = (Vec::new(), String::new(), 0);
+            while pos < text.len() {
+                let starts = |s: &&&str| text[pos..].starts_with(**s);
+                if let Some(s) = set.iter().filter(starts).max_by_key(|s| s.len()) {
+                    if !plain.is_empty() {
+                        want.push(std::mem::take(&mut plain));
+                    }
+                    want.push(format!("special {s}"));
+                    pos += s.len();
+                } else {
+                    let c = text[pos..].chars().next().unwrap();
+                    plain.push(c);
+                    pos += c.len_utf8();
+                }
+            }
+            if !plain.is_empty() {
+                want.push(plain);
+            }
+            let got: Vec<String> = split_at_specials(&specials, &text)
+                .iter()
+                .map(|p| match p {
+                    Piece::Special(id) => format!("special {}", set[*id as usize]),
+                    Piece::Text(t) => t.to_string(),
+                })
+                .collect();
+            assert_eq!(got, want, "{set:?} in {text:?}");
+        }
+    }
+}
+
+#[test]
 fn stays_within_its_limit_and_keeps_what_is_used() {
     let tok = hf("null", BYTE_LEVEL, PLAIN);
     let limit = 4096;

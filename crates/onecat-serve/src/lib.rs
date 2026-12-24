@@ -40,6 +40,7 @@ mod router_prompt;
 mod router_proxy;
 pub mod sampling_defaults;
 pub mod status;
+mod text_scan;
 pub mod thinking_budget;
 pub mod vision_input;
 

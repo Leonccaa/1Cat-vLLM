@@ -17,6 +17,7 @@ use onecat_vision::{
 use serde_json::Value;
 
 use crate::chat_template::TemplateMessage;
+use crate::text_scan::find_first;
 
 use super::vision_cache::PreparedPicture;
 use super::{AUDIO_PLACEHOLDER, VIDEO_PLACEHOLDER, VISION_PLACEHOLDER};
@@ -70,22 +71,11 @@ const USER_CONTROL_TOKENS: &[&str] = &[
     "[/INST]",
 ];
 
-fn contains_any(text: &str, needles: &[&str]) -> bool {
-    needles.iter().any(|n| text.contains(n))
-}
-
-fn find_earliest_needle<'a>(text: &str, needles: &[&'a str]) -> Option<(usize, &'a str)> {
-    needles
-        .iter()
-        .filter_map(|&n| text.find(n).map(|pos| (pos, n)))
-        .min_by_key(|&(pos, n)| (pos, usize::MAX - n.len()))
-}
-
 pub(crate) fn has_user_control_tokens(messages: &[TemplateMessage]) -> bool {
     messages.iter().any(|m| {
         matches!(m.role.as_str(), "user" | "tool")
             && (m.content.contains(CTRL_ESC_PREFIX)
-                || contains_any(&m.content, USER_CONTROL_TOKENS))
+                || find_first(&m.content, USER_CONTROL_TOKENS).is_some())
     })
 }
 
@@ -95,7 +85,7 @@ pub(crate) fn escape_user_control_tokens_in_place(messages: &mut [TemplateMessag
             continue;
         }
         if !msg.content.contains(CTRL_ESC_PREFIX)
-            && !contains_any(&msg.content, USER_CONTROL_TOKENS)
+            && find_first(&msg.content, USER_CONTROL_TOKENS).is_none()
         {
             continue;
         }
@@ -106,7 +96,7 @@ pub(crate) fn escape_user_control_tokens_in_place(messages: &mut [TemplateMessag
         };
         let mut out = String::with_capacity(base.len() + 16);
         let mut rest = base.as_ref();
-        while let Some((pos, tok)) = find_earliest_needle(rest, USER_CONTROL_TOKENS) {
+        while let Some((pos, tok)) = find_first(rest, USER_CONTROL_TOKENS) {
             out.push_str(&rest[..pos]);
             out.push_str(CTRL_ESC_OPEN);
             out.push_str(tok);
@@ -129,7 +119,7 @@ where
     FO: FnMut(&str) -> Result<Vec<i32>>,
 {
     let mut rest = text;
-    while let Some((pos, tok)) = find_earliest_needle(rest, MEDIA_SPECIAL_TOKENS) {
+    while let Some((pos, tok)) = find_first(rest, MEDIA_SPECIAL_TOKENS) {
         if pos > 0 {
             out.extend(encode_normal(&rest[..pos])?);
         }
@@ -153,7 +143,7 @@ where
     FN: FnMut(&str) -> Result<Vec<i32>>,
     FO: FnMut(&str) -> Result<Vec<i32>>,
 {
-    if !text.contains(CTRL_ESC_PREFIX) && !contains_any(text, MEDIA_SPECIAL_TOKENS) {
+    if !text.contains(CTRL_ESC_PREFIX) && find_first(text, MEDIA_SPECIAL_TOKENS).is_none() {
         return encode_normal(text);
     }
     let mut out = Vec::new();

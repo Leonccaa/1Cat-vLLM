@@ -18,6 +18,7 @@ use tracing::{debug, warn};
 use self::mistral_chat::{is_mistral_ident, render_mistral5_chat};
 use self::muse_glimmer_chat::render_muse_glimmer_chat;
 use crate::parsers::muse_glimmer::is_muse_glimmer_ident;
+use crate::text_scan::find_last;
 
 use crate::chat_template_lists::{APPEND, append, name_tool_results, with_fast_lists};
 use crate::chat_template_pycompat::pycompat_unknown_method;
@@ -103,6 +104,19 @@ impl TemplateFamily {
             Self::Mistral5 => "mistral5",
             Self::MuseGlimmer => "muse_glimmer",
         }
+    }
+
+    /// Whether the built-in template is code that reads the messages themselves. The others are
+    /// Jinja templates, which read them as JSON.
+    fn renders_messages(self) -> bool {
+        matches!(
+            self,
+            Self::Qwen4
+                | Self::DeepSeekV41
+                | Self::DeepSeekV32
+                | Self::Mistral5
+                | Self::MuseGlimmer
+        )
     }
 
     fn builtin_name(self) -> &'static str {
@@ -381,7 +395,9 @@ impl ChatTemplateRenderer {
                 }
             }
         } else {
-            let fb_ctx = if needs_adjust {
+            let fb_ctx = if self.fallback_family.renders_messages() {
+                Value::Null
+            } else if needs_adjust {
                 self.build_context_planned(messages, &plan, opts)
             } else {
                 self.build_context(messages, opts)
@@ -615,29 +631,24 @@ pub fn detect_implicit_thinking(prompt: &str) -> bool {
         "<|start_header_id|>assistant<|end_header_id|>",
         "[/INST]",
     ];
-    let Some(gen_anchor) = GEN_ANCHORS.iter().filter_map(|a| prompt.rfind(a)).max() else {
+    let Some(gen_anchor) = find_last(prompt, GEN_ANCHORS) else {
         return false;
     };
+    // Each way a family opens its thinking, and what closes it. The first one found decides.
+    const THINKING: &[(&str, &[&str])] = &[
+        ("<|channel>thought", &["<channel|>"]),
+        (
+            "<|content_thinking|>",
+            &["<|end_message|>", "<|content_text|>"],
+        ),
+        ("[THINK]", &["[/THINK]"]),
+        ("<think>", &["</think>"]),
+    ];
     let after_gen = &prompt[gen_anchor..];
-    if let Some(o) = after_gen.rfind("<|channel>thought") {
-        return after_gen.rfind("<channel|>").is_none_or(|c| o > c);
-    }
-    if let Some(o) = after_gen.rfind("<|content_thinking|>") {
-        let closed = after_gen
-            .rfind("<|end_message|>")
-            .into_iter()
-            .chain(after_gen.rfind("<|content_text|>"))
-            .max();
-        return closed.is_none_or(|c| o > c);
-    }
-    if let Some(o) = after_gen.rfind("[THINK]") {
-        return after_gen.rfind("[/THINK]").is_none_or(|c| o > c);
-    }
-    match (after_gen.rfind("<think>"), after_gen.rfind("</think>")) {
-        (Some(o), Some(c)) => o > c,
-        (Some(_), None) => true,
-        _ => false,
-    }
+    THINKING
+        .iter()
+        .find_map(|&(open, close)| Some((find_last(after_gen, &[open])?, close)))
+        .is_some_and(|(o, close)| find_last(after_gen, close).is_none_or(|c| o > c))
 }
 
 struct HfTemplateConfig {
