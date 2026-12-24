@@ -31,7 +31,6 @@ impl Qwen4MoeRank {
         k: usize,
         max_kv_len: i32,
         max_blocks_per_seq: i32,
-        use_rope_delta: bool,
         run_lm_and_commit: bool,
         stream: OnecatStream,
     ) -> Result<()> {
@@ -56,11 +55,7 @@ impl Qwen4MoeRank {
         };
 
         let pos_p = DevicePtr::from_buf(&self.step_io.d_positions);
-        let rope_pos_p = if use_rope_delta {
-            DevicePtr::from_buf(&self.d_rope_positions)
-        } else {
-            pos_p
-        };
+        let rope_pos_p = self.mtp_ref()?.verify_rope_ptr(eff_b, k);
         self.forward_mtp_step_core_ex(
             sess,
             comm,
@@ -164,7 +159,7 @@ impl Qwen4MoeRank {
             let df = self.dflash2_ref()?;
             (
                 active_k.clamp(1, df.shared.steps) + 1,
-                df.ver_slot_ptr(1),
+                df.ver_slot_ptr(12),
                 df.sync_slots(),
             )
         };
@@ -241,16 +236,11 @@ impl Qwen4MoeRank {
         let eff_b = df.last_verify_eff_b.max(actual_b);
         let k1 = verified_k + 1;
         let num_tokens = (eff_b * k1) as i32;
-        let pos_ptr = if self.has_rope_pos_delta {
-            df.ver_slot_ptr(12)
-        } else {
-            df.ver_slot_ptr(1)
-        };
+        let pos_ptr = df.ver_slot_ptr(12);
         let slot_ptr = df.sync_slots();
         let sync_key = spec_graph_key(MTP_SYNC_GRAPH_BASE, eff_b, verified_k, max_k)
             | self.active_graph_key_bit();
-        if !self.has_rope_pos_delta && sync.bucket_size == Some(eff_b) && graph_cache.has(sync_key)
-        {
+        if sync.bucket_size == Some(eff_b) && graph_cache.has(sync_key) {
             graph_cache.launch(sync_key, stream)?;
             return Ok(());
         }
@@ -307,10 +297,8 @@ impl Qwen4MoeRank {
         let sync_meta_len = slots_off + eff_b;
         let sync_key =
             spec_graph_key(MTP_SYNC_GRAPH_BASE, eff_b, k, max_k) | self.active_graph_key_bit();
-        let use_sync_graph = last_used_graph
-            && !self.has_rope_pos_delta
-            && sync.bucket_size == Some(eff_b)
-            && graph_cache.has(sync_key);
+        let use_sync_graph =
+            last_used_graph && sync.bucket_size == Some(eff_b) && graph_cache.has(sync_key);
 
         {
             let mtp = self.mtp_mut()?;
@@ -360,16 +348,6 @@ impl Qwen4MoeRank {
             return Ok(());
         }
 
-        self.run_mtp_sync_body_dmtp(
-            sess,
-            comm,
-            eff_b,
-            k,
-            max_kv,
-            max_blk,
-            self.has_rope_pos_delta,
-            true,
-            stream,
-        )
+        self.run_mtp_sync_body_dmtp(sess, comm, eff_b, k, max_kv, max_blk, true, stream)
     }
 }

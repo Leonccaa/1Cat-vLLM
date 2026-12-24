@@ -595,6 +595,7 @@ qsa_qk_norm_rope_kv_write_and_pre_index_d256_r64_kernel(
     const __half* __restrict__ k_norm_w,
     const float* __restrict__ cos_sin_cache,
     const int32_t* __restrict__ positions,
+    const int32_t* __restrict__ rope_positions,
     const int32_t* __restrict__ slot_mapping, void* __restrict__ k_cache,
     void* __restrict__ v_cache, float* __restrict__ k_scales,
     float* __restrict__ v_scales, const __half* __restrict__ qk_raw,
@@ -664,7 +665,7 @@ qsa_qk_norm_rope_kv_write_and_pre_index_d256_r64_kernel(
     __syncthreads();
 
     if (tid < 32) {
-      const int32_t pos = __ldg(positions + tok);
+      const int32_t pos = __ldg(rope_positions + tok);
       const float* cos_ptr = cos_sin_cache + static_cast<int64_t>(pos) * 64;
       const float c = __ldg(cos_ptr + tid);
       const float s = __ldg(cos_ptr + 32 + tid);
@@ -1165,6 +1166,8 @@ OnecatStatus onecat_qsa_qk_norm_rope_kv_write_and_pre_index_quant(
         static_cast<const __half*>(desc->q_norm_w),
         static_cast<const __half*>(desc->k_norm_w),
         static_cast<const float*>(desc->cos_sin_cache), desc->positions,
+        desc->rope_positions != nullptr ? desc->rope_positions
+                                        : desc->positions,
         desc->slot_mapping, desc->k_cache, desc->v_cache, k_scales, v_scales,
         static_cast<const __half*>(desc->qk_raw),
         static_cast<const __half*>(desc->idx_q_norm_w),

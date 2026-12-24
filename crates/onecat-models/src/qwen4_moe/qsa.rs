@@ -320,7 +320,6 @@ impl Qwen4ExecView<'_> {
         let kv_is_unscaled = !sh.kv_arena.kv_codec_kind.has_scales();
         let use_sparse = attn.indexer.is_some() && max_kv_len > sh.qsa_indexer_budget;
         let can_fuse_qk_pre_idx = !self.has_active_mrope
-            && !self.has_rope_pos_delta
             && attn.indexer.is_some()
             && max_q_len <= 8
             && num_tokens <= 512
@@ -372,6 +371,7 @@ impl Qwen4ExecView<'_> {
                 rms_eps: sh.rms_eps,
                 gemma_norm: sh.gemma_rms_norm,
                 compute_q: use_sparse,
+                rope_positions: ptrs.rope_positions.as_typed_ptr::<i32>(),
                 ..sh.fused_prep_base()
             };
             ops_attn::qsa_qk_norm_rope_kv_write_and_pre_index_quant(

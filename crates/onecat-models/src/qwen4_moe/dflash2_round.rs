@@ -34,8 +34,6 @@ impl Qwen4MoeRank {
             );
         }
         self.step_io.has_active_mrope = false;
-        let has_rope_delta = round.rope_pos_deltas.iter().any(|&d| d != 0);
-        self.has_rope_pos_delta = has_rope_delta;
         let actual_b = round.num_seqs as usize;
         let graph_bit = self.active_graph_key_bit();
         let sub_bit = self.active_sub_key_bit();
@@ -44,14 +42,13 @@ impl Qwen4MoeRank {
             let max_k = df.shared.steps;
             let k = (round.mtp_steps as usize).clamp(1, max_k);
             let k1 = k + 1;
-            let use_graph = !has_rope_delta
-                && bucket_size.is_some_and(|b| {
-                    b <= df.shared.max_batch
-                        && graph_cache
-                            .has(spec_graph_key(MTP_DRAFT_GRAPH_BASE, b, k, max_k) | graph_bit)
-                        && graph_cache
-                            .has(spec_graph_key(MTP_VERIFY_GRAPH_BASE, b, k, max_k) | graph_bit)
-                });
+            let use_graph = bucket_size.is_some_and(|b| {
+                b <= df.shared.max_batch
+                    && graph_cache
+                        .has(spec_graph_key(MTP_DRAFT_GRAPH_BASE, b, k, max_k) | graph_bit)
+                    && graph_cache
+                        .has(spec_graph_key(MTP_VERIFY_GRAPH_BASE, b, k, max_k) | graph_bit)
+            });
             let eff_b = if use_graph {
                 bucket_size.unwrap_or(actual_b)
             } else {
@@ -270,7 +267,7 @@ impl Qwen4MoeRank {
                 // Upload `d_ver_meta_slab` on `copy_stream` once prior round's MTP_SYNC finishes.
                 ops_mem::stream_wait_event(copy_stream, &df.ver_meta_safe_ev)?;
                 df.d_ver_meta_slab.copy_from_host_slice(
-                    &df.h_ver_meta_slab[..df.verify_slots(false) * s],
+                    &df.h_ver_meta_slab[..df.verify_slots() * s],
                     copy_stream,
                 )?;
                 df.ver_meta_h2d_done_ev.record(copy_stream)?;
@@ -409,7 +406,7 @@ impl Qwen4MoeRank {
                     )?;
                 }
 
-                let slab_slots = df.verify_slots(has_rope_delta);
+                let slab_slots = df.verify_slots();
                 df.d_ver_meta_slab
                     .copy_from_host_slice(&df.h_ver_meta_slab[..slab_slots * s], stream)?;
             }
@@ -508,12 +505,7 @@ impl Qwen4MoeRank {
         } else {
             let (pos_ptr, slot_ptr) = {
                 let df = self.dflash2_ref()?;
-                let p = if self.has_rope_pos_delta {
-                    df.ver_slot_ptr(12)
-                } else {
-                    df.ver_slot_ptr(1)
-                };
-                (p, df.sync_slots())
+                (df.ver_slot_ptr(12), df.sync_slots())
             };
             self.populate_dflash2_context_kv(
                 sess,

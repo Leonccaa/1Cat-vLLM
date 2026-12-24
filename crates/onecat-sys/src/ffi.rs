@@ -2646,6 +2646,8 @@ pub struct OnecatQsaFusedPrepDesc {
     pub idx_codec: i32,
     pub idx_shard_rank: i32,
     pub idx_shard_count: i32,
+    /// Places in the rotary tables, where a picture makes them differ from `positions` (null: the same).
+    pub rope_positions: *const i32,
 }
 
 impl Default for OnecatQsaFusedPrepDesc {
@@ -2684,6 +2686,7 @@ impl Default for OnecatQsaFusedPrepDesc {
             idx_codec: 0,
             idx_shard_rank: 0,
             idx_shard_count: 0,
+            rope_positions: std::ptr::null(),
         }
     }
 }

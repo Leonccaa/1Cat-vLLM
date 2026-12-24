@@ -245,7 +245,6 @@ pub(super) struct Qwen4ExecView<'a> {
     pub(super) d_block_table: &'a DeviceBuffer,
     pub(super) max_step_tokens: usize,
     pub(super) has_active_mrope: bool,
-    pub(super) has_rope_pos_delta: bool,
     pub(super) mrope_positions_ptr: DevicePtr,
     pub(super) vision: Option<&'a VisionBridge>,
     pub(super) d_embed_local_ids: Option<&'a DeviceBuffer>,

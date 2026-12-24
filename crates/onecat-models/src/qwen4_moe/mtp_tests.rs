@@ -7,7 +7,9 @@ use super::super::mtp_forward::{
     MtpPrefillFinishedSeq, collect_mtp_prefill_finished, mtp_should_run_qsa_sparse,
     mtp_use_1layer_prefill_fast_path, needs_block_table_compaction,
 };
-use super::{compute_bt_row_diff, draft_step_kv_slot_index, mtp_round_meta_offsets};
+use super::{
+    compute_bt_row_diff, draft_step_kv_slot_index, fill_rope_positions, mtp_round_meta_offsets,
+};
 
 #[test]
 fn test_1layer_prefill_fast_path_gate() {
@@ -138,6 +140,35 @@ fn test_mtp_round_meta_offsets_match_cuda_abi() {
         assert_eq!(off.d_pos, off.seq_slots + eff_b);
         assert_eq!(off.d_slot, off.d_pos + draft_stride);
         assert_eq!(off.d_seq, off.d_slot + draft_stride);
-        assert_eq!(off.total_len, off.d_seq + draft_stride);
+        // Behind the last value a kernel reads.
+        assert_eq!(off.v_rope, off.d_seq + draft_stride);
+        assert_eq!(off.d_rope, off.v_rope + verify_toks);
+        assert_eq!(off.total_len, off.d_rope + draft_stride);
     }
+}
+
+#[test]
+fn a_request_with_a_picture_turns_by_its_own_positions_and_the_others_by_theirs() {
+    // Three requests in a round recorded for four. The second one has a picture of 300 tokens that
+    // takes 20 rotary positions, the third one fewer tokens than its delta takes away.
+    let (eff_b, k) = (4usize, 3usize);
+    let off = mtp_round_meta_offsets(eff_b, k);
+    let mut meta = vec![-7i32; off.total_len];
+    fill_rope_positions(&mut meta, &off, eff_b, k, &[100, 500, 2], &[0, -280, -3]);
+    let verify: Vec<i32> = meta[off.v_rope..off.d_rope].to_vec();
+    assert_eq!(verify[..4], [100, 101, 102, 103]);
+    assert_eq!(verify[4..8], [220, 221, 222, 223]);
+    assert_eq!(verify[8..12], [0, 0, 1, 2]);
+    assert_eq!(verify[12..], [0, 1, 2, 3]);
+    // Draft step 1 reads the token at the end of the context, step 2 the one behind it.
+    assert_eq!(meta[off.d_rope..off.d_rope + 4], [100, 220, 0, 0]);
+    assert_eq!(meta[off.d_rope + 4..off.total_len], [101, 221, 0, 0]);
+    // Nothing in front of them is touched.
+    assert!(meta[..off.v_rope].iter().all(|&v| v == -7));
+
+    // Without pictures they are the KV positions, and one draft a round has no draft steps.
+    let off = mtp_round_meta_offsets(2, 1);
+    let mut meta = vec![-7i32; off.total_len];
+    fill_rope_positions(&mut meta, &off, 2, 1, &[40, 9], &[]);
+    assert_eq!(meta[off.v_rope..], [40, 41, 9, 10]);
 }

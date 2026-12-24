@@ -14,7 +14,7 @@ use onecat_ops::{
 use crate::spec_graph_key;
 
 use super::super::Qwen4MoeRank;
-use super::super::mtp_round::mtp_round_meta_offsets;
+use super::super::mtp_round::{fill_rope_positions, mtp_round_meta_offsets};
 
 impl Qwen4MoeRank {
     /// Copies target verify hidden/hyper output into `mtp.d_verify_target_hidden`.
@@ -50,10 +50,10 @@ impl Qwen4MoeRank {
         base_max_kv_len: i32,
         max_blocks_per_seq: i32,
         fixed_max_kv: bool,
-        rope_pos_steps: Option<&[Vec<i32>]>,
         stream: OnecatStream,
     ) -> Result<()> {
         let _ = self.lm_head.ensure_p2p_ll_ready(comm, false)?;
+        let off = mtp_round_meta_offsets(eff_b, k);
         let seq_h_bytes = {
             let mtp = self.mtp_ref()?;
             let dim = mtp.shared.seq_hidden_dim;
@@ -100,12 +100,6 @@ impl Qwen4MoeRank {
         };
 
         for step in 1..k {
-            if let Some(steps_rope) = rope_pos_steps
-                && let Some(step_rope) = steps_rope.get(step - 1)
-            {
-                self.d_rope_positions
-                    .copy_from_host_slice(step_rope, stream)?;
-            }
             let step_off = (step - 1) * eff_b * 4;
             let (
                 tok_p,
@@ -121,17 +115,11 @@ impl Qwen4MoeRank {
                 out_ss_p,
             ) = {
                 let mtp = self.mtp_ref()?;
-                let pos_p = DevicePtr::from_buf(&mtp.d_positions);
-                let rope_pos_p = if rope_pos_steps.is_some() {
-                    DevicePtr::from_buf(&self.d_rope_positions)
-                } else {
-                    pos_p
-                };
                 (
                     DevicePtr::from_buf(&mtp.d_tokens),
                     DevicePtr::from_buf(&mtp.d_in_hidden),
-                    pos_p,
-                    rope_pos_p,
+                    DevicePtr::from_buf(&mtp.d_positions),
+                    DevicePtr::from_buf_offset(&mtp.d_round_meta, off.d_rope * 4 + step_off),
                     DevicePtr::from_buf(&mtp.d_slots),
                     DevicePtr::from_buf(&mtp.d_seq_lens),
                     DevicePtr::from_buf_offset(&mtp.d_seq_lens_cb, step_off),
@@ -272,6 +260,8 @@ impl Qwen4MoeRank {
             }
         }
 
+        fill_rope_positions(&mut mtp.h_round_meta, &off, bucket_size, k, &[], &[]);
+
         ops_mem::memset_async(
             DeviceMutPtr::from_buf(&mtp.d_in_hidden),
             0,
@@ -313,7 +303,6 @@ impl Qwen4MoeRank {
             self.shared.graph_max_kv_len,
             self.step_io.max_blocks_per_seq_cap as i32,
             true,
-            None,
             stream,
         )
     }
@@ -406,6 +395,13 @@ impl Qwen4MoeRank {
                 .copy_from_host_slice(&mtp.h_ver_gdn_slots[..bucket_size], stream)?;
             self.step_io.d_block_table.copy_from_host_slice(
                 &self.step_io.h_pad_block_table[..bucket_size * stride],
+                stream,
+            )?;
+            let off = mtp_round_meta_offsets(bucket_size, k);
+            fill_rope_positions(&mut mtp.h_round_meta, &off, bucket_size, k, &[], &[]);
+            ops_mem::memcpy_h2d_slice_async(
+                DeviceMutPtr::from_buf_offset(&mtp.d_round_meta, off.v_rope * 4),
+                &mtp.h_round_meta[off.v_rope..off.total_len],
                 stream,
             )?;
             mtp.d_out_state_slots
@@ -632,7 +628,6 @@ impl Qwen4MoeRank {
             k,
             self.shared.graph_max_kv_len,
             self.step_io.max_blocks_per_seq_cap as i32,
-            false,
             capture_commit,
             stream,
         )

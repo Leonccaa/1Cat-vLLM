@@ -1528,6 +1528,11 @@ const EXPECTED_LAYOUT: &[(&str, Option<&str>, usize)] = &[
         offset_of!(ffi::OnecatQsaFusedPrepDesc, idx_shard_count),
     ),
     (
+        "OnecatQsaFusedPrepDesc",
+        Some("rope_positions"),
+        offset_of!(ffi::OnecatQsaFusedPrepDesc, rope_positions),
+    ),
+    (
         "OnecatQsaShardSelectDesc",
         None,
         size_of::<ffi::OnecatQsaShardSelectDesc>(),

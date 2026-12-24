@@ -242,6 +242,13 @@ impl Qwen4MtpState {
         self.last_uploaded_bt_row_lens.fill(0);
         self.last_uploaded_bt_stride = 0;
     }
+
+    /// Rotary positions of the `eff_b * (k + 1)` tokens a round verifies (`fill_rope_positions`).
+    #[inline]
+    pub(super) fn verify_rope_ptr(&self, eff_b: usize, k: usize) -> DevicePtr {
+        let off = mtp_round_meta_offsets(eff_b, k);
+        DevicePtr::from_buf_offset(&self.d_round_meta, off.v_rope * 4)
+    }
 }
 
 #[allow(clippy::too_many_arguments)]

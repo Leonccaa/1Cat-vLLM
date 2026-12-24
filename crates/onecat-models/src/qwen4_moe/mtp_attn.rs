@@ -636,7 +636,6 @@ impl Qwen4ExecView<'_> {
             sh.qsa_indexer_budget,
         );
         let can_fuse_qk_pre_idx = !self.has_active_mrope
-            && positions_ptr.as_ptr() == rope_positions_ptr.as_ptr()
             && attn.indexer.is_some()
             && mtp.has_qsa_indexer
             && max_q_len <= 8
@@ -690,6 +689,7 @@ impl Qwen4ExecView<'_> {
                     rms_eps: sh.rms_eps,
                     gemma_norm: sh.gemma_rms_norm,
                     compute_q: use_sparse,
+                    rope_positions: rope_positions_ptr.as_typed_ptr::<i32>(),
                     ..sh.fused_prep_base()
                 },
                 mtp.kv_arena.kv_codec,

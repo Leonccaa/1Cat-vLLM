@@ -7,7 +7,8 @@
 // untouched, and Q/K/V, the KV cache, the ring and q_idx do not change.
 // Sequences cover all four group offsets, a page crossing inside one chunk,
 // ring-supplied groups, a group that starts at position 0 and an inactive
-// slot. STRICT HYGIENE: Zero Torch / ATen / c10 / Python headers.
+// slot. Rotary positions of their own turn Q and K and nothing else.
+// STRICT HYGIENE: Zero Torch / ATen / c10 / Python headers.
 
 #include "onecat/ops.h"
 #include "onecat/runtime.h"
@@ -107,6 +108,7 @@ void quantize_row(const __half* x, uint8_t* out) {
 struct Inputs {
   int num_seqs = 0, num_tokens = 0, num_blocks = 0;
   std::vector<int32_t> pos, qsl, bt, slots, slot_map;
+  std::vector<int32_t> rope;  // empty: the kernel gets no rotary positions
   std::vector<__half> q, k, v, qk, ring, qn, kn, iqn, ikn;
   std::vector<float> cs;
 };
@@ -175,6 +177,7 @@ bool run(OnecatStream st, const Inputs& in, int codec, int rank, int count,
   Dev kn(kHeadDim * 2), iqn(kDim * 2), ikn(kDim * 2), cs(in.cs.size() * 4);
   Dev pos(in.pos.size() * 4), qsl(in.qsl.size() * 4), bt(in.bt.size() * 4);
   Dev slots(in.slots.size() * 4), smap(in.slot_map.size() * 4);
+  Dev rope(in.pos.size() * 4);
   Dev kc(cache_elems * 2), vc(cache_elems * 2), idx(idx_bytes);
   Dev qidx(static_cast<size_t>(in.num_tokens) * kIdxHeads * kDim * 2);
   CHECK_TRUE(q.put(in.q) && k.put(in.k) && v.put(in.v) && qk.put(in.qk) &&
@@ -182,7 +185,8 @@ bool run(OnecatStream st, const Inputs& in, int codec, int rank, int count,
                  iqn.put(in.iqn) && ikn.put(in.ikn) && cs.put(in.cs) &&
                  pos.put(in.pos) && qsl.put(in.qsl) && bt.put(in.bt) &&
                  slots.put(in.slots) && smap.put(in.slot_map) && kc.fill(0) &&
-                 vc.fill(0) && idx.fill(0xAB) && qidx.fill(0),
+                 vc.fill(0) && idx.fill(0xAB) && qidx.fill(0) &&
+                 rope.put(in.rope),
              "upload");
   OnecatQsaFusedPrepDesc d{};
   d.q = q.p;
@@ -218,6 +222,7 @@ bool run(OnecatStream st, const Inputs& in, int codec, int rank, int count,
   d.idx_codec = codec;
   d.idx_shard_rank = rank;
   d.idx_shard_count = count;
+  if (!in.rope.empty()) d.rope_positions = static_cast<const int32_t*>(rope.p);
   const OnecatStatus s =
       onecat_qsa_qk_norm_rope_kv_write_and_pre_index_fp16(&d, st);
   if (expect_reject) {
@@ -315,6 +320,40 @@ bool test_fused_prep_index(OnecatStream st) {
   return true;
 }
 
+// Behind a picture a token's place in the rotary tables is not its place in the
+// KV cache. Q and K must come out as if every position were the rotary one, all
+// the rest as if there were no rotary positions.
+bool test_rope_positions(OnecatStream st) {
+  std::printf("[RUN ] fused d256 prep with rotary positions of their own\n");
+  const Inputs in = make_inputs();
+  const size_t bytes = static_cast<size_t>(in.num_blocks) * kGroups * kDim * 2;
+  Inputs turned = in, both = in, same = in;
+  for (int s = 0; s < in.num_seqs; ++s)
+    for (int t = in.qsl[s]; t < in.qsl[s + 1]; ++t)
+      turned.pos[t] = (s % 2 != 0) ? in.pos[t] / 2 : in.pos[t] + 3 * s + 1;
+  both.rope = turned.pos;
+  same.rope = in.pos;
+  Outputs plain, want, got, twice;
+  if (!run(st, in, 0, 0, 0, bytes, plain) ||
+      !run(st, turned, 0, 0, 0, bytes, want) ||
+      !run(st, both, 0, 0, 0, bytes, got) ||
+      !run(st, same, 0, 0, 0, bytes, twice))
+    return false;
+  CHECK_TRUE(want.q != plain.q && want.k != plain.k && want.idx != plain.idx,
+             "the two sets of positions give the same results");
+  CHECK_TRUE(got.q == want.q && got.k == want.k && got.k_cache == want.k_cache,
+             "Q and K did not turn by the rotary positions");
+  CHECK_TRUE(got.idx == plain.idx && got.q_idx == plain.q_idx &&
+                 got.ring == plain.ring && got.v_cache == plain.v_cache,
+             "rotary positions reached the index, the ring or V");
+  CHECK_TRUE(twice.q == plain.q && twice.k == plain.k &&
+                 twice.k_cache == plain.k_cache && twice.idx == plain.idx &&
+                 twice.q_idx == plain.q_idx && twice.ring == plain.ring,
+             "equal rotary positions changed a result");
+  std::printf("[PASS] fused d256 prep with rotary positions of their own\n");
+  return true;
+}
+
 }  // namespace
 
 int main() {
@@ -332,7 +371,7 @@ int main() {
     return 1;
   }
   OnecatStream st = onecat_session_compute_stream(sess);
-  const bool ok = test_fused_prep_index(st);
+  const bool ok = test_fused_prep_index(st) && test_rope_positions(st);
   onecat_stream_sync(st);
   onecat_session_destroy(sess);
   if (!ok || g_failures > 0) {

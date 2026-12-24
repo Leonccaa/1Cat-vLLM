@@ -354,6 +354,10 @@ typedef struct OnecatQsaFusedPrepDesc {
   int32_t idx_codec;
   int32_t idx_shard_rank;
   int32_t idx_shard_count;
+  // Places of the tokens in the rotary tables, which differ from `positions`
+  // behind a picture. Only Q and K turn by them; KV slots, index pages and the
+  // index's own rotation keep `positions`. NULL: `positions`.
+  const int32_t* rope_positions;
 } OnecatQsaFusedPrepDesc;
 
 OnecatStatus onecat_qsa_qk_norm_rope_kv_write_and_pre_index_fp16(

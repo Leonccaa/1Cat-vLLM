@@ -180,7 +180,7 @@ constexpr OnecatAbiLayoutEntry kAbiLayoutTable[] = {
     ONECAT_ABI_FIELD(OnecatQsaFusedPrepDesc, max_pages), ONECAT_ABI_FIELD(OnecatQsaFusedPrepDesc, rms_eps),
     ONECAT_ABI_FIELD(OnecatQsaFusedPrepDesc, gemma_norm), ONECAT_ABI_FIELD(OnecatQsaFusedPrepDesc, compute_q),
     ONECAT_ABI_FIELD(OnecatQsaFusedPrepDesc, idx_codec), ONECAT_ABI_FIELD(OnecatQsaFusedPrepDesc, idx_shard_rank),
-    ONECAT_ABI_FIELD(OnecatQsaFusedPrepDesc, idx_shard_count),
+    ONECAT_ABI_FIELD(OnecatQsaFusedPrepDesc, idx_shard_count), ONECAT_ABI_FIELD(OnecatQsaFusedPrepDesc, rope_positions),
     ONECAT_ABI_SIZE(OnecatQsaShardSelectDesc),
     ONECAT_ABI_FIELD(OnecatQsaShardSelectDesc, q_idx), ONECAT_ABI_FIELD(OnecatQsaShardSelectDesc, k_idx_shard),
     ONECAT_ABI_FIELD(OnecatQsaShardSelectDesc, block_table), ONECAT_ABI_FIELD(OnecatQsaShardSelectDesc, token_to_seq),

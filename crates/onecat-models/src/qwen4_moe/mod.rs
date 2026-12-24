@@ -130,7 +130,6 @@ impl Qwen4MoeRank {
             d_block_table: &self.step_io.d_block_table,
             max_step_tokens: self.step_io.max_step_tokens,
             has_active_mrope: self.step_io.has_active_mrope,
-            has_rope_pos_delta: self.has_rope_pos_delta,
             mrope_positions_ptr: self.step_io.mrope_positions_ptr(),
             vision: Some(&self.vision),
             d_embed_local_ids: None,

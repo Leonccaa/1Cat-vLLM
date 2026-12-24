@@ -490,14 +490,8 @@ impl DFlash2State {
     pub(super) fn sync_slots(&self) -> DevicePtr {
         self.ver_slot_ptr(if self.ring.is_some() { 13 } else { 2 })
     }
-    pub(super) fn verify_slots(&self, rope: bool) -> usize {
-        if self.ring.is_some() {
-            14
-        } else if rope {
-            13
-        } else {
-            12
-        }
+    pub(super) fn verify_slots(&self) -> usize {
+        if self.ring.is_some() { 14 } else { 13 }
     }
     // Draft slab slots: 0=tokens, 1=positions, 2=slots, 3=seq_lens, 4=q_start
     #[inline]
