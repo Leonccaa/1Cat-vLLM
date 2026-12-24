@@ -79,7 +79,16 @@ impl Default for DsparkPackOptions {
     }
 }
 
-/// Resolves per-stage layer counts (`[8, 12, 12, 8]` default for 40-layer PP4).
+/// Resolves per-stage layer counts (`[8, 12, 12, 8]` default for 40-layer PP4,
+/// `[14, 14, 12]` for 40-layer PP3, `[20, 20]` for 40-layer PP2).
+///
+/// The 40-layer defaults follow the legal-cut contract of 1Cat-vLLM PR #1031
+/// ("only legal stage cuts are accepted: 20 for PP2; 14 and 28 for PP3"): every stage must
+/// start at an index source (2/8/14/20/24/28/32/36) that either owns a KV source
+/// (2/8/14/20) or mirrors the ratio-1 source 20 (24/28/32/36), so no top-k selection and no
+/// ratio-2 compressor state has to cross a stage boundary. An explicit `--layer-split` is
+/// still honoured verbatim (the packer does not judge it; the runtime refuses cuts that are
+/// not legal, see `onecat_models::deepseek_v41::weights::StageKvTopology::resolve`).
 pub fn resolve_pp_partition(
     num_layers: usize,
     pp_size: usize,
@@ -111,12 +120,57 @@ pub fn resolve_pp_partition(
         }
         return Ok(counts);
     }
-    if num_layers == 40 && pp_size == 4 {
-        return Ok(vec![8, 12, 12, 8]);
+    if num_layers == 40 {
+        let default = match pp_size {
+            2 => Some(vec![20, 20]),
+            3 => Some(vec![14, 14, 12]),
+            4 => Some(vec![8, 12, 12, 8]),
+            _ => None,
+        };
+        if let Some(counts) = default {
+            return Ok(counts);
+        }
     }
     let base = num_layers / pp_size;
     let rem = num_layers % pp_size;
-    Ok((0..pp_size).map(|s| base + usize::from(s < rem)).collect())
+    let counts: Vec<usize> = (0..pp_size).map(|s| base + usize::from(s < rem)).collect();
+    if num_layers == 40
+        && let Some(problem) = dsv41_pp_layout_problem(&counts)
+    {
+        bail!(
+            "no legal 40-layer DeepSeek-V4.1 default partition for pp_size={pp_size} \
+             ({counts:?}): {problem}; pass --layer-split explicitly"
+        );
+    }
+    Ok(counts)
+}
+
+/// DeepSeek-V4.1-Flash layer schedule contract (40-layer checkpoint): KV sources and the
+/// index sources that compute their own top-k selection.
+const DSV41_KV_SOURCES: [usize; 4] = [2, 8, 14, 20];
+const DSV41_INDEX_SOURCES: [usize; 8] = [2, 8, 14, 20, 24, 28, 32, 36];
+/// Layers `>= 20` compress at ratio 1 (only a ratio-1 source may be mirrored).
+const DSV41_RATIO1_FROM: usize = 20;
+
+/// Returns why a per-stage layer count vector of a 40-layer DeepSeek-V4.1 pack violates the
+/// legal-cut contract, or `None` when every cut is legal.
+pub fn dsv41_pp_layout_problem(counts: &[usize]) -> Option<String> {
+    let mut start = 0usize;
+    for (stage, &n) in counts.iter().enumerate() {
+        if stage > 0 {
+            let owns_source = DSV41_KV_SOURCES.contains(&start);
+            let mirrors_ratio1 = start >= DSV41_RATIO1_FROM;
+            if !DSV41_INDEX_SOURCES.contains(&start) || !(owns_source || mirrors_ratio1) {
+                return Some(format!(
+                    "stage {stage} starts at layer {start}, not a legal DeepSeek-V4.1 cut \
+                     (index source 2/8/14/20/24/28/32/36 owning a KV source or mirroring the \
+                     ratio-1 source 20)"
+                ));
+            }
+        }
+        start += n;
+    }
+    None
 }
 
 pub fn compute_stage_layer_range(

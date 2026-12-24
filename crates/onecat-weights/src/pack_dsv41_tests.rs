@@ -354,3 +354,51 @@ fn synthetic_dsv41_stage_and_dspark5_pack_tp2_pp2() {
         }
     }
 }
+
+#[test]
+fn pp3_default_partition_is_legal_14_14_12() {
+    // 40-layer PP3 must default to the only legal & fitting three-stage split of 1Cat-vLLM
+    // PR #1031: cuts at layer 14 (KV/index source) and layer 28 (index source, mirror of the
+    // ratio-1 KV source 20).
+    assert_eq!(resolve_pp_partition(40, 3, None).unwrap(), vec![14, 14, 12]);
+    assert_eq!(
+        resolve_pp_partition(40, 3, Some("  ")).unwrap(),
+        vec![14, 14, 12]
+    );
+    let ranges: Vec<(usize, usize)> = (0..3)
+        .map(|s| compute_stage_layer_range(40, 3, s, None).unwrap())
+        .collect();
+    assert_eq!(ranges, vec![(0, 14), (14, 28), (28, 40)]);
+
+    // The generic base/rem split (14,13,13 -> cuts 14 and 27) is illegal: 27 is not an index
+    // source. It must never be produced as a default and must be reported by the checker.
+    let generic = vec![14usize, 13, 13];
+    let problem = dsv41_pp_layout_problem(&generic).expect("27 is not a legal cut");
+    assert!(problem.contains("layer 27"), "{problem}");
+
+    // PP2 and PP4 defaults are legal too; an illegal explicit layout is reported (not fixed).
+    for (pp, expect) in [(2usize, vec![20usize, 20]), (4, vec![8, 12, 12, 8])] {
+        let counts = resolve_pp_partition(40, pp, None).unwrap();
+        assert_eq!(counts, expect);
+        assert_eq!(
+            dsv41_pp_layout_problem(&counts),
+            None,
+            "pp{pp} default must be legal"
+        );
+    }
+    assert!(dsv41_pp_layout_problem(&[14, 14, 12]).is_none());
+    assert!(
+        dsv41_pp_layout_problem(&[12, 16, 12]).is_some(),
+        "cut 12 is not a source"
+    );
+    assert!(
+        dsv41_pp_layout_problem(&[20, 10, 10]).is_some(),
+        "cut 30 is not an index source"
+    );
+    // An explicit --layer-split is still honoured verbatim by the packer; only the runtime
+    // (StageKvTopology::resolve) refuses illegal cuts.
+    assert_eq!(
+        resolve_pp_partition(40, 3, Some("14,13,13")).unwrap(),
+        vec![14, 13, 13]
+    );
+}

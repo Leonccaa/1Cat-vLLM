@@ -200,7 +200,7 @@ impl DeepseekV41Rank {
             has_cand_consumer_stage,
             export_cand_blocks,
             import_cand_blocks,
-        } = StageKvTopology::resolve(start_layer, end_layer, total_layers);
+        } = StageKvTopology::resolve(start_layer, end_layer, total_layers)?;
 
         let stream = sess.compute_stream();
         let mut engram_channels = Vec::new();

@@ -218,6 +218,27 @@ pub(super) fn dsv41_uses_cand_pruning(layer: usize) -> bool {
     matches!(layer, 24 | 28 | 32 | 36)
 }
 
+/// Whether a pipeline stage may start at `layer` under the legal-cut contract
+/// (1Cat-vLLM PR #1031: "only legal stage cuts are accepted: 20 for PP2; 14 and 28 for PP3").
+///
+/// A cut is legal when both hold:
+/// - `layer` is an index source (2/8/14/20/24/28/32/36) so no top-k selection crosses the
+///   boundary; and
+/// - `layer` owns a KV source (2/8/14/20), or the KV source it reads has compression ratio 1
+///   (i.e. source 20), so the receiving stage can hold a mirror of it (layers 24/28/32/36).
+///
+/// Layer 0 (first stage) is always legal. Anything else (13, 27, 10, 30, ...) would need a
+/// ratio-2 mirror or a top-k hand-off that the qualified kernels do not cover.
+#[inline]
+pub(super) fn dsv41_cut_is_legal(layer: usize) -> bool {
+    if layer == 0 {
+        return true;
+    }
+    dsv41_is_index_source(layer)
+        && (dsv41_is_kv_source(layer)
+            || dsv41_kv_source_of(layer).is_some_and(|src| dsv41_compress_ratio(src) == 1))
+}
+
 #[inline]
 pub(super) fn dsv41_engram_channel(layer: usize) -> Option<usize> {
     match layer {

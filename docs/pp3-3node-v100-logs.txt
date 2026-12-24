@@ -1,0 +1,45 @@
+# PP3 3-node V100 deployment log excerpt (2026-12-23/24, 1CatRT main 2c1fdd7d, ABI 20303)
+
+## stage0 plan manifest
+=== 1Cat-vLLM 2.0.0 SM70 Execution Plan ===
+[1] Model      : DeepseekV41ForCausalLM (deepseek_v41, quant=mxfp4_ue8m0)
+[2] Hardware   : 4x Tesla V100-SXM2-32GB (SM70, min_sm_clk=1530 MHz, nvlink_mesh=true)
+[3] Parallel   : TP=4 PP=3 DCP=4 devices=[0, 1, 2, 3]
+[4] GEMM       : sm70_mxfp4_v41_decode + cublaslt_fp16_prefill
+[5] Attention  : flash_v100_mla_dcp_int8_sm70 | SSM: none
+[6] MoE        : sm70_moe_fused_mxfp4 | Comm: nvlink_p2p_fused_ar_rmsnorm
+[7] KV Codec   : int8_per_token_head (block=16, pre-load est 52275 blocks = 836384 tokens, 0.33 GiB)
+[8] VRAM/Rank  : total=31.73 GiB usable=30.46 GiB weights~=28.40 GiB scratch=1.73 GiB gdn=0.00 GiB
+[9] Runtime    : max_ctx=393216 max_conc=8 prefill_chunk=2048 prefix_cache=true
+[10] Graphs    : buckets=[1,2,4,8] | Spec: dspark (k=5, dynamic) | Sampler: sm70_gpu_sampler_topk_topp
+[11] Mini-PD   : disabled (PP > 1 pipeline parallelism disables Same-GPU Mini-PD)
+--- SM70 Acceleration Matrix ---
+[A1] GEMM      : fp8_qpn8                 [ACTIVE  ] (SM70 MXFP4 model: FP8 QPN8 for dense MLA/shared projections + cuBLASLt prefill)
+[A2] MoE       : mxfp4_qpn_overlap        [ACTIVE  ] (SM70 MXFP4 UE8M0 QPN MoE (384E top-6) + overlapped FP8 shared expert)
+[A3] LM-Head   : fp16_sharded             [ACTIVE  ] (Stage-2 vocab-sharded FP16 HMMA884 (M<=32) LM head across TP4)
+[A3] Top1      : p2p_ll_1hop_top1x        [ACTIVE  ] (1-hop NVLink P2P-LL TP4 top1x argmax (~2.5 us, lowest-ID tie-break))
+[A4] Comm      : p2p_ll_1rtt              [ACTIVE  ] (SM70 NVLink TP4 1-RTT zero-barrier P2P-LL collectives + PP3 IB NCCL stage boundary)
+[A5] Spec      : dspark_markov            [ACTIVE  ] (DSpark-5 (dynamic K<=5) + persistent 5-step BF16 Markov drafter (40L))
+
+## stage0 peer connect + vision load
+[2m2026-12-23T16:15:27.042266Z[0m [32m INFO[0m [2monecat_engine::pp_worker::coordinator[0m[2m:[0m PP Stage 0 listening for downstream stages 1..2 [3mbind_addr[0m[2m=[0m0.0.0.0:29500 [3mpp_size[0m[2m=[0m3 [3mtp_size[0m[2m=[0m4
+[2m2026-12-23T16:15:31.057989Z[0m [32m INFO[0m [2monecat_engine::pp_worker::coordinator[0m[2m:[0m PP stage connected [3mpeer_stage[0m[2m=[0m1 [3maddr[0m[2m=[0m192.168.40.1:58070
+[2m2026-12-23T16:22:33.912867Z[0m [32m INFO[0m [2monecat_engine::pp_worker::coordinator[0m[2m:[0m PP stage connected [3mpeer_stage[0m[2m=[0m2 [3maddr[0m[2m=[0m192.168.40.2:33548
+[2m2026-12-23T16:24:06.464520Z[0m [32m INFO[0m [2monecat_vision::deepseek_vit::gpu[0m[2m:[0m loaded pure-SM70 DeepSeek-V4.1 Vision Tower (FP32 residual + 3x3 aligner) [3mlayers[0m[2m=[0m32 [3mdim[0m[2m=[0m1024 [3mheads[0m[2m=[0m16 [3mpatch_size[0m[2m=[0m14 [3mdownsample_ratio[0m[2m=[0m3 [3mtext_hidden[0m[2m=[0m5120
+[2m2026-12-23T16:24:06.475823Z[0m [32m INFO[0m [2monecat_vision::deepseek_vit::gpu[0m[2m:[0m loaded pure-SM70 DeepSeek-V4.1 Vision Tower (FP32 residual + 3x3 aligner) [3mlayers[0m[2m=[0m32 [3mdim[0m[2m=[0m1024 [3mheads[0m[2m=[0m16 [3mpatch_size[0m[2m=[0m14 [3mdownsample_ratio[0m[2m=[0m3 [3mtext_hidden[0m[2m=[0m5120
+[2m2026-12-23T16:24:06.487469Z[0m [32m INFO[0m [2monecat_models::deepseek_v41::init[0m[2m:[0m initialized exact DeepseekV41Rank (INT8+DCP+Ring+L20Prune) [3mrank[0m[2m=[0m2 [3mpp_stage[0m[2m=[0m0 [3mpp_size[0m[2m=[0m3 [3mdcp_size[0m[2m=[0m4 [3mstart_layer[0m[2m=[0m0 [3mend_layer[0m[2m=[0m14 [3mlocal_q_heads[0m[2m=[0m16 [3musable_kv_blocks[0m[2m=[0m528788 [3mphys_kv_blocks[0m[2m=[0m132198 [3mkv_tokens[0m[2m=[0m8460608 [3mnum_prefix_slots[0m[2m=[0m698 [3mhas_stage_engram[0m[2m=[0mtrue [3mhas_vision[0m[2m=[0mtrue [3mimport_kv[0m[2m=[0mfalse [3mimport_topk[0m[2m=[0mfalse [3mimport_cand_blocks[0m[2m=[0mfalse [3mexport_kv[0m[2m=[0mfalse [3mexport_topk[0m[2m=[0mfalse [3mexport_cand_blocks[0m[2m=[0mfalse [3mqpn8_prepacked_count[0m[2m=[0m101
+[2m2026-12-23T16:24:06.490103Z[0m [32m INFO[0m [2monecat_models::deepseek_v41::init[0m[2m:[0m initialized exact DeepseekV41Rank (INT8+DCP+Ring+L20Prune) [3mrank[0m[2m=[0m3 [3mpp_stage[0m[2m=[0m0 [3mpp_size[0m[2m=[0m3 [3mdcp_size[0m[2m=[0m4 [3mstart_layer[0m[2m=[0m0 [3mend_layer[0m[2m=[0m14 [3mlocal_q_heads[0m[2m=[0m16 [3musable_kv_blocks[0m[2m=[0m518764 [3mphys_kv_blocks[0m[2m=[0m129692 [3mkv_tokens[0m[2m=[0m8300224 [3mnum_prefix_slots[0m[2m=[0m692 [3mhas_stage_engram[0m[2m=[0mtrue [3mhas_vision[0m[2m=[0mtrue [3mimport_kv[0m[2m=[0mfalse [3mimport_topk[0m[2m=[0mfalse [3mimport_cand_blocks[0m[2m=[0mfalse [3mexport_kv[0m[2m=[0mfalse [3mexport_topk[0m[2m=[0mfalse [3mexport_cand_blocks[0m[2m=[0mfalse [3mqpn8_prepacked_count[0m[2m=[0m101
+[2m2026-12-23T16:24:06.512648Z[0m [32m INFO[0m [2monecat_vision::deepseek_vit::gpu[0m[2m:[0m loaded pure-SM70 DeepSeek-V4.1 Vision Tower (FP32 residual + 3x3 aligner) [3mlayers[0m[2m=[0m32 [3mdim[0m[2m=[0m1024 [3mheads[0m[2m=[0m16 [3mpatch_size[0m[2m=[0m14 [3mdownsample_ratio[0m[2m=[0m3 [3mtext_hidden[0m[2m=[0m5120
+
+## stage0 READY + KV
+[1Cat-vLLM 2.0.0 READY] boot_s=427.483 pread_h2d_s=86.313 gb_per_s=3.46 broadcast_s=1.703 repack_s=0.000 graph_s=0.637 total_ready_s=520.058 buckets=[1, 2, 4, 8] mtp_k=5 mtp_buckets=[3, 4, 5, 6, 8, 10, 12, 16, 20, 24, 32, 48] lm_head=fp16_sharded
+[1Cat-vLLM 2.0.0 KV] resident usable_blocks=388872 capacity_tokens=6221952 (block=16, limiting_rank=0, excl_graph_padding_blocks=1) | pre_load_est=52275 blocks (836384 tokens) | effective_max_ctx=393216 | configured_max_conc=8 | kv_full_ctx_slots=15 | prefix_gdn_slots=539 | warm_prefix_streams=8 (configured_max_conc)
+
+## stage1 READY
+[1Cat-vLLM 2.0.0 PP STAGE 1/3 READY] boot_s=424.226 pread_h2d_s=85.335 broadcast_s=0.292 graph_s=0.637 total_s=516.613 buckets=[1, 2, 4, 8] verify_shapes=[(1, 6), (2, 6), (4, 6), (8, 6), (1, 5), (1, 4), (1, 3), (2, 5), (2, 4), (2, 3), (4, 5), (4, 4), (4, 3), (8, 4), (8, 3)]
+
+## loop guard trips (verbatim exact-cycle)
+[2m2026-12-23T18:36:14.250977Z[0m [33m WARN[0m [2monecat_engine::scheduler::commit[0m[2m:[0m degenerate verbatim repetition loop detected; stopping sequence cleanly [3mseq_id[0m[2m=[0m269 [3mgenerated[0m[2m=[0m2144 [3mperiod[0m[2m=[0m2 [3mrepeats[0m[2m=[0m269
+[2m2026-12-23T18:38:03.953887Z[0m [33m WARN[0m [2monecat_engine::scheduler::commit[0m[2m:[0m degenerate verbatim repetition loop detected; stopping sequence cleanly [3mseq_id[0m[2m=[0m271 [3mgenerated[0m[2m=[0m3296 [3mperiod[0m[2m=[0m16 [3mrepeats[0m[2m=[0m33
+[2m2026-12-23T18:38:44.584464Z[0m [33m WARN[0m [2monecat_engine::scheduler::commit[0m[2m:[0m degenerate verbatim repetition loop detected; stopping sequence cleanly [3mseq_id[0m[2m=[0m272 [3mgenerated[0m[2m=[0m2144 [3mperiod[0m[2m=[0m2 [3mrepeats[0m[2m=[0m263
+[2m2026-12-23T18:50:52.580495Z[0m [33m WARN[0m [2monecat_engine::scheduler::commit[0m[2m:[0m degenerate verbatim repetition loop detected; stopping sequence cleanly [3mseq_id[0m[2m=[0m297 [3mgenerated[0m[2m=[0m512 [3mperiod[0m[2m=[0m8 [3mrepeats[0m[2m=[0m64

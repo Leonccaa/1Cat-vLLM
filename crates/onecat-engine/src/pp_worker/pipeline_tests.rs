@@ -94,7 +94,7 @@ fn micro_batch_partitioning_matches_formula_and_stays_balanced() {
 
     assert_eq!(plan_micro_batches(&[0, 1, 2, 3], 4).len(), 4);
 
-    for pp_size in [1usize, 2, 4, 8] {
+    for pp_size in [1usize, 2, 3, 4, 8] {
         for c in 1..=16usize {
             let indices: Vec<usize> = (0..c).collect();
             let slices = plan_micro_batches(&indices, pp_size);
