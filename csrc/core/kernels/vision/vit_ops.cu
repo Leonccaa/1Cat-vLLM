@@ -13,6 +13,7 @@
 // Every kernel stays strictly within SM70 budget: lmem == 0B, regs <= 128.
 
 #include "kernels/common/core_common.cuh"
+#include "kernels/vision/vision_common.cuh"
 
 #include <cfloat>
 
@@ -36,24 +37,10 @@ using onecat::sm70::check_kernel_launch;
 using onecat::sm70::gelu_tanh_f32;
 using onecat::sm70::warp_reduce_max;
 using onecat::sm70::warp_reduce_sum;
+using onecat::vision::find_first_image_for_token;
 
 inline bool host_is_aligned16(const void* ptr) {
   return (reinterpret_cast<uintptr_t>(ptr) & 15u) == 0u;
-}
-
-__device__ __forceinline__ int32_t find_first_image_for_token(
-    int32_t tok, const int32_t* __restrict__ cu_seqlens, int32_t num_images) {
-  int32_t lo = 0;
-  int32_t hi = num_images - 1;
-  while (lo < hi) {
-    const int32_t mid = lo + ((hi - lo) >> 1);
-    if (__ldg(cu_seqlens + mid + 1) <= tok) {
-      lo = mid + 1;
-    } else {
-      hi = mid;
-    }
-  }
-  return lo;
 }
 
 // ============================================================================

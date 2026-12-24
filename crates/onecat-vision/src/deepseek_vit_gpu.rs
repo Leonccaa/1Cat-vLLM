@@ -375,7 +375,7 @@ impl DeepseekV41VisionTower {
                 },
                 stream,
             )?;
-            ops_vision::varlen_sdpa_fp16(
+            ops_vision::varlen_sdpa(
                 &OnecatVisionSdpaDesc {
                     q: d_q.as_ptr(),
                     k: d_k.as_ptr(),

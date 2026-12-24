@@ -17,6 +17,8 @@ mod runner_io;
 
 use std::ffi::c_void;
 use std::path::Path;
+use std::sync::Barrier;
+use std::sync::atomic::AtomicBool;
 
 use anyhow::{Result, bail};
 use onecat_ops::{Comm, Event, GraphCache, HostMutPtr, HostPtr, OnecatStream, Session};
@@ -576,6 +578,19 @@ pub trait ModelRunner: Send {
         _stream: OnecatStream,
     ) -> Result<()> {
         Ok(())
+    }
+
+    /// Optional collective warmup with explicit TP lockstep around driver allocations and copies.
+    /// Other model families retain their existing warmup behavior.
+    fn warmup_comm_lockstep(
+        &mut self,
+        sess: &Session,
+        comm: Option<&Comm>,
+        stream: OnecatStream,
+        _barrier: &Barrier,
+        _abort: &AtomicBool,
+    ) -> Result<()> {
+        self.warmup_comm(sess, comm, stream)
     }
 
     /// Creates a concurrent Same-GPU Mini-PD `PrefillLaneRunner` sharing this rank's read-only

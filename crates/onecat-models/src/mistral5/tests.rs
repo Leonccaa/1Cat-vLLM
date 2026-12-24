@@ -2,6 +2,10 @@
 // Copyright (c) 2025-2026 1CatAI and contributors
 // 1Cat-vLLM 2.3.0 — Unit tests for Mistral 5 (NemoChonk) block topology & DCP/KV sizing math.
 
+use std::sync::Barrier;
+use std::sync::atomic::{AtomicBool, Ordering};
+
+use anyhow::bail;
 use onecat_ops::OnecatKvCodec;
 use onecat_plan::{KvCodecKind, ModelConfig};
 use serde_json::json;
@@ -16,12 +20,38 @@ use super::m8_pack::{M8_PACKED_MAX_TOKENS, pick_m8_geom};
 use super::moe::{can_fuse_route_sum_ar, can_fuse_router_plan, moe_normed_scratch_bytes};
 use super::mtp::{FinishedPrompt, finished_prompts};
 use super::types::{build_mistral5_blocks, compute_bt_row_delta, trim_trailing_neg_one};
+use super::warmup::lockstep_phase;
 use super::{qpn8_qpn4_bytes, validate_mistral5_config};
 
 const OFFICIAL_NEMOCHONK_PATTERN: &str =
     "M-M-M*EMEMEM*EMEMEMEM*EMEMEMEM*EMEMEMEM*EMEMEMEM*EMEMEMEM*EMEMEM*EMEM-M-";
 const GIB: usize = 1024 * 1024 * 1024;
 const MIB: usize = 1024 * 1024;
+
+#[test]
+fn lockstep_phase_propagates_single_rank_error_to_tp4() {
+    let barrier = Barrier::new(4);
+    let abort = AtomicBool::new(false);
+    std::thread::scope(|scope| {
+        let mut handles = Vec::new();
+        for rank in 0..4 {
+            let barrier = &barrier;
+            let abort = &abort;
+            handles.push(scope.spawn(move || {
+                lockstep_phase(barrier, abort, || {
+                    if rank == 2 {
+                        bail!("injected rank failure");
+                    }
+                    Ok(rank)
+                })
+            }));
+        }
+        for handle in handles {
+            assert!(handle.join().unwrap().is_err());
+        }
+    });
+    assert!(abort.load(Ordering::Acquire));
+}
 
 #[test]
 fn build_blocks_matches_official_72_char_nemochonk_pattern() {

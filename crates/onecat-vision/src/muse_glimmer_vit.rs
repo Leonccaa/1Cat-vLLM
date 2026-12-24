@@ -572,7 +572,7 @@ impl MuseGlimmerVisionTower {
                 stream,
             )?;
             let (cu, segs) = if b.window { (cuw, windows) } else { (cuf, 1) };
-            ops_vision::varlen_sdpa_fp16(
+            ops_vision::varlen_sdpa(
                 &OnecatVisionSdpaDesc {
                     q: q.as_ptr(),
                     k: k.as_ptr(),

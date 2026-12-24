@@ -217,15 +217,24 @@ impl UsageTimings {
 }
 
 /// Per-request speculative decoding counters included in `metrics.speculative_decoding` (#1944).
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+///
+/// The two `mean_*` fields are derived per-step averages of the raw counters
+/// (rounded to four decimals) so dashboards can render "mean length" without
+/// keeping their own step counter; `num_spec_steps` is guaranteed > 0 whenever
+/// this object is emitted.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct SpeculativeDecodingMetrics {
     pub num_spec_steps: usize,
     pub num_draft_tokens: usize,
     pub num_accepted_draft_tokens: usize,
+    /// Mean draft tokens generated per speculative step.
+    pub mean_draft_length: f64,
+    /// Mean draft tokens accepted per speculative step.
+    pub mean_accept_length: f64,
 }
 
 /// Optional top-level `metrics` object on completed single-choice OpenAI responses (#1944).
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct ResponseMetrics {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub speculative_decoding: Option<SpeculativeDecodingMetrics>,
@@ -238,9 +247,17 @@ impl ResponseMetrics {
                 num_spec_steps: t.num_spec_steps,
                 num_draft_tokens: t.num_draft_tokens,
                 num_accepted_draft_tokens: t.num_accepted_draft_tokens,
+                mean_draft_length: round4(t.num_draft_tokens as f64 / t.num_spec_steps as f64),
+                mean_accept_length: round4(
+                    t.num_accepted_draft_tokens as f64 / t.num_spec_steps as f64,
+                ),
             }),
         })
     }
+}
+
+fn round4(v: f64) -> f64 {
+    (v * 10_000.0).round() / 10_000.0
 }
 
 /// Prompt-affecting fields shared verbatim between `/v1/chat/completions` and `/tokenize`
@@ -539,5 +556,45 @@ pub(crate) fn resolve_reasoning_parse(
                     | ParserFamily::MuseGlimmer
             ),
         implicit_thinking: opened_by_prompt || (requested && rendered.implicit_thinking),
+    }
+}
+
+#[cfg(test)]
+mod speculative_metrics_tests {
+    use super::*;
+
+    fn telemetry(steps: usize, drafted: usize, accepted: usize) -> onecat_engine::RequestTelemetry {
+        onecat_engine::RequestTelemetry {
+            queue_s: 0.0,
+            prefill_s: 0.1,
+            decode_s: 0.2,
+            inference_s: 0.3,
+            ttft_s: 0.1,
+            num_spec_steps: steps,
+            num_draft_tokens: drafted,
+            num_accepted_draft_tokens: accepted,
+        }
+    }
+
+    #[test]
+    fn speculative_metrics_report_mean_lengths() {
+        let m = ResponseMetrics::from_telemetry(&telemetry(4, 12, 7)).unwrap();
+        let spec = m.speculative_decoding.unwrap();
+        assert_eq!(spec.num_spec_steps, 4);
+        assert_eq!(spec.mean_draft_length, 3.0);
+        assert_eq!(spec.mean_accept_length, 1.75);
+    }
+
+    #[test]
+    fn speculative_metrics_absent_without_spec_steps() {
+        assert!(ResponseMetrics::from_telemetry(&telemetry(0, 0, 0)).is_none());
+    }
+
+    #[test]
+    fn speculative_means_round_to_four_decimals() {
+        let m = ResponseMetrics::from_telemetry(&telemetry(3, 10, 4)).unwrap();
+        let spec = m.speculative_decoding.unwrap();
+        assert_eq!(spec.mean_draft_length, 3.3333);
+        assert_eq!(spec.mean_accept_length, 1.3333);
     }
 }

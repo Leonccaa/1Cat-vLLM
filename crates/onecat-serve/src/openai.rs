@@ -247,7 +247,8 @@ pub async fn chat_completions_handler(
             let driver =
                 ChatSseDriver::new(req_id, model, created, include_usage, prompt_len, parser)
                     .with_return_token_ids(return_token_ids)
-                    .with_continuous_usage_stats(continuous_usage_stats);
+                    .with_continuous_usage_stats(continuous_usage_stats)
+                    .with_max_context(state.engine.plan().max_context);
             return stream_chat_sse(
                 handles.remove(0),
                 guard,
@@ -326,27 +327,13 @@ pub async fn chat_completions_handler(
         collected.iter().filter_map(|i| i.last_tok_t).max(),
     );
     let single_telemetry = (collected.len() == 1).then(|| {
-        collected[0].telemetry.clone().unwrap_or_else(|| {
-            let pf = timing
-                .0
-                .map_or(0.0, |ft| ft.duration_since(t_submit).as_secs_f64());
-            let dec = match timing {
-                (Some(ft), Some(lt)) => lt.saturating_duration_since(ft).as_secs_f64(),
-                _ => 0.0,
-            };
-            onecat_engine::RequestTelemetry {
-                queue_s: 0.0,
-                prefill_s: pf,
-                decode_s: dec,
-                inference_s: pf + dec,
-                ttft_s: pf,
-                num_spec_steps: 0,
-                num_draft_tokens: 0,
-                num_accepted_draft_tokens: 0,
-            }
-        })
+        collected[0]
+            .telemetry
+            .clone()
+            .unwrap_or_else(|| crate::openai_types::fallback_request_telemetry(t_submit, timing))
     });
     let max_cached_tokens = collected.iter().map(|i| i.cached_tokens).min().unwrap_or(0);
+    let mut reasoning_tokens_total: usize = 0;
     let mut choices = Vec::with_capacity(collected.len());
     for (index, item) in collected.into_iter().enumerate() {
         let Some(finish) = item.finish else {
@@ -375,6 +362,13 @@ pub async fn chat_completions_handler(
             guard.finish_err();
             let err = crate::openai_multi_stream::MultiChoiceError::INVALID_TOOL_CALL;
             return openai_error(StatusCode::INTERNAL_SERVER_ERROR, err.err_type, err.message);
+        }
+        if let Some(ref reasoning) = parsed.reasoning {
+            reasoning_tokens_total += state
+                .engine
+                .encode_raw(reasoning)
+                .map(|ids| ids.len())
+                .unwrap_or(0);
         }
         if let Some(ref c) = constraint {
             finalize_structured_content(
@@ -422,11 +416,18 @@ pub async fn chat_completions_handler(
     }
 
     finish_nonstream_metrics(&guard, &span, t_submit, timing, prompt_len, comp_tokens);
-    let usage = Usage::with_cache(prompt_len, max_cached_tokens, comp_tokens).with_timings(
-        single_telemetry
-            .as_ref()
-            .and_then(crate::openai_types::UsageTimings::from_telemetry),
-    );
+    let usage = Usage::with_cache(prompt_len, max_cached_tokens, comp_tokens)
+        .with_timings(
+            single_telemetry
+                .as_ref()
+                .and_then(crate::openai_types::UsageTimings::from_telemetry),
+        )
+        .with_context(Some(crate::openai_types::ContextUsage::new(
+            prompt_len,
+            comp_tokens,
+            state.engine.plan().max_context,
+        )))
+        .with_reasoning_tokens(reasoning_tokens_total);
     let metrics = single_telemetry
         .as_ref()
         .and_then(crate::openai_types::ResponseMetrics::from_telemetry);

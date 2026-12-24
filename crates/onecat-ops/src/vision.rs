@@ -2,7 +2,7 @@
 // Copyright (c) 2025-2026 1CatAI and contributors
 // 1Cat-vLLM 2.0.0 — Safe Rust wrappers for L2 Pure-SM70 Vision Tower kernels.
 //
-// Exposes typed descriptor and `DevicePtr` / `DeviceMutPtr` entrypoints for all 7
+// Exposes typed descriptor and `DevicePtr` / `DeviceMutPtr` entrypoints for all
 // `onecat_vision_*` C ABI operations so `crates/onecat-vision/` runs end-to-end ViTs
 // with zero `unsafe`.
 
@@ -58,6 +58,28 @@ pub fn rope_2d_fp16(desc: &OnecatVisionRope2dDesc, stream: OnecatStream) -> Resu
 pub fn varlen_sdpa_fp16(desc: &OnecatVisionSdpaDesc, stream: OnecatStream) -> Result<()> {
     check(unsafe { ffi::onecat_vision_varlen_sdpa_fp16(desc, stream) })?;
     Ok(())
+}
+
+/// Smallest `total_tokens` for which the tensor-core kernel is faster than the FP32 kernel on both
+/// architectures: measured with one image of 1, 2, 4, 8, 16 and 32 patches (16 heads), the FP32
+/// kernel is faster up to 16 patches on a Tesla V100 and up to 4 on a Quadro RTX 8000, the tensor-core
+/// kernel from 32 patches on both (test_vision_attn_tc).
+pub const VARLEN_SDPA_TC_MIN_TOKENS: i32 = 32;
+
+/// Variable-length multi-image vision self-attention for the vision towers. head_dim 64 runs on tensor
+/// cores (the Volta HMMA.884 kernel of lib1cat_sm70.so or the Turing m16n8k8 kernel of lib1cat_sm75.so;
+/// FP32 accumulation, FP16 probabilities into the PV product) from [`VARLEN_SDPA_TC_MIN_TOKENS`]
+/// tokens on; every other shape runs the FP32 kernel of [`varlen_sdpa_fp16`]. On Ampere
+/// (lib1cat_sm86.so) the tensor-core entry itself runs the FP32 kernel. This is the one place that
+/// chooses, the towers do not.
+#[inline]
+pub fn varlen_sdpa(desc: &OnecatVisionSdpaDesc, stream: OnecatStream) -> Result<()> {
+    if desc.head_dim == 64 && desc.total_tokens >= VARLEN_SDPA_TC_MIN_TOKENS {
+        check(unsafe { ffi::onecat_vision_varlen_sdpa_tc_fp16(desc, stream) })?;
+        Ok(())
+    } else {
+        varlen_sdpa_fp16(desc, stream)
+    }
 }
 
 /// Spatial patch merger (`[num_patches, hidden_size]` -> `[num_patches/(m*m), m*m*hidden_size]`).

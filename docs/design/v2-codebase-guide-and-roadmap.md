@@ -123,7 +123,7 @@ flowchart TD
 | `norm_quant/` | `rmsnorm`（标准 / Gemma `1+w` / 零参数 V-Norm）、`hc_{1hop_tp4,1hop_tp4_batch,dflash2,dflash2_fused,mix,pack,prefill_peer,dispatch}`（4-Stream mHC） |
 | `ssm/` | `gdn_{decode,verify,chunk_prefill}`（Gated DeltaNet）、`inkling2_ops` + `sconv_attn_res`（静态/动态 Short-Conv、Block AttnRes、Loop Controller） |
 | `spec_decode/` | `sampler`（GPU 每序列独立 `seeds`、`top_k > 64`、Top-P/Min-P/RepetitionPenalty/Logprobs/Grammar Bitmask）、`rejection_sampler`、`v41_markov_5step`、`markov_rnn_logit`（Markov RNN + Softcap/Tail Mask） |
-| `vision/` | `vit_ops`（Patch 归一化、2D RoPE、Merger、ViT Attention/MLP） |
+| `vision/` | `vit_ops`（Patch 归一化、2D RoPE、Merger、ViT Attention/MLP；`varlen_sdpa` 为 FP32 CUDA-Core 参考核）、`vision_attn_tc{,_sm75}`（`onecat_vision_varlen_sdpa_tc_fp16`：D=64 Tensor-Core 变长双向注意力，Volta HMMA884 + Turing m16n8k8；视觉塔统一经 `onecat_ops::vision::varlen_sdpa` 选核：D=64 且不少于 32 个 token 走 Tensor-Core，其余走 FP32 核；`lib1cat_sm86.so` 的该入口直接走 FP32 核） |
 | `common/` | `sm70_common.cuh`（统一 warp/block reduce、FP8/E2M1/BF16 转换、WMMA 辅助原语） |
 
 ---
