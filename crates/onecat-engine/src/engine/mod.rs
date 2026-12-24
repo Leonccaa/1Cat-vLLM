@@ -3,6 +3,7 @@
 // 1Cat-vLLM 2.0.0 — Single-Process Multi-Thread TP1/TP2/TP4 Engine with Fixed-Bucket CUDA Graphs
 // and Full MTP k=1..4 Speculative Decoding.
 
+mod compiled_loop;
 mod host_kv_slab;
 mod host_state_slab;
 mod lane_boot;
@@ -35,7 +36,8 @@ use onecat_ops::{
     Comm, Session, SmPartition, probe_all_devices, query_backend_info, verify_abi_version,
 };
 use onecat_plan::{
-    EngineConfig, ModelConfig, PdRole, SM70ExecutionPlan, SchedulerPolicyConfig, SpecAccelPolicy,
+    BackendCapabilities, EngineConfig, ModelConfig, PdRole, SM70ExecutionPlan,
+    SchedulerPolicyConfig, SpecAccelPolicy,
 };
 use tokio::sync::mpsc as tokio_mpsc;
 use tracing::{info, warn};
@@ -138,22 +140,8 @@ impl OnecatEngine {
         }
         plan.print_manifest();
         let backend_info = query_backend_info()?;
-        for &dev in &plan.devices {
-            if let Some(hw) = hw_infos.iter().find(|h| h.device_id == dev) {
-                let sm = (hw.sm_major.max(0) as u32) * 10 + (hw.sm_minor.max(0) as u32);
-                if sm < backend_info.min_sm || sm > backend_info.max_sm {
-                    bail!(
-                        "GPU {} ({}) is SM{}, outside loaded backend {} range SM{}..=SM{}",
-                        hw.device_id,
-                        hw.name,
-                        sm,
-                        backend_info.backend_lib,
-                        backend_info.min_sm,
-                        backend_info.max_sm
-                    );
-                }
-            }
-        }
+        let backend_caps = BackendCapabilities::from_backend_info(&backend_info);
+        compiled_loop::validate_backend_sm_range(&backend_info, &plan.devices, &hw_infos)?;
         info!(
             abi_version = abi,
             backend = %backend_info.backend_lib,
@@ -174,6 +162,18 @@ impl OnecatEngine {
             if !eos_token_ids.contains(&id) {
                 eos_token_ids.push(id);
             }
+        }
+
+        // Whole-step compiled graph & lockstep DPxEP backend path (e.g. Gaudi 2).
+        if backend_caps.is_compiled_graph_backend() {
+            return compiled_loop::start_compiled_engine(
+                config,
+                model_cfg,
+                plan,
+                tokenizer,
+                eos_token_ids,
+                t_total,
+            );
         }
 
         // Multi-node Pipeline-Parallel path (PP > 1, Stage 0 coordinator).

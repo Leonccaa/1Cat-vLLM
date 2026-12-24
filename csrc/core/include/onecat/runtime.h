@@ -132,7 +132,12 @@ typedef enum OnecatBackendCaps {
   ONECAT_CAP_LORA_BGMV = 1u << 6,
   ONECAT_CAP_MOE_GEGLU = 1u << 7,
   ONECAT_CAP_GREEN_CTX_LANE = 1u << 8,
-  ONECAT_CAP_KV_TQ4_QSA_D256 = 1u << 9
+  ONECAT_CAP_KV_TQ4_QSA_D256 = 1u << 9,
+  ONECAT_CAP_COMPILED_GRAPH_BACKEND = 1u << 10,
+  ONECAT_CAP_LOCKSTEP_DP_EP = 1u << 11,
+  ONECAT_CAP_PHASE_SEPARATED_ONLY = 1u << 12,
+  ONECAT_CAP_L3_NVME_KV = 1u << 13,
+  ONECAT_CAP_CROSS_DP_KV_MIGRATE = 1u << 14
 } OnecatBackendCaps;
 
 typedef struct OnecatBackendInfo {

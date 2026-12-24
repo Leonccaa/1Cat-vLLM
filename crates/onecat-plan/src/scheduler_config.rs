@@ -10,6 +10,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::qsa_index::QsaIndexMode;
 use crate::short_prompt_chunking::ShortPromptChunking;
+use crate::topology::TopologyConfig;
 
 /// Waiting-queue request ordering strategy (SGLang `--schedule-policy`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -188,6 +189,9 @@ pub struct SchedulerPolicyConfig {
     /// Smaller prefill chunks for short prompts (`None`: every prompt uses `--prefill-chunk`).
     #[serde(default)]
     pub short_prompt_chunking: Option<ShortPromptChunking>,
+    /// Lockstep Attention-DP x Global-EP and L3 NVMe topology knobs.
+    #[serde(default)]
+    pub topology: TopologyConfig,
 }
 
 fn default_schedule_conservativeness() -> f32 {
@@ -220,6 +224,7 @@ impl Default for SchedulerPolicyConfig {
             auto_l2_state_pool: true,
             prefill_lane: true,
             short_prompt_chunking: None,
+            topology: TopologyConfig::default(),
         }
     }
 }

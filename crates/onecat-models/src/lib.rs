@@ -12,6 +12,7 @@ pub mod mistral5;
 pub mod muse_glimmer;
 pub mod qwen35_dense;
 pub mod qwen4_moe;
+pub mod recipe;
 mod runner_io;
 
 use std::ffi::c_void;
@@ -35,6 +36,7 @@ pub use mistral5::Mistral5Rank;
 pub use muse_glimmer::MuseGlimmerRank;
 pub use qwen4_moe::{PleWarmupSnapshot, Qwen4MoeRank, ple_warmup_status};
 pub use qwen35_dense::Qwen35DenseRank;
+pub use recipe::{AttentionKind, MacroBlockDesc, ModelRecipe, ResidualKind, SpecDraftKind};
 pub use runner_io::{
     DraftSamplingSpec, DraftTopKDist, GraphCaptureDims, LoraAdapterSummary, MtpRoundInput,
     MtpSyncInput, PrefillLaneChunkInput, PrefillLaneRunner, StepInput, VisionStepInput,

@@ -7,6 +7,7 @@
 // STRICT HYGIENE: Zero Torch / ATen / c10 / Python. Zero env lookups.
 
 #include "onecat/comm.h"
+#include "onecat/compiled_runner.h"
 #include "onecat/ops.h"
 #include "onecat/runtime.h"
 #include "onecat/types.h"
@@ -18,8 +19,8 @@
 #include <string>
 
 int main() {
-  static_assert(ONECAT_ABI_VERSION == 20309u,
-                "expected 1CatRT 2.0.0 ABI 20309");
+  static_assert(ONECAT_ABI_VERSION == 20400u,
+                "expected 1CatRT 2.0.0 ABI 20400");
   static_assert(sizeof(OnecatMoeSkinnyW2Desc) == 160);
   static_assert(sizeof(OnecatMoeSkinnyNvfp4W2Desc) == 176);
   if (onecat_abi_version() != ONECAT_ABI_VERSION) {
@@ -115,8 +116,8 @@ int main() {
     return 1;
   }
 
-  if (num_structs != 151u) {
-    std::fprintf(stderr, "[FAIL] expected 151 guarded ABI structs, got %zu\n",
+  if (num_structs != 159u) {
+    std::fprintf(stderr, "[FAIL] expected 159 guarded ABI structs, got %zu\n",
                  num_structs);
     return 1;
   }
@@ -225,6 +226,14 @@ int main() {
   static_assert(sizeof(OnecatPad3dIm2colDesc) > 0, "empty desc");
   static_assert(sizeof(OnecatAudioConv1dDesc) > 0, "empty desc");
   static_assert(sizeof(OnecatAudioConvTranspose1dDesc) > 0, "empty desc");
+  static_assert(sizeof(OnecatCompiledCreateDesc) > 0, "empty desc");
+  static_assert(sizeof(OnecatCompiledInfo) > 0, "empty desc");
+  static_assert(sizeof(OnecatDpSeqDesc) > 0, "empty desc");
+  static_assert(sizeof(OnecatDpBatchDesc) > 0, "empty desc");
+  static_assert(sizeof(OnecatCompiledStepDesc) > 0, "empty desc");
+  static_assert(sizeof(OnecatDpSeqOutput) > 0, "empty desc");
+  static_assert(sizeof(OnecatCompiledStepResult) > 0, "empty desc");
+  static_assert(sizeof(OnecatKvTransferOp) > 0, "empty desc");
 
   std::printf(
       "[PASS] test_abi_layout: verified %zu ABI structs "

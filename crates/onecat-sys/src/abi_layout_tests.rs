@@ -12191,6 +12191,487 @@ const EXPECTED_LAYOUT: &[(&str, Option<&str>, usize)] = &[
         Some("output_scale"),
         offset_of!(ffi::OnecatAudioConvTranspose1dDesc, output_scale),
     ),
+    (
+        "OnecatCompiledCreateDesc",
+        None,
+        size_of::<ffi::OnecatCompiledCreateDesc>(),
+    ),
+    (
+        "OnecatCompiledCreateDesc",
+        Some("struct_size"),
+        offset_of!(ffi::OnecatCompiledCreateDesc, struct_size),
+    ),
+    (
+        "OnecatCompiledCreateDesc",
+        Some("dp_size"),
+        offset_of!(ffi::OnecatCompiledCreateDesc, dp_size),
+    ),
+    (
+        "OnecatCompiledCreateDesc",
+        Some("tp_size"),
+        offset_of!(ffi::OnecatCompiledCreateDesc, tp_size),
+    ),
+    (
+        "OnecatCompiledCreateDesc",
+        Some("ep_size"),
+        offset_of!(ffi::OnecatCompiledCreateDesc, ep_size),
+    ),
+    (
+        "OnecatCompiledCreateDesc",
+        Some("kv_page_tokens"),
+        offset_of!(ffi::OnecatCompiledCreateDesc, kv_page_tokens),
+    ),
+    (
+        "OnecatCompiledCreateDesc",
+        Some("max_concurrency_per_dp"),
+        offset_of!(ffi::OnecatCompiledCreateDesc, max_concurrency_per_dp),
+    ),
+    (
+        "OnecatCompiledCreateDesc",
+        Some("max_context"),
+        offset_of!(ffi::OnecatCompiledCreateDesc, max_context),
+    ),
+    (
+        "OnecatCompiledCreateDesc",
+        Some("spec_max_k"),
+        offset_of!(ffi::OnecatCompiledCreateDesc, spec_max_k),
+    ),
+    (
+        "OnecatCompiledCreateDesc",
+        Some("l2_host_kv_gib"),
+        offset_of!(ffi::OnecatCompiledCreateDesc, l2_host_kv_gib),
+    ),
+    (
+        "OnecatCompiledCreateDesc",
+        Some("l3_nvme_kv_gib"),
+        offset_of!(ffi::OnecatCompiledCreateDesc, l3_nvme_kv_gib),
+    ),
+    (
+        "OnecatCompiledCreateDesc",
+        Some("recipe_json_len"),
+        offset_of!(ffi::OnecatCompiledCreateDesc, recipe_json_len),
+    ),
+    (
+        "OnecatCompiledCreateDesc",
+        Some("flags"),
+        offset_of!(ffi::OnecatCompiledCreateDesc, flags),
+    ),
+    (
+        "OnecatCompiledCreateDesc",
+        Some("model_dir"),
+        offset_of!(ffi::OnecatCompiledCreateDesc, model_dir),
+    ),
+    (
+        "OnecatCompiledCreateDesc",
+        Some("pack_dir"),
+        offset_of!(ffi::OnecatCompiledCreateDesc, pack_dir),
+    ),
+    (
+        "OnecatCompiledCreateDesc",
+        Some("l3_nvme_dir"),
+        offset_of!(ffi::OnecatCompiledCreateDesc, l3_nvme_dir),
+    ),
+    (
+        "OnecatCompiledCreateDesc",
+        Some("recipe_json"),
+        offset_of!(ffi::OnecatCompiledCreateDesc, recipe_json),
+    ),
+    (
+        "OnecatCompiledCreateDesc",
+        Some("reserved"),
+        offset_of!(ffi::OnecatCompiledCreateDesc, reserved),
+    ),
+    (
+        "OnecatCompiledInfo",
+        None,
+        size_of::<ffi::OnecatCompiledInfo>(),
+    ),
+    (
+        "OnecatCompiledInfo",
+        Some("dp_size"),
+        offset_of!(ffi::OnecatCompiledInfo, dp_size),
+    ),
+    (
+        "OnecatCompiledInfo",
+        Some("usable_kv_pages_per_dp"),
+        offset_of!(ffi::OnecatCompiledInfo, usable_kv_pages_per_dp),
+    ),
+    (
+        "OnecatCompiledInfo",
+        Some("l1_prefix_slots_per_dp"),
+        offset_of!(ffi::OnecatCompiledInfo, l1_prefix_slots_per_dp),
+    ),
+    (
+        "OnecatCompiledInfo",
+        Some("max_slots_per_dp"),
+        offset_of!(ffi::OnecatCompiledInfo, max_slots_per_dp),
+    ),
+    (
+        "OnecatCompiledInfo",
+        Some("num_decode_buckets"),
+        offset_of!(ffi::OnecatCompiledInfo, num_decode_buckets),
+    ),
+    (
+        "OnecatCompiledInfo",
+        Some("spec_max_k"),
+        offset_of!(ffi::OnecatCompiledInfo, spec_max_k),
+    ),
+    (
+        "OnecatCompiledInfo",
+        Some("vision_ready"),
+        offset_of!(ffi::OnecatCompiledInfo, vision_ready),
+    ),
+    (
+        "OnecatCompiledInfo",
+        Some("kv_page_tokens"),
+        offset_of!(ffi::OnecatCompiledInfo, kv_page_tokens),
+    ),
+    (
+        "OnecatCompiledInfo",
+        Some("decode_buckets"),
+        offset_of!(ffi::OnecatCompiledInfo, decode_buckets),
+    ),
+    (
+        "OnecatCompiledInfo",
+        Some("reserved"),
+        offset_of!(ffi::OnecatCompiledInfo, reserved),
+    ),
+    ("OnecatDpSeqDesc", None, size_of::<ffi::OnecatDpSeqDesc>()),
+    (
+        "OnecatDpSeqDesc",
+        Some("seq_id"),
+        offset_of!(ffi::OnecatDpSeqDesc, seq_id),
+    ),
+    (
+        "OnecatDpSeqDesc",
+        Some("seed"),
+        offset_of!(ffi::OnecatDpSeqDesc, seed),
+    ),
+    (
+        "OnecatDpSeqDesc",
+        Some("media_handle"),
+        offset_of!(ffi::OnecatDpSeqDesc, media_handle),
+    ),
+    (
+        "OnecatDpSeqDesc",
+        Some("req_slot"),
+        offset_of!(ffi::OnecatDpSeqDesc, req_slot),
+    ),
+    (
+        "OnecatDpSeqDesc",
+        Some("start_pos"),
+        offset_of!(ffi::OnecatDpSeqDesc, start_pos),
+    ),
+    (
+        "OnecatDpSeqDesc",
+        Some("token_offset"),
+        offset_of!(ffi::OnecatDpSeqDesc, token_offset),
+    ),
+    (
+        "OnecatDpSeqDesc",
+        Some("num_tokens"),
+        offset_of!(ffi::OnecatDpSeqDesc, num_tokens),
+    ),
+    (
+        "OnecatDpSeqDesc",
+        Some("prompt_total"),
+        offset_of!(ffi::OnecatDpSeqDesc, prompt_total),
+    ),
+    (
+        "OnecatDpSeqDesc",
+        Some("prev3"),
+        offset_of!(ffi::OnecatDpSeqDesc, prev3),
+    ),
+    (
+        "OnecatDpSeqDesc",
+        Some("kv_pages_offset"),
+        offset_of!(ffi::OnecatDpSeqDesc, kv_pages_offset),
+    ),
+    (
+        "OnecatDpSeqDesc",
+        Some("num_kv_pages"),
+        offset_of!(ffi::OnecatDpSeqDesc, num_kv_pages),
+    ),
+    (
+        "OnecatDpSeqDesc",
+        Some("flags"),
+        offset_of!(ffi::OnecatDpSeqDesc, flags),
+    ),
+    (
+        "OnecatDpSeqDesc",
+        Some("temperature"),
+        offset_of!(ffi::OnecatDpSeqDesc, temperature),
+    ),
+    (
+        "OnecatDpSeqDesc",
+        Some("top_p"),
+        offset_of!(ffi::OnecatDpSeqDesc, top_p),
+    ),
+    (
+        "OnecatDpSeqDesc",
+        Some("top_k"),
+        offset_of!(ffi::OnecatDpSeqDesc, top_k),
+    ),
+    (
+        "OnecatDpSeqDesc",
+        Some("repetition_penalty"),
+        offset_of!(ffi::OnecatDpSeqDesc, repetition_penalty),
+    ),
+    (
+        "OnecatDpSeqDesc",
+        Some("presence_penalty"),
+        offset_of!(ffi::OnecatDpSeqDesc, presence_penalty),
+    ),
+    (
+        "OnecatDpSeqDesc",
+        Some("frequency_penalty"),
+        offset_of!(ffi::OnecatDpSeqDesc, frequency_penalty),
+    ),
+    (
+        "OnecatDpSeqDesc",
+        Some("reserved"),
+        offset_of!(ffi::OnecatDpSeqDesc, reserved),
+    ),
+    (
+        "OnecatDpBatchDesc",
+        None,
+        size_of::<ffi::OnecatDpBatchDesc>(),
+    ),
+    (
+        "OnecatDpBatchDesc",
+        Some("dp_rank"),
+        offset_of!(ffi::OnecatDpBatchDesc, dp_rank),
+    ),
+    (
+        "OnecatDpBatchDesc",
+        Some("num_seqs"),
+        offset_of!(ffi::OnecatDpBatchDesc, num_seqs),
+    ),
+    (
+        "OnecatDpBatchDesc",
+        Some("total_tokens"),
+        offset_of!(ffi::OnecatDpBatchDesc, total_tokens),
+    ),
+    (
+        "OnecatDpBatchDesc",
+        Some("kv_pages_len"),
+        offset_of!(ffi::OnecatDpBatchDesc, kv_pages_len),
+    ),
+    (
+        "OnecatDpBatchDesc",
+        Some("seqs"),
+        offset_of!(ffi::OnecatDpBatchDesc, seqs),
+    ),
+    (
+        "OnecatDpBatchDesc",
+        Some("token_ids"),
+        offset_of!(ffi::OnecatDpBatchDesc, token_ids),
+    ),
+    (
+        "OnecatDpBatchDesc",
+        Some("kv_page_ids"),
+        offset_of!(ffi::OnecatDpBatchDesc, kv_page_ids),
+    ),
+    (
+        "OnecatDpBatchDesc",
+        Some("reserved"),
+        offset_of!(ffi::OnecatDpBatchDesc, reserved),
+    ),
+    (
+        "OnecatCompiledStepDesc",
+        None,
+        size_of::<ffi::OnecatCompiledStepDesc>(),
+    ),
+    (
+        "OnecatCompiledStepDesc",
+        Some("struct_size"),
+        offset_of!(ffi::OnecatCompiledStepDesc, struct_size),
+    ),
+    (
+        "OnecatCompiledStepDesc",
+        Some("step_kind"),
+        offset_of!(ffi::OnecatCompiledStepDesc, step_kind),
+    ),
+    (
+        "OnecatCompiledStepDesc",
+        Some("step_id"),
+        offset_of!(ffi::OnecatCompiledStepDesc, step_id),
+    ),
+    (
+        "OnecatCompiledStepDesc",
+        Some("dp_size"),
+        offset_of!(ffi::OnecatCompiledStepDesc, dp_size),
+    ),
+    (
+        "OnecatCompiledStepDesc",
+        Some("active_dp_mask"),
+        offset_of!(ffi::OnecatCompiledStepDesc, active_dp_mask),
+    ),
+    (
+        "OnecatCompiledStepDesc",
+        Some("spec_k"),
+        offset_of!(ffi::OnecatCompiledStepDesc, spec_k),
+    ),
+    (
+        "OnecatCompiledStepDesc",
+        Some("flags"),
+        offset_of!(ffi::OnecatCompiledStepDesc, flags),
+    ),
+    (
+        "OnecatCompiledStepDesc",
+        Some("dp_batches"),
+        offset_of!(ffi::OnecatCompiledStepDesc, dp_batches),
+    ),
+    (
+        "OnecatCompiledStepDesc",
+        Some("reserved"),
+        offset_of!(ffi::OnecatCompiledStepDesc, reserved),
+    ),
+    (
+        "OnecatDpSeqOutput",
+        None,
+        size_of::<ffi::OnecatDpSeqOutput>(),
+    ),
+    (
+        "OnecatDpSeqOutput",
+        Some("seq_id"),
+        offset_of!(ffi::OnecatDpSeqOutput, seq_id),
+    ),
+    (
+        "OnecatDpSeqOutput",
+        Some("req_slot"),
+        offset_of!(ffi::OnecatDpSeqOutput, req_slot),
+    ),
+    (
+        "OnecatDpSeqOutput",
+        Some("dp_rank"),
+        offset_of!(ffi::OnecatDpSeqOutput, dp_rank),
+    ),
+    (
+        "OnecatDpSeqOutput",
+        Some("num_accepted"),
+        offset_of!(ffi::OnecatDpSeqOutput, num_accepted),
+    ),
+    (
+        "OnecatDpSeqOutput",
+        Some("draft_proposed"),
+        offset_of!(ffi::OnecatDpSeqOutput, draft_proposed),
+    ),
+    (
+        "OnecatDpSeqOutput",
+        Some("tokens"),
+        offset_of!(ffi::OnecatDpSeqOutput, tokens),
+    ),
+    (
+        "OnecatDpSeqOutput",
+        Some("logprobs"),
+        offset_of!(ffi::OnecatDpSeqOutput, logprobs),
+    ),
+    (
+        "OnecatDpSeqOutput",
+        Some("reserved"),
+        offset_of!(ffi::OnecatDpSeqOutput, reserved),
+    ),
+    (
+        "OnecatCompiledStepResult",
+        None,
+        size_of::<ffi::OnecatCompiledStepResult>(),
+    ),
+    (
+        "OnecatCompiledStepResult",
+        Some("step_id"),
+        offset_of!(ffi::OnecatCompiledStepResult, step_id),
+    ),
+    (
+        "OnecatCompiledStepResult",
+        Some("num_outputs"),
+        offset_of!(ffi::OnecatCompiledStepResult, num_outputs),
+    ),
+    (
+        "OnecatCompiledStepResult",
+        Some("capacity_outputs"),
+        offset_of!(ffi::OnecatCompiledStepResult, capacity_outputs),
+    ),
+    (
+        "OnecatCompiledStepResult",
+        Some("outputs"),
+        offset_of!(ffi::OnecatCompiledStepResult, outputs),
+    ),
+    (
+        "OnecatCompiledStepResult",
+        Some("device_step_ms"),
+        offset_of!(ffi::OnecatCompiledStepResult, device_step_ms),
+    ),
+    (
+        "OnecatCompiledStepResult",
+        Some("comm_ms"),
+        offset_of!(ffi::OnecatCompiledStepResult, comm_ms),
+    ),
+    (
+        "OnecatCompiledStepResult",
+        Some("bucket_used"),
+        offset_of!(ffi::OnecatCompiledStepResult, bucket_used),
+    ),
+    (
+        "OnecatCompiledStepResult",
+        Some("reserved"),
+        offset_of!(ffi::OnecatCompiledStepResult, reserved),
+    ),
+    (
+        "OnecatKvTransferOp",
+        None,
+        size_of::<ffi::OnecatKvTransferOp>(),
+    ),
+    (
+        "OnecatKvTransferOp",
+        Some("kind"),
+        offset_of!(ffi::OnecatKvTransferOp, kind),
+    ),
+    (
+        "OnecatKvTransferOp",
+        Some("src_dp"),
+        offset_of!(ffi::OnecatKvTransferOp, src_dp),
+    ),
+    (
+        "OnecatKvTransferOp",
+        Some("dst_dp"),
+        offset_of!(ffi::OnecatKvTransferOp, dst_dp),
+    ),
+    (
+        "OnecatKvTransferOp",
+        Some("src_slot"),
+        offset_of!(ffi::OnecatKvTransferOp, src_slot),
+    ),
+    (
+        "OnecatKvTransferOp",
+        Some("dst_slot"),
+        offset_of!(ffi::OnecatKvTransferOp, dst_slot),
+    ),
+    (
+        "OnecatKvTransferOp",
+        Some("num_pages"),
+        offset_of!(ffi::OnecatKvTransferOp, num_pages),
+    ),
+    (
+        "OnecatKvTransferOp",
+        Some("prefix_hash"),
+        offset_of!(ffi::OnecatKvTransferOp, prefix_hash),
+    ),
+    (
+        "OnecatKvTransferOp",
+        Some("src_pages"),
+        offset_of!(ffi::OnecatKvTransferOp, src_pages),
+    ),
+    (
+        "OnecatKvTransferOp",
+        Some("dst_pages"),
+        offset_of!(ffi::OnecatKvTransferOp, dst_pages),
+    ),
+    (
+        "OnecatKvTransferOp",
+        Some("reserved"),
+        offset_of!(ffi::OnecatKvTransferOp, reserved),
+    ),
 ];
 
 #[test]

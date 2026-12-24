@@ -109,6 +109,16 @@ fn push_unique(list: &mut Vec<PathBuf>, p: PathBuf) {
     }
 }
 
+fn detect_accel_lib() -> Option<&'static str> {
+    #[cfg(target_os = "linux")]
+    {
+        if Path::new("/dev/accel/accel0").exists() || Path::new("/dev/hl0").exists() {
+            return Some("lib1cat_gaudi2.so");
+        }
+    }
+    None
+}
+
 fn candidate_library_paths() -> Vec<PathBuf> {
     let mut out = Vec::new();
 
@@ -116,11 +126,14 @@ fn candidate_library_paths() -> Vec<PathBuf> {
         push_unique(&mut out, PathBuf::from(explicit));
     }
 
-    let detected = detect_cuda_sm_lib();
+    let detected = detect_cuda_sm_lib().or_else(detect_accel_lib);
     let mut lib_names: Vec<&'static str> = Vec::new();
     if let Some(lib) = detected {
         lib_names.push(lib);
     } else {
+        if std::env::var_os("ONECAT_GAUDI2_LIB_DIR").is_some() {
+            lib_names.push("lib1cat_gaudi2.so");
+        }
         if std::env::var_os("ONECAT_SM86_LIB_DIR").is_some() {
             lib_names.push("lib1cat_sm86.so");
             lib_names.push("lib1cat_sm70.so");
@@ -132,6 +145,11 @@ fn candidate_library_paths() -> Vec<PathBuf> {
 
     let mut dirs: Vec<PathBuf> = Vec::new();
     if let Some(d) = std::env::var_os("ONECAT_BACKEND_LIB_DIR").filter(|v| !v.is_empty()) {
+        push_unique(&mut dirs, PathBuf::from(d));
+    }
+    if (detected == Some("lib1cat_gaudi2.so") || detected.is_none())
+        && let Some(d) = std::env::var_os("ONECAT_GAUDI2_LIB_DIR").filter(|v| !v.is_empty())
+    {
         push_unique(&mut dirs, PathBuf::from(d));
     }
     if (detected == Some("lib1cat_sm86.so") || detected.is_none())

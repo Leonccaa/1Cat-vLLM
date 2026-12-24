@@ -14,7 +14,7 @@ use serde_json::{Value, json};
 const GIB: f64 = 1024.0 * 1024.0 * 1024.0;
 
 pub(crate) fn capability_flag_names(caps: BackendCapabilities) -> Vec<&'static str> {
-    const FLAGS: [(u32, &str); 10] = [
+    const FLAGS: [(u32, &str); 15] = [
         (BackendCapabilities::WMMA_FP16, "wmma_fp16"),
         (BackendCapabilities::NVLINK_P2P_LL, "nvlink_p2p_ll"),
         (BackendCapabilities::FP8_EMULATED, "fp8_emulated"),
@@ -25,6 +25,20 @@ pub(crate) fn capability_flag_names(caps: BackendCapabilities) -> Vec<&'static s
         (BackendCapabilities::MOE_GEGLU, "moe_geglu"),
         (BackendCapabilities::GREEN_CTX_LANE, "green_ctx_lane"),
         (BackendCapabilities::KV_TQ4_QSA_D256, "kv_tq4_qsa_d256"),
+        (
+            BackendCapabilities::COMPILED_GRAPH_BACKEND,
+            "compiled_graph_backend",
+        ),
+        (BackendCapabilities::LOCKSTEP_DP_EP, "lockstep_dp_ep"),
+        (
+            BackendCapabilities::PHASE_SEPARATED_ONLY,
+            "phase_separated_only",
+        ),
+        (BackendCapabilities::L3_NVME_KV, "l3_nvme_kv"),
+        (
+            BackendCapabilities::CROSS_DP_KV_MIGRATE,
+            "cross_dp_kv_migrate",
+        ),
     ];
     FLAGS
         .iter()

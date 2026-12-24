@@ -4,8 +4,10 @@
 
 pub mod backing;
 pub mod block_pool;
+pub mod dp_radix;
 pub mod hicache;
 mod hicache_pool;
+pub mod l3_nvme;
 mod pd_reserve;
 mod prefix_policy;
 pub mod prefix_state;
@@ -18,10 +20,12 @@ pub use unified_radix as radix_cache;
 
 pub use backing::{BlockTierState, KvBackingStore};
 pub use block_pool::{PagedKvPool, PrefixMatch};
+pub use dp_radix::{CrossDpKvMigratePlan, DpPrefixDirectory, DpRoutingDecision, DpRoutingPolicy};
 pub use hicache::{
     DEFAULT_HICACHE_MAX_BYTES, HICACHE_DROP_GDN_ONLY_L1_BLOCK, HICACHE_SKIP_KV_EVICT_L1_BLOCK,
     HiCacheEvictOp, HiCacheMetrics, HiCachePrefetchOp, L2HostHiCache, PrefixL2Match,
 };
+pub use l3_nvme::{L3NvmeDemoteOp, L3NvmeKvCache, L3NvmeMetrics, L3NvmePromoteOp};
 pub use pd_reserve::RemoteReserveResult;
 pub use prefix_state::{
     CheckpointTier, DetachedStateEviction, HybridCacheTierMetrics, HybridCheckpointLevel,

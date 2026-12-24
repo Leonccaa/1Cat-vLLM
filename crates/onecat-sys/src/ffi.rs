@@ -6,7 +6,7 @@
 
 use std::ffi::{c_char, c_void};
 
-pub const ONECAT_ABI_VERSION: u32 = 20309;
+pub const ONECAT_ABI_VERSION: u32 = 20400;
 pub const ONECAT_NCCL_ID_BYTES: usize = 128;
 
 // ============================================================================
@@ -264,6 +264,11 @@ pub enum OnecatBackendCaps {
     ONECAT_CAP_MOE_GEGLU = 1 << 7,
     ONECAT_CAP_GREEN_CTX_LANE = 1 << 8,
     ONECAT_CAP_KV_TQ4_QSA_D256 = 1 << 9,
+    ONECAT_CAP_COMPILED_GRAPH_BACKEND = 1 << 10,
+    ONECAT_CAP_LOCKSTEP_DP_EP = 1 << 11,
+    ONECAT_CAP_PHASE_SEPARATED_ONLY = 1 << 12,
+    ONECAT_CAP_L3_NVME_KV = 1 << 13,
+    ONECAT_CAP_CROSS_DP_KV_MIGRATE = 1 << 14,
 }
 
 #[repr(C)]
@@ -8652,5 +8657,207 @@ crate::onecat_ffi_dispatch! {
         pairs: i32,
         eps: f32,
         stream: OnecatStream,
+    ) -> OnecatStatus;
+}
+
+// ============================================================================
+// compiled_runner.h (ABI 20400)
+// ============================================================================
+
+#[repr(C)]
+pub struct OnecatCompiledRunnerImpl {
+    _private: [u8; 0],
+}
+
+#[repr(transparent)]
+#[derive(Debug, Copy, Clone, PartialEq, Eq)]
+pub struct OnecatCompiledRunner(pub *mut OnecatCompiledRunnerImpl);
+
+unsafe impl Send for OnecatCompiledRunner {}
+unsafe impl Sync for OnecatCompiledRunner {}
+
+#[repr(C)]
+#[derive(Debug, Copy, Clone, PartialEq, Eq, Hash)]
+pub enum OnecatMacroBlockKind {
+    ONECAT_BLOCK_EMBED_ENGRAM = 0,
+    ONECAT_BLOCK_PAGED_ATTENTION = 1,
+    ONECAT_BLOCK_LINEAR_SSM = 2,
+    ONECAT_BLOCK_FUSED_MOE = 3,
+    ONECAT_BLOCK_DENSE_FFN = 4,
+    ONECAT_BLOCK_COMM_RESIDUAL = 5,
+    ONECAT_BLOCK_SPEC_DRAFT = 6,
+    ONECAT_BLOCK_LM_HEAD_SAMPLE = 7,
+    ONECAT_BLOCK_VISION_ENCODER = 8,
+}
+
+#[repr(C)]
+#[derive(Debug, Copy, Clone, PartialEq, Eq, Hash)]
+pub enum OnecatCompiledStepKind {
+    ONECAT_STEP_PREFILL = 0,
+    ONECAT_STEP_DECODE = 1,
+    ONECAT_STEP_SPEC_ROUND = 2,
+    ONECAT_STEP_VISION = 3,
+}
+
+#[repr(C)]
+#[derive(Debug, Copy, Clone, PartialEq, Eq, Hash)]
+pub enum OnecatKvTransferKind {
+    ONECAT_KV_XFER_L1_SAVE = 0,
+    ONECAT_KV_XFER_L1_ATTACH = 1,
+    ONECAT_KV_XFER_L1_TO_L2 = 2,
+    ONECAT_KV_XFER_L2_TO_L1 = 3,
+    ONECAT_KV_XFER_L2_TO_L3 = 4,
+    ONECAT_KV_XFER_L3_TO_L2 = 5,
+    ONECAT_KV_XFER_CROSS_DP_MIGRATE = 6,
+}
+
+#[repr(C)]
+#[derive(Debug, Copy, Clone)]
+pub struct OnecatCompiledCreateDesc {
+    pub struct_size: u32,
+    pub dp_size: u32,
+    pub tp_size: u32,
+    pub ep_size: u32,
+    pub kv_page_tokens: u32,
+    pub max_concurrency_per_dp: u32,
+    pub max_context: u32,
+    pub spec_max_k: u32,
+    pub l2_host_kv_gib: u32,
+    pub l3_nvme_kv_gib: u32,
+    pub recipe_json_len: u32,
+    pub flags: u32,
+    pub model_dir: *const c_char,
+    pub pack_dir: *const c_char,
+    pub l3_nvme_dir: *const c_char,
+    pub recipe_json: *const c_char,
+    pub reserved: [u64; 8],
+}
+
+#[repr(C)]
+#[derive(Debug, Copy, Clone, Default)]
+pub struct OnecatCompiledInfo {
+    pub dp_size: u32,
+    pub usable_kv_pages_per_dp: u32,
+    pub l1_prefix_slots_per_dp: u32,
+    pub max_slots_per_dp: u32,
+    pub num_decode_buckets: u32,
+    pub spec_max_k: u32,
+    pub vision_ready: u32,
+    pub kv_page_tokens: u32,
+    pub decode_buckets: [u32; 16],
+    pub reserved: [u64; 8],
+}
+
+#[repr(C)]
+#[derive(Debug, Copy, Clone, Default)]
+pub struct OnecatDpSeqDesc {
+    pub seq_id: u64,
+    pub seed: u64,
+    pub media_handle: u64,
+    pub req_slot: i32,
+    pub start_pos: i32,
+    pub token_offset: u32,
+    pub num_tokens: u32,
+    pub prompt_total: u32,
+    pub prev3: [i32; 3],
+    pub kv_pages_offset: u32,
+    pub num_kv_pages: u32,
+    pub flags: u32,
+    pub temperature: f32,
+    pub top_p: f32,
+    pub top_k: i32,
+    pub repetition_penalty: f32,
+    pub presence_penalty: f32,
+    pub frequency_penalty: f32,
+    pub reserved: [u32; 4],
+}
+
+#[repr(C)]
+#[derive(Debug, Copy, Clone)]
+pub struct OnecatDpBatchDesc {
+    pub dp_rank: u32,
+    pub num_seqs: u32,
+    pub total_tokens: u32,
+    pub kv_pages_len: u32,
+    pub seqs: *const OnecatDpSeqDesc,
+    pub token_ids: *const i32,
+    pub kv_page_ids: *const i32,
+    pub reserved: [u32; 4],
+}
+
+#[repr(C)]
+#[derive(Debug, Copy, Clone)]
+pub struct OnecatCompiledStepDesc {
+    pub struct_size: u32,
+    pub step_kind: u32,
+    pub step_id: u64,
+    pub dp_size: u32,
+    pub active_dp_mask: u32,
+    pub spec_k: u32,
+    pub flags: u32,
+    pub dp_batches: *const OnecatDpBatchDesc,
+    pub reserved: [u64; 8],
+}
+
+#[repr(C)]
+#[derive(Debug, Copy, Clone, Default)]
+pub struct OnecatDpSeqOutput {
+    pub seq_id: u64,
+    pub req_slot: i32,
+    pub dp_rank: u32,
+    pub num_accepted: u32,
+    pub draft_proposed: u32,
+    pub tokens: [i32; 8],
+    pub logprobs: [f32; 8],
+    pub reserved: [u32; 4],
+}
+
+#[repr(C)]
+#[derive(Debug, Copy, Clone)]
+pub struct OnecatCompiledStepResult {
+    pub step_id: u64,
+    pub num_outputs: u32,
+    pub capacity_outputs: u32,
+    pub outputs: *mut OnecatDpSeqOutput,
+    pub device_step_ms: f64,
+    pub comm_ms: f64,
+    pub bucket_used: u32,
+    pub reserved: [u32; 5],
+}
+
+#[repr(C)]
+#[derive(Debug, Copy, Clone)]
+pub struct OnecatKvTransferOp {
+    pub kind: u32,
+    pub src_dp: u32,
+    pub dst_dp: u32,
+    pub src_slot: i32,
+    pub dst_slot: i32,
+    pub num_pages: u32,
+    pub prefix_hash: u64,
+    pub src_pages: *const i32,
+    pub dst_pages: *const i32,
+    pub reserved: [u32; 4],
+}
+
+crate::onecat_ffi_dispatch! {
+    pub fn onecat_compiled_create(
+        desc: *const OnecatCompiledCreateDesc,
+        out_runner: *mut OnecatCompiledRunner,
+        out_info: *mut OnecatCompiledInfo,
+    ) -> OnecatStatus;
+    pub fn onecat_compiled_destroy(runner: OnecatCompiledRunner);
+    pub fn onecat_compiled_kv_transfer(
+        runner: OnecatCompiledRunner,
+        ops: *const OnecatKvTransferOp,
+        num_ops: u32,
+    ) -> OnecatStatus;
+    pub fn onecat_compiled_step_submit(
+        runner: OnecatCompiledRunner,
+        step: *const OnecatCompiledStepDesc,
+    ) -> OnecatStatus;
+    pub fn onecat_compiled_step_wait(
+        runner: OnecatCompiledRunner,
+        out_result: *mut OnecatCompiledStepResult,
     ) -> OnecatStatus;
 }

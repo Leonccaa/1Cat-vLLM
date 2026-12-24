@@ -7,11 +7,14 @@
 //! directly on `onecat-sys`.
 
 pub use onecat_sys::{
-    AbortCoord, BackendInfo, Comm, DeviceBuffer, DeviceInfo, Event, GraphCache, ONECAT_ABI_VERSION,
-    OnecatBackendCaps, OnecatBackendInfo, OnecatError, OnecatSmPartitionInfo, OnecatVramPoolStats,
-    PinnedRing, Session, SmPartition, SmPartitionSupport, Stream, Tracer, VramPool, abi_version,
-    device_count, device_query, last_error_message, probe_all_devices, stream_sync,
-    stream_wait_event, verify_abi_version,
+    AbortCoord, BackendInfo, Comm, CompiledBackendInfo, CompiledCreateParams, CompiledDpBatch,
+    CompiledKvTransfer, CompiledRunner, CompiledStepOutcome, CompiledStepRequest, DeviceBuffer,
+    DeviceInfo, Event, GraphCache, ONECAT_ABI_VERSION, OnecatBackendCaps, OnecatBackendInfo,
+    OnecatCompiledStepKind, OnecatDpSeqDesc, OnecatDpSeqOutput, OnecatError, OnecatKvTransferKind,
+    OnecatMacroBlockKind, OnecatSmPartitionInfo, OnecatVramPoolStats, PinnedRing, Session,
+    SmPartition, SmPartitionSupport, Stream, Tracer, VramPool, abi_version, device_count,
+    device_query, last_error_message, probe_all_devices, stream_sync, stream_wait_event,
+    verify_abi_version,
 };
 
 /// Query the loaded native backend library's architecture range and capability bitmask.

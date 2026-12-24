@@ -8,6 +8,8 @@ mod adaptive_spec;
 mod batch;
 mod commit;
 mod detokenizer;
+mod dp_commit;
+pub mod dp_coordinator;
 mod lane;
 mod loop_guard;
 mod pd_handoff;
@@ -45,6 +47,9 @@ use crate::request::{
 pub use self::adaptive_spec::AdaptiveSpecController;
 use self::detokenizer::SeqDetokState;
 pub use self::detokenizer::{DeferredToken, decode_token_with_raw_bytes};
+pub use self::dp_coordinator::{
+    DpLockstepScheduler, DpSchedulerConfig, DpSchedulerSnapshot, PlannedLockstepStep,
+};
 pub use self::lane::LaneChunkTask;
 pub use self::pd_handoff::{
     PdActivateDecodeSpec, PdDecodeReservation, PdDecodeReserveSpec, PdNewlyHeld, PdPrefillReady,
