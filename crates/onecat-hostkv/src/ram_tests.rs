@@ -238,3 +238,150 @@ fn slabs_in_use_cannot_pile_up() {
     assert!(first + more.count() >= 5 * 475);
     assert!(s.slabs() <= s.max_slabs && s.bytes() <= cap);
 }
+
+/// Leave room for the index and directory but no pageable state.
+fn tight_history(blocks: u64, pages: u64, state: u64) -> History {
+    let l = layout();
+    let payload = state.next_multiple_of(4096) + 4096;
+    let room = payload - state + l.snapshot_metadata(payload, state);
+    let cap = (l.host(blocks, pages).unwrap().total() + room) * TP as u64;
+    assert_eq!(l.snapshot_payload(room, state), 0);
+    History::from_layout(&l, blocks, pages, state, cap).unwrap()
+}
+
+#[test]
+fn one_checkpoint_uses_the_same_tail_until_the_last_restore_reply() {
+    let g = layout().geometry;
+    let page = g.page.total() as usize;
+    let bytes = g.page_bytes() + 17;
+    // Seven global blocks need four pages per owner. Five pages leave only
+    // one to lend, so the two-page checkpoint cannot fit.
+    assert_eq!(tight_history(7, 5, bytes).budget().prefix_bytes, 0);
+    let mut h = tight_history(7, 6, bytes);
+    let bound = h.bind_fresh(0).unwrap();
+    let save = h
+        .begin_save(&[42], &[0], &[bound], 0, (SaveKind::Turn, None))
+        .unwrap();
+    let segment = h.state_segment(save.state).unwrap();
+    assert_eq!(h.occupied_pages(), 5);
+    assert_eq!(
+        h.pageable_bytes(),
+        (bytes.next_multiple_of(4096) + 4096 - bytes) as usize * TP
+    );
+    let mut ram = vec![vec![0xaa; 6 * page]; LAYERS];
+    for (layer, range) in segment.ranges() {
+        assert_eq!(range.start, 4 * page);
+        ram[layer][range].fill(layer as u8);
+    }
+    for rank in 0..TP {
+        h.complete(save.batch_id, rank, true);
+    }
+    h.release(Page {
+        owner: 0,
+        local: bound,
+    });
+    let restore = h.begin_restore(&[42], 0, &[2], 1).unwrap();
+    let read = h.state_segment(restore.state).unwrap();
+    let mut n = 0;
+    for (layer, range) in read.ranges() {
+        assert!(ram[layer][range.clone()].iter().all(|&b| b == layer as u8));
+        assert!(
+            ram[layer][..range.start]
+                .iter()
+                .chain(&ram[layer][range.end..])
+                .all(|&b| b == 0xaa)
+        );
+        n += range.len();
+    }
+    assert_eq!(n, bytes as usize);
+    // Active allocation forces the restore to yield its KV. Its state still has a reader.
+    for owner in 0..2 {
+        for _ in 0..4 {
+            assert!(h.bind_fresh(owner).unwrap() < 4);
+        }
+        assert!(h.bind_fresh(owner).is_none());
+    }
+    assert!(h.restore_yielded());
+    for rank in 0..TP - 1 {
+        assert_eq!(h.complete(restore.batch_id, rank, true), None);
+        assert_eq!(h.state_segment(restore.state), Some(read));
+    }
+    assert_eq!(h.complete(restore.batch_id, TP - 1, true), Some(false));
+    assert_eq!(h.state_segment(restore.state), None);
+    for owner in 0..2 {
+        assert_eq!(h.bind_fresh(owner), Some(4));
+        assert_eq!(h.bind_fresh(owner), Some(5));
+    }
+}
+
+#[test]
+fn a_busy_owner_or_cancelled_save_cannot_split_a_loan() {
+    let pages = (STATE as u64).div_ceil(layout().geometry.page_bytes()) + 1;
+    for busy in [true, false] {
+        let mut h = tight_history(2, pages, STATE as u64);
+        let bound = h.bind_fresh(0).unwrap();
+        assert_eq!(h.bind_fresh(1), Some(0));
+        if busy {
+            assert_eq!(h.bind_fresh(1), Some(1));
+        }
+        let save = h.begin_save(&[1], &[0], &[bound], 0, (SaveKind::Turn, None));
+        assert_eq!(save.is_none(), busy);
+        if let Some(save) = save {
+            h.cancel(save.batch_id);
+            for rank in 0..TP - 1 {
+                h.complete(save.batch_id, rank, true);
+            }
+            assert!(h.bind_fresh(1).is_none());
+            assert_eq!(h.complete(save.batch_id, TP - 1, true), Some(false));
+        }
+        for id in 1..pages as i32 {
+            assert_eq!(h.bind_fresh(0), Some(id));
+        }
+    }
+}
+
+#[test]
+fn ordinary_state_first_and_no_second_charge_for_the_mapped_state() {
+    let l = layout();
+    let state = STATE as u64;
+    let pages = 2 + state.div_ceil(l.geometry.page_bytes());
+    let arena = l.host(4, pages).unwrap().total();
+    let two = 2 * state.next_multiple_of(4096) + 4096;
+    let room = two - state + l.snapshot_metadata(two, state);
+    assert!(l.snapshot_payload(room, state) < 2 * state);
+    let mut h = History::from_layout(&l, 4, pages, state, (arena + room) * TP as u64).unwrap();
+    let pageable = h.pageable_bytes() / TP;
+    let payload = h.budget().prefix_bytes / TP;
+    assert_eq!(payload - pageable, STATE);
+    assert!(pageable as u64 + l.snapshot_metadata(payload as u64, state) <= room);
+    let mut store = SnapshotStore::new(
+        PageShape::new(STATE, 1).unwrap(),
+        PageShape::new(LAYERS * WIDTH, LAYERS).unwrap(),
+        pageable,
+    )
+    .unwrap();
+    for key in 1..=2 {
+        let local = h.bind_fresh(0).unwrap();
+        let batch = h
+            .begin_save(&[key], &[0], &[local], 0, (SaveKind::Turn, None))
+            .unwrap();
+        let mapped = h.state_segment(batch.state).is_some();
+        assert_eq!(mapped, key == 2);
+        let count = usize::from(!mapped);
+        for (kind, capacity, size) in store.reserve(count, 1).unwrap().slabs {
+            store.add_slab(kind, capacity, zeroed(size).unwrap());
+        }
+        if !mapped {
+            let slot = store.take(Kind::State, 1).unwrap()[0].slot;
+            store.settle(Kind::State, batch.state, slot, true);
+        }
+        let slot = store.take(Kind::Index, 1).unwrap()[0].slot;
+        store.settle(Kind::Index, batch.indices[0].1, slot, true);
+        for rank in 0..TP {
+            h.complete(batch.batch_id, rank, true);
+        }
+    }
+    assert_eq!(h.usage().0, 2);
+    assert_eq!(store.live(), 3); // Both indices, only the first state.
+    assert!(store.bytes() <= pageable);
+}

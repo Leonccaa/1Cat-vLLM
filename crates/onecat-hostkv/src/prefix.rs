@@ -2,6 +2,9 @@
 // Copyright (c) 2025-2026 1CatAI and contributors
 //! One scheduler owns the directory. Rank-local stores hold the opaque snapshot
 //! and encoded-index payloads. No operation here allocates a native block number.
+mod segment;
+
+pub use segment::StateSegment;
 use std::collections::HashMap;
 
 use crate::directory::Table;
@@ -128,6 +131,7 @@ pub struct Budget {
 /// a block holds at most one page, and the one asking holds none.
 pub struct History {
     owners: Vec<Shard>,
+    loan: Option<segment::Loan>,
     budget: Budget,
     records: Table<Record>,
     endpoints: HashMap<u64, Endpoint>,
@@ -153,6 +157,7 @@ impl History {
         let records = budget.prefix_bytes.checked_div(budget.index_bytes);
         let records = Table::new(records.unwrap_or(usize::MAX).min(dcp * n))?;
         Some(Self {
+            loan: None,
             owners: (0..dcp)
                 .map(|_| Shard {
                     refs: vec![0; n],
@@ -401,7 +406,7 @@ impl History {
 
     // Chained keys can overlap only in a common prefix. Count each protected
     // chain's distinct suffix once, including a restore awaiting its last rank.
-    fn make_room(&mut self, keys: &[u64], fallback: &[u64]) -> bool {
+    fn make_room(&mut self, keys: &[u64], fallback: &[u64]) -> Option<usize> {
         let budget = self.budget;
         let bytes =
             |states: usize, pages: usize| states * budget.state_bytes + pages * budget.index_bytes;
@@ -410,8 +415,9 @@ impl History {
             .filter(|k| !self.records.contains_key(k))
             .count();
         let mut total = self.usage().2 + bytes(1, extra);
-        if total <= budget.prefix_bytes {
-            return true;
+        let limit = self.snapshot_limit(total);
+        if total <= limit {
+            return Some(total);
         }
         let mut keep = fallback.to_vec();
         if let Some(r) = &self.restoring
@@ -433,18 +439,15 @@ impl History {
                 .unwrap_or(0);
             pages += chain.len() - overlap;
         }
-        if bytes(1 + keep.len(), pages) > self.budget.prefix_bytes {
-            return false;
+        if bytes(1 + keep.len(), pages) > limit {
+            return None;
         }
-        while total > self.budget.prefix_bytes {
-            let Some((&victim, e)) = self
+        while total > limit {
+            let (&victim, e) = self
                 .endpoints
                 .iter()
                 .filter(|(k, _)| !keep.contains(k))
-                .min_by_key(|(_, e)| (!e.superseded, e.touch))
-            else {
-                return false;
-            };
+                .min_by_key(|(_, e)| (!e.superseded, e.touch))?;
             let released = e
                 .keys
                 .iter()
@@ -454,11 +457,12 @@ impl History {
             total -= bytes(1, released);
             self.evict(victim);
         }
-        true
+        Some(total)
     }
 
     /// Call once the endpoint has dropped its KV pages.
     fn retire(&mut self, endpoint: Endpoint) {
+        self.return_segment(endpoint.state);
         self.retired.push(endpoint.state);
         for key in &endpoint.keys {
             if let Some(record) = self.records.get_mut(key) {
@@ -590,10 +594,10 @@ impl History {
         {
             keep.push(k);
         }
-        if !self.make_room(keys, &keep) {
+        let Some(total) = self.make_room(keys, &keep) else {
             self.capacity_skips += 1;
             return None;
-        }
+        };
         let known = keys.iter().filter(|k| self.records.contains_key(k)).count();
         let fresh = keys.len() - known;
         if fresh > self.records.capacity() - self.records.len() {
@@ -602,6 +606,7 @@ impl History {
         }
         self.serial += 1;
         let state = self.serial;
+        self.place_state(state, total);
         let mut indices = Vec::with_capacity(fresh);
         // New records are unreachable by lookup until the endpoint is published.
         for (&key, &block) in keys.iter().zip(blocks) {
