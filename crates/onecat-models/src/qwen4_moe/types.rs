@@ -482,8 +482,6 @@ pub(super) struct DFlash2State {
     pub(super) prev_round_synced_async: bool,
     pub(super) last_verify_eff_b: usize,
     pub(super) last_verify_k: usize,
-    pub(super) stochastic: Option<crate::blocks::SpecStochasticScratch>,
-    pub(super) last_draft_dist: Option<crate::DraftTopKDist>,
 }
 
 impl DFlash2State {

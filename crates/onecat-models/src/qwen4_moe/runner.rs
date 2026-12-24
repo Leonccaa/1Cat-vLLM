@@ -588,13 +588,7 @@ impl ModelRunner for Qwen4MoeRank {
     }
 
     fn take_last_draft_dist(&mut self) -> Option<crate::DraftTopKDist> {
-        if let Some(ref mut df) = self.dflash2 {
-            df.last_draft_dist.take()
-        } else if let Some(ref mut mtp) = self.mtp {
-            mtp.last_draft_dist.take()
-        } else {
-            None
-        }
+        self.mtp.as_mut().and_then(|m| m.last_draft_dist.take())
     }
 
     fn set_spec_gpu_timing(&mut self, enabled: bool) {

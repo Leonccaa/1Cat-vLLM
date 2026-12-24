@@ -39,10 +39,14 @@ pub(crate) const DFLASH_SM70_GATE_UP_INPUT_SCALE: f32 = 32.0;
 pub(crate) const DFLASH_SM70_WIDE_OUTPUT_SCALE: f32 = 256.0;
 
 impl SharedDFlash2Engine {
-    /// Runs DFlash2 parallel-block draft backbone (`[anchor, mask_1..mask_{active_k}]`) and
-    /// gathers the `[eff_b * active_k, hidden_size]` mask hidden states, returning their pointer.
+    /// Runs DFlash2 parallel-block draft forward for `eff_b * (active_k + 1)` tokens
+    /// (`[anchor, mask_1..mask_{active_k}]` per sequence) -> draft `lm_head` + greedy argmax into
+    /// `self.d_draft_out_ids` (`[eff_b * active_k]`).
+    ///
+    /// Cleanly handles both Track A Fixed-K (`active_k == self.steps`) and Track B Adaptive
+    /// Dynamic-K (`1 <= active_k <= self.steps`), all 3 KV codecs, and `G=4` long contexts.
     #[allow(clippy::too_many_arguments)]
-    pub fn forward_draft_backbone(
+    pub fn forward_draft(
         &self,
         sess: &Session,
         comm: Option<&Comm>,
@@ -55,7 +59,7 @@ impl SharedDFlash2Engine {
         max_kv_len: i32,
         max_blocks_per_seq: i32,
         stream: OnecatStream,
-    ) -> Result<DevicePtr> {
+    ) -> Result<()> {
         let sh = &self.shared;
         if eff_b == 0 || eff_b > sh.max_batch {
             bail!(
@@ -552,41 +556,6 @@ impl SharedDFlash2Engine {
             DevicePtr::from_buf(&self.d_draft_mask_hidden)
         };
 
-        Ok(mask_hidden_ptr)
-    }
-
-    /// Runs DFlash2 parallel-block draft forward + greedy draft LM head into `self.d_draft_out_ids`.
-    #[allow(clippy::too_many_arguments)]
-    pub fn forward_draft(
-        &self,
-        sess: &Session,
-        comm: Option<&Comm>,
-        embed_tokens: DevicePtr,
-        lm_head: &UnifiedLmHead,
-        d_block_table: &DeviceBuffer,
-        d_workspace: &DeviceBuffer,
-        eff_b: usize,
-        active_k: usize,
-        max_kv_len: i32,
-        max_blocks_per_seq: i32,
-        stream: OnecatStream,
-    ) -> Result<()> {
-        let mask_hidden_ptr = self.forward_draft_backbone(
-            sess,
-            comm,
-            embed_tokens,
-            lm_head,
-            d_block_table,
-            d_workspace,
-            eff_b,
-            active_k,
-            max_kv_len,
-            max_blocks_per_seq,
-            stream,
-        )?;
-        let sh = &self.shared;
-        let (k1, num_draft_rows) = (active_k + 1, (eff_b * active_k) as i32);
-        let (ws_ptr, ws_bytes) = (DeviceMutPtr::from_buf(d_workspace), d_workspace.len());
         let out_draft_ptr = DeviceMutPtr::from_buf(&self.d_draft_out_ids);
         if let Some(ref selector) = self.candidate_selector
             && lm_head.vocab_owned()

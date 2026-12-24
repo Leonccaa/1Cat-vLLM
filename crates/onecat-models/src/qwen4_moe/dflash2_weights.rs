@@ -472,7 +472,5 @@ pub(super) fn init_dflash2_state(
         prev_round_synced_async: false,
         last_verify_eff_b: 0,
         last_verify_k: df_steps,
-        stochastic: None,
-        last_draft_dist: None,
     })
 }

@@ -6,7 +6,7 @@ use anyhow::Result;
 use onecat_ops::mem as ops_mem;
 use onecat_ops::{Comm, DeviceMutPtr, DevicePtr, GraphCache, OnecatStream, Session};
 
-use crate::blocks::{HybridGdnPool, sample_qpn8_draft_parallel, should_run_stochastic_draft};
+use crate::blocks::HybridGdnPool;
 use crate::{
     MTP_DRAFT_GRAPH_BASE, MTP_SYNC_GRAPH_BASE, MTP_VERIFY_GRAPH_BASE, MtpRoundInput, spec_graph_key,
 };
@@ -14,63 +14,6 @@ use crate::{
 use super::Qwen4MoeRank;
 
 impl Qwen4MoeRank {
-    #[allow(clippy::too_many_arguments)]
-    pub(super) fn run_dflash2_draft_greedy_head(
-        &self,
-        sess: &Session,
-        comm: Option<&Comm>,
-        mask_hidden_ptr: DevicePtr,
-        eff_b: usize,
-        active_k: usize,
-        stream: OnecatStream,
-    ) -> Result<()> {
-        let df = self.dflash2_ref()?;
-        let k = active_k.clamp(1, df.shared.steps);
-        let row_bytes = (df.shared.hidden_size as usize) * 2;
-        let total_draft_rows = eff_b * k;
-        let ws_ptr = DeviceMutPtr::from_buf(&self.scratch.d_workspace);
-        let ws_bytes = self.scratch.d_workspace.len();
-        if let Some(ref selector) = df.candidate_selector
-            && self.lm_head.vocab_owned()
-        {
-            return selector.select_greedy(
-                sess,
-                comm,
-                &self.lm_head,
-                mask_hidden_ptr,
-                df.df_slot_ptr(0),
-                (k + 1) as i32,
-                eff_b,
-                k,
-                DeviceMutPtr::from_buf(&df.d_draft_out_ids),
-                ws_ptr,
-                ws_bytes,
-                stream,
-            );
-        }
-        let chunk_max = if total_draft_rows <= 128 {
-            64
-        } else {
-            total_draft_rows
-        };
-        let mut row_off = 0usize;
-        while row_off < total_draft_rows {
-            let chunk = (total_draft_rows - row_off).min(chunk_max);
-            self.lm_head.run_qpn_draft_argmax(
-                sess,
-                comm,
-                mask_hidden_ptr.byte_add(row_off * row_bytes),
-                chunk as i32,
-                DeviceMutPtr::from_buf_offset(&df.d_draft_out_ids, row_off * 4),
-                ws_ptr,
-                ws_bytes,
-                stream,
-            )?;
-            row_off += chunk;
-        }
-        Ok(())
-    }
-
     pub(super) fn execute_mtp_round_impl(
         &mut self,
         sess: &Session,
@@ -269,16 +212,7 @@ impl Qwen4MoeRank {
             }
         }
 
-        let use_stochastic = should_run_stochastic_draft(
-            round.materialize_logits,
-            &round.draft_sampling,
-            &self.lm_head,
-        );
-        if let Some(ref mut df) = self.dflash2 {
-            df.last_draft_dist = None;
-        }
-        let use_split_verify = !use_stochastic
-            && use_graph
+        let use_split_verify = use_graph
             && self.shared.use_hc
             && self.shared.ple.as_ref().is_some_and(|p| p.layer_idx == 1)
             && self.shared.layers.len() > 1
@@ -410,37 +344,7 @@ impl Qwen4MoeRank {
             }
         } else {
             self.spec_timer.mark_start(sess, stream)?;
-            if use_stochastic {
-                let mask_hidden = self.forward_dflash2_draft_backbone(
-                    sess,
-                    comm,
-                    eff_b,
-                    k,
-                    round.max_kv_len,
-                    dst_stride as i32,
-                    stream,
-                )?;
-                let df = self
-                    .dflash2
-                    .as_mut()
-                    .ok_or_else(|| anyhow::anyhow!("Qwen4 DFlash2 state not initialized"))?;
-                let out_ptr = DeviceMutPtr::from_buf(&df.d_draft_out_ids);
-                let dist = sample_qpn8_draft_parallel(
-                    &mut df.stochastic,
-                    sess,
-                    comm,
-                    &self.lm_head,
-                    mask_hidden,
-                    &round.draft_sampling,
-                    actual_b,
-                    k,
-                    None,
-                    out_ptr,
-                    stream,
-                )?;
-                df.h_draft_ids[..actual_b * k].copy_from_slice(&dist.draft_tokens[..actual_b * k]);
-                df.last_draft_dist = Some(dist);
-            } else if use_graph {
+            if use_graph {
                 graph_cache.launch(draft_key, stream)?;
             } else {
                 self.forward_dflash2_draft_inner(
@@ -456,7 +360,7 @@ impl Qwen4MoeRank {
             self.spec_timer.mark_after_draft(stream)?;
 
             // Read drafted tokens to host (needed for PLE ngram lookup + return value)
-            if !use_stochastic {
+            {
                 let df = self.dflash2_mut()?;
                 df.d_draft_out_ids
                     .copy_to_host_slice(&mut df.h_draft_ids[..eff_b * k], stream)?;
