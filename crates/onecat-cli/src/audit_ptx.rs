@@ -29,6 +29,7 @@ const HIGH_REG_ALLOWLIST_PATTERNS: &[&str] = &[
     "skinny_moe",
     "v41",
     "gdn_chunk",
+    "mla_index_score_int8_h4",
 ];
 
 #[derive(Debug, Clone, PartialEq, Eq)]
