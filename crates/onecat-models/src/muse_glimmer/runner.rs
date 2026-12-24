@@ -436,12 +436,28 @@ impl ModelRunner for MuseGlimmerRank {
         df.spec_timer.take_last()
     }
 
-    crate::delegate_kv_arena_hicache!(shared.kv_arena; extra_init = |this, sess, stream| {
-        if let Some(ref swa) = this.swa_ring {
-            swa.init_host_packer(sess, None, stream)?;
+    crate::delegate_kv_arena_hicache!(
+        shared.kv_arena;
+        draft_bytes = |this| if this.df_tails.is_none() {
+            this.dflash2.as_ref().map_or(0, |df| df.shared.paged_kv_bytes_per_block())
+        } else {
+            0
+        },
+        draft_evict = |this, bid, dst, st| match (&this.df_tails, &this.dflash2) {
+            (None, Some(df)) => df.shared.evict_paged_kv_block_to_host_async(bid, dst, st),
+            _ => Ok(0),
+        },
+        draft_prefetch = |this, src, bid, st| match (&this.df_tails, &this.dflash2) {
+            (None, Some(df)) => df.shared.prefetch_paged_kv_block_from_host_async(src, bid, st),
+            _ => Ok(0),
+        },
+        extra_init = |this, sess, stream| {
+            if let Some(ref swa) = this.swa_ring {
+                swa.init_host_packer(sess, None, stream)?;
+            }
+            Ok(())
         }
-        Ok(())
-    });
+    );
 
     #[inline]
     fn gdn_host_bytes_per_slot(&self) -> usize {

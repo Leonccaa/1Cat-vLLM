@@ -61,7 +61,7 @@ impl Qwen4RecurrentHostLayout {
 }
 
 /// Contiguous L2 CPU HiCache host-buffer byte layout for one Qwen4-MoE KV block:
-/// `[kv_arena | qsa_k_idx_caches (if has_qsa_indexer)]`.
+/// `[kv_arena | qsa_k_idx_caches (if has_qsa_indexer) | paged draft KV (if unringed DF2 or MTP)]`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) struct Qwen4KvBlockHostLayout {
     pub(super) kv_arena_bytes: usize,
@@ -69,16 +69,36 @@ pub(super) struct Qwen4KvBlockHostLayout {
     pub(super) qsa_idx_num_layers: usize,
     pub(super) qsa_idx_block_bytes: usize,
     pub(super) qsa_idx_bytes: usize,
+    pub(super) draft_kv_offset: usize,
+    pub(super) draft_kv_bytes: usize,
     pub(super) total_bytes: usize,
 }
 
 impl Qwen4KvBlockHostLayout {
+    #[cfg(test)]
     #[inline]
     pub(super) fn new(
         kv_arena_bytes: usize,
         has_qsa_indexer: bool,
         num_qsa_idx_layers: usize,
         qsa_idx_block_bytes: usize,
+    ) -> Self {
+        Self::with_draft_kv(
+            kv_arena_bytes,
+            has_qsa_indexer,
+            num_qsa_idx_layers,
+            qsa_idx_block_bytes,
+            0,
+        )
+    }
+
+    #[inline]
+    pub(super) fn with_draft_kv(
+        kv_arena_bytes: usize,
+        has_qsa_indexer: bool,
+        num_qsa_idx_layers: usize,
+        qsa_idx_block_bytes: usize,
+        draft_kv_bytes: usize,
     ) -> Self {
         let qsa_idx_num_layers = if has_qsa_indexer {
             num_qsa_idx_layers
@@ -92,13 +112,16 @@ impl Qwen4KvBlockHostLayout {
         };
         let qsa_idx_offset = kv_arena_bytes;
         let qsa_idx_bytes = qsa_idx_num_layers.saturating_mul(qsa_idx_block_bytes);
-        let total_bytes = qsa_idx_offset.saturating_add(qsa_idx_bytes);
+        let draft_kv_offset = qsa_idx_offset.saturating_add(qsa_idx_bytes);
+        let total_bytes = draft_kv_offset.saturating_add(draft_kv_bytes);
         Self {
             kv_arena_bytes,
             qsa_idx_offset,
             qsa_idx_num_layers,
             qsa_idx_block_bytes,
             qsa_idx_bytes,
+            draft_kv_offset,
+            draft_kv_bytes,
             total_bytes,
         }
     }
@@ -165,13 +188,34 @@ impl Qwen4MoeRank {
     }
 
     #[inline]
+    fn paged_draft_kv_bytes_per_block(&self) -> usize {
+        if let Some(ref df) = self.dflash2
+            && df.ring.is_none()
+        {
+            let s = &df.shared;
+            let (data, scale) = crate::blocks::dflash2::ctx_kv::dflash2_paged_kv_block_strides(
+                self.shared.kv_arena.block_size as usize,
+                s.local_kv_heads as usize,
+                s.head_dim as usize,
+                s.kv_codec_kind,
+            );
+            return s.num_layers * 2 * (data + scale);
+        }
+        if let Some(ref mtp) = self.mtp {
+            return mtp.shared.kv_arena.host_bytes_per_block();
+        }
+        0
+    }
+
+    #[inline]
     pub(super) fn kv_block_host_layout(&self) -> Qwen4KvBlockHostLayout {
         let sh = &self.shared;
-        Qwen4KvBlockHostLayout::new(
+        Qwen4KvBlockHostLayout::with_draft_kv(
             sh.kv_arena.host_bytes_per_block(),
             sh.has_qsa_indexer,
             sh.k_idx_caches.len(),
             sh.qsa_index.block_bytes(),
+            self.paged_draft_kv_bytes_per_block(),
         )
     }
 
@@ -263,6 +307,49 @@ impl Qwen4MoeRank {
                 total_bytes += layout.qsa_idx_bytes;
             }
         }
+        if layout.draft_kv_bytes > 0 {
+            if let Some(ref df) = self.dflash2
+                && df.ring.is_none()
+            {
+                let s = &df.shared;
+                let bs = sh.kv_arena.block_size as usize;
+                let (_, df_scale_off, _) = super::buffers::df_kv_buffer_layout(
+                    sh.kv_arena.total_blocks,
+                    bs,
+                    s.local_kv_heads as usize,
+                    s.head_dim as usize,
+                    s.kv_codec_kind,
+                );
+                let (data, scale) = crate::blocks::dflash2::ctx_kv::dflash2_paged_kv_block_strides(
+                    bs,
+                    s.local_kv_heads as usize,
+                    s.head_dim as usize,
+                    s.kv_codec_kind,
+                );
+                for &(block_id, dst_host_buf) in ops {
+                    total_bytes +=
+                        crate::blocks::dflash2::ctx_kv::evict_dflash2_paged_kv_block_async(
+                            &s.k_caches,
+                            &s.v_caches,
+                            block_id,
+                            data,
+                            df_scale_off,
+                            scale,
+                            dst_host_buf.byte_add(layout.draft_kv_offset),
+                            dma_stream,
+                        )?;
+                }
+            } else if let Some(ref mtp) = self.mtp {
+                let mtp_ops: Vec<(usize, HostMutPtr)> = ops
+                    .iter()
+                    .map(|&(bid, dst)| (bid, dst.byte_add(layout.draft_kv_offset)))
+                    .collect();
+                total_bytes += mtp
+                    .shared
+                    .kv_arena
+                    .evict_blocks_batch_to_host_async(&mtp_ops, dma_stream, done_event)?;
+            }
+        }
         ops_mem::event_record(done_event, dma_stream)?;
         Ok(total_bytes)
     }
@@ -322,6 +409,49 @@ impl Qwen4MoeRank {
                     )?;
                 }
                 total_bytes += layout.qsa_idx_bytes;
+            }
+        }
+        if layout.draft_kv_bytes > 0 {
+            if let Some(ref df) = self.dflash2
+                && df.ring.is_none()
+            {
+                let s = &df.shared;
+                let bs = sh.kv_arena.block_size as usize;
+                let (_, df_scale_off, _) = super::buffers::df_kv_buffer_layout(
+                    sh.kv_arena.total_blocks,
+                    bs,
+                    s.local_kv_heads as usize,
+                    s.head_dim as usize,
+                    s.kv_codec_kind,
+                );
+                let (data, scale) = crate::blocks::dflash2::ctx_kv::dflash2_paged_kv_block_strides(
+                    bs,
+                    s.local_kv_heads as usize,
+                    s.head_dim as usize,
+                    s.kv_codec_kind,
+                );
+                for &(src_host_buf, block_id) in ops {
+                    total_bytes +=
+                        crate::blocks::dflash2::ctx_kv::prefetch_dflash2_paged_kv_block_async(
+                            &s.k_caches,
+                            &s.v_caches,
+                            src_host_buf.byte_add(layout.draft_kv_offset),
+                            block_id,
+                            data,
+                            df_scale_off,
+                            scale,
+                            dma_stream,
+                        )?;
+                }
+            } else if let Some(ref mtp) = self.mtp {
+                let mtp_ops: Vec<(HostPtr, usize)> = ops
+                    .iter()
+                    .map(|&(src, bid)| (src.byte_add(layout.draft_kv_offset), bid))
+                    .collect();
+                total_bytes += mtp
+                    .shared
+                    .kv_arena
+                    .prefetch_blocks_batch_from_host_async(&mtp_ops, dma_stream, done_event)?;
             }
         }
         ops_mem::event_record(done_event, dma_stream)?;

@@ -1015,6 +1015,28 @@ impl UnifiedRadixCache {
         )
     }
 
+    /// Pins the RadixTree node (and its ancestors) holding `block_hash` against KV eviction.
+    pub fn pin_hash(&mut self, block_hash: u64) -> bool {
+        let Some(&nid) = self.hash_to_node.get(&block_hash) else {
+            return false;
+        };
+        if nid == ROOT_ID || self.node(nid).is_none() {
+            return false;
+        }
+        self.inc_lock_ref(nid);
+        true
+    }
+
+    /// Releases one eviction pin acquired via [`Self::pin_hash`].
+    pub fn unpin_hash(&mut self, block_hash: u64) {
+        if let Some(&nid) = self.hash_to_node.get(&block_hash)
+            && nid != ROOT_ID
+            && self.node(nid).is_some()
+        {
+            self.dec_lock_ref(nid);
+        }
+    }
+
     pub fn inc_lock_ref(&mut self, leaf_id: NodeId) {
         let requires = self.requires_state_component;
         let mut cur = leaf_id;

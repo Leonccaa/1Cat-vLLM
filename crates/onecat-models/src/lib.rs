@@ -175,6 +175,12 @@ pub trait ModelRunner: Send {
         Ok(())
     }
 
+    /// Runtime override for `max_rows_after_saved_state` (tokens a prefill chunk may run past an
+    /// inline `split_save` checkpoint). `None` inherits `ModelFamily::max_rows_after_saved_state`.
+    fn max_rows_after_saved_state(&self) -> Option<usize> {
+        None
+    }
+
     /// Makes the next forward pass copy the recurrent state of `slots[0]` into the prefix slot
     /// `slots[1]` as it stands after the first `rows` tokens of `input`. Called after
     /// `prepare_step(input)`, only for families whose `max_rows_after_saved_state` is not 0.

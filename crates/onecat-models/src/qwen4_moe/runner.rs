@@ -716,6 +716,15 @@ impl ModelRunner for Qwen4MoeRank {
         self.embed_tokens_impl(sess, comm, token_ids, pooling, dimensions, stream)
     }
 
+    fn max_rows_after_saved_state(&self) -> Option<usize> {
+        Some(
+            self.dflash2
+                .as_ref()
+                .and_then(|d| d.ring.as_ref())
+                .map_or(usize::MAX, |r| r.layout.spare()),
+        )
+    }
+
     fn has_vision_tower(&self) -> bool {
         self.vision.has_vision()
     }

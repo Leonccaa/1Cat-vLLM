@@ -271,7 +271,10 @@ pub struct ContinuousScheduler {
     /// Tokens a prompt pass may run past a checkpoint it saves on the way (`split_save`); 0 = never.
     pub(super) split_saves: usize,
     pub(super) pending_tail_saves: Vec<(i32, i32, i32)>,
-    pub(super) pending_tail_save_pins: Vec<(i32, u64)>,
+    pub(super) pending_tail_save_pins: Vec<(i32, u64, bool)>,
+    /// Rolled-back L1 prefix GDN slots whose previous owner still has an in-flight evict/demote
+    /// DMA op pending; recycled after the next GPU step finishes those evicts/demotes.
+    pub(super) deferred_gdn_slot_recycles: Vec<i32>,
     /// Scheduler-level L2 -> L1 HiCache DMA prefetch ops unconditionally drained into the very
     /// next dispatched GPU step so cancelling/skipping/preempting a sequence never drops DMA ops
     /// for L1 blocks already committed to `UnifiedRadixCache` / `HybridPrefixCache`.
@@ -355,6 +358,7 @@ impl ContinuousScheduler {
             split_saves: 0,
             pending_tail_saves: Vec::new(),
             pending_tail_save_pins: Vec::new(),
+            deferred_gdn_slot_recycles: Vec::new(),
             pending_hicache_prefetch: Vec::new(),
             free_mtp_slots,
             max_concurrency: max_conc,
@@ -1215,6 +1219,7 @@ impl ContinuousScheduler {
 
             let req = entry.req;
             let seq_id = req.id;
+            let is_readmit = self.detok_states.contains_key(&seq_id);
             let plan = match self.register_admitted_prefix(
                 seq_id,
                 &req.prompt_tokens,
@@ -1230,6 +1235,9 @@ impl ContinuousScheduler {
                     continue;
                 }
             };
+            if is_readmit {
+                self.rollback_prefix_lookup_stats(plan.cached_tokens, req.prompt_tokens.len());
+            }
             let Some(gdn_slot) = self.free_gdn_slots.pop_front() else {
                 self.kv_pool.free_sequence(seq_id);
                 if let Some((_, pin_hash)) = plan.pending_gdn_restore {

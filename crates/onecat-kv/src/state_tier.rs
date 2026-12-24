@@ -252,6 +252,17 @@ impl L2StateCache {
         })
     }
 
+    /// Reverts a planned promotion when the surrounding L2 prefix restore rolled back before
+    /// dispatching the GPU DMA op.
+    pub fn rollback_promote(&mut self, block_hash: u64) {
+        if let Some(entry) = self.entries.get_mut(&block_hash) {
+            entry.mirrored_in_l1 = false;
+            entry.hit_count = entry.hit_count.saturating_sub(1);
+        }
+        self.promotes = self.promotes.saturating_sub(1);
+        self.hits = self.hits.saturating_sub(1);
+    }
+
     /// Finds the longest prefix inside `resident_hashes` (KV blocks already resident in GPU L1)
     /// that has a warm state snapshot in `L2StateCache`. Uses O(`entries.len()`) direct probing
     /// when `resident_hashes.len() > 2 * entries.len()`.

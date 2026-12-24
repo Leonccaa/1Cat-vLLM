@@ -53,9 +53,22 @@ impl ContinuousScheduler {
     /// Attaches a GPU state prefix-snapshot checkpoint cache covering dedicated slots
     /// `[slot_start .. slot_start + num_prefix_slots)` disjoint from active slots, and enables
     /// FlashStates Unit Eviction + Orphan-First KV eviction on `PagedKvPool`.
-    pub fn with_hybrid_prefix_cache(mut self, slot_start: i32, num_prefix_slots: usize) -> Self {
+    pub fn with_hybrid_prefix_cache(self, slot_start: i32, num_prefix_slots: usize) -> Self {
+        self.with_hybrid_prefix_cache_kind(slot_start, num_prefix_slots, false)
+    }
+
+    /// Variant of [`Self::with_hybrid_prefix_cache`] allowing pure sliding-window families
+    /// (e.g. Muse-Glimmer SWA-2048) to use Tombstone semantics without unit-evicting Global KV.
+    pub fn with_hybrid_prefix_cache_kind(
+        mut self,
+        slot_start: i32,
+        num_prefix_slots: usize,
+        pure_sliding_window: bool,
+    ) -> Self {
         if self.allow_prefix_reuse && num_prefix_slots > 0 {
-            self.kv_pool.enable_state_unit_eviction();
+            if !pure_sliding_window {
+                self.kv_pool.enable_state_unit_eviction();
+            }
             self.hybrid_cache = Some(
                 HybridPrefixCache::new_gdn(slot_start, num_prefix_slots)
                     .with_endpoint_capacity(self.max_concurrency),
@@ -193,18 +206,28 @@ impl ContinuousScheduler {
         let has_l2 = self.kv_pool.has_hicache();
         if let Some(ref mut hc) = self.hybrid_cache {
             for &h in &evicted {
-                if let Some(removed) = hc.invalidate_hash(h)
-                    && has_l2
-                {
-                    match removed.state {
-                        HybridStateKind::GdnSlot(slot) if slot >= 0 => {
-                            self.kv_pool
-                                .attach_evicted_gdn_snapshot(h, slot as usize, None);
+                if let Some(removed) = hc.invalidate_hash(h) {
+                    if removed.save_pins > 0 {
+                        // Defense-in-depth: never offload an unmaterialized tail-save slot into
+                        // L2, and cancel any matching pending tail save + pin entry.
+                        if let HybridStateKind::GdnSlot(slot) = removed.state {
+                            self.pending_tail_saves.retain(|&(_, dst, _)| dst != slot);
+                            self.pending_tail_save_pins
+                                .retain(|&(s, hash, _)| !(s == slot && hash == h));
                         }
-                        HybridStateKind::CompactBoundary(bytes) => {
-                            self.kv_pool.attach_evicted_gdn_snapshot(h, 0, Some(bytes));
+                        continue;
+                    }
+                    if has_l2 {
+                        match removed.state {
+                            HybridStateKind::GdnSlot(slot) if slot >= 0 => {
+                                self.kv_pool
+                                    .attach_evicted_gdn_snapshot(h, slot as usize, None);
+                            }
+                            HybridStateKind::CompactBoundary(bytes) => {
+                                self.kv_pool.attach_evicted_gdn_snapshot(h, 0, Some(bytes));
+                            }
+                            _ => {}
                         }
-                        _ => {}
                     }
                 }
             }
@@ -215,6 +238,76 @@ impl ContinuousScheduler {
             }
         }
         self.sync_state_unit_evictions(true);
+    }
+
+    pub(super) fn rollback_prefix_lookup_stats(&mut self, cached_tokens: usize, prompt_len: usize) {
+        self.prefix_cache_lookups = self.prefix_cache_lookups.saturating_sub(1);
+        self.prefix_cache_total_prompt_tokens = self
+            .prefix_cache_total_prompt_tokens
+            .saturating_sub(prompt_len as u64);
+        if cached_tokens > 0 {
+            self.prefix_cache_hits = self.prefix_cache_hits.saturating_sub(1);
+            self.prefix_cache_hit_tokens = self
+                .prefix_cache_hit_tokens
+                .saturating_sub(cached_tokens as u64);
+        }
+    }
+
+    pub(super) fn has_l2_state_hit_beyond_l1(
+        &self,
+        prompt_tokens: &[i32],
+        images: &[VisionImageInput],
+        tenant: u64,
+    ) -> bool {
+        let (Some(hc), Some(l2_st)) = (&self.hybrid_cache, &self.l2_state_cache) else {
+            return false;
+        };
+        let bs = self.kv_pool.block_size();
+        let resident = self.peek_resident_hashes(prompt_tokens, images, tenant);
+        if resident.is_empty() {
+            return false;
+        }
+        let l1_matched = (1..=resident.len())
+            .rev()
+            .find(|&m| hc.contains(resident[m - 1]))
+            .unwrap_or(0);
+        l2_st
+            .lookup_longest_prefix(&resident, bs)
+            .is_some_and(|(mb, _, _)| mb > l1_matched)
+    }
+
+    fn slot_has_pending_offload(&self, slot: i32) -> bool {
+        if slot < 0 {
+            return false;
+        }
+        let su = slot as usize;
+        self.pending_state_l2_demotes
+            .iter()
+            .any(|op| op.src_l1_slot == su)
+            || self.kv_pool.has_pending_evict_for_gdn_slot(su)
+    }
+
+    pub(super) fn recycle_gdn_slot_safe(&mut self, slot: i32) {
+        if slot < 0 {
+            return;
+        }
+        if self.slot_has_pending_offload(slot) {
+            self.deferred_gdn_slot_recycles.push(slot);
+        } else if let Some(ref mut hc) = self.hybrid_cache {
+            hc.recycle_gdn_slot(slot);
+        }
+    }
+
+    pub(super) fn drain_deferred_gdn_slot_recycles(&mut self) {
+        if self.deferred_gdn_slot_recycles.is_empty() {
+            return;
+        }
+        let recycles = std::mem::take(&mut self.deferred_gdn_slot_recycles);
+        if let Some(ref mut hc) = self.hybrid_cache {
+            for slot in recycles {
+                hc.recycle_gdn_slot(slot);
+            }
+        }
     }
 
     pub(super) fn unpin_hybrid_hash(&mut self, block_hash: u64) {
@@ -240,25 +333,28 @@ impl ContinuousScheduler {
         self.kv_pool.peek_prefix_keys_with_l2(key.as_slice())
     }
 
-    fn register_kv_prefix_with_l2<F>(
+    #[allow(clippy::too_many_arguments)]
+    fn register_kv_prefix_with_l2_atomic<F>(
         &mut self,
         seq_id: u64,
         prompt_tokens: &[i32],
         images: &[VisionImageInput],
         tenant: u64,
         max_blocks: usize,
+        require_all_l2: bool,
         gdn_dst_slot_for_hash: F,
     ) -> Result<(PrefixMatch, Vec<HiCachePrefetchOp>)>
     where
         F: FnMut(u64) -> Option<usize>,
     {
         let key = self.admission_prefix_key(prompt_tokens, images, tenant, max_blocks);
-        self.kv_pool.register_sequence_with_l2_key_for_lora(
+        self.kv_pool.register_sequence_with_l2_key_atomic_for_lora(
             seq_id,
             &key,
             prompt_tokens.len(),
             key.len(),
             tenant,
+            require_all_l2,
             gdn_dst_slot_for_hash,
         )
     }
@@ -675,67 +771,73 @@ impl ContinuousScheduler {
                         .and_then(HybridPrefixCache::alloc_checkpoint_slot)
                 {
                     self.sync_state_unit_evictions(true);
-                    l2_attempted = true;
-                    let (m, mut prefetch_ops) = self.register_kv_prefix_with_l2(
-                        seq_id,
-                        prompt_tokens,
-                        images,
-                        tenant,
-                        l2_total_blocks,
-                        |h| (with_kv && h == boundary_hash).then_some(dst_slot as usize),
-                    )?;
-                    let _ = self.kv_pool.take_prefetch_ops();
-                    self.sync_hybrid_evictions();
-                    let restored = m.cached_blocks == l2_total_blocks && m.cached_tokens > 0;
-                    let promote_op = if restored && !with_kv {
+                    let promote_op = if !with_kv {
                         self.l2_state_cache
                             .as_mut()
                             .and_then(|st| st.plan_promote(boundary_hash, dst_slot as usize))
                     } else {
                         None
                     };
-                    if restored && (with_kv || promote_op.is_some()) {
-                        if let Some(ref mut st) = self.l2_state_cache {
-                            st.set_protected_hash(None);
-                        }
-                        self.pending_state_l2_promotes.extend(promote_op);
-                        self.pending_hicache_prefetch.extend(prefetch_ops);
-                        let (targets, periodic, splits) = self.plan_hybrid_checkpoints_for_prompt(
+                    if with_kv || promote_op.is_some() {
+                        l2_attempted = true;
+                        let (m, prefetch_ops) = self.register_kv_prefix_with_l2_atomic(
+                            seq_id,
                             prompt_tokens,
-                            bs,
-                            m.cached_tokens,
-                            &split_boundaries,
-                        );
-                        if let Some(ref mut hc) = self.hybrid_cache {
-                            touch_resident_ancestors(hc, &l2_peek.hashes, l2_total_blocks, bs);
-                            hc.insert_checkpoint(
-                                boundary_hash,
-                                m.cached_tokens,
-                                HybridStateKind::GdnSlot(dst_slot),
-                            );
-                            hc.pin(boundary_hash);
+                            images,
+                            tenant,
+                            l2_total_blocks,
+                            true,
+                            |h| (with_kv && h == boundary_hash).then_some(dst_slot as usize),
+                        )?;
+                        let _ = self.kv_pool.take_prefetch_ops();
+                        self.sync_hybrid_evictions();
+                        let restored = m.cached_blocks == l2_total_blocks && m.cached_tokens > 0;
+                        if restored {
+                            if let Some(ref mut st) = self.l2_state_cache {
+                                st.set_protected_hash(None);
+                            }
+                            self.pending_state_l2_promotes.extend(promote_op);
+                            self.pending_hicache_prefetch.extend(prefetch_ops);
+                            let (targets, periodic, splits) = self
+                                .plan_hybrid_checkpoints_for_prompt(
+                                    prompt_tokens,
+                                    bs,
+                                    m.cached_tokens,
+                                    &split_boundaries,
+                                );
+                            if let Some(ref mut hc) = self.hybrid_cache {
+                                touch_resident_ancestors(hc, &l2_peek.hashes, l2_total_blocks, bs);
+                                hc.insert_checkpoint(
+                                    boundary_hash,
+                                    m.cached_tokens,
+                                    HybridStateKind::GdnSlot(dst_slot),
+                                );
+                                hc.pin(boundary_hash);
+                            }
+                            self.kv_pool.attach_state_anchor(boundary_hash);
+                            self.sync_state_unit_evictions(true);
+                            self.prefix_cache_hits += 1;
+                            self.prefix_cache_hit_tokens += m.cached_tokens as u64;
+                            return Ok(AdmittedPrefixPlan {
+                                cached_tokens: m.cached_tokens,
+                                needs_gdn_reset: false,
+                                pending_gdn_restore: Some((dst_slot, boundary_hash)),
+                                checkpoint_targets: targets,
+                                periodic_checkpoints: periodic,
+                                split_checkpoints: splits,
+                            });
                         }
-                        self.kv_pool.attach_state_anchor(boundary_hash);
-                        self.sync_state_unit_evictions(true);
-                        self.prefix_cache_hits += 1;
-                        self.prefix_cache_hit_tokens += m.cached_tokens as u64;
-                        return Ok(AdmittedPrefixPlan {
-                            cached_tokens: m.cached_tokens,
-                            needs_gdn_reset: false,
-                            pending_gdn_restore: Some((dst_slot, boundary_hash)),
-                            checkpoint_targets: targets,
-                            periodic_checkpoints: periodic,
-                            split_checkpoints: splits,
-                        });
+                        if let Some(op) = promote_op
+                            && let Some(ref mut st) = self.l2_state_cache
+                        {
+                            st.rollback_promote(op.block_hash);
+                        }
+                        if !prefetch_ops.is_empty() {
+                            self.kv_pool.unpin_hicache_prefetch_ops(&prefetch_ops);
+                        }
+                        self.kv_pool.free_sequence(seq_id);
                     }
-                    for op in &mut prefetch_ops {
-                        op.dst_gdn_snapshot_slot = None;
-                    }
-                    self.pending_hicache_prefetch.extend(prefetch_ops);
-                    if let Some(ref mut hc) = self.hybrid_cache {
-                        hc.recycle_gdn_slot(dst_slot);
-                    }
-                    self.kv_pool.free_sequence(seq_id);
+                    self.recycle_gdn_slot_safe(dst_slot);
                 }
                 if let Some(ref mut st) = self.l2_state_cache {
                     st.set_protected_hash(None);
@@ -822,9 +924,7 @@ impl ContinuousScheduler {
                             split_checkpoints: splits,
                         });
                     }
-                    if let Some(ref mut hc) = self.hybrid_cache {
-                        hc.recycle_gdn_slot(dst_slot);
-                    }
+                    self.recycle_gdn_slot_safe(dst_slot);
                     self.kv_pool.free_sequence(seq_id);
                 } else if let Some(ref mut l2_st) = self.l2_state_cache {
                     l2_st.set_protected_hash(None);
@@ -915,12 +1015,13 @@ impl ContinuousScheduler {
         }
 
         if self.kv_pool.has_hicache() {
-            let (m, prefetch_ops) = self.register_kv_prefix_with_l2(
+            let (m, prefetch_ops) = self.register_kv_prefix_with_l2_atomic(
                 seq_id,
                 prompt_tokens,
                 images,
                 tenant,
                 usize::MAX,
+                false,
                 |_| None,
             )?;
             let _ = self.kv_pool.take_prefetch_ops();

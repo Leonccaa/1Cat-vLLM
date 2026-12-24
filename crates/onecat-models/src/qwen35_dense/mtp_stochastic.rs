@@ -130,4 +130,86 @@ impl Qwen35DenseRank {
         mtp.last_draft_dist = Some(dist);
         Ok(())
     }
+
+    /// Byte footprint per physical KV block of paged speculative draft KV (`DFlash2` or standalone `MTP`).
+    pub(crate) fn paged_draft_kv_bytes(&self) -> usize {
+        if let Some(ref df) = self.dflash2 {
+            return df.shared.paged_kv_bytes_per_block();
+        }
+        if let Some(ref mtp) = self.mtp {
+            let (data, scale) = self.mtp_kv_block_strides(mtp.shared.kv_codec);
+            return mtp.shared.kv.host_bytes_per_block(data, scale);
+        }
+        0
+    }
+
+    pub(crate) fn evict_paged_draft_kv_async(
+        &self,
+        block_id: usize,
+        dst_host_buf: onecat_ops::HostMutPtr,
+        dma_stream: OnecatStream,
+    ) -> Result<usize> {
+        if let Some(ref df) = self.dflash2 {
+            return df.shared.evict_paged_kv_block_to_host_async(
+                block_id,
+                dst_host_buf,
+                dma_stream,
+            );
+        }
+        if let Some(ref mtp) = self.mtp {
+            let (data, scale) = self.mtp_kv_block_strides(mtp.shared.kv_codec);
+            return mtp.shared.kv.evict_block_to_host_async(
+                block_id,
+                data,
+                scale,
+                dst_host_buf,
+                dma_stream,
+            );
+        }
+        Ok(0)
+    }
+
+    pub(crate) fn prefetch_paged_draft_kv_async(
+        &self,
+        src_host_buf: onecat_ops::HostPtr,
+        block_id: usize,
+        dma_stream: OnecatStream,
+    ) -> Result<usize> {
+        if let Some(ref df) = self.dflash2 {
+            return df.shared.prefetch_paged_kv_block_from_host_async(
+                src_host_buf,
+                block_id,
+                dma_stream,
+            );
+        }
+        if let Some(ref mtp) = self.mtp {
+            let (data, scale) = self.mtp_kv_block_strides(mtp.shared.kv_codec);
+            return mtp.shared.kv.prefetch_block_from_host_async(
+                src_host_buf,
+                block_id,
+                data,
+                scale,
+                dma_stream,
+            );
+        }
+        Ok(0)
+    }
+
+    #[inline]
+    fn mtp_kv_block_strides(&self, codec: onecat_ops::OnecatKvCodec) -> (usize, usize) {
+        let bs = self.shared.kv_arena.block_size as usize;
+        let kv_h = self.shared.kv_arena.local_kv_heads as usize;
+        let hd = self.shared.kv_arena.head_dim as usize;
+        let elem_x2 = match codec {
+            onecat_ops::OnecatKvCodec::ONECAT_KV_FP16 => 4,
+            _ => 2,
+        };
+        let data = (bs * kv_h * hd * elem_x2) / 2;
+        let scale = if codec == onecat_ops::OnecatKvCodec::ONECAT_KV_FP16 {
+            0
+        } else {
+            bs * kv_h * std::mem::size_of::<f32>()
+        };
+        (data, scale)
+    }
 }

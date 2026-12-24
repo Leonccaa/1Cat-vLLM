@@ -439,6 +439,7 @@ pub(super) struct RankInitReport {
     pub(super) gdn_host_bytes_per_slot: usize,
     pub(super) prefix_hicache_bytes_per_rank: usize,
     pub(super) l2_state_slots: usize,
+    pub(super) max_rows_after_saved_state: Option<usize>,
     pub(super) supports_embeddings: bool,
     pub(super) has_vision_tower: bool,
 }

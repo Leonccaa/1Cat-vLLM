@@ -680,7 +680,11 @@ pub fn render_prometheus_with_serve(
             m.requests_err.load(Ordering::Relaxed),
             m.served_prompt_tokens.load(Ordering::Relaxed),
             m.served_completion_tokens.load(Ordering::Relaxed),
-            m.prefix_cache_hit_rate(),
+            if stats.prefix_cache_lookups > 0 {
+                stats.prefix_cache_hits as f64 / stats.prefix_cache_lookups as f64
+            } else {
+                m.prefix_cache_hit_rate()
+            },
             ttft_sum_s,
             ttft_cnt,
             ttft_mean_s,

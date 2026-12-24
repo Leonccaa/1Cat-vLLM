@@ -213,18 +213,19 @@ pub(super) fn decode_ple_rows_serial(
     }
 }
 
-/// Decodes only the current request's needed PLE rows in parallel across up to `min(8, num_tokens / 16)`
-/// threads so cold page faults exploit concurrent NVMe queue depth without waiting for the full 20 GB table.
+/// Decodes only the current request's needed PLE rows in parallel across up to 8 threads
+/// (`min(8, total_rows / 64)`) so cold page faults exploit concurrent NVMe/NAS queue depth even
+/// on short multi-turn incremental prefills (`8..255` tokens).
 pub(super) fn decode_ple_rows_parallel(
     table: &[u8],
     row_offs: &[usize],
     row_dim: usize,
     fp8_lut: &[u16; 256],
     h_buf: &mut [u16],
-    num_tokens: usize,
+    _num_tokens: usize,
 ) {
     let total_rows = row_offs.len();
-    let workers = (num_tokens / 16).min(8);
+    let workers = (total_rows / 64).min(8);
     if total_rows == 0 || row_dim == 0 || workers <= 1 {
         decode_ple_rows_serial(table, row_offs, row_dim, fp8_lut, h_buf);
         return;

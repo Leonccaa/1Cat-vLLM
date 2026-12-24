@@ -19,8 +19,8 @@ pub use unified_radix as radix_cache;
 pub use backing::{BlockTierState, KvBackingStore};
 pub use block_pool::{PagedKvPool, PrefixMatch};
 pub use hicache::{
-    DEFAULT_HICACHE_MAX_BYTES, HICACHE_SKIP_KV_EVICT_L1_BLOCK, HiCacheEvictOp, HiCacheMetrics,
-    HiCachePrefetchOp, L2HostHiCache, PrefixL2Match,
+    DEFAULT_HICACHE_MAX_BYTES, HICACHE_DROP_GDN_ONLY_L1_BLOCK, HICACHE_SKIP_KV_EVICT_L1_BLOCK,
+    HiCacheEvictOp, HiCacheMetrics, HiCachePrefetchOp, L2HostHiCache, PrefixL2Match,
 };
 pub use pd_reserve::RemoteReserveResult;
 pub use prefix_state::{

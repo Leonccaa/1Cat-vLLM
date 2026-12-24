@@ -265,17 +265,13 @@ impl SparseCheckpointPolicy {
 /// Prompts under 1024 tokens quantize to 0 so tiny synthetic entries break ties strictly by LRU.
 #[inline]
 pub(crate) fn prefill_cost_units(rebuild_tokens: usize, is_fork: bool, hit_count: u32) -> f64 {
-    let k = (rebuild_tokens / 1024) as f64;
-    if k == 0.0 {
-        return if is_fork {
-            (hit_count.clamp(1, 32) as f64) * 0.5
-        } else {
-            0.0
-        };
+    let k = (rebuild_tokens as f64) / 1024.0;
+    if rebuild_tokens < 1024 && !is_fork {
+        return 0.0;
     }
-    let base = k + 0.004 * k * k;
+    let base = k.max(0.5) + 0.004 * k * k;
     if is_fork {
-        base * (1.0 + (hit_count.clamp(1, 16) as f64).ln())
+        base * (1.0 + (hit_count.clamp(1, 32) as f64).ln()) + (hit_count.clamp(1, 32) as f64) * 0.5
     } else {
         base
     }

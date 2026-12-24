@@ -454,7 +454,13 @@ impl ModelRunner for Qwen35DenseRank {
         self.spec_timer.take_last()
     }
 
-    crate::delegate_kv_arena_hicache!(shared.kv_arena);
+    crate::delegate_kv_arena_hicache!(
+        shared.kv_arena;
+        draft_bytes = |this| this.paged_draft_kv_bytes(),
+        draft_evict = |this, bid, dst, st| this.evict_paged_draft_kv_async(bid, dst, st),
+        draft_prefetch = |this, src, bid, st| this.prefetch_paged_draft_kv_async(src, bid, st),
+        extra_init = |_this, _sess, _stream| Ok(())
+    );
 
     #[inline]
     fn gdn_host_bytes_per_slot(&self) -> usize {
