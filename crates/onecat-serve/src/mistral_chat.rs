@@ -188,19 +188,36 @@ fn serialize_tool_arguments(val: &Value) -> String {
     }
 }
 
+fn is_system(msg: &TemplateMessage) -> bool {
+    matches!(msg.role.as_str(), "system" | "developer")
+}
+
+/// A message inside `[INST]`: the user's own words, or a system message sent after the first turn.
+fn push_user_text(out: &mut String, msg: &TemplateMessage) {
+    if is_system(msg) {
+        out.push_str("<system-reminder>\n");
+        out.push_str(&msg.content);
+        out.push_str("\n</system-reminder>");
+    } else {
+        out.push_str(&msg.content);
+    }
+}
+
 /// Renders chat messages in Mistral 5 (`NemoChonk`) Tekken `v15` wire format:
-/// `<s>` + `[SYSTEM_PROMPT]...[/SYSTEM_PROMPT]` blocks for all system/developer
-/// messages + optional `[AVAILABLE_TOOLS][...][/AVAILABLE_TOOLS]`
+/// `<s>` + `[SYSTEM_PROMPT]...[/SYSTEM_PROMPT]` blocks for the system/developer
+/// messages in front + optional `[AVAILABLE_TOOLS][...][/AVAILABLE_TOOLS]`
 /// + optional `[MODEL_SETTINGS]{"reasoning_effort": "..."}[/MODEL_SETTINGS]`
 /// + alternating `[INST]...[/INST]`, assistant (`[THINK]...[/THINK]` + content +
 ///   `[TOOL_CALLS]name[ARGS]{...}` + `</s>`), and `[TOOL_RESULTS]...[/TOOL_RESULTS]`.
 ///
-/// System/developer messages are folded into the leading system section in their
-/// original order, even when they appear mid-conversation or at the end of the
-/// request (as Anthropic clients such as Claude Code send them). Tekken v15 only
-/// treats `[SYSTEM_PROMPT]` as a prompt preamble; emitting it between turns or
+/// A later system/developer message (Anthropic clients such as Claude Code send
+/// reminders between turns and at the end of a request) is text of the user's
+/// side at its own place, as `<system-reminder>`. Tekken v15 only treats
+/// `[SYSTEM_PROMPT]` as a prompt preamble; emitting it between turns or
 /// immediately before generation causes NemoChonk to omit the `[TOOL_CALLS]`
-/// marker and leak raw `ToolName[ARGS]{...}` syntax as plain text.
+/// marker and leak raw `ToolName[ARGS]{...}` syntax as plain text. Moving the
+/// message into the preamble would change the prompt from its first tokens on:
+/// every new reminder would make the engine read the whole conversation again.
 ///
 /// Tekken v13 and later (v15 included) do not encode call ids: mistral-common's
 /// `InstructTokenizerV13` writes neither `[CALL_ID]` in a tool call nor `[CALL_ID]` /
@@ -214,24 +231,17 @@ pub(crate) fn render_mistral5_chat(
     let mut out = String::with_capacity(256);
     out.push_str("<s>");
 
-    // Hoisted system/developer messages appear first in the prompt, so return
-    // their input indices first; media extraction uses this order to match
-    // placeholders in the rendered text.
-    let mut system_messages = Vec::new();
-    let mut turns = Vec::with_capacity(messages.len());
-    let mut message_order = Vec::with_capacity(messages.len());
-    let mut turn_indices = Vec::with_capacity(messages.len());
-    for (idx, msg) in messages.iter().enumerate() {
-        if matches!(msg.role.as_str(), "system" | "developer") {
-            system_messages.push(msg);
-            message_order.push(idx);
-        } else {
-            turns.push(msg);
-            turn_indices.push(idx);
-        }
+    let leading = messages.iter().take_while(|m| is_system(m)).count();
+    // Media extraction matches the rendered placeholders by this order.
+    let mut message_order: Vec<usize> = (0..messages.len()).collect();
+    // Reminders behind an assistant message that is to be continued go in front of it.
+    if !opts.add_generation_prompt
+        && let Some(last) = messages.iter().rposition(|m| !is_system(m))
+        && messages[last].role == "assistant"
+    {
+        message_order[last..].rotate_left(1);
     }
-    message_order.extend(turn_indices);
-    for msg in system_messages {
+    for msg in &messages[..leading] {
         out.push_str("[SYSTEM_PROMPT]");
         out.push_str(&msg.content);
         out.push_str("[/SYSTEM_PROMPT]");
@@ -251,20 +261,25 @@ pub(crate) fn render_mistral5_chat(
         out.push_str("\"}[/MODEL_SETTINGS]");
     }
 
+    let turns: Vec<&TemplateMessage> = message_order[leading..]
+        .iter()
+        .map(|&i| &messages[i])
+        .collect();
     let mut pos = 0usize;
     while pos < turns.len() {
         let msg = turns[pos];
         let is_last = pos + 1 == turns.len();
         match msg.role.as_str() {
-            "user" => {
-                let mut content = msg.content.clone();
-                while pos + 1 < turns.len() && turns[pos + 1].role == "user" {
-                    pos += 1;
-                    content.push_str("\n\n");
-                    content.push_str(&turns[pos].content);
-                }
+            "user" | "system" | "developer" => {
                 out.push_str("[INST]");
-                out.push_str(&content);
+                push_user_text(&mut out, msg);
+                while let Some(&next) = turns.get(pos + 1)
+                    && (next.role == "user" || is_system(next))
+                {
+                    pos += 1;
+                    out.push_str("\n\n");
+                    push_user_text(&mut out, next);
+                }
                 out.push_str("[/INST]");
             }
             "assistant" => {
@@ -311,8 +326,9 @@ pub(crate) fn render_mistral5_chat(
 mod tests {
     use super::*;
     use crate::chat_template::{
-        ChatTemplateRenderer, MediaPart, TemplateFamily, TemplateFunctionCall, TemplateToolCall,
-        VISION_PLACEHOLDER, VisionPixelBounds, detect_implicit_thinking, parse_image_url,
+        ChatTemplateRenderer, MediaPart, RenderedPrompt, TemplateFamily, TemplateFunctionCall,
+        TemplateToolCall, VISION_PLACEHOLDER, VisionPixelBounds, detect_implicit_thinking,
+        parse_image_url,
     };
     use crate::sampling_defaults::{
         ThinkingBudgetMask, find_close_think_token_for_family, find_open_think_token_for_family,
@@ -503,135 +519,147 @@ mod tests {
         assert_eq!(serialize_tool_arguments(&json!({"a": 1})), "{\"a\": 1}");
     }
 
-    #[test]
-    fn mistral5_folds_mid_and_trailing_system_messages_into_leading_prompt() {
-        let renderer =
-            ChatTemplateRenderer::from_template_str(None, "<s>", "</s>", TemplateFamily::Mistral5);
-        let tools = vec![json!({"name": "get_weather", "parameters": {}})];
+    /// Renders without the reasoning settings, which are not what these tests are about.
+    fn render_plain(msgs: &[TemplateMessage], add_generation_prompt: bool) -> RenderedPrompt {
+        ChatTemplateRenderer::from_template_str(None, "<s>", "</s>", TemplateFamily::Mistral5)
+            .render(
+                msgs,
+                &RenderOptions {
+                    add_generation_prompt,
+                    enable_thinking: Some(false),
+                    ..Default::default()
+                },
+            )
+    }
 
-        let mut assistant_call = TemplateMessage::simple("assistant", "");
-        assistant_call.tool_calls = Some(vec![TemplateToolCall {
-            id: "call_1".to_string(),
+    fn tool_call(id: &str, city: &str) -> TemplateMessage {
+        let mut msg = TemplateMessage::simple("assistant", "");
+        msg.tool_calls = Some(vec![TemplateToolCall {
+            id: id.to_string(),
             kind: "function".to_string(),
             function: TemplateFunctionCall {
                 name: "get_weather".to_string(),
-                arguments: json!({"city": "Paris"}),
+                arguments: json!({"city": city}),
             },
         }]);
-        let mut tool_result = TemplateMessage::simple("tool", "{\"temp_c\":18}");
-        tool_result.tool_call_id = Some("call_1".to_string());
+        msg
+    }
 
+    #[test]
+    fn mistral5_keeps_later_system_messages_in_place_as_user_text() {
+        let msg = TemplateMessage::simple;
         let msgs = vec![
-            TemplateMessage::simple("system", "base"),
-            TemplateMessage::simple("user", "Weather?"),
-            assistant_call,
-            tool_result,
-            TemplateMessage::simple("user", "Umbrella?"),
-            TemplateMessage::simple("system", "style reminder"),
-            TemplateMessage::simple("developer", "later reminder"),
+            msg("system", "base"),
+            msg("developer", "rules"),
+            msg("user", "Weather?"),
+            tool_call("call_1", "Paris"),
+            msg("tool", "{\"temp_c\":18}"),
+            msg("system", "after a result"),
+            msg("assistant", "18 degrees."),
+            msg("user", "Umbrella?"),
+            msg("system", "style reminder"),
+            msg("developer", "later reminder"),
         ];
-        let rendered = renderer.render(
-            &msgs,
-            &RenderOptions {
-                add_generation_prompt: true,
-                enable_thinking: Some(false),
-                tools: Some(&tools),
-                ..Default::default()
-            },
-        );
+        let text = render_plain(&msgs, true).text;
         assert_eq!(
-            rendered.text,
-            "<s>[SYSTEM_PROMPT]base[/SYSTEM_PROMPT][SYSTEM_PROMPT]style reminder[/SYSTEM_PROMPT][SYSTEM_PROMPT]later reminder[/SYSTEM_PROMPT][AVAILABLE_TOOLS][{\"type\": \"function\", \"function\": {\"name\": \"get_weather\", \"description\": \"\", \"parameters\": {}}}][/AVAILABLE_TOOLS][INST]Weather?[/INST][TOOL_CALLS]get_weather[ARGS]{\"city\": \"Paris\"}</s>[TOOL_RESULTS]{\"temp_c\":18}[/TOOL_RESULTS][INST]Umbrella?[/INST]"
+            text,
+            "<s>[SYSTEM_PROMPT]base[/SYSTEM_PROMPT][SYSTEM_PROMPT]rules[/SYSTEM_PROMPT][INST]Weather?[/INST][TOOL_CALLS]get_weather[ARGS]{\"city\": \"Paris\"}</s>[TOOL_RESULTS]{\"temp_c\":18}[/TOOL_RESULTS][INST]<system-reminder>\nafter a result\n</system-reminder>[/INST]18 degrees.</s>[INST]Umbrella?\n\n<system-reminder>\nstyle reminder\n</system-reminder>\n\n<system-reminder>\nlater reminder\n</system-reminder>[/INST]"
         );
-        let first_inst = rendered
-            .text
-            .find("[INST]")
-            .expect("rendered prompt has turns");
-        assert!(!rendered.text[first_inst..].contains("[SYSTEM_PROMPT]"));
+        // Tekken v15 knows system blocks only as the prompt's preamble.
+        let turns = text.find("[INST]").expect("rendered prompt has turns");
+        assert!(!text[turns..].contains("[SYSTEM_PROMPT]"));
 
-        // System messages between consecutive users are folded out before user merging.
-        let merge_msgs = vec![
-            TemplateMessage::simple("user", "u1"),
-            TemplateMessage::simple("system", "mid reminder"),
-            TemplateMessage::simple("user", "u2"),
+        // Between two user messages, and as the only system message of a request.
+        let merged = [msg("user", "u1"), msg("system", "mid"), msg("user", "u2")];
+        assert_eq!(
+            render_plain(&merged, true).text,
+            "<s>[INST]u1\n\n<system-reminder>\nmid\n</system-reminder>\n\nu2[/INST]"
+        );
+    }
+
+    #[test]
+    fn mistral5_agent_turns_with_reminders_only_append_to_the_prompt() {
+        // As Claude Code sends them: every turn adds an answer, a tool result and a reminder.
+        let mut msgs = vec![
+            TemplateMessage::simple("system", "You are a coding agent."),
+            TemplateMessage::simple("user", "Weather in all cities?"),
+            TemplateMessage::simple("system", "reminder 0"),
         ];
-        let merged = renderer.render(
-            &merge_msgs,
-            &RenderOptions {
-                add_generation_prompt: true,
-                enable_thinking: Some(false),
-                ..Default::default()
-            },
-        );
-        assert_eq!(
-            merged.text,
-            "<s>[SYSTEM_PROMPT]mid reminder[/SYSTEM_PROMPT][INST]u1\n\nu2[/INST]"
-        );
+        let mut before = render_plain(&msgs, true).text;
+        for turn in 1..=4 {
+            msgs.push(tool_call(&format!("call_{turn}"), "Paris"));
+            msgs.push(TemplateMessage::simple("tool", format!("result {turn}")));
+            msgs.push(TemplateMessage::simple(
+                "system",
+                format!("reminder {turn}"),
+            ));
+            let now = render_plain(&msgs, true).text;
+            assert!(
+                now.starts_with(&before),
+                "turn {turn} changed the prompt the engine has cached:\n{before}\n{now}"
+            );
+            assert!(now.ends_with(&format!(
+                "[INST]<system-reminder>\nreminder {turn}\n</system-reminder>[/INST]"
+            )));
+            before = now;
+        }
+    }
 
-        // A trailing system message must not close an assistant prefill.
-        let prefill_msgs = vec![
+    #[test]
+    fn mistral5_trailing_system_message_does_not_close_an_assistant_prefill() {
+        let msgs = [
             TemplateMessage::simple("user", "Solve"),
             TemplateMessage::simple("assistant", "[THINK]Step 1"),
             TemplateMessage::simple("system", "trailing reminder"),
         ];
-        let prefill = renderer.render(
-            &prefill_msgs,
-            &RenderOptions {
-                add_generation_prompt: false,
-                enable_thinking: Some(false),
-                ..Default::default()
-            },
-        );
+        let prefill = render_plain(&msgs, false);
         assert_eq!(
             prefill.text,
-            "<s>[SYSTEM_PROMPT]trailing reminder[/SYSTEM_PROMPT][INST]Solve[/INST][THINK]Step 1"
+            "<s>[INST]Solve\n\n<system-reminder>\ntrailing reminder\n</system-reminder>[/INST][THINK]Step 1"
         );
         assert!(prefill.implicit_thinking);
+        assert_eq!(prefill.message_order.as_deref(), Some(&[0, 2, 1][..]));
     }
 
     #[test]
-    fn mistral5_hoisted_system_media_follows_rendered_order() {
-        let renderer =
-            ChatTemplateRenderer::from_template_str(None, "<s>", "</s>", TemplateFamily::Mistral5);
-        let mut user = TemplateMessage::simple("user", format!("A:{VISION_PLACEHOLDER}"));
-        user.media.push(MediaPart::Image {
-            part: parse_image_url("https://example.com/a.png"),
-            bounds: VisionPixelBounds::default(),
-        });
-        let mut system = TemplateMessage::simple("system", format!("S:{VISION_PLACEHOLDER}"));
-        system.media.push(MediaPart::Image {
-            part: parse_image_url("https://example.com/b.png"),
-            bounds: VisionPixelBounds::default(),
-        });
+    fn mistral5_media_of_system_messages_follow_the_rendered_order() {
+        let with_image = |role: &str, text: &str, url: &str| {
+            let mut msg = TemplateMessage::simple(role, format!("{text}:{VISION_PLACEHOLDER}"));
+            msg.media.push(MediaPart::Image {
+                part: parse_image_url(url),
+                bounds: VisionPixelBounds::default(),
+            });
+            msg
+        };
+        let (a, b) = ("https://example.com/a.png", "https://example.com/b.png");
+        let urls = |msgs: &[TemplateMessage], rendered: &RenderedPrompt| -> Vec<String> {
+            collect_message_media_ordered(msgs, rendered.message_order.as_deref())
+                .iter()
+                .map(|m| match m {
+                    MediaPart::Image { part, .. } => part.url.clone().unwrap_or_default(),
+                    other => panic!("expected an image, got {other:?}"),
+                })
+                .collect()
+        };
 
-        let msgs = vec![user, system];
-        let rendered = renderer.render(
-            &msgs,
-            &RenderOptions {
-                enable_thinking: Some(false),
-                ..Default::default()
-            },
-        );
+        let msgs = [with_image("user", "A", a), with_image("system", "S", b)];
+        let rendered = render_plain(&msgs, true);
         assert_eq!(
             rendered.text,
             format!(
-                "<s>[SYSTEM_PROMPT]S:{VISION_PLACEHOLDER}[/SYSTEM_PROMPT][INST]A:{VISION_PLACEHOLDER}[/INST]"
+                "<s>[INST]A:{VISION_PLACEHOLDER}\n\n<system-reminder>\nS:{VISION_PLACEHOLDER}\n</system-reminder>[/INST]"
             )
         );
-        assert_eq!(
-            rendered.message_order.as_deref(),
-            Some(&[1usize, 0usize][..])
-        );
+        assert_eq!(urls(&msgs, &rendered), [a, b]);
 
-        let media = collect_message_media_ordered(&msgs, rendered.message_order.as_deref());
-        assert_eq!(media.len(), 2);
-        match (&media[0], &media[1]) {
-            (MediaPart::Image { part: p0, .. }, MediaPart::Image { part: p1, .. }) => {
-                assert_eq!(p0.url.as_deref(), Some("https://example.com/b.png"));
-                assert_eq!(p1.url.as_deref(), Some("https://example.com/a.png"));
-            }
-            other => panic!("expected two ordered images, got {other:?}"),
-        }
+        // In front of a prefill the reminder's picture comes first, as its text does.
+        let msgs = [
+            with_image("assistant", "A", a),
+            with_image("system", "S", b),
+        ];
+        let rendered = render_plain(&msgs, false);
+        assert!(rendered.text.find("S:") < rendered.text.find("A:"));
+        assert_eq!(urls(&msgs, &rendered), [b, a]);
     }
 
     #[test]
