@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: LicenseRef-MITNC-1.0
 // Copyright (c) 2025-2026 1CatAI and contributors
 // 1Cat-vLLM 2.3.0 — L2 Native SM70 MXFP4/NVFP4 Non-Gated Clamped-ReLU^2
-// 2-Matrix LatentMoE Kernels (Decode/Verify HMMA884 + Prefill BM64 HMMA884).
+// 2-Matrix LatentMoE Kernels (Decode/Verify HMMA884 + Prefill BM128 HMMA884).
 //
 // Exact computation per token t and routed slot k in [0..top_k):
 //   e = expert_ids[t, k],  w = expert_weights[t, k]
@@ -394,332 +394,7 @@ void moe_latent_qpn_decode_gemm_kernel(
 }
 
 // ============================================================================
-// 3. Prefill Adaptive-MB BM=64 BN=128 BK=64 Volta HMMA884 QPN Kernel (M > 16)
-//    - 128 threads (4 warps, 1 N-tile/warp), 4 CTAs/SM, <= 128 regs, lmem == 0B.
-//    - IsW1 == true : gathers x[perm[pos] / topk], runs 2-pass FP32 SMEM
-//      epilogue (reusing As[] with 0 extra SMEM) fusing apply_clamped_relu2
-//      directly into sorted half inter_sorted[pos, I] (0 extra launches!).
-//    - IsW1 == false: reads inter_sorted[pos, I], writes coalesced 128-bit
-//      half down_sorted[pos, H].
-// ============================================================================
-
-template <bool IsW1, bool IsNvfp4>
-__global__ __launch_bounds__(128, 4) void moe_latent_pf_bm64_kernel(
-    const uint8_t* __restrict__ qcodes, const uint8_t* __restrict__ qscales,
-    const float* __restrict__ gscales, const half* __restrict__ src_act,
-    half* __restrict__ dst_out, const int32_t* __restrict__ perm,
-    const int32_t* __restrict__ gids, const int32_t* __restrict__ goff,
-    const int32_t* __restrict__ tile_grp, const int32_t* __restrict__ tile_base,
-    const int32_t* __restrict__ tile_cnt, int N, int K, int topk,
-    float clamp_limit) {
-  constexpr int BM = 64;
-  constexpr int WN = 4;
-  constexpr int THREADS = 128;
-  constexpr int AS_STRIDE = 72;
-
-  const int t_idx = static_cast<int>(blockIdx.y);
-  if (t_idx >= *tile_cnt) return;
-  const int grp = tile_grp[t_idx];
-  const int base = tile_base[t_idx];
-  const int beg = goff[grp];
-  const int rows = min(BM, goff[grp + 1] - beg - base);
-  if (rows <= 0) return;
-  const int e = gids[grp];
-
-  const int tid = static_cast<int>(threadIdx.x);
-  const int lane = tid & 31;
-  const int wn = tid >> 5;
-  const int n_tiles = N >> 5;
-  const int bx_n = static_cast<int>(blockIdx.x);
-  const int tn = bx_n * WN + wn;
-  const bool valid = (tn < n_tiles);
-  const int safe_tn = valid ? tn : 0;
-
-  __shared__ __align__(16) half As[2][BM][AS_STRIDE];
-  __shared__ const half* xrows[BM];
-  __shared__ int32_t s_meta[3];
-  static_assert(32 * 132 * sizeof(float) <= sizeof(As),
-                "FP32 32-row epilogue scratch must fit in As");
-  static_assert(64 * 136 * sizeof(half) <= sizeof(As),
-                "FP16 64-row epilogue scratch must fit in As");
-
-  if (tid == 0) {
-    s_meta[0] = beg + base;
-    s_meta[1] = rows;
-    s_meta[2] = e;
-  }
-  if (tid < BM) {
-    if (tid < rows) {
-      const int pos = beg + base + tid;
-      xrows[tid] =
-          IsW1 ? (src_act +
-                  static_cast<size_t>(fast_div_topk(perm[pos], topk)) * K)
-               : (src_act + static_cast<size_t>(pos) * K);
-    } else {
-      xrows[tid] = nullptr;
-    }
-  }
-  __syncthreads();
-
-  {
-    const int ac = (tid & 7) << 3;
-    const int ar0 = tid >> 3;
-#pragma unroll
-    for (int v = 0; v < 4; ++v) {
-      const int ar = ar0 + v * 16;
-      const half* p = xrows[ar];
-      *reinterpret_cast<uint4*>(&As[0][ar][ac]) =
-          (p != nullptr) ? __ldg(reinterpret_cast<const uint4*>(p + ac))
-                         : make_uint4(0u, 0u, 0u, 0u);
-    }
-  }
-
-  const int r = (lane & 3) + ((lane & 16) ? 4 : 0);
-  const size_t w_row =
-      static_cast<size_t>(e) * static_cast<size_t>(n_tiles) + safe_tn;
-  const uint2* cb = reinterpret_cast<const uint2*>(qcodes) +
-                    w_row * static_cast<size_t>(K >> 4) * 32u + lane;
-  const uint8_t* sb =
-      qscales +
-      w_row * static_cast<size_t>(IsNvfp4 ? (K >> 4) : (K >> 5)) * 32u + lane;
-  __syncthreads();
-
-  float c0[8][8];
-#pragma unroll
-  for (int m = 0; m < 8; ++m) {
-#pragma unroll
-    for (int i = 0; i < 8; ++i) c0[m][i] = 0.0f;
-  }
-
-  const int n_ksteps = K >> 6;
-
-  auto run_sub = [&](const half* as_p, uint32_t qword, half2 sca, auto mb_tag) {
-    constexpr int AMB = decltype(mb_tag)::value;
-    half2 b0, b1, b2, b3;
-    qpn_dequant8_tm(qword, sca, b0, b1, b2, b3);
-    const uint32_t u0 = *reinterpret_cast<const uint32_t*>(&b0);
-    const uint32_t u1 = *reinterpret_cast<const uint32_t*>(&b1);
-    const uint32_t u2 = *reinterpret_cast<const uint32_t*>(&b2);
-    const uint32_t u3 = *reinterpret_cast<const uint32_t*>(&b3);
-#pragma unroll
-    for (int mb = 0; mb < AMB; ++mb) {
-      const uint4 av =
-          *reinterpret_cast<const uint4*>(as_p + mb * 8 * AS_STRIDE);
-      ONECAT_QPN_MMA_8N8K4(c0[mb], av.x, av.y, u0, u1);
-      ONECAT_QPN_MMA_8N8K4(c0[mb], av.z, av.w, u2, u3);
-    }
-  };
-
-  auto run_kloop = [&](auto mb_tag) {
-    int cur = 0;
-    uint2 qa0 = valid ? __ldcs(cb) : make_uint2(0u, 0u);
-    uint8_t sa0 = valid ? __ldg(sb) : 0u;
-    for (int ks = 0; ks < n_ksteps; ++ks) {
-      const bool has_nxt = (ks + 1 < n_ksteps);
-      const int nxt_b = cur ^ 1;
-      const int ac = (tid & 7) << 3;
-      const int ar0 = tid >> 3;
-
-      if (has_nxt) {
-        constexpr int AMB = decltype(mb_tag)::value;
-        const int nk = (ks + 1) << 6;
-        const half* p0 = xrows[ar0];
-        *reinterpret_cast<uint4*>(&As[nxt_b][ar0][ac]) =
-            (p0 != nullptr) ? __ldg(reinterpret_cast<const uint4*>(p0 + nk + ac))
-                            : make_uint4(0u, 0u, 0u, 0u);
-        if constexpr (AMB > 2) {
-          const half* p1 = xrows[ar0 + 16];
-          *reinterpret_cast<uint4*>(&As[nxt_b][ar0 + 16][ac]) =
-              (p1 != nullptr)
-                  ? __ldg(reinterpret_cast<const uint4*>(p1 + nk + ac))
-                  : make_uint4(0u, 0u, 0u, 0u);
-        }
-      }
-
-      if (valid) {
-        const half2 sca0 = IsNvfp4 ? fp8_e4m3_to_half2_pow7_dup(sa0)
-                                   : qpn_e8m0_to_half2(sa0);
-        const uint2 qa1 = __ldcs(cb + 32);
-        const uint8_t sa1 = IsNvfp4 ? __ldg(sb + 32) : 0u;
-        const half* as0 = &As[cur][r][0];
-        run_sub(as0, qa0.x, sca0, mb_tag);
-        run_sub(as0 + 8, qa0.y, sca0, mb_tag);
-        qa0 = __ldcs(cb + 64);
-        sa0 = __ldg(sb + (IsNvfp4 ? 64 : 32));
-        const half2 sca1 =
-            IsNvfp4 ? fp8_e4m3_to_half2_pow7_dup(sa1) : sca0;
-        run_sub(as0 + 16, qa1.x, sca1, mb_tag);
-        run_sub(as0 + 24, qa1.y, sca1, mb_tag);
-      }
-
-      if (has_nxt) {
-        constexpr int AMB = decltype(mb_tag)::value;
-        const int nk = (ks + 1) << 6;
-        if constexpr (AMB > 4) {
-          const half* p2 = xrows[ar0 + 32];
-          *reinterpret_cast<uint4*>(&As[nxt_b][ar0 + 32][ac]) =
-              (p2 != nullptr)
-                  ? __ldg(reinterpret_cast<const uint4*>(p2 + nk + ac))
-                  : make_uint4(0u, 0u, 0u, 0u);
-        }
-        if constexpr (AMB > 6) {
-          const half* p3 = xrows[ar0 + 48];
-          *reinterpret_cast<uint4*>(&As[nxt_b][ar0 + 48][ac]) =
-              (p3 != nullptr)
-                  ? __ldg(reinterpret_cast<const uint4*>(p3 + nk + ac))
-                  : make_uint4(0u, 0u, 0u, 0u);
-        }
-      }
-
-      if (valid) {
-        const half2 sca0 = IsNvfp4 ? fp8_e4m3_to_half2_pow7_dup(sa0)
-                                   : qpn_e8m0_to_half2(sa0);
-        const uint2 qa1 = __ldcs(cb + 96);
-        const uint8_t sa1 = IsNvfp4 ? __ldg(sb + 96) : 0u;
-        const half* as1 = &As[cur][r][32];
-        run_sub(as1, qa0.x, sca0, mb_tag);
-        run_sub(as1 + 8, qa0.y, sca0, mb_tag);
-        if (has_nxt) {
-          qa0 = __ldcs(cb + 128);
-          sa0 = __ldg(sb + (IsNvfp4 ? 128 : 64));
-        }
-        const half2 sca1 =
-            IsNvfp4 ? fp8_e4m3_to_half2_pow7_dup(sa1) : sca0;
-        run_sub(as1 + 16, qa1.x, sca1, mb_tag);
-        run_sub(as1 + 24, qa1.y, sca1, mb_tag);
-      }
-      cb += 128;
-      sb += (IsNvfp4 ? 128 : 64);
-      if (has_nxt) {
-        __syncthreads();
-        cur = nxt_b;
-      }
-    }
-  };
-
-  if (rows > 48) {
-    run_kloop(std::integral_constant<int, 8>{});
-  } else if (rows > 32) {
-    run_kloop(std::integral_constant<int, 6>{});
-  } else if (rows > 16) {
-    run_kloop(std::integral_constant<int, 4>{});
-  } else if (rows > 8) {
-    run_kloop(std::integral_constant<int, 2>{});
-  } else {
-    run_kloop(std::integral_constant<int, 1>{});
-  }
-
-  const int beg_base_ep = s_meta[0];
-  const int rows_ep = s_meta[1];
-  const int e_ep = s_meta[2];
-  const int qp_ep = (lane >> 2) & 3;
-  const int wn_ep = tid >> 5;
-  const float ep_sc = ep_scale_for_expert<IsNvfp4>(gscales, e_ep);
-  const int row_a = (lane & 1) + ((lane & 16) ? 4 : 0);
-  const int col_a = (lane & 2);
-  const int bn_base = bx_n * 128;
-
-  if constexpr (IsW1) {
-    // 2-pass FP32 SMEM epilogue: stages 32 rows at a time in full FP32 inside
-    // As[] so `apply_clamped_relu2` runs without holding all 64 accumulators
-    // live across `tanhf` (keeps regs <= 128, lmem == 0B, zero extra launch!).
-    constexpr int CS_F32_STRIDE = 132;
-    float* cs_f32 = reinterpret_cast<float*>(&As[0][0][0]);
-    const int c_loc = wn_ep * 32 + qp_ep * 8;
-    const int ac = lane * 4;
-
-    auto flush_w1_half = [&](auto mb_base_tag, int row_base, int pass_rows) {
-      constexpr int MB_BASE = decltype(mb_base_tag)::value;
-      __syncthreads();
-      if (valid) {
-#pragma unroll
-        for (int mbl = 0; mbl < 4; ++mbl) {
-          const int mb = MB_BASE + mbl;
-          const int r0 = mbl * 8 + row_a;
-          const int r2 = r0 + 2;
-          if (r0 < pass_rows) {
-            float* dst = cs_f32 + r0 * CS_F32_STRIDE + c_loc;
-            *reinterpret_cast<float2*>(dst + col_a) =
-                make_float2(c0[mb][0] * ep_sc, c0[mb][1] * ep_sc);
-            *reinterpret_cast<float2*>(dst + col_a + 4) =
-                make_float2(c0[mb][4] * ep_sc, c0[mb][5] * ep_sc);
-          }
-          if (r2 < pass_rows) {
-            float* dst = cs_f32 + r2 * CS_F32_STRIDE + c_loc;
-            *reinterpret_cast<float2*>(dst + col_a) =
-                make_float2(c0[mb][2] * ep_sc, c0[mb][3] * ep_sc);
-            *reinterpret_cast<float2*>(dst + col_a + 4) =
-                make_float2(c0[mb][6] * ep_sc, c0[mb][7] * ep_sc);
-          }
-        }
-      }
-      __syncthreads();
-      if (bn_base + ac < N) {
-        for (int ar = wn_ep; ar < pass_rows; ar += WN) {
-          const float4 v = *reinterpret_cast<const float4*>(
-              cs_f32 + ar * CS_F32_STRIDE + ac);
-          const half2 h01 =
-              __floats2half2_rn(apply_clamped_relu2(v.x, clamp_limit),
-                                apply_clamped_relu2(v.y, clamp_limit));
-          const half2 h23 =
-              __floats2half2_rn(apply_clamped_relu2(v.z, clamp_limit),
-                                apply_clamped_relu2(v.w, clamp_limit));
-          const uint2 packed =
-              make_uint2(*reinterpret_cast<const uint32_t*>(&h01),
-                         *reinterpret_cast<const uint32_t*>(&h23));
-          *reinterpret_cast<uint2*>(
-              dst_out + static_cast<size_t>(beg_base_ep + row_base + ar) * N +
-              bn_base + ac) = packed;
-        }
-      }
-    };
-
-    flush_w1_half(std::integral_constant<int, 0>{}, 0, min(32, rows_ep));
-    if (rows_ep > 32) {
-      flush_w1_half(std::integral_constant<int, 4>{}, 32, rows_ep - 32);
-    }
-  } else {
-    constexpr int CS_STRIDE = 136;
-    __syncthreads();
-    half* cs = &As[0][0][0];
-    if (valid) {
-      const int c_loc = wn_ep * 32 + qp_ep * 8;
-#pragma unroll
-      for (int mb = 0; mb < 8; ++mb) {
-        const int r0 = mb * 8 + row_a;
-        const int r2 = r0 + 2;
-        if (r0 < rows_ep) {
-          half* dst = cs + r0 * CS_STRIDE + c_loc;
-          *reinterpret_cast<half2*>(dst + col_a) =
-              __floats2half2_rn(c0[mb][0] * ep_sc, c0[mb][1] * ep_sc);
-          *reinterpret_cast<half2*>(dst + col_a + 4) =
-              __floats2half2_rn(c0[mb][4] * ep_sc, c0[mb][5] * ep_sc);
-        }
-        if (r2 < rows_ep) {
-          half* dst = cs + r2 * CS_STRIDE + c_loc;
-          *reinterpret_cast<half2*>(dst + col_a) =
-              __floats2half2_rn(c0[mb][2] * ep_sc, c0[mb][3] * ep_sc);
-          *reinterpret_cast<half2*>(dst + col_a + 4) =
-              __floats2half2_rn(c0[mb][6] * ep_sc, c0[mb][7] * ep_sc);
-        }
-      }
-    }
-    __syncthreads();
-    const int n_vecs = rows_ep * 16;
-    for (int idx = tid; idx < n_vecs; idx += THREADS) {
-      const int ar = idx >> 4;
-      const int ac = (idx & 15) * 8;
-      if (bn_base + ac < N) {
-        *reinterpret_cast<uint4*>(
-            dst_out + static_cast<size_t>(beg_base_ep + ar) * N + bn_base +
-            ac) = *reinterpret_cast<const uint4*>(cs + ar * CS_STRIDE + ac);
-      }
-    }
-  }
-}
-
-// ============================================================================
-// 4. Deterministic Weighted Route-Sum (Zero Atomics, FP16 or FP32 Output)
+// 3. Deterministic Weighted Route-Sum (Zero Atomics, FP16 or FP32 Output)
 // ============================================================================
 
 // High-parallelism decode route-sum (`grid=(H/32, M)`, 32t = 1 warp/CTA):
@@ -851,7 +526,7 @@ __global__ __launch_bounds__(64, 8) void moe_latent_route_sum_prefill_kernel(
 }
 
 // ============================================================================
-// 5. Exact Workspace Sizing & Chunked Host Dispatcher
+// 4. Exact Workspace Sizing & Chunked Host Dispatcher
 // ============================================================================
 
 inline size_t latent_chunk_workspace_bytes(int M, int E, int top_k, int H,
@@ -883,9 +558,9 @@ inline size_t latent_chunk_workspace_bytes(int M, int E, int top_k, int H,
       align_up_size(static_cast<size_t>(E) * sizeof(int32_t), 256u);
   const size_t cursors_bytes = counts_bytes;
   const size_t inv_perm_bytes = perm_bytes;
-  const size_t mt64 = (S + 63u) / 64u + ngroups_max;
+  const size_t max_tiles = (S + 127u) / 128u + ngroups_max;
   const size_t mtile_bytes =
-      2u * align_up_size(mt64 * sizeof(int32_t), 256u) + 256u;
+      2u * align_up_size(max_tiles * sizeof(int32_t), 256u) + 256u;
   return inter_bytes + down_bytes + counts_bytes + cursors_bytes + gids_bytes +
          goff_bytes + perm_bytes + inv_perm_bytes + mtile_bytes;
 }
@@ -897,28 +572,16 @@ inline bool latent_chunk_grid_ok(int M, int E, int top_k) {
   if (M <= kDecodeMaxTokens) {
     return ngroups_max <= 65535u;
   }
-  const size_t mt64 = (S + 63u) / 64u + ngroups_max;
-  return mt64 <= 65535u;
+  const size_t max_tiles = (S + 127u) / 128u + ngroups_max;
+  return max_tiles <= 65535u;
 }
 
-template <bool IsW1, bool IsNvfp4>
-inline void ensure_pf_bm64_max_smem() {
-  static std::atomic<uint32_t> carve_mask{0u};
-  int cur_dev = 0;
-  (void)cudaGetDevice(&cur_dev);
-  const uint32_t dbit =
-      (cur_dev >= 0 && cur_dev < 32) ? (1u << cur_dev) : 0u;
-  if (dbit == 0u ||
-      (carve_mask.load(std::memory_order_relaxed) & dbit) == 0u) {
-    (void)cudaFuncSetAttribute(moe_latent_pf_bm64_kernel<IsW1, IsNvfp4>,
-                               cudaFuncAttributePreferredSharedMemoryCarveout,
-                               cudaSharedmemCarveoutMaxShared);
-    if (dbit != 0u) carve_mask.fetch_or(dbit, std::memory_order_relaxed);
-  }
-}
+// Two blocks of the prompt kernel hold 64 of the 96 KiB an SM can share. The
+// rest serves it better as cache, so it asks for 60%, not for the maximum.
+constexpr int kPrefillSharedPercent = 60;
 
 template <bool IsW1, bool IsNvfp4>
-inline void ensure_pf_bm128_max_smem() {
+inline void ensure_pf_bm128_smem() {
   static std::atomic<uint32_t> carve_mask{0u};
   int cur_dev = 0;
   (void)cudaGetDevice(&cur_dev);
@@ -928,7 +591,7 @@ inline void ensure_pf_bm128_max_smem() {
       (carve_mask.load(std::memory_order_relaxed) & dbit) == 0u) {
     (void)cudaFuncSetAttribute(moe_latent_pf_bm128_kernel<IsW1, IsNvfp4>,
                                cudaFuncAttributePreferredSharedMemoryCarveout,
-                               cudaSharedmemCarveoutMaxShared);
+                               kPrefillSharedPercent);
     if (dbit != 0u) carve_mask.fetch_or(dbit, std::memory_order_relaxed);
   }
 }
@@ -1083,8 +746,9 @@ OnecatStatus moe_latent_run_chunk(
     return check_kernel_launch("moe_latent_route_sum_decode_kernel");
   }
 
-  // Prefill path (M > 16): wide planner + BM64xBN128xBK64 Volta HMMA884
-  // with fused clamped-ReLU^2 W1 epilogue + zero-atomic route-sum.
+  // Prefill path (M > kDecodeMaxTokens): wide planner + tiles of up to 128
+  // tokens of one expert (Volta HMMA884, fused clamped-ReLU^2 W1 epilogue) +
+  // zero-atomic route-sum.
   const size_t e_bytes =
       align_up_size(static_cast<size_t>(E) * sizeof(int32_t), 256u);
   auto* counts = reinterpret_cast<int32_t*>(ws + off);
@@ -1094,9 +758,9 @@ OnecatStatus moe_latent_run_chunk(
   auto* inv_perm = reinterpret_cast<int32_t*>(ws + off);
   off += perm_bytes;
 
-  const int mt64 = (S + 63) / 64 + ngroups_max;
+  const int max_tiles = (S + 127) / 128 + ngroups_max;
   const size_t tg_bytes =
-      align_up_size(static_cast<size_t>(mt64) * sizeof(int32_t), 256u);
+      align_up_size(static_cast<size_t>(max_tiles) * sizeof(int32_t), 256u);
   auto* tile_grp = reinterpret_cast<int32_t*>(ws + off);
   off += tg_bytes;
   auto* tile_base = reinterpret_cast<int32_t*>(ws + off);
@@ -1126,61 +790,31 @@ OnecatStatus moe_latent_run_chunk(
       "moe_latent cudaMemsetAsync(tile_cnt)");
   if (st != ONECAT_OK) return st;
 
-  const bool use_bm128 = (S >= E * 48);
-  if (use_bm128) {
-    const int mt128 = (S + 127) / 128 + ngroups_max;
-    moe_latent_build_mtiles_kernel<128>
-        <<<static_cast<unsigned>(ceil_div(ngroups_max, 256)), 256, 0,
-           cu_stream>>>(goff, ngroups_max, tile_grp, tile_base, tile_cnt);
-    st = check_kernel_launch("moe_latent_build_mtiles_kernel(128)");
-    if (st != ONECAT_OK) return st;
+  moe_latent_build_mtiles_kernel<128>
+      <<<static_cast<unsigned>(ceil_div(ngroups_max, 256)), 256, 0,
+         cu_stream>>>(goff, ngroups_max, tile_grp, tile_base, tile_cnt);
+  st = check_kernel_launch("moe_latent_build_mtiles_kernel(128)");
+  if (st != ONECAT_OK) return st;
 
-    ensure_pf_bm128_max_smem<true, IsNvfp4>();
-    ensure_pf_bm128_max_smem<false, IsNvfp4>();
+  ensure_pf_bm128_smem<true, IsNvfp4>();
+  ensure_pf_bm128_smem<false, IsNvfp4>();
 
-    const dim3 grid_w1(static_cast<unsigned>(((I >> 5) + 3) / 4),
-                       static_cast<unsigned>(mt128));
-    moe_latent_pf_bm128_kernel<true, IsNvfp4><<<grid_w1, 256, 0, cu_stream>>>(
-        w1_qcodes, w1_qscales, w1_gscales, hidden, inter_buf, perm, gids, goff,
-        tile_grp, tile_base, tile_cnt, I, H, top_k, clamp_limit);
-    st = check_kernel_launch("moe_latent_pf_bm128_kernel(w1)");
-    if (st != ONECAT_OK) return st;
+  const dim3 grid_w1(static_cast<unsigned>(((I >> 5) + 3) / 4),
+                     static_cast<unsigned>(max_tiles));
+  moe_latent_pf_bm128_kernel<true, IsNvfp4><<<grid_w1, 256, 0, cu_stream>>>(
+      w1_qcodes, w1_qscales, w1_gscales, hidden, inter_buf, perm, gids, goff,
+      tile_grp, tile_base, tile_cnt, I, H, top_k, clamp_limit);
+  st = check_kernel_launch("moe_latent_pf_bm128_kernel(w1)");
+  if (st != ONECAT_OK) return st;
 
-    const dim3 grid_w2(static_cast<unsigned>(((H >> 5) + 3) / 4),
-                       static_cast<unsigned>(mt128));
-    moe_latent_pf_bm128_kernel<false, IsNvfp4><<<grid_w2, 256, 0, cu_stream>>>(
-        w2_qcodes, w2_qscales, w2_gscales, inter_buf,
-        static_cast<half*>(down_buf), perm, gids, goff, tile_grp, tile_base,
-        tile_cnt, H, I, top_k, 0.0f);
-    st = check_kernel_launch("moe_latent_pf_bm128_kernel(w2)");
-    if (st != ONECAT_OK) return st;
-  } else {
-    moe_latent_build_mtiles_kernel<64>
-        <<<static_cast<unsigned>(ceil_div(ngroups_max, 256)), 256, 0,
-           cu_stream>>>(goff, ngroups_max, tile_grp, tile_base, tile_cnt);
-    st = check_kernel_launch("moe_latent_build_mtiles_kernel(64)");
-    if (st != ONECAT_OK) return st;
-
-    ensure_pf_bm64_max_smem<true, IsNvfp4>();
-    ensure_pf_bm64_max_smem<false, IsNvfp4>();
-
-    const dim3 grid_w1(static_cast<unsigned>(((I >> 5) + 3) / 4),
-                       static_cast<unsigned>(mt64));
-    moe_latent_pf_bm64_kernel<true, IsNvfp4><<<grid_w1, 128, 0, cu_stream>>>(
-        w1_qcodes, w1_qscales, w1_gscales, hidden, inter_buf, perm, gids, goff,
-        tile_grp, tile_base, tile_cnt, I, H, top_k, clamp_limit);
-    st = check_kernel_launch("moe_latent_pf_bm64_kernel(w1)");
-    if (st != ONECAT_OK) return st;
-
-    const dim3 grid_w2(static_cast<unsigned>(((H >> 5) + 3) / 4),
-                       static_cast<unsigned>(mt64));
-    moe_latent_pf_bm64_kernel<false, IsNvfp4><<<grid_w2, 128, 0, cu_stream>>>(
-        w2_qcodes, w2_qscales, w2_gscales, inter_buf,
-        static_cast<half*>(down_buf), perm, gids, goff, tile_grp, tile_base,
-        tile_cnt, H, I, top_k, 0.0f);
-    st = check_kernel_launch("moe_latent_pf_bm64_kernel(w2)");
-    if (st != ONECAT_OK) return st;
-  }
+  const dim3 grid_w2(static_cast<unsigned>(((H >> 5) + 3) / 4),
+                     static_cast<unsigned>(max_tiles));
+  moe_latent_pf_bm128_kernel<false, IsNvfp4><<<grid_w2, 256, 0, cu_stream>>>(
+      w2_qcodes, w2_qscales, w2_gscales, inter_buf,
+      static_cast<half*>(down_buf), perm, gids, goff, tile_grp, tile_base,
+      tile_cnt, H, I, top_k, 0.0f);
+  st = check_kernel_launch("moe_latent_pf_bm128_kernel(w2)");
+  if (st != ONECAT_OK) return st;
 
   const dim3 grid_sum(static_cast<unsigned>(ceil_div(H / 4, 64)),
                       static_cast<unsigned>(std::min(M, 65535)));

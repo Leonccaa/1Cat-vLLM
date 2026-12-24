@@ -6583,6 +6583,83 @@ bool test_moe_mxfp4_qpn_latent(OnecatSession sess, OnecatStream stream) {
 
   DevBuf d_ws(sess, 16u * 1024u * 1024u);
 
+  // Prompts of more than 64 tokens take a kernel of their own, which computes
+  // an expert in tiles of up to 128 tokens and shapes its blocks by how many
+  // tokens a tile holds. Checked against the CPU reference, and for the same
+  // bits when the prompt is cut in three, which puts tokens into other tiles.
+  auto check_prompt_tiles = [&](OnecatMoeMxfp4LatentDesc desc, const char* tag,
+                                auto&& cpu_ref) -> bool {
+    constexpr int M = 300;
+    // Slot k sends first[k] tokens to expert k, second[k] to expert k + 10 and
+    // the others to expert k + 20: tiles of 1 to 128 tokens, and every number
+    // of 8-token groups that a warp can be given.
+    const int first[top_k] = {1, 2, 7, 8, 9, 31, 63, 64, 65, 127};
+    const int second[top_k] = {128, 40, 16, 24, 33, 48, 56, 100, 120, 88};
+    std::vector<half> h_x(static_cast<size_t>(M) * H);
+    std::vector<int32_t> eids(static_cast<size_t>(M) * top_k);
+    std::vector<float> ews(eids.size());
+    uint32_t st = 0x7E57AB1Eu;
+    auto unit = [&st]() {  // In [-1, 1).
+      st = st * 1664525u + 1013904223u;
+      return static_cast<float>((st >> 8) & 0xFFFFu) / 32768.0f - 1.0f;
+    };
+    for (auto& v : h_x) v = f32_to_h(0.5f * unit());
+    for (int t = 0; t < M; ++t) {
+      const int p = (t * 7) % M;  // An expert's tokens are not neighbours.
+      for (int k = 0; k < top_k; ++k) {
+        const size_t slot = static_cast<size_t>(t) * top_k + k;
+        eids[slot] = k + 10 * ((p >= first[k]) + (p >= first[k] + second[k]));
+        ews[slot] = 0.15f + 0.05f * unit();
+      }
+    }
+
+    DevBuf d_x(sess, h_x.size() * sizeof(half));
+    DevBuf d_eids(sess, eids.size() * sizeof(int32_t));
+    DevBuf d_ews(sess, ews.size() * sizeof(float));
+    DevBuf d_out(sess, h_x.size() * sizeof(half));
+    CHECK_OK(copy_h2d(d_x.ptr, h_x, stream));
+    CHECK_OK(copy_h2d(d_eids.ptr, eids, stream));
+    CHECK_OK(copy_h2d(d_ews.ptr, ews, stream));
+
+    auto run = [&](std::initializer_list<int> prompts,
+                   std::vector<half>& out) -> bool {
+      CHECK_OK(onecat_memset_async(d_out.ptr, 0, d_out.bytes, stream));
+      size_t beg = 0;
+      for (int tokens : prompts) {
+        desc.hidden_states = static_cast<const half*>(d_x.ptr) + beg * H;
+        desc.expert_ids = static_cast<const int32_t*>(d_eids.ptr) + beg * top_k;
+        desc.expert_weights = static_cast<const float*>(d_ews.ptr) + beg * top_k;
+        desc.output = static_cast<half*>(d_out.ptr) + beg * H;
+        desc.num_tokens = tokens;
+        CHECK_OK(onecat_moe_mxfp4_qpn_latent_forward(&desc, stream));
+        beg += static_cast<size_t>(tokens);
+      }
+      CHECK_OK(copy_d2h(out, d_out.ptr, stream));
+      return true;
+    };
+    std::vector<half> whole(h_x.size()), cut(h_x.size());
+    if (!run({M}, whole) || !run({65, 100, 135}, cut)) return false;
+
+    const std::vector<double> ref = cpu_ref(h_x, eids, ews, M);
+    std::vector<double> got(whole.size());
+    double ref_max = 1.0;
+    size_t bit_diffs = 0;
+    for (size_t i = 0; i < whole.size(); ++i) {
+      ref_max = std::max(ref_max, std::abs(ref[i]));
+      got[i] = h_to_f64(whole[i]);
+      if (h_to_u16(whole[i]) != h_to_u16(cut[i])) ++bit_diffs;
+    }
+    char label[96];
+    std::snprintf(label, sizeof(label), "moe_latent %s M=%d prompt tiles", tag,
+                  M);
+    check_metrics(label, compare_f64(ref, got), 5e-3 * ref_max + 2e-2, 0.9998);
+    CHECK_COND(bit_diffs == 0,
+               "moe_latent: where a prompt is cut must not change a bit");
+    std::printf("[PASS] moe_latent %s one prompt of %d vs three bit-exact\n",
+                tag, M);
+    return true;
+  };
+
   for (const auto& cfg : cfgs) {
     const int E = cfg.E;
     const int I = cfg.I;
@@ -6793,6 +6870,33 @@ bool test_moe_mxfp4_qpn_latent(OnecatSession sess, OnecatStream stream) {
         onecat_event_destroy(ev0);
         onecat_event_destroy(ev1);
       }
+    }
+
+    if (cfg.run_extra_checks) {
+      OnecatMoeMxfp4LatentDesc desc{};
+      desc.w1_qcodes = d_w1c.ptr;
+      desc.w1_qscales = d_w1s.ptr;
+      desc.w1_gscales = static_cast<const float*>(d_w1g.ptr);
+      desc.w2_qcodes = d_w2c.ptr;
+      desc.w2_qscales = d_w2s.ptr;
+      desc.w2_gscales = static_cast<const float*>(d_w2g.ptr);
+      desc.workspace = d_ws.ptr;
+      desc.workspace_bytes = d_ws.bytes;
+      desc.num_experts = E;
+      desc.top_k = top_k;
+      desc.hidden_size = H;
+      desc.intermediate_size = I;
+      desc.clamp_limit = 16.0f;
+      desc.scale_mode = 0;
+      const bool ok = check_prompt_tiles(
+          desc, "MXFP4 E32_I256",
+          [&](const std::vector<half>& x, const std::vector<int32_t>& eids,
+              const std::vector<float>& ews, int M) {
+            return cpu_latent_moe_ref(x, h_w1c, h_w1s, nullptr, h_w2c, h_w2s,
+                                      nullptr, eids, ews, M, E, top_k, H, I,
+                                      16.0, 0);
+          });
+      if (!ok) return false;
     }
 
     // Clustered MTP3 Verify (M=4, ~20 unique active experts out of 512, cnt=1..4)
@@ -7037,6 +7141,31 @@ bool test_moe_mxfp4_qpn_latent(OnecatSession sess, OnecatStream stream) {
         std::printf("[PASS] moe_latent NVFP4 E32_I256 M=1 vs M=4 token0 bit-exact\n");
       }
     }
+
+    OnecatMoeMxfp4LatentDesc desc{};
+    desc.w1_qcodes = d_w1c.ptr;
+    desc.w1_qscales = d_w1s.ptr;
+    desc.w1_gscales = static_cast<const float*>(d_w1g.ptr);
+    desc.w2_qcodes = d_w2c.ptr;
+    desc.w2_qscales = d_w2s.ptr;
+    desc.w2_gscales = static_cast<const float*>(d_w2g.ptr);
+    desc.workspace = d_ws.ptr;
+    desc.workspace_bytes = d_ws.bytes;
+    desc.num_experts = E;
+    desc.top_k = top_k;
+    desc.hidden_size = H;
+    desc.intermediate_size = I;
+    desc.clamp_limit = 16.0f;
+    desc.scale_mode = 1;
+    const bool ok = check_prompt_tiles(
+        desc, "NVFP4 E32_I256",
+        [&](const std::vector<half>& x, const std::vector<int32_t>& eids,
+            const std::vector<float>& ews, int M) {
+          return cpu_latent_moe_ref(x, h_w1c, h_w1s, h_w1g.data(), h_w2c, h_w2s,
+                                    h_w2g.data(), eids, ews, M, E, top_k, H, I,
+                                    16.0, 1);
+        });
+    if (!ok) return false;
   }
 
   // Regression 27B: top_k > num_experts guard, Clamped-ReLU^2 NaN propagation
@@ -7159,7 +7288,8 @@ bool test_moe_mxfp4_qpn_latent(OnecatSession sess, OnecatStream stream) {
                    ONECAT_ERR_INVALID_ARG,
                "m8_packed_split beta != 0 must fail");
 
-    // 3) moe_mxfp4_latent vs wide_res: NaN propagation + 0-ULP parity (decode M=2 & prefill M=20).
+    // 3) moe_mxfp4_latent vs wide_res: NaN propagation + 0-ULP parity (decode
+    //    M=2, 20, 64 & prompts of 100 and 130 tokens).
     constexpr int kIdH = 128, kIdI = 128, kIdE = 1;
     std::vector<uint8_t> h_id_c(static_cast<size_t>(kIdI) * (kIdH / 2), 0u);
     std::vector<uint8_t> h_id_s(static_cast<size_t>(kIdI) * (kIdH / 32), 127u);
@@ -7189,7 +7319,7 @@ bool test_moe_mxfp4_qpn_latent(OnecatSession sess, OnecatStream stream) {
     ipp.gscales_out = static_cast<float*>(d_ig2.ptr);
     CHECK_OK(onecat_moe_mxfp4_qpn_prepack(sess, &ipp, stream));
 
-    for (int test_m : {2, 20, 64}) {
+    for (int test_m : {2, 20, 64, 100, 130}) {
       std::vector<half> h_mx(static_cast<size_t>(test_m) * kIdH, f32_to_h(0.0f));
       h_mx[5] = u16_to_h(0x7E00u);  // Token 0 NaN
       for (int t = 1; t < test_m; ++t) {
