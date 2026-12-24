@@ -494,6 +494,16 @@ pub async fn anthropic_messages_handler(
         matched_stop.as_deref(),
         tool_schemas,
     );
+    if let Some(resp) = anthropic_invalid_tool_call_response(
+        &parsed,
+        &msg_id,
+        &model,
+        finish,
+        matched_stop.as_deref(),
+    ) {
+        guard.finish_err();
+        return resp;
+    }
     if let Some(ref c) = constraint {
         finalize_structured_content(
             c,
@@ -513,6 +523,31 @@ pub async fn anthropic_messages_handler(
     );
     guard.finish_ok();
     Json(resp).into_response()
+}
+
+pub(crate) fn anthropic_invalid_tool_call_response(
+    parsed: &crate::parsers::ParsedOutput,
+    req_id: &str,
+    model: &str,
+    finish: FinishReason,
+    matched_stop: Option<&str>,
+) -> Option<Response> {
+    if !parsed.invalid_tool_call {
+        return None;
+    }
+    tracing::warn!(
+        req_id = %req_id,
+        model = %model,
+        finish = ?finish,
+        matched_stop = ?matched_stop,
+        "model emitted a malformed tool call; no complete call was produced"
+    );
+    let err = crate::openai_multi_stream::MultiChoiceError::INVALID_TOOL_CALL;
+    Some(anthropic_error(
+        StatusCode::INTERNAL_SERVER_ERROR,
+        err.err_type,
+        err.message,
+    ))
 }
 
 pub(crate) struct CollectedAnthropic {

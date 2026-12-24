@@ -1004,135 +1004,6 @@ impl ContinuousScheduler {
         }
     }
 
-    /// Immediately evicts any cancelled or disconnected requests from both queues (<10ms).
-    pub fn evict_cancelled(&mut self) {
-        let mut w_idx = 0;
-        while w_idx < self.waiting.len() {
-            if self.waiting[w_idx].req.cancel.is_cancelled()
-                || self.waiting[w_idx].req.tx.is_closed()
-            {
-                if let Some(entry) = self.waiting.remove(w_idx) {
-                    self.fail_pending_pd_hold(entry.req.id, "request cancelled in queue");
-                    self.detok_states.remove(&entry.req.id);
-                    self.promote_prefix_leader_followers(entry.req.id);
-                }
-            } else {
-                w_idx += 1;
-            }
-        }
-
-        self.evict_cancelled_running();
-        let _ = self.cancel_idle_lane_jobs();
-    }
-
-    fn evict_cancelled_running(&mut self) {
-        let mut i = 0;
-        while i < self.running.len() {
-            if self.running[i].req.cancel.is_cancelled() || self.running[i].req.tx.is_closed() {
-                let seq = self.running.remove(i);
-                if let Some((_, pin_hash)) = seq.pending_gdn_restore {
-                    self.unpin_hybrid_hash(pin_hash);
-                }
-                self.fail_pending_pd_hold(seq.req.id, "request cancelled while running");
-                self.detok_states.remove(&seq.req.id);
-                self.adaptive_spec.remove_seq(seq.req.id);
-                self.kv_pool.free_sequence(seq.req.id);
-                self.release_gdn_slot(seq.gdn_slot);
-                self.release_mtp_slot(seq.mtp_slot);
-                self.promote_prefix_leader_followers(seq.req.id);
-            } else {
-                i += 1;
-            }
-        }
-    }
-
-    /// Aborts and clears every in-flight (`running`, `waiting`, and Prefill Lane) request when
-    /// the coordinator exits abnormally or shuts down, releasing all KV/GDN/MTP slots.
-    pub fn abort_all_requests(&mut self) -> usize {
-        if self.has_active_lane_jobs() {
-            self.disable_prefill_lane_and_requeue("coordinator exiting");
-        }
-        let mut aborted = 0usize;
-        while let Some(entry) = self.waiting.pop_front() {
-            entry.req.cancel.cancel();
-            self.detok_states.remove(&entry.req.id);
-            aborted += 1;
-        }
-        let running_ids: Vec<u64> = self.running.iter().map(|s| s.req.id).collect();
-        for seq in &self.running {
-            seq.req.cancel.cancel();
-        }
-        for &id in &running_ids {
-            self.detok_states.remove(&id);
-        }
-        self.free_finished_seqs(&running_ids);
-        aborted += running_ids.len();
-        aborted += self.abort_all_pd_state();
-        self.detok_states.clear();
-        aborted
-    }
-
-    /// Defensive deadlock breaker: if the engine is idle yet `waiting` cannot be admitted,
-    /// rejects blocking head-of-line requests with `FinishReason::CapacityExceeded`.
-    pub fn reject_unadmittable_waiting(&mut self) -> usize {
-        if !self.running.is_empty() || self.has_active_lane_jobs() || self.waiting.is_empty() {
-            return 0;
-        }
-        if !self.free_gdn_slots.is_empty() && self.select_next_waiting_idx().is_some() {
-            return 0;
-        }
-        let mut rejected = 0usize;
-        while !self.waiting.is_empty() {
-            let victim_idx = self
-                .waiting
-                .iter()
-                .enumerate()
-                .filter(|(_, w)| w.wait_steps >= self.lpm_max_wait_steps)
-                .min_by_key(|(_, w)| w.enqueued_at_cycle)
-                .map_or(0, |(idx, _)| idx);
-            let Some(entry) = self.waiting.remove(victim_idx) else {
-                break;
-            };
-            let seq_id = entry.req.id;
-            warn!(
-                seq_id,
-                prompt_len = entry.req.prompt_tokens.len(),
-                free_blocks = self.kv_pool.free_blocks(),
-                total_blocks = self.kv_pool.total_blocks(),
-                free_gdn_slots = self.free_gdn_slots.len(),
-                "rejecting un-admittable waiting request on idle engine to prevent deadlock"
-            );
-            let (prompt_tokens, cached_tokens, text_delta) = self
-                .detok_states
-                .remove(&seq_id)
-                .map_or((entry.req.prompt_tokens.len(), 0, String::new()), |d| {
-                    let tail = d.decoded_text[d.emitted_len..].to_string();
-                    (d.prompt_len, d.cached_tokens, tail)
-                });
-            let _ = entry.req.tx.send(TokenOutput {
-                token_id: -1,
-                text_delta,
-                finish_reason: Some(FinishReason::CapacityExceeded),
-                prompt_tokens,
-                cached_tokens,
-                completion_tokens: entry.preempted_generated_tokens.len(),
-                logprob_info: None,
-                matched_stop: None,
-                telemetry: None,
-            });
-            self.fail_pending_pd_hold(seq_id, "capacity exceeded on idle engine");
-            self.promote_prefix_leader_followers(seq_id);
-            rejected += 1;
-            if !self.waiting.is_empty()
-                && !self.free_gdn_slots.is_empty()
-                && self.select_next_waiting_idx().is_some()
-            {
-                break;
-            }
-        }
-        rejected
-    }
-
     pub(super) fn admit_waiting(&mut self) {
         self.sync_hybrid_evictions();
 
@@ -1227,7 +1098,14 @@ impl ContinuousScheduler {
                 }
             }
 
-            let req = entry.req;
+            let WaitingRequest {
+                req,
+                enqueued_at_cycle,
+                enqueued_at,
+                wait_steps,
+                bypassed_by_long,
+                preempted_generated_tokens,
+            } = entry;
             let seq_id = req.id;
             let is_readmit = self.detok_states.contains_key(&seq_id);
             let plan = match self.register_admitted_prefix(
@@ -1239,9 +1117,11 @@ impl ContinuousScheduler {
                 Ok(res) => res,
                 Err(e) => {
                     warn!(seq_id, error = %e, "failed to register KV sequence");
-                    self.fail_pending_pd_hold(seq_id, "failed to register KV sequence");
-                    self.detok_states.remove(&seq_id);
-                    self.promote_prefix_leader_followers(seq_id);
+                    self.fail_admission_internal_error(
+                        req,
+                        preempted_generated_tokens.len(),
+                        "failed to register KV sequence",
+                    );
                     continue;
                 }
             };
@@ -1253,8 +1133,17 @@ impl ContinuousScheduler {
                 if let Some((_, pin_hash)) = plan.pending_gdn_restore {
                     self.unpin_hybrid_hash(pin_hash);
                 }
-                self.detok_states.remove(&seq_id);
-                self.promote_prefix_leader_followers(seq_id);
+                if !is_readmit {
+                    self.rollback_prefix_lookup_stats(plan.cached_tokens, req.prompt_tokens.len());
+                }
+                self.waiting.push_front(WaitingRequest {
+                    req,
+                    enqueued_at_cycle,
+                    enqueued_at,
+                    wait_steps,
+                    bypassed_by_long,
+                    preempted_generated_tokens,
+                });
                 break;
             };
             let mtp_slot = if self.mtp_steps > 0 && !Self::supports_spec_request(&req) {
@@ -1270,7 +1159,7 @@ impl ContinuousScheduler {
                         penalty_counts.entry(t).or_insert(0i32);
                     }
                 }
-                for &t in &entry.preempted_generated_tokens {
+                for &t in &preempted_generated_tokens {
                     if t >= 0 {
                         *penalty_counts.entry(t).or_insert(0i32) += 1;
                     }
@@ -1283,7 +1172,7 @@ impl ContinuousScheduler {
                     req.sampling.stop_strings.clone(),
                     req.tx.clone(),
                 )
-                .with_queued_at(entry.enqueued_at)
+                .with_queued_at(enqueued_at)
             });
             let initial_uncached_tokens =
                 req.prompt_tokens.len().saturating_sub(plan.cached_tokens);
@@ -1305,11 +1194,11 @@ impl ContinuousScheduler {
                 split_checkpoints: plan.split_checkpoints,
                 prompt_processed: plan.cached_tokens,
                 initial_uncached_tokens,
-                admitted_at: entry.enqueued_at,
+                admitted_at: enqueued_at,
                 last_token_at: None,
                 kv_len: plan.cached_tokens,
                 mtp_ready: false,
-                generated_tokens: entry.preempted_generated_tokens,
+                generated_tokens: preempted_generated_tokens,
                 all_tokens,
                 penalty_counts,
                 last_logprob: None,
