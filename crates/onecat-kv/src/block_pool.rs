@@ -691,15 +691,15 @@ impl PagedKvPool {
         self.commit_new_keys(seq_id, radix_leaf, full_blocks, &new_keys, &new_phys_blocks);
     }
 
-    /// Registers newly completed full blocks of `seq_id` using a canonical [`PrefixKey`]
+    /// Registers newly completed full blocks of `seq_id` using the canonical keys of its prompt
     /// (supports multimodal text + image-hash prompts).
-    pub fn commit_prefix_key(&mut self, seq_id: u64, key: &PrefixKey) {
+    pub fn commit_prefix_keys(&mut self, seq_id: u64, keys: &[u64]) {
         if !self.enable_prefix_cache {
             return;
         }
         let Some((hashed_blocks, full_blocks, radix_leaf, new_phys_blocks)) =
             self.seqs.get(&seq_id).map(|seq| {
-                let full = (seq.committed_len / self.block_size).min(key.len());
+                let full = (seq.committed_len / self.block_size).min(keys.len());
                 let phys = if full > seq.hashed_blocks {
                     seq.block_table[seq.hashed_blocks..full].to_vec()
                 } else {
@@ -713,7 +713,7 @@ impl PagedKvPool {
         if hashed_blocks >= full_blocks {
             return;
         }
-        let new_keys = &key.as_slice()[hashed_blocks..full_blocks];
+        let new_keys = &keys[hashed_blocks..full_blocks];
         self.commit_new_keys(seq_id, radix_leaf, full_blocks, new_keys, &new_phys_blocks);
     }
 

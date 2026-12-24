@@ -167,17 +167,14 @@ impl ContinuousScheduler {
         if end <= seq.req.prompt_tokens.len() {
             return;
         }
-        let Some(boundary_hash) = super::vision_prefix::prefix_key_for_end(
-            &seq.all_tokens,
+        let Some(boundary_hash) = self.prompt_keys.with(
+            &seq.all_tokens[..end],
             &seq.req.vision_images,
             seq.req.lora_hash(),
             bs,
-            end,
             false,
-        )
-        .as_slice()
-        .last()
-        .copied() else {
+            |keys| keys.last().copied(),
+        ) else {
             return;
         };
         let allocated = match self.hybrid_cache.as_mut() {
@@ -194,6 +191,7 @@ impl ContinuousScheduler {
         };
         super::vision_prefix::commit_kv_prefix(
             &mut self.kv_pool,
+            &self.prompt_keys,
             seq.req.id,
             &seq.all_tokens,
             end,

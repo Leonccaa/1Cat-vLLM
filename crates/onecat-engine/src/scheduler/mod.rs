@@ -15,6 +15,7 @@ mod policy;
 mod preempt;
 pub(crate) mod prefix;
 mod prefix_boundaries;
+mod prompt_keys;
 mod spec_cost;
 mod tail_snapshot;
 mod vision_prefix;
@@ -260,6 +261,7 @@ pub struct StepCommitStats {
 
 pub struct ContinuousScheduler {
     pub(super) kv_pool: PagedKvPool,
+    prompt_keys: prompt_keys::PromptKeys,
     pub(super) hybrid_cache: Option<HybridPrefixCache>,
     pub(super) l2_state_cache: Option<L2StateCache>,
     pub(super) pending_state_l2_demotes: Vec<StateL2DemoteOp>,
@@ -348,6 +350,7 @@ impl ContinuousScheduler {
         }
         Self {
             kv_pool,
+            prompt_keys: prompt_keys::PromptKeys::default(),
             hybrid_cache: None,
             l2_state_cache: None,
             pending_state_l2_demotes: Vec::new(),

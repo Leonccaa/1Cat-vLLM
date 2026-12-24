@@ -783,6 +783,7 @@ impl ContinuousScheduler {
         if self.hybrid_cache.is_none() {
             commit_kv_prefix(
                 &mut self.kv_pool,
+                &self.prompt_keys,
                 req_id,
                 &self.lane.jobs[pos].req.prompt_tokens,
                 next_computed_tokens,
@@ -791,6 +792,7 @@ impl ContinuousScheduler {
         } else if let Some((token_count, dst_prefix_slot, boundary_hash, tier)) = pending_gdn_save {
             commit_prefill_prefix_at(
                 &mut self.kv_pool,
+                &self.prompt_keys,
                 req_id,
                 &self.lane.jobs[pos].req.prompt_tokens,
                 token_count,

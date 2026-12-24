@@ -90,7 +90,8 @@ fn native_mtp_prefix_canonicalizes_only_blocks_with_matching_successors() {
         sched.register_kv_prefix(id, prompt, &[], 0, 0).unwrap();
         sched.kv_pool.append_slots(id, 32).unwrap();
         let private = sched.kv_pool.block_table(id).unwrap().to_vec();
-        commit_prefill_prefix_at(&mut sched.kv_pool, id, prompt, 32, &[], true);
+        let keys = &sched.prompt_keys;
+        commit_prefill_prefix_at(&mut sched.kv_pool, keys, id, prompt, 32, &[], true);
         let published = sched.kv_pool.block_table(id).unwrap().to_vec();
         let count = sched.kv_pool.sequence_last_block_hash(id).unwrap().0;
         (private, published, count)

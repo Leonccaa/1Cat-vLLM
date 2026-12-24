@@ -562,6 +562,7 @@ impl ContinuousScheduler {
                 if seq.req.sampling.stop_strings.is_empty() {
                     super::vision_prefix::commit_decode_kv_prefix(
                         &mut self.kv_pool,
+                        &self.prompt_keys,
                         hybrid_active,
                         seq,
                     );
@@ -578,6 +579,7 @@ impl ContinuousScheduler {
                 stats.prefill_tokens += meta.chunk_tokens;
                 super::vision_prefix::commit_prefill_kv_prefix(
                     &mut self.kv_pool,
+                    &self.prompt_keys,
                     hybrid_active,
                     seq,
                     &scheduled.pending_gdn_saves,
@@ -608,7 +610,12 @@ impl ContinuousScheduler {
             let next_tok = sampled_tokens[i];
             let lp = logprobs.and_then(|arr| arr.get(i).cloned().flatten());
             let item = Self::stage_token_for_seq(seq, next_tok, lp, &self.eos_token_ids, max_ctx);
-            super::vision_prefix::commit_decode_kv_prefix(&mut self.kv_pool, hybrid_active, seq);
+            super::vision_prefix::commit_decode_kv_prefix(
+                &mut self.kv_pool,
+                &self.prompt_keys,
+                hybrid_active,
+                seq,
+            );
 
             if item.finish_reason.is_some() {
                 finished_ids.push(seq.req.id);
@@ -760,6 +767,7 @@ impl ContinuousScheduler {
             if finished {
                 super::vision_prefix::commit_decode_kv_prefix(
                     &mut self.kv_pool,
+                    &self.prompt_keys,
                     self.hybrid_cache.is_some(),
                     &self.running[idx],
                 );
@@ -846,6 +854,7 @@ impl ContinuousScheduler {
                 if let Some(seq) = self.running.iter().find(|s| s.req.id == seq_id) {
                     super::vision_prefix::commit_decode_kv_prefix(
                         &mut self.kv_pool,
+                        &self.prompt_keys,
                         self.hybrid_cache.is_some(),
                         seq,
                     );
@@ -985,6 +994,7 @@ impl ContinuousScheduler {
             }
             super::vision_prefix::commit_decode_kv_prefix(
                 &mut self.kv_pool,
+                &self.prompt_keys,
                 self.hybrid_cache.is_some(),
                 seq,
             );
@@ -1177,6 +1187,7 @@ impl ContinuousScheduler {
             }
             super::vision_prefix::commit_decode_kv_prefix(
                 &mut self.kv_pool,
+                &self.prompt_keys,
                 self.hybrid_cache.is_some(),
                 seq,
             );
