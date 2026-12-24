@@ -5,6 +5,7 @@
 
 #include "dense_tiled_hmma.cuh"
 #include "nvfp4_qpn2_sota.cuh"
+#include "nvfp4_rows_sm70.cuh"
 
 namespace {
 
@@ -1166,6 +1167,24 @@ OnecatStatus launch_nvfp4_qpn2_sota(
     return ONECAT_ERR_UNSUPPORTED;
   }
 
+  onecat::sm70::dense_detail::MultiOutPod mo{};
+  mo.outs[0] = output;
+  mo.out_n[0] = n_out;
+  mo.out_end[0] = n_out;
+  mo.num_outs = 1;
+
+  // --------------------------------------------------------------------------
+  // Path 2: M = 17..512 in one launch, for the shapes where that is the fastest
+  // --------------------------------------------------------------------------
+  if (!direct_push) {
+    const OnecatStatus st = onecat::sm70::dense_detail::launch_nvfp4_rows(
+        codes, scales, global_scale, a_fp16, mo, out_k16, fuse_silu_mul, m,
+        n_out, k, stream);
+    if (st != ONECAT_ERR_UNSUPPORTED) {
+      return st;
+    }
+  }
+
   // --------------------------------------------------------------------------
   // Path 2a: M = 41..512 (Unified Single-Pass SMEM-Staged Volta HMMA884)
   //   Eliminates 3-4x HBM2 weight re-reads & pack_k16 overhead on C=8/16/32!
@@ -1181,11 +1200,6 @@ OnecatStatus launch_nvfp4_qpn2_sota(
       mw.w_end[0] = mw.w_n[0];
       mw.num_weights = 1;
       mw.total_n = mw.w_n[0];
-      onecat::sm70::dense_detail::MultiOutPod mo{};
-      mo.outs[0] = output;
-      mo.out_n[0] = n_out;
-      mo.out_end[0] = n_out;
-      mo.num_outs = 1;
       return onecat::sm70::dense_detail::launch_nvfp4_tiled_hmma(
           a_fp16, mw, mo, out_k16, workspace, workspace_bytes, mb,
           direct_push ? push_world : 0, fuse_silu_mul, m, n_out, k, stream);

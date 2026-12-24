@@ -15,6 +15,7 @@
 #include <type_traits>
 
 #include "dense_tiled_hmma.cuh"
+#include "nvfp4_rows_sm70.cuh"
 #include "onecat/ops_gemm.h"
 
 namespace {
@@ -27,6 +28,7 @@ using onecat::sm70::dense_detail::kEpiStandard;
 using onecat::sm70::dense_detail::launch_dense_tiled_hmma_typed;
 using onecat::sm70::dense_detail::launch_fp8_qpn8_dense;
 using onecat::sm70::dense_detail::launch_fp8_qpn8_small_m;
+using onecat::sm70::dense_detail::launch_nvfp4_rows;
 using onecat::sm70::dense_detail::launch_nvfp4_tiled_hmma;
 using onecat::sm70::dense_detail::launch_wna16_bf16_tiled_hmma;
 using onecat::sm70::dense_detail::MultiOutPod;
@@ -513,7 +515,8 @@ extern "C" OnecatStatus onecat_dense_linear_ex(
       (m <= 512) && ((k % 64) == 0) && all_w_mod32 && all_o_mod32 && a_aligned16;
 
   // ==========================================================================
-  // 1. NVFP4 (QPN2 SOTA M=1..40 + Unified Tiled HMMA M=41..512 + Fallback)
+  // 1. NVFP4 (one launch M=17..512 where it is the fastest, QPN2 SOTA M=1..40,
+  //    Unified Tiled HMMA M=41..512, Fallback)
   // ==========================================================================
   if (desc->weight_dtype == ONECAT_DTYPE_NVFP4_E2M1) {
     if (desc->layout == ONECAT_LAYOUT_NVFP4_QPN2) {
@@ -532,6 +535,14 @@ extern "C" OnecatStatus onecat_dense_linear_ex(
         qd.n_ba = desc->n_ba;
         qd.k = k;
         OnecatStatus st = onecat_nvfp4_gemm_qkvz_ba_m8(sess, &qd, stream);
+        if (st != ONECAT_ERR_UNSUPPORTED) return st;
+      }
+      if (num_w == 1 && push_world == 0) {
+        OnecatStatus st = launch_nvfp4_rows(
+            static_cast<const uint8_t*>(mw.codes[0]),
+            static_cast<const uint8_t*>(mw.scales[0]), mw.global_scales[0],
+            a_fp16, mo, out_k16, fuse_silu, m, total_out_n, k, cu_stream);
+        if (st == ONECAT_OK) return launch_ba_tail(sess, desc, stream);
         if (st != ONECAT_ERR_UNSUPPORTED) return st;
       }
       if (num_w == 1 && num_o > 1 && m <= 40 && !fuse_silu && push_world == 0 &&

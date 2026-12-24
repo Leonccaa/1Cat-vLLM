@@ -21,6 +21,7 @@ use serde_json::{Value, json};
 /// >128 registers while keeping zero local/stack spill (`lmem == 0`).
 const HIGH_REG_ALLOWLIST_PATTERNS: &[&str] = &[
     "nvfp4_qpn",
+    "nvfp4_rows",
     "fp8_qpn",
     "flash_v100",
     "flash_prefill_fa2_v9",
