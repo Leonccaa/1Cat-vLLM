@@ -8,6 +8,7 @@ use std::ops::Range;
 
 use super::{Budget, History};
 use crate::layout::{Layout, MAX_BYTES};
+use crate::store::PageShape;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct StateSegment {
@@ -31,6 +32,8 @@ impl StateSegment {
 }
 
 pub(super) struct Loan {
+    states: PageShape,
+    indices: PageShape,
     segment: StateSegment,
     state: Option<u64>,
 }
@@ -69,6 +72,9 @@ impl History {
         let mut history = Self::new(g.tp as usize, budget)?;
         if payload > ordinary {
             history.loan = Some(Loan {
+                states: PageShape::new(state as usize, 1).ok()?,
+                indices: PageShape::new(g.index_block_bytes() as usize, g.layers() as usize)
+                    .ok()?,
                 state: None,
                 segment: StateSegment {
                     first: (pages - needed) as usize,
@@ -86,11 +92,23 @@ impl History {
         self.budget.prefix_bytes - usize::from(self.loan.is_some()) * self.budget.state_bytes
     }
 
-    pub(super) fn snapshot_limit(&self, total: usize) -> usize {
-        let cap = self.budget.prefix_bytes;
-        let Some(loan) = &self.loan else { return cap };
-        if loan.state.is_some() || total <= self.pageable_bytes() {
-            return cap;
+    /// None if the next save cannot fit. Otherwise, does it need the mapped state?
+    pub(super) fn placement(&self, states: usize, indices: usize) -> Option<bool> {
+        let b = self.budget;
+        let Some(loan) = &self.loan else {
+            let size = states * b.state_bytes + indices * b.index_bytes;
+            return (size <= b.prefix_bytes).then_some(false);
+        };
+        let cap = self.pageable_bytes() / self.rank_mask.count_ones() as usize;
+        let room = (cap as u128).checked_sub(loan.indices.packed_bytes(indices as u64))?;
+        if loan.states.packed_bytes(states as u64) <= room {
+            return Some(false);
+        }
+        if loan.states.packed_bytes((states - 1) as u64) > room {
+            return None;
+        }
+        if loan.state.is_some() {
+            return Some(true);
         }
         // Test every owner before taking a single page. Leave fragmented tails alone.
         let end = self.budget.pages_per_owner as i32;
@@ -103,17 +121,16 @@ impl History {
                 .copied()
                 .eq(tail.clone())
             {
-                return self.pageable_bytes();
+                return None;
             }
         }
-        cap
+        Some(true)
     }
 
-    pub(super) fn place_state(&mut self, state: u64, total: usize) {
+    pub(super) fn place_state(&mut self, state: u64) {
         // make_room checked the tail, or the previous loan was just returned.
         // Eviction can only append free KV pages at the opposite end.
-        if total > self.pageable_bytes()
-            && let Some(loan) = &mut self.loan
+        if let Some(loan) = &mut self.loan
             && loan.state.is_none()
         {
             for shard in &mut self.owners {

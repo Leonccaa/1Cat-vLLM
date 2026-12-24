@@ -406,18 +406,16 @@ impl History {
 
     // Chained keys can overlap only in a common prefix. Count each protected
     // chain's distinct suffix once, including a restore awaiting its last rank.
-    fn make_room(&mut self, keys: &[u64], fallback: &[u64]) -> Option<usize> {
-        let budget = self.budget;
-        let bytes =
-            |states: usize, pages: usize| states * budget.state_bytes + pages * budget.index_bytes;
-        let extra = keys
-            .iter()
-            .filter(|k| !self.records.contains_key(k))
-            .count();
-        let mut total = self.usage().2 + bytes(1, extra);
-        let limit = self.snapshot_limit(total);
-        if total <= limit {
-            return Some(total);
+    fn make_room(&mut self, keys: &[u64], fallback: &[u64]) -> Option<bool> {
+        // No other save or yielded restore is draining at this point.
+        let mut states = self.endpoints.len() + 1;
+        let mut indices = self.records.len()
+            + keys
+                .iter()
+                .filter(|k| !self.records.contains_key(k))
+                .count();
+        if let Some(mapped) = self.placement(states, indices) {
+            return Some(mapped);
         }
         let mut keep = fallback.to_vec();
         if let Some(r) = &self.restoring
@@ -439,10 +437,8 @@ impl History {
                 .unwrap_or(0);
             pages += chain.len() - overlap;
         }
-        if bytes(1 + keep.len(), pages) > limit {
-            return None;
-        }
-        while total > limit {
+        self.placement(1 + keep.len(), pages)?;
+        loop {
             let (&victim, e) = self
                 .endpoints
                 .iter()
@@ -454,10 +450,13 @@ impl History {
                 .enumerate()
                 .filter(|&(i, k)| keys.get(i) != Some(k) && self.records[k].users == 1)
                 .count();
-            total -= bytes(1, released);
+            states -= 1;
+            indices -= released;
             self.evict(victim);
+            if let Some(mapped) = self.placement(states, indices) {
+                return Some(mapped);
+            }
         }
-        Some(total)
     }
 
     /// Call once the endpoint has dropped its KV pages.
@@ -594,7 +593,7 @@ impl History {
         {
             keep.push(k);
         }
-        let Some(total) = self.make_room(keys, &keep) else {
+        let Some(mapped) = self.make_room(keys, &keep) else {
             self.capacity_skips += 1;
             return None;
         };
@@ -606,7 +605,9 @@ impl History {
         }
         self.serial += 1;
         let state = self.serial;
-        self.place_state(state, total);
+        if mapped {
+            self.place_state(state);
+        }
         let mut indices = Vec::with_capacity(fresh);
         // New records are unreachable by lookup until the endpoint is published.
         for (&key, &block) in keys.iter().zip(blocks) {

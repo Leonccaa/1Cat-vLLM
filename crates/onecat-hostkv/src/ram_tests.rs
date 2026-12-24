@@ -385,3 +385,16 @@ fn ordinary_state_first_and_no_second_charge_for_the_mapped_state() {
     assert_eq!(store.live(), 3); // Both indices, only the first state.
     assert!(store.bytes() <= pageable);
 }
+
+#[test]
+fn a_partial_state_needs_its_own_rounded_slab() {
+    // 4,097 B plus one index fits in 8,191 B by raw size, but the slabs need
+    // 8,192 + 4,096 B. Only the index can live in ordinary RAM.
+    let mut h = tight_history(2, 2, 4097);
+    assert_eq!(h.pageable_bytes() / TP, 8191);
+    let local = h.bind_fresh(0).unwrap();
+    let save = h
+        .begin_save(&[1], &[0], &[local], 0, (SaveKind::Turn, None))
+        .unwrap();
+    assert!(h.state_segment(save.state).is_some());
+}
