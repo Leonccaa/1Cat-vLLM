@@ -328,9 +328,18 @@ mla_dcp_splitk_reduce_ll_combine_invrope_h8_kernel(
   }
   __syncthreads();
 
-  // 2. ALL 4 thread groups (256 threads) poll peer LSEs & compute shard softmax
-  //    weights in parallel across packed heads (`kh = g, g+4, ...`, 4x parallel!).
-  for (int kh = g; kh < kHeadsPerCta; kh += 4) {
+  // 2 & 3. Overlap O+LSE peer polling: when kHeadsPerCta <= 4 (every decode
+  //    bucket M <= 20), warp 2*g+1 (sub=32..63) immediately polls peer O
+  //    vectors in parallel with warp 2*g (sub=0..31) polling peer LSEs &
+  //    computing softmax weights, hiding the serialized LSE->sync->O stall!
+  const float* cs = nullptr;
+  if (cos_sin_cache != nullptr && sub >= 56) {
+    int32_t rp = __ldg(positions + tok);
+    if (rp < 0) rp = 0;
+    if (rp >= max_position) rp = max_position - 1;
+    cs = cos_sin_cache + static_cast<int64_t>(rp) * 64;
+  }
+  auto compute_head_lse = [&](int kh) {
     if (sub < 4) {
       float lv = s_lse_g[kh][self];
       if (sub != self) {
@@ -342,52 +351,32 @@ mla_dcp_splitk_reduce_ll_combine_invrope_h8_kernel(
       }
       s_peer_lse[kh][sub] = lv;
     }
-    __syncwarp();
-    if (sub == 0) {
-      const int32_t hl = h0 + kh;
-      const float sink =
-          (attn_sink_fp32 != nullptr) ? __ldg(attn_sink_fp32 + hl) : -1e30f;
-      float g_max = sink;
+    if (sub < 32) {
+      __syncwarp();
+      if (sub == 0) {
+        const int32_t hl = h0 + kh;
+        const float sink =
+            (attn_sink_fp32 != nullptr) ? __ldg(attn_sink_fp32 + hl) : -1e30f;
+        float g_max = sink;
 #pragma unroll
-      for (int s = 0; s < 4; ++s) {
-        if (s_peer_lse[kh][s] > -1e20f) g_max = fmaxf(g_max, s_peer_lse[kh][s]);
-      }
-      float z = (sink > -1e20f) ? expf(sink - g_max) : 0.0f;
+        for (int s = 0; s < 4; ++s) {
+          if (s_peer_lse[kh][s] > -1e20f)
+            g_max = fmaxf(g_max, s_peer_lse[kh][s]);
+        }
+        float z = (sink > -1e20f) ? expf(sink - g_max) : 0.0f;
 #pragma unroll
-      for (int s = 0; s < 4; ++s) {
-        const float w = (s_peer_lse[kh][s] > -1e20f)
-                            ? expf(s_peer_lse[kh][s] - g_max)
-                            : 0.0f;
-        s_peer_w[kh][s] = w;
-        z += w;
+        for (int s = 0; s < 4; ++s) {
+          const float w = (s_peer_lse[kh][s] > -1e20f)
+                              ? expf(s_peer_lse[kh][s] - g_max)
+                              : 0.0f;
+          s_peer_w[kh][s] = w;
+          z += w;
+        }
+        s_peer_inv_z[kh] = (z > 0.0f) ? (1.0f / z) : 0.0f;
       }
-      s_peer_inv_z[kh] = (z > 0.0f) ? (1.0f / z) : 0.0f;
     }
-  }
-  __syncthreads();
-
-  // 3. ALL 4 thread groups poll 3 peer shards in parallel (ALWAYS clears kEmpty!),
-  //    combine with exact shard order 0..3 + sink + tail-64 InvRoPE -> out_fp16.
-  const float* cs = nullptr;
-  if (cos_sin_cache != nullptr && sub >= 56) {
-    int32_t rp = __ldg(positions + tok);
-    if (rp < 0) rp = 0;
-    if (rp >= max_position) rp = max_position - 1;
-    cs = cos_sin_cache + static_cast<int64_t>(rp) * 64;
-  }
-  for (int kh = g; kh < kHeadsPerCta; kh += 4) {
-    const size_t h_base = base_loc + static_cast<size_t>(kh) * 65u;
-    auto poll_clear = [&](int p) -> uint4 {
-      const size_t loc = static_cast<size_t>(p) * kChanU4 + h_base + sub;
-      const uint4 pv = ll_ar_poll_peer<true>(tbl, mine + loc);
-      st_volatile_v4_u32(mine + loc, kEmpty);
-      return pv;
-    };
-    const uint4 pv0 = (self == 0) ? s_own[kh][sub] : poll_clear(0);
-    const uint4 pv1 = (self == 1) ? s_own[kh][sub] : poll_clear(1);
-    const uint4 pv2 = (self == 2) ? s_own[kh][sub] : poll_clear(2);
-    const uint4 pv3 = (self == 3) ? s_own[kh][sub] : poll_clear(3);
-
+  };
+  auto combine_store = [&](int kh, uint4 pv0, uint4 pv1, uint4 pv2, uint4 pv3) {
     float c0 = 0.0f, c1 = 0.0f, c2 = 0.0f, c3 = 0.0f;
     float c4 = 0.0f, c5 = 0.0f, c6 = 0.0f, c7 = 0.0f;
     auto acc_shard = [&](uint4 v, float w) {
@@ -439,6 +428,46 @@ mla_dcp_splitk_reduce_ll_combine_invrope_h8_kernel(
       out_row = static_cast<size_t>(out_token_offset + tok) * H + hl;
     }
     *reinterpret_cast<uint4*>(out_fp16 + out_row * D + d) = res;
+  };
+  if constexpr (kHeadsPerCta <= 4) {
+    uint4 pv0{}, pv1{}, pv2{}, pv3{};
+    if (g < kHeadsPerCta) {
+      compute_head_lse(g);
+      const size_t h_base = base_loc + static_cast<size_t>(g) * 65u;
+      auto poll_clear = [&](int p) -> uint4 {
+        const size_t loc = static_cast<size_t>(p) * kChanU4 + h_base + sub;
+        const uint4 pv = ll_ar_poll_peer<true>(tbl, mine + loc);
+        st_volatile_v4_u32(mine + loc, kEmpty);
+        return pv;
+      };
+      pv0 = (self == 0) ? s_own[g][sub] : poll_clear(0);
+      pv1 = (self == 1) ? s_own[g][sub] : poll_clear(1);
+      pv2 = (self == 2) ? s_own[g][sub] : poll_clear(2);
+      pv3 = (self == 3) ? s_own[g][sub] : poll_clear(3);
+    }
+    __syncthreads();
+    if (g < kHeadsPerCta) {
+      combine_store(g, pv0, pv1, pv2, pv3);
+    }
+  } else {
+    for (int kh = g; kh < kHeadsPerCta; kh += 4) {
+      compute_head_lse(kh);
+    }
+    __syncthreads();
+    for (int kh = g; kh < kHeadsPerCta; kh += 4) {
+      const size_t h_base = base_loc + static_cast<size_t>(kh) * 65u;
+      auto poll_clear = [&](int p) -> uint4 {
+        const size_t loc = static_cast<size_t>(p) * kChanU4 + h_base + sub;
+        const uint4 pv = ll_ar_poll_peer<true>(tbl, mine + loc);
+        st_volatile_v4_u32(mine + loc, kEmpty);
+        return pv;
+      };
+      const uint4 pv0 = (self == 0) ? s_own[kh][sub] : poll_clear(0);
+      const uint4 pv1 = (self == 1) ? s_own[kh][sub] : poll_clear(1);
+      const uint4 pv2 = (self == 2) ? s_own[kh][sub] : poll_clear(2);
+      const uint4 pv3 = (self == 3) ? s_own[kh][sub] : poll_clear(3);
+      combine_store(kh, pv0, pv1, pv2, pv3);
+    }
   }
 
   __syncthreads();

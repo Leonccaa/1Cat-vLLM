@@ -620,9 +620,11 @@ static void preload_comm_init_module(int world_size) {
   if (world_size == 2) {
     touch.template operator()<2>();
     (void)cudaFuncGetAttributes(&attr, p2p_alltoall_ll_kernel<2>);
+    (void)cudaFuncGetAttributes(&attr, p2p_broadcast_ll_kernel<2>);
   } else if (world_size == 4) {
     touch.template operator()<4>();
     (void)cudaFuncGetAttributes(&attr, p2p_alltoall_ll_kernel<4>);
+    (void)cudaFuncGetAttributes(&attr, p2p_broadcast_ll_kernel<4>);
   } else if (world_size == 8) {
     touch.template operator()<8>();
   } else {
@@ -691,6 +693,13 @@ OnecatStatus p2p_broadcast(OnecatComm comm, void* buf, size_t nbytes,
             query_onecat_stream_sm_count(comm->device_id, stream, &stream_sms);
         sms_st != ONECAT_OK) {
       return sms_st;
+    }
+    if ((W == 2 || W == 4) && nbytes >= 8u && (nbytes & 7u) == 0u &&
+        (nbytes >> 3) <= kBcastLlMaxU4 && stream_sms * 4 >= kAgLlBlocks) {
+      if (W == 4) p2p_broadcast_ll_kernel<4><<<kAgLlBlocks, kAgLlThreads, 0, cu_stream>>>(g.dev_tables[self], static_cast<uint8_t*>(buf), nbytes, self, root_rank);
+      else p2p_broadcast_ll_kernel<2><<<kAgLlBlocks, kAgLlThreads, 0, cu_stream>>>(g.dev_tables[self], static_cast<uint8_t*>(buf), nbytes, self, root_rank);
+      ONECAT_CUDA_CHECK(cudaGetLastError());
+      return ONECAT_OK;
     }
     const int blocks = (nbytes <= 4096u)
                            ? 1

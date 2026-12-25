@@ -76,52 +76,8 @@ __device__ __forceinline__ void acc_fma_scale(MmaAcc8& dst, const MmaAcc8& src,
 __device__ __forceinline__ MmaAcc8 fp8_qpn8_m8_kslice(
     const uint4* __restrict__ code_ptr, const float* __restrict__ scale_row,
     const half* __restrict__ a_ptr, int g_begin, int g_end, int groups_per_kb) {
-  MmaAcc8 total;
-  total.zero();
-  if (g_begin >= g_end) {
-    return total;
-  }
-  MmaAcc8 blk;
-  blk.zero();
-
-  const bool kb_pow2 = ((groups_per_kb & (groups_per_kb - 1)) == 0);
-  const int kb_shift = kb_pow2 ? (31 - __clz(groups_per_kb)) : 0;
-  int cur_kb = kb_pow2 ? (g_begin >> kb_shift) : (g_begin / groups_per_kb);
-  int next_kb_g = (cur_kb + 1) * groups_per_kb;
-
-  uint4 cur_q = __ldg(code_ptr);
-  code_ptr += 32;
-
-#pragma unroll 1
-  for (int g = g_begin; g < g_end; ++g) {
-    uint4 next_q;
-    if (g + 1 < g_end) {
-      next_q = __ldg(code_ptr);
-      code_ptr += 32;
-    }
-    const uint4 a01 = __ldg(reinterpret_cast<const uint4*>(a_ptr));
-    const uint4 a23 = __ldg(reinterpret_cast<const uint4*>(a_ptr + 8));
-    half2 w0, w1, w2, w3;
-    wload::dequant_fp8_qpn8_x8(make_uint2(cur_q.x, cur_q.y), w0, w1, w2, w3);
-    blk.mma(a01.x, a01.y, pack_h2_u32(w0), pack_h2_u32(w1));
-    blk.mma(a01.z, a01.w, pack_h2_u32(w2), pack_h2_u32(w3));
-    wload::dequant_fp8_qpn8_x8(make_uint2(cur_q.z, cur_q.w), w0, w1, w2, w3);
-    blk.mma(a23.x, a23.y, pack_h2_u32(w0), pack_h2_u32(w1));
-    blk.mma(a23.z, a23.w, pack_h2_u32(w2), pack_h2_u32(w3));
-    a_ptr += 16;
-    if (g + 1 < g_end) {
-      cur_q = next_q;
-    }
-
-    if (g + 1 == next_kb_g || g + 1 == g_end) {
-      const float sc = __ldg(scale_row + cur_kb) * 256.0f;
-      acc_fma_scale(total, blk, sc);
-      blk.zero();
-      ++cur_kb;
-      next_kb_g += groups_per_kb;
-    }
-  }
-  return total;
+  return wload::fp8_qpn8_m8_kslice_v2<false, false, true>(
+      code_ptr, scale_row, a_ptr, g_begin, g_end, groups_per_kb);
 }
 
 __device__ __forceinline__ float dot8_u4_w_f32(uint4 a4, float2 w0, float2 w1,
@@ -1089,6 +1045,10 @@ OnecatStatus launch_fp8_qpn8_small_m(
       launch_std.template operator()<0, 32, 16>();
       return check_kernel_launch("fp8_qpn8_proj_m8_sm70_kernel");
     }
+    if (n_tiles > 160 && (groups_k16 % 8) == 0) {
+      launch_std.template operator()<0, 32, 8>();
+      return check_kernel_launch("fp8_qpn8_proj_m8_sm70_kernel");
+    }
     if ((groups_k16 % 12) == 0) {
       launch_std.template operator()<0, 32, 12>();
       return check_kernel_launch("fp8_qpn8_proj_m8_sm70_kernel");
@@ -1299,7 +1259,7 @@ OnecatStatus launch_fp8_qpn8_small_m(
       }
     }
   } else {
-    if (split16_ok && m <= 24) {
+    if (split16_ok && m <= 24 && n_tiles <= 160) {
       if (m <= 16) {
         launch_batch.template operator()<16, 2, 32, 2>(1u);
       } else {
@@ -1307,7 +1267,7 @@ OnecatStatus launch_fp8_qpn8_small_m(
       }
     } else {
       if (m <= 16) {
-        launch_batch.template operator()<8, 2, 32, 2>(1u);
+        launch_batch.template operator()<8, 2, 32, 3>(1u);
       } else if (m <= 24) {
         launch_batch.template operator()<8, 3, 32, 2>(1u);
       } else if (m <= 32) {

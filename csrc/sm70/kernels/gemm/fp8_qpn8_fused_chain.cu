@@ -42,18 +42,6 @@ __device__ __forceinline__ uint32_t c2_pack_h2(half2 h) {
   return *reinterpret_cast<const uint32_t*>(&h);
 }
 
-__device__ __forceinline__ void c2_acc_fma_scale(MmaAcc8& dst,
-                                                 const MmaAcc8& src, float sc) {
-  dst.v0 = fmaf(src.v0, sc, dst.v0);
-  dst.v1 = fmaf(src.v1, sc, dst.v1);
-  dst.v2 = fmaf(src.v2, sc, dst.v2);
-  dst.v3 = fmaf(src.v3, sc, dst.v3);
-  dst.v4 = fmaf(src.v4, sc, dst.v4);
-  dst.v5 = fmaf(src.v5, sc, dst.v5);
-  dst.v6 = fmaf(src.v6, sc, dst.v6);
-  dst.v7 = fmaf(src.v7, sc, dst.v7);
-}
-
 __device__ __forceinline__ void c2_store_smem_8x8(const MmaAcc8& acc,
                                                   float* dst64, int lane) {
   const int r_base = ((lane & 16) ? 4 : 0) + (lane & 1);
@@ -87,54 +75,8 @@ template <bool SmemA = false, bool L2CohA = false>
 __device__ __forceinline__ MmaAcc8 c2_fp8_qpn8_m8_kslice(
     const uint4* __restrict__ code_ptr, const float* __restrict__ scale_row,
     const half* __restrict__ a_ptr, int g_begin, int g_end, int groups_per_kb) {
-  MmaAcc8 total;
-  total.zero();
-  if (g_begin >= g_end) return total;
-  MmaAcc8 blk;
-  blk.zero();
-
-  const bool kb_pow2 = ((groups_per_kb & (groups_per_kb - 1)) == 0);
-  const int kb_shift = kb_pow2 ? (31 - __clz(groups_per_kb)) : 0;
-  int cur_kb = kb_pow2 ? (g_begin >> kb_shift) : (g_begin / groups_per_kb);
-  int next_kb_g = (cur_kb + 1) * groups_per_kb;
-
-  uint4 cur_q = __ldcs(code_ptr);
-  code_ptr += 32;
-
-#pragma unroll 1
-  for (int g = g_begin; g < g_end; ++g) {
-    uint4 next_q;
-    if (g + 1 < g_end) {
-      next_q = __ldcs(code_ptr);
-      code_ptr += 32;
-    }
-    const uint4 a01 = SmemA
-                          ? *reinterpret_cast<const uint4*>(a_ptr)
-                          : (L2CohA ? __ldcg(reinterpret_cast<const uint4*>(a_ptr))
-                                    : __ldg(reinterpret_cast<const uint4*>(a_ptr)));
-    const uint4 a23 = SmemA
-                          ? *reinterpret_cast<const uint4*>(a_ptr + 8)
-                          : (L2CohA ? __ldcg(reinterpret_cast<const uint4*>(a_ptr + 8))
-                                    : __ldg(reinterpret_cast<const uint4*>(a_ptr + 8)));
-    half2 w0, w1, w2, w3;
-    wload::dequant_fp8_qpn8_x8(make_uint2(cur_q.x, cur_q.y), w0, w1, w2, w3);
-    blk.mma(a01.x, a01.y, c2_pack_h2(w0), c2_pack_h2(w1));
-    blk.mma(a01.z, a01.w, c2_pack_h2(w2), c2_pack_h2(w3));
-    wload::dequant_fp8_qpn8_x8(make_uint2(cur_q.z, cur_q.w), w0, w1, w2, w3);
-    blk.mma(a23.x, a23.y, c2_pack_h2(w0), c2_pack_h2(w1));
-    blk.mma(a23.z, a23.w, c2_pack_h2(w2), c2_pack_h2(w3));
-    a_ptr += 16;
-    if (g + 1 < g_end) cur_q = next_q;
-
-    if (g + 1 == next_kb_g || g + 1 == g_end) {
-      const float sc = __ldg(scale_row + cur_kb) * 256.0f;
-      c2_acc_fma_scale(total, blk, sc);
-      blk.zero();
-      ++cur_kb;
-      next_kb_g += groups_per_kb;
-    }
-  }
-  return total;
+  return wload::fp8_qpn8_m8_kslice_v2<SmemA, L2CohA, true>(
+      code_ptr, scale_row, a_ptr, g_begin, g_end, groups_per_kb);
 }
 
 template <bool SplitK2>
@@ -730,20 +672,21 @@ inline int qkv_chain_max_resident_cached(int dev_id) {
 __device__ uint32_t g_v41_woa2g_done[192] = {0u};
 
 // Zero-barrier 2-group FP8-QPN8 wo_a (2 x [1024, 4096], M <= 24, SK=2):
-// 4 CTAs/SM (__launch_bounds__(256, 4)), zero spill, L1-cached __ldg(a_fp16).
-__global__ __launch_bounds__(256, 4) void fp8_qpn8_woa_2grp_sk2_m24_kernel(
+// M16=true reads weights ONCE for M=9..16 (2x less HBM traffic at C=16!).
+template <bool M16>
+__global__ __launch_bounds__(256, M16 ? 3 : 4) void fp8_qpn8_woa_2grp_sk2_m24_kernel(
     const half* __restrict__ a_fp16, const void* __restrict__ w1_codes,
     const float* __restrict__ w1_scales, half* __restrict__ mid_fp16,
-    float* __restrict__ ws_part_fp32, int32_t m, int32_t block_n,
-    int32_t block_k) {
+    float* __restrict__ ws_part_fp32, int32_t m_stride, int32_t m,
+    int32_t block_n, int32_t block_k) {
   __shared__ float s_p[8][256];
   __shared__ bool s_last;
 
   const int tile = static_cast<int>(blockIdx.x) & 63;
   const int sk = static_cast<int>(blockIdx.x) >> 6;  // 0 or 1
-  const int mb = static_cast<int>(blockIdx.y);
+  const int mb = M16 ? 0 : static_cast<int>(blockIdx.y);
   const int m0 = mb * 8;
-  const int m_rem = min(8, m - m0);
+  const int m_rem = M16 ? m : min(8, m - m0);
   if (m_rem <= 0) return;
 
   const int tid = static_cast<int>(threadIdx.x);
@@ -751,7 +694,6 @@ __global__ __launch_bounds__(256, 4) void fp8_qpn8_woa_2grp_sk2_m24_kernel(
   const int lane = tid & 31;
   const int grp = tile >> 5;  // 0 or 1
   const int local_row = (lane & 3) + ((lane & 16) ? 4 : 0);
-  const int safe_row = m0 + ((local_row < m_rem) ? local_row : 0);
   const int g_begin = sk * 128 + warp * 16;
   const int groups_per_kb = block_k >> 4;
   const int num_kb = ceil_div(4096, block_k);
@@ -761,23 +703,52 @@ __global__ __launch_bounds__(256, 4) void fp8_qpn8_woa_2grp_sk2_m24_kernel(
       reinterpret_cast<const uint4*>(w1_codes) +
       (static_cast<size_t>(tile) * 256 + g_begin) * 32u + lane;
   const float* const sr = w1_scales + static_cast<size_t>(nb) * num_kb;
-  const half* const ap = a_fp16 +
-                         (static_cast<size_t>(grp) * m + safe_row) * 4096 +
-                         static_cast<size_t>(g_begin) * 16;
-
-  MmaAcc8 total = c2_fp8_qpn8_m8_kslice<false>(cp, sr, ap, g_begin,
-                                               g_begin + 16, groups_per_kb);
-  total.store_smem_tile<32>(s_p[warp], 0, lane);
-  __syncthreads();
-
+  const half* const a_grp = a_fp16 + static_cast<size_t>(grp) * m_stride * 4096 +
+                            static_cast<size_t>(g_begin) * 16;
   const int r = tid >> 5;
   const int c = tid & 31;
-  if (r < m_rem) {
-    float sum = 0.0f;
+
+  if constexpr (!M16) {
+    const int safe_row = m0 + ((local_row < m_rem) ? local_row : 0);
+    MmaAcc8 total = c2_fp8_qpn8_m8_kslice<false>(
+        cp, sr, a_grp + static_cast<size_t>(safe_row) * 4096, g_begin,
+        g_begin + 16, groups_per_kb);
+    total.store_smem_tile<32>(s_p[warp], 0, lane);
+    __syncthreads();
+    if (r < m_rem) {
+      float sum = 0.0f;
 #pragma unroll
-    for (int w = 0; w < 8; ++w) sum += s_p[w][tid];
-    ws_part_fp32[(static_cast<size_t>(sk) * m + m0 + r) * 2048 + tile * 32 + c] =
-        sum;
+      for (int w = 0; w < 8; ++w) sum += s_p[w][tid];
+      ws_part_fp32[(static_cast<size_t>(sk) * m + m0 + r) * 2048 + tile * 32 +
+                   c] = sum;
+    }
+  } else {
+    const int sr0 = (local_row < 8) ? local_row : 0;
+    const int sr1 = (local_row < m - 8) ? (8 + local_row) : 0;
+    MmaAcc8 t0, t1;
+    wload::fp8_qpn8_m16_kslice_v2<false>(
+        cp, sr, a_grp + static_cast<size_t>(sr0) * 4096,
+        a_grp + static_cast<size_t>(sr1) * 4096, g_begin, g_begin + 16,
+        groups_per_kb, t0, t1);
+    t0.store_smem_tile<32>(s_p[warp], 0, lane);
+    __syncthreads();
+    {
+      float sum = 0.0f;
+#pragma unroll
+      for (int w = 0; w < 8; ++w) sum += s_p[w][tid];
+      ws_part_fp32[(static_cast<size_t>(sk) * m + r) * 2048 + tile * 32 + c] =
+          sum;
+    }
+    __syncthreads();
+    t1.store_smem_tile<32>(s_p[warp], 0, lane);
+    __syncthreads();
+    if (r < m - 8) {
+      float sum = 0.0f;
+#pragma unroll
+      for (int w = 0; w < 8; ++w) sum += s_p[w][tid];
+      ws_part_fp32[(static_cast<size_t>(sk) * m + 8 + r) * 2048 + tile * 32 +
+                   c] = sum;
+    }
   }
   __threadfence();
   __syncthreads();
@@ -788,32 +759,42 @@ __global__ __launch_bounds__(256, 4) void fp8_qpn8_woa_2grp_sk2_m24_kernel(
   __syncthreads();
   if (!s_last) return;
   if (tid == 0) c2_st_vol_u32(&g_v41_woa2g_done[done_idx], 0u);
-  if (r < m_rem) {
-    const size_t off = static_cast<size_t>(m0 + r) * 2048 + tile * 32 + c;
-    const float v = __ldcg(ws_part_fp32 + off) +
-                    __ldcg(ws_part_fp32 + static_cast<size_t>(m) * 2048 + off);
-    mid_fp16[off] = __float2half_rn(v);
+  if constexpr (!M16) {
+    if (r < m_rem) {
+      const size_t off = static_cast<size_t>(m0 + r) * 2048 + tile * 32 + c;
+      const float v = __ldcg(ws_part_fp32 + off) +
+                      __ldcg(ws_part_fp32 + static_cast<size_t>(m) * 2048 + off);
+      mid_fp16[off] = __float2half_rn(v);
+    }
+  } else {
+    for (int row = r; row < m; row += 8) {
+      const size_t off = static_cast<size_t>(row) * 2048 + tile * 32 + c;
+      const float v = __ldcg(ws_part_fp32 + off) +
+                      __ldcg(ws_part_fp32 + static_cast<size_t>(m) * 2048 + off);
+      mid_fp16[off] = __float2half_rn(v);
+    }
   }
 }
 
-// L1-cached FP8-QPN8 wo_b ([n2, 2048], M <= 24, SK=1, 4 CTAs/SM, zero atomic).
-__global__ __launch_bounds__(256, 4) void fp8_qpn8_wob_2048_m24_kernel(
+// L1-cached FP8-QPN8 wo_b ([n2, 2048], M <= 24, SK=1, zero atomic).
+// M16=true reads weights ONCE for M=9..16 (2x less HBM traffic at C=16!).
+template <bool M16>
+__global__ __launch_bounds__(256, M16 ? 3 : 4) void fp8_qpn8_wob_2048_m24_kernel(
     const half* __restrict__ mid_fp16, const void* __restrict__ w2_codes,
     const float* __restrict__ w2_scales, half* __restrict__ out_fp16, int32_t m,
     int32_t n2, int32_t block_n, int32_t block_k) {
   __shared__ float s_p[8][256];
 
   const int tile = static_cast<int>(blockIdx.x);
-  const int mb = static_cast<int>(blockIdx.y);
+  const int mb = M16 ? 0 : static_cast<int>(blockIdx.y);
   const int m0 = mb * 8;
-  const int m_rem = min(8, m - m0);
+  const int m_rem = M16 ? m : min(8, m - m0);
   if (m_rem <= 0) return;
 
   const int tid = static_cast<int>(threadIdx.x);
   const int warp = tid >> 5;
   const int lane = tid & 31;
   const int local_row = (lane & 3) + ((lane & 16) ? 4 : 0);
-  const int safe_row = m0 + ((local_row < m_rem) ? local_row : 0);
   const int g_begin = warp * 16;
   const int groups_per_kb = block_k >> 4;
   const int num_kb = ceil_div(2048, block_k);
@@ -823,21 +804,50 @@ __global__ __launch_bounds__(256, 4) void fp8_qpn8_wob_2048_m24_kernel(
       reinterpret_cast<const uint4*>(w2_codes) +
       (static_cast<size_t>(tile) * 128 + g_begin) * 32u + lane;
   const float* const sr = w2_scales + static_cast<size_t>(nb) * num_kb;
-  const half* const mp =
-      mid_fp16 + static_cast<size_t>(safe_row) * 2048 + g_begin * 16;
-
-  MmaAcc8 total = c2_fp8_qpn8_m8_kslice<false, false>(
-      cp, sr, mp, g_begin, g_begin + 16, groups_per_kb);
-  total.store_smem_tile<32>(s_p[warp], 0, lane);
-  __syncthreads();
-
   const int r = tid >> 5;
-  if (r < m_rem) {
-    float sum = 0.0f;
+
+  if constexpr (!M16) {
+    const int safe_row = m0 + ((local_row < m_rem) ? local_row : 0);
+    const half* const mp =
+        mid_fp16 + static_cast<size_t>(safe_row) * 2048 + g_begin * 16;
+    MmaAcc8 total = c2_fp8_qpn8_m8_kslice<false, false>(
+        cp, sr, mp, g_begin, g_begin + 16, groups_per_kb);
+    total.store_smem_tile<32>(s_p[warp], 0, lane);
+    __syncthreads();
+    if (r < m_rem) {
+      float sum = 0.0f;
 #pragma unroll
-    for (int w = 0; w < 8; ++w) sum += s_p[w][tid];
-    out_fp16[static_cast<size_t>(m0 + r) * n2 + tile * 32 + (tid & 31)] =
-        __float2half_rn(sum);
+      for (int w = 0; w < 8; ++w) sum += s_p[w][tid];
+      out_fp16[static_cast<size_t>(m0 + r) * n2 + tile * 32 + (tid & 31)] =
+          __float2half_rn(sum);
+    }
+  } else {
+    const int sr0 = (local_row < 8) ? local_row : 0;
+    const int sr1 = (local_row < m - 8) ? (8 + local_row) : 0;
+    MmaAcc8 t0, t1;
+    wload::fp8_qpn8_m16_kslice_v2<false>(
+        cp, sr, mid_fp16 + static_cast<size_t>(sr0) * 2048 + g_begin * 16,
+        mid_fp16 + static_cast<size_t>(sr1) * 2048 + g_begin * 16, g_begin,
+        g_begin + 16, groups_per_kb, t0, t1);
+    t0.store_smem_tile<32>(s_p[warp], 0, lane);
+    __syncthreads();
+    {
+      float sum = 0.0f;
+#pragma unroll
+      for (int w = 0; w < 8; ++w) sum += s_p[w][tid];
+      out_fp16[static_cast<size_t>(r) * n2 + tile * 32 + (tid & 31)] =
+          __float2half_rn(sum);
+    }
+    __syncthreads();
+    t1.store_smem_tile<32>(s_p[warp], 0, lane);
+    __syncthreads();
+    if (r < m - 8) {
+      float sum = 0.0f;
+#pragma unroll
+      for (int w = 0; w < 8; ++w) sum += s_p[w][tid];
+      out_fp16[static_cast<size_t>(8 + r) * n2 + tile * 32 + (tid & 31)] =
+          __float2half_rn(sum);
+    }
   }
 }
 
@@ -881,14 +891,47 @@ extern "C" OnecatStatus onecat_dense_fp8_qpn8_chain2_m8(
   cudaStream_t cu_stream = onecat::detail::unwrap_stream(stream);
   if (is_tp4_2grp) {
     const uint32_t m_tiles = static_cast<uint32_t>((m + 7) >> 3);
-    fp8_qpn8_woa_2grp_sk2_m24_kernel<<<dim3(128u, m_tiles), 256, 0, cu_stream>>>(
-        static_cast<const half*>(a_fp16), w1_codes, w1_scales,
-        static_cast<half*>(mid_fp16), ws_part_fp32, m, block_n, block_k);
+    if (m > 8 && m <= 16) {
+      fp8_qpn8_woa_2grp_sk2_m24_kernel<true><<<128u, 256, 0, cu_stream>>>(
+          static_cast<const half*>(a_fp16), w1_codes, w1_scales,
+          static_cast<half*>(mid_fp16), ws_part_fp32, m, m, block_n, block_k);
+      OnecatStatus st = check_kernel_launch("fp8_qpn8_woa_2grp_sk2_m24_kernel");
+      if (st != ONECAT_OK) return st;
+      fp8_qpn8_wob_2048_m24_kernel<false>
+          <<<dim3(n2_tiles, m_tiles), 256, 0, cu_stream>>>(
+              static_cast<const half*>(mid_fp16), w2_codes, w2_scales,
+              static_cast<half*>(out_fp16), m, n2, block_n, block_k);
+      return check_kernel_launch("fp8_qpn8_wob_2048_m24_kernel");
+    }
+    if (m > 16) {
+      const auto* a_h = static_cast<const half*>(a_fp16);
+      auto* mid_h = static_cast<half*>(mid_fp16);
+      fp8_qpn8_woa_2grp_sk2_m24_kernel<true><<<128u, 256, 0, cu_stream>>>(
+          a_h, w1_codes, w1_scales, mid_h, ws_part_fp32, m, 16, block_n,
+          block_k);
+      OnecatStatus st = check_kernel_launch("fp8_qpn8_woa_2grp_sk2_m24_kernel");
+      if (st != ONECAT_OK) return st;
+      fp8_qpn8_woa_2grp_sk2_m24_kernel<false><<<128u, 256, 0, cu_stream>>>(
+          a_h + 16 * 4096, w1_codes, w1_scales, mid_h + 16 * 2048,
+          ws_part_fp32, m, m - 16, block_n, block_k);
+      st = check_kernel_launch("fp8_qpn8_woa_2grp_sk2_m24_kernel");
+      if (st != ONECAT_OK) return st;
+      fp8_qpn8_wob_2048_m24_kernel<false>
+          <<<dim3(n2_tiles, m_tiles), 256, 0, cu_stream>>>(
+              mid_h, w2_codes, w2_scales, static_cast<half*>(out_fp16), m, n2,
+              block_n, block_k);
+      return check_kernel_launch("fp8_qpn8_wob_2048_m24_kernel");
+    }
+    fp8_qpn8_woa_2grp_sk2_m24_kernel<false>
+        <<<dim3(128u, m_tiles), 256, 0, cu_stream>>>(
+            static_cast<const half*>(a_fp16), w1_codes, w1_scales,
+            static_cast<half*>(mid_fp16), ws_part_fp32, m, m, block_n, block_k);
     OnecatStatus st = check_kernel_launch("fp8_qpn8_woa_2grp_sk2_m24_kernel");
     if (st != ONECAT_OK) return st;
-    fp8_qpn8_wob_2048_m24_kernel<<<dim3(n2_tiles, m_tiles), 256, 0, cu_stream>>>(
-        static_cast<const half*>(mid_fp16), w2_codes, w2_scales,
-        static_cast<half*>(out_fp16), m, n2, block_n, block_k);
+    fp8_qpn8_wob_2048_m24_kernel<false>
+        <<<dim3(n2_tiles, m_tiles), 256, 0, cu_stream>>>(
+            static_cast<const half*>(mid_fp16), w2_codes, w2_scales,
+            static_cast<half*>(out_fp16), m, n2, block_n, block_k);
     return check_kernel_launch("fp8_qpn8_wob_2048_m24_kernel");
   }
   // Reserve >= 64 resident CTAs (~16-21 SMs on V100) so concurrent high-priority

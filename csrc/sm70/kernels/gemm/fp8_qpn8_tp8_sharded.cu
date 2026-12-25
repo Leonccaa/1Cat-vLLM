@@ -47,67 +47,12 @@ __device__ __forceinline__ uint32_t tp8_pack_h2(half2 h) {
   return *reinterpret_cast<const uint32_t*>(&h);
 }
 
-__device__ __forceinline__ void tp8_acc_fma_scale(MmaAcc8& dst,
-                                                  const MmaAcc8& src,
-                                                  float sc) {
-  dst.v0 = fmaf(src.v0, sc, dst.v0);
-  dst.v1 = fmaf(src.v1, sc, dst.v1);
-  dst.v2 = fmaf(src.v2, sc, dst.v2);
-  dst.v3 = fmaf(src.v3, sc, dst.v3);
-  dst.v4 = fmaf(src.v4, sc, dst.v4);
-  dst.v5 = fmaf(src.v5, sc, dst.v5);
-  dst.v6 = fmaf(src.v6, sc, dst.v6);
-  dst.v7 = fmaf(src.v7, sc, dst.v7);
-}
-
 template <bool L2CohA = false>
 __device__ __forceinline__ MmaAcc8 tp8_fp8_qpn8_m8_kslice(
     const uint4* __restrict__ code_ptr, const float* __restrict__ scale_row,
     const half* __restrict__ a_ptr, int g_begin, int g_end, int groups_per_kb) {
-  MmaAcc8 total;
-  total.zero();
-  if (g_begin >= g_end) return total;
-  MmaAcc8 blk;
-  blk.zero();
-
-  const bool kb_pow2 = ((groups_per_kb & (groups_per_kb - 1)) == 0);
-  const int kb_shift = kb_pow2 ? (31 - __clz(groups_per_kb)) : 0;
-  int cur_kb = kb_pow2 ? (g_begin >> kb_shift) : (g_begin / groups_per_kb);
-  int next_kb_g = (cur_kb + 1) * groups_per_kb;
-
-  uint4 cur_q = __ldcs(code_ptr);
-  code_ptr += 32;
-
-#pragma unroll 1
-  for (int g = g_begin; g < g_end; ++g) {
-    uint4 next_q;
-    if (g + 1 < g_end) {
-      next_q = __ldcs(code_ptr);
-      code_ptr += 32;
-    }
-    const uint4 a01 = L2CohA ? __ldcg(reinterpret_cast<const uint4*>(a_ptr))
-                             : __ldg(reinterpret_cast<const uint4*>(a_ptr));
-    const uint4 a23 = L2CohA ? __ldcg(reinterpret_cast<const uint4*>(a_ptr + 8))
-                             : __ldg(reinterpret_cast<const uint4*>(a_ptr + 8));
-    half2 w0, w1, w2, w3;
-    wload::dequant_fp8_qpn8_x8(make_uint2(cur_q.x, cur_q.y), w0, w1, w2, w3);
-    blk.mma(a01.x, a01.y, tp8_pack_h2(w0), tp8_pack_h2(w1));
-    blk.mma(a01.z, a01.w, tp8_pack_h2(w2), tp8_pack_h2(w3));
-    wload::dequant_fp8_qpn8_x8(make_uint2(cur_q.z, cur_q.w), w0, w1, w2, w3);
-    blk.mma(a23.x, a23.y, tp8_pack_h2(w0), tp8_pack_h2(w1));
-    blk.mma(a23.z, a23.w, tp8_pack_h2(w2), tp8_pack_h2(w3));
-    a_ptr += 16;
-    if (g + 1 < g_end) cur_q = next_q;
-
-    if (g + 1 == next_kb_g || g + 1 == g_end) {
-      const float sc = __ldg(scale_row + cur_kb) * 256.0f;
-      tp8_acc_fma_scale(total, blk, sc);
-      blk.zero();
-      ++cur_kb;
-      next_kb_g += groups_per_kb;
-    }
-  }
-  return total;
+  return wload::fp8_qpn8_m8_kslice_v2<false, L2CohA, true>(
+      code_ptr, scale_row, a_ptr, g_begin, g_end, groups_per_kb);
 }
 
 template <bool L2CohA = false>
@@ -115,46 +60,8 @@ __device__ __forceinline__ void tp8_fp8_qpn8_m16_kslice(
     const uint4* __restrict__ code_ptr, const float* __restrict__ scale_row,
     const half* __restrict__ a0_ptr, const half* __restrict__ a1_ptr,
     int g_begin, int g_end, int groups_per_kb, MmaAcc8& t0, MmaAcc8& t1) {
-  t0.zero(); t1.zero();
-  if (g_begin >= g_end) return;
-  MmaAcc8 b0, b1; b0.zero(); b1.zero();
-  const bool kb_pow2 = ((groups_per_kb & (groups_per_kb - 1)) == 0);
-  const int kb_shift = kb_pow2 ? (31 - __clz(groups_per_kb)) : 0;
-  int cur_kb = kb_pow2 ? (g_begin >> kb_shift) : (g_begin / groups_per_kb);
-  int next_kb_g = (cur_kb + 1) * groups_per_kb;
-  uint4 cur_q = __ldcs(code_ptr);
-  code_ptr += 32;
-#pragma unroll 1
-  for (int g = g_begin; g < g_end; ++g) {
-    uint4 next_q;
-    if (g + 1 < g_end) { next_q = __ldcs(code_ptr); code_ptr += 32; }
-    half2 w0, w1, w2, w3;
-    wload::dequant_fp8_qpn8_x8(make_uint2(cur_q.x, cur_q.y), w0, w1, w2, w3);
-    const uint32_t u0 = tp8_pack_h2(w0), u1 = tp8_pack_h2(w1),
-                   u2 = tp8_pack_h2(w2), u3 = tp8_pack_h2(w3);
-    const uint4 a00 = L2CohA ? __ldcg(reinterpret_cast<const uint4*>(a0_ptr))
-                             : __ldg(reinterpret_cast<const uint4*>(a0_ptr));
-    const uint4 a10 = L2CohA ? __ldcg(reinterpret_cast<const uint4*>(a1_ptr))
-                             : __ldg(reinterpret_cast<const uint4*>(a1_ptr));
-    b0.mma(a00.x, a00.y, u0, u1); b0.mma(a00.z, a00.w, u2, u3);
-    b1.mma(a10.x, a10.y, u0, u1); b1.mma(a10.z, a10.w, u2, u3);
-    wload::dequant_fp8_qpn8_x8(make_uint2(cur_q.z, cur_q.w), w0, w1, w2, w3);
-    const uint32_t v0 = tp8_pack_h2(w0), v1 = tp8_pack_h2(w1),
-                   v2 = tp8_pack_h2(w2), v3 = tp8_pack_h2(w3);
-    const uint4 a01 = L2CohA ? __ldcg(reinterpret_cast<const uint4*>(a0_ptr + 8))
-                             : __ldg(reinterpret_cast<const uint4*>(a0_ptr + 8));
-    const uint4 a11 = L2CohA ? __ldcg(reinterpret_cast<const uint4*>(a1_ptr + 8))
-                             : __ldg(reinterpret_cast<const uint4*>(a1_ptr + 8));
-    b0.mma(a01.x, a01.y, v0, v1); b0.mma(a01.z, a01.w, v2, v3);
-    b1.mma(a11.x, a11.y, v0, v1); b1.mma(a11.z, a11.w, v2, v3);
-    a0_ptr += 16; a1_ptr += 16;
-    if (g + 1 < g_end) cur_q = next_q;
-    if (g + 1 == next_kb_g || g + 1 == g_end) {
-      const float sc = __ldg(scale_row + cur_kb) * 256.0f;
-      tp8_acc_fma_scale(t0, b0, sc); tp8_acc_fma_scale(t1, b1, sc);
-      b0.zero(); b1.zero(); ++cur_kb; next_kb_g += groups_per_kb;
-    }
-  }
+  wload::fp8_qpn8_m16_kslice_v2<L2CohA>(code_ptr, scale_row, a0_ptr, a1_ptr,
+                                        g_begin, g_end, groups_per_kb, t0, t1);
 }
 
 // ============================================================================
@@ -724,9 +631,10 @@ __global__ __launch_bounds__(256, 4) void fp16_compressor_tp8_m8_kernel(
 }
 
 // ============================================================================
-// 4. TP4 1-Hop Sharded QKV Chain (2-Launch Zero-Barrier, M <= 16, 4x Less HBM)
+// 4. TP4 1-Hop Sharded QKV Chain (2-Launch Zero-Barrier, M <= 24, 4x Less HBM)
 // ============================================================================
-__global__ __launch_bounds__(256, 2) void fp8_qpn8_qkv_p1_tp4_m16_kernel(
+template <bool M16>
+__global__ __launch_bounds__(256, M16 ? 2 : 3) void fp8_qpn8_qkv_p1_tp4_m16_kernel(
     ShLlPeers peers, const half* __restrict__ x_fp16,
     const void* __restrict__ wqa_codes, const float* __restrict__ wqa_scales,
     const void* __restrict__ wkv_codes, const float* __restrict__ wkv_scales,
@@ -734,8 +642,8 @@ __global__ __launch_bounds__(256, 2) void fp8_qpn8_qkv_p1_tp4_m16_kernel(
     half* __restrict__ kv_lat_fp16, float* __restrict__ ws_part_fp32,
     int32_t m, int32_t block_n, int32_t block_k, float norm_eps) {
   constexpr int kLocalTiles = 14;  // 10 wq_a + 4 wkv
-  constexpr int kSk = 10;
-  constexpr size_t kTileLlStride = 384u;  // 3 peers * 128 u4 (M <= 16)
+  constexpr int kSk = 5;           // 70 CTAs (< 80 SMs: 1 wave, zero barrier!)
+  constexpr size_t kTileLlStride = 384u;
 
   __shared__ float s_p[8][256];
   __shared__ bool s_last_sk;
@@ -756,7 +664,7 @@ __global__ __launch_bounds__(256, 2) void fp8_qpn8_qkv_p1_tp4_m16_kernel(
   const float* const ws = is_kv ? wkv_scales : wqa_scales;
 
   const int local_row = (lane & 3) + ((lane & 16) ? 4 : 0);
-  const int g_begin = sk * 32 + warp * 4;
+  const int g_begin = sk * 64 + warp * 8;
   const int groups_per_kb = block_k >> 4;
   const int num_kb = ceil_div(5120, block_k);
   const int nb =
@@ -769,13 +677,13 @@ __global__ __launch_bounds__(256, 2) void fp8_qpn8_qkv_p1_tp4_m16_kernel(
   const int r = tid >> 5;
   const int c = tid & 31;
 
-  if (m <= 8) {
+  if constexpr (!M16) {
     const int safe_row = (local_row < m) ? local_row : 0;
     const half* const ap =
         x_fp16 + static_cast<size_t>(safe_row) * 5120 +
         static_cast<size_t>(g_begin) * 16;
     MmaAcc8 total = tp8_fp8_qpn8_m8_kslice<false>(
-        cp, sr, ap, g_begin, g_begin + 4, groups_per_kb);
+        cp, sr, ap, g_begin, g_begin + 8, groups_per_kb);
     total.store_smem_tile<32>(s_p[warp], 0, lane);
     __syncthreads();
     if (r < m) {
@@ -792,7 +700,7 @@ __global__ __launch_bounds__(256, 2) void fp8_qpn8_qkv_p1_tp4_m16_kernel(
         cp, sr,
         x_fp16 + static_cast<size_t>(sr0) * 5120 + static_cast<size_t>(g_begin) * 16,
         x_fp16 + static_cast<size_t>(sr1) * 5120 + static_cast<size_t>(g_begin) * 16,
-        g_begin, g_begin + 4, groups_per_kb, t0, t1);
+        g_begin, g_begin + 8, groups_per_kb, t0, t1);
     t0.store_smem_tile<32>(s_p[warp], 0, lane);
     __syncthreads();
     {
@@ -891,56 +799,37 @@ __global__ __launch_bounds__(256, 2) void fp8_qpn8_qkv_p1_tp4_m16_kernel(
       const float2 f1 = __half22float2(*reinterpret_cast<const half2*>(&v.y));
       const float2 f2 = __half22float2(*reinterpret_cast<const half2*>(&v.z));
       const float2 f3 = __half22float2(*reinterpret_cast<const half2*>(&v.w));
-      sq = fmaf(
-          f3.y, f3.y,
-          fmaf(f3.x, f3.x,
-               fmaf(f2.y, f2.y,
-                    fmaf(f2.x, f2.x,
-                         fmaf(f1.y, f1.y,
-                              fmaf(f1.x, f1.x,
-                                   fmaf(f0.y, f0.y, fmaf(f0.x, f0.x, sq))))))));
+      sq = fmaf(f3.y, f3.y, fmaf(f3.x, f3.x, fmaf(f2.y, f2.y, fmaf(f2.x, f2.x,
+           fmaf(f1.y, f1.y, fmaf(f1.x, f1.x, fmaf(f0.y, f0.y, fmaf(f0.x, f0.x, sq))))))));
     }
 #pragma unroll
-    for (int mask = 16; mask > 0; mask >>= 1) {
-      sq += __shfl_xor_sync(0xFFFFFFFFu, sq, mask);
-    }
+    for (int mask = 16; mask > 0; mask >>= 1) sq += __shfl_xor_sync(0xFFFFFFFFu, sq, mask);
     const float inv_rms = rsqrtf(sq * (1.0f / 1280.0f) + norm_eps);
-    uint4* const dst_row = reinterpret_cast<uint4*>(
-        q_norm_ws + static_cast<size_t>(row) * 1280);
+    uint4* const dst_row = reinterpret_cast<uint4*>(q_norm_ws + static_cast<size_t>(row) * 1280);
 #pragma unroll
     for (int i = 0; i < 5; ++i) {
       const int idx = lane + i * 32;
-      const uint4 v = x_reg[i];
-      const uint4 w = __ldg(nw_u4 + idx);
-      const float2 f0 = __half22float2(*reinterpret_cast<const half2*>(&v.x));
-      const float2 f1 = __half22float2(*reinterpret_cast<const half2*>(&v.y));
-      const float2 f2 = __half22float2(*reinterpret_cast<const half2*>(&v.z));
-      const float2 f3 = __half22float2(*reinterpret_cast<const half2*>(&v.w));
-      const float2 w0 = __half22float2(*reinterpret_cast<const half2*>(&w.x));
-      const float2 w1 = __half22float2(*reinterpret_cast<const half2*>(&w.y));
-      const float2 w2 = __half22float2(*reinterpret_cast<const half2*>(&w.z));
-      const float2 w3 = __half22float2(*reinterpret_cast<const half2*>(&w.w));
-      const half2 h0 =
-          __floats2half2_rn(f0.x * inv_rms * w0.x, f0.y * inv_rms * w0.y);
-      const half2 h1 =
-          __floats2half2_rn(f1.x * inv_rms * w1.x, f1.y * inv_rms * w1.y);
-      const half2 h2 =
-          __floats2half2_rn(f2.x * inv_rms * w2.x, f2.y * inv_rms * w2.y);
-      const half2 h3 =
-          __floats2half2_rn(f3.x * inv_rms * w3.x, f3.y * inv_rms * w3.y);
-      dst_row[idx] = make_uint4(tp8_pack_h2(h0), tp8_pack_h2(h1),
-                                tp8_pack_h2(h2), tp8_pack_h2(h3));
+      const uint4 v = x_reg[i], w = __ldg(nw_u4 + idx);
+      auto rn = [&](uint32_t xv, uint32_t wv) -> uint32_t {
+        const float2 f = __half22float2(*reinterpret_cast<const half2*>(&xv));
+        const float2 g = __half22float2(*reinterpret_cast<const half2*>(&wv));
+        return tp8_pack_h2(__floats2half2_rn(f.x * inv_rms * g.x, f.y * inv_rms * g.y));
+      };
+      dst_row[idx] = make_uint4(rn(v.x, w.x), rn(v.y, w.y), rn(v.z, w.z), rn(v.w, w.w));
     }
   }
 }
 
-__global__ __launch_bounds__(256, 4) void fp8_qpn8_qkv_p2_tp4_m16_kernel(
+// Zero-barrier 4-warp (128-thr, 6-8 CTAs/SM = 480-640 resident CTAs) Phase-2
+// wq_b [+ idx.wq_b]: zero wave spill at M=9..16, zero inter-CTA barrier!
+template <bool M16>
+__global__ __launch_bounds__(128, M16 ? 6 : 8) void fp8_qpn8_qkv_p2_tp4_m16_kernel(
     const half* __restrict__ q_norm_ws, const void* __restrict__ wqb_codes,
     const float* __restrict__ wqb_scales, const void* __restrict__ idx_codes,
     const float* __restrict__ idx_scales, half* __restrict__ q_out_fp16,
     half* __restrict__ idx_out_fp16, int32_t m, int32_t block_n,
     int32_t block_k) {
-  __shared__ float s_p[8][256];
+  __shared__ float s_p[4][256];
   const int cta = static_cast<int>(blockIdx.x);
   const bool is_idx = (cta >= 256);
   const int lt = is_idx ? (cta - 256) : cta;
@@ -953,7 +842,7 @@ __global__ __launch_bounds__(256, 4) void fp8_qpn8_qkv_p2_tp4_m16_kernel(
   const int warp = tid >> 5;
   const int lane = tid & 31;
   const int local_row = (lane & 3) + ((lane & 16) ? 4 : 0);
-  const int g_begin = warp * 10;
+  const int g_begin = warp * 20;
   const int groups_per_kb = block_k >> 4;
   const int num_kb = ceil_div(1280, block_k);
   const int nb = (block_n == 32) ? lt : ((lt * 32) / block_n);
@@ -961,22 +850,24 @@ __global__ __launch_bounds__(256, 4) void fp8_qpn8_qkv_p2_tp4_m16_kernel(
       reinterpret_cast<const uint4*>(wc) +
       (static_cast<size_t>(lt) * 80 + g_begin) * 32u + lane;
   const float* const sr = ws + static_cast<size_t>(nb) * num_kb;
-  const int r = tid >> 5;
 
-  if (m <= 8) {
+  auto flush_tile = [&](int row_base, int m_rem) {
+    for (int i = tid; i < m_rem * 32; i += 128) {
+      const int rr = i >> 5;
+      const int cc = i & 31;
+      const float sum = (s_p[0][i] + s_p[1][i]) + (s_p[2][i] + s_p[3][i]);
+      dst[static_cast<size_t>(row_base + rr) * out_n + lt * 32 + cc] =
+          __float2half_rn(sum);
+    }
+  };
+  if constexpr (!M16) {
     const int safe_row = (local_row < m) ? local_row : 0;
     MmaAcc8 total = tp8_fp8_qpn8_m8_kslice<false>(
         cp, sr, q_norm_ws + static_cast<size_t>(safe_row) * 1280 + g_begin * 16,
-        g_begin, g_begin + 10, groups_per_kb);
+        g_begin, g_begin + 20, groups_per_kb);
     total.store_smem_tile<32>(s_p[warp], 0, lane);
     __syncthreads();
-    if (r < m) {
-      float sum = 0.0f;
-#pragma unroll
-      for (int w = 0; w < 8; ++w) sum += s_p[w][tid];
-      dst[static_cast<size_t>(r) * out_n + lt * 32 + (tid & 31)] =
-          __float2half_rn(sum);
-    }
+    flush_tile(0, m);
   } else {
     const int sr0 = (local_row < 8) ? local_row : 0;
     const int sr1 = (local_row < m - 8) ? (8 + local_row) : 0;
@@ -984,33 +875,22 @@ __global__ __launch_bounds__(256, 4) void fp8_qpn8_qkv_p2_tp4_m16_kernel(
     tp8_fp8_qpn8_m16_kslice<false>(
         cp, sr, q_norm_ws + static_cast<size_t>(sr0) * 1280 + g_begin * 16,
         q_norm_ws + static_cast<size_t>(sr1) * 1280 + g_begin * 16, g_begin,
-        g_begin + 10, groups_per_kb, t0, t1);
+        g_begin + 20, groups_per_kb, t0, t1);
     t0.store_smem_tile<32>(s_p[warp], 0, lane);
     __syncthreads();
-    {
-      float sum = 0.0f;
-#pragma unroll
-      for (int w = 0; w < 8; ++w) sum += s_p[w][tid];
-      dst[static_cast<size_t>(r) * out_n + lt * 32 + (tid & 31)] =
-          __float2half_rn(sum);
-    }
+    flush_tile(0, 8);
     __syncthreads();
     t1.store_smem_tile<32>(s_p[warp], 0, lane);
     __syncthreads();
-    if (r < m - 8) {
-      float sum = 0.0f;
-#pragma unroll
-      for (int w = 0; w < 8; ++w) sum += s_p[w][tid];
-      dst[static_cast<size_t>(8 + r) * out_n + lt * 32 + (tid & 31)] =
-          __float2half_rn(sum);
-    }
+    flush_tile(8, m - 8);
   }
 }
 
 // ============================================================================
 // 5. TP4 1-Hop Sharded QPN8 Dense GEMM + AG (M <= 16, main_proj 4x Less HBM)
 // ============================================================================
-__global__ __launch_bounds__(256, 4) void fp8_qpn8_tp4_sharded_ag_m16_kernel(
+template <bool M16>
+__global__ __launch_bounds__(256, M16 ? 3 : 4) void fp8_qpn8_tp4_sharded_ag_m16_kernel(
     ShLlPeers peers, const half* __restrict__ a_fp16,
     const void* __restrict__ w_codes, const float* __restrict__ w_scales,
     half* __restrict__ out_fp16, float* __restrict__ ws_part_fp32, int32_t m,
@@ -1048,10 +928,8 @@ __global__ __launch_bounds__(256, 4) void fp8_qpn8_tp4_sharded_ag_m16_kernel(
   const int c = tid & 31;
   const int local_n = local_tiles * 32;
 
-  for (int mb = 0; mb < m_tiles; ++mb) {
-    const int m0 = mb * 8;
-    const int m_rem = min(8, m - m0);
-    const int safe_row = m0 + ((local_row < m_rem) ? local_row : 0);
+  if constexpr (!M16) {
+    const int safe_row = (local_row < m) ? local_row : 0;
     const half* const ap =
         a_fp16 + static_cast<size_t>(safe_row) * k +
         static_cast<size_t>(g_begin) * 16;
@@ -1059,14 +937,41 @@ __global__ __launch_bounds__(256, 4) void fp8_qpn8_tp4_sharded_ag_m16_kernel(
         cp, sr, ap, g_begin, g_begin + g_per_w, groups_per_kb);
     total.store_smem_tile<32>(s_p[warp], 0, lane);
     __syncthreads();
-    if (r < m_rem) {
+    if (r < m) {
       float sum = 0.0f;
 #pragma unroll
       for (int w = 0; w < 8; ++w) sum += s_p[w][tid];
-      ws_part_fp32[(static_cast<size_t>(sk) * m + m0 + r) * local_n + lt * 32 +
+      ws_part_fp32[(static_cast<size_t>(sk) * m + r) * local_n + lt * 32 + c] =
+          sum;
+    }
+  } else {
+    const int sr0 = (local_row < 8) ? local_row : 0;
+    const int sr1 = (local_row < m - 8) ? (8 + local_row) : 0;
+    MmaAcc8 t0, t1;
+    tp8_fp8_qpn8_m16_kslice<false>(
+        cp, sr,
+        a_fp16 + static_cast<size_t>(sr0) * k + static_cast<size_t>(g_begin) * 16,
+        a_fp16 + static_cast<size_t>(sr1) * k + static_cast<size_t>(g_begin) * 16,
+        g_begin, g_begin + g_per_w, groups_per_kb, t0, t1);
+    t0.store_smem_tile<32>(s_p[warp], 0, lane);
+    __syncthreads();
+    {
+      float sum = 0.0f;
+#pragma unroll
+      for (int w = 0; w < 8; ++w) sum += s_p[w][tid];
+      ws_part_fp32[(static_cast<size_t>(sk) * m + r) * local_n + lt * 32 + c] =
+          sum;
+    }
+    __syncthreads();
+    t1.store_smem_tile<32>(s_p[warp], 0, lane);
+    __syncthreads();
+    if (r < m - 8) {
+      float sum = 0.0f;
+#pragma unroll
+      for (int w = 0; w < 8; ++w) sum += s_p[w][tid];
+      ws_part_fp32[(static_cast<size_t>(sk) * m + 8 + r) * local_n + lt * 32 +
                    c] = sum;
     }
-    if (mb + 1 < m_tiles) __syncthreads();
   }
   __threadfence();
   __syncthreads();
@@ -1304,9 +1209,12 @@ extern "C" OnecatStatus onecat_dense_fp8_qpn8_qkv_chain_sharded_m8(
     (void)cudaFuncGetAttributes(&attr, fp8_qpn8_qkv_chain_tp8_m8_sm70_kernel);
     (void)cudaFuncGetAttributes(&attr, fp8_qpn8_tp8_sharded_ag_m8_kernel);
     (void)cudaFuncGetAttributes(&attr, fp16_compressor_tp8_m8_kernel);
-    (void)cudaFuncGetAttributes(&attr, fp8_qpn8_qkv_p1_tp4_m16_kernel);
-    (void)cudaFuncGetAttributes(&attr, fp8_qpn8_qkv_p2_tp4_m16_kernel);
-    (void)cudaFuncGetAttributes(&attr, fp8_qpn8_tp4_sharded_ag_m16_kernel);
+    (void)cudaFuncGetAttributes(&attr, fp8_qpn8_qkv_p1_tp4_m16_kernel<false>);
+    (void)cudaFuncGetAttributes(&attr, fp8_qpn8_qkv_p1_tp4_m16_kernel<true>);
+    (void)cudaFuncGetAttributes(&attr, fp8_qpn8_qkv_p2_tp4_m16_kernel<false>);
+    (void)cudaFuncGetAttributes(&attr, fp8_qpn8_qkv_p2_tp4_m16_kernel<true>);
+    (void)cudaFuncGetAttributes(&attr, fp8_qpn8_tp4_sharded_ag_m16_kernel<false>);
+    (void)cudaFuncGetAttributes(&attr, fp8_qpn8_tp4_sharded_ag_m16_kernel<true>);
     (void)cudaFuncGetAttributes(&attr, fp16_compressor_tp4_m16_kernel);
     (void)cudaGetLastError();
     return ONECAT_OK;
@@ -1330,31 +1238,68 @@ extern "C" OnecatStatus onecat_dense_fp8_qpn8_qkv_chain_sharded_m8(
       (idx_codes != nullptr && idx_scales != nullptr && idx_out_fp16 != nullptr);
   cudaStream_t cu_stream = onecat::detail::unwrap_stream(stream);
   if (peers.world_size == 4) {
-    const size_t p1_floats =
-        ((10u * static_cast<size_t>(m) * 448u) + 63u) & ~size_t(63u);
+    const int32_t max_chunk = (m > 16) ? 16 : m;
+    const size_t p1_max_floats =
+        ((5u * static_cast<size_t>(max_chunk) * 448u) + 63u) & ~size_t(63u);
     const size_t need_ws =
-        p1_floats * sizeof(float) + static_cast<size_t>(m) * 1280u * sizeof(half);
-    if (m > 16 || block_n <= 0 || (block_n & 31) != 0 || block_k <= 0 ||
+        p1_max_floats * sizeof(float) +
+        static_cast<size_t>(max_chunk) * 1280u * sizeof(half);
+    if (m > 24 || block_n <= 0 || (block_n & 31) != 0 || block_k <= 0 ||
         (block_k & 15) != 0 || (80 % (block_k >> 4)) != 0 ||
-        (32 % (block_k >> 4)) != 0 || ws_bytes < need_ws) {
+        (64 % (block_k >> 4)) != 0 || ws_bytes < need_ws) {
       onecat::detail::set_last_error(
           "onecat_dense_fp8_qpn8_qkv_chain_sharded_m8(tp4): unsupported shape");
       return ONECAT_ERR_UNSUPPORTED;
     }
-    fp8_qpn8_qkv_p1_tp4_m16_kernel<<<140u, 256, 0, cu_stream>>>(
-        peers, static_cast<const half*>(x_fp16), wqa_codes, wqa_scales,
-        wkv_codes, wkv_scales, static_cast<const half*>(q_norm_w_fp16),
-        static_cast<half*>(q_lat_fp16), static_cast<half*>(kv_lat_fp16),
-        ws_part_fp32, m, block_n, block_k, norm_eps);
-    OnecatStatus st = check_kernel_launch("fp8_qpn8_qkv_p1_tp4_m16_kernel");
-    if (st != ONECAT_OK) return st;
-    const half* q_norm_ws = reinterpret_cast<const half*>(ws_part_fp32 + p1_floats);
     const uint32_t p2_ctas = has_idx ? 288u : 256u;
-    fp8_qpn8_qkv_p2_tp4_m16_kernel<<<p2_ctas, 256, 0, cu_stream>>>(
-        q_norm_ws, wqb_codes, wqb_scales, idx_codes, idx_scales,
-        static_cast<half*>(q_out_fp16), static_cast<half*>(idx_out_fp16), m,
-        block_n, block_k);
-    return check_kernel_launch("fp8_qpn8_qkv_p2_tp4_m16_kernel");
+    const auto* x_base = static_cast<const half*>(x_fp16);
+    auto* ql_base = static_cast<half*>(q_lat_fp16);
+    auto* kvl_base = static_cast<half*>(kv_lat_fp16);
+    auto* qo_base = static_cast<half*>(q_out_fp16);
+    auto* io_base = static_cast<half*>(idx_out_fp16);
+    for (int32_t m0 = 0; m0 < m; m0 += 16) {
+      const int32_t mc = (m - m0 > 16) ? 16 : (m - m0);
+      const size_t p1_floats =
+          ((5u * static_cast<size_t>(mc) * 448u) + 63u) & ~size_t(63u);
+      const half* q_norm_ws =
+          reinterpret_cast<const half*>(ws_part_fp32 + p1_floats);
+      half* io_cur = has_idx ? (io_base + static_cast<size_t>(m0) * 1024)
+                             : nullptr;
+      if (mc <= 8) {
+        fp8_qpn8_qkv_p1_tp4_m16_kernel<false><<<70u, 256, 0, cu_stream>>>(
+            peers, x_base + static_cast<size_t>(m0) * 5120, wqa_codes,
+            wqa_scales, wkv_codes, wkv_scales,
+            static_cast<const half*>(q_norm_w_fp16),
+            ql_base + static_cast<size_t>(m0) * 1280,
+            kvl_base + static_cast<size_t>(m0) * 512, ws_part_fp32, mc, block_n,
+            block_k, norm_eps);
+        OnecatStatus st =
+            check_kernel_launch("fp8_qpn8_qkv_p1_tp4_m16_kernel");
+        if (st != ONECAT_OK) return st;
+        fp8_qpn8_qkv_p2_tp4_m16_kernel<false><<<p2_ctas, 128, 0, cu_stream>>>(
+            q_norm_ws, wqb_codes, wqb_scales, idx_codes, idx_scales,
+            qo_base + static_cast<size_t>(m0) * 8192, io_cur, mc, block_n,
+            block_k);
+      } else {
+        fp8_qpn8_qkv_p1_tp4_m16_kernel<true><<<70u, 256, 0, cu_stream>>>(
+            peers, x_base + static_cast<size_t>(m0) * 5120, wqa_codes,
+            wqa_scales, wkv_codes, wkv_scales,
+            static_cast<const half*>(q_norm_w_fp16),
+            ql_base + static_cast<size_t>(m0) * 1280,
+            kvl_base + static_cast<size_t>(m0) * 512, ws_part_fp32, mc, block_n,
+            block_k, norm_eps);
+        OnecatStatus st =
+            check_kernel_launch("fp8_qpn8_qkv_p1_tp4_m16_kernel");
+        if (st != ONECAT_OK) return st;
+        fp8_qpn8_qkv_p2_tp4_m16_kernel<true><<<p2_ctas, 128, 0, cu_stream>>>(
+            q_norm_ws, wqb_codes, wqb_scales, idx_codes, idx_scales,
+            qo_base + static_cast<size_t>(m0) * 8192, io_cur, mc, block_n,
+            block_k);
+      }
+      OnecatStatus st = check_kernel_launch("fp8_qpn8_qkv_p2_tp4_m16_kernel");
+      if (st != ONECAT_OK) return st;
+    }
+    return ONECAT_OK;
   }
   const size_t p1_floats =
       ((20u * static_cast<size_t>(m) * 224u) + 63u) & ~size_t(63u);
@@ -1420,9 +1365,17 @@ extern "C" OnecatStatus onecat_dense_fp8_qpn8_sharded_ag_m8(
       return ONECAT_ERR_UNSUPPORTED;
     }
     const uint32_t grid = static_cast<uint32_t>(local_tiles * 4);
-    fp8_qpn8_tp4_sharded_ag_m16_kernel<<<grid, 256, 0, cu_stream>>>(
-        peers, static_cast<const half*>(a_fp16), w_codes, w_scales,
-        static_cast<half*>(out_fp16), ws_part_fp32, m, n, k, block_n, block_k);
+    if (m <= 8) {
+      fp8_qpn8_tp4_sharded_ag_m16_kernel<false><<<grid, 256, 0, cu_stream>>>(
+          peers, static_cast<const half*>(a_fp16), w_codes, w_scales,
+          static_cast<half*>(out_fp16), ws_part_fp32, m, n, k, block_n,
+          block_k);
+    } else {
+      fp8_qpn8_tp4_sharded_ag_m16_kernel<true><<<grid, 256, 0, cu_stream>>>(
+          peers, static_cast<const half*>(a_fp16), w_codes, w_scales,
+          static_cast<half*>(out_fp16), ws_part_fp32, m, n, k, block_n,
+          block_k);
+    }
     return check_kernel_launch("fp8_qpn8_tp4_sharded_ag_m16_kernel");
   }
   const int32_t local_tiles = n >> 8;

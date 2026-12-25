@@ -291,7 +291,7 @@ impl DeepseekV41Rank {
         // `d_pre_a` holds the delayed pre-mix entering each layer (initially [1,0,0,0] or received).
         let mut attn_mhc_precomputed = false;
         let mut final_collapsed = false;
-        let mut precompact_valid_ratio = 0i32;
+        let mut precompact_valid_ratio = -1i32;
         let mut mode_a_compacted = false;
         let num_layers = self.layers.len();
         let end_clamped = end_li.min(num_layers);

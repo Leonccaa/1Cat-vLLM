@@ -315,7 +315,11 @@ impl DeepseekV41Rank {
         // Router + fused TopK/SwiGLU followed by pure MXFP4 W13 + W2 with inline FP8 shared_down!
         // Eliminates shared_stream, all 86 cross-stream events, shared_down launch, & sh_out HBM.
         let sh_inter = self.shared_inter_local;
-        let max_fused_m = if self.tp_size == 4 { 16 } else { 8 };
+        let max_fused_m = if self.tp_size == 4 {
+            if num_tokens * top_k <= 96 { 24 } else { 16 }
+        } else {
+            8
+        };
         if can_planned_moe
             && num_tokens <= max_fused_m
             && sh_inter == self.moe_inter_local

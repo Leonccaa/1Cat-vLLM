@@ -54,10 +54,10 @@ impl DeepseekV41Rank {
         let ws_ptr = DeviceMutPtr::from_buf(&self.d_workspace);
         let ws_bytes = self.d_workspace.len();
 
-        // Wave-10c TP4/TP8-sharded / Wave-10b Single-Kernel 2-Stage QKV Chain (`M <= 16` TP4, `M <= 8` TP8):
+        // Wave-10c/11f TP4/TP8-sharded QKV Chain (`M <= 24` TP4, `M <= 8` TP8):
         let is_tp4_qkv =
             self.tp_size == 4 && comm.is_some_and(|c| c.world_size() == 4 && c.has_nvlink_p2p());
-        let qkv_max_m = if is_tp4_qkv { 16 } else { 8 };
+        let qkv_max_m = if is_tp4_qkv { 24 } else { 8 };
         let wqb_n_exp = if is_tp4_qkv { 8192 } else { 4096 };
         if (1..=qkv_max_m).contains(&num_tokens)
             && self.q_lora_rank == 1280

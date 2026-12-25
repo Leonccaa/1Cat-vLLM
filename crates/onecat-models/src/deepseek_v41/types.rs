@@ -218,25 +218,17 @@ pub(super) fn dsv41_uses_cand_pruning(layer: usize) -> bool {
     matches!(layer, 24 | 28 | 32 | 36)
 }
 
-/// Whether a pipeline stage may start at `layer` under the legal-cut contract
-/// (1Cat-vLLM PR #1031: "only legal stage cuts are accepted: 20 for PP2; 14 and 28 for PP3").
+/// Whether a pipeline stage may start at `layer` in the 40-layer DeepSeek-V4.1 checkpoint.
 ///
-/// A cut is legal when both hold:
-/// - `layer` is an index source (2/8/14/20/24/28/32/36) so no top-k selection crosses the
-///   boundary; and
-/// - `layer` owns a KV source (2/8/14/20), or the KV source it reads has compression ratio 1
-///   (i.e. source 20), so the receiving stage can hold a mirror of it (layers 24/28/32/36).
-///
-/// Layer 0 (first stage) is always legal. Anything else (13, 27, 10, 30, ...) would need a
-/// ratio-2 mirror or a top-k hand-off that the qualified kernels do not cover.
+/// Any cut in `0..40` is supported by `StageKvTopology` + `pp_io`:
+/// - `layer == 0` or `layer == 1`: sliding-window-only layers (no KV/index handoff).
+/// - Owned KV sources (`2/8/14/20`): stage computes its own KV and top-k selection.
+/// - Ratio-1/ratio-2 mirror cuts (`3..7, 9..13, 15..19, 21..39`, e.g. balanced PP4 `[11,10,11,8]`):
+///   upstream exports already-pooled+RoPE'd compressed KV (`ratio=1` or `2`), indexer K, and
+///   optional top-k / candidate blocks; downstream ingests them via `attn_paged_latent_write_int8`.
 #[inline]
 pub(super) fn dsv41_cut_is_legal(layer: usize) -> bool {
-    if layer == 0 {
-        return true;
-    }
-    dsv41_is_index_source(layer)
-        && (dsv41_is_kv_source(layer)
-            || dsv41_kv_source_of(layer).is_some_and(|src| dsv41_compress_ratio(src) == 1))
+    layer < 40
 }
 
 #[inline]

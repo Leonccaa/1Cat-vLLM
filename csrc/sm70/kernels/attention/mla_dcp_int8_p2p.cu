@@ -1293,7 +1293,7 @@ OnecatStatus onecat_attn_mla_dcp_int8_ll_fused(
   if (comm->world_size != 4 || comm->p2p_group == nullptr ||
       !comm->has_nvlink_p2p || (lh != 8 && lh != 16) ||
       attn_desc->head_dim != 512 || attn_desc->dcp_size != 4 ||
-      attn_desc->dcp_rank != comm->rank || attn_desc->ratio <= 0 || m > max_m ||
+      attn_desc->dcp_rank != comm->rank || attn_desc->ratio < 0 || m > max_m ||
       combine_desc->num_tokens != m || combine_desc->num_q_heads != lh ||
       combine_desc->head_dim != 512 || combine_desc->num_shards != 4 ||
       (!is_h16 && combine_desc->group2_layout != 0)) {
@@ -1304,9 +1304,11 @@ OnecatStatus onecat_attn_mla_dcp_int8_ll_fused(
   const int32_t num_hg = lh >> 3;
   const bool use_4grp = is_h16 || (m >= 5);
   const int32_t sk =
-      is_h16 ? ((m <= 4) ? 10 : ((m <= 6) ? 6 : ((m <= 8) ? 5 : ((m <= 10) ? 4 : ((m <= 12) ? 3 : ((m <= 20) ? 2 : 1))))))
-             : (use_4grp ? ((m <= 8) ? 10 : ((m <= 12) ? 6 : ((m <= 16) ? 5 : ((m <= 24) ? 3 : ((m <= 40) ? 2 : 1)))))
-                         : 10);
+      (attn_desc->ratio == 0)
+          ? ((m <= 20) ? 2 : 1)
+          : (is_h16 ? ((m <= 4) ? 10 : ((m <= 6) ? 6 : ((m <= 8) ? 5 : ((m <= 10) ? 4 : ((m <= 12) ? 3 : ((m <= 20) ? 2 : 1))))))
+                    : (use_4grp ? ((m <= 8) ? 10 : ((m <= 12) ? 6 : ((m <= 16) ? 5 : ((m <= 24) ? 3 : ((m <= 40) ? 2 : 1)))))
+                                : 10));
   const size_t slots =
       static_cast<size_t>(m) * static_cast<size_t>(num_hg) *
       static_cast<size_t>(sk);

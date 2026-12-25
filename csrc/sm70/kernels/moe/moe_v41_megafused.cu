@@ -41,122 +41,6 @@ __device__ __forceinline__ uint32_t mf_pack_h2(half2 h) {
   return *reinterpret_cast<const uint32_t*>(&h);
 }
 
-__device__ __forceinline__ void mf_acc_fma_scale(MmaAcc8& dst,
-                                                 const MmaAcc8& src, float sc) {
-  dst.v0 = fmaf(src.v0, sc, dst.v0);
-  dst.v1 = fmaf(src.v1, sc, dst.v1);
-  dst.v2 = fmaf(src.v2, sc, dst.v2);
-  dst.v3 = fmaf(src.v3, sc, dst.v3);
-  dst.v4 = fmaf(src.v4, sc, dst.v4);
-  dst.v5 = fmaf(src.v5, sc, dst.v5);
-  dst.v6 = fmaf(src.v6, sc, dst.v6);
-  dst.v7 = fmaf(src.v7, sc, dst.v7);
-}
-
-__device__ __forceinline__ MmaAcc8 mf_fp8_qpn8_m8_kslice(
-    const uint4* __restrict__ code_ptr, const float* __restrict__ scale_row,
-    const half* __restrict__ a_ptr, int g_begin, int g_end, int groups_per_kb) {
-  MmaAcc8 total;
-  total.zero();
-  if (g_begin >= g_end) return total;
-  MmaAcc8 blk;
-  blk.zero();
-
-  const bool kb_pow2 = ((groups_per_kb & (groups_per_kb - 1)) == 0);
-  const int kb_shift = kb_pow2 ? (31 - __clz(groups_per_kb)) : 0;
-  int cur_kb = kb_pow2 ? (g_begin >> kb_shift) : (g_begin / groups_per_kb);
-  int next_kb_g = (cur_kb + 1) * groups_per_kb;
-
-  uint4 cur_q = __ldcs(code_ptr);
-  code_ptr += 32;
-
-#pragma unroll 1
-  for (int g = g_begin; g < g_end; ++g) {
-    uint4 next_q;
-    if (g + 1 < g_end) {
-      next_q = __ldcs(code_ptr);
-      code_ptr += 32;
-    }
-    const uint4 a01 = __ldg(reinterpret_cast<const uint4*>(a_ptr));
-    const uint4 a23 = __ldg(reinterpret_cast<const uint4*>(a_ptr + 8));
-    half2 w0, w1, w2, w3;
-    wload::dequant_fp8_qpn8_x8(make_uint2(cur_q.x, cur_q.y), w0, w1, w2, w3);
-    blk.mma(a01.x, a01.y, mf_pack_h2(w0), mf_pack_h2(w1));
-    blk.mma(a01.z, a01.w, mf_pack_h2(w2), mf_pack_h2(w3));
-    wload::dequant_fp8_qpn8_x8(make_uint2(cur_q.z, cur_q.w), w0, w1, w2, w3);
-    blk.mma(a23.x, a23.y, mf_pack_h2(w0), mf_pack_h2(w1));
-    blk.mma(a23.z, a23.w, mf_pack_h2(w2), mf_pack_h2(w3));
-    a_ptr += 16;
-    if (g + 1 < g_end) cur_q = next_q;
-
-    if (g + 1 == next_kb_g || g + 1 == g_end) {
-      const float sc = __ldg(scale_row + cur_kb) * 256.0f;
-      mf_acc_fma_scale(total, blk, sc);
-      blk.zero();
-      ++cur_kb;
-      next_kb_g += groups_per_kb;
-    }
-  }
-  return total;
-}
-
-__device__ __forceinline__ void mf_fp8_qpn8_m16_kslice(
-    const uint4* __restrict__ code_ptr, const float* __restrict__ scale_row,
-    const half* __restrict__ a0_ptr, const half* __restrict__ a1_ptr,
-    int g_begin, int g_end, int groups_per_kb, MmaAcc8& t0, MmaAcc8& t1) {
-  t0.zero();
-  t1.zero();
-  if (g_begin >= g_end) return;
-  MmaAcc8 b0, b1;
-  b0.zero();
-  b1.zero();
-  const bool kb_pow2 = ((groups_per_kb & (groups_per_kb - 1)) == 0);
-  const int kb_shift = kb_pow2 ? (31 - __clz(groups_per_kb)) : 0;
-  int cur_kb = kb_pow2 ? (g_begin >> kb_shift) : (g_begin / groups_per_kb);
-  int next_kb_g = (cur_kb + 1) * groups_per_kb;
-  uint4 cur_q = __ldcs(code_ptr);
-  code_ptr += 32;
-#pragma unroll 1
-  for (int g = g_begin; g < g_end; ++g) {
-    uint4 next_q;
-    if (g + 1 < g_end) {
-      next_q = __ldcs(code_ptr);
-      code_ptr += 32;
-    }
-    half2 w0, w1, w2, w3;
-    wload::dequant_fp8_qpn8_x8(make_uint2(cur_q.x, cur_q.y), w0, w1, w2, w3);
-    const uint32_t u0 = mf_pack_h2(w0), u1 = mf_pack_h2(w1),
-                   u2 = mf_pack_h2(w2), u3 = mf_pack_h2(w3);
-    const uint4 a00 = __ldg(reinterpret_cast<const uint4*>(a0_ptr));
-    const uint4 a10 = __ldg(reinterpret_cast<const uint4*>(a1_ptr));
-    b0.mma(a00.x, a00.y, u0, u1);
-    b0.mma(a00.z, a00.w, u2, u3);
-    b1.mma(a10.x, a10.y, u0, u1);
-    b1.mma(a10.z, a10.w, u2, u3);
-    wload::dequant_fp8_qpn8_x8(make_uint2(cur_q.z, cur_q.w), w0, w1, w2, w3);
-    const uint32_t v0 = mf_pack_h2(w0), v1 = mf_pack_h2(w1),
-                   v2 = mf_pack_h2(w2), v3 = mf_pack_h2(w3);
-    const uint4 a01 = __ldg(reinterpret_cast<const uint4*>(a0_ptr + 8));
-    const uint4 a11 = __ldg(reinterpret_cast<const uint4*>(a1_ptr + 8));
-    b0.mma(a01.x, a01.y, v0, v1);
-    b0.mma(a01.z, a01.w, v2, v3);
-    b1.mma(a11.x, a11.y, v0, v1);
-    b1.mma(a11.z, a11.w, v2, v3);
-    a0_ptr += 16;
-    a1_ptr += 16;
-    if (g + 1 < g_end) cur_q = next_q;
-    if (g + 1 == next_kb_g || g + 1 == g_end) {
-      const float sc = __ldg(scale_row + cur_kb) * 256.0f;
-      mf_acc_fma_scale(t0, b0, sc);
-      mf_acc_fma_scale(t1, b1, sc);
-      b0.zero();
-      b1.zero();
-      ++cur_kb;
-      next_kb_g += groups_per_kb;
-    }
-  }
-}
-
 // ============================================================================
 // 1. Balanced 32-Col Coalesced Shared_GU(SK=2/4) + Router_HMMA(SK=5)
 //    Zero grid barrier, <= 56 regs, 0 stack, 8.4 KiB SMEM (4 CTAs/SM).
@@ -212,7 +96,7 @@ __global__ __launch_bounds__(256, 4) void v41_fused_shgu_router_hmma_m8_kernel(
     const half* const a_ptr = x_fp16 + static_cast<size_t>(safe_row) * H +
                               static_cast<size_t>(g_begin) * 16;
 
-    MmaAcc8 total = mf_fp8_qpn8_m8_kslice(
+    MmaAcc8 total = wload::fp8_qpn8_m8_kslice_v2<false, false, true>(
         code_ptr, scale_row, a_ptr, g_begin, g_begin + kGrpsPerW,
         groups_per_kb);
     total.store_smem_tile<32>(s_mem.p[warp], 0, lane);
@@ -710,40 +594,41 @@ __global__ __launch_bounds__(NW * 32, (NW == 4) ? 8 : 4) void moe_qpn_w13_ks1_m8
     const half* const xr = x + static_cast<size_t>(safe_tok) * K;
 
     float c[8] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
-    uint2 q0_n = __ldcs(cb + static_cast<size_t>(g0) * 32);
-    uint2 q1_n = __ldcs(cb + static_cast<size_t>(g0 + 1) * 32);
-    uint8_t sc_n = __ldcs(sb + static_cast<size_t>(g0 >> 1) * 32);
+    uint2 q_n[4];
+    uint8_t sc_n[2];
+#pragma unroll
+    for (int i = 0; i < 4; ++i) {
+      q_n[i] = __ldcs(cb + static_cast<size_t>(g0 + i) * 32);
+    }
+    sc_n[0] = __ldcs(sb + static_cast<size_t>(g0 >> 1) * 32);
+    sc_n[1] = __ldcs(sb + static_cast<size_t>((g0 >> 1) + 1) * 32);
 
 #pragma unroll 1
-    for (int g = g0; g < gend; g += 2) {
-      const uint2 q0 = q0_n;
-      const uint2 q1 = q1_n;
-      const uint8_t sc = sc_n;
-      if (g + 2 < gend) {
-        q0_n = __ldcs(cb + static_cast<size_t>(g + 2) * 32);
-        q1_n = __ldcs(cb + static_cast<size_t>(g + 3) * 32);
-        sc_n = __ldcs(sb + static_cast<size_t>((g >> 1) + 1) * 32);
+    for (int g = g0; g < gend; g += 4) {
+      uint2 q[4];
+      uint8_t sc[2];
+#pragma unroll
+      for (int i = 0; i < 4; ++i) q[i] = q_n[i];
+      sc[0] = sc_n[0];
+      sc[1] = sc_n[1];
+      if (g + 4 < gend) {
+#pragma unroll
+        for (int i = 0; i < 4; ++i) {
+          q_n[i] = __ldcs(cb + static_cast<size_t>(g + 4 + i) * 32);
+        }
+        sc_n[0] = __ldcs(sb + static_cast<size_t>((g >> 1) + 2) * 32);
+        sc_n[1] = __ldcs(sb + static_cast<size_t>((g >> 1) + 3) * 32);
       }
-      const half2 sc2 = qpn_e8m0_to_half2(sc);
-      half2 b0, b1, b2, b3, b4, b5, b6, b7;
-      {
-        const uint4 a01 = __ldg(reinterpret_cast<const uint4*>(xr + g * 16));
-        const uint4 a23 =
-            __ldg(reinterpret_cast<const uint4*>(xr + g * 16 + 8));
-        qpn_dequant8_tm(q0.x, sc2, b0, b1, b2, b3);
-        qpn_dequant8_tm(q0.y, sc2, b4, b5, b6, b7);
-        ONECAT_QPN_MMA_8N8K4(c, a01.x, a01.y, mf_pack_h2(b0), mf_pack_h2(b1));
-        ONECAT_QPN_MMA_8N8K4(c, a01.z, a01.w, mf_pack_h2(b2), mf_pack_h2(b3));
-        ONECAT_QPN_MMA_8N8K4(c, a23.x, a23.y, mf_pack_h2(b4), mf_pack_h2(b5));
-        ONECAT_QPN_MMA_8N8K4(c, a23.z, a23.w, mf_pack_h2(b6), mf_pack_h2(b7));
-      }
-      {
+#pragma unroll
+      for (int i = 0; i < 4; ++i) {
+        const half2 sc2 = qpn_e8m0_to_half2(sc[i >> 1]);
+        half2 b0, b1, b2, b3, b4, b5, b6, b7;
         const uint4 a01 =
-            __ldg(reinterpret_cast<const uint4*>(xr + (g + 1) * 16));
+            __ldg(reinterpret_cast<const uint4*>(xr + (g + i) * 16));
         const uint4 a23 =
-            __ldg(reinterpret_cast<const uint4*>(xr + (g + 1) * 16 + 8));
-        qpn_dequant8_tm(q1.x, sc2, b0, b1, b2, b3);
-        qpn_dequant8_tm(q1.y, sc2, b4, b5, b6, b7);
+            __ldg(reinterpret_cast<const uint4*>(xr + (g + i) * 16 + 8));
+        qpn_dequant8_tm(q[i].x, sc2, b0, b1, b2, b3);
+        qpn_dequant8_tm(q[i].y, sc2, b4, b5, b6, b7);
         ONECAT_QPN_MMA_8N8K4(c, a01.x, a01.y, mf_pack_h2(b0), mf_pack_h2(b1));
         ONECAT_QPN_MMA_8N8K4(c, a01.z, a01.w, mf_pack_h2(b2), mf_pack_h2(b3));
         ONECAT_QPN_MMA_8N8K4(c, a23.x, a23.y, mf_pack_h2(b4), mf_pack_h2(b5));
@@ -841,11 +726,26 @@ __global__ __launch_bounds__(96, 8) void moe_qpn_w2_sg_w3_lowreg_shdn_kernel(
   const int ngroups = s_ngroups;
 
   // 4-way split FP8-QPN8 shared_down across sg = 0..3 into initial FP32 acc.
+  // For K=576 (36 groups, block_k=32 aligned): sg=0,1 take 8 groups (2w x 4)
+  // while sg=2,3 take 10 groups (4+4+2) to counterbalance sg=0,1 getting +1
+  // routed expert whenever ngroups % 4 in {1, 2}.
   if (sh_dn_codes != nullptr) {
-    const int sh_g_base = sg * (2 * kShPerW);
-    const int sh_warps = (sg == 3) ? 3 : 2;
-    if (warp < sh_warps) {
-      const int sh_gb = sh_g_base + warp * kShPerW;
+    int sh_gb = 0;
+    int sh_cnt = 0;
+    if constexpr (K == 576) {
+      const int sg_base = (sg == 0) ? 0 : ((sg == 1) ? 8 : ((sg == 2) ? 16 : 26));
+      const int sg_tot = (sg < 2) ? 8 : 10;
+      const int w_off = warp * 4;
+      sh_gb = sg_base + w_off;
+      sh_cnt = (w_off < sg_tot) ? min(4, sg_tot - w_off) : 0;
+    } else {
+      const int sh_warps = (sg == 3) ? 3 : 2;
+      if (warp < sh_warps) {
+        sh_gb = sg * (2 * kShPerW) + warp * kShPerW;
+        sh_cnt = kShPerW;
+      }
+    }
+    if (sh_cnt > 0) {
       const int groups_per_kb = block_k >> 4;
       const int num_kb = ceil_div(K, block_k);
       const int nb = (block_n == 32) ? tile : ((tile * 32) / block_n);
@@ -866,26 +766,37 @@ __global__ __launch_bounds__(96, 8) void moe_qpn_w2_sg_w3_lowreg_shdn_kernel(
       if constexpr (MAX_M > 8) {
         if (tokens > 8) {
           const int sr0 = (r < 8) ? r : 0;
-          const int sr1 = (r < tokens - 8) ? (8 + r) : 0;
+          const int sr1 = (r < min(8, tokens - 8)) ? (8 + r) : 0;
           MmaAcc8 t0, t1;
-          mf_fp8_qpn8_m16_kslice(
+          wload::fp8_qpn8_m16_kslice_v2<false>(
               cp, sr, sh_mid_fp16 + static_cast<size_t>(sr0) * K + sh_gb * 16,
               sh_mid_fp16 + static_cast<size_t>(sr1) * K + sh_gb * 16, sh_gb,
-              sh_gb + kShPerW, groups_per_kb, t0, t1);
+              sh_gb + sh_cnt, groups_per_kb, t0, t1);
           store_sh(0, 8, t0);
-          store_sh(8, tokens - 8, t1);
+          store_sh(8, min(8, tokens - 8), t1);
+          if constexpr (MAX_M > 16) {
+            if (tokens > 16) {
+              const int rem2 = tokens - 16;
+              const int sr2 = (r < rem2) ? (16 + r) : 0;
+              MmaAcc8 t2 = wload::fp8_qpn8_m8_kslice_v2<false, false, true>(
+                  cp, sr,
+                  sh_mid_fp16 + static_cast<size_t>(sr2) * K + sh_gb * 16,
+                  sh_gb, sh_gb + sh_cnt, groups_per_kb);
+              store_sh(16, rem2, t2);
+            }
+          }
         } else {
           const int safe_row = (r < tokens) ? r : 0;
-          MmaAcc8 sh_tot = mf_fp8_qpn8_m8_kslice(
+          MmaAcc8 sh_tot = wload::fp8_qpn8_m8_kslice_v2<false, false, true>(
               cp, sr, sh_mid_fp16 + static_cast<size_t>(safe_row) * K + sh_gb * 16,
-              sh_gb, sh_gb + kShPerW, groups_per_kb);
+              sh_gb, sh_gb + sh_cnt, groups_per_kb);
           store_sh(0, tokens, sh_tot);
         }
       } else {
         const int safe_row = (r < tokens) ? r : 0;
-        MmaAcc8 sh_tot = mf_fp8_qpn8_m8_kslice(
+        MmaAcc8 sh_tot = wload::fp8_qpn8_m8_kslice_v2<false, false, true>(
             cp, sr, sh_mid_fp16 + static_cast<size_t>(safe_row) * K + sh_gb * 16,
-            sh_gb, sh_gb + kShPerW, groups_per_kb);
+            sh_gb, sh_gb + sh_cnt, groups_per_kb);
         store_sh(0, tokens, sh_tot);
       }
     }
@@ -1080,7 +991,7 @@ __global__ __launch_bounds__(384, 2) void moe_qpn_w2_route_zb_shdn_m8_kernel(
       const int m0 = mb * 8;
       const int m_rem = min(8, tokens - m0);
       const int safe_row = (r < m_rem) ? (m0 + r) : 0;
-      MmaAcc8 sh_tot = mf_fp8_qpn8_m8_kslice(
+      MmaAcc8 sh_tot = wload::fp8_qpn8_m8_kslice_v2<false, false, true>(
           cp, sr, sh_mid_fp16 + static_cast<size_t>(safe_row) * K + sh_gb * 16,
           sh_gb, sh_gb + kShPerW, groups_per_kb);
       if (row0 < m_rem) {
@@ -1289,7 +1200,7 @@ extern "C" OnecatStatus onecat_moe_mxfp4_qpn_forward_sg4_fused_shared_fp32(
   const int S = M * top_k;
   const bool direct_out =
       (w2_part_out_fp32 == nullptr && desc->output_fp32 != nullptr);
-  const int max_m = (I == 576) ? 16 : 8;
+  const int max_m = (I == 576) ? 24 : 8;
   const int max_s = (I == 576) ? 96 : 64;
   if (M > max_m || S <= 0 || S > max_s || H != 5120 ||
       (I != 288 && I != 576) || E <= 0 || shared_block_n <= 0 ||
@@ -1310,7 +1221,10 @@ extern "C" OnecatStatus onecat_moe_mxfp4_qpn_forward_sg4_fused_shared_fp32(
     return ONECAT_ERR_INVALID_ARG;
   }
   const int ngroups_max = std::min(S, E);
-  const bool use_ks1 = (S >= 24 && ngroups_max >= 24);
+  // TP4 I=576 has 18 tiles/expert (vs 9 on TP8 I=288): S=15 (DSpark5 B=1)
+  // already fills 270 CTAs (0.84 wave at NW=8, zero part_gu HBM / reduce!).
+  const bool use_ks1 = (I == 576) ? (S >= 12 && ngroups_max >= 12)
+                                  : (S >= 24 && ngroups_max >= 24);
   const size_t act_bytes =
       align_up_size(static_cast<size_t>(S) * I * sizeof(half), 256u);
   const size_t w13_part_bytes =
@@ -1341,7 +1255,7 @@ extern "C" OnecatStatus onecat_moe_mxfp4_qpn_forward_sg4_fused_shared_fp32(
   if (use_ks1) {
     const dim3 grid_w13(static_cast<unsigned>(I >> 5),
                         static_cast<unsigned>(ngroups_max));
-    if (I == 576 && S <= 48) {
+    if (I == 576 && S >= 24 && S <= 36) {
       moe_qpn_w13_ks1_m8_kernel<4><<<grid_w13, 128, 0, cu_stream>>>(
           w13c, w13s, desc->w13_gscales, hidden, desc->expert_weights,
           act_slots, pre_perm, pre_gids, pre_goff, I, top_k,
@@ -1384,13 +1298,22 @@ extern "C" OnecatStatus onecat_moe_mxfp4_qpn_forward_sg4_fused_shared_fp32(
                 top_k, ngroups_max, M, shared_block_n, shared_block_k);
         return check_kernel_launch("moe_qpn_w2_route_zb_shdn_m8_kernel<8,64>");
       }
-      moe_qpn_w2_route_zb_shdn_m8_kernel<KD, 16, 96>
+      if (M <= 16 && S <= 96) {
+        moe_qpn_w2_route_zb_shdn_m8_kernel<KD, 16, 96>
+            <<<static_cast<unsigned>(H >> 5), 384, 0, cu_stream>>>(
+                w2c, w2s, desc->w2_gscales, act_slots, pre_perm, pre_gids,
+                pre_goff, shared_dn_codes, shared_dn_scales,
+                static_cast<const half*>(shared_mid_fp16), desc->output_fp32, H,
+                top_k, ngroups_max, M, shared_block_n, shared_block_k);
+        return check_kernel_launch("moe_qpn_w2_route_zb_shdn_m8_kernel<16,96>");
+      }
+      moe_qpn_w2_route_zb_shdn_m8_kernel<KD, 24, 96>
           <<<static_cast<unsigned>(H >> 5), 384, 0, cu_stream>>>(
               w2c, w2s, desc->w2_gscales, act_slots, pre_perm, pre_gids,
               pre_goff, shared_dn_codes, shared_dn_scales,
               static_cast<const half*>(shared_mid_fp16), desc->output_fp32, H,
               top_k, ngroups_max, M, shared_block_n, shared_block_k);
-      return check_kernel_launch("moe_qpn_w2_route_zb_shdn_m8_kernel<16,96>");
+      return check_kernel_launch("moe_qpn_w2_route_zb_shdn_m8_kernel<24,96>");
     }
     const dim3 grid_w2(static_cast<unsigned>(H >> 5), 4u);
     if (M <= 8 && S <= 64) {
@@ -1405,21 +1328,39 @@ extern "C" OnecatStatus onecat_moe_mxfp4_qpn_forward_sg4_fused_shared_fp32(
     static std::atomic<uint32_t> shdn_m16_carve{0u};
     const uint32_t dbit =
         (dev_id >= 0 && dev_id < 32) ? (1u << dev_id) : 0u;
+    if (M <= 16) {
+      if (dbit == 0u ||
+          (shdn_m16_carve.load(std::memory_order_relaxed) & dbit) == 0u) {
+        (void)cudaFuncSetAttribute(
+            moe_qpn_w2_sg_w3_lowreg_shdn_kernel<KD, 4, 16, 96>,
+            cudaFuncAttributePreferredSharedMemoryCarveout,
+            cudaSharedmemCarveoutMaxShared);
+        if (dbit != 0u) shdn_m16_carve.fetch_or(dbit, std::memory_order_relaxed);
+      }
+      moe_qpn_w2_sg_w3_lowreg_shdn_kernel<KD, 4, 16, 96>
+          <<<grid_w2, 96, 0, cu_stream>>>(
+              w2c, w2s, desc->w2_gscales, act_slots, pre_perm, pre_gids,
+              pre_goff, shared_dn_codes, shared_dn_scales,
+              static_cast<const half*>(shared_mid_fp16), w2_part_out_fp32, H,
+              top_k, ngroups_max, M, shared_block_n, shared_block_k);
+      return check_kernel_launch("moe_qpn_w2_sg_w3_lowreg_shdn_kernel<16,96>");
+    }
+    static std::atomic<uint32_t> shdn_m24_carve{0u};
     if (dbit == 0u ||
-        (shdn_m16_carve.load(std::memory_order_relaxed) & dbit) == 0u) {
+        (shdn_m24_carve.load(std::memory_order_relaxed) & dbit) == 0u) {
       (void)cudaFuncSetAttribute(
-          moe_qpn_w2_sg_w3_lowreg_shdn_kernel<KD, 4, 16, 96>,
+          moe_qpn_w2_sg_w3_lowreg_shdn_kernel<KD, 4, 24, 96>,
           cudaFuncAttributePreferredSharedMemoryCarveout,
           cudaSharedmemCarveoutMaxShared);
-      if (dbit != 0u) shdn_m16_carve.fetch_or(dbit, std::memory_order_relaxed);
+      if (dbit != 0u) shdn_m24_carve.fetch_or(dbit, std::memory_order_relaxed);
     }
-    moe_qpn_w2_sg_w3_lowreg_shdn_kernel<KD, 4, 16, 96>
+    moe_qpn_w2_sg_w3_lowreg_shdn_kernel<KD, 4, 24, 96>
         <<<grid_w2, 96, 0, cu_stream>>>(
             w2c, w2s, desc->w2_gscales, act_slots, pre_perm, pre_gids, pre_goff,
             shared_dn_codes, shared_dn_scales,
             static_cast<const half*>(shared_mid_fp16), w2_part_out_fp32, H,
             top_k, ngroups_max, M, shared_block_n, shared_block_k);
-    return check_kernel_launch("moe_qpn_w2_sg_w3_lowreg_shdn_kernel<16,96>");
+    return check_kernel_launch("moe_qpn_w2_sg_w3_lowreg_shdn_kernel<24,96>");
   };
   return (I == 288) ? launch_w2.template operator()<288>()
                     : launch_w2.template operator()<576>();

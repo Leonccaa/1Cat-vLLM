@@ -102,6 +102,7 @@ __global__ __launch_bounds__(256, 2) void v41_ll_ar_mhc_zb_proj80_h5120_kernel(
 
   __shared__ float4 s_x[FinalOnly ? 1 : 16][FinalOnly ? 1 : 4]
                        [FinalOnly ? 1 : 16];
+  __shared__ float s_part[FinalOnly ? 1 : 16][FinalOnly ? 1 : 26];
 
   constexpr size_t kChanU4 = kLlArMaxBytes >> 4;
   constexpr int64_t H = 5120;
@@ -474,42 +475,65 @@ __global__ __launch_bounds__(256, 2) void v41_ll_ar_mhc_zb_proj80_h5120_kernel(
       }
       if (tok_ok && sub == 0) {
         if constexpr (!FinalOnly) {
-          partials_fp32[(static_cast<int64_t>(tok) * 26 + 24) * 80 + h_split] =
-              xsq;
+          s_part[m_loc][24] = xsq;
+          s_part[m_loc][25] = csq;
+        } else {
+          partials_fp32[static_cast<int64_t>(tok) * 80 + h_split] = csq;
         }
-        partials_fp32[(static_cast<int64_t>(tok) * 26 + 25) * 80 + h_split] =
-            csq;
       }
     }
 
     if constexpr (!FinalOnly) {
       __syncthreads();
-      auto dot_hoisted = [&](int32_t c_idx, uint2 wu0, uint2 wu1) {
-        const float2 wa0 = __half22float2(u32_to_half2(wu0.x));
-        const float2 wb0 = __half22float2(u32_to_half2(wu0.y));
-        const float2 wa1 = __half22float2(u32_to_half2(wu1.x));
-        const float2 wb1 = __half22float2(u32_to_half2(wu1.y));
-        for (int32_t m = 0; m < bm; ++m) {
-          const float4 xv0 = s_x[m][s0][sub];
-          const float4 xv1 = s_x[m][s1][sub];
-          float d = fmaf(xv0.x, wa0.x,
-                         fmaf(xv0.y, wa0.y, fmaf(xv0.z, wb0.x, xv0.w * wb0.y)));
-          d = fmaf(xv1.x, wa1.x,
-                   fmaf(xv1.y, wa1.y, fmaf(xv1.z, wb1.x, fmaf(xv1.w, wb1.y, d))));
+      const float2 wa0_0 = __half22float2(u32_to_half2(wu0_0.x));
+      const float2 wb0_0 = __half22float2(u32_to_half2(wu0_0.y));
+      const float2 wa1_0 = __half22float2(u32_to_half2(wu1_0.x));
+      const float2 wb1_0 = __half22float2(u32_to_half2(wu1_0.y));
+      const float2 wa0_1 = __half22float2(u32_to_half2(wu0_1.x));
+      const float2 wb0_1 = __half22float2(u32_to_half2(wu0_1.y));
+      const float2 wa1_1 = __half22float2(u32_to_half2(wu1_1.x));
+      const float2 wb1_1 = __half22float2(u32_to_half2(wu1_1.y));
+      const float2 wa0_2 = __half22float2(u32_to_half2(wu0_2.x));
+      const float2 wb0_2 = __half22float2(u32_to_half2(wu0_2.y));
+      const float2 wa1_2 = __half22float2(u32_to_half2(wu1_2.x));
+      const float2 wb1_2 = __half22float2(u32_to_half2(wu1_2.y));
+      for (int32_t m = 0; m < bm; ++m) {
+        const float4 xv0 = s_x[m][s0][sub];
+        const float4 xv1 = s_x[m][s1][sub];
+        float d0 = fmaf(xv0.x, wa0_0.x,
+                        fmaf(xv0.y, wa0_0.y, fmaf(xv0.z, wb0_0.x, xv0.w * wb0_0.y)));
+        d0 = fmaf(xv1.x, wa1_0.x,
+                  fmaf(xv1.y, wa1_0.y, fmaf(xv1.z, wb1_0.x, fmaf(xv1.w, wb1_0.y, d0))));
+        float d1 = fmaf(xv0.x, wa0_1.x,
+                        fmaf(xv0.y, wa0_1.y, fmaf(xv0.z, wb0_1.x, xv0.w * wb0_1.y)));
+        d1 = fmaf(xv1.x, wa1_1.x,
+                  fmaf(xv1.y, wa1_1.y, fmaf(xv1.z, wb1_1.x, fmaf(xv1.w, wb1_1.y, d1))));
+        float d2 = fmaf(xv0.x, wa0_2.x,
+                        fmaf(xv0.y, wa0_2.y, fmaf(xv0.z, wb0_2.x, xv0.w * wb0_2.y)));
+        d2 = fmaf(xv1.x, wa1_2.x,
+                  fmaf(xv1.y, wa1_2.y, fmaf(xv1.z, wb1_2.x, fmaf(xv1.w, wb1_2.y, d2))));
 #pragma unroll
-          for (int mask = 16; mask > 0; mask >>= 1) {
-            d += __shfl_xor_sync(0xFFFFFFFFu, d, mask);
-          }
-          if (lane == 0) {
-            partials_fp32[(static_cast<int64_t>(tok_base + m) * 26 + c_idx) *
-                              80 +
-                          h_split] = d;
-          }
+        for (int mask = 16; mask > 0; mask >>= 1) {
+          d0 += __shfl_xor_sync(0xFFFFFFFFu, d0, mask);
+          d1 += __shfl_xor_sync(0xFFFFFFFFu, d1, mask);
+          d2 += __shfl_xor_sync(0xFFFFFFFFu, d2, mask);
         }
-      };
-      dot_hoisted(c0, wu0_0, wu1_0);
-      dot_hoisted(c0 + 1, wu0_1, wu1_1);
-      dot_hoisted(c0 + 2, wu0_2, wu1_2);
+        if (lane == 0) {
+          s_part[m][c0 + 0] = d0;
+          s_part[m][c0 + 1] = d1;
+          s_part[m][c0 + 2] = d2;
+        }
+      }
+      __syncthreads();
+      // Coalesced 26-lane write per token into contiguous [tok, 80, 26] layout
+      // (eliminates 80-way L2 cache-line false-sharing across CTAs!).
+      if (lane < 26) {
+        for (int32_t m = warp; m < bm; m += 8) {
+          partials_fp32[(static_cast<int64_t>(tok_base + m) * 80 + h_split) *
+                            26 +
+                        lane] = s_part[m][lane];
+        }
+      }
       if (tok_base + 16 < num_tokens) {
         __syncthreads();
       }
@@ -538,55 +562,69 @@ __global__ __launch_bounds__(256, 4) void v41_mhc_sinkhorn_reduce80_scale_zb_ker
     float* __restrict__ out_pre_fp32, float* __restrict__ out_post_fp32,
     float* __restrict__ out_comb_fp32, int32_t num_tokens, float norm_eps,
     float hc_eps, int32_t sinkhorn_iters) {
-  __shared__ float s_m[FinalOnly ? 1 : 26];
+  __shared__ float s_w[FinalOnly ? 1 : 8][FinalOnly ? 1 : 26];
 
   const int32_t tok = static_cast<int32_t>(blockIdx.x);
-  const int32_t slice = static_cast<int32_t>(blockIdx.y);  // 0..3
+  const int32_t slice = static_cast<int32_t>(blockIdx.y);  // 0..7
   if (tok >= num_tokens) return;
   const int32_t tid = static_cast<int32_t>(threadIdx.x);
   const int32_t warp = tid >> 5;
   const int32_t lane = tid & 31;
 
-  const float* const base_p = partials_fp32 + static_cast<int64_t>(tok) * 26 * 80;
+  float sq_c = 0.0f;
+  float w0_m = 0.0f;
   if constexpr (FinalOnly) {
     if (warp == 0) {
-      const float* const row = base_p + 25 * 80;
+      const float* const row = partials_fp32 + static_cast<int64_t>(tok) * 80;
       float s = __ldg(row + lane) + __ldg(row + lane + 32);
       if (lane < 16) s += __ldg(row + lane + 64);
 #pragma unroll
       for (int mask = 16; mask > 0; mask >>= 1) {
         s += __shfl_xor_sync(0xFFFFFFFFu, s, mask);
       }
-      if (lane == 0) s_m[0] = s;
+      if (lane == 0) s_w[0][0] = s;
     }
+    __syncthreads();
+    sq_c = s_w[0][0];
   } else {
+    const float* const base_p =
+        partials_fp32 + static_cast<int64_t>(tok) * 80 * 26;
     if (slice == 0) {
-      for (int32_t c = warp; c < 26; c += 8) {
-        const float* const row = base_p + c * 80;
-        float s = __ldg(row + lane) + __ldg(row + lane + 32);
-        if (lane < 16) s += __ldg(row + lane + 64);
+      if (lane < 26) {
+        float acc = 0.0f;
 #pragma unroll
-        for (int mask = 16; mask > 0; mask >>= 1) {
-          s += __shfl_xor_sync(0xFFFFFFFFu, s, mask);
+        for (int32_t k = 0; k < 10; ++k) {
+          acc += __ldg(base_p + (k * 8 + warp) * 26 + lane);
         }
-        if (lane == 0) s_m[c] = s;
+        s_w[warp][lane] = acc;
       }
-    } else if (warp == 0) {
-      const float* const row = base_p + 25 * 80;
-      float s = __ldg(row + lane) + __ldg(row + lane + 32);
-      if (lane < 16) s += __ldg(row + lane + 64);
+      __syncthreads();
+      if (warp == 0) {
+        if (lane < 25) {
+          w0_m = ((s_w[0][lane] + s_w[1][lane]) +
+                  (s_w[2][lane] + s_w[3][lane])) +
+                 ((s_w[4][lane] + s_w[5][lane]) +
+                  (s_w[6][lane] + s_w[7][lane]));
+        }
+      } else {
+        sq_c = ((s_w[0][25] + s_w[1][25]) + (s_w[2][25] + s_w[3][25])) +
+               ((s_w[4][25] + s_w[5][25]) + (s_w[6][25] + s_w[7][25]));
+      }
+    } else {
+      float s = (tid < 80) ? __ldg(base_p + tid * 26 + 25) : 0.0f;
 #pragma unroll
       for (int mask = 16; mask > 0; mask >>= 1) {
         s += __shfl_xor_sync(0xFFFFFFFFu, s, mask);
       }
-      if (lane == 0) s_m[25] = s;
+      if (lane == 0 && warp < 3) s_w[warp][0] = s;
+      __syncthreads();
+      sq_c = (s_w[0][0] + s_w[1][0]) + s_w[2][0];
     }
   }
-  __syncthreads();
 
   constexpr int64_t H = 5120;
   constexpr int64_t H4 = 1280;
-  const float inv_c = rsqrtf(s_m[FinalOnly ? 0 : 25] / 5120.0f + norm_eps);
+  const float inv_c = rsqrtf(sq_c / 5120.0f + norm_eps);
   const float4* const c4 =
       (collapse_cbuf_fp32 != nullptr)
           ? reinterpret_cast<const float4*>(
@@ -607,8 +645,8 @@ __global__ __launch_bounds__(256, 4) void v41_mhc_sinkhorn_reduce80_scale_zb_ker
       reinterpret_cast<uint2*>(collapse_out_fp16 + static_cast<int64_t>(tok) * H);
 
   if (FinalOnly || slice != 0 || warp != 0) {
-    const int32_t i_beg = slice * 320;
-    const int32_t i_end = i_beg + 320;
+    const int32_t i_beg = slice * 160;
+    const int32_t i_end = i_beg + 160;
     const bool skip_w0 = (!FinalOnly && slice == 0);
     const int32_t worker_id = skip_w0 ? (tid - 32) : tid;
     const int32_t worker_stride = skip_w0 ? 224 : 256;
@@ -639,11 +677,15 @@ __global__ __launch_bounds__(256, 4) void v41_mhc_sinkhorn_reduce80_scale_zb_ker
   }
 
   if constexpr (!FinalOnly) {
-    const float inv_rms = rsqrtf(s_m[24] / 20480.0f + norm_eps);
+    const float sq_all = __shfl_sync(0xFFFFFFFFu, w0_m, 24);
+    const float inv_rms = rsqrtf(sq_all / 20480.0f + norm_eps);
+    const float m_pre = __shfl_sync(0xFFFFFFFFu, w0_m, lane & 3);
+    const float m_post = __shfl_sync(0xFFFFFFFFu, w0_m, 4 + (lane & 3));
+    const float m_comb = __shfl_sync(0xFFFFFFFFu, w0_m, 8 + (lane & 15));
     if (lane < 4) {
-      const float p = (s_m[lane] * inv_rms) * __ldg(scale_fp32 + 0) +
+      const float p = (m_pre * inv_rms) * __ldg(scale_fp32 + 0) +
                       __ldg(base_fp32 + lane);
-      const float q = (s_m[4 + lane] * inv_rms) * __ldg(scale_fp32 + 1) +
+      const float q = (m_post * inv_rms) * __ldg(scale_fp32 + 1) +
                       __ldg(base_fp32 + 4 + lane);
       out_pre_fp32[static_cast<int64_t>(tok) * 4 + lane] =
           v41_sigmoid_f32(p) + hc_eps;
@@ -652,7 +694,7 @@ __global__ __launch_bounds__(256, 4) void v41_mhc_sinkhorn_reduce80_scale_zb_ker
     }
     float v = 0.0f;
     if (lane < 16) {
-      v = (s_m[8 + lane] * inv_rms) * __ldg(scale_fp32 + 2) +
+      v = (m_comb * inv_rms) * __ldg(scale_fp32 + 2) +
           __ldg(base_fp32 + 8 + lane);
     }
     float rmax = v;
@@ -1150,7 +1192,7 @@ inline OnecatStatus launch_v41_ll_ar_mhc_fused(
                 : "onecat_comm_ll_ar_mhc_transition_fp32(zb_proj80)");
   if (st != ONECAT_OK) return st;
 
-  const dim3 rgrid(static_cast<unsigned>(desc->num_tokens), 4u);
+  const dim3 rgrid(static_cast<unsigned>(desc->num_tokens), 8u);
   if (final_only) {
     v41_mhc_sinkhorn_reduce80_scale_zb_kernel<true>
         <<<rgrid, 256, 0, cu_stream>>>(

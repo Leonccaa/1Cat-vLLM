@@ -744,13 +744,19 @@ fn acceptance_aware_controller_adapts_track_b_and_exact_non_pow2_pp2_shapes_hit_
     assert_eq!(ctrl.resolve_verify_k(8, 2, true), 4);
     assert_eq!(ctrl.resolve_verify_k(16, 2, true), 3);
 
-    // High acceptance at C=8 (4*5=20 <= 24 W2-SG4 fusion ceiling) promotes K=3 -> K=4 (vk=5).
+    // High acceptance at PP2 C=8 (4*5=20 <= 24) promotes K=3 -> K=4 (vk=5), while PP4 C=8
+    // stays at M=8 (2*4=8) instead of crossing the M=8 Volta HMMA/W13 cliff to M=10.
     for _ in 0..10 {
         ctrl.observe(8, 2, 4, &[4; 4]);
     }
     assert_eq!(ctrl.resolve_verify_k(8, 2, true), 5);
-    assert_eq!(ctrl.resolve_verify_k(8, 4, true), 5);
+    assert_eq!(ctrl.resolve_verify_k(8, 4, true), 4);
     assert_eq!(ctrl.resolve_verify_k(8, 2, false), DSPARK_VERIFY_K);
+    // PP4 C=4 (1*5=5 -> 1*6=6 <= 8) still promotes within the M<=8 HMMA tile.
+    for _ in 0..10 {
+        ctrl.observe(4, 4, 5, &[5]);
+    }
+    assert_eq!(ctrl.resolve_verify_k(4, 4, true), 6);
 
     // C=16 stays guarded at M=24 (vk=3, 8*3=24) under high acceptance so it never crosses the
     // M>24 MoE fusion cliff, while low acceptance cleanly demotes to K=1 (vk=2, M=16).

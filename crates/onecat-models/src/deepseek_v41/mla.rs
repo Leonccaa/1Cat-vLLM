@@ -340,7 +340,7 @@ impl DeepseekV41Rank {
             None
         };
         let dcp_ll_max_m = if self.local_q_heads == 16 { 32 } else { 64 };
-        let use_ll_fused_dcp = comp_slot.is_some()
+        let use_ll_fused_dcp = (layer.ratio == 0 || comp_slot.is_some())
             && direct_ring_write
             && self.dcp_size == 4
             && matches!(self.local_q_heads, 8 | 16)
@@ -403,7 +403,7 @@ impl DeepseekV41Rank {
             )?;
         }
         if let Some(idx) = &layer.indexer {
-            *precompact_valid_ratio = 0;
+            *precompact_valid_ratio = -1;
             self.run_mla_indexer_dcp(
                 sess,
                 comm,
@@ -420,18 +420,18 @@ impl DeepseekV41Rank {
         }
 
         // ---- DCP-Sharded FP16 Window Ring + INT8 Group-64 Compressed Top-512 Attention ----
-        if let Some(cslot) = comp_slot
-            && use_ll_fused_dcp
-        {
+        if use_ll_fused_dcp {
             let dcp_c = require_comm(dcp_comm, "DCP LL fused attention")?;
-            let reuse_pre = *precompact_valid_ratio == layer.ratio;
+            let eff_ratio = if comp_slot.is_some() { layer.ratio } else { 0 };
+            let reuse_pre = *precompact_valid_ratio == eff_ratio;
             let attn_desc = OnecatMlaDcpInt8AttnDesc {
                 q_fp16: self.d_dcp_q_ag.as_ptr(),
                 win_ring_fp16: self.win_ring_caches[layer.win_cache_slot].as_ptr(),
                 kv_normed_fp16: ptr::null(),
-                comp_cache_i8: self.comp_kv_i8[cslot].as_ptr(),
-                comp_scales_fp32: DevicePtr::from_buf(&self.comp_kv_scales[cslot])
-                    .as_typed_ptr::<f32>(),
+                comp_cache_i8: comp_slot.map_or(ptr::null(), |s| self.comp_kv_i8[s].as_ptr()),
+                comp_scales_fp32: comp_slot.map_or(ptr::null(), |s| {
+                    DevicePtr::from_buf(&self.comp_kv_scales[s]).as_typed_ptr::<f32>()
+                }),
                 block_table: DevicePtr::from_buf(&self.step_io.d_block_table).as_typed_ptr::<i32>(),
                 token_to_seq: DevicePtr::from_buf(&self.step_io.d_token_to_seq)
                     .as_typed_ptr::<i32>(),
@@ -439,7 +439,11 @@ impl DeepseekV41Rank {
                     .as_typed_ptr::<i32>(),
                 state_slots: DevicePtr::from_buf(&self.step_io.d_state_slots).as_typed_ptr::<i32>(),
                 positions: DevicePtr::from_buf(&self.step_io.d_positions).as_typed_ptr::<i32>(),
-                topk_indices: DevicePtr::from_buf(&self.d_idx_topk).as_typed_ptr::<i32>(),
+                topk_indices: if comp_slot.is_some() {
+                    DevicePtr::from_buf(&self.d_idx_topk).as_typed_ptr::<i32>()
+                } else {
+                    ptr::null()
+                },
                 out_local_fp16: ptr::null_mut(),
                 lse_local_fp32: ptr::null_mut(),
                 workspace: ws_ptr.as_mut_ptr(),
@@ -451,7 +455,7 @@ impl DeepseekV41Rank {
                 head_dim: self.head_dim,
                 max_blocks_per_seq,
                 block_size: self.block_size,
-                ratio: layer.ratio,
+                ratio: eff_ratio,
                 window_size: DSV41_SLIDING_WINDOW,
                 win_ring_len: DSV41_WIN_RING_LEN,
                 topk: self.idx_topk,
@@ -491,9 +495,9 @@ impl DeepseekV41Rank {
                 reuse_pre,
                 stream,
             )?;
-            *precompact_valid_ratio = layer.ratio;
+            *precompact_valid_ratio = eff_ratio;
         } else {
-            *precompact_valid_ratio = 0;
+            *precompact_valid_ratio = -1;
             self.run_mla_dcp_attention(
                 sess,
                 comm,
