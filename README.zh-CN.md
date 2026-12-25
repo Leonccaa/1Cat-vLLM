@@ -62,11 +62,11 @@ Anthropic 多次主张加强对华芯片出口管制，其 CEO 甚至断言，�
 | [DeepSeek 柜机](#deepseek-柜机)<br>16 × V100 32 GB | **1,347.9 tok/s**（32 路总输出）<br>18U 四节点运行 DeepSeek-V4.1-Flash，配置 512K 窗口。 |
 | [RTX 3090 双卡](#rtx-3090-双卡)<br>2 × 48 GiB | **471.4 tok/s**（DFlash2-7）<br>Qwen4-35B-A3B FP8，256K 上下文，基础解码为 159.3 tok/s。 |
 
-V100 数据来自 [v2.0.0 发行报告](https://1catai.com/results/2.0.0/)，RTX 3090 数据来自 [SM86 开发版实测](https://1catai.com/results/SM86/)。投机解码每轮可输出多个 token，不能用轮耗时直接换算生成速度。
+V100 数据来自 [v2.1.0 发行报告与实拍展示](https://1catai.com/results/2.1.0/) 与 [v2.0.0 归档](https://1catai.com/results/2.0.0/)，RTX 3090 数据来自 [SM86 开发版实测](https://1catai.com/results/SM86/)。投机解码每轮可输出多个 token，不能用轮耗时直接换算生成速度。
 
 ## 快速开始
 
-**Tesla V100** 可用 [1Cat Studio](#1cat-studio) 在浏览器中部署，也可[独立安装 1CatRT v2.0.0](#sm70-安装)。**RTX 3090** 请按 [SM86 源码构建](#sm86-源码构建) 部署。
+**Tesla V100** 可用 [1Cat Studio](#1cat-studio) 在浏览器中部署，也可[独立安装 1CatRT v2.1.0](#sm70-安装)。**RTX 3090** 请按 [SM86 源码构建](#sm86-源码构建) 部署。
 
 ### 1Cat Studio
 
@@ -91,19 +91,19 @@ V100 数据来自 [v2.0.0 发行报告](https://1catai.com/results/2.0.0/)，RTX
 
 ### SM70 安装
 
-以下命令独立安装 **1CatRT v2.0.0（仅限 SM70）**。**Ubuntu 22.04 / 24.04（x86_64）** 需要兼容 CUDA 12 的 NVIDIA 驱动。默认包自带 CUDA 运行库，安装脚本会校验压缩包的 SHA-256。
+以下命令独立安装 **1CatRT v2.1.0（仅限 SM70）**。**Ubuntu 22.04 / 24.04（x86_64）** 需要兼容 CUDA 12 的 NVIDIA 驱动。默认包自带 CUDA 运行库，安装脚本会校验压缩包的 SHA-256。
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/1CatAI/1CatRT/v2.0.0/tools/v2/install.sh | sudo bash -s -- --version 2.0.0
+curl -fsSL https://raw.githubusercontent.com/1CatAI/1CatRT/main/tools/v2/install.sh | sudo bash -s -- --version 2.1.0
 onecat --version
 onecat doctor
 ```
 
 **权重已缓存时的冷启动** · 单卡 Qwen2.5-7B 需 **4.4–4.6 秒**，四卡 Qwen3.8-27B 需 **7.0 秒**，四卡 Qwen4-35B 需 **9.3 秒**。首次使用请先下载权重，并为引擎首次打包预留时间。
 
-[Ubuntu 安装包 .deb](https://github.com/1CatAI/1CatRT/releases/download/v2.0.0/1catrt_2.0.0_amd64.deb) · [便携包 .tar.gz](https://github.com/1CatAI/1CatRT/releases/download/v2.0.0/1catrt-2.0.0-linux-x86_64-sm70.tar.gz) · [校验值](https://github.com/1CatAI/1CatRT/releases/download/v2.0.0/SHA256SUMS) · [柜机多节点部署](https://github.com/1CatAI/1CatRT/blob/v2.0.0/docs/sm70_deployment_guide.md?plain=1#L109-L138)
+[Ubuntu 安装包 .deb](https://github.com/1CatAI/1CatRT/releases/download/v2.1.0/1catrt_2.1.0_amd64.deb) · [便携包 .tar.gz](https://github.com/1CatAI/1CatRT/releases/download/v2.1.0/1catrt-2.1.0-linux-x86_64-sm70.tar.gz) · [校验值](https://github.com/1CatAI/1CatRT/releases/download/v2.1.0/SHA256SUMS) · [柜机多节点部署](https://github.com/1CatAI/1CatRT/blob/v2.1.0/docs/sm70_deployment_guide.md?plain=1#L109-L138)
 
-[V100 启动命令生成器](https://1catai.com/results/2.0.0/#sec-start) · [下载 v2.0.0 离线报告](https://github.com/1CatAI/1CatRT/releases/download/v2.0.0/report-2.0.0.html)
+[V100 启动命令生成器与 2.1.0 实拍报告](https://1catai.com/results/2.1.0/#sec-cmd) · [下载 v2.1.0 离线报告](https://github.com/1CatAI/1CatRT/releases/download/v2.1.0/report-2.1.0.html)
 
 <details>
 <summary><strong>在四张 V100 上启动千问 4，发送第一条消息</strong></summary>
@@ -151,21 +151,21 @@ curl -fsS http://127.0.0.1:18000/v1/chat/completions \
 <details>
 <summary><strong>免 root 安装、精简包、Docker 与源码构建</strong></summary>
 
-安装到用户目录时，将上面的 `sudo bash -s -- --version 2.0.0` 换成 `bash -s -- --version 2.0.0 --user`，并将 `~/.local/bin` 加入 `PATH`。已安装 CUDA 12 运行库的主机可追加 `--thin` 使用精简包。下载 Ubuntu 安装包后可执行 `sudo apt install ./1catrt_2.0.0_amd64.deb`。
+安装到用户目录时，将上面的 `sudo bash -s -- --version 2.1.0` 换成 `bash -s -- --version 2.1.0 --user`，并将 `~/.local/bin` 加入 `PATH`。已安装 CUDA 12 运行库的主机可追加 `--thin` 使用精简包。下载 Ubuntu 安装包后可执行 `sudo apt install ./1catrt_2.1.0_amd64.deb`。
 
-**Docker** · 在 v2.0.0 源码根目录执行。
+**Docker** · 在 v2.1.0 源码根目录执行。
 
 ```bash
-docker build -f docker/Dockerfile.v2 -t 1catrt:2.0.0 .
+docker build -f docker/Dockerfile.v2 -t 1catrt:2.1.0 .
 docker run --gpus all --ipc=host -p 127.0.0.1:18000:18000 \
   -v /models:/models:ro -v ~/.cache/1cat:/var/cache/onecat \
-  1catrt:2.0.0 serve --model /models/Qwen4-35B-A3B-NVFP4 --tp 4 --kv-codec int8
+  1catrt:2.1.0 serve --model /models/Qwen4-35B-A3B-NVFP4 --tp 4 --kv-codec int8
 ```
 
 **源码构建** · 需要 CUDA Toolkit 12.8、CMake 3.20+、Ninja、GCC C++20 和 Rust 1.95.0。
 
 ```bash
-git clone --depth 1 --branch v2.0.0 https://github.com/1CatAI/1CatRT.git
+git clone --depth 1 --branch v2.1.0 https://github.com/1CatAI/1CatRT.git
 cd 1CatRT
 
 cmake -S csrc/sm70 -B build/cpp -G Ninja \
@@ -199,14 +199,14 @@ export ONECAT_SM86_LIB_DIR="$PWD/build/sm86"
 
 ## 开发进展
 
-`main` 分支相对 `v2.0.0` 已合入 150+ 提交，详见 [2.0.1 发布说明](RELEASE.md)与 [更新日志](CHANGELOG.md)。在 `v2.0.1` 预编译包发布前，上面的安装命令默认下载 **v2.0.0 正式版**。
+`main` 分支相对 `v2.0.0` 已合入 156+ 提交，详见 [2.1.0 发布说明](RELEASE.md)、[更新日志](CHANGELOG.md)与 [2.1.0 交互式实测及 V100 实拍展示](https://1catai.com/results/2.1.0/)。
 
 - **SM86**　主分支已支持[按 GPU 架构加载后端](https://github.com/1CatAI/1CatRT/pull/2060)。[注意力优化](https://github.com/1CatAI/1CatRT/pull/2088)将双卡 RTX 3090 上 Qwen4-35B-A3B FP8 的 256K 预填充时间从 **27.39 秒缩短至 23.08 秒**。
-- **模型与多机**　新增 Mistral 5 Nano（95B-A7B MXFP4 + Pixtral 视觉）、Muse-Glimmer 1.5（30B NVFP4/BF16 + 视觉 + DFlash2 + 1M FP16 SWA 环形缓存）、MiniMax H3 Image / Ref2VA SM70 原生管线、DeepSeek-V4.1 `PP2 × TP8` / `PP3`，以及 `csrc/core` + `csrc/sm70` + `csrc/sm86` 正交多架构后端插件。
+- **模型与多机**　新增 Mistral 5 Nano（95B-A7B MXFP4 + Pixtral 视觉）、Muse-Glimmer 1.5（30B NVFP4/BF16 + 视觉 + DFlash2 + 1M FP16 SWA 环形缓存）、MiniMax H3 Image / Ref2VA 音视频 SM70 原生管线、DeepSeek-V4.1 `PP2 × TP8` / `PP3`，以及 `csrc/core` + `csrc/sm70` + `csrc/sm86` 正交多架构后端插件。
 - **吞吐与调度**　新增编译图 DPxEP 后端（ABI `20400`）与锁步调度器、TinyLFU HiCache + L1/L2 前缀状态分层、滚动 decode 前沿前缀检查点、Mini-PD 默认关闭（`--prefill-lane` 按需开启）；4× V100 下 24 路代码解码提速 +11%～+49%，24 Agent 并发首字延迟降低 37%～98%。
-- **Agent 体验与稳定性**　全解析方言统一 $O(n)$ 增量打字机工具调用流式输出（覆盖 OpenAI / Anthropic / Responses 三协议）、修复 575.x 驱动 TP2 启动死锁（`#2187`）、16 GB V100 不动点显存预算、PCIe P2P + CUDA-Graph 解锁，以及 Mistral / Muse-Glimmer 工具调用加固。
+- **Agent 体验与稳定性**　全解析方言统一 $O(n)$ 增量打字机工具调用流式输出（覆盖 OpenAI / Anthropic / Responses 三协议）、清零 575.x 驱动与 cuBLAS/mHC 死锁（`#2187` `#2191` `#2194` `#2195`）、对齐分层 QSA 跨卡预填切分（`#2193`）、16 GB V100 不动点显存预算、PCIe P2P + CUDA-Graph 解锁与强关截断流上报（`#2202`）。
 
-**升级时请成对替换** `onecat` 和 `lib1cat_sm70.so`。v2.0.0 的 C ABI 为 `20302`，当前 `2.0.1` 为 [`20400`](csrc/core/include/onecat/types.h#L16)，两者不可混用。
+**升级时请成对替换** `onecat` 和 `lib1cat_sm70.so`。v2.0.0 的 C ABI 为 `20302`，`2.1.0` 为 [`20400`](csrc/core/include/onecat/types.h#L16)，两者不可混用。
 
 ## 实机演示
 

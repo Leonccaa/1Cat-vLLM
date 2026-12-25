@@ -62,11 +62,11 @@ That is why 1CatRT has adopted the [MIT + NO CLAUDE License (MITNC-1.0)](LICENSE
 | [DeepSeek rack](#deepseek-rack)<br>16 × V100 32 GB | **1,347.9 output tok/s** across 32 streams<br>DeepSeek-V4.1-Flash on four nodes in an 18U rack with a 512K context limit. |
 | [Dual RTX 3090](#dual-rtx-3090)<br>2 × 48 GiB | **471.4 output tok/s** with DFlash2-7<br>Qwen4-35B-A3B FP8 at 256K context, up from 159.3 tok/s with base decoding. |
 
-V100 results come from the [v2.0.0 release report](https://1catai.com/results/2.0.0/). RTX 3090 results come from the [SM86 development build](https://1catai.com/results/SM86/). A speculative round may produce several tokens, so its duration alone cannot give the output rate.
+V100 results come from the [v2.1.0 release report](https://1catai.com/results/2.1.0/) and [v2.0.0 archive](https://1catai.com/results/2.0.0/). RTX 3090 results come from the [SM86 development build](https://1catai.com/results/SM86/). A speculative round may produce several tokens, so its duration alone cannot give the output rate.
 
 ## Quick start
 
-On **Tesla V100**, use [1Cat Studio](#1cat-studio) in a browser or [install 1CatRT v2.0.0 directly](#install-on-sm70). For **RTX 3090**, [build the SM86 backend from source](#build-for-sm86).
+On **Tesla V100**, use [1Cat Studio](#1cat-studio) in a browser or [install 1CatRT v2.1.0 directly](#install-on-sm70). For **RTX 3090**, [build the SM86 backend from source](#build-for-sm86).
 
 ### 1Cat Studio
 
@@ -91,19 +91,19 @@ On **Tesla V100**, use [1Cat Studio](#1cat-studio) in a browser or [install 1Cat
 
 ### Install on SM70
 
-These commands install **standalone 1CatRT v2.0.0 for SM70 only**. On **Ubuntu 22.04 or 24.04 (x86_64)**, install an NVIDIA driver compatible with CUDA 12. The default package includes the CUDA runtime. The installer verifies the archive with SHA-256.
+These commands install **standalone 1CatRT v2.1.0 for SM70 only**. On **Ubuntu 22.04 or 24.04 (x86_64)**, install an NVIDIA driver compatible with CUDA 12. The default package includes the CUDA runtime. The installer verifies the archive with SHA-256.
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/1CatAI/1CatRT/v2.0.0/tools/v2/install.sh | sudo bash -s -- --version 2.0.0
+curl -fsSL https://raw.githubusercontent.com/1CatAI/1CatRT/main/tools/v2/install.sh | sudo bash -s -- --version 2.1.0
 onecat --version
 onecat doctor
 ```
 
 With the weight cache warm, a fresh process was ready in **4.4–4.6 s** for Qwen2.5-7B on one GPU, **7.0 s** for Qwen3.8-27B on four and **9.3 s** for Qwen4-35B on four. Download the weights before first use and allow extra time for the initial pack.
 
-[Ubuntu .deb](https://github.com/1CatAI/1CatRT/releases/download/v2.0.0/1catrt_2.0.0_amd64.deb) · [Portable .tar.gz](https://github.com/1CatAI/1CatRT/releases/download/v2.0.0/1catrt-2.0.0-linux-x86_64-sm70.tar.gz) · [Checksums](https://github.com/1CatAI/1CatRT/releases/download/v2.0.0/SHA256SUMS) · [Multi-node deployment](https://github.com/1CatAI/1CatRT/blob/v2.0.0/docs/sm70_deployment_guide.md?plain=1#L109-L138)
+[Ubuntu .deb](https://github.com/1CatAI/1CatRT/releases/download/v2.1.0/1catrt_2.1.0_amd64.deb) · [Portable .tar.gz](https://github.com/1CatAI/1CatRT/releases/download/v2.1.0/1catrt-2.1.0-linux-x86_64-sm70.tar.gz) · [Checksums](https://github.com/1CatAI/1CatRT/releases/download/v2.1.0/SHA256SUMS) · [Multi-node deployment](https://github.com/1CatAI/1CatRT/blob/v2.1.0/docs/sm70_deployment_guide.md?plain=1#L109-L138)
 
-[V100 launch command generator](https://1catai.com/results/2.0.0/#sec-start) · [Offline v2.0.0 report](https://github.com/1CatAI/1CatRT/releases/download/v2.0.0/report-2.0.0.html)
+[V100 launch command generator & 2.1.0 report](https://1catai.com/results/2.1.0/#sec-cmd) · [Offline v2.1.0 report](https://github.com/1CatAI/1CatRT/releases/download/v2.1.0/report-2.1.0.html)
 
 <details>
 <summary><strong>Start Qwen4 on four V100s and send a request</strong></summary>
@@ -151,21 +151,21 @@ curl -fsS http://127.0.0.1:18000/v1/chat/completions \
 <details>
 <summary><strong>Non-root install, thin package, Docker and source builds</strong></summary>
 
-For a user install, replace `sudo bash -s -- --version 2.0.0` with `bash -s -- --version 2.0.0 --user` and add `~/.local/bin` to `PATH`. Use `--thin` only with a CUDA 12 runtime already installed. Install the downloaded Ubuntu package with `sudo apt install ./1catrt_2.0.0_amd64.deb`.
+For a user install, replace `sudo bash -s -- --version 2.1.0` with `bash -s -- --version 2.1.0 --user` and add `~/.local/bin` to `PATH`. Use `--thin` only with a CUDA 12 runtime already installed. Install the downloaded Ubuntu package with `sudo apt install ./1catrt_2.1.0_amd64.deb`.
 
-**Docker** · Run from the v2.0.0 source root.
+**Docker** · Run from the v2.1.0 source root.
 
 ```bash
-docker build -f docker/Dockerfile.v2 -t 1catrt:2.0.0 .
+docker build -f docker/Dockerfile.v2 -t 1catrt:2.1.0 .
 docker run --gpus all --ipc=host -p 127.0.0.1:18000:18000 \
   -v /models:/models:ro -v ~/.cache/1cat:/var/cache/onecat \
-  1catrt:2.0.0 serve --model /models/Qwen4-35B-A3B-NVFP4 --tp 4 --kv-codec int8
+  1catrt:2.1.0 serve --model /models/Qwen4-35B-A3B-NVFP4 --tp 4 --kv-codec int8
 ```
 
 **Build from source** · Use CUDA Toolkit 12.8, CMake 3.20+, Ninja, GCC with C++20 and Rust 1.95.0.
 
 ```bash
-git clone --depth 1 --branch v2.0.0 https://github.com/1CatAI/1CatRT.git
+git clone --depth 1 --branch v2.1.0 https://github.com/1CatAI/1CatRT.git
 cd 1CatRT
 
 cmake -S csrc/sm70 -B build/cpp -G Ninja \
@@ -199,14 +199,14 @@ Check that `doctor` reports `lib1cat_sm86.so`. Keep using the `onecat` binary fr
 
 ## Development updates
 
-The [2.0.1 release notes](RELEASE.md) and [CHANGELOG](CHANGELOG.md) document the `2.0.1` changes on `main` since `v2.0.0` (150+ commits). The install commands above download the **v2.0.0 release** until `v2.0.1` prebuilt assets are published.
+The [2.1.0 release notes](RELEASE.md), [CHANGELOG](CHANGELOG.md), and [2.1.0 interactive report & V100 showcase](https://1catai.com/results/2.1.0/) document the `2.1.0` changes on `main` since `v2.0.0` (156+ commits).
 
 - **SM86** · The [runtime backend loader](https://github.com/1CatAI/1CatRT/pull/2060) is on `main`. [Attention optimizations](https://github.com/1CatAI/1CatRT/pull/2088) cut 256K prefill time for Qwen4-35B-A3B FP8 on two RTX 3090s from **27.39 s to 23.08 s**.
-- **Models & Multi-Node.** Adds Mistral 5 Nano (95B-A7B MXFP4 + Pixtral vision), Muse-Glimmer 1.5 (30B NVFP4/BF16 + Vision + DFlash2 + 1M FP16 SWA ring), native MiniMax H3 Image & Ref2VA on SM70, DeepSeek-V4.1 `PP2 × TP8` / `PP3`, and the orthogonal `csrc/core` + `csrc/sm70` + `csrc/sm86` plugin backend.
+- **Models & Multi-Node.** Adds Mistral 5 Nano (95B-A7B MXFP4 + Pixtral vision), Muse-Glimmer 1.5 (30B NVFP4/BF16 + Vision + DFlash2 + 1M FP16 SWA ring), native MiniMax H3 Image & Ref2VA audio-video on SM70, DeepSeek-V4.1 `PP2 × TP8` / `PP3`, and the orthogonal `csrc/core` + `csrc/sm70` + `csrc/sm86` plugin backend.
 - **Throughput & Scheduling.** Compiled-graph DPxEP (ABI `20400`) + lockstep scheduler, TinyLFU HiCache + L1/L2 prefix state tiering, rolling decode-frontier prefix checkpoints, Mini-PD default-off (`--prefill-lane` opt-in), and +11% to +49% 24-stream decode / -37% to -98% 24-agent TTFT speedups on 4× V100.
-- **Agent UX & Reliability.** Unified $O(n)$ incremental typewriter tool-call streaming across all parser dialects (`/v1/chat/completions`, `/v1/messages`, `/v1/responses`), 575.x driver TP2 boot deadlock fix (`#2187`), 16 GB V100 fixed-point VRAM budgeting, PCIe P2P + CUDA-Graph unlock, and Muse-Glimmer / Mistral tool-call hardening.
+- **Agent UX & Reliability.** Unified $O(n)$ incremental typewriter tool-call streaming across all parser dialects (`/v1/chat/completions`, `/v1/messages`, `/v1/responses`), 575.x driver TP2 boot & cuBLAS/mHC deadlock fixes (`#2187`, `#2191`, `#2194`, `#2195`), tiered QSA DCP split alignment (`#2193`), 16 GB V100 fixed-point VRAM budgeting, PCIe P2P + CUDA-Graph unlock, and forced-shutdown stream error reporting (`#2202`).
 
-**Keep `onecat` and `lib1cat_sm70.so` together.** The v2.0.0 release uses C ABI `20302`. `2.0.1` on `main` uses [`20400`](csrc/core/include/onecat/types.h#L16). The two pairs are incompatible.
+**Keep `onecat` and `lib1cat_sm70.so` together.** The v2.0.0 release uses C ABI `20302`. `2.1.0` uses [`20400`](csrc/core/include/onecat/types.h#L16). The two pairs are incompatible.
 
 ## Hardware demos
 

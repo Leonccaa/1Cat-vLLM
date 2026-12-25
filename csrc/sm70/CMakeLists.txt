@@ -1,12 +1,12 @@
 # SPDX-License-Identifier: LicenseRef-MITNC-1.0
 # Copyright (c) 2025-2026 1CatAI and contributors
-# 1CatRT 2.0.1 — Pure C++20 / CUDA 12.8 SM70 Build (Zero Torch, Zero Python).
+# 1CatRT 2.1.0 — Pure C++20 / CUDA 12.8 SM70 Build (Zero Torch, Zero Python).
 cmake_minimum_required(VERSION 3.20)
 
 # Lock Volta SM70 AOT target before project() initializes CUDA language flags.
 set(CMAKE_CUDA_ARCHITECTURES 70 CACHE STRING "Target CUDA architectures (SM70 Volta)" FORCE)
 
-project(onecat_sm70 VERSION 2.0.1 LANGUAGES CXX CUDA)
+project(onecat_sm70 VERSION 2.1.0 LANGUAGES CXX CUDA)
 
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -246,10 +246,10 @@ find_program(ONECAT_BIN
     "${ONECAT_REPO_ROOT}/crates/target/release"
     "${ONECAT_REPO_ROOT}/target/release"
     "${CMAKE_BINARY_DIR}/../cargo-target/release"
-  DOC "Path to compiled 1CatRT 2.0.1 pure-Rust onecat binary"
+  DOC "Path to compiled 1CatRT 2.1.0 pure-Rust onecat binary"
 )
 if(NOT ONECAT_BIN)
-  set(ONECAT_BIN "onecat" CACHE FILEPATH "Path to compiled 1CatRT 2.0.1 pure-Rust onecat binary" FORCE)
+  set(ONECAT_BIN "onecat" CACHE FILEPATH "Path to compiled 1CatRT 2.1.0 pure-Rust onecat binary" FORCE)
 endif()
 
 add_custom_target(v2_audit
