@@ -388,8 +388,10 @@ impl Qwen4MoeRank {
             df_meta_early.as_deref(),
             mtp_kv_layers,
             mtp_weights::tier_min_hot_pages(
-                &arena,
                 mtp_kv_layers,
+                mtp_steps > 0
+                    && plan.host_kv.active_sparse_enabled()
+                    && mtp_weights::has_mtp_indexer(&arena),
                 max_step_tokens,
                 block_size as usize,
                 spec_max_batch,

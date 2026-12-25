@@ -160,8 +160,7 @@ impl Qwen4ExecView<'_> {
         let ks = DeviceMutPtr::from_opt_buf(kv.k_scales.as_ref());
         let vs = DeviceMutPtr::from_opt_buf(kv.v_scales.as_ref());
         let (kv_slot_mapping, _) = self.prepare_arena_write(
-            &mtp.kv_arena,
-            mtp.tiered_kv.as_ref(),
+            (&mtp.kv_arena, mtp.tiered_kv.as_ref()),
             li,
             slot_mapping_ptr,
             num_tokens,

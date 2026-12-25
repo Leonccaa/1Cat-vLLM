@@ -52,22 +52,25 @@ pub(super) fn count_mtp_layers(arena: &WeightArena) -> usize {
     n
 }
 
+pub(super) fn has_mtp_indexer(arena: &WeightArena) -> bool {
+    LinearWeight::resolve_opt(arena, "mtp.layers.0.self_attn.indexer.index_qk_proj").is_some()
+}
+
 /// A single indexed draft layer writes the prefill chunk, then reads just
 /// the final queries. During sync, all K+1 queries can pick disjoint pages
 /// on the same DCP rank. Size for the larger operation before enabling it.
 pub(super) fn tier_min_hot_pages(
-    arena: &WeightArena,
     layers: usize,
+    indexed: bool,
     max_tokens: usize,
     block: usize,
     batch: usize,
     steps: usize,
     topk: usize,
 ) -> Option<usize> {
-    if layers != 1 {
+    if layers != 1 || !indexed {
         return None;
     }
-    LinearWeight::resolve_opt(arena, "mtp.layers.0.self_attn.indexer.index_qk_proj")?;
     let writes = max_tokens.div_ceil(block) + 2 * batch;
     Some(writes.max(batch * (steps + 1) * topk))
 }
@@ -116,6 +119,10 @@ pub(super) struct Qwen4MtpShared {
 }
 
 impl Qwen4MtpShared {
+    pub(super) fn active_tier(&self) -> Option<&TieredKvShared> {
+        self.tiered_kv.as_ref().filter(|t| t.is_overflow_active())
+    }
+
     // The next draft step immediately reuses the lane's write slots. Join
     // before reuse, including the KV-only prefill path with no attention.
     pub(super) fn flush_tiered_writes(
@@ -125,8 +132,7 @@ impl Qwen4MtpShared {
         tokens: i32,
         stream: OnecatStream,
     ) -> Result<()> {
-        if let (Some(tier), Some(lane)) = (&self.tiered_kv, scratch)
-            && tier.is_overflow_active()
+        if let (Some(tier), Some(lane)) = (self.active_tier(), scratch)
             && lane.flush_layer_writes(tier, &self.kv_arena, 0, slots, tokens, stream)?
         {
             lane.join_write_behind(tier, stream)?;

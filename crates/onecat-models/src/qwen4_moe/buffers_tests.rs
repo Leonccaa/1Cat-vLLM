@@ -564,3 +564,33 @@ fn tiered_mtp_charges_the_effective_draft_codec_and_keeps_dcp_shards_aligned() {
         }
     }
 }
+
+#[test]
+fn draft_layout_requires_one_indexed_layer_and_strict_capacity_growth() {
+    use super::super::{mtp_weights::tier_min_hot_pages, tiered_kv::select_draft_layout};
+
+    let required = |layers, indexed| tier_min_hot_pages(layers, indexed, 4096, 16, 4, 4, 129);
+    let min_hot = required(1, true);
+    assert_eq!(min_hot, Some(4 * 5 * 129));
+    assert_eq!(tier_min_hot_pages(1, true, 4097, 16, 1, 1, 129), Some(259));
+    let resident = Some((10_000, 6_000));
+    let larger = Some((12_000, 5_160));
+    let choose = |gpu, host, min| select_draft_layout(|tier| if tier { host } else { gpu }, min, 2);
+    for min in [required(0, false), required(1, false), required(2, true)] {
+        assert_eq!(choose(resident, larger, min), (resident, false));
+    }
+    // DCP2, exactly enough physical slots per rank vs one page short.
+    assert_eq!(choose(resident, larger, min_hot), (larger, true));
+    assert_eq!(
+        choose(resident, Some((12_000, 5_158)), min_hot),
+        (resident, false)
+    );
+    assert_eq!(
+        choose(resident, Some((10_000, 7_000)), min_hot),
+        (resident, false)
+    );
+    assert_eq!(choose(larger, resident, min_hot), (larger, false));
+    assert_eq!(choose(None, larger, min_hot), (larger, true));
+    assert_eq!(choose(resident, None, min_hot), (resident, false));
+    assert_eq!(choose(None, None, min_hot), (None, false));
+}

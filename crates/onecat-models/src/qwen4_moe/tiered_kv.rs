@@ -1,12 +1,7 @@
 // SPDX-License-Identifier: LicenseRef-MITNC-1.0
 // Copyright (c) 2025-2026 1CatAI and contributors
-// 1CatRT V2 — Qwen4-MoE Unified Tiered Host KV Glue (Zero-Overhead Fast Path + Active Overflow).
-//
-// Keeps `qsa.rs` and `layers.rs` strictly <= 800 LOC while wiring:
-//   - Fast Path (`!overflow_active`): ZERO extra kernel launches (exact GPU-resident path).
-//   - Overflow Path (`overflow_active`): `prepare_layer_writes` -> KV write -> async
-//     `flush_layer_writes` -> QSA Scorer+TopK -> `resolve_layer_read` -> Attention ->
-//     single CUDA-Graph-safe `join_write_behind` at the end of the forward pass.
+// Target and MTP score virtual pages. Only overflow remaps KV reads and writes
+// into GPU hot slots. The draft joins each flush before reusing target scratch.
 
 use anyhow::Result;
 use onecat_ops::attention as ops_attn;
@@ -98,6 +93,24 @@ pub(super) fn compute_qwen4_tiered_kv_geometry(
     Some((total_virt, l1_hot_virt))
 }
 
+/// Keep the resident draft on ties. Each rank needs enough physical hot slots
+/// even if every selected page belongs to the same DCP shard.
+pub(super) fn select_draft_layout(
+    geometry: impl Fn(bool) -> Option<(usize, usize)>,
+    min_hot: Option<usize>,
+    dcp: usize,
+) -> (Option<(usize, usize)>, bool) {
+    let resident = geometry(false);
+    if let Some(required) = min_hot
+        && let Some((total, hot)) = geometry(true)
+        && hot / dcp.max(1) >= required
+        && resident.is_none_or(|(blocks, _)| total > blocks)
+    {
+        return (Some((total, hot)), true);
+    }
+    (resident, false)
+}
+
 /// Allocates `PagedKvArena` and optional `TieredKvShared` for Qwen4-MoE, returning
 /// `(kv_arena, tiered_kv, total_virtual_blocks, optional MTP tier configuration)`.
 #[allow(clippy::too_many_arguments)]
@@ -152,12 +165,11 @@ pub(super) fn alloc_qwen4_kv_arena_and_tiered(
             if tier_draft { draft_page } else { 0 },
         )
     };
-    let resident = has_qsa_indexer.then(|| geometry(false)).flatten();
-    let tiered = mtp_min_hot
-        .filter(|_| has_qsa_indexer)
-        .and_then(|min_hot| geometry(true).filter(|&(_, hot)| hot / dcp_size.max(1) >= min_hot));
-    let tier_draft = tiered.map(|g| g.0) > resident.map(|g| g.0);
-    let geom = if tier_draft { tiered } else { resident };
+    let (geom, tier_draft) = if has_qsa_indexer {
+        select_draft_layout(geometry, mtp_min_hot, dcp_size)
+    } else {
+        (None, false)
+    };
     let arena_blocks = geom.map_or(native_total_kv_blocks, |(_, hv)| hv + 1);
     let kv_arena = PagedKvArena::alloc_dcp(
         sess,
@@ -225,20 +237,13 @@ impl Qwen4ExecView<'_> {
         stream: OnecatStream,
     ) -> Result<(DevicePtr, bool)> {
         let sh = self.shared;
-        self.prepare_arena_write(
-            &sh.kv_arena,
-            sh.tiered_kv.as_ref(),
-            li,
-            virtual_slots,
-            num_tokens,
-            stream,
-        )
+        let kv = (&sh.kv_arena, sh.tiered_kv.as_ref());
+        self.prepare_arena_write(kv, li, virtual_slots, num_tokens, stream)
     }
 
     pub(super) fn prepare_arena_write(
         &self,
-        arena: &PagedKvArena,
-        tier: Option<&TieredKvShared>,
+        (arena, tier): (&PagedKvArena, Option<&TieredKvShared>),
         li: usize,
         virtual_slots: DevicePtr,
         num_tokens: i32,
@@ -301,8 +306,9 @@ impl Qwen4ExecView<'_> {
         stream: OnecatStream,
     ) -> Result<DevicePtr> {
         let sh = self.shared;
-        let kv = (&sh.kv_arena, sh.tiered_kv.as_ref());
-        self.resolve_arena_read(kv, li, use_sparse, ptrs, dims, flags, stream)
+        let (pin, active) = flags;
+        let kv = (&sh.kv_arena, sh.tiered_kv.as_ref().filter(|_| active));
+        self.resolve_arena_read(kv, li, use_sparse, ptrs, dims, pin, stream)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -313,15 +319,11 @@ impl Qwen4ExecView<'_> {
         use_sparse: bool,
         ptrs: &TargetStepPtrs,
         dims: (i32, i32, i32),
-        flags: (bool, bool),
+        pin_active_writes: bool,
         stream: OnecatStream,
     ) -> Result<DevicePtr> {
         let (num_seqs, num_tokens, max_blocks_per_seq) = dims;
-        let (pin_active_writes, tiered_active) = flags;
         let virt_bt = DevicePtr::from_buf(self.d_block_table);
-        if !tiered_active {
-            return Ok(virt_bt);
-        }
         let sh = self.shared;
         let (Some(tkv), Some(sc_tkv)) = (tier, self.tiered_scratch) else {
             return Ok(virt_bt);
