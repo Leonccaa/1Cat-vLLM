@@ -10,7 +10,6 @@
 
 use std::collections::{HashMap, VecDeque};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicUsize, Ordering};
 
 use anyhow::{Context, Result, bail};
 use onecat_kv::{
@@ -279,21 +278,35 @@ impl Drop for NumaInterleaveGuard {
 /// Process-wide registry deduplicating identical L2 HiCache KV host slabs across TP ranks
 /// within the same `kv_replica_group` (e.g. TP4 with 1 KV head at `dcp_size == 1`).
 pub(super) struct SharedHostKvRegistry {
-    pub(super) min_hot_blocks: AtomicUsize,
+    // Minimum hot blocks and whether every rank can enter overflow.
+    hot_pool: Mutex<(usize, bool)>,
     groups: Mutex<HashMap<usize, Arc<PinnedBuf<u8>>>>,
 }
 
 impl SharedHostKvRegistry {
     pub(super) fn new() -> Arc<Self> {
         Arc::new(Self {
-            min_hot_blocks: AtomicUsize::new(usize::MAX),
+            hot_pool: Mutex::new((usize::MAX, true)),
             groups: Mutex::default(),
         })
     }
 
     pub(super) fn clear(&self) {
         self.groups.lock().clear();
-        self.min_hot_blocks.store(usize::MAX, Ordering::Relaxed);
+        *self.hot_pool.lock() = (usize::MAX, true);
+    }
+
+    pub(super) fn register_capacity(&self, hot: usize, usable: usize) {
+        let mut pool = self.hot_pool.lock();
+        pool.0 = pool.0.min(hot);
+        pool.1 &= hot < usable;
+    }
+
+    // A GPU-only rank cannot join the overflow transition or split its DCP calls.
+    // Keep the scheduler in the identity-mapped range if any peer stayed resident.
+    pub(super) fn rank_limits(&self, hot: usize, usable: usize) -> (usize, usize) {
+        let (common_hot, all_tiered) = *self.hot_pool.lock();
+        (common_hot, if all_tiered { usable } else { hot })
     }
 
     fn get_or_alloc(&self, group_id: usize, slab_bytes: usize) -> Result<Arc<PinnedBuf<u8>>> {
@@ -715,13 +728,17 @@ mod tests {
     use super::*;
 
     #[test]
-    fn wake_can_use_a_larger_common_hot_pool() {
+    fn overflow_requires_every_rank_and_wake_recomputes_the_limit() {
         let registry = SharedHostKvRegistry::new();
-        for (a, b) in [(32_794, 33_374), (49_904, 49_324)] {
-            registry.min_hot_blocks.fetch_min(a, Ordering::Relaxed);
-            registry.min_hot_blocks.fetch_min(b, Ordering::Relaxed);
-            assert_eq!(registry.min_hot_blocks.load(Ordering::Relaxed), a.min(b));
-            registry.clear();
-        }
+        registry.register_capacity(36_096, 37_682);
+        registry.register_capacity(37_773, 37_773);
+        assert_eq!(registry.rank_limits(36_096, 37_682), (36_096, 36_096));
+        assert_eq!(registry.rank_limits(37_773, 37_773), (36_096, 37_773));
+
+        registry.clear();
+        registry.register_capacity(49_904, 60_000);
+        registry.register_capacity(49_324, 60_000);
+        assert_eq!(registry.rank_limits(49_904, 60_000), (49_324, 60_000));
+        assert_eq!(registry.rank_limits(49_324, 60_000), (49_324, 60_000));
     }
 }
