@@ -414,6 +414,13 @@ pub(super) fn rank_worker_init(ctx: &RankCtx) -> Result<(ActiveRankState, RankIn
         );
         let mut runner =
             build_model_runner(&ctx.sess, arena, &ctx.model_cfg, &rank_plan, ctx.rank)?;
+        // Sparse prefill uses the hot budget to split collectives. Agree on the
+        // tightest rank across the existing init barrier, before warmup or capture.
+        if ctx.plan.host_kv.active_sparse_enabled() {
+            ctx.shared_host_kv
+                .min_hot_blocks
+                .fetch_min(runner.l1_hot_kv_blocks(), Ordering::Relaxed);
+        }
         // Different ranks may downsize the draft batch differently. Capture exactly the same
         // set of graphs on every rank or a larger rank can deadlock at its next barrier.
         ctx.spec_batch_limit.fetch_min(
@@ -503,6 +510,9 @@ pub(super) fn rank_worker_init(ctx: &RankCtx) -> Result<(ActiveRankState, RankIn
         sampler_bufs,
         max_batch,
     ) = init_res?;
+    if ctx.plan.host_kv.active_sparse_enabled() {
+        runner.limit_tiered_prefill(ctx.shared_host_kv.min_hot_blocks.load(Ordering::Relaxed));
+    }
     let stream = ctx.sess.compute_stream();
     // When Same-GPU Mini-PD is enabled, captured decode graphs replay on the complementary
     // Green Context (`decode_reserved_sms`). Advertise that SM cap before capture so every

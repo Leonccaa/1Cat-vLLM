@@ -109,3 +109,20 @@ fn a_shared_int8_draft_counts_as_one_host_layer_and_keeps_its_index() {
     }
     assert!(pool(true, 132).1 > pool(true, 256).1);
 }
+
+#[test]
+fn unequal_dcp_hot_budgets_straddle_prefill_collective_widths() {
+    // QFN TP4, DCP2. A 4096-token pass reserves 145 local slots for writes.
+    let split = |hot: usize, blocks| prefill_sub_queries(hot / 2 - 145, TOPK, 1, 4096, blocks);
+    for (lo, hi, rows) in [(16_438, 16_728, 64), (24_703, 24_993, 128)] {
+        let ranks = [2 * lo, 2 * hi];
+        assert_eq!(split(ranks[0], 28_672), Some(rows));
+        assert_eq!(split(ranks[1], 28_672), Some(rows + 64));
+        let common = ranks[0].min(ranks[1]);
+        for local in ranks {
+            let hot = local.min(common);
+            assert_eq!(split(hot, lo - 145), None);
+            assert_eq!(split(hot, lo - 144), Some(rows));
+        }
+    }
+}

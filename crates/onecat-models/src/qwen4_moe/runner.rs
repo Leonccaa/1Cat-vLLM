@@ -410,6 +410,12 @@ impl ModelRunner for Qwen4MoeRank {
         self.usable_kv_blocks_impl()
     }
 
+    fn limit_tiered_prefill(&mut self, blocks: usize) {
+        if let Some(tkv) = &self.shared.tiered_kv {
+            tkv.limit_prefill(blocks);
+        }
+    }
+
     fn l1_hot_kv_blocks(&self) -> usize {
         self.l1_hot_kv_blocks_impl()
     }

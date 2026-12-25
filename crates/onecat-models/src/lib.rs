@@ -154,6 +154,9 @@ pub trait ModelRunner: Send {
         self.usable_kv_blocks()
     }
 
+    /// Cap sparse prefill splits by the common L1 budget, measured in virtual blocks.
+    fn limit_tiered_prefill(&mut self, _blocks: usize) {}
+
     /// Number of usable GDN recurrent state slots (excluding reserved dummy & prefix-snapshot slots).
     fn usable_gdn_slots(&self) -> usize;
 

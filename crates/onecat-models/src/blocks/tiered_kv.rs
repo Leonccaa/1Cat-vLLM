@@ -12,7 +12,7 @@
 use std::ffi::c_void;
 use std::ptr;
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicUsize, Ordering};
 
 use anyhow::{Context, Result, bail};
 use onecat_ops::attention as ops_attn;
@@ -94,6 +94,7 @@ pub struct TieredKvShared {
     l1_hot_virtual_blocks: usize,
     virtual_dummy_block: i32,
     hot_capacity: usize,
+    prefill_capacity: AtomicUsize,
     phys_hot_dummy: i32,
     host_pages: usize,
     miss_capacity: usize,
@@ -282,6 +283,7 @@ impl TieredKvShared {
             l1_hot_virtual_blocks: cfg.l1_hot_virtual_blocks.min(kv_arena.usable_blocks),
             virtual_dummy_block,
             hot_capacity,
+            prefill_capacity: AtomicUsize::new(hot_capacity),
             phys_hot_dummy,
             host_pages,
             miss_capacity,
@@ -352,7 +354,12 @@ impl TieredKvShared {
         self.hot_capacity
     }
 
-    /// Returns the currently active hot-slot partition capacity for `lane_id` (`0`=Main, `1`=Lane).
+    pub(crate) fn limit_prefill(&self, blocks: usize) {
+        self.prefill_capacity
+            .store(blocks / self.dcp_size, Ordering::Relaxed);
+    }
+
+    /// Slots available for splitting sparse prefill, common to the participating ranks.
     #[inline]
     pub fn partition_hot_capacity(&self, lane_id: i32) -> usize {
         let b = (self.lane_boundary_atomic.load(Ordering::Relaxed).max(0) as usize)
@@ -362,6 +369,7 @@ impl TieredKvShared {
         } else {
             self.hot_capacity.saturating_sub(b)
         }
+        .min(self.prefill_capacity.load(Ordering::Relaxed))
     }
 
     #[inline]
