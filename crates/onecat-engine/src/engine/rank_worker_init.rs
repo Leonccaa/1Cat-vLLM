@@ -416,12 +416,6 @@ pub(super) fn rank_worker_init(ctx: &RankCtx) -> Result<(ActiveRankState, RankIn
         );
         let mut runner =
             build_model_runner(&ctx.sess, arena, &ctx.model_cfg, &rank_plan, ctx.rank)?;
-        // Sparse prefill uses the hot budget to split collectives. Agree on the
-        // tightest rank across the existing init barrier, before warmup or capture.
-        if ctx.plan.host_kv.active_sparse_enabled() {
-            ctx.shared_host_kv
-                .register_capacity(runner.l1_hot_kv_blocks(), runner.usable_kv_blocks());
-        }
         // Different ranks may downsize the draft batch differently. Capture exactly the same
         // set of graphs on every rank or a larger rank can deadlock at its next barrier.
         ctx.spec_batch_limit.fetch_min(
@@ -457,6 +451,15 @@ pub(super) fn rank_worker_init(ctx: &RankCtx) -> Result<(ActiveRankState, RankIn
             Some(ctx.shared_host_kv.as_ref()),
             stream,
         )?;
+        // Agree before capture. Prefill splits and the decision to enter a
+        // lockstep state allocation must be identical on all ranks.
+        if ctx.plan.host_kv.active_sparse_enabled() {
+            ctx.shared_host_kv.register_capacity(
+                runner.l1_hot_kv_blocks(),
+                runner.usable_kv_blocks(),
+                hicache_host.as_ref().map_or(0, |h| h.max_gdn_host_bufs),
+            );
+        }
         let state_slab = HostStateSlab::alloc(
             &ctx.sess,
             ctx.rank,
@@ -506,22 +509,30 @@ pub(super) fn rank_worker_init(ctx: &RankCtx) -> Result<(ActiveRankState, RankIn
         mut runner,
         graph_cache,
         overlap,
-        hicache_host,
+        mut hicache_host,
         state_slab,
         sampler_bufs,
         max_batch,
     ) = init_res?;
     let mut usable_kv_blocks = runner.usable_kv_blocks();
     if ctx.plan.host_kv.active_sparse_enabled() {
-        let (hot, usable) = ctx
+        let (hot, usable, spill) = ctx
             .shared_host_kv
             .rank_limits(runner.l1_hot_kv_blocks(), usable_kv_blocks);
         runner.limit_tiered_prefill(hot);
+        if spill == 0 && runner.gdn_host_bytes_per_slot() > 0 {
+            hicache_host = None;
+        } else if let Some(hc) = &mut hicache_host {
+            hc.max_gdn_host_bufs = spill;
+        }
         if usable < usable_kv_blocks {
             warn!(
                 rank = ctx.rank,
                 usable, "a peer kept GPU-only KV; limiting capacity to hot blocks"
             );
+            // Resident-only peers use a different slot layout. Report zero so
+            // neither startup nor wake enables a mixed-layout prefix slab.
+            hicache_host = None;
             usable_kv_blocks = usable;
         }
     }
@@ -689,12 +700,8 @@ pub(super) fn rank_worker_init(ctx: &RankCtx) -> Result<(ActiveRankState, RankIn
         gdn_prefix_slot_start: runner.gdn_prefix_slot_start(),
         graph_max_kv_len: runner.graph_max_kv_len(),
         kv_host_bytes_per_block: runner.kv_host_bytes_per_block(),
-        gdn_host_bytes_per_slot: runner.gdn_host_bytes_per_slot(),
-        prefix_hicache_bytes_per_rank: super::host_kv_slab::effective_prefix_hicache_bytes(
-            &ctx.plan,
-            ctx.world_size,
-            runner.l1_hot_kv_blocks() < runner.usable_kv_blocks(),
-        ),
+        hicache_snapshot_slots: hicache_host.as_ref().map_or(0, |h| h.max_gdn_host_bufs),
+        prefix_hicache_bytes_per_rank: hicache_host.as_ref().map_or(0, |h| h.budget_bytes),
         l2_state_slots: state_slab.as_ref().map_or(0, HostStateSlab::max_slots),
         max_rows_after_saved_state: runner.max_rows_after_saved_state(),
         supports_decode_frontier_checkpoints: runner.supports_decode_frontier_checkpoints(),
@@ -725,7 +732,6 @@ pub(super) fn rank_worker_init(ctx: &RankCtx) -> Result<(ActiveRankState, RankIn
 
 #[cfg(test)]
 mod tests {
-    use super::super::host_kv_slab::should_clear_gdn_buf_on_evict;
     use super::{
         MTP_GRAPH_BUCKETS, resolve_spec_capture_widths, validate_restricted_partition_sm_floor,
     };
@@ -755,13 +761,6 @@ mod tests {
         assert!(validate_restricted_partition_sm_floor(28, 28));
         assert!(validate_restricted_partition_sm_floor(28, 32));
         assert!(validate_restricted_partition_sm_floor(64, 64));
-    }
-
-    #[test]
-    fn gdn_host_buf_cleared_only_when_l2_slot_reassigned_to_different_hash() {
-        assert!(!should_clear_gdn_buf_on_evict(None, 0xAAAA));
-        assert!(!should_clear_gdn_buf_on_evict(Some(0xAAAA), 0xAAAA));
-        assert!(should_clear_gdn_buf_on_evict(Some(0xAAAA), 0xBBBB));
     }
 
     #[test]

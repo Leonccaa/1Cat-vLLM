@@ -16,7 +16,7 @@ pub const DEFAULT_HICACHE_MAX_BYTES: usize = 4 * 1024 * 1024 * 1024;
 pub const HICACHE_SKIP_KV_EVICT_L1_BLOCK: usize = usize::MAX;
 
 /// Sentinel `l1_block_id` on [`HiCacheEvictOp`] instructing workers to release the host GDN
-/// snapshot buffer attached to `l2_slot_id` after `L2HostHiCache::enforce_gdn_snapshot_cap`
+/// snapshot buffer attached to `l2_slot_id` after `L2HostHiCache::trim_snapshots`
 /// stripped it (keeps worker `gdn_bufs` 1:1 locked to scheduler metadata).
 pub const HICACHE_DROP_GDN_ONLY_L1_BLOCK: usize = usize::MAX - 1;
 
@@ -130,7 +130,6 @@ pub struct L2HostHiCache {
     /// `RankHiCacheHost::max_gdn_host_bufs` so metadata and pinned host buffers stay in lockstep.
     max_gdn_snapshots: usize,
     gdn_snapshot_order: VecDeque<u64>,
-    gdn_snapshot_count: usize,
     pending_gdn_drops: Vec<HiCacheEvictOp>,
     next_gen: u64,
     tick: u64,
@@ -159,7 +158,6 @@ impl L2HostHiCache {
             lru_queue: VecDeque::new(),
             max_gdn_snapshots: 0,
             gdn_snapshot_order: VecDeque::new(),
-            gdn_snapshot_count: 0,
             pending_gdn_drops: Vec::new(),
             next_gen: 0,
             tick: 0,
@@ -200,12 +198,14 @@ impl L2HostHiCache {
     #[inline]
     pub fn set_max_gdn_snapshots(&mut self, max_gdn_snapshots: usize) {
         self.max_gdn_snapshots = max_gdn_snapshots;
-        self.enforce_gdn_snapshot_cap(None);
+        if max_gdn_snapshots > 0 {
+            self.trim_snapshots(max_gdn_snapshots);
+        }
     }
 
     #[inline]
     pub fn gdn_snapshot_count(&self) -> usize {
-        self.gdn_snapshot_count
+        self.gdn_snapshot_order.len()
     }
 
     #[inline]
@@ -328,6 +328,16 @@ impl L2HostHiCache {
         gdn_snapshot_slot: Option<usize>,
         gdn_payload: Option<Vec<u8>>,
     ) -> Option<HiCacheEvictOp> {
+        // Preserve the KV even if every checkpoint buffer is pinned by a restore.
+        let (gdn_snapshot_slot, gdn_payload) = if (gdn_snapshot_slot.is_some()
+            || gdn_payload.is_some())
+            && !self.has_gdn_snapshot(block_hash)
+            && !self.reserve_snapshot()
+        {
+            (None, None)
+        } else {
+            (gdn_snapshot_slot, gdn_payload)
+        };
         let gdn_bytes = gdn_payload.as_ref().map_or(0, Vec::len);
         let needed_bytes = self.bytes_per_block.saturating_add(gdn_bytes);
         if self.max_slots == 0 || needed_bytes > self.max_bytes {
@@ -457,6 +467,9 @@ impl L2HostHiCache {
         else {
             return false;
         };
+        if !had_gdn && !self.reserve_snapshot() {
+            return false;
+        }
         let new_gdn_bytes = gdn_payload.as_ref().map_or(0, Vec::len);
         let extra = new_gdn_bytes.saturating_sub(old_gdn_bytes);
         if !self.ensure_byte_budget(extra, Some(block_hash)) {
@@ -503,7 +516,11 @@ impl L2HostHiCache {
         dst_l1_block_id: usize,
         dst_gdn_snapshot_slot: Option<usize>,
     ) -> Option<HiCachePrefetchOp> {
-        if !self.entries.contains_key(&block_hash) {
+        if !self
+            .entries
+            .get(&block_hash)
+            .is_some_and(|entry| dst_gdn_snapshot_slot.is_none() || entry.has_gdn())
+        {
             self.l2_prefetch_misses += 1;
             return None;
         }
@@ -557,7 +574,7 @@ impl L2HostHiCache {
         }
     }
 
-    /// Drains host GDN snapshot drop directives emitted by [`Self::enforce_gdn_snapshot_cap`].
+    /// Drains host GDN snapshot drop directives emitted by [`Self::trim_snapshots`].
     pub fn take_pending_gdn_drops(&mut self) -> Vec<HiCacheEvictOp> {
         std::mem::take(&mut self.pending_gdn_drops)
     }
@@ -566,7 +583,8 @@ impl L2HostHiCache {
     pub fn remove(&mut self, block_hash: u64) -> Option<usize> {
         let removed = self.entries.remove(&block_hash)?;
         if removed.has_gdn() {
-            self.gdn_snapshot_count = self.gdn_snapshot_count.saturating_sub(1);
+            self.gdn_snapshot_order.retain(|&h| h != block_hash);
+            self.drop_snapshot(block_hash, removed.slot_id);
         }
         self.l2_bytes_used = self.l2_bytes_used.saturating_sub(removed.total_bytes());
         self.kv_payloads.remove(&removed.slot_id);
@@ -647,13 +665,7 @@ impl L2HostHiCache {
                 self.lru_queue.push_back((hash, gen_id));
                 continue;
             }
-            if let Some(removed) = self.entries.remove(&hash) {
-                if removed.has_gdn() {
-                    self.gdn_snapshot_count = self.gdn_snapshot_count.saturating_sub(1);
-                }
-                self.l2_bytes_used = self.l2_bytes_used.saturating_sub(removed.total_bytes());
-                self.kv_payloads.remove(&removed.slot_id);
-                self.free_slots.push_back(removed.slot_id);
+            if self.remove(hash).is_some() {
                 self.l2_evictions += 1;
                 return true;
             }
@@ -662,18 +674,21 @@ impl L2HostHiCache {
     }
 
     fn record_new_gdn_snapshot(&mut self, block_hash: u64) {
-        self.gdn_snapshot_count = self.gdn_snapshot_count.saturating_add(1);
         self.gdn_snapshot_order.push_back(block_hash);
-        self.enforce_gdn_snapshot_cap(Some(block_hash));
     }
 
-    fn enforce_gdn_snapshot_cap(&mut self, protect_hash: Option<u64>) {
-        if self.max_gdn_snapshots == 0 || self.gdn_snapshot_count <= self.max_gdn_snapshots {
-            return;
+    fn reserve_snapshot(&mut self) -> bool {
+        if self.max_gdn_snapshots == 0 {
+            return true;
         }
+        self.trim_snapshots(self.max_gdn_snapshots - 1);
+        self.gdn_snapshot_order.len() < self.max_gdn_snapshots
+    }
+
+    fn trim_snapshots(&mut self, limit: usize) {
         let max_pops = self.gdn_snapshot_order.len();
         for _ in 0..max_pops {
-            if self.gdn_snapshot_count <= self.max_gdn_snapshots {
+            if self.gdn_snapshot_order.len() <= limit {
                 break;
             }
             let Some(h) = self.gdn_snapshot_order.pop_front() else {
@@ -685,7 +700,7 @@ impl L2HostHiCache {
             if !entry.has_gdn() {
                 continue;
             }
-            if protect_hash == Some(h) || entry.in_flight_pins > 0 {
+            if entry.in_flight_pins > 0 {
                 self.gdn_snapshot_order.push_back(h);
                 continue;
             }
@@ -694,15 +709,18 @@ impl L2HostHiCache {
             entry.gdn_snapshot_slot = None;
             entry.gdn_payload = None;
             self.l2_bytes_used = self.l2_bytes_used.saturating_sub(payload_bytes);
-            self.gdn_snapshot_count = self.gdn_snapshot_count.saturating_sub(1);
-            self.pending_gdn_drops.push(HiCacheEvictOp {
-                block_hash: h,
-                l1_block_id: HICACHE_DROP_GDN_ONLY_L1_BLOCK,
-                l2_slot_id: slot_id,
-                gdn_snapshot_slot: None,
-                src_state_slab_slot: None,
-            });
+            self.drop_snapshot(h, slot_id);
         }
+    }
+
+    fn drop_snapshot(&mut self, block_hash: u64, slot_id: usize) {
+        self.pending_gdn_drops.push(HiCacheEvictOp {
+            block_hash,
+            l1_block_id: HICACHE_DROP_GDN_ONLY_L1_BLOCK,
+            l2_slot_id: slot_id,
+            gdn_snapshot_slot: None,
+            src_state_slab_slot: None,
+        });
     }
 
     fn maybe_compact_lru(&mut self) {

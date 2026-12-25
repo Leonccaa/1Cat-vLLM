@@ -650,7 +650,7 @@ impl SM70ExecutionPlan {
         );
         let safe_host_ram = probe_safe_host_ram_bytes(vram.estimated_weights_bytes, has_ple_mmap);
         let explicit_state_host_bytes = if host_kv.prefix_hicache_bytes_per_rank > 0 {
-            host_kv.prefix_hicache_bytes_per_rank
+            host_kv.private_state_bytes_per_rank()
         } else if config.hicache_cpu_gb > 0.0
             && model_cfg.family.supports_l2_state_offload()
             && !model_cfg.family.supports_l2_hicache()

@@ -384,19 +384,13 @@ pub(super) fn apply_wake_reports(
     let min_of = |f: fn(&RankInitReport) -> usize| reports.iter().map(f).min().unwrap_or(0);
     let gdn_pfx = min_of(|r| r.num_gdn_prefix_slots);
     let kv_host_bpb = min_of(|r| r.kv_host_bytes_per_block);
-    let gdn_host_bps = min_of(|r| r.gdn_host_bytes_per_slot);
+    let hicache_snapshot_slots = min_of(|r| r.hicache_snapshot_slots);
     let l2_state_slots = min_of(|r| r.l2_state_slots);
     let captured_spec_ks = intersect_captured_spec_ks(reports, active_mtp);
     let uses_ngram = r0.accel.as_ref().map_or(sched_cfg.uses_ngram_drafter, |a| {
         a.spec.policy == SpecAccelPolicy::NgramLookup && a.spec.active
     });
-    let prefix_hicache_bytes = reports
-        .iter()
-        .map(|r| r.prefix_hicache_bytes_per_rank)
-        .min()
-        .unwrap_or_else(|| {
-            super::host_kv_slab::hicache_per_rank_bytes(sched_cfg.hicache_cpu_gb, sched_cfg.tp_size)
-        });
+    let prefix_hicache_bytes = min_of(|r| r.prefix_hicache_bytes_per_rank);
     let split_saves = reports
         .iter()
         .filter_map(|r| r.max_rows_after_saved_state)
@@ -417,7 +411,7 @@ pub(super) fn apply_wake_reports(
             active_mtp,
             active_mtp_mb,
             kv_host_bpb,
-            gdn_host_bps,
+            hicache_snapshot_slots,
         )
         .with_split_saves(split_saves)
         .with_l2_state_cache(l2_state_slots)
