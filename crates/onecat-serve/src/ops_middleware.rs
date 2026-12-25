@@ -14,7 +14,7 @@ use axum::extract::{DefaultBodyLimit, Request, State};
 use axum::http::{HeaderName, HeaderValue, Method, StatusCode, header};
 use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
-use futures::stream::{self, StreamExt};
+use futures::stream::StreamExt;
 use serde_json::json;
 use tokio::sync::{Notify, watch};
 use tracing::{info, warn};
@@ -26,6 +26,7 @@ use crate::openai_types::openai_error;
 use crate::otel::{
     ActiveRequestSpan, OtelExporter, RequestSpanRecorder, SpanFinishGuard, TraceContext,
 };
+use crate::shutdown_cut::{SHUTDOWN_ERR_MSG, SHUTDOWN_ERR_TYPE, cut_on_forced_shutdown};
 
 pub use crate::otel::{TRACEPARENT, X_TRACE_ID};
 
@@ -483,36 +484,14 @@ fn attach_response_guards(
     if inflight.is_none() && span.is_none() {
         return resp;
     }
+    let is_sse = is_sse_response(&resp);
     let (parts, body) = resp.into_parts();
-    let data_stream = Box::pin(body.into_data_stream());
-    let guarded = stream::unfold(
-        (data_stream, inflight, span, force_rx),
-        |(mut s, ig, sg, mut rx)| async move {
-            if *rx.borrow() {
-                drop(s);
-                drop(sg);
-                drop(ig);
-                return None;
-            }
-            tokio::select! {
-                biased;
-                _ = wait_for_force_shutdown(&mut rx) => {
-                    drop(s);
-                    drop(sg);
-                    drop(ig);
-                    None
-                }
-                item = s.next() => match item {
-                    Some(chunk) => Some((chunk, (s, ig, sg, rx))),
-                    None => {
-                        drop(sg);
-                        drop(ig);
-                        None
-                    }
-                }
-            }
-        },
-    );
+    let held = body.into_data_stream().map(move |chunk| {
+        // The guards live exactly as long as the body.
+        let _guards = (&span, &inflight);
+        chunk.map_err(std::io::Error::other)
+    });
+    let guarded = cut_on_forced_shutdown(held, is_sse, force_rx);
     Response::from_parts(parts, Body::from_stream(guarded))
 }
 
@@ -730,8 +709,8 @@ async fn ops_guard_middleware(
         _ = wait_for_force_shutdown(&mut force_rx) => {
             let mut r = openai_error(
                 StatusCode::SERVICE_UNAVAILABLE,
-                "server_shutting_down",
-                "Server forced shutdown after drain timeout elapsed",
+                SHUTDOWN_ERR_TYPE,
+                SHUTDOWN_ERR_MSG,
             );
             attach_cors_headers(&mut r, cors_origin);
             attach_trace_headers(&mut r, &req_id, &trace_ctx);
