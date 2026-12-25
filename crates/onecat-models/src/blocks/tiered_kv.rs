@@ -12,7 +12,7 @@
 use std::ffi::c_void;
 use std::ptr;
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicUsize, Ordering};
 
 use anyhow::{Context, Result, bail};
 use onecat_ops::attention as ops_attn;
@@ -94,6 +94,7 @@ pub struct TieredKvShared {
     l1_hot_virtual_blocks: usize,
     virtual_dummy_block: i32,
     hot_capacity: usize,
+    prefill_block_limit: AtomicUsize,
     phys_hot_dummy: i32,
     host_pages: usize,
     miss_capacity: usize,
@@ -282,6 +283,7 @@ impl TieredKvShared {
             l1_hot_virtual_blocks: cfg.l1_hot_virtual_blocks.min(kv_arena.usable_blocks),
             virtual_dummy_block,
             hot_capacity,
+            prefill_block_limit: AtomicUsize::new(cfg.l1_hot_virtual_blocks),
             phys_hot_dummy,
             host_pages,
             miss_capacity,
@@ -350,6 +352,14 @@ impl TieredKvShared {
     #[inline]
     pub fn hot_capacity(&self) -> usize {
         self.hot_capacity
+    }
+
+    pub(crate) fn limit_prefill(&self, blocks: usize) {
+        self.prefill_block_limit.store(blocks, Ordering::Relaxed);
+    }
+
+    pub(crate) fn prefill_block_limit(&self) -> usize {
+        self.prefill_block_limit.load(Ordering::Relaxed)
     }
 
     /// Returns the currently active hot-slot partition capacity for `lane_id` (`0`=Main, `1`=Lane).

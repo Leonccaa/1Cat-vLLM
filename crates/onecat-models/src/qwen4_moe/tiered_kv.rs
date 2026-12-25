@@ -190,6 +190,12 @@ pub(super) fn alloc_qwen4_kv_arena_and_tiered(
     Ok((kv_arena, tiered_kv, total_virt, idx_blocks))
 }
 
+/// All ranks must split the same queries, even when a larger local pool could
+/// serve the entire pass. The shared limit counts virtual blocks, not DCP pages.
+fn prefill_read_slots(local: usize, common_blocks: usize, dcp: usize, writes: usize) -> usize {
+    local.min(common_blocks / dcp).saturating_sub(writes)
+}
+
 /// How many queries of a prompt pass one sparse attention call may take so that every page they read
 /// has one of the `avail_read` hot slots; `None` when the whole pass fits in one call.
 ///
@@ -371,7 +377,7 @@ impl Qwen4ExecView<'_> {
         let blk_sz = sh.kv_arena.block_size.max(1) as usize;
         let write_pages =
             ((num_tokens as usize) / blk_sz + (num_seqs as usize) * 2).div_ceil(dcp) + 16;
-        let avail_read = part_hot.saturating_sub(write_pages);
+        let avail_read = prefill_read_slots(part_hot, tkv.prefill_block_limit(), dcp, write_pages);
         let topk_num = sh.qsa_topk_num_pages.max(1) as usize;
         let kv_blocks = (max_kv_len.max(1) as usize).div_ceil(blk_sz);
         let Some(safe_sub_q) = prefill_sub_queries(
@@ -756,5 +762,22 @@ mod tests {
             assert!((1..=256).contains(&n) && n * topk <= avail, "{n} queries");
         }
         assert_eq!(prefill_sub_queries(AVAIL, TOPK, 1, 48, 60_000), None);
+    }
+
+    #[test]
+    fn dcp_peers_split_the_same_queries_even_at_the_single_call_boundary() {
+        // DCP2, one 4096-token pass reserves 145 slots per rank for writes.
+        for (lo, hi, width) in [(16_397, 16_687, 64), (24_662, 24_952, 128)] {
+            let split = |local, common, blocks| {
+                let read = prefill_read_slots(local, common, 2, 145);
+                prefill_sub_queries(read, TOPK, 1, 4096, blocks)
+            };
+            assert_eq!(split(hi, 2 * hi, 32_768), Some(width + 64));
+            for local in [lo, hi] {
+                assert_eq!(split(local, 2 * lo, 32_768), Some(width));
+                assert_eq!(split(local, 2 * lo, lo - 145), None);
+                assert_eq!(split(local, 2 * lo, lo - 144), Some(width));
+            }
+        }
     }
 }
