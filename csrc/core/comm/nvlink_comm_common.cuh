@@ -83,10 +83,10 @@ inline constexpr int kPairLlBlocks = 9;
 inline constexpr int kPairBulkBlocks = 32;
 inline constexpr int kAgLlBlocks = 32;
 inline constexpr int kAgLlThreads = 256;
-// Dedicated 4-slot 2-hop dual-island NVLink P2P-LL ring for TP8-sharded dense
-// GEMM & Router Top-K (QKV P1, Router Top-6, DSpark5 main_proj, Compressor):
-// 4 slots x 9,216 uint4s (144 KiB/slot) = 576 KiB/GPU, zero escaping!
-inline constexpr size_t kShLlSlotU4 = 9216u;
+// Dedicated 4-slot NVLink P2P-LL ring for TP4/TP8-sharded dense GEMM & Router
+// Top-K (QKV P1, Router Top-K, DSpark5 main_proj, Compressor):
+// 4 slots x 16,384 uint4s (256 KiB/slot) = 1 MiB/GPU, zero escaping!
+inline constexpr size_t kShLlSlotU4 = 16384u;
 inline constexpr size_t kShLlTotalBytes = 4u * kShLlSlotU4 * sizeof(uint4);
 
 struct P2PDevTable {

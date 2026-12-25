@@ -16,6 +16,7 @@ struct ShLlPeers {
   uint4* buf_p1;
   uint4* buf_p2;
   uint32_t* seq_ptr;
+  int32_t world_size;
   int32_t rank;
   int32_t loc;
   int32_t island;
@@ -28,16 +29,20 @@ struct ShLlPeers {
 };
 
 inline bool sh_ll_extract_peers(OnecatComm comm, ShLlPeers* out) {
-  if (comm == nullptr || out == nullptr || comm->world_size != 8 ||
+  if (comm == nullptr || out == nullptr ||
+      (comm->world_size != 4 && comm->world_size != 8) ||
       comm->p2p_group == nullptr) {
     return false;
   }
   const P2PGroup* grp = comm->p2p_group.get();
-  if (!(grp->all_p2p || grp->dual_island_p2p)) {
+  const int32_t ws = comm->world_size;
+  if (ws == 4) {
+    if (!grp->all_p2p) return false;
+  } else if (!(grp->all_p2p || grp->dual_island_p2p)) {
     return false;
   }
   const int32_t rk = comm->rank;
-  if (rk < 0 || rk >= 8 || grp->sh_ll_buf[rk] == nullptr ||
+  if (rk < 0 || rk >= ws || grp->sh_ll_buf[rk] == nullptr ||
       grp->sh_ll_seq[rk] == nullptr) {
     return false;
   }
@@ -50,11 +55,12 @@ inline bool sh_ll_extract_peers(OnecatComm comm, ShLlPeers* out) {
     return (loc < dst_loc) ? loc : (loc - 1);
   };
   out->buf_self = grp->sh_ll_buf[rk];
-  out->buf_br = grp->sh_ll_buf[rk ^ 4];
+  out->buf_br = (ws == 8) ? grp->sh_ll_buf[rk ^ 4] : nullptr;
   out->buf_p0 = grp->sh_ll_buf[isl | pl0];
   out->buf_p1 = grp->sh_ll_buf[isl | pl1];
   out->buf_p2 = grp->sh_ll_buf[isl | pl2];
   out->seq_ptr = grp->sh_ll_seq[rk];
+  out->world_size = ws;
   out->rank = rk;
   out->loc = loc;
   out->island = isl;
@@ -160,6 +166,30 @@ __device__ __forceinline__ void sh_ll_ag8_u2_tile(
   write_fn(isl | peers.p2_loc, sh_ll_poll_u2(my_h2 + 2u * 128u + tid, tag));
   write_fn(opp_isl | peers.p2_loc,
            sh_ll_poll_u2(my_h2 + 2u * 128u + 64u + tid, tag));
+}
+
+// Performs 1-thread-per-uint2 1-hop full-mesh 4-GPU AllGather of `n_u2` uint2s
+// (8B each, `n_u2 <= MAX_U2`) inside a dedicated tile region of size
+// `3 * MAX_U2` uint4s starting at `tile_off`, invoking `write_fn(src_rank, val_u2)`
+// for all 4 ranks (zero bridge hop, ~3 us NVLink latency!).
+template <size_t MAX_U2, typename WriteFn>
+__device__ __forceinline__ void sh_ll_ag4_u2_tile(
+    const ShLlPeers& peers, size_t tile_off, int tid, int n_u2, uint2 own_u2,
+    uint32_t tag, WriteFn write_fn) {
+  if (tid >= n_u2) return;
+  write_fn(peers.rank, own_u2);
+  const uint4 pkt = sh_ll_pack_u2(own_u2, tag);
+  const size_t s0 = tile_off + static_cast<size_t>(peers.p0_slot) * MAX_U2;
+  const size_t s1 = tile_off + static_cast<size_t>(peers.p1_slot) * MAX_U2;
+  const size_t s2 = tile_off + static_cast<size_t>(peers.p2_slot) * MAX_U2;
+  sh_ll_st_vol_u4(peers.buf_p0 + s0 + tid, pkt);
+  sh_ll_st_vol_u4(peers.buf_p1 + s1 + tid, pkt);
+  sh_ll_st_vol_u4(peers.buf_p2 + s2 + tid, pkt);
+
+  const uint4* const my_in = peers.buf_self + tile_off;
+  write_fn(peers.p0_loc, sh_ll_poll_u2(my_in + 0u * MAX_U2 + tid, tag));
+  write_fn(peers.p1_loc, sh_ll_poll_u2(my_in + 1u * MAX_U2 + tid, tag));
+  write_fn(peers.p2_loc, sh_ll_poll_u2(my_in + 2u * MAX_U2 + tid, tag));
 }
 
 }  // namespace onecat::comm

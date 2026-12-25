@@ -1356,7 +1356,7 @@ OnecatStatus onecat_comm_create_local_p2p(const OnecatSession* sessions,
       if (st != ONECAT_OK) return st;
       ONECAT_CUDA_CHECK(cudaMalloc(&group->top1x_seq[r], sizeof(uint32_t)));
       ONECAT_CUDA_CHECK(cudaMemset(group->top1x_seq[r], 0, sizeof(uint32_t)));
-      if (world_size == 8) {
+      if (world_size == 4 || world_size == 8) {
         st = alloc_shared(&group->sh_ll_buf[r], onecat::comm::kShLlTotalBytes, 0, true);
         if (st != ONECAT_OK) return st;
         ONECAT_CUDA_CHECK(cudaMalloc(&group->sh_ll_seq[r], sizeof(uint32_t)));

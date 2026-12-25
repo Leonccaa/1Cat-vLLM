@@ -691,15 +691,18 @@ __global__ __launch_bounds__(256, 4) void v41_mhc_sinkhorn_reduce80_scale_zb_ker
 // Expand (H=5120, M<=64, TP2/TP4/TP8): eliminates standalone all_reduce +
 // hc_expand_fp32 on Engram boundaries (L0, L13), PP stage egress (L19), and
 // high-M final layers (L39 / DSpark5 L2 at M>24).
-template <int WORLD_SIZE, bool BlockOutFp32, bool Owner3Hop>
+template <int WORLD_SIZE, bool BlockOutFp32, bool FuseW2Sg4, bool Owner3Hop>
 __global__
 __launch_bounds__(onecat::comm::kLlArThreads, onecat::comm::kLlMinBlocksPerSm)
 void v41_ll_ar_mhc_expand_only_h5120_kernel(
     const onecat::comm::P2PDevTable* __restrict__ tbl, int self,
     const void* __restrict__ prev_block_out,
+    const float* __restrict__ prev_w2_sg4_fp32,
+    const __half* __restrict__ prev_shared_fp16,
     float* __restrict__ hidden_inout_fp32, const float* __restrict__ post_fp32,
     const float* __restrict__ comb_fp32, int32_t num_tokens) {
   static_assert(WORLD_SIZE == 2 || WORLD_SIZE == 4 || WORLD_SIZE == 8);
+  static_assert(!FuseW2Sg4 || BlockOutFp32);
   static_assert(!Owner3Hop || WORLD_SIZE == 8);
   using namespace onecat::comm;
 
@@ -779,7 +782,33 @@ void v41_ll_ar_mhc_expand_only_h5120_kernel(
 
     uint4 own_v = make_uint4(0u, 0u, 0u, 0u);
     if (tok_ok && (BlockOutFp32 || sub < 8)) {
-      if constexpr (BlockOutFp32) {
+      if constexpr (FuseW2Sg4) {
+        const size_t stride4 = static_cast<size_t>(num_tokens) * H4;
+        const size_t base4 = static_cast<size_t>(tok) * H4 + idx4;
+        const float4* const p4 =
+            reinterpret_cast<const float4*>(prev_w2_sg4_fp32);
+        float4 acc = __ldg(p4 + base4);
+        const float4 v1 = __ldg(p4 + stride4 + base4);
+        const float4 v2 = __ldg(p4 + 2u * stride4 + base4);
+        const float4 v3 = __ldg(p4 + 3u * stride4 + base4);
+        acc.x = ((acc.x + v1.x) + v2.x) + v3.x;
+        acc.y = ((acc.y + v1.y) + v2.y) + v3.y;
+        acc.z = ((acc.z + v1.z) + v2.z) + v3.z;
+        acc.w = ((acc.w + v1.w) + v2.w) + v3.w;
+        if (prev_shared_fp16 != nullptr) {
+          const uint2 sh =
+              __ldg(reinterpret_cast<const uint2*>(prev_shared_fp16) + base4);
+          const float2 sa = __half22float2(u32_to_half2(sh.x));
+          const float2 sb = __half22float2(u32_to_half2(sh.y));
+          acc.x += sa.x;
+          acc.y += sa.y;
+          acc.z += sb.x;
+          acc.w += sb.y;
+        }
+        own_v = ll_ar_escape_u4<false>(
+            make_uint4(__float_as_uint(acc.x), __float_as_uint(acc.y),
+                       __float_as_uint(acc.z), __float_as_uint(acc.w)));
+      } else if constexpr (BlockOutFp32) {
         own_v = ll_ar_escape_u4<false>(
             in_u4[static_cast<int64_t>(tok) * H4 + idx4]);
       } else {
@@ -972,8 +1001,9 @@ inline void preload_v41_ll_ar_mhc_fused_world() {
   (void)cudaFuncGetAttributes(&attr, v41_ll_ar_mhc_zb_proj80_h5120_kernel<W, true, false, true, false>);
   (void)cudaFuncGetAttributes(&attr, v41_ll_ar_mhc_zb_proj80_h5120_kernel<W, false, false, true, false>);
   (void)cudaFuncGetAttributes(&attr, v41_ll_ar_mhc_zb_proj80_h5120_kernel<W, true, true, true, false>);
-  (void)cudaFuncGetAttributes(&attr, v41_ll_ar_mhc_expand_only_h5120_kernel<W, true, false>);
-  (void)cudaFuncGetAttributes(&attr, v41_ll_ar_mhc_expand_only_h5120_kernel<W, false, false>);
+  (void)cudaFuncGetAttributes(&attr, v41_ll_ar_mhc_expand_only_h5120_kernel<W, true, false, false>);
+  (void)cudaFuncGetAttributes(&attr, v41_ll_ar_mhc_expand_only_h5120_kernel<W, false, false, false>);
+  (void)cudaFuncGetAttributes(&attr, v41_ll_ar_mhc_expand_only_h5120_kernel<W, true, true, false>);
   if constexpr (W == 8) {
     (void)cudaFuncGetAttributes(&attr, v41_ll_ar_mhc_zb_proj80_h5120_kernel<8, true, false, false, true>);
     (void)cudaFuncGetAttributes(&attr, v41_ll_ar_mhc_zb_proj80_h5120_kernel<8, false, false, false, true>);
@@ -981,8 +1011,9 @@ inline void preload_v41_ll_ar_mhc_fused_world() {
     (void)cudaFuncGetAttributes(&attr, v41_ll_ar_mhc_zb_proj80_h5120_kernel<8, true, false, true, true>);
     (void)cudaFuncGetAttributes(&attr, v41_ll_ar_mhc_zb_proj80_h5120_kernel<8, false, false, true, true>);
     (void)cudaFuncGetAttributes(&attr, v41_ll_ar_mhc_zb_proj80_h5120_kernel<8, true, true, true, true>);
-    (void)cudaFuncGetAttributes(&attr, v41_ll_ar_mhc_expand_only_h5120_kernel<8, true, true>);
-    (void)cudaFuncGetAttributes(&attr, v41_ll_ar_mhc_expand_only_h5120_kernel<8, false, true>);
+    (void)cudaFuncGetAttributes(&attr, v41_ll_ar_mhc_expand_only_h5120_kernel<8, true, false, true>);
+    (void)cudaFuncGetAttributes(&attr, v41_ll_ar_mhc_expand_only_h5120_kernel<8, false, false, true>);
+    (void)cudaFuncGetAttributes(&attr, v41_ll_ar_mhc_expand_only_h5120_kernel<8, true, true, true>);
   }
 }
 
@@ -1006,65 +1037,46 @@ inline int v41_device_sm_count_cached(int dev_id) {
   return caps.sm_count;
 }
 
+template <bool FuseW2Sg4 = false>
 inline OnecatStatus launch_v41_ll_ar_mhc_expand_only(
     const onecat::comm::P2PDevTable* tbl, int self, int world_size,
-    const OnecatHcTransitionDesc* desc, cudaStream_t cu_stream) {
-  const bool fp32 = desc->prev_block_out_fp32;
+    const OnecatHcTransitionDesc* desc, const float* prev_w2_sg4_fp32,
+    const void* prev_shared_fp16, cudaStream_t cu_stream) {
+  auto launch = [&]<int W, bool F32, bool O3H>() {
+    v41_ll_ar_mhc_expand_only_h5120_kernel<W, F32, FuseW2Sg4, O3H>
+        <<<onecat::comm::kLlArBlocks, onecat::comm::kLlArThreads, 0,
+           cu_stream>>>(tbl, self, desc->prev_block_out, prev_w2_sg4_fp32,
+                        static_cast<const __half*>(prev_shared_fp16),
+                        desc->hidden_inout_fp32, desc->prev_post_fp32,
+                        desc->prev_comb_fp32, desc->num_tokens);
+  };
+  const bool fp32 = FuseW2Sg4 || desc->prev_block_out_fp32;
   const bool use_3hop = (world_size == 8) && (desc->num_tokens >= 5);
-  if (world_size == 8) {
-    if (fp32) {
-      if (use_3hop) {
-        v41_ll_ar_mhc_expand_only_h5120_kernel<8, true, true>
-            <<<onecat::comm::kLlArBlocks, onecat::comm::kLlArThreads, 0,
-               cu_stream>>>(tbl, self, desc->prev_block_out,
-                            desc->hidden_inout_fp32, desc->prev_post_fp32,
-                            desc->prev_comb_fp32, desc->num_tokens);
-      } else {
-        v41_ll_ar_mhc_expand_only_h5120_kernel<8, true, false>
-            <<<onecat::comm::kLlArBlocks, onecat::comm::kLlArThreads, 0,
-               cu_stream>>>(tbl, self, desc->prev_block_out,
-                            desc->hidden_inout_fp32, desc->prev_post_fp32,
-                            desc->prev_comb_fp32, desc->num_tokens);
-      }
-    } else if (use_3hop) {
-      v41_ll_ar_mhc_expand_only_h5120_kernel<8, false, true>
-          <<<onecat::comm::kLlArBlocks, onecat::comm::kLlArThreads, 0,
-             cu_stream>>>(tbl, self, desc->prev_block_out,
-                          desc->hidden_inout_fp32, desc->prev_post_fp32,
-                          desc->prev_comb_fp32, desc->num_tokens);
+  if constexpr (FuseW2Sg4) {
+    if (world_size == 8) {
+      if (use_3hop) launch.template operator()<8, true, true>();
+      else launch.template operator()<8, true, false>();
+    } else if (world_size == 4) {
+      launch.template operator()<4, true, false>();
     } else {
-      v41_ll_ar_mhc_expand_only_h5120_kernel<8, false, false>
-          <<<onecat::comm::kLlArBlocks, onecat::comm::kLlArThreads, 0,
-             cu_stream>>>(tbl, self, desc->prev_block_out,
-                          desc->hidden_inout_fp32, desc->prev_post_fp32,
-                          desc->prev_comb_fp32, desc->num_tokens);
+      launch.template operator()<2, true, false>();
+    }
+  } else if (world_size == 8) {
+    if (fp32) {
+      if (use_3hop) launch.template operator()<8, true, true>();
+      else launch.template operator()<8, true, false>();
+    } else if (use_3hop) {
+      launch.template operator()<8, false, true>();
+    } else {
+      launch.template operator()<8, false, false>();
     }
   } else if (world_size == 4) {
-    if (fp32) {
-      v41_ll_ar_mhc_expand_only_h5120_kernel<4, true, false>
-          <<<onecat::comm::kLlArBlocks, onecat::comm::kLlArThreads, 0,
-             cu_stream>>>(tbl, self, desc->prev_block_out,
-                          desc->hidden_inout_fp32, desc->prev_post_fp32,
-                          desc->prev_comb_fp32, desc->num_tokens);
-    } else {
-      v41_ll_ar_mhc_expand_only_h5120_kernel<4, false, false>
-          <<<onecat::comm::kLlArBlocks, onecat::comm::kLlArThreads, 0,
-             cu_stream>>>(tbl, self, desc->prev_block_out,
-                          desc->hidden_inout_fp32, desc->prev_post_fp32,
-                          desc->prev_comb_fp32, desc->num_tokens);
-    }
+    if (fp32) launch.template operator()<4, true, false>();
+    else launch.template operator()<4, false, false>();
   } else if (fp32) {
-    v41_ll_ar_mhc_expand_only_h5120_kernel<2, true, false>
-        <<<onecat::comm::kLlArBlocks, onecat::comm::kLlArThreads, 0,
-           cu_stream>>>(tbl, self, desc->prev_block_out,
-                        desc->hidden_inout_fp32, desc->prev_post_fp32,
-                        desc->prev_comb_fp32, desc->num_tokens);
+    launch.template operator()<2, true, false>();
   } else {
-    v41_ll_ar_mhc_expand_only_h5120_kernel<2, false, false>
-        <<<onecat::comm::kLlArBlocks, onecat::comm::kLlArThreads, 0,
-           cu_stream>>>(tbl, self, desc->prev_block_out,
-                        desc->hidden_inout_fp32, desc->prev_post_fp32,
-                        desc->prev_comb_fp32, desc->num_tokens);
+    launch.template operator()<2, false, false>();
   }
   return onecat::detail::check_cuda(
       cudaGetLastError(), "onecat_comm_ll_ar_mhc_transition_fp32(expand_only)");

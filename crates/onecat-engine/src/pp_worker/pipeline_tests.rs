@@ -740,28 +740,29 @@ fn micro_batch_reassembly_preserves_logprobs_and_empty_fast_path() {
 #[test]
 fn acceptance_aware_controller_adapts_track_b_and_exact_non_pow2_pp2_shapes_hit_graph() {
     let mut ctrl = AdaptiveVerifyController::default();
-    assert_eq!(ctrl.resolve_verify_k(8, false), DSPARK_VERIFY_K);
-    assert_eq!(ctrl.resolve_verify_k(8, true), 4);
-    assert_eq!(ctrl.resolve_verify_k(16, true), 3);
+    assert_eq!(ctrl.resolve_verify_k(8, 2, false), DSPARK_VERIFY_K);
+    assert_eq!(ctrl.resolve_verify_k(8, 2, true), 4);
+    assert_eq!(ctrl.resolve_verify_k(16, 2, true), 3);
 
     // High acceptance at C=8 (4*5=20 <= 24 W2-SG4 fusion ceiling) promotes K=3 -> K=4 (vk=5).
     for _ in 0..10 {
-        ctrl.observe(8, 4, &[4; 4]);
+        ctrl.observe(8, 2, 4, &[4; 4]);
     }
-    assert_eq!(ctrl.resolve_verify_k(8, true), 5);
-    assert_eq!(ctrl.resolve_verify_k(8, false), DSPARK_VERIFY_K);
+    assert_eq!(ctrl.resolve_verify_k(8, 2, true), 5);
+    assert_eq!(ctrl.resolve_verify_k(8, 4, true), 5);
+    assert_eq!(ctrl.resolve_verify_k(8, 2, false), DSPARK_VERIFY_K);
 
     // C=16 stays guarded at M=24 (vk=3, 8*3=24) under high acceptance so it never crosses the
     // M>24 MoE fusion cliff, while low acceptance cleanly demotes to K=1 (vk=2, M=16).
     for _ in 0..10 {
-        ctrl.observe(16, 3, &[3; 8]);
+        ctrl.observe(16, 2, 3, &[3; 8]);
     }
-    assert_eq!(ctrl.resolve_verify_k(16, true), 3);
+    assert_eq!(ctrl.resolve_verify_k(16, 2, true), 3);
     for _ in 0..24 {
-        let vk = ctrl.resolve_verify_k(16, true);
-        ctrl.observe(16, vk, &[1; 8]);
+        let vk = ctrl.resolve_verify_k(16, 2, true);
+        ctrl.observe(16, 2, vk, &[1; 8]);
     }
-    assert_eq!(ctrl.resolve_verify_k(16, true), 2);
+    assert_eq!(ctrl.resolve_verify_k(16, 2, true), 2);
 
     // Every PP=2 concurrency C=1..=16 across base/promoted/demoted widths hits an exact or
     // tight CUDA Graph bucket (zero padding at C=6, C=10, C=12!).

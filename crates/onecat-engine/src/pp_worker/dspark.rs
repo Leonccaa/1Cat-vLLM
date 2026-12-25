@@ -203,7 +203,9 @@ impl PpCoordinator {
         //    requesting grammar masks or logprobs are isolated per-sequence into `plain_indices`
         //    so the rest of the batch stays speculative.
         if use_dspark && b <= DSPARK_MAX_CONCURRENCY {
-            let active_verify_k = self.adaptive_verify.resolve_verify_k(b, self.spec_dynamic);
+            let active_verify_k =
+                self.adaptive_verify
+                    .resolve_verify_k(b, self.pp_size, self.spec_dynamic);
             let active_draft_k = active_verify_k.saturating_sub(1);
             let mut verify_indices = Vec::with_capacity(b);
             let mut plain_indices = Vec::new();
@@ -403,10 +405,16 @@ impl PpCoordinator {
                     let vb = mb.seqs.len();
                     let mb_vk = mb.verify_k.clamp(1, DSPARK_VERIFY_K);
                     if self.spec_dynamic {
-                        self.adaptive_verify
-                            .observe(b, mb_vk, &accepted_counts[..vb]);
+                        self.adaptive_verify.observe(
+                            b,
+                            self.pp_size,
+                            mb_vk,
+                            &accepted_counts[..vb],
+                        );
                     }
-                    let next_verify_k = self.adaptive_verify.resolve_verify_k(b, self.spec_dynamic);
+                    let next_verify_k =
+                        self.adaptive_verify
+                            .resolve_verify_k(b, self.pp_size, self.spec_dynamic);
                     let mut tok_off = 0usize;
                     let mut mb_commit_slots = Vec::with_capacity(vb);
                     let mut mb_commit_accept_idx = Vec::with_capacity(vb);

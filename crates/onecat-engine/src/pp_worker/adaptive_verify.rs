@@ -128,14 +128,19 @@ impl AdaptiveVerifyController {
     /// Resolves the active verify width `verify_k = 1 + draft_k`.
     /// Track A (`spec_dynamic == false`) always returns exact `DSPARK_VERIFY_K`.
     #[inline]
-    pub(super) fn resolve_verify_k(&self, total_batch: usize, spec_dynamic: bool) -> usize {
+    pub(super) fn resolve_verify_k(
+        &self,
+        total_batch: usize,
+        pp_size: usize,
+        spec_dynamic: bool,
+    ) -> usize {
         if !spec_dynamic {
             return DSPARK_VERIFY_K;
         }
         let base_draft = resolve_dspark_draft_width(total_batch, true) as i32;
         let r = Self::regime(total_batch);
         let d = i32::from(self.delta[r]);
-        let mb_vb = total_batch.div_ceil(2);
+        let mb_vb = total_batch.div_ceil(pp_size.max(1));
         let allow_promote =
             (4..=8).contains(&total_batch) && mb_vb * ((base_draft as usize) + 2) <= 24;
         let max_d = if allow_promote {
@@ -151,7 +156,13 @@ impl AdaptiveVerifyController {
     /// Updates per-regime acceptance-fill EMA from one completed verify micro-batch and applies
     /// hysteresis-gated `±1` draft-width adaptation for high-acceptance code/JSON or low-acceptance
     /// high-temperature traffic.
-    pub(super) fn observe(&mut self, total_batch: usize, verify_k: usize, accepted_counts: &[i32]) {
+    pub(super) fn observe(
+        &mut self,
+        total_batch: usize,
+        pp_size: usize,
+        verify_k: usize,
+        accepted_counts: &[i32],
+    ) {
         let draft_k = verify_k.saturating_sub(1);
         if draft_k == 0 || accepted_counts.is_empty() {
             return;
@@ -171,7 +182,7 @@ impl AdaptiveVerifyController {
         let ema = self.fill_ema[r];
         let base_draft = resolve_dspark_draft_width(total_batch, true);
         // Never promote a micro-batch across the M <= 24 W2-SG4 fused-MoE cliff (`vb * vk <= 24`).
-        let mb_vb = total_batch.div_ceil(2);
+        let mb_vb = total_batch.div_ceil(pp_size.max(1));
         let can_promote = (4..=8).contains(&total_batch)
             && base_draft < DSPARK_BLOCK_SIZE
             && mb_vb * (base_draft + 2) <= 24;

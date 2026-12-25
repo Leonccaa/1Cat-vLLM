@@ -398,7 +398,7 @@ impl DeepseekV41Rank {
                 && fuse_ll_ar_mhc
                 && num_tokens <= 24;
             let fuse_moe_ar = fuse_ll_ar_mhc;
-            let allow_defer_w2_sg4 = (can_fuse_next_attn || can_fuse_final) && fuse_ll_ar_mhc;
+            let allow_defer_w2_sg4 = fuse_ll_ar_mhc && num_tokens <= 24;
             let w2_defer = self.run_moe_block(
                 sess,
                 comm,
@@ -446,6 +446,7 @@ impl DeepseekV41Rank {
                     DevicePtr::from_buf(&self.d_block_out_fp32),
                     num_tokens,
                     true,
+                    w2_defer,
                     stream,
                 )?;
                 attn_mhc_precomputed = false;
@@ -763,7 +764,7 @@ impl ModelRunner for DeepseekV41Rank {
                 },
                 stream,
             )?;
-            if tp_comm.world_size() == 8 {
+            if matches!(tp_comm.world_size(), 4 | 8) {
                 self.preload_tp8_sharded_modules(sess, tp_comm, stream)?;
             }
         }

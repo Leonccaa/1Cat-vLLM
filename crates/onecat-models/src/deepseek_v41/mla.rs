@@ -45,10 +45,13 @@ impl DeepseekV41Rank {
             let wgate_w = comp
                 .wgate_weight
                 .ok_or_else(|| anyhow::anyhow!("ratio-2 compressor requires wgate"))?;
-            let fused_tp8 = (1..=8).contains(&num_tokens)
-                && self.hidden_size == 5120
+            let fused_tp8 = self.hidden_size == 5120
                 && comm
-                    .filter(|c| c.world_size() == 8 && c.has_nvlink_p2p())
+                    .filter(|c| {
+                        c.has_nvlink_p2p()
+                            && ((c.world_size() == 8 && (1..=8).contains(&num_tokens))
+                                || (c.world_size() == 4 && (1..=16).contains(&num_tokens)))
+                    })
                     .is_some_and(|c| {
                         ops_linear::dense_fp16_compressor_tp8_m8(
                             sess,
@@ -336,14 +339,16 @@ impl DeepseekV41Rank {
         } else {
             None
         };
+        let dcp_ll_max_m = if self.local_q_heads == 16 { 32 } else { 64 };
         let use_ll_fused_dcp = comp_slot.is_some()
             && direct_ring_write
             && self.dcp_size == 4
-            && self.local_q_heads == 8
+            && matches!(self.local_q_heads, 8 | 16)
             && self.head_dim == 512
-            && (1..=64).contains(&num_tokens)
+            && (1..=dcp_ll_max_m).contains(&num_tokens)
             && (num_tokens as usize) <= DSV41_DCP_CHUNK_ROWS
-            && self.d_dcp_q_ag.len() >= 4 * (num_tokens as usize) * 8 * 512 * 2
+            && self.d_dcp_q_ag.len()
+                >= 4 * (num_tokens as usize) * (self.local_q_heads as usize) * 512 * 2
             && self.d_dcp_o_lse_send.len() >= (num_tokens as usize) * 2080
             && dcp_comm.is_some_and(|c| c.has_nvlink_p2p() && c.world_size() == 4);
 
@@ -469,7 +474,11 @@ impl DeepseekV41Rank {
                 head_dim: self.head_dim,
                 num_shards: 4,
                 max_position: self.max_rope_pos,
-                group2_layout: 0,
+                group2_layout: i32::from(
+                    self.local_o_groups == 2
+                        && self.local_q_heads == 16
+                        && (self.o_lora_rank & 7) == 0,
+                ),
                 out_group_stride_tokens: num_tokens,
                 out_token_offset: 0,
             };

@@ -39,13 +39,11 @@ static __device__ __forceinline__ uint4 mla_rope_tail64_u4(
                     mla_rot_h2_u32(v.z, c2, s2), mla_rot_h2_u32(v.w, c3, s3));
 }
 
-// Fused Ring Prep + 1-RTT 4-GPU NVLink LL Q AllGather (H=8, D=512, M<=64):
-//   - kHeadsPerCta=1 (M<=10, grid=(M,9)), 2 (M<=20, grid=(M,5)),
-//     4 (M<=32, grid=(M,3)), 8 (M<=64, grid=(M,2)).
+// Fused Ring Prep + 1-RTT 4-GPU NVLink LL Q AllGather (H=8 or 16, D=512):
+//   - H=8:  kHeadsPerCta=1 (M<=10), 2 (M<=20), 4 (M<=32), 8 (M<=64).
+//   - H=16: kHeadsPerCta=2 (M<=10), 4 (M<=20), 8 (M<=32).
 //   - block=64 (2 warps/CTA, 100% 1-wave resident on V100 80 SMs!).
-//   - blockIdx.y == 0: KV RMSNorm + tail-64 RoPE + direct win_ring write (8B SMEM).
-//   - blockIdx.y in 1..8/kHeadsPerCta: packed Q heads tail-64 RoPE + 1-RTT LL push/poll -> q_ag.
-template <int kHeadsPerCta>
+template <int kHeadsPerCta, int H = 8>
 __global__ __launch_bounds__(64, 8) void mla_ring_prep_dcp_ag_fp16_kernel(
     const onecat::comm::P2PDevTable* __restrict__ tbl, int self,
     const __half* __restrict__ q_in, __half* __restrict__ q_ag_out,
@@ -58,10 +56,11 @@ __global__ __launch_bounds__(64, 8) void mla_ring_prep_dcp_ag_fp16_kernel(
     const int32_t* __restrict__ positions, int32_t num_tokens,
     int32_t win_ring_len, int32_t max_position, float norm_eps,
     int32_t direct_ring_write) {
+  static_assert(H == 8 || H == 16);
   static_assert(kHeadsPerCta == 1 || kHeadsPerCta == 2 || kHeadsPerCta == 4 ||
                 kHeadsPerCta == 8);
   using namespace onecat::comm;
-  constexpr int32_t kGroups = 8 / kHeadsPerCta;
+  constexpr int32_t kGroups = H / kHeadsPerCta;
   constexpr size_t kChanU4 = kLlArMaxBytes >> 4;
   constexpr size_t kHeadStrideU4 = kLlArBlockStrideU4;
 
@@ -98,7 +97,7 @@ __global__ __launch_bounds__(64, 8) void mla_ring_prep_dcp_ag_fp16_kernel(
     for (int k = 0; k < kHeadsPerCta; ++k) {
       const int32_t h = h0 + k;
       uint4 qv = __ldg(reinterpret_cast<const uint4*>(
-                           q_in + (static_cast<int64_t>(tok) * 8 + h) * 512) +
+                           q_in + (static_cast<int64_t>(tok) * H + h) * 512) +
                        tid);
       if (tid >= 56) {
         qv = mla_rope_tail64_u4(qv, cs, (tid - 56) * 4, 1.0f);
@@ -109,7 +108,7 @@ __global__ __launch_bounds__(64, 8) void mla_ring_prep_dcp_ag_fp16_kernel(
       st_volatile_v4_u32(tx1 + loc, q_esc);
       st_volatile_v4_u32(tx2 + loc, q_esc);
       st_volatile_v4_u32(tx3 + loc, q_esc);
-      q_ag_u4[((static_cast<size_t>(self) * num_tokens + tok) * 8 + h) * 64 +
+      q_ag_u4[((static_cast<size_t>(self) * num_tokens + tok) * H + h) * 64 +
               tid] = qv;
     }
 
@@ -125,21 +124,21 @@ __global__ __launch_bounds__(64, 8) void mla_ring_prep_dcp_ag_fp16_kernel(
         const size_t l1 = static_cast<size_t>(p1) * kChanU4 + loc;
         const uint4 pv = ll_ar_poll_peer<true>(tbl, mine + l1);
         st_volatile_v4_u32(mine + l1, kEmpty);
-        q_ag_u4[((static_cast<size_t>(p1) * num_tokens + tok) * 8 + h) * 64 +
+        q_ag_u4[((static_cast<size_t>(p1) * num_tokens + tok) * H + h) * 64 +
                 tid] = pv;
       }
       {
         const size_t l2 = static_cast<size_t>(p2) * kChanU4 + loc;
         const uint4 pv = ll_ar_poll_peer<true>(tbl, mine + l2);
         st_volatile_v4_u32(mine + l2, kEmpty);
-        q_ag_u4[((static_cast<size_t>(p2) * num_tokens + tok) * 8 + h) * 64 +
+        q_ag_u4[((static_cast<size_t>(p2) * num_tokens + tok) * H + h) * 64 +
                 tid] = pv;
       }
       {
         const size_t l3 = static_cast<size_t>(p3) * kChanU4 + loc;
         const uint4 pv = ll_ar_poll_peer<true>(tbl, mine + l3);
         st_volatile_v4_u32(mine + l3, kEmpty);
-        q_ag_u4[((static_cast<size_t>(p3) * num_tokens + tok) * 8 + h) * 64 +
+        q_ag_u4[((static_cast<size_t>(p3) * num_tokens + tok) * H + h) * 64 +
                 tid] = pv;
       }
     }
@@ -206,12 +205,10 @@ __global__ __launch_bounds__(64, 8) void mla_ring_prep_dcp_ag_fp16_kernel(
 }
 
 // Super-Fused Split-K Reduce + 1-RTT 4-GPU NVLink LL O+LSE Exchange +
-// 4-Shard LSE/Sink Combine + Tail-64 InvRoPE (LocalH=8, D=512, M<=64):
-//   - kHeadsPerCta=1 (M<=10, grid=(M,8)), 2 (M<=20, grid=(M,4)),
-//     4 (M<=32, grid=(M,2)), 8 (M<=64, grid=(M,1)).
-//   - block=256 (4 sub-blocks of 64 thr, 1 per DCP head-group g).
-//   - All M*(8/kHeadsPerCta) <= 80 CTAs are 1-wave resident with disjoint parity slots.
-template <int kHeadsPerCta>
+// 4-Shard LSE/Sink Combine + Tail-64 InvRoPE (LocalH=8 or 16, D=512):
+//   - H=8:  kHeadsPerCta=1 (M<=10), 2 (M<=20), 4 (M<=32), 8 (M<=64).
+//   - H=16: kHeadsPerCta=2 (M<=10), 4 (M<=20), 8 (M<=32), optional group2_layout!
+template <int kHeadsPerCta, int H = 8>
 __global__ __launch_bounds__(256, 2) void
 mla_dcp_splitk_reduce_ll_combine_invrope_h8_kernel(
     const onecat::comm::P2PDevTable* __restrict__ tbl, int self,
@@ -221,21 +218,23 @@ mla_dcp_splitk_reduce_ll_combine_invrope_h8_kernel(
     const float* __restrict__ cos_sin_cache,
     const int32_t* __restrict__ positions, __half* __restrict__ out_fp16,
     int32_t num_tokens, int32_t num_splits, int32_t max_position,
-    int32_t out_token_offset) {
+    int32_t out_token_offset, int32_t group2_layout = 0,
+    int32_t out_group_stride_tokens = 0) {
+  static_assert(H == 8 || H == 16);
   static_assert(kHeadsPerCta == 1 || kHeadsPerCta == 2 || kHeadsPerCta == 4 ||
                 kHeadsPerCta == 8);
   using namespace onecat::comm;
-  constexpr int H = 8, H4 = 32, D = 512;
+  constexpr int H4 = 32, D = 512;
+  constexpr int32_t kNumHg = H >> 3;
   constexpr int32_t kGroups = H / kHeadsPerCta;
   constexpr size_t kChanU4 = kLlArMaxBytes >> 4;
   constexpr size_t kHeadStrideU4 = kLlArBlockStrideU4;
 
-  __shared__ float s_w[4][16];
-  __shared__ float s_inv_z[4];
   __shared__ float s_lse_g[kHeadsPerCta][4];
   __shared__ float s_peer_lse[kHeadsPerCta][4];
   __shared__ float s_peer_w[kHeadsPerCta][4];
   __shared__ float s_peer_inv_z[kHeadsPerCta];
+  __shared__ uint4 s_own[kHeadsPerCta][64];
 
   const int32_t tok = static_cast<int32_t>(blockIdx.x);
   const int32_t g_blk = static_cast<int32_t>(blockIdx.y);  // 0..kGroups-1
@@ -246,7 +245,6 @@ mla_dcp_splitk_reduce_ll_combine_invrope_h8_kernel(
   const int sub = tid & 63;  // 0..63 (1 uint4 = 8 halfs)
   const int32_t h0 = g_blk * kHeadsPerCta;
   const int32_t q_id = tok * kGroups + g_blk;
-  const size_t base_s = static_cast<size_t>(tok) * num_splits;
   const int d = sub * 8;
 
   const uint32_t parity = ld_global_cv_u32(tbl->ll_ar_counter + q_id) & 1u;
@@ -255,38 +253,43 @@ mla_dcp_splitk_reduce_ll_combine_invrope_h8_kernel(
   const uint4 kEmpty =
       make_uint4(0xFFFFFFFFu, 0xFFFFFFFFu, 0xFFFFFFFFu, 0xFFFFFFFFu);
 
-  // 1. Reduce `num_splits` partial LSE & O across all 4 head groups and
+  // 1. Reduce `num_splits` partial LSE & O across all 4 head groups using
+  //    warp-shuffle LSE reduction (ZERO __syncthreads() in Step 1!) and
   //    immediately push each packed head (g != self) behind ONE NVLink RTT!
-  uint4 own_out[kHeadsPerCta];
+  const int lane = tid & 31;
 #pragma unroll
   for (int kh = 0; kh < kHeadsPerCta; ++kh) {
     const int32_t hl = h0 + kh;
-    const int h = (g << 3) | hl;
-    if (sub == 0) {
-      float g_max = -1e30f;
-      for (int s = 0; s < num_splits; ++s) {
-        const float lv = split_lse_fp32[(base_s + s) * H4 + h];
-        if (lv > -1e20f) g_max = fmaxf(g_max, lv);
-      }
-      float z = 0.0f;
-      for (int s = 0; s < num_splits; ++s) {
-        const float lv = split_lse_fp32[(base_s + s) * H4 + h];
-        const float w = (lv > -1e20f) ? expf(lv - g_max) : 0.0f;
-        s_w[g][s] = w;
-        z += w;
-      }
-      s_lse_g[kh][g] = (z > 0.0f) ? (g_max + logf(z)) : -1e30f;
-      s_inv_z[g] = (z > 0.0f) ? (1.0f / z) : 0.0f;
+    const int32_t hg = (H == 16) ? (hl >> 3) : 0;
+    const int h = (g << 3) | (hl & 7);
+    const size_t base_s =
+        (static_cast<size_t>(tok) * kNumHg + hg) * num_splits;
+    const float my_lv =
+        (lane < num_splits) ? __ldg(split_lse_fp32 + (base_s + lane) * H4 + h)
+                            : -1e30f;
+    float g_max = (my_lv > -1e20f) ? my_lv : -1e30f;
+#pragma unroll
+    for (int mask = 16; mask > 0; mask >>= 1) {
+      g_max = fmaxf(g_max, __shfl_xor_sync(0xFFFFFFFFu, g_max, mask));
     }
-    __syncthreads();
+    const float my_w =
+        (lane < num_splits && my_lv > -1e20f) ? expf(my_lv - g_max) : 0.0f;
+    float z = my_w;
+#pragma unroll
+    for (int mask = 16; mask > 0; mask >>= 1) {
+      z += __shfl_xor_sync(0xFFFFFFFFu, z, mask);
+    }
+    const float inv = (z > 0.0f) ? (1.0f / z) : 0.0f;
+    const float lse_out = (z > 0.0f) ? (g_max + logf(z)) : -1e30f;
+    if (sub == 0) s_lse_g[kh][g] = lse_out;
 
     float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f;
     float a4 = 0.0f, a5 = 0.0f, a6 = 0.0f, a7 = 0.0f;
     for (int s = 0; s < num_splits; ++s) {
-      const float w = s_w[g][s];
+      const float w = __shfl_sync(0xFFFFFFFFu, my_w, s);
       if (w == 0.0f) continue;
-      const uint4 v = *reinterpret_cast<const uint4*>(
-          split_o_fp16 + ((base_s + s) * H4 + h) * D + d);
+      const uint4 v = __ldg(reinterpret_cast<const uint4*>(
+          split_o_fp16 + ((base_s + s) * H4 + h) * D + d));
       const float2 f0 = __half22float2(*reinterpret_cast<const half2*>(&v.x));
       const float2 f1 = __half22float2(*reinterpret_cast<const half2*>(&v.y));
       const float2 f2 = __half22float2(*reinterpret_cast<const half2*>(&v.z));
@@ -300,7 +303,6 @@ mla_dcp_splitk_reduce_ll_combine_invrope_h8_kernel(
       a6 = fmaf(w, f3.x, a6);
       a7 = fmaf(w, f3.y, a7);
     }
-    const float inv = s_inv_z[g];
     const half2 oh0 = __floats2half2_rn(a0 * inv, a1 * inv);
     const half2 oh1 = __floats2half2_rn(a2 * inv, a3 * inv);
     const half2 oh2 = __floats2half2_rn(a4 * inv, a5 * inv);
@@ -309,9 +311,9 @@ mla_dcp_splitk_reduce_ll_combine_invrope_h8_kernel(
                                    *reinterpret_cast<const uint32_t*>(&oh1),
                                    *reinterpret_cast<const uint32_t*>(&oh2),
                                    *reinterpret_cast<const uint32_t*>(&oh3));
-    own_out[kh] = out_v;
-
-    if (g != self) {
+    if (g == self) {
+      s_own[kh][sub] = out_v;
+    } else {
       uint4* const peer_dst =
           tbl->ll_ar_buf[parity][g] + static_cast<size_t>(self) * kChanU4 +
           base_loc + static_cast<size_t>(kh) * 65u;
@@ -319,19 +321,17 @@ mla_dcp_splitk_reduce_ll_combine_invrope_h8_kernel(
       if (sub == 0) {
         st_volatile_v4_u32(
             peer_dst + 64u,
-            make_uint4(ll_ar_escape<false>(__float_as_uint(s_lse_g[kh][g])),
+            make_uint4(ll_ar_escape<false>(__float_as_uint(lse_out)),
                        0u, 0u, 0u));
       }
     }
-    if constexpr (kHeadsPerCta > 1) {
-      if (kh + 1 < kHeadsPerCta) __syncthreads();
-    }
   }
+  __syncthreads();
 
-  // 2. Own head group (g == self) polls peer LSEs for all packed heads.
-  if (g == self && sub < 4) {
-#pragma unroll
-    for (int kh = 0; kh < kHeadsPerCta; ++kh) {
+  // 2. ALL 4 thread groups (256 threads) poll peer LSEs & compute shard softmax
+  //    weights in parallel across packed heads (`kh = g, g+4, ...`, 4x parallel!).
+  for (int kh = g; kh < kHeadsPerCta; kh += 4) {
+    if (sub < 4) {
       float lv = s_lse_g[kh][self];
       if (sub != self) {
         const size_t lloc = static_cast<size_t>(sub) * kChanU4 + base_loc +
@@ -342,94 +342,103 @@ mla_dcp_splitk_reduce_ll_combine_invrope_h8_kernel(
       }
       s_peer_lse[kh][sub] = lv;
     }
-  }
-  __syncthreads();
-
-  if (g == self && sub < kHeadsPerCta) {
-    const int kh = sub;
-    const int32_t hl = h0 + kh;
-    const float sink =
-        (attn_sink_fp32 != nullptr) ? __ldg(attn_sink_fp32 + hl) : -1e30f;
-    float g_max = sink;
+    __syncwarp();
+    if (sub == 0) {
+      const int32_t hl = h0 + kh;
+      const float sink =
+          (attn_sink_fp32 != nullptr) ? __ldg(attn_sink_fp32 + hl) : -1e30f;
+      float g_max = sink;
 #pragma unroll
-    for (int s = 0; s < 4; ++s) {
-      if (s_peer_lse[kh][s] > -1e20f) g_max = fmaxf(g_max, s_peer_lse[kh][s]);
-    }
-    float z = (sink > -1e20f) ? expf(sink - g_max) : 0.0f;
-#pragma unroll
-    for (int s = 0; s < 4; ++s) {
-      const float w = (s_peer_lse[kh][s] > -1e20f)
-                          ? expf(s_peer_lse[kh][s] - g_max)
-                          : 0.0f;
-      s_peer_w[kh][s] = w;
-      z += w;
-    }
-    s_peer_inv_z[kh] = (z > 0.0f) ? (1.0f / z) : 0.0f;
-  }
-  __syncthreads();
-
-  // 3. Own head group (g == self) polls 3 peer shards (ALWAYS clears kEmpty!),
-  //    combines with exact shard order 0..3 + sink + tail-64 InvRoPE -> out_fp16.
-  if (g == self) {
-    const float* cs = nullptr;
-    if (cos_sin_cache != nullptr && sub >= 56) {
-      int32_t rp = __ldg(positions + tok);
-      if (rp < 0) rp = 0;
-      if (rp >= max_position) rp = max_position - 1;
-      cs = cos_sin_cache + static_cast<int64_t>(rp) * 64;
-    }
-#pragma unroll
-    for (int kh = 0; kh < kHeadsPerCta; ++kh) {
-      const size_t h_base = base_loc + static_cast<size_t>(kh) * 65u;
-      auto poll_clear = [&](int p) -> uint4 {
-        const size_t loc = static_cast<size_t>(p) * kChanU4 + h_base + sub;
-        const uint4 pv = ll_ar_poll_peer<true>(tbl, mine + loc);
-        st_volatile_v4_u32(mine + loc, kEmpty);
-        return pv;
-      };
-      const uint4 pv0 = (self == 0) ? own_out[kh] : poll_clear(0);
-      const uint4 pv1 = (self == 1) ? own_out[kh] : poll_clear(1);
-      const uint4 pv2 = (self == 2) ? own_out[kh] : poll_clear(2);
-      const uint4 pv3 = (self == 3) ? own_out[kh] : poll_clear(3);
-
-      float c0 = 0.0f, c1 = 0.0f, c2 = 0.0f, c3 = 0.0f;
-      float c4 = 0.0f, c5 = 0.0f, c6 = 0.0f, c7 = 0.0f;
-      auto acc_shard = [&](uint4 v, float w) {
-        if (w == 0.0f) return;
-        const float2 f0 = __half22float2(*reinterpret_cast<const half2*>(&v.x));
-        const float2 f1 = __half22float2(*reinterpret_cast<const half2*>(&v.y));
-        const float2 f2 = __half22float2(*reinterpret_cast<const half2*>(&v.z));
-        const float2 f3 = __half22float2(*reinterpret_cast<const half2*>(&v.w));
-        c0 = fmaf(w, f0.x, c0);
-        c1 = fmaf(w, f0.y, c1);
-        c2 = fmaf(w, f1.x, c2);
-        c3 = fmaf(w, f1.y, c3);
-        c4 = fmaf(w, f2.x, c4);
-        c5 = fmaf(w, f2.y, c5);
-        c6 = fmaf(w, f3.x, c6);
-        c7 = fmaf(w, f3.y, c7);
-      };
-      acc_shard(pv0, s_peer_w[kh][0]);
-      acc_shard(pv1, s_peer_w[kh][1]);
-      acc_shard(pv2, s_peer_w[kh][2]);
-      acc_shard(pv3, s_peer_w[kh][3]);
-
-      const float pinv = s_peer_inv_z[kh];
-      const half2 r0 = __floats2half2_rn(c0 * pinv, c1 * pinv);
-      const half2 r1 = __floats2half2_rn(c2 * pinv, c3 * pinv);
-      const half2 r2 = __floats2half2_rn(c4 * pinv, c5 * pinv);
-      const half2 r3 = __floats2half2_rn(c6 * pinv, c7 * pinv);
-      uint4 res = make_uint4(*reinterpret_cast<const uint32_t*>(&r0),
-                             *reinterpret_cast<const uint32_t*>(&r1),
-                             *reinterpret_cast<const uint32_t*>(&r2),
-                             *reinterpret_cast<const uint32_t*>(&r3));
-      if (cs != nullptr) {
-        res = mla_rope_tail64_u4(res, cs, (sub - 56) * 4, -1.0f);
+      for (int s = 0; s < 4; ++s) {
+        if (s_peer_lse[kh][s] > -1e20f) g_max = fmaxf(g_max, s_peer_lse[kh][s]);
       }
-      const size_t out_off =
-          (static_cast<size_t>(out_token_offset + tok) * H + (h0 + kh)) * D + d;
-      *reinterpret_cast<uint4*>(out_fp16 + out_off) = res;
+      float z = (sink > -1e20f) ? expf(sink - g_max) : 0.0f;
+#pragma unroll
+      for (int s = 0; s < 4; ++s) {
+        const float w = (s_peer_lse[kh][s] > -1e20f)
+                            ? expf(s_peer_lse[kh][s] - g_max)
+                            : 0.0f;
+        s_peer_w[kh][s] = w;
+        z += w;
+      }
+      s_peer_inv_z[kh] = (z > 0.0f) ? (1.0f / z) : 0.0f;
     }
+  }
+  __syncthreads();
+
+  // 3. ALL 4 thread groups poll 3 peer shards in parallel (ALWAYS clears kEmpty!),
+  //    combine with exact shard order 0..3 + sink + tail-64 InvRoPE -> out_fp16.
+  const float* cs = nullptr;
+  if (cos_sin_cache != nullptr && sub >= 56) {
+    int32_t rp = __ldg(positions + tok);
+    if (rp < 0) rp = 0;
+    if (rp >= max_position) rp = max_position - 1;
+    cs = cos_sin_cache + static_cast<int64_t>(rp) * 64;
+  }
+  for (int kh = g; kh < kHeadsPerCta; kh += 4) {
+    const size_t h_base = base_loc + static_cast<size_t>(kh) * 65u;
+    auto poll_clear = [&](int p) -> uint4 {
+      const size_t loc = static_cast<size_t>(p) * kChanU4 + h_base + sub;
+      const uint4 pv = ll_ar_poll_peer<true>(tbl, mine + loc);
+      st_volatile_v4_u32(mine + loc, kEmpty);
+      return pv;
+    };
+    const uint4 pv0 = (self == 0) ? s_own[kh][sub] : poll_clear(0);
+    const uint4 pv1 = (self == 1) ? s_own[kh][sub] : poll_clear(1);
+    const uint4 pv2 = (self == 2) ? s_own[kh][sub] : poll_clear(2);
+    const uint4 pv3 = (self == 3) ? s_own[kh][sub] : poll_clear(3);
+
+    float c0 = 0.0f, c1 = 0.0f, c2 = 0.0f, c3 = 0.0f;
+    float c4 = 0.0f, c5 = 0.0f, c6 = 0.0f, c7 = 0.0f;
+    auto acc_shard = [&](uint4 v, float w) {
+      if (w == 0.0f) return;
+      const float2 f0 = __half22float2(*reinterpret_cast<const half2*>(&v.x));
+      const float2 f1 = __half22float2(*reinterpret_cast<const half2*>(&v.y));
+      const float2 f2 = __half22float2(*reinterpret_cast<const half2*>(&v.z));
+      const float2 f3 = __half22float2(*reinterpret_cast<const half2*>(&v.w));
+      c0 = fmaf(w, f0.x, c0);
+      c1 = fmaf(w, f0.y, c1);
+      c2 = fmaf(w, f1.x, c2);
+      c3 = fmaf(w, f1.y, c3);
+      c4 = fmaf(w, f2.x, c4);
+      c5 = fmaf(w, f2.y, c5);
+      c6 = fmaf(w, f3.x, c6);
+      c7 = fmaf(w, f3.y, c7);
+    };
+    acc_shard(pv0, s_peer_w[kh][0]);
+    acc_shard(pv1, s_peer_w[kh][1]);
+    acc_shard(pv2, s_peer_w[kh][2]);
+    acc_shard(pv3, s_peer_w[kh][3]);
+
+    const float pinv = s_peer_inv_z[kh];
+    const half2 r0 = __floats2half2_rn(c0 * pinv, c1 * pinv);
+    const half2 r1 = __floats2half2_rn(c2 * pinv, c3 * pinv);
+    const half2 r2 = __floats2half2_rn(c4 * pinv, c5 * pinv);
+    const half2 r3 = __floats2half2_rn(c6 * pinv, c7 * pinv);
+    uint4 res = make_uint4(*reinterpret_cast<const uint32_t*>(&r0),
+                           *reinterpret_cast<const uint32_t*>(&r1),
+                           *reinterpret_cast<const uint32_t*>(&r2),
+                           *reinterpret_cast<const uint32_t*>(&r3));
+    if (cs != nullptr) {
+      res = mla_rope_tail64_u4(res, cs, (sub - 56) * 4, -1.0f);
+    }
+    const int32_t hl = h0 + kh;
+    size_t out_row = 0;
+    if constexpr (H == 16) {
+      if (group2_layout != 0) {
+        const int32_t g_stride =
+            (out_group_stride_tokens > 0) ? out_group_stride_tokens : num_tokens;
+        out_row = (static_cast<size_t>(hl >> 3) * g_stride +
+                   static_cast<size_t>(out_token_offset + tok)) *
+                      8u +
+                  static_cast<size_t>(hl & 7);
+      } else {
+        out_row = static_cast<size_t>(out_token_offset + tok) * H + hl;
+      }
+    } else {
+      out_row = static_cast<size_t>(out_token_offset + tok) * H + hl;
+    }
+    *reinterpret_cast<uint4*>(out_fp16 + out_row * D + d) = res;
   }
 
   __syncthreads();
@@ -696,7 +705,8 @@ __global__ __launch_bounds__(512, 1) void mla_h8_4grp_sota_kernel(
     const float* __restrict__ comp_scales_fp32,
     const MlaH8PreCompact* __restrict__ pre_arr, __half* __restrict__ split_o,
     float* __restrict__ split_lse, int32_t num_tokens, int32_t win_ring_len,
-    int32_t dcp_rank, float softmax_scale, int32_t num_splits) {
+    int32_t dcp_rank, float softmax_scale, int32_t num_splits,
+    int32_t local_h = 8) {
   constexpr int H4 = 32, D = 512, KC = 16, QKLD = 20, PLD = 24;
   constexpr int QK_STRIDE = H4 * QKLD;
   extern __shared__ unsigned char dsm[];
@@ -711,7 +721,9 @@ __global__ __launch_bounds__(512, 1) void mla_h8_4grp_sota_kernel(
 
   const int32_t tok = static_cast<int32_t>(blockIdx.x);
   const int32_t sid = static_cast<int32_t>(blockIdx.y);
-  if (tok >= num_tokens) return;
+  const int32_t hg = static_cast<int32_t>(blockIdx.z);
+  const int32_t num_hg = local_h >> 3;
+  if (tok >= num_tokens || hg >= num_hg) return;
   const int tid = static_cast<int>(threadIdx.x), warp = tid >> 5,
             lane = tid & 31;
 
@@ -725,7 +737,8 @@ __global__ __launch_bounds__(512, 1) void mla_h8_4grp_sota_kernel(
   const int32_t kb_start = min(tot_k, sid * tps * KC);
   const int32_t kb_end = min(tot_k, (sid + 1) * tps * KC);
   const size_t s_slot =
-      static_cast<size_t>(tok) * num_splits + static_cast<size_t>(sid);
+      (static_cast<size_t>(tok) * num_hg + hg) * num_splits +
+      static_cast<size_t>(sid);
 
   if (kb_start >= kb_end) {
     if (tid < H4) {
@@ -744,10 +757,12 @@ __global__ __launch_bounds__(512, 1) void mla_h8_4grp_sota_kernel(
 #pragma unroll
   for (int u = 0; u < 4; ++u) {
     const int i = tid + u * 512, h = i >> 6, c = (i & 63) << 3;
-    const int grp = h >> 3, hl = h & 7;
+    const int grp = h >> 3, hl = hg * 8 + (h & 7);
     *reinterpret_cast<uint4*>(qs + h * D + (c ^ ((h & 7) << 3))) =
         __ldg(reinterpret_cast<const uint4*>(
-            q_ag_fp16 + ((static_cast<size_t>(grp) * num_tokens + tok) * 8 + hl) * D + c));
+            q_ag_fp16 +
+            ((static_cast<size_t>(grp) * num_tokens + tok) * local_h + hl) * D +
+            c));
   }
   if (tid < H4) {
     run_m[tid] = -1e30f;
@@ -945,18 +960,27 @@ __global__ __launch_bounds__(512, 1) void mla_h8_4grp_sota_kernel(
 
 inline void preload_mla_dcp_ll_fused() {
   cudaFuncAttributes attr{};
-  (void)cudaFuncGetAttributes(&attr, mla_ring_prep_dcp_ag_fp16_kernel<1>);
-  (void)cudaFuncGetAttributes(&attr, mla_ring_prep_dcp_ag_fp16_kernel<2>);
-  (void)cudaFuncGetAttributes(&attr, mla_ring_prep_dcp_ag_fp16_kernel<4>);
-  (void)cudaFuncGetAttributes(&attr, mla_ring_prep_dcp_ag_fp16_kernel<8>);
+  (void)cudaFuncGetAttributes(&attr, mla_ring_prep_dcp_ag_fp16_kernel<1, 8>);
+  (void)cudaFuncGetAttributes(&attr, mla_ring_prep_dcp_ag_fp16_kernel<2, 8>);
+  (void)cudaFuncGetAttributes(&attr, mla_ring_prep_dcp_ag_fp16_kernel<4, 8>);
+  (void)cudaFuncGetAttributes(&attr, mla_ring_prep_dcp_ag_fp16_kernel<8, 8>);
+  (void)cudaFuncGetAttributes(&attr, mla_ring_prep_dcp_ag_fp16_kernel<2, 16>);
+  (void)cudaFuncGetAttributes(&attr, mla_ring_prep_dcp_ag_fp16_kernel<4, 16>);
+  (void)cudaFuncGetAttributes(&attr, mla_ring_prep_dcp_ag_fp16_kernel<8, 16>);
   (void)cudaFuncGetAttributes(
-      &attr, mla_dcp_splitk_reduce_ll_combine_invrope_h8_kernel<1>);
+      &attr, mla_dcp_splitk_reduce_ll_combine_invrope_h8_kernel<1, 8>);
   (void)cudaFuncGetAttributes(
-      &attr, mla_dcp_splitk_reduce_ll_combine_invrope_h8_kernel<2>);
+      &attr, mla_dcp_splitk_reduce_ll_combine_invrope_h8_kernel<2, 8>);
   (void)cudaFuncGetAttributes(
-      &attr, mla_dcp_splitk_reduce_ll_combine_invrope_h8_kernel<4>);
+      &attr, mla_dcp_splitk_reduce_ll_combine_invrope_h8_kernel<4, 8>);
   (void)cudaFuncGetAttributes(
-      &attr, mla_dcp_splitk_reduce_ll_combine_invrope_h8_kernel<8>);
+      &attr, mla_dcp_splitk_reduce_ll_combine_invrope_h8_kernel<8, 8>);
+  (void)cudaFuncGetAttributes(
+      &attr, mla_dcp_splitk_reduce_ll_combine_invrope_h8_kernel<2, 16>);
+  (void)cudaFuncGetAttributes(
+      &attr, mla_dcp_splitk_reduce_ll_combine_invrope_h8_kernel<4, 16>);
+  (void)cudaFuncGetAttributes(
+      &attr, mla_dcp_splitk_reduce_ll_combine_invrope_h8_kernel<8, 16>);
   (void)cudaFuncGetAttributes(&attr, mla_idx_rope_qw_dcp_ag_kernel<1>);
   (void)cudaFuncGetAttributes(&attr, mla_idx_rope_qw_dcp_ag_kernel<2>);
   (void)cudaFuncGetAttributes(&attr, mla_idx_rope_qw_dcp_ag_kernel<4>);
@@ -1111,8 +1135,8 @@ inline OnecatStatus launch_mla_ring_prep_dcp_ag_fp16_impl(
   }
   if (!comm || !desc->q_inout || !q_ag_out_fp16 || !desc->kv_raw_fp16 ||
       !desc->kv_norm_w_fp16 || !desc->cos_sin_cache || !desc->positions ||
-      desc->num_q_heads != 8 || desc->head_dim != 512 ||
-      desc->max_position <= 0 ||
+      (desc->num_q_heads != 8 && desc->num_q_heads != 16) ||
+      desc->head_dim != 512 || desc->max_position <= 0 ||
       (desc->direct_ring_write != 0 &&
        (!desc->win_ring_fp16 || !desc->token_to_seq || !desc->state_slots ||
         desc->win_ring_len <= 0))) {
@@ -1120,14 +1144,15 @@ inline OnecatStatus launch_mla_ring_prep_dcp_ag_fp16_impl(
         "onecat_attn_mla_ring_prep_dcp_ag_fp16: invalid args");
     return ONECAT_ERR_INVALID_ARG;
   }
+  const int32_t max_m = (desc->num_q_heads == 16) ? 32 : 64;
   if (comm->world_size != 4 || comm->p2p_group == nullptr ||
-      !comm->has_nvlink_p2p || desc->num_tokens > 64 ||
+      !comm->has_nvlink_p2p || desc->num_tokens > max_m ||
       ((reinterpret_cast<uintptr_t>(desc->q_inout) & 15u) != 0u) ||
       ((reinterpret_cast<uintptr_t>(q_ag_out_fp16) & 15u) != 0u) ||
       ((reinterpret_cast<uintptr_t>(desc->kv_raw_fp16) & 15u) != 0u)) {
     onecat::detail::set_last_error(
         "onecat_attn_mla_ring_prep_dcp_ag_fp16: requires 4-GPU full-mesh "
-        "NVLink P2P, H=8, D=512, M<=64, 16B alignment");
+        "NVLink P2P, H=8/16, D=512, 16B alignment");
     return ONECAT_ERR_UNSUPPORTED;
   }
   onecat::detail::ScopedDevice dev_guard(comm->device_id);
@@ -1138,9 +1163,9 @@ inline OnecatStatus launch_mla_ring_prep_dcp_ag_fp16_impl(
   const onecat::comm::P2PDevTable* tbl =
       comm->p2p_group->dev_tables[comm->rank];
   cudaStream_t cu_stream = onecat::detail::unwrap_stream(stream);
-  if (desc->num_tokens <= 10) {
-    const dim3 grid(static_cast<unsigned int>(desc->num_tokens), 9u);
-    mla_ring_prep_dcp_ag_fp16_kernel<1><<<grid, 64, 0, cu_stream>>>(
+  auto launch_ag = [&]<int Kpc, int Hq>(unsigned int gy) -> OnecatStatus {
+    const dim3 grid(static_cast<unsigned int>(desc->num_tokens), gy);
+    mla_ring_prep_dcp_ag_fp16_kernel<Kpc, Hq><<<grid, 64, 0, cu_stream>>>(
         tbl, comm->rank, static_cast<const __half*>(desc->q_inout),
         static_cast<__half*>(q_ag_out_fp16),
         static_cast<const __half*>(desc->kv_raw_fp16),
@@ -1150,45 +1175,18 @@ inline OnecatStatus launch_mla_ring_prep_dcp_ag_fp16_impl(
         desc->token_to_seq, desc->state_slots, desc->positions,
         desc->num_tokens, desc->win_ring_len, desc->max_position,
         desc->norm_eps, desc->direct_ring_write);
-  } else if (desc->num_tokens <= 20) {
-    const dim3 grid(static_cast<unsigned int>(desc->num_tokens), 5u);
-    mla_ring_prep_dcp_ag_fp16_kernel<2><<<grid, 64, 0, cu_stream>>>(
-        tbl, comm->rank, static_cast<const __half*>(desc->q_inout),
-        static_cast<__half*>(q_ag_out_fp16),
-        static_cast<const __half*>(desc->kv_raw_fp16),
-        static_cast<const __half*>(desc->kv_norm_w_fp16),
-        static_cast<__half*>(desc->kv_normed_out_fp16),
-        static_cast<__half*>(desc->win_ring_fp16), desc->cos_sin_cache,
-        desc->token_to_seq, desc->state_slots, desc->positions,
-        desc->num_tokens, desc->win_ring_len, desc->max_position,
-        desc->norm_eps, desc->direct_ring_write);
-  } else if (desc->num_tokens <= 32) {
-    const dim3 grid(static_cast<unsigned int>(desc->num_tokens), 3u);
-    mla_ring_prep_dcp_ag_fp16_kernel<4><<<grid, 64, 0, cu_stream>>>(
-        tbl, comm->rank, static_cast<const __half*>(desc->q_inout),
-        static_cast<__half*>(q_ag_out_fp16),
-        static_cast<const __half*>(desc->kv_raw_fp16),
-        static_cast<const __half*>(desc->kv_norm_w_fp16),
-        static_cast<__half*>(desc->kv_normed_out_fp16),
-        static_cast<__half*>(desc->win_ring_fp16), desc->cos_sin_cache,
-        desc->token_to_seq, desc->state_slots, desc->positions,
-        desc->num_tokens, desc->win_ring_len, desc->max_position,
-        desc->norm_eps, desc->direct_ring_write);
-  } else {
-    const dim3 grid(static_cast<unsigned int>(desc->num_tokens), 2u);
-    mla_ring_prep_dcp_ag_fp16_kernel<8><<<grid, 64, 0, cu_stream>>>(
-        tbl, comm->rank, static_cast<const __half*>(desc->q_inout),
-        static_cast<__half*>(q_ag_out_fp16),
-        static_cast<const __half*>(desc->kv_raw_fp16),
-        static_cast<const __half*>(desc->kv_norm_w_fp16),
-        static_cast<__half*>(desc->kv_normed_out_fp16),
-        static_cast<__half*>(desc->win_ring_fp16), desc->cos_sin_cache,
-        desc->token_to_seq, desc->state_slots, desc->positions,
-        desc->num_tokens, desc->win_ring_len, desc->max_position,
-        desc->norm_eps, desc->direct_ring_write);
+    return onecat::detail::check_cuda(cudaGetLastError(),
+                                      "onecat_attn_mla_ring_prep_dcp_ag_fp16");
+  };
+  if (desc->num_q_heads == 16) {
+    if (desc->num_tokens <= 10) return launch_ag.template operator()<2, 16>(9u);
+    if (desc->num_tokens <= 20) return launch_ag.template operator()<4, 16>(5u);
+    return launch_ag.template operator()<8, 16>(3u);
   }
-  return onecat::detail::check_cuda(cudaGetLastError(),
-                                    "onecat_attn_mla_ring_prep_dcp_ag_fp16");
+  if (desc->num_tokens <= 10) return launch_ag.template operator()<1, 8>(9u);
+  if (desc->num_tokens <= 20) return launch_ag.template operator()<2, 8>(5u);
+  if (desc->num_tokens <= 32) return launch_ag.template operator()<4, 8>(3u);
+  return launch_ag.template operator()<8, 8>(2u);
 }
 
 // 8-warp (256-thr) per-token DCP key pre-compaction for LocalH=8 SOTA Split-K:
