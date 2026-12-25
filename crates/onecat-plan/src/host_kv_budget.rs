@@ -118,13 +118,9 @@ pub fn compact_kv_page_bytes(
 
 /// Canonical KV codec for autoregressive MTP draft layers (Qwen4 / Flash-Next).
 ///
-/// Under a host-backed Active Sparse KV pool (`--hicache-gb`) with DCP active (`dcp_size > 1`),
-/// MTP draft layers keep a GPU-resident page for every virtual block (no CPU tier). Compressing
-/// FP16 draft KV to per-token-head INT8 halves that GPU overhead and expands pool capacity by
-/// ~23–36% with zero output-distribution drift (the target verifies every draft token) and no
-/// decode slowdown (DCP attention natively executes INT8). Non-DCP MTP retains FP16 so the fast
-/// unscaled fused decode kernel stays active; GPU-only pools and already-quantized codecs keep
-/// `target`.
+/// TQ4-NC targets use INT8 draft KV. A host-backed pool with DCP also uses INT8 for an
+/// FP16 target. The same codec applies whether draft pages stay on GPU or join the active
+/// host tier. Non-DCP FP16 keeps the fast unscaled fused decode kernel.
 #[inline]
 pub const fn resolve_mtp_draft_kv_codec(
     target: KvCodecKind,

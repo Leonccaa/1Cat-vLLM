@@ -11,7 +11,7 @@ use tracing::info;
 
 use crate::blocks::gdn_pool::prefix_slots_with_ratio;
 use crate::blocks::{
-    DcpAttentionState, GdnPoolConfig, HybridGdnPool, PagedKvArena, TieredKvShared,
+    DcpAttentionState, GdnPoolConfig, HybridGdnPool, PagedKvArena, TieredKvConfig, TieredKvShared,
     verify_replay_dims_eligible,
 };
 
@@ -146,6 +146,7 @@ pub(super) struct KvAndGdnCaches {
     pub(super) total_virtual_blocks: usize,
     pub(super) kv_arena: PagedKvArena,
     pub(super) tiered_kv: Option<TieredKvShared>,
+    pub(super) mtp_tier_config: Option<TieredKvConfig>,
     pub(super) gdn_pool: HybridGdnPool,
     pub(super) k_idx_caches: Vec<DeviceBuffer>,
     pub(super) qsa_raw_k_rings: Vec<DeviceBuffer>,
@@ -470,6 +471,7 @@ pub(super) fn alloc_kv_and_gdn_caches(
     spec_rbuf_nmax: usize,
     df_meta_early: Option<&[i32]>,
     mtp_kv_layers: usize,
+    mtp_min_hot: Option<usize>,
     min_prepack_workspace_bytes: usize,
     stream: OnecatStream,
 ) -> Result<KvAndGdnCaches> {
@@ -625,7 +627,7 @@ pub(super) fn alloc_kv_and_gdn_caches(
             host_df_codec,
         )
     };
-    let (kv_arena, tiered_kv, total_virtual_blocks, idx_total_blocks) =
+    let (kv_arena, tiered_kv, total_virtual_blocks, mtp_tier_config) =
         alloc_qwen4_kv_arena_and_tiered(
             sess,
             &plan.host_kv,
@@ -642,11 +644,13 @@ pub(super) fn alloc_kv_and_gdn_caches(
             qsa_index.block_bytes(),
             mtp_kv_layers,
             df_kv_per_block_tiered,
+            mtp_min_hot,
             max_step_tokens,
             max_batch,
             rank,
             stream,
         )?;
+    let idx_total_blocks = total_virtual_blocks + 1;
     if rank == 0 {
         info!(
             kv_codec = plan.kv_codec.as_str(),
@@ -712,6 +716,7 @@ pub(super) fn alloc_kv_and_gdn_caches(
         total_virtual_blocks,
         kv_arena,
         tiered_kv,
+        mtp_tier_config,
         gdn_pool,
         k_idx_caches,
         qsa_raw_k_rings,
