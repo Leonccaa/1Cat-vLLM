@@ -2,19 +2,28 @@
 // Copyright (c) 2025-2026 1CatAI and contributors
 // 1Cat-vLLM 2.0.0 — Jinja2 chat template renderer (minijinja) with HF auto-load, tools & multimodal extraction.
 
+#[path = "chat_template_effort.rs"]
+mod effort;
+#[path = "chat_template_load.rs"]
+mod load;
+#[path = "chat_template_tojson.rs"]
+mod tojson;
+
 #[path = "mistral_chat.rs"]
 pub(crate) mod mistral_chat;
 #[path = "muse_glimmer_chat.rs"]
 mod muse_glimmer_chat;
 
-use std::fs;
+use std::collections::HashSet;
 use std::path::Path;
 
 use minijinja::{Environment, Error as MiniJinjaError, ErrorKind, UndefinedBehavior};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
-use tracing::{debug, warn};
 
+use self::effort::known_off_efforts;
+pub(crate) use self::effort::turns_thinking_off;
+use self::load::load_hf_template_config;
 use self::mistral_chat::{is_mistral_ident, render_mistral5_chat};
 use self::muse_glimmer_chat::render_muse_glimmer_chat;
 use crate::parsers::muse_glimmer::is_muse_glimmer_ident;
@@ -39,8 +48,7 @@ use crate::chat_templates_deepseek::{
     is_deepseek_v41_ident, render_deepseek_v32_chat, render_deepseek_v41_chat,
 };
 
-/// Built-in fallback template families when `tokenizer_config.json` is missing
-/// or contains Python-only Jinja2 constructs unsupported by `minijinja`.
+/// Built-in template families, used only when the checkpoint ships no chat template.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TemplateFamily {
     QwenChatMl,
@@ -211,8 +219,10 @@ pub struct RenderedPrompt {
 pub struct ChatTemplateRenderer {
     env: Environment<'static>,
     hf_template: Option<Environment<'static>>,
-    hf_has_think_tag: bool,
     hf_uses_tool_call_id: bool,
+    /// The thinking-off efforts a checkpoint's template knows; `None` for the built-in ones,
+    /// which take them all.
+    known_off_efforts: Option<HashSet<String>>,
     fallback_family: TemplateFamily,
     bos_token: String,
     eos_token: String,
@@ -220,17 +230,21 @@ pub struct ChatTemplateRenderer {
 
 impl ChatTemplateRenderer {
     /// Loads `chat_template`, `bos_token`, and `eos_token` from `<model_path>/tokenizer_config.json`
-    /// (falling back to `<pack_dir>/tokenizer_config.json` and `chat_template.jinja`),
-    /// while always registering clean built-in family templates as safe fallbacks.
+    /// or `chat_template.jinja` (then the same files in `pack_dir`). The built-in family template
+    /// serves checkpoints that ship none.
+    ///
+    /// Fails when a checkpoint's template is there but cannot be read or compiled.
     pub fn from_model_paths(
         model_path: &Path,
         pack_dir: &Path,
         model_family: &str,
         served_name: &str,
-    ) -> Self {
+    ) -> Result<Self, String> {
         let fallback_family = TemplateFamily::detect(model_family, served_name);
-        let loaded =
-            load_hf_template_config(model_path).or_else(|| load_hf_template_config(pack_dir));
+        let loaded = match load_hf_template_config(model_path)? {
+            Some(cfg) => Some(cfg),
+            None => load_hf_template_config(pack_dir)?,
+        };
 
         match loaded {
             Some(cfg) => Self::build(cfg.template, cfg.bos_token, cfg.eos_token, fallback_family),
@@ -244,7 +258,7 @@ impl ChatTemplateRenderer {
         bos_token: &str,
         eos_token: &str,
         fallback_family: TemplateFamily,
-    ) -> Self {
+    ) -> Result<Self, String> {
         Self::build(
             template.map(ToOwned::to_owned),
             bos_token.to_string(),
@@ -258,42 +272,35 @@ impl ChatTemplateRenderer {
         bos_token: String,
         eos_token: String,
         fallback_family: TemplateFamily,
-    ) -> Self {
+    ) -> Result<Self, String> {
         let mut env = make_env();
         let _ = env.add_template("builtin_qwen_chatml", QWEN_CHATML_TEMPLATE);
         let _ = env.add_template("builtin_inkling2", INKLING2_TEMPLATE);
         let _ = env.add_template("builtin_llama3", LLAMA3_TEMPLATE);
         let _ = env.add_template("builtin_gemma4", GEMMA4_TEMPLATE);
 
-        let hf_has_think_tag = hf_template
-            .as_deref()
-            .is_some_and(|t| t.contains("<think>"));
         let hf_uses_tool_call_id = hf_template
             .as_deref()
             .is_some_and(|t| t.contains("tool_call_id"));
-        let hf_template = hf_template.filter(|s| !s.trim().is_empty()).and_then(|tpl| {
-            match compile_hf(with_fast_lists(&tpl)).or_else(|_| compile_hf(tpl)) {
-                Ok(compiled) => Some(compiled),
-                Err(e) => {
-                    warn!(
-                        error = %e,
-                        family = ?fallback_family,
-                        "HF chat_template failed to compile in minijinja; using built-in family template"
-                    );
-                    None
-                }
-            }
-        });
+        let hf_template = hf_template.filter(|s| !s.trim().is_empty());
+        let known_off_efforts = hf_template.as_deref().map(known_off_efforts);
+        let hf_template = hf_template
+            .map(|tpl| {
+                compile_hf(with_fast_lists(&tpl))
+                    .or_else(|_| compile_hf(tpl))
+                    .map_err(|e| format!("the checkpoint's chat template does not compile: {e}"))
+            })
+            .transpose()?;
 
-        Self {
+        Ok(Self {
             env,
             hf_template,
-            hf_has_think_tag,
             hf_uses_tool_call_id,
+            known_off_efforts,
             fallback_family,
             bos_token,
             eos_token,
-        }
+        })
     }
 
     pub fn has_hf_template(&self) -> bool {
@@ -305,13 +312,14 @@ impl ChatTemplateRenderer {
     }
 
     /// Renders `messages` into a model-ready prompt string.
-    /// Automatically falls back to the built-in family template if a HuggingFace
-    /// template uses unsupported Python methods at render time.
+    ///
+    /// Fails when the template refuses the conversation or cannot evaluate it; there is no
+    /// second template to fall back to.
     pub fn render(
         &self,
         raw_messages: &[TemplateMessage],
         raw_opts: &RenderOptions<'_>,
-    ) -> RenderedPrompt {
+    ) -> Result<RenderedPrompt, String> {
         let image_count: usize = raw_messages
             .iter()
             .map(|m| {
@@ -375,25 +383,12 @@ impl ChatTemplateRenderer {
             } else {
                 self.build_context(messages, opts)
             };
-            match hf.get_template("hf_chat").and_then(|t| t.render(&hf_ctx)) {
-                Ok(rendered) => {
-                    let mo = (!self.hf_uses_tool_call_id && is_reordered).then_some(plan.order);
-                    (rendered, mo)
-                }
-                Err(e) => {
-                    debug!(
-                        error = %e,
-                        family = ?self.fallback_family,
-                        "HF chat_template render fell back to built-in family template"
-                    );
-                    let fb_ctx = if self.hf_uses_tool_call_id && needs_adjust {
-                        self.build_context_planned(messages, &plan, opts)
-                    } else {
-                        hf_ctx
-                    };
-                    self.render_fallback(&fb_ctx, messages, &plan, is_reordered, opts)
-                }
-            }
+            let rendered = hf
+                .get_template("hf_chat")
+                .and_then(|t| t.render(&hf_ctx))
+                .map_err(render_error)?;
+            let mo = (!self.hf_uses_tool_call_id && is_reordered).then_some(plan.order);
+            (rendered, mo)
         } else {
             let fb_ctx = if self.fallback_family.renders_messages() {
                 Value::Null
@@ -402,7 +397,7 @@ impl ChatTemplateRenderer {
             } else {
                 self.build_context(messages, opts)
             };
-            self.render_fallback(&fb_ctx, messages, &plan, is_reordered, opts)
+            self.render_builtin(&fb_ctx, messages, &plan, is_reordered, opts)?
         };
 
         // Muse-Glimmer's template escapes every `<|` in message text (`< |`), the media
@@ -418,12 +413,12 @@ impl ChatTemplateRenderer {
             text
         };
         let implicit_thinking = detect_implicit_thinking(&text);
-        RenderedPrompt {
+        Ok(RenderedPrompt {
             text,
             implicit_thinking,
             image_count,
             message_order,
-        }
+        })
     }
 
     fn build_context(&self, messages: &[TemplateMessage], opts: &RenderOptions<'_>) -> Value {
@@ -490,95 +485,93 @@ impl ChatTemplateRenderer {
                 map.insert(k.clone(), v.clone());
             }
         }
-        if self.fallback_family == TemplateFamily::MuseGlimmer
-            && (map.get("enable_thinking") == Some(&Value::Bool(false))
-                || map.get("reasoning_effort").and_then(Value::as_str) == Some("none"))
-        {
-            map.insert("reasoning_effort".to_string(), Value::String("low".into()));
-        } else if matches!(
-            self.fallback_family,
-            TemplateFamily::Inkling2 | TemplateFamily::Mistral5
-        ) && map.get("enable_thinking") == Some(&Value::Bool(false))
-        {
-            map.insert("reasoning_effort".to_string(), Value::String("none".into()));
-        }
+        self.apply_thinking_off(&mut map);
         Value::Object(map)
     }
 
-    fn render_named(&self, name: &str, ctx: &Value) -> Result<String, MiniJinjaError> {
-        let tmpl = self.env.get_template(name)?;
-        tmpl.render(ctx)
+    /// Brings "thinking off" into the words the template understands. An effort it does not
+    /// know would only make it refuse the request, so it gets `enable_thinking: false` instead.
+    fn apply_thinking_off(&self, map: &mut Map<String, Value>) {
+        let off_effort = map
+            .get("reasoning_effort")
+            .and_then(Value::as_str)
+            .filter(|effort| turns_thinking_off(effort));
+        let disabled = map.get("enable_thinking") == Some(&Value::Bool(false));
+        if self.fallback_family == TemplateFamily::MuseGlimmer && (disabled || off_effort.is_some())
+        {
+            map.insert("reasoning_effort".to_string(), Value::String("low".into()));
+            return;
+        }
+        if off_effort.is_some_and(|effort| !self.knows_off_effort(effort)) {
+            map.remove("reasoning_effort");
+            if !map.get("enable_thinking").is_some_and(Value::is_boolean) {
+                map.insert("enable_thinking".to_string(), Value::Bool(false));
+            }
+        }
+        if matches!(
+            self.fallback_family,
+            TemplateFamily::Inkling2 | TemplateFamily::Mistral5
+        ) && self.knows_off_effort("none")
+            && map.get("enable_thinking") == Some(&Value::Bool(false))
+        {
+            map.insert("reasoning_effort".to_string(), Value::String("none".into()));
+        }
     }
 
-    fn render_fallback(
+    fn knows_off_effort(&self, effort: &str) -> bool {
+        self.known_off_efforts
+            .as_ref()
+            .is_none_or(|known| known.contains(effort))
+    }
+
+    fn render_builtin(
         &self,
         ctx: &Value,
         messages: &[TemplateMessage],
         plan: &PositionalToolPlan,
         is_reordered: bool,
         opts: &RenderOptions<'_>,
-    ) -> (String, Option<Vec<usize>>) {
+    ) -> Result<(String, Option<Vec<usize>>), String> {
         match self.fallback_family {
             TemplateFamily::Qwen4 => {
                 let (text, order) = render_qwen4_chat(messages, opts);
-                return (text, Some(order));
+                return Ok((text, Some(order)));
             }
             TemplateFamily::DeepSeekV41 => {
                 let (text, order) = render_deepseek_v41_chat(messages, opts);
-                return (text, Some(order));
+                return Ok((text, Some(order)));
             }
             TemplateFamily::DeepSeekV32 => {
                 let (text, order) = render_deepseek_v32_chat(messages, opts);
-                return (text, Some(order));
+                return Ok((text, Some(order)));
             }
             TemplateFamily::Mistral5 => {
                 let (text, order) = render_mistral5_chat(messages, opts);
-                return (text, Some(order));
+                return Ok((text, Some(order)));
             }
             TemplateFamily::MuseGlimmer => {
-                return (render_muse_glimmer_chat(messages, opts), None);
+                return Ok((render_muse_glimmer_chat(messages, opts), None));
             }
             _ => {}
         }
-        let effective_ctx;
-        let ctx_ref = if self.hf_has_think_tag
-            && opts.enable_thinking.is_none()
-            && self.fallback_family == TemplateFamily::QwenChatMl
-        {
-            let mut cloned = ctx.clone();
-            if let Some(map) = cloned.as_object_mut() {
-                map.entry("enable_thinking".to_string())
-                    .or_insert(Value::Bool(true));
-            }
-            effective_ctx = cloned;
-            &effective_ctx
-        } else {
-            ctx
-        };
-        if let Ok(s) = self.render_named(self.fallback_family.builtin_name(), ctx_ref) {
-            return (s, is_reordered.then(|| plan.order.clone()));
-        }
-        let mut out = String::new();
-        for &idx in &plan.order {
-            let m = &messages[idx];
-            out.push_str("<|im_start|>");
-            out.push_str(&m.role);
-            out.push('\n');
-            out.push_str(plan.effective_content(idx, m));
-            out.push_str("<|im_end|>\n");
-        }
-        if opts.add_generation_prompt {
-            out.push_str("<|im_start|>assistant\n");
-        }
-        (out, is_reordered.then(|| plan.order.clone()))
+        let text = self
+            .env
+            .get_template(self.fallback_family.builtin_name())
+            .and_then(|t| t.render(ctx))
+            .map_err(render_error)?;
+        Ok((text, is_reordered.then(|| plan.order.clone())))
     }
+}
+
+fn render_error(error: MiniJinjaError) -> String {
+    format!("chat template failed to render this conversation: {error}")
 }
 
 /// Keep the model template in its own environment. HF's generation blocks mark
 /// training spans and render their body unchanged for inference. Rewrite only
 /// the rejected statement token so whitespace controls and literal text survive.
 fn compile_hf(mut source: String) -> Result<Environment<'static>, MiniJinjaError> {
-    let mut env = make_env();
+    let mut env = make_hf_env();
     loop {
         let Err(err) = env.add_template_owned("hf_chat", source.clone()) else {
             return Ok(env);
@@ -609,6 +602,17 @@ fn make_env<'s>() -> Environment<'s> {
     env.add_function("strftime_now", |fmt: String| -> String {
         format_utc_now(&fmt)
     });
+    env
+}
+
+/// The environment `transformers` renders checkpoint templates in: block lines vanish
+/// (`trim_blocks`, `lstrip_blocks`) and `tojson` is `json.dumps`.
+fn make_hf_env<'s>() -> Environment<'s> {
+    let mut env = make_env();
+    env.set_trim_blocks(true);
+    env.set_lstrip_blocks(true);
+    env.add_filter("tojson", tojson::tojson);
+    env.set_formatter(tojson::python_formatter);
     env
 }
 
@@ -651,77 +655,14 @@ pub fn detect_implicit_thinking(prompt: &str) -> bool {
         .is_some_and(|(o, close)| find_last(after_gen, close).is_none_or(|c| o > c))
 }
 
-struct HfTemplateConfig {
-    template: Option<String>,
-    bos_token: String,
-    eos_token: String,
-}
-
-fn load_hf_template_config(dir: &Path) -> Option<HfTemplateConfig> {
-    if dir.as_os_str().is_empty() {
-        return None;
-    }
-    let cfg_path = dir.join("tokenizer_config.json");
-    let jinja_path = dir.join("chat_template.jinja");
-    if !cfg_path.is_file() && !jinja_path.is_file() {
-        return None;
-    }
-
-    let mut template: Option<String> = None;
-    let mut bos_token = String::new();
-    let mut eos_token = String::new();
-
-    if let Ok(raw) = fs::read_to_string(&cfg_path)
-        && let Ok(root) = serde_json::from_str::<Value>(&raw)
-    {
-        bos_token = extract_special_token(root.get("bos_token"));
-        eos_token = extract_special_token(root.get("eos_token"));
-        template = extract_chat_template_value(root.get("chat_template"));
-    }
-    if template.is_none()
-        && let Ok(raw_jinja) = fs::read_to_string(&jinja_path)
-        && !raw_jinja.trim().is_empty()
-    {
-        template = Some(raw_jinja);
-    }
-    Some(HfTemplateConfig {
-        template,
-        bos_token,
-        eos_token,
-    })
-}
-
-fn extract_special_token(val: Option<&Value>) -> String {
-    match val {
-        Some(Value::String(s)) => s.clone(),
-        Some(Value::Object(map)) => map
-            .get("content")
-            .and_then(Value::as_str)
-            .unwrap_or_default()
-            .to_string(),
-        _ => String::new(),
-    }
-}
-
-fn extract_chat_template_value(val: Option<&Value>) -> Option<String> {
-    match val {
-        Some(Value::String(s)) if !s.trim().is_empty() => Some(s.clone()),
-        Some(Value::Array(arr)) => {
-            for item in arr {
-                if item.get("name").and_then(Value::as_str) == Some("default")
-                    && let Some(t) = item.get("template").and_then(Value::as_str)
-                {
-                    return Some(t.to_string());
-                }
-            }
-            arr.first()
-                .and_then(|item| item.get("template").and_then(Value::as_str))
-                .map(ToOwned::to_owned)
-        }
-        _ => None,
-    }
-}
-
 #[cfg(test)]
 #[path = "chat_template_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+#[path = "chat_template_fidelity_tests.rs"]
+mod fidelity_tests;
+
+#[cfg(test)]
+#[path = "chat_template_effort_tests.rs"]
+mod effort_tests;

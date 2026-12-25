@@ -194,16 +194,18 @@ fn render_openai_chat_canonical(val: &Value, renderer: &ChatTemplateRenderer) ->
         reasoning_effort,
         extra_kwargs,
     );
-    let rendered = renderer.render(
-        &tmpl_msgs,
-        &RenderOptions {
-            add_generation_prompt: true,
-            enable_thinking,
-            reasoning_effort,
-            tools: tool_choice.template_tools(tools_slice),
-            extra_kwargs,
-        },
-    );
+    let rendered = renderer
+        .render(
+            &tmpl_msgs,
+            &RenderOptions {
+                add_generation_prompt: true,
+                enable_thinking,
+                reasoning_effort,
+                tools: tool_choice.template_tools(tools_slice),
+                extra_kwargs,
+            },
+        )
+        .ok()?;
     Some(rendered.text)
 }
 
@@ -264,16 +266,18 @@ fn render_anthropic_canonical(val: &Value, renderer: &ChatTemplateRenderer) -> O
             .and_then(|m| m.get("enable_thinking"))
             .and_then(Value::as_bool);
     }
-    let rendered = renderer.render(
-        &tmpl_msgs,
-        &RenderOptions {
-            add_generation_prompt: true,
-            enable_thinking,
-            reasoning_effort: reasoning_effort.as_deref(),
-            tools: tool_choice.template_tools(tools_slice),
-            extra_kwargs,
-        },
-    );
+    let rendered = renderer
+        .render(
+            &tmpl_msgs,
+            &RenderOptions {
+                add_generation_prompt: true,
+                enable_thinking,
+                reasoning_effort: reasoning_effort.as_deref(),
+                tools: tool_choice.template_tools(tools_slice),
+                extra_kwargs,
+            },
+        )
+        .ok()?;
     Some(rendered.text)
 }
 
@@ -326,16 +330,18 @@ fn render_responses_canonical(
         .and_then(|r| r.get("effort"))
         .and_then(Value::as_str);
     let enable_thinking = resolve_router_enable_thinking(None, reasoning_effort, None);
-    let rendered = renderer.render(
-        &tmpl_msgs,
-        &RenderOptions {
-            add_generation_prompt: true,
-            enable_thinking,
-            reasoning_effort,
-            tools: tool_choice.template_tools(tools_slice),
-            extra_kwargs: None,
-        },
-    );
+    let rendered = renderer
+        .render(
+            &tmpl_msgs,
+            &RenderOptions {
+                add_generation_prompt: true,
+                enable_thinking,
+                reasoning_effort,
+                tools: tool_choice.template_tools(tools_slice),
+                extra_kwargs: None,
+            },
+        )
+        .ok()?;
     Some(rendered.text)
 }
 
@@ -348,7 +354,7 @@ fn resolve_router_enable_thinking(
         return Some(b);
     }
     if let Some(eff) = reasoning_effort {
-        return Some(!eff.eq_ignore_ascii_case("none") && !eff.eq_ignore_ascii_case("off"));
+        return Some(!crate::chat_template::turns_thinking_off(eff));
     }
     kwargs
         .and_then(|m| m.get("enable_thinking"))

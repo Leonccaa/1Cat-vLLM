@@ -408,7 +408,7 @@ pub async fn responses_handler(
 
     let reasoning_effort = req.reasoning.as_ref().and_then(|r| r.effort.as_deref());
     let (explicit_et, thinking_budget) = resolve_openai_thinking_controls(
-        reasoning_effort.map(|e| !e.eq_ignore_ascii_case("none") && !e.eq_ignore_ascii_case("off")),
+        reasoning_effort.map(|e| !crate::chat_template::turns_thinking_off(e)),
         req.thinking_token_budget,
         None,
     );
@@ -428,6 +428,10 @@ pub async fn responses_handler(
             extra_kwargs: extra_kwargs.as_ref(),
         },
     );
+    let rendered = match rendered {
+        Ok(rendered) => rendered,
+        Err(err) => return responses_bad_request(guard, err),
+    };
     let ReasoningParse {
         parse_reasoning,
         implicit_thinking,

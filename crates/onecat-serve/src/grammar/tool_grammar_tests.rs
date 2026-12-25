@@ -127,17 +127,19 @@ fn rsi_0024_tool_choice_none_omits_template_tools_and_keeps_history() {
         (TemplateFamily::Inkling2, "tool_declare"),
         (TemplateFamily::Gemma4, "<|tool>declaration:"),
     ] {
-        let renderer = ChatTemplateRenderer::from_template_str(None, "", "", family);
-        let rendered_none = renderer.render(
-            &msgs,
-            &RenderOptions {
-                add_generation_prompt: true,
-                enable_thinking: Some(false),
-                reasoning_effort: None,
-                tools: ToolChoice::None.template_tools(Some(&tools)),
-                extra_kwargs: None,
-            },
-        );
+        let renderer = ChatTemplateRenderer::from_template_str(None, "", "", family).unwrap();
+        let rendered_none = renderer
+            .render(
+                &msgs,
+                &RenderOptions {
+                    add_generation_prompt: true,
+                    enable_thinking: Some(false),
+                    reasoning_effort: None,
+                    tools: ToolChoice::None.template_tools(Some(&tools)),
+                    extra_kwargs: None,
+                },
+            )
+            .unwrap();
         assert!(
             !rendered_none.text.contains(forbidden_decl),
             "family={} leaked tool declaration under ToolChoice::None",
@@ -149,16 +151,18 @@ fn rsi_0024_tool_choice_none_omits_template_tools_and_keeps_history() {
             family.as_str()
         );
 
-        let rendered_auto = renderer.render(
-            &msgs,
-            &RenderOptions {
-                add_generation_prompt: true,
-                enable_thinking: Some(false),
-                reasoning_effort: None,
-                tools: ToolChoice::Auto.template_tools(Some(&tools)),
-                extra_kwargs: None,
-            },
-        );
+        let rendered_auto = renderer
+            .render(
+                &msgs,
+                &RenderOptions {
+                    add_generation_prompt: true,
+                    enable_thinking: Some(false),
+                    reasoning_effort: None,
+                    tools: ToolChoice::Auto.template_tools(Some(&tools)),
+                    extra_kwargs: None,
+                },
+            )
+            .unwrap();
         assert!(
             rendered_auto.text.contains(forbidden_decl),
             "family={} missing tool declaration under ToolChoice::Auto",

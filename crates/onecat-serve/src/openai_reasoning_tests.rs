@@ -15,7 +15,8 @@ fn explicit_thinking_off_beats_alternative_server_defaults() {
 
     let defaults = json!({"thinking_mode":"thinking","thinking":true,
         "reasoning_effort":"high","enable_thinking":true,"custom":42});
-    let renderer = ChatTemplateRenderer::from_template_str(None, "", "", TemplateFamily::Qwen4);
+    let renderer =
+        ChatTemplateRenderer::from_template_str(None, "", "", TemplateFamily::Qwen4).unwrap();
     for nested in [false, true] {
         let request =
             nested.then(|| serde_json::from_value(json!({"enable_thinking":false})).unwrap());
@@ -107,7 +108,7 @@ fn a_template_that_always_opens_think_splits_reasoning_even_with_thinking_off() 
         "",
         "",
         TemplateFamily::QwenChatMl,
-    );
+    ).unwrap();
     let prepared = prepare_one_turn(&renderer, ParserFamily::Generic, Some(false), None, None);
     assert!(prepared.rendered.text.ends_with("<|assistant|><think>"));
     assert!(prepared.parse_reasoning);
@@ -124,7 +125,8 @@ fn qwen4_with_thinking_off_but_reasoning_effort_high_splits_reasoning() {
     // The built-in Qwen4 renderer lets an explicit reasoning_effort win over enable_thinking=false
     // (resolve_qwen4_reasoning_effort), so the prompt opens `<think>` while the request resolves
     // to thinking off.
-    let renderer = ChatTemplateRenderer::from_template_str(None, "", "", TemplateFamily::Qwen4);
+    let renderer =
+        ChatTemplateRenderer::from_template_str(None, "", "", TemplateFamily::Qwen4).unwrap();
     let prepared = prepare_one_turn(
         &renderer,
         ParserFamily::Qwen4,
@@ -148,7 +150,7 @@ fn deepseek_with_thinking_kwarg_on_and_enable_thinking_off_splits_reasoning() {
     // (resolve_deepseek_thinking), so the prompt opens `<think>` while the request resolves to
     // thinking off.
     let renderer =
-        ChatTemplateRenderer::from_template_str(None, "", "", TemplateFamily::DeepSeekV41);
+        ChatTemplateRenderer::from_template_str(None, "", "", TemplateFamily::DeepSeekV41).unwrap();
     let kwargs = json!({"thinking": true}).as_object().cloned();
     let prepared = prepare_one_turn(
         &renderer,
@@ -169,7 +171,8 @@ fn deepseek_with_thinking_kwarg_on_and_enable_thinking_off_splits_reasoning() {
 fn a_template_that_honours_thinking_off_leaves_the_output_unsplit() {
     use crate::chat_template::{ChatTemplateRenderer, TemplateFamily};
 
-    let renderer = ChatTemplateRenderer::from_template_str(None, "", "", TemplateFamily::Qwen4);
+    let renderer =
+        ChatTemplateRenderer::from_template_str(None, "", "", TemplateFamily::Qwen4).unwrap();
     let off = prepare_one_turn(&renderer, ParserFamily::Qwen4, Some(false), None, None);
     assert!(off.rendered.text.trim_end().ends_with("<think></think>"));
     assert!(!off.parse_reasoning);

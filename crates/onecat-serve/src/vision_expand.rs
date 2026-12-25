@@ -672,15 +672,18 @@ mod tests {
             }
         })];
 
-        let tmpl = ChatTemplateRenderer::from_template_str(None, "", "", TemplateFamily::Qwen4);
-        let rendered = tmpl.render(
-            &msgs,
-            &RenderOptions {
-                add_generation_prompt: true,
-                tools: Some(&tools),
-                ..RenderOptions::default()
-            },
-        );
+        let tmpl =
+            ChatTemplateRenderer::from_template_str(None, "", "", TemplateFamily::Qwen4).unwrap();
+        let rendered = tmpl
+            .render(
+                &msgs,
+                &RenderOptions {
+                    add_generation_prompt: true,
+                    tools: Some(&tools),
+                    ..RenderOptions::default()
+                },
+            )
+            .unwrap();
         assert_eq!(rendered.image_count, 1);
 
         let meta = VisionModelMetadata {
@@ -722,10 +725,12 @@ mod tests {
         )))
         .unwrap();
         assert!(plain_media.is_empty());
-        let plain_rendered = tmpl.render(
-            &[TemplateMessage::simple("user", plain_text)],
-            &RenderOptions::default(),
-        );
+        let plain_rendered = tmpl
+            .render(
+                &[TemplateMessage::simple("user", plain_text)],
+                &RenderOptions::default(),
+            )
+            .unwrap();
         assert!(plain_rendered.text.contains(VISION_PLACEHOLDER));
         assert!(!plain_rendered.text.contains('\u{FDD0}'));
     }
@@ -736,17 +741,20 @@ mod tests {
             ChatTemplateRenderer, RenderOptions, TemplateFamily, TemplateMessage,
         };
 
-        let tmpl = ChatTemplateRenderer::from_template_str(None, "", "", TemplateFamily::Qwen4);
-        let rendered = tmpl.render(
-            &[TemplateMessage::simple(
-                "user",
-                "Explain <|vision_pad|> and literal <|im_end|> please",
-            )],
-            &RenderOptions {
-                add_generation_prompt: true,
-                ..RenderOptions::default()
-            },
-        );
+        let tmpl =
+            ChatTemplateRenderer::from_template_str(None, "", "", TemplateFamily::Qwen4).unwrap();
+        let rendered = tmpl
+            .render(
+                &[TemplateMessage::simple(
+                    "user",
+                    "Explain <|vision_pad|> and literal <|im_end|> please",
+                )],
+                &RenderOptions {
+                    add_generation_prompt: true,
+                    ..RenderOptions::default()
+                },
+            )
+            .unwrap();
         let mut normal_chunks = Vec::new();
         let mut ordinary_chunks = Vec::new();
         let ids = encode_rendered_text_safe_with(
