@@ -4,6 +4,7 @@
 
 use serde_json::Value;
 
+use super::super::tool_schema::ToolParamSchemaIndex;
 use super::{ARGS_TAG, CALL_ID_TAG, TOOL_CALLS_TAG};
 
 pub(super) fn acceptable_call_id(id: &str) -> bool {
@@ -143,4 +144,251 @@ pub(super) fn inline_frame_delimiter_byte(s: &str) -> Option<(usize, char)> {
         let attached = i == 0 || !s[..i].chars().next_back().is_some_and(char::is_whitespace);
         ((c == '{' || c == '(') && attached).then_some((i, c))
     })
+}
+
+pub(super) fn declared_tool_prefix<'a>(
+    schemas: &ToolParamSchemaIndex,
+    text: &'a str,
+) -> Option<(&'a str, &'a str)> {
+    let max = text
+        .char_indices()
+        .nth(128)
+        .map_or(text.len(), |(idx, _)| idx);
+    let mut end = max;
+    loop {
+        let candidate = &text[..end];
+        if !candidate.is_empty() && schemas.contains_tool(candidate) {
+            return Some((candidate, &text[end..]));
+        }
+        if end == 0 {
+            return None;
+        }
+        end = text[..end]
+            .char_indices()
+            .next_back()
+            .map_or(0, |(idx, _)| idx);
+    }
+}
+
+pub(super) fn candidate_may_be_frame_name(trimmed: &str) -> bool {
+    let candidate = trimmed.trim_end();
+    if candidate.is_empty() {
+        return true;
+    }
+    if candidate.chars().any(|c| c == '`' || c.is_control()) {
+        return false;
+    }
+    if let Some(ws) = candidate.find(char::is_whitespace) {
+        let name = candidate[..ws].trim_end();
+        let suffix = candidate[ws..].trim_start();
+        return !name.is_empty() && !name.chars().any(char::is_whitespace) && is_tag_prefix(suffix);
+    }
+    true
+}
+
+pub(super) enum PendingDecision {
+    Wait,
+    Frame,
+    RepeatMarker,
+    Prose,
+}
+
+pub(super) fn is_frame_name(schemas: Option<&ToolParamSchemaIndex>, name: &str) -> bool {
+    let name = name.trim();
+    if name.is_empty() {
+        return false;
+    }
+    if let Some(schemas) = schemas {
+        return schemas.contains_tool(name);
+    }
+    name.len() <= 128
+        && !name
+            .chars()
+            .any(|c| c.is_whitespace() || c == '`' || c.is_control())
+}
+
+pub(super) fn malformed_marker_starts_with_quote(
+    schemas: Option<&ToolParamSchemaIndex>,
+    trimmed: &str,
+) -> bool {
+    schemas
+        .is_some_and(|s| declared_tool_prefix(s, trimmed).is_some_and(|(_, t)| t.starts_with('"')))
+}
+
+pub(super) fn is_malformed_frame_head(schemas: Option<&ToolParamSchemaIndex>, head: &str) -> bool {
+    schemas.is_some_and(|s| {
+        declared_tool_prefix(s, head)
+            .is_some_and(|(_, t)| !t.is_empty() && is_malformed_frame_tail(t))
+    })
+}
+
+pub(super) fn is_malformed_frame_head_pending(
+    schemas: Option<&ToolParamSchemaIndex>,
+    head: &str,
+) -> bool {
+    schemas.is_some_and(|s| {
+        declared_tool_prefix(s, head)
+            .is_some_and(|(_, t)| !t.is_empty() && is_malformed_frame_tail_before_tag(t))
+    })
+}
+
+pub(super) fn resolve_frame_head(
+    schemas: Option<&ToolParamSchemaIndex>,
+    head: &str,
+) -> (String, Option<String>) {
+    let head = head.trim();
+    if is_frame_name(schemas, head) {
+        return (head.to_string(), None);
+    }
+    if let Some(s) = schemas
+        && let Some((name, tail)) = declared_tool_prefix(s, head)
+        && !tail.is_empty()
+        && is_malformed_frame_tail_before_tag(tail)
+    {
+        return (
+            name.to_string(),
+            malformed_tail_call_id(tail).map(ToOwned::to_owned),
+        );
+    }
+    (head.to_string(), None)
+}
+
+pub(super) fn inspect_pending(
+    buf: &str,
+    schemas: Option<&ToolParamSchemaIndex>,
+) -> PendingDecision {
+    debug_assert!(buf.starts_with(TOOL_CALLS_TAG));
+    let trimmed = buf[TOOL_CALLS_TAG.len()..].trim_start();
+    if trimmed.is_empty() || TOOL_CALLS_TAG.starts_with(trimmed) {
+        return PendingDecision::Wait;
+    }
+    if trimmed.starts_with(TOOL_CALLS_TAG) {
+        return PendingDecision::RepeatMarker;
+    }
+    if trimmed.starts_with('[')
+        || trimmed.starts_with('{')
+        || malformed_marker_starts_with_quote(schemas, trimmed)
+    {
+        return PendingDecision::Frame;
+    }
+    let earliest = [CALL_ID_TAG, ARGS_TAG, TOOL_CALLS_TAG]
+        .into_iter()
+        .filter_map(|tag| trimmed.find(tag).map(|pos| (pos, tag)))
+        .min_by_key(|&(pos, _)| pos);
+    if let Some((delim_pos, delim)) = inline_frame_delimiter_byte(trimmed)
+        && earliest.is_none_or(|(tag_pos, _)| delim_pos < tag_pos)
+    {
+        let head = trimmed[..delim_pos].trim();
+        if !is_frame_name(schemas, head) && !is_malformed_frame_head_pending(schemas, head) {
+            return PendingDecision::Prose;
+        }
+        if delim == '(' {
+            let inner = trimmed[delim_pos + 1..].trim_start();
+            if inner.is_empty() {
+                return PendingDecision::Wait;
+            }
+            if !inner.starts_with('{') {
+                return PendingDecision::Prose;
+            }
+        }
+        return PendingDecision::Frame;
+    }
+    match earliest {
+        Some((pos, _)) => {
+            let head = trimmed[..pos].trim();
+            if is_frame_name(schemas, head) || is_malformed_frame_head_pending(schemas, head) {
+                PendingDecision::Frame
+            } else {
+                PendingDecision::Prose
+            }
+        }
+        None => {
+            if candidate_may_be_frame_name(trimmed)
+                || is_malformed_frame_head_pending(schemas, trimmed)
+            {
+                PendingDecision::Wait
+            } else {
+                PendingDecision::Prose
+            }
+        }
+    }
+}
+
+/// Scans a JSON object (`{`/`}`) or array (`[`/`]`) respecting JSON string escapes, returning
+/// the exclusive byte offset immediately after the matching closing delimiter.
+pub(crate) fn find_balanced_json_end(s: &str, open: u8, close: u8) -> Option<usize> {
+    let bytes = s.as_bytes();
+    if bytes.first().copied() != Some(open) {
+        return None;
+    }
+    let mut depth = 0usize;
+    let mut in_string = false;
+    let mut escape = false;
+    for (i, &b) in bytes.iter().enumerate() {
+        if in_string {
+            if escape {
+                escape = false;
+            } else if b == b'\\' {
+                escape = true;
+            } else if b == b'"' {
+                in_string = false;
+            }
+            continue;
+        }
+        if b == b'"' {
+            in_string = true;
+        } else if b == open {
+            depth += 1;
+        } else if b == close {
+            depth = depth.saturating_sub(1);
+            if depth == 0 {
+                return Some(i + 1);
+            }
+        }
+    }
+    None
+}
+
+/// Returns `true` when `active` contains at least one complete Mistral tool call (either
+/// Tekken v15 `[TOOL_CALLS]name([CALL_ID]id)?[ARGS]{...}` or legacy `[TOOL_CALLS][...]`).
+pub(crate) fn has_mistral_closed_call(active: &str) -> bool {
+    let Some(pos) = active.find(TOOL_CALLS_TAG) else {
+        return false;
+    };
+    let rest = &active[pos + TOOL_CALLS_TAG.len()..];
+    let trimmed = rest.trim_start();
+    if trimmed.starts_with('[') && !trimmed.starts_with(TOOL_CALLS_TAG) {
+        return find_balanced_json_end(trimmed, b'[', b']').is_some();
+    }
+    if trimmed.starts_with('{') {
+        return find_balanced_json_end(trimmed, b'{', b'}').is_some();
+    }
+    let Some(args_pos) = rest.find(ARGS_TAG) else {
+        let Some((delim_pos, delim)) = inline_frame_delimiter_byte(rest) else {
+            return false;
+        };
+        let head = rest[..delim_pos].trim();
+        if head.is_empty() || head.chars().any(char::is_whitespace) {
+            return false;
+        }
+        let tail = &rest[delim_pos..];
+        return if delim == '{' {
+            find_balanced_json_end(tail, b'{', b'}').is_some()
+        } else {
+            let inner = tail[1..].trim_start();
+            inner.starts_with('{')
+                && find_balanced_json_end(tail, b'(', b')').is_some()
+                && find_balanced_json_end(inner, b'{', b'}').is_some()
+        };
+    };
+    let args_rest = rest[args_pos + ARGS_TAG.len()..].trim_start();
+    let args_rest = if rest[..args_pos].contains(CALL_ID_TAG) {
+        args_rest
+    } else {
+        mislabeled_call_id(args_rest).map_or(args_rest, |(_, args)| args)
+    };
+    if args_rest.starts_with('{') {
+        return find_balanced_json_end(args_rest, b'{', b'}').is_some();
+    }
+    false
 }

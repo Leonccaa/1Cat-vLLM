@@ -10,12 +10,17 @@
 
 use std::sync::Arc;
 
-use super::reasoning::partial_tag_overlap;
-use super::tool_schema::{ParamTypeHint, ToolParamSchemaIndex, format_flat_xml_params};
-use super::tools::{ToolDelta, make_tool_call_id};
+use super::reasoning::{max_partial_tag_overlap, partial_tag_overlap};
+use super::stream_kv::StreamingKvCallEmitter;
+use super::tool_schema::ToolParamSchemaIndex;
+use super::tools::ToolDelta;
 
 const ATEM_OPEN: &str = "<atem:function_calls>";
 const ATEM_CLOSE: &str = "</atem:function_calls>";
+const ATEM_INVOKE_OPEN: &str = "<atem:invoke";
+const ATEM_INVOKE_CLOSE: &str = "</atem:invoke>";
+const ATEM_PARAM_OPEN: &str = "<atem:parameter";
+const ATEM_PARAM_CLOSE: &str = "</atem:parameter>";
 const START_ASST: &str = "<|start|>assistant";
 const MSG_END: &str = "<|message|>";
 const EOM: &str = "<|eom|>";
@@ -35,10 +40,11 @@ pub(crate) fn has_muse_glimmer_closed_call(text: &str) -> bool {
     text.contains(ATEM_CLOSE) || text.contains("</atem:invoke>")
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
 enum Mode {
     Text,
-    InAtem,
+    AtemBetweenInvokes,
+    AtemInInvoke(StreamingKvCallEmitter),
+    AtemInParam(StreamingKvCallEmitter),
 }
 
 /// Streaming parser for Muse-Glimmer 1.5 Harmony envelopes and ATEM XML tool calls.
@@ -64,7 +70,7 @@ impl MuseGlimmerAtemStreamParser {
     }
 
     pub(crate) fn has_in_flight_tool_call(&self) -> bool {
-        self.mode == Mode::InAtem
+        !matches!(self.mode, Mode::Text)
     }
 
     pub(crate) fn push(&mut self, delta: &str) -> Vec<ToolDelta> {
@@ -83,7 +89,7 @@ impl MuseGlimmerAtemStreamParser {
     pub(crate) fn finish_truncated(&mut self) -> Vec<ToolDelta> {
         let mut out = Vec::new();
         self.drain(false, &mut out);
-        if self.mode == Mode::Text && !self.buf.is_empty() {
+        if matches!(self.mode, Mode::Text) && !self.buf.is_empty() {
             let clean = strip_complete_envelopes(&self.buf);
             if !clean.is_empty() {
                 out.push(ToolDelta::Text(clean));
@@ -115,7 +121,7 @@ impl MuseGlimmerAtemStreamParser {
                         match kind {
                             Marker::Atem => {
                                 self.buf.drain(..ATEM_OPEN.len());
-                                self.mode = Mode::InAtem;
+                                self.mode = Mode::AtemBetweenInvokes;
                                 self.at_stream_start = false;
                             }
                             Marker::Eom => {
@@ -154,22 +160,198 @@ impl MuseGlimmerAtemStreamParser {
                     }
                     return;
                 }
-                Mode::InAtem => {
-                    if let Some(close_pos) = self.buf.find(ATEM_CLOSE) {
-                        let body = self.buf[..close_pos].to_string();
-                        self.buf.drain(..close_pos + ATEM_CLOSE.len());
-                        self.emit_atem_invokes(&body, out);
-                        self.mode = Mode::Text;
-                        continue;
+                Mode::AtemBetweenInvokes => {
+                    if !self.step_atem_between_invokes(eof, out) {
+                        return;
+                    }
+                }
+                Mode::AtemInInvoke(_) => {
+                    if !self.step_atem_in_invoke(eof, out) {
+                        return;
+                    }
+                }
+                Mode::AtemInParam(_) => {
+                    if !self.step_atem_in_param(eof, out) {
+                        return;
+                    }
+                }
+            }
+        }
+    }
+
+    fn step_atem_between_invokes(&mut self, eof: bool, out: &mut Vec<ToolDelta>) -> bool {
+        let close_pos = self.buf.find(ATEM_CLOSE);
+        let inv_pos = self.buf.find(ATEM_INVOKE_OPEN);
+        match (close_pos, inv_pos) {
+            (Some(cpos), Some(ipos)) if cpos < ipos => {
+                self.buf.drain(..cpos + ATEM_CLOSE.len());
+                self.mode = Mode::Text;
+                true
+            }
+            (Some(cpos), None) => {
+                self.buf.drain(..cpos + ATEM_CLOSE.len());
+                self.mode = Mode::Text;
+                true
+            }
+            (_, Some(ipos)) => {
+                let attr_start = ipos + ATEM_INVOKE_OPEN.len();
+                let Some(rel_gt) = self.buf[attr_start..].find('>') else {
+                    if ipos > 0 {
+                        self.buf.drain(..ipos);
                     }
                     if eof {
                         self.buf.clear();
                         self.mode = Mode::Text;
                     }
-                    return;
+                    return false;
+                };
+                let gt_pos = attr_start + rel_gt;
+                let attrs = &self.buf[attr_start..gt_pos];
+                let raw_name = extract_name_attr(attrs)
+                    .map(unescape_xml)
+                    .unwrap_or_default();
+                let name = resolve_atem_tool_name(raw_name, self.schemas.as_deref());
+                self.buf.drain(..gt_pos + 1);
+                let emitter = StreamingKvCallEmitter::begin_xml(
+                    name,
+                    self.schemas.as_deref(),
+                    &mut self.next_index,
+                    out,
+                );
+                self.mode = Mode::AtemInInvoke(emitter);
+                true
+            }
+            (None, None) => {
+                if eof {
+                    self.buf.clear();
+                    self.mode = Mode::Text;
+                    return false;
                 }
+                let keep = max_partial_tag_overlap(&self.buf, &[ATEM_CLOSE, ATEM_INVOKE_OPEN]);
+                let drop_len = self.buf.len() - keep;
+                if drop_len > 0 {
+                    self.buf.drain(..drop_len);
+                }
+                false
             }
         }
+    }
+
+    fn step_atem_in_invoke(&mut self, eof: bool, out: &mut Vec<ToolDelta>) -> bool {
+        let param_pos = self.buf.find(ATEM_PARAM_OPEN);
+        let inv_close = self.buf.find(ATEM_INVOKE_CLOSE);
+        let block_close = self.buf.find(ATEM_CLOSE);
+
+        enum Hit {
+            Param(usize),
+            InvokeClose(usize),
+            BlockClose(usize),
+        }
+
+        let mut best: Option<(usize, Hit)> = None;
+        if let Some(p) = param_pos {
+            best = Some((p, Hit::Param(p)));
+        }
+        if let Some(p) = inv_close
+            && best.as_ref().is_none_or(|(bp, _)| p < *bp)
+        {
+            best = Some((p, Hit::InvokeClose(p)));
+        }
+        if let Some(p) = block_close
+            && best.as_ref().is_none_or(|(bp, _)| p < *bp)
+        {
+            best = Some((p, Hit::BlockClose(p)));
+        }
+
+        match best.map(|(_, h)| h) {
+            Some(Hit::Param(ppos)) => {
+                let attr_start = ppos + ATEM_PARAM_OPEN.len();
+                let Some(rel_gt) = self.buf[attr_start..].find('>') else {
+                    if ppos > 0 {
+                        self.buf.drain(..ppos);
+                    }
+                    if eof {
+                        self.buf.clear();
+                        self.mode = Mode::Text;
+                    }
+                    return false;
+                };
+                let gt_pos = attr_start + rel_gt;
+                let attrs = &self.buf[attr_start..gt_pos];
+                let pname = extract_name_attr(attrs).map(unescape_xml);
+                self.buf.drain(..gt_pos + 1);
+                if let Mode::AtemInInvoke(mut emitter) =
+                    std::mem::replace(&mut self.mode, Mode::AtemBetweenInvokes)
+                {
+                    if let Some(pname) = pname {
+                        emitter.begin_param(pname, None, self.schemas.as_deref(), out);
+                        self.mode = Mode::AtemInParam(emitter);
+                    } else {
+                        self.mode = Mode::AtemInInvoke(emitter);
+                    }
+                }
+                true
+            }
+            Some(Hit::InvokeClose(pos)) => {
+                self.buf.drain(..pos + ATEM_INVOKE_CLOSE.len());
+                if let Mode::AtemInInvoke(emitter) =
+                    std::mem::replace(&mut self.mode, Mode::AtemBetweenInvokes)
+                {
+                    emitter.finish_call(self.schemas.as_deref(), &mut self.next_index, out);
+                }
+                true
+            }
+            Some(Hit::BlockClose(pos)) => {
+                self.buf.drain(..pos + ATEM_CLOSE.len());
+                self.mode = Mode::Text;
+                true
+            }
+            None => {
+                if eof {
+                    self.buf.clear();
+                    self.mode = Mode::Text;
+                    return false;
+                }
+                let keep = max_partial_tag_overlap(
+                    &self.buf,
+                    &[ATEM_PARAM_OPEN, ATEM_INVOKE_CLOSE, ATEM_CLOSE],
+                );
+                let drop_len = self.buf.len() - keep;
+                if drop_len > 0 {
+                    self.buf.drain(..drop_len);
+                }
+                false
+            }
+        }
+    }
+
+    fn step_atem_in_param(&mut self, eof: bool, out: &mut Vec<ToolDelta>) -> bool {
+        if let Some(pos) = self.buf.find(ATEM_PARAM_CLOSE) {
+            let tail = self.buf[..pos].to_string();
+            self.buf.drain(..pos + ATEM_PARAM_CLOSE.len());
+            if let Mode::AtemInParam(mut emitter) =
+                std::mem::replace(&mut self.mode, Mode::AtemBetweenInvokes)
+            {
+                emitter.push_param_chunk(&tail, out);
+                emitter.end_param(out);
+                self.mode = Mode::AtemInInvoke(emitter);
+            }
+            return true;
+        }
+        if eof {
+            self.buf.clear();
+            self.mode = Mode::Text;
+            return false;
+        }
+        let keep = partial_tag_overlap(&self.buf, ATEM_PARAM_CLOSE);
+        let take_len = self.buf.len() - keep;
+        if take_len > 0 {
+            let chunk: String = self.buf.drain(..take_len).collect();
+            if let Mode::AtemInParam(emitter) = &mut self.mode {
+                emitter.push_param_chunk(&chunk, out);
+            }
+        }
+        false
     }
 
     fn consume_leading_header(&mut self, eof: bool) -> bool {
@@ -220,42 +402,6 @@ impl MuseGlimmerAtemStreamParser {
                 }
             }
             return FrontStatus::Ready;
-        }
-    }
-
-    fn emit_atem_invokes(&mut self, body: &str, out: &mut Vec<ToolDelta>) {
-        let mut cursor = body;
-        while let Some(inv_start) = cursor.find("<atem:invoke") {
-            let after_open = &cursor[inv_start + "<atem:invoke".len()..];
-            let Some(tag_end) = after_open.find('>') else {
-                break;
-            };
-            let attrs = &after_open[..tag_end];
-            let rest = &after_open[tag_end + 1..];
-            let Some(inv_end) = rest.find("</atem:invoke>") else {
-                break;
-            };
-            let inner = &rest[..inv_end];
-            cursor = &rest[inv_end + "</atem:invoke>".len()..];
-            let Some(raw_name) = extract_name_attr(attrs).map(unescape_xml) else {
-                continue;
-            };
-            let name = resolve_atem_tool_name(raw_name, self.schemas.as_deref());
-            let Some(args_json) = parse_atem_params(&name, inner, self.schemas.as_deref()) else {
-                continue;
-            };
-            let idx = self.next_index;
-            self.next_index += 1;
-            out.push(ToolDelta::Start {
-                index: idx,
-                id: make_tool_call_id(),
-                name,
-            });
-            out.push(ToolDelta::ArgsDelta {
-                index: idx,
-                delta: args_json,
-            });
-            out.push(ToolDelta::Complete { index: idx });
         }
     }
 }
@@ -350,36 +496,6 @@ fn unescape_xml(raw: &str) -> String {
         .replace("&lt;", "<")
         .replace("&gt;", ">")
         .replace("&amp;", "&")
-}
-
-fn parse_atem_params(
-    tool_name: &str,
-    inner: &str,
-    schemas: Option<&ToolParamSchemaIndex>,
-) -> Option<String> {
-    let mut params: Vec<(String, String)> = Vec::new();
-    let mut cursor = inner;
-    while let Some(p_start) = cursor.find("<atem:parameter") {
-        let after = &cursor[p_start + "<atem:parameter".len()..];
-        let Some(tag_end) = after.find('>') else {
-            break;
-        };
-        let attrs = &after[..tag_end];
-        let rest = &after[tag_end + 1..];
-        let Some(p_end) = rest.find("</atem:parameter>") else {
-            break;
-        };
-        let val_raw = &rest[..p_end];
-        cursor = &rest[p_end + "</atem:parameter>".len()..];
-        let Some(pname) = extract_name_attr(attrs).map(unescape_xml) else {
-            continue;
-        };
-        params.push((pname, val_raw.to_string()));
-    }
-    match schemas {
-        Some(s) => s.format_xml_call_args(tool_name, &params).ok(),
-        None => Some(format_flat_xml_params(&params, |_| ParamTypeHint::Any)),
-    }
 }
 
 #[cfg(test)]

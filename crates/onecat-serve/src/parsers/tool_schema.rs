@@ -228,9 +228,9 @@ impl ToolParamSchemaIndex {
             .is_none_or(|allowed| allowed.contains(param_name))
     }
 
-    /// Returns `true` when `tool_name` can stream XML parameters incrementally without full-call
+    /// Returns `true` when `tool_name` can stream parameters incrementally without full-call
     /// union branch selection or strict whole-object rejection.
-    pub(crate) fn can_stream_xml_tool(&self, tool_name: &str) -> bool {
+    pub(crate) fn can_stream_tool(&self, tool_name: &str) -> bool {
         self.tools
             .get(tool_name)
             .is_none_or(|entry| entry.union.is_none() && !entry.strict)

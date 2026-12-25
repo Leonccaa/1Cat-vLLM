@@ -6,12 +6,14 @@ use std::sync::Arc;
 
 use uuid::Uuid;
 
-use super::dsml::{DsmlStreamParser, InklingToolStreamParser};
+use super::dsml::DsmlStreamParser;
 use super::gemma4::Gemma4ToolStreamParser;
 use super::glm::GlmToolStreamParser;
 use super::hermes::HermesQwenStreamParser;
+use super::inkling::InklingToolStreamParser;
 use super::mistral_tools::MistralToolStreamParser;
 use super::muse_glimmer::MuseGlimmerAtemStreamParser;
+use super::stream_kv::coalesce_tool_deltas;
 use super::tool_schema::ToolParamSchemaIndex;
 
 /// Supported model-family tool call wire formats.
@@ -135,7 +137,9 @@ impl ToolCallStreamParser {
                 HermesQwenStreamParser::with_tool_schemas(tool_schemas),
                 DualToolReindexer::default(),
             ))),
-            ToolParserKind::Inkling2 => ParserInner::Inkling(InklingToolStreamParser::new(true)),
+            ToolParserKind::Inkling2 => {
+                ParserInner::Inkling(InklingToolStreamParser::new(true, tool_schemas))
+            }
             ToolParserKind::Gemma4 => {
                 ParserInner::Gemma4(Gemma4ToolStreamParser::with_tool_schemas(tool_schemas))
             }
@@ -152,7 +156,7 @@ impl ToolCallStreamParser {
 
     pub(crate) fn new_inkling_text_only() -> Self {
         Self {
-            inner: ParserInner::Inkling(InklingToolStreamParser::new(false)),
+            inner: ParserInner::Inkling(InklingToolStreamParser::new(false, None)),
         }
     }
 
@@ -274,29 +278,6 @@ impl ToolCallStreamParser {
         };
         coalesce_tool_deltas(raw)
     }
-}
-
-fn coalesce_tool_deltas(items: Vec<ToolDelta>) -> Vec<ToolDelta> {
-    let mut merged: Vec<ToolDelta> = Vec::with_capacity(items.len());
-    for item in items {
-        match (merged.last_mut(), item) {
-            (Some(ToolDelta::Text(prev)), ToolDelta::Text(next)) => prev.push_str(&next),
-            (
-                Some(ToolDelta::ArgsDelta {
-                    index: pi,
-                    delta: pd,
-                }),
-                ToolDelta::ArgsDelta {
-                    index: ni,
-                    delta: nd,
-                },
-            ) if *pi == ni => {
-                pd.push_str(&nd);
-            }
-            (_, other) => merged.push(other),
-        }
-    }
-    merged
 }
 
 #[cfg(test)]
