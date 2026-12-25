@@ -205,14 +205,26 @@ pub trait ModelRunner: Send {
         anyhow::bail!("this model cannot save its state inside a pass")
     }
 
-    /// Saves the window tail of `src_active` as it stood at `token_count` into `dst_prefix`, for
-    /// each `(src_active, dst_prefix, token_count)`, before those slots are released.
-    fn save_state_tails(
-        &mut self,
-        _saves: &[(i32, i32, i32)],
-        _stream: OnecatStream,
-    ) -> Result<()> {
-        Ok(())
+    /// Whether [`Self::save_gdn_states`] alone captures a complete, self-contained recurrent
+    /// prefix checkpoint at any block-aligned decode boundary (enabling rolling decode-frontier
+    /// prefix caching across turns without extra prefill-only draft/ring syncs).
+    #[inline]
+    fn supports_decode_frontier_checkpoints(&self) -> bool {
+        false
+    }
+
+    /// Saves the state snapshot of `src_active` as it stood at `token_count` into `dst_prefix`,
+    /// for each `(src_active, dst_prefix, token_count)`, before those slots are released.
+    ///
+    /// - Sliding-window families (`MuseGlimmer`) override this to slice the ring tail at `token_count`.
+    /// - Recurrent families reporting [`Self::supports_decode_frontier_checkpoints`] delegate
+    ///   directly to [`Self::save_gdn_states`].
+    fn save_state_tails(&mut self, saves: &[(i32, i32, i32)], stream: OnecatStream) -> Result<()> {
+        if saves.is_empty() || !self.supports_decode_frontier_checkpoints() {
+            return Ok(());
+        }
+        let pairs: Vec<(i32, i32)> = saves.iter().map(|&(src, dst, _)| (src, dst)).collect();
+        self.save_gdn_states(&pairs, stream)
     }
 
     /// Releases physical recurrent-state slots owned by finished, cancelled, or preempted

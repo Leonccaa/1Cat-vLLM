@@ -182,8 +182,9 @@ pub struct SchedulerPolicyConfig {
     /// explicitly disabled when the user passes `--hicache-gb 0`).
     #[serde(default = "default_auto_l2_state_pool")]
     pub auto_l2_state_pool: bool,
-    /// Same-GPU Mini-PD Prefill Lane (`false` via `--no-prefill-lane` prefills every prompt on
-    /// the main stream and returns the lane's VRAM reserve to the KV pool).
+    /// Same-GPU Mini-PD Prefill Lane (default `false`; opt in via `--prefill-lane` or
+    /// `--compact-prefill-lane` to reserve a Green Context prefill partition; otherwise every
+    /// prompt prefills on the main stream and the lane VRAM reserve stays in the KV pool).
     #[serde(default = "default_prefill_lane")]
     pub prefill_lane: bool,
     /// Smaller prefill chunks for short prompts (`None`: every prompt uses `--prefill-chunk`).
@@ -207,7 +208,7 @@ fn default_auto_l2_state_pool() -> bool {
 }
 
 fn default_prefill_lane() -> bool {
-    true
+    false
 }
 
 impl Default for SchedulerPolicyConfig {
@@ -222,7 +223,7 @@ impl Default for SchedulerPolicyConfig {
             compact_prefill_lane: false,
             qsa_index: QsaIndexMode::ReplicatedFp16,
             auto_l2_state_pool: true,
-            prefill_lane: true,
+            prefill_lane: false,
             short_prompt_chunking: None,
             topology: TopologyConfig::default(),
         }
@@ -271,6 +272,7 @@ mod tests {
         );
         assert!((cfg.schedule_conservativeness - 1.0).abs() < 1e-6);
         assert!((cfg.prefix_state_vram_ratio - 0.50).abs() < 1e-6);
+        assert!(!cfg.prefill_lane);
         assert!(cfg.validate().is_ok());
 
         assert_eq!(

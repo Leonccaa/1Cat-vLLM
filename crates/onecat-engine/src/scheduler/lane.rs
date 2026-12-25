@@ -306,6 +306,7 @@ impl ContinuousScheduler {
             all_tokens,
             penalty_counts,
             last_logprob: None,
+            decode_checkpoint: None,
         });
     }
 
@@ -377,6 +378,45 @@ impl ContinuousScheduler {
         self.rollback_prefix_lookup_stats(cached_tokens, prompt_len);
     }
 
+    /// Returns `true` when `lane.jobs[chosen_idx]` hits a new checkpoint boundary at `end` while
+    /// L1 slots are full and L2 offload is active (so Main Path must run this chunk to demote).
+    fn lane_chunk_needs_main_l2_evict(&self, chosen_idx: usize, end: usize, bs: usize) -> bool {
+        if end == 0 || !end.is_multiple_of(bs) {
+            return false;
+        }
+        let Some(ref hc) = self.hybrid_cache else {
+            return false;
+        };
+        let has_l2_offload = self.l2_state_cache.is_some() || self.kv_pool.has_hicache();
+        if !has_l2_offload || hc.free_gdn_slots() > 0 {
+            return false;
+        }
+        let j = &self.lane.jobs[chosen_idx];
+        if j.checkpoint_targets.binary_search(&end).is_err() {
+            return false;
+        }
+        let Some(bh) = self.checkpoint_hash(&j.req, end) else {
+            return false;
+        };
+        let in_flight = self
+            .lane
+            .jobs
+            .iter()
+            .any(|p| p.in_flight_gdn_save.is_some_and(|(_, _, h, _)| h == bh));
+        !in_flight && !hc.contains(bh)
+    }
+
+    /// Returns `true` when Prefill Lane can materialize a new hybrid prefix-state checkpoint
+    /// without needing Main-Path-only L2 offload DMAs (`StateL2DemoteOp` / `HiCacheEvictOp`).
+    #[inline]
+    fn lane_can_save_hybrid_checkpoint(&self) -> bool {
+        let Some(ref hc) = self.hybrid_cache else {
+            return true;
+        };
+        let has_l2_offload = self.l2_state_cache.is_some() || self.kv_pool.has_hicache();
+        !has_l2_offload || hc.free_gdn_slots() > 0
+    }
+
     fn lane_prefix_fits(
         &self,
         req: &GenerateRequest,
@@ -385,6 +425,9 @@ impl ContinuousScheduler {
     ) -> bool {
         let (bs, prompt_len) = (self.kv_pool.block_size().max(1), req.prompt_tokens.len());
         if prompt_len < 2 || !plan.should_offload(prompt_len) {
+            return false;
+        }
+        if !self.lane_can_save_hybrid_checkpoint() {
             return false;
         }
         let (toks, imgs, tenant) = (&req.prompt_tokens, &req.vision_images, req.lora_hash());
@@ -448,6 +491,7 @@ impl ContinuousScheduler {
         if !self.pending_hicache_prefetch.is_empty()
             || !self.pending_state_l2_demotes.is_empty()
             || !self.pending_state_l2_promotes.is_empty()
+            || !self.pending_tail_saves.is_empty()
             || self.lane.jobs.len() >= plan.max_concurrent_jobs
             || self.has_held_ready_lane_job()
         {
@@ -634,6 +678,14 @@ impl ContinuousScheduler {
                 (j.req.id, start, start + chunk)
             };
             let chunk_len = end - start;
+            if self.lane_chunk_needs_main_l2_evict(chosen_idx, end, bs) {
+                // Do not drop the checkpoint or KV commit when L1 slots fill under L2 offload:
+                // hand off at `start` to Main Path, which executes L1->L2 demotion in lockstep.
+                let job = self.remove_lane_job_at(chosen_idx);
+                self.promote_lane_job_to_running(job);
+                self.flush_ready_lane_jobs_if_needed();
+                continue;
+            }
             match self.ensure_kv_slots(seq_id, start, chunk_len) {
                 Ok(slots) => break (chosen_idx, seq_id, start, end, slots),
                 Err(e) => {
@@ -646,6 +698,7 @@ impl ContinuousScheduler {
                     );
                     let job = self.remove_lane_job_at(chosen_idx);
                     self.requeue_lane_job_to_waiting(job);
+                    self.flush_ready_lane_jobs_if_needed();
                 }
             }
         };
@@ -888,7 +941,10 @@ impl ContinuousScheduler {
 
     #[inline]
     fn seq_is_lane_demotable(&self, seq: &ActiveSequence, plan: &PrefillLanePlan) -> bool {
-        if !seq.is_prefilling() || !Self::is_pure_text_lane_candidate(&seq.req) {
+        if !seq.is_prefilling()
+            || !Self::is_pure_text_lane_candidate(&seq.req)
+            || !self.lane_can_save_hybrid_checkpoint()
+        {
             return false;
         }
         let prompt_len = seq.req.prompt_tokens.len();
@@ -924,6 +980,7 @@ impl ContinuousScheduler {
         if !self.pending_hicache_prefetch.is_empty()
             || !self.pending_state_l2_demotes.is_empty()
             || !self.pending_state_l2_promotes.is_empty()
+            || !self.pending_tail_saves.is_empty()
         {
             return false;
         }
@@ -945,7 +1002,10 @@ impl ContinuousScheduler {
         let Some(plan) = self.lane.plan.as_ref().filter(|p| p.enabled) else {
             return false;
         };
-        if !self.has_active_lane_jobs() || !self.running.iter().any(|s| !s.is_prefilling()) {
+        if !self.has_active_lane_jobs()
+            || !self.running.iter().any(|s| !s.is_prefilling())
+            || !self.lane_can_save_hybrid_checkpoint()
+        {
             return false;
         }
         let prompt_len = req.prompt_tokens.len();
@@ -985,6 +1045,7 @@ impl ContinuousScheduler {
         if !self.pending_hicache_prefetch.is_empty()
             || !self.pending_state_l2_demotes.is_empty()
             || !self.pending_state_l2_promotes.is_empty()
+            || !self.pending_tail_saves.is_empty()
         {
             return 0;
         }

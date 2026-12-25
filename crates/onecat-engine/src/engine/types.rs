@@ -438,6 +438,7 @@ pub(super) struct RankInitReport {
     pub(super) prefix_hicache_bytes_per_rank: usize,
     pub(super) l2_state_slots: usize,
     pub(super) max_rows_after_saved_state: Option<usize>,
+    pub(super) supports_decode_frontier_checkpoints: bool,
     pub(super) supports_embeddings: bool,
     pub(super) has_vision_tower: bool,
 }

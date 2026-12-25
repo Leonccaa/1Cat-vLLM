@@ -675,6 +675,7 @@ pub(super) fn rank_worker_init(ctx: &RankCtx) -> Result<(ActiveRankState, RankIn
         ),
         l2_state_slots: state_slab.as_ref().map_or(0, HostStateSlab::max_slots),
         max_rows_after_saved_state: runner.max_rows_after_saved_state(),
+        supports_decode_frontier_checkpoints: runner.supports_decode_frontier_checkpoints(),
         supports_embeddings: runner.supports_embeddings(),
         has_vision_tower: runner.has_vision_tower(),
     };

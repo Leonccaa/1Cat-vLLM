@@ -1,0 +1,380 @@
+// SPDX-License-Identifier: LicenseRef-MITNC-1.0
+// Copyright (c) 2025-2026 1CatAI and contributors
+//! Unit tests for rolling decode-frontier prefix checkpoints on recurrent hybrid models.
+
+use onecat_kv::{CheckpointTier, PagedKvPool};
+use tokenizers::Tokenizer;
+use tokio::sync::mpsc;
+
+use crate::request::{CancellationToken, GenerateRequest, SamplingParams, TokenOutput};
+use crate::scheduler::{ContinuousScheduler, ScheduledWork};
+
+const BLOCK: usize = 16;
+const ACTIVE_SLOTS: usize = 32;
+const PREFIX_START: i32 = 33;
+const PREFIX_SLOTS: usize = 16;
+const EOS: i32 = 63;
+
+fn dummy_tokenizer() -> Tokenizer {
+    let entries: Vec<String> = (0..64u32).map(|i| format!("\"t{i}\":{i}")).collect();
+    let json = format!(
+        r#"{{"version":"1.0","truncation":null,"padding":null,"added_tokens":[],"normalizer":null,"pre_tokenizer":null,"post_processor":null,"decoder":null,"model":{{"type":"WordLevel","vocab":{{{}}},"unk_token":"t0"}}}}"#,
+        entries.join(",")
+    );
+    Tokenizer::from_bytes(json.as_bytes()).unwrap()
+}
+
+fn make_req(
+    id: u64,
+    prompt_tokens: Vec<i32>,
+    max_tokens: usize,
+    temperature: f32,
+) -> (GenerateRequest, mpsc::UnboundedReceiver<TokenOutput>) {
+    let (tx, rx) = mpsc::unbounded_channel();
+    (
+        GenerateRequest {
+            lora_adapter: None,
+            id,
+            prompt_tokens,
+            vision_images: Vec::new(),
+            mrope_positions: None,
+            mrope_position_delta: 0,
+            sampling: SamplingParams {
+                temperature,
+                max_tokens,
+                ..SamplingParams::default()
+            },
+            token_mask: None,
+            prefix_leader_id: None,
+            cancel: CancellationToken::new(),
+            tx,
+        },
+        rx,
+    )
+}
+
+fn make_scheduler(mtp_steps: usize, enable_decode_frontier: bool) -> ContinuousScheduler {
+    let kv = PagedKvPool::new(512, BLOCK, true);
+    ContinuousScheduler::new(
+        kv,
+        ACTIVE_SLOTS,
+        4,
+        256,
+        2048,
+        true,
+        mtp_steps,
+        if mtp_steps > 0 { 4 } else { 0 },
+        vec![EOS],
+    )
+    .with_hybrid_prefix_cache(PREFIX_START, PREFIX_SLOTS)
+    .with_decode_frontier_checkpoints(enable_decode_frontier)
+}
+
+fn run_standard(
+    s: &mut ContinuousScheduler,
+    tok: &Tokenizer,
+    gen_stream: &[i32],
+) -> (Vec<i32>, Vec<(i32, i32)>) {
+    let mut cursor = 0usize;
+    let mut emitted = Vec::new();
+    let mut decode_saves = Vec::new();
+    for _ in 0..512 {
+        let Some(ScheduledWork::Standard(step)) = s.schedule_next() else {
+            break;
+        };
+        if step.input.is_pure_decode {
+            decode_saves.extend_from_slice(&step.save_gdn_copies);
+        }
+        let sampled: Vec<i32> = step
+            .seqs
+            .iter()
+            .map(|meta| {
+                if meta.produces_output {
+                    let t = gen_stream
+                        .get(cursor)
+                        .copied()
+                        .unwrap_or_else(|| ((cursor % 50) + 1) as i32);
+                    cursor += 1;
+                    emitted.push(t);
+                    t
+                } else {
+                    0
+                }
+            })
+            .collect();
+        s.commit_step(&step, &sampled, tok);
+    }
+    (emitted, decode_saves)
+}
+
+#[test]
+fn standard_decode_frontier_caches_answer_and_supersedes_unused_twin() {
+    let tok = dummy_tokenizer();
+    let mut s = make_scheduler(0, true);
+    // 70-token prompt (replay = 64) + 70-token generated answer -> total 140, kv_len at finish = 139,
+    // last block-aligned decode frontier = 128 (> 70 + 16 = 86).
+    let prompt1: Vec<i32> = (1..=70).map(|i| (i % 50) + 1).collect();
+    let answer: Vec<i32> = (0..70).map(|i| ((i * 7 + 3) % 50) + 1).collect();
+    let (r1, _rx1) = make_req(1, prompt1.clone(), answer.len(), 0.0);
+    s.enqueue(r1);
+    let (emitted, decode_saves) = run_standard(&mut s, &tok, &answer);
+    assert_eq!(emitted, answer);
+    // Reused a single rolling prefix slot across boundaries 96, 112, 128 (3 updates, 1 slot).
+    assert_eq!(decode_saves.len(), 3);
+    let rolling_slot = decode_saves[0].1;
+    assert!(decode_saves.iter().all(|&(_, dst)| dst == rolling_slot));
+    // Two checkpoints committed for Turn 1: prompt replay (64) + decode frontier (128).
+    let hc = s.hybrid_cache.as_ref().unwrap();
+    assert_eq!(hc.len(), 2);
+    assert_eq!(hc.endpoint_count(), 2);
+    assert_eq!(hc.free_gdn_slots(), PREFIX_SLOTS - 2);
+
+    // Turn 2 echoes the full answer + appends new user message -> must hit all 128 tokens!
+    let mut prompt2 = prompt1.clone();
+    prompt2.extend_from_slice(&answer);
+    prompt2.extend((0..24).map(|i| ((i + 11) % 50) + 1));
+    let (r2, mut rx2) = make_req(2, prompt2, 1, 0.0);
+    s.enqueue(r2);
+    let _ = run_standard(&mut s, &tok, &[5]);
+    let out2 = rx2.try_recv().unwrap();
+    assert_eq!(out2.cached_tokens, 128);
+    // Extending the decode frontier automatically superseded its prompt-end twin (64).
+    let hc = s.hybrid_cache.as_ref().unwrap();
+    assert_eq!(
+        hc.superseded_count(),
+        2,
+        "extending Turn 1 decode frontier must supersede both Turn 1 twins (64 & 128)"
+    );
+
+    // Control check: a Turn 2 that strips reasoning (diverging right after prompt1) hits 64!
+    let mut s_strip = make_scheduler(0, true);
+    let (ra, _rxa) = make_req(10, prompt1.clone(), answer.len(), 0.0);
+    s_strip.enqueue(ra);
+    let _ = run_standard(&mut s_strip, &tok, &answer);
+    let mut stripped_t2 = prompt1;
+    stripped_t2.extend((0..30).map(|i| ((i * 5 + 19) % 50) + 1));
+    let (rb, mut rxb) = make_req(11, stripped_t2, 1, 0.0);
+    s_strip.enqueue(rb);
+    let _ = run_standard(&mut s_strip, &tok, &[6]);
+    assert_eq!(rxb.try_recv().unwrap().cached_tokens, 64);
+    assert_eq!(
+        s_strip.hybrid_cache.as_ref().unwrap().superseded_count(),
+        2,
+        "extending prompt-end twin must also supersede unused decode-frontier twin"
+    );
+}
+
+#[test]
+fn mtp_decode_frontier_captures_mid_round_and_final_boundaries_without_slot_leaks() {
+    let tok = dummy_tokenizer();
+    let mut s = make_scheduler(3, true);
+    // Prompt len = 69 (replay = 64). With k=3 (4 tokens/round), verify crosses boundaries at
+    // 80, 96, 112, 128 via BOTH `t_b != j` (mid-round) and `t_b == j` (winner).
+    let prompt1: Vec<i32> = (1..=69).map(|i| (i % 50) + 1).collect();
+    // Case A: max_gen = 61 -> final round 15 crosses boundary 128 (old_kv_len=125, new_kv_len=129,
+    // t_b = 2 != j = 3!), so its tail_save is queued and pinned until Turn 2 flushes it!
+    let max_gen = 61usize;
+    let (r1, _rx1) = make_req(1, prompt1.clone(), max_gen, 0.0);
+    s.enqueue(r1);
+
+    let mut generated = Vec::new();
+    let mut next_tok_id = 10i32;
+    let mut saw_tail_saves = Vec::new();
+    for _ in 0..64 {
+        let Some(work) = s.schedule_next() else {
+            break;
+        };
+        match work {
+            ScheduledWork::Standard(step) => {
+                saw_tail_saves.extend_from_slice(&step.tail_saves);
+                let t = next_tok_id;
+                if step.seqs.first().is_some_and(|m| m.produces_output) {
+                    next_tok_id = (next_tok_id % 45) + 1;
+                    generated.push(t);
+                }
+                s.commit_step(&step, &[t], &tok);
+            }
+            ScheduledWork::MtpRound(mtp) => {
+                saw_tail_saves.extend_from_slice(&mtp.tail_saves);
+                let k = mtp.round.mtp_steps as usize;
+                let drafts: Vec<i32> = (0..k)
+                    .map(|off| ((next_tok_id + off as i32) % 45) + 1)
+                    .collect();
+                let mut verify = drafts.clone();
+                verify.push(((next_tok_id + k as i32) % 45) + 1);
+                let before_len = generated.len();
+                let (stats, _) = s.commit_mtp_round(&mtp, &drafts, &verify, None, &tok);
+                let added = stats.decode_tokens;
+                generated.extend_from_slice(&verify[..added]);
+                next_tok_id = ((next_tok_id + added as i32) % 45) + 1;
+                assert!(generated.len() > before_len);
+            }
+        }
+    }
+    assert_eq!(generated.len(), max_gen);
+    assert!(
+        !saw_tail_saves.is_empty(),
+        "MTP decode rounds must queue tail_saves at block boundaries"
+    );
+    // Final boundary 128 was crossed on the final MTP round -> its tail_save is queued and pinned
+    // until Turn 2's prefill step executes `save_state_tails` BEFORE `restore_gdn_states`!
+    assert!(!s.pending_tail_saves.is_empty());
+
+    // Turn 2 echoes prompt1 + generated + user follow-up -> hits all 128 tokens immediately!
+    let mut prompt2 = prompt1.clone();
+    prompt2.extend_from_slice(&generated);
+    prompt2.extend((0..20).map(|i| ((i + 15) % 45) + 1));
+    let (r2, mut rx2) = make_req(2, prompt2, 1, 0.0);
+    s.enqueue(r2);
+    let Some(ScheduledWork::Standard(t2_step)) = s.schedule_next() else {
+        panic!("expected Turn 2 prefill step");
+    };
+    assert!(
+        !t2_step.tail_saves.is_empty(),
+        "Turn 2 prefill step must flush Turn 1 final decode save before restore_gdn_copies"
+    );
+    assert!(
+        !t2_step.restore_gdn_copies.is_empty(),
+        "Turn 2 must restore the 128-token decode frontier checkpoint"
+    );
+    assert_eq!(
+        t2_step.tail_saves[0].1, t2_step.restore_gdn_copies[0].0,
+        "Turn 2 must restore from the exact prefix slot materialized by tail_saves"
+    );
+    s.commit_step(&t2_step, &[7], &tok);
+    while let Some(ScheduledWork::Standard(step)) = s.schedule_next() {
+        s.commit_step(&step, &[7], &tok);
+    }
+    let out2 = rx2.try_recv().unwrap();
+    assert_eq!(out2.cached_tokens, 128);
+    assert!(s.pending_tail_saves.is_empty());
+    assert!(s.pending_tail_save_pins.is_empty());
+    assert!(s.pending_decode_src_recycles.is_empty());
+    assert_eq!(
+        s.free_gdn_slots.len(),
+        ACTIVE_SLOTS,
+        "all active GDN slots must return with zero leaks"
+    );
+
+    // Case B: max_gen = 64 -> boundary 128 crossed on round 15 and ALREADY materialized during
+    // round 16, so finishing leaves zero pending_tail_saves and Turn 2 still hits 128 directly!
+    let mut s2 = make_scheduler(3, true);
+    let (r3, _rx3) = make_req(3, prompt1.clone(), 64, 0.0);
+    s2.enqueue(r3);
+    let mut gen2 = Vec::new();
+    let mut ntok2 = 20i32;
+    for _ in 0..64 {
+        let Some(work) = s2.schedule_next() else {
+            break;
+        };
+        match work {
+            ScheduledWork::Standard(step) => {
+                let t = ntok2;
+                if step.seqs.first().is_some_and(|m| m.produces_output) {
+                    ntok2 = (ntok2 % 45) + 1;
+                    gen2.push(t);
+                }
+                s2.commit_step(&step, &[t], &tok);
+            }
+            ScheduledWork::MtpRound(mtp) => {
+                let k = mtp.round.mtp_steps as usize;
+                let drafts: Vec<i32> = (0..k).map(|off| ((ntok2 + off as i32) % 45) + 1).collect();
+                let mut verify = drafts.clone();
+                verify.push(((ntok2 + k as i32) % 45) + 1);
+                let (stats, _) = s2.commit_mtp_round(&mtp, &drafts, &verify, None, &tok);
+                gen2.extend_from_slice(&verify[..stats.decode_tokens]);
+                ntok2 = ((ntok2 + stats.decode_tokens as i32) % 45) + 1;
+            }
+        }
+    }
+    assert_eq!(gen2.len(), 64);
+    assert!(s2.pending_tail_saves.is_empty());
+    assert!(s2.pending_tail_save_pins.is_empty());
+    assert_eq!(s2.free_gdn_slots.len(), ACTIVE_SLOTS);
+    let mut p2_b = prompt1;
+    p2_b.extend_from_slice(&gen2);
+    p2_b.extend((0..20).map(|i| ((i + 5) % 45) + 1));
+    let (r4, mut rx4) = make_req(4, p2_b, 1, 0.0);
+    s2.enqueue(r4);
+    while let Some(ScheduledWork::Standard(step)) = s2.schedule_next() {
+        s2.commit_step(&step, &[7], &tok);
+    }
+    assert_eq!(rx4.try_recv().unwrap().cached_tokens, 128);
+}
+
+#[test]
+fn cancel_and_preempt_recycle_rolling_decode_slot_without_leaks() {
+    let tok = dummy_tokenizer();
+    let mut s = make_scheduler(0, true);
+    let prompt: Vec<i32> = (1..=65).map(|i| (i % 50) + 1).collect();
+    let (r1, _rx1) = make_req(1, prompt, 100, 0.0);
+    let cancel = r1.cancel.clone();
+    s.enqueue(r1);
+
+    // Run prefill + 32 decode steps so boundary 96 allocates a rolling prefix slot.
+    for step_i in 0..33i32 {
+        let Some(ScheduledWork::Standard(step)) = s.schedule_next() else {
+            panic!("expected step {step_i}");
+        };
+        s.commit_step(&step, &[(step_i % 40) + 1], &tok);
+    }
+    assert_eq!(s.running.len(), 1);
+    assert!(s.running[0].decode_checkpoint.is_some());
+    assert_eq!(
+        s.hybrid_cache.as_ref().unwrap().free_gdn_slots(),
+        PREFIX_SLOTS - 2
+    );
+
+    // Cancel mid-decode -> rolling prefix slot must be returned immediately, never committed!
+    cancel.cancel();
+    s.evict_cancelled();
+    assert!(s.running.is_empty());
+    assert!(s.pending_tail_saves.is_empty());
+    assert!(s.pending_decode_src_recycles.is_empty());
+    assert_eq!(s.free_gdn_slots.len(), ACTIVE_SLOTS);
+    assert_eq!(
+        s.hybrid_cache.as_ref().unwrap().free_gdn_slots(),
+        PREFIX_SLOTS - 1,
+        "only the prompt-end checkpoint remains; cancelled decode frontier slot was recycled"
+    );
+    assert_eq!(s.hybrid_cache.as_ref().unwrap().len(), 1);
+}
+
+#[test]
+fn decode_frontier_respects_l2_state_tier_and_demotes_cleanly() {
+    let tok = dummy_tokenizer();
+    let kv = PagedKvPool::new(512, BLOCK, true);
+    let mut s = ContinuousScheduler::new(kv, ACTIVE_SLOTS, 4, 256, 2048, true, 0, 0, vec![EOS])
+        .with_hybrid_prefix_cache(PREFIX_START, 4)
+        .with_l2_state_cache(16)
+        .with_decode_frontier_checkpoints(true);
+
+    let prompt1: Vec<i32> = (1..=68).map(|i| (i % 50) + 1).collect();
+    let answer: Vec<i32> = (0..40).map(|i| ((i * 3 + 7) % 50) + 1).collect();
+    let (r1, _rx1) = make_req(1, prompt1.clone(), answer.len(), 0.0);
+    s.enqueue(r1);
+    let _ = run_standard(&mut s, &tok, &answer);
+
+    // Push 4 unrelated prompts through to evict Turn 1's decode frontier from 4-slot L1 to L2.
+    for id in 2..=5u64 {
+        let p: Vec<i32> = (0..68)
+            .map(|i| (((i + id as usize * 13) % 50) + 1) as i32)
+            .collect();
+        let (r, _rx) = make_req(id, p, 1, 0.0);
+        s.enqueue(r);
+        let _ = run_standard(&mut s, &tok, &[9]);
+    }
+    assert!(s.l2_state_metrics().demotes >= 2);
+
+    // Turn 2 extending Turn 1's answer promotes the 96-token decode frontier back from L2!
+    let mut prompt2 = prompt1;
+    prompt2.extend_from_slice(&answer);
+    prompt2.extend((0..20).map(|i| ((i + 2) % 50) + 1));
+    let (r6, mut rx6) = make_req(6, prompt2, 1, 0.0);
+    s.enqueue(r6);
+    let _ = run_standard(&mut s, &tok, &[8]);
+    assert_eq!(rx6.try_recv().unwrap().cached_tokens, 96);
+    assert!(s.l2_state_metrics().promotes >= 1);
+    assert_eq!(s.unit_eviction_stats().unit_evictions, 0);
+    let _ = CheckpointTier::Endpoint;
+}

@@ -121,7 +121,11 @@ pub(super) fn plan_lookahead(
         // Use physical `seq_lens[i]` (NOT RoPE `positions[i]`) so VLM `mrope_position_delta != 0`
         // never miscalculates KV block boundaries or `max_context` limits!
         let seq_len = scheduled.input.seq_lens.get(i).copied()?;
-        if seq_len <= 0 || seq_len % bs == 0 || (seq_len as usize) + 2 > ctx.sched_cfg.max_context {
+        if seq_len <= 0
+            || seq_len % bs == 0
+            || (ctx.scheduler.decode_frontier_checkpoints_enabled() && (seq_len + 1) % bs == 0)
+            || (seq_len as usize) + 2 > ctx.sched_cfg.max_context
+        {
             return None;
         }
         let gen_count = *ctx.seq_generated.get(&meta.seq_id)?;

@@ -409,6 +409,13 @@ impl ModelRunner for Inkling2Rank {
         Ok(())
     }
 
+    #[inline]
+    fn supports_decode_frontier_checkpoints(&self) -> bool {
+        self.dspark
+            .as_ref()
+            .is_none_or(|ds| ds.prefix_swa_kv_arena.is_none())
+    }
+
     fn release_gdn_slots(&mut self, slots: &[i32]) {
         if let Some(ref mut swa) = self.swa_ring {
             swa.release_slots(slots);

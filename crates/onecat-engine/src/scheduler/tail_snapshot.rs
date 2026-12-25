@@ -101,7 +101,11 @@ impl ContinuousScheduler {
 
     /// Unpins tail-save prefix checkpoints whose GPU `save_state_tails` copy has now executed.
     pub(super) fn release_tail_save_pins(&mut self, tail_saves: &[(i32, i32, i32)]) {
-        if tail_saves.is_empty() || self.pending_tail_save_pins.is_empty() {
+        if tail_saves.is_empty() {
+            return;
+        }
+        self.on_decode_tail_saves_completed(tail_saves);
+        if self.pending_tail_save_pins.is_empty() {
             return;
         }
         for &(_, dst, _) in tail_saves {

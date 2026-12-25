@@ -501,6 +501,7 @@ impl ContinuousScheduler {
             all_tokens,
             penalty_counts,
             last_logprob: spec.first_logprob.clone(),
+            decode_checkpoint: None,
         };
 
         let item = Self::stage_token_for_seq(

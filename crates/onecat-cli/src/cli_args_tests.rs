@@ -37,6 +37,7 @@ fn cli_phase1_commercial_defaults_and_flags_parse() {
             otel_endpoint,
             max_concurrency,
             request_timeout_s,
+            scheduler,
             ..
         } => {
             assert_eq!(hicache_gb, None);
@@ -44,6 +45,9 @@ fn cli_phase1_commercial_defaults_and_flags_parse() {
             assert!(otel_endpoint.is_none());
             assert_eq!(max_concurrency, None);
             assert_eq!(request_timeout_s, 3000);
+            assert!(!scheduler.prefill_lane);
+            assert!(!scheduler.no_prefill_lane);
+            assert!(!scheduler.into_policy_config().unwrap().prefill_lane);
         }
         other => panic!("expected Serve, got {other:?}"),
     }
@@ -84,6 +88,51 @@ fn cli_phase1_commercial_defaults_and_flags_parse() {
         }
         other => panic!("expected Serve, got {other:?}"),
     }
+
+    let opt_in = Cli::try_parse_from([
+        "onecat",
+        "serve",
+        "--model",
+        "/models/qwen",
+        "--prefill-lane",
+    ])
+    .unwrap();
+    match opt_in.command {
+        Commands::Serve { scheduler, .. } => {
+            assert!(scheduler.prefill_lane);
+            assert!(scheduler.into_policy_config().unwrap().prefill_lane);
+        }
+        other => panic!("expected Serve, got {other:?}"),
+    }
+
+    let compact_opt_in = Cli::try_parse_from([
+        "onecat",
+        "serve",
+        "--model",
+        "/models/qwen",
+        "--compact-prefill-lane",
+    ])
+    .unwrap();
+    match compact_opt_in.command {
+        Commands::Serve { scheduler, .. } => {
+            let cfg = scheduler.into_policy_config().unwrap();
+            assert!(cfg.prefill_lane);
+            assert!(cfg.compact_prefill_lane);
+        }
+        other => panic!("expected Serve, got {other:?}"),
+    }
+
+    assert!(
+        Cli::try_parse_from([
+            "onecat",
+            "serve",
+            "--model",
+            "/models/qwen",
+            "--prefill-lane",
+            "--no-prefill-lane",
+        ])
+        .is_err()
+    );
 
     let bench = Cli::try_parse_from([
         "onecat",

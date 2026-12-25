@@ -25,6 +25,7 @@ impl ContinuousScheduler {
         if let Some((_, pin_hash)) = victim.pending_gdn_restore {
             self.unpin_hybrid_hash(pin_hash);
         }
+        self.discard_decode_frontier(victim.decode_checkpoint);
         self.kv_pool.free_sequence(victim.req.id);
         self.adaptive_spec.remove_seq(victim.req.id);
         self.release_gdn_slot(victim.gdn_slot);
@@ -61,6 +62,7 @@ impl ContinuousScheduler {
         if let Some((_, pin_hash)) = victim.pending_gdn_restore {
             self.unpin_hybrid_hash(pin_hash);
         }
+        self.discard_decode_frontier(victim.decode_checkpoint);
         self.kv_pool.free_sequence(seq_id);
         self.fail_pending_pd_hold(seq_id, "KV pool exhausted for sole running sequence");
         self.adaptive_spec.remove_seq(seq_id);
@@ -100,6 +102,7 @@ impl ContinuousScheduler {
             if let Some((_, pin_hash)) = seq.pending_gdn_restore {
                 self.unpin_hybrid_hash(pin_hash);
             }
+            self.discard_decode_frontier(seq.decode_checkpoint);
             self.kv_pool.free_sequence(seq.req.id);
             self.fail_pending_pd_hold(seq.req.id, "KV pool capacity exceeded during prefill");
             self.adaptive_spec.remove_seq(seq.req.id);
@@ -223,6 +226,7 @@ impl ContinuousScheduler {
                 if let Some((_, pin_hash)) = seq.pending_gdn_restore {
                     self.unpin_hybrid_hash(pin_hash);
                 }
+                self.discard_decode_frontier(seq.decode_checkpoint);
                 self.fail_pending_pd_hold(seq.req.id, "request cancelled while running");
                 self.detok_states.remove(&seq.req.id);
                 self.adaptive_spec.remove_seq(seq.req.id);

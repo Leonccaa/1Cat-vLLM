@@ -591,6 +591,7 @@ impl ContinuousScheduler {
         let mut has_engram_seed = false;
         let mut rope_pos_deltas = Vec::with_capacity(num_seqs);
         let mut has_rope_delta = false;
+        let mut save_gdn_copies = Vec::new();
         let mut seqs = Vec::with_capacity(num_seqs);
 
         query_start_loc.push(0);
@@ -684,6 +685,9 @@ impl ContinuousScheduler {
                 });
             }
 
+            let new_kv_len = pos + 1;
+            self.plan_decode_step_frontier_save(idx, new_kv_len, &mut save_gdn_copies);
+
             if let Some(bt) = self.kv_pool.block_table(seq_id) {
                 max_blocks = max_blocks.max(bt.len());
             }
@@ -743,7 +747,7 @@ impl ContinuousScheduler {
             seqs,
             penalty_csr,
             restore_gdn_copies: Vec::new(),
-            save_gdn_copies: Vec::new(),
+            save_gdn_copies,
             split_save: None,
             released_gdn_slots: self.take_released_gdn_slots(),
             tail_saves: self.take_tail_saves(),

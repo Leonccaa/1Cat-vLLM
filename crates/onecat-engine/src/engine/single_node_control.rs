@@ -381,21 +381,11 @@ pub(super) fn apply_wake_reports(
         .map(|r| r.usable_gdn_slots)
         .min()
         .unwrap_or(sched_cfg.max_concurrency);
-    let gdn_pfx = reports
-        .iter()
-        .map(|r| r.num_gdn_prefix_slots)
-        .min()
-        .unwrap_or(0);
-    let kv_host_bpb = reports
-        .iter()
-        .map(|r| r.kv_host_bytes_per_block)
-        .min()
-        .unwrap_or(0);
-    let gdn_host_bps = reports
-        .iter()
-        .map(|r| r.gdn_host_bytes_per_slot)
-        .min()
-        .unwrap_or(0);
+    let min_of = |f: fn(&RankInitReport) -> usize| reports.iter().map(f).min().unwrap_or(0);
+    let gdn_pfx = min_of(|r| r.num_gdn_prefix_slots);
+    let kv_host_bpb = min_of(|r| r.kv_host_bytes_per_block);
+    let gdn_host_bps = min_of(|r| r.gdn_host_bytes_per_slot);
+    let l2_state_slots = min_of(|r| r.l2_state_slots);
     let captured_spec_ks = intersect_captured_spec_ks(reports, active_mtp);
     let uses_ngram = r0.accel.as_ref().map_or(sched_cfg.uses_ngram_drafter, |a| {
         a.spec.policy == SpecAccelPolicy::NgramLookup && a.spec.active
@@ -407,12 +397,15 @@ pub(super) fn apply_wake_reports(
         .unwrap_or_else(|| {
             super::host_kv_slab::hicache_per_rank_bytes(sched_cfg.hicache_cpu_gb, sched_cfg.tp_size)
         });
-    let l2_state_slots = reports.iter().map(|r| r.l2_state_slots).min().unwrap_or(0);
     let split_saves = reports
         .iter()
         .filter_map(|r| r.max_rows_after_saved_state)
         .min()
         .unwrap_or_else(|| sched_cfg.model_family.max_rows_after_saved_state());
+    let decode_frontier = !reports.is_empty()
+        && reports
+            .iter()
+            .all(|r| r.supports_decode_frontier_checkpoints);
     *scheduler = sched_cfg
         .build_tiered(
             kv_blocks,
@@ -434,6 +427,7 @@ pub(super) fn apply_wake_reports(
                 .model_family
                 .uses_shifted_mtp_prefix(r0.accel.as_ref()),
         )
+        .with_decode_frontier_checkpoints(decode_frontier)
         .with_captured_spec_ks(captured_spec_ks);
 }
 

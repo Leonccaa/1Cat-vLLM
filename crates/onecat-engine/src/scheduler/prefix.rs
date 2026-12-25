@@ -204,6 +204,7 @@ impl ContinuousScheduler {
             return;
         }
         let has_l2 = self.kv_pool.has_hicache();
+        let mut cancelled_save_slots = Vec::new();
         if let Some(ref mut hc) = self.hybrid_cache {
             for &h in &evicted {
                 if let Some(removed) = hc.invalidate_hash(h) {
@@ -211,6 +212,7 @@ impl ContinuousScheduler {
                         // Defense-in-depth: never offload an unmaterialized tail-save slot into
                         // L2, and cancel any matching pending tail save + pin entry.
                         if let HybridStateKind::GdnSlot(slot) = removed.state {
+                            cancelled_save_slots.push(slot);
                             self.pending_tail_saves.retain(|&(_, dst, _)| dst != slot);
                             self.pending_tail_save_pins
                                 .retain(|&(s, hash, _)| !(s == slot && hash == h));
@@ -231,6 +233,9 @@ impl ContinuousScheduler {
                     }
                 }
             }
+        }
+        for slot in cancelled_save_slots {
+            self.cancel_pending_decode_save_for_dst(slot);
         }
         if !has_l2 && let Some(ref mut l2_st) = self.l2_state_cache {
             for &h in &evicted {
