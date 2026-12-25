@@ -425,14 +425,17 @@ impl ContinuousScheduler {
         for &fid in finished_ids {
             if let Some(pos) = self.running.iter().position(|s| s.req.id == fid) {
                 let seq = self.running.remove(pos);
-                let Some(seq) = self.try_hold_finished_prefill(seq) else {
+                let Some(mut seq) = self.try_hold_finished_prefill(seq) else {
                     continue;
                 };
                 if let Some((_, pin_hash)) = seq.pending_gdn_restore {
                     self.unpin_hybrid_hash(pin_hash);
                 }
                 self.plan_tail_snapshot(&seq);
-                self.release_gdn_slot(seq.gdn_slot);
+                let gdn_held_for_decode_save = self.commit_decode_frontier_on_finish(&mut seq);
+                if !gdn_held_for_decode_save {
+                    self.release_gdn_slot(seq.gdn_slot);
+                }
                 self.release_mtp_slot(seq.mtp_slot);
             } else {
                 self.fail_pending_pd_hold(fid, "sequence finished without active state");
@@ -915,10 +918,10 @@ impl ContinuousScheduler {
 
         for i in 0..b {
             let cand_slice = &scheduled.round.out_state_slots[i * k1..(i + 1) * k1];
-            let Some(seq) = self
+            let Some(seq_idx) = self
                 .running
-                .iter_mut()
-                .find(|s| s.req.id == scheduled.seq_ids[i])
+                .iter()
+                .position(|s| s.req.id == scheduled.seq_ids[i])
             else {
                 for &slot in cand_slice {
                     self.free_gdn_slots.push_back(slot);
@@ -926,12 +929,6 @@ impl ContinuousScheduler {
                 }
                 continue;
             };
-
-            if let Some(prev) = seq.last_token_at {
-                self.policy
-                    .observe_itl_ms(now.saturating_duration_since(prev).as_secs_f64() * 1000.0);
-            }
-            seq.last_token_at = Some(now);
 
             let seq_verify = &verify[i * k1..(i + 1) * k1];
             let j = if let Some(counts) = accepted_counts {
@@ -945,67 +942,88 @@ impl ContinuousScheduler {
                 m
             };
 
-            let chosen_gdn_slot = cand_slice[j];
+            let (seq_id, old_kv_len, new_kv_len, finished) = {
+                let seq = &mut self.running[seq_idx];
+                if let Some(prev) = seq.last_token_at {
+                    self.policy
+                        .observe_itl_ms(now.saturating_duration_since(prev).as_secs_f64() * 1000.0);
+                }
+                seq.last_token_at = Some(now);
+                seq.gdn_slot = cand_slice[j];
+
+                let old_kv_len = seq.kv_len;
+                let seq_id = seq.req.id;
+                self.adaptive_spec.observe_round(seq_id, j, k);
+                stats.mtp_rounds += 1;
+                stats.mtp_draft_proposed += k;
+                stats.mtp_draft_accepted += j;
+                stats.mtp_verified_tokens += j + 1;
+                if let Some(detok) = self.detok_states.get_mut(&seq_id) {
+                    detok.record_spec_round(k, j);
+                }
+
+                for t in 0..=j {
+                    sync_tokens[i * k1 + t] = seq_verify[t];
+                }
+                accept_indices[i] = j as i32;
+
+                let mut finished = false;
+                let mut emitted = 0usize;
+                for (t, &tok) in seq_verify[..=j].iter().enumerate() {
+                    stats.decode_tokens += 1;
+                    emitted += 1;
+                    let lp = logprobs.and_then(|arr| arr.get(i * k1 + t).cloned().flatten());
+                    let item =
+                        Self::stage_token_for_seq(seq, tok, lp, &self.eos_token_ids, max_ctx);
+                    let done = item.finish_reason.is_some();
+                    deferred.push(item);
+                    if done {
+                        finished = true;
+                        break;
+                    }
+                }
+                stats.mtp_accepted_tokens += emitted;
+                stats.mtp_draft_delivered += emitted.min(j);
+
+                seq.kv_len = old_kv_len + emitted;
+                if emitted < k1 && self.kv_pool.rollback_seq_len(seq_id, seq.kv_len) > 0 {
+                    stats.rolled_back_kv_blocks = true;
+                }
+                super::vision_prefix::commit_decode_kv_prefix(
+                    &mut self.kv_pool,
+                    &self.prompt_keys,
+                    self.hybrid_cache.is_some(),
+                    seq,
+                );
+
+                if finished {
+                    finished_ids.push(seq_id);
+                    stats.finished_seqs += 1;
+                } else {
+                    seq.mtp_ready = true;
+                    mtp_seq_slots[i] = seq.mtp_slot;
+                    any_alive = true;
+                }
+                (seq_id, old_kv_len, seq.kv_len, finished)
+            };
+            let _ = seq_id;
+
             self.free_gdn_slots.push_back(scheduled.old_gdn_slots[i]);
             stats.freed_gdn_slots = true;
+            let held_src = self.record_mtp_decode_frontier(
+                seq_idx,
+                old_kv_len,
+                new_kv_len,
+                cand_slice,
+                j,
+                finished,
+                scheduled.all_pure_greedy,
+            );
             for (t, &slot) in cand_slice.iter().enumerate() {
-                if t != j {
+                if t != j && Some(slot) != held_src {
                     self.free_gdn_slots.push_back(slot);
                     stats.freed_gdn_slots = true;
                 }
-            }
-            seq.gdn_slot = chosen_gdn_slot;
-
-            let old_kv_len = seq.kv_len;
-            self.adaptive_spec.observe_round(seq.req.id, j, k);
-            stats.mtp_rounds += 1;
-            stats.mtp_draft_proposed += k;
-            stats.mtp_draft_accepted += j;
-            stats.mtp_verified_tokens += j + 1;
-            if let Some(detok) = self.detok_states.get_mut(&seq.req.id) {
-                detok.record_spec_round(k, j);
-            }
-
-            for t in 0..=j {
-                sync_tokens[i * k1 + t] = seq_verify[t];
-            }
-            accept_indices[i] = j as i32;
-
-            let mut finished = false;
-            let mut emitted = 0usize;
-            for (t, &tok) in seq_verify[..=j].iter().enumerate() {
-                stats.decode_tokens += 1;
-                emitted += 1;
-                let lp = logprobs.and_then(|arr| arr.get(i * k1 + t).cloned().flatten());
-                let item = Self::stage_token_for_seq(seq, tok, lp, &self.eos_token_ids, max_ctx);
-                let done = item.finish_reason.is_some();
-                deferred.push(item);
-                if done {
-                    finished = true;
-                    break;
-                }
-            }
-            stats.mtp_accepted_tokens += emitted;
-            stats.mtp_draft_delivered += emitted.min(j);
-
-            seq.kv_len = old_kv_len + emitted;
-            if emitted < k1 && self.kv_pool.rollback_seq_len(seq.req.id, seq.kv_len) > 0 {
-                stats.rolled_back_kv_blocks = true;
-            }
-            super::vision_prefix::commit_decode_kv_prefix(
-                &mut self.kv_pool,
-                &self.prompt_keys,
-                self.hybrid_cache.is_some(),
-                seq,
-            );
-
-            if finished {
-                finished_ids.push(seq.req.id);
-                stats.finished_seqs += 1;
-            } else {
-                seq.mtp_ready = true;
-                mtp_seq_slots[i] = seq.mtp_slot;
-                any_alive = true;
             }
         }
 
@@ -1107,10 +1125,10 @@ impl ContinuousScheduler {
 
         for i in 0..b {
             let cand_slice = &scheduled.round.out_state_slots[i * k1..(i + 1) * k1];
-            let Some(seq) = self
+            let Some(seq_idx) = self
                 .running
-                .iter_mut()
-                .find(|s| s.req.id == scheduled.seq_ids[i])
+                .iter()
+                .position(|s| s.req.id == scheduled.seq_ids[i])
             else {
                 for &slot in cand_slice {
                     self.free_gdn_slots.push_back(slot);
@@ -1118,12 +1136,6 @@ impl ContinuousScheduler {
                 }
                 continue;
             };
-
-            if let Some(prev) = seq.last_token_at {
-                self.policy
-                    .observe_itl_ms(now.saturating_duration_since(prev).as_secs_f64() * 1000.0);
-            }
-            seq.last_token_at = Some(now);
 
             let seq_verify = &verify[i * k1..(i + 1) * k1];
             let j = if let Some(counts) = accepted_counts {
@@ -1137,69 +1149,88 @@ impl ContinuousScheduler {
                 m
             };
 
-            let chosen_gdn_slot = cand_slice[j];
+            let (old_kv_len, new_kv_len, finished) = {
+                let seq = &mut self.running[seq_idx];
+                if let Some(prev) = seq.last_token_at {
+                    self.policy
+                        .observe_itl_ms(now.saturating_duration_since(prev).as_secs_f64() * 1000.0);
+                }
+                seq.last_token_at = Some(now);
+                seq.gdn_slot = cand_slice[j];
+
+                let old_kv_len = seq.kv_len;
+                let seq_id = seq.req.id;
+                self.adaptive_spec.observe_round(seq_id, j, k);
+                stats.mtp_rounds += 1;
+                stats.mtp_draft_proposed += k;
+                stats.mtp_draft_accepted += j;
+                stats.mtp_verified_tokens += j + 1;
+                if let Some(detok) = self.detok_states.get_mut(&seq_id) {
+                    detok.record_spec_round(k, j);
+                }
+
+                for t in 0..=j {
+                    sync_tokens[i * k1 + t] = seq_verify[t];
+                }
+                accept_indices[i] = j as i32;
+
+                let mut finished = false;
+                let mut emitted = 0usize;
+                if let Some(detok) = self.detok_states.get_mut(&seq_id) {
+                    for (t, &tok) in seq_verify[..=j].iter().enumerate() {
+                        stats.decode_tokens += 1;
+                        emitted += 1;
+                        let lp = logprobs.and_then(|arr| arr.get(i * k1 + t).cloned().flatten());
+                        let item =
+                            Self::stage_token_for_seq(seq, tok, lp, &self.eos_token_ids, max_ctx);
+                        if emit_deferred_token(detok, &item, tokenizer) {
+                            finished = true;
+                            break;
+                        }
+                    }
+                }
+                stats.mtp_accepted_tokens += emitted;
+                stats.mtp_draft_delivered += emitted.min(j);
+
+                seq.kv_len = old_kv_len + emitted;
+                if emitted < k1 && self.kv_pool.rollback_seq_len(seq_id, seq.kv_len) > 0 {
+                    stats.rolled_back_kv_blocks = true;
+                }
+                super::vision_prefix::commit_decode_kv_prefix(
+                    &mut self.kv_pool,
+                    &self.prompt_keys,
+                    self.hybrid_cache.is_some(),
+                    seq,
+                );
+
+                if finished {
+                    self.detok_states.remove(&seq_id);
+                    finished_ids.push(seq_id);
+                    stats.finished_seqs += 1;
+                } else {
+                    seq.mtp_ready = true;
+                    mtp_seq_slots[i] = seq.mtp_slot;
+                    any_alive = true;
+                }
+                (old_kv_len, seq.kv_len, finished)
+            };
+
             self.free_gdn_slots.push_back(scheduled.old_gdn_slots[i]);
             stats.freed_gdn_slots = true;
+            let held_src = self.record_mtp_decode_frontier(
+                seq_idx,
+                old_kv_len,
+                new_kv_len,
+                cand_slice,
+                j,
+                finished,
+                scheduled.all_pure_greedy,
+            );
             for (t, &slot) in cand_slice.iter().enumerate() {
-                if t != j {
+                if t != j && Some(slot) != held_src {
                     self.free_gdn_slots.push_back(slot);
                     stats.freed_gdn_slots = true;
                 }
-            }
-            seq.gdn_slot = chosen_gdn_slot;
-
-            let old_kv_len = seq.kv_len;
-            self.adaptive_spec.observe_round(seq.req.id, j, k);
-            stats.mtp_rounds += 1;
-            stats.mtp_draft_proposed += k;
-            stats.mtp_draft_accepted += j;
-            stats.mtp_verified_tokens += j + 1;
-            if let Some(detok) = self.detok_states.get_mut(&seq.req.id) {
-                detok.record_spec_round(k, j);
-            }
-
-            for t in 0..=j {
-                sync_tokens[i * k1 + t] = seq_verify[t];
-            }
-            accept_indices[i] = j as i32;
-
-            let mut finished = false;
-            let mut emitted = 0usize;
-            if let Some(detok) = self.detok_states.get_mut(&seq.req.id) {
-                for (t, &tok) in seq_verify[..=j].iter().enumerate() {
-                    stats.decode_tokens += 1;
-                    emitted += 1;
-                    let lp = logprobs.and_then(|arr| arr.get(i * k1 + t).cloned().flatten());
-                    let item =
-                        Self::stage_token_for_seq(seq, tok, lp, &self.eos_token_ids, max_ctx);
-                    if emit_deferred_token(detok, &item, tokenizer) {
-                        finished = true;
-                        break;
-                    }
-                }
-            }
-            stats.mtp_accepted_tokens += emitted;
-            stats.mtp_draft_delivered += emitted.min(j);
-
-            seq.kv_len = old_kv_len + emitted;
-            if emitted < k1 && self.kv_pool.rollback_seq_len(seq.req.id, seq.kv_len) > 0 {
-                stats.rolled_back_kv_blocks = true;
-            }
-            super::vision_prefix::commit_decode_kv_prefix(
-                &mut self.kv_pool,
-                &self.prompt_keys,
-                self.hybrid_cache.is_some(),
-                seq,
-            );
-
-            if finished {
-                self.detok_states.remove(&seq.req.id);
-                finished_ids.push(seq.req.id);
-                stats.finished_seqs += 1;
-            } else {
-                seq.mtp_ready = true;
-                mtp_seq_slots[i] = seq.mtp_slot;
-                any_alive = true;
             }
         }
 

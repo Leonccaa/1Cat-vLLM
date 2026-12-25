@@ -13,12 +13,10 @@
 
 use std::sync::Arc;
 
-use super::hermes_xml::{
-    emit_assembled_xml_call, emit_param_key_prefix, emit_streamed_call_close, json_escape_contents,
-};
 use super::reasoning::partial_tag_overlap;
-use super::tool_schema::{ParamTypeHint, ToolParamSchemaIndex, format_xml_param_value};
-use super::tools::{ToolDelta, make_tool_call_id};
+use super::stream_kv::StreamingKvCallEmitter;
+use super::tool_schema::ToolParamSchemaIndex;
+use super::tools::ToolDelta;
 
 const TC_START: &str = "<tool_call>";
 const TC_END: &str = "</tool_call>";
@@ -48,20 +46,9 @@ enum Phase {
     Key,
     /// Key read, waiting for `<arg_value>`.
     AwaitValue(String),
-    /// Streaming a `String` parameter as JSON-escaped contents.
-    StringValue,
-    /// Holding a non-string value back until it closes.
-    BufferedValue { key: String, hint: ParamTypeHint },
-}
-
-#[derive(Default)]
-struct CallState {
-    name: String,
-    /// Set when the call streams incrementally; `None` for union/strict schemas, which are
-    /// assembled and validated as a whole at `</tool_call>`.
-    streamed_index: Option<usize>,
-    param_count: usize,
-    raw_params: Vec<(String, String)>,
+    /// Inside an active parameter value (streams strings live via `StreamingKvCallEmitter`
+    /// and buffers short non-string scalars until `</arg_value>` closes).
+    Value,
 }
 
 enum HeaderDecision {
@@ -86,7 +73,7 @@ pub(crate) struct GlmToolStreamParser {
     phase: Phase,
     buf: String,
     next_index: usize,
-    call: CallState,
+    call: Option<StreamingKvCallEmitter>,
 }
 
 impl GlmToolStreamParser {
@@ -96,7 +83,7 @@ impl GlmToolStreamParser {
             phase: Phase::Text,
             buf: String::new(),
             next_index: 0,
-            call: CallState::default(),
+            call: None,
         }
     }
 
@@ -115,7 +102,7 @@ impl GlmToolStreamParser {
     /// when only `</arg_value>` is missing before a final `</tool_call>`.
     pub(crate) fn finish(&mut self) -> Vec<ToolDelta> {
         let mut out = Vec::new();
-        if matches!(self.phase, Phase::StringValue | Phase::BufferedValue { .. }) {
+        if matches!(self.phase, Phase::Value) {
             self.salvage_missing_value_close(&mut out);
         }
         self.flush_pending_text(&mut out);
@@ -134,6 +121,7 @@ impl GlmToolStreamParser {
             out.push(ToolDelta::Text(std::mem::take(&mut self.buf)));
         }
         self.buf.clear();
+        self.call = None;
         self.phase = Phase::Text;
     }
 
@@ -144,8 +132,7 @@ impl GlmToolStreamParser {
             Phase::Between => self.step_between(out),
             Phase::Key => self.step_key(),
             Phase::AwaitValue(_) => self.step_await_value(out),
-            Phase::StringValue => self.step_string_value(out),
-            Phase::BufferedValue { .. } => self.step_buffered_value(out),
+            Phase::Value => self.step_value(out),
         }
     }
 
@@ -227,30 +214,12 @@ impl GlmToolStreamParser {
     }
 
     fn begin_call(&mut self, name: String, out: &mut Vec<ToolDelta>) {
-        let streamed = self
-            .schemas
-            .as_ref()
-            .is_none_or(|schemas| schemas.can_stream_xml_tool(&name));
-        let streamed_index = streamed.then(|| {
-            let index = self.next_index;
-            self.next_index += 1;
-            out.push(ToolDelta::Start {
-                index,
-                id: make_tool_call_id(),
-                name: name.clone(),
-            });
-            out.push(ToolDelta::ArgsDelta {
-                index,
-                delta: "{".to_string(),
-            });
-            index
-        });
-        self.call = CallState {
+        self.call = Some(StreamingKvCallEmitter::begin_xml(
             name,
-            streamed_index,
-            param_count: 0,
-            raw_params: Vec::new(),
-        };
+            self.schemas.as_deref(),
+            &mut self.next_index,
+            out,
+        ));
     }
 
     fn step_between(&mut self, out: &mut Vec<ToolDelta>) -> bool {
@@ -320,26 +289,21 @@ impl GlmToolStreamParser {
             return true;
         }
         self.buf.drain(..VAL_START.len());
-        let hint = self.schemas.as_ref().map_or(ParamTypeHint::Any, |schemas| {
-            schemas.param_hint(&self.call.name, &key)
-        });
-        match self.call.streamed_index {
-            Some(index) if hint == ParamTypeHint::String => {
-                emit_param_key_prefix(index, &mut self.call.param_count, &key, true, out);
-                self.phase = Phase::StringValue;
-            }
-            _ => self.phase = Phase::BufferedValue { key, hint },
+        if let Some(call) = self.call.as_mut() {
+            call.begin_param(key, None, self.schemas.as_deref(), out);
         }
+        self.phase = Phase::Value;
         true
     }
 
-    fn step_string_value(&mut self, out: &mut Vec<ToolDelta>) -> bool {
-        let Some(index) = self.call.streamed_index else {
+    fn step_value(&mut self, out: &mut Vec<ToolDelta>) -> bool {
+        let Some(call) = self.call.as_mut() else {
             return false;
         };
         match find_value_end(&self.buf) {
             ValueEnd::Found(pos) => {
-                self.emit_string_tail(index, &self.buf[..pos], true, out);
+                call.push_param_chunk(&self.buf[..pos], out);
+                call.end_param(out);
                 self.buf.drain(..pos + VAL_END.len());
                 self.phase = Phase::Between;
                 true
@@ -356,47 +320,12 @@ impl GlmToolStreamParser {
                     }
                 };
                 let emit = held.min(self.buf.find(TC_END).unwrap_or(self.buf.len()));
-                self.emit_string_tail(index, &self.buf[..emit], false, out);
-                self.buf.drain(..emit);
+                if emit > 0 {
+                    call.push_param_chunk(&self.buf[..emit], out);
+                    self.buf.drain(..emit);
+                }
                 false
             }
-        }
-    }
-
-    fn emit_string_tail(&self, index: usize, raw: &str, close: bool, out: &mut Vec<ToolDelta>) {
-        let mut delta = json_escape_contents(raw);
-        if close {
-            delta.push('"');
-        }
-        if !delta.is_empty() {
-            out.push(ToolDelta::ArgsDelta { index, delta });
-        }
-    }
-
-    fn step_buffered_value(&mut self, out: &mut Vec<ToolDelta>) -> bool {
-        let ValueEnd::Found(pos) = find_value_end(&self.buf) else {
-            return false;
-        };
-        let raw = self.buf[..pos].to_string();
-        self.buf.drain(..pos + VAL_END.len());
-        self.close_buffered_value(&raw, out);
-        true
-    }
-
-    fn close_buffered_value(&mut self, raw: &str, out: &mut Vec<ToolDelta>) {
-        let Phase::BufferedValue { key, hint } = std::mem::replace(&mut self.phase, Phase::Between)
-        else {
-            return;
-        };
-        match self.call.streamed_index {
-            Some(index) => {
-                emit_param_key_prefix(index, &mut self.call.param_count, &key, false, out);
-                out.push(ToolDelta::ArgsDelta {
-                    index,
-                    delta: format_xml_param_value(raw, hint),
-                });
-            }
-            None => self.call.raw_params.push((key, raw.to_string())),
         }
     }
 
@@ -408,32 +337,17 @@ impl GlmToolStreamParser {
         };
         let raw = self.buf[..raw_len].to_string();
         self.buf.clear();
-        match self.phase {
-            Phase::StringValue => {
-                if let Some(index) = self.call.streamed_index {
-                    self.emit_string_tail(index, &raw, true, out);
-                }
-                self.phase = Phase::Between;
-            }
-            _ => self.close_buffered_value(&raw, out),
+        if let Some(call) = self.call.as_mut() {
+            call.push_param_chunk(&raw, out);
+            call.end_param(out);
         }
         self.complete_call(out);
         self.phase = Phase::Text;
     }
 
     fn complete_call(&mut self, out: &mut Vec<ToolDelta>) {
-        let call = std::mem::take(&mut self.call);
-        match call.streamed_index {
-            Some(index) => emit_streamed_call_close(index, out),
-            None => {
-                emit_assembled_xml_call(
-                    call.name,
-                    &call.raw_params,
-                    self.schemas.as_deref(),
-                    &mut self.next_index,
-                    out,
-                );
-            }
+        if let Some(call) = self.call.take() {
+            call.finish_call(self.schemas.as_deref(), &mut self.next_index, out);
         }
     }
 }

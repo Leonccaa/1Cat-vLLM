@@ -4,11 +4,13 @@
 #include "runtime/internal.hpp"
 
 #include <algorithm>
+#include <chrono>
 #include <cstdint>
 #include <map>
 #include <memory>
 #include <mutex>
 #include <new>
+#include <thread>
 #include <unordered_map>
 
 namespace {
@@ -21,6 +23,40 @@ constexpr bool is_power_of_two(size_t x) noexcept {
 
 constexpr size_t align_up(size_t val, size_t alignment) noexcept {
   return (val + (alignment - 1)) & ~(alignment - 1);
+}
+
+// The driver ends a copy to ordinary (pageable) memory inside the call and
+// holds a lock until then, which cudaMalloc and cudaFree need as well: for the
+// same GPU, and with some drivers (seen on 575.57.08) for every GPU of the
+// process. If the stream still waits for a peer's half of an exchange, and the
+// peer's thread has yet to allocate before it can send it, both wait for ever.
+// So such a copy starts only when the stream has nothing left to wait for, and
+// the waiting is done out here. A copy to page-locked memory doesn't wait in
+// the call, and one that is being recorded doesn't run yet.
+cudaError_t wait_before_copy_to_host(const void* dst_host,
+                                     cudaStream_t stream) {
+  cudaStreamCaptureStatus capture = cudaStreamCaptureStatusNone;
+  cudaError_t err = cudaStreamIsCapturing(stream, &capture);
+  if (err != cudaSuccess || capture != cudaStreamCaptureStatusNone) {
+    return err;
+  }
+  cudaPointerAttributes host{};
+  err = cudaPointerGetAttributes(&host, dst_host);
+  if (err != cudaSuccess || host.type != cudaMemoryTypeUnregistered) {
+    return err;
+  }
+  using Clock = std::chrono::steady_clock;
+  const Clock::time_point start = Clock::now();
+  while ((err = cudaStreamQuery(stream)) == cudaErrorNotReady) {
+    // A round ends within this time. What takes longer can wait a little more
+    // for the sake of the CPU.
+    if (Clock::now() - start < std::chrono::milliseconds(20)) {
+      std::this_thread::yield();
+    } else {
+      std::this_thread::sleep_for(std::chrono::microseconds(50));
+    }
+  }
+  return err;
 }
 
 struct LiveBlock {
@@ -156,9 +192,10 @@ OnecatStatus onecat_memcpy_d2h_async(void* dst_host, const void* src_dev,
   }
   onecat::detail::ScopedDevice sd(onecat::detail::unwrap_stream_device(stream));
   ONECAT_CUDA_CHECK(sd.err);
-  ONECAT_CUDA_CHECK(cudaMemcpyAsync(dst_host, src_dev, nbytes,
-                                    cudaMemcpyDeviceToHost,
-                                    onecat::detail::unwrap_stream(stream)));
+  cudaStream_t cs = onecat::detail::unwrap_stream(stream);
+  ONECAT_CUDA_CHECK(wait_before_copy_to_host(dst_host, cs));
+  ONECAT_CUDA_CHECK(
+      cudaMemcpyAsync(dst_host, src_dev, nbytes, cudaMemcpyDeviceToHost, cs));
   return ONECAT_OK;
 }
 

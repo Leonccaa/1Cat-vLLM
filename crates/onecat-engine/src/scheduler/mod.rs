@@ -7,6 +7,7 @@
 mod adaptive_spec;
 mod batch;
 mod commit;
+mod decode_snapshot;
 mod detokenizer;
 mod dp_commit;
 pub mod dp_coordinator;
@@ -134,6 +135,8 @@ pub(super) struct ActiveSequence {
     pub(super) penalty_counts: HashMap<i32, i32>,
     /// Most recent sampled token's optional logprob metadata (used by PD Prefill handoff).
     pub(super) last_logprob: Option<crate::request::TokenLogprobInfo>,
+    /// Private rolling decode-frontier checkpoint slot for recurrent hybrid models.
+    decode_checkpoint: Option<decode_snapshot::DecodeCheckpointState>,
 }
 
 impl ActiveSequence {
@@ -282,10 +285,15 @@ pub struct ContinuousScheduler {
     pub(super) pending_released_gdn_slots: Vec<i32>,
     /// Window snapshots at the end of answers (`tail_snapshot.rs`).
     pub(super) tail_snapshots: bool,
+    /// Rolling block-aligned decode-frontier checkpoints for recurrent hybrid models (`decode_snapshot.rs`).
+    pub(super) decode_frontier_checkpoints: bool,
     /// Tokens a prompt pass may run past a checkpoint it saves on the way (`split_save`); 0 = never.
     pub(super) split_saves: usize,
     pub(super) pending_tail_saves: Vec<(i32, i32, i32)>,
     pub(super) pending_tail_save_pins: Vec<(i32, u64, bool)>,
+    /// Active source slots `(src_slot, dst_prefix_slot, call_runner_release)` held until their
+    /// queued `pending_tail_saves` copy executes on GPU.
+    pub(super) pending_decode_src_recycles: Vec<(i32, i32, bool)>,
     /// Rolled-back L1 prefix GDN slots whose previous owner still has an in-flight evict/demote
     /// DMA op pending; recycled after the next GPU step finishes those evicts/demotes.
     pub(super) deferred_gdn_slot_recycles: Vec<i32>,
@@ -370,9 +378,11 @@ impl ContinuousScheduler {
             free_gdn_slots,
             pending_released_gdn_slots: Vec::new(),
             tail_snapshots: false,
+            decode_frontier_checkpoints: false,
             split_saves: 0,
             pending_tail_saves: Vec::new(),
             pending_tail_save_pins: Vec::new(),
+            pending_decode_src_recycles: Vec::new(),
             deferred_gdn_slot_recycles: Vec::new(),
             pending_hicache_prefetch: Vec::new(),
             free_mtp_slots,
@@ -1214,6 +1224,7 @@ impl ContinuousScheduler {
                 all_tokens,
                 penalty_counts,
                 last_logprob: None,
+                decode_checkpoint: None,
             });
         }
 

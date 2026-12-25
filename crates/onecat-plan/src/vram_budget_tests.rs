@@ -566,7 +566,7 @@ fn qwen4_budget_syncs_tq4_nc_dflash2_int8_and_sliding_ring() {
     let mut model = flash_next_model_cfg();
     model.has_dflash2 = true;
 
-    // 1. NVLink + Mini-PD enabled on 108-SM card -> DFlash2 INT8 under TQ4-NC (79,872 B/block).
+    // 1. NVLink + opt-in Mini-PD enabled on 108-SM card -> DFlash2 INT8 under TQ4-NC (79,872 B/block).
     let mut hw_nv = v100_ecc_on_32gb(4);
     hw_nv.iter_mut().for_each(|d| d.sm_count = 108);
     let cfg_nv = EngineConfig {
@@ -578,7 +578,13 @@ fn qwen4_budget_syncs_tq4_nc_dflash2_int8_and_sliding_ring() {
         mtp_steps: 7,
         ..EngineConfig::default()
     };
-    let plan_nv = SM70ExecutionPlan::resolve(&cfg_nv, &hw_nv, &model).unwrap();
+    let lane_on = crate::SchedulerPolicyConfig {
+        prefill_lane: true,
+        ..Default::default()
+    };
+    let plan_nv =
+        SM70ExecutionPlan::resolve_with_scheduler_config(&cfg_nv, &hw_nv, &model, true, lane_on)
+            .unwrap();
     assert!(plan_nv.prefill_lane.enabled);
     assert_eq!(plan_nv.vram.kv_block_bytes, 79_872);
 
@@ -676,6 +682,7 @@ fn compact_lane_reclaims_kv_without_changing_main_chunk_or_topology() {
     };
     let resolve = |hw: &[DeviceInfo], compact_prefill_lane| {
         let scheduler = crate::SchedulerPolicyConfig {
+            prefill_lane: true,
             compact_prefill_lane,
             ..Default::default()
         };
@@ -777,17 +784,16 @@ fn sharded_index_frees_kv_blocks_and_never_shares_host_copies() {
 
 #[test]
 fn sharded_index_needs_a_qsa_model() {
-    let hw = v100_ecc_on_32gb(4);
+    let (hw, model) = (v100_ecc_on_32gb(4), qwen35_27b_nvfp4_cfg());
     let cfg = EngineConfig {
         tp_size: 4,
-        ..EngineConfig::default()
+        ..Default::default()
     };
-    let scheduler = crate::SchedulerPolicyConfig {
+    let sched = crate::SchedulerPolicyConfig {
         qsa_index: QsaIndexMode::ShardedFp16,
         ..Default::default()
     };
-    let model = qwen35_27b_nvfp4_cfg();
-    let err = SM70ExecutionPlan::resolve_with_scheduler_config(&cfg, &hw, &model, true, scheduler)
+    let err = SM70ExecutionPlan::resolve_with_scheduler_config(&cfg, &hw, &model, true, sched)
         .unwrap_err()
         .to_string();
     assert!(err.contains("QSA indexer"), "{err}");

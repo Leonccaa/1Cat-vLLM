@@ -68,6 +68,7 @@ fn mock_wake_report(rank: usize) -> RankInitReport {
         prefix_hicache_bytes_per_rank: 0,
         l2_state_slots: 0,
         max_rows_after_saved_state: None,
+        supports_decode_frontier_checkpoints: false,
         supports_embeddings: true,
         has_vision_tower: false,
     }

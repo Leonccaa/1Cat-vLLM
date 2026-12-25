@@ -331,13 +331,24 @@ fn resolves_tp4_dcp4_mxfp4_nvfp4_mtp3_minipd_and_kv_codecs() {
         plan.kernels.attention,
         "flash_v100_paged_sm70 + dsa_sparse_nope_dcp"
     );
-    assert!(plan.prefill_lane.enabled);
-    assert_eq!(plan.prefill_lane.chunk_full, 4096);
-    assert_eq!(plan.prefill_lane.chunk_restricted, 2048);
-    assert_eq!(plan.prefill_lane.restricted_sms, 48);
-    assert_eq!(plan.prefill_lane.decode_reserved_sms(), 32);
+    assert!(!plan.prefill_lane.enabled);
     assert_eq!(plan.vram.kv_block_bytes, 41_760);
     assert!(plan.manifest_string().contains("DCP=4"));
+
+    // Opt-in Same-GPU Mini-PD (--prefill-lane) resolves the 48/32 SM partition and 2048/4096 chunks.
+    let lane_sched = crate::SchedulerPolicyConfig {
+        prefill_lane: true,
+        ..Default::default()
+    };
+    let lane_plan =
+        SM70ExecutionPlan::resolve_with_scheduler_config(&auto_cfg, &hw4, &mxfp4, true, lane_sched)
+            .unwrap();
+    assert!(lane_plan.prefill_lane.enabled);
+    assert_eq!(lane_plan.prefill_lane.chunk_full, 4096);
+    assert_eq!(lane_plan.prefill_lane.chunk_restricted, 2048);
+    assert_eq!(lane_plan.prefill_lane.restricted_sms, 48);
+    assert_eq!(lane_plan.prefill_lane.decode_reserved_sms(), 32);
+    assert!(plan.vram.num_kv_blocks > lane_plan.vram.num_kv_blocks);
 
     // Explicit DCP=1 yields exact 4x KV block bytes; supported KV codecs scale strictly.
     let nodcp = SM70ExecutionPlan::resolve_with_dcp(&auto_cfg, &hw4, &mxfp4, false).unwrap();
@@ -511,7 +522,7 @@ fn budgets_realistic_4x32gb_and_4x16gb_vram_and_exact_kv_indexer_bytes() {
         disabled
             .disabled_reason
             .as_deref()
-            .is_some_and(|r| r.contains("--no-prefill-lane"))
+            .is_some_and(|r| r.contains("--prefill-lane"))
     );
 
     let cfg_cap1024 = EngineConfig {

@@ -300,6 +300,11 @@ impl ModelRunner for Qwen35DenseRank {
         self.shared.gdn_pool.save_prefix_states(copies, stream)
     }
 
+    #[inline]
+    fn supports_decode_frontier_checkpoints(&self) -> bool {
+        !self.shared.gdn_pool.verify_replay_enabled()
+    }
+
     fn release_gdn_slots(&mut self, slots: &[i32]) {
         self.shared.gdn_pool.release_slots_shared(slots);
     }

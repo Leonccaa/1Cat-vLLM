@@ -283,6 +283,11 @@ impl ModelRunner for Mistral5Rank {
         self.shared.gdn_pool.save_prefix_states(copies, stream)
     }
 
+    #[inline]
+    fn supports_decode_frontier_checkpoints(&self) -> bool {
+        !self.shared.gdn_pool.verify_replay_enabled()
+    }
+
     fn plan_split_save(
         &mut self,
         slots: [i32; 2],

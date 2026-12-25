@@ -430,6 +430,13 @@ impl ModelRunner for Qwen4MoeRank {
         self.save_gdn_states_impl(copies, stream)
     }
 
+    #[inline]
+    fn supports_decode_frontier_checkpoints(&self) -> bool {
+        !self.shared.gdn_pool.verify_replay_enabled()
+            && self.dflash2.as_ref().is_none_or(|df| df.ring.is_none())
+            && self.mtp.is_none()
+    }
+
     fn plan_split_save(
         &mut self,
         slots: [i32; 2],

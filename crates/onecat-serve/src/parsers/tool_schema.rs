@@ -10,7 +10,7 @@ use serde_json::{Map, Value, json};
 #[path = "tool_schema_eval.rs"]
 mod eval;
 
-use self::eval::{resolve_local_ref, resolve_union_call_args};
+use self::eval::{collect_named_tools, resolve_local_ref, resolve_union_call_args};
 
 /// Non-string JSON type bitmask for [`ParamTypeHint::Json`].
 pub const JSON_TYPE_BOOL: u8 = 1 << 0;
@@ -137,17 +137,8 @@ impl ToolParamSchemaIndex {
     pub fn from_raw_tools(tools: Option<&[Value]>) -> Option<Arc<Self>> {
         let tools = tools?;
         let mut index = Self::default();
-        for tool in tools {
-            let fn_obj = tool.get("function").unwrap_or(tool);
-            let Some(name) = fn_obj
-                .get("name")
-                .and_then(Value::as_str)
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-            else {
-                continue;
-            };
-            index.tool_names.insert(name.to_string());
+        for (name, tool, fn_obj) in collect_named_tools(tools) {
+            index.tool_names.insert(name.clone());
             let Some(root_schema) = fn_obj
                 .get("parameters")
                 .or_else(|| fn_obj.get("input_schema"))
@@ -187,7 +178,7 @@ impl ToolParamSchemaIndex {
                 None
             };
             index.tools.insert(
-                name.to_string(),
+                name,
                 ToolSchemaEntry {
                     flat_hints,
                     union,
@@ -207,6 +198,11 @@ impl ToolParamSchemaIndex {
     /// Returns `true` when `tool_name` was declared in the request's tool list.
     pub fn contains_tool(&self, tool_name: &str) -> bool {
         self.tool_names.contains(tool_name)
+    }
+
+    /// Returns `true` when any declared tool name starts with `prefix`.
+    pub fn has_tool_with_prefix(&self, prefix: &str) -> bool {
+        self.tool_names.iter().any(|n| n.starts_with(prefix))
     }
 
     pub(crate) fn declared_param_names(&self, tool_name: &str) -> Option<Vec<String>> {
@@ -232,9 +228,9 @@ impl ToolParamSchemaIndex {
             .is_none_or(|allowed| allowed.contains(param_name))
     }
 
-    /// Returns `true` when `tool_name` can stream XML parameters incrementally without full-call
+    /// Returns `true` when `tool_name` can stream parameters incrementally without full-call
     /// union branch selection or strict whole-object rejection.
-    pub(crate) fn can_stream_xml_tool(&self, tool_name: &str) -> bool {
+    pub(crate) fn can_stream_tool(&self, tool_name: &str) -> bool {
         self.tools
             .get(tool_name)
             .is_none_or(|entry| entry.union.is_none() && !entry.strict)

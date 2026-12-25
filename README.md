@@ -178,8 +178,14 @@ Check that `doctor` reports `lib1cat_sm86.so`. Keep using the `onecat` binary fr
 
 ## Development updates
 
+The [2.0.1 release notes](RELEASE.md) and [CHANGELOG](CHANGELOG.md) document the `2.0.1` changes on `main` since `v2.0.0` (150+ commits). The install commands above download the **v2.0.0 release** until `v2.0.1` prebuilt assets are published.
+
 - **SM86** · The [runtime backend loader](https://github.com/1CatAI/1CatRT/pull/2060) is on `main`. [Attention optimizations](https://github.com/1CatAI/1CatRT/pull/2088) cut 256K prefill time for Qwen4-35B-A3B FP8 on two RTX 3090s from **27.39 s to 23.08 s**.
-- **SM70** · The [2.0.1 development snapshot](https://github.com/1CatAI/1CatRT/blob/651a55f5cdd95c78b13f4ad3e6e8a390ddc46fae/RELEASE.md) adds Mistral 5 Nano (95B-A7B, MXFP4), Muse-Glimmer 1.5 (30B, NVFP4 / BF16) and two-node PP2 × TP8 for DeepSeek-V4.1. It also improves memory management on 16 GB V100s and PCIe peer transfers.
+- **Models & Multi-Node.** Adds Mistral 5 Nano (95B-A7B MXFP4 + Pixtral vision), Muse-Glimmer 1.5 (30B NVFP4/BF16 + Vision + DFlash2 + 1M FP16 SWA ring), native MiniMax H3 Image & Ref2VA on SM70, DeepSeek-V4.1 `PP2 × TP8` / `PP3`, and the orthogonal `csrc/core` + `csrc/sm70` + `csrc/sm86` plugin backend.
+- **Throughput & Scheduling.** Compiled-graph DPxEP (ABI `20400`) + lockstep scheduler, TinyLFU HiCache + L1/L2 prefix state tiering, rolling decode-frontier prefix checkpoints, Mini-PD default-off (`--prefill-lane` opt-in), and +11% to +49% 24-stream decode / -37% to -98% 24-agent TTFT speedups on 4× V100.
+- **Agent UX & Reliability.** Unified $O(n)$ incremental typewriter tool-call streaming across all parser dialects (`/v1/chat/completions`, `/v1/messages`, `/v1/responses`), 575.x driver TP2 boot deadlock fix (`#2187`), 16 GB V100 fixed-point VRAM budgeting, PCIe P2P + CUDA-Graph unlock, and Muse-Glimmer / Mistral tool-call hardening.
+
+**Keep `onecat` and `lib1cat_sm70.so` together.** The v2.0.0 release uses C ABI `20302`. `2.0.1` on `main` uses [`20400`](csrc/core/include/onecat/types.h#L16). The two pairs are incompatible.
 
 ## Hardware demos
 

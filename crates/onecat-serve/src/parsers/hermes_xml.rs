@@ -3,12 +3,12 @@
 // 1Cat-vLLM 2.3.0 — Qwen3.5 / Qwen4 XML `<function=...><parameter=...>...</parameter></function>`
 // parameter-boundary scanner and incremental streaming call assembler (#1926).
 
-use serde_json::Value;
-
 use super::reasoning::partial_tag_overlap;
-use super::tool_schema::{
-    ParamTypeHint, ToolParamSchemaIndex, format_flat_xml_params, format_xml_param_value,
+use super::stream_kv::{
+    definitely_plain_string, emit_assembled_xml_call, emit_param_key_prefix,
+    emit_streamed_call_close, json_escape_contents,
 };
+use super::tool_schema::{ParamTypeHint, ToolParamSchemaIndex, format_xml_param_value};
 use super::tools::{ToolDelta, make_tool_call_id};
 
 pub(super) const TC_END: &str = "</tool_call>";
@@ -62,92 +62,6 @@ fn is_valid_xml_param_name(name: &str) -> bool {
 
 fn is_proper_prefix(s: &str, tag: &str) -> bool {
     s.len() < tag.len() && tag.starts_with(s)
-}
-
-/// Appends RFC 8259 JSON-escaped string contents (without outer quotes) into `out`.
-pub(super) fn json_escape_contents(s: &str) -> String {
-    let mut out = String::with_capacity(s.len());
-    for ch in s.chars() {
-        match ch {
-            '"' => out.push_str("\\\""),
-            '\\' => out.push_str("\\\\"),
-            '\n' => out.push_str("\\n"),
-            '\r' => out.push_str("\\r"),
-            '\t' => out.push_str("\\t"),
-            '\u{08}' => out.push_str("\\b"),
-            '\u{0C}' => out.push_str("\\f"),
-            c if (c as u32) < 0x20 => {
-                use std::fmt::Write as _;
-                let _ = write!(out, "\\u{:04x}", c as u32);
-            }
-            c => out.push(c),
-        }
-    }
-    out
-}
-
-/// Returns `true` when `s` cannot possibly parse as a non-string JSON literal/object/array,
-/// allowing untyped (`ParamTypeHint::Any`) XML parameters to stream immediately as JSON strings.
-fn definitely_plain_string(s: &str) -> bool {
-    let trimmed = s.trim_start();
-    let Some(&first) = trimmed.as_bytes().first() else {
-        return false;
-    };
-    match first {
-        b'{' | b'[' | b'"' => false,
-        b't' => !("true".starts_with(trimmed) || is_keyword_followed_by_ws(trimmed, "true")),
-        b'T' => {
-            !("True".starts_with(trimmed)
-                || "TRUE".starts_with(trimmed)
-                || is_keyword_followed_by_ws(trimmed, "True")
-                || is_keyword_followed_by_ws(trimmed, "TRUE"))
-        }
-        b'f' => !("false".starts_with(trimmed) || is_keyword_followed_by_ws(trimmed, "false")),
-        b'F' => {
-            !("False".starts_with(trimmed)
-                || "FALSE".starts_with(trimmed)
-                || is_keyword_followed_by_ws(trimmed, "False")
-                || is_keyword_followed_by_ws(trimmed, "FALSE"))
-        }
-        b'n' => !("null".starts_with(trimmed) || is_keyword_followed_by_ws(trimmed, "null")),
-        b'N' => {
-            !("None".starts_with(trimmed)
-                || "NULL".starts_with(trimmed)
-                || is_keyword_followed_by_ws(trimmed, "None")
-                || is_keyword_followed_by_ws(trimmed, "NULL"))
-        }
-        b'-' | b'0'..=b'9' => !trimmed.bytes().all(|b| {
-            b.is_ascii_digit()
-                || matches!(
-                    b,
-                    b'-' | b'+' | b'.' | b'e' | b'E' | b' ' | b'\t' | b'\r' | b'\n'
-                )
-        }),
-        _ => true,
-    }
-}
-
-fn is_keyword_followed_by_ws(s: &str, kw: &str) -> bool {
-    s.strip_prefix(kw)
-        .is_some_and(|rest| rest.bytes().all(|b| b.is_ascii_whitespace()))
-}
-
-pub(super) fn emit_param_key_prefix(
-    index: usize,
-    param_count: &mut usize,
-    param_name: &str,
-    open_quote: bool,
-    out: &mut Vec<ToolDelta>,
-) {
-    let mut delta = String::with_capacity(param_name.len() + 5);
-    if *param_count > 0 {
-        delta.push(',');
-    }
-    *param_count += 1;
-    delta.push('"');
-    delta.push_str(&json_escape_contents(param_name));
-    delta.push_str(if open_quote { "\":\"" } else { "\":" });
-    out.push(ToolDelta::ArgsDelta { index, delta });
 }
 
 /// Scans `val_slice` (immediately after `<parameter=NAME>`) for the structural closing
@@ -266,50 +180,6 @@ pub(super) fn find_xml_close_tag_with_schema(
     None
 }
 
-/// Closes a call whose arguments were streamed: the closing brace and `Complete`.
-pub(super) fn emit_streamed_call_close(index: usize, out: &mut Vec<ToolDelta>) {
-    out.push(ToolDelta::ArgsDelta {
-        index,
-        delta: "}".to_string(),
-    });
-    out.push(ToolDelta::Complete { index });
-}
-
-/// Emits a call that was collected whole: formats `raw_params` against the tool's schema
-/// (union and strict schemas included) and emits Start, arguments and Complete when the result
-/// is valid JSON. Returns whether a call was emitted.
-pub(super) fn emit_assembled_xml_call(
-    name: String,
-    raw_params: &[(String, String)],
-    tool_schemas: Option<&ToolParamSchemaIndex>,
-    next_index: &mut usize,
-    out: &mut Vec<ToolDelta>,
-) -> bool {
-    if name.is_empty() {
-        return false;
-    }
-    let args = match tool_schemas {
-        Some(idx) => match idx.format_xml_call_args(&name, raw_params) {
-            Ok(a) => a,
-            Err(_) => return false,
-        },
-        None => format_flat_xml_params(raw_params, |_| ParamTypeHint::Any),
-    };
-    if serde_json::from_str::<Value>(&args).is_err() {
-        return false;
-    }
-    let index = *next_index;
-    *next_index += 1;
-    out.push(ToolDelta::Start {
-        index,
-        id: make_tool_call_id(),
-        name,
-    });
-    out.push(ToolDelta::ArgsDelta { index, delta: args });
-    out.push(ToolDelta::Complete { index });
-    true
-}
-
 pub(super) fn emit_completed_xml_call(
     xml: &mut XmlCallState,
     next_index: &mut usize,
@@ -378,7 +248,7 @@ pub(super) fn step_xml_slice(
             xml.active_param = None;
             xml.streamed_param_count = 0;
             let can_stream = !xml.tool_name.is_empty()
-                && tool_schemas.is_none_or(|idx| idx.can_stream_xml_tool(&xml.tool_name));
+                && tool_schemas.is_none_or(|idx| idx.can_stream_tool(&xml.tool_name));
             if can_stream {
                 let idx = *next_index;
                 *next_index += 1;

@@ -32,7 +32,10 @@ impl LanePolicy {
         let mut plan = resolve(&cfg);
         if !self.enabled {
             if config.pp_size <= 1 {
-                plan.disable("--no-prefill-lane: every prompt is prefilled on the main stream");
+                plan.disable(
+                    "disabled by default (pass --prefill-lane to opt in); \
+                     every prompt is prefilled on the main stream",
+                );
             }
             return plan;
         }

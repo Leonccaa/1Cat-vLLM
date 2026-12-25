@@ -1,22 +1,41 @@
 // SPDX-License-Identifier: LicenseRef-MITNC-1.0
 // Copyright (c) 2025-2026 1CatAI and contributors
-// 1Cat-vLLM 2.2.1 — Streaming Gemma 4 tool-call parser (`<|tool_call>call:name{...}<tool_call|>`).
+// 1Cat-vLLM 2.3.1 — Streaming O(n) Gemma 4 tool-call parser
+// (`<|tool_call>call:name{key:<|"|>val<|"|>,n:3,ok:True}<tool_call|>`).
+//
+// Streams `<|"|>...<|"|>` and `"..."` string parameters live as RFC 8259 JSON `ArgsDelta`s,
+// preserves `normalize_and_validate_json_args` coercion on non-string schema fields, and
+// buffers `strict: true` / union calls atomically before emitting `Start`.
+//
+// Zero unsafe. Zero production `.unwrap()/.expect()`.
 
-use std::fmt::Write as _;
 use std::sync::Arc;
 
+use serde_json::Value;
+
 use super::reasoning::partial_tag_overlap;
+use super::stream_kv::{coalesce_tool_deltas, push_json_escaped_char};
 use super::tool_schema::ToolParamSchemaIndex;
 use super::tools::{ToolDelta, make_tool_call_id};
 
+#[path = "gemma4_stream.rs"]
+mod stream;
+use stream::{G4Step, Gemma4StreamObj};
+
 const OPEN_TAG: &str = "<|tool_call>";
 const CLOSE_TAG: &str = "<tool_call|>";
-const ESCAPE_QUOTE: &str = "<|\"|>";
+pub(super) const ESCAPE_QUOTE: &str = "<|\"|>";
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum State {
     Outside,
-    Inside,
+    /// Inside `<|tool_call>`, awaiting `call:NAME{` header or non-call prose.
+    InHeader,
+    /// Incrementally streaming `NAME`'s `{...}` payload as RFC 8259 JSON deltas.
+    Streaming(Box<Gemma4StreamObj>),
+    /// Root `{...}` completed; waiting for `<tool_call|>` terminator.
+    AfterStream,
+    /// Buffered path for `strict: true` / union schemas, non-`call:` prose, or pre-start fallback.
+    Buffered,
 }
 
 /// Streaming parser for Gemma 4 native `<|tool_call>call:NAME{k:<|"|>v<|"|>}<tool_call|>` blocks.
@@ -52,7 +71,7 @@ impl Gemma4ToolStreamParser {
     }
 
     pub(crate) fn has_in_flight_tool_call(&self) -> bool {
-        self.state == State::Inside
+        !matches!(self.state, State::Outside | State::AfterStream)
     }
 
     pub(crate) fn push(&mut self, delta: &str) -> Vec<ToolDelta> {
@@ -62,85 +81,188 @@ impl Gemma4ToolStreamParser {
         self.buf.push_str(delta);
         let mut out = Vec::new();
         loop {
-            match self.state {
+            let state = std::mem::replace(&mut self.state, State::Outside);
+            match state {
                 State::Outside => {
                     if let Some(pos) = self.buf.find(OPEN_TAG) {
                         if pos > 0 {
                             out.push(ToolDelta::Text(self.buf[..pos].to_string()));
                         }
                         self.buf.drain(..pos + OPEN_TAG.len());
-                        self.state = State::Inside;
-                    } else {
-                        let keep = partial_tag_overlap(&self.buf, OPEN_TAG);
-                        let emit = self.buf.len() - keep;
-                        if emit > 0 {
-                            out.push(ToolDelta::Text(self.buf[..emit].to_string()));
-                            self.buf.drain(..emit);
-                        }
+                        self.state = State::InHeader;
+                        continue;
+                    }
+                    let keep = partial_tag_overlap(&self.buf, OPEN_TAG);
+                    let emit = self.buf.len() - keep;
+                    if emit > 0 {
+                        out.push(ToolDelta::Text(self.buf[..emit].to_string()));
+                        self.buf.drain(..emit);
+                    }
+                    self.state = State::Outside;
+                    break;
+                }
+                State::InHeader => {
+                    if !self.step_header() {
                         break;
                     }
+                    continue;
                 }
-                State::Inside => {
+                State::Streaming(mut obj) => {
+                    match obj.push(
+                        &mut self.buf,
+                        self.tool_schemas.as_deref(),
+                        &mut self.next_index,
+                        &mut out,
+                    ) {
+                        G4Step::NeedMore => {
+                            self.state = State::Streaming(obj);
+                            break;
+                        }
+                        G4Step::Completed => {
+                            self.state = State::AfterStream;
+                            continue;
+                        }
+                        G4Step::FallbackToBuffered(raw_prefix) => {
+                            self.buf.insert_str(0, &raw_prefix);
+                            self.state = State::Buffered;
+                            continue;
+                        }
+                        G4Step::Aborted => {
+                            self.state = State::AfterStream;
+                            continue;
+                        }
+                    }
+                }
+                State::AfterStream => {
+                    if let Some(pos) = find_gemma4_close_tag(&self.buf) {
+                        self.buf.drain(..pos + CLOSE_TAG.len());
+                        self.state = State::Outside;
+                        continue;
+                    }
+                    let keep = partial_tag_overlap(&self.buf, CLOSE_TAG);
+                    let drop_len = self.buf.len() - keep;
+                    if drop_len > 0 {
+                        self.buf.drain(..drop_len);
+                    }
+                    self.state = State::AfterStream;
+                    break;
+                }
+                State::Buffered => {
                     if let Some(pos) = find_gemma4_close_tag(&self.buf) {
                         let payload = self.buf[..pos].trim().to_string();
                         self.buf.drain(..pos + CLOSE_TAG.len());
                         self.state = State::Outside;
-                        if let Some((name, args_json)) = self.parse_call_checked(&payload) {
-                            let index = self.next_index;
-                            self.next_index += 1;
-                            out.push(ToolDelta::Start {
-                                index,
-                                id: make_tool_call_id(),
-                                name,
-                            });
-                            out.push(ToolDelta::ArgsDelta {
-                                index,
-                                delta: args_json,
-                            });
-                            out.push(ToolDelta::Complete { index });
-                        } else if !payload.is_empty() && !payload.starts_with("call:") {
-                            out.push(ToolDelta::Text(format!("{OPEN_TAG}{payload}{CLOSE_TAG}")));
-                        }
-                    } else {
-                        break;
+                        self.emit_buffered_payload(&payload, &mut out);
+                        continue;
                     }
+                    self.state = State::Buffered;
+                    break;
                 }
             }
         }
-        out
+        coalesce_tool_deltas(out)
+    }
+
+    fn step_header(&mut self) -> bool {
+        let trimmed = self.buf.trim_start();
+        if trimmed.is_empty() {
+            self.state = State::InHeader;
+            return false;
+        }
+        if !trimmed.starts_with("call:") {
+            if "call:".starts_with(trimmed) {
+                self.state = State::InHeader;
+                return false;
+            }
+            self.state = State::Buffered;
+            return true;
+        }
+        let ws = self.buf.len() - trimmed.len();
+        let after_call = &trimmed["call:".len()..];
+        let close_pos = after_call.find(CLOSE_TAG);
+        let brace_pos = after_call.find('{');
+        match (brace_pos, close_pos) {
+            (Some(bp), cp) if cp.is_none_or(|c| bp < c) => {
+                let name = after_call[..bp].trim().to_string();
+                if name.is_empty() {
+                    self.state = State::Buffered;
+                    return true;
+                }
+                let can_stream = self
+                    .tool_schemas
+                    .as_ref()
+                    .is_none_or(|s| s.can_stream_tool(&name));
+                if !can_stream {
+                    self.state = State::Buffered;
+                    return true;
+                }
+                let prefix_len = ws + "call:".len() + bp + 1;
+                let raw_prefix = self.buf[..prefix_len].to_string();
+                self.buf.drain(..prefix_len);
+                self.state = State::Streaming(Box::new(Gemma4StreamObj::new(name, raw_prefix)));
+                true
+            }
+            (_, Some(_)) | (Some(_), None) => {
+                self.state = State::Buffered;
+                true
+            }
+            (None, None) => {
+                self.state = State::InHeader;
+                false
+            }
+        }
+    }
+
+    fn emit_buffered_payload(&mut self, payload: &str, out: &mut Vec<ToolDelta>) {
+        if let Some((name, args_json)) = self.parse_call_checked(payload) {
+            let index = self.next_index;
+            self.next_index += 1;
+            out.push(ToolDelta::Start {
+                index,
+                id: make_tool_call_id(),
+                name,
+            });
+            out.push(ToolDelta::ArgsDelta {
+                index,
+                delta: args_json,
+            });
+            out.push(ToolDelta::Complete { index });
+        } else if !payload.is_empty() && !payload.starts_with("call:") {
+            out.push(ToolDelta::Text(format!("{OPEN_TAG}{payload}{CLOSE_TAG}")));
+        }
     }
 
     pub(crate) fn finish(&mut self) -> Vec<ToolDelta> {
         if self.buf.is_empty() {
+            self.state = State::Outside;
             return Vec::new();
         }
         let rem = std::mem::take(&mut self.buf);
-        match self.state {
+        let prev = std::mem::replace(&mut self.state, State::Outside);
+        match prev {
             State::Outside => vec![ToolDelta::Text(rem)],
-            State::Inside => {
-                self.state = State::Outside;
+            State::InHeader | State::Buffered => {
                 let trimmed = rem.trim();
+                let mut out = Vec::new();
                 if let Some((name, args_json)) = self.parse_call_checked(trimmed) {
                     let index = self.next_index;
                     self.next_index += 1;
-                    vec![
-                        ToolDelta::Start {
-                            index,
-                            id: make_tool_call_id(),
-                            name,
-                        },
-                        ToolDelta::ArgsDelta {
-                            index,
-                            delta: args_json,
-                        },
-                        ToolDelta::Complete { index },
-                    ]
-                } else if trimmed.starts_with("call:") {
-                    Vec::new()
-                } else {
-                    vec![ToolDelta::Text(format!("{OPEN_TAG}{rem}"))]
+                    out.push(ToolDelta::Start {
+                        index,
+                        id: make_tool_call_id(),
+                        name,
+                    });
+                    out.push(ToolDelta::ArgsDelta {
+                        index,
+                        delta: args_json,
+                    });
+                    out.push(ToolDelta::Complete { index });
+                } else if !trimmed.starts_with("call:") {
+                    out.push(ToolDelta::Text(format!("{OPEN_TAG}{rem}")));
                 }
+                out
             }
+            State::Streaming(_) | State::AfterStream => Vec::new(),
         }
     }
 
@@ -149,7 +271,7 @@ impl Gemma4ToolStreamParser {
         let prev = std::mem::replace(&mut self.state, State::Outside);
         match prev {
             State::Outside if !rem.is_empty() => vec![ToolDelta::Text(rem)],
-            State::Outside | State::Inside => Vec::new(),
+            _ => Vec::new(),
         }
     }
 }
@@ -222,26 +344,10 @@ enum StrMode {
     DoubleQuote,
 }
 
-fn push_json_escaped_char(out: &mut String, ch: char) {
-    match ch {
-        '"' => out.push_str("\\\""),
-        '\\' => out.push_str("\\\\"),
-        '\n' => out.push_str("\\n"),
-        '\r' => out.push_str("\\r"),
-        '\t' => out.push_str("\\t"),
-        '\u{0008}' => out.push_str("\\b"),
-        '\u{000C}' => out.push_str("\\f"),
-        c if (c as u32) < 0x20 => {
-            let _ = write!(out, "\\u{:04x}", c as u32);
-        }
-        c => out.push(c),
-    }
-}
-
 /// Converts Gemma 4's compact unquoted-key + `<|"|>`-delimited-string object literal into strict JSON.
 /// Returns `None` when the object is truncated or syntactically invalid (never fabricates `"{}"`).
 fn gemma4_object_to_json(src: &str) -> Option<String> {
-    if serde_json::from_str::<serde_json::Value>(src).is_ok() {
+    if serde_json::from_str::<Value>(src).is_ok() {
         return Some(src.to_string());
     }
     let mut out = String::with_capacity(src.len() + 16);
@@ -336,7 +442,7 @@ fn gemma4_object_to_json(src: &str) -> Option<String> {
         out.push(ch);
         i += ch.len_utf8();
     }
-    if mode == StrMode::None && serde_json::from_str::<serde_json::Value>(&out).is_ok() {
+    if mode == StrMode::None && serde_json::from_str::<Value>(&out).is_ok() {
         Some(out)
     } else {
         None
@@ -372,7 +478,7 @@ mod tests {
         assert_eq!(text, "Let me check.Done.");
         assert_eq!(calls.len(), 1);
         assert_eq!(calls[0].0, "get_weather");
-        let v: serde_json::Value = serde_json::from_str(&calls[0].1).unwrap();
+        let v: Value = serde_json::from_str(&calls[0].1).unwrap();
         assert_eq!(v["city"], "San Francisco");
         assert_eq!(v["days"], 3);
         assert_eq!(v["metric"], true);
@@ -384,7 +490,7 @@ mod tests {
             "call:note{url:\"https://example.com:8080/x\",label:<|\"|>a\x07\x1bb<|\"|>}",
         )
         .unwrap();
-        let v: serde_json::Value = serde_json::from_str(&args_mixed).unwrap();
+        let v: Value = serde_json::from_str(&args_mixed).unwrap();
         assert_eq!(v["url"], "https://example.com:8080/x");
         assert_eq!(v["label"], "a\u{0007}\u{001b}b");
     }
@@ -417,10 +523,10 @@ mod tests {
                 args.push_str(&delta);
             }
         }
-        let v: serde_json::Value = serde_json::from_str(&args).unwrap();
+        let v: Value = serde_json::from_str(&args).unwrap();
         assert_eq!(v["include_idle"], serde_json::json!(true));
         assert_eq!(v["dry_run"], serde_json::json!(false));
-        assert_eq!(v["note"], serde_json::Value::Null);
+        assert_eq!(v["note"], Value::Null);
 
         // Missing required field under strict: true must NOT emit a malformed tool call.
         let mut p_strict = Gemma4ToolStreamParser::with_tool_schemas(schemas);

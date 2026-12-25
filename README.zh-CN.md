@@ -178,8 +178,14 @@ export ONECAT_SM86_LIB_DIR="$PWD/build/sm86"
 
 ## 开发进展
 
+`main` 分支相对 `v2.0.0` 已合入 150+ 提交，详见 [2.0.1 发布说明](RELEASE.md)与 [更新日志](CHANGELOG.md)。在 `v2.0.1` 预编译包发布前，上面的安装命令默认下载 **v2.0.0 正式版**。
+
 - **SM86**　主分支已支持[按 GPU 架构加载后端](https://github.com/1CatAI/1CatRT/pull/2060)。[注意力优化](https://github.com/1CatAI/1CatRT/pull/2088)将双卡 RTX 3090 上 Qwen4-35B-A3B FP8 的 256K 预填充时间从 **27.39 秒缩短至 23.08 秒**。
-- **SM70**　[2.0.1 开发快照](https://github.com/1CatAI/1CatRT/blob/651a55f5cdd95c78b13f4ad3e6e8a390ddc46fae/RELEASE.md)新增 Mistral 5 Nano（95B-A7B，MXFP4）和 Muse-Glimmer 1.5（30B，NVFP4 / BF16），支持 DeepSeek-V4.1 双机 PP2 × TP8，改进了 16 GB V100 的显存管理与 PCIe P2P 通信。
+- **模型与多机**　新增 Mistral 5 Nano（95B-A7B MXFP4 + Pixtral 视觉）、Muse-Glimmer 1.5（30B NVFP4/BF16 + 视觉 + DFlash2 + 1M FP16 SWA 环形缓存）、MiniMax H3 Image / Ref2VA SM70 原生管线、DeepSeek-V4.1 `PP2 × TP8` / `PP3`，以及 `csrc/core` + `csrc/sm70` + `csrc/sm86` 正交多架构后端插件。
+- **吞吐与调度**　新增编译图 DPxEP 后端（ABI `20400`）与锁步调度器、TinyLFU HiCache + L1/L2 前缀状态分层、滚动 decode 前沿前缀检查点、Mini-PD 默认关闭（`--prefill-lane` 按需开启）；4× V100 下 24 路代码解码提速 +11%～+49%，24 Agent 并发首字延迟降低 37%～98%。
+- **Agent 体验与稳定性**　全解析方言统一 $O(n)$ 增量打字机工具调用流式输出（覆盖 OpenAI / Anthropic / Responses 三协议）、修复 575.x 驱动 TP2 启动死锁（`#2187`）、16 GB V100 不动点显存预算、PCIe P2P + CUDA-Graph 解锁，以及 Mistral / Muse-Glimmer 工具调用加固。
+
+**升级时请成对替换** `onecat` 和 `lib1cat_sm70.so`。v2.0.0 的 C ABI 为 `20302`，当前 `2.0.1` 为 [`20400`](csrc/core/include/onecat/types.h#L16)，两者不可混用。
 
 ## 实机演示
 

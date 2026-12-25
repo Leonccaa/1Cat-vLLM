@@ -415,3 +415,110 @@ fn a_step_never_writes_the_host_slot_one_of_its_promotions_reads() {
         }
     }
 }
+
+#[test]
+fn prefill_lane_never_drops_checkpoints_when_l1_slots_fill_under_l2_offload() {
+    let tok = TestTok;
+    let kv = PagedKvPool::new(512, 16, true);
+    let lane_plan = onecat_plan::PrefillLanePlan {
+        enabled: true,
+        min_prompt_tokens: 64,
+        restricted_sms: 48,
+        full_sms: 80,
+        chunk_restricted: 64,
+        chunk_full: 64,
+        prefer_main_when_idle: false,
+        max_concurrent_jobs: 4,
+        estimated_vram_reserve_bytes: 0,
+        disabled_reason: None,
+    };
+    let mut sched = ContinuousScheduler::new(kv, 16, 4, 128, 1024, true, 0, 0, vec![999])
+        .with_hybrid_prefix_cache(17, 2)
+        .with_l2_state_cache(8)
+        .with_prefill_lane(lane_plan);
+
+    let run_with_lane = |sched: &mut ContinuousScheduler| {
+        for _ in 0..64 {
+            let _ = sched.try_admit_to_lane();
+            if let Some(task) = sched.next_lane_chunk(onecat_plan::PrefillLaneTier::Full) {
+                sched.complete_lane_chunk(task.req_id, task.next_computed_tokens);
+                continue;
+            }
+            if let Some(ScheduledWork::Standard(step)) = sched.schedule_next() {
+                let sampled = vec![7i32; step.seqs.len()];
+                sched.commit_step(&step, &sampled, &tok);
+                continue;
+            }
+            if !sched.has_work() && !sched.has_active_lane_jobs() {
+                break;
+            }
+        }
+        assert!(!sched.has_work() && !sched.has_active_lane_jobs());
+    };
+
+    // Two concurrent long prompts admitted to Lane while 2 L1 slots are free -> both fill L1.
+    let p1: Vec<i32> = (1000..1080).collect();
+    let p2: Vec<i32> = (2000..2080).collect();
+    let (r1, _rx1) = make_req(1, p1.clone(), 1);
+    let (r2, _rx2) = make_req(2, p2, 1);
+    sched.enqueue(r1);
+    sched.enqueue(r2);
+    run_with_lane(&mut sched);
+    assert_eq!(sched.hybrid_cache.as_ref().unwrap().free_gdn_slots(), 0);
+
+    // Third long prompt (>= min_prompt_tokens) arrives after L1 is full with L2 active:
+    // must route to Main Path (triggering L1->L2 demote) and STILL save its 64-token checkpoint!
+    let p3: Vec<i32> = (3000..3080).collect();
+    let (r3, _rx3) = make_req(3, p3.clone(), 1);
+    sched.enqueue(r3);
+    assert_eq!(sched.try_admit_to_lane(), 0);
+    run_with_lane(&mut sched);
+    assert!(sched.l2_state_metrics().demotes >= 1);
+
+    // Follow-up extending p3 must hit all 64 cached tokens (previously dropped to 0 on Lane!).
+    let mut p3_next = p3;
+    p3_next.extend(4000..4016);
+    let hits_before = sched.prefix_cache_hit_tokens();
+    let (r4, mut rx4) = make_req(4, p3_next, 1);
+    sched.enqueue(r4);
+    run_with_lane(&mut sched);
+    let out4 = rx4.try_recv().unwrap();
+    assert_eq!(out4.cached_tokens, 64);
+    assert_eq!(sched.prefix_cache_hit_tokens() - hits_before, 64);
+
+    // Race case: 1 free L1 slot left, 2 concurrent lane jobs admitted together; the second job
+    // must hand off to Main Path before its checkpoint chunk instead of silently dropping it.
+    let kv2 = PagedKvPool::new(512, 16, true);
+    let lane_plan2 = onecat_plan::PrefillLanePlan {
+        enabled: true,
+        min_prompt_tokens: 64,
+        restricted_sms: 48,
+        full_sms: 80,
+        chunk_restricted: 64,
+        chunk_full: 64,
+        prefer_main_when_idle: false,
+        max_concurrent_jobs: 4,
+        estimated_vram_reserve_bytes: 0,
+        disabled_reason: None,
+    };
+    let mut sched2 = ContinuousScheduler::new(kv2, 16, 4, 128, 1024, true, 0, 0, vec![999])
+        .with_hybrid_prefix_cache(17, 1)
+        .with_l2_state_cache(8)
+        .with_prefill_lane(lane_plan2);
+    let pa: Vec<i32> = (5000..5080).collect();
+    let pb: Vec<i32> = (6000..6080).collect();
+    let (ra, _rxa) = make_req(10, pa, 1);
+    let (rb, _rxb) = make_req(11, pb.clone(), 1);
+    sched2.enqueue(ra);
+    sched2.enqueue(rb);
+    assert_eq!(sched2.try_admit_to_lane(), 2);
+    run_with_lane(&mut sched2);
+
+    let mut pb_next = pb;
+    pb_next.extend(7000..7016);
+    let (rc, mut rxc) = make_req(12, pb_next, 1);
+    sched2.enqueue(rc);
+    run_with_lane(&mut sched2);
+    let out_c = rxc.try_recv().unwrap();
+    assert_eq!(out_c.cached_tokens, 64);
+}

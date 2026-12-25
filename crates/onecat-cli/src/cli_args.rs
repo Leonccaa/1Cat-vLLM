@@ -33,15 +33,21 @@ pub(crate) struct SchedulerCliArgs {
     /// Disaggregated Prefill/Decode cluster role: `colocated` (default), `prefill`, or `decode`.
     #[arg(long, default_value = "colocated")]
     pub(crate) pd_role: String,
-    /// Reduce private Mini-PD scratch and start a lone long prompt on the main stream.
-    /// Keeps the existing hardware requirements and restricted chunk size.
+    /// Opt in to the compact Same-GPU Mini-PD Prefill Lane: reduce private Mini-PD scratch and
+    /// start a lone long prompt on the main stream while keeping the restricted chunk size.
     #[arg(long)]
     pub(crate) compact_prefill_lane: bool,
     /// QSA page index storage: `replicated-fp16` (default), `sharded-fp16`, or `sharded-int8`.
     /// Shards need TP2 or TP4 and free index VRAM for KV. INT8 also rounds the index.
     #[arg(long, default_value = "replicated-fp16")]
     pub(crate) qsa_index: String,
-    /// Disable the Same-GPU Mini-PD Prefill Lane and prefill every prompt on the main stream.
+    /// Opt in to the Same-GPU Mini-PD Prefill Lane (CUDA 12.5+ Green Context SM partitioning).
+    /// Off by default so every prompt prefills on the main stream and the lane VRAM reserve stays
+    /// in the KV pool.
+    #[arg(long, conflicts_with = "no_prefill_lane")]
+    pub(crate) prefill_lane: bool,
+    /// Explicitly keep the Same-GPU Mini-PD Prefill Lane disabled (compatibility alias; already
+    /// off by default).
     #[arg(long)]
     pub(crate) no_prefill_lane: bool,
     /// Prefill chunk (tokens) for short prompts; needs --short-prompt-threshold and must not
@@ -101,7 +107,7 @@ impl SchedulerCliArgs {
             compact_prefill_lane: self.compact_prefill_lane,
             qsa_index: QsaIndexMode::parse_str(&self.qsa_index)?,
             auto_l2_state_pool,
-            prefill_lane: !self.no_prefill_lane,
+            prefill_lane: (self.prefill_lane || self.compact_prefill_lane) && !self.no_prefill_lane,
             short_prompt_chunking: ShortPromptChunking::from_flags(
                 self.short_prompt_chunk,
                 self.short_prompt_threshold,
