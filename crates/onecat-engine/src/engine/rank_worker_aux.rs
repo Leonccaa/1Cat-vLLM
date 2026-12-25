@@ -302,7 +302,7 @@ fn independent_kv_copy(
     prefetches: &[HiCachePrefetchOp],
     tails: &[(i32, i32, i32)],
 ) -> bool {
-    !evicts.is_empty()
+    (!evicts.is_empty() || !prefetches.is_empty())
         && tails.is_empty()
         && evicts.iter().all(|op| op.gdn_snapshot_slot.is_none())
         && prefetches
@@ -493,6 +493,8 @@ mod tests {
             dst_gdn_snapshot_slot: None,
         };
         assert!(independent_kv_copy(&[save], &[load], &[]));
+        assert!(independent_kv_copy(&[], &[load], &[]));
+        assert!(independent_kv_copy(&[save], &[], &[]));
         assert!(!independent_kv_copy(&[], &[], &[]));
         assert!(!independent_kv_copy(&[save], &[load], &[(1, 2, 3)]));
         save.gdn_snapshot_slot = Some(7);
