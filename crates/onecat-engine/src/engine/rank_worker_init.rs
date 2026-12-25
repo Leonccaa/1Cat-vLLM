@@ -15,6 +15,7 @@ use onecat_models::{
     MTP_DRAFT_GRAPH_BASE, MTP_SYNC_GRAPH_BASE, MTP_VERIFY_GRAPH_BASE, ModelRunner,
     build_model_runner, spec_graph_key, start_rank_sidecar_prefetch,
 };
+use onecat_ops::linear::load_gemm_code;
 use onecat_ops::{Comm, GraphCache, OnecatStream, Session, device_query, stream_sync};
 use onecat_plan::{EngineConfig, ModelConfig, SM70ExecutionPlan};
 use onecat_weights::{LoadOptions, WeightArena};
@@ -377,6 +378,7 @@ pub(super) fn capture_mtp_bucket_lockstep(
 pub(super) fn rank_worker_init(ctx: &RankCtx) -> Result<(ActiveRankState, RankInitReport)> {
     let init_res = (|| -> Result<_> {
         ctx.sess.bind_thread()?;
+        load_gemm_code(&ctx.sess, ctx.sess.compute_stream())?;
 
         // Start optional rank-local sidecar page-cache warm-up BEFORE WeightArena loading
         // so large host sidecar warm-up overlaps 100% with parallel `.1cw` H2D load.
