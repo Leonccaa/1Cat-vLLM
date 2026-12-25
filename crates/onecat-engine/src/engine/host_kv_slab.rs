@@ -10,6 +10,7 @@
 
 use std::collections::{HashMap, VecDeque};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 use anyhow::{Context, Result, bail};
 use onecat_kv::{
@@ -277,18 +278,22 @@ impl Drop for NumaInterleaveGuard {
 
 /// Process-wide registry deduplicating identical L2 HiCache KV host slabs across TP ranks
 /// within the same `kv_replica_group` (e.g. TP4 with 1 KV head at `dcp_size == 1`).
-#[derive(Default)]
 pub(super) struct SharedHostKvRegistry {
+    pub(super) min_hot_blocks: AtomicUsize,
     groups: Mutex<HashMap<usize, Arc<PinnedBuf<u8>>>>,
 }
 
 impl SharedHostKvRegistry {
     pub(super) fn new() -> Arc<Self> {
-        Arc::new(Self::default())
+        Arc::new(Self {
+            min_hot_blocks: AtomicUsize::new(usize::MAX),
+            groups: Mutex::default(),
+        })
     }
 
     pub(super) fn clear(&self) {
         self.groups.lock().clear();
+        self.min_hot_blocks.store(usize::MAX, Ordering::Relaxed);
     }
 
     fn get_or_alloc(&self, group_id: usize, slab_bytes: usize) -> Result<Arc<PinnedBuf<u8>>> {
@@ -702,5 +707,21 @@ impl RankHiCacheHost {
 impl Drop for RankHiCacheHost {
     fn drop(&mut self) {
         let _ = self.dma_stream.sync();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn wake_can_use_a_larger_common_hot_pool() {
+        let registry = SharedHostKvRegistry::new();
+        for (a, b) in [(32_794, 33_374), (49_904, 49_324)] {
+            registry.min_hot_blocks.fetch_min(a, Ordering::Relaxed);
+            registry.min_hot_blocks.fetch_min(b, Ordering::Relaxed);
+            assert_eq!(registry.min_hot_blocks.load(Ordering::Relaxed), a.min(b));
+            registry.clear();
+        }
     }
 }
