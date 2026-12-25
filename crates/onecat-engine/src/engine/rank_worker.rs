@@ -28,8 +28,7 @@ use super::types::{
 #[path = "rank_worker_aux.rs"]
 mod rank_worker_aux;
 use rank_worker_aux::{
-    execute_hicache_evicts_lockstep, execute_hicache_prefetches_lockstep,
-    execute_state_l2_demotes_lockstep, execute_state_l2_promotes_lockstep,
+    execute_hicache_evicts_lockstep, execute_prefix_transfers, execute_state_l2_demotes_lockstep,
     execute_state_slab_to_hicache_handoff_lockstep, prepare_step_lockstep,
     resolve_decode_graph_key, resolve_mtp_graph_bucket, run_mtp_prefill_sync,
     sync_tiered_kv_lockstep,
@@ -440,15 +439,16 @@ fn execute_rank_mtp_round(
         dispatch.kv_overflow_active,
         stream,
     )?;
-    execute_hicache_evicts_lockstep(ctx, st, &dispatch.hicache_evict_ops, stream)?;
-    if !dispatch.tail_saves.is_empty() {
-        st.runner.save_state_tails(&dispatch.tail_saves, stream)?;
-    }
-    if !dispatch.released_gdn_slots.is_empty() {
-        st.runner.release_gdn_slots(&dispatch.released_gdn_slots);
-    }
-    execute_hicache_prefetches_lockstep(ctx, st, &dispatch.hicache_prefetch_ops, stream)?;
-    execute_state_l2_promotes_lockstep(ctx, st, &dispatch.state_l2_promote_ops, stream)?;
+    execute_prefix_transfers(
+        ctx,
+        st,
+        &dispatch.hicache_evict_ops,
+        &dispatch.hicache_prefetch_ops,
+        &dispatch.state_l2_promote_ops,
+        &dispatch.tail_saves,
+        &dispatch.released_gdn_slots,
+        stream,
+    )?;
     let k = dispatch.round.mtp_steps as usize;
     let max_k = st.runner.mtp_steps();
     let effective_bucket = resolve_mtp_graph_bucket(ctx, st, dispatch.bucket, k, max_k, stream)?;
@@ -559,15 +559,16 @@ fn execute_rank_step(
         step.kv_overflow_active,
         stream,
     )?;
-    execute_hicache_evicts_lockstep(ctx, st, &step.hicache_evict_ops, stream)?;
-    if !step.tail_saves.is_empty() {
-        st.runner.save_state_tails(&step.tail_saves, stream)?;
-    }
-    if !step.released_gdn_slots.is_empty() {
-        st.runner.release_gdn_slots(&step.released_gdn_slots);
-    }
-    execute_hicache_prefetches_lockstep(ctx, st, &step.hicache_prefetch_ops, stream)?;
-    execute_state_l2_promotes_lockstep(ctx, st, &step.state_l2_promote_ops, stream)?;
+    execute_prefix_transfers(
+        ctx,
+        st,
+        &step.hicache_evict_ops,
+        &step.hicache_prefetch_ops,
+        &step.state_l2_promote_ops,
+        &step.tail_saves,
+        &step.released_gdn_slots,
+        stream,
+    )?;
     if !step.restore_gdn_copies.is_empty() {
         st.runner
             .restore_gdn_states(&step.restore_gdn_copies, stream)?;
