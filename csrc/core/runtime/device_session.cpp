@@ -58,6 +58,9 @@ struct OnecatSessionImpl {
     onecat::detail::free_mla_topk_mcta_scratch(copy_stream);
     onecat::detail::free_mla_topk_mcta_scratch(compute_stream);
     onecat::detail::free_stream_branch(compute_stream);
+    onecat::detail::free_to_host(comm_stream);
+    onecat::detail::free_to_host(copy_stream);
+    onecat::detail::free_to_host(compute_stream);
     if (comm_stream.stream != nullptr) {
       (void)cudaStreamDestroy(comm_stream.stream);
       comm_stream.stream = nullptr;
@@ -198,6 +201,21 @@ void free_stream_branch(OnecatStreamImpl& s) noexcept {
   s.branch_stream = nullptr;
   s.branch_fork = nullptr;
   s.branch_join = nullptr;
+}
+
+OnecatStatus alloc_to_host(OnecatStreamImpl& s) {
+  if (s.to_host != nullptr) return ONECAT_OK;
+  ScopedDevice sd(s.device_id);
+  ONECAT_CUDA_CHECK(sd.err);
+  ONECAT_CUDA_CHECK(
+      cudaHostAlloc(&s.to_host, kToHostBytes, cudaHostAllocDefault));
+  return ONECAT_OK;
+}
+
+void free_to_host(OnecatStreamImpl& s) noexcept {
+  if (s.to_host == nullptr) return;
+  (void)cudaFreeHost(s.to_host);
+  s.to_host = nullptr;
 }
 
 StreamBranch stream_branch(OnecatStream s) {
@@ -467,6 +485,14 @@ OnecatStatus onecat_session_create(int32_t device_id, OnecatSession* out_sess) {
     return st;
   }
 
+  for (OnecatStreamImpl* s :
+       {&impl->compute_stream, &impl->copy_stream, &impl->comm_stream}) {
+    st = onecat::detail::alloc_to_host(*s);
+    if (st != ONECAT_OK) {
+      return st;
+    }
+  }
+
   *out_sess = impl.release();
   return ONECAT_OK;
 }
@@ -550,10 +576,14 @@ OnecatStatus onecat_stream_create(OnecatSession sess, int32_t high_priority,
     ONECAT_CUDA_CHECK(
         cudaStreamCreateWithFlags(&impl->stream, cudaStreamNonBlocking));
   }
-  OnecatStatus branch_st = onecat::detail::alloc_stream_branch(*impl);
-  if (branch_st != ONECAT_OK) {
+  OnecatStatus st = onecat::detail::alloc_stream_branch(*impl);
+  if (st == ONECAT_OK) {
+    st = onecat::detail::alloc_to_host(*impl);
+  }
+  if (st != ONECAT_OK) {
+    onecat::detail::free_stream_branch(*impl);
     (void)cudaStreamDestroy(impl->stream);
-    return branch_st;
+    return st;
   }
 
   *out_stream = impl.release();
@@ -567,6 +597,7 @@ void onecat_stream_destroy(OnecatStream stream) {
   onecat::detail::ScopedDevice sd(stream->device_id);
   onecat::detail::free_mla_topk_mcta_scratch(*stream);
   onecat::detail::free_stream_branch(*stream);
+  onecat::detail::free_to_host(*stream);
   if (stream->stream != nullptr) {
     (void)cudaStreamDestroy(stream->stream);
   }

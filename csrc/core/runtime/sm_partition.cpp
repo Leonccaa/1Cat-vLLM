@@ -167,6 +167,7 @@ struct OnecatSmPartitionImpl {
     }
     onecat::detail::ScopedDevice sd(info.device_id);
     onecat::detail::free_mla_topk_mcta_scratch(stream_wrapper);
+    onecat::detail::free_to_host(stream_wrapper);
     if (info.green_ctx_active) {
 #if defined(CUDA_VERSION) && CUDA_VERSION >= 12050
       const DriverApi& drv = get_driver_api();
@@ -325,6 +326,9 @@ OnecatStatus onecat_sm_partition_create(OnecatSession sess,
     impl->stream_wrapper.owned = false;
     OnecatStatus scratch_st =
         onecat::detail::alloc_mla_topk_mcta_scratch(impl->stream_wrapper);
+    if (scratch_st == ONECAT_OK) {
+      scratch_st = onecat::detail::alloc_to_host(impl->stream_wrapper);
+    }
     if (scratch_st != ONECAT_OK) {
       return scratch_st;
     }
@@ -433,6 +437,9 @@ OnecatStatus onecat_sm_partition_create(OnecatSession sess,
   impl->stream_wrapper.owned = false;
   OnecatStatus scratch_st =
       onecat::detail::alloc_mla_topk_mcta_scratch(impl->stream_wrapper);
+  if (scratch_st == ONECAT_OK) {
+    scratch_st = onecat::detail::alloc_to_host(impl->stream_wrapper);
+  }
   if (scratch_st != ONECAT_OK) {
     return scratch_st;
   }
@@ -598,6 +605,9 @@ OnecatStatus onecat_sm_partition_create_pair(OnecatSession sess,
     out->stream_wrapper.owned = false;
     OnecatStatus scratch_st =
         onecat::detail::alloc_mla_topk_mcta_scratch(out->stream_wrapper);
+    if (scratch_st == ONECAT_OK) {
+      scratch_st = onecat::detail::alloc_to_host(out->stream_wrapper);
+    }
     if (scratch_st != ONECAT_OK) {
       return scratch_st;
     }

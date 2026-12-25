@@ -12,6 +12,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <mutex>
 
 #include "onecat/runtime.h"
 #include "onecat/types.h"
@@ -31,6 +32,11 @@ struct OnecatStreamImpl {
   cudaStream_t branch_stream = nullptr;
   cudaEvent_t branch_fork = nullptr;
   cudaEvent_t branch_join = nullptr;
+  // kToHostBytes of page-locked memory that copies to ordinary memory go
+  // through, one copy at a time (see onecat_memcpy_d2h_async). Made with the
+  // stream: making it later could wait for the GPU inside the driver.
+  void* to_host = nullptr;
+  std::mutex to_host_mu;
 };
 
 namespace onecat::detail {
@@ -92,6 +98,11 @@ void free_stream_branch(OnecatStreamImpl& s) noexcept;
 // The resources of `s`; `stream` is nullptr when `s` is the default stream
 // (NULL) or has none.
 StreamBranch stream_branch(OnecatStream s);
+
+// The page-locked memory of `s` for copies to ordinary memory.
+inline constexpr size_t kToHostBytes = size_t{1} << 20;
+OnecatStatus alloc_to_host(OnecatStreamImpl& s);
+void free_to_host(OnecatStreamImpl& s) noexcept;
 
 // One-time init check for ONECAT_DISABLE_NVLINK=1 (simulates PCIe-only topology
 // on NVLink hardware and provides an explicit escape hatch on flaky PCIe/ACS hosts).
