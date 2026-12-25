@@ -237,9 +237,10 @@ impl MuseGlimmerAtemStreamParser {
             };
             let inner = &rest[..inv_end];
             cursor = &rest[inv_end + "</atem:invoke>".len()..];
-            let Some(name) = extract_name_attr(attrs).map(unescape_xml) else {
+            let Some(raw_name) = extract_name_attr(attrs).map(unescape_xml) else {
                 continue;
             };
+            let name = resolve_atem_tool_name(raw_name, self.schemas.as_deref());
             let Some(args_json) = parse_atem_params(&name, inner, self.schemas.as_deref()) else {
                 continue;
             };
@@ -322,6 +323,25 @@ fn extract_name_attr(attrs: &str) -> Option<&str> {
     let body = &after[1..];
     let end = body.find(quote as char)?;
     Some(&body[..end])
+}
+
+fn resolve_atem_tool_name(raw_name: String, schemas: Option<&ToolParamSchemaIndex>) -> String {
+    let Some(s) = schemas else {
+        return raw_name;
+    };
+    if s.contains_tool(&raw_name) {
+        return raw_name;
+    }
+    let Some((head, tail)) = raw_name.split_once('.') else {
+        return raw_name;
+    };
+    if !s.contains_tool(head) {
+        return raw_name;
+    }
+    if head == tail || !s.has_tool_with_prefix(&format!("{head}.")) {
+        return head.to_string();
+    }
+    raw_name
 }
 
 fn unescape_xml(raw: &str) -> String {
@@ -559,5 +579,85 @@ mod tests {
             schemas,
         );
         assert!(bad_parsed.tool_calls.is_empty());
+    }
+
+    #[test]
+    fn atem_normalizes_dotted_tool_names_per_vllm_67972() {
+        let tools = vec![
+            serde_json::json!({
+                "type": "function",
+                "function": {
+                    "name": "bash",
+                    "parameters": {
+                        "type": "object",
+                        "properties": {
+                            "command": { "type": "string" },
+                            "timeout": { "type": "integer" }
+                        }
+                    }
+                }
+            }),
+            serde_json::json!({
+                "type": "function",
+                "function": { "name": "ls" }
+            }),
+            serde_json::json!({
+                "type": "function",
+                "function": {
+                    "name": "fs",
+                    "parameters": { "type": "object", "properties": { "path": { "type": "string" } } }
+                }
+            }),
+            serde_json::json!({
+                "type": "function",
+                "function": {
+                    "name": "fs.stat",
+                    "parameters": { "type": "object", "properties": { "path": { "type": "string" } } }
+                }
+            }),
+            serde_json::json!({
+                "type": "namespace",
+                "name": "git",
+                "tools": [
+                    { "type": "function", "name": "status" }
+                ]
+            }),
+        ];
+        let schemas = super::ToolParamSchemaIndex::from_raw_tools(Some(&tools));
+        let cases = [
+            ("bash.bash", "bash"),
+            ("bash.command", "bash"),
+            ("ls.", "ls"),
+            ("fs.extra", "fs.extra"),
+            ("fs.fs", "fs"),
+            ("fs.stat", "fs.stat"),
+            ("git.status", "git.status"),
+            ("unknown.tool", "unknown.tool"),
+        ];
+        for (emitted, expected) in cases {
+            let raw = format!(
+                "<atem:function_calls><atem:invoke name=\"{emitted}\">\
+                 <atem:parameter name=\"command\">echo hi</atem:parameter>\
+                 <atem:parameter name=\"timeout\">30</atem:parameter>\
+                 </atem:invoke></atem:function_calls>"
+            );
+            let parsed = crate::parsers::parse_complete_with_finish_stop_and_tools(
+                ParserFamily::MuseGlimmer,
+                &raw,
+                false,
+                true,
+                true,
+                onecat_engine::FinishReason::Stop,
+                None,
+                schemas.clone(),
+            );
+            assert_eq!(parsed.tool_calls.len(), 1, "emitted={emitted}");
+            assert_eq!(parsed.tool_calls[0].name, expected, "emitted={emitted}");
+            if expected == "bash" {
+                let args: serde_json::Value =
+                    serde_json::from_str(&parsed.tool_calls[0].arguments).unwrap();
+                assert_eq!(args["timeout"], serde_json::json!(30), "emitted={emitted}");
+            }
+        }
     }
 }

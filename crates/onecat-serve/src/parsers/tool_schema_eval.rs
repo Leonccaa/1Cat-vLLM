@@ -12,6 +12,35 @@ use super::{
     ObjectUnionSpec, ParamTypeHint, UnionKind, format_xml_param_value,
 };
 
+pub(super) fn collect_named_tools<'a>(tools: &'a [Value]) -> Vec<(String, &'a Value, &'a Value)> {
+    let mut out = Vec::new();
+    let trimmed = |v: &'a Value| {
+        v.get("name")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+    };
+    for tool in tools {
+        if tool.get("type").and_then(Value::as_str) == Some("namespace")
+            && let Some(ns) = trimmed(tool)
+            && let Some(sub_tools) = tool.get("tools").and_then(Value::as_array)
+        {
+            for sub in sub_tools {
+                let sub_fn = sub.get("function").unwrap_or(sub);
+                if let Some(sub_name) = trimmed(sub_fn) {
+                    out.push((format!("{ns}.{sub_name}"), sub, sub_fn));
+                }
+            }
+            continue;
+        }
+        let fn_obj = tool.get("function").unwrap_or(tool);
+        if let Some(name) = trimmed(fn_obj) {
+            out.push((name.to_string(), tool, fn_obj));
+        }
+    }
+    out
+}
+
 fn value_matches_json_mask(val: &Value, mask: u8) -> bool {
     match val {
         Value::Bool(_) => (mask & JSON_TYPE_BOOL) != 0,
