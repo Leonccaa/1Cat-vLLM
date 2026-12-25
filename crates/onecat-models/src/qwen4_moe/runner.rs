@@ -421,8 +421,7 @@ impl ModelRunner for Qwen4MoeRank {
     }
 
     fn active_kv_host_bytes(&self) -> usize {
-        let pool = &self.shared.tiered_kv;
-        pool.as_ref().map_or(0, |kv| kv.host_bytes())
+        self.active_kv_host_bytes_impl()
     }
 
     fn usable_gdn_slots(&self) -> usize {
