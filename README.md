@@ -29,7 +29,7 @@
 
 Both architectures share a serving API, model implementations, scheduler and KV cache manager written in Rust 2024. `onecat` loads precompiled CUDA kernels for the detected GPU architecture. Inference runs without Python, PyTorch, vLLM or Triton JIT.
 
-- **Tesla V100 · SM70** · [Install v2.0.0](#install-on-sm70) · [Four-GPU Qwen](#qwen-on-four-gpus) · [DeepSeek rack](#deepseek-rack) · [Benchmarks](https://1catai.com/results/2.0.0/)
+- **Tesla V100 · SM70** · [1Cat Studio web UI](#1cat-studio) · [v2.0.0 CLI](#install-on-sm70) · [Four-GPU Qwen](#qwen-on-four-gpus) · [DeepSeek rack](#deepseek-rack) · [Benchmarks](https://1catai.com/results/2.0.0/)
 - **RTX 3090 · SM86** · [Build from source](#build-for-sm86) · [256K on two GPUs](#dual-rtx-3090) · [Benchmarks](https://1catai.com/results/SM86/)
 
 [Benchmark highlights](#benchmark-highlights) · [Development updates](#development-updates) · [Hardware demos](#hardware-demos) · [Architecture](#architecture) · [V100 scaling](#gpu-scaling) · [Validation](#validation) · [Community](#join-the-community)
@@ -66,11 +66,32 @@ V100 results come from the [v2.0.0 release report](https://1catai.com/results/2.
 
 ## Quick start
 
-**The v2.0.0 packages target SM70 only.** For RTX 3090, [build the SM86 backend from source](#build-for-sm86).
+On **Tesla V100**, use [1Cat Studio](#1cat-studio) in a browser or [install 1CatRT v2.0.0 directly](#install-on-sm70). For **RTX 3090**, [build the SM86 backend from source](#build-for-sm86).
+
+### 1Cat Studio
+
+[1Cat Studio](https://studio.1catai.com/) is an optional web interface for your GPU server. Studio manages models, GPUs and API keys while 1CatRT runs inference. The [Studio 1.0.2](https://github.com/1CatAI/1cat-studio/releases/tag/v1.0.2) setup wizard offers **1CatRT 2.0.1 for SM70**.
+
+1. **Install Studio.** On an Ubuntu 22.04 or 24.04 (x86_64) server with the NVIDIA driver installed, [download and install the Studio .deb](https://studio.1catai.com/#download). Open `http://<server-ip>:8888` on your local network and follow the wizard to install the runtime.
+2. **Start a model.** Weights are separate. Import a local directory or download from the [model catalog](https://studio.1catai.com/#models). For **4 × V100 16 GB**, select Qwen4-35B-A3B NVFP4, select all four GPUs and start with MTP. DFlash2 also works with separate draft weights.
+3. **Use the model.** Chat in Studio or run local coding tasks with DeepSeek Harness. To connect an OpenAI-compatible client, create an API key on the Services page and set the base URL to `http://<server-ip>:8888/v1`.
+
+<table>
+<tr>
+<td width="50%" align="center" valign="top">
+<a href="https://studio.1catai.com/assets/agent-dsh-dark.png"><img src="https://studio.1catai.com/assets/agent-dsh-dark.png" alt="A local DeepSeek Harness coding task and execution history in 1Cat Studio" width="100%"></a><br>
+<sub>Local agent · Task history, time to first token and generation speed</sub>
+</td>
+<td width="50%" align="center" valign="top">
+<a href="https://studio.1catai.com/assets/gpu-monitor.png"><img src="https://studio.1catai.com/assets/gpu-monitor.png" alt="1Cat Studio monitoring four V100 GPUs" width="100%"></a><br>
+<sub>GPU monitoring · VRAM, power and temperature per card</sub>
+</td>
+</tr>
+</table>
 
 ### Install on SM70
 
-On **Ubuntu 22.04 or 24.04 (x86_64)**, install an NVIDIA driver compatible with CUDA 12. The default package includes the CUDA runtime. The installer verifies the archive with SHA-256.
+These commands install **standalone 1CatRT v2.0.0 for SM70 only**. On **Ubuntu 22.04 or 24.04 (x86_64)**, install an NVIDIA driver compatible with CUDA 12. The default package includes the CUDA runtime. The installer verifies the archive with SHA-256.
 
 ```bash
 curl -fsSL https://raw.githubusercontent.com/1CatAI/1CatRT/v2.0.0/tools/v2/install.sh | sudo bash -s -- --version 2.0.0
@@ -442,7 +463,7 @@ Scan the WeChat code or [join the 1CatAI Discord](https://discord.gg/JXg75npf3e)
 
 For four-GPU servers and DeepSeek racks, share your model, typical context length and expected concurrency. For business inquiries, contact **一猫issy**.
 
-The 1Cat-vLLM Python engine remains available on [release/v1.6](https://github.com/1CatAI/1CatRT/tree/release/v1.6) and as [v1.6.1](https://github.com/1CatAI/1CatRT/releases/tag/v1.6.1). The 1Cat Studio integration for V2 will ship separately.
+The 1Cat-vLLM Python engine remains available on [release/v1.6](https://github.com/1CatAI/1CatRT/tree/release/v1.6) and as [v1.6.1](https://github.com/1CatAI/1CatRT/releases/tag/v1.6.1).
 
 Thanks to [@yangzhuxinyzx](https://github.com/yangzhuxinyzx), [@TCat2003](https://github.com/TCat2003), [@kabishou11](https://github.com/kabishou11), [@youyoulyz](https://github.com/youyoulyz), [@Jozkah](https://github.com/Jozkah) and everyone who tested the release and reported issues.
 

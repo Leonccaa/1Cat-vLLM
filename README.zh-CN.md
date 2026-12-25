@@ -29,7 +29,7 @@
 
 两种架构共用 Rust 2024 编写的服务接口、模型实现、调度器和 KV 缓存管理器。`onecat` 根据 GPU 架构加载预编译的 CUDA 内核，推理无需 Python、PyTorch、vLLM 或 Triton JIT。
 
-- **Tesla V100 · SM70**　[安装 v2.0.0](#sm70-安装) · [千问四卡机](#千问四卡机) · [DeepSeek 柜机](#deepseek-柜机) · [性能报告](https://1catai.com/results/2.0.0/)
+- **Tesla V100 · SM70**　[1Cat Studio 图形部署](#1cat-studio) · [命令行 v2.0.0](#sm70-安装) · [千问四卡机](#千问四卡机) · [DeepSeek 柜机](#deepseek-柜机) · [性能报告](https://1catai.com/results/2.0.0/)
 - **RTX 3090 · SM86**　[源码构建](#sm86-源码构建) · [双卡 256K 实测](#rtx-3090-双卡) · [性能报告](https://1catai.com/results/SM86/)
 
 [实测概览](#实测概览) · [开发进展](#开发进展) · [实机演示](#实机演示) · [引擎架构](#引擎架构) · [V100 单双卡](#单卡与双卡对照) · [质量验收](#质量验收) · [加入社区](#加入社区)
@@ -66,11 +66,32 @@ V100 数据来自 [v2.0.0 发行报告](https://1catai.com/results/2.0.0/)，RTX
 
 ## 快速开始
 
-**v2.0.0 安装包仅适用于 SM70。** RTX 3090 用户请直接看 [SM86 源码构建](#sm86-源码构建)。
+**Tesla V100** 可用 [1Cat Studio](#1cat-studio) 在浏览器中部署，也可[独立安装 1CatRT v2.0.0](#sm70-安装)。**RTX 3090** 请按 [SM86 源码构建](#sm86-源码构建) 部署。
+
+### 1Cat Studio
+
+[1Cat Studio](https://studio.1catai.com/) 是可选的本地 Web 工作台。Studio 管理模型、显卡和 API 密钥，1CatRT 负责推理。[Studio 1.0.2](https://github.com/1CatAI/1cat-studio/releases/tag/v1.0.2) 的安装向导提供 **1CatRT 2.0.1（SM70）**。
+
+1. **安装工作台**　在已装 NVIDIA 驱动的 Ubuntu 22.04 / 24.04（x86_64）服务器上[下载并安装 Studio 的 .deb 包](https://studio.1catai.com/#download)。在局域网内打开 `http://<服务器IP>:8888`，按向导安装推理环境。
+2. **启动模型**　安装包不含权重。可导入本地目录，或从[模型库](https://studio.1catai.com/#models)下载。以 **4 × V100 16 GB** 为例，选择 Qwen4-35B-A3B NVFP4，勾选四张卡，使用 MTP 启动。另备草稿权重后也可选 DFlash2。
+3. **使用模型**　可直接对话，或在 DeepSeek Harness 中让本地 Agent 处理代码任务。要接入外部应用，在「服务」页创建 API Key，将 OpenAI 兼容客户端的地址设为 `http://<服务器IP>:8888/v1`。
+
+<table>
+<tr>
+<td width="50%" align="center" valign="top">
+<a href="https://studio.1catai.com/assets/agent-dsh-dark.png"><img src="https://studio.1catai.com/assets/agent-dsh-dark.png" alt="1Cat Studio 中的 DeepSeek Harness 本地代码任务与执行记录" width="100%"></a><br>
+<sub>本地 Agent · 任务记录、首字延迟与生成速度</sub>
+</td>
+<td width="50%" align="center" valign="top">
+<a href="https://studio.1catai.com/assets/gpu-monitor.png"><img src="https://studio.1catai.com/assets/gpu-monitor.png" alt="1Cat Studio 的四卡 V100 监控面板" width="100%"></a><br>
+<sub>多卡监控 · 每张卡的显存、功率与温度</sub>
+</td>
+</tr>
+</table>
 
 ### SM70 安装
 
-**Ubuntu 22.04 / 24.04（x86_64）** 需要兼容 CUDA 12 的 NVIDIA 驱动。默认包自带 CUDA 运行库，安装脚本会校验压缩包的 SHA-256。
+以下命令独立安装 **1CatRT v2.0.0（仅限 SM70）**。**Ubuntu 22.04 / 24.04（x86_64）** 需要兼容 CUDA 12 的 NVIDIA 驱动。默认包自带 CUDA 运行库，安装脚本会校验压缩包的 SHA-256。
 
 ```bash
 curl -fsSL https://raw.githubusercontent.com/1CatAI/1CatRT/v2.0.0/tools/v2/install.sh | sudo bash -s -- --version 2.0.0
@@ -442,7 +463,7 @@ Qwen4-35B-A3B NVFP4 搭配 DFlash2，上下文从 8K 增至 512K，每轮解码�
 
 咨询选型时，请注明目标模型、常用上下文长度和预计并发数。商务合作请联系 **一猫issy**。
 
-旧版 Python 引擎已归档至 [release/v1.6](https://github.com/1CatAI/1CatRT/tree/release/v1.6)，仍可下载 [v1.6.1](https://github.com/1CatAI/1CatRT/releases/tag/v1.6.1)。1Cat Studio 正在适配 V2，完成后将单独发布。
+旧版 Python 引擎已归档至 [release/v1.6](https://github.com/1CatAI/1CatRT/tree/release/v1.6)，仍可下载 [v1.6.1](https://github.com/1CatAI/1CatRT/releases/tag/v1.6.1)。
 
 感谢 [@yangzhuxinyzx](https://github.com/yangzhuxinyzx)、[@TCat2003](https://github.com/TCat2003)、[@kabishou11](https://github.com/kabishou11)、[@youyoulyz](https://github.com/youyoulyz)、[@Jozkah](https://github.com/Jozkah) 和参与实测、排障与反馈的社区成员。
 
