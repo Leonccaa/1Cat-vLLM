@@ -373,6 +373,13 @@ impl Qwen4MoeRank {
             num_gdn_layers,
             has_qsa_indexer,
             &qsa_index,
+            (mtp_kv_layers == 1
+                && crate::LinearWeight::resolve_opt(
+                    &arena,
+                    "mtp.layers.0.self_attn.indexer.index_qk_proj",
+                )
+                .is_some())
+            .then_some(max_batch * (spec_steps + 1) * qsa_topk_num_pages as usize),
             qsa_indexer_dim,
             gdn_k_heads_local,
             gdn_v_heads_local,
@@ -484,6 +491,7 @@ impl Qwen4MoeRank {
                 block_size,
                 tiered_kv::mtp_kv_codec(plan.kv_codec, plan.dcp_size, tiered_kv.is_some()),
                 total_virtual_blocks + 1,
+                caches.shared_mtp,
                 &qsa_index,
                 caches.qsa_ring_slot_bytes,
                 gdn_pool.total_slots,

@@ -24,10 +24,7 @@ use super::types::TargetStepPtrs;
 const MAX_IDX_VRAM_FRACTION: f64 = 0.60;
 const MIN_HOT_VIRTUAL_BLOCKS: usize = 64;
 
-/// KV codec of the MTP draft layers. With host RAM behind the main KV they alone keep a page on the
-/// GPU for every virtual block, so their size bounds the pool. Every draft is checked by the target,
-/// so INT8 there can cost accepted tokens but never change an answer. Without DCP the draft keeps
-/// the target's codec: its fast decode kernels read FP16 only.
+/// Codec of the standalone draft arena when MTP cannot share the target's tier.
 pub(super) fn mtp_kv_codec(target: KvCodecKind, dcp_size: usize, host_backed: bool) -> KvCodecKind {
     onecat_plan::resolve_mtp_draft_kv_codec(target, dcp_size, host_backed)
 }
@@ -102,7 +99,7 @@ pub(super) fn compute_qwen4_tiered_kv_geometry(
 }
 
 /// Allocates `PagedKvArena` and optional `TieredKvShared` for Qwen4-MoE, returning
-/// `(kv_arena, tiered_kv, total_virtual_blocks, idx_total_blocks)`.
+/// `(kv_arena, tiered_kv, total_virtual_blocks, shared_mtp)`.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn alloc_qwen4_kv_arena_and_tiered(
     sess: &Session,
@@ -119,12 +116,13 @@ pub(super) fn alloc_qwen4_kv_arena_and_tiered(
     has_qsa_indexer: bool,
     qsa_idx_block_bytes: usize,
     mtp_kv_layers: usize,
+    draft_read_pages: Option<usize>,
     df_kv_per_block: usize,
     max_step_tokens: usize,
     max_batch: usize,
     rank: usize,
     stream: OnecatStream,
-) -> Result<(PagedKvArena, Option<TieredKvShared>, usize, usize)> {
+) -> Result<(PagedKvArena, Option<TieredKvShared>, usize, bool)> {
     let native_usable = native_total_kv_blocks.saturating_sub(1);
     let mtp_kv_per_block = if mtp_kv_layers > 0 {
         // Counts only if the pool below gets its host RAM.
@@ -134,35 +132,45 @@ pub(super) fn alloc_qwen4_kv_arena_and_tiered(
     } else {
         0
     };
-    let geom = if has_qsa_indexer {
+    let geometry = |share_draft: bool| {
+        if !has_qsa_indexer {
+            return None;
+        }
         compute_qwen4_tiered_kv_geometry(
             host_kv,
             avail_kv_bytes,
             native_usable,
-            num_kv_layers,
+            num_kv_layers + usize::from(share_draft),
             block_size,
             local_kv_heads,
             head_dim,
             kv_codec,
             dcp_size,
             qsa_idx_block_bytes,
-            mtp_kv_layers,
-            df_kv_per_block.saturating_add(mtp_kv_per_block),
+            mtp_kv_layers - usize::from(share_draft),
+            df_kv_per_block + if share_draft { 0 } else { mtp_kv_per_block },
         )
-    } else {
-        None
     };
-    let (arena_blocks, total_virt, idx_blocks) = match geom {
-        Some((tv, hv)) => (hv + 1, tv, tv + 1),
-        None => (
-            native_total_kv_blocks,
-            native_usable,
-            native_total_kv_blocks,
-        ),
+    let resident = geometry(false);
+    // A single indexed draft layer attends only on finished prompts and speculative rounds.
+    // Keep the resident draft if sharing changes its codec or cannot increase capacity.
+    let shared = draft_read_pages
+        .filter(|_| mtp_kv_codec(kv_codec, dcp_size, true) == kv_codec)
+        .and_then(|read_pages| {
+            let min_hot = read_pages.max(max_step_tokens.div_ceil(block_size)) + max_batch * 2;
+            geometry(true).filter(|&(tv, hv)| {
+                tv > resident.map_or(native_usable, |(blocks, _)| blocks)
+                    && hv / dcp_size >= min_hot
+            })
+        });
+    let geom = shared.or(resident);
+    let (arena_blocks, total_virt) = match geom {
+        Some((tv, hv)) => (hv + 1, tv),
+        None => (native_total_kv_blocks, native_usable),
     };
     let kv_arena = PagedKvArena::alloc_dcp(
         sess,
-        num_kv_layers,
+        num_kv_layers + usize::from(shared.is_some()),
         arena_blocks,
         block_size,
         local_kv_heads,
@@ -187,7 +195,7 @@ pub(super) fn alloc_qwen4_kv_arena_and_tiered(
         )?),
         None => None,
     };
-    Ok((kv_arena, tiered_kv, total_virt, idx_blocks))
+    Ok((kv_arena, tiered_kv, total_virt, shared.is_some()))
 }
 
 /// How many queries of a prompt pass one sparse attention call may take so that every page they read
@@ -681,80 +689,5 @@ impl Qwen4MoeRank {
 }
 
 #[cfg(test)]
-mod tests {
-    use onecat_plan::HostKvTierMode;
-
-    use super::*;
-
-    #[test]
-    fn the_draft_layers_kv_shrinks_only_behind_a_host_backed_pool() {
-        use KvCodecKind::{Fp16, Int8PerTokenHead};
-        assert_eq!(mtp_kv_codec(Fp16, 2, true), Int8PerTokenHead);
-        assert_eq!(mtp_kv_codec(Fp16, 2, false), Fp16);
-        assert_eq!(mtp_kv_codec(Fp16, 1, true), Fp16);
-        assert_eq!(mtp_kv_codec(Int8PerTokenHead, 2, true), Int8PerTokenHead);
-    }
-
-    /// Qwen 3.8 Flash-Next on four V100-32GB with 120 GB of host RAM: the GPUs bound the pool.
-    #[test]
-    fn the_smaller_draft_kv_enlarges_a_pool_that_the_gpus_bound() {
-        let host_kv = HostKvPlan {
-            mode: HostKvTierMode::UnifiedActiveSparse,
-            active_host_bytes_per_rank: 24_159_191_040,
-            total_virtual_blocks: 245_760,
-            ..HostKvPlan::default()
-        };
-        let blocks = |draft: KvCodecKind| {
-            let page = compact_kv_page_bytes(16, 1, 256, draft);
-            compute_qwen4_tiered_kv_geometry(
-                &host_kv,
-                3_331 << 20,
-                30_000,
-                12,
-                16,
-                1,
-                256,
-                KvCodecKind::Fp16,
-                2,
-                4 * 128 * 2,
-                1,
-                page / 2,
-            )
-            .unwrap()
-            .0
-        };
-        let (fp16, int8) = (
-            blocks(KvCodecKind::Fp16),
-            blocks(KvCodecKind::Int8PerTokenHead),
-        );
-        assert!(int8 * 100 > fp16 * 122, "{fp16} to {int8} blocks");
-    }
-
-    // Qwen 3.8 Flash-Next: 6,968 hot slots, 81 of them for the pass's own writes, 129 pages a query.
-    const AVAIL: usize = 6_887;
-    const TOPK: usize = 129;
-
-    #[test]
-    fn a_prompt_whose_blocks_all_fit_is_read_in_one_call() {
-        assert_eq!(prefill_sub_queries(AVAIL, TOPK, 1, 2_048, 650), None);
-        assert_eq!(prefill_sub_queries(AVAIL, TOPK, 1, 2_048, AVAIL), None);
-        assert_eq!(prefill_sub_queries(AVAIL, TOPK, 4, 2_048, 1_700), None);
-    }
-
-    #[test]
-    fn prompts_that_fit_alone_but_not_together_are_read_one_by_one() {
-        assert_eq!(
-            prefill_sub_queries(AVAIL, TOPK, 4, 2_048, 1_800),
-            Some(2_048)
-        );
-    }
-
-    #[test]
-    fn a_longer_prompt_is_cut_so_that_its_queries_fit() {
-        for (avail, topk) in [(AVAIL, TOPK), (40_000, TOPK), (1_000, TOPK), (6_887, 33)] {
-            let n = prefill_sub_queries(avail, topk, 1, 4_096, avail + 1).unwrap();
-            assert!((1..=256).contains(&n) && n * topk <= avail, "{n} queries");
-        }
-        assert_eq!(prefill_sub_queries(AVAIL, TOPK, 1, 48, 60_000), None);
-    }
-}
+#[path = "tiered_kv_tests.rs"]
+mod tests;

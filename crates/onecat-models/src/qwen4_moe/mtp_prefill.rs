@@ -156,14 +156,12 @@ impl Qwen4ExecView<'_> {
         )?;
 
         let li = attn.kv_layer_idx;
-        let kv = &mtp.kv_arena.layers[li];
+        let (arena, kv_li) = mtp.kv_layer(&sh.kv_arena, li);
+        let kv = &arena.layers[kv_li];
         let ks = DeviceMutPtr::from_opt_buf(kv.k_scales.as_ref());
         let vs = DeviceMutPtr::from_opt_buf(kv.v_scales.as_ref());
-        let kv_slot_mapping = if let Some(dcp) = self.dcp {
-            dcp.map_slots(slot_mapping_ptr, num_tokens, &mtp.kv_arena, stream)?
-        } else {
-            slot_mapping_ptr
-        };
+        let (kv_slot_mapping, tiered) =
+            self.mtp_write_slots(mtp, kv_li, slot_mapping_ptr, num_tokens, stream)?;
 
         ops_attn::qk_norm_rope_kv_write(
             &OnecatQkNormRopeKvDesc {
@@ -181,16 +179,20 @@ impl Qwen4ExecView<'_> {
                 num_kv_heads: sh.local_kv_heads,
                 head_dim: sh.head_dim,
                 rotary_dim: sh.rotary_dim,
-                block_size: mtp.kv_arena.block_size,
+                block_size: arena.block_size,
                 rms_eps: sh.rms_eps,
                 gemma_norm: sh.gemma_rms_norm,
                 neox_style: true,
-                kv_codec: mtp.kv_arena.kv_codec,
+                kv_codec: arena.kv_codec,
                 ..Default::default()
             },
             stream,
         )?;
 
+        if tiered {
+            self.tiered_after_kv_write(kv_li, slot_mapping_ptr, num_tokens, true, stream)?;
+            self.tiered_join_write_behind(stream)?;
+        }
         if let Some(ref idx) = attn.indexer
             && mtp.has_qsa_indexer
         {
@@ -296,6 +298,7 @@ impl Qwen4ExecView<'_> {
             )?;
         }
 
+        let (arena, _) = mtp.kv_layer(&sh.kv_arena, attn.kv_layer_idx);
         ops_attn::qk_norm_rope_kv_write(
             &OnecatQkNormRopeKvDesc {
                 q: sc.d_qkv.as_mut_ptr(),
@@ -306,11 +309,11 @@ impl Qwen4ExecView<'_> {
                 num_q_heads: sh.local_q_heads,
                 head_dim: sh.head_dim,
                 rotary_dim: sh.rotary_dim,
-                block_size: mtp.kv_arena.block_size,
+                block_size: arena.block_size,
                 rms_eps: sh.rms_eps,
                 gemma_norm: sh.gemma_rms_norm,
                 neox_style: true,
-                kv_codec: mtp.kv_arena.kv_codec,
+                kv_codec: arena.kv_codec,
                 ..Default::default()
             },
             stream,

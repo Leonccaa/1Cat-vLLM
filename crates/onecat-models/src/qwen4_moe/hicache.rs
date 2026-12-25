@@ -201,8 +201,8 @@ impl Qwen4MoeRank {
             );
             return s.num_layers * 2 * (data + scale);
         }
-        if let Some(ref mtp) = self.mtp {
-            return mtp.shared.kv_arena.host_bytes_per_block();
+        if let Some(arena) = self.mtp.as_ref().and_then(|m| m.shared.kv_arena.as_ref()) {
+            return arena.host_bytes_per_block();
         }
         0
     }
@@ -339,15 +339,13 @@ impl Qwen4MoeRank {
                             dma_stream,
                         )?;
                 }
-            } else if let Some(ref mtp) = self.mtp {
+            } else if let Some(arena) = self.mtp.as_ref().and_then(|m| m.shared.kv_arena.as_ref()) {
                 let mtp_ops: Vec<(usize, HostMutPtr)> = ops
                     .iter()
                     .map(|&(bid, dst)| (bid, dst.byte_add(layout.draft_kv_offset)))
                     .collect();
-                total_bytes += mtp
-                    .shared
-                    .kv_arena
-                    .evict_blocks_batch_to_host_async(&mtp_ops, dma_stream, done_event)?;
+                total_bytes +=
+                    arena.evict_blocks_batch_to_host_async(&mtp_ops, dma_stream, done_event)?;
             }
         }
         ops_mem::event_record(done_event, dma_stream)?;
@@ -443,14 +441,12 @@ impl Qwen4MoeRank {
                             dma_stream,
                         )?;
                 }
-            } else if let Some(ref mtp) = self.mtp {
+            } else if let Some(arena) = self.mtp.as_ref().and_then(|m| m.shared.kv_arena.as_ref()) {
                 let mtp_ops: Vec<(HostPtr, usize)> = ops
                     .iter()
                     .map(|&(src, bid)| (src.byte_add(layout.draft_kv_offset), bid))
                     .collect();
-                total_bytes += mtp
-                    .shared
-                    .kv_arena
+                total_bytes += arena
                     .prefetch_blocks_batch_from_host_async(&mtp_ops, dma_stream, done_event)?;
             }
         }

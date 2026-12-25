@@ -87,7 +87,8 @@ pub(super) struct Qwen4MtpShared {
     pub(super) final_hc: Option<HcWeights>,
     pub(super) final_norm: DevicePtr,
 
-    pub(super) kv_arena: PagedKvArena,
+    /// Absent when the draft occupies the last layer of the target's tiered arena.
+    pub(super) kv_arena: Option<PagedKvArena>,
     pub(super) k_idx_caches: Vec<DeviceBuffer>,
     pub(super) qsa_raw_k_rings: Vec<DeviceBuffer>,
     pub(super) has_qsa_indexer: bool,
@@ -267,6 +268,7 @@ pub(super) fn init_mtp_state(
     block_size: i32,
     kv_codec: KvCodecKind,
     total_kv_blocks: usize,
+    shared_mtp: bool,
     qsa_index: &QsaIndexLayout,
     qsa_ring_slot_bytes: usize,
     total_gdn_slots: usize,
@@ -479,19 +481,22 @@ pub(super) fn init_mtp_state(
         None
     };
 
-    // Dedicated MTP PagedKvArena matching target's block_table, DCP sharding & KV codec!
-    let kv_arena = PagedKvArena::alloc_dcp(
-        sess,
-        num_layers,
-        total_kv_blocks,
-        block_size as usize,
-        local_kv_heads as usize,
-        head_dim as usize,
-        kv_codec,
-        plan.dcp_size.max(1),
-        plan.dcp_rank(rank),
-        stream,
-    )?;
+    let kv_arena = if shared_mtp {
+        None
+    } else {
+        Some(PagedKvArena::alloc_dcp(
+            sess,
+            num_layers,
+            total_kv_blocks,
+            block_size as usize,
+            local_kv_heads as usize,
+            head_dim as usize,
+            kv_codec,
+            plan.dcp_size.max(1),
+            plan.dcp_rank(rank),
+            stream,
+        )?)
+    };
 
     let mut k_idx_caches = Vec::new();
     let mut qsa_raw_k_rings = Vec::new();
@@ -630,4 +635,18 @@ pub(super) fn init_mtp_state(
         stochastic: None,
         last_draft_dist: None,
     })
+}
+
+impl Qwen4MtpShared {
+    // The draft's index and raw-K ring always use their own layer number.
+    pub(super) fn kv_layer<'a>(
+        &'a self,
+        target: &'a PagedKvArena,
+        li: usize,
+    ) -> (&'a PagedKvArena, usize) {
+        match &self.kv_arena {
+            Some(arena) => (arena, li),
+            None => (target, target.num_layers() - 1),
+        }
+    }
 }

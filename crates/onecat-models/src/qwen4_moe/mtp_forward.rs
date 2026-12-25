@@ -715,3 +715,24 @@ impl Qwen4MoeRank {
         )
     }
 }
+
+impl Qwen4ExecView<'_> {
+    fn mtp_write_slots(
+        &self,
+        mtp: &Qwen4MtpShared,
+        kv_li: usize,
+        slots: DevicePtr,
+        n: i32,
+        stream: OnecatStream,
+    ) -> Result<(DevicePtr, bool)> {
+        let Some(arena) = &mtp.kv_arena else {
+            return self.tiered_prepare_kv_write(kv_li, slots, n, stream);
+        };
+        let slots = if let Some(dcp) = self.dcp {
+            dcp.map_slots(slots, n, arena, stream)?
+        } else {
+            slots
+        };
+        Ok((slots, false))
+    }
+}

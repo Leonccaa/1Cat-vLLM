@@ -146,6 +146,7 @@ pub(super) struct KvAndGdnCaches {
     pub(super) total_virtual_blocks: usize,
     pub(super) kv_arena: PagedKvArena,
     pub(super) tiered_kv: Option<TieredKvShared>,
+    pub(super) shared_mtp: bool,
     pub(super) gdn_pool: HybridGdnPool,
     pub(super) k_idx_caches: Vec<DeviceBuffer>,
     pub(super) qsa_raw_k_rings: Vec<DeviceBuffer>,
@@ -456,6 +457,7 @@ pub(super) fn alloc_kv_and_gdn_caches(
     num_gdn_layers: usize,
     has_qsa_indexer: bool,
     qsa_index: &QsaIndexLayout,
+    draft_read_pages: Option<usize>,
     qsa_indexer_dim: i32,
     gdn_k_heads_local: i32,
     gdn_v_heads_local: i32,
@@ -625,7 +627,7 @@ pub(super) fn alloc_kv_and_gdn_caches(
             host_df_codec,
         )
     };
-    let (kv_arena, tiered_kv, total_virtual_blocks, idx_total_blocks) =
+    let (kv_arena, tiered_kv, total_virtual_blocks, shared_mtp_layer) =
         alloc_qwen4_kv_arena_and_tiered(
             sess,
             &plan.host_kv,
@@ -641,6 +643,7 @@ pub(super) fn alloc_kv_and_gdn_caches(
             has_qsa_indexer,
             qsa_index.block_bytes(),
             mtp_kv_layers,
+            draft_read_pages,
             df_kv_per_block_tiered,
             max_step_tokens,
             max_batch,
@@ -652,9 +655,10 @@ pub(super) fn alloc_kv_and_gdn_caches(
             kv_codec = plan.kv_codec.as_str(),
             qsa_index = plan.scheduler.qsa_index.as_str(),
             dcp_size,
-            total_kv_blocks = idx_total_blocks,
+            total_kv_blocks = total_virtual_blocks + 1,
             l1_hot_kv_blocks = kv_arena.usable_blocks,
             tiered_active_sparse = tiered_kv.is_some(),
+            shared_mtp = shared_mtp_layer,
             plan_kv_blocks = plan.vram.num_kv_blocks,
             per_block_kb = budget.total_per_block / 1024,
             avail_kv_mb = budget.avail_kv_bytes / (1024 * 1024),
@@ -690,7 +694,7 @@ pub(super) fn alloc_kv_and_gdn_caches(
     }
 
     let idx_cache_bytes = if has_qsa_indexer {
-        idx_total_blocks * qsa_index.block_bytes()
+        (total_virtual_blocks + 1) * qsa_index.block_bytes()
     } else {
         0
     };
@@ -712,6 +716,7 @@ pub(super) fn alloc_kv_and_gdn_caches(
         total_virtual_blocks,
         kv_arena,
         tiered_kv,
+        shared_mtp: shared_mtp_layer,
         gdn_pool,
         k_idx_caches,
         qsa_raw_k_rings,
