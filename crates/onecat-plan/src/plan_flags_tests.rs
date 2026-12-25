@@ -518,6 +518,27 @@ fn a_host_backed_kv_pool_leaves_its_prefix_share_to_the_states() {
     assert!(state.l2_host_bytes_per_rank + state.host_bytes_per_slot > share);
 
     // A budget too small to back the pool keeps both kinds of entries in the prefix share.
+    // Startup can shrink the explicit budget after the model was planned.
+    let mut clamped = plan.clone();
+    for available in [40 * GIB, 4 * GIB] {
+        clamped
+            .clamp_host_kv_to_available_ram(&qwen4_moe_cfg(), std::path::Path::new(""), available)
+            .unwrap();
+        let expected = q4(clamped.hicache_cpu_gb);
+        if clamped.hicache_cpu_gb > 0.0 {
+            assert_eq!(
+                clamped.prefix_state.l2_host_slots,
+                expected.prefix_state.l2_host_slots
+            );
+            assert_eq!(
+                clamped.prefix_state.l2_host_bytes_per_rank,
+                expected.prefix_state.l2_host_bytes_per_rank
+            );
+        } else {
+            assert_eq!(clamped.prefix_state.l2_host_bytes_per_rank, 0);
+            assert_eq!(clamped.prefix_state.l2_host_slots, 0);
+        }
+    }
     let small = q4(2.0);
     assert!(!small.host_kv.active_sparse_enabled());
     assert_eq!(
@@ -527,5 +548,31 @@ fn a_host_backed_kv_pool_leaves_its_prefix_share_to_the_states() {
     assert!(
         small.prefix_state.l2_host_bytes_per_rank * 2
             <= small.host_kv.prefix_hicache_bytes_per_rank
+    );
+}
+
+#[test]
+fn replicated_kv_does_not_multiply_private_state_when_clamped() {
+    const GIB: u64 = 1 << 30;
+    let model = qwen4_moe_cfg();
+    let mut plan = SM70ExecutionPlan::resolve_with_dcp(
+        &EngineConfig {
+            tp_size: 4,
+            hicache_cpu_gb: 120.0,
+            ..EngineConfig::default()
+        },
+        &full_mesh_v100s(4),
+        &model,
+        false,
+    )
+    .unwrap();
+    plan.clamp_host_kv_to_available_ram(&model, std::path::Path::new(""), 6 * GIB)
+        .unwrap();
+    assert_eq!(plan.host_kv.total_host_ram_bytes, 2 * GIB);
+    assert_eq!(plan.host_kv.kv_replica_group_size, 2);
+    let state = &plan.prefix_state;
+    assert_eq!(
+        state.l2_host_slots,
+        (GIB / 4 / state.host_bytes_per_slot) as usize
     );
 }

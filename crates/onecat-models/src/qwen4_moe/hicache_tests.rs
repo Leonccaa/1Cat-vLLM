@@ -159,3 +159,12 @@ fn qwen4_ple_ngram_ctx_host_roundtrip_preserves_neighbors_and_unaligned_offsets(
     assert!(decode_ngram_ctx(&[0u8; 15]).is_err());
     assert!(read_ngram_ctx_from_host(HostPtr::null(), 0).is_err());
 }
+
+#[test]
+fn draft_index_follows_target_rows_and_precedes_the_standalone_draft_kv() {
+    for idx in [256, 132] {
+        let layout = Qwen4KvBlockHostLayout::with_draft_kv(12 * 8320, true, 13, idx, 8320);
+        assert_eq!(layout.draft_kv_offset, 12 * 8320 + 13 * idx);
+        assert_eq!(layout.total_bytes, 13 * (8320 + idx));
+    }
+}

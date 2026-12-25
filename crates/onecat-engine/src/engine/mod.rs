@@ -355,7 +355,7 @@ impl OnecatEngine {
             .min()
             .unwrap_or(0);
         let kv_host_bytes_per_block = min_of(|r| r.kv_host_bytes_per_block);
-        let gdn_host_bytes_per_slot = min_of(|r| r.gdn_host_bytes_per_slot);
+        let hicache_snapshot_slots = min_of(|r| r.hicache_snapshot_slots);
         let l2_state_slots = min_of(|r| r.l2_state_slots);
         let _supports_embeddings = reports.iter().all(|r| r.supports_embeddings);
         let has_vision_tower = reports.iter().all(|r| r.has_vision_tower);
@@ -409,12 +409,14 @@ impl OnecatEngine {
             allow_prefix_reuse_base: plan.enable_prefix_cache,
             has_gdn: has_recurrent_prefix_state,
             model_family: model_cfg.family,
+            #[cfg(test)]
             hicache_cpu_gb: plan.hicache_cpu_gb,
             spec_dynamic: plan.spec_dynamic,
             // Configured width captured before clamping `plan.mtp_steps`; mirrored
             // on the wake path via `min(worker_reported, configured_mtp_steps)`.
             configured_mtp_steps,
             uses_ngram_drafter,
+            #[cfg(test)]
             tp_size: world_size,
             dcp_size: plan.dcp_size,
             eos_token_ids: eos_token_ids.clone(),
@@ -440,7 +442,7 @@ impl OnecatEngine {
                 active_mtp_steps,
                 active_mtp_max_batch,
                 kv_host_bytes_per_block,
-                gdn_host_bytes_per_slot,
+                hicache_snapshot_slots,
             )
             .with_l2_state_cache(l2_state_slots)
             .with_mtp_prefix_next(model_cfg.family.uses_shifted_mtp_prefix(Some(&plan.accel)))
