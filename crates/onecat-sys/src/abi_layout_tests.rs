@@ -11642,6 +11642,16 @@ const EXPECTED_LAYOUT: &[(&str, Option<&str>, usize)] = &[
         offset_of!(ffi::OnecatTieredKvPackDesc, pack_to_staging),
     ),
     (
+        "OnecatTieredKvPackDesc",
+        Some("host_page_ptrs"),
+        offset_of!(ffi::OnecatTieredKvPackDesc, host_page_ptrs),
+    ),
+    (
+        "OnecatTieredKvPackDesc",
+        Some("host_layer_offset"),
+        offset_of!(ffi::OnecatTieredKvPackDesc, host_layer_offset),
+    ),
+    (
         "OnecatTieredKvLayerDesc",
         None,
         size_of::<ffi::OnecatTieredKvLayerDesc>(),
@@ -11780,6 +11790,16 @@ const EXPECTED_LAYOUT: &[(&str, Option<&str>, usize)] = &[
         "OnecatTieredKvLayerDesc",
         Some("phys_hot_dummy"),
         offset_of!(ffi::OnecatTieredKvLayerDesc, phys_hot_dummy),
+    ),
+    (
+        "OnecatTieredKvLayerDesc",
+        Some("host_page_ptrs"),
+        offset_of!(ffi::OnecatTieredKvLayerDesc, host_page_ptrs),
+    ),
+    (
+        "OnecatTieredKvLayerDesc",
+        Some("host_layer_offset"),
+        offset_of!(ffi::OnecatTieredKvLayerDesc, host_layer_offset),
     ),
     (
         "OnecatTieredKvWriteDesc",

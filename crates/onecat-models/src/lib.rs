@@ -158,7 +158,7 @@ pub trait ModelRunner: Send {
     fn limit_tiered_prefill(&mut self, _blocks: usize) {}
 
     /// Local KV bytes and per-block index bytes in a shared history row.
-    fn ram_stripe_layout(&self) -> Option<(usize, usize)> {
+    fn ram_stripe_layout(&self) -> Option<crate::blocks::ram_pages::StripeLayout> {
         None
     }
 

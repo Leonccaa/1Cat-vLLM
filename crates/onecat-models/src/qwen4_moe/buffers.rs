@@ -331,6 +331,11 @@ pub(super) fn alloc_kv_and_gdn_caches(
             mtp_kv_layers,
             df_kv_per_block_tiered,
             mtp_min_hot,
+            !plan.prefill_lane.enabled
+                && dcp_size == 2
+                && tp_size == 4
+                && mtp_kv_layers == 1
+                && std::env::var("ONECAT_RAM_POOL").as_deref() == Ok("bind"),
             max_step_tokens,
             max_batch,
             rank,

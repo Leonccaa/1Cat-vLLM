@@ -31,6 +31,8 @@ typedef struct OnecatTieredKvPackDesc {
   int32_t data_bytes_per_block;  // K (or V) data bytes per block per layer (mult of 16)
   int32_t scale_bytes_per_block; // K (or V) scale bytes per block per layer (0 or mult of 16)
   int32_t pack_to_staging;       // 1 = GPU arena -> staging (evict), 0 = staging -> GPU arena
+  const uint64_t* host_page_ptrs;
+  int32_t host_layer_offset;
 } OnecatTieredKvPackDesc;
 
 OnecatStatus onecat_tiered_kv_pack_blocks(const OnecatTieredKvPackDesc* desc,
@@ -80,6 +82,8 @@ typedef struct OnecatTieredKvLayerDesc {
   int32_t dcp_rank;              // rank % dcp_size
   int32_t virtual_host_dummy;    // Virtual dummy block ID in host block space
   int32_t phys_hot_dummy;        // Physical dummy block ID in GPU hot arena (= hot_capacity)
+  const uint64_t* host_page_ptrs;
+  int32_t host_layer_offset;
 } OnecatTieredKvLayerDesc;
 
 // Maps virtual token write slots -> pinned GPU hot write slots (deduplicated across

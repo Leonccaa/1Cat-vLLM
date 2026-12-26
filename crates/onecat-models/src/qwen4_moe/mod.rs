@@ -566,7 +566,8 @@ impl Qwen4MoeRank {
                 && !plan.prefill_lane.enabled
                 && plan.dcp_size == 2
                 && tp_size == 4
-                && std::env::var("ONECAT_RAM_POOL").as_deref() == Ok("copy");
+                && (tier.pages.is_some()
+                    || std::env::var("ONECAT_RAM_POOL").as_deref() == Ok("copy"));
         }
         let tiered_scratch = tiered_kv
             .is_some()

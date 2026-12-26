@@ -178,6 +178,7 @@ pub(super) fn rank_worker_main(
                             &ctx,
                             st,
                             &dirty_generations,
+                            false,
                             overflow_active,
                             primary_stream,
                         )?;
@@ -421,12 +422,13 @@ fn execute_rank_mtp_round(
             stream,
         )?;
     }
-    execute_state_slab_to_hicache_handoff_lockstep(ctx, st, &dispatch.hicache_evict_ops)?;
+    execute_state_slab_to_hicache_handoff_lockstep(ctx, st, &dispatch.hicache_evict_ops, stream)?;
     execute_state_l2_demotes_lockstep(ctx, st, &dispatch.state_l2_demote_ops, stream)?;
     sync_tiered_kv_lockstep(
         ctx,
         st,
         &dispatch.dirty_kv_generations,
+        !dispatch.hicache_evict_ops.is_empty(),
         dispatch.kv_overflow_active,
         stream,
     )?;
@@ -541,12 +543,13 @@ fn execute_rank_step(
     if st.overlap.in_flight_slot.is_some() {
         st.overlap.drain_streams(stream)?;
     }
-    execute_state_slab_to_hicache_handoff_lockstep(ctx, st, &step.hicache_evict_ops)?;
+    execute_state_slab_to_hicache_handoff_lockstep(ctx, st, &step.hicache_evict_ops, stream)?;
     execute_state_l2_demotes_lockstep(ctx, st, &step.state_l2_demote_ops, stream)?;
     sync_tiered_kv_lockstep(
         ctx,
         st,
         &step.dirty_kv_generations,
+        !step.hicache_evict_ops.is_empty(),
         step.kv_overflow_active,
         stream,
     )?;

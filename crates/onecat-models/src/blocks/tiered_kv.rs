@@ -9,10 +9,11 @@
 //   - Async write-behind D2H stream with CUDA-Graph-safe fork-join synchronization
 //   - Physically partitioned Main (`lane_id=0`) & Mini-PD Prefill Lane (`lane_id=1`) hot slots
 
+use super::ram_pages::RamPages;
 use std::ffi::c_void;
 use std::ptr;
-use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicI32, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
 
 use anyhow::{Context, Result, bail};
 use onecat_ops::attention as ops_attn;
@@ -59,8 +60,10 @@ impl TieredKvTelemetry {
 }
 
 /// Geometry descriptor for allocating [`TieredKvShared`].
-#[derive(Debug, Clone, Copy)]
+#[derive(Clone)]
 pub struct TieredKvConfig {
+    pub(crate) pages: Option<Arc<RamPages>>,
+    pub(crate) layer_offset: usize,
     pub total_virtual_blocks: usize,
     pub l1_hot_virtual_blocks: usize,
     pub max_step_tokens: usize,
@@ -105,6 +108,8 @@ pub struct TieredKvShared {
     compact_page_bytes: usize,
     dcp_size: usize,
     dcp_rank: usize,
+    pub(crate) pages: Option<Arc<RamPages>>,
+    layer_offset: usize,
     host_layers: Vec<PinnedBuf<u8>>,
     dir_layers: Vec<TieredKvLayerDir>,
     d_generations: DeviceBuffer,
@@ -122,10 +127,10 @@ pub struct TieredKvShared {
     state: Mutex<TieredKvHostState>,
 }
 
-struct NumaInterleaveGuard(bool);
+pub(super) struct NumaInterleaveGuard(bool);
 
 impl NumaInterleaveGuard {
-    fn enter() -> Self {
+    pub(super) fn enter() -> Self {
         Self(set_thread_numa_interleave())
     }
 }
@@ -195,7 +200,7 @@ impl TieredKvShared {
         let layer_host_bytes = host_pages
             .checked_mul(compact_page_bytes)
             .context("TieredKvShared host layer byte size overflow")?;
-        {
+        if cfg.pages.is_none() {
             let _numa = NumaInterleaveGuard::enter();
             let total_gib = (num_layers * layer_host_bytes) as f64 / (1024.0 * 1024.0 * 1024.0);
             for li in 0..num_layers {
@@ -296,6 +301,8 @@ impl TieredKvShared {
             dcp_rank,
             host_layers,
             striped_history: false,
+            pages: cfg.pages,
+            layer_offset: cfg.layer_offset,
             dir_layers,
             d_generations,
             d_lane_boundary,
@@ -428,6 +435,15 @@ impl TieredKvShared {
         stream: OnecatStream,
     ) -> Result<()> {
         let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if self.layer_offset == 0
+            && let Some(pages) = &self.pages
+        {
+            pages.generations(
+                dirty_generations,
+                !overflow_active && st.host_seeded,
+                stream,
+            )?;
+        }
         if !dirty_generations.is_empty() {
             let mut min_vb = usize::MAX;
             let mut max_vb = 0usize;
@@ -534,7 +550,9 @@ impl TieredKvShared {
                         DevicePtr::from_buf_offset(b, off).as_ptr() as *const *mut c_void
                     }),
                     phys_block_ids: self.d_seed_ids.as_ptr() as *const i32,
-                    packed_staging: self.host_layers[li].as_device_mut_ptr().as_mut_ptr(),
+                    packed_staging: self.host_base(li),
+                    host_page_ptrs: self.pages.as_ref().map_or(ptr::null(), |p| p.ptr()),
+                    host_layer_offset: (self.layer_offset + li * self.compact_page_bytes) as i32,
                     num_blocks: count as i32,
                     num_layers: 1,
                     data_bytes_per_block: self.data_bytes_per_page as i32,
@@ -555,6 +573,13 @@ impl TieredKvShared {
         Ok(())
     }
 
+    fn host_base(&self, li: usize) -> *mut c_void {
+        self.pages.as_ref().map_or_else(
+            || self.host_layers[li].as_device_mut_ptr().as_mut_ptr(),
+            |p| p.ptr().cast_mut().cast(),
+        )
+    }
+
     /// Builds the flat C ABI descriptor for layer `layer_idx` and lane `lane_id` (`0`=Main, `1`=Lane).
     #[inline]
     pub fn layer_desc(
@@ -570,7 +595,9 @@ impl TieredKvShared {
             hot_v: kv.v_cache.as_mut_ptr(),
             hot_ks: kv.k_scales_mut_ptr() as *mut f32,
             hot_vs: kv.v_scales_mut_ptr() as *mut f32,
-            host_pages_base: self.host_layers[layer_idx].as_device_mut_ptr().as_mut_ptr(),
+            host_pages_base: self.host_base(layer_idx),
+            host_page_ptrs: self.pages.as_ref().map_or(ptr::null(), |p| p.ptr()),
+            host_layer_offset: (self.layer_offset + layer_idx * self.compact_page_bytes) as i32,
             generations: self.d_generations.as_ptr() as *const u64,
             hot_tags: dir.hot_tags.as_mut_ptr() as *mut u64,
             hot_owners: dir.hot_owners.as_mut_ptr() as *mut i32,

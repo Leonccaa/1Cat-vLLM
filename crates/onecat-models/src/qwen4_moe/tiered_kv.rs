@@ -131,6 +131,7 @@ pub(super) fn alloc_qwen4_kv_arena_and_tiered(
     mtp_kv_layers: usize,
     df_kv_per_block: usize,
     mtp_min_hot: Option<usize>,
+    bind: bool,
     max_step_tokens: usize,
     max_batch: usize,
     rank: usize,
@@ -161,7 +162,7 @@ pub(super) fn alloc_qwen4_kv_arena_and_tiered(
             dcp_size,
             qsa_idx_block_bytes,
             mtp_kv_layers,
-            df_kv_per_block + gpu_draft,
+            df_kv_per_block + gpu_draft + if tier_draft && bind { 8 / dcp_size } else { 0 },
             if tier_draft { draft_page } else { 0 },
         )
     };
@@ -186,13 +187,32 @@ pub(super) fn alloc_qwen4_kv_arena_and_tiered(
     let Some((total, hot)) = geom else {
         return Ok((kv_arena, None, native_usable, None));
     };
-    let config = TieredKvConfig {
+    let main_bytes = page(kv_codec) * num_kv_layers;
+    let pages = if bind && tier_draft {
+        Some(std::sync::Arc::new(
+            crate::blocks::ram_pages::RamPages::new(
+                sess,
+                total,
+                dcp_size,
+                dcp_rank,
+                main_bytes + draft_page,
+                (num_kv_layers + 1) * qsa_idx_block_bytes,
+                stream,
+            )?,
+        ))
+    } else {
+        None
+    };
+    let mut config = TieredKvConfig {
+        pages,
+        layer_offset: 0,
         total_virtual_blocks: total,
         l1_hot_virtual_blocks: hot,
         max_step_tokens,
         max_miss_capacity: (max_batch * 256).max(max_step_tokens).max(1024),
     };
-    let tier = TieredKvShared::alloc(sess, &kv_arena, config, rank, stream)?;
+    let tier = TieredKvShared::alloc(sess, &kv_arena, config.clone(), rank, stream)?;
+    config.layer_offset = main_bytes;
     Ok((kv_arena, Some(tier), total, tier_draft.then_some(config)))
 }
 
@@ -723,60 +743,21 @@ impl Qwen4MoeRank {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
+#[path = "tiered_kv_tests.rs"]
+mod tests;
 
-    #[test]
-    fn the_draft_layers_kv_shrinks_only_behind_a_host_backed_pool() {
-        use KvCodecKind::{Fp16, Int8PerTokenHead};
-        assert_eq!(mtp_kv_codec(Fp16, 2, true), Int8PerTokenHead);
-        assert_eq!(mtp_kv_codec(Fp16, 2, false), Fp16);
-        assert_eq!(mtp_kv_codec(Fp16, 1, true), Fp16);
-        assert_eq!(mtp_kv_codec(Int8PerTokenHead, 2, true), Int8PerTokenHead);
-    }
-
-    // Qwen 3.8 Flash-Next: 6,968 hot slots, 81 of them for the pass's own writes, 129 pages a query.
-    const AVAIL: usize = 6_887;
-    const TOPK: usize = 129;
-
-    #[test]
-    fn a_prompt_whose_blocks_all_fit_is_read_in_one_call() {
-        assert_eq!(prefill_sub_queries(AVAIL, TOPK, 1, 2_048, 650), None);
-        assert_eq!(prefill_sub_queries(AVAIL, TOPK, 1, 2_048, AVAIL), None);
-        assert_eq!(prefill_sub_queries(AVAIL, TOPK, 4, 2_048, 1_700), None);
-    }
-
-    #[test]
-    fn prompts_that_fit_alone_but_not_together_are_read_one_by_one() {
-        assert_eq!(
-            prefill_sub_queries(AVAIL, TOPK, 4, 2_048, 1_800),
-            Some(2_048)
-        );
-    }
-
-    #[test]
-    fn a_longer_prompt_is_cut_so_that_its_queries_fit() {
-        for (avail, topk) in [(AVAIL, TOPK), (40_000, TOPK), (1_000, TOPK), (6_887, 33)] {
-            let n = prefill_sub_queries(avail, topk, 1, 4_096, avail + 1).unwrap();
-            assert!((1..=256).contains(&n) && n * topk <= avail, "{n} queries");
-        }
-        assert_eq!(prefill_sub_queries(AVAIL, TOPK, 1, 48, 60_000), None);
-    }
-
-    #[test]
-    fn dcp_peers_split_the_same_queries_even_at_the_single_call_boundary() {
-        // DCP2, one 4096-token pass reserves 145 slots per rank for writes.
-        for (lo, hi, width) in [(16_397, 16_687, 64), (24_662, 24_952, 128)] {
-            let split = |local, common, blocks| {
-                let read = prefill_read_slots(local, common, 2, 145);
-                prefill_sub_queries(read, TOPK, 1, 4096, blocks)
-            };
-            assert_eq!(split(hi, 2 * hi, 32_768), Some(width + 64));
-            for local in [lo, hi] {
-                assert_eq!(split(local, 2 * lo, 32_768), Some(width));
-                assert_eq!(split(local, 2 * lo, lo - 145), None);
-                assert_eq!(split(local, 2 * lo, lo - 144), Some(width));
-            }
-        }
+impl super::Qwen4MoeRank {
+    pub(super) fn stripe_layout(&self) -> Option<crate::blocks::ram_pages::StripeLayout> {
+        let tier = self
+            .shared
+            .tiered_kv
+            .as_ref()
+            .filter(|t| t.striped_history)?;
+        let draft = self.shared.mtp.as_ref()?.tiered_kv.as_ref()?;
+        Some(crate::blocks::ram_pages::StripeLayout {
+            body: tier.host_bytes_per_virtual_block() + draft.host_bytes_per_virtual_block(),
+            index: self.kv_block_host_layout().qsa_idx_bytes,
+            pages: tier.pages.clone(),
+        })
     }
 }

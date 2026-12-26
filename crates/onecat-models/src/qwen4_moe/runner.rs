@@ -418,7 +418,7 @@ impl ModelRunner for Qwen4MoeRank {
         self.l1_hot_kv_blocks_impl()
     }
 
-    fn ram_stripe_layout(&self) -> Option<(usize, usize)> {
+    fn ram_stripe_layout(&self) -> Option<crate::blocks::ram_pages::StripeLayout> {
         self.stripe_layout()
     }
     fn active_kv_host_bytes(&self) -> usize {

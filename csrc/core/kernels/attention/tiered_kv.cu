@@ -68,7 +68,8 @@ __device__ __forceinline__ void copy_host_page_to_hot(
     const OnecatTieredKvLayerDesc& d, int32_t pb, int32_t hs) {
   const int64_t stride = compact_page_stride(d);
   const auto* src_bytes =
-      static_cast<const uint8_t*>(d.host_pages_base) + stride * pb;
+      d.host_page_ptrs ? reinterpret_cast<uint8_t*>(d.host_page_ptrs[pb]) + d.host_layer_offset
+                         : static_cast<const uint8_t*>(d.host_pages_base) + stride * pb;
   const int32_t data_u4 = d.data_bytes_per_page / static_cast<int32_t>(sizeof(uint4));
   const auto* src_k = reinterpret_cast<const uint4*>(src_bytes);
   const auto* src_v =
@@ -119,7 +120,8 @@ __global__ __launch_bounds__(256, 4) void tiered_kv_pack_blocks_kernel(
              static_cast<int64_t>(d.scale_bytes_per_block));
   const int64_t block_stride = static_cast<int64_t>(d.num_layers) * layer_stride;
   auto* stage_base =
-      static_cast<uint8_t*>(d.packed_staging) + block_stride * b + layer_stride * l;
+      d.host_page_ptrs ? reinterpret_cast<uint8_t*>(d.host_page_ptrs[b]) + d.host_layer_offset
+                        : static_cast<uint8_t*>(d.packed_staging) + block_stride * b + layer_stride * l;
 
   const int32_t data_u4 =
       d.data_bytes_per_block / static_cast<int32_t>(sizeof(uint4));
@@ -457,7 +459,8 @@ __global__ __launch_bounds__(128, 4) void tiered_kv_flush_writes_kernel(
   const int32_t tok_data_bytes = d.data_bytes_per_page / d.block_size;
   const int32_t tok_u4 = tok_data_bytes / static_cast<int32_t>(sizeof(uint4));
   const int64_t stride = compact_page_stride(d);
-  auto* dst_page = static_cast<uint8_t*>(d.host_pages_base) + stride * pb;
+  auto* dst_page = d.host_page_ptrs ? reinterpret_cast<uint8_t*>(d.host_page_ptrs[pb]) + d.host_layer_offset
+                         : static_cast<uint8_t*>(d.host_pages_base) + stride * pb;
   auto* dst_k = reinterpret_cast<uint4*>(dst_page + static_cast<int64_t>(off) * tok_data_bytes);
   auto* dst_v = reinterpret_cast<uint4*>(dst_page + d.data_bytes_per_page +
                                          static_cast<int64_t>(off) * tok_data_bytes);
@@ -905,7 +908,8 @@ __device__ __forceinline__ void copy_host_page_to_hot_warp(
     const OnecatTieredKvLayerDesc& d, int32_t pb, int32_t hs, int32_t lane) {
   const int64_t stride = compact_page_stride(d);
   const auto* src_page =
-      static_cast<const uint8_t*>(d.host_pages_base) + stride * pb;
+      d.host_page_ptrs ? reinterpret_cast<uint8_t*>(d.host_page_ptrs[pb]) + d.host_layer_offset
+                         : static_cast<const uint8_t*>(d.host_pages_base) + stride * pb;
   const int32_t data_u4 =
       d.data_bytes_per_page / static_cast<int32_t>(sizeof(uint4));
   const auto* src_k = reinterpret_cast<const uint4*>(src_page);

@@ -426,7 +426,7 @@ impl RankHiCacheHost {
             plan.host_kv.kv_replica_group_size.max(1)
         };
         let layout = runner.ram_stripe_layout();
-        let stripes = if let Some(layout) = layout {
+        let stripes = if let Some(layout) = &layout {
             Stripes::new(
                 sess,
                 rank,
@@ -569,6 +569,7 @@ impl RankHiCacheHost {
         &mut self,
         state_slab: &mut super::host_state_slab::HostStateSlab,
         evict_ops: &[HiCacheEvictOp],
+        stream: OnecatStream,
     ) -> Result<()> {
         // Finish any prior async D2H into `state_slab` and any prior H2D reading recycled `gdn_bufs`.
         state_slab.sync_stream()?;
@@ -583,7 +584,7 @@ impl RankHiCacheHost {
                     .stripes
                     .as_mut()
                     .context("missing RAM history stripes")?
-                    .release_tail(op.l2_slot_id),
+                    .release_tail(op.l2_slot_id, stream)?,
                 _ => {}
             }
         }

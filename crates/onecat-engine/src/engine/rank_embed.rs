@@ -12,9 +12,16 @@ pub(super) fn execute_rank_embed_chunk(
     if st.overlap.in_flight_slot.is_some() {
         st.overlap.drain_streams(stream)?;
     }
-    execute_state_slab_to_hicache_handoff_lockstep(ctx, st, hicache_evict_ops)?;
+    execute_state_slab_to_hicache_handoff_lockstep(ctx, st, hicache_evict_ops, stream)?;
     if let Some((dirty, overflow)) = tiered {
-        sync_tiered_kv_lockstep(ctx, st, &dirty, overflow, stream)?;
+        sync_tiered_kv_lockstep(
+            ctx,
+            st,
+            &dirty,
+            !hicache_evict_ops.is_empty(),
+            overflow,
+            stream,
+        )?;
     }
     execute_hicache_evicts_lockstep(ctx, st, hicache_evict_ops, stream)?;
     let hidden = st
