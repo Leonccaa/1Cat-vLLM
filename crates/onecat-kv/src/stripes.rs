@@ -54,7 +54,7 @@ impl Stripes {
             return false;
         }
         // A popped parent can have several previously popped children.
-        for (child, parent) in self.parents.drain(..).rev() {
+        for &(child, parent) in self.parents.iter().rev() {
             if self.incomplete.contains(&parent) {
                 self.incomplete.insert(child);
             }
@@ -452,7 +452,11 @@ mod tests {
         l.record_evict(9, 5, Some(3), None).unwrap();
         l.record_evict(1, 1, None, None).unwrap();
         l.record_evict(3, 3, None, None).unwrap();
+        l.note_leaf_pop(7, None, false);
         l.note_leaf_pop(1, Some(0), true);
+        // Another checkpoint can be attached between two rounds of pops
+        // in the same dispatch. The parent is still resident at this point.
+        assert!(l.attach_gdn_snapshot(9, 3, None));
         l.note_leaf_pop(3, Some(0), true);
         l.note_leaf_pop(0, None, false);
         assert!(!l.attach_gdn_snapshot(1, 1, None));
