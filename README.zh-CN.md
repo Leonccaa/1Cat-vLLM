@@ -82,7 +82,7 @@ onecat --version
 onecat doctor
 ```
 
-**从 2.0.x 升级**　C ABI 已升至 [`20400`](csrc/core/include/onecat/types.h#L16)。用同一发行包成对更新 `onecat` 和 `lib1cat_sm70.so`，再运行 `onecat doctor` 确认加载的库。模型权重需单独准备。
+**从 2.0.x 升级**　C ABI 已升至 [`20401`](csrc/core/include/onecat/types.h#L16)。用同一发行包成对更新 `onecat` 和 `lib1cat_sm70.so`，再运行 `onecat doctor` 确认加载的库。模型权重需单独准备。
 
 [Ubuntu 安装包 .deb](https://github.com/1CatAI/1CatRT/releases/download/v2.1.0/1catrt_2.1.0_amd64.deb) · [便携包 .tar.gz](https://github.com/1CatAI/1CatRT/releases/download/v2.1.0/1catrt-2.1.0-linux-x86_64-sm70.tar.gz) · [校验值](https://github.com/1CatAI/1CatRT/releases/download/v2.1.0/SHA256SUMS) · [柜机多节点部署](https://github.com/1CatAI/1CatRT/blob/v2.1.0/docs/sm70_deployment_guide.md?plain=1#L123-L155)
 
@@ -308,7 +308,7 @@ onecat serve --model /models/Qwen3.8-Flash-Next-NVFP4 \
 
 **模型实现** · [`mistral5`](crates/onecat-models/src/mistral5) 和 [`muse_glimmer`](crates/onecat-models/src/muse_glimmer) 与千问、DeepSeek 等家族复用[公共组件](crates/onecat-models/src/blocks)。调度器通过 `ModelRunner` 驱动模型。
 
-**Rust 与 CUDA 的边界** · 只有 `onecat-ops` 直接依赖 `onecat-sys`。[C 头文件](csrc/core/include/onecat/types.h#L16)和 [Rust 绑定](crates/onecat-sys/src/ffi.rs#L9)共享 ABI `20400`，对应 414 个符号。
+**Rust 与 CUDA 的边界** · 只有 `onecat-ops` 直接依赖 `onecat-sys`。[C 头文件](csrc/core/include/onecat/types.h#L16)和 [Rust 绑定](crates/onecat-sys/src/ffi.rs#L9)共享 ABI `20401`，对应 414 个符号。
 
 [共享运行时](csrc/core/runtime) · [多卡通信](csrc/core/comm) · [SM70 算子](csrc/sm70/kernels) · [SM86 算子](csrc/sm86/kernels) · [v2.0.0 架构图存档](docs/assets/1catrt-architecture.zh-CN.png)
 

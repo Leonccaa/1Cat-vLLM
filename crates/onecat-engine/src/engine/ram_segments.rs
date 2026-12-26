@@ -40,7 +40,10 @@ impl Stripes {
         // A stripe stores one body on its DCP owner and every rank's local
         // index for every member of the stripe. Never split a state snapshot.
         let (body, index) = (layout.body, layout.index);
-        let stride = body + index * dcp;
+        let stride = layout
+            .pages
+            .as_ref()
+            .map_or(body + index * dcp, |p| p.stride());
         let rows = state / stride;
         let count = bytes
             .checked_div(onecat_ops::mem::prefaulted_bytes(state))

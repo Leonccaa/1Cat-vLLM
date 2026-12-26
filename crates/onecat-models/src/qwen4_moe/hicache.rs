@@ -182,19 +182,16 @@ impl Qwen4MoeRank {
     pub(super) fn active_kv_host_bytes_impl(&self) -> usize {
         let sh = &self.shared;
         let draft = sh.mtp.as_ref().and_then(|m| m.tiered_kv.as_ref());
-        if sh.tiered_kv.as_ref().is_some_and(|t| t.striped_history) {
-            return sh
-                .tiered_kv
-                .iter()
-                .chain(draft)
-                .map(TieredKvShared::registered_bytes)
-                .sum();
+        if let Some(pages) = sh.tiered_kv.as_ref().and_then(|t| t.pages.as_ref()) {
+            // Target and MTP share a single page-aligned allocation.
+            return pages.registered_bytes();
         }
-        sh.tiered_kv
-            .iter()
-            .chain(draft)
-            .map(TieredKvShared::host_bytes)
-            .sum()
+        let tiers = sh.tiered_kv.iter().chain(draft);
+        if sh.tiered_kv.as_ref().is_some_and(|t| t.striped_history) {
+            tiers.map(TieredKvShared::registered_bytes).sum()
+        } else {
+            tiers.map(TieredKvShared::host_bytes).sum()
+        }
     }
 
     // During overflow a virtual draft block lives in RAM, not at its GPU slot number.

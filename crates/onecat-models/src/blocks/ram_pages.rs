@@ -147,7 +147,7 @@ impl Bindings {
 }
 
 pub struct RamPages {
-    _storage: PinnedBuf<u8>,
+    storage: PinnedBuf<u8>,
     table: DeviceBuffer,
     bindings: Mutex<Bindings>,
     bytes: usize,
@@ -156,7 +156,25 @@ pub struct RamPages {
     rank: usize,
 }
 
+// In bind mode CUDA reads the history body directly as 16-byte vectors.
+// The two packed sharded INT8 indices together need not be 16-byte aligned.
+fn body_offset(index: usize, dcp: usize) -> usize {
+    (index * dcp).next_multiple_of(16)
+}
+
+fn body_delta(index: usize, dcp: usize, rank: usize) -> usize {
+    body_offset(index, dcp) - rank * index
+}
+
 impl RamPages {
+    pub(crate) fn registered_bytes(&self) -> usize {
+        mem::prefaulted_bytes(self.storage.len())
+    }
+
+    pub fn stride(&self) -> usize {
+        body_offset(self.index, self.dcp) + self.bytes
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn new(
         sess: &Session,
@@ -175,7 +193,7 @@ impl RamPages {
         let table = sess.alloc_buffer(pages * 8)?;
         table.copy_from_host_slice(&active, stream)?;
         Ok(Self {
-            _storage: storage,
+            storage,
             table,
             bindings: Mutex::new(Bindings {
                 active,
@@ -191,8 +209,11 @@ impl RamPages {
     /// Release the physical extent before handing it to the state DMA.
     /// Main and MTP join their write-behind streams on the compute stream.
     pub fn retire(&self, buf: &PinnedBuf<u8>, stream: OnecatStream) -> Result<()> {
-        let stride = self.index * self.dcp + self.bytes;
-        let first = buf.as_host_ptr().byte_add(self.index * self.dcp).as_u64();
+        let stride = self.stride();
+        let first = buf
+            .as_host_ptr()
+            .byte_add(body_offset(self.index, self.dcp))
+            .as_u64();
         let mut b = self.bindings.lock().unwrap_or_else(|e| e.into_inner());
         mem::stream_sync(stream)?;
         let (mut changed, _) = b.retire(first, stride, buf.len() / stride, self.bytes)?;
@@ -264,7 +285,8 @@ impl RamPages {
 
     // Index rows for all DCP owners precede a single local body in each stripe.
     fn key(&self, ptr: HostPtr) -> u64 {
-        ptr.byte_add((self.dcp - self.rank) * self.index).as_u64()
+        ptr.byte_add(body_delta(self.index, self.dcp, self.rank))
+            .as_u64()
     }
 
     pub(crate) fn save(&self, ops: &[(usize, HostMutPtr)], stream: OnecatStream) -> Result<()> {
@@ -297,6 +319,25 @@ impl RamPages {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn bound_rows_align_body_after_both_shards() {
+        let bytes = 13 * 8320;
+        for index in [13 * 132, 13 * 256, 13 * 1024] {
+            let offset = body_offset(index, 2);
+            let stride = offset + bytes;
+            let rows = 29_062_160 / stride;
+            assert!((2 * index..2 * index + 16).contains(&offset));
+            for row in [0, 1, rows - 1] {
+                for rank in [0, 1] {
+                    let slot = row * stride + rank * index;
+                    let body = slot + body_delta(index, 2, rank);
+                    assert_eq!(body % 16, 0);
+                    assert!(slot + index <= body && body + bytes <= 29_062_160);
+                }
+            }
+        }
+    }
     #[test]
     fn a_restore_can_outlive_its_history_slot() {
         let mut b = Bindings {
