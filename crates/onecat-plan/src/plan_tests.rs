@@ -254,6 +254,15 @@ fn parses_all_five_model_families_and_generation_config_eos() {
     }))
     .unwrap();
     assert_eq!(ct_fp8.quant_scheme, QuantScheme::Fp8Block);
+    let mixed = ModelConfig::from_json_value(&json!({
+        "architectures": ["Qwen3_5ForConditionalGeneration"], "model_type": "qwen3_5", "num_hidden_layers": 4,
+        "quantization_config": { "quant_method": "compressed-tensors", "format": "mixed-precision", "config_groups": {
+            "group_0": { "format": "float-quantized", "weights": { "num_bits": 8, "type": "float" } },
+            "group_1": { "format": "nvfp4-pack-quantized", "weights": { "num_bits": 4, "type": "float" } }
+        } }
+    })).unwrap();
+    assert_eq!(mixed.quant_scheme, QuantScheme::Nvfp4);
+    assert!((mixed.quant_bits_per_weight - 5.8).abs() < 1e-4);
 
     // Invalid layer_types length and unknown variant rejected.
     assert!(

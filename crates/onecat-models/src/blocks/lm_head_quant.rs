@@ -618,3 +618,42 @@ pub(super) fn reconcile_optional_packs(
     }
     Ok(())
 }
+
+impl super::lm_head::UnifiedLmHead {
+    /// Lazily packs the INT4-QPN4 LM head once in TP lockstep (for certified verify & selector).
+    pub fn ensure_qpn4_ready(
+        &mut self,
+        sess: &Session,
+        comm: Option<&Comm>,
+        stream: OnecatStream,
+    ) -> Result<()> {
+        if self.qpn4_initialized || self.qpn4_draft.is_some() {
+            self.qpn4_initialized = true;
+            return Ok(());
+        }
+        self.qpn4_initialized = true;
+        if self.is_sharded() {
+            let _ = self.ensure_p2p_ll_ready(comm, false)?;
+        }
+        let Some(fp16_ptr) = self.weight.as_fp16_ptr() else {
+            return Ok(());
+        };
+        if !self.can_capture_argmax(comm) {
+            return Ok(());
+        }
+        self.qpn4_draft = pack_qpn4_lm_head(
+            sess,
+            comm,
+            self.rank,
+            self.tp_size,
+            fp16_ptr,
+            self.vocab_owned(),
+            self.vocab_local,
+            self.hidden_size,
+            &self.d_local_max_ids,
+            &self.d_gather_max_ids,
+            stream,
+        )?;
+        Ok(())
+    }
+}

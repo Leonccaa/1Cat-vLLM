@@ -15,6 +15,7 @@
 #include <type_traits>
 
 #include "dense_tiled_hmma.cuh"
+#include "fp8_rows_sm70.cuh"
 #include "nvfp4_rows_sm70.cuh"
 #include "onecat/ops_gemm.h"
 
@@ -23,9 +24,11 @@ namespace {
 using onecat::sm70::ceil_div;
 using onecat::sm70::check_kernel_launch;
 using onecat::sm70::dense_detail::dp_escape_u4;
+using onecat::sm70::dense_detail::dp_push_rotated_v4;
 using onecat::sm70::dense_detail::kEpiMultiOut;
 using onecat::sm70::dense_detail::kEpiStandard;
 using onecat::sm70::dense_detail::launch_dense_tiled_hmma_typed;
+using onecat::sm70::dense_detail::launch_fp8_per_channel_rows;
 using onecat::sm70::dense_detail::launch_fp8_qpn8_dense;
 using onecat::sm70::dense_detail::launch_fp8_qpn8_small_m;
 using onecat::sm70::dense_detail::launch_nvfp4_rows;
@@ -52,15 +55,12 @@ __global__ __launch_bounds__(256, 4) void dense_direct_push_post_fp16_kernel(
       (PushWorld == 4) ? ((slot == 0u) ? mb.slot0[1] : mb.slot1[1]) : nullptr;
   uint4* const tx2 =
       (PushWorld == 4) ? ((slot == 0u) ? mb.slot0[2] : mb.slot1[2]) : nullptr;
+  const int rot = static_cast<int>(blockIdx.x) + (static_cast<int>(threadIdx.x) >> 5);
   const size_t stride = static_cast<size_t>(gridDim.x) * blockDim.x;
   for (size_t idx = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
        idx < total_u4; idx += stride) {
-    const uint4 esc = dp_escape_u4(__ldg(src_u4 + idx));
-    dp_st_vol_v4(tx0 + idx, esc);
-    if constexpr (PushWorld == 4) {
-      dp_st_vol_v4(tx1 + idx, esc);
-      dp_st_vol_v4(tx2 + idx, esc);
-    }
+    dp_push_rotated_v4<PushWorld>(tx0, tx1, tx2, idx,
+                                  dp_escape_u4(__ldg(src_u4 + idx)), rot);
   }
 }
 
@@ -162,12 +162,9 @@ __global__ __launch_bounds__(256, 4) void dense_splitk_reduce_epilogue_kernel(
         pack_h2_u32(__floats2half2_rn(a1.x, a1.y)),
         pack_h2_u32(__floats2half2_rn(a1.z, a1.w)));
     reinterpret_cast<uint4*>(mo.outs[0])[tid_g] = v;
-    const uint4 esc = dp_escape_u4(v);
-    dp_st_vol_v4(tx0 + tid_g, esc);
-    if constexpr (PushWorld == 4) {
-      dp_st_vol_v4(tx1 + tid_g, esc);
-      dp_st_vol_v4(tx2 + tid_g, esc);
-    }
+    const int rot =
+        static_cast<int>(blockIdx.x) + (static_cast<int>(threadIdx.x) >> 5);
+    dp_push_rotated_v4<PushWorld>(tx0, tx1, tx2, tid_g, dp_escape_u4(v), rot);
   } else if constexpr (EpiMode == kEpiSiluMul) {
     const size_t tot_f4 =
         static_cast<size_t>(m) * static_cast<size_t>(n_out >> 2);
@@ -363,9 +360,10 @@ OnecatStatus launch_fp8_qpn8_dense(
     *ba_handled = false;
   }
   const int32_t bk = (mw.block_k > 0) ? mw.block_k : 128;
+  const bool is_per_channel = (mw.block_n == 1 && bk >= k);
   const bool bk_pow2 = ((bk & (bk - 1)) == 0);
   const bool tiled_eligible =
-      (m >= 17 && m <= 512 && a_fp16 != nullptr && bk_pow2 &&
+      (m >= 17 && m <= 512 && a_fp16 != nullptr && (bk_pow2 || is_per_channel) &&
        ((reinterpret_cast<uintptr_t>(a_fp16) & 15u) == 0u) && (k % 64) == 0);
   // Route small/medium weights (N < 8192, where dense_tiled_hmma's N/128 grid
   // would under-saturate V100's 80 SMs at M <= 48) to small-M direct coop_batch;
@@ -383,6 +381,11 @@ OnecatStatus launch_fp8_qpn8_dense(
         cu_stream);
   }
   if (tiled_eligible) {
+    if (is_per_channel) {
+      return launch_dense_tiled_hmma_typed<Fp8PerChanQpn8Tag>(
+          a_fp16, mw, mo, out_k16, workspace, workspace_bytes, mb, push_world,
+          fuse_silu_mul, m, n_out, k, cu_stream);
+    }
     return launch_dense_tiled_hmma_typed<wload::Fp8Qpn8Tag>(
         a_fp16, mw, mo, out_k16, workspace, workspace_bytes, mb, push_world,
         fuse_silu_mul, m, n_out, k, cu_stream);
@@ -537,11 +540,12 @@ extern "C" OnecatStatus onecat_dense_linear_ex(
         OnecatStatus st = onecat_nvfp4_gemm_qkvz_ba_m8(sess, &qd, stream);
         if (st != ONECAT_ERR_UNSUPPORTED) return st;
       }
-      if (num_w == 1 && push_world == 0) {
+      if (num_w == 1) {
         OnecatStatus st = launch_nvfp4_rows(
             static_cast<const uint8_t*>(mw.codes[0]),
             static_cast<const uint8_t*>(mw.scales[0]), mw.global_scales[0],
-            a_fp16, mo, out_k16, fuse_silu, m, total_out_n, k, cu_stream);
+            a_fp16, mo, out_k16, mb, push_world, fuse_silu, m, total_out_n, k,
+            cu_stream);
         if (st == ONECAT_OK) return launch_ba_tail(sess, desc, stream);
         if (st != ONECAT_ERR_UNSUPPORTED) return st;
       }
@@ -621,9 +625,19 @@ extern "C" OnecatStatus onecat_dense_linear_ex(
   if (desc->weight_dtype == ONECAT_DTYPE_FP8_E4M3) {
     const int32_t bn = (desc->block_n > 0) ? desc->block_n : 128;
     const int32_t bk = (desc->block_k > 0) ? desc->block_k : 128;
+    const bool is_per_channel = (bn == 1 && bk >= k);
     if (desc->layout == ONECAT_LAYOUT_FP8_QPN8 && m <= 512 &&
         ((k % 128) == 0 || ((k % 32) == 0 && m <= 48)) && all_w_mod32 &&
-        all_o_mod32 && (bn % 32) == 0 && (bk % 16) == 0) {
+        all_o_mod32 &&
+        (is_per_channel || ((bn % 32) == 0 && (bk % 16) == 0))) {
+      if (is_per_channel && num_w == 1 && m >= 17 && m <= 256) {
+        OnecatStatus st = launch_fp8_per_channel_rows(
+            static_cast<const uint8_t*>(mw.codes[0]),
+            static_cast<const float*>(mw.scales[0]), a_fp16, mo, out_k16, mb,
+            push_world, fuse_silu, m, total_out_n, k, cu_stream);
+        if (st == ONECAT_OK) return launch_ba_tail(sess, desc, stream);
+        if (st != ONECAT_ERR_UNSUPPORTED) return st;
+      }
       bool ba_handled = false;
       OnecatStatus st = launch_fp8_qpn8_dense(
           a_fp16, a_k16, mw, mo, out_k16,

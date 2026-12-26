@@ -550,6 +550,11 @@ impl SharedDFlash2Engine {
     }
 
     #[inline]
+    pub fn has_candidate_selector(&self) -> bool {
+        self.candidate_selector.is_some()
+    }
+
+    #[inline]
     pub fn invalidate_bt_cache(&mut self) {
         self.last_uploaded_bt_row_lens.fill(0);
         self.last_uploaded_bt_stride = 0;

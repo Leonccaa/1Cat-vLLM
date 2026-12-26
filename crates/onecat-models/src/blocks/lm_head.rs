@@ -128,6 +128,7 @@ pub struct UnifiedLmHead {
     hot_nvfp4_initialized: bool,
     pub(super) qpn8_target: Option<PackedQpnWeight>,
     pub(super) qpn4_draft: Option<PackedQpnWeight>,
+    pub(super) qpn4_initialized: bool,
     pub(super) hot_qpn_draft: Option<HotQpnDraftHead>,
 }
 
@@ -202,6 +203,7 @@ impl UnifiedLmHead {
             hot_nvfp4_initialized: false,
             qpn8_target: None,
             qpn4_draft: None,
+            qpn4_initialized: false,
             hot_qpn_draft: None,
         })
     }
@@ -211,18 +213,15 @@ impl UnifiedLmHead {
         self.unpadded_vocab_size = unpadded.clamp(0, self.vocab_size);
         self
     }
-
     #[inline]
     pub fn with_final_logit_softcapping(mut self, cap: Option<f32>) -> Self {
         self.final_logit_softcapping = cap.filter(|&c| c > 0.0 && c.is_finite());
         self
     }
-
     #[inline]
     pub fn is_active(&self) -> bool {
         self.weight.is_active()
     }
-
     #[inline]
     pub fn logits_ptr(&self) -> *const c_void {
         if self.is_active() && (self.sharded || self.rank == 0) {
@@ -231,29 +230,22 @@ impl UnifiedLmHead {
             ptr::null()
         }
     }
-
     #[inline]
     pub fn is_sharded(&self) -> bool {
         self.sharded
     }
-
-    /// Returns `true` when this rank owns a disjoint vocabulary slice (vocab-sharded on TP>1,
-    /// or 100% of the vocabulary on TP=1 where `vocab_local == vocab_size, vocab_offset == 0`).
     #[inline]
     pub fn vocab_owned(&self) -> bool {
         self.sharded || self.tp_size == 1
     }
-
     #[inline]
     pub(super) fn mark_local_argmax_ready(&self) {
         self.local_argmax_ready.store(true, Ordering::Relaxed);
     }
-
     #[inline]
     fn has_local_argmax(&self) -> bool {
         self.sharded || (self.vocab_owned() && self.local_argmax_ready.load(Ordering::Relaxed))
     }
-
     #[inline]
     pub fn can_capture_argmax(&self, comm: Option<&Comm>) -> bool {
         self.vocab_owned()
