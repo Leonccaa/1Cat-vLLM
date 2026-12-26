@@ -249,6 +249,40 @@ pub(crate) fn touch_resident_ancestors(
     hc.touch_resident_ancestors_fast(resident, matched_blocks, block_size);
 }
 
+/// Where a prompt's states are saved that others may go on from.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(crate) struct SharedCheckpoints {
+    /// Where another prompt left the same path, sorted.
+    forks: Vec<usize>,
+    /// Where the last message ends, if a state is saved there in place of one at the prompt's end.
+    turn_end: Option<usize>,
+}
+
+impl SharedCheckpoints {
+    /// `planned` are the protected ones of a plan, `detected` those of them where paths part.
+    pub(super) fn new(planned: Vec<usize>, turn_end: Option<usize>, detected: &[usize]) -> Self {
+        let turn_end = turn_end.filter(|t| planned.contains(t) && !detected.contains(t));
+        let mut forks = planned;
+        forks.retain(|&t| Some(t) != turn_end);
+        Self { forks, turn_end }
+    }
+
+    pub(super) fn add_fork(&mut self, at: usize) {
+        self.turn_end = self.turn_end.filter(|&t| t != at);
+        if let Err(place) = self.forks.binary_search(&at) {
+            self.forks.insert(place, at);
+        }
+    }
+
+    pub(super) fn is_fork(&self, at: usize) -> bool {
+        self.forks.binary_search(&at).is_ok()
+    }
+
+    pub(super) fn turn_end(&self) -> Option<usize> {
+        self.turn_end
+    }
+}
+
 /// Computes the FlashStates incremental rebuild span for a checkpoint at `token_count`.
 #[inline]
 pub(crate) fn checkpoint_rebuild_tokens(

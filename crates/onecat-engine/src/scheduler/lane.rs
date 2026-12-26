@@ -14,6 +14,7 @@ use tracing::warn;
 use crate::request::{GenerateRequest, VisionImageInput};
 
 use super::detokenizer::SeqDetokState;
+use super::prefix_boundaries::SharedCheckpoints;
 use super::vision_prefix::{
     commit_kv_prefix, commit_prefill_prefix_at, common_multimodal_prefix_len,
 };
@@ -32,7 +33,7 @@ pub(super) struct LaneJob {
     pub(super) in_flight_gdn_save: Option<(usize, i32, u64, CheckpointTier)>,
     pub(super) checkpoint_targets: Vec<usize>,
     pub(super) periodic_checkpoints: Vec<usize>,
-    pub(super) split_checkpoints: Vec<usize>,
+    pub(super) split_checkpoints: SharedCheckpoints,
     pub(super) computed_tokens: usize,
     pub(super) target_lane_tokens: usize,
     pub(super) preempted_generated_tokens: Vec<i32>,
@@ -264,10 +265,7 @@ impl ContinuousScheduler {
                         peer.checkpoint_targets.push(aligned);
                         peer.checkpoint_targets.sort_unstable();
                     }
-                    if peer.split_checkpoints.binary_search(&aligned).is_err() {
-                        peer.split_checkpoints.push(aligned);
-                        peer.split_checkpoints.sort_unstable();
-                    }
+                    peer.split_checkpoints.add_fork(aligned);
                 }
             }
         }
