@@ -372,26 +372,22 @@ impl SpecSlotState {
             .retain(|&(lblk, _)| last_accepted_pos >= lblk * bs);
     }
 
-    /// Emits GPU KV block copies (`sblk -> real_blk`) for every staged logical block that now has
-    /// a real physical block in `known_blocks`, immediately releasing the staging block.
-    pub(super) fn drain_ready_copies(
-        &mut self,
-        known_blocks: &[i32],
-        src_out: &mut Vec<i32>,
-        dst_out: &mut Vec<i32>,
-    ) {
+    /// The KV block copies `(staging block, real block)` of every staged logical block that now has
+    /// a real physical block in `known_blocks`; their staging blocks are free again.
+    pub(super) fn drain_ready_copies(&mut self, known_blocks: &[i32]) -> Vec<(i32, i32)> {
+        let mut copies = Vec::new();
         self.staged_blocks.retain(|&(lblk, sblk)| {
             if lblk < known_blocks.len() && known_blocks[lblk] >= 0 {
                 let real_blk = known_blocks[lblk];
                 if real_blk != sblk {
-                    src_out.push(sblk);
-                    dst_out.push(real_blk);
+                    copies.push((sblk, real_blk));
                 }
                 false
             } else {
                 true
             }
         });
+        copies
     }
 
     /// Returns `true` when enough free staging blocks exist to prelaunch `[next_pos .. next_pos + draft_k]`

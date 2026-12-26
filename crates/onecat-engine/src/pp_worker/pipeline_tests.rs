@@ -500,11 +500,7 @@ fn staging_ring_prelaunches_across_16_token_kv_block_boundaries_without_abort() 
     // Scheduler catches up and allocates real physical blocks 13 (mod 4 == 1) and 14 (mod 4 == 2).
     known_blocks.push(13);
     known_blocks.push(14);
-    let mut src = Vec::new();
-    let mut dst = Vec::new();
-    st.drain_ready_copies(&known_blocks, &mut src, &mut dst);
-    assert_eq!(src, vec![s1, s2]);
-    assert_eq!(dst, vec![13, 14]);
+    assert_eq!(st.drain_ready_copies(&known_blocks), [(s1, 13), (s2, 14)]);
     assert_eq!(st.free_staging_blocks(cap), cap);
 }
 

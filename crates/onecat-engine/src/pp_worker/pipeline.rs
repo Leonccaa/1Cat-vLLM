@@ -220,26 +220,7 @@ impl PpCoordinator {
                 .collect();
             let sub =
                 self.build_decode_subset_step(base, &orig_subset, include_resets && mb_idx == 0);
-            let (commit_slots, commit_accept_idx, kv_copy_src, kv_copy_dst) = if mb_idx == 0 {
-                self.take_maintenance()
-            } else {
-                (Vec::new(), Vec::new(), Vec::new(), Vec::new())
-            };
-            let prefix_deltas = if mb_idx == 0 {
-                self.take_prefix_deltas()
-            } else {
-                Vec::new()
-            };
-            let frame = Arc::new(PpWireFrame {
-                step: sub,
-                mode: STEP_MODE_STANDARD,
-                micro_batch_id: slice.micro_batch_id,
-                commit_slots,
-                commit_accept_idx,
-                kv_copy_src,
-                kv_copy_dst,
-                prefix_deltas,
-            });
+            let frame = self.next_frame(sub, STEP_MODE_STANDARD, slice.micro_batch_id);
             let payload = self.encode_frame_for_peers(&frame);
             for (idx, sock) in self.peer_streams.iter_mut().enumerate() {
                 write_frame(sock, TAG_STEP, &payload).with_context(|| {
@@ -352,8 +333,8 @@ impl PpCoordinator {
                         verify_len: verify_k,
                     });
                 }
-                self.pending_commit_slots.push(seq.slot);
-                self.pending_commit_accept_idx.push((acc_cnt - 1) as i32);
+                self.maintenance
+                    .queue_commit(seq.slot, (acc_cnt - 1) as i32);
             }
         }
         Ok(())
