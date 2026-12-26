@@ -162,11 +162,22 @@ fn muse_glimmer_masks_follow_the_control_tokens() {
     let call = compile_tool_grammar(Some(&tools), &ToolChoice::Required, opts)
         .unwrap()
         .unwrap();
-    for (constraint, header, body) in [
+    let commentary = [
+        ("assistant to=commentary", message),
+        ("<atem:function_calls", eom),
+        ("", start),
+    ];
+    for (constraint, commentary, header, body) in [
         // The string spells a marker in ordinary characters.
-        (answer, "assistant to=user", r#"{"a":"<|eom|>"}"#),
+        (
+            answer,
+            &commentary[..0],
+            "assistant to=user",
+            r#"{"a":"<|eom|>"}"#,
+        ),
         (
             call,
+            &commentary[..],
             "assistant to=ls",
             "<atem:function_calls>\n<atem:invoke name=\"ls\">\n</atem:invoke>\n</atem:function_calls>",
         ),
@@ -174,13 +185,9 @@ fn muse_glimmer_masks_follow_the_control_tokens() {
         let mask = constraint.instantiate(&factory, n, true, false).unwrap();
         let allowed = |text: &str| mask.allowed_token_bitmask(text, n).unwrap();
         let mut text = String::new();
-        for (plain, control) in [
-            (" to=self", message),
-            ("<|eom|", eom),
-            ("", start),
-            (header, message),
-            (body, eot),
-        ] {
+        let thought = [(" to=self", message), ("<|eom|", eom), ("", start)];
+        let end = [(header, message), (body, eot)];
+        for &(plain, control) in thought.iter().chain(commentary).chain(&end) {
             for c in plain.chars() {
                 let bits = allowed(&text);
                 assert!(bit_is_set(&bits, c as usize), "{text:?} {c:?}");
@@ -191,7 +198,8 @@ fn muse_glimmer_masks_follow_the_control_tokens() {
             }
             let bits = allowed(&text);
             assert!(bit_is_set(&bits, control), "{text:?} {control}");
-            // In particular, a thought cannot spell out the marker that ends it.
+            // In particular, a thought cannot spell out the marker that ends it, and commentary
+            // cannot open a call.
             assert!(!bit_is_set(&bits, b'>' as usize), "{text:?}");
             mask.on_token_committed(control as i32);
             text.push_str(CONTROL[control - start]);
