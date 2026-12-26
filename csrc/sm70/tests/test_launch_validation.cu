@@ -314,6 +314,26 @@ int main() {
     CHECK(onecat::comm::query_onecat_stream_sm_count(9999, comp, &bad_dev_sms) != ONECAT_OK,
           "query_onecat_stream_sm_count on unknown device must fail closed");
     CHECK(bad_dev_sms == -99, "failed query_onecat_stream_sm_count must not clobber out_sms");
+
+    // Regression for #2232: querying stream SM count during CUDA Graph capture
+    // must never invoke cuStreamGetGreenCtx or invalidate capture on Driver 550.
+    cudaStream_t cu_comp = onecat::detail::unwrap_stream(comp);
+    CHECK(cudaStreamBeginCapture(cu_comp, cudaStreamCaptureModeRelaxed) == cudaSuccess,
+          "begin capture for stream SM count check");
+    int32_t cap_query_sms = -1;
+    CHECK(onecat::comm::query_onecat_stream_sm_count(device, comp, &cap_query_sms) == ONECAT_OK,
+          "query_onecat_stream_sm_count during capture");
+    CHECK(cap_query_sms == attr, "onecat stream SM count during capture matches device SMs");
+    int32_t raw_cap_sms = -1;
+    CHECK(onecat::comm::query_stream_sm_count(device, cu_comp, &raw_cap_sms) == ONECAT_OK,
+          "query_stream_sm_count during capture");
+    CHECK(raw_cap_sms == attr, "warmed raw stream SM count during capture matches device SMs");
+    cudaGraph_t cap_graph = nullptr;
+    CHECK(cudaStreamEndCapture(cu_comp, &cap_graph) == cudaSuccess && cap_graph != nullptr,
+          "end capture must remain valid after SM count queries (#2232)");
+    if (cap_graph != nullptr) {
+      (void)cudaGraphDestroy(cap_graph);
+    }
   }
   test_sm_count_of_an_unknown_device_fails();
   test_markov_multi_step(session);

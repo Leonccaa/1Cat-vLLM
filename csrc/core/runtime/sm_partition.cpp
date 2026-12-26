@@ -323,6 +323,7 @@ OnecatStatus onecat_sm_partition_create(OnecatSession sess,
     ONECAT_CUDA_CHECK(cudaStreamCreateWithFlags(&impl->stream_wrapper.stream,
                                                 cudaStreamNonBlocking));
     impl->stream_wrapper.device_id = device_id;
+    impl->stream_wrapper.green_ctx_sms = 0;
     impl->stream_wrapper.owned = false;
     OnecatStatus scratch_st =
         onecat::detail::alloc_mla_topk_mcta_scratch(impl->stream_wrapper);
@@ -434,6 +435,7 @@ OnecatStatus onecat_sm_partition_create(OnecatSession sess,
       (group.sm.smCount > 0u) ? static_cast<int32_t>(group.sm.smCount) : want;
   impl->stream_wrapper.stream = reinterpret_cast<cudaStream_t>(cu_stream);
   impl->stream_wrapper.device_id = device_id;
+  impl->stream_wrapper.green_ctx_sms = granted;
   impl->stream_wrapper.owned = false;
   OnecatStatus scratch_st =
       onecat::detail::alloc_mla_topk_mcta_scratch(impl->stream_wrapper);
@@ -602,6 +604,7 @@ OnecatStatus onecat_sm_partition_create_pair(OnecatSession sess,
     }
     out->stream_wrapper.stream = reinterpret_cast<cudaStream_t>(cu_stream);
     out->stream_wrapper.device_id = device_id;
+    out->stream_wrapper.green_ctx_sms = static_cast<int32_t>(res->sm.smCount);
     out->stream_wrapper.owned = false;
     OnecatStatus scratch_st =
         onecat::detail::alloc_mla_topk_mcta_scratch(out->stream_wrapper);
