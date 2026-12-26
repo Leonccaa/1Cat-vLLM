@@ -63,10 +63,14 @@ impl HostKvPlan {
             && self.total_virtual_blocks > self.l1_hot_virtual_blocks
     }
 
-    /// The part of the budget that may hold copies of evicted KV blocks: none when the KV pool
-    /// itself is backed by host RAM (`host_backed`, what the runner really built). The plan only
-    /// estimates that: when the runner finds the GPU pool as large and keeps it there, the share
-    /// planned for the host-backed pool is free, and the copies get it.
+    /// Only KV blocks are shared by replicas. Each rank owns its state slab.
+    pub(crate) fn private_state_bytes_per_rank(&self) -> u64 {
+        self.prefix_hicache_bytes_per_rank / self.kv_replica_group_size.max(1) as u64
+    }
+
+    /// Budget committed to evicted KV before measuring active RAM. When the pool fits
+    /// on the GPU, copies get the full active share. A host-backed pool reserves it
+    /// first and may return unused bytes after allocation.
     #[inline]
     pub fn prefix_kv_bytes_per_rank(&self, host_backed: bool) -> u64 {
         if !self.active_sparse_enabled() {
@@ -118,13 +122,9 @@ pub fn compact_kv_page_bytes(
 
 /// Canonical KV codec for autoregressive MTP draft layers (Qwen4 / Flash-Next).
 ///
-/// Under a host-backed Active Sparse KV pool (`--hicache-gb`) with DCP active (`dcp_size > 1`),
-/// MTP draft layers keep a GPU-resident page for every virtual block (no CPU tier). Compressing
-/// FP16 draft KV to per-token-head INT8 halves that GPU overhead and expands pool capacity by
-/// ~23–36% with zero output-distribution drift (the target verifies every draft token) and no
-/// decode slowdown (DCP attention natively executes INT8). Non-DCP MTP retains FP16 so the fast
-/// unscaled fused decode kernel stays active; GPU-only pools and already-quantized codecs keep
-/// `target`.
+/// TQ4-NC targets use INT8 draft KV. A host-backed pool with DCP also uses INT8 for an
+/// FP16 target. The same codec applies whether draft pages stay on GPU or join the active
+/// host tier. Non-DCP FP16 keeps the fast unscaled fused decode kernel.
 #[inline]
 pub const fn resolve_mtp_draft_kv_codec(
     target: KvCodecKind,
@@ -382,6 +382,24 @@ impl crate::SM70ExecutionPlan {
         );
         self.hicache_cpu_gb = clamped_gb;
         self.host_kv = new_host_kv;
+        // Keep the explicit state reservation in step with the clamped KV share.
+        // A zero cap must not enable the automatic state pool.
+        let state = &mut self.prefix_state;
+        (
+            state.l2_host_slots,
+            state.l2_host_bytes_per_rank,
+            state.l2_auto_enabled,
+        ) = crate::resolve_l2_state_pool_budget(
+            state.kind,
+            model_cfg.family.supports_l2_state_offload(),
+            model_cfg.family.supports_l2_hicache() && !self.host_kv.active_sparse_enabled(),
+            self.enable_prefix_cache,
+            state.host_bytes_per_slot,
+            self.tp_size,
+            self.host_kv.private_state_bytes_per_rank(),
+            false,
+            0,
+        );
         let eff_cap = if self.host_kv.active_sparse_enabled() {
             self.host_kv
                 .total_capacity_tokens

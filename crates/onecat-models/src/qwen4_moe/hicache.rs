@@ -4,7 +4,9 @@
 
 use anyhow::{Result, bail};
 use onecat_ops::mem as ops_mem;
-use onecat_ops::{DeviceMutPtr, DevicePtr, Event, HostMutPtr, HostPtr, OnecatStream};
+use onecat_ops::{DeviceBuffer, DeviceMutPtr, DevicePtr, Event, HostMutPtr, HostPtr, OnecatStream};
+
+use crate::blocks::{PagedKvArena, TieredKvShared};
 
 use super::Qwen4MoeRank;
 
@@ -168,6 +170,13 @@ fn read_ngram_ctx_from_host(src_host_buf: HostPtr, byte_offset: usize) -> Result
 }
 
 impl Qwen4MoeRank {
+    fn state_rings(&self) -> impl Iterator<Item = &DeviceBuffer> {
+        self.shared
+            .qsa_raw_k_rings
+            .iter()
+            .chain(self.shared.mtp.iter().flat_map(|mtp| &mtp.qsa_raw_k_rings))
+    }
+
     #[inline]
     pub(super) fn recurrent_host_layout(&self) -> Qwen4RecurrentHostLayout {
         let sh = &self.shared;
@@ -178,7 +187,7 @@ impl Qwen4MoeRank {
         let mut layout = Qwen4RecurrentHostLayout::new(
             sh.gdn_pool.host_bytes_per_slot(),
             sh.has_qsa_indexer,
-            sh.qsa_raw_k_rings.len(),
+            self.state_rings().count(),
             sh.qsa_ring_slot_bytes,
             has_ple,
             ple_conv_slot_bytes,
@@ -207,13 +216,38 @@ impl Qwen4MoeRank {
         0
     }
 
+    pub(super) fn active_kv_host_bytes_impl(&self) -> usize {
+        let sh = &self.shared;
+        let draft = sh.mtp.as_ref().and_then(|m| m.tiered_kv.as_ref());
+        sh.tiered_kv
+            .iter()
+            .chain(draft)
+            .map(TieredKvShared::host_bytes)
+            .sum()
+    }
+
+    // During overflow a virtual draft block lives in RAM, not at its GPU slot number.
+    fn active_draft_kv(&self) -> Option<(&TieredKvShared, &PagedKvArena)> {
+        let mtp = &self.mtp.as_ref()?.shared;
+        Some((mtp.active_tier()?, &mtp.kv_arena))
+    }
+
+    // Each TP rank stores its own index rows for every virtual block, including
+    // those whose KV belongs to the other DCP rank. Move the draft rows too.
+    fn block_indices(&self) -> impl Iterator<Item = &DeviceBuffer> {
+        self.shared
+            .k_idx_caches
+            .iter()
+            .chain(self.shared.mtp.iter().flat_map(|m| &m.k_idx_caches))
+    }
+
     #[inline]
     pub(super) fn kv_block_host_layout(&self) -> Qwen4KvBlockHostLayout {
         let sh = &self.shared;
         Qwen4KvBlockHostLayout::with_draft_kv(
             sh.kv_arena.host_bytes_per_block(),
             sh.has_qsa_indexer,
-            sh.k_idx_caches.len(),
+            self.block_indices().count(),
             sh.qsa_index.block_bytes(),
             self.paged_draft_kv_bytes_per_block(),
         )
@@ -230,15 +264,13 @@ impl Qwen4MoeRank {
         block_id: usize,
         layout: &Qwen4KvBlockHostLayout,
     ) -> Result<()> {
-        let sh = &self.shared;
         let usable = self.usable_kv_blocks_impl();
         if block_id >= usable {
             bail!("Qwen4MoeRank::{op_name}: block_id {block_id} >= usable_blocks {usable}");
         }
         let idx_end = (block_id + 1).saturating_mul(layout.qsa_idx_block_bytes);
-        for (li, k_idx) in sh
-            .k_idx_caches
-            .iter()
+        for (li, k_idx) in self
+            .block_indices()
             .take(layout.qsa_idx_num_layers)
             .enumerate()
         {
@@ -264,6 +296,7 @@ impl Qwen4MoeRank {
         }
         let sh = &self.shared;
         let layout = self.kv_block_host_layout();
+        let draft = self.active_draft_kv();
         let mut total_bytes = 0usize;
         if let Some(ref tkv) = sh.tiered_kv
             && tkv.is_overflow_active()
@@ -280,6 +313,12 @@ impl Qwen4MoeRank {
                     bail!("Qwen4MoeRank::evict_kv_blocks_batch: dst_host_buf is null");
                 }
                 total_bytes += tkv.copy_virtual_block_host_to_prefix(block_id, dst_host_buf)?;
+                if let Some((tier, _)) = draft {
+                    total_bytes += tier.copy_virtual_block_host_to_prefix(
+                        block_id,
+                        dst_host_buf.byte_add(layout.draft_kv_offset),
+                    )?;
+                }
             }
         } else {
             total_bytes += sh
@@ -290,12 +329,7 @@ impl Qwen4MoeRank {
             for &(block_id, dst_host_buf) in ops {
                 self.validate_kv_block_qsa("evict_kv_blocks_batch", block_id, &layout)?;
                 let idx_dev_off = block_id * layout.qsa_idx_block_bytes;
-                for (li, k_idx) in sh
-                    .k_idx_caches
-                    .iter()
-                    .take(layout.qsa_idx_num_layers)
-                    .enumerate()
-                {
+                for (li, k_idx) in self.block_indices().enumerate() {
                     let host_off = layout.qsa_idx_offset + li * layout.qsa_idx_block_bytes;
                     ops_mem::memcpy_d2h_host_async(
                         dst_host_buf.byte_add(host_off),
@@ -307,14 +341,14 @@ impl Qwen4MoeRank {
                 total_bytes += layout.qsa_idx_bytes;
             }
         }
-        if layout.draft_kv_bytes > 0 {
+        if layout.draft_kv_bytes > 0 && draft.is_none() {
             if let Some(ref df) = self.dflash2
                 && df.ring.is_none()
             {
                 let s = &df.shared;
                 let bs = sh.kv_arena.block_size as usize;
                 let (_, df_scale_off, _) = super::buffers::df_kv_buffer_layout(
-                    sh.kv_arena.total_blocks,
+                    s.kv_blocks,
                     bs,
                     s.local_kv_heads as usize,
                     s.head_dim as usize,
@@ -366,6 +400,7 @@ impl Qwen4MoeRank {
         }
         let sh = &self.shared;
         let layout = self.kv_block_host_layout();
+        let draft = self.active_draft_kv();
         let mut total_bytes = 0usize;
         if let Some(ref tkv) = sh.tiered_kv
             && tkv.is_overflow_active()
@@ -382,9 +417,18 @@ impl Qwen4MoeRank {
                     bail!("Qwen4MoeRank::prefetch_kv_blocks_batch: src_host_buf is null");
                 }
                 total_bytes += tkv.copy_prefix_to_virtual_block_host(src_host_buf, block_id)?;
+                if let Some((tier, _)) = draft {
+                    total_bytes += tier.copy_prefix_to_virtual_block_host(
+                        src_host_buf.byte_add(layout.draft_kv_offset),
+                        block_id,
+                    )?;
+                }
                 restored_ids.push(block_id as i32);
             }
             tkv.invalidate_virtual_blocks(&sh.kv_arena, &restored_ids, dma_stream)?;
+            if let Some((tier, arena)) = draft {
+                tier.invalidate_virtual_blocks(arena, &restored_ids, dma_stream)?;
+            }
         } else {
             total_bytes += sh
                 .kv_arena
@@ -394,12 +438,7 @@ impl Qwen4MoeRank {
             for &(src_host_buf, block_id) in ops {
                 self.validate_kv_block_qsa("prefetch_kv_blocks_batch", block_id, &layout)?;
                 let idx_dev_off = block_id * layout.qsa_idx_block_bytes;
-                for (li, k_idx) in sh
-                    .k_idx_caches
-                    .iter()
-                    .take(layout.qsa_idx_num_layers)
-                    .enumerate()
-                {
+                for (li, k_idx) in self.block_indices().enumerate() {
                     let host_off = layout.qsa_idx_offset + li * layout.qsa_idx_block_bytes;
                     ops_mem::memcpy_h2d_host_async(
                         DeviceMutPtr::from_buf_offset(k_idx, idx_dev_off),
@@ -411,14 +450,14 @@ impl Qwen4MoeRank {
                 total_bytes += layout.qsa_idx_bytes;
             }
         }
-        if layout.draft_kv_bytes > 0 {
+        if layout.draft_kv_bytes > 0 && draft.is_none() {
             if let Some(ref df) = self.dflash2
                 && df.ring.is_none()
             {
                 let s = &df.shared;
                 let bs = sh.kv_arena.block_size as usize;
                 let (_, df_scale_off, _) = super::buffers::df_kv_buffer_layout(
-                    sh.kv_arena.total_blocks,
+                    s.kv_blocks,
                     bs,
                     s.local_kv_heads as usize,
                     s.head_dim as usize,
@@ -533,12 +572,7 @@ impl Qwen4MoeRank {
 
         if layout.qsa_rings_bytes > 0 {
             let ring_end = (slot + 1).saturating_mul(layout.qsa_ring_slot_bytes);
-            for (li, ring) in sh
-                .qsa_raw_k_rings
-                .iter()
-                .take(layout.qsa_num_layers)
-                .enumerate()
-            {
+            for (li, ring) in self.state_rings().take(layout.qsa_num_layers).enumerate() {
                 if ring_end > ring.len() {
                     bail!(
                         "Qwen4MoeRank::{op_name}: qsa_raw_k_rings[{li}] len {} < {ring_end}",
@@ -616,12 +650,7 @@ impl Qwen4MoeRank {
 
         if layout.qsa_rings_bytes > 0 {
             let ring_off = slot * layout.qsa_ring_slot_bytes;
-            for (li, ring) in sh
-                .qsa_raw_k_rings
-                .iter()
-                .take(layout.qsa_num_layers)
-                .enumerate()
-            {
+            for (li, ring) in self.state_rings().take(layout.qsa_num_layers).enumerate() {
                 let host_off = layout.qsa_rings_offset + li * layout.qsa_ring_slot_bytes;
                 ops_mem::memcpy_d2h_host_async(
                     dst_host_buf.byte_add(host_off),
@@ -715,12 +744,7 @@ impl Qwen4MoeRank {
 
         if layout.qsa_rings_bytes > 0 {
             let ring_off = slot * layout.qsa_ring_slot_bytes;
-            for (li, ring) in sh
-                .qsa_raw_k_rings
-                .iter()
-                .take(layout.qsa_num_layers)
-                .enumerate()
-            {
+            for (li, ring) in self.state_rings().take(layout.qsa_num_layers).enumerate() {
                 let host_off = layout.qsa_rings_offset + li * layout.qsa_ring_slot_bytes;
                 ops_mem::memcpy_h2d_host_async(
                     DeviceMutPtr::from_buf_offset(ring, ring_off),

@@ -9,8 +9,8 @@ use anyhow::{Result, bail};
 
 use crate::block_pool::{PagedKvPool, PrefixMatch, SequenceKvState};
 use crate::hicache::{
-    HICACHE_SKIP_KV_EVICT_L1_BLOCK, HiCacheEvictOp, HiCacheMetrics, HiCachePrefetchOp,
-    L2HostHiCache, PrefixL2Match,
+    HICACHE_DROP_GDN_ONLY_L1_BLOCK, HICACHE_SKIP_KV_EVICT_L1_BLOCK, HiCacheEvictOp, HiCacheMetrics,
+    HiCachePrefetchOp, L2HostHiCache, PrefixL2Match,
 };
 use crate::radix_cache::{PrefixKey, TextBlockHashIter, root_prefix_seed};
 
@@ -91,6 +91,26 @@ impl PagedKvPool {
             .as_mut()
             .map(L2HostHiCache::take_pending_gdn_drops)
             .unwrap_or_default();
+        // A later eviction in this dispatch can displace a queued snapshot.
+        // Do not recreate that buffer after applying the drop directives.
+        if let Some(l2) = &self.hicache {
+            self.pending_evict_ops.retain_mut(|op| {
+                if op.l1_block_id == HICACHE_DROP_GDN_ONLY_L1_BLOCK {
+                    return true;
+                }
+                if l2.slot_of(op.block_hash) != Some(op.l2_slot_id) {
+                    return false;
+                }
+                if (op.gdn_snapshot_slot.is_some() || op.src_state_slab_slot.is_some())
+                    && !l2.has_gdn_snapshot(op.block_hash)
+                {
+                    op.gdn_snapshot_slot = None;
+                    op.src_state_slab_slot = None;
+                    return op.l1_block_id != HICACHE_SKIP_KV_EVICT_L1_BLOCK;
+                }
+                true
+            });
+        }
         ops.append(&mut self.pending_evict_ops);
         ops
     }
@@ -136,7 +156,7 @@ impl PagedKvPool {
         }
         let mut updated_existing = false;
         for op in self.pending_evict_ops.iter_mut().rev() {
-            if op.block_hash == block_hash {
+            if op.block_hash == block_hash && op.l1_block_id != HICACHE_DROP_GDN_ONLY_L1_BLOCK {
                 op.gdn_snapshot_slot = Some(gdn_snapshot_slot);
                 updated_existing = true;
                 break;
@@ -177,7 +197,7 @@ impl PagedKvPool {
         }
         let mut updated_existing = false;
         for op in self.pending_evict_ops.iter_mut().rev() {
-            if op.block_hash == block_hash {
+            if op.block_hash == block_hash && op.l1_block_id != HICACHE_DROP_GDN_ONLY_L1_BLOCK {
                 op.gdn_snapshot_slot = None;
                 op.src_state_slab_slot = Some(state_slab_slot);
                 updated_existing = true;

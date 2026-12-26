@@ -768,7 +768,15 @@ impl ContinuousScheduler {
                         .as_mut()
                         .and_then(HybridPrefixCache::alloc_checkpoint_slot)
                 {
+                    // Making room for the destination can spill another state.
+                    // Protect the source until the restore pins its own KV chain.
+                    if with_kv && let Some(l2) = self.kv_pool.hicache_mut() {
+                        l2.pin_hashes(&[boundary_hash]);
+                    }
                     self.sync_state_unit_evictions(true);
+                    if with_kv && let Some(l2) = self.kv_pool.hicache_mut() {
+                        l2.unpin_hashes(&[boundary_hash]);
+                    }
                     let promote_op = if !with_kv {
                         self.l2_state_cache
                             .as_mut()

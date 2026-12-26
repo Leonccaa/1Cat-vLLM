@@ -389,6 +389,10 @@ impl TieredKvShared {
         self.num_layers * self.compact_page_bytes
     }
 
+    pub(crate) fn host_bytes(&self) -> usize {
+        self.host_pages * self.host_bytes_per_virtual_block()
+    }
+
     /// Updates the dynamic Main / Mini-PD Prefill Lane GPU hot-slot partition boundary `b`.
     /// Main owns `[0, b)`, Prefill Lane owns `[b, hot_capacity)`.
     pub fn set_lane_partition(&self, enable_lane: bool, stream: OnecatStream) -> Result<()> {

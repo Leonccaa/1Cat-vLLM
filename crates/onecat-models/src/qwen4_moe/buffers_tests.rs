@@ -515,3 +515,119 @@ fn qwen4_extra_post_kv_headroom_accounts_for_1m_dflash2_rope_and_vision_ws() {
     assert_eq!(extra_1m, (1_048_576 + 16) * 128 * 4 + 384 * mib);
     assert!(extra_1m > extra_256k + 380 * mib);
 }
+
+#[test]
+fn tiered_mtp_charges_the_effective_draft_codec_and_keeps_dcp_shards_aligned() {
+    use super::super::tiered_kv::{compute_qwen4_tiered_kv_geometry, mtp_kv_codec};
+    use KvCodecKind::{Fp8E4m3, Fp16, Int8PerTokenHead, Tq4Nc};
+    use onecat_plan::{HostKvPlan, HostKvTierMode, compact_kv_page_bytes};
+
+    for codec in [Fp16, Fp8E4m3, Int8PerTokenHead, Tq4Nc] {
+        for dcp in [1, 2] {
+            let target = compact_kv_page_bytes(16, 1, 256, codec);
+            let draft = compact_kv_page_bytes(16, 1, 256, mtp_kv_codec(codec, dcp, true));
+            let stride = 12 * target + draft;
+            let geometry = |bytes, resident, native| {
+                let plan = HostKvPlan {
+                    mode: HostKvTierMode::UnifiedActiveSparse,
+                    active_host_bytes_per_rank: bytes as u64,
+                    total_virtual_blocks: 100_000,
+                    ..Default::default()
+                };
+                compute_qwen4_tiered_kv_geometry(
+                    &plan,
+                    3 << 30,
+                    native,
+                    12,
+                    16,
+                    target,
+                    dcp,
+                    1024,
+                    1,
+                    if resident { draft / dcp } else { 0 },
+                    if resident { 0 } else { draft },
+                )
+            };
+            let limit = 30_000 * stride;
+            let (blocks, hot) = geometry(limit, false, 1024).unwrap();
+            assert_eq!(blocks, 30_000 * dcp);
+            assert_eq!(hot % dcp, 0);
+            assert_eq!(geometry(limit - 1, false, 1024).unwrap().0, blocks - dcp);
+            assert!(geometry(limit, false, blocks).is_none());
+            // When RAM binds, keeping the draft on GPU wins. When index VRAM
+            // binds, tiering it gives strictly more room in the same budget.
+            assert!(geometry(limit, true, 1024).unwrap().0 > blocks);
+            let large = 32usize << 30;
+            assert!(
+                geometry(large, false, 1024).unwrap().0 > geometry(large, true, 1024).unwrap().0
+            );
+        }
+    }
+}
+
+#[test]
+fn draft_layout_requires_one_indexed_layer_and_strict_capacity_growth() {
+    use super::super::{mtp_weights::tier_min_hot_pages, tiered_kv::select_draft_layout};
+
+    let required = |layers, indexed| tier_min_hot_pages(layers, indexed, 4096, 16, 4, 4, 129);
+    let min_hot = required(1, true);
+    assert_eq!(min_hot, Some(4 * 5 * 129));
+    assert_eq!(tier_min_hot_pages(1, true, 4097, 16, 1, 1, 129), Some(259));
+    let resident = Some((10_000, 6_000));
+    let larger = Some((12_000, 5_160));
+    let choose = |gpu, host, min| select_draft_layout(|tier| if tier { host } else { gpu }, min, 2);
+    for min in [required(0, false), required(1, false), required(2, true)] {
+        assert_eq!(choose(resident, larger, min), (resident, false));
+    }
+    // DCP2, exactly enough physical slots per rank vs one page short.
+    assert_eq!(choose(resident, larger, min_hot), (larger, true));
+    assert_eq!(
+        choose(resident, Some((12_000, 5_158)), min_hot),
+        (resident, false)
+    );
+    assert_eq!(
+        choose(resident, Some((10_000, 7_000)), min_hot),
+        (resident, false)
+    );
+    assert_eq!(choose(larger, resident, min_hot), (larger, false));
+    assert_eq!(choose(None, larger, min_hot), (larger, true));
+    assert_eq!(choose(resident, None, min_hot), (resident, false));
+    assert_eq!(choose(None, None, min_hot), (None, false));
+}
+
+/// Qwen 3.8 Flash-Next on four V100-32GB with 120 GB of host RAM: the GPUs bound the pool.
+#[test]
+fn the_smaller_draft_kv_enlarges_a_pool_that_the_gpus_bound() {
+    use super::super::tiered_kv::compute_qwen4_tiered_kv_geometry;
+    use onecat_plan::{HostKvPlan, HostKvTierMode, compact_kv_page_bytes};
+
+    let host_kv = HostKvPlan {
+        mode: HostKvTierMode::UnifiedActiveSparse,
+        active_host_bytes_per_rank: 24_159_191_040,
+        total_virtual_blocks: 245_760,
+        ..HostKvPlan::default()
+    };
+    let blocks = |draft: KvCodecKind| {
+        let page = compact_kv_page_bytes(16, 1, 256, draft);
+        compute_qwen4_tiered_kv_geometry(
+            &host_kv,
+            3_331 << 20,
+            30_000,
+            12,
+            16,
+            compact_kv_page_bytes(16, 1, 256, KvCodecKind::Fp16),
+            2,
+            4 * 128 * 2,
+            1,
+            page / 2,
+            0,
+        )
+        .unwrap()
+        .0
+    };
+    let (fp16, int8) = (
+        blocks(KvCodecKind::Fp16),
+        blocks(KvCodecKind::Int8PerTokenHead),
+    );
+    assert!(int8 * 100 > fp16 * 122, "{fp16} to {int8} blocks");
+}

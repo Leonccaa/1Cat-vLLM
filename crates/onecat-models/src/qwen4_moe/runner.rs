@@ -420,6 +420,10 @@ impl ModelRunner for Qwen4MoeRank {
         self.l1_hot_kv_blocks_impl()
     }
 
+    fn active_kv_host_bytes(&self) -> usize {
+        self.active_kv_host_bytes_impl()
+    }
+
     fn usable_gdn_slots(&self) -> usize {
         self.shared.gdn_pool.usable_slots
     }

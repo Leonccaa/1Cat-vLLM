@@ -123,8 +123,8 @@ fn pp_plan(pd_role: PdRole) -> SM70ExecutionPlan {
     plan
 }
 
-fn single_node_scheduler(model_cfg: &ModelConfig, num_prefix_slots: usize) -> ContinuousScheduler {
-    let cfg = SchedulerRebuildConfig {
+fn scheduler_config(model_cfg: &ModelConfig) -> SchedulerRebuildConfig {
+    SchedulerRebuildConfig {
         block_size: 16,
         max_concurrency: ACTIVE_STATE_SLOTS,
         prefill_chunk: 64,
@@ -144,8 +144,11 @@ fn single_node_scheduler(model_cfg: &ModelConfig, num_prefix_slots: usize) -> Co
         eos_token_ids: vec![EOS],
         prefill_lane: None,
         scheduler_policy: Default::default(),
-    };
-    cfg.build(
+    }
+}
+
+fn single_node_scheduler(model_cfg: &ModelConfig, num_prefix_slots: usize) -> ContinuousScheduler {
+    scheduler_config(model_cfg).build(
         KV_BLOCKS,
         ACTIVE_STATE_SLOTS,
         num_prefix_slots,
@@ -163,6 +166,11 @@ fn single_node_scheduler(model_cfg: &ModelConfig, num_prefix_slots: usize) -> Co
 #[derive(Default)]
 struct StatefulModel {
     slots: HashMap<i32, u64>,
+    host_states: HashMap<usize, u64>,
+    spill: HashMap<usize, u64>,
+    host_blocks: HashMap<usize, (usize, u64)>,
+    written: Vec<usize>,
+    restored: Vec<(usize, usize)>,
     output_states: Vec<u64>,
 }
 
@@ -175,6 +183,43 @@ impl StatefulModel {
     }
 
     fn forward(&mut self, step: &ScheduledStep) -> Vec<i32> {
+        for op in &step.hicache_evict_ops {
+            if op.l1_block_id == onecat_kv::HICACHE_DROP_GDN_ONLY_L1_BLOCK {
+                self.spill.remove(&op.l2_slot_id);
+                continue;
+            }
+            if let Some(state) = op
+                .src_state_slab_slot
+                .map(|s| self.host_states[&s])
+                .or_else(|| op.gdn_snapshot_slot.map(|s| self.slots[&(s as i32)]))
+            {
+                self.spill.insert(op.l2_slot_id, state);
+            }
+        }
+        for op in &step.hicache_evict_ops {
+            if op.l1_block_id < onecat_kv::HICACHE_DROP_GDN_ONLY_L1_BLOCK {
+                self.host_blocks
+                    .insert(op.l2_slot_id, (op.l1_block_id, op.block_hash));
+            }
+        }
+        for op in &step.hicache_prefetch_ops {
+            if let Some(dst) = op.dst_gdn_snapshot_slot {
+                self.slots.insert(dst as i32, self.spill[&op.l2_slot_id]);
+            }
+            let (old, hash) = self.host_blocks[&op.l2_slot_id];
+            assert_eq!(hash, op.block_hash);
+            self.restored.push((old, op.dst_l1_block_id));
+        }
+        self.written
+            .extend(step.input.slot_mapping.iter().map(|&s| s as usize / 16));
+        for op in &step.state_l2_demote_ops {
+            self.host_states
+                .insert(op.l2_state_slot, self.slots[&(op.src_l1_slot as i32)]);
+        }
+        for op in &step.state_l2_promote_ops {
+            self.slots
+                .insert(op.dst_l1_slot as i32, self.host_states[&op.l2_state_slot]);
+        }
         let input = &step.input;
         let num_seqs = input.num_seqs as usize;
         assert_eq!(step.seqs.len(), num_seqs);
@@ -383,4 +428,106 @@ mod startup_gates {
         assert!(rank_hicache_slab_enabled(&plan, &dense, 0, 0));
         assert!(!rank_state_slab_enabled(&plan, &dense, 0, 0));
     }
+}
+
+#[test]
+fn spare_active_ram_preserves_a_prefix_after_virtual_block_reuse() {
+    let tok = dummy_tokenizer();
+    let mut plan = pp_plan(PdRole::Colocated);
+    plan.pp_size = 1;
+    plan.host_kv = onecat_plan::HostKvPlan {
+        mode: onecat_plan::HostKvTierMode::UnifiedActiveSparse,
+        total_host_ram_bytes: 512 * 1024,
+        active_host_bytes_per_rank: 384 * 1024,
+        prefix_hicache_bytes_per_rank: 128 * 1024,
+        total_virtual_blocks: 12,
+        l1_hot_virtual_blocks: 4,
+        kv_replica_group_size: 1,
+        ..Default::default()
+    };
+    plan.prefix_state.l2_host_bytes_per_rank = 128 * 1024;
+    plan.prefix_state.l2_host_slots = 8;
+    for dcp in [1, 2] {
+        // Ample room, evicted history, less than one checkpoint, and no spare RAM.
+        for (used_kib, hits) in [(128, 3), (352, 0), (360, 0), (384, 0)] {
+            let mut cfg = scheduler_config(&qwen4_gdn_cfg());
+            cfg.dcp_size = dcp;
+            cfg.prefill_chunk = 48;
+            cfg.tp_size = dcp;
+            plan.host_kv.total_host_ram_bytes = dcp as u64 * 512 * 1024;
+            let bytes = super::host_kv_slab::effective_prefix_hicache_bytes(
+                &plan,
+                dcp,
+                Some(used_kib * 1024),
+            );
+            assert_eq!(bytes, (384 - used_kib) * 1024);
+            let (kv, slots) = super::host_kv_slab::hicache_limits(bytes, 16384, 1);
+            let mut sched = cfg
+                .build_tiered(12, 4, kv, 4, 2, 5, 0, 0, 4096, slots)
+                .with_l2_state_cache(8);
+            let mut model = StatefulModel::default();
+            let a = &prompt()[..49];
+            let cold = run_request(&mut sched, &mut model, 1, a, &tok);
+            let old: Vec<_> = model.written.drain(..).step_by(16).take(3).collect();
+            let end = if used_kib == 352 { 9 } else { 5 };
+            for id in 2..=end {
+                run_request(&mut sched, &mut model, id, &[id as i32; 49], &tok);
+            }
+            assert_eq!(old.len(), 3);
+            assert!(old.iter().all(|b| model.written.contains(b)));
+            let warm = run_request(&mut sched, &mut model, end + 1, a, &tok);
+            assert_eq!(warm.state, cold.state);
+            assert_eq!(warm.cached_tokens, hits * 16, "used={used_kib} dcp={dcp}");
+            assert_eq!(sched.hicache_metrics().l2_prefetch_hits, hits as u64);
+            assert_eq!(model.restored.len(), hits);
+            for (&expected, &(src, dst)) in old.iter().zip(&model.restored) {
+                assert_eq!(src, expected);
+                assert_ne!(src, dst);
+                assert_eq!(src % dcp, dst % dcp);
+            }
+        }
+    }
+}
+
+#[test]
+fn one_spill_snapshot_survives_competing_demotions() {
+    let tok = dummy_tokenizer();
+    for (gpu, host, lengths) in [(2, 8, &[177][..]), (1, 1, &[17, 17][..])] {
+        let mut cfg = scheduler_config(&qwen4_gdn_cfg());
+        cfg.prefill_chunk = 16;
+        let mut sched = cfg
+            .build_tiered(12, 4, 16384, 4, gpu, 5, 0, 0, 4096, 1)
+            .with_l2_state_cache(host);
+        let mut model = StatefulModel::default();
+        let cold = run_request(&mut sched, &mut model, 1, &[1; 17], &tok);
+        for (i, &len) in lengths.iter().enumerate() {
+            run_request(
+                &mut sched,
+                &mut model,
+                2 + i as u64,
+                &vec![2 + i as i32; len],
+                &tok,
+            );
+        }
+        let warm = run_request(&mut sched, &mut model, 9, &[1; 17], &tok);
+        assert_eq!(model.spill.len(), 1);
+        assert_eq!(warm.cached_tokens, 16);
+        assert_eq!(warm.state, cold.state);
+    }
+}
+
+#[test]
+fn only_kv_bytes_are_shared_by_replicas() {
+    use super::host_kv_slab::{effective_prefix_hicache_bytes, hicache_limits};
+    let mut plan = pp_plan(PdRole::Colocated);
+    plan.host_kv.total_host_ram_bytes = 2 << 30;
+    // Four private state pools and two shared KV slabs.
+    let slot = 16 << 20;
+    plan.prefix_state.l2_host_slots = 15;
+    plan.prefix_state.l2_host_bytes_per_rank = (15 * slot) as u64;
+    let spare = effective_prefix_hicache_bytes(&plan, 4, None);
+    let (kv, count) = hicache_limits(spare, slot, 2);
+    assert!(kv > 0 && count > 0);
+    assert_eq!(2 * kv + 4 * (15 + count) * slot, 2 << 30);
+    assert_eq!(hicache_limits(spare, 0, 2), (2 * spare, 0));
 }
