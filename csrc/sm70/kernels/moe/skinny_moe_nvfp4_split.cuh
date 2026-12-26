@@ -131,10 +131,11 @@ inline DecodeWorkspaceLayout decode_workspace_layout(int32_t S, int32_t E,
 }
 
 struct GroupSplitQuery {
-  bool stream_can_branch;  // the stream has fork/join resources
-  int32_t rows;            // M
-  int32_t hidden;          // H
-  int32_t inter;           // I
+  bool may_branch;  // recorded into a graph, on a stream with fork/join
+                    // resources
+  int32_t rows;     // M
+  int32_t hidden;   // H
+  int32_t inter;    // I
   int32_t top_k;
   int32_t
       max_groups;  // min(M * top_k, experts): the group capacity of the plan
@@ -180,7 +181,7 @@ inline bool split_pays_off(int32_t rows, int32_t hidden, int32_t max_groups) {
   return rows >= wide_min_rows && max_groups >= kSplitWideMinGroups;
 }
 
-// Whether the launches of a call can run as two halves at all: the stream can
+// Whether the launches of a call can run as two halves at all: the call may
 // branch, W2 takes the single-strip workspace route (the fused M8 route has no
 // workspace stage, several strips share one workspace) and W13 is the VEC4
 // decode dispatch, the kernel the wave model describes.
@@ -190,7 +191,7 @@ inline bool split_route_exists(const GroupSplitQuery& q) {
       !w2_uses_fused_m8(q.rows, q.hidden, q.inter, q.top_k) &&
       w2_ws_strip_tiles(slots, q.rows, q.hidden, false, q.w2_workspace_bytes) ==
           (q.hidden >> 5);
-  return q.stream_can_branch && w2_single_strip &&
+  return q.may_branch && w2_single_strip &&
          w13_uses_vec4_dispatch(q.vec4_interleaved, q.hidden, q.rows);
 }
 
