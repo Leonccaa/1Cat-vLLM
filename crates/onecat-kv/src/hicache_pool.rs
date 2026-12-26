@@ -16,9 +16,14 @@ use crate::radix_cache::{PrefixKey, TextBlockHashIter, root_prefix_seed};
 
 impl PagedKvPool {
     /// An old turn can still be the GPU parent of a newer turn in HiCache.
-    /// Remove only the state anchor and let normal KV eviction pick the leaf.
+    /// Keep its KV evictable unless the turn itself has a host snapshot.
+    /// An unanchored GPU hit would hide that snapshot from the L2 lookup.
     pub fn discard_superseded_state(&mut self, hash: u64) {
-        if self.hicache.is_some() {
+        if self
+            .hicache
+            .as_ref()
+            .is_some_and(|l2| !l2.has_gdn_snapshot(hash))
+        {
             self.radix.detach_state_anchor(hash, false);
         } else {
             self.reclaim_unit_evicted_state(hash, &crate::HybridStateKind::GdnSlot(-1), false);
