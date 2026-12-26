@@ -10,6 +10,7 @@ mod adaptive_verify;
 mod block_table_sync;
 mod coordinator;
 mod dspark;
+mod frame_maintenance;
 mod ib_ring;
 pub(crate) mod pd_ctrl;
 mod pd_xfer;

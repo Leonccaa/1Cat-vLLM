@@ -124,6 +124,35 @@ impl SharedDFlash2Engine {
         sess: &Session,
         arena: &WeightArena,
         meta: &DFlash2Meta,
+        host: DFlash2HostConfig,
+        stream: OnecatStream,
+    ) -> Result<Self> {
+        let total_kv_blocks = host.total_kv_blocks;
+        let dummy_kv_block = host.dummy_kv_block;
+        let dummy_gdn_slot = host.dummy_gdn_slot;
+        let phys_dummy_gdn_slot = host.phys_dummy_gdn_slot;
+        let max_blocks_per_seq_cap = host.max_blocks_per_seq_cap;
+        let mut engine = Self::init_without_kv(sess, arena, meta, host, stream)?;
+        engine.attach_kv_caches(
+            sess,
+            total_kv_blocks,
+            dummy_kv_block,
+            dummy_gdn_slot,
+            phys_dummy_gdn_slot,
+            max_blocks_per_seq_cap,
+            stream,
+        )?;
+        Ok(engine)
+    }
+
+    /// Phase 1 of two-phase "All-Fixed-First, Size-KV-Last" initialization: allocates ALL fixed
+    /// DFlash2 weights, optional FP16->INT8 M8 packs, RoPE table, auxiliary tap buffers, draft
+    /// scratch, candidate selector, and metadata slabs without allocating context KV caches yet.
+    /// Call [`Self::attach_kv_caches`] once the host runner has sized `PagedKvArena` from live VRAM.
+    pub fn init_without_kv(
+        sess: &Session,
+        arena: &WeightArena,
+        meta: &DFlash2Meta,
         mut host: DFlash2HostConfig,
         stream: OnecatStream,
     ) -> Result<Self> {
@@ -294,20 +323,6 @@ impl SharedDFlash2Engine {
             stream,
         )?;
 
-        let (df_kv_bytes, df_scale_off, df_scale_bytes) = df_kv_buffer_layout(
-            host.total_kv_blocks,
-            host.block_size as usize,
-            df_local_kv as usize,
-            df_head_dim as usize,
-            host.kv_codec,
-        );
-        let mut df_k_caches = Vec::with_capacity(df_num_layers);
-        let mut df_v_caches = Vec::with_capacity(df_num_layers);
-        for _ in 0..df_num_layers {
-            df_k_caches.push(sess.alloc_zeroed(df_kv_bytes, stream)?);
-            df_v_caches.push(sess.alloc_zeroed(df_kv_bytes, stream)?);
-        }
-
         let mut d_aux_taps = Vec::with_capacity(target_layer_ids.len());
         for _ in 0..target_layer_ids.len() {
             d_aux_taps.push(sess.alloc_buffer(host.max_step_tokens * (df_hidden as usize) * 2)?);
@@ -364,28 +379,8 @@ impl SharedDFlash2Engine {
             0
         })?;
 
-        if host.rank == 0 {
-            info!(
-                df_layers = df_num_layers,
-                df_hidden,
-                df_steps,
-                df_max_batch,
-                is_causal = meta.is_causal,
-                sliding_window = meta.sliding_window,
-                kv_codec = host.kv_codec.as_str(),
-                df_kv_bytes,
-                df_scale_bytes,
-                fused_ctx_kv = m8_all_ctx_kv.is_some(),
-                target_layers = ?target_layer_ids,
-                mask_token_id,
-                "initialized shared DFlash2 parallel-block speculative engine"
-            );
-        }
-
-        let bt_cap = df_max_batch * host.max_blocks_per_seq_cap.max(1);
         let kv_codec = host.kv_codec.to_ffi();
         let max_step_tokens = host.max_step_tokens;
-        let dummy_kv_block = host.dummy_kv_block;
         let shared = Arc::new(DFlash2Shared {
             host,
             kv_codec,
@@ -413,10 +408,10 @@ impl SharedDFlash2Engine {
             final_norm: DevicePtr::from_raw(df_final_norm),
             layers: df_layers,
             cos_sin_cache: df_cos_sin,
-            k_caches: df_k_caches,
-            v_caches: df_v_caches,
-            df_kv_bytes,
-            df_scale_off,
+            k_caches: Vec::new(),
+            v_caches: Vec::new(),
+            df_kv_bytes: 0,
+            df_scale_off: 0,
             m8_all_ctx_kv,
         });
         let draft_mask_stride = df_max_batch * df_steps;
@@ -487,8 +482,8 @@ impl SharedDFlash2Engine {
             draft_mask_stride,
             d_draft_out_ids: sess.alloc_zeroed(df_max_batch * df_steps * 4, stream)?,
             d_verify_out_ids: sess.alloc_zeroed(df_max_batch * k1 * 4, stream)?,
-            h_ver_block_table: PinnedBuf::filled(bt_cap, dummy_kv_block)?,
-            last_uploaded_bt: vec![0i32; bt_cap],
+            h_ver_block_table: PinnedBuf::filled(1, 0i32)?,
+            last_uploaded_bt: Vec::new(),
             last_uploaded_bt_row_lens: vec![0usize; df_max_batch],
             last_uploaded_bt_stride: 0,
             scratch_row_active_lens: vec![1usize; df_max_batch.max(64)],
@@ -505,6 +500,83 @@ impl SharedDFlash2Engine {
             draft_ring: None,
             draft_ring_slots: Vec::new(),
         })
+    }
+
+    /// Phase 2 of two-phase initialization: allocates DFlash2's context KV caches and finalizes
+    /// verify block-table and dummy GDN/KV sentinels once the host runner has sized KV from live VRAM.
+    #[allow(clippy::too_many_arguments)]
+    pub fn attach_kv_caches(
+        &mut self,
+        sess: &Session,
+        total_kv_blocks: usize,
+        dummy_kv_block: i32,
+        dummy_gdn_slot: i32,
+        phys_dummy_gdn_slot: i32,
+        max_blocks_per_seq_cap: usize,
+        stream: OnecatStream,
+    ) -> Result<()> {
+        let sh = Arc::get_mut(&mut self.shared).ok_or_else(|| {
+            anyhow::anyhow!(
+                "SharedDFlash2Engine::attach_kv_caches called after sharing DFlash2Shared"
+            )
+        })?;
+        let (df_kv_bytes, df_scale_off, df_scale_bytes) = df_kv_buffer_layout(
+            total_kv_blocks,
+            sh.host.block_size as usize,
+            sh.local_kv_heads as usize,
+            sh.head_dim as usize,
+            sh.host.kv_codec,
+        );
+        let mut df_k_caches = Vec::with_capacity(sh.num_layers);
+        let mut df_v_caches = Vec::with_capacity(sh.num_layers);
+        for _ in 0..sh.num_layers {
+            df_k_caches.push(sess.alloc_zeroed(df_kv_bytes, stream)?);
+            df_v_caches.push(sess.alloc_zeroed(df_kv_bytes, stream)?);
+        }
+        sh.host.total_kv_blocks = total_kv_blocks;
+        sh.host.dummy_kv_block = dummy_kv_block;
+        sh.host.dummy_gdn_slot = dummy_gdn_slot;
+        sh.host.phys_dummy_gdn_slot = phys_dummy_gdn_slot;
+        sh.host.max_blocks_per_seq_cap = max_blocks_per_seq_cap;
+        sh.k_caches = df_k_caches;
+        sh.v_caches = df_v_caches;
+        sh.df_kv_bytes = df_kv_bytes;
+        sh.df_scale_off = df_scale_off;
+
+        let df_max_batch = sh.max_batch;
+        let max_df_toks = sh.max_df_toks;
+        let slot_elems = self.meta_slot_elems;
+        for i in 0..df_max_batch {
+            self.h_ver_meta_slab[7 * slot_elems + i] = dummy_gdn_slot;
+            self.h_ver_meta_slab[8 * slot_elems + i] = phys_dummy_gdn_slot;
+        }
+        for i in 0..max_df_toks {
+            self.h_ver_meta_slab[11 * slot_elems + i] = dummy_gdn_slot;
+        }
+        let bt_cap = df_max_batch * max_blocks_per_seq_cap.max(1);
+        self.h_ver_block_table = PinnedBuf::filled(bt_cap, dummy_kv_block)?;
+        self.last_uploaded_bt = vec![0i32; bt_cap];
+        self.last_uploaded_bt_row_lens.fill(0);
+        self.last_uploaded_bt_stride = 0;
+
+        if sh.host.rank == 0 {
+            info!(
+                df_layers = sh.num_layers,
+                df_hidden = sh.hidden_size,
+                df_steps = sh.steps,
+                df_max_batch,
+                is_causal = sh.is_causal,
+                sliding_window = sh.sliding_window,
+                kv_codec = sh.host.kv_codec.as_str(),
+                df_kv_bytes,
+                df_scale_bytes,
+                fused_ctx_kv = sh.m8_all_ctx_kv.is_some(),
+                target_layers = ?sh.target_layer_ids,
+                mask_token_id = sh.mask_token_id,
+                "initialized shared DFlash2 parallel-block speculative engine"
+            );
+        }
+        Ok(())
     }
 }
 
@@ -627,7 +699,7 @@ pub(super) fn linear_forward_m8_or_fast(
 ) -> Result<()> {
     if m > 0
         && let Some(pw) = packed
-        && (m <= 40 || (m <= 128 && pw.n >= 4096))
+        && (m <= 40 || (m <= 128 && (pw.n >= 4096 || pw.k >= 4096)))
     {
         let outs = [c];
         let ns = [pw.n];

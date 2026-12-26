@@ -54,14 +54,14 @@ fn read_f32s(bytes: &[u8]) -> Vec<f32> {
         .collect()
 }
 
-fn write_st(path: &Path, tensors: &[(&str, &str, Vec<usize>, Vec<u8>)]) {
+fn write_st<S: AsRef<str>>(path: &Path, tensors: &[(S, &str, Vec<usize>, Vec<u8>)]) {
     let mut hdr = serde_json::Map::new();
     let mut payload = Vec::new();
     for (name, dtype, shape, bytes) in tensors {
         let start = payload.len();
         payload.extend_from_slice(bytes);
         hdr.insert(
-            (*name).to_string(),
+            name.as_ref().to_string(),
             json!({"dtype": dtype, "shape": shape, "data_offsets": [start, payload.len()]}),
         );
     }
@@ -526,38 +526,37 @@ fn rsi0059_per_channel_fp8_packs_tp1_tp2_tp4_with_exact_scales_and_row_replicati
                 );
             }
 
-            // 3. Gated FullAttn q_proj & q_gate_proj de-interleaved with exact per-channel scales!
-            let q_s = read_f32s(
-                &f.read_tensor_bytes("layers.1.self_attn.q_proj.weight_scale_inv")
-                    .unwrap()
-                    .unwrap(),
-            );
-            let g_s = read_f32s(
-                &f.read_tensor_bytes("layers.1.self_attn.q_gate_proj.weight_scale_inv")
-                    .unwrap()
-                    .unwrap(),
-            );
-            assert_eq!(q_s.len(), 32 / tp);
-            assert_eq!(g_s.len(), 32 / tp);
-            let head0 = rank * (4 / tp);
-            assert_eq!(q_s[0], (head0 * 16 + 1) as f32);
-            assert_eq!(g_s[0], 100.0 + (head0 * 16 + 8) as f32);
-
-            // 4. 1D [16] k_proj.weight_scale with KV replication at tp=4 (num_kv_heads=2 < tp=4)!
-            let k_s_meta = f
-                .tensor("layers.1.self_attn.k_proj.weight_scale_inv")
-                .unwrap();
+            // 3. Gated FullAttn q/gate/k/v are fused into native FP8 `qkv_gate_proj` with exact
+            //    de-interleaved Q/Gate scales and KV-replicated K/V scales (including 1D k_proj scale)!
+            let q_rows_loc = 32 / tp;
             let expected_k_rows = if tp <= 2 { 16 / tp } else { 8 };
-            assert_eq!(k_s_meta.shape, vec![expected_k_rows as i64, 1]);
-            let k_s = read_f32s(
-                &f.read_tensor_bytes("layers.1.self_attn.k_proj.weight_scale_inv")
+            let qkv_w = f.tensor("layers.1.self_attn.qkv_gate_proj.weight").unwrap();
+            let qkv_s_meta = f
+                .tensor("layers.1.self_attn.qkv_gate_proj.weight_scale_inv")
+                .unwrap();
+            let total_qkv_rows = 2 * q_rows_loc + 2 * expected_k_rows;
+            assert_eq!(qkv_w.dtype.as_str(), "fp8_e4m3");
+            assert_eq!(qkv_w.shape, vec![total_qkv_rows as i64, 32]);
+            assert_eq!(qkv_s_meta.shape, vec![total_qkv_rows as i64, 1]);
+            let qkv_s = read_f32s(
+                &f.read_tensor_bytes("layers.1.self_attn.qkv_gate_proj.weight_scale_inv")
                     .unwrap()
                     .unwrap(),
             );
+            let head0 = rank * (4 / tp);
+            assert_eq!(qkv_s[0], (head0 * 16 + 1) as f32);
+            assert_eq!(qkv_s[q_rows_loc], 100.0 + (head0 * 16 + 8) as f32);
             let kv_rank = if tp <= 2 { rank } else { rank / (tp / 2) };
-            assert_eq!(k_s[0], (kv_rank * expected_k_rows + 1) as f32 * 0.125);
+            assert_eq!(
+                qkv_s[2 * q_rows_loc],
+                (kv_rank * expected_k_rows + 1) as f32 * 0.125
+            );
+            assert_eq!(
+                qkv_s[2 * q_rows_loc + expected_k_rows],
+                (kv_rank * expected_k_rows + 1) as f32 * 0.25
+            );
 
-            // 5. Row-parallel o_proj & MTP FP8 projections stay native FP8!
+            // 5. Row-parallel o_proj & MTP FP8 projections stay native FP8 (MTP QKV fused too)!
             assert_eq!(
                 f.tensor("layers.1.self_attn.o_proj.weight")
                     .unwrap()
@@ -573,7 +572,7 @@ fn rsi0059_per_channel_fp8_packs_tp1_tp2_tp4_with_exact_scales_and_row_replicati
             );
             assert_eq!(f.tensor("mtp.fc.weight").unwrap().dtype.as_str(), "fp16");
             assert_eq!(
-                f.tensor("mtp.layers.0.self_attn.q_proj.weight")
+                f.tensor("mtp.layers.0.self_attn.qkv_gate_proj.weight")
                     .unwrap()
                     .dtype
                     .as_str(),
@@ -694,4 +693,97 @@ fn rsi0059_missing_fp8_scale_reports_tensor_name_and_dtype() {
         err.contains("model.layers.0.self_attn.q_proj.weight") && err.contains("Fp8E4m3"),
         "expected tensor name + dtype in error, got: {err}"
     );
+}
+
+#[test]
+fn per_channel_fp8_gdn_qkvz_fuses_exact_scales_across_tp1_tp2_tp4() {
+    let tmp = TempDir::new("gdn_fp8_fuse");
+    let model_dir = tmp.0.join("Qwen38-Gdn-FP8");
+    fs::create_dir_all(&model_dir).unwrap();
+    let cfg = json!({
+        "architectures": ["Qwen3_5ForConditionalGeneration"],
+        "text_config": {
+            "hidden_size": 32, "intermediate_size": 32, "vocab_size": 8,
+            "num_hidden_layers": 1, "num_attention_heads": 4, "num_key_value_heads": 2,
+            "head_dim": 8, "attn_output_gate": true, "tie_word_embeddings": true,
+            "linear_num_key_heads": 4, "linear_num_value_heads": 8,
+            "linear_key_head_dim": 4, "linear_value_head_dim": 4,
+            "layer_types": ["linear_attention"]
+        }
+    });
+    fs::write(
+        model_dir.join("config.json"),
+        serde_json::to_vec(&cfg).unwrap(),
+    )
+    .unwrap();
+    let mut t: Vec<(String, &'static str, Vec<usize>, Vec<u8>)> = Vec::new();
+    let m = |s: &str| format!("model.language_model.{s}");
+    let la = |s: &str| format!("model.language_model.layers.0.linear_attn.{s}");
+    for (k, r, c) in [
+        (m("embed_tokens.weight"), 8, 32),
+        (la("in_proj_b.weight"), 8, 32),
+        (la("in_proj_a.weight"), 8, 32),
+        (m("layers.0.mlp.gate_proj.weight"), 32, 32),
+        (m("layers.0.mlp.up_proj.weight"), 32, 32),
+        (m("layers.0.mlp.down_proj.weight"), 32, 32),
+    ] {
+        t.push((k, "BF16", vec![r, c], bf16_bytes(&vec![0.5; r * c])));
+    }
+    for (k, n) in [
+        (m("norm.weight"), 32),
+        (m("layers.0.input_layernorm.weight"), 32),
+        (m("layers.0.post_attention_layernorm.weight"), 32),
+        (la("norm.weight"), 4),
+        (la("A_log"), 8),
+    ] {
+        t.push((k, "BF16", vec![n], bf16_bytes(&vec![1.0; n])));
+    }
+    t.push((
+        la("conv1d.weight"),
+        "BF16",
+        vec![64, 1, 4],
+        bf16_bytes(&[0.25; 256]),
+    ));
+    t.push((la("dt_bias"), "F32", vec![8], f32_bytes(&[0.1; 8])));
+    let s_qkv: Vec<f32> = (0..64).map(|r| (r + 1) as f32).collect();
+    let s_z: Vec<f32> = (0..32).map(|r| 200.0 + r as f32).collect();
+    for (stem, r, val, sc) in [
+        ("in_proj_qkv", 64, 1.0, s_qkv.as_slice()),
+        ("in_proj_z", 32, 2.0, s_z.as_slice()),
+        ("out_proj", 32, 1.0, &[0.5; 32][..]),
+    ] {
+        let w = fp8_row_pattern(r, 32, |_, _| val);
+        t.push((la(&format!("{stem}.weight")), "F8_E4M3", vec![r, 32], w));
+        t.push((
+            la(&format!("{stem}.weight_scale")),
+            "F32",
+            vec![r, 1],
+            f32_bytes(sc),
+        ));
+    }
+    write_st(&model_dir.join("model.safetensors"), &t);
+
+    for tp in [1usize, 2, 4] {
+        let out_dir = tmp.0.join(format!("out_tp{tp}"));
+        pack_hf_safetensors_to_onecw(&model_dir, &out_dir, tp, 1, false, true).unwrap();
+        let (kl, vl) = (16 / tp, 32 / tp);
+        for rank in 0..tp {
+            let f = OnecwFile::open(&out_dir.join(format!("rank{rank}.1cw"))).unwrap();
+            let w = f
+                .tensor("layers.0.linear_attn.in_proj_qkvz.weight")
+                .unwrap();
+            assert_eq!(w.dtype.as_str(), "fp8_e4m3");
+            assert_eq!(w.shape, vec![(2 * kl + 2 * vl) as i64, 32]);
+            let sc = read_f32s(
+                &f.read_tensor_bytes("layers.0.linear_attn.in_proj_qkvz.weight_scale_inv")
+                    .unwrap()
+                    .unwrap(),
+            );
+            assert_eq!(sc.len(), 2 * kl + 2 * vl);
+            assert_eq!(sc[0], (rank * kl + 1) as f32);
+            assert_eq!(sc[kl], (16 + rank * kl + 1) as f32);
+            assert_eq!(sc[2 * kl], (32 + rank * vl + 1) as f32);
+            assert_eq!(sc[2 * kl + vl], 200.0 + (rank * vl) as f32);
+        }
+    }
 }

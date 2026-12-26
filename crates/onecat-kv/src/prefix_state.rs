@@ -504,12 +504,8 @@ impl HybridPrefixCache {
                 None => {
                     parent.last_child_hash = Some(child_hash);
                     if self.checkpoint_level != HybridCheckpointLevel::Chunked
-                        && !parent.is_fork
-                        && parent.readers() == 0
-                        && parent.tier == CheckpointTier::Endpoint
+                        && parent.outdate(clock)
                     {
-                        parent.tier = CheckpointTier::Superseded;
-                        parent.cost_priority = clock;
                         if let Some(twin) = parent.twin {
                             self.supersede(twin);
                         }
@@ -524,6 +520,7 @@ impl HybridPrefixCache {
                 }
                 Some(prev_child) if prev_child != child_hash => {
                     parent.is_fork = true;
+                    parent.turn_end = false;
                     parent.tier = CheckpointTier::Endpoint;
                     parent.lru_tick = t;
                     parent.hit_count = parent.hit_count.saturating_add(1);
@@ -532,6 +529,14 @@ impl HybridPrefixCache {
                 }
                 Some(_) => {}
             }
+        }
+    }
+
+    /// Notes that the checkpoint stands at the end of a conversation's last message.
+    pub fn note_turn_end(&mut self, block_hash: u64) {
+        if let Some(e) = self.entries.get_mut(&block_hash) {
+            e.is_fork = true;
+            e.turn_end = true;
         }
     }
 
@@ -547,13 +552,8 @@ impl HybridPrefixCache {
 
     fn supersede(&mut self, block_hash: u64) {
         let clock = self.aging_clock;
-        if let Some(e) = self.entries.get_mut(&block_hash)
-            && !e.is_fork
-            && e.readers() == 0
-            && e.tier == CheckpointTier::Endpoint
-        {
-            e.tier = CheckpointTier::Superseded;
-            e.cost_priority = clock;
+        if let Some(e) = self.entries.get_mut(&block_hash) {
+            e.outdate(clock);
         }
     }
 
@@ -893,6 +893,7 @@ impl HybridPrefixCache {
                 save_pins: 0,
                 tier: eff_tier,
                 is_fork,
+                turn_end: false,
                 hit_count: 1,
                 rebuild_tokens: effective_rebuild,
                 cost_priority,
@@ -1030,6 +1031,8 @@ impl HybridPrefixCache {
             token_count: removed.token_count,
             rebuild_tokens: removed.rebuild_tokens,
             is_fork: removed.is_fork,
+            turn_end: removed.turn_end,
+            outdated: removed.tier == CheckpointTier::Superseded,
         });
         Some(removed.state)
     }

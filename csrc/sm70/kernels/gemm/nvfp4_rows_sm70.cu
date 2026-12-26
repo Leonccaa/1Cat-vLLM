@@ -40,9 +40,9 @@ constexpr int cmin(int a, int b) { return a < b ? a : b; }
 constexpr int cmax(int a, int b) { return a > b ? a : b; }
 
 // Row tiles whose sums are added up at a time. A warp's 8 x 32 sums take 1 KB
-// a column tile, and a block has at most 96 KB.
+// a column tile, and a block has at most 96 KB (keep <= 84 KB dynamic SMEM).
 constexpr int sum_tiles(int row_tiles, int warps, bool gated) {
-  return cmin(row_tiles, (gated ? 32 : 96) / warps);
+  return cmin(row_tiles, (gated ? 32 : 84) / warps);
 }
 
 // Eight E2M1 weights in QPN2 order to four pairs in FP16, times their scale. A
@@ -69,11 +69,13 @@ __device__ __forceinline__ void unpack8(uint32_t p, half2 scale,
 // one column tile of the weight, or two (gate and up) if Gated. Warp s of a
 // unit takes every S-th group of 16 inputs. blockIdx.y counts slices of RT * 8
 // rows.
-template <int RT, int Units, int S, bool Gated>
+template <int RT, int Units, int S, bool Gated, int PushWorld = 0>
 __global__ __launch_bounds__(Units* S * 32, 1) void nvfp4_rows_sm70_kernel(
     const uint2* __restrict__ codes, const uint8_t* __restrict__ scales,
     const uint4* __restrict__ a, const MultiOutPod mo,
-    half* __restrict__ out_k16, float global_scale, int m, int n_out, int k) {
+    half* __restrict__ out_k16, DirectPushMailbox mb, float global_scale, int m,
+    int n_out, int k) {
+  static_assert(!(Gated && PushWorld > 0));
   constexpr int C = Gated ? 2 : 1;  // column tiles of a warp
   constexpr int kWarps = Units * S;
   constexpr int kRows = RT * 8;
@@ -88,6 +90,12 @@ __global__ __launch_bounds__(Units* S * 32, 1) void nvfp4_rows_sm70_kernel(
   static_assert(kPass % kAhead == 0);
 
   extern __shared__ char smem[];
+  __shared__ uint32_t s_dp_slot;
+  if constexpr (PushWorld > 0) {
+    if (threadIdx.x == 0u) {
+      s_dp_slot = (dp_ld_cv_u32(mb.push_gen) + 1u) & 1u;
+    }
+  }
   uint4* const ring = reinterpret_cast<uint4*>(smem);
   const unsigned lane = threadIdx.x & 31u;
   const unsigned warp = threadIdx.x >> 5;
@@ -267,6 +275,17 @@ __global__ __launch_bounds__(Units* S * 32, 1) void nvfp4_rows_sm70_kernel(
 
   // The sums over K: every warp puts its tiles into shared memory, and the
   // threads of the block add them up.
+  uint4* tx0 = nullptr;
+  uint4* tx1 = nullptr;
+  uint4* tx2 = nullptr;
+  if constexpr (PushWorld > 0) {
+    const uint32_t slot_dp = s_dp_slot;
+    tx0 = (slot_dp == 0u) ? mb.slot0[0] : mb.slot1[0];
+    if constexpr (PushWorld == 4) {
+      tx1 = (slot_dp == 0u) ? mb.slot0[1] : mb.slot1[1];
+      tx2 = (slot_dp == 0u) ? mb.slot0[2] : mb.slot1[2];
+    }
+  }
   constexpr int kAtOnce = sum_tiles(RT, kWarps, Gated);
   float4* const part = reinterpret_cast<float4*>(smem);
   const float gs = global_scale * 128.0f;
@@ -300,35 +319,79 @@ __global__ __launch_bounds__(Units* S * 32, 1) void nvfp4_rows_sm70_kernel(
       }
       return make_float4(v.x * gs, v.y * gs, v.z * gs, v.w * gs);
     };
-    const int elements = cmin(kAtOnce, RT - r0) * Units * 64;
+    if constexpr (PushWorld > 0) {
+      constexpr int kRowU4 = Units * 4;
+      constexpr int kTileU4 = Units * 32;
+      const int elements_u4 = cmin(kAtOnce, RT - r0) * kTileU4;
+      const int n_u4 = n_out >> 3;
+      uint4* const out_u4 = reinterpret_cast<uint4*>(mo.outs[0]);
+      const int rot = static_cast<int>(blockIdx.x) + static_cast<int>(warp);
 #pragma unroll 1
-    for (int e = threadIdx.x; e < elements; e += kWarps * 32) {
-      const int tile = e >> 6;
-      const int row =
-          static_cast<int>(row0) + (r0 + tile / Units) * 8 + ((e & 63) >> 3);
-      const int col =
-          (static_cast<int>(blockIdx.x) * Units + tile % Units) * 32;
-      if (row >= m || col >= n_out) continue;
-      float4 f = sum(e, 0);
-      if (Gated) {
-        const float4 up = sum(e, C - 1);
-        f.x = silu_f32(f.x) * up.x;
-        f.y = silu_f32(f.y) * up.y;
-        f.z = silu_f32(f.z) * up.z;
-        f.w = silu_f32(f.w) * up.w;
+      for (int e2 = threadIdx.x; e2 < elements_u4; e2 += kWarps * 32) {
+        const int r_tile = e2 / kTileU4;
+        const int rem = e2 - r_tile * kTileU4;
+        const int row_in_8 = rem / kRowU4;
+        const int col_u4 = rem - row_in_8 * kRowU4;
+        const int u_idx = col_u4 >> 2;
+        const int c8 = col_u4 & 3;
+        const int tile = r_tile * Units + u_idx;
+        const int row = static_cast<int>(row0) + (r0 + r_tile) * 8 + row_in_8;
+        const int col = (static_cast<int>(blockIdx.x) * Units + u_idx) * 32;
+        if (row >= m || col >= n_out) continue;
+        const int e = (tile << 6) | (row_in_8 << 3) | (c8 << 1);
+        const float4 f0 = sum(e, 0);
+        const float4 f1 = sum(e + 1, 0);
+        const uint4 v =
+            make_uint4(pack_h2_u32(__floats2half2_rn(f0.x, f0.y)),
+                       pack_h2_u32(__floats2half2_rn(f0.z, f0.w)),
+                       pack_h2_u32(__floats2half2_rn(f1.x, f1.y)),
+                       pack_h2_u32(__floats2half2_rn(f1.z, f1.w)));
+        const int in_tile = c8 * 8;
+        const size_t pack =
+            static_cast<size_t>(row) * n_u4 + ((col + in_tile) >> 3);
+        out_u4[pack] = v;
+        dp_push_rotated_v4<PushWorld>(tx0, tx1, tx2, pack, dp_escape_u4(v),
+                                      rot);
       }
-      const uint2 bits = make_uint2(pack_h2_u32(__floats2half2_rn(f.x, f.y)),
-                                    pack_h2_u32(__floats2half2_rn(f.z, f.w)));
-      half* dst;
-      int stride;
-      int col0;
-      resolve_out_tile(mo, col, dst, stride, col0);
-      const int in_tile = (e & 7) * 4;
-      *reinterpret_cast<uint2*>(dst + static_cast<size_t>(row) * stride + col0 +
-                                in_tile) = bits;
-      if (Gated && out_k16 != nullptr) {
-        *reinterpret_cast<uint2*>(out_k16 +
-                                  k16_half_index(row, col + in_tile, m)) = bits;
+    } else {
+      constexpr int kRowU2 = Units * 8;
+      constexpr int kTileU2 = Units * 64;
+      const int elements = cmin(kAtOnce, RT - r0) * kTileU2;
+#pragma unroll 1
+      for (int e_lin = threadIdx.x; e_lin < elements; e_lin += kWarps * 32) {
+        const int r_tile = e_lin / kTileU2;
+        const int rem = e_lin - r_tile * kTileU2;
+        const int row_in_8 = rem / kRowU2;
+        const int col_u2 = rem - row_in_8 * kRowU2;
+        const int u_idx = col_u2 >> 3;
+        const int c4 = col_u2 & 7;
+        const int tile = r_tile * Units + u_idx;
+        const int row = static_cast<int>(row0) + (r0 + r_tile) * 8 + row_in_8;
+        const int col = (static_cast<int>(blockIdx.x) * Units + u_idx) * 32;
+        if (row >= m || col >= n_out) continue;
+        const int e = (tile << 6) | (row_in_8 << 3) | c4;
+        float4 f = sum(e, 0);
+        if (Gated) {
+          const float4 up = sum(e, C - 1);
+          f.x = silu_f32(f.x) * up.x;
+          f.y = silu_f32(f.y) * up.y;
+          f.z = silu_f32(f.z) * up.z;
+          f.w = silu_f32(f.w) * up.w;
+        }
+        const uint2 bits = make_uint2(pack_h2_u32(__floats2half2_rn(f.x, f.y)),
+                                      pack_h2_u32(__floats2half2_rn(f.z, f.w)));
+        half* dst;
+        int stride;
+        int col0;
+        resolve_out_tile(mo, col, dst, stride, col0);
+        const int in_tile = c4 * 4;
+        *reinterpret_cast<uint2*>(dst + static_cast<size_t>(row) * stride +
+                                  col0 + in_tile) = bits;
+        if (Gated && out_k16 != nullptr) {
+          *reinterpret_cast<uint2*>(out_k16 +
+                                    k16_half_index(row, col + in_tile, m)) =
+              bits;
+        }
       }
     }
   }
@@ -340,23 +403,24 @@ struct RowsCall {
   const uint4* a;
   MultiOutPod mo;
   half* out_k16;
+  DirectPushMailbox mb;
   float global_scale;
   int m, n_out, k, slices, device;
   cudaStream_t stream;
 };
 
-template <int RT, int Units, int S, bool Gated>
+template <int RT, int Units, int S, bool Gated, int PushWorld = 0>
 OnecatStatus launch(const RowsCall& call) {
   constexpr int kWarps = Units * S;
   constexpr int kSmem =
       cmax(2 * kPieces * RT * 8 * 16,
            sum_tiles(RT, kWarps, Gated) * kWarps * (Gated ? 2 : 1) * 1024);
-  static_assert(kSmem <= 96 * 1024);
+  static_assert(kSmem <= 88 * 1024);
   // The limit belongs to the kernel on one device: set once on each.
   static std::atomic<uint32_t> devices{0u};
   if ((devices.load(std::memory_order_relaxed) >> call.device & 1u) == 0u) {
     const cudaError_t err = cudaFuncSetAttribute(
-        nvfp4_rows_sm70_kernel<RT, Units, S, Gated>,
+        nvfp4_rows_sm70_kernel<RT, Units, S, Gated, PushWorld>,
         cudaFuncAttributeMaxDynamicSharedMemorySize, kSmem);
     if (err != cudaSuccess) {
       return onecat::detail::check_cuda(err, "launch_nvfp4_rows");
@@ -364,16 +428,21 @@ OnecatStatus launch(const RowsCall& call) {
     devices.fetch_or(1u << call.device, std::memory_order_relaxed);
   }
   const dim3 grid(ceil_div(call.n_out / 32, Units), call.slices);
-  nvfp4_rows_sm70_kernel<RT, Units, S, Gated>
+  nvfp4_rows_sm70_kernel<RT, Units, S, Gated, PushWorld>
       <<<grid, kWarps * 32, kSmem, call.stream>>>(
-          call.codes, call.scales, call.a, call.mo, call.out_k16,
+          call.codes, call.scales, call.a, call.mo, call.out_k16, call.mb,
           call.global_scale, call.m, call.n_out, call.k);
   return check_kernel_launch("nvfp4_rows_sm70_kernel");
 }
 
 // Where this kernel is the fastest (Tesla V100), by output tiles of 32 columns.
 // More rows would need more slices, each of which reads all weights again.
-bool covers(int tiles, int m, bool gated) {
+bool covers(int tiles, int m, bool gated, int push_world) {
+  if (push_world > 0) {
+    // At M=65..80, dense_tiled_hmma BM=80 (1.0x weight reads) beats 2-slice rows.
+    return !gated && tiles > 80 && tiles <= 160 &&
+           ((m >= 41 && m <= 64) || (m >= 81 && m <= 160));
+  }
   if (gated) return tiles > 80 && tiles <= 160 && m >= 17 && m <= 512;
   if (tiles > 160) return tiles <= 240 && m >= 17 && m <= 128;
   if (tiles > 80) return m >= 41 && m <= 56;
@@ -382,15 +451,23 @@ bool covers(int tiles, int m, bool gated) {
 
 // One wave of blocks over the 80 SMs.
 template <int RT>
-OnecatStatus launch_shape(const RowsCall& call, bool gated) {
+OnecatStatus launch_shape(const RowsCall& call, bool gated, int push_world) {
   const int tiles = call.n_out / 32;
-  if (gated) return launch<RT, 2, 4, true>(call);
-  if (tiles > 160) return launch<RT, 3, 4, false>(call);
+  if (push_world == 4) {
+    if constexpr (RT >= 5) return launch<RT, 2, 4, false, 4>(call);
+    return ONECAT_ERR_UNSUPPORTED;
+  }
+  if (push_world == 2) {
+    if constexpr (RT >= 5) return launch<RT, 2, 4, false, 2>(call);
+    return ONECAT_ERR_UNSUPPORTED;
+  }
+  if (gated) return launch<RT, 2, 4, true, 0>(call);
+  if (tiles > 160) return launch<RT, 3, 4, false, 0>(call);
   if constexpr (RT == 6 || RT == 7) {
-    if (tiles > 80) return launch<RT, 2, 4, false>(call);
+    if (tiles > 80) return launch<RT, 2, 4, false, 0>(call);
   }
   if constexpr (RT <= 6) {
-    if (tiles <= 80) return launch<RT, 1, 8, false>(call);
+    if (tiles <= 80) return launch<RT, 1, 8, false, 0>(call);
   }
   return ONECAT_ERR_UNSUPPORTED;
 }
@@ -400,15 +477,24 @@ OnecatStatus launch_shape(const RowsCall& call, bool gated) {
 OnecatStatus launch_nvfp4_rows(const uint8_t* codes, const uint8_t* scales,
                                float global_scale, const half* a_fp16,
                                const MultiOutPod& mo, half* out_k16,
+                               DirectPushMailbox mb, int32_t push_world,
                                bool fuse_silu_mul, int m, int n_out, int k,
                                cudaStream_t stream) {
+  if (push_world != 0 && push_world != 2 && push_world != 4) {
+    return ONECAT_ERR_UNSUPPORTED;
+  }
+  if (push_world > 0 && (fuse_silu_mul || mo.num_outs != 1)) {
+    return ONECAT_ERR_UNSUPPORTED;
+  }
+  const uintptr_t align_mask = (push_world > 0) ? 15u : 7u;
   uintptr_t out_bits = reinterpret_cast<uintptr_t>(out_k16);
   for (int i = 0; i < mo.num_outs; ++i) {
     out_bits |= reinterpret_cast<uintptr_t>(mo.outs[i]);
   }
-  if (!covers(n_out / 32, m, fuse_silu_mul) || a_fp16 == nullptr ||
+  if (!covers(n_out / 32, m, fuse_silu_mul, push_world) || a_fp16 == nullptr ||
       (reinterpret_cast<uintptr_t>(a_fp16) & 15u) != 0u ||
-      (out_bits & 7u) != 0u || (n_out % 32) != 0 || (k % 128) != 0 || k < 256) {
+      (out_bits & align_mask) != 0u || (n_out % 32) != 0 || (k % 128) != 0 ||
+      k < 256) {
     return ONECAT_ERR_UNSUPPORTED;
   }
   RowsCall call{};
@@ -417,6 +503,7 @@ OnecatStatus launch_nvfp4_rows(const uint8_t* codes, const uint8_t* scales,
   call.a = reinterpret_cast<const uint4*>(a_fp16);
   call.mo = mo;
   call.out_k16 = out_k16;
+  call.mb = mb;
   call.global_scale = global_scale;
   call.m = m;
   call.n_out = n_out;
@@ -428,17 +515,17 @@ OnecatStatus launch_nvfp4_rows(const uint8_t* codes, const uint8_t* scales,
   }
   switch (ceil_div(ceil_div(m, call.slices), 8)) {
     case 3:
-      return launch_shape<3>(call, fuse_silu_mul);
+      return launch_shape<3>(call, fuse_silu_mul, push_world);
     case 4:
-      return launch_shape<4>(call, fuse_silu_mul);
+      return launch_shape<4>(call, fuse_silu_mul, push_world);
     case 5:
-      return launch_shape<5>(call, fuse_silu_mul);
+      return launch_shape<5>(call, fuse_silu_mul, push_world);
     case 6:
-      return launch_shape<6>(call, fuse_silu_mul);
+      return launch_shape<6>(call, fuse_silu_mul, push_world);
     case 7:
-      return launch_shape<7>(call, fuse_silu_mul);
+      return launch_shape<7>(call, fuse_silu_mul, push_world);
     case 8:
-      return launch_shape<8>(call, fuse_silu_mul);
+      return launch_shape<8>(call, fuse_silu_mul, push_world);
     default:
       return ONECAT_ERR_UNSUPPORTED;
   }

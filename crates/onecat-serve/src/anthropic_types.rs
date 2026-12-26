@@ -15,6 +15,7 @@ use crate::chat_template::{
 };
 use crate::grammar::ResponseFormat;
 use crate::sampling_defaults::extract_anthropic_document_text;
+use crate::tool_history::history_arguments;
 
 #[derive(Debug, Clone, Deserialize)]
 pub struct AnthropicContentBlock {
@@ -382,7 +383,7 @@ fn convert_anthropic_blocks(
                 if !id.is_empty() && !name.is_empty() {
                     tool_names.insert(id.clone(), name.clone());
                 }
-                let arguments = blk.input.unwrap_or_else(|| Value::Object(Map::new()));
+                let arguments = history_arguments(&name, blk.input);
                 tool_calls.push(TemplateToolCall {
                     id,
                     kind: "function".to_string(),

@@ -721,3 +721,66 @@ fn test_responses_mistral5_implicit_close_reasoning_fallback() {
     assert_eq!(v["output"][0]["type"], "reasoning");
     assert_eq!(v["output"][0]["content"][0]["text"], "step 1: compute");
 }
+
+#[test]
+fn a_stored_cut_off_call_does_not_end_the_conversation() {
+    use crate::chat_template::{ChatTemplateRenderer, RenderOptions, TemplateFamily};
+    use crate::responses::responses_store::{
+        ResponseStoreCommit, ResponsesStore, resolve_responses_conversation,
+    };
+
+    for (family, template, generated) in [
+        (
+            ParserFamily::Glm,
+            include_str!("../testdata/chat_templates/glm-5.3-flash.jinja"),
+            "<tool_call>get_weather<arg_key>ort</arg_key><arg_value>Ber",
+        ),
+        (
+            ParserFamily::Qwen,
+            include_str!("../testdata/chat_templates/qwen3.8-27b.jinja"),
+            "<tool_call>{\"name\":\"get_weather\",\"arguments\":{\"ort\":\"Ber",
+        ),
+    ] {
+        let store = ResponsesStore::new(4, 8192, 4096, std::time::Duration::from_secs(60));
+        let resolve = |previous: Option<&str>, input: ResponseInput| {
+            resolve_responses_conversation(&store, "scope", previous, None, input, true).unwrap()
+        };
+        let first = resolve(None, ResponseInput::Text("Hi".to_string()));
+        let mut driver = ResponsesStreamDriver::new(
+            "resp_cut".to_string(),
+            "m".to_string(),
+            1,
+            1,
+            OutputStreamParser::new(family, false, false, true),
+        );
+        let _ = driver.push_token(generated, Some(FinishReason::Length), 1, 1);
+        let stored = driver.to_assistant_message();
+        let call_id = stored.tool_calls.as_ref().unwrap()[0].id.clone();
+        ResponseStoreCommit::new(
+            "scope".to_string(),
+            "resp_cut".to_string(),
+            first.storable_turns,
+        )
+        .commit_into(&store, stored)
+        .unwrap();
+
+        let output =
+            json!({"type": "function_call_output", "call_id": call_id, "output": "failed"});
+        let next = resolve(Some("resp_cut"), ResponseInput::Items(vec![output]));
+        let renderer = ChatTemplateRenderer::from_template_str(
+            Some(template),
+            "",
+            "",
+            TemplateFamily::QwenChatMl,
+        )
+        .unwrap();
+        let options = RenderOptions {
+            add_generation_prompt: true,
+            ..RenderOptions::default()
+        };
+        let rendered = renderer.render(&next.prompt_messages, &options);
+        assert!(rendered.is_ok(), "{family:?}: {:?}", rendered.err());
+        let call = &next.prompt_messages[1].tool_calls.as_ref().unwrap()[0];
+        assert_eq!(call.function.arguments, json!({}), "{family:?}");
+    }
+}

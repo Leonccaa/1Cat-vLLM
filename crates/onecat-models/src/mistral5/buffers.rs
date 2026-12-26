@@ -14,6 +14,10 @@ use onecat_plan::{KvCodecKind, ModelConfig, SM70ExecutionPlan, VramBudget};
 use tracing::{info, warn};
 
 use crate::blocks::gdn_pool::prefix_slots_with_ratio;
+use crate::blocks::kv_budget::{
+    DEFAULT_DEFERRED_RUNTIME_BYTES, PostKvDeferredReserve, default_graph_headroom_bytes,
+    query_live_kv_budget,
+};
 use crate::blocks::{
     GdnPoolConfig, HybridGdnPool, LmHeadConfig, StepDeviceStaging, StepStagingConfig,
     UnifiedLmHead, resolve_max_batch,
@@ -30,7 +34,6 @@ use super::{compute_warmup_vram_reserve, qpn8_qpn4_bytes};
 pub(super) const MIB: usize = 1024 * 1024;
 const GIB: usize = 1024 * 1024 * 1024;
 const GIB_U64: u64 = 1024 * 1024 * 1024;
-const KV_SAFETY_MARGIN_BYTES: usize = 512 * MIB;
 pub(super) const IDX_SCORE_BUF_BASE_ROWS: usize = 64;
 pub(super) const IDX_SCORE_CHUNK_ROWS: usize = 256;
 
@@ -388,15 +391,8 @@ pub(super) fn alloc_mistral5_scratch(
     c: &Mistral5ScratchCfg,
     stream: OnecatStream,
 ) -> Result<Mistral5Scratch> {
-    let (tp, dcp, mt, max_batch, max_bt, idx_stride, gdp_conv_dim) = (
-        c.tp,
-        c.dcp,
-        c.max_tokens,
-        c.max_batch,
-        c.max_bt,
-        c.idx_stride,
-        c.gdp_conv_dim,
-    );
+    let (tp, dcp, mt, max_batch, max_bt) = (c.tp, c.dcp, c.max_tokens, c.max_batch, c.max_bt);
+    let (idx_stride, gdp_conv_dim) = (c.idx_stride, c.gdp_conv_dim);
     let (h, ws, lq, hd) = (c.hidden_size, c.wide_streams, c.local_q_heads, c.head_dim);
     let (q_dim, kv_dim) = (lq * hd, c.local_kv_heads * hd);
     let (lv, gdp_out, gdp_r) = (c.local_v_heads, c.local_v_heads * c.gdp_v_dim, c.gdp_rank);
@@ -645,10 +641,16 @@ pub(super) fn alloc_mistral5_runtime(
         lm_head.is_active(),
         pre_kv_free,
     );
+    let deferred = PostKvDeferredReserve {
+        vision_workspace_bytes: usize::from(has_vision) * MISTRAL5_VISION_SCRATCH_RESERVE_BYTES,
+        graph_headroom_bytes: default_graph_headroom_bytes(plan.enable_cudagraph, mtp_steps),
+        prefill_lane_bytes: prefill_lane_res,
+        deferred_runtime_bytes: DEFAULT_DEFERRED_RUNTIME_BYTES,
+        post_kv_fixed_bytes: step_io_res + mtp_res + warmup_res,
+    };
     let base_gdn_b = num_gdp_layers * (usable_gdn + 1) * (conv_sb + ssm_sb);
-    let free_after = pre_kv_free.saturating_sub(
-        base_gdn_b + mtp_res + step_io_res + prefill_lane_res + warmup_res + KV_SAFETY_MARGIN_BYTES,
-    );
+    let pre_gdn = query_live_kv_budget(sess, plan, deferred, plan.vram.kv_cache_bytes as usize);
+    let free_after = pre_gdn.avail_bytes.saturating_sub(base_gdn_b);
     let (_, prefix_budget_bytes) = prefix_slots_with_ratio(
         plan.enable_prefix_cache,
         num_gdp_layers,
@@ -681,16 +683,15 @@ pub(super) fn alloc_mistral5_runtime(
     let d_gdn_state_slots = sess.alloc_zeroed(max_batch * 4, stream)?;
     let h_gdn_state_slots = PinnedBuf::filled(max_batch, gdn_pool.phys_dummy_slot)?;
     let d_verify_out_gdn_slots = sess.alloc_zeroed(verify_out_cap * 4, stream)?;
-
-    let vision_res = usize::from(has_vision) * MISTRAL5_VISION_SCRATCH_RESERVE_BYTES;
+    let live = query_live_kv_budget(sess, plan, deferred, plan.vram.kv_cache_bytes as usize);
+    let plan_cap_toks = if live.used_live_query {
+        0
+    } else {
+        plan.vram.kv_capacity_tokens
+    };
     let kv_layout = compute_dsa_kv_block_layout(DsaKvLayoutArgs {
-        free_vram_bytes: device_query(sess.device_id())?.free_vram_bytes as usize,
-        safety_margin_bytes: KV_SAFETY_MARGIN_BYTES
-            + step_io_res
-            + mtp_res
-            + warmup_res
-            + prefill_lane_res
-            + vision_res,
+        free_vram_bytes: live.avail_bytes,
+        safety_margin_bytes: 0,
         kv_codec_kind: plan.kv_codec,
         num_dsa_layers,
         has_mtp,
@@ -700,7 +701,7 @@ pub(super) fn alloc_mistral5_runtime(
         dsa_head_dim: dsa_hd,
         dcp_size,
         max_context: plan.max_context,
-        plan_kv_capacity_tokens: plan.vram.kv_capacity_tokens,
+        plan_kv_capacity_tokens: plan_cap_toks,
     })?;
     if rank == 0 && kv_layout.usable_virtual_blocks.saturating_mul(block_size) < plan.max_context {
         warn!(
@@ -765,12 +766,9 @@ pub(super) fn alloc_mistral5_runtime(
             kv_codec = plan.kv_codec.as_str(),
             vblocks = dsa_kv.usable_virtual_blocks,
             phys_blocks = dsa_kv.phys_blocks,
-            b_per_phys = kv_layout.blk.bytes_per_phys_block,
             kv_tokens = dsa_kv.usable_virtual_blocks * block_size,
-            gdp_layers = num_gdp_layers,
             gdp_slots = gdn_pool.usable_slots,
             gdp_prefix = gdn_pool.prefix_slots,
-            prefill_lane_res_mb = prefill_lane_res / MIB,
             idx_stride,
             ws_mb = scratch.d_workspace.len() / MIB,
             has_mtp = mtp.is_some(),

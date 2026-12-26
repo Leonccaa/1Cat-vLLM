@@ -625,12 +625,9 @@ fn router_chat_template_token_chain_deepest_match_and_sticky_session_spillover()
     );
     let tok = Arc::new(Tokenizer::from_bytes(tok_json.as_bytes()).unwrap());
 
-    let renderer = Arc::new(ChatTemplateRenderer::from_template_str(
-        None,
-        "",
-        "",
-        TemplateFamily::QwenChatMl,
-    ));
+    let renderer = Arc::new(
+        ChatTemplateRenderer::from_template_str(None, "", "", TemplateFamily::QwenChatMl).unwrap(),
+    );
     let router = PrefixAwareRouter::with_tokenizer_and_renderer(
         RouterConfig {
             workers: vec![
@@ -656,16 +653,18 @@ fn router_chat_template_token_chain_deepest_match_and_sticky_session_spillover()
     let raw_body = serde_json::to_vec(&body).unwrap();
     let router_hashes = router.extract_request_hashes(&raw_body);
 
-    let worker_rendered = renderer.render(
-        &[
-            TemplateMessage::simple("system", "You are helpful"),
-            TemplateMessage::simple("user", "alpha beta gamma delta epsilon zeta eta theta"),
-        ],
-        &RenderOptions {
-            add_generation_prompt: true,
-            ..RenderOptions::default()
-        },
-    );
+    let worker_rendered = renderer
+        .render(
+            &[
+                TemplateMessage::simple("system", "You are helpful"),
+                TemplateMessage::simple("user", "alpha beta gamma delta epsilon zeta eta theta"),
+            ],
+            &RenderOptions {
+                add_generation_prompt: true,
+                ..RenderOptions::default()
+            },
+        )
+        .unwrap();
     let worker_ids: Vec<i32> = tok
         .encode(worker_rendered.text.as_str(), false)
         .unwrap()

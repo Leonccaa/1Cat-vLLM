@@ -3,15 +3,12 @@
 // 1Cat-vLLM 2.0.0 — Qwen3.5 / Qwen3.8 Dense MTP draft/verify/sync kernels & CUDA Graph capture.
 
 use anyhow::Result;
-use onecat_ops::lm_head as ops_lm_head;
 use onecat_ops::mem as ops_mem;
 use onecat_ops::spec as ops_spec;
 use onecat_ops::{
-    Comm, DeviceMutPtr, DevicePtr, OnecatLmHeadQpnDesc, OnecatMtpAdvanceDesc,
-    OnecatMtpCommitSyncDesc, OnecatMtpPrepRoundDesc, OnecatStream, Session,
+    Comm, DeviceMutPtr, DevicePtr, OnecatMtpAdvanceDesc, OnecatMtpCommitSyncDesc,
+    OnecatMtpPrepRoundDesc, OnecatStream, Session,
 };
-
-use crate::blocks::lm_head_quant::pack_qpn4_lm_head;
 
 use super::Qwen35DenseRank;
 use super::mtp_layer::{MtpPostKvMode, MtpSyncCompact};
@@ -202,50 +199,8 @@ impl Qwen35DenseRank {
         )
     }
 
-    /// Lazily packs the INT4-QPN4 Target Verify coarse LM head once before CUDA-Graph capture.
-    pub(super) fn ensure_qpn4_verify_ready(
-        &mut self,
-        sess: &Session,
-        comm: Option<&Comm>,
-        stream: OnecatStream,
-    ) -> Result<()> {
-        if self.mtp.as_ref().is_none_or(|m| m.qpn4_verify_initialized) {
-            return Ok(());
-        }
-        if let Some(ref mut mtp) = self.mtp {
-            mtp.qpn4_verify_initialized = true;
-        }
-        if self.lm_head.is_sharded() {
-            let _ = self.lm_head.ensure_p2p_ll_ready(comm, false)?;
-        }
-        if !self.lm_head.can_capture_argmax(comm) {
-            return Ok(());
-        }
-        let Some(fp16_ptr) = self.lm_head.weight.as_fp16_ptr() else {
-            return Ok(());
-        };
-        let packed = pack_qpn4_lm_head(
-            sess,
-            comm,
-            self.lm_head.rank,
-            self.lm_head.tp_size,
-            fp16_ptr,
-            self.lm_head.vocab_owned(),
-            self.lm_head.vocab_local,
-            self.lm_head.hidden_size,
-            &self.lm_head.d_local_max_ids,
-            &self.lm_head.d_gather_max_ids,
-            stream,
-        )?;
-        if let Some(ref mut mtp) = self.mtp {
-            mtp.qpn4_verify_head = packed;
-        }
-        Ok(())
-    }
-
     /// Runs the lossless Target Verify greedy LM head (INT4-QPN4 coarse + exact FP16 Stage-2
-    /// certification for `1 <= M <= 8`, `BoundedW8A8` + exact FP16 certification for `M <= 256`,
-    /// else exact FP16) + TP reduction into `mtp.d_round_out`.
+    /// certification for `1 <= M <= 256`, `BoundedW8A8` fallback, else exact FP16) + TP reduction.
     pub(super) fn run_target_verify_lm_head_greedy(
         &self,
         sess: &Session,
@@ -255,45 +210,6 @@ impl Qwen35DenseRank {
     ) -> Result<()> {
         let mtp = self.mtp_ref()?;
         let verify_out = DeviceMutPtr::from_buf_offset(&mtp.d_round_out, mtp.draft_out_cap * 4);
-        if (1..=8).contains(&num_tokens)
-            && self.lm_head.vocab_owned()
-            && self.lm_head.can_capture_argmax(comm)
-            && let (Some(pw4), Some(fp16_ptr)) = (
-                mtp.qpn4_verify_head.as_ref(),
-                self.lm_head.weight.as_fp16_ptr(),
-            )
-        {
-            ops_lm_head::lm_head_int4_qpn4_certify_fp16_sm70(
-                &OnecatLmHeadQpnDesc {
-                    input: self.scratch.d_hidden.as_ptr(),
-                    codes: pw4.codes.as_ptr(),
-                    scales_f16: pw4.scales_f16.as_ptr(),
-                    fp16_weight: fp16_ptr.as_ptr(),
-                    out_vals: DeviceMutPtr::from_buf(&self.lm_head.d_local_max_vals)
-                        .as_typed_mut_ptr::<f32>(),
-                    out_ids: DeviceMutPtr::from_buf(&self.lm_head.d_local_max_ids)
-                        .as_typed_mut_ptr::<i32>(),
-                    m: num_tokens,
-                    n: self.lm_head.vocab_local,
-                    k: self.lm_head.hidden_size,
-                    vocab_offset: self.lm_head.vocab_offset,
-                    unpadded_vocab_size: self.lm_head.unpadded_vocab_size,
-                    ..Default::default()
-                },
-                stream,
-            )?;
-            return if self.lm_head.tp_size == 1 {
-                ops_mem::memcpy_d2d_async(
-                    verify_out,
-                    DevicePtr::from_buf(&self.lm_head.d_local_max_ids),
-                    (num_tokens as usize) * 4,
-                    stream,
-                )
-            } else {
-                self.lm_head
-                    .finish_greedy_argmax(comm, num_tokens, verify_out, true, true, false, stream)
-            };
-        }
         self.lm_head.run_bounded_w8a8_verify_argmax(
             sess,
             comm,
@@ -427,7 +343,7 @@ impl Qwen35DenseRank {
         }
         self.lm_head
             .ensure_hot_nvfp4_draft_ready(sess, comm, &self.scratch.d_workspace, stream)?;
-        self.ensure_qpn4_verify_ready(sess, comm, stream)?;
+        self.lm_head.ensure_qpn4_ready(sess, comm, stream)?;
         if self.lm_head.can_capture_argmax(comm) {
             let k = self.active_capture_k();
             let eff_b_i32 = bucket_size as i32;
@@ -582,7 +498,7 @@ impl Qwen35DenseRank {
         }
         self.lm_head
             .ensure_hot_nvfp4_draft_ready(sess, comm, &self.scratch.d_workspace, stream)?;
-        self.ensure_qpn4_verify_ready(sess, comm, stream)?;
+        self.lm_head.ensure_qpn4_ready(sess, comm, stream)?;
         let k = self.active_capture_k();
         self.forward_mtp_verify_inner(
             sess,

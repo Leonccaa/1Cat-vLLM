@@ -52,8 +52,8 @@ pub(super) fn count_mtp_layers(arena: &WeightArena) -> usize {
     n
 }
 
-pub(super) fn has_mtp_indexer(arena: &WeightArena) -> bool {
-    LinearWeight::resolve_opt(arena, "mtp.layers.0.self_attn.indexer.index_qk_proj").is_some()
+pub(super) fn has_mtp_indexer(arena: &WeightArena) -> Result<bool> {
+    Ok(LinearWeight::resolve_opt(arena, "mtp.layers.0.self_attn.indexer.index_qk_proj")?.is_some())
 }
 
 /// A single indexed draft layer writes the prefill chunk, then reads just
@@ -491,8 +491,8 @@ pub(super) fn init_mtp_state(
     )?;
 
     // Optional dedicated MTP LM head (falls back to target `self.lm_head` when absent)
-    let own_lm_head = if let Some(w) = LinearWeight::resolve_opt(arena, "mtp.lm_head")
-        .or_else(|| LinearWeight::resolve_opt(arena, "mtp.shared_head.head"))
+    let own_lm_head = if let Some(w) =
+        LinearWeight::resolve_first(arena, &["mtp.lm_head", "mtp.shared_head.head"])?
     {
         let vocab_size = model_cfg.vocab_size as i32;
         let vocab_local = w.out_features();

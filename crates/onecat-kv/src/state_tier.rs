@@ -56,6 +56,10 @@ pub struct L2StateEntry {
     /// True when the state is mirrored in GPU L1 (still resident in L1); false when L2 is the
     /// sole remaining owner of this state anchor (`L2HostOnly`).
     pub mirrored_in_l1: bool,
+    /// As [`crate::HybridPrefixEntry::turn_end`].
+    pub turn_end: bool,
+    /// The next turn of its conversation has a state of its own: this one goes first.
+    pub outdated: bool,
 }
 
 /// Bounded L2 CPU warm prefix-state directory decoupled from L2 KV eviction.
@@ -171,6 +175,7 @@ impl L2StateCache {
             existing.token_count = existing.token_count.max(token_count);
             existing.rebuild_tokens = existing.rebuild_tokens.max(rebuild_tokens);
             existing.is_fork |= is_fork;
+            existing.outdated = false;
             existing.lru_tick = t;
             existing.cost_priority = clock
                 + prefill_cost_units(
@@ -214,6 +219,8 @@ impl L2StateCache {
                 lru_tick: t,
                 cost_priority,
                 mirrored_in_l1: false,
+                turn_end: false,
+                outdated: false,
             },
         );
         self.demotes = self.demotes.saturating_add(1);
@@ -227,6 +234,28 @@ impl L2StateCache {
         )
     }
 
+    /// Whether a state that its conversation's next turn has outdated can come in without pushing
+    /// out one that may still be asked for.
+    pub fn takes_outdated(&self, block_hash: u64) -> bool {
+        !self.free_slots.is_empty()
+            || self.entries.contains_key(&block_hash)
+            || self.entries.values().any(|e| e.outdated)
+    }
+
+    /// Marks a state as outdated: the next turn of its conversation has its own.
+    pub fn outdate(&mut self, block_hash: u64) {
+        if let Some(entry) = self.entries.get_mut(&block_hash) {
+            entry.outdated = true;
+        }
+    }
+
+    /// As [`crate::HybridPrefixCache::note_turn_end`].
+    pub fn note_turn_end(&mut self, block_hash: u64) {
+        if let Some(entry) = self.entries.get_mut(&block_hash) {
+            entry.turn_end = true;
+        }
+    }
+
     /// Plans an H2D promotion from L2 CPU warm state into freshly allocated GPU `dst_l1_slot`.
     /// Leaves the clean host copy mirrored (`mirrored_in_l1 = true`) for O(1) future re-demotion.
     pub fn plan_promote(
@@ -238,6 +267,7 @@ impl L2StateCache {
         let clock = self.aging_clock;
         let entry = self.entries.get_mut(&block_hash)?;
         entry.mirrored_in_l1 = true;
+        entry.outdated = false;
         entry.hit_count = entry.hit_count.saturating_add(1);
         entry.lru_tick = t;
         entry.cost_priority =
@@ -328,14 +358,16 @@ impl L2StateCache {
             .iter()
             .filter(|&(&h, e)| Some(h) != protected && idle(e.l2_state_slot))
             .min_by(|(_, a), (_, b)| {
-                // Prefer reclaiming entries still mirrored in L1 first (0 radix detachment),
+                // Outdated entries first, then those still mirrored in L1 (0 radix detachment),
                 // then lowest MARCONI cost_priority, then oldest lru_tick.
-                b.mirrored_in_l1
-                    .cmp(&a.mirrored_in_l1)
+                b.outdated
+                    .cmp(&a.outdated)
+                    .then_with(|| b.mirrored_in_l1.cmp(&a.mirrored_in_l1))
                     .then_with(|| a.cost_priority.total_cmp(&b.cost_priority))
                     .then_with(|| a.lru_tick.cmp(&b.lru_tick))
             })?;
-        if victim_entry.cost_priority.is_finite() {
+        // An outdated one says nothing about what the others are worth by now.
+        if victim_entry.cost_priority.is_finite() && !victim_entry.outdated {
             self.aging_clock = self.aging_clock.max(victim_entry.cost_priority);
         }
         self.entries.remove(&victim_hash);
@@ -382,6 +414,30 @@ mod tests {
         assert!(l2.contains(0x200));
         assert!(l2.contains(0x300));
         assert!(!l2.contains(0x100));
+    }
+
+    #[test]
+    fn an_outdated_state_goes_first_and_never_pushes_out_another() {
+        let mut l2 = L2StateCache::new(2);
+        let demote = |l2: &mut L2StateCache, hash, tokens, slot| {
+            l2.record_demote(hash, tokens, tokens, false, slot, &[], &[])
+                .1
+        };
+        // A long conversation's turn that its next one has outdated, beside a short one's newest.
+        assert!(l2.takes_outdated(0x100));
+        assert_eq!(demote(&mut l2, 0x100, 65_536, 1), None);
+        l2.outdate(0x100);
+        assert_eq!(demote(&mut l2, 0x200, 4096, 2), None);
+        // It would cost the most to compute again, and nobody will ask for it.
+        assert!(l2.takes_outdated(0x300));
+        assert_eq!(demote(&mut l2, 0x300, 4096, 3), Some((0x100, Some(0))));
+        // Two are left that are needed: no other outdated one comes in.
+        assert!(!l2.takes_outdated(0x400));
+        assert!(l2.takes_outdated(0x300), "it is there already");
+        // Asked for again, it counts like any other.
+        l2.outdate(0x300);
+        assert!(l2.plan_promote(0x300, 5).is_some());
+        assert!(!l2.takes_outdated(0x400));
     }
 
     #[test]

@@ -291,7 +291,7 @@ impl DeepseekV41Rank {
         // `d_pre_a` holds the delayed pre-mix entering each layer (initially [1,0,0,0] or received).
         let mut attn_mhc_precomputed = false;
         let mut final_collapsed = false;
-        let mut precompact_valid_ratio = 0i32;
+        let mut precompact_valid_ratio = -1i32;
         let mut mode_a_compacted = false;
         let num_layers = self.layers.len();
         let end_clamped = end_li.min(num_layers);
@@ -398,7 +398,7 @@ impl DeepseekV41Rank {
                 && fuse_ll_ar_mhc
                 && num_tokens <= 24;
             let fuse_moe_ar = fuse_ll_ar_mhc;
-            let allow_defer_w2_sg4 = (can_fuse_next_attn || can_fuse_final) && fuse_ll_ar_mhc;
+            let allow_defer_w2_sg4 = fuse_ll_ar_mhc && num_tokens <= 24;
             let w2_defer = self.run_moe_block(
                 sess,
                 comm,
@@ -446,6 +446,7 @@ impl DeepseekV41Rank {
                     DevicePtr::from_buf(&self.d_block_out_fp32),
                     num_tokens,
                     true,
+                    w2_defer,
                     stream,
                 )?;
                 attn_mhc_precomputed = false;
@@ -763,7 +764,7 @@ impl ModelRunner for DeepseekV41Rank {
                 },
                 stream,
             )?;
-            if tp_comm.world_size() == 8 {
+            if matches!(tp_comm.world_size(), 4 | 8) {
                 self.preload_tp8_sharded_modules(sess, tp_comm, stream)?;
             }
         }

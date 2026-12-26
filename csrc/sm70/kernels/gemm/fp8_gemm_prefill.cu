@@ -149,8 +149,9 @@ __global__ __launch_bounds__(128, 8) void fp8_qpn8_dequant_slice_kernel(
   if (group < groups_k16) {
     const int r = qpn8_col_from_lane(lane);
     const int row = n_offset + local_tile * 32 + r;
-    const int nb = bn_128 ? (row >> 7) : (row / block_n);
-    const int kb = bk_128 ? (group >> 3) : ((group << 4) / block_k);
+    const int nb = (block_n == 1) ? row : (bn_128 ? (row >> 7) : (row / block_n));
+    const int kb =
+        (num_kb == 1) ? 0 : (bk_128 ? (group >> 3) : ((group << 4) / block_k));
     const float sc =
         __ldg(w_scales + static_cast<size_t>(nb) * num_kb + kb) * 256.0f;
 
@@ -258,7 +259,7 @@ __global__ __launch_bounds__(128, 8) void fp8_qpn8_dequant_kn_slice_kernel(
   const bool bn_128 = (block_n == 128);
   const bool bk_128 = (block_k == 128);
   const int row = n_off + local_tile * 32 + r;
-  const int nb = bn_128 ? (row >> 7) : (row / block_n);
+  const int nb = (block_n == 1) ? row : (bn_128 ? (row >> 7) : (row / block_n));
 
   const uint4* code_base =
       qpn8_codes + static_cast<size_t>(tile) * groups_k16 * 32u + lane;
@@ -269,7 +270,8 @@ __global__ __launch_bounds__(128, 8) void fp8_qpn8_dequant_kn_slice_kernel(
   float sc_cur = 0.0f;
   if (tile_ok && g_start < groups_k16) {
     q_cur = __ldcs(code_base + static_cast<size_t>(g_start) * 32u);
-    const int kb0 = bk_128 ? (g_start >> 3) : ((g_start << 4) / block_k);
+    const int kb0 =
+        (num_kb == 1) ? 0 : (bk_128 ? (g_start >> 3) : ((g_start << 4) / block_k));
     sc_cur = __ldg(scale_row + kb0) * 256.0f;
   }
 
@@ -282,9 +284,13 @@ __global__ __launch_bounds__(128, 8) void fp8_qpn8_dequant_kn_slice_kernel(
     float sc_nxt = 0.0f;
     if (gi + 1 < kGroupsPerCta && tile_ok && (group + 1) < groups_k16) {
       q_nxt = __ldcs(code_base + static_cast<size_t>(group + 1) * 32u);
-      const int kb1 =
-          bk_128 ? ((group + 1) >> 3) : (((group + 1) << 4) / block_k);
-      sc_nxt = __ldg(scale_row + kb1) * 256.0f;
+      if (num_kb == 1) {
+        sc_nxt = sc_cur;
+      } else {
+        const int kb1 =
+            bk_128 ? ((group + 1) >> 3) : (((group + 1) << 4) / block_k);
+        sc_nxt = __ldg(scale_row + kb1) * 256.0f;
+      }
     }
 
     if (tile_ok) {
@@ -388,13 +394,15 @@ extern "C" OnecatStatus onecat_gemm_fp8(OnecatSession sess,
   const int block_n = (desc->block_n > 0) ? desc->block_n : 128;
   const int block_k = (desc->block_k > 0) ? desc->block_k : 128;
   const int num_kb = ceil_div(desc->k, block_k);
+  const bool is_per_channel = (block_n == 1 && block_k >= desc->k);
+  const bool qpn8_scale_ok =
+      is_per_channel || ((block_n % 32) == 0 && (block_k % 16) == 0);
 
   if (desc->layout == ONECAT_LAYOUT_FP8_QPN8) {
-    if ((desc->n % 32) != 0 || (desc->k % 16) != 0 || (block_n % 32) != 0 ||
-        (block_k % 16) != 0) {
+    if ((desc->n % 32) != 0 || (desc->k % 16) != 0 || !qpn8_scale_ok) {
       onecat::detail::set_last_error(
-          "onecat_gemm_fp8: QPN8 requires n%32==0, k%16==0, block_n%32==0, "
-          "block_k%16==0");
+          "onecat_gemm_fp8: QPN8 requires n%32==0, k%16==0, and blockwise "
+          "(block_n%32==0, block_k%16==0) or per-channel (block_n==1, block_k>=k)");
       return ONECAT_ERR_INVALID_ARG;
     }
   }
@@ -414,7 +422,7 @@ extern "C" OnecatStatus onecat_gemm_fp8(OnecatSession sess,
   if (desc->layout == ONECAT_LAYOUT_FP8_QPN8 && desc->bias == nullptr &&
       desc->m <= 256 && (desc->n % 32) == 0 &&
       ((desc->k % 64) == 0 || ((desc->k % 32) == 0 && desc->m <= 48)) &&
-      (block_n % 32) == 0 && (block_k % 16) == 0) {
+      qpn8_scale_ok) {
     onecat::sm70::dense_detail::MultiWeightPod mw{};
     mw.codes[0] = desc->weight_codes;
     mw.scales[0] = desc->weight_scales;

@@ -7,11 +7,12 @@
 use std::collections::HashSet;
 use std::fmt::Write as _;
 
-use serde_json::{Value, json};
+use serde_json::Value;
 
 use super::tool_grammar::{
     ToolDefinition, escape_lark_regex_literal, lark_literal, normalize_schema_object,
 };
+use super::tool_grammar_args::optional_anywhere;
 use super::tool_grammar_dsml::{
     DsmlStrSpec, StringValContext, attach_root_defs, build_dsml_string_val_spec,
     collect_top_level_variants, resolve_local_ref, schema_is_string,
@@ -44,7 +45,7 @@ pub(super) struct XmlCallNeeds {
     pub any_param: bool,
 }
 
-type ParamRules = (Vec<String>, String, bool, bool);
+type ParamRules = (String, String, bool, bool);
 
 /// Writes `call_<i>` (with `call_<i>_v<v>` variants for top-level `oneOf`/`anyOf`) and all
 /// parameter rules for `tools`. The caller writes the alternation of `call_<i>` itself.
@@ -111,7 +112,7 @@ fn emit_call_rule(
     if param_refs.is_empty() {
         let _ = writeln!(g, "{rule_name}: {open} {close}");
     } else {
-        let _ = writeln!(g, "{rule_name}: {open} {} {close}", param_refs.join(" "));
+        let _ = writeln!(g, "{rule_name}: {open} {param_refs} {close}");
     }
     g.push_str(&param_rules);
 }
@@ -134,13 +135,6 @@ fn build_param_rules(
         return Ok(empty_props_fallback(schema, style));
     };
 
-    let mut keys: Vec<&String> = prop_map.keys().collect();
-    keys.sort_by(|a, b| {
-        let ar = required.contains(a.as_str());
-        let br = required.contains(b.as_str());
-        br.cmp(&ar).then_with(|| a.cmp(b))
-    });
-
     let defs_val = root_schema
         .get("$defs")
         .or_else(|| schema.get("$defs"))
@@ -150,14 +144,13 @@ fn build_param_rules(
         .or_else(|| schema.get("definitions"))
         .cloned();
 
-    let mut refs = Vec::with_capacity(keys.len());
+    let (mut required_rules, mut optional_rules) = (Vec::new(), Vec::new());
     let mut rules = String::new();
     let mut used_str_close = false;
     let close_lit = lark_literal(style.param_close);
 
-    for (j, key) in keys.iter().enumerate() {
-        let raw_prop = prop_map.get(*key).cloned().unwrap_or_else(|| json!({}));
-        let prop_schema = resolve_local_ref(&raw_prop, root_schema, 0);
+    for (j, (key, raw_prop)) in prop_map.iter().enumerate() {
+        let prop_schema = resolve_local_ref(raw_prop, root_schema, 0);
         let is_req = required.contains(key.as_str());
         let is_str = schema_is_string(&prop_schema);
 
@@ -210,18 +203,25 @@ fn build_param_rules(
             );
         }
 
-        refs.push(if is_req { p_rule } else { format!("{p_rule}?") });
+        let kind = if is_req {
+            &mut required_rules
+        } else {
+            &mut optional_rules
+        };
+        kind.push(p_rule);
     }
 
+    let any = format!("po_{rule_tag}");
+    let refs = optional_anywhere(&mut rules, &any, &required_rules, &optional_rules);
     Ok((refs, rules, used_str_close, false))
 }
 
 fn empty_props_fallback(schema: &Value, style: &XmlCallStyle) -> ParamRules {
     if schema.get("additionalProperties") == Some(&Value::Bool(false)) {
-        return (Vec::new(), String::new(), false, false);
+        return (String::new(), String::new(), false, false);
     }
     (
-        vec![format!("({})*", style.any_param_rule)],
+        format!("({})*", style.any_param_rule),
         String::new(),
         false,
         true,

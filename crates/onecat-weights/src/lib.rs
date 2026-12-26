@@ -120,7 +120,7 @@ pub use preflight::{
 pub use qsa_probe::probe_source_qsa_indexer;
 pub use rebalance_pp::{
     RebalanceRankSummary, RebalanceStageRequest, RebalanceSummary, rebalance_onecw_pp4,
-    tensor_layer_idx,
+    resolve_rebalance_keep_non_layer_from, tensor_layer_idx,
 };
 pub use safetensors::{
     SafetensorsSource, bf16_to_fp16_slice, bf16_to_fp16_vec, f32_to_fp16_slice, f32_to_fp16_vec,

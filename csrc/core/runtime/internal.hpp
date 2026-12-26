@@ -21,6 +21,13 @@ struct OnecatStreamImpl {
   cudaStream_t stream = nullptr;
   int32_t device_id = -1;
   int32_t exec_sm_cap = 0;
+  // SM count granted by a CUDA 12.5+ Green Context partition created for this
+  // stream: 0 = regular full-device stream (no Green Context), > 0 = known
+  // Green Context SM count, < 0 = unknown external stream. Cached at creation
+  // so collective launchers never call cuStreamGetGreenCtx on capturing
+  // streams (which invalidates CUDA Graph capture with error 900/901 on
+  // Driver 550, #2232).
+  int32_t green_ctx_sms = 0;
   bool owned = true;
   bool mla_topk_preallocated = false;
   uint32_t* mla_topk_part_hist = nullptr;
@@ -73,6 +80,7 @@ OnecatStatus device_sm_count(int device, int32_t* out_sms);
 cudaStream_t unwrap_stream(OnecatStream s);
 int unwrap_stream_device(OnecatStream s);
 int32_t unwrap_stream_exec_sm_cap(OnecatStream s);
+int32_t unwrap_stream_green_ctx_sms(OnecatStream s);
 int unwrap_device(OnecatSession s);
 cublasHandle_t unwrap_cublas(OnecatSession s);
 cublasLtHandle_t unwrap_cublaslt(OnecatSession s);
@@ -148,6 +156,12 @@ struct ScopedDevice {
 
 // Unregisters and unmaps memory of onecat_pinned_alloc_prefault; *ours is false for any other pointer.
 cudaError_t release_prefaulted(void* ptr, bool* ours);
+
+// Reports a pinned-host CUDA allocation/registration failure, appending an
+// actionable RLIMIT_MEMLOCK diagnostic when the effective memlock limit is below
+// the requested byte count (system unit vs systemd --user unit vs Docker).
+OnecatStatus check_cuda_pinned_alloc(cudaError_t err, const char* op,
+                                     size_t requested_bytes);
 
 }  // namespace onecat::detail
 

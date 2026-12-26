@@ -229,6 +229,12 @@ impl TokenMaskProvider for StructuredConstraint {
         }
     }
 
+    fn on_token_committed(&self, token_id: i32) {
+        if let Some(matcher) = self.get_or_init_matcher() {
+            matcher.on_token_committed(token_id);
+        }
+    }
+
     fn allowed_token_mask(&self, prefix: &str, vocab_size: usize) -> Option<Vec<u8>> {
         AllowedTokenMask::allowed_token_mask(self, prefix, vocab_size)
     }

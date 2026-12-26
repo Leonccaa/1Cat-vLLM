@@ -559,6 +559,7 @@ __global__ __launch_bounds__(256, 4) void mla_index_topk_local_prefill_kernel(
 //    3b. 256-Thread Streaming + Optional Bitonic Asc Sort Fallback.
 // ============================================================================
 
+template <bool SortAsc>
 __global__
 __launch_bounds__(1024, 1) void mla_index_topk_merge_reg_unsorted_kernel(
     const uint64_t* __restrict__ gathered_pairs_u64,
@@ -804,6 +805,74 @@ __launch_bounds__(1024, 1) void mla_index_topk_merge_reg_unsorted_kernel(
   __syncthreads();
 
   const uint32_t written = min(s_state[4], gt_total) + min(eq_done, eq_need);
+  if constexpr (SortAsc) {
+    // Inline 1024-thread hybrid warp-shuffle + SMEM bitonic sort directly on
+    // `s_buf.out_ids` (topk <= 2048, zero global reloads of gathered_pairs_u64!).
+    int32_t n_pow2 = 1;
+    while (n_pow2 < topk) n_pow2 <<= 1;
+    for (int32_t p = static_cast<int32_t>(written) + tid; p < n_pow2;
+         p += kThreads) {
+      s_buf.out_ids[p] = INT_MAX;
+    }
+    __syncthreads();
+
+    auto warp_bitonic_merge = [&](int32_t v, bool asc, int32_t j_start) {
+      for (int32_t j = j_start; j > 0; j >>= 1) {
+        const int32_t partner = __shfl_xor_sync(0xFFFFFFFFu, v, j);
+        const bool take_max = (((lane & j) != 0) == asc);
+        v = take_max ? max(v, partner) : min(v, partner);
+      }
+      return v;
+    };
+
+    for (int32_t base = warp * 32; base < n_pow2; base += kThreads) {
+      int32_t v = s_buf.out_ids[base + lane];
+#pragma unroll
+      for (int32_t k = 2; k <= 32 && k <= n_pow2; k <<= 1) {
+        const bool asc = (((base + lane) & k) == 0);
+        v = warp_bitonic_merge(v, asc, k >> 1);
+      }
+      s_buf.out_ids[base + lane] = v;
+    }
+    __syncthreads();
+
+    for (int32_t k = 64; k <= n_pow2; k <<= 1) {
+      for (int32_t j = k >> 1; j >= 32; j >>= 1) {
+        for (int32_t i = tid; i < n_pow2; i += kThreads) {
+          const int32_t ixj = i ^ j;
+          if (ixj > i) {
+            const int32_t a = s_buf.out_ids[i], b = s_buf.out_ids[ixj];
+            const bool asc = ((i & k) == 0);
+            if ((asc && a > b) || (!asc && a < b)) {
+              s_buf.out_ids[i] = b;
+              s_buf.out_ids[ixj] = a;
+            }
+          }
+        }
+        __syncthreads();
+      }
+      const bool final_stage = (k == n_pow2);
+      for (int32_t base = warp * 32; base < n_pow2; base += kThreads) {
+        const int32_t v =
+            warp_bitonic_merge(s_buf.out_ids[base + lane], (base & k) == 0, 16);
+        if (final_stage) {
+          if (base + lane < topk) {
+            out_row[base + lane] = (v == INT_MAX) ? -1 : v;
+          }
+        } else {
+          s_buf.out_ids[base + lane] = v;
+        }
+      }
+      if (!final_stage) __syncthreads();
+    }
+    if (n_pow2 < 64) {
+      for (int32_t p = tid; p < topk; p += kThreads) {
+        out_row[p] = (s_buf.out_ids[p] == INT_MAX) ? -1 : s_buf.out_ids[p];
+      }
+    }
+    return;
+  }
+
   if (use_smem_stage) {
     if (((reinterpret_cast<uintptr_t>(out_row) & 7u) == 0u) &&
         ((topk & 1) == 0)) {
@@ -1156,11 +1225,19 @@ OnecatStatus onecat_attn_mla_index_topk_merge(
   }
   cudaStream_t cu_stream = onecat::detail::unwrap_stream(stream);
   const int64_t total_in = static_cast<int64_t>(desc->dcp_size) * desc->topk;
-  if (desc->sort_ascending == 0 && desc->num_rows <= 4096 && total_in <= 8192) {
-    mla_index_topk_merge_reg_unsorted_kernel<<<
-        static_cast<unsigned int>(desc->num_rows), 1024u, 0, cu_stream>>>(
-        desc->gathered_pairs_u64, desc->out_topk_i32, desc->num_rows,
-        desc->dcp_size, desc->topk);
+  if (desc->num_rows <= 4096 && total_in <= 8192 &&
+      (desc->sort_ascending == 0 || desc->topk <= 2048)) {
+    if (desc->sort_ascending != 0) {
+      mla_index_topk_merge_reg_unsorted_kernel<true><<<
+          static_cast<unsigned int>(desc->num_rows), 1024u, 0, cu_stream>>>(
+          desc->gathered_pairs_u64, desc->out_topk_i32, desc->num_rows,
+          desc->dcp_size, desc->topk);
+    } else {
+      mla_index_topk_merge_reg_unsorted_kernel<false><<<
+          static_cast<unsigned int>(desc->num_rows), 1024u, 0, cu_stream>>>(
+          desc->gathered_pairs_u64, desc->out_topk_i32, desc->num_rows,
+          desc->dcp_size, desc->topk);
+    }
     return onecat::detail::check_cuda(
         cudaGetLastError(), "onecat_attn_mla_index_topk_merge(reg1024)");
   }

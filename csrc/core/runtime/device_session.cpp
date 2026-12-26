@@ -86,6 +86,10 @@ int32_t unwrap_stream_exec_sm_cap(OnecatStream s) {
   return s ? s->exec_sm_cap : 0;
 }
 
+int32_t unwrap_stream_green_ctx_sms(OnecatStream s) {
+  return s ? s->green_ctx_sms : 0;
+}
+
 int unwrap_device(OnecatSession s) { return s ? s->device_id : -1; }
 
 cublasHandle_t unwrap_cublas(OnecatSession s) {

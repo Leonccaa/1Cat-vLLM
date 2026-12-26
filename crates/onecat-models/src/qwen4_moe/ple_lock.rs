@@ -121,12 +121,44 @@ fn lock_table(path: &Path, table: &MmapReadOnly) {
             elapsed_s = format_args!("{:.2}", t0.elapsed().as_secs_f64()),
             "locked the PLE table in RAM"
         ),
-        Err(err) => info!(
-            table = %path.display(),
-            %err,
-            "the PLE table stays unlocked, so the kernel may drop parts of it: raise the memlock limit (docker run --ulimit memlock=-1)"
-        ),
+        Err(err) => {
+            let memlock_bytes = read_effective_memlock_bytes();
+            let in_user_slice = in_systemd_user_slice();
+            let hint = if in_user_slice {
+                "running under a systemd user slice (unit-level LimitMEMLOCK=infinity is silently ignored without CAP_SYS_RESOURCE): raise the limit via /etc/security/limits.d/ or DefaultLimitMEMLOCK=infinity in /etc/systemd/user.conf, then verify with `grep locked /proc/<pid>/limits`"
+            } else {
+                "raise RLIMIT_MEMLOCK via `LimitMEMLOCK=infinity` (systemd system unit), `ulimit -l unlimited` (shell), or `docker run --ulimit memlock=-1` (Docker), then verify with `grep locked /proc/<pid>/limits`"
+            };
+            info!(
+                table = %path.display(),
+                table_gb = format_args!("{:.2}", len as f64 / 1e9),
+                effective_memlock_bytes = ?memlock_bytes,
+                systemd_user_slice = in_user_slice,
+                %err,
+                "the PLE table stays unlocked, so the kernel may drop parts of it: {hint}"
+            );
+        }
     }
+}
+
+fn read_effective_memlock_bytes() -> Option<u64> {
+    let limits = fs::read_to_string("/proc/self/limits").ok()?;
+    for line in limits.lines() {
+        if let Some(rest) = line.strip_prefix("Max locked memory") {
+            let soft = rest.split_whitespace().next()?;
+            if soft.eq_ignore_ascii_case("unlimited") {
+                return None;
+            }
+            return soft.parse::<u64>().ok();
+        }
+    }
+    None
+}
+
+fn in_systemd_user_slice() -> bool {
+    fs::read_to_string("/proc/self/cgroup")
+        .map(|s| s.contains("user.slice") || s.contains("/user@"))
+        .unwrap_or(false)
 }
 
 #[cfg(test)]

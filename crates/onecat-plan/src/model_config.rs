@@ -639,7 +639,12 @@ fn detect_quant_scheme(root: &Value, text: &Value) -> (QuantScheme, f32) {
 
     let s = qc.to_string().to_ascii_lowercase();
     if s.contains("nvfp4") {
-        (QuantScheme::Nvfp4, 4.5)
+        let bpw = if detect_compressed_tensors_fp8(qc).is_some() {
+            5.8
+        } else {
+            4.5
+        };
+        (QuantScheme::Nvfp4, bpw)
     } else if s.contains("mxfp4") || (s.contains("ue8m0") && s.contains("fp4")) {
         (QuantScheme::Mxfp4, 4.5)
     } else if s.contains("fp4") {

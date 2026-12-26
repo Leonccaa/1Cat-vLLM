@@ -478,9 +478,9 @@ pub fn forward_dense_mlp(
     )
 }
 
-/// In-place converts an FP8 blockwise linear weight (`block_n % 32 == 0, block_k % 16 == 0,
-/// N % 32 == 0, K % 128 == 0`) to SM70 QPN8 TensorCore fragment order (`ONECAT_LAYOUT_FP8_QPN8`)
-/// using `ws` as scratch (zero extra persistent VRAM).
+/// In-place converts an FP8 blockwise (`block_n % 32 == 0, block_k % 16 == 0`) or per-channel
+/// (`block_n == 1, block_k >= K`) linear weight (`N % 32 == 0, K % 128 == 0`) to SM70 QPN8
+/// TensorCore fragment order (`ONECAT_LAYOUT_FP8_QPN8`) using `ws` as scratch (zero extra VRAM).
 pub fn prepack_fp8_qpn8_in_place(
     w: &mut LinearWeight,
     ws: &DeviceBuffer,
@@ -498,13 +498,12 @@ pub fn prepack_fp8_qpn8_in_place(
     else {
         return Ok(false);
     };
+    let is_per_channel = *block_n == 1 && *block_k >= *k;
+    let is_blockwise = *block_n > 0 && (*block_n % 32) == 0 && *block_k > 0 && (*block_k % 16) == 0;
     if !matches!(
         *layout,
         OnecatQuantLayout::ONECAT_LAYOUT_ROW_MAJOR | OnecatQuantLayout::ONECAT_LAYOUT_FP8_BLOCK32
-    ) || *block_n <= 0
-        || (*block_n % 32) != 0
-        || *block_k <= 0
-        || (*block_k % 16) != 0
+    ) || (!is_per_channel && !is_blockwise)
         || (*n % 32) != 0
         || (*k % 128) != 0
     {

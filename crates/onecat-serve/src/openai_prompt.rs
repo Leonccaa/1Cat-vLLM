@@ -344,7 +344,7 @@ pub(crate) fn prepare_chat_prompt(
             tools: tool_choice.template_tools(tools_slice),
             extra_kwargs: input.chat_template_kwargs.as_ref(),
         },
-    );
+    )?;
     let ReasoningParse {
         parse_reasoning,
         implicit_thinking,
@@ -518,7 +518,7 @@ fn resolve_enable_thinking(
         return Some(b);
     }
     if let Some(eff) = reasoning_effort {
-        return Some(!eff.eq_ignore_ascii_case("none") && !eff.eq_ignore_ascii_case("off"));
+        return Some(!crate::chat_template::turns_thinking_off(eff));
     }
     kwargs
         .and_then(|m| m.get("enable_thinking"))

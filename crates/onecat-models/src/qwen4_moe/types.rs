@@ -495,6 +495,16 @@ pub(super) struct DFlash2State {
 }
 
 impl DFlash2State {
+    /// Where the products in front of an exchange write. The fused exchange mixes every row with the
+    /// one before it, so what it reads has a buffer of its own that its output does not write over.
+    pub(super) fn partial(&self, fused: bool) -> &DeviceBuffer {
+        if fused {
+            &self.d_draft_conv_out
+        } else {
+            &self.d_draft_hidden
+        }
+    }
+
     // Slot 13 is private to draft sync. The next draft DMA can overwrite its own
     // metadata while the previous round is still committing target features.
     pub(super) fn sync_slots(&self) -> DevicePtr {
@@ -564,23 +574,6 @@ pub(super) struct TargetStepPtrs {
     pub(super) gdn_replay_lens: DevicePtr,
     pub(super) gdn_rmap: DevicePtr,
     pub(super) out_state_slots: DevicePtr,
-}
-
-/// Extra post-KV physical VRAM headroom delegating to `onecat_plan::post_kv_aux_headroom_bytes`
-/// (DFlash2 RoPE cos/sin table + lazy `VisionWorkspace` scratch when vision weights are packed).
-#[inline]
-pub(super) fn qwen4_extra_post_kv_headroom_bytes(
-    max_context: usize,
-    df_meta_early: Option<&[i32]>,
-    arena: &onecat_weights::WeightArena,
-) -> usize {
-    onecat_plan::post_kv_aux_headroom_bytes(
-        max_context,
-        df_meta_early
-            .and_then(|m| m.get(5).copied())
-            .map(|d| d as usize),
-        onecat_vision::has_vision_weights(arena),
-    )
 }
 
 /// Computes GPU KV bytes per virtual block across all DFlash2 draft layers for `df_kv_codec`.

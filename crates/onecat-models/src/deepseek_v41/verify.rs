@@ -231,6 +231,21 @@ impl DeepseekV41Rank {
             DeviceMutPtr::null(),
             stream,
         )?;
+        ops_mla::attn_mla_dcp_int8_ll_fused(
+            sess,
+            dcp_comm,
+            &OnecatMlaDcpInt8AttnDesc {
+                num_tokens: 0,
+                ..Default::default()
+            },
+            &onecat_ops::OnecatMlaDcpCombineDesc {
+                num_tokens: 0,
+                ..Default::default()
+            },
+            DeviceMutPtr::null(),
+            false,
+            stream,
+        )?;
         for out_ptr in [
             self.d_dcp_o_lse_recv.as_mut_ptr(),
             self.d_workspace.as_mut_ptr(),

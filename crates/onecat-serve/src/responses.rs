@@ -48,6 +48,7 @@ use crate::parsers::{
     collect_parsed_events,
 };
 use crate::responses_stream::stream_responses_sse;
+use crate::responses_tools::{ResponsesTools, flatten_call_history};
 use crate::sampling_defaults::hash_session_key;
 use crate::status::{finalize_structured_content, resolve_context_budget};
 use crate::unix_now;
@@ -343,13 +344,20 @@ pub async fn responses_handler(
         None => None,
     };
 
-    let tool_choice = match parse_openai_tool_choice(req.tool_choice.as_ref()) {
+    let tools = req.tools.as_deref().unwrap_or_default();
+    let tools = match ResponsesTools::new(tools, state.parser_family) {
+        Ok(t) => t,
+        Err(err) => return responses_bad_request(guard, err),
+    };
+    let tool_choice = match parse_openai_tool_choice(req.tool_choice.as_ref())
+        .and_then(|choice| tools.resolve_choice(choice, req.tool_choice.as_ref()))
+    {
         Ok(tc) => tc,
         Err(err) => return responses_bad_request(guard, err),
     };
     let parallel_tool_calls = req.parallel_tool_calls.unwrap_or(true);
-    let normalized_tools = req.tools.as_deref().map(normalize_responses_tools);
-    let tools_slice = normalized_tools.as_deref();
+    let tools_slice = req.tools.is_some().then_some(tools.callable.as_slice());
+    let template_tools = req.tools.is_some().then_some(tools.template.as_slice());
     let has_tools = tools_slice.is_some_and(|t| !t.is_empty());
     let parse_tools = has_tools && tool_choice != ToolChoice::None;
 
@@ -361,6 +369,8 @@ pub async fn responses_handler(
         req.user.as_deref(),
     );
     let should_store = req.store.unwrap_or(true);
+    let mut input = req.input;
+    flatten_call_history(&mut input, state.parser_family);
     let ResolvedResponsesConversation {
         previous_response_id: resolved_prev_id,
         prompt_messages: mut msgs,
@@ -371,7 +381,7 @@ pub async fn responses_handler(
         &scope,
         req.previous_response_id.as_deref(),
         req.instructions.as_deref(),
-        req.input,
+        input,
         should_store,
     ) {
         Ok(res) => res,
@@ -398,7 +408,7 @@ pub async fn responses_handler(
 
     let reasoning_effort = req.reasoning.as_ref().and_then(|r| r.effort.as_deref());
     let (explicit_et, thinking_budget) = resolve_openai_thinking_controls(
-        reasoning_effort.map(|e| !e.eq_ignore_ascii_case("none") && !e.eq_ignore_ascii_case("off")),
+        reasoning_effort.map(|e| !crate::chat_template::turns_thinking_off(e)),
         req.thinking_token_budget,
         None,
     );
@@ -414,10 +424,14 @@ pub async fn responses_handler(
             add_generation_prompt: true,
             enable_thinking,
             reasoning_effort,
-            tools: tool_choice.template_tools(tools_slice),
+            tools: tool_choice.template_tools(template_tools),
             extra_kwargs: extra_kwargs.as_ref(),
         },
     );
+    let rendered = match rendered {
+        Ok(rendered) => rendered,
+        Err(err) => return responses_bad_request(guard, err),
+    };
     let ReasoningParse {
         parse_reasoning,
         implicit_thinking,
@@ -581,7 +595,8 @@ pub async fn responses_handler(
         )
         .with_previous_response_id(resolved_prev_id)
         .with_store(should_store)
-        .with_strict_constraint(constraint);
+        .with_strict_constraint(constraint)
+        .with_tool_namespaces(tools.namespaces.clone());
         let mut resp = stream_responses_sse(
             handle,
             guard,
@@ -677,7 +692,7 @@ pub async fn responses_handler(
     let commit = should_store.then(|| {
         ResponseStoreCommit::new(scope, resp_id, conversation_turns).with_items(storable_items)
     });
-    let body =
+    let mut body =
         match finalize_responses_nonstream(body, should_store, commit, global_responses_store()) {
             Ok(b) => b,
             Err(err) => {
@@ -686,6 +701,9 @@ pub async fn responses_handler(
             }
         };
     guard.finish_ok();
+    for item in &mut body.output {
+        tools.namespaces.restore(item);
+    }
     let mut resp = Json(body).into_response();
     if should_store && let Ok(hv) = HeaderValue::from_str(&resp_id_hdr) {
         resp.headers_mut().insert(X_ONECAT_RESPONSE_ID.clone(), hv);
