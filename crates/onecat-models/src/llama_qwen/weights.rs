@@ -8,9 +8,13 @@ use onecat_plan::{ModelConfig, SM70ExecutionPlan};
 use onecat_weights::WeightArena;
 
 use crate::LinearWeight;
+use crate::blocks::kv_budget::{
+    DEFAULT_DEFERRED_RUNTIME_BYTES, PostKvDeferredReserve, default_graph_headroom_bytes,
+    query_live_kv_budget,
+};
 use crate::blocks::{
-    DenseMlpWeights, DenseQkvProj, get_tensor_any, get_tensor_opt_any, resolve_dense_mlp,
-    resolve_dense_qkv_proj, resolve_linear, resolve_linear_lm_head,
+    DenseMlpWeights, DenseQkvProj, VisionBridge, get_tensor_any, get_tensor_opt_any,
+    resolve_dense_mlp, resolve_dense_qkv_proj, resolve_linear, resolve_linear_lm_head,
 };
 
 pub(super) struct LlamaQwenLayerWeights {
@@ -198,6 +202,60 @@ pub(super) fn resolve_llama_qwen_kv_blocks(
     };
     let clamped = (kv_budget / per_block).min(plan.vram.num_kv_blocks);
     onecat_plan::VramBudget::require_blocks(clamped, 16)
+}
+
+/// Live post-fixed-allocation KV block sizer for `LlamaQwenRank` (falls back to
+/// `resolve_llama_qwen_kv_blocks` when no GPU device query is available).
+#[allow(clippy::too_many_arguments)]
+pub(super) fn resolve_llama_qwen_live_kv_blocks(
+    sess: &onecat_ops::Session,
+    arena: &WeightArena,
+    plan: &SM70ExecutionPlan,
+    num_layers: usize,
+    block_size: usize,
+    local_kv_heads: usize,
+    head_dim: usize,
+    max_batch: usize,
+    max_step_tokens: usize,
+    max_blocks_per_seq_cap: usize,
+    ngram_k: usize,
+) -> Result<usize> {
+    let vision_ws = VisionBridge::estimated_post_kv_workspace_bytes(arena);
+    let step_io_est =
+        (max_step_tokens * 8 + max_batch * (max_blocks_per_seq_cap + 6) * 4 + 4 * 1024 * 1024)
+            .next_multiple_of(1024 * 1024);
+    let deferred = PostKvDeferredReserve {
+        vision_workspace_bytes: vision_ws,
+        graph_headroom_bytes: default_graph_headroom_bytes(plan.enable_cudagraph, ngram_k),
+        prefill_lane_bytes: 0,
+        deferred_runtime_bytes: DEFAULT_DEFERRED_RUNTIME_BYTES,
+        post_kv_fixed_bytes: step_io_est,
+    };
+    let live = query_live_kv_budget(sess, plan, deferred, plan.vram.kv_cache_bytes as usize);
+    if live.used_live_query {
+        let data = (block_size * local_kv_heads * head_dim * plan.kv_codec.bytes_per_elem_x2()) / 2;
+        let scale = if plan.kv_codec.has_scales() {
+            block_size * local_kv_heads * std::mem::size_of::<f32>()
+        } else {
+            0
+        };
+        let per_block = (num_layers * 2 * (data + scale)).max(1);
+        let max_indexable = (i32::MAX as usize / block_size.max(1)).saturating_sub(1);
+        onecat_plan::VramBudget::require_blocks(
+            (live.avail_bytes / per_block).min(max_indexable),
+            16,
+        )
+    } else {
+        resolve_llama_qwen_kv_blocks(
+            plan,
+            arena.manifest.arena_bytes as usize,
+            (plan.vram.activation_workspace_bytes as usize).saturating_add(vision_ws),
+            num_layers,
+            block_size,
+            local_kv_heads,
+            head_dim,
+        )
+    }
 }
 
 #[cfg(test)]

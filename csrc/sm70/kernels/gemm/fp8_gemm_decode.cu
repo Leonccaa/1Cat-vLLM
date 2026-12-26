@@ -276,8 +276,9 @@ __global__ __launch_bounds__(
   const int local_row = (lane & 3) + ((lane & 16) ? 4 : 0);
 
   const int groups_k16 = k >> 4;
+  const bool per_channel = (block_n == 1 && block_k >= k);
   const int groups_per_kb = block_k >> 4;
-  const int nb = (tile * 32) / block_n;
+  const int nb = per_channel ? 0 : ((tile * 32) / block_n);
   const uint4* tile_codes =
       qpn8_codes + static_cast<size_t>(tile) * groups_k16 * 32 + lane;
   const float* sc_row = w_scales + static_cast<size_t>(nb) * num_kb;
@@ -297,7 +298,47 @@ __global__ __launch_bounds__(
     total0.zero();
     total1.zero();
 
-    for (int kb = warp; kb < num_kb; kb += SplitK) {
+    if (per_channel) {
+      for (int g = warp; g < groups_k16; g += SplitK) {
+        const uint4 q16 = __ldcs(tile_codes + static_cast<size_t>(g) * 32);
+        half2 w0, w1, w2, w3, w4, w5, w6, w7;
+        fp8x8_qpn8_to_half2x4_unscaled(make_uint2(q16.x, q16.y), w0, w1, w2,
+                                       w3);
+        fp8x8_qpn8_to_half2x4_unscaled(make_uint2(q16.z, q16.w), w4, w5, w6,
+                                       w7);
+        const uint32_t b0 = *reinterpret_cast<const uint32_t*>(&w0);
+        const uint32_t b1 = *reinterpret_cast<const uint32_t*>(&w1);
+        const uint32_t b2 = *reinterpret_cast<const uint32_t*>(&w2);
+        const uint32_t b3 = *reinterpret_cast<const uint32_t*>(&w3);
+        const uint32_t b4 = *reinterpret_cast<const uint32_t*>(&w4);
+        const uint32_t b5 = *reinterpret_cast<const uint32_t*>(&w5);
+        const uint32_t b6 = *reinterpret_cast<const uint32_t*>(&w6);
+        const uint32_t b7 = *reinterpret_cast<const uint32_t*>(&w7);
+        uint4 a0_01 = make_uint4(0, 0, 0, 0);
+        uint4 a0_23 = make_uint4(0, 0, 0, 0);
+        if (a_ptr0 != nullptr) {
+          a0_01 = __ldg(reinterpret_cast<const uint4*>(a_ptr0 + g * 16));
+          a0_23 = __ldg(reinterpret_cast<const uint4*>(a_ptr0 + g * 16 + 8));
+        }
+        total0.mma(a0_01.x, a0_01.y, b0, b1);
+        total0.mma(a0_01.z, a0_01.w, b2, b3);
+        total0.mma(a0_23.x, a0_23.y, b4, b5);
+        total0.mma(a0_23.z, a0_23.w, b6, b7);
+        if constexpr (RowTiles == 2) {
+          uint4 a1_01 = make_uint4(0, 0, 0, 0);
+          uint4 a1_23 = make_uint4(0, 0, 0, 0);
+          if (a_ptr1 != nullptr) {
+            a1_01 = __ldg(reinterpret_cast<const uint4*>(a_ptr1 + g * 16));
+            a1_23 = __ldg(reinterpret_cast<const uint4*>(a_ptr1 + g * 16 + 8));
+          }
+          total1.mma(a1_01.x, a1_01.y, b0, b1);
+          total1.mma(a1_01.z, a1_01.w, b2, b3);
+          total1.mma(a1_23.x, a1_23.y, b4, b5);
+          total1.mma(a1_23.z, a1_23.w, b6, b7);
+        }
+      }
+    } else {
+      for (int kb = warp; kb < num_kb; kb += SplitK) {
       const int g_begin = kb * groups_per_kb;
       const int g_end = (g_begin + groups_per_kb < groups_k16)
                             ? (g_begin + groups_per_kb)
@@ -369,6 +410,7 @@ __global__ __launch_bounds__(
         total1.v6 = fmaf(blk1.v6, sc, total1.v6);
         total1.v7 = fmaf(blk1.v7, sc, total1.v7);
       }
+      }
     }
 
     total0.store_smem(partials[warp], 0, 32, lane);
@@ -385,6 +427,9 @@ __global__ __launch_bounds__(
 #pragma unroll
         for (int w = 0; w < SplitK; ++w) {
           sum += partials[w][e];
+        }
+        if (per_channel) {
+          sum *= __ldg(w_scales + col) * 256.0f;
         }
         if (bias != nullptr) {
           sum += __half2float(__ldg(bias + col));
@@ -419,7 +464,10 @@ OnecatStatus launch_fp8_direct_kernel(const OnecatGemmFp8Desc* desc,
     const int row_tile_m = use_rt2 ? 16 : 8;
     const int gy = ceil_div(m, row_tile_m);
     const dim3 grid(n_tiles, gy < 65535 ? gy : 65535);
-    const bool use_split8 = (!use_rt2 && num_kb >= 8 && n_tiles <= 128);
+    const bool per_channel = (block_n == 1 && block_k >= k);
+    const bool use_split8 =
+        (!use_rt2 && (per_channel ? ((k >> 4) >= 32) : (num_kb >= 8)) &&
+         n_tiles <= 128);
     const int threads = use_split8 ? 256 : 128;
     if (use_rt2) {
       fp8_qpn8_hmma_sm70_kernel<4, 2><<<grid, 128, 0, stream>>>(

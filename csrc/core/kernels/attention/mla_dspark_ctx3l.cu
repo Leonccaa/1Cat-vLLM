@@ -140,10 +140,11 @@ extern "C" OnecatStatus onecat_spec_ctx_prep_ring_multi_fp16(
 
 namespace onecat::mla_detail {
 
-// Wave-10c Split-Head 8-Warp DSpark5 Draft Attention (LocalH=8, D=512, B<=2):
-// Launches `total_toks * 8` CTAs (40 CTAs for B=1 M=5 vs 5 CTAs before -> 8x
-// SM utilization, 100% L2-shared 133 KB ring KV, pure FP32 dot+softmax, 0B stack!).
-__global__ __launch_bounds__(256, 3) void v41_dspark_draft_attn_h8_fast_kernel(
+// Wave-10c Split-Head 8-Warp DSpark5 Draft Attention (LocalH=8 or 16, D=512, B<=2):
+// Launches `total_toks * H` CTAs (40/80 CTAs for B=1 M=5 vs 5 CTAs before ->
+// full SM utilization, 100% L2-shared 133 KB ring KV, pure FP32 dot+softmax, 0B stack!).
+template <int H>
+__global__ __launch_bounds__(256, 3) void v41_dspark_draft_attn_fast_kernel(
     const __half* __restrict__ q_fp16, const __half* __restrict__ ring_fp16,
     const __half* __restrict__ query_kv_fp16,
     const int32_t* __restrict__ state_slots,
@@ -152,6 +153,7 @@ __global__ __launch_bounds__(256, 3) void v41_dspark_draft_attn_h8_fast_kernel(
     const float* __restrict__ cos_sin_cache, __half* __restrict__ out_fp16,
     int32_t num_seqs, int32_t block_size, int32_t ring_len,
     int32_t max_position, float softmax_scale) {
+  static_assert(H == 8 || H == 16);
   constexpr int D = 512;
   __shared__ float s_o[8][D];
   __shared__ float s_m[8];
@@ -160,7 +162,7 @@ __global__ __launch_bounds__(256, 3) void v41_dspark_draft_attn_h8_fast_kernel(
   const int32_t tok = static_cast<int32_t>(blockIdx.x);
   const int32_t h = static_cast<int32_t>(blockIdx.y);
   const int32_t total_toks = num_seqs * block_size;
-  if (tok >= total_toks || h >= 8) return;
+  if (tok >= total_toks || h >= H) return;
 
   const int32_t seq = tok / block_size;
   const int32_t q_off = tok - seq * block_size;
@@ -174,7 +176,7 @@ __global__ __launch_bounds__(256, 3) void v41_dspark_draft_attn_h8_fast_kernel(
 
   // Each lane holds 16 elements of Q[tok, h] (lane * 16 .. lane * 16 + 15).
   const __half* const q_ptr =
-      q_fp16 + (static_cast<size_t>(tok) * 8 + h) * D + lane * 16;
+      q_fp16 + (static_cast<size_t>(tok) * H + h) * D + lane * 16;
   const uint4 q0 = __ldg(reinterpret_cast<const uint4*>(q_ptr));
   const uint4 q1 = __ldg(reinterpret_cast<const uint4*>(q_ptr + 8));
   float qf[16];
@@ -303,15 +305,32 @@ __global__ __launch_bounds__(256, 3) void v41_dspark_draft_attn_h8_fast_kernel(
     v0 = a * cv - b * sv;
     v1 = a * sv + b * cv;
   }
-  __half* const dst_row = out_fp16 + (static_cast<size_t>(tok) * 8 + h) * D;
+  const size_t out_row =
+      (H == 16)
+          ? ((static_cast<size_t>(h >> 3) * total_toks + tok) * 8u + (h & 7))
+          : (static_cast<size_t>(tok) * 8u + h);
+  __half* const dst_row = out_fp16 + out_row * D;
   reinterpret_cast<half2*>(dst_row)[tid] = __floats2half2_rn(v0, v1);
 }
 
 OnecatStatus launch_dspark_draft_attn_h8_fast(
     const OnecatSpecDraftAttnDesc* desc, cudaStream_t cu_stream) {
   const int32_t total_toks = desc->num_seqs * desc->block_size;
+  const int32_t num_q_heads = (desc->num_q_heads > 0) ? desc->num_q_heads : 16;
+  if (num_q_heads == 16) {
+    const dim3 grid(static_cast<unsigned int>(total_toks), 16u);
+    v41_dspark_draft_attn_fast_kernel<16><<<grid, 256, 0, cu_stream>>>(
+        static_cast<const __half*>(desc->q_fp16),
+        static_cast<const __half*>(desc->ring_fp16),
+        static_cast<const __half*>(desc->query_kv_fp16), desc->state_slots,
+        desc->anchor_positions, desc->attn_sink_fp32, desc->cos_sin_cache,
+        static_cast<__half*>(desc->out_fp16), desc->num_seqs, desc->block_size,
+        desc->ring_len, desc->max_position, desc->softmax_scale);
+    return onecat::detail::check_cuda(cudaGetLastError(),
+                                      "v41_dspark_draft_attn_fast_kernel<16>");
+  }
   const dim3 grid(static_cast<unsigned int>(total_toks), 8u);
-  v41_dspark_draft_attn_h8_fast_kernel<<<grid, 256, 0, cu_stream>>>(
+  v41_dspark_draft_attn_fast_kernel<8><<<grid, 256, 0, cu_stream>>>(
       static_cast<const __half*>(desc->q_fp16),
       static_cast<const __half*>(desc->ring_fp16),
       static_cast<const __half*>(desc->query_kv_fp16), desc->state_slots,
@@ -319,7 +338,7 @@ OnecatStatus launch_dspark_draft_attn_h8_fast(
       static_cast<__half*>(desc->out_fp16), desc->num_seqs, desc->block_size,
       desc->ring_len, desc->max_position, desc->softmax_scale);
   return onecat::detail::check_cuda(cudaGetLastError(),
-                                    "v41_dspark_draft_attn_h8_fast_kernel");
+                                    "v41_dspark_draft_attn_fast_kernel<8>");
 }
 
 }  // namespace onecat::mla_detail

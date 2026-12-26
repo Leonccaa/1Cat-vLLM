@@ -170,7 +170,7 @@ __global__ __launch_bounds__(256, 4) void lm_head_int8_qpn8_generic_stage1_kerne
 }
 
 template <int RowGroups, bool kTop2>
-__global__ __launch_bounds__(256, RowGroups <= 1 ? 4 : (RowGroups <= 2 ? 3 : 2))
+__global__ __launch_bounds__(256, RowGroups <= 2 ? 3 : 2)
 void lm_head_int4_qpn4_generic_stage1_kernel(
     const uint8_t* __restrict__ codes, const half* __restrict__ group_scales,
     const half* __restrict__ input, int n, int valid_n, int m, int k, int vocab_offset) {
@@ -235,25 +235,29 @@ void lm_head_int4_qpn4_generic_stage1_kernel(
       for (int i = 0; i < 8; ++i) tot[mg][i] = 0.0f;
     }
 
+    const uint4* const tile_cp =
+        reinterpret_cast<const uint4*>(codes) +
+        static_cast<size_t>(tile32) * groups_k32 * 32 + lane;
+    const half* const sc_col = group_scales + col_base + col_lane;
+    if (warp < num_kb64) {
+      half2 sc2 = __half2half2(__ldg(sc_col + static_cast<size_t>(warp) * n));
+      uint4 q0 = __ldcs(tile_cp + static_cast<size_t>(warp) * 64);
+      uint4 q1 = __ldcs(tile_cp + static_cast<size_t>(warp) * 64 + 32);
 #pragma unroll 1
-    for (int kb64 = warp; kb64 < num_kb64; kb64 += 8) {
-      const half2 sc2 = __half2half2(
-          __ldg(group_scales + static_cast<size_t>(kb64) * n + col_base +
-                col_lane));
-      const uint4* cp_kb =
-          reinterpret_cast<const uint4*>(codes) +
-          (static_cast<size_t>(tile32) * groups_k32 + kb64 * 2) * 32 + lane;
-
+      for (int kb64 = warp; kb64 < num_kb64; kb64 += 8) {
+        half2 sc2_n{}; uint4 q0_n{}, q1_n{};
+        if (kb64 + 8 < num_kb64) {
+          sc2_n = __half2half2(__ldg(sc_col + static_cast<size_t>(kb64 + 8) * n));
+          q0_n = __ldcs(tile_cp + static_cast<size_t>(kb64 + 8) * 64);
+          q1_n = __ldcs(tile_cp + static_cast<size_t>(kb64 + 8) * 64 + 32);
+        }
+        const unsigned qw[8] = {q0.x, q0.y, q0.z, q0.w, q1.x, q1.y, q1.z, q1.w};
 #pragma unroll
-      for (int h32 = 0; h32 < 2; ++h32) {
-        const uint4 q_cur = __ldcs(cp_kb + h32 * 32);
-        const unsigned qw[4] = {q_cur.x, q_cur.y, q_cur.z, q_cur.w};
-#pragma unroll
-        for (int h16 = 0; h16 < 2; ++h16) {
-          const int k_base = kb64 * 64 + h32 * 32 + h16 * 16;
+        for (int st = 0; st < 4; ++st) {
+          const int k_base = kb64 * 64 + st * 16;
           half2 bw[8];
-          int4x8_to_half2x4_fast(qw[h16 * 2 + 0], bw + 0);
-          int4x8_to_half2x4_fast(qw[h16 * 2 + 1], bw + 4);
+          int4x8_to_half2x4_fast(qw[st * 2 + 0], bw + 0);
+          int4x8_to_half2x4_fast(qw[st * 2 + 1], bw + 4);
 #pragma unroll
           for (int i = 0; i < 8; ++i) bw[i] = __hmul2(bw[i], sc2);
           const unsigned* b = reinterpret_cast<const unsigned*>(bw);
@@ -270,6 +274,7 @@ void lm_head_int4_qpn4_generic_stage1_kernel(
             FP16_MMA_8N8K4(tot[mg], in23.z, in23.w, b[6], b[7]);
           }
         }
+        sc2 = sc2_n; q0 = q0_n; q1 = q1_n;
       }
     }
 
@@ -1121,7 +1126,8 @@ __global__ __launch_bounds__(256, 2) void lm_head_int4_qpn4_tiled_stage1_kernel(
 // Direct-register zero-K-barrier QPN4 INT4 GEMM -> FP16 [M, N] for M <= 16
 // (RG=1, Ntiles=1 -> BN32 SK8 ~119us @ M=5; RG=2, Ntiles=2 -> BN64 SK4 ~160us @ M=10).
 template <int RG, int Ntiles>
-__global__ __launch_bounds__(256, 4) void gemm_int4_qpn4_direct_kernel(
+__global__ __launch_bounds__(256, RG <= 1 ? 4 : 2)
+void gemm_int4_qpn4_direct_kernel(
     const uint8_t* __restrict__ codes, const half* __restrict__ group_scales,
     const half* __restrict__ input, half* __restrict__ out_fp16, int n, int m,
     int k, float alpha) {
@@ -1162,33 +1168,40 @@ __global__ __launch_bounds__(256, 4) void gemm_int4_qpn4_direct_kernel(
       xp_rows[mg] = input + static_cast<size_t>(r_eff) * k;
     }
 
+    if (sk < num_kb64) {
+      half2 sc2 = __half2half2(__ldg(sc_col + static_cast<size_t>(sk) * n));
+      uint4 q0 = __ldcs(tile_cp + static_cast<size_t>(sk) * 64);
+      uint4 q1 = __ldcs(tile_cp + static_cast<size_t>(sk) * 64 + 32);
 #pragma unroll 1
-    for (int kb64 = sk; kb64 < num_kb64; kb64 += SplitK) {
-      const half2 sc2 =
-          __half2half2(__ldg(sc_col + static_cast<size_t>(kb64) * n));
-      const uint4* cp = tile_cp + static_cast<size_t>(kb64) * 64;
-      const uint4 q0 = __ldcs(cp);
-      const uint4 q1 = __ldcs(cp + 32);
-      const unsigned qw[8] = {q0.x, q0.y, q0.z, q0.w, q1.x, q1.y, q1.z, q1.w};
-#pragma unroll
-      for (int st = 0; st < 4; ++st) {
-        half2 bw[8];
-        int4x8_to_half2x4_fast(qw[st * 2 + 0], bw + 0);
-        int4x8_to_half2x4_fast(qw[st * 2 + 1], bw + 4);
-#pragma unroll
-        for (int i = 0; i < 8; ++i) bw[i] = __hmul2(bw[i], sc2);
-        const unsigned* b = reinterpret_cast<const unsigned*>(bw);
-        const int k_base = kb64 * 64 + st * 16;
-#pragma unroll
-        for (int mg = 0; mg < RG; ++mg) {
-          const half* xp = xp_rows[mg] + k_base;
-          const uint4 in01 = __ldg(reinterpret_cast<const uint4*>(xp));
-          const uint4 in23 = __ldg(reinterpret_cast<const uint4*>(xp + 8));
-          FP16_MMA_8N8K4(tot[mg], in01.x, in01.y, b[0], b[1]);
-          FP16_MMA_8N8K4(tot[mg], in01.z, in01.w, b[2], b[3]);
-          FP16_MMA_8N8K4(tot[mg], in23.x, in23.y, b[4], b[5]);
-          FP16_MMA_8N8K4(tot[mg], in23.z, in23.w, b[6], b[7]);
+      for (int kb64 = sk; kb64 < num_kb64; kb64 += SplitK) {
+        half2 sc2_n{}; uint4 q0_n{}, q1_n{};
+        if (kb64 + SplitK < num_kb64) {
+          sc2_n = __half2half2(__ldg(sc_col + static_cast<size_t>(kb64 + SplitK) * n));
+          q0_n = __ldcs(tile_cp + static_cast<size_t>(kb64 + SplitK) * 64);
+          q1_n = __ldcs(tile_cp + static_cast<size_t>(kb64 + SplitK) * 64 + 32);
         }
+        const unsigned qw[8] = {q0.x, q0.y, q0.z, q0.w, q1.x, q1.y, q1.z, q1.w};
+#pragma unroll
+        for (int st = 0; st < 4; ++st) {
+          half2 bw[8];
+          int4x8_to_half2x4_fast(qw[st * 2 + 0], bw + 0);
+          int4x8_to_half2x4_fast(qw[st * 2 + 1], bw + 4);
+#pragma unroll
+          for (int i = 0; i < 8; ++i) bw[i] = __hmul2(bw[i], sc2);
+          const unsigned* b = reinterpret_cast<const unsigned*>(bw);
+          const int k_base = kb64 * 64 + st * 16;
+#pragma unroll
+          for (int mg = 0; mg < RG; ++mg) {
+            const half* xp = xp_rows[mg] + k_base;
+            const uint4 in01 = __ldg(reinterpret_cast<const uint4*>(xp));
+            const uint4 in23 = __ldg(reinterpret_cast<const uint4*>(xp + 8));
+            FP16_MMA_8N8K4(tot[mg], in01.x, in01.y, b[0], b[1]);
+            FP16_MMA_8N8K4(tot[mg], in01.z, in01.w, b[2], b[3]);
+            FP16_MMA_8N8K4(tot[mg], in23.x, in23.y, b[4], b[5]);
+            FP16_MMA_8N8K4(tot[mg], in23.z, in23.w, b[6], b[7]);
+          }
+        }
+        sc2 = sc2_n; q0 = q0_n; q1 = q1_n;
       }
     }
   }

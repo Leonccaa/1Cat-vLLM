@@ -253,35 +253,6 @@ impl MuseGlimmerRank {
             .max()
             .unwrap_or(0);
         let ring_on = num_swa_layers > 0 && swa_window > 0 && swa_ring_enabled();
-        let num_prefix_state_slots = if ring_on && plan.enable_prefix_cache {
-            let planned = if plan.prefix_state.l1_gpu_slots > 0 {
-                plan.prefix_state.l1_gpu_slots
-            } else {
-                // Fallback when a synthetic unit-test plan did not run full budget resolution.
-                max_batch.saturating_mul(4).clamp(48, 128)
-            };
-            env_usize("ONECAT_GLIMMER_PREFIX_SLOTS")
-                .unwrap_or(planned)
-                .clamp(1, 256)
-        } else {
-            0
-        };
-        let swa_layout = ring_on.then(|| {
-            onecat_plan::Inkling2CacheLayout::resolve(
-                meta.num_hidden_layers - num_swa_layers,
-                num_swa_layers,
-                0,
-                0,
-                plan.kv_codec,
-                block_size,
-                local_kv_heads as usize,
-                head_dim as usize,
-                swa_window,
-                max_step_tokens,
-                max_batch,
-                num_prefix_state_slots,
-            )
-        });
         if ring_on {
             let (mut g, mut w) = (0usize, 0usize);
             for l in &mut layers {
@@ -297,18 +268,9 @@ impl MuseGlimmerRank {
         }
         let paged_layers = meta.num_hidden_layers - if ring_on { num_swa_layers } else { 0 };
         let df_ring = draft_ring::enabled(ring_on, df_meta.as_ref(), swa_window);
-        let ring_total = swa_layout.map_or(0, |l| (l.num_active_rings + 1) * l.ring_blocks + 1);
-        let df_tail_blocks = swa_layout.map_or(0, |l| num_prefix_state_slots * l.tail_blocks + 1);
-        let df_ring_bytes = match df_meta.as_ref() {
-            Some(dm) if df_ring => draft_ring::bytes(
-                dm,
-                tp,
-                block_size,
-                plan.kv_codec,
-                ring_total + df_tail_blocks,
-            ),
-            _ => 0,
-        };
+
+        // All-Fixed-First: load vision sidecar AND DFlash-2 Phase-1 (weights, M8 packs, RoPE,
+        // aux taps, draft scratch, candidate selector) BEFORE measuring live VRAM for KV!
         let (vision, vision_scratch, vision_weights) = match vision::MuseGlimmerVisionState::load(
             sess,
             None,
@@ -320,22 +282,72 @@ impl MuseGlimmerRank {
             Some((v, scratch_bytes, weight_bytes)) => (Some(v), scratch_bytes, weight_bytes),
             None => (None, 0, 0),
         };
-        let total_kv_blocks = budget::budget_shared_kv_blocks(
+        let mut dflash2 = if let Some(ref dm) = df_meta {
+            Some(SharedDFlash2Engine::init_without_kv(
+                sess,
+                &arena,
+                dm,
+                DFlash2HostConfig {
+                    hidden_size,
+                    vocab_size,
+                    rms_eps: meta.rms_norm_eps,
+                    gemma_rms_norm: false,
+                    rope_theta: meta.rope_theta,
+                    tp_size: tp,
+                    rank,
+                    kv_codec: plan.kv_codec,
+                    block_size: block_size as i32,
+                    total_kv_blocks: 0,
+                    max_pos,
+                    max_step_tokens,
+                    max_batch,
+                    max_blocks_per_seq_cap: 1,
+                    dummy_kv_block: 0,
+                    dummy_gdn_slot: 0,
+                    phys_dummy_gdn_slot: 0,
+                    df_max_batch,
+                    df_steps,
+                    target_layer_ids: None,
+                    mask_token_id: None,
+                    draft_head_mode: DFlash2DraftHeadMode::QpnOrCertify,
+                },
+                stream,
+            )?)
+        } else {
+            None
+        };
+        ops_mem::stream_sync(stream)?;
+
+        let live_budget = budget::resolve_live_kv_and_swa_budget(
             sess,
             &arena,
             plan,
+            rank,
             tp,
-            paged_layers,
+            meta.num_hidden_layers,
+            num_swa_layers,
+            swa_window,
+            ring_on,
             block_size,
             local_kv_heads as usize,
             head_dim as usize,
+            max_batch,
+            max_step_tokens,
+            max_pos,
             df_meta.as_ref(),
             df_ring,
-            df_max_batch,
-            max_step_tokens,
-            swa_layout.map_or(0, |l| l.total_swa_fixed_bytes) + df_ring_bytes + vision_scratch,
+            df_steps,
+            vision_scratch,
             vision_weights,
+            env_usize("ONECAT_GLIMMER_PREFIX_SLOTS"),
         )?;
+        let total_kv_blocks = live_budget.total_kv_blocks;
+        let num_prefix_state_slots = live_budget.num_prefix_state_slots;
+        let swa_layout = live_budget.swa_layout;
+        let ring_total = live_budget.ring_total;
+        let df_tail_blocks = live_budget.df_tail_blocks;
+        let df_ring_bytes = live_budget.df_ring_bytes;
+
         let kv_arena = PagedKvArena::alloc(
             sess,
             paged_layers,
@@ -368,40 +380,17 @@ impl MuseGlimmerRank {
             stream,
         )?;
 
-        let mut dflash2 = if let Some(ref dm) = df_meta {
-            Some(SharedDFlash2Engine::init(
+        if let Some(ref mut df) = dflash2 {
+            df.attach_kv_caches(
                 sess,
-                &arena,
-                dm,
-                DFlash2HostConfig {
-                    hidden_size,
-                    vocab_size,
-                    rms_eps: meta.rms_norm_eps,
-                    gemma_rms_norm: false,
-                    rope_theta: meta.rope_theta,
-                    tp_size: tp,
-                    rank,
-                    kv_codec: plan.kv_codec,
-                    block_size: block_size as i32,
-                    total_kv_blocks: if df_ring { ring_total } else { total_kv_blocks },
-                    max_pos,
-                    max_step_tokens,
-                    max_batch,
-                    max_blocks_per_seq_cap,
-                    dummy_kv_block: kv_arena.dummy_block,
-                    dummy_gdn_slot: 0,
-                    phys_dummy_gdn_slot: 0,
-                    df_max_batch,
-                    df_steps,
-                    target_layer_ids: None,
-                    mask_token_id: None,
-                    draft_head_mode: DFlash2DraftHeadMode::QpnOrCertify,
-                },
+                if df_ring { ring_total } else { total_kv_blocks },
+                kv_arena.dummy_block,
+                0,
+                0,
+                max_blocks_per_seq_cap,
                 stream,
-            )?)
-        } else {
-            None
-        };
+            )?;
+        }
 
         let usable_state_slots = match dflash2.as_ref() {
             Some(d) => max_batch + 2 + d.max_batch() * (d.max_steps() + 1),

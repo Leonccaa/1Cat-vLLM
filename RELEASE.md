@@ -1,12 +1,23 @@
-# 1CatRT 2.0.1 Release Notes
+# 1CatRT 2.1.0 Release Notes
 
-**1CatRT 2.0.1** builds on the pure-Rust 2024 + zero-PyTorch ahead-of-time (AOT) CUDA 12.8 inference engine for **NVIDIA Tesla V100 (SM70)**. It pairs a single native executable (`onecat`) with a precompiled SM70 kernel library (`lib1cat_sm70.so`, C ABI `20400`) — spanning **150+ commits since `v2.0.0`** that add new model & multimodal pipelines (**Mistral 5 Nano 95B-A7B**, **Muse-Glimmer 1.5 30B**, **MiniMax H3 Image / Ref2VA**), **DeepSeek-V4.1 `PP2×TP8` / `PP3`**, an **orthogonal `csrc/core` + `csrc/sm70` + `csrc/sm86` plugin backend**, **compiled-graph DPxEP scheduling**, **Unified Tiered Host KV & Premix L1/L2 Prefix State Tiering with TinyLFU HiCache**, **rolling decode-frontier prefix checkpoints**, **unified $O(n)$ incremental typewriter tool-call streaming**, and **+11% to +49% 24-stream decode / -37% to -98% 24-agent TTFT** speedups on 4× V100-SXM2-32GB.
+**1CatRT 2.1.0** builds on the pure-Rust 2024 + zero-PyTorch ahead-of-time (AOT) CUDA 12.8 inference engine for **NVIDIA Tesla V100 (SM70)**. It pairs a single native executable (`onecat`) with a precompiled SM70 kernel library (`lib1cat_sm70.so`, C ABI `20400`) — spanning **156+ commits since `v2.0.0`** that add new model & multimodal pipelines (**Mistral 5 Nano 95B-A7B**, **Muse-Glimmer 1.5 30B**, **MiniMax H3 Image / Ref2VA**), **DeepSeek-V4.1 `PP2×TP8` / `PP3`**, an **orthogonal `csrc/core` + `csrc/sm70` + `csrc/sm86` plugin backend**, **compiled-graph DPxEP scheduling**, **Unified Tiered Host KV & Premix L1/L2 Prefix State Tiering with TinyLFU HiCache**, **rolling decode-frontier prefix checkpoints**, **unified $O(n)$ incremental typewriter tool-call streaming**, and **+11% to +49% 24-stream decode / -37% to -98% 24-agent TTFT** speedups on 4× V100-SXM2-32GB.
+
+- **Interactive Benchmark Report & V100 Media Showcase**: <https://1catai.com/results/2.1.0/>
 
 > Legacy Python/PyTorch V1 (`v1.6.1`, `pip install 1cat_vllm-*.whl`, `vllm serve`) remains archived read-only on branch `release/v1.6` and tag `v1.6.1`.
 
 ---
 
-## Highlights in 2.0.1
+## Community Contributors & Acknowledgements
+
+Over half of the commits in **1CatRT 2.1.0** came directly from community pull requests, SM70/SM86 kernel engineering, 24-agent benchmarks, and production bug reports. Huge thanks to every contributor:
+
+- **Code & Kernel Contributors**: [@Jozkah](https://github.com/Jozkah) (43 PRs + `#1947`/`#2141`/`#2150`/`#2177`), [@Peuqui](https://github.com/Peuqui) (27 PRs + `#1964`/`#2047`/`#2057`/`#2067`/`#2070`), [@Leonccaa](https://github.com/Leonccaa) (13 PRs), [@theslava](https://github.com/theslava) (`#2072` + `#2071`/`#2076`–`#2078`), [@DT-HJ](https://github.com/DT-HJ) (`#2004`, `#2043`, `#2089`, `#2182`), [@ON-works](https://github.com/ON-works) (`#1898`, `#2042`, `#2097`, `#2098`), [@pcie16](https://github.com/pcie16) (`#2103`, `#2104`), [@jkyamog](https://github.com/jkyamog) (`#1978`, `#1986`), [@franky9849](https://github.com/franky9849) (`#2143`), [@sevenfish](https://github.com/sevenfish) (`#2166`), [@Vasco0x4](https://github.com/Vasco0x4) (`#2092`), [@kukukalaz](https://github.com/kukukalaz) (`#2002`), [@oxpsi](https://github.com/oxpsi) (`#2031`), and maintainers [@yangzhuxinyzx](https://github.com/yangzhuxinyzx) & [@TCat2003](https://github.com/TCat2003).
+- **Bug Reports, Reproducers & Diagnostics**: [@dralkaar](https://github.com/dralkaar) (`#2122`, `#2181`), [@pipifather](https://github.com/pipifather) (`#2086`), [@rockmagic](https://github.com/rockmagic) (`#2085`), [@WenhuaXia](https://github.com/WenhuaXia) (`#2136`), [@TristanB1994](https://github.com/TristanB1994) (`#1948`), [@gelim](https://github.com/gelim) (`#1961`), [@recklessop](https://github.com/recklessop) (`#2003`), [@johnbluer](https://github.com/johnbluer) (`#2016`), and [@Maxwell-Lyu](https://github.com/Maxwell-Lyu) (`#2190`).
+
+---
+
+## Highlights in 2.1.0
 
 ### 1. New Model Families, Multimodal Pipelines & Multi-Node Scaling
 - **Mistral 5 Nano (`95B-A7B` MXFP4 + Pixtral Vision, `#1934`, `#1942`, `#1943`, `#1953`, `#1967`, `#1978`, `#1986`, `#1998`, `#2161`, `#2166`, `#2168`, `#2175`)**: Native SM70 engine with MTP-3 speculative decoding, Chunkwise WY HMMA884 GDP prefill, fused wide-residual prefill, lossless Leviathan sampling with exact `min_p` shortlist, default-on Pixtral vision (`ONECAT_VISION=0` opt-out), and Tekken v13+/v15 tool-call / reasoning / system-message hardening.
@@ -28,13 +39,13 @@
 - **Mini-PD Default-Off & Rolling Decode-Frontier Prefix Checkpoints (`#2186`)**: Disables Mini-PD prefill lanes by default (opt-in via `--prefill-lane`), expanding Mistral 5 Nano KV capacity by **+32.6%** and L1 state slots by **+71.8%**. Architecture-level rolling decode-frontier checkpoints lift long-decode multi-turn cache hits from **50.2% to 97.9%–99.6%** without regressing thinking-stripped multi-turn histories.
 - **Unified $O(n)$ Incremental Typewriter Tool-Call Streaming (`#2188`)**: Single-pass RFC 8259 LL(1) JSON object streamer (`stream_json.rs`) and tagged-KV/XML emitter (`stream_kv.rs`) across every `ToolParserKind` (Mistral Tekken v15, DeepSeek DSML, Muse-Glimmer ATEM, Inkling2, Gemma 4, GLM, Qwen XML/Hermes) with a compile-time exhaustive dialect contract across OpenAI `/v1/chat/completions`, Anthropic `/v1/messages`, and OpenAI `/v1/responses`.
 - **Linear-Time Prompt Frontend & Multimodal Caching (`#2107`, `#2126`, `#2136`, `#2162`, `#2163`, `#2164`)**: Linear-time chat templates on long conversations, single-pass control-token scanning, once-per-request block-key hashing, prompt token cache, once-per-picture preprocessing cache, and collision-proof multimodal placeholders.
-- **Critical Stability & Interconnect Hardening (`#1975`, `#1983`, `#2032`, `#2119`, `#2132`, `#2151`, `#2152`, `#2153`, `#2155`, `#2156`, `#2157`, `#2161`, `#2187`)**:
-  - Fixes 575.x NVIDIA driver TP2 boot deadlock by synchronizing streams before pageable-host D2H copies (`#2187`, fixes `#2181`) and serializes hot-path CUDA alloc/free across TP ranks (`#2032`).
+- **Critical Stability & Interconnect Hardening (`#1975`, `#1983`, `#2032`, `#2119`, `#2132`, `#2151`, `#2152`, `#2153`, `#2155`, `#2156`, `#2157`, `#2161`, `#2187`, `#2191`, `#2193`, `#2194`, `#2195`, `#2201`, `#2202`)**:
+  - Eliminates non-cooperative 80-CTA grid barrier in fused LL-AR mHC transitions (`#2195`), routes ordinary-memory D2H copies through per-stream page-locked staging buffers (`#2187`, `#2191`, fixes `#2181`), preloads cuBLAS code on every rank before the first exchange (`#2194`), aligns tiered QSA sparse prefill splits across DCP ranks (`#2193`, fixes `#2190`), reports truncated streams cleanly on forced shutdown (`#2202`), adds copy-path rendezvous abort CTest (`#2201`), and serializes hot-path CUDA alloc/free across TP ranks (`#2032`).
   - Fixes Qwen4 sampled-request N-gram table 1.1 s/round full-process page walk (`#2156`), large-tensor all-reduce arrival race (`#2152`), pending-state block starvation (`#2157`), and KV-full scheduler stalls (`#2119`).
   - Hardens 16 GB V100 fixed-point VRAM budgeting and memory leaks (`#1983`, `#2131`, `#2151`), enables verified PCIe P2P collectives independently of NVLink fusion (`#1975`), adds TP group abort wakeup (`#2132`), enforces `invalid_tool_call` parity + `#1961` Mistral arg recovery (`#2161`), aligns Global Prefix Router hashing & stateful Responses affinity (`#2138`, `#2155`), and adds OpenAI usage observability (`#2071`, `#2072`, `#2076`–`#2078`, `#2104`).
 
 ### 4. Native ABI `20400` Lockstep & Zero-Spill SM70 Kernels
-- **Strict C ABI `20400`**: Both `onecat` and `lib1cat_sm70.so` enforce `ONECAT_ABI_VERSION == 20400` at startup (`onecat_abi_version()`) with automated C ↔ Rust `sizeof`/`offsetof` verification (`test_abi_layout` + `onecat-sys` `abi_layout_tests`) across **413/413** 1:1 C ABI symbols and **159 ABI structs (2,379 fields)**.
+- **Strict C ABI `20400`**: Both `onecat` and `lib1cat_sm70.so` enforce `ONECAT_ABI_VERSION == 20400` at startup (`onecat_abi_version()`) with automated C ↔ Rust `sizeof`/`offsetof` verification (`test_abi_layout` + `onecat-sys` `abi_layout_tests`) across **414/414** 1:1 C ABI symbols and **159 ABI structs (2,379 fields)**.
 - **Compile-Time Silicon Hygiene**: All **2,712** AOT `sm_70` kernels pass `onecat audit-ptx --strict` (`sms=['70']`, `max_lmem == 0B`, zero local/stack spills).
 - **Zero-`LD_LIBRARY_PATH` Distribution**: Embedded `$ORIGIN:$ORIGIN/../lib` RUNPATH allows installed `onecat` and `lib1cat_sm70.so` pairs (and optional bundled CUDA 12 runtime libs) to run out of the box without modifying `LD_LIBRARY_PATH`.
 
@@ -58,21 +69,21 @@
 
 | Component / Model Path | Status | Verification Method |
 | --- | --- | --- |
-| Source, FFI, Multi-Arch & Leak Hygiene (21/21 gates) | **Verified (`2.0.1` / ABI `20400`)** | `bash tools/v2/check_v2_hygiene.sh --all --strict-fmt . build/cpp` (**413/413** C ABI ↔ Rust FFI parity, Gate 21 clean) |
+| Source, FFI, Multi-Arch & Leak Hygiene (21/21 gates) | **Verified (`2.1.0` / ABI `20400`)** | `bash tools/v2/check_v2_hygiene.sh --all --strict-fmt . build/cpp` (**414/414** C ABI ↔ Rust FFI parity, Gate 21 clean) |
 | C ABI `20400` Layout, AOT SM70 Build & PTX Zero-Spill | **Verified in CI & on V100** | `test_abi_layout` (**159 structs / 2,379 fields**), `--check-elf`, `onecat audit-ptx --strict` (**2,712 kernels**, `sms=['70']`, `max_lmem == 0B`) |
-| Pure-Rust Workspace Clippy (`-D warnings`) & Unit Tests | **Verified (`2.0.1`)** | `cargo fmt --check`, `cargo clippy --workspace --locked --all-targets -- -D warnings`, `cargo test --workspace --locked` (**1,314/1,314 passed, 0 failed**) |
+| Pure-Rust Workspace Clippy (`-D warnings`) & Unit Tests | **Verified (`2.1.0`)** | `cargo fmt --check`, `cargo clippy --workspace --locked --all-targets -- -D warnings`, `cargo test --workspace --locked` (**1,326/1,326 passed, 0 failed**) |
 | `mistral5` (`Mistral 5 Nano` 95B-A7B MXFP4 + Pixtral Vision) | **Verified on 4× V100-32GB** | Issue `#2177` 4-model bench (`2,059 tok/s` C24), `#2186` 97.9%–99.6% rolling prefix cache, `#2188` live 3-protocol SSE typewriter (187/269/147 arg frames) |
 | `muse_glimmer` (`Muse-Glimmer 1.5` 30B NVFP4/BF16 + Vision) | **Verified on 4× V100-32GB** | Issue `#2177` 24-agent bench (`95%` cache hit, `79/79` right), 1M FP16 SWA ring, 16/16 HF greedy parity, `#2182` dotted ATEM normalization |
 | `qwen4_moe` (`Qwen4-35B-A3B` & `Flash-Next` Swift 1.5) | **Verified on 4× V100-32GB** | Issue `#2177` (`3,661 tok/s` / `2,244 tok/s` C24, 24-agent TTFT `-50%` / `-98%`, `284/284` & `178/179` right) |
 | `deepseek_v41` (`PP4×TP4`, `PP2×TP8`, `PP3`) | **Verified on Multi-Node V100** | 8-GPU CTests (7/7), 2×8×V100 E2E (328.5 tok/s short, 42K 100% needle hit), 3-node V100 PP3 legal-cut deployment (`#2143`) |
 | `qwen35_dense`, `gemma4`, `inkling2`, `llama_qwen`, MiniMax H3 | **Verified on V100** | Fixed-point VRAM budgeting, CUDA-Graph PCIe unlock, lossless stochastic MTP/DFlash2, H3 Image/Ref2VA SM70 TP2 |
-| Release Installers (`.tar.gz`, `.deb`, `install.sh`, `Dockerfile.v2`) | **Verified (`2.0.1`)** | `package_release.sh --bundle-cuda --deb` & `--thin --deb`, `RUNPATH=[$ORIGIN:$ORIGIN/../lib]`, `onecat --version`, `onecat doctor --json` (`healthy: true`) |
+| Release Installers (`.tar.gz`, `.deb`, `install.sh`, `Dockerfile.v2`) | **Verified (`2.1.0`)** | `package_release.sh --bundle-cuda --deb` & `--thin --deb`, `RUNPATH=[$ORIGIN:$ORIGIN/../lib]`, `onecat --version`, `onecat doctor --json` (`healthy: true`) |
 
 ---
 
 ## Known Limitations
 
-- **ABI incompatibility with `v2.0.0`**: `v2.0.1` uses C ABI `20400` (`v2.0.0` used `20302`). Always upgrade `onecat` and `lib1cat_sm70.so` as a matched pair.
+- **ABI incompatibility with `v2.0.0`**: `v2.1.0` uses C ABI `20400` (`v2.0.0` used `20302`). Always upgrade `onecat` and `lib1cat_sm70.so` as a matched pair.
 - **Local checkpoint paths only**: `--model` does not download Hugging Face repo IDs automatically; download checkpoints locally before running `onecat plan` or `onecat serve`.
 - **Multi-node PP / PD dependency**: Single-node TP1/TP2/TP4/TP8 requires no NCCL; multi-node `PP > 1` and disaggregated PD require `libnccl.so.2` on the host (loaded lazily via `dlopen`).
 - **Audio inference**: `onecat-vision` includes a pure-Rust WAV / Log-Mel frontend; standard LLM runners reject audio input until a model audio encoder is wired (MiniMax H3 Ref2VA provides dedicated audio-video generation).
@@ -92,12 +103,12 @@
 curl -fsSL https://raw.githubusercontent.com/1CatAI/1CatRT/main/tools/v2/install.sh | sudo bash
 
 # Option B: Ubuntu / Debian .deb package
-sudo apt install ./1catrt_2.0.1_amd64.deb
+sudo apt install ./1catrt_2.1.0_amd64.deb
 
 # Option C: Manual tarball verification & side-by-side install
-sha256sum --check 1catrt-2.0.1-linux-x86_64-sm70.tar.gz.sha256
-tar -xzf 1catrt-2.0.1-linux-x86_64-sm70.tar.gz
-sudo bash 1catrt-2.0.1-linux-x86_64-sm70/install.sh /opt/1catrt-2.0.1
+sha256sum --check 1catrt-2.1.0-linux-x86_64-sm70.tar.gz.sha256
+tar -xzf 1catrt-2.1.0-linux-x86_64-sm70.tar.gz
+sudo bash 1catrt-2.1.0-linux-x86_64-sm70/install.sh /opt/1catrt-2.1.0
 
 # Pre-flight validation
 onecat --version

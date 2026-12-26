@@ -691,9 +691,15 @@ impl DeepseekV41Rank {
                 (8, 4),
                 (8, 3),
             ];
-            let dummy_tokens = vec![0i32; 48];
-            let dummy_positions = vec![1i32; 48];
-            let dummy_slots = vec![dummy_slot; DSPARK_MAX_DRAFT_BATCH];
+            let max_slots = (self.step_io.d_state_slots.len() / std::mem::size_of::<i32>())
+                .min(DSPARK_MAX_DRAFT_BATCH);
+            let max_tokens = (self.step_io.d_token_ids.len() / std::mem::size_of::<i32>())
+                .min(self.step_io.d_positions.len() / std::mem::size_of::<i32>())
+                .min(self.lm_head.d_verify_tokens.len() / std::mem::size_of::<i32>())
+                .min(48);
+            let dummy_tokens = vec![0i32; max_tokens];
+            let dummy_positions = vec![1i32; max_tokens];
+            let dummy_slots = vec![dummy_slot; max_slots];
             self.step_io
                 .d_token_ids
                 .copy_from_host_slice(&dummy_tokens, stream)?;
@@ -707,10 +713,10 @@ impl DeepseekV41Rank {
                 .d_verify_tokens
                 .copy_from_host_slice(&dummy_tokens, stream)?;
             for &(b, vk) in &GREEDY_TAIL_SHAPES {
-                if !captured.contains(&b) {
+                let count = b * vk;
+                if !captured.contains(&b) || b > max_slots || count > max_tokens {
                     continue;
                 }
-                let count = b * vk;
                 let steps = vk.saturating_sub(1).clamp(1, DSPARK_BLOCK_SIZE);
                 let tail_key = super::dspark_ctx::dspark_greedy_tail_graph_key(b, vk);
                 {

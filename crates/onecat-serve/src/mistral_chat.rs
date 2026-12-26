@@ -339,20 +339,23 @@ mod tests {
     #[test]
     fn mistral5_chat_template_reasoning_effort_and_model_settings() {
         let renderer =
-            ChatTemplateRenderer::from_template_str(None, "<s>", "</s>", TemplateFamily::Mistral5);
+            ChatTemplateRenderer::from_template_str(None, "<s>", "</s>", TemplateFamily::Mistral5)
+                .unwrap();
         let msgs = vec![
             TemplateMessage::simple("system", "You are concise."),
             TemplateMessage::simple("user", "What is 2+2?"),
         ];
 
         // Default -> high reasoning effort.
-        let r_default = renderer.render(
-            &msgs,
-            &RenderOptions {
-                add_generation_prompt: true,
-                ..Default::default()
-            },
-        );
+        let r_default = renderer
+            .render(
+                &msgs,
+                &RenderOptions {
+                    add_generation_prompt: true,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
         assert_eq!(
             r_default.text,
             "<s>[SYSTEM_PROMPT]You are concise.[/SYSTEM_PROMPT][MODEL_SETTINGS]{\"reasoning_effort\": \"high\"}[/MODEL_SETTINGS][INST]What is 2+2?[/INST]"
@@ -360,28 +363,32 @@ mod tests {
         assert!(!r_default.implicit_thinking);
 
         // Explicit low / max effort.
-        let r_low = renderer.render(
-            &msgs,
-            &RenderOptions {
-                add_generation_prompt: true,
-                reasoning_effort: Some("low"),
-                ..Default::default()
-            },
-        );
+        let r_low = renderer
+            .render(
+                &msgs,
+                &RenderOptions {
+                    add_generation_prompt: true,
+                    reasoning_effort: Some("low"),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
         assert!(
             r_low
                 .text
                 .contains("[MODEL_SETTINGS]{\"reasoning_effort\": \"low\"}[/MODEL_SETTINGS]")
         );
 
-        let r_max = renderer.render(
-            &msgs,
-            &RenderOptions {
-                add_generation_prompt: true,
-                reasoning_effort: Some("max"),
-                ..Default::default()
-            },
-        );
+        let r_max = renderer
+            .render(
+                &msgs,
+                &RenderOptions {
+                    add_generation_prompt: true,
+                    reasoning_effort: Some("max"),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
         assert!(
             r_max
                 .text
@@ -389,34 +396,39 @@ mod tests {
         );
 
         // enable_thinking=false or reasoning_effort="none" omits [MODEL_SETTINGS].
-        let r_off = renderer.render(
-            &msgs,
-            &RenderOptions {
-                add_generation_prompt: true,
-                enable_thinking: Some(false),
-                ..Default::default()
-            },
-        );
+        let r_off = renderer
+            .render(
+                &msgs,
+                &RenderOptions {
+                    add_generation_prompt: true,
+                    enable_thinking: Some(false),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
         assert_eq!(
             r_off.text,
             "<s>[SYSTEM_PROMPT]You are concise.[/SYSTEM_PROMPT][INST]What is 2+2?[/INST]"
         );
 
-        let r_none = renderer.render(
-            &msgs,
-            &RenderOptions {
-                add_generation_prompt: true,
-                reasoning_effort: Some("none"),
-                ..Default::default()
-            },
-        );
+        let r_none = renderer
+            .render(
+                &msgs,
+                &RenderOptions {
+                    add_generation_prompt: true,
+                    reasoning_effort: Some("none"),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
         assert!(!r_none.text.contains("[MODEL_SETTINGS]"));
     }
 
     #[test]
     fn mistral5_chat_template_tools_multiturn_and_assistant_prefill() {
         let renderer =
-            ChatTemplateRenderer::from_template_str(None, "<s>", "</s>", TemplateFamily::Mistral5);
+            ChatTemplateRenderer::from_template_str(None, "<s>", "</s>", TemplateFamily::Mistral5)
+                .unwrap();
         let tools = vec![json!({
             "name": "get_weather",
             "description": "Fetch weather",
@@ -446,15 +458,17 @@ mod tests {
             assistant_call,
             tool_result,
         ];
-        let rendered = renderer.render(
-            &msgs,
-            &RenderOptions {
-                add_generation_prompt: true,
-                enable_thinking: Some(true),
-                tools: Some(&tools),
-                ..Default::default()
-            },
-        );
+        let rendered = renderer
+            .render(
+                &msgs,
+                &RenderOptions {
+                    add_generation_prompt: true,
+                    enable_thinking: Some(true),
+                    tools: Some(&tools),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
         assert!(rendered.text.contains("[AVAILABLE_TOOLS]"));
         assert!(rendered.text.contains("\"type\": \"function\""));
         assert!(rendered.text.contains("\"name\": \"get_weather\""));
@@ -473,13 +487,15 @@ mod tests {
             TemplateMessage::simple("user", "Solve"),
             TemplateMessage::simple("assistant", "[THINK]Step 1"),
         ];
-        let prefill = renderer.render(
-            &prefill_msgs,
-            &RenderOptions {
-                add_generation_prompt: false,
-                ..Default::default()
-            },
-        );
+        let prefill = renderer
+            .render(
+                &prefill_msgs,
+                &RenderOptions {
+                    add_generation_prompt: false,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
         assert!(prefill.text.ends_with("[/INST][THINK]Step 1"));
         assert!(prefill.implicit_thinking);
     }
@@ -487,7 +503,8 @@ mod tests {
     #[test]
     fn mistral5_chat_template_matches_official_v15_ordering_and_json() {
         let renderer =
-            ChatTemplateRenderer::from_template_str(None, "<s>", "</s>", TemplateFamily::Mistral5);
+            ChatTemplateRenderer::from_template_str(None, "<s>", "</s>", TemplateFamily::Mistral5)
+                .unwrap();
         let tools = vec![json!({"name": "ping", "parameters": {}})];
         let msgs = vec![
             TemplateMessage::simple("system", "s1"),
@@ -495,14 +512,16 @@ mod tests {
             TemplateMessage::simple("user", "u1"),
             TemplateMessage::simple("user", "u2"),
         ];
-        let rendered = renderer.render(
-            &msgs,
-            &RenderOptions {
-                add_generation_prompt: true,
-                tools: Some(&tools),
-                ..Default::default()
-            },
-        );
+        let rendered = renderer
+            .render(
+                &msgs,
+                &RenderOptions {
+                    add_generation_prompt: true,
+                    tools: Some(&tools),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
         assert_eq!(
             rendered.text,
             "<s>[SYSTEM_PROMPT]s1[/SYSTEM_PROMPT][SYSTEM_PROMPT][/SYSTEM_PROMPT][AVAILABLE_TOOLS][{\"type\": \"function\", \"function\": {\"name\": \"ping\", \"description\": \"\", \"parameters\": {}}}][/AVAILABLE_TOOLS][MODEL_SETTINGS]{\"reasoning_effort\": \"high\"}[/MODEL_SETTINGS][INST]u1\n\nu2[/INST]"
@@ -522,6 +541,7 @@ mod tests {
     /// Renders without the reasoning settings, which are not what these tests are about.
     fn render_plain(msgs: &[TemplateMessage], add_generation_prompt: bool) -> RenderedPrompt {
         ChatTemplateRenderer::from_template_str(None, "<s>", "</s>", TemplateFamily::Mistral5)
+            .unwrap()
             .render(
                 msgs,
                 &RenderOptions {
@@ -530,6 +550,7 @@ mod tests {
                     ..Default::default()
                 },
             )
+            .unwrap()
     }
 
     fn tool_call(id: &str, city: &str) -> TemplateMessage {

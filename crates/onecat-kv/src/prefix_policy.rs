@@ -77,6 +77,9 @@ pub struct DetachedStateEviction {
     pub token_count: usize,
     pub rebuild_tokens: usize,
     pub is_fork: bool,
+    pub turn_end: bool,
+    /// The next turn of its conversation has a state of its own.
+    pub outdated: bool,
 }
 
 /// Snapshot of state-checkpoint tier occupancy, policy settings, and FlashStates eviction metrics.
@@ -134,6 +137,9 @@ pub struct HybridPrefixEntry {
     pub tier: CheckpointTier,
     /// True when this checkpoint is a shared-prefix fork/split boundary (never demoted to `Superseded`).
     pub is_fork: bool,
+    /// Stands where a conversation's last message ends. Protected like a fork from other prompts, but
+    /// outdated once that conversation's next turn extends it.
+    pub turn_end: bool,
     /// Total prefix hits and ancestor refreshes on this checkpoint (scales shared-fork retention value).
     pub hit_count: u32,
     /// Effective tokens saved by keeping this checkpoint (used by FlashStates `state_cost` eviction).
@@ -150,6 +156,19 @@ pub struct HybridPrefixEntry {
 }
 
 impl HybridPrefixEntry {
+    /// Marks this checkpoint as outdated by a turn that goes on from it, unless other prompts may
+    /// do so too or someone is reading it.
+    pub(crate) fn outdate(&mut self, clock: f64) -> bool {
+        let of_one = self.tier == CheckpointTier::Endpoint && (!self.is_fork || self.turn_end);
+        if !of_one || self.readers() > 0 {
+            return false;
+        }
+        self.is_fork = false;
+        self.tier = CheckpointTier::Superseded;
+        self.cost_priority = clock;
+        true
+    }
+
     /// Requests that are restoring this checkpoint now.
     pub fn readers(&self) -> u32 {
         self.ref_count.saturating_sub(self.save_pins)

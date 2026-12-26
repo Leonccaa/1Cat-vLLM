@@ -1,12 +1,12 @@
 # SPDX-License-Identifier: LicenseRef-MITNC-1.0
 # Copyright (c) 2025-2026 1CatAI and contributors
-# 1CatRT 2.0.1 — Pure C++20 / CUDA SM86 (RTX 30 Series Ampere) AOT Build.
+# 1CatRT 2.1.0 — Pure C++20 / CUDA SM86 (RTX 30 Series Ampere) AOT Build.
 # Orthogonal SM86 backend: depends ONLY on csrc/core/ + csrc/sm86/.
 cmake_minimum_required(VERSION 3.20)
 
 set(CMAKE_CUDA_ARCHITECTURES "86-real" CACHE STRING "Target CUDA architecture (SM86 Ampere)" FORCE)
 
-project(onecat_sm86 VERSION 2.0.1 LANGUAGES CXX CUDA)
+project(onecat_sm86 VERSION 2.1.0 LANGUAGES CXX CUDA)
 
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)

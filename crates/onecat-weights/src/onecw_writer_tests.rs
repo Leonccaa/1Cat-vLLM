@@ -266,3 +266,51 @@ fn atomic_write_cleans_tmp_on_drop_and_commits_cleanly_on_finish() {
     let f = OnecwFile::open(&ok_path).unwrap();
     assert_eq!(f.read_tensor_bytes("embed.weight").unwrap(), Some(payload));
 }
+
+/// `/dev/null` takes every write and refuses the sync (`EINVAL`), like a disk that reports a
+/// failed write only when the file is synced.
+fn one_tensor_writer(path: &Path) -> OnecwWriter {
+    let mut writer = OnecwWriter::create(path, 0, 1, 1, 1, "test", false, false).unwrap();
+    writer
+        .add_tensor(
+            "a",
+            Some(&[1u8; 64]),
+            "uint8",
+            "row_major",
+            vec![64],
+            64,
+            false,
+            1.0,
+            true,
+        )
+        .unwrap();
+    writer
+}
+
+#[test]
+fn a_failed_sync_publishes_no_rank_file() {
+    let tmp = TempDirGuard::new("sync");
+    let path = tmp.0.join("rank0.1cw");
+    let mut writer = one_tensor_writer(&path);
+    let null = fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open("/dev/null")
+        .unwrap();
+    writer.writer = BufWriter::new(null);
+    assert!(writer.finish().is_err());
+    assert!(!path.exists());
+}
+
+#[test]
+fn a_failed_sync_of_the_rewritten_file_publishes_no_rank_file() {
+    let tmp = TempDirGuard::new("sync-rewrite");
+    let path = tmp.0.join("rank0.1cw");
+    let rewrite = temp_path_for(&path.with_extension("1cw.rewrite"));
+    std::os::unix::fs::symlink("/dev/null", rewrite).unwrap();
+    let mut writer = one_tensor_writer(&path);
+    // A manifest that does not fit the reserved prefix is written to a second file.
+    writer.reserved_prefix = 0;
+    assert!(writer.finish().is_err());
+    assert!(path.symlink_metadata().is_err());
+}

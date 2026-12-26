@@ -12,6 +12,10 @@ use onecat_ops::{DeviceBuffer, DeviceMutPtr, OnecatStream, Session};
 use onecat_plan::SM70ExecutionPlan;
 
 use crate::blocks::PagedKvArena;
+use crate::blocks::kv_budget::{
+    DEFAULT_DEFERRED_RUNTIME_BYTES, PostKvDeferredReserve, default_graph_headroom_bytes,
+    query_live_kv_budget,
+};
 
 use super::types::{
     Gemma4AttnKind, Gemma4Meta, Gemma4Schedule, build_proportional_rope_table_fp32,
@@ -84,6 +88,10 @@ impl Gemma4Buffers {
         schedule: &Gemma4Schedule,
         plan: &SM70ExecutionPlan,
         arena_bytes: usize,
+        vision_workspace_bytes: usize,
+        spec_k: usize,
+        max_batch: usize,
+        max_blocks_per_seq_cap: usize,
         max_step_tokens: usize,
         max_mlp_inter_local: i32,
         moe_inter_local: i32,
@@ -96,9 +104,6 @@ impl Gemma4Buffers {
         let full_kv_local = (meta.num_global_key_value_heads / tp).max(1);
         let block_size = plan.block_size.max(1);
 
-        // 1. Compute shared block count across BOTH heterogeneous KV arenas (respecting YOCO
-        //    AND actual loaded `.1cw` arena size including PLE/vision weights so default
-        //    `--gpu-memory-util 0.90` never over-allocates KV and OOMs).
         let max_pos = plan.max_context.max(1024);
         let max_head_dim = meta.head_dim.max(meta.global_head_dim);
         let max_q_dim = (local_q_heads * max_head_dim).max(1);
@@ -129,32 +134,146 @@ impl Gemma4Buffers {
             .max(moe_ws)
             .saturating_add(4 * 1024 * 1024)
             .max(64 * 1024 * 1024);
-        let ple_scratch_bytes = if meta.hidden_size_per_layer_input > 0 {
-            let d_ple = meta.hidden_size_per_layer_input;
-            max_step_tokens * (meta.num_hidden_layers * d_ple * 4 + d_ple * 4 + hidden * 2 + 4)
-        } else {
-            0
+
+        // 1. All-Fixed-First: allocate dual RoPE tables, constant buffers, activation scratch,
+        //    MoE/PLE scratch, and shared workspace BEFORE sizing the dual KV arenas.
+        let cos_sin_sliding = alloc_rope_cache(
+            sess,
+            max_pos,
+            meta.head_dim,
+            meta.rope_theta_sliding,
+            meta.partial_rotary_factor_sliding,
+            stream,
+        )?;
+        let cos_sin_full = alloc_rope_cache(
+            sess,
+            max_pos,
+            meta.global_head_dim,
+            meta.rope_theta_full,
+            meta.partial_rotary_factor_full,
+            stream,
+        )?;
+
+        let ones_f16_len = hidden
+            .max(max_head_dim)
+            .max(meta.hidden_size_per_layer_input);
+        let d_ones_f16 = sess.alloc_buffer(ones_f16_len * 2)?;
+        d_ones_f16.copy_from_host_slice(&vec![0x3C00u16; ones_f16_len], stream)?;
+
+        let d_ones_f32 = sess.alloc_buffer(max_step_tokens * 4)?;
+        d_ones_f32.copy_from_host_slice(&vec![1.0f32; max_step_tokens], stream)?;
+
+        let max_elem_mul_cols = (max_mlp_inter_local as usize)
+            .max(moe_inter_local as usize)
+            .max(meta.hidden_size_per_layer_input)
+            .max(1);
+        let d_zeros_f16 = sess.alloc_zeroed(max_step_tokens * max_elem_mul_cols * 2, stream)?;
+
+        let d_hidden = sess.alloc_buffer(max_step_tokens * hidden * 2)?;
+        let d_residual = sess.alloc_buffer(max_step_tokens * hidden * 2)?;
+        let d_branch_a = sess.alloc_buffer(max_step_tokens * hidden * 2)?;
+        let d_branch_b = sess.alloc_buffer(max_step_tokens * hidden * 2)?;
+        let d_q = sess.alloc_buffer(max_step_tokens * max_q_dim * 2)?;
+        let d_k = sess.alloc_buffer(max_step_tokens * max_kv_dim * 2)?;
+        let d_v = sess.alloc_buffer(max_step_tokens * max_kv_dim * 2)?;
+        let d_attn_out = sess.alloc_buffer(max_step_tokens * max_q_dim * 2)?;
+        let d_gate_up = sess.alloc_buffer(max_step_tokens * (2 * max_inter) * 2)?;
+        let d_gate = sess.alloc_buffer(max_step_tokens * max_inter * 2)?;
+        let d_up = sess.alloc_buffer(max_step_tokens * max_inter * 2)?;
+        let d_mlp_mid = sess.alloc_buffer(max_step_tokens * max_inter * 2)?;
+
+        let (d_router_in, d_router_logits, d_expert_ids, d_expert_weights, d_moe_in, d_moe_out) =
+            if meta.enable_moe_block {
+                let e_cnt = meta.num_experts.max(1);
+                let k_top = meta.top_k_experts.max(1);
+                (
+                    sess.alloc_buffer(max_step_tokens * hidden * 2)?,
+                    sess.alloc_buffer(max_step_tokens * e_cnt * 4)?,
+                    sess.alloc_buffer(max_step_tokens * k_top * 4)?,
+                    sess.alloc_buffer(max_step_tokens * k_top * 4)?,
+                    sess.alloc_buffer(max_step_tokens * hidden * 2)?,
+                    sess.alloc_buffer(max_step_tokens * hidden * 2)?,
+                )
+            } else {
+                (
+                    sess.alloc_buffer(0)?,
+                    sess.alloc_buffer(0)?,
+                    sess.alloc_buffer(0)?,
+                    sess.alloc_buffer(0)?,
+                    sess.alloc_buffer(0)?,
+                    sess.alloc_buffer(0)?,
+                )
+            };
+
+        let (d_ple_all, d_ple_proj, d_ple_slice, d_ple_gate, d_ple_contrib, d_ple_tok_ids) =
+            if meta.hidden_size_per_layer_input > 0 {
+                let d_ple = meta.hidden_size_per_layer_input;
+                let total_ple_cols = meta.num_hidden_layers * d_ple;
+                (
+                    sess.alloc_buffer(max_step_tokens * total_ple_cols * 2)?,
+                    sess.alloc_buffer(max_step_tokens * total_ple_cols * 2)?,
+                    sess.alloc_buffer(max_step_tokens * d_ple * 2)?,
+                    sess.alloc_buffer(max_step_tokens * d_ple * 2)?,
+                    sess.alloc_buffer(max_step_tokens * hidden * 2)?,
+                    sess.alloc_zeroed(max_step_tokens * 4, stream)?,
+                )
+            } else {
+                (
+                    sess.alloc_buffer(0)?,
+                    sess.alloc_buffer(0)?,
+                    sess.alloc_buffer(0)?,
+                    sess.alloc_buffer(0)?,
+                    sess.alloc_buffer(0)?,
+                    sess.alloc_buffer(0)?,
+                )
+            };
+
+        let d_workspace = sess.alloc_buffer(ws_bytes)?;
+        ops_mem::stream_sync(stream)?;
+
+        // 2. Size-KV-Last: measure live free VRAM and allocate shared dual heterogeneous KV arenas.
+        let step_io_est =
+            (max_step_tokens * 8 + max_batch * (max_blocks_per_seq_cap + 6) * 4 + 4 * 1024 * 1024)
+                .next_multiple_of(1024 * 1024);
+        let deferred = PostKvDeferredReserve {
+            vision_workspace_bytes,
+            graph_headroom_bytes: default_graph_headroom_bytes(plan.enable_cudagraph, spec_k),
+            prefill_lane_bytes: 0,
+            deferred_runtime_bytes: DEFAULT_DEFERRED_RUNTIME_BYTES,
+            post_kv_fixed_bytes: step_io_est,
         };
-        let rope_bytes = max_pos * (meta.head_dim + meta.global_head_dim) * 4;
-        let act_bytes = max_step_tokens
-            * (hidden * 8 + max_q_dim * 4 + max_kv_dim * 4 + max_inter * 12)
-            + ple_scratch_bytes
-            + rope_bytes
-            + ws_bytes
-            + 512 * 1024 * 1024;
-        let live_free_cap = onecat_ops::runtime::device_query(sess.device_id())
-            .ok()
-            .map(|q| (q.free_vram_bytes as usize).saturating_sub(act_bytes));
-        let total_blocks = compute_shared_kv_blocks(
-            plan,
-            meta,
-            schedule,
-            sliding_kv_local,
-            full_kv_local,
-            block_size,
-            arena_bytes.saturating_add(act_bytes),
-            live_free_cap,
-        );
+        let live = query_live_kv_budget(sess, plan, deferred, plan.vram.kv_cache_bytes as usize);
+        let total_blocks = if live.used_live_query {
+            let elem_x2 = plan.kv_codec.bytes_per_elem_x2();
+            let scale_b = if plan.kv_codec.has_scales() {
+                4usize
+            } else {
+                0usize
+            };
+            let sliding_per_blk = 2
+                * ((block_size * sliding_kv_local * meta.head_dim * elem_x2) / 2
+                    + block_size * sliding_kv_local * scale_b);
+            let full_per_blk = 2
+                * ((block_size * full_kv_local * meta.global_head_dim * elem_x2) / 2
+                    + block_size * full_kv_local * scale_b);
+            let combined_per_blk = (schedule.num_sliding_kv_layers * sliding_per_blk
+                + schedule.num_full_kv_layers * full_per_blk)
+                .max(1);
+            let max_indexable = (i32::MAX as usize / block_size.max(1)).saturating_sub(1);
+            (live.avail_bytes / combined_per_blk).min(max_indexable)
+        } else {
+            let reserved_fallback = arena_bytes.saturating_add(vision_workspace_bytes);
+            compute_shared_kv_blocks(
+                plan,
+                meta,
+                schedule,
+                sliding_kv_local,
+                full_kv_local,
+                block_size,
+                reserved_fallback,
+                None,
+            )
+        };
         onecat_plan::VramBudget::require_blocks(total_blocks, 16)?;
         let sliding_kv_arena = if schedule.num_sliding_kv_layers > 0 {
             Some(PagedKvArena::alloc(
@@ -189,105 +308,6 @@ impl Gemma4Buffers {
             (None, Some(f)) => (f.usable_blocks, f.dummy_block),
             (None, None) => bail!("Gemma 4 has zero non-shared attention KV layers"),
         };
-
-        // 2. Dual proportional RoPE tables (`cos_sin_sliding` and `cos_sin_full`).
-        let cos_sin_sliding = alloc_rope_cache(
-            sess,
-            max_pos,
-            meta.head_dim,
-            meta.rope_theta_sliding,
-            meta.partial_rotary_factor_sliding,
-            stream,
-        )?;
-        let cos_sin_full = alloc_rope_cache(
-            sess,
-            max_pos,
-            meta.global_head_dim,
-            meta.rope_theta_full,
-            meta.partial_rotary_factor_full,
-            stream,
-        )?;
-
-        // 3. Constant GPU utility buffers (`d_ones_f16`, `d_ones_f32`, `d_zeros_f16`).
-        let ones_f16_len = hidden
-            .max(max_head_dim)
-            .max(meta.hidden_size_per_layer_input);
-        let d_ones_f16 = sess.alloc_buffer(ones_f16_len * 2)?;
-        d_ones_f16.copy_from_host_slice(&vec![0x3C00u16; ones_f16_len], stream)?;
-
-        let d_ones_f32 = sess.alloc_buffer(max_step_tokens * 4)?;
-        d_ones_f32.copy_from_host_slice(&vec![1.0f32; max_step_tokens], stream)?;
-
-        let max_elem_mul_cols = (max_mlp_inter_local as usize)
-            .max(moe_inter_local as usize)
-            .max(meta.hidden_size_per_layer_input)
-            .max(1);
-        let d_zeros_f16 = sess.alloc_zeroed(max_step_tokens * max_elem_mul_cols * 2, stream)?;
-
-        // 4. Core, attention, and dense GeGLU activation scratch.
-        let d_hidden = sess.alloc_buffer(max_step_tokens * hidden * 2)?;
-        let d_residual = sess.alloc_buffer(max_step_tokens * hidden * 2)?;
-        let d_branch_a = sess.alloc_buffer(max_step_tokens * hidden * 2)?;
-        let d_branch_b = sess.alloc_buffer(max_step_tokens * hidden * 2)?;
-        let d_q = sess.alloc_buffer(max_step_tokens * max_q_dim * 2)?;
-        let d_k = sess.alloc_buffer(max_step_tokens * max_kv_dim * 2)?;
-        let d_v = sess.alloc_buffer(max_step_tokens * max_kv_dim * 2)?;
-        let d_attn_out = sess.alloc_buffer(max_step_tokens * max_q_dim * 2)?;
-        let d_gate_up = sess.alloc_buffer(max_step_tokens * (2 * max_inter) * 2)?;
-        let d_gate = sess.alloc_buffer(max_step_tokens * max_inter * 2)?;
-        let d_up = sess.alloc_buffer(max_step_tokens * max_inter * 2)?;
-        let d_mlp_mid = sess.alloc_buffer(max_step_tokens * max_inter * 2)?;
-
-        // 5. Optional MoE scratch (`26B-A4B`).
-        let (d_router_in, d_router_logits, d_expert_ids, d_expert_weights, d_moe_in, d_moe_out) =
-            if meta.enable_moe_block {
-                let e_cnt = meta.num_experts.max(1);
-                let k_top = meta.top_k_experts.max(1);
-                (
-                    sess.alloc_buffer(max_step_tokens * hidden * 2)?,
-                    sess.alloc_buffer(max_step_tokens * e_cnt * 4)?,
-                    sess.alloc_buffer(max_step_tokens * k_top * 4)?,
-                    sess.alloc_buffer(max_step_tokens * k_top * 4)?,
-                    sess.alloc_buffer(max_step_tokens * hidden * 2)?,
-                    sess.alloc_buffer(max_step_tokens * hidden * 2)?,
-                )
-            } else {
-                (
-                    sess.alloc_buffer(0)?,
-                    sess.alloc_buffer(0)?,
-                    sess.alloc_buffer(0)?,
-                    sess.alloc_buffer(0)?,
-                    sess.alloc_buffer(0)?,
-                    sess.alloc_buffer(0)?,
-                )
-            };
-
-        // 6. Optional PLE scratch (`E2B` / `E4B`).
-        let (d_ple_all, d_ple_proj, d_ple_slice, d_ple_gate, d_ple_contrib, d_ple_tok_ids) =
-            if meta.hidden_size_per_layer_input > 0 {
-                let d_ple = meta.hidden_size_per_layer_input;
-                let total_ple_cols = meta.num_hidden_layers * d_ple;
-                (
-                    sess.alloc_buffer(max_step_tokens * total_ple_cols * 2)?,
-                    sess.alloc_buffer(max_step_tokens * total_ple_cols * 2)?,
-                    sess.alloc_buffer(max_step_tokens * d_ple * 2)?,
-                    sess.alloc_buffer(max_step_tokens * d_ple * 2)?,
-                    sess.alloc_buffer(max_step_tokens * hidden * 2)?,
-                    sess.alloc_zeroed(max_step_tokens * 4, stream)?,
-                )
-            } else {
-                (
-                    sess.alloc_buffer(0)?,
-                    sess.alloc_buffer(0)?,
-                    sess.alloc_buffer(0)?,
-                    sess.alloc_buffer(0)?,
-                    sess.alloc_buffer(0)?,
-                    sess.alloc_buffer(0)?,
-                )
-            };
-
-        // 7. Workspace sized for largest dequantized weight + Split-K + MoE dispatch.
-        let d_workspace = sess.alloc_buffer(ws_bytes)?;
 
         ops_mem::stream_sync(stream)?;
 

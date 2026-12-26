@@ -378,3 +378,41 @@ fn decode_frontier_respects_l2_state_tier_and_demotes_cleanly() {
     assert_eq!(s.unit_eviction_stats().unit_evictions, 0);
     let _ = CheckpointTier::Endpoint;
 }
+
+/// A conversation that pauses finds its state again, however many turns another one has meanwhile:
+/// of those only the newest is still needed.
+#[test]
+fn old_turns_of_a_busy_conversation_do_not_push_out_an_idle_one() {
+    let tok = dummy_tokenizer();
+    let kv = PagedKvPool::new(16_384, BLOCK, true);
+    let mut s = ContinuousScheduler::new(kv, ACTIVE_SLOTS, 4, 4096, 65_536, true, 0, 0, vec![EOS])
+        .with_hybrid_prefix_cache(PREFIX_START, 4)
+        .with_l2_state_cache(8)
+        .with_decode_frontier_checkpoints(true);
+    let text = |seed: usize, n: usize| -> Vec<i32> {
+        let word = |i: usize| ((i * 31) ^ (seed * 997)) % 58 + 1;
+        (0..n).map(|i| word(i) as i32).collect()
+    };
+    // A user's message and the start of the answer to it.
+    let message = |seed: usize, n: usize| [text(seed, n), vec![EOS], text(9, 7)].concat();
+    let ask = |s: &mut ContinuousScheduler, id: usize, prompt: &[i32], answer: &[i32]| {
+        let (r, mut rx) = make_req(id as u64, prompt.to_vec(), answer.len(), 0.0);
+        s.enqueue(r);
+        let _ = run_standard(s, &tok, answer);
+        rx.try_recv().expect("an answer").cached_tokens
+    };
+    let (mut idle, said) = (message(1, 3000), text(2, 40));
+    ask(&mut s, 1, &idle, &said);
+    // The busy one thinks before it says something, and only what it said comes back.
+    let mut busy = message(3, 6000);
+    for n in 0..20 {
+        let (thought, said) = (text(100 + n, 48), text(200 + n, 30));
+        let cached = ask(&mut s, 10 + n, &busy, &[thought, said.clone()].concat());
+        let new = if n == 0 { busy.len() } else { 180 };
+        assert!(busy.len() - cached <= new, "turn {n} found {cached}");
+        busy = [busy, said, vec![EOS], message(300 + n, 100)].concat();
+    }
+    idle = [idle, said, vec![EOS], message(4, 100)].concat();
+    let cached = ask(&mut s, 99, &idle, &[5]);
+    assert!(cached >= 2976, "the idle one found {cached} tokens");
+}

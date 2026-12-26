@@ -33,6 +33,15 @@ OnecatStatus onecat_gemm_fp16(OnecatSession sess,
                               const OnecatGemmFp16Desc* desc,
                               OnecatStream stream);
 
+// Has cuBLAS load the code that these products need. It loads it when a call
+// first needs some, and with CUDA_MODULE_LOADING=EAGER that call waits until
+// every GPU of the process is idle. In a pass with exchanges they never are:
+// ranks with nine rows wait here, while one with eight, which don't go through
+// cuBLAS, has gone on and spins in the next exchange until its watchdog ends it
+// (error 719). So every rank calls this once, before the first exchange.
+OnecatStatus onecat_gemm_fp16_load_code(OnecatSession sess,
+                                        OnecatStream stream);
+
 typedef struct OnecatGemmNvfp4Desc {
   const void* input;         // [M, K] FP16
   const void* weight_codes;  // Packed NVFP4 (layout specified below)

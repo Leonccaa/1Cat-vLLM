@@ -303,8 +303,11 @@ pub(crate) enum Commands {
         end_layer: usize,
         #[arg(long, default_value_t = 4)]
         tp: usize,
-        #[arg(long, default_value_t = 0, allow_hyphen_values = true)]
-        keep_non_layer_from: i32,
+        /// Source index whose non-layer tensors are kept (`-1` omits all non-layer tensors).
+        /// When omitted, stage 0 keeps `embed_tokens`, the final PP stage keeps `lm_head`/`norm`/
+        /// `mtp`/`dspark`, and intermediate stages keep none.
+        #[arg(long, allow_hyphen_values = true)]
+        keep_non_layer_from: Option<i32>,
     },
 
     /// Audit compiled SM70 CUDA library via `cuobjdump` for zero local/stack spill & register caps.

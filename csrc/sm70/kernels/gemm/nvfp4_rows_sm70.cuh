@@ -15,6 +15,7 @@ namespace onecat::sm70::dense_detail {
 OnecatStatus launch_nvfp4_rows(const uint8_t* codes, const uint8_t* scales,
                                float global_scale, const half* a_fp16,
                                const MultiOutPod& mo, half* out_k16,
+                               DirectPushMailbox mb, int32_t push_world,
                                bool fuse_silu_mul, int m, int n_out, int k,
                                cudaStream_t stream);
 

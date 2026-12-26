@@ -3,10 +3,13 @@
 // 1Cat-vLLM 2.0.0 — L0 Multi-Buffered Pinned Host Ring for Streaming H2D.
 #include "runtime/internal.hpp"
 
+#include <fcntl.h>
 #include <sys/mman.h>
+#include <sys/resource.h>
 #include <unistd.h>
 
 #include <algorithm>
+#include <cstring>
 #include <memory>
 #include <mutex>
 #include <new>
@@ -81,8 +84,13 @@ OnecatStatus onecat_pinned_ring_create(OnecatSession sess, uint32_t num_slots,
   impl->slots.resize(num_slots);
 
   for (uint32_t i = 0; i < num_slots; ++i) {
-    ONECAT_CUDA_CHECK(cudaHostAlloc(&impl->slots[i].host_ptr, slot_bytes,
-                                    cudaHostAllocDefault));
+    const cudaError_t alloc_err = cudaHostAlloc(
+        &impl->slots[i].host_ptr, slot_bytes, cudaHostAllocDefault);
+    if (alloc_err != cudaSuccess) {
+      return onecat::detail::check_cuda_pinned_alloc(
+          alloc_err, "onecat_pinned_ring_create",
+          slot_bytes * static_cast<size_t>(i + 1u));
+    }
     ONECAT_CUDA_CHECK(cudaEventCreateWithFlags(&impl->slots[i].done_event,
                                                cudaEventDisableTiming));
     impl->slots[i].in_flight = false;
@@ -221,7 +229,51 @@ void touch_pages(char* base, size_t bytes, size_t page) {
 }
 }  // namespace
 
+namespace {
+bool process_in_systemd_user_slice() noexcept {
+  const int fd = open("/proc/self/cgroup", O_RDONLY);
+  if (fd < 0) {
+    return false;
+  }
+  char buf[1024];
+  const ssize_t n = read(fd, buf, sizeof(buf) - 1);
+  close(fd);
+  if (n <= 0) {
+    return false;
+  }
+  buf[n] = '\0';
+  return std::strstr(buf, "user.slice") != nullptr ||
+         std::strstr(buf, "/user@") != nullptr;
+}
+}  // namespace
+
 namespace onecat::detail {
+OnecatStatus check_cuda_pinned_alloc(cudaError_t err, const char* op,
+                                     size_t requested_bytes) {
+  if (err == cudaSuccess) {
+    return ONECAT_OK;
+  }
+  struct rlimit rl{};
+  if (getrlimit(RLIMIT_MEMLOCK, &rl) == 0 && rl.rlim_cur != RLIM_INFINITY &&
+      (static_cast<uint64_t>(rl.rlim_cur) <
+           static_cast<uint64_t>(requested_bytes) ||
+       err == cudaErrorMemoryAllocation || err == cudaErrorOperatingSystem)) {
+    const double req_mib = static_cast<double>(requested_bytes) / (1024.0 * 1024.0);
+    const double soft_mib = static_cast<double>(rl.rlim_cur) / (1024.0 * 1024.0);
+    const char* fix_hint =
+        process_in_systemd_user_slice()
+            ? "running under a systemd user slice (unit-level LimitMEMLOCK=infinity is silently ignored without CAP_SYS_RESOURCE): raise the session/system limit via /etc/security/limits.d/ or DefaultLimitMEMLOCK=infinity in /etc/systemd/user.conf, restart user manager, and verify with `grep locked /proc/<pid>/limits`"
+            : "raise RLIMIT_MEMLOCK via `LimitMEMLOCK=infinity` (systemd system unit), `ulimit -l unlimited` (shell), or `docker run --ulimit memlock=-1` (Docker), and verify with `grep locked /proc/<pid>/limits`";
+    set_last_error(
+        "%s: pinned host allocation of %.1f MiB failed (%s: %s) because effective RLIMIT_MEMLOCK is %.1f MiB (%llu B); %s",
+        op, req_mib, cudaGetErrorName(err), cudaGetErrorString(err), soft_mib,
+        static_cast<unsigned long long>(rl.rlim_cur), fix_hint);
+    return (err == cudaErrorMemoryAllocation) ? ONECAT_ERR_OOM
+                                              : ONECAT_ERR_CUDA;
+  }
+  return check_cuda(err, op);
+}
+
 cudaError_t release_prefaulted(void* ptr, bool* ours) {
   size_t mapped = 0;
   {
@@ -281,7 +333,8 @@ extern "C" OnecatStatus onecat_pinned_alloc_prefault(int32_t device_id,
   }
   if (err != cudaSuccess) {
     (void)munmap(p, mapped);
-    return onecat::detail::check_cuda(err, "onecat_pinned_alloc_prefault");
+    return onecat::detail::check_cuda_pinned_alloc(
+        err, "onecat_pinned_alloc_prefault", mapped);
   }
   std::lock_guard<std::mutex> lock(g_prefaulted_mu);
   prefaulted_blocks()[p] = mapped;

@@ -73,6 +73,7 @@ pub(super) fn test_vision_meta() -> VisionModelMetadata {
         vision_end_token_id: 248054,
         image_token_id: 248056,
         image_break_token_id: -1,
+        max_wh_ratio: None,
     }
 }
 
@@ -696,6 +697,7 @@ fn test_deepseek_vl_uses_1d_rope_with_zero_mrope_delta() {
         vision_end_token_id: -1,
         image_token_id: 129_264,
         image_break_token_id: -1,
+        max_wh_ratio: None,
     };
     let text = format!("Describe:{VISION_PLACEHOLDER}Left or right?");
     let img_wide = RgbImage::solid(840, 420, [255, 0, 0]).unwrap();
@@ -764,6 +766,7 @@ fn test_mistral5_pixtral_2d_grid_and_unlimited_images() {
         vision_end_token_id: 13,
         image_token_id: 10,
         image_break_token_id: 12,
+        max_wh_ratio: None,
     };
     let bounds = VisionPixelBounds::default();
     let tok = |seg: &str| Ok(seg.bytes().map(i32::from).collect());

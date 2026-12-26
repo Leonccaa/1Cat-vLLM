@@ -104,22 +104,23 @@ impl DeepseekV41Rank {
         let ws_ptr = DeviceMutPtr::from_buf(&self.d_workspace);
         let ws_bytes = self.d_workspace.len();
 
-        let used_tp8_mp = if (1..=8).contains(&count)
-            && let Some(c) = tp_comm.filter(|c| c.world_size() == 8 && c.has_nvlink_p2p())
-            && let LinearWeight::Fp8 {
-                codes,
-                scales,
-                layout: OnecatQuantLayout::ONECAT_LAYOUT_FP8_QPN8,
-                block_n,
-                block_k,
-                n,
-                k,
-            } = dspark.main_proj
-            && (n & 255) == 0
-            && (n >> 8) <= 20
-            && (k & 1023) == 0
+        let used_tp8_mp = if let Some(c) = tp_comm.filter(|c| {
+            c.has_nvlink_p2p()
+                && ((c.world_size() == 8 && (1..=8).contains(&count))
+                    || (c.world_size() == 4 && (1..=16).contains(&count)))
+        }) && let LinearWeight::Fp8 {
+            codes,
+            scales,
+            layout: OnecatQuantLayout::ONECAT_LAYOUT_FP8_QPN8,
+            block_n,
+            block_k,
+            n,
+            k,
+        } = dspark.main_proj
             && (block_n & 31) == 0
             && (block_k & 15) == 0
+            && ((c.world_size() == 8 && (n & 255) == 0 && (n >> 8) <= 20 && (k & 1023) == 0)
+                || (c.world_size() == 4 && (n & 127) == 0 && (n >> 7) <= 40 && (k & 511) == 0))
         {
             ops_linear::dense_fp8_qpn8_tp8_sharded_ag_m8(
                 sess,

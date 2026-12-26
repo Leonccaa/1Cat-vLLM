@@ -1273,7 +1273,8 @@ extern "C" OnecatStatus onecat_moe_mxfp4_qpn_forward_sg4_planned_fp32(
       (w2_part_out_fp32 == nullptr && desc->output_fp32 != nullptr);
   const int max_m = direct_out ? 48 : 24;
   const int max_s = direct_out ? 288 : 144;
-  if (M > max_m || S <= 0 || S > max_s || H != 5120 || I != 288 || E <= 0) {
+  if (M > max_m || S <= 0 || S > max_s || H != 5120 ||
+      (I != 288 && I != 576) || E <= 0) {
     onecat::detail::set_last_error(
         "onecat_moe_mxfp4_qpn_forward_sg4_planned_fp32: unsupported M/S/H/I");
     return ONECAT_ERR_UNSUPPORTED;
@@ -1346,84 +1347,98 @@ extern "C" OnecatStatus onecat_moe_mxfp4_qpn_forward_sg4_planned_fp32(
     if (st != ONECAT_OK) return st;
   }
 
-  if (direct_out) {
-    if (desc->shared_done_event != nullptr) {
-      st = onecat_stream_wait_event(stream, desc->shared_done_event);
-      if (st != ONECAT_OK) return st;
+  auto launch_w2 = [&]<int KD>() -> OnecatStatus {
+    if (direct_out) {
+      if (desc->shared_done_event != nullptr) {
+        OnecatStatus wst =
+            onecat_stream_wait_event(stream, desc->shared_done_event);
+        if (wst != ONECAT_OK) return wst;
+      }
+      const auto* shared_fp16 = static_cast<const half*>(desc->shared_out_fp16);
+      const unsigned w2_blocks = static_cast<unsigned>(H >> 5);
+      if (M <= 8 && S <= 64) {
+        moe_qpn_w2_route_zb_kernel<KD, 12, 8, 64>
+            <<<w2_blocks, 384, 0, cu_stream>>>(
+                w2c, w2s, desc->w2_gscales, act_slots, pre_perm, pre_gids,
+                pre_goff, shared_fp16, desc->output_fp32, H, top_k, ngroups_max,
+                M);
+        return check_kernel_launch("moe_qpn_w2_route_zb_kernel<12,8,64>(planned)");
+      }
+      if (M <= 12 && S <= 96) {
+        moe_qpn_w2_route_zb_kernel<KD, 12, 16, 96>
+            <<<w2_blocks, 384, 0, cu_stream>>>(
+                w2c, w2s, desc->w2_gscales, act_slots, pre_perm, pre_gids,
+                pre_goff, shared_fp16, desc->output_fp32, H, top_k, ngroups_max,
+                M);
+        return check_kernel_launch("moe_qpn_w2_route_zb_kernel<12,16,96>(planned)");
+      }
+      if (M <= 16 && S <= 96) {
+        moe_qpn_w2_route_zb_kernel<KD, 16, 16, 96>
+            <<<w2_blocks, 512, 0, cu_stream>>>(
+                w2c, w2s, desc->w2_gscales, act_slots, pre_perm, pre_gids,
+                pre_goff, shared_fp16, desc->output_fp32, H, top_k, ngroups_max,
+                M);
+        return check_kernel_launch("moe_qpn_w2_route_zb_kernel<16,16,96>(planned)");
+      }
+      if (M <= 32 && S <= 192) {
+        moe_qpn_w2_route_zb_kernel<KD, 16, 32, 192>
+            <<<w2_blocks, 512, 0, cu_stream>>>(
+                w2c, w2s, desc->w2_gscales, act_slots, pre_perm, pre_gids,
+                pre_goff, shared_fp16, desc->output_fp32, H, top_k, ngroups_max,
+                M);
+        return check_kernel_launch("moe_qpn_w2_route_zb_kernel<16,32,192>(planned)");
+      }
+      moe_qpn_w2_route_zb_kernel<KD, 16, 64, 384>
+          <<<w2_blocks, 512, 0, cu_stream>>>(
+              w2c, w2s, desc->w2_gscales, act_slots, pre_perm, pre_gids,
+              pre_goff, shared_fp16, desc->output_fp32, H, top_k, ngroups_max,
+              M);
+      return check_kernel_launch("moe_qpn_w2_route_zb_kernel<16,64,384>(planned)");
     }
-    const auto* shared_fp16 = static_cast<const half*>(desc->shared_out_fp16);
-    const unsigned w2_blocks = static_cast<unsigned>(H >> 5);
-    if (M <= 8 && S <= 64) {
-      moe_qpn_w2_route_zb_kernel<288, 12, 8, 64><<<w2_blocks, 384, 0, cu_stream>>>(
-          w2c, w2s, desc->w2_gscales, act_slots, pre_perm, pre_gids, pre_goff,
-          shared_fp16, desc->output_fp32, H, top_k, ngroups_max, M);
-      return check_kernel_launch("moe_qpn_w2_route_zb_kernel<12,8,64>(planned)");
-    }
-    if (M <= 12 && S <= 96) {
-      moe_qpn_w2_route_zb_kernel<288, 12, 16, 96><<<w2_blocks, 384, 0, cu_stream>>>(
-          w2c, w2s, desc->w2_gscales, act_slots, pre_perm, pre_gids, pre_goff,
-          shared_fp16, desc->output_fp32, H, top_k, ngroups_max, M);
-      return check_kernel_launch("moe_qpn_w2_route_zb_kernel<12,16,96>(planned)");
-    }
-    if (M <= 16 && S <= 96) {
-      moe_qpn_w2_route_zb_kernel<288, 16, 16, 96><<<w2_blocks, 512, 0, cu_stream>>>(
-          w2c, w2s, desc->w2_gscales, act_slots, pre_perm, pre_gids, pre_goff,
-          shared_fp16, desc->output_fp32, H, top_k, ngroups_max, M);
-      return check_kernel_launch("moe_qpn_w2_route_zb_kernel<16,16,96>(planned)");
-    }
-    if (M <= 32 && S <= 192) {
-      moe_qpn_w2_route_zb_kernel<288, 16, 32, 192><<<w2_blocks, 512, 0, cu_stream>>>(
-          w2c, w2s, desc->w2_gscales, act_slots, pre_perm, pre_gids, pre_goff,
-          shared_fp16, desc->output_fp32, H, top_k, ngroups_max, M);
-      return check_kernel_launch("moe_qpn_w2_route_zb_kernel<16,32,192>(planned)");
-    }
-    moe_qpn_w2_route_zb_kernel<288, 16, 64, 384><<<w2_blocks, 512, 0, cu_stream>>>(
-        w2c, w2s, desc->w2_gscales, act_slots, pre_perm, pre_gids, pre_goff,
-        shared_fp16, desc->output_fp32, H, top_k, ngroups_max, M);
-    return check_kernel_launch("moe_qpn_w2_route_zb_kernel<16,64,384>(planned)");
-  }
 
-  const dim3 grid_w2(static_cast<unsigned>(H >> 5), 4u);
-  if (M <= 8 && S <= 64) {
-    moe_qpn_w2_sg_w3_lowreg_kernel<4, 8, 64><<<grid_w2, 96, 0, cu_stream>>>(
-        w2c, w2s, desc->w2_gscales, act_slots, pre_perm, pre_gids, pre_goff,
-        w2_part_out_fp32, H, top_k, ngroups_max, M);
-    return check_kernel_launch("moe_qpn_w2_sg_w3_lowreg_kernel<4,8,64>(planned)");
-  }
-  if (M <= 16 && S <= 96) {
-    static std::atomic<uint32_t> w2p_m16_carve{0u};
+    const dim3 grid_w2(static_cast<unsigned>(H >> 5), 4u);
+    if (M <= 8 && S <= 64) {
+      moe_qpn_w2_sg_w3_lowreg_kernel<KD, 4, 8, 64>
+          <<<grid_w2, 96, 0, cu_stream>>>(
+              w2c, w2s, desc->w2_gscales, act_slots, pre_perm, pre_gids,
+              pre_goff, w2_part_out_fp32, H, top_k, ngroups_max, M);
+      return check_kernel_launch("moe_qpn_w2_sg_w3_lowreg_kernel<4,8,64>(planned)");
+    }
     int cur_dev = 0;
     (void)cudaGetDevice(&cur_dev);
     const uint32_t dbit =
         (cur_dev >= 0 && cur_dev < 32) ? (1u << cur_dev) : 0u;
+    if (M <= 16 && S <= 96) {
+      static std::atomic<uint32_t> w2p_m16_carve{0u};
+      if (dbit == 0u ||
+          (w2p_m16_carve.load(std::memory_order_relaxed) & dbit) == 0u) {
+        (void)cudaFuncSetAttribute(
+            moe_qpn_w2_sg_w3_lowreg_kernel<KD, 4, 16, 96>,
+            cudaFuncAttributePreferredSharedMemoryCarveout,
+            cudaSharedmemCarveoutMaxShared);
+        if (dbit != 0u) w2p_m16_carve.fetch_or(dbit, std::memory_order_relaxed);
+      }
+      moe_qpn_w2_sg_w3_lowreg_kernel<KD, 4, 16, 96>
+          <<<grid_w2, 96, 0, cu_stream>>>(
+              w2c, w2s, desc->w2_gscales, act_slots, pre_perm, pre_gids,
+              pre_goff, w2_part_out_fp32, H, top_k, ngroups_max, M);
+      return check_kernel_launch("moe_qpn_w2_sg_w3_lowreg_kernel<4,16,96>(planned)");
+    }
+    static std::atomic<uint32_t> w2p_m24_carve{0u};
     if (dbit == 0u ||
-        (w2p_m16_carve.load(std::memory_order_relaxed) & dbit) == 0u) {
+        (w2p_m24_carve.load(std::memory_order_relaxed) & dbit) == 0u) {
       (void)cudaFuncSetAttribute(
-          moe_qpn_w2_sg_w3_lowreg_kernel<4, 16, 96>,
+          moe_qpn_w2_sg_w3_lowreg_kernel<KD, 4, 24, 144>,
           cudaFuncAttributePreferredSharedMemoryCarveout,
           cudaSharedmemCarveoutMaxShared);
-      if (dbit != 0u) w2p_m16_carve.fetch_or(dbit, std::memory_order_relaxed);
+      if (dbit != 0u) w2p_m24_carve.fetch_or(dbit, std::memory_order_relaxed);
     }
-    moe_qpn_w2_sg_w3_lowreg_kernel<4, 16, 96><<<grid_w2, 96, 0, cu_stream>>>(
-        w2c, w2s, desc->w2_gscales, act_slots, pre_perm, pre_gids, pre_goff,
-        w2_part_out_fp32, H, top_k, ngroups_max, M);
-    return check_kernel_launch("moe_qpn_w2_sg_w3_lowreg_kernel<4,16,96>(planned)");
-  }
-  static std::atomic<uint32_t> w2p_m24_carve{0u};
-  int cur_dev = 0;
-  (void)cudaGetDevice(&cur_dev);
-  const uint32_t dbit =
-      (cur_dev >= 0 && cur_dev < 32) ? (1u << cur_dev) : 0u;
-  if (dbit == 0u ||
-      (w2p_m24_carve.load(std::memory_order_relaxed) & dbit) == 0u) {
-    (void)cudaFuncSetAttribute(
-        moe_qpn_w2_sg_w3_lowreg_kernel<4, 24, 144>,
-        cudaFuncAttributePreferredSharedMemoryCarveout,
-        cudaSharedmemCarveoutMaxShared);
-    if (dbit != 0u) w2p_m24_carve.fetch_or(dbit, std::memory_order_relaxed);
-  }
-  moe_qpn_w2_sg_w3_lowreg_kernel<4, 24, 144><<<grid_w2, 96, 0, cu_stream>>>(
-      w2c, w2s, desc->w2_gscales, act_slots, pre_perm, pre_gids, pre_goff,
-      w2_part_out_fp32, H, top_k, ngroups_max, M);
-  return check_kernel_launch("moe_qpn_w2_sg_w3_lowreg_kernel<4,24,144>(planned)");
+    moe_qpn_w2_sg_w3_lowreg_kernel<KD, 4, 24, 144>
+        <<<grid_w2, 96, 0, cu_stream>>>(
+            w2c, w2s, desc->w2_gscales, act_slots, pre_perm, pre_gids, pre_goff,
+            w2_part_out_fp32, H, top_k, ngroups_max, M);
+    return check_kernel_launch("moe_qpn_w2_sg_w3_lowreg_kernel<4,24,144>(planned)");
+  };
+  return (I == 288) ? launch_w2.template operator()<288>()
+                    : launch_w2.template operator()<576>();
 }

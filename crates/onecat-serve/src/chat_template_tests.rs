@@ -16,21 +16,24 @@ fn test_jinja2_custom_template_with_tools_and_thinking() {
         "<BOS>",
         "<EOS>",
         TemplateFamily::QwenChatMl,
-    );
+    )
+    .unwrap();
     assert!(renderer.has_hf_template());
 
     let msgs = vec![TemplateMessage::simple("user", "What is the weather?")];
     let tools = vec![json!({"type": "function", "function": {"name": "get_weather"}})];
-    let rendered = renderer.render(
-        &msgs,
-        &RenderOptions {
-            add_generation_prompt: true,
-            enable_thinking: Some(true),
-            reasoning_effort: None,
-            tools: Some(&tools),
-            extra_kwargs: None,
-        },
-    );
+    let rendered = renderer
+        .render(
+            &msgs,
+            &RenderOptions {
+                add_generation_prompt: true,
+                enable_thinking: Some(true),
+                reasoning_effort: None,
+                tools: Some(&tools),
+                extra_kwargs: None,
+            },
+        )
+        .unwrap();
     assert_eq!(
         rendered.text,
         "<BOS>[user]What is the weather?[TOOLS:1][AST]<think>\n"
@@ -39,28 +42,26 @@ fn test_jinja2_custom_template_with_tools_and_thinking() {
 }
 
 #[test]
-fn test_builtin_qwen_fallback_and_tools() {
-    let renderer = ChatTemplateRenderer::from_template_str(
-        Some("{{ undefined_fn() }}"),
-        "",
-        "",
-        TemplateFamily::QwenChatMl,
-    );
+fn test_builtin_qwen_template_and_tools() {
+    let renderer =
+        ChatTemplateRenderer::from_template_str(None, "", "", TemplateFamily::QwenChatMl).unwrap();
     let msgs = vec![
         TemplateMessage::simple("system", "Be brief."),
         TemplateMessage::simple("user", "Hi"),
     ];
     let tools = vec![json!({"type": "function", "function": {"name": "ping"}})];
-    let out = renderer.render(
-        &msgs,
-        &RenderOptions {
-            add_generation_prompt: true,
-            enable_thinking: Some(false),
-            reasoning_effort: None,
-            tools: Some(&tools),
-            extra_kwargs: None,
-        },
-    );
+    let out = renderer
+        .render(
+            &msgs,
+            &RenderOptions {
+                add_generation_prompt: true,
+                enable_thinking: Some(false),
+                reasoning_effort: None,
+                tools: Some(&tools),
+                extra_kwargs: None,
+            },
+        )
+        .unwrap();
     assert!(out.text.contains("<|im_start|>system\nBe brief."));
     assert!(out.text.contains("# Tools"));
     assert!(out.text.contains("<tools>"));
@@ -75,7 +76,7 @@ fn test_builtin_qwen_fallback_and_tools() {
 #[test]
 fn test_builtin_deepseek_v41_and_multimodal_extract() {
     let renderer =
-        ChatTemplateRenderer::from_template_str(None, "", "", TemplateFamily::DeepSeekV41);
+        ChatTemplateRenderer::from_template_str(None, "", "", TemplateFamily::DeepSeekV41).unwrap();
     let raw_content = json!([
         {"type": "text", "text": "Describe: "},
         {"type": "image_url", "image_url": {"url": "data:image/png;base64,iVBORw0="}}
@@ -88,16 +89,18 @@ fn test_builtin_deepseek_v41_and_multimodal_extract() {
 
     let mut msg = TemplateMessage::simple("user", text);
     msg.images = images;
-    let out = renderer.render(
-        &[msg],
-        &RenderOptions {
-            add_generation_prompt: true,
-            enable_thinking: Some(true),
-            reasoning_effort: None,
-            tools: None,
-            extra_kwargs: None,
-        },
-    );
+    let out = renderer
+        .render(
+            &[msg],
+            &RenderOptions {
+                add_generation_prompt: true,
+                enable_thinking: Some(true),
+                reasoning_effort: None,
+                tools: None,
+                extra_kwargs: None,
+            },
+        )
+        .unwrap();
     assert!(out.text.starts_with("<｜begin▁of▁sentence｜>"));
     assert!(out.text.contains("Reasoning Effort: 75"));
     assert!(out.text.ends_with("<｜Assistant｜><think>"));
@@ -108,7 +111,7 @@ fn test_builtin_deepseek_v41_and_multimodal_extract() {
 #[test]
 fn test_deepseek_v41_renders_reasoning_dsml_tool_calls_consecutive_tools_and_system() {
     let renderer =
-        ChatTemplateRenderer::from_template_str(None, "", "", TemplateFamily::DeepSeekV41);
+        ChatTemplateRenderer::from_template_str(None, "", "", TemplateFamily::DeepSeekV41).unwrap();
     let tools = vec![json!({
         "type": "function",
         "function": {
@@ -154,15 +157,17 @@ fn test_deepseek_v41_renders_reasoning_dsml_tool_calls_consecutive_tools_and_sys
         tool2,
         tool1,
     ];
-    let out_chat = renderer.render(
-        &msgs,
-        &RenderOptions {
-            add_generation_prompt: true,
-            enable_thinking: Some(false),
-            tools: Some(&tools),
-            ..RenderOptions::default()
-        },
-    );
+    let out_chat = renderer
+        .render(
+            &msgs,
+            &RenderOptions {
+                add_generation_prompt: true,
+                enable_thinking: Some(false),
+                tools: Some(&tools),
+                ..RenderOptions::default()
+            },
+        )
+        .unwrap();
     assert!(out_chat.text.contains("<｜System｜>Primary rules."));
     assert!(out_chat.text.contains("## Tools"));
     assert!(out_chat.text.contains("<｜DSML｜ calls>"));
@@ -200,16 +205,18 @@ fn test_deepseek_v41_renders_reasoning_dsml_tool_calls_consecutive_tools_and_sys
     assert!(!out_chat.implicit_thinking);
 
     // Thinking mode preserves reasoning across tool turns and emits `Reasoning Effort` + `<think>`.
-    let out_think = renderer.render(
-        &msgs,
-        &RenderOptions {
-            add_generation_prompt: true,
-            enable_thinking: Some(true),
-            reasoning_effort: Some("max"),
-            tools: Some(&tools),
-            ..RenderOptions::default()
-        },
-    );
+    let out_think = renderer
+        .render(
+            &msgs,
+            &RenderOptions {
+                add_generation_prompt: true,
+                enable_thinking: Some(true),
+                reasoning_effort: Some("max"),
+                tools: Some(&tools),
+                ..RenderOptions::default()
+            },
+        )
+        .unwrap();
     assert!(out_think.text.contains("Reasoning Effort: 100"));
     assert!(
         out_think
@@ -266,21 +273,23 @@ fn test_deepseek_v32_template_and_family_priority_over_alias() {
     );
 
     let renderer =
-        ChatTemplateRenderer::from_template_str(None, "", "", TemplateFamily::DeepSeekV32);
+        ChatTemplateRenderer::from_template_str(None, "", "", TemplateFamily::DeepSeekV32).unwrap();
     let tools = vec![json!({"type": "function", "function": {"name": "Read"}})];
     let msgs = vec![
         TemplateMessage::simple("user", "Read /tmp/app.txt"),
         TemplateMessage::simple("tool", "BUILD_TAG=NEBULA-123456"),
     ];
-    let out = renderer.render(
-        &msgs,
-        &RenderOptions {
-            add_generation_prompt: true,
-            enable_thinking: Some(false),
-            tools: Some(&tools),
-            ..RenderOptions::default()
-        },
-    );
+    let out = renderer
+        .render(
+            &msgs,
+            &RenderOptions {
+                add_generation_prompt: true,
+                enable_thinking: Some(false),
+                tools: Some(&tools),
+                ..RenderOptions::default()
+            },
+        )
+        .unwrap();
     assert!(out.text.contains("<｜DSML｜function_calls>"));
     assert!(out.text.contains(
         "<｜DSML｜function_results><｜DSML｜result>BUILD_TAG=NEBULA-123456</｜DSML｜result></｜DSML｜function_results>"
@@ -320,7 +329,7 @@ fn test_detect_implicit_thinking_anchors_and_llama3() {
 }
 
 #[test]
-fn test_qwen4_implicit_think_detection_and_fallback() {
+fn test_qwen4_implicit_think_detection() {
     // Prompt ending with `<think>\n` enables implicit thinking.
     assert!(detect_implicit_thinking(
         "<|im_start|>user\nHi<|im_end|>\n<|im_start|>assistant\n<think>\n"
@@ -329,25 +338,6 @@ fn test_qwen4_implicit_think_detection_and_fallback() {
     assert!(!detect_implicit_thinking(
         "<|im_start|>user\nExplain <think> tag<|im_end|>\n<|im_start|>assistant\n"
     ));
-    // HF template containing `<think>` that falls back to built-in QwenChatMl preserves default `<think>\n`.
-    let renderer = ChatTemplateRenderer::from_template_str(
-        Some("{{ unsupported_python_fn() }}<think>\n"),
-        "",
-        "",
-        TemplateFamily::QwenChatMl,
-    );
-    let rendered = renderer.render(
-        &[TemplateMessage::simple("user", "2+2?")],
-        &RenderOptions {
-            add_generation_prompt: true,
-            enable_thinking: None,
-            reasoning_effort: None,
-            tools: None,
-            extra_kwargs: None,
-        },
-    );
-    assert!(rendered.text.trim_end().ends_with("<think>"));
-    assert!(rendered.implicit_thinking);
 }
 
 #[test]
@@ -360,48 +350,55 @@ fn test_qwen4_official_chat_encoder_parity() {
         TemplateFamily::detect("qwen3_moe", "qwen3.8-27b"),
         TemplateFamily::QwenChatMl
     );
-    let renderer = ChatTemplateRenderer::from_template_str(None, "", "", TemplateFamily::Qwen4);
+    let renderer =
+        ChatTemplateRenderer::from_template_str(None, "", "", TemplateFamily::Qwen4).unwrap();
     let hi = vec![TemplateMessage::simple("user", "Hi")];
 
-    let on = renderer.render(
-        &hi,
-        &RenderOptions {
-            add_generation_prompt: true,
-            enable_thinking: Some(true),
-            ..RenderOptions::default()
-        },
-    );
+    let on = renderer
+        .render(
+            &hi,
+            &RenderOptions {
+                add_generation_prompt: true,
+                enable_thinking: Some(true),
+                ..RenderOptions::default()
+            },
+        )
+        .unwrap();
     assert_eq!(
         on.text,
         "<|im_start|>system\nReasoning effort is set to high.<|im_end|>\n<|im_start|>user\nHi<|im_end|>\n<|im_start|>assistant\n<think>"
     );
     assert!(on.implicit_thinking);
 
-    let off = renderer.render(
-        &hi,
-        &RenderOptions {
-            add_generation_prompt: true,
-            enable_thinking: Some(false),
-            ..RenderOptions::default()
-        },
-    );
+    let off = renderer
+        .render(
+            &hi,
+            &RenderOptions {
+                add_generation_prompt: true,
+                enable_thinking: Some(false),
+                ..RenderOptions::default()
+            },
+        )
+        .unwrap();
     assert_eq!(
         off.text,
         "<|im_start|>system\nReasoning effort is set to off.<|im_end|>\n<|im_start|>user\nHi<|im_end|>\n<|im_start|>assistant\n<think></think>"
     );
     assert!(!off.implicit_thinking);
 
-    let low = renderer.render(
-        &[
-            TemplateMessage::simple("developer", "Be concise."),
-            TemplateMessage::simple("user", "Hi"),
-        ],
-        &RenderOptions {
-            add_generation_prompt: true,
-            reasoning_effort: Some("low"),
-            ..RenderOptions::default()
-        },
-    );
+    let low = renderer
+        .render(
+            &[
+                TemplateMessage::simple("developer", "Be concise."),
+                TemplateMessage::simple("user", "Hi"),
+            ],
+            &RenderOptions {
+                add_generation_prompt: true,
+                reasoning_effort: Some("low"),
+                ..RenderOptions::default()
+            },
+        )
+        .unwrap();
     assert_eq!(
         low.text,
         "<|im_start|>system\nReasoning effort is set to low.<|im_end|>\n<|im_start|>system\nBe concise.<|im_end|>\n<|im_start|>user\nHi<|im_end|>\n<|im_start|>assistant\n<think>"
@@ -421,15 +418,17 @@ fn test_qwen4_official_chat_encoder_parity() {
     }]);
     let mut tool_msg = TemplateMessage::simple("tool", "Sunny 22C");
     tool_msg.tool_call_id = Some("c1".to_string());
-    let multi = renderer.render(
-        &[TemplateMessage::simple("user", "Weather?"), asst, tool_msg],
-        &RenderOptions {
-            add_generation_prompt: true,
-            enable_thinking: Some(true),
-            tools: Some(&tools),
-            ..RenderOptions::default()
-        },
-    );
+    let multi = renderer
+        .render(
+            &[TemplateMessage::simple("user", "Weather?"), asst, tool_msg],
+            &RenderOptions {
+                add_generation_prompt: true,
+                enable_thinking: Some(true),
+                tools: Some(&tools),
+                ..RenderOptions::default()
+            },
+        )
+        .unwrap();
     assert!(
         multi
             .text
@@ -445,7 +444,8 @@ fn test_qwen4_official_chat_encoder_parity() {
 
 #[test]
 fn test_qwen4_reordered_tool_media_matches_rendered_placeholder_order() {
-    let renderer = ChatTemplateRenderer::from_template_str(None, "", "", TemplateFamily::Qwen4);
+    let renderer =
+        ChatTemplateRenderer::from_template_str(None, "", "", TemplateFamily::Qwen4).unwrap();
     let mut asst = TemplateMessage::simple("assistant", "");
     asst.tool_calls = Some(vec![
         TemplateToolCall {
@@ -485,7 +485,7 @@ fn test_qwen4_reordered_tool_media_matches_rendered_placeholder_order() {
         tool_b,
         tool_a,
     ];
-    let rendered = renderer.render(&msgs, &RenderOptions::default());
+    let rendered = renderer.render(&msgs, &RenderOptions::default()).unwrap();
     let pos_a = rendered.text.find("A:").expect("A rendered");
     let pos_b = rendered.text.find("B:").expect("B rendered");
     assert!(
@@ -511,22 +511,21 @@ fn test_builtin_gemma4_template_fallback() {
         TemplateFamily::detect("gemma4", "gemma-4-E2B-it"),
         TemplateFamily::Gemma4
     );
-    let renderer = ChatTemplateRenderer::from_template_str(
-        Some("{{ unsupported_namespace() }}"),
-        "<bos>",
-        "<eos>",
-        TemplateFamily::Gemma4,
-    );
-    let out = renderer.render(
-        &[TemplateMessage::simple("user", "What is 15 * 14?")],
-        &RenderOptions {
-            add_generation_prompt: true,
-            enable_thinking: Some(true),
-            reasoning_effort: None,
-            tools: None,
-            extra_kwargs: None,
-        },
-    );
+    let renderer =
+        ChatTemplateRenderer::from_template_str(None, "<bos>", "<eos>", TemplateFamily::Gemma4)
+            .unwrap();
+    let out = renderer
+        .render(
+            &[TemplateMessage::simple("user", "What is 15 * 14?")],
+            &RenderOptions {
+                add_generation_prompt: true,
+                enable_thinking: Some(true),
+                reasoning_effort: None,
+                tools: None,
+                extra_kwargs: None,
+            },
+        )
+        .unwrap();
     assert!(
         out.text
             .starts_with("<bos><|turn>system\n<|think|>\n<turn|>\n")
@@ -538,21 +537,24 @@ fn test_builtin_gemma4_template_fallback() {
 
 #[test]
 fn hf_generation_spans_preserve_literals_and_request_local_values() {
-    let tpl = r#"{{ "{% generation %}" }}: {%- generation -%}
+    let tpl = r#"{% if reasoning_effort == 'none' %}{% endif %}{{ "{% generation %}" }}: {%- generation -%}
         {{ messages[0].content }}:{{ reasoning_effort }}
     {%- endgeneration -%}!"#;
     let renderer =
-        ChatTemplateRenderer::from_template_str(Some(tpl), "", "", TemplateFamily::Inkling2);
+        ChatTemplateRenderer::from_template_str(Some(tpl), "", "", TemplateFamily::Inkling2)
+            .unwrap();
     assert!(renderer.has_hf_template());
     for (text, enabled, expected) in [("first", false, "none"), ("second", true, "high")] {
-        let rendered = renderer.render(
-            &[TemplateMessage::simple("user", text)],
-            &RenderOptions {
-                enable_thinking: Some(enabled),
-                reasoning_effort: Some("high"),
-                ..Default::default()
-            },
-        );
+        let rendered = renderer
+            .render(
+                &[TemplateMessage::simple("user", text)],
+                &RenderOptions {
+                    enable_thinking: Some(enabled),
+                    reasoning_effort: Some("high"),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
         assert_eq!(
             rendered.text,
             format!("{{% generation %}}:{text}:{expected}!")
@@ -564,7 +566,7 @@ fn hf_generation_spans_preserve_literals_and_request_local_values() {
         "",
         TemplateFamily::Inkling2,
     );
-    assert!(!bad.has_hf_template());
+    assert!(bad.err().unwrap().contains("does not compile"));
 }
 
 #[test]
@@ -636,18 +638,21 @@ fn rsi0077_flash_next_official_jinja_renders_natively_without_qwen4_fallback() {
         "",
         "<|im_end|>",
         TemplateFamily::Qwen4,
-    );
+    )
+    .unwrap();
     assert!(renderer.has_hf_template());
 
     let msgs = vec![TemplateMessage::simple("user", "仅原样输出代号 青桐QJ72")];
-    let off = renderer.render(
-        &msgs,
-        &RenderOptions {
-            add_generation_prompt: true,
-            enable_thinking: Some(false),
-            ..RenderOptions::default()
-        },
-    );
+    let off = renderer
+        .render(
+            &msgs,
+            &RenderOptions {
+                add_generation_prompt: true,
+                enable_thinking: Some(false),
+                ..RenderOptions::default()
+            },
+        )
+        .unwrap();
     // Must render official Flash-Next prompt verbatim (NOT Qwen4 fallback's
     // `Reasoning effort is set to off.` + `<think></think>` missing `\n\n`).
     assert_eq!(
@@ -657,14 +662,16 @@ fn rsi0077_flash_next_official_jinja_renders_natively_without_qwen4_fallback() {
     assert!(!off.text.contains("Reasoning effort is set to off."));
     assert!(!off.implicit_thinking);
 
-    let on = renderer.render(
-        &msgs,
-        &RenderOptions {
-            add_generation_prompt: true,
-            enable_thinking: None,
-            ..RenderOptions::default()
-        },
-    );
+    let on = renderer
+        .render(
+            &msgs,
+            &RenderOptions {
+                add_generation_prompt: true,
+                enable_thinking: None,
+                ..RenderOptions::default()
+            },
+        )
+        .unwrap();
     assert!(
         on.text
             .starts_with("<|im_start|>system\nReasoning effort is set to xhigh.<|im_end|>\n")
@@ -684,14 +691,16 @@ fn rsi0077_flash_next_official_jinja_renders_natively_without_qwen4_fallback() {
         },
     }]);
     let tool = TemplateMessage::simple("tool", "ok");
-    let multi = renderer.render(
-        &[TemplateMessage::simple("user", "Go"), asst, tool],
-        &RenderOptions {
-            add_generation_prompt: true,
-            enable_thinking: Some(false),
-            ..RenderOptions::default()
-        },
-    );
+    let multi = renderer
+        .render(
+            &[TemplateMessage::simple("user", "Go"), asst, tool],
+            &RenderOptions {
+                add_generation_prompt: true,
+                enable_thinking: Some(false),
+                ..RenderOptions::default()
+            },
+        )
+        .unwrap();
     assert!(multi.text.contains("<parameter=key>\nQJ72\n</parameter>\n"));
     assert!(
         multi
@@ -709,83 +718,38 @@ fn rsi0077_flash_next_official_jinja_renders_natively_without_qwen4_fallback() {
 fn pycompat_methods_handle_str_and_map_and_reject_unknown_methods() {
     let tpl = "{{ s.strip() }}|{{ s.lstrip(' ').rstrip('!') }}|{{ s.startswith(('  he', 'no')) }}|{{ s.endswith('ld!') }}|{{ 'a,b,c'.split(',', 1)|join(';') }}|{{ 'foo bar'.replace('bar', 'baz') }}|{{ 'Hi'.lower() }}|{{ 'Hi'.upper() }}|{{ 'ababa'.find('ba') }}|{{ 'ababa'.rfind('ba') }}|{{ d.get('k', 'def') }}|{{ d.get('missing', 'fallback') }}";
     let renderer =
-        ChatTemplateRenderer::from_template_str(Some(tpl), "", "", TemplateFamily::QwenChatMl);
+        ChatTemplateRenderer::from_template_str(Some(tpl), "", "", TemplateFamily::QwenChatMl)
+            .unwrap();
     let mut extra = Map::new();
     extra.insert("s".to_string(), json!("  hello world!"));
     extra.insert("d".to_string(), json!({"k": "v"}));
-    let out = renderer.render(
-        &[TemplateMessage::simple("user", "x")],
-        &RenderOptions {
-            extra_kwargs: Some(&extra),
-            ..RenderOptions::default()
-        },
-    );
+    let out = renderer
+        .render(
+            &[TemplateMessage::simple("user", "x")],
+            &RenderOptions {
+                extra_kwargs: Some(&extra),
+                ..RenderOptions::default()
+            },
+        )
+        .unwrap();
     assert_eq!(
         out.text,
         "hello world!|hello world|True|True|a;b,c|foo baz|hi|HI|1|3|v|fallback"
     );
 
-    // Unknown method must still error & fall back cleanly (never silently swallow).
+    // An unknown method is an error, never silently swallowed and never another template.
     let bad_method = ChatTemplateRenderer::from_template_str(
         Some("{{ messages[0].content.nonexistent_py_method() }}"),
         "",
         "",
         TemplateFamily::QwenChatMl,
-    );
-    let fb = bad_method.render(
-        &[TemplateMessage::simple("user", "ping")],
-        &RenderOptions {
-            add_generation_prompt: true,
-            enable_thinking: Some(false),
-            ..RenderOptions::default()
-        },
-    );
-    assert!(fb.text.contains("<|im_start|>user\nping<|im_end|>\n"));
-}
-
-#[test]
-fn mistral5_hf_template_maps_enable_thinking_false_to_reasoning_effort_none() {
-    let tpl = "{% if reasoning_effort %}EFF={{ reasoning_effort }}{% else %}EFF=unset{% endif %}|{% for m in messages %}{{ m.content }}{% endfor %}";
-    let renderer =
-        ChatTemplateRenderer::from_template_str(Some(tpl), "<s>", "</s>", TemplateFamily::Mistral5);
-    assert!(renderer.has_hf_template());
-
-    let msgs = vec![TemplateMessage::simple("user", "hello")];
-    let disabled = renderer.render(
-        &msgs,
-        &RenderOptions {
-            add_generation_prompt: true,
-            enable_thinking: Some(false),
-            reasoning_effort: None,
-            tools: None,
-            extra_kwargs: None,
-        },
-    );
-    assert_eq!(disabled.text, "EFF=none|hello");
-
-    // Also overrides an explicit effort when `enable_thinking: false` is set (matches Inkling2).
-    let overridden = renderer.render(
-        &msgs,
-        &RenderOptions {
-            add_generation_prompt: true,
-            enable_thinking: Some(false),
-            reasoning_effort: Some("high"),
-            tools: None,
-            extra_kwargs: None,
-        },
-    );
-    assert_eq!(overridden.text, "EFF=none|hello");
-
-    // Preserves explicit `reasoning_effort` when thinking is enabled or unset.
-    let enabled = renderer.render(
-        &msgs,
-        &RenderOptions {
-            add_generation_prompt: true,
-            enable_thinking: Some(true),
-            reasoning_effort: Some("low"),
-            tools: None,
-            extra_kwargs: None,
-        },
-    );
-    assert_eq!(enabled.text, "EFF=low|hello");
+    )
+    .unwrap();
+    let error = bad_method
+        .render(
+            &[TemplateMessage::simple("user", "ping")],
+            &RenderOptions::default(),
+        )
+        .unwrap_err();
+    assert!(error.contains("chat template failed"), "{error}");
 }
