@@ -360,6 +360,29 @@ fn format_xml_or_dsml_call(family: ParserFamily, params: &[(&str, &str, bool)]) 
     }
 }
 
+/// Qwen4 writes the next call right behind the last one, as its encoder joins them. If the rules want a
+/// line break there, it ends its answer after the first call.
+#[test]
+fn qwen4_may_write_forced_calls_without_a_line_break_between_them() {
+    let tools = single_key_tool(json!({"type": "string"}));
+    let calls = |parallel_tool_calls, between: &str| {
+        let options = ToolGrammarOptions {
+            family: ParserFamily::Qwen4,
+            parallel_tool_calls,
+            allow_optional_think: false,
+        };
+        let forced = compile_tool_grammar(Some(&tools), &ToolChoice::Required, options)
+            .expect("compile")
+            .expect("constraint");
+        let one = |value| format_xml_or_dsml_call(ParserFamily::Qwen4, &[("key", value, true)]);
+        forced.validate(&format!("{}{between}{}", one("a"), one("b")))
+    };
+    assert!(calls(true, "").is_ok());
+    assert!(calls(true, "\n").is_ok());
+    assert!(calls(true, " and ").is_err());
+    assert!(calls(false, "").is_err());
+}
+
 #[test]
 fn rsi_0034_xml_and_dsml_enforce_string_min_max_length_unicode_and_empty() {
     for family in [
