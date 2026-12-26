@@ -511,7 +511,33 @@ mod tests {
     use onecat_weights::{LoadOptions, OnecwWriter};
 
     use super::*;
-    use crate::blocks::resolve_linear_lm_head;
+    use crate::blocks::{LmHeadWeight, resolve_linear_lm_head};
+
+    #[test]
+    fn lm_head_from_linear_keeps_fp16_fast_path_and_routes_gguf_via_linear() {
+        let fake_ptr = DevicePtr::from_raw(0x1000usize as *const c_void);
+        let fp16 = LmHeadWeight::from_linear(LinearWeight::Fp16 {
+            weight: fake_ptr,
+            n: 1024,
+            k: 2048,
+        });
+        assert!(matches!(fp16, LmHeadWeight::RawFp16(p) if p == fake_ptr));
+        assert_eq!(fp16.as_fp16_ptr(), Some(fake_ptr));
+        assert!(fp16.is_active());
+
+        let gguf = LmHeadWeight::from_linear(LinearWeight::GgufNative {
+            weight: fake_ptr,
+            ggml_type: OnecatGgmlType::ONECAT_GGML_Q6_K,
+            n: 248_320,
+            k: 2048,
+        });
+        assert!(matches!(
+            gguf,
+            LmHeadWeight::Linear(LinearWeight::GgufNative { .. })
+        ));
+        assert_eq!(gguf.as_fp16_ptr(), None);
+        assert!(gguf.is_active());
+    }
 
     /// Packed codes without their scales are a weight the arena holds and cannot bind: an error,
     /// never replaced by the tied embedding, while a name with no weight at all still is.

@@ -8,7 +8,7 @@ use onecat_plan::{LayerKind, ModelConfig};
 use onecat_weights::WeightArena;
 
 use crate::LinearWeight;
-use crate::blocks::VocabParallelEmbed;
+use crate::blocks::{LmHeadWeight, VocabParallelEmbed};
 
 use super::types::{
     HcWeights, MoeExpertFormat, MoeExpertsWeights, MoeOrDenseMlp, QsaIndexerWeights,
@@ -49,7 +49,7 @@ pub(super) fn resolve_hc_weights(
 
 pub(super) struct EmbedAndLmHead {
     pub(super) vocab_embed: VocabParallelEmbed,
-    pub(super) lm_head: DevicePtr,
+    pub(super) lm_head: LmHeadWeight,
     pub(super) lm_head_vocab_local: i32,
     pub(super) lm_head_vocab_offset: i32,
     pub(super) lm_head_sharded: bool,
@@ -73,29 +73,28 @@ pub(super) fn resolve_embed_and_lm_head(
         tp_size,
     )?;
     let embed_tokens = vocab_embed.weight_ptr();
-    let (lm_head, lm_head_vocab_local, lm_head_vocab_offset, lm_head_sharded) = match arena
-        .get_opt("lm_head.weight")
-    {
-        Some((meta, p)) => {
-            let n = meta.shape.first().copied().unwrap_or(vocab_size as i64) as i32;
-            if n == vocab_size {
-                (DevicePtr::from_raw(p), vocab_size, 0, false)
-            } else if n > 0 && n * (tp_size as i32) == vocab_size {
-                (DevicePtr::from_raw(p), n, (rank as i32) * n, true)
-            } else {
-                bail!(
-                    "unexpected lm_head.weight dim0={n} for vocab_size={vocab_size} tp={tp_size}"
-                );
+    let (lm_head, lm_head_vocab_local, lm_head_vocab_offset, lm_head_sharded) =
+        match LinearWeight::resolve_opt(arena, "lm_head")? {
+            Some(w) => {
+                let n = w.out_features();
+                if n == vocab_size {
+                    (LmHeadWeight::from_linear(w), vocab_size, 0, false)
+                } else if n > 0 && n * (tp_size as i32) == vocab_size {
+                    (LmHeadWeight::from_linear(w), n, (rank as i32) * n, true)
+                } else {
+                    bail!(
+                        "unexpected lm_head out_features={n} for vocab_size={vocab_size} tp={tp_size}"
+                    );
+                }
             }
-        }
-        None if model_cfg.tie_word_embeddings => (
-            embed_tokens,
-            vocab_embed.vocab_local(),
-            vocab_embed.vocab_offset(),
-            vocab_embed.is_sharded(),
-        ),
-        None => bail!("lm_head.weight missing in .1cw arena"),
-    };
+            None if model_cfg.tie_word_embeddings => (
+                LmHeadWeight::RawFp16(embed_tokens),
+                vocab_embed.vocab_local(),
+                vocab_embed.vocab_offset(),
+                vocab_embed.is_sharded(),
+            ),
+            None => bail!("lm_head weight missing in .1cw arena"),
+        };
 
     let final_norm = if use_hc {
         DevicePtr::null()

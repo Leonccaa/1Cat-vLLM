@@ -44,6 +44,17 @@ pub enum LmHeadWeight {
 }
 
 impl LmHeadWeight {
+    /// Wraps a resolved `LinearWeight` in `LmHeadWeight`, preserving the `RawFp16` fast path
+    /// (HMMA884, QPN8/QPN4, bounded W8A8, hot NVFP4) for FP16 heads while dispatching quantized
+    /// (`GgufNative`, `Bf16`, `Fp8`, `Nvfp4`, `Wna16`) heads through `LinearWeight::forward`.
+    #[inline]
+    pub fn from_linear(w: LinearWeight) -> Self {
+        match w {
+            LinearWeight::Fp16 { weight, .. } => Self::RawFp16(weight),
+            other => Self::Linear(other),
+        }
+    }
+
     #[inline]
     pub fn as_fp16_ptr(&self) -> Option<DevicePtr> {
         match *self {

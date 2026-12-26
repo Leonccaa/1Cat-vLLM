@@ -658,11 +658,7 @@ pub(super) fn load_mistral5_weights(
             rank,
             tp_size,
         )?;
-        let w = match lw {
-            LinearWeight::Fp16 { weight, .. } => LmHeadWeight::RawFp16(weight),
-            other => LmHeadWeight::Linear(other),
-        };
-        (w, vl, vo, sh)
+        (LmHeadWeight::from_linear(lw), vl, vo, sh)
     } else if model_cfg.tie_word_embeddings {
         (
             LmHeadWeight::RawFp16(embed.weight_ptr()),

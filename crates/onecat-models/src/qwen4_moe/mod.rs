@@ -66,9 +66,8 @@ pub use self::ple_prefetch::{
 
 use crate::blocks::SplitSavePlan;
 use crate::blocks::{
-    DcpAttentionState, LmHeadConfig, LmHeadWeight, StepDeviceStaging, StepStagingConfig,
-    TieredKvLaneScratch, UnifiedLmHead, VisionBridge, resolve_max_batch,
-    verify_replay_dims_eligible,
+    DcpAttentionState, LmHeadConfig, StepDeviceStaging, StepStagingConfig, TieredKvLaneScratch,
+    UnifiedLmHead, VisionBridge, resolve_max_batch, verify_replay_dims_eligible,
 };
 
 use self::buffers::{alloc_kv_and_gdn_caches, detect_moe_prepack_workspace_bytes};
@@ -392,7 +391,7 @@ impl Qwen4MoeRank {
                 alloc_verify_tokens: 0,
                 lm_head_policy: plan.accel.lm_head.policy,
                 top1_policy: plan.accel.lm_head_top1.policy,
-                weight: LmHeadWeight::RawFp16(embed_lm.lm_head),
+                weight: embed_lm.lm_head,
             },
             stream,
         )?;
