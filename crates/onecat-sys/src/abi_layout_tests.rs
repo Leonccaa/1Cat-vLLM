@@ -11782,6 +11782,21 @@ const EXPECTED_LAYOUT: &[(&str, Option<&str>, usize)] = &[
         offset_of!(ffi::OnecatTieredKvLayerDesc, phys_hot_dummy),
     ),
     (
+        "OnecatTieredKvLayerDesc",
+        Some("loan_index"),
+        offset_of!(ffi::OnecatTieredKvLayerDesc, loan_index),
+    ),
+    (
+        "OnecatTieredKvLayerDesc",
+        Some("loan_stride_bytes"),
+        offset_of!(ffi::OnecatTieredKvLayerDesc, loan_stride_bytes),
+    ),
+    (
+        "OnecatTieredKvLayerDesc",
+        Some("loan_layer"),
+        offset_of!(ffi::OnecatTieredKvLayerDesc, loan_layer),
+    ),
+    (
         "OnecatTieredKvWriteDesc",
         None,
         size_of::<ffi::OnecatTieredKvWriteDesc>(),

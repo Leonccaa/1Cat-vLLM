@@ -325,6 +325,10 @@ pub(super) fn alloc_kv_and_gdn_caches(
             has_qsa_indexer,
             qsa_index.block_bytes(),
             mtp_kv_layers,
+            !plan.prefill_lane.enabled
+                && dcp_size == 2
+                && tp_size == 4
+                && std::env::var("ONECAT_INDEX_LOAN").as_deref() == Ok("1"),
             df_kv_per_block_tiered,
             max_step_tokens,
             max_batch,

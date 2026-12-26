@@ -44,6 +44,8 @@ pub struct TieredKvTelemetry {
     pub write_allocs: u64,
     pub evictions: u64,
     pub overflow: u64,
+    pub loan_hits: u64,
+    pub loan_fills: u64,
 }
 
 impl TieredKvTelemetry {
@@ -61,6 +63,7 @@ impl TieredKvTelemetry {
 /// Geometry descriptor for allocating [`TieredKvShared`].
 #[derive(Debug, Clone, Copy)]
 pub struct TieredKvConfig {
+    pub(crate) loan_block_bytes: usize,
     pub total_virtual_blocks: usize,
     pub l1_hot_virtual_blocks: usize,
     pub max_step_tokens: usize,
@@ -83,6 +86,7 @@ struct TieredKvHostState {
     h_generations: Vec<u64>,
     lane_boundary_host: i32,
     host_seeded: bool,
+    loans: index_loan::Groups,
 }
 
 /// Shared (`Send + Sync`) GPU hot directory and pinned compact-page Host RAM backing for
@@ -107,6 +111,8 @@ pub struct TieredKvShared {
     host_layers: Vec<PinnedBuf<u8>>,
     dir_layers: Vec<TieredKvLayerDir>,
     d_generations: DeviceBuffer,
+    loan_index_ends: Vec<DeviceMutPtr>,
+    loan_stride: i32,
     d_lane_boundary: DeviceBuffer,
     d_invalidate_ids: DeviceBuffer,
     /// Pre-allocated identity seed indices `[0..hot_capacity)` & per-layer arena pointer
@@ -212,9 +218,19 @@ impl TieredKvShared {
 
         // Seed monotonic generations = 1 so identity-mapped L1 hot pages are immediately valid
         // on Fast Path -> Overflow transition.
-        let h_generations = vec![1u64; cfg.total_virtual_blocks];
-        let d_generations = sess.alloc_buffer(cfg.total_virtual_blocks * 8)?;
+        let n = cfg.total_virtual_blocks;
+        let loans = index_loan::Groups::new(&cfg, compact_page_bytes, num_layers);
+        let loan_stride = (loans.width * cfg.loan_block_bytes).try_into()?;
+        // Keep a fixed device address through graph replay. Only the main
+        // tier with borrowing enabled includes the group count and flags.
+        let mut h_generations = vec![1u64; n + loans.len() + usize::from(loan_stride != 0)];
+        if loan_stride != 0 {
+            h_generations[n] = loans.len() as u64;
+            h_generations[n + 1..].fill(0);
+        }
+        let d_generations = sess.alloc_buffer(h_generations.len() * 8)?;
         d_generations.copy_from_host_slice(&h_generations, stream)?;
+        h_generations.truncate(n);
 
         let lane_boundary_host = hot_capacity as i32;
         let d_lane_boundary = sess.alloc_buffer(4)?;
@@ -296,6 +312,8 @@ impl TieredKvShared {
             host_layers,
             dir_layers,
             d_generations,
+            loan_index_ends: Vec::new(),
+            loan_stride,
             d_lane_boundary,
             d_invalidate_ids,
             d_seed_ids,
@@ -309,6 +327,7 @@ impl TieredKvShared {
                 h_generations,
                 lane_boundary_host,
                 host_seeded: false,
+                loans,
             }),
         };
 
@@ -426,12 +445,24 @@ impl TieredKvShared {
                 if vb_i32 >= 0 {
                     let vb = vb_i32 as usize;
                     if vb < self.total_virtual_blocks {
+                        if self.loan_stride != 0 {
+                            let was_live = st.h_generations[vb] > 1;
+                            st.loans.update(
+                                self.total_virtual_blocks - 1 - vb,
+                                was_live,
+                                block_gen > 1,
+                            );
+                        }
                         st.h_generations[vb] = block_gen.max(1);
                         min_vb = min_vb.min(vb);
                         max_vb = max_vb.max(vb);
                         applied += 1;
                     }
                 }
+            }
+            if self.loan_stride != 0 {
+                st.loans
+                    .sync(&self.d_generations, self.total_virtual_blocks + 1, stream)?;
             }
             if applied > 0 {
                 if applied <= 8 {
@@ -583,6 +614,14 @@ impl TieredKvShared {
             dcp_rank: self.dcp_rank as i32,
             virtual_host_dummy: self.virtual_dummy_block,
             phys_hot_dummy: self.phys_hot_dummy,
+            loan_index: self
+                .loan_index_ends
+                .get(layer_idx)
+                .copied()
+                .unwrap_or_default()
+                .as_mut_ptr(),
+            loan_stride_bytes: self.loan_stride,
+            loan_layer: layer_idx as i32,
         }
     }
 
@@ -675,7 +714,12 @@ impl TieredKvShared {
             out.write_allocs = out.write_allocs.saturating_add(vals[2]);
             out.evictions = out.evictions.saturating_add(vals[3]);
             out.overflow = out.overflow.saturating_add(vals[4]);
+            out.loan_hits += vals[6];
+            out.loan_fills += vals[7];
         }
         Ok(out)
     }
 }
+
+#[path = "index_loan.rs"]
+mod index_loan;

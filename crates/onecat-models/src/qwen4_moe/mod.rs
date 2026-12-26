@@ -544,12 +544,15 @@ impl Qwen4MoeRank {
             min_prepack_workspace_bytes,
             stream,
         )?;
-        let (kv_arena, tiered_kv, total_virtual_blocks, gdn_pool) = (
+        let (kv_arena, mut tiered_kv, total_virtual_blocks, gdn_pool) = (
             caches.kv_arena,
             caches.tiered_kv,
             caches.total_virtual_blocks,
             caches.gdn_pool,
         );
+        if let Some(tier) = &mut tiered_kv {
+            tier.enable_index_loans(&caches.k_idx_caches, qsa_index.block_bytes())?;
+        }
         let tiered_scratch = tiered_kv
             .is_some()
             .then(|| {

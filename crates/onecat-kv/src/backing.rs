@@ -89,6 +89,11 @@ impl PagedKvPool {
     /// Tiered Active Sparse Host KV. Blocks `< l1_hot_blocks` are always allocated first.
     pub fn with_l1_hot_blocks(mut self, l1_hot_blocks: usize) -> Self {
         self.l1_hot_blocks = l1_hot_blocks.min(self.num_blocks);
+        if self.l1_hot_blocks < self.num_blocks
+            && std::env::var("ONECAT_INDEX_LOAN").as_deref() == Ok("1")
+        {
+            self.released_indices = Some(Vec::new());
+        }
         self
     }
 
@@ -141,8 +146,26 @@ impl PagedKvPool {
         self.blocks.iter().map(|b| b.generation).collect()
     }
 
+    /// Embed owns a temporary block table for the whole request.
+    pub fn embed_index_updates(&mut self) -> Option<(Vec<(i32, u64)>, bool)> {
+        self.released_indices.as_ref()?;
+        Some((self.drain_dirty_generations(), self.has_active_overflow()))
+    }
+
     /// Drains incremental `(block_id, generation)` updates since the previous drain.
     pub fn drain_dirty_generations(&mut self) -> Vec<(i32, u64)> {
+        // Do not lend an index before the batch saving it. A reallocation
+        // between release and dispatch already has a live generation.
+        if let Some(ids) = &mut self.released_indices
+            && self.pending_evict_ops.is_empty()
+        {
+            for id in ids.drain(..) {
+                let b = &self.blocks[id as usize];
+                if b.ref_count == 0 && !b.in_radix {
+                    self.dirty_generations.push((id, 0));
+                }
+            }
+        }
         std::mem::take(&mut self.dirty_generations)
     }
 
@@ -164,6 +187,9 @@ impl PagedKvPool {
         if idx < self.l1_hot_blocks {
             self.free_unhashed_shards[shard].push_front(phys_id);
         } else {
+            if let Some(ids) = &mut self.released_indices {
+                ids.push(phys_id);
+            }
             self.free_unhashed_shards[shard].push_back(phys_id);
         }
         self.free_unhashed_count += 1;

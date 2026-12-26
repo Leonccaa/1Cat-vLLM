@@ -80,6 +80,9 @@ typedef struct OnecatTieredKvLayerDesc {
   int32_t dcp_rank;              // rank % dcp_size
   int32_t virtual_host_dummy;    // Virtual dummy block ID in host block space
   int32_t phys_hot_dummy;        // Physical dummy block ID in GPU hot arena (= hot_capacity)
+  void* loan_index;
+  int32_t loan_stride_bytes;
+  int32_t loan_layer;  // Per-layer bit in loan group metadata after generations.
 } OnecatTieredKvLayerDesc;
 
 // Maps virtual token write slots -> pinned GPU hot write slots (deduplicated across

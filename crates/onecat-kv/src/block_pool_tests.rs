@@ -428,3 +428,30 @@ fn tiered_l1_first_fast_path_overflow_and_monotonic_generations() {
     assert_eq!(l2.capacity_slots(), 256);
     assert_eq!(l2.used_slots(), 0);
 }
+
+#[test]
+fn released_index_only_goes_back_when_free_and_not_awaiting_a_copy() {
+    let mut p = PagedKvPool::new(3, 16, false).with_l1_hot_blocks(1);
+    p.released_indices = Some(Vec::new());
+    let hot = p.take_from_unhashed_shard(0).unwrap();
+    let x = p.take_from_unhashed_shard(0).unwrap();
+    let y = p.take_from_unhashed_shard(0).unwrap();
+    p.drain_dirty_generations();
+    p.release_block(x);
+    assert_eq!(p.take_from_unhashed_shard(0), Some(x));
+    assert!(p.drain_dirty_generations().iter().all(|&(_, g)| g > 0));
+    p.release_block(hot);
+    p.release_block(x);
+    p.release_block(y);
+    p.pending_evict_ops.push(crate::hicache::HiCacheEvictOp {
+        block_hash: 1,
+        l1_block_id: x as usize,
+        l2_slot_id: 0,
+        gdn_snapshot_slot: None,
+        src_state_slab_slot: None,
+    });
+    assert!(p.drain_dirty_generations().is_empty());
+    p.take_evict_ops();
+    assert_eq!(p.drain_dirty_generations(), [(x, 0), (y, 0)]);
+    assert!(p.drain_dirty_generations().is_empty());
+}

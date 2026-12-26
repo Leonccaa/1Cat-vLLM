@@ -190,6 +190,7 @@ pub(super) enum WorkerCmd {
         use_restricted_stream: bool,
     },
     EmbedChunk {
+        tiered: Option<(Vec<(i32, u64)>, bool)>,
         step: Arc<StepInput>,
         hicache_evict_ops: Vec<HiCacheEvictOp>,
     },

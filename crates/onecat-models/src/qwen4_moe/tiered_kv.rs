@@ -119,6 +119,7 @@ pub(super) fn alloc_qwen4_kv_arena_and_tiered(
     has_qsa_indexer: bool,
     qsa_idx_block_bytes: usize,
     mtp_kv_layers: usize,
+    lend_indices: bool,
     df_kv_per_block: usize,
     max_step_tokens: usize,
     max_batch: usize,
@@ -177,6 +178,7 @@ pub(super) fn alloc_qwen4_kv_arena_and_tiered(
             sess,
             &kv_arena,
             TieredKvConfig {
+                loan_block_bytes: if lend_indices { qsa_idx_block_bytes } else { 0 },
                 total_virtual_blocks: tv,
                 l1_hot_virtual_blocks: hv,
                 max_step_tokens,

@@ -498,9 +498,13 @@ pub(super) fn execute_embed_request(
                     rope_pos_deltas: Vec::new(),
                 });
                 let evict_ops = std::mem::take(&mut first_evict_ops);
+                let tiered = (start == 0)
+                    .then(|| scheduler.kv_pool.embed_index_updates())
+                    .flatten();
                 for tx in worker_txs {
                     if tx
                         .send(WorkerCmd::EmbedChunk {
+                            tiered: tiered.clone(),
                             step: Arc::clone(&step),
                             hicache_evict_ops: evict_ops.clone(),
                         })

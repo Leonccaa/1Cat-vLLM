@@ -69,3 +69,9 @@ A single pinned Host RAM budget (`--hicache-gb`) serves both evicted prefixes/se
 | **L3 Models** | `crates/onecat-models/src/blocks/{kv_arena.rs,tiered_kv.rs}` + thin model glue (`qwen4_moe/tiered_kv.rs`) | Batched `page_first` `PagedKvArena` DMA for all 7 families + `TieredKvBacking` shared block for sparse active Host KV + DFlash2 TQ4-NC INT8 draft codec fix. |
 | **L4 Engine** | `crates/onecat-engine/src/engine/host_kv_slab.rs` | NUMA-local, replica-deduplicated `RankHostKvSlab` with batched `page_first` evict/prefetch and zero `ModelFamily::` branching. |
 | **L5 CLI / Serve** | `crates/onecat-cli`, `crates/onecat-serve` | Unified `--hicache-gb` budget, status telemetry (`l1_gpu_tokens`, `l2_host_tokens`, `hot_hit_rate`). |
+
+### Optional read-only copies in idle QSA index storage
+
+Set `ONECAT_INDEX_LOAN=1` at startup to let Qwen4 MoE use unallocated groups of index blocks as a read-only extension to the main KV hot tier on TP4/DCP2 with the prefill lane disabled. The default is off. A group can hold a complete page plus its generation. The scheduler returns it to the index on the first allocation and makes it available again only after its last member is free. Capture dummies stay outside these groups. Active indices, block capacity and the host copy remain intact.
+
+This can reduce host reads when a burst displaces hot pages and the earlier sessions resume. Idle storage alone provides no benefit unless the displaced pages are reused. A loan hit saves a host read on a normal hot-tier miss. It does not free device memory for other allocations.

@@ -64,10 +64,48 @@ __device__ __forceinline__ int64_t compact_page_stride(
                 static_cast<int64_t>(d.scale_bytes_per_page));
 }
 
+// The generation vector ends with the fixed group count and one device
+// word per group. Bit 63 reserves the group for QSA. Each lower bit marks
+// a valid layer tag. Re-lending clears the word before any new GPU use.
+__device__ __forceinline__ unsigned long long* loan_flags(
+    const OnecatTieredKvLayerDesc& d, int32_t pb) {
+  if (!d.loan_index || static_cast<uint64_t>(pb) >= d.generations[d.virtual_host_dummy])
+    return nullptr;
+  auto* tail = const_cast<uint64_t*>(d.generations + d.virtual_host_dummy + 1);
+  return reinterpret_cast<unsigned long long*>(tail + pb);
+}
+
+__device__ __forceinline__ void invalidate_loan(
+    const OnecatTieredKvLayerDesc& d, int32_t pb) {
+  if (auto* flags = loan_flags(d, pb))
+    atomicAnd(flags, ~(1ULL << d.loan_layer));
+}
+
+// A negative read miss encodes ~pb for a page still being written. Only
+// immutable read misses can populate an index group. seen_epoch deduplicates
+// these before fill so no two workers can write the same page.
+template <bool Read = false, bool Warp = false>
 __device__ __forceinline__ void copy_host_page_to_hot(
-    const OnecatTieredKvLayerDesc& d, int32_t pb, int32_t hs) {
+    const OnecatTieredKvLayerDesc& d, int32_t miss, int32_t hs) {
+  const int32_t pb = Read && miss < 0 ? ~miss : miss;
+  const int32_t lane = Warp ? threadIdx.x % 32 : threadIdx.x;
+  const int32_t step = Warp ? 32 : blockDim.x;
   const int64_t stride = compact_page_stride(d);
-  const auto* src_bytes =
+  auto* flags = Read && miss >= 0 ? loan_flags(d, pb) : nullptr;
+  uint8_t* loan = nullptr;
+  uint64_t gen = 0;
+  bool hit = false;
+  if (flags) {
+    const auto mask = *flags;
+    gen = d.generations[pb * d.dcp_size + d.dcp_rank];
+    if (!(mask >> 63) && gen > 1) {
+      loan = static_cast<uint8_t*>(d.loan_index) -
+             (static_cast<int64_t>(pb) + 1) * d.loan_stride_bytes;
+      hit = (mask & (1ULL << d.loan_layer)) &&
+            *reinterpret_cast<uint64_t*>(loan + stride) == gen;
+    }
+  }
+  const auto* src_bytes = hit ? loan :
       static_cast<const uint8_t*>(d.host_pages_base) + stride * pb;
   const int32_t data_u4 = d.data_bytes_per_page / static_cast<int32_t>(sizeof(uint4));
   const auto* src_k = reinterpret_cast<const uint4*>(src_bytes);
@@ -75,10 +113,15 @@ __device__ __forceinline__ void copy_host_page_to_hot(
       reinterpret_cast<const uint4*>(src_bytes + d.data_bytes_per_page);
   auto* dst_k = static_cast<uint4*>(d.hot_k) + static_cast<int64_t>(hs) * data_u4;
   auto* dst_v = static_cast<uint4*>(d.hot_v) + static_cast<int64_t>(hs) * data_u4;
-  for (int32_t i = static_cast<int32_t>(threadIdx.x); i < data_u4;
-       i += static_cast<int32_t>(blockDim.x)) {
-    dst_k[i] = __ldg(src_k + i);
-    dst_v[i] = __ldg(src_v + i);
+  #pragma unroll 1
+  for (int32_t i = lane; i < data_u4; i += step) {
+    const uint4 k = __ldg(src_k + i), v = __ldg(src_v + i);
+    dst_k[i] = k;
+    dst_v[i] = v;
+    if (loan && !hit) {
+      reinterpret_cast<uint4*>(loan)[i] = k;
+      reinterpret_cast<uint4*>(loan + d.data_bytes_per_page)[i] = v;
+    }
   }
   if (d.scale_bytes_per_page > 0 && d.hot_ks != nullptr && d.hot_vs != nullptr) {
     const int32_t scale_f4 =
@@ -91,11 +134,28 @@ __device__ __forceinline__ void copy_host_page_to_hot(
                    static_cast<int64_t>(hs) * scale_f4;
     auto* dst_vs = reinterpret_cast<float4*>(d.hot_vs) +
                    static_cast<int64_t>(hs) * scale_f4;
-    for (int32_t i = static_cast<int32_t>(threadIdx.x); i < scale_f4;
-         i += static_cast<int32_t>(blockDim.x)) {
-      dst_ks[i] = __ldg(src_ks + i);
-      dst_vs[i] = __ldg(src_vs + i);
+  #pragma unroll 1
+    for (int32_t i = lane; i < scale_f4; i += step) {
+      const float4 k = __ldg(src_ks + i), v = __ldg(src_vs + i);
+      dst_ks[i] = k;
+      dst_vs[i] = v;
+      if (loan && !hit) {
+        reinterpret_cast<float4*>(loan + ks_off)[i] = k;
+        reinterpret_cast<float4*>(loan + vs_off)[i] = v;
+      }
     }
+  }
+  if (loan) {
+    if (!hit) {
+      if constexpr (Warp) __syncwarp();
+      else __syncthreads();
+      if (lane == 0) {
+        *reinterpret_cast<uint64_t*>(loan + stride) = gen;
+        atomicOr(flags, 1ULL << d.loan_layer);
+      }
+    }
+    if (lane == 0 && d.counters)
+      atomicAdd(reinterpret_cast<unsigned long long*>(&d.counters[hit ? 6 : 7]), 1ULL);
   }
 }
 
@@ -311,6 +371,7 @@ __global__ __launch_bounds__(256, 4) void tiered_kv_prepare_writes_mark_kernel(
   if (pb >= d.host_pages) {
     return;
   }
+  invalidate_loan(d, pb);
   const uint32_t cur_ep = d.state_hdr[kHdrEpoch];
   const uint64_t gen = d.generations[vb];
   const HotPartition part = get_partition(d);
@@ -494,7 +555,7 @@ __global__ __launch_bounds__(128, 4) void tiered_kv_flush_writes_kernel(
 
 __device__ __forceinline__ void probe_and_mark_read_page(
     const OnecatTieredKvLayerDesc& d, HotPartition part, uint32_t cur_ep,
-    int32_t vb, int32_t dcp_mask, int32_t dcp_shift) {
+    int32_t vb, int32_t dcp_mask, int32_t dcp_shift, bool sealed) {
   if (vb < 0 || vb >= d.virtual_host_dummy || (vb & dcp_mask) != d.dcp_rank) {
     return;
   }
@@ -517,7 +578,7 @@ __device__ __forceinline__ void probe_and_mark_read_page(
   } else {
     const uint32_t idx = atomicAdd(&d.state_hdr[kHdrMissCount], 1U);
     if (static_cast<int32_t>(idx) < d.miss_capacity) {
-      d.miss_list[idx] = pb;
+      d.miss_list[idx] = sealed ? pb : ~pb;
     } else {
       atomicAdd(&d.state_hdr[kHdrOverflowCount], 1U);
     }
@@ -543,6 +604,7 @@ __global__ __launch_bounds__(256, 4) void tiered_kv_resolve_mark_kernel(
       min((len + d.block_size - 1) / d.block_size, r.max_blocks_per_seq);
   const int32_t* bt_row =
       r.src_block_table + static_cast<int64_t>(seq) * r.max_blocks_per_seq;
+  const int32_t sealed_pages = (len - (q_end - q_begin)) / d.block_size;
   const uint32_t cur_ep = d.state_hdr[kHdrEpoch];
   const HotPartition part = get_partition(d);
   const int32_t dcp_mask = d.dcp_size - 1;
@@ -552,7 +614,7 @@ __global__ __launch_bounds__(256, 4) void tiered_kv_resolve_mark_kernel(
       seq_pages <= r.topk_num_pages) {
     for (int32_t lp = static_cast<int32_t>(blockIdx.x * blockDim.x + threadIdx.x);
          lp < seq_pages; lp += static_cast<int32_t>(gridDim.x * blockDim.x)) {
-      probe_and_mark_read_page(d, part, cur_ep, bt_row[lp], dcp_mask, dcp_shift);
+      probe_and_mark_read_page(d, part, cur_ep, bt_row[lp], dcp_mask, dcp_shift, lp < sealed_pages);
     }
     return;
   }
@@ -571,7 +633,7 @@ __global__ __launch_bounds__(256, 4) void tiered_kv_resolve_mark_kernel(
     if (limit <= r.topk_num_pages) {
       for (int32_t lp = static_cast<int32_t>(threadIdx.x); lp < limit;
            lp += static_cast<int32_t>(blockDim.x)) {
-        probe_and_mark_read_page(d, part, cur_ep, bt_row[lp], dcp_mask, dcp_shift);
+        probe_and_mark_read_page(d, part, cur_ep, bt_row[lp], dcp_mask, dcp_shift, lp < sealed_pages);
       }
     } else {
       const int32_t* topk =
@@ -581,7 +643,7 @@ __global__ __launch_bounds__(256, 4) void tiered_kv_resolve_mark_kernel(
         const int32_t lp = topk[i];
         if (lp >= 0 && lp < limit) {
           probe_and_mark_read_page(d, part, cur_ep, bt_row[lp], dcp_mask,
-                                   dcp_shift);
+                                   dcp_shift, lp < sealed_pages);
         }
       }
     }
@@ -604,7 +666,8 @@ __global__ __launch_bounds__(256, 4) void tiered_kv_resolve_fill_kernel(
   for (int32_t m = static_cast<int32_t>(blockIdx.x); m < count;
        m += static_cast<int32_t>(gridDim.x)) {
     if (threadIdx.x == 0) {
-      s_pb = d.miss_list[m];
+      const int32_t miss = d.miss_list[m];
+      s_pb = miss < 0 ? ~miss : miss;
       s_hs = claim_hot_slot(d, part, cur_ep, write_ep);
       if (s_hs >= 0) {
         const int32_t prev_owner = d.hot_owners[s_hs];
@@ -630,7 +693,7 @@ __global__ __launch_bounds__(256, 4) void tiered_kv_resolve_fill_kernel(
     }
     __syncthreads();
     if (s_hs >= 0) {
-      copy_host_page_to_hot(d, s_pb, s_hs);
+      copy_host_page_to_hot<true>(d, d.miss_list[m], s_hs);
     }
     __syncthreads();
   }
@@ -799,6 +862,7 @@ __global__ __launch_bounds__(256, 2) void tiered_kv_prepare_writes_fused_kernel(
           (my_vb & dcp_mask) == d.dcp_rank) {
         my_pb = my_vb >> dcp_shift;
         if (my_pb < d.host_pages) {
+          invalidate_loan(d, my_pb);
           const uint64_t gen = d.generations[my_vb];
           const int32_t hs = d.pb_to_slot[my_pb];
           const bool hit = hs >= part.begin && hs < part.end &&
@@ -899,45 +963,6 @@ __global__ __launch_bounds__(256, 2) void tiered_kv_prepare_writes_fused_kernel(
   }
 }
 
-// Warp-level (32-thread) coalesced 128-bit Host->Hot page copy so 16 warps in a
-// 512-thread CTA stream up to 16 missed pages over PCIe Gen3 concurrently!
-__device__ __forceinline__ void copy_host_page_to_hot_warp(
-    const OnecatTieredKvLayerDesc& d, int32_t pb, int32_t hs, int32_t lane) {
-  const int64_t stride = compact_page_stride(d);
-  const auto* src_page =
-      static_cast<const uint8_t*>(d.host_pages_base) + stride * pb;
-  const int32_t data_u4 =
-      d.data_bytes_per_page / static_cast<int32_t>(sizeof(uint4));
-  const auto* src_k = reinterpret_cast<const uint4*>(src_page);
-  const auto* src_v =
-      reinterpret_cast<const uint4*>(src_page + d.data_bytes_per_page);
-  auto* dst_k =
-      static_cast<uint4*>(d.hot_k) + static_cast<int64_t>(hs) * data_u4;
-  auto* dst_v =
-      static_cast<uint4*>(d.hot_v) + static_cast<int64_t>(hs) * data_u4;
-  for (int32_t i = lane; i < data_u4; i += 32) {
-    dst_k[i] = __ldg(src_k + i);
-    dst_v[i] = __ldg(src_v + i);
-  }
-  if (d.scale_bytes_per_page > 0 && d.hot_ks != nullptr &&
-      d.hot_vs != nullptr) {
-    const int32_t scale_f4 =
-        d.scale_bytes_per_page / static_cast<int32_t>(sizeof(float4));
-    const int64_t ks_off = 2LL * d.data_bytes_per_page;
-    const int64_t vs_off = ks_off + d.scale_bytes_per_page;
-    const auto* src_ks = reinterpret_cast<const float4*>(src_page + ks_off);
-    const auto* src_vs = reinterpret_cast<const float4*>(src_page + vs_off);
-    auto* dst_ks = reinterpret_cast<float4*>(d.hot_ks) +
-                   static_cast<int64_t>(hs) * scale_f4;
-    auto* dst_vs = reinterpret_cast<float4*>(d.hot_vs) +
-                   static_cast<int64_t>(hs) * scale_f4;
-    for (int32_t i = lane; i < scale_f4; i += 32) {
-      dst_ks[i] = __ldg(src_ks + i);
-      dst_vs[i] = __ldg(src_vs + i);
-    }
-  }
-}
-
 // Single-CTA mega-fused sparse read resolve + hot remap for decode
 // (`topk_pages != nullptr && num_seqs <= 8 && num_tokens <= 64`, launched <<<1, 512>>>):
 //   - Collapses begin_phase + mark + fill + remap (4 kernels -> 1 CTA!).
@@ -971,7 +996,7 @@ __global__ __launch_bounds__(512, 2) void tiered_kv_resolve_read_fused_kernel(
   uint32_t local_hits = 0U;
 
   auto probe_and_remap_hit = [&](const int32_t* src_row, int32_t* dst_row,
-                                 int32_t lp) {
+                                 int32_t lp, bool sealed) {
     const int32_t vb = src_row[lp];
     if (vb < 0 || vb >= d.virtual_host_dummy) {
       dst_row[lp] = (vb == d.virtual_host_dummy)
@@ -1002,7 +1027,7 @@ __global__ __launch_bounds__(512, 2) void tiered_kv_resolve_read_fused_kernel(
       if (atomicExch(&d.seen_epoch[pb], cur_ep) != cur_ep) {
         const uint32_t idx = atomicAdd(&s_miss_cnt, 1U);
         if (static_cast<int32_t>(idx) < d.miss_capacity) {
-          d.miss_list[idx] = pb;
+          d.miss_list[idx] = sealed ? pb : ~pb;
         } else {
           atomicAdd(&s_overflows, 1U);
         }
@@ -1019,6 +1044,7 @@ __global__ __launch_bounds__(512, 2) void tiered_kv_resolve_read_fused_kernel(
     if (len <= 0 || q_end <= q_begin) {
       continue;
     }
+    const int32_t sealed_pages = (len - (q_end - q_begin)) / d.block_size;
     const int32_t seq_pages =
         min((len + d.block_size - 1) / d.block_size, r.max_blocks_per_seq);
     const int32_t* src_row =
@@ -1028,7 +1054,7 @@ __global__ __launch_bounds__(512, 2) void tiered_kv_resolve_read_fused_kernel(
     if (seq_pages <= r.topk_num_pages) {
       for (int32_t lp = static_cast<int32_t>(threadIdx.x); lp < seq_pages;
            lp += static_cast<int32_t>(blockDim.x)) {
-        probe_and_remap_hit(src_row, dst_row, lp);
+        probe_and_remap_hit(src_row, dst_row, lp, lp < sealed_pages);
       }
       continue;
     }
@@ -1048,13 +1074,13 @@ __global__ __launch_bounds__(512, 2) void tiered_kv_resolve_read_fused_kernel(
           min((visible_tok + d.block_size - 1) / d.block_size, seq_pages);
       if (limit <= r.topk_num_pages) {
         if (i < limit) {
-          probe_and_remap_hit(src_row, dst_row, i);
+          probe_and_remap_hit(src_row, dst_row, i, i < sealed_pages);
         }
       } else {
         const int32_t lp =
             r.topk_pages[static_cast<int64_t>(row) * r.topk_num_pages + i];
         if (lp >= 0 && lp < limit) {
-          probe_and_remap_hit(src_row, dst_row, lp);
+          probe_and_remap_hit(src_row, dst_row, lp, lp < sealed_pages);
         }
       }
     }
@@ -1076,12 +1102,12 @@ __global__ __launch_bounds__(512, 2) void tiered_kv_resolve_read_fused_kernel(
 
   // Pass 2: 16-warp concurrent PCIe fetch in batches of up to 256 missed pages.
   const int32_t warp_id = static_cast<int32_t>(threadIdx.x >> 5);
-  const int32_t lane = static_cast<int32_t>(threadIdx.x & 31);
   for (int32_t base = 0; base < m_cnt; base += 256) {
     const int32_t chunk = min(256, m_cnt - base);
     if (threadIdx.x == 0) {
       for (int32_t i = 0; i < chunk; ++i) {
-        const int32_t pb = d.miss_list[base + i];
+        const int32_t miss = d.miss_list[base + i];
+        const int32_t pb = miss < 0 ? ~miss : miss;
         const int32_t hs = claim_hot_slot(d, part, cur_ep, write_ep);
         s_claimed_hs[i] = hs;
         if (hs >= 0) {
@@ -1104,7 +1130,7 @@ __global__ __launch_bounds__(512, 2) void tiered_kv_resolve_read_fused_kernel(
     for (int32_t i = warp_id; i < chunk; i += 16) {
       const int32_t hs = s_claimed_hs[i];
       if (hs >= 0) {
-        copy_host_page_to_hot_warp(d, d.miss_list[base + i], hs, lane);
+        copy_host_page_to_hot<true, true>(d, d.miss_list[base + i], hs);
       }
     }
     __syncthreads();
@@ -1197,6 +1223,7 @@ __global__ __launch_bounds__(256, 4) void tiered_kv_invalidate_kernel(
   if (pb >= d.host_pages) {
     return;
   }
+  invalidate_loan(d, pb);
   const int32_t hs = d.pb_to_slot[pb];
   if (hs >= 0 && hs < d.hot_capacity && d.hot_owners[hs] == pb) {
     d.hot_tags[hs] = 0ULL;

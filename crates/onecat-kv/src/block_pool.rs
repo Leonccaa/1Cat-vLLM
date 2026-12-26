@@ -83,7 +83,7 @@ pub struct PagedKvPool {
     pub(crate) active_overflow_blocks: usize,
     /// Latched once any overflow block (`id >= l1_hot_blocks`) is used; resets once `seqs` & `radix` drain.
     pub(crate) overflow_mode_latched: bool,
-    /// Delta `(block_id, generation)` updates emitted since the last `drain_dirty_generations()`.
+    pub(crate) released_indices: Option<Vec<i32>>,
     pub(crate) dirty_generations: Vec<(i32, u64)>,
 }
 
@@ -122,6 +122,7 @@ impl PagedKvPool {
             active_overflow_blocks: 0,
             overflow_mode_latched: false,
             dirty_generations: Vec::new(),
+            released_indices: None,
         }
     }
 
