@@ -40,12 +40,8 @@ pub(super) struct StageKvTopology {
 }
 
 impl StageKvTopology {
-    /// Resolves this stage's boundary crossing from its layer range.
-    ///
-    /// Refuses a start layer that is not a legal pipeline cut (`dsv41_cut_is_legal`): the
-    /// qualified DeepSeek-V4.1 kernels only cover cuts at an index source whose KV source is
-    /// either owned (2/8/14/20) or ratio-1 mirrored (20 -> 24/28/32/36). A cut anywhere else
-    /// would silently rely on a ratio-2 mirror or a top-k hand-off that were never qualified.
+    /// Resolves this stage's boundary crossing (KV mirror, top-k handoff, candidate blocks)
+    /// from its layer range `start_layer..end_layer` within `0..total_layers`.
     pub(super) fn resolve(
         start_layer: usize,
         end_layer: usize,
@@ -55,11 +51,7 @@ impl StageKvTopology {
             bail!("V4.1 stage layers {start_layer}..{end_layer} are outside 0..{total_layers}");
         }
         if !dsv41_cut_is_legal(start_layer) {
-            bail!(
-                "V4.1 pipeline stage starts at layer {start_layer}, which is not a legal cut \
-                 (cut must be an index source 2/8/14/20/24/28/32/36 and own a KV source or \
-                 mirror the ratio-1 source 20)"
-            );
+            bail!("V4.1 pipeline stage starts at layer {start_layer}, which is not a legal cut");
         }
         let mut comp_cache_ratios = Vec::new();
         let mut kv_source_to_slot = Vec::new();
@@ -498,22 +490,11 @@ mod pp3_topology_tests {
     use crate::deepseek_v41::DeepseekV41Rank;
 
     #[test]
-    fn legal_cut_predicate_matches_reference_contract() {
-        // Index sources that own a KV source: 2, 8, 14, 20.
-        for l in [0usize, 2, 8, 14, 20] {
+    fn legal_cut_predicate_accepts_all_valid_40l_cuts() {
+        for l in 0usize..40 {
             assert!(dsv41_cut_is_legal(l), "layer {l} must be a legal cut");
         }
-        // Index sources that mirror the ratio-1 source 20: 24, 28, 32, 36.
-        for l in [24usize, 28, 32, 36] {
-            assert!(
-                dsv41_cut_is_legal(l),
-                "layer {l} must be a legal mirror cut"
-            );
-        }
-        // Not index sources, or ratio-2 mirror: refused.
-        for l in [1usize, 3, 7, 10, 13, 21, 27, 30, 39] {
-            assert!(!dsv41_cut_is_legal(l), "layer {l} must not be a legal cut");
-        }
+        assert!(!dsv41_cut_is_legal(40));
     }
 
     #[test]
@@ -561,20 +542,34 @@ mod pp3_topology_tests {
     }
 
     #[test]
-    fn illegal_cuts_are_refused_not_silently_mirrored() {
-        // 13 and 27 are the generic base/rem split of 40 across 3 stages.
-        for (s, e) in [(13usize, 27usize), (27, 40), (10, 20), (30, 40), (5, 14)] {
-            let err = StageKvTopology::resolve(s, e, 40).unwrap_err().to_string();
-            assert!(
-                err.contains("not a legal cut"),
-                "start {s}: unexpected error: {err}"
-            );
-        }
-        // Sanity: existing PP4 default cuts stay legal.
+    fn pp4_balanced_11_10_11_8_topology_mirrors_ratio2_and_hands_off_topk() {
+        let s0 = StageKvTopology::resolve(0, 11, 40).unwrap();
+        assert!(s0.import_kv_source.is_none() && !s0.import_topk);
+        assert_eq!(s0.export_kv_source, Some((8usize, 2i32)));
+        assert!(s0.export_topk && !s0.export_cand_blocks);
+
+        let s1 = StageKvTopology::resolve(11, 21, 40).unwrap();
+        assert_eq!(s1.import_kv_source, Some((8usize, 2i32, 0usize, 0usize)));
+        assert!(s1.import_topk && !s1.import_cand_blocks);
+        assert_eq!(s1.comp_cache_ratios, vec![2]);
+        assert_eq!(s1.export_kv_source, Some((20usize, 1i32)));
+        assert!(s1.export_topk && s1.has_cand_source_stage && s1.export_cand_blocks);
+
+        let s2 = StageKvTopology::resolve(21, 32, 40).unwrap();
+        assert_eq!(s2.import_kv_source, Some((20usize, 1i32, 0usize, 0usize)));
+        assert!(s2.import_topk && s2.import_cand_blocks);
+        assert_eq!(s2.export_kv_source, Some((20usize, 1i32)));
+        assert!(!s2.export_topk && s2.export_cand_blocks);
+
+        let s3 = StageKvTopology::resolve(32, 40, 40).unwrap();
+        assert_eq!(s3.import_kv_source, Some((20usize, 1i32, 0usize, 0usize)));
+        assert!(!s3.import_topk && s3.import_cand_blocks);
+        assert!(s3.export_kv_source.is_none() && !s3.export_topk && !s3.export_cand_blocks);
+
+        // Sanity: existing PP4 default cuts stay legal and out-of-range ranges are refused.
         for (s, e) in [(0usize, 8usize), (8, 20), (20, 32), (32, 40)] {
             StageKvTopology::resolve(s, e, 40).unwrap();
         }
-        // Out-of-range stage ranges are refused.
         assert!(StageKvTopology::resolve(14, 14, 40).is_err());
         assert!(StageKvTopology::resolve(20, 41, 40).is_err());
     }

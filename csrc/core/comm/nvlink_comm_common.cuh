@@ -83,10 +83,10 @@ inline constexpr int kPairLlBlocks = 9;
 inline constexpr int kPairBulkBlocks = 32;
 inline constexpr int kAgLlBlocks = 32;
 inline constexpr int kAgLlThreads = 256;
-// Dedicated 4-slot 2-hop dual-island NVLink P2P-LL ring for TP8-sharded dense
-// GEMM & Router Top-K (QKV P1, Router Top-6, DSpark5 main_proj, Compressor):
-// 4 slots x 9,216 uint4s (144 KiB/slot) = 576 KiB/GPU, zero escaping!
-inline constexpr size_t kShLlSlotU4 = 9216u;
+// Dedicated 4-slot NVLink P2P-LL ring for TP4/TP8-sharded dense GEMM & Router
+// Top-K (QKV P1, Router Top-K, DSpark5 main_proj, Compressor):
+// 4 slots x 16,384 uint4s (256 KiB/slot) = 1 MiB/GPU, zero escaping!
+inline constexpr size_t kShLlSlotU4 = 16384u;
 inline constexpr size_t kShLlTotalBytes = 4u * kShLlSlotU4 * sizeof(uint4);
 
 struct P2PDevTable {
@@ -1303,6 +1303,66 @@ static __device__ __forceinline__ void p2p_commit_push_gen_post_barrier(
       st_cg_u32(tbl->push_gen, gen);
     }
   }
+}
+
+inline constexpr size_t kBcastLlMaxU4 = 131072u;  // 1 MiB payload (8B/u4)
+
+// 1-RTT Zero-Barrier NVLink P2P LL Broadcast (TP2/TP4, <= 1 MiB, 8B-aligned).
+// Shares `pair_flags[1][self][64 + blockIdx.x]` and double-buffered
+// `pair_buf[0/1] + kAgLlOff` with `p2p_allgather_ll_kernel`/`p2p_alltoall_ll_kernel`.
+template <int W>
+__global__ __launch_bounds__(kAgLlThreads, 4) void p2p_broadcast_ll_kernel(
+    const P2PDevTable* __restrict__ tbl, uint8_t* __restrict__ buf,
+    size_t nbytes, int self, int root_rank) {
+  static_assert(W == 2 || W == 4);
+  uint32_t* ag_ptr = &tbl->pair_flags[1][self][64 + blockIdx.x];
+  const uint32_t gen = p2p_ll_next_gen(ag_ptr);
+  const uint32_t slot = gen & 1u;
+  const size_t tid =
+      static_cast<size_t>(blockIdx.x) * kAgLlThreads + threadIdx.x;
+  constexpr size_t stride = static_cast<size_t>(kAgLlBlocks) * kAgLlThreads;
+  const size_t n8 = nbytes >> 3;
+  const bool a8 = ((reinterpret_cast<uintptr_t>(buf) & 7u) == 0u);
+  const uint4* my_ag = reinterpret_cast<const uint4*>(
+      static_cast<const uint8_t*>(tbl->pair_buf[slot][self]) + kAgLlOff);
+  if (self == root_rank) {
+    for (size_t i = tid; i < n8; i += stride) {
+      const uint2 d = p2p_ld_u2(buf, i, a8);
+      const uint4 pkt = make_uint4(d.x, gen, d.y, gen);
+#pragma unroll
+      for (int step = 1; step < W; ++step) {
+        const int p = (self + step < W) ? (self + step) : (self + step - W);
+        uint4* pb = reinterpret_cast<uint4*>(
+            static_cast<uint8_t*>(tbl->pair_buf[slot][p]) + kAgLlOff);
+        st_volatile_v4_u32(pb + i, pkt);
+      }
+    }
+    __syncthreads();
+    if (threadIdx.x == 0) {
+#pragma unroll
+      for (int step = 1; step < W; ++step) {
+        const int p = (self + step < W) ? (self + step) : (self + step - W);
+        (void)p2p_ll_poll(
+            tbl, my_ag + kBcastLlMaxU4 + static_cast<size_t>(p) * kAgLlBlocks +
+                     blockIdx.x,
+            gen);
+      }
+    }
+  } else {
+    for (size_t i = tid; i < n8; i += stride) {
+      p2p_st_u2(buf, i, p2p_ll_poll(tbl, my_ag + i, gen), a8);
+    }
+    __syncthreads();
+    if (threadIdx.x == 0) {
+      uint4* root_ag = reinterpret_cast<uint4*>(
+          static_cast<uint8_t*>(tbl->pair_buf[slot][root_rank]) + kAgLlOff);
+      st_volatile_v4_u32(
+          root_ag + kBcastLlMaxU4 + static_cast<size_t>(self) * kAgLlBlocks +
+              blockIdx.x,
+          make_uint4(0u, gen, 0u, gen));
+    }
+  }
+  if (threadIdx.x == 0) *ag_ptr = gen;
 }
 
 }  // namespace onecat::comm

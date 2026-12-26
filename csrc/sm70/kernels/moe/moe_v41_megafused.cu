@@ -17,6 +17,7 @@
 #include "moe_fused_common.cuh"
 
 #include <algorithm>
+#include <atomic>
 
 namespace {
 
@@ -38,65 +39,6 @@ __device__ __forceinline__ int mf_fast_div_tok(int slot, int topk) {
 
 __device__ __forceinline__ uint32_t mf_pack_h2(half2 h) {
   return *reinterpret_cast<const uint32_t*>(&h);
-}
-
-__device__ __forceinline__ void mf_acc_fma_scale(MmaAcc8& dst,
-                                                 const MmaAcc8& src, float sc) {
-  dst.v0 = fmaf(src.v0, sc, dst.v0);
-  dst.v1 = fmaf(src.v1, sc, dst.v1);
-  dst.v2 = fmaf(src.v2, sc, dst.v2);
-  dst.v3 = fmaf(src.v3, sc, dst.v3);
-  dst.v4 = fmaf(src.v4, sc, dst.v4);
-  dst.v5 = fmaf(src.v5, sc, dst.v5);
-  dst.v6 = fmaf(src.v6, sc, dst.v6);
-  dst.v7 = fmaf(src.v7, sc, dst.v7);
-}
-
-__device__ __forceinline__ MmaAcc8 mf_fp8_qpn8_m8_kslice(
-    const uint4* __restrict__ code_ptr, const float* __restrict__ scale_row,
-    const half* __restrict__ a_ptr, int g_begin, int g_end, int groups_per_kb) {
-  MmaAcc8 total;
-  total.zero();
-  if (g_begin >= g_end) return total;
-  MmaAcc8 blk;
-  blk.zero();
-
-  const bool kb_pow2 = ((groups_per_kb & (groups_per_kb - 1)) == 0);
-  const int kb_shift = kb_pow2 ? (31 - __clz(groups_per_kb)) : 0;
-  int cur_kb = kb_pow2 ? (g_begin >> kb_shift) : (g_begin / groups_per_kb);
-  int next_kb_g = (cur_kb + 1) * groups_per_kb;
-
-  uint4 cur_q = __ldcs(code_ptr);
-  code_ptr += 32;
-
-#pragma unroll 1
-  for (int g = g_begin; g < g_end; ++g) {
-    uint4 next_q;
-    if (g + 1 < g_end) {
-      next_q = __ldcs(code_ptr);
-      code_ptr += 32;
-    }
-    const uint4 a01 = __ldg(reinterpret_cast<const uint4*>(a_ptr));
-    const uint4 a23 = __ldg(reinterpret_cast<const uint4*>(a_ptr + 8));
-    half2 w0, w1, w2, w3;
-    wload::dequant_fp8_qpn8_x8(make_uint2(cur_q.x, cur_q.y), w0, w1, w2, w3);
-    blk.mma(a01.x, a01.y, mf_pack_h2(w0), mf_pack_h2(w1));
-    blk.mma(a01.z, a01.w, mf_pack_h2(w2), mf_pack_h2(w3));
-    wload::dequant_fp8_qpn8_x8(make_uint2(cur_q.z, cur_q.w), w0, w1, w2, w3);
-    blk.mma(a23.x, a23.y, mf_pack_h2(w0), mf_pack_h2(w1));
-    blk.mma(a23.z, a23.w, mf_pack_h2(w2), mf_pack_h2(w3));
-    a_ptr += 16;
-    if (g + 1 < g_end) cur_q = next_q;
-
-    if (g + 1 == next_kb_g || g + 1 == g_end) {
-      const float sc = __ldg(scale_row + cur_kb) * 256.0f;
-      mf_acc_fma_scale(total, blk, sc);
-      blk.zero();
-      ++cur_kb;
-      next_kb_g += groups_per_kb;
-    }
-  }
-  return total;
 }
 
 // ============================================================================
@@ -154,7 +96,7 @@ __global__ __launch_bounds__(256, 4) void v41_fused_shgu_router_hmma_m8_kernel(
     const half* const a_ptr = x_fp16 + static_cast<size_t>(safe_row) * H +
                               static_cast<size_t>(g_begin) * 16;
 
-    MmaAcc8 total = mf_fp8_qpn8_m8_kslice(
+    MmaAcc8 total = wload::fp8_qpn8_m8_kslice_v2<false, false, true>(
         code_ptr, scale_row, a_ptr, g_begin, g_begin + kGrpsPerW,
         groups_per_kb);
     total.store_smem_tile<32>(s_mem.p[warp], 0, lane);
@@ -595,21 +537,25 @@ __global__ __launch_bounds__(32, 16) void moe_qpn_w13_ks4_swiglu_reduce_kernel(
   act_slots[static_cast<size_t>(slot) * I + col] = __float2half_rn(val);
 }
 
-// Single-pass fused MXFP4 W13 KS=1 + SwiGLU (8 warps, 4 CTAs/SM, 64 regs, 0B
-// stack): 97.3% of V100 raw uint2 HBM2 ceiling at S=36 (eliminates KS=4
-// partial write/read + SwiGLU reduce kernel; KS=4 retained for S < 24 / M=1).
-__global__ __launch_bounds__(256, 4) void moe_qpn_w13_ks1_8w_m8_kernel(
+// Single-pass fused MXFP4 W13 KS=1 + SwiGLU:
+//   - 4-warp (128 thr, 8 CTAs/SM = 640 resident CTAs, 4 KiB SMEM, 2-deep
+//     prefetch): eliminates 1.46-wave tail penalty on TP4 I=576 (18 tiles/exp).
+//   - 8-warp (256 thr, 4 CTAs/SM = 320 resident CTAs, 2-deep prefetch): TP8 I=288.
+template <int NW>
+__global__ __launch_bounds__(NW * 32, (NW == 4) ? 8 : 4) void moe_qpn_w13_ks1_m8_kernel(
     const uint8_t* __restrict__ qcodes, const uint8_t* __restrict__ qscales,
     const float* __restrict__ gscales, const half* __restrict__ x,
     const float* __restrict__ probs, half* __restrict__ act_slots,
     const int32_t* __restrict__ perm, const int32_t* __restrict__ gids,
     const int32_t* __restrict__ goff, int I, int topk, float swiglu_limit) {
+  static_assert(NW == 4 || NW == 8);
   constexpr int K = 5120;
-  constexpr int G = K >> 4;   // 320
-  constexpr int SG = G >> 1;  // 160
-  constexpr int G_W = 80;     // 320 / 4
+  constexpr int G = K >> 4;       // 320
+  constexpr int SG = G >> 1;      // 160
+  constexpr int WP = NW >> 1;     // 2 (NW=4) or 4 (NW=8) warps/proj
+  constexpr int G_W = G / WP;     // 160 or 80
 
-  __shared__ float cs[2][4][8 * 32];  // 8,192 B
+  __shared__ float cs[2][WP][8 * 32];  // 4,096 B (NW=4) or 8,192 B (NW=8)
   __shared__ int32_t slots[8];
 
   const int grp = static_cast<int>(blockIdx.y);
@@ -622,8 +568,8 @@ __global__ __launch_bounds__(256, 4) void moe_qpn_w13_ks1_8w_m8_kernel(
   const int tid = static_cast<int>(threadIdx.x);
   const int lane = tid & 31;
   const int warp = tid >> 5;
-  const int proj = warp >> 2;
-  const int lw = warp & 3;
+  const int proj = (NW == 4) ? (warp >> 1) : (warp >> 2);
+  const int lw = warp & (WP - 1);
   const int qp = (lane >> 2) & 3;
   const int r = (lane & 3) + ((lane & 16) ? 4 : 0);
   const int tile = static_cast<int>(blockIdx.x) + proj * (I >> 5);
@@ -648,31 +594,41 @@ __global__ __launch_bounds__(256, 4) void moe_qpn_w13_ks1_8w_m8_kernel(
     const half* const xr = x + static_cast<size_t>(safe_tok) * K;
 
     float c[8] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
-#pragma unroll 2
-    for (int g = g0; g < gend; g += 2) {
-      const uint2 q0 = __ldcs(cb + static_cast<size_t>(g) * 32);
-      const uint2 q1 = __ldcs(cb + static_cast<size_t>(g + 1) * 32);
-      const half2 sc2 =
-          qpn_e8m0_to_half2(__ldcs(sb + static_cast<size_t>(g >> 1) * 32));
-      half2 b0, b1, b2, b3, b4, b5, b6, b7;
-      {
-        const uint4 a01 = __ldg(reinterpret_cast<const uint4*>(xr + g * 16));
-        const uint4 a23 =
-            __ldg(reinterpret_cast<const uint4*>(xr + g * 16 + 8));
-        qpn_dequant8_tm(q0.x, sc2, b0, b1, b2, b3);
-        qpn_dequant8_tm(q0.y, sc2, b4, b5, b6, b7);
-        ONECAT_QPN_MMA_8N8K4(c, a01.x, a01.y, mf_pack_h2(b0), mf_pack_h2(b1));
-        ONECAT_QPN_MMA_8N8K4(c, a01.z, a01.w, mf_pack_h2(b2), mf_pack_h2(b3));
-        ONECAT_QPN_MMA_8N8K4(c, a23.x, a23.y, mf_pack_h2(b4), mf_pack_h2(b5));
-        ONECAT_QPN_MMA_8N8K4(c, a23.z, a23.w, mf_pack_h2(b6), mf_pack_h2(b7));
+    uint2 q_n[4];
+    uint8_t sc_n[2];
+#pragma unroll
+    for (int i = 0; i < 4; ++i) {
+      q_n[i] = __ldcs(cb + static_cast<size_t>(g0 + i) * 32);
+    }
+    sc_n[0] = __ldcs(sb + static_cast<size_t>(g0 >> 1) * 32);
+    sc_n[1] = __ldcs(sb + static_cast<size_t>((g0 >> 1) + 1) * 32);
+
+#pragma unroll 1
+    for (int g = g0; g < gend; g += 4) {
+      uint2 q[4];
+      uint8_t sc[2];
+#pragma unroll
+      for (int i = 0; i < 4; ++i) q[i] = q_n[i];
+      sc[0] = sc_n[0];
+      sc[1] = sc_n[1];
+      if (g + 4 < gend) {
+#pragma unroll
+        for (int i = 0; i < 4; ++i) {
+          q_n[i] = __ldcs(cb + static_cast<size_t>(g + 4 + i) * 32);
+        }
+        sc_n[0] = __ldcs(sb + static_cast<size_t>((g >> 1) + 2) * 32);
+        sc_n[1] = __ldcs(sb + static_cast<size_t>((g >> 1) + 3) * 32);
       }
-      {
+#pragma unroll
+      for (int i = 0; i < 4; ++i) {
+        const half2 sc2 = qpn_e8m0_to_half2(sc[i >> 1]);
+        half2 b0, b1, b2, b3, b4, b5, b6, b7;
         const uint4 a01 =
-            __ldg(reinterpret_cast<const uint4*>(xr + (g + 1) * 16));
+            __ldg(reinterpret_cast<const uint4*>(xr + (g + i) * 16));
         const uint4 a23 =
-            __ldg(reinterpret_cast<const uint4*>(xr + (g + 1) * 16 + 8));
-        qpn_dequant8_tm(q1.x, sc2, b0, b1, b2, b3);
-        qpn_dequant8_tm(q1.y, sc2, b4, b5, b6, b7);
+            __ldg(reinterpret_cast<const uint4*>(xr + (g + i) * 16 + 8));
+        qpn_dequant8_tm(q[i].x, sc2, b0, b1, b2, b3);
+        qpn_dequant8_tm(q[i].y, sc2, b4, b5, b6, b7);
         ONECAT_QPN_MMA_8N8K4(c, a01.x, a01.y, mf_pack_h2(b0), mf_pack_h2(b1));
         ONECAT_QPN_MMA_8N8K4(c, a01.z, a01.w, mf_pack_h2(b2), mf_pack_h2(b3));
         ONECAT_QPN_MMA_8N8K4(c, a23.x, a23.y, mf_pack_h2(b4), mf_pack_h2(b5));
@@ -688,14 +644,16 @@ __global__ __launch_bounds__(256, 4) void moe_qpn_w13_ks1_8w_m8_kernel(
     }
     __syncthreads();
 
-    if (tid < rows * 32) {
-      const int row = tid >> 5;
-      const int col = tid & 31;
+    for (int t = tid; t < rows * 32; t += NW * 32) {
+      const int row = t >> 5;
+      const int col = t & 31;
       const int slot = slots[row];
-      const float gsum = (cs[0][0][tid] + cs[0][1][tid]) +
-                         (cs[0][2][tid] + cs[0][3][tid]);
-      const float usum = (cs[1][0][tid] + cs[1][1][tid]) +
-                         (cs[1][2][tid] + cs[1][3][tid]);
+      float gsum = cs[0][0][t] + cs[0][1][t];
+      float usum = cs[1][0][t] + cs[1][1][t];
+      if constexpr (WP == 4) {
+        gsum += cs[0][2][t] + cs[0][3][t];
+        usum += cs[1][2][t] + cs[1][3][t];
+      }
       float gate = __half2float(__float2half_rn(gsum * ep_sc));
       float up = __half2float(__float2half_rn(usum * ep_sc));
       apply_swiglu_limit(gate, up, swiglu_limit);
@@ -709,9 +667,10 @@ __global__ __launch_bounds__(256, 4) void moe_qpn_w13_ks1_8w_m8_kernel(
 
 // ============================================================================
 // 4. W2 SG=4 (640 CTAs = 8/SM) with 4-Way Split Inline FP8-QPN8 Shared Down
-//    sg=0..2: 4 K16-grps (2 warps), sg=3: 6 K16-grps (3 warps). 80 regs, 0B stack!
+//    K=288: sg=0..2 4 grps (2w), sg=3 6 grps (3w).
+//    K=576: sg=0..2 8 grps (2w), sg=3 12 grps (3w). 80 regs, 0B stack!
 // ============================================================================
-template <int SG, int MAX_M, int MAX_S>
+template <int K, int SG, int MAX_M, int MAX_S>
 __global__ __launch_bounds__(96, 8) void moe_qpn_w2_sg_w3_lowreg_shdn_kernel(
     const uint8_t* __restrict__ qcodes, const uint8_t* __restrict__ qscales,
     const float* __restrict__ gscales, const half* __restrict__ act_slots,
@@ -720,12 +679,12 @@ __global__ __launch_bounds__(96, 8) void moe_qpn_w2_sg_w3_lowreg_shdn_kernel(
     const float* __restrict__ sh_dn_scales, const half* __restrict__ sh_mid_fp16,
     float* __restrict__ w2_part, int N, int topk, int ngroups_max, int tokens,
     int block_n, int block_k) {
-  static_assert(SG == 4);
-  constexpr int K = 288;
+  static_assert(SG == 4 && (K == 288 || K == 576));
   constexpr int W2SK = 3;
-  constexpr int G = 18;
-  constexpr int GW = 6;
-  constexpr int SG_K = 9;
+  constexpr int G = K >> 4;        // 18 or 36
+  constexpr int GW = G / W2SK;     // 6  or 12
+  constexpr int SG_K = G >> 1;     // 9  or 18
+  constexpr int kShPerW = K / 144; // 2  or 4 (block_k=32 aligned!)
 
   __shared__ float acc[W2SK][MAX_M][33];
   __shared__ int32_t sgoff[MAX_S + 1];
@@ -767,35 +726,78 @@ __global__ __launch_bounds__(96, 8) void moe_qpn_w2_sg_w3_lowreg_shdn_kernel(
   const int ngroups = s_ngroups;
 
   // 4-way split FP8-QPN8 shared_down across sg = 0..3 into initial FP32 acc.
+  // For K=576 (36 groups, block_k=32 aligned): sg=0,1 take 8 groups (2w x 4)
+  // while sg=2,3 take 10 groups (4+4+2) to counterbalance sg=0,1 getting +1
+  // routed expert whenever ngroups % 4 in {1, 2}.
   if (sh_dn_codes != nullptr) {
-    const int sh_g_base = sg * 4;
-    const int sh_warps = (sg == 3) ? 3 : 2;
-    if (warp < sh_warps) {
-      const int sh_gb = sh_g_base + warp * 2;
-      const int safe_row = (r < tokens) ? r : 0;
+    int sh_gb = 0;
+    int sh_cnt = 0;
+    if constexpr (K == 576) {
+      const int sg_base = (sg == 0) ? 0 : ((sg == 1) ? 8 : ((sg == 2) ? 16 : 26));
+      const int sg_tot = (sg < 2) ? 8 : 10;
+      const int w_off = warp * 4;
+      sh_gb = sg_base + w_off;
+      sh_cnt = (w_off < sg_tot) ? min(4, sg_tot - w_off) : 0;
+    } else {
+      const int sh_warps = (sg == 3) ? 3 : 2;
+      if (warp < sh_warps) {
+        sh_gb = sg * (2 * kShPerW) + warp * kShPerW;
+        sh_cnt = kShPerW;
+      }
+    }
+    if (sh_cnt > 0) {
       const int groups_per_kb = block_k >> 4;
       const int num_kb = ceil_div(K, block_k);
       const int nb = (block_n == 32) ? tile : ((tile * 32) / block_n);
       const uint4* const cp =
           reinterpret_cast<const uint4*>(sh_dn_codes) +
           (static_cast<size_t>(tile) * G + sh_gb) * 32u + lane;
-      MmaAcc8 sh_tot = mf_fp8_qpn8_m8_kslice(
-          cp, sh_dn_scales + static_cast<size_t>(nb) * num_kb,
-          sh_mid_fp16 + static_cast<size_t>(safe_row) * K + sh_gb * 16, sh_gb,
-          sh_gb + 2, groups_per_kb);
-      if (row0 < tokens) {
-        float* const d0 = &acc[warp][row0][col0];
-        d0[0] = sh_tot.v0;
-        d0[1] = sh_tot.v1;
-        d0[4] = sh_tot.v4;
-        d0[5] = sh_tot.v5;
-      }
-      if (row2 < tokens) {
-        float* const d2 = &acc[warp][row2][col0];
-        d2[0] = sh_tot.v2;
-        d2[1] = sh_tot.v3;
-        d2[4] = sh_tot.v6;
-        d2[5] = sh_tot.v7;
+      const float* const sr = sh_dn_scales + static_cast<size_t>(nb) * num_kb;
+      auto store_sh = [&](int m0, int m_rem, const MmaAcc8& sh_tot) {
+        if (row0 < m_rem) {
+          float* const d0 = &acc[warp][m0 + row0][col0];
+          d0[0] = sh_tot.v0; d0[1] = sh_tot.v1; d0[4] = sh_tot.v4; d0[5] = sh_tot.v5;
+        }
+        if (row2 < m_rem) {
+          float* const d2 = &acc[warp][m0 + row2][col0];
+          d2[0] = sh_tot.v2; d2[1] = sh_tot.v3; d2[4] = sh_tot.v6; d2[5] = sh_tot.v7;
+        }
+      };
+      if constexpr (MAX_M > 8) {
+        if (tokens > 8) {
+          const int sr0 = (r < 8) ? r : 0;
+          const int sr1 = (r < min(8, tokens - 8)) ? (8 + r) : 0;
+          MmaAcc8 t0, t1;
+          wload::fp8_qpn8_m16_kslice_v2<false>(
+              cp, sr, sh_mid_fp16 + static_cast<size_t>(sr0) * K + sh_gb * 16,
+              sh_mid_fp16 + static_cast<size_t>(sr1) * K + sh_gb * 16, sh_gb,
+              sh_gb + sh_cnt, groups_per_kb, t0, t1);
+          store_sh(0, 8, t0);
+          store_sh(8, min(8, tokens - 8), t1);
+          if constexpr (MAX_M > 16) {
+            if (tokens > 16) {
+              const int rem2 = tokens - 16;
+              const int sr2 = (r < rem2) ? (16 + r) : 0;
+              MmaAcc8 t2 = wload::fp8_qpn8_m8_kslice_v2<false, false, true>(
+                  cp, sr,
+                  sh_mid_fp16 + static_cast<size_t>(sr2) * K + sh_gb * 16,
+                  sh_gb, sh_gb + sh_cnt, groups_per_kb);
+              store_sh(16, rem2, t2);
+            }
+          }
+        } else {
+          const int safe_row = (r < tokens) ? r : 0;
+          MmaAcc8 sh_tot = wload::fp8_qpn8_m8_kslice_v2<false, false, true>(
+              cp, sr, sh_mid_fp16 + static_cast<size_t>(safe_row) * K + sh_gb * 16,
+              sh_gb, sh_gb + sh_cnt, groups_per_kb);
+          store_sh(0, tokens, sh_tot);
+        }
+      } else {
+        const int safe_row = (r < tokens) ? r : 0;
+        MmaAcc8 sh_tot = wload::fp8_qpn8_m8_kslice_v2<false, false, true>(
+            cp, sr, sh_mid_fp16 + static_cast<size_t>(safe_row) * K + sh_gb * 16,
+            sh_gb, sh_gb + sh_cnt, groups_per_kb);
+        store_sh(0, tokens, sh_tot);
       }
     }
   }
@@ -920,8 +922,9 @@ __global__ __launch_bounds__(96, 8) void moe_qpn_w2_sg_w3_lowreg_shdn_kernel(
 
 // ============================================================================
 // 5. Direct-Out W2 Route-ZB (L0, L13, L19) with Inline FP8-QPN8 Shared Down
-//    Warps 0..8 compute the 9 K32 blocks of shared_down in parallel (~1.5 us)!
+//    Warps 0..8 compute shared_down in parallel (2 or 4 K16-grps/warp)!
 // ============================================================================
+template <int K, int MAX_M = 8, int MAX_S = 64>
 __global__ __launch_bounds__(384, 2) void moe_qpn_w2_route_zb_shdn_m8_kernel(
     const uint8_t* __restrict__ qcodes, const uint8_t* __restrict__ qscales,
     const float* __restrict__ gscales, const half* __restrict__ act_slots,
@@ -930,14 +933,15 @@ __global__ __launch_bounds__(384, 2) void moe_qpn_w2_route_zb_shdn_m8_kernel(
     const float* __restrict__ sh_dn_scales, const half* __restrict__ sh_mid_fp16,
     float* __restrict__ out_f32, int N, int topk, int ngroups_max, int tokens,
     int block_n, int block_k) {
-  constexpr int K = 288;
+  static_assert(K == 288 || K == 576);
   constexpr int NW = 12;
-  constexpr int G = 18;
-  constexpr int SG = 9;
+  constexpr int G = K >> 4;        // 18 or 36
+  constexpr int SG = G >> 1;       // 9  or 18
+  constexpr int kShPerW = K / 144; // 2  or 4
 
-  __shared__ float acc[8][33];
-  __shared__ int32_t sgoff[65];
-  __shared__ int32_t sgid[64];
+  __shared__ float acc[MAX_M][33];
+  __shared__ int32_t sgoff[MAX_S + 1];
+  __shared__ int32_t sgid[MAX_S];
   __shared__ int32_t s_ngroups;
 
   const int tid = static_cast<int>(threadIdx.x);
@@ -972,33 +976,38 @@ __global__ __launch_bounds__(384, 2) void moe_qpn_w2_route_zb_shdn_m8_kernel(
   __syncthreads();
   const int ngroups = s_ngroups;
 
-  // 9-way parallel FP8-QPN8 shared_down across warps 0..8 (2 K16-groups/warp).
+  // 9-way parallel FP8-QPN8 shared_down across warps 0..8 (2 or 4 K16-grps/warp).
   if (sh_dn_codes != nullptr && warp < 9) {
-    const int sh_gb = warp * 2;
-    const int safe_row = (r < tokens) ? r : 0;
+    const int sh_gb = warp * kShPerW;
     const int groups_per_kb = block_k >> 4;
     const int num_kb = ceil_div(K, block_k);
     const int nb = (block_n == 32) ? tile : ((tile * 32) / block_n);
     const uint4* const cp =
         reinterpret_cast<const uint4*>(sh_dn_codes) +
         (static_cast<size_t>(tile) * G + sh_gb) * 32u + lane;
-    MmaAcc8 sh_tot = mf_fp8_qpn8_m8_kslice(
-        cp, sh_dn_scales + static_cast<size_t>(nb) * num_kb,
-        sh_mid_fp16 + static_cast<size_t>(safe_row) * K + sh_gb * 16, sh_gb,
-        sh_gb + 2, groups_per_kb);
-    if (row0 < tokens) {
-      float* const d0 = &acc[row0][col0];
-      atomicAdd(d0 + 0, sh_tot.v0);
-      atomicAdd(d0 + 1, sh_tot.v1);
-      atomicAdd(d0 + 4, sh_tot.v4);
-      atomicAdd(d0 + 5, sh_tot.v5);
-    }
-    if (row2 < tokens) {
-      float* const d2 = &acc[row2][col0];
-      atomicAdd(d2 + 0, sh_tot.v2);
-      atomicAdd(d2 + 1, sh_tot.v3);
-      atomicAdd(d2 + 4, sh_tot.v6);
-      atomicAdd(d2 + 5, sh_tot.v7);
+    const float* const sr = sh_dn_scales + static_cast<size_t>(nb) * num_kb;
+    const int m_tiles = (tokens + 7) >> 3;
+    for (int mb = 0; mb < m_tiles; ++mb) {
+      const int m0 = mb * 8;
+      const int m_rem = min(8, tokens - m0);
+      const int safe_row = (r < m_rem) ? (m0 + r) : 0;
+      MmaAcc8 sh_tot = wload::fp8_qpn8_m8_kslice_v2<false, false, true>(
+          cp, sr, sh_mid_fp16 + static_cast<size_t>(safe_row) * K + sh_gb * 16,
+          sh_gb, sh_gb + kShPerW, groups_per_kb);
+      if (row0 < m_rem) {
+        float* const d0 = &acc[m0 + row0][col0];
+        atomicAdd(d0 + 0, sh_tot.v0);
+        atomicAdd(d0 + 1, sh_tot.v1);
+        atomicAdd(d0 + 4, sh_tot.v4);
+        atomicAdd(d0 + 5, sh_tot.v5);
+      }
+      if (row2 < m_rem) {
+        float* const d2 = &acc[m0 + row2][col0];
+        atomicAdd(d2 + 0, sh_tot.v2);
+        atomicAdd(d2 + 1, sh_tot.v3);
+        atomicAdd(d2 + 4, sh_tot.v6);
+        atomicAdd(d2 + 5, sh_tot.v7);
+      }
     }
   }
 
@@ -1191,8 +1200,11 @@ extern "C" OnecatStatus onecat_moe_mxfp4_qpn_forward_sg4_fused_shared_fp32(
   const int S = M * top_k;
   const bool direct_out =
       (w2_part_out_fp32 == nullptr && desc->output_fp32 != nullptr);
-  if (M > 8 || S <= 0 || S > 64 || H != 5120 || I != 288 || E <= 0 ||
-      shared_block_n <= 0 || (shared_block_n & 31) != 0 ||
+  const int max_m = (I == 576) ? 24 : 8;
+  const int max_s = (I == 576) ? 96 : 64;
+  if (M > max_m || S <= 0 || S > max_s || H != 5120 ||
+      (I != 288 && I != 576) || E <= 0 || shared_block_n <= 0 ||
+      (shared_block_n & 31) != 0 ||
       (shared_block_k != 16 && shared_block_k != 32)) {
     onecat::detail::set_last_error(
         "onecat_moe_mxfp4_qpn_forward_sg4_fused_shared_fp32: unsupported shape");
@@ -1208,17 +1220,24 @@ extern "C" OnecatStatus onecat_moe_mxfp4_qpn_forward_sg4_fused_shared_fp32(
         "onecat_moe_mxfp4_qpn_forward_sg4_fused_shared_fp32: null pointer");
     return ONECAT_ERR_INVALID_ARG;
   }
+  const int ngroups_max = std::min(S, E);
+  // TP4 I=576 has 18 tiles/expert (vs 9 on TP8 I=288): S=15 (DSpark5 B=1)
+  // already fills 270 CTAs (0.84 wave at NW=8, zero part_gu HBM / reduce!).
+  const bool use_ks1 = (I == 576) ? (S >= 12 && ngroups_max >= 12)
+                                  : (S >= 24 && ngroups_max >= 24);
   const size_t act_bytes =
       align_up_size(static_cast<size_t>(S) * I * sizeof(half), 256u);
   const size_t w13_part_bytes =
-      align_up_size(static_cast<size_t>(4) * S * 2 * I * sizeof(float), 256u);
+      use_ks1 ? 0u
+              : align_up_size(static_cast<size_t>(4) * S * 2 * I * sizeof(float),
+                              256u);
   if (desc->workspace_bytes < act_bytes + w13_part_bytes) {
     onecat::detail::set_last_error(
         "onecat_moe_mxfp4_qpn_forward_sg4_fused_shared_fp32: workspace too small");
     return ONECAT_ERR_OOM;
   }
-  onecat::detail::ScopedDevice dev_guard(
-      onecat::sm70::resolve_device(sess, stream));
+  const int dev_id = onecat::sm70::resolve_device(sess, stream);
+  onecat::detail::ScopedDevice dev_guard(dev_id);
   if (dev_guard.err != cudaSuccess) {
     return onecat::detail::check_cuda(
         dev_guard.err, "onecat_moe_mxfp4_qpn_forward_sg4_fused_shared_fp32");
@@ -1232,16 +1251,25 @@ extern "C" OnecatStatus onecat_moe_mxfp4_qpn_forward_sg4_fused_shared_fp32(
   auto* ws = static_cast<uint8_t*>(desc->workspace);
   auto* act_slots = reinterpret_cast<half*>(ws);
   auto* part_gu = reinterpret_cast<float*>(ws + act_bytes);
-  const int ngroups_max = std::min(S, E);
 
-  if (S >= 24 && ngroups_max >= 24) {
+  if (use_ks1) {
     const dim3 grid_w13(static_cast<unsigned>(I >> 5),
                         static_cast<unsigned>(ngroups_max));
-    moe_qpn_w13_ks1_8w_m8_kernel<<<grid_w13, 256, 0, cu_stream>>>(
-        w13c, w13s, desc->w13_gscales, hidden, desc->expert_weights, act_slots,
-        pre_perm, pre_gids, pre_goff, I, top_k, desc->swiglu_limit);
-    OnecatStatus st = check_kernel_launch("moe_qpn_w13_ks1_8w_m8_kernel");
-    if (st != ONECAT_OK) return st;
+    if (I == 576 && S >= 24 && S <= 36) {
+      moe_qpn_w13_ks1_m8_kernel<4><<<grid_w13, 128, 0, cu_stream>>>(
+          w13c, w13s, desc->w13_gscales, hidden, desc->expert_weights,
+          act_slots, pre_perm, pre_gids, pre_goff, I, top_k,
+          desc->swiglu_limit);
+      OnecatStatus st = check_kernel_launch("moe_qpn_w13_ks1_m8_kernel<4>");
+      if (st != ONECAT_OK) return st;
+    } else {
+      moe_qpn_w13_ks1_m8_kernel<8><<<grid_w13, 256, 0, cu_stream>>>(
+          w13c, w13s, desc->w13_gscales, hidden, desc->expert_weights,
+          act_slots, pre_perm, pre_gids, pre_goff, I, top_k,
+          desc->swiglu_limit);
+      OnecatStatus st = check_kernel_launch("moe_qpn_w13_ks1_m8_kernel<8>");
+      if (st != ONECAT_OK) return st;
+    }
   } else {
     const dim3 grid_w13(static_cast<unsigned>(I >> 5),
                         static_cast<unsigned>(ngroups_max), 4u);
@@ -1259,21 +1287,81 @@ extern "C" OnecatStatus onecat_moe_mxfp4_qpn_forward_sg4_fused_shared_fp32(
     if (st != ONECAT_OK) return st;
   }
 
-  if (direct_out) {
-    moe_qpn_w2_route_zb_shdn_m8_kernel<<<static_cast<unsigned>(H >> 5), 384, 0,
-                                         cu_stream>>>(
-        w2c, w2s, desc->w2_gscales, act_slots, pre_perm, pre_gids, pre_goff,
-        shared_dn_codes, shared_dn_scales,
-        static_cast<const half*>(shared_mid_fp16), desc->output_fp32, H, top_k,
-        ngroups_max, M, shared_block_n, shared_block_k);
-    return check_kernel_launch("moe_qpn_w2_route_zb_shdn_m8_kernel");
-  }
-
-  const dim3 grid_w2(static_cast<unsigned>(H >> 5), 4u);
-  moe_qpn_w2_sg_w3_lowreg_shdn_kernel<4, 8, 64><<<grid_w2, 96, 0, cu_stream>>>(
-      w2c, w2s, desc->w2_gscales, act_slots, pre_perm, pre_gids, pre_goff,
-      shared_dn_codes, shared_dn_scales,
-      static_cast<const half*>(shared_mid_fp16), w2_part_out_fp32, H, top_k,
-      ngroups_max, M, shared_block_n, shared_block_k);
-  return check_kernel_launch("moe_qpn_w2_sg_w3_lowreg_shdn_kernel<4,8,64>");
+  auto launch_w2 = [&]<int KD>() -> OnecatStatus {
+    if (direct_out) {
+      if (M <= 8 && S <= 64) {
+        moe_qpn_w2_route_zb_shdn_m8_kernel<KD, 8, 64>
+            <<<static_cast<unsigned>(H >> 5), 384, 0, cu_stream>>>(
+                w2c, w2s, desc->w2_gscales, act_slots, pre_perm, pre_gids,
+                pre_goff, shared_dn_codes, shared_dn_scales,
+                static_cast<const half*>(shared_mid_fp16), desc->output_fp32, H,
+                top_k, ngroups_max, M, shared_block_n, shared_block_k);
+        return check_kernel_launch("moe_qpn_w2_route_zb_shdn_m8_kernel<8,64>");
+      }
+      if (M <= 16 && S <= 96) {
+        moe_qpn_w2_route_zb_shdn_m8_kernel<KD, 16, 96>
+            <<<static_cast<unsigned>(H >> 5), 384, 0, cu_stream>>>(
+                w2c, w2s, desc->w2_gscales, act_slots, pre_perm, pre_gids,
+                pre_goff, shared_dn_codes, shared_dn_scales,
+                static_cast<const half*>(shared_mid_fp16), desc->output_fp32, H,
+                top_k, ngroups_max, M, shared_block_n, shared_block_k);
+        return check_kernel_launch("moe_qpn_w2_route_zb_shdn_m8_kernel<16,96>");
+      }
+      moe_qpn_w2_route_zb_shdn_m8_kernel<KD, 24, 96>
+          <<<static_cast<unsigned>(H >> 5), 384, 0, cu_stream>>>(
+              w2c, w2s, desc->w2_gscales, act_slots, pre_perm, pre_gids,
+              pre_goff, shared_dn_codes, shared_dn_scales,
+              static_cast<const half*>(shared_mid_fp16), desc->output_fp32, H,
+              top_k, ngroups_max, M, shared_block_n, shared_block_k);
+      return check_kernel_launch("moe_qpn_w2_route_zb_shdn_m8_kernel<24,96>");
+    }
+    const dim3 grid_w2(static_cast<unsigned>(H >> 5), 4u);
+    if (M <= 8 && S <= 64) {
+      moe_qpn_w2_sg_w3_lowreg_shdn_kernel<KD, 4, 8, 64>
+          <<<grid_w2, 96, 0, cu_stream>>>(
+              w2c, w2s, desc->w2_gscales, act_slots, pre_perm, pre_gids,
+              pre_goff, shared_dn_codes, shared_dn_scales,
+              static_cast<const half*>(shared_mid_fp16), w2_part_out_fp32, H,
+              top_k, ngroups_max, M, shared_block_n, shared_block_k);
+      return check_kernel_launch("moe_qpn_w2_sg_w3_lowreg_shdn_kernel<8,64>");
+    }
+    static std::atomic<uint32_t> shdn_m16_carve{0u};
+    const uint32_t dbit =
+        (dev_id >= 0 && dev_id < 32) ? (1u << dev_id) : 0u;
+    if (M <= 16) {
+      if (dbit == 0u ||
+          (shdn_m16_carve.load(std::memory_order_relaxed) & dbit) == 0u) {
+        (void)cudaFuncSetAttribute(
+            moe_qpn_w2_sg_w3_lowreg_shdn_kernel<KD, 4, 16, 96>,
+            cudaFuncAttributePreferredSharedMemoryCarveout,
+            cudaSharedmemCarveoutMaxShared);
+        if (dbit != 0u) shdn_m16_carve.fetch_or(dbit, std::memory_order_relaxed);
+      }
+      moe_qpn_w2_sg_w3_lowreg_shdn_kernel<KD, 4, 16, 96>
+          <<<grid_w2, 96, 0, cu_stream>>>(
+              w2c, w2s, desc->w2_gscales, act_slots, pre_perm, pre_gids,
+              pre_goff, shared_dn_codes, shared_dn_scales,
+              static_cast<const half*>(shared_mid_fp16), w2_part_out_fp32, H,
+              top_k, ngroups_max, M, shared_block_n, shared_block_k);
+      return check_kernel_launch("moe_qpn_w2_sg_w3_lowreg_shdn_kernel<16,96>");
+    }
+    static std::atomic<uint32_t> shdn_m24_carve{0u};
+    if (dbit == 0u ||
+        (shdn_m24_carve.load(std::memory_order_relaxed) & dbit) == 0u) {
+      (void)cudaFuncSetAttribute(
+          moe_qpn_w2_sg_w3_lowreg_shdn_kernel<KD, 4, 24, 96>,
+          cudaFuncAttributePreferredSharedMemoryCarveout,
+          cudaSharedmemCarveoutMaxShared);
+      if (dbit != 0u) shdn_m24_carve.fetch_or(dbit, std::memory_order_relaxed);
+    }
+    moe_qpn_w2_sg_w3_lowreg_shdn_kernel<KD, 4, 24, 96>
+        <<<grid_w2, 96, 0, cu_stream>>>(
+            w2c, w2s, desc->w2_gscales, act_slots, pre_perm, pre_gids, pre_goff,
+            shared_dn_codes, shared_dn_scales,
+            static_cast<const half*>(shared_mid_fp16), w2_part_out_fp32, H,
+            top_k, ngroups_max, M, shared_block_n, shared_block_k);
+    return check_kernel_launch("moe_qpn_w2_sg_w3_lowreg_shdn_kernel<24,96>");
+  };
+  return (I == 288) ? launch_w2.template operator()<288>()
+                    : launch_w2.template operator()<576>();
 }

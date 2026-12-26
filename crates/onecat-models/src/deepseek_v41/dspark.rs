@@ -186,7 +186,7 @@ impl DeepseekV41Rank {
             let can_fuse_next = li + 1 < dspark.layers.len();
             let can_fuse_final = !can_fuse_next && fuse_ll_ar_mhc && t <= 24;
             let fuse_moe_ar = fuse_ll_ar_mhc;
-            let allow_defer_w2_sg4 = (can_fuse_next || can_fuse_final) && fuse_ll_ar_mhc;
+            let allow_defer_w2_sg4 = fuse_ll_ar_mhc && t <= 24;
             let w2_defer = self.run_moe_block(
                 sess,
                 tp_comm,
@@ -233,6 +233,7 @@ impl DeepseekV41Rank {
                     DevicePtr::from_buf(&self.d_block_out_fp32),
                     t,
                     true,
+                    w2_defer,
                     stream,
                 )?;
                 attn_mhc_precomputed = false;

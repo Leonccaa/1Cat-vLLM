@@ -1287,22 +1287,31 @@ OnecatStatus onecat_attn_mla_dcp_int8_ll_fused(
     return ONECAT_ERR_INVALID_ARG;
   }
   const int32_t m = attn_desc->num_tokens;
+  const int32_t lh = attn_desc->local_q_heads;
+  const bool is_h16 = (lh == 16);
+  const int32_t max_m = is_h16 ? 32 : 64;
   if (comm->world_size != 4 || comm->p2p_group == nullptr ||
-      !comm->has_nvlink_p2p || attn_desc->local_q_heads != 8 ||
+      !comm->has_nvlink_p2p || (lh != 8 && lh != 16) ||
       attn_desc->head_dim != 512 || attn_desc->dcp_size != 4 ||
-      attn_desc->dcp_rank != comm->rank || attn_desc->ratio <= 0 || m > 64 ||
-      combine_desc->num_tokens != m || combine_desc->num_q_heads != 8 ||
+      attn_desc->dcp_rank != comm->rank || attn_desc->ratio < 0 || m > max_m ||
+      combine_desc->num_tokens != m || combine_desc->num_q_heads != lh ||
       combine_desc->head_dim != 512 || combine_desc->num_shards != 4 ||
-      combine_desc->group2_layout != 0) {
+      (!is_h16 && combine_desc->group2_layout != 0)) {
     onecat::detail::set_last_error(
         "onecat_attn_mla_dcp_int8_ll_fused: unsupported config");
     return ONECAT_ERR_UNSUPPORTED;
   }
-  const bool use_4grp = (m >= 5);
+  const int32_t num_hg = lh >> 3;
+  const bool use_4grp = is_h16 || (m >= 5);
   const int32_t sk =
-      use_4grp ? ((m <= 8) ? 10 : ((m <= 12) ? 6 : ((m <= 16) ? 5 : ((m <= 24) ? 3 : ((m <= 40) ? 2 : 1)))))
-               : 10;
-  const size_t slots = static_cast<size_t>(m) * static_cast<size_t>(sk);
+      (attn_desc->ratio == 0)
+          ? ((m <= 20) ? 2 : 1)
+          : (is_h16 ? ((m <= 4) ? 10 : ((m <= 6) ? 6 : ((m <= 8) ? 5 : ((m <= 10) ? 4 : ((m <= 12) ? 3 : ((m <= 20) ? 2 : 1))))))
+                    : (use_4grp ? ((m <= 8) ? 10 : ((m <= 12) ? 6 : ((m <= 16) ? 5 : ((m <= 24) ? 3 : ((m <= 40) ? 2 : 1)))))
+                                : 10));
+  const size_t slots =
+      static_cast<size_t>(m) * static_cast<size_t>(num_hg) *
+      static_cast<size_t>(sk);
   const size_t lse_bytes =
       (slots * 32u * sizeof(float) + 255u) & ~size_t(255u);
   const size_t o_bytes = slots * 32u * 512u * sizeof(__half);
@@ -1334,15 +1343,16 @@ OnecatStatus onecat_attn_mla_dcp_int8_ll_fused(
   auto* split_o = reinterpret_cast<__half*>(ws + lse_bytes);
   if (use_4grp) {
     onecat::mla_detail::mla_h8_4grp_sota_kernel<<<
-        dim3(static_cast<unsigned int>(m), static_cast<unsigned int>(sk)), 512,
-        onecat::mla_detail::kDynSmemH8_4Grp, cu_stream>>>(
+        dim3(static_cast<unsigned int>(m), static_cast<unsigned int>(sk),
+             static_cast<unsigned int>(num_hg)),
+        512, onecat::mla_detail::kDynSmemH8_4Grp, cu_stream>>>(
         static_cast<const __half*>(attn_desc->q_fp16),
         static_cast<const __half*>(attn_desc->win_ring_fp16),
         static_cast<const __half*>(attn_desc->kv_normed_fp16),
         static_cast<const int8_t*>(attn_desc->comp_cache_i8),
         attn_desc->comp_scales_fp32, pre_buf, split_o, split_lse, m,
         attn_desc->win_ring_len, attn_desc->dcp_rank, attn_desc->softmax_scale,
-        sk);
+        sk, lh);
   } else {
     mla_h8_1grp_sota_kernel<<<dim3(static_cast<unsigned int>(m), 4u,
                                    static_cast<unsigned int>(sk)),
@@ -1361,37 +1371,26 @@ OnecatStatus onecat_attn_mla_dcp_int8_ll_fused(
 
   const onecat::comm::P2PDevTable* tbl =
       comm->p2p_group->dev_tables[comm->rank];
-  if (m <= 10) {
-    onecat::mla_detail::mla_dcp_splitk_reduce_ll_combine_invrope_h8_kernel<1><<<
-        dim3(static_cast<unsigned int>(m), 8u), 256, 0, cu_stream>>>(
+  auto launch_comb = [&]<int Kpc, int Hq>(unsigned int gy) -> OnecatStatus {
+    onecat::mla_detail::mla_dcp_splitk_reduce_ll_combine_invrope_h8_kernel<
+        Kpc, Hq><<<dim3(static_cast<unsigned int>(m), gy), 256, 0, cu_stream>>>(
         tbl, comm->rank, split_o, split_lse, combine_desc->attn_sink_fp32,
         combine_desc->cos_sin_cache, combine_desc->positions,
         static_cast<__half*>(combine_desc->out_fp16), m, sk,
-        combine_desc->max_position, combine_desc->out_token_offset);
-  } else if (m <= 20) {
-    onecat::mla_detail::mla_dcp_splitk_reduce_ll_combine_invrope_h8_kernel<2><<<
-        dim3(static_cast<unsigned int>(m), 4u), 256, 0, cu_stream>>>(
-        tbl, comm->rank, split_o, split_lse, combine_desc->attn_sink_fp32,
-        combine_desc->cos_sin_cache, combine_desc->positions,
-        static_cast<__half*>(combine_desc->out_fp16), m, sk,
-        combine_desc->max_position, combine_desc->out_token_offset);
-  } else if (m <= 32) {
-    onecat::mla_detail::mla_dcp_splitk_reduce_ll_combine_invrope_h8_kernel<4><<<
-        dim3(static_cast<unsigned int>(m), 2u), 256, 0, cu_stream>>>(
-        tbl, comm->rank, split_o, split_lse, combine_desc->attn_sink_fp32,
-        combine_desc->cos_sin_cache, combine_desc->positions,
-        static_cast<__half*>(combine_desc->out_fp16), m, sk,
-        combine_desc->max_position, combine_desc->out_token_offset);
-  } else {
-    onecat::mla_detail::mla_dcp_splitk_reduce_ll_combine_invrope_h8_kernel<8><<<
-        dim3(static_cast<unsigned int>(m), 1u), 256, 0, cu_stream>>>(
-        tbl, comm->rank, split_o, split_lse, combine_desc->attn_sink_fp32,
-        combine_desc->cos_sin_cache, combine_desc->positions,
-        static_cast<__half*>(combine_desc->out_fp16), m, sk,
-        combine_desc->max_position, combine_desc->out_token_offset);
+        combine_desc->max_position, combine_desc->out_token_offset,
+        combine_desc->group2_layout, combine_desc->out_group_stride_tokens);
+    return onecat::detail::check_cuda(
+        cudaGetLastError(), "onecat_attn_mla_dcp_int8_ll_fused(ll_combine)");
+  };
+  if (is_h16) {
+    if (m <= 10) return launch_comb.template operator()<2, 16>(8u);
+    if (m <= 20) return launch_comb.template operator()<4, 16>(4u);
+    return launch_comb.template operator()<8, 16>(2u);
   }
-  return onecat::detail::check_cuda(
-      cudaGetLastError(), "onecat_attn_mla_dcp_int8_ll_fused(ll_combine)");
+  if (m <= 10) return launch_comb.template operator()<1, 8>(8u);
+  if (m <= 20) return launch_comb.template operator()<2, 8>(4u);
+  if (m <= 32) return launch_comb.template operator()<4, 8>(2u);
+  return launch_comb.template operator()<8, 8>(1u);
 }
 
 OnecatStatus onecat_attn_mla_idx_rope_qw_dcp_ag(

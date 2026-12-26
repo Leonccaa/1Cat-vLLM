@@ -324,22 +324,22 @@ moe_qpn_w13_zb_swiglu_k5120_kernel(
   }
 }
 
-// Small-M Split-Group W2 (I=288, M<=24, S<=144, SG=4, W2SK=3 = 96 threads):
+// Small-M Split-Group W2 (I=288 or 576, M<=24, S<=144, SG=4, W2SK=3 = 96 thr):
 //   - grid=(H/32, 4) = 640 CTAs = exact 8 CTAs/SM (1 wave on 80 V100 SMs!).
 //   - MAX_M=8/16/24 -> 3.6 / 7.1 / 10.7 KiB SMEM (<= 85 KiB/SM @ 8 CTAs/SM
 //     with MaxShared carveout), <= 80 regs, ZERO atomics, lmem == 0B!
-template <int SG, int MAX_M, int MAX_S>
+template <int K, int SG, int MAX_M, int MAX_S>
 __global__ __launch_bounds__(96, 8) void moe_qpn_w2_sg_w3_lowreg_kernel(
     const uint8_t* __restrict__ qcodes, const uint8_t* __restrict__ qscales,
     const float* __restrict__ gscales, const half* __restrict__ act_slots,
     const int32_t* __restrict__ perm, const int32_t* __restrict__ gids,
     const int32_t* __restrict__ goff, float* __restrict__ w2_part, int N,
     int topk, int ngroups_max, int tokens) {
-  constexpr int K = 288;
+  static_assert(K == 288 || K == 576);
   constexpr int W2SK = 3;
-  constexpr int G = 18;
-  constexpr int GW = 6;
-  constexpr int SG_K = 9;
+  constexpr int G = K >> 4;     // 18 (K=288) or 36 (K=576)
+  constexpr int GW = G / W2SK;  // 6  (K=288) or 12 (K=576)
+  constexpr int SG_K = G >> 1;  // 9  (K=288) or 18 (K=576)
 
   __shared__ float acc[W2SK][MAX_M][33];
   __shared__ int32_t sgoff[MAX_S + 1];
