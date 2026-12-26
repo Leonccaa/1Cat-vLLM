@@ -589,6 +589,10 @@ impl UnifiedRadixCache {
     ///   demotes the node's `state_count` so it becomes an Orphan-First (rank 0) eviction target
     ///   if it later turns into an unpinned leaf.
     pub fn detach_state_anchor_and_reclaim_unit(&mut self, block_hash: u64) -> EvictedBlocks {
+        self.detach_state_anchor(block_hash, true)
+    }
+
+    pub(crate) fn detach_state_anchor(&mut self, block_hash: u64, reclaim: bool) -> EvictedBlocks {
         if !self.state_anchors.remove(&block_hash) {
             return EvictedBlocks::default();
         }
@@ -620,7 +624,7 @@ impl UnifiedRadixCache {
             return EvictedBlocks::default();
         };
 
-        if !requires || !is_unpinned_leaf {
+        if !reclaim || !requires || !is_unpinned_leaf {
             return EvictedBlocks::default();
         }
 

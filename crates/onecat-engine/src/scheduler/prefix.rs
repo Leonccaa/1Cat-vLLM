@@ -165,9 +165,7 @@ impl ContinuousScheduler {
                     )
                 {
                     // Every other state may still be asked for.
-                    let gone = HybridStateKind::GdnSlot(-1);
-                    self.kv_pool
-                        .reclaim_unit_evicted_state(ev.block_hash, &gone, false);
+                    self.kv_pool.discard_superseded_state(ev.block_hash);
                     continue;
                 }
                 self.kv_pool.prepare_private_segment(
@@ -199,12 +197,14 @@ impl ContinuousScheduler {
                         // No writable host slot. Spill the incoming GPU state directly.
                         self.kv_pool
                             .reclaim_unit_evicted_state(hash, &ev.state, true);
+                    } else if let Some(slot) = source {
+                        self.kv_pool.reclaim_unit_evicted_state(
+                            hash,
+                            &HybridStateKind::HostStateSlot(slot),
+                            true,
+                        );
                     } else {
-                        // A superseded victim loses its anchor but must not displace
-                        // another session's checkpoint in the history pool.
-                        let state = source
-                            .map_or(HybridStateKind::GdnSlot(-1), HybridStateKind::HostStateSlot);
-                        self.kv_pool.reclaim_unit_evicted_state(hash, &state, true);
+                        self.kv_pool.discard_superseded_state(hash);
                     }
                 }
                 continue;

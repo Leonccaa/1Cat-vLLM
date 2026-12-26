@@ -15,6 +15,16 @@ use crate::hicache::{
 use crate::radix_cache::{PrefixKey, TextBlockHashIter, root_prefix_seed};
 
 impl PagedKvPool {
+    /// An old turn can still be the GPU parent of a newer turn in HiCache.
+    /// Remove only the state anchor and let normal KV eviction pick the leaf.
+    pub fn discard_superseded_state(&mut self, hash: u64) {
+        if self.hicache.is_some() {
+            self.radix.detach_state_anchor(hash, false);
+        } else {
+            self.reclaim_unit_evicted_state(hash, &crate::HybridStateKind::GdnSlot(-1), false);
+        }
+    }
+
     pub(crate) fn pop_radix_leaf(&mut self) -> Option<i32> {
         // A single-key leaf disappears during the pop. Its predecessor can
         // be the last block of a different (previously split) radix edge.

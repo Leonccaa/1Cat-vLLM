@@ -416,3 +416,57 @@ fn old_turns_of_a_busy_conversation_do_not_push_out_an_idle_one() {
     let cached = ask(&mut s, 99, &idle, &[5]);
     assert!(cached >= 2976, "the idle one found {cached} tokens");
 }
+
+#[test]
+fn superseded_state_can_still_parent_a_retained_turn() {
+    use onecat_kv::HybridStateKind::GdnSlot;
+    let kv = PagedKvPool::new(12, BLOCK, true);
+    let mut s = ContinuousScheduler::new(kv, 2, BLOCK, 64, 128, true, 0, 0, vec![EOS])
+        .with_hybrid_prefix_cache(3, 2)
+        .with_hicache(4 * 64, 64)
+        .with_l2_state_cache(2);
+    let turn = [11; 33];
+    let other = [12; 17];
+    let keys = s.kv_pool.compute_block_hashes(&turn);
+    let (a, b) = (keys[0], keys[1]);
+    let x = s.kv_pool.compute_block_hashes(&other)[0];
+    for (id, hash) in [(7, a), (8, x), (9, 19)] {
+        s.kv_pool.register_sequence(id, &[], false).unwrap();
+        s.kv_pool.append_slots(id, BLOCK).unwrap();
+        s.kv_pool.commit_prefix_keys(id, &[hash]);
+        assert!(s.kv_pool.attach_state_anchor(hash));
+        s.kv_pool.free_sequence(id);
+    }
+    s.kv_pool
+        .hicache_mut()
+        .unwrap()
+        .record_evict(b, 1, Some(1), None)
+        .unwrap();
+    let st = s.l2_state_cache.as_mut().unwrap();
+    st.record_demote(x, BLOCK, BLOCK, false, 0, &[], &[]);
+    st.outdate(x);
+    st.record_demote(19, BLOCK, BLOCK, false, 1, &[], &[]);
+    st.set_l1_mirror(19, true);
+    let l1 = s.hybrid_cache.as_mut().unwrap();
+    for (h, tier) in [
+        (a, CheckpointTier::Superseded),
+        (19, CheckpointTier::Endpoint),
+    ] {
+        let slot = l1.alloc_checkpoint_slot().unwrap();
+        l1.insert_checkpoint_with_tier(h, BLOCK, GdnSlot(slot), tier);
+    }
+    assert_eq!(
+        s.register_admitted_prefix(1, &other, &[], 0)
+            .unwrap()
+            .cached_tokens,
+        16
+    );
+    assert!(s.pending_state_l2_demotes.is_empty());
+    assert!(!s.kv_pool.hicache().unwrap().has_gdn_snapshot(a));
+    assert_eq!(
+        s.register_admitted_prefix(2, &turn, &[], 0)
+            .unwrap()
+            .cached_tokens,
+        32
+    );
+}
