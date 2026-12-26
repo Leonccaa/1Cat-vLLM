@@ -439,6 +439,18 @@ fn expand_single_media_item(
     let first = frames
         .first()
         .context("video media item contains zero frames")?;
+    // These towers encode one frame per item: a clip would reserve the tokens of all of them.
+    anyhow::ensure!(
+        !is_video
+            || !matches!(
+                eff.arch,
+                VisionArch::DeepSeekVl
+                    | VisionArch::Inkling2
+                    | VisionArch::MistralPixtral
+                    | VisionArch::MuseGlimmer
+            ),
+        "video input is not supported for this model; send pictures"
+    );
     if !is_video && eff.image_token_id == onecat_vision::INKLING2_IMAGE_TOKEN_ID {
         let tile = onecat_vision::INKLING2_TILE_SIZE;
         let max_toks = (eff.max_pixels / (tile * tile)).max(1);
@@ -476,10 +488,6 @@ fn expand_single_media_item(
         return Ok((v, gthw));
     }
     if eff.arch == VisionArch::MuseGlimmer {
-        anyhow::ensure!(
-            !is_video,
-            "video input is not supported for this model; send pictures"
-        );
         let cell = eff.patch_size * eff.merge_size;
         let max_tok = eff.max_image_tokens.max(1);
         let (ch, cw) = onecat_vision::muse_glimmer_vit::plan_muse_glimmer_grid(
@@ -510,8 +518,8 @@ fn expand_single_media_item(
             eff.patch_size,
             eff.merge_size,
             eff.min_pixels,
-            eff.max_image_tokens.max(1024),
-            None,
+            eff.max_image_tokens,
+            eff.max_wh_ratio,
         )?;
         let gthw = [1i32, dg.n_llm_h as i32, dg.n_llm_w as i32];
         let chash = salt_content_hash(base_hash, dg.best_width, dg.best_height, gthw);
@@ -688,6 +696,7 @@ mod tests {
             vision_end_token_id: 13,
             image_token_id: 10,
             image_break_token_id: 12,
+            max_wh_ratio: None,
         };
         let bounds = VisionPixelBounds::default();
         let img = DecodedMedia::Image {

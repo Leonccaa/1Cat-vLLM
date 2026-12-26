@@ -444,6 +444,9 @@ pub struct VisionModelMetadata {
     pub vision_end_token_id: i32,
     pub image_token_id: i32,
     pub image_break_token_id: i32,
+    /// DeepSeek: a picture wider than this many times its height is stretched onto its grid
+    /// instead of padded, and planned as that wide at most.
+    pub max_wh_ratio: Option<usize>,
 }
 
 impl Default for VisionModelMetadata {
@@ -461,6 +464,7 @@ impl Default for VisionModelMetadata {
             vision_end_token_id: DEFAULT_VISION_END_TOKEN_ID,
             image_token_id: DEFAULT_IMAGE_TOKEN_ID,
             image_break_token_id: -1,
+            max_wh_ratio: None,
         }
     }
 }
@@ -591,16 +595,15 @@ impl VisionModelMetadata {
                 meta.vision_end_token_id = tok_id("vision_end_token_id").unwrap_or(-1);
                 meta.image_token_id = tok_id("image_token_id")
                     .unwrap_or(crate::deepseek_vit::DSV41_DEFAULT_IMAGE_TOKEN_ID);
-                if let Some(mp) = vc.and_then(|v| v.get("min_pixels")).and_then(Value::as_u64)
-                    && mp > 0
-                {
-                    meta.min_pixels = mp as usize;
-                } else {
-                    meta.min_pixels = crate::deepseek_vit::DSV41_DEFAULT_MIN_PIXELS;
-                }
-                if meta.max_image_tokens == 0 {
-                    meta.max_image_tokens = crate::deepseek_vit::DSV41_DEFAULT_MAX_IMAGE_TOKENS;
-                }
+                // The tower plans each picture's grid with its own reading of the checkpoint, and
+                // the prompt has to reserve the tokens it will encode.
+                let tower = crate::deepseek_vit::DeepseekV41VisionConfig::from_config_json(&root)
+                    .unwrap_or_default();
+                meta.patch_size = tower.patch_size;
+                meta.merge_size = tower.downsample_ratio;
+                meta.min_pixels = tower.min_pixels;
+                meta.max_image_tokens = tower.max_image_tokens;
+                meta.max_wh_ratio = tower.max_wh_ratio;
                 let cell = meta.patch_size * meta.merge_size;
                 meta.max_pixels = meta.max_image_tokens.saturating_mul(cell * cell);
                 return meta;
