@@ -43,7 +43,9 @@ pub(crate) fn trailing_turn_boundary(
         .iter()
         .rposition(|t| eos_token_ids.contains(t))
         .map(|rel| scan_start + rel)?;
-    let boundary = (last_eos_idx / block_size) * block_size;
+    // A delimiter on the last token of a block (`(last_eos_idx + 1) % block_size == 0`) closes
+    // that block completely inside the shared prefix; the boundary after it is the next block edge.
+    let boundary = (last_eos_idx.saturating_add(1) / block_size) * block_size;
     let min_offset = cached_tokens.saturating_add(block_size.saturating_mul(2));
     (boundary >= min_offset && boundary < replay).then_some(boundary)
 }
