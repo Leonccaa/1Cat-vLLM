@@ -114,6 +114,13 @@ impl SharedDFlash2Engine {
             && sh.conv_group_size == 16
             && (num_tokens % 8) == 0
             && p2p_ll.is_some();
+        // The fused exchange mixes every row with the one before it, so what it reads has a buffer of
+        // its own that its output does not write over.
+        let d_partial = if can_fused_df_ar {
+            &self.d_draft_conv_out
+        } else {
+            &self.d_draft_hidden
+        };
 
         // 1. Embed query block `[anchor, mask_1..mask_{active_k}]` -> FP32 residual + layer 0 norm.
         ops_tensor::embedding_lookup_fp16(
@@ -301,24 +308,19 @@ impl SharedDFlash2Engine {
 
             // 2d. Range-preserving `o_proj` (alpha = 1/256 when FP16) + AllReduce + attn_conv.finish + norm.
             let o_scaled = matches!(l.o_proj, LinearWeight::Fp16 { .. });
-            let o_alpha = if o_scaled {
-                1.0 / DFLASH_SM70_WIDE_OUTPUT_SCALE
+            let (attn_partial, attn_res_scale) = if o_scaled {
+                (d_partial, DFLASH_SM70_WIDE_OUTPUT_SCALE)
             } else {
-                1.0
-            };
-            let attn_res_scale = if o_scaled {
-                DFLASH_SM70_WIDE_OUTPUT_SCALE
-            } else {
-                1.0
+                (&self.d_draft_hidden, 1.0)
             };
             linear_forward_m8_or_fast(
                 &l.o_proj,
                 l.m8_o.as_ref(),
                 sess,
                 DevicePtr::from_buf(&self.d_draft_attn_out),
-                DeviceMutPtr::from_buf(&self.d_draft_hidden),
+                DeviceMutPtr::from_buf(attn_partial),
                 num_tokens,
-                o_alpha,
+                1.0 / attn_res_scale,
                 ws_ptr,
                 ws_bytes,
                 stream,
@@ -332,7 +334,7 @@ impl SharedDFlash2Engine {
                 ops_comm::p2p_ll_ar_conv_rmsnorm(
                     handle,
                     &OnecatP2pArConvRmsNormDesc {
-                        partial: self.d_draft_hidden.as_ptr(),
+                        partial: attn_partial.as_ptr(),
                         delta: DevicePtr::from_buf_offset(
                             &self.d_draft_conv_delta,
                             (delta_side1_off as usize) * 2,
@@ -464,7 +466,7 @@ impl SharedDFlash2Engine {
                 l.m8_down.as_ref(),
                 sess,
                 DevicePtr::from_buf(&self.d_draft_mlp_mid),
-                DeviceMutPtr::from_buf(&self.d_draft_hidden),
+                DeviceMutPtr::from_buf(d_partial),
                 num_tokens,
                 1.0,
                 ws_ptr,
@@ -482,7 +484,7 @@ impl SharedDFlash2Engine {
                 ops_comm::p2p_ll_ar_conv_rmsnorm(
                     handle,
                     &OnecatP2pArConvRmsNormDesc {
-                        partial: self.d_draft_hidden.as_ptr(),
+                        partial: d_partial.as_ptr(),
                         delta: DevicePtr::from_buf_offset(
                             &self.d_draft_conv_delta,
                             (delta_side1_off as usize) * 2,

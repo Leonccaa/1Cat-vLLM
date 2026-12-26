@@ -495,6 +495,16 @@ pub(super) struct DFlash2State {
 }
 
 impl DFlash2State {
+    /// Where the products in front of an exchange write. The fused exchange mixes every row with the
+    /// one before it, so what it reads has a buffer of its own that its output does not write over.
+    pub(super) fn partial(&self, fused: bool) -> &DeviceBuffer {
+        if fused {
+            &self.d_draft_conv_out
+        } else {
+            &self.d_draft_hidden
+        }
+    }
+
     // Slot 13 is private to draft sync. The next draft DMA can overwrite its own
     // metadata while the previous round is still committing target features.
     pub(super) fn sync_slots(&self) -> DevicePtr {

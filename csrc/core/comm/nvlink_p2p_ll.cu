@@ -974,6 +974,19 @@ OnecatStatus onecat_p2p_ll_ar_conv_rmsnorm(
   }
   const int32_t num_tokens = desc->num_tokens;
   if (num_tokens == 0) return ONECAT_OK;
+  // A row's block also reads the row before it. Were the output there, a block
+  // that is done early would write over what the next one has yet to read, and
+  // this rank alone would go on with other numbers.
+  const auto in_at = reinterpret_cast<uintptr_t>(desc->partial);
+  const auto out_at = reinterpret_cast<uintptr_t>(desc->out_norm);
+  const uintptr_t bytes =
+      static_cast<uintptr_t>(num_tokens) * 2048u * sizeof(half);
+  if (desc->block_size > 1 && in_at < out_at + bytes &&
+      out_at < in_at + bytes) {
+    onecat::detail::set_last_error(
+        "onecat_p2p_ll_ar_conv_rmsnorm: out_norm lies over partial");
+    return ONECAT_ERR_INVALID_ARG;
+  }
 
   const void* partial = desc->partial;
   const void* delta = desc->delta;
