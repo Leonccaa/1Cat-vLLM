@@ -261,10 +261,29 @@ impl L2StateCache {
 
     /// Whether a state that its conversation's next turn has outdated can come in without pushing
     /// out one that may still be asked for.
-    pub fn takes_outdated(&self, block_hash: u64) -> bool {
-        !self.free_slots.is_empty()
-            || self.entries.contains_key(&block_hash)
-            || self.entries.values().any(|e| e.outdated)
+    pub fn takes_outdated(
+        &self,
+        block_hash: u64,
+        reads: &[StateL2PromoteOp],
+        writes: &[StateL2DemoteOp],
+    ) -> bool {
+        if self.contains(block_hash) {
+            return true;
+        }
+        let Some(budget) = &self.segments else {
+            return !self.free_slots.is_empty() || self.entries.values().any(|e| e.outdated);
+        };
+        // A free slot number may have given its memory back to history.
+        let idle = |slot| {
+            reads.iter().all(|r| r.l2_state_slot != slot)
+                && writes.iter().all(|w| w.l2_state_slot != slot)
+        };
+        self.free_slots
+            .iter()
+            .any(|&s| (self.paid[s] || !budget.empty()) && idle(s))
+            || self.entries.iter().any(|(&h, e)| {
+                e.outdated && Some(h) != self.protected_hash && idle(e.l2_state_slot)
+            })
     }
 
     /// Marks a state as outdated: the next turn of its conversation has its own.
@@ -386,7 +405,7 @@ impl L2StateCache {
         if self.contains(hash) || self.free_slots.iter().any(|&s| self.paid[s]) {
             return false;
         }
-        let mut mirror = false;
+        let mut reusable = false;
         let mut stale = None;
         for (&h, e) in &self.entries {
             if Some(h) == self.protected_hash
@@ -395,8 +414,8 @@ impl L2StateCache {
             {
                 continue;
             }
-            if e.mirrored_in_l1 {
-                mirror = true;
+            if e.mirrored_in_l1 || e.outdated {
+                reusable = true;
             } else if !has_kv(h) && stale.is_none_or(|(tick, _)| e.lru_tick < tick) {
                 stale = Some((e.lru_tick, h));
             }
@@ -406,8 +425,8 @@ impl L2StateCache {
             self.invalidate(h);
             return false;
         }
-        // record_demote already prefers a clean mirror.
-        !mirror && self.protected_hash.is_none() && !self.free_slots.is_empty()
+        // record_demote already prefers outdated checkpoints and clean mirrors.
+        !reusable && self.protected_hash.is_none() && !self.free_slots.is_empty()
     }
 
     // A clean mirror can disappear without touching the L1 anchor. Otherwise
@@ -508,20 +527,20 @@ mod tests {
                 .1
         };
         // A long conversation's turn that its next one has outdated, beside a short one's newest.
-        assert!(l2.takes_outdated(0x100));
+        assert!(l2.takes_outdated(0x100, &[], &[]));
         assert_eq!(demote(&mut l2, 0x100, 65_536, 1), None);
         l2.outdate(0x100);
         assert_eq!(demote(&mut l2, 0x200, 4096, 2), None);
         // It would cost the most to compute again, and nobody will ask for it.
-        assert!(l2.takes_outdated(0x300));
+        assert!(l2.takes_outdated(0x300, &[], &[]));
         assert_eq!(demote(&mut l2, 0x300, 4096, 3), Some((0x100, Some(0))));
         // Two are left that are needed: no other outdated one comes in.
-        assert!(!l2.takes_outdated(0x400));
-        assert!(l2.takes_outdated(0x300), "it is there already");
+        assert!(!l2.takes_outdated(0x400, &[], &[]));
+        assert!(l2.takes_outdated(0x300, &[], &[]), "it is there already");
         // Asked for again, it counts like any other.
         l2.outdate(0x300);
         assert!(l2.plan_promote(0x300, 5).is_some());
-        assert!(!l2.takes_outdated(0x400));
+        assert!(!l2.takes_outdated(0x400, &[], &[]));
     }
 
     #[test]

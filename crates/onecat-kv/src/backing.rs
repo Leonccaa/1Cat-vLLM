@@ -143,6 +143,12 @@ impl PagedKvPool {
         self.blocks.iter().map(|b| b.generation).collect()
     }
 
+    /// The first temporary embedding chunk can itself cross the hot boundary.
+    pub fn embed_kv_updates(&mut self) -> Option<(Vec<(i32, u64)>, bool)> {
+        (self.l1_hot_blocks < self.num_blocks)
+            .then(|| (self.drain_dirty_generations(), self.has_active_overflow()))
+    }
+
     /// Drains incremental `(block_id, generation)` updates since the previous drain.
     pub fn drain_dirty_generations(&mut self) -> Vec<(i32, u64)> {
         std::mem::take(&mut self.dirty_generations)

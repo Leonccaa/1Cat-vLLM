@@ -716,3 +716,50 @@ fn stale_private_state_does_not_cost_a_history_parent() {
     assert_eq!(op.unwrap().l2_state_slot, 0);
     assert!(s.kv_pool.take_evict_ops().is_empty());
 }
+
+#[test]
+fn state_only_eviction_uses_pressure_before_dispatch_clears_it() {
+    let kv = PagedKvPool::new(12, 16, true).with_dcp_size(2);
+    let mut s = ContinuousScheduler::new(kv, 2, 16, 64, 128, true, 5, 0, vec![999])
+        .with_hybrid_prefix_cache(3, 2)
+        .with_hicache(4 * 64, 64)
+        .with_l2_state_cache(2);
+    let p = &mut s.kv_pool;
+    let st = s.l2_state_cache.as_mut().unwrap();
+    st.share_segments(p.stripe_history(1, 4).unwrap());
+    st.record_demote(9, 16, 16, false, 0, &[], &[]);
+    st.record_demote(10, 16, 16, false, 1, &[], &[]);
+    // A unit eviction displaced hash 10 on the even shard. No radix pops.
+    let l = p.hicache_mut().unwrap();
+    l.record_evict(10, 0, None, None).unwrap();
+    l.record_evict(9, 2, None, None).unwrap();
+    assert!(!l.contains(10));
+    let ops = s.take_hicache_evict_ops();
+    assert_eq!(ops.len(), 1);
+    assert_eq!(ops[0].l1_block_id, onecat_kv::hicache::DROP_PRIVATE_SEGMENT);
+    assert_eq!(ops[0].l2_slot_id, 1);
+    let l = s.kv_pool.hicache_mut().unwrap();
+    l.record_evict(11, 4, None, None).unwrap();
+    assert!(l.contains(9));
+}
+
+#[test]
+fn temporary_embed_enters_overflow_without_prefix_history() {
+    for hot in [4, 8] {
+        let kv = PagedKvPool::new(8, 16, true)
+            .with_dcp_size(2)
+            .with_l1_hot_blocks(hot);
+        let mut s = ContinuousScheduler::new(kv, 2, 16, 128, 128, true, 5, 0, vec![999]);
+        let (id, slot, _, blocks, _) = s.alloc_temp_embed_seq(97).unwrap();
+        let update = s.kv_pool.embed_kv_updates();
+        if hot == 4 {
+            let (gens, overflow) = update.unwrap();
+            assert!(overflow);
+            assert_eq!(gens.len(), blocks.len());
+            assert!(s.kv_pool.drain_dirty_generations().is_empty());
+        } else {
+            assert!(update.is_none());
+        }
+        s.free_temp_embed_seq(id, slot);
+    }
+}

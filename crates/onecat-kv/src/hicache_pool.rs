@@ -16,20 +16,22 @@ use crate::radix_cache::{PrefixKey, TextBlockHashIter, root_prefix_seed};
 
 impl PagedKvPool {
     pub(crate) fn pop_radix_leaf(&mut self) -> Option<i32> {
-        let leaf = self
-            .hicache
-            .as_ref()
-            .filter(|h| h.striped())
-            .and_then(|_| self.radix.evictable_leaves.first().map(|&(_, _, id)| id));
+        // A single-key leaf disappears during the pop. Its predecessor can
+        // be the last block of a different (previously split) radix edge.
+        let next = self.hicache.as_ref().filter(|h| h.striped()).and_then(|_| {
+            let &(_, _, id) = self.radix.evictable_leaves.first()?;
+            let leaf = self.radix.node(id)?;
+            match leaf.keys.as_slice() {
+                [.., prev, _] => Some(*prev),
+                _ => self.radix.node(leaf.parent?)?.keys.last().copied(),
+            }
+        });
         let evicted = self.radix.evict_blocks(1);
         let id = *evicted.block_ids.first()?;
         if let Some(l2) = &mut self.hicache {
             let hash = evicted.hashes[0];
             let op = l2.record_evict(hash, id as usize, None, None);
-            if let Some(leaf) = leaf {
-                let next = self.radix.node(leaf).and_then(|n| n.keys.last()).copied();
-                l2.note_leaf_pop(hash, next, &self.evicted_hashes, op.is_some());
-            }
+            l2.note_leaf_pop(hash, next, &self.evicted_hashes, op.is_some());
             if let Some(op) = op {
                 self.overflow_mode_latched |= l2.striped();
                 self.pending_evict_ops.push(op);

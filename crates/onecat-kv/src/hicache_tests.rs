@@ -729,7 +729,7 @@ fn striped_eviction_preserves_other_owners_order_even_at_the_byte_limit() {
 
 #[test]
 fn pinned_owner_does_not_spend_a_checkpoint_on_a_partial_chain() {
-    for source in ["unit", "host", "gpu"] {
+    for source in ["unit", "host", "gpu", "split"] {
         for pinned in [true, false] {
             let mut pool = PagedKvPool::new(8, 4, true).with_dcp_size(2);
             pool.enable_state_unit_eviction();
@@ -742,6 +742,10 @@ fn pinned_owner_does_not_spend_a_checkpoint_on_a_partial_chain() {
             let h = pool.peek_prefix_hashes(&p);
             assert!(pool.attach_state_anchor(h[1]));
             pool.free_sequence(1);
+            if source == "split" {
+                pool.radix.match_and_pin(&h, 1);
+                pool.radix.unpin_hash(h[0]);
+            }
             let l = pool.hicache_mut().unwrap();
             l.enable_stripes(2, 3);
             l.record_evict(1, 1, Some(1), None).unwrap();

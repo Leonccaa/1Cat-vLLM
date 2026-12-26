@@ -194,18 +194,12 @@ impl L2HostHiCache {
 }
 
 impl Segments {
-    fn empty(&self) -> bool {
+    pub(crate) fn empty(&self) -> bool {
         self.0.load(std::sync::atomic::Ordering::Relaxed) == 0
     }
 }
 
 impl PagedKvPool {
-    /// Temporary embedding requests can cause the first eviction to striped RAM.
-    pub fn embed_history_updates(&mut self) -> Option<(Vec<(i32, u64)>, bool)> {
-        self.hicache.as_ref().filter(|l2| l2.striped())?;
-        Some((self.drain_dirty_generations(), self.has_active_overflow()))
-    }
-
     // Called only for a real state demotion, never on each decode step.
     pub fn prepare_private_segment(
         &mut self,
@@ -382,6 +376,35 @@ mod tests {
             .unwrap();
         p.prepare_history_segment(&mut st, &[], &[]);
         assert!(st.contains(11));
+    }
+
+    #[test]
+    fn outdated_state_respects_the_physical_segment_budget() {
+        let (mut p, mut st) = small();
+        for id in 0..4 {
+            p.hicache_mut()
+                .unwrap()
+                .record_evict(80 + id, id as usize, None, None)
+                .unwrap();
+        }
+        // One unused state slot number, but its memory is holding history.
+        assert!(!st.takes_outdated(9, &[], &[]));
+        st.outdate(80);
+        let busy = StateL2DemoteOp {
+            block_hash: 80,
+            src_l1_slot: 0,
+            l2_state_slot: 0,
+        };
+        assert!(!st.takes_outdated(9, &[], &[busy]));
+        st.set_protected_hash(Some(80));
+        assert!(!st.takes_outdated(9, &[], &[]));
+        st.set_protected_hash(None);
+        assert!(st.takes_outdated(9, &[], &[]));
+        p.prepare_private_segment(&mut st, 9, &[], &[]);
+        assert!((80..84).all(|h| p.hicache().unwrap().contains(h)));
+        assert!(p.take_evict_ops().is_empty());
+        let (op, _) = st.record_demote(9, 16, 16, false, 1, &[], &[]);
+        assert_eq!(op.unwrap().l2_state_slot, 0);
     }
 
     #[test]

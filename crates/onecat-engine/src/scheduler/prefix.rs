@@ -157,7 +157,13 @@ impl ContinuousScheduler {
                 && let HybridStateKind::GdnSlot(slot) = ev.state
                 && slot >= 0
             {
-                if ev.outdated && !l2_st.takes_outdated(ev.block_hash) {
+                if ev.outdated
+                    && !l2_st.takes_outdated(
+                        ev.block_hash,
+                        &self.pending_state_l2_promotes,
+                        &self.pending_state_l2_demotes,
+                    )
+                {
                     // Every other state may still be asked for.
                     let gone = HybridStateKind::GdnSlot(-1);
                     self.kv_pool
@@ -265,13 +271,6 @@ impl ContinuousScheduler {
             }
         }
         self.sync_state_unit_evictions(true);
-        if let Some(states) = &mut self.l2_state_cache {
-            self.kv_pool.prepare_history_segment(
-                states,
-                &self.pending_state_l2_promotes,
-                &self.pending_state_l2_demotes,
-            );
-        }
     }
 
     pub(super) fn rollback_prefix_lookup_stats(&mut self, cached_tokens: usize, prompt_len: usize) {

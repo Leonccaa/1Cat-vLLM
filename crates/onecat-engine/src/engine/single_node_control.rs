@@ -494,7 +494,7 @@ pub(super) fn execute_embed_request(
                 });
                 let evict_ops = std::mem::take(&mut first_evict_ops);
                 let tiered = (start == 0)
-                    .then(|| scheduler.kv_pool.embed_history_updates())
+                    .then(|| scheduler.kv_pool.embed_kv_updates())
                     .flatten();
                 for tx in worker_txs {
                     if tx
