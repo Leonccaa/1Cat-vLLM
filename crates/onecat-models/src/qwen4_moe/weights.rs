@@ -29,7 +29,7 @@ pub(super) fn resolve_hc_weights(
             &format!("{prefix}.block_inject_weight"),
         )?)
     } else {
-        LinearWeight::resolve_opt(arena, &format!("{prefix}.block_inject_weight"))
+        LinearWeight::resolve_opt(arena, &format!("{prefix}.block_inject_weight"))?
     };
     let per_branch_norm = norm_meta.shape.first().copied().unwrap_or(0) == up.out_features() as i64;
     Ok(HcWeights {
@@ -132,7 +132,7 @@ pub(super) fn resolve_qsa_or_full_attn_weights(
 ) -> Result<(Qwen4AttnWeights, Option<(i32, i32)>)> {
     let mut idx_dims = None;
     let indexer = if let Some(qk_proj) =
-        LinearWeight::resolve_opt(arena, &format!("{attn_prefix}.indexer.index_qk_proj"))
+        LinearWeight::resolve_opt(arena, &format!("{attn_prefix}.indexer.index_qk_proj"))?
     {
         let (q_meta, q_norm_w) = arena.get(&format!("{attn_prefix}.indexer.q_layernorm.weight"))?;
         let (_, k_norm_w) = arena.get(&format!("{attn_prefix}.indexer.k_layernorm.weight"))?;
@@ -152,7 +152,7 @@ pub(super) fn resolve_qsa_or_full_attn_weights(
         || arena.has(&format!("{attn_prefix}.q_gate_proj.weight_packed"))
         || arena.has(&format!("{attn_prefix}.q_gate_proj.qweight"))
     {
-        LinearWeight::resolve_opt(arena, &format!("{attn_prefix}.q_gate_proj"))
+        LinearWeight::resolve_opt(arena, &format!("{attn_prefix}.q_gate_proj"))?
     } else {
         None
     };
@@ -197,11 +197,12 @@ pub(super) fn resolve_mlp_block(arena: &WeightArena, mlp_prefix: &str) -> Result
     }
 
     let gate = LinearWeight::resolve(arena, &format!("{mlp_prefix}.gate"))?;
-    let shared_gate = LinearWeight::resolve_opt(arena, &format!("{mlp_prefix}.shared_expert_gate"));
+    let shared_gate =
+        LinearWeight::resolve_opt(arena, &format!("{mlp_prefix}.shared_expert_gate"))?;
     let shared_gate_up =
-        LinearWeight::resolve_opt(arena, &format!("{mlp_prefix}.shared_expert.gate_up_proj"));
+        LinearWeight::resolve_opt(arena, &format!("{mlp_prefix}.shared_expert.gate_up_proj"))?;
     let shared_down =
-        LinearWeight::resolve_opt(arena, &format!("{mlp_prefix}.shared_expert.down_proj"));
+        LinearWeight::resolve_opt(arena, &format!("{mlp_prefix}.shared_expert.down_proj"))?;
 
     let format = if let Some((w13_meta, w13_qw)) = arena.get_opt(&w13_qweight_key) {
         let (_, w2_qw) = arena.get(&format!("{mlp_prefix}.experts.w2.qweight"))?;
@@ -424,7 +425,7 @@ pub(super) fn resolve_target_layers(
                 let (_, dt_bias) = arena.get(&format!("layers.{i}.linear_attn.dt_bias"))?;
                 let (_, norm_weight) = arena.get(&format!("layers.{i}.linear_attn.norm.weight"))?;
                 let in_proj_ba = if let Some(fused_ba) =
-                    LinearWeight::resolve_opt(arena, &format!("layers.{i}.linear_attn.in_proj_ba"))
+                    LinearWeight::resolve_opt(arena, &format!("layers.{i}.linear_attn.in_proj_ba"))?
                 {
                     Qwen4GdnBa::Fused(fused_ba)
                 } else {

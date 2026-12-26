@@ -260,13 +260,13 @@ pub(super) fn bind_stage_layers(
 
         let indexer = if dsv41_is_index_source(l) {
             if let Some(idx_wqb) =
-                LinearWeight::resolve_opt(arena, &format!("{lp}.attn.indexer.wq_b"))
+                LinearWeight::resolve_opt(arena, &format!("{lp}.attn.indexer.wq_b"))?
             {
                 let (wp_meta, wp_ptr) =
                     arena.get(&format!("{lp}.attn.indexer.weights_proj.weight"))?;
                 local_idx_heads = wp_meta.shape.first().copied().unwrap_or(8) as i32;
                 idx_dim = (idx_wqb.out_features() / local_idx_heads.max(1)).max(1);
-                let wk = LinearWeight::resolve_opt(arena, &format!("{lp}.attn.indexer.wk"));
+                let wk = LinearWeight::resolve_opt(arena, &format!("{lp}.attn.indexer.wk"))?;
                 let k_norm = arena
                     .get_opt(&format!("{lp}.attn.indexer.k_norm.weight"))
                     .map_or(DevicePtr::null(), |(_, p)| DevicePtr::from_raw(p));

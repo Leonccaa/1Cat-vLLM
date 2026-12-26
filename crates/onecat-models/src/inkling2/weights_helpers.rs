@@ -42,7 +42,7 @@ pub(super) fn resolve_sconv_op_opt(
             let kernel_size = sw_meta.shape[0] as i32;
             let channels = sw_meta.shape[1..].iter().copied().product::<i64>() as i32;
             let weight_proj = if let Some((w, _)) =
-                resolve_linear_opt(arena, std::slice::from_ref(p), "weight_proj")
+                resolve_linear_opt(arena, std::slice::from_ref(p), "weight_proj")?
             {
                 w
             } else if let Some((wm, wp)) = arena.get_opt(&format!("{p}.weight_proj")) {
@@ -136,7 +136,7 @@ pub(super) fn resolve_attn_res_opt<S1: AsRef<str>, S2: AsRef<str>>(
 ) -> Result<Option<AttnResBlend>> {
     for p in proj_prefixes {
         let ps = p.as_ref();
-        if let Some(w) = LinearWeight::resolve_opt(arena, ps) {
+        if let Some(w) = LinearWeight::resolve_opt(arena, ps)? {
             if w.out_features() != hidden_size || w.in_features() != hidden_size {
                 bail!(
                     "AttnRes proj '{ps}' expected [{hidden_size}, {hidden_size}], got [{}, {}]",
@@ -354,9 +354,9 @@ pub(super) fn resolve_rel_attn_layer(
     let (wk_dv, _) = resolve_linear(arena, attn_p, "wk_dv")?;
     let (wv_dv, _) = resolve_linear(arena, attn_p, "wv_dv")?;
     let (wo_ud, wo_bias) = resolve_linear(arena, attn_p, "wo_ud")?;
-    let wr_du = resolve_linear_opt(arena, attn_p, "wr_du").map(|(w, _)| w);
-    let gate_attn = resolve_linear_opt(arena, attn_p, "gate_attn").map(|(w, _)| w);
-    let attn_sink_proj = resolve_linear_opt(arena, attn_p, "attn_sink_proj").map(|(w, _)| w);
+    let wr_du = resolve_linear_opt(arena, attn_p, "wr_du")?.map(|(w, _)| w);
+    let gate_attn = resolve_linear_opt(arena, attn_p, "gate_attn")?.map(|(w, _)| w);
+    let attn_sink_proj = resolve_linear_opt(arena, attn_p, "attn_sink_proj")?.map(|(w, _)| w);
     let (q_scale, q_scale_per_head_only) = lookup_scale_with_layout(
         arena,
         &[

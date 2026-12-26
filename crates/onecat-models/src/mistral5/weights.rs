@@ -650,8 +650,7 @@ pub(super) fn load_mistral5_weights(
     let (_, final_norm) =
         req_first_ptr(&arena, &["norm.weight", "model.norm.weight"], "final norm")?;
 
-    let lm_linear = LinearWeight::resolve_opt(&arena, "lm_head")
-        .or_else(|| LinearWeight::resolve_opt(&arena, "output"));
+    let lm_linear = LinearWeight::resolve_first(&arena, &["lm_head", "output"])?;
     let (lm_head_weight, vocab_local, vocab_offset, lm_head_sharded) = if let Some(lw) = lm_linear {
         let (vl, vo, sh) = VocabParallelEmbed::classify_shape(
             i64::from(lw.out_features()),

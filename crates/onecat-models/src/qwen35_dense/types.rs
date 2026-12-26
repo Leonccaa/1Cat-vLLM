@@ -52,7 +52,7 @@ pub(super) enum KvProj {
 
 impl KvProj {
     pub(super) fn resolve(arena: &WeightArena, prefix: &str) -> Result<Self> {
-        if let Some(kv) = LinearWeight::resolve_opt(arena, &format!("{prefix}.kv_proj")) {
+        if let Some(kv) = LinearWeight::resolve_opt(arena, &format!("{prefix}.kv_proj"))? {
             Ok(Self::Fused(kv))
         } else {
             Ok(Self::Separate {
@@ -85,14 +85,16 @@ impl FullAttnQkvProj {
         prefix: &str,
         attn_output_gate: bool,
     ) -> Result<Self> {
-        if let Some(qkv_gate) = LinearWeight::resolve_opt(arena, &format!("{prefix}.qkv_gate_proj"))
+        if let Some(qkv_gate) =
+            LinearWeight::resolve_opt(arena, &format!("{prefix}.qkv_gate_proj"))?
         {
             return Ok(Self::FusedAll {
                 qkv_gate,
                 has_gate: attn_output_gate,
             });
         }
-        if let Some(q_qgate) = LinearWeight::resolve_opt(arena, &format!("{prefix}.q_qgate_proj")) {
+        if let Some(q_qgate) = LinearWeight::resolve_opt(arena, &format!("{prefix}.q_qgate_proj"))?
+        {
             let kv = KvProj::resolve(arena, prefix)?;
             return Ok(Self::FusedQGate { q_qgate, kv });
         }

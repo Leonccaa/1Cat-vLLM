@@ -136,7 +136,11 @@ impl Gemma4Meta {
     }
 
     /// Fallback inference when `gemma4.meta_json` is not present in `arena`.
-    pub fn infer_from_arena(arena: &WeightArena, cfg: &ModelConfig, tp_size: usize) -> Self {
+    pub fn infer_from_arena(
+        arena: &WeightArena,
+        cfg: &ModelConfig,
+        tp_size: usize,
+    ) -> Result<Self> {
         let n = cfg.num_hidden_layers;
         let local_q = (cfg.num_attention_heads / tp_size).max(1);
         let mut head_dim = cfg.head_dim;
@@ -147,15 +151,15 @@ impl Gemma4Meta {
         let mut global_kv = cfg.num_key_value_heads;
 
         for i in 0..n {
-            let hd_i = arena
+            let q_norm_dim = arena
                 .get_opt(&format!("layers.{i}.self_attn.q_norm.weight"))
                 .and_then(|(m, _)| m.shape.first().copied())
-                .map(|d| d as usize)
-                .or_else(|| {
-                    LinearWeight::resolve_opt(arena, &format!("layers.{i}.self_attn.q_proj"))
-                        .map(|w| (w.out_features() as usize) / local_q)
-                })
-                .unwrap_or(cfg.head_dim);
+                .map(|d| d as usize);
+            let hd_i = match q_norm_dim {
+                Some(dim) => dim,
+                None => LinearWeight::resolve_opt(arena, &format!("layers.{i}.self_attn.q_proj"))?
+                    .map_or(cfg.head_dim, |w| (w.out_features() as usize) / local_q),
+            };
             if i == 0 {
                 head_dim = hd_i;
             }
@@ -166,16 +170,16 @@ impl Gemma4Meta {
             } else {
                 layer_types.push(Gemma4AttnKind::Sliding);
             }
-            let has_k =
-                LinearWeight::resolve_opt(arena, &format!("layers.{i}.self_attn.k_proj")).is_some();
-            let has_v =
-                LinearWeight::resolve_opt(arena, &format!("layers.{i}.self_attn.v_proj")).is_some();
+            let has_k = LinearWeight::resolve_opt(arena, &format!("layers.{i}.self_attn.k_proj"))?
+                .is_some();
+            let has_v = LinearWeight::resolve_opt(arena, &format!("layers.{i}.self_attn.v_proj"))?
+                .is_some();
             if !has_k {
                 shared_count += 1;
             } else if is_full && !has_v {
                 k_eq_v = true;
                 if let Some(kw) =
-                    LinearWeight::resolve_opt(arena, &format!("layers.{i}.self_attn.k_proj"))
+                    LinearWeight::resolve_opt(arena, &format!("layers.{i}.self_attn.k_proj"))?
                 {
                     let local_kv = (kw.out_features() as usize / hd_i.max(1)).max(1);
                     global_kv = (local_kv * tp_size).min(cfg.num_attention_heads);
@@ -215,7 +219,7 @@ impl Gemma4Meta {
             }
         }
 
-        Self {
+        Ok(Self {
             vocab_size: cfg.vocab_size,
             hidden_size: cfg.hidden_size,
             num_hidden_layers: n,
@@ -249,7 +253,7 @@ impl Gemma4Meta {
             has_mtp,
             mtp_num_layers: mtp_layers,
             mtp_hidden_size: mtp_hidden,
-        }
+        })
     }
 }
 

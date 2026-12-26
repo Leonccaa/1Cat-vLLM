@@ -328,17 +328,17 @@ pub fn resolve_linear_opt(
     arena: &WeightArena,
     prefixes: &[String],
     suffix: &str,
-) -> Option<(LinearWeight, DevicePtr)> {
+) -> Result<Option<(LinearWeight, DevicePtr)>> {
     for p in prefixes {
         let full = format!("{p}.{suffix}");
-        if let Some(w) = LinearWeight::resolve_opt(arena, &full) {
+        if let Some(w) = LinearWeight::resolve_opt(arena, &full)? {
             let bias = arena
                 .get_opt(&format!("{full}.bias"))
                 .map_or(DevicePtr::null(), |(_, ptr)| DevicePtr::from_raw(ptr));
-            return Some((w, bias));
+            return Ok(Some((w, bias)));
         }
     }
-    None
+    Ok(None)
 }
 
 pub fn resolve_linear(
@@ -346,7 +346,7 @@ pub fn resolve_linear(
     prefixes: &[String],
     suffix: &str,
 ) -> Result<(LinearWeight, DevicePtr)> {
-    resolve_linear_opt(arena, prefixes, suffix).ok_or_else(|| {
+    resolve_linear_opt(arena, prefixes, suffix)?.ok_or_else(|| {
         let tried: Vec<String> = prefixes.iter().map(|p| format!("{p}.{suffix}")).collect();
         anyhow::anyhow!(
             "missing required linear projection (tried: {})",
@@ -362,9 +362,11 @@ pub fn resolve_dense_qkv_proj(
     kv_dim_local: i32,
     attn_output_gate: bool,
 ) -> Result<DenseQkvProj> {
-    if let Some((qkv_proj, bias)) = resolve_linear_opt(arena, prefixes, "qkv_gate_proj")
-        .or_else(|| resolve_linear_opt(arena, prefixes, "qkv_proj"))
-    {
+    let fused = match resolve_linear_opt(arena, prefixes, "qkv_gate_proj")? {
+        Some(fused) => Some(fused),
+        None => resolve_linear_opt(arena, prefixes, "qkv_proj")?,
+    };
+    if let Some((qkv_proj, bias)) = fused {
         let n = qkv_proj.out_features();
         let has_gate = if n == 2 * q_dim_local + 2 * kv_dim_local {
             true
@@ -383,11 +385,11 @@ pub fn resolve_dense_qkv_proj(
     }
     let (q_proj, q_bias) = resolve_linear(arena, prefixes, "q_proj")?;
     let q_gate_proj = if attn_output_gate {
-        resolve_linear_opt(arena, prefixes, "q_gate_proj").map(|(w, _)| w)
+        resolve_linear_opt(arena, prefixes, "q_gate_proj")?.map(|(w, _)| w)
     } else {
         None
     };
-    let kv = if let Some((kv_proj, bias)) = resolve_linear_opt(arena, prefixes, "kv_proj") {
+    let kv = if let Some((kv_proj, bias)) = resolve_linear_opt(arena, prefixes, "kv_proj")? {
         DenseKvProj::Fused { kv_proj, bias }
     } else {
         let (k_proj, k_bias) = resolve_linear(arena, prefixes, "k_proj")?;
@@ -409,7 +411,7 @@ pub fn resolve_dense_qkv_proj(
 
 pub fn resolve_dense_mlp(arena: &WeightArena, prefixes: &[String]) -> Result<DenseMlpWeights> {
     let (down_proj, down_bias) = resolve_linear(arena, prefixes, "down_proj")?;
-    if let Some((gate_up_proj, _)) = resolve_linear_opt(arena, prefixes, "gate_up_proj") {
+    if let Some((gate_up_proj, _)) = resolve_linear_opt(arena, prefixes, "gate_up_proj")? {
         return Ok(DenseMlpWeights::FusedGateUp {
             gate_up_proj,
             down_proj,
@@ -439,7 +441,7 @@ pub fn resolve_linear_lm_head(
     rank: usize,
 ) -> Result<(LinearWeight, i32, i32, bool)> {
     for &name in candidates {
-        if let Some(w) = LinearWeight::resolve_opt(arena, name) {
+        if let Some(w) = LinearWeight::resolve_opt(arena, name)? {
             let n = w.out_features();
             if n == vocab_size {
                 return Ok((w, vocab_size, 0, false));
