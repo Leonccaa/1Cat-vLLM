@@ -185,82 +185,86 @@ __global__ __launch_bounds__(256) void nvfp4_pf_hist_kernel(
   }
 }
 
+// Lays the rows of the experts one behind the other and cuts them into tiles.
+// Tiles of three bands come first and tiles of one band last, so that the
+// blocks at the end of a kernel, when SMs run out of work, are short ones.
 __global__ __launch_bounds__(256) void nvfp4_pf_scan_schedule_kernel(
     const int32_t* __restrict__ counts, int32_t* __restrict__ offsets,
     int32_t* __restrict__ cursors, int32_t* __restrict__ tile_exp,
     int32_t* __restrict__ tile_start, int32_t* __restrict__ tile_count,
     int32_t* __restrict__ num_tiles, int E) {
-  __shared__ int s_wc[8];
-  __shared__ int s_wt[8];
+  // Sums over the experts: rows; tiles of three bands; tiles of two bands and,
+  // 16 bits up, of one. Only an expert's last tile has less than three.
+  constexpr int kSums = 3;
+  __shared__ int s_warp[kSums][8];
+  __shared__ int s_total[kSums];
   const int tx = static_cast<int>(threadIdx.x);
   const int lane = tx & 31;
   const int warp = tx >> 5;
+  auto sums_of = [](int c, int (&n)[kSums]) {
+    const int last = c % kNvfp4PfTileM;
+    n[0] = c;
+    n[1] = c / kNvfp4PfTileM + (last > 64);
+    n[2] = last > 64 || last == 0 ? 0 : (last > 32 ? 1 : 1 << 16);
+  };
 
-  int run_off = 0;
-  int run_tile = 0;
+  if (tx < kSums) s_total[tx] = 0;
+  __syncthreads();
+  int n[kSums];
+  for (int e = tx; e < E; e += 256) {
+    sums_of(counts[e], n);
+#pragma unroll
+    for (int i = 0; i < kSums; ++i) atomicAdd(&s_total[i], n[i]);
+  }
+  __syncthreads();
+  const int first2 = s_total[1];
+  const int first1 = first2 + (s_total[2] & 0xFFFF);
+
+  int run[kSums] = {};
   for (int base = 0; base < E; base += 256) {
     const int e = base + tx;
     const int c = (e < E) ? counts[e] : 0;
-    const int nt = (c + kNvfp4PfTileM - 1) / kNvfp4PfTileM;
-
-    int vc = c;
-    int vt = nt;
+    sums_of(c, n);
+    int v[kSums];
 #pragma unroll
-    for (int d = 1; d < 32; d <<= 1) {
-      const int pc = __shfl_up_sync(0xffffffffu, vc, d);
-      const int pt = __shfl_up_sync(0xffffffffu, vt, d);
-      if (lane >= d) {
-        vc += pc;
-        vt += pt;
+    for (int i = 0; i < kSums; ++i) {
+      v[i] = n[i];
+#pragma unroll
+      for (int d = 1; d < 32; d <<= 1) {
+        const int prev = __shfl_up_sync(0xffffffffu, v[i], d);
+        if (lane >= d) v[i] += prev;
       }
-    }
-    if (lane == 31) {
-      s_wc[warp] = vc;
-      s_wt[warp] = vt;
+      if (lane == 31) s_warp[i][warp] = v[i];
     }
     __syncthreads();
-
-    if (warp == 0) {
-      int wc = (lane < 8) ? s_wc[lane] : 0;
-      int wt = (lane < 8) ? s_wt[lane] : 0;
+    // v becomes what stands before this expert, run what stands before `base`.
 #pragma unroll
-      for (int d = 1; d < 8; d <<= 1) {
-        const int pwc = __shfl_up_sync(0xffffffffu, wc, d);
-        const int pwt = __shfl_up_sync(0xffffffffu, wt, d);
-        if (lane >= d) {
-          wc += pwc;
-          wt += pwt;
-        }
-      }
-      if (lane < 8) {
-        s_wc[lane] = wc;
-        s_wt[lane] = wt;
+    for (int i = 0; i < kSums; ++i) {
+      v[i] += run[i] - n[i];
+#pragma unroll
+      for (int w = 0; w < 8; ++w) {
+        if (w < warp) v[i] += s_warp[i][w];
+        run[i] += s_warp[i][w];
       }
     }
-    __syncthreads();
-
-    const int warp_off_c = (warp > 0) ? s_wc[warp - 1] : 0;
-    const int warp_off_t = (warp > 0) ? s_wt[warp - 1] : 0;
-    const int off_e = run_off + warp_off_c + (vc - c);
-    const int toff_e = run_tile + warp_off_t + (vt - nt);
-
     if (e < E) {
-      offsets[e] = off_e;
-      cursors[e] = off_e;
-      for (int i = 0; i < nt; ++i) {
-        tile_exp[toff_e + i] = e;
-        tile_start[toff_e + i] = off_e + i * kNvfp4PfTileM;
-        const int rem = c - i * kNvfp4PfTileM;
-        tile_count[toff_e + i] = (rem < kNvfp4PfTileM) ? rem : kNvfp4PfTileM;
+      offsets[e] = v[0];
+      cursors[e] = v[0];
+      for (int at = 0; at < c; at += kNvfp4PfTileM) {
+        const int rows = min(c - at, kNvfp4PfTileM);
+        const int t = rows > 64   ? v[1]++
+                      : rows > 32 ? first2 + (v[2] & 0xFFFF)
+                                  : first1 + (v[2] >> 16);
+        tile_exp[t] = e;
+        tile_start[t] = v[0] + at;
+        tile_count[t] = rows;
       }
     }
-    run_off += s_wc[7];
-    run_tile += s_wt[7];
     __syncthreads();
   }
   if (tx == 0) {
-    offsets[E] = run_off;
-    num_tiles[0] = run_tile;
+    offsets[E] = run[0];
+    num_tiles[0] = first1 + (run[2] >> 16);
   }
 }
 
