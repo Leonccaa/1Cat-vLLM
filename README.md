@@ -82,7 +82,7 @@ onecat --version
 onecat doctor
 ```
 
-**Upgrading from 2.0.x** · The C ABI is now [`20400`](csrc/core/include/onecat/types.h#L16). Update `onecat` and `lib1cat_sm70.so` from the same package and run `onecat doctor` to check the loaded library. Model weights are separate.
+**Upgrading from 2.0.x** · The C ABI is now [`20402`](csrc/core/include/onecat/types.h#L16). Update `onecat` and `lib1cat_sm70.so` from the same package and run `onecat doctor` to check the loaded library. Model weights are separate.
 
 [Ubuntu .deb](https://github.com/1CatAI/1CatRT/releases/download/v2.1.0/1catrt_2.1.0_amd64.deb) · [Portable .tar.gz](https://github.com/1CatAI/1CatRT/releases/download/v2.1.0/1catrt-2.1.0-linux-x86_64-sm70.tar.gz) · [Checksums](https://github.com/1CatAI/1CatRT/releases/download/v2.1.0/SHA256SUMS) · [Multi-node deployment](https://github.com/1CatAI/1CatRT/blob/v2.1.0/docs/sm70_deployment_guide.md?plain=1#L123-L155)
 
@@ -308,7 +308,7 @@ In a [separate 24-stream multi-turn test](https://1catai.com/results/2.1.0/#sec-
 
 **Models** · [`mistral5`](crates/onecat-models/src/mistral5) and [`muse_glimmer`](crates/onecat-models/src/muse_glimmer) reuse [building blocks](crates/onecat-models/src/blocks) with Qwen, DeepSeek and other families. The scheduler runs each family through `ModelRunner`.
 
-**Rust and CUDA** · Only `onecat-ops` depends directly on `onecat-sys`. The [C headers](csrc/core/include/onecat/types.h#L16) and [Rust bindings](crates/onecat-sys/src/ffi.rs#L9) share ABI `20400` with 414 symbols.
+**Rust and CUDA** · Only `onecat-ops` depends directly on `onecat-sys`. The [C headers](csrc/core/include/onecat/types.h#L16) and [Rust bindings](crates/onecat-sys/src/ffi.rs#L9) share ABI `20402` with 414 symbols.
 
 [Shared runtime](csrc/core/runtime) · [Communication](csrc/core/comm) · [SM70 kernels](csrc/sm70/kernels) · [SM86 kernels](csrc/sm86/kernels) · [Archived v2.0.0 diagram](docs/assets/1catrt-architecture.en.png)
 

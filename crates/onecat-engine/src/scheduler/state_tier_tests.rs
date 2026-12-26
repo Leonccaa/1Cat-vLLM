@@ -522,3 +522,24 @@ fn prefill_lane_never_drops_checkpoints_when_l1_slots_fill_under_l2_offload() {
     let out_c = rxc.try_recv().unwrap();
     assert_eq!(out_c.cached_tokens, 64);
 }
+
+#[test]
+fn temporary_embed_enters_overflow_without_prefix_history() {
+    for hot in [4, 8] {
+        let kv = PagedKvPool::new(8, 16, true)
+            .with_dcp_size(2)
+            .with_l1_hot_blocks(hot);
+        let mut s = ContinuousScheduler::new(kv, 2, 16, 128, 128, true, 5, 0, vec![999]);
+        let (id, slot, _, blocks, _) = s.alloc_temp_embed_seq(97).unwrap();
+        let update = s.kv_pool.embed_kv_updates();
+        if hot == 4 {
+            let (gens, overflow) = update.unwrap();
+            assert!(overflow);
+            assert_eq!(gens.len(), blocks.len());
+            assert!(s.kv_pool.drain_dirty_generations().is_empty());
+        } else {
+            assert!(update.is_none());
+        }
+        s.free_temp_embed_seq(id, slot);
+    }
+}
