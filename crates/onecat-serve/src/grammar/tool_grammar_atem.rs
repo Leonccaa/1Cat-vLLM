@@ -137,7 +137,7 @@ pub(super) fn build_muse_glimmer_atem_lark(
         g.push_str("atem_str_close[lazy]: ATEM_STRING_END\n");
         let _ = writeln!(
             g,
-            "ATEM_STRING_END: /(?s:.*){pclose_esc}/ & ~/(?s:.*)<\\/?atem:(parameter|invoke|function_calls)(?s:.*)/"
+            "ATEM_STRING_END: /(?s:.*){pclose_esc}/ & ~/(?s:.*)<(atem:parameter|\\/?atem:(invoke|function_calls))(?s:.*)/"
         );
     }
     g.push_str("muse_chan_hdr: muse_start? (\" to=\" | \"to=\") MUSE_CHAN muse_message\n");
@@ -159,6 +159,7 @@ mod tests {
         ToolChoice, ToolGrammarOptions, build_tool_lark, compile_tool_grammar,
         extract_tool_definitions,
     };
+    use crate::grammar_tok::{build_parser_factory_from_vocab, unpack_bitmask_u32};
     use crate::parsers::{ParserFamily, parse_complete};
 
     #[test]
@@ -218,5 +219,42 @@ mod tests {
             serde_json::from_str(&parsed.tool_calls[0].arguments).unwrap();
         assert_eq!(args["city"], "Tokyo");
         assert_eq!(args["include_idle"], true);
+    }
+
+    #[test]
+    fn muse_glimmer_required_tool_grammar_accepts_string_arguments() {
+        let vocab: Vec<String> = (0..128u8)
+            .map(|b| char::from(b).to_string())
+            .chain(["<eos>".to_string()])
+            .collect();
+        let factory = build_parser_factory_from_vocab(&vocab, &[128]).unwrap();
+        let tools = [json!({
+            "name": "get_weather",
+            "parameters": {
+                "type": "object",
+                "properties": { "city": { "type": "string" } },
+                "required": ["city"],
+                "additionalProperties": false
+            }
+        })];
+        let opts = ToolGrammarOptions::new(ParserFamily::MuseGlimmer);
+        let mask = compile_tool_grammar(Some(&tools), &ToolChoice::Required, opts)
+            .unwrap()
+            .unwrap()
+            .instantiate(&factory, vocab.len(), true, false)
+            .unwrap();
+        let allowed = |prefix: &str, id: usize| {
+            let words = mask.bitmask_for_prefix(prefix, vocab.len()).unwrap();
+            unpack_bitmask_u32(&words, vocab.len())[id] == 1
+        };
+        let call = " to=get_weather<|message|><atem:function_calls>\n<atem:invoke name=\"get_weather\">\n<atem:parameter name=\"city\">a<b</atem:parameter>\n</atem:invoke>\n</atem:function_calls>";
+        for (i, c) in call.char_indices() {
+            assert!(allowed(&call[..i], c as usize), "{:?}", &call[..=i]);
+        }
+        assert!(allowed(call, 128));
+        // A value still cannot close the call around it.
+        let prefix = format!("{}</atem:invok", &call[..call.find("a<b").unwrap()]);
+        assert!(allowed(&prefix, b'x' as usize));
+        assert!(!allowed(&prefix, b'e' as usize));
     }
 }
