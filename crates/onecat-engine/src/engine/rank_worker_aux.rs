@@ -295,20 +295,58 @@ pub(super) fn execute_state_l2_demotes_lockstep(
     }
 }
 
-pub(super) fn execute_state_l2_promotes_lockstep(
-    _ctx: &RankCtx,
+// The active pool copies KV through RAM. A state promotion can run on its own
+// stream during that copy, provided the intervening work touches no checkpoints.
+fn independent_kv_copy(
+    evicts: &[HiCacheEvictOp],
+    prefetches: &[HiCachePrefetchOp],
+    tails: &[(i32, i32, i32)],
+) -> bool {
+    (!evicts.is_empty() || !prefetches.is_empty())
+        && tails.is_empty()
+        && evicts.iter().all(|op| op.gdn_snapshot_slot.is_none())
+        && prefetches
+            .iter()
+            .all(|op| op.dst_gdn_snapshot_slot.is_none())
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn execute_prefix_transfers(
+    ctx: &RankCtx,
     st: &mut ActiveRankState,
-    promote_ops: &[StateL2PromoteOp],
+    evicts: &[HiCacheEvictOp],
+    prefetches: &[HiCachePrefetchOp],
+    promotes: &[StateL2PromoteOp],
+    tails: &[(i32, i32, i32)],
+    released: &[i32],
     stream: OnecatStream,
 ) -> Result<()> {
-    if promote_ops.is_empty() {
-        return Ok(());
+    let overlap = !promotes.is_empty()
+        && st.runner.tiered_kv_overflow_active()
+        && independent_kv_copy(evicts, prefetches, tails);
+    if overlap && let Some(slab) = &st.state_slab {
+        slab.enqueue_promotes(st.runner.as_ref(), promotes, stream)?;
     }
-    let Some(ref mut slab) = st.state_slab else {
-        return Ok(());
-    };
-    let runner = st.runner.as_ref();
-    slab.execute_promotes(runner, promote_ops, stream)
+    // Eviction and prefetch can refer to the same virtual block. Keep them
+    // ordered, even when a checkpoint is arriving on the other stream.
+    execute_hicache_evicts_lockstep(ctx, st, evicts, stream)?;
+    if !tails.is_empty() {
+        st.runner.save_state_tails(tails, stream)?;
+    }
+    if !released.is_empty() {
+        // These are request slots. Promotions target the separate prefix slots.
+        st.runner.release_gdn_slots(released);
+    }
+    execute_hicache_prefetches_lockstep(ctx, st, prefetches, stream)?;
+    if !promotes.is_empty()
+        && let Some(slab) = &st.state_slab
+    {
+        if !overlap {
+            slab.enqueue_promotes(st.runner.as_ref(), promotes, stream)?;
+        }
+        slab.wait_promotes(stream)?;
+    }
+    Ok(())
 }
 
 /// Runs L1 -> L2 HiCache D2H evictions under a TP lockstep barrier BEFORE `save_state_tails`
@@ -337,7 +375,7 @@ pub(super) fn execute_hicache_evicts_lockstep(
 }
 
 /// Runs L2 -> L1 HiCache H2D prefetches under a TP lockstep barrier AFTER evictions and tail saves.
-pub(super) fn execute_hicache_prefetches_lockstep(
+fn execute_hicache_prefetches_lockstep(
     ctx: &RankCtx,
     st: &mut ActiveRankState,
     prefetch_ops: &[HiCachePrefetchOp],
@@ -437,6 +475,33 @@ mod tests {
     use std::sync::atomic::AtomicU64;
     use std::sync::{Arc, Barrier};
     use std::thread;
+
+    #[test]
+    fn a_checkpoint_can_arrive_during_kv_reuse_but_not_another_state_transfer() {
+        use super::{HiCacheEvictOp, HiCachePrefetchOp, independent_kv_copy};
+        let mut save = HiCacheEvictOp {
+            block_hash: 1,
+            l1_block_id: 2,
+            l2_slot_id: 3,
+            gdn_snapshot_slot: None,
+            src_state_slab_slot: None,
+        };
+        let mut load = HiCachePrefetchOp {
+            block_hash: 4,
+            dst_l1_block_id: 2,
+            l2_slot_id: 5,
+            dst_gdn_snapshot_slot: None,
+        };
+        assert!(independent_kv_copy(&[save], &[load], &[]));
+        assert!(independent_kv_copy(&[], &[load], &[]));
+        assert!(independent_kv_copy(&[save], &[], &[]));
+        assert!(!independent_kv_copy(&[], &[], &[]));
+        assert!(!independent_kv_copy(&[save], &[load], &[(1, 2, 3)]));
+        save.gdn_snapshot_slot = Some(7);
+        assert!(!independent_kv_copy(&[save], &[load], &[]));
+        load.dst_gdn_snapshot_slot = Some(8);
+        assert!(!independent_kv_copy(&[], &[load], &[]));
+    }
 
     #[test]
     fn a_round_without_a_graph_replays_the_next_larger_one_of_its_width() {

@@ -330,9 +330,9 @@ impl HostStateSlab {
         PagedKvArena::wait_dma_event(compute_stream, &self.dma_done_ev)
     }
 
-    /// Executes L2 -> L1 state promotions on `dma_stream` BEFORE `restore_gdn_states` reads `dst_l1_slot`.
-    pub(super) fn execute_promotes(
-        &mut self,
+    /// Join with `wait_promotes` before any reader uses the restored checkpoint.
+    pub(super) fn enqueue_promotes(
+        &self,
         runner: &dyn ModelRunner,
         ops: &[StateL2PromoteOp],
         compute_stream: OnecatStream,
@@ -352,7 +352,10 @@ impl HostStateSlab {
                 &self.dma_done_ev,
             )?;
         }
-        ops_mem::event_record(&self.dma_done_ev, dma_raw)?;
+        ops_mem::event_record(&self.dma_done_ev, dma_raw)
+    }
+
+    pub(super) fn wait_promotes(&self, compute_stream: OnecatStream) -> Result<()> {
         PagedKvArena::wait_dma_event(compute_stream, &self.dma_done_ev)
     }
 }
