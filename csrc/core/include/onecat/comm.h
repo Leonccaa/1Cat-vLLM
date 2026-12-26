@@ -266,6 +266,7 @@ typedef struct OnecatP2pArConvRmsNormDesc {
   float eps;
 } OnecatP2pArConvRmsNormDesc;
 
+// `out_norm` must not lie over `partial`: a row also reads the one before it.
 OnecatStatus onecat_p2p_ll_ar_conv_rmsnorm(
     void* handle, const OnecatP2pArConvRmsNormDesc* desc, OnecatStream stream);
 

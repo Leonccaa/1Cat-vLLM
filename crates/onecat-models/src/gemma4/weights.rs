@@ -109,7 +109,7 @@ pub(super) fn resolve_gemma4_weights(
             Gemma4AttnProj::QOnly { q_proj }
         } else {
             let (k_proj, _) = resolve_linear(arena, &attn_p, "k_proj")?;
-            if let Some((v_proj, _)) = resolve_linear_opt(arena, &attn_p, "v_proj") {
+            if let Some((v_proj, _)) = resolve_linear_opt(arena, &attn_p, "v_proj")? {
                 Gemma4AttnProj::FullQkv {
                     q_proj,
                     k_proj,
@@ -205,7 +205,7 @@ fn load_gemma4_meta(
             ops_mem::read_device_vec::<u8>(DevicePtr::from_raw(ptr), tm.nbytes as usize, stream)?;
         return Gemma4Meta::from_json_bytes(&raw, model_cfg);
     }
-    Ok(Gemma4Meta::infer_from_arena(arena, model_cfg, tp_size))
+    Gemma4Meta::infer_from_arena(arena, model_cfg, tp_size)
 }
 
 fn resolve_ple_global(

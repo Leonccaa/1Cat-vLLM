@@ -925,6 +925,85 @@ bool test_nvlink_p2p_collectives(int32_t dev_count) {
       }
     }
 
+    // Verify <= 1 MiB 1-RTT LL broadcast across multiple sizes, alternating
+    // roots, back-to-back generations, and CUDA Graph replay (catches stale gen).
+    if (W == 2 || W == 4) {
+      const std::vector<size_t> ll_sizes = {64, 16384, 262144, 655360, 1048576};
+      for (size_t nb : ll_sizes) {
+        for (int round = 0; round < 8; ++round) {
+          const int32_t root = round % W;
+          std::vector<uint8_t> h_exp(nb);
+          for (size_t i = 0; i < nb; ++i) {
+            h_exp[i] = static_cast<uint8_t>((i * 131u + round * 37u + root * 7u) &
+                                            0xFFu);
+          }
+          std::vector<uint8_t> h_clr(nb, static_cast<uint8_t>(0xA5u ^ round));
+          for (int32_t r = 0; r < W; ++r) {
+            CHECK_OK(onecat_memcpy_h2d_async(
+                bufs[static_cast<size_t>(r)],
+                (r == root) ? h_exp.data() : h_clr.data(), nb,
+                streams[static_cast<size_t>(r)]));
+          }
+          CHECK_TRUE(run_all_ranks([&](int32_t r) {
+                       return onecat_comm_broadcast(
+                                  comms[static_cast<size_t>(r)],
+                                  bufs[static_cast<size_t>(r)], nb, root,
+                                  streams[static_cast<size_t>(r)]) == ONECAT_OK;
+                     }),
+                     "LL broadcast <= 1 MiB failed");
+          std::vector<uint8_t> h_got(nb, 0);
+          for (int32_t r = 0; r < W; ++r) {
+            CHECK_OK(onecat_memcpy_d2h_async(h_got.data(),
+                                             bufs[static_cast<size_t>(r)], nb,
+                                             streams[static_cast<size_t>(r)]));
+            CHECK_OK(onecat_stream_sync(streams[static_cast<size_t>(r)]));
+            CHECK_TRUE(std::memcmp(h_got.data(), h_exp.data(), nb) == 0,
+                       "LL broadcast <= 1 MiB byte mismatch");
+          }
+        }
+      }
+      // CUDA Graph capture + 12 back-to-back replays at 640 KiB (PP4 M=12 scale).
+      constexpr size_t kGraphNb = 655360u;
+      std::vector<OnecatGraphCache> gc_ll(static_cast<size_t>(W), nullptr);
+      for (int32_t r = 0; r < W; ++r) {
+        CHECK_OK(onecat_graph_cache_create(sessions[r], &gc_ll[r]));
+      }
+      CHECK_TRUE(
+          run_all_ranks([&](int32_t r) {
+            return onecat_graph_begin_capture(gc_ll[r], streams[r]) == ONECAT_OK &&
+                   onecat_comm_broadcast(comms[r], bufs[r], kGraphNb, 0,
+                                         streams[r]) == ONECAT_OK &&
+                   onecat_graph_end_capture(gc_ll[r], 88u, streams[r]) == ONECAT_OK;
+          }),
+          "LL broadcast 640 KiB CUDA Graph capture failed");
+      for (int iter = 0; iter < 12; ++iter) {
+        std::vector<uint8_t> h_exp(kGraphNb);
+        for (size_t i = 0; i < kGraphNb; ++i) {
+          h_exp[i] = static_cast<uint8_t>((i * 53u + iter * 19u + 3u) & 0xFFu);
+        }
+        std::vector<uint8_t> h_clr(kGraphNb, static_cast<uint8_t>(0x5Au ^ iter));
+        for (int32_t r = 0; r < W; ++r) {
+          CHECK_OK(onecat_memcpy_h2d_async(
+              bufs[r], (r == 0) ? h_exp.data() : h_clr.data(), kGraphNb,
+              streams[r]));
+        }
+        CHECK_TRUE(run_all_ranks([&](int32_t r) {
+                     return onecat_graph_launch(gc_ll[r], 88u, streams[r]) ==
+                            ONECAT_OK;
+                   }),
+                   "LL broadcast 640 KiB CUDA Graph replay failed");
+        std::vector<uint8_t> h_got(kGraphNb, 0);
+        for (int32_t r = 0; r < W; ++r) {
+          CHECK_OK(onecat_memcpy_d2h_async(h_got.data(), bufs[r], kGraphNb,
+                                           streams[r]));
+          CHECK_OK(onecat_stream_sync(streams[r]));
+          CHECK_TRUE(std::memcmp(h_got.data(), h_exp.data(), kGraphNb) == 0,
+                     "LL broadcast 640 KiB CUDA Graph byte mismatch");
+        }
+      }
+      for (int32_t r = 0; r < W; ++r) onecat_graph_cache_destroy(gc_ll[r]);
+    }
+
     for (int32_t r = 0; r < W; ++r) {
       onecat_vram_free(sessions[static_cast<size_t>(r)],
                        bufs[static_cast<size_t>(r)]);

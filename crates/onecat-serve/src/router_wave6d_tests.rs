@@ -62,12 +62,9 @@ fn make_test_tokenizer(extra_tokens: &[&str]) -> Arc<OnecatTokenizer> {
 #[test]
 fn shifted_mtp_and_lora_seed_and_token_ids_align_with_worker_radix_cache() {
     let tok = make_test_tokenizer(&["alpha", "beta", "gamma", "delta"]);
-    let renderer = Arc::new(ChatTemplateRenderer::from_template_str(
-        None,
-        "",
-        "",
-        TemplateFamily::QwenChatMl,
-    ));
+    let renderer = Arc::new(
+        ChatTemplateRenderer::from_template_str(None, "", "", TemplateFamily::QwenChatMl).unwrap(),
+    );
     let router = PrefixAwareRouter::with_onecat_tokenizer_renderer_and_family(
         RouterConfig {
             workers: vec![
@@ -91,16 +88,18 @@ fn shifted_mtp_and_lora_seed_and_token_ids_align_with_worker_radix_cache() {
         ]
     }))
     .unwrap();
-    let worker_rendered = renderer.render(
-        &[
-            TemplateMessage::simple("system", "w0 w1 w2 w3"),
-            TemplateMessage::simple("user", "w4 w5 w6 w7 w8 w9 w10 w11"),
-        ],
-        &RenderOptions {
-            add_generation_prompt: true,
-            ..RenderOptions::default()
-        },
-    );
+    let worker_rendered = renderer
+        .render(
+            &[
+                TemplateMessage::simple("system", "w0 w1 w2 w3"),
+                TemplateMessage::simple("user", "w4 w5 w6 w7 w8 w9 w10 w11"),
+            ],
+            &RenderOptions {
+                add_generation_prompt: true,
+                ..RenderOptions::default()
+            },
+        )
+        .unwrap();
     let worker_tokens: Vec<i32> = tok
         .encode_prompt(&worker_rendered.text)
         .unwrap()
@@ -428,7 +427,8 @@ fn sleep_in_progress_survives_ready_poll_and_empty_messages_returns_400_error() 
     ops.set_sleep_in_progress(false);
     assert!(!ops.is_sleeping());
 
-    let tmpl = ChatTemplateRenderer::from_template_str(None, "", "", TemplateFamily::Qwen4);
+    let tmpl =
+        ChatTemplateRenderer::from_template_str(None, "", "", TemplateFamily::Qwen4).unwrap();
     let err = crate::openai::openai_prompt::prepare_chat_prompt(
         &tmpl,
         crate::parsers::ParserFamily::Qwen4,

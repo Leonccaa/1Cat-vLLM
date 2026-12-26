@@ -1153,6 +1153,8 @@ OnecatStatus onecat_spec_draft_attn_invrope_fp16(
       draft_smem_mask.fetch_or(dev_bit, std::memory_order_relaxed);
     }
   }
+  if (total_toks <= 10)
+    return onecat::mla_detail::launch_dspark_draft_attn_h8_fast(desc, cu_stream);
   if (num_q_heads == 16) {
     v41_dspark_draft_attn_hmma_kernel<16>
         <<<static_cast<unsigned int>(total_toks), 256, kDraftSmem, cu_stream>>>(
@@ -1163,8 +1165,6 @@ OnecatStatus onecat_spec_draft_attn_invrope_fp16(
             static_cast<__half*>(desc->out_fp16), desc->num_seqs,
             desc->block_size, desc->ring_len, desc->max_position,
             desc->softmax_scale);
-  } else if (total_toks <= 10) {
-    return onecat::mla_detail::launch_dspark_draft_attn_h8_fast(desc, cu_stream);
   } else {
     v41_dspark_draft_attn_hmma_kernel<8>
         <<<static_cast<unsigned int>(total_toks), 256, kDraftSmem, cu_stream>>>(

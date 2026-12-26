@@ -127,17 +127,19 @@ fn rsi_0024_tool_choice_none_omits_template_tools_and_keeps_history() {
         (TemplateFamily::Inkling2, "tool_declare"),
         (TemplateFamily::Gemma4, "<|tool>declaration:"),
     ] {
-        let renderer = ChatTemplateRenderer::from_template_str(None, "", "", family);
-        let rendered_none = renderer.render(
-            &msgs,
-            &RenderOptions {
-                add_generation_prompt: true,
-                enable_thinking: Some(false),
-                reasoning_effort: None,
-                tools: ToolChoice::None.template_tools(Some(&tools)),
-                extra_kwargs: None,
-            },
-        );
+        let renderer = ChatTemplateRenderer::from_template_str(None, "", "", family).unwrap();
+        let rendered_none = renderer
+            .render(
+                &msgs,
+                &RenderOptions {
+                    add_generation_prompt: true,
+                    enable_thinking: Some(false),
+                    reasoning_effort: None,
+                    tools: ToolChoice::None.template_tools(Some(&tools)),
+                    extra_kwargs: None,
+                },
+            )
+            .unwrap();
         assert!(
             !rendered_none.text.contains(forbidden_decl),
             "family={} leaked tool declaration under ToolChoice::None",
@@ -149,16 +151,18 @@ fn rsi_0024_tool_choice_none_omits_template_tools_and_keeps_history() {
             family.as_str()
         );
 
-        let rendered_auto = renderer.render(
-            &msgs,
-            &RenderOptions {
-                add_generation_prompt: true,
-                enable_thinking: Some(false),
-                reasoning_effort: None,
-                tools: ToolChoice::Auto.template_tools(Some(&tools)),
-                extra_kwargs: None,
-            },
-        );
+        let rendered_auto = renderer
+            .render(
+                &msgs,
+                &RenderOptions {
+                    add_generation_prompt: true,
+                    enable_thinking: Some(false),
+                    reasoning_effort: None,
+                    tools: ToolChoice::Auto.template_tools(Some(&tools)),
+                    extra_kwargs: None,
+                },
+            )
+            .unwrap();
         assert!(
             rendered_auto.text.contains(forbidden_decl),
             "family={} missing tool declaration under ToolChoice::Auto",
@@ -358,6 +362,29 @@ fn format_xml_or_dsml_call(family: ParserFamily, params: &[(&str, &str, bool)]) 
         }
         _ => unreachable!("unexpected test family"),
     }
+}
+
+/// Qwen4 writes the next call right behind the last one, as its encoder joins them. If the rules want a
+/// line break there, it ends its answer after the first call.
+#[test]
+fn qwen4_may_write_forced_calls_without_a_line_break_between_them() {
+    let tools = single_key_tool(json!({"type": "string"}));
+    let calls = |parallel_tool_calls, between: &str| {
+        let options = ToolGrammarOptions {
+            family: ParserFamily::Qwen4,
+            parallel_tool_calls,
+            allow_optional_think: false,
+        };
+        let forced = compile_tool_grammar(Some(&tools), &ToolChoice::Required, options)
+            .expect("compile")
+            .expect("constraint");
+        let one = |value| format_xml_or_dsml_call(ParserFamily::Qwen4, &[("key", value, true)]);
+        forced.validate(&format!("{}{between}{}", one("a"), one("b")))
+    };
+    assert!(calls(true, "").is_ok());
+    assert!(calls(true, "\n").is_ok());
+    assert!(calls(true, " and ").is_err());
+    assert!(calls(false, "").is_err());
 }
 
 #[test]

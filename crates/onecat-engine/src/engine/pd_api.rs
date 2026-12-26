@@ -14,7 +14,7 @@ use crate::pd_disagg::PdOrchestrator;
 use crate::pd_wire::{PdControlCmd, PdPrefillTransport, PdStatusSnapshot};
 use crate::pp_worker::{PpClusterGeometry, PpCoordinator};
 use crate::scheduler::{
-    ContinuousScheduler, DEFAULT_HYBRID_RETENTION_INTERVAL_TOKENS, PdPrefillReady,
+    ContinuousScheduler, DEFAULT_HYBRID_RETENTION_INTERVAL_TOKENS, PdPrefillReady, PdReserveOutcome,
 };
 use crate::tokenizer::OnecatTokenizer;
 
@@ -258,6 +258,12 @@ pub(super) fn handle_pp_control_cmd(
             }
             PdControlCmd::ReserveDecode { spec, reply_tx } => {
                 let out = scheduler.pd_reserve_decode(spec);
+                if let PdReserveOutcome::Reserved(reservation) = &out {
+                    pp_coord.reserved_for_remote_fill(
+                        reservation.state_slot,
+                        &reservation.delta_block_ids,
+                    );
+                }
                 let _ = reply_tx.send(out);
             }
             PdControlCmd::AbortDecodeReserve { seq_id, reply_tx } => {

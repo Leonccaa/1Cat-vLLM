@@ -582,6 +582,7 @@ async fn test_sse_otel_span_deferred_until_stream_completion_with_stage_timings(
 
     use axum::Extension;
     use axum::response::sse::{Event, Sse};
+    use futures::stream;
 
     let metrics = Arc::new(ServeMetrics::new());
     let (exporter, mut rx) = OtelExporter::with_channel(4);
@@ -761,7 +762,8 @@ async fn force_shutdown_terminates_hung_sse_and_empty_api_key_disables_auth() {
     .await
     .expect("hung SSE stream must terminate on forced shutdown")
     .unwrap();
-    assert!(body.is_empty());
+    // Nothing was generated: the stream still says that it was cut off.
+    assert!(body.starts_with(b"event: error\ndata: "));
     assert_eq!(ops.inflight(), 0);
 }
 

@@ -47,7 +47,7 @@ fn make_seq(id: u64, prompt_len: usize, processed: usize, admitted_at: Instant) 
         restored_prefix_hash: None,
         checkpoint_targets: Vec::new(),
         periodic_checkpoints: Vec::new(),
-        split_checkpoints: Vec::new(),
+        split_checkpoints: Default::default(),
         prompt_processed: processed,
         initial_uncached_tokens: prompt_len.saturating_sub(processed),
         admitted_at,

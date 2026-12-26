@@ -12,7 +12,8 @@
 // successors (the fork), at least one with two predecessors (the join) and two
 // kernels more than the same call on a stream without those resources, which
 // stays one chain. A missing fork or join, or a split that is never taken,
-// changes that shape.
+// changes that shape. A call that is launched directly stays on its stream: the
+// plan it leaves has one window.
 //
 // Where the split is expected is derived here, not read from the rule: the
 // measured bands (2 to 8 rows for H 3072 and more when the plan can hold 16
@@ -27,8 +28,8 @@
 // expected shape, and the plan the library leaves in its workspace has the
 // layout two windows (or one) imply.
 //
-// Split changes nothing: the output of the split call (eager and graph launch)
-// is byte-identical to the output of the call on the stream without branch
+// Split changes nothing: the output of the split call is byte-identical to the
+// output of the direct one and of the call on the stream without branch
 // resources. The whole workspace and the output are filled with 0xFF (NaN in
 // FP16) before every run, so a stage that reads a partial before its producer
 // ran shows up as NaN instead of as the value an earlier run left there. Six
@@ -753,7 +754,7 @@ int run_shape(const Shape& s, OnecatSession sess, OnecatStream stream,
                           split_shape.forks == 0 && split_shape.joins == 0);
       const bool plans_ok =
           plain_plan == plan_plain && plain_graph_plan == plan_plain &&
-          eager_plan == plan_split && graph_plan == plan_split;
+          eager_plan == plan_plain && graph_plan == plan_split;
       const bool outputs_ok = plain_out == eager_out &&
                               plain_out == graph_out &&
                               plain_out == plain_graph_out;

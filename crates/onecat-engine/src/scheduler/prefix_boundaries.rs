@@ -43,7 +43,9 @@ pub(crate) fn trailing_turn_boundary(
         .iter()
         .rposition(|t| eos_token_ids.contains(t))
         .map(|rel| scan_start + rel)?;
-    let boundary = (last_eos_idx / block_size) * block_size;
+    // A delimiter on the last token of a block (`(last_eos_idx + 1) % block_size == 0`) closes
+    // that block completely inside the shared prefix; the boundary after it is the next block edge.
+    let boundary = (last_eos_idx.saturating_add(1) / block_size) * block_size;
     let min_offset = cached_tokens.saturating_add(block_size.saturating_mul(2));
     (boundary >= min_offset && boundary < replay).then_some(boundary)
 }
@@ -245,6 +247,40 @@ pub(crate) fn touch_resident_ancestors(
     block_size: usize,
 ) {
     hc.touch_resident_ancestors_fast(resident, matched_blocks, block_size);
+}
+
+/// Where a prompt's states are saved that others may go on from.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(crate) struct SharedCheckpoints {
+    /// Where another prompt left the same path, sorted.
+    forks: Vec<usize>,
+    /// Where the last message ends, if a state is saved there in place of one at the prompt's end.
+    turn_end: Option<usize>,
+}
+
+impl SharedCheckpoints {
+    /// `planned` are the protected ones of a plan, `detected` those of them where paths part.
+    pub(super) fn new(planned: Vec<usize>, turn_end: Option<usize>, detected: &[usize]) -> Self {
+        let turn_end = turn_end.filter(|t| planned.contains(t) && !detected.contains(t));
+        let mut forks = planned;
+        forks.retain(|&t| Some(t) != turn_end);
+        Self { forks, turn_end }
+    }
+
+    pub(super) fn add_fork(&mut self, at: usize) {
+        self.turn_end = self.turn_end.filter(|&t| t != at);
+        if let Err(place) = self.forks.binary_search(&at) {
+            self.forks.insert(place, at);
+        }
+    }
+
+    pub(super) fn is_fork(&self, at: usize) -> bool {
+        self.forks.binary_search(&at).is_ok()
+    }
+
+    pub(super) fn turn_end(&self) -> Option<usize> {
+        self.turn_end
+    }
 }
 
 /// Computes the FlashStates incremental rebuild span for a checkpoint at `token_count`.

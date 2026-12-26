@@ -15,7 +15,7 @@ use crate::request::{GenerateRequest, VisionImageInput};
 #[cfg(test)]
 pub(crate) use super::prefix_boundaries::plan_multiscale_boundaries;
 pub(crate) use super::prefix_boundaries::{
-    DEFAULT_HYBRID_RETENTION_INTERVAL_TOKENS, checkpoint_rebuild_tokens,
+    DEFAULT_HYBRID_RETENTION_INTERVAL_TOKENS, SharedCheckpoints, checkpoint_rebuild_tokens,
     plan_multiscale_boundaries_with_turn, touch_resident_ancestors, trailing_turn_boundary,
 };
 use super::vision_prefix::common_multimodal_prefix_len;
@@ -27,7 +27,7 @@ pub(super) struct AdmittedPrefixPlan {
     pub(super) pending_gdn_restore: Option<(i32, u64)>,
     pub(super) checkpoint_targets: Vec<usize>,
     pub(super) periodic_checkpoints: Vec<usize>,
-    pub(super) split_checkpoints: Vec<usize>,
+    pub(super) split_checkpoints: SharedCheckpoints,
 }
 
 impl ContinuousScheduler {
@@ -157,6 +157,13 @@ impl ContinuousScheduler {
                 && let HybridStateKind::GdnSlot(slot) = ev.state
                 && slot >= 0
             {
+                if ev.outdated && !l2_st.takes_outdated(ev.block_hash) {
+                    // Every other state may still be asked for.
+                    let gone = HybridStateKind::GdnSlot(-1);
+                    self.kv_pool
+                        .reclaim_unit_evicted_state(ev.block_hash, &gone, false);
+                    continue;
+                }
                 let (demote_op, truly_evicted) = l2_st.record_demote(
                     ev.block_hash,
                     ev.token_count,
@@ -166,6 +173,12 @@ impl ContinuousScheduler {
                     &self.pending_state_l2_promotes,
                     &self.pending_state_l2_demotes,
                 );
+                if ev.turn_end {
+                    l2_st.note_turn_end(ev.block_hash);
+                }
+                if ev.outdated {
+                    l2_st.outdate(ev.block_hash);
+                }
                 if let Some(op) = demote_op {
                     self.pending_state_l2_demotes.push(op);
                 }
@@ -684,10 +697,7 @@ impl ContinuousScheduler {
                         peer.checkpoint_targets.push(aligned);
                         peer.checkpoint_targets.sort_unstable();
                     }
-                    if peer.split_checkpoints.binary_search(&aligned).is_err() {
-                        peer.split_checkpoints.push(aligned);
-                        peer.split_checkpoints.sort_unstable();
-                    }
+                    peer.split_checkpoints.add_fork(aligned);
                 }
             }
         }
@@ -717,7 +727,7 @@ impl ContinuousScheduler {
                 pending_gdn_restore: None,
                 checkpoint_targets: Vec::new(),
                 periodic_checkpoints: Vec::new(),
-                split_checkpoints: Vec::new(),
+                split_checkpoints: SharedCheckpoints::default(),
             });
         }
 
@@ -905,6 +915,9 @@ impl ContinuousScheduler {
                                 l2_entry.is_fork,
                                 l2_entry.rebuild_tokens,
                             );
+                            if l2_entry.turn_end {
+                                hc.note_turn_end(l2_hash);
+                            }
                             hc.pin(l2_hash);
                         }
                         self.kv_pool.attach_state_anchor(l2_hash);
@@ -1033,7 +1046,7 @@ impl ContinuousScheduler {
                 pending_gdn_restore: None,
                 checkpoint_targets: Vec::new(),
                 periodic_checkpoints: Vec::new(),
-                split_checkpoints: Vec::new(),
+                split_checkpoints: SharedCheckpoints::default(),
             });
         }
 
@@ -1048,7 +1061,7 @@ impl ContinuousScheduler {
             pending_gdn_restore: None,
             checkpoint_targets: Vec::new(),
             periodic_checkpoints: Vec::new(),
-            split_checkpoints: Vec::new(),
+            split_checkpoints: SharedCheckpoints::default(),
         })
     }
 
@@ -1062,16 +1075,18 @@ impl ContinuousScheduler {
         bs: usize,
         cached_tokens: usize,
         split_boundaries: &[usize],
-    ) -> (Vec<usize>, Vec<usize>, Vec<usize>) {
+    ) -> (Vec<usize>, Vec<usize>, SharedCheckpoints) {
         let turn_boundary =
             trailing_turn_boundary(prompt_tokens, &self.eos_token_ids, bs, cached_tokens);
-        self.plan_hybrid_checkpoints_inner(
+        let (targets, periodic, planned) = self.plan_hybrid_checkpoints_inner(
             prompt_tokens.len(),
             bs,
             cached_tokens,
             split_boundaries,
             turn_boundary,
-        )
+        );
+        let shared = SharedCheckpoints::new(planned, turn_boundary, split_boundaries);
+        (targets, periodic, shared)
     }
 
     #[cfg(test)]
@@ -1246,8 +1261,9 @@ impl ContinuousScheduler {
         }
     }
 
-    /// Commits one completed Prefill Lane state checkpoint snapshot with FlashStates metadata,
-    /// SGLang level=2 linear-parent demotion, and optional per-session 2-turn soft protection.
+    /// Commits one state checkpoint of a prompt or an answer with FlashStates metadata, if its KV
+    /// block is still there; else its slot goes back. The state it was reached from is outdated then,
+    /// unless other prompts go on from it too, and per session the newest two turns are protected.
     #[allow(clippy::too_many_arguments)]
     pub(super) fn commit_lane_gdn_checkpoint(
         &mut self,
@@ -1255,42 +1271,65 @@ impl ContinuousScheduler {
         token_count: usize,
         dst_prefix_slot: i32,
         tier: CheckpointTier,
-        split_checkpoints: &[usize],
+        shared: &SharedCheckpoints,
         checkpoint_targets: &[usize],
         restored_prefix_hash: Option<u64>,
         session_id: Option<u64>,
     ) {
-        let resident = self.kv_pool.contains_prefix_hash(boundary_hash);
-        let is_fork = split_checkpoints.binary_search(&token_count).is_ok();
-        let rebuild = checkpoint_rebuild_tokens(token_count, tier, is_fork, checkpoint_targets);
-        let mut attached = false;
-        if let Some(ref mut hc) = self.hybrid_cache {
-            if resident && !hc.contains(boundary_hash) {
-                hc.insert_checkpoint_with_meta(
-                    boundary_hash,
-                    token_count,
-                    HybridStateKind::GdnSlot(dst_prefix_slot),
-                    tier,
-                    is_fork,
-                    rebuild,
-                );
-                attached = true;
-                if tier == CheckpointTier::Endpoint && !is_fork {
-                    if let Some(ph) = restored_prefix_hash {
-                        hc.mark_parent_extended(ph, boundary_hash);
-                    }
-                    if let Some(sid) = session_id {
-                        hc.record_session_checkpoint(sid, boundary_hash);
-                    }
-                }
-            } else {
-                hc.recycle_gdn_slot(dst_prefix_slot);
+        let cache = self.hybrid_cache.as_ref();
+        let is_new = !cache.is_some_and(|hc| hc.contains(boundary_hash));
+        self.commit_gdn_checkpoint(
+            (boundary_hash, token_count, dst_prefix_slot, tier),
+            is_new,
+            shared,
+            checkpoint_targets,
+            restored_prefix_hash,
+            session_id,
+        );
+        self.sync_state_unit_evictions(true);
+    }
+
+    /// `wanted`: false gives the slot back.
+    fn commit_gdn_checkpoint(
+        &mut self,
+        (boundary_hash, token_count, slot, tier): (u64, usize, i32, CheckpointTier),
+        wanted: bool,
+        shared: &SharedCheckpoints,
+        checkpoint_targets: &[usize],
+        parent_hash: Option<u64>,
+        session_id: Option<u64>,
+    ) {
+        let wanted = wanted && self.kv_pool.contains_prefix_hash(boundary_hash);
+        let Some(ref mut hc) = self.hybrid_cache else {
+            return;
+        };
+        if !wanted {
+            hc.recycle_gdn_slot(slot);
+            return;
+        }
+        let is_fork = shared.is_fork(token_count);
+        let turn_end = shared.turn_end() == Some(token_count);
+        let protected = is_fork || turn_end;
+        hc.insert_checkpoint_with_meta(
+            boundary_hash,
+            token_count,
+            HybridStateKind::GdnSlot(slot),
+            tier,
+            protected,
+            checkpoint_rebuild_tokens(token_count, tier, protected, checkpoint_targets),
+        );
+        if turn_end {
+            hc.note_turn_end(boundary_hash);
+        }
+        if tier == CheckpointTier::Endpoint && !is_fork {
+            if let Some(parent) = parent_hash {
+                hc.mark_parent_extended(parent, boundary_hash);
+            }
+            if let Some(session) = session_id.filter(|_| !turn_end) {
+                hc.record_session_checkpoint(session, boundary_hash);
             }
         }
-        if attached {
-            self.kv_pool.attach_state_anchor(boundary_hash);
-        }
-        self.sync_state_unit_evictions(true);
+        self.kv_pool.attach_state_anchor(boundary_hash);
     }
 
     /// Commits materialized post-forward state snapshots into `HybridPrefixCache` once their KV
@@ -1302,56 +1341,22 @@ impl ContinuousScheduler {
         if pending.is_empty() || self.hybrid_cache.is_none() {
             return;
         }
-        for &(seq_id, token_count, dst_prefix_slot, boundary_hash, tier) in pending {
-            let seq_meta = self
+        for &(seq_id, token_count, slot, boundary_hash, tier) in pending {
+            let seq = self
                 .running
                 .iter()
-                .find(|s| s.req.id == seq_id && s.all_tokens.len() >= token_count)
-                .map(|s| {
-                    let is_fork = s.split_checkpoints.binary_search(&token_count).is_ok();
-                    let rebuild = checkpoint_rebuild_tokens(
-                        token_count,
-                        tier,
-                        is_fork,
-                        &s.checkpoint_targets,
-                    );
-                    (
-                        is_fork,
-                        rebuild,
-                        s.restored_prefix_hash,
-                        s.req.sampling.session_id,
-                    )
-                });
-            let resident = seq_meta.is_some() && self.kv_pool.contains_prefix_hash(boundary_hash);
-            let mut attached = false;
-            if let Some(ref mut hc) = self.hybrid_cache {
-                if resident
-                    && let Some((is_fork, rebuild_tokens, parent_hash, session_id)) = seq_meta
-                {
-                    hc.insert_checkpoint_with_meta(
-                        boundary_hash,
-                        token_count,
-                        HybridStateKind::GdnSlot(dst_prefix_slot),
-                        tier,
-                        is_fork,
-                        rebuild_tokens,
-                    );
-                    attached = true;
-                    if tier == CheckpointTier::Endpoint && !is_fork {
-                        if let Some(ph) = parent_hash {
-                            hc.mark_parent_extended(ph, boundary_hash);
-                        }
-                        if let Some(sid) = session_id {
-                            hc.record_session_checkpoint(sid, boundary_hash);
-                        }
-                    }
-                } else {
-                    hc.recycle_gdn_slot(dst_prefix_slot);
-                }
-            }
-            if attached {
-                self.kv_pool.attach_state_anchor(boundary_hash);
-            }
+                .find(|s| s.req.id == seq_id && s.all_tokens.len() >= token_count);
+            let (shared, targets, parent, session) = seq.map_or_else(Default::default, |s| {
+                (
+                    s.split_checkpoints.clone(),
+                    s.checkpoint_targets.clone(),
+                    s.restored_prefix_hash,
+                    s.req.sampling.session_id,
+                )
+            });
+            let wanted = seq.is_some();
+            let state = (boundary_hash, token_count, slot, tier);
+            self.commit_gdn_checkpoint(state, wanted, &shared, &targets, parent, session);
         }
         self.sync_state_unit_evictions(true);
     }

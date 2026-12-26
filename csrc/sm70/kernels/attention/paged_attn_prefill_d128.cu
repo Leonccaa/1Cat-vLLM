@@ -6,8 +6,9 @@
 // All query heads that share a KV head are rows of one tile, so K and V are read once for
 // the group. A warp owns 16 rows over every key, as in paged_attn_prefill_d128_v5.cuh: each K and
 // V fragment feeds two MMAs, and P needs no barrier across the CTA. Queries that do not fill whole
-// waves of 80 SMs are split along the KV axis, all of them or only their last rows. Causal sliding
-// windows are handled too. Unsplit tiles write the FP16 output themselves and need no workspace.
+// waves of 80 SMs are split along the KV axis, all of them or only their last rows, with a causal
+// sliding window as well: 55 tokens are 4 tiles, and 4 SMs took 190 us to read 2,048 keys. Unsplit
+// tiles write the FP16 output themselves and need no workspace.
 
 #include <algorithm>
 #include <atomic>
@@ -126,13 +127,15 @@ __global__ __launch_bounds__(256, 1) void fa2_prefill_d128_kernel(
     return window > 0 ? max(0, prefix_len + row / gqa_ratio - window + 1) : 0;
   };
   const int32_t last_row = min(m_base + kRows - 1, m_rows - 1);
-  const int32_t kv_tiles = (kv_len + kKeys - 1) / kKeys;
-  // The same split borders for every query tile, so a wave reads the same KV from L2.
+  // The same split borders for every query tile, so a wave reads the same KV
+  // from L2. They begin with the window of this launch's first row, and a tile
+  // leaves out what is before its own.
+  const int32_t kv_from = (row_lo_of(row0) / kKeys) * kKeys;
+  const int32_t kv_tiles = (kv_len - kv_from + kKeys - 1) / kKeys;
   const int32_t per_split = ((kv_tiles + split_k - 1) / split_k) * kKeys;
-  const int32_t kv_lo = window > 0 ? (row_lo_of(m_base) / kKeys) * kKeys
-                                   : static_cast<int32_t>(blockIdx.y) * per_split;
-  const int32_t kv_hi = window > 0 ? row_hi_of(last_row)
-                                   : min(row_hi_of(last_row), kv_lo + per_split);
+  const int32_t border = kv_from + static_cast<int32_t>(blockIdx.y) * per_split;
+  const int32_t kv_lo = max(border, (row_lo_of(m_base) / kKeys) * kKeys);
+  const int32_t kv_hi = min(row_hi_of(last_row), border + per_split);
   const int64_t part = static_cast<int64_t>(blockIdx.y) * part_rows + m_base - row0;
   if (kv_lo >= kv_hi) {
     if (split_k > 1 && tid < kRows && m_base + tid < m_rows) {
@@ -574,16 +577,26 @@ OnecatStatus try_launch(const OnecatPagedAttnDesc* desc, int cur_dev,
   }
 
   const int32_t m_tiles = (m_rows + 127) >> 7;
-  const int32_t kv_tiles = (desc->max_kv_len + kKeys - 1) / kKeys;
+  const int32_t window = std::max(desc->sliding_window, 0);
+  // Tiles of the keys that the last `rows` query rows see; a window begins
+  // anywhere in its first one.
+  auto kv_tiles_of = [&](int32_t rows) {
+    const int32_t seen =
+        window > 0 ? std::min(desc->max_kv_len, window - 1 + rows / gqa)
+                   : desc->max_kv_len;
+    return (seen + kKeys - 1) / kKeys + (window > 0 ? 1 : 0);
+  };
+  const int32_t kv_tiles = kv_tiles_of(kRows);
   const size_t row_bytes = (static_cast<size_t>(kD) + 2u) * sizeof(float);
-  const bool can_split = desc->workspace != nullptr && desc->sliding_window <= 0;
+  const bool can_split = desc->workspace != nullptr;
   // Costs are in KV tiles. Query tile t of m_tiles reads about reads(t) of them, and a CTA adds a
   // fixed start and end.
   constexpr int32_t kSms = 80;
   constexpr double kFixed = 2.5;
   const double q_tiles = static_cast<double>(desc->max_q_len) / kKeys;
   auto reads = [&](double t) {
-    return desc->is_causal ? std::max(1.0, kv_tiles - q_tiles * (1.0 - t / m_tiles)) : kv_tiles * 1.0;
+    if (window > 0 || !desc->is_causal) return kv_tiles * 1.0;
+    return std::max(1.0, kv_tiles - q_tiles * (1.0 - t / m_tiles));
   };
   // The first n query tiles unsplit, longest first: full waves even out, then a short one follows.
   auto unsplit = [&](int32_t n) {
@@ -599,12 +612,15 @@ OnecatStatus try_launch(const OnecatPagedAttnDesc* desc, int cur_dev,
   for (int32_t head = 0; can_split && head < m_tiles; head += kSms) {
     const int32_t rest = m_tiles - head;
     const int32_t rest_rows = m_rows - (head << 7);
+    const int32_t rest_kv = kv_tiles_of(rest_rows);
     const size_t fit = desc->workspace_bytes / (static_cast<size_t>(rest_rows) * row_bytes);
-    const int32_t max_sk = std::min(std::min(kv_tiles, 40), static_cast<int32_t>(std::min<size_t>(fit, 40u)));
+    const int32_t max_sk =
+        std::min(std::min(rest_kv, 40),
+                 static_cast<int32_t>(std::min<size_t>(fit, 40u)));
     const double first = head > 0 ? unsplit(head) + 2.0 : 0.0;
     for (int32_t sk = 2; sk <= max_sk; ++sk) {
       const double waves = static_cast<double>((rest * sk + kSms - 1) / kSms);
-      const double cost = first + waves * ((kv_tiles + sk - 1) / sk + kFixed) +
+      const double cost = first + waves * ((rest_kv + sk - 1) / sk + kFixed) +
                           (0.05 + rest_rows / 32768.0) * sk;
       if (cost < best) {
         best = cost;

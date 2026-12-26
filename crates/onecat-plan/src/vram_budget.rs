@@ -534,11 +534,17 @@ fn compute_generic_vram_budget(
         ((embed_and_lm_bytes + sharded_linear_bytes + mtp_weight_bytes + aux_vision_ple_bytes)
             * 1.03)
             .ceil() as u64;
-    let estimated_weights_bytes =
-        match pack_probe.filter(|p| p.arena_bytes > 0 && config.pp_size <= 1) {
-            Some(p) => p.arena_bytes.saturating_add(p.vision_sidecar_bytes),
-            None => formula_weights_bytes,
-        };
+    let estimated_weights_bytes = match pack_probe.filter(|p| p.matches_pp_stage(config)) {
+        Some(p) => {
+            let base = p.arena_bytes.saturating_add(p.vision_sidecar_bytes);
+            if p.needs_pp_external_mtp(config, mtp_steps) {
+                base.saturating_add(mtp_weight_bytes.ceil() as u64)
+            } else {
+                base
+            }
+        }
+        None => formula_weights_bytes,
+    };
 
     let max_tokens = prefill_chunk.max(config.max_concurrency).max(256) as u64;
     let inter_local = (model_cfg.intermediate_size / config.tp_size).max(1024) as u64;
@@ -565,7 +571,9 @@ fn compute_generic_vram_budget(
     let cuda_runtime_overhead: u64 =
         if model_cfg.family == ModelFamily::MuseGlimmer && mtp_steps > 0 && config.enable_cudagraph
         {
-            1024 * MIB
+            384 * MIB
+        } else if model_cfg.family == ModelFamily::MuseGlimmer {
+            256 * MIB
         } else {
             512 * MIB
         };

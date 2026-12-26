@@ -16,6 +16,7 @@ use crate::chat_template::{
 };
 #[cfg(test)]
 use crate::parsers::ParsedOutput;
+use crate::tool_history::history_arguments;
 
 #[path = "responses_input.rs"]
 mod responses_input;
@@ -428,8 +429,10 @@ pub(crate) fn assistant_message_from_parsed(parsed: &ParsedOutput) -> TemplateMe
                 kind: "function".to_string(),
                 function: TemplateFunctionCall {
                     name: tc.name.clone(),
-                    arguments: serde_json::from_str::<Value>(&tc.arguments)
-                        .unwrap_or_else(|_| Value::String(tc.arguments.clone())),
+                    arguments: history_arguments(
+                        &tc.name,
+                        Some(Value::String(tc.arguments.clone())),
+                    ),
                 },
             })
             .collect()
@@ -493,12 +496,8 @@ pub(crate) fn assistant_message_from_output_items(items: &[Value]) -> TemplateMe
                     .and_then(Value::as_str)
                     .unwrap_or("")
                     .to_string();
-                let arguments = match item.get("arguments") {
-                    Some(Value::String(s)) => serde_json::from_str::<Value>(s)
-                        .unwrap_or_else(|_| Value::String(s.clone())),
-                    Some(other) => other.clone(),
-                    None => Value::Object(serde_json::Map::new()),
-                };
+                // A call cut off at max_output_tokens is stored with its partial arguments.
+                let arguments = history_arguments(&name, item.get("arguments").cloned());
                 tool_calls.push(TemplateToolCall {
                     id: call_id,
                     kind: "function".to_string(),

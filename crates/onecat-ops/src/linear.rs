@@ -47,6 +47,14 @@ pub fn gemm_fp16(sess: &Session, desc: &OnecatGemmFp16Desc, stream: OnecatStream
     Ok(())
 }
 
+/// Has cuBLAS load the code that [`gemm_fp16`] needs, which it otherwise does in the middle of a pass:
+/// there a rank that loads and one that spins in an exchange would wait for each other. For every rank,
+/// before the first exchange.
+pub fn load_gemm_code(sess: &Session, stream: OnecatStream) -> Result<()> {
+    check(unsafe { ffi::onecat_gemm_fp16_load_code(sess.raw(), stream) })?;
+    Ok(())
+}
+
 #[inline]
 pub fn gemm_nvfp4(sess: &Session, desc: &OnecatGemmNvfp4Desc, stream: OnecatStream) -> Result<()> {
     check(unsafe { ffi::onecat_gemm_nvfp4(sess.raw(), desc, stream) })?;

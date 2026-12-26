@@ -7,7 +7,10 @@ use std::sync::Arc;
 use onecat_engine::FinishReason;
 use serde_json::{Value, json};
 
-use super::{JSON_TYPE_ANY_NON_STR, ParamTypeHint, ToolParamSchemaIndex, format_xml_param_value};
+use super::{
+    JSON_TYPE_ANY_NON_STR, JSON_TYPE_INT, JSON_TYPE_NUM, ParamTypeHint, ToolParamSchemaIndex,
+    format_xml_param_value,
+};
 use crate::anthropic_stream::{AnthropicStreamDriver, build_anthropic_response_with_stop};
 use crate::openai_stream::ChatSseDriver;
 use crate::parsers::{
@@ -491,4 +494,20 @@ fn hermes_partial_json_string_body_utf8_and_surrogates_never_panic() {
     assert!(!closed2);
     assert_eq!(s2, "ok");
     assert_eq!(c2, 2);
+}
+
+#[test]
+fn whole_floats_for_numeric_parameters_are_written_as_integers() {
+    let number = ParamTypeHint::Json(JSON_TYPE_NUM);
+    for (raw, written) in [
+        ("120000.0", "120000"),
+        ("\"300000.0\"", "300000"),
+        ("0.5", "0.5"),
+    ] {
+        assert_eq!(format_xml_param_value(raw, number), written, "{raw}");
+    }
+    let integer = ParamTypeHint::Json(JSON_TYPE_INT);
+    assert_eq!(format_xml_param_value("3.0", integer), "3");
+    let untyped = ParamTypeHint::Json(JSON_TYPE_ANY_NON_STR);
+    assert_eq!(format_xml_param_value("3.0", untyped), "3.0");
 }

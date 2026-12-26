@@ -11,11 +11,7 @@ use onecat_ops::{
     Comm, DeviceBuffer, DeviceMutPtr, DevicePtr, Event, GraphCache, OnecatCommRmsNormDesc,
     OnecatKvCodec, OnecatStream, PinnedBuf, Session,
 };
-use onecat_plan::{KvCodecKind, SM70ExecutionPlan};
-use onecat_weights::WeightArena;
-use tracing::info;
 
-use crate::blocks::dflash2::DFlash2Meta;
 use crate::blocks::{KvLayerStorage, PagedKvArena, require_comm};
 use crate::{
     MTP_SYNC_GRAPH_BASE, MTP_VERIFY_GRAPH_BASE, MtpRoundInput, MtpSyncInput, StepInput,
@@ -131,265 +127,9 @@ pub(super) fn init_mtp_runner_state(
         last_bt_stride: 0,
         verify_done_ev: Event::new(sess, false)?,
         sync_launched_in_round: false,
-        qpn4_verify_head: None,
-        qpn4_verify_initialized: false,
         stochastic: None,
         last_draft_dist: None,
     })
-}
-
-/// Computes `(mtp_max_batch, logical_usable_gdn_slots, phys_usable_gdn_slots)` for
-/// `Qwen35DenseRank`: logical slots keep full `C=16` speculative candidate headroom while
-/// physical GPU `conv_state`/`ssm_state` slots decouple to `max_batch + 4 + lane_extra_slots`
-/// whenever 3-in-1 verify replay is eligible (reclaiming 3.0–4.8 GiB/GPU on 27B TP2).
-#[inline]
-pub(super) fn compute_qwen35_logical_gdn_slots(
-    max_batch: usize,
-    spec_enabled: bool,
-    mtp_max_batch: usize,
-    mtp_steps: usize,
-    lane_extra_slots: usize,
-) -> usize {
-    let active_base = max_batch + 4 + lane_extra_slots;
-    if spec_enabled {
-        active_base + mtp_max_batch * (mtp_steps + 1)
-    } else {
-        active_base
-    }
-}
-
-#[inline]
-pub(super) fn compute_qwen35_spec_gdn_sizing(
-    max_batch: usize,
-    spec_enabled: bool,
-    mtp_steps: usize,
-    replay_eligible: bool,
-    lane_extra_slots: usize,
-) -> (usize, usize, usize) {
-    let mtp_max_batch = if spec_enabled {
-        max_batch.clamp(1, 16)
-    } else {
-        0
-    };
-    let logical_usable_slots = compute_qwen35_logical_gdn_slots(
-        max_batch,
-        spec_enabled,
-        mtp_max_batch,
-        mtp_steps,
-        lane_extra_slots,
-    );
-    let phys_usable_slots = if spec_enabled && replay_eligible {
-        (max_batch + 4 + lane_extra_slots).min(logical_usable_slots)
-    } else {
-        logical_usable_slots
-    };
-    (mtp_max_batch, logical_usable_slots, phys_usable_slots)
-}
-
-/// Computes dynamic GDN prefix-cache slots & byte budget plus extra physical GDN/replay VRAM
-/// beyond `plan_gdn_state_bytes` using the actual PHYSICAL GDN slot count.
-///
-/// Guarantees `>= 75%` of post-base free VRAM remains for KV blocks while scaling GDN prefix
-/// snapshot slots to `64..=256` on spacious 32 GiB GPUs.
-#[allow(clippy::too_many_arguments)]
-pub(super) fn compute_qwen35_gdn_and_prefix_budget(
-    num_gdn_layers: usize,
-    k_heads_local: usize,
-    v_heads_local: usize,
-    k_head_dim: usize,
-    v_head_dim: usize,
-    conv_kernel: usize,
-    phys_usable_gdn_slots: usize,
-    mtp_max_batch: usize,
-    max_batch: usize,
-    enable_prefix_cache: bool,
-    plan_kv_cache_bytes: u64,
-    plan_gdn_state_bytes: u64,
-    prefix_ratio: f32,
-    extra_non_gdn_reserved_bytes: usize,
-) -> (usize, usize, usize) {
-    if num_gdn_layers == 0 {
-        return (0, 0, 0);
-    }
-    let qkv_dim_local = 2 * k_heads_local * k_head_dim + v_heads_local * v_head_dim;
-    let conv_slot_bytes = qkv_dim_local * conv_kernel.saturating_sub(1) * 2;
-    let ssm_slot_bytes = v_heads_local * k_head_dim * v_head_dim * 4;
-    let per_slot_bytes =
-        num_gdn_layers.saturating_mul(conv_slot_bytes.saturating_add(ssm_slot_bytes));
-    let replay_bytes =
-        if mtp_max_batch > 0 && k_head_dim == 128 && v_head_dim == 128 && conv_kernel == 4 {
-            let rbuf_layer = 2
-                * mtp_max_batch
-                * 8
-                * (k_heads_local * 128 + v_heads_local * 128 + v_heads_local * 2)
-                * 4;
-            let chist_layer = 2 * mtp_max_batch * 8 * qkv_dim_local * 2;
-            num_gdn_layers * (rbuf_layer + chist_layer)
-        } else {
-            0
-        };
-    let base_pool_bytes = (phys_usable_gdn_slots + 1)
-        .saturating_mul(per_slot_bytes)
-        .saturating_add(replay_bytes);
-    let total_kv_and_gdn_avail = (plan_kv_cache_bytes as usize)
-        .saturating_add(plan_gdn_state_bytes as usize)
-        .saturating_sub(extra_non_gdn_reserved_bytes);
-    let free_vram_after_base = total_kv_and_gdn_avail.saturating_sub(base_pool_bytes);
-    let (prefix_slots, prefix_budget_bytes) = crate::blocks::gdn_pool::prefix_slots_with_ratio(
-        enable_prefix_cache,
-        num_gdn_layers,
-        conv_slot_bytes,
-        ssm_slot_bytes,
-        free_vram_after_base,
-        max_batch,
-        0,
-        prefix_ratio,
-    );
-    let total_gdn_bytes = base_pool_bytes.saturating_add(prefix_budget_bytes);
-    let extra_gdn_vram_bytes = total_gdn_bytes.saturating_sub(plan_gdn_state_bytes as usize);
-    (extra_gdn_vram_bytes, prefix_slots, prefix_budget_bytes)
-}
-
-/// Pure KV-block budgeting kernel shared by `budget_kv_blocks_for_dflash2` and unit tests.
-/// Subtracts `prefill_lane_reserve_bytes` with saturating arithmetic so Same-GPU Mini-PD never
-/// over-allocates KV cache and disables with zero delta when `prefill_lane_reserve_bytes == 0`.
-#[allow(clippy::too_many_arguments)]
-#[inline]
-pub(super) fn compute_qwen35_kv_blocks_budget(
-    plan_kv_cache_bytes: usize,
-    plan_num_kv_blocks: usize,
-    main_kv_per_block: usize,
-    mtp_kv_per_block: usize,
-    df_kv_per_block: usize,
-    has_dflash2: bool,
-    extra_gdn_vram_bytes: usize,
-    multitier_graph_headroom: usize,
-    weight_delta: usize,
-    df_scratch: usize,
-    prefill_lane_reserve_bytes: usize,
-) -> usize {
-    if !has_dflash2 {
-        let extra_total = extra_gdn_vram_bytes
-            .saturating_add(multitier_graph_headroom)
-            .saturating_add(weight_delta)
-            .saturating_add(prefill_lane_reserve_bytes);
-        if extra_total == 0 {
-            return plan_num_kv_blocks;
-        }
-        let trim = extra_total.div_ceil(mtp_kv_per_block.max(1));
-        return plan_num_kv_blocks.saturating_sub(trim);
-    }
-    let total_per_block = (main_kv_per_block + df_kv_per_block).max(1);
-    let extra_reserved = weight_delta
-        .saturating_add(df_scratch)
-        .saturating_add(multitier_graph_headroom)
-        .saturating_add(extra_gdn_vram_bytes)
-        .saturating_add(prefill_lane_reserve_bytes);
-    let avail_kv_bytes = plan_kv_cache_bytes.saturating_sub(extra_reserved);
-    (avail_kv_bytes / total_per_block).min(plan_num_kv_blocks)
-}
-
-/// Budgets physical KV blocks across `Qwen35DenseRank`'s main full-attention KV layers plus
-/// optional DFlash2 draft KV caches, extra GDN/replay VRAM, multi-tier graph node headroom,
-/// Mini-PD prefill-lane VRAM reserve, and runtime scratch/QPN8 weights.
-#[allow(clippy::too_many_arguments)]
-pub(super) fn budget_kv_blocks_for_dflash2(
-    sess: &Session,
-    arena: &WeightArena,
-    plan: &SM70ExecutionPlan,
-    rank: usize,
-    tp_size: usize,
-    num_kv_layers: usize,
-    block_size: usize,
-    local_kv_heads: usize,
-    head_dim: usize,
-    df_meta: Option<&DFlash2Meta>,
-    df_max_batch: usize,
-    max_step_tokens: usize,
-    extra_gdn_vram_bytes: usize,
-    multitier_graph_headroom: usize,
-    prefill_lane_reserve_bytes: usize,
-    prefix_gdn_slots: usize,
-    log_budget: bool,
-) -> usize {
-    let main_data =
-        (block_size * local_kv_heads * head_dim * plan.kv_codec.bytes_per_elem_x2()) / 2;
-    let main_scale = if plan.kv_codec.has_scales() {
-        block_size * local_kv_heads * std::mem::size_of::<f32>()
-    } else {
-        0
-    };
-    let main_kv_per_block = num_kv_layers * 2 * (main_data + main_scale);
-    let graph_and_vision = multitier_graph_headroom
-        .saturating_add(crate::blocks::VisionBridge::estimated_post_kv_workspace_bytes(arena));
-    let weight_delta = (arena.manifest.arena_bytes as usize)
-        .saturating_sub(plan.vram.estimated_weights_bytes as usize);
-    let (has_df, df_kv_per_block, mtp_or_main_per_block, df_scratch) = match df_meta {
-        Some(meta) => (
-            true,
-            meta.kv_bytes_per_block(tp_size, block_size, plan.kv_codec),
-            main_kv_per_block,
-            meta.estimate_scratch_vram_bytes(tp_size, df_max_batch, max_step_tokens)
-                .saturating_add(meta.rope_table_bytes(plan.max_context.max(4096))),
-        ),
-        None => {
-            let mtp_b = if df_max_batch == 0 {
-                0
-            } else if plan.kv_codec == KvCodecKind::Fp16 {
-                2 * (block_size * local_kv_heads * (head_dim + std::mem::size_of::<f32>()))
-            } else {
-                2 * (main_data + main_scale)
-            };
-            (false, 0, (main_kv_per_block + mtp_b).max(1), 0)
-        }
-    };
-    let plan_budgeted = compute_qwen35_kv_blocks_budget(
-        plan.vram.kv_cache_bytes as usize,
-        plan.vram.num_kv_blocks,
-        main_kv_per_block,
-        mtp_or_main_per_block,
-        df_kv_per_block,
-        has_df,
-        extra_gdn_vram_bytes,
-        graph_and_vision,
-        weight_delta,
-        df_scratch,
-        prefill_lane_reserve_bytes,
-    );
-    let live_per_block = if has_df {
-        (main_kv_per_block + df_kv_per_block).max(1)
-    } else {
-        mtp_or_main_per_block
-    };
-    let live_reserve = extra_gdn_vram_bytes
-        .saturating_add(graph_and_vision)
-        .saturating_add(df_scratch)
-        .saturating_add(prefill_lane_reserve_bytes)
-        .saturating_add(512 * 1024 * 1024);
-    let live_blocks = onecat_ops::runtime::device_query(sess.device_id())
-        .ok()
-        .map_or(usize::MAX, |q| {
-            (q.free_vram_bytes as usize)
-                .saturating_sub(live_reserve)
-                .checked_div(live_per_block)
-                .unwrap_or(0)
-        });
-    let budgeted = plan_budgeted.min(live_blocks);
-    if log_budget && rank == 0 {
-        info!(
-            kv_codec = plan.kv_codec.as_str(),
-            df_max_batch,
-            has_dflash2 = has_df,
-            total_kv_blocks = budgeted,
-            plan_kv_blocks = plan.vram.num_kv_blocks,
-            prefix_gdn_slots,
-            df_scratch_mb = df_scratch / (1024 * 1024),
-            gdn_extra_mb = extra_gdn_vram_bytes / (1024 * 1024),
-            prefill_lane_reserve_mb = prefill_lane_reserve_bytes / (1024 * 1024),
-            "budgeted Qwen35Dense KV cache blocks + dynamic GDN prefix pool"
-        );
-    }
-    budgeted
 }
 
 impl Qwen35ExecView<'_> {
@@ -502,8 +242,15 @@ impl Qwen35DenseRank {
         bucket_size: usize,
         stream: OnecatStream,
     ) -> Result<()> {
-        self.lm_head
-            .ensure_hot_nvfp4_draft_ready(sess, comm, &self.scratch.d_workspace, stream)?;
+        self.lm_head.ensure_qpn4_ready(sess, comm, stream)?;
+        if !self.dflash2_ref()?.has_candidate_selector() {
+            self.lm_head.ensure_hot_nvfp4_draft_ready(
+                sess,
+                comm,
+                &self.scratch.d_workspace,
+                stream,
+            )?;
+        }
         let active_k = self.active_capture_k();
         let df = self.dflash2_ref()?;
         df.forward_draft(
@@ -528,9 +275,7 @@ impl Qwen35DenseRank {
         bucket_size: usize,
         stream: OnecatStream,
     ) -> Result<()> {
-        if self.lm_head.is_sharded() {
-            let _ = self.lm_head.ensure_p2p_ll_ready(comm, false)?;
-        }
+        self.lm_head.ensure_qpn4_ready(sess, comm, stream)?;
         let active_k = self.active_capture_k();
         let k1 = {
             let df = self.dflash2_ref()?;
@@ -617,8 +362,15 @@ impl Qwen35DenseRank {
         stream: OnecatStream,
     ) -> Result<(Vec<i32>, Vec<i32>)> {
         self.step_io.has_active_mrope = false;
-        self.lm_head
-            .ensure_hot_nvfp4_draft_ready(sess, comm, &self.scratch.d_workspace, stream)?;
+        self.lm_head.ensure_qpn4_ready(sess, comm, stream)?;
+        if !self.dflash2_ref()?.has_candidate_selector() {
+            self.lm_head.ensure_hot_nvfp4_draft_ready(
+                sess,
+                comm,
+                &self.scratch.d_workspace,
+                stream,
+            )?;
+        }
         let lm_sharded = self.lm_head.is_sharded();
         let rank = self.shared.rank;
         let sync_verify_on_host = rank == 0 || comm.is_none() || !lm_sharded;
@@ -783,7 +535,3 @@ impl Qwen35DenseRank {
         )
     }
 }
-
-#[cfg(test)]
-#[path = "buffers_tests.rs"]
-mod sizing_tests;

@@ -1328,7 +1328,7 @@ OnecatStatus onecat_comm_ll_ar_mhc_transition_fp32(
                                                  &stream_sms) != ONECAT_OK) {
     stream_sms = 0;
   }
-  const bool fused_ok = num_tokens <= 24 && stream_sms >= onecat::comm::kLlArBlocks;
+  const bool fused_ok = num_tokens <= 24 && stream_sms * 4 >= onecat::comm::kLlArBlocks;
   if (!p2p_ok || stream_sms * 4 < onecat::comm::kLlArBlocks ||
       (comm->world_size != 2 && comm->world_size != 4 && comm->world_size != 8) ||
       desc->hidden_size != 5120 || num_tokens > 64 ||
@@ -1350,8 +1350,8 @@ OnecatStatus onecat_comm_ll_ar_mhc_transition_fp32(
   const int self = comm->rank;
   const int W = comm->world_size;
   if (expand_only) {
-    return onecat::mla_detail::launch_v41_ll_ar_mhc_expand_only(
-        tbl, self, W, desc, cu_stream);
+    return onecat::mla_detail::launch_v41_ll_ar_mhc_expand_only<false>(
+        tbl, self, W, desc, nullptr, nullptr, cu_stream);
   }
   if (fused_ok) {
     return onecat::mla_detail::launch_v41_ll_ar_mhc_fused<false>(
@@ -1452,48 +1452,43 @@ OnecatStatus onecat_comm_ll_ar_mhc_w2_sg4_transition_fp32(
     return ONECAT_OK;
   }
   const bool final_only = (desc->next_fn_weight_fp16 == nullptr);
+  const bool expand_only = (final_only && desc->collapse_pre_fp32 == nullptr);
   if (comm == nullptr || comm->world_size <= 1 || prev_w2_sg4_fp32 == nullptr ||
       !desc->hidden_inout_fp32 || !desc->prev_post_fp32 ||
-      !desc->prev_comb_fp32 || !desc->collapse_pre_fp32 ||
-      !desc->collapse_norm_w_fp16 || !desc->collapse_out_fp16 ||
-      !desc->ws_mixes_fp32 ||
+      !desc->prev_comb_fp32 ||
+      (!expand_only && (!desc->collapse_pre_fp32 || !desc->collapse_norm_w_fp16 ||
+                        !desc->collapse_out_fp16 || !desc->ws_mixes_fp32)) ||
       (!final_only && (!desc->next_scale_fp32 || !desc->next_base_fp32 ||
                        !desc->out_pre_fp32 || !desc->out_post_fp32 ||
                        !desc->out_comb_fp32 || desc->sinkhorn_iters <= 0))) {
-    onecat::detail::set_last_error(
-        "onecat_comm_ll_ar_mhc_w2_sg4_transition_fp32: invalid args");
+    onecat::detail::set_last_error("onecat_comm_ll_ar_mhc_w2_sg4_transition_fp32: invalid args");
     return ONECAT_ERR_INVALID_ARG;
   }
   const bool p2p_ok = comm->p2p_group != nullptr && comm->has_nvlink_p2p;
   int32_t stream_sms = 0;
-  if (p2p_ok &&
-      onecat::comm::query_onecat_stream_sm_count(comm->device_id, stream,
-                                                 &stream_sms) != ONECAT_OK) {
+  if (p2p_ok && onecat::comm::query_onecat_stream_sm_count(comm->device_id, stream, &stream_sms) != ONECAT_OK) {
     stream_sms = 0;
   }
-  if (!p2p_ok ||
-      (comm->world_size != 2 && comm->world_size != 4 && comm->world_size != 8) ||
+  if (!p2p_ok || (comm->world_size != 2 && comm->world_size != 4 && comm->world_size != 8) ||
       desc->hidden_size != 5120 || num_tokens > 24 ||
       ((reinterpret_cast<uintptr_t>(prev_w2_sg4_fp32) & 15u) != 0u) ||
-      (prev_shared_fp16 != nullptr &&
-       ((reinterpret_cast<uintptr_t>(prev_shared_fp16) & 7u) != 0u)) ||
-      stream_sms < onecat::comm::kLlArBlocks) {
-    onecat::detail::set_last_error(
-        "onecat_comm_ll_ar_mhc_w2_sg4_transition_fp32: requires NVLink P2P "
-        "TP2/TP4/TP8, H=5120, M<=24, >=80 SMs, aligned buffers");
+      (prev_shared_fp16 != nullptr && ((reinterpret_cast<uintptr_t>(prev_shared_fp16) & 7u) != 0u)) ||
+      stream_sms * 4 < onecat::comm::kLlArBlocks) {
+    onecat::detail::set_last_error("onecat_comm_ll_ar_mhc_w2_sg4_transition_fp32: unsupported config");
     return ONECAT_ERR_UNSUPPORTED;
   }
   onecat::detail::ScopedDevice dev_guard(comm->device_id);
   if (dev_guard.err != cudaSuccess) {
-    return onecat::detail::check_cuda(
-        dev_guard.err, "onecat_comm_ll_ar_mhc_w2_sg4_transition_fp32");
+    return onecat::detail::check_cuda(dev_guard.err, "onecat_comm_ll_ar_mhc_w2_sg4_transition_fp32");
   }
   cudaStream_t cu_stream = onecat::detail::unwrap_stream(stream);
-  const onecat::comm::P2PDevTable* tbl =
-      comm->p2p_group->dev_tables[comm->rank];
+  const onecat::comm::P2PDevTable* tbl = comm->p2p_group->dev_tables[comm->rank];
+  if (expand_only) {
+    return onecat::mla_detail::launch_v41_ll_ar_mhc_expand_only<true>(
+        tbl, comm->rank, comm->world_size, desc, prev_w2_sg4_fp32, prev_shared_fp16, cu_stream);
+  }
   return onecat::mla_detail::launch_v41_ll_ar_mhc_fused<true>(
-      tbl, comm->rank, comm->world_size, desc, prev_w2_sg4_fp32,
-      prev_shared_fp16, cu_stream);
+      tbl, comm->rank, comm->world_size, desc, prev_w2_sg4_fp32, prev_shared_fp16, cu_stream);
 }
 
 }  // extern "C"

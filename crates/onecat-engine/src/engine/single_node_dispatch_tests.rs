@@ -95,6 +95,36 @@ fn collect_n(
     out
 }
 
+#[derive(Debug, PartialEq)]
+enum Wait {
+    Poll,
+    Timed(Duration),
+    Blocking,
+}
+
+/// A channel whose message arrives during the first timed wait. It records every wait of the pacer.
+#[derive(Default)]
+struct ArrivesDuringTimedWait {
+    waits: std::cell::RefCell<Vec<Wait>>,
+}
+
+impl PacedRecv<i32> for ArrivesDuringTimedWait {
+    fn try_recv(&self) -> std::result::Result<i32, std_mpsc::TryRecvError> {
+        self.waits.borrow_mut().push(Wait::Poll);
+        Err(std_mpsc::TryRecvError::Empty)
+    }
+
+    fn recv_timeout(&self, wait: Duration) -> std::result::Result<i32, std_mpsc::RecvTimeoutError> {
+        self.waits.borrow_mut().push(Wait::Timed(wait));
+        Ok(99)
+    }
+
+    fn recv(&self) -> std::result::Result<i32, std_mpsc::RecvError> {
+        self.waits.borrow_mut().push(Wait::Blocking);
+        Ok(99)
+    }
+}
+
 #[test]
 fn round_wake_pacer_learns_snaps_and_wakes_immediately_on_early_arrival() {
     let mut pacer = RoundWakePacer::default();
@@ -104,15 +134,14 @@ fn round_wake_pacer_learns_snaps_and_wakes_immediately_on_early_arrival() {
     pacer.observe(14_000.0);
     assert!((pacer.ema_us - 14_000.0).abs() < 1e-6);
 
-    let (tx, rx) = std_mpsc::channel::<i32>();
-    let sender = thread::spawn(move || {
-        thread::sleep(Duration::from_millis(2));
-        let _ = tx.send(99);
-    });
-    let t0 = Instant::now();
+    // The paced wait is the learned 14 ms less the 600 us lead, taken on the channel itself: a message
+    // that arrives during it is returned at once, with no further wait.
+    let rx = ArrivesDuringTimedWait::default();
     assert_eq!(pacer.recv_paced(&rx, 0, false).unwrap(), 99);
-    assert!(t0.elapsed() < Duration::from_millis(10));
-    sender.join().unwrap();
+    assert_eq!(
+        *rx.waits.borrow(),
+        [Wait::Poll, Wait::Timed(Duration::from_micros(13_400))]
+    );
 
     pacer.reset();
     assert_eq!(pacer.samples, 0);

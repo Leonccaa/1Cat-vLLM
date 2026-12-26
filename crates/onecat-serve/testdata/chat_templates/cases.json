@@ -1,0 +1,392 @@
+{
+ "01_first_question": {
+  "messages": [
+   {
+    "role": "system",
+    "content": "Du bist ein hilfreicher Assistent."
+   },
+   {
+    "role": "user",
+    "content": "Wie wird das Wetter in Köln?"
+   }
+  ]
+ },
+ "02_history": {
+  "messages": [
+   {
+    "role": "system",
+    "content": "Du bist ein hilfreicher Assistent."
+   },
+   {
+    "role": "user",
+    "content": "Wie wird das Wetter in Köln?"
+   },
+   {
+    "role": "assistant",
+    "content": "Regen."
+   },
+   {
+    "role": "user",
+    "content": "Und morgen?"
+   }
+  ]
+ },
+ "03_tools_offered": {
+  "messages": [
+   {
+    "role": "system",
+    "content": "Du bist ein hilfreicher Assistent."
+   },
+   {
+    "role": "user",
+    "content": "Wie wird das Wetter in Köln?"
+   }
+  ],
+  "tools": [
+   {
+    "type": "function",
+    "function": {
+     "name": "get_weather",
+     "description": "Wetter für <Ort> & Tag, z. B. 'Köln'",
+     "parameters": {
+      "type": "object",
+      "properties": {
+       "ort": {
+        "type": "string"
+       },
+       "tage": {
+        "type": "integer"
+       },
+       "filter": {
+        "type": "object"
+       }
+      },
+      "required": [
+       "ort"
+      ]
+     }
+    }
+   }
+  ]
+ },
+ "04_two_calls_results_swapped": {
+  "messages": [
+   {
+    "role": "system",
+    "content": "Du bist ein hilfreicher Assistent."
+   },
+   {
+    "role": "user",
+    "content": "Wie wird das Wetter in Köln?"
+   },
+   {
+    "role": "assistant",
+    "content": "Ich sehe nach.",
+    "reasoning_content": "Ort ist Köln.",
+    "tool_calls": [
+     {
+      "id": "call00001",
+      "type": "function",
+      "function": {
+       "name": "get_weather",
+       "arguments": "{\"ort\": \"Köln\"}"
+      }
+     },
+     {
+      "id": "call00002",
+      "type": "function",
+      "function": {
+       "name": "get_weather",
+       "arguments": "{\"ort\": \"Bonn\"}"
+      }
+     }
+    ]
+   },
+   {
+    "role": "tool",
+    "tool_call_id": "call00002",
+    "content": "13 °C"
+   },
+   {
+    "role": "tool",
+    "tool_call_id": "call00001",
+    "content": "12 °C, „Regen“ & <b>Wind</b>\n\t\\ 😀"
+   }
+  ],
+  "tools": [
+   {
+    "type": "function",
+    "function": {
+     "name": "get_weather",
+     "description": "Wetter für <Ort> & Tag, z. B. 'Köln'",
+     "parameters": {
+      "type": "object",
+      "properties": {
+       "ort": {
+        "type": "string"
+       },
+       "tage": {
+        "type": "integer"
+       },
+       "filter": {
+        "type": "object"
+       }
+      },
+      "required": [
+       "ort"
+      ]
+     }
+    }
+   }
+  ]
+ },
+ "05_number_and_object_arguments": {
+  "messages": [
+   {
+    "role": "system",
+    "content": "Du bist ein hilfreicher Assistent."
+   },
+   {
+    "role": "user",
+    "content": "Wie wird das Wetter in Köln?"
+   },
+   {
+    "role": "assistant",
+    "content": "",
+    "reasoning_content": "Drei Tage.",
+    "tool_calls": [
+     {
+      "id": "call00001",
+      "type": "function",
+      "function": {
+       "name": "get_weather",
+       "arguments": "{\"tage\": 3, \"ort\": \"Köln <'&'>\", \"filter\": {\"b\": [1, \"x<y\"], \"a\": null, \"f\": 2.5, \"g\": 1e-07, \"h\": true}}"
+      }
+     }
+    ]
+   },
+   {
+    "role": "tool",
+    "tool_call_id": "call00001",
+    "content": "12 °C, „Regen“ & <b>Wind</b>\n\t\\ 😀"
+   }
+  ],
+  "tools": [
+   {
+    "type": "function",
+    "function": {
+     "name": "get_weather",
+     "description": "Wetter für <Ort> & Tag, z. B. 'Köln'",
+     "parameters": {
+      "type": "object",
+      "properties": {
+       "ort": {
+        "type": "string"
+       },
+       "tage": {
+        "type": "integer"
+       },
+       "filter": {
+        "type": "object"
+       }
+      },
+      "required": [
+       "ort"
+      ]
+     }
+    }
+   }
+  ]
+ },
+ "06_calls_without_tool_list": {
+  "messages": [
+   {
+    "role": "system",
+    "content": "Du bist ein hilfreicher Assistent."
+   },
+   {
+    "role": "user",
+    "content": "Wie wird das Wetter in Köln?"
+   },
+   {
+    "role": "assistant",
+    "content": "Ich sehe nach.",
+    "reasoning_content": "Ort ist Köln.",
+    "tool_calls": [
+     {
+      "id": "call00001",
+      "type": "function",
+      "function": {
+       "name": "get_weather",
+       "arguments": "{\"ort\": \"Köln\"}"
+      }
+     },
+     {
+      "id": "call00002",
+      "type": "function",
+      "function": {
+       "name": "get_weather",
+       "arguments": "{\"ort\": \"Bonn\"}"
+      }
+     }
+    ]
+   },
+   {
+    "role": "tool",
+    "tool_call_id": "call00001",
+    "content": "12 °C, „Regen“ & <b>Wind</b>\n\t\\ 😀"
+   },
+   {
+    "role": "tool",
+    "tool_call_id": "call00002",
+    "content": "13 °C"
+   }
+  ]
+ },
+ "07_object_arguments_without_tool_list": {
+  "messages": [
+   {
+    "role": "system",
+    "content": "Du bist ein hilfreicher Assistent."
+   },
+   {
+    "role": "user",
+    "content": "Wie wird das Wetter in Köln?"
+   },
+   {
+    "role": "assistant",
+    "content": "",
+    "reasoning_content": "Drei Tage.",
+    "tool_calls": [
+     {
+      "id": "call00001",
+      "type": "function",
+      "function": {
+       "name": "get_weather",
+       "arguments": "{\"tage\": 3, \"ort\": \"Köln <'&'>\", \"filter\": {\"b\": [1, \"x<y\"], \"a\": null, \"f\": 2.5, \"g\": 1e-07, \"h\": true}}"
+      }
+     }
+    ]
+   },
+   {
+    "role": "tool",
+    "tool_call_id": "call00001",
+    "content": "12 °C, „Regen“ & <b>Wind</b>\n\t\\ 😀"
+   }
+  ]
+ },
+ "08_calls_without_reasoning": {
+  "messages": [
+   {
+    "role": "system",
+    "content": "Du bist ein hilfreicher Assistent."
+   },
+   {
+    "role": "user",
+    "content": "Wie wird das Wetter in Köln?"
+   },
+   {
+    "role": "assistant",
+    "content": "Ich sehe nach.",
+    "tool_calls": [
+     {
+      "id": "call00001",
+      "type": "function",
+      "function": {
+       "name": "get_weather",
+       "arguments": "{\"ort\": \"Köln\"}"
+      }
+     },
+     {
+      "id": "call00002",
+      "type": "function",
+      "function": {
+       "name": "get_weather",
+       "arguments": "{\"ort\": \"Bonn\"}"
+      }
+     }
+    ]
+   },
+   {
+    "role": "tool",
+    "tool_call_id": "call00001",
+    "content": "12 °C, „Regen“ & <b>Wind</b>\n\t\\ 😀"
+   },
+   {
+    "role": "tool",
+    "tool_call_id": "call00002",
+    "content": "13 °C"
+   }
+  ]
+ },
+ "12_schema_edge_values": {
+  "messages": [
+   {
+    "role": "user",
+    "content": "Wie wird das Wetter in Köln?"
+   }
+  ],
+  "tools": [
+   {
+    "type": "function",
+    "function": {
+     "name": "search",
+     "description": "Line one\nLine \"two\" \\ 😀  ",
+     "parameters": {
+      "type": "object",
+      "properties": {
+       "zeta": {
+        "type": "number",
+        "default": 1e-07
+       },
+       "alpha": {
+        "type": "boolean",
+        "default": true
+       },
+       "mid": {
+        "type": "array",
+        "items": {
+         "enum": [
+          "b",
+          "a",
+          null,
+          1.5,
+          1e+22,
+          0.0001,
+          -0.0,
+          3.0
+         ]
+        }
+       }
+      },
+      "required": []
+     }
+    }
+   },
+   {
+    "type": "function",
+    "function": {
+     "name": "get_weather",
+     "description": "Wetter für <Ort> & Tag, z. B. 'Köln'",
+     "parameters": {
+      "type": "object",
+      "properties": {
+       "ort": {
+        "type": "string"
+       },
+       "tage": {
+        "type": "integer"
+       },
+       "filter": {
+        "type": "object"
+       }
+      },
+      "required": [
+       "ort"
+      ]
+     }
+    }
+   }
+  ]
+ }
+}

@@ -83,10 +83,10 @@ inline constexpr int kPairLlBlocks = 9;
 inline constexpr int kPairBulkBlocks = 32;
 inline constexpr int kAgLlBlocks = 32;
 inline constexpr int kAgLlThreads = 256;
-// Dedicated 4-slot 2-hop dual-island NVLink P2P-LL ring for TP8-sharded dense
-// GEMM & Router Top-K (QKV P1, Router Top-6, DSpark5 main_proj, Compressor):
-// 4 slots x 9,216 uint4s (144 KiB/slot) = 576 KiB/GPU, zero escaping!
-inline constexpr size_t kShLlSlotU4 = 9216u;
+// Dedicated 4-slot NVLink P2P-LL ring for TP4/TP8-sharded dense GEMM & Router
+// Top-K (QKV P1, Router Top-K, DSpark5 main_proj, Compressor):
+// 4 slots x 16,384 uint4s (256 KiB/slot) = 1 MiB/GPU, zero escaping!
+inline constexpr size_t kShLlSlotU4 = 16384u;
 inline constexpr size_t kShLlTotalBytes = 4u * kShLlSlotU4 * sizeof(uint4);
 
 struct P2PDevTable {
@@ -757,40 +757,41 @@ static __device__ __forceinline__ void reduce4_sym_fp16_u4(
   a7 += b7;
 }
 
+// Sums vector `idx` over the group. `own` is this rank's share, which the
+// caller takes from its source buffer in VRAM: without NVLink the staging
+// buffers are mapped host memory, and reading the own one back would cross
+// PCIe.
 template <int WORLD_SIZE>
 static __device__ __forceinline__ void p2p_load_reduce_fp16_v4(
-    void* const* stage_ptrs, size_t idx, int self, int world_size, float& a0,
-    float& a1, float& a2, float& a3, float& a4, float& a5, float& a6,
+    void* const* stage_ptrs, size_t idx, int self, int world_size, uint4 own,
+    float& a0, float& a1, float& a2, float& a3, float& a4, float& a5, float& a6,
     float& a7) {
   if constexpr (WORLD_SIZE == 2) {
-    const uint4* p0 = reinterpret_cast<const uint4*>(stage_ptrs[self]);
     const uint4* p1 = reinterpret_cast<const uint4*>(stage_ptrs[self ^ 1]);
-    const uint4 v0 = p0[idx];
+    const uint4 v0 = own;
     const uint4 v1 = ld_global_cv_v4_u32(&p1[idx]);
     unpack_u4_to_f8(v0, a0, a1, a2, a3, a4, a5, a6, a7);
     add_u4_to_f8(v1, a0, a1, a2, a3, a4, a5, a6, a7);
   } else if constexpr (WORLD_SIZE == 4) {
-    const uint4* p0 = reinterpret_cast<const uint4*>(stage_ptrs[self]);
     const uint4* p1 =
         reinterpret_cast<const uint4*>(stage_ptrs[(self + 1) & 3]);
     const uint4* p2 =
         reinterpret_cast<const uint4*>(stage_ptrs[(self + 2) & 3]);
     const uint4* p3 =
         reinterpret_cast<const uint4*>(stage_ptrs[(self + 3) & 3]);
-    const uint4 v0 = p0[idx];
+    const uint4 v0 = own;
     const uint4 v1 = ld_global_cv_v4_u32(&p1[idx]);
     const uint4 v2 = ld_global_cv_v4_u32(&p2[idx]);
     const uint4 v3 = ld_global_cv_v4_u32(&p3[idx]);
     reduce4_sym_fp16_u4(v0, v1, v2, v3, a0, a1, a2, a3, a4, a5, a6, a7);
   } else if constexpr (WORLD_SIZE == 8) {
-    const uint4* p0 = reinterpret_cast<const uint4*>(stage_ptrs[self]);
     const uint4* p4 =
         reinterpret_cast<const uint4*>(stage_ptrs[(self + 4) & 7]);
     const uint4* p2 =
         reinterpret_cast<const uint4*>(stage_ptrs[(self + 2) & 7]);
     const uint4* p6 =
         reinterpret_cast<const uint4*>(stage_ptrs[(self + 6) & 7]);
-    const uint4 v0 = p0[idx];
+    const uint4 v0 = own;
     const uint4 v4 = ld_global_cv_v4_u32(&p4[idx]);
     const uint4 v2 = ld_global_cv_v4_u32(&p2[idx]);
     const uint4 v6 = ld_global_cv_v4_u32(&p6[idx]);
@@ -821,38 +822,35 @@ static __device__ __forceinline__ void p2p_load_reduce_fp16_v4(
   } else {
     a0 = a1 = a2 = a3 = a4 = a5 = a6 = a7 = 0.0f;
     for (int p = 0; p < world_size; ++p) {
-      const uint4* p_ptr = reinterpret_cast<const uint4*>(stage_ptrs[p]);
-      const uint4 v =
-          (p == self) ? p_ptr[idx] : ld_global_cv_v4_u32(&p_ptr[idx]);
+      const uint4 v = (p == self)
+                          ? own
+                          : ld_global_cv_v4_u32(&reinterpret_cast<const uint4*>(
+                                stage_ptrs[p])[idx]);
       add_u4_to_f8(v, a0, a1, a2, a3, a4, a5, a6, a7);
     }
   }
 }
 
 template <int WORLD_SIZE>
-static __device__ __forceinline__ void p2p_load_reduce_fp32_v4(void* const* stage_ptrs,
-                                                        size_t idx, int self,
-                                                        int world_size,
-                                                        float& a0, float& a1,
-                                                        float& a2, float& a3) {
+static __device__ __forceinline__ void p2p_load_reduce_fp32_v4(
+    void* const* stage_ptrs, size_t idx, int self, int world_size, uint4 own,
+    float& a0, float& a1, float& a2, float& a3) {
   if constexpr (WORLD_SIZE == 2) {
-    const uint4* p0 = reinterpret_cast<const uint4*>(stage_ptrs[self]);
     const uint4* p1 = reinterpret_cast<const uint4*>(stage_ptrs[self ^ 1]);
-    const uint4 v0 = p0[idx];
+    const uint4 v0 = own;
     const uint4 v1 = ld_global_cv_v4_u32(&p1[idx]);
     a0 = __uint_as_float(v0.x) + __uint_as_float(v1.x);
     a1 = __uint_as_float(v0.y) + __uint_as_float(v1.y);
     a2 = __uint_as_float(v0.z) + __uint_as_float(v1.z);
     a3 = __uint_as_float(v0.w) + __uint_as_float(v1.w);
   } else if constexpr (WORLD_SIZE == 4) {
-    const uint4* p0 = reinterpret_cast<const uint4*>(stage_ptrs[self]);
     const uint4* p1 =
         reinterpret_cast<const uint4*>(stage_ptrs[(self + 1) & 3]);
     const uint4* p2 =
         reinterpret_cast<const uint4*>(stage_ptrs[(self + 2) & 3]);
     const uint4* p3 =
         reinterpret_cast<const uint4*>(stage_ptrs[(self + 3) & 3]);
-    const uint4 v0 = p0[idx];
+    const uint4 v0 = own;
     const uint4 v1 = ld_global_cv_v4_u32(&p1[idx]);
     const uint4 v2 = ld_global_cv_v4_u32(&p2[idx]);
     const uint4 v3 = ld_global_cv_v4_u32(&p3[idx]);
@@ -865,14 +863,13 @@ static __device__ __forceinline__ void p2p_load_reduce_fp32_v4(void* const* stag
     a3 = (__uint_as_float(v0.w) + __uint_as_float(v2.w)) +
          (__uint_as_float(v1.w) + __uint_as_float(v3.w));
   } else if constexpr (WORLD_SIZE == 8) {
-    const uint4* p0 = reinterpret_cast<const uint4*>(stage_ptrs[self]);
     const uint4* p4 =
         reinterpret_cast<const uint4*>(stage_ptrs[(self + 4) & 7]);
     const uint4* p2 =
         reinterpret_cast<const uint4*>(stage_ptrs[(self + 2) & 7]);
     const uint4* p6 =
         reinterpret_cast<const uint4*>(stage_ptrs[(self + 6) & 7]);
-    const uint4 v0 = p0[idx];
+    const uint4 v0 = own;
     const uint4 v4 = ld_global_cv_v4_u32(&p4[idx]);
     const uint4 v2 = ld_global_cv_v4_u32(&p2[idx]);
     const uint4 v6 = ld_global_cv_v4_u32(&p6[idx]);
@@ -908,9 +905,10 @@ static __device__ __forceinline__ void p2p_load_reduce_fp32_v4(void* const* stag
   } else {
     a0 = a1 = a2 = a3 = 0.0f;
     for (int p = 0; p < world_size; ++p) {
-      const uint4* p_ptr = reinterpret_cast<const uint4*>(stage_ptrs[p]);
-      const uint4 v =
-          (p == self) ? p_ptr[idx] : ld_global_cv_v4_u32(&p_ptr[idx]);
+      const uint4 v = (p == self)
+                          ? own
+                          : ld_global_cv_v4_u32(&reinterpret_cast<const uint4*>(
+                                stage_ptrs[p])[idx]);
       a0 += __uint_as_float(v.x);
       a1 += __uint_as_float(v.y);
       a2 += __uint_as_float(v.z);
@@ -1303,6 +1301,66 @@ static __device__ __forceinline__ void p2p_commit_push_gen_post_barrier(
       st_cg_u32(tbl->push_gen, gen);
     }
   }
+}
+
+inline constexpr size_t kBcastLlMaxU4 = 131072u;  // 1 MiB payload (8B/u4)
+
+// 1-RTT Zero-Barrier NVLink P2P LL Broadcast (TP2/TP4, <= 1 MiB, 8B-aligned).
+// Shares `pair_flags[1][self][64 + blockIdx.x]` and double-buffered
+// `pair_buf[0/1] + kAgLlOff` with `p2p_allgather_ll_kernel`/`p2p_alltoall_ll_kernel`.
+template <int W>
+__global__ __launch_bounds__(kAgLlThreads, 4) void p2p_broadcast_ll_kernel(
+    const P2PDevTable* __restrict__ tbl, uint8_t* __restrict__ buf,
+    size_t nbytes, int self, int root_rank) {
+  static_assert(W == 2 || W == 4);
+  uint32_t* ag_ptr = &tbl->pair_flags[1][self][64 + blockIdx.x];
+  const uint32_t gen = p2p_ll_next_gen(ag_ptr);
+  const uint32_t slot = gen & 1u;
+  const size_t tid =
+      static_cast<size_t>(blockIdx.x) * kAgLlThreads + threadIdx.x;
+  constexpr size_t stride = static_cast<size_t>(kAgLlBlocks) * kAgLlThreads;
+  const size_t n8 = nbytes >> 3;
+  const bool a8 = ((reinterpret_cast<uintptr_t>(buf) & 7u) == 0u);
+  const uint4* my_ag = reinterpret_cast<const uint4*>(
+      static_cast<const uint8_t*>(tbl->pair_buf[slot][self]) + kAgLlOff);
+  if (self == root_rank) {
+    for (size_t i = tid; i < n8; i += stride) {
+      const uint2 d = p2p_ld_u2(buf, i, a8);
+      const uint4 pkt = make_uint4(d.x, gen, d.y, gen);
+#pragma unroll
+      for (int step = 1; step < W; ++step) {
+        const int p = (self + step < W) ? (self + step) : (self + step - W);
+        uint4* pb = reinterpret_cast<uint4*>(
+            static_cast<uint8_t*>(tbl->pair_buf[slot][p]) + kAgLlOff);
+        st_volatile_v4_u32(pb + i, pkt);
+      }
+    }
+    __syncthreads();
+    if (threadIdx.x == 0) {
+#pragma unroll
+      for (int step = 1; step < W; ++step) {
+        const int p = (self + step < W) ? (self + step) : (self + step - W);
+        (void)p2p_ll_poll(
+            tbl, my_ag + kBcastLlMaxU4 + static_cast<size_t>(p) * kAgLlBlocks +
+                     blockIdx.x,
+            gen);
+      }
+    }
+  } else {
+    for (size_t i = tid; i < n8; i += stride) {
+      p2p_st_u2(buf, i, p2p_ll_poll(tbl, my_ag + i, gen), a8);
+    }
+    __syncthreads();
+    if (threadIdx.x == 0) {
+      uint4* root_ag = reinterpret_cast<uint4*>(
+          static_cast<uint8_t*>(tbl->pair_buf[slot][root_rank]) + kAgLlOff);
+      st_volatile_v4_u32(
+          root_ag + kBcastLlMaxU4 + static_cast<size_t>(self) * kAgLlBlocks +
+              blockIdx.x,
+          make_uint4(0u, gen, 0u, gen));
+    }
+  }
+  if (threadIdx.x == 0) *ag_ptr = gen;
 }
 
 }  // namespace onecat::comm

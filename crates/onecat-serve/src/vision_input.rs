@@ -14,7 +14,7 @@ use base64::Engine as _;
 use futures::future::try_join_all;
 use onecat_engine::VisionImageInput;
 use onecat_vision::{
-    MAX_IMAGE_PIXELS, RgbImage, VisionAdapterConfig, VisionModelMetadata, build_mrope_3d_positions,
+    RgbImage, VisionAdapterConfig, VisionModelMetadata, build_mrope_3d_positions,
     decode_base64_data_url, decode_image_bytes,
 };
 use tokio::sync::Semaphore;
@@ -28,6 +28,10 @@ use crate::media_policy::{
 
 #[path = "audio_input.rs"]
 mod audio_input;
+#[path = "vision_bounds.rs"]
+mod vision_bounds;
+#[cfg(test)]
+use vision_bounds::MAX_CLIENT_PIXELS_CEILING;
 #[path = "vision_cache.rs"]
 mod vision_cache;
 #[path = "vision_expand.rs"]
@@ -51,8 +55,6 @@ const MAX_IMAGE_PAYLOAD_BYTES: usize = 32 * 1024 * 1024;
 pub const MAX_REQUEST_DECODED_BYTES: usize = 256 * 1024 * 1024;
 /// Maximum concurrent remote media fetches/decodes per request.
 const MEDIA_FETCH_CONCURRENCY: usize = 4;
-/// Maximum client-supplied `max_pixels` ceiling (16M pixels = 4096x4096) unless model default exceeds it.
-const MAX_CLIENT_PIXELS_CEILING: usize = 16_777_216;
 pub const VISION_DECODE_MAX_CONCURRENCY: usize = 8;
 
 static VISION_DECODE_SEMAPHORE: OnceLock<Arc<Semaphore>> = OnceLock::new();
@@ -103,43 +105,6 @@ pub(super) fn reserve_decoded_bytes(budget: &AtomicUsize, add: usize, cap: usize
             Ok(_) => return Ok(()),
             Err(observed) => cur = observed,
         }
-    }
-}
-
-impl VisionPixelBounds {
-    pub fn apply_to(self, meta: &VisionModelMetadata) -> Result<VisionModelMetadata> {
-        let mut out = *meta;
-        let factor = out
-            .patch_size
-            .checked_mul(out.merge_size)
-            .context("factor overflow")?;
-        let floor_px = factor.checked_mul(factor).context("floor_px overflow")?;
-        let ceil_px = meta
-            .max_pixels
-            .max(MAX_CLIENT_PIXELS_CEILING)
-            .min(MAX_IMAGE_PIXELS as usize);
-        if let (Some(lo), Some(hi)) = (self.min_pixels, self.max_pixels)
-            && lo > hi
-        {
-            bail!("min_pixels ({lo}) must be <= max_pixels ({hi})");
-        }
-        if let Some(lo) = self.min_pixels {
-            if lo < floor_px {
-                bail!("min_pixels ({lo}) must be >= {floor_px} (patch_size * merge_size)^2");
-            }
-            out.min_pixels = lo.min(ceil_px);
-        }
-        if let Some(hi) = self.max_pixels {
-            out.max_pixels = hi.min(ceil_px);
-        }
-        if out.min_pixels > out.max_pixels {
-            bail!(
-                "min_pixels ({}) must be <= max_pixels ({})",
-                out.min_pixels,
-                out.max_pixels
-            );
-        }
-        Ok(out)
     }
 }
 

@@ -452,7 +452,7 @@ fn test_rsi0042_tokenize_chat_parity_and_stable_prefix_across_tool_choices() {
     use crate::chat_template::{ChatTemplateRenderer, TemplateFamily};
 
     let renderer =
-        ChatTemplateRenderer::from_template_str(None, "", "", TemplateFamily::QwenChatMl);
+        ChatTemplateRenderer::from_template_str(None, "", "", TemplateFamily::QwenChatMl).unwrap();
     let tools = json!([{
         "type": "function",
         "function": {

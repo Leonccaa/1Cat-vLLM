@@ -65,6 +65,7 @@ impl Qwen4MoeRank {
             && s.conv_group_size == 16
             && (num_tokens % 8) == 0
             && p2p_ll.is_some();
+        let d_partial = df.partial(use_fused_df_ar);
 
         // 1. Embed query block [anchor, mask, ..., mask] with target embed_tokens -> FP32 residual + layer 0 input_layernorm
         sh.vocab_embed.lookup(
@@ -394,7 +395,7 @@ impl Qwen4MoeRank {
                     &OnecatSpecGemmWmmaDesc {
                         input: df.d_draft_attn_out.as_ptr(),
                         weight: weight.as_ptr(),
-                        output: df.d_draft_hidden.as_mut_ptr(),
+                        output: d_partial.as_mut_ptr(),
                         workspace: ws_ptr.as_mut_ptr(),
                         workspace_bytes: ws_bytes,
                         m: num_tokens,
@@ -410,7 +411,7 @@ impl Qwen4MoeRank {
                     l.m8_o.as_ref(),
                     sess,
                     DevicePtr::from_buf(&df.d_draft_attn_out),
-                    DeviceMutPtr::from_buf(&df.d_draft_hidden),
+                    DeviceMutPtr::from_buf(d_partial),
                     num_tokens,
                     1.0 / shared::DFLASH_SM70_WIDE_OUTPUT_SCALE,
                     ws_ptr,
@@ -424,7 +425,7 @@ impl Qwen4MoeRank {
                 ops_comm::p2p_ll_ar_conv_rmsnorm(
                     handle,
                     &OnecatP2pArConvRmsNormDesc {
-                        partial: df.d_draft_hidden.as_ptr(),
+                        partial: d_partial.as_ptr(),
                         delta: DevicePtr::from_buf_offset(
                             &df.d_draft_conv_delta,
                             (attn_side1_off as usize) * 2,
@@ -620,7 +621,7 @@ impl Qwen4MoeRank {
                     &OnecatSpecGemmWmmaDesc {
                         input: df.d_draft_mlp_mid.as_ptr(),
                         weight: weight.as_ptr(),
-                        output: df.d_draft_hidden.as_mut_ptr(),
+                        output: d_partial.as_mut_ptr(),
                         workspace: ws_ptr.as_mut_ptr(),
                         workspace_bytes: ws_bytes,
                         m: num_tokens,
@@ -636,7 +637,7 @@ impl Qwen4MoeRank {
                     l.m8_down.as_ref(),
                     sess,
                     DevicePtr::from_buf(&df.d_draft_mlp_mid),
-                    DeviceMutPtr::from_buf(&df.d_draft_hidden),
+                    DeviceMutPtr::from_buf(d_partial),
                     num_tokens,
                     1.0,
                     ws_ptr,
@@ -655,7 +656,7 @@ impl Qwen4MoeRank {
                 ops_comm::p2p_ll_ar_conv_rmsnorm(
                     handle,
                     &OnecatP2pArConvRmsNormDesc {
-                        partial: df.d_draft_hidden.as_ptr(),
+                        partial: d_partial.as_ptr(),
                         delta: DevicePtr::from_buf_offset(
                             &df.d_draft_conv_delta,
                             (mlp_side1_off as usize) * 2,

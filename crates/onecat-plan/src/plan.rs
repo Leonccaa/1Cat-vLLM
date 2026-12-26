@@ -62,6 +62,8 @@ pub struct SM70ExecutionPlan {
     pub prefill_chunk: usize,
     pub enable_cudagraph: bool,
     pub enable_prefix_cache: bool,
+    #[serde(default)]
+    pub gpu_memory_util: f32,
     pub hicache_cpu_gb: f32,
     pub spec_dynamic: bool,
     pub mtp_steps: usize,
@@ -680,6 +682,7 @@ impl SM70ExecutionPlan {
             } else {
                 0
             },
+            l1_gpu_slots_resolved: true,
             l2_host_slots,
             l2_host_bytes_per_rank,
             l2_auto_enabled,
@@ -753,6 +756,7 @@ impl SM70ExecutionPlan {
             prefill_chunk: resolved_prefill_chunk,
             enable_cudagraph: config.enable_cudagraph,
             enable_prefix_cache: config.enable_prefix_cache,
+            gpu_memory_util: config.gpu_memory_util,
             hicache_cpu_gb,
             spec_dynamic,
             mtp_steps,

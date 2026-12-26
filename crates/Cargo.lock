@@ -1166,6 +1166,7 @@ version = "2.24.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "86886cf6dbf4e614b19c9a1eec9775f021869d7eadde0fc73921a81b90c9b4c9"
 dependencies = [
+ "indexmap",
  "memo-map",
  "serde",
  "serde_json",
@@ -1282,7 +1283,7 @@ checksum = "384b8ab6d37215f3c5301a95a4accb5d64aa607f1fcb26a11b5303878451b4fe"
 
 [[package]]
 name = "onecat-cli"
-version = "2.0.1"
+version = "2.1.0"
 dependencies = [
  "anyhow",
  "clap",
@@ -1301,7 +1302,7 @@ dependencies = [
 
 [[package]]
 name = "onecat-engine"
-version = "2.0.1"
+version = "2.1.0"
 dependencies = [
  "anyhow",
  "base64 0.23.1",
@@ -1323,14 +1324,14 @@ dependencies = [
 
 [[package]]
 name = "onecat-kv"
-version = "2.0.1"
+version = "2.1.0"
 dependencies = [
  "anyhow",
 ]
 
 [[package]]
 name = "onecat-models"
-version = "2.0.1"
+version = "2.1.0"
 dependencies = [
  "anyhow",
  "onecat-ops",
@@ -1344,7 +1345,7 @@ dependencies = [
 
 [[package]]
 name = "onecat-ops"
-version = "2.0.1"
+version = "2.1.0"
 dependencies = [
  "anyhow",
  "libc",
@@ -1353,7 +1354,7 @@ dependencies = [
 
 [[package]]
 name = "onecat-plan"
-version = "2.0.1"
+version = "2.1.0"
 dependencies = [
  "anyhow",
  "onecat-ops",
@@ -1365,7 +1366,7 @@ dependencies = [
 
 [[package]]
 name = "onecat-serve"
-version = "2.0.1"
+version = "2.1.0"
 dependencies = [
  "anyhow",
  "axum",
@@ -1389,7 +1390,7 @@ dependencies = [
 
 [[package]]
 name = "onecat-sys"
-version = "2.0.1"
+version = "2.1.0"
 dependencies = [
  "libc",
  "thiserror",
@@ -1397,7 +1398,7 @@ dependencies = [
 
 [[package]]
 name = "onecat-vision"
-version = "2.0.1"
+version = "2.1.0"
 dependencies = [
  "anyhow",
  "base64 0.23.1",
@@ -1412,7 +1413,7 @@ dependencies = [
 
 [[package]]
 name = "onecat-weights"
-version = "2.0.1"
+version = "2.1.0"
 dependencies = [
  "anyhow",
  "libc",

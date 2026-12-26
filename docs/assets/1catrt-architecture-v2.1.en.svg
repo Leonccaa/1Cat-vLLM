@@ -1,0 +1,75 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1000" height="768" viewBox="0 0 1000 768" role="img" aria-labelledby="title desc">
+  <title id="title">1CatRT 2.1.0 inference architecture</title>
+  <desc id="desc">Ten Rust crates share a C ABI. The runtime loads the V100 or RTX 3090 backend to match the GPU.</desc>
+  <rect x="1" y="1" width="998" height="766" fill="#0b1422" stroke="#293d58" rx="17"/>
+  <!-- Shared Rust control plane -->
+  <text x="30" y="48" fill="#5ce5c0" font-family="Consolas, Menlo, monospace" font-size="30" font-weight="700" text-anchor="start">1CatRT</text>
+  <path d="M163 23v29" fill="none" stroke="#47617c" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/>
+  <text x="184" y="48" fill="#f3f7fd" font-family="Arial, 'Microsoft YaHei', 'PingFang SC', 'Noto Sans CJK SC', sans-serif" font-size="26" font-weight="700" text-anchor="start">Inference architecture</text>
+  <text x="970" y="45" fill="#a9bbd4" font-family="Consolas, Menlo, monospace" font-size="21" font-weight="400" text-anchor="end">v2.1.0</text>
+  <path d="M30 70H970" fill="none" stroke="#33475e" stroke-width="1" stroke-linecap="round" stroke-linejoin="round"/>
+  <text x="30" y="100" fill="#8ebaff" font-family="Consolas, Menlo, monospace" font-size="18" font-weight="700" text-anchor="start">RUST 2024</text>
+  <text x="970" y="100" fill="#c9d6e7" font-family="Arial, 'Microsoft YaHei', 'PingFang SC', 'Noto Sans CJK SC', sans-serif" font-size="17" font-weight="400" text-anchor="end">10 crates  ·  Scheduling and model execution</text>
+  <rect x="30" y="117" width="460" height="84" fill="#16263b" stroke="#314963" rx="10"/>
+  <text x="50" y="150" fill="#8ebaff" font-family="Consolas, Menlo, monospace" font-size="22" font-weight="700" text-anchor="start">onecat-serve</text>
+  <text x="50" y="181" fill="#c9d6e7" font-family="Arial, 'Microsoft YaHei', 'PingFang SC', 'Noto Sans CJK SC', sans-serif" font-size="18" font-weight="400" text-anchor="start">OpenAI Chat / Responses  ·  Anthropic Messages</text>
+  <path d="M260 201V222" fill="none" stroke="#8ebaff" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>
+  <path d="M255 217l5 5 5-5" fill="none" stroke="#8ebaff" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>
+  <rect x="510" y="117" width="460" height="84" fill="#16263b" stroke="#314963" rx="10"/>
+  <text x="530" y="150" fill="#8ebaff" font-family="Consolas, Menlo, monospace" font-size="22" font-weight="700" text-anchor="start">onecat-cli</text>
+  <text x="530" y="181" fill="#c9d6e7" font-family="Arial, 'Microsoft YaHei', 'PingFang SC', 'Noto Sans CJK SC', sans-serif" font-size="18" font-weight="400" text-anchor="start">doctor  ·  plan  ·  serve  ·  bench  ·  image  ·  video</text>
+  <path d="M740 201V222" fill="none" stroke="#8ebaff" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>
+  <path d="M735 217l5 5 5-5" fill="none" stroke="#8ebaff" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>
+  <rect x="30" y="225" width="940" height="65" fill="#20243f" stroke="#61578f" rx="10"/>
+  <text x="50" y="264" fill="#c8b6ff" font-family="Consolas, Menlo, monospace" font-size="22" font-weight="700" text-anchor="start">onecat-engine</text>
+  <text x="949" y="264" fill="#f3f7fd" font-family="Arial, 'Microsoft YaHei', 'PingFang SC', 'Noto Sans CJK SC', sans-serif" font-size="18" font-weight="500" text-anchor="end">Continuous batching   /   Chunked prefill   /   TP &amp; PP   /   Draft verification</text>
+  <path d="M182 290V312" fill="none" stroke="#c8b6ff" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>
+  <path d="M177 307l5 5 5-5" fill="none" stroke="#c8b6ff" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>
+  <path d="M500 290V312" fill="none" stroke="#c8b6ff" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>
+  <path d="M495 307l5 5 5-5" fill="none" stroke="#c8b6ff" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>
+  <path d="M818 290V312" fill="none" stroke="#c8b6ff" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>
+  <path d="M813 307l5 5 5-5" fill="none" stroke="#c8b6ff" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>
+  <rect x="30" y="315" width="304" height="119" fill="#16263b" stroke="#314963" rx="10"/>
+  <text x="48" y="346" fill="#ffd186" font-family="Arial, 'Microsoft YaHei', 'PingFang SC', 'Noto Sans CJK SC', sans-serif" font-size="18" font-weight="700" text-anchor="start">Plan and load</text>
+  <text x="48" y="381" fill="#f3f7fd" font-family="Consolas, Menlo, monospace" font-size="20" font-weight="700" text-anchor="start">onecat-plan</text>
+  <text x="48" y="411" fill="#f3f7fd" font-family="Consolas, Menlo, monospace" font-size="20" font-weight="700" text-anchor="start">onecat-weights</text>
+  <rect x="348" y="315" width="304" height="119" fill="#16263b" stroke="#314963" rx="10"/>
+  <text x="366" y="346" fill="#5ce5c0" font-family="Arial, 'Microsoft YaHei', 'PingFang SC', 'Noto Sans CJK SC', sans-serif" font-size="18" font-weight="700" text-anchor="start">Models and multimodal input</text>
+  <text x="366" y="381" fill="#f3f7fd" font-family="Consolas, Menlo, monospace" font-size="20" font-weight="700" text-anchor="start">onecat-models</text>
+  <text x="366" y="411" fill="#f3f7fd" font-family="Consolas, Menlo, monospace" font-size="20" font-weight="700" text-anchor="start">onecat-vision</text>
+  <rect x="666" y="315" width="304" height="119" fill="#16263b" stroke="#314963" rx="10"/>
+  <text x="684" y="346" fill="#8ebaff" font-family="Arial, 'Microsoft YaHei', 'PingFang SC', 'Noto Sans CJK SC', sans-serif" font-size="18" font-weight="700" text-anchor="start">KV and prefix state</text>
+  <text x="684" y="381" fill="#f3f7fd" font-family="Consolas, Menlo, monospace" font-size="20" font-weight="700" text-anchor="start">onecat-kv</text>
+  <text x="684" y="411" fill="#c9d6e7" font-family="Arial, 'Microsoft YaHei', 'PingFang SC', 'Noto Sans CJK SC', sans-serif" font-size="18" font-weight="400" text-anchor="start">L1 GPU ↔ L2 Host RAM</text>
+  <path d="M500 434V458" fill="none" stroke="#5ce5c0" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>
+  <path d="M495 453l5 5 5-5" fill="none" stroke="#5ce5c0" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>
+  <!-- Typed operators, dynamic loading and the C ABI -->
+  <rect x="30" y="461" width="940" height="62" fill="#102b31" stroke="#287168" rx="10"/>
+  <text x="51" y="499" fill="#5ce5c0" font-family="Consolas, Menlo, monospace" font-size="21" font-weight="700" text-anchor="start">onecat-ops</text>
+  <path d="M210 492h57m-6 -6 6 6-6 6" fill="none" stroke="#5ce5c0" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>
+  <text x="303" y="499" fill="#5ce5c0" font-family="Consolas, Menlo, monospace" font-size="21" font-weight="700" text-anchor="start">onecat-sys</text>
+  <path d="M458 492h57m-6 -6 6 6-6 6" fill="none" stroke="#5ce5c0" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>
+  <text x="550" y="499" fill="#f3f7fd" font-family="Consolas, Menlo, monospace" font-size="21" font-weight="700" text-anchor="start">C ABI 20400</text>
+  <text x="947" y="499" fill="#c9d6e7" font-family="Arial, 'Microsoft YaHei', 'PingFang SC', 'Noto Sans CJK SC', sans-serif" font-size="18" font-weight="400" text-anchor="end">414 symbols  ·  Lazy loading</text>
+  <!-- Shared runtime and per-device backends -->
+  <text x="30" y="565" fill="#8ebaff" font-family="Consolas, Menlo, monospace" font-size="18" font-weight="700" text-anchor="start">CUDA 12.8</text>
+  <text x="166" y="565" fill="#f3f7fd" font-family="Consolas, Menlo, monospace" font-size="19" font-weight="700" text-anchor="start">csrc/core</text>
+  <text x="970" y="565" fill="#c9d6e7" font-family="Arial, 'Microsoft YaHei', 'PingFang SC', 'Noto Sans CJK SC', sans-serif" font-size="17" font-weight="400" text-anchor="end">Device sessions   /   Memory pools   /   CUDA Graphs   /   Communication</text>
+  <path d="M500 579v9M260 588H740" fill="none" stroke="#8ebaff" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>
+  <path d="M260 588V604" fill="none" stroke="#8ebaff" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>
+  <path d="M255 599l5 5 5-5" fill="none" stroke="#8ebaff" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>
+  <rect x="30" y="607" width="460" height="132" fill="#102932" stroke="#287168" rx="10"/>
+  <text x="50" y="643" fill="#f3f7fd" font-family="Arial, 'Microsoft YaHei', 'PingFang SC', 'Noto Sans CJK SC', sans-serif" font-size="23" font-weight="700" text-anchor="start">Tesla V100</text>
+  <text x="469" y="643" fill="#5ce5c0" font-family="Consolas, Menlo, monospace" font-size="22" font-weight="700" text-anchor="end">SM70</text>
+  <text x="50" y="679" fill="#c9d6e7" font-family="Consolas, Menlo, monospace" font-size="19" font-weight="400" text-anchor="start">lib1cat_sm70.so</text>
+  <text x="469" y="679" fill="#5ce5c0" font-family="Arial, 'Microsoft YaHei', 'PingFang SC', 'Noto Sans CJK SC', sans-serif" font-size="18" font-weight="700" text-anchor="end">2,668 kernels</text>
+  <text x="50" y="715" fill="#c9d6e7" font-family="Arial, 'Microsoft YaHei', 'PingFang SC', 'Noto Sans CJK SC', sans-serif" font-size="18" font-weight="400" text-anchor="start">Chunked prefill  ·  Quantized MoE</text>
+  <path d="M740 588V604" fill="none" stroke="#8ebaff" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>
+  <path d="M735 599l5 5 5-5" fill="none" stroke="#8ebaff" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>
+  <rect x="510" y="607" width="460" height="132" fill="#12283f" stroke="#395f88" rx="10"/>
+  <text x="530" y="643" fill="#f3f7fd" font-family="Arial, 'Microsoft YaHei', 'PingFang SC', 'Noto Sans CJK SC', sans-serif" font-size="23" font-weight="700" text-anchor="start">RTX 3090</text>
+  <text x="949" y="643" fill="#8ebaff" font-family="Consolas, Menlo, monospace" font-size="22" font-weight="700" text-anchor="end">SM86</text>
+  <text x="530" y="679" fill="#c9d6e7" font-family="Consolas, Menlo, monospace" font-size="19" font-weight="400" text-anchor="start">lib1cat_sm86.so</text>
+  <text x="949" y="679" fill="#8ebaff" font-family="Arial, 'Microsoft YaHei', 'PingFang SC', 'Noto Sans CJK SC', sans-serif" font-size="18" font-weight="700" text-anchor="end">1,173 kernels</text>
+  <text x="530" y="715" fill="#c9d6e7" font-family="Arial, 'Microsoft YaHei', 'PingFang SC', 'Noto Sans CJK SC', sans-serif" font-size="18" font-weight="400" text-anchor="start">FlashAttention-2  ·  QSA Split-K</text>
+</svg>

@@ -1,13 +1,19 @@
 // SPDX-License-Identifier: LicenseRef-MITNC-1.0
 // Copyright (c) 2025-2026 1CatAI and contributors
-// 1Cat-vLLM 2.3.0 — L2 Attention: Single-Kernel 80-CTA Fused NVLink LL
+// 1Cat-vLLM 2.3.0 — L2 Attention: Zero-Grid-Barrier 80-CTA Fused NVLink LL
 // AllReduce + Optional W2 Split-Group-4 Reduce & Shared Expert Fold + FP32 mHC
-// Expand/Collapse + Split-80 Projection + In-Kernel Grid Barrier + Collapse
-// RMSNorm + Sinkhorn (H=5120, M<=16, TP2/TP4 full-mesh or TP8 dual-island).
+// Expand/Collapse + Split-80 Projection + Separate Reduce80/Sinkhorn/RMSNorm
+// (H=5120, M<=64, TP2/TP4 full-mesh or TP8 dual-island).
 //
-// Eliminates BOTH `v41_mhc_sinkhorn_reduce80_scale_kernel` (86 launches/round)
-// AND `moe_qpn_w2_sg_red_kernel` (40 launches/round) PLUS `collapse_cbuf_fp32`
-// and `d_block_out_fp32` HBM round-trips!
+// Why 2 launches instead of a non-cooperative 80-CTA software grid barrier:
+// On PP4xTP4 16xV100 (80 SMs), Rank 0 runs concurrent high-priority NCCL IB
+// recv/send streams (`pp_recv_stream` / `pp_send_stream`) alongside
+// `compute_stream`. Any non-cooperative 80-CTA inter-block barrier can
+// priority-invert or starve CTA 79 behind an in-flight `ncclRecv` CTA,
+// causing a circular pipeline deadlock and 4-GPU `Xid 43` trap after 2.6s.
+// Splitting the grid barrier across two standard CUDA kernels eliminates the
+// deadlock by construction while preserving W2-SG4 + shared-expert folding
+// and `collapse_cbuf_fp32 == nullptr` support (`FinalOnly`).
 // STRICT HYGIENE: Zero Torch / Python / getenv, lmem == 0 on SM70.
 #pragma once
 
@@ -15,12 +21,6 @@
 #include "mla_common.cuh"
 
 namespace onecat::mla_detail {
-
-__device__ __forceinline__ float v41_mhc_ld_cg_f32(const float* p) {
-  float v;
-  asm volatile("ld.global.cg.f32 %0, [%1];" : "=f"(v) : "l"(p));
-  return v;
-}
 
 template <bool HALF>
 __device__ __forceinline__ uint4 v41_bridge8_owner_hop1_to_hop2(
@@ -78,9 +78,13 @@ __device__ __forceinline__ uint4 v41_bridge8_finish(
   return total_esc;
 }
 
-template <int WORLD_SIZE, bool BlockOutFp32, bool FuseW2Sg4, int MAX_M,
-          bool FinalOnly, bool Owner3Hop = false>
-__global__ __launch_bounds__(256, 2) void v41_ll_ar_mhc_fused_h5120_kernel(
+// Launch 1 (ZERO inter-CTA grid barrier):
+// 80 independent CTAs execute 1-RTT NVLink LL AllReduce (+ optional W2 SG4
+// reduction & shared-expert fold), FP32 mHC Expand, optional Collapse buffer
+// write, and Split-80 mix/norm partials, then exit cleanly.
+template <int WORLD_SIZE, bool BlockOutFp32, bool FuseW2Sg4, bool FinalOnly,
+          bool Owner3Hop = false>
+__global__ __launch_bounds__(256, 2) void v41_ll_ar_mhc_zb_proj80_h5120_kernel(
     const onecat::comm::P2PDevTable* __restrict__ tbl, int self,
     const void* __restrict__ prev_block_out,
     const float* __restrict__ prev_w2_sg4_fp32,
@@ -88,26 +92,17 @@ __global__ __launch_bounds__(256, 2) void v41_ll_ar_mhc_fused_h5120_kernel(
     float* __restrict__ hidden_inout_fp32, const float* __restrict__ post_fp32,
     const float* __restrict__ comb_fp32,
     const float* __restrict__ collapse_pre_fp32,
-    const __half* __restrict__ collapse_norm_w_fp16,
-    __half* __restrict__ collapse_out_fp16,
+    float* __restrict__ collapse_cbuf_fp32,
     const __half* __restrict__ next_fn_fp16,
-    const float* __restrict__ next_scale_fp32,
-    const float* __restrict__ next_base_fp32, float* __restrict__ out_pre_fp32,
-    float* __restrict__ out_post_fp32, float* __restrict__ out_comb_fp32,
-    float* __restrict__ partials_fp32, int32_t num_tokens, float norm_eps,
-    float hc_eps, int32_t sinkhorn_iters) {
+    float* __restrict__ partials_fp32, int32_t num_tokens) {
   static_assert(WORLD_SIZE == 2 || WORLD_SIZE == 4 || WORLD_SIZE == 8);
   static_assert(!FuseW2Sg4 || BlockOutFp32);
   static_assert(!Owner3Hop || WORLD_SIZE == 8);
-  static_assert(MAX_M == 8 || MAX_M == 16 || MAX_M == 24);
   using namespace onecat::comm;
-  constexpr int kPasses = (MAX_M + 15) / 16;
 
-  __shared__ float4 s_x[FinalOnly ? 1 : MAX_M][FinalOnly ? 1 : 4]
+  __shared__ float4 s_x[FinalOnly ? 1 : 16][FinalOnly ? 1 : 4]
                        [FinalOnly ? 1 : 16];
-  __shared__ float4 s_cv[MAX_M][16];
-  __shared__ float s_m[FinalOnly ? 1 : 26];
-  __shared__ float s_inv_c[MAX_M];
+  __shared__ float s_part[FinalOnly ? 1 : 16][FinalOnly ? 1 : 26];
 
   constexpr size_t kChanU4 = kLlArMaxBytes >> 4;
   constexpr int64_t H = 5120;
@@ -167,136 +162,46 @@ __global__ __launch_bounds__(256, 2) void v41_ll_ar_mhc_fused_h5120_kernel(
                                   static_cast<size_t>(self) * kChanU4)
                                : nullptr);
 
-  // Phase 1: Load/reduce own partial ONCE in registers and push Hop 1 at t = 0:
-  //   - TP8: symmetric 1-hop bridge exchange `self <-> self ^ 4` on channel [4]
-  //   - TP2/TP4: direct 1-hop full-mesh push to peers
-  // Push ALL passes before polling so M=17..24 rides ONE single NVLink RTT!
-  uint4 own_v[kPasses];
-#pragma unroll
-  for (int p = 0; p < kPasses; ++p) {
-    own_v[p] = make_uint4(0u, 0u, 0u, 0u);
-    const int32_t tok = m_loc + p * 16;
-    const size_t loc =
-        blk_off + static_cast<size_t>(tok) * (BlockOutFp32 ? 16u : 8u) + sub;
-    if (tok < num_tokens && (BlockOutFp32 || sub < 8)) {
-      if constexpr (FuseW2Sg4) {
-        const size_t stride4 = static_cast<size_t>(num_tokens) * H4;
-        const size_t base4 = static_cast<size_t>(tok) * H4 + idx4;
-        const float4* const p4 =
-            reinterpret_cast<const float4*>(prev_w2_sg4_fp32);
-        float4 acc = __ldg(p4 + base4);
-        const float4 v1 = __ldg(p4 + stride4 + base4);
-        const float4 v2 = __ldg(p4 + 2u * stride4 + base4);
-        const float4 v3 = __ldg(p4 + 3u * stride4 + base4);
-        acc.x = ((acc.x + v1.x) + v2.x) + v3.x;
-        acc.y = ((acc.y + v1.y) + v2.y) + v3.y;
-        acc.z = ((acc.z + v1.z) + v2.z) + v3.z;
-        acc.w = ((acc.w + v1.w) + v2.w) + v3.w;
-        if (prev_shared_fp16 != nullptr) {
-          const uint2 sh =
-              __ldg(reinterpret_cast<const uint2*>(prev_shared_fp16) + base4);
-          const float2 sa = __half22float2(u32_to_half2(sh.x));
-          const float2 sb = __half22float2(u32_to_half2(sh.y));
-          acc.x += sa.x;
-          acc.y += sa.y;
-          acc.z += sb.x;
-          acc.w += sb.y;
-        }
-        const uint4 raw =
-            make_uint4(__float_as_uint(acc.x), __float_as_uint(acc.y),
-                       __float_as_uint(acc.z), __float_as_uint(acc.w));
-        own_v[p] = ll_ar_escape_u4<false>(raw);
-      } else if constexpr (BlockOutFp32) {
-        const uint4* const in_u4 =
-            reinterpret_cast<const uint4*>(prev_block_out);
-        own_v[p] = ll_ar_escape_u4<false>(
-            in_u4[static_cast<int64_t>(tok) * H4 + idx4]);
-      } else {
-        const uint4* const in_u4 =
-            reinterpret_cast<const uint4*>(prev_block_out);
-        own_v[p] = ll_ar_escape_u4<true>(
-            in_u4[static_cast<int64_t>(tok) * H_FP16_U4 + col_u4_fp16 + sub]);
+  auto load_own_u4 = [&](int32_t tok) -> uint4 {
+    if constexpr (FuseW2Sg4) {
+      const size_t stride4 = static_cast<size_t>(num_tokens) * H4;
+      const size_t base4 = static_cast<size_t>(tok) * H4 + idx4;
+      const float4* const p4 =
+          reinterpret_cast<const float4*>(prev_w2_sg4_fp32);
+      float4 acc = __ldg(p4 + base4);
+      const float4 v1 = __ldg(p4 + stride4 + base4);
+      const float4 v2 = __ldg(p4 + 2u * stride4 + base4);
+      const float4 v3 = __ldg(p4 + 3u * stride4 + base4);
+      acc.x = ((acc.x + v1.x) + v2.x) + v3.x;
+      acc.y = ((acc.y + v1.y) + v2.y) + v3.y;
+      acc.z = ((acc.z + v1.z) + v2.z) + v3.z;
+      acc.w = ((acc.w + v1.w) + v2.w) + v3.w;
+      if (prev_shared_fp16 != nullptr) {
+        const uint2 sh =
+            __ldg(reinterpret_cast<const uint2*>(prev_shared_fp16) + base4);
+        const float2 sa = __half22float2(u32_to_half2(sh.x));
+        const float2 sb = __half22float2(u32_to_half2(sh.y));
+        acc.x += sa.x;
+        acc.y += sa.y;
+        acc.z += sb.x;
+        acc.w += sb.y;
       }
-
-      if constexpr (WORLD_SIZE == 8 && Owner3Hop) {
-        if (!is_owner) {
-          st_volatile_v4_u32(
-              tbl->ll_ar_buf[parity][owner_rank] +
-                  static_cast<size_t>(local) * kChanU4 + loc,
-              own_v[p]);
-        }
-      } else if constexpr (WORLD_SIZE == 8) {
-        st_volatile_v4_u32(tbl->ll_ar_buf[parity][br] + 4u * kChanU4 + loc,
-                           own_v[p]);
-      } else {
-        st_volatile_v4_u32(tx1 + loc, own_v[p]);
-        if constexpr (WORLD_SIZE == 4) {
-          st_volatile_v4_u32(tx2 + loc, own_v[p]);
-          st_volatile_v4_u32(tx3 + loc, own_v[p]);
-        }
-      }
+      const uint4 raw =
+          make_uint4(__float_as_uint(acc.x), __float_as_uint(acc.y),
+                     __float_as_uint(acc.z), __float_as_uint(acc.w));
+      return ll_ar_escape_u4<false>(raw);
+    } else if constexpr (BlockOutFp32) {
+      const uint4* const in_u4 =
+          reinterpret_cast<const uint4*>(prev_block_out);
+      return ll_ar_escape_u4<false>(
+          in_u4[static_cast<int64_t>(tok) * H4 + idx4]);
+    } else {
+      const uint4* const in_u4 =
+          reinterpret_cast<const uint4*>(prev_block_out);
+      return ll_ar_escape_u4<true>(
+          in_u4[static_cast<int64_t>(tok) * H_FP16_U4 + col_u4_fp16 + sub]);
     }
-  }
-
-  // Phase 2a: Overlapped behind Hop 1 NVLink RTT — stream next_fn_fp16 via __ldcs!
-  const int32_t s0 = half_w;
-  const int32_t s1 = s0 + 2;
-  const int32_t c0 = warp * 3;
-  uint2 wu0_0{}, wu1_0{}, wu0_1{}, wu1_1{}, wu0_2{}, wu1_2{};
-  if constexpr (!FinalOnly) {
-    const uint2* const w_row0 = reinterpret_cast<const uint2*>(
-        next_fn_fp16 + static_cast<int64_t>(c0) * 20480);
-    const uint2* const w_row1 = reinterpret_cast<const uint2*>(
-        next_fn_fp16 + static_cast<int64_t>(c0 + 1) * 20480);
-    const uint2* const w_row2 = reinterpret_cast<const uint2*>(
-        next_fn_fp16 + static_cast<int64_t>(c0 + 2) * 20480);
-    const int64_t w_off0 = static_cast<int64_t>(s0) * H4 + idx4;
-    const int64_t w_off1 = static_cast<int64_t>(s1) * H4 + idx4;
-    wu0_0 = __ldcs(w_row0 + w_off0);
-    wu1_0 = __ldcs(w_row0 + w_off1);
-    wu0_1 = __ldcs(w_row1 + w_off0);
-    wu1_1 = __ldcs(w_row1 + w_off1);
-    wu0_2 = __ldcs(w_row2 + w_off0);
-    wu1_2 = __ldcs(w_row2 + w_off1);
-  }
-
-  // Phase 2b (TP8):
-  //   - Owner3Hop=true: owner reduces Hop 1 intra-island -> pushes Hop 2 bridge
-  //     (0.75x vs 2.00x bottleneck 1-link traffic -> huge win for >160 KiB!).
-  //   - Owner3Hop=false: finish Hop 1 bridge exchange -> push Hop 2 intra-island.
-  if constexpr (WORLD_SIZE == 8 && Owner3Hop) {
-    if (is_owner) {
-#pragma unroll
-      for (int p = 0; p < kPasses; ++p) {
-        const int32_t tok = m_loc + p * 16;
-        const size_t loc =
-            blk_off + static_cast<size_t>(tok) * (BlockOutFp32 ? 16u : 8u) + sub;
-        if (tok < num_tokens && (BlockOutFp32 || sub < 8)) {
-          own_v[p] = v41_bridge8_owner_hop1_to_hop2<!BlockOutFp32>(
-              tbl, mine, parity, local, br, p1, p2, p3, own_v[p], loc);
-        }
-      }
-    }
-  } else if constexpr (WORLD_SIZE == 8) {
-#pragma unroll
-    for (int p = 0; p < kPasses; ++p) {
-      const int32_t tok = m_loc + p * 16;
-      const size_t loc =
-          blk_off + static_cast<size_t>(tok) * (BlockOutFp32 ? 16u : 8u) + sub;
-      if (tok < num_tokens && (BlockOutFp32 || sub < 8)) {
-        const uint4 peer_br =
-            ll_ar_poll_peer<!BlockOutFp32>(tbl, mine + 4u * kChanU4 + loc);
-        st_volatile_v4_u32(mine + 4u * kChanU4 + loc, kEmpty);
-        const uint4 pair_sum =
-            (island == 0) ? ll_ar_sum2<!BlockOutFp32>(own_v[p], peer_br)
-                          : ll_ar_sum2<!BlockOutFp32>(peer_br, own_v[p]);
-        own_v[p] = ll_ar_escape_u4<!BlockOutFp32>(pair_sum);
-        st_volatile_v4_u32(tx1 + loc, own_v[p]);
-        st_volatile_v4_u32(tx2 + loc, own_v[p]);
-        st_volatile_v4_u32(tx3 + loc, own_v[p]);
-      }
-    }
-  }
+  };
 
   auto comb_mix = [](float4 a0, float4 a1, float4 a2, float4 a3, float k0,
                      float k1, float k2, float k3) -> float4 {
@@ -307,16 +212,86 @@ __global__ __launch_bounds__(256, 2) void v41_ll_ar_mhc_fused_h5120_kernel(
         fmaf(k3, a3.w, fmaf(k2, a2.w, fmaf(k1, a1.w, k0 * a0.w))));
   };
 
-  // Phase 3: Overlapped hidden_inout_fp32 load + comb_mix -> Finish Hop 2 LL AR
-  // + mHC Expand + Collapse (in SMEM, zero cbuf HBM!).
+  const int32_t s0 = half_w;
+  const int32_t s1 = s0 + 2;
+  const int32_t c0 = warp * 3;
+  uint2 wu0_0{}, wu1_0{}, wu0_1{}, wu1_1{}, wu0_2{}, wu1_2{};
   const int my_id = (WORLD_SIZE == 8) ? local : self;
-#pragma unroll
-  for (int p = 0; p < kPasses; ++p) {
-    if (((warp << 1) + p * 16) < num_tokens) {
-      const int32_t tok = m_loc + p * 16;
-      const bool tok_ok = (tok < num_tokens);
-      const size_t loc =
-          blk_off + static_cast<size_t>(tok) * (BlockOutFp32 ? 16u : 8u) + sub;
+
+  for (int32_t tok_base = 0; tok_base < num_tokens; tok_base += 16) {
+    const int32_t bm = min(16, num_tokens - tok_base);
+    const int32_t tok = tok_base + m_loc;
+    const bool tok_ok = (tok < num_tokens);
+    const size_t loc =
+        blk_off + static_cast<size_t>(tok) * (BlockOutFp32 ? 16u : 8u) + sub;
+
+    // Phase 1: Load/reduce own partial ONCE in registers and push Hop 1 at t=0.
+    uint4 own_v = make_uint4(0u, 0u, 0u, 0u);
+    if (tok_ok && (BlockOutFp32 || sub < 8)) {
+      own_v = load_own_u4(tok);
+      if constexpr (WORLD_SIZE == 8 && Owner3Hop) {
+        if (!is_owner) {
+          st_volatile_v4_u32(
+              tbl->ll_ar_buf[parity][owner_rank] +
+                  static_cast<size_t>(local) * kChanU4 + loc,
+              own_v);
+        }
+      } else if constexpr (WORLD_SIZE == 8) {
+        st_volatile_v4_u32(tbl->ll_ar_buf[parity][br] + 4u * kChanU4 + loc,
+                           own_v);
+      } else {
+        st_volatile_v4_u32(tx1 + loc, own_v);
+        if constexpr (WORLD_SIZE == 4) {
+          st_volatile_v4_u32(tx2 + loc, own_v);
+          st_volatile_v4_u32(tx3 + loc, own_v);
+        }
+      }
+    }
+
+    // Phase 2a: Hoist next_fn_fp16 ONCE on tile 0 while Hop 1 flies on NVLink.
+    if constexpr (!FinalOnly) {
+      if (tok_base == 0) {
+        const uint2* const w_row0 = reinterpret_cast<const uint2*>(
+            next_fn_fp16 + static_cast<int64_t>(c0) * 20480);
+        const uint2* const w_row1 = reinterpret_cast<const uint2*>(
+            next_fn_fp16 + static_cast<int64_t>(c0 + 1) * 20480);
+        const uint2* const w_row2 = reinterpret_cast<const uint2*>(
+            next_fn_fp16 + static_cast<int64_t>(c0 + 2) * 20480);
+        const int64_t w_off0 = static_cast<int64_t>(s0) * H4 + idx4;
+        const int64_t w_off1 = static_cast<int64_t>(s1) * H4 + idx4;
+        wu0_0 = __ldcs(w_row0 + w_off0);
+        wu1_0 = __ldcs(w_row0 + w_off1);
+        wu0_1 = __ldcs(w_row1 + w_off0);
+        wu1_1 = __ldcs(w_row1 + w_off1);
+        wu0_2 = __ldcs(w_row2 + w_off0);
+        wu1_2 = __ldcs(w_row2 + w_off1);
+      }
+    }
+
+    // Phase 2b (TP8): Bridge hop exchange.
+    if constexpr (WORLD_SIZE == 8 && Owner3Hop) {
+      if (is_owner && tok_ok && (BlockOutFp32 || sub < 8)) {
+        own_v = v41_bridge8_owner_hop1_to_hop2<!BlockOutFp32>(
+            tbl, mine, parity, local, br, p1, p2, p3, own_v, loc);
+      }
+    } else if constexpr (WORLD_SIZE == 8) {
+      if (tok_ok && (BlockOutFp32 || sub < 8)) {
+        const uint4 peer_br =
+            ll_ar_poll_peer<!BlockOutFp32>(tbl, mine + 4u * kChanU4 + loc);
+        st_volatile_v4_u32(mine + 4u * kChanU4 + loc, kEmpty);
+        const uint4 pair_sum =
+            (island == 0) ? ll_ar_sum2<!BlockOutFp32>(own_v, peer_br)
+                          : ll_ar_sum2<!BlockOutFp32>(peer_br, own_v);
+        own_v = ll_ar_escape_u4<!BlockOutFp32>(pair_sum);
+        st_volatile_v4_u32(tx1 + loc, own_v);
+        st_volatile_v4_u32(tx2 + loc, own_v);
+        st_volatile_v4_u32(tx3 + loc, own_v);
+      }
+    }
+
+    // Phase 3: Overlapped hidden_inout_fp32 load + comb_mix -> Finish LL-AR +
+    // mHC Expand + Collapse + partials.
+    if ((warp << 1) < bm) {
       float xsq = 0.0f;
       float csq = 0.0f;
       float4* b0 = nullptr;
@@ -345,31 +320,34 @@ __global__ __launch_bounds__(256, 2) void v41_ll_ar_mhc_fused_h5120_kernel(
           uint4 sum_u4;
           if constexpr (WORLD_SIZE == 8 && Owner3Hop) {
             sum_u4 = v41_bridge8_finish<false>(tbl, mine, parity, island, ib0,
-                                               p1, p2, p3, is_owner, own_v[p],
+                                               p1, p2, p3, is_owner, own_v,
                                                loc);
           } else if constexpr (WORLD_SIZE == 2) {
             const uint4 v0 = (self == 0)
-                                 ? own_v[p]
+                                 ? own_v
                                  : ll_ar_poll_peer<false>(tbl, mine + loc);
             const uint4 v1 =
-                (self == 1) ? own_v[p]
+                (self == 1) ? own_v
                             : ll_ar_poll_peer<false>(tbl, mine + kChanU4 + loc);
             sum_u4 = ll_ar_sum2<false>(v0, v1);
             st_volatile_v4_u32(mine + static_cast<size_t>(p1) * kChanU4 + loc,
                                kEmpty);
           } else {
             const uint4 v0 = (my_id == 0)
-                                 ? own_v[p]
+                                 ? own_v
                                  : ll_ar_poll_peer<false>(tbl, mine + loc);
-            const uint4 v1 = (my_id == 1) ? own_v[p]
-                                          : ll_ar_poll_peer<false>(
-                                                tbl, mine + kChanU4 + loc);
-            const uint4 v2 = (my_id == 2) ? own_v[p]
-                                          : ll_ar_poll_peer<false>(
-                                                tbl, mine + 2u * kChanU4 + loc);
-            const uint4 v3 = (my_id == 3) ? own_v[p]
-                                          : ll_ar_poll_peer<false>(
-                                                tbl, mine + 3u * kChanU4 + loc);
+            const uint4 v1 =
+                (my_id == 1)
+                    ? own_v
+                    : ll_ar_poll_peer<false>(tbl, mine + kChanU4 + loc);
+            const uint4 v2 =
+                (my_id == 2)
+                    ? own_v
+                    : ll_ar_poll_peer<false>(tbl, mine + 2u * kChanU4 + loc);
+            const uint4 v3 =
+                (my_id == 3)
+                    ? own_v
+                    : ll_ar_poll_peer<false>(tbl, mine + 3u * kChanU4 + loc);
             sum_u4 = ll_ar_sum4<false>(v0, v1, v2, v3);
             st_volatile_v4_u32(mine + static_cast<size_t>(p1) * kChanU4 + loc,
                                kEmpty);
@@ -388,30 +366,31 @@ __global__ __launch_bounds__(256, 2) void v41_ll_ar_mhc_fused_h5120_kernel(
           uint4 sum_u4;
           if constexpr (WORLD_SIZE == 8 && Owner3Hop) {
             sum_u4 = v41_bridge8_finish<true>(tbl, mine, parity, island, ib0,
-                                              p1, p2, p3, is_owner, own_v[p],
-                                              loc);
+                                              p1, p2, p3, is_owner, own_v, loc);
           } else if constexpr (WORLD_SIZE == 2) {
             const uint4 v0 =
-                (self == 0) ? own_v[p] : ll_ar_poll_peer<true>(tbl, mine + loc);
+                (self == 0) ? own_v : ll_ar_poll_peer<true>(tbl, mine + loc);
             const uint4 v1 =
-                (self == 1) ? own_v[p]
+                (self == 1) ? own_v
                             : ll_ar_poll_peer<true>(tbl, mine + kChanU4 + loc);
             sum_u4 = ll_ar_sum2<true>(v0, v1);
             st_volatile_v4_u32(mine + static_cast<size_t>(p1) * kChanU4 + loc,
                                kEmpty);
           } else {
-            const uint4 v0 = (my_id == 0)
-                                 ? own_v[p]
-                                 : ll_ar_poll_peer<true>(tbl, mine + loc);
+            const uint4 v0 =
+                (my_id == 0) ? own_v : ll_ar_poll_peer<true>(tbl, mine + loc);
             const uint4 v1 =
-                (my_id == 1) ? own_v[p]
-                             : ll_ar_poll_peer<true>(tbl, mine + kChanU4 + loc);
-            const uint4 v2 = (my_id == 2) ? own_v[p]
-                                          : ll_ar_poll_peer<true>(
-                                                tbl, mine + 2u * kChanU4 + loc);
-            const uint4 v3 = (my_id == 3) ? own_v[p]
-                                          : ll_ar_poll_peer<true>(
-                                                tbl, mine + 3u * kChanU4 + loc);
+                (my_id == 1)
+                    ? own_v
+                    : ll_ar_poll_peer<true>(tbl, mine + kChanU4 + loc);
+            const uint4 v2 =
+                (my_id == 2)
+                    ? own_v
+                    : ll_ar_poll_peer<true>(tbl, mine + 2u * kChanU4 + loc);
+            const uint4 v3 =
+                (my_id == 3)
+                    ? own_v
+                    : ll_ar_poll_peer<true>(tbl, mine + 3u * kChanU4 + loc);
             sum_u4 = ll_ar_sum4<true>(v0, v1, v2, v3);
             st_volatile_v4_u32(mine + static_cast<size_t>(p1) * kChanU4 + loc,
                                kEmpty);
@@ -447,9 +426,8 @@ __global__ __launch_bounds__(256, 2) void v41_ll_ar_mhc_fused_h5120_kernel(
                     p2_w = __ldg(pv + 2), p3_w = __ldg(pv + 3);
         const float cp0 = __ldg(cp + 0), cp1 = __ldg(cp + 1),
                     cp2 = __ldg(cp + 2), cp3 = __ldg(cp + 3);
-        const float4 n0 =
-            make_float4(fmaf(p0, xv.x, m0.x), fmaf(p0, xv.y, m0.y),
-                        fmaf(p0, xv.z, m0.z), fmaf(p0, xv.w, m0.w));
+        const float4 n0 = make_float4(fmaf(p0, xv.x, m0.x), fmaf(p0, xv.y, m0.y),
+                                      fmaf(p0, xv.z, m0.z), fmaf(p0, xv.w, m0.w));
         const float4 n1 =
             make_float4(fmaf(p1_w, xv.x, m1.x), fmaf(p1_w, xv.y, m1.y),
                         fmaf(p1_w, xv.z, m1.z), fmaf(p1_w, xv.w, m1.w));
@@ -464,19 +442,10 @@ __global__ __launch_bounds__(256, 2) void v41_ll_ar_mhc_fused_h5120_kernel(
         b0[2 * H4 + idx4] = n2;
         b0[3 * H4 + idx4] = n3;
         if constexpr (!FinalOnly) {
-          s_x[tok][0][sub] = n0;
-          s_x[tok][1][sub] = n1;
-          s_x[tok][2][sub] = n2;
-          s_x[tok][3][sub] = n3;
-        }
-        const float4 cv = make_float4(
-            fmaf(cp3, n3.x, fmaf(cp2, n2.x, fmaf(cp1, n1.x, cp0 * n0.x))),
-            fmaf(cp3, n3.y, fmaf(cp2, n2.y, fmaf(cp1, n1.y, cp0 * n0.y))),
-            fmaf(cp3, n3.z, fmaf(cp2, n2.z, fmaf(cp1, n1.z, cp0 * n0.z))),
-            fmaf(cp3, n3.w, fmaf(cp2, n2.w, fmaf(cp1, n1.w, cp0 * n0.w))));
-        s_cv[tok][sub] = cv;
-        csq = fmaf(cv.x, cv.x, fmaf(cv.y, cv.y, fmaf(cv.z, cv.z, cv.w * cv.w)));
-        if constexpr (!FinalOnly) {
+          s_x[m_loc][0][sub] = n0;
+          s_x[m_loc][1][sub] = n1;
+          s_x[m_loc][2][sub] = n2;
+          s_x[m_loc][3][sub] = n3;
           xsq = fmaf(n0.x, n0.x,
                      fmaf(n0.y, n0.y, fmaf(n0.z, n0.z, n0.w * n0.w)));
           xsq = fmaf(n1.x, n1.x,
@@ -486,6 +455,16 @@ __global__ __launch_bounds__(256, 2) void v41_ll_ar_mhc_fused_h5120_kernel(
           xsq = fmaf(n3.x, n3.x,
                      fmaf(n3.y, n3.y, fmaf(n3.z, n3.z, fmaf(n3.w, n3.w, xsq))));
         }
+        const float4 cv = make_float4(
+            fmaf(cp3, n3.x, fmaf(cp2, n2.x, fmaf(cp1, n1.x, cp0 * n0.x))),
+            fmaf(cp3, n3.y, fmaf(cp2, n2.y, fmaf(cp1, n1.y, cp0 * n0.y))),
+            fmaf(cp3, n3.z, fmaf(cp2, n2.z, fmaf(cp1, n1.z, cp0 * n0.z))),
+            fmaf(cp3, n3.w, fmaf(cp2, n2.w, fmaf(cp1, n1.w, cp0 * n0.w))));
+        if (collapse_cbuf_fp32 != nullptr) {
+          reinterpret_cast<float4*>(
+              collapse_cbuf_fp32 + static_cast<int64_t>(tok) * H)[idx4] = cv;
+        }
+        csq = fmaf(cv.x, cv.x, fmaf(cv.y, cv.y, fmaf(cv.z, cv.z, cv.w * cv.w)));
       }
 #pragma unroll
       for (int mask = 8; mask > 0; mask >>= 1) {
@@ -496,179 +475,67 @@ __global__ __launch_bounds__(256, 2) void v41_ll_ar_mhc_fused_h5120_kernel(
       }
       if (tok_ok && sub == 0) {
         if constexpr (!FinalOnly) {
-          partials_fp32[(static_cast<int64_t>(tok) * 26 + 24) * 80 + h_split] =
-              xsq;
+          s_part[m_loc][24] = xsq;
+          s_part[m_loc][25] = csq;
+        } else {
+          partials_fp32[static_cast<int64_t>(tok) * 80 + h_split] = csq;
         }
-        partials_fp32[(static_cast<int64_t>(tok) * 26 + 25) * 80 + h_split] =
-            csq;
       }
     }
-  }
-  __syncthreads();
 
-  if constexpr (!FinalOnly) {
-    auto dot_hoisted = [&](int32_t c_idx, uint2 wu0, uint2 wu1) {
-      const float2 wa0 = __half22float2(u32_to_half2(wu0.x));
-      const float2 wb0 = __half22float2(u32_to_half2(wu0.y));
-      const float2 wa1 = __half22float2(u32_to_half2(wu1.x));
-      const float2 wb1 = __half22float2(u32_to_half2(wu1.y));
-      for (int32_t m = 0; m < num_tokens; ++m) {
+    if constexpr (!FinalOnly) {
+      __syncthreads();
+      const float2 wa0_0 = __half22float2(u32_to_half2(wu0_0.x));
+      const float2 wb0_0 = __half22float2(u32_to_half2(wu0_0.y));
+      const float2 wa1_0 = __half22float2(u32_to_half2(wu1_0.x));
+      const float2 wb1_0 = __half22float2(u32_to_half2(wu1_0.y));
+      const float2 wa0_1 = __half22float2(u32_to_half2(wu0_1.x));
+      const float2 wb0_1 = __half22float2(u32_to_half2(wu0_1.y));
+      const float2 wa1_1 = __half22float2(u32_to_half2(wu1_1.x));
+      const float2 wb1_1 = __half22float2(u32_to_half2(wu1_1.y));
+      const float2 wa0_2 = __half22float2(u32_to_half2(wu0_2.x));
+      const float2 wb0_2 = __half22float2(u32_to_half2(wu0_2.y));
+      const float2 wa1_2 = __half22float2(u32_to_half2(wu1_2.x));
+      const float2 wb1_2 = __half22float2(u32_to_half2(wu1_2.y));
+      for (int32_t m = 0; m < bm; ++m) {
         const float4 xv0 = s_x[m][s0][sub];
         const float4 xv1 = s_x[m][s1][sub];
-        float d = fmaf(xv0.x, wa0.x,
-                       fmaf(xv0.y, wa0.y, fmaf(xv0.z, wb0.x, xv0.w * wb0.y)));
-        d = fmaf(xv1.x, wa1.x,
-                 fmaf(xv1.y, wa1.y, fmaf(xv1.z, wb1.x, fmaf(xv1.w, wb1.y, d))));
+        float d0 = fmaf(xv0.x, wa0_0.x,
+                        fmaf(xv0.y, wa0_0.y, fmaf(xv0.z, wb0_0.x, xv0.w * wb0_0.y)));
+        d0 = fmaf(xv1.x, wa1_0.x,
+                  fmaf(xv1.y, wa1_0.y, fmaf(xv1.z, wb1_0.x, fmaf(xv1.w, wb1_0.y, d0))));
+        float d1 = fmaf(xv0.x, wa0_1.x,
+                        fmaf(xv0.y, wa0_1.y, fmaf(xv0.z, wb0_1.x, xv0.w * wb0_1.y)));
+        d1 = fmaf(xv1.x, wa1_1.x,
+                  fmaf(xv1.y, wa1_1.y, fmaf(xv1.z, wb1_1.x, fmaf(xv1.w, wb1_1.y, d1))));
+        float d2 = fmaf(xv0.x, wa0_2.x,
+                        fmaf(xv0.y, wa0_2.y, fmaf(xv0.z, wb0_2.x, xv0.w * wb0_2.y)));
+        d2 = fmaf(xv1.x, wa1_2.x,
+                  fmaf(xv1.y, wa1_2.y, fmaf(xv1.z, wb1_2.x, fmaf(xv1.w, wb1_2.y, d2))));
 #pragma unroll
         for (int mask = 16; mask > 0; mask >>= 1) {
-          d += __shfl_xor_sync(0xFFFFFFFFu, d, mask);
+          d0 += __shfl_xor_sync(0xFFFFFFFFu, d0, mask);
+          d1 += __shfl_xor_sync(0xFFFFFFFFu, d1, mask);
+          d2 += __shfl_xor_sync(0xFFFFFFFFu, d2, mask);
         }
         if (lane == 0) {
-          partials_fp32[(static_cast<int64_t>(m) * 26 + c_idx) * 80 + h_split] =
-              d;
+          s_part[m][c0 + 0] = d0;
+          s_part[m][c0 + 1] = d1;
+          s_part[m][c0 + 2] = d2;
         }
       }
-    };
-    dot_hoisted(c0, wu0_0, wu1_0);
-    dot_hoisted(c0 + 1, wu0_1, wu1_1);
-    dot_hoisted(c0 + 2, wu0_2, wu1_2);
-  }
-
-  // Phase 4: 80-CTA Grid Arrival Barrier -> Parallel Collapse RMSNorm + Sinkhorn!
-  __syncthreads();
-  __threadfence();
-  const uint32_t mhc_gen =
-      ld_global_cv_u32(tbl->ll_ar_counter + 81 + h_split) + 1u;
-  const uint32_t target = mhc_gen * static_cast<uint32_t>(kLlArBlocks);
-  if (tid == 0) {
-    atomicAdd(tbl->ll_ar_counter + 80, 1u);
-    const long long t0 = clock64();
-    unsigned iter = 0u;
-    while (static_cast<int32_t>(
-               ld_global_cv_u32(tbl->ll_ar_counter + 80) - target) < 0) {
-      if (((++iter & 0xffffu) == 0u) && (clock64() - t0 > 4000000000LL)) {
-        __trap();
-      }
-    }
-  }
-  __syncthreads();
-
-  // For MAX_M == 8, issue CTAs 0..num_tokens-1 rows 0..24 first so Sinkhorn
-  // inputs land earlier and warp 7 overlaps Sinkhorn with warps 0..3 collapse.
-  auto reduce_mhc_rows = [&]() {
-    if constexpr (!FinalOnly) {
-      if (h_split < num_tokens) {
-        const float* const base_p =
-            partials_fp32 + static_cast<int64_t>(h_split) * 26 * 80;
-        for (int32_t c = warp; c < 25; c += 8) {
-          const float* const row = base_p + c * 80;
-          float s = v41_mhc_ld_cg_f32(row + lane) +
-                    v41_mhc_ld_cg_f32(row + lane + 32);
-          if (lane < 16) s += v41_mhc_ld_cg_f32(row + lane + 64);
-#pragma unroll
-          for (int mask = 16; mask > 0; mask >>= 1) {
-            s += __shfl_xor_sync(0xFFFFFFFFu, s, mask);
-          }
-          if (lane == 0) s_m[c] = s;
+      __syncthreads();
+      // Coalesced 26-lane write per token into contiguous [tok, 80, 26] layout
+      // (eliminates 80-way L2 cache-line false-sharing across CTAs!).
+      if (lane < 26) {
+        for (int32_t m = warp; m < bm; m += 8) {
+          partials_fp32[(static_cast<int64_t>(tok_base + m) * 80 + h_split) *
+                            26 +
+                        lane] = s_part[m][lane];
         }
       }
-    }
-  };
-  if constexpr (MAX_M == 8) reduce_mhc_rows();
-
-  // All 80 CTAs reduce csq (row 25) for each token via L2-coherent ld.global.cg.f32.
-  for (int32_t tok = warp; tok < num_tokens; tok += 8) {
-    const float* const row25 =
-        partials_fp32 + (static_cast<int64_t>(tok) * 26 + 25) * 80;
-    float s = v41_mhc_ld_cg_f32(row25 + lane) +
-              v41_mhc_ld_cg_f32(row25 + lane + 32);
-    if (lane < 16) s += v41_mhc_ld_cg_f32(row25 + lane + 64);
-#pragma unroll
-    for (int mask = 16; mask > 0; mask >>= 1) {
-      s += __shfl_xor_sync(0xFFFFFFFFu, s, mask);
-    }
-    if (lane == 0) {
-      s_inv_c[tok] = rsqrtf(s / 5120.0f + norm_eps);
-    }
-  }
-
-  if constexpr (MAX_M != 8) reduce_mhc_rows();
-  __syncthreads();
-
-  // All 80 CTAs scale s_cv -> collapse_out_fp16 directly from SMEM (zero cbuf HBM!).
-  if (m_loc < num_tokens) {
-    const uint2 wu =
-        __ldg(reinterpret_cast<const uint2*>(collapse_norm_w_fp16) + idx4);
-    const float2 wa = __half22float2(u32_to_half2(wu.x));
-    const float2 wb = __half22float2(u32_to_half2(wu.y));
-#pragma unroll
-    for (int p = 0; p < kPasses; ++p) {
-      const int32_t tok = m_loc + p * 16;
-      if (tok < num_tokens) {
-        const float inv_c = s_inv_c[tok];
-        const float4 cv = s_cv[tok][sub];
-        const half2 h0 =
-            __floats2half2_rn(cv.x * inv_c * wa.x, cv.y * inv_c * wa.y);
-        const half2 h1 =
-            __floats2half2_rn(cv.z * inv_c * wb.x, cv.w * inv_c * wb.y);
-        reinterpret_cast<uint2*>(
-            collapse_out_fp16 + static_cast<int64_t>(tok) * H)[idx4] =
-            make_uint2(*reinterpret_cast<const uint32_t*>(&h0),
-                       *reinterpret_cast<const uint32_t*>(&h1));
-      }
-    }
-  }
-
-  // CTAs 0..num_tokens-1 finish Sinkhorn (exact match to reduce80_scale).
-  // For MAX_M == 8, warps 0..3 write collapse_out while idle warp 7 overlaps Sinkhorn.
-  if constexpr (!FinalOnly) {
-    constexpr int32_t kSinkWarp = (MAX_M == 8) ? 7 : 0;
-    if (h_split < num_tokens && warp == kSinkWarp) {
-      const int32_t tok = h_split;
-      const float inv_rms = rsqrtf(s_m[24] / 20480.0f + norm_eps);
-      if (lane < 4) {
-        const float p = (s_m[lane] * inv_rms) * __ldg(next_scale_fp32 + 0) +
-                        __ldg(next_base_fp32 + lane);
-        const float q = (s_m[4 + lane] * inv_rms) * __ldg(next_scale_fp32 + 1) +
-                        __ldg(next_base_fp32 + 4 + lane);
-        out_pre_fp32[static_cast<int64_t>(tok) * 4 + lane] =
-            v41_sigmoid_f32(p) + hc_eps;
-        out_post_fp32[static_cast<int64_t>(tok) * 4 + lane] =
-            2.0f * v41_sigmoid_f32(q);
-      }
-      float v = 0.0f;
-      if (lane < 16) {
-        v = (s_m[8 + lane] * inv_rms) * __ldg(next_scale_fp32 + 2) +
-            __ldg(next_base_fp32 + 8 + lane);
-      }
-      float rmax = v;
-      rmax = fmaxf(rmax, __shfl_xor_sync(0xFFFFFFFFu, rmax, 1));
-      rmax = fmaxf(rmax, __shfl_xor_sync(0xFFFFFFFFu, rmax, 2));
-      v = (lane < 16) ? expf(v - rmax) : 0.0f;
-
-      float rsum = v;
-      rsum += __shfl_xor_sync(0xFFFFFFFFu, rsum, 1);
-      rsum += __shfl_xor_sync(0xFFFFFFFFu, rsum, 2);
-      v = (lane < 16) ? (__fdividef(v, rsum) + hc_eps) : 0.0f;
-
-      float csum = v;
-      csum += __shfl_xor_sync(0xFFFFFFFFu, csum, 4);
-      csum += __shfl_xor_sync(0xFFFFFFFFu, csum, 8);
-      v = (lane < 16) ? __fdividef(v, csum + hc_eps) : 0.0f;
-
-      for (int32_t it = 1; it < sinkhorn_iters; ++it) {
-        float rs = v;
-        rs += __shfl_xor_sync(0xFFFFFFFFu, rs, 1);
-        rs += __shfl_xor_sync(0xFFFFFFFFu, rs, 2);
-        v = (lane < 16) ? __fdividef(v, rs + hc_eps) : 0.0f;
-
-        float cs = v;
-        cs += __shfl_xor_sync(0xFFFFFFFFu, cs, 4);
-        cs += __shfl_xor_sync(0xFFFFFFFFu, cs, 8);
-        v = (lane < 16) ? __fdividef(v, cs + hc_eps) : 0.0f;
-      }
-      if (lane < 16) {
-        out_comb_fp32[static_cast<int64_t>(tok) * 16 + lane] = v;
+      if (tok_base + 16 < num_tokens) {
+        __syncthreads();
       }
     }
   }
@@ -676,7 +543,189 @@ __global__ __launch_bounds__(256, 2) void v41_ll_ar_mhc_fused_h5120_kernel(
   __syncthreads();
   if (tid == 0) {
     tbl->ll_ar_counter[h_split] = parity ^ 1u;
-    tbl->ll_ar_counter[81 + h_split] = mhc_gen;
+  }
+}
+
+// Launch 2 (ZERO inter-CTA grid barrier):
+// Reduces Split-80 partials -> Collapse RMSNorm (+ Sinkhorn when !FinalOnly).
+// If `collapse_cbuf_fp32 == nullptr`, computes `cv` on the fly from L2-hot
+// `hidden_fp32` + `collapse_pre_fp32` with identical FMA order (0 ULP drift).
+template <bool FinalOnly>
+__global__ __launch_bounds__(256, 4) void v41_mhc_sinkhorn_reduce80_scale_zb_kernel(
+    const float* __restrict__ partials_fp32,
+    const float* __restrict__ collapse_cbuf_fp32,
+    const float* __restrict__ hidden_fp32,
+    const float* __restrict__ collapse_pre_fp32,
+    const __half* __restrict__ norm_w_fp16,
+    __half* __restrict__ collapse_out_fp16,
+    const float* __restrict__ scale_fp32, const float* __restrict__ base_fp32,
+    float* __restrict__ out_pre_fp32, float* __restrict__ out_post_fp32,
+    float* __restrict__ out_comb_fp32, int32_t num_tokens, float norm_eps,
+    float hc_eps, int32_t sinkhorn_iters) {
+  __shared__ float s_w[FinalOnly ? 1 : 8][FinalOnly ? 1 : 26];
+
+  const int32_t tok = static_cast<int32_t>(blockIdx.x);
+  const int32_t slice = static_cast<int32_t>(blockIdx.y);  // 0..7
+  if (tok >= num_tokens) return;
+  const int32_t tid = static_cast<int32_t>(threadIdx.x);
+  const int32_t warp = tid >> 5;
+  const int32_t lane = tid & 31;
+
+  float sq_c = 0.0f;
+  float w0_m = 0.0f;
+  if constexpr (FinalOnly) {
+    if (warp == 0) {
+      const float* const row = partials_fp32 + static_cast<int64_t>(tok) * 80;
+      float s = __ldg(row + lane) + __ldg(row + lane + 32);
+      if (lane < 16) s += __ldg(row + lane + 64);
+#pragma unroll
+      for (int mask = 16; mask > 0; mask >>= 1) {
+        s += __shfl_xor_sync(0xFFFFFFFFu, s, mask);
+      }
+      if (lane == 0) s_w[0][0] = s;
+    }
+    __syncthreads();
+    sq_c = s_w[0][0];
+  } else {
+    const float* const base_p =
+        partials_fp32 + static_cast<int64_t>(tok) * 80 * 26;
+    if (slice == 0) {
+      if (lane < 26) {
+        float acc = 0.0f;
+#pragma unroll
+        for (int32_t k = 0; k < 10; ++k) {
+          acc += __ldg(base_p + (k * 8 + warp) * 26 + lane);
+        }
+        s_w[warp][lane] = acc;
+      }
+      __syncthreads();
+      if (warp == 0) {
+        if (lane < 25) {
+          w0_m = ((s_w[0][lane] + s_w[1][lane]) +
+                  (s_w[2][lane] + s_w[3][lane])) +
+                 ((s_w[4][lane] + s_w[5][lane]) +
+                  (s_w[6][lane] + s_w[7][lane]));
+        }
+      } else {
+        sq_c = ((s_w[0][25] + s_w[1][25]) + (s_w[2][25] + s_w[3][25])) +
+               ((s_w[4][25] + s_w[5][25]) + (s_w[6][25] + s_w[7][25]));
+      }
+    } else {
+      float s = (tid < 80) ? __ldg(base_p + tid * 26 + 25) : 0.0f;
+#pragma unroll
+      for (int mask = 16; mask > 0; mask >>= 1) {
+        s += __shfl_xor_sync(0xFFFFFFFFu, s, mask);
+      }
+      if (lane == 0 && warp < 3) s_w[warp][0] = s;
+      __syncthreads();
+      sq_c = (s_w[0][0] + s_w[1][0]) + s_w[2][0];
+    }
+  }
+
+  constexpr int64_t H = 5120;
+  constexpr int64_t H4 = 1280;
+  const float inv_c = rsqrtf(sq_c / 5120.0f + norm_eps);
+  const float4* const c4 =
+      (collapse_cbuf_fp32 != nullptr)
+          ? reinterpret_cast<const float4*>(
+                collapse_cbuf_fp32 + static_cast<int64_t>(tok) * H)
+          : nullptr;
+  const float4* const h4_base = reinterpret_cast<const float4*>(
+      hidden_fp32 + static_cast<int64_t>(tok) * 4 * H);
+  float cp0 = 0.0f, cp1 = 0.0f, cp2 = 0.0f, cp3 = 0.0f;
+  if (c4 == nullptr) {
+    const float* const cp = collapse_pre_fp32 + static_cast<int64_t>(tok) * 4;
+    cp0 = __ldg(cp + 0);
+    cp1 = __ldg(cp + 1);
+    cp2 = __ldg(cp + 2);
+    cp3 = __ldg(cp + 3);
+  }
+  const uint2* const w2 = reinterpret_cast<const uint2*>(norm_w_fp16);
+  uint2* const o2 =
+      reinterpret_cast<uint2*>(collapse_out_fp16 + static_cast<int64_t>(tok) * H);
+
+  if (FinalOnly || slice != 0 || warp != 0) {
+    const int32_t i_beg = slice * 160;
+    const int32_t i_end = i_beg + 160;
+    const bool skip_w0 = (!FinalOnly && slice == 0);
+    const int32_t worker_id = skip_w0 ? (tid - 32) : tid;
+    const int32_t worker_stride = skip_w0 ? 224 : 256;
+    for (int32_t i = i_beg + worker_id; i < i_end; i += worker_stride) {
+      float4 v;
+      if (c4 != nullptr) {
+        v = __ldg(c4 + i);
+      } else {
+        const float4 r0 = __ldg(h4_base + i);
+        const float4 r1 = __ldg(h4_base + H4 + i);
+        const float4 r2 = __ldg(h4_base + 2 * H4 + i);
+        const float4 r3 = __ldg(h4_base + 3 * H4 + i);
+        v = make_float4(
+            fmaf(cp3, r3.x, fmaf(cp2, r2.x, fmaf(cp1, r1.x, cp0 * r0.x))),
+            fmaf(cp3, r3.y, fmaf(cp2, r2.y, fmaf(cp1, r1.y, cp0 * r0.y))),
+            fmaf(cp3, r3.z, fmaf(cp2, r2.z, fmaf(cp1, r1.z, cp0 * r0.z))),
+            fmaf(cp3, r3.w, fmaf(cp2, r2.w, fmaf(cp1, r1.w, cp0 * r0.w))));
+      }
+      const uint2 wu = __ldg(w2 + i);
+      const float2 wa = __half22float2(*reinterpret_cast<const half2*>(&wu.x));
+      const float2 wb = __half22float2(*reinterpret_cast<const half2*>(&wu.y));
+      const half2 h0 = __floats2half2_rn(v.x * inv_c * wa.x, v.y * inv_c * wa.y);
+      const half2 h1 = __floats2half2_rn(v.z * inv_c * wb.x, v.w * inv_c * wb.y);
+      o2[i] = make_uint2(*reinterpret_cast<const uint32_t*>(&h0),
+                         *reinterpret_cast<const uint32_t*>(&h1));
+    }
+    return;
+  }
+
+  if constexpr (!FinalOnly) {
+    const float sq_all = __shfl_sync(0xFFFFFFFFu, w0_m, 24);
+    const float inv_rms = rsqrtf(sq_all / 20480.0f + norm_eps);
+    const float m_pre = __shfl_sync(0xFFFFFFFFu, w0_m, lane & 3);
+    const float m_post = __shfl_sync(0xFFFFFFFFu, w0_m, 4 + (lane & 3));
+    const float m_comb = __shfl_sync(0xFFFFFFFFu, w0_m, 8 + (lane & 15));
+    if (lane < 4) {
+      const float p = (m_pre * inv_rms) * __ldg(scale_fp32 + 0) +
+                      __ldg(base_fp32 + lane);
+      const float q = (m_post * inv_rms) * __ldg(scale_fp32 + 1) +
+                      __ldg(base_fp32 + 4 + lane);
+      out_pre_fp32[static_cast<int64_t>(tok) * 4 + lane] =
+          v41_sigmoid_f32(p) + hc_eps;
+      out_post_fp32[static_cast<int64_t>(tok) * 4 + lane] =
+          2.0f * v41_sigmoid_f32(q);
+    }
+    float v = 0.0f;
+    if (lane < 16) {
+      v = (m_comb * inv_rms) * __ldg(scale_fp32 + 2) +
+          __ldg(base_fp32 + 8 + lane);
+    }
+    float rmax = v;
+    rmax = fmaxf(rmax, __shfl_xor_sync(0xFFFFFFFFu, rmax, 1));
+    rmax = fmaxf(rmax, __shfl_xor_sync(0xFFFFFFFFu, rmax, 2));
+    v = (lane < 16) ? expf(v - rmax) : 0.0f;
+
+    float rsum = v;
+    rsum += __shfl_xor_sync(0xFFFFFFFFu, rsum, 1);
+    rsum += __shfl_xor_sync(0xFFFFFFFFu, rsum, 2);
+    v = (lane < 16) ? (__fdividef(v, rsum) + hc_eps) : 0.0f;
+
+    float csum = v;
+    csum += __shfl_xor_sync(0xFFFFFFFFu, csum, 4);
+    csum += __shfl_xor_sync(0xFFFFFFFFu, csum, 8);
+    v = (lane < 16) ? __fdividef(v, csum + hc_eps) : 0.0f;
+
+    for (int32_t it = 1; it < sinkhorn_iters; ++it) {
+      float rs = v;
+      rs += __shfl_xor_sync(0xFFFFFFFFu, rs, 1);
+      rs += __shfl_xor_sync(0xFFFFFFFFu, rs, 2);
+      v = (lane < 16) ? __fdividef(v, rs + hc_eps) : 0.0f;
+
+      float cs = v;
+      cs += __shfl_xor_sync(0xFFFFFFFFu, cs, 4);
+      cs += __shfl_xor_sync(0xFFFFFFFFu, cs, 8);
+      v = (lane < 16) ? __fdividef(v, cs + hc_eps) : 0.0f;
+    }
+    if (lane < 16) {
+      out_comb_fp32[static_cast<int64_t>(tok) * 16 + lane] = v;
+    }
   }
 }
 
@@ -684,14 +733,18 @@ __global__ __launch_bounds__(256, 2) void v41_ll_ar_mhc_fused_h5120_kernel(
 // Expand (H=5120, M<=64, TP2/TP4/TP8): eliminates standalone all_reduce +
 // hc_expand_fp32 on Engram boundaries (L0, L13), PP stage egress (L19), and
 // high-M final layers (L39 / DSpark5 L2 at M>24).
-template <int WORLD_SIZE, bool BlockOutFp32, bool Owner3Hop>
+template <int WORLD_SIZE, bool BlockOutFp32, bool FuseW2Sg4, bool Owner3Hop>
 __global__
-__launch_bounds__(onecat::comm::kLlArThreads, onecat::comm::kLlMinBlocksPerSm) void v41_ll_ar_mhc_expand_only_h5120_kernel(
+__launch_bounds__(onecat::comm::kLlArThreads, onecat::comm::kLlMinBlocksPerSm)
+void v41_ll_ar_mhc_expand_only_h5120_kernel(
     const onecat::comm::P2PDevTable* __restrict__ tbl, int self,
     const void* __restrict__ prev_block_out,
+    const float* __restrict__ prev_w2_sg4_fp32,
+    const __half* __restrict__ prev_shared_fp16,
     float* __restrict__ hidden_inout_fp32, const float* __restrict__ post_fp32,
     const float* __restrict__ comb_fp32, int32_t num_tokens) {
   static_assert(WORLD_SIZE == 2 || WORLD_SIZE == 4 || WORLD_SIZE == 8);
+  static_assert(!FuseW2Sg4 || BlockOutFp32);
   static_assert(!Owner3Hop || WORLD_SIZE == 8);
   using namespace onecat::comm;
 
@@ -750,7 +803,6 @@ __launch_bounds__(onecat::comm::kLlArThreads, onecat::comm::kLlMinBlocksPerSm) v
           : ((WORLD_SIZE == 4) ? (tbl->ll_ar_buf[parity][p3] +
                                   static_cast<size_t>(self) * kChanU4)
                                : nullptr);
-  const int my_id = (WORLD_SIZE == 8) ? local : self;
 
   auto comb_mix = [](float4 a0, float4 a1, float4 a2, float4 a3, float k0,
                      float k1, float k2, float k3) -> float4 {
@@ -761,6 +813,9 @@ __launch_bounds__(onecat::comm::kLlArThreads, onecat::comm::kLlMinBlocksPerSm) v
         fmaf(k3, a3.w, fmaf(k2, a2.w, fmaf(k1, a1.w, k0 * a0.w))));
   };
 
+  const uint4* const in_u4 = reinterpret_cast<const uint4*>(prev_block_out);
+  const int my_id = (WORLD_SIZE == 8) ? local : self;
+
   for (int32_t tok_base = 0; tok_base < num_tokens; tok_base += 16) {
     const int32_t tok = tok_base + m_loc;
     const bool tok_ok = (tok < num_tokens);
@@ -769,8 +824,33 @@ __launch_bounds__(onecat::comm::kLlArThreads, onecat::comm::kLlMinBlocksPerSm) v
 
     uint4 own_v = make_uint4(0u, 0u, 0u, 0u);
     if (tok_ok && (BlockOutFp32 || sub < 8)) {
-      const uint4* const in_u4 = reinterpret_cast<const uint4*>(prev_block_out);
-      if constexpr (BlockOutFp32) {
+      if constexpr (FuseW2Sg4) {
+        const size_t stride4 = static_cast<size_t>(num_tokens) * H4;
+        const size_t base4 = static_cast<size_t>(tok) * H4 + idx4;
+        const float4* const p4 =
+            reinterpret_cast<const float4*>(prev_w2_sg4_fp32);
+        float4 acc = __ldg(p4 + base4);
+        const float4 v1 = __ldg(p4 + stride4 + base4);
+        const float4 v2 = __ldg(p4 + 2u * stride4 + base4);
+        const float4 v3 = __ldg(p4 + 3u * stride4 + base4);
+        acc.x = ((acc.x + v1.x) + v2.x) + v3.x;
+        acc.y = ((acc.y + v1.y) + v2.y) + v3.y;
+        acc.z = ((acc.z + v1.z) + v2.z) + v3.z;
+        acc.w = ((acc.w + v1.w) + v2.w) + v3.w;
+        if (prev_shared_fp16 != nullptr) {
+          const uint2 sh =
+              __ldg(reinterpret_cast<const uint2*>(prev_shared_fp16) + base4);
+          const float2 sa = __half22float2(u32_to_half2(sh.x));
+          const float2 sb = __half22float2(u32_to_half2(sh.y));
+          acc.x += sa.x;
+          acc.y += sa.y;
+          acc.z += sb.x;
+          acc.w += sb.y;
+        }
+        own_v = ll_ar_escape_u4<false>(
+            make_uint4(__float_as_uint(acc.x), __float_as_uint(acc.y),
+                       __float_as_uint(acc.z), __float_as_uint(acc.w)));
+      } else if constexpr (BlockOutFp32) {
         own_v = ll_ar_escape_u4<false>(
             in_u4[static_cast<int64_t>(tok) * H4 + idx4]);
       } else {
@@ -796,7 +876,6 @@ __launch_bounds__(onecat::comm::kLlArThreads, onecat::comm::kLlMinBlocksPerSm) v
       }
     }
 
-    // Overlap hidden_inout_fp32 load + comb_mix behind Hop 1 NVLink RTT!
     float4* b0 = nullptr;
     float4 m0{}, m1{}, m2{}, m3{};
     if (tok_ok) {
@@ -817,25 +896,23 @@ __launch_bounds__(onecat::comm::kLlArThreads, onecat::comm::kLlMinBlocksPerSm) v
                     __ldg(cm + 11), __ldg(cm + 15));
     }
 
-    if constexpr (WORLD_SIZE == 8) {
+    if constexpr (WORLD_SIZE == 8 && Owner3Hop) {
+      if (is_owner && tok_ok && (BlockOutFp32 || sub < 8)) {
+        own_v = v41_bridge8_owner_hop1_to_hop2<!BlockOutFp32>(
+            tbl, mine, parity, local, br, p1, p2, p3, own_v, loc);
+      }
+    } else if constexpr (WORLD_SIZE == 8) {
       if (tok_ok && (BlockOutFp32 || sub < 8)) {
-        if constexpr (Owner3Hop) {
-          if (is_owner) {
-            own_v = v41_bridge8_owner_hop1_to_hop2<!BlockOutFp32>(
-                tbl, mine, parity, local, br, p1, p2, p3, own_v, loc);
-          }
-        } else {
-          const uint4 peer_br =
-              ll_ar_poll_peer<!BlockOutFp32>(tbl, mine + 4u * kChanU4 + loc);
-          st_volatile_v4_u32(mine + 4u * kChanU4 + loc, kEmpty);
-          const uint4 pair_sum =
-              (island == 0) ? ll_ar_sum2<!BlockOutFp32>(own_v, peer_br)
-                            : ll_ar_sum2<!BlockOutFp32>(peer_br, own_v);
-          own_v = ll_ar_escape_u4<!BlockOutFp32>(pair_sum);
-          st_volatile_v4_u32(tx1 + loc, own_v);
-          st_volatile_v4_u32(tx2 + loc, own_v);
-          st_volatile_v4_u32(tx3 + loc, own_v);
-        }
+        const uint4 peer_br =
+            ll_ar_poll_peer<!BlockOutFp32>(tbl, mine + 4u * kChanU4 + loc);
+        st_volatile_v4_u32(mine + 4u * kChanU4 + loc, kEmpty);
+        const uint4 pair_sum =
+            (island == 0) ? ll_ar_sum2<!BlockOutFp32>(own_v, peer_br)
+                          : ll_ar_sum2<!BlockOutFp32>(peer_br, own_v);
+        own_v = ll_ar_escape_u4<!BlockOutFp32>(pair_sum);
+        st_volatile_v4_u32(tx1 + loc, own_v);
+        st_volatile_v4_u32(tx2 + loc, own_v);
+        st_volatile_v4_u32(tx3 + loc, own_v);
       }
     }
 
@@ -960,49 +1037,32 @@ __launch_bounds__(onecat::comm::kLlArThreads, onecat::comm::kLlMinBlocksPerSm) v
 template <int W>
 inline void preload_v41_ll_ar_mhc_fused_world() {
   cudaFuncAttributes attr{};
-  (void)cudaFuncGetAttributes(&attr, v41_ll_ar_mhc_fused_h5120_kernel<W, true, false, 8, false, false>);
-  (void)cudaFuncGetAttributes(&attr, v41_ll_ar_mhc_fused_h5120_kernel<W, false, false, 8, false, false>);
-  (void)cudaFuncGetAttributes(&attr, v41_ll_ar_mhc_fused_h5120_kernel<W, true, true, 8, false, false>);
-  (void)cudaFuncGetAttributes(&attr, v41_ll_ar_mhc_fused_h5120_kernel<W, true, false, 8, true, false>);
-  (void)cudaFuncGetAttributes(&attr, v41_ll_ar_mhc_fused_h5120_kernel<W, false, false, 8, true, false>);
-  (void)cudaFuncGetAttributes(&attr, v41_ll_ar_mhc_fused_h5120_kernel<W, true, true, 8, true, false>);
-  (void)cudaFuncGetAttributes(&attr, v41_ll_ar_mhc_fused_h5120_kernel<W, true, false, 16, false, false>);
-  (void)cudaFuncGetAttributes(&attr, v41_ll_ar_mhc_fused_h5120_kernel<W, false, false, 16, false, false>);
-  (void)cudaFuncGetAttributes(&attr, v41_ll_ar_mhc_fused_h5120_kernel<W, true, true, 16, false, false>);
-  (void)cudaFuncGetAttributes(&attr, v41_ll_ar_mhc_fused_h5120_kernel<W, true, false, 24, false, false>);
-  (void)cudaFuncGetAttributes(&attr, v41_ll_ar_mhc_fused_h5120_kernel<W, false, false, 24, false, false>);
-  (void)cudaFuncGetAttributes(&attr, v41_ll_ar_mhc_fused_h5120_kernel<W, true, true, 24, false, false>);
-  (void)cudaFuncGetAttributes(&attr, v41_ll_ar_mhc_fused_h5120_kernel<W, true, false, 16, true, false>);
-  (void)cudaFuncGetAttributes(&attr, v41_ll_ar_mhc_fused_h5120_kernel<W, false, false, 16, true, false>);
-  (void)cudaFuncGetAttributes(&attr, v41_ll_ar_mhc_fused_h5120_kernel<W, true, true, 16, true, false>);
-  (void)cudaFuncGetAttributes(&attr, v41_ll_ar_mhc_fused_h5120_kernel<W, true, false, 24, true, false>);
-  (void)cudaFuncGetAttributes(&attr, v41_ll_ar_mhc_fused_h5120_kernel<W, false, false, 24, true, false>);
-  (void)cudaFuncGetAttributes(&attr, v41_ll_ar_mhc_fused_h5120_kernel<W, true, true, 24, true, false>);
-  (void)cudaFuncGetAttributes(&attr, v41_ll_ar_mhc_expand_only_h5120_kernel<W, true, false>);
-  (void)cudaFuncGetAttributes(&attr, v41_ll_ar_mhc_expand_only_h5120_kernel<W, false, false>);
+  (void)cudaFuncGetAttributes(&attr, v41_ll_ar_mhc_zb_proj80_h5120_kernel<W, true, false, false, false>);
+  (void)cudaFuncGetAttributes(&attr, v41_ll_ar_mhc_zb_proj80_h5120_kernel<W, false, false, false, false>);
+  (void)cudaFuncGetAttributes(&attr, v41_ll_ar_mhc_zb_proj80_h5120_kernel<W, true, true, false, false>);
+  (void)cudaFuncGetAttributes(&attr, v41_ll_ar_mhc_zb_proj80_h5120_kernel<W, true, false, true, false>);
+  (void)cudaFuncGetAttributes(&attr, v41_ll_ar_mhc_zb_proj80_h5120_kernel<W, false, false, true, false>);
+  (void)cudaFuncGetAttributes(&attr, v41_ll_ar_mhc_zb_proj80_h5120_kernel<W, true, true, true, false>);
+  (void)cudaFuncGetAttributes(&attr, v41_ll_ar_mhc_expand_only_h5120_kernel<W, true, false, false>);
+  (void)cudaFuncGetAttributes(&attr, v41_ll_ar_mhc_expand_only_h5120_kernel<W, false, false, false>);
+  (void)cudaFuncGetAttributes(&attr, v41_ll_ar_mhc_expand_only_h5120_kernel<W, true, true, false>);
   if constexpr (W == 8) {
-    (void)cudaFuncGetAttributes(&attr, v41_ll_ar_mhc_fused_h5120_kernel<8, true, false, 8, false, true>);
-    (void)cudaFuncGetAttributes(&attr, v41_ll_ar_mhc_fused_h5120_kernel<8, false, false, 8, false, true>);
-    (void)cudaFuncGetAttributes(&attr, v41_ll_ar_mhc_fused_h5120_kernel<8, true, true, 8, false, true>);
-    (void)cudaFuncGetAttributes(&attr, v41_ll_ar_mhc_fused_h5120_kernel<8, true, false, 8, true, true>);
-    (void)cudaFuncGetAttributes(&attr, v41_ll_ar_mhc_fused_h5120_kernel<8, false, false, 8, true, true>);
-    (void)cudaFuncGetAttributes(&attr, v41_ll_ar_mhc_fused_h5120_kernel<8, true, true, 8, true, true>);
-    (void)cudaFuncGetAttributes(&attr, v41_ll_ar_mhc_fused_h5120_kernel<8, true, false, 16, false, true>);
-    (void)cudaFuncGetAttributes(&attr, v41_ll_ar_mhc_fused_h5120_kernel<8, true, true, 16, false, true>);
-    (void)cudaFuncGetAttributes(&attr, v41_ll_ar_mhc_fused_h5120_kernel<8, true, false, 24, false, true>);
-    (void)cudaFuncGetAttributes(&attr, v41_ll_ar_mhc_fused_h5120_kernel<8, false, false, 24, false, true>);
-    (void)cudaFuncGetAttributes(&attr, v41_ll_ar_mhc_fused_h5120_kernel<8, true, true, 24, false, true>);
-    (void)cudaFuncGetAttributes(&attr, v41_ll_ar_mhc_fused_h5120_kernel<8, true, false, 16, true, true>);
-    (void)cudaFuncGetAttributes(&attr, v41_ll_ar_mhc_fused_h5120_kernel<8, true, true, 16, true, true>);
-    (void)cudaFuncGetAttributes(&attr, v41_ll_ar_mhc_fused_h5120_kernel<8, true, false, 24, true, true>);
-    (void)cudaFuncGetAttributes(&attr, v41_ll_ar_mhc_fused_h5120_kernel<8, false, false, 24, true, true>);
-    (void)cudaFuncGetAttributes(&attr, v41_ll_ar_mhc_fused_h5120_kernel<8, true, true, 24, true, true>);
-    (void)cudaFuncGetAttributes(&attr, v41_ll_ar_mhc_expand_only_h5120_kernel<8, true, true>);
-    (void)cudaFuncGetAttributes(&attr, v41_ll_ar_mhc_expand_only_h5120_kernel<8, false, true>);
+    (void)cudaFuncGetAttributes(&attr, v41_ll_ar_mhc_zb_proj80_h5120_kernel<8, true, false, false, true>);
+    (void)cudaFuncGetAttributes(&attr, v41_ll_ar_mhc_zb_proj80_h5120_kernel<8, false, false, false, true>);
+    (void)cudaFuncGetAttributes(&attr, v41_ll_ar_mhc_zb_proj80_h5120_kernel<8, true, true, false, true>);
+    (void)cudaFuncGetAttributes(&attr, v41_ll_ar_mhc_zb_proj80_h5120_kernel<8, true, false, true, true>);
+    (void)cudaFuncGetAttributes(&attr, v41_ll_ar_mhc_zb_proj80_h5120_kernel<8, false, false, true, true>);
+    (void)cudaFuncGetAttributes(&attr, v41_ll_ar_mhc_zb_proj80_h5120_kernel<8, true, true, true, true>);
+    (void)cudaFuncGetAttributes(&attr, v41_ll_ar_mhc_expand_only_h5120_kernel<8, true, false, true>);
+    (void)cudaFuncGetAttributes(&attr, v41_ll_ar_mhc_expand_only_h5120_kernel<8, false, false, true>);
+    (void)cudaFuncGetAttributes(&attr, v41_ll_ar_mhc_expand_only_h5120_kernel<8, true, true, true>);
   }
 }
 
 inline void preload_v41_ll_ar_mhc_fused() {
+  cudaFuncAttributes attr{};
+  (void)cudaFuncGetAttributes(&attr, v41_mhc_sinkhorn_reduce80_scale_zb_kernel<false>);
+  (void)cudaFuncGetAttributes(&attr, v41_mhc_sinkhorn_reduce80_scale_zb_kernel<true>);
   preload_v41_ll_ar_mhc_fused_world<2>();
   preload_v41_ll_ar_mhc_fused_world<4>();
   preload_v41_ll_ar_mhc_fused_world<8>();
@@ -1019,65 +1079,46 @@ inline int v41_device_sm_count_cached(int dev_id) {
   return caps.sm_count;
 }
 
+template <bool FuseW2Sg4 = false>
 inline OnecatStatus launch_v41_ll_ar_mhc_expand_only(
     const onecat::comm::P2PDevTable* tbl, int self, int world_size,
-    const OnecatHcTransitionDesc* desc, cudaStream_t cu_stream) {
-  const bool fp32 = desc->prev_block_out_fp32;
+    const OnecatHcTransitionDesc* desc, const float* prev_w2_sg4_fp32,
+    const void* prev_shared_fp16, cudaStream_t cu_stream) {
+  auto launch = [&]<int W, bool F32, bool O3H>() {
+    v41_ll_ar_mhc_expand_only_h5120_kernel<W, F32, FuseW2Sg4, O3H>
+        <<<onecat::comm::kLlArBlocks, onecat::comm::kLlArThreads, 0,
+           cu_stream>>>(tbl, self, desc->prev_block_out, prev_w2_sg4_fp32,
+                        static_cast<const __half*>(prev_shared_fp16),
+                        desc->hidden_inout_fp32, desc->prev_post_fp32,
+                        desc->prev_comb_fp32, desc->num_tokens);
+  };
+  const bool fp32 = FuseW2Sg4 || desc->prev_block_out_fp32;
   const bool use_3hop = (world_size == 8) && (desc->num_tokens >= 5);
-  if (world_size == 8) {
-    if (fp32) {
-      if (use_3hop) {
-        v41_ll_ar_mhc_expand_only_h5120_kernel<8, true, true>
-            <<<onecat::comm::kLlArBlocks, onecat::comm::kLlArThreads, 0,
-               cu_stream>>>(tbl, self, desc->prev_block_out,
-                            desc->hidden_inout_fp32, desc->prev_post_fp32,
-                            desc->prev_comb_fp32, desc->num_tokens);
-      } else {
-        v41_ll_ar_mhc_expand_only_h5120_kernel<8, true, false>
-            <<<onecat::comm::kLlArBlocks, onecat::comm::kLlArThreads, 0,
-               cu_stream>>>(tbl, self, desc->prev_block_out,
-                            desc->hidden_inout_fp32, desc->prev_post_fp32,
-                            desc->prev_comb_fp32, desc->num_tokens);
-      }
-    } else if (use_3hop) {
-      v41_ll_ar_mhc_expand_only_h5120_kernel<8, false, true>
-          <<<onecat::comm::kLlArBlocks, onecat::comm::kLlArThreads, 0,
-             cu_stream>>>(tbl, self, desc->prev_block_out,
-                          desc->hidden_inout_fp32, desc->prev_post_fp32,
-                          desc->prev_comb_fp32, desc->num_tokens);
+  if constexpr (FuseW2Sg4) {
+    if (world_size == 8) {
+      if (use_3hop) launch.template operator()<8, true, true>();
+      else launch.template operator()<8, true, false>();
+    } else if (world_size == 4) {
+      launch.template operator()<4, true, false>();
     } else {
-      v41_ll_ar_mhc_expand_only_h5120_kernel<8, false, false>
-          <<<onecat::comm::kLlArBlocks, onecat::comm::kLlArThreads, 0,
-             cu_stream>>>(tbl, self, desc->prev_block_out,
-                          desc->hidden_inout_fp32, desc->prev_post_fp32,
-                          desc->prev_comb_fp32, desc->num_tokens);
+      launch.template operator()<2, true, false>();
+    }
+  } else if (world_size == 8) {
+    if (fp32) {
+      if (use_3hop) launch.template operator()<8, true, true>();
+      else launch.template operator()<8, true, false>();
+    } else if (use_3hop) {
+      launch.template operator()<8, false, true>();
+    } else {
+      launch.template operator()<8, false, false>();
     }
   } else if (world_size == 4) {
-    if (fp32) {
-      v41_ll_ar_mhc_expand_only_h5120_kernel<4, true, false>
-          <<<onecat::comm::kLlArBlocks, onecat::comm::kLlArThreads, 0,
-             cu_stream>>>(tbl, self, desc->prev_block_out,
-                          desc->hidden_inout_fp32, desc->prev_post_fp32,
-                          desc->prev_comb_fp32, desc->num_tokens);
-    } else {
-      v41_ll_ar_mhc_expand_only_h5120_kernel<4, false, false>
-          <<<onecat::comm::kLlArBlocks, onecat::comm::kLlArThreads, 0,
-             cu_stream>>>(tbl, self, desc->prev_block_out,
-                          desc->hidden_inout_fp32, desc->prev_post_fp32,
-                          desc->prev_comb_fp32, desc->num_tokens);
-    }
+    if (fp32) launch.template operator()<4, true, false>();
+    else launch.template operator()<4, false, false>();
   } else if (fp32) {
-    v41_ll_ar_mhc_expand_only_h5120_kernel<2, true, false>
-        <<<onecat::comm::kLlArBlocks, onecat::comm::kLlArThreads, 0,
-           cu_stream>>>(tbl, self, desc->prev_block_out,
-                        desc->hidden_inout_fp32, desc->prev_post_fp32,
-                        desc->prev_comb_fp32, desc->num_tokens);
+    launch.template operator()<2, true, false>();
   } else {
-    v41_ll_ar_mhc_expand_only_h5120_kernel<2, false, false>
-        <<<onecat::comm::kLlArBlocks, onecat::comm::kLlArThreads, 0,
-           cu_stream>>>(tbl, self, desc->prev_block_out,
-                        desc->hidden_inout_fp32, desc->prev_post_fp32,
-                        desc->prev_comb_fp32, desc->num_tokens);
+    launch.template operator()<2, false, false>();
   }
   return onecat::detail::check_cuda(
       cudaGetLastError(), "onecat_comm_ll_ar_mhc_transition_fp32(expand_only)");
@@ -1089,52 +1130,31 @@ inline OnecatStatus launch_v41_ll_ar_mhc_fused(
     const OnecatHcTransitionDesc* desc, const float* prev_w2_sg4_fp32,
     const void* prev_shared_fp16, cudaStream_t cu_stream) {
   const bool final_only = (desc->next_fn_weight_fp16 == nullptr);
-  const bool small_m = (desc->num_tokens <= 8);
-  const bool big_m = (desc->num_tokens > 16);
-  auto launch_cfg = [&]<int W, bool F32, int MaxM, bool Final, bool O3H>() {
-    v41_ll_ar_mhc_fused_h5120_kernel<W, F32, FuseW2Sg4, MaxM, Final, O3H>
+  auto launch_cfg = [&]<int W, bool F32, bool Final, bool O3H>() {
+    v41_ll_ar_mhc_zb_proj80_h5120_kernel<W, F32, FuseW2Sg4, Final, O3H>
         <<<onecat::comm::kLlArBlocks, onecat::comm::kLlArThreads, 0,
            cu_stream>>>(
             tbl, self, desc->prev_block_out, prev_w2_sg4_fp32,
             static_cast<const __half*>(prev_shared_fp16),
             desc->hidden_inout_fp32, desc->prev_post_fp32, desc->prev_comb_fp32,
-            desc->collapse_pre_fp32,
-            static_cast<const __half*>(desc->collapse_norm_w_fp16),
-            static_cast<__half*>(desc->collapse_out_fp16),
+            desc->collapse_pre_fp32, desc->collapse_cbuf_fp32,
             static_cast<const __half*>(desc->next_fn_weight_fp16),
-            desc->next_scale_fp32, desc->next_base_fp32, desc->out_pre_fp32,
-            desc->out_post_fp32, desc->out_comb_fp32, desc->ws_mixes_fp32,
-            desc->num_tokens, desc->norm_eps, desc->hc_eps,
-            desc->sinkhorn_iters);
+            desc->ws_mixes_fp32, desc->num_tokens);
   };
-  auto go_m = [&]<int W, bool F32, bool Final>() {
-    if (small_m) {
-      if constexpr (W == 8) {
-        if (desc->num_tokens >= 5) {
-          launch_cfg.template operator()<8, F32, 8, Final, true>();
-          return;
-        }
-      }
-      launch_cfg.template operator()<W, F32, 8, Final, false>();
-    } else if (big_m) {
-      if constexpr (W == 8) {
-        launch_cfg.template operator()<8, F32, 24, Final, true>();
-      } else {
-        launch_cfg.template operator()<W, F32, 24, Final, false>();
-      }
-    } else {
-      if constexpr (W == 8 && F32) {
-        launch_cfg.template operator()<8, true, 16, Final, true>();
+  auto go_o3h = [&]<int W, bool F32, bool Final>() {
+    if constexpr (W == 8) {
+      if (desc->num_tokens >= 5) {
+        launch_cfg.template operator()<8, F32, Final, true>();
         return;
       }
-      launch_cfg.template operator()<W, F32, 16, Final, false>();
     }
+    launch_cfg.template operator()<W, F32, Final, false>();
   };
   auto go = [&]<int W, bool F32>() {
     if (final_only) {
-      go_m.template operator()<W, F32, true>();
+      go_o3h.template operator()<W, F32, true>();
     } else {
-      go_m.template operator()<W, F32, false>();
+      go_o3h.template operator()<W, F32, false>();
     }
   };
   if constexpr (FuseW2Sg4) {
@@ -1166,10 +1186,37 @@ inline OnecatStatus launch_v41_ll_ar_mhc_fused(
       }
     }
   }
+  OnecatStatus st = onecat::detail::check_cuda(
+      cudaGetLastError(),
+      FuseW2Sg4 ? "onecat_comm_ll_ar_mhc_w2_sg4_transition_fp32(zb_proj80)"
+                : "onecat_comm_ll_ar_mhc_transition_fp32(zb_proj80)");
+  if (st != ONECAT_OK) return st;
+
+  const dim3 rgrid(static_cast<unsigned>(desc->num_tokens), 8u);
+  if (final_only) {
+    v41_mhc_sinkhorn_reduce80_scale_zb_kernel<true>
+        <<<rgrid, 256, 0, cu_stream>>>(
+            desc->ws_mixes_fp32, desc->collapse_cbuf_fp32,
+            desc->hidden_inout_fp32, desc->collapse_pre_fp32,
+            static_cast<const __half*>(desc->collapse_norm_w_fp16),
+            static_cast<__half*>(desc->collapse_out_fp16), nullptr, nullptr,
+            nullptr, nullptr, nullptr, desc->num_tokens, desc->norm_eps,
+            desc->hc_eps, 0);
+  } else {
+    v41_mhc_sinkhorn_reduce80_scale_zb_kernel<false>
+        <<<rgrid, 256, 0, cu_stream>>>(
+            desc->ws_mixes_fp32, desc->collapse_cbuf_fp32,
+            desc->hidden_inout_fp32, desc->collapse_pre_fp32,
+            static_cast<const __half*>(desc->collapse_norm_w_fp16),
+            static_cast<__half*>(desc->collapse_out_fp16),
+            desc->next_scale_fp32, desc->next_base_fp32, desc->out_pre_fp32,
+            desc->out_post_fp32, desc->out_comb_fp32, desc->num_tokens,
+            desc->norm_eps, desc->hc_eps, desc->sinkhorn_iters);
+  }
   return onecat::detail::check_cuda(
       cudaGetLastError(),
-      FuseW2Sg4 ? "onecat_comm_ll_ar_mhc_w2_sg4_transition_fp32(fused)"
-                : "onecat_comm_ll_ar_mhc_transition_fp32(fused)");
+      FuseW2Sg4 ? "onecat_comm_ll_ar_mhc_w2_sg4_transition_fp32(zb_reduce80)"
+                : "onecat_comm_ll_ar_mhc_transition_fp32(zb_reduce80)");
 }
 
 }  // namespace onecat::mla_detail

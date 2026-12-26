@@ -4,12 +4,49 @@
 
 use std::fmt::Write as _;
 
+use llguidance::api::TopLevelGrammar;
+use llguidance::toktrie::TokTrie;
+
 use super::tool_grammar::{
     ToolDefinition, ToolGrammarOptions, escape_lark_regex_literal, lark_literal,
 };
 use super::tool_grammar_xml::{XmlCallNeeds, XmlCallStyle, emit_tool_call_rules};
 
 const ATEM_PARAM_CLOSE: &str = "</atem:parameter>";
+
+/// Harmony markers spelled out, for vocabularies without the control tokens.
+const MUSE_MARKERS_TEXT: &str = r#"muse_start: "<|start|>assistant"
+muse_message: "<|message|>"
+muse_eom: "<|eom|>"
+muse_think_close[lazy]: /(.|\n)*<\|eom\|>/
+muse_commentary_close[lazy]: MUSE_COMMENTARY_END
+MUSE_COMMENTARY_END: /(?s:.*)<\|eom\|>/ & ~/(?s:.*)<atem:function_calls>(?s:.*)/
+"#;
+/// The same rules on the control tokens, which text rules and JSON strings never match.
+/// A thought may not spell out `<|eom|>` or `<|eot|>` either: the parser would end it there.
+const MUSE_MARKERS_TOKENS: &str = r#"muse_start: <|start|> "assistant"
+muse_message: <|message|>
+muse_eom: <|eom|>
+muse_think_close: MUSE_THOUGHT <|eom|>
+MUSE_THOUGHT: /(?s:.*)/ & ~/(?s:.*)<\|eo[mt]\|>(?s:.*)/
+muse_commentary_close: MUSE_COMMENTARY <|eom|>
+MUSE_COMMENTARY: MUSE_THOUGHT & ~/(?s:.*)<atem:function_calls>(?s:.*)/
+"#;
+
+/// Moves a Muse-Glimmer grammar onto the control tokens when the vocabulary has them.
+pub(super) fn use_control_tokens(grammar: &mut TopLevelGrammar, trie: &TokTrie) {
+    let known = |name| trie.get_special_token(name).is_some();
+    for g in &mut grammar.grammars {
+        if let Some(lark) = &mut g.lark_grammar
+            && let Some(rules) = lark.strip_suffix(MUSE_MARKERS_TEXT)
+            && ["<|start|>", "<|message|>", "<|eom|>"]
+                .into_iter()
+                .all(known)
+        {
+            *lark = format!("{rules}{MUSE_MARKERS_TOKENS}");
+        }
+    }
+}
 
 fn escape_xml_attr(s: &str) -> String {
     s.replace('&', "&amp;")
@@ -18,22 +55,15 @@ fn escape_xml_attr(s: &str) -> String {
         .replace('>', "&gt;")
 }
 
-/// Appends Muse-Glimmer Harmony optional `to=self<|message|>...<|eom|>` thinking + channel
+/// Appends Muse-Glimmer Harmony optional `to=self<|message|>...<|eom|>` thinking + `to=user`
 /// header rules for structured JSON outputs (`build_json_with_optional_thinking_lark`).
 pub(super) fn append_muse_harmony_json_rules(g: &mut String, schema_str: &str) {
-    let eom_esc = escape_lark_regex_literal("<|eom|>");
-    let _ = writeln!(g, "start: think_block? muse_chan_hdr? WS? body muse_end?");
+    g.push_str("start: muse_start? (think_block muse_start)? muse_user_hdr? WS? body muse_eom?\n");
     let _ = writeln!(g, "body: %json {schema_str}");
-    g.push_str(
-        "think_block: (\" to=self<|message|>\" | \"to=self<|message|>\" | \"<|start|>assistant to=self<|message|>\") muse_think_close WS?\n",
-    );
-    let _ = writeln!(g, "muse_think_close[lazy]: /(.|\\n)*{eom_esc}/");
-    g.push_str(
-        "muse_chan_hdr: (\"<|start|>assistant \")? (\" to=\" | \"to=\") MUSE_CHAN \"<|message|>\"\n",
-    );
-    g.push_str("MUSE_CHAN: /[A-Za-z0-9_.\\-]+/\n");
-    g.push_str("muse_end: \"<|eot|>\" | \"<|eom|>\"\n");
+    g.push_str("think_block: (\" to=self\" | \"to=self\") muse_message muse_think_close\n");
+    g.push_str("muse_user_hdr: (\" to=user\" | \"to=user\") muse_message\n");
     g.push_str("WS: /[ \\t\\r\\n]+/\n");
+    g.push_str(MUSE_MARKERS_TEXT);
 }
 
 /// Generates a Muse-Glimmer native Harmony + ATEM XML
@@ -46,37 +76,46 @@ pub(super) fn build_muse_glimmer_atem_lark(
 ) -> Result<String, String> {
     let mut g = String::new();
     let start_rhs = if opts.allow_optional_think {
-        "think_block? muse_chan_hdr? body muse_end?"
+        "muse_start? (think_block muse_start)? body muse_eom?"
     } else {
-        "muse_chan_hdr? body muse_end?"
+        "muse_start? body muse_eom?"
     };
     let _ = writeln!(g, "start: {start_rhs}");
 
     if require_call {
-        let invokes = if opts.parallel_tool_calls {
-            "fn_call (\"\\n\" fn_call)*"
+        // Every call is its own message, addressed to its tool. The model announces the calls
+        // in a commentary message first, which must not open a call the grammar cannot check.
+        g.push_str(if opts.parallel_tool_calls {
+            "body: (commentary muse_start)? fn_msg (muse_eom muse_start fn_msg)*\n"
         } else {
-            "fn_call"
-        };
-        let _ = writeln!(
-            g,
-            "body: {} {invokes} {}",
-            lark_literal("<atem:function_calls>\n"),
-            lark_literal("\n</atem:function_calls>")
-        );
+            "body: (commentary muse_start)? fn_msg\n"
+        });
+        g.push_str("commentary: \" to=commentary\" muse_message muse_commentary_close\n");
+        let msgs: Vec<String> = (0..tools.len()).map(|i| format!("msg_{i}")).collect();
+        let _ = writeln!(g, "fn_msg: {}", msgs.join(" | "));
+        for (i, tool) in tools.iter().enumerate() {
+            let _ = writeln!(
+                g,
+                "msg_{i}: {} muse_message {} call_{i} {}",
+                lark_literal(&format!(" to={}", tool.name)),
+                lark_literal("<atem:function_calls>\n"),
+                lark_literal("\n</atem:function_calls>")
+            );
+        }
     } else {
         let open_esc = escape_lark_regex_literal("<atem:function_calls>");
         let _ = writeln!(
             g,
-            "body: SAFE_TEXT? | prefix_to_atem \"\\n\" fn_call {}",
+            "body: muse_chan_hdr? (SAFE_TEXT? | prefix_to_atem \"\\n\" fn_call {})",
             lark_literal("\n</atem:function_calls>")
         );
         let _ = writeln!(g, "SAFE_TEXT: /(?s:.+)/ & ~/(?s:.*){open_esc}(?s:.*)/");
         let _ = writeln!(g, "prefix_to_atem[lazy]: /(.|\\n)*{open_esc}/");
+        g.push_str("muse_chan_hdr: \" to=\" MUSE_CHAN muse_message\n");
+        g.push_str("MUSE_CHAN: /[A-Za-z0-9_.\\-]+/\n");
+        let alts: Vec<String> = (0..tools.len()).map(|i| format!("call_{i}")).collect();
+        let _ = writeln!(g, "fn_call: {}", alts.join(" | "));
     }
-
-    let alts: Vec<String> = (0..tools.len()).map(|i| format!("call_{i}")).collect();
-    let _ = writeln!(g, "fn_call: {}", alts.join(" | "));
 
     let pclose_esc = escape_lark_regex_literal(ATEM_PARAM_CLOSE);
     let style = XmlCallStyle {
@@ -108,21 +147,13 @@ pub(super) fn build_muse_glimmer_atem_lark(
         g.push_str("atem_str_close[lazy]: ATEM_STRING_END\n");
         let _ = writeln!(
             g,
-            "ATEM_STRING_END: /(?s:.*){pclose_esc}/ & ~/(?s:.*)<\\/?atem:(parameter|invoke|function_calls)(?s:.*)/"
+            "ATEM_STRING_END: /(?s:.*){pclose_esc}/ & ~/(?s:.*)<(atem:parameter|\\/?atem:(invoke|function_calls))(?s:.*)/"
         );
     }
-    g.push_str(
-        "muse_chan_hdr: (\"<|start|>assistant \")? (\" to=\" | \"to=\") MUSE_CHAN \"<|message|>\"\n",
-    );
-    g.push_str("MUSE_CHAN: /[A-Za-z0-9_.\\-]+/\n");
-    g.push_str("muse_end: \"<|eot|>\" | \"<|eom|>\"\n");
     if opts.allow_optional_think {
-        let eom_esc = escape_lark_regex_literal("<|eom|>");
-        g.push_str(
-            "think_block: (\" to=self<|message|>\" | \"to=self<|message|>\" | \"<|start|>assistant to=self<|message|>\") muse_think_close\n",
-        );
-        let _ = writeln!(g, "muse_think_close[lazy]: /(.|\\n)*{eom_esc}/");
+        g.push_str("think_block: \" to=self\" muse_message muse_think_close\n");
     }
+    g.push_str(MUSE_MARKERS_TEXT);
     Ok(g)
 }
 
@@ -130,11 +161,66 @@ pub(super) fn build_muse_glimmer_atem_lark(
 mod tests {
     use serde_json::json;
 
+    use crate::grammar::tool_grammar::build_json_with_optional_thinking_lark;
     use crate::grammar::{
-        ToolChoice, ToolGrammarOptions, build_tool_lark, compile_tool_grammar,
-        extract_tool_definitions,
+        JsonSchemaCompiler, ResponseFormat, ToolChoice, ToolGrammarOptions, build_tool_lark,
+        compile_tool_grammar, extract_tool_definitions,
     };
+    use crate::grammar_tok::{build_parser_factory_from_vocab, unpack_bitmask_u32};
     use crate::parsers::{ParserFamily, parse_complete};
+
+    #[test]
+    fn muse_glimmer_messages_are_bound_to_their_recipient() {
+        let tools = ["ls", "pwd"].map(|name| {
+            json!({
+                "name": name,
+                "parameters": { "type": "object", "properties": {}, "additionalProperties": false }
+            })
+        });
+        let forced = |parallel_tool_calls| {
+            let opts = ToolGrammarOptions {
+                family: ParserFamily::MuseGlimmer,
+                parallel_tool_calls,
+                allow_optional_think: true,
+            };
+            compile_tool_grammar(Some(&tools), &ToolChoice::Required, opts)
+                .unwrap()
+                .unwrap()
+        };
+        let call = |to: &str, name: &str| {
+            format!(
+                " to={to}<|message|><atem:function_calls>\n<atem:invoke name=\"{name}\">\n</atem:invoke>\n</atem:function_calls>"
+            )
+        };
+        let one = call("ls", "ls");
+        let two = format!("{one}<|eom|><|start|>assistant{}", call("pwd", "pwd"));
+        let parsed = parse_complete(ParserFamily::MuseGlimmer, &two, false, true, true);
+        assert_eq!(parsed.tool_calls.len(), 2);
+        assert!(forced(true).validate(&two).is_ok());
+        assert!(forced(false).validate(&one).is_ok());
+        assert!(forced(false).validate(&two).is_err());
+        assert!(forced(true).validate(&call("pwd", "ls")).is_err());
+        let announced =
+            |text: &str| format!(" to=commentary<|message|>{text}<|eom|><|start|>assistant{one}");
+        assert!(forced(false).validate(&announced("Listing.")).is_ok());
+        assert!(
+            forced(false)
+                .validate(&announced("<atem:function_calls>"))
+                .is_err()
+        );
+
+        let grammar = build_json_with_optional_thinking_lark(
+            &json!({ "type": "object" }),
+            ParserFamily::MuseGlimmer,
+        );
+        let answer = JsonSchemaCompiler::compile(&ResponseFormat::Grammar { grammar })
+            .unwrap()
+            .unwrap();
+        let turn =
+            |to| format!(" to=self<|message|>hm<|eom|><|start|>assistant to={to}<|message|>{{}}");
+        assert!(answer.validate(&turn("user")).is_ok());
+        assert!(answer.validate(&turn("self")).is_err());
+    }
 
     #[test]
     fn muse_glimmer_required_and_named_tool_grammar_uses_atem_and_harmony() {
@@ -169,7 +255,7 @@ mod tests {
             lark.contains("<atem:invoke name=\\\"get_weather\\\">"),
             "{lark}"
         );
-        assert!(lark.contains("to=self<|message|>"), "{lark}");
+        assert!(lark.contains("to=self"), "{lark}");
         assert!(!lark.contains("<tool_call>"), "{lark}");
 
         let compiled = compile_tool_grammar(
@@ -193,5 +279,42 @@ mod tests {
             serde_json::from_str(&parsed.tool_calls[0].arguments).unwrap();
         assert_eq!(args["city"], "Tokyo");
         assert_eq!(args["include_idle"], true);
+    }
+
+    #[test]
+    fn muse_glimmer_required_tool_grammar_accepts_string_arguments() {
+        let vocab: Vec<String> = (0..128u8)
+            .map(|b| char::from(b).to_string())
+            .chain(["<eos>".to_string()])
+            .collect();
+        let factory = build_parser_factory_from_vocab(&vocab, &[128]).unwrap();
+        let tools = [json!({
+            "name": "get_weather",
+            "parameters": {
+                "type": "object",
+                "properties": { "city": { "type": "string" } },
+                "required": ["city"],
+                "additionalProperties": false
+            }
+        })];
+        let opts = ToolGrammarOptions::new(ParserFamily::MuseGlimmer);
+        let mask = compile_tool_grammar(Some(&tools), &ToolChoice::Required, opts)
+            .unwrap()
+            .unwrap()
+            .instantiate(&factory, vocab.len(), true, false)
+            .unwrap();
+        let allowed = |prefix: &str, id: usize| {
+            let words = mask.bitmask_for_prefix(prefix, vocab.len()).unwrap();
+            unpack_bitmask_u32(&words, vocab.len())[id] == 1
+        };
+        let call = " to=get_weather<|message|><atem:function_calls>\n<atem:invoke name=\"get_weather\">\n<atem:parameter name=\"city\">a<b</atem:parameter>\n</atem:invoke>\n</atem:function_calls>";
+        for (i, c) in call.char_indices() {
+            assert!(allowed(&call[..i], c as usize), "{:?}", &call[..=i]);
+        }
+        assert!(allowed(call, 128));
+        // A value still cannot close the call around it.
+        let prefix = format!("{}</atem:invok", &call[..call.find("a<b").unwrap()]);
+        assert!(allowed(&prefix, b'x' as usize));
+        assert!(!allowed(&prefix, b'e' as usize));
     }
 }

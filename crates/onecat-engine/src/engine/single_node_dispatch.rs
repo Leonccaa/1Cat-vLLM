@@ -516,6 +516,31 @@ const PACE_MIN_US: f64 = 1_500.0;
 const PACE_MAX_US: f64 = 50_000.0;
 const WORKER_IMMEDIATE_SPIN_US: u64 = 350;
 
+/// The three waits the pacer uses on its command channel. Tests script them, so that they can check which
+/// wait was taken without measuring wall-clock time.
+pub(super) trait PacedRecv<T> {
+    fn try_recv(&self) -> std::result::Result<T, std_mpsc::TryRecvError>;
+    fn recv_timeout(&self, wait: Duration) -> std::result::Result<T, std_mpsc::RecvTimeoutError>;
+    fn recv(&self) -> std::result::Result<T, std_mpsc::RecvError>;
+}
+
+impl<T> PacedRecv<T> for std_mpsc::Receiver<T> {
+    #[inline]
+    fn try_recv(&self) -> std::result::Result<T, std_mpsc::TryRecvError> {
+        std_mpsc::Receiver::try_recv(self)
+    }
+
+    #[inline]
+    fn recv_timeout(&self, wait: Duration) -> std::result::Result<T, std_mpsc::RecvTimeoutError> {
+        std_mpsc::Receiver::recv_timeout(self, wait)
+    }
+
+    #[inline]
+    fn recv(&self) -> std::result::Result<T, std_mpsc::RecvError> {
+        std_mpsc::Receiver::recv(self)
+    }
+}
+
 /// Predictive `recv_timeout` + bounded tail-spin pacer for steady-state speculative decode rounds.
 /// Sleeps in the OS kernel for ~93% of the expected round duration (waking immediately on early
 /// arrivals), then polls briefly across the predicted arrival window to eliminate dual-socket
@@ -548,7 +573,7 @@ impl RoundWakePacer {
 
     pub(super) fn recv_paced<T>(
         &self,
-        rx: &std_mpsc::Receiver<T>,
+        rx: &impl PacedRecv<T>,
         elapsed_us: u64,
         immediate_spin: bool,
     ) -> std::result::Result<T, std_mpsc::RecvError> {
@@ -580,7 +605,7 @@ impl RoundWakePacer {
 }
 
 fn spin_then_recv<T>(
-    rx: &std_mpsc::Receiver<T>,
+    rx: &impl PacedRecv<T>,
     spin_us: u64,
 ) -> std::result::Result<T, std_mpsc::RecvError> {
     let deadline = Instant::now() + Duration::from_micros(spin_us);
