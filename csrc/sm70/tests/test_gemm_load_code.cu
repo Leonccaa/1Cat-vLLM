@@ -90,6 +90,36 @@ int main(int argc, char**) {
   int calls = 0, failures = 0;
   double longest = 0.0;
   const auto began = Clock::now();
+  const auto product = [&](int m, int n, int k, bool to_fp32) {
+    OnecatGemmFp16Desc d{};
+    d.a = in;
+    d.b = in;
+    d.c = out;
+    d.m = m;
+    d.n = n;
+    d.k = k;
+    d.alpha = 1.0f;
+    d.accumulate_fp32 = true;
+    d.out_fp32 = to_fp32;
+    // The queue holds 1,021 calls: the next one waits for this GPU's own work,
+    // not for the other one.
+    if (++calls % 200 == 0) ST(onecat_stream_sync(here));
+    const auto t = Clock::now();
+    ST(onecat_gemm_fp16(sess[0], &d, here));
+    const double took = ms_since(t);
+    longest = took > longest ? took : longest;
+    if (took > 300.0) {
+      std::fprintf(stderr, "[FAIL] %d x %d x %d%s came back after %.0f ms\n", m,
+                   n, k, to_fp32 ? " to FP32" : "", took);
+      ++failures;
+    }
+  };
+  // Shapes like those of the models with an FP32 output (two have a smaller k
+  // to fit the buffers), ahead of the grid, which does not have them: {m, n, k}.
+  constexpr int kModelShapes[][3] = {{4096, 512, 5120}, {100, 512, 5120},
+                                     {70000, 1, 512},   {9, 129280, 256},
+                                     {9, 768, 4096},    {100, 4096, 16}};
+  for (const auto& s : kModelShapes) product(s[0], s[1], s[2], true);
   for (int kind = 0; kind < 12 * 2; ++kind) {
     constexpr int kWidths[] = {2048, 4096, 64,   128,  320,  640,
                                1024, 1280, 2560, 5120, 6656, 10240};
@@ -103,29 +133,7 @@ int main(int argc, char**) {
                      cols = static_cast<size_t>(n);
         if (rows * k * 2 > kIn || cols * k * 2 > kIn || rows * n * 4 > kOut)
           continue;
-        OnecatGemmFp16Desc d{};
-        d.a = in;
-        d.b = in;
-        d.c = out;
-        d.m = m;
-        d.n = n;
-        d.k = k;
-        d.alpha = 1.0f;
-        d.accumulate_fp32 = true;
-        d.out_fp32 = to_fp32;
-        // The queue holds 1,021 calls: the next one waits for this GPU's own
-        // work, not for the other one.
-        if (++calls % 200 == 0) ST(onecat_stream_sync(here));
-        const auto t = Clock::now();
-        ST(onecat_gemm_fp16(sess[0], &d, here));
-        const double took = ms_since(t);
-        longest = took > longest ? took : longest;
-        if (took > 300.0) {
-          std::fprintf(stderr,
-                       "[FAIL] %d x %d x %d%s came back after %.0f ms\n", m, n,
-                       k, to_fp32 ? " to FP32" : "", took);
-          ++failures;
-        }
+        product(m, n, k, to_fp32);
       }
     }
   }

@@ -423,16 +423,19 @@ extern "C" OnecatStatus onecat_gemm_fp16_load_code(OnecatSession sess,
   onecat::detail::ScopedDevice dev_guard(
       onecat::sm70::resolve_device(sess, stream));
   ONECAT_CUDA_CHECK(dev_guard.err);
-  // The first three load everything that a grid of 3,780 shapes from 9 x 8 x 64
-  // to 4,096 x 13,312 x 10,240 needs of cuBLAS 12.8. The others are for
-  // versions that choose differently.
+  // With an FP16 output the first three load everything that a grid of 3,780
+  // shapes from 9 x 8 x 64 to 4,096 x 13,312 x 10,240 needs of cuBLAS 12.8, the
+  // others up to the ninth are for versions that choose differently. An FP32
+  // output takes code of its own on Turing (the last one).
   struct Dims {
     int32_t m, n, k;
+    bool out_fp32 = false;
   };
   constexpr Dims kShapes[] = {
       {4096, 2048, 2048}, {4096, 256, 4096}, {9, 256, 4096},
       {9, 2048, 2048},    {17, 64, 1024},    {40, 320, 2560},
-      {100, 2048, 1024},  {300, 1024, 128},  {1025, 2048, 2560}};
+      {100, 2048, 1024},  {300, 1024, 128},  {1025, 2048, 2560},
+      {4096, 256, 2048, true}};
   constexpr size_t kIn = 4096u * 4096u * sizeof(half),
                    kOut = 4096u * 2048u * sizeof(half);
   void* room = nullptr;
@@ -451,6 +454,7 @@ extern "C" OnecatStatus onecat_gemm_fp16_load_code(OnecatSession sess,
     desc.k = d.k;
     desc.alpha = 1.0f;
     desc.accumulate_fp32 = true;
+    desc.out_fp32 = d.out_fp32;
     st = onecat_gemm_fp16(sess, &desc, stream);
   }
   const OnecatStatus done = onecat_stream_sync(stream);
