@@ -4,12 +4,45 @@
 
 use std::fmt::Write as _;
 
+use llguidance::api::TopLevelGrammar;
+use llguidance::toktrie::TokTrie;
+
 use super::tool_grammar::{
     ToolDefinition, ToolGrammarOptions, escape_lark_regex_literal, lark_literal,
 };
 use super::tool_grammar_xml::{XmlCallNeeds, XmlCallStyle, emit_tool_call_rules};
 
 const ATEM_PARAM_CLOSE: &str = "</atem:parameter>";
+
+/// Harmony markers spelled out, for vocabularies without the control tokens.
+const MUSE_MARKERS_TEXT: &str = r#"muse_start: "<|start|>assistant"
+muse_message: "<|message|>"
+muse_eom: "<|eom|>"
+muse_think_close[lazy]: /(.|\n)*<\|eom\|>/
+"#;
+/// The same rules on the control tokens, which text rules and JSON strings never match.
+/// A thought may not spell out `<|eom|>` or `<|eot|>` either: the parser would end it there.
+const MUSE_MARKERS_TOKENS: &str = r#"muse_start: <|start|> "assistant"
+muse_message: <|message|>
+muse_eom: <|eom|>
+muse_think_close: MUSE_THOUGHT <|eom|>
+MUSE_THOUGHT: /(?s:.*)/ & ~/(?s:.*)<\|eo[mt]\|>(?s:.*)/
+"#;
+
+/// Moves a Muse-Glimmer grammar onto the control tokens when the vocabulary has them.
+pub(super) fn use_control_tokens(grammar: &mut TopLevelGrammar, trie: &TokTrie) {
+    let known = |name| trie.get_special_token(name).is_some();
+    for g in &mut grammar.grammars {
+        if let Some(lark) = &mut g.lark_grammar
+            && let Some(rules) = lark.strip_suffix(MUSE_MARKERS_TEXT)
+            && ["<|start|>", "<|message|>", "<|eom|>"]
+                .into_iter()
+                .all(known)
+        {
+            *lark = format!("{rules}{MUSE_MARKERS_TOKENS}");
+        }
+    }
+}
 
 fn escape_xml_attr(s: &str) -> String {
     s.replace('&', "&amp;")
@@ -21,19 +54,15 @@ fn escape_xml_attr(s: &str) -> String {
 /// Appends Muse-Glimmer Harmony optional `to=self<|message|>...<|eom|>` thinking + channel
 /// header rules for structured JSON outputs (`build_json_with_optional_thinking_lark`).
 pub(super) fn append_muse_harmony_json_rules(g: &mut String, schema_str: &str) {
-    let eom_esc = escape_lark_regex_literal("<|eom|>");
-    let _ = writeln!(g, "start: think_block? muse_chan_hdr? WS? body muse_end?");
+    let _ = writeln!(g, "start: think_block? muse_chan_hdr? WS? body muse_eom?");
     let _ = writeln!(g, "body: %json {schema_str}");
     g.push_str(
-        "think_block: (\" to=self<|message|>\" | \"to=self<|message|>\" | \"<|start|>assistant to=self<|message|>\") muse_think_close WS?\n",
+        "think_block: muse_start? (\" to=self\" | \"to=self\") muse_message muse_think_close WS?\n",
     );
-    let _ = writeln!(g, "muse_think_close[lazy]: /(.|\\n)*{eom_esc}/");
-    g.push_str(
-        "muse_chan_hdr: (\"<|start|>assistant \")? (\" to=\" | \"to=\") MUSE_CHAN \"<|message|>\"\n",
-    );
+    g.push_str("muse_chan_hdr: muse_start? (\" to=\" | \"to=\") MUSE_CHAN muse_message\n");
     g.push_str("MUSE_CHAN: /[A-Za-z0-9_.\\-]+/\n");
-    g.push_str("muse_end: \"<|eot|>\" | \"<|eom|>\"\n");
     g.push_str("WS: /[ \\t\\r\\n]+/\n");
+    g.push_str(MUSE_MARKERS_TEXT);
 }
 
 /// Generates a Muse-Glimmer native Harmony + ATEM XML
@@ -46,9 +75,9 @@ pub(super) fn build_muse_glimmer_atem_lark(
 ) -> Result<String, String> {
     let mut g = String::new();
     let start_rhs = if opts.allow_optional_think {
-        "think_block? muse_chan_hdr? body muse_end?"
+        "think_block? muse_chan_hdr? body muse_eom?"
     } else {
-        "muse_chan_hdr? body muse_end?"
+        "muse_chan_hdr? body muse_eom?"
     };
     let _ = writeln!(g, "start: {start_rhs}");
 
@@ -111,18 +140,14 @@ pub(super) fn build_muse_glimmer_atem_lark(
             "ATEM_STRING_END: /(?s:.*){pclose_esc}/ & ~/(?s:.*)<\\/?atem:(parameter|invoke|function_calls)(?s:.*)/"
         );
     }
-    g.push_str(
-        "muse_chan_hdr: (\"<|start|>assistant \")? (\" to=\" | \"to=\") MUSE_CHAN \"<|message|>\"\n",
-    );
+    g.push_str("muse_chan_hdr: muse_start? (\" to=\" | \"to=\") MUSE_CHAN muse_message\n");
     g.push_str("MUSE_CHAN: /[A-Za-z0-9_.\\-]+/\n");
-    g.push_str("muse_end: \"<|eot|>\" | \"<|eom|>\"\n");
     if opts.allow_optional_think {
-        let eom_esc = escape_lark_regex_literal("<|eom|>");
         g.push_str(
-            "think_block: (\" to=self<|message|>\" | \"to=self<|message|>\" | \"<|start|>assistant to=self<|message|>\") muse_think_close\n",
+            "think_block: muse_start? (\" to=self\" | \"to=self\") muse_message muse_think_close\n",
         );
-        let _ = writeln!(g, "muse_think_close[lazy]: /(.|\\n)*{eom_esc}/");
     }
+    g.push_str(MUSE_MARKERS_TEXT);
     Ok(g)
 }
 
@@ -169,7 +194,7 @@ mod tests {
             lark.contains("<atem:invoke name=\\\"get_weather\\\">"),
             "{lark}"
         );
-        assert!(lark.contains("to=self<|message|>"), "{lark}");
+        assert!(lark.contains("to=self"), "{lark}");
         assert!(!lark.contains("<tool_call>"), "{lark}");
 
         let compiled = compile_tool_grammar(

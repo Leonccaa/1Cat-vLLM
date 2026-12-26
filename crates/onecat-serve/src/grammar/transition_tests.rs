@@ -133,3 +133,68 @@ fn invalid_active_prefix_never_reopens_sampling_and_can_rewind() {
     );
     assert_eq!(mask.allowed_token_bitmask("", 3), Some(vec![1]));
 }
+
+#[test]
+fn muse_glimmer_masks_follow_the_control_tokens() {
+    const CONTROL: [&str; 4] = ["<|start|>", "<|message|>", "<|eom|>", "<|eot|>"];
+    let [start, message, eom, eot] = [128, 129, 130, 131];
+    let mut words: Vec<Vec<u8>> = (0..128u8).map(|b| vec![b]).collect();
+    words.extend(CONTROL.map(|name| [b"\xff", name.as_bytes()].concat()));
+    let n = words.len();
+    let env = OnecatTokEnv::from_token_bytes(words, n, &[eot as u32]).unwrap();
+    let factory = ParserFactory::new_simple(&env.into_tok_env()).unwrap();
+
+    let format = json!({"type":"json_schema","schema":{
+        "type":"object","properties":{"a":{"type":"string"}},"required":["a"],"additionalProperties":false
+    }});
+    let answer = JsonSchemaCompiler::compile(&serde_json::from_value(format).unwrap())
+        .unwrap()
+        .unwrap()
+        .with_optional_thinking(ParserFamily::MuseGlimmer);
+    let tools = [json!({
+        "name":"ls","parameters":{"type":"object","properties":{},"additionalProperties":false}
+    })];
+    let opts = ToolGrammarOptions {
+        family: ParserFamily::MuseGlimmer,
+        parallel_tool_calls: false,
+        allow_optional_think: true,
+    };
+    let call = compile_tool_grammar(Some(&tools), &ToolChoice::Required, opts)
+        .unwrap()
+        .unwrap();
+    for (constraint, header, body) in [
+        // The string spells a marker in ordinary characters.
+        (answer, "assistant to=user", r#"{"a":"<|eom|>"}"#),
+        (
+            call,
+            "assistant to=ls",
+            "<atem:function_calls>\n<atem:invoke name=\"ls\">\n</atem:invoke>\n</atem:function_calls>",
+        ),
+    ] {
+        let mask = constraint.instantiate(&factory, n, true, false).unwrap();
+        let allowed = |text: &str| mask.allowed_token_bitmask(text, n).unwrap();
+        let mut text = String::new();
+        for (plain, control) in [
+            (" to=self", message),
+            ("<|eom|", eom),
+            ("", start),
+            (header, message),
+            (body, eot),
+        ] {
+            for c in plain.chars() {
+                let bits = allowed(&text);
+                assert!(bit_is_set(&bits, c as usize), "{text:?} {c:?}");
+                let control_allowed = (start..n).any(|id| bit_is_set(&bits, id));
+                assert!(plain != body || !control_allowed, "{text:?}");
+                mask.on_token_committed(c as i32);
+                text.push(c);
+            }
+            let bits = allowed(&text);
+            assert!(bit_is_set(&bits, control), "{text:?} {control}");
+            // In particular, a thought cannot spell out the marker that ends it.
+            assert!(!bit_is_set(&bits, b'>' as usize), "{text:?}");
+            mask.on_token_committed(control as i32);
+            text.push_str(CONTROL[control - start]);
+        }
+    }
+}
