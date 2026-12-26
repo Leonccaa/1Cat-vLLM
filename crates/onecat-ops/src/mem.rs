@@ -11,6 +11,13 @@ use std::ptr;
 use anyhow::{Context, Result, bail};
 use onecat_sys::{DeviceBuffer, Event, OnecatStream, PinnedRing, check, ffi};
 
+/// Size registered by onecat_pinned_alloc_prefault, including mmap padding.
+pub fn prefaulted_bytes(bytes: usize) -> usize {
+    // SAFETY: sysconf takes a scalar name and has no pointer arguments.
+    let page = unsafe { libc::sysconf(libc::_SC_PAGESIZE) } as usize;
+    bytes.next_multiple_of(page)
+}
+
 pub use crate::host::{
     HostMutPtr, HostPtr, MmapReadOnly, decode_fp8_row_lut, fadvise_dontneed, fadvise_willneed,
     prefetch_t0, set_thread_numa_interleave_all,

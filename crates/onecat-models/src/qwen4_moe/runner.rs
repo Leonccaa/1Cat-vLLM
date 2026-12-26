@@ -2,8 +2,7 @@
 // Copyright (c) 2025-2026 1CatAI and contributors
 // 1Cat-vLLM 2.0.0 — ModelRunner trait implementation for Qwen4MoeRank (safe Rust).
 
-use std::ffi::c_void;
-use std::sync::Arc;
+use std::{ffi::c_void, sync::Arc};
 
 use anyhow::Result;
 use onecat_ops::mem as ops_mem;
@@ -17,8 +16,7 @@ use crate::{
     GraphCaptureDims, ModelRunner, MtpRoundInput, MtpSyncInput, PrefillLaneRunner, StepInput,
 };
 
-use super::Qwen4MoeRank;
-use super::prefill_lane::Qwen4PrefillLaneRunner;
+use super::{Qwen4MoeRank, prefill_lane::Qwen4PrefillLaneRunner};
 
 impl ModelRunner for Qwen4MoeRank {
     fn prepare_step(
@@ -420,6 +418,9 @@ impl ModelRunner for Qwen4MoeRank {
         self.l1_hot_kv_blocks_impl()
     }
 
+    fn ram_stripe_layout(&self) -> Option<(usize, usize)> {
+        self.stripe_layout()
+    }
     fn active_kv_host_bytes(&self) -> usize {
         self.active_kv_host_bytes_impl()
     }

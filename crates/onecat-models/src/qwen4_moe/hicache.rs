@@ -129,46 +129,9 @@ impl Qwen4KvBlockHostLayout {
     }
 }
 
-#[inline]
-fn encode_ngram_ctx(ctx: [i64; 2]) -> [u8; PLE_NGRAM_SLOT_BYTES] {
-    let mut out = [0u8; PLE_NGRAM_SLOT_BYTES];
-    out[..8].copy_from_slice(&ctx[0].to_le_bytes());
-    out[8..16].copy_from_slice(&ctx[1].to_le_bytes());
-    out
-}
-
-#[inline]
-fn decode_ngram_ctx(bytes: &[u8]) -> Result<[i64; 2]> {
-    if bytes.len() < PLE_NGRAM_SLOT_BYTES {
-        bail!(
-            "Qwen4 PLE ngram_ctx host buffer too short: {} < {}",
-            bytes.len(),
-            PLE_NGRAM_SLOT_BYTES
-        );
-    }
-    let c0 = i64::from_le_bytes([
-        bytes[0], bytes[1], bytes[2], bytes[3], bytes[4], bytes[5], bytes[6], bytes[7],
-    ]);
-    let c1 = i64::from_le_bytes([
-        bytes[8], bytes[9], bytes[10], bytes[11], bytes[12], bytes[13], bytes[14], bytes[15],
-    ]);
-    Ok([c0, c1])
-}
-
-#[inline]
-fn write_ngram_ctx_to_host(dst_host_buf: HostMutPtr, byte_offset: usize, ctx: [i64; 2]) {
-    let encoded = encode_ngram_ctx(ctx);
-    dst_host_buf.byte_add(byte_offset).copy_from_slice(&encoded);
-}
-
-#[inline]
-fn read_ngram_ctx_from_host(src_host_buf: HostPtr, byte_offset: usize) -> Result<[i64; 2]> {
-    let raw = src_host_buf
-        .byte_add(byte_offset)
-        .read_slice::<u8>(PLE_NGRAM_SLOT_BYTES);
-    decode_ngram_ctx(raw)
-}
-
+#[path = "hicache_ple.rs"]
+mod ple;
+use ple::*;
 impl Qwen4MoeRank {
     fn state_rings(&self) -> impl Iterator<Item = &DeviceBuffer> {
         self.shared
@@ -216,9 +179,29 @@ impl Qwen4MoeRank {
         0
     }
 
+    pub(super) fn stripe_layout(&self) -> Option<(usize, usize)> {
+        let tier = self.shared.tiered_kv.as_ref()?;
+        if !tier.striped_history {
+            return None;
+        }
+        let draft = self.shared.mtp.as_ref()?.tiered_kv.as_ref()?;
+        Some((
+            tier.host_bytes_per_virtual_block() + draft.host_bytes_per_virtual_block(),
+            self.kv_block_host_layout().qsa_idx_bytes,
+        ))
+    }
+
     pub(super) fn active_kv_host_bytes_impl(&self) -> usize {
         let sh = &self.shared;
         let draft = sh.mtp.as_ref().and_then(|m| m.tiered_kv.as_ref());
+        if sh.tiered_kv.as_ref().is_some_and(|t| t.striped_history) {
+            return sh
+                .tiered_kv
+                .iter()
+                .chain(draft)
+                .map(TieredKvShared::registered_bytes)
+                .sum();
+        }
         sh.tiered_kv
             .iter()
             .chain(draft)
@@ -253,9 +236,25 @@ impl Qwen4MoeRank {
         )
     }
 
-    #[inline]
     pub(super) fn kv_host_bytes_per_block_impl(&self) -> usize {
         self.kv_block_host_layout().total_bytes
+    }
+
+    // A striped slot starts at this block's index. Both owners' index
+    // rows precede one local body. Only the owner copies the actual KV.
+    fn history_offsets(&self, layout: &mut Qwen4KvBlockHostLayout, draft: bool) -> Result<usize> {
+        let sh = &self.shared;
+        let Some(tier) = sh.tiered_kv.as_ref().filter(|t| t.striped_history) else {
+            return Ok(0);
+        };
+        anyhow::ensure!(
+            draft && tier.is_overflow_active(),
+            "striped history needs active RAM"
+        );
+        let body = (sh.kv_arena.dcp_size - sh.kv_arena.dcp_rank) * layout.qsa_idx_bytes;
+        layout.qsa_idx_offset = 0;
+        layout.draft_kv_offset = body + tier.host_bytes_per_virtual_block();
+        Ok(body)
     }
 
     fn validate_kv_block_qsa(
@@ -295,8 +294,9 @@ impl Qwen4MoeRank {
             return Ok(0);
         }
         let sh = &self.shared;
-        let layout = self.kv_block_host_layout();
+        let mut layout = self.kv_block_host_layout();
         let draft = self.active_draft_kv();
+        let body = self.history_offsets(&mut layout, draft.is_some())?;
         let mut total_bytes = 0usize;
         if let Some(ref tkv) = sh.tiered_kv
             && tkv.is_overflow_active()
@@ -312,7 +312,8 @@ impl Qwen4MoeRank {
                 if dst_host_buf.is_null() {
                     bail!("Qwen4MoeRank::evict_kv_blocks_batch: dst_host_buf is null");
                 }
-                total_bytes += tkv.copy_virtual_block_host_to_prefix(block_id, dst_host_buf)?;
+                total_bytes +=
+                    tkv.copy_virtual_block_host_to_prefix(block_id, dst_host_buf.byte_add(body))?;
                 if let Some((tier, _)) = draft {
                     total_bytes += tier.copy_virtual_block_host_to_prefix(
                         block_id,
@@ -399,8 +400,9 @@ impl Qwen4MoeRank {
             return Ok(0);
         }
         let sh = &self.shared;
-        let layout = self.kv_block_host_layout();
+        let mut layout = self.kv_block_host_layout();
         let draft = self.active_draft_kv();
+        let body = self.history_offsets(&mut layout, draft.is_some())?;
         let mut total_bytes = 0usize;
         if let Some(ref tkv) = sh.tiered_kv
             && tkv.is_overflow_active()
@@ -416,7 +418,8 @@ impl Qwen4MoeRank {
                 if src_host_buf.is_null() {
                     bail!("Qwen4MoeRank::prefetch_kv_blocks_batch: src_host_buf is null");
                 }
-                total_bytes += tkv.copy_prefix_to_virtual_block_host(src_host_buf, block_id)?;
+                total_bytes +=
+                    tkv.copy_prefix_to_virtual_block_host(src_host_buf.byte_add(body), block_id)?;
                 if let Some((tier, _)) = draft {
                     total_bytes += tier.copy_prefix_to_virtual_block_host(
                         src_host_buf.byte_add(layout.draft_kv_offset),

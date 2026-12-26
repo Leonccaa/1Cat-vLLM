@@ -157,6 +157,11 @@ pub trait ModelRunner: Send {
     /// Cap sparse prefill splits by the common L1 budget, measured in virtual blocks.
     fn limit_tiered_prefill(&mut self, _blocks: usize) {}
 
+    /// Local KV bytes and per-block index bytes in a shared history row.
+    fn ram_stripe_layout(&self) -> Option<(usize, usize)> {
+        None
+    }
+
     /// Pinned RAM already allocated to the active KV pool on this rank.
     fn active_kv_host_bytes(&self) -> usize {
         0

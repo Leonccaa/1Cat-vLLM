@@ -168,8 +168,7 @@ pub(super) enum WorkerCmd {
         reply_tx: CreateLaneReplyTx,
     },
     SetMainRestrictedPartition(Option<SmPartition>),
-    /// Explicitly syncs every rank's whole-GPU `primary` stream before Mini-PD transitions into
-    /// `Restricted`/`Full` lane execution so overlapped GPU work never violates SM disjointness.
+    /// Sync primary streams before switching Mini-PD partitions.
     /// Apply queued releases before a lane can reset a recycled logical slot.
     DrainPrimary(Vec<i32>),
     /// Synchronizes `TieredKvShared` generations and overflow state across all ranks in TP lockstep
@@ -190,6 +189,7 @@ pub(super) enum WorkerCmd {
         use_restricted_stream: bool,
     },
     EmbedChunk {
+        tiered: Option<(Vec<(i32, u64)>, bool)>,
         step: Arc<StepInput>,
         hicache_evict_ops: Vec<HiCacheEvictOp>,
     },
@@ -415,6 +415,7 @@ pub(crate) enum ControlCmd {
 }
 
 pub(super) struct RankInitReport {
+    pub(super) ram_rows: usize,
     pub(super) accel: Option<onecat_plan::AccelerationProfile>,
     pub(super) rank: usize,
     pub(super) timings: LoadTimings,

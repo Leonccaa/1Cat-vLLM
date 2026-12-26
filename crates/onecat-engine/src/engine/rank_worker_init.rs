@@ -467,6 +467,9 @@ pub(super) fn rank_worker_init(ctx: &RankCtx) -> Result<(ActiveRankState, RankIn
             &ctx.model_cfg,
             runner.as_mut(),
             stream,
+            hicache_host
+                .as_ref()
+                .and_then(|h| h.stripes.as_ref().map(|s| s.pool.clone())),
         )?;
         let sampler_bufs = SamplerBuffers::alloc(
             &ctx.sess,
@@ -514,6 +517,11 @@ pub(super) fn rank_worker_init(ctx: &RankCtx) -> Result<(ActiveRankState, RankIn
         sampler_bufs,
         max_batch,
     ) = init_res?;
+    // The state slab retains its segment layout even if spill is disabled below.
+    let ram_rows = hicache_host
+        .as_ref()
+        .and_then(|h| h.stripes.as_ref())
+        .map_or(0, |s| s.rows);
     let mut usable_kv_blocks = runner.usable_kv_blocks();
     if ctx.plan.host_kv.active_sparse_enabled() {
         let (hot, usable, spill) = ctx
@@ -699,7 +707,11 @@ pub(super) fn rank_worker_init(ctx: &RankCtx) -> Result<(ActiveRankState, RankIn
         num_gdn_prefix_slots: runner.num_gdn_prefix_slots(),
         gdn_prefix_slot_start: runner.gdn_prefix_slot_start(),
         graph_max_kv_len: runner.graph_max_kv_len(),
-        kv_host_bytes_per_block: runner.kv_host_bytes_per_block(),
+        kv_host_bytes_per_block: hicache_host
+            .as_ref()
+            .and_then(|h| h.stripes.as_ref())
+            .map_or_else(|| runner.kv_host_bytes_per_block(), |s| s.charge()),
+        ram_rows,
         hicache_snapshot_slots: hicache_host.as_ref().map_or(0, |h| h.max_gdn_host_bufs),
         prefix_hicache_bytes_per_rank: hicache_host.as_ref().map_or(0, |h| h.budget_bytes),
         l2_state_slots: state_slab.as_ref().map_or(0, HostStateSlab::max_slots),

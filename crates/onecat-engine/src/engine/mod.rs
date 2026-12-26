@@ -344,7 +344,8 @@ impl OnecatEngine {
             .min()
             .unwrap_or(plan.max_concurrency);
         let min_of = |f: fn(&RankInitReport) -> usize| reports.iter().map(f).min().unwrap_or(0);
-        let prefix_hicache_bytes = min_of(|r| r.prefix_hicache_bytes_per_rank);
+        let (prefix_hicache_bytes, l2_state_slots, ram_rows) =
+            RankInitReport::prefix_budget(&reports);
         let num_gdn_prefix_slots = min_of(|r| r.num_gdn_prefix_slots);
         let gdn_prefix_slot_start = reports
             .first()
@@ -356,7 +357,7 @@ impl OnecatEngine {
             .unwrap_or(0);
         let kv_host_bytes_per_block = min_of(|r| r.kv_host_bytes_per_block);
         let hicache_snapshot_slots = min_of(|r| r.hicache_snapshot_slots);
-        let l2_state_slots = min_of(|r| r.l2_state_slots);
+
         let _supports_embeddings = reports.iter().all(|r| r.supports_embeddings);
         let has_vision_tower = reports.iter().all(|r| r.has_vision_tower);
 
@@ -381,6 +382,7 @@ impl OnecatEngine {
             limiting_rank,
             usable_gdn_slots,
             num_gdn_prefix_slots,
+            l2_state_slots,
         );
         print_ready_and_kv_banner(&startup, &config, &model_cfg, &plan);
 
@@ -445,6 +447,7 @@ impl OnecatEngine {
                 hicache_snapshot_slots,
             )
             .with_l2_state_cache(l2_state_slots)
+            .with_ram_stripes(ram_rows, hicache_snapshot_slots + 2)
             .with_mtp_prefix_next(model_cfg.family.uses_shifted_mtp_prefix(Some(&plan.accel)))
             .with_decode_frontier_checkpoints(decode_frontier)
             .with_captured_spec_ks(captured_spec_ks);

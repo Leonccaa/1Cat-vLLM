@@ -252,10 +252,17 @@ pub(super) fn execute_state_slab_to_hicache_handoff_lockstep(
     st: &mut ActiveRankState,
     evict_ops: &[HiCacheEvictOp],
 ) -> Result<()> {
-    if !evict_ops.iter().any(|op| op.src_state_slab_slot.is_some()) {
+    if !evict_ops.iter().any(|op| {
+        op.src_state_slab_slot.is_some()
+            || (op.is_drop()
+                && st
+                    .hicache_host
+                    .as_ref()
+                    .is_some_and(|hc| hc.stripes.is_some()))
+    }) {
         return Ok(());
     }
-    let (Some(hc), Some(slab)) = (&mut st.hicache_host, &st.state_slab) else {
+    let (Some(hc), Some(slab)) = (&mut st.hicache_host, &mut st.state_slab) else {
         return Ok(());
     };
     // All ranks decide from the batch, not from their local free list. A single

@@ -112,12 +112,17 @@ impl L2BlockEntry {
     }
 }
 
+#[path = "stripes.rs"]
+mod stripes;
+use stripes::Stripes;
+pub use stripes::{DROP_HISTORY_SEGMENT, DROP_PRIVATE_SEGMENT, Segments};
 /// Bounded CPU host-memory L2 KV + hybrid GDN snapshot cache with O(1) generation-tracked LRU.
 #[derive(Debug)]
 pub struct L2HostHiCache {
     max_bytes: usize,
     bytes_per_block: usize,
     max_slots: usize,
+    stripes: Option<Stripes>,
     dcp_size: usize,
     next_slot_id: usize,
     free_slots: VecDeque<usize>,
@@ -150,6 +155,7 @@ impl L2HostHiCache {
             max_bytes,
             bytes_per_block: bpb,
             max_slots,
+            stripes: None,
             dcp_size: 1,
             next_slot_id: 0,
             free_slots: VecDeque::new(),
@@ -379,7 +385,7 @@ impl L2HostHiCache {
                 entry.last_tick = tick;
                 if needs_gdn_dma {
                     entry.gdn_snapshot_slot = gdn_snapshot_slot;
-                    if l1_block_id != HICACHE_SKIP_KV_EVICT_L1_BLOCK {
+                    if self.stripes.is_none() && l1_block_id != HICACHE_SKIP_KV_EVICT_L1_BLOCK {
                         entry.dcp_shard = dcp_shard;
                     }
                 }
@@ -407,7 +413,11 @@ impl L2HostHiCache {
                 self.l2_evict_writes += 1;
                 return Some(HiCacheEvictOp {
                     block_hash,
-                    l1_block_id,
+                    l1_block_id: if self.stripes.is_some() {
+                        HICACHE_SKIP_KV_EVICT_L1_BLOCK
+                    } else {
+                        l1_block_id
+                    },
                     l2_slot_id: slot_id,
                     gdn_snapshot_slot,
                     src_state_slab_slot: None,
@@ -416,12 +426,21 @@ impl L2HostHiCache {
             return None;
         }
 
-        if !self.ensure_byte_budget(needed_bytes, None) {
+        if (!self.striped() || gdn_bytes != 0) && !self.ensure_byte_budget(needed_bytes, None) {
             return None;
         }
-        let slot_id = self.alloc_slot()?;
+        let slot_id = self.alloc_slot(dcp_shard as usize)?;
+        if let Some(s) = &mut self.stripes {
+            s.keys[slot_id] = Some(block_hash);
+        }
         let gen_id = self.bump_gen();
         let tick = self.bump_tick();
+        let (gdn_snapshot_slot, gdn_payload) =
+            if self.stripes.is_some() && gdn_snapshot_slot.is_some() && !self.reserve_snapshot() {
+                (None, None)
+            } else {
+                (gdn_snapshot_slot, gdn_payload)
+            };
         let has_gdn = gdn_snapshot_slot.is_some() || gdn_payload.is_some();
         self.entries.insert(
             block_hash,
@@ -467,6 +486,13 @@ impl L2HostHiCache {
         else {
             return false;
         };
+        if self
+            .stripes
+            .as_ref()
+            .is_some_and(|s| s.incomplete.contains(&block_hash))
+        {
+            return false;
+        }
         if !had_gdn && !self.reserve_snapshot() {
             return false;
         }
@@ -576,6 +602,9 @@ impl L2HostHiCache {
 
     /// Drains host GDN snapshot drop directives emitted by [`Self::trim_snapshots`].
     pub fn take_pending_gdn_drops(&mut self) -> Vec<HiCacheEvictOp> {
+        if let Some(s) = &mut self.stripes {
+            s.finish_batch();
+        }
         std::mem::take(&mut self.pending_gdn_drops)
     }
 
@@ -588,7 +617,12 @@ impl L2HostHiCache {
         }
         self.l2_bytes_used = self.l2_bytes_used.saturating_sub(removed.total_bytes());
         self.kv_payloads.remove(&removed.slot_id);
-        self.free_slots.push_back(removed.slot_id);
+        if let Some(s) = &mut self.stripes {
+            s.keys[removed.slot_id] = None;
+            s.free[removed.dcp_shard as usize].push(removed.slot_id);
+        } else {
+            self.free_slots.push_back(removed.slot_id);
+        }
         Some(removed.slot_id)
     }
 
@@ -619,21 +653,6 @@ impl L2HostHiCache {
             .collect()
     }
 
-    fn alloc_slot(&mut self) -> Option<usize> {
-        if let Some(slot) = self.free_slots.pop_front() {
-            return Some(slot);
-        }
-        if self.next_slot_id < self.max_slots {
-            let slot = self.next_slot_id;
-            self.next_slot_id += 1;
-            return Some(slot);
-        }
-        if self.evict_one_lru(None) {
-            return self.free_slots.pop_front();
-        }
-        None
-    }
-
     fn ensure_byte_budget(&mut self, additional_bytes: usize, protect_hash: Option<u64>) -> bool {
         if additional_bytes == 0 {
             return true;
@@ -650,7 +669,12 @@ impl L2HostHiCache {
     }
 
     fn evict_one_lru(&mut self, protect_hash: Option<u64>) -> bool {
+        self.evict_for(protect_hash, None)
+    }
+
+    fn evict_for(&mut self, protect_hash: Option<u64>, owner: Option<usize>) -> bool {
         let max_pops = self.lru_queue.len();
+        let mut skipped = 0;
         for _ in 0..max_pops {
             let Some((hash, gen_id)) = self.lru_queue.pop_front() else {
                 break;
@@ -661,11 +685,19 @@ impl L2HostHiCache {
             if entry.generation != gen_id {
                 continue;
             }
-            if protect_hash == Some(hash) || entry.in_flight_pins > 0 {
+            if protect_hash == Some(hash)
+                || entry.in_flight_pins > 0
+                || owner.is_some_and(|o| o != entry.dcp_shard as usize)
+            {
+                skipped += 1;
                 self.lru_queue.push_back((hash, gen_id));
                 continue;
             }
             if self.remove(hash).is_some() {
+                // Keep the other shard's oldest entry at the front.
+                if owner.is_some() {
+                    self.lru_queue.rotate_right(skipped);
+                }
                 self.l2_evictions += 1;
                 return true;
             }
@@ -674,10 +706,23 @@ impl L2HostHiCache {
     }
 
     fn record_new_gdn_snapshot(&mut self, block_hash: u64) {
+        if let Some(s) = &self.stripes
+            && !self.gdn_snapshot_order.is_empty()
+        {
+            assert!(s.budget.take());
+        }
         self.gdn_snapshot_order.push_back(block_hash);
     }
 
     fn reserve_snapshot(&mut self) -> bool {
+        if let Some(s) = &self.stripes
+            && s.budget.0.load(std::sync::atomic::Ordering::Relaxed) == 0
+            && !self.gdn_snapshot_order.is_empty()
+        {
+            let before = self.gdn_snapshot_order.len();
+            self.trim_snapshots(before - 1);
+            return self.gdn_snapshot_order.len() < before;
+        }
         if self.max_gdn_snapshots == 0 {
             return true;
         }
@@ -714,6 +759,11 @@ impl L2HostHiCache {
     }
 
     fn drop_snapshot(&mut self, block_hash: u64, slot_id: usize) {
+        if let Some(s) = &self.stripes
+            && !self.gdn_snapshot_order.is_empty()
+        {
+            s.budget.give();
+        }
         self.pending_gdn_drops.push(HiCacheEvictOp {
             block_hash,
             l1_block_id: HICACHE_DROP_GDN_ONLY_L1_BLOCK,

@@ -669,6 +669,15 @@ impl ContinuousScheduler {
     }
 
     #[inline]
+    pub(crate) fn with_ram_stripes(mut self, rows: usize, segments: usize) -> Self {
+        if rows > 0
+            && let Some(b) = self.kv_pool.stripe_history(rows, segments)
+            && let Some(s) = &mut self.l2_state_cache
+        {
+            s.share_segments(b);
+        }
+        self
+    }
     pub fn l2_state_metrics(&self) -> L2StateMetrics {
         self.l2_state_cache
             .as_ref()

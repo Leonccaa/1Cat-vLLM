@@ -364,12 +364,18 @@ pub(super) fn rank_worker_main(
             WorkerCmd::EmbedChunk {
                 step,
                 hicache_evict_ops,
+                tiered,
             } => {
                 let stream = select_stream(main_restricted.as_ref(), &mut last_restricted, false);
                 let res = match active.as_mut() {
-                    Some(st) => {
-                        execute_rank_embed_chunk(&ctx, st, &step, &hicache_evict_ops, stream)
-                    }
+                    Some(st) => execute_rank_embed_chunk(
+                        &ctx,
+                        st,
+                        &step,
+                        &hicache_evict_ops,
+                        tiered,
+                        stream,
+                    ),
                     None => Err(anyhow::anyhow!("rank {} worker is sleeping", ctx.rank)),
                 };
                 if send_worker_res(&ctx, &done_tx, res) {
@@ -391,24 +397,9 @@ fn send_worker_res(
     tx.send(res).is_err()
 }
 
-fn execute_rank_embed_chunk(
-    ctx: &RankCtx,
-    st: &mut ActiveRankState,
-    step: &StepInput,
-    hicache_evict_ops: &[HiCacheEvictOp],
-    stream: OnecatStream,
-) -> Result<WorkerResult> {
-    if st.overlap.in_flight_slot.is_some() {
-        st.overlap.drain_streams(stream)?;
-    }
-    execute_state_slab_to_hicache_handoff_lockstep(ctx, st, hicache_evict_ops)?;
-    execute_hicache_evicts_lockstep(ctx, st, hicache_evict_ops, stream)?;
-    let hidden = st
-        .runner
-        .embed_step(&ctx.sess, ctx.comm.as_ref(), step, stream)?;
-    stream_sync(stream)?;
-    Ok(WorkerResult::EmbedHidden(hidden))
-}
+#[path = "rank_embed.rs"]
+mod embed;
+use embed::execute_rank_embed_chunk;
 
 fn execute_rank_mtp_round(
     ctx: &RankCtx,

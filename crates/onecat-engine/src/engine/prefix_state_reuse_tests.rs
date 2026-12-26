@@ -197,7 +197,7 @@ impl StatefulModel {
             }
         }
         for op in &step.hicache_evict_ops {
-            if op.l1_block_id < onecat_kv::HICACHE_DROP_GDN_ONLY_L1_BLOCK {
+            if !op.is_drop() && op.l1_block_id != onecat_kv::HICACHE_SKIP_KV_EVICT_L1_BLOCK {
                 self.host_blocks
                     .insert(op.l2_slot_id, (op.l1_block_id, op.block_hash));
             }

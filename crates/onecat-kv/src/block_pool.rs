@@ -132,7 +132,7 @@ impl PagedKvPool {
         if dcp_size == self.dcp_size {
             return self;
         }
-        let per_shard_cap = div_ceil(self.free_unhashed_count, dcp_size);
+        let per_shard_cap = self.free_unhashed_count.div_ceil(dcp_size);
         let mut shards: Vec<VecDeque<i32>> = (0..dcp_size)
             .map(|_| VecDeque::with_capacity(per_shard_cap))
             .collect();
@@ -220,6 +220,7 @@ impl PagedKvPool {
                 && let Some(ref mut l2) = self.hicache
                 && let Some(op) = l2.record_evict(ev_hash, phys_id as usize, None, None)
             {
+                self.overflow_mode_latched |= l2.striped();
                 self.pending_evict_ops.push(op);
             }
             let blk = &mut self.blocks[phys_id as usize];
@@ -228,7 +229,7 @@ impl PagedKvPool {
             blk.tier = BlockTierState::L2HostOnly;
             self.push_free_unhashed(phys_id);
         }
-        if allow_l2_offload && self.hicache.is_some() {
+        if allow_l2_offload && self.can_attach_state(&evicted.hashes) {
             match state {
                 HybridStateKind::GdnSlot(slot) if *slot >= 0 => {
                     self.attach_evicted_gdn_snapshot(block_hash, *slot as usize, None);
@@ -576,7 +577,7 @@ impl PagedKvPool {
             return false;
         };
         let target_len = seq.committed_len + num_new_tokens;
-        let needed_blocks = div_ceil(target_len, self.block_size);
+        let needed_blocks = target_len.div_ceil(self.block_size);
         let extra = needed_blocks.saturating_sub(seq.block_table.len());
         extra <= self.free_blocks()
     }
@@ -594,7 +595,9 @@ impl PagedKvPool {
             bail!("unknown sequence {seq_id} in PagedKvPool");
         };
         let end_pos = start_pos + count;
-        let extra = div_ceil(end_pos, self.block_size).saturating_sub(current_blocks);
+        let extra = end_pos
+            .div_ceil(self.block_size)
+            .saturating_sub(current_blocks);
         let mut new_blocks = Vec::with_capacity(extra);
         for offset in 0..extra {
             match self.alloc_block_for_logical(current_blocks + offset) {
@@ -640,7 +643,7 @@ impl PagedKvPool {
             }
             let min_locked_len = seq.hashed_blocks * self.block_size;
             let clamped_len = new_len.max(min_locked_len);
-            let needed_blocks = div_ceil(clamped_len, self.block_size).max(seq.hashed_blocks);
+            let needed_blocks = clamped_len.div_ceil(self.block_size).max(seq.hashed_blocks);
             if seq.block_table.len() > needed_blocks {
                 freed_blocks.extend(seq.block_table.drain(needed_blocks..));
             }
@@ -798,17 +801,9 @@ impl PagedKvPool {
     }
 
     fn evict_one_radix_to_unhashed(&mut self) -> bool {
-        let evicted = self.radix.evict_blocks(1);
-        let Some(&id) = evicted.block_ids.first() else {
+        let Some(id) = self.pop_radix_leaf() else {
             return false;
         };
-        if let Some(&ev_hash) = evicted.hashes.first()
-            && let Some(ref mut l2) = self.hicache
-            && let Some(op) = l2.record_evict(ev_hash, id as usize, None, None)
-        {
-            self.pending_evict_ops.push(op);
-        }
-        self.evicted_hashes.extend(evicted.hashes);
         let blk = &mut self.blocks[id as usize];
         debug_assert!(blk.ref_count == 0 && blk.in_radix);
         blk.in_radix = false;
@@ -933,11 +928,6 @@ impl PagedKvPool {
             self.maybe_reset_overflow_latch();
         }
     }
-}
-
-#[inline]
-fn div_ceil(a: usize, b: usize) -> usize {
-    if a == 0 { 0 } else { a.div_ceil(b) }
 }
 
 #[cfg(test)]

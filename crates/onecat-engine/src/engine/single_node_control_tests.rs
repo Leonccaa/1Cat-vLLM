@@ -603,3 +603,23 @@ fn p0_8_overlap_lookahead_eos_requeues_released_gdn_slots_to_next_step() {
         "released GDN slot 0 from lookahead EOS must be requeued to the next WorkerCmd::Step"
     );
 }
+
+#[test]
+fn mixed_draft_layouts_disable_prefix_copies_at_boot_and_wake() {
+    use super::super::types::RankInitReport;
+    use super::tests::mock_wake_report;
+    let mut reports = [mock_wake_report(0), mock_wake_report(1)];
+    for r in &mut reports {
+        r.l2_state_slots = 8;
+    }
+    reports[0].prefix_hicache_bytes_per_rank = 120;
+    reports[1].prefix_hicache_bytes_per_rank = 80;
+    assert_eq!(RankInitReport::prefix_budget(&reports), (80, 8, 0));
+    reports[0].ram_rows = 253;
+    assert_eq!(RankInitReport::prefix_budget(&reports), (0, 0, 0));
+    reports[0].prefix_hicache_bytes_per_rank = 0;
+    assert_eq!(RankInitReport::prefix_budget(&reports), (0, 0, 0));
+    reports[0].prefix_hicache_bytes_per_rank = 120;
+    reports[1].ram_rows = 253;
+    assert_eq!(RankInitReport::prefix_budget(&reports), (80, 8, 253));
+}

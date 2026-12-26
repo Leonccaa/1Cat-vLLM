@@ -89,6 +89,7 @@ struct TieredKvHostState {
 /// Active Sparse Host KV overflow. Lives inside model `Arc<*Shared>` so Main Path and
 /// Same-GPU Mini-PD Prefill Lane share the exact same host pages and hot directory cleanly.
 pub struct TieredKvShared {
+    pub(crate) striped_history: bool,
     num_layers: usize,
     total_virtual_blocks: usize,
     l1_hot_virtual_blocks: usize,
@@ -294,6 +295,7 @@ impl TieredKvShared {
             dcp_size,
             dcp_rank,
             host_layers,
+            striped_history: false,
             dir_layers,
             d_generations,
             d_lane_boundary,
@@ -387,6 +389,10 @@ impl TieredKvShared {
     #[inline]
     pub fn host_bytes_per_virtual_block(&self) -> usize {
         self.num_layers * self.compact_page_bytes
+    }
+
+    pub(crate) fn registered_bytes(&self) -> usize {
+        self.num_layers * ops_mem::prefaulted_bytes(self.host_pages * self.compact_page_bytes)
     }
 
     pub(crate) fn host_bytes(&self) -> usize {

@@ -385,12 +385,12 @@ pub(super) fn apply_wake_reports(
     let gdn_pfx = min_of(|r| r.num_gdn_prefix_slots);
     let kv_host_bpb = min_of(|r| r.kv_host_bytes_per_block);
     let hicache_snapshot_slots = min_of(|r| r.hicache_snapshot_slots);
-    let l2_state_slots = min_of(|r| r.l2_state_slots);
+
     let captured_spec_ks = intersect_captured_spec_ks(reports, active_mtp);
     let uses_ngram = r0.accel.as_ref().map_or(sched_cfg.uses_ngram_drafter, |a| {
         a.spec.policy == SpecAccelPolicy::NgramLookup && a.spec.active
     });
-    let prefix_hicache_bytes = min_of(|r| r.prefix_hicache_bytes_per_rank);
+    let (prefix_hicache_bytes, l2_state_slots, ram_rows) = RankInitReport::prefix_budget(reports);
     let split_saves = reports
         .iter()
         .filter_map(|r| r.max_rows_after_saved_state)
@@ -415,6 +415,7 @@ pub(super) fn apply_wake_reports(
         )
         .with_split_saves(split_saves)
         .with_l2_state_cache(l2_state_slots)
+        .with_ram_stripes(ram_rows, hicache_snapshot_slots + 2)
         .with_ngram_prefix_seed(uses_ngram && active_mtp > 0)
         .with_mtp_prefix_next(
             sched_cfg
@@ -492,9 +493,13 @@ pub(super) fn execute_embed_request(
                     rope_pos_deltas: Vec::new(),
                 });
                 let evict_ops = std::mem::take(&mut first_evict_ops);
+                let tiered = (start == 0)
+                    .then(|| scheduler.kv_pool.embed_history_updates())
+                    .flatten();
                 for tx in worker_txs {
                     if tx
                         .send(WorkerCmd::EmbedChunk {
+                            tiered: tiered.clone(),
                             step: Arc::clone(&step),
                             hicache_evict_ops: evict_ops.clone(),
                         })

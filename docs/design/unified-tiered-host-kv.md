@@ -69,3 +69,9 @@ A single pinned Host RAM budget (`--hicache-gb`) serves both evicted prefixes/se
 | **L3 Models** | `crates/onecat-models/src/blocks/{kv_arena.rs,tiered_kv.rs}` + thin model glue (`qwen4_moe/tiered_kv.rs`) | Batched `page_first` `PagedKvArena` DMA for all 7 families + `TieredKvBacking` shared block for sparse active Host KV + DFlash2 TQ4-NC INT8 draft codec fix. |
 | **L4 Engine** | `crates/onecat-engine/src/engine/host_kv_slab.rs` | NUMA-local, replica-deduplicated `RankHostKvSlab` with batched `page_first` evict/prefetch and zero `ModelFamily::` branching. |
 | **L5 CLI / Serve** | `crates/onecat-cli`, `crates/onecat-serve` | Unified `--hicache-gb` budget, status telemetry (`l1_gpu_tokens`, `l2_host_tokens`, `hot_hit_rate`). |
+
+### Optional shared host segments
+
+Set `ONECAT_RAM_POOL=copy` at startup to share the RAM left after active KV allocation on Qwen4 MoE with tiered native MTP, TP4/DCP2 and the prefill lane disabled. This keeps active capacity fixed. Each reusable segment holds one recurrent checkpoint or a set of history rows. A row contains the local indices of both DCP owners and the KV payload of the local owner. The existing transfer path copies that payload.
+
+The scheduler exchanges at most one segment per dispatch, protects readers and pending writes, and reuses invalid or redundant state first. If ranks disagree on geometry, history and state spill are disabled together. Without the opt-in the existing budgets remain in effect.

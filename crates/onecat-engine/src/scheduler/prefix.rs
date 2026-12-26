@@ -164,6 +164,12 @@ impl ContinuousScheduler {
                         .reclaim_unit_evicted_state(ev.block_hash, &gone, false);
                     continue;
                 }
+                self.kv_pool.prepare_private_segment(
+                    l2_st,
+                    ev.block_hash,
+                    &self.pending_state_l2_promotes,
+                    &self.pending_state_l2_demotes,
+                );
                 let (demote_op, truly_evicted) = l2_st.record_demote(
                     ev.block_hash,
                     ev.token_count,
@@ -221,6 +227,9 @@ impl ContinuousScheduler {
         if let Some(ref mut hc) = self.hybrid_cache {
             for &h in &evicted {
                 if let Some(removed) = hc.invalidate_hash(h) {
+                    if let Some(st) = &mut self.l2_state_cache {
+                        st.set_l1_mirror(h, false);
+                    }
                     if removed.save_pins > 0 {
                         // Defense-in-depth: never offload an unmaterialized tail-save slot into
                         // L2, and cancel any matching pending tail save + pin entry.
@@ -256,6 +265,13 @@ impl ContinuousScheduler {
             }
         }
         self.sync_state_unit_evictions(true);
+        if let Some(states) = &mut self.l2_state_cache {
+            self.kv_pool.prepare_history_segment(
+                states,
+                &self.pending_state_l2_promotes,
+                &self.pending_state_l2_demotes,
+            );
+        }
     }
 
     pub(super) fn rollback_prefix_lookup_stats(&mut self, cached_tokens: usize, prompt_len: usize) {
@@ -755,7 +771,9 @@ impl ContinuousScheduler {
                     .kv_pool
                     .hicache()
                     .is_some_and(|l2| l2.has_gdn_snapshot(boundary_hash));
-                if !with_kv && let Some(ref mut st) = self.l2_state_cache {
+                // Even an attached checkpoint can depend on a different
+                // stripe. Do not resize history while reserving its GPU slot.
+                if let Some(ref mut st) = self.l2_state_cache {
                     st.set_protected_hash(Some(boundary_hash));
                 }
                 let newly_pinned = self
@@ -768,15 +786,6 @@ impl ContinuousScheduler {
                         .as_mut()
                         .and_then(HybridPrefixCache::alloc_checkpoint_slot)
                 {
-                    // Making room for the destination can spill another state.
-                    // Protect the source until the restore pins its own KV chain.
-                    if with_kv && let Some(l2) = self.kv_pool.hicache_mut() {
-                        l2.pin_hashes(&[boundary_hash]);
-                    }
-                    self.sync_state_unit_evictions(true);
-                    if with_kv && let Some(l2) = self.kv_pool.hicache_mut() {
-                        l2.unpin_hashes(&[boundary_hash]);
-                    }
                     let promote_op = if !with_kv {
                         self.l2_state_cache
                             .as_mut()
@@ -796,8 +805,16 @@ impl ContinuousScheduler {
                             |h| (with_kv && h == boundary_hash).then_some(dst_slot as usize),
                         )?;
                         let _ = self.kv_pool.take_prefetch_ops();
-                        self.sync_hybrid_evictions();
                         let restored = m.cached_blocks == l2_total_blocks && m.cached_tokens > 0;
+                        // Let the atomic lookup pin the whole chain before spilling the
+                        // displaced state. On failure, release the parent first so it
+                        // can move to history with its own checkpoint.
+                        if !restored {
+                            self.kv_pool.unpin_hicache_prefetch_ops(&prefetch_ops);
+                            self.kv_pool.free_sequence(seq_id);
+                        }
+                        self.sync_state_unit_evictions(true);
+                        self.sync_hybrid_evictions();
                         if restored {
                             if let Some(ref mut st) = self.l2_state_cache {
                                 st.set_protected_hash(None);
@@ -820,6 +837,9 @@ impl ContinuousScheduler {
                                 );
                                 hc.pin(boundary_hash);
                             }
+                            if with_kv && let Some(st) = &mut self.l2_state_cache {
+                                st.set_l1_mirror(boundary_hash, true);
+                            }
                             self.kv_pool.attach_state_anchor(boundary_hash);
                             self.sync_state_unit_evictions(true);
                             self.prefix_cache_hits += 1;
@@ -838,10 +858,6 @@ impl ContinuousScheduler {
                         {
                             st.rollback_promote(op.block_hash);
                         }
-                        if !prefetch_ops.is_empty() {
-                            self.kv_pool.unpin_hicache_prefetch_ops(&prefetch_ops);
-                        }
-                        self.kv_pool.free_sequence(seq_id);
                     }
                     self.recycle_gdn_slot_safe(dst_slot);
                 }

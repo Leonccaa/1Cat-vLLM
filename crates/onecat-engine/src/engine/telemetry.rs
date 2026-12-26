@@ -188,6 +188,7 @@ pub(super) fn build_single_node_startup(
     limiting_rank: usize,
     usable_gdn_slots: usize,
     num_gdn_prefix_slots: usize,
+    l2_state_slots: usize,
 ) -> StartupBreakdown {
     let pread_h2d_s = reports
         .iter()
@@ -215,7 +216,6 @@ pub(super) fn build_single_node_startup(
         Vec::new()
     };
     let per_rank_usable_kv: Vec<usize> = reports.iter().map(|r| r.usable_kv_blocks).collect();
-    let l2_state_slots = reports.iter().map(|r| r.l2_state_slots).min().unwrap_or(0);
     StartupBreakdown {
         boot_s,
         pread_h2d_s,

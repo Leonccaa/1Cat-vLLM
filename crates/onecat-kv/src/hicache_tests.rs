@@ -690,3 +690,104 @@ fn a_reused_slot_keeps_the_last_host_checkpoint() {
     assert_eq!(l2.gdn_snapshot_order.len(), 1);
     assert_eq!(l2.plan_prefetch(4, 1, Some(1)).unwrap().l2_slot_id, 0);
 }
+
+#[test]
+fn striped_pool_exhaustion_respects_pins_and_owner() {
+    let mut l = L2HostHiCache::new(4 * 64, 64).with_dcp_size(2);
+    l.enable_stripes(1, 4);
+    l.set_max_gdn_snapshots(2);
+    for i in 0..2 {
+        let op = l
+            .record_evict(i, i as usize, Some(i as usize), None)
+            .unwrap();
+        assert_eq!(op.l2_slot_id, i as usize);
+    }
+    l.pin_hashes(&[0]);
+    assert!(l.record_evict(2, 2, None, None).is_none());
+    assert_eq!(l.slot_of(1), Some(1));
+    l.unpin_hashes(&[0]);
+    assert_eq!(l.record_evict(2, 2, None, None).unwrap().l2_slot_id, 0);
+    // The discarded checkpoint freed one segment for more striped pages.
+    assert_eq!(l.record_evict(3, 3, None, None).unwrap().l2_slot_id, 3);
+    assert_eq!(l.slot_of(1), Some(1));
+}
+
+#[test]
+fn striped_eviction_preserves_other_owners_order_even_at_the_byte_limit() {
+    let mut l = L2HostHiCache::new(4 * 64, 64).with_dcp_size(2);
+    l.enable_stripes(1, 4);
+    for i in (0..4).rev() {
+        l.record_evict(i, i as usize, None, None).unwrap();
+    }
+    for i in 4..=5 {
+        l.record_evict(i, i as usize, None, None).unwrap();
+        assert_eq!(l.l2_blocks_stored(), 4);
+    }
+    assert!(l.contains(0) && l.contains(1));
+    assert!(!l.contains(2) && !l.contains(3));
+}
+
+#[test]
+fn pinned_owner_does_not_spend_a_checkpoint_on_a_partial_chain() {
+    for source in ["unit", "host", "gpu"] {
+        for pinned in [true, false] {
+            let mut pool = PagedKvPool::new(8, 4, true).with_dcp_size(2);
+            pool.enable_state_unit_eviction();
+            pool.enable_hicache(4 * 64, 64);
+            pool.set_hicache_max_gdn_snapshots(1);
+            let p = [10, 11, 12, 13, 14, 15, 16, 17, 18];
+            pool.register_sequence(1, &p, true).unwrap();
+            pool.append_slots(1, p.len()).unwrap();
+            pool.commit_prefix_blocks(1, &p);
+            let h = pool.peek_prefix_hashes(&p);
+            assert!(pool.attach_state_anchor(h[1]));
+            pool.free_sequence(1);
+            let l = pool.hicache_mut().unwrap();
+            l.enable_stripes(2, 3);
+            l.record_evict(1, 1, Some(1), None).unwrap();
+            l.record_evict(2, 2, None, None).unwrap();
+            l.record_evict(3, 4, None, None).unwrap();
+            if pinned {
+                l.pin_hashes(&[2, 3]);
+            }
+            let state = HybridStateKind::HostStateSlot(2);
+            if source == "unit" {
+                assert_eq!(pool.reclaim_unit_evicted_state(h[1], &state, true), 2);
+            } else {
+                // Exhaust the free list. A single even allocation pops the odd
+                // tip first, then the even parent. State eviction comes later.
+                while pool.free_unhashed_count > 0 {
+                    pool.alloc_block_for_logical(0).unwrap();
+                }
+                pool.alloc_block_for_logical(0).unwrap();
+                assert_eq!(pool.take_evicted_hashes(), [h[1], h[0]]);
+                if source == "host" {
+                    assert_eq!(pool.reclaim_unit_evicted_state(h[1], &state, true), 0);
+                } else {
+                    pool.attach_evicted_gdn_snapshot(h[1], 2, None);
+                }
+            }
+            let l = pool.hicache().unwrap();
+            assert!(l.contains(h[1]));
+            assert_eq!(l.contains(h[0]), !pinned);
+            assert_eq!(l.has_gdn_snapshot(1), pinned);
+            assert_eq!(l.has_gdn_snapshot(h[1]), !pinned);
+        }
+    }
+}
+
+#[test]
+fn broken_spill_does_not_veto_an_unrelated_leaf_or_the_next_dispatch() {
+    let mut l = L2HostHiCache::new(4 * 64, 64).with_dcp_size(2);
+    l.enable_stripes(2, 3);
+    l.record_evict(1, 1, None, None).unwrap();
+    l.record_evict(3, 3, None, None).unwrap();
+    l.note_leaf_pop(1, Some(0), &[], true);
+    l.note_leaf_pop(3, Some(2), &[1], true);
+    l.note_leaf_pop(2, None, &[1, 3], false);
+    assert!(l.attach_gdn_snapshot(1, 1, None));
+    assert!(!l.attach_gdn_snapshot(3, 3, None));
+    l.take_pending_gdn_drops();
+    l.record_evict(2, 2, None, None).unwrap();
+    assert!(l.attach_gdn_snapshot(3, 3, None));
+}

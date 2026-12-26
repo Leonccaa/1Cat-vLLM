@@ -555,12 +555,19 @@ impl Qwen4MoeRank {
             min_prepack_workspace_bytes,
             stream,
         )?;
-        let (kv_arena, tiered_kv, total_virtual_blocks, gdn_pool) = (
+        let (kv_arena, mut tiered_kv, total_virtual_blocks, gdn_pool) = (
             caches.kv_arena,
             caches.tiered_kv,
             caches.total_virtual_blocks,
             caches.gdn_pool,
         );
+        if let Some(tier) = &mut tiered_kv {
+            tier.striped_history = caches.mtp_tier_config.is_some()
+                && !plan.prefill_lane.enabled
+                && plan.dcp_size == 2
+                && tp_size == 4
+                && std::env::var("ONECAT_RAM_POOL").as_deref() == Ok("copy");
+        }
         let tiered_scratch = tiered_kv
             .is_some()
             .then(|| {

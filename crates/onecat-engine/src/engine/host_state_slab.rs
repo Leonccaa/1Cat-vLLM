@@ -78,12 +78,12 @@ pub(super) fn rank_state_slab_enabled(
 
 /// Makes chunks on a thread of its own, one ahead of their use. The thread ends after `count` chunks,
 /// after an error, or when the feeder is dropped.
-struct ChunkFeeder<T> {
+pub(super) struct ChunkFeeder<T> {
     ready: Receiver<Result<T>>,
 }
 
 impl<T: Send + 'static> ChunkFeeder<T> {
-    fn start(
+    pub(super) fn start(
         name: String,
         count: usize,
         mut make: impl FnMut(usize) -> Result<T> + Send + 'static,
@@ -103,7 +103,7 @@ impl<T: Send + 'static> ChunkFeeder<T> {
     }
 
     /// The next chunk; waits only when chunks are used up faster than they are made.
-    fn take(&self) -> Result<T> {
+    pub(super) fn take(&self) -> Result<T> {
         self.ready
             .recv()
             .map_err(|_| anyhow::anyhow!("HostStateSlab chunk thread has ended"))?
@@ -149,8 +149,9 @@ pub(super) struct HostStateSlab {
     slot_bytes: usize,
     max_slots: usize,
     slots_per_chunk: usize,
-    chunks: Vec<HostChunkBuf>,
-    feeder: ChunkFeeder<HostChunkBuf>,
+    chunks: Vec<Option<HostChunkBuf>>,
+    feeder: Option<ChunkFeeder<HostChunkBuf>>,
+    pool: Option<super::host_kv_slab::Depot>,
     dma_stream: Stream,
     compute_ready_ev: Event,
     dma_done_ev: Event,
@@ -166,13 +167,19 @@ impl HostStateSlab {
         model_cfg: &ModelConfig,
         runner: &mut dyn ModelRunner,
         stream: OnecatStream,
+        pool: Option<super::host_kv_slab::Depot>,
     ) -> Result<Option<Self>> {
         let slot_bytes = runner.gdn_host_bytes_per_slot();
         if !rank_state_slab_enabled(plan, model_cfg, runner.num_gdn_prefix_slots(), slot_bytes) {
             return Ok(None);
         }
         let budget_bytes = plan.prefix_state.l2_host_bytes_per_rank as usize;
-        let max_slots = (budget_bytes / slot_bytes).min(plan.prefix_state.l2_host_slots);
+        let slot_charge = if pool.is_some() {
+            onecat_ops::mem::prefaulted_bytes(slot_bytes)
+        } else {
+            slot_bytes
+        };
+        let max_slots = (budget_bytes / slot_charge).min(plan.prefix_state.l2_host_slots);
         if max_slots == 0 {
             return Ok(None);
         }
@@ -181,7 +188,11 @@ impl HostStateSlab {
         // KV HiCache is off) so SWA-ring models pack tails in 1 fused kernel + coalesced DMA.
         runner.init_hicache_packer(sess, stream)?;
 
-        let (slots_per_chunk, num_chunks) = compute_state_chunk_geometry(slot_bytes, max_slots);
+        let (slots_per_chunk, num_chunks) = if pool.is_some() {
+            (1, max_slots)
+        } else {
+            compute_state_chunk_geometry(slot_bytes, max_slots)
+        };
         let dma_stream = Stream::new(sess, false)?;
         let compute_ready_ev = Event::new(sess, false)?;
         let dma_done_ev = Event::new(sess, false)?;
@@ -197,28 +208,37 @@ impl HostStateSlab {
         );
 
         let device_id = sess.device_id();
-        let feeder = ChunkFeeder::start(format!("state-pin-{rank}"), num_chunks, move |index| {
-            let chunk_bytes = chunk_slots(index, slots_per_chunk, max_slots) * slot_bytes;
-            let _numa = NumaInterleaveGuard::enter();
-            match PinnedBuf::prefaulted(device_id, chunk_bytes) {
-                Ok(buf) => Ok(HostChunkBuf::Pinned(buf)),
-                Err(e) => {
-                    warn!(
-                        rank,
-                        chunk_mb = chunk_bytes / (1024 * 1024),
-                        error = %e,
-                        "HostStateSlab pinned alloc failed (check ulimit -l); degrading chunk to pageable host RAM"
-                    );
-                    Ok(HostChunkBuf::Pageable(vec![0u8; chunk_bytes]))
-                }
-            }
-        })?;
+        let feeder = if pool.is_some() {
+            None
+        } else {
+            Some(ChunkFeeder::start(
+                format!("state-pin-{rank}"),
+                num_chunks,
+                move |index| {
+                    let chunk_bytes = chunk_slots(index, slots_per_chunk, max_slots) * slot_bytes;
+                    let _numa = NumaInterleaveGuard::enter();
+                    match PinnedBuf::prefaulted(device_id, chunk_bytes) {
+                        Ok(buf) => Ok(HostChunkBuf::Pinned(buf)),
+                        Err(e) => {
+                            warn!(
+                                rank,
+                                chunk_mb = chunk_bytes / (1024 * 1024),
+                                error = %e,
+                                "HostStateSlab pinned alloc failed (check ulimit -l); degrading chunk to pageable host RAM"
+                            );
+                            Ok(HostChunkBuf::Pageable(vec![0u8; chunk_bytes]))
+                        }
+                    }
+                },
+            )?)
+        };
         Ok(Some(Self {
             slot_bytes,
             max_slots,
             slots_per_chunk,
             chunks: Vec::with_capacity(num_chunks),
             feeder,
+            pool,
             dma_stream,
             compute_ready_ev,
             dma_done_ev,
@@ -235,7 +255,10 @@ impl HostStateSlab {
     pub(super) fn needs_materialization(&self, ops: &[StateL2DemoteOp]) -> bool {
         ops.iter().any(|op| {
             op.l2_state_slot < self.max_slots
-                && op.l2_state_slot / self.slots_per_chunk >= self.chunks.len()
+                && self
+                    .chunks
+                    .get(op.l2_state_slot / self.slots_per_chunk)
+                    .is_none_or(Option::is_none)
         })
     }
 
@@ -248,13 +271,36 @@ impl HostStateSlab {
         }
         let chunk_idx = l2_state_slot / self.slots_per_chunk;
         let in_chunk = l2_state_slot % self.slots_per_chunk;
-        // The last chunk can be shorter. Keep the feeder's order even when
-        // demotions within one batch arrive out of slot order.
-        while self.chunks.len() <= chunk_idx {
-            self.chunks.push(self.feeder.take()?);
+        if let Some(pool) = &self.pool {
+            if chunk_idx >= self.chunks.len() {
+                self.chunks.resize_with(chunk_idx + 1, || None);
+            }
+            if self.chunks[chunk_idx].is_none() {
+                self.chunks[chunk_idx] = Some(HostChunkBuf::Pinned(pool.lock().take()?));
+            }
+        } else {
+            // Keep the regular feeder in order: its last chunk can be shorter.
+            while self.chunks.len() <= chunk_idx {
+                let buf = self
+                    .feeder
+                    .as_ref()
+                    .ok_or_else(|| anyhow::anyhow!("missing state feeder"))?
+                    .take()?;
+                self.chunks.push(Some(buf));
+            }
         }
-        let chunk = &mut self.chunks[chunk_idx];
+        let chunk = self.chunks[chunk_idx]
+            .as_mut()
+            .ok_or_else(|| anyhow::anyhow!("missing private RAM segment {chunk_idx}"))?;
         Ok(chunk.as_host_mut_ptr().byte_add(in_chunk * self.slot_bytes))
+    }
+
+    pub(super) fn release_private(&mut self, id: usize) {
+        if let Some(pool) = &self.pool
+            && let Some(HostChunkBuf::Pinned(buf)) = self.chunks.get_mut(id).and_then(Option::take)
+        {
+            pool.lock().give(buf);
+        }
     }
 
     fn slot_const_ptr(&self, l2_state_slot: usize) -> Result<HostPtr> {
@@ -266,7 +312,7 @@ impl HostStateSlab {
         }
         let chunk_idx = l2_state_slot / self.slots_per_chunk;
         let in_chunk = l2_state_slot % self.slots_per_chunk;
-        let chunk = self.chunks.get(chunk_idx).ok_or_else(|| {
+        let chunk = self.chunks.get(chunk_idx).and_then(Option::as_ref).ok_or_else(|| {
             anyhow::anyhow!(
                 "HostStateSlab::slot_const_ptr: slot {l2_state_slot} chunk {chunk_idx} never materialized"
             )
@@ -298,7 +344,7 @@ impl HostStateSlab {
         }
         let chunk_idx = l2_state_slot / self.slots_per_chunk;
         let in_chunk = l2_state_slot % self.slots_per_chunk;
-        let chunk = self.chunks.get(chunk_idx).ok_or_else(|| {
+        let chunk = self.chunks.get(chunk_idx).and_then(Option::as_ref).ok_or_else(|| {
             anyhow::anyhow!(
                 "HostStateSlab::copy_slot_to_slice: slot {l2_state_slot} chunk {chunk_idx} never materialized"
             )

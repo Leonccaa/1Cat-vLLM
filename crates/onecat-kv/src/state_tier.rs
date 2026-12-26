@@ -64,6 +64,8 @@ pub struct L2StateEntry {
 
 /// Bounded L2 CPU warm prefix-state directory decoupled from L2 KV eviction.
 pub struct L2StateCache {
+    segments: Option<crate::hicache::Segments>,
+    paid: Vec<bool>,
     capacity: usize,
     free_slots: VecDeque<usize>,
     entries: HashMap<u64, L2StateEntry>,
@@ -78,10 +80,16 @@ pub struct L2StateCache {
 }
 
 impl L2StateCache {
+    pub fn share_segments(&mut self, budget: crate::hicache::Segments) {
+        self.paid = (0..self.capacity).map(|i| i == 0).collect();
+        self.segments = Some(budget);
+    }
     pub fn new(capacity: usize) -> Self {
         let free_slots = (0..capacity).collect();
         Self {
             capacity,
+            segments: None,
+            paid: Vec::new(),
             free_slots,
             entries: HashMap::with_capacity(capacity.min(4096)),
             tick: 0,
@@ -192,11 +200,28 @@ impl L2StateCache {
             reads.iter().all(|r| r.l2_state_slot != slot)
                 && pending_demotes.iter().all(|d| d.l2_state_slot != slot)
         };
-        let free = self.free_slots.iter().position(|&s| idle(s));
+        let free = if let Some(b) = &self.segments {
+            let recycled = self
+                .free_slots
+                .iter()
+                .position(|&s| self.paid[s] && idle(s));
+            recycled.or_else(|| {
+                let i = self.free_slots.iter().position(|&s| idle(s))?;
+                if !b.take() {
+                    return None;
+                }
+                self.paid[self.free_slots[i]] = true;
+                Some(i)
+            })
+        } else {
+            self.free_slots.iter().position(|&s| idle(s))
+        };
         let l2_state_slot = match free.and_then(|i| self.free_slots.remove(i)) {
             Some(s) => s,
             None => {
-                let Some((victim_hash, victim_slot)) = self.evict_one_by_cost(idle) else {
+                let Some((victim_hash, victim_slot)) =
+                    self.evict_one_by_cost(|_, e| idle(e.l2_state_slot))
+                else {
                     return (None, Some((block_hash, None)));
                 };
                 // Only tell UnifiedRadixCache to detach/spill the anchor if the victim is NOT still
@@ -342,6 +367,62 @@ impl L2StateCache {
         }
     }
 
+    /// KV eviction and attached restores bypass state promotion/demotion.
+    pub fn set_l1_mirror(&mut self, hash: u64, resident: bool) {
+        if let Some(entry) = self.entries.get_mut(&hash) {
+            entry.mirrored_in_l1 = resident;
+        }
+    }
+
+    // With no spare segment, reuse a paid slot before dropping a whole
+    // history stripe. A private checkpoint without KV cannot be restored.
+    pub(crate) fn prepare_demotion(
+        &mut self,
+        hash: u64,
+        reads: &[StateL2PromoteOp],
+        writes: &[StateL2DemoteOp],
+        has_kv: impl Fn(u64) -> bool,
+    ) -> bool {
+        if self.contains(hash) || self.free_slots.iter().any(|&s| self.paid[s]) {
+            return false;
+        }
+        let mut mirror = false;
+        let mut stale = None;
+        for (&h, e) in &self.entries {
+            if Some(h) == self.protected_hash
+                || reads.iter().any(|r| r.l2_state_slot == e.l2_state_slot)
+                || writes.iter().any(|w| w.l2_state_slot == e.l2_state_slot)
+            {
+                continue;
+            }
+            if e.mirrored_in_l1 {
+                mirror = true;
+            } else if !has_kv(h) && stale.is_none_or(|(tick, _)| e.lru_tick < tick) {
+                stale = Some((e.lru_tick, h));
+            }
+        }
+        if let Some((_, h)) = stale {
+            // Invalidation frees the paid slot without aging useful entries.
+            self.invalidate(h);
+            return false;
+        }
+        // record_demote already prefers a clean mirror.
+        !mirror && self.protected_hash.is_none() && !self.free_slots.is_empty()
+    }
+
+    // A clean mirror can disappear without touching the L1 anchor. Otherwise
+    // only retire checkpoints whose KV has left both cache directories.
+    pub(crate) fn yield_segment(
+        &mut self,
+        allowed: impl Fn(u64, &L2StateEntry) -> bool,
+    ) -> Option<usize> {
+        let (_, id) = self.evict_one_by_cost(|h, e| e.l2_state_slot != 0 && allowed(h, e))?;
+        self.free_slots.push_back(id);
+        self.paid[id] = false;
+        self.segments.as_ref()?.give();
+        Some(id)
+    }
+
     /// Protects `hash` from L2 eviction during an in-progress L1 slot allocation + promotion.
     #[inline]
     pub fn set_protected_hash(&mut self, hash: Option<u64>) {
@@ -351,12 +432,15 @@ impl L2StateCache {
     /// Evicts the lowest MARCONI-cost entry in L2 whose slot is `idle`. Returns
     /// `(detach_hash_opt, freed_slot)` where `detach_hash_opt` is `Some(hash)` ONLY if L2 was the
     /// sole owner (`!mirrored_in_l1`).
-    fn evict_one_by_cost(&mut self, idle: impl Fn(usize) -> bool) -> Option<(Option<u64>, usize)> {
+    fn evict_one_by_cost(
+        &mut self,
+        idle: impl Fn(u64, &L2StateEntry) -> bool,
+    ) -> Option<(Option<u64>, usize)> {
         let protected = self.protected_hash;
         let (&victim_hash, &victim_entry) = self
             .entries
             .iter()
-            .filter(|&(&h, e)| Some(h) != protected && idle(e.l2_state_slot))
+            .filter(|&(&h, e)| Some(h) != protected && idle(h, e))
             .min_by(|(_, a), (_, b)| {
                 // Outdated entries first, then those still mirrored in L1 (0 radix detachment),
                 // then lowest MARCONI cost_priority, then oldest lru_tick.
