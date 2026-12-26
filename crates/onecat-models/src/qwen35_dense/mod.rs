@@ -10,6 +10,7 @@
 //   - Pure-SM70 Vision Tower via `VisionBridge` + zero runtime cudaMalloc.
 
 mod buffers;
+mod kv_budget;
 mod layers;
 mod layers_attn;
 mod mtp_exec;
@@ -42,11 +43,11 @@ use crate::blocks::{
     StepStagingConfig, UnifiedLmHead, VisionBridge, resolve_max_batch,
 };
 
-use self::buffers::{
-    MtpAllocParams, budget_kv_blocks_for_dflash2, compute_qwen35_gdn_and_prefix_budget,
-    compute_qwen35_spec_gdn_sizing, init_mtp_runner_state,
+use self::buffers::{MtpAllocParams, init_mtp_runner_state};
+use self::kv_budget::{
+    budget_live_kv_and_gdn, compute_qwen35_logical_gdn_slots, compute_qwen35_spec_gdn_sizing,
 };
-use self::types::{MtpRunnerState, Qwen35ExecView, Qwen35Scratch, Qwen35Shared};
+use self::types::{MtpRunnerState, Qwen35ExecView, Qwen35GdnDims, Qwen35Scratch, Qwen35Shared};
 use self::weights::{prepack_qwen35_fp8_weights_in_place, resolve_weights};
 
 pub struct Qwen35DenseRank {
@@ -221,9 +222,9 @@ impl Qwen35DenseRank {
             stream,
         )?;
 
-        // 3. Allocate shared PagedKvArena & HybridGdnPool (C=16 safe GDN sizing + DFlash2 VRAM budget)
-        // On tighter 16 GB V100 GPUs, automatically step `mtp_max_batch` down (16 -> 8 -> 4 -> 2 -> 1)
-        // when the speculative GDN slot pool would starve KV cache below the requested context window.
+        // 3. All-Fixed-First: size initial buffers, allocate LM head (+ BoundedW8A8),
+        //    activation scratch, in-place FP8 prepack, VisionBridge, and DFlash2 Phase-1
+        //    BEFORE querying live GPU VRAM for KV + GDN pools.
         let max_batch = resolve_max_batch(plan);
         let min_target_kv_blocks = (plan.max_context / (block_size as usize)).clamp(64, 2048);
         let init_mtp_mb = if mtp_enabled && !dflash2_enabled {
@@ -260,11 +261,9 @@ impl Qwen35DenseRank {
                 replay_eligible,
                 lane_extra_gdn_slots,
             );
-        // Lift MTP-4 speculative batch cap cleanly to C=32 where VRAM allows
-        // (existing KV-budget loop below steps down automatically on 16 GB GPUs).
         if mtp_enabled && !dflash2_enabled && max_batch > mtp_max_batch {
             mtp_max_batch = max_batch.min(32);
-            usable_gdn_slots = buffers::compute_qwen35_logical_gdn_slots(
+            usable_gdn_slots = compute_qwen35_logical_gdn_slots(
                 max_batch,
                 true,
                 mtp_max_batch,
@@ -277,71 +276,150 @@ impl Qwen35DenseRank {
                 usable_gdn_slots
             };
         }
-        let mut max_verify_tokens = mtp_max_batch * (mtp_steps + 1);
-        let mut max_step_tokens = plan
+        let max_verify_tokens = mtp_max_batch * (mtp_steps + 1);
+        let max_step_tokens = plan
             .prefill_chunk
             .max(max_batch)
             .max(max_verify_tokens)
             .max(256);
-        let weight_delta = (arena.manifest.arena_bytes as usize)
-            .saturating_sub(plan.vram.estimated_weights_bytes as usize);
-        let multitier_graph_headroom = if spec_enabled && mtp_steps > 1 {
-            48 * 1024 * 1024
-        } else {
-            0
-        };
-        let eval_kv_and_gdn_budget =
-            |cur_mtp_mb: usize, cur_phys_slots: usize, cur_max_toks: usize, log: bool| {
-                let df_scratch = df_meta_early.as_ref().map_or(0, |meta| {
-                    meta.estimate_scratch_vram_bytes(tp_size, cur_mtp_mb, cur_max_toks)
-                });
-                let non_gdn_reserved = weight_delta
-                    .saturating_add(df_scratch)
-                    .saturating_add(multitier_graph_headroom)
-                    .saturating_add(prefill_lane_reserve_bytes);
-                let (extra_gdn_bytes, prefix_slots, prefix_budget_bytes) =
-                    compute_qwen35_gdn_and_prefix_budget(
-                        num_gdn_layers,
-                        gdn_k_heads_local as usize,
-                        gdn_v_heads_local as usize,
-                        gdn_k_head_dim as usize,
-                        gdn_v_head_dim as usize,
-                        gdn_conv_kernel as usize,
-                        cur_phys_slots,
-                        cur_mtp_mb,
-                        max_batch,
-                        plan.enable_prefix_cache,
-                        plan.vram.kv_cache_bytes,
-                        plan.vram.gdn_state_bytes,
-                        plan.scheduler.prefix_state_vram_ratio,
-                        non_gdn_reserved,
-                    );
-                let kv_blocks = budget_kv_blocks_for_dflash2(
-                    sess,
-                    &arena,
-                    plan,
-                    rank,
-                    tp_size,
-                    num_kv_layers,
-                    block_size as usize,
-                    local_kv_heads as usize,
-                    head_dim as usize,
-                    df_meta_early.as_ref(),
-                    cur_mtp_mb,
-                    cur_max_toks,
-                    extra_gdn_bytes,
-                    multitier_graph_headroom,
-                    prefill_lane_reserve_bytes,
-                    prefix_slots,
-                    log,
-                );
-                (kv_blocks, prefix_budget_bytes)
+        let max_blocks_per_seq_cap = plan.max_context.div_ceil(plan.block_size) + 1;
+        let graph_max_kv_len = plan.max_context.min(262_144) as i32;
+        let max_logit_rows = max_batch.max(max_verify_tokens).max(1);
+
+        let mut lm_head = UnifiedLmHead::new(
+            sess,
+            LmHeadConfig {
+                rank,
+                tp_size,
+                vocab_size,
+                hidden_size,
+                vocab_local: resolved.lm_head_vocab_local,
+                vocab_offset: resolved.lm_head_vocab_offset,
+                sharded: resolved.lm_head_sharded,
+                max_logit_rows,
+                max_full_logit_rows: max_batch,
+                max_last_hidden_rows: max_batch,
+                alloc_packed_argmax: true,
+                alloc_verify_tokens: 0,
+                lm_head_policy: plan.accel.lm_head.policy,
+                top1_policy: plan.accel.lm_head_top1.policy,
+                weight: LmHeadWeight::Linear(resolved.lm_head),
+            },
+            stream,
+        )?;
+        if spec_enabled {
+            lm_head.init_bounded_w8a8(sess, stream)?;
+        }
+
+        let gdn_dims = Qwen35GdnDims::from_dims(
+            num_gdn_layers,
+            gdn_k_heads_local,
+            gdn_v_heads_local,
+            gdn_k_head_dim,
+            gdn_v_head_dim,
+        );
+        let scratch = Qwen35Scratch::alloc(
+            sess,
+            &resolved.layers,
+            hidden_size,
+            inter_local,
+            local_q_heads,
+            local_kv_heads,
+            head_dim,
+            gdn_dims,
+            max_step_tokens,
+            mtp_enabled,
+            false,
+        )?;
+        let workspace_bytes = scratch.d_workspace.len();
+
+        // Boot-time in-place FP8 -> SM70 QPN8 prepack (zero extra persistent VRAM).
+        let fp8_qpn8_prepacked = prepack_qwen35_fp8_weights_in_place(
+            &mut resolved.layers,
+            resolved.mtp_weights.as_mut(),
+            &scratch.d_workspace,
+            stream,
+        )?;
+        if fp8_qpn8_prepacked > 0 && rank == 0 {
+            info!(
+                fp8_qpn8_prepacked,
+                "prepacked Qwen35Dense FP8 linear weights in-place to SM70 QPN8"
+            );
+        }
+
+        let vision = VisionBridge::from_arena(sess, &arena, hidden_size, stream)?;
+        let mut dflash2 = if let Some(ref df_meta) = df_meta_early {
+            let df_host = DFlash2HostConfig {
+                hidden_size,
+                vocab_size,
+                rms_eps: model_cfg.rms_norm_eps,
+                gemma_rms_norm: model_cfg.gemma_rms_norm,
+                rope_theta: model_cfg.rope_theta,
+                tp_size,
+                rank,
+                kv_codec: plan.kv_codec,
+                block_size,
+                total_kv_blocks: 0,
+                max_pos,
+                max_step_tokens,
+                max_batch,
+                max_blocks_per_seq_cap,
+                dummy_kv_block: 0,
+                dummy_gdn_slot: 0,
+                phys_dummy_gdn_slot: 0,
+                df_max_batch: mtp_max_batch,
+                df_steps: mtp_steps,
+                target_layer_ids: None,
+                mask_token_id: None,
+                draft_head_mode: DFlash2DraftHeadMode::HotNvfp4OrFp16,
             };
-        let mut total_kv_blocks =
-            eval_kv_and_gdn_budget(mtp_max_batch, phys_gdn_slots, max_step_tokens, false).0;
-        while spec_enabled && mtp_max_batch > 1 && total_kv_blocks < min_target_kv_blocks {
+            Some(SharedDFlash2Engine::init_without_kv(
+                sess, &arena, df_meta, df_host, stream,
+            )?)
+        } else {
+            None
+        };
+        ops_mem::stream_sync(stream)?;
+
+        // 4. Size-KV-Last: measure live free VRAM and budget KV + GDN pools (auto-stepping
+        //    `mtp_max_batch` down on tight 16 GB GPUs if needed without clamping to stale plan).
+        let eval_live = |cur_mtp_mb: usize, cur_phys_slots: usize, log: bool| {
+            budget_live_kv_and_gdn(
+                sess,
+                &arena,
+                plan,
+                rank,
+                tp_size,
+                num_kv_layers,
+                num_gdn_layers,
+                block_size as usize,
+                local_kv_heads as usize,
+                head_dim as usize,
+                gdn_k_heads_local as usize,
+                gdn_v_heads_local as usize,
+                gdn_k_head_dim as usize,
+                gdn_v_head_dim as usize,
+                gdn_conv_kernel as usize,
+                cur_phys_slots,
+                max_batch,
+                max_step_tokens,
+                max_blocks_per_seq_cap,
+                mtp_steps,
+                cur_mtp_mb,
+                df_meta_early.as_ref(),
+                mtp_enabled,
+                prefill_lane_reserve_bytes,
+                log,
+            )
+        };
+        let mut total_kv_blocks = eval_live(mtp_max_batch, phys_gdn_slots, false).0;
+        while spec_enabled
+            && !dflash2_enabled
+            && mtp_max_batch > 1
+            && total_kv_blocks < min_target_kv_blocks
+        {
             mtp_max_batch /= 2;
-            usable_gdn_slots = buffers::compute_qwen35_logical_gdn_slots(
+            usable_gdn_slots = compute_qwen35_logical_gdn_slots(
                 max_batch,
                 true,
                 mtp_max_batch,
@@ -353,17 +431,10 @@ impl Qwen35DenseRank {
             } else {
                 usable_gdn_slots
             };
-            max_verify_tokens = mtp_max_batch * (mtp_steps + 1);
-            max_step_tokens = plan
-                .prefill_chunk
-                .max(max_batch)
-                .max(max_verify_tokens)
-                .max(256);
-            total_kv_blocks =
-                eval_kv_and_gdn_budget(mtp_max_batch, phys_gdn_slots, max_step_tokens, false).0;
+            total_kv_blocks = eval_live(mtp_max_batch, phys_gdn_slots, false).0;
         }
         let (total_kv_blocks, prefix_gdn_budget_bytes) =
-            eval_kv_and_gdn_budget(mtp_max_batch, phys_gdn_slots, max_step_tokens, true);
+            eval_live(mtp_max_batch, phys_gdn_slots, true);
         onecat_plan::VramBudget::require_blocks(
             total_kv_blocks,
             if dflash2_enabled { 32 } else { 16 },
@@ -399,11 +470,6 @@ impl Qwen35DenseRank {
             gdn_pool.init_verify_replay(sess, rank, mtp_max_batch, mtp_steps + 1, true, stream)?;
         }
 
-        // 4. Pre-allocate shared StepDeviceStaging, UnifiedLmHead, & VisionBridge
-        let max_blocks_per_seq_cap = plan.max_context.div_ceil(plan.block_size) + 1;
-        let graph_max_kv_len = plan.max_context.min(262_144) as i32;
-        let max_logit_rows = max_batch.max(max_verify_tokens).max(1);
-
         let step_io = StepDeviceStaging::alloc(
             sess,
             &StepStagingConfig {
@@ -421,59 +487,7 @@ impl Qwen35DenseRank {
             stream,
         )?;
 
-        let mut lm_head = UnifiedLmHead::new(
-            sess,
-            LmHeadConfig {
-                rank,
-                tp_size,
-                vocab_size,
-                hidden_size,
-                vocab_local: resolved.lm_head_vocab_local,
-                vocab_offset: resolved.lm_head_vocab_offset,
-                sharded: resolved.lm_head_sharded,
-                max_logit_rows,
-                max_full_logit_rows: max_batch,
-                max_last_hidden_rows: max_batch,
-                alloc_packed_argmax: true,
-                alloc_verify_tokens: 0,
-                lm_head_policy: plan.accel.lm_head.policy,
-                top1_policy: plan.accel.lm_head_top1.policy,
-                weight: LmHeadWeight::Linear(resolved.lm_head),
-            },
-            stream,
-        )?;
-
-        // 5. Allocate activation scratch & workspace
-        let scratch = Qwen35Scratch::alloc(
-            sess,
-            &resolved.layers,
-            hidden_size,
-            inter_local,
-            local_q_heads,
-            local_kv_heads,
-            head_dim,
-            &gdn_pool,
-            max_step_tokens,
-            mtp_enabled,
-            false,
-        )?;
-        let workspace_bytes = scratch.d_workspace.len();
-
-        // 5b. Boot-time in-place FP8 -> SM70 QPN8 prepack (zero extra persistent VRAM)
-        let fp8_qpn8_prepacked = prepack_qwen35_fp8_weights_in_place(
-            &mut resolved.layers,
-            resolved.mtp_weights.as_mut(),
-            &scratch.d_workspace,
-            stream,
-        )?;
-        if fp8_qpn8_prepacked > 0 && rank == 0 {
-            info!(
-                fp8_qpn8_prepacked,
-                "prepacked Qwen35Dense FP8 linear weights in-place to SM70 QPN8"
-            );
-        }
-
-        // 6. Allocate MTP-4 OR Shared DFlash2-7 speculative engine + BoundedW8A8 verify head
+        // 5. Attach DFlash2 context KV caches OR allocate standalone MTP state.
         let mtp = if mtp_enabled && let Some(weights) = resolved.mtp_weights {
             let params = MtpAllocParams {
                 tp_size,
@@ -498,42 +512,17 @@ impl Qwen35DenseRank {
         } else {
             None
         };
-        let dflash2 = if let Some(ref df_meta) = df_meta_early {
-            let df_host = DFlash2HostConfig {
-                hidden_size,
-                vocab_size,
-                rms_eps: model_cfg.rms_norm_eps,
-                gemma_rms_norm: model_cfg.gemma_rms_norm,
-                rope_theta: model_cfg.rope_theta,
-                tp_size,
-                rank,
-                kv_codec: plan.kv_codec,
-                block_size,
-                total_kv_blocks: kv_arena.total_blocks,
-                max_pos,
-                max_step_tokens,
-                max_batch,
+        if let Some(ref mut df) = dflash2 {
+            df.attach_kv_caches(
+                sess,
+                kv_arena.total_blocks,
+                kv_arena.dummy_block,
+                gdn_pool.dummy_slot,
+                gdn_pool.phys_dummy_slot,
                 max_blocks_per_seq_cap,
-                dummy_kv_block: kv_arena.dummy_block,
-                dummy_gdn_slot: gdn_pool.dummy_slot,
-                phys_dummy_gdn_slot: gdn_pool.phys_dummy_slot,
-                df_max_batch: mtp_max_batch,
-                df_steps: mtp_steps,
-                target_layer_ids: None,
-                mask_token_id: None,
-                draft_head_mode: DFlash2DraftHeadMode::HotNvfp4OrFp16,
-            };
-            Some(SharedDFlash2Engine::init(
-                sess, &arena, df_meta, df_host, stream,
-            )?)
-        } else {
-            None
-        };
-        if mtp.is_some() || dflash2.is_some() {
-            lm_head.init_bounded_w8a8(sess, stream)?;
+                stream,
+            )?;
         }
-
-        let vision = VisionBridge::from_arena(sess, &arena, hidden_size, stream)?;
         ops_mem::stream_sync(stream)?;
 
         info!(

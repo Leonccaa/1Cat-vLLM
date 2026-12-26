@@ -5,12 +5,18 @@
 use anyhow::{Result, bail};
 use onecat_ops::mem as ops_mem;
 use onecat_ops::{DeviceBuffer, DeviceMutPtr, DevicePtr, OnecatDtype, OnecatStream, Session};
-use onecat_plan::{LayerKind, ModelConfig};
+use onecat_plan::{Inkling2CacheLayout, LayerKind, ModelConfig, SM70ExecutionPlan, VramBudget};
 use onecat_weights::WeightArena;
+use tracing::info;
 
 use crate::LinearWeight;
+use crate::blocks::kv_budget::{
+    DEFAULT_DEFERRED_RUNTIME_BYTES, PostKvDeferredReserve, default_graph_headroom_bytes,
+    query_live_kv_budget,
+};
 use crate::blocks::{
-    f16_to_f32, get_tensor_any, get_tensor_opt_any, resolve_linear, resolve_linear_opt,
+    VisionBridge, f16_to_f32, get_tensor_any, get_tensor_opt_any, resolve_linear,
+    resolve_linear_opt,
 };
 
 use super::types::{
@@ -532,4 +538,148 @@ pub(super) fn compute_workspace_bytes(
         } else {
             64 * 1024 * 1024
         })
+}
+
+/// Live post-fixed-allocation KV + SWA ring + prefix-state budgeter for `Inkling2Rank`.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn resolve_inkling2_live_kv_and_swa_budget(
+    sess: &Session,
+    arena: &WeightArena,
+    plan: &SM70ExecutionPlan,
+    rank: usize,
+    num_kv_layers: usize,
+    num_swa_kv_layers: usize,
+    dspark_global_layers: usize,
+    dspark_swa_layers: usize,
+    has_dspark: bool,
+    spec_k_est: usize,
+    max_swa_window: usize,
+    block_size: usize,
+    local_kv_heads: usize,
+    head_dim: usize,
+    max_batch: usize,
+    max_step_tokens: usize,
+    max_blocks_per_seq_cap: usize,
+    sconv_specs: &[(i32, i32)],
+) -> Result<(usize, usize, Inkling2CacheLayout)> {
+    let chunk_eff = plan.prefill_chunk.max(plan.mtp_steps + 1);
+    let active_layout = Inkling2CacheLayout::resolve(
+        num_kv_layers,
+        num_swa_kv_layers,
+        dspark_global_layers,
+        dspark_swa_layers,
+        plan.kv_codec,
+        block_size,
+        local_kv_heads,
+        head_dim,
+        max_swa_window,
+        chunk_eff,
+        max_batch,
+        0,
+    );
+    let total_kv_per_block = active_layout.total_global_bytes_per_block.max(1);
+    let active_swa_bytes = active_layout.total_swa_fixed_bytes;
+    let sconv_slot_bytes: usize = sconv_specs
+        .iter()
+        .map(|&(c, k)| (c as usize) * (k as usize).saturating_sub(1) * 2)
+        .sum();
+    let active_state_slots = max_batch + 3 + max_batch.min(64) * (spec_k_est + 1);
+    let active_sconv_bytes = active_state_slots.saturating_mul(sconv_slot_bytes);
+    let step_io_est =
+        (max_step_tokens * 8 + max_batch * (max_blocks_per_seq_cap + 6) * 4 + 4 * 1024 * 1024)
+            .next_multiple_of(1024 * 1024);
+    let dspark_non_kv_est = if has_dspark { 192 * 1024 * 1024 } else { 0 };
+    let deferred = PostKvDeferredReserve {
+        vision_workspace_bytes: VisionBridge::estimated_post_kv_workspace_bytes(arena),
+        graph_headroom_bytes: default_graph_headroom_bytes(plan.enable_cudagraph, spec_k_est),
+        prefill_lane_bytes: 0,
+        deferred_runtime_bytes: DEFAULT_DEFERRED_RUNTIME_BYTES,
+        post_kv_fixed_bytes: active_swa_bytes
+            .saturating_add(active_sconv_bytes)
+            .saturating_add(step_io_est)
+            .saturating_add(dspark_non_kv_est),
+    };
+    let weight_delta = (arena.manifest.arena_bytes as usize)
+        .saturating_sub(plan.vram.estimated_weights_bytes as usize);
+    let fallback_plan_kv = (plan.vram.kv_cache_bytes as usize).saturating_sub(weight_delta);
+    let live = query_live_kv_budget(sess, plan, deferred, fallback_plan_kv);
+
+    let has_state = !sconv_specs.is_empty() || num_swa_kv_layers > 0;
+    let num_prefix_state_slots = if plan.enable_prefix_cache && has_state {
+        let aux_bpb = Inkling2CacheLayout::bytes_per_block_per_visit(
+            block_size,
+            local_kv_heads,
+            head_dim,
+            plan.kv_codec,
+        );
+        let swa_slot_bytes = (num_swa_kv_layers + dspark_swa_layers)
+            .saturating_mul(active_layout.tail_blocks)
+            .saturating_mul(aux_bpb);
+        let prefix_slot_bytes = swa_slot_bytes.saturating_add(sconv_slot_bytes);
+        if live.used_live_query && prefix_slot_bytes > 0 {
+            let min_kv = ((plan.max_context.min(131_072).div_ceil(block_size) + 1) as u64)
+                .saturating_mul(total_kv_per_block as u64)
+                .min(live.avail_bytes as u64);
+            onecat_plan::compute_unified_prefix_state_slots(
+                true,
+                prefix_slot_bytes as u64,
+                live.avail_bytes as u64,
+                max_batch,
+                min_kv,
+                plan.scheduler.prefix_state_vram_ratio,
+            )
+            .0
+            .min(256)
+        } else if plan.prefix_state.l1_gpu_slots_resolved {
+            plan.prefix_state.l1_gpu_slots.min(256)
+        } else if plan.prefix_state.l1_gpu_slots > 0 {
+            plan.prefix_state.l1_gpu_slots.clamp(1, 256)
+        } else {
+            max_batch.saturating_mul(4).clamp(48, 128)
+        }
+    } else {
+        0usize
+    };
+
+    let cache_layout = Inkling2CacheLayout::resolve(
+        num_kv_layers,
+        num_swa_kv_layers,
+        dspark_global_layers,
+        dspark_swa_layers,
+        plan.kv_codec,
+        block_size,
+        local_kv_heads,
+        head_dim,
+        max_swa_window,
+        chunk_eff,
+        max_batch,
+        num_prefix_state_slots,
+    );
+    let prefix_swa_extra = cache_layout
+        .total_swa_fixed_bytes
+        .saturating_sub(active_swa_bytes);
+    let prefix_sconv_extra = num_prefix_state_slots.saturating_mul(sconv_slot_bytes);
+    let kv_avail_bytes = live
+        .avail_bytes
+        .saturating_sub(prefix_swa_extra.saturating_add(prefix_sconv_extra));
+    let max_indexable = (i32::MAX as usize / block_size.max(1)).saturating_sub(1);
+    let total_kv_blocks = if live.used_live_query || num_swa_kv_layers > 0 {
+        (kv_avail_bytes / total_kv_per_block).min(max_indexable)
+    } else {
+        (kv_avail_bytes / total_kv_per_block).min(plan.vram.num_kv_blocks)
+    };
+    if rank == 0 {
+        info!(
+            used_live_query = live.used_live_query,
+            free_now_mb = live.free_now_bytes / (1024 * 1024),
+            target_free_mb = live.target_free_bytes / (1024 * 1024),
+            deferred_mb = live.deferred_bytes / (1024 * 1024),
+            prefix_slots = num_prefix_state_slots,
+            total_kv_blocks,
+            plan_kv_blocks = plan.vram.num_kv_blocks,
+            "budgeted Inkling2 live KV cache + SWA ring"
+        );
+    }
+    VramBudget::require_blocks(total_kv_blocks, 16)?;
+    Ok((total_kv_blocks, num_prefix_state_slots, cache_layout))
 }

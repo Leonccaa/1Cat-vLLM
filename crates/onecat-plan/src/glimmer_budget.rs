@@ -39,7 +39,10 @@ pub(crate) fn family_aux_headroom_bytes(
         }
         ModelFamily::MuseGlimmer => {
             let local_v = (model_cfg.vocab_size as u64).div_ceil(config.tp_size.max(1) as u64);
-            let qpn_lm = if !model_cfg.tie_word_embeddings {
+            // Keep conservative QPN8/QPN4 headroom when no `.1cw` manifest is available;
+            // skip it when the manifest proves `lm_head` is quantized (NVFP4/FP8/INT8).
+            let fp16_lm_head = pack_probe.is_none_or(|p| p.has_fp16_lm_head);
+            let qpn_lm = if !model_cfg.tie_word_embeddings && fp16_lm_head {
                 (local_v.saturating_mul(h_u64) * 3) / 2
             } else {
                 0
@@ -58,7 +61,9 @@ pub(crate) fn family_aux_headroom_bytes(
                 let df_hd = pack_probe.and_then(|p| p.df_kv_geom).map_or(128, |g| g.2);
                 let df_rope =
                     crate::dflash2_rope_table_bytes(ctx_tokens.max(4096), Some(df_hd)) as u64;
-                let df_scratch = (max_tokens * (h_u64 * 10 + 4096) * 2).max(512 * MIB);
+                let fp16_df = pack_probe.is_none_or(|p| p.has_fp16_dflash2);
+                let df_floor = if fp16_df { 512 * MIB } else { 192 * MIB };
+                let df_scratch = (max_tokens * (h_u64 * 10 + 4096) * 2).max(df_floor);
                 df_rope.saturating_add(df_scratch)
             } else {
                 0
@@ -182,4 +187,53 @@ pub(crate) fn ring_split(
         kv_block_bytes: (layout.total_global_bytes_per_block as u64).max(1),
         prefix_slots,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn issue_2228_nvfp4_glimmer_skips_phantom_fp16_lm_head_qpn_charge() {
+        let cfg = EngineConfig {
+            tp_size: 1,
+            mtp_steps: 7,
+            ..EngineConfig::default()
+        };
+        let model = ModelConfig::from_json_value(&serde_json::json!({
+            "architectures": ["MuseGlimmerForConditionalGeneration"],
+            "model_type": "muse_glimmer",
+            "quantization_config": {"quant_method": "compressed-tensors", "format": "nvfp4-pack-quantized"},
+            "text_config": {
+                "vocab_size": 262144,
+                "hidden_size": 5120,
+                "intermediate_size": 16384,
+                "num_hidden_layers": 52,
+                "num_attention_heads": 32,
+                "num_key_value_heads": 8,
+                "head_dim": 128,
+                "tie_word_embeddings": false
+            }
+        }))
+        .unwrap();
+        let nvfp4_probe = OnecwPackProbe {
+            has_fp16_lm_head: false,
+            has_fp16_dflash2: false,
+            has_vision_weights: true,
+            ..OnecwPackProbe::default()
+        };
+        let fp16_probe = OnecwPackProbe {
+            has_fp16_lm_head: true,
+            has_fp16_dflash2: true,
+            ..nvfp4_probe
+        };
+        let aux_nvfp4 = family_aux_headroom_bytes(&model, &cfg, Some(nvfp4_probe), 7, 4096, 65536);
+        let aux_fp16 = family_aux_headroom_bytes(&model, &cfg, Some(fp16_probe), 7, 4096, 65536);
+        // NVFP4 lm_head saves ~1.88 GiB phantom QPN8/QPN4 charge vs FP16 lm_head!
+        assert!(
+            aux_fp16 - aux_nvfp4 >= 1800 * MIB,
+            "expected >=1.8 GiB saved on NVFP4 lm_head, got {} MiB",
+            (aux_fp16 - aux_nvfp4) / MIB
+        );
+    }
 }

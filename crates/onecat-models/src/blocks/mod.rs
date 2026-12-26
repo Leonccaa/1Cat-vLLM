@@ -10,6 +10,7 @@ pub mod embed_pool;
 pub mod gdn_pool;
 pub mod graph_runner;
 pub mod kv_arena;
+pub mod kv_budget;
 pub mod lm_head;
 mod lm_head_fast;
 pub mod lm_head_quant;
@@ -47,6 +48,10 @@ pub use gdn_pool::{
 };
 pub use graph_runner::{BucketedGraphRunner, DEFAULT_PRIORITY_BUCKETS, GraphBucketPolicy};
 pub use kv_arena::{KvBlockSliceDesc, KvLayerStorage, KvPageFirstPacker, PagedKvArena};
+pub use kv_budget::{
+    DEFAULT_DEFERRED_RUNTIME_BYTES, LiveKvBudget, PostKvDeferredReserve, compute_live_kv_budget,
+    default_graph_headroom_bytes, query_live_kv_budget, target_free_vram_bytes,
+};
 pub use lm_head::{LmHeadConfig, LmHeadWeight, UnifiedLmHead, finish_ngram_verify_lm_head};
 pub use lm_head_quant::{BoundedW8A8State, HotNvfp4DraftHead, HotQpnDraftHead, PackedQpnWeight};
 pub use moe_dispatch::{MoeExpertDims, MoeExperts, MoeForwardArgs, forward_moe_experts};

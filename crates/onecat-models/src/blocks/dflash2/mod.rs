@@ -146,12 +146,15 @@ impl DFlash2Meta {
         onecat_plan::dflash2_rope_table_bytes(max_pos, Some(self.head_dim as usize))
     }
 
-    /// Conservative VRAM estimate for DFlash2 runtime scratch, aux tap buffers, and QPN8 weights.
-    pub fn estimate_scratch_vram_bytes(
+    /// Conservative VRAM estimate for DFlash2 runtime scratch, aux tap buffers, and optional
+    /// FP16->INT8 QPN8 packed weights (`has_fp16_weights = false` skips ~2.6 GiB phantom QPN8
+    /// charge for NVFP4/FP8 drafters whose projections are never QPN8-repacked).
+    pub fn estimate_scratch_vram_bytes_ex(
         &self,
         tp_size: usize,
         df_max_batch: usize,
         max_step_tokens: usize,
+        has_fp16_weights: bool,
     ) -> usize {
         let tp = tp_size.max(1);
         let h = self.hidden_size as usize;
@@ -168,17 +171,30 @@ impl DFlash2Meta {
             + max_df_toks * self.num_layers * 2 * kv_dim_local * 2;
         let draft_act_bytes = max_df_toks * (h * 12 + q_dim_local * 4 + inter_local * 6);
 
-        // QPN8 packed copies of DFlash2 linear projections (~1 byte/param)
-        let fc_qpn8 = h * (n_taps * h);
-        let per_layer_qpn8 = (q_dim_local + 2 * kv_dim_local) * h
-            + 2 * kv_dim_local * h
-            + h * q_dim_local
-            + 3 * inter_local * h;
-        let all_ctx_kv_qpn8 = self.num_layers * 2 * kv_dim_local * h;
-        let qpn8_bytes = fc_qpn8 + self.num_layers * per_layer_qpn8 + all_ctx_kv_qpn8;
+        let qpn8_bytes = if has_fp16_weights {
+            let fc_qpn8 = h * (n_taps * h);
+            let per_layer_qpn8 = (q_dim_local + 2 * kv_dim_local) * h
+                + 2 * kv_dim_local * h
+                + h * q_dim_local
+                + 3 * inter_local * h;
+            let all_ctx_kv_qpn8 = self.num_layers * 2 * kv_dim_local * h;
+            fc_qpn8 + self.num_layers * per_layer_qpn8 + all_ctx_kv_qpn8
+        } else {
+            0
+        };
 
         // Add 64 MiB alignment / metadata / graph pool safety margin.
         tap_bytes + kv_tmp_bytes + draft_act_bytes + qpn8_bytes + 64 * 1024 * 1024
+    }
+
+    /// Conservative VRAM estimate assuming FP16 DFlash2 linear projections.
+    pub fn estimate_scratch_vram_bytes(
+        &self,
+        tp_size: usize,
+        df_max_batch: usize,
+        max_step_tokens: usize,
+    ) -> usize {
+        self.estimate_scratch_vram_bytes_ex(tp_size, df_max_batch, max_step_tokens, true)
     }
 }
 

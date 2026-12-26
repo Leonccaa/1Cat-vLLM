@@ -576,23 +576,6 @@ pub(super) struct TargetStepPtrs {
     pub(super) out_state_slots: DevicePtr,
 }
 
-/// Extra post-KV physical VRAM headroom delegating to `onecat_plan::post_kv_aux_headroom_bytes`
-/// (DFlash2 RoPE cos/sin table + lazy `VisionWorkspace` scratch when vision weights are packed).
-#[inline]
-pub(super) fn qwen4_extra_post_kv_headroom_bytes(
-    max_context: usize,
-    df_meta_early: Option<&[i32]>,
-    arena: &onecat_weights::WeightArena,
-) -> usize {
-    onecat_plan::post_kv_aux_headroom_bytes(
-        max_context,
-        df_meta_early
-            .and_then(|m| m.get(5).copied())
-            .map(|d| d as usize),
-        onecat_vision::has_vision_weights(arena),
-    )
-}
-
 /// Computes GPU KV bytes per virtual block across all DFlash2 draft layers for `df_kv_codec`.
 #[inline]
 pub(super) fn df_kv_per_block_bytes(

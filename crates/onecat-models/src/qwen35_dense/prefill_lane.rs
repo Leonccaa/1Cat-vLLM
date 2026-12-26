@@ -19,7 +19,8 @@ use crate::blocks::{StepDeviceStaging, StepStagingConfig};
 use crate::{PrefillLaneChunkInput, PrefillLaneRunner};
 
 use super::types::{
-    Qwen35ExecView, Qwen35MtpCoreScratch, Qwen35Scratch, Qwen35Shared, TargetForwardPtrs,
+    Qwen35ExecView, Qwen35GdnDims, Qwen35MtpCoreScratch, Qwen35Scratch, Qwen35Shared,
+    TargetForwardPtrs,
 };
 
 struct Qwen35LaneMtpScratch {
@@ -84,7 +85,7 @@ impl Qwen35PrefillLaneRunner {
             shared.local_q_heads,
             shared.local_kv_heads,
             shared.head_dim,
-            &shared.gdn_pool,
+            Qwen35GdnDims::from_pool(&shared.gdn_pool),
             max_t,
             has_mtp,
             true,

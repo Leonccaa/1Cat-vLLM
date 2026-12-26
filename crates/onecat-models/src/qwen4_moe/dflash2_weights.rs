@@ -21,25 +21,21 @@ use crate::blocks::{
 use super::linear::{pack_m8_concat, pack_m8_single};
 use super::types::{DFlash2LayerWeights, DFlash2State, Qwen4DFlash2Shared};
 
+/// Phase 1 of two-phase "All-Fixed-First, Size-KV-Last" Qwen4 DFlash2 init:
+/// allocates ALL fixed weights, optional FP16->INT8 M8 packs, RoPE table, auxiliary taps,
+/// draft scratch, candidate selector, and metadata slabs before live KV sizing.
 #[allow(clippy::too_many_arguments)]
-pub(super) fn init_dflash2_state(
+pub(super) fn init_dflash2_fixed(
     sess: &Session,
     arena: &WeightArena,
     model_cfg: &ModelConfig,
     meta: &[i32],
     rank: usize,
     tp_size: usize,
-    block_size: i32,
     kv_codec: KvCodecKind,
     max_pos: usize,
-    total_kv_blocks: usize,
-    layout: Option<super::dflash2_ring::Layout>,
     max_step_tokens: usize,
     max_batch: usize,
-    max_blocks_per_seq_cap: usize,
-    dummy_kv_block: i32,
-    dummy_gdn_slot: i32,
-    phys_dummy_gdn_slot: i32,
     df_steps: usize,
     df_max_batch: usize,
     stream: OnecatStream,
@@ -200,23 +196,7 @@ pub(super) fn init_dflash2_state(
         stream,
     )?;
 
-    // DFlash2 KV cache honors Qwen4's active KV codec (using INT8 when main QSA KV is TQ4-NC).
-    let total_kv_blocks = layout.map_or(total_kv_blocks, |l| l.blocks());
     let df_kv_codec = super::buffers::effective_df_kv_codec(kv_codec);
-    let (df_kv_bytes, df_scale_off, df_scale_bytes) = super::buffers::df_kv_buffer_layout(
-        total_kv_blocks,
-        block_size as usize,
-        df_local_kv as usize,
-        df_head_dim as usize,
-        df_kv_codec,
-    );
-    let mut df_k_caches = Vec::with_capacity(df_num_layers);
-    let mut df_v_caches = Vec::with_capacity(df_num_layers);
-    for _ in 0..df_num_layers {
-        df_k_caches.push(sess.alloc_zeroed(df_kv_bytes, stream)?);
-        df_v_caches.push(sess.alloc_zeroed(df_kv_bytes, stream)?);
-    }
-
     let k1 = df_steps + 1;
     let max_df_toks = df_max_batch * k1;
     // Split-K counters of the draft attention: one per query head of the largest batch.
@@ -236,22 +216,6 @@ pub(super) fn init_dflash2_state(
 
     let gdn_rbuf_nmax = max_batch.max(df_max_batch).max(1);
 
-    if rank == 0 {
-        info!(
-            df_layers = df_num_layers,
-            df_steps,
-            df_max_batch,
-            kv_codec = df_kv_codec.as_str(),
-            df_kv_bytes,
-            df_scale_bytes,
-            is_causal = df_is_causal,
-            rope_theta = df_rope_theta,
-            target_layers = ?target_layer_ids,
-            mask_token_id = df_mask_tok,
-            "initialized DFlash2 parallel block speculative draft runner"
-        );
-    }
-
     let meta_slot_elems = max_df_toks
         .max(df_max_batch + 1)
         .max(gdn_rbuf_nmax)
@@ -264,12 +228,7 @@ pub(super) fn init_dflash2_state(
     let mut h_ver_meta_slab = PinnedBuf::filled(14 * meta_slot_elems, 0i32)?;
     for i in 0..df_max_batch {
         h_ver_meta_slab[3 * meta_slot_elems + i] = 1;
-        h_ver_meta_slab[7 * meta_slot_elems + i] = dummy_gdn_slot;
-        h_ver_meta_slab[8 * meta_slot_elems + i] = phys_dummy_gdn_slot;
         h_ver_meta_slab[10 * meta_slot_elems + i] = -1;
-    }
-    for i in 0..max_df_toks {
-        h_ver_meta_slab[11 * meta_slot_elems + i] = dummy_gdn_slot;
     }
 
     let m8_all_ctx_kv = if df_num_layers == 5
@@ -342,7 +301,7 @@ pub(super) fn init_dflash2_state(
     })?;
 
     let shared = Arc::new(Qwen4DFlash2Shared {
-        kv_blocks: total_kv_blocks,
+        kv_blocks: 0,
         kv_codec_kind: df_kv_codec,
         steps: df_steps,
         max_batch: df_max_batch,
@@ -365,11 +324,10 @@ pub(super) fn init_dflash2_state(
         final_norm: DevicePtr::from_raw(df_final_norm),
         layers: df_layers,
         cos_sin_cache: df_cos_sin,
-        k_caches: df_k_caches,
-        v_caches: df_v_caches,
+        k_caches: Vec::new(),
+        v_caches: Vec::new(),
         m8_all_ctx_kv,
     });
-    let bt_cap = df_max_batch * max_blocks_per_seq_cap;
     let draft_mask_stride = df_max_batch * df_steps;
     let mut h_mask_row_ids = vec![0i32; (df_steps + 1) * draft_mask_stride];
     for k_tier in 1..=df_steps {
@@ -399,26 +357,7 @@ pub(super) fn init_dflash2_state(
     // Keyed by 2D `spec_graph_key(0, bucket, k, max_k)` so `max_bucket = 0` allows secondary k tiers.
     let graph_policy = GraphBucketPolicy::priority_eager_with_lazy(0);
     Ok(DFlash2State {
-        ring: layout
-            .map(|l| {
-                // The ring stores the drafter's codec, INT8 under a TQ4-NC main KV.
-                let (data, scale) = super::dflash2_ring::df_block_bytes(
-                    block_size as usize,
-                    df_local_kv as usize,
-                    df_head_dim as usize,
-                    kv_codec,
-                );
-                super::dflash2_ring::Ring::alloc(
-                    sess,
-                    l,
-                    df_max_batch,
-                    [(0, data), (df_scale_off, scale)],
-                    bt_cap,
-                    max_step_tokens,
-                    stream,
-                )
-            })
-            .transpose()?,
+        ring: None,
         shared,
         d_aux_taps,
         d_aux_cat,
@@ -468,8 +407,8 @@ pub(super) fn init_dflash2_state(
         d_draft_out_ids: sess.alloc_zeroed(df_max_batch * df_steps * 4, stream)?,
         d_verify_out_ids: sess.alloc_zeroed(df_max_batch * k1 * 4, stream)?,
         candidate_selector,
-        h_ver_block_table: PinnedBuf::filled(bt_cap, dummy_kv_block)?,
-        last_uploaded_bt: vec![0i32; bt_cap],
+        h_ver_block_table: PinnedBuf::filled(1, 0i32)?,
+        last_uploaded_bt: Vec::new(),
         last_uploaded_bt_row_lens: vec![0usize; df_max_batch],
         last_uploaded_bt_stride: 0,
         h_draft_ids: PinnedBuf::filled(df_max_batch * df_steps, 0i32)?,
@@ -480,4 +419,101 @@ pub(super) fn init_dflash2_state(
         last_verify_eff_b: 0,
         last_verify_k: df_steps,
     })
+}
+
+/// Phase 2 of two-phase Qwen4 DFlash2 init: attaches context KV caches, optional sliding ring,
+/// verify block table, and dummy GDN/KV slots once `alloc_kv_and_gdn_caches` has finished.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn attach_dflash2_kv_caches(
+    state: &mut DFlash2State,
+    sess: &Session,
+    rank: usize,
+    block_size: i32,
+    kv_codec: KvCodecKind,
+    total_kv_blocks: usize,
+    layout: Option<super::dflash2_ring::Layout>,
+    max_step_tokens: usize,
+    max_blocks_per_seq_cap: usize,
+    dummy_kv_block: i32,
+    dummy_gdn_slot: i32,
+    phys_dummy_gdn_slot: i32,
+    stream: OnecatStream,
+) -> Result<()> {
+    let sh = Arc::get_mut(&mut state.shared).ok_or_else(|| {
+        anyhow::anyhow!("attach_dflash2_kv_caches called after sharing Qwen4DFlash2Shared")
+    })?;
+    let eff_blocks = layout.map_or(total_kv_blocks, |l| l.blocks());
+    let df_kv_codec = super::buffers::effective_df_kv_codec(kv_codec);
+    let (df_kv_bytes, df_scale_off, df_scale_bytes) = super::buffers::df_kv_buffer_layout(
+        eff_blocks,
+        block_size as usize,
+        sh.local_kv_heads as usize,
+        sh.head_dim as usize,
+        df_kv_codec,
+    );
+    let mut df_k_caches = Vec::with_capacity(sh.num_layers);
+    let mut df_v_caches = Vec::with_capacity(sh.num_layers);
+    for _ in 0..sh.num_layers {
+        df_k_caches.push(sess.alloc_zeroed(df_kv_bytes, stream)?);
+        df_v_caches.push(sess.alloc_zeroed(df_kv_bytes, stream)?);
+    }
+    let df_max_batch = sh.max_batch;
+    let df_steps = sh.steps;
+    let df_local_kv = sh.local_kv_heads as usize;
+    let df_head_dim = sh.head_dim as usize;
+    sh.kv_blocks = eff_blocks;
+    sh.kv_codec_kind = df_kv_codec;
+    sh.k_caches = df_k_caches;
+    sh.v_caches = df_v_caches;
+
+    let bt_cap = df_max_batch * max_blocks_per_seq_cap.max(1);
+    state.ring = layout
+        .map(|l| {
+            let (data, scale) = super::dflash2_ring::df_block_bytes(
+                block_size as usize,
+                df_local_kv,
+                df_head_dim,
+                kv_codec,
+            );
+            super::dflash2_ring::Ring::alloc(
+                sess,
+                l,
+                df_max_batch,
+                [(0, data), (df_scale_off, scale)],
+                bt_cap,
+                max_step_tokens,
+                stream,
+            )
+        })
+        .transpose()?;
+
+    let max_df_toks = df_max_batch * (df_steps + 1);
+    let slot_elems = state.meta_slot_elems;
+    for i in 0..df_max_batch {
+        state.h_ver_meta_slab[7 * slot_elems + i] = dummy_gdn_slot;
+        state.h_ver_meta_slab[8 * slot_elems + i] = phys_dummy_gdn_slot;
+    }
+    for i in 0..max_df_toks {
+        state.h_ver_meta_slab[11 * slot_elems + i] = dummy_gdn_slot;
+    }
+    state.h_ver_block_table = PinnedBuf::filled(bt_cap, dummy_kv_block)?;
+    state.last_uploaded_bt = vec![0i32; bt_cap];
+    state.last_uploaded_bt_row_lens.fill(0);
+    state.last_uploaded_bt_stride = 0;
+
+    if rank == 0 {
+        info!(
+            df_layers = sh.num_layers,
+            df_steps,
+            df_max_batch,
+            kv_codec = df_kv_codec.as_str(),
+            df_kv_bytes,
+            df_scale_bytes,
+            is_causal = sh.is_causal,
+            target_layers = ?sh.target_layer_ids,
+            mask_token_id = sh.mask_token_id,
+            "initialized DFlash2 parallel block speculative draft runner"
+        );
+    }
+    Ok(())
 }

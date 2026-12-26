@@ -341,6 +341,46 @@ pub(super) struct Qwen35Scratch {
     pub(super) d_workspace: DeviceBuffer,
 }
 
+/// Lightweight GDN geometry needed by `Qwen35Scratch::alloc` before `HybridGdnPool` is allocated.
+#[derive(Debug, Clone, Copy)]
+pub(super) struct Qwen35GdnDims {
+    pub(super) num_layers: usize,
+    pub(super) k_heads_local: i32,
+    pub(super) v_heads_local: i32,
+    pub(super) qkv_dim_local: i32,
+    pub(super) v_dim_local: i32,
+}
+
+impl Qwen35GdnDims {
+    #[inline]
+    pub(super) fn from_dims(
+        num_layers: usize,
+        k_heads_local: i32,
+        v_heads_local: i32,
+        k_head_dim: i32,
+        v_head_dim: i32,
+    ) -> Self {
+        Self {
+            num_layers,
+            k_heads_local,
+            v_heads_local,
+            qkv_dim_local: 2 * k_heads_local * k_head_dim + v_heads_local * v_head_dim,
+            v_dim_local: v_heads_local * v_head_dim,
+        }
+    }
+
+    #[inline]
+    pub(super) fn from_pool(pool: &HybridGdnPool) -> Self {
+        Self {
+            num_layers: pool.layers.len(),
+            k_heads_local: pool.k_heads_local,
+            v_heads_local: pool.v_heads_local,
+            qkv_dim_local: pool.qkv_dim_local,
+            v_dim_local: pool.v_dim_local,
+        }
+    }
+}
+
 impl Qwen35Scratch {
     #[allow(clippy::too_many_arguments)]
     pub(super) fn alloc(
@@ -351,7 +391,7 @@ impl Qwen35Scratch {
         local_q_heads: i32,
         local_kv_heads: i32,
         head_dim: i32,
-        gdn_pool: &HybridGdnPool,
+        gdn_dims: Qwen35GdnDims,
         max_tokens: usize,
         has_mtp: bool,
         is_lane: bool,
@@ -359,13 +399,13 @@ impl Qwen35Scratch {
         let max_t = max_tokens.max(1);
         let q_dim_local = (local_q_heads * head_dim) as usize;
         let kv_dim_local = (local_kv_heads * head_dim) as usize;
-        let qkv_buf_cols = (gdn_pool.qkv_dim_local as usize).max(q_dim_local);
-        let z_or_gate_cols = (gdn_pool.v_dim_local as usize).max(q_dim_local);
-        let attn_out_cols = (gdn_pool.v_dim_local as usize).max(q_dim_local);
-        let fused_proj_cols = (gdn_pool.qkv_dim_local as usize + gdn_pool.v_dim_local as usize)
+        let qkv_buf_cols = (gdn_dims.qkv_dim_local as usize).max(q_dim_local);
+        let z_or_gate_cols = (gdn_dims.v_dim_local as usize).max(q_dim_local);
+        let attn_out_cols = (gdn_dims.v_dim_local as usize).max(q_dim_local);
+        let fused_proj_cols = (gdn_dims.qkv_dim_local as usize + gdn_dims.v_dim_local as usize)
             .max(2 * q_dim_local + 2 * kv_dim_local)
             .max(1);
-        let ba_cols = (gdn_pool.v_heads_local as usize).max(1);
+        let ba_cols = (gdn_dims.v_heads_local as usize).max(1);
 
         let any_separate_mlp = layers.iter().any(|l| l.mlp.is_separate());
         let need_d_gate_up =
@@ -412,9 +452,9 @@ impl Qwen35Scratch {
             .saturating_add(4096)
             .min(fused_gu_cap);
         let fp8_prepack_ws = if is_lane { 0 } else { largest_weight_elems };
-        let gdn_wy_ws_bytes = if !gdn_pool.layers.is_empty() {
-            let k_ws = 2 * (gdn_pool.k_heads_local as usize) * max_t * 128 * 2;
-            let v_ws = (gdn_pool.v_heads_local as usize)
+        let gdn_wy_ws_bytes = if gdn_dims.num_layers > 0 {
+            let k_ws = 2 * (gdn_dims.k_heads_local as usize) * max_t * 128 * 2;
+            let v_ws = (gdn_dims.v_heads_local as usize)
                 * max_t
                 * (2 * 128 * 2 + 64 * 2 + 128 * 4 + 2 * 4);
             k_ws + v_ws + 4096
