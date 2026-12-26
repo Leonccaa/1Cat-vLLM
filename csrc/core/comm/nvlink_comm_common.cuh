@@ -757,40 +757,41 @@ static __device__ __forceinline__ void reduce4_sym_fp16_u4(
   a7 += b7;
 }
 
+// Sums vector `idx` over the group. `own` is this rank's share, which the
+// caller takes from its source buffer in VRAM: without NVLink the staging
+// buffers are mapped host memory, and reading the own one back would cross
+// PCIe.
 template <int WORLD_SIZE>
 static __device__ __forceinline__ void p2p_load_reduce_fp16_v4(
-    void* const* stage_ptrs, size_t idx, int self, int world_size, float& a0,
-    float& a1, float& a2, float& a3, float& a4, float& a5, float& a6,
+    void* const* stage_ptrs, size_t idx, int self, int world_size, uint4 own,
+    float& a0, float& a1, float& a2, float& a3, float& a4, float& a5, float& a6,
     float& a7) {
   if constexpr (WORLD_SIZE == 2) {
-    const uint4* p0 = reinterpret_cast<const uint4*>(stage_ptrs[self]);
     const uint4* p1 = reinterpret_cast<const uint4*>(stage_ptrs[self ^ 1]);
-    const uint4 v0 = p0[idx];
+    const uint4 v0 = own;
     const uint4 v1 = ld_global_cv_v4_u32(&p1[idx]);
     unpack_u4_to_f8(v0, a0, a1, a2, a3, a4, a5, a6, a7);
     add_u4_to_f8(v1, a0, a1, a2, a3, a4, a5, a6, a7);
   } else if constexpr (WORLD_SIZE == 4) {
-    const uint4* p0 = reinterpret_cast<const uint4*>(stage_ptrs[self]);
     const uint4* p1 =
         reinterpret_cast<const uint4*>(stage_ptrs[(self + 1) & 3]);
     const uint4* p2 =
         reinterpret_cast<const uint4*>(stage_ptrs[(self + 2) & 3]);
     const uint4* p3 =
         reinterpret_cast<const uint4*>(stage_ptrs[(self + 3) & 3]);
-    const uint4 v0 = p0[idx];
+    const uint4 v0 = own;
     const uint4 v1 = ld_global_cv_v4_u32(&p1[idx]);
     const uint4 v2 = ld_global_cv_v4_u32(&p2[idx]);
     const uint4 v3 = ld_global_cv_v4_u32(&p3[idx]);
     reduce4_sym_fp16_u4(v0, v1, v2, v3, a0, a1, a2, a3, a4, a5, a6, a7);
   } else if constexpr (WORLD_SIZE == 8) {
-    const uint4* p0 = reinterpret_cast<const uint4*>(stage_ptrs[self]);
     const uint4* p4 =
         reinterpret_cast<const uint4*>(stage_ptrs[(self + 4) & 7]);
     const uint4* p2 =
         reinterpret_cast<const uint4*>(stage_ptrs[(self + 2) & 7]);
     const uint4* p6 =
         reinterpret_cast<const uint4*>(stage_ptrs[(self + 6) & 7]);
-    const uint4 v0 = p0[idx];
+    const uint4 v0 = own;
     const uint4 v4 = ld_global_cv_v4_u32(&p4[idx]);
     const uint4 v2 = ld_global_cv_v4_u32(&p2[idx]);
     const uint4 v6 = ld_global_cv_v4_u32(&p6[idx]);
@@ -821,38 +822,35 @@ static __device__ __forceinline__ void p2p_load_reduce_fp16_v4(
   } else {
     a0 = a1 = a2 = a3 = a4 = a5 = a6 = a7 = 0.0f;
     for (int p = 0; p < world_size; ++p) {
-      const uint4* p_ptr = reinterpret_cast<const uint4*>(stage_ptrs[p]);
-      const uint4 v =
-          (p == self) ? p_ptr[idx] : ld_global_cv_v4_u32(&p_ptr[idx]);
+      const uint4 v = (p == self)
+                          ? own
+                          : ld_global_cv_v4_u32(&reinterpret_cast<const uint4*>(
+                                stage_ptrs[p])[idx]);
       add_u4_to_f8(v, a0, a1, a2, a3, a4, a5, a6, a7);
     }
   }
 }
 
 template <int WORLD_SIZE>
-static __device__ __forceinline__ void p2p_load_reduce_fp32_v4(void* const* stage_ptrs,
-                                                        size_t idx, int self,
-                                                        int world_size,
-                                                        float& a0, float& a1,
-                                                        float& a2, float& a3) {
+static __device__ __forceinline__ void p2p_load_reduce_fp32_v4(
+    void* const* stage_ptrs, size_t idx, int self, int world_size, uint4 own,
+    float& a0, float& a1, float& a2, float& a3) {
   if constexpr (WORLD_SIZE == 2) {
-    const uint4* p0 = reinterpret_cast<const uint4*>(stage_ptrs[self]);
     const uint4* p1 = reinterpret_cast<const uint4*>(stage_ptrs[self ^ 1]);
-    const uint4 v0 = p0[idx];
+    const uint4 v0 = own;
     const uint4 v1 = ld_global_cv_v4_u32(&p1[idx]);
     a0 = __uint_as_float(v0.x) + __uint_as_float(v1.x);
     a1 = __uint_as_float(v0.y) + __uint_as_float(v1.y);
     a2 = __uint_as_float(v0.z) + __uint_as_float(v1.z);
     a3 = __uint_as_float(v0.w) + __uint_as_float(v1.w);
   } else if constexpr (WORLD_SIZE == 4) {
-    const uint4* p0 = reinterpret_cast<const uint4*>(stage_ptrs[self]);
     const uint4* p1 =
         reinterpret_cast<const uint4*>(stage_ptrs[(self + 1) & 3]);
     const uint4* p2 =
         reinterpret_cast<const uint4*>(stage_ptrs[(self + 2) & 3]);
     const uint4* p3 =
         reinterpret_cast<const uint4*>(stage_ptrs[(self + 3) & 3]);
-    const uint4 v0 = p0[idx];
+    const uint4 v0 = own;
     const uint4 v1 = ld_global_cv_v4_u32(&p1[idx]);
     const uint4 v2 = ld_global_cv_v4_u32(&p2[idx]);
     const uint4 v3 = ld_global_cv_v4_u32(&p3[idx]);
@@ -865,14 +863,13 @@ static __device__ __forceinline__ void p2p_load_reduce_fp32_v4(void* const* stag
     a3 = (__uint_as_float(v0.w) + __uint_as_float(v2.w)) +
          (__uint_as_float(v1.w) + __uint_as_float(v3.w));
   } else if constexpr (WORLD_SIZE == 8) {
-    const uint4* p0 = reinterpret_cast<const uint4*>(stage_ptrs[self]);
     const uint4* p4 =
         reinterpret_cast<const uint4*>(stage_ptrs[(self + 4) & 7]);
     const uint4* p2 =
         reinterpret_cast<const uint4*>(stage_ptrs[(self + 2) & 7]);
     const uint4* p6 =
         reinterpret_cast<const uint4*>(stage_ptrs[(self + 6) & 7]);
-    const uint4 v0 = p0[idx];
+    const uint4 v0 = own;
     const uint4 v4 = ld_global_cv_v4_u32(&p4[idx]);
     const uint4 v2 = ld_global_cv_v4_u32(&p2[idx]);
     const uint4 v6 = ld_global_cv_v4_u32(&p6[idx]);
@@ -908,9 +905,10 @@ static __device__ __forceinline__ void p2p_load_reduce_fp32_v4(void* const* stag
   } else {
     a0 = a1 = a2 = a3 = 0.0f;
     for (int p = 0; p < world_size; ++p) {
-      const uint4* p_ptr = reinterpret_cast<const uint4*>(stage_ptrs[p]);
-      const uint4 v =
-          (p == self) ? p_ptr[idx] : ld_global_cv_v4_u32(&p_ptr[idx]);
+      const uint4 v = (p == self)
+                          ? own
+                          : ld_global_cv_v4_u32(&reinterpret_cast<const uint4*>(
+                                stage_ptrs[p])[idx]);
       a0 += __uint_as_float(v.x);
       a1 += __uint_as_float(v.y);
       a2 += __uint_as_float(v.z);
