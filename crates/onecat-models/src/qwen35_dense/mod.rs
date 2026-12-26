@@ -227,10 +227,8 @@ impl Qwen35DenseRank {
         //    BEFORE querying live GPU VRAM for KV + GDN pools.
         let max_batch = resolve_max_batch(plan);
         let min_target_kv_blocks = (plan.max_context / (block_size as usize)).clamp(64, 2048);
-        let init_mtp_mb = if mtp_enabled && !dflash2_enabled {
+        let init_mtp_mb = if spec_enabled {
             max_batch.clamp(1, 32)
-        } else if spec_enabled {
-            max_batch.clamp(1, 16)
         } else {
             0
         };
@@ -261,7 +259,9 @@ impl Qwen35DenseRank {
                 replay_eligible,
                 lane_extra_gdn_slots,
             );
-        if mtp_enabled && !dflash2_enabled && max_batch > mtp_max_batch {
+        // Lift MTP-4 and DFlash2 speculative batch caps cleanly to C=32 where VRAM allows
+        // (existing KV-budget loop below steps down automatically on 16 GB GPUs).
+        if spec_enabled && max_batch > mtp_max_batch {
             mtp_max_batch = max_batch.min(32);
             usable_gdn_slots = compute_qwen35_logical_gdn_slots(
                 max_batch,

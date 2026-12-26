@@ -19,6 +19,76 @@
 
 namespace onecat::sm70::fp8_detail {
 
+static __device__ __forceinline__ void fp8_scale_h2x4_safe(
+    half2& h0, half2& h1, half2& h2, half2& h3, float sc) {
+  const float asc = fabsf(sc);
+  if (asc >= 0.01f && asc <= 32768.0f) {
+    const half2 sc2 = __float2half2_rn(sc);
+    h0 = __hmul2(h0, sc2);
+    h1 = __hmul2(h1, sc2);
+    h2 = __hmul2(h2, sc2);
+    h3 = __hmul2(h3, sc2);
+  } else {
+    const float2 f0 = __half22float2(h0);
+    const float2 f1 = __half22float2(h1);
+    const float2 f2 = __half22float2(h2);
+    const float2 f3 = __half22float2(h3);
+    h0 = __floats2half2_rn(f0.x * sc, f0.y * sc);
+    h1 = __floats2half2_rn(f1.x * sc, f1.y * sc);
+    h2 = __floats2half2_rn(f2.x * sc, f2.y * sc);
+    h3 = __floats2half2_rn(f3.x * sc, f3.y * sc);
+  }
+}
+
+static __device__ __forceinline__ void apply_scale_half2x4(
+    half2& h0, half2& h1, half2& h2, half2& h3, float sc, half2 sc2,
+    bool fast_sc) {
+  if (fast_sc) {
+    h0 = __hmul2(h0, sc2);
+    h1 = __hmul2(h1, sc2);
+    h2 = __hmul2(h2, sc2);
+    h3 = __hmul2(h3, sc2);
+  } else {
+    const float2 f0 = __half22float2(h0);
+    const float2 f1 = __half22float2(h1);
+    const float2 f2 = __half22float2(h2);
+    const float2 f3 = __half22float2(h3);
+    h0 = __floats2half2_rn(f0.x * sc, f0.y * sc);
+    h1 = __floats2half2_rn(f1.x * sc, f1.y * sc);
+    h2 = __floats2half2_rn(f2.x * sc, f2.y * sc);
+    h3 = __floats2half2_rn(f3.x * sc, f3.y * sc);
+  }
+}
+
+static __device__ __forceinline__ void acc_fma_scale(MmaAcc8& dst,
+                                                     const MmaAcc8& src,
+                                                     float sc) {
+  dst.v0 = fmaf(src.v0, sc, dst.v0);
+  dst.v1 = fmaf(src.v1, sc, dst.v1);
+  dst.v2 = fmaf(src.v2, sc, dst.v2);
+  dst.v3 = fmaf(src.v3, sc, dst.v3);
+  dst.v4 = fmaf(src.v4, sc, dst.v4);
+  dst.v5 = fmaf(src.v5, sc, dst.v5);
+  dst.v6 = fmaf(src.v6, sc, dst.v6);
+  dst.v7 = fmaf(src.v7, sc, dst.v7);
+}
+
+static __device__ __forceinline__ float dot8_u4_w_f32(uint4 a4, float2 w0,
+                                                      float2 w1, float2 w2,
+                                                      float2 w3) {
+  const float2 a0 = __half22float2(*reinterpret_cast<const half2*>(&a4.x));
+  const float2 a1 = __half22float2(*reinterpret_cast<const half2*>(&a4.y));
+  const float2 a2 = __half22float2(*reinterpret_cast<const half2*>(&a4.z));
+  const float2 a3 = __half22float2(*reinterpret_cast<const half2*>(&a4.w));
+  return fmaf(a0.x, w0.x,
+              fmaf(a0.y, w0.y,
+                   fmaf(a1.x, w1.x,
+                        fmaf(a1.y, w1.y,
+                             fmaf(a2.x, w2.x,
+                                  fmaf(a2.y, w2.y,
+                                       fmaf(a3.x, w3.x, a3.y * w3.y)))))));
+}
+
 struct PackConcatPod {
   const half* s0;
   const half* s1;

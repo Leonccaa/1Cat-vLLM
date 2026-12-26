@@ -10,9 +10,7 @@ use onecat_weights::WeightArena;
 
 use crate::LinearWeight;
 use crate::blocks::dflash2::DFlash2Shared;
-use crate::blocks::{
-    DenseMlpWeights, HybridGdnPool, KvLayerStorage, PackedQpnWeight, PagedKvArena, VisionBridge,
-};
+use crate::blocks::{DenseMlpWeights, HybridGdnPool, KvLayerStorage, PagedKvArena, VisionBridge};
 
 pub(super) enum GdnQkvzProj {
     Fused(LinearWeight),
@@ -252,9 +250,6 @@ pub(super) struct MtpRunnerState {
     pub(super) verify_done_ev: Event,
     pub(super) sync_launched_in_round: bool,
 
-    // Lazily packed INT4-QPN4 Target Verify coarse LM head (exact FP16 Stage-2 certified, M <= 8)
-    pub(super) qpn4_verify_head: Option<PackedQpnWeight>,
-    pub(super) qpn4_verify_initialized: bool,
     pub(super) stochastic: Option<crate::blocks::SpecStochasticScratch>,
     pub(super) last_draft_dist: Option<crate::DraftTopKDist>,
 }

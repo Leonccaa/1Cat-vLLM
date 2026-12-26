@@ -104,8 +104,8 @@ impl UnifiedLmHead {
         Ok(())
     }
 
-    /// Runs Qwen3.5/3.8 lossless `BoundedW8A8` Target Verify greedy argmax (`M <= 40`),
-    /// falling back transparently to exact FP16 `project_and_local_argmax` + `finish_greedy_argmax`.
+    /// Runs Qwen3.5/3.8 lossless Target Verify greedy argmax (INT4-QPN4 coarse + exact FP16
+    /// Stage-2 certification + 1-hop `p2p_ll_top1x` when packed, else `BoundedW8A8`, else FP16).
     #[allow(clippy::too_many_arguments)]
     pub fn run_bounded_w8a8_verify_argmax(
         &self,
@@ -118,6 +118,20 @@ impl UnifiedLmHead {
         ws_bytes: usize,
         stream: OnecatStream,
     ) -> Result<()> {
+        if (1..=256).contains(&num_tokens)
+            && self.can_capture_argmax(comm)
+            && self.project_qpn4_certify_local_argmax(lm_input, num_tokens, stream)?
+        {
+            return self.finish_greedy_argmax(
+                comm,
+                num_tokens,
+                out_token_ids,
+                true,
+                true,
+                false,
+                stream,
+            );
+        }
         let used_bounded = if num_tokens <= 256
             && self.vocab_owned()
             && self.can_capture_argmax(comm)
@@ -586,6 +600,10 @@ impl UnifiedLmHead {
     ) -> Result<bool> {
         if self.vocab_owned()
             && (1..=512).contains(&num_rows)
+            && (num_rows as usize) * 4 <= self.d_local_max_vals.len()
+            && (num_rows as usize) * 4 <= self.d_local_max_ids.len()
+            && (self.vocab_local % 32) == 0
+            && (self.hidden_size % 64) == 0
             && let (Some(pw4), Some(fp16_ptr)) =
                 (self.qpn4_draft.as_ref(), self.weight.as_fp16_ptr())
         {

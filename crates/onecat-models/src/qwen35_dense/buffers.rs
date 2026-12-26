@@ -127,8 +127,6 @@ pub(super) fn init_mtp_runner_state(
         last_bt_stride: 0,
         verify_done_ev: Event::new(sess, false)?,
         sync_launched_in_round: false,
-        qpn4_verify_head: None,
-        qpn4_verify_initialized: false,
         stochastic: None,
         last_draft_dist: None,
     })
@@ -244,8 +242,15 @@ impl Qwen35DenseRank {
         bucket_size: usize,
         stream: OnecatStream,
     ) -> Result<()> {
-        self.lm_head
-            .ensure_hot_nvfp4_draft_ready(sess, comm, &self.scratch.d_workspace, stream)?;
+        self.lm_head.ensure_qpn4_ready(sess, comm, stream)?;
+        if !self.dflash2_ref()?.has_candidate_selector() {
+            self.lm_head.ensure_hot_nvfp4_draft_ready(
+                sess,
+                comm,
+                &self.scratch.d_workspace,
+                stream,
+            )?;
+        }
         let active_k = self.active_capture_k();
         let df = self.dflash2_ref()?;
         df.forward_draft(
@@ -270,9 +275,7 @@ impl Qwen35DenseRank {
         bucket_size: usize,
         stream: OnecatStream,
     ) -> Result<()> {
-        if self.lm_head.is_sharded() {
-            let _ = self.lm_head.ensure_p2p_ll_ready(comm, false)?;
-        }
+        self.lm_head.ensure_qpn4_ready(sess, comm, stream)?;
         let active_k = self.active_capture_k();
         let k1 = {
             let df = self.dflash2_ref()?;
@@ -359,8 +362,15 @@ impl Qwen35DenseRank {
         stream: OnecatStream,
     ) -> Result<(Vec<i32>, Vec<i32>)> {
         self.step_io.has_active_mrope = false;
-        self.lm_head
-            .ensure_hot_nvfp4_draft_ready(sess, comm, &self.scratch.d_workspace, stream)?;
+        self.lm_head.ensure_qpn4_ready(sess, comm, stream)?;
+        if !self.dflash2_ref()?.has_candidate_selector() {
+            self.lm_head.ensure_hot_nvfp4_draft_ready(
+                sess,
+                comm,
+                &self.scratch.d_workspace,
+                stream,
+            )?;
+        }
         let lm_sharded = self.lm_head.is_sharded();
         let rank = self.shared.rank;
         let sync_verify_on_host = rank == 0 || comm.is_none() || !lm_sharded;

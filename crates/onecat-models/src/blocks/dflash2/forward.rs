@@ -108,7 +108,7 @@ impl SharedDFlash2Engine {
         let softmax_scale = 1.0f32 / (sh.head_dim as f32).sqrt();
         let p2p_ll = lm_head.ensure_p2p_ll_ready(comm, false)?;
         let can_fused_df_ar = sh.host.tp_size == 4
-            && h == 2048
+            && (h == 2048 || h == 5120)
             && (8 % k1) == 0
             && sh.conv_taps == 2
             && sh.conv_group_size == 16
@@ -347,7 +347,7 @@ impl SharedDFlash2Engine {
                         out_norm: self.d_draft_hidden.as_mut_ptr(),
                         out_res_f32: self.d_draft_residual.as_mut_ptr(),
                         num_tokens,
-                        hidden_size: 0,
+                        hidden_size: h,
                         block_size: k1 as i32,
                         d_stride0: delta_row_stride,
                         d_stride1: sh.conv_num_groups,
@@ -497,7 +497,7 @@ impl SharedDFlash2Engine {
                         out_norm: self.d_draft_hidden.as_mut_ptr(),
                         out_res_f32: self.d_draft_residual.as_mut_ptr(),
                         num_tokens,
-                        hidden_size: 0,
+                        hidden_size: h,
                         block_size: k1 as i32,
                         d_stride0: delta_row_stride,
                         d_stride1: sh.conv_num_groups,
@@ -647,7 +647,7 @@ impl SharedDFlash2Engine {
         stream: OnecatStream,
     ) -> Result<()> {
         if let Some(ref pw) = l.m8_qkv
-            && (num_tokens <= 40 || (num_tokens <= 128 && pw.n >= 4096))
+            && (num_tokens <= 40 || (num_tokens <= 128 && (pw.n >= 4096 || pw.k >= 4096)))
         {
             let outs_arr = [
                 DeviceMutPtr::from_buf(&self.d_draft_q),

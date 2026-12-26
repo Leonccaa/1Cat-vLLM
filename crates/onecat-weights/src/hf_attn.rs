@@ -5,7 +5,9 @@
 
 use anyhow::{Context, Result, bail};
 
-use crate::hf_fp8::{emit_fp8_gated_q, emit_fp8_gdn_qkv};
+use crate::hf_fp8::{
+    emit_fp8_fused_full_attn_qkv, emit_fp8_fused_gdn_qkvz, emit_fp8_gated_q, emit_fp8_gdn_qkv,
+};
 use crate::hf_linear::{
     LinearFmt, RankCtx, ShardMode, detect_linear_fmt, emit_fp16_tensor, emit_nvfp4_pair,
     emit_sharded_bias, emit_sharded_linear, load_rank_col_fp16, resolve_nvfp4_keys,
@@ -147,6 +149,16 @@ pub(crate) fn emit_fused_gdn_qkvz(
             )?;
             Ok(true)
         }
+        (LinearFmt::Fp8Block, LinearFmt::Fp8Block) => emit_fp8_fused_gdn_qkvz(
+            writer,
+            src,
+            hf_qkv_prefix,
+            hf_z_prefix,
+            canonical_prefix,
+            key_dim,
+            val_dim,
+            ctx,
+        ),
         _ => Ok(false),
     }
 }
@@ -491,6 +503,42 @@ pub(crate) fn emit_fused_full_attn_qkv(
             Some(num_kv_heads),
         )?;
         return Ok("q_qgate+k+v");
+    }
+
+    if q_fmt == LinearFmt::Fp8Block
+        && k_fmt == LinearFmt::Fp8Block
+        && v_fmt == LinearFmt::Fp8Block
+        && let Some([q_n, k_n, v_n]) = emit_fp8_fused_full_attn_qkv(
+            writer,
+            src,
+            hf_q_prefix,
+            hf_k_prefix,
+            hf_v_prefix,
+            canonical_attn_prefix,
+            num_heads,
+            num_kv_heads,
+            head_dim,
+            attn_output_gate,
+            ctx,
+        )?
+    {
+        emit_fused_qkv_bias(
+            writer,
+            src,
+            hf_q_prefix,
+            hf_k_prefix,
+            hf_v_prefix,
+            &format!("{canonical_attn_prefix}.qkv_gate_proj.bias"),
+            q_n,
+            k_n,
+            v_n,
+            num_heads,
+            head_dim,
+            attn_output_gate,
+            num_kv_heads,
+            ctx,
+        )?;
+        return Ok("qkv_gate_fp8");
     }
 
     emit_gated_q_separate(
