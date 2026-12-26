@@ -1020,9 +1020,9 @@ extern "C" OnecatStatus onecat_pinned_alloc(void** out_ptr, size_t bytes) {
   if (bytes == 0) {
     return ONECAT_OK;
   }
-  return onecat::detail::check_cuda(
+  return onecat::detail::check_cuda_pinned_alloc(
       cudaHostAlloc(out_ptr, bytes, cudaHostAllocPortable | cudaHostAllocMapped),
-      "onecat_pinned_alloc");
+      "onecat_pinned_alloc", bytes);
 }
 
 extern "C" OnecatStatus onecat_pinned_free(void* ptr) {

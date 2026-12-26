@@ -157,6 +157,12 @@ struct ScopedDevice {
 // Unregisters and unmaps memory of onecat_pinned_alloc_prefault; *ours is false for any other pointer.
 cudaError_t release_prefaulted(void* ptr, bool* ours);
 
+// Reports a pinned-host CUDA allocation/registration failure, appending an
+// actionable RLIMIT_MEMLOCK diagnostic when the effective memlock limit is below
+// the requested byte count (system unit vs systemd --user unit vs Docker).
+OnecatStatus check_cuda_pinned_alloc(cudaError_t err, const char* op,
+                                     size_t requested_bytes);
+
 }  // namespace onecat::detail
 
 #define ONECAT_CUDA_CHECK(expr)                                             \
