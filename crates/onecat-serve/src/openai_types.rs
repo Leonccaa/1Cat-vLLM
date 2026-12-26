@@ -17,6 +17,7 @@ use crate::chat_template::{
 use crate::grammar::ResponseFormat;
 use crate::metrics::ServeMetrics;
 use crate::openai_multi_stream::CompletionOffsetTracker;
+use crate::tool_history::history_arguments;
 
 #[derive(Debug, Clone, Deserialize)]
 #[serde(untagged)]
@@ -80,16 +81,7 @@ impl ChatMessage {
                         .to_string();
                     let fn_obj = c.get("function")?;
                     let name = fn_obj.get("name").and_then(Value::as_str)?.to_string();
-                    let raw_args = fn_obj
-                        .get("arguments")
-                        .cloned()
-                        .unwrap_or_else(|| Value::Object(Map::new()));
-                    let arguments = match raw_args {
-                        Value::String(s) => {
-                            serde_json::from_str::<Value>(&s).unwrap_or(Value::String(s))
-                        }
-                        other => other,
-                    };
+                    let arguments = history_arguments(&name, fn_obj.get("arguments").cloned());
                     Some(TemplateToolCall {
                         id,
                         kind: "function".to_string(),

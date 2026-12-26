@@ -490,7 +490,7 @@ impl ContinuousScheduler {
             restored_prefix_hash: None,
             checkpoint_targets: Vec::new(),
             periodic_checkpoints: Vec::new(),
-            split_checkpoints: Vec::new(),
+            split_checkpoints: Default::default(),
             prompt_processed: prompt_len,
             initial_uncached_tokens: prompt_len.saturating_sub(reserved.cached_tokens),
             admitted_at: now,

@@ -5,6 +5,7 @@
 
 #include "dense_tiled_hmma.cuh"
 #include "fp8_gemm_common.cuh"
+#include "fp8_rows_sm70.cuh"
 
 namespace {
 
@@ -1105,6 +1106,34 @@ extern "C" OnecatStatus onecat_gemm_int8_qpn8_sm70(
   const bool split_out = (num_outs > 1);
   const unsigned int qpn_ctas = static_cast<unsigned int>(total_n >> 4);
   const int32_t ba_row_stride = (a_out == nullptr) ? ba_n : (ba_n >> 1);
+
+  // Single-launch row-streamed INT8-QPN8 HMMA884 for M = 17..128 (zero
+  // workspace, double-buffered SMEM activations, 100% SM saturation on DFlash2
+  // `fc` K=25600 and all draft projections).
+  if (total_m >= 17 && total_m <= 128 && !fused_ba && num_outs <= 5 &&
+      !((k == 2048 || k == 2560) && total_m <= 32 && total_n >= 1280) &&
+      ((reinterpret_cast<uintptr_t>(a) & 15u) == 0u)) {
+    bool all_out_mod32 = true;
+    for (int i = 0; i < num_outs; ++i) {
+      if ((n_list[i] % 32) != 0) all_out_mod32 = false;
+    }
+    if (all_out_mod32) {
+      onecat::sm70::dense_detail::MultiOutPod mo{};
+      mo.num_outs = num_outs;
+      int32_t acc = 0;
+      for (int i = 0; i < num_outs; ++i) {
+        mo.outs[i] = static_cast<half*>(outputs[i]);
+        mo.out_n[i] = n_list[i];
+        acc += n_list[i];
+        mo.out_end[i] = acc;
+      }
+      OnecatStatus st = onecat::sm70::dense_detail::launch_int8_qpn8_rows(
+          cw, sc, static_cast<const half*>(a), mo, alpha, total_m, total_n, k,
+          cu_stream);
+      if (st == ONECAT_OK) return ONECAT_OK;
+      if (st != ONECAT_ERR_UNSUPPORTED) return st;
+    }
+  }
 
   // Unified single-pass SMEM-staged Volta HMMA884 fast path for M = 17..512
   // (eliminates 4x weight re-reads on 27B DFlash2-7 C=8/16 and Qwen4-35B!).

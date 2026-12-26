@@ -10,6 +10,7 @@ use std::time::Instant;
 use anyhow::Result;
 use onecat_models::deepseek_v41::{DSPARK_VERIFY_K, PipelineStageConfig};
 use onecat_models::{DeepseekV41Rank, ModelRunner};
+use onecat_ops::linear::load_gemm_code;
 use onecat_ops::{Comm, GraphCache, Session, stream_sync};
 use onecat_plan::{EngineConfig, ModelConfig, SM70ExecutionPlan};
 use onecat_weights::{LoadOptions, WeightArena};
@@ -82,6 +83,7 @@ pub(super) fn stage_rank_init(
 ) -> Result<(DeepseekV41Rank, GraphCache, StageSamplerBufs, StageRankInit)> {
     let prep_res = (|| -> Result<(DeepseekV41Rank, onecat_weights::LoadTimings, onecat_ops::OnecatStream)> {
         sess.bind_thread()?;
+        load_gemm_code(sess, sess.compute_stream())?;
         let load_opts = LoadOptions {
             loader_threads: config.loader_threads,
             ring_slots: 4,

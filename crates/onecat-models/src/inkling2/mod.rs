@@ -204,113 +204,14 @@ impl Inkling2Rank {
 
         let max_batch = resolve_max_batch(plan);
         let max_blocks_per_seq_cap = plan.max_context.div_ceil(plan.block_size) + 1;
-        let prelim_step_tokens = plan.prefill_chunk.max(max_batch).max(256);
-
         let dspark_kv_budget = if plan.mtp_steps > 0 {
             Inkling2DSparkState::peek_kv_budget(&arena, stream)?
         } else {
             None
         };
-        let num_prefix_state_slots = if plan.enable_prefix_cache
-            && (!resolved.sconv_specs.is_empty() || num_swa_kv_layers > 0)
-        {
-            if plan.prefix_state.l1_gpu_slots > 0 {
-                plan.prefix_state.l1_gpu_slots.clamp(1, 256)
-            } else {
-                max_batch.saturating_mul(4).clamp(48, 128)
-            }
-        } else {
-            0usize
-        };
-        let max_swa_window = resolved
-            .max_swa_window
-            .max(dspark_kv_budget.map_or(0, |b| b.swa_window));
-        let dspark_global_layers = dspark_kv_budget.map_or(0, |b| b.num_global_layers);
-        let dspark_swa_layers = dspark_kv_budget.map_or(0, |b| b.num_swa_layers);
-        let cache_layout = onecat_plan::Inkling2CacheLayout::resolve(
-            num_kv_layers,
-            num_swa_kv_layers,
-            dspark_global_layers,
-            dspark_swa_layers,
-            plan.kv_codec,
-            block_size as usize,
-            local_kv_heads as usize,
-            head_dim as usize,
-            max_swa_window,
-            plan.prefill_chunk.max(plan.mtp_steps + 1),
-            max_batch,
-            num_prefix_state_slots,
-        );
-        let num_swa_active_rings = cache_layout.num_active_rings;
-        let swa_ring_blocks = cache_layout.ring_blocks;
-        let swa_tail_blocks = cache_layout.tail_blocks;
-        let swa_ring_total_blocks = cache_layout.swa_ring_total_blocks;
-        let swa_prefix_total_blocks = cache_layout.swa_prefix_total_blocks;
-        let swa_fixed_bytes = cache_layout.total_swa_fixed_bytes;
-        let total_kv_per_block = cache_layout.total_global_bytes_per_block.max(1);
-        let weight_delta = (arena.manifest.arena_bytes as usize)
-            .saturating_sub(plan.vram.estimated_weights_bytes as usize);
-        let extra_scratch = (if dspark_kv_budget.is_some() {
-            640 * 1024 * 1024
-        } else {
-            256 * 1024 * 1024
-        }) + (if has_loop { 192 * 1024 * 1024 } else { 0 })
-            + VisionBridge::estimated_post_kv_workspace_bytes(&arena);
-        let avail_kv_bytes = (plan.vram.kv_cache_bytes as usize).saturating_sub(
-            weight_delta
-                .saturating_add(extra_scratch)
-                .saturating_add(swa_fixed_bytes),
-        );
-        let total_kv_blocks = if num_swa_kv_layers > 0 {
-            avail_kv_bytes / total_kv_per_block
-        } else {
-            (avail_kv_bytes / total_kv_per_block).min(plan.vram.num_kv_blocks)
-        };
-        onecat_plan::VramBudget::require_blocks(total_kv_blocks, 16)?;
-
-        let kv_arena = PagedKvArena::alloc(
-            sess,
-            num_kv_layers,
-            total_kv_blocks,
-            block_size as usize,
-            local_kv_heads as usize,
-            head_dim as usize,
-            plan.kv_codec,
-            stream,
-        )?;
-
-        let lm_head_fp16_ptr = match resolved.lm_head {
-            crate::LinearWeight::Fp16 { weight, .. } => Some(weight),
-            _ => None,
-        };
-        let dspark = if plan.mtp_steps > 0 {
-            Inkling2DSparkState::try_load(
-                sess,
-                &arena,
-                plan,
-                hidden_size,
-                num_layer_visits,
-                model_cfg.rms_norm_eps,
-                prelim_step_tokens,
-                max_batch,
-                max_blocks_per_seq_cap,
-                total_kv_blocks,
-                swa_ring_total_blocks,
-                swa_prefix_total_blocks,
-                rank,
-                lm_head_fp16_ptr,
-                resolved.lm_head_vocab_local,
-                stream,
-            )?
-        } else {
-            None
-        };
-
-        let mut accel = plan.accel.clone();
-        let dspark_k = dspark.as_ref().map_or(0, Inkling2DSparkState::steps);
-        let dspark_max_b = dspark.as_ref().map_or(0, Inkling2DSparkState::max_batch);
-        let ngram_k = if dspark.is_none()
-            && plan.mtp_steps > 0
+        let prelim_spec_k = if dspark_kv_budget.is_some() {
+            plan.mtp_steps.clamp(1, 7)
+        } else if plan.mtp_steps > 0
             && plan.accel.spec.policy == SpecAccelPolicy::NgramLookup
             && plan.accel.spec.active
         {
@@ -318,90 +219,29 @@ impl Inkling2Rank {
         } else {
             0
         };
-        let ngram_max_batch = if ngram_k > 0 { max_batch.min(8) } else { 0 };
-        if dspark.is_some() {
-            accel.spec = AccelDecision::active(
-                SpecAccelPolicy::DSparkMarkov,
-                format!("Inkling2 DSpark-{dspark_k} loaded from .1cw"),
-            );
-            accel.spec_draft_steps = dspark_k;
-        }
-        let active_spec_k = dspark_k.max(ngram_k);
-        let active_spec_batch = dspark_max_b.max(ngram_max_batch);
-        let max_verify_tokens = active_spec_batch * (active_spec_k + 1);
-
-        let usable_state_slots = max_batch + 2 + max_verify_tokens;
-        let dummy_state_slot = usable_state_slots as i32;
-        let prefix_slot_start = (usable_state_slots + 1) as i32;
-        let total_state_slots = usable_state_slots + 1 + num_prefix_state_slots;
-
-        let mut sconv_states = Vec::with_capacity(num_sconv_ops);
-        for &(channels, kernel_size) in &resolved.sconv_specs {
-            let state_len = (kernel_size as usize).saturating_sub(1);
-            let slot_bytes = (channels as usize) * state_len * 2;
-            let conv_state = sess.alloc_zeroed(total_state_slots * slot_bytes, stream)?;
-            sconv_states.push(SConvStateStorage {
-                conv_state,
-                slot_bytes,
-            });
-        }
-
-        let (d_unit_q_start, d_verify_out_slots) = if active_spec_k > 0 && !sconv_states.is_empty()
-        {
-            let unit_q = sess.alloc_buffer(8)?;
-            unit_q.copy_from_host_slice(&[0i32, 1i32], stream)?;
-            let out_slots = sess.alloc_zeroed(max_verify_tokens.max(1) * 4, stream)?;
-            (unit_q, out_slots)
+        let prelim_spec_batch = if dspark_kv_budget.is_some() {
+            max_batch.min(64)
+        } else if prelim_spec_k > 0 {
+            max_batch.min(8)
         } else {
-            (sess.alloc_buffer(0)?, sess.alloc_buffer(0)?)
+            0
         };
-
-        let max_step_tokens = prelim_step_tokens.max(max_verify_tokens);
-        let max_logit_rows = max_batch.max(max_verify_tokens);
+        let prelim_verify_tokens = prelim_spec_batch * (prelim_spec_k + 1);
+        let prelim_step_tokens = plan
+            .prefill_chunk
+            .max(max_batch)
+            .max(prelim_verify_tokens)
+            .max(256);
+        let max_step_tokens = prelim_step_tokens;
+        let max_logit_rows = max_batch.max(prelim_verify_tokens);
         let graph_max_kv_len = plan.max_context.min(1_048_576) as i32;
 
-        let swa_ring = if num_swa_kv_layers > 0 {
-            Some(SwaRingManager::alloc(
-                sess,
-                num_swa_kv_layers,
-                num_swa_active_rings,
-                swa_ring_blocks,
-                swa_tail_blocks,
-                max_swa_window,
-                block_size as usize,
-                local_kv_heads as usize,
-                head_dim as usize,
-                plan.kv_codec,
-                total_state_slots,
-                dummy_state_slot,
-                prefix_slot_start,
-                num_prefix_state_slots,
-                max_batch,
-                max_step_tokens,
-                max_blocks_per_seq_cap,
-                stream,
-            )?)
-        } else {
-            None
+        // All-Fixed-First: allocate LM head, VisionBridge, AttnRes stack, and all activation /
+        // workspace scratch buffers BEFORE measuring live VRAM for KV + SWA rings.
+        let lm_head_fp16_ptr = match resolved.lm_head {
+            crate::LinearWeight::Fp16 { weight, .. } => Some(weight),
+            _ => None,
         };
-
-        let step_io = StepDeviceStaging::alloc(
-            sess,
-            &StepStagingConfig {
-                max_step_tokens,
-                max_batch,
-                max_pad_tokens: max_batch.max(max_verify_tokens),
-                max_blocks_per_seq_cap,
-                dummy_kv_block: kv_arena.dummy_block,
-                dummy_state_slot,
-                has_slot_mapping: true,
-                has_state_slots: true,
-                has_token_to_seq: false,
-                has_mrope_positions: false,
-            },
-            stream,
-        )?;
-
         let lm_head = UnifiedLmHead::new(
             sess,
             LmHeadConfig {
@@ -416,7 +256,7 @@ impl Inkling2Rank {
                 max_full_logit_rows: max_logit_rows,
                 max_last_hidden_rows: max_batch,
                 alloc_packed_argmax: false,
-                alloc_verify_tokens: max_verify_tokens.max(1),
+                alloc_verify_tokens: prelim_verify_tokens.max(1),
                 lm_head_policy: plan.accel.lm_head.policy,
                 top1_policy: plan.accel.lm_head_top1.policy,
                 weight: LmHeadWeight::Linear(resolved.lm_head),
@@ -444,15 +284,6 @@ impl Inkling2Rank {
                 has_loop,
                 num_core_layers,
             )?)
-        } else {
-            None
-        };
-        let ngram_drafter = if ngram_k > 0 {
-            Some(NgramLookupDrafter::new(
-                ngram_k,
-                ngram_max_batch,
-                usable_state_slots,
-            ))
         } else {
             None
         };
@@ -517,10 +348,6 @@ impl Inkling2Rank {
             .loop_cfg
             .as_ref()
             .map_or(0, |lc| lc.gate_rank as usize);
-        // Sub-step 1B (ref only): resolve the replica-wide loop-blend mode and
-        // allocate its scratch group (fail-closed selection + OOM-only legacy
-        // retry + per-rank fallback logging live in loop_blend_mode.rs). `ref`
-        // reuses existing C ABI entry points, so this is ABI-neutral.
         let loop_scratch = configure_loop_blend_scratch(
             &LoopBlendScratchConfig {
                 selection: plan.loop_blend,
@@ -647,7 +474,175 @@ impl Inkling2Rank {
             has_moe.then_some(resolved.max_moe_top_k as usize),
         );
         let d_workspace = sess.alloc_buffer(workspace_bytes)?;
+        ops_mem::stream_sync(stream)?;
 
+        // Size-KV-Last: measure live free VRAM and budget KV, SWA ring, and prefix state slots.
+        let max_swa_window = resolved
+            .max_swa_window
+            .max(dspark_kv_budget.map_or(0, |b| b.swa_window));
+        let dspark_global_layers = dspark_kv_budget.map_or(0, |b| b.num_global_layers);
+        let dspark_swa_layers = dspark_kv_budget.map_or(0, |b| b.num_swa_layers);
+        let (total_kv_blocks, num_prefix_state_slots, cache_layout) =
+            weights_helpers::resolve_inkling2_live_kv_and_swa_budget(
+                sess,
+                &arena,
+                plan,
+                rank,
+                num_kv_layers,
+                num_swa_kv_layers,
+                dspark_global_layers,
+                dspark_swa_layers,
+                dspark_kv_budget.is_some(),
+                prelim_spec_k,
+                max_swa_window,
+                block_size as usize,
+                local_kv_heads as usize,
+                head_dim as usize,
+                max_batch,
+                max_step_tokens,
+                max_blocks_per_seq_cap,
+                &resolved.sconv_specs,
+            )?;
+        let num_swa_active_rings = cache_layout.num_active_rings;
+        let swa_ring_blocks = cache_layout.ring_blocks;
+        let swa_tail_blocks = cache_layout.tail_blocks;
+        let swa_ring_total_blocks = cache_layout.swa_ring_total_blocks;
+        let swa_prefix_total_blocks = cache_layout.swa_prefix_total_blocks;
+        let swa_fixed_bytes = cache_layout.total_swa_fixed_bytes;
+
+        let kv_arena = PagedKvArena::alloc(
+            sess,
+            num_kv_layers,
+            total_kv_blocks,
+            block_size as usize,
+            local_kv_heads as usize,
+            head_dim as usize,
+            plan.kv_codec,
+            stream,
+        )?;
+        let dspark = if plan.mtp_steps > 0 {
+            Inkling2DSparkState::try_load(
+                sess,
+                &arena,
+                plan,
+                hidden_size,
+                num_layer_visits,
+                model_cfg.rms_norm_eps,
+                prelim_step_tokens,
+                max_batch,
+                max_blocks_per_seq_cap,
+                total_kv_blocks,
+                swa_ring_total_blocks,
+                swa_prefix_total_blocks,
+                rank,
+                lm_head_fp16_ptr,
+                resolved.lm_head_vocab_local,
+                stream,
+            )?
+        } else {
+            None
+        };
+
+        let mut accel = plan.accel.clone();
+        let dspark_k = dspark.as_ref().map_or(0, Inkling2DSparkState::steps);
+        let dspark_max_b = dspark.as_ref().map_or(0, Inkling2DSparkState::max_batch);
+        let ngram_k = if dspark.is_none()
+            && plan.mtp_steps > 0
+            && plan.accel.spec.policy == SpecAccelPolicy::NgramLookup
+            && plan.accel.spec.active
+        {
+            plan.accel.spec_draft_steps
+        } else {
+            0
+        };
+        let ngram_max_batch = if ngram_k > 0 { max_batch.min(8) } else { 0 };
+        if dspark.is_some() {
+            accel.spec = AccelDecision::active(
+                SpecAccelPolicy::DSparkMarkov,
+                format!("Inkling2 DSpark-{dspark_k} loaded from .1cw"),
+            );
+            accel.spec_draft_steps = dspark_k;
+        }
+        let active_spec_k = dspark_k.max(ngram_k);
+        let active_spec_batch = dspark_max_b.max(ngram_max_batch);
+        let max_verify_tokens = active_spec_batch * (active_spec_k + 1);
+
+        let usable_state_slots = max_batch + 2 + max_verify_tokens;
+        let dummy_state_slot = usable_state_slots as i32;
+        let prefix_slot_start = (usable_state_slots + 1) as i32;
+        let total_state_slots = usable_state_slots + 1 + num_prefix_state_slots;
+
+        let mut sconv_states = Vec::with_capacity(num_sconv_ops);
+        for &(channels, kernel_size) in &resolved.sconv_specs {
+            let state_len = (kernel_size as usize).saturating_sub(1);
+            let slot_bytes = (channels as usize) * state_len * 2;
+            let conv_state = sess.alloc_zeroed(total_state_slots * slot_bytes, stream)?;
+            sconv_states.push(SConvStateStorage {
+                conv_state,
+                slot_bytes,
+            });
+        }
+
+        let (d_unit_q_start, d_verify_out_slots) = if active_spec_k > 0 && !sconv_states.is_empty()
+        {
+            let unit_q = sess.alloc_buffer(8)?;
+            unit_q.copy_from_host_slice(&[0i32, 1i32], stream)?;
+            let out_slots = sess.alloc_zeroed(max_verify_tokens.max(1) * 4, stream)?;
+            (unit_q, out_slots)
+        } else {
+            (sess.alloc_buffer(0)?, sess.alloc_buffer(0)?)
+        };
+
+        let swa_ring = if num_swa_kv_layers > 0 {
+            Some(SwaRingManager::alloc(
+                sess,
+                num_swa_kv_layers,
+                num_swa_active_rings,
+                swa_ring_blocks,
+                swa_tail_blocks,
+                max_swa_window,
+                block_size as usize,
+                local_kv_heads as usize,
+                head_dim as usize,
+                plan.kv_codec,
+                total_state_slots,
+                dummy_state_slot,
+                prefix_slot_start,
+                num_prefix_state_slots,
+                max_batch,
+                max_step_tokens,
+                max_blocks_per_seq_cap,
+                stream,
+            )?)
+        } else {
+            None
+        };
+
+        let step_io = StepDeviceStaging::alloc(
+            sess,
+            &StepStagingConfig {
+                max_step_tokens,
+                max_batch,
+                max_pad_tokens: max_batch.max(max_verify_tokens),
+                max_blocks_per_seq_cap,
+                dummy_kv_block: kv_arena.dummy_block,
+                dummy_state_slot,
+                has_slot_mapping: true,
+                has_state_slots: true,
+                has_token_to_seq: false,
+                has_mrope_positions: false,
+            },
+            stream,
+        )?;
+        let ngram_drafter = if ngram_k > 0 {
+            Some(NgramLookupDrafter::new(
+                ngram_k,
+                ngram_max_batch,
+                usable_state_slots,
+            ))
+        } else {
+            None
+        };
         ops_mem::stream_sync(stream)?;
 
         // Sub-step 1A/1B scratch budget: make the allocated loop-blend and batched

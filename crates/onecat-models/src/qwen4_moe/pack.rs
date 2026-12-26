@@ -426,7 +426,8 @@ pub(super) fn pack_hc_and_attn_weights(
         onecat_ops::runtime::device_query(sess.device_id())
             .ok()
             .is_none_or(|info| {
-                (info.free_vram_bytes as usize) >= needed_bytes.saturating_add(512 * 1024 * 1024)
+                // Keep >= 1 GiB free for KV/GDN/deferred runtime when packing optional decode M8 weights.
+                (info.free_vram_bytes as usize) >= needed_bytes.saturating_add(1024 * 1024 * 1024)
             })
     };
 

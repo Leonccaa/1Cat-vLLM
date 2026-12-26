@@ -442,8 +442,8 @@ pub(super) fn init_mtp_state(
     )?;
 
     // Optional dedicated MTP LM head (falls back to target `self.lm_head` when absent)
-    let own_lm_head = if let Some(w) = LinearWeight::resolve_opt(arena, "mtp.lm_head")
-        .or_else(|| LinearWeight::resolve_opt(arena, "mtp.shared_head.head"))
+    let own_lm_head = if let Some(w) =
+        LinearWeight::resolve_first(arena, &["mtp.lm_head", "mtp.shared_head.head"])?
     {
         let vocab_size = model_cfg.vocab_size as i32;
         let vocab_local = w.out_features();

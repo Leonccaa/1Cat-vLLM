@@ -134,37 +134,8 @@ impl Gemma4Rank {
         let max_blocks_per_seq_cap = plan.max_context.div_ceil(plan.block_size) + 1;
         let graph_max_kv_len = plan.max_context.min(262_144) as i32;
 
-        let bufs = Gemma4Buffers::alloc(
-            sess,
-            &meta,
-            &resolved.schedule,
-            plan,
-            arena
-                .arena_bytes()
-                .saturating_add(VisionBridge::estimated_post_kv_workspace_bytes(&arena)),
-            max_step_tokens,
-            resolved.max_mlp_inter_local,
-            resolved.moe_inter_local,
-            stream,
-        )?;
-
-        let step_io = StepDeviceStaging::alloc(
-            sess,
-            &StepStagingConfig {
-                max_step_tokens,
-                max_batch,
-                max_pad_tokens: max_batch.max(max_verify_tokens),
-                max_blocks_per_seq_cap,
-                dummy_kv_block: bufs.dummy_kv_block,
-                dummy_state_slot: 0,
-                has_slot_mapping: true,
-                has_state_slots: false,
-                has_token_to_seq: false,
-                has_mrope_positions: false,
-            },
-            stream,
-        )?;
-
+        // All-Fixed-First: allocate LM head, Q-only MTP, and vision bridges BEFORE `Gemma4Buffers`
+        // measures live VRAM and allocates dual KV arenas.
         let lm_head = UnifiedLmHead::new(
             sess,
             LmHeadConfig {
@@ -209,7 +180,6 @@ impl Gemma4Rank {
             None
         };
 
-        // 3. Optional multimodal vision (Unified encoder-free embedder or VisionBridge tower).
         let unified_vision =
             Gemma4UnifiedEmbedder::from_arena(sess, &arena, meta.rms_norm_eps, stream)?;
         let vision_bridge = if unified_vision.is_none() {
@@ -227,6 +197,40 @@ impl Gemma4Rank {
             vision_cfg.mode = onecat_vision::gemma4_vit::Gemma4VisionMode::UnifiedEncoderFree;
             vision_cfg.pooling_kernel_size = 1;
         }
+
+        let vision_ws = VisionBridge::estimated_post_kv_workspace_bytes(&arena);
+        let bufs = Gemma4Buffers::alloc(
+            sess,
+            &meta,
+            &resolved.schedule,
+            plan,
+            arena.arena_bytes(),
+            vision_ws,
+            spec_k,
+            max_batch,
+            max_blocks_per_seq_cap,
+            max_step_tokens,
+            resolved.max_mlp_inter_local,
+            resolved.moe_inter_local,
+            stream,
+        )?;
+
+        let step_io = StepDeviceStaging::alloc(
+            sess,
+            &StepStagingConfig {
+                max_step_tokens,
+                max_batch,
+                max_pad_tokens: max_batch.max(max_verify_tokens),
+                max_blocks_per_seq_cap,
+                dummy_kv_block: bufs.dummy_kv_block,
+                dummy_state_slot: 0,
+                has_slot_mapping: true,
+                has_state_slots: false,
+                has_token_to_seq: false,
+                has_mrope_positions: false,
+            },
+            stream,
+        )?;
 
         info!(
             rank,

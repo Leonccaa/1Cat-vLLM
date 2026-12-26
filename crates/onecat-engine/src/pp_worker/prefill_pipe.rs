@@ -13,8 +13,8 @@ use crate::request::TokenLogprobInfo;
 
 use super::coordinator::PpCoordinator;
 use super::wire::{
-    PpStepWire, PpWireFrame, STEP_MODE_PREFILL_DSPARK, STEP_MODE_PREFILL_DSPARK_CTX_ONLY,
-    STEP_MODE_STANDARD, StageStepReply, TAG_STEP, TAG_TOKENS, read_frame, write_frame,
+    PpStepWire, STEP_MODE_PREFILL_DSPARK, STEP_MODE_PREFILL_DSPARK_CTX_ONLY, STEP_MODE_STANDARD,
+    StageStepReply, TAG_STEP, TAG_TOKENS, read_frame, write_frame,
 };
 
 struct PrefillSubChunk {
@@ -95,9 +95,6 @@ impl PpCoordinator {
                 let _ = StageStepReply::decode(&reply)?;
                 self.in_flight_prefill_replies -= 1;
             }
-            let (commit_slots, commit_accept_idx, kv_copy_src, kv_copy_dst) =
-                self.take_maintenance();
-            let prefix_deltas = self.take_prefix_deltas();
             let mode = if !is_output_step {
                 STEP_MODE_PREFILL_DSPARK_CTX_ONLY
             } else if use_dspark {
@@ -105,16 +102,7 @@ impl PpCoordinator {
             } else {
                 STEP_MODE_STANDARD
             };
-            let frame = Arc::new(PpWireFrame {
-                step: step.clone(),
-                mode,
-                micro_batch_id: 0,
-                commit_slots,
-                commit_accept_idx,
-                kv_copy_src,
-                kv_copy_dst,
-                prefix_deltas,
-            });
+            let frame = self.next_frame(step.clone(), mode, 0);
             let payload = self.encode_frame_for_peers(&frame);
             for (idx, sock) in self.peer_streams.iter_mut().enumerate() {
                 write_frame(sock, TAG_STEP, &payload).with_context(|| {
@@ -257,7 +245,6 @@ impl PpCoordinator {
             Ok(())
         };
 
-        let mut maintenance_taken = false;
         let bt_stride = step.input.max_blocks_per_seq as usize;
 
         for (c_idx, item) in plan.iter().enumerate() {
@@ -273,14 +260,6 @@ impl PpCoordinator {
             }
 
             let sub = build_prefill_sub_step(step, item, bt_stride);
-            let (commit_slots, commit_accept_idx, kv_copy_src, kv_copy_dst, prefix_deltas) =
-                if !maintenance_taken {
-                    maintenance_taken = true;
-                    let (cs, ca, ks, kd) = self.take_maintenance();
-                    (cs, ca, ks, kd, self.take_prefix_deltas())
-                } else {
-                    (Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new())
-                };
             let mode = if !item.emits_output {
                 STEP_MODE_PREFILL_DSPARK_CTX_ONLY
             } else if use_dspark {
@@ -288,16 +267,7 @@ impl PpCoordinator {
             } else {
                 STEP_MODE_STANDARD
             };
-            let frame = Arc::new(PpWireFrame {
-                step: sub,
-                mode,
-                micro_batch_id: c_idx as u32,
-                commit_slots,
-                commit_accept_idx,
-                kv_copy_src,
-                kv_copy_dst,
-                prefix_deltas,
-            });
+            let frame = self.next_frame(sub, mode, c_idx as u32);
             let payload = self.encode_frame_for_peers(&frame);
             for (idx, sock) in self.peer_streams.iter_mut().enumerate() {
                 write_frame(sock, TAG_STEP, &payload).with_context(|| {

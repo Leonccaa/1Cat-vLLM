@@ -379,7 +379,8 @@ impl OnecwWriter {
                 file.set_len(self.reserved_prefix)?;
             }
             file.flush()?;
-            let _ = file.sync_data();
+            file.sync_data()
+                .with_context(|| format!("failed to sync '{}'", self.tmp_guard.path().display()))?;
             drop(file);
             fs::rename(self.tmp_guard.path(), &self.path).with_context(|| {
                 format!(
@@ -424,7 +425,9 @@ impl OnecwWriter {
                 let mut reader = file.take(self.file_cursor);
                 io::copy(&mut reader, &mut dst)?;
                 dst.flush()?;
-                let _ = dst.get_ref().sync_data();
+                dst.get_ref().sync_data().with_context(|| {
+                    format!("failed to sync '{}'", rewrite_guard.path().display())
+                })?;
             }
             // `reader` already took ownership of `file` and dropped it above.
             fs::rename(rewrite_guard.path(), &self.path).with_context(|| {

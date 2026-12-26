@@ -102,6 +102,87 @@ pub struct RebalanceSummary {
     pub ranks: Vec<RebalanceRankSummary>,
 }
 
+/// Resolves `--keep-non-layer-from` for `onecat rebalance-pp`, validating stage bounds and
+/// selecting the stage-appropriate source when omitted (`explicit == None`):
+/// - `pp_size <= 1`: `Some(0)`
+/// - `pp_stage == 0`: the source holding `embed_tokens` (fallback `0`)
+/// - `pp_stage + 1 == pp_size`: the source holding `lm_head` / `norm` (fallback `sources.len() - 1`)
+/// - intermediate stages: `None` (no non-layer tensors).
+pub fn resolve_rebalance_keep_non_layer_from(
+    sources: &[PathBuf],
+    pp_stage: usize,
+    explicit: Option<i32>,
+) -> Result<Option<usize>> {
+    if sources.is_empty() {
+        bail!("rebalance-pp requires at least one source .1cw directory");
+    }
+    let primary = OnecwFile::open(&sources[0].join("rank0.1cw"))?;
+    let pp_size = primary.manifest().pp_size.max(1) as usize;
+    if pp_stage >= pp_size {
+        bail!("invalid --pp-stage {pp_stage} for pp_size={pp_size}");
+    }
+    if let Some(v) = explicit {
+        if v < 0 {
+            return Ok(None);
+        }
+        let idx = v as usize;
+        if idx >= sources.len() {
+            bail!(
+                "--keep-non-layer-from {idx} out of range for {} source directories",
+                sources.len()
+            );
+        }
+        return Ok(Some(idx));
+    }
+    if pp_size <= 1 {
+        return Ok(Some(0));
+    }
+    if pp_stage == 0 {
+        for (idx, dir) in sources.iter().enumerate() {
+            let f = OnecwFile::open(&dir.join("rank0.1cw"))?;
+            if f.manifest()
+                .tensors
+                .iter()
+                .any(|t| tensor_layer_idx(&t.name).is_none() && is_first_stage_only_tensor(&t.name))
+            {
+                return Ok(Some(idx));
+            }
+        }
+        return Ok(Some(0));
+    }
+    if pp_stage + 1 == pp_size {
+        for (idx, dir) in sources.iter().enumerate() {
+            let f = OnecwFile::open(&dir.join("rank0.1cw"))?;
+            if f.manifest()
+                .tensors
+                .iter()
+                .any(|t| tensor_layer_idx(&t.name).is_none() && is_last_stage_only_tensor(&t.name))
+            {
+                return Ok(Some(idx));
+            }
+        }
+        return Ok(Some(sources.len() - 1));
+    }
+    Ok(None)
+}
+
+fn is_first_stage_only_tensor(name: &str) -> bool {
+    name == "embed_tokens.weight"
+        || name.ends_with(".embed_tokens.weight")
+        || name == "tok_embeddings.weight"
+        || name.ends_with(".tok_embeddings.weight")
+}
+
+fn is_last_stage_only_tensor(name: &str) -> bool {
+    name.starts_with("lm_head.")
+        || name == "norm.weight"
+        || name.ends_with(".norm.weight")
+        || name.starts_with("hyper_connection_mixer.")
+        || name.starts_with("mtp.")
+        || name.starts_with("dspark.")
+        || name.starts_with("dflash2.")
+}
+
 /// Extracts the decoder layer index from canonical tensor names matching `(?:^|\.)layers\.(\d+)\.`.
 pub fn tensor_layer_idx(name: &str) -> Option<usize> {
     let rest = if let Some(r) = name.strip_prefix("layers.") {
@@ -199,6 +280,42 @@ fn build_stage_rank(rank: usize, req: &RebalanceStageRequest) -> Result<Rebalanc
     let world_size = primary_man.world_size;
     let model_arch = primary_man.model_arch.clone();
     let dedup_replicated = (primary_hdr.flags & ONECW_FLAG_REPLICATED_OMITTED) != 0 && tp_size > 1;
+    let pp_size_usize = pp_size.max(1) as usize;
+    if req.pp_stage >= pp_size_usize {
+        bail!(
+            "rebalance_onecw_pp4: pp_stage={} out of range for pp_size={pp_size_usize}",
+            req.pp_stage
+        );
+    }
+    if let Some(sidx) = req.keep_non_layer_from {
+        if sidx >= src_files.len() {
+            bail!(
+                "rebalance_onecw_pp4: keep_non_layer_from={sidx} out of range for {} sources",
+                src_files.len()
+            );
+        }
+        if pp_size_usize > 1 {
+            for tm in &src_files[sidx].manifest().tensors {
+                if tensor_layer_idx(&tm.name).is_some() {
+                    continue;
+                }
+                if req.pp_stage > 0 && is_first_stage_only_tensor(&tm.name) {
+                    bail!(
+                        "rebalance_onecw_pp4: refusing to copy first-stage tensor '{}' from sources[{sidx}] into pp_stage={} (corrupts PP topology and triggers `missing PP recv ring info`); omit --keep-non-layer-from (auto-selected per stage) or pass --keep-non-layer-from -1 for intermediate stages",
+                        tm.name,
+                        req.pp_stage
+                    );
+                }
+                if req.pp_stage + 1 < pp_size_usize && is_last_stage_only_tensor(&tm.name) {
+                    bail!(
+                        "rebalance_onecw_pp4: refusing to copy final-stage tensor '{}' from sources[{sidx}] into non-final pp_stage={} (pp_size={pp_size_usize}); omit --keep-non-layer-from (auto-selected per stage) or pass --keep-non-layer-from -1 for intermediate stages",
+                        tm.name,
+                        req.pp_stage
+                    );
+                }
+            }
+        }
+    }
 
     let mut selected_rep: Vec<(usize, usize)> = Vec::new();
     let mut selected_shd: Vec<(usize, usize)> = Vec::new();
@@ -337,223 +454,5 @@ fn stream_copy_exact(
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::format::fnv1a_64;
-    use std::path::Path;
-    use std::sync::atomic::{AtomicU64, Ordering};
-
-    struct TmpGuard(PathBuf);
-    impl TmpGuard {
-        fn new(tag: &str) -> Self {
-            static SEQ: AtomicU64 = AtomicU64::new(0);
-            let p = std::env::temp_dir().join(format!(
-                "onecat_rebal_{tag}_{}_{}",
-                std::process::id(),
-                SEQ.fetch_add(1, Ordering::Relaxed)
-            ));
-            let _ = fs::remove_dir_all(&p);
-            fs::create_dir_all(&p).unwrap();
-            Self(p)
-        }
-    }
-    impl Drop for TmpGuard {
-        fn drop(&mut self) {
-            let _ = fs::remove_dir_all(&self.0);
-        }
-    }
-
-    fn write_stage_dir(dir: &Path, stage: u32, layers: &[usize], has_embed: bool, has_head: bool) {
-        fs::create_dir_all(dir).unwrap();
-        fs::write(dir.join("config.json"), br#"{"num_hidden_layers":4}"#).unwrap();
-        for rank in 0..2u32 {
-            let mut w = StreamingOnecwWriter::create(
-                dir.join(format!("rank{rank}.1cw")),
-                rank,
-                2,
-                2,
-                2,
-                stage,
-                layers.first().copied(),
-                layers.last().map(|l| l + 1),
-                "DeepseekV41ForCausalLM",
-                true,
-            )
-            .unwrap();
-            if has_embed {
-                let d = vec![0x11u8; 64];
-                w.add_tensor(
-                    "embed_tokens.weight",
-                    (!w.omits_replicated_bytes()).then_some(d.as_slice()),
-                    "fp16",
-                    "row_major",
-                    vec![4, 8],
-                    64,
-                    true,
-                    1.0,
-                    true,
-                )
-                .unwrap();
-            }
-            if has_head {
-                let d = vec![0x22u8; 32];
-                w.add_tensor(
-                    "norm.weight",
-                    (!w.omits_replicated_bytes()).then_some(d.as_slice()),
-                    "fp16",
-                    "row_major",
-                    vec![16],
-                    32,
-                    true,
-                    1.0,
-                    true,
-                )
-                .unwrap();
-            }
-            for &l in layers {
-                let d = vec![(l as u8) + 1; 32];
-                w.add_tensor(
-                    format!("layers.{l}.attn_norm.weight"),
-                    (!w.omits_replicated_bytes()).then_some(d.as_slice()),
-                    "fp16",
-                    "row_major",
-                    vec![16],
-                    32,
-                    true,
-                    1.0,
-                    true,
-                )
-                .unwrap();
-            }
-            w.finish_replicated_phase().unwrap();
-            for &l in layers {
-                let d = vec![(l as u8) * 10 + (rank as u8) + 1; 64];
-                w.add_tensor(
-                    format!("layers.{l}.attn.wq_b.weight"),
-                    Some(&d),
-                    "fp8_e4m3",
-                    "fp8_block32",
-                    vec![8, 8],
-                    64,
-                    false,
-                    1.0,
-                    true,
-                )
-                .unwrap();
-            }
-            if has_head {
-                let d = vec![0x55u8 + rank as u8; 64];
-                w.add_tensor(
-                    "lm_head.weight",
-                    Some(&d),
-                    "fp16",
-                    "row_major",
-                    vec![4, 8],
-                    64,
-                    false,
-                    1.0,
-                    true,
-                )
-                .unwrap();
-            }
-            w.finish().unwrap();
-        }
-    }
-
-    #[test]
-    fn rebalances_stage_layers_bit_exact_with_zero_hf_repack() {
-        assert_eq!(tensor_layer_idx("layers.12.attn.wq_b.weight"), Some(12));
-        assert_eq!(tensor_layer_idx("model.layers.3.norm.weight"), Some(3));
-        assert_eq!(tensor_layer_idx("embed_tokens.weight"), None);
-
-        let tmp = TmpGuard::new("pp");
-        let s0 = tmp.0.join("stage0");
-        let s1 = tmp.0.join("stage1");
-        let out = tmp.0.join("rebalanced_stage1");
-        write_stage_dir(&s0, 0, &[0, 1], true, false);
-        write_stage_dir(&s1, 1, &[2, 3], false, true);
-
-        // Rebalance layers [1..3) spanning both s0 and s1, omitting non-layer tensors.
-        let summary = rebalance_onecw_pp4(&RebalanceStageRequest {
-            sources: vec![s0, s1],
-            out_dir: out.clone(),
-            pp_stage: 1,
-            start_layer: 1,
-            end_layer: 3,
-            tp_size: 2,
-            keep_non_layer_from: None,
-        })
-        .unwrap();
-        assert_eq!(summary.ranks.len(), 2);
-
-        let f0 = OnecwFile::open(&out.join("rank0.1cw")).unwrap();
-        let f1 = OnecwFile::open(&out.join("rank1.1cw")).unwrap();
-        assert_eq!(f0.header().reserved, 1);
-        assert!(!f0.has_tensor("embed_tokens.weight"));
-        assert!(!f0.has_tensor("lm_head.weight"));
-        assert!(!f0.has_tensor("layers.0.attn_norm.weight"));
-        assert!(f0.has_tensor("layers.1.attn_norm.weight"));
-        assert!(f0.has_tensor("layers.2.attn_norm.weight"));
-        assert!(!f0.has_tensor("layers.3.attn_norm.weight"));
-        assert_eq!(
-            f0.read_tensor_bytes("layers.1.attn_norm.weight").unwrap(),
-            Some(vec![2u8; 32])
-        );
-        assert_eq!(
-            f1.read_tensor_bytes("layers.1.attn_norm.weight").unwrap(),
-            None
-        );
-        assert_eq!(
-            f0.read_tensor_bytes("layers.2.attn.wq_b.weight").unwrap(),
-            Some(vec![21u8; 64])
-        );
-        assert_eq!(
-            f1.read_tensor_bytes("layers.2.attn.wq_b.weight").unwrap(),
-            Some(vec![22u8; 64])
-        );
-        // The copied tensors keep the hashes their sources recorded.
-        let hash = |f: &OnecwFile, name: &str| f.tensor(name).unwrap().fnv64;
-        assert_eq!(hash(&f0, "layers.1.attn_norm.weight"), fnv1a_64(&[2u8; 32]));
-        assert_eq!(
-            hash(&f0, "layers.2.attn.wq_b.weight"),
-            fnv1a_64(&[21u8; 64])
-        );
-        assert_eq!(
-            hash(&f1, "layers.2.attn.wq_b.weight"),
-            fnv1a_64(&[22u8; 64])
-        );
-    }
-
-    #[test]
-    fn rebalance_plan_defaults_40l_pp4_to_8_12_12_8_and_preserves_override() {
-        let sources: Vec<PathBuf> = (0..4)
-            .map(|s| PathBuf::from(format!("/src/s{s}")))
-            .collect();
-        let outs: Vec<PathBuf> = (0..4)
-            .map(|s| PathBuf::from(format!("/out/s{s}")))
-            .collect();
-
-        let default_plan = plan_rebalance_stages(&sources, &outs, 40, 4, None).unwrap();
-        let default_ranges: Vec<(usize, usize, Option<usize>)> = default_plan
-            .iter()
-            .map(|p| (p.start_layer, p.end_layer, p.keep_non_layer_from))
-            .collect();
-        assert_eq!(
-            default_ranges,
-            vec![
-                (0, 8, Some(0)),
-                (8, 20, None),
-                (20, 32, None),
-                (32, 40, Some(3)),
-            ]
-        );
-
-        let override_plan =
-            plan_rebalance_stages(&sources, &outs, 40, 4, Some("10,10,10,10")).unwrap();
-        let override_ranges: Vec<(usize, usize)> = override_plan
-            .iter()
-            .map(|p| (p.start_layer, p.end_layer))
-            .collect();
-        assert_eq!(override_ranges, vec![(0, 10), (10, 20), (20, 30), (30, 40)]);
-    }
-}
+#[path = "rebalance_pp_tests.rs"]
+mod tests;

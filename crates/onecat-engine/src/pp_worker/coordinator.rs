@@ -19,13 +19,14 @@ use crate::engine::StartupBreakdown;
 
 use super::adaptive_verify::{AdaptiveVerifyController, STAGING_BLOCKS_PER_SLOT, SpecSlotState};
 use super::block_table_sync::SlotBlockTableSync;
+use super::frame_maintenance::FrameMaintenance;
 use super::pd_ctrl::PdClusterTransport;
 use super::radix_sync::DistributedRadixTracker;
 use super::stage_worker::LocalPpStagePool;
 use super::wire::{
-    PpStepWire, PpWireFrame, PrefixControlDelta, StageReadyReport, StageStepReply,
-    TAG_CLUSTER_READY, TAG_HELLO, TAG_NCCL_INIT, TAG_SHUTDOWN, TAG_STAGE_READY, TAG_STEP,
-    TAG_TOKENS, WireReader, WireWriter, parse_master_port, read_frame, write_frame,
+    PpStepWire, PpWireFrame, StageReadyReport, StageStepReply, TAG_CLUSTER_READY, TAG_HELLO,
+    TAG_NCCL_INIT, TAG_SHUTDOWN, TAG_STAGE_READY, TAG_STEP, TAG_TOKENS, WireReader, WireWriter,
+    parse_master_port, read_frame, write_frame,
 };
 
 #[derive(Debug, Clone)]
@@ -76,12 +77,8 @@ pub(crate) struct PpCoordinator {
     pub(super) in_flight: VecDeque<InFlightMb>,
     pub(super) in_flight_prefill_replies: usize,
     pub(super) in_flight_prefill_slots: Vec<i32>,
-    pub(super) pending_commit_slots: Vec<i32>,
-    pub(super) pending_commit_accept_idx: Vec<i32>,
-    pub(super) pending_kv_copy_src: Vec<i32>,
-    pub(super) pending_kv_copy_dst: Vec<i32>,
+    pub(super) maintenance: FrameMaintenance,
     pub(super) radix_tracker: DistributedRadixTracker,
-    pub(super) pending_prefix_deltas: Vec<PrefixControlDelta>,
     pub(super) bt_tx_sync: SlotBlockTableSync,
     pub(super) dspark_rounds: u64,
     pub(super) dspark_accepted_tokens: u64,
@@ -387,12 +384,8 @@ impl PpCoordinator {
                 in_flight: VecDeque::new(),
                 in_flight_prefill_replies: 0,
                 in_flight_prefill_slots: Vec::new(),
-                pending_commit_slots: Vec::new(),
-                pending_commit_accept_idx: Vec::new(),
-                pending_kv_copy_src: Vec::new(),
-                pending_kv_copy_dst: Vec::new(),
+                maintenance: FrameMaintenance::default(),
                 radix_tracker: DistributedRadixTracker::new(plan.block_size.max(1)),
-                pending_prefix_deltas: Vec::new(),
                 bt_tx_sync: SlotBlockTableSync::default(),
                 dspark_rounds: 0,
                 dspark_accepted_tokens: 0,
@@ -447,9 +440,8 @@ impl PpCoordinator {
     }
 
     pub(super) fn record_radix_step(&mut self, step: &PpStepWire) {
-        let deltas = self.radix_tracker.observe_step(step);
-        if !deltas.is_empty() {
-            self.pending_prefix_deltas.extend(deltas);
+        for delta in self.radix_tracker.observe_step(step) {
+            self.maintenance.queue_delta(delta);
         }
     }
 
@@ -470,15 +462,10 @@ impl PpCoordinator {
         }
         self.bt_tx_sync.release_slot(slot);
         if let Some(delta) = self.radix_tracker.release_slot(slot) {
-            self.pending_prefix_deltas.push(delta);
+            self.maintenance.queue_delta(delta);
         }
-        if slot >= 0
-            && !self
-                .pending_prefix_deltas
-                .contains(&PrefixControlDelta::ReleaseSlot { slot })
-        {
-            self.pending_prefix_deltas
-                .push(PrefixControlDelta::ReleaseSlot { slot });
+        if slot >= 0 {
+            self.maintenance.queue_slot_release(slot);
         }
     }
 
@@ -496,19 +483,6 @@ impl PpCoordinator {
             .bt_tx_sync
             .encode_deltas(&frame.step.input, self.block_size);
         frame.encode_with_bt_deltas(bt_deltas.as_deref())
-    }
-
-    pub(super) fn take_prefix_deltas(&mut self) -> Vec<PrefixControlDelta> {
-        std::mem::take(&mut self.pending_prefix_deltas)
-    }
-
-    pub(super) fn take_maintenance(&mut self) -> (Vec<i32>, Vec<i32>, Vec<i32>, Vec<i32>) {
-        (
-            std::mem::take(&mut self.pending_commit_slots),
-            std::mem::take(&mut self.pending_commit_accept_idx),
-            std::mem::take(&mut self.pending_kv_copy_src),
-            std::mem::take(&mut self.pending_kv_copy_dst),
-        )
     }
 
     pub(super) fn dispatch_frame(&mut self, frame: Arc<PpWireFrame>) -> Result<StageStepReply> {
@@ -564,3 +538,7 @@ impl Drop for PpCoordinator {
         self.shutdown();
     }
 }
+
+#[cfg(test)]
+#[path = "kv_copy_order_tests.rs"]
+mod kv_copy_order_tests;

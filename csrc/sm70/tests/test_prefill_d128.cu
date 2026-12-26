@@ -282,6 +282,14 @@ int main(int argc, char** argv) {
       exact(s, st, {1500, 6000, 8, 1, 16, codec, peak}, 0);
       exact(s, st, {513, 4700, 8, 1, 16, codec, peak, 0, true}, kWs);
       exact(s, st, {900, 5000, 8, 2, 16, codec, peak, 300, true}, kWs);
+      // A few rows behind a long window: split, though each tile sees other
+      // keys.
+      exact(s, st, {55, 4700, 8, 1, 16, codec, peak, 2048}, kWs);
+      exact(s, st, {9, 3001, 8, 1, 16, codec, peak, 300}, kWs);
+      exact(s, st, {250, 9001, 8, 2, 16, codec, peak, 2048}, kWs);
+      exact(s, st, {250, 2100, 8, 1, 16, codec, peak, 2048}, kWs);
+      exact(s, st, {480, 6000, 8, 1, 32, codec, peak, 1000, true}, kWs);
+      exact(s, st, {55, 4700, 8, 1, 16, codec, peak, 2048}, 0);
     }
   }
   for (auto codec : {I, F}) {
@@ -297,7 +305,11 @@ int main(int argc, char** argv) {
     speed(s, st, {64, 131072, 8, 1, 16, codec, 4.0f}, kWs, 2.0);
     speed(s, st, {20, 131072, 8, 1, 16, codec, 4.0f}, kWs, 2.0);
     speed(s, st, {4096, 32768, 8, 1, 16, codec, 4.0f, 2048}, kWs, half ? 0.9 : 1.5);
-    speed(s, st, {512, 32768, 8, 1, 16, codec, 4.0f, 2048}, kWs, half ? 0.9 : 1.0);
+    speed(s, st, {512, 32768, 8, 1, 16, codec, 4.0f, 2048}, kWs,
+          half ? 1.2 : 2.1);
+    speed(s, st, {250, 32768, 8, 1, 16, codec, 4.0f, 2048}, kWs,
+          half ? 2.0 : 3.0);
+    speed(s, st, {55, 32768, 8, 1, 16, codec, 4.0f, 2048}, kWs, 4.0);
   }
   onecat_session_destroy(s);
   std::printf(g_failures ? "FAILED: %d\n" : "all passed\n", g_failures);

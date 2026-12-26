@@ -30,7 +30,7 @@ use crate::{
     GraphCaptureDims, ModelRunner, MtpRoundInput, MtpSyncInput, StepInput, VisionStepInput,
 };
 
-use self::weights::{LlamaQwenLayerWeights, resolve_llama_qwen_kv_blocks, resolve_weights};
+use self::weights::{LlamaQwenLayerWeights, resolve_llama_qwen_live_kv_blocks, resolve_weights};
 
 pub struct LlamaQwenRank {
     lora: crate::blocks::lora::LoraPool,
@@ -130,29 +130,8 @@ impl LlamaQwenRank {
             stream,
         )?;
 
-        // 3. Allocate shared PagedKvArena (1 reserved dummy block; clamped by actual loaded arena)
-        let vision_ws = VisionBridge::estimated_post_kv_workspace_bytes(&arena);
-        let total_kv_blocks = resolve_llama_qwen_kv_blocks(
-            plan,
-            arena.manifest.arena_bytes as usize,
-            (plan.vram.activation_workspace_bytes as usize).saturating_add(vision_ws),
-            num_layers,
-            block_size as usize,
-            local_kv_heads as usize,
-            head_dim as usize,
-        )?;
-        let kv_arena = PagedKvArena::alloc(
-            sess,
-            num_layers,
-            total_kv_blocks,
-            block_size as usize,
-            local_kv_heads as usize,
-            head_dim as usize,
-            plan.kv_codec,
-            stream,
-        )?;
-
-        // 4. Size step buffers + optional model-free N-gram lookup drafter
+        // 3. All-Fixed-First: allocate LM head, vision bridge, and all activation / workspace
+        //    buffers BEFORE measuring live VRAM for `PagedKvArena`.
         let max_batch = resolve_max_batch(plan);
         let ngram_k =
             if plan.accel.spec.policy == SpecAccelPolicy::NgramLookup && plan.accel.spec.active {
@@ -170,23 +149,6 @@ impl LlamaQwenRank {
         let max_logit_rows = max_batch.max(max_verify_tokens);
         let max_blocks_per_seq_cap = plan.max_context.div_ceil(plan.block_size) + 1;
         let graph_max_kv_len = plan.max_context.min(262_144) as i32;
-
-        let step_io = StepDeviceStaging::alloc(
-            sess,
-            &StepStagingConfig {
-                max_step_tokens,
-                max_batch,
-                max_pad_tokens: max_batch.max(max_verify_tokens),
-                max_blocks_per_seq_cap,
-                dummy_kv_block: kv_arena.dummy_block,
-                dummy_state_slot: 0,
-                has_slot_mapping: true,
-                has_state_slots: false,
-                has_token_to_seq: false,
-                has_mrope_positions: false,
-            },
-            stream,
-        )?;
 
         let lm_head = UnifiedLmHead::new(
             sess,
@@ -221,7 +183,6 @@ impl LlamaQwenRank {
         };
         let vision_bridge = VisionBridge::try_from_arena(sess, &arena, hidden_size, stream)?;
 
-        // 5. Allocate activation scratch & workspace
         let q_dim_local = (local_q_heads * head_dim) as usize;
         let kv_dim_local = (local_kv_heads * head_dim) as usize;
         let fused_cols = if resolved.needs_fused_proj {
@@ -267,7 +228,48 @@ impl LlamaQwenRank {
             .saturating_add(4 * 1024 * 1024)
             .max(64 * 1024 * 1024);
         let d_workspace = sess.alloc_buffer(workspace_bytes)?;
+        ops_mem::stream_sync(stream)?;
 
+        // 4. Size-KV-Last: measure live free VRAM and allocate shared `PagedKvArena` + `step_io`.
+        let total_kv_blocks = resolve_llama_qwen_live_kv_blocks(
+            sess,
+            &arena,
+            plan,
+            num_layers,
+            block_size as usize,
+            local_kv_heads as usize,
+            head_dim as usize,
+            max_batch,
+            max_step_tokens,
+            max_blocks_per_seq_cap,
+            ngram_k,
+        )?;
+        let kv_arena = PagedKvArena::alloc(
+            sess,
+            num_layers,
+            total_kv_blocks,
+            block_size as usize,
+            local_kv_heads as usize,
+            head_dim as usize,
+            plan.kv_codec,
+            stream,
+        )?;
+        let step_io = StepDeviceStaging::alloc(
+            sess,
+            &StepStagingConfig {
+                max_step_tokens,
+                max_batch,
+                max_pad_tokens: max_batch.max(max_verify_tokens),
+                max_blocks_per_seq_cap,
+                dummy_kv_block: kv_arena.dummy_block,
+                dummy_state_slot: 0,
+                has_slot_mapping: true,
+                has_state_slots: false,
+                has_token_to_seq: false,
+                has_mrope_positions: false,
+            },
+            stream,
+        )?;
         ops_mem::stream_sync(stream)?;
 
         info!(

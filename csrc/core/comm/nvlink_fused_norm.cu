@@ -532,8 +532,8 @@ __global__ void p2p_allreduce_rms_norm_fp16_kernel(
     for (int i = threadIdx.x, iter = 0; i < vec_h; i += blockDim.x, ++iter) {
       float a0, a1, a2, a3, a4, a5, a6, a7;
       p2p_load_reduce_fp16_v4<WORLD_SIZE>(tbl->stage_in[slot], row_u4 + i, self,
-                                          world_size, a0, a1, a2, a3, a4, a5,
-                                          a6, a7);
+                                          world_size, hidden_v[i], a0, a1, a2,
+                                          a3, a4, a5, a6, a7);
       if (res_v != nullptr) {
         add_u4_to_f8(res_v[i], a0, a1, a2, a3, a4, a5, a6, a7);
       }
@@ -582,7 +582,7 @@ __global__ void p2p_allreduce_rms_norm_fp16_kernel(
         const uint16_t* peer_row =
             reinterpret_cast<const uint16_t*>(tbl->stage_in[slot][p]) + row_off;
         const uint16_t raw =
-            (p == self) ? peer_row[d] : ld_global_cv_u16(&peer_row[d]);
+            (p == self) ? hidden_row_u16[d] : ld_global_cv_u16(&peer_row[d]);
         acc += __half2float(u16_to_half(raw));
       }
       if (residual_inout != nullptr) {

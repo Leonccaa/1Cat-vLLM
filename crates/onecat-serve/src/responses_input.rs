@@ -14,6 +14,7 @@ use crate::media_parse::try_parse_inline_text_file;
 use crate::responses::ResponseInput;
 
 use super::{ResponsesStore, resolve_previous_response_id, seed_call_names_from_history};
+use crate::tool_history::history_arguments;
 
 pub fn normalize_responses_tools(tools: &[Value]) -> Vec<Value> {
     tools
@@ -191,10 +192,9 @@ fn apply_responses_item(
             let name = require_non_empty_field(item, idx, "function_call", "name")?.to_string();
             call_names.insert(call_id.clone(), name.clone());
             let arguments = match item.get("arguments") {
-                Some(Value::String(s)) => {
-                    serde_json::from_str::<Value>(s).unwrap_or_else(|_| Value::String(s.clone()))
+                Some(raw @ (Value::String(_) | Value::Object(_))) => {
+                    history_arguments(&name, Some(raw.clone()))
                 }
-                Some(Value::Object(obj)) => Value::Object(obj.clone()),
                 None | Some(Value::Null) => {
                     return Err(format!(
                         "invalid input[{idx}] 'function_call': missing required field 'arguments'"

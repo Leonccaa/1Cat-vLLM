@@ -81,6 +81,10 @@ pub struct PrefixStateBudget {
     pub host_bytes_per_slot: u64,
     /// Planned L1 GPU hot prefix state slots.
     pub l1_gpu_slots: usize,
+    /// `true` once `SM70ExecutionPlan::resolve` explicitly evaluated `l1_gpu_slots` (so a genuine
+    /// tight-VRAM `0` is never mistaken for an unplanned synthetic test struct).
+    #[serde(default)]
+    pub l1_gpu_slots_resolved: bool,
     /// Planned L2 CPU warm prefix state slots (lazy chunk-pinned in `HostStateSlab`).
     pub l2_host_slots: usize,
     /// Hard byte ceiling per rank for `HostStateSlab` (always `l2_host_slots * host_bytes_per_slot`).

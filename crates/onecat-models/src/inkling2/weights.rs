@@ -218,10 +218,10 @@ pub(super) fn resolve_weights(
             format!("layers.{i}.short_conv"),
             format!("model.layers.{i}.short_conv"),
         ];
-        let has_rel = resolve_linear_opt(arena, &attn_p, "wq_du").is_some();
-        let has_gqa = resolve_linear_opt(arena, &attn_p, "qkv_gate_proj").is_some()
-            || resolve_linear_opt(arena, &attn_p, "qkv_proj").is_some()
-            || resolve_linear_opt(arena, &attn_p, "q_proj").is_some();
+        let has_rel = resolve_linear_opt(arena, &attn_p, "wq_du")?.is_some();
+        let has_gqa = resolve_linear_opt(arena, &attn_p, "qkv_gate_proj")?.is_some()
+            || resolve_linear_opt(arena, &attn_p, "qkv_proj")?.is_some()
+            || resolve_linear_opt(arena, &attn_p, "q_proj")?.is_some();
         let is_sconv_layer = !has_rel
             && (model_cfg.layer_types.get(i).copied() == Some(LayerKind::LinearAttention)
                 || !has_gqa);
@@ -285,11 +285,11 @@ pub(super) fn resolve_weights(
             .ok_or_else(|| {
                 anyhow::anyhow!("Inkling2 layer {i} is SConv but missing sconv weight")
             })?;
-            let in_proj = resolve_linear_opt(arena, &sconv_p, "in_proj").map(|(w, _)| w);
+            let in_proj = resolve_linear_opt(arena, &sconv_p, "in_proj")?.map(|(w, _)| w);
             let has_gate = in_proj
                 .as_ref()
                 .is_some_and(|w| w.out_features() == 2 * sconv.channels);
-            let (out_proj, out_bias) = match resolve_linear_opt(arena, &sconv_p, "out_proj") {
+            let (out_proj, out_bias) = match resolve_linear_opt(arena, &sconv_p, "out_proj")? {
                 Some((w, b)) => (Some(w), b),
                 None => (None, DevicePtr::null()),
             };

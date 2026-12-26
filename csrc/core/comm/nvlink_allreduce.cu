@@ -213,8 +213,8 @@ __launch_bounds__(kLlArThreads, kLlMinBlocksPerSm) void p2p_ll_allgather_fp_kern
 
 template <int WORLD_SIZE, bool VEC16>
 __global__ void p2p_allreduce_oneshot_fp16_kernel(
-    const P2PDevTable* __restrict__ tbl, const __half* __restrict__ send_buf,
-    __half* __restrict__ recv_buf, size_t count, int self, int world_size) {
+    const P2PDevTable* __restrict__ tbl, const __half* send_buf,
+    __half* recv_buf, size_t count, int self, int world_size) {
   const uint32_t gen = ld_global_cv_u32(tbl->local_gen) + 1u;
   const uint32_t slot = gen & 1u;
 
@@ -243,8 +243,8 @@ __global__ void p2p_allreduce_oneshot_fp16_kernel(
     for (size_t i = tid; i < vec_count; i += stride) {
       float a0, a1, a2, a3, a4, a5, a6, a7;
       p2p_load_reduce_fp16_v4<WORLD_SIZE>(tbl->stage_in[slot], i, self,
-                                          world_size, a0, a1, a2, a3, a4, a5,
-                                          a6, a7);
+                                          world_size, src_v[i], a0, a1, a2, a3,
+                                          a4, a5, a6, a7);
       dst_v[i] = pack_f8_to_u4(a0, a1, a2, a3, a4, a5, a6, a7);
     }
 
@@ -255,7 +255,7 @@ __global__ void p2p_allreduce_oneshot_fp16_kernel(
         const uint16_t* p_ptr =
             reinterpret_cast<const uint16_t*>(tbl->stage_in[slot][p]);
         const uint16_t raw =
-            (p == self) ? p_ptr[i] : ld_global_cv_u16(&p_ptr[i]);
+            (p == self) ? src_s[i] : ld_global_cv_u16(&p_ptr[i]);
         acc += __half2float(u16_to_half(raw));
       }
       recv_buf[i] = __float2half_rn(acc);
@@ -278,7 +278,7 @@ __global__ void p2p_allreduce_oneshot_fp16_kernel(
         const uint16_t* p_ptr =
             reinterpret_cast<const uint16_t*>(tbl->stage_in[slot][p]);
         const uint16_t raw =
-            (p == self) ? p_ptr[i] : ld_global_cv_u16(&p_ptr[i]);
+            (p == self) ? src_s[i] : ld_global_cv_u16(&p_ptr[i]);
         acc += __half2float(u16_to_half(raw));
       }
       recv_buf[i] = __float2half_rn(acc);
@@ -292,8 +292,8 @@ __global__ void p2p_allreduce_oneshot_fp16_kernel(
 
 template <int WORLD_SIZE, bool VEC16>
 __global__ void p2p_allreduce_oneshot_fp32_kernel(
-    const P2PDevTable* __restrict__ tbl, const float* __restrict__ send_buf,
-    float* __restrict__ recv_buf, size_t count, int self, int world_size) {
+    const P2PDevTable* __restrict__ tbl, const float* send_buf, float* recv_buf,
+    size_t count, int self, int world_size) {
   const uint32_t gen = ld_global_cv_u32(tbl->local_gen) + 1u;
   const uint32_t slot = gen & 1u;
 
@@ -320,7 +320,7 @@ __global__ void p2p_allreduce_oneshot_fp32_kernel(
     for (size_t i = tid; i < vec_count; i += stride) {
       float a0, a1, a2, a3;
       p2p_load_reduce_fp32_v4<WORLD_SIZE>(tbl->stage_in[slot], i, self,
-                                          world_size, a0, a1, a2, a3);
+                                          world_size, src_v[i], a0, a1, a2, a3);
       uint4 out_v;
       out_v.x = __float_as_uint(a0);
       out_v.y = __float_as_uint(a1);
@@ -335,9 +335,8 @@ __global__ void p2p_allreduce_oneshot_fp32_kernel(
       for (int p = 0; p < W_tail; ++p) {
         const uint32_t* p_ptr =
             reinterpret_cast<const uint32_t*>(tbl->stage_in[slot][p]);
-        const uint32_t raw =
-            (p == self) ? p_ptr[i] : ld_global_cv_u32(&p_ptr[i]);
-        acc += __uint_as_float(raw);
+        acc += (p == self) ? send_buf[i]
+                           : __uint_as_float(ld_global_cv_u32(&p_ptr[i]));
       }
       recv_buf[i] = acc;
     }
@@ -356,9 +355,8 @@ __global__ void p2p_allreduce_oneshot_fp32_kernel(
       for (int p = 0; p < W; ++p) {
         const uint32_t* p_ptr =
             reinterpret_cast<const uint32_t*>(tbl->stage_in[slot][p]);
-        const uint32_t raw =
-            (p == self) ? p_ptr[i] : ld_global_cv_u32(&p_ptr[i]);
-        acc += __uint_as_float(raw);
+        acc += (p == self) ? send_buf[i]
+                           : __uint_as_float(ld_global_cv_u32(&p_ptr[i]));
       }
       recv_buf[i] = acc;
     }

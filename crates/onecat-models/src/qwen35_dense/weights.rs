@@ -90,7 +90,7 @@ pub(super) fn resolve_weights(
                 let in_proj_qkvz = if let Some(fused) = LinearWeight::resolve_opt(
                     arena,
                     &format!("layers.{i}.linear_attn.in_proj_qkvz"),
-                ) {
+                )? {
                     GdnQkvzProj::Fused(fused)
                 } else {
                     GdnQkvzProj::Separate {
@@ -106,7 +106,7 @@ pub(super) fn resolve_weights(
                 };
 
                 let in_proj_ba = if let Some(fused) =
-                    LinearWeight::resolve_opt(arena, &format!("layers.{i}.linear_attn.in_proj_ba"))
+                    LinearWeight::resolve_opt(arena, &format!("layers.{i}.linear_attn.in_proj_ba"))?
                 {
                     GdnBaProj::Fused(fused)
                 } else {
@@ -178,7 +178,7 @@ pub(super) fn resolve_weights(
     let spec_requested = plan.mtp_steps > 0 || plan.accel.spec_draft_steps > 0;
     let dflash2_present = spec_requested && has_dflash2_weights(arena);
     let mtp_weights = if plan.mtp_steps > 0 && !dflash2_present {
-        if let Some(fc) = LinearWeight::resolve_opt(arena, "mtp.fc") {
+        if let Some(fc) = LinearWeight::resolve_opt(arena, "mtp.fc")? {
             let (_, pre_fc_norm_embedding) = arena.get("mtp.pre_fc_norm_embedding.weight")?;
             let (_, pre_fc_norm_hidden) = arena.get("mtp.pre_fc_norm_hidden.weight")?;
             let (_, mtp_final_norm) = arena.get("mtp.norm.weight")?;

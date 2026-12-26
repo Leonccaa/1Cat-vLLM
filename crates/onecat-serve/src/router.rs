@@ -143,7 +143,8 @@ impl PrefixAwareRouter {
         let (tokenizer, chat_renderer, model_family) = match config.tokenizer_path.as_deref() {
             Some(path) => {
                 let (tok, fam) = load_router_onecat_tokenizer(path)?;
-                (Some(tok), load_router_chat_renderer(path), fam)
+                let renderer = load_router_chat_renderer(path).map_err(anyhow::Error::msg)?;
+                (Some(tok), renderer, fam)
             }
             None => (None, None, None),
         };

@@ -64,6 +64,7 @@ pub use self::policy::{
     AdmissionWatermark, SchedulePolicy, SchedulerMetricsSnapshot, SchedulerPhase,
 };
 pub(crate) use self::prefix::DEFAULT_HYBRID_RETENTION_INTERVAL_TOKENS;
+use self::prefix_boundaries::SharedCheckpoints;
 
 /// `(temp_seq_id, gdn_slot, kv_slots, block_table, hicache_evicts)` for an isolated embed step.
 pub type TempEmbedAlloc = (u64, i32, Vec<i32>, Vec<i32>, Vec<HiCacheEvictOp>);
@@ -117,8 +118,8 @@ pub(super) struct ActiveSequence {
     pub(super) checkpoint_targets: Vec<usize>,
     /// Subset of `checkpoint_targets` that are interior periodic checkpoints (`CheckpointTier::Periodic`).
     pub(super) periodic_checkpoints: Vec<usize>,
-    /// Subset of `checkpoint_targets` that are shared-prefix fork boundaries (`is_fork = true`).
-    pub(super) split_checkpoints: Vec<usize>,
+    /// Those of `checkpoint_targets` that others may go on from.
+    pub(super) split_checkpoints: SharedCheckpoints,
     pub(super) prompt_processed: usize,
     pub(super) initial_uncached_tokens: usize,
     pub(super) admitted_at: Instant,

@@ -1176,10 +1176,10 @@ OnecatStatus launch_nvfp4_qpn2_sota(
   // --------------------------------------------------------------------------
   // Path 2: M = 17..512 in one launch, for the shapes where that is the fastest
   // --------------------------------------------------------------------------
-  if (!direct_push) {
+  {
     const OnecatStatus st = onecat::sm70::dense_detail::launch_nvfp4_rows(
-        codes, scales, global_scale, a_fp16, mo, out_k16, fuse_silu_mul, m,
-        n_out, k, stream);
+        codes, scales, global_scale, a_fp16, mo, out_k16, mb,
+        direct_push ? push_world : 0, fuse_silu_mul, m, n_out, k, stream);
     if (st != ONECAT_ERR_UNSUPPORTED) {
       return st;
     }

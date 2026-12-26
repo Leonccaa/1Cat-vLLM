@@ -54,14 +54,19 @@ impl DeepseekV41Rank {
         let ws_ptr = DeviceMutPtr::from_buf(&self.d_workspace);
         let ws_bytes = self.d_workspace.len();
 
-        // Wave-10c TP8-sharded / Wave-10b Single-Kernel 2-Stage QKV Chain (`M <= 8`):
-        if (1..=8).contains(&num_tokens)
+        // Wave-10c/11f TP4/TP8-sharded QKV Chain (`M <= 24` TP4, `M <= 8` TP8):
+        let is_tp4_qkv =
+            self.tp_size == 4 && comm.is_some_and(|c| c.world_size() == 4 && c.has_nvlink_p2p());
+        let qkv_max_m = if is_tp4_qkv { 24 } else { 8 };
+        let wqb_n_exp = if is_tp4_qkv { 8192 } else { 4096 };
+        if (1..=qkv_max_m).contains(&num_tokens)
             && self.q_lora_rank == 1280
             && let (
                 Some((wqa_c, wqa_s, bn, bk, 1280, 5120)),
                 Some((wkv_c, wkv_s, kv_bn, kv_bk, 512, 5120)),
-                Some((wqb_c, wqb_s, qb_bn, qb_bk, 4096, 1280)),
+                Some((wqb_c, wqb_s, qb_bn, qb_bk, wqb_n, 1280)),
             ) = (qpn8_fp8(wq_a), qpn8_fp8(wkv), qpn8_fp8(wq_b))
+            && wqb_n == wqb_n_exp
             && bn == kv_bn
             && bn == qb_bn
             && bk == kv_bk
@@ -69,6 +74,7 @@ impl DeepseekV41Rank {
             && (bn & 31) == 0
             && (bk & 15) == 0
             && (80 % (bk >> 4)) == 0
+            && (!is_tp4_qkv || (32 % (bk >> 4)) == 0)
         {
             let idx_spec = match idx_wq_b {
                 None => Some((
@@ -107,14 +113,15 @@ impl DeepseekV41Rank {
                     block_k: bk,
                     norm_eps: DSV41_RMS_EPS,
                 };
-                let ok_tp8 = comm
-                    .filter(|c| c.world_size() == 8 && c.has_nvlink_p2p())
+                let ok_sharded = comm
+                    .filter(|c| matches!(c.world_size(), 4 | 8) && c.has_nvlink_p2p())
                     .is_some_and(|c| {
                         ops_linear::dense_fp8_qpn8_qkv_chain_tp8_m8(sess, c, &qkv_args, stream)
                             .is_ok()
                     });
-                if ok_tp8
-                    || ops_linear::dense_fp8_qpn8_qkv_chain_m8(sess, &qkv_args, stream).is_ok()
+                if ok_sharded
+                    || (!is_tp4_qkv
+                        && ops_linear::dense_fp8_qpn8_qkv_chain_m8(sess, &qkv_args, stream).is_ok())
                 {
                     return Ok(idx_ok);
                 }
@@ -600,9 +607,8 @@ impl DeepseekV41Rank {
         Ok(())
     }
 
-    /// Wave-10 Mega-Fusion (`M <= 8`, `local_o_groups <= 1`): executes `wo_a -> wo_b` as ONE
-    /// 2-phase 160-CTA FP8-QPN8 kernel (`d_attn_out -> d_o_mid -> d_block_out_fp16`), eliminating
-    /// 43 cold kernel switches/round and raising `wo_a` occupancy from 32 -> 128 CTAs!
+    /// Wave-10 Mega-Fusion (`M <= 8` TP8 `local_o_groups <= 1`, or `M <= 24` TP4 2-group
+    /// `local_o_groups == 2`): runs `wo_a -> wo_b` without `shared_stream` events or `concat2`.
     pub(super) fn try_run_fused_wo_ab(
         &self,
         sess: &Session,
@@ -611,7 +617,12 @@ impl DeepseekV41Rank {
         num_tokens: i32,
         stream: OnecatStream,
     ) -> Result<bool> {
-        if self.local_o_groups > 1 || num_tokens <= 0 || num_tokens > 8 {
+        let is_tp4_2grp = self.local_o_groups == 2
+            && self.local_q_heads == 16
+            && self.o_lora_rank == 1024
+            && self.wo_a_in_dim == 4096;
+        let max_m = if is_tp4_2grp { 24 } else { 8 };
+        if (self.local_o_groups > 1 && !is_tp4_2grp) || num_tokens <= 0 || num_tokens > max_m {
             return Ok(false);
         }
         let (Some((c1, s1, bn1, bk1, n1, k1)), Some((c2, s2, bn2, bk2, n2, k2))) =
@@ -619,12 +630,14 @@ impl DeepseekV41Rank {
         else {
             return Ok(false);
         };
-        if n1 != k2
+        let shape_ok = if is_tp4_2grp {
+            n1 == 2048 && k1 == 4096 && k2 == 2048 && (16 % (bk1 >> 4)) == 0
+        } else {
+            n1 == k2 && (k1 & 511) == 0 && (n1 & 31) == 0 && n1 <= 1024
+        };
+        if !shape_ok
             || bn1 != bn2
             || bk1 != bk2
-            || (k1 & 511) != 0
-            || (n1 & 31) != 0
-            || n1 > 1024
             || (n2 & 31) != 0
             || (bn1 & 31) != 0
             || (bk1 & 15) != 0

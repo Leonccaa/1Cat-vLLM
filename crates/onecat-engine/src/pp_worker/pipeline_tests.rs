@@ -500,11 +500,7 @@ fn staging_ring_prelaunches_across_16_token_kv_block_boundaries_without_abort() 
     // Scheduler catches up and allocates real physical blocks 13 (mod 4 == 1) and 14 (mod 4 == 2).
     known_blocks.push(13);
     known_blocks.push(14);
-    let mut src = Vec::new();
-    let mut dst = Vec::new();
-    st.drain_ready_copies(&known_blocks, &mut src, &mut dst);
-    assert_eq!(src, vec![s1, s2]);
-    assert_eq!(dst, vec![13, 14]);
+    assert_eq!(st.drain_ready_copies(&known_blocks), [(s1, 13), (s2, 14)]);
     assert_eq!(st.free_staging_blocks(cap), cap);
 }
 
@@ -740,28 +736,35 @@ fn micro_batch_reassembly_preserves_logprobs_and_empty_fast_path() {
 #[test]
 fn acceptance_aware_controller_adapts_track_b_and_exact_non_pow2_pp2_shapes_hit_graph() {
     let mut ctrl = AdaptiveVerifyController::default();
-    assert_eq!(ctrl.resolve_verify_k(8, false), DSPARK_VERIFY_K);
-    assert_eq!(ctrl.resolve_verify_k(8, true), 4);
-    assert_eq!(ctrl.resolve_verify_k(16, true), 3);
+    assert_eq!(ctrl.resolve_verify_k(8, 2, false), DSPARK_VERIFY_K);
+    assert_eq!(ctrl.resolve_verify_k(8, 2, true), 4);
+    assert_eq!(ctrl.resolve_verify_k(16, 2, true), 3);
 
-    // High acceptance at C=8 (4*5=20 <= 24 W2-SG4 fusion ceiling) promotes K=3 -> K=4 (vk=5).
+    // High acceptance at PP2 C=8 (4*5=20 <= 24) promotes K=3 -> K=4 (vk=5), while PP4 C=8
+    // stays at M=8 (2*4=8) instead of crossing the M=8 Volta HMMA/W13 cliff to M=10.
     for _ in 0..10 {
-        ctrl.observe(8, 4, &[4; 4]);
+        ctrl.observe(8, 2, 4, &[4; 4]);
     }
-    assert_eq!(ctrl.resolve_verify_k(8, true), 5);
-    assert_eq!(ctrl.resolve_verify_k(8, false), DSPARK_VERIFY_K);
+    assert_eq!(ctrl.resolve_verify_k(8, 2, true), 5);
+    assert_eq!(ctrl.resolve_verify_k(8, 4, true), 4);
+    assert_eq!(ctrl.resolve_verify_k(8, 2, false), DSPARK_VERIFY_K);
+    // PP4 C=4 (1*5=5 -> 1*6=6 <= 8) still promotes within the M<=8 HMMA tile.
+    for _ in 0..10 {
+        ctrl.observe(4, 4, 5, &[5]);
+    }
+    assert_eq!(ctrl.resolve_verify_k(4, 4, true), 6);
 
     // C=16 stays guarded at M=24 (vk=3, 8*3=24) under high acceptance so it never crosses the
     // M>24 MoE fusion cliff, while low acceptance cleanly demotes to K=1 (vk=2, M=16).
     for _ in 0..10 {
-        ctrl.observe(16, 3, &[3; 8]);
+        ctrl.observe(16, 2, 3, &[3; 8]);
     }
-    assert_eq!(ctrl.resolve_verify_k(16, true), 3);
+    assert_eq!(ctrl.resolve_verify_k(16, 2, true), 3);
     for _ in 0..24 {
-        let vk = ctrl.resolve_verify_k(16, true);
-        ctrl.observe(16, vk, &[1; 8]);
+        let vk = ctrl.resolve_verify_k(16, 2, true);
+        ctrl.observe(16, 2, vk, &[1; 8]);
     }
-    assert_eq!(ctrl.resolve_verify_k(16, true), 2);
+    assert_eq!(ctrl.resolve_verify_k(16, 2, true), 2);
 
     // Every PP=2 concurrency C=1..=16 across base/promoted/demoted widths hits an exact or
     // tight CUDA Graph bucket (zero padding at C=6, C=10, C=12!).

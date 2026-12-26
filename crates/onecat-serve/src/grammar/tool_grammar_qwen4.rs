@@ -28,8 +28,10 @@ pub(super) fn build_qwen4_xml_lark(
     let _ = writeln!(g, "start: {start_rhs}");
 
     if require_call {
+        // Its encoder puts nothing between two calls: where a line break has to come, the model ends
+        // its answer.
         let body_rhs = if opts.parallel_tool_calls {
-            "tool_call (\"\\n\" tool_call)*"
+            "tool_call (\"\\n\"? tool_call)*"
         } else {
             "tool_call"
         };

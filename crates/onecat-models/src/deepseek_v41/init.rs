@@ -144,24 +144,28 @@ impl DeepseekV41Rank {
         let final_norm = arena
             .get_opt("norm.weight")
             .map_or(DevicePtr::null(), |(_, p)| DevicePtr::from_raw(p));
-        let (lm_head_ptr, lm_head_vocab_local, lm_head_vocab_offset, lm_head_sharded) = match arena
-            .get_opt("lm_head.weight")
-        {
-            Some((meta, p)) => {
-                let ptr = DevicePtr::from_raw(p);
-                let n = meta.shape.first().copied().unwrap_or(vocab_size as i64) as i32;
-                if n == vocab_size {
-                    (ptr, vocab_size, 0, false)
-                } else if n > 0 && n * (tp_size as i32) == vocab_size {
-                    (ptr, n, (rank as i32) * n, true)
-                } else {
-                    bail!(
-                        "unexpected lm_head.weight dim0={n} for vocab_size={vocab_size} tp={tp_size}"
-                    );
+        let (lm_head_weight, lm_head_vocab_local, lm_head_vocab_offset, lm_head_sharded) =
+            match LinearWeight::resolve_opt(&arena, "lm_head")? {
+                Some(w) => {
+                    let n = w.out_features();
+                    if n == vocab_size {
+                        (LmHeadWeight::from_linear(w), vocab_size, 0, false)
+                    } else if n > 0 && n * (tp_size as i32) == vocab_size {
+                        (LmHeadWeight::from_linear(w), n, (rank as i32) * n, true)
+                    } else {
+                        bail!(
+                            "unexpected lm_head out_features={n} for vocab_size={vocab_size} tp={tp_size}"
+                        );
+                    }
                 }
-            }
-            None => (DevicePtr::null(), 0, 0, false),
-        };
+                None => (LmHeadWeight::Inactive, 0, 0, false),
+            };
+        super::pp_io::validate_pp_stage_boundaries(
+            pp_stage,
+            pp_size,
+            !embed_tokens.is_null(),
+            lm_head_weight.is_active(),
+        )?;
 
         let max_batch = resolve_max_batch(plan);
         let dummy_state_slot = max_batch as i32;
@@ -476,7 +480,7 @@ impl DeepseekV41Rank {
             sess.alloc_buffer(0)?
         };
 
-        let has_lm_head = !lm_head_ptr.is_null();
+        let has_lm_head = lm_head_weight.is_active();
         let mut lm_head = UnifiedLmHead::new(
             sess,
             LmHeadConfig {
@@ -498,11 +502,7 @@ impl DeepseekV41Rank {
                 },
                 lm_head_policy: plan.accel.lm_head.policy,
                 top1_policy: plan.accel.lm_head_top1.policy,
-                weight: if has_lm_head {
-                    LmHeadWeight::RawFp16(lm_head_ptr)
-                } else {
-                    LmHeadWeight::Inactive
-                },
+                weight: lm_head_weight,
             },
             stream,
         )?;

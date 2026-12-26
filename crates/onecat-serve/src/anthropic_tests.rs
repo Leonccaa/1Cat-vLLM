@@ -489,17 +489,19 @@ fn test_deepseek_v41_and_v32_anthropic_stream_nonstream_and_tool_roundtrip() {
 
     // 1. DeepSeek-V4.1 template + forced grammar + non-streaming & streaming DSML Read roundtrip.
     let v41_renderer =
-        ChatTemplateRenderer::from_template_str(None, "", "", TemplateFamily::DeepSeekV41);
+        ChatTemplateRenderer::from_template_str(None, "", "", TemplateFamily::DeepSeekV41).unwrap();
     let turn1_msgs = try_anthropic_to_template_messages(req1.system, req1.messages).expect("msgs");
-    let turn1_prompt = v41_renderer.render(
-        &turn1_msgs,
-        &RenderOptions {
-            add_generation_prompt: true,
-            enable_thinking: Some(false),
-            tools: Some(&openai_tools),
-            ..RenderOptions::default()
-        },
-    );
+    let turn1_prompt = v41_renderer
+        .render(
+            &turn1_msgs,
+            &RenderOptions {
+                add_generation_prompt: true,
+                enable_thinking: Some(false),
+                tools: Some(&openai_tools),
+                ..RenderOptions::default()
+            },
+        )
+        .unwrap();
     assert!(turn1_prompt.text.contains("## Tools"));
     assert!(turn1_prompt.text.contains("<｜DSML｜ calls>"));
     assert!(turn1_prompt.text.ends_with("<｜Assistant｜></think>"));
@@ -585,15 +587,17 @@ fn test_deepseek_v41_and_v32_anthropic_stream_nonstream_and_tool_roundtrip() {
     }))
     .expect("turn2 req");
     let turn2_msgs = try_anthropic_to_template_messages(req2.system, req2.messages).expect("msgs");
-    let turn2_prompt = v41_renderer.render(
-        &turn2_msgs,
-        &RenderOptions {
-            add_generation_prompt: true,
-            enable_thinking: Some(false),
-            tools: Some(&openai_tools),
-            ..RenderOptions::default()
-        },
-    );
+    let turn2_prompt = v41_renderer
+        .render(
+            &turn2_msgs,
+            &RenderOptions {
+                add_generation_prompt: true,
+                enable_thinking: Some(false),
+                tools: Some(&openai_tools),
+                ..RenderOptions::default()
+            },
+        )
+        .unwrap();
     assert!(
         turn2_prompt
             .text
@@ -629,7 +633,7 @@ fn test_rsi0022_count_tokens_shares_exact_prompt_builder_with_messages() {
     use crate::status::AnthropicCountTokensRequest;
 
     let renderer =
-        ChatTemplateRenderer::from_template_str(None, "", "", TemplateFamily::QwenChatMl);
+        ChatTemplateRenderer::from_template_str(None, "", "", TemplateFamily::QwenChatMl).unwrap();
 
     // 1. Wordy JSON schema + thinking disabled + system prompt + min/max pixels match bit-for-bit.
     let wordy_desc = "Lookup code. ".to_string() + &"item ".repeat(120);

@@ -31,7 +31,7 @@ fn test_rsi0038_item_reference_matches_explicit_backfill_for_sync_and_stream_par
     let scope_b = derive_response_scope(1, 100, "rsi-qwen", &hdr_b, Some("alice"));
 
     let renderer =
-        ChatTemplateRenderer::from_template_str(None, "", "", TemplateFamily::QwenChatMl);
+        ChatTemplateRenderer::from_template_str(None, "", "", TemplateFamily::QwenChatMl).unwrap();
     let render_opts = RenderOptions {
         add_generation_prompt: true,
         enable_thinking: Some(false),
@@ -136,8 +136,12 @@ fn test_rsi0038_item_reference_matches_explicit_backfill_for_sync_and_stream_par
             false,
         )
         .unwrap();
-        let full_rendered = renderer.render(&full_conv.prompt_messages, &render_opts);
-        let ref_rendered = renderer.render(&ref_conv.prompt_messages, &render_opts);
+        let full_rendered = renderer
+            .render(&full_conv.prompt_messages, &render_opts)
+            .unwrap();
+        let ref_rendered = renderer
+            .render(&ref_conv.prompt_messages, &render_opts)
+            .unwrap();
         assert_eq!(full_rendered.text, ref_rendered.text);
         assert!(ref_rendered.text.contains(expected_code));
 
@@ -151,7 +155,9 @@ fn test_rsi0038_item_reference_matches_explicit_backfill_for_sync_and_stream_par
             false,
         )
         .unwrap();
-        let prior_rendered = renderer.render(&prior_conv.prompt_messages, &render_opts);
+        let prior_rendered = renderer
+            .render(&prior_conv.prompt_messages, &render_opts)
+            .unwrap();
         assert_eq!(prior_rendered.text, full_rendered.text);
     }
 

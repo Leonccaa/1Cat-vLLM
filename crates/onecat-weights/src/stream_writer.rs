@@ -341,7 +341,10 @@ impl StreamingOnecwWriter {
 
     pub(crate) fn flush_data(&mut self) -> Result<()> {
         self.writer.flush()?;
-        let _ = self.writer.get_ref().sync_data();
+        self.writer
+            .get_ref()
+            .sync_data()
+            .context("failed to sync .1cw data to disk")?;
         Ok(())
     }
 
@@ -419,7 +422,8 @@ impl StreamingOnecwWriter {
                 file.set_len(self.reserved_prefix)?;
             }
             file.flush()?;
-            let _ = file.sync_data();
+            file.sync_data()
+                .with_context(|| format!("failed to sync '{}'", self.tmp_guard.path().display()))?;
             drop(file);
             fs::rename(self.tmp_guard.path(), &self.path).with_context(|| {
                 format!(
@@ -460,7 +464,9 @@ impl StreamingOnecwWriter {
                 let mut reader = file.take(self.file_cursor);
                 io::copy(&mut reader, &mut dst)?;
                 dst.flush()?;
-                let _ = dst.get_ref().sync_data();
+                dst.get_ref().sync_data().with_context(|| {
+                    format!("failed to sync '{}'", rewrite_guard.path().display())
+                })?;
             }
             fs::rename(rewrite_guard.path(), &self.path).with_context(|| {
                 format!(
@@ -642,5 +648,67 @@ mod tests {
         assert_eq!(vals[4], 2.0);
         assert_eq!(vals[5], 2.0f32.powi(127));
         assert!(vals[6].is_nan());
+    }
+
+    /// `/dev/null` takes every write and refuses the sync (`EINVAL`), like a disk that reports a
+    /// failed write only when the file is synced.
+    fn refuses_sync() -> File {
+        OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open("/dev/null")
+            .unwrap()
+    }
+
+    fn one_tensor_writer(path: &Path) -> StreamingOnecwWriter {
+        let mut writer =
+            StreamingOnecwWriter::create(path, 0, 1, 1, 1, 0, None, None, "test", false).unwrap();
+        writer
+            .add_tensor(
+                "a",
+                Some(&[1u8; 64]),
+                "uint8",
+                "row_major",
+                vec![64],
+                64,
+                false,
+                1.0,
+                true,
+            )
+            .unwrap();
+        writer
+    }
+
+    fn sync_dir(tag: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("onecat-sync-{tag}-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn a_failed_sync_reaches_the_caller_and_publishes_nothing() {
+        let dir = sync_dir("stream");
+        let path = dir.join("rank0.1cw");
+        let mut writer = one_tensor_writer(&path);
+        writer.writer = BufWriter::new(refuses_sync());
+        assert!(writer.flush_data().is_err());
+        assert!(writer.finish().is_err());
+        assert!(!path.exists());
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_failed_sync_of_the_rewritten_file_publishes_nothing() {
+        let dir = sync_dir("stream-rewrite");
+        let path = dir.join("rank0.1cw");
+        let rewrite = temp_path_for(&path.with_extension("1cw.rewrite"));
+        std::os::unix::fs::symlink("/dev/null", rewrite).unwrap();
+        let mut writer = one_tensor_writer(&path);
+        // A manifest that does not fit the reserved prefix is written to a second file.
+        writer.reserved_prefix = 0;
+        assert!(writer.finish().is_err());
+        assert!(!path.exists() && path.symlink_metadata().is_err());
+        fs::remove_dir_all(&dir).unwrap();
     }
 }

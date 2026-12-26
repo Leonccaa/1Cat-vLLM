@@ -644,3 +644,44 @@ fn issue_1937_pinned_gdn_checkpoint_not_overwritten_by_duplicate_insert() {
     assert_eq!(hc.free_gdn_slots(), 3);
     hc.unpin(0xBEEF);
 }
+
+/// A state where a conversation's last message ends is protected like a fork until the next turn of
+/// that conversation goes on from it. Two different turns that do so make it a fork for good.
+#[test]
+fn a_turns_end_is_outdated_by_its_own_next_turn_only() {
+    let mut cache = HybridPrefixCache::new_gdn(100, 4);
+    let save = |cache: &mut HybridPrefixCache, hash: u64, tokens: usize, turn_end: bool| {
+        let slot = cache.alloc_checkpoint_slot().expect("a slot");
+        let state = HybridStateKind::GdnSlot(slot);
+        let tier = CheckpointTier::Endpoint;
+        cache.insert_checkpoint_with_meta(hash, tokens, state, tier, turn_end, tokens);
+        if turn_end {
+            cache.note_turn_end(hash);
+        }
+    };
+    let mark = |cache: &HybridPrefixCache, hash: u64| {
+        let e = cache.get(hash).expect("there");
+        (e.tier, e.is_fork)
+    };
+    save(&mut cache, 1, 65_536, true);
+    save(&mut cache, 2, 600, false);
+    cache.record_session_checkpoint(7, 2);
+    assert_eq!(mark(&cache, 1), (CheckpointTier::Endpoint, true));
+
+    save(&mut cache, 3, 65_728, true);
+    cache.mark_parent_extended(1, 3);
+    assert_eq!(mark(&cache, 1), (CheckpointTier::Superseded, false));
+    save(&mut cache, 4, 600, false);
+    assert!(cache.drain_detached_evictions().is_empty());
+    // It leaves first, although it would cost the most to compute again, and says what it is.
+    save(&mut cache, 5, 600, false);
+    let gone = cache.drain_detached_evictions();
+    assert_eq!(gone.len(), 1);
+    assert!(gone[0].block_hash == 1 && gone[0].outdated && !gone[0].is_fork);
+
+    cache.mark_parent_extended(3, 6);
+    assert_eq!(mark(&cache, 3), (CheckpointTier::Superseded, false));
+    cache.mark_parent_extended(3, 7);
+    assert_eq!(mark(&cache, 3), (CheckpointTier::Endpoint, true));
+    assert!(!cache.get(3).expect("there").turn_end);
+}

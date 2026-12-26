@@ -9,7 +9,10 @@ use anyhow::{Result, bail};
 use onecat_ops::mem as ops_mem;
 use onecat_ops::moe as ops_moe;
 use onecat_ops::{DeviceBuffer, DeviceMutPtr, DevicePtr, HcPeerPool, OnecatStream, Session};
-use onecat_plan::{AccelDecision, LmHeadAccelPolicy, QsaIndexLayout};
+use onecat_plan::{
+    AccelDecision, AccelerationProfile, LmHeadAccelPolicy, QsaIndexLayout, SM70ExecutionPlan,
+    SpecAccelPolicy,
+};
 use onecat_weights::WeightArena;
 
 use crate::blocks::SplitSave;
@@ -640,6 +643,62 @@ pub(super) fn resolve_loaded_lm_head_decision(
     } else {
         AccelDecision::fallback(LmHeadAccelPolicy::Fp16Sharded, "replicated FP16 LM head")
     }
+}
+
+pub(super) fn resolve_loaded_spec_accel(
+    plan: &SM70ExecutionPlan,
+    tp_size: usize,
+    num_layers: usize,
+    spec_steps: usize,
+    lm_head: &UnifiedLmHead,
+    dflash2: Option<&DFlash2State>,
+    mtp: Option<&Qwen4MtpState>,
+) -> AccelerationProfile {
+    let mut accel = plan.accel.clone();
+    accel.spec_draft_steps = spec_steps;
+    if let Some(df) = dflash2 {
+        accel.spec_draft_steps = df.shared.steps;
+        if accel.spec.policy != SpecAccelPolicy::DFlash2Parallel || !accel.spec.active {
+            let mode = if plan.spec_dynamic && df.shared.steps > 1 {
+                format!("dynamic K<={}", df.shared.steps)
+            } else {
+                format!("fixed K={}", df.shared.steps)
+            };
+            accel.spec = AccelDecision::active(
+                SpecAccelPolicy::DFlash2Parallel,
+                format!(
+                    "DFlash2-{} ({mode}) parallel block draft + {num_layers}L target verify",
+                    df.shared.steps
+                ),
+            );
+        }
+    } else if let Some(m) = mtp {
+        accel.spec_draft_steps = m.shared.steps;
+        if accel.spec.policy != SpecAccelPolicy::MtpAutoregressive || !accel.spec.active {
+            let mode = if plan.spec_dynamic && m.shared.steps > 1 {
+                format!("dynamic K<={}", m.shared.steps)
+            } else {
+                format!("fixed K={}", m.shared.steps)
+            };
+            accel.spec = AccelDecision::active(
+                SpecAccelPolicy::MtpAutoregressive,
+                format!(
+                    "native MTP-{} ({mode}) autoregressive draft + {num_layers}L target verify",
+                    m.shared.steps
+                ),
+            );
+        }
+    } else if accel.spec.policy == SpecAccelPolicy::DFlash2Parallel
+        || accel.spec.policy == SpecAccelPolicy::MtpAutoregressive
+    {
+        accel.spec = AccelDecision::fallback(
+            SpecAccelPolicy::None,
+            "DFlash2/MTP drafter weights absent or mtp_steps=0",
+        );
+        accel.spec_draft_steps = 0;
+    }
+    accel.lm_head = resolve_loaded_lm_head_decision(tp_size, lm_head, dflash2, mtp);
+    accel
 }
 
 #[cfg(test)]

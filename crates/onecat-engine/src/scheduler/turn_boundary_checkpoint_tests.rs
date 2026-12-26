@@ -90,6 +90,27 @@ fn trailing_turn_boundary_detects_block_crossing_generation_prompt() {
         None
     );
 
+    // Delimiter on the very last token of a block (`last_eos_idx % 16 == 15`): the whole block
+    // ending at `last_eos_idx + 1` is shared prefix. With a 7-token header (`replay == 5008`),
+    // `replay` already lands on that exact turn boundary -> None (keep 5008, do not back up to 4992).
+    let mut block_end_short = make_doc(4, 5009);
+    block_end_short[5007] = EOS_TURN;
+    block_end_short.extend_from_slice(&[10, 11, 12, 13, 14, 15, 16]);
+    assert_eq!(
+        trailing_turn_boundary(&block_end_short, &[EOS_TURN], 16, 0),
+        None
+    );
+
+    // Same block-end delimiter followed by a longer header that crosses into the next block
+    // (`replay == 5024`): boundary is 5008 (not 4992).
+    let mut block_end_long = make_doc(5, 5009);
+    block_end_long[5007] = EOS_TURN;
+    block_end_long.extend_from_slice(&[10; 17]);
+    assert_eq!(
+        trailing_turn_boundary(&block_end_long, &[EOS_TURN], 16, 0),
+        Some(5008)
+    );
+
     // No turn delimiter near the tail -> None (zero overhead on raw completions).
     let raw = make_doc(3, 5009);
     assert_eq!(trailing_turn_boundary(&raw, &[EOS_TURN], 16, 0), None);
@@ -176,4 +197,31 @@ fn warm_turn_crossing_block_boundary_survives_session_demotion_and_tight_pool() 
         run_req_with_session(&mut sched, 4, fork2, session, &tok),
         4992
     );
+}
+
+#[test]
+fn block_end_turn_delimiter_keeps_full_replay_block() {
+    let tok = dummy_tokenizer();
+    let kv = PagedKvPool::new(4096, 16, true);
+    let mut sched = ContinuousScheduler::new(kv, 8, 2, 4096, 32_768, true, 0, 0, vec![EOS_TURN])
+        .with_hybrid_prefix_cache(8, 2)
+        .with_sparse_checkpoint_policy(
+            SparseCheckpointPolicy::sparse_default()
+                .with_retention_interval(DEFAULT_HYBRID_RETENTION_INTERVAL_TOKENS),
+        );
+
+    // 5009-token shared prefix ending with `<|im_end|>\n` where `<|im_end|>` is at index 5007
+    // (`5007 % 16 == 15`, last token of block ending at 5008).
+    let mut shared_prefix = make_doc(77, 5009);
+    shared_prefix[5007] = EOS_TURN;
+
+    // Warm turn appends 7-token assistant header -> total 5016, replay = 5008.
+    let mut warm = shared_prefix.clone();
+    warm.extend_from_slice(&[20, 21, 22, 23, 24, 25, 26]);
+    assert_eq!(run_req_with_session(&mut sched, 1, warm, None, &tok), 0);
+
+    // Forked turn diverges at 5009 -> must reuse the full 5008 tokens (not 4992).
+    let mut fork = shared_prefix;
+    fork.extend_from_slice(&[30, 31, 32, 33, 34, 35, 36, 37, 38, 39]);
+    assert_eq!(run_req_with_session(&mut sched, 2, fork, None, &tok), 5008);
 }

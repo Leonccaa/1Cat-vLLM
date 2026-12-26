@@ -29,6 +29,7 @@ use crate::router::{
     parse_worker_status_json,
 };
 use crate::router_hash::{RoutingRequestPlan, fnv1a_64_str};
+use crate::shutdown_cut::cut_on_forced_shutdown;
 
 static X_ONECAT_WORKER: HeaderName = HeaderName::from_static("x-onecat-worker");
 const RADIX_DIGEST_POLL_TIMEOUT_MS: u64 = 400;
@@ -604,34 +605,32 @@ fn stream_upstream_response(
     let worker_url = guard.worker_url().to_string();
 
     let byte_stream = Some(Box::pin(upstream.bytes_stream()));
-    let guarded = stream::unfold(
-        (byte_stream, Some(guard), force_rx, stream_idle_timeout),
-        |(mut s_opt, g, mut rx, idle_to)| async move {
+    let timed_stream = stream::unfold(
+        (byte_stream, Some(guard), stream_idle_timeout),
+        |(mut s_opt, g, idle_to)| async move {
             let mut s = s_opt.take()?;
-            if *rx.borrow() {
-                drop(s);
-                drop(g);
-                return None;
-            }
-            tokio::select! {
-                biased;
-                _ = crate::ops_middleware::wait_for_force_shutdown(&mut rx) => {
-                    drop(s);
+            match tokio::time::timeout(idle_to, s.next()).await {
+                Ok(Some(Ok(chunk))) => {
+                    Some((Ok::<Bytes, std::io::Error>(chunk), (Some(s), g, idle_to)))
+                }
+                Ok(Some(Err(e))) => Some((
+                    Err(std::io::Error::other(e.to_string())),
+                    (Some(s), g, idle_to),
+                )),
+                Ok(None) => {
                     drop(g);
                     None
                 }
-                timed = tokio::time::timeout(idle_to, s.next()) => match timed {
-                    Ok(Some(Ok(chunk))) => Some((Ok::<Bytes, std::io::Error>(chunk), (Some(s), g, rx, idle_to))),
-                    Ok(Some(Err(e))) => Some((Err(std::io::Error::other(e.to_string())), (Some(s), g, rx, idle_to))),
-                    Ok(None) => {
-                        drop(g);
-                        None
-                    }
-                    Err(_) => {
-                        drop(s);
-                        drop(g);
-                        Some((Err(std::io::Error::new(std::io::ErrorKind::TimedOut, "upstream stream idle timeout")), (None, None, rx, idle_to)))
-                    }
+                Err(_) => {
+                    drop(s);
+                    drop(g);
+                    Some((
+                        Err(std::io::Error::new(
+                            std::io::ErrorKind::TimedOut,
+                            "upstream stream idle timeout",
+                        )),
+                        (None, None, idle_to),
+                    ))
                 }
             }
         },
@@ -654,6 +653,7 @@ fn stream_upstream_response(
     if let Ok(hv) = HeaderValue::from_str(&worker_url) {
         builder = builder.header(X_ONECAT_WORKER.clone(), hv);
     }
+    let guarded = cut_on_forced_shutdown(Box::pin(timed_stream), is_sse, force_rx);
     let resp = builder
         .body(Body::from_stream(guarded))
         .unwrap_or_else(|_| StatusCode::BAD_GATEWAY.into_response());

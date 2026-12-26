@@ -69,10 +69,11 @@ fn test_rsi0017_qwen25_hf_and_builtin_align_parallel_tool_results_across_three_a
         "",
         "",
         TemplateFamily::QwenChatMl,
-    );
+    )
+    .unwrap();
     assert!(hf_renderer.has_hf_template());
     let builtin_renderer =
-        ChatTemplateRenderer::from_template_str(None, "", "", TemplateFamily::QwenChatMl);
+        ChatTemplateRenderer::from_template_str(None, "", "", TemplateFamily::QwenChatMl).unwrap();
     let opts = RenderOptions {
         add_generation_prompt: true,
         ..RenderOptions::default()
@@ -153,10 +154,10 @@ fn test_rsi0017_qwen25_hf_and_builtin_align_parallel_tool_results_across_three_a
             for m in &msgs_set {
                 assert!(validate_tool_result_references(m).is_ok());
             }
-            let base = renderer.render(&msgs_set[0], &opts);
-            let reverse = renderer.render(&msgs_set[1], &opts);
-            let refs = renderer.render(&msgs_set[2], &opts);
-            let swap = renderer.render(&msgs_set[3], &opts);
+            let base = renderer.render(&msgs_set[0], &opts).unwrap();
+            let reverse = renderer.render(&msgs_set[1], &opts).unwrap();
+            let refs = renderer.render(&msgs_set[2], &opts).unwrap();
+            let swap = renderer.render(&msgs_set[3], &opts).unwrap();
             assert_eq!(base.text, reverse.text);
             assert_ne!(base.text, refs.text);
             assert_eq!(refs.text, swap.text);
@@ -176,11 +177,12 @@ fn test_rsi0017_attempt2_rejects_orphan_duplicate_missing_and_preserves_partial_
         "",
         "",
         TemplateFamily::QwenChatMl,
-    );
+    )
+    .unwrap();
     let qwen4_renderer =
-        ChatTemplateRenderer::from_template_str(None, "", "", TemplateFamily::Qwen4);
+        ChatTemplateRenderer::from_template_str(None, "", "", TemplateFamily::Qwen4).unwrap();
     let ds_renderer =
-        ChatTemplateRenderer::from_template_str(None, "", "", TemplateFamily::DeepSeekV41);
+        ChatTemplateRenderer::from_template_str(None, "", "", TemplateFamily::DeepSeekV41).unwrap();
 
     // 1. Orphan inserted in middle (orphanFlip), appended at end (orphanBack), prepended
     //    (unknownFront), duplicate (dupFront), and missing/empty ID (missingFront) all fail
@@ -323,7 +325,9 @@ fn test_rsi0017_attempt2_rejects_orphan_duplicate_missing_and_preserves_partial_
         (Some("call_RSI_unknown"), "MANGO"),
         (Some("call_paris"), "VIOLET"),
     ]);
-    let direct_out = hf_renderer.render(&direct_orphan, &RenderOptions::default());
+    let direct_out = hf_renderer
+        .render(&direct_orphan, &RenderOptions::default())
+        .unwrap();
     assert!(
         direct_out.text.find("VIOLET").unwrap() < direct_out.text.find("COPPER").unwrap(),
         "valid calls must never swap even on direct render: {}",
@@ -344,7 +348,9 @@ fn test_rsi0017_attempt2_rejects_orphan_duplicate_missing_and_preserves_partial_
             "{api} partial backfill must remain valid"
         );
         for renderer in [&hf_renderer, &qwen4_renderer, &ds_renderer] {
-            let out = renderer.render(&partial, &RenderOptions::default());
+            let out = renderer
+                .render(&partial, &RenderOptions::default())
+                .unwrap();
             assert!(
                 out.text.contains("call_tokyo")
                     && out.text.contains("Tokyo")
@@ -392,7 +398,9 @@ fn test_rsi0017_attempt2_rejects_orphan_duplicate_missing_and_preserves_partial_
         tool_msg(Some("a2"), "COPPER"),
     ];
     assert!(validate_tool_result_references(&delayed_cross_turn).is_ok());
-    let delayed_out = hf_renderer.render(&delayed_cross_turn, &RenderOptions::default());
+    let delayed_out = hf_renderer
+        .render(&delayed_cross_turn, &RenderOptions::default())
+        .unwrap();
     assert!(delayed_out.text.contains("tool_call_id=a2"));
 
     // Duplicate assistant tool_call IDs followed by tool results fail validation.
@@ -413,14 +421,17 @@ fn test_rsi0017_native_id_template_media_order_and_trimmed_history() {
         "[{{ m.tool_call_id }}={{ m.content }}]{% endif %}{% endfor %}",
     );
     let id_renderer =
-        ChatTemplateRenderer::from_template_str(Some(id_tpl), "", "", TemplateFamily::QwenChatMl);
+        ChatTemplateRenderer::from_template_str(Some(id_tpl), "", "", TemplateFamily::QwenChatMl)
+            .unwrap();
     let reversed = vec![
         TemplateMessage::simple("user", "go"),
         lookup_calls("c1", "c2"),
         tool_msg(Some("c2"), "COPPER"),
         tool_msg(Some("c1"), "VIOLET"),
     ];
-    let native_out = id_renderer.render(&reversed, &RenderOptions::default());
+    let native_out = id_renderer
+        .render(&reversed, &RenderOptions::default())
+        .unwrap();
     assert_eq!(native_out.text, "[c2=COPPER][c1=VIOLET]");
     assert!(native_out.message_order.is_none());
 
@@ -430,7 +441,9 @@ fn test_rsi0017_native_id_template_media_order_and_trimmed_history() {
         lookup_calls("c1", "c2"),
         tool_msg(Some("c2"), "COPPER"),
     ];
-    let partial_native_out = id_renderer.render(&partial_native, &RenderOptions::default());
+    let partial_native_out = id_renderer
+        .render(&partial_native, &RenderOptions::default())
+        .unwrap();
     assert_eq!(partial_native_out.text, "[c2=COPPER]");
 
     // 2. Multimodal tool results in Qwen2.5 HF template stay aligned with placeholders.
@@ -439,7 +452,8 @@ fn test_rsi0017_native_id_template_media_order_and_trimmed_history() {
         "",
         "",
         TemplateFamily::QwenChatMl,
-    );
+    )
+    .unwrap();
     let mut t2 = tool_msg(Some("c2"), &format!("B:{VISION_PLACEHOLDER}"));
     t2.media.push(MediaPart::Image {
         part: parse_image_url("https://example.com/b.png"),
@@ -457,7 +471,9 @@ fn test_rsi0017_native_id_template_media_order_and_trimmed_history() {
         t1,
     ];
     assert!(validate_tool_result_references(&vl_msgs).is_ok());
-    let vl_out = hf_renderer.render(&vl_msgs, &RenderOptions::default());
+    let vl_out = hf_renderer
+        .render(&vl_msgs, &RenderOptions::default())
+        .unwrap();
     assert!(vl_out.text.find("A:").unwrap() < vl_out.text.find("B:").unwrap());
     let ordered_media = collect_message_media_ordered(&vl_msgs, vl_out.message_order.as_deref());
     match (&ordered_media[0], &ordered_media[1]) {

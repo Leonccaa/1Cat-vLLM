@@ -6617,6 +6617,7 @@ crate::onecat_ffi_dispatch! {
         desc: *const OnecatGemmFp16Desc,
         stream: OnecatStream,
     ) -> OnecatStatus;
+    pub fn onecat_gemm_fp16_load_code(sess: OnecatSession, stream: OnecatStream) -> OnecatStatus;
     pub fn onecat_gemm_nvfp4(
         sess: OnecatSession,
         desc: *const OnecatGemmNvfp4Desc,

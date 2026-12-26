@@ -212,6 +212,7 @@ impl Qwen35DenseRank {
         self.step_io.has_active_mrope = false;
         self.lm_head
             .ensure_hot_nvfp4_draft_ready(sess, comm, &self.scratch.d_workspace, stream)?;
+        self.lm_head.ensure_qpn4_ready(sess, comm, stream)?;
         let actual_b = round.num_seqs as usize;
         let max_k = self.mtp_ref()?.steps;
         let k = (round.mtp_steps as usize).clamp(1, max_k);

@@ -994,8 +994,22 @@ OnecatStatus onecat_moe_nvfp4_grouped_forward(
 
     const onecat::detail::StreamBranch branch =
         onecat::detail::stream_branch(stream);
-    const GroupSplitQuery split_query{branch.stream != nullptr, M, H, I, tk, mg,
-                                      d->vec4_interleaved, w2_ws_bytes};
+    // Only for a call that is recorded. Launched directly, a pass is queued far
+    // ahead of the GPU on both streams, and as long as the second one holds
+    // work that waits, every kernel of the first starts about 2 us later.
+    cudaStreamCaptureStatus recording = cudaStreamCaptureStatusNone;
+    if (branch.stream != nullptr) {
+      ONECAT_CUDA_CHECK(cudaStreamIsCapturing(cs, &recording));
+    }
+    const GroupSplitQuery split_query{
+        recording == cudaStreamCaptureStatusActive,
+        M,
+        H,
+        I,
+        tk,
+        mg,
+        d->vec4_interleaved,
+        w2_ws_bytes};
     bool two_halves = false;
     OnecatStatus st = ONECAT_OK;
     if (split_is_possible(split_query)) {

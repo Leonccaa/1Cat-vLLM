@@ -8,6 +8,9 @@ pub mod single_tool_mask;
 #[cfg(test)]
 mod tests;
 pub mod tool_grammar;
+mod tool_grammar_args;
+#[cfg(test)]
+mod tool_grammar_args_tests;
 mod tool_grammar_atem;
 mod tool_grammar_dsml;
 mod tool_grammar_glm;
@@ -200,8 +203,10 @@ impl LlGuidanceConstraint {
         let eff_think = (!implicit_thinking)
             .then_some(optional_thinking_family)
             .flatten();
+        let mut grammar = kind.to_top_level_grammar_with_thinking(eff_think);
+        tool_grammar_atem::use_control_tokens(&mut grammar, factory.tok_env().tok_trie());
         let parser = factory
-            .create_parser(kind.to_top_level_grammar_with_thinking(eff_think))
+            .create_parser(grammar)
             .map_err(|e| format!("llguidance grammar compilation failed: {e}"))?;
         let matcher = Matcher::new(Ok(parser));
         if let Some(err) = matcher.get_error() {
@@ -218,6 +223,7 @@ impl LlGuidanceConstraint {
                 tok_env: factory.tok_env().clone(),
                 consumed_prefix: Vec::new(),
                 pending: Vec::new(),
+                committed: Vec::new(),
                 has_explicit_eos,
             }),
         })
@@ -553,6 +559,14 @@ impl TokenMaskProvider for LlGuidanceConstraint {
         if let Ok(mut rt) = self.runtime.lock() {
             rt.pending.clear();
             rt.pending.extend_from_slice(tokens);
+        }
+    }
+
+    fn on_token_committed(&self, token_id: i32) {
+        if let Ok(mut rt) = self.runtime.lock()
+            && let Ok(id) = u32::try_from(token_id)
+        {
+            rt.committed.push(id);
         }
     }
 

@@ -41,6 +41,7 @@ use crate::router_hash::RoutingRequestPlan;
 use crate::router_proxy::{
     classify_upstream_503, forward_proxy_headers, record_response_id_affinity,
 };
+use crate::shutdown_cut::cut_on_forced_shutdown;
 
 /// Dual-pool PD disaggregated router unifying `M` Prefill clusters and `N` Decode clusters.
 pub struct PdDisaggRouter {
@@ -638,51 +639,47 @@ fn stream_pd_response(
     let prefill_url = prefill_guard.as_ref().map(|g| g.worker_url().to_string());
 
     let byte_stream = Some(Box::pin(upstream.bytes_stream()));
-    let guarded = stream::unfold(
+    let timed_stream = stream::unfold(
         (
             byte_stream,
             Some(decode_guard),
             prefill_guard,
-            force_rx,
             stream_idle_timeout,
         ),
-        |(mut s_opt, dg, mut pg, mut rx, idle_to)| async move {
+        |(mut s_opt, dg, mut pg, idle_to)| async move {
             let mut s = s_opt.take()?;
-            if *rx.borrow() {
-                drop(s);
-                drop(pg);
-                drop(dg);
-                return None;
-            }
-            tokio::select! {
-                biased;
-                _ = crate::ops_middleware::wait_for_force_shutdown(&mut rx) => {
-                    drop(s);
+            match tokio::time::timeout(idle_to, s.next()).await {
+                Ok(Some(Ok(chunk))) => {
+                    // Prefill + KV transfer completed once the first response bytes arrive.
+                    drop(pg.take());
+                    Some((
+                        Ok::<Bytes, std::io::Error>(chunk),
+                        (Some(s), dg, pg, idle_to),
+                    ))
+                }
+                Ok(Some(Err(e))) => {
+                    drop(pg.take());
+                    Some((
+                        Err(std::io::Error::other(e.to_string())),
+                        (Some(s), dg, pg, idle_to),
+                    ))
+                }
+                Ok(None) => {
                     drop(pg);
                     drop(dg);
                     None
                 }
-                timed = tokio::time::timeout(idle_to, s.next()) => match timed {
-                    Ok(Some(Ok(chunk))) => {
-                        // Prefill + KV transfer completed once the first response bytes arrive.
-                        drop(pg.take());
-                        Some((Ok::<Bytes, std::io::Error>(chunk), (Some(s), dg, pg, rx, idle_to)))
-                    }
-                    Ok(Some(Err(e))) => {
-                        drop(pg.take());
-                        Some((Err(std::io::Error::other(e.to_string())), (Some(s), dg, pg, rx, idle_to)))
-                    }
-                    Ok(None) => {
-                        drop(pg);
-                        drop(dg);
-                        None
-                    }
-                    Err(_) => {
-                        drop(s);
-                        drop(pg);
-                        drop(dg);
-                        Some((Err(std::io::Error::new(std::io::ErrorKind::TimedOut, "PD upstream stream idle timeout")), (None, None, None, rx, idle_to)))
-                    }
+                Err(_) => {
+                    drop(s);
+                    drop(pg);
+                    drop(dg);
+                    Some((
+                        Err(std::io::Error::new(
+                            std::io::ErrorKind::TimedOut,
+                            "PD upstream stream idle timeout",
+                        )),
+                        (None, None, None, idle_to),
+                    ))
                 }
             }
         },
@@ -710,6 +707,7 @@ fn stream_pd_response(
     {
         builder = builder.header(X_ONECAT_PD_PREFILL.clone(), hv);
     }
+    let guarded = cut_on_forced_shutdown(Box::pin(timed_stream), is_sse, force_rx);
     let resp = builder
         .body(Body::from_stream(guarded))
         .unwrap_or_else(|_| StatusCode::BAD_GATEWAY.into_response());

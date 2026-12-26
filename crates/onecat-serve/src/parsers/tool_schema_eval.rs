@@ -80,9 +80,24 @@ fn normalize_python_or_scalar_for_mask(candidate: &str, mask: u8) -> Option<Stri
     if let Ok(parsed) = serde_json::from_str::<Value>(candidate)
         && value_matches_json_mask(&parsed, mask)
     {
-        return Some(candidate.to_string());
+        return Some(whole_number(&parsed, mask).unwrap_or_else(|| candidate.to_string()));
     }
     None
+}
+
+/// `120000.0` as `120000`: clients such as Codex read `number` arguments into integers.
+fn whole_number(value: &Value, mask: u8) -> Option<String> {
+    // `ANY_NON_STR` stands for no declared type: keep what the model wrote.
+    if mask == JSON_TYPE_ANY_NON_STR || mask & (JSON_TYPE_INT | JSON_TYPE_NUM) == 0 {
+        return None;
+    }
+    let Value::Number(number) = value else {
+        return None;
+    };
+    let float = number.as_f64().filter(|_| number.is_f64())?;
+    // Beyond 2^53 a float no longer holds the integer that was written.
+    (float.fract() == 0.0 && float.abs() < 9_007_199_254_740_992.0)
+        .then(|| (float as i64).to_string())
 }
 
 fn normalize_exact_python_literal(trimmed: &str) -> Option<&'static str> {
@@ -122,7 +137,7 @@ pub(super) fn format_xml_param_value_typed(raw_val: &str, hint: ParamTypeHint) -
                         trimmed.to_string()
                     }
                 }
-                Ok(_) => trimmed.to_string(),
+                Ok(parsed) => whole_number(&parsed, mask).unwrap_or_else(|| trimmed.to_string()),
                 Err(_) => normalize_python_or_scalar_for_mask(trimmed, mask).unwrap_or_else(|| {
                     serde_json::to_string(raw_val).unwrap_or_else(|_| "\"\"".to_string())
                 }),
