@@ -545,7 +545,7 @@ impl Qwen4MoeRank {
                 mtp_kv_layers,
                 mtp_steps > 0
                     && plan.host_kv.active_sparse_enabled()
-                    && mtp_weights::has_mtp_indexer(&arena),
+                    && mtp_weights::has_mtp_indexer(&arena)?,
                 max_step_tokens,
                 block_size as usize,
                 spec_max_batch,

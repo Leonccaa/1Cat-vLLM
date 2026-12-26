@@ -52,8 +52,8 @@ pub(super) fn count_mtp_layers(arena: &WeightArena) -> usize {
     n
 }
 
-pub(super) fn has_mtp_indexer(arena: &WeightArena) -> bool {
-    LinearWeight::resolve_opt(arena, "mtp.layers.0.self_attn.indexer.index_qk_proj").is_some()
+pub(super) fn has_mtp_indexer(arena: &WeightArena) -> Result<bool> {
+    Ok(LinearWeight::resolve_opt(arena, "mtp.layers.0.self_attn.indexer.index_qk_proj")?.is_some())
 }
 
 /// A single indexed draft layer writes the prefill chunk, then reads just
