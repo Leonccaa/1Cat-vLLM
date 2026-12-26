@@ -488,8 +488,8 @@ impl L2HostHiCache {
         };
         if self
             .stripes
-            .as_ref()
-            .is_some_and(|s| s.incomplete.contains(&block_hash))
+            .as_mut()
+            .is_some_and(|s| s.incomplete(block_hash))
         {
             return false;
         }

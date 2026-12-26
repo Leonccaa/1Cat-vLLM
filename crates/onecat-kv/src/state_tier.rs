@@ -156,6 +156,8 @@ impl L2StateCache {
     ///   `truly_evicted` returns `Some((victim_hash, Some(s)))` so callers with an active
     ///   `L2HostHiCache` can spill both its KV blocks and its already-host-resident state snapshot
     ///   from `HostStateSlab[s]` into `L2HostHiCache` before the demote overwrites `s`.
+    ///   A superseded victim instead returns `(victim_hash, None)` with the new
+    ///   demotion. Detach its anchor without saving an obsolete checkpoint.
     /// - When `capacity == 0` or every L2 slot is pinned by `reads`/`pending_demotes` in this step,
     ///   returns `(None, Some((block_hash, None)))` so the caller can fall back to direct GPU
     ///   offload/reclaim of the incoming `block_hash`.
@@ -219,15 +221,20 @@ impl L2StateCache {
         let l2_state_slot = match free.and_then(|i| self.free_slots.remove(i)) {
             Some(s) => s,
             None => {
-                let Some((victim_hash, victim_slot)) =
+                let Some((victim_hash, victim)) =
                     self.evict_one_by_cost(|_, e| idle(e.l2_state_slot))
                 else {
                     return (None, Some((block_hash, None)));
                 };
                 // Only tell UnifiedRadixCache to detach/spill the anchor if the victim is NOT still
                 // resident in GPU L1 (an entry mirrored in L1 keeps its live L1 anchor).
-                evicted = victim_hash.map(|h| (h, Some(victim_slot)));
-                victim_slot
+                if !victim.mirrored_in_l1 {
+                    evicted = Some((
+                        victim_hash,
+                        (!victim.outdated).then_some(victim.l2_state_slot),
+                    ));
+                }
+                victim.l2_state_slot
             }
         };
 
@@ -270,20 +277,21 @@ impl L2StateCache {
         if self.contains(block_hash) {
             return true;
         }
-        let Some(budget) = &self.segments else {
-            return !self.free_slots.is_empty() || self.entries.values().any(|e| e.outdated);
-        };
         // A free slot number may have given its memory back to history.
         let idle = |slot| {
             reads.iter().all(|r| r.l2_state_slot != slot)
                 && writes.iter().all(|w| w.l2_state_slot != slot)
         };
-        self.free_slots
+        self.free_slots.iter().any(|&s| {
+            idle(s)
+                && self
+                    .segments
+                    .as_ref()
+                    .is_none_or(|b| self.paid[s] || !b.empty())
+        }) || self
+            .entries
             .iter()
-            .any(|&s| (self.paid[s] || !budget.empty()) && idle(s))
-            || self.entries.iter().any(|(&h, e)| {
-                e.outdated && Some(h) != self.protected_hash && idle(e.l2_state_slot)
-            })
+            .any(|(&h, e)| e.outdated && Some(h) != self.protected_hash && idle(e.l2_state_slot))
     }
 
     /// Marks a state as outdated: the next turn of its conversation has its own.
@@ -435,7 +443,8 @@ impl L2StateCache {
         &mut self,
         allowed: impl Fn(u64, &L2StateEntry) -> bool,
     ) -> Option<usize> {
-        let (_, id) = self.evict_one_by_cost(|h, e| e.l2_state_slot != 0 && allowed(h, e))?;
+        let (_, victim) = self.evict_one_by_cost(|h, e| e.l2_state_slot != 0 && allowed(h, e))?;
+        let id = victim.l2_state_slot;
         self.free_slots.push_back(id);
         self.paid[id] = false;
         self.segments.as_ref()?.give();
@@ -448,13 +457,11 @@ impl L2StateCache {
         self.protected_hash = hash;
     }
 
-    /// Evicts the lowest MARCONI-cost entry in L2 whose slot is `idle`. Returns
-    /// `(detach_hash_opt, freed_slot)` where `detach_hash_opt` is `Some(hash)` ONLY if L2 was the
-    /// sole owner (`!mirrored_in_l1`).
+    /// Remove the lowest-cost idle checkpoint, retaining its ownership metadata.
     fn evict_one_by_cost(
         &mut self,
         idle: impl Fn(u64, &L2StateEntry) -> bool,
-    ) -> Option<(Option<u64>, usize)> {
+    ) -> Option<(u64, L2StateEntry)> {
         let protected = self.protected_hash;
         let (&victim_hash, &victim_entry) = self
             .entries
@@ -475,8 +482,7 @@ impl L2StateCache {
         }
         self.entries.remove(&victim_hash);
         self.evictions = self.evictions.saturating_add(1);
-        let detach = (!victim_entry.mirrored_in_l1).then_some(victim_hash);
-        Some((detach, victim_entry.l2_state_slot))
+        Some((victim_hash, victim_entry))
     }
 }
 
@@ -533,12 +539,15 @@ mod tests {
         assert_eq!(demote(&mut l2, 0x200, 4096, 2), None);
         // It would cost the most to compute again, and nobody will ask for it.
         assert!(l2.takes_outdated(0x300, &[], &[]));
-        assert_eq!(demote(&mut l2, 0x300, 4096, 3), Some((0x100, Some(0))));
+        assert_eq!(demote(&mut l2, 0x300, 4096, 3), Some((0x100, None)));
         // Two are left that are needed: no other outdated one comes in.
         assert!(!l2.takes_outdated(0x400, &[], &[]));
         assert!(l2.takes_outdated(0x300, &[], &[]), "it is there already");
         // Asked for again, it counts like any other.
         l2.outdate(0x300);
+        l2.set_protected_hash(Some(0x300));
+        assert!(!l2.takes_outdated(0x400, &[], &[]));
+        l2.set_protected_hash(None);
         assert!(l2.plan_promote(0x300, 5).is_some());
         assert!(!l2.takes_outdated(0x400, &[], &[]));
     }

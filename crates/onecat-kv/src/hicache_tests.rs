@@ -786,9 +786,9 @@ fn broken_spill_does_not_veto_an_unrelated_leaf_or_the_next_dispatch() {
     l.enable_stripes(2, 3);
     l.record_evict(1, 1, None, None).unwrap();
     l.record_evict(3, 3, None, None).unwrap();
-    l.note_leaf_pop(1, Some(0), &[], true);
-    l.note_leaf_pop(3, Some(2), &[1], true);
-    l.note_leaf_pop(2, None, &[1, 3], false);
+    l.note_leaf_pop(1, Some(0), true);
+    l.note_leaf_pop(3, Some(2), true);
+    l.note_leaf_pop(2, None, false);
     assert!(l.attach_gdn_snapshot(1, 1, None));
     assert!(!l.attach_gdn_snapshot(3, 3, None));
     l.take_pending_gdn_drops();

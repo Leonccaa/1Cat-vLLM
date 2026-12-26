@@ -194,27 +194,18 @@ impl ContinuousScheduler {
                 if let Some(op) = demote_op {
                     self.pending_state_l2_demotes.push(op);
                 }
-                match truly_evicted {
-                    Some((evicted_l2_hash, Some(evicted_l2_slot))) => {
-                        let offload = self.kv_pool.has_hicache();
-                        let state = if offload {
-                            HybridStateKind::HostStateSlot(evicted_l2_slot)
-                        } else {
-                            HybridStateKind::GdnSlot(-1)
-                        };
+                if let Some((hash, source)) = truly_evicted {
+                    if demote_op.is_none() {
+                        // No writable host slot. Spill the incoming GPU state directly.
                         self.kv_pool
-                            .reclaim_unit_evicted_state(evicted_l2_hash, &state, offload);
+                            .reclaim_unit_evicted_state(hash, &ev.state, true);
+                    } else {
+                        // A superseded victim loses its anchor but must not displace
+                        // another session's checkpoint in the history pool.
+                        let state = source
+                            .map_or(HybridStateKind::GdnSlot(-1), HybridStateKind::HostStateSlot);
+                        self.kv_pool.reclaim_unit_evicted_state(hash, &state, true);
                     }
-                    Some((_, None)) => {
-                        // Every HostStateSlab slot is pinned by in-flight ops in this step;
-                        // fall back to direct GPU unit offload/reclaim of the incoming entry.
-                        self.kv_pool.reclaim_unit_evicted_state(
-                            ev.block_hash,
-                            &ev.state,
-                            allow_l2_offload,
-                        );
-                    }
-                    None => {}
                 }
                 continue;
             }

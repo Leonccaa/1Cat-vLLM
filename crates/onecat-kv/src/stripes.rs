@@ -42,14 +42,28 @@ pub(super) struct Stripes {
     width: usize,
     pub(super) keys: Vec<Option<u64>>,
     pressure: bool,
-    // Contiguous leaf-first pops share the pool's evicted_hashes buffer.
-    run: Option<(u64, usize)>,
-    pub(super) incomplete: std::collections::HashSet<u64>,
+    // Child-first, discarded at dispatch. Only a failed spill needs a walk.
+    parents: Vec<(u64, u64)>,
+    incomplete: std::collections::HashSet<u64>,
     pub(super) budget: Segments,
 }
 
 impl Stripes {
+    pub(super) fn incomplete(&mut self, hash: u64) -> bool {
+        if self.incomplete.is_empty() {
+            return false;
+        }
+        // A popped parent can have several previously popped children.
+        for (child, parent) in self.parents.drain(..).rev() {
+            if self.incomplete.contains(&parent) {
+                self.incomplete.insert(child);
+            }
+        }
+        self.incomplete.contains(&hash)
+    }
+
     pub(super) fn finish_batch(&mut self) {
+        self.parents.clear();
         self.incomplete.clear();
         self.pressure = false;
     }
@@ -69,7 +83,7 @@ impl L2HostHiCache {
             width: rows * self.dcp_size,
             keys: Vec::new(),
             pressure: false,
-            run: None,
+            parents: Vec::new(),
             incomplete: Default::default(),
             budget: budget.clone(),
         });
@@ -123,23 +137,12 @@ impl L2HostHiCache {
 impl L2HostHiCache {
     // A KV eviction can precede its state eviction. If one DCP owner is
     // pinned, don't replace a useful checkpoint with this broken suffix.
-    pub(crate) fn note_leaf_pop(
-        &mut self,
-        hash: u64,
-        next: Option<u64>,
-        prior: &[u64],
-        stored: bool,
-    ) {
+    pub(crate) fn note_leaf_pop(&mut self, hash: u64, parent: Option<u64>, stored: bool) {
         let Some(s) = &mut self.stripes else { return };
-        let start = match s.run {
-            Some((expected, i)) if expected == hash && i < prior.len() => i,
-            _ => prior.len(),
-        };
         if !stored && !self.entries.contains_key(&hash) {
-            s.incomplete.extend(&prior[start..]);
-            s.run = None;
-        } else {
-            s.run = next.map(|h| (h, start));
+            s.incomplete.insert(hash);
+        } else if let Some(parent) = parent {
+            s.parents.push((hash, parent));
         }
     }
 }
@@ -440,5 +443,20 @@ mod tests {
         p.prepare_private_segment(&mut st, 99, &[], &[]);
         assert!(p.hicache().unwrap().contains(82));
         assert!(p.take_evict_ops().is_empty());
+    }
+
+    #[test]
+    fn failed_parent_excludes_both_evicted_children() {
+        let mut l = L2HostHiCache::new(6 * 64, 64).with_dcp_size(2);
+        l.enable_stripes(3, 3);
+        l.record_evict(9, 5, Some(3), None).unwrap();
+        l.record_evict(1, 1, None, None).unwrap();
+        l.record_evict(3, 3, None, None).unwrap();
+        l.note_leaf_pop(1, Some(0), true);
+        l.note_leaf_pop(3, Some(0), true);
+        l.note_leaf_pop(0, None, false);
+        assert!(!l.attach_gdn_snapshot(1, 1, None));
+        assert!(!l.attach_gdn_snapshot(3, 3, None));
+        assert!(l.has_gdn_snapshot(9));
     }
 }

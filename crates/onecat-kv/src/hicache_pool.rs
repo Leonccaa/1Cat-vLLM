@@ -31,7 +31,7 @@ impl PagedKvPool {
         if let Some(l2) = &mut self.hicache {
             let hash = evicted.hashes[0];
             let op = l2.record_evict(hash, id as usize, None, None);
-            l2.note_leaf_pop(hash, next, &self.evicted_hashes, op.is_some());
+            l2.note_leaf_pop(hash, next, op.is_some());
             if let Some(op) = op {
                 self.overflow_mode_latched |= l2.striped();
                 self.pending_evict_ops.push(op);

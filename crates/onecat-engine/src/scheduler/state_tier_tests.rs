@@ -763,3 +763,31 @@ fn temporary_embed_enters_overflow_without_prefix_history() {
         s.free_temp_embed_seq(id, slot);
     }
 }
+
+#[test]
+fn replacing_a_superseded_turn_keeps_another_sessions_only_checkpoint() {
+    let kv = PagedKvPool::new(12, 16, true).with_dcp_size(2);
+    let mut s = ContinuousScheduler::new(kv, 2, 16, 64, 128, true, 5, 0, vec![999])
+        .with_hybrid_prefix_cache(3, 1)
+        .with_hicache(4 * 64, 64)
+        .with_l2_state_cache(2);
+    let p = &mut s.kv_pool;
+    let st = s.l2_state_cache.as_mut().unwrap();
+    st.share_segments(p.stripe_history(1, 4).unwrap());
+    st.record_demote(11, 16, 16, false, 0, &[], &[]);
+    st.outdate(11);
+    let l = p.hicache_mut().unwrap();
+    l.record_evict(10, 0, Some(2), None).unwrap();
+    for id in 1..4 {
+        l.record_evict(10 + id, id as usize, None, None).unwrap();
+    }
+    let l1 = s.hybrid_cache.as_mut().unwrap();
+    let slot = l1.alloc_checkpoint_slot().unwrap();
+    l1.insert_checkpoint(14, 16, onecat_kv::HybridStateKind::GdnSlot(slot));
+    l1.alloc_checkpoint_slot().unwrap();
+    s.sync_state_unit_evictions(true);
+    assert_eq!(s.pending_state_l2_demotes.len(), 1);
+    let l = s.kv_pool.hicache().unwrap();
+    assert!(l.has_gdn_snapshot(10));
+    assert!(!l.has_gdn_snapshot(11));
+}
