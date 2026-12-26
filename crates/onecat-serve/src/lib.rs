@@ -33,6 +33,7 @@ mod pd_wire_bin;
 mod progress_timeout;
 pub mod responses;
 mod responses_stream;
+mod responses_tools;
 pub mod router;
 mod router_hash;
 pub mod router_pd;

@@ -21,9 +21,9 @@ use crate::grammar::{
     parse_openai_tool_choice,
 };
 use crate::openai_types::{ChatMessage, inject_constraint_instruction};
-use crate::responses::{
-    ResponseInput, ResponseTextConfig, normalize_responses_tools, try_responses_input_to_messages,
-};
+use crate::parsers::ParserFamily;
+use crate::responses::{ResponseInput, ResponseTextConfig, try_responses_input_to_messages};
+use crate::responses_tools::{ResponsesTools, flatten_call_history};
 use crate::router_hash::extract_canonical_prompt_text;
 use crate::vision_input::vision_expand::encode_rendered_text_safe_with;
 
@@ -72,7 +72,7 @@ pub(crate) fn extract_router_prompt_tokens(
     }
     let rendered_text = parsed_json
         .as_ref()
-        .and_then(|val| renderer.and_then(|r| render_canonical_prompt(val, r)));
+        .and_then(|val| renderer.and_then(|r| render_canonical_prompt(val, r, family)));
     let text = rendered_text.unwrap_or_else(|| extract_canonical_prompt_text(body));
     if text.is_empty() {
         return None;
@@ -141,9 +141,13 @@ fn is_anthropic_payload(val: &Value) -> bool {
     false
 }
 
-fn render_canonical_prompt(val: &Value, renderer: &ChatTemplateRenderer) -> Option<String> {
+fn render_canonical_prompt(
+    val: &Value,
+    renderer: &ChatTemplateRenderer,
+    family: Option<ModelFamily>,
+) -> Option<String> {
     if val.get("input").is_some() {
-        return render_responses_canonical(val, renderer);
+        return render_responses_canonical(val, renderer, family);
     }
     if val.get("messages").is_some() {
         if is_anthropic_payload(val)
@@ -273,8 +277,19 @@ fn render_anthropic_canonical(val: &Value, renderer: &ChatTemplateRenderer) -> O
     Some(rendered.text)
 }
 
-fn render_responses_canonical(val: &Value, renderer: &ChatTemplateRenderer) -> Option<String> {
-    let input: ResponseInput = serde_json::from_value(val.get("input")?.clone()).ok()?;
+fn render_responses_canonical(
+    val: &Value,
+    renderer: &ChatTemplateRenderer,
+    family: Option<ModelFamily>,
+) -> Option<String> {
+    // Namespace tools get the same names here as on the worker.
+    let parser_family = if family == Some(ModelFamily::MuseGlimmer) {
+        ParserFamily::MuseGlimmer
+    } else {
+        ParserFamily::Generic
+    };
+    let mut input: ResponseInput = serde_json::from_value(val.get("input")?.clone()).ok()?;
+    flatten_call_history(&mut input, parser_family);
     let instructions = val.get("instructions").and_then(Value::as_str);
     let mut tmpl_msgs = try_responses_input_to_messages(instructions, input).ok()?;
     if tmpl_msgs.is_empty() {
@@ -283,9 +298,12 @@ fn render_responses_canonical(val: &Value, renderer: &ChatTemplateRenderer) -> O
     let raw_tools: Option<Vec<Value>> = val
         .get("tools")
         .and_then(|t| serde_json::from_value(t.clone()).ok());
-    let norm_tools = raw_tools.as_deref().map(normalize_responses_tools);
-    let tools_slice = norm_tools.as_deref();
-    let has_tools = tools_slice.is_some_and(|t| !t.is_empty());
+    let tools = raw_tools
+        .map(|t| ResponsesTools::new(&t, parser_family))
+        .transpose()
+        .ok()?;
+    let has_tools = tools.as_ref().is_some_and(|t| !t.callable.is_empty());
+    let tools_slice = tools.as_ref().map(|t| t.template.as_slice());
     let tool_choice = parse_openai_tool_choice(val.get("tool_choice")).unwrap_or(ToolChoice::Auto);
     let parallel = val
         .get("parallel_tool_calls")
