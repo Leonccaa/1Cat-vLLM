@@ -3,7 +3,7 @@
 // 1Cat-vLLM 2.3.1 — GLM-5.4 (`GlmLoop`) PP4 Looped Stage Init, CUDA Graph Capture & Step Execution.
 
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Barrier};
 use std::time::Instant;
 
@@ -19,6 +19,8 @@ use onecat_ops::{Comm, DevicePtr, GraphCache, OnecatStream, Session, stream_sync
 use onecat_plan::{EngineConfig, ModelConfig, SM70ExecutionPlan};
 use onecat_weights::{LoadOptions, WeightArena};
 use tracing::{info, warn};
+
+use crate::engine::host_state_slab::HostStateSlab;
 
 use super::RankCacheEvictor;
 use super::adaptive_verify::{verify_capture_shapes, verify_graph_key};
@@ -54,7 +56,13 @@ pub(super) fn init_pp_stage_runner(
     plan: &SM70ExecutionPlan,
     tp_barrier: &Barrier,
     graph_abort: &AtomicBool,
-) -> Result<(PpStageRunner, GraphCache, StageSamplerBufs, StageRankInit)> {
+) -> Result<(
+    PpStageRunner,
+    GraphCache,
+    StageSamplerBufs,
+    Option<HostStateSlab>,
+    StageRankInit,
+)> {
     if model_cfg.family.uses_looped_pp() {
         glm_stage_rank_init(
             rank,
@@ -70,7 +78,7 @@ pub(super) fn init_pp_stage_runner(
             tp_barrier,
             graph_abort,
         )
-        .map(|(r, gc, sb, rep)| (PpStageRunner::GlmLoop(Box::new(r)), gc, sb, rep))
+        .map(|(r, gc, sb, rep)| (PpStageRunner::GlmLoop(Box::new(r)), gc, sb, None, rep))
     } else {
         stage_rank_init(
             rank,
@@ -86,7 +94,7 @@ pub(super) fn init_pp_stage_runner(
             tp_barrier,
             graph_abort,
         )
-        .map(|(r, gc, sb, rep)| (PpStageRunner::DeepseekV41(Box::new(r)), gc, sb, rep))
+        .map(|(r, gc, sb, slab, rep)| (PpStageRunner::DeepseekV41(Box::new(r)), gc, sb, slab, rep))
     }
 }
 
@@ -99,9 +107,12 @@ pub(super) fn execute_pp_stage_runner_step(
     tp_comm: Option<&Comm>,
     graph_cache: &GraphCache,
     sb: &mut StageSamplerBufs,
+    state_slab: &mut Option<HostStateSlab>,
     async_state: &mut StageAsyncState,
     tp_barrier: &Barrier,
     recv_ok: &AtomicBool,
+    lockstep_failed_gen: &AtomicU64,
+    lockstep_gen: &mut u64,
     step_seq: u64,
     async_recv_gen: Option<u64>,
     ib_recv_shared: Option<&PpIbRecvShared>,
@@ -121,9 +132,12 @@ pub(super) fn execute_pp_stage_runner_step(
             r,
             graph_cache,
             sb,
+            state_slab,
             async_state,
             tp_barrier,
             recv_ok,
+            lockstep_failed_gen,
+            lockstep_gen,
             step_seq,
             async_recv_gen,
             ib_recv_shared,
@@ -501,6 +515,7 @@ pub(super) fn glm_stage_rank_init(
         usable_kv_blocks: runner.usable_kv_blocks(),
         usable_gdn_slots: runner.usable_gdn_slots(),
         num_prefix_slots: runner.num_gdn_prefix_slots(),
+        l2_state_slots: 0,
         graph_max_kv_len: runner.graph_max_kv_len(),
         recv_ring_info,
         pd_kv_view: None,

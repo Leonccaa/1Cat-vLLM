@@ -18,13 +18,29 @@ use onecat_models::blocks::PagedKvArena;
 use onecat_ops::host::{reset_thread_numa_policy, set_thread_numa_interleave};
 use onecat_ops::mem as ops_mem;
 use onecat_ops::{Event, HostMutPtr, HostPtr, OnecatStream, PinnedBuf, Session, Stream};
-use onecat_plan::{ModelConfig, SM70ExecutionPlan};
+use onecat_plan::{ModelConfig, PrefixStateBudget, SM70ExecutionPlan};
+use std::sync::Barrier;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{Receiver, sync_channel};
 use tracing::{info, warn};
 
 const TARGET_CHUNK_BYTES: usize = 128 * 1024 * 1024;
 const MIN_SLOTS_PER_CHUNK: usize = 4;
 const MAX_SLOTS_PER_CHUNK: usize = 64;
+/// Auto-provisioned per-rank startup pre-pin cap for PP stages when `--hicache-gb` is omitted.
+/// Bounds host RAM pinning on multi-stage co-located PP hosts while supplying warm L2 slots
+/// with zero runtime `cudaHostAlloc` or pageable DMA fallback.
+const AUTO_PREPIN_BYTES_PER_RANK: usize = 1536 * 1024 * 1024;
+
+#[inline]
+fn compute_prepinned_budget_bytes(budget: &PrefixStateBudget) -> usize {
+    let planned = budget.l2_host_bytes_per_rank as usize;
+    if budget.l2_auto_enabled {
+        planned.min(AUTO_PREPIN_BYTES_PER_RANK)
+    } else {
+        planned
+    }
+}
 
 struct NumaInterleaveGuard(bool);
 
@@ -140,13 +156,16 @@ impl HostChunkBuf {
     }
 }
 
-/// Per-rank bounded, chunked, lazy-pinned L2 CPU host slab for Premix decoupled prefix states.
-pub(super) struct HostStateSlab {
+/// Per-rank bounded, chunked L2 CPU host slab for Premix decoupled prefix states.
+/// Single-node ranks use [`Self::alloc`] (lazy chunk pinning); PP ranks use
+/// [`Self::alloc_prepinned`] inside the startup barrier window so runtime DMA never calls
+/// `cudaHostAlloc` or pageable `cudaMemcpyAsync` under NVIDIA's process-global UVA rwlock.
+pub(crate) struct HostStateSlab {
     slot_bytes: usize,
     max_slots: usize,
     slots_per_chunk: usize,
     chunks: Vec<Option<HostChunkBuf>>,
-    feeder: ChunkFeeder<HostChunkBuf>,
+    feeder: Option<ChunkFeeder<HostChunkBuf>>,
     dma_stream: Stream,
     compute_ready_ev: Event,
     dma_done_ev: Event,
@@ -218,7 +237,91 @@ impl HostStateSlab {
             max_slots,
             slots_per_chunk,
             chunks,
-            feeder,
+            feeder: Some(feeder),
+            dma_stream,
+            compute_ready_ev,
+            dma_done_ev,
+        }))
+    }
+
+    /// Initializes an L2 CPU state slab with all chunks eagerly pre-pinned at startup (inside
+    /// the PP rank-init barrier window before any NVLink P2P spin-wait kernels run), avoiding
+    /// runtime `cudaHostAlloc` and pageable `cudaMemcpyAsync` stalls under the UVA rwlock.
+    /// Truncates cleanly to successfully pre-pinned chunks if `RLIMIT_MEMLOCK` is reached.
+    pub(crate) fn alloc_prepinned(
+        sess: &Session,
+        rank: usize,
+        plan: &SM70ExecutionPlan,
+        model_cfg: &ModelConfig,
+        runner: &mut dyn ModelRunner,
+        stream: OnecatStream,
+    ) -> Result<Option<Self>> {
+        let slot_bytes = runner.gdn_host_bytes_per_slot();
+        if !rank_state_slab_enabled(plan, model_cfg, runner.num_gdn_prefix_slots(), slot_bytes) {
+            return Ok(None);
+        }
+        let budget_bytes = compute_prepinned_budget_bytes(&plan.prefix_state);
+        let requested_slots = (budget_bytes / slot_bytes).min(plan.prefix_state.l2_host_slots);
+        if requested_slots == 0 {
+            return Ok(None);
+        }
+
+        runner.init_hicache_packer(sess, stream)?;
+
+        let (slots_per_chunk, num_chunks) =
+            compute_state_chunk_geometry(slot_bytes, requested_slots);
+        let chunk_bytes = slots_per_chunk
+            .checked_mul(slot_bytes)
+            .ok_or_else(|| anyhow::anyhow!("HostStateSlab chunk byte size overflow"))?;
+        let device_id = sess.device_id();
+        let mut chunks = Vec::with_capacity(num_chunks);
+        {
+            let _numa = NumaInterleaveGuard::enter();
+            for chunk_idx in 0..num_chunks {
+                match PinnedBuf::prefaulted(device_id, chunk_bytes) {
+                    Ok(buf) => chunks.push(Some(HostChunkBuf::Pinned(buf))),
+                    Err(e) => {
+                        warn!(
+                            rank,
+                            chunk_idx,
+                            pinned_chunks = chunks.len(),
+                            chunk_mb = chunk_bytes / (1024 * 1024),
+                            error = %e,
+                            "HostStateSlab startup pre-pin stopped at RLIMIT_MEMLOCK/pin ceiling; truncating L2 slab to pre-pinned chunks (0 pageable fallback)"
+                        );
+                        break;
+                    }
+                }
+            }
+        }
+        if chunks.is_empty() {
+            return Ok(None);
+        }
+        let max_slots = (chunks.len() * slots_per_chunk).min(requested_slots);
+        let dma_stream = Stream::new(sess, false)?;
+        let compute_ready_ev = Event::new(sess, false)?;
+        let dma_done_ev = Event::new(sess, false)?;
+
+        info!(
+            rank,
+            max_slots,
+            pinned_chunks = chunks.len(),
+            slot_mb = format_args!("{:.2}", slot_bytes as f64 / (1024.0 * 1024.0)),
+            pinned_mb = format_args!(
+                "{:.1}",
+                (chunks.len() * chunk_bytes) as f64 / (1024.0 * 1024.0)
+            ),
+            slots_per_chunk,
+            auto_enabled = plan.prefix_state.l2_auto_enabled,
+            "initialized startup-prepinned Premix L2 HostStateSlab (0 runtime cudaHostAlloc)"
+        );
+
+        Ok(Some(Self {
+            slot_bytes,
+            max_slots,
+            slots_per_chunk,
+            chunks,
+            feeder: None,
             dma_stream,
             compute_ready_ev,
             dma_done_ev,
@@ -226,13 +329,13 @@ impl HostStateSlab {
     }
 
     #[inline]
-    pub(super) fn max_slots(&self) -> usize {
+    pub(crate) fn max_slots(&self) -> usize {
         self.max_slots
     }
 
     /// True iff any target L2 slot in `ops` belongs to a chunk not yet pinned via `cudaHostAlloc`.
     #[inline]
-    pub(super) fn needs_materialization(&self, ops: &[StateL2DemoteOp]) -> bool {
+    pub(crate) fn needs_materialization(&self, ops: &[StateL2DemoteOp]) -> bool {
         ops.iter().any(|op| {
             op.l2_state_slot < self.max_slots
                 && self.chunks[op.l2_state_slot / self.slots_per_chunk].is_none()
@@ -249,7 +352,10 @@ impl HostStateSlab {
         let chunk_idx = l2_state_slot / self.slots_per_chunk;
         let in_chunk = l2_state_slot % self.slots_per_chunk;
         if self.chunks[chunk_idx].is_none() {
-            self.chunks[chunk_idx] = Some(self.feeder.take()?);
+            let feeder = self.feeder.as_ref().ok_or_else(|| {
+                anyhow::anyhow!("HostStateSlab chunk {chunk_idx} was not pre-pinned at startup")
+            })?;
+            self.chunks[chunk_idx] = Some(feeder.take()?);
         }
         let chunk = self.chunks[chunk_idx]
             .as_mut()
@@ -310,7 +416,7 @@ impl HostStateSlab {
 
     /// Executes L1 -> L2 state demotions on `dma_stream` BEFORE `tail_saves`, promotes, or
     /// `save_gdn_states` can overwrite the recycled L1 slot (zero WAR hazard).
-    pub(super) fn execute_demotes(
+    pub(crate) fn execute_demotes(
         &mut self,
         runner: &dyn ModelRunner,
         ops: &[StateL2DemoteOp],
@@ -331,7 +437,7 @@ impl HostStateSlab {
     }
 
     /// Executes L2 -> L1 state promotions on `dma_stream` BEFORE `restore_gdn_states` reads `dst_l1_slot`.
-    pub(super) fn execute_promotes(
+    pub(crate) fn execute_promotes(
         &mut self,
         runner: &dyn ModelRunner,
         ops: &[StateL2PromoteOp],
@@ -354,6 +460,44 @@ impl HostStateSlab {
         }
         ops_mem::event_record(&self.dma_done_ev, dma_raw)?;
         PagedKvArena::wait_dma_event(compute_stream, &self.dma_done_ev)
+    }
+
+    /// Executes one PP stage step's L2 state demotes (before promotes) and promotes (before
+    /// `restore_gdn_states`). Keeps a TP lockstep fallback guard if any chunk were ever unpinned.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn execute_pp_step_ops(
+        &mut self,
+        runner: &dyn ModelRunner,
+        demote_ops: &[StateL2DemoteOp],
+        promote_ops: &[StateL2PromoteOp],
+        world_size: usize,
+        tp_barrier: &Barrier,
+        lockstep_failed_gen: &AtomicU64,
+        lockstep_gen: &mut u64,
+        compute_stream: OnecatStream,
+    ) -> Result<()> {
+        if !demote_ops.is_empty() {
+            if world_size > 1 && self.needs_materialization(demote_ops) {
+                *lockstep_gen = lockstep_gen.wrapping_add(1).max(1);
+                let sgen = *lockstep_gen;
+                tp_barrier.wait();
+                let res = self.execute_demotes(runner, demote_ops, compute_stream);
+                if res.is_err() {
+                    lockstep_failed_gen.store(sgen, Ordering::Release);
+                }
+                tp_barrier.wait();
+                res?;
+                if lockstep_failed_gen.load(Ordering::Acquire) == sgen {
+                    bail!("peer TP rank failed during PP L2 HostStateSlab chunk materialization");
+                }
+            } else {
+                self.execute_demotes(runner, demote_ops, compute_stream)?;
+            }
+        }
+        if !promote_ops.is_empty() {
+            self.execute_promotes(runner, promote_ops, compute_stream)?;
+        }
+        Ok(())
     }
 }
 
@@ -435,5 +579,28 @@ mod tests {
         let (spc3, n3) = compute_state_chunk_geometry(32 * 1024 * 1024, 3);
         assert_eq!(spc3, 3);
         assert_eq!(n3, 1);
+    }
+
+    #[test]
+    fn prepinned_budget_caps_auto_pool_but_preserves_explicit_hicache_budget() {
+        let mut budget = PrefixStateBudget {
+            l2_host_bytes_per_rank: 4 * 1024 * 1024 * 1024,
+            l2_auto_enabled: true,
+            ..PrefixStateBudget::default()
+        };
+        assert_eq!(
+            compute_prepinned_budget_bytes(&budget),
+            AUTO_PREPIN_BYTES_PER_RANK
+        );
+
+        budget.l2_auto_enabled = false;
+        assert_eq!(
+            compute_prepinned_budget_bytes(&budget),
+            4 * 1024 * 1024 * 1024
+        );
+
+        budget.l2_host_bytes_per_rank = 512 * 1024 * 1024;
+        budget.l2_auto_enabled = true;
+        assert_eq!(compute_prepinned_budget_bytes(&budget), 512 * 1024 * 1024);
     }
 }

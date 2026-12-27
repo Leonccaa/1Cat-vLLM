@@ -334,7 +334,8 @@ impl PpCoordinator {
                         specs.push((orig_i, slot, pos, tok, known_blocks));
                         seqs.push((orig_i, slot, pos, tok));
                     }
-                    let resets = if mb_idx == 0 && !resets_consumed {
+                    let consume_ops = mb_idx == 0 && !resets_consumed;
+                    let resets = if consume_ops {
                         resets_consumed = true;
                         step.input.reset_state_slots.clone()
                     } else {
@@ -345,6 +346,7 @@ impl PpCoordinator {
                         &specs,
                         active_verify_k,
                         resets,
+                        consume_ops,
                         step.step_offset,
                         false,
                     )?;
@@ -489,6 +491,7 @@ impl PpCoordinator {
                             &next_specs,
                             next_verify_k,
                             Vec::new(),
+                            false,
                             step.step_offset.wrapping_add(1),
                             true,
                         )?;
@@ -564,6 +567,7 @@ impl PpCoordinator {
                     &spec_refs,
                     def.verify_k,
                     Vec::new(),
+                    false,
                     step.step_offset.wrapping_add(1),
                     true,
                 )?;

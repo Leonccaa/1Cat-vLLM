@@ -3,6 +3,7 @@
 // 1Cat-vLLM 2.0.0 — Binary Wire Codec (WireWriter/WireReader & PP Frame/Reply Serialization).
 
 use anyhow::{Result, bail};
+use onecat_kv::{StateL2DemoteOp, StateL2PromoteOp};
 use onecat_models::StepInput;
 
 use crate::request::{MAX_TOP_LOGPROBS, TokenLogprobInfo};
@@ -190,6 +191,8 @@ pub(crate) struct PpStepWire {
     pub top_logprobs: Vec<usize>,
     pub restore_state_copies: Vec<(i32, i32)>,
     pub save_state_copies: Vec<(i32, i32)>,
+    pub state_l2_demote_ops: Vec<StateL2DemoteOp>,
+    pub state_l2_promote_ops: Vec<StateL2PromoteOp>,
     pub penalty_history_seeds: Vec<(i32, Vec<(i32, i32)>)>,
     pub all_greedy: bool,
     pub seeds: Vec<u64>,
@@ -238,6 +241,8 @@ impl PpStepWire {
             top_logprobs: Vec::new(),
             restore_state_copies: Vec::new(),
             save_state_copies: Vec::new(),
+            state_l2_demote_ops: Vec::new(),
+            state_l2_promote_ops: Vec::new(),
             penalty_history_seeds: Vec::new(),
             all_greedy: true,
             seeds: Vec::new(),
@@ -591,6 +596,8 @@ impl PpWireFrame {
                     top_logprobs: ext.top_logprobs,
                     restore_state_copies: ext.restore_state_copies,
                     save_state_copies: ext.save_state_copies,
+                    state_l2_demote_ops: ext.state_l2_demote_ops,
+                    state_l2_promote_ops: ext.state_l2_promote_ops,
                     penalty_history_seeds: ext.penalty_history_seeds,
                     all_greedy,
                     seeds,

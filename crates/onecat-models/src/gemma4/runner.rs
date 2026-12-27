@@ -606,6 +606,13 @@ impl ModelRunner for Gemma4Rank {
         self.vision_bridge.is_some() || self.unified_vision.is_some()
     }
 
+    fn vision_workspace_retained_bytes(&self) -> usize {
+        self.vision_bridge.as_ref().map_or(
+            0,
+            crate::blocks::vision_bridge::VisionBridge::workspace_retained_bytes,
+        )
+    }
+
     fn warmup_comm(
         &mut self,
         sess: &Session,

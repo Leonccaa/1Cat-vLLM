@@ -21,6 +21,30 @@ use super::types::{
 };
 
 impl DeepseekV41Rank {
+    /// Warms up Stage 3's 1-hop (TP4) or 2-hop dual-island (TP8) NVLink P2P-LL top1x handle
+    /// before any CUDA Graph capture so verify graphs and persistent Markov use lock-free top1x.
+    pub fn ensure_lm_head_p2p_ll_ready(&self, comm: Option<&Comm>) -> Result<bool> {
+        if !self.is_last_stage() || !self.lm_head.is_sharded() || !matches!(self.tp_size, 4 | 8) {
+            return Ok(false);
+        }
+        Ok(self.lm_head.ensure_p2p_ll_ready(comm, false)?.is_some())
+    }
+
+    /// Returns the in-graph verify token buffer when final-stage Verify CUDA Graphs already fused
+    /// `local_argmax_fp16 + p2p_ll_top1x` directly into `d_verify_tokens`.
+    #[inline]
+    pub fn verify_tokens_buf(&self) -> Option<&onecat_ops::DeviceBuffer> {
+        if self.is_last_stage()
+            && self.lm_head.is_sharded()
+            && matches!(self.tp_size, 4 | 8)
+            && self.lm_head.p2p_ll_handle().is_some()
+        {
+            Some(&self.lm_head.d_verify_tokens)
+        } else {
+            None
+        }
+    }
+
     fn clear_dspark_ctx_ring_slot(&self, slot: i32, stream: OnecatStream) -> Result<()> {
         let Some(dspark) = &self.dspark else {
             return Ok(());
@@ -347,6 +371,9 @@ impl DeepseekV41Rank {
     ) -> Result<()> {
         let total_toks = batch_bucket * verify_k;
         self.step_image_runs.clear();
+        if let Some(dv) = self.dsv41_vision.as_mut() {
+            dv.clear_prepared();
+        }
         self.reset_c2_slots(&input.reset_state_slots, stream)?;
         self.prepare_engram_rows(input, total_toks, async_engram, stream)?;
         self.step_io.prepare_verify_step_replay(

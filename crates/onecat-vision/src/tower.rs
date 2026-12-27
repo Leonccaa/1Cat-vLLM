@@ -168,6 +168,16 @@ impl VisionTower {
         prepare_media_step_batch(items, &self.config.preprocess_config())
     }
 
+    /// Whether any ViT block uses a gated SwiGLU MLP (which requires extra `d_mlp_aux`/`d_mlp_gate_up`
+    /// scratch buffers beyond standard GELU).
+    #[inline]
+    pub fn is_gated_mlp(&self) -> bool {
+        self.weights
+            .blocks
+            .iter()
+            .any(|b| matches!(b.mlp, VisionMlpWeights::SwiGlu { .. }))
+    }
+
     /// Runs the full Vision Tower on a prepared multi-image batch and returns a `DevicePtr`
     /// to projected FP16 embeddings `[total_merged_tokens, text_hidden_size]`.
     pub fn encode_prepared(
@@ -187,14 +197,20 @@ impl VisionTower {
                 self.config.patch_dim()
             );
         }
-        ws.ensure_capacity(sess, &self.config, batch.total_patches, batch.num_images)?;
-        if self
-            .weights
-            .blocks
-            .iter()
-            .any(|b| matches!(b.mlp, VisionMlpWeights::SwiGlu { .. }))
-        {
-            ws.ensure_gated_mlp_capacity(sess, &self.config, batch.total_patches)?;
+        ws.ensure_capacity_on_stream(
+            sess,
+            &self.config,
+            batch.total_patches,
+            batch.num_images,
+            stream,
+        )?;
+        if self.is_gated_mlp() {
+            ws.ensure_gated_mlp_capacity_on_stream(
+                sess,
+                &self.config,
+                batch.total_patches,
+                stream,
+            )?;
         }
 
         // 1. Async H2D upload of packed RGB pixels, varlen boundaries, grids, 2D RoPE, and pos_embed.

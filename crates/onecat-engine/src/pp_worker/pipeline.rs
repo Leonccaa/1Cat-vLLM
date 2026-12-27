@@ -190,6 +190,16 @@ impl PpCoordinator {
             top_logprobs,
             restore_state_copies: Vec::new(),
             save_state_copies: Vec::new(),
+            state_l2_demote_ops: if include_resets {
+                base.state_l2_demote_ops.clone()
+            } else {
+                Vec::new()
+            },
+            state_l2_promote_ops: if include_resets {
+                base.state_l2_promote_ops.clone()
+            } else {
+                Vec::new()
+            },
             penalty_history_seeds,
             all_greedy: sub_all_greedy,
             seeds: indices.iter().map(|&i| base.seeds[i]).collect(),
@@ -373,6 +383,8 @@ impl PpCoordinator {
             || !step.input.is_pure_decode
             || b > DSPARK_MAX_CONCURRENCY
             || !step.input.reset_state_slots.is_empty()
+            || !step.state_l2_demote_ops.is_empty()
+            || !step.state_l2_promote_ops.is_empty()
         {
             return false;
         }
@@ -436,12 +448,14 @@ impl PpCoordinator {
         )
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn build_verify_from_specs(
         &mut self,
         base: &PpStepWire,
         specs: &[(usize, i32, i32, i32, &[i32])],
         verify_k: usize,
         reset_state_slots: Vec<i32>,
+        include_state_ops: bool,
         step_offset: u64,
         is_prelaunch: bool,
     ) -> Result<PpStepWire> {
@@ -639,6 +653,16 @@ impl PpCoordinator {
             top_logprobs: Vec::new(),
             restore_state_copies: Vec::new(),
             save_state_copies: Vec::new(),
+            state_l2_demote_ops: if include_state_ops && !is_prelaunch {
+                base.state_l2_demote_ops.clone()
+            } else {
+                Vec::new()
+            },
+            state_l2_promote_ops: if include_state_ops && !is_prelaunch {
+                base.state_l2_promote_ops.clone()
+            } else {
+                Vec::new()
+            },
             penalty_history_seeds,
             all_greedy: verify_all_greedy,
             seeds: specs.iter().map(|s| base.seeds[s.0]).collect(),

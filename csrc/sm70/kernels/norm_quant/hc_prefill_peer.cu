@@ -119,7 +119,7 @@ __device__ __forceinline__ void hc_peer_wait_all(uintptr_t my_sync_ptr,
       const long long w0 = clock64();
       while (clock64() - w0 < 64) {
       }
-      if (w0 - t0 > 8000000000LL) __trap();
+      if (w0 - t0 > 45000000000LL) __trap();
     }
   }
   __syncthreads();

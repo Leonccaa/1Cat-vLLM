@@ -448,6 +448,10 @@ impl ModelRunner for Inkling2Rank {
         self.vision.has_vision()
     }
 
+    fn vision_workspace_retained_bytes(&self) -> usize {
+        self.vision.workspace_retained_bytes()
+    }
+
     #[inline]
     fn mtp_max_batch(&self) -> usize {
         if let Some(ref ds) = self.dspark {

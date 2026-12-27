@@ -18,14 +18,13 @@ use crate::VisionStepInput;
 
 #[path = "vision_bridge_inkling2.rs"]
 mod inkling2_bridge;
+#[path = "vision_bridge_budget.rs"]
+mod vision_bridge_budget;
 use inkling2_bridge::Inkling2BridgeState;
+use vision_bridge_budget::{resolve_live_subbatch_limit, upload_resolved_embeds};
 
-/// Default maximum cached media entries in `VisionEmbedCache`.
 pub const DEFAULT_VISION_CACHE_MAX_ENTRIES: usize = 64;
-
-/// Default maximum host FP16 embedding memory budget in `VisionEmbedCache` (128 MiB).
 pub const DEFAULT_VISION_CACHE_MAX_BYTES: usize = 128 * 1024 * 1024;
-
 use onecat_vision::MAX_VIT_SUBBATCH_MERGED_TOKENS;
 
 /// Canonical lookup key for a projected image or video embedding slice.
@@ -219,7 +218,7 @@ pub trait VisionEmbedCacheHook: Send {
     }
 }
 
-enum ResolvedVisionItem {
+pub(super) enum ResolvedVisionItem {
     DeviceHit { ptr: DevicePtr, tokens: usize },
     HostHit { key: VisionCacheKey, tokens: usize },
     Miss { miss_idx: usize, tokens: usize },
@@ -267,58 +266,6 @@ fn resolve_cache_key(vi: &VisionStepInput, cfg: &VisionTowerConfig) -> VisionCac
     }
 }
 
-#[allow(clippy::too_many_arguments)]
-fn upload_resolved_embeds(
-    sess: &Session,
-    ws: &mut VisionWorkspace,
-    embed_cache: &VisionEmbedCache,
-    resolved: &[ResolvedVisionItem],
-    miss_host: Option<(&[u16], &[usize])>,
-    total_tokens: usize,
-    hidden: usize,
-    stream: OnecatStream,
-) -> Result<()> {
-    ws.ensure_vision_embeds_capacity(sess, total_tokens, hidden)?;
-    let dst_base = ws.vision_embeds_mut_ptr();
-    let mut tok_off = 0usize;
-    for item in resolved {
-        match *item {
-            ResolvedVisionItem::DeviceHit { ptr, tokens } => {
-                ops_mem::memcpy_d2d_async(
-                    dst_base.elem_add::<u16>(tok_off * hidden),
-                    ptr,
-                    tokens * hidden * 2,
-                    stream,
-                )?;
-                tok_off += tokens;
-            }
-            ResolvedVisionItem::HostHit { key, tokens } => {
-                let Some(slice) = embed_cache.peek(key) else {
-                    bail!("VisionEmbedCache hit entry missing before upload");
-                };
-                ops_mem::memcpy_h2d_slice_async(
-                    dst_base.elem_add::<u16>(tok_off * hidden),
-                    slice,
-                    stream,
-                )?;
-                tok_off += tokens;
-            }
-            ResolvedVisionItem::Miss { miss_idx, tokens } => {
-                if let Some((host, offsets)) = miss_host {
-                    let start = offsets[miss_idx] * hidden;
-                    ops_mem::memcpy_h2d_slice_async(
-                        dst_base.elem_add::<u16>(tok_off * hidden),
-                        &host[start..start + tokens * hidden],
-                        stream,
-                    )?;
-                }
-                tok_off += tokens;
-            }
-        }
-    }
-    Ok(())
-}
-
 /// Consolidated VisionTower loader, cross-prompt `VisionEmbedCache`, multi-frame video encoder,
 /// and `<|image_pad|>` / `<|video_pad|>` scatter injector.
 pub struct VisionBridge {
@@ -331,8 +278,6 @@ pub struct VisionBridge {
 }
 
 impl VisionBridge {
-    /// Post-KV physical VRAM reserve for lazy `VisionWorkspace` growth (`384 MiB`) when `.1cw`
-    /// packs `VisionTower` weights; returns `0` on text-only packs.
     #[inline]
     pub fn estimated_post_kv_workspace_bytes(arena: &WeightArena) -> usize {
         if onecat_vision::has_vision_weights(arena) {
@@ -392,6 +337,13 @@ impl VisionBridge {
     #[inline]
     pub fn has_vision(&self) -> bool {
         self.tower.is_some() || self.inkling2.is_some()
+    }
+
+    #[inline]
+    pub fn workspace_retained_bytes(&self) -> usize {
+        self.workspace
+            .as_ref()
+            .map_or(0, VisionWorkspace::retained_bytes)
     }
 
     #[inline]
@@ -565,8 +517,9 @@ impl VisionBridge {
                 });
             }
         }
-        // Bound simultaneous scratch allocations to the same budget as a single image.
-        if miss_entries.len() > 1 && total_miss_tokens > MAX_VIT_SUBBATCH_MERGED_TOKENS {
+        let subbatch_limit =
+            resolve_live_subbatch_limit(sess, vt, ws, MAX_VIT_SUBBATCH_MERGED_TOKENS);
+        if miss_entries.len() > 1 && total_miss_tokens > subbatch_limit {
             let mut miss_host = vec![0u16; total_miss_tokens.saturating_mul(hidden)];
             let mut miss_offsets: Vec<usize> = Vec::with_capacity(miss_entries.len());
             let mut m_off = 0usize;
@@ -580,7 +533,7 @@ impl VisionBridge {
                 let mut sb_tokens = 0usize;
                 while idx < miss_entries.len() {
                     let next_toks = miss_entries[idx].2;
-                    if sb_tokens > 0 && sb_tokens + next_toks > MAX_VIT_SUBBATCH_MERGED_TOKENS {
+                    if sb_tokens > 0 && sb_tokens + next_toks > subbatch_limit {
                         break;
                     }
                     sb_tokens += next_toks;

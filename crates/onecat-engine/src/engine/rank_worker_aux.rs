@@ -58,8 +58,34 @@ pub(super) fn run_lockstep_cuda_alloc<T>(
 /// without its graph only takes longer.
 const FREE_BESIDE_GRAPHS_BYTES: u64 = 128 * 1024 * 1024;
 
+/// Minimum free GPU memory required before lazily recording an extra CUDA Graph bucket.
+///
+/// Multimodal runners reserve `VISION_WORKSPACE_HEADROOM_BYTES` after KV sizing for lazy
+/// `VisionWorkspace` growth (`#1956`). Pure-text traffic must never let lazy CUDA Graph capture
+/// cannibalize the unallocated portion of that vision reserve.
+#[inline]
+pub(super) fn required_free_for_lazy_graph_capture(
+    has_vision_tower: bool,
+    vision_retained_bytes: usize,
+) -> u64 {
+    let unallocated_vision = if has_vision_tower {
+        (onecat_plan::VISION_WORKSPACE_HEADROOM_BYTES as u64)
+            .saturating_sub(vision_retained_bytes as u64)
+    } else {
+        0
+    };
+    FREE_BESIDE_GRAPHS_BYTES.saturating_add(unallocated_vision)
+}
+
 /// Has every rank the memory for one more graph?
-fn all_ranks_can_record(ctx: &RankCtx, lockstep_gen: &mut u64, streams: usize) -> bool {
+fn all_ranks_can_record(
+    ctx: &RankCtx,
+    lockstep_gen: &mut u64,
+    streams: usize,
+    has_vision_tower: bool,
+    vision_retained_bytes: usize,
+) -> bool {
+    let min_free = required_free_for_lazy_graph_capture(has_vision_tower, vision_retained_bytes);
     let room = run_lockstep_cuda_alloc(
         ctx.world_size,
         &ctx.graph_barrier,
@@ -68,9 +94,10 @@ fn all_ranks_can_record(ctx: &RankCtx, lockstep_gen: &mut u64, streams: usize) -
         || {
             let free = device_query(ctx.sess.device_id())?.free_vram_bytes;
             ensure!(
-                free >= FREE_BESIDE_GRAPHS_BYTES,
-                "only {} MiB of GPU memory are free",
-                free >> 20
+                free >= min_free,
+                "only {} MiB of GPU memory are free (need {} MiB including vision reserve)",
+                free >> 20,
+                min_free >> 20
             );
             Ok(())
         },
@@ -152,7 +179,9 @@ pub(super) fn resolve_decode_graph_key(
         && !captured.contains(&bucket)
         && !failed.contains(&bucket)
     {
-        let ok = all_ranks_can_record(ctx, &mut st.lockstep_gen, bucket)
+        let has_vision = st.runner.has_vision_tower();
+        let vis_retained = st.runner.vision_workspace_retained_bytes();
+        let ok = all_ranks_can_record(ctx, &mut st.lockstep_gen, bucket, has_vision, vis_retained)
             && capture_decode_bucket_lockstep(
                 ctx,
                 st.runner.as_mut(),
@@ -213,7 +242,9 @@ pub(super) fn resolve_mtp_graph_bucket(
         && !captured.contains(&(b, k))
         && !failed.contains(&(b, k))
     {
-        let ok = all_ranks_can_record(ctx, &mut st.lockstep_gen, b)
+        let has_vision = st.runner.has_vision_tower();
+        let vis_retained = st.runner.vision_workspace_retained_bytes();
+        let ok = all_ranks_can_record(ctx, &mut st.lockstep_gen, b, has_vision, vis_retained)
             && capture_mtp_bucket_lockstep(
                 ctx,
                 st.runner.as_mut(),
@@ -367,13 +398,22 @@ pub(super) fn prepare_step_lockstep(
     input: &StepInput,
     stream: OnecatStream,
 ) -> Result<()> {
+    let drain_res =
+        if ctx.world_size > 1 && !input.is_pure_decode && !input.vision_inputs.is_empty() {
+            onecat_ops::stream_sync(stream)
+        } else {
+            Ok(())
+        };
     let runner = st.runner.as_mut();
     run_lockstep_cuda_alloc(
         ctx.world_size,
         &ctx.graph_barrier,
         &ctx.lockstep_failed_gen,
         &mut st.lockstep_gen,
-        || runner.prepare_step(&ctx.sess, input, stream),
+        || {
+            drain_res?;
+            runner.prepare_step(&ctx.sess, input, stream)
+        },
     )
 }
 
@@ -433,12 +473,36 @@ pub(super) fn run_mtp_prefill_sync(
 
 #[cfg(test)]
 mod tests {
-    use super::{recorded_streams, run_lockstep_cuda_alloc};
+    use super::{
+        FREE_BESIDE_GRAPHS_BYTES, recorded_streams, required_free_for_lazy_graph_capture,
+        run_lockstep_cuda_alloc,
+    };
     use anyhow::bail;
     use std::collections::HashSet;
     use std::sync::atomic::AtomicU64;
     use std::sync::{Arc, Barrier};
     use std::thread;
+
+    #[test]
+    fn lazy_graph_capture_preserves_unallocated_vision_headroom() {
+        let base = FREE_BESIDE_GRAPHS_BYTES;
+        let vis = onecat_plan::VISION_WORKSPACE_HEADROOM_BYTES as u64;
+        // Text-only models keep the exact 128 MiB floor.
+        assert_eq!(required_free_for_lazy_graph_capture(false, 0), base);
+        assert_eq!(required_free_for_lazy_graph_capture(false, 256 << 20), base);
+        // Multimodal models protect the entire unallocated vision headroom during text-only runs.
+        assert_eq!(required_free_for_lazy_graph_capture(true, 0), base + vis);
+        // Already-allocated vision scratch is deducted without double-counting or underflow.
+        let half = (vis / 2) as usize;
+        assert_eq!(
+            required_free_for_lazy_graph_capture(true, half),
+            base + vis - half as u64
+        );
+        assert_eq!(
+            required_free_for_lazy_graph_capture(true, (vis * 2) as usize),
+            base
+        );
+    }
 
     #[test]
     fn a_round_without_a_graph_replays_the_next_larger_one_of_its_width() {

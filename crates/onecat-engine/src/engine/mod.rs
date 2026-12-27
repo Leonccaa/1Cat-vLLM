@@ -5,7 +5,7 @@
 
 mod compiled_loop;
 mod host_kv_slab;
-mod host_state_slab;
+pub(crate) mod host_state_slab;
 mod lane_boot;
 mod lane_worker;
 mod lora;

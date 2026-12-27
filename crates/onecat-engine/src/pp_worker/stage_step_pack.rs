@@ -241,6 +241,8 @@ mod tests {
             top_logprobs: Vec::new(),
             restore_state_copies: Vec::new(),
             save_state_copies: Vec::new(),
+            state_l2_demote_ops: Vec::new(),
+            state_l2_promote_ops: Vec::new(),
             penalty_history_seeds: Vec::new(),
             all_greedy: true,
             seeds: vec![42; num_seqs],

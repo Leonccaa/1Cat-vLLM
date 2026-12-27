@@ -340,6 +340,8 @@ mod tests {
                 top_logprobs: Vec::new(),
                 restore_state_copies: Vec::new(),
                 save_state_copies: Vec::new(),
+                state_l2_demote_ops: Vec::new(),
+                state_l2_promote_ops: Vec::new(),
                 penalty_history_seeds: Vec::new(),
                 all_greedy: false,
                 seeds: vec![99],
@@ -406,6 +408,16 @@ mod tests {
                 top_logprobs: top_logprobs.clone(),
                 restore_state_copies: vec![(65, 0), (66, 2)],
                 save_state_copies: vec![(0, 67)],
+                state_l2_demote_ops: vec![onecat_kv::StateL2DemoteOp {
+                    block_hash: 0x1122_3344_5566_7788,
+                    src_l1_slot: 65,
+                    l2_state_slot: 3,
+                }],
+                state_l2_promote_ops: vec![onecat_kv::StateL2PromoteOp {
+                    block_hash: 0x99AA_BBCC_DDEE_FF00,
+                    l2_state_slot: 4,
+                    dst_l1_slot: 66,
+                }],
                 penalty_history_seeds: vec![(0, vec![(11, 0), (22, 2)])],
                 all_greedy: true,
                 seeds: vec![1234, u64::MAX, 987],
@@ -435,6 +447,22 @@ mod tests {
         assert_eq!(dec.step.top_logprobs, top_logprobs);
         assert_eq!(dec.step.restore_state_copies, vec![(65, 0), (66, 2)]);
         assert_eq!(dec.step.save_state_copies, vec![(0, 67)]);
+        assert_eq!(
+            dec.step.state_l2_demote_ops,
+            vec![onecat_kv::StateL2DemoteOp {
+                block_hash: 0x1122_3344_5566_7788,
+                src_l1_slot: 65,
+                l2_state_slot: 3,
+            }]
+        );
+        assert_eq!(
+            dec.step.state_l2_promote_ops,
+            vec![onecat_kv::StateL2PromoteOp {
+                block_hash: 0x99AA_BBCC_DDEE_FF00,
+                l2_state_slot: 4,
+                dst_l1_slot: 66,
+            }]
+        );
         assert_eq!(
             dec.step.penalty_history_seeds,
             vec![(0, vec![(11, 0), (22, 2)])]
@@ -474,6 +502,8 @@ mod tests {
                 top_logprobs: Vec::new(),
                 restore_state_copies: Vec::new(),
                 save_state_copies: Vec::new(),
+                state_l2_demote_ops: Vec::new(),
+                state_l2_promote_ops: Vec::new(),
                 penalty_history_seeds: Vec::new(),
                 all_greedy: true,
                 seeds: vec![42],

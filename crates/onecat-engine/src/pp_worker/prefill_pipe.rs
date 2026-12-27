@@ -403,7 +403,7 @@ impl PpCoordinator {
                 )?;
             }
 
-            let sub = build_prefill_sub_step(step, item, bt_stride);
+            let sub = build_prefill_sub_step(step, item, bt_stride, c_idx == 0);
             let base_mode = if !item.emits_output {
                 STEP_MODE_PREFILL_DSPARK_CTX_ONLY
             } else if use_dspark {
@@ -482,6 +482,7 @@ pub(super) fn build_prefill_sub_step(
     step: &PpStepWire,
     item: &PrefillSubChunk,
     bt_stride: usize,
+    is_first_chunk: bool,
 ) -> PpStepWire {
     let s = item.seq_idx;
     let range = &item.range;
@@ -675,6 +676,16 @@ pub(super) fn build_prefill_sub_step(
         top_logprobs,
         restore_state_copies,
         save_state_copies,
+        state_l2_demote_ops: if is_first_chunk {
+            step.state_l2_demote_ops.clone()
+        } else {
+            Vec::new()
+        },
+        state_l2_promote_ops: if is_first_chunk {
+            step.state_l2_promote_ops.clone()
+        } else {
+            Vec::new()
+        },
         penalty_history_seeds,
         all_greedy: sub_greedy,
         seeds: vec![step.seeds.get(s).copied().unwrap_or(0)],

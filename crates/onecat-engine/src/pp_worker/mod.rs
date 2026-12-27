@@ -23,6 +23,7 @@ mod pipeline_tests;
 mod prefill_pipe;
 mod radix_sync;
 mod stage_cmd_bus;
+mod stage_lockstep;
 mod stage_sparse_state;
 mod stage_step;
 mod stage_step_pack;

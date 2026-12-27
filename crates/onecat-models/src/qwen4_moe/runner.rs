@@ -746,6 +746,10 @@ impl ModelRunner for Qwen4MoeRank {
         self.vision.has_vision()
     }
 
+    fn vision_workspace_retained_bytes(&self) -> usize {
+        self.vision.workspace_retained_bytes()
+    }
+
     fn warmup_comm(
         &mut self,
         sess: &Session,

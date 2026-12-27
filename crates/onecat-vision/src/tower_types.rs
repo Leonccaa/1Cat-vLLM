@@ -343,8 +343,9 @@ impl VisionWorkspace {
         Ok(ws)
     }
 
-    /// Actual live allocations, including an oversized scatter buffer on cache hits.
-    pub fn retained_bytes(&self) -> usize {
+    /// Bytes currently retained in intermediate ViT encode scratch buffers (excluding
+    /// `d_vision_embeds` and `d_vision_positions`).
+    pub fn encode_scratch_bytes(&self) -> usize {
         [
             &self.d_rgb_u8,
             &self.d_cu_seqlens,
@@ -365,12 +366,51 @@ impl VisionWorkspace {
             &self.d_mlp_gate_up,
             &self.d_merged,
             &self.d_proj_mid,
-            &self.d_vision_embeds,
-            &self.d_vision_positions,
         ]
         .iter()
         .map(|buf| buf.len())
         .sum()
+    }
+
+    /// Actual live allocations, including an oversized scatter buffer on cache hits.
+    pub fn retained_bytes(&self) -> usize {
+        self.encode_scratch_bytes() + self.d_vision_embeds.len() + self.d_vision_positions.len()
+    }
+
+    /// Releases intermediate ViT encode scratch while preserving `d_vision_embeds` and
+    /// `d_vision_positions` so multi-image concurrent uploads never overlap with ~500+ MiB of
+    /// stale ViT activations (`#1956`).
+    pub fn release_encode_scratch(&mut self, sess: &Session, stream: OnecatStream) -> Result<()> {
+        if self.encode_scratch_bytes() == 0 {
+            return Ok(());
+        }
+        ops_mem::stream_sync(stream)?;
+        for buf in [
+            &mut self.d_rgb_u8,
+            &mut self.d_cu_seqlens,
+            &mut self.d_grid_hw,
+            &mut self.d_rope_cos,
+            &mut self.d_rope_sin,
+            &mut self.d_patches_fp16,
+            &mut self.d_pos_embed,
+            &mut self.d_hidden,
+            &mut self.d_normed,
+            &mut self.d_qkv,
+            &mut self.d_q,
+            &mut self.d_k,
+            &mut self.d_v,
+            &mut self.d_attn_out,
+            &mut self.d_mlp_mid,
+            &mut self.d_mlp_aux,
+            &mut self.d_mlp_gate_up,
+            &mut self.d_merged,
+            &mut self.d_proj_mid,
+        ] {
+            if !buf.is_empty() {
+                *buf = sess.alloc_buffer(0)?;
+            }
+        }
+        Ok(())
     }
 
     pub fn estimated_vram_bytes(
@@ -378,18 +418,29 @@ impl VisionWorkspace {
         max_patches: usize,
         max_images: usize,
     ) -> usize {
+        Self::estimated_vram_bytes_for(cfg, max_patches, max_images, false)
+    }
+
+    /// Estimates full `VisionWorkspace` VRAM for `max_patches` / `max_images`, including the
+    /// extra `3 * intermediate_size * 2` gated MLP buffers when `is_gated_mlp` is true.
+    pub fn estimated_vram_bytes_for(
+        cfg: &VisionTowerConfig,
+        max_patches: usize,
+        max_images: usize,
+        is_gated_mlp: bool,
+    ) -> usize {
         let patch_dim = cfg.patch_dim();
         let m2 = (cfg.merge_size * cfg.merge_size).max(1);
         let max_merged = max_patches.div_ceil(m2);
         let half_dim = cfg.head_dim / 2;
+        let mlp_mult = if is_gated_mlp { 4 } else { 1 };
         max_patches * patch_dim
             + (max_images + 1) * 4
             + max_images * 8
             + max_patches * half_dim * 8
             + max_patches * patch_dim * 2
             + max_patches * cfg.hidden_size * 20
-            // A gated MLP takes three times as much again (`ensure_gated_mlp_capacity`).
-            + max_patches * cfg.intermediate_size * 2
+            + max_patches * cfg.intermediate_size * 2 * mlp_mult
             + max_merged * (cfg.merged_dim() + cfg.projector_hidden_size + cfg.text_hidden_size) * 2
             + max_merged * 4
     }
@@ -401,43 +452,132 @@ impl VisionWorkspace {
         num_patches: usize,
         num_images: usize,
     ) -> Result<()> {
+        self.ensure_capacity_inner(sess, cfg, num_patches, num_images, None)
+    }
+
+    pub fn ensure_capacity_on_stream(
+        &mut self,
+        sess: &Session,
+        cfg: &VisionTowerConfig,
+        num_patches: usize,
+        num_images: usize,
+        stream: OnecatStream,
+    ) -> Result<()> {
+        self.ensure_capacity_inner(sess, cfg, num_patches, num_images, Some(stream))
+    }
+
+    fn ensure_capacity_inner(
+        &mut self,
+        sess: &Session,
+        cfg: &VisionTowerConfig,
+        num_patches: usize,
+        num_images: usize,
+        stream: Option<OnecatStream>,
+    ) -> Result<()> {
         let patch_dim = cfg.patch_dim();
         let m2 = cfg.merge_size * cfg.merge_size;
         let num_merged = num_patches.div_ceil(m2);
         let half_dim = cfg.head_dim / 2;
         let hidden_bytes = num_patches * cfg.hidden_size * 2;
+        let mut synced = false;
 
-        ensure_buf(sess, &mut self.d_rgb_u8, num_patches * patch_dim)?;
-        ensure_buf(sess, &mut self.d_cu_seqlens, (num_images + 1) * 4)?;
-        ensure_buf(sess, &mut self.d_grid_hw, num_images * 8)?;
-        ensure_buf(sess, &mut self.d_rope_cos, num_patches * half_dim * 4)?;
-        ensure_buf(sess, &mut self.d_rope_sin, num_patches * half_dim * 4)?;
-        ensure_buf(sess, &mut self.d_patches_fp16, num_patches * patch_dim * 2)?;
-        ensure_buf(sess, &mut self.d_pos_embed, hidden_bytes)?;
-        ensure_buf(sess, &mut self.d_hidden, hidden_bytes)?;
-        ensure_buf(sess, &mut self.d_normed, hidden_bytes)?;
-        ensure_buf(sess, &mut self.d_qkv, hidden_bytes * 3)?;
-        ensure_buf(sess, &mut self.d_q, hidden_bytes)?;
-        ensure_buf(sess, &mut self.d_k, hidden_bytes)?;
-        ensure_buf(sess, &mut self.d_v, hidden_bytes)?;
-        ensure_buf(sess, &mut self.d_attn_out, hidden_bytes)?;
-        ensure_buf(
+        ensure_buf_stream(
+            sess,
+            &mut self.d_rgb_u8,
+            num_patches * patch_dim,
+            stream,
+            &mut synced,
+        )?;
+        ensure_buf_stream(
+            sess,
+            &mut self.d_cu_seqlens,
+            (num_images + 1) * 4,
+            stream,
+            &mut synced,
+        )?;
+        ensure_buf_stream(
+            sess,
+            &mut self.d_grid_hw,
+            num_images * 8,
+            stream,
+            &mut synced,
+        )?;
+        ensure_buf_stream(
+            sess,
+            &mut self.d_rope_cos,
+            num_patches * half_dim * 4,
+            stream,
+            &mut synced,
+        )?;
+        ensure_buf_stream(
+            sess,
+            &mut self.d_rope_sin,
+            num_patches * half_dim * 4,
+            stream,
+            &mut synced,
+        )?;
+        ensure_buf_stream(
+            sess,
+            &mut self.d_patches_fp16,
+            num_patches * patch_dim * 2,
+            stream,
+            &mut synced,
+        )?;
+        ensure_buf_stream(
+            sess,
+            &mut self.d_pos_embed,
+            hidden_bytes,
+            stream,
+            &mut synced,
+        )?;
+        ensure_buf_stream(sess, &mut self.d_hidden, hidden_bytes, stream, &mut synced)?;
+        ensure_buf_stream(sess, &mut self.d_normed, hidden_bytes, stream, &mut synced)?;
+        ensure_buf_stream(sess, &mut self.d_qkv, hidden_bytes * 3, stream, &mut synced)?;
+        ensure_buf_stream(sess, &mut self.d_q, hidden_bytes, stream, &mut synced)?;
+        ensure_buf_stream(sess, &mut self.d_k, hidden_bytes, stream, &mut synced)?;
+        ensure_buf_stream(sess, &mut self.d_v, hidden_bytes, stream, &mut synced)?;
+        ensure_buf_stream(
+            sess,
+            &mut self.d_attn_out,
+            hidden_bytes,
+            stream,
+            &mut synced,
+        )?;
+        ensure_buf_stream(
             sess,
             &mut self.d_mlp_mid,
             num_patches * cfg.intermediate_size * 2,
+            stream,
+            &mut synced,
         )?;
-        ensure_buf(sess, &mut self.d_merged, num_merged * cfg.merged_dim() * 2)?;
-        ensure_buf(
+        ensure_buf_stream(
+            sess,
+            &mut self.d_merged,
+            num_merged * cfg.merged_dim() * 2,
+            stream,
+            &mut synced,
+        )?;
+        ensure_buf_stream(
             sess,
             &mut self.d_proj_mid,
             num_merged * cfg.projector_hidden_size * 2,
+            stream,
+            &mut synced,
         )?;
-        ensure_buf(
+        ensure_buf_stream(
             sess,
             &mut self.d_vision_embeds,
             num_merged * cfg.text_hidden_size * 2,
+            stream,
+            &mut synced,
         )?;
-        ensure_buf(sess, &mut self.d_vision_positions, num_merged * 4)?;
+        ensure_buf_stream(
+            sess,
+            &mut self.d_vision_positions,
+            num_merged * 4,
+            stream,
+            &mut synced,
+        )?;
         Ok(())
     }
 
@@ -451,6 +591,30 @@ impl VisionWorkspace {
         let mid = num_patches * cfg.intermediate_size * 2;
         ensure_buf(sess, &mut self.d_mlp_aux, mid)?;
         ensure_buf(sess, &mut self.d_mlp_gate_up, mid * 2)
+    }
+
+    pub fn ensure_gated_mlp_capacity_on_stream(
+        &mut self,
+        sess: &Session,
+        cfg: &VisionTowerConfig,
+        num_patches: usize,
+        stream: OnecatStream,
+    ) -> Result<()> {
+        let mid = num_patches * cfg.intermediate_size * 2;
+        let mut synced = false;
+        ensure_buf_stream(sess, &mut self.d_mlp_aux, mid, Some(stream), &mut synced)?;
+        ensure_buf_stream(
+            sess,
+            &mut self.d_mlp_gate_up,
+            mid * 2,
+            Some(stream),
+            &mut synced,
+        )
+    }
+
+    #[inline]
+    pub fn vision_embeds_len(&self) -> usize {
+        self.d_vision_embeds.len()
     }
 
     #[inline]
@@ -482,6 +646,27 @@ impl VisionWorkspace {
         ensure_buf(sess, &mut self.d_vision_embeds, needed)
     }
 
+    pub fn ensure_vision_embeds_capacity_on_stream(
+        &mut self,
+        sess: &Session,
+        num_merged: usize,
+        text_hidden: usize,
+        stream: OnecatStream,
+    ) -> Result<()> {
+        let needed = num_merged
+            .checked_mul(text_hidden)
+            .and_then(|n| n.checked_mul(2))
+            .ok_or_else(|| anyhow::anyhow!("vision embed byte size overflow"))?;
+        let mut synced = false;
+        ensure_buf_stream(
+            sess,
+            &mut self.d_vision_embeds,
+            needed,
+            Some(stream),
+            &mut synced,
+        )
+    }
+
     /// Uploads host-cached FP16 vision embeddings (`[num_merged * text_hidden]` u16) to GPU.
     pub fn upload_vision_embeds(
         &mut self,
@@ -493,7 +678,14 @@ impl VisionWorkspace {
             .len()
             .checked_mul(2)
             .ok_or_else(|| anyhow::anyhow!("vision embed upload byte size overflow"))?;
-        ensure_buf(sess, &mut self.d_vision_embeds, needed)?;
+        let mut synced = false;
+        ensure_buf_stream(
+            sess,
+            &mut self.d_vision_embeds,
+            needed,
+            Some(stream),
+            &mut synced,
+        )?;
         ops_mem::memcpy_h2d_slice_async(
             DeviceMutPtr::from_buf(&self.d_vision_embeds),
             embeds_fp16,
@@ -507,7 +699,14 @@ impl VisionWorkspace {
         positions: &[i32],
         stream: OnecatStream,
     ) -> Result<()> {
-        ensure_buf(sess, &mut self.d_vision_positions, positions.len() * 4)?;
+        let mut synced = false;
+        ensure_buf_stream(
+            sess,
+            &mut self.d_vision_positions,
+            positions.len() * 4,
+            Some(stream),
+            &mut synced,
+        )?;
         ops_mem::memcpy_h2d_slice_async(
             DeviceMutPtr::from_buf(&self.d_vision_positions),
             positions,
@@ -517,7 +716,29 @@ impl VisionWorkspace {
 }
 
 fn ensure_buf(sess: &Session, slot: &mut DeviceBuffer, needed_bytes: usize) -> Result<()> {
+    let mut synced = false;
+    ensure_buf_stream(sess, slot, needed_bytes, None, &mut synced)
+}
+
+fn ensure_buf_stream(
+    sess: &Session,
+    slot: &mut DeviceBuffer,
+    needed_bytes: usize,
+    stream: Option<OnecatStream>,
+    synced: &mut bool,
+) -> Result<()> {
     if slot.len() < needed_bytes {
+        // Release existing non-empty allocation before allocating its replacement so peak VRAM
+        // never holds old + new buffers simultaneously while growing (`#1956`).
+        if !slot.is_empty() {
+            if let Some(s) = stream
+                && !*synced
+            {
+                ops_mem::stream_sync(s)?;
+                *synced = true;
+            }
+            *slot = sess.alloc_buffer(0)?;
+        }
         *slot = sess.alloc_buffer(needed_bytes)?;
     }
     Ok(())

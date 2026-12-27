@@ -3,6 +3,7 @@
 // 1Cat-vLLM 2.0.0 — L2 Attention: Qwen4 QSA Page-Level Top-K Selector
 // (4-Pass Radix Select & Multi-CTA Variants). Zero getenv, LOCAL == 0 on SM70.
 
+#include "comm/nvlink_comm_common.cuh"
 #include "kernels/attention/qsa_core.cuh"
 
 #include <atomic>
@@ -1404,21 +1405,28 @@ OnecatStatus onecat_qsa_topk_pages_local_sharded(
   const int32_t local_col_tiles = ((desc->max_pages * 4 + 31) / 32 + shard_count - 1) / shard_count;
   const int32_t local_total_cols = local_col_tiles * 32, local_max_pages = local_col_tiles * 8;
   if (desc->num_tokens <= kQsaLoc4MaxTok && local_max_pages <= 4096) {
-    const dim3 grid(4u, static_cast<unsigned int>(desc->num_tokens), 1u);
-    if (local_max_pages <= 2048) {
-      qsa_scores_to_local_topk_4cta_kernel<false><<<grid, 512, 0, cu_stream>>>(
-          desc->scores, desc->token_to_seq, desc->query_positions, desc->seq_lens,
-          static_cast<uint64_t*>(out_local_pairs), desc->num_seqs, desc->num_tokens,
-          desc->max_pages, local_total_cols, desc->block_size, desc->topk_num_pages,
-          desc->min_sparse_kv_len, shard_rank, shard_count);
-    } else {
-      qsa_scores_to_local_topk_4cta_kernel<true><<<grid, 512, 0, cu_stream>>>(
-          desc->scores, desc->token_to_seq, desc->query_positions, desc->seq_lens,
-          static_cast<uint64_t*>(out_local_pairs), desc->num_seqs, desc->num_tokens,
-          desc->max_pages, local_total_cols, desc->block_size, desc->topk_num_pages,
-          desc->min_sparse_kv_len, shard_rank, shard_count);
+    int32_t stream_sms = 0;
+    const OnecatStatus sms_st =
+        onecat::comm::query_onecat_stream_sm_count(dev_id, stream, &stream_sms);
+    if (sms_st != ONECAT_OK) return sms_st;
+    if (stream_sms > 0 && static_cast<int64_t>(stream_sms) * 2 >=
+                              static_cast<int64_t>(desc->num_tokens) * 4) {
+      const dim3 grid(4u, static_cast<unsigned int>(desc->num_tokens), 1u);
+      if (local_max_pages <= 2048) {
+        qsa_scores_to_local_topk_4cta_kernel<false><<<grid, 512, 0, cu_stream>>>(
+            desc->scores, desc->token_to_seq, desc->query_positions, desc->seq_lens,
+            static_cast<uint64_t*>(out_local_pairs), desc->num_seqs, desc->num_tokens,
+            desc->max_pages, local_total_cols, desc->block_size, desc->topk_num_pages,
+            desc->min_sparse_kv_len, shard_rank, shard_count);
+      } else {
+        qsa_scores_to_local_topk_4cta_kernel<true><<<grid, 512, 0, cu_stream>>>(
+            desc->scores, desc->token_to_seq, desc->query_positions, desc->seq_lens,
+            static_cast<uint64_t*>(out_local_pairs), desc->num_seqs, desc->num_tokens,
+            desc->max_pages, local_total_cols, desc->block_size, desc->topk_num_pages,
+            desc->min_sparse_kv_len, shard_rank, shard_count);
+      }
+      return onecat::detail::check_cuda(cudaGetLastError(), "onecat_qsa_topk_pages_local_sharded");
     }
-    return onecat::detail::check_cuda(cudaGetLastError(), "onecat_qsa_topk_pages_local_sharded");
   }
   constexpr int32_t kLocalSmemMaxPages = 8192;
   const int32_t smem_keys_cap = (local_max_pages < kLocalSmemMaxPages) ? local_max_pages : kLocalSmemMaxPages;

@@ -77,6 +77,7 @@ pub(super) fn start_pp_engine(
             usable_kv_blocks,
             usable_gdn_slots,
             num_prefix_slots,
+            l2_state_slots,
             captured_buckets,
             graph_max_kv_len,
             has_vision_tower,
@@ -108,6 +109,7 @@ pub(super) fn start_pp_engine(
         usable_kv_blocks,
         usable_gdn_slots,
         num_prefix_slots,
+        l2_state_slots,
         &eos_token_ids,
     );
     let pd_orchestrator = PdOrchestrator::new(
@@ -172,6 +174,7 @@ pub(super) fn build_pp_scheduler(
     usable_kv_blocks: usize,
     usable_gdn_slots: usize,
     num_prefix_slots: usize,
+    l2_state_slots: usize,
     eos_token_ids: &[i32],
 ) -> ContinuousScheduler {
     let pd_role = plan.scheduler.pd_role;
@@ -214,6 +217,7 @@ pub(super) fn build_pp_scheduler(
             .with_retention_interval(DEFAULT_HYBRID_RETENTION_INTERVAL_TOKENS);
         scheduler = scheduler
             .with_hybrid_prefix_cache((usable_gdn_slots + 1) as i32, num_prefix_slots)
+            .with_l2_state_cache(l2_state_slots)
             .with_sparse_checkpoint_policy(policy);
     }
     scheduler.with_scheduler_policy_config(&plan.scheduler)

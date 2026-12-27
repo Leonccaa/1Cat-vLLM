@@ -52,6 +52,7 @@ pub(crate) struct PpClusterGeometry {
     pub(crate) usable_kv_blocks: usize,
     pub(crate) usable_gdn_slots: usize,
     pub(crate) num_prefix_slots: usize,
+    pub(crate) l2_state_slots: usize,
     pub(crate) captured_buckets: Vec<usize>,
     pub(crate) graph_max_kv_len: i32,
     pub(crate) has_vision_tower: bool,
@@ -225,6 +226,11 @@ impl PpCoordinator {
             .map(|r| r.num_prefix_slots)
             .min()
             .unwrap_or(0);
+        let l2_state_slots = all_reports
+            .iter()
+            .map(|r| r.l2_state_slots)
+            .min()
+            .unwrap_or(0);
         let graph_max_kv_len = all_reports
             .iter()
             .map(|r| r.graph_max_kv_len)
@@ -360,7 +366,7 @@ impl PpCoordinator {
             mtp_steps: if dspark_enabled { DSPARK_BLOCK_SIZE } else { 0 },
             mtp_captured_buckets,
             kv_resident: Default::default(),
-            l2_state_slots: 0,
+            l2_state_slots,
             lm_head_policy: plan.accel.lm_head.policy.as_str().to_string(),
             lm_head_reason: plan.accel.lm_head.reason.clone(),
         };
@@ -401,6 +407,7 @@ impl PpCoordinator {
                 usable_kv_blocks,
                 usable_gdn_slots,
                 num_prefix_slots,
+                l2_state_slots,
                 captured_buckets,
                 graph_max_kv_len,
                 has_vision_tower: stage0_has_vision_tower,

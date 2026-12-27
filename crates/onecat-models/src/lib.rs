@@ -267,6 +267,12 @@ pub trait ModelRunner: Send {
         false
     }
 
+    /// Bytes currently retained in lazy runtime vision scratch buffers (used to avoid double-counting
+    /// the post-KV vision headroom when gating lazy CUDA Graph capture).
+    fn vision_workspace_retained_bytes(&self) -> usize {
+        0
+    }
+
     /// Number of speculative MTP draft tokens per round (0 when disabled).
     fn mtp_steps(&self) -> usize {
         0

@@ -3,6 +3,7 @@
 // 1Cat-vLLM 2.0.0 — Backwards-Clean PP Wire Extensions (Logit Bias, Token Bitmasks & Logprobs).
 
 use anyhow::{Result, bail};
+use onecat_kv::{StateL2DemoteOp, StateL2PromoteOp};
 
 use crate::request::TokenLogprobInfo;
 
@@ -15,12 +16,14 @@ const EXT_LOGPROBS: u8 = 1 << 2;
 const EXT_STATE_COPIES: u8 = 1 << 3;
 const EXT_BLOCK_TABLE_DELTA: u8 = 1 << 4;
 const EXT_PENALTY_SEEDS: u8 = 1 << 5;
+const EXT_STATE_L2: u8 = 1 << 6;
 const EXT_KNOWN_MASK: u8 = EXT_LOGIT_BIAS
     | EXT_TOKEN_MASK
     | EXT_LOGPROBS
     | EXT_STATE_COPIES
     | EXT_BLOCK_TABLE_DELTA
-    | EXT_PENALTY_SEEDS;
+    | EXT_PENALTY_SEEDS
+    | EXT_STATE_L2;
 
 /// Result of one coordinated PP step (standard prefill/decode, Jump-Forward, or DSpark5 verify).
 #[derive(Debug, Clone)]
@@ -50,6 +53,8 @@ pub(super) struct StepWireExtensions {
     pub(super) top_logprobs: Vec<usize>,
     pub(super) restore_state_copies: Vec<(i32, i32)>,
     pub(super) save_state_copies: Vec<(i32, i32)>,
+    pub(super) state_l2_demote_ops: Vec<StateL2DemoteOp>,
+    pub(super) state_l2_promote_ops: Vec<StateL2PromoteOp>,
     pub(super) block_table_deltas: Vec<BlockTableDelta>,
     pub(super) penalty_history_seeds: Vec<(i32, Vec<(i32, i32)>)>,
 }
@@ -74,6 +79,9 @@ pub(super) fn step_extensions_wire_capacity(
     }
     if !s.restore_state_copies.is_empty() || !s.save_state_copies.is_empty() {
         cap += 8 + (s.restore_state_copies.len() + s.save_state_copies.len()) * 8;
+    }
+    if !s.state_l2_demote_ops.is_empty() || !s.state_l2_promote_ops.is_empty() {
+        cap += 8 + (s.state_l2_demote_ops.len() + s.state_l2_promote_ops.len()) * 16;
     }
     if let Some(deltas) = bt_deltas
         && !deltas.is_empty()
@@ -119,6 +127,9 @@ pub(super) fn encode_step_extensions(
     }
     if !s.penalty_history_seeds.is_empty() {
         flags |= EXT_PENALTY_SEEDS;
+    }
+    if !s.state_l2_demote_ops.is_empty() || !s.state_l2_promote_ops.is_empty() {
+        flags |= EXT_STATE_L2;
     }
     if flags == 0 {
         return;
@@ -188,6 +199,20 @@ pub(super) fn encode_step_extensions(
                 w.i32(tok_id);
                 w.i32(cnt);
             }
+        }
+    }
+    if flags & EXT_STATE_L2 != 0 {
+        w.u32(s.state_l2_demote_ops.len() as u32);
+        for op in &s.state_l2_demote_ops {
+            w.u64(op.block_hash);
+            w.u32(op.src_l1_slot as u32);
+            w.u32(op.l2_state_slot as u32);
+        }
+        w.u32(s.state_l2_promote_ops.len() as u32);
+        for op in &s.state_l2_promote_ops {
+            w.u64(op.block_hash);
+            w.u32(op.l2_state_slot as u32);
+            w.u32(op.dst_l1_slot as u32);
         }
     }
 }
@@ -356,6 +381,41 @@ pub(super) fn decode_step_extensions(r: &mut WireReader<'_>) -> Result<StepWireE
         ext.penalty_history_seeds = seeds;
     }
 
+    if flags & EXT_STATE_L2 != 0 {
+        let n_demote = r.u32()? as usize;
+        if n_demote > r.remaining() / 16 {
+            bail!(
+                "wire frame truncated for state_l2_demote_ops len {n_demote} (remaining {} bytes)",
+                r.remaining()
+            );
+        }
+        let mut demotes = Vec::with_capacity(n_demote);
+        for _ in 0..n_demote {
+            demotes.push(StateL2DemoteOp {
+                block_hash: r.u64()?,
+                src_l1_slot: r.u32()? as usize,
+                l2_state_slot: r.u32()? as usize,
+            });
+        }
+        let n_promote = r.u32()? as usize;
+        if n_promote > r.remaining() / 16 {
+            bail!(
+                "wire frame truncated for state_l2_promote_ops len {n_promote} (remaining {} bytes)",
+                r.remaining()
+            );
+        }
+        let mut promotes = Vec::with_capacity(n_promote);
+        for _ in 0..n_promote {
+            promotes.push(StateL2PromoteOp {
+                block_hash: r.u64()?,
+                l2_state_slot: r.u32()? as usize,
+                dst_l1_slot: r.u32()? as usize,
+            });
+        }
+        ext.state_l2_demote_ops = demotes;
+        ext.state_l2_promote_ops = promotes;
+    }
+
     Ok(ext)
 }
 
@@ -459,6 +519,7 @@ pub(super) struct StageReadyReport {
     pub(super) usable_kv_blocks: usize,
     pub(super) usable_gdn_slots: usize,
     pub(super) num_prefix_slots: usize,
+    pub(super) l2_state_slots: usize,
     pub(super) graph_max_kv_len: i32,
     pub(super) captured_buckets: Vec<usize>,
     pub(super) captured_verify_buckets: Vec<usize>,
@@ -499,6 +560,7 @@ impl StageReadyReport {
         w.f64(self.graph_s);
         w.u64(self.total_file_bytes);
         w.u32(self.num_prefix_slots as u32);
+        w.u32(self.l2_state_slots as u32);
         w.buf
     }
 
@@ -536,10 +598,16 @@ impl StageReadyReport {
         } else {
             0
         };
+        let l2_state_slots = if r.remaining() >= 4 {
+            r.u32()? as usize
+        } else {
+            0
+        };
         Ok(Self {
             usable_kv_blocks,
             usable_gdn_slots,
             num_prefix_slots,
+            l2_state_slots,
             graph_max_kv_len,
             captured_buckets,
             captured_verify_buckets,

@@ -324,6 +324,8 @@ pub(super) fn pp_coordinator_loop(
             top_logprobs,
             restore_state_copies: scheduled.restore_gdn_copies.clone(),
             save_state_copies: scheduled.save_gdn_copies.clone(),
+            state_l2_demote_ops: std::mem::take(&mut scheduled.state_l2_demote_ops),
+            state_l2_promote_ops: std::mem::take(&mut scheduled.state_l2_promote_ops),
             penalty_history_seeds,
             all_greedy,
             seeds,

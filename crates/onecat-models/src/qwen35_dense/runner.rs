@@ -404,6 +404,10 @@ impl ModelRunner for Qwen35DenseRank {
         self.vision.has_vision()
     }
 
+    fn vision_workspace_retained_bytes(&self) -> usize {
+        self.vision.workspace_retained_bytes()
+    }
+
     fn mtp_prefill_sync(
         &mut self,
         sess: &Session,

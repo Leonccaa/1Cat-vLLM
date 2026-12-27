@@ -301,6 +301,7 @@ fn pipeline_zero_state_slots_disables_prefix_reuse() {
         KV_BLOCKS,
         ACTIVE_STATE_SLOTS,
         0,
+        0,
         &[EOS],
     );
     let cached = assert_repeat_matches_cold(sched, "pipeline, 0 slots");
@@ -316,6 +317,7 @@ fn pd_decode_local_prefill_does_not_reuse_prefix_without_state() {
         &mut plan,
         KV_BLOCKS,
         ACTIVE_STATE_SLOTS,
+        0,
         0,
         &[EOS],
     );

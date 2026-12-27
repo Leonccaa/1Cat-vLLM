@@ -491,6 +491,12 @@ impl ModelRunner for LlamaQwenRank {
         self.vision_bridge.is_some()
     }
 
+    fn vision_workspace_retained_bytes(&self) -> usize {
+        self.vision_bridge
+            .as_ref()
+            .map_or(0, VisionBridge::workspace_retained_bytes)
+    }
+
     #[inline]
     fn lm_head_is_sharded(&self) -> bool {
         self.lm_head.is_sharded()
