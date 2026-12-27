@@ -55,8 +55,11 @@ pub(crate) struct AuditPtxArgs {
     pub(crate) json_out: Option<PathBuf>,
 }
 
+/// Hardware opt-in per-CTA shared memory ceiling on SM80 A100 (164 KiB).
+pub(crate) const SM80_MAX_SHARED_BYTES: u64 = onecat_plan::ArchBackend::Sm80.max_shared_bytes();
+
 /// Hardware opt-in per-CTA shared memory ceiling on SM86 (99 KiB).
-pub(crate) const SM86_MAX_SHARED_BYTES: u64 = 99 * 1024;
+pub(crate) const SM86_MAX_SHARED_BYTES: u64 = onecat_plan::ArchBackend::Sm86.max_shared_bytes();
 
 fn infer_sm_from_artifact_name(artifact: &Path) -> Option<&'static str> {
     let name = artifact.file_name()?.to_string_lossy().to_ascii_lowercase();
@@ -316,20 +319,23 @@ pub(crate) fn validate_strict_gates_for_sm(
         eprintln!("[sm{expected_sm}_ptx_audit] FAIL: zero CUDA kernels found in artifact!");
         bail!("zero CUDA kernels found in artifact");
     }
-    if expected_sm == "86" {
-        let smem_over: Vec<&KernelAuditRow> = rows
-            .iter()
-            .filter(|r| r.shared_bytes > SM86_MAX_SHARED_BYTES)
-            .collect();
+    let smem_limit: Option<(u64, &str)> = match expected_sm {
+        "80" => Some((SM80_MAX_SHARED_BYTES, "SM80 164 KiB")),
+        "86" => Some((SM86_MAX_SHARED_BYTES, "SM86 99 KiB")),
+        _ => None,
+    };
+    if let Some((limit, label)) = smem_limit {
+        let smem_over: Vec<&KernelAuditRow> =
+            rows.iter().filter(|r| r.shared_bytes > limit).collect();
         if !smem_over.is_empty() {
             for r in &smem_over {
                 eprintln!(
-                    "[sm86_ptx_audit] FAIL: {} shared={}B > {}B (SM86 99 KiB ceiling)",
-                    r.name, r.shared_bytes, SM86_MAX_SHARED_BYTES
+                    "[sm{expected_sm}_ptx_audit] FAIL: {} shared={}B > {}B ({label} ceiling)",
+                    r.name, r.shared_bytes, limit
                 );
             }
             bail!(
-                "{} kernel(s) exceeded SM86 99 KiB shared memory ceiling",
+                "{} kernel(s) exceeded {label} shared memory ceiling",
                 smem_over.len()
             );
         }
@@ -578,5 +584,26 @@ Resource usage:
         let expected = resolve_expected_sm("auto", sm70_path, &sms).unwrap();
         assert_eq!(expected, "70");
         assert!(validate_strict_gates_for_sm(&expected, &sms, &sms, &ok_rows).is_err());
+    }
+
+    #[test]
+    fn enforces_sm80_cubin_and_164kib_smem_ceiling() {
+        let sms = vec!["80".to_string()];
+        let ok_rows = parse_resource_usage(
+            " Function _Z14sm80_160k_kernv:\n  REG:112 STACK:0 SHARED:163840 LOCAL:0\n",
+            128,
+            0,
+        );
+        assert!(validate_strict_gates_for_sm("80", &sms, &sms, &ok_rows).is_ok());
+
+        let over_smem = parse_resource_usage(
+            " Function _Z14sm80_200k_kernv:\n  REG:96 STACK:0 SHARED:204800 LOCAL:0\n",
+            128,
+            0,
+        );
+        assert!(validate_strict_gates_for_sm("80", &sms, &sms, &over_smem).is_err());
+        let sm80_path = Path::new("/build/sm80/lib1cat_sm80.so");
+        assert_eq!(resolve_expected_sm("auto", sm80_path, &sms).unwrap(), "80");
+        assert_eq!(resolve_expected_sm("sm80", sm80_path, &sms).unwrap(), "80");
     }
 }

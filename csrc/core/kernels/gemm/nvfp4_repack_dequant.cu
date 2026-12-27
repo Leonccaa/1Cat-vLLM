@@ -983,7 +983,7 @@ extern "C" OnecatStatus onecat_gemm_nvfp4(OnecatSession sess,
     dev_cc_major = cached;
   }
   const int direct_m_limit = (dev_cc_major >= 8)
-                                 ? (direct_hmma_ok ? 32 : 16)
+                                 ? (direct_hmma_ok ? 64 : 16)
                                  : (tiled_qpn2_ok ? 256 : (direct_hmma_ok ? 40 : 16));
   if (desc->m <= direct_m_limit || desc->workspace == nullptr ||
       desc->workspace_bytes == 0) {

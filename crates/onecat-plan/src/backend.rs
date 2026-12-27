@@ -81,6 +81,50 @@ impl ArchBackend {
         }
     }
 
+    /// Canonical uppercase architecture label (e.g., `"SM80"`).
+    #[inline]
+    pub const fn upper_arch_name(self) -> &'static str {
+        match self {
+            Self::Sm70 => "SM70",
+            Self::Sm80 => "SM80",
+            Self::Sm86 => "SM86",
+            Self::Sm89 => "SM89",
+            Self::Sm90 => "SM90",
+            Self::Gaudi2 => "GAUDI2",
+        }
+    }
+
+    /// Whether this CUDA backend has a first-class native AOT plugin in this build.
+    #[inline]
+    pub const fn is_native_cuda(self) -> bool {
+        matches!(self, Self::Sm70 | Self::Sm80 | Self::Sm86)
+    }
+
+    /// Per-architecture library directory override environment variable, if any.
+    #[inline]
+    pub const fn lib_dir_env_var(self) -> Option<&'static str> {
+        match self {
+            Self::Sm70 => Some("ONECAT_SM70_LIB_DIR"),
+            Self::Sm80 => Some("ONECAT_SM80_LIB_DIR"),
+            Self::Sm86 => Some("ONECAT_SM86_LIB_DIR"),
+            Self::Gaudi2 => Some("ONECAT_GAUDI2_LIB_DIR"),
+            Self::Sm89 | Self::Sm90 => None,
+        }
+    }
+
+    /// Hardware opt-in per-CTA shared memory ceiling in bytes (`0` if unchecked).
+    #[inline]
+    pub const fn max_shared_bytes(self) -> u64 {
+        match self {
+            Self::Sm70 => 96 * 1024,
+            Self::Sm80 => 164 * 1024,
+            Self::Sm86 => 99 * 1024,
+            Self::Sm89 => 99 * 1024,
+            Self::Sm90 => 227 * 1024,
+            Self::Gaudi2 => 0,
+        }
+    }
+
     /// Maximum SM version supported by this backend (`major * 10 + minor`, `0` for non-CUDA).
     #[inline]
     pub const fn max_sm(self) -> u32 {
@@ -271,14 +315,11 @@ pub fn resolve_backend_library(arch: ArchBackend, search_dirs: &[PathBuf]) -> Op
     let backend_dir = std::env::var_os("ONECAT_BACKEND_LIB_DIR")
         .filter(|v| !v.is_empty())
         .map(PathBuf::from);
-    let arch_dir = match arch {
-        ArchBackend::Sm70 => std::env::var_os("ONECAT_SM70_LIB_DIR"),
-        ArchBackend::Sm86 => std::env::var_os("ONECAT_SM86_LIB_DIR"),
-        ArchBackend::Gaudi2 => std::env::var_os("ONECAT_GAUDI2_LIB_DIR"),
-        _ => None,
-    }
-    .filter(|v| !v.is_empty())
-    .map(PathBuf::from);
+    let arch_dir = arch
+        .lib_dir_env_var()
+        .and_then(std::env::var_os)
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from);
     let exe_dir = std::env::current_exe()
         .ok()
         .and_then(|p| p.parent().map(Path::to_path_buf));
@@ -300,12 +341,7 @@ pub fn resolve_backend_library_with_env(
     exe_dir: Option<&Path>,
 ) -> Option<PathBuf> {
     let lib_name = arch.backend_lib_name();
-    let sm70_dir = sm70_dir_env.filter(|_| {
-        matches!(
-            arch,
-            ArchBackend::Sm70 | ArchBackend::Sm86 | ArchBackend::Gaudi2
-        )
-    });
+    let sm70_dir = sm70_dir_env.filter(|_| arch.lib_dir_env_var().is_some());
     for dir in search_dirs.iter().map(PathBuf::as_path) {
         let candidate = dir.join(lib_name);
         if candidate.is_file() {

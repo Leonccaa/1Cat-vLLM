@@ -457,6 +457,63 @@ fn sm86_tp2_nvlink_plan_and_mixed_sm_rejection() {
 }
 
 #[test]
+fn sm80_a100_plan_and_mixed_sm_rejection() {
+    use crate::{CommAccelPolicy, GemmAccelPolicy, QuantScheme};
+
+    let hw1 = vec![DeviceInfo {
+        device_id: 0,
+        sm_major: 8,
+        sm_minor: 0,
+        sm_count: 108,
+        sm_clock_mhz: 1410,
+        mem_clock_mhz: 1593,
+        total_vram_bytes: 80 * GIB,
+        free_vram_bytes: 79 * GIB,
+        nvlink_peers_mask: 0,
+        ecc_uncorrected: 0,
+        name: "NVIDIA A100-SXM4-80GB".to_string(),
+    }];
+
+    let model = ModelConfig::from_json_value(&json!({
+        "architectures": ["Qwen3_5ForCausalLM"],
+        "model_type": "qwen3_5_text",
+        "vocab_size": 248320,
+        "hidden_size": 5120,
+        "intermediate_size": 17408,
+        "num_hidden_layers": 64,
+        "num_attention_heads": 24,
+        "num_key_value_heads": 4,
+        "head_dim": 256,
+        "quantization_config": {"quant_method": "fp8", "weight_block_size": [128, 128]}
+    }))
+    .unwrap();
+    assert_eq!(model.quant_scheme, QuantScheme::Fp8Block);
+
+    let cfg = EngineConfig {
+        tp_size: 1,
+        strict_plan: true,
+        ..EngineConfig::default()
+    };
+    let plan = SM70ExecutionPlan::resolve(&cfg, &hw1, &model).unwrap();
+    assert_eq!(plan.sm_version, "SM80");
+    assert!(plan.kernels.gemm.contains("sm80"));
+    assert!(plan.kernels.attention.contains("sm80"));
+    assert_eq!(plan.accel.gemm.policy, GemmAccelPolicy::Fp8Qpn8);
+    assert_eq!(plan.accel.comm.policy, CommAccelPolicy::SingleGpu);
+
+    // Mixed SM80 + SM86 device group must fail strictly.
+    let mut hw2 = vec![hw1[0].clone(), hw1[0].clone()];
+    hw2[1].device_id = 1;
+    hw2[1].sm_minor = 6;
+    let cfg_tp2 = EngineConfig {
+        tp_size: 2,
+        strict_plan: true,
+        ..EngineConfig::default()
+    };
+    assert!(SM70ExecutionPlan::resolve(&cfg_tp2, &hw2, &model).is_err());
+}
+
+#[test]
 fn sharded_qsa_needs_the_sm70_scorer_on_every_rank() {
     let mut hw = full_mesh_v100s(2);
     let mut model = qwen4_moe_cfg();

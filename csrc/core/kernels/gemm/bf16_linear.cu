@@ -232,6 +232,32 @@ __global__ __launch_bounds__(256, 4) void bf16_to_fp32_slice_kernel(
   }
 }
 
+__global__ __launch_bounds__(256, 4) void bf16_to_fp16_vec8_kernel(
+    const uint16_t* __restrict__ src, half* __restrict__ dst, size_t n) {
+  const size_t n8 = n >> 3;
+  const size_t stride = static_cast<size_t>(gridDim.x) * blockDim.x;
+  const uint4* __restrict__ s4 = reinterpret_cast<const uint4*>(src);
+  uint4* __restrict__ d4 = reinterpret_cast<uint4*>(dst);
+  for (size_t i = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+       i < n8; i += stride) {
+    const uint4 v = s4[i];
+    auto conv2 = [](uint32_t u) -> uint32_t {
+      const float f0 = __uint_as_float((u & 0xFFFFu) << 16);
+      const float f1 = __uint_as_float(u & 0xFFFF0000u);
+      const half2 h = __floats2half2_rn(f0, f1);
+      uint32_t r;
+      memcpy(&r, &h, sizeof(r));
+      return r;
+    };
+    d4[i] = make_uint4(conv2(v.x), conv2(v.y), conv2(v.z), conv2(v.w));
+  }
+  const size_t tail0 = n8 << 3;
+  for (size_t i = tail0 + static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+       i < n; i += stride) {
+    dst[i] = __float2half_rn(bf16_bits_to_f32(src[i]));
+  }
+}
+
 __global__ __launch_bounds__(256, 4) void bf16_gemm_tile_epilogue_kernel(
     const float* __restrict__ tile_c, const void* __restrict__ bias,
     void* __restrict__ output, int m, int n, int n_offset, int tile_n,
@@ -380,7 +406,26 @@ OnecatStatus onecat_gemm_bf16_forward(OnecatSession sess,
   const int32_t k = desc->k;
   const float alpha = desc->alpha;
 
-  if (m <= 8) {
+  // On SM80+, dispatch M >= 8 directly to native BF16 Tensor Core cuBLAS
+  // (avoids scalar warp fallback at M=8 where BF16 TC is ~1.5x faster).
+  int cc_major = 7;
+  if (m >= 8 && sess != nullptr && desc->workspace != nullptr &&
+      desc->workspace_bytes > 0) {
+    int dev_id = resolve_device(sess, stream);
+    if (dev_id < 0) cudaGetDevice(&dev_id);
+    static int s_bf16_cc[16] = {0};
+    int cached = s_bf16_cc[dev_id & 15];
+    if (cached == 0) {
+      if (cudaDeviceGetAttribute(&cached, cudaDevAttrComputeCapabilityMajor,
+                                 dev_id) != cudaSuccess) {
+        cached = 7;
+      }
+      s_bf16_cc[dev_id & 15] = cached;
+    }
+    cc_major = cached;
+  }
+
+  if (m <= 7 || (m == 8 && cc_major < 8)) {
     const unsigned int grid_x =
         static_cast<unsigned int>(ceil_div<int32_t>(n, 4));
 #define LAUNCH_BF16_WARP(M_VAL)                                                \
@@ -414,25 +459,10 @@ OnecatStatus onecat_gemm_bf16_forward(OnecatSession sess,
   // Large-M prefill path: on SM80+ (Ampere+), run native BF16 Tensor Core
   // cublasGemmEx(CUDA_R_16BF, CUDA_R_16BF -> CUDA_R_32F, FP32-acc) with zero
   // weight conversion. On SM70, tile-dequant BF16 -> FP32 + cublasSgemm.
-  if (m >= 16 && sess != nullptr && desc->workspace != nullptr &&
-      desc->workspace_bytes > 0) {
+  if ((m >= 16 || (m >= 8 && cc_major >= 8)) && sess != nullptr &&
+      desc->workspace != nullptr && desc->workspace_bytes > 0) {
     cublasHandle_t handle = onecat::detail::unwrap_cublas(sess);
     if (handle != nullptr) {
-      int dev_id = resolve_device(sess, stream);
-      if (dev_id < 0) cudaGetDevice(&dev_id);
-      int cc_major = 7;
-      {
-        static int s_bf16_cc[16] = {0};
-        int cached = s_bf16_cc[dev_id & 15];
-        if (cached == 0) {
-          if (cudaDeviceGetAttribute(&cached, cudaDevAttrComputeCapabilityMajor,
-                                     dev_id) != cudaSuccess) {
-            cached = 7;
-          }
-          s_bf16_cc[dev_id & 15] = cached;
-        }
-        cc_major = cached;
-      }
       if (cc_major >= 8) {
         const size_t x_bf16_bytes =
             align_up_size(static_cast<size_t>(m) * k * sizeof(uint16_t), 256u);
@@ -450,6 +480,8 @@ OnecatStatus onecat_gemm_bf16_forward(OnecatSession sess,
                             "cublasSetStream(bf16_tc)");
           if (st != ONECAT_OK) return st;
           const float beta0 = 0.0f;
+          const size_t out_bf16_bytes =
+              static_cast<size_t>(m) * n * sizeof(uint16_t);
           if (desc->out_fp32 && desc->bias == nullptr) {
             st = check_cublas(
                 cublasGemmEx(handle, CUBLAS_OP_T, CUBLAS_OP_N, n, m, k, &alpha,
@@ -458,6 +490,29 @@ OnecatStatus onecat_gemm_bf16_forward(OnecatSession sess,
                              CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP),
                 "cublasGemmEx(bf16_tc_f32)");
             if (st == ONECAT_OK) return ONECAT_OK;
+          } else if (!desc->out_fp32 && desc->bias == nullptr &&
+                     desc->workspace_bytes >= x_bf16_bytes + out_bf16_bytes &&
+                     ((reinterpret_cast<uintptr_t>(desc->output) & 15u) == 0u)) {
+            auto* c_bf16 = reinterpret_cast<uint16_t*>(ws + x_bf16_bytes);
+            cublasStatus_t cst = cublasGemmEx(
+                handle, CUBLAS_OP_T, CUBLAS_OP_N, n, m, k, &alpha, w_u16,
+                CUDA_R_16BF, k, a_bf16, CUDA_R_16BF, k, &beta0, c_bf16,
+                CUDA_R_16BF, n, CUBLAS_COMPUTE_32F,
+                CUBLAS_GEMM_DEFAULT_TENSOR_OP);
+            if (cst == CUBLAS_STATUS_NOT_SUPPORTED) {
+              cst = cublasGemmEx(handle, CUBLAS_OP_T, CUBLAS_OP_N, n, m, k,
+                                 &alpha, w_u16, CUDA_R_16BF, k, a_bf16,
+                                 CUDA_R_16BF, k, &beta0, c_bf16, CUDA_R_16BF,
+                                 n, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT);
+            }
+            st = check_cublas(cst, "cublasGemmEx(bf16_tc_bf16)");
+            if (st != ONECAT_OK) return st;
+            const size_t c_cnt = static_cast<size_t>(m) * n;
+            const unsigned int c_blk = static_cast<unsigned int>(
+                std::min<size_t>(ceil_div<size_t>((c_cnt + 7u) >> 3, 256u), 65535u));
+            bf16_to_fp16_vec8_kernel<<<c_blk, 256, 0, cu_stream>>>(
+                c_bf16, static_cast<half*>(desc->output), c_cnt);
+            return check_kernel_launch("bf16_to_fp16_vec8_kernel");
           } else if (desc->workspace_bytes > x_bf16_bytes + 512u) {
             const size_t avail = desc->workspace_bytes - x_bf16_bytes - 512u;
             const size_t per_col = static_cast<size_t>(m) * sizeof(float);

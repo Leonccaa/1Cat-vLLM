@@ -271,6 +271,11 @@ static int batch_invariant_max_rows(int split_k, int n, size_t ws_bytes) {
 static bool try_init_batch_invariant_lt_algo(
     cublasLtHandle_t lt, const Fp16LtCachedDescs& d, int dev, int n, int m,
     int k, size_t ws_bytes, cublasLtMatmulAlgo_t* out_algo) {
+  // Volta SM70 HMMA884 algo_id=21 table is strictly V100-only; on Ampere SM80+
+  // let cuBLASLt's native heuristic pick multi-stage cp.async m16n8k16 SASS.
+  if (!is_v100(dev)) {
+    return false;
+  }
   const int want_sk = batch_invariant_split_k(dev, n, k, ws_bytes);
   const uint32_t red_scheme = (want_sk > 1)
                                   ? CUBLASLT_REDUCTION_SCHEME_COMPUTE_TYPE
@@ -614,7 +619,7 @@ static OnecatStatus try_fp16_cublaslt_tn(OnecatSession sess, int dev, int n,
           }
         }
         if (first_valid < 0) first_valid = i;
-        if (!row_invariant) {
+        if (!row_invariant || !is_v100(dev)) {
           break;  // the first valid entry of the heuristic is taken
         }
         if (m > 128 && n >= 512) {
@@ -742,7 +747,7 @@ OnecatStatus onecat::sm70::fp16_detail::gemm_fp16_tn_fp32acc(
       !out_fp32 && m >= 1 &&
       (!row_invariant || ((beta == 0.0f || beta == 1.0f) && n >= 8 &&
                           k >= 64 && (n & 7) == 0 && (k & 7) == 0));
-  if (use_lt && row_invariant && m > kFp16LtDecodeMaxRows) {
+  if (use_lt && row_invariant && m > kFp16LtDecodeMaxRows && is_v100(dev)) {
     // Partial sums that do not fit the workspace would need another split, and with it other
     // bits: such a call is made in slices of its rows, none of them as short as a decode step.
     size_t ws_bytes = 0;

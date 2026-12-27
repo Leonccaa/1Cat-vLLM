@@ -285,15 +285,27 @@ fn resolves_llama_qwen_wna16_gguf_and_inkling2_with_fallbacks() {
     assert!(p_pcie.comm.reason.contains("direct P2P"));
     assert!(p_pcie.comm.reason.contains("host mapping"));
 
-    // Non-SM70 GPU falls back cleanly to cuBLASLt + NCCL with explicit reasons.
+    // Native SM80 (A100) resolves cleanly to native WNA16 + P2P-LL NVLink.
     let mut sm80 = full_mesh_v100s(2);
     sm80[0].sm_major = 8;
     sm80[1].sm_major = 8;
     let p_sm80 = AccelerationRegistry::resolve(&cfg_tp2, &sm80, &wna16);
-    assert_eq!(p_sm80.gemm.policy, GemmAccelPolicy::CuBlasLt);
-    assert!(!p_sm80.gemm.active);
-    assert_eq!(p_sm80.comm.policy, CommAccelPolicy::NcclRing);
-    assert!(!p_sm80.comm.active);
+    assert_eq!(p_sm80.gemm.policy, GemmAccelPolicy::Wna16QpnHmma);
+    assert!(p_sm80.gemm.active);
+    assert_eq!(p_sm80.comm.policy, CommAccelPolicy::P2pLl1Rtt);
+    assert!(p_sm80.comm.active);
+
+    // Unsupported GPU (SM89) falls back cleanly to cuBLASLt + NCCL with explicit reasons.
+    let mut sm89 = full_mesh_v100s(2);
+    sm89[0].sm_major = 8;
+    sm89[0].sm_minor = 9;
+    sm89[1].sm_major = 8;
+    sm89[1].sm_minor = 9;
+    let p_sm89 = AccelerationRegistry::resolve(&cfg_tp2, &sm89, &wna16);
+    assert_eq!(p_sm89.gemm.policy, GemmAccelPolicy::CuBlasLt);
+    assert!(!p_sm89.gemm.active);
+    assert_eq!(p_sm89.comm.policy, CommAccelPolicy::NcclRing);
+    assert!(!p_sm89.comm.active);
 }
 
 struct TempPackDir(PathBuf);
@@ -729,13 +741,22 @@ fn rsi0075_flash_next_nvfp4_moe_discloses_active_path_and_preserves_fallbacks() 
             .contains("standard FP16 MoE fallback for quant=fp16")
     );
 
-    // 4. Non-SM70 GPU preserves explicit non-SM70 fallback reason.
+    // 4. Native SM80 (A100) resolves native NVFP4 MoE; unsupported GPU (SM89) falls back cleanly.
     let mut sm80 = full_mesh_v100s(4);
     for d in &mut sm80 {
         d.sm_major = 8;
     }
     let p_sm80 = AccelerationRegistry::resolve(&cfg_tp4, &sm80, &flash_next_nvfp4);
-    assert_eq!(p_sm80.moe.policy, MoeAccelPolicy::None);
-    assert!(!p_sm80.moe.active);
-    assert!(p_sm80.moe.reason.contains("non-SM70 GPU"));
+    assert_eq!(p_sm80.moe.policy, MoeAccelPolicy::FusedNvfp4);
+    assert!(p_sm80.moe.active);
+
+    let mut sm89 = full_mesh_v100s(4);
+    for d in &mut sm89 {
+        d.sm_major = 8;
+        d.sm_minor = 9;
+    }
+    let p_sm89 = AccelerationRegistry::resolve(&cfg_tp4, &sm89, &flash_next_nvfp4);
+    assert_eq!(p_sm89.moe.policy, MoeAccelPolicy::None);
+    assert!(!p_sm89.moe.active);
+    assert!(p_sm89.moe.reason.contains("non-SM70 GPU"));
 }

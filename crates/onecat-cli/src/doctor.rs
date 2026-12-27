@@ -467,4 +467,34 @@ mod tests {
         );
         assert!(report.warnings.is_empty());
     }
+
+    #[test]
+    fn doctor_report_healthy_on_sm80_backend() {
+        let backend = BackendInfo {
+            abi_version: onecat_ops::ONECAT_ABI_VERSION,
+            min_sm: 80,
+            max_sm: 80,
+            caps_mask: BackendCapabilities::baseline_for_arch(ArchBackend::Sm80).bits(),
+            arch_name: "sm80".to_string(),
+            backend_lib: "lib1cat_sm80.so".to_string(),
+        };
+        let lib_path = Path::new("/usr/local/lib/lib1cat_sm80.so");
+        let gpus = vec![sample_gpu(0, "NVIDIA A100-SXM4-80GB", 8, 0)];
+
+        let report = build_doctor_report(
+            onecat_ops::ONECAT_ABI_VERSION,
+            &backend,
+            Some(lib_path),
+            &gpus,
+            1200,
+        );
+
+        assert_eq!(report.json_payload["healthy"], true);
+        assert_eq!(report.json_payload["backend"]["arch_name"], "sm80");
+        assert_eq!(
+            report.json_payload["backend"]["backend_name"],
+            "lib1cat_sm80.so"
+        );
+        assert!(report.warnings.is_empty());
+    }
 }

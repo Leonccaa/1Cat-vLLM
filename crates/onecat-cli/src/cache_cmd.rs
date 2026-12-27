@@ -60,7 +60,10 @@ pub(crate) fn resolve_auto_tp(
     if let Ok(gpus) = onecat_ops::probe_all_devices() {
         let native = gpus
             .iter()
-            .filter(|g| matches!((g.sm_major, g.sm_minor), (7, 0) | (8, 6)))
+            .filter(|g| {
+                onecat_plan::ArchBackend::from_compute_capability(g.sm_major, g.sm_minor)
+                    .is_some_and(onecat_plan::ArchBackend::is_native_cuda)
+            })
             .count();
         let count = if native > 0 { native } else { gpus.len() };
         for &tp in &[8usize, 4, 2, 1] {

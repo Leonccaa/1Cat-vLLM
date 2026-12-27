@@ -250,22 +250,22 @@ impl SM70ExecutionPlan {
             let gpu_arch =
                 crate::backend::ArchBackend::from_compute_capability(info.sm_major, info.sm_minor);
             if scheduler.qsa_index.is_sharded()
-                && gpu_arch != Some(crate::backend::ArchBackend::Sm70)
+                && !matches!(
+                    gpu_arch,
+                    Some(crate::backend::ArchBackend::Sm70 | crate::backend::ArchBackend::Sm80)
+                )
             {
                 bail!(
-                    "--qsa-index {} requires SM70 on all selected devices",
+                    "--qsa-index {} requires SM70 or SM80 on all selected devices",
                     scheduler.qsa_index.as_str()
                 );
             }
             let supported_arch = (is_non_sm && info.sm_major == 0 && info.sm_minor == 0)
-                || matches!(
-                    gpu_arch,
-                    Some(crate::backend::ArchBackend::Sm70 | crate::backend::ArchBackend::Sm86)
-                );
+                || gpu_arch.is_some_and(crate::backend::ArchBackend::is_native_cuda);
             if !supported_arch {
                 strict_check(
                     format!(
-                        "GPU {} ({}) is SM{}{}, expected SM70 (Volta) or SM86 (Ampere RTX 30 series)",
+                        "GPU {} ({}) is SM{}{}, expected SM70 (Volta), SM80 (Ampere A100), or SM86 (Ampere RTX 30 series)",
                         info.device_id, info.name, info.sm_major, info.sm_minor
                     ),
                     "strict_plan=true forbids unsupported SM fallback",
@@ -529,7 +529,7 @@ impl SM70ExecutionPlan {
                 name.to_string()
             } else {
                 name.replace("sm70", arch_tag)
-                    .replace("flash_v100", "flash_sm86")
+                    .replace("flash_v100", &format!("flash_{arch_tag}"))
             }
         };
         let kernels = KernelSelection {

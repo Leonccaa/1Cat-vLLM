@@ -5,7 +5,7 @@
 // Single-source FFI plugin loader confined strictly to `onecat-sys`:
 //   - Auto-detects the host GPU compute capability via `libcuda.so.1`
 //     (respecting `CUDA_VISIBLE_DEVICES`), or honors `ONECAT_BACKEND_LIB` /
-//     `ONECAT_BACKEND_LIB_DIR` / `ONECAT_SM{70,86}_LIB_DIR`.
+//     `ONECAT_BACKEND_LIB_DIR` / `ONECAT_SM{70,80,86}_LIB_DIR`.
 //   - Resolves each C ABI symbol once into a per-symbol `OnceLock`.
 //   - Any optional Tier-2 symbol absent from the loaded backend library
 //     records a clear thread-local error and returns `ONECAT_ERR_UNSUPPORTED`
@@ -134,11 +134,17 @@ fn candidate_library_paths() -> Vec<PathBuf> {
         if std::env::var_os("ONECAT_GAUDI2_LIB_DIR").is_some() {
             lib_names.push("lib1cat_gaudi2.so");
         }
-        if std::env::var_os("ONECAT_SM86_LIB_DIR").is_some() {
+        if std::env::var_os("ONECAT_SM80_LIB_DIR").is_some() {
+            lib_names.push("lib1cat_sm80.so");
             lib_names.push("lib1cat_sm86.so");
+            lib_names.push("lib1cat_sm70.so");
+        } else if std::env::var_os("ONECAT_SM86_LIB_DIR").is_some() {
+            lib_names.push("lib1cat_sm86.so");
+            lib_names.push("lib1cat_sm80.so");
             lib_names.push("lib1cat_sm70.so");
         } else {
             lib_names.push("lib1cat_sm70.so");
+            lib_names.push("lib1cat_sm80.so");
             lib_names.push("lib1cat_sm86.so");
         }
     }
@@ -149,6 +155,11 @@ fn candidate_library_paths() -> Vec<PathBuf> {
     }
     if (detected == Some("lib1cat_gaudi2.so") || detected.is_none())
         && let Some(d) = std::env::var_os("ONECAT_GAUDI2_LIB_DIR").filter(|v| !v.is_empty())
+    {
+        push_unique(&mut dirs, PathBuf::from(d));
+    }
+    if (detected == Some("lib1cat_sm80.so") || detected.is_none())
+        && let Some(d) = std::env::var_os("ONECAT_SM80_LIB_DIR").filter(|v| !v.is_empty())
     {
         push_unique(&mut dirs, PathBuf::from(d));
     }
@@ -173,8 +184,10 @@ fn candidate_library_paths() -> Vec<PathBuf> {
     if !is_release_build && let Some(manifest) = option_env!("CARGO_MANIFEST_DIR") {
         let root = Path::new(manifest).join("../..");
         for rel in [
+            "build/sm80",
             "build/sm86",
             "build/cpp",
+            "build/csrc/sm80",
             "build/csrc/sm86",
             "build/csrc/sm70",
             "build",
@@ -239,7 +252,7 @@ fn load_backend() -> std::result::Result<BackendHandle, String> {
     }
 
     Err(format!(
-        "failed to load 1CatRT native backend plugin (set ONECAT_BACKEND_LIB_DIR or ONECAT_SM86_LIB_DIR / ONECAT_SM70_LIB_DIR): {}",
+        "failed to load 1CatRT native backend plugin (set ONECAT_BACKEND_LIB_DIR or ONECAT_SM80_LIB_DIR / ONECAT_SM86_LIB_DIR / ONECAT_SM70_LIB_DIR): {}",
         errors.join("; ")
     ))
 }
