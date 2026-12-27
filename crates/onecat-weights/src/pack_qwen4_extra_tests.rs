@@ -491,3 +491,151 @@ fn parallel_fp16_col_split_and_ordered_pipeline_are_bit_exact() {
     .unwrap();
     assert_eq!(seen, (0..32).map(|i| (i, i * 3 + 1)).collect::<Vec<_>>());
 }
+
+#[test]
+fn synthetic_qwen36_per_expert_awq_moe_packs_tp2() {
+    use crate::pack_wna16_unpack::AWQ_REVERSE_ORDER;
+    let tmp = TmpGuard::new("qwen36_per_expert_awq_moe");
+    let mdir = tmp.0.join("hf_awq_moe");
+    let odir = tmp.0.join("out_awq_moe");
+    fs::create_dir_all(&mdir).unwrap();
+
+    let cfg = serde_json::json!({
+        "architectures": ["Qwen3_5MoeForCausalLM"],
+        "model_type": "qwen3_5_moe",
+        "text_config": {
+            "vocab_size": 32,
+            "hidden_size": 32,
+            "num_hidden_layers": 1,
+            "num_attention_heads": 2,
+            "num_key_value_heads": 2,
+            "head_dim": 16,
+            "num_experts": 2,
+            "num_experts_per_tok": 2,
+            "moe_intermediate_size": 32,
+            "shared_expert_intermediate_size": 16,
+            "layer_types": ["full_attention"],
+            "tie_word_embeddings": true
+        },
+        "quantization_config": {"quant_method": "awq", "bits": 4, "group_size": 16, "zero_point": true}
+    });
+    std::fs::write(mdir.join("config.json"), cfg.to_string()).unwrap();
+
+    let pack_awq_u32 = |k: usize, n: usize, val: u8| -> Vec<u8> {
+        let mut word = 0u32;
+        for &rev in &AWQ_REVERSE_ORDER {
+            word |= ((val & 0x0F) as u32) << (4 * rev);
+        }
+        (0..k * (n / 8)).flat_map(|_| word.to_le_bytes()).collect()
+    };
+
+    let mut tensors: Vec<(String, &'static str, Vec<usize>, Vec<u8>)> = vec![
+        (
+            "model.embed_tokens.weight".into(),
+            "BF16",
+            vec![32, 32],
+            bf16(&vec![0.25; 1024]),
+        ),
+        (
+            "model.norm.weight".into(),
+            "BF16",
+            vec![32],
+            bf16(&[1.0; 32]),
+        ),
+        (
+            "model.layers.0.input_layernorm.weight".into(),
+            "BF16",
+            vec![32],
+            bf16(&[1.0; 32]),
+        ),
+        (
+            "model.layers.0.post_attention_layernorm.weight".into(),
+            "BF16",
+            vec![32],
+            bf16(&[1.0; 32]),
+        ),
+        (
+            "model.layers.0.self_attn.q_proj.weight".into(),
+            "BF16",
+            vec![64, 32],
+            bf16(&vec![0.5; 2048]),
+        ),
+        (
+            "model.layers.0.self_attn.k_proj.weight".into(),
+            "BF16",
+            vec![32, 32],
+            bf16(&vec![0.5; 1024]),
+        ),
+        (
+            "model.layers.0.self_attn.v_proj.weight".into(),
+            "BF16",
+            vec![32, 32],
+            bf16(&vec![0.5; 1024]),
+        ),
+        (
+            "model.layers.0.self_attn.o_proj.weight".into(),
+            "BF16",
+            vec![32, 32],
+            bf16(&vec![0.5; 1024]),
+        ),
+        (
+            "model.layers.0.mlp.gate.weight".into(),
+            "BF16",
+            vec![2, 32],
+            bf16(&[1.0; 64]),
+        ),
+    ];
+    for e in 0..2 {
+        for proj in ["gate_proj", "up_proj", "down_proj"] {
+            let p = format!("model.layers.0.mlp.experts.{e}.{proj}");
+            tensors.push((
+                format!("{p}.qweight"),
+                "I32",
+                vec![32, 4],
+                pack_awq_u32(32, 32, (e + 3) as u8),
+            ));
+            tensors.push((format!("{p}.scales"), "BF16", vec![2, 32], bf16(&[0.5; 64])));
+            tensors.push((
+                format!("{p}.qzeros"),
+                "I32",
+                vec![2, 4],
+                pack_awq_u32(2, 32, 8),
+            ));
+        }
+    }
+    let refs: Vec<(&str, &str, Vec<usize>, Vec<u8>)> = tensors
+        .iter()
+        .map(|(n, d, s, b)| (n.as_str(), *d, s.clone(), b.clone()))
+        .collect();
+    write_st(&mdir.join("model.safetensors"), &refs);
+
+    let summary = pack_qwen4_to_onecw(
+        &mdir,
+        &odir,
+        &Qwen4PackOptions {
+            tp_size: 2,
+            dflash2_dir: None,
+            dedup_replicated: true,
+            skip_ple_if_exists: false,
+        },
+    )
+    .unwrap();
+    assert!(!summary.has_mtp);
+    let f0 = OnecwFile::open(&odir.join("rank0.1cw")).unwrap();
+    let w13 = f0.tensor("layers.0.mlp.experts.w13.qweight").unwrap();
+    let w2 = f0.tensor("layers.0.mlp.experts.w2.qweight").unwrap();
+    assert_eq!(w13.dtype, "int4_awq");
+    assert_eq!(w13.layout, "awq_qpn");
+    assert_eq!(w13.shape, vec![2, 32, 32]);
+    assert_eq!(w2.shape, vec![2, 32, 16]);
+    assert_eq!(
+        f0.tensor("layers.0.mlp.experts.w13.scales").unwrap().shape,
+        vec![2, 2, 32]
+    );
+    assert_eq!(
+        f0.tensor("layers.0.mlp.experts.w2.scales").unwrap().shape,
+        vec![2, 1, 32]
+    );
+    assert!(f0.tensor("layers.0.mlp.experts.w13.qzeros").is_some());
+    assert!(f0.tensor("layers.0.mlp.experts.w2.qzeros").is_some());
+}

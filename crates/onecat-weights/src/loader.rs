@@ -22,7 +22,7 @@ use tracing::info;
 use crate::format::{ONECW_FLAG_REPLICATED_OMITTED, OnecwHeader, OnecwManifest};
 use crate::loader_io::{
     PayloadChecks, advise_dontneed, advise_sequential, infer_wna16_group_sizes,
-    repack_nvfp4_in_arena, repack_wna16_in_arena, should_evict_page_cache,
+    repack_arena_weights, should_evict_page_cache,
 };
 use crate::loader_vision::{drop_for_load, next_read};
 use crate::onecw_writer::OnecwFile;
@@ -305,14 +305,7 @@ impl WeightArena {
         let t_repack = Instant::now();
         let mut repacked_tensors = 0usize;
         if opts.repack_qpn2 {
-            repacked_tensors = repack_nvfp4_in_arena(
-                sess,
-                &arena,
-                &manifest.tensors,
-                &mut tensors,
-                opts.strict_plan,
-            )?;
-            repacked_tensors += repack_wna16_in_arena(
+            repacked_tensors = repack_arena_weights(
                 sess,
                 &arena,
                 &manifest.tensors,

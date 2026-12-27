@@ -407,7 +407,7 @@ fn resolve_gemm(
                 AccelDecision::active(
                     GemmAccelPolicy::Wna16QpnHmma,
                     format!(
-                        "SM70 WNA16 ({}) QPN HMMA884 decode + cuBLASLt FP16 prefill",
+                        "{a} WNA16 ({}) QPN decode + cuBLASLt FP16 prefill",
                         model_cfg.quant_scheme.as_str()
                     ),
                 )
@@ -485,7 +485,7 @@ fn resolve_moe(model_cfg: &ModelConfig, ctx: &AccelContext) -> AccelDecision<Moe
             AccelDecision::active(
                 MoeAccelPolicy::MoeWna16Hmma,
                 format!(
-                    "SM70 fused WNA16 ({}) HMMA MoE ({e}E top-{k})",
+                    "{a} fused WNA16 ({}) MoE ({e}E top-{k})",
                     model_cfg.quant_scheme.as_str()
                 ),
             )
@@ -726,13 +726,10 @@ fn resolve_comm(
     }
     if !ctx.nvlink_full_mesh {
         if ctx.is_native {
-            return AccelDecision::active(
-                CommAccelPolicy::PcieLl,
-                format!(
-                    "SM70 PCIe TP{} LL collectives (NVLink full-mesh absent; probe direct P2P at startup, fall back to host mapping)",
-                    config.tp_size
-                ),
+            let msg = format!(
+                "{a} PCIe TP{tp} LL collectives (NVLink absent; probe direct P2P or host mapping)"
             );
+            return AccelDecision::active(CommAccelPolicy::PcieLl, msg);
         }
         return AccelDecision::fallback(
             CommAccelPolicy::NcclRing,
@@ -771,7 +768,7 @@ fn resolve_comm(
         };
         return AccelDecision::active(
             CommAccelPolicy::P2pLl1Rtt,
-            format!("SM70 NVLink TP4 1-RTT zero-barrier P2P-LL collectives{pp_note}"),
+            format!("{a} NVLink TP4 1-RTT zero-barrier P2P-LL collectives{pp_note}"),
         );
     }
     if ctx.is_native {

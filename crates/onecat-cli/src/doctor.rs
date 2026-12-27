@@ -497,4 +497,37 @@ mod tests {
         );
         assert!(report.warnings.is_empty());
     }
+
+    #[test]
+    fn doctor_report_healthy_on_sm75_backend() {
+        let backend = BackendInfo {
+            abi_version: onecat_ops::ONECAT_ABI_VERSION,
+            min_sm: 75,
+            max_sm: 75,
+            caps_mask: BackendCapabilities::baseline_for_arch(ArchBackend::Sm75).bits(),
+            arch_name: "sm75".to_string(),
+            backend_lib: "lib1cat_sm75.so".to_string(),
+        };
+        let lib_path = Path::new("/usr/local/lib/lib1cat_sm75.so");
+        let gpus = vec![
+            sample_gpu(0, "NVIDIA GeForce RTX 2080 Ti", 7, 5),
+            sample_gpu(1, "NVIDIA GeForce RTX 2080 Ti", 7, 5),
+        ];
+
+        let report = build_doctor_report(
+            onecat_ops::ONECAT_ABI_VERSION,
+            &backend,
+            Some(lib_path),
+            &gpus,
+            1200,
+        );
+
+        assert_eq!(report.json_payload["healthy"], true);
+        assert_eq!(report.json_payload["backend"]["arch_name"], "sm75");
+        assert_eq!(
+            report.json_payload["backend"]["backend_name"],
+            "lib1cat_sm75.so"
+        );
+        assert!(report.warnings.is_empty());
+    }
 }

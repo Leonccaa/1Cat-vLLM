@@ -351,8 +351,13 @@ impl SM70ExecutionPlan {
             )
         });
         let ver = env!("CARGO_PKG_VERSION");
+        let arch = if self.sm_version.is_empty() {
+            "SM70".to_string()
+        } else {
+            self.sm_version.replace('_', "").to_ascii_uppercase()
+        };
         format!(
-            "=== 1Cat-vLLM {ver} SM70 Execution Plan ===\n\
+            "=== 1Cat-vLLM {ver} {arch} Execution Plan ===\n\
              [1] Model      : {} ({}, quant={})\n\
              [2] Hardware   : {}x {} ({}, min_sm_clk={} MHz, nvlink_mesh={})\n\
              [3] Parallel   : TP={} PP={}{dcp_str} devices={:?}\n\

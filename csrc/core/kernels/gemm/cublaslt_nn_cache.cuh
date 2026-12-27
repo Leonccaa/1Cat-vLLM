@@ -50,14 +50,14 @@ struct LtNnPlan {
 
 struct LtNnDevState {
   std::mutex mu;
-  int cc_major = 0;
+  int cc_version = 0;  // major * 10 + minor (e.g. 70=Volta, 75=Turing, 86=Ampere)
   std::unordered_map<LtNnKey, LtNnPlan, LtNnKeyHash> plans;
 };
 
 inline LtNnDevState g_lt_nn_devs[16];
 
 inline LtNnPlan build_lt_nn_plan(cublasLtHandle_t lt, size_t ws_bytes,
-                                 int cc_major, int32_t m_lt, int32_t n_lt,
+                                 int cc_version, int32_t m_lt, int32_t n_lt,
                                  int32_t k_lt, int32_t lda, int32_t ldb,
                                  int32_t ldc) {
   LtNnPlan plan{};
@@ -77,11 +77,10 @@ inline LtNnPlan build_lt_nn_plan(cublasLtHandle_t lt, size_t ws_bytes,
                              static_cast<uint64_t>(m_lt),
                              static_cast<uint64_t>(n_lt), ldc);
 
-  // On Volta SM70 (cc_major == 7), deterministically construct s884gemm id=21
-  // with splitK=1, red=NONE. On Ampere+ (cc_major >= 8), NEVER force id=21
-  // because id=21 maps to single-stage s1688_128x128_stages_32x1 instead of
-  // 3-stage s16816_256x128_32x3.
-  if (cc_major == 7) {
+  // On Volta SM70 (cc_version == 70), deterministically construct s884gemm id=21
+  // with splitK=1, red=NONE. On Turing SM75 (s1688) and Ampere+ (s16816), NEVER
+  // force id=21 because it does not match the native multi-stage TC kernel.
+  if (cc_version == 70) {
     static constexpr int kTilesBig[4] = {24, 20, 18, 17};
     static constexpr int kTilesMid[4] = {20, 17, 18, 24};
     static constexpr int kTilesSmall[4] = {18, 17, 20, 24};
@@ -166,7 +165,7 @@ inline LtNnPlan build_lt_nn_plan(cublasLtHandle_t lt, size_t ws_bytes,
         cublasLtMatmulAlgoConfigGetAttribute(
             &heur[i].algo, CUBLASLT_ALGO_CONFIG_SPLITK_NUM, &split_k,
             sizeof(split_k), &sz);
-        if (cc_major == 7) {
+        if (cc_version == 70) {
           if (algo_id == 21 && tile_id == 24 && split_k < best_splitk) {
             best_idx = i;
             best_splitk = split_k;
@@ -175,8 +174,8 @@ inline LtNnPlan build_lt_nn_plan(cublasLtHandle_t lt, size_t ws_bytes,
             alt_splitk = split_k;
           }
         } else {
-          // Ampere+: prefer top-ranked heuristic with split_k == 1 (exact
-          // FP32 accumulation, s16816 multi-stage pipeline).
+          // Turing SM75 & Ampere+: prefer top-ranked heuristic with split_k == 1
+          // (exact FP32 accumulation, native s1688/s16816 pipeline).
           if (split_k == 1) {
             best_idx = i;
             break;
@@ -229,25 +228,27 @@ inline OnecatStatus cublaslt_nn_f16_f32acc(
   auto& st = g_lt_nn_devs[dev & 15];
   LtNnPlan plan{};
   bool transient = false;
-  int cc_major = 0;
+  int cc_version = 0;
   const LtNnKey key{m_lt, n_lt, k_lt, lda, ldb, ldc};
   {
     std::lock_guard<std::mutex> lk(st.mu);
-    if (st.cc_major == 0) {
-      int maj = 7;
+    if (st.cc_version == 0) {
+      int maj = 7, min = 0;
       if (cudaDeviceGetAttribute(&maj, cudaDevAttrComputeCapabilityMajor,
+                                 dev) == cudaSuccess &&
+          cudaDeviceGetAttribute(&min, cudaDevAttrComputeCapabilityMinor,
                                  dev) == cudaSuccess) {
-        st.cc_major = maj;
+        st.cc_version = maj * 10 + min;
       } else {
-        st.cc_major = 7;
+        st.cc_version = 70;
       }
     }
-    cc_major = st.cc_major;
+    cc_version = st.cc_version;
     auto it = st.plans.find(key);
     if (it != st.plans.end()) {
       plan = it->second;
     } else if (st.plans.size() < 512u) {
-      plan = build_lt_nn_plan(lt, ws_bytes, cc_major, m_lt, n_lt, k_lt, lda,
+      plan = build_lt_nn_plan(lt, ws_bytes, cc_version, m_lt, n_lt, k_lt, lda,
                               ldb, ldc);
       st.plans.emplace(key, plan);
     } else {
@@ -255,8 +256,8 @@ inline OnecatStatus cublaslt_nn_f16_f32acc(
     }
   }
   if (transient) {
-    plan = build_lt_nn_plan(lt, ws_bytes, cc_major, m_lt, n_lt, k_lt, lda, ldb,
-                            ldc);
+    plan = build_lt_nn_plan(lt, ws_bytes, cc_version, m_lt, n_lt, k_lt, lda,
+                            ldb, ldc);
   }
 
   const float beta = 0.0f;

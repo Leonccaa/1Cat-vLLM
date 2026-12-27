@@ -10,6 +10,7 @@ use std::path::{Path, PathBuf};
 use anyhow::{Context, Result, bail};
 use onecat_ops::linear::{self as ops_linear, Wna16RepackArgs};
 use onecat_ops::mem as ops_mem;
+use onecat_ops::moe as ops_moe;
 use onecat_ops::{
     DeviceBuffer, DeviceMutPtr, DevicePtr, OnecatDtype, OnecatError, OnecatQuantLayout,
     OnecatStatus, Session, stream_sync,
@@ -425,11 +426,12 @@ pub(crate) fn infer_wna16_group_sizes(
             OnecatDtype::ONECAT_DTYPE_INT4_AWQ
                 | OnecatDtype::ONECAT_DTYPE_INT4_GPTQ
                 | OnecatDtype::ONECAT_DTYPE_W8A16
-        ) || lt.shape.len() != 2
+        ) || (lt.shape.len() != 2 && lt.shape.len() != 3)
         {
             continue;
         }
-        let k = lt.shape[1];
+        let is_3d = lt.shape.len() == 3;
+        let k = if is_3d { lt.shape[2] } else { lt.shape[1] };
         if k <= 0 {
             continue;
         }
@@ -437,7 +439,17 @@ pub(crate) fn infer_wna16_group_sizes(
         let Some(sc) = tensors.get(&scales_name) else {
             continue;
         };
-        let num_groups = if sc.shape.len() == 2 {
+        let num_groups = if is_3d {
+            if sc.shape.len() == 3 {
+                if sc.layout == OnecatQuantLayout::ONECAT_LAYOUT_AWQ_QPN {
+                    sc.shape[1]
+                } else {
+                    sc.shape[2]
+                }
+            } else {
+                0
+            }
+        } else if sc.shape.len() == 2 {
             if sc.layout == OnecatQuantLayout::ONECAT_LAYOUT_AWQ_QPN {
                 sc.shape[0]
             } else {
@@ -651,6 +663,122 @@ pub(crate) fn repack_wna16_in_arena(
     }
     stream_sync(stream)?;
     Ok(repacked)
+}
+
+/// Repacks eligible 2D `ONECAT_LAYOUT_FP8_BLOCK32` (32x32 or 128x128 blockwise) weights into
+/// `ONECAT_LAYOUT_FP8_QPN8` in-place inside the VRAM Weight Arena under the strict universal
+/// SM70/SM75/SM86 alignment contract (`n % 32 == 0`, `k % 128 == 0`, `bn % 32 == 0`,
+/// `bk % 16 == 0`). Skips non-linear / row-sliced special projections (`engram`, `visual`,
+/// `wo_a`, `lm_head`, `embed_tokens`, MoE routers).
+pub(crate) fn repack_fp8_in_arena(
+    sess: &Session,
+    arena: &DeviceBuffer,
+    ordered_metas: &[OnecwTensorMeta],
+    tensors: &mut HashMap<String, LoadedTensor>,
+    strict_plan: bool,
+) -> Result<usize> {
+    struct Fp8RepackItem {
+        name: String,
+        offset: usize,
+        nbytes: usize,
+        n: i32,
+        k: i32,
+    }
+    let mut items = Vec::new();
+    let mut max_bytes = 0usize;
+    for tm in ordered_metas {
+        let Some(prefix) = tm.name.strip_suffix(".weight") else {
+            continue;
+        };
+        if tm.name.contains("engram")
+            || tm.name.contains("visual")
+            || tm.name.contains(".wo_a.")
+            || tm.name.contains("lm_head")
+            || tm.name.contains("embed_tokens")
+            || tm.name.ends_with(".mlp.gate.weight")
+            || tm.name.ends_with(".moe.gate.weight")
+            || tm.name.ends_with(".router.weight")
+        {
+            continue;
+        }
+        let Some(lt) = tensors.get(&tm.name) else {
+            continue;
+        };
+        if lt.dtype != OnecatDtype::ONECAT_DTYPE_FP8_E4M3
+            || lt.layout != OnecatQuantLayout::ONECAT_LAYOUT_FP8_BLOCK32
+            || lt.shape.len() != 2
+        {
+            continue;
+        }
+        let (n, k) = (lt.shape[0] as i32, lt.shape[1] as i32);
+        if n <= 0 || k <= 0 || n % 32 != 0 || k % 128 != 0 || lt.nbytes != (n as u64) * (k as u64) {
+            continue;
+        }
+        let Some(sc) = tensors.get(&format!("{prefix}.weight_scale_inv")) else {
+            continue;
+        };
+        if sc.shape.len() != 2 || sc.shape[0] <= 0 || sc.shape[1] <= 0 {
+            continue;
+        }
+        let bn = n / sc.shape[0] as i32;
+        let bk = k / sc.shape[1] as i32;
+        if bn < 32 || bn % 32 != 0 || !matches!(bk, 16 | 32 | 64 | 128) {
+            continue;
+        }
+        max_bytes = max_bytes.max(lt.nbytes as usize);
+        items.push(Fp8RepackItem {
+            name: tm.name.clone(),
+            offset: lt.offset as usize,
+            nbytes: lt.nbytes as usize,
+            n,
+            k,
+        });
+    }
+    if items.is_empty() {
+        return Ok(0);
+    }
+    let stage = sess.alloc_buffer(max_bytes)?;
+    let stream = sess.compute_stream();
+    let mut repacked = 0usize;
+    for item in &items {
+        let raw_w = DeviceMutPtr::from_buf_offset(arena, item.offset);
+        match ops_moe::moe_fp8_qpn8_prepack(
+            raw_w.as_const(),
+            DeviceMutPtr::from_buf(&stage),
+            1,
+            item.n,
+            item.k,
+            stream,
+        ) {
+            Ok(()) => {
+                ops_mem::memcpy_d2d_async(raw_w, DevicePtr::from_buf(&stage), item.nbytes, stream)?;
+                if let Some(t) = tensors.get_mut(&item.name) {
+                    t.layout = OnecatQuantLayout::ONECAT_LAYOUT_FP8_QPN8;
+                }
+                repacked += 1;
+            }
+            Err(e) if !strict_plan && is_unsupported(&e) => {
+                warn!(name = %item.name, "fp8_qpn8_prepack UNSUPPORTED; keeping FP8_BLOCK128");
+                break;
+            }
+            Err(e) => return Err(e),
+        }
+    }
+    stream_sync(stream)?;
+    Ok(repacked)
+}
+
+pub(crate) fn repack_arena_weights(
+    sess: &Session,
+    arena: &DeviceBuffer,
+    ordered_metas: &[OnecwTensorMeta],
+    tensors: &mut HashMap<String, LoadedTensor>,
+    strict_plan: bool,
+) -> Result<usize> {
+    let mut n = repack_nvfp4_in_arena(sess, arena, ordered_metas, tensors, strict_plan)?;
+    n += repack_wna16_in_arena(sess, arena, ordered_metas, tensors, strict_plan)?;
+    n += repack_fp8_in_arena(sess, arena, ordered_metas, tensors, strict_plan)?;
+    Ok(n)
 }
 
 #[cfg(test)]

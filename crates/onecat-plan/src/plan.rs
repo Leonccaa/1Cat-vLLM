@@ -254,11 +254,15 @@ impl SM70ExecutionPlan {
             if scheduler.qsa_index.is_sharded()
                 && !matches!(
                     gpu_arch,
-                    Some(crate::backend::ArchBackend::Sm70 | crate::backend::ArchBackend::Sm80)
+                    Some(
+                        crate::backend::ArchBackend::Sm70
+                            | crate::backend::ArchBackend::Sm75
+                            | crate::backend::ArchBackend::Sm80
+                    )
                 )
             {
                 bail!(
-                    "--qsa-index {} requires SM70 or SM80 on all selected devices",
+                    "--qsa-index {} requires SM70, SM75, or SM80 on all selected devices",
                     scheduler.qsa_index.as_str()
                 );
             }
@@ -267,7 +271,7 @@ impl SM70ExecutionPlan {
             if !supported_arch {
                 strict_check(
                     format!(
-                        "GPU {} ({}) is SM{}{}, expected SM70 (Volta), SM80 (Ampere A100), or SM86 (Ampere RTX 30 series)",
+                        "GPU {} ({}) is SM{}{}, expected SM70 (Volta), SM75 (Turing), SM80 (Ampere A100), or SM86 (Ampere RTX 30 series)",
                         info.device_id, info.name, info.sm_major, info.sm_minor
                     ),
                     "strict_plan=true forbids unsupported SM fallback",

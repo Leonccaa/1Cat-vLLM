@@ -3,6 +3,8 @@
 // 1Cat-vLLM 2.0.0 — L2 NVFP4 Repack, Dequant, cuBLASLt Prefill & Warp Fallback (SM70).
 // STRICT HYGIENE: Zero Torch / ATen / c10 / Python. Zero env lookups. lmem == 0.
 
+#include <atomic>
+
 #include "cublaslt_nn_cache.cuh"
 #include "nvfp4_common.cuh"
 
@@ -972,36 +974,49 @@ extern "C" OnecatStatus onecat_gemm_nvfp4(OnecatSession sess,
       (desc->layout == ONECAT_LAYOUT_NVFP4_QPN2) && (desc->bias == nullptr) &&
       (desc->global_scale == nullptr) && ((n_out_check % 32) == 0) &&
       ((desc->k % 128) == 0);
-  int dev_cc_major = 7;
+  int dev_cc = 70;
   {
-    static int s_cc_major[16] = {0};
-    int cached = s_cc_major[dev_id & 15];
+    static std::atomic<int> s_cc_ver[16]{};
+    int cached = s_cc_ver[dev_id & 15].load(std::memory_order_relaxed);
     if (cached == 0) {
-      if (cudaDeviceGetAttribute(&cached, cudaDevAttrComputeCapabilityMajor, dev_id) != cudaSuccess) cached = 7;
-      s_cc_major[dev_id & 15] = cached;
+      int maj = 7, min = 0;
+      if (cudaDeviceGetAttribute(&maj, cudaDevAttrComputeCapabilityMajor,
+                                 dev_id) == cudaSuccess &&
+          cudaDeviceGetAttribute(&min, cudaDevAttrComputeCapabilityMinor,
+                                 dev_id) == cudaSuccess) {
+        cached = maj * 10 + min;
+      } else {
+        cached = 70;
+      }
+      s_cc_ver[dev_id & 15].store(cached, std::memory_order_relaxed);
     }
-    dev_cc_major = cached;
+    dev_cc = cached;
   }
-  const int direct_m_limit = (dev_cc_major >= 8)
-                                 ? (direct_hmma_ok ? 64 : 16)
-                                 : (tiled_qpn2_ok ? 256 : (direct_hmma_ok ? 40 : 16));
+  const int direct_m_limit =
+      (dev_cc == 75)
+          ? (direct_hmma_ok ? 128 : 16)
+          : ((dev_cc > 75)
+                 ? (direct_hmma_ok ? 64 : 16)
+                 : (tiled_qpn2_ok ? 256 : (direct_hmma_ok ? 40 : 16)));
   if (desc->m <= direct_m_limit || desc->workspace == nullptr ||
       desc->workspace_bytes == 0) {
     return launch_nvfp4_direct_kernel(desc, cu_stream);
   }
 
-  // Prefill fast path (M > 40 QPN2, M > 16 RAW):
-  //   - QPN2/TurboMind with host global_scale: pure-half2 transposed [K, N]
-  //     dequant + per-device cached cuBLASLt(OP_N, OP_N, FP32-accum) (~108+
-  //     TFLOPS Volta s884gemm, zero cold autotune spike, balanced chunking).
-  //   - RAW / device global_scale fallback: [N, K] dequant + cuBLAS(OP_T, OP_N).
+  // Prefill fast path (M > 40 QPN2 on SM70, M > 128 on SM75, M > 64 on SM80+,
+  // M > 16 RAW):
+  //   - QPN2/TurboMind with host global_scale on SM70/SM75: pure-half2
+  //     transposed [K, N] dequant + per-device cached
+  //     cuBLASLt(OP_N, OP_N, FP32-accum).
+  //   - SM86+ / RAW / device global_scale: [N, K] dequant + cuBLAS(OP_T, OP_N).
   const int m = desc->m;
   const int n = desc->n;
   const int k = desc->k;
   const bool qpn_align = (desc->layout != ONECAT_LAYOUT_NVFP4_RAW);
   const int n_align = qpn_align ? 32 : 1;
   const auto* gs_dev = static_cast<const float*>(desc->global_scale);
-  const bool use_lt_nn = (dev_cc_major == 7) && qpn_align && (gs_dev == nullptr);
+  const bool use_lt_nn =
+      (dev_cc == 70 || dev_cc == 75) && qpn_align && (gs_dev == nullptr);
 
   cublasHandle_t cublas = nullptr;
   OnecatStatus st = ONECAT_OK;

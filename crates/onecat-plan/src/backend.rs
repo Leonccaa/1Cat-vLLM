@@ -3,7 +3,7 @@
 // 1Cat-vLLM 2.3.0 — Multi-Architecture Native Backend Plugin Boundary.
 
 //! Architecture-aware native backend selection, dynamic library resolution, and
-//! capability discovery for `lib1cat_<arch>.so` plugins (`sm70`, `sm80`, `sm89`, `sm90`).
+//! capability discovery for `lib1cat_<arch>.so` plugins (`sm70`, `sm75`, `sm80`, `sm86`, `sm89`, `sm90`).
 
 use std::fmt;
 use std::path::{Path, PathBuf};
@@ -16,6 +16,8 @@ use serde::{Deserialize, Serialize};
 pub enum ArchBackend {
     /// NVIDIA Volta (`sm_70`, e.g., V100).
     Sm70,
+    /// NVIDIA Turing (`sm_75`, e.g., RTX 2080 Ti / Quadro RTX 8000 / T4).
+    Sm75,
     /// NVIDIA Ampere datacenter (`sm_80`, e.g., A100).
     Sm80,
     /// NVIDIA Ampere workstation/GeForce (`sm_86`, e.g., RTX 3090 / A40 / A10).
@@ -34,6 +36,7 @@ impl ArchBackend {
     pub const fn from_compute_capability(major: i32, minor: i32) -> Option<Self> {
         match (major, minor) {
             (7, 0) => Some(Self::Sm70),
+            (7, 5) => Some(Self::Sm75),
             (8, 0) => Some(Self::Sm80),
             (8, 6) => Some(Self::Sm86),
             (8, 9) => Some(Self::Sm89),
@@ -47,6 +50,7 @@ impl ArchBackend {
     pub const fn arch_name(self) -> &'static str {
         match self {
             Self::Sm70 => "sm70",
+            Self::Sm75 => "sm75",
             Self::Sm80 => "sm80",
             Self::Sm86 => "sm86",
             Self::Sm89 => "sm89",
@@ -60,6 +64,7 @@ impl ArchBackend {
     pub const fn backend_lib_name(self) -> &'static str {
         match self {
             Self::Sm70 => "lib1cat_sm70.so",
+            Self::Sm75 => "lib1cat_sm75.so",
             Self::Sm80 => "lib1cat_sm80.so",
             Self::Sm86 => "lib1cat_sm86.so",
             Self::Sm89 => "lib1cat_sm89.so",
@@ -73,6 +78,7 @@ impl ArchBackend {
     pub const fn min_sm(self) -> u32 {
         match self {
             Self::Sm70 => 70,
+            Self::Sm75 => 75,
             Self::Sm80 => 80,
             Self::Sm86 => 86,
             Self::Sm89 => 89,
@@ -86,6 +92,7 @@ impl ArchBackend {
     pub const fn upper_arch_name(self) -> &'static str {
         match self {
             Self::Sm70 => "SM70",
+            Self::Sm75 => "SM75",
             Self::Sm80 => "SM80",
             Self::Sm86 => "SM86",
             Self::Sm89 => "SM89",
@@ -97,7 +104,7 @@ impl ArchBackend {
     /// Whether this CUDA backend has a first-class native AOT plugin in this build.
     #[inline]
     pub const fn is_native_cuda(self) -> bool {
-        matches!(self, Self::Sm70 | Self::Sm80 | Self::Sm86)
+        matches!(self, Self::Sm70 | Self::Sm75 | Self::Sm80 | Self::Sm86)
     }
 
     /// Per-architecture library directory override environment variable, if any.
@@ -105,6 +112,7 @@ impl ArchBackend {
     pub const fn lib_dir_env_var(self) -> Option<&'static str> {
         match self {
             Self::Sm70 => Some("ONECAT_SM70_LIB_DIR"),
+            Self::Sm75 => Some("ONECAT_SM75_LIB_DIR"),
             Self::Sm80 => Some("ONECAT_SM80_LIB_DIR"),
             Self::Sm86 => Some("ONECAT_SM86_LIB_DIR"),
             Self::Gaudi2 => Some("ONECAT_GAUDI2_LIB_DIR"),
@@ -117,6 +125,7 @@ impl ArchBackend {
     pub const fn max_shared_bytes(self) -> u64 {
         match self {
             Self::Sm70 => 96 * 1024,
+            Self::Sm75 => 64 * 1024,
             Self::Sm80 => 164 * 1024,
             Self::Sm86 => 99 * 1024,
             Self::Sm89 => 99 * 1024,
@@ -130,6 +139,7 @@ impl ArchBackend {
     pub const fn max_sm(self) -> u32 {
         match self {
             Self::Sm70 => 70,
+            Self::Sm75 => 75,
             Self::Sm80 => 80,
             Self::Sm86 => 86,
             Self::Sm89 => 89,
@@ -195,7 +205,7 @@ impl BackendCapabilities {
     #[inline]
     pub const fn baseline_for_arch(arch: ArchBackend) -> Self {
         let bits = match arch {
-            ArchBackend::Sm70 => {
+            ArchBackend::Sm70 | ArchBackend::Sm75 => {
                 Self::WMMA_FP16
                     | Self::NVLINK_P2P_LL
                     | Self::FP8_EMULATED
@@ -397,7 +407,10 @@ mod tests {
             Some(ArchBackend::Sm90)
         );
         assert_eq!(ArchBackend::from_compute_capability(6, 1), None);
-        assert_eq!(ArchBackend::from_compute_capability(7, 5), None);
+        assert_eq!(
+            ArchBackend::from_compute_capability(7, 5),
+            Some(ArchBackend::Sm75)
+        );
     }
 
     #[test]
@@ -406,6 +419,11 @@ mod tests {
         assert_eq!(ArchBackend::Sm70.backend_lib_name(), "lib1cat_sm70.so");
         assert_eq!(ArchBackend::Sm70.min_sm(), 70);
         assert_eq!(ArchBackend::Sm70.max_sm(), 70);
+
+        assert_eq!(ArchBackend::Sm75.arch_name(), "sm75");
+        assert_eq!(ArchBackend::Sm75.backend_lib_name(), "lib1cat_sm75.so");
+        assert_eq!(ArchBackend::Sm75.min_sm(), 75);
+        assert_eq!(ArchBackend::Sm75.max_sm(), 75);
 
         assert_eq!(ArchBackend::Sm80.backend_lib_name(), "lib1cat_sm80.so");
         assert_eq!(ArchBackend::Sm86.backend_lib_name(), "lib1cat_sm86.so");

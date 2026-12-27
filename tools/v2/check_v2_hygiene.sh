@@ -95,6 +95,7 @@ check_source() {
   local root="$1"
   local core="$root/csrc/core"
   local sm70="$root/csrc/sm70"
+  local sm75="$root/csrc/sm75"
   local sm80="$root/csrc/sm80"
   local sm86="$root/csrc/sm86"
   local hdr_dir="$core/include/onecat"
@@ -102,7 +103,7 @@ check_source() {
 
   local csrc_trees=()
   local kernel_trees=()
-  for t in "$core" "$sm70" "$sm80" "$sm86"; do
+  for t in "$core" "$sm70" "$sm75" "$sm80" "$sm86"; do
     if [ -d "$t" ]; then
       csrc_trees+=("$t")
       if [ -d "$t/kernels" ]; then
@@ -121,13 +122,13 @@ check_source() {
     fi
   fi
 
-  # 2. All csrc/{core,sm70,sm80,sm86}/ trees must contain ZERO Torch / ATen / c10 / Python includes.
+  # 2. All csrc/{core,sm70,sm75,sm80,sm86}/ trees must contain ZERO Torch / ATen / c10 / Python includes.
   if [ "${#csrc_trees[@]}" -gt 0 ]; then
     if grep -rnE '#include\s*[<"](torch|ATen|c10|Python|pybind)' "${csrc_trees[@]}" >/dev/null 2>&1; then
       err "csrc/ contains forbidden Torch/Python includes:"
       grep -rnE '#include\s*[<"](torch|ATen|c10|Python|pybind)' "${csrc_trees[@]}" >&2
     else
-      ok "csrc/{core,sm70,sm80,sm86}/ has ZERO Torch / ATen / c10 / Python includes"
+      ok "csrc/{core,sm70,sm75,sm80,sm86}/ has ZERO Torch / ATen / c10 / Python includes"
     fi
   fi
 
@@ -345,7 +346,7 @@ check_source() {
 
   # 10. Anti-monolith CUDA kernel/comm file LOC cap (<= 1500 LOC).
   local cuda_cap_dirs=("${kernel_trees[@]}")
-  for ct in "$core/comm" "$sm70/comm" "$sm80/comm" "$sm86/comm"; do
+  for ct in "$core/comm" "$sm70/comm" "$sm75/comm" "$sm80/comm" "$sm86/comm"; do
     [ -d "$ct" ] && cuda_cap_dirs+=("$ct")
   done
   local big_cu=""
@@ -632,42 +633,57 @@ check_source() {
   fi
 
   # 21. Multi-arch backend orthogonality:
-  #     - csrc/sm70/ must NEVER contain SM80/SM86 macros or references.
-  #     - csrc/sm80/ must NEVER include/reference ../sm70/ or ../sm86/ or Volta m8n8k4 PTX.
-  #     - csrc/sm86/ must NEVER include/reference ../sm70/ or ../sm80/ or Volta m8n8k4 PTX.
+  #     - csrc/sm70/ must NEVER contain SM75/SM80/SM86 macros or references.
+  #     - csrc/sm75/ must NEVER include/reference ../sm70/sm80/sm86, Volta m8n8k4, or Ampere cp.async/m16n8k16.
+  #     - csrc/sm80/ must NEVER include/reference ../sm70/sm75/sm86 or Volta m8n8k4 PTX.
+  #     - csrc/sm86/ must NEVER include/reference ../sm70/sm75/sm80 or Volta m8n8k4 PTX.
   #     - csrc/core/ must NEVER contain Volta m8n8k4 PTX or #include arch headers.
-  #     - Upper Rust crates (models/engine/serve/kv/weights/vision) must NEVER hardcode SM80/SM86 features/branches.
+  #     - Upper Rust crates (models/engine/serve/kv/weights/vision) must NEVER hardcode arch features/branches.
   local ortho_fail=0
   if [ -d "$sm70" ]; then
     local sm70_leak
     sm70_leak="$(grep -rnE 'ONECAT_EXPERIMENTAL_SM86|ONECAT_SM86|lib1cat_sm86|\bsm86\b|\bSM86\b|ONECAT_SM80|lib1cat_sm80|\bsm80\b|\bSM80\b' "$sm70" 2>/dev/null || true)"
+    local sm70_sm75_leak
+    sm70_sm75_leak="$(grep -rnE 'ONECAT_SM75|csrc/sm75|\.\./sm75|lib1cat_sm75|\bsm75\b|\bSM75\b' "$sm70" 2>/dev/null | grep -vE '^[^:]+:[0-9]+:[[:space:]]*//' || true)"
+    if [ -n "$sm70_sm75_leak" ]; then
+      sm70_leak="${sm70_leak:+${sm70_leak}"$'\n'"}${sm70_sm75_leak}"
+    fi
     if [ -n "$sm70_leak" ]; then
-      err "Gate 21: SM80/SM86 macro/reference leaked into csrc/sm70/:"
+      err "Gate 21: SM75/SM80/SM86 macro/reference leaked into csrc/sm70/:"
       echo "$sm70_leak" >&2
+      ortho_fail=1
+    fi
+  fi
+  if [ -d "$sm75" ]; then
+    local sm75_leak
+    sm75_leak="$(grep -rnE '\.\./sm70|csrc/sm70|\.\./sm80|csrc/sm80|\.\./sm86|csrc/sm86|m8n8k4|ONECAT_SM70_MMA|cp\.async|m16n8k16' "$sm75" 2>/dev/null || true)"
+    if [ -n "$sm75_leak" ]; then
+      err "Gate 21: csrc/sm75/ references sibling arch or non-Turing Volta/Ampere PTX:"
+      echo "$sm75_leak" >&2
       ortho_fail=1
     fi
   fi
   if [ -d "$sm80" ]; then
     local sm80_leak
-    sm80_leak="$(grep -rnE '\.\./sm70|csrc/sm70|\.\./sm86|csrc/sm86|m8n8k4|ONECAT_SM70_MMA' "$sm80" 2>/dev/null || true)"
+    sm80_leak="$(grep -rnE '\.\./sm70|csrc/sm70|\.\./sm75|csrc/sm75|\.\./sm86|csrc/sm86|m8n8k4|ONECAT_SM70_MMA' "$sm80" 2>/dev/null || true)"
     if [ -n "$sm80_leak" ]; then
-      err "Gate 21: csrc/sm80/ references csrc/sm70/sm86 or Volta m8n8k4 PTX:"
+      err "Gate 21: csrc/sm80/ references csrc/sm70/sm75/sm86 or Volta m8n8k4 PTX:"
       echo "$sm80_leak" >&2
       ortho_fail=1
     fi
   fi
   if [ -d "$sm86" ]; then
     local sm86_leak
-    sm86_leak="$(grep -rnE '\.\./sm70|csrc/sm70|\.\./sm80|csrc/sm80|m8n8k4|ONECAT_SM70_MMA' "$sm86" 2>/dev/null || true)"
+    sm86_leak="$(grep -rnE '\.\./sm70|csrc/sm70|\.\./sm75|csrc/sm75|\.\./sm80|csrc/sm80|m8n8k4|ONECAT_SM70_MMA' "$sm86" 2>/dev/null || true)"
     if [ -n "$sm86_leak" ]; then
-      err "Gate 21: csrc/sm86/ references csrc/sm70/sm80 or Volta m8n8k4 PTX:"
+      err "Gate 21: csrc/sm86/ references csrc/sm70/sm75/sm80 or Volta m8n8k4 PTX:"
       echo "$sm86_leak" >&2
       ortho_fail=1
     fi
   fi
   if [ -d "$core" ]; then
     local core_leak
-    core_leak="$(grep -rnE 'm8n8k4|ONECAT_SM70_MMA|#include.*sm(70|80|86)' "$core" 2>/dev/null || true)"
+    core_leak="$(grep -rnE 'm8n8k4|ONECAT_SM70_MMA|#include.*sm(70|75|80|86)' "$core" 2>/dev/null || true)"
     if [ -n "$core_leak" ]; then
       err "Gate 21: csrc/core/ contains Volta m8n8k4 PTX or arch header include:"
       echo "$core_leak" >&2
@@ -678,7 +694,7 @@ check_source() {
   for c in onecat-models onecat-engine onecat-serve onecat-kv onecat-weights onecat-vision; do
     if [ -d "$root/crates/$c/src" ]; then
       local h
-      h="$(grep -rnE 'feature[[:space:]]*=[[:space:]]*"[^"]*sm(80|86)|EXPERIMENTAL_SM(80|86)|SM(80|86)_MARLIN' "$root/crates/$c/src" --include='*.rs' 2>/dev/null || true)"
+      h="$(grep -rnE 'feature[[:space:]]*=[[:space:]]*"[^"]*sm(75|80|86)|EXPERIMENTAL_SM(75|80|86)|SM(75|80|86)_MARLIN' "$root/crates/$c/src" --include='*.rs' 2>/dev/null || true)"
       [ -n "$h" ] && rust_arch_hits="${rust_arch_hits}${h}"$'\n'
     fi
   done
@@ -688,7 +704,7 @@ check_source() {
     ortho_fail=1
   fi
   if [ "$ortho_fail" -eq 0 ]; then
-    ok "Gate 21: Multi-arch backend orthogonality clean (csrc/core, csrc/sm70, csrc/sm80, csrc/sm86, upper crates)"
+    ok "Gate 21: Multi-arch backend orthogonality clean (csrc/core, csrc/sm70, csrc/sm75, csrc/sm80, csrc/sm86, upper crates)"
   fi
 }
 

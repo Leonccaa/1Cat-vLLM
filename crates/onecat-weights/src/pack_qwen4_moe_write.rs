@@ -182,6 +182,107 @@ pub(crate) fn write_moe_payload_for_rank(
             }
             Ok(())
         }
+        PreparedMoePayload::Wna16 {
+            canon_prefix,
+            dims: d,
+            chunks,
+        } => {
+            for is_w13 in [true, false] {
+                let (qw_name, qw_shape, qw_nb, sc_name, qz_name, sc_shape, sc_nb) = if is_w13 {
+                    let sc_sh = if d.use_qpn {
+                        vec![
+                            d.num_experts as i64,
+                            d.ng13 as i64,
+                            (2 * d.inter_local) as i64,
+                        ]
+                    } else {
+                        vec![
+                            d.num_experts as i64,
+                            (2 * d.inter_local) as i64,
+                            d.ng13 as i64,
+                        ]
+                    };
+                    (
+                        format!("{canon_prefix}.experts.w13.qweight"),
+                        vec![
+                            d.num_experts as i64,
+                            (2 * d.inter_local) as i64,
+                            d.hidden_size as i64,
+                        ],
+                        d.w13_qw_nbytes,
+                        format!("{canon_prefix}.experts.w13.scales"),
+                        format!("{canon_prefix}.experts.w13.qzeros"),
+                        sc_sh,
+                        d.w13_sc_nbytes,
+                    )
+                } else {
+                    let sc_sh = if d.use_qpn {
+                        vec![d.num_experts as i64, d.ng2 as i64, d.hidden_size as i64]
+                    } else {
+                        vec![d.num_experts as i64, d.hidden_size as i64, d.ng2 as i64]
+                    };
+                    (
+                        format!("{canon_prefix}.experts.w2.qweight"),
+                        vec![
+                            d.num_experts as i64,
+                            d.hidden_size as i64,
+                            d.inter_local as i64,
+                        ],
+                        d.w2_qw_nbytes,
+                        format!("{canon_prefix}.experts.w2.scales"),
+                        format!("{canon_prefix}.experts.w2.qzeros"),
+                        sc_sh,
+                        d.w2_sc_nbytes,
+                    )
+                };
+                w.begin_streamed_tensor(
+                    qw_name, "int4_awq", d.layout, qw_shape, qw_nb, false, 1.0, false,
+                )?;
+                for chunk in chunks {
+                    w.write_streamed_chunk(if is_w13 {
+                        &chunk.w13_qw[r]
+                    } else {
+                        &chunk.w2_qw[r]
+                    })?;
+                }
+                w.end_streamed_tensor()?;
+                w.begin_streamed_tensor(
+                    sc_name,
+                    "fp16",
+                    d.layout,
+                    sc_shape.clone(),
+                    sc_nb,
+                    false,
+                    1.0,
+                    false,
+                )?;
+                for chunk in chunks {
+                    w.write_streamed_chunk(if is_w13 {
+                        &chunk.w13_sc[r]
+                    } else {
+                        &chunk.w2_sc[r]
+                    })?;
+                }
+                w.end_streamed_tensor()?;
+                if d.has_zp {
+                    w.begin_streamed_tensor(
+                        qz_name, "fp16", d.layout, sc_shape, sc_nb, false, 1.0, false,
+                    )?;
+                    for chunk in chunks {
+                        let qz_vec = if is_w13 {
+                            chunk.w13_qz.as_ref()
+                        } else {
+                            chunk.w2_qz.as_ref()
+                        };
+                        if let Some(qz) = qz_vec {
+                            w.write_streamed_chunk(&qz[r])?;
+                        }
+                    }
+                    w.end_streamed_tensor()?;
+                }
+            }
+            Ok(())
+        }
         PreparedMoePayload::DenseExperts { canon_prefix, data } => {
             let w13 = &data.w13_per_rank[r];
             let w2 = &data.w2_per_rank[r];

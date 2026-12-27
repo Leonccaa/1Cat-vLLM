@@ -564,43 +564,80 @@ __global__ __launch_bounds__(kAttnResThreads, 2) void attn_res_stack_mix_kernel(
       out_f32[d] = acc;
     }
   } else {
-    // Pass 2: RMS of the weighted sum.
-    float out_sq = 0.0f;
-    for (int32_t d = tid; d < hidden_size; d += kAttnResThreads) {
-      float acc = 0.0f;
-      for (int32_t n = 0; n < num_stack; ++n) {
-        const float x =
-            __half2float(stack[n * stack_block_stride + row_off + d]);
-        acc = fmaf(s_probs[n], x, acc);
-      }
-      float x_last = __half2float(last[row_off + d]);
-      if (addend != nullptr) {
-        x_last += __half2float(addend[row_off + d]);
-      }
-      acc = fmaf(s_probs[num_stack], x_last, acc);
-      out_sq = fmaf(acc, acc, out_sq);
-    }
-    const float total_out_sq = block_reduce_sum<kAttnResWarps>(out_sq, s_warp);
-    const float out_rstd = rsqrtf(fmaf(total_out_sq, inv_h, norm_eps));
-
-    // Pass 3: normalize and write FP16.
     const half* nw_row =
         norm_weight + static_cast<int64_t>(q_idx) * hidden_size;
     auto* out_f16 = static_cast<half*>(output) + out_row_off;
-    for (int32_t d = tid; d < hidden_size; d += kAttnResThreads) {
-      float acc = 0.0f;
-      for (int32_t n = 0; n < num_stack; ++n) {
-        const float x =
-            __half2float(stack[n * stack_block_stride + row_off + d]);
-        acc = fmaf(s_probs[n], x, acc);
+    if (hidden_size <= 10 * kAttnResThreads) {
+      // Single-pass register cache (eliminates redundant Pass 3 DRAM reads).
+      float acc_cache[10];
+      float out_sq = 0.0f;
+#pragma unroll
+      for (int i = 0; i < 10; ++i) {
+        const int32_t d = tid + i * kAttnResThreads;
+        if (d < hidden_size) {
+          float acc = 0.0f;
+          for (int32_t n = 0; n < num_stack; ++n) {
+            const float x =
+                __half2float(__ldg(stack + n * stack_block_stride + row_off + d));
+            acc = fmaf(s_probs[n], x, acc);
+          }
+          float x_last = __half2float(__ldg(last + row_off + d));
+          if (addend != nullptr) {
+            x_last += __half2float(__ldg(addend + row_off + d));
+          }
+          acc = fmaf(s_probs[num_stack], x_last, acc);
+          acc_cache[i] = acc;
+          out_sq = fmaf(acc, acc, out_sq);
+        } else {
+          acc_cache[i] = 0.0f;
+        }
       }
-      float x_last = __half2float(last[row_off + d]);
-      if (addend != nullptr) {
-        x_last += __half2float(addend[row_off + d]);
+      const float total_out_sq = block_reduce_sum<kAttnResWarps>(out_sq, s_warp);
+      const float out_rstd = rsqrtf(fmaf(total_out_sq, inv_h, norm_eps));
+#pragma unroll
+      for (int i = 0; i < 10; ++i) {
+        const int32_t d = tid + i * kAttnResThreads;
+        if (d < hidden_size) {
+          out_f16[d] = __float2half_rn((acc_cache[i] * out_rstd) *
+                                       __half2float(__ldg(nw_row + d)));
+        }
       }
-      acc = fmaf(s_probs[num_stack], x_last, acc);
-      out_f16[d] =
-          __float2half_rn((acc * out_rstd) * __half2float(nw_row[d]));
+    } else {
+      // Pass 2: RMS of the weighted sum.
+      float out_sq = 0.0f;
+      for (int32_t d = tid; d < hidden_size; d += kAttnResThreads) {
+        float acc = 0.0f;
+        for (int32_t n = 0; n < num_stack; ++n) {
+          const float x =
+              __half2float(stack[n * stack_block_stride + row_off + d]);
+          acc = fmaf(s_probs[n], x, acc);
+        }
+        float x_last = __half2float(last[row_off + d]);
+        if (addend != nullptr) {
+          x_last += __half2float(addend[row_off + d]);
+        }
+        acc = fmaf(s_probs[num_stack], x_last, acc);
+        out_sq = fmaf(acc, acc, out_sq);
+      }
+      const float total_out_sq = block_reduce_sum<kAttnResWarps>(out_sq, s_warp);
+      const float out_rstd = rsqrtf(fmaf(total_out_sq, inv_h, norm_eps));
+
+      // Pass 3: normalize and write FP16.
+      for (int32_t d = tid; d < hidden_size; d += kAttnResThreads) {
+        float acc = 0.0f;
+        for (int32_t n = 0; n < num_stack; ++n) {
+          const float x =
+              __half2float(stack[n * stack_block_stride + row_off + d]);
+          acc = fmaf(s_probs[n], x, acc);
+        }
+        float x_last = __half2float(last[row_off + d]);
+        if (addend != nullptr) {
+          x_last += __half2float(addend[row_off + d]);
+        }
+        acc = fmaf(s_probs[num_stack], x_last, acc);
+        out_f16[d] =
+            __float2half_rn((acc * out_rstd) * __half2float(nw_row[d]));
+      }
     }
   }
 }
@@ -627,26 +664,117 @@ __global__ __launch_bounds__(kAttnResThreads, 2) void loop_ctrl_pair_norm_kernel
   const float* m_row =
       msg_fp32 + (static_cast<int64_t>(s) * num_tokens + tok) * hidden_size;
 
-  float d_sq = 0.0f;
-  float m_sq = 0.0f;
-  for (int32_t d = tid; d < hidden_size; d += kAttnResThreads) {
-    const float dv = d_row[d];
-    const float mv = m_row[d];
-    d_sq += dv * dv;
-    m_sq += mv * mv;
-  }
   const float inv_h = 1.0f / static_cast<float>(hidden_size);
-  const float d_rstd =
-      rsqrtf(block_reduce_sum<kAttnResWarps>(d_sq, s_warp) * inv_h + eps);
-  const float m_rstd =
-      rsqrtf(block_reduce_sum<kAttnResWarps>(m_sq, s_warp) * inv_h + eps);
-
   half* out_row =
       out_fp16 +
       (static_cast<int64_t>(s) * num_tokens + tok) * (2LL * hidden_size);
-  for (int32_t d = tid; d < hidden_size; d += kAttnResThreads) {
-    out_row[d] = __float2half_rn(d_row[d] * d_rstd);
-    out_row[hidden_size + d] = __float2half_rn(m_row[d] * m_rstd);
+  if (hidden_size <= 10 * kAttnResThreads) {
+    float d_cache[10];
+    float m_cache[10];
+    float d_sq = 0.0f;
+    float m_sq = 0.0f;
+#pragma unroll
+    for (int i = 0; i < 10; ++i) {
+      const int32_t d = tid + i * kAttnResThreads;
+      if (d < hidden_size) {
+        const float dv = __ldg(d_row + d);
+        const float mv = __ldg(m_row + d);
+        d_cache[i] = dv;
+        m_cache[i] = mv;
+        d_sq += dv * dv;
+        m_sq += mv * mv;
+      } else {
+        d_cache[i] = 0.0f;
+        m_cache[i] = 0.0f;
+      }
+    }
+    const float d_rstd =
+        rsqrtf(block_reduce_sum<kAttnResWarps>(d_sq, s_warp) * inv_h + eps);
+    const float m_rstd =
+        rsqrtf(block_reduce_sum<kAttnResWarps>(m_sq, s_warp) * inv_h + eps);
+#pragma unroll
+    for (int i = 0; i < 10; ++i) {
+      const int32_t d = tid + i * kAttnResThreads;
+      if (d < hidden_size) {
+        out_row[d] = __float2half_rn(d_cache[i] * d_rstd);
+        out_row[hidden_size + d] = __float2half_rn(m_cache[i] * m_rstd);
+      }
+    }
+  } else {
+    float d_sq = 0.0f;
+    float m_sq = 0.0f;
+    for (int32_t d = tid; d < hidden_size; d += kAttnResThreads) {
+      const float dv = d_row[d];
+      const float mv = m_row[d];
+      d_sq += dv * dv;
+      m_sq += mv * mv;
+    }
+    const float d_rstd =
+        rsqrtf(block_reduce_sum<kAttnResWarps>(d_sq, s_warp) * inv_h + eps);
+    const float m_rstd =
+        rsqrtf(block_reduce_sum<kAttnResWarps>(m_sq, s_warp) * inv_h + eps);
+    for (int32_t d = tid; d < hidden_size; d += kAttnResThreads) {
+      out_row[d] = __float2half_rn(d_row[d] * d_rstd);
+      out_row[hidden_size + d] = __float2half_rn(m_row[d] * m_rstd);
+    }
+  }
+}
+
+// Single-pass register-cached variant (eliminates 2nd DRAM read + 2x tanhf
+// while keeping bit-exact unfused IEEE-754 arithmetic for H <= kMaxItems*256).
+template <int kMaxItems>
+__global__ __launch_bounds__(kAttnResThreads, 2)
+void loop_ctrl_blend_norm_reg_kernel(
+    const float* __restrict__ dest_fp32, const float* __restrict__ msg_fp32,
+    const float* __restrict__ gain_forget_fp32,
+    const half* __restrict__ norm_weight, half* __restrict__ out_fp16,
+    int32_t num_streams, int32_t num_dest_streams, int32_t num_norm_streams,
+    int32_t num_tokens, int32_t hidden_size, float norm_eps) {
+  const int32_t tok = static_cast<int32_t>(blockIdx.x);
+  const int32_t s = static_cast<int32_t>(blockIdx.y);
+  const int32_t tid = threadIdx.x;
+  if (s >= num_streams || tok >= num_tokens) return;
+
+  __shared__ float s_warp[kAttnResWarps];
+  const int32_t ds = (num_dest_streams == 1) ? 0 : s;
+  const int32_t ns = (num_norm_streams == 1) ? 0 : s;
+  const int64_t row = static_cast<int64_t>(s) * num_tokens + tok;
+  const float* d_row =
+      dest_fp32 + (static_cast<int64_t>(ds) * num_tokens + tok) * hidden_size;
+  const float* m_row = msg_fp32 + row * hidden_size;
+  const float* gf_row = gain_forget_fp32 + row * (2LL * hidden_size);
+  const half* nw_row = norm_weight + static_cast<int64_t>(ns) * hidden_size;
+
+  float x_cache[kMaxItems];
+  float sum_sq = 0.0f;
+#pragma unroll
+  for (int i = 0; i < kMaxItems; ++i) {
+    const int32_t d = tid + i * kAttnResThreads;
+    if (d < hidden_size) {
+      const float gain = tanhf(__ldg(gf_row + d));
+      const float forget = tanhf(__ldg(gf_row + hidden_size + d));
+      const float x = __fadd_rn(
+          __fmul_rn(__fsub_rn(1.0f, forget), __ldg(d_row + d)),
+          __fmul_rn(gain, __ldg(m_row + d)));
+      x_cache[i] = x;
+      sum_sq += x * x;
+    } else {
+      x_cache[i] = 0.0f;
+    }
+  }
+  const float inv_h = 1.0f / static_cast<float>(hidden_size);
+  const float rstd =
+      rsqrtf(block_reduce_sum<kAttnResWarps>(sum_sq, s_warp) * inv_h +
+             norm_eps);
+
+  half* out_row = out_fp16 + row * hidden_size;
+#pragma unroll
+  for (int i = 0; i < kMaxItems; ++i) {
+    const int32_t d = tid + i * kAttnResThreads;
+    if (d < hidden_size) {
+      const float y = (x_cache[i] * rstd) * __half2float(__ldg(nw_row + d));
+      out_row[d] = __float2half_rn(y);
+    }
   }
 }
 
@@ -1096,12 +1224,28 @@ OnecatStatus onecat_loop_controller_blend_norm(
   const cudaStream_t cu_stream = onecat::detail::unwrap_stream(stream);
   const dim3 grid(static_cast<uint32_t>(desc->num_tokens),
                   static_cast<uint32_t>(desc->num_streams));
-  loop_ctrl_blend_norm_kernel<<<grid, kAttnResThreads, 0, cu_stream>>>(
-      desc->dest_fp32, desc->msg_fp32, desc->gain_forget_fp32,
-      static_cast<const half*>(desc->norm_weight),
-      static_cast<half*>(desc->output_fp16), desc->num_streams,
-      desc->num_dest_streams, desc->num_norm_streams, desc->num_tokens,
-      desc->hidden_size, desc->norm_eps);
+  if (desc->hidden_size <= 10 * kAttnResThreads) {
+    loop_ctrl_blend_norm_reg_kernel<10><<<grid, kAttnResThreads, 0, cu_stream>>>(
+        desc->dest_fp32, desc->msg_fp32, desc->gain_forget_fp32,
+        static_cast<const half*>(desc->norm_weight),
+        static_cast<half*>(desc->output_fp16), desc->num_streams,
+        desc->num_dest_streams, desc->num_norm_streams, desc->num_tokens,
+        desc->hidden_size, desc->norm_eps);
+  } else if (desc->hidden_size <= 16 * kAttnResThreads) {
+    loop_ctrl_blend_norm_reg_kernel<16><<<grid, kAttnResThreads, 0, cu_stream>>>(
+        desc->dest_fp32, desc->msg_fp32, desc->gain_forget_fp32,
+        static_cast<const half*>(desc->norm_weight),
+        static_cast<half*>(desc->output_fp16), desc->num_streams,
+        desc->num_dest_streams, desc->num_norm_streams, desc->num_tokens,
+        desc->hidden_size, desc->norm_eps);
+  } else {
+    loop_ctrl_blend_norm_kernel<<<grid, kAttnResThreads, 0, cu_stream>>>(
+        desc->dest_fp32, desc->msg_fp32, desc->gain_forget_fp32,
+        static_cast<const half*>(desc->norm_weight),
+        static_cast<half*>(desc->output_fp16), desc->num_streams,
+        desc->num_dest_streams, desc->num_norm_streams, desc->num_tokens,
+        desc->hidden_size, desc->norm_eps);
+  }
   return check_kernel_launch("loop_ctrl_blend_norm_kernel");
 }
 
