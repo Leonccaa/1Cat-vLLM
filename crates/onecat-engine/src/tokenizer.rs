@@ -529,6 +529,24 @@ impl OnecatTokenizer {
             .then(|| added.into_iter().map(|(id, a)| (a.content, id)).collect())
     }
 
+    /// Every token added on top of the vocabulary as `(text, special)`, `special` marking those
+    /// the tokenizer declares as control tokens. Tekken's unused `<SPECIAL_n>` slots are left out.
+    pub fn added_tokens(&self) -> Vec<(String, bool)> {
+        match self {
+            Self::HuggingFace(t) => t
+                .get_added_tokens_decoder()
+                .into_values()
+                .map(|a| (a.content, a.special))
+                .collect(),
+            Self::Tekken(t) => t
+                .special_tokens
+                .iter()
+                .filter(|st| !st.is_placeholder)
+                .map(|st| (st.token_str.clone(), true))
+                .collect(),
+        }
+    }
+
     pub fn is_tekken(&self) -> bool {
         matches!(self, Self::Tekken(_))
     }

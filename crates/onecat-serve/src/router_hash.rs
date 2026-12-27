@@ -203,7 +203,10 @@ pub fn load_router_tokenizer(path: &Path) -> Result<Arc<Tokenizer>> {
 
 /// Loads the model's [`ChatTemplateRenderer`] when `path` is (or resides inside) a model
 /// directory containing `tokenizer_config.json`, `chat_template.jinja`, or `config.json`.
-pub fn load_router_chat_renderer(path: &Path) -> Result<Option<Arc<ChatTemplateRenderer>>, String> {
+pub fn load_router_chat_renderer(
+    path: &Path,
+    added_tokens: &[(String, bool)],
+) -> Result<Option<Arc<ChatTemplateRenderer>>, String> {
     let Some(dir) = (if path.is_dir() {
         Some(path)
     } else {
@@ -219,7 +222,8 @@ pub fn load_router_chat_renderer(path: &Path) -> Result<Option<Arc<ChatTemplateR
     }
     let arch_hint = read_model_arch_hint(dir);
     let served_hint = dir.file_name().and_then(|s| s.to_str()).unwrap_or_default();
-    let renderer = ChatTemplateRenderer::from_model_paths(dir, dir, &arch_hint, served_hint)?;
+    let renderer =
+        ChatTemplateRenderer::from_model_paths(dir, dir, &arch_hint, served_hint, added_tokens)?;
     Ok(Some(Arc::new(renderer)))
 }
 

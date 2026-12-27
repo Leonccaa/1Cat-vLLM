@@ -26,6 +26,7 @@ pub(crate) use self::effort::turns_thinking_off;
 use self::load::load_hf_template_config;
 use self::mistral_chat::{is_mistral_ident, render_mistral5_chat};
 use self::muse_glimmer_chat::render_muse_glimmer_chat;
+use crate::control_tokens::ControlTokens;
 use crate::parsers::muse_glimmer::is_muse_glimmer_ident;
 use crate::text_scan::find_last;
 
@@ -223,6 +224,7 @@ pub struct ChatTemplateRenderer {
     /// The thinking-off efforts a checkpoint's template knows; `None` for the built-in ones,
     /// which take them all.
     known_off_efforts: Option<HashSet<String>>,
+    control_tokens: ControlTokens,
     fallback_family: TemplateFamily,
     bos_token: String,
     eos_token: String,
@@ -239,6 +241,7 @@ impl ChatTemplateRenderer {
         pack_dir: &Path,
         model_family: &str,
         served_name: &str,
+        added_tokens: &[(String, bool)],
     ) -> Result<Self, String> {
         let fallback_family = TemplateFamily::detect(model_family, served_name);
         let loaded = match load_hf_template_config(model_path)? {
@@ -246,10 +249,18 @@ impl ChatTemplateRenderer {
             None => load_hf_template_config(pack_dir)?,
         };
 
-        match loaded {
+        let renderer = match loaded {
             Some(cfg) => Self::build(cfg.template, cfg.bos_token, cfg.eos_token, fallback_family),
             None => Self::build(None, String::new(), String::new(), fallback_family),
-        }
+        }?;
+        Ok(renderer.with_added_tokens(added_tokens))
+    }
+
+    /// Keeps the control tokens among a tokenizer's added tokens (`OnecatTokenizer::added_tokens`)
+    /// in user and tool text ordinary text.
+    pub fn with_added_tokens(mut self, added_tokens: &[(String, bool)]) -> Self {
+        self.control_tokens = ControlTokens::new(added_tokens);
+        self
     }
 
     /// Creates a renderer from an explicit Jinja2 template string (useful for tests & overrides).
@@ -297,6 +308,7 @@ impl ChatTemplateRenderer {
             hf_template,
             hf_uses_tool_call_id,
             known_off_efforts,
+            control_tokens: ControlTokens::default(),
             fallback_family,
             bos_token,
             eos_token,
@@ -330,8 +342,7 @@ impl ChatTemplateRenderer {
                 }
             })
             .sum();
-        let has_user_ctrl =
-            crate::vision_input::vision_expand::has_user_control_tokens(raw_messages);
+        let has_user_ctrl = self.control_tokens.found_in(raw_messages);
         let escaped_msgs_buf;
         let escaped_tools_buf;
         let escaped_extra_buf;
@@ -343,7 +354,7 @@ impl ChatTemplateRenderer {
                 raw_messages.to_vec()
             };
             if has_user_ctrl {
-                crate::vision_input::vision_expand::escape_user_control_tokens_in_place(&mut msgs);
+                self.control_tokens.escape_in_place(&mut msgs);
             }
             escaped_msgs_buf = msgs;
             if image_count > 0 {

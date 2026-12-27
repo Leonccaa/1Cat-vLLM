@@ -28,15 +28,15 @@ const MEDIA_ESC_VISION: &str = "\u{FDD0}I\u{FDD1}";
 const MEDIA_ESC_VIDEO: &str = "\u{FDD0}V\u{FDD1}";
 const MEDIA_ESC_AUDIO: &str = "\u{FDD0}A\u{FDD1}";
 
-const CTRL_ESC_PREFIX: char = '\u{FDD3}';
-const CTRL_ESC_LITERAL: &str = "\u{FDD3}\u{FDD5}";
-const CTRL_ESC_OPEN: &str = "\u{FDD3}\u{FDD6}";
-const CTRL_ESC_CLOSE: &str = "\u{FDD4}";
+pub(crate) const CTRL_ESC_PREFIX: char = '\u{FDD3}';
+pub(crate) const CTRL_ESC_LITERAL: &str = "\u{FDD3}\u{FDD5}";
+pub(crate) const CTRL_ESC_OPEN: &str = "\u{FDD3}\u{FDD6}";
+pub(crate) const CTRL_ESC_CLOSE: &str = "\u{FDD4}";
 
 /// Literal multimodal placeholder tokens that must never tokenize as raw image/video/audio
 /// special IDs when appearing in plain text (real spans are injected explicitly by
 /// `push_vision_span` / `push_pixtral_grid_span`).
-const MEDIA_SPECIAL_TOKENS: &[&str] = &[
+pub(crate) const MEDIA_SPECIAL_TOKENS: &[&str] = &[
     "<|vision_pad|>",
     "<|image_pad|>",
     "<|video_pad|>",
@@ -52,61 +52,6 @@ const MEDIA_SPECIAL_TOKENS: &[&str] = &[
     "[IMG_BREAK]",
     "[IMG_END]",
 ];
-
-/// Chat control tokens that must remain ordinary text when typed literally by a user or tool
-/// output, instead of splitting roles or terminating generation early.
-const USER_CONTROL_TOKENS: &[&str] = &[
-    "<|im_start|>",
-    "<|im_end|>",
-    "<|endoftext|>",
-    "<|eot|>",
-    "<|eom|>",
-    "<|turn>",
-    "<turn|>",
-    "<|channel>",
-    "<channel|>",
-    "<|end_message|>",
-    "<|message_model|>",
-    "[INST]",
-    "[/INST]",
-];
-
-pub(crate) fn has_user_control_tokens(messages: &[TemplateMessage]) -> bool {
-    messages.iter().any(|m| {
-        matches!(m.role.as_str(), "user" | "tool")
-            && (m.content.contains(CTRL_ESC_PREFIX)
-                || find_first(&m.content, USER_CONTROL_TOKENS).is_some())
-    })
-}
-
-pub(crate) fn escape_user_control_tokens_in_place(messages: &mut [TemplateMessage]) {
-    for msg in messages {
-        if !matches!(msg.role.as_str(), "user" | "tool") {
-            continue;
-        }
-        if !msg.content.contains(CTRL_ESC_PREFIX)
-            && find_first(&msg.content, USER_CONTROL_TOKENS).is_none()
-        {
-            continue;
-        }
-        let base = if msg.content.contains(CTRL_ESC_PREFIX) {
-            Cow::Owned(msg.content.replace(CTRL_ESC_PREFIX, CTRL_ESC_LITERAL))
-        } else {
-            Cow::Borrowed(msg.content.as_str())
-        };
-        let mut out = String::with_capacity(base.len() + 16);
-        let mut rest = base.as_ref();
-        while let Some((pos, tok)) = find_first(rest, USER_CONTROL_TOKENS) {
-            out.push_str(&rest[..pos]);
-            out.push_str(CTRL_ESC_OPEN);
-            out.push_str(tok);
-            out.push_str(CTRL_ESC_CLOSE);
-            rest = &rest[pos + tok.len()..];
-        }
-        out.push_str(rest);
-        msg.content = out;
-    }
-}
 
 fn encode_normal_without_media_specials<FN, FO>(
     text: &str,
@@ -741,8 +686,9 @@ mod tests {
             ChatTemplateRenderer, RenderOptions, TemplateFamily, TemplateMessage,
         };
 
-        let tmpl =
-            ChatTemplateRenderer::from_template_str(None, "", "", TemplateFamily::Qwen4).unwrap();
+        let tmpl = ChatTemplateRenderer::from_template_str(None, "", "", TemplateFamily::Qwen4)
+            .unwrap()
+            .with_added_tokens(&[("<|im_end|>".to_string(), true)]);
         let rendered = tmpl
             .render(
                 &[TemplateMessage::simple(

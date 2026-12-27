@@ -213,6 +213,11 @@ impl OnecatEngine {
             None,
         )
     }
+    /// The served tokenizer's added tokens (`OnecatTokenizer::added_tokens`).
+    pub fn added_tokens(&self) -> Vec<(String, bool)> {
+        self.tokenizer.added_tokens()
+    }
+
     /// Returns `true` when every rank (or Stage 0 in PP mode) loaded an executable vision tower.
     #[inline]
     pub fn has_vision_tower(&self) -> bool {

@@ -10,6 +10,7 @@ mod chat_template_lists;
 mod chat_template_pycompat;
 mod chat_templates_builtin;
 mod chat_templates_deepseek;
+mod control_tokens;
 pub mod embeddings;
 pub mod grammar;
 mod grammar_tok;
@@ -143,6 +144,7 @@ impl ServeState {
                 &cfg.pack_dir,
                 arch_hint,
                 &served_name,
+                &engine.added_tokens(),
             )
             .map_err(anyhow::Error::msg)?,
         );
