@@ -225,3 +225,46 @@ fn block_end_turn_delimiter_keeps_full_replay_block() {
     fork.extend_from_slice(&[30, 31, 32, 33, 34, 35, 36, 37, 38, 39]);
     assert_eq!(run_req_with_session(&mut sched, 2, fork, None, &tok), 5008);
 }
+
+#[test]
+fn tekken_inst_close_delimiter_enables_turn_boundary_checkpoint() {
+    const TEKKEN_EOS: i32 = 2;
+    const TEKKEN_INST_CLOSE: i32 = 4;
+
+    // 5006 tokens ending with `[/INST]` at index 5005, followed by a 3-token assistant header
+    // crossing the 5008 block edge -> total 5009, replay = 5008 -> checkpoint at 4992.
+    let mut prompt = vec![10i32; 5006];
+    prompt[5005] = TEKKEN_INST_CLOSE;
+    prompt.extend_from_slice(&[34, 35, 37]);
+    assert_eq!(
+        trailing_turn_boundary(&prompt, &[TEKKEN_EOS], 16, 0),
+        Some(4992)
+    );
+    // Multi-EOS Tekken generation_config.json (e.g. `[2, 36]`) also recognizes `[/INST]`.
+    assert_eq!(
+        trailing_turn_boundary(&prompt, &[TEKKEN_EOS, 36], 16, 0),
+        Some(4992)
+    );
+
+    // Non-Tekken EOS sets must not treat token id 4 as a turn delimiter.
+    assert_eq!(trailing_turn_boundary(&prompt, &[EOS_TURN], 16, 0), None);
+
+    // `[/INST]` on the final token of a block (`5007 % 16 == 15`) with a 2-token header ->
+    // replay is already 5008, so keep 5008 (`None`); a 17-token header (`replay == 5024`)
+    // checkpoints at 5008.
+    let mut block_end_short = vec![10i32; 5008];
+    block_end_short[5007] = TEKKEN_INST_CLOSE;
+    block_end_short.extend_from_slice(&[34, 35]);
+    assert_eq!(
+        trailing_turn_boundary(&block_end_short, &[TEKKEN_EOS], 16, 0),
+        None
+    );
+
+    let mut block_end_long = vec![10i32; 5008];
+    block_end_long[5007] = TEKKEN_INST_CLOSE;
+    block_end_long.extend_from_slice(&[34; 17]);
+    assert_eq!(
+        trailing_turn_boundary(&block_end_long, &[TEKKEN_EOS], 16, 0),
+        Some(5008)
+    );
+}

@@ -39,9 +39,13 @@ pub(crate) fn trailing_turn_boundary(
     }
     let replay = ((prompt_tokens.len() - 1) / block_size) * block_size;
     let scan_start = replay.saturating_sub(block_size.saturating_mul(2));
+    // Tekken/Mistral models use `</s>` (2) in `eos_token_ids` and `[/INST]` (4) to close a user
+    // turn; when an assistant header (e.g. `[THINK][/THINK]`) crosses a block edge after `[/INST]`,
+    // the previous `</s>` is outside the scan window.
+    let tekken_inst_close = eos_token_ids.contains(&2).then_some(4i32);
     let last_eos_idx = prompt_tokens[scan_start..]
         .iter()
-        .rposition(|t| eos_token_ids.contains(t))
+        .rposition(|t| eos_token_ids.contains(t) || tekken_inst_close == Some(*t))
         .map(|rel| scan_start + rel)?;
     // A delimiter on the last token of a block (`(last_eos_idx + 1) % block_size == 0`) closes
     // that block completely inside the shared prefix; the boundary after it is the next block edge.
