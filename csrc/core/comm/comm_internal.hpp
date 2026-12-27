@@ -49,13 +49,35 @@ OnecatStatus p2p_all_reduce(OnecatComm comm, const void* send_buf,
                             void* recv_buf, size_t count, OnecatDtype dtype,
                             OnecatStream stream);
 
-// Copy path of host-mapped groups (nvlink_copy_allreduce.cu); both run with the rank's device
-// current. Sets `*take` when `p2p_all_reduce` hands this call to `p2p_all_reduce_host_copy`.
+// Copy path of PCIe local groups (nvlink_copy_allreduce.cu); runs with the rank's device current.
+// Sets `*take` when `p2p_all_reduce` hands this call to host-mapped or peer-DMA copy engines.
 OnecatStatus p2p_copy_path_route(OnecatComm comm, size_t bytes,
                                  OnecatStream stream, bool* take);
 OnecatStatus p2p_all_reduce_host_copy(OnecatComm comm, const void* send_buf,
                                       void* recv_buf, size_t count,
                                       OnecatDtype dtype, OnecatStream stream);
+OnecatStatus p2p_all_reduce_peer_dma(OnecatComm comm, const void* send_buf,
+                                     void* recv_buf, size_t count,
+                                     OnecatDtype dtype, OnecatStream stream);
+
+// Pure-C++ host L3-cache AVX2/F16C reduction (pcie_host_reduce.cpp), bit-exact to rs_ag_order.cuh.
+// Writes the reduced stripe to `num_outputs` NUMA-local output buffers (1 on single-socket hosts,
+// 2+ on multi-socket NUMA hosts so every GPU pulls H2D 100% locally with zero cross-UPI H2D).
+void host_reduce_chunk_fp16(const uint16_t* const* inputs, uint16_t* const* outputs,
+                            int32_t num_outputs, int32_t world_size, size_t stripe_begin,
+                            size_t stripe_count, size_t global_elem_base,
+                            size_t rank0_seeded);
+void host_reduce_chunk_fp32(const float* const* inputs, float* const* outputs,
+                            int32_t num_outputs, int32_t world_size, size_t stripe_begin,
+                            size_t stripe_count, size_t global_elem_base,
+                            size_t rank0_seeded);
+
+// CUDA-Graph-safe shared-host-RAM RS+Norm+AG for host-mapped PCIe TP4/TP8 (pcie_fused_norm.cu).
+OnecatStatus launch_pcie_host_rs_norm_ag_fp16(
+    OnecatComm comm, void* hidden_inout, void* residual_inout,
+    const void* norm_weight, float eps, bool gemma_style, int32_t num_tokens,
+    int32_t hidden_size, OnecatStream stream);
+void preload_comm_pcie_norm_module(int world_size);
 
 OnecatStatus p2p_broadcast(OnecatComm comm, void* buf, size_t nbytes,
                            int32_t root_rank, OnecatStream stream);
@@ -123,6 +145,7 @@ bool p2p_exchange_3ptrs_cached(OnecatComm comm, const void* p0, void* p1,
 
 struct OnecatCommImpl {
   onecat::comm::CommBackend backend = onecat::comm::CommBackend::SINGLE_GPU;
+  OnecatCommTransport transport = ONECAT_COMM_TRANSPORT_SINGLE_GPU;
   int32_t rank = 0;
   int32_t world_size = 1;
   int32_t device_id = 0;

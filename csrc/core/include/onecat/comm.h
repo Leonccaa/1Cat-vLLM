@@ -40,18 +40,27 @@ int32_t onecat_comm_world_size(OnecatComm comm);
 // NVLink fast-path eligibility. Direct PCIe transport returns false.
 bool onecat_comm_has_nvlink_p2p(OnecatComm comm);
 
-// Routes the large all-reduces of a host-mapped group (no peer access) through the copy engines
-// instead of the SM kernels: pinned host staging in chunks, a small summing kernel, the same bytes.
-// The SMs stay free for another stream. It takes the calls from a minimum size on (where it was
-// measured faster than the kernels); smaller and graph-captured all-reduces keep the kernels.
-// Per communicator, off by default; every rank of the group switches it at the same point of its
-// call sequence. An all-reduce on the copy path needs a non-default stream and at most 4 distinct
-// issuing streams per rank and group; every rank calls it from its own thread, as the ranks meet
-// on the host. Switch, size and graph capture must be alike on all ranks of a call, as each rank
-// picks the route alone. A failure of one rank inside the call, the default stream included, is
-// returned by every rank of the call; after a failure at a point where peers may already read a
-// rank's staging, the group refuses the copy path.
-// ONECAT_ERR_UNSUPPORTED on a group that is not host-mapped (peer access, NVLink, NCCL, one GPU).
+// Physical collective transport resolved once at communicator creation.
+typedef enum OnecatCommTransport {
+  ONECAT_COMM_TRANSPORT_SINGLE_GPU = 0,
+  ONECAT_COMM_TRANSPORT_NVLINK_MESH = 1,
+  ONECAT_COMM_TRANSPORT_NVLINK_DUAL_ISLAND = 2,
+  ONECAT_COMM_TRANSPORT_PCIE_DIRECT_P2P = 3,
+  ONECAT_COMM_TRANSPORT_PCIE_HOST_MAPPED = 4,
+  ONECAT_COMM_TRANSPORT_NCCL = 5
+} OnecatCommTransport;
+
+OnecatCommTransport onecat_comm_transport(OnecatComm comm);
+
+// Routes large all-reduces of a PCIe local group (host-mapped or direct PCIe P2P) through the copy
+// engines instead of the SM kernels while preserving exact rs_ag_order.cuh bit parity:
+// - PCIE_HOST_MAPPED: pipelined D2H -> multi-threaded host AVX2/F16C L3 reduce -> full-duplex H2D
+//   (0 B GPU VRAM staging, 1x D2H + 1x H2D traffic, SMs 100% free).
+// - PCIE_DIRECT_P2P: pipelined cudaMemcpyPeerAsync RS+AG on the copy engines (0 B extra VRAM).
+// Enabled by default on PCIe local groups; smaller and graph-captured all-reduces keep the GPU
+// kernels. Every rank of the group toggles it at the same point of its call sequence.
+// Requires a non-default stream and at most 4 distinct issuing streams per rank and group; every
+// rank calls it from its own thread. ONECAT_ERR_UNSUPPORTED on NVLink, NCCL, or single-GPU comms.
 OnecatStatus onecat_comm_set_copy_path(OnecatComm comm, bool enabled);
 
 // High-speed NVLink P2P / NCCL AllReduce (sum) in FP16 or FP32.
@@ -237,6 +246,14 @@ OnecatStatus onecat_comm_1stage_push_moe_route_sum_rms_norm_fp16(
 OnecatStatus onecat_comm_top1x_argmax(OnecatComm comm, const void* local_packed,
                                       int32_t* out_ids, int32_t num_rows,
                                       OnecatStream stream);
+
+// 1-RTT greedy Top-1 argmax over separate local_vals (FP32) and local_ids (INT32)
+// arrays across TP2/TP4/TP8 (NVLink, direct PCIe P2P, and host-mapped PCIe).
+OnecatStatus onecat_comm_top1x_argmax_split(OnecatComm comm,
+                                            const float* local_vals,
+                                            const int32_t* local_ids,
+                                            int32_t* out_ids, int32_t num_rows,
+                                            OnecatStream stream);
 
 OnecatStatus onecat_p2p_ll_init(OnecatComm comm, void** out_handle);
 void onecat_p2p_ll_release(void* handle);

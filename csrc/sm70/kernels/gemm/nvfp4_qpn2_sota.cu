@@ -1086,83 +1086,71 @@ OnecatStatus launch_nvfp4_qpn2_sota(
       return check_kernel_launch("nvfp4_qpn2_gated_proj_m8_sm70_kernel");
     }
 
-    // Non-gated M <= 8 (DirectPush or Standard)
+    // Non-gated M <= 8: unified DirectPush (NVLink) and Standard (PCIe/TP1) dispatch table so
+    // both transports share identical FixedK / TC / SK occupancy & K-parallelism without drift.
     const dim3 grid16(n_out >> 4, 1);
     const dim3 grid32(n_tiles, 1);
-    if (direct_push) {
-      auto launch_dp = [&]<int FK, int TC, int SK>() {
-        const dim3 g = (TC == 16) ? grid16 : grid32;
-        const int th = TC * SK;
+    DirectPushMailbox empty_mb{};
+    const DirectPushMailbox& use_mb = direct_push ? mb : empty_mb;
+    auto launch_m8 = [&]<int FK, int TC, int SK>() {
+      const dim3 g = (TC == 16) ? grid16 : grid32;
+      const int th = TC * SK;
+      if (direct_push) {
         if (m == 1 && push_world == 4) {
           nvfp4_qpn2_proj_m8_sm70_kernel<FK, TC, SK, true, 4, true>
               <<<g, th, 0, stream>>>(codes, scales, a_fp16, output, n_out, k, m,
-                                     global_scale, mb);
+                                     global_scale, use_mb);
         } else if (m == 1) {
           nvfp4_qpn2_proj_m8_sm70_kernel<FK, TC, SK, true, 2, true>
               <<<g, th, 0, stream>>>(codes, scales, a_fp16, output, n_out, k, m,
-                                     global_scale, mb);
+                                     global_scale, use_mb);
         } else if (push_world == 4) {
           nvfp4_qpn2_proj_m8_sm70_kernel<FK, TC, SK, true, 4, false>
               <<<g, th, 0, stream>>>(codes, scales, a_fp16, output, n_out, k, m,
-                                     global_scale, mb);
+                                     global_scale, use_mb);
         } else {
           nvfp4_qpn2_proj_m8_sm70_kernel<FK, TC, SK, true, 2, false>
               <<<g, th, 0, stream>>>(codes, scales, a_fp16, output, n_out, k, m,
-                                     global_scale, mb);
+                                     global_scale, use_mb);
         }
-      };
-      if (n_tiles < kSmCount && (groups_k16 % 16) == 0) {
-        if (k == 4352) launch_dp.template operator()<4352, 16, 16>();
-        else if (k == 1536) launch_dp.template operator()<1536, 16, 16>();
-        else if (k == 5120) launch_dp.template operator()<5120, 16, 16>();
-        else launch_dp.template operator()<0, 16, 16>();
-      } else if (n_tiles <= 2 * kSmCount && (groups_k16 % 16) == 0) {
-        if (k == 4352) launch_dp.template operator()<4352, 32, 16>();
-        else if (k == 1536) launch_dp.template operator()<1536, 32, 16>();
-        else if (k == 5120) launch_dp.template operator()<5120, 32, 16>();
-        else launch_dp.template operator()<0, 32, 16>();
-      } else if ((groups_k16 % 16) == 0 && k >= 2048) {
-        launch_dp.template operator()<0, 32, 16>();
-      } else if ((groups_k16 % 8) == 0) {
-        launch_dp.template operator()<0, 32, 8>();
-      } else {
-        return ONECAT_ERR_UNSUPPORTED;
-      }
-      return check_kernel_launch("nvfp4_qpn2_proj_m8_sm70_kernel(dp)");
-    }
-
-    DirectPushMailbox empty_mb{};
-    auto launch_std = [&]<int FK, int TC, int SK>() {
-      const dim3 g = (TC == 16) ? grid16 : grid32;
-      const int th = TC * SK;
-      if (m == 1) {
+      } else if (m == 1) {
         nvfp4_qpn2_proj_m8_sm70_kernel<FK, TC, SK, false, 4, true>
             <<<g, th, 0, stream>>>(codes, scales, a_fp16, output, n_out, k, m,
-                                   global_scale, empty_mb);
+                                   global_scale, use_mb);
       } else {
         nvfp4_qpn2_proj_m8_sm70_kernel<FK, TC, SK, false, 4, false>
             <<<g, th, 0, stream>>>(codes, scales, a_fp16, output, n_out, k, m,
-                                   global_scale, empty_mb);
+                                   global_scale, use_mb);
       }
     };
-    if ((groups_k16 % 16) == 0 && n_tiles < kSmCount && groups_k16 >= 32) {
-      if (k == 5120) launch_std.template operator()<5120, 16, 16>();
-      else if (k == 4352) launch_std.template operator()<4352, 16, 16>();
-      else if (k == 1536) launch_std.template operator()<1536, 16, 16>();
-      else launch_std.template operator()<0, 16, 16>();
-      return check_kernel_launch("nvfp4_qpn2_proj_m8_sm70_kernel");
+    if (n_tiles < kSmCount && (groups_k16 % 16) == 0) {
+      if (k == 5120) launch_m8.template operator()<5120, 16, 16>();
+      else if (k == 4352) launch_m8.template operator()<4352, 16, 16>();
+      else if (k == 1536) launch_m8.template operator()<1536, 16, 16>();
+      else launch_m8.template operator()<0, 16, 16>();
+      return check_kernel_launch(direct_push ? "nvfp4_qpn2_proj_m8_sm70_kernel(dp)"
+                                             : "nvfp4_qpn2_proj_m8_sm70_kernel");
     }
-    if ((groups_k16 % 16) == 0 && n_tiles <= 2 * kSmCount && groups_k16 >= 32) {
-      if (k == 5120) launch_std.template operator()<5120, 32, 16>();
-      else if (k == 4352) launch_std.template operator()<4352, 32, 16>();
-      else if (k == 1536) launch_std.template operator()<1536, 32, 16>();
-      else launch_std.template operator()<0, 32, 16>();
-      return check_kernel_launch("nvfp4_qpn2_proj_m8_sm70_kernel");
+    if (n_tiles <= 2 * kSmCount && (groups_k16 % 16) == 0) {
+      if (k == 5120) launch_m8.template operator()<5120, 32, 16>();
+      else if (k == 4352) launch_m8.template operator()<4352, 32, 16>();
+      else if (k == 1536) launch_m8.template operator()<1536, 32, 16>();
+      else launch_m8.template operator()<0, 32, 16>();
+      return check_kernel_launch(direct_push ? "nvfp4_qpn2_proj_m8_sm70_kernel(dp)"
+                                             : "nvfp4_qpn2_proj_m8_sm70_kernel");
+    }
+    if ((groups_k16 % 16) == 0 && k >= 2048) {
+      if (k == 5120) launch_m8.template operator()<5120, 32, 16>();
+      else if (k == 4352) launch_m8.template operator()<4352, 32, 16>();
+      else launch_m8.template operator()<0, 32, 16>();
+      return check_kernel_launch(direct_push ? "nvfp4_qpn2_proj_m8_sm70_kernel(dp)"
+                                             : "nvfp4_qpn2_proj_m8_sm70_kernel");
     }
     if ((groups_k16 % 8) == 0) {
-      if (k == 5120) launch_std.template operator()<5120, 32, 8>();
-      else launch_std.template operator()<0, 32, 8>();
-      return check_kernel_launch("nvfp4_qpn2_proj_m8_sm70_kernel");
+      if (!direct_push && k == 5120) launch_m8.template operator()<5120, 32, 8>();
+      else launch_m8.template operator()<0, 32, 8>();
+      return check_kernel_launch(direct_push ? "nvfp4_qpn2_proj_m8_sm70_kernel(dp)"
+                                             : "nvfp4_qpn2_proj_m8_sm70_kernel");
     }
     return ONECAT_ERR_UNSUPPORTED;
   }
