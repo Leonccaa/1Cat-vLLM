@@ -163,6 +163,140 @@ __global__ void moe_qpngu_build_mtiles_kernel(const int32_t* __restrict__ goff,
   }
 }
 
+// Single-CTA fused count + prefix-scan + scatter + BM=16 M-tile builder for
+// E <= 512 (replaces 2 cudaMemsetAsync + 4 launches with 1 CUDA-Graph-safe CTA).
+__global__ __launch_bounds__(256, 4) void moe_qpngu_plan_bm16_e512_kernel(
+    const int32_t* __restrict__ expert_ids, int32_t* __restrict__ perm,
+    int32_t* __restrict__ inv_perm, int32_t* __restrict__ gids,
+    int32_t* __restrict__ goff, int32_t* __restrict__ tile_grp,
+    int32_t* __restrict__ tile_base, int32_t* __restrict__ tile_cnt, int S,
+    int num_experts, int ngroups_max) {
+  __shared__ int32_t s_cnt[512];
+  __shared__ int32_t s_cur[512];
+  __shared__ int32_t s_w_act[8];
+  __shared__ int32_t s_w_cnt[8];
+  __shared__ int32_t s_w_nt[8];
+  __shared__ int32_t s_next_ng;
+  __shared__ int32_t s_next_pos;
+  __shared__ int32_t s_next_nt;
+
+  const int tid = static_cast<int>(threadIdx.x);
+  const int lane = tid & 31;
+  const int warp = tid >> 5;
+
+  for (int e = tid; e < num_experts; e += 256) {
+    s_cnt[e] = 0;
+  }
+  __syncthreads();
+
+  for (int slot = tid; slot < S; slot += 256) {
+    const int32_t e = __ldg(expert_ids + slot);
+    if (e >= 0 && e < num_experts) {
+      atomicAdd(&s_cnt[e], 1);
+    }
+  }
+  __syncthreads();
+
+  int prev_ng = 0;
+  int prev_pos = 0;
+  int prev_nt = 0;
+  for (int base = 0; base < num_experts; base += 256) {
+    const int e = base + tid;
+    const int c = (e < num_experts) ? s_cnt[e] : 0;
+    const int act = (c > 0) ? 1 : 0;
+    const int nt = (c + 15) >> 4;
+
+    int a_inc = act;
+    int c_inc = c;
+    int t_inc = nt;
+#pragma unroll
+    for (int off = 1; off < 32; off <<= 1) {
+      const int na = __shfl_up_sync(0xFFFFFFFFu, a_inc, off);
+      const int nc = __shfl_up_sync(0xFFFFFFFFu, c_inc, off);
+      const int nti = __shfl_up_sync(0xFFFFFFFFu, t_inc, off);
+      if (lane >= off) {
+        a_inc += na;
+        c_inc += nc;
+        t_inc += nti;
+      }
+    }
+    if (lane == 31) {
+      s_w_act[warp] = a_inc;
+      s_w_cnt[warp] = c_inc;
+      s_w_nt[warp] = t_inc;
+    }
+    __syncthreads();
+
+    if (warp == 0) {
+      const int wa = (lane < 8) ? s_w_act[lane] : 0;
+      const int wc = (lane < 8) ? s_w_cnt[lane] : 0;
+      const int wt = (lane < 8) ? s_w_nt[lane] : 0;
+      int wa_inc = wa;
+      int wc_inc = wc;
+      int wt_inc = wt;
+#pragma unroll
+      for (int off = 1; off < 8; off <<= 1) {
+        const int na = __shfl_up_sync(0xFFFFFFFFu, wa_inc, off);
+        const int nc = __shfl_up_sync(0xFFFFFFFFu, wc_inc, off);
+        const int nti = __shfl_up_sync(0xFFFFFFFFu, wt_inc, off);
+        if (lane >= off) {
+          wa_inc += na;
+          wc_inc += nc;
+          wt_inc += nti;
+        }
+      }
+      if (lane < 8) {
+        s_w_act[lane] = wa_inc - wa;
+        s_w_cnt[lane] = wc_inc - wc;
+        s_w_nt[lane] = wt_inc - wt;
+      }
+      if (lane == 7) {
+        s_next_ng = prev_ng + wa_inc;
+        s_next_pos = prev_pos + wc_inc;
+        s_next_nt = prev_nt + wt_inc;
+      }
+    }
+    __syncthreads();
+
+    if (e < num_experts) {
+      const int p_exc = prev_pos + s_w_cnt[warp] + c_inc - c;
+      s_cur[e] = p_exc;
+      if (act) {
+        const int g_exc = prev_ng + s_w_act[warp] + a_inc - act;
+        const int t_exc = prev_nt + s_w_nt[warp] + t_inc - nt;
+        gids[g_exc] = e;
+        goff[g_exc] = p_exc;
+        for (int i = 0; i < nt; ++i) {
+          tile_grp[t_exc + i] = g_exc;
+          tile_base[t_exc + i] = i * 16;
+        }
+      }
+    }
+    prev_ng = s_next_ng;
+    prev_pos = s_next_pos;
+    prev_nt = s_next_nt;
+    __syncthreads();
+  }
+
+  if (tid == 0) {
+    *tile_cnt = prev_nt;
+  }
+  for (int g = prev_ng + tid; g <= ngroups_max; g += 256) {
+    goff[g] = prev_pos;
+    if (g < ngroups_max) gids[g] = 0;
+  }
+  for (int slot = tid; slot < S; slot += 256) {
+    const int32_t e = __ldg(expert_ids + slot);
+    if (e >= 0 && e < num_experts) {
+      const int pos = atomicAdd(&s_cur[e], 1);
+      perm[pos] = slot;
+      inv_perm[slot] = pos;
+    } else {
+      inv_perm[slot] = -1;
+    }
+  }
+}
+
 // Zero-branch Volta HMMA884 grouped MXFP4 GEMM kernel:
 //   - Tile: BM=64, BN=256 (WN=8 warps x 32 cols), BK=64, 256 threads, 2 CTAs/SM
 //   - Pipelined As staging (2 uint4 loads/thread) with zero branch predicates
@@ -490,6 +624,315 @@ __global__ __launch_bounds__(256, 2) void moe_qpngu_pf_zb_bm64_bn256_kernel(
   }
 }
 
+// High-occupancy Volta HMMA884 micro-tile grouped MXFP4 GEMM for 1 <= M <= 64:
+//   - Tile: BM=16, BN=128 (WM=1, WN=4 warps x 32 cols), BK=64, 128 threads
+//   - Only 16 FP32 accumulators/thread (c0[2][8]) + ~4.8 KiB SMEM -> up to
+//     8 CTAs/SM (32 warps/SM, 2x occupancy vs BM=64/BN=256) with 0B lmem spill
+//   - 2-tier AMB dispatch (rows <= 8 vs 9..16): warps 0..1 load As warp-
+//     uniformly for AMB=1, cutting redundant activation loads by 4x vs BM=64
+//   - Streaming __ldcs on qcodes/qscales keeps small M<=64 activations hot in
+//     L2 while prefetching 512B/warp of weights across all 4 HMMA sub-steps
+//   - Single-pass SMEM epilogue for both W13 (fused SwiGLU*prob, bit-exact vs
+//     BM=64) and W2 (128B coalesced FP16 stores into down_slice)
+template <bool IsW13QpnGu>
+__global__ __launch_bounds__(128, 8) void moe_qpngu_pf_zb_bm16_bn128_kernel(
+    const uint8_t* __restrict__ qcodes, const uint8_t* __restrict__ qscales,
+    const float* __restrict__ gscales, const half* __restrict__ src_act,
+    const float* __restrict__ probs, half* __restrict__ dst_out,
+    const int32_t* __restrict__ perm, const int32_t* __restrict__ gids,
+    const int32_t* __restrict__ goff, const int32_t* __restrict__ tile_grp,
+    const int32_t* __restrict__ tile_base, const int32_t* __restrict__ tile_cnt,
+    int N_total, int K, int topk, int n_off, int n_slice, float swiglu_limit) {
+  constexpr int BM = 16;
+  constexpr int WN = 4;
+  constexpr int THREADS = 128;
+  constexpr int AS_STRIDE = 72;
+  constexpr int CS_ACT_STRIDE = 72;
+  constexpr int CS_W2_STRIDE = 136;
+
+  const int t_idx = static_cast<int>(blockIdx.y);
+  if (t_idx >= *tile_cnt) return;
+  const int grp = tile_grp[t_idx];
+  const int base = tile_base[t_idx];
+  const int beg = goff[grp];
+  const int rows = min(BM, goff[grp + 1] - beg - base);
+  if (rows <= 0) return;
+  const int e = gids[grp];
+
+  const int tid = static_cast<int>(threadIdx.x);
+  const int lane = tid & 31;
+  const int wn = tid >> 5;
+  const int n_tiles_total = N_total >> 5;
+  const int n_tile_off = n_off >> 5;
+  const int n_tile_end = min(n_tiles_total, (n_off + n_slice) >> 5);
+  const int bx_n = static_cast<int>(blockIdx.x);
+  const int tn = n_tile_off + bx_n * WN + wn;
+  const int safe_tn = (tn < n_tile_end) ? tn : 0;
+
+  __shared__ __align__(16) half As[2][BM][AS_STRIDE];
+  __shared__ const half* xrows[BM];
+  __shared__ float s_prob[IsW13QpnGu ? BM : 1];
+  __shared__ int32_t s_meta[3];
+
+  static_assert(sizeof(As) >= static_cast<size_t>(BM) * CS_ACT_STRIDE *
+                                  sizeof(half),
+                "As SMEM too small for BM16 W13 epilogue staging");
+  static_assert(sizeof(As) >= static_cast<size_t>(BM) * CS_W2_STRIDE *
+                                  sizeof(half),
+                "As SMEM too small for BM16 W2 epilogue staging");
+
+  if (tid == 0) {
+    s_meta[0] = beg + base;
+    s_meta[1] = rows;
+    s_meta[2] = e;
+  }
+  if (tid < BM) {
+    const int cr = (tid < rows) ? tid : 0;
+    const int pos = beg + base + cr;
+    if constexpr (IsW13QpnGu) {
+      const int slot = __ldg(perm + pos);
+      xrows[tid] = src_act + static_cast<size_t>(fast_div_topk(slot, topk)) * K;
+      s_prob[tid] = (tid < rows) ? __ldg(probs + slot) : 0.0f;
+    } else {
+      xrows[tid] = src_act + static_cast<size_t>(pos) * K;
+    }
+  }
+  __syncthreads();
+
+  const int n_ksteps = K >> 6;
+  const int ac_ld = (tid & 7) << 3;
+  const int ar_ld = tid >> 3;
+  const half* x_ld = xrows[ar_ld] + ac_ld;
+  if (n_ksteps > 0 && (rows > 8 || ar_ld < 8)) {
+    *reinterpret_cast<uint4*>(&As[0][ar_ld][ac_ld]) =
+        __ldg(reinterpret_cast<const uint4*>(x_ld));
+  }
+
+  const int r = (lane & 3) + ((lane & 16) ? 4 : 0);
+  const size_t w_row =
+      static_cast<size_t>(e) * static_cast<size_t>(n_tiles_total) + safe_tn;
+  const uint2* cb = reinterpret_cast<const uint2*>(qcodes) +
+                    w_row * static_cast<size_t>(K >> 4) * 32u + lane;
+  const uint8_t* sb =
+      qscales + w_row * static_cast<size_t>(K >> 5) * 32u + lane;
+  __syncthreads();
+
+  float c0[2][8];
+#pragma unroll
+  for (int m = 0; m < 2; ++m) {
+#pragma unroll
+    for (int i = 0; i < 8; ++i) c0[m][i] = 0.0f;
+  }
+
+  auto run_sub = [&](const half* as_p, uint32_t qword, half2 sca, auto mb_tag) {
+    constexpr int AMB = decltype(mb_tag)::value;
+    half2 b0, b1, b2, b3;
+    qpn_dequant8_tm(qword, sca, b0, b1, b2, b3);
+    const uint32_t u0 = *reinterpret_cast<const uint32_t*>(&b0);
+    const uint32_t u1 = *reinterpret_cast<const uint32_t*>(&b1);
+    const uint32_t u2 = *reinterpret_cast<const uint32_t*>(&b2);
+    const uint32_t u3 = *reinterpret_cast<const uint32_t*>(&b3);
+#pragma unroll
+    for (int mb = 0; mb < AMB; ++mb) {
+      const uint4 av =
+          *reinterpret_cast<const uint4*>(as_p + mb * 8 * AS_STRIDE);
+      ONECAT_QPN_MMA_8N8K4(c0[mb], av.x, av.y, u0, u1);
+      ONECAT_QPN_MMA_8N8K4(c0[mb], av.z, av.w, u2, u3);
+    }
+  };
+
+  auto run_kloop = [&](auto mb_tag) {
+    constexpr int AMB = decltype(mb_tag)::value;
+    int cur = 0;
+    uint2 qa0 = (n_ksteps > 0) ? __ldcs(cb) : make_uint2(0u, 0u);
+    uint2 qa1 = (n_ksteps > 0) ? __ldcs(cb + 32) : make_uint2(0u, 0u);
+    uint8_t sa = (n_ksteps > 0) ? __ldcs(sb) : 0u;
+#pragma unroll 1
+    for (int ks = 0; ks < n_ksteps; ++ks) {
+      const bool has_nxt = (ks + 1 < n_ksteps);
+      const int nxt_b = cur ^ 1;
+      x_ld += 64;
+
+      uint4 pf;
+      if (has_nxt && (AMB == 2 || ar_ld < 8)) {
+        pf = __ldg(reinterpret_cast<const uint4*>(x_ld));
+      }
+
+      const uint2 qa2 = __ldcs(cb + 64);
+      const uint2 qa3 = __ldcs(cb + 96);
+      const uint8_t sa1 = __ldcs(sb + 32);
+
+      const half2 sca0 = qpn_e8m0_to_half2(sa);
+      const half* as0 = &As[cur][r][0];
+      run_sub(as0, qa0.x, sca0, mb_tag);
+      run_sub(as0 + 8, qa0.y, sca0, mb_tag);
+      run_sub(as0 + 16, qa1.x, sca0, mb_tag);
+      run_sub(as0 + 24, qa1.y, sca0, mb_tag);
+
+      if (has_nxt && (AMB == 2 || ar_ld < 8)) {
+        *reinterpret_cast<uint4*>(&As[nxt_b][ar_ld][ac_ld]) = pf;
+      }
+      if (has_nxt) {
+        qa0 = __ldcs(cb + 128);
+        qa1 = __ldcs(cb + 160);
+        sa = __ldcs(sb + 64);
+      }
+
+      const half2 sca1 = qpn_e8m0_to_half2(sa1);
+      const half* as1 = &As[cur][r][32];
+      run_sub(as1, qa2.x, sca1, mb_tag);
+      run_sub(as1 + 8, qa2.y, sca1, mb_tag);
+      run_sub(as1 + 16, qa3.x, sca1, mb_tag);
+      run_sub(as1 + 24, qa3.y, sca1, mb_tag);
+
+      if (has_nxt) {
+        __syncthreads();
+        cur = nxt_b;
+      }
+      cb += 128;
+      sb += 64;
+    }
+    if ((K & 32) != 0) {
+      const int nxt_b = cur ^ 1;
+      if (tid < 64) {
+        const int ac = (tid & 3) << 3;
+        const int ar = tid >> 2;
+        const int nk = n_ksteps << 6;
+        *reinterpret_cast<uint4*>(&As[nxt_b][ar][ac]) =
+            __ldg(reinterpret_cast<const uint4*>(xrows[ar] + nk + ac));
+      }
+      __syncthreads();
+      const uint2 qt0 = __ldcs(cb);
+      const uint2 qt1 = __ldcs(cb + 32);
+      const uint8_t st0 = __ldcs(sb);
+      const half2 sca = qpn_e8m0_to_half2(st0);
+      const half* as0 = &As[nxt_b][r][0];
+      run_sub(as0, qt0.x, sca, mb_tag);
+      run_sub(as0 + 8, qt0.y, sca, mb_tag);
+      run_sub(as0 + 16, qt1.x, sca, mb_tag);
+      run_sub(as0 + 24, qt1.y, sca, mb_tag);
+    }
+  };
+
+  if (rows > 8) {
+    run_kloop(std::integral_constant<int, 2>{});
+  } else {
+    run_kloop(std::integral_constant<int, 1>{});
+  }
+
+  const int beg_base_ep = s_meta[0];
+  const int rows_ep = s_meta[1];
+  const int e_ep = s_meta[2];
+  const int qp_ep = (lane >> 2) & 3;
+  const int wn_ep = tid >> 5;
+  const int bx_n_ep = static_cast<int>(blockIdx.x);
+  const bool valid_ep =
+      ((n_off >> 5) + bx_n_ep * WN + wn_ep) <
+      min(N_total >> 5, (n_off + n_slice) >> 5);
+  const float ep_sc = __ldg(gscales + e_ep) * 16384.0f;
+  const int row_a = (lane & 1) + ((lane & 16) ? 4 : 0);
+  const int col_a = (lane & 2);
+
+  __syncthreads();
+  half* cs = &As[0][0][0];
+
+  if constexpr (IsW13QpnGu) {
+    if (valid_ep) {
+      const bool is_up = (qp_ep >= 2);
+      const int c_loc = wn_ep * 16 + (qp_ep & 1) * 8;
+      auto store_w13_mb = [&](auto mb_tag) {
+        constexpr int MB = decltype(mb_tag)::value;
+        const float s0 = is_up ? c0[MB][0] : c0[MB][2];
+        const float s1 = is_up ? c0[MB][1] : c0[MB][3];
+        const float s4 = is_up ? c0[MB][4] : c0[MB][6];
+        const float s5 = is_up ? c0[MB][5] : c0[MB][7];
+        const float p0 = __shfl_xor_sync(0xFFFFFFFFu, s0, 8);
+        const float p1 = __shfl_xor_sync(0xFFFFFFFFu, s1, 8);
+        const float p4 = __shfl_xor_sync(0xFFFFFFFFu, s4, 8);
+        const float p5 = __shfl_xor_sync(0xFFFFFFFFu, s5, 8);
+        const int my_r = MB * 8 + row_a + (is_up ? 2 : 0);
+        if (my_r < rows_ep) {
+          const float g0 = (is_up ? p0 : c0[MB][0]) * ep_sc;
+          const float g1 = (is_up ? p1 : c0[MB][1]) * ep_sc;
+          const float g4 = (is_up ? p4 : c0[MB][4]) * ep_sc;
+          const float g5 = (is_up ? p5 : c0[MB][5]) * ep_sc;
+          const float u0 = (is_up ? c0[MB][2] : p0) * ep_sc;
+          const float u1 = (is_up ? c0[MB][3] : p1) * ep_sc;
+          const float u4 = (is_up ? c0[MB][6] : p4) * ep_sc;
+          const float u5 = (is_up ? c0[MB][7] : p5) * ep_sc;
+          const float prob = s_prob[my_r];
+          half* dst = cs + my_r * CS_ACT_STRIDE + c_loc;
+          *reinterpret_cast<half2*>(dst + col_a) = __floats2half2_rn(
+              apply_swiglu_prob_f16round(g0, u0, prob, swiglu_limit),
+              apply_swiglu_prob_f16round(g1, u1, prob, swiglu_limit));
+          *reinterpret_cast<half2*>(dst + col_a + 4) = __floats2half2_rn(
+              apply_swiglu_prob_f16round(g4, u4, prob, swiglu_limit),
+              apply_swiglu_prob_f16round(g5, u5, prob, swiglu_limit));
+        }
+      };
+      store_w13_mb(std::integral_constant<int, 0>{});
+      if (rows_ep > 8) {
+        store_w13_mb(std::integral_constant<int, 1>{});
+      }
+    }
+    __syncthreads();
+    const int inter = N_total >> 1;
+    const int gate_base = bx_n_ep * 64;
+    const int n_vecs = rows_ep * 8;
+    if (tid < n_vecs) {
+      const int ar = tid >> 3;
+      const int ac = (tid & 7) << 3;
+      if (gate_base + ac < inter) {
+        *reinterpret_cast<uint4*>(
+            dst_out + static_cast<size_t>(beg_base_ep + ar) * inter +
+            gate_base + ac) =
+            *reinterpret_cast<const uint4*>(cs + ar * CS_ACT_STRIDE + ac);
+      }
+    }
+  } else {
+    if (valid_ep) {
+      const int c_loc = wn_ep * 32 + qp_ep * 8;
+      auto store_w2_mb = [&](auto mb_tag) {
+        constexpr int MB = decltype(mb_tag)::value;
+        const int r0 = MB * 8 + row_a;
+        const int r2 = r0 + 2;
+        if (r0 < rows_ep) {
+          half* dst = cs + r0 * CS_W2_STRIDE + c_loc;
+          *reinterpret_cast<half2*>(dst + col_a) =
+              __floats2half2_rn(c0[MB][0] * ep_sc, c0[MB][1] * ep_sc);
+          *reinterpret_cast<half2*>(dst + col_a + 4) =
+              __floats2half2_rn(c0[MB][4] * ep_sc, c0[MB][5] * ep_sc);
+        }
+        if (r2 < rows_ep) {
+          half* dst = cs + r2 * CS_W2_STRIDE + c_loc;
+          *reinterpret_cast<half2*>(dst + col_a) =
+              __floats2half2_rn(c0[MB][2] * ep_sc, c0[MB][3] * ep_sc);
+          *reinterpret_cast<half2*>(dst + col_a + 4) =
+              __floats2half2_rn(c0[MB][6] * ep_sc, c0[MB][7] * ep_sc);
+        }
+      };
+      store_w2_mb(std::integral_constant<int, 0>{});
+      if (rows_ep > 8) {
+        store_w2_mb(std::integral_constant<int, 1>{});
+      }
+    }
+    __syncthreads();
+    const int slice_col_base = bx_n_ep * 128;
+    const int valid_slice_cols = min(n_slice, N_total - n_off);
+    const int n_vecs = rows_ep * 16;
+    for (int idx = tid; idx < n_vecs; idx += THREADS) {
+      const int ar = idx >> 4;
+      const int ac = (idx & 15) << 3;
+      if (slice_col_base + ac < valid_slice_cols) {
+        *reinterpret_cast<uint4*>(
+            dst_out + static_cast<size_t>(beg_base_ep + ar) * n_slice +
+            slice_col_base + ac) =
+            *reinterpret_cast<const uint4*>(cs + ar * CS_W2_STRIDE + ac);
+      }
+    }
+  }
+}
+
 // Warp-coalesced 128-bit slice-aware route reduction directly into FP32 output.
 // Always overwrites out_f32[tok, n_off .. n_off + valid_cols) with the sum of
 // routed expert outputs (and optional shared_fp16), independent of prior state.
@@ -565,10 +1008,18 @@ __global__ __launch_bounds__(128, 8) void moe_qpngu_route_sum_slice_fp32_kernel(
   }
 }
 
-size_t prefill_base_ws_needed(int M, int E, int top_k, int I) {
+int prefill_max_mtiles(int S, int E, int bm) {
+  const int ngroups_max = std::min(S, E);
+  if (bm == 16) {
+    return ngroups_max + (S - ngroups_max) / 16;
+  }
+  return (S + 63) / 64 + ngroups_max;
+}
+
+size_t prefill_base_ws_needed(int M, int E, int top_k, int I, int bm) {
   const int S = M * top_k;
   const int ngroups_max = std::min(S, E);
-  const int mt64 = (S + 63) / 64 + ngroups_max;
+  const int mt = prefill_max_mtiles(S, E, bm);
   const size_t act_bytes =
       align_up_size(static_cast<size_t>(S) * I * sizeof(half), 256u);
   const size_t counts_bytes =
@@ -580,17 +1031,17 @@ size_t prefill_base_ws_needed(int M, int E, int top_k, int I) {
   const size_t perm_bytes =
       align_up_size(static_cast<size_t>(S) * sizeof(int32_t), 256u);
   const size_t tg_bytes =
-      align_up_size(static_cast<size_t>(mt64) * sizeof(int32_t), 256u);
+      align_up_size(static_cast<size_t>(mt) * sizeof(int32_t), 256u);
   return act_bytes + 2u * counts_bytes + gids_bytes + goff_bytes +
          2u * perm_bytes + 2u * tg_bytes + 256u;
 }
 
-size_t prefill_min_ws_for_chunk(int M, int E, int top_k, int H, int I) {
+size_t prefill_min_ws_for_chunk(int M, int E, int top_k, int H, int I, int bm) {
   const int S = M * top_k;
-  const int min_slice = std::min(H, 256);
+  const int min_slice = std::min(H, (bm == 16) ? 128 : 256);
   const size_t min_down =
       align_up_size(static_cast<size_t>(S) * min_slice * sizeof(half), 256u);
-  return prefill_base_ws_needed(M, E, top_k, I) + min_down;
+  return prefill_base_ws_needed(M, E, top_k, I, bm) + min_down;
 }
 
 OnecatStatus run_qpngu_prefill_chunk(
@@ -599,11 +1050,13 @@ OnecatStatus run_qpngu_prefill_chunk(
     const uint8_t* w2_qscales, const float* w2_gscales,
     const int32_t* expert_ids, const float* expert_weights,
     const half* shared_fp16, float* out_f32, uint8_t* ws, size_t ws_bytes,
-    int M, int E, int top_k, int H, int I, float swiglu_limit,
+    int M, int E, int top_k, int H, int I, float swiglu_limit, bool use_bm16,
     cudaStream_t cu_stream) {
   const int S = M * top_k;
   const int ngroups_max = std::min(S, E);
-  const int mt64 = (S + 63) / 64 + ngroups_max;
+  const int bm = use_bm16 ? 16 : 64;
+  const int bn = use_bm16 ? 128 : 256;
+  const int mt = prefill_max_mtiles(S, E, bm);
 
   const size_t act_bytes =
       align_up_size(static_cast<size_t>(S) * I * sizeof(half), 256u);
@@ -616,7 +1069,7 @@ OnecatStatus run_qpngu_prefill_chunk(
   const size_t perm_bytes =
       align_up_size(static_cast<size_t>(S) * sizeof(int32_t), 256u);
   const size_t tg_bytes =
-      align_up_size(static_cast<size_t>(mt64) * sizeof(int32_t), 256u);
+      align_up_size(static_cast<size_t>(mt) * sizeof(int32_t), 256u);
 
   size_t off = 0;
   auto* act_buf = reinterpret_cast<half*>(ws + off);
@@ -647,60 +1100,97 @@ OnecatStatus run_qpngu_prefill_chunk(
   if (full_down > avail_down) {
     int max_cols =
         static_cast<int>(avail_down / (static_cast<size_t>(S) * sizeof(half)));
-    max_cols = (max_cols / 256) * 256;
-    if (max_cols < 256) max_cols = std::min(H, 256);
+    max_cols = (max_cols / bn) * bn;
+    if (max_cols < bn) max_cols = std::min(H, bn);
     const int n_slices = ceil_div(H, max_cols);
-    n_slice = ceil_div(ceil_div(H, n_slices), 256) * 256;
+    n_slice = ceil_div(ceil_div(H, n_slices), bn) * bn;
     if (n_slice > max_cols) n_slice = max_cols;
   }
 
-  OnecatStatus st = onecat::detail::check_cuda(
-      cudaMemsetAsync(counts, 0, static_cast<size_t>(E) * sizeof(int32_t),
-                      cu_stream),
-      "moe_qpngu_prefill cudaMemsetAsync(counts)");
-  if (st != ONECAT_OK) return st;
+  OnecatStatus st = ONECAT_OK;
+  if (use_bm16 && E <= 512) {
+    moe_qpngu_plan_bm16_e512_kernel<<<1, 256, 0, cu_stream>>>(
+        expert_ids, perm, inv_perm, gids, goff, tile_grp, tile_base, tile_cnt,
+        S, E, ngroups_max);
+    st = check_kernel_launch("moe_qpngu_plan_bm16_e512_kernel");
+    if (st != ONECAT_OK) return st;
+  } else {
+    st = onecat::detail::check_cuda(
+        cudaMemsetAsync(counts, 0, static_cast<size_t>(E) * sizeof(int32_t),
+                        cu_stream),
+        "moe_qpngu_prefill cudaMemsetAsync(counts)");
+    if (st != ONECAT_OK) return st;
 
-  st = launch_moe_count_experts(expert_ids, counts, S, E, cu_stream);
-  if (st != ONECAT_OK) return st;
+    st = launch_moe_count_experts(expert_ids, counts, S, E, cu_stream);
+    if (st != ONECAT_OK) return st;
 
-  moe_qpngu_compact_prefix_kernel<<<1, 256, 0, cu_stream>>>(
-      counts, cursors, gids, goff, E, ngroups_max);
-  st = check_kernel_launch("moe_qpngu_compact_prefix_kernel");
-  if (st != ONECAT_OK) return st;
+    moe_qpngu_compact_prefix_kernel<<<1, 256, 0, cu_stream>>>(
+        counts, cursors, gids, goff, E, ngroups_max);
+    st = check_kernel_launch("moe_qpngu_compact_prefix_kernel");
+    if (st != ONECAT_OK) return st;
 
-  st = launch_moe_scatter_slots(expert_ids, cursors, perm, inv_perm, S, E,
-                                cu_stream);
-  if (st != ONECAT_OK) return st;
+    st = launch_moe_scatter_slots(expert_ids, cursors, perm, inv_perm, S, E,
+                                  cu_stream);
+    if (st != ONECAT_OK) return st;
 
-  st = onecat::detail::check_cuda(
-      cudaMemsetAsync(tile_cnt, 0, sizeof(int32_t), cu_stream),
-      "moe_qpngu_prefill cudaMemsetAsync(tile_cnt)");
-  if (st != ONECAT_OK) return st;
+    st = onecat::detail::check_cuda(
+        cudaMemsetAsync(tile_cnt, 0, sizeof(int32_t), cu_stream),
+        "moe_qpngu_prefill cudaMemsetAsync(tile_cnt)");
+    if (st != ONECAT_OK) return st;
 
-  moe_qpngu_build_mtiles_kernel<64>
-      <<<static_cast<unsigned>(ceil_div(ngroups_max, 256)), 256, 0,
-         cu_stream>>>(goff, ngroups_max, tile_grp, tile_base, tile_cnt);
-  st = check_kernel_launch("moe_qpngu_build_mtiles_kernel(64)");
-  if (st != ONECAT_OK) return st;
+    if (use_bm16) {
+      moe_qpngu_build_mtiles_kernel<16>
+          <<<static_cast<unsigned>(ceil_div(ngroups_max, 256)), 256, 0,
+             cu_stream>>>(goff, ngroups_max, tile_grp, tile_base, tile_cnt);
+      st = check_kernel_launch("moe_qpngu_build_mtiles_kernel(16)");
+    } else {
+      moe_qpngu_build_mtiles_kernel<64>
+          <<<static_cast<unsigned>(ceil_div(ngroups_max, 256)), 256, 0,
+             cu_stream>>>(goff, ngroups_max, tile_grp, tile_base, tile_cnt);
+      st = check_kernel_launch("moe_qpngu_build_mtiles_kernel(64)");
+    }
+    if (st != ONECAT_OK) return st;
+  }
 
-  const dim3 grid_w13(static_cast<unsigned>(ceil_div(I >> 4, 8)),
-                      static_cast<unsigned>(mt64));
-  moe_qpngu_pf_zb_bm64_bn256_kernel<true><<<grid_w13, 256, 0, cu_stream>>>(
-      w13_qcodes, w13_qscales, w13_gscales, hidden, expert_weights, act_buf,
-      perm, gids, goff, tile_grp, tile_base, tile_cnt, 2 * I, H, top_k, 0,
-      2 * I, swiglu_limit);
-  st = check_kernel_launch("moe_qpngu_pf_zb_bm64_bn256_kernel(w13)");
-  if (st != ONECAT_OK) return st;
+  if (use_bm16) {
+    const dim3 grid_w13(static_cast<unsigned>(ceil_div(I >> 4, 4)),
+                        static_cast<unsigned>(mt));
+    moe_qpngu_pf_zb_bm16_bn128_kernel<true><<<grid_w13, 128, 0, cu_stream>>>(
+        w13_qcodes, w13_qscales, w13_gscales, hidden, expert_weights, act_buf,
+        perm, gids, goff, tile_grp, tile_base, tile_cnt, 2 * I, H, top_k, 0,
+        2 * I, swiglu_limit);
+    st = check_kernel_launch("moe_qpngu_pf_zb_bm16_bn128_kernel(w13)");
+    if (st != ONECAT_OK) return st;
+  } else {
+    const dim3 grid_w13(static_cast<unsigned>(ceil_div(I >> 4, 8)),
+                        static_cast<unsigned>(mt));
+    moe_qpngu_pf_zb_bm64_bn256_kernel<true><<<grid_w13, 256, 0, cu_stream>>>(
+        w13_qcodes, w13_qscales, w13_gscales, hidden, expert_weights, act_buf,
+        perm, gids, goff, tile_grp, tile_base, tile_cnt, 2 * I, H, top_k, 0,
+        2 * I, swiglu_limit);
+    st = check_kernel_launch("moe_qpngu_pf_zb_bm64_bn256_kernel(w13)");
+    if (st != ONECAT_OK) return st;
+  }
 
   for (int n0 = 0; n0 < H; n0 += n_slice) {
     const int cur_cols = std::min(n_slice, H - n0);
-    const dim3 grid_w2(static_cast<unsigned>(ceil_div(cur_cols >> 5, 8)),
-                       static_cast<unsigned>(mt64));
-    moe_qpngu_pf_zb_bm64_bn256_kernel<false><<<grid_w2, 256, 0, cu_stream>>>(
-        w2_qcodes, w2_qscales, w2_gscales, act_buf, nullptr, down_slice, perm,
-        gids, goff, tile_grp, tile_base, tile_cnt, H, I, top_k, n0, n_slice,
-        0.0f);
-    st = check_kernel_launch("moe_qpngu_pf_zb_bm64_bn256_kernel(w2)");
+    if (use_bm16) {
+      const dim3 grid_w2(static_cast<unsigned>(ceil_div(cur_cols >> 5, 4)),
+                         static_cast<unsigned>(mt));
+      moe_qpngu_pf_zb_bm16_bn128_kernel<false><<<grid_w2, 128, 0, cu_stream>>>(
+          w2_qcodes, w2_qscales, w2_gscales, act_buf, nullptr, down_slice, perm,
+          gids, goff, tile_grp, tile_base, tile_cnt, H, I, top_k, n0, n_slice,
+          0.0f);
+      st = check_kernel_launch("moe_qpngu_pf_zb_bm16_bn128_kernel(w2)");
+    } else {
+      const dim3 grid_w2(static_cast<unsigned>(ceil_div(cur_cols >> 5, 8)),
+                         static_cast<unsigned>(mt));
+      moe_qpngu_pf_zb_bm64_bn256_kernel<false><<<grid_w2, 256, 0, cu_stream>>>(
+          w2_qcodes, w2_qscales, w2_gscales, act_buf, nullptr, down_slice, perm,
+          gids, goff, tile_grp, tile_base, tile_cnt, H, I, top_k, n0, n_slice,
+          0.0f);
+      st = check_kernel_launch("moe_qpngu_pf_zb_bm64_bn256_kernel(w2)");
+    }
     if (st != ONECAT_OK) return st;
 
     const dim3 grid_sum(static_cast<unsigned>(ceil_div(cur_cols / 8, 128)),
@@ -739,7 +1229,9 @@ OnecatStatus launch_moe_mxfp4_qpngu_prefill_f32(
     return ONECAT_ERR_INVALID_ARG;
   }
 
-  const size_t min_need = prefill_min_ws_for_chunk(1, E, top_k, H, I);
+  const bool use_bm16 = (M <= 64);
+  const int bm = use_bm16 ? 16 : 64;
+  const size_t min_need = prefill_min_ws_for_chunk(1, E, top_k, H, I, bm);
   if (desc->workspace_bytes < min_need) {
     char msg[256];
     std::snprintf(msg, sizeof(msg),
@@ -757,24 +1249,41 @@ OnecatStatus launch_moe_mxfp4_qpngu_prefill_f32(
   }
   const cudaStream_t cu_stream = onecat::detail::unwrap_stream(stream);
 
-  // Pin 64 KiB SMEM / 64 KiB L1 on SM70 (50% carveout) so 2 CTAs/SM fit while
-  // keeping maximum L1 capacity for weight and activation reads.
-  static FuncAttrOnce w13_carveout;
-  static FuncAttrOnce w2_carveout;
   int cur_dev = 0;
   const cudaError_t dev_err = cudaGetDevice(&cur_dev);
   if (dev_err != cudaSuccess) {
     return onecat::detail::check_cuda(
         dev_err, "launch_moe_mxfp4_qpngu_prefill_f32(cudaGetDevice)");
   }
-  OnecatStatus attr_st = w13_carveout.ensure_carveout(
-      reinterpret_cast<const void*>(moe_qpngu_pf_zb_bm64_bn256_kernel<true>),
-      cur_dev, 50, "moe_qpngu_pf_zb_bm64_bn256_kernel(w13)");
-  if (attr_st != ONECAT_OK) return attr_st;
-  attr_st = w2_carveout.ensure_carveout(
-      reinterpret_cast<const void*>(moe_qpngu_pf_zb_bm64_bn256_kernel<false>),
-      cur_dev, 50, "moe_qpngu_pf_zb_bm64_bn256_kernel(w2)");
-  if (attr_st != ONECAT_OK) return attr_st;
+  if (use_bm16) {
+    // 50% carveout (64 KiB SMEM / 64 KiB L1) accommodates 8 CTAs/SM (~38 KiB
+    // SMEM) while preserving 64 KiB L1 for small-batch activation reuse.
+    static FuncAttrOnce bm16_w13_carveout;
+    static FuncAttrOnce bm16_w2_carveout;
+    OnecatStatus attr_st = bm16_w13_carveout.ensure_carveout(
+        reinterpret_cast<const void*>(
+            moe_qpngu_pf_zb_bm16_bn128_kernel<true>),
+        cur_dev, 50, "moe_qpngu_pf_zb_bm16_bn128_kernel(w13)");
+    if (attr_st != ONECAT_OK) return attr_st;
+    attr_st = bm16_w2_carveout.ensure_carveout(
+        reinterpret_cast<const void*>(
+            moe_qpngu_pf_zb_bm16_bn128_kernel<false>),
+        cur_dev, 50, "moe_qpngu_pf_zb_bm16_bn128_kernel(w2)");
+    if (attr_st != ONECAT_OK) return attr_st;
+  } else {
+    // Pin 64 KiB SMEM / 64 KiB L1 on SM70 (50% carveout) so 2 CTAs/SM fit while
+    // keeping maximum L1 capacity for weight and activation reads.
+    static FuncAttrOnce w13_carveout;
+    static FuncAttrOnce w2_carveout;
+    OnecatStatus attr_st = w13_carveout.ensure_carveout(
+        reinterpret_cast<const void*>(moe_qpngu_pf_zb_bm64_bn256_kernel<true>),
+        cur_dev, 50, "moe_qpngu_pf_zb_bm64_bn256_kernel(w13)");
+    if (attr_st != ONECAT_OK) return attr_st;
+    attr_st = w2_carveout.ensure_carveout(
+        reinterpret_cast<const void*>(moe_qpngu_pf_zb_bm64_bn256_kernel<false>),
+        cur_dev, 50, "moe_qpngu_pf_zb_bm64_bn256_kernel(w2)");
+    if (attr_st != ONECAT_OK) return attr_st;
+  }
 
   // Largest chunk cm in [1..M] fitting workspace_bytes and gridDim.y <= 65535.
   int32_t lo = 1;
@@ -783,9 +1292,10 @@ OnecatStatus launch_moe_mxfp4_qpngu_prefill_f32(
     const int32_t mid = lo + ((hi - lo + 1) >> 1);
     const int64_t sm = static_cast<int64_t>(mid) * top_k;
     const int64_t ng = std::min<int64_t>(sm, E);
-    const int64_t mt64 = (sm + 63) / 64 + ng;
-    if (sm <= 2147483647LL && mt64 <= 65535LL &&
-        prefill_min_ws_for_chunk(mid, E, top_k, H, I) <=
+    const int64_t mt_lim =
+        use_bm16 ? (ng + (sm - ng) / 16) : ((sm + 63) / 64 + ng);
+    if (sm <= 2147483647LL && mt_lim <= 65535LL &&
+        prefill_min_ws_for_chunk(mid, E, top_k, H, I, bm) <=
             desc->workspace_bytes) {
       lo = mid;
     } else {
@@ -810,7 +1320,7 @@ OnecatStatus launch_moe_mxfp4_qpngu_prefill_f32(
         desc->expert_weights + static_cast<size_t>(t0) * top_k,
         sh_h ? (sh_h + static_cast<size_t>(t0) * H) : nullptr,
         desc->moe_out_f32 + static_cast<size_t>(t0) * H, ws,
-        desc->workspace_bytes, cm, E, top_k, H, I, desc->swiglu_limit,
+        desc->workspace_bytes, cm, E, top_k, H, I, desc->swiglu_limit, use_bm16,
         cu_stream);
     if (st != ONECAT_OK) return st;
   }

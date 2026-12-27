@@ -123,20 +123,24 @@ pub(super) fn load_stage_weights(
         .get_opt("norm.weight")
         .map_or(DevicePtr::null(), |(_, p)| DevicePtr::from_raw(p));
 
-    let (lm_weight, lm_sharded, vocab_local, vocab_offset) =
-        if let Some((desc, ptr)) = arena.get_opt("lm_head.weight") {
-            let vl = desc.shape.first().copied().unwrap_or(0) as i32;
-            let sharded = plan.tp_size > 1 && vl < vocab_size;
-            let voff = if sharded { (rank as i32) * vl } else { 0 };
-            (
-                LmHeadWeight::RawFp16(DevicePtr::from_raw(ptr)),
-                sharded,
-                vl,
-                voff,
-            )
-        } else {
-            (LmHeadWeight::Inactive, false, 0, 0)
-        };
+    let tp_size = plan.tp_size.max(1);
+    let (lm_weight, lm_sharded, vocab_local, vocab_offset) = match LinearWeight::resolve_opt(
+        arena, "lm_head",
+    )? {
+        Some(w) => {
+            let vl = w.out_features();
+            if vl == vocab_size {
+                (LmHeadWeight::from_linear(w), false, vocab_size, 0)
+            } else if vl > 0 && vl * (tp_size as i32) == vocab_size {
+                (LmHeadWeight::from_linear(w), true, vl, (rank as i32) * vl)
+            } else {
+                bail!(
+                    "unexpected lm_head out_features={vl} for vocab_size={vocab_size} tp={tp_size}"
+                );
+            }
+        }
+        None => (LmHeadWeight::Inactive, false, 0, 0),
+    };
 
     let max_logit_rows = max_batch.max(max_verify_rows).max(1);
     let lm_head = UnifiedLmHead::new(

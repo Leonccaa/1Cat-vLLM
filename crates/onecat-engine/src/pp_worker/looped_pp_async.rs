@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: LicenseRef-MITNC-1.0
 // Copyright (c) 2025-2026 1CatAI and contributors
-// 1Cat-vLLM 2.3.1 — GLM-5.4 (`GlmLoop`) Async Forward/Loop-IB Planner, Events & Pass-B Staging.
+// 1Cat-vLLM 2.3.1 — Looped PP4 Async Forward/Loop-IB Planner, Events & Pass-B Staging.
 
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -8,7 +8,7 @@ use std::sync::{Barrier, Mutex};
 
 use anyhow::{Result, bail};
 use onecat_models::deepseek_v41::{DSPARK_VERIFY_K, PP_RING_SLOTS};
-use onecat_models::{GlmLoopRank, StepInput};
+use onecat_models::{LoopedAltIoShape, LoopedExecEnv, LoopedPpStage, StepInput};
 use onecat_ops::{Comm, Event, GraphCache, OnecatStream, Session, stream_sync, stream_wait_event};
 
 use super::adaptive_verify::{resolve_step_graph_and_xfer, verify_graph_key};
@@ -19,7 +19,7 @@ use super::wire::{
     STEP_MODE_PREFILL_DSPARK_CTX_ONLY, STEP_MODE_VERIFY6_DSPARK, StageReadyReport,
 };
 
-pub(super) struct PreparedGlmStep {
+pub(super) struct PreparedLoopedStep {
     pub(super) is_verify: bool,
     pub(super) is_prefill_dspark: bool,
     pub(super) is_prefill_dspark_ctx: bool,
@@ -29,10 +29,10 @@ pub(super) struct PreparedGlmStep {
     pub(super) is_async: bool,
 }
 
-pub(super) fn resolve_prepared_glm_step(
+pub(super) fn resolve_prepared_looped_step(
     frame: &PpWireFrame,
     graph_cache: &GraphCache,
-) -> PreparedGlmStep {
+) -> PreparedLoopedStep {
     let base_mode = frame.mode & STEP_MODE_BASE_MASK;
     let is_verify = base_mode == STEP_MODE_VERIFY6_DSPARK;
     let verify_k = if is_verify {
@@ -45,7 +45,7 @@ pub(super) fn resolve_prepared_glm_step(
         |b| graph_cache.has(b as u64),
         |vb, vk| graph_cache.has(verify_graph_key(vb, vk)),
     );
-    PreparedGlmStep {
+    PreparedLoopedStep {
         is_verify,
         is_prefill_dspark: base_mode == STEP_MODE_PREFILL_DSPARK,
         is_prefill_dspark_ctx: base_mode == STEP_MODE_PREFILL_DSPARK_CTX_ONLY,
@@ -56,9 +56,9 @@ pub(super) fn resolve_prepared_glm_step(
     }
 }
 
-/// One forward IB `ncclRecv` ticket scheduled on `PpIbRecvWorker` for a GLM-5.4 PP4 pass.
+/// One forward IB `ncclRecv` ticket scheduled on `PpIbRecvWorker` for a looped PP4 pass.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) struct GlmForwardRecvTicket {
+pub(super) struct LoopedForwardRecvTicket {
     pub(super) recv_seq: u64,
     pub(super) async_gen: Option<u64>,
     pub(super) xfer_tokens: i32,
@@ -66,19 +66,19 @@ pub(super) struct GlmForwardRecvTicket {
 
 /// Exact forward IB recv plan (`0, 1, or 2` recvs) posted for one `StageRankCmd::Step`.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub(super) struct GlmStepRecvPlan {
-    pub(super) pass_a: Option<GlmForwardRecvTicket>,
-    pub(super) pass_b: Option<GlmForwardRecvTicket>,
+pub(super) struct LoopedStepRecvPlan {
+    pub(super) pass_a: Option<LoopedForwardRecvTicket>,
+    pub(super) pass_b: Option<LoopedForwardRecvTicket>,
 }
 
 /// Broadcast FIFO table matching each `step_seq` posted by `LocalPpStagePool::submit_local_step`
-/// to its exact `GlmStepRecvPlan` across all local TP ranks without altering `StageRankCmd`.
-pub(super) struct GlmRecvPlanBus {
+/// to its exact `LoopedStepRecvPlan` across all local TP ranks without altering `StageRankCmd`.
+pub(super) struct LoopedRecvPlanBus {
     world_size: usize,
-    entries: Mutex<VecDeque<(u64, usize, GlmStepRecvPlan)>>,
+    entries: Mutex<VecDeque<(u64, usize, LoopedStepRecvPlan)>>,
 }
 
-impl GlmRecvPlanBus {
+impl LoopedRecvPlanBus {
     pub(super) fn new(world_size: usize) -> Self {
         Self {
             world_size: world_size.max(1),
@@ -86,26 +86,26 @@ impl GlmRecvPlanBus {
         }
     }
 
-    pub(super) fn push(&self, step_seq: u64, plan: GlmStepRecvPlan) -> Result<()> {
+    pub(super) fn push(&self, step_seq: u64, plan: LoopedStepRecvPlan) -> Result<()> {
         let mut q = self
             .entries
             .lock()
-            .map_err(|_| anyhow::anyhow!("GlmRecvPlanBus mutex poisoned"))?;
+            .map_err(|_| anyhow::anyhow!("LoopedRecvPlanBus mutex poisoned"))?;
         q.push_back((step_seq, self.world_size, plan));
         Ok(())
     }
 
-    pub(super) fn take(&self, step_seq: u64) -> Result<GlmStepRecvPlan> {
+    pub(super) fn take(&self, step_seq: u64) -> Result<LoopedStepRecvPlan> {
         let mut q = self
             .entries
             .lock()
-            .map_err(|_| anyhow::anyhow!("GlmRecvPlanBus mutex poisoned"))?;
+            .map_err(|_| anyhow::anyhow!("LoopedRecvPlanBus mutex poisoned"))?;
         let plan = {
             let entry = q
                 .iter_mut()
                 .find(|(seq, _, _)| *seq == step_seq)
                 .ok_or_else(|| {
-                    anyhow::anyhow!("GlmRecvPlanBus missing recv plan for step_seq={step_seq}")
+                    anyhow::anyhow!("LoopedRecvPlanBus missing recv plan for step_seq={step_seq}")
                 })?;
             entry.1 = entry.1.saturating_sub(1);
             entry.2
@@ -117,16 +117,16 @@ impl GlmRecvPlanBus {
     }
 }
 
-/// Deterministic TCP-reader-side forward-IB recv planner for GLM-5.4 Stages 1..3:
+/// Deterministic TCP-reader-side forward-IB recv planner for looped PP4 Stages 1..3:
 /// posts `0`, `1`, or `2` forward `ncclRecv`s per incoming `PpWireFrame` in exact FIFO order.
-pub(super) type GlmPostedRecv = (GlmForwardRecvTicket, usize);
-pub(super) type GlmPlannedRecvBatch = (
-    GlmStepRecvPlan,
-    Option<GlmPostedRecv>,
-    Option<GlmPostedRecv>,
+pub(super) type LoopedPostedRecv = (LoopedForwardRecvTicket, usize);
+pub(super) type LoopedPlannedRecvBatch = (
+    LoopedStepRecvPlan,
+    Option<LoopedPostedRecv>,
+    Option<LoopedPostedRecv>,
 );
 
-pub(super) struct GlmRecvPlanner {
+pub(super) struct LoopedRecvPlanner {
     pp_stage: usize,
     recv_bytes_per_tok: usize,
     recv_async_slot_bytes: usize,
@@ -135,7 +135,7 @@ pub(super) struct GlmRecvPlanner {
     stashed_xfer: Option<(i32, bool, bool)>,
 }
 
-impl GlmRecvPlanner {
+impl LoopedRecvPlanner {
     pub(super) fn new(
         pp_stage: usize,
         recv_bytes_per_tok: usize,
@@ -155,7 +155,7 @@ impl GlmRecvPlanner {
         &mut self,
         xfer_tokens: i32,
         is_async: bool,
-    ) -> Option<(GlmForwardRecvTicket, usize)> {
+    ) -> Option<(LoopedForwardRecvTicket, usize)> {
         let nbytes = (xfer_tokens.max(0) as usize) * self.recv_bytes_per_tok;
         if nbytes == 0 {
             return None;
@@ -171,7 +171,7 @@ impl GlmRecvPlanner {
             None
         };
         Some((
-            GlmForwardRecvTicket {
+            LoopedForwardRecvTicket {
                 recv_seq,
                 async_gen,
                 xfer_tokens,
@@ -186,7 +186,7 @@ impl GlmRecvPlanner {
         curr_xfer: i32,
         curr_async: bool,
         is_graph: bool,
-    ) -> Result<GlmPlannedRecvBatch> {
+    ) -> Result<LoopedPlannedRecvBatch> {
         let (a_spec, b_spec) = match (self.pp_stage, loop_op) {
             (1, STEP_LOOP_OP_BOTH) => (Some((curr_xfer, curr_async)), None),
             (1, STEP_LOOP_OP_PASS_A_ONLY) => {
@@ -199,13 +199,13 @@ impl GlmRecvPlanner {
                     .replace((curr_xfer, curr_async, is_graph))
                     .is_none()
                 {
-                    bail!("GLM-5.4 stage 1 recv planner INTERLEAVE with empty stash");
+                    bail!("looped PP stage 1 recv planner INTERLEAVE with empty stash");
                 }
                 (Some((curr_xfer, curr_async)), None)
             }
             (1, STEP_LOOP_OP_FLUSH_B) => {
                 if self.stashed_xfer.take().is_none() {
-                    bail!("GLM-5.4 stage 1 recv planner FLUSH_B with empty stash");
+                    bail!("looped PP stage 1 recv planner FLUSH_B with empty stash");
                 }
                 (None, None)
             }
@@ -224,7 +224,7 @@ impl GlmRecvPlanner {
                     .stashed_xfer
                     .replace((curr_xfer, curr_async, is_graph))
                     .ok_or_else(|| {
-                        anyhow::anyhow!("GLM-5.4 stage 2 recv planner INTERLEAVE with empty stash")
+                        anyhow::anyhow!("looped PP S2 recv planner INTERLEAVE with empty stash")
                     })?;
                 // Eager prefill (`!is_graph`): defer Pass B ncclRecv until after Stage 2 Pass A
                 // + loop-send finish so a waiting ncclRecv never spins on GPU 0 SMs during eager
@@ -237,7 +237,7 @@ impl GlmRecvPlanner {
             (2, STEP_LOOP_OP_FLUSH_B) => {
                 let (prev_xfer, prev_async, prev_is_graph) =
                     self.stashed_xfer.take().ok_or_else(|| {
-                        anyhow::anyhow!("GLM-5.4 stage 2 recv planner FLUSH_B with empty stash")
+                        anyhow::anyhow!("looped PP stage 2 recv planner FLUSH_B with empty stash")
                     })?;
                 // Also defer Pass B on FLUSH_B for eager prefill so a 1-chunk PASS_A_ONLY ->
                 // FLUSH_B drain cannot cyclic-deadlock Stage 2 Pass A.
@@ -253,21 +253,21 @@ impl GlmRecvPlanner {
                     .stashed_xfer
                     .replace((curr_xfer, curr_async, is_graph))
                     .ok_or_else(|| {
-                        anyhow::anyhow!("GLM-5.4 stage 3 recv planner INTERLEAVE with empty stash")
+                        anyhow::anyhow!("looped PP S3 recv planner INTERLEAVE with empty stash")
                     })?;
                 (Some((prev_xfer, prev_async)), None)
             }
             (3, STEP_LOOP_OP_FLUSH_B) => {
                 let (prev_xfer, prev_async, _) = self.stashed_xfer.take().ok_or_else(|| {
-                    anyhow::anyhow!("GLM-5.4 stage 3 recv planner FLUSH_B with empty stash")
+                    anyhow::anyhow!("looped PP stage 3 recv planner FLUSH_B with empty stash")
                 })?;
                 (Some((prev_xfer, prev_async)), None)
             }
-            (s, op) => bail!("unsupported GLM-5.4 recv planner (stage={s}, loop_op={op:#x})"),
+            (s, op) => bail!("unsupported looped PP recv planner (stage={s}, loop_op={op:#x})"),
         };
         let post_a = a_spec.and_then(|(x, a)| self.alloc_ticket(x, a));
         let post_b = b_spec.and_then(|(x, a)| self.alloc_ticket(x, a));
-        let plan = GlmStepRecvPlan {
+        let plan = LoopedStepRecvPlan {
             pass_a: post_a.map(|(t, _)| t),
             pass_b: post_b.map(|(t, _)| t),
         };
@@ -280,7 +280,7 @@ impl GlmRecvPlanner {
         frame: &PpWireFrame,
         report: &StageReadyReport,
         recv_w: &PpIbRecvWorker,
-        bus: &GlmRecvPlanBus,
+        bus: &LoopedRecvPlanBus,
     ) -> Result<()> {
         let loop_op = frame.mode & STEP_LOOP_OP_MASK;
         let (curr_xfer, curr_async, is_graph) = if loop_op == STEP_LOOP_OP_FLUSH_B {
@@ -304,8 +304,8 @@ impl GlmRecvPlanner {
     }
 }
 
-/// Per-rank CUDA events & `[2]` ring state for GLM-5.4 async loop-IB & zero-sync `step_io_b`.
-pub(super) struct GlmLoopAsyncState {
+/// Per-rank CUDA events & `[2]` ring state for looped PP async loop-IB & zero-sync `step_io_b`.
+pub(super) struct LoopedPpAsyncState {
     pub(super) ev_loop_compute_done: [Event; PP_RING_SLOTS],
     pub(super) ev_loop_send_done: [Event; PP_RING_SLOTS],
     pub(super) ev_loop_recv_done: [Event; PP_RING_SLOTS],
@@ -321,7 +321,7 @@ pub(super) struct GlmLoopAsyncState {
     pub(super) main_step_io_shape: Option<(usize, usize)>,
 }
 
-impl GlmLoopAsyncState {
+impl LoopedPpAsyncState {
     pub(super) fn new(sess: &Session) -> Result<Self> {
         Ok(Self {
             ev_loop_compute_done: [Event::new(sess, false)?, Event::new(sess, false)?],
@@ -361,19 +361,20 @@ impl GlmLoopAsyncState {
 pub(super) fn recv_forward_via_worker(
     rank: usize,
     tp_comm: Option<&Comm>,
-    runner: &GlmLoopRank,
+    runner: &dyn LoopedPpStage,
     tp_barrier: &Barrier,
     recv_ok: &AtomicBool,
     ib_recv_shared: Option<&PpIbRecvShared>,
-    ticket: Option<GlmForwardRecvTicket>,
+    ticket: Option<LoopedForwardRecvTicket>,
     fallback_xfer: i32,
     stream: OnecatStream,
 ) -> Result<()> {
-    if runner.is_first_stage() {
+    let info = runner.stage_info();
+    if info.is_first_stage {
         return Ok(());
     }
     let Some(t) = ticket else {
-        if fallback_xfer <= 0 || runner.pp_recv_nbytes(fallback_xfer) == 0 {
+        if fallback_xfer <= 0 || info.recv_nbytes(fallback_xfer) == 0 {
             return Ok(());
         }
         runner.pp_recv_ib_rank0(fallback_xfer, stream)?;
@@ -382,7 +383,7 @@ pub(super) fn recv_forward_via_worker(
     if rank == 0 {
         let res = (|| -> Result<()> {
             let shared = ib_recv_shared.ok_or_else(|| {
-                anyhow::anyhow!("rank 0 missing PpIbRecvShared on GLM-5.4 PP stage")
+                anyhow::anyhow!("rank 0 missing PpIbRecvShared on looped PP stage")
             })?;
             if let Some(agen) = t.async_gen {
                 let slot = (agen as usize) & 1;
@@ -403,7 +404,7 @@ pub(super) fn recv_forward_via_worker(
     } else {
         tp_barrier.wait();
         if !recv_ok.load(Ordering::Acquire) {
-            bail!("upstream GLM-5.4 PP IB recv failed on rank 0");
+            bail!("upstream looped PP IB recv failed on rank 0");
         }
     }
     runner.pp_broadcast_recv_tp(tp_comm, t.xfer_tokens, stream)
@@ -413,14 +414,15 @@ pub(super) fn recv_forward_via_worker(
 /// `ncclSend` on `pp_send_stream` (overlapped with local GPU compute).
 pub(super) fn send_forward_async(
     rank: usize,
-    runner: &GlmLoopRank,
+    runner: &dyn LoopedPpStage,
     async_state: &mut super::stage_worker::StageAsyncState,
     xfer_tokens: i32,
     is_async: bool,
     stream: OnecatStream,
     pp_send_stream: Option<OnecatStream>,
 ) -> Result<bool> {
-    if rank != 0 || runner.is_last_stage() || runner.pp_send_nbytes(xfer_tokens) == 0 {
+    let info = runner.stage_info();
+    if rank != 0 || info.is_last_stage || info.send_nbytes(xfer_tokens) == 0 {
         return Ok(is_async);
     }
     if let Some(send_stream) = pp_send_stream {
@@ -432,18 +434,18 @@ pub(super) fn send_forward_async(
             if runner.pp_stage_graph_to_send_slot(slot, xfer_tokens, stream)? {
                 async_state.ev_compute_done[slot].record(stream)?;
                 stream_wait_event(send_stream, &async_state.ev_compute_done[slot])?;
-                runner.pp_send_ib_rank0_slot(slot, xfer_tokens, send_stream)?;
+                runner.pp_send_ib_rank0(Some(slot), xfer_tokens, send_stream)?;
                 async_state.ev_send_done[slot].record(send_stream)?;
                 return Ok(true);
             }
         }
         async_state.ev_compute_done[0].record(stream)?;
         stream_wait_event(send_stream, &async_state.ev_compute_done[0])?;
-        runner.pp_send_ib_rank0_direct(xfer_tokens, send_stream)?;
+        runner.pp_send_ib_rank0(None, xfer_tokens, send_stream)?;
         stream_sync(send_stream)?;
         return Ok(false);
     }
-    runner.pp_send_ib_rank0_direct(xfer_tokens, stream)?;
+    runner.pp_send_ib_rank0(None, xfer_tokens, stream)?;
     Ok(false)
 }
 
@@ -451,37 +453,38 @@ pub(super) fn send_forward_async(
 /// then `ncclSend` on dedicated `pp_loop_stream`), freeing `compute_stream` for Pass B immediately.
 pub(super) fn send_loop_async(
     rank: usize,
-    runner: &GlmLoopRank,
-    glm_async: &mut GlmLoopAsyncState,
+    runner: &dyn LoopedPpStage,
+    looped_async: &mut LoopedPpAsyncState,
     xfer_tokens: i32,
     is_async: bool,
     stream: OnecatStream,
     pp_loop_stream: Option<OnecatStream>,
 ) -> Result<bool> {
-    if rank != 0 || runner.pp_stage() != 2 || runner.pp_loop_nbytes(xfer_tokens) == 0 {
+    let info = runner.stage_info();
+    if rank != 0 || info.pp_stage != 2 || info.loop_nbytes(xfer_tokens) == 0 {
         return Ok(is_async);
     }
     if let Some(loop_stream) = pp_loop_stream {
-        if is_async && runner.can_async_loop_send(xfer_tokens) {
-            let (slot, wait_prev) = glm_async.loop_ring_tracker.next_send_slot();
+        if is_async && runner.can_async_loop(true, xfer_tokens) {
+            let (slot, wait_prev) = looped_async.loop_ring_tracker.next_send_slot();
             if wait_prev {
-                stream_wait_event(stream, &glm_async.ev_loop_send_done[slot])?;
+                stream_wait_event(stream, &looped_async.ev_loop_send_done[slot])?;
             }
             if runner.pp_stage_loop_to_send_slot(slot, xfer_tokens, stream)? {
-                glm_async.ev_loop_compute_done[slot].record(stream)?;
-                stream_wait_event(loop_stream, &glm_async.ev_loop_compute_done[slot])?;
-                runner.pp_loop_send_ib_rank0_slot(slot, xfer_tokens, loop_stream)?;
-                glm_async.ev_loop_send_done[slot].record(loop_stream)?;
+                looped_async.ev_loop_compute_done[slot].record(stream)?;
+                stream_wait_event(loop_stream, &looped_async.ev_loop_compute_done[slot])?;
+                runner.pp_loop_send_ib_rank0(Some(slot), xfer_tokens, loop_stream)?;
+                looped_async.ev_loop_send_done[slot].record(loop_stream)?;
                 return Ok(true);
             }
         }
-        glm_async.ev_loop_eager.record(stream)?;
-        stream_wait_event(loop_stream, &glm_async.ev_loop_eager)?;
-        runner.pp_loop_send_ib_rank0(xfer_tokens, loop_stream)?;
+        looped_async.ev_loop_eager.record(stream)?;
+        stream_wait_event(loop_stream, &looped_async.ev_loop_eager)?;
+        runner.pp_loop_send_ib_rank0(None, xfer_tokens, loop_stream)?;
         stream_sync(loop_stream)?;
         return Ok(false);
     }
-    runner.pp_loop_send_ib_rank0(xfer_tokens, stream)?;
+    runner.pp_loop_send_ib_rank0(None, xfer_tokens, stream)?;
     Ok(false)
 }
 
@@ -489,24 +492,24 @@ pub(super) fn send_loop_async(
 /// `pp_loop_stream` BEFORE `Pass A(curr_frame)` starts, overlapping 100% of S2->S1 IB RTT!
 pub(super) fn prefetch_loop_recv_async(
     rank: usize,
-    runner: &GlmLoopRank,
-    glm_async: &mut GlmLoopAsyncState,
+    runner: &dyn LoopedPpStage,
+    looped_async: &mut LoopedPpAsyncState,
     prev_xfer: i32,
     prev_async: bool,
     pp_loop_stream: Option<OnecatStream>,
 ) -> Result<Option<(usize, i32)>> {
-    if rank != 0 || !prev_async || !runner.can_async_loop_recv(prev_xfer) {
+    if rank != 0 || !prev_async || !runner.can_async_loop(false, prev_xfer) {
         return Ok(None);
     }
     let Some(loop_stream) = pp_loop_stream else {
         return Ok(None);
     };
-    let (slot, wait_prev) = glm_async.loop_ring_tracker.next_recv_slot();
+    let (slot, wait_prev) = looped_async.loop_ring_tracker.next_recv_slot();
     if wait_prev {
-        stream_wait_event(loop_stream, &glm_async.ev_loop_recv_consumed[slot])?;
+        stream_wait_event(loop_stream, &looped_async.ev_loop_recv_consumed[slot])?;
     }
-    if runner.pp_loop_recv_ib_rank0_slot(slot, prev_xfer, loop_stream)? {
-        glm_async.ev_loop_recv_done[slot].record(loop_stream)?;
+    if runner.pp_loop_recv_ib_rank0(Some(slot), prev_xfer, loop_stream)? {
+        looped_async.ev_loop_recv_done[slot].record(loop_stream)?;
         return Ok(Some((slot, prev_xfer)));
     }
     Ok(None)
@@ -518,42 +521,43 @@ pub(super) fn prefetch_loop_recv_async(
 pub(super) fn finish_loop_recv(
     rank: usize,
     tp_comm: Option<&Comm>,
-    runner: &GlmLoopRank,
-    glm_async: &mut GlmLoopAsyncState,
+    runner: &dyn LoopedPpStage,
+    looped_async: &mut LoopedPpAsyncState,
     xfer_tokens: i32,
     is_async: bool,
     prefetched: Option<(usize, i32)>,
     stream: OnecatStream,
     pp_loop_stream: Option<OnecatStream>,
 ) -> Result<()> {
-    if runner.pp_stage() != 1 || runner.pp_loop_nbytes(xfer_tokens) == 0 {
+    let info = runner.stage_info();
+    if info.pp_stage != 1 || info.loop_nbytes(xfer_tokens) == 0 {
         return Ok(());
     }
     if rank == 0 {
         if let Some((slot, pref_xfer)) = prefetched {
-            stream_wait_event(stream, &glm_async.ev_loop_recv_done[slot])?;
+            stream_wait_event(stream, &looped_async.ev_loop_recv_done[slot])?;
             runner.pp_stage_loop_recv_slot_to_buf(slot, pref_xfer, stream)?;
-            glm_async.ev_loop_recv_consumed[slot].record(stream)?;
+            looped_async.ev_loop_recv_consumed[slot].record(stream)?;
         } else if let Some(loop_stream) = pp_loop_stream {
-            if is_async && runner.can_async_loop_recv(xfer_tokens) {
-                let (slot, wait_prev) = glm_async.loop_ring_tracker.next_recv_slot();
+            if is_async && runner.can_async_loop(false, xfer_tokens) {
+                let (slot, wait_prev) = looped_async.loop_ring_tracker.next_recv_slot();
                 if wait_prev {
-                    stream_wait_event(loop_stream, &glm_async.ev_loop_recv_consumed[slot])?;
+                    stream_wait_event(loop_stream, &looped_async.ev_loop_recv_consumed[slot])?;
                 }
-                if runner.pp_loop_recv_ib_rank0_slot(slot, xfer_tokens, loop_stream)? {
-                    glm_async.ev_loop_recv_done[slot].record(loop_stream)?;
-                    stream_wait_event(stream, &glm_async.ev_loop_recv_done[slot])?;
+                if runner.pp_loop_recv_ib_rank0(Some(slot), xfer_tokens, loop_stream)? {
+                    looped_async.ev_loop_recv_done[slot].record(loop_stream)?;
+                    stream_wait_event(stream, &looped_async.ev_loop_recv_done[slot])?;
                     runner.pp_stage_loop_recv_slot_to_buf(slot, xfer_tokens, stream)?;
-                    glm_async.ev_loop_recv_consumed[slot].record(stream)?;
+                    looped_async.ev_loop_recv_consumed[slot].record(stream)?;
                 }
             } else {
-                glm_async.ev_loop_eager.record(stream)?;
-                stream_wait_event(loop_stream, &glm_async.ev_loop_eager)?;
-                runner.pp_loop_recv_ib_rank0(xfer_tokens, loop_stream)?;
+                looped_async.ev_loop_eager.record(stream)?;
+                stream_wait_event(loop_stream, &looped_async.ev_loop_eager)?;
+                let _ = runner.pp_loop_recv_ib_rank0(None, xfer_tokens, loop_stream)?;
                 stream_sync(loop_stream)?;
             }
         } else {
-            runner.pp_loop_recv_ib_rank0(xfer_tokens, stream)?;
+            let _ = runner.pp_loop_recv_ib_rank0(None, xfer_tokens, stream)?;
         }
     }
     runner.pp_loop_broadcast_tp(tp_comm, xfer_tokens, stream)
@@ -564,49 +568,55 @@ pub(super) fn finish_loop_recv(
 #[allow(clippy::too_many_arguments)]
 pub(super) fn prepare_pass_b_alt(
     sess: &Session,
-    runner: &mut GlmLoopRank,
-    glm_async: &mut GlmLoopAsyncState,
+    runner: &mut dyn LoopedPpStage,
+    looped_async: &mut LoopedPpAsyncState,
     input: &StepInput,
     bucket_batch: usize,
     verify_k: usize,
     stream: OnecatStream,
 ) -> Result<bool> {
     let copy_stream = sess.copy_stream();
-    if copy_stream.is_null() || copy_stream == stream || !runner.has_step_io_alt() {
+    if copy_stream.is_null() || copy_stream == stream || !runner.stage_info().has_step_io_alt {
         return Ok(false);
     }
-    if glm_async.step_io_b_dma_pending {
-        glm_async.ev_step_io_b_dma_done.sync()?;
-        glm_async.step_io_b_dma_pending = false;
+    if looped_async.step_io_b_dma_pending {
+        looped_async.ev_step_io_b_dma_done.sync()?;
+        looped_async.step_io_b_dma_pending = false;
     }
-    if glm_async.step_io_b_d2d_pending {
-        stream_wait_event(copy_stream, &glm_async.ev_step_io_b_d2d_done)?;
+    if looped_async.step_io_b_d2d_pending {
+        stream_wait_event(copy_stream, &looped_async.ev_step_io_b_d2d_done)?;
     }
     let vk = verify_k.max(1);
     if !runner.prepare_step_io_alt(input, bucket_batch, vk, copy_stream)? {
         return Ok(false);
     }
-    glm_async.ev_step_io_b_dma_done.record(copy_stream)?;
-    glm_async.step_io_b_dma_pending = true;
-    stream_wait_event(stream, &glm_async.ev_step_io_b_dma_done)?;
+    looped_async.ev_step_io_b_dma_done.record(copy_stream)?;
+    looped_async.step_io_b_dma_pending = true;
+    stream_wait_event(stream, &looped_async.ev_step_io_b_dma_done)?;
     let max_bt = input.max_blocks_per_seq.max(1) as usize;
     let actual_b = input.num_seqs.max(0) as usize;
-    let same_shape = glm_async.main_step_io_shape == Some((bucket_batch, vk));
-    let copied =
-        runner.copy_step_io_alt_to_main(bucket_batch, actual_b, vk, max_bt, same_shape, stream)?;
+    let same_shape = looped_async.main_step_io_shape == Some((bucket_batch, vk));
+    let shape = LoopedAltIoShape {
+        bucket_batch,
+        actual_b,
+        verify_k: vk,
+        max_blocks_per_seq: max_bt,
+        same_shape,
+    };
+    let copied = runner.copy_step_io_alt_to_main(shape, stream)?;
     if copied {
-        glm_async.ev_step_io_b_d2d_done.record(stream)?;
-        glm_async.step_io_b_d2d_pending = true;
-        glm_async.main_step_io_shape = Some((bucket_batch, vk));
+        looped_async.ev_step_io_b_d2d_done.record(stream)?;
+        looped_async.step_io_b_d2d_pending = true;
+        looped_async.main_step_io_shape = Some((bucket_batch, vk));
     }
     Ok(copied)
 }
 
 #[allow(clippy::too_many_arguments)]
-pub(super) fn resolve_glm_verify_greedy(
+pub(super) fn resolve_looped_verify_greedy(
     sess: &Session,
     tp_comm: Option<&Comm>,
-    runner: &mut GlmLoopRank,
+    runner: &mut dyn LoopedPpStage,
     sb: &mut super::stage_worker::StageSamplerBufs,
     async_state: &super::stage_worker::StageAsyncState,
     step: &super::wire::PpStepWire,
@@ -614,7 +624,6 @@ pub(super) fn resolve_glm_verify_greedy(
     xfer_tokens: i32,
     stream: OnecatStream,
 ) -> Result<(Vec<i32>, Vec<i32>, bool)> {
-    use onecat_models::ModelRunner;
     let b = step.input.num_seqs as usize;
     let total_verify = b * verify_k;
     let has_fused = (xfer_tokens as usize) <= 512
@@ -646,10 +655,15 @@ pub(super) fn resolve_glm_verify_greedy(
         tok_src_buf.copy_to_host_slice(dst, copy_stream)?;
         async_state.ev_vtoks_ready.record(copy_stream)?;
     }
-    // Overlap DFlash2 `aux_cat + fc + push_1stage_rms_norm + 5L ctx k/v_proj` on `compute_stream`
+    // Overlap speculative `aux_cat + fc + push_1stage_rms_norm + ctx k/v_proj` on `compute_stream`
     // while `copy_stream` DMAs `vtoks` D2H and CPU computes `accepted_counts`!
-    let ctx_proj_ready = if runner.has_dflash2() && total_verify > 0 {
-        runner.dflash2_prepare_ctx_proj(sess, tp_comm, total_verify as i32, stream)?
+    let ctx_proj_ready = if runner.has_mtp() && total_verify > 0 {
+        let env = LoopedExecEnv {
+            sess,
+            tp_comm,
+            stream,
+        };
+        runner.prepare_spec_ctx_proj(env, total_verify as i32)?
     } else {
         false
     };
@@ -688,13 +702,13 @@ mod tests {
 
     #[test]
     fn recv_planner_c2_ping_pong_stages_1_2_3() -> Result<()> {
-        fn tk(o: Option<GlmForwardRecvTicket>) -> Option<(u64, Option<u64>, i32)> {
+        fn tk(o: Option<LoopedForwardRecvTicket>) -> Option<(u64, Option<u64>, i32)> {
             o.map(|t| (t.recv_seq, t.async_gen, t.xfer_tokens))
         }
         let slot_cap = 128 * 64;
-        let mut p1 = GlmRecvPlanner::new(1, 32, slot_cap);
-        let mut p2 = GlmRecvPlanner::new(2, 64, slot_cap);
-        let mut p3 = GlmRecvPlanner::new(3, 64, slot_cap);
+        let mut p1 = LoopedRecvPlanner::new(1, 32, slot_cap);
+        let mut p2 = LoopedRecvPlanner::new(2, 64, slot_cap);
+        let mut p3 = LoopedRecvPlanner::new(3, 64, slot_cap);
 
         // MB0: PASS_A_ONLY (xfer=6) -> S1: 1 recv(6), S2: 1 recv(6), S3: 0 recvs
         let (s1_0, _, _) = p1.plan_tickets(STEP_LOOP_OP_PASS_A_ONLY, 6, true, true)?;
@@ -744,16 +758,16 @@ mod tests {
 
     #[test]
     fn recv_plan_bus_drains_after_all_tp_ranks() -> Result<()> {
-        let bus = GlmRecvPlanBus::new(4);
-        let p0 = GlmStepRecvPlan {
-            pass_a: Some(GlmForwardRecvTicket {
+        let bus = LoopedRecvPlanBus::new(4);
+        let p0 = LoopedStepRecvPlan {
+            pass_a: Some(LoopedForwardRecvTicket {
                 recv_seq: 0,
                 async_gen: Some(0),
                 xfer_tokens: 6,
             }),
             pass_b: None,
         };
-        let p1 = GlmStepRecvPlan::default();
+        let p1 = LoopedStepRecvPlan::default();
         bus.push(0, p0)?;
         bus.push(1, p1)?;
         assert_eq!(bus.take(1)?, p1);

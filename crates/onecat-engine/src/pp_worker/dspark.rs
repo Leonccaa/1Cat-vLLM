@@ -9,7 +9,7 @@ use onecat_models::deepseek_v41::{DSPARK_BLOCK_SIZE, DSPARK_VERIFY_K};
 
 use crate::request::TokenLogprobInfo;
 
-use super::adaptive_verify::{DSPARK_MAX_CONCURRENCY, resolve_glm_loop_verify_k};
+use super::adaptive_verify::{DSPARK_MAX_CONCURRENCY, resolve_looped_pp_verify_k};
 use super::coordinator::{InFlightMb, InFlightSeq, PpCoordinator};
 use super::prefill_pipe::prefill_step_conflicts_with_in_flight;
 use super::radix_sync::{MicroBatchSlice, plan_micro_batches};
@@ -208,7 +208,7 @@ impl PpCoordinator {
         //    so the rest of the batch stays speculative.
         if use_dspark && b <= DSPARK_MAX_CONCURRENCY {
             let active_verify_k = if self.uses_looped_pp {
-                resolve_glm_loop_verify_k(b, self.spec_dynamic)
+                resolve_looped_pp_verify_k(b, self.spec_dynamic)
             } else {
                 self.adaptive_verify
                     .resolve_verify_k(b, self.pp_size, self.spec_dynamic)
@@ -422,7 +422,7 @@ impl PpCoordinator {
                         );
                     }
                     let next_verify_k = if self.uses_looped_pp {
-                        resolve_glm_loop_verify_k(b, self.spec_dynamic)
+                        resolve_looped_pp_verify_k(b, self.spec_dynamic)
                     } else {
                         self.adaptive_verify
                             .resolve_verify_k(b, self.pp_size, self.spec_dynamic)

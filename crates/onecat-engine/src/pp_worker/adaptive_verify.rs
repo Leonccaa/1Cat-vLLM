@@ -20,21 +20,21 @@ pub(super) const STAGING_BLOCKS_PER_SLOT: usize = 8;
 pub(super) const ADAPTIVE_DSPARK_WIDTHS: [(usize, usize); 7] =
     [(1, 5), (2, 5), (4, 4), (8, 3), (16, 2), (32, 2), (64, 1)];
 
-/// GLM-5.4 (`GlmLoop`) DFlash2 draft-width breakpoints `(min_total_batch, draft_k)`:
+/// Looped-PP speculative draft-width breakpoints `(min_total_batch, draft_k)`:
 /// `C1..4: 5, C5..11: 3, C12..63: 2, C64+: 1` (`verify_k = 1 + draft_k`).
 /// Preserves `C1:5, C2:5, C4:5, C8:3, C16:2` while eliminating `C=5..7` (`M=12`) and
 /// `C=12..15` (`M=16`) ramp/tail latency spikes.
-pub(super) const GLM_LOOP_DFLASH2_WIDTHS: [(usize, usize); 7] =
+pub(super) const LOOPED_PP_SPEC_WIDTHS: [(usize, usize); 7] =
     [(1, 5), (2, 5), (4, 5), (5, 3), (12, 2), (32, 2), (64, 1)];
 
 #[inline]
-pub(super) fn resolve_glm_loop_verify_k(total_batch: usize, spec_dynamic: bool) -> usize {
+pub(super) fn resolve_looped_pp_verify_k(total_batch: usize, spec_dynamic: bool) -> usize {
     if !spec_dynamic {
         return DSPARK_VERIFY_K;
     }
     let b = total_batch.max(1);
-    let mut chosen = GLM_LOOP_DFLASH2_WIDTHS[0].1;
-    for &(min_b, width) in &GLM_LOOP_DFLASH2_WIDTHS {
+    let mut chosen = LOOPED_PP_SPEC_WIDTHS[0].1;
+    for &(min_b, width) in &LOOPED_PP_SPEC_WIDTHS {
         if b >= min_b {
             chosen = width;
         } else {
@@ -448,7 +448,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn glm_loop_verify_k_ramp_and_tail_breakpoints() {
+    fn looped_pp_verify_k_ramp_and_tail_breakpoints() {
         let cases: &[(usize, usize)] = &[
             (1, 6),
             (2, 6),
@@ -467,9 +467,9 @@ mod tests {
             (64, 2),
         ];
         for &(c, exp_vk) in cases {
-            assert_eq!(resolve_glm_loop_verify_k(c, true), exp_vk, "C={c}");
+            assert_eq!(resolve_looped_pp_verify_k(c, true), exp_vk, "C={c}");
             assert_eq!(
-                resolve_glm_loop_verify_k(c, false),
+                resolve_looped_pp_verify_k(c, false),
                 DSPARK_VERIFY_K,
                 "C={c} fixed"
             );

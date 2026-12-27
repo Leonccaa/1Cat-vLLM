@@ -4,14 +4,16 @@
 
 use anyhow::{Result, bail};
 use onecat_ops::attention as ops_attn;
+use onecat_ops::mem as ops_mem;
 use onecat_ops::{DeviceMutPtr, Event, PinnedBuf, Session, Stream};
 use onecat_plan::{KvCodecKind, ModelConfig, SM70ExecutionPlan};
 use onecat_weights::WeightArena;
-use tracing::info;
+use tracing::{info, warn};
 
 use crate::blocks::{
-    DFlash2DraftHeadMode, DFlash2HostConfig, SharedDFlash2Engine, StepDeviceStaging,
-    StepStagingConfig, VocabParallelEmbed, detect_dflash2_meta,
+    DEFAULT_DEFERRED_RUNTIME_BYTES, DFlash2DraftHeadMode, DFlash2HostConfig, PostKvDeferredReserve,
+    SharedDFlash2Engine, StepDeviceStaging, StepStagingConfig, VocabParallelEmbed,
+    default_graph_headroom_bytes, detect_dflash2_meta, query_live_kv_budget,
 };
 use crate::deepseek_v41::{DSPARK_VERIFY_K, PP_ASYNC_MAX_TOKENS};
 
@@ -22,6 +24,8 @@ use super::types::{
     GlmPipelineConfig,
 };
 use super::weights::load_stage_weights;
+
+const MIB: usize = 1024 * 1024;
 
 impl GlmLoopRank {
     /// Initializes a GLM-5.4 (`GlmLoop`) rank for single-node PP1 or multi-node PP4 x TP4.
@@ -391,19 +395,88 @@ impl GlmLoopRank {
             sess.alloc_buffer(loop_recv_ring_bytes)?,
         ];
 
-        // Size DCP-sharded 576-dim KV + Indexer pool from remaining free VRAM.
-        let free_vram = onecat_ops::device_query(sess.device_id())?.free_vram_bytes as usize;
-        let df_reserve = dflash2_meta.as_ref().map_or(0usize, |m| {
-            m.estimate_scratch_vram_bytes(tp_size, max_batch.min(16), max_step_tokens)
-                + m.rope_table_bytes(max_rope_pos as usize)
-        });
-        let base_safety = if dflash2_meta.is_some() {
-            640usize * 1024 * 1024
-        } else {
-            384usize * 1024 * 1024
+        let kv_copy_cap = (max_batch * 2).max(256);
+        let d_kv_copy_src = sess.alloc_buffer(kv_copy_cap * 4)?;
+        let d_kv_copy_dst = sess.alloc_buffer(kv_copy_cap * 4)?;
+        let h_kv_copy_src = PinnedBuf::zeroed(kv_copy_cap)?;
+        let h_kv_copy_dst = PinnedBuf::zeroed(kv_copy_cap)?;
+
+        let step_io_cfg = StepStagingConfig {
+            max_step_tokens,
+            max_batch,
+            max_pad_tokens: max_verify_rows.max(max_batch),
+            max_blocks_per_seq_cap,
+            dummy_kv_block: 0,
+            dummy_state_slot,
+            has_slot_mapping: true,
+            has_state_slots: true,
+            has_token_to_seq: true,
+            has_mrope_positions: false,
         };
-        let safety_reserve = base_safety + df_reserve;
-        let avail_kv = free_vram.saturating_sub(safety_reserve);
+        let step_io = StepDeviceStaging::alloc(sess, &step_io_cfg, stream)?;
+        let step_io_b = if pp_size > 1 && (pp_stage == 1 || pp_stage == 2) {
+            Some(StepDeviceStaging::alloc(sess, &step_io_cfg, stream)?)
+        } else {
+            None
+        };
+
+        // All-Fixed-First Phase 1: initialize DFlash2 fixed weights, M8 packs, RoPE, aux taps,
+        // and draft scratch BEFORE querying live VRAM for KV caches.
+        let df_max_batch = max_batch.clamp(1, 16);
+        let mut dflash2 = if let Some(ref df_meta) = dflash2_meta {
+            let df_steps = if pp_size > 1 {
+                plan.mtp_steps.clamp(1, DSPARK_VERIFY_K - 1)
+            } else {
+                plan.mtp_steps.clamp(1, df_meta.max_steps())
+            };
+            let mut eng = SharedDFlash2Engine::init_without_kv(
+                sess,
+                &arena,
+                df_meta,
+                DFlash2HostConfig {
+                    hidden_size,
+                    vocab_size,
+                    rms_eps: model_cfg.rms_norm_eps,
+                    gemma_rms_norm: false,
+                    rope_theta: model_cfg.rope_theta,
+                    tp_size,
+                    rank,
+                    kv_codec: KvCodecKind::Int8PerTokenHead,
+                    block_size,
+                    total_kv_blocks: 0,
+                    max_pos: max_rope_pos as usize,
+                    max_step_tokens,
+                    max_batch,
+                    max_blocks_per_seq_cap,
+                    dummy_kv_block: 0,
+                    dummy_gdn_slot: dummy_state_slot,
+                    phys_dummy_gdn_slot: dummy_state_slot,
+                    df_max_batch,
+                    df_steps,
+                    target_layer_ids: None,
+                    mask_token_id: None,
+                    draft_head_mode: DFlash2DraftHeadMode::QpnOrCertify,
+                },
+                stream,
+            )?;
+            eng.draft_only_graph = true;
+            Some(eng)
+        } else {
+            None
+        };
+        let h_df_slots = PinnedBuf::filled(
+            if dflash2.is_some() {
+                max_step_tokens
+            } else {
+                0
+            },
+            0,
+        )?;
+
+        // Sync after all fixed GPU allocations so live `device_query` reflects 100% of physically
+        // resident fixed VRAM (weights, LM head QPN, scratch, workspace, PP rings, SWA win_ring,
+        // step_io, and DFlash2 Phase-1) before sizing KV caches (#2239 Size-KV-Last).
+        ops_mem::stream_sync(stream)?;
 
         // Per physical block (in bytes) on this rank:
         // - c_kv_i8: bs * 512, c_kv_scales: bs * 8 * 4, k_rope_fp16: bs * 64 * 2 -> bs * 672 B/layer
@@ -411,21 +484,80 @@ impl GlmLoopRank {
         let bs = block_size as usize;
         let main_bytes_per_phys =
             loaded.layers.len() * bs * (512 + 32 + 128) + loaded.num_idx_slots * bs * (128 + 8);
-        // DFlash2 KV is NOT DCP-sharded, so per physical virtual block it uses `df_bpb * dcp_size`.
-        let df_bpb_per_vblock = dflash2_meta.as_ref().map_or(0usize, |m| {
-            m.kv_bytes_per_block(tp_size, bs, KvCodecKind::Int8PerTokenHead)
-        });
-        let bytes_per_vblock = (main_bytes_per_phys / dcp_size.max(1)).max(1) + df_bpb_per_vblock;
-        let max_vblocks_by_vram = avail_kv / bytes_per_vblock;
-        let target_vblocks = if plan.vram.num_kv_blocks > 0 {
-            plan.vram.num_kv_blocks.min(max_vblocks_by_vram)
-        } else {
-            max_vblocks_by_vram
+        // DFlash2 KV is NOT DCP-sharded: every virtual block occupies `df_bpb_per_vblock` on each
+        // rank of the last stage, plus `(1 + df_max_batch)` dummy/scratch tail blocks.
+        let (df_bpb_per_vblock, df_kv_tail_bytes, df_spec_steps) = match dflash2.as_ref() {
+            Some(df) => {
+                let bpb = df.shared.paged_kv_bytes_per_block();
+                let tail = (1 + df_max_batch)
+                    .saturating_mul(bpb)
+                    .saturating_add(df.shared.num_layers.saturating_mul(512));
+                (bpb, tail, df.shared.steps)
+            }
+            None => (0, 0, 0),
         };
-        let usable_kv_blocks = target_vblocks.saturating_sub(dcp_size).max(16);
+        let bytes_per_vblock = main_bytes_per_phys
+            .div_ceil(dcp_size)
+            .max(1)
+            .saturating_add(df_bpb_per_vblock);
+        let kv_tail_fixed_bytes = main_bytes_per_phys
+            .saturating_mul(2)
+            .saturating_add(df_kv_tail_bytes);
+
+        let deferred = PostKvDeferredReserve {
+            vision_workspace_bytes: 0,
+            graph_headroom_bytes: default_graph_headroom_bytes(
+                plan.enable_cudagraph,
+                df_spec_steps,
+            ),
+            prefill_lane_bytes: 0,
+            deferred_runtime_bytes: if pp_size <= 1 {
+                DEFAULT_DEFERRED_RUNTIME_BYTES
+            } else if is_last {
+                64 * MIB
+            } else {
+                32 * MIB
+            },
+            post_kv_fixed_bytes: kv_tail_fixed_bytes,
+        };
+        let live = query_live_kv_budget(sess, plan, deferred, plan.vram.kv_cache_bytes as usize);
+        let max_indexable = (i32::MAX as usize / bs.max(1)).saturating_sub(1 + df_max_batch);
+        let raw_usable_vblocks = (live.avail_bytes / bytes_per_vblock).min(max_indexable);
+        // Align usable virtual blocks to a multiple of `dcp_size` so DCP shards stay balanced,
+        // without clamping downward to a conservative pre-load `plan.vram.num_kv_blocks` estimate.
+        let usable_kv_blocks = (raw_usable_vblocks / dcp_size) * dcp_size;
+        let min_usable_blocks = (if dflash2.is_some() { 32 } else { 16 }).max(dcp_size * 4);
+        if usable_kv_blocks < min_usable_blocks {
+            bail!(
+                "GLM-5.4 stage {pp_stage}/{pp_size} rank {rank}: insufficient live VRAM for KV cache \
+                 ({usable_kv_blocks} usable blocks < minimum {min_usable_blocks}; \
+                 free_now_mb={}, target_free_mb={}, deferred_mb={}, avail_kv_mb={}, \
+                 bytes_per_vblock={bytes_per_vblock}, gpu_memory_util={:.3}). \
+                 Raise --gpu-memory-util (e.g. 0.98), rebalance PP stage layers, or reduce --prefill-chunk.",
+                live.free_now_bytes >> 20,
+                live.target_free_bytes >> 20,
+                live.deferred_bytes >> 20,
+                live.avail_bytes >> 20,
+                plan.gpu_memory_util
+            );
+        }
+        if rank == 0 && usable_kv_blocks * bs < plan.max_context {
+            warn!(
+                pp_stage,
+                pp_size,
+                usable_kv_blocks,
+                usable_kv_tokens = usable_kv_blocks * bs,
+                max_context = plan.max_context,
+                free_now_mb = live.free_now_bytes >> 20,
+                target_free_mb = live.target_free_bytes >> 20,
+                deferred_mb = live.deferred_bytes >> 20,
+                gpu_memory_util = plan.gpu_memory_util,
+                "GLM-5.4 live KV capacity is below plan.max_context; raise --gpu-memory-util (e.g. 0.98) or rebalance PP stage layers"
+            );
+        }
         let dummy_kv_block = usable_kv_blocks as i32;
         let total_vblocks = usable_kv_blocks + 1;
-        let phys_blocks = total_vblocks.div_ceil(dcp_size.max(1)) + 1;
+        let phys_blocks = total_vblocks.div_ceil(dcp_size) + 1;
         let phys_dummy_kv_block = (phys_blocks - 1) as i32;
         let graph_max_kv_len = (usable_kv_blocks * bs).min(plan.max_context) as i32;
 
@@ -445,74 +577,19 @@ impl GlmLoopRank {
             k_idx_scales.push(sess.alloc_zeroed(phys_blocks * bs * 2 * 4, stream)?);
         }
 
-        let kv_copy_cap = (max_batch * 2).max(256);
-        let d_kv_copy_src = sess.alloc_buffer(kv_copy_cap * 4)?;
-        let d_kv_copy_dst = sess.alloc_buffer(kv_copy_cap * 4)?;
-        let h_kv_copy_src = PinnedBuf::zeroed(kv_copy_cap)?;
-        let h_kv_copy_dst = PinnedBuf::zeroed(kv_copy_cap)?;
-
-        let step_io_cfg = StepStagingConfig {
-            max_step_tokens,
-            max_batch,
-            max_pad_tokens: max_verify_rows.max(max_batch),
-            max_blocks_per_seq_cap,
-            dummy_kv_block,
-            dummy_state_slot,
-            has_slot_mapping: true,
-            has_state_slots: true,
-            has_token_to_seq: true,
-            has_mrope_positions: false,
-        };
-        let step_io = StepDeviceStaging::alloc(sess, &step_io_cfg, stream)?;
-        let step_io_b = if pp_size > 1 && (pp_stage == 1 || pp_stage == 2) {
-            Some(StepDeviceStaging::alloc(sess, &step_io_cfg, stream)?)
-        } else {
-            None
-        };
-
-        let df_max_batch = max_batch.clamp(1, 16);
+        // Phase 2: attach DFlash2 context KV caches sized to the live-budgeted virtual block count.
         let df_scratch_block_base = total_vblocks as i32;
-        let dflash2 = if let Some(ref df_meta) = dflash2_meta {
-            let df_steps = if pp_size > 1 {
-                plan.mtp_steps.clamp(1, DSPARK_VERIFY_K - 1)
-            } else {
-                plan.mtp_steps.clamp(1, df_meta.max_steps())
-            };
-            let mut eng = SharedDFlash2Engine::init(
+        if let Some(ref mut df) = dflash2 {
+            df.attach_kv_caches(
                 sess,
-                &arena,
-                df_meta,
-                DFlash2HostConfig {
-                    hidden_size,
-                    vocab_size,
-                    rms_eps: model_cfg.rms_norm_eps,
-                    gemma_rms_norm: false,
-                    rope_theta: model_cfg.rope_theta,
-                    tp_size,
-                    rank,
-                    kv_codec: KvCodecKind::Int8PerTokenHead,
-                    block_size,
-                    total_kv_blocks: total_vblocks + df_max_batch,
-                    max_pos: max_rope_pos as usize,
-                    max_step_tokens,
-                    max_batch,
-                    max_blocks_per_seq_cap,
-                    dummy_kv_block,
-                    dummy_gdn_slot: dummy_state_slot,
-                    phys_dummy_gdn_slot: dummy_state_slot,
-                    df_max_batch,
-                    df_steps,
-                    target_layer_ids: None,
-                    mask_token_id: None,
-                    draft_head_mode: DFlash2DraftHeadMode::QpnOrCertify,
-                },
+                total_vblocks + df_max_batch,
+                dummy_kv_block,
+                dummy_state_slot,
+                dummy_state_slot,
+                max_blocks_per_seq_cap,
                 stream,
             )?;
-            eng.draft_only_graph = true;
-            Some(eng)
-        } else {
-            None
-        };
+        }
 
         if rank == 0 {
             info!(
@@ -523,7 +600,14 @@ impl GlmLoopRank {
                 max_step_tokens,
                 dcp_chunk_rows,
                 idx_score_chunk_rows,
+                used_live_query = live.used_live_query,
+                free_now_mb = live.free_now_bytes >> 20,
+                target_free_mb = live.target_free_bytes >> 20,
+                deferred_mb = live.deferred_bytes >> 20,
+                avail_kv_mb = live.avail_bytes >> 20,
+                bytes_per_vblock,
                 usable_kv_blocks,
+                plan_kv_blocks = plan.vram.num_kv_blocks,
                 phys_blocks,
                 usable_state_slots,
                 num_prefix_slots,
@@ -537,18 +621,9 @@ impl GlmLoopRank {
                     .is_some_and(VocabParallelEmbed::is_sharded),
                 has_qpn4_lm_head = loaded.lm_head.has_qpn4_certify(),
                 has_dflash2 = dflash2.is_some(),
-                "initialized GLM-5.4 (GlmLoop) stage rank"
+                "initialized GLM-5.4 (GlmLoop) stage rank (All-Fixed-First Size-KV-Last)"
             );
         }
-
-        let h_df_slots = PinnedBuf::filled(
-            if dflash2.is_some() {
-                max_step_tokens
-            } else {
-                0
-            },
-            0,
-        )?;
         Ok(Self {
             _arena: arena,
             rank,

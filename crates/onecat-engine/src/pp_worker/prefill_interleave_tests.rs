@@ -1,12 +1,12 @@
 // SPDX-License-Identifier: LicenseRef-MITNC-1.0
 // Copyright (c) 2025-2026 1CatAI and contributors
-// 1Cat-vLLM 2.3.1 — Unit tests for GLM-5.4 Loop-PP4 Interleaved Prefill Pipelining.
+// 1Cat-vLLM 2.3.1 — Unit tests for Looped PP4 Interleaved Prefill Pipelining.
 
 use std::collections::VecDeque;
 
 use anyhow::Result;
 
-use super::super::glm_loop_async::{GlmForwardRecvTicket, GlmRecvPlanner};
+use super::super::looped_pp_async::{LoopedForwardRecvTicket, LoopedRecvPlanner};
 use super::super::prefill_pipe::{
     build_prefill_sub_step, next_prefill_frame_mode, plan_prefill_sub_chunks,
     prefill_interleave_enabled, prefill_max_in_flight, prefill_should_split_balanced,
@@ -271,16 +271,16 @@ fn standalone_short_single_4k_split_interleave_and_single_chunk_fast_path() {
 }
 
 #[test]
-fn glm_recv_planner_eager_prefill_defers_stage2_pass_b_and_keeps_decode_async() -> Result<()> {
-    fn tk(o: Option<GlmForwardRecvTicket>) -> Option<(u64, Option<u64>, i32)> {
+fn looped_recv_planner_eager_prefill_defers_stage2_pass_b_and_keeps_decode_async() -> Result<()> {
+    fn tk(o: Option<LoopedForwardRecvTicket>) -> Option<(u64, Option<u64>, i32)> {
         o.map(|t| (t.recv_seq, t.async_gen, t.xfer_tokens))
     }
     let bpt_s1 = 6144 * 2;
     let bpt_s2 = 6144 * 4 + 4 + 2048 * 4;
     let bpt_s3 = 6144 * 6;
-    let mut p1 = GlmRecvPlanner::new(1, bpt_s1, 4096 * bpt_s1);
-    let mut p2 = GlmRecvPlanner::new(2, bpt_s2, 4096 * bpt_s2);
-    let mut p3 = GlmRecvPlanner::new(3, bpt_s3, 4096 * bpt_s3);
+    let mut p1 = LoopedRecvPlanner::new(1, bpt_s1, 4096 * bpt_s1);
+    let mut p2 = LoopedRecvPlanner::new(2, bpt_s2, 4096 * bpt_s2);
+    let mut p3 = LoopedRecvPlanner::new(3, bpt_s3, 4096 * bpt_s3);
 
     // 1. Eager 4-chunk prefill (`is_graph = false`): PASS_A_ONLY(1024) -> INTERLEAVE(2048) ->
     //    INTERLEAVE(4096) -> INTERLEAVE(512) -> FLUSH_B.

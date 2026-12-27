@@ -889,6 +889,253 @@ void test_latent576_prefill_h64(OnecatSession sess, OnecatStream stream) {
   }
 }
 
+void test_mxfp4_qpngu_bm16_parity(OnecatSession sess, OnecatStream stream) {
+  const int E = 32, H = 6144, I = 512, topk = 8, M_PAD = 65;
+  const float lut[16] = {0, 0.5f, 1, 1.5f, 2, 3, 4, 6,
+                         0, -0.5f, -1, -1.5f, -2, -3, -4, -6};
+  std::vector<uint8_t> w13c(static_cast<size_t>(E) * 2 * I * (H / 2));
+  std::vector<uint8_t> w13s(static_cast<size_t>(E) * 2 * I * (H / 32));
+  std::vector<uint8_t> w2c(static_cast<size_t>(E) * H * (I / 2));
+  std::vector<uint8_t> w2s(static_cast<size_t>(E) * H * (I / 32));
+  for (size_t i = 0; i < w13c.size(); ++i) {
+    const uint32_t h = static_cast<uint32_t>(i) * 2654435761u ^ 0x13579BDFu;
+    w13c[i] = static_cast<uint8_t>((h >> 16) & 0xFFu);
+  }
+  for (size_t i = 0; i < w13s.size(); ++i) {
+    w13s[i] = static_cast<uint8_t>(122u + ((i * 7u + 3u) % 3u));
+  }
+  for (size_t i = 0; i < w2c.size(); ++i) {
+    const uint32_t h = static_cast<uint32_t>(i) * 2246822519u ^ 0x2468ACE0u;
+    w2c[i] = static_cast<uint8_t>((h >> 16) & 0xFFu);
+  }
+  for (size_t i = 0; i < w2s.size(); ++i) {
+    w2s[i] = static_cast<uint8_t>(122u + ((i * 5u + 1u) % 3u));
+  }
+
+  void *dw13c = nullptr, *dw13s = nullptr, *dw2c = nullptr, *dw2s = nullptr;
+  void *dws = nullptr, *dx = nullptr, *dsh = nullptr;
+  float *dg13 = nullptr, *dg2 = nullptr, *dweights = nullptr;
+  float *dout = nullptr, *dout_ref = nullptr;
+  int32_t* dids = nullptr;
+  const size_t ws_bytes = 64u * 1024u * 1024u;
+  CHECK_CUDA(cudaMalloc(&dw13c, w13c.size()));
+  CHECK_CUDA(cudaMalloc(&dw13s, w13s.size()));
+  CHECK_CUDA(cudaMalloc(&dw2c, w2c.size()));
+  CHECK_CUDA(cudaMalloc(&dw2s, w2s.size()));
+  CHECK_CUDA(cudaMalloc(&dg13, static_cast<size_t>(E) * sizeof(float)));
+  CHECK_CUDA(cudaMalloc(&dg2, static_cast<size_t>(E) * sizeof(float)));
+  CHECK_CUDA(cudaMalloc(&dws, ws_bytes));
+  CHECK_CUDA(cudaMalloc(&dx, static_cast<size_t>(M_PAD) * H * sizeof(half)));
+  CHECK_CUDA(cudaMalloc(&dsh, static_cast<size_t>(M_PAD) * H * sizeof(half)));
+  CHECK_CUDA(cudaMalloc(&dids, static_cast<size_t>(M_PAD) * topk * 4));
+  CHECK_CUDA(cudaMalloc(&dweights, static_cast<size_t>(M_PAD) * topk * 4));
+  CHECK_CUDA(cudaMalloc(&dout, static_cast<size_t>(M_PAD) * H * 4));
+  CHECK_CUDA(cudaMalloc(&dout_ref, static_cast<size_t>(M_PAD) * H * 4));
+
+  CHECK_CUDA(cudaMemcpy(dw13c, w13c.data(), w13c.size(), cudaMemcpyHostToDevice));
+  CHECK_CUDA(cudaMemcpy(dw13s, w13s.data(), w13s.size(), cudaMemcpyHostToDevice));
+  CHECK_CUDA(cudaMemcpy(dw2c, w2c.data(), w2c.size(), cudaMemcpyHostToDevice));
+  CHECK_CUDA(cudaMemcpy(dw2s, w2s.data(), w2s.size(), cudaMemcpyHostToDevice));
+
+  OnecatMoeMxfp4PrepackDesc p13{dw13c, dw13s, dg13, dws, ws_bytes, E, 2 * I, H};
+  OnecatMoeMxfp4PrepackDesc p2{dw2c, dw2s, dg2, dws, ws_bytes, E, H, I};
+  CHECK_OK(onecat_moe_mxfp4_qpn_prepack(sess, &p13, stream));
+  CHECK_OK(onecat_moe_mxfp4_qpn_prepack(sess, &p2, stream));
+  OnecatMoeMxfp4QpnGuRepackDesc rdesc{dw13c, dw13s, dws, ws_bytes, E, I, H};
+  CHECK_OK(onecat_moe_mxfp4_qpngu_repack(&rdesc, stream));
+  CHECK_OK(onecat_stream_sync(stream));
+
+  struct QpnGuCase {
+    int M;
+    bool use_shared;
+    float swiglu_limit;
+    bool force_nslice;
+  };
+  const QpnGuCase cases[] = {
+      {17, false, 0.0f, false},
+      {24, true, 0.0f, false},
+      {32, true, 0.0f, false},
+      {48, false, 0.5f, true},
+      {64, true, 0.0f, false},
+  };
+
+  for (const auto& tc : cases) {
+    const int M = tc.M;
+    std::vector<half> hx(static_cast<size_t>(M_PAD) * H);
+    std::vector<half> hsh(static_cast<size_t>(M_PAD) * H);
+    std::vector<int32_t> hids(static_cast<size_t>(M_PAD) * topk);
+    std::vector<float> hws(static_cast<size_t>(M_PAD) * topk);
+    for (size_t i = 0; i < hx.size(); ++i) {
+      hx[i] = __float2half(det_val(static_cast<int>(i) + M * 97, 0.03f));
+      hsh[i] = __float2half(det_val(static_cast<int>(i) + M * 211 + 7, 0.1f));
+    }
+    // Skewed routing: expert 0 gets M_e = min(M, 25) > 16 (25 for M>=32),
+    // expert 1 gets 17 ([16,1]), expert 2 gets 16, expert 3 gets 8, experts
+    // 28..31 stay empty (M_e = 0).
+    for (int t = 0; t < M_PAD; ++t) {
+      const int hot0 = std::min(M, 25);
+      hids[t * topk + 0] = (t < hot0) ? 0 : (4 + ((t * 5 + 0) % 24));
+      hids[t * topk + 1] = (t < std::min(M, 17)) ? 1 : (4 + ((t * 5 + 1) % 24));
+      hids[t * topk + 2] = (t < std::min(M, 16)) ? 2 : (4 + ((t * 5 + 2) % 24));
+      hids[t * topk + 3] = (t < std::min(M, 8)) ? 3 : (4 + ((t * 5 + 3) % 24));
+      for (int k = 4; k < topk; ++k) {
+        hids[t * topk + k] = 4 + ((t * 5 + k) % 24);
+      }
+      float wsum = 0.0f;
+      for (int k = 0; k < topk; ++k) {
+        hws[t * topk + k] = 0.15f + 0.04f * static_cast<float>((t + k) % topk);
+        wsum += hws[t * topk + k];
+      }
+      for (int k = 0; k < topk; ++k) hws[t * topk + k] *= (2.5f / wsum);
+    }
+
+    CHECK_CUDA(cudaMemcpy(dx, hx.data(), hx.size() * sizeof(half),
+                          cudaMemcpyHostToDevice));
+    CHECK_CUDA(cudaMemcpy(dsh, hsh.data(), hsh.size() * sizeof(half),
+                          cudaMemcpyHostToDevice));
+    CHECK_CUDA(cudaMemcpy(dids, hids.data(), hids.size() * sizeof(int32_t),
+                          cudaMemcpyHostToDevice));
+    CHECK_CUDA(cudaMemcpy(dweights, hws.data(), hws.size() * sizeof(float),
+                          cudaMemcpyHostToDevice));
+
+    OnecatMoeMxfp4QpnGuForwardDesc fdesc{};
+    fdesc.w13_qcodes_qpngu = dw13c;
+    fdesc.w13_qscales_qpngu = dw13s;
+    fdesc.w13_gscales = dg13;
+    fdesc.w2_qcodes_qpn = dw2c;
+    fdesc.w2_qscales_qpn = dw2s;
+    fdesc.w2_gscales = dg2;
+    fdesc.hidden_fp16 = dx;
+    fdesc.expert_ids = dids;
+    fdesc.expert_weights = dweights;
+    fdesc.shared_out_fp16 = tc.use_shared ? dsh : nullptr;
+    fdesc.moe_out_f32 = dout;
+    fdesc.workspace = dws;
+    fdesc.workspace_bytes = tc.force_nslice ? (2u * 1024u * 1024u) : ws_bytes;
+    fdesc.num_tokens = M;
+    fdesc.num_experts = E;
+    fdesc.top_k = topk;
+    fdesc.hidden_size = H;
+    fdesc.intermediate_size = I;
+    fdesc.swiglu_limit = tc.swiglu_limit;
+
+    CHECK_CUDA(cudaMemset(dout, 0x7F, static_cast<size_t>(M) * H * 4));
+    CHECK_OK(onecat_moe_mxfp4_qpngu_forward_f32(sess, &fdesc, stream));
+
+    OnecatMoeMxfp4QpnGuForwardDesc r64 = fdesc;
+    r64.moe_out_f32 = dout_ref;
+    r64.workspace_bytes = ws_bytes;
+    r64.num_tokens = M_PAD;
+    CHECK_CUDA(cudaMemset(dout_ref, 0x7F, static_cast<size_t>(M_PAD) * H * 4));
+    CHECK_OK(onecat_moe_mxfp4_qpngu_forward_f32(sess, &r64, stream));
+    CHECK_OK(onecat_stream_sync(stream));
+
+    std::vector<float> got(static_cast<size_t>(M) * H);
+    std::vector<float> ref64(static_cast<size_t>(M) * H);
+    CHECK_CUDA(cudaMemcpy(got.data(), dout, got.size() * 4,
+                          cudaMemcpyDeviceToHost));
+    CHECK_CUDA(cudaMemcpy(ref64.data(), dout_ref, ref64.size() * 4,
+                          cudaMemcpyDeviceToHost));
+
+    float max_bm64_err = 0.0f;
+    int non_finite = 0;
+    for (size_t i = 0; i < got.size(); ++i) {
+      if (!std::isfinite(got[i]) || !std::isfinite(ref64[i])) {
+        ++non_finite;
+        continue;
+      }
+      max_bm64_err = std::max(max_bm64_err, std::fabs(got[i] - ref64[i]));
+    }
+
+    // Verify token 0, hot-expert 2nd-tile token 16, and tail token M-1 vs CPU.
+    float max_cpu_err = 0.0f;
+    for (int t : {0, 16, M - 1}) {
+      std::vector<double> ref(H, 0.0);
+      if (tc.use_shared) {
+        for (int c = 0; c < H; ++c) {
+          ref[c] = static_cast<double>(__half2float(hsh[static_cast<size_t>(t) * H + c]));
+        }
+      }
+      for (int k = 0; k < topk; ++k) {
+        const int e = hids[t * topk + k];
+        const float prob = hws[t * topk + k];
+        std::vector<float> act(I);
+        for (int r = 0; r < I; ++r) {
+          double g = 0.0, u = 0.0;
+          const size_t gr = static_cast<size_t>(e) * 2 * I + r;
+          const size_t ur = static_cast<size_t>(e) * 2 * I + I + r;
+          const uint8_t* gp = &w13c[gr * (H / 2)];
+          const uint8_t* up = &w13c[ur * (H / 2)];
+          const uint8_t* gs = &w13s[gr * (H / 32)];
+          const uint8_t* us = &w13s[ur * (H / 32)];
+          for (int blk = 0; blk < H / 32; ++blk) {
+            const double scg = std::ldexp(1.0, static_cast<int>(gs[blk]) - 127);
+            const double scu = std::ldexp(1.0, static_cast<int>(us[blk]) - 127);
+            for (int j = 0; j < 32; j += 2) {
+              const int c = blk * 32 + j;
+              const double x0 = __half2float(hx[static_cast<size_t>(t) * H + c]);
+              const double x1 =
+                  __half2float(hx[static_cast<size_t>(t) * H + c + 1]);
+              const uint8_t bg = gp[c >> 1], bu = up[c >> 1];
+              g += (x0 * lut[bg & 0xF] + x1 * lut[bg >> 4]) * scg;
+              u += (x0 * lut[bu & 0xF] + x1 * lut[bu >> 4]) * scu;
+            }
+          }
+          float gf = __half2float(__float2half(static_cast<float>(g)));
+          float uf = __half2float(__float2half(static_cast<float>(u)));
+          if (tc.swiglu_limit > 0.0f) {
+            gf = std::min(gf, tc.swiglu_limit);
+            uf = std::min(std::max(uf, -tc.swiglu_limit), tc.swiglu_limit);
+          }
+          act[r] = __half2float(
+              __float2half((gf / (1.0f + std::exp(-gf))) * uf * prob));
+        }
+        for (int r = 0; r < H; ++r) {
+          double acc = 0.0;
+          const size_t dr = static_cast<size_t>(e) * H + r;
+          const uint8_t* dp = &w2c[dr * (I / 2)];
+          const uint8_t* ds = &w2s[dr * (I / 32)];
+          for (int blk = 0; blk < I / 32; ++blk) {
+            const double scd = std::ldexp(1.0, static_cast<int>(ds[blk]) - 127);
+            for (int j = 0; j < 32; j += 2) {
+              const int c = blk * 32 + j;
+              const uint8_t bd = dp[c >> 1];
+              acc += (act[c] * lut[bd & 0xF] + act[c + 1] * lut[bd >> 4]) * scd;
+            }
+          }
+          ref[r] += acc;
+        }
+      }
+      for (int c = 0; c < H; ++c) {
+        max_cpu_err = std::max(
+            max_cpu_err,
+            std::fabs(got[static_cast<size_t>(t) * H + c] -
+                      static_cast<float>(ref[c])));
+      }
+    }
+
+    if (non_finite > 0 || max_bm64_err > 1e-3f || max_cpu_err > 1e-3f) {
+      std::fprintf(
+          stderr,
+          "QPN_GU BM16 FAIL (M=%d, hot=%d, sh=%d, lim=%.1f, nsl=%d): "
+          "bm64_err=%.3e cpu_err=%.3e non_finite=%d\n",
+          M, std::min(M, 25), tc.use_shared ? 1 : 0, tc.swiglu_limit,
+          tc.force_nslice ? 1 : 0, max_bm64_err, max_cpu_err, non_finite);
+      std::exit(1);
+    }
+    std::printf(
+        "[PASS] moe_mxfp4_qpngu BM16 parity (M=%d, hot_Me=%d, sh=%d, "
+        "nslice=%d): bm64_err=%.2e, cpu_err=%.2e\n",
+        M, std::min(M, 25), tc.use_shared ? 1 : 0, tc.force_nslice ? 1 : 0,
+        max_bm64_err, max_cpu_err);
+  }
+
+  cudaFree(dw13c); cudaFree(dw13s); cudaFree(dw2c); cudaFree(dw2s);
+  cudaFree(dg13); cudaFree(dg2); cudaFree(dws); cudaFree(dx);
+  cudaFree(dsh); cudaFree(dids); cudaFree(dweights);
+  cudaFree(dout); cudaFree(dout_ref);
+}
+
 }  // namespace
 
 int main() {
@@ -901,6 +1148,7 @@ int main() {
   test_latent576_two_bank(sess, stream);
   test_latent576_prefill_h64(sess, stream);
   test_mxfp4_h6144_i512(sess, stream);
+  test_mxfp4_qpngu_bm16_parity(sess, stream);
   onecat_stream_destroy(stream);
   onecat_session_destroy(sess);
   return 0;

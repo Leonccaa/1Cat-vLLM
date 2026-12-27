@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: LicenseRef-MITNC-1.0
 // Copyright (c) 2025-2026 1CatAI and contributors
-// 1Cat-vLLM 2.3.1 — GLM-5.4 Phase-3 fused helpers (`qkv_a_sharded` DirectPush & 65.5K DSA Indexer).
+// 1Cat-vLLM 2.3.1 — GLM-5.4 MLA QKV Projection & Hadamard DSA Indexer Helpers (`qkv_a_sharded` DirectPush & 65.5K DSA Indexer).
 
 use std::ptr;
 
