@@ -26,4 +26,13 @@ OnecatStatus try_launch_gdn_chunk_prefill(const OnecatGdnStepDesc* desc,
                                           bool state_vk,
                                           bool* ran_chunked_wy);
 
+#ifdef ONECAT_SM80_BACKEND
+OnecatStatus try_launch_gdn_decode_splitv_sm80(const OnecatGdnStepDesc* desc,
+                                               cudaStream_t cu_stream,
+                                               bool* ran_splitv);
+OnecatStatus try_launch_gdn_decode_vk_sm80(const OnecatGdnStepDesc* desc,
+                                           cudaStream_t cu_stream,
+                                           bool* ran_vk);
+#endif
+
 }  // namespace onecat::gdn_detail

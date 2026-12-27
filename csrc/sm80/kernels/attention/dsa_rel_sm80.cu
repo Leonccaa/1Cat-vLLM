@@ -393,28 +393,18 @@ __global__ __launch_bounds__(256, 4) void dcp_token_sparse_mqa_d256_sm80_kernel(
       const float2 f3 = __half22float2(*reinterpret_cast<const half2*>(&v.w));
       x0 = f0.x; x1 = f0.y; x2 = f1.x; x3 = f1.y;
       x4 = f2.x; x5 = f2.y; x6 = f3.x; x7 = f3.y;
-    } else if constexpr (CODEC == ONECAT_KV_INT8_PER_TOKEN_HEAD) {
-      const uint2 v =
-          __ldg(reinterpret_cast<const uint2*>(cache) + th_idx * 32u + lane);
-      x0 = static_cast<float>(static_cast<int8_t>(v.x & 0xFFu));
-      x1 = static_cast<float>(static_cast<int8_t>((v.x >> 8) & 0xFFu));
-      x2 = static_cast<float>(static_cast<int8_t>((v.x >> 16) & 0xFFu));
-      x3 = static_cast<float>(static_cast<int8_t>((v.x >> 24) & 0xFFu));
-      x4 = static_cast<float>(static_cast<int8_t>(v.y & 0xFFu));
-      x5 = static_cast<float>(static_cast<int8_t>((v.y >> 8) & 0xFFu));
-      x6 = static_cast<float>(static_cast<int8_t>((v.y >> 16) & 0xFFu));
-      x7 = static_cast<float>(static_cast<int8_t>((v.y >> 24) & 0xFFu));
     } else {
       const uint2 v =
           __ldg(reinterpret_cast<const uint2*>(cache) + th_idx * 32u + lane);
-      x0 = fp8_e4m3fn_to_f32(static_cast<uint8_t>(v.x & 0xFFu));
-      x1 = fp8_e4m3fn_to_f32(static_cast<uint8_t>((v.x >> 8) & 0xFFu));
-      x2 = fp8_e4m3fn_to_f32(static_cast<uint8_t>((v.x >> 16) & 0xFFu));
-      x3 = fp8_e4m3fn_to_f32(static_cast<uint8_t>((v.x >> 24) & 0xFFu));
-      x4 = fp8_e4m3fn_to_f32(static_cast<uint8_t>(v.y & 0xFFu));
-      x5 = fp8_e4m3fn_to_f32(static_cast<uint8_t>((v.y >> 8) & 0xFFu));
-      x6 = fp8_e4m3fn_to_f32(static_cast<uint8_t>((v.y >> 16) & 0xFFu));
-      x7 = fp8_e4m3fn_to_f32(static_cast<uint8_t>((v.y >> 24) & 0xFFu));
+      auto cvt = [](uint32_t b) -> float {
+        if constexpr (CODEC == ONECAT_KV_INT8_PER_TOKEN_HEAD) {
+          return static_cast<float>(static_cast<int8_t>(b & 0xFFu));
+        } else {
+          return fp8_e4m3fn_to_f32(static_cast<uint8_t>(b & 0xFFu));
+        }
+      };
+      x0 = cvt(v.x); x1 = cvt(v.x >> 8); x2 = cvt(v.x >> 16); x3 = cvt(v.x >> 24);
+      x4 = cvt(v.y); x5 = cvt(v.y >> 8); x6 = cvt(v.y >> 16); x7 = cvt(v.y >> 24);
     }
   };
 
@@ -667,6 +657,59 @@ __global__ void attn_log_scaling_tau_sm80_kernel(
   out_tau[i] = 1.0f + alpha * logf(ratio);
 }
 
+// Zero-SMEM, zero-barrier 1-warp (32T) QR L2-clip+scale for head_dim==128, d_rel<=32.
+__global__ __launch_bounds__(32, 16) void attn_qr_l2_clip_scale_d128_w1_sm80_kernel(
+    half* __restrict__ q_inout, half* __restrict__ r_inout,
+    const half* __restrict__ q_scale, const half* __restrict__ r_scale,
+    const float* __restrict__ tau_fp32, int32_t num_tokens, int32_t num_q_heads,
+    int32_t d_rel, float qk_clip, float rel_clip, float eps, bool q_per_head,
+    bool r_per_head) {
+  const int32_t tok = static_cast<int32_t>(blockIdx.x);
+  const int32_t qh = static_cast<int32_t>(blockIdx.y);
+  const int32_t lane = static_cast<int32_t>(threadIdx.x);
+  if (tok >= num_tokens || qh >= num_q_heads) return;
+  const float tau = (tau_fp32 != nullptr) ? __ldg(tau_fp32 + tok) : 1.0f;
+
+  if (q_inout != nullptr) {
+    half* qp = q_inout + (static_cast<size_t>(tok) * num_q_heads + qh) * 128u;
+    const uint2 qraw = *reinterpret_cast<const uint2*>(qp + lane * 4);
+    const float2 f0 = __half22float2(*reinterpret_cast<const half2*>(&qraw.x));
+    const float2 f1 = __half22float2(*reinterpret_cast<const half2*>(&qraw.y));
+    const float sq = warp_reduce_sum(fmaf(f0.x, f0.x, fmaf(f0.y, f0.y, fmaf(f1.x, f1.x, f1.y * f1.y))));
+    const float norm = sqrtf(sq + eps);
+    const float base_sc = tau * ((qk_clip > 0.0f && norm > qk_clip) ? (qk_clip / norm) : 1.0f);
+    float s0 = base_sc, s1 = base_sc, s2 = base_sc, s3 = base_sc;
+    if (q_scale != nullptr) {
+      if (q_per_head) {
+        const float qs = __half2float(__ldg(q_scale + qh));
+        s0 *= qs; s1 *= qs; s2 *= qs; s3 *= qs;
+      } else {
+        const uint2 qs = __ldg(reinterpret_cast<const uint2*>(q_scale + static_cast<size_t>(qh) * 128u + lane * 4));
+        const float2 g0 = __half22float2(*reinterpret_cast<const half2*>(&qs.x));
+        const float2 g1 = __half22float2(*reinterpret_cast<const half2*>(&qs.y));
+        s0 *= g0.x; s1 *= g0.y; s2 *= g1.x; s3 *= g1.y;
+      }
+    }
+    const half2 h0 = __floats2half2_rn(f0.x * s0, f0.y * s1);
+    const half2 h1 = __floats2half2_rn(f1.x * s2, f1.y * s3);
+    *reinterpret_cast<uint2*>(qp + lane * 4) =
+        make_uint2(*reinterpret_cast<const uint32_t*>(&h0), *reinterpret_cast<const uint32_t*>(&h1));
+  }
+  if (r_inout != nullptr && d_rel > 0) {
+    half* rp = r_inout + (static_cast<size_t>(tok) * num_q_heads + qh) * d_rel;
+    const float rv = (lane < d_rel) ? __half2float(rp[lane]) : 0.0f;
+    const float norm = sqrtf(warp_reduce_sum(rv * rv) + eps);
+    if (lane < d_rel) {
+      float sc = (rel_clip > 0.0f && norm > rel_clip) ? (rel_clip / norm) : 1.0f;
+      if (r_scale != nullptr) {
+        sc *= __half2float(__ldg(r_per_head ? (r_scale + qh)
+                                            : (r_scale + static_cast<size_t>(qh) * d_rel + lane)));
+      }
+      rp[lane] = __float2half(rv * sc);
+    }
+  }
+}
+
 __global__ __launch_bounds__(128, 4) void attn_qr_l2_clip_scale_sm80_kernel(
     half* __restrict__ q_inout, half* __restrict__ r_inout,
     const half* __restrict__ q_scale, const half* __restrict__ r_scale,
@@ -682,52 +725,33 @@ __global__ __launch_bounds__(128, 4) void attn_qr_l2_clip_scale_sm80_kernel(
   __shared__ float s_w[4];
   const float tau = (tau_fp32 != nullptr) ? __ldg(tau_fp32 + tok) : 1.0f;
 
-  if (q_inout != nullptr && head_dim > 0) {
-    half* qp = q_inout + (static_cast<size_t>(tok) * num_q_heads + qh) * head_dim;
+  auto apply_clip = [&](half* ptr, const half* scale, int32_t dim, float clip,
+                        float mult, bool per_head) {
+    if (ptr == nullptr || dim <= 0) return;
+    half* p = ptr + (static_cast<size_t>(tok) * num_q_heads + qh) * dim;
     float sq = 0.0f;
-    for (int d = tid; d < head_dim; d += 128) {
-      const float v = __half2float(qp[d]);
+    for (int d = tid; d < dim; d += 128) {
+      const float v = __half2float(p[d]);
       sq = fmaf(v, v, sq);
     }
     sq = warp_reduce_sum(sq);
     if (lane == 0) s_w[warp] = sq;
     __syncthreads();
     const float norm = sqrtf(s_w[0] + s_w[1] + s_w[2] + s_w[3] + eps);
-    const float clip_f =
-        (qk_clip > 0.0f && norm > qk_clip) ? (qk_clip / norm) : 1.0f;
-    for (int d = tid; d < head_dim; d += 128) {
-      float sc = tau * clip_f;
-      if (q_scale != nullptr) {
-        sc *= __half2float(q_per_head ? q_scale[qh]
-                                      : q_scale[static_cast<size_t>(qh) * head_dim + d]);
+    const float base_sc =
+        mult * ((clip > 0.0f && norm > clip) ? (clip / norm) : 1.0f);
+    for (int d = tid; d < dim; d += 128) {
+      float sc = base_sc;
+      if (scale != nullptr) {
+        sc *= __half2float(per_head ? scale[qh]
+                                    : scale[static_cast<size_t>(qh) * dim + d]);
       }
-      qp[d] = __float2half(__half2float(qp[d]) * sc);
+      p[d] = __float2half(__half2float(p[d]) * sc);
     }
     __syncthreads();
-  }
-
-  if (r_inout != nullptr && d_rel > 0) {
-    half* rp = r_inout + (static_cast<size_t>(tok) * num_q_heads + qh) * d_rel;
-    float sq = 0.0f;
-    for (int d = tid; d < d_rel; d += 128) {
-      const float v = __half2float(rp[d]);
-      sq = fmaf(v, v, sq);
-    }
-    sq = warp_reduce_sum(sq);
-    if (lane == 0) s_w[warp] = sq;
-    __syncthreads();
-    const float norm = sqrtf(s_w[0] + s_w[1] + s_w[2] + s_w[3] + eps);
-    const float clip_f =
-        (rel_clip > 0.0f && norm > rel_clip) ? (rel_clip / norm) : 1.0f;
-    for (int d = tid; d < d_rel; d += 128) {
-      float sc = clip_f;
-      if (r_scale != nullptr) {
-        sc *= __half2float(r_per_head ? r_scale[qh]
-                                      : r_scale[static_cast<size_t>(qh) * d_rel + d]);
-      }
-      rp[d] = __float2half(__half2float(rp[d]) * sc);
-    }
-  }
+  };
+  apply_clip(q_inout, q_scale, head_dim, qk_clip, tau, q_per_head);
+  apply_clip(r_inout, r_scale, d_rel, rel_clip, 1.0f, r_per_head);
 }
 
 __global__ __launch_bounds__(128, 4) void attn_kv_clip_norm_write_sm80_kernel(
@@ -1175,43 +1199,20 @@ extern "C" OnecatStatus onecat_attn_dcp_token_sparse_mqa(
       const dim3 g_sp(static_cast<unsigned>(desc->num_tokens),
                       static_cast<unsigned>(n_sub),
                       static_cast<unsigned>(num_splits));
-      if (desc->kv_codec == ONECAT_KV_FP16) {
-        dcp_mqa_g8_split_d256_sm80_kernel<ONECAT_KV_FP16>
-            <<<g_sp, 256, 0, cu_stream>>>(
-                static_cast<const half*>(desc->q), desc->k_cache, desc->v_cache,
-                desc->k_scales, desc->v_scales, desc->block_table,
-                desc->topk_tokens, desc->token_to_seq, desc->seq_lens,
-                desc->query_positions, part_o, part_m, part_l, desc->num_tokens,
-                desc->max_q_len, desc->top_k, tk_stride,
-                desc->max_blocks_per_seq, desc->block_size, dcp_size,
-                desc->dcp_rank, desc->virtual_dummy_block,
-                desc->phys_dummy_block, desc->q_is_ag_layout,
-                desc->softmax_scale, num_splits);
-      } else if (desc->kv_codec == ONECAT_KV_INT8_PER_TOKEN_HEAD) {
-        dcp_mqa_g8_split_d256_sm80_kernel<ONECAT_KV_INT8_PER_TOKEN_HEAD>
-            <<<g_sp, 256, 0, cu_stream>>>(
-                static_cast<const half*>(desc->q), desc->k_cache, desc->v_cache,
-                desc->k_scales, desc->v_scales, desc->block_table,
-                desc->topk_tokens, desc->token_to_seq, desc->seq_lens,
-                desc->query_positions, part_o, part_m, part_l, desc->num_tokens,
-                desc->max_q_len, desc->top_k, tk_stride,
-                desc->max_blocks_per_seq, desc->block_size, dcp_size,
-                desc->dcp_rank, desc->virtual_dummy_block,
-                desc->phys_dummy_block, desc->q_is_ag_layout,
-                desc->softmax_scale, num_splits);
-      } else {
-        dcp_mqa_g8_split_d256_sm80_kernel<ONECAT_KV_FP8_E4M3>
-            <<<g_sp, 256, 0, cu_stream>>>(
-                static_cast<const half*>(desc->q), desc->k_cache, desc->v_cache,
-                desc->k_scales, desc->v_scales, desc->block_table,
-                desc->topk_tokens, desc->token_to_seq, desc->seq_lens,
-                desc->query_positions, part_o, part_m, part_l, desc->num_tokens,
-                desc->max_q_len, desc->top_k, tk_stride,
-                desc->max_blocks_per_seq, desc->block_size, dcp_size,
-                desc->dcp_rank, desc->virtual_dummy_block,
-                desc->phys_dummy_block, desc->q_is_ag_layout,
-                desc->softmax_scale, num_splits);
-      }
+      auto launch_sp = [&]<OnecatKvCodec C>() {
+        dcp_mqa_g8_split_d256_sm80_kernel<C><<<g_sp, 256, 0, cu_stream>>>(
+            static_cast<const half*>(desc->q), desc->k_cache, desc->v_cache,
+            desc->k_scales, desc->v_scales, desc->block_table,
+            desc->topk_tokens, desc->token_to_seq, desc->seq_lens,
+            desc->query_positions, part_o, part_m, part_l, desc->num_tokens,
+            desc->max_q_len, desc->top_k, tk_stride, desc->max_blocks_per_seq,
+            desc->block_size, dcp_size, desc->dcp_rank,
+            desc->virtual_dummy_block, desc->phys_dummy_block,
+            desc->q_is_ag_layout, desc->softmax_scale, num_splits);
+      };
+      if (desc->kv_codec == ONECAT_KV_FP16) launch_sp.template operator()<ONECAT_KV_FP16>();
+      else if (desc->kv_codec == ONECAT_KV_INT8_PER_TOKEN_HEAD) launch_sp.template operator()<ONECAT_KV_INT8_PER_TOKEN_HEAD>();
+      else launch_sp.template operator()<ONECAT_KV_FP8_E4M3>();
       OnecatStatus st = check_kernel_launch("dcp_mqa_g8_split_d256_sm80");
       if (st != ONECAT_OK) return st;
       dcp_mqa_g8_merge_d256_sm80_kernel<<<grid, 256, 0, cu_stream>>>(
@@ -1225,47 +1226,26 @@ extern "C" OnecatStatus onecat_attn_dcp_token_sparse_mqa(
       ((reinterpret_cast<uintptr_t>(desc->q) & 15u) == 0u) &&
       ((reinterpret_cast<uintptr_t>(desc->k_cache) & 7u) == 0u) &&
       ((reinterpret_cast<uintptr_t>(desc->v_cache) & 7u) == 0u)) {
+    auto launch_d256 = [&]<OnecatKvCodec C>(const char* tag) -> OnecatStatus {
+      dcp_token_sparse_mqa_d256_sm80_kernel<C><<<grid, 256, 0, cu_stream>>>(
+          static_cast<const half*>(desc->q), desc->k_cache, desc->v_cache,
+          desc->k_scales, desc->v_scales, desc->block_table, desc->topk_tokens,
+          desc->token_to_seq, desc->seq_lens, desc->query_positions,
+          desc->out_local, desc->lse_local, desc->peer_stride_bytes,
+          desc->num_tokens, desc->max_q_len, desc->top_k, tk_stride,
+          desc->max_blocks_per_seq, desc->num_q_heads, desc->num_kv_heads,
+          desc->block_size, dcp_size, desc->dcp_rank, desc->virtual_dummy_block,
+          desc->phys_dummy_block, desc->q_is_ag_layout, desc->softmax_scale);
+      return check_kernel_launch(tag);
+    };
     if (desc->kv_codec == ONECAT_KV_FP16 &&
         ((reinterpret_cast<uintptr_t>(desc->k_cache) & 15u) == 0u) &&
         ((reinterpret_cast<uintptr_t>(desc->v_cache) & 15u) == 0u)) {
-      dcp_token_sparse_mqa_d256_sm80_kernel<ONECAT_KV_FP16>
-          <<<grid, 256, 0, cu_stream>>>(
-              static_cast<const half*>(desc->q), desc->k_cache, desc->v_cache,
-              desc->k_scales, desc->v_scales, desc->block_table,
-              desc->topk_tokens, desc->token_to_seq, desc->seq_lens,
-              desc->query_positions, desc->out_local, desc->lse_local,
-              desc->peer_stride_bytes, desc->num_tokens, desc->max_q_len,
-              desc->top_k, tk_stride, desc->max_blocks_per_seq,
-              desc->num_q_heads, desc->num_kv_heads, desc->block_size, dcp_size,
-              desc->dcp_rank, desc->virtual_dummy_block, desc->phys_dummy_block,
-              desc->q_is_ag_layout, desc->softmax_scale);
-      return check_kernel_launch("dcp_token_sparse_mqa_d256_fp16");
+      return launch_d256.template operator()<ONECAT_KV_FP16>("dcp_token_sparse_mqa_d256_fp16");
     } else if (desc->kv_codec == ONECAT_KV_INT8_PER_TOKEN_HEAD) {
-      dcp_token_sparse_mqa_d256_sm80_kernel<ONECAT_KV_INT8_PER_TOKEN_HEAD>
-          <<<grid, 256, 0, cu_stream>>>(
-              static_cast<const half*>(desc->q), desc->k_cache, desc->v_cache,
-              desc->k_scales, desc->v_scales, desc->block_table,
-              desc->topk_tokens, desc->token_to_seq, desc->seq_lens,
-              desc->query_positions, desc->out_local, desc->lse_local,
-              desc->peer_stride_bytes, desc->num_tokens, desc->max_q_len,
-              desc->top_k, tk_stride, desc->max_blocks_per_seq,
-              desc->num_q_heads, desc->num_kv_heads, desc->block_size, dcp_size,
-              desc->dcp_rank, desc->virtual_dummy_block, desc->phys_dummy_block,
-              desc->q_is_ag_layout, desc->softmax_scale);
-      return check_kernel_launch("dcp_token_sparse_mqa_d256_i8");
+      return launch_d256.template operator()<ONECAT_KV_INT8_PER_TOKEN_HEAD>("dcp_token_sparse_mqa_d256_i8");
     } else if (desc->kv_codec == ONECAT_KV_FP8_E4M3) {
-      dcp_token_sparse_mqa_d256_sm80_kernel<ONECAT_KV_FP8_E4M3>
-          <<<grid, 256, 0, cu_stream>>>(
-              static_cast<const half*>(desc->q), desc->k_cache, desc->v_cache,
-              desc->k_scales, desc->v_scales, desc->block_table,
-              desc->topk_tokens, desc->token_to_seq, desc->seq_lens,
-              desc->query_positions, desc->out_local, desc->lse_local,
-              desc->peer_stride_bytes, desc->num_tokens, desc->max_q_len,
-              desc->top_k, tk_stride, desc->max_blocks_per_seq,
-              desc->num_q_heads, desc->num_kv_heads, desc->block_size, dcp_size,
-              desc->dcp_rank, desc->virtual_dummy_block, desc->phys_dummy_block,
-              desc->q_is_ag_layout, desc->softmax_scale);
-      return check_kernel_launch("dcp_token_sparse_mqa_d256_fp8");
+      return launch_d256.template operator()<ONECAT_KV_FP8_E4M3>("dcp_token_sparse_mqa_d256_fp8");
     }
   }
   const size_t smem = static_cast<size_t>(4) * desc->head_dim * sizeof(float);
@@ -1306,6 +1286,20 @@ extern "C" OnecatStatus onecat_attn_qr_l2_clip_scale(
   if (dg.err != cudaSuccess) return onecat::detail::check_cuda(dg.err, "qr");
   const dim3 grid(static_cast<unsigned>(desc->num_tokens),
                   static_cast<unsigned>(desc->num_q_heads));
+  if (desc->head_dim == 128 && desc->d_rel <= 32 &&
+      ((reinterpret_cast<uintptr_t>(desc->q_inout) & 7u) == 0u) &&
+      (desc->q_scale == nullptr || desc->q_scale_per_head_only ||
+       ((reinterpret_cast<uintptr_t>(desc->q_scale) & 7u) == 0u))) {
+    attn_qr_l2_clip_scale_d128_w1_sm80_kernel<<<
+        grid, 32, 0, onecat::detail::unwrap_stream(stream)>>>(
+        static_cast<half*>(desc->q_inout), static_cast<half*>(desc->r_inout),
+        static_cast<const half*>(desc->q_scale),
+        static_cast<const half*>(desc->r_scale), desc->tau_fp32,
+        desc->num_tokens, desc->num_q_heads, desc->d_rel,
+        desc->qk_clip_threshold, desc->rel_clip_threshold, desc->eps,
+        desc->q_scale_per_head_only, desc->r_scale_per_head_only);
+    return check_kernel_launch("attn_qr_l2_clip_scale_d128_w1_sm80");
+  }
   attn_qr_l2_clip_scale_sm80_kernel<<<grid, 128, 0,
                                       onecat::detail::unwrap_stream(stream)>>>(
       static_cast<half*>(desc->q_inout), static_cast<half*>(desc->r_inout),

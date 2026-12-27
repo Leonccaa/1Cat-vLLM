@@ -460,6 +460,206 @@ __global__ __launch_bounds__(kSconvThreads, 2) void sconv_dyn_general_kernel(
 // 3. Block Attention-Residual Stack Mix (exact v1.6.1 ops/attn_res.py)
 // ============================================================================
 
+constexpr int kAttnResFast320Threads = 320;
+constexpr int kAttnResFast320Warps = kAttnResFast320Threads / 32;
+
+// Single-iteration register-resident 320T (10-warp) AttnRes Stack Mix for
+// H <= 2560 (8-aligned, 16B aligned). Eliminates 2nd-iter tail & scalar loads!
+template <bool kApplyNorm, bool kNormalizeValues>
+__global__ __launch_bounds__(kAttnResFast320Threads, 3) void attn_res_stack_mix_vec8_320_kernel(
+    const half* __restrict__ stack, const half* __restrict__ last,
+    const half* __restrict__ addend, const float* __restrict__ queries_fp32,
+    const half* __restrict__ norm_weight, void* __restrict__ output,
+    int32_t num_tokens, int32_t num_stack, int32_t num_queries,
+    int32_t hidden_size, int32_t stack_stride_tokens, float eps,
+    float norm_eps) {
+  const int32_t tok = static_cast<int32_t>(blockIdx.x);
+  const int32_t q_idx = static_cast<int32_t>(blockIdx.y);
+  const int32_t tid = static_cast<int32_t>(threadIdx.x);
+  const int32_t warp = tid >> 5;
+  const int32_t lane = tid & 31;
+  if (q_idx >= num_queries || tok >= num_tokens) return;
+
+  const int32_t total_src = num_stack + 1;
+  const int32_t h_vec = hidden_size >> 3;
+  const bool active = (tid < h_vec);
+  __shared__ float s_warp_sq[kMaxAttnResSources][kAttnResFast320Warps];
+  __shared__ float s_warp_dot[kMaxAttnResSources][kAttnResFast320Warps];
+  __shared__ float s_logits[kMaxAttnResSources];
+  __shared__ float s_inv_rms[kMaxAttnResSources];
+  __shared__ float s_probs[kMaxAttnResSources];
+  __shared__ float s_warp[kAttnResFast320Warps];
+
+  const int64_t row_off = static_cast<int64_t>(tok) * hidden_size;
+  const int64_t stack_block_stride =
+      static_cast<int64_t>(stack_stride_tokens) * hidden_size;
+  const float inv_h = 1.0f / static_cast<float>(hidden_size);
+
+  const float4* q4 = reinterpret_cast<const float4*>(
+      queries_fp32 + static_cast<int64_t>(q_idx) * hidden_size);
+  const float4 q0 = active ? __ldg(q4 + tid * 2) : make_float4(0.f, 0.f, 0.f, 0.f);
+  const float4 q1 = active ? __ldg(q4 + tid * 2 + 1) : make_float4(0.f, 0.f, 0.f, 0.f);
+  const uint4* lv = reinterpret_cast<const uint4*>(last + row_off);
+  const uint4* av = (addend != nullptr)
+                        ? reinterpret_cast<const uint4*>(addend + row_off)
+                        : nullptr;
+
+  for (int32_t n = 0; n < total_src; ++n) {
+    float sum_sq = 0.0f, dot = 0.0f;
+    if (active) {
+      float2 x0, x1, x2, x3;
+      if (n < num_stack) {
+        const uint4 xh = __ldg(reinterpret_cast<const uint4*>(
+                                   stack + n * stack_block_stride + row_off) +
+                               tid);
+        x0 = __half22float2(*reinterpret_cast<const half2*>(&xh.x));
+        x1 = __half22float2(*reinterpret_cast<const half2*>(&xh.y));
+        x2 = __half22float2(*reinterpret_cast<const half2*>(&xh.z));
+        x3 = __half22float2(*reinterpret_cast<const half2*>(&xh.w));
+      } else {
+        const uint4 lh = __ldg(lv + tid);
+        x0 = __half22float2(*reinterpret_cast<const half2*>(&lh.x));
+        x1 = __half22float2(*reinterpret_cast<const half2*>(&lh.y));
+        x2 = __half22float2(*reinterpret_cast<const half2*>(&lh.z));
+        x3 = __half22float2(*reinterpret_cast<const half2*>(&lh.w));
+        if (av != nullptr) {
+          const uint4 ah = __ldg(av + tid);
+          const float2 d0 = __half22float2(*reinterpret_cast<const half2*>(&ah.x));
+          const float2 d1 = __half22float2(*reinterpret_cast<const half2*>(&ah.y));
+          const float2 d2 = __half22float2(*reinterpret_cast<const half2*>(&ah.z));
+          const float2 d3 = __half22float2(*reinterpret_cast<const half2*>(&ah.w));
+          x0.x += d0.x; x0.y += d0.y; x1.x += d1.x; x1.y += d1.y;
+          x2.x += d2.x; x2.y += d2.y; x3.x += d3.x; x3.y += d3.y;
+        }
+      }
+      sum_sq = fmaf(x0.x, x0.x, fmaf(x0.y, x0.y, fmaf(x1.x, x1.x, x1.y * x1.y))) +
+               fmaf(x2.x, x2.x, fmaf(x2.y, x2.y, fmaf(x3.x, x3.x, x3.y * x3.y)));
+      dot = fmaf(q0.x, x0.x, fmaf(q0.y, x0.y, fmaf(q0.z, x1.x, q0.w * x1.y))) +
+            fmaf(q1.x, x2.x, fmaf(q1.y, x2.y, fmaf(q1.z, x3.x, q1.w * x3.y)));
+    }
+    sum_sq = onecat::sm70::warp_reduce_sum(sum_sq);
+    dot = onecat::sm70::warp_reduce_sum(dot);
+    if (lane == 0) {
+      s_warp_sq[n][warp] = sum_sq;
+      s_warp_dot[n][warp] = dot;
+    }
+  }
+  __syncthreads();
+
+  if (tid < total_src) {
+    float total_sq = 0.0f, total_dot = 0.0f;
+#pragma unroll
+    for (int w = 0; w < kAttnResFast320Warps; ++w) {
+      total_sq += s_warp_sq[tid][w];
+      total_dot += s_warp_dot[tid][w];
+    }
+    const float rstd = rsqrtf(fmaf(total_sq, inv_h, eps));
+    s_inv_rms[tid] = rstd;
+    s_logits[tid] = total_dot * rstd;
+  }
+  __syncthreads();
+
+  if (tid == 0) {
+    float max_l = -INFINITY, sum_p = 0.0f;
+    for (int32_t n = 0; n < total_src; ++n) max_l = fmaxf(max_l, s_logits[n]);
+    for (int32_t n = 0; n < total_src; ++n) {
+      const float p = expf(s_logits[n] - max_l);
+      s_probs[n] = p;
+      sum_p += p;
+    }
+    const float inv_sum = 1.0f / sum_p;
+    for (int32_t n = 0; n < total_src; ++n) {
+      float w = s_probs[n] * inv_sum;
+      if constexpr (kNormalizeValues) w *= s_inv_rms[n];
+      s_probs[n] = w;
+    }
+  }
+  __syncthreads();
+
+  float a0 = 0.f, a1 = 0.f, a2 = 0.f, a3 = 0.f;
+  float a4 = 0.f, a5 = 0.f, a6 = 0.f, a7 = 0.f;
+  if (active) {
+    for (int32_t n = 0; n < num_stack; ++n) {
+      const float wn = s_probs[n];
+      const uint4 xh = __ldg(reinterpret_cast<const uint4*>(
+                                 stack + n * stack_block_stride + row_off) +
+                             tid);
+      const float2 x0 = __half22float2(*reinterpret_cast<const half2*>(&xh.x));
+      const float2 x1 = __half22float2(*reinterpret_cast<const half2*>(&xh.y));
+      const float2 x2 = __half22float2(*reinterpret_cast<const half2*>(&xh.z));
+      const float2 x3 = __half22float2(*reinterpret_cast<const half2*>(&xh.w));
+      a0 = fmaf(wn, x0.x, a0); a1 = fmaf(wn, x0.y, a1);
+      a2 = fmaf(wn, x1.x, a2); a3 = fmaf(wn, x1.y, a3);
+      a4 = fmaf(wn, x2.x, a4); a5 = fmaf(wn, x2.y, a5);
+      a6 = fmaf(wn, x3.x, a6); a7 = fmaf(wn, x3.y, a7);
+    }
+    const float w_last = s_probs[num_stack];
+    const uint4 lh = __ldg(lv + tid);
+    float2 x0 = __half22float2(*reinterpret_cast<const half2*>(&lh.x));
+    float2 x1 = __half22float2(*reinterpret_cast<const half2*>(&lh.y));
+    float2 x2 = __half22float2(*reinterpret_cast<const half2*>(&lh.z));
+    float2 x3 = __half22float2(*reinterpret_cast<const half2*>(&lh.w));
+    if (av != nullptr) {
+      const uint4 ah = __ldg(av + tid);
+      const float2 d0 = __half22float2(*reinterpret_cast<const half2*>(&ah.x));
+      const float2 d1 = __half22float2(*reinterpret_cast<const half2*>(&ah.y));
+      const float2 d2 = __half22float2(*reinterpret_cast<const half2*>(&ah.z));
+      const float2 d3 = __half22float2(*reinterpret_cast<const half2*>(&ah.w));
+      x0.x += d0.x; x0.y += d0.y; x1.x += d1.x; x1.y += d1.y;
+      x2.x += d2.x; x2.y += d2.y; x3.x += d3.x; x3.y += d3.y;
+    }
+    a0 = fmaf(w_last, x0.x, a0); a1 = fmaf(w_last, x0.y, a1);
+    a2 = fmaf(w_last, x1.x, a2); a3 = fmaf(w_last, x1.y, a3);
+    a4 = fmaf(w_last, x2.x, a4); a5 = fmaf(w_last, x2.y, a5);
+    a6 = fmaf(w_last, x3.x, a6); a7 = fmaf(w_last, x3.y, a7);
+  }
+
+  const int64_t out_row_off =
+      (static_cast<int64_t>(q_idx) * num_tokens + tok) * hidden_size;
+  if constexpr (!kApplyNorm) {
+    if (active) {
+      auto* out_f4 = reinterpret_cast<float4*>(
+          static_cast<float*>(output) + out_row_off);
+      out_f4[tid * 2] = make_float4(a0, a1, a2, a3);
+      out_f4[tid * 2 + 1] = make_float4(a4, a5, a6, a7);
+    }
+  } else {
+    float out_sq =
+        active ? (fmaf(a0, a0, fmaf(a1, a1, fmaf(a2, a2, a3 * a3))) +
+                  fmaf(a4, a4, fmaf(a5, a5, fmaf(a6, a6, a7 * a7))))
+               : 0.0f;
+    out_sq = onecat::sm70::warp_reduce_sum(out_sq);
+    if (lane == 0) s_warp[warp] = out_sq;
+    __syncthreads();
+    if (tid == 0) {
+      float tot = 0.0f;
+#pragma unroll
+      for (int w = 0; w < kAttnResFast320Warps; ++w) tot += s_warp[w];
+      s_warp[0] = rsqrtf(fmaf(tot, inv_h, norm_eps));
+    }
+    __syncthreads();
+    if (active) {
+      const float out_rstd = s_warp[0];
+      const uint4* nw4 = reinterpret_cast<const uint4*>(
+          norm_weight + static_cast<int64_t>(q_idx) * hidden_size);
+      const uint4 nwh = __ldg(nw4 + tid);
+      const float2 w0 = __half22float2(*reinterpret_cast<const half2*>(&nwh.x));
+      const float2 w1 = __half22float2(*reinterpret_cast<const half2*>(&nwh.y));
+      const float2 w2 = __half22float2(*reinterpret_cast<const half2*>(&nwh.z));
+      const float2 w3 = __half22float2(*reinterpret_cast<const half2*>(&nwh.w));
+      const half2 o0 = __floats2half2_rn((a0 * out_rstd) * w0.x, (a1 * out_rstd) * w0.y);
+      const half2 o1 = __floats2half2_rn((a2 * out_rstd) * w1.x, (a3 * out_rstd) * w1.y);
+      const half2 o2 = __floats2half2_rn((a4 * out_rstd) * w2.x, (a5 * out_rstd) * w2.y);
+      const half2 o3 = __floats2half2_rn((a6 * out_rstd) * w3.x, (a7 * out_rstd) * w3.y);
+      uint4* out_u4 = reinterpret_cast<uint4*>(static_cast<half*>(output) + out_row_off);
+      out_u4[tid] = make_uint4(*reinterpret_cast<const uint32_t*>(&o0),
+                               *reinterpret_cast<const uint32_t*>(&o1),
+                               *reinterpret_cast<const uint32_t*>(&o2),
+                               *reinterpret_cast<const uint32_t*>(&o3));
+    }
+  }
+}
+
 template <bool kApplyNorm, bool kNormalizeValues>
 __global__ __launch_bounds__(kAttnResThreads, 2) void attn_res_stack_mix_kernel(
     const half* __restrict__ stack, const half* __restrict__ last,
@@ -1125,6 +1325,45 @@ OnecatStatus onecat_attn_res_stack_mix(const OnecatAttnResStackDesc* desc,
                                       : desc->num_tokens;
   const dim3 grid(static_cast<uint32_t>(desc->num_tokens),
                   static_cast<uint32_t>(desc->num_queries));
+  const bool use_fast320 =
+      (desc->hidden_size <= kAttnResFast320Threads * 8) &&
+      ((desc->hidden_size & 7) == 0) &&
+      ((reinterpret_cast<uintptr_t>(last_h) & 15u) == 0u) &&
+      ((reinterpret_cast<uintptr_t>(desc->queries_fp32) & 15u) == 0u) &&
+      ((reinterpret_cast<uintptr_t>(desc->output) & 15u) == 0u) &&
+      (stack_h == nullptr || (reinterpret_cast<uintptr_t>(stack_h) & 15u) == 0u) &&
+      (add_h == nullptr || (reinterpret_cast<uintptr_t>(add_h) & 15u) == 0u) &&
+      (nw_h == nullptr || (reinterpret_cast<uintptr_t>(nw_h) & 15u) == 0u);
+  if (use_fast320) {
+    if (nw_h != nullptr) {
+      if (desc->normalize_values) {
+        attn_res_stack_mix_vec8_320_kernel<true, true>
+            <<<grid, kAttnResFast320Threads, 0, cu_stream>>>(
+                stack_h, last_h, add_h, desc->queries_fp32, nw_h, desc->output,
+                desc->num_tokens, desc->num_stack, desc->num_queries,
+                desc->hidden_size, stride_tok, desc->eps, desc->norm_eps);
+      } else {
+        attn_res_stack_mix_vec8_320_kernel<true, false>
+            <<<grid, kAttnResFast320Threads, 0, cu_stream>>>(
+                stack_h, last_h, add_h, desc->queries_fp32, nw_h, desc->output,
+                desc->num_tokens, desc->num_stack, desc->num_queries,
+                desc->hidden_size, stride_tok, desc->eps, desc->norm_eps);
+      }
+    } else if (desc->normalize_values) {
+      attn_res_stack_mix_vec8_320_kernel<false, true>
+          <<<grid, kAttnResFast320Threads, 0, cu_stream>>>(
+              stack_h, last_h, add_h, desc->queries_fp32, nullptr, desc->output,
+              desc->num_tokens, desc->num_stack, desc->num_queries,
+              desc->hidden_size, stride_tok, desc->eps, desc->norm_eps);
+    } else {
+      attn_res_stack_mix_vec8_320_kernel<false, false>
+          <<<grid, kAttnResFast320Threads, 0, cu_stream>>>(
+              stack_h, last_h, add_h, desc->queries_fp32, nullptr, desc->output,
+              desc->num_tokens, desc->num_stack, desc->num_queries,
+              desc->hidden_size, stride_tok, desc->eps, desc->norm_eps);
+    }
+    return check_kernel_launch("attn_res_stack_mix_vec8_320_kernel");
+  }
 
   if (nw_h != nullptr) {
     if (desc->normalize_values) {

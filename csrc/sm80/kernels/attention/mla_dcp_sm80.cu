@@ -1101,3 +1101,215 @@ extern "C" OnecatStatus onecat_attn_mla_dcp_ll_all_gather_u64(
                                 static_cast<size_t>(count_u64) * 2u,
                                 ONECAT_DTYPE_INT32, stream);
 }
+
+namespace {
+
+__global__ __launch_bounds__(128, 2) void mla_dcp_latent576_sm80_kernel(
+    const half* __restrict__ q_fp16, const half* __restrict__ win_ring_fp16,
+    const half* __restrict__ kv_cur_fp16,
+    const int8_t* __restrict__ c_kv_cache_i8,
+    const float* __restrict__ c_kv_scales_fp32,
+    const half* __restrict__ k_rope_cache_fp16,
+    const int32_t* __restrict__ block_table,
+    const int32_t* __restrict__ token_to_seq,
+    const int32_t* __restrict__ query_start_loc,
+    const int32_t* __restrict__ state_slots,
+    const int32_t* __restrict__ positions,
+    const int32_t* __restrict__ topk_indices, void* __restrict__ out_local_fp16,
+    float* __restrict__ lse_local_fp32, int64_t peer_stride_bytes,
+    int32_t num_tokens, int32_t token_offset, int32_t local_q_heads,
+    int32_t max_blocks_per_seq, int32_t block_size, int32_t window_size,
+    int32_t win_ring_len, int32_t topk, int32_t dcp_size, int32_t dcp_rank,
+    int32_t virtual_dummy_block, int32_t phys_dummy_block,
+    float softmax_scale) {
+  const int32_t tok = static_cast<int32_t>(blockIdx.x);
+  const int32_t grp = static_cast<int32_t>(blockIdx.y);
+  const int32_t h = static_cast<int32_t>(blockIdx.z);
+  if (tok >= num_tokens || grp >= dcp_size || h >= local_q_heads) return;
+
+  const int32_t tid = static_cast<int32_t>(threadIdx.x);
+  const int32_t seq = token_to_seq[tok];
+  const int32_t pos = positions[token_offset + tok];
+  const int32_t slot = (seq >= 0 && state_slots) ? state_slots[seq] : -1;
+  const int32_t q_start = (seq >= 0) ? query_start_loc[seq] : 0;
+  const int32_t first_pos =
+      (seq >= 0 && kv_cur_fp16) ? positions[q_start] : 0x7FFFFFFF;
+  const int32_t dcp_mask = dcp_size - 1;
+  int32_t dcp_shift = 0;
+  while ((1 << dcp_shift) < dcp_size) ++dcp_shift;
+
+  const half* qp =
+      q_fp16 +
+      ((static_cast<size_t>(grp) * num_tokens + tok) * local_q_heads + h) * 576;
+
+  __shared__ float s_dot[4];
+  float acc[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+  float m_val = kNegInf;
+  float l_val = 0.0f;
+
+  auto attend_key = [&](float c0, float c1, float c2, float c3, float dot_r) {
+    float p = fmaf(__half2float(qp[tid]), c0,
+                   fmaf(__half2float(qp[tid + 128]), c1,
+                        fmaf(__half2float(qp[tid + 256]), c2,
+                             __half2float(qp[tid + 384]) * c3)));
+    p = warp_reduce_sum(p);
+    if ((tid & 31) == 0) s_dot[tid >> 5] = p;
+    __syncthreads();
+    const float sc =
+        ((s_dot[0] + s_dot[1]) + (s_dot[2] + s_dot[3]) + dot_r) * softmax_scale;
+    const float m_new = fmaxf(m_val, sc);
+    const float alpha = (l_val > 0.0f) ? expf(m_val - m_new) : 0.0f;
+    const float w = expf(sc - m_new);
+    acc[0] = fmaf(acc[0], alpha, w * c0);
+    acc[1] = fmaf(acc[1], alpha, w * c1);
+    acc[2] = fmaf(acc[2], alpha, w * c2);
+    acc[3] = fmaf(acc[3], alpha, w * c3);
+    l_val = l_val * alpha + w;
+    m_val = m_new;
+    __syncthreads();
+  };
+
+  if (window_size > 0 && seq >= 0 && pos >= 0 && slot >= 0 && win_ring_fp16) {
+    const int32_t win_start = (pos >= window_size) ? (pos - window_size + 1) : 0;
+    const int32_t win_cap = min(pos - win_start + 1, 128);
+    const half* sring =
+        win_ring_fp16 + static_cast<size_t>(slot) * win_ring_len * 576;
+    for (int32_t ki = 0; ki < win_cap; ++ki) {
+      if (dcp_mask != 0 && (((ki >> 4) & dcp_mask) != dcp_rank)) continue;
+      const int32_t wp = win_start + ki;
+      const half* kp =
+          (kv_cur_fp16 && wp >= first_pos)
+              ? (kv_cur_fp16 +
+                 static_cast<size_t>(q_start + (wp - first_pos)) * 576)
+              : (sring + static_cast<size_t>(wp % win_ring_len) * 576);
+      float rp = (tid < 64) ? (__half2float(qp[512 + tid]) *
+                               __half2float(kp[512 + tid]))
+                            : 0.0f;
+      rp = warp_reduce_sum(rp);
+      if ((tid & 31) == 0) s_dot[tid >> 5] = rp;
+      __syncthreads();
+      const float dot_r = s_dot[0] + s_dot[1];
+      __syncthreads();
+      attend_key(__half2float(kp[tid]), __half2float(kp[tid + 128]),
+                 __half2float(kp[tid + 256]), __half2float(kp[tid + 384]),
+                 dot_r);
+    }
+  }
+
+  if (topk > 0 && seq >= 0 && pos >= 0 && c_kv_cache_i8 && c_kv_scales_fp32 &&
+      k_rope_cache_fp16 && block_table && topk_indices) {
+    const int32_t* sbt =
+        block_table + static_cast<size_t>(seq) * max_blocks_per_seq;
+    const int32_t* tkp = topk_indices + static_cast<size_t>(tok) * topk;
+    for (int32_t i = 0; i < topk; ++i) {
+      const int32_t tk = tkp[i];
+      if (tk < 0 || tk > pos) continue;
+      const int32_t lb = tk / block_size;
+      if (lb < 0 || lb >= max_blocks_per_seq) continue;
+      const int32_t vb = sbt[lb];
+      if (vb < 0) continue;
+      int32_t pb = -1;
+      if (virtual_dummy_block > 0 && vb == virtual_dummy_block) {
+        pb = phys_dummy_block;
+      } else if (dcp_mask == 0) {
+        pb = vb;
+      } else if ((vb & dcp_mask) == dcp_rank) {
+        pb = vb >> dcp_shift;
+      }
+      if (pb < 0) continue;
+      const size_t row = static_cast<size_t>(pb) * block_size + (tk % block_size);
+      const int8_t* ck = c_kv_cache_i8 + row * 512;
+      const float* sc = c_kv_scales_fp32 + row * 8;
+      const half* kr = k_rope_cache_fp16 + row * 64;
+      float rp = (tid < 64)
+                     ? (__half2float(qp[512 + tid]) * __half2float(kr[tid]))
+                     : 0.0f;
+      rp = warp_reduce_sum(rp);
+      if ((tid & 31) == 0) s_dot[tid >> 5] = rp;
+      __syncthreads();
+      const float dot_r = s_dot[0] + s_dot[1];
+      __syncthreads();
+      attend_key(static_cast<float>(ck[tid]) * sc[tid >> 6],
+                 static_cast<float>(ck[tid + 128]) * sc[(tid + 128) >> 6],
+                 static_cast<float>(ck[tid + 256]) * sc[(tid + 256) >> 6],
+                 static_cast<float>(ck[tid + 384]) * sc[(tid + 384) >> 6],
+                 dot_r);
+    }
+  }
+
+  auto* out_slot = reinterpret_cast<half*>(
+      static_cast<uint8_t*>(out_local_fp16) +
+      static_cast<int64_t>(grp) * peer_stride_bytes);
+  auto* lse_slot = reinterpret_cast<float*>(
+      reinterpret_cast<uint8_t*>(lse_local_fp32) +
+      static_cast<int64_t>(grp) * peer_stride_bytes);
+  if (tid == 0) {
+    lse_slot[static_cast<size_t>(tok) * local_q_heads + h] =
+        (l_val > 0.0f) ? (m_val + logf(l_val)) : kNegInf;
+  }
+  const float inv = (l_val > 0.0f) ? (1.0f / l_val) : 0.0f;
+  half* odst =
+      out_slot + (static_cast<size_t>(tok) * local_q_heads + h) * 512;
+  odst[tid] = __float2half_rn(acc[0] * inv);
+  odst[tid + 128] = __float2half_rn(acc[1] * inv);
+  odst[tid + 256] = __float2half_rn(acc[2] * inv);
+  odst[tid + 384] = __float2half_rn(acc[3] * inv);
+}
+
+}  // namespace
+
+extern "C" OnecatStatus onecat_attn_mla_dcp_latent576(
+    OnecatSession sess, const OnecatMlaDcpLatent576AttnDesc* desc,
+    OnecatStream stream) {
+  if (!desc || desc->num_tokens <= 0) return ONECAT_OK;
+  const int32_t dcp_size = (desc->dcp_size > 0) ? desc->dcp_size : 1;
+  const int target_dev = (sess != nullptr)
+                             ? onecat::detail::unwrap_device(sess)
+                             : onecat::detail::unwrap_stream_device(stream);
+  onecat::detail::ScopedDevice dg(target_dev);
+  if (dg.err != cudaSuccess) {
+    return onecat::detail::check_cuda(dg.err, "onecat_attn_mla_dcp_latent576");
+  }
+  const dim3 grid(static_cast<unsigned>(desc->num_tokens),
+                  static_cast<unsigned>(dcp_size),
+                  static_cast<unsigned>(desc->local_q_heads));
+  mla_dcp_latent576_sm80_kernel<<<grid, 128, 0,
+                                  onecat::detail::unwrap_stream(stream)>>>(
+      static_cast<const half*>(desc->q_fp16),
+      static_cast<const half*>(desc->win_ring_fp16),
+      static_cast<const half*>(desc->kv_cur_fp16),
+      static_cast<const int8_t*>(desc->c_kv_cache_i8), desc->c_kv_scales_fp32,
+      static_cast<const half*>(desc->k_rope_cache_fp16), desc->block_table,
+      desc->token_to_seq, desc->query_start_loc, desc->state_slots,
+      desc->positions, desc->topk_indices, desc->out_local_fp16,
+      desc->lse_local_fp32, desc->peer_stride_bytes, desc->num_tokens,
+      desc->token_offset, desc->local_q_heads, desc->max_blocks_per_seq,
+      desc->block_size, desc->window_size, desc->win_ring_len, desc->topk,
+      dcp_size, desc->dcp_rank, desc->virtual_dummy_block,
+      desc->phys_dummy_block, desc->softmax_scale);
+  return check_kernel_launch("mla_dcp_latent576_sm80");
+}
+
+extern "C" OnecatStatus onecat_attn_mla_dcp_latent576_p2p(
+    OnecatSession /*sess*/, OnecatComm /*comm*/,
+    const OnecatMlaDcpLatent576AttnDesc* /*desc*/, OnecatStream /*stream*/) {
+  onecat::detail::set_last_error(
+      "onecat_attn_mla_dcp_latent576_p2p: SM70 NVLink P2P only");
+  return ONECAT_ERR_UNSUPPORTED;
+}
+
+extern "C" OnecatStatus onecat_attn_mla_dcp_latent576_ll_fused(
+    OnecatSession /*sess*/, OnecatComm /*comm*/,
+    const OnecatMlaDcpLatent576AttnDesc* /*desc*/,
+    const OnecatMlaDcpCombineDesc* /*combine_desc*/, OnecatStream /*stream*/) {
+  onecat::detail::set_last_error(
+      "onecat_attn_mla_dcp_latent576_ll_fused: full-mesh NVLink P2P TP4 only");
+  return ONECAT_ERR_UNSUPPORTED;
+}
+
+extern "C" OnecatStatus onecat_attn_mla_idx_wk_wproj_fused_fp8(
+    const OnecatMlaIdxWkWprojDesc* /*desc*/, OnecatStream /*stream*/) {
+  onecat::detail::set_last_error(
+      "onecat_attn_mla_idx_wk_wproj_fused_fp8: unsupported on SM80 backend");
+  return ONECAT_ERR_UNSUPPORTED;
+}

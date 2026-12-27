@@ -496,7 +496,10 @@ __global__ __launch_bounds__(256, 3) void gqa_decode_splitk_fp16_sm80_kernel(
 // ============================================================================
 
 template <int kDim, bool kIsQsaMode>
-__global__ __launch_bounds__((kDim > 256) ? 256 : kDim, 4) void gqa_decode_splitk_combine_sm80_kernel(
+__global__ __launch_bounds__(
+    ((kDim % 4) == 0) ? ((kDim / 4 < 32) ? 32 : (kDim / 4))
+                      : ((kDim > 256) ? 256 : kDim),
+    4) void gqa_decode_splitk_combine_sm80_kernel(
     const float* __restrict__ part_o, const float* __restrict__ part_lse,
     const int32_t* __restrict__ seq_lens,
     const int32_t* __restrict__ tok_to_seq_or_qstart,
@@ -504,7 +507,9 @@ __global__ __launch_bounds__((kDim > 256) ? 256 : kDim, 4) void gqa_decode_split
     half* __restrict__ output, int32_t num_seqs, int32_t num_tokens,
     int32_t num_q_heads, int32_t sliding_window, int32_t max_dense_kv_len,
     bool is_causal, int32_t max_splits) {
-  constexpr int kThreads = (kDim > 256) ? 256 : kDim;
+  constexpr int kThreads = ((kDim % 4) == 0)
+                               ? ((kDim / 4 < 32) ? 32 : (kDim / 4))
+                               : ((kDim > 256) ? 256 : kDim);
   constexpr int kWarps = kThreads / 32;
   __shared__ float s_w[kMaxGqaSplits];
   __shared__ float s_wmax[8];
@@ -534,72 +539,142 @@ __global__ __launch_bounds__((kDim > 256) ? 256 : kDim, 4) void gqa_decode_split
   const int warp = tid >> 5;
   const int lane = tid & 31;
 
-  float local_mx = kNegInf;
-  for (int32_t s = tid; s < live_splits; s += kThreads) {
-    const float v = __ldg(lse_row + s);
-    s_w[s] = v;
-    local_mx = fmaxf(local_mx, v);
-  }
+  if (live_splits <= 32) {
+    // Fast 1-barrier warp-0 LSE reduction when live_splits <= 32 (common case!)
+    if (warp == 0) {
+      const float v = (lane < live_splits) ? __ldg(lse_row + lane) : kNegInf;
+      float mx = v;
 #pragma unroll
-  for (int off = 16; off > 0; off >>= 1) {
-    local_mx = fmaxf(local_mx, __shfl_xor_sync(0xffffffffu, local_mx, off));
-  }
-  if (lane == 0) s_wmax[warp] = local_mx;
-  __syncthreads();
-
-  if (tid == 0) {
-    float mx = kNegInf;
+      for (int off = 16; off > 0; off >>= 1) {
+        mx = fmaxf(mx, __shfl_xor_sync(0xffffffffu, mx, off));
+      }
+      if (lane == 0) s_m_max = mx;
+      const float wv =
+          (lane < live_splits && v > kNegInf * 0.5f && mx > kNegInf * 0.5f)
+              ? __expf(v - mx)
+              : 0.0f;
+      float sm = wv;
 #pragma unroll
-    for (int w = 0; w < kWarps; ++w) mx = fmaxf(mx, s_wmax[w]);
-    s_m_max = mx;
-  }
-  __syncthreads();
-
-  const float m_max = s_m_max;
-  if (m_max <= kNegInf * 0.5f) {
-    for (int32_t d = tid; d < kDim; d += kThreads) {
-      output[row * kDim + d] = __float2half(0.0f);
+      for (int off = 16; off > 0; off >>= 1) {
+        sm += __shfl_xor_sync(0xffffffffu, sm, off);
+      }
+      const float inv_d = (sm > 0.0f) ? (1.0f / sm) : 0.0f;
+      if (lane < live_splits) s_w[lane] = wv * inv_d;
+      if (lane == 0) s_inv_denom = 1.0f;
     }
-    return;
-  }
-
-  float local_sum = 0.0f;
-  for (int32_t s = tid; s < live_splits; s += kThreads) {
-    const float lse = s_w[s];
-    const float wv = (lse > kNegInf * 0.5f) ? __expf(lse - m_max) : 0.0f;
-    s_w[s] = wv;
-    local_sum += wv;
-  }
+    __syncthreads();
+    if (s_m_max <= kNegInf * 0.5f) {
+      for (int32_t d = tid; d < kDim; d += kThreads) {
+        output[row * kDim + d] = __float2half(0.0f);
+      }
+      return;
+    }
+  } else {
+    float local_mx = kNegInf;
+    for (int32_t s = tid; s < live_splits; s += kThreads) {
+      const float v = __ldg(lse_row + s);
+      s_w[s] = v;
+      local_mx = fmaxf(local_mx, v);
+    }
 #pragma unroll
-  for (int off = 16; off > 0; off >>= 1) {
-    local_sum += __shfl_xor_sync(0xffffffffu, local_sum, off);
-  }
-  if (lane == 0) s_wsum[warp] = local_sum;
-  __syncthreads();
+    for (int off = 16; off > 0; off >>= 1) {
+      local_mx = fmaxf(local_mx, __shfl_xor_sync(0xffffffffu, local_mx, off));
+    }
+    if (lane == 0) s_wmax[warp] = local_mx;
+    __syncthreads();
 
-  if (tid == 0) {
-    float denom = 0.0f;
+    if (tid == 0) {
+      float mx = kNegInf;
 #pragma unroll
-    for (int w = 0; w < kWarps; ++w) denom += s_wsum[w];
-    s_inv_denom = (denom > 0.0f) ? (1.0f / denom) : 0.0f;
+      for (int w = 0; w < kWarps; ++w) mx = fmaxf(mx, s_wmax[w]);
+      s_m_max = mx;
+    }
+    __syncthreads();
+
+    const float m_max = s_m_max;
+    if (m_max <= kNegInf * 0.5f) {
+      for (int32_t d = tid; d < kDim; d += kThreads) {
+        output[row * kDim + d] = __float2half(0.0f);
+      }
+      return;
+    }
+
+    float local_sum = 0.0f;
+    for (int32_t s = tid; s < live_splits; s += kThreads) {
+      const float lse = s_w[s];
+      const float wv = (lse > kNegInf * 0.5f) ? __expf(lse - m_max) : 0.0f;
+      s_w[s] = wv;
+      local_sum += wv;
+    }
+#pragma unroll
+    for (int off = 16; off > 0; off >>= 1) {
+      local_sum += __shfl_xor_sync(0xffffffffu, local_sum, off);
+    }
+    if (lane == 0) s_wsum[warp] = local_sum;
+    __syncthreads();
+
+    if (tid == 0) {
+      float denom = 0.0f;
+#pragma unroll
+      for (int w = 0; w < kWarps; ++w) denom += s_wsum[w];
+      s_inv_denom = (denom > 0.0f) ? (1.0f / denom) : 0.0f;
+    }
+    __syncthreads();
   }
-  __syncthreads();
 
   const float inv_denom = s_inv_denom;
-  for (int32_t d = tid; d < kDim; d += kThreads) {
-    const float* po_base = part_o + (row * max_splits) * kDim + d;
-    float acc = 0.0f;
-    for (int32_t s = 0; s < live_splits; ++s) {
-      const float w = s_w[s];
-      if (w > 0.0f) {
-        acc = fmaf(w, po_base[static_cast<size_t>(s) * kDim], acc);
+  if constexpr ((kDim % 4) == 0) {
+    constexpr int kVec4 = kDim / 4;
+    if (tid < kVec4) {
+      const int32_t d4 = tid * 4;
+      const float* po_base = part_o + (row * max_splits) * kDim + d4;
+      float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f;
+      for (int32_t s = 0; s < live_splits; ++s) {
+        const float w = s_w[s];
+        if (w > 0.0f) {
+          const float4 fv = *reinterpret_cast<const float4*>(
+              po_base + static_cast<size_t>(s) * kDim);
+          a0 = fmaf(w, fv.x, a0);
+          a1 = fmaf(w, fv.y, a1);
+          a2 = fmaf(w, fv.z, a2);
+          a3 = fmaf(w, fv.w, a3);
+        }
+      }
+      const size_t idx = row * kDim + d4;
+      if (gate != nullptr) {
+        const uint2 gv = __ldg(reinterpret_cast<const uint2*>(gate + idx));
+        const half* gh = reinterpret_cast<const half*>(&gv);
+        uint2 ov;
+        half* oh = reinterpret_cast<half*>(&ov);
+        oh[0] = paged_attn_apply_gate_f32(a0 * inv_denom, gh[0]);
+        oh[1] = paged_attn_apply_gate_f32(a1 * inv_denom, gh[1]);
+        oh[2] = paged_attn_apply_gate_f32(a2 * inv_denom, gh[2]);
+        oh[3] = paged_attn_apply_gate_f32(a3 * inv_denom, gh[3]);
+        *reinterpret_cast<uint2*>(output + idx) = ov;
+      } else {
+        uint2 ov;
+        half2* oh2 = reinterpret_cast<half2*>(&ov);
+        oh2[0] = __floats2half2_rn(a0 * inv_denom, a1 * inv_denom);
+        oh2[1] = __floats2half2_rn(a2 * inv_denom, a3 * inv_denom);
+        *reinterpret_cast<uint2*>(output + idx) = ov;
       }
     }
-    const float val = acc * inv_denom;
-    const size_t idx = row * kDim + d;
-    output[idx] = (gate != nullptr)
-                      ? paged_attn_apply_gate_f32(val, __ldg(gate + idx))
-                      : __float2half(val);
+  } else {
+    for (int32_t d = tid; d < kDim; d += kThreads) {
+      const float* po_base = part_o + (row * max_splits) * kDim + d;
+      float acc = 0.0f;
+      for (int32_t s = 0; s < live_splits; ++s) {
+        const float w = s_w[s];
+        if (w > 0.0f) {
+          acc = fmaf(w, po_base[static_cast<size_t>(s) * kDim], acc);
+        }
+      }
+      const float val = acc * inv_denom;
+      const size_t idx = row * kDim + d;
+      output[idx] = (gate != nullptr)
+                        ? paged_attn_apply_gate_f32(val, __ldg(gate + idx))
+                        : __float2half(val);
+    }
   }
 }
 
@@ -609,19 +684,27 @@ static bool compute_splitk_layout(void* workspace, size_t workspace_bytes,
                                   int32_t head_dim, int32_t cap_kv_len,
                                   int32_t& out_max_sp, float*& out_part_lse,
                                   float*& out_part_o) {
-  const int32_t wave_ctas = (head_dim == 128) ? 432 : 324;
+  const bool small_g =
+      (num_kv_heads > 0) && ((num_q_heads / num_kv_heads) <= 8);
+  const int32_t wave_ctas =
+      (head_dim == 128 || (head_dim == 256 && small_g)) ? 432 : 324;
   // Preserve 0-bit-diff batch invariance for single-sequence MTP/DFlash2 verify
-  // (num_seqs == 1, num_tokens = 1..8), while avoiding split explosion on
-  // multi-stream concurrent batches (C = 4/8/16).
+  // (num_seqs == 1, num_tokens = 1..8), while avoiding wave-tail cliffs on
+  // multi-stream concurrent batches (C = 4/8/16): floor to 1 or 2 full waves!
   const bool single_seq_verify = (num_seqs <= 1 && num_tokens <= 8);
   const int32_t eff_tokens = single_seq_verify ? 1 : num_tokens;
   const int32_t base_ctas =
       std::max<int32_t>(1, eff_tokens * std::max<int32_t>(1, num_kv_heads));
+  const int32_t target_wave =
+      (!single_seq_verify && base_ctas >= (wave_ctas / 2)) ? (2 * wave_ctas)
+                                                           : wave_ctas;
   int32_t target_sp =
-      std::max<int32_t>(1, (wave_ctas + base_ctas - 1) / base_ctas);
+      single_seq_verify
+          ? std::max<int32_t>(1, (wave_ctas + base_ctas - 1) / base_ctas)
+          : std::max<int32_t>(1, target_wave / base_ctas);
   if (target_sp > kMaxGqaSplits) target_sp = kMaxGqaSplits;
   if (cap_kv_len > 0) {
-    const int32_t cap_sp = (cap_kv_len <= 128) ? 1 : ((cap_kv_len + 63) / 64);
+    const int32_t cap_sp = (cap_kv_len <= 64) ? 1 : ((cap_kv_len + 31) / 32);
     target_sp = std::min(target_sp, cap_sp);
   }
   if (target_sp < 1) target_sp = 1;
@@ -678,25 +761,49 @@ static OnecatStatus dispatch_gqa_splitk(
                   static_cast<unsigned>(num_kv_heads),
                   static_cast<unsigned>(max_sp));
   if constexpr (kDim == 128 || kDim == 256 || kDim == 512) {
-    constexpr size_t kSmemBytes =
-        sizeof(onecat::sm80::gqa_tc_detail::GqaTcSmem<kDim>);
-    if constexpr (kSmemBytes > 48u * 1024u) {
-      static thread_local bool s_attr_ok = false;
-      if (!s_attr_ok) {
-        cudaFuncSetAttribute(
-            onecat::sm80::gqa_tc_detail::gqa_decode_tc_splitk_fp16_sm80_kernel<
-                kDim, kIsQsaMode>,
-            cudaFuncAttributeMaxDynamicSharedMemorySize,
-            static_cast<int>(kSmemBytes));
-        s_attr_ok = true;
+    const bool small_g = (num_q_heads / num_kv_heads) <= 8;
+    auto launch_tc = [&](auto kEqVTag, auto kSmallGTag) {
+      constexpr bool kEqV = decltype(kEqVTag)::value;
+      constexpr bool kSmallG = decltype(kSmallGTag)::value;
+      constexpr size_t kSmemBytes =
+          sizeof(onecat::sm80::gqa_tc_detail::GqaTcSmem<kDim, kSmallG>);
+      auto* kfn =
+          onecat::sm80::gqa_tc_detail::gqa_decode_tc_splitk_fp16_sm80_kernel<
+              kDim, kIsQsaMode, kEqV, kSmallG>;
+      // Always unlock 164 KiB SMEM carveout on A100 so D=128 & D=256(kSmallG)
+      // run 4 CTAs/SM (432/wave) and D=512 runs 3 CTAs/SM (324/wave).
+      static bool s_attr_ok = [&]() {
+        if constexpr (kSmemBytes > 48u * 1024u) {
+          cudaFuncSetAttribute(kfn, cudaFuncAttributeMaxDynamicSharedMemorySize,
+                               static_cast<int>(kSmemBytes));
+        }
+        cudaFuncSetAttribute(kfn, cudaFuncAttributePreferredSharedMemoryCarveout,
+                             100);
+        return true;
+      }();
+      (void)s_attr_ok;
+      kfn<<<grid, 128, kSmemBytes, cu_stream>>>(
+          q, k_cache, v_cache, block_table, seq_lens, tok_to_seq_or_qstart,
+          query_positions, gate, output, part_o, part_lse, num_seqs, num_tokens,
+          max_blocks_per_seq, num_q_heads, num_kv_heads, block_size,
+          sliding_window, max_dense_kv_len, softmax_scale, is_causal, max_sp);
+    };
+    auto dispatch_smallg = [&](auto kEqVTag) {
+      if (small_g) {
+        launch_tc(kEqVTag, std::true_type{});
+      } else {
+        launch_tc(kEqVTag, std::false_type{});
       }
+    };
+    if constexpr (kDim == 512 && !kIsQsaMode) {
+      if (v_cache == k_cache) {
+        dispatch_smallg(std::true_type{});
+      } else {
+        dispatch_smallg(std::false_type{});
+      }
+    } else {
+      dispatch_smallg(std::false_type{});
     }
-    onecat::sm80::gqa_tc_detail::gqa_decode_tc_splitk_fp16_sm80_kernel<
-        kDim, kIsQsaMode><<<grid, 128, kSmemBytes, cu_stream>>>(
-        q, k_cache, v_cache, block_table, seq_lens, tok_to_seq_or_qstart,
-        query_positions, gate, output, part_o, part_lse, num_seqs, num_tokens,
-        max_blocks_per_seq, num_q_heads, num_kv_heads, block_size,
-        sliding_window, max_dense_kv_len, softmax_scale, is_causal, max_sp);
   } else {
     gqa_decode_splitk_fp16_sm80_kernel<kDim, kHeadsPerWarp, kIsQsaMode>
         <<<grid, 256, 0, cu_stream>>>(
@@ -711,7 +818,9 @@ static OnecatStatus dispatch_gqa_splitk(
   if (max_sp > 1) {
     const dim3 cgrid(static_cast<unsigned>(num_tokens),
                      static_cast<unsigned>(num_q_heads));
-    constexpr int kCombThreads = (kDim > 256) ? 256 : kDim;
+    constexpr int kCombThreads =
+        ((kDim % 4) == 0) ? ((kDim / 4 < 32) ? 32 : (kDim / 4))
+                          : ((kDim > 256) ? 256 : kDim);
     gqa_decode_splitk_combine_sm80_kernel<kDim, kIsQsaMode>
         <<<cgrid, kCombThreads, 0, cu_stream>>>(
             part_o, part_lse, seq_lens, tok_to_seq_or_qstart, query_positions,

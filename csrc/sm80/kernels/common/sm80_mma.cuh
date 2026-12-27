@@ -293,6 +293,72 @@ static __device__ __forceinline__ void int4x4_to_h2x2(
   out1 = *reinterpret_cast<const uint32_t*>(&h1);
 }
 
+// Fast branchless FP8 E4M3 -> half2 * 2^7 (exact for all normal/subnormal E4M3)
+static __device__ __forceinline__ uint32_t fp8_e4m3_to_h2_pow7_fast(uint32_t b) {
+  const uint32_t h = (b + (b & 0x80u)) << 7;
+  const uint32_t h2 = __byte_perm(h, h, 0x1010u);
+  const uint32_t k32768 = 0x78007800u;
+  const half2 r = __hmul2(*reinterpret_cast<const half2*>(&h2),
+                          *reinterpret_cast<const half2*>(&k32768));
+  return *reinterpret_cast<const uint32_t*>(&r);
+}
+
+// 11-op Ampere lop3 + PRMT QPN2 E2M1x8 -> 8x FP16 (uint4 = 4 half2 pairs)
+static __device__ __forceinline__ uint4 dequant_e2m1x8_qpn2_prmt_u4(
+    uint32_t packed, half2 scale_h2) {
+  uint32_t t02, t13;
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)
+  const uint32_t a02 = packed << 4;
+  const uint32_t b02 = (packed << 1) & 0x0E0E0E0Eu;
+  const uint32_t b13 = (packed >> 3) & 0x0E0E0E0Eu;
+  asm("lop3.b32 %0, %1, %2, 0x80808080, 0xEC;\n"
+      : "=r"(t02)
+      : "r"(a02), "r"(b02));
+  asm("lop3.b32 %0, %1, %2, 0x80808080, 0xEC;\n"
+      : "=r"(t13)
+      : "r"(packed), "r"(b13));
+#else
+  t02 = ((packed << 4) & 0x80808080u) | ((packed << 1) & 0x0E0E0E0Eu);
+  t13 = (packed & 0x80808080u) | ((packed >> 3) & 0x0E0E0E0Eu);
+#endif
+  const uint32_t v0 = __byte_perm(t02, 0u, 0x2404u);
+  const uint32_t v1 = __byte_perm(t13, 0u, 0x2404u);
+  const uint32_t v2 = __byte_perm(t02, 0u, 0x3414u);
+  const uint32_t v3 = __byte_perm(t13, 0u, 0x3414u);
+  const half2 h0 = __hmul2(*reinterpret_cast<const half2*>(&v0), scale_h2);
+  const half2 h1 = __hmul2(*reinterpret_cast<const half2*>(&v1), scale_h2);
+  const half2 h2 = __hmul2(*reinterpret_cast<const half2*>(&v2), scale_h2);
+  const half2 h3 = __hmul2(*reinterpret_cast<const half2*>(&v3), scale_h2);
+  return make_uint4(*reinterpret_cast<const uint32_t*>(&h0),
+                    *reinterpret_cast<const uint32_t*>(&h1),
+                    *reinterpret_cast<const uint32_t*>(&h2),
+                    *reinterpret_cast<const uint32_t*>(&h3));
+}
+
+static __device__ __forceinline__ float dot16_qpn2_u4_row(
+    uint4 w_lo, uint4 w_hi, const uint4* __restrict__ ap) {
+  const uint4 a01 = __ldg(ap);
+  half2 p = __hmul2(*reinterpret_cast<const half2*>(&w_lo.x),
+                    *reinterpret_cast<const half2*>(&a01.x));
+  p = __hfma2(*reinterpret_cast<const half2*>(&w_lo.y),
+              *reinterpret_cast<const half2*>(&a01.y), p);
+  p = __hfma2(*reinterpret_cast<const half2*>(&w_lo.z),
+              *reinterpret_cast<const half2*>(&a01.z), p);
+  p = __hfma2(*reinterpret_cast<const half2*>(&w_lo.w),
+              *reinterpret_cast<const half2*>(&a01.w), p);
+  const uint4 a23 = __ldg(ap + 1);
+  p = __hfma2(*reinterpret_cast<const half2*>(&w_hi.x),
+              *reinterpret_cast<const half2*>(&a23.x), p);
+  p = __hfma2(*reinterpret_cast<const half2*>(&w_hi.y),
+              *reinterpret_cast<const half2*>(&a23.y), p);
+  p = __hfma2(*reinterpret_cast<const half2*>(&w_hi.z),
+              *reinterpret_cast<const half2*>(&a23.z), p);
+  p = __hfma2(*reinterpret_cast<const half2*>(&w_hi.w),
+              *reinterpret_cast<const half2*>(&a23.w), p);
+  const float2 pf = __half22float2(p);
+  return pf.x + pf.y;
+}
+
 static __device__ __forceinline__ float clamp_silu_mul_f32(float g, float u,
                                                            float limit) {
   if (limit > 0.0f) {

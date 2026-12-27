@@ -13,6 +13,7 @@
 #include "kernels/ssm/gdn_common.cuh"
 #include "runtime/internal.hpp"
 
+#include <algorithm>
 #include <atomic>
 #include <cstdint>
 #include <math.h>
@@ -147,8 +148,8 @@ __global__ __launch_bounds__(128, 8) void gdn_chunk_prep_qkv_gate_sm80_kernel(
     const int32_t* __restrict__ query_start_loc, __half* __restrict__ q_norm,
     __half* __restrict__ k_norm, __half* __restrict__ v_act,
     float* __restrict__ g_buf, float* __restrict__ beta_buf, int32_t num_seqs,
-    int32_t num_tokens, int32_t num_k_heads, int32_t num_v_heads,
-    bool dt_bias_fp32) {
+    int32_t num_tokens, int32_t total_k_heads, int32_t total_v_heads,
+    int32_t kh_off, int32_t kh_cnt, bool dt_bias_fp32) {
   constexpr int32_t kTile = 4;
   const int32_t warp = static_cast<int32_t>(threadIdx.x) >> 5;
   const int32_t lane = static_cast<int32_t>(threadIdx.x) & 31;
@@ -157,13 +158,22 @@ __global__ __launch_bounds__(128, 8) void gdn_chunk_prep_qkv_gate_sm80_kernel(
   if (tok0 >= num_tokens) return;
   const int32_t tok_end = min(num_tokens, tok0 + kTile);
 
-  const int32_t q_dim = num_k_heads * 128;
-  const int32_t qkv_dim = 2 * q_dim + num_v_heads * 128;
-  const bool is_q = (hy < num_k_heads);
-  const bool is_k = (!is_q && hy < 2 * num_k_heads);
+  const int32_t gqa = total_v_heads / total_k_heads;
+  const int32_t vh_off = kh_off * gqa;
+  const int32_t q_dim = total_k_heads * 128;
+  const int32_t qkv_dim = 2 * q_dim + total_v_heads * 128;
+  const bool is_q = (hy < kh_cnt);
+  const bool is_k = (!is_q && hy < 2 * kh_cnt);
   const int32_t head_idx =
-      is_q ? hy : (is_k ? (hy - num_k_heads) : (hy - 2 * num_k_heads));
-  const int32_t ch0 = hy * 128 + lane * 4;
+      is_q ? hy : (is_k ? (hy - kh_cnt) : (hy - 2 * kh_cnt));
+  const int32_t g_head_idx =
+      is_q ? (kh_off + head_idx)
+           : (is_k ? (kh_off + head_idx) : (vh_off + head_idx));
+  const int32_t g_hy =
+      is_q ? g_head_idx
+           : (is_k ? (total_k_heads + g_head_idx)
+                   : (2 * total_k_heads + g_head_idx));
+  const int32_t ch0 = g_hy * 128 + lane * 4;
   __half* dst_base = is_q ? q_norm : (is_k ? k_norm : v_act);
 
   GdnConv4H4 conv;
@@ -172,10 +182,10 @@ __global__ __launch_bounds__(128, 8) void gdn_chunk_prep_qkv_gate_sm80_kernel(
   float neg_exp_a = 0.0f;
   float dt_b = 0.0f;
   if (!is_q && !is_k && lane == 0) {
-    neg_exp_a = -expf(__ldg(a_log + head_idx));
+    neg_exp_a = -expf(__ldg(a_log + g_head_idx));
     dt_b = dt_bias_fp32
-               ? __ldg(static_cast<const float*>(dt_bias) + head_idx)
-               : __half2float(__ldg(static_cast<const __half*>(dt_bias) + head_idx));
+               ? __ldg(static_cast<const float*>(dt_bias) + g_head_idx)
+               : __half2float(__ldg(static_cast<const __half*>(dt_bias) + g_head_idx));
   }
 
   int32_t seq = (num_seqs == 1) ? 0 : gdn_find_seq_for_token(tok0, query_start_loc, num_seqs);
@@ -218,7 +228,7 @@ __global__ __launch_bounds__(128, 8) void gdn_chunk_prep_qkv_gate_sm80_kernel(
           is_q ? (rsqrtf(sq + 1e-6f) * 0.08838834764831844f) : rsqrtf(sq + 1e-6f);
       v0 *= sc; v1 *= sc; v2 *= sc; v3 *= sc;
     } else if (lane == 0) {
-      const int64_t ab_off = static_cast<int64_t>(tok) * num_v_heads + head_idx;
+      const int64_t ab_off = static_cast<int64_t>(tok) * total_v_heads + g_head_idx;
       g_buf[head_tok] =
           neg_exp_a * gdn_fast_softplus(__half2float(__ldg(a + ab_off)) + dt_b);
       beta_buf[head_tok] = gdn_fast_sigmoid(__half2float(__ldg(b + ab_off)));
@@ -546,7 +556,8 @@ __global__ __launch_bounds__(256, 1) void gdn_chunk_recurrent_sm80_kernel(
     float* __restrict__ ssm_state, float* __restrict__ o_f32,
     const int32_t* __restrict__ state_slots,
     const int32_t* __restrict__ query_start_loc, int32_t num_tokens,
-    int32_t num_k_heads, int32_t num_v_heads) {
+    int32_t num_k_heads, int32_t num_v_heads, int32_t vh_off,
+    int32_t total_v_heads) {
   extern __shared__ __align__(16) char raw_smem[];
   auto& sm = *reinterpret_cast<GdnRecSmemSm80*>(raw_smem);
 
@@ -583,7 +594,9 @@ __global__ __launch_bounds__(256, 1) void gdn_chunk_recurrent_sm80_kernel(
 
   const int32_t kh = vh / (num_v_heads / num_k_heads);
   float* st_head =
-      ssm_state + (static_cast<int64_t>(slot) * num_v_heads + vh) * (128LL * 128LL);
+      ssm_state +
+      (static_cast<int64_t>(slot) * total_v_heads + (vh_off + vh)) *
+          (128LL * 128LL);
 
   // Load persistent FP32 state H[128, kBv] into registers (warp owns 16 K-rows x kBv V-cols)
   float h[kCbCnt][4];
@@ -912,7 +925,8 @@ __global__ __launch_bounds__(256, 1) void gdn_chunk_recurrent_sm80_kernel(
 __global__ __launch_bounds__(128, 8) void gdn_chunk_gated_rmsnorm_sm80_kernel(
     const float* __restrict__ o_f32, const __half* __restrict__ z,
     const __half* __restrict__ norm_weight, __half* __restrict__ output,
-    int32_t num_tokens, int32_t num_v_heads, float rms_eps, bool gemma_norm) {
+    int32_t num_tokens, int32_t vh_off, int32_t total_v_heads, float rms_eps,
+    bool gemma_norm) {
   const int32_t tok = (static_cast<int32_t>(blockIdx.x) << 2) +
                       (static_cast<int32_t>(threadIdx.x) >> 5);
   const int32_t vh = static_cast<int32_t>(blockIdx.y);
@@ -920,7 +934,8 @@ __global__ __launch_bounds__(128, 8) void gdn_chunk_gated_rmsnorm_sm80_kernel(
   if (tok >= num_tokens) return;
 
   const int64_t o_off = (static_cast<int64_t>(vh) * num_tokens + tok) * 128 + lane * 4;
-  const int64_t z_off = (static_cast<int64_t>(tok) * num_v_heads + vh) * 128 + lane * 4;
+  const int64_t z_off =
+      (static_cast<int64_t>(tok) * total_v_heads + (vh_off + vh)) * 128 + lane * 4;
 
   const float4 ov_f = __ldcs(reinterpret_cast<const float4*>(o_f32 + o_off));
   const uint2 zv = __ldcs(reinterpret_cast<const uint2*>(z + z_off));
@@ -997,13 +1012,20 @@ OnecatStatus try_launch_gdn_chunk_prefill_sm80_impl(const OnecatGdnStepDesc* des
                                                     bool* ran_chunked_wy) {
   *ran_chunked_wy = false;
   if (!desc || !desc->workspace || desc->num_tokens <= 0 ||
-      desc->k_head_dim != 128 || desc->v_head_dim != 128) {
+      desc->k_head_dim != 128 || desc->v_head_dim != 128 ||
+      desc->num_k_heads <= 0 || desc->num_v_heads <= 0 ||
+      (desc->num_v_heads % desc->num_k_heads) != 0) {
     return ONECAT_OK;
   }
-  const GdnChunkWsSm80 ws =
-      layout_gdn_ws_sm80(desc->workspace, desc->num_tokens,
-                         desc->num_k_heads, desc->num_v_heads);
-  if (desc->workspace_bytes < ws.total_bytes) return ONECAT_OK;
+  const int32_t gqa = desc->num_v_heads / desc->num_k_heads;
+  int32_t kh_step = desc->num_k_heads;
+  while (kh_step > 0) {
+    const GdnChunkWsSm80 probe =
+        layout_gdn_ws_sm80(desc->workspace, desc->num_tokens, kh_step, kh_step * gqa);
+    if (desc->workspace_bytes >= probe.total_bytes) break;
+    kh_step >>= 1;
+  }
+  if (kh_step <= 0) return ONECAT_OK;
   *ran_chunked_wy = true;
 
   const auto* qkv_ptr = static_cast<const __half*>(desc->qkv);
@@ -1017,28 +1039,6 @@ OnecatStatus try_launch_gdn_chunk_prefill_sm80_impl(const OnecatGdnStepDesc* des
   const auto* cst_ro  = static_cast<const __half*>(desc->conv_state);
   auto* ssm_ptr       = static_cast<float*>(desc->ssm_state);
   auto* out_ptr       = static_cast<__half*>(desc->output);
-
-  const int32_t max_chunks = (desc->num_tokens + 63) / 64;
-  const dim3 prep_qkv_grid(
-      static_cast<unsigned>((desc->num_tokens + 15) / 16),
-      static_cast<unsigned>(2 * desc->num_k_heads + desc->num_v_heads));
-  gdn_chunk_prep_qkv_gate_sm80_kernel<<<prep_qkv_grid, 128, 0, cu_stream>>>(
-      qkv_ptr, b_ptr, a_ptr, cw_ptr, cb_ptr, alog, desc->dt_bias, cst_ro,
-      desc->state_slots, desc->query_start_loc, ws.q_norm, ws.k_norm, ws.v_act,
-      ws.g_buf, ws.beta_buf, desc->num_seqs, desc->num_tokens,
-      desc->num_k_heads, desc->num_v_heads, desc->dt_bias_fp32);
-  OnecatStatus st1 = onecat::detail::check_cuda(cudaGetLastError(), "gdn_sm80_prep_qkv");
-  if (st1 != ONECAT_OK) return st1;
-
-  const dim3 prep_ap_grid(static_cast<unsigned>(max_chunks),
-                          static_cast<unsigned>(desc->num_k_heads),
-                          static_cast<unsigned>(desc->num_seqs));
-  gdn_chunk_prep_ap_sm80_kernel<<<prep_ap_grid, 256, 0, cu_stream>>>(
-      ws.q_norm, ws.k_norm, ws.g_buf, ws.beta_buf, ws.a_bar_buf, ws.p_buf,
-      desc->state_slots, desc->query_start_loc, desc->num_tokens,
-      desc->num_k_heads, desc->num_v_heads);
-  OnecatStatus st2 = onecat::detail::check_cuda(cudaGetLastError(), "gdn_sm80_prep_ap");
-  if (st2 != ONECAT_OK) return st2;
 
   constexpr size_t kRecSmem = sizeof(GdnRecSmemSm80);
   static std::mutex rec_mu;
@@ -1060,34 +1060,364 @@ OnecatStatus try_launch_gdn_chunk_prefill_sm80_impl(const OnecatGdnStepDesc* des
     }
   }
 
-  if (desc->num_seqs == 1 && desc->num_v_heads <= 12) {
-    const dim3 rec_grid(static_cast<unsigned>(desc->num_v_heads * 8), 1u);
-    gdn_chunk_recurrent_sm80_kernel<StateVK, true><<<rec_grid, 256, kRecSmem, cu_stream>>>(
-        ws.q_norm, ws.k_norm, ws.v_act, ws.a_bar_buf, ws.p_buf, ws.g_buf,
-        ssm_ptr, ws.o_f32, desc->state_slots, desc->query_start_loc,
-        desc->num_tokens, desc->num_k_heads, desc->num_v_heads);
-  } else {
-    const dim3 rec_grid(static_cast<unsigned>(desc->num_v_heads * 4),
-                        static_cast<unsigned>(desc->num_seqs));
-    gdn_chunk_recurrent_sm80_kernel<StateVK, false><<<rec_grid, 256, kRecSmem, cu_stream>>>(
-        ws.q_norm, ws.k_norm, ws.v_act, ws.a_bar_buf, ws.p_buf, ws.g_buf,
-        ssm_ptr, ws.o_f32, desc->state_slots, desc->query_start_loc,
-        desc->num_tokens, desc->num_k_heads, desc->num_v_heads);
-  }
-  OnecatStatus st3 = onecat::detail::check_cuda(cudaGetLastError(), "gdn_sm80_recurrent");
-  if (st3 != ONECAT_OK) return st3;
+  const int32_t max_chunks = (desc->num_tokens + 63) / 64;
+  for (int32_t kh_off = 0; kh_off < desc->num_k_heads; kh_off += kh_step) {
+    const int32_t kh_cnt = std::min(kh_step, desc->num_k_heads - kh_off);
+    const int32_t vh_off = kh_off * gqa;
+    const int32_t vh_cnt = kh_cnt * gqa;
+    const GdnChunkWsSm80 ws =
+        layout_gdn_ws_sm80(desc->workspace, desc->num_tokens, kh_cnt, vh_cnt);
 
-  const dim3 rms_grid(static_cast<unsigned>((desc->num_tokens + 3) / 4),
-                      static_cast<unsigned>(desc->num_v_heads));
-  gdn_chunk_gated_rmsnorm_sm80_kernel<<<rms_grid, 128, 0, cu_stream>>>(
-      ws.o_f32, z_ptr, nw_ptr, out_ptr, desc->num_tokens,
-      desc->num_v_heads, desc->rms_eps, desc->gemma_norm);
-  return onecat::detail::check_cuda(cudaGetLastError(), "gdn_sm80_rmsnorm");
+    const dim3 prep_qkv_grid(
+        static_cast<unsigned>((desc->num_tokens + 15) / 16),
+        static_cast<unsigned>(2 * kh_cnt + vh_cnt));
+    gdn_chunk_prep_qkv_gate_sm80_kernel<<<prep_qkv_grid, 128, 0, cu_stream>>>(
+        qkv_ptr, b_ptr, a_ptr, cw_ptr, cb_ptr, alog, desc->dt_bias, cst_ro,
+        desc->state_slots, desc->query_start_loc, ws.q_norm, ws.k_norm, ws.v_act,
+        ws.g_buf, ws.beta_buf, desc->num_seqs, desc->num_tokens,
+        desc->num_k_heads, desc->num_v_heads, kh_off, kh_cnt,
+        desc->dt_bias_fp32);
+    OnecatStatus st1 = onecat::detail::check_cuda(cudaGetLastError(), "gdn_sm80_prep_qkv");
+    if (st1 != ONECAT_OK) return st1;
+
+    const dim3 prep_ap_grid(static_cast<unsigned>(max_chunks),
+                            static_cast<unsigned>(kh_cnt),
+                            static_cast<unsigned>(desc->num_seqs));
+    gdn_chunk_prep_ap_sm80_kernel<<<prep_ap_grid, 256, 0, cu_stream>>>(
+        ws.q_norm, ws.k_norm, ws.g_buf, ws.beta_buf, ws.a_bar_buf, ws.p_buf,
+        desc->state_slots, desc->query_start_loc, desc->num_tokens, kh_cnt,
+        vh_cnt);
+    OnecatStatus st2 = onecat::detail::check_cuda(cudaGetLastError(), "gdn_sm80_prep_ap");
+    if (st2 != ONECAT_OK) return st2;
+
+    if (desc->num_seqs == 1 && vh_cnt <= 12) {
+      const dim3 rec_grid(static_cast<unsigned>(vh_cnt * 8), 1u);
+      gdn_chunk_recurrent_sm80_kernel<StateVK, true><<<rec_grid, 256, kRecSmem, cu_stream>>>(
+          ws.q_norm, ws.k_norm, ws.v_act, ws.a_bar_buf, ws.p_buf, ws.g_buf,
+          ssm_ptr, ws.o_f32, desc->state_slots, desc->query_start_loc,
+          desc->num_tokens, kh_cnt, vh_cnt, vh_off, desc->num_v_heads);
+    } else {
+      const dim3 rec_grid(static_cast<unsigned>(vh_cnt * 4),
+                          static_cast<unsigned>(desc->num_seqs));
+      gdn_chunk_recurrent_sm80_kernel<StateVK, false><<<rec_grid, 256, kRecSmem, cu_stream>>>(
+          ws.q_norm, ws.k_norm, ws.v_act, ws.a_bar_buf, ws.p_buf, ws.g_buf,
+          ssm_ptr, ws.o_f32, desc->state_slots, desc->query_start_loc,
+          desc->num_tokens, kh_cnt, vh_cnt, vh_off, desc->num_v_heads);
+    }
+    OnecatStatus st3 = onecat::detail::check_cuda(cudaGetLastError(), "gdn_sm80_recurrent");
+    if (st3 != ONECAT_OK) return st3;
+
+    const dim3 rms_grid(static_cast<unsigned>((desc->num_tokens + 3) / 4),
+                        static_cast<unsigned>(vh_cnt));
+    gdn_chunk_gated_rmsnorm_sm80_kernel<<<rms_grid, 128, 0, cu_stream>>>(
+        ws.o_f32, z_ptr, nw_ptr, out_ptr, desc->num_tokens, vh_off,
+        desc->num_v_heads, desc->rms_eps, desc->gemma_norm);
+    OnecatStatus st4 = onecat::detail::check_cuda(cudaGetLastError(), "gdn_sm80_rmsnorm");
+    if (st4 != ONECAT_OK) return st4;
+  }
+  return ONECAT_OK;
+}
+
+// ============================================================================
+// SM80 4-CTA/Head Split-V GDN Decode (K=128, V=128, seq_len==1):
+// Eliminates the 216+40 A100 wave-tail cliff on C=4/8 (128/256 heads):
+//   - C=4 (128 heads) -> 512 CTAs x 128T at 8 CTAs/SM = 1 single wave!
+//   - C=8 (256 heads) -> 1024 CTAs x 128T at 8 CTAs/SM = 95% wave efficiency!
+// Bit-for-bit identical FP32 arithmetic to gdn_fused_delta_vec4_128_kernel.
+// ============================================================================
+
+static __device__ __forceinline__ float4 gdn_ld_cs_f4(const float4* ptr) {
+  float4 v;
+  asm volatile("ld.global.cs.v4.f32 {%0, %1, %2, %3}, [%4];"
+               : "=f"(v.x), "=f"(v.y), "=f"(v.z), "=f"(v.w)
+               : "l"(ptr));
+  return v;
+}
+
+static __device__ __forceinline__ void gdn_st_cs_f4(float4* ptr, float4 v) {
+  asm volatile("st.global.cs.v4.f32 [%0], {%1, %2, %3, %4};"
+               :
+               : "l"(ptr), "f"(v.x), "f"(v.y), "f"(v.z), "f"(v.w)
+               : "memory");
+}
+
+struct GdnState4x8Sm80 {
+  float4 r0, r1, r2, r3, r4, r5, r6, r7;
+  __device__ __forceinline__ void load(const float4* __restrict__ base) {
+    r0 = gdn_ld_cs_f4(base + 0 * 32); r1 = gdn_ld_cs_f4(base + 1 * 32);
+    r2 = gdn_ld_cs_f4(base + 2 * 32); r3 = gdn_ld_cs_f4(base + 3 * 32);
+    r4 = gdn_ld_cs_f4(base + 4 * 32); r5 = gdn_ld_cs_f4(base + 5 * 32);
+    r6 = gdn_ld_cs_f4(base + 6 * 32); r7 = gdn_ld_cs_f4(base + 7 * 32);
+  }
+  __device__ __forceinline__ void store(float4* __restrict__ base) const {
+    gdn_st_cs_f4(base + 0 * 32, r0); gdn_st_cs_f4(base + 1 * 32, r1);
+    gdn_st_cs_f4(base + 2 * 32, r2); gdn_st_cs_f4(base + 3 * 32, r3);
+    gdn_st_cs_f4(base + 4 * 32, r4); gdn_st_cs_f4(base + 5 * 32, r5);
+    gdn_st_cs_f4(base + 6 * 32, r6); gdn_st_cs_f4(base + 7 * 32, r7);
+  }
+  __device__ __forceinline__ float4 decay_and_kv_dot(
+      float decay, const float* __restrict__ k_smem) {
+    float4 acc = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+    auto step = [&](float4& r, float kv) {
+      r.x *= decay; acc.x = fmaf(r.x, kv, acc.x);
+      r.y *= decay; acc.y = fmaf(r.y, kv, acc.y);
+      r.z *= decay; acc.z = fmaf(r.z, kv, acc.z);
+      r.w *= decay; acc.w = fmaf(r.w, kv, acc.w);
+    };
+    step(r0, k_smem[0]); step(r1, k_smem[1]);
+    step(r2, k_smem[2]); step(r3, k_smem[3]);
+    step(r4, k_smem[4]); step(r5, k_smem[5]);
+    step(r6, k_smem[6]); step(r7, k_smem[7]);
+    return acc;
+  }
+  __device__ __forceinline__ float4 update_and_q_dot(
+      float4 delta, const float* __restrict__ k_smem,
+      const float* __restrict__ q_smem) {
+    float4 acc = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+    auto step = [&](float4& r, float kv, float qv) {
+      r.x = fmaf(kv, delta.x, r.x); acc.x = fmaf(r.x, qv, acc.x);
+      r.y = fmaf(kv, delta.y, r.y); acc.y = fmaf(r.y, qv, acc.y);
+      r.z = fmaf(kv, delta.z, r.z); acc.z = fmaf(r.z, qv, acc.z);
+      r.w = fmaf(kv, delta.w, r.w); acc.w = fmaf(r.w, qv, acc.w);
+    };
+    step(r0, k_smem[0], q_smem[0]); step(r1, k_smem[1], q_smem[1]);
+    step(r2, k_smem[2], q_smem[2]); step(r3, k_smem[3], q_smem[3]);
+    step(r4, k_smem[4], q_smem[4]); step(r5, k_smem[5], q_smem[5]);
+    step(r6, k_smem[6], q_smem[6]); step(r7, k_smem[7], q_smem[7]);
+    return acc;
+  }
+};
+
+__global__ __launch_bounds__(128, 8) void gdn_decode_splitv4_128_sm80_kernel(
+    const __half* __restrict__ qkv, const __half* __restrict__ b,
+    const __half* __restrict__ a, const __half* __restrict__ conv_weight,
+    const __half* __restrict__ conv_bias, const float* __restrict__ a_log,
+    const void* __restrict__ dt_bias, const __half* __restrict__ conv_state_ro,
+    float* __restrict__ ssm_state, const int32_t* __restrict__ state_slots,
+    const int32_t* __restrict__ query_start_loc, float4* __restrict__ ws_o_f4,
+    int32_t num_k_heads, int32_t num_v_heads, bool dt_bias_fp32) {
+  __shared__ __align__(16) float s_q[128];
+  __shared__ __align__(16) float s_k[128];
+  __shared__ __align__(16) float s_v[128];
+  __shared__ __align__(16) float4 s_reduce[16][8];
+  __shared__ float s_q_warp[4];
+  __shared__ float s_k_warp[4];
+  __shared__ float s_scalars[2];
+  __shared__ int32_t s_meta[4];  // [0]=bos, [1]=seq_len, [2]=slot, [3]=kh
+
+  const int32_t vh = static_cast<int32_t>(blockIdx.x) >> 2;
+  const int32_t v_qtr = static_cast<int32_t>(blockIdx.x) & 3;
+  const int32_t seq = static_cast<int32_t>(blockIdx.y);
+  const int32_t tid = static_cast<int32_t>(threadIdx.x);
+  const int32_t warp = tid >> 5;
+  const int32_t lane = tid & 31;
+  const int32_t k_group = tid >> 3;   // 0..15 (8 K-rows each)
+  const int32_t v4_loc = tid & 7;     // 0..7 (8 float4 = 32 V-cols = 128B line!)
+  const int32_t v4 = v_qtr * 8 + v4_loc;
+
+  if (tid == 0) {
+    const int32_t bos = query_start_loc[seq];
+    const int32_t slen = query_start_loc[seq + 1] - bos;
+    const int32_t slot = state_slots[seq];
+    s_meta[0] = bos;
+    s_meta[1] = slen;
+    s_meta[2] = slot;
+    s_meta[3] = vh / (num_v_heads / num_k_heads);
+    if (slen > 0 && slot >= 0) {
+      const float neg_exp_a = -expf(__ldg(a_log + vh));
+      const float dt_b =
+          dt_bias_fp32
+              ? __ldg(static_cast<const float*>(dt_bias) + vh)
+              : __half2float(__ldg(static_cast<const __half*>(dt_bias) + vh));
+      const float a_val = __half2float(__ldg(a + static_cast<int64_t>(bos) * num_v_heads + vh));
+      const float b_val = __half2float(__ldg(b + static_cast<int64_t>(bos) * num_v_heads + vh));
+      s_scalars[0] = expf(neg_exp_a * softplus_f32(a_val + dt_b));
+      s_scalars[1] = sigmoid_f32(b_val);
+    }
+  }
+  __syncthreads();
+
+  if (s_meta[1] <= 0) return;
+  const int64_t tok = static_cast<int64_t>(s_meta[0]);
+  if (s_meta[2] < 0) {
+    if (k_group == 0) {
+      ws_o_f4[(tok * num_v_heads + vh) * 32 + v4] = make_float4(0.f, 0.f, 0.f, 0.f);
+    }
+    return;
+  }
+
+  // Issue 128B-coalesced streaming state load BEFORE Conv1D so HBM latency hides!
+  GdnState4x8Sm80 st;
+  const int32_t st_off = (k_group << 8) + v4;
+  float4* st_ptr = reinterpret_cast<float4*>(ssm_state) +
+                   (static_cast<int64_t>(s_meta[2]) * num_v_heads + vh) * 4096 +
+                   st_off;
+  st.load(st_ptr);
+
+  const int32_t kh = s_meta[3];
+  const int32_t q_dim = num_k_heads * 128;
+  const int32_t qkv_dim = 2 * q_dim + num_v_heads * 128;
+  const int64_t conv_slot_off = static_cast<int64_t>(s_meta[2]) * qkv_dim * 3;
+  const __half* qkv_row = qkv + tok * qkv_dim;
+  auto conv_step = [&](int32_t ch, float x) -> float {
+    const __half* cw = conv_weight + static_cast<int64_t>(ch) * 4;
+    const __half* cs = conv_state_ro + conv_slot_off + static_cast<int64_t>(ch) * 3;
+    float acc = (conv_bias != nullptr) ? __half2float(__ldg(conv_bias + ch)) : 0.0f;
+    acc = fmaf(x, __half2float(__ldg(cw + 3)), acc);
+    acc = fmaf(__half2float(__ldg(cs + 2)), __half2float(__ldg(cw + 2)), acc);
+    acc = fmaf(__half2float(__ldg(cs + 1)), __half2float(__ldg(cw + 1)), acc);
+    acc = fmaf(__half2float(__ldg(cs + 0)), __half2float(__ldg(cw + 0)), acc);
+    return silu_f32(acc);
+  };
+
+  const int32_t q_ch = kh * 128 + tid;
+  const float q_act = conv_step(q_ch, __half2float(__ldg(qkv_row + q_ch)));
+  s_q[tid] = q_act;
+  const float q_wsq = warp_reduce_sum(q_act * q_act);
+  if (lane == 0) s_q_warp[warp] = q_wsq;
+
+  const int32_t k_ch = q_dim + kh * 128 + tid;
+  const float k_act = conv_step(k_ch, __half2float(__ldg(qkv_row + k_ch)));
+  s_k[tid] = k_act;
+  const float k_wsq = warp_reduce_sum(k_act * k_act);
+  if (lane == 0) s_k_warp[warp] = k_wsq;
+
+  const int32_t v_ch = 2 * q_dim + vh * 128 + tid;
+  s_v[tid] = conv_step(v_ch, __half2float(__ldg(qkv_row + v_ch)));
+  __syncthreads();
+
+  constexpr float kInvSqrtK = 0.08838834764831845f;
+  const float q_sq_tot = s_q_warp[0] + s_q_warp[1] + s_q_warp[2] + s_q_warp[3];
+  const float k_sq_tot = s_k_warp[0] + s_k_warp[1] + s_k_warp[2] + s_k_warp[3];
+  s_q[tid] *= rsqrtf(q_sq_tot + 1e-6f) * kInvSqrtK;
+  s_k[tid] *= rsqrtf(k_sq_tot + 1e-6f);
+  __syncthreads();
+
+  const int32_t k_base = k_group * 8;
+  s_reduce[k_group][v4_loc] = st.decay_and_kv_dot(s_scalars[0], &s_k[k_base]);
+  __syncthreads();
+
+  float4 kv_mem = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+#pragma unroll 2
+  for (int g = 0; g < 16; ++g) {
+    const float4 pg = s_reduce[g][v4_loc];
+    kv_mem.x += pg.x; kv_mem.y += pg.y; kv_mem.z += pg.z; kv_mem.w += pg.w;
+  }
+  {
+    const float beta = s_scalars[1];
+    const float4 v_vec = reinterpret_cast<const float4*>(s_v)[v4];
+    kv_mem.x = (v_vec.x - kv_mem.x) * beta;
+    kv_mem.y = (v_vec.y - kv_mem.y) * beta;
+    kv_mem.z = (v_vec.z - kv_mem.z) * beta;
+    kv_mem.w = (v_vec.w - kv_mem.w) * beta;
+  }
+  const float4 p_o = st.update_and_q_dot(kv_mem, &s_k[k_base], &s_q[k_base]);
+  __syncthreads();
+  s_reduce[k_group][v4_loc] = p_o;
+  st.store(st_ptr);
+  __syncthreads();
+
+  if (k_group == 0) {
+    float4 o_v = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+#pragma unroll 2
+    for (int g = 0; g < 16; ++g) {
+      const float4 po = s_reduce[g][v4_loc];
+      o_v.x += po.x; o_v.y += po.y; o_v.z += po.z; o_v.w += po.w;
+    }
+    ws_o_f4[(tok * num_v_heads + vh) * 32 + v4] = o_v;
+  }
+}
+
+__global__ __launch_bounds__(32, 32) void gdn_decode_splitv_rmsnorm_128_sm80_kernel(
+    const float4* __restrict__ ws_o_f4, const __half* __restrict__ z,
+    const __half* __restrict__ norm_weight,
+    const int32_t* __restrict__ state_slots,
+    const int32_t* __restrict__ query_start_loc, __half* __restrict__ output,
+    int32_t num_v_heads, float rms_eps, bool gemma_norm) {
+  const int32_t vh = static_cast<int32_t>(blockIdx.x);
+  const int32_t seq = static_cast<int32_t>(blockIdx.y);
+  const int32_t v4 = static_cast<int32_t>(threadIdx.x);
+  const int32_t bos = query_start_loc[seq];
+  if (query_start_loc[seq + 1] <= bos) return;
+  const int64_t tok = static_cast<int64_t>(bos);
+  const int64_t z_off = tok * (num_v_heads * 128) + vh * 128 + v4 * 4;
+  if (state_slots[seq] < 0) {
+    *reinterpret_cast<uint2*>(output + z_off) = make_uint2(0u, 0u);
+    return;
+  }
+  float4 o_v = ws_o_f4[(tok * num_v_heads + vh) * 32 + v4];
+  const float o_sq =
+      fmaf(o_v.x, o_v.x, fmaf(o_v.y, o_v.y, fmaf(o_v.z, o_v.z, o_v.w * o_v.w)));
+  const float o_sq_tot = warp_reduce_sum(o_sq);
+  const bool is_sigmoid = (rms_eps < 0.0f);
+  const float eps_abs = is_sigmoid ? -rms_eps : rms_eps;
+  const float rstd = rsqrtf(o_sq_tot * (1.0f / 128.0f) + eps_abs);
+  const uint2 nw_pack = *reinterpret_cast<const uint2*>(norm_weight + v4 * 4);
+  const float2 nw01 = __half22float2(*reinterpret_cast<const __half2*>(&nw_pack.x));
+  const float2 nw23 = __half22float2(*reinterpret_cast<const __half2*>(&nw_pack.y));
+  const float gb = gemma_norm ? 1.0f : 0.0f;
+  const uint2 z_pack = *reinterpret_cast<const uint2*>(z + z_off);
+  auto gate_fn = [&](float zv) {
+    return is_sigmoid ? (1.0f / (1.0f + __expf(-zv))) : silu_f32(zv);
+  };
+  const float2 z01 = __half22float2(*reinterpret_cast<const __half2*>(&z_pack.x));
+  const __half2 h01 = __floats2half2_rn(
+      (o_v.x * rstd) * (nw01.x + gb) * gate_fn(z01.x),
+      (o_v.y * rstd) * (nw01.y + gb) * gate_fn(z01.y));
+  const float2 z23 = __half22float2(*reinterpret_cast<const __half2*>(&z_pack.y));
+  const __half2 h23 = __floats2half2_rn(
+      (o_v.z * rstd) * (nw23.x + gb) * gate_fn(z23.x),
+      (o_v.w * rstd) * (nw23.y + gb) * gate_fn(z23.y));
+  *reinterpret_cast<uint2*>(output + z_off) = make_uint2(
+      *reinterpret_cast<const uint32_t*>(&h01),
+      *reinterpret_cast<const uint32_t*>(&h23));
 }
 
 }  // namespace
 
 namespace onecat::gdn_detail {
+
+OnecatStatus try_launch_gdn_decode_splitv_sm80(const OnecatGdnStepDesc* desc,
+                                               cudaStream_t cu_stream,
+                                               bool* ran_splitv) {
+  *ran_splitv = false;
+  const int32_t total_heads = desc->num_v_heads * desc->num_seqs;
+  const size_t need_bytes =
+      static_cast<size_t>(desc->num_tokens) * desc->num_v_heads * 128u * sizeof(float);
+  // Activate in A100 wave-tail zones (C=4: 128 heads -> 512 CTAs; C=8: 256 -> 1024 CTAs)
+  if (total_heads < 120 || total_heads > 320 || desc->workspace_bytes < need_bytes) {
+    return ONECAT_OK;
+  }
+  const dim3 g1(static_cast<unsigned>(desc->num_v_heads * 4),
+                static_cast<unsigned>(desc->num_seqs));
+  gdn_decode_splitv4_128_sm80_kernel<<<g1, 128, 0, cu_stream>>>(
+      static_cast<const __half*>(desc->qkv),
+      static_cast<const __half*>(desc->b),
+      static_cast<const __half*>(desc->a),
+      static_cast<const __half*>(desc->conv_weight),
+      static_cast<const __half*>(desc->conv_bias),
+      static_cast<const float*>(desc->a_log), desc->dt_bias,
+      static_cast<const __half*>(desc->conv_state),
+      static_cast<float*>(desc->ssm_state), desc->state_slots,
+      desc->query_start_loc, static_cast<float4*>(desc->workspace),
+      desc->num_k_heads, desc->num_v_heads, desc->dt_bias_fp32);
+  OnecatStatus st1 = onecat::detail::check_cuda(
+      cudaGetLastError(), "gdn_decode_splitv4_128_sm80");
+  if (st1 != ONECAT_OK) return st1;
+  const dim3 g2(static_cast<unsigned>(desc->num_v_heads),
+                static_cast<unsigned>(desc->num_seqs));
+  gdn_decode_splitv_rmsnorm_128_sm80_kernel<<<g2, 32, 0, cu_stream>>>(
+      static_cast<const float4*>(desc->workspace),
+      static_cast<const __half*>(desc->z),
+      static_cast<const __half*>(desc->norm_weight), desc->state_slots,
+      desc->query_start_loc, static_cast<__half*>(desc->output),
+      desc->num_v_heads, desc->rms_eps, desc->gemma_norm);
+  OnecatStatus st2 = onecat::detail::check_cuda(
+      cudaGetLastError(), "gdn_decode_splitv_rmsnorm_128_sm80");
+  if (st2 != ONECAT_OK) return st2;
+  *ran_splitv = true;
+  return ONECAT_OK;
+}
 
 OnecatStatus try_launch_gdn_chunk_prefill(const OnecatGdnStepDesc* desc,
                                           int target_dev,

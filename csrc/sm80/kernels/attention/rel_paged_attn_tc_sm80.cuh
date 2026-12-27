@@ -23,10 +23,30 @@ namespace onecat::sm80::rel_attn_detail {
 using onecat::sm70::ceil_div;
 using onecat::sm70::check_kernel_launch;
 using onecat::sm70::warp_reduce_sum;
+using onecat::sm80::cp_async16_cg_zfill;
+using onecat::sm80::cp_async_commit;
+using onecat::sm80::cp_async_wait;
+using onecat::sm80::ldmatrix_x4;
 using onecat::sm80::mma_m16n8k16_f16;
+using onecat::sm80::smem_u32_addr;
 
 static constexpr int kRelMaxDRel = 64;
 static constexpr float kRelNegInf = -1e30f;
+static constexpr float kRelLog2E = 1.4426950408889634074f;
+
+static __device__ __forceinline__ float rel_fast_exp2f(float x) {
+  float r;
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)
+  asm("ex2.approx.ftz.f32 %0, %1;\n" : "=f"(r) : "f"(x));
+#else
+  r = exp2f(x);
+#endif
+  return r;
+}
+
+static __device__ __forceinline__ int rel_swiz8(int row, int c8) {
+  return row * 16 + (c8 ^ (row & 7));
+}
 
 static __device__ __forceinline__ float rel_sigmoid_f32(float x) {
   return 1.0f / (1.0f + __expf(-x));
@@ -328,42 +348,471 @@ __global__ __launch_bounds__(128, 4) void rel_paged_decode_splitk_d128_sm80_kern
   }
 }
 
-__global__ __launch_bounds__(128, 6) void rel_paged_combine_d128_sm80_kernel(
+// ============================================================================
+// 1b. Native SM80 TensorCore Split-K Relative-Bias Decode (FP16 KV, D=128, G<=8)
+//     Mirrors gqa_decode_tc_sm80 (kTile=64, 4 warps x 16 tokens, K/V ping-pong
+//     cp.async.cg, XOR-swizzled ldmatrix.x4, 37.25 KiB SMEM -> 4 CTAs/SM) AND
+//     computes R @ RelProj^T via coalesced s_rp[64][18] + mma.m16n8k16 with
+//     ZERO uncoalesced strided loads and ZERO extra barriers for d_rel <= 16!
+// ============================================================================
+
+struct __align__(16) RelDecodeTcD128Smem {
+  static constexpr int kDim = 128;
+  static constexpr int kVecsD = 16;
+  static constexpr int kTile = 64;
+  static constexpr int kMaxG = 8;
+  static constexpr int kRpStride = 18;  // 16 + 2 -> gcd(9,32)=1, 0 bank conflicts
+  uint4 s_q[kMaxG * kVecsD];            //  2,048 B
+  half s_r[kMaxG][kRelMaxDRel];         //  1,024 B
+  union {
+    struct {
+      uint4 s_k[kTile * kVecsD];        // 16,384 B
+      uint4 s_v[kTile * kVecsD];        // 16,384 B
+      half s_rp[kTile][kRpStride];      //  2,304 B
+    } kv;
+    struct {
+      float s_wo[4][kMaxG][kDim];       // 16,384 B
+      float s_wm[4][kMaxG];             //    128 B
+      float s_wl[4][kMaxG];             //    128 B
+    } merge;
+  };
+};
+
+__global__ __launch_bounds__(128, 4) void rel_paged_decode_tc_d128_sm80_kernel(
+    const half* __restrict__ q_in, const half* __restrict__ r_in,
+    const half* __restrict__ rel_proj, const half* __restrict__ k_cache,
+    const half* __restrict__ v_cache, const int32_t* __restrict__ block_table,
+    const int32_t* __restrict__ seq_lens,
+    const int32_t* __restrict__ query_start_loc, const half* __restrict__ gate,
+    const half* __restrict__ sinks, half* __restrict__ output,
+    float* __restrict__ o_part, float* __restrict__ lse_part, int32_t num_seqs,
+    int32_t num_tokens, int32_t max_blocks_per_seq, int32_t num_q_heads,
+    int32_t num_kv_heads, int32_t d_rel, int32_t rel_extent, int32_t block_size,
+    int32_t sliding_window, float softmax_scale, int32_t num_splits) {
+  constexpr int kDim = RelDecodeTcD128Smem::kDim;
+  constexpr int kTile = RelDecodeTcD128Smem::kTile;
+  constexpr int kMaxG = RelDecodeTcD128Smem::kMaxG;
+
+  __shared__ RelDecodeTcD128Smem sm;
+
+  const int32_t bid = static_cast<int32_t>(blockIdx.x);
+  const int32_t split = static_cast<int32_t>(blockIdx.y);
+  if (bid >= num_tokens * num_kv_heads || split >= num_splits) return;
+
+  const int32_t tok = bid / num_kv_heads;
+  const int32_t kvh = bid - tok * num_kv_heads;
+  const int32_t gqa_ratio = num_q_heads / num_kv_heads;
+  const int32_t qh_base = kvh * gqa_ratio;
+  const int64_t q_base_head =
+      static_cast<int64_t>(tok) * num_q_heads + qh_base;
+
+  const int32_t seq = find_seq_for_token(tok, query_start_loc, num_seqs);
+  const int32_t q_start = __ldg(query_start_loc + seq);
+  const int32_t q_len = __ldg(query_start_loc + seq + 1) - q_start;
+  const int32_t seqlen = __ldg(seq_lens + seq);
+  const int32_t pos_q = seqlen - q_len + (tok - q_start);
+  const int32_t kv_hi = min(pos_q + 1, seqlen);
+  const int32_t kv_lo =
+      (sliding_window > 0) ? max(0, pos_q - sliding_window + 1) : 0;
+  const int32_t kv_span = kv_hi - kv_lo;
+  const int32_t tid = static_cast<int32_t>(threadIdx.x);
+
+  if (kv_span <= 0) {
+    for (int32_t h = 0; h < gqa_ratio; ++h) {
+      const int64_t th = q_base_head + h;
+      if (num_splits == 1) {
+        output[th * kDim + tid] = __float2half_rn(0.0f);
+      } else if (tid == 0) {
+        lse_part[th * num_splits + split] = -INFINITY;
+      }
+    }
+    return;
+  }
+
+  const int32_t raw_chunk = (kv_span + num_splits - 1) / num_splits;
+  const int32_t per_split =
+      (num_splits > 1) ? ((raw_chunk + 15) & ~15) : kv_span;
+  const int32_t k_begin = kv_lo + split * per_split;
+  const int32_t k_end = min(kv_hi, k_begin + per_split);
+  if (k_begin >= k_end) {
+    if (num_splits > 1 && tid < gqa_ratio) {
+      lse_part[(q_base_head + tid) * num_splits + split] = -INFINITY;
+    }
+    return;
+  }
+
+  // Stage Q[gqa_ratio, 128] into XOR-swizzled SMEM (128 threads == 8 * 16 uint4s!).
+  {
+    const int r = tid >> 4;
+    const int c8 = tid & 15;
+    uint4* dst_q = &sm.s_q[rel_swiz8(r, c8)];
+    if (r < gqa_ratio) {
+      cp_async16_cg_zfill(dst_q, q_in + (q_base_head + r) * kDim + c8 * 8, true);
+    } else {
+      *dst_q = make_uint4(0u, 0u, 0u, 0u);
+    }
+    cp_async_commit();
+  }
+
+  const bool use_rel =
+      (r_in != nullptr && rel_proj != nullptr && d_rel > 0 && rel_extent > 0);
+  const int32_t d_rel_pad = use_rel ? (((d_rel + 15) / 16) * 16) : 0;
+  if (use_rel) {
+    for (int idx = tid; idx < kMaxG * d_rel_pad; idx += 128) {
+      const int r = idx / d_rel_pad;
+      const int j = idx - r * d_rel_pad;
+      sm.s_r[r][j] = (r < gqa_ratio && j < d_rel)
+                         ? __ldg(r_in + (q_base_head + r) * d_rel + j)
+                         : __float2half(0.0f);
+    }
+  }
+
+  const int32_t* bt_row =
+      block_table + static_cast<int64_t>(seq) * max_blocks_per_seq;
+  const int32_t blk_shift = __ffs(block_size) - 1;
+  const int32_t blk_mask = block_size - 1;
+  const size_t tok_stride = static_cast<size_t>(num_kv_heads) * kDim;
+  const int32_t my_r0 = tid >> 4;
+  const int32_t my_c8 = tid & 15;
+  const size_t col_off =
+      static_cast<size_t>(kvh) * kDim + static_cast<size_t>(my_c8) * 8u;
+
+  auto issue_kv = [&](int32_t tile_beg, uint4* dst, const half* cache) {
+#pragma unroll 2
+    for (int it = 0; it < 8; ++it) {
+      const int c = my_r0 + it * 8;
+      const int32_t pos = tile_beg + c;
+      const bool ok = (pos < k_end);
+      const half* gp = cache;
+      if (ok) {
+        const int32_t lb = pos >> blk_shift;
+        const int32_t bo = pos & blk_mask;
+        const int32_t pb = __ldg(bt_row + lb);
+        gp = cache +
+             (static_cast<size_t>(pb) * block_size + bo) * tok_stride + col_off;
+      }
+      cp_async16_cg_zfill(&dst[rel_swiz8(c, my_c8)], gp, ok);
+    }
+    cp_async_commit();
+  };
+
+  const int32_t n_tiles = (k_end - k_begin + kTile - 1) / kTile;
+  issue_kv(k_begin, sm.kv.s_k, k_cache);
+  issue_kv(k_begin, sm.kv.s_v, v_cache);
+
+  const int32_t warp = tid >> 5;
+  const int32_t lane = tid & 31;
+  const int32_t g = lane >> 2;
+  const int32_t t = lane & 3;
+  const int32_t kv_off = warp * 16;
+
+  const int32_t q_r = lane & 7;
+  const int32_t q_c4 = lane >> 3;
+  const int32_t l_hi = lane >> 4;
+  const int32_t kb_r = kv_off + ((lane >> 4) * 8) + (lane & 7);
+  const int32_t kb_c = (lane >> 3) & 1;
+  const int32_t v_r = kv_off + (lane & 15);
+
+  float o[16][2];
+#pragma unroll
+  for (int db = 0; db < 16; ++db) {
+    o[db][0] = 0.0f;
+    o[db][1] = 0.0f;
+  }
+  float m0 = kRelNegInf;
+  float l0 = 0.0f;
+
+  // Wait for Q + K[0] while V[0] streams in!
+  cp_async_wait<1>();
+  __syncthreads();
+
+  auto load_rp_chunk = [&](int32_t tile_beg, int32_t rk) {
+    const int32_t dist_lo = pos_q - (tile_beg + 63);
+#pragma unroll 2
+    for (int idx = tid; idx < 16 * 64; idx += 128) {
+      const int j_loc = idx >> 6;
+      const int u = idx & 63;
+      const int32_t j = rk + j_loc;
+      const int32_t dist = dist_lo + u;
+      half rv = __float2half(0.0f);
+      if (j < d_rel && dist >= 0 && dist < rel_extent) {
+        rv = __ldg(rel_proj + static_cast<int64_t>(j) * rel_extent + dist);
+      }
+      sm.kv.s_rp[63 - u][j_loc] = rv;
+    }
+  };
+
+  for (int32_t ti = 0; ti < n_tiles; ++ti) {
+    const int32_t tile_beg = k_begin + ti * kTile;
+    const bool has_nxt = (ti + 1 < n_tiles);
+    const int32_t dist_hi = pos_q - tile_beg;
+    const int32_t dist_lo = dist_hi - 63;
+    const bool tile_has_rel =
+        use_rel && (dist_lo < rel_extent) && (dist_hi >= 0);
+
+    // 1. Q[8, 128] @ K_warp[16, 128]^T -> s00, s01, s10, s11
+    float s00 = 0.0f, s01 = 0.0f, s10 = 0.0f, s11 = 0.0f;
+#pragma unroll 1
+    for (int ks = 0; ks < 8; ks += 2) {
+      const int c8 = ks * 2;
+      const uint4 qa = ldmatrix_x4<false>(
+          smem_u32_addr(&sm.s_q[rel_swiz8(q_r, c8 + q_c4)]));
+      const uint4 kb0 = ldmatrix_x4<false>(
+          smem_u32_addr(&sm.kv.s_k[rel_swiz8(kb_r, c8 + kb_c)]));
+      const uint4 kb1 = ldmatrix_x4<false>(
+          smem_u32_addr(&sm.kv.s_k[rel_swiz8(kb_r, c8 + 2 + kb_c)]));
+      float t2 = 0.f, t3 = 0.f;
+      mma_m16n8k16_f16(s00, s01, t2, t3, qa.x, 0u, qa.y, 0u, kb0.x, kb0.y);
+      t2 = 0.f; t3 = 0.f;
+      mma_m16n8k16_f16(s10, s11, t2, t3, qa.x, 0u, qa.y, 0u, kb0.z, kb0.w);
+      t2 = 0.f; t3 = 0.f;
+      mma_m16n8k16_f16(s00, s01, t2, t3, qa.z, 0u, qa.w, 0u, kb1.x, kb1.y);
+      t2 = 0.f; t3 = 0.f;
+      mma_m16n8k16_f16(s10, s11, t2, t3, qa.z, 0u, qa.w, 0u, kb1.z, kb1.w);
+    }
+
+    // Load first 16 dims of RelProj[16, 64] coalesced while V[ti] finishes landing!
+    if (tile_has_rel) {
+      load_rp_chunk(tile_beg, 0);
+    }
+
+    // 1 single barrier waits for V[ti], s_k completion, AND s_rp[0]!!
+    cp_async_wait<0>();
+    __syncthreads();
+    if (has_nxt) {
+      issue_kv(tile_beg + kTile, sm.kv.s_k, k_cache);
+    }
+
+    s00 *= softmax_scale;
+    s01 *= softmax_scale;
+    s10 *= softmax_scale;
+    s11 *= softmax_scale;
+
+    if (tile_has_rel) {
+      float rb00 = 0.0f, rb01 = 0.0f, rb10 = 0.0f, rb11 = 0.0f;
+      for (int32_t rk = 0; rk < d_rel_pad; rk += 16) {
+        if (rk > 0) {
+          __syncthreads();
+          load_rp_chunk(tile_beg, rk);
+          __syncthreads();
+        }
+        const uint32_t ra0 = *reinterpret_cast<const uint32_t*>(&sm.s_r[g][rk + 2 * t]);
+        const uint32_t ra2 = *reinterpret_cast<const uint32_t*>(&sm.s_r[g][rk + 2 * t + 8]);
+        const int c_row0 = kv_off + g;
+        const int c_row1 = kv_off + 8 + g;
+        const uint32_t rb_b00 = *reinterpret_cast<const uint32_t*>(&sm.kv.s_rp[c_row0][2 * t]);
+        const uint32_t rb_b01 = *reinterpret_cast<const uint32_t*>(&sm.kv.s_rp[c_row0][2 * t + 8]);
+        const uint32_t rb_b10 = *reinterpret_cast<const uint32_t*>(&sm.kv.s_rp[c_row1][2 * t]);
+        const uint32_t rb_b11 = *reinterpret_cast<const uint32_t*>(&sm.kv.s_rp[c_row1][2 * t + 8]);
+        float t2 = 0.f, t3 = 0.f;
+        mma_m16n8k16_f16(rb00, rb01, t2, t3, ra0, 0u, ra2, 0u, rb_b00, rb_b01);
+        t2 = 0.f; t3 = 0.f;
+        mma_m16n8k16_f16(rb10, rb11, t2, t3, ra0, 0u, ra2, 0u, rb_b10, rb_b11);
+      }
+      s00 += __half2float(__float2half_rn(rb00));
+      s01 += __half2float(__float2half_rn(rb01));
+      s10 += __half2float(__float2half_rn(rb10));
+      s11 += __half2float(__float2half_rn(rb11));
+    }
+
+    // 2. Mask out-of-bounds KV positions & online softmax
+    const int32_t warp_lim = k_end - (tile_beg + kv_off);
+    if (warp_lim > 0) {
+      if (warp_lim < 16) {
+        const int c0 = 2 * t;
+        const int c1 = c0 + 1;
+        const int c2 = 8 + c0;
+        const int c3 = c2 + 1;
+        if (c0 >= warp_lim) s00 = kRelNegInf;
+        if (c1 >= warp_lim) s01 = kRelNegInf;
+        if (c2 >= warp_lim) s10 = kRelNegInf;
+        if (c3 >= warp_lim) s11 = kRelNegInf;
+      }
+
+      float rm0 = fmaxf(fmaxf(s00, s01), fmaxf(s10, s11));
+      rm0 = fmaxf(rm0, __shfl_xor_sync(0xffffffffu, rm0, 1));
+      rm0 = fmaxf(rm0, __shfl_xor_sync(0xffffffffu, rm0, 2));
+      const float nm0 = fmaxf(m0, rm0);
+      const float nm0_l2 = (nm0 > -1e25f) ? (nm0 * kRelLog2E) : 0.0f;
+
+      if (__any_sync(0xffffffffu, nm0 != m0)) {
+        const float so0 =
+            (nm0 == m0)
+                ? 1.0f
+                : ((m0 > -1e25f) ? rel_fast_exp2f(fmaf(m0, kRelLog2E, -nm0_l2))
+                                 : 0.0f);
+        l0 *= so0;
+#pragma unroll
+        for (int db = 0; db < 16; ++db) {
+          o[db][0] *= so0;
+          o[db][1] *= so0;
+        }
+      }
+      const float e00 = (s00 > -1e25f) ? rel_fast_exp2f(fmaf(s00, kRelLog2E, -nm0_l2)) : 0.0f;
+      const float e01 = (s01 > -1e25f) ? rel_fast_exp2f(fmaf(s01, kRelLog2E, -nm0_l2)) : 0.0f;
+      const float e10 = (s10 > -1e25f) ? rel_fast_exp2f(fmaf(s10, kRelLog2E, -nm0_l2)) : 0.0f;
+      const float e11 = (s11 > -1e25f) ? rel_fast_exp2f(fmaf(s11, kRelLog2E, -nm0_l2)) : 0.0f;
+      float pl0 = (e00 + e01) + (e10 + e11);
+      pl0 += __shfl_xor_sync(0xffffffffu, pl0, 1);
+      pl0 += __shfl_xor_sync(0xffffffffu, pl0, 2);
+      l0 += pl0;
+      m0 = nm0;
+
+      const uint32_t pa0 = rel_pack_f2h2(e00, e01);
+      const uint32_t pa2 = rel_pack_f2h2(e10, e11);
+#pragma unroll
+      for (int db = 0; db < 16; db += 2) {
+        const uint4 vb = ldmatrix_x4<true>(
+            smem_u32_addr(&sm.kv.s_v[rel_swiz8(v_r, db + l_hi)]));
+        float t2 = 0.f, t3 = 0.f;
+        mma_m16n8k16_f16(o[db + 0][0], o[db + 0][1], t2, t3, pa0, 0u, pa2, 0u,
+                         vb.x, vb.y);
+        t2 = 0.f; t3 = 0.f;
+        mma_m16n8k16_f16(o[db + 1][0], o[db + 1][1], t2, t3, pa0, 0u, pa2, 0u,
+                         vb.z, vb.w);
+      }
+    }
+
+    if (has_nxt) {
+      cp_async_wait<0>();
+      __syncthreads();
+      issue_kv(tile_beg + kTile, sm.kv.s_v, v_cache);
+    }
+  }
+
+  // Merge 4 token-warps in reused SMEM
+  __syncthreads();
+  if (t == 0 && g < gqa_ratio) {
+    sm.merge.s_wm[warp][g] = (l0 > 0.0f) ? m0 : kRelNegInf;
+    sm.merge.s_wl[warp][g] = l0;
+  }
+  if (g < gqa_ratio) {
+#pragma unroll
+    for (int db = 0; db < 16; ++db) {
+      const int32_t d0 = db * 8 + 2 * t;
+      *reinterpret_cast<float2*>(&sm.merge.s_wo[warp][g][d0]) =
+          make_float2(o[db][0], o[db][1]);
+    }
+  }
+  __syncthreads();
+
+  for (int32_t h = 0; h < gqa_ratio; ++h) {
+    float m_max = kRelNegInf;
+#pragma unroll
+    for (int w = 0; w < 4; ++w) m_max = fmaxf(m_max, sm.merge.s_wm[w][h]);
+    float w_sc[4];
+    float l_sum = 0.0f;
+#pragma unroll
+    for (int w = 0; w < 4; ++w) {
+      const float lw = sm.merge.s_wl[w][h];
+      const float mw = sm.merge.s_wm[w][h];
+      const float e = (lw > 0.0f && m_max > -1e25f) ? __expf(mw - m_max) : 0.0f;
+      w_sc[w] = e;
+      l_sum += lw * e;
+    }
+    const int64_t th = q_base_head + h;
+    const float inv_l = (l_sum > 0.0f) ? (1.0f / l_sum) : 0.0f;
+    const float lse = (l_sum > 0.0f) ? (m_max + logf(l_sum)) : -INFINITY;
+
+    if (num_splits == 1) {
+      float acc = 0.0f;
+#pragma unroll
+      for (int w = 0; w < 4; ++w) {
+        if (w_sc[w] > 0.0f) acc = fmaf(w_sc[w], sm.merge.s_wo[w][h][tid], acc);
+      }
+      float val = acc * inv_l;
+      if (gate != nullptr) {
+        val *= rel_sigmoid_f32(__half2float(__ldg(gate + th * kDim + tid)));
+      }
+      if (sinks != nullptr) {
+        val *= rel_sigmoid_f32(lse - __half2float(__ldg(sinks + th)));
+      }
+      output[th * kDim + tid] = __float2half_rn(val);
+    } else {
+      const int64_t part_idx = th * num_splits + split;
+      if (tid == 0) lse_part[part_idx] = lse;
+      float* po = o_part + part_idx * kDim;
+      if (tid < 64) {
+        const int32_t d = tid * 2;
+        float a0 = 0.0f, a1 = 0.0f;
+#pragma unroll
+        for (int w = 0; w < 4; ++w) {
+          if (w_sc[w] > 0.0f) {
+            const float2 fv =
+                *reinterpret_cast<const float2*>(&sm.merge.s_wo[w][h][d]);
+            a0 = fmaf(w_sc[w], fv.x, a0);
+            a1 = fmaf(w_sc[w], fv.y, a1);
+          }
+        }
+        *reinterpret_cast<float2*>(po + d) =
+            make_float2(a0 * inv_l, a1 * inv_l);
+      }
+    }
+  }
+}
+
+// Zero-SMEM, zero-barrier 1-warp (32T x float4 = 128 dims) Split-K combine!
+__global__ __launch_bounds__(32, 16) void rel_paged_combine_d128_sm80_kernel(
     const float* __restrict__ o_part, const float* __restrict__ lse_part,
     const half* __restrict__ gate, const half* __restrict__ sinks,
     half* __restrict__ output, int32_t total_th, int32_t num_splits) {
   const int32_t th = static_cast<int32_t>(blockIdx.x);
-  const int32_t d = static_cast<int32_t>(threadIdx.x);
-  if (th >= total_th || d >= 128) return;
+  const int32_t lane = static_cast<int32_t>(threadIdx.x);
+  if (th >= total_th) return;
 
   const int64_t base_sp = static_cast<int64_t>(th) * num_splits;
-  float m_all = -INFINITY;
-  for (int32_t s = 0; s < num_splits; ++s) {
-    m_all = fmaxf(m_all, __ldg(lse_part + base_sp + s));
+  const float lv =
+      (lane < num_splits) ? __ldg(lse_part + base_sp + lane) : -INFINITY;
+  float m_all = lv;
+#pragma unroll
+  for (int off = 16; off > 0; off >>= 1) {
+    m_all = fmaxf(m_all, __shfl_xor_sync(0xffffffffu, m_all, off));
   }
-  float l_all = 0.0f;
-  float o_sum = 0.0f;
-  if (m_all > -INFINITY) {
-    for (int32_t s = 0; s < num_splits; ++s) {
-      const float lse = __ldg(lse_part + base_sp + s);
-      if (lse > -INFINITY) {
-        const float w = __expf(lse - m_all);
-        l_all += w;
-        o_sum = fmaf(w, __ldg(o_part + (base_sp + s) * 128LL + d), o_sum);
-      }
+  const float my_w =
+      (lane < num_splits && lv > -1e25f && m_all > -1e25f) ? __expf(lv - m_all)
+                                                           : 0.0f;
+  float l_all = my_w;
+#pragma unroll
+  for (int off = 16; off > 0; off >>= 1) {
+    l_all += __shfl_xor_sync(0xffffffffu, l_all, off);
+  }
+  float sc = (l_all > 0.0f) ? (1.0f / l_all) : 0.0f;
+  if (sinks != nullptr) {
+    const float lse_final = (l_all > 0.0f) ? (m_all + logf(l_all)) : -INFINITY;
+    sc *= rel_sigmoid_f32(lse_final - __half2float(__ldg(sinks + th)));
+  }
+
+  float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f;
+  const float4* op4 =
+      reinterpret_cast<const float4*>(o_part + base_sp * 128LL) + lane;
+  for (int32_t s = 0; s < num_splits; ++s) {
+    const float w = __shfl_sync(0xffffffffu, my_w, s);
+    if (w > 0.0f) {
+      const float4 ov = __ldg(op4 + static_cast<int64_t>(s) * 32LL);
+      a0 = fmaf(w, ov.x, a0);
+      a1 = fmaf(w, ov.y, a1);
+      a2 = fmaf(w, ov.z, a2);
+      a3 = fmaf(w, ov.w, a3);
     }
   }
 
-  float val = (l_all > 0.0f) ? (o_sum / l_all) : 0.0f;
-  const float lse_final = (l_all > 0.0f) ? (m_all + logf(l_all)) : -INFINITY;
+  float v0 = a0 * sc, v1 = a1 * sc, v2 = a2 * sc, v3 = a3 * sc;
   if (gate != nullptr) {
-    val *= rel_sigmoid_f32(
-        __half2float(__ldg(gate + static_cast<int64_t>(th) * 128LL + d)));
+    const uint2 gv = __ldg(reinterpret_cast<const uint2*>(
+        gate + static_cast<int64_t>(th) * 128LL + lane * 4));
+    const float2 g01 = __half22float2(*reinterpret_cast<const half2*>(&gv.x));
+    const float2 g23 = __half22float2(*reinterpret_cast<const half2*>(&gv.y));
+    v0 *= rel_sigmoid_f32(g01.x);
+    v1 *= rel_sigmoid_f32(g01.y);
+    v2 *= rel_sigmoid_f32(g23.x);
+    v3 *= rel_sigmoid_f32(g23.y);
   }
-  if (sinks != nullptr) {
-    val *= rel_sigmoid_f32(lse_final - __half2float(__ldg(sinks + th)));
-  }
-  output[static_cast<int64_t>(th) * 128LL + d] = __float2half_rn(val);
+  const half2 h01 = __floats2half2_rn(v0, v1);
+  const half2 h23 = __floats2half2_rn(v2, v3);
+  *reinterpret_cast<uint2*>(output + static_cast<int64_t>(th) * 128LL +
+                            lane * 4) =
+      make_uint2(*reinterpret_cast<const uint32_t*>(&h01),
+                 *reinterpret_cast<const uint32_t*>(&h23));
 }
 
 // ============================================================================
@@ -874,6 +1323,15 @@ inline OnecatStatus launch_rel_decode_d128_codec(
     const OnecatRelPagedAttnDesc* desc, cudaStream_t cu_stream) {
   const int32_t total_th = desc->num_tokens * desc->num_q_heads;
   const int32_t kv_group = desc->num_q_heads / desc->num_kv_heads;
+  const bool bs_pow2 =
+      (desc->block_size > 0) && ((desc->block_size & (desc->block_size - 1)) == 0);
+  const bool use_tc_fp16 =
+      (CODEC == ONECAT_KV_FP16) && bs_pow2 &&
+      (kv_group >= 1 && kv_group <= RelDecodeTcD128Smem::kMaxG) &&
+      ((reinterpret_cast<uintptr_t>(desc->q) & 15u) == 0u) &&
+      ((reinterpret_cast<uintptr_t>(desc->k_cache) & 15u) == 0u) &&
+      ((reinterpret_cast<uintptr_t>(desc->v_cache) & 15u) == 0u);
+
   int32_t num_splits = 1;
   if (desc->workspace != nullptr && desc->workspace_bytes > 512u) {
     const int32_t eff_kv =
@@ -881,8 +1339,18 @@ inline OnecatStatus launch_rel_decode_d128_codec(
             ? std::min<int32_t>(desc->max_kv_len, desc->sliding_window)
             : desc->max_kv_len;
     if (eff_kv > 128) {
-      const int32_t want =
-          std::min<int32_t>(32, std::max<int32_t>(1, (eff_kv + 63) / 64));
+      const int32_t base_ctas =
+          std::max<int32_t>(1, desc->num_tokens * desc->num_kv_heads);
+      const int32_t max_sp_by_kv = std::max<int32_t>(1, (eff_kv + 63) / 64);
+      const int32_t want = use_tc_fp16
+                               ? std::min<int32_t>(
+                                     32, std::max<int32_t>(
+                                             1, std::min<int32_t>(
+                                                    max_sp_by_kv,
+                                                    (324 + base_ctas - 1) /
+                                                        base_ctas)))
+                               : std::min<int32_t>(
+                                     32, std::max<int32_t>(1, max_sp_by_kv));
       const size_t per_split_bytes =
           static_cast<size_t>(total_th) * (128u + 1u) * sizeof(float);
       const int32_t max_fit =
@@ -906,41 +1374,64 @@ inline OnecatStatus launch_rel_decode_d128_codec(
     lse_part = reinterpret_cast<float*>(ws + o_bytes);
   }
 
-  auto launch_g = [&](auto g_tag) {
-    constexpr int G = decltype(g_tag)::value;
-    const unsigned gx = static_cast<unsigned>(
-        (G > 1) ? (desc->num_tokens * desc->num_kv_heads) : total_th);
-    const dim3 grid(gx, static_cast<unsigned>(num_splits));
-    rel_paged_decode_splitk_d128_sm80_kernel<CODEC, G>
-        <<<grid, 128, 0, cu_stream>>>(
-            static_cast<const half*>(desc->q),
-            static_cast<const half*>(desc->r),
-            static_cast<const half*>(desc->rel_logits_proj), desc->k_cache,
-            desc->v_cache, desc->k_scales, desc->v_scales, desc->block_table,
-            desc->seq_lens, desc->query_start_loc,
-            static_cast<const half*>(desc->gate),
-            static_cast<const half*>(desc->sinks),
-            static_cast<half*>(desc->output), o_part, lse_part, desc->num_seqs,
-            desc->num_tokens, desc->max_blocks_per_seq, desc->num_q_heads,
-            desc->num_kv_heads, desc->d_rel, desc->rel_extent, desc->block_size,
-            desc->sliding_window, desc->softmax_scale, num_splits);
-    return check_kernel_launch("rel_paged_decode_splitk_d128_sm80_kernel");
-  };
-
   OnecatStatus st = ONECAT_OK;
-  if (kv_group == 2) {
-    st = launch_g(std::integral_constant<int, 2>{});
-  } else if (kv_group == 3) {
-    st = launch_g(std::integral_constant<int, 3>{});
-  } else if (kv_group == 4) {
-    st = launch_g(std::integral_constant<int, 4>{});
-  } else {
-    st = launch_g(std::integral_constant<int, 1>{});
+  if constexpr (CODEC == ONECAT_KV_FP16) {
+    if (use_tc_fp16) {
+      const dim3 grid(
+          static_cast<unsigned>(desc->num_tokens * desc->num_kv_heads),
+          static_cast<unsigned>(num_splits));
+      rel_paged_decode_tc_d128_sm80_kernel<<<grid, 128, 0, cu_stream>>>(
+          static_cast<const half*>(desc->q),
+          static_cast<const half*>(desc->r),
+          static_cast<const half*>(desc->rel_logits_proj),
+          static_cast<const half*>(desc->k_cache),
+          static_cast<const half*>(desc->v_cache), desc->block_table,
+          desc->seq_lens, desc->query_start_loc,
+          static_cast<const half*>(desc->gate),
+          static_cast<const half*>(desc->sinks),
+          static_cast<half*>(desc->output), o_part, lse_part, desc->num_seqs,
+          desc->num_tokens, desc->max_blocks_per_seq, desc->num_q_heads,
+          desc->num_kv_heads, desc->d_rel, desc->rel_extent, desc->block_size,
+          desc->sliding_window, desc->softmax_scale, num_splits);
+      st = check_kernel_launch("rel_paged_decode_tc_d128_sm80_kernel");
+    }
+  }
+  if (!use_tc_fp16) {
+    auto launch_g = [&](auto g_tag) {
+      constexpr int G = decltype(g_tag)::value;
+      const unsigned gx = static_cast<unsigned>(
+          (G > 1) ? (desc->num_tokens * desc->num_kv_heads) : total_th);
+      const dim3 grid(gx, static_cast<unsigned>(num_splits));
+      rel_paged_decode_splitk_d128_sm80_kernel<CODEC, G>
+          <<<grid, 128, 0, cu_stream>>>(
+              static_cast<const half*>(desc->q),
+              static_cast<const half*>(desc->r),
+              static_cast<const half*>(desc->rel_logits_proj), desc->k_cache,
+              desc->v_cache, desc->k_scales, desc->v_scales, desc->block_table,
+              desc->seq_lens, desc->query_start_loc,
+              static_cast<const half*>(desc->gate),
+              static_cast<const half*>(desc->sinks),
+              static_cast<half*>(desc->output), o_part, lse_part,
+              desc->num_seqs, desc->num_tokens, desc->max_blocks_per_seq,
+              desc->num_q_heads, desc->num_kv_heads, desc->d_rel,
+              desc->rel_extent, desc->block_size, desc->sliding_window,
+              desc->softmax_scale, num_splits);
+      return check_kernel_launch("rel_paged_decode_splitk_d128_sm80_kernel");
+    };
+    if (kv_group == 2) {
+      st = launch_g(std::integral_constant<int, 2>{});
+    } else if (kv_group == 3) {
+      st = launch_g(std::integral_constant<int, 3>{});
+    } else if (kv_group == 4) {
+      st = launch_g(std::integral_constant<int, 4>{});
+    } else {
+      st = launch_g(std::integral_constant<int, 1>{});
+    }
   }
   if (st != ONECAT_OK) return st;
 
   if (num_splits > 1) {
-    rel_paged_combine_d128_sm80_kernel<<<static_cast<unsigned>(total_th), 128,
+    rel_paged_combine_d128_sm80_kernel<<<static_cast<unsigned>(total_th), 32,
                                          0, cu_stream>>>(
         o_part, lse_part, static_cast<const half*>(desc->gate),
         static_cast<const half*>(desc->sinks), static_cast<half*>(desc->output),

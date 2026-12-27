@@ -321,21 +321,13 @@ __global__ __launch_bounds__(128, M_LE8 ? 10 : 8) void gemm_qpn_tc_n8_sm80_kerne
     half2 b0h, b1h;
     if constexpr (IS_INT4) {
       const uint32_t wl = q4_cur.x >> (t_id * 8), wh = q4_cur.y >> (t_id * 8);
-      b0h = __hmul2(__floats2half2_rn(static_cast<float>(static_cast<int>(wl & 0xFu) - 8),
-                                      static_cast<float>(static_cast<int>((wl >> 4) & 0xFu) - 8)),
-                    sc_cur);
-      b1h = __hmul2(__floats2half2_rn(static_cast<float>(static_cast<int>(wh & 0xFu) - 8),
-                                      static_cast<float>(static_cast<int>((wh >> 4) & 0xFu) - 8)),
-                    sc_cur);
+      b0h = __hmul2(lm_decode_i4_byte_h2(wl), sc_cur);
+      b1h = __hmul2(lm_decode_i4_byte_h2(wh), sc_cur);
     } else {
       const uint32_t wl = ((t_id < 2) ? q8_cur.x : q8_cur.y) >> ((t_id & 1) * 16);
       const uint32_t wh = ((t_id < 2) ? q8_cur.z : q8_cur.w) >> ((t_id & 1) * 16);
-      b0h = __hmul2(__floats2half2_rn(static_cast<float>(static_cast<int8_t>(wl & 0xFFu)),
-                                      static_cast<float>(static_cast<int8_t>((wl >> 8) & 0xFFu))),
-                    sc_cur);
-      b1h = __hmul2(__floats2half2_rn(static_cast<float>(static_cast<int8_t>(wh & 0xFFu)),
-                                      static_cast<float>(static_cast<int8_t>((wh >> 8) & 0xFFu))),
-                    sc_cur);
+      b0h = __hmul2(lm_decode_i8_pair_h2(wl), sc_cur);
+      b1h = __hmul2(lm_decode_i8_pair_h2(wh), sc_cur);
     }
     const uint32_t b0 = *reinterpret_cast<const uint32_t*>(&b0h);
     const uint32_t b1 = *reinterpret_cast<const uint32_t*>(&b1h);
@@ -424,9 +416,37 @@ struct LmHeadScratch {
 };
 LmHeadScratch g_lm_scratch[8];
 
+bool g_qpn_carveout_set[8] = {false};
+
+void ensure_qpn_sm80_carveout(int dev) {
+  if (dev < 0 || dev >= 8) dev = 0;
+  if (g_qpn_carveout_set[dev]) return;
+  g_qpn_carveout_set[dev] = true;
+  // Select 100 KiB SMEM + 92 KiB L1 on A100 (192 KiB unified cache) so 14-24 KiB
+  // TC QPN kernels run 4 CTAs/SM (432 CTAs in 1.0 FULL WAVE) with 92 KiB L1!
+  constexpr int kCarveout = 55;
+  (void)cudaFuncSetAttribute(gemm_qpn_tc_n32_mt_sm80_kernel<false, 1>,
+                             cudaFuncAttributePreferredSharedMemoryCarveout, kCarveout);
+  (void)cudaFuncSetAttribute(gemm_qpn_tc_n32_mt_sm80_kernel<true, 1>,
+                             cudaFuncAttributePreferredSharedMemoryCarveout, kCarveout);
+  (void)cudaFuncSetAttribute(gemm_qpn_tc_n32_mt_sm80_kernel<false, 2>,
+                             cudaFuncAttributePreferredSharedMemoryCarveout, kCarveout);
+  (void)cudaFuncSetAttribute(gemm_qpn_tc_n32_mt_sm80_kernel<true, 2>,
+                             cudaFuncAttributePreferredSharedMemoryCarveout, kCarveout);
+  (void)cudaFuncSetAttribute(lm_head_qpn_scan_tc8_sm80_kernel<false>,
+                             cudaFuncAttributePreferredSharedMemoryCarveout, kCarveout);
+  (void)cudaFuncSetAttribute(lm_head_qpn_scan_tc8_sm80_kernel<true>,
+                             cudaFuncAttributePreferredSharedMemoryCarveout, kCarveout);
+  (void)cudaFuncSetAttribute(lm_head_qpn_scan_m32n32_sm80_kernel<false>,
+                             cudaFuncAttributePreferredSharedMemoryCarveout, kCarveout);
+  (void)cudaFuncSetAttribute(lm_head_qpn_scan_m32n32_sm80_kernel<true>,
+                             cudaFuncAttributePreferredSharedMemoryCarveout, kCarveout);
+}
+
 OnecatStatus ensure_lm_scratch(int dev, size_t need_elems, float** out_v,
                                int32_t** out_i) {
   if (dev < 0 || dev >= 8) dev = 0;
+  ensure_qpn_sm80_carveout(dev);
   auto& sc = g_lm_scratch[dev];
   if (sc.cap_elems < need_elems) {
     if (sc.vals) cudaFree(sc.vals);
@@ -491,12 +511,6 @@ OnecatStatus dispatch_lm_head_qpn_sm80(const OnecatLmHeadQpnDesc* desc,
         static_cast<const half*>(desc->input), desc->codes,
         static_cast<const half*>(desc->scales_f16), d_v, d_i, desc->m, 0,
         desc->n, valid_n, desc->k, cand_k);
-  } else if (desc->m <= 16) {
-    lm_head_qpn_scan_tcmt_sm80_kernel<IS_INT4, 1>
-        <<<kLmCtas, 256, 0, cu_stream>>>(
-            static_cast<const half*>(desc->input), desc->codes,
-            static_cast<const half*>(desc->scales_f16), d_v, d_i, desc->m, 0,
-            desc->n, valid_n, desc->k, cand_k);
   } else {
     for (int32_t m0 = 0; m0 < desc->m; m0 += 32) {
       const int32_t bm = std::min<int32_t>(32, desc->m - m0);
@@ -506,15 +520,9 @@ OnecatStatus dispatch_lm_head_qpn_sm80(const OnecatLmHeadQpnDesc* desc,
                 static_cast<const half*>(desc->input), desc->codes,
                 static_cast<const half*>(desc->scales_f16), d_v, d_i, bm, m0,
                 desc->n, valid_n, desc->k, cand_k);
-      } else if (bm <= 16) {
-        lm_head_qpn_scan_tcmt_sm80_kernel<IS_INT4, 1>
-            <<<kLmCtas, 256, 0, cu_stream>>>(
-                static_cast<const half*>(desc->input), desc->codes,
-                static_cast<const half*>(desc->scales_f16), d_v, d_i, bm, m0,
-                desc->n, valid_n, desc->k, cand_k);
       } else {
-        lm_head_qpn_scan_tcmt_sm80_kernel<IS_INT4, 2>
-            <<<kLmCtas, 256, 0, cu_stream>>>(
+        lm_head_qpn_scan_m32n32_sm80_kernel<IS_INT4>
+            <<<kLmCtas, 128, 0, cu_stream>>>(
                 static_cast<const half*>(desc->input), desc->codes,
                 static_cast<const half*>(desc->scales_f16), d_v, d_i, bm, m0,
                 desc->n, valid_n, desc->k, cand_k);
@@ -924,6 +932,22 @@ __global__ void bounded_lm_head_phase2_merge_kernel(
 // Public C ABI Exports
 // ============================================================================
 
+// Per-device static 512 KB Split-K partial buffer for small-N QPN TC GEMM
+// (pre-allocated at quant_pack time so CUDA graph capture sees zero cudaMalloc!).
+float* g_qpn_splitk_buf[8] = {nullptr};
+
+float* ensure_qpn_splitk_buf(int dev) {
+  if (dev < 0 || dev >= 8) dev = 0;
+  ensure_qpn_sm80_carveout(dev);
+  if (g_qpn_splitk_buf[dev] == nullptr) {
+    float* ptr = nullptr;
+    if (cudaMalloc(&ptr, static_cast<size_t>(kQpnSplitK) * 8u * 4096u * sizeof(float)) == cudaSuccess) {
+      g_qpn_splitk_buf[dev] = ptr;
+    }
+  }
+  return g_qpn_splitk_buf[dev];
+}
+
 extern "C" OnecatStatus onecat_int8_qpn8_quant_pack_fp16(
     const void* const* srcs, const int32_t* n_list, int32_t num_srcs,
     void* dst_codes, void* dst_scales_f16, int32_t k, OnecatStream stream) {
@@ -946,10 +970,12 @@ extern "C" OnecatStatus onecat_int8_qpn8_quant_pack_fp16(
     else { pod.s4 = static_cast<const half*>(srcs[i]); pod.e4 = total_n; }
   }
   if ((total_n % 32) != 0) return ONECAT_ERR_INVALID_ARG;
-  onecat::detail::ScopedDevice dg(onecat::detail::unwrap_stream_device(stream));
+  const int dev = onecat::detail::unwrap_stream_device(stream);
+  onecat::detail::ScopedDevice dg(dev);
   if (dg.err != cudaSuccess) {
     return onecat::detail::check_cuda(dg.err, "int8_qpn8_quant_pack_fp16");
   }
+  (void)ensure_qpn_splitk_buf(dev);
   const dim3 grid(static_cast<unsigned>(total_n),
                   static_cast<unsigned>(k >> 7));
   int8_qpn8_quant_pack_sm80_kernel<<<grid, 128, 0,
@@ -971,6 +997,7 @@ extern "C" OnecatStatus onecat_int4_qpn4_quant_pack_fp16(
   if (dg.err != cudaSuccess) {
     return onecat::detail::check_cuda(dg.err, "int4_qpn4_quant_pack_fp16");
   }
+  ensure_qpn_sm80_carveout(onecat::detail::unwrap_stream_device(stream));
   const dim3 grid(static_cast<unsigned>(n), static_cast<unsigned>(k >> 6));
   int4_qpn4_quant_pack_sm80_kernel<<<grid, 64, 0,
                                      onecat::detail::unwrap_stream(stream)>>>(
@@ -1000,7 +1027,8 @@ static OnecatStatus dispatch_gemm_qpn(const OnecatGemmInt8Qpn8Desc* desc,
     else if (i == 3) { pod.o3 = static_cast<half*>(desc->outputs[i]); pod.e3 = total_n; pod.w3 = desc->n_list[i]; }
     else { pod.o4 = static_cast<half*>(desc->outputs[i]); pod.e4 = total_n; pod.w4 = desc->n_list[i]; }
   }
-  onecat::detail::ScopedDevice dg(onecat::detail::unwrap_stream_device(stream));
+  const int dev = onecat::detail::unwrap_stream_device(stream);
+  onecat::detail::ScopedDevice dg(dev);
   if (dg.err != cudaSuccess) {
     return onecat::detail::check_cuda(dg.err, "onecat_gemm_qpn_sm80");
   }
@@ -1018,6 +1046,30 @@ static OnecatStatus dispatch_gemm_qpn(const OnecatGemmInt8Qpn8Desc* desc,
           static_cast<const half*>(desc->scales_f16), pod, total_n, desc->k,
           desc->alpha);
     }
+  } else if (desc->m >= 2 && desc->m <= 8 && (desc->k % 128) == 0 &&
+             total_n <= 4096 && desc->k >= 2048 &&
+             ensure_qpn_splitk_buf(dev) != nullptr) {
+    // Split-K=4 512B-contiguous TC (e.g. O_proj N=2048, K=4096 -> 64x4 = 256
+    // CTAs across all 108 A100 SMs at full ~1,200+ GB/s DRAM burst!).
+    float* d_part = ensure_qpn_splitk_buf(dev);
+    const dim3 g1(static_cast<unsigned>(ceil_div(total_n, 32)),
+                  static_cast<unsigned>(kQpnSplitK));
+    if (is_int4) {
+      gemm_qpn_tc_n32_m8_splitk_sm80_kernel<true><<<g1, 256, 0, cu_stream>>>(
+          static_cast<const half*>(desc->a), desc->codes,
+          static_cast<const half*>(desc->scales_f16), d_part, desc->m, total_n,
+          desc->k);
+    } else {
+      gemm_qpn_tc_n32_m8_splitk_sm80_kernel<false><<<g1, 256, 0, cu_stream>>>(
+          static_cast<const half*>(desc->a), desc->codes,
+          static_cast<const half*>(desc->scales_f16), d_part, desc->m, total_n,
+          desc->k);
+    }
+    OnecatStatus st_sk = check_kernel_launch("gemm_qpn_tc_n32_m8_splitk");
+    if (st_sk != ONECAT_OK) return st_sk;
+    gemm_qpn_splitk_reduce_m8_sm80_kernel<<<
+        static_cast<unsigned>(ceil_div(total_n, 32)), 256, 0, cu_stream>>>(
+        d_part, pod, desc->m, total_n, desc->alpha);
   } else if (desc->m >= 2 && desc->m <= 8 && (desc->k % 128) == 0) {
     const dim3 grid(static_cast<unsigned>(ceil_div(total_n, 32)), 1u);
     if (is_int4) {
@@ -1031,8 +1083,11 @@ static OnecatStatus dispatch_gemm_qpn(const OnecatGemmInt8Qpn8Desc* desc,
           static_cast<const half*>(desc->scales_f16), pod, desc->m, total_n,
           desc->k, desc->alpha);
     }
-  } else if (desc->m > 8 && desc->m <= 16 && (desc->k % 128) == 0) {
-    const dim3 grid(static_cast<unsigned>(ceil_div(total_n, 32)), 1u);
+  } else if (desc->m > 8 &&
+             (desc->m <= 16 || (desc->m <= 32 && total_n <= 4096)) &&
+             (desc->k % 128) == 0) {
+    const dim3 grid(static_cast<unsigned>(ceil_div(total_n, 32)),
+                    static_cast<unsigned>(ceil_div(desc->m, 16)));
     if (is_int4) {
       gemm_qpn_tc_n32_mt_sm80_kernel<true, 1><<<grid, 256, 0, cu_stream>>>(
           static_cast<const half*>(desc->a), desc->codes,

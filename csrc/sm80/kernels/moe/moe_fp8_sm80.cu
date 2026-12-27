@@ -428,8 +428,12 @@ __global__ __launch_bounds__(128, 8) void skinny_fp8_w2_slots_sm80_kernel(
     const half* a_row1 = inter_slots + static_cast<size_t>(sl1) * inter_size;
 
     float acc0 = 0.0f, acc1 = 0.0f, acc2 = 0.0f, acc3 = 0.0f;
+    uint4 qw_cur = (k_tiles > 0) ? __ldcs(w_base) : make_uint4(0u, 0u, 0u, 0u);
     for (int32_t kt = 0; kt < k_tiles; ++kt) {
-      const uint4 qw = __ldcs(w_base + static_cast<size_t>(kt) * 32u);
+      const uint4 qw = qw_cur;
+      if (kt + 1 < k_tiles) {
+        qw_cur = __ldcs(w_base + static_cast<size_t>(kt + 1) * 32u);
+      }
       const float sc = __half2float(__ldg(s_row + (kt >> 1)));
       const int32_t k_base = kt << 6;
       const uint32_t ws[4] = {qw.x, qw.y, qw.z, qw.w};
@@ -1102,23 +1106,9 @@ extern "C" OnecatStatus onecat_moe_skinny_fp8_w2_fused_hcx(
     return onecat::detail::check_cuda(dg.err, "moe_skinny_fp8_w2_fused");
   }
   cudaStream_t cu_stream = onecat::detail::unwrap_stream(stream);
-  if (desc->num_tokens <= 8 && (H % 8) == 0 && (I % 64) == 0) {
-    skinny_fp8_w2_tc_m8_sm80_kernel<<<static_cast<unsigned>(H >> 3), 128, 0,
-                                      cu_stream>>>(
-        static_cast<const half*>(desc->inter_slots),
-        static_cast<const uint4*>(desc->w2_qcodes),
-        static_cast<const half*>(desc->w2_scales_f16), desc->topk_weights,
-        desc->perm, desc->gids, desc->goff,
-        static_cast<const half*>(desc->hidden_x),
-        static_cast<const half*>(desc->shared_act),
-        static_cast<const half*>(desc->shared_down_w),
-        static_cast<const half*>(desc->shared_gate_w),
-        static_cast<half*>(desc->output), desc->num_tokens, H, I, K, max_groups);
-    return check_kernel_launch("skinny_fp8_w2_tc_m8_sm80");
-  }
   const size_t need_ws = static_cast<size_t>(S) * H * sizeof(half);
-  if (desc->workspace != nullptr && desc->workspace_bytes >= need_ws &&
-      (H % 8) == 0 && (I % 64) == 0) {
+  if (desc->num_tokens >= 3 && desc->workspace != nullptr &&
+      desc->workspace_bytes >= need_ws && (H % 8) == 0 && (I % 64) == 0) {
     const dim3 g1(static_cast<unsigned>(ceil_div(H, 32)),
                   static_cast<unsigned>(max_groups));
     skinny_fp8_w2_slots_sm80_kernel<<<g1, 128, 0, cu_stream>>>(
@@ -1138,6 +1128,20 @@ extern "C" OnecatStatus onecat_moe_skinny_fp8_w2_fused_hcx(
         static_cast<const half*>(desc->shared_gate_w),
         static_cast<half*>(desc->output), desc->num_tokens, H, I, K);
     return check_kernel_launch("skinny_fp8_w2_reduce_shared_sm80");
+  }
+  if (desc->num_tokens <= 8 && (H % 8) == 0 && (I % 64) == 0) {
+    skinny_fp8_w2_tc_m8_sm80_kernel<<<static_cast<unsigned>(H >> 3), 128, 0,
+                                      cu_stream>>>(
+        static_cast<const half*>(desc->inter_slots),
+        static_cast<const uint4*>(desc->w2_qcodes),
+        static_cast<const half*>(desc->w2_scales_f16), desc->topk_weights,
+        desc->perm, desc->gids, desc->goff,
+        static_cast<const half*>(desc->hidden_x),
+        static_cast<const half*>(desc->shared_act),
+        static_cast<const half*>(desc->shared_down_w),
+        static_cast<const half*>(desc->shared_gate_w),
+        static_cast<half*>(desc->output), desc->num_tokens, H, I, K, max_groups);
+    return check_kernel_launch("skinny_fp8_w2_tc_m8_sm80");
   }
   const dim3 grid(static_cast<unsigned>(ceil_div(H, 32)),
                   static_cast<unsigned>(desc->num_tokens));

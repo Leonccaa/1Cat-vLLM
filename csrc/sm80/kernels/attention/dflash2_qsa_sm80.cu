@@ -394,7 +394,6 @@ __global__ __launch_bounds__(128, 4) void qsa_index_score_sm80_kernel(
     int32_t max_pages, int32_t min_sparse_cblocks, int32_t shard_rank,
     int32_t shard_count) {
   const int32_t row = static_cast<int32_t>(blockIdx.y);
-  const int32_t l_tile = static_cast<int32_t>(blockIdx.x);
   if (row >= num_rows) return;
 
   const int32_t total_cols = max_pages * page_size;
@@ -402,7 +401,6 @@ __global__ __launch_bounds__(128, 4) void qsa_index_score_sm80_kernel(
   const int32_t local_tiles =
       (shard_count > 1) ? ((global_tiles + shard_count - 1) / shard_count)
                         : global_tiles;
-  if (l_tile >= local_tiles) return;
   const int32_t out_stride = (shard_count > 1) ? (local_tiles * 32) : total_cols;
 
   const int32_t seq = __ldg(token_to_seq + row);
@@ -410,11 +408,13 @@ __global__ __launch_bounds__(128, 4) void qsa_index_score_sm80_kernel(
   const int32_t vis = max(0, min(raw_vis, total_cols));
   if (min_sparse_cblocks > 0 && vis <= min_sparse_cblocks) return;
 
-  const int32_t g_tile =
-      (shard_count > 1) ? (l_tile * shard_count + shard_rank) : l_tile;
-  const int32_t g_col0 = g_tile * 32;
-  const int32_t l_col0 = l_tile * 32;
-  if (min_sparse_cblocks > 0 && g_col0 >= vis) return;
+  const int32_t vis_gtiles = (vis + 31) >> 5;
+  const int32_t vis_ltiles =
+      (shard_count > 1) ? ((vis_gtiles + shard_count - 1) / shard_count)
+                        : vis_gtiles;
+  const int32_t tile_end =
+      (min_sparse_cblocks > 0) ? min(local_tiles, vis_ltiles) : local_tiles;
+  if (static_cast<int32_t>(blockIdx.x) >= tile_end) return;
 
   const int32_t warp = static_cast<int32_t>(threadIdx.x) >> 5;
   const int32_t lane = static_cast<int32_t>(threadIdx.x) & 31;
@@ -423,37 +423,46 @@ __global__ __launch_bounds__(128, 4) void qsa_index_score_sm80_kernel(
   const half* q_base =
       q_idx + static_cast<size_t>(row) * idx_heads * idx_dim;
 
-  // Each of 4 warps scores 8 columns in the 32-column tile
-  for (int c_off = warp; c_off < 32; c_off += 4) {
-    const int32_t g_col = g_col0 + c_off;
-    const int32_t l_col = l_col0 + c_off;
-    if (g_col >= total_cols) continue;
-    if (g_col >= vis || bt == nullptr) {
-      if (lane == 0) {
-        out_scores[static_cast<size_t>(row) * out_stride + l_col] = -INFINITY;
-      }
-      continue;
-    }
-    const int32_t page = g_col / page_size;
-    const int32_t poff = g_col % page_size;
-    const int32_t blk = __ldg(bt + page);
-    const half* kp =
-        k_idx_cache +
-        (static_cast<size_t>(blk) * page_size + poff) * idx_dim;
+  for (int32_t l_tile = static_cast<int32_t>(blockIdx.x); l_tile < tile_end;
+       l_tile += static_cast<int32_t>(gridDim.x)) {
+    const int32_t g_tile =
+        (shard_count > 1) ? (l_tile * shard_count + shard_rank) : l_tile;
+    const int32_t g_col0 = g_tile * 32;
+    const int32_t l_col0 = l_tile * 32;
+    if (min_sparse_cblocks > 0 && g_col0 >= vis) break;
 
-    float total_score = 0.0f;
-    for (int h = 0; h < idx_heads; ++h) {
-      const half* qp = q_base + static_cast<size_t>(h) * idx_dim;
-      float dot = 0.0f;
-      for (int d = lane; d < idx_dim; d += 32) {
-        dot = fmaf(__half2float(__ldg(qp + d)), __half2float(__ldg(kp + d)),
-                   dot);
+    // Each of 4 warps scores 8 columns in the 32-column tile
+    for (int c_off = warp; c_off < 32; c_off += 4) {
+      const int32_t g_col = g_col0 + c_off;
+      const int32_t l_col = l_col0 + c_off;
+      if (g_col >= total_cols) continue;
+      if (g_col >= vis || bt == nullptr) {
+        if (lane == 0) {
+          out_scores[static_cast<size_t>(row) * out_stride + l_col] = -INFINITY;
+        }
+        continue;
       }
-      const float hs = warp_reduce_sum(dot);
-      total_score += fmaxf(hs, 0.0f);
-    }
-    if (lane == 0) {
-      out_scores[static_cast<size_t>(row) * out_stride + l_col] = total_score;
+      const int32_t page = g_col / page_size;
+      const int32_t poff = g_col % page_size;
+      const int32_t blk = __ldg(bt + page);
+      const half* kp =
+          k_idx_cache +
+          (static_cast<size_t>(blk) * page_size + poff) * idx_dim;
+
+      float total_score = 0.0f;
+      for (int h = 0; h < idx_heads; ++h) {
+        const half* qp = q_base + static_cast<size_t>(h) * idx_dim;
+        float dot = 0.0f;
+        for (int d = lane; d < idx_dim; d += 32) {
+          dot = fmaf(__half2float(__ldg(qp + d)), __half2float(__ldg(kp + d)),
+                     dot);
+        }
+        const float hs = warp_reduce_sum(dot);
+        total_score += fmaxf(hs, 0.0f);
+      }
+      if (lane == 0) {
+        out_scores[static_cast<size_t>(row) * out_stride + l_col] = total_score;
+      }
     }
   }
 }
@@ -471,7 +480,6 @@ __global__ __launch_bounds__(256, 4) void qsa_index_score_h4_d128_sm80_kernel(
     int32_t num_rows, int32_t page_size, int32_t max_pages,
     int32_t min_sparse_cblocks, int32_t shard_rank, int32_t shard_count) {
   const int32_t row = static_cast<int32_t>(blockIdx.y);
-  const int32_t l_tile = static_cast<int32_t>(blockIdx.x);
   if (row >= num_rows) return;
 
   const int32_t total_cols = max_pages * page_size;
@@ -479,7 +487,6 @@ __global__ __launch_bounds__(256, 4) void qsa_index_score_h4_d128_sm80_kernel(
   const int32_t local_tiles =
       (shard_count > 1) ? ((global_tiles + shard_count - 1) / shard_count)
                         : global_tiles;
-  if (l_tile >= local_tiles) return;
   const int32_t out_stride = (shard_count > 1) ? (local_tiles * 32) : total_cols;
 
   const int32_t seq = __ldg(token_to_seq + row);
@@ -487,11 +494,13 @@ __global__ __launch_bounds__(256, 4) void qsa_index_score_h4_d128_sm80_kernel(
   const int32_t vis = max(0, min(raw_vis, total_cols));
   if (min_sparse_cblocks > 0 && vis <= min_sparse_cblocks) return;
 
-  const int32_t g_tile =
-      (shard_count > 1) ? (l_tile * shard_count + shard_rank) : l_tile;
-  const int32_t g_col0 = g_tile * 32;
-  const int32_t l_col0 = l_tile * 32;
-  if (min_sparse_cblocks > 0 && g_col0 >= vis) return;
+  const int32_t vis_gtiles = (vis + 31) >> 5;
+  const int32_t vis_ltiles =
+      (shard_count > 1) ? ((vis_gtiles + shard_count - 1) / shard_count)
+                        : vis_gtiles;
+  const int32_t tile_end =
+      (min_sparse_cblocks > 0) ? min(local_tiles, vis_ltiles) : local_tiles;
+  if (static_cast<int32_t>(blockIdx.x) >= tile_end) return;
 
   const int32_t warp = static_cast<int32_t>(threadIdx.x) >> 5;
   const int32_t lane = static_cast<int32_t>(threadIdx.x) & 31;
@@ -517,42 +526,51 @@ __global__ __launch_bounds__(256, 4) void qsa_index_score_h4_d128_sm80_kernel(
   const int32_t ps_shift = ps_pow2 ? (__ffs(page_size) - 1) : 0;
   const int32_t ps_mask = page_size - 1;
 
-#pragma unroll
-  for (int c_off = warp; c_off < 32; c_off += 8) {
-    const int32_t g_col = g_col0 + c_off;
-    const int32_t l_col = l_col0 + c_off;
-    if (g_col >= total_cols) continue;
-    if (g_col >= vis || bt == nullptr) {
-      if (lane == 0) {
-        out_scores[static_cast<size_t>(row) * out_stride + l_col] = -INFINITY;
-      }
-      continue;
-    }
-    const int32_t page = ps_pow2 ? (g_col >> ps_shift) : (g_col / page_size);
-    const int32_t poff = ps_pow2 ? (g_col & ps_mask) : (g_col % page_size);
-    const int32_t blk = __ldg(bt + page);
-    const half* kp =
-        k_idx_cache +
-        (static_cast<size_t>(blk) * page_size + poff) * 128u;
-    const uint2 kv = __ldg(reinterpret_cast<const uint2*>(kp) + lane);
-    const half2* kh2 = reinterpret_cast<const half2*>(&kv);
-    const float2 kf0 = __half22float2(kh2[0]);
-    const float2 kf1 = __half22float2(kh2[1]);
+  for (int32_t l_tile = static_cast<int32_t>(blockIdx.x); l_tile < tile_end;
+       l_tile += static_cast<int32_t>(gridDim.x)) {
+    const int32_t g_tile =
+        (shard_count > 1) ? (l_tile * shard_count + shard_rank) : l_tile;
+    const int32_t g_col0 = g_tile * 32;
+    const int32_t l_col0 = l_tile * 32;
+    if (min_sparse_cblocks > 0 && g_col0 >= vis) break;
 
-    float d0 = fmaf(q0[0], kf0.x, fmaf(q0[1], kf0.y, fmaf(q0[2], kf1.x, q0[3] * kf1.y)));
-    float d1 = fmaf(q1[0], kf0.x, fmaf(q1[1], kf0.y, fmaf(q1[2], kf1.x, q1[3] * kf1.y)));
-    float d2 = fmaf(q2[0], kf0.x, fmaf(q2[1], kf0.y, fmaf(q2[2], kf1.x, q2[3] * kf1.y)));
-    float d3 = fmaf(q3[0], kf0.x, fmaf(q3[1], kf0.y, fmaf(q3[2], kf1.x, q3[3] * kf1.y)));
 #pragma unroll
-    for (int off = 16; off > 0; off >>= 1) {
-      d0 += __shfl_xor_sync(0xffffffffu, d0, off);
-      d1 += __shfl_xor_sync(0xffffffffu, d1, off);
-      d2 += __shfl_xor_sync(0xffffffffu, d2, off);
-      d3 += __shfl_xor_sync(0xffffffffu, d3, off);
-    }
-    if (lane == 0) {
-      out_scores[static_cast<size_t>(row) * out_stride + l_col] =
-          fmaxf(d0, 0.0f) + fmaxf(d1, 0.0f) + fmaxf(d2, 0.0f) + fmaxf(d3, 0.0f);
+    for (int c_off = warp; c_off < 32; c_off += 8) {
+      const int32_t g_col = g_col0 + c_off;
+      const int32_t l_col = l_col0 + c_off;
+      if (g_col >= total_cols) continue;
+      if (g_col >= vis || bt == nullptr) {
+        if (lane == 0) {
+          out_scores[static_cast<size_t>(row) * out_stride + l_col] = -INFINITY;
+        }
+        continue;
+      }
+      const int32_t page = ps_pow2 ? (g_col >> ps_shift) : (g_col / page_size);
+      const int32_t poff = ps_pow2 ? (g_col & ps_mask) : (g_col % page_size);
+      const int32_t blk = __ldg(bt + page);
+      const half* kp =
+          k_idx_cache +
+          (static_cast<size_t>(blk) * page_size + poff) * 128u;
+      const uint2 kv = __ldg(reinterpret_cast<const uint2*>(kp) + lane);
+      const half2* kh2 = reinterpret_cast<const half2*>(&kv);
+      const float2 kf0 = __half22float2(kh2[0]);
+      const float2 kf1 = __half22float2(kh2[1]);
+
+      float d0 = fmaf(q0[0], kf0.x, fmaf(q0[1], kf0.y, fmaf(q0[2], kf1.x, q0[3] * kf1.y)));
+      float d1 = fmaf(q1[0], kf0.x, fmaf(q1[1], kf0.y, fmaf(q1[2], kf1.x, q1[3] * kf1.y)));
+      float d2 = fmaf(q2[0], kf0.x, fmaf(q2[1], kf0.y, fmaf(q2[2], kf1.x, q2[3] * kf1.y)));
+      float d3 = fmaf(q3[0], kf0.x, fmaf(q3[1], kf0.y, fmaf(q3[2], kf1.x, q3[3] * kf1.y)));
+#pragma unroll
+      for (int off = 16; off > 0; off >>= 1) {
+        d0 += __shfl_xor_sync(0xffffffffu, d0, off);
+        d1 += __shfl_xor_sync(0xffffffffu, d1, off);
+        d2 += __shfl_xor_sync(0xffffffffu, d2, off);
+        d3 += __shfl_xor_sync(0xffffffffu, d3, off);
+      }
+      if (lane == 0) {
+        out_scores[static_cast<size_t>(row) * out_stride + l_col] =
+            fmaxf(d0, 0.0f) + fmaxf(d1, 0.0f) + fmaxf(d2, 0.0f) + fmaxf(d3, 0.0f);
+      }
     }
   }
 }
@@ -846,7 +864,14 @@ OnecatStatus launch_qsa_score_common(OnecatSession sess,
       desc, min_sparse_cblocks, shard_rank, shard_count, cu_stream, &ran_tc16);
   if (st != ONECAT_OK) return st;
   if (!ran_tc16) {
-    const dim3 grid(static_cast<unsigned>(local_tiles),
+    // Cap x-grid to ~324 total CTAs (1 full A100 wave) with persistent loop so
+    // dense-regime CUDA Graphs (max_pages=16384, seq_len<=16K) exit in ~2us
+    // instead of launching 65K-163K empty CTAs, while long-context sparse loads
+    // Q once per persistent wave!
+    const int32_t max_x = std::max<int32_t>(
+        1, (324 + desc->num_rows - 1) / desc->num_rows);
+    const int32_t grid_x = std::min<int32_t>(local_tiles, max_x);
+    const dim3 grid(static_cast<unsigned>(grid_x),
                     static_cast<unsigned>(desc->num_rows));
     const bool fast_h4_d128 =
         (desc->idx_heads == 4 && desc->idx_dim == 128 &&
@@ -1093,4 +1118,286 @@ extern "C" OnecatStatus onecat_qsa_dense_decode_g4_m8_fp16(
       desc->num_kv_heads, desc->block_size, desc->softmax_scale,
       desc->max_dense_kv_len);
   return check_kernel_launch("qsa_dense_decode_d256_sm80");
+}
+
+namespace {
+
+struct DfCtxQuant5PodSm80 {
+  const half *kn0, *kn1, *kn2, *kn3, *kn4;
+  void *kc0, *kc1, *kc2, *kc3, *kc4;
+  void *vc0, *vc1, *vc2, *vc3, *vc4;
+  float *ks0, *ks1, *ks2, *ks3, *ks4;
+  float *vs0, *vs1, *vs2, *vs3, *vs4;
+};
+
+template <typename T>
+__device__ __forceinline__ T df_sel5_sm80(int32_t l, T a0, T a1, T a2, T a3,
+                                          T a4) {
+  return (l == 0) ? a0
+                  : ((l == 1) ? a1 : ((l == 2) ? a2 : ((l == 3) ? a3 : a4)));
+}
+
+__device__ __forceinline__ float df_wsum_sm80(float v) {
+#pragma unroll
+  for (int m = 16; m > 0; m >>= 1) v += __shfl_xor_sync(0xffffffffu, v, m);
+  return v;
+}
+
+__device__ __forceinline__ float df_wmax_sm80(float v) {
+#pragma unroll
+  for (int m = 16; m > 0; m >>= 1)
+    v = fmaxf(v, __shfl_xor_sync(0xffffffffu, v, m));
+  return v;
+}
+
+__device__ __forceinline__ uint8_t df_fp32_to_fp8_sm80(float x) {
+  if (isnan(x)) return 0u;
+  const uint32_t raw_bits = __float_as_uint(x);
+  const uint32_t sign = (raw_bits >> 24) & 0x80u;
+  const float val = fminf(fabsf(x), 448.0f);
+  const uint32_t bits = __float_as_uint(val);
+  const uint32_t rounded = (bits + 0x7FFFFu + ((bits >> 20) & 1u)) >> 20;
+  int32_t normal = static_cast<int32_t>(rounded) - 960;
+  normal = (normal < 8) ? 8 : ((normal > 126) ? 126 : normal);
+  int32_t sub = __float2int_rn(val * 512.0f);
+  sub = (sub < 0) ? 0 : ((sub > 8) ? 8 : sub);
+  const uint32_t mag = (val < 0.015625f) ? static_cast<uint32_t>(sub)
+                                         : static_cast<uint32_t>(normal);
+  return static_cast<uint8_t>(sign | mag);
+}
+
+template <OnecatKvCodec kCodec, int kHeadDim>
+__device__ __forceinline__ void df_ctx_write_warp_sm80(
+    const half* __restrict__ k_src, const half* __restrict__ v_src,
+    const half* __restrict__ knw, void* __restrict__ kc, void* __restrict__ vc,
+    float* __restrict__ ks, float* __restrict__ vs, const float* __restrict__ cs,
+    int64_t slot_head, float rms_eps, int32_t lane) {
+  constexpr int kHalf = kHeadDim / 2;
+  constexpr int kPairs = kHalf / 32;  // 1 for D=64, 2 for D=128
+  float rk[kPairs * 2];
+  float vv[kPairs * 2];
+  float sq = 0.0f;
+#pragma unroll
+  for (int p = 0; p < kPairs; ++p) {
+    const int i = lane * kPairs + p;
+    rk[p] = __half2float(__ldg(k_src + i));
+    rk[kPairs + p] = __half2float(__ldg(k_src + kHalf + i));
+    vv[p] = __half2float(__ldg(v_src + i));
+    vv[kPairs + p] = __half2float(__ldg(v_src + kHalf + i));
+    sq = fmaf(rk[p], rk[p], fmaf(rk[kPairs + p], rk[kPairs + p], sq));
+  }
+  if (knw != nullptr) {
+    const float rstd =
+        rsqrtf(df_wsum_sm80(sq) * (1.0f / static_cast<float>(kHeadDim)) + rms_eps);
+#pragma unroll
+    for (int p = 0; p < kPairs; ++p) {
+      const int i = lane * kPairs + p;
+      rk[p] *= rstd * __half2float(__ldg(knw + i));
+      rk[kPairs + p] *= rstd * __half2float(__ldg(knw + kHalf + i));
+    }
+  }
+#pragma unroll
+  for (int p = 0; p < kPairs; ++p) {
+    const int i = lane * kPairs + p;
+    const float c = __ldg(cs + i);
+    const float s = __ldg(cs + kHalf + i);
+    const float x1 = rk[p], x2 = rk[kPairs + p];
+    rk[p] = fmaf(x1, c, -x2 * s);
+    rk[kPairs + p] = fmaf(x2, c, x1 * s);
+  }
+  const int64_t kv_base = slot_head * kHeadDim;
+  if constexpr (kCodec == ONECAT_KV_FP16) {
+    auto* kd = static_cast<half*>(kc) + kv_base;
+    auto* vd = static_cast<half*>(vc) + kv_base;
+#pragma unroll
+    for (int p = 0; p < kPairs; ++p) {
+      const int i = lane * kPairs + p;
+      kd[i] = __float2half_rn(rk[p]);
+      kd[kHalf + i] = __float2half_rn(rk[kPairs + p]);
+      vd[i] = __float2half_rn(vv[p]);
+      vd[kHalf + i] = __float2half_rn(vv[kPairs + p]);
+    }
+  } else {
+    float ka = 0.0f, va = 0.0f;
+#pragma unroll
+    for (int j = 0; j < kPairs * 2; ++j) {
+      ka = fmaxf(ka, fabsf(rk[j]));
+      va = fmaxf(va, fabsf(vv[j]));
+    }
+    const float denom =
+        (kCodec == ONECAT_KV_INT8_PER_TOKEN_HEAD) ? (1.0f / 127.0f) : (1.0f / 448.0f);
+    const float ksc = fmaxf(df_wmax_sm80(ka) * denom, 1e-6f);
+    const float vsc = fmaxf(df_wmax_sm80(va) * denom, 1e-6f);
+    const float kinv = 1.0f / ksc, vinv = 1.0f / vsc;
+    if (lane == 0) {
+      ks[slot_head] = ksc;
+      vs[slot_head] = vsc;
+    }
+    if constexpr (kCodec == ONECAT_KV_INT8_PER_TOKEN_HEAD) {
+      auto* kd = static_cast<int8_t*>(kc) + kv_base;
+      auto* vd = static_cast<int8_t*>(vc) + kv_base;
+#pragma unroll
+      for (int p = 0; p < kPairs; ++p) {
+        const int i = lane * kPairs + p;
+        kd[i] = static_cast<int8_t>(static_cast<int32_t>(fminf(fmaxf(rintf(rk[p] * kinv), -127.0f), 127.0f)));
+        kd[kHalf + i] = static_cast<int8_t>(static_cast<int32_t>(fminf(fmaxf(rintf(rk[kPairs + p] * kinv), -127.0f), 127.0f)));
+        vd[i] = static_cast<int8_t>(static_cast<int32_t>(fminf(fmaxf(rintf(vv[p] * vinv), -127.0f), 127.0f)));
+        vd[kHalf + i] = static_cast<int8_t>(static_cast<int32_t>(fminf(fmaxf(rintf(vv[kPairs + p] * vinv), -127.0f), 127.0f)));
+      }
+    } else {
+      auto* kd = static_cast<uint8_t*>(kc) + kv_base;
+      auto* vd = static_cast<uint8_t*>(vc) + kv_base;
+#pragma unroll
+      for (int p = 0; p < kPairs; ++p) {
+        const int i = lane * kPairs + p;
+        kd[i] = df_fp32_to_fp8_sm80(rk[p] * kinv);
+        kd[kHalf + i] = df_fp32_to_fp8_sm80(rk[kPairs + p] * kinv);
+        vd[i] = df_fp32_to_fp8_sm80(vv[p] * vinv);
+        vd[kHalf + i] = df_fp32_to_fp8_sm80(vv[kPairs + p] * vinv);
+      }
+    }
+  }
+}
+
+template <OnecatKvCodec kCodec, int kHeadDim>
+__global__ void dflash2_ctx_kv_5l_quant_sm80_kernel(
+    const half* __restrict__ ctx_kv_all, DfCtxQuant5PodSm80 pod,
+    const float* __restrict__ cos_sin_cache, const int32_t* __restrict__ positions,
+    const int32_t* __restrict__ slot_mapping, int32_t num_tokens,
+    int32_t num_kv_heads, float rms_eps) {
+  const int32_t tok = static_cast<int32_t>(blockIdx.x);
+  const int32_t lh = static_cast<int32_t>(blockIdx.y);
+  const int32_t lane = static_cast<int32_t>(threadIdx.x);
+  if (tok >= num_tokens) return;
+  const int32_t slot = __ldg(slot_mapping + tok);
+  if (slot < 0) return;
+  const int32_t layer = lh / num_kv_heads;
+  const int32_t head = lh - layer * num_kv_heads;
+  const int32_t kv_dim = num_kv_heads * kHeadDim;
+  const int64_t row_base = static_cast<int64_t>(tok) * (5 * 2 * kv_dim) +
+                           static_cast<int64_t>(layer) * (2 * kv_dim);
+  const half* k_src = ctx_kv_all + row_base + static_cast<int64_t>(head) * kHeadDim;
+  const float* cs = cos_sin_cache + static_cast<int64_t>(__ldg(positions + tok)) * kHeadDim;
+  df_ctx_write_warp_sm80<kCodec, kHeadDim>(
+      k_src, k_src + kv_dim, df_sel5_sm80(layer, pod.kn0, pod.kn1, pod.kn2, pod.kn3, pod.kn4),
+      df_sel5_sm80(layer, pod.kc0, pod.kc1, pod.kc2, pod.kc3, pod.kc4),
+      df_sel5_sm80(layer, pod.vc0, pod.vc1, pod.vc2, pod.vc3, pod.vc4),
+      df_sel5_sm80(layer, pod.ks0, pod.ks1, pod.ks2, pod.ks3, pod.ks4),
+      df_sel5_sm80(layer, pod.vs0, pod.vs1, pod.vs2, pod.vs3, pod.vs4),
+      cs, static_cast<int64_t>(slot) * num_kv_heads + head, rms_eps, lane);
+}
+
+template <OnecatKvCodec kCodec, int kHeadDim>
+__global__ void dflash2_ctx_kv_1l_quant_sm80_kernel(
+    const half* __restrict__ ctx_kv_all, const half* __restrict__ knw,
+    void* __restrict__ kc, void* __restrict__ vc, float* __restrict__ ks,
+    float* __restrict__ vs, const float* __restrict__ cos_sin_cache,
+    const int32_t* __restrict__ positions, const int32_t* __restrict__ slot_mapping,
+    int32_t layer, int32_t num_layers, int32_t num_tokens, int32_t num_kv_heads,
+    float rms_eps) {
+  const int32_t tok = static_cast<int32_t>(blockIdx.x);
+  const int32_t head = static_cast<int32_t>(blockIdx.y);
+  const int32_t lane = static_cast<int32_t>(threadIdx.x);
+  if (tok >= num_tokens || head >= num_kv_heads) return;
+  const int32_t slot = __ldg(slot_mapping + tok);
+  if (slot < 0) return;
+  const int32_t kv_dim = num_kv_heads * kHeadDim;
+  const int64_t row_base = static_cast<int64_t>(tok) * (static_cast<int64_t>(num_layers) * 2 * kv_dim) +
+                           static_cast<int64_t>(layer) * (2 * kv_dim);
+  const half* k_src = ctx_kv_all + row_base + static_cast<int64_t>(head) * kHeadDim;
+  const float* cs = cos_sin_cache + static_cast<int64_t>(__ldg(positions + tok)) * kHeadDim;
+  df_ctx_write_warp_sm80<kCodec, kHeadDim>(
+      k_src, k_src + kv_dim, knw, kc, vc, ks, vs, cs,
+      static_cast<int64_t>(slot) * num_kv_heads + head, rms_eps, lane);
+}
+
+template <OnecatKvCodec kCodec, int kHeadDim>
+OnecatStatus launch_ctx_kv_quant_sm80(const OnecatSpecCtxKvWriteDesc* desc,
+                                      float* const* ks, float* const* vs,
+                                      int32_t num_layers, cudaStream_t cu_stream) {
+  if (num_layers == 5) {
+    DfCtxQuant5PodSm80 pod{};
+    pod.kn0 = static_cast<const half*>(desc->k_norm_ptrs[0]);
+    pod.kn1 = static_cast<const half*>(desc->k_norm_ptrs[1]);
+    pod.kn2 = static_cast<const half*>(desc->k_norm_ptrs[2]);
+    pod.kn3 = static_cast<const half*>(desc->k_norm_ptrs[3]);
+    pod.kn4 = static_cast<const half*>(desc->k_norm_ptrs[4]);
+    pod.kc0 = desc->k_cache_ptrs[0]; pod.kc1 = desc->k_cache_ptrs[1];
+    pod.kc2 = desc->k_cache_ptrs[2]; pod.kc3 = desc->k_cache_ptrs[3];
+    pod.kc4 = desc->k_cache_ptrs[4];
+    pod.vc0 = desc->v_cache_ptrs[0]; pod.vc1 = desc->v_cache_ptrs[1];
+    pod.vc2 = desc->v_cache_ptrs[2]; pod.vc3 = desc->v_cache_ptrs[3];
+    pod.vc4 = desc->v_cache_ptrs[4];
+    if (ks && vs) {
+      pod.ks0 = ks[0]; pod.ks1 = ks[1]; pod.ks2 = ks[2]; pod.ks3 = ks[3]; pod.ks4 = ks[4];
+      pod.vs0 = vs[0]; pod.vs1 = vs[1]; pod.vs2 = vs[2]; pod.vs3 = vs[3]; pod.vs4 = vs[4];
+    }
+    const dim3 grid(static_cast<unsigned>(desc->num_tokens),
+                    static_cast<unsigned>(5 * desc->num_kv_heads));
+    dflash2_ctx_kv_5l_quant_sm80_kernel<kCodec, kHeadDim><<<grid, 32, 0, cu_stream>>>(
+        static_cast<const half*>(desc->ctx_kv_all), pod,
+        static_cast<const float*>(desc->cos_sin_cache), desc->positions,
+        desc->slot_mapping, desc->num_tokens, desc->num_kv_heads, desc->rms_eps);
+    return check_kernel_launch("dflash2_ctx_kv_5l_quant_sm80");
+  }
+  const dim3 grid(static_cast<unsigned>(desc->num_tokens),
+                  static_cast<unsigned>(desc->num_kv_heads));
+  for (int32_t l = 0; l < num_layers; ++l) {
+    dflash2_ctx_kv_1l_quant_sm80_kernel<kCodec, kHeadDim><<<grid, 32, 0, cu_stream>>>(
+        static_cast<const half*>(desc->ctx_kv_all),
+        static_cast<const half*>(desc->k_norm_ptrs[l]), desc->k_cache_ptrs[l],
+        desc->v_cache_ptrs[l], ks ? ks[l] : nullptr, vs ? vs[l] : nullptr,
+        static_cast<const float*>(desc->cos_sin_cache), desc->positions,
+        desc->slot_mapping, l, num_layers, desc->num_tokens, desc->num_kv_heads,
+        desc->rms_eps);
+  }
+  return check_kernel_launch("dflash2_ctx_kv_1l_quant_sm80");
+}
+
+}  // namespace
+
+extern "C" OnecatStatus onecat_spec_ctx_kv_norm_rope_write_quant(
+    const OnecatSpecCtxKvWriteDesc* desc, float* const* k_scale_ptrs,
+    float* const* v_scale_ptrs, int32_t head_dim, OnecatKvCodec kv_codec,
+    OnecatStream stream) {
+  if (!desc || desc->num_tokens < 0 || desc->num_kv_heads <= 0 ||
+      (head_dim != 64 && head_dim != 128)) {
+    return ONECAT_ERR_INVALID_ARG;
+  }
+  if (desc->num_tokens == 0) return ONECAT_OK;
+  const bool needs_scales = (kv_codec != ONECAT_KV_FP16);
+  if (!desc->ctx_kv_all || !desc->k_norm_ptrs || !desc->k_cache_ptrs ||
+      !desc->v_cache_ptrs || !desc->cos_sin_cache || !desc->positions ||
+      !desc->slot_mapping || (needs_scales && (!k_scale_ptrs || !v_scale_ptrs))) {
+    return ONECAT_ERR_INVALID_ARG;
+  }
+  const int32_t num_layers = (desc->num_layers > 0) ? desc->num_layers : 5;
+  onecat::detail::ScopedDevice dg(onecat::detail::unwrap_stream_device(stream));
+  if (dg.err != cudaSuccess) {
+    return onecat::detail::check_cuda(dg.err,
+                                      "onecat_spec_ctx_kv_norm_rope_write_quant");
+  }
+  cudaStream_t cu_stream = onecat::detail::unwrap_stream(stream);
+  switch (kv_codec) {
+    case ONECAT_KV_FP16:
+      return (head_dim == 64)
+                 ? launch_ctx_kv_quant_sm80<ONECAT_KV_FP16, 64>(
+                       desc, k_scale_ptrs, v_scale_ptrs, num_layers, cu_stream)
+                 : launch_ctx_kv_quant_sm80<ONECAT_KV_FP16, 128>(
+                       desc, k_scale_ptrs, v_scale_ptrs, num_layers, cu_stream);
+    case ONECAT_KV_INT8_PER_TOKEN_HEAD:
+      return (head_dim == 64)
+                 ? launch_ctx_kv_quant_sm80<ONECAT_KV_INT8_PER_TOKEN_HEAD, 64>(
+                       desc, k_scale_ptrs, v_scale_ptrs, num_layers, cu_stream)
+                 : launch_ctx_kv_quant_sm80<ONECAT_KV_INT8_PER_TOKEN_HEAD, 128>(
+                       desc, k_scale_ptrs, v_scale_ptrs, num_layers, cu_stream);
+    case ONECAT_KV_FP8_E4M3:
+      return (head_dim == 64)
+                 ? launch_ctx_kv_quant_sm80<ONECAT_KV_FP8_E4M3, 64>(
+                       desc, k_scale_ptrs, v_scale_ptrs, num_layers, cu_stream)
+                 : launch_ctx_kv_quant_sm80<ONECAT_KV_FP8_E4M3, 128>(
+                       desc, k_scale_ptrs, v_scale_ptrs, num_layers, cu_stream);
+    default:
+      return ONECAT_ERR_UNSUPPORTED;
+  }
 }

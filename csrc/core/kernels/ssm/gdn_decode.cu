@@ -555,7 +555,7 @@ __launch_bounds__(kKGroups* kVDim, (kKGroups * kVDim >= 512) ? 1 : 2) void gdn_f
     const float p_o = st.update_and_q_dot(delta, &s_k[k_base], &s_q[k_base]);
     s_reduce_o[k_group][v_col] = p_o;
     if (out_state_slots != nullptr) {
-      const int32_t out_slot = __ldg(out_state_slots + tok);
+      const int32_t out_slot = out_state_slots[tok];
       if (out_slot >= 0) {
         const int64_t out_head_off =
             (static_cast<int64_t>(out_slot) * num_v_heads + vh) *
@@ -606,6 +606,325 @@ __launch_bounds__(kKGroups* kVDim, (kKGroups * kVDim >= 512) ? 1 : 2) void gdn_f
   // mode).
   if (out_state_slots == nullptr) {
     st.store(st_ptr, kStateStride);
+  }
+}
+
+// ============================================================================
+// Streaming 128-bit Vectorized 8x4 FP32 Register State Tile (K=128, V=128)
+// 16 warps (k_groups) x 32 lanes (v4 = 4 contiguous V cols) = 512 threads/CTA.
+// Each thread holds 8 x float4 = 32 FP32 regs (lmem == 0) and issues 8 x 128B
+// coalesced streaming ld.global.cs.v4 / st.global.cs.v4 (zero L2 thrash!).
+// ============================================================================
+
+static __device__ __forceinline__ float4 ld_cs_f4(const float4* ptr) {
+  float4 v;
+  asm volatile("ld.global.cs.v4.f32 {%0, %1, %2, %3}, [%4];"
+               : "=f"(v.x), "=f"(v.y), "=f"(v.z), "=f"(v.w)
+               : "l"(ptr));
+  return v;
+}
+
+static __device__ __forceinline__ void st_cs_f4(float4* ptr, float4 v) {
+  asm volatile("st.global.cs.v4.f32 [%0], {%1, %2, %3, %4};"
+               :
+               : "l"(ptr), "f"(v.x), "f"(v.y), "f"(v.z), "f"(v.w)
+               : "memory");
+}
+
+struct State4x8 {
+  float4 r0, r1, r2, r3, r4, r5, r6, r7;
+
+  __device__ __forceinline__ void load(const float4* __restrict__ base) {
+    r0 = ld_cs_f4(base + 0 * 32);
+    r1 = ld_cs_f4(base + 1 * 32);
+    r2 = ld_cs_f4(base + 2 * 32);
+    r3 = ld_cs_f4(base + 3 * 32);
+    r4 = ld_cs_f4(base + 4 * 32);
+    r5 = ld_cs_f4(base + 5 * 32);
+    r6 = ld_cs_f4(base + 6 * 32);
+    r7 = ld_cs_f4(base + 7 * 32);
+  }
+
+  __device__ __forceinline__ void store(float4* __restrict__ base) const {
+    st_cs_f4(base + 0 * 32, r0);
+    st_cs_f4(base + 1 * 32, r1);
+    st_cs_f4(base + 2 * 32, r2);
+    st_cs_f4(base + 3 * 32, r3);
+    st_cs_f4(base + 4 * 32, r4);
+    st_cs_f4(base + 5 * 32, r5);
+    st_cs_f4(base + 6 * 32, r6);
+    st_cs_f4(base + 7 * 32, r7);
+  }
+
+  __device__ __forceinline__ float4 decay_and_kv_dot(
+      float decay, const float* __restrict__ k_smem) {
+    float4 acc = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+    auto step = [&](float4& r, float kv) {
+      r.x *= decay; acc.x = fmaf(r.x, kv, acc.x);
+      r.y *= decay; acc.y = fmaf(r.y, kv, acc.y);
+      r.z *= decay; acc.z = fmaf(r.z, kv, acc.z);
+      r.w *= decay; acc.w = fmaf(r.w, kv, acc.w);
+    };
+    step(r0, k_smem[0]); step(r1, k_smem[1]);
+    step(r2, k_smem[2]); step(r3, k_smem[3]);
+    step(r4, k_smem[4]); step(r5, k_smem[5]);
+    step(r6, k_smem[6]); step(r7, k_smem[7]);
+    return acc;
+  }
+
+  __device__ __forceinline__ float4 update_and_q_dot(
+      float4 delta, const float* __restrict__ k_smem,
+      const float* __restrict__ q_smem) {
+    float4 acc = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+    auto step = [&](float4& r, float kv, float qv) {
+      r.x = fmaf(kv, delta.x, r.x); acc.x = fmaf(r.x, qv, acc.x);
+      r.y = fmaf(kv, delta.y, r.y); acc.y = fmaf(r.y, qv, acc.y);
+      r.z = fmaf(kv, delta.z, r.z); acc.z = fmaf(r.z, qv, acc.z);
+      r.w = fmaf(kv, delta.w, r.w); acc.w = fmaf(r.w, qv, acc.w);
+    };
+    step(r0, k_smem[0], q_smem[0]); step(r1, k_smem[1], q_smem[1]);
+    step(r2, k_smem[2], q_smem[2]); step(r3, k_smem[3], q_smem[3]);
+    step(r4, k_smem[4], q_smem[4]); step(r5, k_smem[5], q_smem[5]);
+    step(r6, k_smem[6], q_smem[6]); step(r7, k_smem[7], q_smem[7]);
+    return acc;
+  }
+};
+
+template <bool kHasConvBias>
+__global__ __launch_bounds__(512, 1) void gdn_fused_delta_vec4_128_kernel(
+    const __half* __restrict__ qkv, const __half* __restrict__ z,
+    const __half* __restrict__ b, const __half* __restrict__ a,
+    const __half* __restrict__ conv_weight,
+    const __half* __restrict__ conv_bias, const float* __restrict__ a_log,
+    const void* __restrict__ dt_bias, const __half* __restrict__ norm_weight,
+    const __half* __restrict__ conv_state_ro, float* __restrict__ ssm_state,
+    const int32_t* __restrict__ state_slots,
+    const int32_t* __restrict__ out_state_slots,
+    const int32_t* __restrict__ query_start_loc, __half* __restrict__ output,
+    int32_t num_k_heads, int32_t num_v_heads, float rms_eps, bool dt_bias_fp32,
+    bool gemma_norm) {
+  constexpr int kKDim = 128;
+  constexpr int kVDim = 128;
+  constexpr int kKGroups = 16;
+
+  __shared__ __align__(16) float s_q[kKDim];
+  __shared__ __align__(16) float s_k[kKDim];
+  __shared__ __align__(16) float s_v[kVDim];
+  __shared__ __align__(16) float4 s_reduce[kKGroups][32];
+  __shared__ float s_q_win[3][kKDim];
+  __shared__ float s_k_win[3][kKDim];
+  __shared__ float s_v_win[3][kVDim];
+  __shared__ __align__(16) float s_norm_w[kVDim];
+  __shared__ float s_q_warp[4];
+  __shared__ float s_k_warp[4];
+  __shared__ float s_scalars[4];
+  __shared__ int32_t s_meta[4];  // [0]=bos, [1]=seq_len, [2]=slot, [3]=kh
+
+  const int32_t vh = static_cast<int32_t>(blockIdx.x);
+  const int32_t seq = static_cast<int32_t>(blockIdx.y);
+  const int32_t tid = static_cast<int32_t>(threadIdx.x);
+  const int32_t k_group = tid >> 5;
+  const int32_t v4 = tid & 31;
+
+  if (tid == 0) {
+    const int32_t bos = query_start_loc[seq];
+    s_meta[0] = bos;
+    s_meta[1] = query_start_loc[seq + 1] - bos;
+    s_meta[2] = state_slots[seq];
+    s_meta[3] = vh / (num_v_heads / num_k_heads);
+    s_scalars[0] = -expf(__ldg(a_log + vh));
+    s_scalars[1] =
+        dt_bias_fp32
+            ? __ldg(static_cast<const float*>(dt_bias) + vh)
+            : __half2float(__ldg(static_cast<const __half*>(dt_bias) + vh));
+  }
+  __syncthreads();
+
+  if (s_meta[1] <= 0) return;
+  if (s_meta[2] < 0) {
+    if (tid < kVDim) {
+      const int32_t v_dim = num_v_heads * kVDim;
+      for (int32_t t = 0; t < s_meta[1]; ++t) {
+        output[static_cast<int64_t>(s_meta[0] + t) * v_dim + vh * kVDim + tid] =
+            __float2half_rn(0.0f);
+      }
+    }
+    return;
+  }
+  if (tid < kKDim) {
+    const int32_t d128 = tid & 127;
+    float nw = __half2float(__ldg(norm_weight + d128));
+    if (gemma_norm) nw += 1.0f;
+    s_norm_w[d128] = nw;
+    if (s_meta[1] > 1) {
+      const int32_t kh = s_meta[3];
+      const int32_t q_dim = num_k_heads * kKDim;
+      const int32_t qkv_dim = 2 * q_dim + num_v_heads * kVDim;
+      const int64_t c_off = static_cast<int64_t>(s_meta[2]) * qkv_dim * 3;
+      const int64_t qc = static_cast<int64_t>(kh * kKDim + d128) * 3;
+      const int64_t kc = static_cast<int64_t>(q_dim + kh * kKDim + d128) * 3;
+      const int64_t vc = static_cast<int64_t>(2 * q_dim + vh * kVDim + d128) * 3;
+#pragma unroll
+      for (int j = 0; j < 3; ++j) {
+        s_q_win[j][d128] = __half2float(__ldg(conv_state_ro + c_off + qc + j));
+        s_k_win[j][d128] = __half2float(__ldg(conv_state_ro + c_off + kc + j));
+        s_v_win[j][d128] = __half2float(__ldg(conv_state_ro + c_off + vc + j));
+      }
+    }
+  }
+  State4x8 st;
+  {
+    const uint32_t tx = threadIdx.x;
+    const int32_t st_off = static_cast<int32_t>(((tx >> 5) << 8) | (tx & 31u));
+    st.load(reinterpret_cast<const float4*>(ssm_state) +
+            (static_cast<int64_t>(s_meta[2]) * num_v_heads + vh) * 4096 + st_off);
+  }
+  constexpr float kInvSqrtK = 0.08838834764831845f;
+  constexpr float kInvVDim = 1.0f / static_cast<float>(kVDim);
+
+  for (int32_t t = 0; t < s_meta[1]; ++t) {
+    const int64_t tok = static_cast<int64_t>(s_meta[0] + t);
+
+    if (tid < kKDim) {
+      const int32_t d128 = tid & 127;
+      const int32_t kh = s_meta[3];
+      const int32_t q_dim = num_k_heads * kKDim;
+      const int32_t qkv_dim = 2 * q_dim + num_v_heads * kVDim;
+      const int64_t conv_slot_off = static_cast<int64_t>(s_meta[2]) * qkv_dim * 3;
+      const __half* qkv_row = qkv + tok * qkv_dim;
+      const bool multi = (s_meta[1] > 1);
+      auto conv_step = [&](int32_t ch, float win[3][kKDim], float x) -> float {
+        const __half* cw = conv_weight + static_cast<int64_t>(ch) * 4;
+        float acc = 0.0f;
+        if constexpr (kHasConvBias) acc = __half2float(conv_bias[ch]);
+        acc = fmaf(x, __half2float(__ldg(cw + 3)), acc);
+        if (multi) {
+          const float h2 = win[2][d128];
+          const float h1 = win[1][d128];
+          const float h0 = win[0][d128];
+          acc = fmaf(h2, __half2float(__ldg(cw + 2)), acc);
+          acc = fmaf(h1, __half2float(__ldg(cw + 1)), acc);
+          acc = fmaf(h0, __half2float(__ldg(cw + 0)), acc);
+          win[0][d128] = h1;
+          win[1][d128] = h2;
+          win[2][d128] = x;
+        } else {
+          const __half* cs = conv_state_ro + conv_slot_off + static_cast<int64_t>(ch) * 3;
+          acc = fmaf(__half2float(__ldg(cs + 2)), __half2float(__ldg(cw + 2)), acc);
+          acc = fmaf(__half2float(__ldg(cs + 1)), __half2float(__ldg(cw + 1)), acc);
+          acc = fmaf(__half2float(__ldg(cs + 0)), __half2float(__ldg(cw + 0)), acc);
+        }
+        return silu_f32(acc);
+      };
+
+      const int32_t q_ch = kh * kKDim + d128;
+      const float q_act = conv_step(q_ch, s_q_win, __half2float(__ldg(qkv_row + q_ch)));
+      s_q[d128] = q_act;
+      const float q_wsq = warp_reduce_sum(q_act * q_act);
+      if (v4 == 0) s_q_warp[k_group] = q_wsq;
+
+      const int32_t k_ch = q_dim + kh * kKDim + d128;
+      const float k_act = conv_step(k_ch, s_k_win, __half2float(__ldg(qkv_row + k_ch)));
+      s_k[d128] = k_act;
+      const float k_wsq = warp_reduce_sum(k_act * k_act);
+      if (v4 == 0) s_k_warp[k_group] = k_wsq;
+
+      const int32_t v_ch = 2 * q_dim + vh * kVDim + d128;
+      s_v[d128] = conv_step(v_ch, s_v_win, __half2float(__ldg(qkv_row + v_ch)));
+    }
+    if (tid == 0) {
+      const float a_val = __half2float(__ldg(a + tok * num_v_heads + vh));
+      const float b_val = __half2float(__ldg(b + tok * num_v_heads + vh));
+      const float g_val = s_scalars[0] * softplus_f32(a_val + s_scalars[1]);
+      s_scalars[2] = expf(g_val);
+      s_scalars[3] = sigmoid_f32(b_val);
+    }
+    __syncthreads();
+
+    if (tid < kKDim) {
+      const float q_sq_tot =
+          s_q_warp[0] + s_q_warp[1] + s_q_warp[2] + s_q_warp[3];
+      const float k_sq_tot =
+          s_k_warp[0] + s_k_warp[1] + s_k_warp[2] + s_k_warp[3];
+      s_q[tid] *= rsqrtf(q_sq_tot + 1e-6f) * kInvSqrtK;
+      s_k[tid] *= rsqrtf(k_sq_tot + 1e-6f);
+    }
+    __syncthreads();
+
+    const int32_t k_base = k_group * 8;
+    s_reduce[k_group][v4] = st.decay_and_kv_dot(s_scalars[2], &s_k[k_base]);
+    __syncthreads();
+
+    float4 kv_mem = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+#pragma unroll 2
+    for (int g = 0; g < kKGroups; ++g) {
+      const float4 pg = s_reduce[g][v4];
+      kv_mem.x += pg.x; kv_mem.y += pg.y; kv_mem.z += pg.z; kv_mem.w += pg.w;
+    }
+    {
+      const float beta = s_scalars[3];
+      const float4 v_vec = reinterpret_cast<const float4*>(s_v)[v4];
+      kv_mem.x = (v_vec.x - kv_mem.x) * beta;
+      kv_mem.y = (v_vec.y - kv_mem.y) * beta;
+      kv_mem.z = (v_vec.z - kv_mem.z) * beta;
+      kv_mem.w = (v_vec.w - kv_mem.w) * beta;
+    }
+    const float4 p_o = st.update_and_q_dot(kv_mem, &s_k[k_base], &s_q[k_base]);
+    __syncthreads();
+    s_reduce[k_group][v4] = p_o;
+    if (out_state_slots != nullptr) {
+      const int32_t out_slot = out_state_slots[tok];
+      if (out_slot >= 0) {
+        const uint32_t tx = threadIdx.x;
+        const int32_t st_off =
+            static_cast<int32_t>(((tx >> 5) << 8) | (tx & 31u));
+        st.store(reinterpret_cast<float4*>(ssm_state) +
+                 (static_cast<int64_t>(out_slot) * num_v_heads + vh) * 4096 +
+                 st_off);
+      }
+    }
+    __syncthreads();
+
+    // Warp 0 completes full V=128 Gated RMSNorm with ZERO extra __syncthreads!
+    if (k_group == 0) {
+      float4 o_v = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+#pragma unroll 2
+      for (int g = 0; g < kKGroups; ++g) {
+        const float4 po = s_reduce[g][v4];
+        o_v.x += po.x; o_v.y += po.y; o_v.z += po.z; o_v.w += po.w;
+      }
+      const float o_sq =
+          fmaf(o_v.x, o_v.x, fmaf(o_v.y, o_v.y, fmaf(o_v.z, o_v.z, o_v.w * o_v.w)));
+      const float o_sq_tot = warp_reduce_sum(o_sq);
+      const bool is_sigmoid = (rms_eps < 0.0f);
+      const float eps_abs = is_sigmoid ? -rms_eps : rms_eps;
+      const float rstd = rsqrtf(o_sq_tot * kInvVDim + eps_abs);
+      const int64_t z_off = tok * (num_v_heads * kVDim) + vh * kVDim + v4 * 4;
+      const uint2 z_pack = *reinterpret_cast<const uint2*>(z + z_off);
+      auto gate_fn = [&](float zv) {
+        return is_sigmoid ? (1.0f / (1.0f + __expf(-zv))) : silu_f32(zv);
+      };
+      const float2 z01 = __half22float2(*reinterpret_cast<const __half2*>(&z_pack.x));
+      const __half2 h01 = __floats2half2_rn(
+          (o_v.x * rstd) * s_norm_w[v4 * 4 + 0] * gate_fn(z01.x),
+          (o_v.y * rstd) * s_norm_w[v4 * 4 + 1] * gate_fn(z01.y));
+      const float2 z23 = __half22float2(*reinterpret_cast<const __half2*>(&z_pack.y));
+      const __half2 h23 = __floats2half2_rn(
+          (o_v.z * rstd) * s_norm_w[v4 * 4 + 2] * gate_fn(z23.x),
+          (o_v.w * rstd) * s_norm_w[v4 * 4 + 3] * gate_fn(z23.y));
+      *reinterpret_cast<uint2*>(output + z_off) = make_uint2(
+          *reinterpret_cast<const uint32_t*>(&h01),
+          *reinterpret_cast<const uint32_t*>(&h23));
+    }
+    if (t + 1 < s_meta[1]) __syncthreads();
+  }
+
+  if (out_state_slots == nullptr) {
+    const uint32_t tx = threadIdx.x;
+    const int32_t st_off = static_cast<int32_t>(((tx >> 5) << 8) | (tx & 31u));
+    st.store(reinterpret_cast<float4*>(ssm_state) +
+             (static_cast<int64_t>(s_meta[2]) * num_v_heads + vh) * 4096 +
+             st_off);
   }
 }
 
@@ -1000,8 +1319,45 @@ OnecatStatus gdn_forward_impl(OnecatSession sess,
   }
 
   if (!ran_chunked_wy) {
+#ifdef ONECAT_SM80_BACKEND
     if (desc->conv_kernel == 4 && desc->k_head_dim == 128 &&
-        desc->v_head_dim == 128) {
+        desc->v_head_dim == 128 &&
+        ((reinterpret_cast<uintptr_t>(ssm_ptr) & 15u) == 0u) &&
+        ((reinterpret_cast<uintptr_t>(z_ptr) & 7u) == 0u) &&
+        ((reinterpret_cast<uintptr_t>(out_ptr) & 7u) == 0u)) {
+      bool ran_sm80 = false;
+      OnecatStatus st_sv = ONECAT_OK;
+      if (StateVK) {
+        st_sv = onecat::gdn_detail::try_launch_gdn_decode_vk_sm80(
+            desc, cu_stream, &ran_sm80);
+      } else if (desc->out_state_slots == nullptr &&
+                 desc->workspace != nullptr &&
+                 desc->num_tokens == desc->num_seqs) {
+        st_sv = onecat::gdn_detail::try_launch_gdn_decode_splitv_sm80(
+            desc, cu_stream, &ran_sm80);
+      }
+      if (st_sv != ONECAT_OK) return st_sv;
+      if (ran_sm80) ran_chunked_wy = true;
+    }
+#endif
+  }
+
+  if (!ran_chunked_wy) {
+    if (!StateVK && desc->conv_kernel == 4 && desc->k_head_dim == 128 &&
+        desc->v_head_dim == 128 &&
+        ((reinterpret_cast<uintptr_t>(ssm_ptr) & 15u) == 0u) &&
+        ((reinterpret_cast<uintptr_t>(z_ptr) & 7u) == 0u) &&
+        ((reinterpret_cast<uintptr_t>(out_ptr) & 7u) == 0u)) {
+      auto fn = (cb_ptr != nullptr) ? gdn_fused_delta_vec4_128_kernel<true>
+                                    : gdn_fused_delta_vec4_128_kernel<false>;
+      fn<<<grid, 512, 0, cu_stream>>>(
+          qkv_ptr, z_ptr, b_ptr, a_ptr, cw_ptr, cb_ptr, alog_ptr,
+          desc->dt_bias, nw_ptr, cst_ro, ssm_ptr, desc->state_slots,
+          desc->out_state_slots, desc->query_start_loc, out_ptr,
+          desc->num_k_heads, desc->num_v_heads, desc->rms_eps,
+          desc->dt_bias_fp32, desc->gemma_norm);
+    } else if (desc->conv_kernel == 4 && desc->k_head_dim == 128 &&
+               desc->v_head_dim == 128) {
       gdn_fused_delta_fast_kernel<128, 128, 4, StateVK>
           <<<grid, 512, 0, cu_stream>>>(
               qkv_ptr, z_ptr, b_ptr, a_ptr, cw_ptr, cb_ptr, alog_ptr,

@@ -1237,4 +1237,15 @@ OnecatStatus onecat_dense_linear_ex_rmsnorm(
   return onecat_dense_linear_ex(sess, &sub, stream);
 }
 
+OnecatStatus onecat_gemm_fp8_qpn8_strided_dp(
+    OnecatComm comm, const OnecatGemmFp8Qpn8StridedDpDesc* desc,
+    OnecatStream stream) {
+  (void)comm;
+  (void)desc;
+  (void)stream;
+  onecat::detail::set_last_error(
+      "onecat_gemm_fp8_qpn8_strided_dp: unsupported on SM80 backend");
+  return ONECAT_ERR_UNSUPPORTED;
+}
+
 }  // extern "C"

@@ -8,6 +8,7 @@
 #include "onecat/ops_moe.h"
 
 #include "kernels/common/core_common.cuh"
+#include "kernels/common/sm80_mma.cuh"
 #include "runtime/internal.hpp"
 
 #include <algorithm>
@@ -250,6 +251,84 @@ __global__ __launch_bounds__(32, 16) void moe_router_topk_warp256_sm80_kernel(
   }
 }
 
+// Fast single-warp Sigmoid (+ optional bias) Top-K for E <= 128, top_k <= 32 (zero SMEM!)
+template <bool LOGITS_FP32>
+__global__ __launch_bounds__(32, 16) void moe_router_topk_sigmoid_warp128_sm80_kernel(
+    const void* __restrict__ logits, const float* __restrict__ e_score_bias,
+    int32_t* __restrict__ out_ids, float* __restrict__ out_weights,
+    int32_t num_tokens, int32_t num_experts, int32_t top_k,
+    bool norm_topk_prob, float routed_scaling_factor) {
+  const int32_t tok = static_cast<int32_t>(blockIdx.x);
+  if (tok >= num_tokens) return;
+  const int32_t lane = static_cast<int32_t>(threadIdx.x);
+  const size_t row_off = static_cast<size_t>(tok) * num_experts;
+
+  float sc[4], ch[4];
+#pragma unroll
+  for (int i = 0; i < 4; ++i) {
+    const int e = i * 32 + lane;
+    if (e < num_experts) {
+      const float x = LOGITS_FP32
+                          ? __ldg(static_cast<const float*>(logits) + row_off + e)
+                          : __half2float(__ldg(static_cast<const half*>(logits) + row_off + e));
+      const float s = 1.0f / (1.0f + __expf(-x));
+      const float b = (e_score_bias != nullptr) ? __ldg(e_score_bias + e) : 0.0f;
+      sc[i] = s;
+      ch[i] = s + b;
+    } else {
+      sc[i] = 0.0f;
+      ch[i] = -1e30f;
+    }
+  }
+
+  int32_t* id_out = out_ids + static_cast<size_t>(tok) * top_k;
+  float* w_out = out_weights + static_cast<size_t>(tok) * top_k;
+  float my_w = 0.0f;
+  float w_sum = 0.0f;
+  for (int k = 0; k < top_k; ++k) {
+    float bv = -1e30f;
+    int32_t bi = num_experts;
+#pragma unroll
+    for (int i = 0; i < 4; ++i) {
+      const int e = i * 32 + lane;
+      if (ch[i] > bv || (ch[i] == bv && e < bi)) {
+        bv = ch[i];
+        bi = e;
+      }
+    }
+#pragma unroll
+    for (int off = 16; off > 0; off >>= 1) {
+      const float ov = __shfl_xor_sync(0xffffffffu, bv, off);
+      const int32_t oi = __shfl_xor_sync(0xffffffffu, bi, off);
+      if (ov > bv || (ov == bv && oi < bi)) {
+        bv = ov;
+        bi = oi;
+      }
+    }
+    if (bi >= num_experts) bi = 0;
+    const int32_t owner = bi & 31;
+    const int32_t slot_i = bi >> 5;
+    float win_sc = 0.0f;
+    if (lane == owner) {
+#pragma unroll
+      for (int i = 0; i < 4; ++i) {
+        if (i == slot_i) {
+          win_sc = sc[i];
+          ch[i] = -1e30f;
+        }
+      }
+    }
+    win_sc = __shfl_sync(0xffffffffu, win_sc, owner);
+    if (lane == 0) id_out[k] = bi;
+    if (lane == k) my_w = win_sc;
+    w_sum += win_sc;
+  }
+  if (lane < top_k) {
+    const float w = norm_topk_prob ? (my_w / fmaxf(w_sum, 1e-20f)) : my_w;
+    w_out[lane] = w * routed_scaling_factor;
+  }
+}
+
 // ============================================================================
 // 2. CSR Route Plan Builder (expert_ids [M, top_k] -> perm, gids, goff)
 // ============================================================================
@@ -418,6 +497,406 @@ __global__ __launch_bounds__(128, 6) void router_gemv_fp16_m8_sm80_kernel(
       static_cast<float*>(out)[idx] = tot;
     } else {
       static_cast<half*>(out)[idx] = __float2half(tot);
+    }
+  }
+}
+
+// Fused single-launch Router GEMM + Shared Gate+Up+SiLU TC kernel for M=2..32.
+// Runs ceil(E/8) router TC CTAs + ceil(SI/8) shared TC CTAs simultaneously across
+// all 108 A100 SMs (96 CTAs vs 64!), with 1-ahead __ldcs software pipelining!
+template <bool kM16>
+__global__ __launch_bounds__(256, 4) void router_and_shared_up_tc_sm80_kernel(
+    const half* __restrict__ x, const half* __restrict__ rw,
+    const half* __restrict__ sw, float* __restrict__ out_logits,
+    half* __restrict__ out_shared, int32_t m, int32_t num_experts,
+    int32_t inter, int32_t k, int32_t router_tiles) {
+  constexpr int kWarps = 8;
+  __shared__ float s_red[kWarps][32][kM16 ? 8 : 4];
+  const int32_t bx = static_cast<int32_t>(blockIdx.x);
+  const int32_t m0 = kM16 ? (static_cast<int32_t>(blockIdx.y) * 16) : 0;
+  const int32_t m_rem = min(kM16 ? 16 : 8, m - m0);
+  if (m_rem <= 0) return;
+  const int32_t tid = static_cast<int32_t>(threadIdx.x);
+  const int32_t warp = tid >> 5;
+  const int32_t lane = tid & 31;
+  const int32_t g = lane >> 2;
+  const int32_t t = lane & 3;
+  const bool r0_ok = (g < m_rem);
+  const bool r1_ok = kM16 && (g + 8 < m_rem);
+  const half* x0 = r0_ok ? (x + static_cast<size_t>(m0 + g) * k) : nullptr;
+  const half* x1 = r1_ok ? (x + static_cast<size_t>(m0 + g + 8) * k) : nullptr;
+
+  if (bx < router_tiles) {
+    const int32_t e0 = bx * 8;
+    const bool col_ok = (e0 + g < num_experts);
+    const half* wr = col_ok ? (rw + static_cast<size_t>(e0 + g) * k) : nullptr;
+    float c0 = 0.f, c1 = 0.f, c2 = 0.f, c3 = 0.f;
+    const int32_t ks0 = warp * 16;
+    uint32_t b0_c = (col_ok && ks0 < k) ? __ldcs(reinterpret_cast<const uint32_t*>(wr + ks0 + 2 * t)) : 0u;
+    uint32_t b1_c = (col_ok && ks0 < k) ? __ldcs(reinterpret_cast<const uint32_t*>(wr + ks0 + 2 * t + 8)) : 0u;
+    for (int32_t ks = ks0; ks < k; ks += kWarps * 16) {
+      const int32_t kn = ks + kWarps * 16;
+      const uint32_t b0_n = (col_ok && kn < k) ? __ldcs(reinterpret_cast<const uint32_t*>(wr + kn + 2 * t)) : 0u;
+      const uint32_t b1_n = (col_ok && kn < k) ? __ldcs(reinterpret_cast<const uint32_t*>(wr + kn + 2 * t + 8)) : 0u;
+      const uint32_t a0 = r0_ok ? __ldg(reinterpret_cast<const uint32_t*>(x0 + ks + 2 * t)) : 0u;
+      const uint32_t a2 = r0_ok ? __ldg(reinterpret_cast<const uint32_t*>(x0 + ks + 2 * t + 8)) : 0u;
+      if constexpr (kM16) {
+        const uint32_t a1 = r1_ok ? __ldg(reinterpret_cast<const uint32_t*>(x1 + ks + 2 * t)) : 0u;
+        const uint32_t a3 = r1_ok ? __ldg(reinterpret_cast<const uint32_t*>(x1 + ks + 2 * t + 8)) : 0u;
+        onecat::sm80::mma_m16n8k16_f16(c0, c1, c2, c3, a0, a1, a2, a3, b0_c, b1_c);
+      } else {
+        float t2 = 0.f, t3 = 0.f;
+        onecat::sm80::mma_m16n8k16_f16(c0, c1, t2, t3, a0, 0u, a2, 0u, b0_c, b1_c);
+      }
+      b0_c = b0_n; b1_c = b1_n;
+    }
+    s_red[warp][lane][0] = c0; s_red[warp][lane][1] = c1;
+    if constexpr (kM16) { s_red[warp][lane][2] = c2; s_red[warp][lane][3] = c3; }
+    __syncthreads();
+    if (warp == 0) {
+      const int32_t col0 = e0 + 2 * t;
+      if (r0_ok && col0 < num_experts) {
+        float v0 = 0.f, v1 = 0.f;
+#pragma unroll
+        for (int w = 0; w < kWarps; ++w) { v0 += s_red[w][lane][0]; v1 += s_red[w][lane][1]; }
+        out_logits[static_cast<size_t>(m0 + g) * num_experts + col0] = v0;
+        if (col0 + 1 < num_experts) out_logits[static_cast<size_t>(m0 + g) * num_experts + col0 + 1] = v1;
+      }
+      if constexpr (kM16) {
+        if (r1_ok && col0 < num_experts) {
+          float v2 = 0.f, v3 = 0.f;
+#pragma unroll
+          for (int w = 0; w < kWarps; ++w) { v2 += s_red[w][lane][2]; v3 += s_red[w][lane][3]; }
+          out_logits[static_cast<size_t>(m0 + g + 8) * num_experts + col0] = v2;
+          if (col0 + 1 < num_experts) out_logits[static_cast<size_t>(m0 + g + 8) * num_experts + col0 + 1] = v3;
+        }
+      }
+    }
+    return;
+  }
+
+  const int32_t n0 = (bx - router_tiles) * 8;
+  if (n0 >= inter) return;
+  const bool col_ok = (n0 + g < inter);
+  const half* wg = col_ok ? (sw + static_cast<size_t>(n0 + g) * k) : nullptr;
+  const half* wu = col_ok ? (sw + static_cast<size_t>(n0 + g + inter) * k) : nullptr;
+  float g0 = 0.f, g1 = 0.f, g2 = 0.f, g3 = 0.f;
+  float u0 = 0.f, u1 = 0.f, u2 = 0.f, u3 = 0.f;
+  const int32_t ks0 = warp * 16;
+  uint32_t bg0_c = (col_ok && ks0 < k) ? __ldcs(reinterpret_cast<const uint32_t*>(wg + ks0 + 2 * t)) : 0u;
+  uint32_t bg1_c = (col_ok && ks0 < k) ? __ldcs(reinterpret_cast<const uint32_t*>(wg + ks0 + 2 * t + 8)) : 0u;
+  uint32_t bu0_c = (col_ok && ks0 < k) ? __ldcs(reinterpret_cast<const uint32_t*>(wu + ks0 + 2 * t)) : 0u;
+  uint32_t bu1_c = (col_ok && ks0 < k) ? __ldcs(reinterpret_cast<const uint32_t*>(wu + ks0 + 2 * t + 8)) : 0u;
+  for (int32_t ks = ks0; ks < k; ks += kWarps * 16) {
+    const int32_t kn = ks + kWarps * 16;
+    const uint32_t bg0_n = (col_ok && kn < k) ? __ldcs(reinterpret_cast<const uint32_t*>(wg + kn + 2 * t)) : 0u;
+    const uint32_t bg1_n = (col_ok && kn < k) ? __ldcs(reinterpret_cast<const uint32_t*>(wg + kn + 2 * t + 8)) : 0u;
+    const uint32_t bu0_n = (col_ok && kn < k) ? __ldcs(reinterpret_cast<const uint32_t*>(wu + kn + 2 * t)) : 0u;
+    const uint32_t bu1_n = (col_ok && kn < k) ? __ldcs(reinterpret_cast<const uint32_t*>(wu + kn + 2 * t + 8)) : 0u;
+    const uint32_t a0 = r0_ok ? __ldg(reinterpret_cast<const uint32_t*>(x0 + ks + 2 * t)) : 0u;
+    const uint32_t a2 = r0_ok ? __ldg(reinterpret_cast<const uint32_t*>(x0 + ks + 2 * t + 8)) : 0u;
+    if constexpr (kM16) {
+      const uint32_t a1 = r1_ok ? __ldg(reinterpret_cast<const uint32_t*>(x1 + ks + 2 * t)) : 0u;
+      const uint32_t a3 = r1_ok ? __ldg(reinterpret_cast<const uint32_t*>(x1 + ks + 2 * t + 8)) : 0u;
+      onecat::sm80::mma_m16n8k16_f16(g0, g1, g2, g3, a0, a1, a2, a3, bg0_c, bg1_c);
+      onecat::sm80::mma_m16n8k16_f16(u0, u1, u2, u3, a0, a1, a2, a3, bu0_c, bu1_c);
+    } else {
+      float t2 = 0.f, t3 = 0.f;
+      onecat::sm80::mma_m16n8k16_f16(g0, g1, t2, t3, a0, 0u, a2, 0u, bg0_c, bg1_c);
+      t2 = 0.f; t3 = 0.f;
+      onecat::sm80::mma_m16n8k16_f16(u0, u1, t2, t3, a0, 0u, a2, 0u, bu0_c, bu1_c);
+    }
+    bg0_c = bg0_n; bg1_c = bg1_n; bu0_c = bu0_n; bu1_c = bu1_n;
+  }
+  if constexpr (!kM16) {
+    s_red[warp][lane][0] = g0; s_red[warp][lane][1] = g1;
+    s_red[warp][lane][2] = u0; s_red[warp][lane][3] = u1;
+  } else {
+    s_red[warp][lane][0] = g0; s_red[warp][lane][1] = g1;
+    s_red[warp][lane][2] = g2; s_red[warp][lane][3] = g3;
+    s_red[warp][lane][4] = u0; s_red[warp][lane][5] = u1;
+    s_red[warp][lane][6] = u2; s_red[warp][lane][7] = u3;
+  }
+  __syncthreads();
+  if (warp == 0) {
+    const int32_t col0 = n0 + 2 * t;
+    if (r0_ok && col0 < inter) {
+      float vg0 = 0.f, vg1 = 0.f, vu0 = 0.f, vu1 = 0.f;
+#pragma unroll
+      for (int w = 0; w < kWarps; ++w) {
+        vg0 += s_red[w][lane][0]; vg1 += s_red[w][lane][1];
+        vu0 += s_red[w][lane][kM16 ? 4 : 2]; vu1 += s_red[w][lane][kM16 ? 5 : 3];
+      }
+      const half h0 = __float2half(silu_f32(vg0) * vu0);
+      if (col0 + 1 < inter) {
+        const half h1 = __float2half(silu_f32(vg1) * vu1);
+        *reinterpret_cast<half2*>(out_shared + static_cast<size_t>(m0 + g) * inter + col0) =
+            __halves2half2(h0, h1);
+      } else {
+        out_shared[static_cast<size_t>(m0 + g) * inter + col0] = h0;
+      }
+    }
+    if constexpr (kM16) {
+      if (r1_ok && col0 < inter) {
+        float vg2 = 0.f, vg3 = 0.f, vu2 = 0.f, vu3 = 0.f;
+#pragma unroll
+        for (int w = 0; w < kWarps; ++w) {
+          vg2 += s_red[w][lane][2]; vg3 += s_red[w][lane][3];
+          vu2 += s_red[w][lane][6]; vu3 += s_red[w][lane][7];
+        }
+        const half h2 = __float2half(silu_f32(vg2) * vu2);
+        if (col0 + 1 < inter) {
+          const half h3 = __float2half(silu_f32(vg3) * vu3);
+          *reinterpret_cast<half2*>(out_shared + static_cast<size_t>(m0 + g + 8) * inter + col0) =
+              __halves2half2(h2, h3);
+        } else {
+          out_shared[static_cast<size_t>(m0 + g + 8) * inter + col0] = h2;
+        }
+      }
+    }
+  }
+}
+
+// Fused 1-CTA Softmax Top-K (8 warps strided over up to 32 tokens) + CSR Plan
+// Eliminates global d_ids round-trip + second kernel launch for M<=32, E<=256!
+__global__ __launch_bounds__(256, 2) void moe_router_topk_and_csr_plan_m8_sm80_kernel(
+    const float* __restrict__ logits, float* __restrict__ out_weights,
+    int32_t* __restrict__ perm, int32_t* __restrict__ gids,
+    int32_t* __restrict__ goff, int32_t num_tokens, int32_t num_experts,
+    int32_t top_k) {
+  __shared__ int32_t s_ids[512];       // up to 32 * 16 slots
+  __shared__ int32_t s_counts[256];
+  __shared__ int32_t s_offsets[256];
+  __shared__ int32_t s_wc[8];
+  __shared__ int32_t s_wnz[8];
+
+  const int32_t tid = static_cast<int32_t>(threadIdx.x);
+  const int32_t warp = tid >> 5;
+  const int32_t lane = tid & 31;
+  const int32_t S = num_tokens * top_k;
+  const int32_t max_groups = min(num_experts, S);
+
+  s_counts[tid] = 0;
+  for (int g = tid; g < max_groups; g += 256) { gids[g] = 0; goff[g] = S; }
+  if (tid == 0) goff[max_groups] = S;
+  __syncthreads();
+
+  for (int32_t tok = warp; tok < num_tokens; tok += 8) {
+    const size_t row_off = static_cast<size_t>(tok) * num_experts;
+    float v[8];
+    float lmax = -1e30f;
+#pragma unroll
+    for (int i = 0; i < 8; ++i) {
+      const int e = i * 32 + lane;
+      if (e < num_experts) {
+        const float x = __ldg(logits + row_off + e);
+        v[i] = x;
+        lmax = fmaxf(lmax, x);
+      } else {
+        v[i] = -1e30f;
+      }
+    }
+    const float gmax = warp_reduce_max(lmax);
+    float lsum = 0.0f;
+#pragma unroll
+    for (int i = 0; i < 8; ++i) {
+      const int e = i * 32 + lane;
+      if (e < num_experts) {
+        const float ex = __expf(v[i] - gmax);
+        v[i] = ex;
+        lsum += ex;
+      } else {
+        v[i] = -1.0f;
+      }
+    }
+    const float inv_sum = 1.0f / fmaxf(warp_reduce_sum(lsum), 1e-20f);
+#pragma unroll
+    for (int i = 0; i < 8; ++i) {
+      if (v[i] >= 0.0f) v[i] *= inv_sum;
+    }
+
+    float my_w = 0.0f;
+    float w_sum = 0.0f;
+    for (int k = 0; k < top_k; ++k) {
+      float bv = -1.0f;
+      int32_t bi = num_experts;
+#pragma unroll
+      for (int i = 0; i < 8; ++i) {
+        const int e = i * 32 + lane;
+        if (v[i] > bv || (v[i] == bv && e < bi)) { bv = v[i]; bi = e; }
+      }
+#pragma unroll
+      for (int off = 16; off > 0; off >>= 1) {
+        const float ov = __shfl_xor_sync(0xffffffffu, bv, off);
+        const int32_t oi = __shfl_xor_sync(0xffffffffu, bi, off);
+        if (ov > bv || (ov == bv && oi < bi)) { bv = ov; bi = oi; }
+      }
+      if (bi >= num_experts) { bi = 0; bv = 0.0f; }
+      if (lane == 0) {
+        s_ids[tok * top_k + k] = bi;
+        atomicAdd(&s_counts[bi], 1);
+      }
+      if (lane == k) my_w = bv;
+      w_sum += bv;
+      if ((bi & 31) == lane) {
+        const int slot_i = bi >> 5;
+#pragma unroll
+        for (int i = 0; i < 8; ++i) {
+          if (i == slot_i) v[i] = -1.0f;
+        }
+      }
+    }
+    if (lane < top_k) {
+      out_weights[static_cast<size_t>(tok) * top_k + lane] =
+          my_w / fmaxf(w_sum, 1e-20f);
+    }
+  }
+  __syncthreads();
+
+  const int32_t c = (tid < num_experts) ? s_counts[tid] : 0;
+  const int32_t nz = (c > 0) ? 1 : 0;
+  int32_t c_scan = c, nz_scan = nz;
+#pragma unroll
+  for (int d = 1; d < 32; d <<= 1) {
+    const int32_t oc = __shfl_up_sync(0xffffffffu, c_scan, d);
+    const int32_t on = __shfl_up_sync(0xffffffffu, nz_scan, d);
+    if (lane >= d) { c_scan += oc; nz_scan += on; }
+  }
+  if (lane == 31) { s_wc[warp] = c_scan; s_wnz[warp] = nz_scan; }
+  __syncthreads();
+  if (warp == 0) {
+    int32_t wc = (lane < 8) ? s_wc[lane] : 0;
+    int32_t wnz = (lane < 8) ? s_wnz[lane] : 0;
+#pragma unroll
+    for (int d = 1; d < 8; d <<= 1) {
+      const int32_t owc = __shfl_up_sync(0xffffffffu, wc, d);
+      const int32_t ownz = __shfl_up_sync(0xffffffffu, wnz, d);
+      if (lane >= d && lane < 8) { wc += owc; wnz += ownz; }
+    }
+    if (lane < 8) { s_wc[lane] = wc; s_wnz[lane] = wnz; }
+  }
+  __syncthreads();
+  const int32_t base_c = (warp > 0) ? s_wc[warp - 1] : 0;
+  const int32_t base_nz = (warp > 0) ? s_wnz[warp - 1] : 0;
+  const int32_t off_excl = base_c + c_scan - c;
+  const int32_t grp_excl = base_nz + nz_scan - nz;
+  if (tid < num_experts) {
+    if (c > 0) {
+      gids[grp_excl] = tid;
+      goff[grp_excl] = off_excl;
+      s_offsets[tid] = off_excl;
+    } else {
+      s_offsets[tid] = 0;
+    }
+  }
+  const int32_t total_grp = s_wnz[7];
+  const int32_t total_off = s_wc[7];
+  for (int g = total_grp + tid; g <= max_groups; g += 256) goff[g] = total_off;
+  __syncthreads();
+
+  for (int s = tid; s < S; s += 256) {
+    const int32_t e = s_ids[s];
+    const int32_t pos = atomicAdd(&s_offsets[e], 1);
+    perm[pos] = s;
+  }
+}
+
+template <bool kM16>
+__global__ __launch_bounds__(256, 4) void shared_gate_up_silu_tc_sm80_kernel(
+    const half* __restrict__ x, const half* __restrict__ sw,
+    half* __restrict__ out, int32_t m, int32_t inter, int32_t k) {
+  constexpr int kWarps = 8;
+  __shared__ float s_red[kWarps][32][kM16 ? 8 : 4];
+  const int32_t n0 = static_cast<int32_t>(blockIdx.x) * 8;
+  const int32_t m0 = static_cast<int32_t>(blockIdx.y) * (kM16 ? 16 : 8);
+  const int32_t m_rem = min(kM16 ? 16 : 8, m - m0);
+  if (n0 >= inter || m_rem <= 0) return;
+
+  const int32_t tid = static_cast<int32_t>(threadIdx.x);
+  const int32_t warp = tid >> 5;
+  const int32_t lane = tid & 31;
+  const int32_t g = lane >> 2;
+  const int32_t t = lane & 3;
+  const bool col_ok = (n0 + g < inter);
+  const bool r0_ok = (g < m_rem);
+  const bool r1_ok = kM16 && (g + 8 < m_rem);
+  const half* x0 = r0_ok ? (x + static_cast<size_t>(m0 + g) * k) : nullptr;
+  const half* x1 = r1_ok ? (x + static_cast<size_t>(m0 + g + 8) * k) : nullptr;
+  const half* wg = col_ok ? (sw + static_cast<size_t>(n0 + g) * k) : nullptr;
+  const half* wu = col_ok ? (sw + static_cast<size_t>(n0 + g + inter) * k) : nullptr;
+
+  float g0 = 0.f, g1 = 0.f, g2 = 0.f, g3 = 0.f;
+  float u0 = 0.f, u1 = 0.f, u2 = 0.f, u3 = 0.f;
+  for (int32_t ks = warp * 16; ks < k; ks += kWarps * 16) {
+    const uint32_t a0 = r0_ok ? __ldg(reinterpret_cast<const uint32_t*>(x0 + ks + 2 * t)) : 0u;
+    const uint32_t a2 = r0_ok ? __ldg(reinterpret_cast<const uint32_t*>(x0 + ks + 2 * t + 8)) : 0u;
+    const uint32_t bg0 = col_ok ? __ldcs(reinterpret_cast<const uint32_t*>(wg + ks + 2 * t)) : 0u;
+    const uint32_t bg1 = col_ok ? __ldcs(reinterpret_cast<const uint32_t*>(wg + ks + 2 * t + 8)) : 0u;
+    const uint32_t bu0 = col_ok ? __ldcs(reinterpret_cast<const uint32_t*>(wu + ks + 2 * t)) : 0u;
+    const uint32_t bu1 = col_ok ? __ldcs(reinterpret_cast<const uint32_t*>(wu + ks + 2 * t + 8)) : 0u;
+    if constexpr (kM16) {
+      const uint32_t a1 = r1_ok ? __ldg(reinterpret_cast<const uint32_t*>(x1 + ks + 2 * t)) : 0u;
+      const uint32_t a3 = r1_ok ? __ldg(reinterpret_cast<const uint32_t*>(x1 + ks + 2 * t + 8)) : 0u;
+      onecat::sm80::mma_m16n8k16_f16(g0, g1, g2, g3, a0, a1, a2, a3, bg0, bg1);
+      onecat::sm80::mma_m16n8k16_f16(u0, u1, u2, u3, a0, a1, a2, a3, bu0, bu1);
+    } else {
+      float t2 = 0.f, t3 = 0.f;
+      onecat::sm80::mma_m16n8k16_f16(g0, g1, t2, t3, a0, 0u, a2, 0u, bg0, bg1);
+      t2 = 0.f; t3 = 0.f;
+      onecat::sm80::mma_m16n8k16_f16(u0, u1, t2, t3, a0, 0u, a2, 0u, bu0, bu1);
+    }
+  }
+
+  if constexpr (!kM16) {
+    s_red[warp][lane][0] = g0; s_red[warp][lane][1] = g1;
+    s_red[warp][lane][2] = u0; s_red[warp][lane][3] = u1;
+  } else {
+    s_red[warp][lane][0] = g0; s_red[warp][lane][1] = g1;
+    s_red[warp][lane][2] = g2; s_red[warp][lane][3] = g3;
+    s_red[warp][lane][4] = u0; s_red[warp][lane][5] = u1;
+    s_red[warp][lane][6] = u2; s_red[warp][lane][7] = u3;
+  }
+  __syncthreads();
+
+  if (warp == 0) {
+    const int32_t col0 = n0 + 2 * t;
+    if (r0_ok && col0 < inter) {
+      float vg0 = 0.f, vg1 = 0.f, vu0 = 0.f, vu1 = 0.f;
+#pragma unroll
+      for (int w = 0; w < kWarps; ++w) {
+        vg0 += s_red[w][lane][0];
+        vg1 += s_red[w][lane][1];
+        vu0 += s_red[w][lane][kM16 ? 4 : 2];
+        vu1 += s_red[w][lane][kM16 ? 5 : 3];
+      }
+      const half h0 = __float2half(silu_f32(vg0) * vu0);
+      if (col0 + 1 < inter) {
+        const half h1 = __float2half(silu_f32(vg1) * vu1);
+        *reinterpret_cast<half2*>(out + static_cast<size_t>(m0 + g) * inter + col0) =
+            __halves2half2(h0, h1);
+      } else {
+        out[static_cast<size_t>(m0 + g) * inter + col0] = h0;
+      }
+    }
+    if constexpr (kM16) {
+      if (r1_ok && col0 < inter) {
+        float vg2 = 0.f, vg3 = 0.f, vu2 = 0.f, vu3 = 0.f;
+#pragma unroll
+        for (int w = 0; w < kWarps; ++w) {
+          vg2 += s_red[w][lane][2];
+          vg3 += s_red[w][lane][3];
+          vu2 += s_red[w][lane][6];
+          vu3 += s_red[w][lane][7];
+        }
+        const half h2 = __float2half(silu_f32(vg2) * vu2);
+        if (col0 + 1 < inter) {
+          const half h3 = __float2half(silu_f32(vg3) * vu3);
+          *reinterpret_cast<half2*>(out + static_cast<size_t>(m0 + g + 8) * inter + col0) =
+              __halves2half2(h2, h3);
+        } else {
+          out[static_cast<size_t>(m0 + g + 8) * inter + col0] = h2;
+        }
+      }
     }
   }
 }
@@ -618,7 +1097,25 @@ extern "C" OnecatStatus onecat_moe_router_topk(const OnecatMoeRouterDesc* desc,
   cudaStream_t cu_stream = onecat::detail::unwrap_stream(stream);
   if (desc->scoring_func == 0 && desc->e_score_bias == nullptr &&
       desc->num_experts <= 256 && desc->top_k <= 16) {
+    if (desc->scoring_func == 1 && desc->num_experts <= 128 && desc->top_k <= 32) {
     if (desc->logits_fp32) {
+      moe_router_topk_sigmoid_warp128_sm80_kernel<true><<<
+          static_cast<unsigned>(desc->num_tokens), 32, 0, cu_stream>>>(
+          desc->logits, static_cast<const float*>(desc->e_score_bias),
+          desc->out_expert_ids, desc->out_expert_weights, desc->num_tokens,
+          desc->num_experts, desc->top_k, desc->norm_topk_prob,
+          desc->routed_scaling_factor);
+    } else {
+      moe_router_topk_sigmoid_warp128_sm80_kernel<false><<<
+          static_cast<unsigned>(desc->num_tokens), 32, 0, cu_stream>>>(
+          desc->logits, static_cast<const float*>(desc->e_score_bias),
+          desc->out_expert_ids, desc->out_expert_weights, desc->num_tokens,
+          desc->num_experts, desc->top_k, desc->norm_topk_prob,
+          desc->routed_scaling_factor);
+    }
+    return check_kernel_launch("moe_router_topk_sigmoid_warp128_sm80");
+  }
+  if (desc->logits_fp32) {
       moe_router_topk_warp256_sm80_kernel<true><<<
           static_cast<unsigned>(desc->num_tokens), 32, 0, cu_stream>>>(
           desc->logits, desc->out_expert_ids, desc->out_expert_weights,
@@ -632,6 +1129,24 @@ extern "C" OnecatStatus onecat_moe_router_topk(const OnecatMoeRouterDesc* desc,
           desc->norm_topk_prob, desc->routed_scaling_factor);
     }
     return check_kernel_launch("moe_router_topk_warp256_sm80");
+  }
+  if (desc->scoring_func == 1 && desc->num_experts <= 128 && desc->top_k <= 32) {
+    if (desc->logits_fp32) {
+      moe_router_topk_sigmoid_warp128_sm80_kernel<true><<<
+          static_cast<unsigned>(desc->num_tokens), 32, 0, cu_stream>>>(
+          desc->logits, static_cast<const float*>(desc->e_score_bias),
+          desc->out_expert_ids, desc->out_expert_weights, desc->num_tokens,
+          desc->num_experts, desc->top_k, desc->norm_topk_prob,
+          desc->routed_scaling_factor);
+    } else {
+      moe_router_topk_sigmoid_warp128_sm80_kernel<false><<<
+          static_cast<unsigned>(desc->num_tokens), 32, 0, cu_stream>>>(
+          desc->logits, static_cast<const float*>(desc->e_score_bias),
+          desc->out_expert_ids, desc->out_expert_weights, desc->num_tokens,
+          desc->num_experts, desc->top_k, desc->norm_topk_prob,
+          desc->routed_scaling_factor);
+    }
+    return check_kernel_launch("moe_router_topk_sigmoid_warp128_sm80");
   }
   if (desc->logits_fp32) {
     moe_router_topk_sm80_kernel<true><<<
@@ -697,6 +1212,52 @@ extern "C" OnecatStatus onecat_moe_router_plan_shared_up(
                                       &d_ids);
   if (st != ONECAT_OK) return st;
 
+  // Fast fused 2-launch path for decode/verify M=2..32 (E<=256, K<=16, H%16==0):
+  // Launch 1: 96-CTA fused Router + Shared Gate+Up+SiLU TC (full A100 saturation)
+  // Launch 2: 1-CTA fused Softmax Top-K + CSR Plan (zero global d_ids round-trip!)
+  if (m >= 2 && m <= 32 && (H % 16) == 0 && (SI % 8) == 0) {
+    const int32_t r_tiles = ceil_div(E, 8);
+    const int32_t s_tiles = SI >> 3;
+    if (m <= 8) {
+      router_and_shared_up_tc_sm80_kernel<false><<<
+          static_cast<unsigned>(r_tiles + s_tiles), 256, 0, cu_stream>>>(
+          static_cast<const half*>(desc->x),
+          static_cast<const half*>(desc->rw_packed),
+          static_cast<const half*>(desc->sw_packed), d_logits,
+          static_cast<half*>(desc->shared_out), m, E, SI, H, r_tiles);
+    } else {
+      const dim3 fgrid(static_cast<unsigned>(r_tiles + s_tiles),
+                       static_cast<unsigned>(ceil_div(m, 16)));
+      router_and_shared_up_tc_sm80_kernel<true><<<fgrid, 256, 0, cu_stream>>>(
+          static_cast<const half*>(desc->x),
+          static_cast<const half*>(desc->rw_packed),
+          static_cast<const half*>(desc->sw_packed), d_logits,
+          static_cast<half*>(desc->shared_out), m, E, SI, H, r_tiles);
+    }
+    st = check_kernel_launch("router_and_shared_up_tc_sm80");
+    if (st != ONECAT_OK) return st;
+
+    if (m <= 8 && E <= 256 && K <= 16) {
+      moe_router_topk_and_csr_plan_m8_sm80_kernel<<<1, 256, 0, cu_stream>>>(
+          d_logits, desc->weights, desc->perm, desc->gids, desc->goff, m, E, K);
+      return check_kernel_launch("moe_router_topk_and_csr_plan_m8_sm80");
+    }
+    if (E <= 256 && K <= 16) {
+      moe_router_topk_warp256_sm80_kernel<true><<<static_cast<unsigned>(m), 32, 0,
+                                                  cu_stream>>>(
+          d_logits, d_ids, desc->weights, m, E, K, true, 1.0f);
+    } else {
+      moe_router_topk_sm80_kernel<true><<<static_cast<unsigned>(m), 128, 0,
+                                          cu_stream>>>(
+          d_logits, nullptr, d_ids, desc->weights, m, E, K, 0, true, 1.0f);
+    }
+    st = check_kernel_launch("moe_router_topk_sm80");
+    if (st != ONECAT_OK) return st;
+    moe_build_csr_plan_sm80_kernel<<<1, 256, 0, cu_stream>>>(
+        d_ids, desc->perm, desc->gids, desc->goff, m, E, K);
+    return check_kernel_launch("moe_build_csr_plan_sm80");
+  }
+
   // 1. Router logits = X @ RW^T (vectorized uint4 with 8-row weight reuse for all M!)
   if ((H % 8) == 0) {
     const dim3 rgrid(static_cast<unsigned>(E),
@@ -715,7 +1276,22 @@ extern "C" OnecatStatus onecat_moe_router_plan_shared_up(
   if (st != ONECAT_OK) return st;
 
   // 2. Shared expert gate+up+SiLU = silu(X @ SW_gate^T) * (X @ SW_up^T)
-  if ((H % 8) == 0) {
+  if (m >= 2 && (H % 16) == 0 && (SI % 8) == 0) {
+    if (m <= 8) {
+      const dim3 sgrid(static_cast<unsigned>(SI >> 3), 1u);
+      shared_gate_up_silu_tc_sm80_kernel<false><<<sgrid, 256, 0, cu_stream>>>(
+          static_cast<const half*>(desc->x),
+          static_cast<const half*>(desc->sw_packed),
+          static_cast<half*>(desc->shared_out), m, SI, H);
+    } else {
+      const dim3 sgrid(static_cast<unsigned>(SI >> 3),
+                       static_cast<unsigned>(ceil_div(m, 16)));
+      shared_gate_up_silu_tc_sm80_kernel<true><<<sgrid, 256, 0, cu_stream>>>(
+          static_cast<const half*>(desc->x),
+          static_cast<const half*>(desc->sw_packed),
+          static_cast<half*>(desc->shared_out), m, SI, H);
+    }
+  } else if ((H % 8) == 0) {
     const dim3 sgrid(static_cast<unsigned>(SI),
                      static_cast<unsigned>(ceil_div(m, 8)));
     shared_gate_up_silu_fp16_m8_sm80_kernel<<<sgrid, 128, 0, cu_stream>>>(

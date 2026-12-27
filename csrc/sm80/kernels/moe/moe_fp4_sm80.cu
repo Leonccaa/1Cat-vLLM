@@ -748,27 +748,51 @@ extern "C" OnecatStatus onecat_moe_skinny_nvfp4_w2(
   if (desc->workspace != nullptr &&
       desc->workspace_bytes >= need_ws && (desc->hidden_size % 32) == 0 &&
       (desc->inter_size % 64) == 0) {
-    const dim3 g1(static_cast<unsigned>(desc->hidden_size >> 5),
-                  static_cast<unsigned>(max_groups));
-    skinny_nvfp4_w2_slots_sm80_kernel<<<g1, 128, 0, cu_stream>>>(
-        static_cast<const half*>(desc->inter_slots),
-        static_cast<const uint2*>(desc->w2_qcodes),
-        static_cast<const uint8_t*>(desc->w2_qscales), desc->w2_gscales,
-        desc->w2_global_scale_host, desc->perm, desc->gids, desc->goff,
-        static_cast<half*>(desc->workspace), desc->hidden_size,
-        desc->inter_size, max_groups);
+    if (desc->num_tokens >= 3) {
+      const dim3 g1(static_cast<unsigned>(ceil_div(desc->hidden_size >> 5, 4)),
+                    static_cast<unsigned>(max_groups));
+      skinny_nvfp4_w2_4w_slots_sm80_kernel<<<g1, 128, 0, cu_stream>>>(
+          static_cast<const half*>(desc->inter_slots),
+          static_cast<const uint2*>(desc->w2_qcodes),
+          static_cast<const uint8_t*>(desc->w2_qscales), desc->w2_gscales,
+          desc->w2_global_scale_host, desc->perm, desc->gids, desc->goff,
+          static_cast<half*>(desc->workspace), desc->hidden_size,
+          desc->inter_size, max_groups);
+    } else {
+      const dim3 g1(static_cast<unsigned>(desc->hidden_size >> 5),
+                    static_cast<unsigned>(max_groups));
+      skinny_nvfp4_w2_slots_sm80_kernel<<<g1, 128, 0, cu_stream>>>(
+          static_cast<const half*>(desc->inter_slots),
+          static_cast<const uint2*>(desc->w2_qcodes),
+          static_cast<const uint8_t*>(desc->w2_qscales), desc->w2_gscales,
+          desc->w2_global_scale_host, desc->perm, desc->gids, desc->goff,
+          static_cast<half*>(desc->workspace), desc->hidden_size,
+          desc->inter_size, max_groups);
+    }
     OnecatStatus st = check_kernel_launch("skinny_nvfp4_w2_slots_sm80");
     if (st != ONECAT_OK) return st;
-    const dim3 g2(static_cast<unsigned>(desc->hidden_size >> 3),
-                  static_cast<unsigned>(ceil_div(desc->num_tokens, 8)));
-    skinny_nvfp4_w2_reduce_shared_sm80_kernel<<<g2, 128, 0, cu_stream>>>(
-        static_cast<const half*>(desc->workspace), desc->topk_weights,
-        static_cast<const half*>(desc->hidden_x),
-        static_cast<const half*>(desc->shared_act),
-        static_cast<const half*>(desc->shared_down_w),
-        static_cast<const half*>(desc->shared_gate_w),
-        static_cast<half*>(desc->output), desc->num_tokens, desc->hidden_size,
-        desc->inter_size, desc->top_k);
+    if (desc->num_tokens <= 8) {
+      const dim3 g2(static_cast<unsigned>(desc->hidden_size >> 3), 1u);
+      skinny_nvfp4_w2_reduce_shared_sm80_kernel<false><<<g2, 256, 0, cu_stream>>>(
+          static_cast<const half*>(desc->workspace), desc->topk_weights,
+          static_cast<const half*>(desc->hidden_x),
+          static_cast<const half*>(desc->shared_act),
+          static_cast<const half*>(desc->shared_down_w),
+          static_cast<const half*>(desc->shared_gate_w),
+          static_cast<half*>(desc->output), desc->num_tokens, desc->hidden_size,
+          desc->inter_size, desc->top_k);
+    } else {
+      const dim3 g2(static_cast<unsigned>(desc->hidden_size >> 3),
+                    static_cast<unsigned>(ceil_div(desc->num_tokens, 16)));
+      skinny_nvfp4_w2_reduce_shared_sm80_kernel<true><<<g2, 256, 0, cu_stream>>>(
+          static_cast<const half*>(desc->workspace), desc->topk_weights,
+          static_cast<const half*>(desc->hidden_x),
+          static_cast<const half*>(desc->shared_act),
+          static_cast<const half*>(desc->shared_down_w),
+          static_cast<const half*>(desc->shared_gate_w),
+          static_cast<half*>(desc->output), desc->num_tokens, desc->hidden_size,
+          desc->inter_size, desc->top_k);
+    }
     return check_kernel_launch("skinny_nvfp4_w2_reduce_shared_sm80");
   }
   const dim3 grid(static_cast<unsigned>(desc->hidden_size >> 5),
@@ -863,13 +887,24 @@ extern "C" OnecatStatus onecat_moe_nvfp4_grouped_forward(
       st = check_kernel_launch("moe_nvfp4_grouped_skinny_w13");
       if (st != ONECAT_OK) return st;
 
-      const dim3 g2s(static_cast<unsigned>(desc->hidden_size >> 5),
-                     static_cast<unsigned>(max_groups));
-      skinny_nvfp4_w2_slots_sm80_kernel<<<g2s, 128, 0, cu_stream>>>(
-          inter_buf, static_cast<const uint2*>(desc->w2_codes),
-          static_cast<const uint8_t*>(desc->w2_scales), desc->w2_gscales,
-          desc->w2_global_scale_host, perm, gids, goff, ws_slots,
-          desc->hidden_size, desc->intermediate_size, max_groups);
+      if (desc->num_tokens >= 3) {
+        const dim3 g2s(
+            static_cast<unsigned>(ceil_div(desc->hidden_size >> 5, 4)),
+            static_cast<unsigned>(max_groups));
+        skinny_nvfp4_w2_4w_slots_sm80_kernel<<<g2s, 128, 0, cu_stream>>>(
+            inter_buf, static_cast<const uint2*>(desc->w2_codes),
+            static_cast<const uint8_t*>(desc->w2_scales), desc->w2_gscales,
+            desc->w2_global_scale_host, perm, gids, goff, ws_slots,
+            desc->hidden_size, desc->intermediate_size, max_groups);
+      } else {
+        const dim3 g2s(static_cast<unsigned>(desc->hidden_size >> 5),
+                       static_cast<unsigned>(max_groups));
+        skinny_nvfp4_w2_slots_sm80_kernel<<<g2s, 128, 0, cu_stream>>>(
+            inter_buf, static_cast<const uint2*>(desc->w2_codes),
+            static_cast<const uint8_t*>(desc->w2_scales), desc->w2_gscales,
+            desc->w2_global_scale_host, perm, gids, goff, ws_slots,
+            desc->hidden_size, desc->intermediate_size, max_groups);
+      }
       st = check_kernel_launch("moe_nvfp4_grouped_skinny_w2_slots");
       if (st != ONECAT_OK) return st;
 
@@ -1263,4 +1298,64 @@ extern "C" OnecatStatus onecat_moe_mxfp4_qpn_latent_forward(
     cudaFree(inter_buf);
   }
   return st;
+}
+
+extern "C" OnecatStatus onecat_moe_mxfp4_qpngu_repack(
+    const OnecatMoeMxfp4QpnGuRepackDesc* desc, OnecatStream stream) {
+  (void)desc;
+  (void)stream;
+  onecat::detail::set_last_error(
+      "onecat_moe_mxfp4_qpngu_repack: unsupported on SM80 backend");
+  return ONECAT_ERR_UNSUPPORTED;
+}
+
+extern "C" OnecatStatus onecat_moe_fp8_qpn8gu_repack(
+    const OnecatMoeFp8Qpn8GuRepackDesc* desc, OnecatStream stream) {
+  (void)desc;
+  (void)stream;
+  onecat::detail::set_last_error(
+      "onecat_moe_fp8_qpn8gu_repack: unsupported on SM80 backend");
+  return ONECAT_ERR_UNSUPPORTED;
+}
+
+extern "C" OnecatStatus onecat_moe_router_sigmoid_topk_plan_fp16(
+    const OnecatMoeRouterCoopPlanDesc* desc, OnecatStream stream) {
+  (void)desc;
+  (void)stream;
+  onecat::detail::set_last_error(
+      "onecat_moe_router_sigmoid_topk_plan_fp16: unsupported on SM80 backend");
+  return ONECAT_ERR_UNSUPPORTED;
+}
+
+extern "C" OnecatStatus onecat_moe_mxfp4_qpngu_forward_f32(
+    OnecatSession sess, const OnecatMoeMxfp4QpnGuForwardDesc* desc,
+    OnecatStream stream) {
+  (void)sess;
+  (void)desc;
+  (void)stream;
+  onecat::detail::set_last_error(
+      "onecat_moe_mxfp4_qpngu_forward_f32: unsupported on SM80 backend");
+  return ONECAT_ERR_UNSUPPORTED;
+}
+
+extern "C" OnecatStatus onecat_moe_fp8_qpn8gu_shared_atom_f32(
+    OnecatSession sess, const OnecatMoeFp8Qpn8GuSharedDesc* desc,
+    OnecatStream stream) {
+  (void)sess;
+  (void)desc;
+  (void)stream;
+  onecat::detail::set_last_error(
+      "onecat_moe_fp8_qpn8gu_shared_atom_f32: unsupported on SM80 backend");
+  return ONECAT_ERR_UNSUPPORTED;
+}
+
+extern "C" OnecatStatus onecat_moe_f32_to_f16_zero(
+    float* moe_out_f32, void* out_f16, int32_t numel, OnecatStream stream) {
+  (void)moe_out_f32;
+  (void)out_f16;
+  (void)numel;
+  (void)stream;
+  onecat::detail::set_last_error(
+      "onecat_moe_f32_to_f16_zero: unsupported on SM80 backend");
+  return ONECAT_ERR_UNSUPPORTED;
 }

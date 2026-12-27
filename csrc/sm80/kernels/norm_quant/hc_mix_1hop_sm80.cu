@@ -446,6 +446,119 @@ __global__ __launch_bounds__(128, 6) void hc_up_mix_vec_sm80_kernel(
 }
 
 // ============================================================================
+// Split-K=8 TensorCore HC Down-SiLU-Inj for M = 2..8:
+// Grid: (ceil(260/8)=33, 8) = 264 CTAs (1 wave across 108 A100 SMs!), 128T.
+// Reads w_down ONCE (4.26 MB) and x_normed only 33x (8x less L2 traffic!).
+constexpr int kHcDownSplitK = 8;
+
+__global__ __launch_bounds__(128, 6) void hc_down_tc_splitk_m8_sm80_kernel(
+    const half* __restrict__ x_normed, const half* __restrict__ w_down,
+    const half* __restrict__ w_inj, float* __restrict__ d_part,
+    int32_t m_actual, int32_t total_cols, int32_t lora_dim, int32_t hc_count,
+    bool has_inj) {
+  __shared__ float s_red[4][32][2];
+  const int32_t total_n = lora_dim + (has_inj ? hc_count : 0);
+  const int32_t n0 = static_cast<int32_t>(blockIdx.x) * 8;
+  const int32_t sk = static_cast<int32_t>(blockIdx.y);
+  if (n0 >= total_n) return;
+
+  const int32_t tid = static_cast<int32_t>(threadIdx.x);
+  const int32_t warp = tid >> 5;
+  const int32_t lane = tid & 31;
+  const int32_t g = lane >> 2;
+  const int32_t t = lane & 3;
+  const bool r0_ok = (g < m_actual);
+  const int32_t w_idx = n0 + g;
+  const bool col_ok = (w_idx < total_n);
+
+  const half* x0 = r0_ok ? (x_normed + static_cast<size_t>(g) * total_cols) : nullptr;
+  const half* wr = nullptr;
+  if (col_ok) {
+    wr = (w_idx >= lora_dim)
+             ? (w_inj + static_cast<size_t>(w_idx - lora_dim) * total_cols)
+             : (w_down + static_cast<size_t>(w_idx) * total_cols);
+  }
+
+  const int32_t k_slice = total_cols / kHcDownSplitK;  // 1024 for 8192
+  const int32_t k_beg = sk * k_slice;
+  const int32_t k_end = k_beg + k_slice;
+  const int32_t ks0 = k_beg + warp * 16;
+
+  float c0 = 0.0f, c1 = 0.0f;
+  uint32_t b0_c = (col_ok && ks0 < k_end) ? __ldcs(reinterpret_cast<const uint32_t*>(wr + ks0 + 2 * t)) : 0u;
+  uint32_t b1_c = (col_ok && ks0 < k_end) ? __ldcs(reinterpret_cast<const uint32_t*>(wr + ks0 + 2 * t + 8)) : 0u;
+  for (int32_t ks = ks0; ks < k_end; ks += 64) {
+    const int32_t kn = ks + 64;
+    const uint32_t b0_n = (col_ok && kn < k_end) ? __ldcs(reinterpret_cast<const uint32_t*>(wr + kn + 2 * t)) : 0u;
+    const uint32_t b1_n = (col_ok && kn < k_end) ? __ldcs(reinterpret_cast<const uint32_t*>(wr + kn + 2 * t + 8)) : 0u;
+    const uint32_t a0 = r0_ok ? __ldg(reinterpret_cast<const uint32_t*>(x0 + ks + 2 * t)) : 0u;
+    const uint32_t a2 = r0_ok ? __ldg(reinterpret_cast<const uint32_t*>(x0 + ks + 2 * t + 8)) : 0u;
+    float t2 = 0.f, t3 = 0.f;
+    onecat::sm80::mma_m16n8k16_f16(c0, c1, t2, t3, a0, 0u, a2, 0u, b0_c, b1_c);
+    b0_c = b0_n; b1_c = b1_n;
+  }
+
+  s_red[warp][lane][0] = c0;
+  s_red[warp][lane][1] = c1;
+  __syncthreads();
+  if (warp == 0 && r0_ok) {
+    const int32_t col0 = n0 + 2 * t;
+    if (col0 < total_n) {
+      const float v0 = (s_red[0][lane][0] + s_red[1][lane][0]) +
+                       (s_red[2][lane][0] + s_red[3][lane][0]);
+      d_part[(static_cast<size_t>(sk) * total_n + col0) * 8u + g] = v0;
+    }
+    if (col0 + 1 < total_n) {
+      const float v1 = (s_red[0][lane][1] + s_red[1][lane][1]) +
+                       (s_red[2][lane][1] + s_red[3][lane][1]);
+      d_part[(static_cast<size_t>(sk) * total_n + col0 + 1) * 8u + g] = v1;
+    }
+  }
+}
+
+__global__ __launch_bounds__(64, 16) void hc_down_splitk_reduce_silu_m8_sm80_kernel(
+    const float* __restrict__ d_part, half* __restrict__ out_lora,
+    half* __restrict__ out_inj, int32_t m_actual, int32_t total_n,
+    int32_t lora_dim, int32_t hc_count) {
+  const int32_t row = static_cast<int32_t>(blockIdx.x);
+  if (row >= total_n) return;
+  const int32_t tid = static_cast<int32_t>(threadIdx.x);
+  const int32_t mi = tid >> 3;   // 0..7 token
+  const int32_t sk = tid & 7;    // 0..7 Split-K slice
+  float v = (mi < m_actual)
+                ? d_part[(static_cast<size_t>(sk) * total_n + row) * 8u + mi]
+                : 0.0f;
+  v += __shfl_xor_sync(0xffffffffu, v, 4);
+  v += __shfl_xor_sync(0xffffffffu, v, 2);
+  v += __shfl_xor_sync(0xffffffffu, v, 1);
+  if (sk == 0 && mi < m_actual) {
+    if (row >= lora_dim) {
+      out_inj[static_cast<size_t>(mi) * hc_count + (row - lora_dim)] =
+          __float2half_rn(v);
+    } else {
+      const float scaled =
+          __half2float(__float2half_rn(v)) * (1.0f / static_cast<float>(hc_count));
+      out_lora[static_cast<size_t>(mi) * lora_dim + row] =
+          __float2half_rn(silu_f32(scaled));
+    }
+  }
+}
+
+// Per-device static Split-K partial buffer (68 KB, pre-allocated at weight pack!)
+float* g_hc_splitk_buf[8] = {nullptr};
+
+float* ensure_hc_splitk_buf(int dev) {
+  if (dev < 0 || dev >= 8) dev = 0;
+  if (g_hc_splitk_buf[dev] == nullptr) {
+    float* ptr = nullptr;
+    if (cudaMalloc(&ptr, static_cast<size_t>(kHcDownSplitK) * 264u * 8u * sizeof(float)) == cudaSuccess) {
+      g_hc_splitk_buf[dev] = ptr;
+    }
+  }
+  return g_hc_splitk_buf[dev];
+}
+
+// ============================================================================
 template <bool kM16>
 __global__ __launch_bounds__(128, 8) void hc_up_mix_tc16_sm80_kernel(
     const half* __restrict__ lora, const half* __restrict__ w_up,
@@ -467,14 +580,18 @@ __global__ __launch_bounds__(128, 8) void hc_up_mix_tc16_sm80_kernel(
       w_up + (static_cast<size_t>(br) * hidden_size + (nt << 3) + g) * lora_dim;
 
   float c0 = 0.0f, c1 = 0.0f, c2 = 0.0f, c3 = 0.0f;
+  uint32_t b0_c = (0 < lora_dim) ? __ldcs(reinterpret_cast<const uint32_t*>(w_row + t * 2)) : 0u;
+  uint32_t b1_c = (0 < lora_dim) ? __ldcs(reinterpret_cast<const uint32_t*>(w_row + t * 2 + 8)) : 0u;
   for (int32_t ks = 0; ks < lora_dim; ks += 16) {
+    const int32_t kn = ks + 16;
+    const uint32_t b0_n = (kn < lora_dim) ? __ldcs(reinterpret_cast<const uint32_t*>(w_row + kn + t * 2)) : 0u;
+    const uint32_t b1_n = (kn < lora_dim) ? __ldcs(reinterpret_cast<const uint32_t*>(w_row + kn + t * 2 + 8)) : 0u;
     const uint32_t a0 = r0_ok ? __ldg(reinterpret_cast<const uint32_t*>(a_r0 + ks + t * 2)) : 0u;
     const uint32_t a1 = r1_ok ? __ldg(reinterpret_cast<const uint32_t*>(a_r1 + ks + t * 2)) : 0u;
     const uint32_t a2 = r0_ok ? __ldg(reinterpret_cast<const uint32_t*>(a_r0 + ks + t * 2 + 8)) : 0u;
     const uint32_t a3 = r1_ok ? __ldg(reinterpret_cast<const uint32_t*>(a_r1 + ks + t * 2 + 8)) : 0u;
-    const uint32_t b0 = __ldcs(reinterpret_cast<const uint32_t*>(w_row + ks + t * 2));
-    const uint32_t b1 = __ldcs(reinterpret_cast<const uint32_t*>(w_row + ks + t * 2 + 8));
-    onecat::sm80::mma_m16n8k16_f16(c0, c1, c2, c3, a0, a1, a2, a3, b0, b1);
+    onecat::sm80::mma_m16n8k16_f16(c0, c1, c2, c3, a0, a1, a2, a3, b0_c, b1_c);
+    b0_c = b0_n; b1_c = b1_n;
   }
 
   float v0 = 0.0f, v1 = 0.0f;
@@ -935,7 +1052,8 @@ extern "C" OnecatStatus onecat_hc_down_silu_inj(
     void* out_inj, int32_t num_tokens, OnecatStream stream) {
   if (num_tokens < 0) return ONECAT_ERR_INVALID_ARG;
   if (num_tokens == 0) return ONECAT_OK;
-  onecat::detail::ScopedDevice dg(onecat::detail::unwrap_stream_device(stream));
+  const int dev = onecat::detail::unwrap_stream_device(stream);
+  onecat::detail::ScopedDevice dg(dev);
   if (dg.err != cudaSuccess) return onecat::detail::check_cuda(dg.err, "hcd");
   const bool has_inj = (w_inj != nullptr && out_inj != nullptr);
   cudaStream_t cu_stream = onecat::detail::unwrap_stream(stream);
@@ -948,6 +1066,24 @@ extern "C" OnecatStatus onecat_hc_down_silu_inj(
         static_cast<const half*>(w_inj), static_cast<half*>(out_lora),
         static_cast<half*>(out_inj), num_tokens, 8192, 256, 4, has_inj);
     return check_kernel_launch("hc_down_silu_inj_prefill_sm80");
+  }
+  if (num_tokens >= 2) {
+    if (float* d_part = ensure_hc_splitk_buf(dev)) {
+      const int32_t total_n = 256 + (has_inj ? 4 : 0);
+      const dim3 g1(static_cast<unsigned>(ceil_div(total_n, 8)),
+                    static_cast<unsigned>(kHcDownSplitK));
+      hc_down_tc_splitk_m8_sm80_kernel<<<g1, 128, 0, cu_stream>>>(
+          static_cast<const half*>(x_normed), static_cast<const half*>(w_down),
+          static_cast<const half*>(w_inj), d_part, num_tokens, 8192, 256, 4,
+          has_inj);
+      OnecatStatus st = check_kernel_launch("hc_down_tc_splitk_m8_sm80");
+      if (st != ONECAT_OK) return st;
+      hc_down_splitk_reduce_silu_m8_sm80_kernel<<<
+          static_cast<unsigned>(total_n), 64, 0, cu_stream>>>(
+          d_part, static_cast<half*>(out_lora), static_cast<half*>(out_inj),
+          num_tokens, total_n, 256, 4);
+      return check_kernel_launch("hc_down_splitk_reduce_silu_m8_sm80");
+    }
   }
   const unsigned rows = static_cast<unsigned>(256 + (has_inj ? 4 : 0));
   for (int32_t m0 = 0; m0 < num_tokens; m0 += 8) {
@@ -981,7 +1117,7 @@ extern "C" OnecatStatus onecat_hc_up_mix(const void* lora, const void* w_up,
   onecat::detail::ScopedDevice dg(onecat::detail::unwrap_stream_device(stream));
   if (dg.err != cudaSuccess) return onecat::detail::check_cuda(dg.err, "hcu");
   cudaStream_t cu_stream = onecat::detail::unwrap_stream(stream);
-  if (num_tokens > 32) {
+  if (num_tokens > 16) {
     const dim3 grid(64u, static_cast<unsigned>(ceil_div(num_tokens, 64)));
     hc_up_mix_prefill_sm80_kernel<<<grid, 256, 0, cu_stream>>>(
         static_cast<const half*>(lora), static_cast<const half*>(w_up),
@@ -1016,9 +1152,12 @@ extern "C" OnecatStatus onecat_hc_pack_m8_weights(
     const void* w_down, const void* w_inj, void* dst_down_packed,
     const void* w_up, void* dst_up_packed, OnecatStream stream) {
   // Identity row-major copy (exact same byte sizes: down+inj = (256+4)*8192*2,
-  // up = 8192*256*2) so m8_packed kernels read directly!
-  onecat::detail::ScopedDevice dg(onecat::detail::unwrap_stream_device(stream));
+  // up = 8192*256*2) so m8_packed kernels read directly; pre-allocates 68 KB
+  // Split-K scratch so CUDA graph capture sees zero cudaMalloc!
+  const int dev = onecat::detail::unwrap_stream_device(stream);
+  onecat::detail::ScopedDevice dg(dev);
   if (dg.err != cudaSuccess) return onecat::detail::check_cuda(dg.err, "hcp");
+  (void)ensure_hc_splitk_buf(dev);
   cudaStream_t cu = onecat::detail::unwrap_stream(stream);
   if (w_down && dst_down_packed) {
     const size_t wd_bytes = 256u * 8192u * sizeof(half);

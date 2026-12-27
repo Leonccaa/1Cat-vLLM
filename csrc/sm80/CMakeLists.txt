@@ -59,8 +59,10 @@ file(GLOB ONECAT_COMM_SRCS CONFIGURE_DEPENDS
 file(GLOB_RECURSE ONECAT_CORE_KERNEL_SRCS CONFIGURE_DEPENDS
   "${ONECAT_CORE_DIR}/kernels/*.cu"
 )
-# SM80 provides its own native vectorized + Grouped TC softcap MoE backend.
+# SM80 provides its own native vectorized + Grouped TC softcap MoE and
+# native BF16 TensorCore / vectorized dense MoE backends.
 list(FILTER ONECAT_CORE_KERNEL_SRCS EXCLUDE REGEX "moe_softcap_swiglu\\.cu$")
+list(FILTER ONECAT_CORE_KERNEL_SRCS EXCLUDE REGEX "bf16_linear\\.cu$")
 file(GLOB_RECURSE ONECAT_SM80_KERNEL_SRCS CONFIGURE_DEPENDS
   "${CMAKE_CURRENT_SOURCE_DIR}/kernels/*.cu"
   "${CMAKE_CURRENT_SOURCE_DIR}/kernels/*.cpp"
@@ -91,6 +93,7 @@ target_include_directories(1cat_sm80
 )
 
 # Strict numerical accuracy: NEVER enable --use_fast_math globally.
+target_compile_definitions(1cat_sm80 PRIVATE ONECAT_SM80_BACKEND=1)
 target_compile_options(1cat_sm80 PRIVATE
   $<$<COMPILE_LANGUAGE:CXX>:-O3 -fPIC -Wall -Wextra -Wno-unused-parameter>
   $<$<COMPILE_LANGUAGE:CUDA>:-O3 -Wno-deprecated-gpu-targets -Xcompiler=-fPIC --expt-relaxed-constexpr>
