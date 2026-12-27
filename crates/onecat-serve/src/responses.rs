@@ -31,8 +31,9 @@ use self::responses_store::{
 use crate::ServeState;
 use crate::chat_template::{RenderOptions, validate_tool_result_references_with_mode};
 use crate::grammar::{
-    JsonSchemaCompiler, ResponseFormat, ToolChoice, ToolGrammarOptions, compile_tool_grammar,
-    parse_openai_tool_choice, resolve_active_mask_constraint, validate_json_response,
+    JsonSchemaCompiler, ResponseFormat, ToolChoice, ToolGrammarOptions,
+    compile_tool_grammar_with_response, parse_openai_tool_choice, resolve_active_mask_constraint,
+    validate_json_response,
 };
 use crate::lora_api::resolve_requested_lora;
 use crate::metrics::{ActiveRequestGuard, EndpointKind};
@@ -443,9 +444,10 @@ pub async fn responses_handler(
             c
         }
     });
-    let tool_constraint = match compile_tool_grammar(
+    let tool_constraint = match compile_tool_grammar_with_response(
         tools_slice,
         &tool_choice,
+        constraint.as_ref(),
         ToolGrammarOptions {
             family: state.parser_family,
             parallel_tool_calls,
@@ -667,7 +669,9 @@ pub async fn responses_handler(
         && constraint
             .as_ref()
             .is_some_and(|c| c.is_strict() && validate_json_response(c, &parsed.content).is_err());
-    if let Some(ref c) = constraint {
+    if parsed.tool_calls.is_empty()
+        && let Some(ref c) = constraint
+    {
         finalize_structured_content(
             c,
             &mut parsed.content,

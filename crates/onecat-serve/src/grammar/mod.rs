@@ -34,7 +34,10 @@ use tokenizers::Tokenizer;
 use crate::parsers::ParserFamily;
 use runtime::MatcherRuntime;
 
-pub use self::compiler::{JsonSchemaCompiler, StructuredConstraint, validate_json_response};
+pub use self::compiler::{
+    JsonSchemaCompiler, StructuredConstraint, compile_tool_grammar_with_response,
+    validate_json_response,
+};
 pub use self::single_tool_mask::SingleToolStopMask;
 pub use self::tool_grammar::{
     ToolChoice, ToolDefinition, ToolGrammarOptions, build_tool_lark, compile_tool_grammar,

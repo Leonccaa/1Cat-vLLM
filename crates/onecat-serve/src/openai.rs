@@ -370,7 +370,9 @@ pub async fn chat_completions_handler(
                 .map(|ids| ids.len())
                 .unwrap_or(0);
         }
-        if let Some(ref c) = constraint {
+        if parsed.tool_calls.is_empty()
+            && let Some(ref c) = constraint
+        {
             finalize_structured_content(
                 c,
                 &mut parsed.content,
