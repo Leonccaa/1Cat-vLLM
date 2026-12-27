@@ -250,33 +250,11 @@ static_assert(sizeof(Flash2CtaDecodeSmem<1, ONECAT_KV_FP8_E4M3>) <= 32768u &&
                   sizeof(Flash2CtaDecodeSmem<2, ONECAT_KV_FP8_E4M3>) <= 32768u,
               "FP8 SMEM must keep 3 CTAs/SM (RT=1,2)");
 
-__device__ __forceinline__ void pv_2cta_rescale_only(MmaTile8x32& o, int32_t rt,
-                                                     const float* row_scale,
-                                                     int32_t lane) {
-  const int32_t r0 = rt * 8 + ((lane & 16) ? 4 : 0) + (lane & 1);
-  const float s0 = row_scale[r0];
-  const float s1 = row_scale[r0 + 2];
-  if (s0 != 1.0f || s1 != 1.0f) {
-    o.scale_rows(s0, s1);
-  }
-}
-
-template <int32_t kPStride, bool kPSwizzle>
-__device__ __forceinline__ void pv_2cta_mma_step(MmaTile8x32& o,
-                                                 uint32_t p_nz_mask, int32_t rt,
-                                                 const __half* s_p,
-                                                 int32_t a_row, int32_t g,
-                                                 uint2 vh) {
-  if ((p_nz_mask & (1u << rt)) != 0u) {
-    const int32_t pg = kPSwizzle ? (g ^ a_row) : g;
-    const uint2 pa =
-        *reinterpret_cast<const uint2*>(s_p + (rt * 8 + a_row) * kPStride +
-                                        (pg << 2));
-    o.mma_rr(pa.x, pa.y, vh.x, vh.y);
-  }
-}
-
-template <int kRowTiles, OnecatKvCodec kCodec, bool kFastBlk16 = false>
+// kOffGridTiles: a window start can put tiles off the block grid (block_size
+// >= 16). Such a tile is resolved key by key, which loads its scales at once;
+// the deferred pass would overwrite them from entries it has not waited for.
+template <int kRowTiles, OnecatKvCodec kCodec, bool kFastBlk16 = false,
+          bool kOffGridTiles = false>
 __global__ __launch_bounds__(256, 3) void
 flash_v100_paged_gqa_decode_2cta_kernel(
     const __half* __restrict__ q, const void* __restrict__ k_cache,
@@ -512,7 +490,12 @@ flash_v100_paged_gqa_decode_2cta_kernel(
           valid_t ? (__ldg(v_scales + sh_t) * 256.0f) : 0.0f;
     }
   };
+  // The last resolved tile has its scales: the deferred pass must not run.
+  bool scales_loaded = false;
   auto write_scales_deferred = [&](int32_t meta_slot) {
+    if constexpr (kOffGridTiles) {
+      if (scales_loaded) return;
+    }
     if ((kFastBlk16 || block_size_shift >= 4) && tid < kBN) {
       const bool valid_t = (smem.valid[meta_slot][tid] != 0u);
       const int64_t sh_t = smem.next_sh[tid];
@@ -533,6 +516,7 @@ flash_v100_paged_gqa_decode_2cta_kernel(
   auto resolve_tile_and_meta = [&](int32_t tile_base, int32_t meta_slot,
                                    bool store_next_sh, bool& out_valid,
                                    int64_t& out_sh, bool load_scales = true) {
+    if constexpr (kOffGridTiles) scales_loaded = false;
     if constexpr (kFastBlk16) {
       const int32_t lblk0 = tile_base >> 4;
       const int32_t pblk0 =
@@ -639,6 +623,7 @@ flash_v100_paged_gqa_decode_2cta_kernel(
       write_meta_slot(meta_slot, ld_tok, out_valid, out_sh, store_next_sh,
                       true);
     }
+    if constexpr (kOffGridTiles) scales_loaded = true;
   };
 
   auto run_qkt = [&]() {
@@ -1352,6 +1337,11 @@ OnecatStatus launch_paged_gqa_decode_2cta_impl(const OnecatPagedAttnDesc* desc,
                          cudaFuncAttributePreferredSharedMemoryCarveout, 100);
     cudaFuncSetAttribute(flash_v100_paged_gqa_decode_2cta_kernel<2, kCodec>,
                          cudaFuncAttributePreferredSharedMemoryCarveout, 100);
+    if constexpr (kCodec != ONECAT_KV_FP16) {
+      cudaFuncSetAttribute(
+          flash_v100_paged_gqa_decode_2cta_kernel<1, kCodec, false, true>,
+          cudaFuncAttributePreferredSharedMemoryCarveout, 100);
+    }
     if constexpr (kCodec == ONECAT_KV_INT8_PER_TOKEN_HEAD) {
       cudaFuncSetAttribute(
           flash_v100_paged_gqa_decode_2cta_kernel<1, kCodec, true>,
@@ -1426,8 +1416,8 @@ OnecatStatus launch_paged_gqa_decode_2cta_impl(const OnecatPagedAttnDesc* desc,
         desc, gate, partial_o, partial_lse, grid, block_size_shift, num_splits,
         cu_stream);
   } else {
-    auto launch_rt = [&]<int kRT, bool kFB16 = false>() {
-      flash_v100_paged_gqa_decode_2cta_kernel<kRT, kCodec, kFB16>
+    auto launch_rt = [&]<int kRT, bool kFB16 = false, bool kOffGrid = false>() {
+      flash_v100_paged_gqa_decode_2cta_kernel<kRT, kCodec, kFB16, kOffGrid>
           <<<grid, 256, 0, cu_stream>>>(
               static_cast<const __half*>(desc->q), desc->k_cache, desc->v_cache,
               static_cast<const float*>(desc->k_scales),
@@ -1438,7 +1428,12 @@ OnecatStatus launch_paged_gqa_decode_2cta_impl(const OnecatPagedAttnDesc* desc,
               desc->block_size, block_size_shift, desc->sliding_window,
               desc->softmax_scale, desc->is_causal, num_splits);
     };
-    if (gqa_bm == 8) {
+    // FP16 has no scales and keeps the plain instance.
+    const bool off_grid_tiles =
+        desc->sliding_window > 0 && block_size_shift >= 4;
+    if (gqa_bm == 8 && off_grid_tiles) {
+      launch_rt.template operator()<1, false, kCodec != ONECAT_KV_FP16>();
+    } else if (gqa_bm == 8) {
       if constexpr (kCodec == ONECAT_KV_INT8_PER_TOKEN_HEAD) {
         if (block_size_shift == 4 && desc->sliding_window == 0 &&
             desc->is_causal && desc->num_kv_heads == 1 && desc->max_q_len == 1) {
