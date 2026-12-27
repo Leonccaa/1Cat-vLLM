@@ -95,6 +95,17 @@ pub enum OnecatQuantLayout {
 }
 
 #[repr(C)]
+#[derive(Debug, Copy, Clone, PartialEq, Eq, Hash)]
+pub enum OnecatCommTransport {
+    ONECAT_COMM_TRANSPORT_SINGLE_GPU = 0,
+    ONECAT_COMM_TRANSPORT_NVLINK_MESH = 1,
+    ONECAT_COMM_TRANSPORT_NVLINK_DUAL_ISLAND = 2,
+    ONECAT_COMM_TRANSPORT_PCIE_DIRECT_P2P = 3,
+    ONECAT_COMM_TRANSPORT_PCIE_HOST_MAPPED = 4,
+    ONECAT_COMM_TRANSPORT_NCCL = 5,
+}
+
+#[repr(C)]
 #[derive(Debug, Copy, Clone, PartialEq, Eq, Hash, Default)]
 pub enum OnecatMoeActivation {
     #[default]
@@ -6470,6 +6481,7 @@ crate::onecat_ffi_dispatch! {
     pub fn onecat_comm_rank(comm: OnecatComm) -> i32;
     pub fn onecat_comm_world_size(comm: OnecatComm) -> i32;
     pub fn onecat_comm_has_nvlink_p2p(comm: OnecatComm) -> bool;
+    pub fn onecat_comm_transport(comm: OnecatComm) -> OnecatCommTransport;
     pub fn onecat_comm_set_copy_path(comm: OnecatComm, enabled: bool) -> OnecatStatus;
     pub fn onecat_comm_all_reduce(
         comm: OnecatComm,
@@ -6589,6 +6601,14 @@ crate::onecat_ffi_dispatch! {
     pub fn onecat_comm_top1x_argmax(
         comm: OnecatComm,
         local_packed: *const c_void,
+        out_ids: *mut i32,
+        num_rows: i32,
+        stream: OnecatStream,
+    ) -> OnecatStatus;
+    pub fn onecat_comm_top1x_argmax_split(
+        comm: OnecatComm,
+        local_vals: *const f32,
+        local_ids: *const i32,
         out_ids: *mut i32,
         num_rows: i32,
         stream: OnecatStream,

@@ -262,6 +262,7 @@ OnecatStatus onecat_comm_create(OnecatSession sess, int32_t rank,
 
   if (world_size == 1) {
     impl->backend = onecat::comm::CommBackend::SINGLE_GPU;
+    impl->transport = ONECAT_COMM_TRANSPORT_SINGLE_GPU;
     impl->has_nvlink_p2p = false;
     *out_comm = impl.release();
     return ONECAT_OK;
@@ -308,6 +309,7 @@ OnecatStatus onecat_comm_create(OnecatSession sess, int32_t rank,
   // `has_nvlink_p2p` gates direct-P2P kernel paths that require `CommBackend::LOCAL_P2P`
   // (`p2p_group != nullptr`), so an NCCL communicator must always report `false`.
   impl->backend = onecat::comm::CommBackend::NCCL;
+  impl->transport = ONECAT_COMM_TRANSPORT_NCCL;
   impl->nccl_comm = nccl_handle;
   impl->nccl_barrier_buf = barrier_buf;
   impl->has_nvlink_p2p = false;
@@ -325,6 +327,10 @@ int32_t onecat_comm_world_size(OnecatComm comm) {
 
 bool onecat_comm_has_nvlink_p2p(OnecatComm comm) {
   return comm ? comm->has_nvlink_p2p : false;
+}
+
+OnecatCommTransport onecat_comm_transport(OnecatComm comm) {
+  return comm ? comm->transport : ONECAT_COMM_TRANSPORT_SINGLE_GPU;
 }
 
 OnecatStatus onecat_comm_all_reduce(OnecatComm comm, const void* send_buf,
@@ -697,6 +703,12 @@ OnecatStatus onecat_comm_all_reduce_rms_norm_fp16(
 
   if (desc->recv_only) {
     return onecat_comm_1stage_push_rms_norm_fp16(comm, desc, stream);
+  }
+  if (desc->k16_output != nullptr) {
+    onecat::detail::set_last_error(
+        "onecat_comm_all_reduce_rms_norm_fp16: k16_output is unsupported when "
+        "recv_only=false");
+    return ONECAT_ERR_UNSUPPORTED;
   }
 
   if (comm->backend == onecat::comm::CommBackend::LOCAL_P2P) {

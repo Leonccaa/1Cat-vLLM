@@ -1027,6 +1027,11 @@ impl Comm {
         unsafe { ffi::onecat_comm_has_nvlink_p2p(self.raw) }
     }
 
+    #[inline]
+    pub fn transport(&self) -> ffi::OnecatCommTransport {
+        unsafe { ffi::onecat_comm_transport(self.raw) }
+    }
+
     /// Returns `true` when this communicator was created via local P2P (NVLink, direct PCIe P2P,
     /// or SM70 host-mapped zero-copy PCIe LL), where on-device `all_gather`/`broadcast` kernels
     /// are CUDA-Graph capture safe without host barriers.

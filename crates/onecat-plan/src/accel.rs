@@ -690,13 +690,13 @@ fn resolve_lm_head_top1(
             ),
         )
     } else if ctx.vocab_sharded || config.tp_size == 1 {
-        let reason = if config.tp_size == 1 {
+        let tp = config.tp_size;
+        let reason = if tp == 1 {
             "single-GPU device argmax over local logits".to_string()
+        } else if ctx.is_native && matches!(tp, 2 | 4) {
+            format!("TP{tp} 1-RTT PCIe top1x argmax (fenced local P2P/host-mapped)")
         } else {
-            format!(
-                "TP{} local_argmax + AllGather + reduce_local_argmax (no TP2/4 NVLink P2P-LL)",
-                config.tp_size
-            )
+            format!("TP{tp} local_argmax + AllGather + reduce_local_argmax")
         };
         AccelDecision::active(LmHeadTop1Policy::DeviceArgmax, reason)
     } else {
@@ -727,7 +727,7 @@ fn resolve_comm(
     if !ctx.nvlink_full_mesh {
         if ctx.is_native {
             let msg = format!(
-                "{a} PCIe TP{tp} LL collectives (NVLink absent; probe direct P2P or host mapping)"
+                "{a} PCIe TP{tp} unified collectives (direct P2P DMA or host mapping Copy-Engine + fused M<=128)"
             );
             return AccelDecision::active(CommAccelPolicy::PcieLl, msg);
         }

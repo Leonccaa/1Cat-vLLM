@@ -752,8 +752,9 @@ OnecatStatus p2p_all_reduce(OnecatComm comm, const void* send_buf,
       p2p_copy_path_route(comm, count * dtype_element_bytes(dtype), stream, &copy_path);
   if (route != ONECAT_OK) return route;
   if (copy_path) {
-    return p2p_all_reduce_host_copy(comm, send_buf, recv_buf, count, dtype,
-                                    stream);
+    return g.host_mapped
+               ? p2p_all_reduce_host_copy(comm, send_buf, recv_buf, count, dtype, stream)
+               : p2p_all_reduce_peer_dma(comm, send_buf, recv_buf, count, dtype, stream);
   }
 
   cudaStream_t cu_stream = detail::unwrap_stream(stream);
@@ -771,8 +772,9 @@ OnecatStatus p2p_all_reduce(OnecatComm comm, const void* send_buf,
   const size_t total_bytes =
       count * ((dtype == ONECAT_DTYPE_FP16) ? sizeof(__half) : sizeof(float));
 
-  if (g.all_p2p && (W == 2 || W == 4) && ptrs_vec16 && (total_bytes & 15u) == 0u &&
-      (total_bytes >> 4) <= kLlArMaxPayloadU4 && stream_sms * 4 >= kLlArBlocks) {
+  if (comm->has_nvlink_p2p && g.all_p2p && (W == 2 || W == 4) && ptrs_vec16 &&
+      (total_bytes & 15u) == 0u && (total_bytes >> 4) <= kLlArMaxPayloadU4 &&
+      stream_sms * 4 >= kLlArBlocks) {
     const int npack = static_cast<int>(total_bytes >> 4);
     const auto* in_v = static_cast<const uint4*>(send_buf);
     auto* out_v = static_cast<uint4*>(recv_buf);
@@ -874,7 +876,7 @@ OnecatStatus p2p_all_gather(OnecatComm comm, const void* send_buf,
     const P2PDevTable* tbl = g.dev_tables[self];
     const auto* sb = static_cast<const uint8_t*>(send_buf);
     auto* rb = static_cast<uint8_t*>(recv_buf);
-    if (g.all_p2p && (W == 2 || W == 4) &&
+    if (comm->has_nvlink_p2p && g.all_p2p && (W == 2 || W == 4) &&
         (dtype == ONECAT_DTYPE_FP16 || dtype == ONECAT_DTYPE_FP32) &&
         ptrs_a16 && (slice_bytes & 15u) == 0u &&
         (slice_bytes >> 4) <= kLlArMaxPayloadU4 &&
@@ -889,8 +891,9 @@ OnecatStatus p2p_all_gather(OnecatComm comm, const void* send_buf,
       ONECAT_CUDA_CHECK(cudaGetLastError());
       return ONECAT_OK;
     }
-    if ((W == 2 || W == 4) && slice_bytes >= 8u && (slice_bytes & 7u) == 0u &&
-        (slice_bytes >> 3) <= kAgLlChanU4 && stream_sms * 4 >= kAgLlBlocks) {
+    if (comm->has_nvlink_p2p && (W == 2 || W == 4) && slice_bytes >= 8u &&
+        (slice_bytes & 7u) == 0u && (slice_bytes >> 3) <= kAgLlChanU4 &&
+        stream_sms * 4 >= kAgLlBlocks) {
       if (W == 4) p2p_allgather_ll_kernel<4><<<kAgLlBlocks, kAgLlThreads, 0, cu_stream>>>(tbl, sb, rb, slice_bytes, self);
       else p2p_allgather_ll_kernel<2><<<kAgLlBlocks, kAgLlThreads, 0, cu_stream>>>(tbl, sb, rb, slice_bytes, self);
       ONECAT_CUDA_CHECK(cudaGetLastError());

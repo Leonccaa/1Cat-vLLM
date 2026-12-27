@@ -475,6 +475,28 @@ pub fn top1x_argmax(
 }
 
 #[inline]
+pub fn top1x_argmax_split(
+    comm: &Comm,
+    local_vals: DevicePtr,
+    local_ids: DevicePtr,
+    out_ids: DeviceMutPtr,
+    num_rows: i32,
+    stream: OnecatStream,
+) -> Result<()> {
+    check(unsafe {
+        ffi::onecat_comm_top1x_argmax_split(
+            comm.raw(),
+            local_vals.as_typed_ptr::<f32>(),
+            local_ids.as_typed_ptr::<i32>(),
+            out_ids.as_typed_mut_ptr::<i32>(),
+            num_rows,
+            stream,
+        )
+    })?;
+    Ok(())
+}
+
+#[inline]
 pub fn p2p_ll_top1x(
     handle: &P2pLlHandle,
     local_vals_or_packed: DevicePtr,

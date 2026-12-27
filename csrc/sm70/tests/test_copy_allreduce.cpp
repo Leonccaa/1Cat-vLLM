@@ -509,45 +509,298 @@ bool test_stream_slots_and_failures() {
   return true;
 }
 
-// An all-reduce whose staging does not fit the card fails with ONECAT_ERR_OOM on every rank, and
-// the group goes on with calls that fit.
-bool test_too_large_for_the_staging() {
+// Verifies transport query reports PCIE_HOST_MAPPED and copy path is enabled by default.
+bool test_default_enabled_and_transport() {
   Group g;
-  if (!g.create() || !g.set_copy_path(true)) return false;
-  OnecatDeviceInfo info[kRanks] = {};
-  size_t big_bytes = SIZE_MAX;
+  if (!g.create()) return false;
   for (int32_t r = 0; r < kRanks; ++r) {
-    EXPECT_OK(onecat_device_query(r, &info[r]));
-    big_bytes = std::min<size_t>(big_bytes, info[r].free_vram_bytes / 5u * 3u);
+    EXPECT(onecat_comm_transport(g.comm[r]) == ONECAT_COMM_TRANSPORT_PCIE_HOST_MAPPED,
+           "ONECAT_DISABLE_NVLINK=1 local P2P group must report PCIE_HOST_MAPPED");
+    EXPECT(!onecat_comm_has_nvlink_p2p(g.comm[r]), "host-mapped comm must report has_nvlink_p2p=false");
   }
-  // The staging holds kRanks copies, more than is left beside the input.
-  RankBuf big[kRanks];
-  EXPECT(alloc_bufs(g, big, ONECAT_DTYPE_FP16, big_bytes / 2u), "allocation of the input failed");
-  std::atomic<int> oom{0};
-  (void)run_ranks([&](int32_t r) {
-    const OnecatStatus st = onecat_comm_all_reduce(g.comm[r], big[r].dev, big[r].dev, big[r].count,
-                                                   ONECAT_DTYPE_FP16, g.compute[r]);
-    if (st == ONECAT_ERR_OOM &&
-        std::string(onecat_last_error()).find("cudaMalloc(stage)") != std::string::npos) {
-      oom.fetch_add(1);
-    }
-    return true;
-  });
-  free_bufs(g, big);
-  EXPECT(oom.load() == kRanks, "staging that does not fit must be ONECAT_ERR_OOM on every rank");
   RankBuf bufs[kRanks];
   EXPECT(alloc_bufs(g, bufs, ONECAT_DTYPE_FP16, kFp16Count), "allocation failed");
-  EXPECT(run_ranks([&](int32_t r) {
-           return fill(r, bufs[r], 7, g.compute[r]) &&
-                  onecat_comm_all_reduce(g.comm[r], bufs[r].dev, bufs[r].dev, kFp16Count,
-                                         ONECAT_DTYPE_FP16, g.compute[r]) == ONECAT_OK &&
-                  matches_reference(r, bufs[r], 7, g.compute[r], "after OOM");
-         }),
-         "a call that fits must succeed after the failed one");
+  bool takes = false;
+  if (!copy_path_takes(g, bufs, takes)) return false;
+  EXPECT(takes, "host-mapped PCIe copy path must be enabled by default");
   free_bufs(g, bufs);
   g.destroy();
-  std::printf("  [ok] staging of %.1f GiB per rank refused with ONECAT_ERR_OOM, group goes on\n",
-              static_cast<double>(big_bytes) * kRanks / (1024.0 * 1024.0 * 1024.0));
+  std::printf("  [ok] PCIE_HOST_MAPPED transport reported and copy path enabled by default\n");
+  return true;
+}
+
+// Host-reduce ring path allocates 0 B GPU VRAM even for large tensors (64 MiB), matching FP64 ref.
+bool test_zero_vram_staging_large_tensor() {
+  Group g;
+  if (!g.create()) return false;
+  constexpr size_t kLargeCount = (32u * 1024u * 1024u);  // 64 MiB FP16
+  RankBuf bufs[kRanks];
+  EXPECT(alloc_bufs(g, bufs, ONECAT_DTYPE_FP16, kLargeCount), "allocation failed");
+  size_t free_before[kRanks] = {};
+  for (int32_t r = 0; r < kRanks; ++r) {
+    OnecatDeviceInfo info = {};
+    EXPECT_OK(onecat_device_query(r, &info));
+    free_before[r] = info.free_vram_bytes;
+  }
+  EXPECT(run_ranks([&](int32_t r) {
+           return fill(r, bufs[r], 7, g.compute[r]) &&
+                  onecat_comm_all_reduce(g.comm[r], bufs[r].dev, bufs[r].dev, kLargeCount,
+                                         ONECAT_DTYPE_FP16, g.compute[r]) == ONECAT_OK &&
+                  matches_reference(r, bufs[r], 7, g.compute[r], "64 MiB zero-VRAM copy");
+         }),
+         "64 MiB host-reduce all-reduce failed");
+  for (int32_t r = 0; r < kRanks; ++r) {
+    OnecatDeviceInfo info = {};
+    EXPECT_OK(onecat_device_query(r, &info));
+    // Allow minor driver-internal event/stream metadata (< 4 MiB), never W * 64 MiB = 128 MiB.
+    EXPECT(free_before[r] <= info.free_vram_bytes + (4u << 20),
+           "host-reduce copy path must not allocate tensor-sized GPU VRAM staging");
+  }
+  free_bufs(g, bufs);
+  g.destroy();
+  std::printf("  [ok] 64 MiB host-reduce all-reduce uses 0 B tensor VRAM staging\n");
+  return true;
+}
+
+// When >= 4 GPUs are available, validates TP4 host-reduce bit-exact parity (random, Inf/NaN, -0),
+// TP4 shared-host-RAM fused AR+Residual+RMSNorm across M in {1, 5, 16, 20, 32, 64, 128} (eager +
+// CUDA Graph), and TP4 fenced 1-RTT top1x_argmax_split.
+bool test_tp4_host_copy_fused_norm_and_top1x(int32_t dev_count) {
+  if (dev_count < 4) {
+    std::printf("  [skip] TP4 PCIe tests need 4 GPUs (found %d)\n", dev_count);
+    return true;
+  }
+  constexpr int32_t W = 4;
+  OnecatSession sess[W] = {};
+  OnecatComm comm[W] = {};
+  OnecatStream stream[W] = {};
+  for (int32_t r = 0; r < W; ++r) {
+    EXPECT_OK(onecat_session_create(r, &sess[r]));
+    stream[r] = onecat_session_compute_stream(sess[r]);
+  }
+  EXPECT_OK(onecat_comm_create_local_p2p(sess, W, comm));
+  auto run4 = [&](auto&& fn) -> bool {
+    std::atomic<bool> ok{true};
+    std::vector<std::thread> ths;
+    for (int32_t r = 0; r < W; ++r) {
+      ths.emplace_back([&, r]() {
+        if (!fn(r)) ok.store(false);
+      });
+    }
+    for (auto& t : ths) t.join();
+    return ok.load();
+  };
+
+  // 1. TP4 bit-exact parity: copy path vs SM RS+AG kernel on FP16 + FP32 (random, Inf/NaN, -0).
+  struct Case {
+    OnecatDtype dt;
+    size_t cnt;
+    size_t off;
+    Inputs kind;
+    const char* label;
+  };
+  const Case cases[] = {
+      {ONECAT_DTYPE_FP16, 2097157u, 0u, Inputs::kRandom, "TP4 FP16 4 MiB + 10 B random"},
+      {ONECAT_DTYPE_FP16, 2097157u, 2u, Inputs::kRandom, "TP4 FP16 4 MiB unaligned"},
+      {ONECAT_DTYPE_FP16, 524293u, 0u, Inputs::kNonFinite, "TP4 FP16 1 MiB Inf/NaN"},
+      {ONECAT_DTYPE_FP16, 524293u, 0u, Inputs::kNegativeZeros, "TP4 FP16 1 MiB -0"},
+      {ONECAT_DTYPE_FP32, 1048579u, 0u, Inputs::kRandom, "TP4 FP32 4 MiB + 12 B random"},
+      {ONECAT_DTYPE_FP32, 262147u, 0u, Inputs::kNonFinite, "TP4 FP32 1 MiB Inf/NaN"},
+  };
+  for (const auto& tc : cases) {
+    const size_t eb = elem_bytes(tc.dt);
+    void* raw[W] = {};
+    void* ptr[W] = {};
+    std::vector<uint8_t> in[W];
+    std::vector<uint8_t> out[2][W];
+    for (int32_t r = 0; r < W; ++r) {
+      EXPECT_OK(onecat_vram_alloc(sess[r], (tc.cnt + 16u / eb) * eb, &raw[r]));
+      ptr[r] = static_cast<uint8_t*>(raw[r]) + tc.off;
+      in[r] = (tc.kind == Inputs::kNegativeZeros)
+                  ? negative_zeros(tc.dt, tc.cnt)
+                  : random_bits(tc.dt, tc.cnt, tc.kind, 777u + static_cast<uint32_t>(r) * 97u);
+    }
+    for (const bool copy : {false, true}) {
+      for (int32_t r = 0; r < W; ++r) EXPECT_OK(onecat_comm_set_copy_path(comm[r], copy));
+      EXPECT(run4([&](int32_t r) {
+               const size_t nbytes = tc.cnt * eb;
+               out[copy ? 1 : 0][r].resize(nbytes);
+               return onecat_memcpy_h2d_async(ptr[r], in[r].data(), nbytes, stream[r]) ==
+                          ONECAT_OK &&
+                      onecat_comm_all_reduce(comm[r], ptr[r], ptr[r], tc.cnt, tc.dt, stream[r]) ==
+                          ONECAT_OK &&
+                      onecat_memcpy_d2h_async(out[copy ? 1 : 0][r].data(), ptr[r], nbytes,
+                                              stream[r]) == ONECAT_OK &&
+                      onecat_stream_sync(stream[r]) == ONECAT_OK;
+             }),
+             tc.label);
+    }
+    for (int32_t r = 0; r < W; ++r) {
+      EXPECT(out[0][r] == out[1][r], tc.label);
+      EXPECT(out[1][r] == out[1][0], tc.label);
+      onecat_vram_free(sess[r], raw[r]);
+    }
+  }
+  for (int32_t r = 0; r < W; ++r) EXPECT_OK(onecat_comm_set_copy_path(comm[r], true));
+
+  // 2. TP4 PCIe fused AR+Residual+RMSNorm across M in {1, 5, 16, 20, 32, 64, 128} (eager + Graph).
+  constexpr int32_t kHidden = 5120;
+  constexpr int32_t kMaxTok = 128;
+  constexpr float kEps = 1e-6f;
+  void* d_hid[W] = {};
+  void* d_res[W] = {};
+  void* d_w[W] = {};
+  for (int32_t r = 0; r < W; ++r) {
+    EXPECT_OK(onecat_vram_alloc(sess[r], static_cast<size_t>(kMaxTok) * kHidden * 2u, &d_hid[r]));
+    EXPECT_OK(onecat_vram_alloc(sess[r], static_cast<size_t>(kMaxTok) * kHidden * 2u, &d_res[r]));
+    EXPECT_OK(onecat_vram_alloc(sess[r], static_cast<size_t>(kHidden) * 2u, &d_w[r]));
+  }
+  std::vector<uint16_t> h_w(kHidden);
+  for (int i = 0; i < kHidden; ++i) h_w[i] = half_of(0.5f + static_cast<float>(i % 7) * 0.125f);
+  for (const int32_t m : {1, 5, 16, 20, 32, 64, 128}) {
+    const size_t n = static_cast<size_t>(m) * kHidden;
+    std::vector<uint16_t> h_in[W];
+    std::vector<uint16_t> h_res(n);
+    for (size_t i = 0; i < n; ++i) h_res[i] = half_of(static_cast<float>((i % 9) - 4) * 0.25f);
+    for (int32_t r = 0; r < W; ++r) {
+      h_in[r].resize(n);
+      for (size_t i = 0; i < n; ++i) {
+        h_in[r][i] = half_of(static_cast<float>(((i + r * 3) % 11) - 5) * 0.125f);
+      }
+    }
+    std::vector<uint16_t> got_h[W], got_r[W];
+    // Test M=20 inside CUDA Graph replay as well (verifies Shared-Host-RAM RS+Norm+AG capture!).
+    const bool use_graph = (m == 20 || m == 64);
+    OnecatGraphCache gc[W] = {};
+    if (use_graph) {
+      EXPECT(run4([&](int32_t r) {
+               OnecatCommRmsNormDesc desc{d_hid[r], d_res[r], d_w[r], nullptr, m, kHidden, kEps,
+                                          false, false};
+               return onecat_graph_cache_create(sess[r], &gc[r]) == ONECAT_OK &&
+                      onecat_graph_begin_capture(gc[r], stream[r]) == ONECAT_OK &&
+                      onecat_comm_all_reduce_rms_norm_fp16(comm[r], &desc, stream[r]) ==
+                          ONECAT_OK &&
+                      onecat_graph_end_capture(gc[r], 1u, stream[r]) == ONECAT_OK;
+             }),
+             "TP4 PCIe fused AR+RMSNorm graph capture");
+    }
+    EXPECT(run4([&](int32_t r) {
+             got_h[r].resize(n);
+             got_r[r].resize(n);
+             OnecatCommRmsNormDesc desc{d_hid[r], d_res[r], d_w[r], nullptr, m, kHidden, kEps,
+                                        false, false};
+             bool ok = onecat_memcpy_h2d_async(d_w[r], h_w.data(), kHidden * 2u, stream[r]) ==
+                           ONECAT_OK &&
+                       onecat_memcpy_h2d_async(d_hid[r], h_in[r].data(), n * 2u, stream[r]) ==
+                           ONECAT_OK &&
+                       onecat_memcpy_h2d_async(d_res[r], h_res.data(), n * 2u, stream[r]) ==
+                           ONECAT_OK;
+             if (ok) {
+               ok = use_graph
+                        ? (onecat_graph_launch(gc[r], 1u, stream[r]) == ONECAT_OK)
+                        : (onecat_comm_all_reduce_rms_norm_fp16(comm[r], &desc, stream[r]) ==
+                           ONECAT_OK);
+             }
+             return ok &&
+                    onecat_memcpy_d2h_async(got_h[r].data(), d_hid[r], n * 2u, stream[r]) ==
+                        ONECAT_OK &&
+                    onecat_memcpy_d2h_async(got_r[r].data(), d_res[r], n * 2u, stream[r]) ==
+                        ONECAT_OK &&
+                    onecat_stream_sync(stream[r]) == ONECAT_OK;
+           }),
+           "TP4 PCIe fused AR+RMSNorm execution");
+    if (use_graph) {
+      for (int32_t r = 0; r < W; ++r) onecat_graph_cache_destroy(gc[r]);
+    }
+    // All 4 ranks must be bit-for-bit identical in BOTH hidden_inout and residual_inout!
+    for (int32_t r = 1; r < W; ++r) {
+      EXPECT(got_h[r] == got_h[0], "TP4 PCIe fused AR+RMSNorm hidden rank mismatch");
+      EXPECT(got_r[r] == got_r[0], "TP4 PCIe fused AR+RMSNorm residual rank mismatch");
+    }
+    // Verify numerical accuracy against FP64 reference.
+    for (int32_t tok = 0; tok < m; ++tok) {
+      double ssq = 0.0;
+      std::vector<double> ref_res(kHidden);
+      for (int d = 0; d < kHidden; ++d) {
+        const size_t idx = static_cast<size_t>(tok) * kHidden + d;
+        double sum = 0.0;
+        for (int32_t r = 0; r < W; ++r) sum += static_cast<double>(float_of(h_in[r][idx]));
+        ref_res[d] = sum + static_cast<double>(float_of(h_res[idx]));
+        const double got_rv = static_cast<double>(float_of(got_r[0][idx]));
+        EXPECT(std::fabs(got_rv - ref_res[d]) < 1e-2, "TP4 PCIe residual mismatch vs FP64");
+        ssq += ref_res[d] * ref_res[d];
+      }
+      const double inv_rms = 1.0 / std::sqrt(ssq / static_cast<double>(kHidden) + kEps);
+      for (int d = 0; d < kHidden; ++d) {
+        const size_t idx = static_cast<size_t>(tok) * kHidden + d;
+        const double ref_h = ref_res[d] * inv_rms * static_cast<double>(float_of(h_w[d]));
+        const double got_hv = static_cast<double>(float_of(got_h[0][idx]));
+        EXPECT(std::fabs(got_hv - ref_h) < 2e-2, "TP4 PCIe normed hidden mismatch vs FP64");
+      }
+    }
+  }
+  for (int32_t r = 0; r < W; ++r) {
+    onecat_vram_free(sess[r], d_hid[r]);
+    onecat_vram_free(sess[r], d_res[r]);
+    onecat_vram_free(sess[r], d_w[r]);
+  }
+
+  // 3. TP4 PCIe fenced 1-RTT top1x_argmax_split (including exact value ties -> lowest ID wins).
+  constexpr int32_t kRows = 64;
+  void* d_vals[W] = {};
+  void* d_ids[W] = {};
+  void* d_out[W] = {};
+  std::vector<float> h_vals[W];
+  std::vector<int32_t> h_ids[W];
+  std::vector<int32_t> ref_ids(kRows);
+  for (int32_t r = 0; r < W; ++r) {
+    EXPECT_OK(onecat_vram_alloc(sess[r], kRows * sizeof(float), &d_vals[r]));
+    EXPECT_OK(onecat_vram_alloc(sess[r], kRows * sizeof(int32_t), &d_ids[r]));
+    EXPECT_OK(onecat_vram_alloc(sess[r], kRows * sizeof(int32_t), &d_out[r]));
+    h_vals[r].resize(kRows);
+    h_ids[r].resize(kRows);
+    for (int32_t i = 0; i < kRows; ++i) {
+      h_vals[r][i] = (i % 7 == 0) ? 3.5f : static_cast<float>(((i * 13 + r * 5) % 29) - 10);
+      h_ids[r][i] = r * 1000 + i;
+    }
+  }
+  for (int32_t i = 0; i < kRows; ++i) {
+    float bv = h_vals[0][i];
+    int32_t bi = h_ids[0][i];
+    for (int32_t r = 1; r < W; ++r) {
+      if (h_vals[r][i] > bv || (h_vals[r][i] == bv && h_ids[r][i] < bi)) {
+        bv = h_vals[r][i];
+        bi = h_ids[r][i];
+      }
+    }
+    ref_ids[i] = bi;
+  }
+  std::vector<int32_t> got_ids[W];
+  EXPECT(run4([&](int32_t r) {
+           got_ids[r].resize(kRows);
+           return onecat_memcpy_h2d_async(d_vals[r], h_vals[r].data(), kRows * sizeof(float),
+                                          stream[r]) == ONECAT_OK &&
+                  onecat_memcpy_h2d_async(d_ids[r], h_ids[r].data(), kRows * sizeof(int32_t),
+                                          stream[r]) == ONECAT_OK &&
+                  onecat_comm_top1x_argmax_split(
+                      comm[r], static_cast<const float*>(d_vals[r]),
+                      static_cast<const int32_t*>(d_ids[r]), static_cast<int32_t*>(d_out[r]),
+                      kRows, stream[r]) == ONECAT_OK &&
+                  onecat_memcpy_d2h_async(got_ids[r].data(), d_out[r], kRows * sizeof(int32_t),
+                                          stream[r]) == ONECAT_OK &&
+                  onecat_stream_sync(stream[r]) == ONECAT_OK;
+         }),
+         "TP4 PCIe top1x_argmax_split failed");
+  for (int32_t r = 0; r < W; ++r) {
+    EXPECT(got_ids[r] == ref_ids, "TP4 PCIe top1x_argmax_split mismatch vs reference");
+    onecat_vram_free(sess[r], d_vals[r]);
+    onecat_vram_free(sess[r], d_ids[r]);
+    onecat_vram_free(sess[r], d_out[r]);
+  }
+
+  for (int32_t r = 0; r < W; ++r) onecat_comm_destroy(comm[r]);
+  for (int32_t r = 0; r < W; ++r) onecat_session_destroy(sess[r]);
+  std::printf("  [ok] TP4 PCIe host-reduce parity + fused AR+RMSNorm (M=1..128 + Graph) + top1x_split\n");
   return true;
 }
 
@@ -703,6 +956,7 @@ int main() {
     return 77;
   }
   bool ok = true;
+  ok = ok && test_default_enabled_and_transport();
   ok = ok && test_route_starts_at_one_mib();
   // Random bit patterns: whole vector bodies, several 16 MiB kernel chunks, scalar tails.
   constexpr Inputs kRand = Inputs::kRandom;
@@ -737,10 +991,11 @@ int main() {
   ok = ok && test_capture_stays_on_kernels();
   ok = ok && test_stream_slots_and_failures();
   ok = ok && test_default_stream_on_one_rank();
-  ok = ok && test_too_large_for_the_staging();
+  ok = ok && test_zero_vram_staging_large_tensor();
   ok = ok && test_changing_sizes_back_to_back();
   ok = ok && test_two_groups();
   ok = ok && test_single_gpu_refuses();
+  ok = ok && test_tp4_host_copy_fused_norm_and_top1x(dev_count);
   if (!ok || g_failures > 0) {
     std::fprintf(stderr, "=== FAILED (%d failure(s)) ===\n", g_failures);
     return 1;

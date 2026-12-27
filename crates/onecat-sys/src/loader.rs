@@ -344,6 +344,13 @@ impl FfiFallback for OnecatStatus {
     }
 }
 
+impl FfiFallback for crate::ffi::OnecatCommTransport {
+    #[inline]
+    fn on_missing(_sym: &str) -> Self {
+        Self::ONECAT_COMM_TRANSPORT_SINGLE_GPU
+    }
+}
+
 impl FfiFallback for () {
     #[inline]
     fn on_missing(_sym: &str) -> Self {}
