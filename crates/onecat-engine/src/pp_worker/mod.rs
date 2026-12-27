@@ -11,6 +11,9 @@ mod block_table_sync;
 mod coordinator;
 mod dspark;
 mod frame_maintenance;
+mod glm_loop_async;
+mod glm_loop_exec;
+mod glm_loop_step;
 mod ib_ring;
 pub(crate) mod pd_ctrl;
 mod pd_xfer;
@@ -51,8 +54,10 @@ use crate::engine::teardown_watchdog::TeardownWatchdog;
 use self::block_table_sync::SlotBlockTableSync;
 use self::stage_worker::LocalPpStagePool;
 use self::wire::{
-    PpWireFrame, REPLY_STATUS_ERR, TAG_CLUSTER_READY, TAG_HELLO, TAG_NCCL_INIT, TAG_SHUTDOWN,
-    TAG_STAGE_READY, TAG_STEP, TAG_TOKENS, WireWriter, connect_with_retry, read_frame, write_frame,
+    PpWireFrame, REPLY_STATUS_ERR, STEP_LOOP_OP_FLUSH_B, STEP_LOOP_OP_INTERLEAVE,
+    STEP_LOOP_OP_MASK, STEP_LOOP_OP_PASS_A_ONLY, TAG_CLUSTER_READY, TAG_HELLO, TAG_NCCL_INIT,
+    TAG_SHUTDOWN, TAG_STAGE_READY, TAG_STEP, TAG_TOKENS, WireWriter, connect_with_retry,
+    read_frame, write_frame,
 };
 
 // ============================================================================
@@ -114,7 +119,7 @@ pub fn run_pp_worker_with_scheduler_config(
     hello.u32(config.pp_size as u32);
     write_frame(&mut master, TAG_HELLO, &hello.buf)?;
 
-    let num_links = config.pp_size - 1;
+    let num_links = model_cfg.family.pp_link_count(config.pp_size);
     let expected_bytes = num_links * ONECAT_NCCL_ID_BYTES;
     let (tag, uid_payload) = read_frame(&mut master)?;
     if tag != TAG_NCCL_INIT || uid_payload.len() != expected_bytes {
@@ -183,16 +188,16 @@ pub fn run_pp_worker_with_scheduler_config(
         None
     };
     let master_wake = master.try_clone().ok();
-    let (pending_tx, pending_rx) = std_mpsc::channel::<u32>();
+    let (pending_tx, pending_rx) = std_mpsc::channel::<Option<u32>>();
     let worker_failed = Arc::new(AtomicBool::new(false));
     let failed_c = Arc::clone(&worker_failed);
     let reply_handle = std::thread::Builder::new()
         .name(format!("onecat-pp{pp_stage}-reply"))
         .spawn(move || {
-            while let Ok(mb_id) = pending_rx.recv() {
+            while let Ok(mb_opt) = pending_rx.recv() {
                 match collector.collect_next() {
                     Ok(reply) => {
-                        if let Some(ref mut sock) = master_tx
+                        if let (Some(sock), Some(mb_id)) = (master_tx.as_mut(), mb_opt)
                             && let Err(e) =
                                 write_frame(sock, TAG_TOKENS, &reply.encode_tagged(mb_id))
                         {
@@ -238,6 +243,7 @@ pub fn run_pp_worker_with_scheduler_config(
     let mut reader_aborted = false;
     let mut loop_err: Option<anyhow::Error> = None;
     let mut bt_rx_sync = SlotBlockTableSync::default();
+    let mut stashed_mb_id: Option<u32> = None;
     let block_size = plan.block_size.max(1);
     loop {
         if worker_failed.load(Ordering::Acquire) {
@@ -263,10 +269,24 @@ pub fn run_pp_worker_with_scheduler_config(
                 },
             ) {
                 Ok(decoded) => {
+                    let loop_op = decoded.mode & STEP_LOOP_OP_MASK;
                     let frame = Arc::new(decoded);
                     match pool.submit_local_step(frame) {
                         Ok(mb_id) => {
-                            if pending_tx.send(mb_id).is_err() {
+                            let reply_mb = if is_last_stage {
+                                match loop_op {
+                                    STEP_LOOP_OP_PASS_A_ONLY => {
+                                        stashed_mb_id = Some(mb_id);
+                                        None
+                                    }
+                                    STEP_LOOP_OP_INTERLEAVE => stashed_mb_id.replace(mb_id),
+                                    STEP_LOOP_OP_FLUSH_B => stashed_mb_id.take(),
+                                    _ => Some(mb_id),
+                                }
+                            } else {
+                                Some(mb_id)
+                            };
+                            if pending_tx.send(reply_mb).is_err() {
                                 reader_aborted = true;
                                 break;
                             }

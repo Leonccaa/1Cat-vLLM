@@ -12,18 +12,19 @@ use std::ptr;
 
 use anyhow::{Result, bail};
 use onecat_ops::comm as ops_comm;
+use onecat_ops::linear as ops_linear;
 use onecat_ops::lm_head as ops_lm_head;
 use onecat_ops::spec as ops_spec;
 use onecat_ops::{
-    Comm, DeviceBuffer, DeviceMutPtr, DevicePtr, OnecatDtype, OnecatLmHeadQpnDesc,
-    OnecatLocalTopkDesc, OnecatSpecSelectorDesc, OnecatStream, Session,
+    Comm, DeviceBuffer, DeviceMutPtr, DevicePtr, OnecatDtype, OnecatGemmInt8Qpn8Desc,
+    OnecatLmHeadQpnDesc, OnecatLocalTopkDesc, OnecatSpecSelectorDesc, OnecatStream, Session,
 };
 use onecat_weights::WeightArena;
 use tracing::info;
 
 use crate::LinearWeight;
 
-use super::{UnifiedLmHead, require_comm};
+use super::{PackedM8Weight, UnifiedLmHead, require_comm};
 
 /// Canonical DFlash2 candidate selector lattice width (`selector_top_k`).
 pub const DEFAULT_SELECTOR_TOP_K: usize = 16;
@@ -184,6 +185,7 @@ pub struct SpecCandidateSelector {
     pub max_steps: usize,
 
     hidden_proj: LinearWeight,
+    m8_hidden_proj: Option<PackedM8Weight>,
     pred_table: DevicePtr,
     succ_table: DevicePtr,
 
@@ -244,6 +246,7 @@ impl SpecCandidateSelector {
         let (_, succ_ptr) = arena.get(SUCCESSOR_CODEBOOK)?;
         let hidden_proj =
             LinearWeight::resolve(arena, "dflash2.candidate_selector.hidden_projection")?;
+        let m8_hidden_proj = super::dflash2::weights::pack_m8_single(sess, &hidden_proj, stream)?;
         let top_k_usize = top_k_i32 as usize;
 
         let max_b = max_batch.max(1);
@@ -298,6 +301,7 @@ impl SpecCandidateSelector {
             max_batch: max_b,
             max_steps: max_k,
             hidden_proj,
+            m8_hidden_proj,
             pred_table: DevicePtr::from_raw(pred_ptr),
             succ_table: DevicePtr::from_raw(succ_ptr),
             d_local_vals,
@@ -488,34 +492,54 @@ impl SpecCandidateSelector {
             }
         }
 
-        // 2. TP Top-K AllGather (1 packed u64 collective) + deterministic Top-K merge.
+        // 2. TP Top-K AllGather + deterministic merge (1-hop TP4 NVLink P2P-LL when eligible).
         let (cand_vals_ptr, cand_ids_ptr) = if lm_head.is_sharded() && self.tp_size > 1 {
-            let comm_ref = require_comm(comm, "SpecCandidateSelector top-K all_gather")?;
             let pair_count = total_rows * top_k;
-            ops_spec::spec_topk_pack_pairs_u64(
-                DevicePtr::from_buf(&self.d_local_vals),
-                DevicePtr::from_buf(&self.d_local_ids),
-                DeviceMutPtr::from_buf(&self.d_packed_local),
-                pair_count as i32,
-                stream,
-            )?;
-            ops_comm::all_gather(
-                comm_ref,
-                DevicePtr::from_buf(&self.d_packed_local),
-                DeviceMutPtr::from_buf(&self.d_packed_gather),
-                pair_count * 2,
-                OnecatDtype::ONECAT_DTYPE_INT32,
-                stream,
-            )?;
-            ops_spec::spec_topk_merge_packed_u64(
-                DevicePtr::from_buf(&self.d_packed_gather),
-                DeviceMutPtr::from_buf(&self.d_global_vals),
-                DeviceMutPtr::from_buf(&self.d_global_ids),
-                self.tp_size as i32,
-                total_rows as i32,
-                self.top_k,
-                stream,
-            )?;
+            let p2p_ll = lm_head.ensure_p2p_ll_ready(comm, false)?;
+            if self.tp_size == 4
+                && (1..=32).contains(&self.top_k)
+                && pair_count <= 512
+                && let Some(handle) = p2p_ll
+            {
+                ops_comm::p2p_ll_topk_merge(
+                    handle,
+                    &ops_comm::P2pLlTopkMergeArgs {
+                        local_vals: DevicePtr::from_buf(&self.d_local_vals),
+                        local_ids: DevicePtr::from_buf(&self.d_local_ids),
+                        out_vals: DeviceMutPtr::from_buf(&self.d_global_vals),
+                        out_ids: DeviceMutPtr::from_buf(&self.d_global_ids),
+                        num_rows: total_rows as i32,
+                        top_k: self.top_k,
+                    },
+                    stream,
+                )?;
+            } else {
+                let comm_ref = require_comm(comm, "SpecCandidateSelector top-K all_gather")?;
+                ops_spec::spec_topk_pack_pairs_u64(
+                    DevicePtr::from_buf(&self.d_local_vals),
+                    DevicePtr::from_buf(&self.d_local_ids),
+                    DeviceMutPtr::from_buf(&self.d_packed_local),
+                    pair_count as i32,
+                    stream,
+                )?;
+                ops_comm::all_gather(
+                    comm_ref,
+                    DevicePtr::from_buf(&self.d_packed_local),
+                    DeviceMutPtr::from_buf(&self.d_packed_gather),
+                    pair_count * 2,
+                    OnecatDtype::ONECAT_DTYPE_INT32,
+                    stream,
+                )?;
+                ops_spec::spec_topk_merge_packed_u64(
+                    DevicePtr::from_buf(&self.d_packed_gather),
+                    DeviceMutPtr::from_buf(&self.d_global_vals),
+                    DeviceMutPtr::from_buf(&self.d_global_ids),
+                    self.tp_size as i32,
+                    total_rows as i32,
+                    self.top_k,
+                    stream,
+                )?;
+            }
             (
                 DevicePtr::from_buf(&self.d_global_vals),
                 DevicePtr::from_buf(&self.d_global_ids),
@@ -528,15 +552,40 @@ impl SpecCandidateSelector {
         };
 
         // 3. Project draft mask hidden states: `[eff_b * active_k, H] -> [eff_b * active_k, rank]`.
-        self.hidden_proj.forward(
-            sess,
-            mask_hidden.as_ptr(),
-            self.d_hidden_proj.as_mut_ptr(),
-            total_rows as i32,
-            ws_ptr.as_mut_ptr(),
-            ws_bytes,
-            stream,
-        )?;
+        if (9..=40).contains(&total_rows)
+            && let Some(ref pw) = self.m8_hidden_proj
+        {
+            let outs = [DeviceMutPtr::from_buf(&self.d_hidden_proj)];
+            let ns = [pw.n];
+            ops_linear::gemm_int8_qpn8_sm70(
+                &OnecatGemmInt8Qpn8Desc {
+                    a: mask_hidden.as_ptr(),
+                    codes: pw.codes.as_ptr(),
+                    scales_f16: pw.scales_f16.as_ptr(),
+                    outputs: DeviceMutPtr::slice_as_raw_ptrs(&outs),
+                    n_list: ns.as_ptr(),
+                    num_outs: 1,
+                    ba_weight: ptr::null(),
+                    b_out: ptr::null_mut(),
+                    a_out: ptr::null_mut(),
+                    ba_n: 0,
+                    m: total_rows as i32,
+                    k: pw.k,
+                    alpha: 1.0,
+                },
+                stream,
+            )?;
+        } else {
+            self.hidden_proj.forward(
+                sess,
+                mask_hidden.as_ptr(),
+                self.d_hidden_proj.as_mut_ptr(),
+                total_rows as i32,
+                ws_ptr.as_mut_ptr(),
+                ws_bytes,
+                stream,
+            )?;
+        }
 
         // 4. Sharded codebook lookup + single TP AllReduce (when codebooks are vocab-sharded).
         let mut desc = OnecatSpecSelectorDesc {

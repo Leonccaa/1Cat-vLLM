@@ -150,7 +150,7 @@ impl VramBudget {
             ModelFamily::Qwen35Dense | ModelFamily::Inkling2 | ModelFamily::MuseGlimmer => {
                 conservative
             }
-            ModelFamily::DeepseekV41 => {
+            ModelFamily::DeepseekV41 | ModelFamily::GlmLoop => {
                 let arena_cap = 2_250_000usize.saturating_mul(block_size);
                 let phys_blocks = (self.usable_vram_bytes / self.kv_block_bytes.max(1)) as usize;
                 let phys_cap = phys_blocks

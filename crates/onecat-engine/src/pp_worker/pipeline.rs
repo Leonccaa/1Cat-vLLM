@@ -14,8 +14,8 @@ use super::radix_sync::{
     StandardReassembled, plan_micro_batches, reassemble_standard_with_logprobs,
 };
 use super::wire::{
-    PpStepWire, PpWireFrame, STEP_MODE_STANDARD, StageStepReply, TAG_STEP, TAG_TOKENS, read_frame,
-    write_frame,
+    PpStepWire, PpWireFrame, STEP_LOOP_OP_FLUSH_B, STEP_MODE_STANDARD, STEP_MODE_VERIFY6_DSPARK,
+    StageStepReply, TAG_STEP, TAG_TOKENS, read_frame, write_frame,
 };
 
 pub(super) type VerifyReplyTuple = (u32, Vec<i32>, Vec<i32>, Vec<i32>);
@@ -257,6 +257,30 @@ impl PpCoordinator {
         reassemble_standard_with_logprobs(indices.len(), &slices, &replies)
     }
 
+    /// Flushes a single stashed Loop-PP4 Pass-B micro-batch on Stages 1..3 (Stage 0 is a no-op).
+    pub(super) fn flush_loop_pending_b(&mut self) -> Result<()> {
+        if !self.loop_b_pending {
+            return Ok(());
+        }
+        self.loop_b_pending = false;
+        let frame = Arc::new(PpWireFrame {
+            step: PpStepWire::empty_flush(),
+            mode: STEP_MODE_VERIFY6_DSPARK | STEP_LOOP_OP_FLUSH_B,
+            micro_batch_id: 0,
+            commit_slots: Vec::new(),
+            commit_accept_idx: Vec::new(),
+            kv_copy_src: Vec::new(),
+            kv_copy_dst: Vec::new(),
+            prefix_deltas: Vec::new(),
+        });
+        let payload = self.encode_frame_for_peers(&frame);
+        for (idx, sock) in self.peer_streams.iter_mut().enumerate() {
+            write_frame(sock, TAG_STEP, &payload)
+                .with_context(|| format!("failed sending FLUSH_B to PP stage {}", idx + 1))?;
+        }
+        Ok(())
+    }
+
     pub(super) fn send_and_run_stage0(&mut self, frame: Arc<PpWireFrame>) -> Result<()> {
         let _ = self.stage0_pool.submit_local_step(Arc::clone(&frame))?;
         let payload = self.encode_frame_for_peers(&frame);
@@ -295,6 +319,9 @@ impl PpCoordinator {
 
     pub(super) fn drain_in_flight(&mut self) -> Result<()> {
         while let Some(mb) = self.in_flight.pop_front() {
+            if self.loop_b_pending && self.in_flight.is_empty() {
+                self.flush_loop_pending_b()?;
+            }
             let (reply_mb_id, accepted_counts, accepted_tokens, new_drafts) =
                 self.read_verify_reply()?;
             if reply_mb_id != mb.micro_batch_id {

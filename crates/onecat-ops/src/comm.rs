@@ -15,7 +15,8 @@ use onecat_sys::{Comm, check, ffi};
 use crate::mem::{DeviceMutPtr, DevicePtr};
 
 pub use onecat_sys::ffi::{
-    OnecatCommMoeRouteSumRmsNormDesc, OnecatCommSandwichNormDesc, OnecatCommSegmentRmsDesc,
+    OnecatCommMoeRouteSumRmsNormDesc, OnecatCommPushRmsNormF32Desc,
+    OnecatCommQkvRecvSplitRmsNormDesc, OnecatCommSandwichNormDesc, OnecatCommSegmentRmsDesc,
     OnecatCommWideResDesc,
 };
 
@@ -504,5 +505,119 @@ pub fn p2p_ll_ar_conv_rmsnorm(
     stream: OnecatStream,
 ) -> Result<()> {
     check(unsafe { ffi::onecat_p2p_ll_ar_conv_rmsnorm(handle.as_raw(), desc, stream) })?;
+    Ok(())
+}
+
+#[inline]
+pub fn p2p_ll_all_gather_cols_fp16(
+    handle: &P2pLlHandle,
+    local_in: DevicePtr,
+    out_full: DeviceMutPtr,
+    num_rows: i32,
+    local_cols: i32,
+    stream: OnecatStream,
+) -> Result<()> {
+    check(unsafe {
+        ffi::onecat_p2p_ll_all_gather_cols_fp16(
+            handle.as_raw(),
+            local_in.as_ptr(),
+            out_full.as_mut_ptr(),
+            num_rows,
+            local_cols,
+            stream,
+        )
+    })?;
+    Ok(())
+}
+
+#[derive(Clone, Copy)]
+pub struct P2pLlVocabEmbedNormArgs {
+    pub token_ids: DevicePtr,
+    pub embed_weight: DevicePtr,
+    pub norm_weight: DevicePtr,
+    pub out_norm: DeviceMutPtr,
+    pub out_res_f32: DeviceMutPtr,
+    pub num_tokens: i32,
+    pub hidden_size: i32,
+    pub vocab_local: i32,
+    pub vocab_offset: i32,
+    pub eps: f32,
+}
+
+#[inline]
+pub fn p2p_ll_vocab_embed_rmsnorm(
+    handle: &P2pLlHandle,
+    args: &P2pLlVocabEmbedNormArgs,
+    stream: OnecatStream,
+) -> Result<()> {
+    check(unsafe {
+        ffi::onecat_p2p_ll_vocab_embed_rmsnorm(
+            handle.as_raw(),
+            args.token_ids.as_typed_ptr::<i32>(),
+            args.embed_weight.as_ptr(),
+            args.norm_weight.as_ptr(),
+            args.out_norm.as_mut_ptr(),
+            args.out_res_f32.as_typed_mut_ptr::<f32>(),
+            args.num_tokens,
+            args.hidden_size,
+            args.vocab_local,
+            args.vocab_offset,
+            args.eps,
+            stream,
+        )
+    })?;
+    Ok(())
+}
+
+#[derive(Clone, Copy)]
+pub struct P2pLlTopkMergeArgs {
+    pub local_vals: DevicePtr,
+    pub local_ids: DevicePtr,
+    pub out_vals: DeviceMutPtr,
+    pub out_ids: DeviceMutPtr,
+    pub num_rows: i32,
+    pub top_k: i32,
+}
+
+#[inline]
+pub fn p2p_ll_topk_merge(
+    handle: &P2pLlHandle,
+    args: &P2pLlTopkMergeArgs,
+    stream: OnecatStream,
+) -> Result<()> {
+    check(unsafe {
+        ffi::onecat_p2p_ll_topk_merge(
+            handle.as_raw(),
+            args.local_vals.as_typed_ptr::<f32>(),
+            args.local_ids.as_typed_ptr::<i32>(),
+            args.out_vals.as_typed_mut_ptr::<f32>(),
+            args.out_ids.as_typed_mut_ptr::<i32>(),
+            args.num_rows,
+            args.top_k,
+            stream,
+        )
+    })?;
+    Ok(())
+}
+
+#[inline]
+pub fn comm_1stage_qkv_recv_split_rmsnorm_fp16(
+    comm: &Comm,
+    desc: &OnecatCommQkvRecvSplitRmsNormDesc,
+    stream: OnecatStream,
+) -> Result<()> {
+    check(unsafe {
+        ffi::onecat_comm_1stage_qkv_recv_split_rmsnorm_fp16(comm.raw(), desc, stream)
+    })?;
+    Ok(())
+}
+
+#[inline]
+pub fn comm_1stage_push_rms_norm_f32_in(
+    comm: &Comm,
+    desc: &OnecatCommPushRmsNormF32Desc,
+    stream: OnecatStream,
+) -> Result<()> {
+    check(unsafe { ffi::onecat_comm_1stage_push_rms_norm_f32_in(comm.raw(), desc, stream) })?;
     Ok(())
 }

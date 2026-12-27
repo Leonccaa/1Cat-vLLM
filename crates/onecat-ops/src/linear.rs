@@ -8,9 +8,9 @@ use anyhow::{Result, bail};
 use onecat_sys::ffi::{
     OnecatDequantNvfp4Desc, OnecatDequantWna16Desc, OnecatGemmFp8Desc, OnecatGemmFp16Desc,
     OnecatGemmFp16HmmaDesc, OnecatGemmFp16M8PackedDesc, OnecatGemmFp16MultiDesc,
-    OnecatGemmGgufDesc, OnecatGemmInt8Qpn8Desc, OnecatGemmNvfp4Desc, OnecatGemmWna16Desc,
-    OnecatGgmlType, OnecatNvfp4DirectPushDesc, OnecatNvfp4QkvzBaDesc, OnecatNvfp4Qpn2ExDesc,
-    OnecatNvfp4Qpn2Split4Desc, OnecatStream,
+    OnecatGemmFp16StridedBatchedDesc, OnecatGemmGgufDesc, OnecatGemmInt8Qpn8Desc,
+    OnecatGemmNvfp4Desc, OnecatGemmWna16Desc, OnecatGgmlType, OnecatNvfp4DirectPushDesc,
+    OnecatNvfp4QkvzBaDesc, OnecatNvfp4Qpn2ExDesc, OnecatNvfp4Qpn2Split4Desc, OnecatStream,
 };
 use onecat_sys::{Comm, Session, check, ffi};
 
@@ -18,7 +18,9 @@ use crate::mem::{DeviceMutPtr, DevicePtr};
 
 pub use crate::lm_head::*;
 pub use crate::tensor::*;
-pub use onecat_sys::ffi::{OnecatDenseLinearExDesc, OnecatGemmBf16Desc, OnecatLoraBgmvDesc};
+pub use onecat_sys::ffi::{
+    OnecatDenseLinearExDesc, OnecatGemmBf16Desc, OnecatGemmFp8Qpn8StridedDpDesc, OnecatLoraBgmvDesc,
+};
 
 /// Typed parameter bundle for WNA16 QPN repacking.
 #[derive(Debug, Copy, Clone)]
@@ -627,5 +629,25 @@ pub fn int4_qpn4_quant_pack_fp16(
 #[inline]
 pub fn lora_bgmv_add_fp16(desc: &OnecatLoraBgmvDesc, stream: OnecatStream) -> Result<()> {
     check(unsafe { ffi::onecat_lora_bgmv_add_fp16(desc, stream) })?;
+    Ok(())
+}
+
+#[inline]
+pub fn gemm_fp16_strided_batched(
+    sess: &Session,
+    desc: &OnecatGemmFp16StridedBatchedDesc,
+    stream: OnecatStream,
+) -> Result<()> {
+    check(unsafe { ffi::onecat_gemm_fp16_strided_batched(sess.raw(), desc, stream) })?;
+    Ok(())
+}
+
+#[inline]
+pub fn gemm_fp8_qpn8_strided_dp(
+    comm: &Comm,
+    desc: &OnecatGemmFp8Qpn8StridedDpDesc,
+    stream: OnecatStream,
+) -> Result<()> {
+    check(unsafe { ffi::onecat_gemm_fp8_qpn8_strided_dp(comm.raw(), desc, stream) })?;
     Ok(())
 }

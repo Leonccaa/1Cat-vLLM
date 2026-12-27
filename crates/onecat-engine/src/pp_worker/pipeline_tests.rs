@@ -785,3 +785,6 @@ fn acceptance_aware_controller_adapts_track_b_and_exact_non_pow2_pp2_shapes_hit_
         }
     }
 }
+
+#[path = "prefill_interleave_tests.rs"]
+mod prefill_interleave_tests;

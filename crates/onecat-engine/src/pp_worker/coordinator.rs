@@ -45,7 +45,7 @@ pub(super) struct InFlightMb {
 
 #[inline]
 pub(super) fn is_dsv41_eos(tok: i32) -> bool {
-    tok == 1 || tok == 128805
+    matches!(tok, 1 | 128805 | 154820 | 154827 | 154829)
 }
 
 pub(crate) struct PpClusterGeometry {
@@ -70,6 +70,8 @@ pub(crate) struct PpCoordinator {
     pub(super) captured_verify_shapes: Vec<(usize, usize)>,
     pub(super) dspark_enabled: bool,
     pub(super) spec_dynamic: bool,
+    pub(super) uses_looped_pp: bool,
+    pub(super) loop_b_pending: bool,
     pub(super) adaptive_verify: AdaptiveVerifyController,
     pub(super) staging_base: i32,
     pub(super) staging_per_slot: usize,
@@ -124,7 +126,7 @@ impl PpCoordinator {
             pp_size - 1
         );
 
-        let num_links = pp_size - 1;
+        let num_links = model_cfg.family.pp_link_count(pp_size);
         let mut link_uids = Vec::with_capacity(num_links);
         let mut link_uids_wire = Vec::with_capacity(num_links * ONECAT_NCCL_ID_BYTES);
         for _ in 0..num_links {
@@ -377,6 +379,8 @@ impl PpCoordinator {
                 captured_verify_shapes,
                 dspark_enabled,
                 spec_dynamic,
+                uses_looped_pp: model_cfg.family.uses_looped_pp(),
+                loop_b_pending: false,
                 adaptive_verify: AdaptiveVerifyController::default(),
                 staging_base,
                 staging_per_slot,

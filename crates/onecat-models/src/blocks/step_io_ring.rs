@@ -488,6 +488,8 @@ impl StepDeviceStaging {
             self.bt_shadow_valid[row_idx] = false;
             self.row_cached_slot[row_idx] = -1;
         }
+        self.bt_strided_cap_valid = false;
+        self.bt_strided_bucket = 0;
         if !src_row.is_empty() {
             ops_mem::memcpy_h2d_slice_async(dst, src_row, stream)
         } else {

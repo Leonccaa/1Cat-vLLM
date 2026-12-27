@@ -33,6 +33,8 @@ impl LocalPpStagePool {
             collector: Some(StageReplyCollector::new(done_rx, 1)),
             ib_recv_worker: None,
             ib_recv_shared: None,
+            glm_recv_planner: None,
+            glm_recv_bus: None,
             pd_xfer_pool: None,
             recv_bytes_per_tok: 0,
             recv_async_slot_bytes: 0,

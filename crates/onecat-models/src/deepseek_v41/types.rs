@@ -434,28 +434,99 @@ pub(super) struct DsparkLayer {
     pub(super) moe: MoeWeights,
 }
 
-pub(super) struct DraftD2hSlot {
-    pub(super) ev_d2h_done: Event,
-    pub(super) h_buf: PinnedBuf<i32>,
-    pub(super) h_vtoks: PinnedBuf<i32>,
+pub(crate) struct DraftD2hSlot {
+    pub(crate) ev_d2h_done: Event,
+    pub(crate) h_buf: PinnedBuf<i32>,
+    pub(crate) h_vtoks: PinnedBuf<i32>,
 }
 
-pub(super) struct DraftD2hRing {
-    pub(super) slots: [Mutex<DraftD2hSlot>; PP_RING_SLOTS],
+pub(crate) struct DraftD2hRing {
+    pub(crate) slots: [Mutex<DraftD2hSlot>; PP_RING_SLOTS],
 }
 
 /// Async rank-0 handle returned by `dspark_enqueue_draft_5` / `dspark_enqueue_draft_5_gpu_greedy`
-/// so Stage 3's reply thread waits for `copy_stream` D2H while Rank 0 immediately submits the
-/// next micro-batch onto `compute_stream`.
+/// and `GlmLoopRank::dflash2_commit_ctx_and_enqueue_draft` so Stage 3's reply thread waits for
+/// `copy_stream` D2H while Rank 0 immediately submits the next micro-batch onto `compute_stream`.
 pub struct DsparkDraftTicket {
-    pub(super) slot: usize,
-    pub(super) actual_b: usize,
-    pub(super) eff_steps: usize,
-    pub(super) vtoks_len: usize,
-    pub(super) ring: Arc<DraftD2hRing>,
+    pub(crate) slot: usize,
+    pub(crate) actual_b: usize,
+    pub(crate) eff_steps: usize,
+    pub(crate) vtoks_len: usize,
+    pub(crate) ring: Arc<DraftD2hRing>,
 }
 
 impl DsparkDraftTicket {
+    /// Allocates a double-buffered pinned host D2H ring wrapped in an inert handle so
+    /// `SharedDFlash2Engine` reuses the exact same `DraftD2hRing` with zero duplication.
+    pub(crate) fn new_d2h_ring_handle(sess: &Session, max_draft_elems: usize) -> Result<Self> {
+        let ring = Arc::new(DraftD2hRing {
+            slots: [
+                Mutex::new(DraftD2hSlot {
+                    ev_d2h_done: Event::new(sess, false)?,
+                    h_buf: PinnedBuf::filled(max_draft_elems, 0i32)?,
+                    h_vtoks: PinnedBuf::filled(0, 0i32)?,
+                }),
+                Mutex::new(DraftD2hSlot {
+                    ev_d2h_done: Event::new(sess, false)?,
+                    h_buf: PinnedBuf::filled(max_draft_elems, 0i32)?,
+                    h_vtoks: PinnedBuf::filled(0, 0i32)?,
+                }),
+            ],
+        });
+        Ok(Self {
+            slot: 0,
+            actual_b: 0,
+            eff_steps: 0,
+            vtoks_len: 0,
+            ring,
+        })
+    }
+
+    /// Queues non-blocking `copy_stream` D2H of `[actual_b * eff_steps]` draft IDs into ring slot
+    /// `slot & 1` and returns a live `DsparkDraftTicket` (zero host `stream_sync`).
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn enqueue_draft_d2h(
+        &self,
+        d_draft_out: &DeviceBuffer,
+        ev_compute: &Event,
+        ev_prev_d2h: &Event,
+        slot: usize,
+        actual_b: usize,
+        eff_steps: usize,
+        compute_stream: OnecatStream,
+        copy_stream: OnecatStream,
+    ) -> Result<Self> {
+        let s = slot & 1;
+        let out_n = actual_b * eff_steps;
+        let use_copy = !copy_stream.is_null() && copy_stream != compute_stream;
+        let d2h_stream = if use_copy {
+            ev_compute.record(compute_stream)?;
+            copy_stream
+        } else {
+            compute_stream
+        };
+        {
+            let mut guard = self.ring.slots[s]
+                .lock()
+                .map_err(|_| anyhow::anyhow!("DsparkDraftTicket slot mutex poisoned"))?;
+            if use_copy {
+                ops_mem::stream_wait_event(d2h_stream, ev_compute)?;
+            }
+            if out_n > 0 {
+                let copy_n = out_n.min(guard.h_buf.len());
+                d_draft_out.copy_to_host_slice(&mut guard.h_buf[..copy_n], d2h_stream)?;
+            }
+            guard.ev_d2h_done.record(d2h_stream)?;
+            ev_prev_d2h.record(d2h_stream)?;
+        }
+        Ok(Self {
+            slot: s,
+            actual_b,
+            eff_steps,
+            vtoks_len: 0,
+            ring: Arc::clone(&self.ring),
+        })
+    }
     /// Blocks until the queued `copy_stream` D2H completes and returns `(vtoks, [actual_b * 5] drafts)`.
     pub fn finish_with_vtoks(self) -> Result<(Vec<i32>, Vec<i32>)> {
         if self.actual_b == 0 || self.eff_steps == 0 {

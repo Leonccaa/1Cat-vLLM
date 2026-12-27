@@ -28,6 +28,12 @@ pub(super) const STEP_MODE_STANDARD: u8 = 0;
 pub(super) const STEP_MODE_PREFILL_DSPARK: u8 = 1;
 pub(super) const STEP_MODE_VERIFY6_DSPARK: u8 = 2;
 pub(super) const STEP_MODE_PREFILL_DSPARK_CTX_ONLY: u8 = 3;
+pub(super) const STEP_MODE_BASE_MASK: u8 = 0x0F;
+pub(super) const STEP_LOOP_OP_MASK: u8 = 0xF0;
+pub(super) const STEP_LOOP_OP_BOTH: u8 = 0x00;
+pub(super) const STEP_LOOP_OP_PASS_A_ONLY: u8 = 0x10;
+pub(super) const STEP_LOOP_OP_INTERLEAVE: u8 = 0x20;
+pub(super) const STEP_LOOP_OP_FLUSH_B: u8 = 0x30;
 
 pub(super) const REPLY_STATUS_OK: u8 = 0;
 pub(super) const REPLY_STATUS_ERR: u8 = 1;

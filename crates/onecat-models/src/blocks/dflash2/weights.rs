@@ -20,103 +20,11 @@ use tracing::info;
 use crate::LinearWeight;
 
 use super::{
-    DFLASH2_LEGACY_META_LEN, DFLASH2_MAX_TARGETS, DFlash2HostConfig, DFlash2LayerWeights,
-    DFlash2Meta, DFlash2Shared, PackedM8Weight, SharedDFlash2Engine, df_kv_buffer_layout,
+    DFLASH2_MAX_TARGETS, DFlash2HostConfig, DFlash2LayerWeights, DFlash2Meta, DFlash2Shared,
+    PackedM8Weight, SharedDFlash2Engine, df_kv_buffer_layout,
 };
 
-/// Returns `true` when `arena` contains packed DFlash2 weights (`dflash2.meta` or `dflash2.config_meta`
-/// alongside `dflash2.fc.*`).
-#[inline]
-pub fn has_dflash2_weights(arena: &WeightArena) -> bool {
-    (arena.has("dflash2.meta") || arena.has("dflash2.config_meta"))
-        && (arena.has("dflash2.fc.weight")
-            || arena.has("dflash2.fc.weight_packed")
-            || arena.has("dflash2.fc.qweight"))
-}
-
-/// Reads and parses `dflash2.meta` (or legacy `dflash2.config_meta`) from `WeightArena`.
-/// Returns `Ok(None)` when no DFlash2 weights are packed in the checkpoint.
-pub fn detect_dflash2_meta(
-    arena: &WeightArena,
-    stream: OnecatStream,
-) -> Result<Option<DFlash2Meta>> {
-    if !has_dflash2_weights(arena) {
-        return Ok(None);
-    }
-    let Some((meta_desc, meta_ptr)) = arena
-        .get_opt("dflash2.meta")
-        .or_else(|| arena.get_opt("dflash2.config_meta"))
-    else {
-        return Ok(None);
-    };
-    let meta_len = meta_desc.shape.first().copied().unwrap_or(0) as usize;
-    if meta_len < DFLASH2_LEGACY_META_LEN {
-        bail!(
-            "dflash2 metadata tensor too short: got {meta_len} i32s, need >= {DFLASH2_LEGACY_META_LEN}"
-        );
-    }
-    let raw = ops_mem::read_device_vec::<i32>(DevicePtr::from_raw(meta_ptr), meta_len, stream)?;
-    parse_dflash2_meta_slice(&raw).map(Some)
-}
-
-/// Parses a raw `i32` metadata slice (20-element legacy or 22-element v2.2.1 layout).
-pub fn parse_dflash2_meta_slice(raw: &[i32]) -> Result<DFlash2Meta> {
-    if raw.len() < DFLASH2_LEGACY_META_LEN {
-        bail!(
-            "dflash2 metadata slice too short: got {}, need >= {DFLASH2_LEGACY_META_LEN}",
-            raw.len()
-        );
-    }
-    let num_layers = raw[0] as usize;
-    let hidden_size = raw[1];
-    let intermediate_size = raw[2] as usize;
-    let num_attention_heads = raw[3] as usize;
-    let num_key_value_heads = raw[4] as usize;
-    let head_dim = raw[5];
-    let block_size = (raw[6] as usize).max(2);
-    let mask_token_id = raw[7];
-    let conv_taps = raw[8].max(1);
-    let conv_group_size = raw[9].max(1);
-    let sliding_window = raw[10].max(0);
-    let num_targets = (raw[11] as usize).clamp(1, DFLASH2_MAX_TARGETS);
-    if num_layers == 0 || hidden_size <= 0 || head_dim <= 0 || num_attention_heads == 0 {
-        bail!(
-            "invalid dflash2 metadata dims: layers={num_layers}, hidden={hidden_size}, heads={num_attention_heads}, head_dim={head_dim}"
-        );
-    }
-    let mut target_layer_ids = Vec::with_capacity(num_targets);
-    for &id in raw.iter().skip(12).take(num_targets) {
-        if id < 0 {
-            bail!("invalid negative target_layer_id {id} in dflash2 metadata");
-        }
-        target_layer_ids.push(id as usize);
-    }
-    // Legacy 20-element Qwen4 packs default to `is_causal = true`; v2.2.1 packs encode raw[20].
-    let is_causal = raw.get(20).copied().unwrap_or(1) != 0;
-    let rope_theta = raw
-        .get(21)
-        .copied()
-        .filter(|&bits| bits != 0)
-        .map(|bits| f32::from_bits(bits as u32) as f64)
-        .filter(|t| t.is_finite() && *t > 0.0);
-
-    Ok(DFlash2Meta {
-        num_layers,
-        hidden_size,
-        intermediate_size,
-        num_attention_heads,
-        num_key_value_heads,
-        head_dim,
-        block_size,
-        mask_token_id,
-        conv_taps,
-        conv_group_size,
-        sliding_window,
-        target_layer_ids,
-        is_causal,
-        rope_theta,
-    })
-}
+pub use super::{detect_dflash2_meta, has_dflash2_weights, parse_dflash2_meta_slice};
 
 impl SharedDFlash2Engine {
     /// Initializes a reusable `SharedDFlash2Engine` from packed `WeightArena` tensors and host config.
@@ -215,9 +123,22 @@ impl SharedDFlash2Engine {
         let df_conv_num_groups = df_hidden / meta.conv_group_size;
 
         let fc = LinearWeight::resolve(arena, "dflash2.fc")?;
+        let expected_fc_k = (target_layer_ids.len() as i32) * df_hidden;
+        let fc_is_k_sharded = tp_size > 1
+            && (expected_fc_k % (tp_size as i32)) == 0
+            && fc.in_features() == expected_fc_k / (tp_size as i32);
         let m8_fc = pack_m8_single(sess, &fc, stream)?;
         let (_, hidden_norm) = arena.get("dflash2.hidden_norm.weight")?;
         let (_, df_final_norm) = arena.get("dflash2.norm.weight")?;
+
+        let expected_conv_n = 2 * meta.conv_taps * df_conv_num_groups;
+        let conv_n_local_expected = if tp_size > 1 && (expected_conv_n % (tp_size as i32)) == 0 {
+            Some(expected_conv_n / (tp_size as i32))
+        } else {
+            None
+        };
+        let mut conv_proj_sharded_count = 0usize;
+        let mut conv_proj_full_count = 0usize;
 
         let mut df_layers = Vec::with_capacity(df_num_layers);
         for d in 0..df_num_layers {
@@ -232,6 +153,19 @@ impl SharedDFlash2Engine {
                 LinearWeight::resolve(arena, &format!("{p}.mlp_conv.kernel_projection"))?;
             let gate_up_proj = LinearWeight::resolve(arena, &format!("{p}.mlp.gate_up_proj"))?;
             let down_proj = LinearWeight::resolve(arena, &format!("{p}.mlp.down_proj"))?;
+
+            for cp in [&attn_conv_proj, &mlp_conv_proj] {
+                let n = cp.out_features();
+                if n == expected_conv_n {
+                    conv_proj_full_count += 1;
+                } else if conv_n_local_expected == Some(n) {
+                    conv_proj_sharded_count += 1;
+                } else {
+                    bail!(
+                        "DFlash2 layer {d} conv kernel_projection out_features={n} expected {expected_conv_n} (or {expected_conv_n}/{tp_size})"
+                    );
+                }
+            }
 
             let (m8_qkv, m8_qkv_ns, m8_kv_ctx, m8_kv_ctx_ns) = if let (
                 LinearWeight::Fp16 {
@@ -311,6 +245,12 @@ impl SharedDFlash2Engine {
                 m8_down,
             });
         }
+        if conv_proj_sharded_count > 0 && conv_proj_full_count > 0 {
+            bail!(
+                "DFlash2 mixed sharded ({conv_proj_sharded_count}) and replicated ({conv_proj_full_count}) conv kernel_projection tensors"
+            );
+        }
+        let conv_proj_is_n_sharded = conv_proj_sharded_count > 0;
 
         let rope_theta = meta.rope_theta.unwrap_or(host.rope_theta);
         let df_cos_sin = sess.alloc_buffer(host.max_pos * (df_head_dim as usize) * 4)?;
@@ -327,10 +267,15 @@ impl SharedDFlash2Engine {
         for _ in 0..target_layer_ids.len() {
             d_aux_taps.push(sess.alloc_buffer(host.max_step_tokens * (df_hidden as usize) * 2)?);
         }
-        let d_aux_cat = sess.alloc_buffer(
-            host.max_step_tokens * target_layer_ids.len() * (df_hidden as usize) * 2,
-        )?;
-        let d_ctx_hidden = sess.alloc_buffer(host.max_step_tokens * (df_hidden as usize) * 2)?;
+        // R3: sub-chunk `d_aux_cat` / `d_ctx_hidden` to <= 512 tokens (-252 MiB VRAM on H=6144).
+        let ctx_chunk_cap = host.max_step_tokens.clamp(1, 512);
+        let aux_cat_cols = if fc_is_k_sharded {
+            fc.in_features() as usize
+        } else {
+            target_layer_ids.len() * (df_hidden as usize)
+        };
+        let d_aux_cat = sess.alloc_buffer(ctx_chunk_cap * aux_cat_cols * 2)?;
+        let d_ctx_hidden = sess.alloc_buffer(ctx_chunk_cap * (df_hidden as usize) * 2)?;
 
         let k1 = df_steps + 1;
         let max_df_toks = df_max_batch * k1;
@@ -338,7 +283,12 @@ impl SharedDFlash2Engine {
         let attn_split_counter_slots = i32::try_from(df_max_batch)? * df_local_q;
         let df_q_dim = (df_local_q * df_head_dim) as usize;
         let df_kv_dim = (df_local_kv * df_head_dim) as usize;
-        let df_conv_delta_cols = (2 * meta.conv_taps * df_conv_num_groups) as usize;
+        let df_conv_delta_cols = expected_conv_n as usize;
+        let df_conv_local_cols = if conv_proj_is_n_sharded {
+            df_conv_delta_cols / tp_size
+        } else {
+            0
+        };
         let gdn_rbuf_nmax = host.max_batch.max(df_max_batch).max(1);
 
         let meta_slot_elems = max_df_toks
@@ -361,11 +311,13 @@ impl SharedDFlash2Engine {
             h_ver_meta_slab[11 * meta_slot_elems + i] = host.dummy_gdn_slot;
         }
 
-        // Generalized fused all-layer context KV QPN8 GEMM for any `df_hidden % 128 == 0`
-        // (covers both Qwen4 `H=2048` and Qwen3.8-27B `H=5120`!) when `kv_codec == FP16`.
+        // Generalized fused all-layer context KV QPN8 GEMM for `df_hidden % 128 == 0` across
+        // FP16 / INT8_PER_TOKEN_HEAD / FP8_E4M3 and `df_head_dim in {64, 128}` (Qwen4/Qwen3.8/GLM-5.4).
         let total_ctx_kv_n = df_num_layers * 2 * df_kv_dim;
-        let m8_all_ctx_kv = if host.kv_codec == KvCodecKind::Fp16
-            && df_head_dim == 128
+        let m8_all_ctx_kv = if matches!(
+            host.kv_codec,
+            KvCodecKind::Fp16 | KvCodecKind::Int8PerTokenHead | KvCodecKind::Fp8E4m3
+        ) && (df_head_dim == 64 || df_head_dim == 128)
             && (df_hidden % 128) == 0
             && total_ctx_kv_n.is_multiple_of(32)
         {
@@ -380,7 +332,8 @@ impl SharedDFlash2Engine {
         })?;
 
         let kv_codec = host.kv_codec.to_ffi();
-        let max_step_tokens = host.max_step_tokens;
+        let kv_scratch_rows = ctx_chunk_cap.max(max_df_toks);
+        let is_rank0 = host.rank == 0;
         let shared = Arc::new(DFlash2Shared {
             host,
             kv_codec,
@@ -399,6 +352,8 @@ impl SharedDFlash2Engine {
             conv_num_groups: df_conv_num_groups,
             sliding_window: meta.sliding_window,
             is_causal: meta.is_causal,
+            fc_is_k_sharded,
+            conv_proj_is_n_sharded,
             target_layer_ids,
             tap_slot_for_layer,
             tap_slot_for_next_layer,
@@ -446,6 +401,7 @@ impl SharedDFlash2Engine {
             d_aux_cat,
             d_ctx_hidden,
             d_ctx_kv_all,
+            ctx_chunk_cap,
             meta_slot_elems,
             d_df_meta_slab: sess.alloc_zeroed(5 * meta_slot_elems * 4, stream)?,
             h_df_meta_slab,
@@ -469,10 +425,16 @@ impl SharedDFlash2Engine {
             attn_split_counter_slots,
             d_draft_hidden: sess.alloc_buffer(max_df_toks * (df_hidden as usize) * 2)?,
             d_draft_conv_delta: sess.alloc_buffer(max_df_toks * df_conv_delta_cols * 2)?,
+            d_draft_conv_local: sess.alloc_buffer(max_df_toks * df_conv_local_cols * 2)?,
+            d_draft_conv_gather: sess.alloc_buffer(if conv_proj_is_n_sharded {
+                max_df_toks * df_conv_delta_cols * 2
+            } else {
+                0
+            })?,
             d_draft_conv_out: sess.alloc_buffer(max_df_toks * (df_hidden as usize) * 2)?,
             d_draft_q: sess.alloc_buffer(max_df_toks * df_q_dim * 2)?,
-            d_draft_k: sess.alloc_buffer(max_step_tokens * df_kv_dim * 2)?,
-            d_draft_v: sess.alloc_buffer(max_step_tokens * df_kv_dim * 2)?,
+            d_draft_k: sess.alloc_buffer(kv_scratch_rows * df_kv_dim * 2)?,
+            d_draft_v: sess.alloc_buffer(kv_scratch_rows * df_kv_dim * 2)?,
             d_draft_attn_out: sess.alloc_buffer(max_df_toks * df_q_dim * 2)?,
             d_draft_gate_up: sess.alloc_buffer(max_df_toks * 2 * (df_inter_local as usize) * 2)?,
             d_draft_mlp_mid: sess.alloc_buffer(max_df_toks * (df_inter_local as usize) * 2)?,
@@ -499,6 +461,19 @@ impl SharedDFlash2Engine {
             candidate_selector,
             draft_ring: None,
             draft_ring_slots: Vec::new(),
+            draft_only_graph: false,
+            draft_d2h_ring: crate::deepseek_v41::DsparkDraftTicket::new_d2h_ring_handle(
+                sess,
+                if is_rank0 {
+                    (df_max_batch * df_steps).max(1)
+                } else {
+                    0
+                },
+            )?,
+            ev_draft_compute: [Event::new(sess, false)?, Event::new(sess, false)?],
+            ev_prev_draft_d2h: Event::new(sess, false)?,
+            next_draft_slot: 0,
+            has_prev_draft_d2h: false,
         })
     }
 
@@ -571,6 +546,9 @@ impl SharedDFlash2Engine {
                 df_kv_bytes,
                 df_scale_bytes,
                 fused_ctx_kv = sh.m8_all_ctx_kv.is_some(),
+                fc_k_sharded = sh.fc_is_k_sharded,
+                conv_n_sharded = sh.conv_proj_is_n_sharded,
+                ctx_chunk_cap = self.ctx_chunk_cap,
                 target_layers = ?sh.target_layer_ids,
                 mask_token_id = sh.mask_token_id,
                 "initialized shared DFlash2 parallel-block speculative engine"

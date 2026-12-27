@@ -530,20 +530,21 @@ fn compute_generic_vram_budget(
     } else {
         0.0
     };
-    let formula_weights_bytes =
+    let estimated_weights_bytes = if model_cfg.family == ModelFamily::GlmLoop {
+        model_cfg
+            .glm_loop
+            .resolve_stage_weights_bytes(model_cfg, config, pack_probe, mtp_steps > 0)
+    } else if let Some(p) = pack_probe.filter(|p| p.matches_pp_stage(config)) {
+        let base = p.arena_bytes.saturating_add(p.vision_sidecar_bytes);
+        if p.needs_pp_external_mtp(config, mtp_steps) {
+            base.saturating_add(mtp_weight_bytes.ceil() as u64)
+        } else {
+            base
+        }
+    } else {
         ((embed_and_lm_bytes + sharded_linear_bytes + mtp_weight_bytes + aux_vision_ple_bytes)
             * 1.03)
-            .ceil() as u64;
-    let estimated_weights_bytes = match pack_probe.filter(|p| p.matches_pp_stage(config)) {
-        Some(p) => {
-            let base = p.arena_bytes.saturating_add(p.vision_sidecar_bytes);
-            if p.needs_pp_external_mtp(config, mtp_steps) {
-                base.saturating_add(mtp_weight_bytes.ceil() as u64)
-            } else {
-                base
-            }
-        }
-        None => formula_weights_bytes,
+            .ceil() as u64
     };
 
     let max_tokens = prefill_chunk.max(config.max_concurrency).max(256) as u64;
@@ -552,8 +553,9 @@ fn compute_generic_vram_budget(
     let act_buffers = max_tokens * (8 * h_u64 + 4 * inter_local) * 2;
     let logits_bytes = (config.max_concurrency.max(16) as u64) * (model_cfg.vocab_size as u64) * 4;
     let largest_w_fp16 = (2 * inter_local).max(h_u64) * h_u64 * 2;
-    let fused_gu_extra = max_tokens * (2 * inter_local) * 2;
-    let prefill_fused_gu_ws = largest_w_fp16.saturating_add(fused_gu_extra).min(256 * MIB);
+    let prefill_fused_gu_ws = largest_w_fp16
+        .saturating_add(max_tokens * (2 * inter_local) * 2)
+        .min(256 * MIB);
     let gdn_wy_ws = if model_cfg.num_gdn_layers() > 0 {
         let k_h = (model_cfg.linear_num_key_heads / config.tp_size).max(1) as u64;
         let v_h = (model_cfg.linear_num_value_heads / config.tp_size).max(1) as u64;
@@ -561,22 +563,17 @@ fn compute_generic_vram_budget(
     } else {
         0
     };
-    let fp8_prepack_ws = largest_w_fp16 / 2;
     let dequant_workspace: u64 = (256 * MIB).max(
         prefill_fused_gu_ws
             .max(gdn_wy_ws)
-            .max(fp8_prepack_ws)
+            .max(largest_w_fp16 / 2)
             .saturating_add(4 * MIB),
     );
-    let cuda_runtime_overhead: u64 =
-        if model_cfg.family == ModelFamily::MuseGlimmer && mtp_steps > 0 && config.enable_cudagraph
-        {
-            384 * MIB
-        } else if model_cfg.family == ModelFamily::MuseGlimmer {
-            256 * MIB
-        } else {
-            512 * MIB
-        };
+    let cuda_runtime_overhead: u64 = match model_cfg.family {
+        ModelFamily::MuseGlimmer if mtp_steps > 0 && config.enable_cudagraph => 384 * MIB,
+        ModelFamily::MuseGlimmer => 256 * MIB,
+        _ => 512 * MIB,
+    };
     let local_q = (model_cfg.num_attention_heads / config.tp_size).max(1);
     let dcp_scratch_bytes = estimate_dcp_scratch_bytes(
         config.tp_size,
@@ -585,10 +582,9 @@ fn compute_generic_vram_budget(
         local_q,
         model_cfg.head_dim,
     );
-    let native_ctx = if model_cfg.max_position_embeddings > 0 {
-        model_cfg.max_position_embeddings
-    } else {
-        32_768
+    let native_ctx = match model_cfg.max_position_embeddings {
+        0 => 32_768,
+        n => n,
     };
     let family_aux_bytes = |ctx_tokens: usize| -> u64 {
         crate::glimmer_budget::family_aux_headroom_bytes(
@@ -596,8 +592,13 @@ fn compute_generic_vram_budget(
         )
     };
     let ctx_est0 = 4096usize;
-    let base_act_bytes =
-        act_buffers + logits_bytes + dequant_workspace + cuda_runtime_overhead + dcp_scratch_bytes;
+    let base_act_bytes = if model_cfg.family == ModelFamily::GlmLoop {
+        model_cfg
+            .glm_loop
+            .estimate_scratch_bytes(model_cfg, config, dcp_size, max_tokens, mtp_steps)
+    } else {
+        act_buffers + logits_bytes + dequant_workspace + cuda_runtime_overhead + dcp_scratch_bytes
+    };
     let activation_workspace_bytes = base_act_bytes.saturating_add(family_aux_bytes(ctx_est0));
 
     let gdn_replay = mtp_steps > 0
@@ -650,34 +651,41 @@ fn compute_generic_vram_budget(
         0
     };
     let dcp_div = dcp_size.max(1) as u64;
-    let (eff_kv_bytes, swa_fixed_bytes, kv_block_bytes, non_gdn_prefix_slots) = if model_cfg.family
-        == ModelFamily::DeepseekV41
-    {
-        // Per-64-group symmetric INT8 compressed KV (512B + 32B scales = 544B/row) +
-        // INT8 indexer K (128B + 8B scales = 136B/row) = 680B/comp_row, sharded across DCP.
-        // The 128-token FP16 sliding window lives in a fixed ~185 MiB ring (0 bytes/KV-block).
-        // On PP=4 (10,10,10,10), every stage owns 1.0 comp_row/token (2x ratio-2 or 1x ratio-1);
-        // single-stage PP=1 owns 2.5 comp_rows/token (3x ratio-2 + 1x ratio-1).
-        let comp_rows_per_block = if config.pp_size >= 4 && model_cfg.num_hidden_layers == 40 {
-            block_size
-        } else if config.pp_size == 2 && model_cfg.num_hidden_layers == 40 {
-            (block_size * 3) / 2
+    let (eff_kv_bytes, swa_fixed_bytes, kv_block_bytes, non_gdn_prefix_slots) = if matches!(
+        model_cfg.family,
+        ModelFamily::DeepseekV41 | ModelFamily::GlmLoop
+    ) {
+        let (bpb, slot_bytes) = if model_cfg.family == ModelFamily::GlmLoop {
+            model_cfg.glm_loop.kv_budget_terms(
+                model_cfg.num_hidden_layers,
+                config.pp_size,
+                block_size,
+                dcp_div,
+            )
         } else {
-            (block_size * 5) / 2
+            let comp_rows = if config.pp_size >= 4 && model_cfg.num_hidden_layers == 40 {
+                block_size
+            } else if config.pp_size == 2 && model_cfg.num_hidden_layers == 40 {
+                (block_size * 3) / 2
+            } else {
+                (block_size * 5) / 2
+            };
+            let local_l = model_cfg.num_hidden_layers.div_ceil(config.pp_size.max(1));
+            (
+                (comp_rows * 680).div_ceil(dcp_div),
+                (local_l as u64).saturating_mul(144 * 512 * 2 + 2 * 512 * 4),
+            )
         };
-        let bpb = (comp_rows_per_block * 680).div_ceil(dcp_div);
-        let local_l = model_cfg.num_hidden_layers.div_ceil(config.pp_size.max(1));
-        let dsv41_slot = (local_l as u64).saturating_mul(144 * 512 * 2 + 2 * 512 * 4);
         let min_kv = target_min_kv_bytes(config, model_cfg, bpb, kv_cache_bytes);
-        let (dsv41_slots, _) = crate::state_pool_budget::compute_unified_prefix_state_slots(
+        let (slots, _) = crate::state_pool_budget::compute_unified_prefix_state_slots(
             config.enable_prefix_cache,
-            dsv41_slot,
+            slot_bytes,
             kv_cache_bytes,
             config.max_concurrency.clamp(1, 64),
             min_kv,
             prefix_ratio,
         );
-        (kv_cache_bytes, 0u64, bpb, dsv41_slots)
+        (kv_cache_bytes, 0u64, bpb, slots)
     } else if model_cfg.family == ModelFamily::Inkling2 && local_full_layers > 8 {
         let global_main = (local_full_layers / 6).max(1);
         let swa_main = local_full_layers.saturating_sub(global_main);
@@ -791,30 +799,19 @@ fn compute_generic_vram_budget(
             .unwrap_or(0) as usize;
         (blks, extra)
     };
-    let (base_blocks, _) = kv_blocks_for_ctx(ctx_est0);
-    let base_cap = base_blocks
-        .saturating_sub(1)
-        .saturating_mul(config.block_size);
-    let max_rope_ctx = native_ctx.max(1_048_576);
-    let c_hi = base_cap.min(max_rope_ctx).max(config.block_size);
-    let (lo_blocks, _) = kv_blocks_for_ctx(c_hi);
-    let c_lo = lo_blocks
-        .saturating_sub(1)
-        .saturating_mul(config.block_size);
-    let rope_ctx = if config.max_context > 0 {
-        if config.max_context <= c_lo {
-            config.max_context
-        } else {
-            c_hi
-        }
-    } else {
-        native_ctx.min(c_hi)
+    let cap_of = |blks: usize| blks.saturating_sub(1).saturating_mul(config.block_size);
+    let c_hi = cap_of(kv_blocks_for_ctx(ctx_est0).0)
+        .min(native_ctx.max(1_048_576))
+        .max(config.block_size);
+    let c_lo = cap_of(kv_blocks_for_ctx(c_hi).0);
+    let rope_ctx = match config.max_context {
+        0 => native_ctx.min(c_hi),
+        req if req <= c_lo => req,
+        _ => c_hi,
     }
     .max(config.block_size);
     let (num_kv_blocks, extra_rope) = kv_blocks_for_ctx(rope_ctx);
-    let kv_capacity_tokens = num_kv_blocks
-        .saturating_sub(1)
-        .saturating_mul(config.block_size);
+    let kv_capacity_tokens = cap_of(num_kv_blocks);
     let final_act_bytes = activation_workspace_bytes.saturating_add(extra_rope);
 
     (

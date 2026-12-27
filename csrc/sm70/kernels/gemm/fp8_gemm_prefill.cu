@@ -448,8 +448,12 @@ extern "C" OnecatStatus onecat_gemm_fp8(OnecatSession sess,
     }
   }
 
-  // Decode / Small-M fast path (M <= 16), or zero-workspace fallback.
-  if (desc->m <= 16 || desc->workspace == nullptr ||
+  // Decode / Small-M fast path (M <= 16, or M <= 24 for per-channel QPN8),
+  // or zero-workspace fallback.
+  const bool perch_qpn8_direct =
+      (desc->layout == ONECAT_LAYOUT_FP8_QPN8 && block_n == 1 && num_kb == 1 &&
+       desc->m <= 24);
+  if (desc->m <= 16 || perch_qpn8_direct || desc->workspace == nullptr ||
       desc->workspace_bytes == 0) {
     return launch_fp8_direct_kernel(desc, block_n, block_k, num_kb, cu_stream);
   }

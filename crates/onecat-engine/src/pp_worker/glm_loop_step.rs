@@ -1,0 +1,661 @@
+// SPDX-License-Identifier: LicenseRef-MITNC-1.0
+// Copyright (c) 2025-2026 1CatAI and contributors
+// 1Cat-vLLM 2.3.1 — GLM-5.4 (`GlmLoop`) PP4 Looped Stage Init, CUDA Graph Capture & Step Execution.
+
+use std::collections::HashMap;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Barrier};
+use std::time::Instant;
+
+use anyhow::Result;
+use onecat_models::deepseek_v41::{DSPARK_BLOCK_SIZE, DSPARK_VERIFY_K};
+use onecat_models::glm_loop::{GLM_LOOP_PASS_B_GRAPH_BIT, GlmLoopPass, GlmPipelineConfig};
+use onecat_models::{
+    DeepseekV41Rank, GlmLoopRank, GraphCaptureDims, MTP_DRAFT_GRAPH_BASE, ModelRunner,
+    spec_graph_key,
+};
+use onecat_ops::mem as ops_mem;
+use onecat_ops::{Comm, DevicePtr, GraphCache, OnecatStream, Session, stream_sync};
+use onecat_plan::{EngineConfig, ModelConfig, SM70ExecutionPlan};
+use onecat_weights::{LoadOptions, WeightArena};
+use tracing::{info, warn};
+
+use super::RankCacheEvictor;
+use super::adaptive_verify::{verify_capture_shapes, verify_graph_key};
+use super::glm_loop_async::GlmRecvPlanBus;
+use super::ib_ring::PpIbRecvShared;
+use super::stage_step::execute_pp_rank_step;
+use super::stage_step_spec::{
+    preinit_sparse_state_tls, record_output_tokens_tls, run_standard_sample,
+};
+use super::stage_worker::{
+    PinnedI32Buf, StageAsyncState, StageRankInit, StageRankReply, StageSamplerBufs,
+};
+use super::stage_worker_init::stage_rank_init;
+use super::wire::{PpStepWire, PpWireFrame, StageStepReply};
+
+pub(super) enum PpStageRunner {
+    DeepseekV41(Box<DeepseekV41Rank>),
+    GlmLoop(Box<GlmLoopRank>),
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn init_pp_stage_runner(
+    rank: usize,
+    world_size: usize,
+    sess: &Session,
+    tp_comm: Option<&Comm>,
+    dcp_comm: Option<Comm>,
+    pp_send_comm: Option<Comm>,
+    pp_loop_comm: Option<Comm>,
+    config: &EngineConfig,
+    dspark_dir: Option<&std::path::Path>,
+    model_cfg: &ModelConfig,
+    plan: &SM70ExecutionPlan,
+    tp_barrier: &Barrier,
+    graph_abort: &AtomicBool,
+) -> Result<(PpStageRunner, GraphCache, StageSamplerBufs, StageRankInit)> {
+    if model_cfg.family.uses_looped_pp() {
+        glm_stage_rank_init(
+            rank,
+            world_size,
+            sess,
+            tp_comm,
+            dcp_comm,
+            pp_send_comm,
+            pp_loop_comm,
+            config,
+            model_cfg,
+            plan,
+            tp_barrier,
+            graph_abort,
+        )
+        .map(|(r, gc, sb, rep)| (PpStageRunner::GlmLoop(Box::new(r)), gc, sb, rep))
+    } else {
+        stage_rank_init(
+            rank,
+            world_size,
+            sess,
+            tp_comm,
+            dcp_comm,
+            pp_send_comm,
+            config,
+            dspark_dir,
+            model_cfg,
+            plan,
+            tp_barrier,
+            graph_abort,
+        )
+        .map(|(r, gc, sb, rep)| (PpStageRunner::DeepseekV41(Box::new(r)), gc, sb, rep))
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn execute_pp_stage_runner_step(
+    runner: &mut PpStageRunner,
+    rank: usize,
+    world_size: usize,
+    sess: &Session,
+    tp_comm: Option<&Comm>,
+    graph_cache: &GraphCache,
+    sb: &mut StageSamplerBufs,
+    async_state: &mut StageAsyncState,
+    tp_barrier: &Barrier,
+    recv_ok: &AtomicBool,
+    step_seq: u64,
+    async_recv_gen: Option<u64>,
+    ib_recv_shared: Option<&PpIbRecvShared>,
+    glm_recv_bus: Option<&GlmRecvPlanBus>,
+    frame: &Arc<PpWireFrame>,
+    vocab_size: i32,
+    stream: OnecatStream,
+    raw_send_stream: Option<OnecatStream>,
+    raw_loop_stream: Option<OnecatStream>,
+) -> Result<StageRankReply> {
+    match runner {
+        PpStageRunner::DeepseekV41(r) => execute_pp_rank_step(
+            rank,
+            world_size,
+            sess,
+            tp_comm,
+            r,
+            graph_cache,
+            sb,
+            async_state,
+            tp_barrier,
+            recv_ok,
+            step_seq,
+            async_recv_gen,
+            ib_recv_shared,
+            frame,
+            vocab_size,
+            stream,
+            raw_send_stream,
+        ),
+        PpStageRunner::GlmLoop(r) => super::glm_loop_exec::execute_glm_pp_rank_step(
+            rank,
+            world_size,
+            sess,
+            tp_comm,
+            r,
+            graph_cache,
+            sb,
+            async_state,
+            tp_barrier,
+            recv_ok,
+            step_seq,
+            ib_recv_shared,
+            glm_recv_bus,
+            frame,
+            vocab_size,
+            stream,
+            raw_send_stream,
+            raw_loop_stream,
+        ),
+    }
+}
+
+#[inline]
+fn stage_passes(pp_stage: usize) -> (GlmLoopPass, Option<GlmLoopPass>) {
+    match pp_stage {
+        0 => (GlmLoopPass::Stage0, None),
+        1 => (GlmLoopPass::Stage1PassA, Some(GlmLoopPass::Stage1PassB)),
+        2 => (GlmLoopPass::Stage2PassA, Some(GlmLoopPass::Stage2PassB)),
+        _ => (GlmLoopPass::Stage3, None),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn capture_glm_passes(
+    sess: &Session,
+    tp_comm: Option<&Comm>,
+    runner: &mut GlmLoopRank,
+    graph_cache: &GraphCache,
+    dims: GraphCaptureDims,
+    gkey: u64,
+    tp_barrier: &Barrier,
+    stream: OnecatStream,
+) -> Result<()> {
+    let (pass_a, pass_b) = stage_passes(runner.pp_stage());
+    runner.forward_pass(sess, tp_comm, pass_a, dims, None, stream)?;
+    if let Some(pb) = pass_b {
+        runner.forward_pass(sess, tp_comm, pb, dims, None, stream)?;
+    }
+    stream_sync(stream)?;
+    tp_barrier.wait();
+
+    graph_cache.begin_capture(stream)?;
+    let ra = runner.forward_pass(sess, tp_comm, pass_a, dims, None, stream);
+    let ea = graph_cache.end_capture(gkey, stream);
+    ra?;
+    ea?;
+
+    if let Some(pb) = pass_b {
+        graph_cache.begin_capture(stream)?;
+        let rb = runner.forward_pass(sess, tp_comm, pb, dims, None, stream);
+        let eb = graph_cache.end_capture(gkey | GLM_LOOP_PASS_B_GRAPH_BIT, stream);
+        rb?;
+        eb?;
+    }
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn glm_stage_rank_init(
+    rank: usize,
+    world_size: usize,
+    sess: &Session,
+    tp_comm: Option<&Comm>,
+    dcp_comm: Option<Comm>,
+    pp_send_comm: Option<Comm>,
+    pp_loop_comm: Option<Comm>,
+    config: &EngineConfig,
+    model_cfg: &ModelConfig,
+    plan: &SM70ExecutionPlan,
+    tp_barrier: &Barrier,
+    graph_abort: &AtomicBool,
+) -> Result<(GlmLoopRank, GraphCache, StageSamplerBufs, StageRankInit)> {
+    let prep_res = (|| -> Result<(GlmLoopRank, onecat_weights::LoadTimings, OnecatStream)> {
+        sess.bind_thread()?;
+        onecat_ops::linear::load_gemm_code(sess, sess.compute_stream())?;
+        let load_opts = LoadOptions {
+            loader_threads: config.loader_threads,
+            ring_slots: 4,
+            chunk_bytes: 16 * 1024 * 1024,
+            repack_qpn2: config.repack_qpn2_on_load,
+            strict_plan: config.strict_plan,
+        };
+        let _evictor = RankCacheEvictor::maybe_start(&config.pack_dir, rank, world_size);
+        let arena = WeightArena::load_rank(
+            sess,
+            tp_comm,
+            &config.pack_dir,
+            rank,
+            world_size,
+            &load_opts,
+        )?;
+        drop(_evictor);
+        let timings = arena.timings.clone();
+
+        let pp_loop_peer = if config.pp_stage == 2 { 1 } else { 0 };
+        let pp_cfg = GlmPipelineConfig {
+            pp_recv_comm: None,
+            pp_send_comm,
+            pp_loop_comm,
+            dcp_comm,
+            pp_recv_peer: 0,
+            pp_send_peer: 1,
+            pp_loop_peer,
+            pp_stage: config.pp_stage,
+            pp_size: config.pp_size,
+        };
+        let mut runner =
+            GlmLoopRank::new_with_pp(sess, arena, model_cfg, plan, rank, Some(pp_cfg))?;
+        runner.set_pp_external_io(true);
+
+        let stream = sess.compute_stream();
+        runner.reconcile_lm_head_packs(sess, tp_comm, stream)?;
+        runner.warmup_comm(sess, tp_comm, stream)?;
+        if runner.is_last_stage() {
+            preinit_sparse_state_tls(sess, world_size, model_cfg.vocab_size)?;
+        }
+        Ok((runner, timings, stream))
+    })();
+    if prep_res.is_err() {
+        graph_abort.store(true, Ordering::Release);
+        if let Some(c) = tp_comm {
+            let _ = onecat_ops::comm::abort(c);
+        }
+    }
+    tp_barrier.wait();
+    if graph_abort.load(Ordering::Acquire) {
+        return Err(prep_res.err().unwrap_or_else(|| {
+            anyhow::anyhow!("peer TP rank failed during GLM-5.4 PP stage init")
+        }));
+    }
+    let (mut runner, timings, stream) = prep_res?;
+
+    let graph_cache = GraphCache::new(sess)?;
+    let max_batch = plan
+        .graph_buckets
+        .iter()
+        .copied()
+        .max()
+        .unwrap_or(plan.max_concurrency)
+        .max(plan.max_concurrency)
+        .max(1);
+    let max_out_tokens = (max_batch * DSPARK_VERIFY_K).max(64);
+    let sampler_bufs = StageSamplerBufs {
+        d_out_tokens: sess.alloc_zeroed(max_out_tokens * 4, stream)?,
+        h_out_tokens: PinnedI32Buf::new_zeroed(max_out_tokens)?,
+    };
+
+    let t_graph = Instant::now();
+    let mut captured_buckets = Vec::new();
+    let is_pd_prefill = plan.scheduler.pd_role == onecat_plan::PdRole::Prefill;
+    if plan.enable_cudagraph && !is_pd_prefill && !plan.graph_buckets.is_empty() {
+        for &bucket in &plan.graph_buckets {
+            let dims = runner.prepare_graph_capture(sess, bucket, stream)?;
+            let cap_res = capture_glm_passes(
+                sess,
+                tp_comm,
+                &mut runner,
+                &graph_cache,
+                dims,
+                bucket as u64,
+                tp_barrier,
+                stream,
+            );
+            if cap_res.is_err() {
+                graph_abort.store(true, Ordering::Release);
+            }
+            tp_barrier.wait();
+            if let Err(ref e) = cap_res {
+                warn!(
+                    pp_stage = config.pp_stage,
+                    rank,
+                    bucket,
+                    error = %e,
+                    "GLM-5.4 decode CUDA Graph capture failed; falling back to eager"
+                );
+                break;
+            }
+            if graph_abort.load(Ordering::Acquire) {
+                break;
+            }
+            captured_buckets.push(bucket);
+        }
+    }
+
+    let mut captured_verify_buckets = Vec::new();
+    let mut captured_verify_shapes = Vec::new();
+    if plan.enable_cudagraph && !is_pd_prefill && config.mtp_steps > 0 {
+        graph_abort.store(false, Ordering::Release);
+        tp_barrier.wait();
+        for &(vb, vk) in &verify_capture_shapes(config.spec_dynamic) {
+            if vb > runner.max_batch_cap() {
+                continue;
+            }
+            let dims = runner.prepare_verify_capture(sess, vb, vk, stream)?;
+            let gkey = verify_graph_key(vb, vk);
+            let cap_res = capture_glm_passes(
+                sess,
+                tp_comm,
+                &mut runner,
+                &graph_cache,
+                dims,
+                gkey,
+                tp_barrier,
+                stream,
+            );
+            runner.dflash2_set_aux_capture(false);
+            if cap_res.is_err() {
+                graph_abort.store(true, Ordering::Release);
+            }
+            tp_barrier.wait();
+            if let Err(ref e) = cap_res {
+                warn!(
+                    pp_stage = config.pp_stage,
+                    rank,
+                    verify_batch = vb,
+                    verify_k = vk,
+                    error = %e,
+                    "GLM-5.4 verify CUDA Graph capture failed; using eager verify"
+                );
+                break;
+            }
+            if graph_abort.load(Ordering::Acquire) {
+                break;
+            }
+            captured_verify_shapes.push((vb, vk));
+            if vk == DSPARK_VERIFY_K {
+                captured_verify_buckets.push(vb);
+            }
+        }
+        // Stage 3: capture ALL `vb <= 4` DFlash2 draft shapes across active `dk = 5, 3, 2` FIRST,
+        // then `vb > 4` shapes (treating high-vb OOM as non-fatal in strict TP lockstep!).
+        if runner.has_dflash2() {
+            let max_k = runner.mtp_steps();
+            let df_capture_shapes = order_dflash2_capture_shapes(&captured_verify_shapes);
+            let mut df_buckets = Vec::new();
+            let mut captured_df_shapes: Vec<(usize, usize)> = Vec::new();
+            let mut failed_df_min_vk: HashMap<usize, usize> = HashMap::new();
+            for &(vb, vk) in &df_capture_shapes {
+                let dk = vk.saturating_sub(1).clamp(1, max_k);
+                let dkey = spec_graph_key(MTP_DRAFT_GRAPH_BASE, vb, dk, max_k);
+                if vb > runner.mtp_max_batch()
+                    || failed_df_min_vk
+                        .get(&vb)
+                        .is_some_and(|&min_vk| vk >= min_vk)
+                    || captured_df_shapes.contains(&(vb, dk))
+                {
+                    continue;
+                }
+                tp_barrier.wait();
+                graph_abort.store(false, Ordering::Release);
+                tp_barrier.wait();
+                let warm_res = (|| -> Result<()> {
+                    runner.prepare_dflash2_draft_capture(vb, dk, stream)?;
+                    runner.forward_dflash2_draft_captured(sess, tp_comm, vb, dk, stream)?;
+                    stream_sync(stream)?;
+                    Ok(())
+                })();
+                if warm_res.is_err() {
+                    graph_abort.store(true, Ordering::Release);
+                }
+                tp_barrier.wait();
+                let warm_failed = graph_abort.load(Ordering::Acquire);
+                let cap_res = if warm_failed {
+                    warm_res
+                } else {
+                    let r = (|| -> Result<()> {
+                        graph_cache.begin_capture(stream)?;
+                        let fr =
+                            runner.forward_dflash2_draft_captured(sess, tp_comm, vb, dk, stream);
+                        let er = graph_cache.end_capture(dkey, stream);
+                        fr?;
+                        er?;
+                        Ok(())
+                    })();
+                    if r.is_err() {
+                        graph_abort.store(true, Ordering::Release);
+                    }
+                    r
+                };
+                tp_barrier.wait();
+                let any_err = graph_abort.load(Ordering::Acquire);
+                if let Err(ref e) = cap_res {
+                    warn!(
+                        pp_stage = config.pp_stage,
+                        rank,
+                        vb,
+                        dk,
+                        error = %e,
+                        "GLM-5.4 Stage-3 DFlash2 draft CUDA Graph capture failed; using eager draft"
+                    );
+                }
+                if any_err {
+                    if vb > 4 {
+                        failed_df_min_vk
+                            .entry(vb)
+                            .and_modify(|min_vk| *min_vk = (*min_vk).min(vk))
+                            .or_insert(vk);
+                        if !warm_failed {
+                            tp_barrier.wait();
+                            graph_abort.store(false, Ordering::Release);
+                            tp_barrier.wait();
+                            if cap_res.is_ok() {
+                                graph_abort.store(true, Ordering::Release);
+                            }
+                            tp_barrier.wait();
+                            if graph_abort.load(Ordering::Acquire) {
+                                df_buckets.retain(|&b| b != vb);
+                            }
+                        }
+                        continue;
+                    }
+                    break;
+                }
+                captured_df_shapes.push((vb, dk));
+                if !df_buckets.contains(&vb) {
+                    df_buckets.push(vb);
+                }
+            }
+            runner.set_dflash2_graph_buckets(df_buckets);
+        }
+    }
+    let graph_s = t_graph.elapsed().as_secs_f64();
+
+    let recv_ring_info = if rank == 0 && !runner.is_first_stage() {
+        let (ring_ptrs, full_ptr, slot_bytes) = runner.pp_recv_ring_ptrs();
+        Some((
+            ring_ptrs,
+            full_ptr,
+            slot_bytes,
+            runner.pp_recv_bytes_per_token(),
+        ))
+    } else {
+        None
+    };
+
+    if rank == 0 {
+        info!(
+            pp_stage = config.pp_stage,
+            has_dflash2 = runner.has_dflash2(),
+            buckets = ?captured_buckets,
+            verify_shapes = ?captured_verify_shapes,
+            graph_s = format!("{graph_s:.3}"),
+            "GLM-5.4 PP stage ready"
+        );
+    }
+
+    let report = StageRankInit {
+        rank,
+        timings,
+        graph_s,
+        captured_buckets,
+        captured_verify_buckets,
+        captured_verify_shapes,
+        has_dspark: runner.has_dflash2(),
+        has_vision_tower: false,
+        usable_kv_blocks: runner.usable_kv_blocks(),
+        usable_gdn_slots: runner.usable_gdn_slots(),
+        num_prefix_slots: runner.num_gdn_prefix_slots(),
+        graph_max_kv_len: runner.graph_max_kv_len(),
+        recv_ring_info,
+        pd_kv_view: None,
+    };
+    Ok((runner, graph_cache, sampler_bufs, report))
+}
+
+/// Orders Stage-3 DFlash2 draft capture shapes so ALL `vb <= 4` shapes across active draft lengths
+/// (`dk = 5, 3, 2`, i.e. `vk = 6, 4, 3`) capture FIRST, and for `vb > 4` smaller active widths
+/// (`(8, 4)`, `(16, 3)`) capture ahead of larger `vk = 5, 6` shapes that may OOM.
+fn order_dflash2_capture_shapes(shapes: &[(usize, usize)]) -> Vec<(usize, usize)> {
+    let mut ordered = shapes.to_vec();
+    ordered.sort_by_key(|&(vb, vk)| {
+        if vb <= 4 {
+            let vk_prio: usize = match vk {
+                6 => 0,
+                4 => 1,
+                3 => 2,
+                5 => 3,
+                2 => 4,
+                _ => 5,
+            };
+            (0u8, vk_prio, vb, vk)
+        } else {
+            let vk_prio: usize = match (vb >= 16, vk) {
+                (true, 3) | (false, 4) => 0,
+                (true, 2) | (false, 3) => 1,
+                (true, 4) | (false, 2) => 2,
+                (_, 5) => 3,
+                (_, 6) => 4,
+                _ => 5,
+            };
+            (1u8, vb, vk_prio, vk)
+        }
+    });
+    ordered
+}
+
+/// Finishes Stage-3 non-verify sampling (standard decode or prefill-with-DFlash2 seed draft).
+#[allow(clippy::too_many_arguments)]
+pub(super) fn finish_glm_stage3_standard(
+    rank: usize,
+    world_size: usize,
+    sess: &Session,
+    tp_comm: Option<&Comm>,
+    graph_cache: &GraphCache,
+    tp_barrier: &Barrier,
+    runner: &mut GlmLoopRank,
+    sb: &mut StageSamplerBufs,
+    async_state: &mut StageAsyncState,
+    step: &PpStepWire,
+    is_prefill_dspark: bool,
+    vocab_size: i32,
+    stream: OnecatStream,
+) -> Result<StageRankReply> {
+    let b = step.input.num_seqs as usize;
+    let need_all = is_prefill_dspark && runner.has_dflash2();
+    let logprobs = if step.is_pure_greedy() && !step.requests_logprobs() && !step.has_penalties() {
+        runner.greedy_argmax_prepared(
+            tp_comm,
+            step.input.num_seqs,
+            sb.d_out_tokens.as_mut_ptr().cast::<i32>(),
+            stream,
+        )?;
+        ops_mem::memcpy_d2h_slice_async(
+            &mut sb.h_out_tokens.as_mut_slice()[..b],
+            DevicePtr::from_buf(&sb.d_out_tokens),
+            stream,
+        )?;
+        stream_sync(stream)?;
+        async_state.prep_pending = false;
+        Vec::new()
+    } else {
+        let lps = run_standard_sample(
+            rank, world_size, sess, tp_comm, tp_barrier, runner, sb, step, vocab_size, need_all,
+            stream,
+        )?;
+        ops_mem::memcpy_d2h_slice_async(
+            &mut sb.h_out_tokens.as_mut_slice()[..b],
+            DevicePtr::from_buf(&sb.d_out_tokens),
+            stream,
+        )?;
+        stream_sync(stream)?;
+        async_state.prep_pending = false;
+        lps
+    };
+    let tokens = sb.h_out_tokens.as_slice()[..b].to_vec();
+    if step.has_penalties() {
+        record_output_tokens_tls(&step.input.state_slots, &tokens);
+    }
+
+    if is_prefill_dspark && runner.has_dflash2() {
+        let drafts = runner.dflash2_commit_prefill_and_draft(
+            sess,
+            tp_comm,
+            graph_cache,
+            &step.input,
+            Some(&tokens),
+            DSPARK_BLOCK_SIZE,
+            stream,
+        )?;
+        if rank != 0 {
+            async_state.prep_pending = true;
+        }
+        Ok(StageRankReply::Ready(if rank == 0 {
+            StageStepReply::PrefillDspark {
+                tokens,
+                drafts,
+                logprobs,
+            }
+        } else {
+            StageStepReply::Empty
+        }))
+    } else {
+        Ok(StageRankReply::Ready(if rank == 0 {
+            StageStepReply::Standard { tokens, logprobs }
+        } else {
+            StageStepReply::Empty
+        }))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn dflash2_capture_order_prioritizes_small_vb_active_dk() {
+        let raw = vec![
+            (1, 6),
+            (2, 6),
+            (4, 6),
+            (5, 6),
+            (8, 6),
+            (8, 4),
+            (16, 6),
+            (16, 3),
+            (1, 5),
+            (2, 4),
+            (4, 3),
+            (6, 4),
+            (8, 3),
+        ];
+        let ordered = order_dflash2_capture_shapes(&raw);
+        let first_high = ordered
+            .iter()
+            .position(|&(vb, _)| vb > 4)
+            .unwrap_or(ordered.len());
+        assert_eq!(first_high, 6);
+        assert_eq!(&ordered[..5], &[(1, 6), (2, 6), (4, 6), (2, 4), (4, 3)]);
+        assert_eq!(ordered[5], (1, 5));
+        assert_eq!(ordered[6], (5, 6));
+        let pos = |shape: (usize, usize)| ordered.iter().position(|&s| s == shape);
+        assert!(matches!((pos((8, 4)), pos((8, 6))), (Some(a), Some(b)) if a < b));
+        assert!(matches!((pos((8, 3)), pos((8, 6))), (Some(a), Some(b)) if a < b));
+        assert!(matches!((pos((16, 3)), pos((16, 6))), (Some(a), Some(b)) if a < b));
+    }
+}

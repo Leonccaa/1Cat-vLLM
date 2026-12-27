@@ -197,6 +197,54 @@ pub(crate) struct PpStepWire {
 }
 
 impl PpStepWire {
+    pub(super) fn empty_flush() -> Self {
+        Self {
+            input: StepInput {
+                lora_adapter_ids: Vec::new(),
+                token_ids: Vec::new(),
+                positions: Vec::new(),
+                slot_mapping: Vec::new(),
+                block_table: Vec::new(),
+                max_blocks_per_seq: 0,
+                seq_lens: Vec::new(),
+                query_start_loc: vec![0],
+                state_slots: Vec::new(),
+                reset_state_slots: Vec::new(),
+                logit_token_indices: Vec::new(),
+                num_seqs: 0,
+                num_tokens: 0,
+                max_q_len: 1,
+                max_kv_len: 0,
+                is_pure_decode: true,
+                mtp_shifted_tokens: Vec::new(),
+                mtp_seq_slots: Vec::new(),
+                mtp_produces_output: Vec::new(),
+                engram_prefix_seeds: Vec::new(),
+                vision_inputs: Vec::new(),
+                mrope_positions: None,
+                rope_pos_deltas: Vec::new(),
+            },
+            graph_bucket: None,
+            temperatures: Vec::new(),
+            top_ps: Vec::new(),
+            top_ks: Vec::new(),
+            min_ps: Vec::new(),
+            repetition_penalties: Vec::new(),
+            presence_penalties: Vec::new(),
+            frequency_penalties: Vec::new(),
+            logit_bias: Vec::new(),
+            token_mask_bitmasks: Vec::new(),
+            want_logprobs: Vec::new(),
+            top_logprobs: Vec::new(),
+            restore_state_copies: Vec::new(),
+            save_state_copies: Vec::new(),
+            penalty_history_seeds: Vec::new(),
+            all_greedy: true,
+            seeds: Vec::new(),
+            step_offset: 0,
+        }
+    }
+
     #[inline]
     pub(super) fn has_penalties(&self) -> bool {
         self.repetition_penalties

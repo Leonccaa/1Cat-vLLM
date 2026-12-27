@@ -7,10 +7,10 @@ use std::ptr;
 
 use anyhow::Result;
 use onecat_sys::ffi::{
-    OnecatHc1HopDesc, OnecatHcCombineDesc, OnecatHcNormDesc, OnecatHcPack1HopDesc,
-    OnecatHcPeerPool, OnecatHcPeerReduceDesc, OnecatHcPeerUpMixDesc, OnecatMoeSigmoidTopkDesc,
-    OnecatNgramDilatedConvDesc, OnecatNgramGateDesc, OnecatRmsNormDesc, OnecatStatus, OnecatStream,
-    OnecatWideResDesc,
+    OnecatDampGateDesc, OnecatHc1HopDesc, OnecatHcCombineDesc, OnecatHcNormDesc,
+    OnecatHcPack1HopDesc, OnecatHcPeerPool, OnecatHcPeerReduceDesc, OnecatHcPeerUpMixDesc,
+    OnecatMoeSigmoidTopkDesc, OnecatNgramDilatedConvDesc, OnecatNgramGateDesc, OnecatRmsNormDesc,
+    OnecatStatus, OnecatStream, OnecatWideResDesc,
 };
 use onecat_sys::{Comm, Session, check, ffi};
 
@@ -513,5 +513,35 @@ pub fn moe_gate_sigmoid_bias_topk_fp16(
     stream: OnecatStream,
 ) -> Result<()> {
     check(unsafe { ffi::onecat_moe_gate_sigmoid_bias_topk_fp16(desc, stream) })?;
+    Ok(())
+}
+
+#[inline]
+pub fn damp_gate_entry_fp16(desc: &OnecatDampGateDesc, stream: OnecatStream) -> Result<()> {
+    check(unsafe { ffi::onecat_norm_damp_gate_entry_fp16(desc, stream) })?;
+    Ok(())
+}
+
+#[inline]
+pub fn damp_gate_exit_fp16(desc: &OnecatDampGateDesc, stream: OnecatStream) -> Result<()> {
+    check(unsafe { ffi::onecat_norm_damp_gate_exit_fp16(desc, stream) })?;
+    Ok(())
+}
+
+#[inline]
+pub fn norm_f32_to_f16(
+    src_fp32: DevicePtr,
+    dst_fp16: DeviceMutPtr,
+    numel: i64,
+    stream: OnecatStream,
+) -> Result<()> {
+    check(unsafe {
+        ffi::onecat_norm_f32_to_f16(
+            src_fp32.as_typed_ptr::<f32>(),
+            dst_fp16.as_mut_ptr(),
+            numel,
+            stream,
+        )
+    })?;
     Ok(())
 }

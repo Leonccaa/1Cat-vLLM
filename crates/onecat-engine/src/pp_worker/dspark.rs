@@ -9,13 +9,42 @@ use onecat_models::deepseek_v41::{DSPARK_BLOCK_SIZE, DSPARK_VERIFY_K};
 
 use crate::request::TokenLogprobInfo;
 
-use super::adaptive_verify::DSPARK_MAX_CONCURRENCY;
+use super::adaptive_verify::{DSPARK_MAX_CONCURRENCY, resolve_glm_loop_verify_k};
 use super::coordinator::{InFlightMb, InFlightSeq, PpCoordinator};
-use super::radix_sync::plan_micro_batches;
+use super::prefill_pipe::prefill_step_conflicts_with_in_flight;
+use super::radix_sync::{MicroBatchSlice, plan_micro_batches};
 use super::wire::{
-    PpStepResult, PpStepWire, STEP_MODE_PREFILL_DSPARK, STEP_MODE_PREFILL_DSPARK_CTX_ONLY,
-    STEP_MODE_STANDARD, STEP_MODE_VERIFY6_DSPARK, StageStepReply,
+    PpStepResult, PpStepWire, STEP_LOOP_OP_INTERLEAVE, STEP_LOOP_OP_PASS_A_ONLY,
+    STEP_MODE_PREFILL_DSPARK, STEP_MODE_PREFILL_DSPARK_CTX_ONLY, STEP_MODE_STANDARD,
+    STEP_MODE_VERIFY6_DSPARK, StageStepReply,
 };
+
+/// Plans verify micro-batches for PP decode. For looped PP4 (`uses_looped_pp && pp_size == 4`),
+/// splits `C = 2..=8` into 2 balanced micro-batches (run with `STEP_LOOP_OP_BOTH` so every
+/// micro-batch stays at `vb <= 4, M <= 16` with zero stash bubble), while `C >= 9` uses 4
+/// micro-batches with `STEP_LOOP_OP_INTERLEAVE`. Non-looped models delegate unchanged to
+/// `plan_micro_batches`.
+pub(super) fn plan_verify_micro_batches(
+    indices: &[usize],
+    pp_size: usize,
+    uses_looped_pp: bool,
+) -> Vec<MicroBatchSlice> {
+    let c = indices.len();
+    if uses_looped_pp && pp_size == 4 && c == 2 {
+        let first = c.div_ceil(2);
+        return vec![
+            MicroBatchSlice {
+                micro_batch_id: 0,
+                seq_indices: indices[..first].to_vec(),
+            },
+            MicroBatchSlice {
+                micro_batch_id: 1,
+                seq_indices: indices[first..].to_vec(),
+            },
+        ];
+    }
+    plan_micro_batches(indices, pp_size)
+}
 
 impl PpCoordinator {
     /// Executes one PP step and returns `PpStepResult` (`accepted_per_seq`, optional per-seq
@@ -47,12 +76,7 @@ impl PpCoordinator {
             // in flight (e.g. reused slot). Fresh concurrent sequences carry disjoint
             // slots and reset strictly in FIFO frame order on every stage, so draining
             // unconditionally would insert a ~0.75s 4-stage bubble per new sequence.
-            if step
-                .input
-                .reset_state_slots
-                .iter()
-                .any(|s| self.in_flight_prefill_slots.contains(s))
-            {
+            if prefill_step_conflicts_with_in_flight(&step, &self.in_flight_prefill_slots) {
                 self.drain_in_flight_prefill()?;
             }
             for &slot in &step.input.reset_state_slots {
@@ -183,9 +207,12 @@ impl PpCoordinator {
         //    requesting grammar masks or logprobs are isolated per-sequence into `plain_indices`
         //    so the rest of the batch stays speculative.
         if use_dspark && b <= DSPARK_MAX_CONCURRENCY {
-            let active_verify_k =
+            let active_verify_k = if self.uses_looped_pp {
+                resolve_glm_loop_verify_k(b, self.spec_dynamic)
+            } else {
                 self.adaptive_verify
-                    .resolve_verify_k(b, self.pp_size, self.spec_dynamic);
+                    .resolve_verify_k(b, self.pp_size, self.spec_dynamic)
+            };
             let active_draft_k = active_verify_k.saturating_sub(1);
             let mut verify_indices = Vec::with_capacity(b);
             let mut plain_indices = Vec::new();
@@ -290,7 +317,9 @@ impl PpCoordinator {
                     .map(|m| m.micro_batch_id + 1)
                     .max()
                     .unwrap_or(0);
-                let planned = plan_micro_batches(&verify_indices, self.pp_size);
+                let planned =
+                    plan_verify_micro_batches(&verify_indices, self.pp_size, self.uses_looped_pp);
+                let total_mbs_planned = running_mbs.len() + planned.len();
                 for (mb_idx, mb_slice) in planned.iter().enumerate() {
                     let slice = &mb_slice.seq_indices;
                     let mb_id = base_mb_id + mb_slice.micro_batch_id;
@@ -319,7 +348,20 @@ impl PpCoordinator {
                         step.step_offset,
                         false,
                     )?;
-                    let frame = self.next_frame(verify_step, STEP_MODE_VERIFY6_DSPARK, mb_id);
+                    let use_loop_interleave = self.uses_looped_pp
+                        && self.pp_size == 4
+                        && (total_mbs_planned >= 3 || self.loop_b_pending);
+                    let frame_mode = if use_loop_interleave {
+                        if self.loop_b_pending {
+                            STEP_MODE_VERIFY6_DSPARK | STEP_LOOP_OP_INTERLEAVE
+                        } else {
+                            self.loop_b_pending = true;
+                            STEP_MODE_VERIFY6_DSPARK | STEP_LOOP_OP_PASS_A_ONLY
+                        }
+                    } else {
+                        STEP_MODE_VERIFY6_DSPARK
+                    };
+                    let frame = self.next_frame(verify_step, frame_mode, mb_id);
                     self.send_and_run_stage0(frame)?;
                     running_mbs.push(RunningMb {
                         micro_batch_id: mb_id,
@@ -353,7 +395,12 @@ impl PpCoordinator {
                         0
                     };
 
+                let total_running = running_mbs.len();
                 for (mb_idx, mb) in running_mbs.into_iter().enumerate() {
+                    let remaining_after = total_running - mb_idx - 1;
+                    if self.loop_b_pending && remaining_after + self.in_flight.len() == 0 {
+                        self.flush_loop_pending_b()?;
+                    }
                     let (reply_mb_id, accepted_counts, accepted_tokens, new_drafts) =
                         self.read_verify_reply()?;
                     if reply_mb_id != mb.micro_batch_id {
@@ -372,9 +419,12 @@ impl PpCoordinator {
                             &accepted_counts[..vb],
                         );
                     }
-                    let next_verify_k =
+                    let next_verify_k = if self.uses_looped_pp {
+                        resolve_glm_loop_verify_k(b, self.spec_dynamic)
+                    } else {
                         self.adaptive_verify
-                            .resolve_verify_k(b, self.pp_size, self.spec_dynamic);
+                            .resolve_verify_k(b, self.pp_size, self.spec_dynamic)
+                    };
                     let mut tok_off = 0usize;
                     let mut next_specs = Vec::with_capacity(vb);
                     let mut next_in_flight_seqs = Vec::with_capacity(vb);
@@ -442,8 +492,20 @@ impl PpCoordinator {
                             step.step_offset.wrapping_add(1),
                             true,
                         )?;
-                        let next_frame =
-                            self.next_frame(next_step, STEP_MODE_VERIFY6_DSPARK, mb.micro_batch_id);
+                        let next_mode = if self.uses_looped_pp
+                            && self.pp_size == 4
+                            && (total_running >= 3 || self.loop_b_pending)
+                        {
+                            if self.loop_b_pending {
+                                STEP_MODE_VERIFY6_DSPARK | STEP_LOOP_OP_INTERLEAVE
+                            } else {
+                                self.loop_b_pending = true;
+                                STEP_MODE_VERIFY6_DSPARK | STEP_LOOP_OP_PASS_A_ONLY
+                            }
+                        } else {
+                            STEP_MODE_VERIFY6_DSPARK
+                        };
+                        let next_frame = self.next_frame(next_step, next_mode, mb.micro_batch_id);
                         self.send_and_run_stage0(next_frame)?;
                         self.in_flight.push_back(InFlightMb {
                             micro_batch_id: mb.micro_batch_id,
@@ -578,5 +640,38 @@ impl PpCoordinator {
             is_dspark_round: verify_lens.iter().any(|&len| len > 0),
             verify_len_per_seq: verify_lens,
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn verify_micro_batches_looped_pp4_vs_standard() {
+        let cases: &[(usize, &[usize], &[usize])] = &[
+            (0, &[], &[]),
+            (1, &[1], &[1]),
+            (2, &[1, 1], &[1, 1]),
+            (3, &[1, 1, 1], &[1, 1, 1]),
+            (4, &[1, 1, 1, 1], &[1, 1, 1, 1]),
+            (8, &[2, 2, 2, 2], &[2, 2, 2, 2]),
+            (9, &[3, 2, 2, 2], &[3, 2, 2, 2]),
+            (16, &[4, 4, 4, 4], &[4, 4, 4, 4]),
+        ];
+        for &(c, exp_looped, exp_std) in cases {
+            let idx: Vec<usize> = (0..c).collect();
+            let looped = plan_verify_micro_batches(&idx, 4, true);
+            let std_pp = plan_verify_micro_batches(&idx, 4, false);
+            let looped_lens: Vec<usize> = looped.iter().map(|s| s.seq_indices.len()).collect();
+            let std_lens: Vec<usize> = std_pp.iter().map(|s| s.seq_indices.len()).collect();
+            assert_eq!(looped_lens.as_slice(), exp_looped, "looped PP4 c={c}");
+            assert_eq!(std_lens.as_slice(), exp_std, "standard PP4 c={c}");
+            for (i, s) in looped.iter().enumerate() {
+                assert_eq!(s.micro_batch_id, i as u32);
+            }
+            let flat: Vec<usize> = looped.into_iter().flat_map(|s| s.seq_indices).collect();
+            assert_eq!(flat, idx, "looped PP4 preserves order for c={c}");
+        }
     }
 }

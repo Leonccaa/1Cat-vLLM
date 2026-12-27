@@ -616,6 +616,28 @@ pub(crate) fn resolve_spec(
                 )
             }
         }
+        ModelFamily::GlmLoop => {
+            if drafter.has_dflash2 {
+                let mode = spec_mode_label(config, model_cfg, k);
+                (
+                    AccelDecision::active(
+                        SpecAccelPolicy::DFlash2Parallel,
+                        format!(
+                            "DFlash2-{k} ({mode}) parallel block draft + PP4 loop verify ({n_layers}L/106eff)"
+                        ),
+                    ),
+                    k,
+                )
+            } else {
+                (
+                    AccelDecision::fallback(
+                        SpecAccelPolicy::None,
+                        "no DFlash2 sidecar drafter pack present",
+                    ),
+                    0,
+                )
+            }
+        }
         ModelFamily::Gemma4 if drafter.has_mtp => {
             let mk = k.min(5);
             let mode = spec_mode_label(config, model_cfg, mk);

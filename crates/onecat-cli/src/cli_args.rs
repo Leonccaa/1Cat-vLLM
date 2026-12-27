@@ -305,9 +305,18 @@ pub(crate) enum Commands {
         tp: usize,
         /// Source index whose non-layer tensors are kept (`-1` omits all non-layer tensors).
         /// When omitted, stage 0 keeps `embed_tokens`, the final PP stage keeps `lm_head`/`norm`/
-        /// `mtp`/`dspark`, and intermediate stages keep none.
+        /// `mtp`/`dspark`/`dflash2`, and intermediate stages keep none.
         #[arg(long, allow_hyphen_values = true)]
         keep_non_layer_from: Option<i32>,
+        /// Row-shard replicated `embed_tokens` / `dflash2.embed_tokens` across TP ranks.
+        #[arg(long)]
+        shard_embed_tokens: bool,
+        /// Column-shard replicated `dflash2.fc.weight` across TP ranks.
+        #[arg(long)]
+        shard_dflash2_fc: bool,
+        /// Row-shard replicated `dflash2.layers.*.{attention,mlp}_conv.kernel_projection.weight`.
+        #[arg(long)]
+        shard_dflash2_conv: bool,
     },
 
     /// Audit compiled SM70 CUDA library via `cuobjdump` for zero local/stack spill & register caps.

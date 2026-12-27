@@ -1280,4 +1280,212 @@ OnecatStatus try_launch_fp16_decode(OnecatSession sess,
   return ONECAT_OK;
 }
 
+
+// Zero-SMEM, Zero-Barrier SM70 HMMA884 Strided-Batched FP16 GEMM (M<=16, N%32==0, K<=256):
+// Accelerates MLA absorbed w_uk (B=16, N=512, K=128) at 256 CTAs (<=62 regs, lmem==0B).
+template <int RowTiles>
+__global__ __launch_bounds__(128, 8) void bmm_fp16_tn_bn32_kfull_kernel(
+    const half* __restrict__ A, const half* __restrict__ B, half* __restrict__ C,
+    int m, int n, int k, int lda, int ldb, int ldc, int64_t stride_a,
+    int64_t stride_b, int64_t stride_c) {
+  const int b = static_cast<int>(blockIdx.y);
+  const int tid = static_cast<int>(threadIdx.x);
+  const int warp = tid >> 5;
+  const int lane = tid & 31;
+  const int n_base = static_cast<int>(blockIdx.x) * 32 + warp * 8;
+  if (n_base >= n) return;
+  const int qp = (lane >> 2) & 3;
+  const int local_row = (lane & 3) + ((lane & 16) ? 4 : 0);
+
+  const half* Ab = A + static_cast<int64_t>(b) * stride_a;
+  const half* Bb = B + static_cast<int64_t>(b) * stride_b;
+  half* Cb = C + static_cast<int64_t>(b) * stride_c;
+
+  const half* a0 =
+      (local_row < m) ? (Ab + static_cast<size_t>(local_row) * lda) : nullptr;
+  const half* a1 = (RowTiles == 2 && local_row + 8 < m)
+                       ? (Ab + static_cast<size_t>(local_row + 8) * lda)
+                       : nullptr;
+  const half* b_row = Bb + static_cast<size_t>(n_base + local_row) * ldb;
+
+  MmaAcc8 acc0, acc1;
+  acc0.zero();
+  acc1.zero();
+
+  for (int kk = qp * 8; kk < k; kk += 32) {
+    const uint4 bv = __ldcs(reinterpret_cast<const uint4*>(b_row + kk));
+    uint4 av0 = make_uint4(0u, 0u, 0u, 0u);
+    if (a0 != nullptr) av0 = __ldg(reinterpret_cast<const uint4*>(a0 + kk));
+    acc0.mma(av0.x, av0.y, bv.x, bv.y);
+    acc0.mma(av0.z, av0.w, bv.z, bv.w);
+    if constexpr (RowTiles == 2) {
+      uint4 av1 = make_uint4(0u, 0u, 0u, 0u);
+      if (a1 != nullptr) av1 = __ldg(reinterpret_cast<const uint4*>(a1 + kk));
+      acc1.mma(av1.x, av1.y, bv.x, bv.y);
+      acc1.mma(av1.z, av1.w, bv.z, bv.w);
+    }
+  }
+  auto red4 = [](float v) -> float {
+    v += __shfl_xor_sync(0xFFFFFFFFu, v, 4);
+    v += __shfl_xor_sync(0xFFFFFFFFu, v, 8);
+    return v;
+  };
+  auto store_tile = [&](MmaAcc8& acc, int r_off) {
+    acc.v0 = red4(acc.v0); acc.v1 = red4(acc.v1);
+    acc.v2 = red4(acc.v2); acc.v3 = red4(acc.v3);
+    acc.v4 = red4(acc.v4); acc.v5 = red4(acc.v5);
+    acc.v6 = red4(acc.v6); acc.v7 = red4(acc.v7);
+    if (qp == 0) {
+      const int r0 = r_off + (((lane & 16) ? 4 : 0) | (lane & 1));
+      const int r2 = r0 | 2;
+      const int c0 = (lane & 2);
+      if (r0 < m) {
+        Cb[static_cast<size_t>(r0) * ldc + n_base + c0 + 0] = __float2half_rn(acc.v0);
+        Cb[static_cast<size_t>(r0) * ldc + n_base + c0 + 1] = __float2half_rn(acc.v1);
+        Cb[static_cast<size_t>(r0) * ldc + n_base + c0 + 4] = __float2half_rn(acc.v4);
+        Cb[static_cast<size_t>(r0) * ldc + n_base + c0 + 5] = __float2half_rn(acc.v5);
+      }
+      if (r2 < m) {
+        Cb[static_cast<size_t>(r2) * ldc + n_base + c0 + 0] = __float2half_rn(acc.v2);
+        Cb[static_cast<size_t>(r2) * ldc + n_base + c0 + 1] = __float2half_rn(acc.v3);
+        Cb[static_cast<size_t>(r2) * ldc + n_base + c0 + 4] = __float2half_rn(acc.v6);
+        Cb[static_cast<size_t>(r2) * ldc + n_base + c0 + 5] = __float2half_rn(acc.v7);
+      }
+    }
+  };
+  store_tile(acc0, 0);
+  if constexpr (RowTiles == 2) store_tile(acc1, 8);
+}
+
+// 4-Warp Split-K SM70 HMMA884 Strided-Batched FP16 GEMM (M<=16, N%8==0, K>=256):
+// Accelerates MLA absorbed w_uv (B=16, N=128, K=512) at 256 CTAs (<=64 regs, lmem==0B).
+template <int RowTiles>
+__global__ __launch_bounds__(128, 8) void bmm_fp16_tn_bn8_ks4_kernel(
+    const half* __restrict__ A, const half* __restrict__ B, half* __restrict__ C,
+    int m, int n, int k, int lda, int ldb, int ldc, int64_t stride_a,
+    int64_t stride_b, int64_t stride_c) {
+  __shared__ float smem[4][RowTiles * 8][9];
+  const int b = static_cast<int>(blockIdx.y);
+  const int n_base = static_cast<int>(blockIdx.x) * 8;
+  if (n_base >= n) return;
+  const int tid = static_cast<int>(threadIdx.x);
+  const int warp = tid >> 5;
+  const int lane = tid & 31;
+  const int qp = (lane >> 2) & 3;
+  const int local_row = (lane & 3) + ((lane & 16) ? 4 : 0);
+
+  const half* Ab = A + static_cast<int64_t>(b) * stride_a;
+  const half* Bb = B + static_cast<int64_t>(b) * stride_b;
+  half* Cb = C + static_cast<int64_t>(b) * stride_c;
+
+  const half* a0 =
+      (local_row < m) ? (Ab + static_cast<size_t>(local_row) * lda) : nullptr;
+  const half* a1 = (RowTiles == 2 && local_row + 8 < m)
+                       ? (Ab + static_cast<size_t>(local_row + 8) * lda)
+                       : nullptr;
+  const half* b_row = Bb + static_cast<size_t>(n_base + local_row) * ldb;
+
+  MmaAcc8 acc0, acc1;
+  acc0.zero();
+  acc1.zero();
+  for (int kk = (warp * 4 + qp) * 8; kk < k; kk += 128) {
+    const uint4 bv = __ldcs(reinterpret_cast<const uint4*>(b_row + kk));
+    uint4 av0 = make_uint4(0u, 0u, 0u, 0u);
+    if (a0 != nullptr) av0 = __ldg(reinterpret_cast<const uint4*>(a0 + kk));
+    acc0.mma(av0.x, av0.y, bv.x, bv.y);
+    acc0.mma(av0.z, av0.w, bv.z, bv.w);
+    if constexpr (RowTiles == 2) {
+      uint4 av1 = make_uint4(0u, 0u, 0u, 0u);
+      if (a1 != nullptr) av1 = __ldg(reinterpret_cast<const uint4*>(a1 + kk));
+      acc1.mma(av1.x, av1.y, bv.x, bv.y);
+      acc1.mma(av1.z, av1.w, bv.z, bv.w);
+    }
+  }
+  auto red4 = [](float v) -> float {
+    v += __shfl_xor_sync(0xFFFFFFFFu, v, 4);
+    v += __shfl_xor_sync(0xFFFFFFFFu, v, 8);
+    return v;
+  };
+  auto stash = [&](MmaAcc8& acc, int r_off) {
+    acc.v0 = red4(acc.v0); acc.v1 = red4(acc.v1);
+    acc.v2 = red4(acc.v2); acc.v3 = red4(acc.v3);
+    acc.v4 = red4(acc.v4); acc.v5 = red4(acc.v5);
+    acc.v6 = red4(acc.v6); acc.v7 = red4(acc.v7);
+    if (qp == 0) {
+      const int r0 = r_off + (((lane & 16) ? 4 : 0) | (lane & 1));
+      const int r2 = r0 | 2;
+      const int c0 = (lane & 2);
+      smem[warp][r0][c0 + 0] = acc.v0; smem[warp][r0][c0 + 1] = acc.v1;
+      smem[warp][r0][c0 + 4] = acc.v4; smem[warp][r0][c0 + 5] = acc.v5;
+      smem[warp][r2][c0 + 0] = acc.v2; smem[warp][r2][c0 + 1] = acc.v3;
+      smem[warp][r2][c0 + 4] = acc.v6; smem[warp][r2][c0 + 5] = acc.v7;
+    }
+  };
+  stash(acc0, 0);
+  if constexpr (RowTiles == 2) stash(acc1, 8);
+  __syncthreads();
+  constexpr int kE = RowTiles * 64;
+  if (tid < kE) {
+    const int r = tid >> 3;
+    const int c = tid & 7;
+    if (r < m) {
+      Cb[static_cast<size_t>(r) * ldc + n_base + c] = __float2half_rn(
+          (smem[0][r][c] + smem[1][r][c]) + (smem[2][r][c] + smem[3][r][c]));
+    }
+  }
+}
+
+OnecatStatus try_launch_fp16_strided_batched_decode(
+    const OnecatGemmFp16StridedBatchedDesc* desc, cudaStream_t cu_stream,
+    bool* handled) {
+  if (handled != nullptr) *handled = false;
+  if (desc == nullptr || desc->m <= 0 || desc->m > 16 || desc->batch_count < 4 ||
+      desc->alpha != 1.0f || desc->beta != 0.0f || (desc->k & 31) != 0) {
+    return ONECAT_OK;
+  }
+  const int32_t lda = (desc->lda > 0) ? desc->lda : desc->k;
+  const int32_t ldb = (desc->ldb > 0) ? desc->ldb : desc->k;
+  const int32_t ldc = (desc->ldc > 0) ? desc->ldc : desc->n;
+  if ((lda & 7) != 0 || (ldb & 7) != 0 || (desc->stride_a & 7) != 0 ||
+      (desc->stride_b & 7) != 0 ||
+      ((reinterpret_cast<uintptr_t>(desc->a) & 15u) != 0u) ||
+      ((reinterpret_cast<uintptr_t>(desc->b) & 15u) != 0u)) {
+    return ONECAT_OK;
+  }
+  const auto* a = static_cast<const half*>(desc->a);
+  const auto* b = static_cast<const half*>(desc->b);
+  auto* c = static_cast<half*>(desc->c);
+  if ((desc->n & 31) == 0 && desc->k <= 256) {
+    const dim3 grid(static_cast<unsigned>(desc->n >> 5),
+                    static_cast<unsigned>(desc->batch_count));
+    if (desc->m <= 8) {
+      bmm_fp16_tn_bn32_kfull_kernel<1><<<grid, 128, 0, cu_stream>>>(
+          a, b, c, desc->m, desc->n, desc->k, lda, ldb, ldc, desc->stride_a,
+          desc->stride_b, desc->stride_c);
+    } else {
+      bmm_fp16_tn_bn32_kfull_kernel<2><<<grid, 128, 0, cu_stream>>>(
+          a, b, c, desc->m, desc->n, desc->k, lda, ldb, ldc, desc->stride_a,
+          desc->stride_b, desc->stride_c);
+    }
+    *handled = true;
+    return check_kernel_launch("bmm_fp16_tn_bn32_kfull_kernel");
+  }
+  if ((desc->n & 7) == 0 && desc->k >= 256) {
+    const dim3 grid(static_cast<unsigned>(desc->n >> 3),
+                    static_cast<unsigned>(desc->batch_count));
+    if (desc->m <= 8) {
+      bmm_fp16_tn_bn8_ks4_kernel<1><<<grid, 128, 0, cu_stream>>>(
+          a, b, c, desc->m, desc->n, desc->k, lda, ldb, ldc, desc->stride_a,
+          desc->stride_b, desc->stride_c);
+    } else {
+      bmm_fp16_tn_bn8_ks4_kernel<2><<<grid, 128, 0, cu_stream>>>(
+          a, b, c, desc->m, desc->n, desc->k, lda, ldb, ldc, desc->stride_a,
+          desc->stride_b, desc->stride_c);
+    }
+    *handled = true;
+    return check_kernel_launch("bmm_fp16_tn_bn8_ks4_kernel");
+  }
+  return ONECAT_OK;
+}
+
 }  // namespace onecat::sm70::fp16_detail

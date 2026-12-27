@@ -88,8 +88,10 @@ impl SM70ExecutionPlan {
     /// DeepSeek-V4.1 MLA on TP=4 -> `dcp_size = 4`, TP=8 dual-island -> intra-island `dcp_size = 4`;
     /// Mistral 5 MQA-1 on TP=4 -> `dcp_size = 4`).
     pub fn resolve_default_dcp_size(model_cfg: &ModelConfig, tp_size: usize) -> usize {
-        if model_cfg.family == ModelFamily::DeepseekV41
-            && tp_size > 1
+        if matches!(
+            model_cfg.family,
+            ModelFamily::DeepseekV41 | ModelFamily::GlmLoop
+        ) && tp_size > 1
             && tp_size.is_power_of_two()
             && tp_size <= 8
         {
@@ -488,6 +490,7 @@ impl SM70ExecutionPlan {
                 }
             },
             ModelFamily::DeepseekV41 => "flash_v100_mla_dcp_int8_sm70",
+            ModelFamily::GlmLoop => "flash_v100_mla_dcp_latent576_sm70",
             _ => "flash_v100_paged_sm70",
         };
         let moe_kernel = if model_cfg.num_experts > 0 {

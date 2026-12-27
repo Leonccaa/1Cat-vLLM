@@ -716,7 +716,7 @@ fn rsi0077_flash_next_official_jinja_renders_natively_without_qwen4_fallback() {
 
 #[test]
 fn pycompat_methods_handle_str_and_map_and_reject_unknown_methods() {
-    let tpl = "{{ s.strip() }}|{{ s.lstrip(' ').rstrip('!') }}|{{ s.startswith(('  he', 'no')) }}|{{ s.endswith('ld!') }}|{{ 'a,b,c'.split(',', 1)|join(';') }}|{{ 'foo bar'.replace('bar', 'baz') }}|{{ 'Hi'.lower() }}|{{ 'Hi'.upper() }}|{{ 'ababa'.find('ba') }}|{{ 'ababa'.rfind('ba') }}|{{ d.get('k', 'def') }}|{{ d.get('missing', 'fallback') }}";
+    let tpl = "{{ s.strip() }}|{{ s.lstrip(' ').rstrip('!') }}|{{ s.startswith(('  he', 'no')) }}|{{ s.endswith('ld!') }}|{{ 'a,b,c'.split(',', 1)|join(';') }}|{{ 'foo bar'.replace('bar', 'baz') }}|{{ 'Hi'.lower() }}|{{ 'Hi'.upper() }}|{{ 'ababa'.find('ba') }}|{{ 'ababa'.rfind('ba') }}|{{ d.get('k', 'def') }}|{{ d.get('missing', 'fallback') }}|{{ d | tojson(ensure_ascii=False) }}";
     let renderer =
         ChatTemplateRenderer::from_template_str(Some(tpl), "", "", TemplateFamily::QwenChatMl)
             .unwrap();
@@ -734,7 +734,7 @@ fn pycompat_methods_handle_str_and_map_and_reject_unknown_methods() {
         .unwrap();
     assert_eq!(
         out.text,
-        "hello world!|hello world|True|True|a;b,c|foo baz|hi|HI|1|3|v|fallback"
+        "hello world!|hello world|True|True|a;b,c|foo baz|hi|HI|1|3|v|fallback|{\"k\": \"v\"}"
     );
 
     // An unknown method is an error, never silently swallowed and never another template.

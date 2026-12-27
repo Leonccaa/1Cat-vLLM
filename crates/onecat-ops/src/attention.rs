@@ -333,6 +333,29 @@ pub fn spec_ctx_kv_norm_rope_write(
     Ok(())
 }
 
+#[inline]
+pub fn spec_ctx_kv_norm_rope_write_quant(
+    desc: &OnecatSpecCtxKvWriteDesc,
+    k_scale_ptrs: Option<&[DeviceMutPtr]>,
+    v_scale_ptrs: Option<&[DeviceMutPtr]>,
+    head_dim: i32,
+    kv_codec: OnecatKvCodec,
+    stream: OnecatStream,
+) -> Result<()> {
+    let ks_raw = k_scale_ptrs.map_or(std::ptr::null(), |s| {
+        DeviceMutPtr::slice_as_raw_ptrs(s).cast::<*mut f32>()
+    });
+    let vs_raw = v_scale_ptrs.map_or(std::ptr::null(), |s| {
+        DeviceMutPtr::slice_as_raw_ptrs(s).cast::<*mut f32>()
+    });
+    check(unsafe {
+        ffi::onecat_spec_ctx_kv_norm_rope_write_quant(
+            desc, ks_raw, vs_raw, head_dim, kv_codec, stream,
+        )
+    })?;
+    Ok(())
+}
+
 // ============================================================================
 // Relative-Bias Paged Attention, Log-Scaling Tau & Per-Head L2-Clip
 // ============================================================================

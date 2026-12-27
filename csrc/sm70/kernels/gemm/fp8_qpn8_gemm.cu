@@ -507,7 +507,7 @@ __global__ __launch_bounds__(256, 4) void ba_gemv_generic_kernel(
 //    - Zero stack arrays (lmem == 0B), regs <= 128 on all instantiations.
 // ============================================================================
 
-constexpr int kMaxWmmaSkTiles = 80;
+constexpr int kMaxWmmaSkTiles = 128;
 constexpr int kMaxWmmaSkSlots = 128;
 __device__ float g_qpn8_wmma_part[kMaxWmmaSkSlots][64 * 16];
 __device__ unsigned g_qpn8_wmma_done[kMaxWmmaSkTiles];
@@ -964,6 +964,192 @@ OnecatStatus dispatch_int8_qpn8_wmma_impl(
   return launch_tc16(std::integral_constant<int, 1>{});
 }
 
+// Native Volta HMMA884 (m8n8k4) 4-warp TileCols=16 kernel with optional
+// Multi-CTA Split-K (CtaSplits in {1, 2, 4}) for M=9..64 general K%128==0.
+// Reuses g_qpn8_wmma_part (512 x 256-float slots, 0B extra BSS) & g_qpn8_wmma_done.
+template <int CtaSplits, bool kSplitOut>
+__global__ __launch_bounds__(128, 4) void int8_qpn8_hmma_m16_sk_kernel(
+    const uint8_t* __restrict__ codes, const half* __restrict__ group_scales,
+    const half* __restrict__ input, half* __restrict__ output,
+    SplitOutPod split_pod, int n, int k, int m, float alpha) {
+  static_assert(CtaSplits == 1 || CtaSplits == 2 || CtaSplits == 4,
+                "CtaSplits must be 1, 2, or 4");
+  static_assert(kMaxWmmaSkSlots * 1024 >= kMaxWmmaSkTiles * 4 * 256,
+                "g_qpn8_wmma_part must cover kMaxWmmaSkTiles * 4 M<=16 slots");
+  constexpr int kSplits = 8;
+  alignas(16) __shared__ float partials[kSplits][8][17];
+  __shared__ bool s_is_last;
+
+  const int tid = static_cast<int>(threadIdx.x);
+  const int warp = tid >> 5, lane = tid & 31, quad = (lane >> 2) & 3;
+  const int row = (lane & 3) + ((lane & 16) ? 4 : 0);
+  const int tile16 = (CtaSplits == 1)
+                         ? static_cast<int>(blockIdx.x)
+                         : (static_cast<int>(blockIdx.x) / CtaSplits);
+  const int cta_s = (CtaSplits == 1)
+                        ? 0
+                        : (static_cast<int>(blockIdx.x) - tile16 * CtaSplits);
+  const int tile32 = tile16 >> 1, half_out = tile16 & 1;
+  const int row_tile_base =
+      (CtaSplits == 1) ? (static_cast<int>(blockIdx.y) * 16) : 0;
+  const int split = warp * 2 + (quad >> 1), local_qp = quad & 1;
+  const int lane_code =
+      ((half_out * 2 + local_qp) << 2) | (lane & 3) | (lane & 16);
+  const int groups_k16 = k >> 4, k_blocks = k >> 7, col_base = tile16 * 16;
+  const int c_base = col_base + local_qp * 8 + (((lane >> 1) & 1) << 1);
+  const int safe_row =
+      (row_tile_base + row < m) ? (row_tile_base + row) : (m - 1);
+
+  float tot[2][8] = {};
+  constexpr int kb_stride = kSplits * CtaSplits;
+  for (int base_kb = cta_s * kSplits + warp * 2; base_kb < k_blocks;
+       base_kb += kb_stride) {
+    const int kb = base_kb + (quad >> 1);
+    const bool active = (kb < k_blocks);
+    const int group_begin = (active ? kb : 0) * 8;
+    const uint4* cp =
+        reinterpret_cast<const uint4*>(codes) +
+        (static_cast<size_t>(tile32) * groups_k16 + group_begin) * 32 +
+        lane_code;
+    float sc0 = 0.0f, sc1 = 0.0f, sc4 = 0.0f, sc5 = 0.0f;
+    if (active) {
+      const half* sr = group_scales + static_cast<size_t>(kb) * n + c_base;
+      sc0 = __half2float(__ldg(sr + 0));
+      sc1 = __half2float(__ldg(sr + 1));
+      sc4 = __half2float(__ldg(sr + 4));
+      sc5 = __half2float(__ldg(sr + 5));
+    }
+    float sub[2][8] = {};
+    uint4 p0 = __ldcs(cp);
+    uint4 p1 = __ldcs(cp + 32);
+#pragma unroll 1
+    for (int step = 0; step < 8; ++step) {
+      const uint4 cur_p = p0;
+      p0 = p1;
+      if (step + 2 < 8) p1 = __ldcs(cp + (step + 2) * 32);
+      unsigned b0, b1, b2, b3, b4, b5, b6, b7;
+      int8x8_to_u32x4_fast(make_uint2(cur_p.x, cur_p.y), b0, b1, b2, b3);
+      int8x8_to_u32x4_fast(make_uint2(cur_p.z, cur_p.w), b4, b5, b6, b7);
+      const int k_off = (group_begin + step) * 16;
+#pragma unroll
+      for (int mg = 0; mg < 2; ++mg) {
+        const int r_glob = row_tile_base + mg * 8 + row;
+        const half* xp =
+            input + static_cast<size_t>(r_glob < m ? r_glob : safe_row) * k +
+            k_off;
+        const uint4 in01 = __ldg(reinterpret_cast<const uint4*>(xp));
+        const uint4 in23 = __ldg(reinterpret_cast<const uint4*>(xp + 8));
+        FP16_MMA_8N8K4(sub[mg], in01.x, in01.y, b0, b1);
+        FP16_MMA_8N8K4(sub[mg], in01.z, in01.w, b2, b3);
+        FP16_MMA_8N8K4(sub[mg], in23.x, in23.y, b4, b5);
+        FP16_MMA_8N8K4(sub[mg], in23.z, in23.w, b6, b7);
+      }
+    }
+    if (active) {
+#pragma unroll
+      for (int mg = 0; mg < 2; ++mg) {
+        tot[mg][0] = fmaf(sub[mg][0], sc0, tot[mg][0]);
+        tot[mg][1] = fmaf(sub[mg][1], sc1, tot[mg][1]);
+        tot[mg][2] = fmaf(sub[mg][2], sc0, tot[mg][2]);
+        tot[mg][3] = fmaf(sub[mg][3], sc1, tot[mg][3]);
+        tot[mg][4] = fmaf(sub[mg][4], sc4, tot[mg][4]);
+        tot[mg][5] = fmaf(sub[mg][5], sc5, tot[mg][5]);
+        tot[mg][6] = fmaf(sub[mg][6], sc4, tot[mg][6]);
+        tot[mg][7] = fmaf(sub[mg][7], sc5, tot[mg][7]);
+      }
+    }
+  }
+
+  const int r_loc = tid >> 4, c_loc = tid & 15;
+  float* const part_base = &g_qpn8_wmma_part[0][0];
+  const size_t my_slot_off =
+      static_cast<size_t>(tile16 * CtaSplits + cta_s) * 256u;
+  float my_mg[2];
+#pragma unroll
+  for (int mg = 0; mg < 2; ++mg) {
+#pragma unroll
+    for (int i = 0; i < 8; ++i) {
+      const int out_r = (i & 2) + ((lane & 16) ? 4 : 0) + (lane & 1);
+      const int out_c =
+          local_qp * 8 + ((i & 1) | (((lane >> 1) & 1) << 1) | ((i >> 2) << 2));
+      partials[split][out_r][out_c] = tot[mg][i];
+    }
+    __syncthreads();
+    float val = 0.0f;
+#pragma unroll
+    for (int s = 0; s < kSplits; ++s) val += partials[s][r_loc][c_loc];
+    const int out_row = row_tile_base + mg * 8 + r_loc;
+    if constexpr (CtaSplits == 1) {
+      if (out_row < m) {
+        qpn8_store_elem<kSplitOut>(output, split_pod, out_row, col_base + c_loc,
+                                   n, val, alpha);
+      }
+    } else {
+      my_mg[mg] = val;
+      if (out_row < m) {
+        qpn8_wmma_stcg_f32(part_base + my_slot_off + mg * 128 + tid, val);
+      }
+    }
+    if (mg == 0) __syncthreads();
+  }
+  if constexpr (CtaSplits == 1) return;
+
+  __threadfence();
+  __syncthreads();
+  if (tid == 0) {
+    const unsigned prev =
+        qpn8_wmma_atom_add_acq_rel(&g_qpn8_wmma_done[tile16], 1u);
+    s_is_last = (prev == static_cast<unsigned>(CtaSplits - 1));
+    if (s_is_last) atomicExch(&g_qpn8_wmma_done[tile16], 0u);
+  }
+  __syncthreads();
+  if (!s_is_last) return;
+
+  const size_t tile_slot_base = static_cast<size_t>(tile16 * CtaSplits) * 256u;
+#pragma unroll
+  for (int mg = 0; mg < 2; ++mg) {
+    const int out_row = mg * 8 + r_loc;
+    if (out_row < m) {
+      float total = 0.0f;
+#pragma unroll
+      for (int cs = 0; cs < CtaSplits; ++cs) {
+        total += (cs == cta_s)
+                     ? my_mg[mg]
+                     : qpn8_wmma_ldcg_f32(part_base + tile_slot_base +
+                                          static_cast<size_t>(cs) * 256u +
+                                          mg * 128 + tid);
+      }
+      qpn8_store_elem<kSplitOut>(output, split_pod, out_row, col_base + c_loc,
+                                 n, total, alpha);
+    }
+  }
+}
+
+template <bool kSplitOut>
+OnecatStatus launch_int8_qpn8_hmma_m16_sk_impl(
+    const uint8_t* cw, const half* sc, const half* ah, half* out0,
+    const SplitOutPod& pod, int32_t total_n, int32_t k, int32_t m, float alpha,
+    cudaStream_t stream) {
+  const int32_t tiles16 = total_n >> 4, k_blocks = k >> 7;
+  if (m <= 16 && tiles16 <= 48 && k_blocks >= 32) {
+    int8_qpn8_hmma_m16_sk_kernel<4, kSplitOut>
+        <<<static_cast<unsigned int>(tiles16 * 4), 128u, 0, stream>>>(
+            cw, sc, ah, out0, pod, total_n, k, m, alpha);
+    return check_kernel_launch("int8_qpn8_hmma_m16_sk_kernel(sk4)");
+  }
+  if (m <= 16 && tiles16 <= kMaxWmmaSkTiles && k_blocks >= 16) {
+    int8_qpn8_hmma_m16_sk_kernel<2, kSplitOut>
+        <<<static_cast<unsigned int>(tiles16 * 2), 128u, 0, stream>>>(
+            cw, sc, ah, out0, pod, total_n, k, m, alpha);
+    return check_kernel_launch("int8_qpn8_hmma_m16_sk_kernel(sk2)");
+  }
+  const dim3 grid(static_cast<unsigned int>(tiles16),
+                  static_cast<unsigned int>((m + 15) >> 4), 1u);
+  int8_qpn8_hmma_m16_sk_kernel<1, kSplitOut><<<grid, 128u, 0, stream>>>(
+      cw, sc, ah, out0, pod, total_n, k, m, alpha);
+  return check_kernel_launch("int8_qpn8_hmma_m16_sk_kernel(sk1)");
+}
+
 OnecatStatus launch_int8_qpn8_wmma_sm70(
     const uint8_t* cw, const half* sc, const half* ah, half* out0,
     const SplitOutPod& pod, const half* baw, half* bo, half* ao, int32_t ba_n,
@@ -1107,41 +1293,10 @@ extern "C" OnecatStatus onecat_gemm_int8_qpn8_sm70(
   const unsigned int qpn_ctas = static_cast<unsigned int>(total_n >> 4);
   const int32_t ba_row_stride = (a_out == nullptr) ? ba_n : (ba_n >> 1);
 
-  // Single-launch row-streamed INT8-QPN8 HMMA884 for M = 17..128 (zero
-  // workspace, double-buffered SMEM activations, 100% SM saturation on DFlash2
-  // `fc` K=25600 and all draft projections).
-  if (total_m >= 17 && total_m <= 128 && !fused_ba && num_outs <= 5 &&
-      !((k == 2048 || k == 2560) && total_m <= 32 && total_n >= 1280) &&
-      ((reinterpret_cast<uintptr_t>(a) & 15u) == 0u)) {
-    bool all_out_mod32 = true;
-    for (int i = 0; i < num_outs; ++i) {
-      if ((n_list[i] % 32) != 0) all_out_mod32 = false;
-    }
-    if (all_out_mod32) {
-      onecat::sm70::dense_detail::MultiOutPod mo{};
-      mo.num_outs = num_outs;
-      int32_t acc = 0;
-      for (int i = 0; i < num_outs; ++i) {
-        mo.outs[i] = static_cast<half*>(outputs[i]);
-        mo.out_n[i] = n_list[i];
-        acc += n_list[i];
-        mo.out_end[i] = acc;
-      }
-      OnecatStatus st = onecat::sm70::dense_detail::launch_int8_qpn8_rows(
-          cw, sc, static_cast<const half*>(a), mo, alpha, total_m, total_n, k,
-          cu_stream);
-      if (st == ONECAT_OK) return ONECAT_OK;
-      if (st != ONECAT_ERR_UNSUPPORTED) return st;
-    }
-  }
-
-  // Unified single-pass SMEM-staged Volta HMMA884 fast path for M = 17..512
-  // (eliminates 4x weight re-reads on 27B DFlash2-7 C=8/16 and Qwen4-35B!).
+  // Single-launch row-streamed INT8-QPN8 HMMA884 (M=17..128, zero workspace)
+  // and unified SMEM-staged Volta HMMA884 (M=33..512; M=9..32 fallback uses
+  // int8_qpn8_hmma_m16_sk_kernel).
   if (total_m >= 17 && total_m <= 512 && !fused_ba && num_outs <= 5 &&
-      (total_m > 64 ||
-       onecat::sm70::ceil_div(total_n, 128) *
-               onecat::sm70::ceil_div(total_m, 64) >=
-           32) &&
       !((k == 2048 || k == 2560) && total_m <= 32 && total_n >= 1280) &&
       ((reinterpret_cast<uintptr_t>(a) & 15u) == 0u)) {
     bool all_out_mod32 = true;
@@ -1158,9 +1313,22 @@ extern "C" OnecatStatus onecat_gemm_int8_qpn8_sm70(
         acc += n_list[i];
         mo.out_end[i] = acc;
       }
-      return onecat::sm70::dense_detail::launch_int8_qpn8_tiled_hmma(
-          static_cast<const half*>(a), cw, sc, mo, total_m, total_n, k, alpha,
-          cu_stream);
+      if (total_m <= 128) {
+        OnecatStatus st = onecat::sm70::dense_detail::launch_int8_qpn8_rows(
+            cw, sc, static_cast<const half*>(a), mo, alpha, total_m, total_n, k,
+            cu_stream);
+        if (st == ONECAT_OK) return ONECAT_OK;
+        if (st != ONECAT_ERR_UNSUPPORTED) return st;
+      }
+      if (total_m >= 33 &&
+          (total_m > 64 ||
+           onecat::sm70::ceil_div(total_n, 128) *
+                   onecat::sm70::ceil_div(total_m, 64) >=
+               32)) {
+        return onecat::sm70::dense_detail::launch_int8_qpn8_tiled_hmma(
+            static_cast<const half*>(a), cw, sc, mo, total_m, total_n, k, alpha,
+            cu_stream);
+      }
     }
   }
 
@@ -1292,6 +1460,16 @@ extern "C" OnecatStatus onecat_gemm_int8_qpn8_sm70(
     }
 
     if (m >= 9) {
+      if (!fused_ba && ((reinterpret_cast<uintptr_t>(ah) & 15u) == 0u)) {
+        OnecatStatus st =
+            split_out
+                ? launch_int8_qpn8_hmma_m16_sk_impl<true>(
+                      cw, sc, ah, out0, pod, total_n, k, m, alpha, cu_stream)
+                : launch_int8_qpn8_hmma_m16_sk_impl<false>(
+                      cw, sc, ah, out0, pod, total_n, k, m, alpha, cu_stream);
+        if (st != ONECAT_OK) return st;
+        continue;
+      }
       OnecatStatus st = launch_int8_qpn8_wmma_sm70(
           cw, sc, ah, out0, pod, baw, bo, ao, ba_n, total_n, k, m, alpha,
           split_out, fused_ba, cu_stream);

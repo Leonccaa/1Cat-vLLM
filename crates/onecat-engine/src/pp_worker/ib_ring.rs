@@ -124,6 +124,26 @@ pub(super) fn create_pp_link_comms(
     Ok((recv_comm, send_comm))
 }
 
+/// Initializes the optional Stage-2 -> Stage-1 Cycle-0 return IB NCCL communicator for looped
+/// PP4 architectures (`uses_looped_pp()`): Stage 2 = rank 0 (sender), Stage 1 = rank 1 (receiver).
+pub(super) fn create_pp_loop_comm(
+    sess: &Session,
+    pp_stage: usize,
+    pp_size: usize,
+    loop_uid: &[u8; ONECAT_NCCL_ID_BYTES],
+    stream: OnecatStream,
+) -> Result<Option<Comm>> {
+    if pp_size < 4 || (pp_stage != 1 && pp_stage != 2) {
+        return Ok(None);
+    }
+    let rank = if pp_stage == 2 { 0 } else { 1 };
+    let comm = Comm::new(sess, rank, 2, 0, 1, Some(loop_uid), None)
+        .with_context(|| format!("failed creating PP loop-back IB link on stage {pp_stage}"))?;
+    comm.barrier(stream)?;
+    stream_sync(stream)?;
+    Ok(Some(comm))
+}
+
 #[derive(Default)]
 struct IbRecvSyncState {
     posted_seq: u64,

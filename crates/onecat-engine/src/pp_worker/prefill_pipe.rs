@@ -13,16 +13,153 @@ use crate::request::TokenLogprobInfo;
 
 use super::coordinator::PpCoordinator;
 use super::wire::{
-    PpStepWire, STEP_MODE_PREFILL_DSPARK, STEP_MODE_PREFILL_DSPARK_CTX_ONLY, STEP_MODE_STANDARD,
-    StageStepReply, TAG_STEP, TAG_TOKENS, read_frame, write_frame,
+    PpStepWire, STEP_LOOP_OP_INTERLEAVE, STEP_LOOP_OP_PASS_A_ONLY, STEP_MODE_PREFILL_DSPARK,
+    STEP_MODE_PREFILL_DSPARK_CTX_ONLY, STEP_MODE_STANDARD, StageStepReply, TAG_STEP, TAG_TOKENS,
+    read_frame, write_frame,
 };
 
-struct PrefillSubChunk {
-    seq_idx: usize,
-    range: std::ops::Range<usize>,
-    is_seq_first: bool,
-    is_seq_last: bool,
-    emits_output: bool,
+pub(super) struct PrefillSubChunk {
+    pub(super) seq_idx: usize,
+    pub(super) range: std::ops::Range<usize>,
+    pub(super) is_seq_first: bool,
+    pub(super) is_seq_last: bool,
+    pub(super) emits_output: bool,
+}
+
+/// Returns whether `PpCoordinator` should use Loop-PP4 Pass-A/Pass-B interleaving for prefill.
+#[inline]
+pub(super) fn prefill_interleave_enabled(uses_looped_pp: bool, pp_size: usize) -> bool {
+    uses_looped_pp && pp_size == 4
+}
+
+/// Computes the maximum number of pipelined prefill frames kept in flight simultaneously.
+/// Looped PP4 interleaving stashes 1 frame on Stages 1..3 before emitting its reply, so
+/// `pp_size + 2` keeps Stage 0 fed without backpressure stalls and always guarantees `>= 1`
+/// emitted reply is ready before any backpressure drain.
+#[inline]
+pub(super) fn prefill_max_in_flight(uses_looped_pp: bool, pp_size: usize) -> usize {
+    if prefill_interleave_enabled(uses_looped_pp, pp_size) {
+        pp_size + 2
+    } else {
+        (pp_size + 1).max(2)
+    }
+}
+
+/// Returns whether an incoming prefill step resets or restores a state slot currently in flight
+/// (requiring a drain + `STEP_LOOP_OP_FLUSH_B` so `Pass A` never clobbers a stashed frame's
+/// `win_ring_fp16` slot).
+#[inline]
+pub(super) fn prefill_step_conflicts_with_in_flight(
+    step: &PpStepWire,
+    in_flight_slots: &[i32],
+) -> bool {
+    if in_flight_slots.is_empty() {
+        return false;
+    }
+    step.input
+        .reset_state_slots
+        .iter()
+        .any(|s| in_flight_slots.contains(s))
+        || step
+            .restore_state_copies
+            .iter()
+            .any(|&(_, dst)| in_flight_slots.contains(&dst))
+}
+
+/// Resolves the wire `mode` byte for one prefill frame (combining `base_mode` with
+/// `STEP_LOOP_OP_{BOTH,PASS_A_ONLY,INTERLEAVE}`) and updates `loop_b_pending` in lockstep.
+#[inline]
+pub(super) fn next_prefill_frame_mode(
+    base_mode: u8,
+    interleave: bool,
+    chunk_tokens: usize,
+    has_more_frames: bool,
+    loop_b_pending: &mut bool,
+) -> u8 {
+    let can_async = chunk_tokens > 0 && chunk_tokens <= PP_ASYNC_MAX_TOKENS;
+    if !interleave || !can_async {
+        return base_mode;
+    }
+    if *loop_b_pending {
+        base_mode | STEP_LOOP_OP_INTERLEAVE
+    } else if has_more_frames {
+        *loop_b_pending = true;
+        base_mode | STEP_LOOP_OP_PASS_A_ONLY
+    } else {
+        base_mode
+    }
+}
+
+/// Returns whether a single-sequence prefill step (`>= 2048` tokens) should be split into
+/// balanced `512..=1024`-token micro-chunks to eliminate PP fill/drain pipeline bubbles:
+/// - Non-looped PP (`!interleave`): only standalone short single-sequence output steps
+///   (`is_output_step && in_flight_prefill_replies == 0`).
+/// - Looped PP4 (`interleave`): BOTH cold-start pipeline prime ramps (first `>= 2048`-token
+///   step with `in_flight_prefill_replies == 0 && !loop_b_pending`, regardless of
+///   `is_output_step`) AND large final-chunk tail drains (`is_output_step`, even when
+///   `in_flight_prefill_replies > 0`). Middle steady-state non-output chunks and multi-seq
+///   batches stay intact for peak MoE weight amortization.
+#[inline]
+pub(super) fn prefill_should_split_balanced(
+    interleave: bool,
+    num_seqs: usize,
+    total_tokens: usize,
+    is_output_step: bool,
+    in_flight_prefill_replies: usize,
+    loop_b_pending: bool,
+) -> bool {
+    if num_seqs != 1 || total_tokens < 2048 {
+        return false;
+    }
+    if interleave {
+        let cold_prime_ramp = in_flight_prefill_replies == 0 && !loop_b_pending;
+        cold_prime_ramp || is_output_step
+    } else {
+        is_output_step && in_flight_prefill_replies == 0
+    }
+}
+
+/// Plans causal per-sequence prefill sub-chunks (`<= max_chunk`, or balanced `512..=1024`-token
+/// micro-chunks when `split_balanced_single` is set for cold prime ramps / tail drains).
+pub(super) fn plan_prefill_sub_chunks(
+    query_start_loc: &[i32],
+    is_output_step: bool,
+    split_balanced_single: bool,
+    pp_size: usize,
+    max_chunk: usize,
+) -> Vec<PrefillSubChunk> {
+    let num_seqs = query_start_loc.len().saturating_sub(1);
+    let mut plan: Vec<PrefillSubChunk> = Vec::new();
+    for s_idx in 0..num_seqs {
+        let seq_start = query_start_loc[s_idx] as usize;
+        let seq_end = query_start_loc[s_idx + 1] as usize;
+        let seq_len = seq_end.saturating_sub(seq_start);
+        if seq_len == 0 {
+            continue;
+        }
+        let chunk_size = if split_balanced_single {
+            let nc = pp_size.min(seq_len / 512).max(2);
+            seq_len.div_ceil(nc).min(1024)
+        } else {
+            max_chunk
+        };
+        let mut pos = seq_start;
+        let mut first = true;
+        while pos < seq_end {
+            let end = (pos + chunk_size).min(seq_end);
+            let last = end == seq_end;
+            plan.push(PrefillSubChunk {
+                seq_idx: s_idx,
+                range: pos..end,
+                is_seq_first: first,
+                is_seq_last: last,
+                emits_output: last && is_output_step,
+            });
+            pos = end;
+            first = false;
+        }
+    }
+    plan
 }
 
 impl PpCoordinator {
@@ -33,6 +170,12 @@ impl PpCoordinator {
         if self.in_flight_prefill_replies == 0 {
             self.in_flight_prefill_slots.clear();
             return Ok(());
+        }
+        // Flush any stashed Loop-PP4 Pass-B prefill frame BEFORE reading replies so Stage 3 emits
+        // the final stashed TAG_TOKENS frame (only when `in_flight_prefill_replies > 0` so
+        // continuous interleaved decode's `loop_b_pending` is never touched).
+        if self.loop_b_pending {
+            self.flush_loop_pending_b()?;
         }
         let last_sock = self
             .peer_streams
@@ -53,11 +196,14 @@ impl PpCoordinator {
 
     /// Streams single- or multi-request prefill steps as `<= PP_ASYNC_MAX_TOKENS` (4096-tok)
     /// contiguous causal micro-chunks across all PP stages simultaneously:
-    /// - Full `<= 4096`-tok multi-chunk or multi-request steps stay intact (amortizing 384-expert
-    ///   MXFP4 MoE weight reads 4x and hitting `BM=64` TensorCore tiles!), keeping up to
-    ///   `pp_size + 1` frames continuously in flight with ZERO inter-chunk fill/drain bubble.
-    /// - Standalone short prompts (`num_seqs == 1`, `is_output_step`, `2048..=4096` tok, no prior
-    ///   in-flight stream) split across `pp_size` stages (`512..1024` tok) for low single-req TTFT.
+    /// - Steady-state `<= 4096`-tok multi-chunk or multi-request steps stay intact (amortizing
+    ///   384-expert MXFP4 MoE weight reads 4x and hitting `BM=64` TensorCore tiles!), keeping up
+    ///   to `max_in_flight` frames continuously in flight with ZERO inter-chunk fill/drain bubble.
+    /// - Single-sequence cold-start prime ramps (looped PP4 first `>= 2048`-tok chunk, output or
+    ///   non-output), standalone short prompts (`is_output_step`, `in_flight == 0`), and looped
+    ///   PP4 large final-chunk tail drains (`is_output_step`, `>= 2048` tok, even with prior
+    ///   in-flight chunks) split into balanced `512..=1024`-tok sub-chunks to eliminate PP fill
+    ///   and drain bubbles while keeping `STEP_LOOP_OP_INTERLEAVE` continuously active.
     /// - Output-producing chunks drain all in-flight replies and reassemble exact per-sequence
     ///   tokens, DSpark drafts, and logprobs.
     pub(super) fn run_pipelined_prefill(
@@ -69,19 +215,27 @@ impl PpCoordinator {
         let total_tokens = step.input.num_tokens as usize;
         let is_output_step = !step.input.logit_token_indices.is_empty();
         let max_chunk = PP_ASYNC_MAX_TOKENS.max(256);
-        let max_in_flight = (self.pp_size + 1).max(2);
+        let interleave = prefill_interleave_enabled(self.uses_looped_pp, self.pp_size);
+        let max_in_flight = prefill_max_in_flight(self.uses_looped_pp, self.pp_size);
 
         // Fast path: stream an entire `<= max_chunk` (up to 4096-tok) step intact without
-        // fragmenting multi-seq batches or 4096-tok chunks into 1024-tok pieces (4x fewer
-        // 384-expert MoE weight reads + BM=64 TensorCore prefill + full async IB overlap!).
-        let standalone_short_single = num_seqs == 1
-            && is_output_step
-            && self.in_flight_prefill_replies == 0
-            && total_tokens >= 2048;
+        // fragmenting multi-seq batches or steady-state 4096-tok chunks into 1024-tok pieces
+        // (4x fewer 384-expert MoE weight reads + BM=64 TensorCore prefill + full async IB).
+        let split_balanced_single = prefill_should_split_balanced(
+            interleave,
+            num_seqs,
+            total_tokens,
+            is_output_step,
+            self.in_flight_prefill_replies,
+            self.loop_b_pending,
+        );
         let can_stream_whole = total_tokens <= max_chunk
-            && !standalone_short_single
+            && !split_balanced_single
             && (!is_output_step || step.input.logit_token_indices.len() == num_seqs);
         if can_stream_whole {
+            if self.loop_b_pending && (total_tokens == 0 || total_tokens > PP_ASYNC_MAX_TOKENS) {
+                self.drain_in_flight_prefill()?;
+            }
             while self.in_flight_prefill_replies >= max_in_flight {
                 let last_sock = self
                     .peer_streams
@@ -95,13 +249,20 @@ impl PpCoordinator {
                 let _ = StageStepReply::decode(&reply)?;
                 self.in_flight_prefill_replies -= 1;
             }
-            let mode = if !is_output_step {
+            let base_mode = if !is_output_step {
                 STEP_MODE_PREFILL_DSPARK_CTX_ONLY
             } else if use_dspark {
                 STEP_MODE_PREFILL_DSPARK
             } else {
                 STEP_MODE_STANDARD
             };
+            let mode = next_prefill_frame_mode(
+                base_mode,
+                interleave,
+                total_tokens,
+                !is_output_step,
+                &mut self.loop_b_pending,
+            );
             let frame = self.next_frame(step.clone(), mode, 0);
             let payload = self.encode_frame_for_peers(&frame);
             for (idx, sock) in self.peer_streams.iter_mut().enumerate() {
@@ -125,6 +286,9 @@ impl PpCoordinator {
                     logprobs: Vec::new(),
                 });
             }
+            if self.loop_b_pending {
+                self.flush_loop_pending_b()?;
+            }
             self.drain_in_flight_prefill()?;
             let last_sock = self
                 .peer_streams
@@ -138,37 +302,17 @@ impl PpCoordinator {
             return StageStepReply::decode(&reply);
         }
 
-        let mut plan: Vec<PrefillSubChunk> = Vec::new();
-        for s_idx in 0..num_seqs {
-            let seq_start = step.input.query_start_loc[s_idx] as usize;
-            let seq_end = step.input.query_start_loc[s_idx + 1] as usize;
-            let seq_len = seq_end.saturating_sub(seq_start);
-            if seq_len == 0 {
-                continue;
-            }
-            let chunk_size = if standalone_short_single {
-                let nc = self.pp_size.min(seq_len / 512).max(2);
-                seq_len.div_ceil(nc).min(1024)
-            } else {
-                max_chunk
-            };
-            let mut pos = seq_start;
-            let mut first = true;
-            while pos < seq_end {
-                let end = (pos + chunk_size).min(seq_end);
-                let last = end == seq_end;
-                plan.push(PrefillSubChunk {
-                    seq_idx: s_idx,
-                    range: pos..end,
-                    is_seq_first: first,
-                    is_seq_last: last,
-                    emits_output: last && is_output_step,
-                });
-                pos = end;
-                first = false;
-            }
-        }
+        let plan = plan_prefill_sub_chunks(
+            &step.input.query_start_loc,
+            is_output_step,
+            split_balanced_single,
+            self.pp_size,
+            max_chunk,
+        );
 
+        // Seed `pending` with any already-in-flight CTX_ONLY replies so continuation steps
+        // (e.g., looped PP4 large final-chunk tail drains with `loop_b_pending == true`) keep
+        // `STEP_LOOP_OP_INTERLEAVE` active with zero premature drain bubble and exact FIFO order.
         let mut pending: VecDeque<Option<usize>> =
             VecDeque::with_capacity(self.in_flight_prefill_replies + max_in_flight);
         for _ in 0..self.in_flight_prefill_replies {
@@ -260,13 +404,21 @@ impl PpCoordinator {
             }
 
             let sub = build_prefill_sub_step(step, item, bt_stride);
-            let mode = if !item.emits_output {
+            let base_mode = if !item.emits_output {
                 STEP_MODE_PREFILL_DSPARK_CTX_ONLY
             } else if use_dspark {
                 STEP_MODE_PREFILL_DSPARK
             } else {
                 STEP_MODE_STANDARD
             };
+            let has_more_frames = !is_output_step || (c_idx + 1 < plan.len());
+            let mode = next_prefill_frame_mode(
+                base_mode,
+                interleave,
+                sub.input.num_tokens as usize,
+                has_more_frames,
+                &mut self.loop_b_pending,
+            );
             let frame = self.next_frame(sub, mode, c_idx as u32);
             let payload = self.encode_frame_for_peers(&frame);
             for (idx, sock) in self.peer_streams.iter_mut().enumerate() {
@@ -296,6 +448,9 @@ impl PpCoordinator {
             });
         }
 
+        if self.loop_b_pending {
+            self.flush_loop_pending_b()?;
+        }
         while !pending.is_empty() {
             consume_one_reply(
                 &mut self.peer_streams,
@@ -323,7 +478,7 @@ impl PpCoordinator {
     }
 }
 
-fn build_prefill_sub_step(
+pub(super) fn build_prefill_sub_step(
     step: &PpStepWire,
     item: &PrefillSubChunk,
     bt_stride: usize,

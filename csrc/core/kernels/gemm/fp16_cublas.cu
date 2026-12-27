@@ -14,6 +14,7 @@ using onecat::sm70::check_kernel_launch;
 using onecat::sm70::fp16_detail::bounded_warp_argmax;
 using onecat::sm70::fp16_detail::kNegInfF32;
 using onecat::sm70::fp16_detail::try_launch_fp16_decode;
+using onecat::sm70::fp16_detail::try_launch_fp16_strided_batched_decode;
 using onecat::sm70::fp16_detail::write_gemv_elem;
 
 template <bool OutFp32>
@@ -1023,6 +1024,59 @@ extern "C" OnecatStatus onecat_pinned_alloc(void** out_ptr, size_t bytes) {
   return onecat::detail::check_cuda_pinned_alloc(
       cudaHostAlloc(out_ptr, bytes, cudaHostAllocPortable | cudaHostAllocMapped),
       "onecat_pinned_alloc", bytes);
+}
+
+extern "C" OnecatStatus onecat_gemm_fp16_strided_batched(
+    OnecatSession sess, const OnecatGemmFp16StridedBatchedDesc* desc,
+    OnecatStream stream) {
+  if (desc == nullptr) {
+    onecat::detail::set_last_error(
+        "onecat_gemm_fp16_strided_batched: null desc");
+    return ONECAT_ERR_INVALID_ARG;
+  }
+  if (desc->m == 0 || desc->n == 0 || desc->batch_count == 0) {
+    return ONECAT_OK;
+  }
+  if (desc->m < 0 || desc->n < 0 || desc->k <= 0 || desc->batch_count < 0 ||
+      desc->a == nullptr || desc->b == nullptr || desc->c == nullptr) {
+    onecat::detail::set_last_error(
+        "onecat_gemm_fp16_strided_batched: invalid arguments");
+    return ONECAT_ERR_INVALID_ARG;
+  }
+  onecat::detail::ScopedDevice dev_guard(
+      onecat::sm70::resolve_device(sess, stream));
+  if (dev_guard.err != cudaSuccess) {
+    return onecat::detail::check_cuda(dev_guard.err,
+                                      "onecat_gemm_fp16_strided_batched");
+  }
+  cublasHandle_t handle = onecat::detail::unwrap_cublas(sess);
+  if (handle == nullptr) {
+    onecat::detail::set_last_error(
+        "onecat_gemm_fp16_strided_batched: null session cuBLAS handle");
+    return ONECAT_ERR_INVALID_ARG;
+  }
+  const cudaStream_t cu_stream = onecat::detail::unwrap_stream(stream);
+  bool bmm_handled = false;
+  OnecatStatus st = try_launch_fp16_strided_batched_decode(desc, cu_stream, &bmm_handled);
+  if (st != ONECAT_OK || bmm_handled) return st;
+  st = check_cublas(cublasSetStream(handle, cu_stream),
+                    "cublasSetStream(strided_batched)");
+  if (st != ONECAT_OK) return st;
+
+  const int32_t lda = (desc->lda > 0) ? desc->lda : desc->k;
+  const int32_t ldb = (desc->ldb > 0) ? desc->ldb : desc->k;
+  const int32_t ldc = (desc->ldc > 0) ? desc->ldc : desc->n;
+  const float alpha = desc->alpha;
+  const float beta = desc->beta;
+  // Row-major C[m, n] = A[m, k] @ B[n, k]^T <=> Col-major C^T[n, m] = B^T^T[n, k] @ A^T[k, m]
+  // i.e. cublas(OP_T, OP_N, m=N, n=M, k=K, B_rm, ldb, strideB, A_rm, lda, strideA, C_rm, ldc, strideC).
+  return check_cublas(
+      cublasGemmStridedBatchedEx(
+          handle, CUBLAS_OP_T, CUBLAS_OP_N, desc->n, desc->m, desc->k, &alpha,
+          desc->b, CUDA_R_16F, ldb, desc->stride_b, desc->a, CUDA_R_16F, lda,
+          desc->stride_a, &beta, desc->c, CUDA_R_16F, ldc, desc->stride_c,
+          desc->batch_count, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP),
+      "cublasGemmStridedBatchedEx(fp16)");
 }
 
 extern "C" OnecatStatus onecat_pinned_free(void* ptr) {

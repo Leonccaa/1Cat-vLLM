@@ -270,6 +270,52 @@ typedef struct OnecatP2pArConvRmsNormDesc {
 OnecatStatus onecat_p2p_ll_ar_conv_rmsnorm(
     void* handle, const OnecatP2pArConvRmsNormDesc* desc, OnecatStream stream);
 
+OnecatStatus onecat_p2p_ll_all_gather_cols_fp16(
+    void* handle, const void* local_in, void* out_full, int32_t num_rows,
+    int32_t local_cols, OnecatStream stream);
+
+OnecatStatus onecat_p2p_ll_vocab_embed_rmsnorm(
+    void* handle, const int32_t* token_ids, const void* embed_weight,
+    const void* norm_weight, void* out_norm, float* out_res_f32,
+    int32_t num_tokens, int32_t hidden_size, int32_t vocab_local,
+    int32_t vocab_offset, float eps, OnecatStream stream);
+
+OnecatStatus onecat_p2p_ll_topk_merge(
+    void* handle, const float* local_vals, const int32_t* local_ids,
+    float* out_vals, int32_t* out_ids, int32_t num_rows, int32_t top_k,
+    OnecatStream stream);
+
+
+typedef struct OnecatCommQkvRecvSplitRmsNormDesc {
+  const void* local_in_fp16;      // [num_tokens, q_lora_rank + kv_dim] FP16 local escaped partial
+  const void* q_norm_weight_fp16; // [q_lora_rank] FP16
+  void* out_q_latent_fp16;        // [num_tokens, q_lora_rank] FP16
+  void* out_kv_raw_fp16;          // [num_tokens, kv_dim] FP16
+  int32_t num_tokens;
+  int32_t q_lora_rank;
+  int32_t kv_dim;
+  float eps;
+} OnecatCommQkvRecvSplitRmsNormDesc;
+
+OnecatStatus onecat_comm_1stage_qkv_recv_split_rmsnorm_fp16(
+    OnecatComm comm, const OnecatCommQkvRecvSplitRmsNormDesc* desc,
+    OnecatStream stream);
+
+typedef struct OnecatCommPushRmsNormF32Desc {
+  float* src_f32;                 // [num_tokens, hidden_size] FP32 local partial
+  void* hidden_out_fp16;          // [num_tokens, hidden_size] FP16 normed output
+  void* residual_inout_fp16;      // [num_tokens, hidden_size] FP16 residual (updated in-place)
+  const void* norm_weight_fp16;   // [hidden_size] FP16
+  int32_t num_tokens;
+  int32_t hidden_size;
+  float eps;
+  bool zero_src_f32;              // If true, zeroes src_f32[0..num_tokens*hidden_size) after read
+} OnecatCommPushRmsNormF32Desc;
+
+OnecatStatus onecat_comm_1stage_push_rms_norm_f32_in(
+    OnecatComm comm, const OnecatCommPushRmsNormF32Desc* desc,
+    OnecatStream stream);
+
 #ifdef __cplusplus
 }
 #endif

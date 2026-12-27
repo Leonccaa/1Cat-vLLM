@@ -5,6 +5,7 @@
 pub mod blocks;
 pub mod deepseek_v41;
 pub mod gemma4;
+pub mod glm_loop;
 pub mod inkling2;
 mod linear_weight;
 pub mod llama_qwen;
@@ -31,6 +32,7 @@ pub use blocks::{
 };
 pub use deepseek_v41::DeepseekV41Rank;
 pub use gemma4::Gemma4Rank;
+pub use glm_loop::GlmLoopRank;
 pub use inkling2::Inkling2Rank;
 pub use linear_weight::LinearWeight;
 pub use llama_qwen::LlamaQwenRank;
@@ -141,6 +143,22 @@ pub trait ModelRunner: Send {
         num_rows: i32,
         stream: OnecatStream,
     ) -> Result<*const c_void>;
+
+    /// Maximum rows per chunk supported by [`Self::gather_full_logits_range`].
+    fn lm_head_max_full_logit_rows(&self) -> usize {
+        1
+    }
+
+    /// Gathers full `[num_rows, vocab_size]` FP16 logits starting at `row_start`.
+    fn gather_full_logits_range(
+        &self,
+        _comm: Option<&Comm>,
+        _row_start: usize,
+        _num_rows: usize,
+        _stream: OnecatStream,
+    ) -> Result<*const c_void> {
+        Ok(self.logits_ptr())
+    }
 
     /// Maximum `max_kv_len` valid for captured decode CUDA Graphs.
     fn graph_max_kv_len(&self) -> i32;
@@ -664,6 +682,10 @@ pub fn build_model_runner(
         }
         ModelFamily::DeepseekV41 => {
             let runner = DeepseekV41Rank::new(sess, arena, model_cfg, plan, rank)?;
+            Ok(Box::new(runner))
+        }
+        ModelFamily::GlmLoop => {
+            let runner = GlmLoopRank::new_with_pp(sess, arena, model_cfg, plan, rank, None)?;
             Ok(Box::new(runner))
         }
         ModelFamily::Gemma4 => {

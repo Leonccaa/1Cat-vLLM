@@ -107,6 +107,9 @@ async fn main() -> Result<()> {
             end_layer,
             tp,
             keep_non_layer_from,
+            shard_embed_tokens,
+            shard_dflash2_fc,
+            shard_dflash2_conv,
         } => {
             let resolved_keep = onecat_weights::resolve_rebalance_keep_non_layer_from(
                 &sources,
@@ -121,6 +124,9 @@ async fn main() -> Result<()> {
                 end_layer,
                 tp_size: tp,
                 keep_non_layer_from: resolved_keep,
+                shard_embed_tokens,
+                shard_dflash2_fc,
+                shard_dflash2_conv,
             })
         }
         Commands::AuditPtx {

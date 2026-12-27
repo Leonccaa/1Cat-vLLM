@@ -394,6 +394,11 @@ typedef struct OnecatSpecCtxKvWriteDesc {
 OnecatStatus onecat_spec_ctx_kv_norm_rope_write(
     const OnecatSpecCtxKvWriteDesc* desc, OnecatStream stream);
 
+OnecatStatus onecat_spec_ctx_kv_norm_rope_write_quant(
+    const OnecatSpecCtxKvWriteDesc* desc, float* const* k_scale_ptrs,
+    float* const* v_scale_ptrs, int32_t head_dim, OnecatKvCodec kv_codec,
+    OnecatStream stream);
+
 // ---- MLA Indexer, Latent Cache, Attention & Speculative Draft Attn ----
 typedef struct OnecatMlaIndexerDesc {
   const void* q_idx;            // [num_rows, idx_heads, idx_dim] FP16

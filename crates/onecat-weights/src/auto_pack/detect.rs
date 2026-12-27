@@ -15,6 +15,7 @@ use crate::pack_dsv41::{
     DsparkPackOptions, Dsv41PackOptions, pack_deepseek_v41_dspark, pack_deepseek_v41_stage,
 };
 use crate::pack_gemma4::{Gemma4PackOptions, pack_gemma4_to_onecw};
+use crate::pack_glm_loop::{GlmLoopPackOptions, pack_glm_loop_stage};
 use crate::pack_inkling2::{Inkling2PackOptions, pack_inkling2_to_onecw};
 use crate::pack_mistral5::{Mistral5PackOptions, is_mistral5_params_json, pack_mistral5_to_onecw};
 use crate::pack_muse_glimmer::{MuseGlimmerPackOptions, pack_muse_glimmer_to_onecw};
@@ -328,6 +329,18 @@ pub(super) fn dispatch_specialized_family(
             ..DsparkPackOptions::default()
         };
         return Ok(Some(pack_deepseek_v41_dspark(cfg_dir, out_dir, &ds_opts)?));
+    }
+    if arch.contains("glm_loop") || arch.contains("glmloop") || mt.contains("glm_loop") {
+        let glm_opts = GlmLoopPackOptions {
+            tp_size: opts.tp_size,
+            pp_size: opts.pp_size,
+            pp_stage: opts.pp_stage,
+            layer_split: opts.layer_split.clone(),
+            dflash2_dir: opts.dflash2_dir.clone(),
+            dedup_replicated: opts.dedup_replicated,
+            ..GlmLoopPackOptions::default()
+        };
+        return Ok(Some(pack_glm_loop_stage(cfg_dir, out_dir, &glm_opts)?));
     }
     if arch.contains("deepseek") || mt.contains("deepseek") {
         let v41_opts = Dsv41PackOptions {

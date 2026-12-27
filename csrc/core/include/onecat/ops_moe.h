@@ -578,6 +578,108 @@ typedef struct OnecatMoeMxfp4LatentDesc {
 OnecatStatus onecat_moe_mxfp4_qpn_latent_forward(
     const OnecatMoeMxfp4LatentDesc* desc, OnecatStream stream);
 
+
+// ---- Interleaved Gate/Up QPN_GU Repack, Cooperative Router & Fused AtomF32 MoE ----
+
+typedef struct OnecatMoeMxfp4QpnGuRepackDesc {
+  void* qcodes;                   // In-place [num_experts, 2*I, K/2] QPN -> QPN_GU
+  void* qscales;                  // In-place [num_experts, 2*I, K/32] QPN -> QPN_GU
+  void* workspace;                // Scratch >= 1 expert codes + scales
+  size_t workspace_bytes;
+  int32_t num_experts;
+  int32_t intermediate_size;
+  int32_t hidden_size;
+} OnecatMoeMxfp4QpnGuRepackDesc;
+
+OnecatStatus onecat_moe_mxfp4_qpngu_repack(
+    const OnecatMoeMxfp4QpnGuRepackDesc* desc, OnecatStream stream);
+
+typedef struct OnecatMoeFp8Qpn8GuRepackDesc {
+  void* qpn8_codes;               // In-place [2*I, K] FP8 QPN8 -> QPN8_GU
+  void* workspace;                // Scratch >= 2*I*K bytes
+  size_t workspace_bytes;
+  int32_t intermediate_size;
+  int32_t hidden_size;
+} OnecatMoeFp8Qpn8GuRepackDesc;
+
+OnecatStatus onecat_moe_fp8_qpn8gu_repack(
+    const OnecatMoeFp8Qpn8GuRepackDesc* desc, OnecatStream stream);
+
+typedef struct OnecatMoeRouterCoopPlanDesc {
+  const void* hidden_fp16;        // [num_tokens, hidden_size] FP16
+  const void* gate_weight_fp16;   // [num_experts, hidden_size] FP16
+  const float* bias_fp32;         // [num_experts] FP32 score-space biases
+  float* ws_logits_zeroed;        // Pre-zeroed [num_tokens_max, num_experts] FP32 (self-zeroing)
+  uint32_t* ctrl_zeroed;          // Pre-zeroed [4] uint32 control block (self-resetting)
+  int32_t* out_ids;               // [num_tokens, top_k]
+  float* out_weights;             // [num_tokens, top_k]
+  int32_t* out_perm;              // [num_tokens * top_k]
+  int32_t* out_gids;              // [num_tokens * top_k]
+  int32_t* out_goff;              // [num_tokens * top_k + 1]
+  int32_t num_tokens;
+  int32_t hidden_size;
+  int32_t num_experts;
+  int32_t top_k;
+  float routed_scale;
+} OnecatMoeRouterCoopPlanDesc;
+
+OnecatStatus onecat_moe_router_sigmoid_topk_plan_fp16(
+    const OnecatMoeRouterCoopPlanDesc* desc, OnecatStream stream);
+
+typedef struct OnecatMoeMxfp4QpnGuForwardDesc {
+  const void* w13_qcodes_qpngu;   // [E, 2*I, K/2] QPN_GU
+  const void* w13_qscales_qpngu;  // [E, 2*I, K/32] QPN_GU
+  const float* w13_gscales;       // [E] FP32
+  const void* w2_qcodes_qpn;      // [E, H, I/2] QPN
+  const void* w2_qscales_qpn;     // [E, H, I/32] QPN
+  const float* w2_gscales;        // [E] FP32
+  const void* hidden_fp16;        // [num_tokens, hidden_size] FP16
+  const int32_t* expert_ids;      // [num_tokens, top_k] (used when perm == NULL / M > 16)
+  const float* expert_weights;    // [num_tokens, top_k]
+  const int32_t* perm;            // Optional pre-planned [S] (decode M <= 16)
+  const int32_t* gids;            // Optional pre-planned [S]
+  const int32_t* goff;            // Optional pre-planned [S + 1]
+  const void* shared_out_fp16;    // Optional [num_tokens, H] FP16 (prefill M > 16)
+  float* moe_out_f32;             // [num_tokens, H] FP32 (pre-zeroed for M <= 16 AtomF32)
+  void* workspace;                // Scratch workspace
+  size_t workspace_bytes;
+  int32_t num_tokens;
+  int32_t num_experts;
+  int32_t top_k;
+  int32_t hidden_size;
+  int32_t intermediate_size;
+  float swiglu_limit;
+} OnecatMoeMxfp4QpnGuForwardDesc;
+
+OnecatStatus onecat_moe_mxfp4_qpngu_forward_f32(
+    OnecatSession sess, const OnecatMoeMxfp4QpnGuForwardDesc* desc,
+    OnecatStream stream);
+
+typedef struct OnecatMoeFp8Qpn8GuSharedDesc {
+  const void* gu_qpn8gu_codes;    // [2*I, H] FP8 QPN8_GU
+  const float* gu_scales;         // [2*I] FP32 per-channel scales
+  const void* dn_qpn8_codes;      // [H, I] FP8 QPN8
+  const float* dn_scales;         // [H] FP32 per-channel scales
+  const void* input_fp16;         // [num_tokens, H] FP16
+  float* ws_gu_atom_zeroed;       // Pre-zeroed [M_max, 2*I] FP32 (self-zeroing, M <= 16)
+  uint32_t* tile_done_zeroed;     // Pre-zeroed [I/16] uint32 (self-resetting, M <= 16)
+  void* mid_fp16;                 // [num_tokens, I] FP16
+  float* moe_out_f32;             // [num_tokens, H] FP32 (atomicAdd target for M <= 16)
+  void* out_fp16;                 // Optional [num_tokens, H] FP16 (prefill M > 16)
+  void* workspace;                // Prefill scratch >= 2*I*H*2 bytes
+  size_t workspace_bytes;
+  int32_t num_tokens;
+  int32_t hidden_size;
+  int32_t intermediate_size;
+} OnecatMoeFp8Qpn8GuSharedDesc;
+
+OnecatStatus onecat_moe_fp8_qpn8gu_shared_atom_f32(
+    OnecatSession sess, const OnecatMoeFp8Qpn8GuSharedDesc* desc,
+    OnecatStream stream);
+
+OnecatStatus onecat_moe_f32_to_f16_zero(
+    float* moe_out_f32, void* out_f16, int32_t numel, OnecatStream stream);
+
 #ifdef __cplusplus
 }
 #endif

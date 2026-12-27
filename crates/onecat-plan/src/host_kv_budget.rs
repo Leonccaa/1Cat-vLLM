@@ -87,7 +87,10 @@ pub fn kv_replica_group_size(model_cfg: &ModelConfig, tp_size: usize, dcp_size: 
     if dcp > 1 {
         return 1;
     }
-    if model_cfg.family == ModelFamily::DeepseekV41 {
+    if matches!(
+        model_cfg.family,
+        ModelFamily::DeepseekV41 | ModelFamily::GlmLoop
+    ) {
         return tp;
     }
     let kv_heads = model_cfg.num_key_value_heads;

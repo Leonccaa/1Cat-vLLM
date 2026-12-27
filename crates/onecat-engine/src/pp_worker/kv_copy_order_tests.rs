@@ -185,6 +185,8 @@ impl Cluster {
             in_flight: VecDeque::new(),
             in_flight_prefill_replies: 0,
             in_flight_prefill_slots: Vec::new(),
+            uses_looped_pp: false,
+            loop_b_pending: false,
             maintenance: FrameMaintenance::default(),
             radix_tracker: DistributedRadixTracker::new(BLOCK_SIZE),
             bt_tx_sync: SlotBlockTableSync::default(),

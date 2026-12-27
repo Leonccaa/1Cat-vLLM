@@ -8,8 +8,8 @@ use std::ptr;
 use std::sync::Barrier;
 
 use anyhow::Result;
+use onecat_models::ModelRunner;
 use onecat_models::deepseek_v41::DSPARK_VERIFY_K;
-use onecat_models::{DeepseekV41Rank, ModelRunner};
 use onecat_ops::comm as ops_comm;
 use onecat_ops::spec::{self as ops_spec, OnecatSpecRejectionTopkDesc, OnecatTpMergeSampleDesc};
 use onecat_ops::{Comm, DeviceMutPtr, DevicePtr, OnecatSampleDesc, Session, stream_sync};
@@ -90,7 +90,7 @@ pub(super) fn run_verify6_sparse_rejection(
     sess: &Session,
     tp_comm: Option<&Comm>,
     tp_barrier: &Barrier,
-    runner: &DeepseekV41Rank,
+    runner: &dyn ModelRunner,
     step: &PpStepWire,
     verify_k: usize,
     vocab_size: i32,
@@ -513,7 +513,7 @@ pub(super) fn run_standard_sample(
     sess: &Session,
     tp_comm: Option<&Comm>,
     tp_barrier: &Barrier,
-    runner: &mut DeepseekV41Rank,
+    runner: &mut dyn ModelRunner,
     sb: &StageSamplerBufs,
     step: &PpStepWire,
     vocab_size: i32,

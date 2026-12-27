@@ -658,6 +658,32 @@ OnecatStatus onecat_moe_sigmoid_bias_topk_fp32(
 OnecatStatus onecat_moe_gate_sigmoid_bias_topk_fp16(
     const OnecatMoeSigmoidTopkDesc* desc, OnecatStream stream);
 
+// ---- Weightless-RMSNorm Sigmoid Damp Gate (Region Entry / Exit Residual Mix) ----
+// Entry: beta[t] = sigmoid(dot(rms_norm_unit(x[t]), gate_w) + gate_b), optionally copies x -> x_entry.
+// Exit:  out[t, i] = x_entry[t, i] + beta[t] * (z[t, i] - x_entry[t, i]).
+typedef struct OnecatDampGateDesc {
+  const void* x_in;         // Entry: [M, H] FP16; Exit: z [M, H] FP16
+  void* x_entry;            // Entry: optional saved copy [M, H] FP16; Exit: saved input [M, H] FP16
+  const float* gate_w_fp32; // Entry only: [H] FP32
+  const float* gate_b_fp32; // Entry only: optional [1] FP32 (NULL => 0.0f)
+  float* beta_fp32;         // Entry: output [M] FP32; Exit: input [M] FP32
+  void* out_fp16;           // Exit only: [M, H] FP16 (may alias x_in or x_entry)
+  int32_t num_tokens;
+  int32_t hidden_size;
+  float eps;                // Unit RMSNorm epsilon (e.g. 1e-5f)
+} OnecatDampGateDesc;
+
+OnecatStatus onecat_norm_damp_gate_entry_fp16(const OnecatDampGateDesc* desc,
+                                              OnecatStream stream);
+
+OnecatStatus onecat_norm_damp_gate_exit_fp16(const OnecatDampGateDesc* desc,
+                                             OnecatStream stream);
+
+// Vectorized FP32 -> FP16 elementwise conversion (used to feed FP32 MoE outputs
+// into fused 1-RTT NVLink AllReduce + Residual + RMSNorm).
+OnecatStatus onecat_norm_f32_to_f16(const float* src_fp32, void* dst_fp16,
+                                    int64_t numel, OnecatStream stream);
+
 #ifdef __cplusplus
 }
 #endif

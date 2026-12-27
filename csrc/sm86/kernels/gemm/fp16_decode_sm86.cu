@@ -631,6 +631,13 @@ __global__ __launch_bounds__(128, 4) void fp16_split_out_sm86_kernel(
 
 namespace onecat::sm70::fp16_detail {
 
+OnecatStatus try_launch_fp16_strided_batched_decode(
+    const OnecatGemmFp16StridedBatchedDesc* /*desc*/,
+    cudaStream_t /*cu_stream*/, bool* handled) {
+  if (handled != nullptr) *handled = false;
+  return ONECAT_OK;
+}
+
 OnecatStatus try_launch_fp16_decode(OnecatSession /*sess*/,
                                     const OnecatGemmFp16Desc* desc,
                                     cudaStream_t cu_stream, bool* handled) {

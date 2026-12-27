@@ -6,10 +6,12 @@ use anyhow::Result;
 use onecat_sys::ffi::{
     OnecatC2PoolNormDesc, OnecatDcpMqaKvWriteDesc, OnecatDsaIndexerPrepDesc,
     OnecatKvBlockTransferDesc, OnecatLayerNormDesc, OnecatMlaAttnDesc, OnecatMlaDcpCombineDesc,
-    OnecatMlaDcpInt8AttnDesc, OnecatMlaIndexInt8Desc, OnecatMlaIndexPartialDesc,
-    OnecatMlaIndexerDesc, OnecatMlaPrepDesc, OnecatMlaRingCommitDesc, OnecatMlaRingPrepDesc,
-    OnecatMlaTopkCausalDesc, OnecatMlaTopkLocalDesc, OnecatMlaTopkMergeDesc,
-    OnecatPagedLatentInt8WriteDesc, OnecatPagedLatentWriteDesc, OnecatRopeTailDesc, OnecatStream,
+    OnecatMlaDcpInt8AttnDesc, OnecatMlaDcpLatent576AttnDesc, OnecatMlaDcpTopkCoalDesc,
+    OnecatMlaIdxHadamardPrepDesc, OnecatMlaIdxWkWprojDesc, OnecatMlaIndexInt8Desc,
+    OnecatMlaIndexPartialDesc, OnecatMlaIndexerDesc, OnecatMlaLatent576PrepDesc, OnecatMlaPrepDesc,
+    OnecatMlaRingCommitDesc, OnecatMlaRingPrepDesc, OnecatMlaTopkCausalDesc,
+    OnecatMlaTopkLocalDesc, OnecatMlaTopkMergeDesc, OnecatPagedLatentInt8WriteDesc,
+    OnecatPagedLatentWriteDesc, OnecatRopeTailDesc, OnecatStream,
 };
 use onecat_sys::{Comm, Session, check, ffi};
 
@@ -447,5 +449,91 @@ pub fn dsa_indexer_prep_int8(desc: &OnecatDsaIndexerPrepDesc, stream: OnecatStre
 #[inline]
 pub fn dcp_mqa_kv_write(desc: &OnecatDcpMqaKvWriteDesc, stream: OnecatStream) -> Result<()> {
     check(unsafe { ffi::onecat_dcp_mqa_kv_write(desc, stream) })?;
+    Ok(())
+}
+
+#[inline]
+pub fn attn_mla_idx_prep_hadamard_fp16(
+    desc: &OnecatMlaIdxHadamardPrepDesc,
+    stream: OnecatStream,
+) -> Result<()> {
+    check(unsafe { ffi::onecat_attn_mla_idx_prep_hadamard_fp16(desc, stream) })?;
+    Ok(())
+}
+
+#[inline]
+pub fn attn_mla_latent576_prep_fp16(
+    desc: &OnecatMlaLatent576PrepDesc,
+    stream: OnecatStream,
+) -> Result<()> {
+    check(unsafe { ffi::onecat_attn_mla_latent576_prep_fp16(desc, stream) })?;
+    Ok(())
+}
+
+#[inline]
+pub fn attn_mla_ring576_commit_fp16(
+    desc: &OnecatMlaRingCommitDesc,
+    stream: OnecatStream,
+) -> Result<()> {
+    check(unsafe { ffi::onecat_attn_mla_ring576_commit_fp16(desc, stream) })?;
+    Ok(())
+}
+
+#[inline]
+pub fn attn_mla_dcp_latent576(
+    sess: &Session,
+    desc: &OnecatMlaDcpLatent576AttnDesc,
+    stream: OnecatStream,
+) -> Result<()> {
+    check(unsafe { ffi::onecat_attn_mla_dcp_latent576(sess.raw(), desc, stream) })?;
+    Ok(())
+}
+
+pub fn attn_mla_dcp_latent576_p2p(
+    sess: &Session,
+    comm: &Comm,
+    desc: &OnecatMlaDcpLatent576AttnDesc,
+    stream: OnecatStream,
+) -> Result<()> {
+    check(unsafe { ffi::onecat_attn_mla_dcp_latent576_p2p(sess.raw(), comm.raw(), desc, stream) })?;
+    Ok(())
+}
+
+#[inline]
+pub fn attn_mla_dcp_latent576_ll_fused(
+    sess: &Session,
+    comm: &Comm,
+    desc: &OnecatMlaDcpLatent576AttnDesc,
+    combine_desc: &OnecatMlaDcpCombineDesc,
+    stream: OnecatStream,
+) -> Result<()> {
+    check(unsafe {
+        ffi::onecat_attn_mla_dcp_latent576_ll_fused(
+            sess.raw(),
+            comm.raw(),
+            desc,
+            combine_desc,
+            stream,
+        )
+    })?;
+    Ok(())
+}
+
+#[inline]
+pub fn attn_mla_idx_wk_wproj_fused_fp8(
+    desc: &OnecatMlaIdxWkWprojDesc,
+    stream: OnecatStream,
+) -> Result<()> {
+    check(unsafe { ffi::onecat_attn_mla_idx_wk_wproj_fused_fp8(desc, stream) })?;
+    Ok(())
+}
+
+#[inline]
+pub fn attn_mla_index_topk_dcp_coal(
+    comm: &Comm,
+    desc: &OnecatMlaDcpTopkCoalDesc,
+    stream: OnecatStream,
+) -> Result<()> {
+    check(unsafe { ffi::onecat_attn_mla_index_topk_dcp_coal(comm.raw(), desc, stream) })?;
     Ok(())
 }

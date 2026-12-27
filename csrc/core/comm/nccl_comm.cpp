@@ -695,6 +695,10 @@ OnecatStatus onecat_comm_all_reduce_rms_norm_fp16(
         gemma_style, num_tokens, hidden_size, stream);
   }
 
+  if (desc->recv_only) {
+    return onecat_comm_1stage_push_rms_norm_fp16(comm, desc, stream);
+  }
+
   if (comm->backend == onecat::comm::CommBackend::LOCAL_P2P) {
     return onecat::comm::p2p_all_reduce_rms_norm_fp16(
         comm, hidden_inout, residual_inout, norm_weight, eps, gemma_style,

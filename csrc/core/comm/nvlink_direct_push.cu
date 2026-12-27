@@ -817,6 +817,13 @@ __global__ __launch_bounds__(512, 1) void p2p_top1x_argmax_kernel(
 
 }  // namespace
 
+OnecatStatus launch_p2p_push_rms_norm_256x3_h6144_fp16(
+    const P2PDevTable* tbl, __half* hidden_inout, __half* residual_inout,
+    const __half* norm_weight, float eps, int32_t num_tokens, int self,
+    bool recv_only, cudaStream_t cu_stream);
+
+void preload_comm_direct_push_ext_module(int world_size);
+
 OnecatStatus launch_p2p_1stage_push_rms_norm_basic(
     int world_size, int32_t num_tokens, int32_t threads, cudaStream_t cu_stream,
     const P2PDevTable* tbl, __half* hidden_inout, __half* residual_inout,
@@ -875,6 +882,7 @@ void preload_comm_direct_push_module(int world_size) {
   } else if (world_size == 8) {
     (void)cudaFuncGetAttributes(&attr, p2p_top1x_argmax_kernel<8, false>);
   }
+  preload_comm_direct_push_ext_module(world_size);
 }
 
 }  // namespace onecat::comm
@@ -981,6 +989,15 @@ OnecatStatus onecat_comm_1stage_push_rms_norm_fp16(
   const int32_t threads = onecat::comm::choose_push_norm_threads(hidden_size);
   const int self = comm->rank;
   const bool write_k16 = (k16_output != nullptr);
+
+  if (W == 4 && hidden_size == 6144 && !gemma_style && k16_output == nullptr &&
+      residual_inout != nullptr && num_tokens <= 32) {
+    return onecat::comm::launch_p2p_push_rms_norm_256x3_h6144_fp16(
+        tbl, static_cast<__half*>(hidden_inout),
+        static_cast<__half*>(residual_inout),
+        static_cast<const __half*>(norm_weight), eps, num_tokens, self,
+        recv_only, cu_stream);
+  }
 
   const int32_t grid = recv_only ? num_tokens : std::min<int32_t>(num_tokens, 64);
 
