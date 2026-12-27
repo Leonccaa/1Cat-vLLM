@@ -420,6 +420,53 @@ OnecatStatus onecat_comm_broadcast(OnecatComm comm, void* buf, size_t nbytes,
                     "ncclBroadcast");
 }
 
+OnecatStatus onecat_comm_all_reduce_begin(OnecatComm comm, const void* send_buf,
+                                          void* recv_buf, size_t count,
+                                          OnecatDtype dtype,
+                                          OnecatStream stream,
+                                          uint64_t* out_token) {
+  if (!comm || !out_token) {
+    onecat::detail::set_last_error(
+        "onecat_comm_all_reduce_begin: comm or out_token is NULL");
+    return ONECAT_ERR_INVALID_ARG;
+  }
+  *out_token = 0u;
+  if (count == 0) {
+    return ONECAT_OK;
+  }
+  if (!send_buf || !recv_buf) {
+    onecat::detail::set_last_error(
+        "onecat_comm_all_reduce_begin: send_buf or recv_buf is NULL");
+    return ONECAT_ERR_INVALID_ARG;
+  }
+  if (comm->backend != onecat::comm::CommBackend::LOCAL_P2P ||
+      !comm->p2p_group) {
+    onecat::detail::set_last_error(
+        "onecat_comm_all_reduce_begin: requires local P2P/PCIe communicator");
+    return ONECAT_ERR_UNSUPPORTED;
+  }
+  return onecat::comm::p2p_all_reduce_begin(comm, send_buf, recv_buf, count,
+                                            dtype, stream, out_token);
+}
+
+OnecatStatus onecat_comm_all_reduce_end(OnecatComm comm, uint64_t token,
+                                        OnecatStream stream) {
+  if (!comm) {
+    onecat::detail::set_last_error("onecat_comm_all_reduce_end: comm is NULL");
+    return ONECAT_ERR_INVALID_ARG;
+  }
+  if (token == 0u) {
+    return ONECAT_OK;
+  }
+  if (comm->backend != onecat::comm::CommBackend::LOCAL_P2P ||
+      !comm->p2p_group) {
+    onecat::detail::set_last_error(
+        "onecat_comm_all_reduce_end: requires local P2P/PCIe communicator");
+    return ONECAT_ERR_UNSUPPORTED;
+  }
+  return onecat::comm::p2p_all_reduce_end(comm, token, stream);
+}
+
 OnecatStatus onecat_comm_all_gather(OnecatComm comm, const void* send_buf,
                                     void* recv_buf, size_t send_count,
                                     OnecatDtype dtype, OnecatStream stream) {

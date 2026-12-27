@@ -93,6 +93,7 @@ impl ModelRunner for Qwen35DenseRank {
             stream,
         )?;
         let gdn_pool = &self.shared.gdn_pool;
+        self.two_part_meta.stage_step(input);
         self.step_io
             .upload_step(input, |s| gdn_pool.translate_slot(s), stream)
     }
@@ -105,6 +106,7 @@ impl ModelRunner for Qwen35DenseRank {
     ) -> Result<GraphCaptureDims> {
         self.lora.clear();
         self.vision.clear_pending();
+        self.two_part_meta.clear();
         if let Some(ref mut df) = self.dflash2 {
             df.invalidate_bt_cache();
         }
@@ -130,6 +132,7 @@ impl ModelRunner for Qwen35DenseRank {
     ) -> Result<()> {
         self.lora.clear();
         self.vision.clear_pending();
+        self.two_part_meta.clear();
         if let Some(ref mut df) = self.dflash2 {
             df.invalidate_bt_cache();
         }
@@ -191,20 +194,31 @@ impl ModelRunner for Qwen35DenseRank {
             max_kv_len,
             max_blocks_per_seq,
         } = dims;
-        let res = self.forward_target_layers_cancelable(
+        let res = match self.try_forward_two_part_cancelable(
             sess,
             comm,
-            num_seqs,
             num_tokens,
-            max_q_len,
-            max_kv_len,
             max_blocks_per_seq,
-            DevicePtr::null(),
             cancel,
             stream,
-        );
+        )? {
+            Some(completed) => Ok(completed),
+            None => self.forward_target_layers_cancelable(
+                sess,
+                comm,
+                num_seqs,
+                num_tokens,
+                max_q_len,
+                max_kv_len,
+                max_blocks_per_seq,
+                DevicePtr::null(),
+                cancel,
+                stream,
+            ),
+        };
         self.lora.clear();
         self.vision.clear_pending();
+        self.two_part_meta.clear();
         if !res? {
             return Ok(crate::ForwardOutcome::Aborted);
         }

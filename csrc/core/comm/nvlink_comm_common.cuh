@@ -385,6 +385,10 @@ struct P2PGroup {
   // Copy-engine all-reduce of a host-mapped group; empty until a rank switches it on.
   CopyPath copy_path;
 
+  // Lazy transport-agnostic async AllReduce state (owned & managed in comm_async.cu).
+  std::mutex async_ar_mu;
+  AsyncAllReduceState* async_ar = nullptr;
+
   // AllGather & Direct-P2P pointer exchange coordination + graph-safe cache.
   struct P2pPtrPairCache {
     const void* self_p0 = nullptr;
@@ -410,6 +414,7 @@ struct P2PGroup {
   PairMailbox mailboxes[kMaxP2PRanks][kMaxP2PRanks];
 
   ~P2PGroup() {
+    p2p_async_ar_destroy(*this);
     if (abort_word) (void)cudaFreeHost(abort_word);
     auto free_shared = [&](void* p) {
       if (!p) return;

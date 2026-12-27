@@ -68,6 +68,23 @@ OnecatStatus onecat_comm_all_reduce(OnecatComm comm, const void* send_buf,
                                     void* recv_buf, size_t count,
                                     OnecatDtype dtype, OnecatStream stream);
 
+// Transport-agnostic asynchronous copy-engine AllReduce (sum) in FP16 or FP32
+// for two-part prefill compute/comm overlap across NVLink full-mesh, direct PCIe
+// P2P, and host-mapped PCIe. Returns a non-zero opaque token in `*out_token` to
+// pass to `onecat_comm_all_reduce_end` on the same stream (returns `0` when
+// `count == 0`, or ONECAT_ERR_UNSUPPORTED on single-GPU, NCCL, dual-island,
+// small counts below RS+AG, or during CUDA Graph capture).
+// At most 2 tokens may be in flight simultaneously per rank, completed in FIFO
+// order across all ranks. In-place `send_buf == recv_buf` is supported.
+OnecatStatus onecat_comm_all_reduce_begin(OnecatComm comm, const void* send_buf,
+                                          void* recv_buf, size_t count,
+                                          OnecatDtype dtype,
+                                          OnecatStream stream,
+                                          uint64_t* out_token);
+
+OnecatStatus onecat_comm_all_reduce_end(OnecatComm comm, uint64_t token,
+                                        OnecatStream stream);
+
 // Broadcast raw bytes from `root_rank` across peers (used by .1cw weight loader
 // for 100+ GB/s NVLink shared-weight replication).
 OnecatStatus onecat_comm_broadcast(OnecatComm comm, void* buf, size_t nbytes,

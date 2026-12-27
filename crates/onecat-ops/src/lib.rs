@@ -23,8 +23,9 @@ pub mod ssm;
 pub mod tensor;
 pub mod vision;
 
-pub use comm::{DirectPushMailbox, P2pLlHandle};
+pub use comm::{AsyncAllReduceToken, DirectPushMailbox, P2pLlHandle};
 pub use host::{HostMutPtr, HostPtr, MmapReadOnly};
+pub use linear::Nvfp4CacheMode;
 pub use mem::{DeviceMutPtr, DevicePtr, PinnedBuf};
 pub use norm_hc::HcPeerPool;
 

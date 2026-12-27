@@ -63,6 +63,29 @@ pub fn gemm_nvfp4(sess: &Session, desc: &OnecatGemmNvfp4Desc, stream: OnecatStre
     Ok(())
 }
 
+/// Workspace FP16 weight-cache mode for [`gemm_nvfp4_cached`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(i32)]
+pub enum Nvfp4CacheMode {
+    Normal = 0,
+    Write = 1,
+    Reuse = 2,
+}
+
+#[inline]
+pub fn gemm_nvfp4_cached(
+    sess: &Session,
+    desc: &OnecatGemmNvfp4Desc,
+    mode: Nvfp4CacheMode,
+    stream: OnecatStream,
+) -> Result<usize> {
+    let mut kept_bytes = 0usize;
+    check(unsafe {
+        ffi::onecat_gemm_nvfp4_cached(sess.raw(), desc, mode as i32, &mut kept_bytes, stream)
+    })?;
+    Ok(kept_bytes)
+}
+
 #[inline]
 pub fn gemm_fp8(sess: &Session, desc: &OnecatGemmFp8Desc, stream: OnecatStream) -> Result<()> {
     check(unsafe { ffi::onecat_gemm_fp8(sess.raw(), desc, stream) })?;

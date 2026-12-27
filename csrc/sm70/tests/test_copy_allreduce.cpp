@@ -946,6 +946,154 @@ bool test_single_gpu_refuses() {
   return true;
 }
 
+// Verifies transport-agnostic `onecat_comm_all_reduce_begin` / `end` across
+// NVLink Peer-DMA and Host-Mapped CommWorker (2-in-flight FIFO pipelining,
+// single-chunk + >21.3 MiB multi-chunk, odd tails, and exact bit parity vs sync).
+bool test_tp4_async_begin_end(int32_t dev_count) {
+  const int32_t W = (dev_count >= 4) ? 4 : 2;
+  OnecatSession sess[4] = {};
+  OnecatComm comm[4] = {};
+  OnecatStream stream[4] = {};
+  for (int32_t r = 0; r < W; ++r) {
+    EXPECT_OK(onecat_session_create(r, &sess[r]));
+    stream[r] = onecat_session_compute_stream(sess[r]);
+  }
+  EXPECT_OK(onecat_comm_create_local_p2p(sess, W, comm));
+
+  // Case 1: 2-in-flight FIFO pipelined FP16 (2048x5120 = 20 MiB Part A + Part B)
+  // Case 2: Multi-chunk >21.3 MiB (12,582,917 FP16 elems = 24 MiB + 10 B odd tail)
+  // Case 3: FP32 4 MiB + 12 B odd tail
+  struct Case {
+    OnecatDtype dtype;
+    size_t count;
+    const char* label;
+  };
+  const Case cases[] = {
+      {ONECAT_DTYPE_FP16, 2048u * 5120u, "FP16 20 MiB (2-in-flight)"},
+      {ONECAT_DTYPE_FP16, 12u * 1024u * 1024u + 5u, "FP16 24 MiB + 10 B multi-chunk"},
+      {ONECAT_DTYPE_FP32, 1024u * 1024u + 3u, "FP32 4 MiB + 12 B"},
+  };
+  bool all_ok = true;
+  for (const Case& tc : cases) {
+    const size_t elem_b = (tc.dtype == ONECAT_DTYPE_FP16) ? 2u : 4u;
+    const size_t bytes = tc.count * elem_b;
+    void* d_a[4] = {};
+    void* d_b[4] = {};
+    void* d_ref_a[4] = {};
+    void* d_ref_b[4] = {};
+    std::vector<uint8_t> h_in_a[4], h_in_b[4], h_got_a[4], h_got_b[4], h_ref_a[4], h_ref_b[4];
+    for (int32_t r = 0; r < W; ++r) {
+      EXPECT_OK(onecat_vram_alloc(sess[r], bytes, &d_a[r]));
+      EXPECT_OK(onecat_vram_alloc(sess[r], bytes, &d_b[r]));
+      EXPECT_OK(onecat_vram_alloc(sess[r], bytes, &d_ref_a[r]));
+      EXPECT_OK(onecat_vram_alloc(sess[r], bytes, &d_ref_b[r]));
+      h_in_a[r].resize(bytes);
+      h_in_b[r].resize(bytes);
+      h_got_a[r].resize(bytes);
+      h_got_b[r].resize(bytes);
+      h_ref_a[r].resize(bytes);
+      h_ref_b[r].resize(bytes);
+      std::mt19937 rng(static_cast<uint32_t>(1001 + r * 37 + tc.count));
+      auto fill_buf = [&](std::vector<uint8_t>& buf) {
+        if (tc.dtype == ONECAT_DTYPE_FP16) {
+          auto* p = reinterpret_cast<uint16_t*>(buf.data());
+          for (size_t i = 0; i < tc.count; ++i) {
+            const uint32_t u = rng();
+            const uint32_t exp = 1u + ((u >> 11) % 20u);
+            p[i] = static_cast<uint16_t>(((u >> 31) << 15) | (exp << 10) | (u & 0x3FFu));
+          }
+          if (tc.count >= 16) {
+            // Sprinkle -0.0 in vectorized prefix and tail.
+            for (size_t i = 0; i < 8; ++i) p[i] = 0x8000u;
+            for (size_t i = tc.count - 5; i < tc.count; ++i) p[i] = 0x8000u;
+          }
+        } else {
+          auto* p = reinterpret_cast<float*>(buf.data());
+          for (size_t i = 0; i < tc.count; ++i) {
+            p[i] = static_cast<float>(static_cast<int32_t>(rng() & 255u) - 128) * 0.125f;
+          }
+        }
+      };
+      fill_buf(h_in_a[r]);
+      fill_buf(h_in_b[r]);
+      EXPECT_OK(onecat_memcpy_h2d_async(d_a[r], h_in_a[r].data(), bytes, stream[r]));
+      EXPECT_OK(onecat_memcpy_h2d_async(d_b[r], h_in_b[r].data(), bytes, stream[r]));
+      EXPECT_OK(onecat_memcpy_h2d_async(d_ref_a[r], h_in_a[r].data(), bytes, stream[r]));
+      EXPECT_OK(onecat_memcpy_h2d_async(d_ref_b[r], h_in_b[r].data(), bytes, stream[r]));
+      EXPECT_OK(onecat_stream_sync(stream[r]));
+    }
+
+    // Reference sync AllReduce on both halves.
+    std::atomic<bool> ref_ok{true};
+    {
+      std::vector<std::thread> ts;
+      for (int32_t r = 0; r < W; ++r) {
+        ts.emplace_back([&, r]() {
+          if (onecat_comm_all_reduce(comm[r], d_ref_a[r], d_ref_a[r], tc.count, tc.dtype,
+                                     stream[r]) != ONECAT_OK ||
+              onecat_comm_all_reduce(comm[r], d_ref_b[r], d_ref_b[r], tc.count, tc.dtype,
+                                     stream[r]) != ONECAT_OK ||
+              onecat_stream_sync(stream[r]) != ONECAT_OK) {
+            ref_ok = false;
+          }
+        });
+      }
+      for (auto& t : ts) t.join();
+    }
+    EXPECT(ref_ok.load(), "sync reference failed for async test");
+
+    // 2-in-flight async begin(A), begin(B), end(A), end(B) — twice back-to-back to test slot reuse.
+    std::atomic<bool> async_ok{true};
+    {
+      std::vector<std::thread> ts;
+      for (int32_t r = 0; r < W; ++r) {
+        ts.emplace_back([&, r]() {
+          uint64_t tok_a = 0, tok_b = 0;
+          if (onecat_comm_all_reduce_begin(comm[r], d_a[r], d_a[r], tc.count, tc.dtype,
+                                           stream[r], &tok_a) != ONECAT_OK ||
+              tok_a == 0 ||
+              onecat_comm_all_reduce_begin(comm[r], d_b[r], d_b[r], tc.count, tc.dtype,
+                                           stream[r], &tok_b) != ONECAT_OK ||
+              tok_b == 0 ||
+              onecat_comm_all_reduce_end(comm[r], tok_a, stream[r]) != ONECAT_OK ||
+              onecat_comm_all_reduce_end(comm[r], tok_b, stream[r]) != ONECAT_OK ||
+              onecat_stream_sync(stream[r]) != ONECAT_OK) {
+            async_ok = false;
+          }
+        });
+      }
+      for (auto& t : ts) t.join();
+    }
+    EXPECT(async_ok.load(), "async begin/end failed");
+
+    for (int32_t r = 0; r < W; ++r) {
+      EXPECT_OK(onecat_memcpy_d2h_async(h_got_a[r].data(), d_a[r], bytes, stream[r]));
+      EXPECT_OK(onecat_memcpy_d2h_async(h_got_b[r].data(), d_b[r], bytes, stream[r]));
+      EXPECT_OK(onecat_memcpy_d2h_async(h_ref_a[r].data(), d_ref_a[r], bytes, stream[r]));
+      EXPECT_OK(onecat_memcpy_d2h_async(h_ref_b[r].data(), d_ref_b[r], bytes, stream[r]));
+      EXPECT_OK(onecat_stream_sync(stream[r]));
+      if (std::memcmp(h_got_a[r].data(), h_ref_a[r].data(), bytes) != 0 ||
+          std::memcmp(h_got_b[r].data(), h_ref_b[r].data(), bytes) != 0) {
+        all_ok = false;
+        std::fprintf(stderr, "  [FAIL] async bit mismatch on rank %d for %s\n", r, tc.label);
+        EXPECT(false, "async bit mismatch vs sync all_reduce");
+      }
+      (void)onecat_vram_free(sess[r], d_a[r]);
+      (void)onecat_vram_free(sess[r], d_b[r]);
+      (void)onecat_vram_free(sess[r], d_ref_a[r]);
+      (void)onecat_vram_free(sess[r], d_ref_b[r]);
+    }
+  }
+  for (int32_t r = 0; r < W; ++r) {
+    onecat_comm_destroy(comm[r]);
+    onecat_session_destroy(sess[r]);
+  }
+  if (all_ok) {
+    std::printf("  [ok] TP%d async begin/end (2-in-flight + multi-chunk + -0.0 bit-exact)\n", W);
+  }
+  return all_ok;
+}
+
 }  // namespace
 
 int main() {
@@ -996,6 +1144,7 @@ int main() {
   ok = ok && test_two_groups();
   ok = ok && test_single_gpu_refuses();
   ok = ok && test_tp4_host_copy_fused_norm_and_top1x(dev_count);
+  ok = ok && test_tp4_async_begin_end(dev_count);
   if (!ok || g_failures > 0) {
     std::fprintf(stderr, "=== FAILED (%d failure(s)) ===\n", g_failures);
     return 1;

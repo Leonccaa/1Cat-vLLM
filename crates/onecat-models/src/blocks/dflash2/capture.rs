@@ -74,6 +74,37 @@ impl DFlash2Shared {
         Ok(true)
     }
 
+    /// Captures a contiguous row slice `[tok_offset .. tok_offset + num_tokens)` of a replicated
+    /// `d_residual` into the matching slice of `d_aux_taps` (used by two-part prefill).
+    #[inline]
+    pub fn capture_target_hidden_slice_into(
+        &self,
+        layer_idx: usize,
+        d_residual: &DeviceBuffer,
+        d_aux_taps: &[DeviceBuffer],
+        tok_offset: i32,
+        num_tokens: i32,
+        stream: OnecatStream,
+    ) -> Result<bool> {
+        let Some(&slot_i8) = self.tap_slot_for_layer.get(layer_idx) else {
+            return Ok(false);
+        };
+        if slot_i8 < 0 || num_tokens <= 0 {
+            return Ok(false);
+        }
+        let tap_slot = slot_i8 as usize;
+        let row_bytes = (self.hidden_size as usize) * 2;
+        let off_bytes = (tok_offset as usize) * row_bytes;
+        let copy_bytes = (num_tokens as usize) * row_bytes;
+        ops_mem::memcpy_d2d_async(
+            DeviceMutPtr::from_buf_offset(&d_aux_taps[tap_slot], off_bytes),
+            DevicePtr::from_buf_offset(d_residual, off_bytes),
+            copy_bytes,
+            stream,
+        )?;
+        Ok(true)
+    }
+
     /// Captures a contiguous `[num_tokens, hidden_size]` FP16 target hidden buffer into caller-owned
     /// `d_aux_taps` after decoder layer `layer_idx` finishes.
     #[inline]

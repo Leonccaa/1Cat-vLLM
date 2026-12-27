@@ -445,7 +445,7 @@ OnecatStatus onecat_comm_prefill_push_rs_wide_res_rmsnorm_ag_fp16(
     return ONECAT_ERR_INVALID_ARG;
   }
   if (comm->backend != onecat::comm::CommBackend::LOCAL_P2P ||
-      !comm->p2p_group || !comm->p2p_group->has_device_comm()) {
+      !comm->p2p_group || !comm->has_nvlink_p2p) {
     return ONECAT_ERR_UNSUPPORTED;
   }
   const int W = comm->p2p_group->world_size;

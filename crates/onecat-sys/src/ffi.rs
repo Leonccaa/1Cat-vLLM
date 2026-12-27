@@ -6491,6 +6491,20 @@ crate::onecat_ffi_dispatch! {
         dtype: OnecatDtype,
         stream: OnecatStream,
     ) -> OnecatStatus;
+    pub fn onecat_comm_all_reduce_begin(
+        comm: OnecatComm,
+        send_buf: *const c_void,
+        recv_buf: *mut c_void,
+        count: usize,
+        dtype: OnecatDtype,
+        stream: OnecatStream,
+        out_token: *mut u64,
+    ) -> OnecatStatus;
+    pub fn onecat_comm_all_reduce_end(
+        comm: OnecatComm,
+        token: u64,
+        stream: OnecatStream,
+    ) -> OnecatStatus;
     pub fn onecat_comm_broadcast(
         comm: OnecatComm,
         buf: *mut c_void,
@@ -6673,6 +6687,13 @@ crate::onecat_ffi_dispatch! {
     pub fn onecat_gemm_nvfp4(
         sess: OnecatSession,
         desc: *const OnecatGemmNvfp4Desc,
+        stream: OnecatStream,
+    ) -> OnecatStatus;
+    pub fn onecat_gemm_nvfp4_cached(
+        sess: OnecatSession,
+        desc: *const OnecatGemmNvfp4Desc,
+        cache_mode: i32,
+        out_kept_bytes: *mut usize,
         stream: OnecatStream,
     ) -> OnecatStatus;
     pub fn onecat_repack_nvfp4_to_qpn2(

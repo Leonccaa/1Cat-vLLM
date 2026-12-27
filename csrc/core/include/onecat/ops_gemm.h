@@ -67,6 +67,19 @@ OnecatStatus onecat_gemm_nvfp4(OnecatSession sess,
                                const OnecatGemmNvfp4Desc* desc,
                                OnecatStream stream);
 
+// Workspace-cached NVFP4 prefill GEMM for two-part compute/comm overlap:
+//   cache_mode == 0: standard `onecat_gemm_nvfp4` (*out_kept_bytes = 0)
+//   cache_mode == 1: dequantize full FP16 weight into `desc->workspace` and keep
+//                    it there for Part B (*out_kept_bytes = aligned weight bytes,
+//                    or 0 if workspace is too small / direct kernel ran)
+//   cache_mode == 2: skip dequantization and multiply directly against the FP16
+//                    weight already resident in `desc->workspace`
+OnecatStatus onecat_gemm_nvfp4_cached(OnecatSession sess,
+                                      const OnecatGemmNvfp4Desc* desc,
+                                      int32_t cache_mode,
+                                      size_t* out_kept_bytes,
+                                      OnecatStream stream);
+
 // Offline/load-time NVFP4 layout repacker (Raw [N, K/2] + [N, K/16] -> SM70
 // QPN2). Signature preserved for direct onecat-weights loader call site.
 OnecatStatus onecat_repack_nvfp4_to_qpn2(OnecatSession sess,

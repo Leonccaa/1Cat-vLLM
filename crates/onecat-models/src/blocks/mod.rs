@@ -24,6 +24,7 @@ pub mod split_save;
 pub mod step_io;
 mod step_io_ring;
 pub mod tiered_kv;
+pub mod two_part_prefill;
 pub mod vision_bridge;
 
 pub use cancel_gate::{
@@ -70,6 +71,10 @@ pub use step_io::{StepDeviceStaging, StepStagingConfig};
 pub use tiered_kv::{
     TIERED_OVERFLOW_GRAPH_BIT, TieredKvConfig, TieredKvLaneScratch, TieredKvShared,
     TieredKvTelemetry,
+};
+pub use two_part_prefill::{
+    PartSliceMeta, TwoPartDeviceMeta, TwoPartId, TwoPartMetaBuf, TwoPartPlan, TwoPartPolicy,
+    TwoPartSublayer, TwoPartWsPartition, run_two_part_layers,
 };
 pub use vision_bridge::{VisionBridge, VisionEmbedCacheHook};
 

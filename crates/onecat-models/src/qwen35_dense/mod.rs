@@ -19,6 +19,8 @@ mod mtp_round;
 mod ops_helpers;
 mod prefill_lane;
 mod runner;
+mod two_part;
+mod two_part_attn;
 mod types;
 mod weights;
 
@@ -40,7 +42,7 @@ use crate::blocks::dflash2::{
 };
 use crate::blocks::{
     GdnPoolConfig, HybridGdnPool, LmHeadConfig, LmHeadWeight, PagedKvArena, StepDeviceStaging,
-    StepStagingConfig, UnifiedLmHead, VisionBridge, resolve_max_batch,
+    StepStagingConfig, TwoPartMetaBuf, UnifiedLmHead, VisionBridge, resolve_max_batch,
 };
 
 use self::buffers::{MtpAllocParams, init_mtp_runner_state};
@@ -58,6 +60,7 @@ pub struct Qwen35DenseRank {
 
     // Main-path private runtime staging, LM head, and vision bridge
     pub(super) step_io: StepDeviceStaging,
+    pub(super) two_part_meta: TwoPartMetaBuf,
     pub(super) lm_head: UnifiedLmHead,
     pub(super) vision: VisionBridge,
 
@@ -624,12 +627,15 @@ impl Qwen35DenseRank {
             mtp_shared,
         });
 
+        let two_part_meta = TwoPartMetaBuf::alloc(sess, max_batch, stream)?;
+
         Ok(Self {
             lora: Default::default(),
             shared,
             scratch,
             accel,
             step_io,
+            two_part_meta,
             lm_head,
             vision,
             capture_spec_k: dflash2
