@@ -12,8 +12,8 @@ use serde_json::{Value, json};
 
 use super::{
     estimate_mistral5_down_rep_bytes, estimate_mistral5_lm_qpn_bytes,
-    estimate_mistral5_static_m8_bytes, from_mistral_params_value, mistral5_gdp_slot_bytes_per_rank,
-    parse_hybrid_layer_pattern,
+    estimate_mistral5_scratch_bytes, estimate_mistral5_static_m8_bytes, from_mistral_params_value,
+    mistral5_gdp_slot_bytes_per_rank, parse_hybrid_layer_pattern,
 };
 use crate::{
     AccelerationRegistry, CommAccelPolicy, DEFAULT_AUTO_MAX_CONCURRENCY, EngineConfig,
@@ -600,4 +600,41 @@ fn rejects_unsupported_kv_codecs_pp_and_dflash2_fail_fast() {
     assert!(!accel.spec.active);
     assert_eq!(accel.spec_draft_steps, 0);
     assert!(accel.spec.reason.contains("MTP3"));
+}
+
+#[test]
+fn tight_vram_guards_down_rep_cache_and_honors_vision_switch() {
+    let mxfp4 = from_mistral_params_value(&official_nemochonk_params()).unwrap();
+    let cfg_tp2 = EngineConfig {
+        tp_size: 2,
+        mtp_steps: 3,
+        ..EngineConfig::default()
+    };
+    let raw_down = estimate_mistral5_down_rep_bytes(&cfg_tp2, &mxfp4, 1);
+    assert!(raw_down > 500 * MIB);
+
+    // 1. Tight free_after_weights skips both `down_rep` and `qpn8`; crossing `raw_down + 2 GiB`
+    //    enables `down_rep` while keeping `qpn8` off (because `down_rep` is deducted from `rem`).
+    let tight =
+        estimate_mistral5_scratch_bytes(&cfg_tp2, &mxfp4, (2, 512, 1, 3), 1, 2 * GIB, false);
+    let roomy = estimate_mistral5_scratch_bytes(
+        &cfg_tp2,
+        &mxfp4,
+        (2, 512, 1, 3),
+        1,
+        raw_down + 2 * GIB,
+        false,
+    );
+    assert_eq!(roomy - tight, raw_down);
+
+    // 2. Disabling vision (`vision_on == false`) drops the 256 MiB vision workspace reserve.
+    let with_vis = estimate_mistral5_scratch_bytes(
+        &cfg_tp2,
+        &mxfp4,
+        (2, 512, 1, 3),
+        1,
+        raw_down + 2 * GIB,
+        true,
+    );
+    assert_eq!(with_vis - roomy, 256 * MIB);
 }

@@ -16,10 +16,10 @@ use super::m8_pack::{
     MIN_FREE_AFTER_STATIC_M8, estimate_static_m8_bytes, has_static_m8, pack_m8_pair,
     pack_m8_single, pack_m8_triple, pack_mistral5_static_m8_unchecked,
 };
-use super::qpn8_qpn4_bytes;
 use super::types::{
     DownProjRepCache, Mistral5FfnWeights, Mistral5LatentMoEWeights, Mistral5Rank, StaticM8Dims,
 };
+use super::{MIN_FREE_AFTER_DOWN_REP, estimate_down_rep_bytes, qpn8_qpn4_bytes};
 
 /// Runs one warmup phase without allowing an early error return to strand peers at a later
 /// barrier. The post-phase barrier also covers Rust drops during closure unwinding.
@@ -165,19 +165,54 @@ pub(super) fn warmup_mistral5_lockstep(
         if rank.lm_head.is_sharded() || rank.mtp.is_some() {
             let _ = rank.lm_head.ensure_p2p_ll_ready(comm, false)?;
         }
-        let sh = &rank.shared;
-        let latent_dim = sh.moe_latent_dim.max(0) as usize;
-        let latent_local = sh.moe_latent_local.max(0) as usize;
-        let hidden = sh.ctx.hidden_size.max(0) as usize;
-        let per_layer_bytes = latent_dim.saturating_mul(hidden).saturating_mul(2);
-        let moe_count = sh
-            .weights
-            .blocks
-            .iter()
-            .filter(|b| matches!(b.ffn, Mistral5FfnWeights::LatentMoE(_)))
-            .count()
-            + usize::from(sh.weights.mtp.is_some());
-        if per_layer_bytes > 0 && moe_count > 0 {
+        Ok(())
+    })?;
+
+    // Cross-rank lockstep `down_rep_cache` init (all TP ranks sync global min free VRAM so
+    // tight-VRAM setups skip `down_rep_cache` consistently instead of OOMing during warmup).
+    let sh = &rank.shared;
+    let latent_dim = sh.moe_latent_dim.max(0) as usize;
+    let latent_local = sh.moe_latent_local.max(0) as usize;
+    let hidden = sh.ctx.hidden_size.max(0) as usize;
+    let per_layer_bytes = latent_dim.saturating_mul(hidden).saturating_mul(2);
+    let moe_count = sh
+        .weights
+        .blocks
+        .iter()
+        .filter(|b| matches!(b.ffn, Mistral5FfnWeights::LatentMoE(_)))
+        .count()
+        + usize::from(sh.weights.mtp.is_some());
+    let down_rep_est = estimate_down_rep_bytes(
+        moe_count,
+        latent_dim,
+        sh.num_experts.max(1) as usize,
+        sh.shared_inter_local.max(1) as usize,
+        hidden,
+    );
+    let live_free_down = lockstep_phase(barrier, abort, || {
+        Ok(device_query(sess.device_id())?.free_vram_bytes as usize)
+    })?;
+    let [min_pre_down, min_live_down, max_down_est, _, max_floor_down] = comm_sync_vram_bounds(
+        sess,
+        Some(comm_ref),
+        tp,
+        [
+            rank.pre_kv_free_bytes,
+            live_free_down,
+            down_rep_est,
+            0,
+            rank.warmup_floor_bytes,
+        ],
+        stream,
+        barrier,
+        abort,
+    )?;
+    let allow_down_rep = per_layer_bytes > 0
+        && down_rep_est > 0
+        && min_pre_down >= max_down_est.saturating_add(MIN_FREE_AFTER_DOWN_REP)
+        && min_live_down >= max_down_est.saturating_add(max_floor_down);
+    lockstep_phase(barrier, abort, || {
+        if allow_down_rep {
             let gather_one = |moe: &Mistral5LatentMoEWeights| -> Result<()> {
                 if moe.down_rep_cache.get().is_some() {
                     return Ok(());
@@ -275,12 +310,13 @@ pub(super) fn warmup_mistral5_lockstep(
     let live_free = lockstep_phase(barrier, abort, || {
         Ok(device_query(sess.device_id())?.free_vram_bytes as usize)
     })?;
+    let down_rep_used = if allow_down_rep { down_rep_est } else { 0 };
     let [min_pre, min_live, max_q8, max_q4_tot, max_floor] = comm_sync_vram_bounds(
         sess,
         Some(comm_ref),
         tp,
         [
-            rank.pre_kv_free_bytes,
+            rank.pre_kv_free_bytes.saturating_sub(down_rep_used),
             live_free,
             qpn8_b,
             qpn8_b.saturating_add(qpn4_b),

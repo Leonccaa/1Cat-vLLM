@@ -433,6 +433,7 @@ pub(crate) fn evaluate_mistral5_single(
         (dcp_size, max_tokens, max_batch, mtp_steps),
         mtp_kv_l,
         free_vram.saturating_sub(weights),
+        crate::vision_switch::vision_switched_on(),
     );
     let free_before = usable
         .saturating_sub(weights.saturating_add(base_gdp))
@@ -748,7 +749,9 @@ fn estimate_mistral5_scratch_bytes(
     dims: (usize, usize, usize, usize),
     mtp_kv_l: usize,
     free_after_weights: u64,
+    vision_on: bool,
 ) -> u64 {
+    const MIN_FREE_AFTER_DOWN_REP: u64 = 2 * GIB;
     let (dcp_size, max_step_tokens, max_batch, mtp_steps) = dims;
     let tp = config.tp_size.max(1);
     let top_k = c.num_experts_per_tok.max(1);
@@ -762,13 +765,16 @@ fn estimate_mistral5_scratch_bytes(
     let local_q = (c.num_attention_heads / tp).max(1);
     let dcp_b = estimate_dcp_scratch_bytes(tp, dcp_size, max_step_tokens, local_q, c.head_dim);
     let m8_b = estimate_mistral5_static_m8_bytes(config, c, mtp_kv_l, free_after_weights);
-    let qpn_b = estimate_mistral5_lm_qpn_bytes(config, c, free_after_weights.saturating_sub(m8_b));
-    let down_b = estimate_mistral5_down_rep_bytes(config, c, mtp_kv_l);
-    let vis_ws = if c.architecture.contains("ConditionalGeneration") {
-        256 * MIB
+    let raw_down_b = estimate_mistral5_down_rep_bytes(config, c, mtp_kv_l);
+    let down_b = if free_after_weights >= raw_down_b.saturating_add(MIN_FREE_AFTER_DOWN_REP) {
+        raw_down_b
     } else {
         0
     };
+    let qpn_free = free_after_weights.saturating_sub(m8_b.saturating_add(down_b));
+    let qpn_b = estimate_mistral5_lm_qpn_bytes(config, c, qpn_free);
+    let vis_ws =
+        u64::from(vision_on && c.architecture.contains("ConditionalGeneration")) * 256 * MIB;
     let extra = if mtp_steps > 0 { 384 * MIB } else { 320 * MIB };
     runtime_ws + act_b + logits_b + dcp_b + down_b + m8_b + qpn_b + vis_ws + extra
 }
