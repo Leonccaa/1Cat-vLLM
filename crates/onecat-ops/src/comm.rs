@@ -196,6 +196,40 @@ pub fn all_reduce(
     Ok(())
 }
 
+/// Opaque handle returned by [`all_reduce_begin`] and consumed by [`all_reduce_end`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct AsyncAllReduceToken(u64);
+
+#[inline]
+pub fn all_reduce_begin(
+    comm: &Comm,
+    send_buf: DevicePtr,
+    recv_buf: DeviceMutPtr,
+    count: usize,
+    dtype: OnecatDtype,
+    stream: OnecatStream,
+) -> Result<AsyncAllReduceToken> {
+    let mut token = 0u64;
+    check(unsafe {
+        ffi::onecat_comm_all_reduce_begin(
+            comm.raw(),
+            send_buf.as_ptr(),
+            recv_buf.as_mut_ptr(),
+            count,
+            dtype,
+            stream,
+            &mut token,
+        )
+    })?;
+    Ok(AsyncAllReduceToken(token))
+}
+
+#[inline]
+pub fn all_reduce_end(comm: &Comm, token: AsyncAllReduceToken, stream: OnecatStream) -> Result<()> {
+    check(unsafe { ffi::onecat_comm_all_reduce_end(comm.raw(), token.0, stream) })?;
+    Ok(())
+}
+
 #[inline]
 pub fn broadcast(
     comm: &Comm,

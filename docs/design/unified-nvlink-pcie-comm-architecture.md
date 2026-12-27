@@ -19,10 +19,11 @@
    - **`PCIE_HOST_MAPPED` Shared-Host-RAM RS+Norm+AG** (TP4/TP8, `M = 16..128`): exploits shared pinned host memory so each rank writes `0.75 B + 0.25 B = 1.0 B` D2H and reads `0.75 B + 0.75 B = 1.5 B` H2D (`2.5 B` total vs `4.0 B` OneShot; `2×` lower H2D reads inside CUDA Graphs) while maintaining replicated `residual_inout` across ranks.
    - Unifies sharded greedy LM-head argmax onto single-RTT `onecat_comm_top1x_argmax_split` across NVLink, PCIe P2P, and Host-Mapped PCIe (eliminating double `all_gather` + `reduce_local_argmax`).
 5. **Single Unified Overlap Engine for Both NVLink & PCIe (Phase 2)**:
-   - L1 exposes transport-agnostic two-phase async collectives (`onecat_comm_all_reduce_begin` / `onecat_comm_all_reduce_end`) implemented by NVLink peer DMA, PCIe P2P peer DMA, and host-mapped `CommWorker` DMA (`cuStreamWaitValue32` with `cudaEvent` fallback).
-   - L3 provides one shared `blocks/two_part_prefill.rs` scheduler + L2 `KeepDequant` FP16 weight reuse on a **single compute stream / single session** (`0%` KV cache loss), automatically thresholding by `OnecatCommTransport` (`M >= 1024` NVLink, `M >= 256` PCIe).
+   - L1 exposes transport-agnostic two-phase async collectives (`onecat_comm_all_reduce_begin` / `onecat_comm_all_reduce_end` returning an opaque `uint64_t` token) implemented by cross-device `cudaEvent`-synchronized `cudaMemcpyPeerAsync` RS+AG on `NVLINK_MESH`/`PCIE_DIRECT_P2P` (zero `libcuda` dlopen, zero SM polling, `0 B` extra VRAM over `stage_in`) and NUMA-pinned persistent `CommWorker` threads with L3/DDIO-hot 4×512 KiB rings on `PCIE_HOST_MAPPED` (`100%` compute/comm overlap).
+   - L2 exposes `onecat_gemm_nvfp4_cached` (`KeepDequant` workspace cache mode) so splitting a chunk across two parts dequantizes each NVFP4 weight matrix only once per layer.
+   - L3 provides one shared `blocks/two_part_prefill.rs` scheduler (`TwoPartPolicy::{PcieOnly, PcieAndNvlink}`, causal ragged/straddling sequence splitter, workspace-packed `0 B` extra VRAM buffers, 8-step FIFO `run_two_part_layers`) on a **single compute stream / single session** (`0%` KV cache loss). Dense hybrid/GQA families (`qwen35_dense` and `llama_qwen`) use `TwoPartPolicy::PcieOnly` (`M >= 256` on PCIe) so NVLink keeps its 1-kernel PUSH RS+Norm+AG SP-residual path with zero regression while PCIe gets full `~4×` overlap speedup.
 6. **Full V2 Architectural Compliance**:
-   - Acyclic 6-layer stack, pure-C ABI (`csrc/core/include/onecat/comm.h`), 1:1 FFI parity, zero `unsafe` in upper Rust crates, zero `getenv()` in `csrc/*/kernels/`, `max_lmem == 0B` on SM70 & SM86, 21/21 hygiene gates green.
+   - Acyclic 6-layer stack, pure-C ABI (`csrc/core/include/onecat/comm.h`), 1:1 FFI parity, zero `unsafe` in upper Rust crates, zero `getenv()` in `csrc/*/kernels/`, `max_lmem == 0B` on SM70, SM75 & SM86, 22/22 hygiene gates green.
 
 ---
 
@@ -56,6 +57,6 @@ Host-side AVX2/F16C reduction and PCIe Peer-DMA reduction obey `csrc/core/comm/r
 ## 4. Phased Delivery & Dual-Track Verification
 
 - **Phase 1 (L1 Transport + Decode + L2/Plan Unification)**: `OnecatCommTransport`, sentinel-race & buffer fixes, default-ON Host AVX2/F16C + Peer-DMA Copy Engine, `M<=128` fused AR+RMSNorm + Shared-Host-RAM RS+Norm+AG, 1-RTT split `top1x_argmax`, unified `nvfp4_qpn2_sota.cu` dispatch, accurate `onecat-plan` telemetry.
-- **Phase 2 (Unified Single-Stream Overlap)**: L1 `all_reduce_begin/end` (`CommWorker` + `cuStreamWaitValue32`), L2 `KeepDequant` (`NVFP4`/`FP8`), L3 `blocks/two_part_prefill.rs` wired into `qwen35_dense` and `muse_glimmer`.
-- **Phase 3 (Full-Family Rollout)**: Extend `blocks/two_part_prefill.rs` across `mistral5`, `qwen4_moe`, and `llama_qwen`.
-- **Dual-Track Gate**: Every phase is verified on the same multi-GPU SXM2 host in both default NVLink mode and physical PCIe mode (`ONECAT_DISABLE_NVLINK=1`) across `test_copy_allreduce` (TP2 + TP4), `audit-ptx --strict` (`max_lmem == 0B`), 21/21 hygiene checks, bit-exact greedy parity, and Track A fixed-K throughput.
+- **Phase 2 (Unified Single-Stream Overlap)**: L1 `onecat_comm_all_reduce_begin/end` (Peer-DMA + NUMA-pinned `CommWorker`), L2 `onecat_gemm_nvfp4_cached` (`KeepDequant`), L3 shared `blocks/two_part_prefill.rs` wired into `qwen35_dense` (Main Path + Prefill Lane) and `llama_qwen` (Llama-3 / Qwen2.5 / Qwen3 / Mistral-Dense / DeepSeek-Distill).
+- **Phase 3 (MoE & Remaining Families Rollout)**: Extend `blocks/two_part_prefill.rs` across `muse_glimmer`, `mistral5`, and `qwen4_moe`.
+- **Dual-Track Gate**: Every phase is verified on the same multi-GPU SXM2 host in both default NVLink mode and physical PCIe mode (`ONECAT_DISABLE_NVLINK=1`) across `test_copy_allreduce` + `test_runtime_comm` (TP2 + TP4), `audit-ptx --strict` (`max_lmem == 0B` across SM70/SM75/SM86), 22/22 hygiene checks, bit-exact greedy parity, and Track A fixed-K throughput.

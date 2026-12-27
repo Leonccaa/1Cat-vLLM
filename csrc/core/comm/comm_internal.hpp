@@ -23,6 +23,7 @@ enum class CommBackend : int32_t {
 };
 
 struct P2PGroup;
+struct AsyncAllReduceState;
 
 inline size_t dtype_element_bytes(OnecatDtype dtype) noexcept {
   switch (dtype) {
@@ -48,6 +49,18 @@ inline size_t dtype_element_bytes(OnecatDtype dtype) noexcept {
 OnecatStatus p2p_all_reduce(OnecatComm comm, const void* send_buf,
                             void* recv_buf, size_t count, OnecatDtype dtype,
                             OnecatStream stream);
+
+// Transport-agnostic async copy-engine AllReduce (comm_async.cu).
+OnecatStatus p2p_all_reduce_begin(OnecatComm comm, const void* send_buf,
+                                  void* recv_buf, size_t count,
+                                  OnecatDtype dtype, OnecatStream stream,
+                                  uint64_t* out_token);
+OnecatStatus p2p_all_reduce_end(OnecatComm comm, uint64_t token,
+                                OnecatStream stream);
+void p2p_async_ar_abort(P2PGroup& g) noexcept;
+void p2p_async_ar_destroy(P2PGroup& g) noexcept;
+void preload_comm_async_module(int world_size);
+void preload_comm_wide_res_module(int world_size);
 
 // Copy path of PCIe local groups (nvlink_copy_allreduce.cu); runs with the rank's device current.
 // Sets `*take` when `p2p_all_reduce` hands this call to host-mapped or peer-DMA copy engines.

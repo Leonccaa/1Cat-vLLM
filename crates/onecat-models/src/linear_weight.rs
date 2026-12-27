@@ -249,6 +249,145 @@ impl LinearWeight {
         }
     }
 
+    /// Returns the 256-byte-aligned FP16 weight size if this linear is NVFP4-backed.
+    #[inline]
+    pub fn nvfp4_fp16_bytes(&self) -> Option<usize> {
+        match *self {
+            Self::Nvfp4 { n, k, .. } if n > 0 && k > 0 => {
+                let raw = (n as usize).saturating_mul(k as usize).saturating_mul(2);
+                Some((raw + 255) & !255)
+            }
+            _ => None,
+        }
+    }
+
+    /// Returns the conservative prefill dequant workspace bytes needed for one unchunked pass
+    /// (0 for native FP16 weights; 256-byte-aligned `N * K * 2` for quantized/BF16 weights).
+    #[inline]
+    pub fn prefill_workspace_bytes(&self) -> usize {
+        match *self {
+            Self::Fp16 { .. } => 0,
+            Self::Bf16 { n, k, .. }
+            | Self::Nvfp4 { n, k, .. }
+            | Self::Fp8 { n, k, .. }
+            | Self::Wna16 { n, k, .. }
+            | Self::GgufNative { n, k, .. }
+                if n > 0 && k > 0 =>
+            {
+                let raw = (n as usize).saturating_mul(k as usize).saturating_mul(2);
+                (raw + 255) & !255
+            }
+            _ => 0,
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    #[inline]
+    pub fn forward_cached(
+        &self,
+        sess: &Session,
+        input: *const c_void,
+        output: *mut c_void,
+        m: i32,
+        workspace: *mut c_void,
+        workspace_bytes: usize,
+        mode: onecat_ops::Nvfp4CacheMode,
+        stream: OnecatStream,
+    ) -> Result<usize> {
+        if let Self::Nvfp4 {
+            codes,
+            scales,
+            global_scale,
+            layout,
+            n,
+            k,
+        } = *self
+        {
+            return ops_linear::gemm_nvfp4_cached(
+                sess,
+                &OnecatGemmNvfp4Desc {
+                    input,
+                    weight_codes: codes.as_ptr(),
+                    weight_scales: scales.as_ptr(),
+                    global_scale: ptr::null(),
+                    global_scale_host: global_scale,
+                    bias: ptr::null(),
+                    output,
+                    workspace,
+                    workspace_bytes,
+                    m,
+                    n,
+                    k,
+                    layout,
+                    fuse_silu_mul: false,
+                },
+                mode,
+                stream,
+            );
+        }
+        self.forward(sess, input, output, m, workspace, workspace_bytes, stream)?;
+        Ok(0)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    #[inline]
+    pub fn try_forward_fused_silu_mul_cached(
+        &self,
+        sess: &Session,
+        input: *const c_void,
+        output: *mut c_void,
+        m: i32,
+        workspace: *mut c_void,
+        workspace_bytes: usize,
+        mode: onecat_ops::Nvfp4CacheMode,
+        stream: OnecatStream,
+    ) -> Result<(bool, usize)> {
+        if let Self::Nvfp4 {
+            codes,
+            scales,
+            global_scale,
+            layout,
+            n,
+            k,
+        } = *self
+            && n > 0
+            && n % 64 == 0
+        {
+            let kept = ops_linear::gemm_nvfp4_cached(
+                sess,
+                &OnecatGemmNvfp4Desc {
+                    input,
+                    weight_codes: codes.as_ptr(),
+                    weight_scales: scales.as_ptr(),
+                    global_scale: ptr::null(),
+                    global_scale_host: global_scale,
+                    bias: ptr::null(),
+                    output,
+                    workspace,
+                    workspace_bytes,
+                    m,
+                    n,
+                    k,
+                    layout,
+                    fuse_silu_mul: true,
+                },
+                mode,
+                stream,
+            )?;
+            return Ok((true, kept));
+        }
+        let fused = self.try_forward_fused_silu_mul(
+            sess,
+            input,
+            output,
+            m,
+            workspace,
+            workspace_bytes,
+            stream,
+        )?;
+        Ok((fused, 0))
+    }
+
     #[allow(clippy::too_many_arguments)]
     #[inline]
     pub fn forward(

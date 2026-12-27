@@ -15,7 +15,7 @@ use onecat_ops::mem as ops_mem;
 use onecat_ops::{Comm, DeviceBuffer, DevicePtr, OnecatStream, Session};
 
 use crate::blocks::dflash2::DFlash2CtxScratch;
-use crate::blocks::{StepDeviceStaging, StepStagingConfig};
+use crate::blocks::{StepDeviceStaging, StepStagingConfig, TwoPartMetaBuf, TwoPartPolicy};
 use crate::{PrefillLaneChunkInput, PrefillLaneRunner};
 
 use super::types::{
@@ -61,6 +61,7 @@ pub(super) struct Qwen35PrefillLaneRunner {
     shared: Arc<Qwen35Shared>,
     scratch: Qwen35Scratch,
     step_io: StepDeviceStaging,
+    two_part_meta: TwoPartMetaBuf,
     df_scratch: Option<DFlash2CtxScratch>,
     mtp_scratch: Option<Qwen35LaneMtpScratch>,
     max_chunk_tokens: usize,
@@ -130,6 +131,8 @@ impl Qwen35PrefillLaneRunner {
             None
         };
 
+        let two_part_meta = TwoPartMetaBuf::alloc(lane_sess, max_lane_seqs, stream)?;
+
         // Drain async zeroing queued on `lane_sess.compute_stream()` before `lane_worker` launches
         // the first chunk on a partition stream (`part_restricted`/`part_full`).
         ops_mem::stream_sync(stream)?;
@@ -138,6 +141,7 @@ impl Qwen35PrefillLaneRunner {
             shared,
             scratch,
             step_io,
+            two_part_meta,
             df_scratch,
             mtp_scratch,
             max_chunk_tokens: max_t,
@@ -237,17 +241,42 @@ impl PrefillLaneRunner for Qwen35PrefillLaneRunner {
 
         // 4. Execute all 64 target layers (48 GDN + 16 Full GQA + Dense MLP) on lane scratch & comm.
         //    Zero LM-head compute; DFlash2 auxiliary taps write into private `self.df_scratch`.
-        self.exec_view().forward_target_layers_with_ptrs(
-            sess,
+        self.two_part_meta.stage_step(step);
+        if let (Some(comm_ref), Some(plan)) = (
             comm,
-            dims.num_seqs,
-            dims.num_tokens,
-            dims.max_q_len,
-            dims.max_kv_len,
-            dims.max_blocks_per_seq,
-            &ptrs,
-            stream,
-        )?;
+            self.two_part_meta.try_plan(
+                comm,
+                TwoPartPolicy::PcieOnly,
+                self.shared.tp_size,
+                dims.num_tokens,
+                self.shared.hidden_size,
+            ),
+        ) {
+            let meta = self.two_part_meta.upload_plan(&plan, stream)?;
+            let _ = self.exec_view().forward_target_layers_two_part(
+                sess,
+                comm_ref,
+                &plan,
+                &meta,
+                dims.max_blocks_per_seq,
+                &ptrs,
+                None,
+                stream,
+            )?;
+        } else {
+            self.exec_view().forward_target_layers_with_ptrs(
+                sess,
+                comm,
+                dims.num_seqs,
+                dims.num_tokens,
+                dims.max_q_len,
+                dims.max_kv_len,
+                dims.max_blocks_per_seq,
+                &ptrs,
+                stream,
+            )?;
+        }
+        self.two_part_meta.clear();
 
         // 5. Populate speculative context KV on the lane stream (DFlash2 OR standalone MTP).
         if let (Some(df_sh), Some(df_sc)) = (

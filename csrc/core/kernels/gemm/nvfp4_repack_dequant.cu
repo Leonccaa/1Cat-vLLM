@@ -1229,3 +1229,229 @@ extern "C" OnecatStatus onecat_gemm_nvfp4(OnecatSession sess,
 
   return ONECAT_OK;
 }
+
+extern "C" OnecatStatus onecat_gemm_nvfp4_cached(
+    OnecatSession sess, const OnecatGemmNvfp4Desc* desc, int32_t cache_mode,
+    size_t* out_kept_bytes, OnecatStream stream) {
+  if (out_kept_bytes != nullptr) *out_kept_bytes = 0;
+  if (sess == nullptr || desc == nullptr) {
+    onecat::detail::set_last_error(
+        "onecat_gemm_nvfp4_cached: null session or desc");
+    return ONECAT_ERR_INVALID_ARG;
+  }
+  if (cache_mode == 0) {
+    return onecat_gemm_nvfp4(sess, desc, stream);
+  }
+  if (cache_mode != 1 && cache_mode != 2) {
+    onecat::detail::set_last_error(
+        "onecat_gemm_nvfp4_cached: invalid cache_mode %d", cache_mode);
+    return ONECAT_ERR_INVALID_ARG;
+  }
+  if (desc->m < 0 || desc->n < 0 || desc->k < 0) {
+    onecat::detail::set_last_error(
+        "onecat_gemm_nvfp4_cached: negative dimensions");
+    return ONECAT_ERR_INVALID_ARG;
+  }
+  if (desc->m == 0 || desc->n == 0) {
+    return ONECAT_OK;
+  }
+  if (desc->k == 0 || (desc->k % 16) != 0 || desc->input == nullptr ||
+      desc->weight_codes == nullptr || desc->weight_scales == nullptr ||
+      desc->output == nullptr ||
+      (desc->fuse_silu_mul && (desc->n % 2) != 0)) {
+    return onecat_gemm_nvfp4(sess, desc, stream);
+  }
+
+  if (desc->layout != ONECAT_LAYOUT_NVFP4_RAW &&
+      desc->layout != ONECAT_LAYOUT_NVFP4_QPN2 &&
+      desc->layout != ONECAT_LAYOUT_NVFP4_TURBOMIND) {
+    onecat::detail::set_last_error(
+        "onecat_gemm_nvfp4_cached: invalid layout %d",
+        static_cast<int>(desc->layout));
+    return ONECAT_ERR_INVALID_ARG;
+  }
+  const int m = desc->m;
+  const int n = desc->n;
+  const int k = desc->k;
+  const size_t full_w_bytes =
+      align_up_size(static_cast<size_t>(n) * static_cast<size_t>(k) *
+                        sizeof(half),
+                    256u);
+  const size_t min_gu_rows =
+      (cache_mode == 2) ? 1u : static_cast<size_t>(std::min(m, 128));
+  const size_t min_gu_bytes =
+      desc->fuse_silu_mul
+          ? (min_gu_rows * static_cast<size_t>(n) * sizeof(half))
+          : 0u;
+  const bool qpn_align = (desc->layout != ONECAT_LAYOUT_NVFP4_RAW);
+  if (desc->workspace == nullptr ||
+      ((reinterpret_cast<uintptr_t>(desc->workspace) & 15u) != 0u) ||
+      desc->workspace_bytes < full_w_bytes + min_gu_bytes ||
+      (qpn_align && ((n % 32) != 0 || (desc->fuse_silu_mul && ((n >> 1) % 32) != 0)))) {
+    return (cache_mode == 1) ? onecat_gemm_nvfp4(sess, desc, stream)
+                             : ONECAT_ERR_INVALID_ARG;
+  }
+
+  const int target_dev = onecat::sm70::resolve_device(sess, stream);
+  onecat::detail::ScopedDevice dev_guard(target_dev);
+  if (dev_guard.err != cudaSuccess) {
+    return onecat::detail::check_cuda(dev_guard.err, "nvfp4_gemm_cached");
+  }
+  int dev_id = target_dev;
+  if (dev_id < 0) cudaGetDevice(&dev_id);
+  const cudaStream_t cu_stream = onecat::detail::unwrap_stream(stream);
+
+  int dev_cc = 70;
+  {
+    static std::atomic<int> s_cc_ver_cached[16]{};
+    int cached = s_cc_ver_cached[dev_id & 15].load(std::memory_order_relaxed);
+    if (cached == 0) {
+      int maj = 7, min = 0;
+      if (cudaDeviceGetAttribute(&maj, cudaDevAttrComputeCapabilityMajor,
+                                 dev_id) == cudaSuccess &&
+          cudaDeviceGetAttribute(&min, cudaDevAttrComputeCapabilityMinor,
+                                 dev_id) == cudaSuccess) {
+        cached = maj * 10 + min;
+      } else {
+        cached = 70;
+      }
+      s_cc_ver_cached[dev_id & 15].store(cached, std::memory_order_relaxed);
+    }
+    dev_cc = cached;
+  }
+  const int n_out_check = desc->fuse_silu_mul ? (n >> 1) : n;
+  const bool direct_hmma_ok = (desc->layout == ONECAT_LAYOUT_NVFP4_QPN2 ||
+                               desc->layout == ONECAT_LAYOUT_NVFP4_TURBOMIND) &&
+                              ((n_out_check % 32) == 0);
+  const bool tiled_qpn2_ok =
+      (desc->layout == ONECAT_LAYOUT_NVFP4_QPN2) && (desc->bias == nullptr) &&
+      (desc->global_scale == nullptr) && ((n_out_check % 32) == 0) &&
+      ((k % 128) == 0);
+  const int direct_m_limit =
+      (dev_cc == 75)
+          ? (direct_hmma_ok ? 128 : 16)
+          : ((dev_cc > 75)
+                 ? (direct_hmma_ok ? 64 : 16)
+                 : (tiled_qpn2_ok ? 256 : (direct_hmma_ok ? 40 : 16)));
+  if (cache_mode == 1 && m <= direct_m_limit) {
+    return launch_nvfp4_direct_kernel(desc, cu_stream);
+  }
+
+  const auto* gs_dev = static_cast<const float*>(desc->global_scale);
+  const bool use_lt_nn =
+      (dev_cc == 70 || dev_cc == 75) && qpn_align && (gs_dev == nullptr);
+  cublasHandle_t cublas = nullptr;
+  OnecatStatus st = ONECAT_OK;
+  if (!use_lt_nn) {
+    cublas = onecat::detail::unwrap_cublas(sess);
+    st = check_cublas(cublasSetStream(cublas, cu_stream),
+                      "onecat_gemm_nvfp4_cached cublasSetStream");
+    if (st != ONECAT_OK) return st;
+  }
+
+  auto* ws_u8 = static_cast<uint8_t*>(desc->workspace);
+  auto* w_buf = reinterpret_cast<half*>(ws_u8);
+  const float alpha = 1.0f;
+  const float alpha_nn = desc->global_scale_host * 128.0f;
+  const float beta = 0.0f;
+
+  if (cache_mode == 1) {
+    if (use_lt_nn) {
+      st = launch_dequant_nvfp4_kn_slice(desc->weight_codes,
+                                         desc->weight_scales, w_buf, 0, n, 0,
+                                         n, k, desc->layout, cu_stream);
+    } else {
+      st = launch_dequant_nvfp4_slice(desc->weight_codes, desc->weight_scales,
+                                      gs_dev, desc->global_scale_host, w_buf, 0,
+                                      n, k, desc->layout, cu_stream);
+    }
+    if (st != ONECAT_OK) return st;
+  }
+
+  const auto* in_ptr = static_cast<const half*>(desc->input);
+  auto* out_ptr = static_cast<half*>(desc->output);
+
+  if (!desc->fuse_silu_mul) {
+    if (use_lt_nn) {
+      st = cublaslt_nn_f16_f32acc(sess, dev_id, n, m, k, alpha_nn, w_buf, n,
+                                  in_ptr, k, out_ptr, n, cu_stream);
+    } else {
+      cublasStatus_t cst = cublasGemmEx(
+          cublas, CUBLAS_OP_T, CUBLAS_OP_N, n, m, k, &alpha, w_buf, CUDA_R_16F,
+          k, in_ptr, CUDA_R_16F, k, &beta, out_ptr, CUDA_R_16F, n,
+          CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP);
+      if (cst == CUBLAS_STATUS_NOT_SUPPORTED) {
+        cst = cublasGemmEx(cublas, CUBLAS_OP_T, CUBLAS_OP_N, n, m, k, &alpha,
+                           w_buf, CUDA_R_16F, k, in_ptr, CUDA_R_16F, k, &beta,
+                           out_ptr, CUDA_R_16F, n, CUBLAS_COMPUTE_32F,
+                           CUBLAS_GEMM_DEFAULT);
+      }
+      st = check_cublas(cst, "onecat_gemm_nvfp4_cached cublasGemmEx");
+    }
+    if (st != ONECAT_OK) return st;
+    if (desc->bias != nullptr) {
+      const size_t total = static_cast<size_t>(m) * static_cast<size_t>(n);
+      const int blocks = static_cast<int>(
+          std::min<size_t>(ceil_div<size_t>(total, 256u), 65535u));
+      nvfp4_add_bias_slice_kernel<<<blocks, 256, 0, cu_stream>>>(
+          out_ptr, static_cast<const half*>(desc->bias), m, n, 0, n);
+      st = check_kernel_launch("nvfp4_add_bias_slice_kernel");
+      if (st != ONECAT_OK) return st;
+    }
+    if (out_kept_bytes != nullptr) *out_kept_bytes = full_w_bytes;
+    return ONECAT_OK;
+  }
+
+  // Fused gate+up+SiLU-mul against full kept [K, 2*n_out] / [2*n_out, K] weight,
+  // slicing along M if remaining workspace < m * n * 2 so zero re-dequant occurs.
+  const int n_out = n >> 1;
+  const size_t rem_bytes = desc->workspace_bytes - full_w_bytes;
+  const size_t row_bytes = static_cast<size_t>(n) * sizeof(half);
+  int chunk_m = static_cast<int>(std::min<size_t>(static_cast<size_t>(m),
+                                                  rem_bytes / row_bytes));
+  if (chunk_m < m && chunk_m >= 128) {
+    chunk_m = (chunk_m / 128) * 128;
+  }
+  auto* gu_buf = reinterpret_cast<half*>(ws_u8 + full_w_bytes);
+  for (int m0 = 0; m0 < m; m0 += chunk_m) {
+    const int cur_m = std::min<int>(chunk_m, m - m0);
+    const half* in_m = in_ptr + static_cast<size_t>(m0) * k;
+    half* out_m = out_ptr + static_cast<size_t>(m0) * n_out;
+    if (use_lt_nn) {
+      st = cublaslt_nn_f16_f32acc(sess, dev_id, n, cur_m, k, alpha_nn, w_buf, n,
+                                  in_m, k, gu_buf, n, cu_stream);
+    } else {
+      cublasStatus_t cst = cublasGemmEx(
+          cublas, CUBLAS_OP_T, CUBLAS_OP_N, n, cur_m, k, &alpha, w_buf,
+          CUDA_R_16F, k, in_m, CUDA_R_16F, k, &beta, gu_buf, CUDA_R_16F, n,
+          CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP);
+      if (cst == CUBLAS_STATUS_NOT_SUPPORTED) {
+        cst = cublasGemmEx(cublas, CUBLAS_OP_T, CUBLAS_OP_N, n, cur_m, k,
+                           &alpha, w_buf, CUDA_R_16F, k, in_m, CUDA_R_16F, k,
+                           &beta, gu_buf, CUDA_R_16F, n, CUBLAS_COMPUTE_32F,
+                           CUBLAS_GEMM_DEFAULT);
+      }
+      st = check_cublas(cst, "onecat_gemm_nvfp4_cached fused cublasGemmEx");
+    }
+    if (st != ONECAT_OK) return st;
+    const bool vec_ok = (desc->bias == nullptr) && ((n_out & 7) == 0) &&
+                        ((reinterpret_cast<uintptr_t>(gu_buf) & 15u) == 0u) &&
+                        ((reinterpret_cast<uintptr_t>(out_m) & 15u) == 0u);
+    const dim3 silu_grid =
+        vec_ok
+            ? dim3(static_cast<unsigned int>(ceil_div(n_out >> 3, 256)),
+                   static_cast<unsigned int>(std::min<int>(cur_m, 65535)))
+            : dim3(static_cast<unsigned int>(std::min<size_t>(
+                       ceil_div<size_t>(static_cast<size_t>(cur_m) * n_out,
+                                        256u),
+                       65535u)),
+                   1u);
+    nvfp4_silu_mul_slice_kernel<<<silu_grid, 256, 0, cu_stream>>>(
+        gu_buf, static_cast<const half*>(desc->bias), out_m, cur_m, n_out, 0,
+        n_out);
+    st = check_kernel_launch("nvfp4_silu_mul_slice_kernel");
+    if (st != ONECAT_OK) return st;
+  }
+  if (out_kept_bytes != nullptr) *out_kept_bytes = full_w_bytes;
+  return ONECAT_OK;
+}
