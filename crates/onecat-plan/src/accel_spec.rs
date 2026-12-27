@@ -107,11 +107,12 @@ impl OnecwPackProbe {
     }
 
     /// On PP > 1 stages, external sidecar drafters (e.g. DeepSeek-V4.1 DSpark5 loaded separately
-    /// on the final stage) are not embedded in `rank0.1cw`, so add `mtp_weight_bytes` only when
-    /// no drafter is already packed in `rank0.1cw`.
+    /// on the final stage) are not embedded in `rank0.1cw`, so add `mtp_weight_bytes` only on the
+    /// final stage when no drafter is already packed in `rank0.1cw`.
     #[inline]
     pub(crate) fn needs_pp_external_mtp(&self, config: &EngineConfig, mtp_steps: usize) -> bool {
         config.pp_size > 1
+            && self.pp_stage + 1 == config.pp_size
             && mtp_steps > 0
             && !self.drafters.has_mtp
             && !self.drafters.has_dflash2
@@ -767,6 +768,14 @@ mod tests {
         };
         assert!(p.matches_pp_stage(&cfg_pp4));
         assert!(p.needs_pp_external_mtp(&cfg_pp4, 5));
+
+        // Non-final PP stages do not load the external sidecar drafter.
+        for stage in 0..3 {
+            p.pp_stage = stage;
+            assert!(p.matches_pp_stage(&cfg_pp4));
+            assert!(!p.needs_pp_external_mtp(&cfg_pp4, 5));
+        }
+        p.pp_stage = 3;
 
         // Embedded DSpark in rank0.1cw must NOT double-count external mtp_weight_bytes!
         p.drafters = DrafterPresence {
