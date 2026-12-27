@@ -31,6 +31,7 @@ impl Qwen35ExecView<'_> {
         h_out: DeviceMutPtr,
         num_seqs: i32,
         num_tokens: i32,
+        max_part_tokens: i32,
         ptrs: &TargetForwardPtrs,
         ws_ptr: DeviceMutPtr,
         ws_bytes: usize,
@@ -38,12 +39,25 @@ impl Qwen35ExecView<'_> {
     ) -> Result<()> {
         let sh = self.shared;
         let sc = self.scratch;
-        let part_t = num_tokens.max(1) as usize;
-        let gdn_ws_need = 2 * (sh.gdn_pool.k_heads_local as usize) * part_t * 128 * 2
-            + (sh.gdn_pool.v_heads_local as usize)
-                * part_t
-                * (2 * 128 * 2 + 64 * 2 + 128 * 4 + 2 * 4)
-            + 4096;
+        let gdn_ws_for = |t: i32| -> usize {
+            let pt = t.max(1) as usize;
+            2 * (sh.gdn_pool.k_heads_local as usize) * pt * 128 * 2
+                + (sh.gdn_pool.v_heads_local as usize)
+                    * pt
+                    * (2 * 128 * 2 + 64 * 2 + 128 * 4 + 2 * 4)
+                + 4096
+        };
+        let ba_ws_need = match &gdn.in_proj_ba {
+            GdnBaProj::Fused(ba) => ba.prefill_workspace_bytes(),
+            GdnBaProj::Separate {
+                in_proj_a,
+                in_proj_b,
+            } => in_proj_a
+                .prefill_workspace_bytes()
+                .max(in_proj_b.prefill_workspace_bytes()),
+        };
+        let gdn_ws_need = gdn_ws_for(num_tokens);
+        let plan_mid_need = gdn_ws_for(max_part_tokens).max(ba_ws_need);
 
         if part == TwoPartId::A {
             let head_w = match &gdn.in_proj_qkvz {
@@ -51,7 +65,7 @@ impl Qwen35ExecView<'_> {
                 GdnQkvzProj::Separate { .. } => None,
             };
             let tail_w = gdn.out_proj.nvfp4_fp16_bytes();
-            let wp = TwoPartWsPartition::plan(ws_ptr, ws_bytes, head_w, tail_w, gdn_ws_need);
+            let wp = TwoPartWsPartition::plan(ws_ptr, ws_bytes, head_w, tail_w, plan_mid_need);
             *kept = KeptPair {
                 head_bytes: 0,
                 tail_bytes: 0,
@@ -115,9 +129,14 @@ impl Qwen35ExecView<'_> {
             }
         };
 
-        let mid_off = kept.head_bytes;
-        let mid_ptr = wp.head_ptr.byte_add(mid_off);
-        let mid_bytes = wp.head_bytes.saturating_sub(mid_off);
+        let (ba_ws_ptr, ba_ws_bytes) = wp.select_mid_ws(
+            part,
+            &mut kept.head_bytes,
+            &mut kept.tail_bytes,
+            ba_ws_need,
+            ws_ptr,
+            ws_bytes,
+        );
         let fused_ba = match &gdn.in_proj_ba {
             GdnBaProj::Fused(ba) => {
                 ba.forward(
@@ -125,8 +144,8 @@ impl Qwen35ExecView<'_> {
                     h_in.as_ptr(),
                     sc.d_ba_fused.as_mut_ptr(),
                     num_tokens,
-                    mid_ptr.as_mut_ptr(),
-                    mid_bytes,
+                    ba_ws_ptr.as_mut_ptr(),
+                    ba_ws_bytes,
                     stream,
                 )?;
                 true
@@ -140,8 +159,8 @@ impl Qwen35ExecView<'_> {
                     h_in.as_ptr(),
                     sc.d_a.as_mut_ptr(),
                     num_tokens,
-                    mid_ptr.as_mut_ptr(),
-                    mid_bytes,
+                    ba_ws_ptr.as_mut_ptr(),
+                    ba_ws_bytes,
                     stream,
                 )?;
                 in_proj_b.forward(
@@ -149,8 +168,8 @@ impl Qwen35ExecView<'_> {
                     h_in.as_ptr(),
                     sc.d_b.as_mut_ptr(),
                     num_tokens,
-                    mid_ptr.as_mut_ptr(),
-                    mid_bytes,
+                    ba_ws_ptr.as_mut_ptr(),
+                    ba_ws_bytes,
                     stream,
                 )?;
                 false
@@ -210,14 +229,14 @@ impl Qwen35ExecView<'_> {
                 stream,
             )?;
         }
-        let (gdn_ws_ptr, gdn_ws_bytes) = if mid_bytes >= gdn_ws_need {
-            (mid_ptr, mid_bytes)
-        } else {
-            if part == TwoPartId::A {
-                kept.head_bytes = 0;
-            }
-            (ws_ptr, ws_bytes)
-        };
+        let (gdn_ws_ptr, gdn_ws_bytes) = wp.select_mid_ws(
+            part,
+            &mut kept.head_bytes,
+            &mut kept.tail_bytes,
+            gdn_ws_need,
+            ws_ptr,
+            ws_bytes,
+        );
         let state = &sh.gdn_pool.layers[gdn.gdn_state_idx];
         let gdn_desc = OnecatGdnStepDesc {
             qkv: sc.d_qkv.as_ptr(),
@@ -254,18 +273,15 @@ impl Qwen35ExecView<'_> {
             ops_ssm::gdn_forward(sess, &gdn_desc, stream)?;
         }
 
-        let out_mode = match part {
-            TwoPartId::A if wp.can_keep_tail => Nvfp4CacheMode::Write,
-            TwoPartId::B if kept.tail_bytes > 0 => Nvfp4CacheMode::Reuse,
-            _ => Nvfp4CacheMode::Normal,
-        };
-        let (out_ws_ptr, out_ws_bytes) = if wp.can_keep_tail {
-            (wp.tail_ptr, wp.tail_bytes)
-        } else if kept.head_bytes > 0 && mid_bytes >= 8 * 1024 * 1024 {
-            (mid_ptr, mid_bytes)
-        } else {
-            (ws_ptr, ws_bytes)
-        };
+        let (out_ws_ptr, out_ws_bytes, out_mode) = wp.select_proj2_ws(
+            part,
+            &mut kept.head_bytes,
+            &mut kept.tail_bytes,
+            gdn.out_proj.prefill_workspace_bytes(),
+            true,
+            ws_ptr,
+            ws_bytes,
+        );
         let tb = gdn.out_proj.forward_cached(
             sess,
             sc.d_attn_out.as_ptr(),
@@ -461,9 +477,21 @@ impl Qwen35ExecView<'_> {
                     },
                     stream,
                 )?;
-                let mid_ptr = wp.head_ptr.byte_add(kept.head_bytes);
-                let mid_bytes = wp.head_bytes.saturating_sub(kept.head_bytes);
-                run_kv(kv, mid_ptr, mid_bytes)?;
+                let kv_need = match kv {
+                    KvProj::Fused(kv_proj) => kv_proj.prefill_workspace_bytes(),
+                    KvProj::Separate { k_proj, v_proj } => k_proj
+                        .prefill_workspace_bytes()
+                        .max(v_proj.prefill_workspace_bytes()),
+                };
+                let (kv_ws, kv_ws_b) = wp.select_mid_ws(
+                    part,
+                    &mut kept.head_bytes,
+                    &mut kept.tail_bytes,
+                    kv_need,
+                    ws_ptr,
+                    ws_bytes,
+                );
+                run_kv(kv, kv_ws, kv_ws_b)?;
             }
             FullAttnQkvProj::Separate {
                 q_proj,
@@ -523,16 +551,14 @@ impl Qwen35ExecView<'_> {
             stream,
         )?;
 
-        let mid_ptr = wp.head_ptr.byte_add(kept.head_bytes);
-        let mid_bytes = wp.head_bytes.saturating_sub(kept.head_bytes);
-        let (pa_ws_ptr, pa_ws_bytes) = if mid_bytes >= ATTN_MID_SCRATCH {
-            (mid_ptr, mid_bytes)
-        } else {
-            if part == TwoPartId::A {
-                kept.head_bytes = 0;
-            }
-            (ws_ptr, ws_bytes)
-        };
+        let (pa_ws_ptr, pa_ws_bytes) = wp.select_mid_ws(
+            part,
+            &mut kept.head_bytes,
+            &mut kept.tail_bytes,
+            ATTN_MID_SCRATCH,
+            ws_ptr,
+            ws_bytes,
+        );
         let pa_desc = OnecatPagedAttnDesc {
             q: sc.d_qkv.as_ptr(),
             k_cache: kv.k_cache.as_ptr(),
@@ -570,18 +596,15 @@ impl Qwen35ExecView<'_> {
             ops_attention::paged_attention(sess, &pa_desc, stream)?;
         }
 
-        let out_mode = match part {
-            TwoPartId::A if wp.can_keep_tail => Nvfp4CacheMode::Write,
-            TwoPartId::B if kept.tail_bytes > 0 => Nvfp4CacheMode::Reuse,
-            _ => Nvfp4CacheMode::Normal,
-        };
-        let (out_ws_ptr, out_ws_bytes) = if wp.can_keep_tail {
-            (wp.tail_ptr, wp.tail_bytes)
-        } else if kept.head_bytes > 0 && mid_bytes >= ATTN_MID_SCRATCH {
-            (mid_ptr, mid_bytes)
-        } else {
-            (ws_ptr, ws_bytes)
-        };
+        let (out_ws_ptr, out_ws_bytes, out_mode) = wp.select_proj2_ws(
+            part,
+            &mut kept.head_bytes,
+            &mut kept.tail_bytes,
+            attn.o_proj.prefill_workspace_bytes(),
+            true,
+            ws_ptr,
+            ws_bytes,
+        );
         let tb = attn.o_proj.forward_cached(
             sess,
             sc.d_attn_out.as_ptr(),

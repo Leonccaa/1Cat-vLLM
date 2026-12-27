@@ -48,6 +48,7 @@ impl LlamaQwenRank {
             TwoPartPolicy::PcieOnly,
             self.tp_size,
             num_tokens,
+            self.hidden_size,
         ) else {
             return Ok(None);
         };
@@ -102,6 +103,7 @@ impl LlamaQwenRank {
         let bt_row_bytes = (max_blocks_per_seq.max(0) as usize) * 4;
         let q_dim = self.local_q_heads * self.head_dim;
         let kv_dim = self.local_kv_heads * self.head_dim;
+        let max_part_tokens = plan.part_a.num_tokens.max(plan.part_b.num_tokens);
         let mut attn_kept = KeptPair::default();
         let mut mlp_kept = KeptPair::default();
 
@@ -353,16 +355,14 @@ impl LlamaQwenRank {
                     stream,
                 )?;
 
-                let mid_ptr = wp.head_ptr.byte_add(attn_kept.head_bytes);
-                let mid_bytes = wp.head_bytes.saturating_sub(attn_kept.head_bytes);
-                let (pa_ws, pa_ws_b) = if mid_bytes >= ATTN_MID {
-                    (mid_ptr, mid_bytes)
-                } else {
-                    if part == TwoPartId::A {
-                        attn_kept.head_bytes = 0;
-                    }
-                    (ws_ptr, ws_bytes)
-                };
+                let (pa_ws, pa_ws_b) = wp.select_mid_ws(
+                    part,
+                    &mut attn_kept.head_bytes,
+                    &mut attn_kept.tail_bytes,
+                    ATTN_MID,
+                    ws_ptr,
+                    ws_bytes,
+                );
                 let pa_desc = OnecatPagedAttnDesc {
                     q: self.d_q.as_ptr(),
                     k_cache: kv.k_cache.as_ptr(),
@@ -401,6 +401,15 @@ impl LlamaQwenRank {
                     ops_attention::paged_attention(sess, &pa_desc, stream)?;
                 }
 
+                let (ow, ow_b, o_mode) = wp.select_proj2_ws(
+                    part,
+                    &mut attn_kept.head_bytes,
+                    &mut attn_kept.tail_bytes,
+                    layer.o_proj.prefill_workspace_bytes(),
+                    layer.o_bias.is_null(),
+                    ws_ptr,
+                    ws_bytes,
+                );
                 if !layer.o_bias.is_null() {
                     let eff_bias = if self.rank == 0 {
                         layer.o_bias
@@ -414,23 +423,11 @@ impl LlamaQwenRank {
                         DevicePtr::from_buf(&self.d_attn_out),
                         h_out,
                         pm.num_tokens,
-                        ws_ptr,
-                        ws_bytes,
+                        ow,
+                        ow_b,
                         stream,
                     )
                 } else {
-                    let mode = match part {
-                        TwoPartId::A if wp.can_keep_tail => Nvfp4CacheMode::Write,
-                        TwoPartId::B if attn_kept.tail_bytes > 0 => Nvfp4CacheMode::Reuse,
-                        _ => Nvfp4CacheMode::Normal,
-                    };
-                    let (ow, ow_b) = if wp.can_keep_tail {
-                        (wp.tail_ptr, wp.tail_bytes)
-                    } else if attn_kept.head_bytes > 0 && mid_bytes >= ATTN_MID {
-                        (mid_ptr, mid_bytes)
-                    } else {
-                        (ws_ptr, ws_bytes)
-                    };
                     let tb = layer.o_proj.forward_cached(
                         sess,
                         self.d_attn_out.as_ptr(),
@@ -438,7 +435,7 @@ impl LlamaQwenRank {
                         pm.num_tokens,
                         ow.as_mut_ptr(),
                         ow_b,
-                        mode,
+                        o_mode,
                         stream,
                     )?;
                     if part == TwoPartId::A && wp.can_keep_tail {
@@ -456,8 +453,9 @@ impl LlamaQwenRank {
                 let h_in = DevicePtr::from_buf_offset(&self.d_hidden, h_off);
                 let h_out = DeviceMutPtr::from_buf_offset(&self.d_hidden, h_off);
                 let mlp = &self.layers[layer_idx].mlp;
-                let min_gu_mid =
-                    (pm.num_tokens.clamp(128, 1024) as usize) * (2 * self.inter_local as usize) * 2;
+                let min_gu_mid = (max_part_tokens.clamp(128, 1024) as usize)
+                    * (2 * self.inter_local as usize)
+                    * 2;
                 if part == TwoPartId::A {
                     let (hw, tw) = match mlp {
                         DenseMlpWeights::FusedGateUp {
@@ -594,6 +592,15 @@ impl LlamaQwenRank {
                         (down_proj, *down_bias)
                     }
                 };
+                let (dw, dw_b, down_mode) = wp.select_proj2_ws(
+                    part,
+                    &mut mlp_kept.head_bytes,
+                    &mut mlp_kept.tail_bytes,
+                    down_proj.prefill_workspace_bytes(),
+                    down_bias.is_null(),
+                    ws_ptr,
+                    ws_bytes,
+                );
                 if !down_bias.is_null() {
                     let eff_bias = if self.rank == 0 {
                         down_bias
@@ -607,25 +614,11 @@ impl LlamaQwenRank {
                         DevicePtr::from_buf(&self.d_mlp_mid),
                         h_out,
                         pm.num_tokens,
-                        ws_ptr,
-                        ws_bytes,
+                        dw,
+                        dw_b,
                         stream,
                     );
                 }
-                let down_mode = match part {
-                    TwoPartId::A if wp.can_keep_tail => Nvfp4CacheMode::Write,
-                    TwoPartId::B if mlp_kept.tail_bytes > 0 => Nvfp4CacheMode::Reuse,
-                    _ => Nvfp4CacheMode::Normal,
-                };
-                let mid_ptr = wp.head_ptr.byte_add(mlp_kept.head_bytes);
-                let mid_bytes = wp.head_bytes.saturating_sub(mlp_kept.head_bytes);
-                let (dw, dw_b) = if wp.can_keep_tail {
-                    (wp.tail_ptr, wp.tail_bytes)
-                } else if mlp_kept.head_bytes > 0 && mid_bytes >= 8 * 1024 * 1024 {
-                    (mid_ptr, mid_bytes)
-                } else {
-                    (ws_ptr, ws_bytes)
-                };
                 let tb = down_proj.forward_cached(
                     sess,
                     self.d_mlp_mid.as_ptr(),

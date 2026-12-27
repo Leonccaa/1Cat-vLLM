@@ -1454,6 +1454,7 @@ OnecatStatus onecat_comm_create_local_p2p(const OnecatSession* sessions,
       onecat::comm::preload_comm_prefill_sandwich_module(world_size);
       onecat::comm::preload_comm_pcie_norm_module(world_size);
       onecat::comm::preload_comm_async_module(world_size);
+      onecat::comm::preload_comm_wide_res_module(world_size);
       if (world_size == 8) {
         onecat::comm::preload_comm_bridge8_module();
       }

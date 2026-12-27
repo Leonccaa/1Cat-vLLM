@@ -60,6 +60,7 @@ OnecatStatus p2p_all_reduce_end(OnecatComm comm, uint64_t token,
 void p2p_async_ar_abort(P2PGroup& g) noexcept;
 void p2p_async_ar_destroy(P2PGroup& g) noexcept;
 void preload_comm_async_module(int world_size);
+void preload_comm_wide_res_module(int world_size);
 
 // Copy path of PCIe local groups (nvlink_copy_allreduce.cu); runs with the rank's device current.
 // Sets `*take` when `p2p_all_reduce` hands this call to host-mapped or peer-DMA copy engines.

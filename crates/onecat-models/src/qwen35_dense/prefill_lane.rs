@@ -249,6 +249,7 @@ impl PrefillLaneRunner for Qwen35PrefillLaneRunner {
                 TwoPartPolicy::PcieOnly,
                 self.shared.tp_size,
                 dims.num_tokens,
+                self.shared.hidden_size,
             ),
         ) {
             let meta = self.two_part_meta.upload_plan(&plan, stream)?;

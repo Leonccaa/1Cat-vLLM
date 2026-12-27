@@ -45,6 +45,7 @@ impl Qwen35DenseRank {
             TwoPartPolicy::PcieOnly,
             self.shared.tp_size,
             num_tokens,
+            self.shared.hidden_size,
         ) else {
             return Ok(None);
         };
@@ -161,6 +162,7 @@ impl Qwen35ExecView<'_> {
             )
         };
 
+        let max_part_tokens = plan.part_a.num_tokens.max(plan.part_b.num_tokens);
         let mut attn_kept = KeptPair::default();
         let mut mlp_kept = KeptPair::default();
 
@@ -188,6 +190,7 @@ impl Qwen35ExecView<'_> {
                         h_out,
                         pm.num_seqs,
                         pm.num_tokens,
+                        max_part_tokens,
                         &pp,
                         ws_ptr,
                         ws_bytes,
@@ -229,6 +232,7 @@ impl Qwen35ExecView<'_> {
                     h_in,
                     h_out,
                     pm.num_tokens,
+                    max_part_tokens,
                     ws_ptr,
                     ws_bytes,
                     stream,
@@ -299,6 +303,7 @@ impl Qwen35ExecView<'_> {
         h_in: DevicePtr,
         h_out: DeviceMutPtr,
         num_tokens: i32,
+        max_part_tokens: i32,
         ws_ptr: DeviceMutPtr,
         ws_bytes: usize,
         stream: OnecatStream,
@@ -307,7 +312,8 @@ impl Qwen35ExecView<'_> {
         let sc = self.scratch;
         // Reserve enough middle scratch for >= 1024-row fused Gate+Up waves while keeping both
         // Gate+Up (head) and Down (tail) FP16 weights cached inside `d_workspace` when they fit.
-        let min_gu_mid = (num_tokens.clamp(128, 1024) as usize) * (2 * sh.inter_local as usize) * 2;
+        let min_gu_mid =
+            (max_part_tokens.clamp(128, 1024) as usize) * (2 * sh.inter_local as usize) * 2;
 
         if part == TwoPartId::A {
             let (head_w, tail_w) = match mlp {
@@ -446,6 +452,15 @@ impl Qwen35ExecView<'_> {
             }
         };
 
+        let (down_ws_ptr, down_ws_bytes, down_mode) = wp.select_proj2_ws(
+            part,
+            &mut kept.head_bytes,
+            &mut kept.tail_bytes,
+            down_proj.prefill_workspace_bytes(),
+            down_bias.is_null(),
+            ws_ptr,
+            ws_bytes,
+        );
         if !down_bias.is_null() {
             let eff_bias = if sh.rank == 0 {
                 down_bias
@@ -459,27 +474,13 @@ impl Qwen35ExecView<'_> {
                 DevicePtr::from_buf(&sc.d_mlp_mid),
                 h_out,
                 num_tokens,
-                ws_ptr,
-                ws_bytes,
+                down_ws_ptr,
+                down_ws_bytes,
                 stream,
             )?;
             return Ok(());
         }
 
-        let down_mode = match part {
-            TwoPartId::A if wp.can_keep_tail => Nvfp4CacheMode::Write,
-            TwoPartId::B if kept.tail_bytes > 0 => Nvfp4CacheMode::Reuse,
-            _ => Nvfp4CacheMode::Normal,
-        };
-        let mid_ptr = wp.head_ptr.byte_add(kept.head_bytes);
-        let mid_bytes = wp.head_bytes.saturating_sub(kept.head_bytes);
-        let (down_ws_ptr, down_ws_bytes) = if wp.can_keep_tail {
-            (wp.tail_ptr, wp.tail_bytes)
-        } else if kept.head_bytes > 0 && mid_bytes >= 8 * 1024 * 1024 {
-            (mid_ptr, mid_bytes)
-        } else {
-            (ws_ptr, ws_bytes)
-        };
         let tb = down_proj.forward_cached(
             sess,
             sc.d_mlp_mid.as_ptr(),

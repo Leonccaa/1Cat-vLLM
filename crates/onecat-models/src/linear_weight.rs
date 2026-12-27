@@ -261,6 +261,26 @@ impl LinearWeight {
         }
     }
 
+    /// Returns the conservative prefill dequant workspace bytes needed for one unchunked pass
+    /// (0 for native FP16 weights; 256-byte-aligned `N * K * 2` for quantized/BF16 weights).
+    #[inline]
+    pub fn prefill_workspace_bytes(&self) -> usize {
+        match *self {
+            Self::Fp16 { .. } => 0,
+            Self::Bf16 { n, k, .. }
+            | Self::Nvfp4 { n, k, .. }
+            | Self::Fp8 { n, k, .. }
+            | Self::Wna16 { n, k, .. }
+            | Self::GgufNative { n, k, .. }
+                if n > 0 && k > 0 =>
+            {
+                let raw = (n as usize).saturating_mul(k as usize).saturating_mul(2);
+                (raw + 255) & !255
+            }
+            _ => 0,
+        }
+    }
+
     #[allow(clippy::too_many_arguments)]
     #[inline]
     pub fn forward_cached(

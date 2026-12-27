@@ -224,16 +224,16 @@ impl LlamaQwenRank {
         if num_seqs == 0 || num_tokens == 0 {
             return Ok(ForwardOutcome::Completed(self.lm_head.logits_ptr()));
         }
-        let completed = match self.try_forward_backbone_two_part(
+        let res = match self.try_forward_backbone_two_part(
             sess,
             comm,
             num_tokens,
             max_blocks_per_seq,
             cancel,
             stream,
-        )? {
-            Some(done) => done,
-            None => self.forward_backbone_tokens_cancelable(
+        ) {
+            Ok(Some(done)) => Ok(done),
+            Ok(None) => self.forward_backbone_tokens_cancelable(
                 sess,
                 comm,
                 num_seqs,
@@ -243,10 +243,12 @@ impl LlamaQwenRank {
                 max_blocks_per_seq,
                 cancel,
                 stream,
-            )?,
+            ),
+            Err(err) => Err(err),
         };
         self.two_part_meta.clear();
-        if !completed {
+        self.pending_vision.clear();
+        if !res? {
             return Ok(ForwardOutcome::Aborted);
         }
         if self.lm_head.is_sharded() || self.rank == 0 {

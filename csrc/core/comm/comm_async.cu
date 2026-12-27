@@ -311,6 +311,7 @@ struct AsyncAllReduceState {
   cudaEvent_t gather_ev[kAsyncSlots][kMaxP2PRanks][kMaxP2PRanks] = {};
   void* peer_recv_buf[kAsyncSlots][kMaxP2PRanks] = {};
   uint64_t peer_seq[kMaxP2PRanks] = {};
+  uint64_t peer_ended[kMaxP2PRanks] = {};
   bool peer_slot_live[kAsyncSlots] = {};
   ChunkSpinBarrier peer_bar;
 
@@ -334,6 +335,7 @@ struct AsyncAllReduceState {
     bool ring_live[kHostRingSlots] = {};
     HostJob jobs[kAsyncSlots];
     uint64_t submit_local = 0;
+    uint64_t ended_local = 0;
     std::atomic<uint64_t> submit_seq{0};
     std::atomic<uint64_t> done_seq{0};
     std::atomic<int32_t> job_status[kAsyncSlots]{};
@@ -351,6 +353,27 @@ struct AsyncAllReduceState {
 };
 
 namespace {
+
+// Abort-aware low-latency event wait for CommWorker so teardown/abort never hangs.
+bool async_wait_event(cudaEvent_t ev, const std::atomic<bool>& aborted) noexcept {
+  uint32_t spins = 0;
+  for (;;) {
+    const cudaError_t q = cudaEventQuery(ev);
+    if (q == cudaSuccess) return true;
+    if (q != cudaErrorNotReady) {
+      (void)cudaGetLastError();
+      return false;
+    }
+    if (aborted.load(std::memory_order_acquire)) return false;
+    if (++spins < 2048u) {
+#if defined(__x86_64__) || defined(_M_X64)
+      asm volatile("pause" ::: "memory");
+#endif
+    } else {
+      std::this_thread::yield();
+    }
+  }
+}
 
 void host_worker_main(AsyncAllReduceState* st, int32_t self) {
   auto& w = st->hw[self];
@@ -441,7 +464,7 @@ void host_worker_main(AsyncAllReduceState* st, int32_t self) {
 
       bool d2h_ok = prev_enq_ok;
       if (d2h_ok) {
-        d2h_ok = (cudaEventSynchronize(w.chunk_d2h_ev[sl]) == cudaSuccess);
+        d2h_ok = async_wait_event(w.chunk_d2h_ev[sl], st->aborted);
       }
       const int32_t f1 =
           st->host_bar.arrive_and_agree(W, self, d2h_ok, st->aborted);
@@ -515,6 +538,11 @@ void host_worker_main(AsyncAllReduceState* st, int32_t self) {
       if (cudaEventRecord(w.done_ev[slot], w.h2d) != cudaSuccess) {
         status = ONECAT_ERR_CUDA;
       }
+      const int32_t f_fin = st->host_bar.arrive_and_agree(
+          W, self, status == ONECAT_OK, st->aborted);
+      if (f_fin >= 0 || st->aborted.load(std::memory_order_acquire)) {
+        status = ONECAT_ERR_COMM;
+      }
     }
     w.job_status[slot].store(static_cast<int32_t>(status),
                              std::memory_order_relaxed);
@@ -559,54 +587,75 @@ OnecatStatus ensure_async_initialized(OnecatComm comm, P2PGroup& g,
 
   bool ok = true;
   if (!st->host_mode) {
-    ok = (cudaStreamCreateWithFlags(&st->reduce_stream[self],
-                                    cudaStreamNonBlocking) == cudaSuccess);
+    if (!st->reduce_stream[self]) {
+      ok = (cudaStreamCreateWithFlags(&st->reduce_stream[self],
+                                      cudaStreamNonBlocking) == cudaSuccess);
+    }
     for (int32_t p = 0; p < W && ok; ++p) {
-      if (p == self) continue;
+      if (p == self || st->copy_stream[self][p]) continue;
       ok = (cudaStreamCreateWithFlags(&st->copy_stream[self][p],
                                       cudaStreamNonBlocking) == cudaSuccess);
     }
     for (int32_t s = 0; s < kAsyncSlots && ok; ++s) {
-      ok = (cudaEventCreateWithFlags(&st->peer_ready_ev[s][self],
-                                     cudaEventDisableTiming) == cudaSuccess) &&
-           (cudaEventCreateWithFlags(&st->reduced_ev[s][self],
-                                     cudaEventDisableTiming) == cudaSuccess);
+      if (!st->peer_ready_ev[s][self]) {
+        ok = (cudaEventCreateWithFlags(&st->peer_ready_ev[s][self],
+                                       cudaEventDisableTiming) == cudaSuccess);
+      }
+      if (ok && !st->reduced_ev[s][self]) {
+        ok = (cudaEventCreateWithFlags(&st->reduced_ev[s][self],
+                                       cudaEventDisableTiming) == cudaSuccess);
+      }
       for (int32_t p = 0; p < W && ok; ++p) {
         if (p == self) continue;
-        ok = (cudaEventCreateWithFlags(&st->scatter_ev[s][self][p],
-                                       cudaEventDisableTiming) ==
-              cudaSuccess) &&
-             (cudaEventCreateWithFlags(&st->gather_ev[s][self][p],
-                                       cudaEventDisableTiming) == cudaSuccess);
+        if (!st->scatter_ev[s][self][p]) {
+          ok = (cudaEventCreateWithFlags(&st->scatter_ev[s][self][p],
+                                         cudaEventDisableTiming) == cudaSuccess);
+        }
+        if (ok && !st->gather_ev[s][self][p]) {
+          ok = (cudaEventCreateWithFlags(&st->gather_ev[s][self][p],
+                                         cudaEventDisableTiming) == cudaSuccess);
+        }
       }
     }
   } else {
     auto& w = st->hw[self];
     w.numa_node = async_query_gpu_numa(comm->device_id);
-    ok = (async_alloc_pinned_numa(&w.host_in, kHostRingBytes, comm->device_id,
-                                  w.numa_node) == cudaSuccess);
-    if (ok && self == 0) {
+    if (!w.host_in) {
+      ok = (async_alloc_pinned_numa(&w.host_in, kHostRingBytes, comm->device_id,
+                                    w.numa_node) == cudaSuccess);
+    }
+    if (ok && self == 0 && !st->host_out) {
       ok = (async_alloc_pinned_numa(&st->host_out, kHostRingBytes,
                                     comm->device_id, w.numa_node) ==
             cudaSuccess);
     }
-    if (ok) {
+    if (ok && !w.d2h) {
       ok = (cudaStreamCreateWithFlags(&w.d2h, cudaStreamNonBlocking) ==
-            cudaSuccess) &&
-           (cudaStreamCreateWithFlags(&w.h2d, cudaStreamNonBlocking) ==
+            cudaSuccess);
+    }
+    if (ok && !w.h2d) {
+      ok = (cudaStreamCreateWithFlags(&w.h2d, cudaStreamNonBlocking) ==
             cudaSuccess);
     }
     for (int32_t s = 0; s < kAsyncSlots && ok; ++s) {
-      ok = (cudaEventCreateWithFlags(&w.ready_ev[s], cudaEventDisableTiming) ==
-            cudaSuccess) &&
-           (cudaEventCreateWithFlags(&w.done_ev[s], cudaEventDisableTiming) ==
-            cudaSuccess);
+      if (!w.ready_ev[s]) {
+        ok = (cudaEventCreateWithFlags(&w.ready_ev[s],
+                                       cudaEventDisableTiming) == cudaSuccess);
+      }
+      if (ok && !w.done_ev[s]) {
+        ok = (cudaEventCreateWithFlags(&w.done_ev[s],
+                                       cudaEventDisableTiming) == cudaSuccess);
+      }
     }
     for (int32_t s = 0; s < kHostRingSlots && ok; ++s) {
-      ok = (cudaEventCreateWithFlags(&w.chunk_d2h_ev[s],
-                                     cudaEventDisableTiming) == cudaSuccess) &&
-           (cudaEventCreateWithFlags(&w.chunk_h2d_ev[s],
-                                     cudaEventDisableTiming) == cudaSuccess);
+      if (!w.chunk_d2h_ev[s]) {
+        ok = (cudaEventCreateWithFlags(&w.chunk_d2h_ev[s],
+                                       cudaEventDisableTiming) == cudaSuccess);
+      }
+      if (ok && !w.chunk_h2d_ev[s]) {
+        ok = (cudaEventCreateWithFlags(&w.chunk_h2d_ev[s],
+                                       cudaEventDisableTiming) == cudaSuccess);
+      }
     }
   }
 
@@ -636,6 +685,12 @@ OnecatStatus peer_dma_begin(OnecatComm comm, P2PGroup& g,
   const bool vec_fp16 = (dtype == ONECAT_DTYPE_FP16) && vec16 && (W == 2 || W == 4);
   const size_t rank0_seeded = rs_ag_rank0_seeded(dtype, count, vec16);
 
+  if (st->peer_seq[self] - st->peer_ended[self] >=
+      static_cast<uint64_t>(kAsyncSlots)) {
+    detail::set_last_error(
+        "onecat_comm_all_reduce_begin: at most 2 async AllReduce ops in flight");
+    return ONECAT_ERR_INVALID_ARG;
+  }
   const uint64_t gen = ++st->peer_seq[self];
   const uint32_t slot = static_cast<uint32_t>(gen & 1u);
   st->peer_recv_buf[slot][self] = recv_buf;
@@ -669,7 +724,11 @@ OnecatStatus peer_dma_begin(OnecatComm comm, P2PGroup& g,
       if (p == self) continue;
       cudaStream_t cs = st->copy_stream[self][p];
       if (c == 0) {
+        // Wait on both own and peer issuing streams so send_buf is ready and
+        // any preceding sync collective on peer's stream has finished with stage_in.
         ok = (cudaStreamWaitEvent(cs, st->peer_ready_ev[slot][self], 0) ==
+              cudaSuccess) &&
+             (cudaStreamWaitEvent(cs, st->peer_ready_ev[slot][p], 0) ==
               cudaSuccess);
       }
       if (ok && (c > 0 || prev_live)) {
@@ -944,6 +1003,11 @@ OnecatStatus p2p_all_reduce_begin(OnecatComm comm, const void* send_buf,
 
   // Host-mapped PCIe: enqueue into persistent NUMA-pinned CommWorker (< 2 us).
   auto& w = st->hw[comm->rank];
+  if (w.submit_local - w.ended_local >= static_cast<uint64_t>(kAsyncSlots)) {
+    detail::set_last_error(
+        "onecat_comm_all_reduce_begin: at most 2 async AllReduce ops in flight");
+    return ONECAT_ERR_INVALID_ARG;
+  }
   const uint64_t gen = w.submit_local + 1u;
   const uint32_t slot = static_cast<uint32_t>(gen & 1u);
   ONECAT_CUDA_CHECK(cudaEventRecord(w.ready_ev[slot], cu_stream));
@@ -977,14 +1041,28 @@ OnecatStatus p2p_all_reduce_end(OnecatComm comm, uint64_t token,
   const bool is_host = ((token & 2u) != 0u);
   const uint64_t gen = token >> 2;
   const int32_t self = comm->rank;
+  if (!st->rank_ready[self] || is_host != st->host_mode || gen == 0) {
+    detail::set_last_error("onecat_comm_all_reduce_end: invalid async token");
+    return ONECAT_ERR_INVALID_ARG;
+  }
+  if (st->aborted.load(std::memory_order_acquire)) {
+    detail::set_last_error("onecat_comm_all_reduce_end: comm group aborted");
+    return ONECAT_ERR_COMM;
+  }
 
   if (!is_host) {
     ONECAT_CUDA_CHECK(cudaStreamWaitEvent(cu_stream, st->reduced_ev[slot][self], 0));
     for (int32_t p = 0; p < st->world_size; ++p) {
       if (p == self) continue;
+      // Wait on both inbound gather (peer -> self) and outbound gather
+      // (self -> peer) so in-place writes to recv_buf after end() cannot
+      // clobber our reduced slice while a peer copy_stream is still reading it.
       ONECAT_CUDA_CHECK(
           cudaStreamWaitEvent(cu_stream, st->gather_ev[slot][p][self], 0));
+      ONECAT_CUDA_CHECK(
+          cudaStreamWaitEvent(cu_stream, st->gather_ev[slot][self][p], 0));
     }
+    if (gen > st->peer_ended[self]) st->peer_ended[self] = gen;
     return ONECAT_OK;
   }
 
@@ -1012,6 +1090,7 @@ OnecatStatus p2p_all_reduce_end(OnecatComm comm, uint64_t token,
   }
   const auto jst = static_cast<OnecatStatus>(
       w.job_status[slot].load(std::memory_order_relaxed));
+  if (gen > w.ended_local) w.ended_local = gen;
   if (jst != ONECAT_OK) return jst;
   ONECAT_CUDA_CHECK(cudaStreamWaitEvent(cu_stream, w.done_ev[slot], 0));
   return ONECAT_OK;

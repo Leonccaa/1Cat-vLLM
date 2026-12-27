@@ -1262,6 +1262,14 @@ extern "C" OnecatStatus onecat_gemm_nvfp4_cached(
     return onecat_gemm_nvfp4(sess, desc, stream);
   }
 
+  if (desc->layout != ONECAT_LAYOUT_NVFP4_RAW &&
+      desc->layout != ONECAT_LAYOUT_NVFP4_QPN2 &&
+      desc->layout != ONECAT_LAYOUT_NVFP4_TURBOMIND) {
+    onecat::detail::set_last_error(
+        "onecat_gemm_nvfp4_cached: invalid layout %d",
+        static_cast<int>(desc->layout));
+    return ONECAT_ERR_INVALID_ARG;
+  }
   const int m = desc->m;
   const int n = desc->n;
   const int k = desc->k;
@@ -1269,13 +1277,15 @@ extern "C" OnecatStatus onecat_gemm_nvfp4_cached(
       align_up_size(static_cast<size_t>(n) * static_cast<size_t>(k) *
                         sizeof(half),
                     256u);
+  const size_t min_gu_rows =
+      (cache_mode == 2) ? 1u : static_cast<size_t>(std::min(m, 128));
   const size_t min_gu_bytes =
       desc->fuse_silu_mul
-          ? (static_cast<size_t>(std::min(m, 128)) * static_cast<size_t>(n) *
-             sizeof(half))
+          ? (min_gu_rows * static_cast<size_t>(n) * sizeof(half))
           : 0u;
   const bool qpn_align = (desc->layout != ONECAT_LAYOUT_NVFP4_RAW);
   if (desc->workspace == nullptr ||
+      ((reinterpret_cast<uintptr_t>(desc->workspace) & 15u) != 0u) ||
       desc->workspace_bytes < full_w_bytes + min_gu_bytes ||
       (qpn_align && ((n % 32) != 0 || (desc->fuse_silu_mul && ((n >> 1) % 32) != 0)))) {
     return (cache_mode == 1) ? onecat_gemm_nvfp4(sess, desc, stream)
@@ -1366,12 +1376,17 @@ extern "C" OnecatStatus onecat_gemm_nvfp4_cached(
       st = cublaslt_nn_f16_f32acc(sess, dev_id, n, m, k, alpha_nn, w_buf, n,
                                   in_ptr, k, out_ptr, n, cu_stream);
     } else {
-      st = check_cublas(
-          cublasGemmEx(cublas, CUBLAS_OP_T, CUBLAS_OP_N, n, m, k, &alpha, w_buf,
-                       CUDA_R_16F, k, in_ptr, CUDA_R_16F, k, &beta, out_ptr,
-                       CUDA_R_16F, n, CUBLAS_COMPUTE_32F,
-                       CUBLAS_GEMM_DEFAULT_TENSOR_OP),
-          "onecat_gemm_nvfp4_cached cublasGemmEx");
+      cublasStatus_t cst = cublasGemmEx(
+          cublas, CUBLAS_OP_T, CUBLAS_OP_N, n, m, k, &alpha, w_buf, CUDA_R_16F,
+          k, in_ptr, CUDA_R_16F, k, &beta, out_ptr, CUDA_R_16F, n,
+          CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP);
+      if (cst == CUBLAS_STATUS_NOT_SUPPORTED) {
+        cst = cublasGemmEx(cublas, CUBLAS_OP_T, CUBLAS_OP_N, n, m, k, &alpha,
+                           w_buf, CUDA_R_16F, k, in_ptr, CUDA_R_16F, k, &beta,
+                           out_ptr, CUDA_R_16F, n, CUBLAS_COMPUTE_32F,
+                           CUBLAS_GEMM_DEFAULT);
+      }
+      st = check_cublas(cst, "onecat_gemm_nvfp4_cached cublasGemmEx");
     }
     if (st != ONECAT_OK) return st;
     if (desc->bias != nullptr) {
@@ -1406,12 +1421,17 @@ extern "C" OnecatStatus onecat_gemm_nvfp4_cached(
       st = cublaslt_nn_f16_f32acc(sess, dev_id, n, cur_m, k, alpha_nn, w_buf, n,
                                   in_m, k, gu_buf, n, cu_stream);
     } else {
-      st = check_cublas(
-          cublasGemmEx(cublas, CUBLAS_OP_T, CUBLAS_OP_N, n, cur_m, k, &alpha,
-                       w_buf, CUDA_R_16F, k, in_m, CUDA_R_16F, k, &beta, gu_buf,
-                       CUDA_R_16F, n, CUBLAS_COMPUTE_32F,
-                       CUBLAS_GEMM_DEFAULT_TENSOR_OP),
-          "onecat_gemm_nvfp4_cached fused cublasGemmEx");
+      cublasStatus_t cst = cublasGemmEx(
+          cublas, CUBLAS_OP_T, CUBLAS_OP_N, n, cur_m, k, &alpha, w_buf,
+          CUDA_R_16F, k, in_m, CUDA_R_16F, k, &beta, gu_buf, CUDA_R_16F, n,
+          CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP);
+      if (cst == CUBLAS_STATUS_NOT_SUPPORTED) {
+        cst = cublasGemmEx(cublas, CUBLAS_OP_T, CUBLAS_OP_N, n, cur_m, k,
+                           &alpha, w_buf, CUDA_R_16F, k, in_m, CUDA_R_16F, k,
+                           &beta, gu_buf, CUDA_R_16F, n, CUBLAS_COMPUTE_32F,
+                           CUBLAS_GEMM_DEFAULT);
+      }
+      st = check_cublas(cst, "onecat_gemm_nvfp4_cached fused cublasGemmEx");
     }
     if (st != ONECAT_OK) return st;
     const bool vec_ok = (desc->bias == nullptr) && ((n_out & 7) == 0) &&

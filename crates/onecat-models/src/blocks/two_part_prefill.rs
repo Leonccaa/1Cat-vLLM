@@ -9,8 +9,8 @@
 use anyhow::{Result, ensure};
 use onecat_ops::comm as ops_comm;
 use onecat_ops::{
-    AsyncAllReduceToken, Comm, DeviceBuffer, DeviceMutPtr, DevicePtr, OnecatCommTransport,
-    OnecatDtype, OnecatStream, PinnedBuf, Session,
+    AsyncAllReduceToken, Comm, DeviceBuffer, DeviceMutPtr, DevicePtr, Nvfp4CacheMode,
+    OnecatCommTransport, OnecatDtype, OnecatStream, PinnedBuf, Session,
 };
 
 use crate::StepInput;
@@ -18,6 +18,9 @@ use crate::blocks::LayerCancelPacer;
 
 /// Minimum token count to activate two-part prefill on PCIe transports (Host-Mapped & Direct P2P).
 pub const TWO_PART_MIN_TOKENS_PCIE: i32 = 256;
+/// Minimum element count per half-pass (`part_tokens * hidden_size`) required by L1
+/// `onecat_comm_all_reduce_begin` (`rs_ag_serves(count)` => `count > 131_072`).
+pub const TWO_PART_MIN_ELEMS_PER_PART: usize = 131_073;
 /// Minimum token count to activate two-part prefill on full-mesh NVLink.
 /// Passes of <= 1,024 tokens already fill whole Volta 128x128 cuBLASLt waves with minimal NVLink
 /// latency, whereas > 1,024 tokens gain +6-13% by hiding peer-DMA behind Part B compute.
@@ -71,8 +74,9 @@ impl TwoPartPlan {
         policy: TwoPartPolicy,
         tp_size: usize,
         num_tokens: i32,
+        hidden_size: i32,
     ) -> bool {
-        if tp_size < 2 || num_tokens <= 0 {
+        if tp_size < 2 || num_tokens <= 0 || hidden_size <= 0 {
             return false;
         }
         match transport {
@@ -101,8 +105,9 @@ impl TwoPartPlan {
         query_start_loc: &[i32],
         seq_lens: &[i32],
         num_tokens: i32,
+        hidden_size: i32,
     ) -> Option<Self> {
-        if !Self::should_enable(transport, policy, tp_size, num_tokens) {
+        if !Self::should_enable(transport, policy, tp_size, num_tokens, hidden_size) {
             return None;
         }
         let num_seqs = seq_lens.len();
@@ -120,6 +125,12 @@ impl TwoPartPlan {
             ((num_tokens / 2 + 31) & !63).clamp(64, num_tokens - 64)
         };
         if split_tok <= 0 || split_tok >= num_tokens {
+            return None;
+        }
+        let h = hidden_size as usize;
+        if (split_tok as usize).saturating_mul(h) < TWO_PART_MIN_ELEMS_PER_PART
+            || ((num_tokens - split_tok) as usize).saturating_mul(h) < TWO_PART_MIN_ELEMS_PER_PART
+        {
             return None;
         }
 
@@ -282,6 +293,7 @@ impl TwoPartMetaBuf {
         policy: TwoPartPolicy,
         tp_size: usize,
         num_tokens: i32,
+        hidden_size: i32,
     ) -> Option<TwoPartPlan> {
         if !self.staged_eligible || self.staged_num_tokens != num_tokens {
             return None;
@@ -294,6 +306,7 @@ impl TwoPartMetaBuf {
             &self.staged_q_start,
             &self.staged_seq_lens,
             num_tokens,
+            hidden_size,
         )
     }
 
@@ -374,8 +387,8 @@ impl TwoPartWsPartition {
             return Self {
                 head_ptr: ws_ptr,
                 head_bytes: ws_bytes,
-                tail_ptr: ws_ptr,
-                tail_bytes: ws_bytes,
+                tail_ptr: ws_ptr.byte_add(head_need),
+                tail_bytes: ws_bytes - head_need,
                 can_keep_head: true,
                 can_keep_tail: false,
             };
@@ -401,6 +414,69 @@ impl TwoPartWsPartition {
             can_keep_head: false,
             can_keep_tail: false,
         }
+    }
+
+    /// Selects non-aliasing middle scratch (`need` bytes) between Projection 1 (head) and
+    /// Projection 2 (tail), invalidating `head_bytes` / `tail_bytes` before any full-workspace
+    /// fallback so cached FP16 weights are never overwritten while still marked reusable.
+    #[allow(clippy::too_many_arguments)]
+    #[inline]
+    pub fn select_mid_ws(
+        &self,
+        part: TwoPartId,
+        head_bytes: &mut usize,
+        tail_bytes: &mut usize,
+        need: usize,
+        ws_ptr: DeviceMutPtr,
+        ws_bytes: usize,
+    ) -> (DeviceMutPtr, usize) {
+        let rem = self.head_bytes.saturating_sub(*head_bytes);
+        if rem >= need {
+            return (self.head_ptr.byte_add(*head_bytes), rem);
+        }
+        if part == TwoPartId::B && self.head_bytes >= need {
+            *head_bytes = 0;
+            return (self.head_ptr, self.head_bytes);
+        }
+        *head_bytes = 0;
+        *tail_bytes = 0;
+        (ws_ptr, ws_bytes)
+    }
+
+    /// Selects workspace and `Nvfp4CacheMode` for Projection 2 (`out_proj` / `o_proj` /
+    /// `down_proj`), guaranteeing zero aliasing against a cached Projection 1 weight in Part A.
+    #[allow(clippy::too_many_arguments)]
+    #[inline]
+    pub fn select_proj2_ws(
+        &self,
+        part: TwoPartId,
+        head_bytes: &mut usize,
+        tail_bytes: &mut usize,
+        need: usize,
+        allow_keep_tail: bool,
+        ws_ptr: DeviceMutPtr,
+        ws_bytes: usize,
+    ) -> (DeviceMutPtr, usize, Nvfp4CacheMode) {
+        if allow_keep_tail && self.can_keep_tail {
+            let mode = match part {
+                TwoPartId::A => Nvfp4CacheMode::Write,
+                TwoPartId::B if *tail_bytes > 0 => Nvfp4CacheMode::Reuse,
+                TwoPartId::B => Nvfp4CacheMode::Normal,
+            };
+            return (self.tail_ptr, self.tail_bytes, mode);
+        }
+        if part == TwoPartId::A && *head_bytes > 0 {
+            let rem = self.head_bytes.saturating_sub(*head_bytes);
+            if rem >= need {
+                return (
+                    self.head_ptr.byte_add(*head_bytes),
+                    rem,
+                    Nvfp4CacheMode::Normal,
+                );
+            }
+            *head_bytes = 0;
+        }
+        (ws_ptr, ws_bytes, Nvfp4CacheMode::Normal)
     }
 }
 
@@ -450,7 +526,7 @@ where
     for i in 0..num_layers {
         if pacer.before_layer(i)? {
             if let Some((_, tok)) = pending_prev_mlp_b.take() {
-                let _ = ops_comm::all_reduce_end(comm, tok, stream);
+                ops_comm::all_reduce_end(comm, tok, stream)?;
             }
             return Ok(false);
         }
@@ -546,6 +622,7 @@ mod tests {
             &[0, 4096],
             &[12288],
             4096,
+            5120,
         )
         .expect("plan should build");
         assert_eq!(plan.part_a.tok_offset, 0);
@@ -575,6 +652,7 @@ mod tests {
             &[0, 700, 2200, 3000],
             &[700, 2500, 1000],
             3000,
+            5120,
         )
         .expect("plan should build");
         assert_eq!(plan.part_a.num_tokens, 1536);
@@ -591,48 +669,129 @@ mod tests {
     }
 
     #[test]
+    fn small_hidden_size_respects_async_rs_ag_element_floor() {
+        // 128 * 1024 == 131_072 <= kOneShotMaxElems: must decline two-part to avoid UNSUPPORTED.
+        assert!(
+            TwoPartPlan::build(
+                OnecatCommTransport::ONECAT_COMM_TRANSPORT_PCIE_HOST_MAPPED,
+                TwoPartPolicy::PcieOnly,
+                4,
+                &[0, 256],
+                &[256],
+                256,
+                1024,
+            )
+            .is_none()
+        );
+        // 192 * 1024 == 196_608 > 131_072: safely accepted.
+        assert!(
+            TwoPartPlan::build(
+                OnecatCommTransport::ONECAT_COMM_TRANSPORT_PCIE_HOST_MAPPED,
+                TwoPartPolicy::PcieOnly,
+                4,
+                &[0, 384],
+                &[384],
+                384,
+                1024,
+            )
+            .is_some()
+        );
+    }
+
+    #[test]
     fn transport_thresholds_gate_nvlink_pcie_and_single_gpu() {
         assert!(!TwoPartPlan::should_enable(
             OnecatCommTransport::ONECAT_COMM_TRANSPORT_SINGLE_GPU,
             TwoPartPolicy::PcieAndNvlink,
             1,
-            4096
+            4096,
+            5120,
         ));
         assert!(!TwoPartPlan::should_enable(
             OnecatCommTransport::ONECAT_COMM_TRANSPORT_NCCL,
             TwoPartPolicy::PcieAndNvlink,
             4,
-            4096
+            4096,
+            5120,
         ));
         assert!(TwoPartPlan::should_enable(
             OnecatCommTransport::ONECAT_COMM_TRANSPORT_PCIE_HOST_MAPPED,
             TwoPartPolicy::PcieOnly,
             4,
-            256
+            256,
+            5120,
         ));
         assert!(TwoPartPlan::should_enable(
             OnecatCommTransport::ONECAT_COMM_TRANSPORT_PCIE_DIRECT_P2P,
             TwoPartPolicy::PcieOnly,
             2,
-            512
+            512,
+            5120,
         ));
         assert!(!TwoPartPlan::should_enable(
             OnecatCommTransport::ONECAT_COMM_TRANSPORT_NVLINK_MESH,
             TwoPartPolicy::PcieOnly,
             4,
-            4096
+            4096,
+            5120,
         ));
         assert!(!TwoPartPlan::should_enable(
             OnecatCommTransport::ONECAT_COMM_TRANSPORT_NVLINK_MESH,
             TwoPartPolicy::PcieAndNvlink,
             4,
-            1024
+            1024,
+            5120,
         ));
         assert!(TwoPartPlan::should_enable(
             OnecatCommTransport::ONECAT_COMM_TRANSPORT_NVLINK_MESH,
             TwoPartPolicy::PcieAndNvlink,
             4,
-            1025
+            1025,
+            5120,
         ));
+    }
+
+    #[test]
+    fn ws_partition_invalidates_kept_weights_before_full_fallback() {
+        let base = DeviceMutPtr::from_raw(0x1000_0000usize as *mut std::ffi::c_void);
+        let ws_bytes = 100 << 20;
+        // Only head (80 MiB) + mid (16 MiB) fit; tail (40 MiB) cannot be kept.
+        let wp = TwoPartWsPartition::plan(base, ws_bytes, Some(80 << 20), Some(40 << 20), 16 << 20);
+        assert!(wp.can_keep_head && !wp.can_keep_tail);
+        let (mut hb, mut tb) = (80 << 20, 0usize);
+        // Proj2 needing 40 MiB cannot fit in 20 MiB remainder -> falls back to full ws and clears head_bytes!
+        let (p2, b2, m2) = wp.select_proj2_ws(
+            TwoPartId::A,
+            &mut hb,
+            &mut tb,
+            40 << 20,
+            true,
+            base,
+            ws_bytes,
+        );
+        assert_eq!(
+            (p2.as_mut_ptr(), b2, m2, hb),
+            (base.as_mut_ptr(), ws_bytes, Nvfp4CacheMode::Normal, 0)
+        );
+
+        // When both head (40 MiB) and tail (40 MiB) fit with 20 MiB mid, Part B needing 50 MiB mid
+        // reuses [0..head_bytes) (60 MiB) without clobbering tail_bytes!
+        let wp2 =
+            TwoPartWsPartition::plan(base, ws_bytes, Some(40 << 20), Some(40 << 20), 20 << 20);
+        assert!(wp2.can_keep_head && wp2.can_keep_tail);
+        let (mut hb2, mut tb2) = (40 << 20, 40 << 20);
+        let (pm, bm) =
+            wp2.select_mid_ws(TwoPartId::B, &mut hb2, &mut tb2, 50 << 20, base, ws_bytes);
+        assert_eq!(
+            (pm.as_mut_ptr(), bm, hb2, tb2),
+            (base.as_mut_ptr(), 60 << 20, 0, 40 << 20)
+        );
+        // Part B needing 70 MiB mid must fall back to full ws and clear tail_bytes!
+        let (pm2, bm2) =
+            wp2.select_mid_ws(TwoPartId::B, &mut hb2, &mut tb2, 70 << 20, base, ws_bytes);
+        assert_eq!(
+            (pm2.as_mut_ptr(), bm2, tb2),
+            (base.as_mut_ptr(), ws_bytes, 0)
+        );
     }
 }

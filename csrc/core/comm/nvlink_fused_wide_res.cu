@@ -415,6 +415,25 @@ OnecatStatus launch_prefill_wide_res(OnecatComm comm,
 
 }  // namespace
 
+void preload_comm_wide_res_module(int world_size) {
+  cudaFuncAttributes attr{};
+  if (world_size == 4) {
+    (void)cudaFuncGetAttributes(
+        &attr, p2p_prefill_push_rs_wide_res_rmsnorm_ag_kernel<4, true, true>);
+    (void)cudaFuncGetAttributes(
+        &attr, p2p_prefill_push_rs_wide_res_rmsnorm_ag_kernel<4, true, false>);
+    (void)cudaFuncGetAttributes(
+        &attr, p2p_prefill_push_rs_wide_res_rmsnorm_ag_kernel<4, false, false>);
+  } else if (world_size == 2) {
+    (void)cudaFuncGetAttributes(
+        &attr, p2p_prefill_push_rs_wide_res_rmsnorm_ag_kernel<2, true, true>);
+    (void)cudaFuncGetAttributes(
+        &attr, p2p_prefill_push_rs_wide_res_rmsnorm_ag_kernel<2, true, false>);
+    (void)cudaFuncGetAttributes(
+        &attr, p2p_prefill_push_rs_wide_res_rmsnorm_ag_kernel<2, false, false>);
+  }
+}
+
 }  // namespace onecat::comm
 
 extern "C" {
