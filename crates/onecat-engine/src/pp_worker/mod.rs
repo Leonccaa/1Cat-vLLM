@@ -11,6 +11,7 @@ mod block_table_sync;
 mod coordinator;
 mod dspark;
 mod frame_maintenance;
+mod ib_gate;
 mod ib_ring;
 mod looped_pp_async;
 mod looped_pp_exec;
@@ -114,25 +115,41 @@ pub fn run_pp_worker_with_scheduler_config(
     let mut master = connect_with_retry(master_str, Duration::from_secs(120))?;
     let _ = master.set_nodelay(true);
 
-    let mut hello = WireWriter::with_capacity(12);
+    let (recv_gate_listener, gate_port) = if !model_cfg.family.uses_looped_pp() {
+        let is_ipv6 = master.local_addr().is_ok_and(|a| a.is_ipv6());
+        let (lis, port) = ib_gate::bind_recv_gate_listener(is_ipv6)?;
+        (Some(lis), port)
+    } else {
+        (None, 0)
+    };
+    let mut hello = WireWriter::with_capacity(16);
     hello.u32(config.pp_stage as u32);
     hello.u32(config.tp_size as u32);
     hello.u32(config.pp_size as u32);
+    hello.u32(u32::from(gate_port));
     write_frame(&mut master, TAG_HELLO, &hello.buf)?;
 
     let num_links = model_cfg.family.pp_link_count(config.pp_size);
     let expected_bytes = num_links * ONECAT_NCCL_ID_BYTES;
     let (tag, uid_payload) = read_frame(&mut master)?;
-    if tag != TAG_NCCL_INIT || uid_payload.len() != expected_bytes {
+    if tag != TAG_NCCL_INIT || uid_payload.len() < expected_bytes {
         bail!(
-            "expected TAG_NCCL_INIT ({expected_bytes} bytes for {num_links} PP links), got tag={tag} len={}",
+            "expected TAG_NCCL_INIT (>={expected_bytes} bytes for {num_links} PP links), got tag={tag} len={}",
             uid_payload.len()
         );
     }
-    let link_uids: Vec<[u8; ONECAT_NCCL_ID_BYTES]> =
-        uid_payload.as_chunks::<ONECAT_NCCL_ID_BYTES>().0.to_vec();
+    let link_uids: Vec<[u8; ONECAT_NCCL_ID_BYTES]> = uid_payload[..expected_bytes]
+        .as_chunks::<ONECAT_NCCL_ID_BYTES>()
+        .0
+        .to_vec();
+    let next_stage_addr = ib_gate::decode_gate_addr(&uid_payload[expected_bytes..])?;
+    let gate_init = ib_gate::PpGateInit {
+        recv_listener: recv_gate_listener,
+        next_stage_addr,
+    };
 
-    let mut pool = LocalPpStagePool::start(&config, &model_cfg, &plan, &link_uids, t_boot)?;
+    let mut pool =
+        LocalPpStagePool::start(&config, &model_cfg, &plan, &link_uids, gate_init, t_boot)?;
     write_frame(&mut master, TAG_STAGE_READY, &pool.report.encode())?;
 
     let (ctag, _cpayload) = read_frame(&mut master)?;

@@ -350,6 +350,16 @@ OnecatStatus onecat_comm_1stage_push_rms_norm_f32_in(
     OnecatComm comm, const OnecatCommPushRmsNormF32Desc* desc,
     OnecatStream stream);
 
+// Fused MoE route-sum (FP16 down_slots + optional FP16 shared -> FP32) +
+// TP4 NVLink Pipelined RS-AG FP32 AllReduce (bit-exact FP32 across arbitrary M,
+// automatically chunked to fit stage_in/stage_out).
+// Returns ONECAT_ERR_UNSUPPORTED if comm is not TP4 full-mesh NVLink P2P
+// (caller falls back cleanly to route_sum + all_reduce).
+OnecatStatus onecat_comm_p2p_moe_route_sum_allreduce_fp32(
+    OnecatComm comm, const void* down_slots_fp16, const int32_t* inv_perm,
+    const void* shared_out_fp16, float* out_fp32, int32_t num_tokens,
+    int32_t hidden_size, int32_t top_k, OnecatStream stream);
+
 #ifdef __cplusplus
 }
 #endif

@@ -123,4 +123,13 @@ OnecatStatus launch_v41_mhc_transition_proj80(
     bool prev_block_out_fp32, float norm_eps, float hc_eps,
     int32_t sinkhorn_iters, cudaStream_t cu_stream);
 
+OnecatStatus try_launch_v41_mhc_transition_smem4(
+    const OnecatHcTransitionDesc* desc, int dev_id, cudaStream_t cu_stream);
+
+OnecatStatus try_launch_v41_mhc_expand_prefill_h5120(
+    const OnecatHcCollapseExpandDesc* desc, cudaStream_t cu_stream);
+
+OnecatStatus try_launch_v41_mhc_collapse_norm_prefill_h5120(
+    const OnecatHcCollapseExpandDesc* desc, int dev_id, cudaStream_t cu_stream);
+
 }  // namespace onecat::mla_detail

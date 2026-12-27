@@ -3,6 +3,7 @@
 // 1Cat-vLLM 2.0.0 — L1 Full-Mesh NVLink P2P Group Init, Barrier, Broadcast & Send/Recv.
 // SILICON HYGIENE: Zero local-memory spill (lmem == 0), <= 64 regs, 100% AOT sm_70.
 #include "comm/nvlink_comm_common.cuh"
+#include "comm/nvlink_broadcast_bulk.cuh"
 
 #include <cstdio>
 
@@ -625,6 +626,7 @@ static void preload_comm_init_module(int world_size) {
     touch.template operator()<4>();
     (void)cudaFuncGetAttributes(&attr, p2p_alltoall_ll_kernel<4>);
     (void)cudaFuncGetAttributes(&attr, p2p_broadcast_ll_kernel<4>);
+    (void)cudaFuncGetAttributes(&attr, p2p_broadcast_mesh4_kernel);
   } else if (world_size == 8) {
     touch.template operator()<8>();
   } else {
@@ -681,9 +683,7 @@ OnecatStatus p2p_broadcast(OnecatComm comm, void* buf, size_t nbytes,
         W);
     return ONECAT_ERR_INVALID_ARG;
   }
-  if (nbytes == 0) {
-    return ONECAT_OK;
-  }
+  if (nbytes == 0) return ONECAT_OK;
 
   const int32_t self = comm->rank;
   cudaStream_t cu_stream = detail::unwrap_stream(stream);
@@ -707,14 +707,13 @@ OnecatStatus p2p_broadcast(OnecatComm comm, void* buf, size_t nbytes,
       ONECAT_CUDA_CHECK(cudaGetLastError());
       return ONECAT_OK;
     }
-    const int blocks = (nbytes <= 4096u)
-                           ? 1
-                           : choose_ar_blocks_for_sms(nbytes, 16, stream_sms);
-    const int threads =
-        (nbytes <= 128u) ? 32 : ((nbytes <= 4096u) ? 128 : kThreadsPerBlock);
+    OnecatStatus m4_st = ONECAT_OK;
+    if (try_launch_p2p_broadcast_mesh4(comm, buf, nbytes, root_rank, stream_sms, cu_stream, &m4_st))
+      return m4_st;
+    const int blocks = (nbytes <= 4096u) ? 1 : choose_ar_blocks_for_sms(nbytes, 16, stream_sms);
+    const int threads = (nbytes <= 128u) ? 32 : ((nbytes <= 4096u) ? 128 : kThreadsPerBlock);
     dispatch_broadcast_push(W, blocks, threads, cu_stream, g.dev_tables[self],
-                            static_cast<uint8_t*>(buf), nbytes, self,
-                            root_rank);
+                            static_cast<uint8_t*>(buf), nbytes, self, root_rank);
     ONECAT_CUDA_CHECK(cudaGetLastError());
     return ONECAT_OK;
   }

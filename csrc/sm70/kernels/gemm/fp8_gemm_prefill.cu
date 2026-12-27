@@ -19,30 +19,10 @@ using onecat::sm70::fp8x4_linear_to_half2x2_unscaled;
 using onecat::sm70::fp8x8_qpn8_to_half2x4_unscaled;
 using onecat::sm70::fp16_detail::gemm_fp16_tn_fp32acc;
 using onecat::sm70::qpn8_col_from_lane;
+using onecat::sm70::fp8_detail::apply_scale_half2x4;
 using onecat::sm70::fp8_detail::launch_fp8_direct_kernel;
 using onecat::sm70::gemm_detail::cublaslt_nn_f16_f32acc;
 using onecat::sm70::nvfp4_detail::pack_h2_u32;
-
-__device__ __forceinline__ void fp8_scale_h2x4(half2& h0, half2& h1, half2& h2,
-                                               half2& h3, float sc) {
-  const float asc = fabsf(sc);
-  if (asc >= 0.01f && asc <= 32768.0f) {
-    const half2 sc2 = __float2half2_rn(sc);
-    h0 = __hmul2(h0, sc2);
-    h1 = __hmul2(h1, sc2);
-    h2 = __hmul2(h2, sc2);
-    h3 = __hmul2(h3, sc2);
-  } else {
-    const float2 f0 = __half22float2(h0);
-    const float2 f1 = __half22float2(h1);
-    const float2 f2 = __half22float2(h2);
-    const float2 f3 = __half22float2(h3);
-    h0 = __floats2half2_rn(f0.x * sc, f0.y * sc);
-    h1 = __floats2half2_rn(f1.x * sc, f1.y * sc);
-    h2 = __floats2half2_rn(f2.x * sc, f2.y * sc);
-    h3 = __floats2half2_rn(f3.x * sc, f3.y * sc);
-  }
-}
 
 __device__ __forceinline__ void fp8_store_u4_safe(half* dst, uint4 v,
                                                   bool aligned16) {
@@ -222,18 +202,20 @@ __global__ __launch_bounds__(128, 8) void fp8_qpn8_dequant_slice_kernel(
 }
 
 // Transposed [K, ld_n] FP8-QPN8 -> FP16 dequantizer for Volta cuBLASLt(OP_N,
-// OP_N) 256x128 s884gemm (~108 TFLOPS vs ~70 TFLOPS TN):
+// OP_N) s884gemm (~108 TFLOPS vs ~70 TFLOPS TN):
 //   - 4 N-tiles (128 cols) x 16 K-rows in 4 KiB 0-way XOR-swizzled SMEM
-//     (`uint32_t smem_u32[16][64]`, 8 CTAs/SM), 2 K-groups/CTA pipelined.
-//   - Pure half2 scaling for normal block scales with exact FP32 fallback,
-//     warp-shuffle lane^1 transpose, and coalesced 128-bit STG along N.
+//     (`uint32_t smem_u32[16][64]`, 8 CTAs/SM), kGroupsPerCta (2 or 4)
+//     software-pipelined K-groups/CTA.
+//   - Division-free block_n/block_k={32,128} indexing, scale + fast_sc/half2
+//     hoisting across shared scale blocks, warp-shuffle lane^1 transpose, and
+//     coalesced 128-bit STG along N.
+template <int kGroupsPerCta>
 __global__ __launch_bounds__(128, 8) void fp8_qpn8_dequant_kn_slice_kernel(
     const uint4* __restrict__ qpn8_codes, const float* __restrict__ w_scales,
     half* __restrict__ out_kn, int n_off, int n_count, int ld_n, int k,
     int block_n, int block_k, int num_kb) {
   __shared__ alignas(16) uint32_t smem_u32[16][64];
 
-  constexpr int kGroupsPerCta = 2;
   const int groups_k16 = k >> 4;
   const int g_start = static_cast<int>(blockIdx.y) * kGroupsPerCta;
   const int n_tiles = n_count >> 5;
@@ -256,24 +238,45 @@ __global__ __launch_bounds__(128, 8) void fp8_qpn8_dequant_kn_slice_kernel(
   const int local_col = local_tile_base * 32 + c_u4 * 8;
   const bool col_ok = (local_col < n_count);
 
+  const bool bn_32 = (block_n == 32);
   const bool bn_128 = (block_n == 128);
+  const bool bk_32 = (block_k == 32);
   const bool bk_128 = (block_k == 128);
   const int row = n_off + local_tile * 32 + r;
-  const int nb = (block_n == 1) ? row : (bn_128 ? (row >> 7) : (row / block_n));
+  const int nb =
+      (block_n == 1)
+          ? row
+          : (bn_32 ? (row >> 5) : (bn_128 ? (row >> 7) : (row / block_n)));
 
   const uint4* code_base =
       qpn8_codes + static_cast<size_t>(tile) * groups_k16 * 32u + lane;
   const float* scale_row = w_scales + static_cast<size_t>(nb) * num_kb;
-  half* out_base = out_kn + local_col;
+  half* out_cur =
+      out_kn + static_cast<size_t>(g_start * 16 + r0) * ld_n + local_col;
+  const size_t step_8 = static_cast<size_t>(8) * ld_n;
+  const size_t step_16 = static_cast<size_t>(16) * ld_n;
+
+  auto calc_kb = [&](int g) -> int {
+    if (num_kb == 1) return 0;
+    if (bk_32) return g >> 1;
+    if (bk_128) return g >> 3;
+    return (g << 4) / block_k;
+  };
 
   uint4 q_cur{};
+  int kb_cur = -1;
   float sc_cur = 0.0f;
+  half2 sc2_cur = __float2half2_rn(0.0f);
+  bool fast_sc_cur = false;
   if (tile_ok && g_start < groups_k16) {
     q_cur = __ldcs(code_base + static_cast<size_t>(g_start) * 32u);
-    const int kb0 =
-        (num_kb == 1) ? 0 : (bk_128 ? (g_start >> 3) : ((g_start << 4) / block_k));
-    sc_cur = __ldg(scale_row + kb0) * 256.0f;
+    kb_cur = calc_kb(g_start);
+    sc_cur = __ldg(scale_row + kb_cur) * 256.0f;
+    const float asc = fabsf(sc_cur);
+    fast_sc_cur = (asc >= 0.01f && asc <= 32768.0f);
+    sc2_cur = __float2half2_rn(sc_cur);
   }
+  const bool same_scale_all = (num_kb == 1) || bk_128;
 
 #pragma unroll
   for (int gi = 0; gi < kGroupsPerCta; ++gi) {
@@ -281,15 +284,27 @@ __global__ __launch_bounds__(128, 8) void fp8_qpn8_dequant_kn_slice_kernel(
     if (group >= groups_k16) break;
 
     uint4 q_nxt{};
-    float sc_nxt = 0.0f;
+    int kb_nxt = kb_cur;
+    float sc_nxt = sc_cur;
+    bool reload_sc_nxt = false;
     if (gi + 1 < kGroupsPerCta && tile_ok && (group + 1) < groups_k16) {
       q_nxt = __ldcs(code_base + static_cast<size_t>(group + 1) * 32u);
-      if (num_kb == 1) {
-        sc_nxt = sc_cur;
-      } else {
-        const int kb1 =
-            bk_128 ? ((group + 1) >> 3) : (((group + 1) << 4) / block_k);
-        sc_nxt = __ldg(scale_row + kb1) * 256.0f;
+      if (!same_scale_all) {
+        if (bk_32) {
+          // g_start is a multiple of kGroupsPerCta (2 or 4), so pairs (0,1)
+          // and (2,3) always share one 32-col scale block.
+          if ((gi & 1) != 0) {
+            kb_nxt = kb_cur + 1;
+            sc_nxt = __ldg(scale_row + kb_nxt) * 256.0f;
+            reload_sc_nxt = true;
+          }
+        } else {
+          kb_nxt = calc_kb(group + 1);
+          if (kb_nxt != kb_cur) {
+            sc_nxt = __ldg(scale_row + kb_nxt) * 256.0f;
+            reload_sc_nxt = true;
+          }
+        }
       }
     }
 
@@ -304,7 +319,7 @@ __global__ __launch_bounds__(128, 8) void fp8_qpn8_dequant_kn_slice_kernel(
       half2 w0, w1, w2, w3;
       fp8x8_qpn8_to_half2x4_unscaled(make_uint2(q_cur.x, q_cur.y), w0, w1, w2,
                                      w3);
-      fp8_scale_h2x4(w0, w1, w2, w3, sc_cur);
+      apply_scale_half2x4(w0, w1, w2, w3, sc_cur, sc2_cur, fast_sc_cur);
       store_pair(0, w0);
       store_pair(1, w1);
       store_pair(2, w2);
@@ -312,7 +327,7 @@ __global__ __launch_bounds__(128, 8) void fp8_qpn8_dequant_kn_slice_kernel(
 
       fp8x8_qpn8_to_half2x4_unscaled(make_uint2(q_cur.z, q_cur.w), w0, w1, w2,
                                      w3);
-      fp8_scale_h2x4(w0, w1, w2, w3, sc_cur);
+      apply_scale_half2x4(w0, w1, w2, w3, sc_cur, sc2_cur, fast_sc_cur);
       store_pair(4, w0);
       store_pair(5, w1);
       store_pair(6, w2);
@@ -321,24 +336,23 @@ __global__ __launch_bounds__(128, 8) void fp8_qpn8_dequant_kn_slice_kernel(
     __syncthreads();
 
     if (col_ok) {
-      const int k0 = group * 16 + r0;
-      const int k1 = k0 + 8;
       const uint4 v0 =
           *reinterpret_cast<const uint4*>(&smem_u32[r0][c_u4_swz * 4]);
       const uint4 v1 =
           *reinterpret_cast<const uint4*>(&smem_u32[r0 + 8][c_u4_swz * 4]);
-      if (k0 < k) {
-        *reinterpret_cast<uint4*>(out_base + static_cast<size_t>(k0) * ld_n) =
-            v0;
-      }
-      if (k1 < k) {
-        *reinterpret_cast<uint4*>(out_base + static_cast<size_t>(k1) * ld_n) =
-            v1;
-      }
+      *reinterpret_cast<uint4*>(out_cur) = v0;
+      *reinterpret_cast<uint4*>(out_cur + step_8) = v1;
+      out_cur += step_16;
     }
     if (gi + 1 < kGroupsPerCta) {
       q_cur = q_nxt;
-      sc_cur = sc_nxt;
+      if (reload_sc_nxt) {
+        kb_cur = kb_nxt;
+        sc_cur = sc_nxt;
+        const float asc = fabsf(sc_cur);
+        fast_sc_cur = (asc >= 0.01f && asc <= 32768.0f);
+        sc2_cur = __float2half2_rn(sc_cur);
+      }
       __syncthreads();
     }
   }
@@ -518,11 +532,21 @@ extern "C" OnecatStatus onecat_gemm_fp8(OnecatSession sess,
     const int threads = 256;
     if (use_lt_nn) {
       const int groups_k16 = k >> 4;
-      const dim3 grid(static_cast<unsigned>(ceil_div(cur >> 5, 4)),
-                      static_cast<unsigned>(ceil_div(groups_k16, 2)), 1u);
-      fp8_qpn8_dequant_kn_slice_kernel<<<grid, 128, 0, cu_stream>>>(
-          reinterpret_cast<const uint4*>(codes), scales, w_buf, n0, cur, cur, k,
-          block_n, block_k, num_kb);
+      const int gx = ceil_div(cur >> 5, 4);
+      const int gy4 = ceil_div(groups_k16, 4);
+      if (gx * gy4 >= 480) {
+        const dim3 grid(static_cast<unsigned>(gx), static_cast<unsigned>(gy4),
+                        1u);
+        fp8_qpn8_dequant_kn_slice_kernel<4><<<grid, 128, 0, cu_stream>>>(
+            reinterpret_cast<const uint4*>(codes), scales, w_buf, n0, cur, cur,
+            k, block_n, block_k, num_kb);
+      } else {
+        const dim3 grid(static_cast<unsigned>(gx),
+                        static_cast<unsigned>(ceil_div(groups_k16, 2)), 1u);
+        fp8_qpn8_dequant_kn_slice_kernel<2><<<grid, 128, 0, cu_stream>>>(
+            reinterpret_cast<const uint4*>(codes), scales, w_buf, n0, cur, cur,
+            k, block_n, block_k, num_kb);
+      }
       st = check_kernel_launch("fp8_qpn8_dequant_kn_slice_kernel");
       if (st != ONECAT_OK) {
         return st;
@@ -590,3 +614,140 @@ extern "C" OnecatStatus onecat_gemm_fp8(OnecatSession sess,
 
   return ONECAT_OK;
 }
+
+namespace onecat::sm70::fp8_detail {
+
+// Direct-strided 2-group FP8-QPN8 prefill (`ldc = desc->n`, zero concat2!):
+// input is `[2, M, K]` FP16, weights are contiguous `[2, N/2, K]` FP8-QPN8,
+// and group `g` writes directly into `output[:, g*half_n .. (g+1)*half_n)`.
+OnecatStatus launch_fp8_qpn8_grouped2_prefill_sm70(
+    OnecatSession sess, const OnecatGemmFp8Desc* desc, OnecatStream stream) {
+  const int m = desc->m;
+  const int n = desc->n;
+  const int k = desc->k;
+  const int half_n = n >> 1;
+  const int block_n = (desc->block_n > 0) ? desc->block_n : 128;
+  const int block_k = (desc->block_k > 0) ? desc->block_k : 128;
+  const int num_kb = ceil_div(k, block_k);
+  const bool is_per_channel = (block_n == 1 && block_k >= k);
+  if (desc->layout != ONECAT_LAYOUT_FP8_QPN8 || desc->bias != nullptr ||
+      (n % 64) != 0 || (k % 16) != 0 ||
+      (!is_per_channel &&
+       ((block_n % 32) != 0 || (half_n % block_n) != 0 ||
+        (block_k % 16) != 0))) {
+    onecat::detail::set_last_error(
+        "launch_fp8_qpn8_grouped2_prefill_sm70: unsupported layout/alignment");
+    return ONECAT_ERR_UNSUPPORTED;
+  }
+  const size_t bytes_per_row = static_cast<size_t>(k) * sizeof(half);
+  if (desc->workspace == nullptr || desc->workspace_bytes < bytes_per_row * 32u) {
+    onecat::detail::set_last_error(
+        "launch_fp8_qpn8_grouped2_prefill_sm70: workspace too small");
+    return ONECAT_ERR_UNSUPPORTED;
+  }
+
+  const int target_dev = onecat::sm70::resolve_device(sess, stream);
+  onecat::detail::ScopedDevice dev_guard(target_dev);
+  if (dev_guard.err != cudaSuccess) {
+    return onecat::detail::check_cuda(
+        dev_guard.err, "launch_fp8_qpn8_grouped2_prefill_sm70");
+  }
+  int dev_id = target_dev;
+  if (dev_id < 0) {
+    cudaGetDevice(&dev_id);
+  }
+  const cudaStream_t cu_stream = onecat::detail::unwrap_stream(stream);
+
+  size_t chunk_n = (desc->workspace_bytes / bytes_per_row / 32u) * 32u;
+  if (chunk_n > static_cast<size_t>(half_n)) {
+    chunk_n = static_cast<size_t>(half_n);
+  } else if (chunk_n < static_cast<size_t>(half_n)) {
+    const size_t n_chunks = ceil_div<size_t>(static_cast<size_t>(half_n), chunk_n);
+    const size_t bal = align_up_size(
+        ceil_div<size_t>(static_cast<size_t>(half_n), n_chunks), 32u);
+    if (bal <= chunk_n) {
+      chunk_n = bal;
+    }
+  }
+
+  auto* w_buf = static_cast<half*>(desc->workspace);
+  const auto* in_base = static_cast<const half*>(desc->input);
+  auto* out_base = static_cast<half*>(desc->output);
+  const auto* codes_base = static_cast<const uint8_t*>(desc->weight_codes);
+  const auto* scales_base = static_cast<const float*>(desc->weight_scales);
+  const size_t w_grp_bytes = static_cast<size_t>(half_n) * k;
+  const size_t s_grp_elems =
+      static_cast<size_t>(ceil_div(half_n, block_n)) * num_kb;
+  const bool use_lt_nn = ((reinterpret_cast<uintptr_t>(w_buf) & 15u) == 0u) &&
+                         ((reinterpret_cast<uintptr_t>(codes_base) & 15u) == 0u);
+
+  cublasHandle_t cublas = nullptr;
+  OnecatStatus st = ONECAT_OK;
+  if (!use_lt_nn) {
+    cublas = onecat::detail::unwrap_cublas(sess);
+    st = check_cublas(cublasSetStream(cublas, cu_stream),
+                      "grouped2_prefill cublasSetStream");
+    if (st != ONECAT_OK) {
+      return st;
+    }
+  }
+
+  for (int g = 0; g < 2; ++g) {
+    const half* in_g = in_base + static_cast<size_t>(g) * m * k;
+    const uint8_t* codes_g = codes_base + static_cast<size_t>(g) * w_grp_bytes;
+    const float* scales_g = scales_base + static_cast<size_t>(g) * s_grp_elems;
+    half* out_g = out_base + static_cast<size_t>(g) * half_n;
+
+    for (int n0 = 0; n0 < half_n; n0 += static_cast<int>(chunk_n)) {
+      const int cur = std::min<int>(static_cast<int>(chunk_n), half_n - n0);
+      const int groups_k16 = k >> 4;
+      if (use_lt_nn) {
+        const int gx = ceil_div(cur >> 5, 4);
+        const int gy4 = ceil_div(groups_k16, 4);
+        if (gx * gy4 >= 480) {
+          const dim3 grid(static_cast<unsigned>(gx),
+                          static_cast<unsigned>(gy4), 1u);
+          fp8_qpn8_dequant_kn_slice_kernel<4><<<grid, 128, 0, cu_stream>>>(
+              reinterpret_cast<const uint4*>(codes_g), scales_g, w_buf, n0, cur,
+              cur, k, block_n, block_k, num_kb);
+        } else {
+          const dim3 grid(static_cast<unsigned>(gx),
+                          static_cast<unsigned>(ceil_div(groups_k16, 2)), 1u);
+          fp8_qpn8_dequant_kn_slice_kernel<2><<<grid, 128, 0, cu_stream>>>(
+              reinterpret_cast<const uint4*>(codes_g), scales_g, w_buf, n0, cur,
+              cur, k, block_n, block_k, num_kb);
+        }
+        st = check_kernel_launch("fp8_qpn8_dequant_kn_slice_kernel(grouped2)");
+        if (st != ONECAT_OK) {
+          return st;
+        }
+        // Direct-strided store into `out_base[:, g*half_n + n0 : +cur]` (`ldc = n`).
+        st = cublaslt_nn_f16_f32acc(sess, dev_id, cur, m, k, 1.0f, w_buf, cur,
+                                    in_g, k, out_g + n0, n, cu_stream);
+        if (st != ONECAT_OK) {
+          return st;
+        }
+      } else {
+        const dim3 grid(static_cast<unsigned>(ceil_div(groups_k16, 4)),
+                        static_cast<unsigned>(ceil_div(cur, 32)), 1u);
+        fp8_qpn8_dequant_slice_kernel<<<grid, 128, 0, cu_stream>>>(
+            reinterpret_cast<const uint4*>(codes_g), scales_g, w_buf, n0, cur,
+            k, block_n, block_k, num_kb);
+        st = check_kernel_launch("fp8_qpn8_dequant_slice_kernel(grouped2)");
+        if (st != ONECAT_OK) {
+          return st;
+        }
+        st = gemm_fp16_tn_fp32acc(sess, cublas, dev_id, m, cur, k, 1.0f, 0.0f,
+                                  in_g, w_buf, out_g + n0, n, false, false,
+                                  "onecat_gemm_fp8_grouped2 prefill",
+                                  cu_stream);
+        if (st != ONECAT_OK) {
+          return st;
+        }
+      }
+    }
+  }
+  return ONECAT_OK;
+}
+
+}  // namespace onecat::sm70::fp8_detail

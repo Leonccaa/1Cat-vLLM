@@ -21,7 +21,7 @@ use crate::engine::host_state_slab::HostStateSlab;
 use super::RankCacheEvictor;
 use super::adaptive_verify::{engram_pre_graph_key, verify_capture_shapes, verify_graph_key};
 use super::stage_worker::{PinnedI32Buf, StageRankInit, StageSamplerBufs};
-use super::wire::VERIFY_BATCH_BUCKETS;
+use super::wire::{StageReadyReport, VERIFY_BATCH_BUCKETS};
 
 /// Resolves a DSpark5 sidecar pack directory, accepting flat (`dir/rank0.1cw`) as well as
 /// nested `stage0/` (`dir/stage0/rank0.1cw`) and paired `dsv41_dspark/` layouts (#2016).
@@ -437,6 +437,56 @@ pub(super) fn stage_rank_init(
         pd_kv_view,
     };
     Ok((runner, graph_cache, sampler_bufs, state_slab, report))
+}
+
+/// Aggregates per-rank [`StageRankInit`] reports into a single stage-level [`StageReadyReport`].
+pub(super) fn build_stage_ready_report(
+    reports: &[StageRankInit],
+    max_concurrency: usize,
+    boot_s: f64,
+) -> StageReadyReport {
+    StageReadyReport {
+        usable_kv_blocks: reports
+            .iter()
+            .map(|r| r.usable_kv_blocks)
+            .min()
+            .unwrap_or(16),
+        usable_gdn_slots: reports
+            .iter()
+            .map(|r| r.usable_gdn_slots)
+            .min()
+            .unwrap_or(max_concurrency),
+        num_prefix_slots: reports
+            .iter()
+            .map(|r| r.num_prefix_slots)
+            .min()
+            .unwrap_or(0),
+        l2_state_slots: reports.iter().map(|r| r.l2_state_slots).min().unwrap_or(0),
+        graph_max_kv_len: reports
+            .iter()
+            .map(|r| r.graph_max_kv_len)
+            .min()
+            .unwrap_or(16384),
+        captured_buckets: reports[0].captured_buckets.clone(),
+        captured_verify_buckets: reports[0].captured_verify_buckets.clone(),
+        captured_verify_shapes: reports[0].captured_verify_shapes.clone(),
+        has_dspark: reports.iter().all(|r| r.has_dspark),
+        boot_s,
+        pread_h2d_s: reports
+            .iter()
+            .map(|r| r.timings.pread_h2d_s)
+            .fold(0.0, f64::max),
+        broadcast_s: reports
+            .iter()
+            .map(|r| r.timings.broadcast_s)
+            .fold(0.0, f64::max),
+        repack_s: reports
+            .iter()
+            .map(|r| r.timings.repack_s)
+            .fold(0.0, f64::max),
+        graph_s: reports.iter().map(|r| r.graph_s).fold(0.0, f64::max),
+        total_file_bytes: reports.iter().map(|r| r.timings.file_bytes_read).sum(),
+    }
 }
 
 #[cfg(test)]

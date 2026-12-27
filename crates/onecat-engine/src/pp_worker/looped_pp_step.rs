@@ -23,6 +23,7 @@ use crate::engine::host_state_slab::HostStateSlab;
 
 use super::RankCacheEvictor;
 use super::adaptive_verify::{verify_capture_shapes, verify_graph_key};
+use super::ib_gate::PpIbSendGateShared;
 use super::ib_ring::PpIbRecvShared;
 use super::looped_pp_async::LoopedRecvPlanBus;
 use super::stage_step::execute_pp_rank_step;
@@ -115,6 +116,7 @@ pub(super) fn execute_pp_stage_runner_step(
     step_seq: u64,
     async_recv_gen: Option<u64>,
     ib_recv_shared: Option<&PpIbRecvShared>,
+    ib_send_gate: Option<&PpIbSendGateShared>,
     looped_recv_bus: Option<&LoopedRecvPlanBus>,
     frame: &Arc<PpWireFrame>,
     vocab_size: i32,
@@ -140,6 +142,7 @@ pub(super) fn execute_pp_stage_runner_step(
             step_seq,
             async_recv_gen,
             ib_recv_shared,
+            ib_send_gate,
             frame,
             vocab_size,
             stream,

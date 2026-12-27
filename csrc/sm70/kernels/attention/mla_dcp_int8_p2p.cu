@@ -6,6 +6,7 @@
 
 #include "mla_dcp_int8_common.cuh"
 #include "mla_dcp_p2p_ll_fused.cuh"
+#include "mla_dcp_prefill_h64.cuh"
 
 namespace {
 
@@ -894,6 +895,11 @@ OnecatStatus launch_mla_dcp_fused64_local(
     return onecat::detail::check_cuda(cudaGetLastError(),
                                       "onecat_attn_mla_dcp_int8(fused32)");
   }
+  if (desc->local_q_heads == 16 && dcp_size == 4 && desc->head_dim == 512 &&
+      desc->num_tokens >= 64) {
+    return launch_mla_dcp_prefill_h32_2cta<false>(desc, empty_peers, dev_bit,
+                                                  cu_stream);
+  }
   mla_ensure_max_smem(mla_dcp_int8_fused64_hmma_kernel<false, false, 16>,
                       smem_mask_f64, dev_bit, kDynSmem64);
   mla_dcp_int8_fused64_hmma_kernel<false, false, 16>
@@ -958,6 +964,7 @@ OnecatStatus onecat_attn_mla_dcp_int8_p2p(
                           smem_mask_p2p_sk_h8, dev_bit, kDynSmem32);
       mla_ensure_max_smem(mla_h8_1grp_sota_kernel, smem_mask_h8_sota, dev_bit,
                           kDynSmemH8);
+      onecat::mla_detail::preload_mla_dcp_prefill_h32_2cta_smem(dev_bit);
       onecat::mla_detail::preload_mla_dcp_hmma_p2p_smem(target_dev);
       onecat::mla_detail::preload_mla_dcp_ll_fused();
       const void* q_arr[onecat::comm::kMaxP2PRanks] = {};
@@ -1011,6 +1018,9 @@ OnecatStatus onecat_attn_mla_dcp_int8_p2p(
                         smem_mask_p2p, dev_bit, kDynSmem64);
     mla_ensure_max_smem(mla_dcp_int8_fused64_hmma_kernel<true, true, 16>,
                         smem_mask_p2p_sk, dev_bit, kDynSmem64);
+    if (desc->num_tokens >= 64) {
+      onecat::mla_detail::preload_mla_dcp_prefill_h32_2cta_smem(dev_bit);
+    }
   }
 
   const void* q_arr[onecat::comm::kMaxP2PRanks] = {};
@@ -1138,6 +1148,17 @@ OnecatStatus onecat_attn_mla_dcp_int8_p2p(
     }
   }
 
+  // Single-kernel persistent Push-Ring prefill fast path (LocalH=16, M>=256):
+  // fuses pre/post 4-GPU barriers and eliminates NVLink PULL+PUSH contention.
+  if (!is_h8 && num_splits == 1 &&
+      desc->num_tokens >= onecat::mla_detail::kPrefillH32PushRingMinTokens) {
+    bool ring_launched = false;
+    OnecatStatus ring_st =
+        onecat::mla_detail::try_launch_mla_dcp_prefill_h32_push_ring(
+            comm, desc, peers, target_dev, dev_bit, cu_stream, &ring_launched);
+    if (ring_launched) return ring_st;
+  }
+
   OnecatStatus st = onecat::comm::p2p_barrier(comm, stream);
   if (st != ONECAT_OK) return st;
 
@@ -1213,6 +1234,13 @@ OnecatStatus onecat_attn_mla_dcp_int8_p2p(
               desc->window_size, desc->win_ring_len, desc->topk, 4, 3, 2,
               desc->dcp_rank, desc->virtual_dummy_block, desc->phys_dummy_block,
               desc->softmax_scale, 1);
+      st = onecat::detail::check_cuda(cudaGetLastError(),
+                                      "onecat_attn_mla_dcp_int8_p2p");
+      if (st != ONECAT_OK) return st;
+    } else if (desc->num_tokens >= 64) {
+      st = onecat::mla_detail::launch_mla_dcp_prefill_h32_2cta<true>(
+          desc, peers, dev_bit, cu_stream);
+      if (st != ONECAT_OK) return st;
     } else {
       mla_dcp_int8_fused64_hmma_kernel<true, false, 16>
           <<<static_cast<unsigned int>(desc->num_tokens), 512, kDynSmem64,
@@ -1228,10 +1256,10 @@ OnecatStatus onecat_attn_mla_dcp_int8_p2p(
               desc->window_size, desc->win_ring_len, desc->topk, 4, 3, 2,
               desc->dcp_rank, desc->virtual_dummy_block, desc->phys_dummy_block,
               desc->softmax_scale, 1);
+      st = onecat::detail::check_cuda(cudaGetLastError(),
+                                      "onecat_attn_mla_dcp_int8_p2p");
+      if (st != ONECAT_OK) return st;
     }
-    st = onecat::detail::check_cuda(cudaGetLastError(),
-                                    "onecat_attn_mla_dcp_int8_p2p");
-    if (st != ONECAT_OK) return st;
   }
   return onecat::comm::p2p_barrier(comm, stream);
 }

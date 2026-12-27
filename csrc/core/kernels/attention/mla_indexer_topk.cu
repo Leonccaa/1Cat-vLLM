@@ -1055,14 +1055,46 @@ OnecatStatus onecat_attn_mla_index_topk_local(
           cudaGetLastError(), "onecat_attn_mla_index_topk_local(mcta)");
     }
   }
-  if (desc->num_rows > 32 && !mode_b && desc->elem_group_size == 1 && desc->topk <= 2048 && mcta_vec_ok) {
+  const int32_t pf_per_blk = (desc->elem_group_size == 8)
+                                 ? std::max<int32_t>(1, desc->page_size_comp >> 3)
+                                 : desc->page_size_comp;
+  const bool pf_per_blk_pow2 =
+      (pf_per_blk > 0) && ((pf_per_blk & (pf_per_blk - 1)) == 0);
+  if (desc->num_rows > 32 && !mode_b &&
+      (desc->elem_group_size == 1 || desc->elem_group_size == 8) &&
+      desc->topk <= 2048 && mcta_vec_ok && pf_per_blk_pow2) {
     auto launch_pf = [&](auto fn, unsigned int nth) {
       fn<<<static_cast<unsigned int>(desc->num_rows), nth, 0, cu_stream>>>(
-          static_cast<const __half*>(desc->scores_fp16), desc->token_to_seq, desc->positions, desc->owned_lb, desc->owned_counts,
-          desc->out_topk_i32, desc->out_pairs_u64, desc->score_stride, desc->max_owned_blocks, desc->page_size_comp, desc->ratio, desc->topk);
+          static_cast<const __half*>(desc->scores_fp16), desc->token_to_seq,
+          desc->positions, desc->owned_lb, desc->owned_counts,
+          desc->out_topk_i32, desc->out_pairs_u64, desc->score_stride,
+          desc->max_owned_blocks, desc->page_size_comp, desc->ratio,
+          desc->elem_group_size, desc->topk);
     };
-    if (desc->num_rows > 80 || desc->score_stride <= 4096) launch_pf(mla_index_topk_local_pf512_kernel, 512u);
-    else launch_pf(mla_index_topk_local_pf1024_kernel, 1024u);
+    const int64_t pf_max_scan = std::min<int64_t>(
+        desc->score_stride,
+        static_cast<int64_t>(desc->max_owned_blocks) * pf_per_blk);
+    if (desc->num_rows <= 80 && desc->score_stride > 4096) {
+      launch_pf(mla_index_topk_local_pf1024_kernel, 1024u);
+    } else if (desc->topk <= 512) {
+      if (pf_max_scan <= 20480) {
+        launch_pf(mla_index_topk_local_pf512_k512_r5_kernel, 512u);
+      } else {
+        launch_pf(mla_index_topk_local_pf512_k512_r8_kernel, 512u);
+      }
+    } else if (pf_max_scan <= 4096) {
+      launch_pf(mla_index_topk_local_pf256_k2048_r2_kernel, 256u);
+    } else {
+      launch_pf(mla_index_topk_local_pf512_kernel, 512u);
+    }
+  } else if (desc->num_rows > 32 && mode_b && desc->elem_group_size == 1 &&
+             desc->topk <= 2048 && mcta_vec_ok) {
+    mla_index_topk_local_pf512_mode_b_kernel<<<
+        static_cast<unsigned int>(desc->num_rows), 512u, 0, cu_stream>>>(
+        static_cast<const __half*>(desc->scores_fp16), desc->token_to_seq,
+        desc->positions, desc->cand_blocks, desc->out_topk_i32,
+        desc->out_pairs_u64, desc->score_stride, desc->ratio,
+        desc->num_cand_blocks, desc->topk);
   } else {
     mla_index_topk_local_reg_kernel<<<static_cast<unsigned int>(desc->num_rows), 1024u, 0, cu_stream>>>(
         static_cast<const __half*>(desc->scores_fp16), desc->token_to_seq, desc->positions, desc->owned_lb, desc->owned_counts,
@@ -1133,14 +1165,30 @@ OnecatStatus onecat_attn_mla_index_topk_merge(
   cudaStream_t cu_stream = onecat::detail::unwrap_stream(stream);
   const int64_t total_in = static_cast<int64_t>(desc->dcp_size) * desc->topk;
   const unsigned int nrows = static_cast<unsigned int>(desc->num_rows);
-  if (desc->sort_ascending == 0 && desc->num_rows > 32 && desc->num_rows <= 4096 &&
-      total_in <= 8192 && desc->topk <= 2048 && (desc->topk & 1) == 0 &&
+  if (desc->num_rows > 32 && desc->num_rows <= 4096 && total_in <= 8192 &&
+      desc->topk <= 2048 && (desc->topk & 1) == 0 &&
       (reinterpret_cast<uintptr_t>(desc->gathered_pairs_u64) & 15u) == 0u) {
-    mla_index_topk_merge_pf512_unsorted_kernel<<<nrows, 512u, 0, cu_stream>>>(
-        desc->gathered_pairs_u64, desc->out_topk_i32, desc->num_rows,
-        desc->dcp_size, desc->topk);
-    return onecat::detail::check_cuda(cudaGetLastError(),
-                                      "onecat_attn_mla_index_topk_merge(pf512)");
+    if (total_in <= 2048 && desc->topk <= 512 && desc->sort_ascending != 0) {
+      mla_index_topk_merge_pf128_kernel<true><<<nrows, 128u, 0, cu_stream>>>(
+          desc->gathered_pairs_u64, desc->out_topk_i32, desc->num_rows,
+          desc->dcp_size, desc->topk);
+    } else if (total_in <= 2048) {
+      auto fn = (desc->sort_ascending != 0)
+                    ? mla_index_topk_merge_pf512_kernel<true, 2, 2>
+                    : mla_index_topk_merge_pf512_kernel<false, 2, 2>;
+      fn<<<nrows, 512u, 0, cu_stream>>>(desc->gathered_pairs_u64,
+                                        desc->out_topk_i32, desc->num_rows,
+                                        desc->dcp_size, desc->topk);
+    } else {
+      auto fn = (desc->sort_ascending != 0)
+                    ? mla_index_topk_merge_pf512_kernel<true, 8, 4>
+                    : mla_index_topk_merge_pf512_kernel<false, 8, 4>;
+      fn<<<nrows, 512u, 0, cu_stream>>>(desc->gathered_pairs_u64,
+                                        desc->out_topk_i32, desc->num_rows,
+                                        desc->dcp_size, desc->topk);
+    }
+    return onecat::detail::check_cuda(
+        cudaGetLastError(), "onecat_attn_mla_index_topk_merge(pf)");
   }
   if (desc->num_rows <= 4096 && total_in <= 8192 &&
       (desc->sort_ascending == 0 || desc->topk <= 2048)) {

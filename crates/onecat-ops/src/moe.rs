@@ -319,6 +319,19 @@ pub fn moe_mxfp4_qpn_forward_overlap_fp32(
 }
 
 #[inline]
+pub fn moe_mxfp4_qpn_forward_overlap_ar_fp32(
+    sess: &Session,
+    comm: &crate::Comm,
+    desc: &OnecatMoeMxfp4ForwardDesc,
+    stream: OnecatStream,
+) -> Result<()> {
+    check(unsafe {
+        ffi::onecat_moe_mxfp4_qpn_forward_overlap_ar_fp32(sess.raw(), comm.raw(), desc, stream)
+    })?;
+    Ok(())
+}
+
+#[inline]
 pub fn moe_mxfp4_qpn_forward_sg4_planned_fp32(
     sess: &Session,
     desc: &OnecatMoeMxfp4ForwardDesc,

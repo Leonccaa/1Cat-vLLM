@@ -53,6 +53,7 @@ fn log_pp_prof(
 use crate::engine::host_state_slab::HostStateSlab;
 
 use super::adaptive_verify::{engram_pre_graph_key, resolve_step_graph_and_xfer, verify_graph_key};
+use super::ib_gate::{PpIbSendGateShared, should_gate_prefill_ib};
 use super::ib_ring::PpIbRecvShared;
 use super::stage_lockstep::prepare_pp_step_maybe_vision_lockstep;
 use super::stage_step_spec::{
@@ -83,6 +84,7 @@ pub(super) fn execute_pp_rank_step(
     step_seq: u64,
     async_recv_gen: Option<u64>,
     ib_recv_shared: Option<&PpIbRecvShared>,
+    ib_send_gate: Option<&PpIbSendGateShared>,
     frame: &PpWireFrame,
     vocab_size: i32,
     stream: OnecatStream,
@@ -354,17 +356,26 @@ pub(super) fn execute_pp_rank_step(
     //    `d_pp_send_ring[2]` (Stages `0..PP-2`) OR sampling + DSpark5 (last stage).
     if !runner.is_last_stage() {
         let mut used_send_ring = false;
+        let send_nbytes = if rank == 0 {
+            runner.pp_send_nbytes(xfer_tokens)
+        } else {
+            0
+        };
+        let gate_send = should_gate_prefill_ib(send_nbytes);
         if rank == 0 {
             let send_stream = pp_send_stream.ok_or_else(|| {
                 anyhow::anyhow!("rank 0 missing dedicated pp_send_stream on non-last PP stage")
             })?;
-            if is_async_xfer && runner.pp_send_nbytes(xfer_tokens) > 0 {
+            if is_async_xfer && send_nbytes > 0 {
                 let (slot, wait_prev) = async_state.ring_tracker.next_send_slot();
                 if wait_prev {
                     stream_wait_event(stream, &async_state.ev_send_done[slot])?;
                 }
                 if runner.pp_stage_graph_to_send_slot(slot, xfer_tokens, stream)? {
                     async_state.ev_compute_done[slot].record(stream)?;
+                    if gate_send && let Some(gate) = ib_send_gate {
+                        gate.notify_when_ready(slot, step_seq, stream)?;
+                    }
                     stream_wait_event(send_stream, &async_state.ev_compute_done[slot])?;
                     runner.pp_send_ib_rank0_slot(slot, xfer_tokens, send_stream)?;
                     async_state.ev_send_done[slot].record(send_stream)?;
@@ -373,6 +384,9 @@ pub(super) fn execute_pp_rank_step(
             }
             if !used_send_ring {
                 async_state.ev_compute_done[0].record(stream)?;
+                if gate_send && let Some(gate) = ib_send_gate {
+                    gate.notify_when_ready(0, step_seq, stream)?;
+                }
                 stream_wait_event(send_stream, &async_state.ev_compute_done[0])?;
                 runner.pp_send_after_forward(xfer_tokens, send_stream)?;
             }
@@ -385,9 +399,7 @@ pub(super) fn execute_pp_rank_step(
         if !step.save_state_copies.is_empty() {
             runner.save_gdn_states(&step.save_state_copies, stream)?;
         }
-        if !is_async_xfer
-            || (rank == 0 && !used_send_ring && runner.pp_send_nbytes(xfer_tokens) > 0)
-        {
+        if !is_async_xfer || (rank == 0 && !used_send_ring && send_nbytes > 0) {
             // Eager prefill/decode/verify: drain both streams to bound cross-stage latency cleanly.
             if rank == 0
                 && let Some(send_stream) = pp_send_stream

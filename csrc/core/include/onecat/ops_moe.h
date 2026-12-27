@@ -244,6 +244,10 @@ OnecatStatus onecat_moe_mxfp4_qpn_forward_overlap_fp32(
     OnecatSession sess, const OnecatMoeMxfp4ForwardDesc* desc,
     OnecatStream stream);
 
+OnecatStatus onecat_moe_mxfp4_qpn_forward_overlap_ar_fp32(
+    OnecatSession sess, OnecatComm comm, const OnecatMoeMxfp4ForwardDesc* desc,
+    OnecatStream stream);
+
 OnecatStatus onecat_moe_mxfp4_qpn_forward_sg4_planned_fp32(
     OnecatSession sess, const OnecatMoeMxfp4ForwardDesc* desc,
     const int32_t* pre_perm, const int32_t* pre_gids, const int32_t* pre_goff,

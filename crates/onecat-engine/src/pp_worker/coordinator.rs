@@ -3,7 +3,7 @@
 // 1Cat-vLLM 2.0.0 — Stage 0 Pipeline-Parallel Coordinator Client & Cluster Handshake.
 
 use std::collections::VecDeque;
-use std::net::{TcpListener, TcpStream};
+use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -20,6 +20,7 @@ use crate::engine::StartupBreakdown;
 use super::adaptive_verify::{AdaptiveVerifyController, STAGING_BLOCKS_PER_SLOT, SpecSlotState};
 use super::block_table_sync::SlotBlockTableSync;
 use super::frame_maintenance::FrameMaintenance;
+use super::ib_gate::{PpGateInit, encode_gate_addr};
 use super::pd_ctrl::PdClusterTransport;
 use super::radix_sync::DistributedRadixTracker;
 use super::stage_worker::LocalPpStagePool;
@@ -136,7 +137,9 @@ impl PpCoordinator {
             link_uids.push(uid);
         }
 
+        let uses_looped_pp = model_cfg.family.uses_looped_pp();
         let mut peers: Vec<Option<TcpStream>> = (0..pp_size).map(|_| None).collect();
+        let mut peer_gate_addrs: Vec<Option<SocketAddr>> = vec![None; pp_size];
         let mut connected = 0usize;
         while connected < pp_size - 1 {
             let (mut sock, addr) = listener.accept()?;
@@ -151,6 +154,13 @@ impl PpCoordinator {
             let peer_stage = r.u32()? as usize;
             let peer_tp = r.u32()? as usize;
             let peer_pp = r.u32()? as usize;
+            let peer_gate_port = if r.remaining() >= 4 {
+                u16::try_from(r.u32()?).with_context(|| {
+                    format!("invalid PP IB gate port from stage {peer_stage} ({addr})")
+                })?
+            } else {
+                0
+            };
             if peer_stage == 0 || peer_stage >= pp_size || peer_pp != pp_size {
                 bail!(
                     "invalid PP peer hello from {addr}: stage={peer_stage} pp={peer_pp} (expected 1..{} / {})",
@@ -167,7 +177,10 @@ impl PpCoordinator {
             if peers[peer_stage].is_some() {
                 bail!("duplicate connection for PP stage {peer_stage} from {addr}");
             }
-            info!(peer_stage, %addr, "PP stage connected");
+            if !uses_looped_pp && peer_gate_port != 0 {
+                peer_gate_addrs[peer_stage] = Some(SocketAddr::new(addr.ip(), peer_gate_port));
+            }
+            info!(peer_stage, %addr, peer_gate_port, "PP stage connected");
             peers[peer_stage] = Some(sock);
             connected += 1;
         }
@@ -180,14 +193,27 @@ impl PpCoordinator {
             peer_streams.push(sock);
         }
 
-        // Broadcast the per-link 2-rank IB NCCL unique IDs (`pp_size - 1` links) immediately.
-        for sock in &mut peer_streams {
-            write_frame(sock, TAG_NCCL_INIT, &link_uids_wire)?;
+        // Broadcast per-link IB NCCL unique IDs + optional downstream send-gate address.
+        for (idx, sock) in peer_streams.iter_mut().enumerate() {
+            let stage_id = idx + 1;
+            if let Some(gate_addr) = peer_gate_addrs.get(stage_id + 1).copied().flatten() {
+                let mut payload = Vec::with_capacity(link_uids_wire.len() + 20);
+                payload.extend_from_slice(&link_uids_wire);
+                encode_gate_addr(gate_addr, &mut payload);
+                write_frame(sock, TAG_NCCL_INIT, &payload)?;
+            } else {
+                write_frame(sock, TAG_NCCL_INIT, &link_uids_wire)?;
+            }
         }
 
         // Start Stage 0's local TP4 pool (runs per-link IB NCCL init + .1cw load + CUDA Graph
         // capture in parallel with Stages 1..PP-1!).
-        let stage0_pool = LocalPpStagePool::start(config, model_cfg, plan, &link_uids, t_boot)?;
+        let stage0_gate = PpGateInit {
+            recv_listener: None,
+            next_stage_addr: peer_gate_addrs.get(1).copied().flatten(),
+        };
+        let stage0_pool =
+            LocalPpStagePool::start(config, model_cfg, plan, &link_uids, stage0_gate, t_boot)?;
 
         // Collect StageReadyReport from Stages 1..PP-1.
         let mut all_reports = vec![stage0_pool.report.clone()];
@@ -385,7 +411,7 @@ impl PpCoordinator {
                 captured_verify_shapes,
                 dspark_enabled,
                 spec_dynamic,
-                uses_looped_pp: model_cfg.family.uses_looped_pp(),
+                uses_looped_pp,
                 loop_b_pending: false,
                 adaptive_verify: AdaptiveVerifyController::default(),
                 staging_base,

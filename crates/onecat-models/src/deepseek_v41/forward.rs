@@ -206,6 +206,10 @@ impl DeepseekV41Rank {
             (num_tokens as usize) * (self.hc_count as usize) * (self.hidden_size as usize) * 4;
         let pre_bytes = (num_tokens as usize) * 4 * 4;
 
+        let num_layers = self.layers.len();
+        let end_clamped = end_li.min(num_layers);
+        let mut attn_mhc_precomputed = false;
+        let mut egress_hidden_packed = false;
         // 1. Stage ingress: Stage 0 embeds into FP32 4-stream mHC + pre=[1,0,0,0];
         //    Stages > 0 unpack upstream PP transfer + ingest mirrored KV/index rows.
         if do_ingress {
@@ -241,24 +245,26 @@ impl DeepseekV41Rank {
                     stream,
                 )?;
             } else {
-                self.unpack_pp_ingress(
+                let fuse_l0 = start_li == 0
+                    && end_clamped > 0
+                    && self.layers[0].engram.is_none()
+                    && !(37..=39).contains(&self.layers[0].global_id);
+                attn_mhc_precomputed = self.unpack_pp_ingress(
                     comm,
                     num_tokens,
                     max_blocks_per_seq,
                     hidden_fp32_bytes,
                     pre_bytes,
+                    fuse_l0,
                     stream,
                 )?;
             }
         }
 
         // `d_pre_a` holds the delayed pre-mix entering each layer (initially [1,0,0,0] or received).
-        let mut attn_mhc_precomputed = false;
         let mut final_collapsed = false;
         let mut precompact_valid_ratio = -1i32;
         let mut mode_a_compacted = false;
-        let num_layers = self.layers.len();
-        let end_clamped = end_li.min(num_layers);
         for li in start_li..end_clamped {
             let layer = &self.layers[li];
             if pacer.before_layer(li)? {
@@ -415,20 +421,15 @@ impl DeepseekV41Rank {
                 )?;
                 attn_mhc_precomputed = false;
             } else {
-                ops_mhc::hc_expand_fp32(
-                    &OnecatHcCollapseExpandDesc {
-                        block_out: self.d_block_out_fp32.as_ptr(),
-                        hidden_inout_fp32: DeviceMutPtr::from_buf(&self.d_hidden_fp32)
-                            .as_typed_mut_ptr::<f32>(),
-                        post_fp32: DevicePtr::from_buf(&self.d_post_fp32).as_typed_ptr::<f32>(),
-                        comb_fp32: DevicePtr::from_buf(&self.d_comb_fp32).as_typed_ptr::<f32>(),
-                        num_tokens,
-                        hidden_size: self.hidden_size,
-                        block_out_fp32: true,
-                        ..Default::default()
-                    },
-                    stream,
-                )?;
+                let pp_exit = !self.is_last_stage()
+                    && do_egress
+                    && li + 1 == end_clamped
+                    && end_clamped == num_layers
+                    && self.pp_size > 1
+                    && self.hc_count == 4
+                    && !self.d_pp_send.is_empty();
+                egress_hidden_packed =
+                    self.finish_layer_expand_or_pp_pack(num_tokens, pp_exit, stream)?;
                 attn_mhc_precomputed = false;
             }
             pacer.after_layer(li, stream)?;
@@ -447,7 +448,13 @@ impl DeepseekV41Rank {
 
         // 2. Stage egress: non-last PP stage packs boundary payload into `d_pp_send` (rank 0 sends).
         if !self.is_last_stage() {
-            self.pack_pp_egress(num_tokens, hidden_fp32_bytes, pre_bytes, stream)?;
+            self.pack_pp_egress(
+                num_tokens,
+                hidden_fp32_bytes,
+                pre_bytes,
+                egress_hidden_packed,
+                stream,
+            )?;
             return Ok(ForwardOutcome::Completed(ptr::null()));
         }
 

@@ -677,3 +677,65 @@ pub fn comm_1stage_push_rms_norm_f32_in(
     check(unsafe { ffi::onecat_comm_1stage_push_rms_norm_f32_in(comm.raw(), desc, stream) })?;
     Ok(())
 }
+
+#[derive(Clone, Copy)]
+pub struct P2pMoeRouteSumAllReduceArgs {
+    pub down_slots_fp16: DevicePtr,
+    pub inv_perm: DevicePtr,
+    pub shared_out_fp16: DevicePtr,
+    pub out_fp32: DeviceMutPtr,
+    pub num_tokens: i32,
+    pub hidden_size: i32,
+    pub top_k: i32,
+}
+
+#[inline]
+pub fn p2p_moe_route_sum_allreduce_fp32(
+    comm: &Comm,
+    args: &P2pMoeRouteSumAllReduceArgs,
+    stream: OnecatStream,
+) -> Result<()> {
+    check(unsafe {
+        ffi::onecat_comm_p2p_moe_route_sum_allreduce_fp32(
+            comm.raw(),
+            args.down_slots_fp16.as_ptr(),
+            args.inv_perm.as_typed_ptr::<i32>(),
+            args.shared_out_fp16.as_ptr(),
+            args.out_fp32.as_typed_mut_ptr::<f32>(),
+            args.num_tokens,
+            args.hidden_size,
+            args.top_k,
+            stream,
+        )
+    })?;
+    Ok(())
+}
+
+/// Attempts the fused TP4 NVLink MoE route-sum + FP32 AllReduce; returns `Ok(true)` if executed,
+/// `Ok(false)` on `ONECAT_ERR_UNSUPPORTED` (caller falls back to route-sum + `all_reduce`), or
+/// `Err` on failure.
+#[inline]
+pub fn try_p2p_moe_route_sum_allreduce_fp32(
+    comm: &Comm,
+    args: &P2pMoeRouteSumAllReduceArgs,
+    stream: OnecatStream,
+) -> Result<bool> {
+    let st = unsafe {
+        ffi::onecat_comm_p2p_moe_route_sum_allreduce_fp32(
+            comm.raw(),
+            args.down_slots_fp16.as_ptr(),
+            args.inv_perm.as_typed_ptr::<i32>(),
+            args.shared_out_fp16.as_ptr(),
+            args.out_fp32.as_typed_mut_ptr::<f32>(),
+            args.num_tokens,
+            args.hidden_size,
+            args.top_k,
+            stream,
+        )
+    };
+    if st == OnecatStatus::ONECAT_ERR_UNSUPPORTED {
+        return Ok(false);
+    }
+    check(st)?;
+    Ok(true)
+}

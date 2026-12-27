@@ -5,14 +5,20 @@
 use anyhow::{Result, bail};
 use onecat_ops::comm as ops_comm;
 use onecat_ops::mem as ops_mem;
+use onecat_ops::mhc as ops_mhc;
 use onecat_ops::mla as ops_mla;
 use onecat_ops::tensor as ops_tensor;
-use onecat_ops::{Comm, DeviceMutPtr, DevicePtr, OnecatPagedLatentInt8WriteDesc, OnecatStream};
+use onecat_ops::{
+    Comm, DeviceMutPtr, DevicePtr, OnecatHcCollapseExpandDesc, OnecatHcTransitionDesc,
+    OnecatPagedLatentInt8WriteDesc, OnecatStream,
+};
 
 use crate::blocks::require_comm;
 
 use super::DeepseekV41Rank;
-use super::types::{DSV41_CAND_TOPK_BLOCKS, PP_RING_SLOTS};
+use super::types::{
+    DSV41_CAND_TOPK_BLOCKS, DSV41_HC_EPS, DSV41_HC_SINKHORN_ITERS, DSV41_RMS_EPS, PP_RING_SLOTS,
+};
 
 /// Fail-closed stage boundary validation so a mis-packed or mis-rebalanced PP stage fails
 /// immediately with an actionable message instead of producing a corrupted PP ring topology.
@@ -319,6 +325,10 @@ impl DeepseekV41Rank {
     }
 
     /// Unpacks upstream PP boundary payload (`hidden_fp32`, `pre_a`, optional mirrored KV & topk).
+    /// When `allow_fuse_layer0_attn` holds on prefill (`M >= 64`, `H == 5120`, `hc == 4`), fuses
+    /// unpack + Layer 0 pre-attn mHC mixes + delayed-pre collapse RMSNorm into one pass and returns
+    /// `Ok(true)` so Layer 0 skips its unfused mHC prologue.
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn unpack_pp_ingress(
         &mut self,
         comm: Option<&Comm>,
@@ -326,32 +336,76 @@ impl DeepseekV41Rank {
         max_blocks_per_seq: i32,
         hidden_fp32_bytes: usize,
         pre_bytes: usize,
+        allow_fuse_layer0_attn: bool,
         stream: OnecatStream,
-    ) -> Result<()> {
+    ) -> Result<bool> {
         if !self.pp_external_io && self.pp_size > 1 {
             self.pp_recv_before_forward(comm, num_tokens, stream)?;
         }
+        let mut attn_mhc_precomputed = false;
         if !self.d_pp_recv.is_empty() {
             let mut off = 0usize;
             let num_hc_rows = num_tokens * self.hc_count;
             let hidden_fp16_bytes = (num_hc_rows as usize) * (self.hidden_size as usize) * 2;
             let hidden_scale_bytes = (num_hc_rows as usize) * 4;
-            ops_tensor::tensor_unpack_fp16_scaled_to_fp32(
-                DevicePtr::from_buf_offset(&self.d_pp_recv, off),
-                DevicePtr::from_buf_offset(&self.d_pp_recv, off + hidden_fp16_bytes),
-                DeviceMutPtr::from_buf(&self.d_hidden_fp32),
-                num_hc_rows,
-                self.hidden_size,
-                stream,
-            )?;
-            off += hidden_fp16_bytes + hidden_scale_bytes;
-            ops_mem::memcpy_d2d_async(
-                DeviceMutPtr::from_buf(&self.d_pre_a),
-                DevicePtr::from_buf_offset(&self.d_pp_recv, off),
-                pre_bytes,
-                stream,
-            )?;
-            off += pre_bytes;
+            let pre_off = hidden_fp16_bytes + hidden_scale_bytes;
+            let fuse_entry = allow_fuse_layer0_attn
+                && num_tokens >= 64
+                && self.hc_count == 4
+                && self.hidden_size == 5120
+                && !self.layers.is_empty();
+            if fuse_entry {
+                let layer0 = &self.layers[0];
+                ops_mhc::hc_unpack_mixes_collapse_norm_fp16(
+                    DevicePtr::from_buf_offset(&self.d_pp_recv, off),
+                    DevicePtr::from_buf_offset(&self.d_pp_recv, off + hidden_fp16_bytes),
+                    &OnecatHcTransitionDesc {
+                        hidden_inout_fp32: DeviceMutPtr::from_buf(&self.d_hidden_fp32)
+                            .as_typed_mut_ptr::<f32>(),
+                        collapse_pre_fp32: DevicePtr::from_buf_offset(&self.d_pp_recv, pre_off)
+                            .as_typed_ptr::<f32>(),
+                        collapse_norm_w_fp16: layer0.attn_norm.as_ptr(),
+                        collapse_out_fp16: self.d_block_in.as_mut_ptr(),
+                        next_fn_weight_fp16: layer0.hc_attn.fn_weight.as_ptr(),
+                        next_scale_fp32: layer0.hc_attn.scale.as_typed_ptr::<f32>(),
+                        next_base_fp32: layer0.hc_attn.base.as_typed_ptr::<f32>(),
+                        out_pre_fp32: DeviceMutPtr::from_buf(&self.d_pre_b)
+                            .as_typed_mut_ptr::<f32>(),
+                        out_post_fp32: DeviceMutPtr::from_buf(&self.d_post_fp32)
+                            .as_typed_mut_ptr::<f32>(),
+                        out_comb_fp32: DeviceMutPtr::from_buf(&self.d_comb_fp32)
+                            .as_typed_mut_ptr::<f32>(),
+                        ws_mixes_fp32: DeviceMutPtr::from_buf(&self.d_hc_mixes_ws)
+                            .as_typed_mut_ptr::<f32>(),
+                        num_tokens,
+                        hidden_size: self.hidden_size,
+                        norm_eps: DSV41_RMS_EPS,
+                        hc_eps: DSV41_HC_EPS,
+                        sinkhorn_iters: DSV41_HC_SINKHORN_ITERS,
+                        ..Default::default()
+                    },
+                    stream,
+                )?;
+                off = pre_off + pre_bytes;
+                attn_mhc_precomputed = true;
+            } else {
+                ops_tensor::tensor_unpack_fp16_scaled_to_fp32(
+                    DevicePtr::from_buf_offset(&self.d_pp_recv, off),
+                    DevicePtr::from_buf_offset(&self.d_pp_recv, off + hidden_fp16_bytes),
+                    DeviceMutPtr::from_buf(&self.d_hidden_fp32),
+                    num_hc_rows,
+                    self.hidden_size,
+                    stream,
+                )?;
+                off += hidden_fp16_bytes + hidden_scale_bytes;
+                ops_mem::memcpy_d2d_async(
+                    DeviceMutPtr::from_buf(&self.d_pre_a),
+                    DevicePtr::from_buf_offset(&self.d_pp_recv, off),
+                    pre_bytes,
+                    stream,
+                )?;
+                off += pre_bytes;
+            }
             if let Some((imp_layer, ratio, comp_slot, idx_slot)) = self.import_kv_source {
                 let kv_bytes = (num_tokens as usize) * 512 * 2;
                 let ik_bytes = (num_tokens as usize) * 128 * 2;
@@ -472,7 +526,57 @@ impl DeepseekV41Rank {
                 )?;
             }
         }
-        Ok(())
+        Ok(attn_mhc_precomputed)
+    }
+
+    /// Completes a layer's non-fused post-FFN mHC expand. At a non-last PP stage's final layer
+    /// egress (`pp_exit == true`, after TP AR has already finished), Rank 0 fuses expand + scaled
+    /// FP16 pack directly into `d_pp_send` (skipping HBM2 writeback to `d_hidden_fp32`), while
+    /// Ranks 1..TP-1 skip the dead expand completely because `d_hidden_fp32` is never read again.
+    pub(super) fn finish_layer_expand_or_pp_pack(
+        &self,
+        num_tokens: i32,
+        pp_exit: bool,
+        stream: OnecatStream,
+    ) -> Result<bool> {
+        if pp_exit {
+            if self.rank == 0 {
+                let num_hc_rows = num_tokens * self.hc_count;
+                let hidden_fp16_bytes = (num_hc_rows as usize) * (self.hidden_size as usize) * 2;
+                ops_mhc::hc_expand_pack_fp16_scaled(
+                    &OnecatHcCollapseExpandDesc {
+                        block_out: self.d_block_out_fp32.as_ptr(),
+                        hidden_fp32: DevicePtr::from_buf(&self.d_hidden_fp32).as_typed_ptr::<f32>(),
+                        post_fp32: DevicePtr::from_buf(&self.d_post_fp32).as_typed_ptr::<f32>(),
+                        comb_fp32: DevicePtr::from_buf(&self.d_comb_fp32).as_typed_ptr::<f32>(),
+                        num_tokens,
+                        hidden_size: self.hidden_size,
+                        block_out_fp32: true,
+                        ..Default::default()
+                    },
+                    DeviceMutPtr::from_buf(&self.d_pp_send),
+                    DeviceMutPtr::from_buf_offset(&self.d_pp_send, hidden_fp16_bytes),
+                    stream,
+                )?;
+                return Ok(true);
+            }
+            return Ok(false);
+        }
+        ops_mhc::hc_expand_fp32(
+            &OnecatHcCollapseExpandDesc {
+                block_out: self.d_block_out_fp32.as_ptr(),
+                hidden_inout_fp32: DeviceMutPtr::from_buf(&self.d_hidden_fp32)
+                    .as_typed_mut_ptr::<f32>(),
+                post_fp32: DevicePtr::from_buf(&self.d_post_fp32).as_typed_ptr::<f32>(),
+                comb_fp32: DevicePtr::from_buf(&self.d_comb_fp32).as_typed_ptr::<f32>(),
+                num_tokens,
+                hidden_size: self.hidden_size,
+                block_out_fp32: true,
+                ..Default::default()
+            },
+            stream,
+        )?;
+        Ok(false)
     }
 
     /// Packs this stage's egress payload into `d_pp_send` (rank 0) and sends if internal I/O.
@@ -481,6 +585,7 @@ impl DeepseekV41Rank {
         num_tokens: i32,
         _hidden_fp32_bytes: usize,
         pre_bytes: usize,
+        hidden_already_packed: bool,
         stream: OnecatStream,
     ) -> Result<()> {
         if !self.d_pp_send.is_empty() && self.rank == 0 {
@@ -488,14 +593,16 @@ impl DeepseekV41Rank {
             let num_hc_rows = num_tokens * self.hc_count;
             let hidden_fp16_bytes = (num_hc_rows as usize) * (self.hidden_size as usize) * 2;
             let hidden_scale_bytes = (num_hc_rows as usize) * 4;
-            ops_tensor::tensor_pack_fp32_to_fp16_scaled(
-                DevicePtr::from_buf(&self.d_hidden_fp32),
-                DeviceMutPtr::from_buf_offset(&self.d_pp_send, off),
-                DeviceMutPtr::from_buf_offset(&self.d_pp_send, off + hidden_fp16_bytes),
-                num_hc_rows,
-                self.hidden_size,
-                stream,
-            )?;
+            if !hidden_already_packed {
+                ops_tensor::tensor_pack_fp32_to_fp16_scaled(
+                    DevicePtr::from_buf(&self.d_hidden_fp32),
+                    DeviceMutPtr::from_buf_offset(&self.d_pp_send, off),
+                    DeviceMutPtr::from_buf_offset(&self.d_pp_send, off + hidden_fp16_bytes),
+                    num_hc_rows,
+                    self.hidden_size,
+                    stream,
+                )?;
+            }
             off += hidden_fp16_bytes + hidden_scale_bytes;
             ops_mem::memcpy_d2d_async(
                 DeviceMutPtr::from_buf_offset(&self.d_pp_send, off),

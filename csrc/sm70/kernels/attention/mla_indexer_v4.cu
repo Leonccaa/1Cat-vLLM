@@ -199,6 +199,7 @@ __global__ __launch_bounds__(1024, 1) void mla_dcp_compact_blocks_kernel(
 // ============================================================================
 #include "kernels/attention/mla_indexer_v4_p16.cuh"
 #include "kernels/attention/mla_indexer_prefill_p16.cuh"
+#include "kernels/attention/mla_indexer_mode_b_prefill.cuh"
 
 // 2. Mode A: Volta HMMA884 INT8 Full Local DCP Indexer Scorer (H=32, 8, or 4)
 //    48 KiB exact SMEM (2 CTAs/SM): XOR-swizzled bank-free `s_ks_u4` (32 KiB,
@@ -949,6 +950,67 @@ OnecatStatus onecat_attn_mla_index_score_int8_dcp(
   const int32_t dcp_shift = idx_dcp_pow2_shift(dcp_size);
 
   if (mode_b) {
+    const bool mode_b_align_ok =
+        desc->idx_heads == 32 && (desc->score_stride & 7) == 0 &&
+        ((reinterpret_cast<uintptr_t>(desc->out_scores_fp16) & 15u) == 0u) &&
+        ((reinterpret_cast<uintptr_t>(desc->q_idx_fp16) & 15u) == 0u) &&
+        (q_layout != 2 || dcp_size <= 1 ||
+         ((static_cast<int64_t>(desc->num_rows) * (32 / dcp_size) * 130) & 7) ==
+             0);
+    const bool mode_b_pf4_ok =
+        mode_b_align_ok && desc->num_rows >= 32 && desc->num_cand_blocks > 0 &&
+        desc->num_cand_blocks <= 2048 && dcp_size > 1 &&
+        ensure_mla_index_mode_b_pf4_h32(target_dev);
+    if (mode_b_pf4_ok) {
+      const dim3 grid_pf4(
+          1u, static_cast<unsigned int>(
+                  std::min<int32_t>((desc->num_rows + 3) / 4, 65535)));
+      mla_index_score_int8_mode_b_pf4_h32_kernel<<<
+          grid_pf4, 512u, kModeBPf4SmemBytes, cu_stream>>>(
+          static_cast<const __half*>(desc->q_idx_fp16),
+          static_cast<const int8_t*>(desc->k_idx_cache_i8),
+          desc->k_idx_scales_fp32, desc->q_weights_fp32, desc->block_table,
+          desc->token_to_seq, desc->positions, desc->cand_blocks,
+          static_cast<__half*>(desc->out_scores_fp16), desc->num_rows,
+          desc->page_size_comp, desc->max_blocks_per_seq, desc->ratio,
+          desc->score_stride, desc->num_cand_blocks, dcp_size, dcp_mask,
+          dcp_shift, desc->dcp_rank, desc->virtual_dummy_block,
+          desc->phys_dummy_block, q_layout);
+      return onecat::detail::check_cuda(
+          cudaGetLastError(),
+          "onecat_attn_mla_index_score_int8_dcp(mode_b_pf4)");
+    }
+    const bool mode_b_pf_ok = mode_b_align_ok && desc->num_rows >= 64;
+    if (mode_b_pf_ok) {
+      static std::atomic<uint32_t> mode_b_carve_mask{0u};
+      const uint32_t dbit =
+          (target_dev >= 0 && target_dev < 32) ? (1u << target_dev) : 0u;
+      if (dbit == 0u ||
+          (mode_b_carve_mask.load(std::memory_order_relaxed) & dbit) == 0u) {
+        carve_mla_index_mode_b_pf_h32();
+        if (dbit != 0u) {
+          mode_b_carve_mask.fetch_or(dbit, std::memory_order_relaxed);
+        }
+      }
+      const int32_t max_x =
+          std::max<int32_t>(1, (desc->num_cand_blocks + 15) / 16);
+      const int32_t target_x = (desc->num_rows >= 160) ? 1 : 2;
+      const dim3 grid_pf(
+          static_cast<unsigned int>(std::min<int32_t>(max_x, target_x)),
+          static_cast<unsigned int>(std::min<int32_t>(desc->num_rows, 65535)));
+      mla_index_score_int8_mode_b_pf_h32_kernel<<<grid_pf, 256, 0, cu_stream>>>(
+          static_cast<const __half*>(desc->q_idx_fp16),
+          static_cast<const int8_t*>(desc->k_idx_cache_i8),
+          desc->k_idx_scales_fp32, desc->q_weights_fp32, desc->block_table,
+          desc->token_to_seq, desc->positions, desc->cand_blocks,
+          static_cast<__half*>(desc->out_scores_fp16), desc->num_rows,
+          desc->page_size_comp, desc->max_blocks_per_seq, desc->ratio,
+          desc->score_stride, desc->num_cand_blocks, dcp_size, dcp_mask,
+          dcp_shift, desc->dcp_rank, desc->virtual_dummy_block,
+          desc->phys_dummy_block, q_layout);
+      return onecat::detail::check_cuda(
+          cudaGetLastError(), "onecat_attn_mla_index_score_int8_dcp(mode_b_pf)");
+    }
     const int32_t max_x = std::max<int32_t>(1, (desc->num_cand_blocks + 7) / 8);
     const int32_t target_x =
         (desc->num_rows >= 64)
@@ -1089,13 +1151,25 @@ OnecatStatus onecat_attn_mla_index_score_int8_dcp(
   };
   auto* bm_h = static_cast<__half*>(desc->out_blk_max_fp16);
   if (desc->idx_heads == 32) {
-    if (emit_bm) {
+    const bool pf_align_ok =
+        ((reinterpret_cast<uintptr_t>(desc->q_idx_fp16) & 15u) == 0u) &&
+        ((reinterpret_cast<uintptr_t>(desc->q_weights_fp32) & 15u) == 0u);
+    const bool pf_q_ok =
+        pf_align_ok &&
+        (q_layout == 0 || dcp_size <= 1 || (q_layout == 1 && dcp_size == 4));
+    const bool pf_p_ok = (desc->page_size_comp == 16) ||
+                         (desc->page_size_comp == 8 && !emit_bm);
+    const bool pf_shape_ok =
+        (desc->num_rows > 64) ||
+        (!emit_bm && desc->page_size_comp == 16 &&
+         (q_layout == 0 || dcp_size <= 1) && desc->num_rows > 32 &&
+         desc->num_rows > desc->num_seqs);
+    if (pf_q_ok && pf_p_ok && pf_shape_ok) {
+      launch_mla_index_prefill_p16_h32(desc, est_owned_tiles, dcp_size,
+                                       dcp_mask, dcp_shift, q_layout, emit_bm,
+                                       cu_stream);
+    } else if (emit_bm) {
       launch_a(mla_index_score_int8_mode_a_kernel<32, true>, bm_h);
-    } else if (desc->page_size_comp == 16 && (q_layout == 0 || dcp_size <= 1) &&
-               (desc->num_rows > 64 ||
-                (desc->num_rows > 32 && desc->num_rows > desc->num_seqs))) {
-      launch_mla_index_prefill_p16_h32(desc, est_owned_tiles, dcp_mask,
-                                       dcp_shift, cu_stream);
     } else if (desc->page_size_comp == 16 && (q_layout == 0 || dcp_size <= 1) &&
                desc->num_rows <= 64) {
       launch_mla_index_p16_h32(desc, grid, t_tile, est_owned_tiles, dcp_mask,

@@ -565,10 +565,12 @@ __global__ __launch_bounds__(256, 4) void p2p_allgather_direct4_kernel(
   const uint32_t gen = ld_global_cv_u32(tbl->local_gen) + 1u, slot = gen & 1u;
   const int p = static_cast<int>(threadIdx.x);
   if (p < 4 && p != self) {
-    const uint32_t base = static_cast<uint32_t>(blockIdx.x) * static_cast<uint32_t>(kMaxP2PRanks);
+    const uint32_t base =
+        static_cast<uint32_t>(blockIdx.x) * static_cast<uint32_t>(kMaxP2PRanks);
     st_release_sys_u32(&tbl->ready_flags[slot][p][base + self], gen);
     const uint32_t* mf = &tbl->ready_flags[slot][self][base + p];
-    for (uint32_t m = 0u; static_cast<int32_t>(ld_acquire_sys_u32(mf) - gen) < 0;) spin_miss(tbl, m);
+    for (uint32_t m = 0u; static_cast<int32_t>(ld_acquire_sys_u32(mf) - gen) < 0;)
+      spin_miss(tbl, m);
   }
   __syncthreads();
   const int rot = static_cast<int>(blockIdx.x) % 3;
@@ -581,14 +583,23 @@ __global__ __launch_bounds__(256, 4) void p2p_allgather_direct4_kernel(
   size_t i = tid;
   for (; i + stride < n16; i += stride * 2u) {
     const uint4 v0 = __ldcs(src_v + i), v1 = __ldcs(src_v + i + stride);
-    st_cg_v4_u32(b1 + i, v0); st_cg_v4_u32(b2 + i, v0); st_cg_v4_u32(b3 + i, v0);
-    st_cg_v4_u32(b1 + i + stride, v1); st_cg_v4_u32(b2 + i + stride, v1); st_cg_v4_u32(b3 + i + stride, v1);
-    if (copy_self) { st_cg_v4_u32(self_dst + i, v0); st_cg_v4_u32(self_dst + i + stride, v1); }
+    st_cg_v4_u32(b1 + i, v0);
+    st_cg_v4_u32(b2 + i, v0);
+    st_cg_v4_u32(b3 + i, v0);
+    st_cg_v4_u32(b1 + i + stride, v1);
+    st_cg_v4_u32(b2 + i + stride, v1);
+    st_cg_v4_u32(b3 + i + stride, v1);
+    if (copy_self) {
+      st_cs_v4_u32(self_dst + i, v0);
+      st_cs_v4_u32(self_dst + i + stride, v1);
+    }
   }
   for (; i < n16; i += stride) {
     const uint4 v = __ldcs(src_v + i);
-    st_cg_v4_u32(b1 + i, v); st_cg_v4_u32(b2 + i, v); st_cg_v4_u32(b3 + i, v);
-    if (copy_self) st_cg_v4_u32(self_dst + i, v);
+    st_cg_v4_u32(b1 + i, v);
+    st_cg_v4_u32(b2 + i, v);
+    st_cg_v4_u32(b3 + i, v);
+    if (copy_self) st_cs_v4_u32(self_dst + i, v);
   }
   p2p_block_barrier<4>(tbl, tbl->gather_flags[slot], self, 4, gen);
   p2p_commit_generation(tbl, gen);
@@ -804,17 +815,69 @@ OnecatStatus p2p_all_reduce(OnecatComm comm, const void* send_buf,
     return ONECAT_OK;
   }
 
-  if (dtype == ONECAT_DTYPE_FP16 && g.all_p2p && comm->has_nvlink_p2p && W == 4 &&
-      ptrs_vec16 && (count & 31u) == 0u && count >= 1048576u) {
-    constexpr size_t kMaxSliceU4 = ((kStageSlotBytes / sizeof(uint4)) - 2u) / 3u;
-    const size_t total_per_rank = count >> 5;
+  if (g.all_p2p && comm->has_nvlink_p2p && W == 4 && ptrs_vec16 &&
+      ((dtype == ONECAT_DTYPE_FP16 && (count & 31u) == 0u && count >= 1048576u) ||
+       (dtype == ONECAT_DTYPE_FP32 && (count & 15u) == 0u && count >= 524288u))) {
+    cudaStreamCaptureStatus cap_st = cudaStreamCaptureStatusNone;
+    const bool is_capturing =
+        (cudaStreamIsCapturing(cu_stream, &cap_st) == cudaSuccess &&
+         cap_st != cudaStreamCaptureStatusNone);
+    bool direct_out = false;
+    const void* p0[kMaxP2PRanks] = {};
+    void* p1[kMaxP2PRanks] = {};
+    void* p2[kMaxP2PRanks] = {};
+    // Distinct odd tag so AR direct-out entries never collide with broadcast
+    // (...01), MoE route-sum (...05), all_gather (even slice_bytes), or
+    // 16B-aligned device pointers (MLA/sandwich).
+    constexpr uintptr_t kArPipe4DirectTag = 0xA412E00000000003ULL;
+    if (!is_capturing &&
+        p2p_exchange_3ptrs_cached(
+            comm, reinterpret_cast<const void*>(kArPipe4DirectTag), recv_buf,
+            recv_buf, /*allow_barrier=*/true, p0, p1, p2) &&
+        p1[0] != nullptr && p1[1] != nullptr && p1[2] != nullptr &&
+        p1[3] != nullptr) {
+      direct_out = true;
+    }
+
+    constexpr size_t kMaxSliceU4 =
+        (((kStageSlotBytes / sizeof(uint4)) - 2u) / 3u) & ~size_t(7u);
+    const size_t total_per_rank =
+        (dtype == ONECAT_DTYPE_FP16) ? (count >> 5) : (count >> 4);
     size_t num_chunks = (total_per_rank + kMaxSliceU4 - 1u) / kMaxSliceU4;
-    if (total_per_rank >= 131072u && num_chunks < 2u) num_chunks = 2u;
-    const size_t step_u4 = std::min<size_t>(kMaxSliceU4, (total_per_rank + num_chunks - 1u) / num_chunks);
-    const int blocks = std::max<int>(1, std::min<int>(64, stream_sms * 3));
-    p2p_allreduce_rs_ag_fp16_pipe4_kernel<<<blocks, kThreadsPerBlock, 0, cu_stream>>>(
-        tbl, static_cast<const uint4*>(send_buf), static_cast<uint4*>(recv_buf),
-        total_per_rank, step_u4, self);
+    if (!direct_out && total_per_rank >= 131072u && num_chunks < 2u) {
+      num_chunks = 2u;
+    }
+    size_t step_u4 = (total_per_rank + num_chunks - 1u) / num_chunks;
+    if (num_chunks > 1u) {
+      step_u4 = std::min<size_t>(kMaxSliceU4, (step_u4 + 7u) & ~size_t(7u));
+    } else {
+      step_u4 = std::min<size_t>(kMaxSliceU4, step_u4);
+    }
+    const int blocks = direct_out
+                           ? std::max<int>(1, std::min<int>(64, stream_sms))
+                           : std::max<int>(
+                                 1, std::min<int>(kMaxBarrierBlocks,
+                                                  stream_sms * 3));
+    const auto* src_u4 = static_cast<const uint4*>(send_buf);
+    auto* dst_u4 = static_cast<uint4*>(recv_buf);
+    if (direct_out) {
+      auto* pd1 = static_cast<uint4*>(p1[(self + 1) & 3]);
+      auto* pd2 = static_cast<uint4*>(p1[(self + 2) & 3]);
+      auto* pd3 = static_cast<uint4*>(p1[(self + 3) & 3]);
+      if (dtype == ONECAT_DTYPE_FP16) {
+        p2p_allreduce_rs_ag_fp16_pipe4_direct_kernel<<<blocks, kThreadsPerBlock, 0, cu_stream>>>(
+            tbl, src_u4, dst_u4, pd1, pd2, pd3, total_per_rank, step_u4, self);
+      } else {
+        p2p_allreduce_rs_ag_fp32_pipe4_direct_kernel<<<blocks, kThreadsPerBlock, 0, cu_stream>>>(
+            tbl, src_u4, dst_u4, pd1, pd2, pd3, total_per_rank, step_u4, self);
+      }
+    } else if (dtype == ONECAT_DTYPE_FP16) {
+      p2p_allreduce_rs_ag_fp16_pipe4_kernel<<<blocks, kThreadsPerBlock, 0, cu_stream>>>(
+          tbl, src_u4, dst_u4, total_per_rank, step_u4, self);
+    } else {
+      p2p_allreduce_rs_ag_fp32_pipe4_kernel<<<blocks, kThreadsPerBlock, 0, cu_stream>>>(
+          tbl, src_u4, dst_u4, total_per_rank, step_u4, self);
+    }
     ONECAT_CUDA_CHECK(cudaGetLastError());
     return ONECAT_OK;
   }
@@ -909,7 +972,8 @@ OnecatStatus p2p_all_gather(OnecatComm comm, const void* send_buf,
       if (p2p_exchange_3ptrs_cached(comm, reinterpret_cast<const void*>(slice_bytes),
                                     recv_buf, recv_buf, !is_capturing, p0, p1, p2)) {
         const size_t so = static_cast<size_t>(self) * slice_bytes;
-        const int blocks = std::max<int>(1, std::min<int>(16, stream_sms));
+        const int target_blks = (slice_bytes >= (8u * 1024u * 1024u)) ? 32 : 16;
+        const int blocks = std::max<int>(1, std::min<int>(target_blks, stream_sms));
         auto* p1b = static_cast<uint8_t*>(p1[(self + 1) & 3]) + so;
         auto* p2b = static_cast<uint8_t*>(p1[(self + 2) & 3]) + so;
         auto* p3b = static_cast<uint8_t*>(p1[(self + 3) & 3]) + so;
@@ -991,6 +1055,14 @@ void preload_comm_allreduce_module(int world_size) {
     (void)cudaFuncGetAttributes(&attr, p2p_allgather_ll_kernel<4>);
     (void)cudaFuncGetAttributes(&attr, p2p_allgather_direct4_kernel);
     (void)cudaFuncGetAttributes(&attr, p2p_allreduce_rs_ag_fp16_pipe4_kernel);
+    (void)cudaFuncGetAttributes(&attr, p2p_allreduce_rs_ag_fp32_pipe4_kernel);
+    (void)cudaFuncGetAttributes(&attr, p2p_allreduce_rs_ag_fp16_pipe4_direct_kernel);
+    (void)cudaFuncGetAttributes(&attr, p2p_allreduce_rs_ag_fp32_pipe4_direct_kernel);
+    (void)cudaFuncGetAttributes(&attr, p2p_moe_route_sum_rs_ag_fp32_pipe4_kernel<6, false>);
+    (void)cudaFuncGetAttributes(&attr, p2p_moe_route_sum_rs_ag_fp32_pipe4_kernel<0, false>);
+    (void)cudaFuncGetAttributes(&attr, p2p_moe_route_sum_rs_ag_fp32_pipe4_kernel<6, true>);
+    (void)cudaFuncGetAttributes(&attr, p2p_moe_route_sum_rs_ag_fp32_pipe4_kernel<0, true>);
+    (void)cudaFuncGetAttributes(&attr, p2p_moe_route_sum_cta_dual_pipe4_kernel);
   } else if (world_size == 8) {
     touch.template operator()<8>();
   } else {
@@ -998,4 +1070,160 @@ void preload_comm_allreduce_module(int world_size) {
   }
 }
 
+OnecatStatus p2p_moe_route_sum_allreduce_fp32(
+    OnecatComm comm, const void* down_slots_fp16, const int32_t* inv_perm,
+    const void* shared_out_fp16, float* out_fp32, int32_t num_tokens,
+    int32_t hidden_size, int32_t top_k, OnecatStream stream) {
+  if (!comm || num_tokens < 0 || hidden_size <= 0 || top_k <= 0) {
+    detail::set_last_error(
+        "onecat_comm_p2p_moe_route_sum_allreduce_fp32: invalid arg");
+    return ONECAT_ERR_INVALID_ARG;
+  }
+  if (num_tokens == 0) {
+    return ONECAT_OK;
+  }
+  if (!down_slots_fp16 || !out_fp32) {
+    detail::set_last_error(
+        "onecat_comm_p2p_moe_route_sum_allreduce_fp32: null data pointer");
+    return ONECAT_ERR_INVALID_ARG;
+  }
+  if (comm->backend != CommBackend::LOCAL_P2P || !comm->p2p_group ||
+      !comm->p2p_group->all_p2p || !comm->has_nvlink_p2p ||
+      comm->p2p_group->world_size != 4) {
+    return ONECAT_ERR_UNSUPPORTED;
+  }
+  if ((hidden_size & 3) != 0) {
+    return ONECAT_ERR_UNSUPPORTED;
+  }
+  const uintptr_t in_bits = reinterpret_cast<uintptr_t>(down_slots_fp16) |
+                            reinterpret_cast<uintptr_t>(shared_out_fp16);
+  if ((in_bits & 7u) != 0u ||
+      (reinterpret_cast<uintptr_t>(inv_perm) & 3u) != 0u ||
+      (reinterpret_cast<uintptr_t>(out_fp32) & 15u) != 0u) {
+    return ONECAT_ERR_UNSUPPORTED;
+  }
+
+  const int32_t h4 = hidden_size >> 2;
+  constexpr size_t kMaxSliceU4 =
+      ((kStageSlotBytes / sizeof(uint4)) - 2u) / 3u;
+  if (static_cast<size_t>(h4) > kMaxSliceU4) {
+    return ONECAT_ERR_UNSUPPORTED;
+  }
+
+  detail::ScopedDevice sd(comm->device_id);
+  ONECAT_CUDA_CHECK(sd.err);
+  int32_t stream_sms = 0;
+  if (const OnecatStatus sms_st =
+          query_onecat_stream_sm_count(comm->device_id, stream, &stream_sms);
+      sms_st != ONECAT_OK) {
+    return sms_st;
+  }
+
+  cudaStream_t cu_stream = detail::unwrap_stream(stream);
+  cudaStreamCaptureStatus cap_st = cudaStreamCaptureStatusNone;
+  const bool is_capturing =
+      (cudaStreamIsCapturing(cu_stream, &cap_st) == cudaSuccess &&
+       cap_st != cudaStreamCaptureStatusNone);
+  bool direct_out = false;
+  const void* p0[kMaxP2PRanks] = {};
+  void* p1[kMaxP2PRanks] = {};
+  void* p2[kMaxP2PRanks] = {};
+  // Distinct odd tag so MoE route-sum direct-out entries never collide with
+  // broadcast (...01), AR direct-out (...03), all_gather (even slice_bytes),
+  // or 16B-aligned device pointers (MLA/sandwich).
+  constexpr uintptr_t kMoePipe4DirectTag = 0x00E50A4000000005ULL;
+  if (!is_capturing &&
+      p2p_exchange_3ptrs_cached(
+          comm, reinterpret_cast<const void*>(kMoePipe4DirectTag), out_fp32,
+          out_fp32, /*allow_barrier=*/true, p0, p1, p2) &&
+      p1[0] != nullptr && p1[1] != nullptr && p1[2] != nullptr &&
+      p1[3] != nullptr) {
+    direct_out = true;
+  }
+
+  const int32_t max_tok_per_rank = (num_tokens + 3) / 4;
+  const int32_t max_step_tok = static_cast<int32_t>(std::min<size_t>(
+      static_cast<size_t>(max_tok_per_rank),
+      kMaxSliceU4 / static_cast<size_t>(h4)));
+  int32_t num_chunks = (max_tok_per_rank + max_step_tok - 1) / max_step_tok;
+  if (!direct_out &&
+      static_cast<size_t>(max_tok_per_rank) * static_cast<size_t>(h4) >=
+          131072u &&
+      max_tok_per_rank >= 2 && num_chunks < 2) {
+    num_chunks = 2;
+  }
+  const int32_t step_tok = std::min<int32_t>(
+      max_step_tok, (max_tok_per_rank + num_chunks - 1) / num_chunks);
+  const int32_t num_col_tiles =
+      (h4 + kMoePipeWarpCols - 1) / kMoePipeWarpCols;
+  const size_t chunk_warps =
+      static_cast<size_t>(step_tok) * static_cast<size_t>(num_col_tiles);
+  const int32_t needed_blocks = static_cast<int32_t>((chunk_warps + 7u) / 8u);
+  const int blocks = std::max<int>(
+      1, std::min<int>(needed_blocks,
+                       std::min<int>(kMaxBarrierBlocks, stream_sms * 2)));
+
+  auto& g = *comm->p2p_group;
+  const P2PDevTable* tbl = g.dev_tables[comm->rank];
+  const auto* down_u2 = static_cast<const uint2*>(down_slots_fp16);
+  const auto* shared_u2 = static_cast<const uint2*>(shared_out_fp16);
+  auto* out_v = reinterpret_cast<uint4*>(out_fp32);
+
+  if (direct_out) {
+    auto* pd1 = static_cast<uint4*>(p1[(comm->rank + 1) & 3]);
+    auto* pd2 = static_cast<uint4*>(p1[(comm->rank + 2) & 3]);
+    auto* pd3 = static_cast<uint4*>(p1[(comm->rank + 3) & 3]);
+    if (top_k == 6 && max_tok_per_rank >= 128 && h4 >= 256) {
+      const int32_t max_dual_step = max_step_tok * 2;
+      const int32_t dual_chunks =
+          (max_tok_per_rank + max_dual_step - 1) / max_dual_step;
+      const int32_t dual_step_tok = std::min<int32_t>(
+          max_dual_step, (max_tok_per_rank + dual_chunks - 1) / dual_chunks);
+      const int32_t half_step_tok =
+          std::min<int32_t>(max_step_tok, (dual_step_tok + 1) / 2);
+      // Reserve 2 SMs for concurrent full-duplex PP IB ncclDevKernel_SendRecv.
+      const int32_t usable_sms =
+          (stream_sms > 36) ? (stream_sms - 2) : stream_sms;
+      const int cta_blocks = std::max<int>(
+          1, std::min<int>(dual_step_tok,
+                           std::min<int>(kMaxBarrierBlocks, usable_sms)));
+      p2p_moe_route_sum_cta_dual_pipe4_kernel
+          <<<cta_blocks, kThreadsPerBlock, 0, cu_stream>>>(
+              tbl, down_u2, inv_perm, shared_u2, out_v, pd1, pd2, pd3,
+              num_tokens, h4, half_step_tok, comm->rank);
+    } else if (top_k == 6) {
+      p2p_moe_route_sum_rs_ag_fp32_pipe4_kernel<6, true>
+          <<<blocks, kThreadsPerBlock, 0, cu_stream>>>(
+              tbl, down_u2, inv_perm, shared_u2, out_v, pd1, pd2, pd3,
+              num_tokens, h4, 6, step_tok, num_col_tiles, comm->rank);
+    } else {
+      p2p_moe_route_sum_rs_ag_fp32_pipe4_kernel<0, true>
+          <<<blocks, kThreadsPerBlock, 0, cu_stream>>>(
+              tbl, down_u2, inv_perm, shared_u2, out_v, pd1, pd2, pd3,
+              num_tokens, h4, top_k, step_tok, num_col_tiles, comm->rank);
+    }
+  } else if (top_k == 6) {
+    p2p_moe_route_sum_rs_ag_fp32_pipe4_kernel<6, false>
+        <<<blocks, kThreadsPerBlock, 0, cu_stream>>>(
+            tbl, down_u2, inv_perm, shared_u2, out_v, nullptr, nullptr, nullptr,
+            num_tokens, h4, 6, step_tok, num_col_tiles, comm->rank);
+  } else {
+    p2p_moe_route_sum_rs_ag_fp32_pipe4_kernel<0, false>
+        <<<blocks, kThreadsPerBlock, 0, cu_stream>>>(
+            tbl, down_u2, inv_perm, shared_u2, out_v, nullptr, nullptr, nullptr,
+            num_tokens, h4, top_k, step_tok, num_col_tiles, comm->rank);
+  }
+  ONECAT_CUDA_CHECK(cudaGetLastError());
+  return ONECAT_OK;
+}
+
 }  // namespace onecat::comm
+
+extern "C" OnecatStatus onecat_comm_p2p_moe_route_sum_allreduce_fp32(
+    OnecatComm comm, const void* down_slots_fp16, const int32_t* inv_perm,
+    const void* shared_out_fp16, float* out_fp32, int32_t num_tokens,
+    int32_t hidden_size, int32_t top_k, OnecatStream stream) {
+  return onecat::comm::p2p_moe_route_sum_allreduce_fp32(
+      comm, down_slots_fp16, inv_perm, shared_out_fp16, out_fp32, num_tokens,
+      hidden_size, top_k, stream);
+}

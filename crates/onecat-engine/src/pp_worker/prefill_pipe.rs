@@ -90,15 +90,17 @@ pub(super) fn next_prefill_frame_mode(
     }
 }
 
-/// Returns whether a single-sequence prefill step (`>= 2048` tokens) should be split into
-/// balanced `512..=1024`-token micro-chunks to eliminate PP fill/drain pipeline bubbles:
-/// - Non-looped PP (`!interleave`): only standalone short single-sequence output steps
-///   (`is_output_step && in_flight_prefill_replies == 0`).
-/// - Looped PP4 (`interleave`): BOTH cold-start pipeline prime ramps (first `>= 2048`-token
-///   step with `in_flight_prefill_replies == 0 && !loop_b_pending`, regardless of
-///   `is_output_step`) AND large final-chunk tail drains (`is_output_step`, even when
-///   `in_flight_prefill_replies > 0`). Middle steady-state non-output chunks and multi-seq
-///   batches stay intact for peak MoE weight amortization.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum PrefillSplitPolicy {
+    /// Keep each sequence intact (only slicing at `max_chunk` when `seq_len > max_chunk`).
+    Whole,
+    /// Balanced `512..=1024`-token micro-chunks (Looped PP4 prime/drain + non-looped standalone).
+    Balanced,
+}
+
+/// Returns whether a single-sequence prefill step (`>= 2048` tokens) splits into balanced
+/// `512..=1024`-token micro-chunks (non-looped standalone outputs; looped PP4 cold prime ramps
+/// and large final-chunk tail drains).
 #[inline]
 pub(super) fn prefill_should_split_balanced(
     interleave: bool,
@@ -119,8 +121,40 @@ pub(super) fn prefill_should_split_balanced(
     }
 }
 
-/// Plans causal per-sequence prefill sub-chunks (`<= max_chunk`, or balanced `512..=1024`-token
-/// micro-chunks when `split_balanced_single` is set for cold prime ramps / tail drains).
+/// Resolves the causal prefill sub-chunk split policy:
+/// - Single-stage (`pp_size < 2`), multi-seq, or short (`< 2048`) steps stay `Whole`.
+/// - Looped PP4 (`interleave`): preserves exact `Balanced` / `Whole` behavior.
+/// - Non-looped PP (`!interleave`): standalone output (`in_flight == 0`, `>= 2048`, e.g. 4K) ->
+///   `Balanced`; multi-chunk streams (`!is_output_step` or `in_flight > 0`) stay `Whole` so
+///   first/last `<= 4096` chunks avoid extra Flow-Shop weight-read intercepts (`+2*a` per split).
+#[inline]
+pub(super) fn prefill_split_policy(
+    interleave: bool,
+    pp_size: usize,
+    num_seqs: usize,
+    total_tokens: usize,
+    is_output_step: bool,
+    in_flight_prefill_replies: usize,
+    loop_b_pending: bool,
+) -> PrefillSplitPolicy {
+    if pp_size >= 2
+        && prefill_should_split_balanced(
+            interleave,
+            num_seqs,
+            total_tokens,
+            is_output_step,
+            in_flight_prefill_replies,
+            loop_b_pending,
+        )
+    {
+        PrefillSplitPolicy::Balanced
+    } else {
+        PrefillSplitPolicy::Whole
+    }
+}
+
+/// Plans causal per-sequence prefill sub-chunks (`Whole` or `Balanced`, test convenience wrapper).
+#[cfg(test)]
 pub(super) fn plan_prefill_sub_chunks(
     query_start_loc: &[i32],
     is_output_step: bool,
@@ -128,6 +162,29 @@ pub(super) fn plan_prefill_sub_chunks(
     pp_size: usize,
     max_chunk: usize,
 ) -> Vec<PrefillSubChunk> {
+    let p = if split_balanced_single {
+        PrefillSplitPolicy::Balanced
+    } else {
+        PrefillSplitPolicy::Whole
+    };
+    plan_prefill_sub_chunks_with_policy(query_start_loc, is_output_step, p, pp_size, max_chunk)
+}
+
+/// Plans causal per-sequence prefill sub-chunks according to `PrefillSplitPolicy`.
+pub(super) fn plan_prefill_sub_chunks_with_policy(
+    query_start_loc: &[i32],
+    is_output_step: bool,
+    policy: PrefillSplitPolicy,
+    pp_size: usize,
+    max_chunk: usize,
+) -> Vec<PrefillSubChunk> {
+    let push_chunks = |sizes: &mut Vec<usize>, mut rem: usize, step: usize| {
+        while rem > 0 {
+            let take = rem.min(step);
+            sizes.push(take);
+            rem -= take;
+        }
+    };
     let num_seqs = query_start_loc.len().saturating_sub(1);
     let mut plan: Vec<PrefillSubChunk> = Vec::new();
     for s_idx in 0..num_seqs {
@@ -137,26 +194,27 @@ pub(super) fn plan_prefill_sub_chunks(
         if seq_len == 0 {
             continue;
         }
-        let chunk_size = if split_balanced_single {
-            let nc = pp_size.min(seq_len / 512).max(2);
-            seq_len.div_ceil(nc).min(1024)
-        } else {
-            max_chunk
-        };
+        let mut sizes: Vec<usize> = Vec::with_capacity(4);
+        match policy {
+            PrefillSplitPolicy::Balanced => {
+                let nc = pp_size.min(seq_len / 512).max(2);
+                let step = seq_len.div_ceil(nc).min(1024);
+                push_chunks(&mut sizes, seq_len, step);
+            }
+            PrefillSplitPolicy::Whole => push_chunks(&mut sizes, seq_len, max_chunk),
+        }
         let mut pos = seq_start;
-        let mut first = true;
-        while pos < seq_end {
-            let end = (pos + chunk_size).min(seq_end);
-            let last = end == seq_end;
+        for (idx, &sz) in sizes.iter().enumerate() {
+            let end = (pos + sz).min(seq_end);
+            let last = idx + 1 == sizes.len() || end == seq_end;
             plan.push(PrefillSubChunk {
                 seq_idx: s_idx,
                 range: pos..end,
-                is_seq_first: first,
+                is_seq_first: idx == 0,
                 is_seq_last: last,
                 emits_output: last && is_output_step,
             });
             pos = end;
-            first = false;
         }
     }
     plan
@@ -221,8 +279,9 @@ impl PpCoordinator {
         // Fast path: stream an entire `<= max_chunk` (up to 4096-tok) step intact without
         // fragmenting multi-seq batches or steady-state 4096-tok chunks into 1024-tok pieces
         // (4x fewer 384-expert MoE weight reads + BM=64 TensorCore prefill + full async IB).
-        let split_balanced_single = prefill_should_split_balanced(
+        let split_policy = prefill_split_policy(
             interleave,
+            self.pp_size,
             num_seqs,
             total_tokens,
             is_output_step,
@@ -230,7 +289,7 @@ impl PpCoordinator {
             self.loop_b_pending,
         );
         let can_stream_whole = total_tokens <= max_chunk
-            && !split_balanced_single
+            && split_policy == PrefillSplitPolicy::Whole
             && (!is_output_step || step.input.logit_token_indices.len() == num_seqs);
         if can_stream_whole {
             if self.loop_b_pending && (total_tokens == 0 || total_tokens > PP_ASYNC_MAX_TOKENS) {
@@ -302,10 +361,10 @@ impl PpCoordinator {
             return StageStepReply::decode(&reply);
         }
 
-        let plan = plan_prefill_sub_chunks(
+        let plan = plan_prefill_sub_chunks_with_policy(
             &step.input.query_start_loc,
             is_output_step,
-            split_balanced_single,
+            split_policy,
             self.pp_size,
             max_chunk,
         );
@@ -349,41 +408,30 @@ impl PpCoordinator {
             }
             let decoded = StageStepReply::decode(&reply)?;
             if let Some(si) = expected {
-                match decoded {
-                    StageStepReply::Standard { tokens, logprobs } => {
-                        if let Some(&tok) = tokens.first() {
-                            out_tokens[si] = tok;
-                        }
-                        if let Some(lp) = logprobs.into_iter().next().flatten() {
-                            if out_logprobs.is_empty() {
-                                out_logprobs.resize(out_tokens.len(), None);
-                            }
-                            out_logprobs[si] = Some(lp);
-                        }
-                    }
+                let (tokens, drafts, logprobs) = match decoded {
+                    StageStepReply::Standard { tokens, logprobs } => (tokens, Vec::new(), logprobs),
                     StageStepReply::PrefillDspark {
                         tokens,
                         drafts,
                         logprobs,
-                    } => {
-                        if let Some(&tok) = tokens.first() {
-                            out_tokens[si] = tok;
-                        }
-                        if drafts.len() == DSPARK_BLOCK_SIZE
-                            && (si + 1) * DSPARK_BLOCK_SIZE <= out_drafts.len()
-                        {
-                            out_drafts[si * DSPARK_BLOCK_SIZE..(si + 1) * DSPARK_BLOCK_SIZE]
-                                .copy_from_slice(&drafts);
-                            *has_any_drafts = true;
-                        }
-                        if let Some(lp) = logprobs.into_iter().next().flatten() {
-                            if out_logprobs.is_empty() {
-                                out_logprobs.resize(out_tokens.len(), None);
-                            }
-                            out_logprobs[si] = Some(lp);
-                        }
-                    }
+                    } => (tokens, drafts, logprobs),
                     other => bail!("unexpected reply {other:?} for pipelined prefill output"),
+                };
+                if let Some(&tok) = tokens.first() {
+                    out_tokens[si] = tok;
+                }
+                if drafts.len() == DSPARK_BLOCK_SIZE
+                    && (si + 1) * DSPARK_BLOCK_SIZE <= out_drafts.len()
+                {
+                    out_drafts[si * DSPARK_BLOCK_SIZE..(si + 1) * DSPARK_BLOCK_SIZE]
+                        .copy_from_slice(&drafts);
+                    *has_any_drafts = true;
+                }
+                if let Some(lp) = logprobs.into_iter().next().flatten() {
+                    if out_logprobs.is_empty() {
+                        out_logprobs.resize(out_tokens.len(), None);
+                    }
+                    out_logprobs[si] = Some(lp);
                 }
             }
             Ok(())

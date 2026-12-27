@@ -33,6 +33,8 @@ impl LocalPpStagePool {
             collector: Some(StageReplyCollector::new(done_rx, 1)),
             ib_recv_worker: None,
             ib_recv_shared: None,
+            ib_send_gate_worker: None,
+            ib_send_gate_shared: None,
             looped_recv_planner: None,
             looped_recv_bus: None,
             pd_xfer_pool: None,

@@ -295,10 +295,10 @@ impl LoopedRecvPlanner {
         };
         let (plan, post_a, post_b) = self.plan_tickets(loop_op, curr_xfer, curr_async, is_graph)?;
         if let Some((t, nbytes)) = post_a {
-            recv_w.post_recv(t.recv_seq, nbytes, t.async_gen)?;
+            recv_w.post_recv(t.recv_seq, nbytes, t.async_gen, false)?;
         }
         if let Some((t, nbytes)) = post_b {
-            recv_w.post_recv(t.recv_seq, nbytes, t.async_gen)?;
+            recv_w.post_recv(t.recv_seq, nbytes, t.async_gen, false)?;
         }
         bus.push(step_seq, plan)
     }

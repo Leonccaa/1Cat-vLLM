@@ -5,6 +5,7 @@
 // STRICT HYGIENE: Zero Torch / Python / env lookups / hot-path heap allocs.
 // lmem == 0B, shared <= 64 KiB, max 1024 threads/SM.
 
+#include "onecat/comm.h"
 #include "onecat/ops_gemm.h"
 #include "onecat/ops_moe.h"
 
@@ -868,6 +869,23 @@ extern "C" OnecatStatus onecat_moe_mxfp4_qpn_forward_overlap_fp32(
     OnecatSession sess, const OnecatMoeMxfp4ForwardDesc* desc,
     OnecatStream stream) {
   return onecat_moe_mxfp4_qpn_forward_fp32(sess, desc, stream);
+}
+
+extern "C" OnecatStatus onecat_moe_mxfp4_qpn_forward_overlap_ar_fp32(
+    OnecatSession sess, OnecatComm comm, const OnecatMoeMxfp4ForwardDesc* desc,
+    OnecatStream stream) {
+  if (desc != nullptr && desc->shared_done_event != nullptr) {
+    OnecatStatus ev_st = onecat_stream_wait_event(stream, desc->shared_done_event);
+    if (ev_st != ONECAT_OK) return ev_st;
+  }
+  OnecatStatus st = onecat_moe_mxfp4_qpn_forward_fp32(sess, desc, stream);
+  if (st != ONECAT_OK || comm == nullptr || desc == nullptr || desc->num_tokens <= 0) {
+    return st;
+  }
+  return onecat_comm_all_reduce(
+      comm, desc->output_fp32, desc->output_fp32,
+      static_cast<size_t>(desc->num_tokens) * static_cast<size_t>(desc->hidden_size),
+      ONECAT_DTYPE_FP32, stream);
 }
 
 extern "C" OnecatStatus onecat_moe_mxfp4_qpn_forward_sg4_planned_fp32(

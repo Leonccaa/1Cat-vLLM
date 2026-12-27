@@ -13,6 +13,8 @@ use onecat_ops::{
     stream_wait_event,
 };
 
+use super::ib_gate::{PpIbRecvGate, PpIbRecvGateWake};
+
 /// Pure-Rust double-buffered `[2]` slot rotation tracker (unit-testable without GPU).
 #[derive(Debug, Default, Clone)]
 pub(super) struct PpRingSlotTracker {
@@ -150,6 +152,7 @@ struct IbRecvSyncState {
     slot_consumed_seq: [u64; PP_RING_SLOTS],
     full_buf_free_seq: u64,
     aborted: Option<String>,
+    recv_gate_wake: Option<Arc<PpIbRecvGateWake>>,
 }
 
 /// Cross-thread CUDA event & ordering bridge between Rank 0's dedicated non-blocking IB Receiver
@@ -177,12 +180,42 @@ impl PpIbRecvShared {
         })
     }
 
+    pub(super) fn set_recv_gate_wake(&self, wake: Arc<PpIbRecvGateWake>) {
+        let already_aborted = if let Ok(mut st) = self.sync.lock() {
+            if st.aborted.is_some() {
+                true
+            } else {
+                st.recv_gate_wake = Some(wake.clone());
+                false
+            }
+        } else {
+            true
+        };
+        if already_aborted {
+            wake.wake_shutdown();
+        }
+    }
+
+    pub(super) fn is_aborted(&self) -> bool {
+        match self.sync.lock() {
+            Ok(st) => st.aborted.is_some(),
+            Err(_) => true,
+        }
+    }
+
     pub(super) fn abort(&self, msg: &str) {
-        if let Ok(mut st) = self.sync.lock() {
+        let wake = if let Ok(mut st) = self.sync.lock() {
             if st.aborted.is_none() {
                 st.aborted = Some(msg.to_string());
             }
+            let w = st.recv_gate_wake.take();
             self.cv.notify_all();
+            w
+        } else {
+            None
+        };
+        if let Some(w) = wake {
+            w.wake_shutdown();
         }
     }
 
@@ -317,6 +350,7 @@ enum IbRecvCmd {
         step_seq: u64,
         nbytes: usize,
         async_gen: Option<u64>,
+        gated: bool,
     },
     Shutdown,
 }
@@ -341,8 +375,12 @@ impl PpIbRecvWorker {
         full_ptr: DeviceMutPtr,
         async_slot_bytes: usize,
         recv_peer: i32,
+        recv_gate: Option<PpIbRecvGate>,
         shared: Arc<PpIbRecvShared>,
     ) -> Result<Self> {
+        if let Some(ref gate) = recv_gate {
+            shared.set_recv_gate_wake(gate.wake_handle());
+        }
         let (tx, rx) = std_mpsc::channel::<IbRecvCmd>();
         let shared_c = Arc::clone(&shared);
         let handle = thread::Builder::new()
@@ -356,6 +394,7 @@ impl PpIbRecvWorker {
                     full_ptr,
                     async_slot_bytes,
                     recv_peer,
+                    recv_gate,
                     shared_c,
                     rx,
                 );
@@ -373,12 +412,14 @@ impl PpIbRecvWorker {
         step_seq: u64,
         nbytes: usize,
         async_gen: Option<u64>,
+        gated: bool,
     ) -> Result<()> {
         self.tx
             .send(IbRecvCmd::Post {
                 step_seq,
                 nbytes,
                 async_gen,
+                gated,
             })
             .map_err(|_| anyhow::anyhow!("PP IB receiver thread disconnected"))
     }
@@ -407,6 +448,7 @@ fn ib_recv_worker_main(
     full_ptr: DeviceMutPtr,
     async_slot_bytes: usize,
     recv_peer: i32,
+    mut recv_gate: Option<PpIbRecvGate>,
     shared: Arc<PpIbRecvShared>,
     rx: std_mpsc::Receiver<IbRecvCmd>,
 ) {
@@ -424,6 +466,7 @@ fn ib_recv_worker_main(
                 step_seq,
                 nbytes,
                 async_gen,
+                gated,
             } => {
                 let res = (|| -> Result<()> {
                     if nbytes == 0 {
@@ -437,6 +480,12 @@ fn ib_recv_worker_main(
                         }
                         let slot = (agen as usize) & 1;
                         shared.wait_slot_consumable(slot, agen, raw_stream)?;
+                        if gated && let Some(gate) = recv_gate.as_mut() {
+                            if shared.is_aborted() {
+                                bail!("PP IB receiver aborted before gated recv");
+                            }
+                            gate.wait_ready(step_seq)?;
+                        }
                         ops_comm::recv(
                             &pp_recv_comm,
                             ring_ptrs[slot],
@@ -450,6 +499,12 @@ fn ib_recv_worker_main(
                         ev.record(raw_stream)?;
                     } else {
                         shared.wait_full_buf_free(step_seq)?;
+                        if gated && let Some(gate) = recv_gate.as_mut() {
+                            if shared.is_aborted() {
+                                bail!("PP IB receiver aborted before gated recv");
+                            }
+                            gate.wait_ready(step_seq)?;
+                        }
                         ops_comm::recv(&pp_recv_comm, full_ptr, nbytes, recv_peer, raw_stream)?;
                         stream_sync(raw_stream)?;
                     }

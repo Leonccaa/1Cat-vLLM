@@ -173,6 +173,9 @@ OnecatStatus launch_fp8_direct_kernel(const OnecatGemmFp8Desc* desc,
                                       int block_n, int block_k, int num_kb,
                                       cudaStream_t stream);
 
+OnecatStatus launch_fp8_qpn8_grouped2_prefill_sm70(
+    OnecatSession sess, const OnecatGemmFp8Desc* desc, OnecatStream stream);
+
 OnecatStatus launch_int8_qpn8_non2048(const half* ah, const uint8_t* cw,
                                       const half* sc, half* out0,
                                       const SplitOutPod& pod, int32_t total_n,

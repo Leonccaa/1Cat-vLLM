@@ -7296,6 +7296,18 @@ crate::onecat_ffi_dispatch! {
         desc: *const OnecatHcTransitionDesc,
         stream: OnecatStream,
     ) -> OnecatStatus;
+    pub fn onecat_hc_unpack_mixes_collapse_norm_fp16(
+        src_fp16: *const c_void,
+        src_scales: *const f32,
+        desc: *const OnecatHcTransitionDesc,
+        stream: OnecatStream,
+    ) -> OnecatStatus;
+    pub fn onecat_hc_expand_pack_fp16_scaled(
+        desc: *const OnecatHcCollapseExpandDesc,
+        dst_fp16: *mut c_void,
+        dst_scales: *mut f32,
+        stream: OnecatStream,
+    ) -> OnecatStatus;
     pub fn onecat_comm_ll_ar_mhc_transition_fp32(
         comm: OnecatComm,
         desc: *const OnecatHcTransitionDesc,
@@ -7925,6 +7937,12 @@ crate::onecat_ffi_dispatch! {
     ) -> OnecatStatus;
     pub fn onecat_moe_mxfp4_qpn_forward_overlap_fp32(
         sess: OnecatSession,
+        desc: *const OnecatMoeMxfp4ForwardDesc,
+        stream: OnecatStream,
+    ) -> OnecatStatus;
+    pub fn onecat_moe_mxfp4_qpn_forward_overlap_ar_fp32(
+        sess: OnecatSession,
+        comm: OnecatComm,
         desc: *const OnecatMoeMxfp4ForwardDesc,
         stream: OnecatStream,
     ) -> OnecatStatus;
@@ -9688,6 +9706,17 @@ crate::onecat_ffi_dispatch! {
     pub fn onecat_comm_1stage_push_rms_norm_f32_in(
         comm: OnecatComm,
         desc: *const OnecatCommPushRmsNormF32Desc,
+        stream: OnecatStream,
+    ) -> OnecatStatus;
+    pub fn onecat_comm_p2p_moe_route_sum_allreduce_fp32(
+        comm: OnecatComm,
+        down_slots_fp16: *const c_void,
+        inv_perm: *const i32,
+        shared_out_fp16: *const c_void,
+        out_fp32: *mut f32,
+        num_tokens: i32,
+        hidden_size: i32,
+        top_k: i32,
         stream: OnecatStream,
     ) -> OnecatStatus;
 }

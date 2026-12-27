@@ -5,11 +5,12 @@
 use std::sync::{Arc, Mutex};
 
 use anyhow::Result;
+use onecat_ops::linear as ops_linear;
 use onecat_ops::mem as ops_mem;
 use onecat_ops::moe as ops_moe;
 use onecat_ops::{
-    Comm, DeviceBuffer, DeviceMutPtr, DevicePtr, Event, OnecatQuantLayout, OnecatStream, PinnedBuf,
-    Session,
+    Comm, DeviceBuffer, DeviceMutPtr, DevicePtr, Event, OnecatGemmFp16Desc, OnecatQuantLayout,
+    OnecatStream, PinnedBuf, Session,
 };
 use onecat_weights::WeightArena;
 
@@ -307,6 +308,58 @@ pub(super) fn is_qpn8_direct(w: &LinearWeight, m: i32) -> bool {
                 && (*block_n % 32) == 0
                 && (*block_k % 16) == 0
         )
+}
+
+/// Returns `true` when `w` is an FP8-QPN8 weight guaranteed to take the prefill cuBLASLt(NN)
+/// path (`use_lt_nn`, zero `cublasHandle_t` use) inside `ws_bytes`, allowing safe `shared_stream`
+/// overlap with non-cuBLAS routed MXFP4 MoE once the router GEMM has completed.
+#[inline]
+pub(super) fn is_qpn8_prefill(w: &LinearWeight, ws_bytes: usize) -> bool {
+    let LinearWeight::Fp8 {
+        codes,
+        layout: OnecatQuantLayout::ONECAT_LAYOUT_FP8_QPN8,
+        n,
+        k,
+        block_n,
+        block_k,
+        ..
+    } = *w
+    else {
+        return false;
+    };
+    let per_ch = block_n == 1 && block_k >= k;
+    let blk_ok = (block_n % 32) == 0 && (block_k % 16) == 0;
+    let ws_ok = k > 0 && ws_bytes >= (k as usize) * 64;
+    (codes.as_u64() & 15) == 0 && (n % 32) == 0 && (k % 16) == 0 && (per_ch || blk_ok) && ws_ok
+}
+
+/// Executes the FP16->FP32 MoE router projection (`[m, k] @ [n, k]^T -> [m, n]` FP32).
+#[inline]
+pub(super) fn router_gemm_fp16(
+    sess: &Session,
+    input: DevicePtr,
+    weight: DevicePtr,
+    logits_out: DeviceMutPtr,
+    (m, n, k): (i32, i32, i32),
+    stream: OnecatStream,
+) -> Result<()> {
+    ops_linear::gemm_fp16(
+        sess,
+        &OnecatGemmFp16Desc {
+            a: input.as_ptr(),
+            b: weight.as_ptr(),
+            bias: std::ptr::null(),
+            c: logits_out.as_mut_ptr(),
+            m,
+            n,
+            k,
+            alpha: 1.0,
+            beta: 0.0,
+            out_fp32: true,
+            accumulate_fp32: true,
+        },
+        stream,
+    )
 }
 
 /// Executes a `LinearWeight`, always forwarding the caller's scratch workspace so SOTA

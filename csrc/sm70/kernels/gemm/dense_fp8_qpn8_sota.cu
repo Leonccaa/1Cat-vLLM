@@ -1344,17 +1344,20 @@ extern "C" OnecatStatus onecat_gemm_fp8_grouped2_sm70(
     return ONECAT_ERR_INVALID_ARG;
   }
   if (desc->m == 0 || desc->n == 0) return ONECAT_OK;
-  if (desc->m > 48 || desc->layout != ONECAT_LAYOUT_FP8_QPN8 ||
-      desc->bias != nullptr) {
-    onecat::detail::set_last_error(
-        "onecat_gemm_fp8_grouped2_sm70: requires M<=48, FP8_QPN8, no bias");
-    return ONECAT_ERR_UNSUPPORTED;
-  }
   if (desc->k == 0 || desc->input == nullptr || desc->weight_codes == nullptr ||
       desc->weight_scales == nullptr || desc->output == nullptr) {
     onecat::detail::set_last_error(
         "onecat_gemm_fp8_grouped2_sm70: invalid k or null pointer");
     return ONECAT_ERR_INVALID_ARG;
+  }
+  if (desc->layout != ONECAT_LAYOUT_FP8_QPN8 || desc->bias != nullptr) {
+    onecat::detail::set_last_error(
+        "onecat_gemm_fp8_grouped2_sm70: requires FP8_QPN8, no bias");
+    return ONECAT_ERR_UNSUPPORTED;
+  }
+  if (desc->m > 48) {
+    return onecat::sm70::fp8_detail::launch_fp8_qpn8_grouped2_prefill_sm70(
+        sess, desc, stream);
   }
   const int block_n = (desc->block_n > 0) ? desc->block_n : 128;
   const int block_k = (desc->block_k > 0) ? desc->block_k : 128;
