@@ -22,7 +22,7 @@ namespace {
 // synchronizes block `b` strictly with peer block `b`, every read in Phase 2/3 is guaranteed
 // to see Phase 1/2 writes from the exact same peer block `b`.
 template <int WORLD_SIZE>
-__global__ void p2p_host_rs_norm_ag_fp16_kernel(
+__global__ __launch_bounds__(512, 1) void p2p_host_rs_norm_ag_fp16_kernel(
     const P2PDevTable* __restrict__ tbl, __half* __restrict__ hidden_inout,
     __half* __restrict__ residual_inout, const __half* __restrict__ norm_weight,
     float eps, bool gemma_style, int32_t num_tokens, int32_t hidden_size,
@@ -164,12 +164,17 @@ OnecatStatus launch_pcie_host_rs_norm_ag_fp16(
 
   detail::ScopedDevice sd(comm->device_id);
   ONECAT_CUDA_CHECK(sd.err);
+  int32_t stream_sms = 0;
+  const OnecatStatus sms_st =
+      query_onecat_stream_sm_count(comm->device_id, stream, &stream_sms);
+  if (sms_st != ONECAT_OK) return sms_st;
   cudaStream_t cu_stream = detail::unwrap_stream(stream);
   const P2PDevTable* tbl = g.dev_tables[comm->rank];
   const int self = comm->rank;
 
-  // Choose grid <= 16 (Green-Context safe) with balanced per-rank ownership (`num_tokens / W`).
-  const int32_t grid = std::max<int32_t>(1, std::min<int32_t>(16, num_tokens / W));
+  // Choose grid <= min(16, stream_sms) (Green-Context safe) with balanced per-rank ownership.
+  const int32_t grid = std::max<int32_t>(
+      1, std::min<int32_t>(std::min<int32_t>(16, stream_sms), num_tokens / W));
   const int32_t threads = choose_pcie_norm_threads(hidden_size);
   if (W == 4) {
     p2p_host_rs_norm_ag_fp16_kernel<4><<<grid, threads, 0, cu_stream>>>(

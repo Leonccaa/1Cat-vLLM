@@ -721,7 +721,7 @@ void p2p_prefill_pipe_ar_rms_norm_fp16_kernel(
 // Handles W == 8, generic W, large M (65..128), and unaligned/odd hidden_size.
 
 template <int WORLD_SIZE, bool VEC16>
-__global__ void p2p_allreduce_rms_norm_fp16_kernel(
+__global__ __launch_bounds__(512, 1) void p2p_allreduce_rms_norm_fp16_kernel(
     const P2PDevTable* __restrict__ tbl, __half* __restrict__ hidden_inout,
     __half* __restrict__ residual_inout, const __half* __restrict__ norm_weight,
     float eps, bool gemma_style, int32_t num_tokens, int32_t hidden_size,
@@ -938,12 +938,14 @@ __global__ void rms_norm_residual_fp16_kernel(
 
 template <bool VEC16>
 void dispatch_ar_rms_norm_fp16(int world_size, int num_tokens, int threads,
-                               cudaStream_t stream, const P2PDevTable* tbl,
-                               __half* hidden_inout, __half* residual_inout,
+                               int stream_sms, cudaStream_t stream,
+                               const P2PDevTable* tbl, __half* hidden_inout,
+                               __half* residual_inout,
                                const __half* norm_weight, float eps,
                                bool gemma_style, int32_t hidden_size,
                                int self) {
-  const int grid = std::min<int>(num_tokens, 16);
+  const int grid = std::max<int>(
+      1, std::min<int>(std::min<int>(num_tokens, 16), stream_sms));
   switch (world_size) {
     case 2:
       p2p_allreduce_rms_norm_fp16_kernel<2, VEC16>
@@ -1066,6 +1068,10 @@ OnecatStatus p2p_all_reduce_rms_norm_fp16(OnecatComm comm, void* hidden_inout,
       total_elems * sizeof(__half) <= kStageSlotBytes) {
     detail::ScopedDevice sd(comm->device_id);
     ONECAT_CUDA_CHECK(sd.err);
+    int32_t stream_sms = 0;
+    const OnecatStatus sms_st =
+        query_onecat_stream_sm_count(comm->device_id, stream, &stream_sms);
+    if (sms_st != ONECAT_OK) return sms_st;
 
     cudaStream_t cu_stream = detail::unwrap_stream(stream);
     const P2PDevTable* tbl = g.dev_tables[comm->rank];
@@ -1073,13 +1079,15 @@ OnecatStatus p2p_all_reduce_rms_norm_fp16(OnecatComm comm, void* hidden_inout,
     const int self = comm->rank;
 
     if (can_vec16) {
-      dispatch_ar_rms_norm_fp16<true>(W, num_tokens, threads, cu_stream, tbl,
+      dispatch_ar_rms_norm_fp16<true>(W, num_tokens, threads, stream_sms,
+                                      cu_stream, tbl,
                                       static_cast<__half*>(hidden_inout),
                                       static_cast<__half*>(residual_inout),
                                       static_cast<const __half*>(norm_weight),
                                       eps, gemma_style, hidden_size, self);
     } else {
-      dispatch_ar_rms_norm_fp16<false>(W, num_tokens, threads, cu_stream, tbl,
+      dispatch_ar_rms_norm_fp16<false>(W, num_tokens, threads, stream_sms,
+                                       cu_stream, tbl,
                                        static_cast<__half*>(hidden_inout),
                                        static_cast<__half*>(residual_inout),
                                        static_cast<const __half*>(norm_weight),

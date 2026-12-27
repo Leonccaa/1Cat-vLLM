@@ -2,7 +2,7 @@
 // Copyright (c) 2025-2026 1CatAI and contributors
 // 1CatRT V2 — Pure C++20 host L3-cache AVX2/F16C reduction for host-mapped PCIe AllReduce.
 // Strictly bit-exact to csrc/core/comm/rs_ag_order.cuh (including -0.0 seeding and canonical
-// NVIDIA qNaN 0x7FC00000 / 0x7E00 outputs across all finite, subnormal, Inf, and NaN patterns).
+// NVIDIA qNaN 0x7FFFFFFF / 0x7FFF outputs across all finite, subnormal, Inf, and NaN patterns).
 
 #include "comm/comm_internal.hpp"
 

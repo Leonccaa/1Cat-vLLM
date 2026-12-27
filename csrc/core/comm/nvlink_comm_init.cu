@@ -646,12 +646,17 @@ OnecatStatus p2p_pair_exchange(OnecatComm comm, const void* send_buf,
   ONECAT_CUDA_CHECK(sd.err);
   cudaStream_t cu_stream = detail::unwrap_stream(stream);
   if (g.has_device_comm()) {
+    int32_t stream_sms = 0;
+    const OnecatStatus sms_st = query_onecat_stream_sm_count(comm->device_id, stream, &stream_sms);
+    if (sms_st != ONECAT_OK) return sms_st;
     const auto* sb = static_cast<const uint8_t*>(send_buf);
     auto* rb = static_cast<uint8_t*>(recv_buf), *sdst = static_cast<uint8_t*>(self_dst);
-    if (nbytes <= kPairLlMaxPayload && (nbytes & 7u) == 0u) {
+    if (comm->has_nvlink_p2p && nbytes <= kPairLlMaxPayload && (nbytes & 7u) == 0u &&
+        stream_sms * 4 >= kPairLlBlocks) {
       p2p_pair_exchange_kernel<<<kPairLlBlocks, 256, 0, cu_stream>>>(g.dev_tables[self], sb, rb, sdst, nbytes, self, peer_rank);
     } else {
-      p2p_pair_exchange_bulk_kernel<<<kPairBulkBlocks, 256, 0, cu_stream>>>(g.dev_tables[self], sb, rb, sdst, nbytes, self, peer_rank);
+      const int bulk_blocks = std::max<int>(1, std::min<int>(kPairBulkBlocks, stream_sms));
+      p2p_pair_exchange_bulk_kernel<<<bulk_blocks, 256, 0, cu_stream>>>(g.dev_tables[self], sb, rb, sdst, nbytes, self, peer_rank);
     }
     ONECAT_CUDA_CHECK(cudaGetLastError());
     return ONECAT_OK;
@@ -694,8 +699,9 @@ OnecatStatus p2p_broadcast(OnecatComm comm, void* buf, size_t nbytes,
         sms_st != ONECAT_OK) {
       return sms_st;
     }
-    if ((W == 2 || W == 4) && nbytes >= 8u && (nbytes & 7u) == 0u &&
-        (nbytes >> 3) <= kBcastLlMaxU4 && stream_sms * 4 >= kAgLlBlocks) {
+    if (comm->has_nvlink_p2p && (W == 2 || W == 4) && nbytes >= 8u &&
+        (nbytes & 7u) == 0u && (nbytes >> 3) <= kBcastLlMaxU4 &&
+        stream_sms * 4 >= kAgLlBlocks) {
       if (W == 4) p2p_broadcast_ll_kernel<4><<<kAgLlBlocks, kAgLlThreads, 0, cu_stream>>>(g.dev_tables[self], static_cast<uint8_t*>(buf), nbytes, self, root_rank);
       else p2p_broadcast_ll_kernel<2><<<kAgLlBlocks, kAgLlThreads, 0, cu_stream>>>(g.dev_tables[self], static_cast<uint8_t*>(buf), nbytes, self, root_rank);
       ONECAT_CUDA_CHECK(cudaGetLastError());
@@ -903,8 +909,9 @@ OnecatStatus p2p_all_to_all(OnecatComm comm, const void* send_buf,
     const P2PDevTable* tbl = g.dev_tables[self];
     const auto* sb = static_cast<const uint8_t*>(send_buf);
     auto* rb = static_cast<uint8_t*>(recv_buf);
-    if ((W == 2 || W == 4) && slice_bytes >= 8u && (slice_bytes & 7u) == 0u &&
-        (slice_bytes >> 3) <= kAgLlChanU4 && stream_sms * 4 >= kAgLlBlocks) {
+    if (comm->has_nvlink_p2p && (W == 2 || W == 4) && slice_bytes >= 8u &&
+        (slice_bytes & 7u) == 0u && (slice_bytes >> 3) <= kAgLlChanU4 &&
+        stream_sms * 4 >= kAgLlBlocks) {
       if (W == 4) p2p_alltoall_ll_kernel<4><<<kAgLlBlocks, kAgLlThreads, 0, cu_stream>>>(tbl, sb, rb, slice_bytes, self);
       else p2p_alltoall_ll_kernel<2><<<kAgLlBlocks, kAgLlThreads, 0, cu_stream>>>(tbl, sb, rb, slice_bytes, self);
       ONECAT_CUDA_CHECK(cudaGetLastError());
@@ -968,8 +975,8 @@ bool p2p_exchange_3ptrs(OnecatComm comm, const void* p0, void* p1, void* p2,
   }
   auto& g = *comm->p2p_group;
   const int32_t W = g.world_size;
-  if (!comm->has_nvlink_p2p || W <= 1 || W > kMaxP2PRanks || comm->rank < 0 ||
-      comm->rank >= W) {
+  if (!comm->has_nvlink_p2p || !g.all_p2p || W <= 1 || W > kMaxP2PRanks ||
+      comm->rank < 0 || comm->rank >= W) {
     return false;
   }
   g.xchg_p0[comm->rank] = p0;
@@ -995,8 +1002,8 @@ bool p2p_exchange_3ptrs_cached(OnecatComm comm, const void* p0, void* p1,
   auto& g = *comm->p2p_group;
   const int32_t W = g.world_size;
   const int32_t self = comm->rank;
-  if (!comm->has_nvlink_p2p || W <= 1 || W > kMaxP2PRanks || self < 0 ||
-      self >= W) {
+  if (!comm->has_nvlink_p2p || !g.all_p2p || W <= 1 || W > kMaxP2PRanks ||
+      self < 0 || self >= W) {
     return false;
   }
   const ptrdiff_t off2 =
@@ -1285,9 +1292,11 @@ OnecatStatus onecat_comm_create_local_p2p(const OnecatSession* sessions,
       static_cast<size_t>(world_size) * onecat::comm::kPushMaxElems * sizeof(__half);
   const size_t ll_ar_chans = (world_size == 8) ? 6u : static_cast<size_t>(world_size);
   const size_t ll_ar_slot_bytes = ll_ar_chans * onecat::comm::kLlArMaxBytes;
+  const bool alloc_dev_comm = all_p2p || host_mapped || dual_island_p2p;
   const bool alloc_push = is_nvlink_fast && (world_size == 2 || world_size == 4);
   const bool alloc_ll_ar = is_nvlink_fast && (world_size == 2 || world_size == 4 || world_size == 8);
   const bool alloc_top1x =
+      alloc_dev_comm &&
       (world_size == 2 || world_size == 4 || (world_size == 8 && (all_p2p || dual_island_p2p)));
   for (int32_t r = 0; r < world_size; ++r) {
     onecat::detail::ScopedDevice sd(dev_ids[r]);
@@ -1295,29 +1304,19 @@ OnecatStatus onecat_comm_create_local_p2p(const OnecatSession* sessions,
     group->copy_path.enabled[r] = pcie_copy_default;
 
     for (int s = 0; s < 2; ++s) {
-      OnecatStatus st = alloc_shared(&group->stage_in[s][r], onecat::comm::kStageSlotBytes, 0, false);
-      if (st != ONECAT_OK) return st;
-      st = alloc_shared(&group->stage_out[s][r], onecat::comm::kStageSlotBytes, 0, false);
-      if (st != ONECAT_OK) return st;
-      st = alloc_shared(&group->pair_buf[s][r], onecat::comm::kPairSlotBytes, 0, true);
-      if (st != ONECAT_OK) return st;
-      if (alloc_push) {
-        st = alloc_shared(&group->push_buf[s][r], push_slot_bytes, 0x7F, true);
+      if (alloc_dev_comm) {
+        OnecatStatus st = alloc_shared(&group->stage_in[s][r], onecat::comm::kStageSlotBytes, 0, false);
+        if (st == ONECAT_OK) st = alloc_shared(&group->stage_out[s][r], onecat::comm::kStageSlotBytes, 0, false);
+        if (st == ONECAT_OK) st = alloc_shared(&group->pair_buf[s][r], onecat::comm::kPairSlotBytes, 0, true);
+        if (st == ONECAT_OK && alloc_push) st = alloc_shared(&group->push_buf[s][r], push_slot_bytes, 0x7F, true);
+        if (st == ONECAT_OK && alloc_ll_ar) st = alloc_shared(&group->ll_ar_buf[s][r], ll_ar_slot_bytes, 0xFF, true);
+        if (st == ONECAT_OK) st = alloc_shared(&group->ready_flags[s][r], flag_bytes, 0, true);
+        if (st == ONECAT_OK) st = alloc_shared(&group->gather_flags[s][r], flag_bytes, 0, true);
+        const size_t pair_flag_bytes =
+            static_cast<size_t>(onecat::comm::kMaxBarrierBlocks) * sizeof(uint32_t);
+        if (st == ONECAT_OK) st = alloc_shared(&group->pair_flags[s][r], pair_flag_bytes, 0, true);
         if (st != ONECAT_OK) return st;
       }
-      if (alloc_ll_ar) {
-        st = alloc_shared(&group->ll_ar_buf[s][r], ll_ar_slot_bytes, 0xFF, true);
-        if (st != ONECAT_OK) return st;
-      }
-      st = alloc_shared(&group->ready_flags[s][r], flag_bytes, 0, true);
-      if (st != ONECAT_OK) return st;
-      st = alloc_shared(&group->gather_flags[s][r], flag_bytes, 0, true);
-      if (st != ONECAT_OK) return st;
-      const size_t pair_flag_bytes =
-          static_cast<size_t>(onecat::comm::kMaxBarrierBlocks) * sizeof(uint32_t);
-      st = alloc_shared(&group->pair_flags[s][r], pair_flag_bytes, 0, true);
-      if (st != ONECAT_OK) return st;
-
       ONECAT_CUDA_CHECK(cudaEventCreateWithFlags(&group->bcast_ready_ev[s][r], cudaEventDisableTiming));
       ONECAT_CUDA_CHECK(cudaEventCreateWithFlags(&group->bcast_done_ev[s][r], cudaEventDisableTiming));
       ONECAT_CUDA_CHECK(cudaEventCreateWithFlags(&group->gather_ready_ev[s][r], cudaEventDisableTiming));

@@ -891,8 +891,9 @@ OnecatStatus p2p_all_gather(OnecatComm comm, const void* send_buf,
       ONECAT_CUDA_CHECK(cudaGetLastError());
       return ONECAT_OK;
     }
-    if ((W == 2 || W == 4) && slice_bytes >= 8u && (slice_bytes & 7u) == 0u &&
-        (slice_bytes >> 3) <= kAgLlChanU4 && stream_sms * 4 >= kAgLlBlocks) {
+    if (comm->has_nvlink_p2p && (W == 2 || W == 4) && slice_bytes >= 8u &&
+        (slice_bytes & 7u) == 0u && (slice_bytes >> 3) <= kAgLlChanU4 &&
+        stream_sms * 4 >= kAgLlBlocks) {
       if (W == 4) p2p_allgather_ll_kernel<4><<<kAgLlBlocks, kAgLlThreads, 0, cu_stream>>>(tbl, sb, rb, slice_bytes, self);
       else p2p_allgather_ll_kernel<2><<<kAgLlBlocks, kAgLlThreads, 0, cu_stream>>>(tbl, sb, rb, slice_bytes, self);
       ONECAT_CUDA_CHECK(cudaGetLastError());

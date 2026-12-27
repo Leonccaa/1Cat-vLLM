@@ -640,14 +640,22 @@ impl UnifiedLmHead {
                     return Ok(());
                 }
                 let comm_ref = require_comm(comm, "sharded greedy argmax")?;
-                // Single-RTT P2P top1x works across NVLink, direct PCIe P2P, and host-mapped
-                // PCIe (TP2/TP4, plus TP8 with direct/dual-island P2P), avoiding 2x AllGather.
+                // Single-RTT P2P top1x works on NVLink full-mesh/dual-island, direct PCIe P2P
+                // (TP2/TP4/TP8), and host-mapped PCIe (TP2/TP4), avoiding 2x AllGather.
+                let tr = comm_ref.transport();
                 let can_p2p_top1x = comm_ref.is_local_p2p()
                     && (1..=512).contains(&num_rows)
-                    && (matches!(self.tp_size, 2 | 4)
-                        || (self.tp_size == 8
-                            && comm_ref.transport()
-                                != onecat_ops::OnecatCommTransport::ONECAT_COMM_TRANSPORT_PCIE_HOST_MAPPED));
+                    && match tr {
+                        onecat_ops::OnecatCommTransport::ONECAT_COMM_TRANSPORT_NVLINK_MESH
+                        | onecat_ops::OnecatCommTransport::ONECAT_COMM_TRANSPORT_NVLINK_DUAL_ISLAND
+                        | onecat_ops::OnecatCommTransport::ONECAT_COMM_TRANSPORT_PCIE_DIRECT_P2P => {
+                            matches!(self.tp_size, 2 | 4 | 8)
+                        }
+                        onecat_ops::OnecatCommTransport::ONECAT_COMM_TRANSPORT_PCIE_HOST_MAPPED => {
+                            matches!(self.tp_size, 2 | 4)
+                        }
+                        _ => false,
+                    };
                 if can_p2p_top1x {
                     ops_comm::top1x_argmax_split(
                         comm_ref,

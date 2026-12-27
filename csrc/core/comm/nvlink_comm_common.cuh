@@ -303,6 +303,8 @@ struct CopyPath {
   void* peer_recv_buf[kMaxP2PRanks] = {};
   cudaEvent_t last_h2d_ev[kMaxP2PRanks][kRingSlots] = {};
   bool last_h2d_live[kMaxP2PRanks][kRingSlots] = {};
+  cudaEvent_t last_peer_red_ev[kMaxP2PRanks][2] = {};
+  bool last_peer_red_live[kMaxP2PRanks][2] = {};
   bool enabled[kMaxP2PRanks] = {};
   bool failed[kMaxP2PRanks] = {};
   AgreeingBarrier barrier;

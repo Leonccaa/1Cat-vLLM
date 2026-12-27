@@ -50,17 +50,40 @@ int32_t query_gpu_numa_node(int32_t dev_id) noexcept {
   return node >= 0 ? node : -1;
 }
 
-// Finds one online CPU ID belonging to `numa_node` (-1 if unavailable).
+// Finds one online, affinity-allowed CPU ID belonging to `numa_node` (-1 if unavailable).
 int32_t first_cpu_of_numa_node(int32_t numa_node) noexcept {
   if (numa_node < 0) return -1;
   char path[96] = {};
   std::snprintf(path, sizeof(path), "/sys/devices/system/node/node%d/cpulist", numa_node);
   FILE* fp = std::fopen(path, "r");
   if (!fp) return -1;
-  int cpu = -1;
-  if (std::fscanf(fp, "%d", &cpu) != 1) cpu = -1;
+  char buf[512] = {};
+  if (!std::fgets(buf, sizeof(buf), fp)) {
+    std::fclose(fp);
+    return -1;
+  }
   std::fclose(fp);
-  return cpu >= 0 ? cpu : -1;
+  cpu_set_t allowed;
+  CPU_ZERO(&allowed);
+  const bool has_allowed = (sched_getaffinity(0, sizeof(allowed), &allowed) == 0);
+  const char* p = buf;
+  while (*p != '\0') {
+    while (*p == ' ' || *p == ',' || *p == '\n' || *p == '\r') ++p;
+    if (*p == '\0') break;
+    int a = 0, b = 0, consumed = 0;
+    if (std::sscanf(p, "%d-%d%n", &a, &b, &consumed) == 2 && consumed > 0) {
+      for (int c = a; c <= b && c < CPU_SETSIZE; ++c) {
+        if (c >= 0 && (!has_allowed || CPU_ISSET(c, &allowed))) return c;
+      }
+      p += consumed;
+    } else if (std::sscanf(p, "%d%n", &a, &consumed) == 1 && consumed > 0) {
+      if (a >= 0 && a < CPU_SETSIZE && (!has_allowed || CPU_ISSET(a, &allowed))) return a;
+      p += consumed;
+    } else {
+      break;
+    }
+  }
+  return -1;
 }
 
 // Allocates a pinned portable host buffer whose physical pages are first-touched on `numa_node`
@@ -230,9 +253,16 @@ bool ensure_host_ring(P2PGroup& g, CopyPath& cp, CopyPath::Slot& me, int32_t sel
     }
     for (int32_t u = 0; u < n_unique; ++u) {
       cp.numa_os_node[u] = unique_nodes[u];
-      if (!status.cuda(alloc_pinned_on_numa(&cp.host_out[u], CopyPath::kRingBytes, unique_devs[u],
+      if (cp.host_out[u] == nullptr &&
+          !status.cuda(alloc_pinned_on_numa(&cp.host_out[u], CopyPath::kRingBytes, unique_devs[u],
                                             unique_nodes[u]),
                        "cudaHostAlloc(host_out)")) {
+        for (int32_t k = 0; k < u; ++k) {
+          if (cp.host_out[k] != nullptr) {
+            (void)cudaFreeHost(cp.host_out[k]);
+            cp.host_out[k] = nullptr;
+          }
+        }
         return false;
       }
     }
@@ -526,10 +556,19 @@ OnecatStatus p2p_all_reduce_peer_dma(OnecatComm comm, const void* send_buf, void
     const size_t c_base = c * max_chunk_elems;
     const size_t c_elems = std::min(max_chunk_elems, count - c_base);
 
-    // Prevent overwriting stage_in[s][peer] while previous chunk (c - 2) still reduces from it.
-    if (c >= 2u) {
-      for (int32_t p = 0; ok && p < W; ++p) {
-        if (p == self) continue;
+    // Prevent overwriting stage_in[s][peer] while either a preceding collective on peer's
+    // issuing stream (c < 2) or a prior Peer-DMA chunk/stream (last_peer_red_ev / c - 2)
+    // is still reading or writing stage_in[s][peer].
+    for (int32_t p = 0; ok && p < W; ++p) {
+      if (p == self) continue;
+      if (c < 2u) {
+        ok = status.cuda(cudaStreamWaitEvent(own.d2h, cp.published[p]->handles.in_ev, 0),
+                         "wait(peer_in)");
+        if (ok && cp.last_peer_red_live[p][s]) {
+          ok = status.cuda(cudaStreamWaitEvent(own.d2h, cp.last_peer_red_ev[p][s], 0),
+                           "wait(last_peer_red)");
+        }
+      } else {
         ok = status.cuda(
             cudaStreamWaitEvent(own.d2h, cp.published[p]->handles.chunk_h2d_ev[s], 0),
             "wait(prev_red)");
@@ -586,6 +625,10 @@ OnecatStatus p2p_all_reduce_peer_dma(OnecatComm comm, const void* send_buf, void
     // Record chunk_h2d_ev[s] immediately after the local sum finishes reading stage_in[s][self].
     if (ok) {
       ok = status.cuda(cudaEventRecord(own.chunk_h2d_ev[s], own.h2d), "cudaEventRecord(red)");
+      if (ok) {
+        cp.last_peer_red_ev[self][s] = own.chunk_h2d_ev[s];
+        cp.last_peer_red_live[self][s] = true;
+      }
     }
     // Phase 3: Peer-DMA AllGather our reduced slice into every peer's recv_buf (in-place safe:
     // every peer's RS already finished reading my_sb..my_se before chunk_d2h_ev[s] fired!).

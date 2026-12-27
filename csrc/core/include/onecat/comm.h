@@ -248,7 +248,7 @@ OnecatStatus onecat_comm_top1x_argmax(OnecatComm comm, const void* local_packed,
                                       OnecatStream stream);
 
 // 1-RTT greedy Top-1 argmax over separate local_vals (FP32) and local_ids (INT32)
-// arrays across TP2/TP4/TP8 (NVLink, direct PCIe P2P, and host-mapped PCIe).
+// arrays across TP2/TP4/TP8 (NVLink & direct PCIe P2P) and TP2/TP4 (host-mapped PCIe).
 OnecatStatus onecat_comm_top1x_argmax_split(OnecatComm comm,
                                             const float* local_vals,
                                             const int32_t* local_ids,
