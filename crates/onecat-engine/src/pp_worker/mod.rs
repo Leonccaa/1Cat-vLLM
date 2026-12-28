@@ -8,6 +8,7 @@
 
 mod adaptive_verify;
 mod block_table_sync;
+mod cluster_boot;
 mod coordinator;
 mod dspark;
 mod frame_maintenance;

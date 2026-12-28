@@ -19,15 +19,16 @@ use crate::engine::StartupBreakdown;
 
 use super::adaptive_verify::{AdaptiveVerifyController, STAGING_BLOCKS_PER_SLOT, SpecSlotState};
 use super::block_table_sync::SlotBlockTableSync;
+use super::cluster_boot::collect_ready_reports;
 use super::frame_maintenance::FrameMaintenance;
 use super::ib_gate::{PpGateInit, encode_gate_addr};
 use super::pd_ctrl::PdClusterTransport;
 use super::radix_sync::DistributedRadixTracker;
 use super::stage_worker::LocalPpStagePool;
 use super::wire::{
-    PpStepWire, PpWireFrame, StageReadyReport, StageStepReply, TAG_CLUSTER_READY, TAG_HELLO,
-    TAG_NCCL_INIT, TAG_SHUTDOWN, TAG_STAGE_READY, TAG_STEP, TAG_TOKENS, WireReader, WireWriter,
-    parse_master_port, read_frame, write_frame,
+    PpStepWire, PpWireFrame, StageStepReply, TAG_CLUSTER_READY, TAG_HELLO, TAG_NCCL_INIT,
+    TAG_SHUTDOWN, TAG_STEP, TAG_TOKENS, WireReader, WireWriter, parse_master_port, read_frame,
+    write_frame,
 };
 
 #[derive(Debug, Clone)]
@@ -217,25 +218,7 @@ impl PpCoordinator {
 
         // Collect StageReadyReport from Stages 1..PP-1.
         let mut all_reports = vec![stage0_pool.report.clone()];
-        for (idx, sock) in peer_streams.iter_mut().enumerate() {
-            let stage_id = idx + 1;
-            let (tag, payload) = read_frame(sock).with_context(|| {
-                format!("failed reading TAG_STAGE_READY from PP stage {stage_id}")
-            })?;
-            if tag != TAG_STAGE_READY {
-                bail!("expected TAG_STAGE_READY from stage {stage_id}, got tag {tag}");
-            }
-            let rep = StageReadyReport::decode(&payload)?;
-            info!(
-                stage = stage_id,
-                usable_kv_blocks = rep.usable_kv_blocks,
-                pread_h2d_s = format!("{:.3}", rep.pread_h2d_s),
-                graph_s = format!("{:.3}", rep.graph_s),
-                buckets = ?rep.captured_buckets,
-                "PP stage ready"
-            );
-            all_reports.push(rep);
-        }
+        all_reports.extend(collect_ready_reports(&mut peer_streams)?);
 
         let raw_usable_kv_blocks = all_reports
             .iter()
