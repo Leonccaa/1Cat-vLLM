@@ -14,7 +14,9 @@
 pub mod capture;
 pub mod ctx_kv;
 pub mod forward;
+mod rope;
 pub mod round;
+pub(crate) use rope::{RopeTableKey, SharedDFlash2Rope};
 pub mod sharded;
 pub mod weights;
 
@@ -437,7 +439,7 @@ pub struct DFlash2Shared {
     pub final_norm: DevicePtr,
     pub layers: Vec<DFlash2LayerWeights>,
 
-    pub cos_sin_cache: DeviceBuffer,
+    pub cos_sin_cache: Arc<DeviceBuffer>,
     pub k_caches: Vec<DeviceBuffer>,
     pub v_caches: Vec<DeviceBuffer>,
     pub df_kv_bytes: usize,

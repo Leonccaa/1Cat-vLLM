@@ -21,7 +21,7 @@ use crate::LinearWeight;
 
 use super::{
     DFLASH2_MAX_TARGETS, DFlash2HostConfig, DFlash2LayerWeights, DFlash2Meta, DFlash2Shared,
-    PackedM8Weight, SharedDFlash2Engine, df_kv_buffer_layout,
+    PackedM8Weight, RopeTableKey, SharedDFlash2Engine, SharedDFlash2Rope, df_kv_buffer_layout,
 };
 
 pub use super::{detect_dflash2_meta, has_dflash2_weights, parse_dflash2_meta_slice};
@@ -61,8 +61,19 @@ impl SharedDFlash2Engine {
         sess: &Session,
         arena: &WeightArena,
         meta: &DFlash2Meta,
+        host: DFlash2HostConfig,
+        stream: OnecatStream,
+    ) -> Result<Self> {
+        Self::init_without_kv_with_rope(sess, arena, meta, host, stream, None)
+    }
+
+    pub(crate) fn init_without_kv_with_rope(
+        sess: &Session,
+        arena: &WeightArena,
+        meta: &DFlash2Meta,
         mut host: DFlash2HostConfig,
         stream: OnecatStream,
+        shared_rope: Option<SharedDFlash2Rope>,
     ) -> Result<Self> {
         // Apply the canonical architecture-level draft KV codec policy (`Tq4Nc -> Int8PerTokenHead`).
         host.kv_codec = onecat_plan::resolve_dflash2_draft_kv_codec(host.kv_codec, true, false);
@@ -253,15 +264,31 @@ impl SharedDFlash2Engine {
         let conv_proj_is_n_sharded = conv_proj_sharded_count > 0;
 
         let rope_theta = meta.rope_theta.unwrap_or(host.rope_theta);
-        let df_cos_sin = sess.alloc_buffer(host.max_pos * (df_head_dim as usize) * 4)?;
-        ops_attn::rope_init_fp64_cache(
-            DeviceMutPtr::from_buf(&df_cos_sin),
-            host.max_pos as i32,
-            df_head_dim,
-            rope_theta,
-            1.0,
-            stream,
-        )?;
+        let rope_key =
+            RopeTableKey::new(sess.device_id(), host.max_pos, df_head_dim, rope_theta, 1.0);
+        let df_cos_sin = if let Some(table) =
+            shared_rope.and_then(|candidate| candidate.into_matching(rope_key))
+        {
+            info!(
+                device = sess.device_id(),
+                max_pos = host.max_pos,
+                head_dim = df_head_dim,
+                shared_bytes = table.len(),
+                "DFlash2 reuses immutable target RoPE table"
+            );
+            table
+        } else {
+            let table = Arc::new(sess.alloc_buffer(host.max_pos * (df_head_dim as usize) * 4)?);
+            ops_attn::rope_init_fp64_cache(
+                DeviceMutPtr::from_buf(&table),
+                host.max_pos as i32,
+                df_head_dim,
+                rope_theta,
+                1.0,
+                stream,
+            )?;
+            table
+        };
 
         let mut d_aux_taps = Vec::with_capacity(target_layer_ids.len());
         for _ in 0..target_layer_ids.len() {
