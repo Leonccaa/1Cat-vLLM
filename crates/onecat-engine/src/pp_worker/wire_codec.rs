@@ -3,7 +3,6 @@
 // 1Cat-vLLM 2.0.0 — Binary Wire Codec (WireWriter/WireReader & PP Frame/Reply Serialization).
 
 use anyhow::{Result, bail};
-use onecat_kv::{StateL2DemoteOp, StateL2PromoteOp};
 use onecat_models::StepInput;
 
 use crate::request::{MAX_TOP_LOGPROBS, TokenLogprobInfo};
@@ -13,7 +12,7 @@ use super::wire::{
     REPLY_STATUS_ERR, REPLY_STATUS_OK, REPLY_STATUS_PREFILL_DSPARK, REPLY_STATUS_VERIFY6_DSPARK,
 };
 use super::wire_ext::{
-    decode_logprobs, decode_step_extensions, encode_logprobs, encode_step_extensions,
+    StateTierOps, decode_logprobs, decode_step_extensions, encode_logprobs, encode_step_extensions,
     logprobs_bits_eq, logprobs_wire_capacity, step_extensions_wire_capacity,
 };
 
@@ -191,8 +190,6 @@ pub(crate) struct PpStepWire {
     pub top_logprobs: Vec<usize>,
     pub restore_state_copies: Vec<(i32, i32)>,
     pub save_state_copies: Vec<(i32, i32)>,
-    pub state_l2_demote_ops: Vec<StateL2DemoteOp>,
-    pub state_l2_promote_ops: Vec<StateL2PromoteOp>,
     pub penalty_history_seeds: Vec<(i32, Vec<(i32, i32)>)>,
     pub all_greedy: bool,
     pub seeds: Vec<u64>,
@@ -241,8 +238,6 @@ impl PpStepWire {
             top_logprobs: Vec::new(),
             restore_state_copies: Vec::new(),
             save_state_copies: Vec::new(),
-            state_l2_demote_ops: Vec::new(),
-            state_l2_promote_ops: Vec::new(),
             penalty_history_seeds: Vec::new(),
             all_greedy: true,
             seeds: Vec::new(),
@@ -300,6 +295,7 @@ const PREFIX_DELTA_PIN: u8 = 1;
 const PREFIX_DELTA_EVICT: u8 = 2;
 const PREFIX_DELTA_RELEASE_SEQ: u8 = 3;
 const PREFIX_DELTA_RELEASE_SLOT: u8 = 4;
+const PREFIX_DELTA_STATE_TIER: u8 = 5;
 
 /// Compact prefix-cache control delta piggybacked inside `PpWireFrame` (zero extra network RTT)
 /// so PP Stages 1..P-1 maintain exact lockstep KV/MLA block state with Stage 0's `RadixCache`.
@@ -325,6 +321,9 @@ pub(crate) enum PrefixControlDelta {
     ReleaseSlot {
         slot: i32,
     },
+    /// Copies between the GPU state slots and the host slab: they wait for a frame like the other
+    /// deltas, and a stage runs them in this order.
+    StateTier(StateTierOps),
 }
 
 impl PrefixControlDelta {
@@ -361,6 +360,10 @@ impl PrefixControlDelta {
                 w.u8(PREFIX_DELTA_RELEASE_SLOT);
                 w.i32(*slot);
             }
+            Self::StateTier(ops) => {
+                w.u8(PREFIX_DELTA_STATE_TIER);
+                ops.encode_into(w);
+            }
         }
     }
 
@@ -395,6 +398,7 @@ impl PrefixControlDelta {
                 let slot = r.i32()?;
                 Ok(Self::ReleaseSlot { slot })
             }
+            PREFIX_DELTA_STATE_TIER => Ok(Self::StateTier(StateTierOps::decode_from(r)?)),
             other => bail!("unexpected PrefixControlDelta tag {other}"),
         }
     }
@@ -596,8 +600,6 @@ impl PpWireFrame {
                     top_logprobs: ext.top_logprobs,
                     restore_state_copies: ext.restore_state_copies,
                     save_state_copies: ext.save_state_copies,
-                    state_l2_demote_ops: ext.state_l2_demote_ops,
-                    state_l2_promote_ops: ext.state_l2_promote_ops,
                     penalty_history_seeds: ext.penalty_history_seeds,
                     all_greedy,
                     seeds,

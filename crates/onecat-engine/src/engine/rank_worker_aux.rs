@@ -14,6 +14,7 @@ use onecat_ops::{OnecatStream, device_query};
 use onecat_plan::SpecAccelPolicy;
 use tracing::warn;
 
+use super::super::host_state_slab::require_state_slab;
 use super::super::rank_worker_init::{
     ActiveRankState, RankCtx, capture_decode_bucket_lockstep, capture_mtp_bucket_lockstep,
 };
@@ -311,9 +312,7 @@ pub(super) fn execute_state_l2_demotes_lockstep(
     if demote_ops.is_empty() {
         return Ok(());
     }
-    let Some(ref mut slab) = st.state_slab else {
-        return Ok(());
-    };
+    let slab = require_state_slab(st.state_slab.as_mut())?;
     let runner = st.runner.as_ref();
     if slab.needs_materialization(demote_ops) {
         run_lockstep_cuda_alloc(
@@ -337,9 +336,7 @@ pub(super) fn execute_state_l2_promotes_lockstep(
     if promote_ops.is_empty() {
         return Ok(());
     }
-    let Some(ref mut slab) = st.state_slab else {
-        return Ok(());
-    };
+    let slab = require_state_slab(st.state_slab.as_mut())?;
     let runner = st.runner.as_ref();
     slab.execute_promotes(runner, promote_ops, stream)
 }

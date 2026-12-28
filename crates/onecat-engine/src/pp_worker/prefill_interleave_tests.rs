@@ -635,7 +635,7 @@ fn split_sub_step_metadata_preserves_prefix_state_and_penalties() {
     let plan1 = plan_prefill_sub_chunks(&step1.input.query_start_loc, false, true, 4, 4096);
     assert_eq!(plan1.len(), 4);
     for (idx, item) in plan1.iter().enumerate() {
-        let sub = build_prefill_sub_step(&step1, item, 64, idx == 0);
+        let sub = build_prefill_sub_step(&step1, item, 64);
         assert_eq!(sub.input.num_tokens, 1024);
         assert_eq!(sub.input.seq_lens, vec![((idx + 1) * 1024) as i32]);
         assert_eq!(sub.input.positions[0], (idx * 1024) as i32);
@@ -673,7 +673,7 @@ fn split_sub_step_metadata_preserves_prefix_state_and_penalties() {
     let plan_tail = plan_prefill_sub_chunks(&step_tail.input.query_start_loc, true, true, 4, 4096);
     assert_eq!(plan_tail.len(), 4);
     for (idx, item) in plan_tail.iter().enumerate() {
-        let sub = build_prefill_sub_step(&step_tail, item, 320, idx == 0);
+        let sub = build_prefill_sub_step(&step_tail, item, 320);
         assert_eq!(sub.input.num_tokens, 1024);
         assert_eq!(sub.input.seq_lens, vec![16384 + ((idx + 1) * 1024) as i32]);
         assert_eq!(sub.input.positions[0], 16384 + (idx * 1024) as i32);

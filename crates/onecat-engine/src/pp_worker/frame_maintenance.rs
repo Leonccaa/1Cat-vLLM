@@ -14,8 +14,11 @@
 
 use std::sync::Arc;
 
+use onecat_kv::{StateL2DemoteOp, StateL2PromoteOp};
+
 use super::coordinator::PpCoordinator;
 use super::wire::{PpStepWire, PpWireFrame, PrefixControlDelta};
+use super::wire_ext::StateTierOps;
 
 /// What the stages do before the forward of the next frame.
 #[derive(Debug, Default)]
@@ -73,6 +76,20 @@ impl FrameMaintenance {
 }
 
 impl PpCoordinator {
+    /// Takes over the host state copies of a scheduled step. The scheduler counts them as done, and
+    /// the step itself may need no frame (rounds that ran ahead can answer all of it).
+    pub(crate) fn queue_state_tier_ops(
+        &mut self,
+        demotes: Vec<StateL2DemoteOp>,
+        promotes: Vec<StateL2PromoteOp>,
+    ) {
+        if !demotes.is_empty() || !promotes.is_empty() {
+            let ops = StateTierOps { demotes, promotes };
+            self.maintenance
+                .queue_delta(PrefixControlDelta::StateTier(ops));
+        }
+    }
+
     /// The next frame to send: `step` behind everything that waits for the stages.
     pub(super) fn next_frame(
         &mut self,

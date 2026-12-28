@@ -5,9 +5,11 @@
 use anyhow::{Result, bail};
 use onecat_kv::{StateL2DemoteOp, StateL2PromoteOp};
 
+use crate::engine::host_state_slab::require_state_slab;
 use crate::request::TokenLogprobInfo;
 
 use super::block_table_sync::BlockTableDelta;
+use super::wire::PrefixControlDelta;
 use super::wire_codec::{PpStepWire, WireReader, WireWriter};
 
 const EXT_LOGIT_BIAS: u8 = 1 << 0;
@@ -16,14 +18,12 @@ const EXT_LOGPROBS: u8 = 1 << 2;
 const EXT_STATE_COPIES: u8 = 1 << 3;
 const EXT_BLOCK_TABLE_DELTA: u8 = 1 << 4;
 const EXT_PENALTY_SEEDS: u8 = 1 << 5;
-const EXT_STATE_L2: u8 = 1 << 6;
 const EXT_KNOWN_MASK: u8 = EXT_LOGIT_BIAS
     | EXT_TOKEN_MASK
     | EXT_LOGPROBS
     | EXT_STATE_COPIES
     | EXT_BLOCK_TABLE_DELTA
-    | EXT_PENALTY_SEEDS
-    | EXT_STATE_L2;
+    | EXT_PENALTY_SEEDS;
 
 /// Result of one coordinated PP step (standard prefill/decode, Jump-Forward, or DSpark5 verify).
 #[derive(Debug, Clone)]
@@ -45,6 +45,72 @@ pub(crate) fn widest_draft_count(verify_len_per_seq: &[usize]) -> usize {
         .map_or(0, |len| len.saturating_sub(1))
 }
 
+/// The host state copies of one step: the demotions run before the promotions.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct StateTierOps {
+    pub(super) demotes: Vec<StateL2DemoteOp>,
+    pub(super) promotes: Vec<StateL2PromoteOp>,
+}
+
+/// For a stage that reports no host state slots (the looped ones): a state copy sent to it is an error.
+pub(super) fn refuse_state_tier(deltas: &[PrefixControlDelta]) -> Result<()> {
+    let copies = |d: &PrefixControlDelta| matches!(d, PrefixControlDelta::StateTier(_));
+    if deltas.iter().any(copies) {
+        require_state_slab(None::<()>)?;
+    }
+    Ok(())
+}
+
+/// Wire size of one `StateL2DemoteOp` or `StateL2PromoteOp`.
+const STATE_OP_BYTES: usize = 16;
+
+impl StateTierOps {
+    pub(super) fn encode_into(&self, w: &mut WireWriter) {
+        w.u32(self.demotes.len() as u32);
+        for op in &self.demotes {
+            w.u64(op.block_hash);
+            w.u32(op.src_l1_slot as u32);
+            w.u32(op.l2_state_slot as u32);
+        }
+        w.u32(self.promotes.len() as u32);
+        for op in &self.promotes {
+            w.u64(op.block_hash);
+            w.u32(op.l2_state_slot as u32);
+            w.u32(op.dst_l1_slot as u32);
+        }
+    }
+
+    pub(super) fn decode_from(r: &mut WireReader<'_>) -> Result<Self> {
+        let count = |r: &mut WireReader<'_>| -> Result<usize> {
+            let n = r.u32()? as usize;
+            if n > r.remaining() / STATE_OP_BYTES {
+                bail!(
+                    "wire frame truncated for {n} state copies (remaining {} bytes)",
+                    r.remaining()
+                );
+            }
+            Ok(n)
+        };
+        let mut demotes = Vec::new();
+        for _ in 0..count(r)? {
+            demotes.push(StateL2DemoteOp {
+                block_hash: r.u64()?,
+                src_l1_slot: r.u32()? as usize,
+                l2_state_slot: r.u32()? as usize,
+            });
+        }
+        let mut promotes = Vec::new();
+        for _ in 0..count(r)? {
+            promotes.push(StateL2PromoteOp {
+                block_hash: r.u64()?,
+                l2_state_slot: r.u32()? as usize,
+                dst_l1_slot: r.u32()? as usize,
+            });
+        }
+        Ok(Self { demotes, promotes })
+    }
+}
+
 #[derive(Debug, Default)]
 pub(super) struct StepWireExtensions {
     pub(super) logit_bias: Vec<Vec<(i32, f32)>>,
@@ -53,8 +119,6 @@ pub(super) struct StepWireExtensions {
     pub(super) top_logprobs: Vec<usize>,
     pub(super) restore_state_copies: Vec<(i32, i32)>,
     pub(super) save_state_copies: Vec<(i32, i32)>,
-    pub(super) state_l2_demote_ops: Vec<StateL2DemoteOp>,
-    pub(super) state_l2_promote_ops: Vec<StateL2PromoteOp>,
     pub(super) block_table_deltas: Vec<BlockTableDelta>,
     pub(super) penalty_history_seeds: Vec<(i32, Vec<(i32, i32)>)>,
 }
@@ -79,9 +143,6 @@ pub(super) fn step_extensions_wire_capacity(
     }
     if !s.restore_state_copies.is_empty() || !s.save_state_copies.is_empty() {
         cap += 8 + (s.restore_state_copies.len() + s.save_state_copies.len()) * 8;
-    }
-    if !s.state_l2_demote_ops.is_empty() || !s.state_l2_promote_ops.is_empty() {
-        cap += 8 + (s.state_l2_demote_ops.len() + s.state_l2_promote_ops.len()) * 16;
     }
     if let Some(deltas) = bt_deltas
         && !deltas.is_empty()
@@ -127,9 +188,6 @@ pub(super) fn encode_step_extensions(
     }
     if !s.penalty_history_seeds.is_empty() {
         flags |= EXT_PENALTY_SEEDS;
-    }
-    if !s.state_l2_demote_ops.is_empty() || !s.state_l2_promote_ops.is_empty() {
-        flags |= EXT_STATE_L2;
     }
     if flags == 0 {
         return;
@@ -199,20 +257,6 @@ pub(super) fn encode_step_extensions(
                 w.i32(tok_id);
                 w.i32(cnt);
             }
-        }
-    }
-    if flags & EXT_STATE_L2 != 0 {
-        w.u32(s.state_l2_demote_ops.len() as u32);
-        for op in &s.state_l2_demote_ops {
-            w.u64(op.block_hash);
-            w.u32(op.src_l1_slot as u32);
-            w.u32(op.l2_state_slot as u32);
-        }
-        w.u32(s.state_l2_promote_ops.len() as u32);
-        for op in &s.state_l2_promote_ops {
-            w.u64(op.block_hash);
-            w.u32(op.l2_state_slot as u32);
-            w.u32(op.dst_l1_slot as u32);
         }
     }
 }
@@ -379,41 +423,6 @@ pub(super) fn decode_step_extensions(r: &mut WireReader<'_>) -> Result<StepWireE
             seeds.push((slot, entries));
         }
         ext.penalty_history_seeds = seeds;
-    }
-
-    if flags & EXT_STATE_L2 != 0 {
-        let n_demote = r.u32()? as usize;
-        if n_demote > r.remaining() / 16 {
-            bail!(
-                "wire frame truncated for state_l2_demote_ops len {n_demote} (remaining {} bytes)",
-                r.remaining()
-            );
-        }
-        let mut demotes = Vec::with_capacity(n_demote);
-        for _ in 0..n_demote {
-            demotes.push(StateL2DemoteOp {
-                block_hash: r.u64()?,
-                src_l1_slot: r.u32()? as usize,
-                l2_state_slot: r.u32()? as usize,
-            });
-        }
-        let n_promote = r.u32()? as usize;
-        if n_promote > r.remaining() / 16 {
-            bail!(
-                "wire frame truncated for state_l2_promote_ops len {n_promote} (remaining {} bytes)",
-                r.remaining()
-            );
-        }
-        let mut promotes = Vec::with_capacity(n_promote);
-        for _ in 0..n_promote {
-            promotes.push(StateL2PromoteOp {
-                block_hash: r.u64()?,
-                l2_state_slot: r.u32()? as usize,
-                dst_l1_slot: r.u32()? as usize,
-            });
-        }
-        ext.state_l2_demote_ops = demotes;
-        ext.state_l2_promote_ops = promotes;
     }
 
     Ok(ext)

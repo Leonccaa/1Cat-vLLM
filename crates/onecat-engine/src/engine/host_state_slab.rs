@@ -11,7 +11,7 @@
 // `plan.prefix_state.l2_host_bytes_per_rank`. Pinned on the rank threads instead, a chunk of 172 MiB
 // stopped generation on all four GPUs for about half a second (Muse-Glimmer TP4, 4 slots a chunk).
 
-use anyhow::{Result, bail};
+use anyhow::{Context, Result, bail};
 use onecat_kv::{StateL2DemoteOp, StateL2PromoteOp};
 use onecat_models::ModelRunner;
 use onecat_models::blocks::PagedKvArena;
@@ -71,6 +71,14 @@ pub(super) fn compute_state_chunk_geometry(slot_bytes: usize, max_slots: usize) 
     (spc, max_slots.div_ceil(spc))
 }
 
+/// The bytes of chunk `index`: the last one holds only the slots that are left, so that the slab never
+/// pins more than its `max_slots`.
+fn state_chunk_bytes(slot_bytes: usize, max_slots: usize, index: usize) -> usize {
+    let (slots_per_chunk, _) = compute_state_chunk_geometry(slot_bytes, max_slots);
+    let left = max_slots.saturating_sub(index * slots_per_chunk);
+    slots_per_chunk.min(left) * slot_bytes
+}
+
 /// Whether a rank keeps an L2 prefix-state slab: the model keeps per-sequence state outside the KV
 /// blocks and has a snapshot slot for it (otherwise prefix reuse is off), `plan.prefix_state`
 /// enables L2 state tiering (not with `--hicache-gb 0` or tight host RAM), and the runner can
@@ -86,6 +94,24 @@ pub(super) fn rank_state_slab_enabled(
         && num_prefix_state_slots > 0
         && plan.prefix_state.l2_state_enabled()
         && state_host_bytes_per_slot > 0
+}
+
+/// Chunk `index`, taking every missing chunk up to it: the feeder hands them out in the order of the
+/// slab, and the last one is shorter than the others, so none may land in another one's place.
+fn chunk_in_order<'a, T: Send + 'static>(
+    chunks: &'a mut [Option<T>],
+    index: usize,
+    feeder: &ChunkFeeder<T>,
+) -> Result<&'a mut T> {
+    for chunk in &mut chunks[..index] {
+        if chunk.is_none() {
+            *chunk = Some(feeder.take()?);
+        }
+    }
+    match &mut chunks[index] {
+        Some(chunk) => Ok(chunk),
+        empty => Ok(empty.insert(feeder.take()?)),
+    }
 }
 
 /// Makes chunks on a thread of its own, one ahead of their use. The thread ends after `count` chunks,
@@ -156,6 +182,12 @@ impl HostChunkBuf {
     }
 }
 
+/// The host state slab a state copy needs. The scheduler plans copies only if every rank reported
+/// host slots, so a rank without a slab cannot skip one: the state would silently be lost.
+pub(crate) fn require_state_slab<T>(slab: Option<T>) -> Result<T> {
+    slab.context("host state copy on a rank without a host state slab")
+}
+
 /// Per-rank bounded, chunked L2 CPU host slab for Premix decoupled prefix states.
 /// Single-node ranks use [`Self::alloc`] (lazy chunk pinning); PP ranks use
 /// [`Self::alloc_prepinned`] inside the startup barrier window so runtime DMA never calls
@@ -213,12 +245,15 @@ impl HostStateSlab {
 
         let mut chunks = Vec::with_capacity(num_chunks);
         chunks.resize_with(num_chunks, || None);
-        let chunk_bytes = slots_per_chunk
+        max_slots
             .checked_mul(slot_bytes)
-            .ok_or_else(|| anyhow::anyhow!("HostStateSlab chunk byte size overflow"))?;
+            .ok_or_else(|| anyhow::anyhow!("HostStateSlab byte size overflow"))?;
+        let mut next_chunk = 0;
         let device_id = sess.device_id();
         let feeder = ChunkFeeder::start(format!("state-pin-{rank}"), num_chunks, move || {
             let _numa = NumaInterleaveGuard::enter();
+            let chunk_bytes = state_chunk_bytes(slot_bytes, max_slots, next_chunk);
+            next_chunk += 1;
             match PinnedBuf::prefaulted(device_id, chunk_bytes) {
                 Ok(buf) => Ok(HostChunkBuf::Pinned(buf)),
                 Err(e) => {
@@ -270,14 +305,15 @@ impl HostStateSlab {
 
         let (slots_per_chunk, num_chunks) =
             compute_state_chunk_geometry(slot_bytes, requested_slots);
-        let chunk_bytes = slots_per_chunk
+        requested_slots
             .checked_mul(slot_bytes)
-            .ok_or_else(|| anyhow::anyhow!("HostStateSlab chunk byte size overflow"))?;
+            .ok_or_else(|| anyhow::anyhow!("HostStateSlab byte size overflow"))?;
         let device_id = sess.device_id();
         let mut chunks = Vec::with_capacity(num_chunks);
         {
             let _numa = NumaInterleaveGuard::enter();
             for chunk_idx in 0..num_chunks {
+                let chunk_bytes = state_chunk_bytes(slot_bytes, requested_slots, chunk_idx);
                 match PinnedBuf::prefaulted(device_id, chunk_bytes) {
                     Ok(buf) => chunks.push(Some(HostChunkBuf::Pinned(buf))),
                     Err(e) => {
@@ -307,10 +343,7 @@ impl HostStateSlab {
             max_slots,
             pinned_chunks = chunks.len(),
             slot_mb = format_args!("{:.2}", slot_bytes as f64 / (1024.0 * 1024.0)),
-            pinned_mb = format_args!(
-                "{:.1}",
-                (chunks.len() * chunk_bytes) as f64 / (1024.0 * 1024.0)
-            ),
+            pinned_mb = format_args!("{:.1}", (max_slots * slot_bytes) as f64 / (1024.0 * 1024.0)),
             slots_per_chunk,
             auto_enabled = plan.prefix_state.l2_auto_enabled,
             "initialized startup-prepinned Premix L2 HostStateSlab (0 runtime cudaHostAlloc)"
@@ -351,15 +384,12 @@ impl HostStateSlab {
         }
         let chunk_idx = l2_state_slot / self.slots_per_chunk;
         let in_chunk = l2_state_slot % self.slots_per_chunk;
-        if self.chunks[chunk_idx].is_none() {
-            let feeder = self.feeder.as_ref().ok_or_else(|| {
+        let chunk = match &self.feeder {
+            Some(feeder) => chunk_in_order(&mut self.chunks, chunk_idx, feeder)?,
+            None => self.chunks[chunk_idx].as_mut().ok_or_else(|| {
                 anyhow::anyhow!("HostStateSlab chunk {chunk_idx} was not pre-pinned at startup")
-            })?;
-            self.chunks[chunk_idx] = Some(feeder.take()?);
-        }
-        let chunk = self.chunks[chunk_idx]
-            .as_mut()
-            .ok_or_else(|| anyhow::anyhow!("HostStateSlab chunk {chunk_idx} missing"))?;
+            })?,
+        };
         Ok(chunk.as_host_mut_ptr().byte_add(in_chunk * self.slot_bytes))
     }
 
@@ -564,6 +594,12 @@ mod tests {
     }
 
     #[test]
+    fn a_state_copy_without_a_slab_is_an_error() {
+        assert!(require_state_slab(None::<()>).is_err());
+        assert!(require_state_slab(Some(())).is_ok());
+    }
+
+    #[test]
     fn chunk_geometry_bounds_chunk_size_and_slot_coverage() {
         // DeepSeek-V4.1 (~1.5 MiB/slot, 2048 slots) -> 64 slots/chunk (~96 MiB), 32 chunks.
         let (spc, n) = compute_state_chunk_geometry(1_536 * 1024, 2048);
@@ -602,5 +638,27 @@ mod tests {
         budget.l2_host_bytes_per_rank = 512 * 1024 * 1024;
         budget.l2_auto_enabled = true;
         assert_eq!(compute_prepinned_budget_bytes(&budget), 512 * 1024 * 1024);
+    }
+
+    #[test]
+    fn the_chunks_together_hold_exactly_the_slots_of_the_slab() {
+        // 13 snapshots of 35 MiB: chunks of 4, and one left over.
+        let slot = 35 * 1024 * 1024;
+        let chunks: Vec<usize> = (0..4).map(|i| state_chunk_bytes(slot, 13, i)).collect();
+        assert_eq!(chunks, [4 * slot, 4 * slot, 4 * slot, slot]);
+    }
+
+    /// A slot of the last chunk used first must not put that shorter chunk into the first place.
+    #[test]
+    fn a_later_chunk_needed_first_keeps_its_place() {
+        let mut next = 0;
+        let f = ChunkFeeder::start("t".into(), 3, move || {
+            next += 1;
+            Ok(next - 1)
+        })
+        .expect("thread");
+        let mut chunks = [None, None, None];
+        assert_eq!(*chunk_in_order(&mut chunks, 2, &f).expect("chunk"), 2);
+        assert_eq!(chunks, [Some(0), Some(1), Some(2)]);
     }
 }

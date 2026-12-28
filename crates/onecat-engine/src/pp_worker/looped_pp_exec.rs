@@ -30,6 +30,7 @@ use super::wire::{
     PpWireFrame, PrefixControlDelta, STEP_LOOP_OP_BOTH, STEP_LOOP_OP_FLUSH_B,
     STEP_LOOP_OP_INTERLEAVE, STEP_LOOP_OP_MASK, STEP_LOOP_OP_PASS_A_ONLY, StageStepReply,
 };
+use super::wire_ext::refuse_state_tier;
 
 struct LoopedExecCtx<'a> {
     rank: usize,
@@ -63,6 +64,7 @@ fn apply_frame_maintenance(
     async_state: &mut StageAsyncState,
     frame: &PpWireFrame,
 ) -> Result<()> {
+    refuse_state_tier(&frame.prefix_deltas)?;
     if !frame.prefix_deltas.is_empty() {
         if ctx.rank == 0 {
             async_state

@@ -272,6 +272,11 @@ pub(super) fn pp_coordinator_loop(
             }
         }
 
+        pp_coord.queue_state_tier_ops(
+            std::mem::take(&mut scheduled.state_l2_demote_ops),
+            std::mem::take(&mut scheduled.state_l2_promote_ops),
+        );
+
         // Always allow DSpark5 at step granularity; `PpCoordinator::execute_step_multi` isolates
         // individual masked / logprobs sequences per-seq without stalling other seqs.
         let allow_dspark = true;
@@ -324,8 +329,6 @@ pub(super) fn pp_coordinator_loop(
             top_logprobs,
             restore_state_copies: scheduled.restore_gdn_copies.clone(),
             save_state_copies: scheduled.save_gdn_copies.clone(),
-            state_l2_demote_ops: std::mem::take(&mut scheduled.state_l2_demote_ops),
-            state_l2_promote_ops: std::mem::take(&mut scheduled.state_l2_promote_ops),
             penalty_history_seeds,
             all_greedy,
             seeds,

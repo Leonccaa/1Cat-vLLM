@@ -579,3 +579,7 @@ impl Drop for PpCoordinator {
 #[cfg(test)]
 #[path = "kv_copy_order_tests.rs"]
 mod kv_copy_order_tests;
+
+#[cfg(test)]
+#[path = "state_tier_order_tests.rs"]
+mod state_tier_order_tests;
