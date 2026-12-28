@@ -3,13 +3,15 @@
 
 use super::*;
 
-/// A small byte-level BPE tokenizer with the flags chat models use for their special tokens.
+/// A small byte-level BPE tokenizer with the flags chat models use for their special tokens. White
+/// space merges with white space, so its ids show where the pre-tokenizer cut.
 fn hf(normalizer: &str, pre_tokenizer: &str, flags: &str) -> OnecatTokenizer {
     let mut vocab: Vec<String> = (33u8..=126)
         .map(|b| (b as char).to_string())
         .chain(["Ġ".to_string(), "Ċ".to_string()])
         .collect();
     vocab.extend(["he", "ll", "hell", "Ġw", "or"].map(String::from));
+    vocab.extend(["ĊĊ", "ĠĊ", "ĊĠ", "ĠĠ", "!Ċ", "/Ċ", "Ċ/", "Ċ#", "Ċz"].map(String::from));
     let entries: serde_json::Map<String, serde_json::Value> = vocab
         .iter()
         .enumerate()
@@ -24,7 +26,7 @@ fn hf(normalizer: &str, pre_tokenizer: &str, flags: &str) -> OnecatTokenizer {
         "normalizer":{normalizer},"pre_tokenizer":{pre_tokenizer},"post_processor":null,"decoder":null,
         "model":{{"type":"BPE","dropout":null,"unk_token":null,"continuing_subword_prefix":null,
           "end_of_word_suffix":null,"fuse_unk":false,"byte_fallback":false,"vocab":{},
-          "merges":["h e","l l","he ll","Ġ w","o r"]}}}}"#,
+          "merges":["h e","l l","he ll","Ġ w","o r","Ċ Ċ","Ġ Ċ","Ċ Ġ","Ġ Ġ","! Ċ","/ Ċ","Ċ /","Ċ #","Ċ z"]}}}}"#,
         serde_json::Value::Object(entries)
     );
     OnecatTokenizer::from_hf(tokenizers::Tokenizer::from_bytes(json.as_bytes()).unwrap())
@@ -48,14 +50,14 @@ fn gives_the_same_ids_as_the_tokenizer_cold_warm_and_in_parallel() {
     let tok = hf("null", BYTE_LEVEL, PLAIN);
     let cache = PromptTokenCache::new(&tok);
     assert!(cache.specials.is_some());
-    // The last is above PARALLEL_MIN_BYTES; each is a longer version of the one before, as turns are.
+    // The last is worth all threads; each is a longer version of the one before, as turns are.
     for turns in [1, 2, 40, 1200] {
         let text = conversation(turns);
         let want = tok.encode_prompt(&text).unwrap();
         assert_eq!(cache.encode_prompt(&tok, &text).unwrap(), want);
         assert_eq!(cache.encode_prompt(&tok, &text).unwrap(), want);
     }
-    assert!(conversation(1200).len() > PARALLEL_MIN_BYTES);
+    assert!(conversation(1200).len() > MAX_THREADS * THREAD_MIN_BYTES);
     for text in [
         "",
         "<|a|>",
@@ -155,6 +157,97 @@ fn stays_within_its_limit_and_keeps_what_is_used() {
     let mut kept = cache.kept.lock();
     assert!(kept.get(used, limit).is_some());
     assert!(kept.young.len() + kept.old.len() < 60);
+}
+
+/// The patterns of Qwen 3.8, Qwen4, Muse Glimmer and Mistral's Tekken.
+const LINE_PATTERNS: [&str; 4] = [
+    r"(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\r\n\p{L}\p{N}]?\p{L}+|\p{N}| ?[^\s\p{L}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+",
+    r"(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\r\n\p{L}\p{N}]?[\p{L}\p{M}]+|\p{N}| ?[^\s\p{L}\p{M}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+",
+    r"[^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]*[\p{Ll}\p{Lm}\p{Lo}\p{M}]+(?i:'s|'t|'re|'ve|'m|'ll|'d)?|[^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]+[\p{Ll}\p{Lm}\p{Lo}\p{M}]*(?i:'s|'t|'re|'ve|'m|'ll|'d)?|\p{N}{1,3}| ?[^\s\p{L}\p{N}]+[\r\n/]*|\s*[\r\n]+|\s+(?!\S)|\s+",
+    r"[^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]*[\p{Ll}\p{Lm}\p{Lo}\p{M}]+|[^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]+[\p{Ll}\p{Lm}\p{Lo}\p{M}]*|\p{N}{1,3}(?=(?:\p{N}{3})*(?!\p{N}))|\p{N}{1,2}| ?[^\s\p{L}\p{N}]+[\r\n/]*|\s*[\r\n]+|\s+(?!\S)|\s+",
+];
+
+fn split_by(pattern: &str) -> OnecatTokenizer {
+    let pre = serde_json::json!({"type": "Sequence", "pretokenizers": [
+        {"type": "Split", "pattern": {"Regex": pattern}, "behavior": "Isolated", "invert": false},
+        {"type": "ByteLevel", "add_prefix_space": false, "trim_offsets": false, "use_regex": false}]});
+    hf("null", &pre.to_string(), PLAIN)
+}
+
+#[test]
+fn a_long_text_cut_at_its_lines_gives_the_same_ids() {
+    // Everything around line breaks that a pattern might take for one match, in changing order.
+    let bits = [
+        "hello", "world", "He's", " or", "\n", "\n\n", " \n", "\n ", "\r\n", "\t", "  ", "!\n",
+        "//\n", "/", "}\n\n", "12", "3\n", "\nA", "\nz", "'ll", "\n'll", "-", "_x", "\n#",
+        "\n    ", ".",
+    ];
+    let mut at = 7u64;
+    let text: String = (0..9_000)
+        .map(|_| {
+            at = at
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            bits[(at >> 33) as usize % bits.len()]
+        })
+        .collect();
+    for pattern in LINE_PATTERNS {
+        let tok = split_by(pattern);
+        let cache = PromptTokenCache::new(&tok);
+        assert!(cache.lines, "{pattern}");
+        for len in [text.len(), 10_000, 3_000, 900] {
+            let want = tok.encode_prompt(&text[..len]).unwrap();
+            let parts = parts_at_lines(&text[..len], 500);
+            assert!(len < 2_000 || parts.count() > 2);
+            let got = cache.encode_prompt(&tok, &text[..len]).unwrap();
+            assert!(got == want, "{pattern}, {len} bytes");
+        }
+    }
+}
+
+/// JSON, indented code, lists and numbers: hardly a line starts with a letter.
+#[test]
+fn indented_lines_are_cut_too() {
+    let text = "{\n  \"a\": [\n\t1,\n    -2.5\n  ],\n\n  \"b\": {}\n}\n# c\n/ d\n  / e\n \n 'll\n"
+        .repeat(60);
+    let parts: Vec<&str> = parts_at_lines(&text, 200).collect();
+    assert!(parts.len() > 15, "{} parts", parts.len());
+    assert_eq!(parts.concat(), text);
+    for pattern in LINE_PATTERNS {
+        let tok = split_by(pattern);
+        let ids: Vec<u32> = parts
+            .iter()
+            .flat_map(|p| tok.encode_prompt(p).unwrap())
+            .collect();
+        assert!(ids == tok.encode_prompt(&text).unwrap(), "{pattern}");
+    }
+}
+
+/// A slash right behind a line break belongs to the match before it, and so may another line break
+/// behind blanks.
+#[test]
+fn no_cut_where_a_match_may_go_on() {
+    for text in ["ab}\n/x", "ab\n  \n", "ab\n\r\n", "ab\n\u{a0}x", "ab\n  "] {
+        assert_eq!(parts_at_lines(text, 1).next(), Some(text), "{text:?}");
+    }
+}
+
+#[test]
+fn a_pattern_that_looks_across_lines_is_not_cut() {
+    // GPT-2: the last line break before a word is a match of its own. And patterns that may take
+    // anything along, or white space at another place.
+    let gpt2 = r"'s|'t|'re|'ve|'m|'ll|'d| ?\p{L}+| ?\p{N}+| ?[^\s\p{L}\p{N}]+|\s+(?!\S)|\s+";
+    let tail = r"|\s*[\r\n]+|\s+(?!\S)|\s+";
+    for pattern in [
+        gpt2.to_string(),
+        format!(r"\s?\p{{L}}+{tail}"),
+        format!(r"\p{{L}}+.?{tail}"),
+        format!(r"[^\p{{N}}]\p{{L}}+{tail}"),
+        format!(r"\n\p{{L}}+{tail}"),
+    ] {
+        assert!(!split_by(&pattern).splits_at_lines(), "{pattern}");
+    }
+    assert!(!hf("null", BYTE_LEVEL, PLAIN).splits_at_lines());
 }
 
 #[test]
