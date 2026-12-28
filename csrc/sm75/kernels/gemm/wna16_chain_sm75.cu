@@ -725,6 +725,15 @@ extern "C" OnecatStatus onecat_dense_fp8_qpn8_chain2_m8(
     int32_t m, int32_t k1, int32_t n1, int32_t n2, int32_t block_n,
     int32_t block_k, OnecatStream stream) {
   if (m <= 0) return ONECAT_OK;
+  // [n1, k1] = [2048, 4096] is the two-group wo_a: group g reads its own 4096
+  // columns of A. One dense GEMM cannot express it; the caller then runs the
+  // two groups itself.
+  if (n1 == 2048 && k1 == 4096) {
+    onecat::detail::set_last_error(
+        "onecat_dense_fp8_qpn8_chain2_m8: two-group wo_a is not implemented on "
+        "sm75");
+    return ONECAT_ERR_UNSUPPORTED;
+  }
   OnecatStatus st = run_fp8_qpn8_gemm_sm75(sess, a_fp16, w1_codes, w1_scales,
                                            mid_fp16, ws_part_fp32, ws_bytes, m,
                                            n1, k1, block_n, block_k, stream);
@@ -742,35 +751,62 @@ extern "C" OnecatStatus onecat_dense_fp8_qpn8_qkv_chain_m8(
     void* kv_lat_fp16, void* q_out_fp16, void* idx_out_fp16,
     float* ws_part_fp32, size_t ws_bytes, int32_t m, int32_t block_n,
     int32_t block_k, float norm_eps, OnecatStream stream) {
+  // The entry point carries no sizes: they are those of DeepSeek V4.1, as in
+  // the Volta kernel (x [m, 5120] -> q_lat 1280 and kv_lat 512, then
+  // RMSNorm(q_lat) -> q_out 4096 and idx_out 1024).
+  constexpr int32_t kHidden = 5120;
+  constexpr int32_t kQLatent = 1280;
+  constexpr int32_t kKvLatent = 512;
+  constexpr int32_t kQOut = 4096;
+  constexpr int32_t kIdxOut = 1024;
   if (m <= 0) return ONECAT_OK;
-  OnecatStatus st = run_fp8_qpn8_gemm_sm75(sess, x_fp16, wqa_codes, wqa_scales,
-                                           q_lat_fp16, ws_part_fp32, ws_bytes,
-                                           m, 1280, 2560, block_n, block_k,
-                                           stream);
+  if (!x_fp16 || !wqa_codes || !wqa_scales || !wkv_codes || !wkv_scales ||
+      !q_norm_w_fp16 || !wqb_codes || !wqb_scales || !q_lat_fp16 ||
+      !kv_lat_fp16 || !q_out_fp16 || !ws_part_fp32) {
+    onecat::detail::set_last_error(
+        "onecat_dense_fp8_qpn8_qkv_chain_m8: null pointer");
+    return ONECAT_ERR_INVALID_ARG;
+  }
+  // The normalised q_lat lives at the start of the workspace, so q_lat_fp16
+  // keeps the raw projection as on sm70.
+  const size_t norm_bytes =
+      align_up_size(static_cast<size_t>(m) * kQLatent * sizeof(half), 256u);
+  if (m > 8 || block_n <= 0 || (block_n & 31) != 0 || block_k <= 0 ||
+      (block_k & 15) != 0 || ws_bytes < norm_bytes) {
+    onecat::detail::set_last_error(
+        "onecat_dense_fp8_qpn8_qkv_chain_m8: unsupported shape");
+    return ONECAT_ERR_UNSUPPORTED;
+  }
+  auto* q_norm = reinterpret_cast<half*>(ws_part_fp32);
+  auto* sub_ws = reinterpret_cast<uint8_t*>(ws_part_fp32) + norm_bytes;
+  const size_t sub_ws_bytes = ws_bytes - norm_bytes;
+  OnecatStatus st = run_fp8_qpn8_gemm_sm75(
+      sess, x_fp16, wqa_codes, wqa_scales, q_lat_fp16, sub_ws, sub_ws_bytes, m,
+      kQLatent, kHidden, block_n, block_k, stream);
   if (st != ONECAT_OK) return st;
   st = run_fp8_qpn8_gemm_sm75(sess, x_fp16, wkv_codes, wkv_scales, kv_lat_fp16,
-                              ws_part_fp32, ws_bytes, m, 512, 2560, block_n,
-                              block_k, stream);
+                              sub_ws, sub_ws_bytes, m, kKvLatent, kHidden,
+                              block_n, block_k, stream);
   if (st != ONECAT_OK) return st;
   OnecatRmsNormDesc nd{};
   nd.input = q_lat_fp16;
   nd.weight = q_norm_w_fp16;
-  nd.output = q_lat_fp16;
+  nd.output = q_norm;
   nd.num_tokens = m;
-  nd.hidden_size = 1280;
+  nd.hidden_size = kQLatent;
   nd.eps = norm_eps;
   nd.gemma_style = false;
   st = onecat_rms_norm_fp16(&nd, stream);
   if (st != ONECAT_OK) return st;
-  st = run_fp8_qpn8_gemm_sm75(sess, q_lat_fp16, wqb_codes, wqb_scales,
-                              q_out_fp16, ws_part_fp32, ws_bytes, m, 1536, 1280,
-                              block_n, block_k, stream);
+  st = run_fp8_qpn8_gemm_sm75(sess, q_norm, wqb_codes, wqb_scales, q_out_fp16,
+                              sub_ws, sub_ws_bytes, m, kQOut, kQLatent, block_n,
+                              block_k, stream);
   if (st != ONECAT_OK) return st;
   if (idx_codes != nullptr && idx_scales != nullptr &&
       idx_out_fp16 != nullptr) {
-    return run_fp8_qpn8_gemm_sm75(sess, q_lat_fp16, idx_codes, idx_scales,
-                                  idx_out_fp16, ws_part_fp32, ws_bytes, m, 256,
-                                  1280, block_n, block_k, stream);
+    return run_fp8_qpn8_gemm_sm75(sess, q_norm, idx_codes, idx_scales,
+                                  idx_out_fp16, sub_ws, sub_ws_bytes, m,
+                                  kIdxOut, kQLatent, block_n, block_k, stream);
   }
   return ONECAT_OK;
 }
