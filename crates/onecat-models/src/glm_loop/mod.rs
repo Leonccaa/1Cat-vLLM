@@ -105,6 +105,12 @@ pub struct GlmLoopRank {
     pub(super) d_kv_copy_dst: DeviceBuffer,
     pub(super) h_kv_copy_src: PinnedBuf<i32>,
     pub(super) h_kv_copy_dst: PinnedBuf<i32>,
+    /// Pair lists of the DFlash2 context copy: the host may not rewrite the lists above until the
+    /// stream has read them.
+    pub(super) d_df_copy_src: DeviceBuffer,
+    pub(super) d_df_copy_dst: DeviceBuffer,
+    pub(super) h_df_copy_src: PinnedBuf<i32>,
+    pub(super) h_df_copy_dst: PinnedBuf<i32>,
 
     // Activation & MLA/Indexer/MoE scratch buffers
     pub(super) d_hidden: DeviceBuffer,

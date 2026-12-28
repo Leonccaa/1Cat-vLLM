@@ -9,7 +9,7 @@ use onecat_ops::mla as ops_mla;
 use onecat_ops::{Comm, DeviceBuffer, DeviceMutPtr, DevicePtr, OnecatStream, Session, stream_sync};
 
 use crate::StepInput;
-use crate::blocks::require_comm;
+use crate::blocks::{DcpBlockPool, DcpBlockRegion, DcpCopyStaging, copy_dcp_blocks, require_comm};
 use crate::deepseek_v41::PP_RING_SLOTS;
 
 use super::GlmLoopRank;
@@ -604,99 +604,95 @@ impl GlmLoopRank {
         self.xfer_pp_forward(false, num_tokens, stream)
     }
 
-    /// Copies physical KV + Indexer blocks `(src_vblock -> dst_vblock)` across DCP=4 ranks.
+    /// Copies KV + Indexer + DFlash2 context blocks `(src_vblock -> dst_vblock)`. The KV and
+    /// indexer pools are DCP-sharded, so this is collective over the DCP group.
     pub fn copy_kv_blocks(
         &mut self,
-        _tp_comm: Option<&Comm>,
+        tp_comm: Option<&Comm>,
         src_blocks: &[i32],
         dst_blocks: &[i32],
         stream: OnecatStream,
     ) -> Result<()> {
-        let n = src_blocks.len().min(dst_blocks.len());
-        if n == 0 {
+        let bs = self.block_size as usize;
+        let region = |buf: &DeviceBuffer, byte_off: usize, bytes_per_block: usize| DcpBlockRegion {
+            base: DeviceMutPtr::from_buf_offset(buf, byte_off),
+            bytes_per_block,
+        };
+        let mut regions = Vec::new();
+        for li in 0..self.layers.len() {
+            regions.push(region(&self.c_kv_i8[li], 0, bs * GLM_LATENT_DIM as usize));
+            regions.push(region(&self.c_kv_scales[li], 0, bs * 32));
+            regions.push(region(
+                &self.k_rope_fp16[li],
+                0,
+                bs * GLM_ROPE_DIM as usize * 2,
+            ));
+        }
+        for ii in 0..self.k_idx_i8.len() {
+            regions.push(region(&self.k_idx_i8[ii], 0, bs * GLM_IDX_DIM as usize));
+            regions.push(region(&self.k_idx_scales[ii], 0, bs * 8));
+        }
+        copy_dcp_blocks(
+            DcpBlockPool {
+                comm: self.dcp_comm.as_ref().or(tp_comm),
+                dcp_size: self.dcp_size,
+                dcp_rank: self.dcp_rank,
+                dummy_block: self.dummy_kv_block,
+                phys_dummy_block: self.phys_dummy_kv_block,
+                regions: &regions,
+            },
+            src_blocks,
+            dst_blocks,
+            DcpCopyStaging {
+                host_src: &mut self.h_kv_copy_src,
+                host_dst: &mut self.h_kv_copy_dst,
+                device_src: &self.d_kv_copy_src,
+                device_dst: &self.d_kv_copy_dst,
+                scratch: &self.d_workspace,
+            },
+            stream,
+        )?;
+
+        let Some(ref df) = self.dflash2 else {
             return Ok(());
+        };
+        // Every rank holds all blocks of the DFlash2 context cache.
+        let sh = df.shared();
+        let data_bpb = (bs
+            * sh.local_kv_heads as usize
+            * sh.head_dim as usize
+            * sh.host.kv_codec.bytes_per_elem_x2())
+            / 2;
+        let mut regions = Vec::new();
+        for d in 0..sh.num_layers {
+            regions.push(region(&sh.k_caches[d], 0, data_bpb));
+            regions.push(region(&sh.v_caches[d], 0, data_bpb));
+            if sh.host.kv_codec.has_scales() {
+                let scale_bpb = bs * sh.local_kv_heads as usize * 4;
+                regions.push(region(&sh.k_caches[d], sh.df_scale_off, scale_bpb));
+                regions.push(region(&sh.v_caches[d], sh.df_scale_off, scale_bpb));
+            }
         }
-        let (cap, bs) = (self.h_kv_copy_src.len(), self.block_size);
-        let mut off = 0usize;
-        while off < n {
-            let cur = (n - off).min(cap);
-            self.h_kv_copy_src.as_mut_slice()[..cur].copy_from_slice(&src_blocks[off..off + cur]);
-            self.h_kv_copy_dst.as_mut_slice()[..cur].copy_from_slice(&dst_blocks[off..off + cur]);
-            ops_mem::memcpy_h2d_slice_async(
-                DeviceMutPtr::from_buf(&self.d_kv_copy_src),
-                &self.h_kv_copy_src.as_slice()[..cur],
-                stream,
-            )?;
-            ops_mem::memcpy_h2d_slice_async(
-                DeviceMutPtr::from_buf(&self.d_kv_copy_dst),
-                &self.h_kv_copy_dst.as_slice()[..cur],
-                stream,
-            )?;
-            let run_dcp = |buf: &DeviceBuffer, bpb: i32| -> Result<()> {
-                ops_mla::kv_block_copy_bytes(
-                    &ops_mla::KvBlockCopyBytesArgs {
-                        cache_bytes: DeviceMutPtr::from_buf(buf),
-                        src_vblocks: DevicePtr::from_buf(&self.d_kv_copy_src),
-                        dst_vblocks: DevicePtr::from_buf(&self.d_kv_copy_dst),
-                        num_pairs: cur as i32,
-                        bytes_per_block: bpb,
-                        dcp_size: self.dcp_size as i32,
-                        dcp_rank: self.dcp_rank as i32,
-                        virtual_dummy_block: self.dummy_kv_block,
-                        phys_dummy_block: self.phys_dummy_kv_block,
-                    },
-                    stream,
-                )
-            };
-            for li in 0..self.layers.len() {
-                run_dcp(&self.c_kv_i8[li], bs * GLM_LATENT_DIM)?;
-                run_dcp(&self.c_kv_scales[li], bs * 32)?;
-                run_dcp(&self.k_rope_fp16[li], bs * GLM_ROPE_DIM * 2)?;
-            }
-            for ii in 0..self.k_idx_i8.len() {
-                run_dcp(&self.k_idx_i8[ii], bs * GLM_IDX_DIM)?;
-                run_dcp(&self.k_idx_scales[ii], bs * 8)?;
-            }
-            if let Some(ref df) = self.dflash2 {
-                let sh = df.shared();
-                let data_bpb = ((bs as usize)
-                    * (sh.local_kv_heads as usize)
-                    * (sh.head_dim as usize)
-                    * sh.host.kv_codec.bytes_per_elem_x2())
-                    / 2;
-                let scale_bpb = if sh.host.kv_codec.has_scales() {
-                    (bs as usize) * (sh.local_kv_heads as usize) * 4
-                } else {
-                    0
-                };
-                let run_df = |buf: &DeviceBuffer, byte_off: usize, bpb: usize| -> Result<()> {
-                    ops_mla::kv_block_copy_bytes(
-                        &ops_mla::KvBlockCopyBytesArgs {
-                            cache_bytes: DeviceMutPtr::from_buf_offset(buf, byte_off),
-                            src_vblocks: DevicePtr::from_buf(&self.d_kv_copy_src),
-                            dst_vblocks: DevicePtr::from_buf(&self.d_kv_copy_dst),
-                            num_pairs: cur as i32,
-                            bytes_per_block: bpb as i32,
-                            dcp_size: 1,
-                            dcp_rank: 0,
-                            virtual_dummy_block: self.dummy_kv_block,
-                            phys_dummy_block: self.dummy_kv_block,
-                        },
-                        stream,
-                    )
-                };
-                for d in 0..sh.num_layers {
-                    run_df(&sh.k_caches[d], 0, data_bpb)?;
-                    run_df(&sh.v_caches[d], 0, data_bpb)?;
-                    if scale_bpb > 0 {
-                        run_df(&sh.k_caches[d], sh.df_scale_off, scale_bpb)?;
-                        run_df(&sh.v_caches[d], sh.df_scale_off, scale_bpb)?;
-                    }
-                }
-            }
-            off += cur;
-        }
-        Ok(())
+        copy_dcp_blocks(
+            DcpBlockPool {
+                comm: None,
+                dcp_size: 1,
+                dcp_rank: 0,
+                dummy_block: self.dummy_kv_block,
+                phys_dummy_block: self.dummy_kv_block,
+                regions: &regions,
+            },
+            src_blocks,
+            dst_blocks,
+            DcpCopyStaging {
+                host_src: &mut self.h_df_copy_src,
+                host_dst: &mut self.h_df_copy_dst,
+                device_src: &self.d_df_copy_src,
+                device_dst: &self.d_df_copy_dst,
+                scratch: &self.d_workspace,
+            },
+            stream,
+        )
     }
 
     fn copy_loop_topk_bank(
