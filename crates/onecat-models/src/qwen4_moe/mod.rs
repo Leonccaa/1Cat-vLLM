@@ -39,6 +39,7 @@ mod prefill_lane;
 mod qsa;
 mod qsa_prefill;
 mod qsa_select;
+mod row_stack;
 mod runner;
 mod shared;
 mod tiered_kv;

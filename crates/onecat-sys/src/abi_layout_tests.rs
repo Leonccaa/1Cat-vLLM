@@ -3053,6 +3053,51 @@ const EXPECTED_LAYOUT: &[(&str, Option<&str>, usize)] = &[
         offset_of!(ffi::OnecatGemmFp16MultiDesc, k),
     ),
     (
+        "OnecatGemmFp16StackDesc",
+        None,
+        size_of::<ffi::OnecatGemmFp16StackDesc>(),
+    ),
+    (
+        "OnecatGemmFp16StackDesc",
+        Some("a"),
+        offset_of!(ffi::OnecatGemmFp16StackDesc, a),
+    ),
+    (
+        "OnecatGemmFp16StackDesc",
+        Some("weights"),
+        offset_of!(ffi::OnecatGemmFp16StackDesc, weights),
+    ),
+    (
+        "OnecatGemmFp16StackDesc",
+        Some("outputs"),
+        offset_of!(ffi::OnecatGemmFp16StackDesc, outputs),
+    ),
+    (
+        "OnecatGemmFp16StackDesc",
+        Some("weight_rows"),
+        offset_of!(ffi::OnecatGemmFp16StackDesc, weight_rows),
+    ),
+    (
+        "OnecatGemmFp16StackDesc",
+        Some("num_weights"),
+        offset_of!(ffi::OnecatGemmFp16StackDesc, num_weights),
+    ),
+    (
+        "OnecatGemmFp16StackDesc",
+        Some("m"),
+        offset_of!(ffi::OnecatGemmFp16StackDesc, m),
+    ),
+    (
+        "OnecatGemmFp16StackDesc",
+        Some("k"),
+        offset_of!(ffi::OnecatGemmFp16StackDesc, k),
+    ),
+    (
+        "OnecatGemmFp16StackDesc",
+        Some("shape"),
+        offset_of!(ffi::OnecatGemmFp16StackDesc, shape),
+    ),
+    (
         "OnecatGemmFp16M8PackedDesc",
         None,
         size_of::<ffi::OnecatGemmFp16M8PackedDesc>(),

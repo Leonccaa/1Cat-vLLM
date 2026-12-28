@@ -18,7 +18,7 @@ use crate::StepInput;
 use crate::blocks::SplitSave;
 
 use super::Qwen4MoeRank;
-use super::linear::{linear_forward_fast, linear_forward_m8_or_fast};
+use super::linear::linear_forward_fast;
 use super::shared::Qwen4ExecView;
 use super::types::{PackedM8Weight, Qwen4GdnBa, Qwen4GdnWeights, TargetStepPtrs};
 
@@ -224,6 +224,26 @@ impl Qwen4ExecView<'_> {
                 },
                 stream,
             )?;
+            ba_is_fused = true;
+            if !use_gdn_verify_3in1 {
+                ops_ssm::gdn_split_qkvz_ba(
+                    &OnecatGdnSplitDesc {
+                        mixed_ba: sc.d_ba_fused.as_ptr(),
+                        out_b: sc.d_b.as_mut_ptr(),
+                        out_a: sc.d_a.as_mut_ptr(),
+                        num_tokens,
+                        ba_dim: sh.gdn_pool.v_heads_local,
+                        ..Default::default()
+                    },
+                    stream,
+                )?;
+            }
+            gdn_in_fused = true;
+        }
+
+        if !gdn_in_fused
+            && self.try_stack_gdn_inputs(gdn, attn_in_ptr, num_tokens, max_q_len, stream)?
+        {
             ba_is_fused = true;
             if !use_gdn_verify_3in1 {
                 ops_ssm::gdn_split_qkvz_ba(
@@ -490,19 +510,12 @@ impl Qwen4ExecView<'_> {
             attn_oproj_fused_qpn8 = Some(pw);
         }
         if attn_oproj_fused_qpn8.is_none() {
-            let m8_out_proj = if self.allow_m8_decode_proj(max_q_len) {
-                gdn.m8_out_proj.as_ref()
-            } else {
-                None
-            };
-            linear_forward_m8_or_fast(
-                &gdn.out_proj,
-                m8_out_proj,
+            self.project_attn_output(
                 sess,
-                DevicePtr::from_buf(&sc.d_attn_out),
+                (&gdn.out_proj, gdn.m8_out_proj.as_ref()),
                 attn_out_dst,
                 num_tokens,
-                1.0,
+                max_q_len,
                 ws_ptr,
                 ws_bytes,
                 stream,

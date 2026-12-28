@@ -294,6 +294,25 @@ OnecatStatus onecat_gemm_fp16_m8_packed(const OnecatGemmFp16M8PackedDesc* desc,
 OnecatStatus onecat_gemm_fp16_m8_packed_split(
     const OnecatGemmFp16M8PackedDesc* desc, OnecatStream stream);
 
+// Up to five FP16 weights that read the same input, in one launch:
+// outputs[i] = a @ weights[i]^T, for the 17 to 256 rows of a pass that checks
+// drafts. The order of the sums over K depends on m, so a prompt pass must not
+// take it. ONECAT_ERR_UNSUPPORTED for a shape or a backend it is not made for.
+typedef struct OnecatGemmFp16StackDesc {
+  const void* a;           // [m, k]
+  const void* weights[5];  // [weight_rows[i], k] each, row-major
+  void* outputs[5];        // [m, weight_rows[i]] each
+  int32_t weight_rows[5];
+  int32_t num_weights;
+  int32_t m;
+  int32_t k;      // a multiple of 64
+  int32_t shape;  // -1: the fastest one; tests: tiles of tokens * 10000 +
+                  // pairs of 8 weight rows * 100 + warps a pair
+} OnecatGemmFp16StackDesc;
+
+OnecatStatus onecat_gemm_fp16_stack(const OnecatGemmFp16StackDesc* desc,
+                                    OnecatStream stream);
+
 // ---- Wave-3 GEMM: Fused NVFP4 QKVZ+BA / Split-4 / M=1 Argmax, QPN8/QPN4 ----
 typedef struct OnecatNvfp4QkvzBaDesc {
   const void* a_fp16;

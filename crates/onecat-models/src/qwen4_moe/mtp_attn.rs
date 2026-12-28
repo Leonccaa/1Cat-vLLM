@@ -17,7 +17,7 @@ use onecat_ops::{
 
 use crate::LinearWeight;
 
-use super::super::linear::{linear_forward_fast, linear_forward_m8_or_fast};
+use super::super::linear::linear_forward_fast;
 use super::super::mtp_weights::Qwen4MtpShared;
 use super::super::shared::Qwen4ExecView;
 use super::super::types::{PackedM8Weight, Qwen4AttnWeights, TargetStepPtrs};
@@ -387,19 +387,12 @@ impl Qwen4ExecView<'_> {
             attn_oproj_fused_qpn8 = Some(pw);
         }
         if attn_oproj_fused_qpn8.is_none() {
-            let m8_o_proj = if self.allow_m8_decode_proj(max_q_len) {
-                attn.m8_o_proj.as_ref()
-            } else {
-                None
-            };
-            linear_forward_m8_or_fast(
-                &attn.o_proj,
-                m8_o_proj,
+            self.project_attn_output(
                 sess,
-                DevicePtr::from_buf(&sc.d_attn_out),
+                (&attn.o_proj, attn.m8_o_proj.as_ref()),
                 DeviceMutPtr::from_buf(&sc.d_hidden),
                 num_tokens,
-                1.0,
+                max_q_len,
                 ws_ptr,
                 ws_bytes,
                 stream,
@@ -568,6 +561,15 @@ impl Qwen4ExecView<'_> {
                 )?;
                 in_fused = true;
             }
+        }
+
+        let with_index = mtp.has_qsa_indexer;
+        if !in_fused
+            && self
+                .try_stack_attn_inputs(attn, with_index, attn_in, num_tokens, max_q_len, stream)?
+        {
+            idx_qk_done = with_index && attn.indexer.is_some();
+            in_fused = true;
         }
 
         if !in_fused {

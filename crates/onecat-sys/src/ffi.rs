@@ -888,6 +888,34 @@ impl Default for OnecatGemmFp16MultiDesc {
 
 #[repr(C)]
 #[derive(Debug, Copy, Clone)]
+pub struct OnecatGemmFp16StackDesc {
+    pub a: *const c_void,
+    pub weights: [*const c_void; 5],
+    pub outputs: [*mut c_void; 5],
+    pub weight_rows: [i32; 5],
+    pub num_weights: i32,
+    pub m: i32,
+    pub k: i32,
+    pub shape: i32,
+}
+
+impl Default for OnecatGemmFp16StackDesc {
+    fn default() -> Self {
+        Self {
+            a: std::ptr::null(),
+            weights: [std::ptr::null(); 5],
+            outputs: [std::ptr::null_mut(); 5],
+            weight_rows: [0; 5],
+            num_weights: 0,
+            m: 0,
+            k: 0,
+            shape: -1,
+        }
+    }
+}
+
+#[repr(C)]
+#[derive(Debug, Copy, Clone)]
 pub struct OnecatGemmFp16M8PackedDesc {
     pub a: *const c_void,
     pub w_packed: *const c_void,
@@ -6781,6 +6809,10 @@ crate::onecat_ffi_dispatch! {
     ) -> OnecatStatus;
     pub fn onecat_gemm_fp16_multi5_sm70(
         desc: *const OnecatGemmFp16MultiDesc,
+        stream: OnecatStream,
+    ) -> OnecatStatus;
+    pub fn onecat_gemm_fp16_stack(
+        desc: *const OnecatGemmFp16StackDesc,
         stream: OnecatStream,
     ) -> OnecatStatus;
     pub fn onecat_fp16_pack_m8_concat(

@@ -1017,4 +1017,12 @@ OnecatStatus onecat_gemm_fp16_m8_packed_split(
   return ONECAT_OK;
 }
 
+// Not made for this architecture: the caller multiplies one weight after the other.
+OnecatStatus onecat_gemm_fp16_stack(const OnecatGemmFp16StackDesc* desc,
+                                    OnecatStream stream) {
+  (void)desc;
+  (void)stream;
+  return ONECAT_ERR_UNSUPPORTED;
+}
+
 }  // extern "C"
