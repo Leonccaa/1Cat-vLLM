@@ -18,7 +18,7 @@ mod video;
 
 use std::sync::Arc;
 
-use anyhow::Result;
+use anyhow::{Context, Result};
 use clap::Parser;
 use onecat_engine::OnecatEngine;
 use onecat_ops::probe_all_devices;
@@ -449,6 +449,11 @@ async fn main() -> Result<()> {
             pd_min_prompt,
             scheduler,
         } => {
+            // Stage 0 serves HTTP. It takes the port before any weight is read, so that a port
+            // in use ends the start at once and not after the load.
+            let reserved_port = (pp_stage == 0)
+                .then(|| onecat_serve::ReservedPort::bind(&host, port))
+                .transpose()?;
             let sched_policy = scheduler.into_policy_config_with_hicache(hicache_gb)?;
             let hicache_gb = hicache_gb.unwrap_or(0.0);
             let default_chat_template_kwargs = default_chat_template_kwargs
@@ -598,7 +603,8 @@ async fn main() -> Result<()> {
                 pd_min_prompt_tokens: pd_min_prompt,
                 ..onecat_serve::ServeOpsConfig::default()
             };
-            onecat_serve::serve_with_ops(engine, &host, port, ops_cfg).await
+            let reserved_port = reserved_port.context("only stage 0 serves HTTP")?;
+            onecat_serve::serve_with_ops(engine, reserved_port, ops_cfg).await
         }
         Commands::Router {
             workers,

@@ -21,8 +21,8 @@ use minijinja::{Environment, Error as MiniJinjaError, ErrorKind, UndefinedBehavi
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
-use self::effort::known_off_efforts;
 pub(crate) use self::effort::turns_thinking_off;
+use self::effort::{known_off_efforts, knows_low_and_high_only};
 use self::load::load_hf_template_config;
 use self::mistral_chat::{is_mistral_ident, render_mistral5_chat};
 use self::muse_glimmer_chat::render_muse_glimmer_chat;
@@ -224,6 +224,8 @@ pub struct ChatTemplateRenderer {
     /// The thinking-off efforts a checkpoint's template knows; `None` for the built-in ones,
     /// which take them all.
     known_off_efforts: Option<HashSet<String>>,
+    /// See [`knows_low_and_high_only`].
+    knows_low_and_high_only: bool,
     control_tokens: ControlTokens,
     fallback_family: TemplateFamily,
     bos_token: String,
@@ -295,6 +297,7 @@ impl ChatTemplateRenderer {
             .is_some_and(|t| t.contains("tool_call_id"));
         let hf_template = hf_template.filter(|s| !s.trim().is_empty());
         let known_off_efforts = hf_template.as_deref().map(known_off_efforts);
+        let knows_low_and_high_only = hf_template.as_deref().is_some_and(knows_low_and_high_only);
         let hf_template = hf_template
             .map(|tpl| {
                 compile_hf(with_fast_lists(&tpl))
@@ -308,6 +311,7 @@ impl ChatTemplateRenderer {
             hf_template,
             hf_uses_tool_call_id,
             known_off_efforts,
+            knows_low_and_high_only,
             control_tokens: ControlTokens::default(),
             fallback_family,
             bos_token,
@@ -502,6 +506,8 @@ impl ChatTemplateRenderer {
 
     /// Brings "thinking off" into the words the template understands. An effort it does not
     /// know would only make it refuse the request, so it gets `enable_thinking: false` instead.
+    /// A template that knows `low` and `high` only gets `low` for every request for less
+    /// thinking, `medium` included, since `high` would be more than was asked for.
     fn apply_thinking_off(&self, map: &mut Map<String, Value>) {
         let off_effort = map
             .get("reasoning_effort")
@@ -511,6 +517,16 @@ impl ChatTemplateRenderer {
         if self.fallback_family == TemplateFamily::MuseGlimmer && (disabled || off_effort.is_some())
         {
             map.insert("reasoning_effort".to_string(), Value::String("low".into()));
+            return;
+        }
+        if self.knows_low_and_high_only {
+            let lower = map
+                .get("reasoning_effort")
+                .and_then(Value::as_str)
+                .is_some_and(|effort| matches!(effort, "minimal" | "medium"));
+            if disabled || off_effort.is_some() || lower {
+                map.insert("reasoning_effort".to_string(), Value::String("low".into()));
+            }
             return;
         }
         if off_effort.is_some_and(|effort| !self.knows_off_effort(effort)) {

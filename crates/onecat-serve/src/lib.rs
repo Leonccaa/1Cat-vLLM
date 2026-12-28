@@ -31,6 +31,7 @@ pub mod parsers;
 pub mod pd_api;
 pub mod pd_client;
 mod pd_wire_bin;
+mod port_reservation;
 mod progress_timeout;
 pub mod responses;
 mod responses_stream;
@@ -94,6 +95,7 @@ pub use crate::ops_middleware::ServeOpsConfig;
 pub use crate::otel::{
     ActiveRequestSpan, OtelConfig, OtelExporter, RequestSpanRecorder, TraceContext,
 };
+pub use crate::port_reservation::ReservedPort;
 pub use crate::router::RouterConfig;
 
 type CachedGrammarFactory = Result<(Arc<ParserFactory>, usize, bool), String>;
@@ -340,18 +342,22 @@ pub fn build_router(engine: Arc<OnecatEngine>) -> Result<Router> {
 
 /// Launches the HTTP/SSE API server using `engine.served_name()` and default ops settings.
 pub async fn serve(engine: Arc<OnecatEngine>, host: &str, port: u16) -> Result<()> {
-    serve_with_ops(engine, host, port, ServeOpsConfig::default()).await
+    serve_with_ops(
+        engine,
+        ReservedPort::bind(host, port)?,
+        ServeOpsConfig::default(),
+    )
+    .await
 }
 
 /// Launches the HTTP/SSE API server with explicit production ops settings.
 pub async fn serve_with_ops(
     engine: Arc<OnecatEngine>,
-    host: &str,
-    port: u16,
+    port: ReservedPort,
     ops_cfg: ServeOpsConfig,
 ) -> Result<()> {
     let served_name = engine.served_name();
-    serve_http_with_ops(engine, served_name, host, port, ops_cfg).await
+    serve_http_with_ops(engine, served_name, port, ops_cfg).await
 }
 
 /// Launches the HTTP/SSE API server with an explicit `served_name` and default ops settings.
@@ -361,22 +367,22 @@ pub async fn serve_http(
     host: &str,
     port: u16,
 ) -> Result<()> {
-    serve_http_with_ops(engine, served_name, host, port, ServeOpsConfig::default()).await
+    let port = ReservedPort::bind(host, port)?;
+    serve_http_with_ops(engine, served_name, port, ServeOpsConfig::default()).await
 }
 
 /// Launches the HTTP/SSE API server with explicit `served_name` and production ops middleware.
 pub async fn serve_http_with_ops(
     engine: Arc<OnecatEngine>,
     served_name: String,
-    host: &str,
-    port: u16,
+    port: ReservedPort,
     ops_cfg: ServeOpsConfig,
 ) -> Result<()> {
     pd_api::attach_pd_client_if_configured(&engine, &ops_cfg)?;
     let state = ServeState::with_ops(engine, served_name.clone(), ops_cfg)?;
     let ops = Arc::clone(&state.ops);
     let app = build_router_from_state(state);
-    let listener = TcpListener::bind((host, port)).await?;
+    let listener = port.listen()?;
     let addr = listener.local_addr()?;
     info!(%addr, model = %served_name, version = env!("CARGO_PKG_VERSION"), "1Cat-vLLM API server listening");
     println!(
