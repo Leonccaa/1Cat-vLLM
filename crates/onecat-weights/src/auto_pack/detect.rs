@@ -133,19 +133,29 @@ pub(super) fn build_hf_spec(
     )
     .ok_or_else(|| anyhow::anyhow!("could not locate final norm.weight in safetensors"))?;
 
-    let lm_head_key = resolve_key(
-        src,
-        &[
-            "lm_head.weight".to_string(),
-            format!("{prefix}.lm_head.weight"),
-            "model.lm_head.weight".to_string(),
-        ],
-    );
+    // A compressed-tensors NVFP4 head may only have `.weight_packed`; prefer it when present so
+    // downstream format detection and row slicing use the same source tensor.
+    let lm_head_key = [
+        "lm_head".to_string(),
+        format!("{prefix}.lm_head"),
+        "model.lm_head".to_string(),
+    ]
+    .into_iter()
+    .find_map(|module| {
+        let packed = format!("{module}.weight_packed");
+        if src.meta(&packed).is_some() {
+            return Some(packed);
+        }
+        let weight = format!("{module}.weight");
+        src.meta(&weight).is_some().then_some(weight)
+    });
     let lm_head_sharded = match (&lm_head_key, tie_word_embeddings) {
         (Some(k), false) if tp_size > 1 => src
             .meta(k)
             .is_some_and(|m| m.shape.len() == 2 && m.shape[0] % tp_size == 0),
-        (None, false) => bail!("lm_head.weight not found and tie_word_embeddings=false"),
+        (None, false) => {
+            bail!("lm_head weight (or weight_packed) not found and tie_word_embeddings=false")
+        }
         _ => false,
     };
 

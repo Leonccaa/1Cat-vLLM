@@ -10,8 +10,9 @@ use crate::hf_attn::{
     emit_fused_full_attn_qkv, emit_fused_gdn_ba, emit_fused_gdn_qkvz, emit_gdn_qkv_sharded,
 };
 use crate::hf_linear::{
-    RankCtx, ShardMode, dequant_fp8_row_slice_to_fp16, emit_fp16_tensor, emit_fused_gate_up,
-    emit_sharded_linear, slice_gdn_qkv_rows,
+    LinearFmt, RankCtx, ShardMode, dequant_fp8_row_slice_to_fp16, dequant_nvfp4_row_slice_to_fp16,
+    detect_linear_fmt, emit_fp16_tensor, emit_fused_gate_up, emit_sharded_linear,
+    slice_gdn_qkv_rows,
 };
 use crate::onecw_writer::{OnecwWriteStats, OnecwWriter};
 use crate::pack_ops::{bytes_to_f32, bytes_to_fp16};
@@ -63,7 +64,7 @@ pub(super) fn emit_hf_replicated_phase(
     if let Some(ref lmk) = spec.lm_head_key
         && !spec.lm_head_sharded
     {
-        emit_replicated_fp16(writer, src, lmk, "lm_head.weight")?;
+        emit_replicated_lm_head(writer, src, lmk)?;
     }
     emit_replicated_fp16(writer, src, &spec.norm_key, "norm.weight")?;
 
@@ -159,28 +160,13 @@ pub(super) fn emit_hf_sharded_phase(
             );
         }
         let vocab_local = meta.shape[0] / ctx.tp_size;
-        let fp16 = if meta.dtype == SourceDtype::Fp8E4m3 {
-            dequant_fp8_row_slice_to_fp16(src, lmk, ctx.rank * vocab_local, vocab_local)
-                .with_context(|| {
-                    format!(
-                        "failed to dequantize sharded FP8 lm_head '{lmk}' (shape={:?}) to FP16",
-                        meta.shape
-                    )
-                })?
-        } else {
-            let raw = src.read_row_slice(lmk, ctx.rank * vocab_local, vocab_local)?;
-            bytes_to_fp16(meta.dtype, &raw).with_context(|| {
-                format!(
-                    "failed to convert sharded lm_head '{lmk}' (dtype={:?}, shape={:?}) to FP16",
-                    meta.dtype, meta.shape
-                )
-            })?
-        };
+        let (fp16, out_shape) =
+            lm_head_rows_to_fp16(src, lmk, ctx.rank * vocab_local, vocab_local)?;
         emit_fp16_tensor(
             writer,
             "lm_head.weight".to_string(),
             &fp16,
-            vec![vocab_local as i64, meta.shape[1] as i64],
+            out_shape.iter().map(|&d| d as i64).collect(),
         )?;
     }
 
@@ -404,6 +390,125 @@ fn emit_gdn_layer(
         ShardMode::Row,
         ctx,
         None,
+    )
+}
+
+fn lm_head_prefix(lm_key: &str) -> &str {
+    lm_key
+        .strip_suffix(".weight_packed")
+        .or_else(|| lm_key.strip_suffix(".weight"))
+        .unwrap_or(lm_key)
+}
+
+/// Loads a contiguous row slice of `lm_head` and emits it as dense FP16. Sharded and replicated
+/// packing share this path so quantized heads are handled identically at every TP size.
+fn lm_head_rows_to_fp16(
+    src: &SafetensorsSource,
+    lm_key: &str,
+    row_start: usize,
+    row_count: usize,
+) -> Result<(Vec<u8>, [usize; 2])> {
+    let prefix = lm_head_prefix(lm_key);
+    let fmt = detect_linear_fmt(src, prefix)?;
+    if matches!(fmt, LinearFmt::Nvfp4Ct | LinearFmt::Nvfp4Modelopt) {
+        return dequant_nvfp4_row_slice_to_fp16(src, prefix, fmt, row_start, row_count)
+            .with_context(|| {
+                format!("failed to dequantize NVFP4 lm_head '{lm_key}' ({fmt:?}) to FP16")
+            });
+    }
+    let w_key = format!("{prefix}.weight");
+    let meta = src
+        .meta(&w_key)
+        .ok_or_else(|| anyhow::anyhow!("missing lm_head weight '{w_key}'"))?;
+    if meta.shape.len() != 2 {
+        bail!(
+            "expected 2D lm_head weight '{w_key}', got shape {:?}",
+            meta.shape
+        );
+    }
+    let fp16 = if meta.dtype == SourceDtype::Fp8E4m3 {
+        dequant_fp8_row_slice_to_fp16(src, &w_key, row_start, row_count).with_context(|| {
+            format!(
+                "failed to dequantize FP8 lm_head '{w_key}' (shape={:?}) to FP16",
+                meta.shape
+            )
+        })?
+    } else {
+        let raw = src.read_row_slice(&w_key, row_start, row_count)?;
+        bytes_to_fp16(meta.dtype, &raw).with_context(|| {
+            format!(
+                "failed to convert lm_head '{w_key}' (dtype={:?}, shape={:?}) to FP16",
+                meta.dtype, meta.shape
+            )
+        })?
+    };
+    Ok((fp16, [row_count, meta.shape[1]]))
+}
+
+/// Emits a replicated `lm_head` (TP=1, or vocab rows not divisible by TP). For packed NVFP4 the
+/// logical output is twice the packed source width; ranks that omit replicated payloads still get
+/// the dense FP16 shape and byte count so their manifests match rank 0.
+fn emit_replicated_lm_head(
+    writer: &mut OnecwWriter,
+    src: &SafetensorsSource,
+    lm_key: &str,
+) -> Result<()> {
+    let meta = src
+        .meta(lm_key)
+        .ok_or_else(|| anyhow::anyhow!("missing replicated lm_head tensor '{lm_key}'"))?;
+    if meta.shape.len() != 2 {
+        bail!(
+            "expected 2D lm_head tensor '{lm_key}', got shape {:?}",
+            meta.shape
+        );
+    }
+    let fmt = detect_linear_fmt(src, lm_head_prefix(lm_key))?;
+    let rows = meta.shape[0];
+    let cols = if matches!(fmt, LinearFmt::Nvfp4Ct | LinearFmt::Nvfp4Modelopt) {
+        meta.shape[1].checked_mul(2).ok_or_else(|| {
+            anyhow::anyhow!(
+                "NVFP4 lm_head width overflow for '{lm_key}': {}",
+                meta.shape[1]
+            )
+        })?
+    } else {
+        meta.shape[1]
+    };
+    let nbytes = rows
+        .checked_mul(cols)
+        .and_then(|n| n.checked_mul(2))
+        .ok_or_else(|| anyhow::anyhow!("lm_head FP16 byte size overflow for '{lm_key}'"))?
+        as u64;
+    let shape = vec![rows as i64, cols as i64];
+    if writer.omits_replicated_bytes() {
+        return writer.add_tensor(
+            "lm_head.weight",
+            None,
+            "fp16",
+            "row_major",
+            shape,
+            nbytes,
+            true,
+            1.0,
+            false,
+        );
+    }
+    let (fp16, out_shape) = lm_head_rows_to_fp16(src, lm_key, 0, rows)?;
+    if out_shape != [rows, cols] {
+        bail!(
+            "lm_head '{lm_key}' FP16 shape mismatch: got {out_shape:?}, expected [{rows}, {cols}]"
+        );
+    }
+    writer.add_tensor(
+        "lm_head.weight",
+        Some(&fp16),
+        "fp16",
+        "row_major",
+        shape,
+        nbytes,
+        true,
+        1.0,
+        false,
     )
 }
 

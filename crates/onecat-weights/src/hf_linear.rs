@@ -597,6 +597,55 @@ pub(crate) fn dequant_fp8_row_slice_to_fp16(
     Ok(full_f16[byte_start..byte_end].to_vec())
 }
 
+/// Dequantizes a contiguous row slice `[row_start .. row_start + row_count)` of a packed NVFP4
+/// linear weight to FP16 without materializing the full matrix. Each E2M1 code is scaled by its
+/// E4M3 group-16 scale and the checkpoint's global scale: ModelOpt stores that multiplier as
+/// `weight_scale_2`, while compressed-tensors stores the reciprocal in `weight_global_scale`.
+pub(crate) fn dequant_nvfp4_row_slice_to_fp16(
+    src: &dyn WeightSource,
+    hf_prefix: &str,
+    fmt: LinearFmt,
+    row_start: usize,
+    row_count: usize,
+) -> Result<(Vec<u8>, [usize; 2])> {
+    let k = resolve_nvfp4_keys(src, hf_prefix, fmt)?;
+    let c_meta = src
+        .meta(&k.codes_key)
+        .ok_or_else(|| anyhow::anyhow!("missing NVFP4 packed weight '{}'", k.codes_key))?;
+    if c_meta.shape.len() != 2 {
+        bail!(
+            "expected 2D NVFP4 packed weight '{}', got shape {:?}",
+            k.codes_key,
+            c_meta.shape
+        );
+    }
+    if c_meta.dtype != SourceDtype::U8 {
+        bail!(
+            "NVFP4 packed weight '{}' has dtype {:?}, expected U8",
+            k.codes_key,
+            c_meta.dtype
+        );
+    }
+    let rows = c_meta.shape[0];
+    if row_start > rows || row_count > rows - row_start {
+        bail!(
+            "NVFP4 row slice [{row_start}..+{row_count}) out of bounds for '{}' rows={rows}",
+            k.codes_key
+        );
+    }
+    let k_dim = c_meta.shape[1].checked_mul(2).ok_or_else(|| {
+        anyhow::anyhow!(
+            "NVFP4 packed width overflow for '{}': {}",
+            k.codes_key,
+            c_meta.shape[1]
+        )
+    })?;
+    let codes = src.read_row_slice(&k.codes_key, row_start, row_count)?;
+    let scales = src.read_row_slice(&k.scales_key, row_start, row_count)?;
+    let fp16 = dequant_nvfp4_to_fp16(&codes, &scales, row_count, k_dim, k.eff_scale)?;
+    Ok((fp16, [row_count, k_dim]))
+}
+
 pub(crate) fn emit_sharded_linear(
     writer: &mut OnecwWriter,
     src: &dyn WeightSource,

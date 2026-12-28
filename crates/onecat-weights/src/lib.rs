@@ -131,3 +131,6 @@ pub use safetensors::{
 };
 pub use source::{SourceDtype, SourceFormat, SourceTensorMeta, WeightSource};
 pub use st_reader::{RawSafetensorsStore, RawStDtype, RawStMeta};
+
+#[cfg(test)]
+mod auto_pack_nvfp4_lm_head_tests;
