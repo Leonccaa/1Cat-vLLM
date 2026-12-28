@@ -224,7 +224,7 @@ impl Qwen4ExecView<'_> {
                                 true,
                                 hc_norm_done,
                                 hc_inj_done,
-                                sp_hc_graph_safe,
+                                false,
                                 ws_ptr,
                                 ws_bytes,
                                 stream,
@@ -376,7 +376,7 @@ impl Qwen4ExecView<'_> {
                             true,
                             mlp_norm_done,
                             mlp_inj_done,
-                            sp_hc_graph_safe,
+                            false,
                             ws_ptr,
                             ws_bytes,
                             stream,
@@ -667,8 +667,8 @@ impl Qwen4MoeRank {
             ptrs.rope_positions = mtp.verify_rope_ptr(num_seqs as usize, max_q_len as usize - 1);
         }
         let p2p_ll = self.lm_head.ensure_p2p_ll_ready(comm, true)?;
-        // When DFlash2/MTP graphs exist (or inside verify), keep `hc_peer` 100% GPU-self-clocked
-        // (`skip_stage = false`, `write_to_d_hidden = true`) so host bank parity is never captured.
+        // Every pass moves both `hc_peer` banks an even number of times, so the bank pointers that a
+        // DFlash2/MTP graph recorded stay right when it is replayed.
         let sp_hc_graph_safe = use_ver_slab || self.dflash2.is_some() || self.mtp.is_some();
         let _ = self
             .exec_view(sp_hc_graph_safe)
