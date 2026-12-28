@@ -218,6 +218,52 @@ fn session_affinity_lru_ttl_and_sticky_load_priority() {
 }
 
 #[tokio::test]
+async fn stalled_503_body_times_out_and_releases_dp_and_pd_workers() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let stalled = Router::new().route(
+        "/v1/responses",
+        post(|| async {
+            let body = futures::stream::pending::<Result<String, std::io::Error>>();
+            (StatusCode::SERVICE_UNAVAILABLE, Body::from_stream(body))
+        }),
+    );
+    let server = tokio::spawn(async move { axum::serve(listener, stalled).await.unwrap() });
+    let pool = PrefixAwareRouter::new(RouterConfig {
+        workers: vec![format!("http://{addr}")],
+        request_timeout_secs: 1,
+        ..Default::default()
+    })
+    .unwrap();
+    let pd = PdDisaggRouter::new(RouterConfig {
+        prefill_workers: vec![format!("http://{addr}")],
+        decode_workers: vec![format!("http://{addr}")],
+        request_timeout_secs: 1,
+        ..Default::default()
+    })
+    .unwrap();
+    let send = |app: Router| async move {
+        let req = Request::post("/v1/responses")
+            .header("content-type", "application/json")
+            .body(Body::from(r#"{"input":"hello"}"#))
+            .unwrap();
+        tokio::time::timeout(Duration::from_secs(3), app.oneshot(req))
+            .await
+            .map(|response| response.unwrap().status())
+    };
+    let statuses = tokio::join!(
+        send(build_dp_router(Arc::clone(&pool))),
+        send(build_pd_router(Arc::clone(&pd))),
+    );
+    server.abort();
+    let timeout = StatusCode::GATEWAY_TIMEOUT;
+    assert_eq!(statuses, (Ok(timeout), Ok(timeout)));
+    assert_eq!(pool.total_in_flight(), 0);
+    assert_eq!(pd.prefill_pool().total_in_flight(), 0);
+    assert_eq!(pd.decode_pool().total_in_flight(), 0);
+}
+
+#[tokio::test]
 async fn proxy_captures_response_id_forwards_headers_and_preserves_health_on_capacity_503() {
     let w0_hits = Arc::new(AtomicUsize::new(0));
     let w1_hits = Arc::new(AtomicUsize::new(0));
