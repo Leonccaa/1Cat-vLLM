@@ -588,8 +588,14 @@ OnecatStatus ensure_async_initialized(OnecatComm comm, P2PGroup& g,
   bool ok = true;
   if (!st->host_mode) {
     if (!st->reduce_stream[self]) {
-      ok = (cudaStreamCreateWithFlags(&st->reduce_stream[self],
-                                      cudaStreamNonBlocking) == cudaSuccess);
+      // Match comm_stream priority so the reduction can start mid-GEMM.
+      int least_prio = 0;
+      int greatest_prio = 0;
+      ok = (cudaDeviceGetStreamPriorityRange(&least_prio, &greatest_prio) ==
+            cudaSuccess) &&
+           (cudaStreamCreateWithPriority(&st->reduce_stream[self],
+                                         cudaStreamNonBlocking,
+                                         greatest_prio) == cudaSuccess);
     }
     for (int32_t p = 0; p < W && ok; ++p) {
       if (p == self || st->copy_stream[self][p]) continue;
