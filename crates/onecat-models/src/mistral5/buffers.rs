@@ -82,9 +82,8 @@ pub(super) fn resolve_dsa_kv_codec(kind: KvCodecKind) -> OnecatKvCodec {
     match kind {
         KvCodecKind::Fp8E4m3 => OnecatKvCodec::ONECAT_KV_FP8_E4M3,
         KvCodecKind::Int8PerTokenHead => OnecatKvCodec::ONECAT_KV_INT8_PER_TOKEN_HEAD,
-        KvCodecKind::Fp16 | KvCodecKind::Nvfp4Planar | KvCodecKind::Tq4Nc => {
-            OnecatKvCodec::ONECAT_KV_FP16
-        }
+        KvCodecKind::Tq4Nc => OnecatKvCodec::ONECAT_KV_TQ4_NC,
+        KvCodecKind::Fp16 | KvCodecKind::Nvfp4Planar => OnecatKvCodec::ONECAT_KV_FP16,
     }
 }
 
@@ -122,12 +121,13 @@ pub(super) fn dsa_kv_per_block_bytes(
     dsa_head_dim: usize,
 ) -> DsaKvBlockBytes {
     let is_fp16 = kv_codec == OnecatKvCodec::ONECAT_KV_FP16;
-    let kv_b = block_size * local_kv_heads * head_dim * if is_fp16 { 2 } else { 1 };
-    let sc_b = if is_fp16 {
-        0
-    } else {
-        block_size * local_kv_heads * 4
+    let bpe_x2 = match kv_codec {
+        OnecatKvCodec::ONECAT_KV_FP16 => 4,
+        OnecatKvCodec::ONECAT_KV_TQ4_NC => 1,
+        _ => 2,
     };
+    let kv_b = (block_size * local_kv_heads * head_dim * bpe_x2) / 2;
+    let sc_b = usize::from(!is_fp16) * block_size * local_kv_heads * 4;
     // Official `mtp.dsa.fp8_kv_cache: false`: MTP KV stays FP16 with zero KV scales.
     let mtp_b = block_size * local_kv_heads * head_dim * 2;
     let (idx_k, idx_s) = (

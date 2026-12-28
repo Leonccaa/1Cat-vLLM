@@ -147,7 +147,7 @@ fn kv_codec_mapping_and_per_block_bytes_keep_mtp_fp16() {
     );
     assert_eq!(
         resolve_dsa_kv_codec(KvCodecKind::Tq4Nc),
-        OnecatKvCodec::ONECAT_KV_FP16
+        OnecatKvCodec::ONECAT_KV_TQ4_NC
     );
 
     // NemoChonk: 8 trunk DSA layers, MQA-1 D=256, block_size=16, dsa_head_dim=128.

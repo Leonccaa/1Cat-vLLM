@@ -551,22 +551,20 @@ fn rejects_unsupported_kv_codecs_pp_and_dflash2_fail_fast() {
         ..EngineConfig::default()
     };
 
-    // 1. Reject 4-bit KV codecs (`tq4_nc`, `nvfp4_planar`) instead of silently falling back to FP16.
-    for bad_codec in [KvCodecKind::Tq4Nc, KvCodecKind::Nvfp4Planar] {
-        let err = SM70ExecutionPlan::resolve(
-            &EngineConfig {
-                kv_codec: bad_codec,
-                ..base_cfg.clone()
-            },
-            &hw4,
-            &mxfp4,
-        )
-        .unwrap_err()
-        .to_string();
-        assert!(err.contains("fp16"), "missing fp16 in: {err}");
-        assert!(err.contains("fp8"), "missing fp8 in: {err}");
-        assert!(err.contains("int8"), "missing int8 in: {err}");
-    }
+    // 1. Reject unsupported `nvfp4_planar` KV codec (tq4_nc is now supported).
+    let err = SM70ExecutionPlan::resolve(
+        &EngineConfig {
+            kv_codec: KvCodecKind::Nvfp4Planar,
+            ..base_cfg.clone()
+        },
+        &hw4,
+        &mxfp4,
+    )
+    .unwrap_err()
+    .to_string();
+    assert!(err.contains("fp16"), "missing fp16 in: {err}");
+    assert!(err.contains("fp8"), "missing fp8 in: {err}");
+    assert!(err.contains("int8"), "missing int8 in: {err}");
 
     // 2. Reject `pp_size > 1` when `!family.supports_pipeline_parallel()`.
     let pp_err = SM70ExecutionPlan::resolve(
