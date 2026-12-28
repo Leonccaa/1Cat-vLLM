@@ -42,6 +42,7 @@ set(ONECAT_RUNTIME_SRCS
   "${ONECAT_CORE_DIR}/runtime/device_session.cpp"
   "${ONECAT_CORE_DIR}/runtime/sm_partition.cpp"
   "${ONECAT_CORE_DIR}/runtime/vram_pool.cpp"
+  "${ONECAT_CORE_DIR}/runtime/paged_vram.cpp"
   "${ONECAT_CORE_DIR}/runtime/pinned_ring.cpp"
   "${ONECAT_CORE_DIR}/runtime/graph_cache.cpp"
   "${ONECAT_CORE_DIR}/runtime/abort_coordinator.cpp"

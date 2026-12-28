@@ -18,6 +18,7 @@ mod hf_fp8;
 mod hf_linear;
 pub mod loader;
 mod loader_io;
+mod loader_pages;
 pub mod loader_vision;
 pub mod lora;
 pub mod onecw_writer;

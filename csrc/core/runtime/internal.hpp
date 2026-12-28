@@ -70,6 +70,9 @@ inline constexpr size_t kMlaTopkMctaMetaElems =
 
 void set_last_error(const char* fmt, ...);
 
+// Frees memory of onecat_vram_alloc_paged; false when `ptr` is not such memory.
+bool free_paged_vram(void* ptr);
+
 OnecatStatus check_cuda(cudaError_t err, const char* file, int line = 0);
 OnecatStatus check_cublas(cublasStatus_t st, const char* file, int line = 0);
 

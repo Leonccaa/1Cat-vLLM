@@ -420,6 +420,22 @@ fn validate_embed_from(ef: &Path) -> Result<()> {
     )
 }
 
+/// Size of a pack's lookup table file; 0 without one.
+pub(crate) fn detect_ple_file_bytes(pack_dir: &Path) -> u64 {
+    let meta_path = pack_dir.join("ple_meta.json");
+    if let Ok(text) = fs::read_to_string(&meta_path)
+        && let Ok(val) = serde_json::from_str::<Value>(&text)
+        && let Some(table_file) = val.get("table_file").and_then(|v| v.as_str())
+        && let Ok(local) = crate::loader::resolve_local_ple_sidecar_path(pack_dir, table_file)
+        && let Ok(meta) = fs::metadata(&local)
+    {
+        return meta.len();
+    }
+    fs::metadata(pack_dir.join("ple_ngram_fp8.bin"))
+        .map(|m| m.len())
+        .unwrap_or(0)
+}
+
 #[cfg(test)]
 mod tests {
     use std::fs::File;

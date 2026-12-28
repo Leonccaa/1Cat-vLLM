@@ -31,6 +31,13 @@ fn is_unsupported(err: &anyhow::Error) -> bool {
     )
 }
 
+/// Reader threads per rank: `asked`, or more where the CPUs allow it. Copying out of the page
+/// cache at 1.5 GB/s per thread, two threads fill half of what a V100's PCIe link takes.
+pub(crate) fn reader_threads(asked: usize, world: usize) -> usize {
+    let cpus = std::thread::available_parallelism().map_or(1, usize::from);
+    (cpus / (2 * world.max(1))).min(8).max(asked).clamp(1, 32)
+}
+
 /// Multi-threaded pread of `[file_offset .. file_offset + total_len)` into `host_ptr`.
 pub(crate) fn pread_parallel(
     file: &File,

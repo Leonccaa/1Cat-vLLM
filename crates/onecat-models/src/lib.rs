@@ -665,6 +665,14 @@ pub fn start_rank_sidecar_prefetch(
     }
 }
 
+/// Which tensors of the weight arena the model copies while it loads and then gives back.
+pub fn tensors_freed_after_load(model_cfg: &ModelConfig) -> fn(&str) -> bool {
+    match model_cfg.family {
+        ModelFamily::Mistral5 => mistral5::is_fused_at_load,
+        _ => |_| false,
+    }
+}
+
 /// Instantiates the right rank model runner for the resolved `SM70ExecutionPlan`.
 pub fn build_model_runner(
     sess: &Session,

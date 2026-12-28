@@ -28,7 +28,6 @@ use super::types::{
     Mistral5DsaKvLayer, Mistral5DsaKvPool, Mistral5MtpState, Mistral5RuntimeAlloc, Mistral5Scratch,
     Mistral5ScratchCfg, Mistral5Weights,
 };
-use super::vision::MISTRAL5_VISION_SCRATCH_RESERVE_BYTES;
 use super::{compute_warmup_vram_reserve, qpn8_qpn4_bytes};
 
 pub(super) const MIB: usize = 1024 * 1024;
@@ -501,7 +500,6 @@ pub(super) fn alloc_mistral5_runtime(
     weights: &Mistral5Weights,
     num_gdp_layers: usize,
     num_dsa_layers: usize,
-    has_vision: bool,
     rank: usize,
     stream: OnecatStream,
 ) -> Result<Mistral5RuntimeAlloc> {
@@ -642,7 +640,8 @@ pub(super) fn alloc_mistral5_runtime(
         pre_kv_free,
     );
     let deferred = PostKvDeferredReserve {
-        vision_workspace_bytes: usize::from(has_vision) * MISTRAL5_VISION_SCRATCH_RESERVE_BYTES,
+        // The picture scratch is allocated before this: the live query does not see it as free.
+        vision_workspace_bytes: 0,
         graph_headroom_bytes: default_graph_headroom_bytes(plan.enable_cudagraph, mtp_steps),
         prefill_lane_bytes: prefill_lane_res,
         deferred_runtime_bytes: DEFAULT_DEFERRED_RUNTIME_BYTES,

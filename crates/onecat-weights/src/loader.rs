@@ -21,11 +21,13 @@ use tracing::info;
 
 use crate::format::{ONECW_FLAG_REPLICATED_OMITTED, OnecwHeader, OnecwManifest};
 use crate::loader_io::{
-    PayloadChecks, advise_dontneed, advise_sequential, infer_wna16_group_sizes,
+    PayloadChecks, advise_dontneed, advise_sequential, infer_wna16_group_sizes, reader_threads,
     repack_arena_weights, should_evict_page_cache,
 };
+use crate::loader_pages::{alloc_arena, arena_cuts, share_embedding};
 use crate::loader_vision::{drop_for_load, next_read};
 use crate::onecw_writer::OnecwFile;
+use crate::preflight::detect_ple_file_bytes;
 
 #[derive(Debug, Clone)]
 pub struct LoadedTensor {
@@ -70,6 +72,8 @@ pub struct LoadOptions {
     pub chunk_bytes: usize,
     pub repack_qpn2: bool,
     pub strict_plan: bool,
+    /// Tensors the model may give back once loaded (`WeightArena::release`).
+    pub releasable: fn(&str) -> bool,
 }
 
 impl Default for LoadOptions {
@@ -80,6 +84,7 @@ impl Default for LoadOptions {
             chunk_bytes: 16 * 1024 * 1024, // 16 MiB per pinned ring slot
             repack_qpn2: true,
             strict_plan: true,
+            releasable: |_| false,
         }
     }
 }
@@ -92,6 +97,8 @@ pub struct WeightArena {
     pub manifest: OnecwManifest,
     pub tensors: HashMap<String, LoadedTensor>,
     pub timings: LoadTimings,
+    /// Bytes of the arena given back so far (`loader_pages`).
+    pub freed: usize,
 }
 
 unsafe impl Send for WeightArena {}
@@ -166,7 +173,8 @@ impl WeightArena {
         let mut checks = PayloadChecks::new(&manifest, &skips, header.data_bytes, &path)?;
 
         let arena_bytes = manifest.arena_bytes as usize;
-        let arena = sess.alloc_buffer(arena_bytes).with_context(|| {
+        let cuts = arena_cuts(&manifest, world_size, opts.releasable);
+        let arena = alloc_arena(sess, arena_bytes, &cuts).with_context(|| {
             format!(
                 "failed to allocate {:.2} GiB VRAM Weight Arena on rank {rank}",
                 arena_bytes as f64 / (1024.0 * 1024.0 * 1024.0)
@@ -203,7 +211,7 @@ impl WeightArena {
             let chunk_bytes = opts.chunk_bytes.max(1024 * 1024);
             let ring = PinnedRing::new(sess, opts.ring_slots.max(2), chunk_bytes)?;
             let copy_stream = sess.copy_stream();
-            let n_threads = opts.loader_threads.clamp(1, 32);
+            let n_threads = reader_threads(opts.loader_threads, world_size);
 
             let mut done = 0usize;
             while done < file_data_bytes {
@@ -280,6 +288,7 @@ impl WeightArena {
             )?;
             stream_sync(comm_stream)?;
         }
+        let shared = share_embedding(sess, comm, &arena, &manifest, rank, world_size)?;
         let broadcast_s = t_bcast.elapsed().as_secs_f64();
 
         // 3. Build tensor lookup table
@@ -335,6 +344,7 @@ impl WeightArena {
             broadcast_s = format_args!("{:.3}", timings.broadcast_s),
             repack_s = format_args!("{:.3}", timings.repack_s),
             repacked = timings.repacked_tensors,
+            embed_shared_mib = shared >> 20,
             ple_evict,
             ple_evict_gb = format_args!("{:.2}", actual_evict_bytes as f64 / 1e9),
             ple_retain_gb = format_args!(
@@ -351,6 +361,7 @@ impl WeightArena {
             manifest,
             tensors,
             timings,
+            freed: shared,
         })
     }
 
@@ -379,6 +390,10 @@ impl WeightArena {
 
     pub fn arena_bytes(&self) -> usize {
         self.arena.len()
+    }
+
+    pub(crate) fn buffer(&self) -> &DeviceBuffer {
+        &self.arena
     }
 }
 
@@ -478,21 +493,6 @@ struct HostMemSnapshot {
     mem_available_bytes: Option<u64>,
     cgroup_limit_bytes: Option<u64>,
     cgroup_available_bytes: Option<u64>,
-}
-
-fn detect_ple_file_bytes(pack_dir: &Path) -> u64 {
-    let meta_path = pack_dir.join("ple_meta.json");
-    if let Ok(text) = std::fs::read_to_string(&meta_path)
-        && let Ok(val) = serde_json::from_str::<serde_json::Value>(&text)
-        && let Some(table_file) = val.get("table_file").and_then(|v| v.as_str())
-        && let Ok(local) = resolve_local_ple_sidecar_path(pack_dir, table_file)
-        && let Ok(meta) = std::fs::metadata(&local)
-    {
-        return meta.len();
-    }
-    std::fs::metadata(pack_dir.join("ple_ngram_fp8.bin"))
-        .map(|m| m.len())
-        .unwrap_or(0)
 }
 
 fn total_rank_file_bytes(pack_dir: &Path, world_size: usize, fallback_rank_bytes: u64) -> u64 {

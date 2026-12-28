@@ -24,9 +24,11 @@ mod tests;
 use std::sync::Arc;
 
 use anyhow::{Result, bail, ensure};
+use onecat_ops::mem as ops_mem;
 use onecat_ops::{DevicePtr, OnecatStream, Session};
 use onecat_plan::{LayerKind, ModelConfig, SM70ExecutionPlan};
 use onecat_weights::WeightArena;
+use tracing::info;
 
 use crate::blocks::{ModelContext, SpecGpuTimer, SplitSavePlan};
 
@@ -221,6 +223,54 @@ fn compute_warmup_vram_reserve(
     down_rep_res + static_m8_res + qpn_lm_res
 }
 
+/// True for the tensors that `load_mistral5_weights` copies into fused matrices.
+pub(crate) fn is_fused_at_load(name: &str) -> bool {
+    const FUSED: [&str; 14] = [
+        "wq.weight",
+        "wk.weight",
+        "wv.weight",
+        "wo_gate.weight",
+        "w_decay.weight",
+        "w_beta.weight",
+        "q_conv1d.weight",
+        "k_conv1d.weight",
+        "v_conv1d.weight",
+        "q_conv1d.bias",
+        "k_conv1d.bias",
+        "v_conv1d.bias",
+        "indexer.wk.weight",
+        "indexer.weights_proj.weight",
+    ];
+    (name.starts_with("layers.") || name.starts_with("mtp.layers."))
+        && name
+            .split_once(".attention.")
+            .is_some_and(|(_, tensor)| FUSED.contains(&tensor))
+}
+
+/// Frees the arena's copy of the fused tensors before the KV pool is sized.
+fn release_fused_tensors(
+    weights: &mut Mistral5Weights,
+    rank: usize,
+    stream: OnecatStream,
+) -> Result<usize> {
+    ops_mem::stream_sync(stream)?;
+    let fused: Vec<String> = weights
+        ._arena
+        .tensors
+        .keys()
+        .filter(|n| is_fused_at_load(n))
+        .cloned()
+        .collect();
+    let freed = weights._arena.release(&fused)?;
+    info!(
+        rank,
+        tensors = fused.len(),
+        freed_mib = freed >> 20,
+        "freed the weight arena's copy of Mistral 5's fused projections"
+    );
+    Ok(freed)
+}
+
 impl Mistral5Rank {
     /// Loads Mistral 5 (`NemoChonk`) weights, fuses projections, prepacks QPN routed experts,
     /// allocates DCP-DSA KV + GDP recurrent state + optional MTP3 runtime pools, and returns
@@ -238,10 +288,14 @@ impl Mistral5Rank {
         let num_dsa_layers = blocks.iter().filter(|b| !b.is_gdp).count();
 
         let stream = sess.compute_stream();
-        let vision = Mistral5VisionState::from_arena(&arena, tp)?;
-        let has_vision = vision.has_vision();
-        let weights =
+        let mut vision = Mistral5VisionState::from_arena(&arena, tp)?;
+        vision.preallocate(sess)?;
+        let mut weights =
             weights::load_mistral5_weights(sess, arena, model_cfg, plan, &blocks, rank, stream)?;
+        let freed = release_fused_tensors(&mut weights, rank, stream)?;
+        let mut plan = plan.clone();
+        plan.vram = plan.vram.with_freed_weights(freed as u64, plan.block_size);
+        let plan = &plan;
         let alloc = buffers::alloc_mistral5_runtime(
             sess,
             model_cfg,
@@ -249,7 +303,6 @@ impl Mistral5Rank {
             &weights,
             num_gdp_layers,
             num_dsa_layers,
-            has_vision,
             rank,
             stream,
         )?;

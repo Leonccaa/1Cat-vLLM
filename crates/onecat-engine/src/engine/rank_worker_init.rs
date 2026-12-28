@@ -13,7 +13,7 @@ use anyhow::{Result, bail};
 use onecat_models::blocks::GraphBucketPolicy;
 use onecat_models::{
     MTP_DRAFT_GRAPH_BASE, MTP_SYNC_GRAPH_BASE, MTP_VERIFY_GRAPH_BASE, ModelRunner,
-    build_model_runner, spec_graph_key, start_rank_sidecar_prefetch,
+    build_model_runner, spec_graph_key, start_rank_sidecar_prefetch, tensors_freed_after_load,
 };
 use onecat_ops::linear::load_gemm_code;
 use onecat_ops::{Comm, GraphCache, OnecatStream, Session, device_query, stream_sync};
@@ -400,6 +400,7 @@ pub(super) fn rank_worker_init(ctx: &RankCtx) -> Result<(ActiveRankState, RankIn
             chunk_bytes: 16 * 1024 * 1024,
             repack_qpn2: ctx.config.repack_qpn2_on_load,
             strict_plan: ctx.config.strict_plan,
+            releasable: tensors_freed_after_load(&ctx.model_cfg),
         };
 
         let arena = WeightArena::load_rank(
@@ -414,11 +415,15 @@ pub(super) fn rank_worker_init(ctx: &RankCtx) -> Result<(ActiveRankState, RankIn
 
         let mut rank_plan = ctx.plan.clone();
         let after_load = device_query(ctx.sess.device_id())?;
-        rank_plan.vram = ctx.plan.vram.for_loaded_rank(
-            arena.manifest.arena_bytes,
-            after_load.free_vram_bytes,
-            ctx.plan.block_size,
-        );
+        rank_plan.vram = ctx
+            .plan
+            .vram
+            .for_loaded_rank(
+                arena.manifest.arena_bytes,
+                after_load.free_vram_bytes,
+                ctx.plan.block_size,
+            )
+            .with_freed_weights(arena.freed as u64, ctx.plan.block_size);
         let mut runner =
             build_model_runner(&ctx.sess, arena, &ctx.model_cfg, &rank_plan, ctx.rank)?;
         // Sparse prefill uses the hot budget to split collectives. Agree on the

@@ -303,6 +303,28 @@ impl Session {
         }
         Ok(buf)
     }
+
+    /// Memory in physical pieces that begin at `cuts` (ascending multiples of 2 MiB), each of
+    /// which can be released or shared on its own (`DeviceBuffer::release_pages`,
+    /// `share_pages`); `None` when the driver has no virtual memory API.
+    pub fn alloc_paged(&self, nbytes: usize, cuts: &[usize]) -> Result<Option<DeviceBuffer>> {
+        let mut ptr: *mut c_void = ptr::null_mut();
+        let count = cuts.len() as i32;
+        match check(unsafe {
+            ffi::onecat_vram_alloc_paged(self.raw(), nbytes, cuts.as_ptr(), count, &mut ptr)
+        }) {
+            Ok(()) => Ok(Some(DeviceBuffer {
+                sess_raw: self.raw(),
+                ptr,
+                nbytes,
+            })),
+            Err(OnecatError::Abi {
+                status: OnecatStatus::ONECAT_ERR_UNSUPPORTED,
+                ..
+            }) => Ok(None),
+            Err(e) => Err(e),
+        }
+    }
 }
 
 impl Drop for Session {
@@ -401,6 +423,41 @@ impl DeviceBuffer {
     #[inline]
     pub fn as_mut_ptr(&self) -> *mut c_void {
         self.ptr
+    }
+
+    /// Frees the pieces of paged memory wholly inside `[offset, offset + len)`, which nothing may
+    /// touch again. Returns the bytes freed, 0 for memory from `alloc`.
+    pub fn release_pages(&self, offset: usize, len: usize) -> Result<usize> {
+        assert!(offset + len <= self.nbytes.next_multiple_of(2 << 20));
+        let mut freed = 0;
+        let at = self.ptr.wrapping_byte_add(offset);
+        check(unsafe { ffi::onecat_vram_release_pages(at, len, &mut freed) })?;
+        Ok(freed)
+    }
+
+    /// Replaces all but every `bases.len()`-th piece of `[offset, offset + len)` by the other
+    /// ranks' (`bases`: every rank's buffer address, this one at `rank`), which must hold the
+    /// same bytes. Read-only from then on. Returns the bytes freed.
+    pub fn share_pages(
+        &self,
+        bases: &[u64],
+        rank: usize,
+        offset: usize,
+        len: usize,
+    ) -> Result<usize> {
+        assert!(offset + len <= self.nbytes && bases[rank] == self.ptr as u64);
+        let mut freed = 0;
+        check(unsafe {
+            ffi::onecat_vram_share_pages(
+                bases.as_ptr().cast(),
+                bases.len() as i32,
+                rank as i32,
+                offset,
+                len,
+                &mut freed,
+            )
+        })?;
+        Ok(freed)
     }
 
     #[inline]

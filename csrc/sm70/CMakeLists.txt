@@ -43,6 +43,7 @@ set(ONECAT_RUNTIME_SRCS
   "${ONECAT_CORE_DIR}/runtime/device_session.cpp"
   "${ONECAT_CORE_DIR}/runtime/sm_partition.cpp"
   "${ONECAT_CORE_DIR}/runtime/vram_pool.cpp"
+  "${ONECAT_CORE_DIR}/runtime/paged_vram.cpp"
   "${ONECAT_CORE_DIR}/runtime/pinned_ring.cpp"
   "${ONECAT_CORE_DIR}/runtime/graph_cache.cpp"
   "${ONECAT_CORE_DIR}/runtime/abort_coordinator.cpp"
@@ -172,6 +173,7 @@ onecat_add_test_if_exists(test_attn_ssm_spec "tests/test_attn_ssm_spec")
 onecat_add_test_if_exists(test_prefill_d128 "tests/test_prefill_d128")
 onecat_add_test_if_exists(test_tiered_kv "tests/test_tiered_kv")
 onecat_add_test_if_exists(test_nvfp4_rows "tests/test_nvfp4_rows")
+onecat_add_test_if_exists(test_paged_vram "tests/test_paged_vram")
 onecat_add_test_if_exists(test_local_topk_ties "tests/test_local_topk_ties")
 onecat_add_test_if_exists(test_qwen4_v41_inkling "tests/test_qwen4_v41_inkling")
 onecat_add_test_if_exists(test_vision "tests/test_vision")

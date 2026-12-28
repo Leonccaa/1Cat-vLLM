@@ -113,7 +113,7 @@ pub(super) fn alloc_kv_and_gdn_caches(
         usable_vram_bytes: plan.vram.usable_vram_bytes as usize,
         total_vram_bytes: plan.vram.total_vram_bytes as usize,
         nvlink_full_mesh: plan.nvlink_full_mesh,
-        arena_bytes: arena.manifest.arena_bytes as usize,
+        arena_bytes: arena.resident_bytes(),
         tp_size,
         dcp_size,
         vocab_size: vocab_size as usize,

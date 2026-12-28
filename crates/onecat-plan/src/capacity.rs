@@ -117,6 +117,22 @@ impl VramBudget {
         }
     }
 
+    /// The budget with `freed` bytes of the loaded weights handed back (shared or dead pages of
+    /// the arena): they go to the KV pool. The weights estimate stays the whole arena, which is
+    /// what the families compare it with (an arena larger than its estimate shrinks their pool).
+    pub fn with_freed_weights(&self, freed: u64, block_size: usize) -> Self {
+        let bytes = self.kv_cache_bytes.saturating_add(freed);
+        let blocks = bytes
+            .checked_div(self.kv_block_bytes)
+            .unwrap_or(self.num_kv_blocks as u64) as usize;
+        Self {
+            kv_cache_bytes: blocks as u64 * self.kv_block_bytes,
+            num_kv_blocks: blocks,
+            kv_capacity_tokens: blocks.saturating_sub(1).saturating_mul(block_size),
+            ..self.clone()
+        }
+    }
+
     /// Scratch or a sidecar must never turn an exhausted budget into a minimum-sized allocation.
     pub fn require_blocks(blocks: usize, minimum: usize) -> Result<usize> {
         if blocks < minimum {
@@ -428,6 +444,27 @@ mod tests {
     use super::*;
 
     const GIB: u64 = 1024 * 1024 * 1024;
+
+    #[test]
+    fn freed_weights_go_to_the_kv_pool_in_whole_blocks() {
+        let before = VramBudget {
+            total_vram_bytes: 32 * GIB,
+            usable_vram_bytes: 28 * GIB,
+            estimated_weights_bytes: 15 * GIB,
+            activation_workspace_bytes: 2 * GIB,
+            gdn_state_bytes: 0,
+            kv_cache_bytes: 100 * 3_000_000,
+            kv_block_bytes: 3_000_000,
+            num_kv_blocks: 100,
+            kv_capacity_tokens: 99 * 16,
+        };
+        let after = before.with_freed_weights(GIB, 16);
+        let grown = after.kv_cache_bytes - before.kv_cache_bytes;
+        assert!(grown <= GIB && GIB - grown < before.kv_block_bytes);
+        assert_eq!(after.num_kv_blocks, 100 + (GIB / 3_000_000) as usize);
+        assert_eq!(after.kv_capacity_tokens, (after.num_kv_blocks - 1) * 16);
+        assert_eq!(after.estimated_weights_bytes, 15 * GIB);
+    }
 
     fn full_mesh_v100s(n: usize) -> Vec<DeviceInfo> {
         let all_bits = (1u32 << n) - 1;

@@ -6362,6 +6362,26 @@ crate::onecat_ffi_dispatch! {
         out_ptr: *mut *mut c_void,
     ) -> OnecatStatus;
     pub fn onecat_vram_free(sess: OnecatSession, ptr: *mut c_void);
+    pub fn onecat_vram_alloc_paged(
+        sess: OnecatSession,
+        nbytes: usize,
+        cuts: *const usize,
+        num_cuts: i32,
+        out_ptr: *mut *mut c_void,
+    ) -> OnecatStatus;
+    pub fn onecat_vram_release_pages(
+        ptr: *mut c_void,
+        nbytes: usize,
+        out_released: *mut usize,
+    ) -> OnecatStatus;
+    pub fn onecat_vram_share_pages(
+        bases: *const *mut c_void,
+        world: i32,
+        rank: i32,
+        offset: usize,
+        nbytes: usize,
+        out_released: *mut usize,
+    ) -> OnecatStatus;
     pub fn onecat_memcpy_h2d_async(
         dst_dev: *mut c_void,
         src_host: *const c_void,
