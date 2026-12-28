@@ -13,6 +13,7 @@ mod chat_templates_builtin;
 mod chat_templates_deepseek;
 mod control_tokens;
 pub mod embeddings;
+mod glimmer_budget;
 pub mod grammar;
 mod grammar_tok;
 mod json_extract;
@@ -124,6 +125,7 @@ pub struct ServeState {
     pub default_sampling: DefaultSamplingConfig,
     pub close_think_token: Option<(i32, &'static str)>,
     pub open_think_token: Option<i32>,
+    self_recipient: Option<usize>,
     vocab_pieces: Arc<Vec<String>>,
     eos_token_ids: Vec<u32>,
     grammar_factory: Arc<OnceLock<CachedGrammarFactory>>,
@@ -249,6 +251,7 @@ impl ServeState {
             default_sampling,
             close_think_token,
             open_think_token,
+            self_recipient: vocab_pieces.iter().position(|s| s == "=self"),
             vocab_pieces,
             eos_token_ids,
             grammar_factory: Arc::new(OnceLock::new()),

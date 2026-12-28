@@ -40,7 +40,7 @@ use crate::metrics::{ActiveRequestGuard, EndpointKind};
 use crate::openai::openai_prompt::{ReasoningParse, resolve_reasoning_parse, validate_kv_capacity};
 use crate::openai::{
     SamplingInput, SamplingValidationInput, build_sampling_params_with_defaults,
-    resolve_openai_thinking_controls, validate_sampling_input, wrap_thinking_budget,
+    resolve_openai_thinking_controls, validate_sampling_input,
 };
 use crate::openai_types::{StopParam, inject_constraint_instruction, openai_error};
 use crate::otel::ActiveRequestSpan;
@@ -551,13 +551,7 @@ pub async fn responses_handler(
         Ok(m) => m,
         Err(err) => return responses_bad_request(guard, err),
     };
-    let token_mask = wrap_thinking_budget(
-        base_mask,
-        thinking_budget,
-        state.close_think_token,
-        state.open_think_token,
-        implicit_thinking,
-    );
+    let (token_mask, _) = state.budget_mask(base_mask, thinking_budget, implicit_thinking);
 
     let t_submit = Instant::now();
     let req_timeout = state.ops.request_timeout();
