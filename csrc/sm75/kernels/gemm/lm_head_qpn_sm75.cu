@@ -9,6 +9,8 @@
 
 #include "kernels/common/core_common.cuh"
 #include "kernels/common/sm75_mma.cuh"
+#include "kernels/gemm/int8_qpn8_sm75.h"
+#include "kernels/gemm/qpn_multi_out_sm75.cuh"
 #include "runtime/internal.hpp"
 
 #include <algorithm>
@@ -27,6 +29,8 @@ using onecat::sm75::ldmatrix_x2;
 using onecat::sm75::ldmatrix_x4;
 using onecat::sm75::mma_m16n8k8_pair_f16_f32;
 using onecat::sm75::mma_m8n8k16_s8_s32;
+using onecat::sm75::MultiOutPod;
+using onecat::sm75::qpn_store_multi_out;
 using onecat::sm75::smem_u32_addr;
 using onecat::sm75::warp_reduce_sum;
 
@@ -899,7 +903,21 @@ static OnecatStatus dispatch_gemm_qpn_sm75(const OnecatGemmInt8Qpn8Desc* desc,
   const bool a_aligned16 =
       ((reinterpret_cast<uintptr_t>(desc->a) & 15u) == 0u) &&
       ((desc->k % 16) == 0);
-  if (desc->m == 1 && a_aligned16) {
+  // INT8 shapes with a kernel of their own; int4_qpn4 keeps the paths below.
+  const bool few_rows =
+      !is_int4 && onecat::sm75::int8_qpn8_few_rows_serves(desc->a, desc->m,
+                                                          total_n, desc->k);
+  const bool rows = !is_int4 && onecat::sm75::int8_qpn8_rows_serves(
+                                    desc->a, pod, desc->m, total_n, desc->k);
+  if (few_rows || rows) {
+    const auto launch = few_rows ? onecat::sm75::launch_int8_qpn8_few_rows
+                                 : onecat::sm75::launch_int8_qpn8_rows;
+    const OnecatStatus launched = launch(
+        static_cast<const half*>(desc->a), desc->codes,
+        static_cast<const half*>(desc->scales_f16), pod, desc->m, total_n,
+        desc->k, desc->alpha, stream);
+    if (launched != ONECAT_OK) return launched;
+  } else if (desc->m == 1 && a_aligned16) {
     if (is_int4) {
       gemm_qpn_m1_sm75_kernel<true><<<tiles_n, 128, 0, cu_stream>>>(
           static_cast<const half*>(desc->a), desc->codes,

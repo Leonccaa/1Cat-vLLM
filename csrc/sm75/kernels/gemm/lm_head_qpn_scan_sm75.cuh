@@ -454,33 +454,6 @@ __global__ __launch_bounds__(256, 3) void lm_head_reduce_certify_sm75_kernel(
 // Coalesced BN=32 Turing QPN8/QPN4 Linear GEMM Kernels (M=1, M=2..8, M>=9)
 // ============================================================================
 
-struct MultiOutPod {
-  half *o0, *o1, *o2, *o3, *o4;
-  int e0, e1, e2, e3, e4;
-  int w0, w1, w2, w3, w4;
-  int num_outs;
-};
-
-static __device__ __forceinline__ void qpn_store_multi_out(
-    const MultiOutPod& pod, int row_out, int col, int n, half vh) {
-  if (col >= n) return;
-  if (col < pod.e0) {
-    if (pod.o0) pod.o0[static_cast<size_t>(row_out) * pod.w0 + col] = vh;
-  } else if (col < pod.e1) {
-    if (pod.o1)
-      pod.o1[static_cast<size_t>(row_out) * pod.w1 + (col - pod.e0)] = vh;
-  } else if (col < pod.e2) {
-    if (pod.o2)
-      pod.o2[static_cast<size_t>(row_out) * pod.w2 + (col - pod.e1)] = vh;
-  } else if (col < pod.e3) {
-    if (pod.o3)
-      pod.o3[static_cast<size_t>(row_out) * pod.w3 + (col - pod.e2)] = vh;
-  } else {
-    if (pod.o4)
-      pod.o4[static_cast<size_t>(row_out) * pod.w4 + (col - pod.e3)] = vh;
-  }
-}
-
 static __device__ __forceinline__ void qpn_dequant16_i8_to_smem(
     uint4 q8, half2 sc_h2, half* __restrict__ dst) {
   uint32_t h0, h1, h2, h3;
