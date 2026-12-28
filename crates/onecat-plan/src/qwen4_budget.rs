@@ -18,6 +18,15 @@ use super::vram_budget::{
     estimate_dcp_scratch_bytes, gdn_slot_bytes_per_rank, target_min_kv_bytes,
 };
 
+/// KV blocks one sequence's DFlash2 ring holds: one unaligned window plus all uncommitted positions,
+/// including the rejected suffix, and never less than two blocks besides the window, which a state
+/// saved inside a prompt pass needs (`ModelFamily::max_rows_after_saved_state`).
+pub const fn dflash2_ring_pages(window: usize, k: usize, block_size: usize) -> usize {
+    let round = (window + k + block_size - 1).div_ceil(block_size);
+    let saved = window.div_ceil(block_size) + 2;
+    if round > saved { round } else { saved }
+}
+
 /// Exact pre-load mirror of `onecat_models::qwen4_moe::buffers::compute_qwen4_kv_budget` +
 /// `PrefillLanePlan::resolve_for_plan`, using exact `rank0.1cw` `arena_bytes` when available.
 #[allow(clippy::too_many_arguments)]
@@ -318,8 +327,7 @@ fn evaluate_qwen4_single_with_usable(
         && let Some(df_win) = pack_probe.and_then(|p| p.df_sliding_window)
         && df_win > 0
     {
-        let pages =
-            (df_win as usize + mtp_steps + config.block_size - 1).div_ceil(config.block_size);
+        let pages = dflash2_ring_pages(df_win as usize, mtp_steps, config.block_size);
         let slots = spec_rbuf_nmax + phys_gdn_slots + 1 + prefix_gdn_slots;
         if let Some(ring_blocks) = pages
             .checked_mul(slots)

@@ -400,8 +400,7 @@ pub(super) fn apply_wake_reports(
     let split_saves = reports
         .iter()
         .filter_map(|r| r.max_rows_after_saved_state)
-        .min()
-        .unwrap_or_else(|| sched_cfg.model_family.max_rows_after_saved_state());
+        .min();
     let decode_frontier = !reports.is_empty()
         && reports
             .iter()
@@ -419,14 +418,9 @@ pub(super) fn apply_wake_reports(
             kv_host_bpb,
             gdn_host_bps,
         )
-        .with_split_saves(split_saves)
         .with_l2_state_cache(l2_state_slots)
         .with_ngram_prefix_seed(uses_ngram && active_mtp > 0)
-        .with_mtp_prefix_next(
-            sched_cfg
-                .model_family
-                .uses_shifted_mtp_prefix(r0.accel.as_ref()),
-        )
+        .with_drafter(sched_cfg.model_family, r0.accel.as_ref(), split_saves)
         .with_decode_frontier_checkpoints(decode_frontier)
         .with_captured_spec_ks(captured_spec_ks);
 }

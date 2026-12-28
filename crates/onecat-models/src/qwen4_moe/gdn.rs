@@ -527,8 +527,9 @@ impl Qwen4ExecView<'_> {
 
 impl Qwen4MoeRank {
     /// The GDN layers and the per-layer embedding's convolution are saved on the way through the pass.
-    /// The QSA rings need no copy: a prefix ends on a whole 4-token group, and the next pass then reads
-    /// nothing from them. The draft window is copied after the pass, as far back as its ring has room.
+    /// The QSA rings, the native MTP drafter's included, need no copy: a prefix ends on a whole 4-token
+    /// group, and the next pass then reads nothing from them. The DFlash2 window is copied after the
+    /// pass, as far back as its ring has room.
     pub(super) fn plan_split_save_impl(
         &mut self,
         slots: [i32; 2],

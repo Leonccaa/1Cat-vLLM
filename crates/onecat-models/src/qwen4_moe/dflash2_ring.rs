@@ -18,8 +18,7 @@ impl Layout {
         if window <= 0 || page == 0 || slots == 0 || k >= page {
             return None;
         }
-        // One unaligned window plus all uncommitted positions, including rejected suffix.
-        let pages = (window as usize + k + page - 1).div_ceil(page);
+        let pages = onecat_plan::dflash2_ring_pages(window as usize, k, page);
         let blocks = pages.checked_mul(slots)?.checked_add(1)?;
         if blocks.checked_mul(page)? > i32::MAX as usize {
             return None;
@@ -337,13 +336,15 @@ mod tests {
     use super::*;
     #[test]
     fn holds_every_state_a_pass_may_run_past() {
-        let past = onecat_plan::ModelFamily::Qwen4Moe.max_rows_after_saved_state();
-        for k in 1..=8 {
-            let spare = Layout::new(2048, 16, 1, k).unwrap().spare();
-            assert!(
-                past <= spare,
-                "{past} tokens past a save, {spare} spare at k={k}"
-            );
+        let past = onecat_plan::ModelFamily::Qwen4Moe.max_rows_after_saved_state(None);
+        for (window, page) in [(2048, 16), (2050, 16), (2048, 64), (512, 32)] {
+            for k in 1..=8 {
+                let spare = Layout::new(window, page, 1, k).unwrap().spare();
+                assert!(
+                    past <= spare,
+                    "{past} tokens past a save, {spare} spare at k={k}, window {window}, block {page}"
+                );
+            }
         }
     }
     #[test]

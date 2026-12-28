@@ -421,7 +421,7 @@ impl OnecatEngine {
             prefill_lane: plan.prefill_lane.enabled.then(|| plan.prefill_lane.clone()),
             scheduler_policy: plan.scheduler,
         };
-        let split_saves_override = reports
+        let split_saves = reports
             .iter()
             .filter_map(|r| r.max_rows_after_saved_state)
             .min();
@@ -429,7 +429,7 @@ impl OnecatEngine {
             && reports
                 .iter()
                 .all(|r| r.supports_decode_frontier_checkpoints);
-        let mut scheduler = sched_cfg
+        let scheduler = sched_cfg
             .build_tiered(
                 usable_kv_blocks,
                 l1_hot_kv_blocks,
@@ -443,12 +443,9 @@ impl OnecatEngine {
                 gdn_host_bytes_per_slot,
             )
             .with_l2_state_cache(l2_state_slots)
-            .with_mtp_prefix_next(model_cfg.family.uses_shifted_mtp_prefix(Some(&plan.accel)))
+            .with_drafter(model_cfg.family, Some(&plan.accel), split_saves)
             .with_decode_frontier_checkpoints(decode_frontier)
             .with_captured_spec_ks(captured_spec_ks);
-        if let Some(max_rows) = split_saves_override {
-            scheduler = scheduler.with_split_saves(max_rows);
-        }
 
         let coord_shared = Arc::clone(&shared);
         let coord_tok = Arc::clone(&tokenizer);

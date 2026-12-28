@@ -227,12 +227,14 @@ impl ModelFamily {
 
     /// How many tokens a prompt pass may run past a prefix checkpoint whose recurrent state it saves
     /// on the way through. 0: the family saves only at the end of a pass, so a checkpoint cuts it.
-    pub const fn max_rows_after_saved_state(self) -> usize {
+    pub fn max_rows_after_saved_state(self, accel: Option<&AccelerationProfile>) -> usize {
         match self {
             Self::Mistral5 => usize::MAX,
-            // The draft window is saved after the pass, from a ring with at least one 16-token block
-            // to spare: `dflash2_ring::Layout::spare`.
-            Self::Qwen4Moe => 16,
+            // A native MTP drafter has no window of its own to save.
+            Self::Qwen4Moe if self.uses_shifted_mtp_prefix(accel) => usize::MAX,
+            // The DFlash2 window is saved after the pass, from a ring with at least two 16-token
+            // blocks to spare: `dflash2_ring_pages`.
+            Self::Qwen4Moe => 32,
             _ => 0,
         }
     }

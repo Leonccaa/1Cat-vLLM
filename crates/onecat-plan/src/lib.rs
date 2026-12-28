@@ -53,6 +53,7 @@ pub use plan::{
     ContextCapacityBounds, DEFAULT_GRAPH_BUCKETS, KernelSelection, SM70ExecutionPlan, VramBudget,
 };
 pub use qsa_index::{QSA_INDEX_DIM, QsaIndexLayout, QsaIndexMode, QsaIndexer, QsaSelectPlan};
+pub use qwen4_budget::dflash2_ring_pages;
 pub use qwen4_rope::{Qwen4Rope, Qwen4RopeSource};
 pub use recipe::{AttentionKind, MacroBlockDesc, ModelRecipe, ResidualKind, SpecDraftKind};
 pub use scheduler_config::{

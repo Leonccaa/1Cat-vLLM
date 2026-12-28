@@ -1168,9 +1168,7 @@ impl ContinuousScheduler {
         let start = seq.prompt_processed;
         let planned_end = start + chunk;
         // The first checkpoint inside a pass of its own is saved on the way through.
-        // A native MTP drafter lags one token behind, so its state is saved at the end of a pass only.
-        let mut on_the_way = !self.mtp_prefix_next
-            && self.policy.pp_stages() <= 1
+        let mut on_the_way = self.policy.pp_stages() <= 1
             && self.running.iter().filter(|s| s.is_prefilling()).count() == 1;
 
         for &target in &seq.checkpoint_targets {
