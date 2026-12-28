@@ -7,6 +7,7 @@
 pub mod auto_pack;
 pub mod cache;
 pub mod format;
+mod fp8_block128;
 pub mod gguf;
 pub mod gguf_dequant;
 mod gguf_dequant_iq;
