@@ -607,3 +607,26 @@ fn prefill_lane_defers_prompts_with_premix_l2_state_hit_to_main_path() {
         "Prefill Lane must not admit a prompt requiring Premix L2 state promotion"
     );
 }
+
+#[test]
+fn long_window_prompt_reuses_the_block_before_an_edited_suffix_when_slots_allow() {
+    for (slots, expected) in [(3, 65_536), (8, 131_056)] {
+        let pool = PagedKvPool::new(34_525, 16, true);
+        let mut s = ContinuousScheduler::new(pool, 1, 1, 4096, 266_240, true, 0, 0, vec![63])
+            .with_hybrid_prefix_cache_kind(1, slots, true)
+            .with_tail_snapshots(true)
+            .with_sparse_checkpoint_policy(
+                SparseCheckpointPolicy::sparse_default()
+                    .with_retention_interval(DEFAULT_HYBRID_RETENTION_INTERVAL_TOKENS),
+            );
+        let mut first = prompt(131_078, 3);
+        first[131_075] = 63;
+        let mut next = first[..131_062].to_vec();
+        next.extend(prompt(65_546, 11));
+        let saved = run(&mut s, 1, first, 39);
+        let hit = run(&mut s, 2, next, 1);
+        assert_eq!(hit.cached, expected, "{:?}", saved.tail_saves);
+        assert!(saved.tail_saves.iter().any(|s| s.2 == 131_072));
+        assert!(saved.tail_saves.iter().any(|s| s.2 == 65_536));
+    }
+}

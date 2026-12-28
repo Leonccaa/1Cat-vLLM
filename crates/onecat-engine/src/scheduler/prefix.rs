@@ -1084,13 +1084,34 @@ impl ContinuousScheduler {
     ) -> (Vec<usize>, Vec<usize>, SharedCheckpoints) {
         let turn_boundary =
             trailing_turn_boundary(prompt_tokens, &self.eos_token_ids, bs, cached_tokens);
-        let (targets, periodic, planned) = self.plan_hybrid_checkpoints_inner(
+        let (mut targets, mut periodic, planned) = self.plan_hybrid_checkpoints_inner(
             prompt_tokens.len(),
             bs,
             cached_tokens,
             split_boundaries,
             turn_boundary,
         );
+        // An edited chat suffix can start one page before replay. Keep a low-priority
+        // SWA tail only with spare slots for all targets and the answer.
+        if self.tail_snapshots
+            && !periodic.is_empty()
+            && turn_boundary.is_none()
+            && let Some(&replay) = targets.last()
+            && prompt_tokens.len() - replay < bs
+            && prompt_tokens[replay..]
+                .iter()
+                .any(|t| self.eos_token_ids.contains(t))
+            && let Some(prev) = replay.checked_sub(bs)
+            && prev > cached_tokens
+            && targets.binary_search(&prev).is_err()
+            && self
+                .hybrid_cache
+                .as_ref()
+                .is_some_and(|hc| hc.free_gdn_slots() > targets.len() + 1)
+        {
+            targets.insert(targets.len() - 1, prev);
+            periodic.push(prev);
+        }
         let shared = SharedCheckpoints::new(planned, turn_boundary, split_boundaries);
         (targets, periodic, shared)
     }
