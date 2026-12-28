@@ -64,24 +64,23 @@ pub(super) fn forward_backbone(
     let post_eps = sh.meta.post_norm_eps;
     let ws_ptr = DeviceMutPtr::from_buf(&sc.d_workspace);
     let ws_bytes = sc.d_workspace.len();
-    let dp = if sh.use_direct_push && sh.tp_size > 1 {
-        comm.and_then(DirectPushMailbox::query)
-    } else {
-        None
-    };
     // Decided once a pass: both kinds of sandwich norm cannot share one residual.
     let split_rows = splits_rows(
         sh.tp_size,
         comm.is_some_and(Comm::has_nvlink_p2p),
         num_tokens as usize,
         h as usize,
-        dp.as_ref().map_or(0, |mb| mb.max_elems.max(0) as usize),
         df_aux_taps
             .unwrap_or_default()
             .iter()
             .map(DeviceBuffer::len)
             .fold(sc.d_residual.len(), usize::min),
     );
+    let dp = if sh.use_direct_push && sh.tp_size > 1 && !split_rows {
+        comm.and_then(DirectPushMailbox::query)
+    } else {
+        None
+    };
     let mut pacer = LayerCancelPacer::new(cancel, num_tokens);
     if pacer.before_layer(0)? {
         return Ok(false);
@@ -129,7 +128,7 @@ pub(super) fn forward_backbone(
     )?;
 
     let num_layers = sh.layers.len();
-    let in_k16_range = (9..=40).contains(&num_tokens);
+    let in_k16_range = (9..=40).contains(&num_tokens) && !split_rows;
     let mut hidden_k16_valid = false;
     for (i, l) in sh.layers.iter().enumerate() {
         if i > 0 && pacer.before_layer(i)? {
@@ -260,6 +259,7 @@ pub(super) fn forward_backbone(
             l,
             sc,
             mlp_in_k16_valid,
+            in_k16_range,
             sh.inter_local,
             num_tokens,
             ws_ptr,
@@ -410,6 +410,7 @@ fn project_swiglu_mlp(
     l: &MuseGlimmerLayerWeights,
     sc: &MuseGlimmerScratch,
     hidden_k16_valid: bool,
+    want_k16: bool,
     inter_local: i32,
     num_tokens: i32,
     ws_ptr: DeviceMutPtr,
@@ -432,7 +433,11 @@ fn project_swiglu_mlp(
                 a_k16,
                 weights: &ws,
                 outputs: &outs,
-                out_k16: DeviceMutPtr::from_buf(&sc.d_mlp_mid_k16),
+                out_k16: if want_k16 {
+                    DeviceMutPtr::from_buf(&sc.d_mlp_mid_k16)
+                } else {
+                    DeviceMutPtr::null()
+                },
                 ba_tail: None,
                 dp: None,
                 num_tokens,
@@ -548,25 +553,25 @@ fn forward_row_parallel_dp(
 /// The most rows `o_proj` and `down_proj` push straight into the peers' mailboxes.
 const MAX_PUSH_ROWS: usize = 256;
 
+/// The fewest rows the ranks share out: below, pushing all partial sums to all ranks costs less.
+const MIN_SHARED_ROWS: usize = 33;
+
 /// Whether the ranks share out the rows of a pass in its sandwich norms
 /// (`ops_comm::prefill_sandwich_norm_fp16`): every rank finishes `ceil(num_tokens / tp_size)` rows
-/// for all of them and keeps the residual of these rows only. Passes whose projections may push
-/// (`push_elems`: what a mailbox holds) keep whole residuals. `buffer_bytes` is the smallest of the
-/// residual and the drafter's taps, which are gathered in equal shares.
+/// for all of them and keeps the residual of these rows only, and no projection pushes.
+/// `buffer_bytes` is the smallest of the residual and the drafter's taps, which are gathered in
+/// equal shares.
 fn splits_rows(
     tp_size: usize,
     nvlink: bool,
     num_tokens: usize,
     hidden_size: usize,
-    push_elems: usize,
     buffer_bytes: usize,
 ) -> bool {
-    let pushes = num_tokens <= MAX_PUSH_ROWS && num_tokens * hidden_size <= push_elems;
     let rows = num_tokens.div_ceil(tp_size.max(1)) * tp_size;
     matches!(tp_size, 2 | 4)
         && nvlink
-        && num_tokens > 64
-        && !pushes
+        && num_tokens >= MIN_SHARED_ROWS
         && hidden_size.is_multiple_of(8)
         && hidden_size <= 8192
         && rows * hidden_size * 2 <= buffer_bytes
@@ -709,34 +714,28 @@ mod tests {
     use super::splits_rows;
 
     const H: usize = 6_656;
-    const MAILBOX: usize = 1_310_720;
     const BUFFER: usize = 4_096 * H * 2;
 
     #[test]
-    fn rows_are_shared_out_once_no_projection_can_push() {
-        // 196 rows of 6,656 are the most a mailbox holds.
-        assert!(!splits_rows(4, true, 196, H, MAILBOX, BUFFER));
-        assert!(splits_rows(4, true, 197, H, MAILBOX, BUFFER));
-        assert!(splits_rows(4, true, 4_096, H, MAILBOX, BUFFER));
-        // A narrower model may push up to 256 rows; without a mailbox nothing is pushed.
-        assert!(!splits_rows(2, true, 256, 2_048, MAILBOX, BUFFER));
-        assert!(splits_rows(2, true, 257, 2_048, MAILBOX, BUFFER));
-        assert!(splits_rows(4, true, 65, H, 0, BUFFER));
-        assert!(!splits_rows(4, true, 64, H, 0, BUFFER));
+    fn rows_are_shared_out_once_that_beats_pushing_them() {
+        assert!(!splits_rows(4, true, 32, H, BUFFER));
+        assert!(splits_rows(4, true, 33, H, BUFFER));
+        assert!(splits_rows(2, true, 48, H, BUFFER));
+        assert!(splits_rows(4, true, 4_096, H, BUFFER));
     }
 
     #[test]
     fn equal_shares_must_fit_the_residual_and_the_taps() {
-        assert!(splits_rows(4, true, 4_093, H, MAILBOX, BUFFER));
-        assert!(!splits_rows(4, true, 4_093, H, MAILBOX, 4_095 * H * 2));
+        assert!(splits_rows(4, true, 4_093, H, BUFFER));
+        assert!(!splits_rows(4, true, 4_093, H, 4_095 * H * 2));
     }
 
     #[test]
     fn needs_nvlink_between_two_or_four_ranks_and_a_width_the_kernel_takes() {
-        assert!(!splits_rows(4, false, 4_096, H, MAILBOX, BUFFER));
-        assert!(!splits_rows(1, true, 4_096, H, MAILBOX, BUFFER));
-        assert!(!splits_rows(8, true, 4_096, H, MAILBOX, BUFFER));
-        assert!(!splits_rows(4, true, 1_024, H + 4, MAILBOX, BUFFER));
-        assert!(!splits_rows(4, true, 1_024, 8_200, MAILBOX, BUFFER));
+        assert!(!splits_rows(4, false, 4_096, H, BUFFER));
+        assert!(!splits_rows(1, true, 4_096, H, BUFFER));
+        assert!(!splits_rows(8, true, 4_096, H, BUFFER));
+        assert!(!splits_rows(4, true, 1_024, H + 4, BUFFER));
+        assert!(!splits_rows(4, true, 1_024, 8_200, BUFFER));
     }
 }
