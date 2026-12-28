@@ -144,6 +144,24 @@ __global__ __launch_bounds__(256, 2) void mla_index_topk_causal_sm75_kernel(
 // 2. MLA Sliding Window Ring Prep & Commit
 // ============================================================================
 
+// RoPE acts on the last 64 elements of a head or key vector, on the interleaved
+// pairs (448 + 2k, 449 + 2k); the table row holds cos[0..31], then sin[0..31].
+__device__ __forceinline__ void rope_pair_sm75(float c, float s, float& a,
+                                               float& b) {
+  const float x = a;
+  const float y = b;
+  a = x * c - y * s;
+  b = x * s + y * c;
+}
+
+__device__ __forceinline__ uint32_t rope_half2_sm75(uint32_t bits, float c,
+                                                    float s) {
+  float2 v = __half22float2(*reinterpret_cast<const half2*>(&bits));
+  rope_pair_sm75(c, s, v.x, v.y);
+  const half2 out = __floats2half2_rn(v.x, v.y);
+  return *reinterpret_cast<const uint32_t*>(&out);
+}
+
 __global__ __launch_bounds__(128, 4) void mla_ring_prep_sm75_kernel(
     half* __restrict__ q_inout, const half* __restrict__ kv_raw,
     const half* __restrict__ kv_norm_w, half* __restrict__ kv_normed_out,
@@ -151,65 +169,81 @@ __global__ __launch_bounds__(128, 4) void mla_ring_prep_sm75_kernel(
     const int32_t* __restrict__ token_to_seq,
     const int32_t* __restrict__ state_slots,
     const int32_t* __restrict__ positions, int32_t num_tokens,
-    int32_t num_q_heads, int32_t head_dim, int32_t win_ring_len,
-    int32_t max_position, float norm_eps, int32_t direct_ring_write) {
+    int32_t num_q_heads, int32_t win_ring_len, int32_t max_position,
+    float norm_eps, int32_t direct_ring_write) {
   const int32_t tok = static_cast<int32_t>(blockIdx.x);
   if (tok >= num_tokens) return;
   const int32_t tid = static_cast<int32_t>(threadIdx.x);
   const int32_t warp = tid >> 5;
   const int32_t lane = tid & 31;
   __shared__ float s_w[4];
-  int32_t pos = positions[tok];
-  if (pos < 0) pos = 0;
-  if (pos >= max_position) pos = max_position - 1;
+  const int32_t pos = positions[tok];
+  const float* cs =
+      cos_sin + static_cast<size_t>(min(max(pos, 0), max_position - 1)) * 64;
 
-  if (kv_raw != nullptr && kv_norm_w != nullptr) {
-    const half* src = kv_raw + static_cast<size_t>(tok) * 512;
-    float sq = 0.0f;
-    for (int d = tid; d < 512; d += 128) {
-      const float v = __half2float(src[d]);
-      sq = fmaf(v, v, sq);
+  // Thread tid owns elements 4 * tid .. 4 * tid + 3 of the key.
+  const uint2 xu = __ldg(
+      reinterpret_cast<const uint2*>(kv_raw + static_cast<size_t>(tok) * 512) +
+      tid);
+  const float2 f0 = __half22float2(*reinterpret_cast<const half2*>(&xu.x));
+  const float2 f1 = __half22float2(*reinterpret_cast<const half2*>(&xu.y));
+  const float sq = warp_reduce_sum(
+      fmaf(f1.y, f1.y, fmaf(f1.x, f1.x, fmaf(f0.y, f0.y, f0.x * f0.x))));
+  if (lane == 0) s_w[warp] = sq;
+  __syncthreads();
+  const float rstd =
+      rsqrtf((s_w[0] + s_w[1] + s_w[2] + s_w[3]) * (1.0f / 512.0f) + norm_eps);
+  const uint2 wu = __ldg(reinterpret_cast<const uint2*>(kv_norm_w) + tid);
+  const float2 w0 = __half22float2(*reinterpret_cast<const half2*>(&wu.x));
+  const float2 w1 = __half22float2(*reinterpret_cast<const half2*>(&wu.y));
+  half2 h0 = __floats2half2_rn(f0.x * rstd * w0.x, f0.y * rstd * w0.y);
+  half2 h1 = __floats2half2_rn(f1.x * rstd * w1.x, f1.y * rstd * w1.y);
+  // A stored key is the FP16 norm result, rotated and rounded once more.
+  if (tid >= 112) {
+    const int32_t k = 2 * (tid - 112);
+    float2 p0 = __half22float2(h0);
+    float2 p1 = __half22float2(h1);
+    rope_pair_sm75(cs[k], cs[32 + k], p0.x, p0.y);
+    rope_pair_sm75(cs[k + 1], cs[33 + k], p1.x, p1.y);
+    h0 = __floats2half2_rn(p0.x, p0.y);
+    h1 = __floats2half2_rn(p1.x, p1.y);
+  }
+  const uint2 key = make_uint2(*reinterpret_cast<const uint32_t*>(&h0),
+                               *reinterpret_cast<const uint32_t*>(&h1));
+  // kv_normed_out may alias kv_raw: every thread has read its quad by now.
+  if (kv_normed_out != nullptr) {
+    reinterpret_cast<uint2*>(kv_normed_out +
+                             static_cast<size_t>(tok) * 512)[tid] = key;
+  }
+  // A row without a sequence or before position 0 has no window slot.
+  if (direct_ring_write != 0 && pos >= 0) {
+    const int32_t seq = token_to_seq[tok];
+    const int32_t slot = seq >= 0 ? state_slots[seq] : -1;
+    if (slot >= 0) {
+      reinterpret_cast<uint2*>(win_ring + (static_cast<size_t>(slot) *
+                                               win_ring_len +
+                                           (pos % win_ring_len)) *
+                                              512)[tid] = key;
     }
-    sq = warp_reduce_sum(sq);
-    if (lane == 0) s_w[warp] = sq;
-    __syncthreads();
-    const float rstd =
-        rsqrtf((s_w[0] + s_w[1] + s_w[2] + s_w[3]) * (1.0f / 512.0f) + norm_eps);
-    const int32_t slot =
-        (direct_ring_write && win_ring && token_to_seq && state_slots)
-            ? state_slots[token_to_seq[tok]]
-            : -1;
-    half* ring_dst =
-        (slot >= 0 && win_ring_len > 0)
-            ? (win_ring +
-               (static_cast<size_t>(slot) * win_ring_len + (pos % win_ring_len)) *
-                   512)
-            : nullptr;
-    half* out_dst = (kv_normed_out != nullptr)
-                        ? (kv_normed_out + static_cast<size_t>(tok) * 512)
-                        : nullptr;
-    for (int d = tid; d < 512; d += 128) {
-      const half nh =
-          __float2half(__half2float(src[d]) * rstd * __half2float(kv_norm_w[d]));
-      if (out_dst) out_dst[d] = nh;
-      if (ring_dst) ring_dst[d] = nh;
-    }
-    __syncthreads();
   }
 
-  if (q_inout != nullptr && cos_sin != nullptr && head_dim >= 64) {
-    const float* cs = cos_sin + static_cast<size_t>(pos) * 64;
-    for (int h = warp; h < num_q_heads; h += 4) {
-      half* qp = q_inout +
-                 (static_cast<size_t>(tok) * num_q_heads + h) * head_dim +
-                 (head_dim - 64);
-      const float c = cs[lane];
-      const float s = cs[32 + lane];
-      const float x0 = __half2float(qp[lane]);
-      const float x1 = __half2float(qp[lane + 32]);
-      qp[lane] = __float2half(fmaf(x0, c, -x1 * s));
-      qp[lane + 32] = __float2half(fmaf(x1, c, x0 * s));
-    }
+  // Eight lanes hold the 64 rotary elements of one head (four pairs each), so a
+  // warp rotates four heads at once.
+  const int32_t quad = lane & 7;
+  const float4 c = __ldg(reinterpret_cast<const float4*>(cs) + quad);
+  const float4 s = __ldg(reinterpret_cast<const float4*>(cs + 32) + quad);
+  for (int first = warp; first < num_q_heads; first += 16) {
+    const int32_t h = first + 4 * (lane >> 3);
+    if (h >= num_q_heads) continue;
+    uint4* qp = reinterpret_cast<uint4*>(
+        q_inout + (static_cast<size_t>(tok) * num_q_heads + h) * 512 + 448 +
+        8 * quad);
+    uint4 v = *qp;
+    v.x = rope_half2_sm75(v.x, c.x, s.x);
+    v.y = rope_half2_sm75(v.y, c.y, s.y);
+    v.z = rope_half2_sm75(v.z, c.z, s.z);
+    v.w = rope_half2_sm75(v.w, c.w, s.w);
+    *qp = v;
   }
 }
 
@@ -796,30 +830,29 @@ __global__ __launch_bounds__(128, 4) void mla_dcp_combine_invrope_sm75_kernel(
   const float inv_d = (denom > 0.0f) ? (1.0f / denom) : 0.0f;
 
   extern __shared__ float s_v[];
-  for (int d = tid; d < head_dim; d += 128) {
-    float acc = 0.0f;
-    for (int s = 0; s < num_shards; ++s) {
-      const float* lp =
-          (peer_stride_bytes > 0)
-              ? reinterpret_cast<const float*>(
-                    reinterpret_cast<const uint8_t*>(lse_partials) +
-                    static_cast<int64_t>(s) * peer_stride_bytes)
-              : (lse_partials + static_cast<size_t>(s) * l_sub_stride);
-      const float lse = lp[head_off];
-      if (lse > kNegInf * 0.5f) {
-        const half* op =
-            (peer_stride_bytes > 0)
-                ? reinterpret_cast<const half*>(
-                      static_cast<const uint8_t*>(out_partials) +
-                      static_cast<int64_t>(s) * peer_stride_bytes)
-                : (static_cast<const half*>(out_partials) +
-                   static_cast<size_t>(s) * o_sub_stride);
-        acc = fmaf(__expf(lse - m_max),
-                   __half2float(op[head_off * head_dim + d]), acc);
-      }
+  for (int d = tid; d < head_dim; d += 128) s_v[d] = 0.0f;
+  for (int s = 0; s < num_shards; ++s) {
+    const float* lp =
+        (peer_stride_bytes > 0)
+            ? reinterpret_cast<const float*>(
+                  reinterpret_cast<const uint8_t*>(lse_partials) +
+                  static_cast<int64_t>(s) * peer_stride_bytes)
+            : (lse_partials + static_cast<size_t>(s) * l_sub_stride);
+    const float lse = lp[head_off];
+    if (!(lse > kNegInf * 0.5f)) continue;
+    const float weight = __expf(lse - m_max);
+    const half* op =
+        (peer_stride_bytes > 0)
+            ? reinterpret_cast<const half*>(
+                  static_cast<const uint8_t*>(out_partials) +
+                  static_cast<int64_t>(s) * peer_stride_bytes)
+            : (static_cast<const half*>(out_partials) +
+               static_cast<size_t>(s) * o_sub_stride);
+    for (int d = tid; d < head_dim; d += 128) {
+      s_v[d] = fmaf(weight, __half2float(op[head_off * head_dim + d]), s_v[d]);
     }
-    s_v[d] = acc * inv_d;
   }
+  for (int d = tid; d < head_dim; d += 128) s_v[d] *= inv_d;
   __syncthreads();
 
   if (cos_sin != nullptr && positions != nullptr && head_dim >= 64 && tid < 32) {
@@ -829,14 +862,17 @@ __global__ __launch_bounds__(128, 4) void mla_dcp_combine_invrope_sm75_kernel(
     const float c = cos_sin[static_cast<size_t>(pos) * 64 + tid];
     const float s = -cos_sin[static_cast<size_t>(pos) * 64 + 32 + tid];
     const int base = head_dim - 64;
-    const float x0 = s_v[base + tid];
-    const float x1 = s_v[base + tid + 32];
-    s_v[base + tid] = fmaf(x0, c, -x1 * s);
-    s_v[base + tid + 32] = fmaf(x1, c, x0 * s);
+    const int pair = base + 2 * tid;
+    const float x0 = s_v[pair];
+    const float x1 = s_v[pair + 1];
+    s_v[pair] = fmaf(x0, c, -x1 * s);
+    s_v[pair + 1] = fmaf(x1, c, x0 * s);
   }
   __syncthreads();
 
-  size_t dst_head_off = head_off;
+  // A chunked step writes its rows at out_token_offset in either layout.
+  size_t dst_head_off =
+      head_off + static_cast<size_t>(out_token_offset) * num_q_heads;
   if (group2_layout != 0) {
     const int32_t half_h = num_q_heads >> 1;
     const int32_t grp = (qh >= half_h) ? 1 : 0;
@@ -922,7 +958,21 @@ extern "C" OnecatStatus onecat_attn_mla_index_topk_causal_fp16(
 
 extern "C" OnecatStatus onecat_attn_mla_ring_prep_fp16(
     const OnecatMlaRingPrepDesc* desc, OnecatStream stream) {
-  if (!desc || desc->num_tokens <= 0) return ONECAT_OK;
+  if (!desc) {
+    onecat::detail::set_last_error("onecat_attn_mla_ring_prep_fp16: null desc");
+    return ONECAT_ERR_INVALID_ARG;
+  }
+  if (desc->num_tokens <= 0) return ONECAT_OK;
+  if (!desc->q_inout || !desc->kv_raw_fp16 || !desc->kv_norm_w_fp16 ||
+      !desc->cos_sin_cache || !desc->positions || desc->num_q_heads <= 0 ||
+      desc->head_dim != 512 || desc->max_position <= 0 ||
+      (desc->direct_ring_write != 0 &&
+       (!desc->win_ring_fp16 || !desc->token_to_seq || !desc->state_slots ||
+        desc->win_ring_len <= 0))) {
+    onecat::detail::set_last_error(
+        "onecat_attn_mla_ring_prep_fp16: invalid args");
+    return ONECAT_ERR_INVALID_ARG;
+  }
   onecat::detail::ScopedDevice dg(onecat::detail::unwrap_stream_device(stream));
   if (dg.err != cudaSuccess) return onecat::detail::check_cuda(dg.err, "mrp");
   mla_ring_prep_sm75_kernel<<<static_cast<unsigned>(desc->num_tokens), 128, 0,
@@ -933,7 +983,7 @@ extern "C" OnecatStatus onecat_attn_mla_ring_prep_fp16(
       static_cast<half*>(desc->kv_normed_out_fp16),
       static_cast<half*>(desc->win_ring_fp16), desc->cos_sin_cache,
       desc->token_to_seq, desc->state_slots, desc->positions, desc->num_tokens,
-      desc->num_q_heads, desc->head_dim, desc->win_ring_len, desc->max_position,
+      desc->num_q_heads, desc->win_ring_len, desc->max_position,
       desc->norm_eps, desc->direct_ring_write);
   return check_kernel_launch("mla_ring_prep_sm75");
 }

@@ -844,17 +844,26 @@ __global__ __launch_bounds__(128, 4) void attn_kv_clip_norm_write_sm75_kernel(
 // 3. RoPE Cache / Tail64, C2 Pool Norm, Latent Write (FP16/INT8) & KV Copy
 // ============================================================================
 
-__global__ __launch_bounds__(32, 8) void rope_init_cache_sm75_kernel(
-    float* __restrict__ cache, int32_t max_pos, bool compressed) {
-  const int32_t pos = static_cast<int32_t>(blockIdx.x);
-  const int32_t pair = static_cast<int32_t>(threadIdx.x);
-  if (pos >= max_pos || pair >= 32) return;
-  const float inv_freq =
-      __expf(-9.210340371976184f * (2.0f * static_cast<float>(pair)) / 64.0f);
-  const float eff_pos = compressed ? (static_cast<float>(pos) * 2.0f + 0.5f)
-                                   : static_cast<float>(pos);
+// Per-pair rotation frequencies of the DeepSeek-V4.1 rotary dimension 64.
+struct RopeFreqsSm75 {
+  double f[32];
+};
+
+// One warp fills one position row: cos[0..31], then sin[0..31]. The angle is
+// reduced in FP64 so that long positions keep their precision.
+__global__ __launch_bounds__(256, 4) void rope_init_cache_sm75_kernel(
+    float* __restrict__ cache, int32_t max_pos, RopeFreqsSm75 freqs) {
+  const int32_t pos = static_cast<int32_t>(blockIdx.x) * 8 +
+                      (static_cast<int32_t>(threadIdx.x) >> 5);
+  const int32_t pair = static_cast<int32_t>(threadIdx.x) & 31;
+  if (pos >= max_pos) return;
+  constexpr double kTwoPi = 6.283185307179586476925286766559;
+  constexpr double kInvTwoPi = 0.15915494309189533576888376337251;
+  const double raw_angle = static_cast<double>(pos) * freqs.f[pair];
+  const double turns = rint(raw_angle * kInvTwoPi);
+  const float reduced = static_cast<float>(raw_angle - turns * kTwoPi);
   float s_val, c_val;
-  __sincosf(eff_pos * inv_freq, &s_val, &c_val);
+  sincosf(reduced, &s_val, &c_val);
   cache[static_cast<size_t>(pos) * 64 + pair] = c_val;
   cache[static_cast<size_t>(pos) * 64 + 32 + pair] = s_val;
 }
@@ -875,11 +884,11 @@ __global__ __launch_bounds__(32, 8) void rope_apply_tail64_sm75_kernel(
   const float s =
       (inverse ? -1.0f : 1.0f) * cos_sin[static_cast<size_t>(pos) * 64 + 32 + pair];
   half* ptr = x + (static_cast<size_t>(tok) * num_heads + h) * head_dim +
-              (head_dim - 64);
-  const float x0 = __half2float(ptr[pair]);
-  const float x1 = __half2float(ptr[pair + 32]);
-  ptr[pair] = __float2half(fmaf(x0, c, -x1 * s));
-  ptr[pair + 32] = __float2half(fmaf(x1, c, x0 * s));
+              (head_dim - 64) + 2 * pair;
+  const float x0 = __half2float(ptr[0]);
+  const float x1 = __half2float(ptr[1]);
+  ptr[0] = __float2half(fmaf(x0, c, -x1 * s));
+  ptr[1] = __float2half(fmaf(x1, c, x0 * s));
 }
 
 __global__ __launch_bounds__(128, 4) void c2_pool_norm_sm75_kernel(
@@ -1293,9 +1302,35 @@ extern "C" OnecatStatus onecat_rope_init_cache(float* cos_sin_cache_fp32,
   if (!cos_sin_cache_fp32 || max_position <= 0) return ONECAT_ERR_INVALID_ARG;
   onecat::detail::ScopedDevice dg(onecat::detail::unwrap_stream_device(stream));
   if (dg.err != cudaSuccess) return onecat::detail::check_cuda(dg.err, "rope");
-  rope_init_cache_sm75_kernel<<<static_cast<unsigned>(max_position), 32, 0,
-                                onecat::detail::unwrap_stream(stream)>>>(
-      cos_sin_cache_fp32, max_position, compressed);
+  // Window keys: base 10000. Compressed keys: base 160000 with the YaRN ramp
+  // that divides the low frequencies by 16 (the values of the Volta backend's
+  // onecat_rope_init_cache).
+  constexpr double kDim = 64.0;
+  constexpr double kPi = 3.14159265358979323846;
+  const double base = compressed ? 160000.0 : 10000.0;
+  const double two_log_base = 2.0 * std::log(base);
+  const double low = std::max(
+      std::floor(kDim * std::log(65536.0 / (32.0 * 2.0 * kPi)) / two_log_base),
+      0.0);
+  const double high = std::min(
+      std::ceil(kDim * std::log(65536.0 / (1.0 * 2.0 * kPi)) / two_log_base),
+      kDim - 1.0);
+  const double denom = std::max(high - low, 1e-3);
+  RopeFreqsSm75 freqs{};
+  for (int i = 0; i < 32; ++i) {
+    double freq = 1.0 / std::pow(base, (2.0 * static_cast<double>(i)) / kDim);
+    if (compressed) {
+      const double ramp = std::min(
+          std::max((static_cast<double>(i) - low) / denom, 0.0), 1.0);
+      const double smooth = 1.0 - ramp;
+      freq = (freq / 16.0) * (1.0 - smooth) + freq * smooth;
+    }
+    freqs.f[i] = freq;
+  }
+  rope_init_cache_sm75_kernel<<<
+      static_cast<unsigned>((static_cast<int64_t>(max_position) + 7) / 8), 256,
+      0, onecat::detail::unwrap_stream(stream)>>>(cos_sin_cache_fp32,
+                                                  max_position, freqs);
   return check_kernel_launch("rope_init_cache_sm75");
 }
 
