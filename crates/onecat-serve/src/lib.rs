@@ -55,6 +55,7 @@ pub mod status;
 mod text_scan;
 pub mod thinking_budget;
 mod tool_history;
+mod tool_reference;
 pub mod vision_input;
 
 use std::sync::{Arc, OnceLock};

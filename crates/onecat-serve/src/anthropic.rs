@@ -675,3 +675,7 @@ pub(crate) async fn collect_anthropic_nonstream_with_progress(
 #[cfg(test)]
 #[path = "anthropic_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+#[path = "anthropic_tool_reference_tests.rs"]
+mod tool_reference_tests;
