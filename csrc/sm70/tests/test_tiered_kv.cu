@@ -289,8 +289,8 @@ static void test_active_tiered_lifecycle(OnecatStream stream, const char* name,
   const int32_t tok_scale = scale_bytes / kBlockSize;
   int32_t* d_vslots = nullptr;
   int32_t* d_pslots = nullptr;
-  CHECK_CUDA(cudaMalloc(&d_vslots, 8 * sizeof(int32_t)));
-  CHECK_CUDA(cudaMalloc(&d_pslots, 8 * sizeof(int32_t)));
+  CHECK_CUDA(cudaMalloc(&d_vslots, 257 * sizeof(int32_t)));
+  CHECK_CUDA(cudaMalloc(&d_pslots, 257 * sizeof(int32_t)));
 
   std::vector<uint8_t> expected_host(static_cast<size_t>(kHostPages) * page_stride, 0);
   for (int32_t half = 0; half < 2; ++half) {
@@ -481,6 +481,50 @@ static void test_active_tiered_lifecycle(OnecatStream stream, const char* name,
   if (cnt_inv[1] != cnt_gen[1] + 1) {
     std::fprintf(stderr, "FAIL %s: invalidate_pages did not force reload\n", name);
     std::exit(1);
+  }
+
+  if (dcp_size == 1) {
+    // Seed Main [0,3) and Prefill [3,4). Pin page 3 while requesting Main's page 0.
+    const int32_t split = 3;
+    int32_t* d_split = nullptr;
+    CHECK_CUDA(cudaMalloc(&d_split, sizeof(split)));
+    CHECK_CUDA(cudaMemcpy(d_split, &split, sizeof(split), cudaMemcpyHostToDevice));
+    layer.lane_boundary = d_split;
+    layer.lane_id = 1;
+    std::vector<int32_t> slots(257, -1);
+    slots[0] = 0;
+    slots[1] = split * kBlockSize;
+    CHECK_CUDA(cudaMemcpy(d_vslots, slots.data(), slots.size() * sizeof(int32_t),
+                          cudaMemcpyHostToDevice));
+    drain_default_stream();
+    CHECK_OC(onecat_tiered_kv_init_directory(&layer, kHotCap, stream));
+    bool failed = false;
+    for (int count : {9, 256, 257}) {
+      OnecatTieredKvWriteDesc wd{d_vslots, d_pslots, count};
+      CHECK_OC(onecat_tiered_kv_prepare_writes(&layer, &wd, stream));
+      CHECK_CUDA(cudaDeviceSynchronize());
+      int32_t got[3];
+      CHECK_CUDA(cudaMemcpy(got, d_pslots, sizeof(got), cudaMemcpyDeviceToHost));
+      if (got[0] != kHotCap * kBlockSize || got[1] != slots[1] || got[2] != -1) {
+        std::fprintf(stderr, "FAIL: %d slots mapped to %d, %d, %d (expected %d, %d, -1)\n",
+                     count, got[0], got[1], got[2], kHotCap * kBlockSize, slots[1]);
+        failed = true;
+      }
+    }
+    // The last write still pins the only lane page. Both read paths must use dummy.
+    for (int topk : {3, 0}) {
+      rd.topk_num_pages = topk;
+      CHECK_OC(onecat_tiered_kv_resolve_read(&layer, &rd, stream));
+      CHECK_CUDA(cudaDeviceSynchronize());
+      CHECK_CUDA(cudaMemcpy(h_dst_bt, d_dst_bt, sizeof(h_dst_bt), cudaMemcpyDeviceToHost));
+      if (h_dst_bt[0] != kHotCap) {
+        std::fprintf(stderr, "FAIL: topk=%d mapped to page %d (expected %d)\n",
+                     topk, h_dst_bt[0], kHotCap);
+        failed = true;
+      }
+    }
+    CHECK_CUDA(cudaFree(d_split));
+    if (failed) std::exit(1);
   }
 
   cudaFree(d_inv);
