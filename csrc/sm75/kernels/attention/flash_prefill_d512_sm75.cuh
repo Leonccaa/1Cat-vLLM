@@ -25,7 +25,7 @@ static __device__ __forceinline__ int d512_swiz_p2(int row, int c8) {
   return row * 2 + (c8 ^ ((row >> 2) & 1));
 }
 
-template <bool Fp16Kv, bool kKEqV>
+template <bool Fp16Kv, bool kKEqV, bool kBoundAhead>
 __global__ __launch_bounds__(256, 1) void flash_prefill_fa2_d512_sm75_kernel(
     const half* __restrict__ q, const void* __restrict__ k_cache,
     const void* __restrict__ v_cache, const float* __restrict__ k_scales,
@@ -242,8 +242,12 @@ __global__ __launch_bounds__(256, 1) void flash_prefill_fa2_d512_sm75_kernel(
           (sm_c0 < kv_cnt) && (p0 >= sm_mk) && (!is_causal || p0 <= sm_qp);
       const bool ok1 =
           (sm_c1 < kv_cnt) && (p1 >= sm_mk) && (!is_causal || p1 <= sm_qp);
-      const float sc0 = ok0 ? (x0 * log2_scale) : kNegInf;
-      const float sc1 = ok1 ? (x1 * log2_scale) : kNegInf;
+      float sc0 = ok0 ? (x0 * log2_scale) : kNegInf;
+      float sc1 = ok1 ? (x1 * log2_scale) : kNegInf;
+      if constexpr (kBoundAhead) {
+        if (p0 >= sm_qp + sliding_window) sc0 = kNegInf;
+        if (p1 >= sm_qp + sliding_window) sc1 = kNegInf;
+      }
 
       float rm = fmaxf(sc0, sc1);
       rm = fmaxf(rm, __shfl_xor_sync(0xffffffffu, rm, 1));
@@ -365,23 +369,26 @@ static OnecatStatus launch_fa2_d512_inst(const OnecatPagedAttnDesc* desc,
                                          int dev, const half* gate,
                                          cudaStream_t stream) {
   constexpr size_t kSmemBytes = sizeof(Fa2D512SmemSm75);
-  static std::atomic<uint32_t> s_init_mask{0u};
+  const bool bound_ahead = needs_bound_ahead(desc->is_causal, desc->sliding_window,
+                                             desc->max_q_len);
+  auto* const kernel =
+      bound_ahead ? flash_prefill_fa2_d512_sm75_kernel<Fp16Kv, kKEqV, true>
+                  : flash_prefill_fa2_d512_sm75_kernel<Fp16Kv, kKEqV, false>;
+  static std::atomic<uint32_t> s_init_mask[2] = {};
   if (dev >= 0 && dev < 16) {
     const uint32_t bit = 1u << static_cast<unsigned>(dev);
-    if ((s_init_mask.load(std::memory_order_acquire) & bit) == 0u) {
-      cudaFuncSetAttribute(flash_prefill_fa2_d512_sm75_kernel<Fp16Kv, kKEqV>,
-                           cudaFuncAttributeMaxDynamicSharedMemorySize,
+    if ((s_init_mask[bound_ahead].load(std::memory_order_acquire) & bit) == 0u) {
+      cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize,
                            static_cast<int>(kSmemBytes));
-      cudaFuncSetAttribute(flash_prefill_fa2_d512_sm75_kernel<Fp16Kv, kKEqV>,
-                           cudaFuncAttributePreferredSharedMemoryCarveout, 100);
-      s_init_mask.fetch_or(bit, std::memory_order_release);
+      cudaFuncSetAttribute(kernel, cudaFuncAttributePreferredSharedMemoryCarveout,
+                           100);
+      s_init_mask[bound_ahead].fetch_or(bit, std::memory_order_release);
     }
   }
   const dim3 grid(static_cast<unsigned>(desc->num_q_heads),
                   static_cast<unsigned>(ceil_div(desc->max_q_len, 32)),
                   static_cast<unsigned>(desc->num_seqs));
-  flash_prefill_fa2_d512_sm75_kernel<Fp16Kv, kKEqV>
-      <<<grid, 256, kSmemBytes, stream>>>(
+  kernel<<<grid, 256, kSmemBytes, stream>>>(
           static_cast<const half*>(desc->q), desc->k_cache, desc->v_cache,
           static_cast<const float*>(desc->k_scales),
           static_cast<const float*>(desc->v_scales), desc->block_table,

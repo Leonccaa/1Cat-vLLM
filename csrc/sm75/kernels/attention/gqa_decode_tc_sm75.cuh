@@ -6,7 +6,7 @@
 // STRICT HYGIENE: Zero Torch / Python / getenv. lmem == 0B, shared <= 64 KiB.
 #pragma once
 
-template <bool kIsQsaMode, OnecatKvCodec kCodec>
+template <bool kIsQsaMode, OnecatKvCodec kCodec, bool kRowWindow>
 __global__ __launch_bounds__(64, 4) void gqa_decode_tc_d128_sm75_kernel(
     const half* __restrict__ q, const void* __restrict__ k_cache,
     const void* __restrict__ v_cache, const float* __restrict__ k_scales,
@@ -51,7 +51,7 @@ __global__ __launch_bounds__(64, 4) void gqa_decode_tc_d128_sm75_kernel(
   if (tok >= num_tokens || kvh >= num_kv_heads) return;
 
   int32_t seq_idx = 0, kv_start = 0, kv_end = 0;
-  if (!resolve_kv_window<kIsQsaMode>(tok, seq_lens, tok_to_seq_or_qstart,
+  if (!resolve_kv_window<kIsQsaMode, kRowWindow>(tok, seq_lens, tok_to_seq_or_qstart,
                                      query_positions, num_seqs, sliding_window,
                                      max_dense_kv_len, is_causal, seq_idx,
                                      kv_start, kv_end)) {

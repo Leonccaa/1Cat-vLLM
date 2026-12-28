@@ -56,7 +56,7 @@ static __device__ __forceinline__ void d512_store_part_o_u8(
 //     kHeadsPerWarp == 2, strictly <= 128 regs and lmem == 0B!).
 // ============================================================================
 
-template <int kHeadsPerWarp, OnecatKvCodec kCodec, bool kKEqV>
+template <int kHeadsPerWarp, OnecatKvCodec kCodec, bool kKEqV, bool kRowWindow>
 __global__ __launch_bounds__(256, 2) void gqa_decode_d512_sm75_kernel(
     const half* __restrict__ q, const void* __restrict__ k_cache,
     const void* __restrict__ v_cache, const float* __restrict__ k_scales,
@@ -92,10 +92,14 @@ __global__ __launch_bounds__(256, 2) void gqa_decode_d512_sm75_kernel(
   const int32_t q_len = q_end - q_start;
   const int32_t q_off = tok - q_start;
   const int32_t seq_len = __ldg(seq_lens + seq_idx);
-  const int32_t kv_end = is_causal ? (seq_len - q_len + q_off + 1) : seq_len;
-  const int32_t kv_start =
+  int32_t kv_end = is_causal ? (seq_len - q_len + q_off + 1) : seq_len;
+  int32_t kv_start =
       (sliding_window > 0 && kv_end > sliding_window) ? (kv_end - sliding_window)
                                                       : 0;
+  if constexpr (kRowWindow) {
+    visible_kv_range(seq_len - q_len + q_off, seq_len, sliding_window, is_causal,
+                     kv_start, kv_end);
+  }
 
   const int32_t kv_span = max(0, kv_end - kv_start);
   const int32_t live_splits = gqa_active_splits(kv_span, max_splits);
@@ -473,6 +477,7 @@ __global__ __launch_bounds__(256, 2) void gqa_decode_d512_sm75_kernel(
 // Split-K Combine Kernel for HEAD_DIM = 512 (256 threads, 2 elems/thread)
 // ============================================================================
 
+template <bool kRowWindow>
 __global__ __launch_bounds__(256, 2)
 void gqa_decode_splitk_combine_d512_sm75_kernel(
     const float* __restrict__ part_o, const float* __restrict__ part_lse,
@@ -498,10 +503,14 @@ void gqa_decode_splitk_combine_d512_sm75_kernel(
   const int32_t q_len = q_end - q_start;
   const int32_t q_off = tok - q_start;
   const int32_t seq_len = __ldg(seq_lens + seq_idx);
-  const int32_t kv_end = is_causal ? (seq_len - q_len + q_off + 1) : seq_len;
-  const int32_t kv_start =
+  int32_t kv_end = is_causal ? (seq_len - q_len + q_off + 1) : seq_len;
+  int32_t kv_start =
       (sliding_window > 0 && kv_end > sliding_window) ? (kv_end - sliding_window)
                                                       : 0;
+  if constexpr (kRowWindow) {
+    visible_kv_range(seq_len - q_len + q_off, seq_len, sliding_window, is_causal,
+                     kv_start, kv_end);
+  }
   const int32_t kv_span = max(0, kv_end - kv_start);
   const int32_t live_splits = gqa_active_splits(kv_span, max_splits);
   if (live_splits <= 1) return;
@@ -574,8 +583,11 @@ static OnecatStatus dispatch_gqa_d512_inst(
   const dim3 grid(static_cast<unsigned>(desc->num_tokens),
                   static_cast<unsigned>(desc->num_kv_heads),
                   static_cast<unsigned>(max_sp));
-  gqa_decode_d512_sm75_kernel<kHeadsPerWarp, kCodec, kKEqV>
-      <<<grid, 256, 0, cu_stream>>>(
+  const bool row_window = needs_row_window(desc->is_causal, desc->sliding_window);
+  auto* const kernel =
+      row_window ? gqa_decode_d512_sm75_kernel<kHeadsPerWarp, kCodec, kKEqV, true>
+                 : gqa_decode_d512_sm75_kernel<kHeadsPerWarp, kCodec, kKEqV, false>;
+  kernel<<<grid, 256, 0, cu_stream>>>(
           static_cast<const half*>(desc->q), desc->k_cache, desc->v_cache,
           static_cast<const float*>(desc->k_scales),
           static_cast<const float*>(desc->v_scales), desc->block_table,
@@ -588,7 +600,10 @@ static OnecatStatus dispatch_gqa_d512_inst(
   if (st != ONECAT_OK || max_sp <= 1) return st;
   const dim3 cgrid(static_cast<unsigned>(desc->num_tokens),
                    static_cast<unsigned>(desc->num_q_heads));
-  gqa_decode_splitk_combine_d512_sm75_kernel<<<cgrid, 256, 0, cu_stream>>>(
+  auto* const combine = row_window
+                            ? gqa_decode_splitk_combine_d512_sm75_kernel<true>
+                            : gqa_decode_splitk_combine_d512_sm75_kernel<false>;
+  combine<<<cgrid, 256, 0, cu_stream>>>(
       part_o, part_lse, desc->seq_lens, desc->query_start_loc, gate,
       static_cast<half*>(desc->output), desc->num_seqs, desc->num_tokens,
       desc->num_q_heads, desc->sliding_window, desc->is_causal, max_sp);

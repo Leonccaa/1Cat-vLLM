@@ -177,7 +177,7 @@ static __device__ __forceinline__ float fetch_kv_scale(
   }
 }
 
-template <bool kIsQsaMode>
+template <bool kIsQsaMode, bool kRowWindow>
 static __device__ __forceinline__ bool resolve_kv_window(
     int32_t tok, const int32_t* __restrict__ seq_lens,
     const int32_t* __restrict__ tok_to_seq_or_qstart,
@@ -205,6 +205,10 @@ static __device__ __forceinline__ bool resolve_kv_window(
     kv_start = (sliding_window > 0 && kv_end > sliding_window)
                    ? (kv_end - sliding_window)
                    : 0;
+    if constexpr (kRowWindow) {
+      visible_kv_range(seq_len - q_len + q_off, seq_len, sliding_window, is_causal,
+                       kv_start, kv_end);
+    }
     return true;
   }
 }
@@ -217,7 +221,8 @@ static __device__ __forceinline__ bool resolve_kv_window(
 //    4-token batched online softmax.
 // ============================================================================
 
-template <int kDim, int kHeadsPerWarp, bool kIsQsaMode, OnecatKvCodec kCodec>
+template <int kDim, int kHeadsPerWarp, bool kIsQsaMode, OnecatKvCodec kCodec,
+          bool kRowWindow>
 __global__ __launch_bounds__(256, 2) void gqa_decode_splitk_sm75_kernel(
     const half* __restrict__ q, const void* __restrict__ k_cache,
     const void* __restrict__ v_cache, const float* __restrict__ k_scales,
@@ -248,7 +253,7 @@ __global__ __launch_bounds__(256, 2) void gqa_decode_splitk_sm75_kernel(
   if (tok >= num_tokens || kvh >= num_kv_heads) return;
 
   int32_t seq_idx = 0, kv_start = 0, kv_end = 0;
-  if (!resolve_kv_window<kIsQsaMode>(tok, seq_lens, tok_to_seq_or_qstart,
+  if (!resolve_kv_window<kIsQsaMode, kRowWindow>(tok, seq_lens, tok_to_seq_or_qstart,
                                      query_positions, num_seqs, sliding_window,
                                      max_dense_kv_len, is_causal, seq_idx,
                                      kv_start, kv_end)) {
@@ -561,7 +566,7 @@ __global__ __launch_bounds__(256, 2) void gqa_decode_splitk_sm75_kernel(
 // 2. Low-Latency Split-K Combine Kernel (SMEM LSE/Weights, <= 2.2 KiB SMEM)
 // ============================================================================
 
-template <int kDim, bool kIsQsaMode>
+template <int kDim, bool kIsQsaMode, bool kRowWindow>
 __global__ __launch_bounds__(kDim, (kDim == 256) ? 2 : 4)
 void gqa_decode_splitk_combine_sm75_kernel(
     const float* __restrict__ part_o, const float* __restrict__ part_lse,
@@ -582,7 +587,7 @@ void gqa_decode_splitk_combine_sm75_kernel(
   if (tok >= num_tokens || qh >= num_q_heads || d >= kDim) return;
 
   int32_t seq_idx = 0, kv_start = 0, kv_end = 0;
-  if (!resolve_kv_window<kIsQsaMode>(tok, seq_lens, tok_to_seq_or_qstart,
+  if (!resolve_kv_window<kIsQsaMode, kRowWindow>(tok, seq_lens, tok_to_seq_or_qstart,
                                      query_positions, num_seqs, sliding_window,
                                      max_dense_kv_len, is_causal, seq_idx,
                                      kv_start, kv_end)) {
@@ -706,8 +711,9 @@ static bool compute_splitk_layout(void* workspace, size_t workspace_bytes,
 
 #include "kernels/attention/gqa_decode_tc_sm75.cuh"
 
-template <int kDim, int kHeadsPerWarp, bool kIsQsaMode, OnecatKvCodec kCodec>
-static OnecatStatus dispatch_gqa_splitk_codec(
+template <int kDim, int kHeadsPerWarp, bool kIsQsaMode, OnecatKvCodec kCodec,
+          bool kRowWindow>
+static OnecatStatus launch_gqa_splitk(
     const half* q, const void* k_cache, const void* v_cache,
     const float* k_scales, const float* v_scales, const int32_t* block_table,
     const int32_t* seq_lens, const int32_t* tok_to_seq_or_qstart,
@@ -722,7 +728,7 @@ static OnecatStatus dispatch_gqa_splitk_codec(
                   static_cast<unsigned>(max_sp));
   OnecatStatus st = ONECAT_OK;
   if constexpr (kDim == 128 && kHeadsPerWarp == 2) {
-    gqa_decode_tc_d128_sm75_kernel<kIsQsaMode, kCodec>
+    gqa_decode_tc_d128_sm75_kernel<kIsQsaMode, kCodec, kRowWindow>
         <<<grid, 64, 0, cu_stream>>>(
             q, k_cache, v_cache, k_scales, v_scales, block_table, seq_lens,
             tok_to_seq_or_qstart, query_positions, gate, output, part_o,
@@ -731,8 +737,8 @@ static OnecatStatus dispatch_gqa_splitk_codec(
             softmax_scale, is_causal, max_sp);
     st = check_kernel_launch("gqa_decode_tc_d128_sm75");
   } else {
-    gqa_decode_splitk_sm75_kernel<kDim, kHeadsPerWarp, kIsQsaMode, kCodec>
-        <<<grid, 256, 0, cu_stream>>>(
+    gqa_decode_splitk_sm75_kernel<kDim, kHeadsPerWarp, kIsQsaMode, kCodec,
+                                  kRowWindow><<<grid, 256, 0, cu_stream>>>(
             q, k_cache, v_cache, k_scales, v_scales, block_table, seq_lens,
             tok_to_seq_or_qstart, query_positions, gate, output, part_o,
             part_lse, num_seqs, num_tokens, max_blocks_per_seq, num_q_heads,
@@ -744,7 +750,7 @@ static OnecatStatus dispatch_gqa_splitk_codec(
   if (max_sp > 1) {
     const dim3 cgrid(static_cast<unsigned>(num_tokens),
                      static_cast<unsigned>(num_q_heads));
-    gqa_decode_splitk_combine_sm75_kernel<kDim, kIsQsaMode>
+    gqa_decode_splitk_combine_sm75_kernel<kDim, kIsQsaMode, kRowWindow>
         <<<cgrid, kDim, 0, cu_stream>>>(
             part_o, part_lse, seq_lens, tok_to_seq_or_qstart, query_positions,
             gate, output, num_seqs, num_tokens, num_q_heads, sliding_window,
@@ -752,6 +758,36 @@ static OnecatStatus dispatch_gqa_splitk_codec(
     return check_kernel_launch("gqa_decode_splitk_combine_sm75");
   }
   return ONECAT_OK;
+}
+
+template <int kDim, int kHeadsPerWarp, bool kIsQsaMode, OnecatKvCodec kCodec>
+static OnecatStatus dispatch_gqa_splitk_codec(
+    const half* q, const void* k_cache, const void* v_cache,
+    const float* k_scales, const float* v_scales, const int32_t* block_table,
+    const int32_t* seq_lens, const int32_t* tok_to_seq_or_qstart,
+    const int32_t* query_positions, const half* gate, half* output,
+    float* part_o, float* part_lse, int32_t num_seqs, int32_t num_tokens,
+    int32_t max_blocks_per_seq, int32_t num_q_heads, int32_t num_kv_heads,
+    int32_t block_size, int32_t sliding_window, int32_t max_dense_kv_len,
+    float softmax_scale, bool is_causal, int32_t max_sp,
+    cudaStream_t cu_stream) {
+  // QSA calls are causal and have no window.
+  if constexpr (!kIsQsaMode) {
+    if (needs_row_window(is_causal, sliding_window)) {
+      return launch_gqa_splitk<kDim, kHeadsPerWarp, kIsQsaMode, kCodec, true>(
+          q, k_cache, v_cache, k_scales, v_scales, block_table, seq_lens,
+          tok_to_seq_or_qstart, query_positions, gate, output, part_o, part_lse,
+          num_seqs, num_tokens, max_blocks_per_seq, num_q_heads, num_kv_heads,
+          block_size, sliding_window, max_dense_kv_len, softmax_scale,
+          is_causal, max_sp, cu_stream);
+    }
+  }
+  return launch_gqa_splitk<kDim, kHeadsPerWarp, kIsQsaMode, kCodec, false>(
+      q, k_cache, v_cache, k_scales, v_scales, block_table, seq_lens,
+      tok_to_seq_or_qstart, query_positions, gate, output, part_o, part_lse,
+      num_seqs, num_tokens, max_blocks_per_seq, num_q_heads, num_kv_heads,
+      block_size, sliding_window, max_dense_kv_len, softmax_scale,
+      is_causal, max_sp, cu_stream);
 }
 
 template <int kDim, int kHeadsPerWarp, bool kIsQsaMode>

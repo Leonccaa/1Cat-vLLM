@@ -91,6 +91,16 @@ struct __align__(16) DfGqaM8SmemSm75 {
 static_assert(sizeof(DfGqaM8SmemSm75) <= 21504u,
               "DfGqaM8SmemSm75 must fit 3 CTAs/SM <= 64 KiB on SM75");
 
+// Last key the query at `q_pos` sees; kBoundAhead is for non-causal calls whose window is shorter
+// than the eight rows.
+template <bool kBoundAhead>
+static __device__ __forceinline__ int32_t df_last_key(
+    int32_t actual_N, int32_t q_pos, int32_t window_left, bool is_causal) {
+  if constexpr (kBoundAhead) return min(actual_N - 1, q_pos + window_left);
+  return is_causal ? min(actual_N - 1, q_pos) : (actual_N - 1);
+}
+
+template <bool kBoundAhead>
 __global__ __launch_bounds__(128, 2) void dflash2_paged_gqa_m8_g4_sm75_kernel(
     const half* __restrict__ q, const half* __restrict__ k_cache,
     const half* __restrict__ v_cache, const int32_t* __restrict__ block_table,
@@ -206,11 +216,11 @@ __global__ __launch_bounds__(128, 2) void dflash2_paged_gqa_m8_g4_sm75_kernel(
   const int32_t my_lo =
       (window_left >= 0) ? max(0, my_qp - window_left) : 0;
   const int32_t my_hi =
-      is_causal ? min(actual_N - 1, my_qp) : (actual_N - 1);
+      df_last_key<kBoundAhead>(actual_N, my_qp, window_left, is_causal);
   const int32_t lo_max =
       (window_left >= 0) ? max(0, causal_q_offset + 7 - window_left) : 0;
-  const int32_t hi_min =
-      is_causal ? min(actual_N - 1, causal_q_offset) : (actual_N - 1);
+  const int32_t hi_min = df_last_key<kBoundAhead>(actual_N, causal_q_offset,
+                                                  window_left, is_causal);
 
   auto load_kv32 = [&](const half* cache) {
 #pragma unroll

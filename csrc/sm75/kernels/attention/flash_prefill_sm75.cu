@@ -13,6 +13,7 @@
 
 #include "onecat/ops_attention.h"
 
+#include "kernels/attention/paged_attn_core.cuh"
 #include "kernels/attention/tq4_nc_common.cuh"
 #include "kernels/common/sm75_mma.cuh"
 #include "runtime/internal.hpp"
@@ -1019,7 +1020,8 @@ OnecatStatus launch_flash_prefill_fa2_sm75(const OnecatPagedAttnDesc* desc,
   const auto* g_ptr = static_cast<const half*>(gate);
 
   if (desc->kv_codec == ONECAT_KV_FP16 && desc->block_size == 16 &&
-      (desc->head_dim == 128 || desc->head_dim == 256)) {
+      (desc->head_dim == 128 || desc->head_dim == 256) &&
+      !needs_bound_ahead(desc->is_causal, desc->sliding_window, desc->max_q_len)) {
     const int32_t sms = device_sm_count_cached(dev);
     const int32_t num_q_tiles = ceil_div(desc->max_q_len, 64);
     const int32_t base_ctas = desc->num_q_heads * num_q_tiles * desc->num_seqs;

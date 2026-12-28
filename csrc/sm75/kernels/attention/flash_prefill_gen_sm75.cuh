@@ -28,7 +28,8 @@ static_assert(sizeof(Fa2GenSmemSm75<64, 64, 64, 4, 1>) <= kSm75MaxSharedBytes);
 static_assert(sizeof(Fa2GenSmemSm75<128, 64, 32, 4, 1>) <= kSm75MaxSharedBytes);
 static_assert(sizeof(Fa2GenSmemSm75<256, 64, 32, 4, 2>) <= kSm75MaxSharedBytes);
 
-template <int HEAD_DIM, int kBr, int kBc, int kMw, int kDw, bool Fp16Kv>
+template <int HEAD_DIM, int kBr, int kBc, int kMw, int kDw, bool Fp16Kv,
+          bool kBoundAhead>
 __global__ __launch_bounds__(kMw * kDw * 32, (kDw == 1) ? 2 : 1)
 void flash_prefill_fa2_gen_sm75_kernel(
     const half* __restrict__ q, const void* __restrict__ k_cache,
@@ -184,6 +185,8 @@ void flash_prefill_fa2_gen_sm75_kernel(
       const bool no_mask =
           (kv_cnt == kBc) &&
           (!is_causal || (kv0 + kBc - 1 <= kv_base_pos + q_row0)) &&
+          (!kBoundAhead ||
+           kv0 + kBc <= kv_base_pos + q_row0 + sliding_window) &&
           (sliding_window <= 0 ||
            kv0 >= kv_base_pos + q_row0 + q_rows - sliding_window);
       float rm0 = kNegInf, rm1 = kNegInf;
@@ -205,16 +208,24 @@ void flash_prefill_fa2_gen_sm75_kernel(
                                  : 0;
           const int p0 = kv0 + c0;
           const int p1 = kv0 + c1;
-          s[nb][0] = ((c0 < kv_cnt) && (p0 >= min_k0) && (!is_causal || p0 <= q_pos0))
+          s[nb][0] = ((c0 < kv_cnt) && (p0 >= min_k0) &&
+                      (!is_causal || p0 <= q_pos0) &&
+                      (!kBoundAhead || p0 < q_pos0 + sliding_window))
                          ? (s[nb][0] * log2_scale)
                          : kNegInf;
-          s[nb][1] = ((c1 < kv_cnt) && (p1 >= min_k0) && (!is_causal || p1 <= q_pos0))
+          s[nb][1] = ((c1 < kv_cnt) && (p1 >= min_k0) &&
+                      (!is_causal || p1 <= q_pos0) &&
+                      (!kBoundAhead || p1 < q_pos0 + sliding_window))
                          ? (s[nb][1] * log2_scale)
                          : kNegInf;
-          s[nb][2] = ((c0 < kv_cnt) && (p0 >= min_k1) && (!is_causal || p0 <= q_pos1))
+          s[nb][2] = ((c0 < kv_cnt) && (p0 >= min_k1) &&
+                      (!is_causal || p0 <= q_pos1) &&
+                      (!kBoundAhead || p0 < q_pos1 + sliding_window))
                          ? (s[nb][2] * log2_scale)
                          : kNegInf;
-          s[nb][3] = ((c1 < kv_cnt) && (p1 >= min_k1) && (!is_causal || p1 <= q_pos1))
+          s[nb][3] = ((c1 < kv_cnt) && (p1 >= min_k1) &&
+                      (!is_causal || p1 <= q_pos1) &&
+                      (!kBoundAhead || p1 < q_pos1 + sliding_window))
                          ? (s[nb][3] * log2_scale)
                          : kNegInf;
         }
@@ -275,6 +286,8 @@ void flash_prefill_fa2_gen_sm75_kernel(
       const bool no_mask =
           (kv_cnt == kBc) &&
           (!is_causal || (kv0 + kBc - 1 <= kv_base_pos + q_row0)) &&
+          (!kBoundAhead ||
+           kv0 + kBc <= kv_base_pos + q_row0 + sliding_window) &&
           (sliding_window <= 0 ||
            kv0 >= kv_base_pos + q_row0 + q_rows - sliding_window);
       const int qp = kv_base_pos + q_row0 + my_r;
@@ -296,10 +309,14 @@ void flash_prefill_fa2_gen_sm75_kernel(
         } else {
           const int p0 = kv0 + c0;
           const int p1 = kv0 + c1;
-          s[nb][0] = ((c0 < kv_cnt) && (p0 >= mk) && (!is_causal || p0 <= qp))
+          s[nb][0] = ((c0 < kv_cnt) && (p0 >= mk) &&
+                      (!is_causal || p0 <= qp) &&
+                      (!kBoundAhead || p0 < qp + sliding_window))
                          ? (x0 * log2_scale)
                          : kNegInf;
-          s[nb][1] = ((c1 < kv_cnt) && (p1 >= mk) && (!is_causal || p1 <= qp))
+          s[nb][1] = ((c1 < kv_cnt) && (p1 >= mk) &&
+                      (!is_causal || p1 <= qp) &&
+                      (!kBoundAhead || p1 < qp + sliding_window))
                          ? (x1 * log2_scale)
                          : kNegInf;
         }
@@ -429,29 +446,30 @@ OnecatStatus launch_fa2_gen_codec(const OnecatPagedAttnDesc* desc, int dev,
   constexpr size_t kSmemBytes =
       sizeof(Fa2GenSmemSm75<HEAD_DIM, kBr, kBc, kMw, kDw>);
   constexpr int kThreads = kMw * kDw * 32;
-  static std::atomic<uint32_t> s_init_mask{0u};
+  const bool bound_ahead = needs_bound_ahead(desc->is_causal, desc->sliding_window,
+                                             desc->max_q_len);
+  auto* const kernel =
+      bound_ahead ? flash_prefill_fa2_gen_sm75_kernel<HEAD_DIM, kBr, kBc, kMw,
+                                                      kDw, Fp16Kv, true>
+                  : flash_prefill_fa2_gen_sm75_kernel<HEAD_DIM, kBr, kBc, kMw,
+                                                      kDw, Fp16Kv, false>;
+  static std::atomic<uint32_t> s_init_mask[2] = {};
   if (kSmemBytes > 16384u && dev >= 0 && dev < 16) {
     const uint32_t bit = 1u << static_cast<unsigned>(dev);
-    if ((s_init_mask.load(std::memory_order_acquire) & bit) == 0u) {
+    if ((s_init_mask[bound_ahead].load(std::memory_order_acquire) & bit) == 0u) {
       if (kSmemBytes > 49152u) {
-        cudaFuncSetAttribute(
-            flash_prefill_fa2_gen_sm75_kernel<HEAD_DIM, kBr, kBc, kMw, kDw,
-                                              Fp16Kv>,
-            cudaFuncAttributeMaxDynamicSharedMemorySize,
-            static_cast<int>(kSmemBytes));
+        cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize,
+                             static_cast<int>(kSmemBytes));
       }
-      cudaFuncSetAttribute(
-          flash_prefill_fa2_gen_sm75_kernel<HEAD_DIM, kBr, kBc, kMw, kDw,
-                                            Fp16Kv>,
-          cudaFuncAttributePreferredSharedMemoryCarveout, 100);
-      s_init_mask.fetch_or(bit, std::memory_order_release);
+      cudaFuncSetAttribute(kernel, cudaFuncAttributePreferredSharedMemoryCarveout,
+                           100);
+      s_init_mask[bound_ahead].fetch_or(bit, std::memory_order_release);
     }
   }
   const dim3 grid(static_cast<unsigned>(ceil_div(desc->max_q_len, kBr)),
                   static_cast<unsigned>(desc->num_q_heads),
                   static_cast<unsigned>(desc->num_seqs));
-  flash_prefill_fa2_gen_sm75_kernel<HEAD_DIM, kBr, kBc, kMw, kDw, Fp16Kv>
-      <<<grid, kThreads, kSmemBytes, stream>>>(
+  kernel<<<grid, kThreads, kSmemBytes, stream>>>(
           static_cast<const half*>(desc->q), desc->k_cache, desc->v_cache,
           static_cast<const float*>(desc->k_scales),
           static_cast<const float*>(desc->v_scales), desc->block_table,

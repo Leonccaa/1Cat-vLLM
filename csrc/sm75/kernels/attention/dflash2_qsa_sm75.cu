@@ -885,7 +885,11 @@ extern "C" OnecatStatus onecat_spec_paged_gqa_fp16(
 
   const dim3 grid(static_cast<unsigned>(cta_groups),
                   static_cast<unsigned>(eff_splits));
-  dflash2_paged_gqa_m8_g4_sm75_kernel<<<grid, 128, 0, cu_stream>>>(
+  auto* const gqa_kernel =
+      needs_bound_ahead(desc->is_causal, desc->sliding_window, 8)
+          ? dflash2_paged_gqa_m8_g4_sm75_kernel<true>
+          : dflash2_paged_gqa_m8_g4_sm75_kernel<false>;
+  gqa_kernel<<<grid, 128, 0, cu_stream>>>(
       static_cast<const half*>(desc->q), static_cast<const half*>(desc->k_cache),
       static_cast<const half*>(desc->v_cache), desc->block_table, desc->seq_lens,
       static_cast<half*>(desc->output), part_o, part_lse, desc->num_seqs,
