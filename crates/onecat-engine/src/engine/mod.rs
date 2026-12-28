@@ -9,6 +9,7 @@ pub(crate) mod host_state_slab;
 mod lane_boot;
 mod lane_worker;
 mod lora;
+pub(crate) mod mfu;
 mod pd_api;
 mod pp_loop;
 #[cfg(test)]
@@ -52,6 +53,7 @@ use crate::scheduler::ContinuousScheduler;
 use crate::tokenizer::OnecatTokenizer;
 
 use self::host_kv_slab::SharedHostKvRegistry;
+pub use self::mfu::MfuCounters;
 use self::pd_api::intersect_captured_spec_ks;
 use self::rank_worker::rank_worker_main;
 use self::single_node::coordinator_loop;
@@ -452,6 +454,17 @@ impl OnecatEngine {
         plan.enable_prefix_cache = scheduler.prefix_reuse_enabled();
         plan.spec_dynamic = scheduler.dynamic_spec_enabled();
         let coord_txs = starting.txs.clone();
+
+        // Analytic MFU estimation (Issue #2315): opt-in via `ONECAT_MFU_METRICS=1|true` (same
+        // parsing as `ONECAT_PP_PROFILE`; EngineConfig stays under its 25-field cap). The
+        // coordinator accumulates per-GPU FLOPs/traffic counters published on `/metrics`.
+        if std::env::var("ONECAT_MFU_METRICS")
+            .is_ok_and(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+        {
+            let est = self::mfu::MfuEstimator::new(&model_cfg, &config);
+            info!(summary = est.summary(), "MFU metrics enabled");
+            shared.mfu.set_estimator(est);
+        }
 
         let coordinator = thread::Builder::new()
             .name("onecat-scheduler".to_string())

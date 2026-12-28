@@ -15,8 +15,8 @@ pub mod scheduler;
 pub mod tokenizer;
 
 pub use engine::{
-    EngineStats, OnecatEngine, ResidentKvSummary, SpecGpuTimingSample, SpecGpuTimingSummary,
-    SpecRoundSample, SpecSteadySummary, SpecTelemetryStats, StartupBreakdown,
+    EngineStats, MfuCounters, OnecatEngine, ResidentKvSummary, SpecGpuTimingSample,
+    SpecGpuTimingSummary, SpecRoundSample, SpecSteadySummary, SpecTelemetryStats, StartupBreakdown,
 };
 pub use onecat_kv::L2StateMetrics;
 pub use onecat_models::{PleWarmupSnapshot, ple_warmup_status};

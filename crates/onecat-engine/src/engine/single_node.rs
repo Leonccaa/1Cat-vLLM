@@ -448,6 +448,7 @@ pub(super) fn coordinator_loop<T: TokenizerDecode + 'static>(
                         &tokenizer,
                         (&mut pending_emissions, &mut seq_generated, &mut metrics),
                         cur.started_at.elapsed().as_secs_f64(),
+                        &shared.mfu,
                     );
                     shared.record_progress(true);
                     if lookahead_launched {
@@ -559,6 +560,7 @@ pub(super) fn coordinator_loop<T: TokenizerDecode + 'static>(
                                                     &mut metrics,
                                                 ),
                                                 drain_t0.elapsed().as_secs_f64(),
+                                                &shared.mfu,
                                             );
                                         }
                                     }
@@ -671,6 +673,7 @@ pub(super) fn coordinator_loop<T: TokenizerDecode + 'static>(
                     commit_stats.mtp_accepted_tokens,
                     round_us,
                 );
+                super::mfu::record_mtp_round(&shared.mfu, &scheduled_mtp.round);
                 let had_trim = commit_stats.mtp_verified_tokens > commit_stats.mtp_accepted_tokens;
                 shared.push_spec_round_sample(super::telemetry::SpecRoundSample {
                     wall_us: round_us as f32,

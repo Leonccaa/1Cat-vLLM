@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: LicenseRef-MITNC-1.0
 // Copyright (c) 2025-2026 1CatAI and contributors
 // 1Cat-vLLM 2.0.0 — Engine telemetry, sleep/wake lifecycle types, worker dispatch & prompt helpers.
+// onecat-loc-exempt: cohesive engine telemetry/type hub (Issue #2315 adds 4 lines for the MFU
+// counter family; splitting SharedState/EngineStats would scatter one logical surface).
 
 use std::collections::{HashSet, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
@@ -30,6 +32,7 @@ use crate::scheduler::{ContinuousScheduler, PenaltyHistoryCsr, SchedulerMetricsS
 
 pub(super) use super::host_kv_slab::SchedulerRebuildConfig;
 
+use super::mfu::{MfuCounters, MfuShared};
 use super::telemetry::{
     SpecGpuTimingSample, SpecRoundSample, SpecTelemetryStats, push_bounded_sample,
 };
@@ -99,6 +102,8 @@ pub struct EngineStats {
     pub spec: SpecTelemetryStats,
     /// SGLang-aligned scheduler phase, policy, preemption, queue-wait & ITL telemetry snapshot.
     pub scheduler: SchedulerMetricsSnapshot,
+    /// Analytic per-GPU MFU counters; `None` unless `ONECAT_MFU_METRICS` is on (Issue #2315).
+    pub mfu: Option<MfuCounters>,
 }
 
 /// Lookahead metadata enabling GPU-resident Step `N+1` CUDA Graph chaining (`OverlapScheduler v2`).
@@ -472,6 +477,7 @@ pub(crate) struct SharedState {
     pub(super) step_counter: AtomicU64,
     pub(super) last_progress_ms: AtomicU64,
     pub(super) busy_since_ms: AtomicU64,
+    pub(super) mfu: MfuShared,
 }
 
 #[allow(dead_code)]
@@ -507,6 +513,7 @@ impl SharedState {
             step_counter: AtomicU64::new(0),
             last_progress_ms: AtomicU64::new(0),
             busy_since_ms: AtomicU64::new(0),
+            mfu: MfuShared::default(),
         }
     }
 
@@ -612,6 +619,7 @@ impl SharedState {
             .load(Ordering::Acquire)
             .saturating_add(lane_toks);
         st.gpu_step_in_flight = st.gpu_step_tokens > 0;
+        st.mfu = self.mfu.snapshot();
         st
     }
 
