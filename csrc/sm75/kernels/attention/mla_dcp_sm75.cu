@@ -8,6 +8,7 @@
 #include "onecat/ops_attention.h"
 #include "onecat/ops_attention_mla.h"
 
+#include "kernels/common/dcp_block_sm75.cuh"
 #include "kernels/common/sm75_mma.cuh"
 #include "runtime/internal.hpp"
 
@@ -648,6 +649,8 @@ __global__ __launch_bounds__(128, 4) void mla_index_score_int8_dcp_sm75_kernel(
 
 __global__ __launch_bounds__(128, 2) void mla_dcp_int8_attn_sm75_kernel(
     const half* __restrict__ q_fp16, const half* __restrict__ win_ring,
+    const half* __restrict__ kv_normed,
+    const int32_t* __restrict__ query_start_loc,
     const int8_t* __restrict__ comp_i8, const float* __restrict__ comp_scales,
     const int32_t* __restrict__ block_table,
     const int32_t* __restrict__ token_to_seq,
@@ -667,7 +670,14 @@ __global__ __launch_bounds__(128, 2) void mla_dcp_int8_attn_sm75_kernel(
 
   const int32_t seq = token_to_seq[tok];
   const int32_t pos = positions[token_offset + tok];
-  const int32_t slot = state_slots[seq];
+  const int32_t slot = (seq >= 0) ? state_slots[seq] : -1;
+  // Prefill steps commit the window ring after the attention: the positions of
+  // this step are read from kv_normed.
+  const int32_t q_start =
+      (seq >= 0 && kv_normed != nullptr) ? query_start_loc[seq] : 0;
+  const int32_t first_pos = (seq >= 0 && kv_normed != nullptr)
+                                ? positions[q_start]
+                                : 0x7FFFFFFF;
   const size_t q_sub_stride =
       static_cast<size_t>(num_tokens) * local_q_heads * head_dim;
   const size_t q_head_off = static_cast<size_t>(tok) * local_q_heads + qh;
@@ -690,9 +700,11 @@ __global__ __launch_bounds__(128, 2) void mla_dcp_int8_attn_sm75_kernel(
     const int32_t w_beg = max(0, pos - window_size + 1);
     for (int32_t p = w_beg; p <= pos; ++p) {
       const half* kp =
-          win_ring +
-          (static_cast<size_t>(slot) * win_ring_len + (p % win_ring_len)) *
-              head_dim;
+          (p >= first_pos)
+              ? kv_normed + static_cast<size_t>(q_start + (p - first_pos)) * head_dim
+              : win_ring + (static_cast<size_t>(slot) * win_ring_len +
+                            (p % win_ring_len)) *
+                               head_dim;
       float dot = 0.0f;
       for (int d = tid; d < head_dim; d += 128) {
         dot = fmaf(__half2float(__ldg(qp + d)), __half2float(__ldcs(kp + d)),
@@ -716,24 +728,28 @@ __global__ __launch_bounds__(128, 2) void mla_dcp_int8_attn_sm75_kernel(
 
   // 2. Compressed INT8 top-k keys owned by dcp_rank
   if (ratio > 0 && comp_i8 != nullptr && comp_scales != nullptr &&
-      topk_indices != nullptr && topk > 0) {
-    const int32_t dcp_shift = __ffs(max(1, dcp_size)) - 1;
-    const int32_t comp_bs = max(1, (block_size / ratio) >> dcp_shift);
+      topk_indices != nullptr && topk > 0 && seq >= 0) {
+    const int32_t comp_bs = max(1, block_size / ratio);
     const int32_t* bt =
         block_table + static_cast<size_t>(seq) * max_blocks_per_seq;
     const int32_t* tk = topk_indices + static_cast<size_t>(tok) * topk;
-    for (int ki = 0; ki < topk; ++ki) {
+    // Resolve this rank's rows of the whole list in parallel (-1: not held here);
+    // the loop below attends them in list order.
+    int32_t* s_row = reinterpret_cast<int32_t*>(s_o + head_dim);
+    for (int ki = tid; ki < topk; ki += 128) {
+      int32_t row = -1;
       const int32_t cpos = tk[ki];
-      if (cpos < 0 || (dcp_size > 1 && (cpos & (dcp_size - 1)) != dcp_rank)) {
-        continue;
+      if (cpos >= 0 && cpos / comp_bs < max_blocks_per_seq) {
+        const int32_t pblk = onecat::sm75::dcp_phys_block(
+            bt[cpos / comp_bs], dcp_size, dcp_rank, v_dummy, p_dummy);
+        if (pblk >= 0) row = pblk * comp_bs + cpos % comp_bs;
       }
-      const int32_t lblk = cpos / max(1, block_size / ratio);
-      if (lblk >= max_blocks_per_seq) continue;
-      const int32_t vblk = bt[lblk];
-      if (vblk < 0) continue;
-      const int32_t pblk = (v_dummy > 0 && vblk == v_dummy) ? p_dummy : vblk;
-      const int32_t boff = (cpos % max(1, block_size / ratio)) >> dcp_shift;
-      const size_t cslot = static_cast<size_t>(pblk) * comp_bs + boff;
+      s_row[ki] = row;
+    }
+    __syncthreads();
+    for (int ki = 0; ki < topk; ++ki) {
+      if (s_row[ki] < 0) continue;
+      const size_t cslot = static_cast<size_t>(s_row[ki]);
       const int8_t* kp = comp_i8 + cslot * head_dim;
       const float* ksc = comp_scales + cslot * (head_dim >> 6);
 
@@ -1077,15 +1093,23 @@ extern "C" OnecatStatus onecat_attn_mla_dcp_int8(
   onecat::detail::ScopedDevice dg(resolve_device(sess, stream));
   if (dg.err != cudaSuccess) return onecat::detail::check_cuda(dg.err, "mdi8");
   const int32_t dcp_size = max(1, desc->dcp_size);
+  if ((dcp_size & (dcp_size - 1)) != 0 || desc->dcp_rank < 0 ||
+      desc->dcp_rank >= dcp_size) {
+    onecat::detail::set_last_error("onecat_attn_mla_dcp_int8: invalid args");
+    return ONECAT_ERR_INVALID_ARG;
+  }
   const dim3 grid(static_cast<unsigned>(desc->num_tokens),
                   static_cast<unsigned>(desc->local_q_heads),
                   static_cast<unsigned>(dcp_size));
-  const size_t smem = static_cast<size_t>(desc->head_dim) * sizeof(float);
+  // s_o[head_dim] and the compressed row list [topk].
+  const size_t smem =
+      static_cast<size_t>(desc->head_dim + max(0, desc->topk)) * sizeof(float);
   if (smem + 64u > kSm75MaxSharedBytes) return ONECAT_ERR_UNSUPPORTED;
   mla_dcp_int8_attn_sm75_kernel<<<grid, 128, smem,
                                   onecat::detail::unwrap_stream(stream)>>>(
       static_cast<const half*>(desc->q_fp16),
       static_cast<const half*>(desc->win_ring_fp16),
+      static_cast<const half*>(desc->kv_normed_fp16), desc->query_start_loc,
       static_cast<const int8_t*>(desc->comp_cache_i8), desc->comp_scales_fp32,
       desc->block_table, desc->token_to_seq, desc->state_slots, desc->positions,
       desc->topk_indices, desc->out_local_fp16, desc->lse_local_fp32,

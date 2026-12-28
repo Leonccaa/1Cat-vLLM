@@ -8,6 +8,7 @@
 #include "onecat/ops_attention_mla.h"
 
 #include "kernels/attention/paged_attn_core.cuh"
+#include "kernels/common/dcp_block_sm75.cuh"
 #include "kernels/common/sm75_mma.cuh"
 #include "runtime/internal.hpp"
 
@@ -20,6 +21,7 @@ namespace {
 
 using onecat::sm75::ceil_div;
 using onecat::sm75::check_kernel_launch;
+using onecat::sm75::dcp_phys_block;
 using onecat::sm75::kSm75MaxSharedBytes;
 using onecat::sm75::ld_global_cs_u2;
 using onecat::sm75::ld_global_cs_u4;
@@ -967,7 +969,9 @@ __global__ __launch_bounds__(128, 4) void paged_latent_write_fp16_sm75_kernel(
   }
 }
 
-__global__ __launch_bounds__(64, 4) void paged_latent_write_int8_sm75_kernel(
+// One CTA per token, one warp per group of 64: rows of other DCP ranks cost one
+// block-table load per token.
+__global__ __launch_bounds__(256, 4) void paged_latent_write_int8_sm75_kernel(
     const half* __restrict__ src, int8_t* __restrict__ cache_i8,
     float* __restrict__ scales_fp32, const int32_t* __restrict__ block_table,
     const int32_t* __restrict__ token_to_seq,
@@ -975,55 +979,61 @@ __global__ __launch_bounds__(64, 4) void paged_latent_write_int8_sm75_kernel(
     int32_t max_blocks, int32_t block_size, int32_t ratio, int32_t dim,
     int32_t dcp_size, int32_t dcp_rank, int32_t v_dummy, int32_t p_dummy) {
   const int32_t tok = static_cast<int32_t>(blockIdx.x);
-  const int32_t grp = static_cast<int32_t>(blockIdx.y);
-  const int32_t tid = static_cast<int32_t>(threadIdx.x);  // 0..63
   if (tok >= num_tokens) return;
   const int32_t pos = positions[tok];
-  if (ratio > 1 && (pos % ratio) != (ratio - 1)) return;
-  const int32_t cpos = pos / max(1, ratio);
-  if (dcp_size > 1 && (cpos & (dcp_size - 1)) != dcp_rank) return;
+  // ratio is 1 or 2: the last token of each pair is stored.
+  if (pos < 0 || ((pos + 1) & (ratio - 1)) != 0) return;
   const int32_t seq = token_to_seq[tok];
-  const int32_t vblk =
-      block_table[static_cast<size_t>(seq) * max_blocks + (cpos / block_size)];
-  if (vblk < 0) return;
-  const int32_t pblk = (v_dummy > 0 && vblk == v_dummy) ? p_dummy : vblk;
-  const int32_t dcp_shift = __ffs(max(1, dcp_size)) - 1;
-  const int32_t phys_bs = max(1, block_size >> dcp_shift);
-  const int32_t boff = (cpos % block_size) >> dcp_shift;
-  const size_t slot = static_cast<size_t>(pblk) * phys_bs + boff;
-  const int32_t n_groups = dim >> 6;
+  const int32_t lblk = pos / block_size;
+  if (seq < 0 || lblk >= max_blocks) return;
+  const int32_t pblk =
+      dcp_phys_block(block_table[static_cast<size_t>(seq) * max_blocks + lblk],
+                     dcp_size, dcp_rank, v_dummy, p_dummy);
+  if (pblk < 0) return;
+  const int32_t shift = ratio >> 1;
+  const size_t slot = static_cast<size_t>(pblk) * (block_size >> shift) +
+                      ((pos - lblk * block_size) >> shift);
 
-  __shared__ float s_m[2];
-  const float val =
-      __half2float(src[static_cast<size_t>(tok) * dim + grp * 64 + tid]);
-  float amax = fabsf(val);
+  const int32_t grp = static_cast<int32_t>(threadIdx.x) >> 5;
+  const int32_t lane = static_cast<int32_t>(threadIdx.x) & 31;
+  const float2 v = __half22float2(*reinterpret_cast<const half2*>(
+      src + static_cast<size_t>(tok) * dim + grp * 64 + lane * 2));
+  float amax = fmaxf(fabsf(v.x), fabsf(v.y));
 #pragma unroll
   for (int m = 16; m > 0; m >>= 1) {
     amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, m));
   }
-  if ((tid & 31) == 0) s_m[tid >> 5] = amax;
-  __syncthreads();
-  const float gmax = fmaxf(s_m[0], s_m[1]);
-  const float sc = (gmax > 0.0f) ? (gmax / 127.0f) : 1.0f;
-  if (tid == 0) scales_fp32[slot * n_groups + grp] = sc;
-  const int qi = max(-127, min(127, __float2int_rn(val / sc)));
-  cache_i8[slot * dim + grp * 64 + tid] = static_cast<int8_t>(qi);
+  const float sc = (amax > 0.0f) ? (amax / 127.0f) : 1.0f;
+  if (lane == 0) scales_fp32[slot * (dim >> 6) + grp] = sc;
+  const int q0 = max(-127, min(127, __float2int_rn(v.x / sc)));
+  const int q1 = max(-127, min(127, __float2int_rn(v.y / sc)));
+  reinterpret_cast<uint16_t*>(cache_i8 + slot * dim + grp * 64)[lane] =
+      static_cast<uint16_t>((q0 & 0xFF) | ((q1 & 0xFF) << 8));
 }
 
 __global__ __launch_bounds__(256, 2) void kv_block_copy_bytes_sm75_kernel(
     uint8_t* __restrict__ cache, const int32_t* __restrict__ src_v,
     const int32_t* __restrict__ dst_v, int32_t num_pairs,
-    int32_t bytes_per_block, int32_t v_dummy, int32_t p_dummy) {
+    int32_t bytes_per_block, int32_t dcp_size, int32_t dcp_rank,
+    int32_t v_dummy, int32_t p_dummy) {
   const int32_t p = static_cast<int32_t>(blockIdx.x);
   if (p >= num_pairs) return;
-  int32_t sb = src_v[p];
-  int32_t db = dst_v[p];
-  if (sb < 0 || db < 0) return;
-  if (v_dummy > 0 && sb == v_dummy) sb = p_dummy;
-  if (v_dummy > 0 && db == v_dummy) db = p_dummy;
+  // A pair across two ranks is skipped, as on sm70.
+  const int32_t sb = dcp_phys_block(src_v[p], dcp_size, dcp_rank, v_dummy, p_dummy);
+  const int32_t db = dcp_phys_block(dst_v[p], dcp_size, dcp_rank, v_dummy, p_dummy);
+  if (sb < 0 || db < 0 || sb == db) return;
   const uint8_t* sp = cache + static_cast<size_t>(sb) * bytes_per_block;
   uint8_t* dp = cache + static_cast<size_t>(db) * bytes_per_block;
-  for (int i = static_cast<int32_t>(threadIdx.x); i < bytes_per_block; i += 256) {
+  const int32_t tid = static_cast<int32_t>(threadIdx.x);
+  // 16 bytes at a time when every block starts on a 16-byte boundary.
+  const bool wide =
+      ((reinterpret_cast<uintptr_t>(cache) | static_cast<uintptr_t>(bytes_per_block)) & 15u) == 0;
+  const int32_t quads = wide ? (bytes_per_block >> 4) : 0;
+  const int32_t nt = static_cast<int32_t>(blockDim.x);
+  for (int i = tid; i < quads; i += nt) {
+    reinterpret_cast<uint4*>(dp)[i] = ld_global_cs_u4(reinterpret_cast<const uint4*>(sp) + i);
+  }
+  for (int i = (quads << 4) + tid; i < bytes_per_block; i += nt) {
     dp[i] = sp[i];
   }
 }
@@ -1385,17 +1395,25 @@ extern "C" OnecatStatus onecat_attn_paged_latent_write_fp16(
 extern "C" OnecatStatus onecat_attn_paged_latent_write_int8(
     const OnecatPagedLatentInt8WriteDesc* desc, OnecatStream stream) {
   if (!desc || desc->num_tokens <= 0) return ONECAT_OK;
+  const int32_t dcp_size = std::max(1, desc->dcp_size);
+  if ((desc->ratio != 1 && desc->ratio != 2) || desc->block_size <= 0 ||
+      desc->block_size % desc->ratio != 0 || desc->dim <= 0 || desc->dim > 512 ||
+      desc->dim % 64 != 0 || (dcp_size & (dcp_size - 1)) != 0 || desc->dcp_rank < 0 ||
+      desc->dcp_rank >= dcp_size) {
+    onecat::detail::set_last_error("onecat_attn_paged_latent_write_int8: invalid args");
+    return ONECAT_ERR_INVALID_ARG;
+  }
   onecat::detail::ScopedDevice dg(onecat::detail::unwrap_stream_device(stream));
   if (dg.err != cudaSuccess) return onecat::detail::check_cuda(dg.err, "plwi8");
-  const dim3 grid(static_cast<unsigned>(desc->num_tokens),
-                  static_cast<unsigned>(desc->dim >> 6));
   paged_latent_write_int8_sm75_kernel<<<
-      grid, 64, 0, onecat::detail::unwrap_stream(stream)>>>(
+      static_cast<unsigned>(desc->num_tokens),
+      static_cast<unsigned>((desc->dim >> 6) * 32), 0,
+      onecat::detail::unwrap_stream(stream)>>>(
       static_cast<const half*>(desc->src_fp16),
       static_cast<int8_t*>(desc->kv_cache_i8), desc->kv_scales_fp32,
       desc->block_table, desc->token_to_seq, desc->positions, desc->num_tokens,
       desc->max_blocks_per_seq, desc->block_size, desc->ratio, desc->dim,
-      desc->dcp_size, desc->dcp_rank, desc->virtual_dummy_block,
+      dcp_size, desc->dcp_rank, desc->virtual_dummy_block,
       desc->phys_dummy_block);
   return check_kernel_launch("paged_latent_write_int8_sm75");
 }
@@ -1405,18 +1423,21 @@ extern "C" OnecatStatus onecat_kv_block_copy_bytes(
     int32_t num_pairs, int32_t bytes_per_block, int32_t dcp_size,
     int32_t dcp_rank, int32_t virtual_dummy_block, int32_t phys_dummy_block,
     OnecatStream stream) {
-  (void)dcp_size;
-  (void)dcp_rank;
   if (num_pairs <= 0 || bytes_per_block <= 0) return ONECAT_OK;
-  if (!cache_bytes || !src_vblocks || !dst_vblocks) {
+  const int32_t shards = std::max(1, dcp_size);
+  if (!cache_bytes || !src_vblocks || !dst_vblocks || (shards & (shards - 1)) != 0 ||
+      dcp_rank < 0 || dcp_rank >= shards) {
+    onecat::detail::set_last_error("onecat_kv_block_copy_bytes: invalid args");
     return ONECAT_ERR_INVALID_ARG;
   }
   onecat::detail::ScopedDevice dg(onecat::detail::unwrap_stream_device(stream));
   if (dg.err != cudaSuccess) return onecat::detail::check_cuda(dg.err, "kvcp");
-  kv_block_copy_bytes_sm75_kernel<<<static_cast<unsigned>(num_pairs), 256, 0,
+  // One thread per 16 bytes, whole warps, at most 256.
+  const int32_t threads = std::min(256, std::max(1, (bytes_per_block + 511) / 512) * 32);
+  kv_block_copy_bytes_sm75_kernel<<<static_cast<unsigned>(num_pairs), threads, 0,
                                     onecat::detail::unwrap_stream(stream)>>>(
       static_cast<uint8_t*>(cache_bytes), src_vblocks, dst_vblocks, num_pairs,
-      bytes_per_block, virtual_dummy_block, phys_dummy_block);
+      bytes_per_block, shards, dcp_rank, virtual_dummy_block, phys_dummy_block);
   return check_kernel_launch("kv_block_copy_bytes_sm75");
 }
 
