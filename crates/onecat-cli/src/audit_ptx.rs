@@ -39,6 +39,10 @@ const HIGH_REG_ALLOWLIST_PATTERNS: &[&str] = &[
     "skinny_moe",
     "v41",
     "gdn_chunk",
+    // The Turing INT8 indexer scorer (`mla_indexer_int8_sm75.cu`) holds the dequantised key
+    // fragments of a 128-key tile (64 registers) next to the 32 accumulators and the Q fragments
+    // of 32 heads.
+    "mla_index_score_mode",
     "mla_index_score_int8_h4",
 ];
 
