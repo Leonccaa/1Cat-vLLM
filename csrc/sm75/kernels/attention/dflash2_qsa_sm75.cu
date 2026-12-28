@@ -32,6 +32,9 @@ OnecatStatus launch_qsa_dense_decode_gqa_splitk_sm75(
 OnecatStatus launch_qsa_sparse_decode_gqa_splitk_sm75(
     const OnecatQsaSparseAttnDesc* desc, const void* q_gate,
     int32_t min_sparse_kv_len, cudaStream_t cu_stream);
+OnecatStatus launch_dflash2_ctx_attn_sm75(const OnecatSpecPagedGqaDesc* desc,
+                                          int dev, cudaStream_t cu_stream);
+bool dflash2_ctx_attn_serves_sm75(const OnecatSpecPagedGqaDesc* desc);
 }  // namespace onecat::sm75::attn_detail
 
 namespace {
@@ -836,6 +839,10 @@ extern "C" OnecatStatus onecat_spec_paged_gqa_fp16(
   cudaStream_t cu_stream = onecat::detail::unwrap_stream(stream);
 
   const int32_t gqa_ratio = desc->num_q_heads / desc->num_kv_heads;
+  if (onecat::sm75::attn_detail::dflash2_ctx_attn_serves_sm75(desc)) {
+    return onecat::sm75::attn_detail::launch_dflash2_ctx_attn_sm75(desc, dev,
+                                                                   cu_stream);
+  }
   const int32_t groups_per_kv = ceil_div(gqa_ratio, 4);
   const int32_t total_q_groups = desc->num_kv_heads * groups_per_kv;
   const int32_t cta_groups = desc->num_seqs * total_q_groups;
