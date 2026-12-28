@@ -638,7 +638,7 @@ OnecatStatus moe_latent_run_chunk(
   if (use_decode) {
     if (router_logits_fp32 != nullptr && M <= 6 && S <= 64 && E <= 512 &&
         top_k <= 16) {
-      moe_latent_sigmoid_topk_plan_kernel<<<1, static_cast<unsigned>(M * 128), 0,
+      moe_latent_sigmoid_topk_plan_kernel<<<1, static_cast<unsigned>(M * 32), 0,
                                             cu_stream>>>(
           router_logits_fp32, router_biases, out_expert_ids, out_expert_weights,
           perm, gids, goff, M, E, top_k, ngroups_max, routed_scale);
