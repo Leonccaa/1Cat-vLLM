@@ -395,6 +395,8 @@ impl SharedDFlash2Engine {
             stream,
         )?;
         ops_mem::stream_sync(stream)?;
+        // One slot per sequence state slot: unread rounds carry different sequences.
+        let d2h_slots = shared.host.draft_d2h_slots;
         Ok(Self {
             shared,
             d_aux_taps,
@@ -462,17 +464,18 @@ impl SharedDFlash2Engine {
             draft_ring: None,
             draft_ring_slots: Vec::new(),
             draft_only_graph: false,
-            draft_d2h_ring: crate::deepseek_v41::DsparkDraftTicket::new_d2h_ring_handle(
+            draft_d2h_ring: crate::deepseek_v41::DraftD2hRing::alloc(
                 sess,
+                d2h_slots,
                 if is_rank0 {
                     (df_max_batch * df_steps).max(1)
                 } else {
                     0
                 },
+                0,
             )?,
-            ev_draft_compute: [Event::new(sess, false)?, Event::new(sess, false)?],
+            ev_draft_compute: Event::new(sess, false)?,
             ev_prev_draft_d2h: Event::new(sess, false)?,
-            next_draft_slot: 0,
             has_prev_draft_d2h: false,
         })
     }

@@ -3,7 +3,6 @@
 // 1Cat-vLLM 2.0.0 — DeepSeek-V4.1 DSpark5 speculative drafter: aux capture, ctx KV commit, & 5-token draft.
 
 use std::ptr;
-use std::sync::Arc;
 
 use anyhow::{Result, bail};
 use onecat_ops::comm as ops_comm;
@@ -382,13 +381,13 @@ impl DeepseekV41Rank {
         Ok(())
     }
 
-    /// Records the Stage-3 verify-tokens-ready hardware event for the upcoming draft ring slot.
+    /// Records the Stage-3 verify-tokens-ready hardware event.
     #[inline]
     pub fn dspark_record_verify_done(&self, stream: OnecatStream) -> Result<()> {
         if self.rank == 0
             && let Some(dspark) = &self.dspark
         {
-            dspark.ev_verify_done[dspark.next_draft_slot & 1].record(stream)?;
+            dspark.ev_verify_done.record(stream)?;
         }
         Ok(())
     }
@@ -465,21 +464,18 @@ impl DeepseekV41Rank {
             let dspark = dspark_opt
                 .as_mut()
                 .ok_or_else(|| anyhow::anyhow!("DSpark5 drafter not loaded"))?;
-            let slot = dspark.next_draft_slot & 1;
-            dspark.next_draft_slot = dspark.next_draft_slot.wrapping_add(1);
-            dspark.ev_draft_compute[slot].record(stream)?;
+            let slot = dspark.draft_d2h_ring.claim()?;
+            dspark.ev_draft_compute.record(stream)?;
             {
-                let mut guard = dspark.draft_d2h_ring.slots[slot]
-                    .lock()
-                    .map_err(|_| anyhow::anyhow!("draft_d2h_ring slot mutex poisoned"))?;
+                let mut guard = slot.lock()?;
                 if vtoks_len > 0 {
                     let vtok_buf = vtoks_external.unwrap_or(&lm_head.d_verify_tokens);
-                    ops_mem::stream_wait_event(copy_stream, &dspark.ev_verify_done[slot])?;
+                    ops_mem::stream_wait_event(copy_stream, &dspark.ev_verify_done)?;
                     vtok_buf.copy_to_host_slice(&mut guard.h_vtoks[..vtoks_len], copy_stream)?;
                     dspark.ev_prev_vtoks_d2h.record(copy_stream)?;
                     dspark.has_prev_vtoks_d2h = true;
                 }
-                ops_mem::stream_wait_event(copy_stream, &dspark.ev_draft_compute[slot])?;
+                ops_mem::stream_wait_event(copy_stream, &dspark.ev_draft_compute)?;
                 dspark
                     .d_draft_out
                     .copy_to_host_slice(&mut guard.h_buf[..out_n], copy_stream)?;
@@ -492,7 +488,6 @@ impl DeepseekV41Rank {
                 actual_b,
                 eff_steps,
                 vtoks_len,
-                ring: Arc::clone(&dspark.draft_d2h_ring),
             }))
         } else {
             Ok(None)
@@ -580,7 +575,7 @@ impl DeepseekV41Rank {
 
     /// Stages coalesced draft metadata, optionally records `ev_meta_done` right after H2D,
     /// launches the `DSpark5` draft CUDA Graph (or trimmed `draft_steps` graph / eager fallback),
-    /// and enqueues rank-0 double-buffered async `copy_stream` D2H WITHOUT calling `stream_sync`.
+    /// and enqueues rank-0 async `copy_stream` D2H into a free ring slot WITHOUT calling `stream_sync`.
     #[allow(clippy::too_many_arguments)]
     pub fn dspark_enqueue_draft_5(
         &mut self,

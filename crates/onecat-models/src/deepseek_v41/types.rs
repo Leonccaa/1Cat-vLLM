@@ -2,7 +2,7 @@
 // Copyright (c) 2025-2026 1CatAI and contributors
 // 1Cat-vLLM 2.0.0 — DeepSeek-V4.1 constants, layer schedule, weight descriptors, and FP8 QPN8 helpers.
 
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 
 use anyhow::Result;
 use onecat_ops::linear as ops_linear;
@@ -15,7 +15,7 @@ use onecat_ops::{
 use onecat_weights::WeightArena;
 
 use crate::LinearWeight;
-use crate::blocks::BucketedGraphRunner;
+use crate::blocks::{BucketedGraphRunner, SlotClaim, SlotRing};
 
 use super::engram::EngramGpuWeights;
 
@@ -493,63 +493,56 @@ pub(crate) struct DraftD2hSlot {
     pub(crate) h_vtoks: PinnedBuf<i32>,
 }
 
-pub(crate) struct DraftD2hRing {
-    pub(crate) slots: [Mutex<DraftD2hSlot>; PP_RING_SLOTS],
+/// The destinations of the draft rounds whose drafts are not read yet. Such rounds carry different
+/// sequences, so a drafter holds one slot per sequence it can serve.
+pub(crate) type DraftD2hRing = SlotRing<DraftD2hSlot>;
+
+impl DraftD2hRing {
+    pub(crate) fn alloc(
+        sess: &Session,
+        slots: usize,
+        max_drafts: usize,
+        max_vtoks: usize,
+    ) -> Result<Arc<Self>> {
+        let slots = (0..slots)
+            .map(|_| {
+                Ok(DraftD2hSlot {
+                    ev_d2h_done: Event::new(sess, false)?,
+                    h_buf: PinnedBuf::filled(max_drafts, 0i32)?,
+                    h_vtoks: PinnedBuf::filled(max_vtoks, 0i32)?,
+                })
+            })
+            .collect::<Result<_>>()?;
+        Ok(Self::new(slots))
+    }
 }
 
 /// Async rank-0 handle returned by `dspark_enqueue_draft_5` / `dspark_enqueue_draft_5_gpu_greedy`
 /// and `GlmLoopRank::dflash2_commit_ctx_and_enqueue_draft` so Stage 3's reply thread waits for
 /// `copy_stream` D2H while Rank 0 immediately submits the next micro-batch onto `compute_stream`.
 pub struct DsparkDraftTicket {
-    pub(crate) slot: usize,
+    /// The ring slot the round's copy writes, this ticket's until it is dropped.
+    pub(crate) slot: SlotClaim<DraftD2hSlot>,
     pub(crate) actual_b: usize,
     pub(crate) eff_steps: usize,
     pub(crate) vtoks_len: usize,
-    pub(crate) ring: Arc<DraftD2hRing>,
 }
 
 impl DsparkDraftTicket {
-    /// Allocates a double-buffered pinned host D2H ring wrapped in an inert handle so
-    /// `SharedDFlash2Engine` reuses the exact same `DraftD2hRing` with zero duplication.
-    pub(crate) fn new_d2h_ring_handle(sess: &Session, max_draft_elems: usize) -> Result<Self> {
-        let ring = Arc::new(DraftD2hRing {
-            slots: [
-                Mutex::new(DraftD2hSlot {
-                    ev_d2h_done: Event::new(sess, false)?,
-                    h_buf: PinnedBuf::filled(max_draft_elems, 0i32)?,
-                    h_vtoks: PinnedBuf::filled(0, 0i32)?,
-                }),
-                Mutex::new(DraftD2hSlot {
-                    ev_d2h_done: Event::new(sess, false)?,
-                    h_buf: PinnedBuf::filled(max_draft_elems, 0i32)?,
-                    h_vtoks: PinnedBuf::filled(0, 0i32)?,
-                }),
-            ],
-        });
-        Ok(Self {
-            slot: 0,
-            actual_b: 0,
-            eff_steps: 0,
-            vtoks_len: 0,
-            ring,
-        })
-    }
-
-    /// Queues non-blocking `copy_stream` D2H of `[actual_b * eff_steps]` draft IDs into ring slot
-    /// `slot & 1` and returns a live `DsparkDraftTicket` (zero host `stream_sync`).
+    /// Queues non-blocking `copy_stream` D2H of `[actual_b * eff_steps]` draft IDs into a free slot
+    /// of `ring` and returns a live `DsparkDraftTicket` (zero host `stream_sync`).
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn enqueue_draft_d2h(
-        &self,
+        ring: &Arc<DraftD2hRing>,
         d_draft_out: &DeviceBuffer,
         ev_compute: &Event,
         ev_prev_d2h: &Event,
-        slot: usize,
         actual_b: usize,
         eff_steps: usize,
         compute_stream: OnecatStream,
         copy_stream: OnecatStream,
     ) -> Result<Self> {
-        let s = slot & 1;
+        let slot = ring.claim()?;
         let out_n = actual_b * eff_steps;
         let use_copy = !copy_stream.is_null() && copy_stream != compute_stream;
         let d2h_stream = if use_copy {
@@ -559,9 +552,7 @@ impl DsparkDraftTicket {
             compute_stream
         };
         {
-            let mut guard = self.ring.slots[s]
-                .lock()
-                .map_err(|_| anyhow::anyhow!("DsparkDraftTicket slot mutex poisoned"))?;
+            let mut guard = slot.lock()?;
             if use_copy {
                 ops_mem::stream_wait_event(d2h_stream, ev_compute)?;
             }
@@ -573,11 +564,10 @@ impl DsparkDraftTicket {
             ev_prev_d2h.record(d2h_stream)?;
         }
         Ok(Self {
-            slot: s,
+            slot,
             actual_b,
             eff_steps,
             vtoks_len: 0,
-            ring: Arc::clone(&self.ring),
         })
     }
     /// Blocks until the queued `copy_stream` D2H completes and returns `(vtoks, [actual_b * 5] drafts)`.
@@ -585,9 +575,7 @@ impl DsparkDraftTicket {
         if self.actual_b == 0 || self.eff_steps == 0 {
             return Ok((Vec::new(), Vec::new()));
         }
-        let guard = self.ring.slots[self.slot & 1]
-            .lock()
-            .map_err(|_| anyhow::anyhow!("DsparkDraftTicket slot mutex poisoned"))?;
+        let guard = self.slot.lock()?;
         guard.ev_d2h_done.sync()?;
         let vtoks = if self.vtoks_len > 0 {
             guard.h_vtoks[..self.vtoks_len].to_vec()
@@ -641,11 +629,10 @@ pub(super) struct DsparkDrafter {
     /// Coalesced 832B pinned host staging buffer uploaded in one H2D transfer per draft step.
     pub(super) h_draft_meta: PinnedBuf<i32>,
     pub(super) draft_d2h_ring: Arc<DraftD2hRing>,
-    pub(super) ev_verify_done: [Event; PP_RING_SLOTS],
-    pub(super) ev_draft_compute: [Event; PP_RING_SLOTS],
+    pub(super) ev_verify_done: Event,
+    pub(super) ev_draft_compute: Event,
     pub(super) ev_prev_vtoks_d2h: Event,
     pub(super) ev_prev_draft_d2h: Event,
-    pub(super) next_draft_slot: usize,
     pub(super) has_prev_vtoks_d2h: bool,
     pub(super) has_prev_draft_d2h: bool,
     pub(super) draft_runner: BucketedGraphRunner,

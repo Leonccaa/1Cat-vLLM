@@ -335,6 +335,8 @@ pub struct DFlash2HostConfig {
     pub max_batch: usize,
     pub max_blocks_per_seq_cap: usize,
     pub dummy_kv_block: i32,
+    /// Draft rounds that can be unread at once on a pipeline (`0`: the host reads its drafts itself).
+    pub draft_d2h_slots: usize,
     pub dummy_gdn_slot: i32,
     pub phys_dummy_gdn_slot: i32,
     pub df_max_batch: usize,
@@ -586,11 +588,10 @@ pub struct SharedDFlash2Engine {
     pub draft_ring_slots: Vec<i32>,
     /// True when the host only captures `MTP_DRAFT_GRAPH_BASE` (e.g. PP4 Stage-last DFlash2).
     pub draft_only_graph: bool,
-    /// Double-buffered async `copy_stream` draft-ID D2H ring shared with `DsparkDraftTicket`.
-    pub(crate) draft_d2h_ring: crate::deepseek_v41::DsparkDraftTicket,
-    pub(crate) ev_draft_compute: [Event; crate::deepseek_v41::PP_RING_SLOTS],
+    /// Destinations of the draft rounds the reply thread has not read yet.
+    pub(crate) draft_d2h_ring: std::sync::Arc<crate::deepseek_v41::DraftD2hRing>,
+    pub(crate) ev_draft_compute: Event,
     pub(crate) ev_prev_draft_d2h: Event,
-    pub(crate) next_draft_slot: usize,
     pub(crate) has_prev_draft_d2h: bool,
 }
 

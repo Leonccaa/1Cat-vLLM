@@ -368,6 +368,7 @@ impl Qwen35DenseRank {
                 max_batch,
                 max_blocks_per_seq_cap,
                 dummy_kv_block: 0,
+                draft_d2h_slots: 0,
                 dummy_gdn_slot: 0,
                 phys_dummy_gdn_slot: 0,
                 df_max_batch: mtp_max_batch,

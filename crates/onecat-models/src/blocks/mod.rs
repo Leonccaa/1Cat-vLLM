@@ -17,6 +17,9 @@ mod lm_head_fast;
 pub mod lm_head_quant;
 pub mod lora;
 pub mod moe_dispatch;
+mod slot_ring;
+#[cfg(test)]
+mod slot_ring_tests;
 pub mod spec_driver;
 pub mod spec_selector;
 pub mod spec_stochastic;
@@ -27,6 +30,8 @@ mod step_io_ring;
 pub mod tiered_kv;
 pub mod two_part_prefill;
 pub mod vision_bridge;
+
+pub(crate) use slot_ring::{SlotClaim, SlotRing};
 
 pub use cancel_gate::{
     CANCEL_PACER_MIN_TOKENS, ForwardOutcome, LayerCancelPacer, StepCancelContext, StepCancelGate,

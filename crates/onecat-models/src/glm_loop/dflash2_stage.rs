@@ -309,13 +309,11 @@ impl GlmLoopRank {
         let Some(ref mut df) = self.dflash2 else {
             return Ok(None);
         };
-        let slot = df.next_draft_slot & 1;
-        df.next_draft_slot = df.next_draft_slot.wrapping_add(1);
-        let ticket = df.draft_d2h_ring.enqueue_draft_d2h(
+        let ticket = crate::deepseek_v41::DsparkDraftTicket::enqueue_draft_d2h(
+            &df.draft_d2h_ring,
             &df.d_draft_out_ids,
-            &df.ev_draft_compute[slot],
+            &df.ev_draft_compute,
             &df.ev_prev_draft_d2h,
-            slot,
             layout.actual_b,
             layout.active_k,
             stream,

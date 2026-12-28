@@ -453,6 +453,7 @@ impl GlmLoopRank {
                     max_batch,
                     max_blocks_per_seq_cap,
                     dummy_kv_block: 0,
+                    draft_d2h_slots: usable_state_slots,
                     dummy_gdn_slot: dummy_state_slot,
                     phys_dummy_gdn_slot: dummy_state_slot,
                     df_max_batch,
