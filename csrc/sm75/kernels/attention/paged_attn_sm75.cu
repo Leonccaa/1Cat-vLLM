@@ -714,18 +714,8 @@ __global__ __launch_bounds__(128, 4) void dcp_paged_lse_sm75_kernel(
   const int32_t dcp_mask = dcp_size - 1;
   const int32_t dcp_shift = (__ffs(dcp_size) - 1);
 
-  auto process_vpos = [&](int32_t pos, float& m_i, float& l_i) {
-    if ((pos & dcp_mask) != dcp_rank) return;
-    const int32_t vblk = bt[pos / block_size];
-    if (vblk < 0) return;
-    const int32_t pblk =
-        (virtual_dummy_block > 0 && vblk == virtual_dummy_block)
-            ? phys_dummy_block
-            : vblk;
-    const int32_t boff = (pos % block_size) >> dcp_shift;
-    const int32_t phys_bs = max(1, block_size >> dcp_shift);
-    const size_t th_idx =
-        (static_cast<size_t>(pblk) * phys_bs + boff) * num_kv_heads + kvh;
+  auto process_key = [&](size_t slot, float& m_i, float& l_i) {
+    const size_t th_idx = slot * num_kv_heads + kvh;
     float partial = 0.0f;
     for (int d = tid; d < head_dim; d += 128) {
       partial = fmaf(__half2float(__ldg(q_ptr + d)),
@@ -750,22 +740,35 @@ __global__ __launch_bounds__(128, 4) void dcp_paged_lse_sm75_kernel(
     __syncthreads();
   };
 
+  // A rank owns whole blocks (virtual block & (dcp_size - 1) == dcp_rank) and
+  // stores each as a full block at local index virtual block >> log2(dcp_size).
+  auto process_page = [&](int32_t lpage, float& m_i, float& l_i) {
+    const int32_t p_beg = lpage * block_size;
+    if (p_beg >= kv_end) return;
+    const int32_t vblk = bt[lpage];
+    if (vblk < 0) return;
+    int32_t pblk = vblk >> dcp_shift;
+    if (virtual_dummy_block > 0 && vblk == virtual_dummy_block) {
+      pblk = phys_dummy_block;
+    } else if ((vblk & dcp_mask) != dcp_rank) {
+      return;
+    }
+    const int32_t keys = min(block_size, kv_end - p_beg);
+    for (int32_t off = 0; off < keys; ++off) {
+      process_key(static_cast<size_t>(pblk) * block_size + off, m_i, l_i);
+    }
+  };
+
   float m_i = kNegInf;
   float l_i = 0.0f;
   if (topk_pages != nullptr && topk_num_pages > 0) {
     const int32_t* tp = topk_pages + static_cast<size_t>(tok) * topk_num_pages;
     for (int p = 0; p < topk_num_pages; ++p) {
-      const int32_t lpage = tp[p];
-      if (lpage < 0) continue;
-      const int32_t p_beg = lpage * block_size;
-      const int32_t p_end = min(kv_end, p_beg + block_size);
-      for (int32_t pos = p_beg; pos < p_end; ++pos) {
-        process_vpos(pos, m_i, l_i);
-      }
+      if (tp[p] >= 0) process_page(tp[p], m_i, l_i);
     }
   } else {
-    for (int32_t pos = dcp_rank; pos < kv_end; pos += dcp_size) {
-      process_vpos(pos, m_i, l_i);
+    for (int32_t page = 0; page * block_size < kv_end; ++page) {
+      process_page(page, m_i, l_i);
     }
   }
 

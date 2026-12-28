@@ -202,20 +202,32 @@ void dense_flash_sdpa_sm75_kernel(
     __syncthreads();
   }
 
-  for (int i = tid; i < q_rows * HEAD_DIM; i += 128) {
-    const int r = i / HEAD_DIM;
-    const int d = i % HEAD_DIM;
+  // Output is [B, S, H, D] (q/k/v are [B, H, S, D]).
+  const int32_t batch_idx = bh / heads;
+  const int32_t head_idx = bh - batch_idx * heads;
+  constexpr int kVec = HEAD_DIM / 8;
+  for (int i = tid; i < q_rows * kVec; i += 128) {
+    const int r = i / kVec;
+    const int d = (i - r * kVec) * 8;
     const float inv_l = (sm.s_l[r] > 0.0f) ? (1.0f / sm.s_l[r]) : 0.0f;
-    out[base + static_cast<size_t>(q_row0 + r) * HEAD_DIM + d] =
-        __float2half(sm.s_o[r * HEAD_DIM + d] * inv_l);
+    const float* o = sm.s_o + r * HEAD_DIM + d;
+    const half2 h0 = __floats2half2_rn(o[0] * inv_l, o[1] * inv_l);
+    const half2 h1 = __floats2half2_rn(o[2] * inv_l, o[3] * inv_l);
+    const half2 h2 = __floats2half2_rn(o[4] * inv_l, o[5] * inv_l);
+    const half2 h3 = __floats2half2_rn(o[6] * inv_l, o[7] * inv_l);
+    const size_t row = static_cast<size_t>(batch_idx) * seq + q_row0 + r;
+    *reinterpret_cast<uint4*>(out + (row * heads + head_idx) * HEAD_DIM + d) =
+        make_uint4(*reinterpret_cast<const uint32_t*>(&h0),
+                   *reinterpret_cast<const uint32_t*>(&h1),
+                   *reinterpret_cast<const uint32_t*>(&h2),
+                   *reinterpret_cast<const uint32_t*>(&h3));
   }
-  (void)heads;
 }
 
 __global__ __launch_bounds__(128, 4) void dense_flash_sdpa_generic_sm75_kernel(
     const half* __restrict__ q, const half* __restrict__ k,
     const half* __restrict__ v, half* __restrict__ out, int32_t seq,
-    int32_t dim, bool causal, float scale) {
+    int32_t heads, int32_t dim, bool causal, float scale) {
   const int32_t r = static_cast<int32_t>(blockIdx.x);
   const int32_t bh = static_cast<int32_t>(blockIdx.y);
   if (r >= seq) return;
@@ -252,9 +264,10 @@ __global__ __launch_bounds__(128, 4) void dense_flash_sdpa_generic_sm75_kernel(
     __syncthreads();
   }
   const float inv_l = (l_i > 0.0f) ? (1.0f / l_i) : 0.0f;
-  for (int d = tid; d < dim; d += 128) {
-    out[base + static_cast<size_t>(r) * dim + d] = __float2half(s_o[d] * inv_l);
-  }
+  const int32_t batch_idx = bh / heads;
+  const size_t row = static_cast<size_t>(batch_idx) * seq + r;
+  half* op = out + (row * heads + (bh - batch_idx * heads)) * dim;
+  for (int d = tid; d < dim; d += 128) op[d] = __float2half(s_o[d] * inv_l);
 }
 
 }  // namespace
@@ -296,7 +309,7 @@ OnecatStatus launch_dense_flash_sdpa(const __half* q, const __half* k,
   if (smem + 64u > kSm75MaxSharedBytes) return ONECAT_ERR_UNSUPPORTED;
   const dim3 grid(static_cast<unsigned>(seq), static_cast<unsigned>(bh));
   dense_flash_sdpa_generic_sm75_kernel<<<grid, 128, smem, cu>>>(
-      q, k, v, out, seq, dim, causal, scale);
+      q, k, v, out, seq, heads, dim, causal, scale);
   return check_kernel_launch("dense_flash_sdpa_generic_sm75");
 }
 

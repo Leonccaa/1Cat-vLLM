@@ -639,8 +639,9 @@ extern "C" OnecatStatus onecat_gdp_forward(OnecatSession sess,
   }
   if (desc->num_seqs == 0 || desc->num_tokens == 0) return ONECAT_OK;
   if (!desc->qkv_raw || !desc->conv_weight || !desc->a_log ||
-      !desc->conv_state || !desc->ssm_state || !desc->state_slots ||
-      !desc->query_start_loc || !desc->qkv_conv_scratch || !desc->output) {
+      !desc->ssm_state || !desc->state_slots || !desc->query_start_loc ||
+      !desc->qkv_conv_scratch || !desc->output ||
+      (desc->conv_kernel > 1 && !desc->conv_state)) {
     onecat::detail::set_last_error("onecat_gdp_forward: null pointer");
     return ONECAT_ERR_INVALID_ARG;
   }

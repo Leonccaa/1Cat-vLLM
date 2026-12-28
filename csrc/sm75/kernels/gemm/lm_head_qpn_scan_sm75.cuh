@@ -79,6 +79,35 @@ static __device__ __forceinline__ float lm_dot16_i8_scaled_h2(
   return sum;
 }
 
+// Merges the columns of one 32-column tile (one per lane) into the warp's list
+// of the best columns (value descending, ties to the lower id). The list stays
+// in registers, lane j holding slot j; cand_k <= 32 slots are read.
+static __device__ __forceinline__ void lm_insert_tile(float v, int32_t id,
+                                                     float& best_v,
+                                                     int32_t& best_i,
+                                                     int cand_k) {
+  const int lane = static_cast<int>(threadIdx.x) & 31;
+  uint32_t pending = __ballot_sync(
+      0xffffffffu, v > __shfl_sync(0xffffffffu, best_v, cand_k - 1));
+  while (pending != 0u) {
+    const int src = __ffs(pending) - 1;
+    const float bv = __shfl_sync(0xffffffffu, v, src);
+    const int32_t bi = __shfl_sync(0xffffffffu, id, src);
+    const float up_v = __shfl_up_sync(0xffffffffu, best_v, 1);
+    const int32_t up_i = __shfl_up_sync(0xffffffffu, best_i, 1);
+    if (bv > best_v || (bv == best_v && bi < best_i)) {
+      const bool shift =
+          lane > 0 && (bv > up_v || (bv == up_v && bi < up_i));
+      best_v = shift ? up_v : bv;
+      best_i = shift ? up_i : bi;
+    }
+    // Drop the columns that no longer beat the last slot read.
+    pending &= pending - 1u;
+    pending &= __ballot_sync(
+        0xffffffffu, v > __shfl_sync(0xffffffffu, best_v, cand_k - 1));
+  }
+}
+
 template <bool IS_INT4>
 __global__ __launch_bounds__(256, IS_INT4 ? 3 : 2)
 void lm_head_qpn_scan_sm75_kernel(
@@ -89,8 +118,6 @@ void lm_head_qpn_scan_sm75_kernel(
   constexpr int kWarps = 8;
   constexpr int kSubG = IS_INT4 ? 4 : 8;
   __shared__ float s_acc[kWarps][32];
-  __shared__ float s_best_v[kMaxTopKCert];
-  __shared__ int32_t s_best_i[kMaxTopKCert];
 
   const int cta = static_cast<int>(blockIdx.x);
   const int mi = static_cast<int>(blockIdx.y);
@@ -103,10 +130,8 @@ void lm_head_qpn_scan_sm75_kernel(
   const uint4* a_row =
       reinterpret_cast<const uint4*>(input + static_cast<size_t>(mi) * k);
 
-  if (threadIdx.x < cand_k) {
-    s_best_v[threadIdx.x] = -1e30f;
-    s_best_i[threadIdx.x] = 0x7fffffff;
-  }
+  float best_v = -1e30f;
+  int32_t best_i = 0x7fffffff;
   __syncthreads();
 
   for (int tile = cta; tile < n_tiles; tile += kLmCtasSm75) {
@@ -150,45 +175,15 @@ void lm_head_qpn_scan_sm75_kernel(
                            (s_acc[6][lane] + s_acc[7][lane])))
                        : -1e30f;
       int32_t id = col_ok ? col : 0x7fffffff;
-      const float thresh = s_best_v[cand_k - 1];
-      if (__any_sync(0xffffffffu, v > thresh)) {
-        const int take = (cand_k < 4) ? cand_k : 4;
-        for (int t = 0; t < take; ++t) {
-          float bv = v;
-          int32_t bi = id;
-#pragma unroll
-          for (int off = 16; off > 0; off >>= 1) {
-            const float ov = __shfl_xor_sync(0xffffffffu, bv, off);
-            const int32_t oi = __shfl_xor_sync(0xffffffffu, bi, off);
-            if (ov > bv || (ov == bv && oi < bi)) {
-              bv = ov;
-              bi = oi;
-            }
-          }
-          if (bv <= s_best_v[cand_k - 1]) break;
-          if (lane == 0) {
-            int pos = cand_k - 1;
-            while (pos > 0 &&
-                   (bv > s_best_v[pos - 1] ||
-                    (bv == s_best_v[pos - 1] && bi < s_best_i[pos - 1]))) {
-              s_best_v[pos] = s_best_v[pos - 1];
-              s_best_i[pos] = s_best_i[pos - 1];
-              --pos;
-            }
-            s_best_v[pos] = bv;
-            s_best_i[pos] = bi;
-          }
-          if (id == bi) v = -1e30f;
-        }
-      }
+      lm_insert_tile(v, id, best_v, best_i, cand_k);
     }
     __syncthreads();
   }
   if (threadIdx.x < cand_k) {
     const size_t base =
         (static_cast<size_t>(mi) * kLmCtasSm75 + cta) * cand_k + threadIdx.x;
-    cta_vals[base] = s_best_v[threadIdx.x];
-    cta_ids[base] = s_best_i[threadIdx.x];
+    cta_vals[base] = best_v;
+    cta_ids[base] = best_i;
   }
 }
 
@@ -201,8 +196,6 @@ __global__ __launch_bounds__(256, 2) void lm_head_qpn_scan_tc8_sm75_kernel(
   constexpr int kWarps = 8;
   constexpr int kSubG = IS_INT4 ? 4 : 8;
   __shared__ float s_red[kWarps][8][32];
-  __shared__ float s_best_v[8][kMaxTopKCert];
-  __shared__ int32_t s_best_i[8][kMaxTopKCert];
 
   const int cta = static_cast<int>(blockIdx.x);
   const int tid = static_cast<int>(threadIdx.x);
@@ -217,12 +210,8 @@ __global__ __launch_bounds__(256, 2) void lm_head_qpn_scan_tc8_sm75_kernel(
   const half* a_r0 =
       input + static_cast<size_t>(m_off + (r0_ok ? g_id : 0)) * k;
 
-  if (warp < m_chunk) {
-    for (int j = lane; j < cand_k; j += 32) {
-      s_best_v[warp][j] = -1e30f;
-      s_best_i[warp][j] = 0x7fffffff;
-    }
-  }
+  float best_v = -1e30f;
+  int32_t best_i = 0x7fffffff;
   __syncthreads();
 
   for (int tile = cta; tile < n_tiles; tile += kLmCtasSm75) {
@@ -317,49 +306,16 @@ __global__ __launch_bounds__(256, 2) void lm_head_qpn_scan_tc8_sm75_kernel(
                            (s_red[6][warp][lane] + s_red[7][warp][lane])))
                        : -1e30f;
       int32_t id = col_ok ? col_idx : 0x7fffffff;
-      const float thresh = s_best_v[warp][cand_k - 1];
-      if (__any_sync(0xffffffffu, v > thresh)) {
-        const int take = (cand_k < 4) ? cand_k : 4;
-        for (int tt = 0; tt < take; ++tt) {
-          float bv = v;
-          int32_t bi = id;
-#pragma unroll
-          for (int off = 16; off > 0; off >>= 1) {
-            const float ov = __shfl_xor_sync(0xffffffffu, bv, off);
-            const int32_t oi = __shfl_xor_sync(0xffffffffu, bi, off);
-            if (ov > bv || (ov == bv && oi < bi)) {
-              bv = ov;
-              bi = oi;
-            }
-          }
-          if (bv <= s_best_v[warp][cand_k - 1]) break;
-          if (lane == 0) {
-            int pos = cand_k - 1;
-            while (pos > 0 &&
-                   (bv > s_best_v[warp][pos - 1] ||
-                    (bv == s_best_v[warp][pos - 1] &&
-                     bi < s_best_i[warp][pos - 1]))) {
-              s_best_v[warp][pos] = s_best_v[warp][pos - 1];
-              s_best_i[warp][pos] = s_best_i[warp][pos - 1];
-              --pos;
-            }
-            s_best_v[warp][pos] = bv;
-            s_best_i[warp][pos] = bi;
-          }
-          if (id == bi) v = -1e30f;
-        }
-      }
+      lm_insert_tile(v, id, best_v, best_i, cand_k);
     }
     __syncthreads();
   }
 
-  if (warp < m_chunk) {
-    for (int j = lane; j < cand_k; j += 32) {
-      const size_t base =
-          (static_cast<size_t>(m_off + warp) * kLmCtasSm75 + cta) * cand_k + j;
-      cta_vals[base] = s_best_v[warp][j];
-      cta_ids[base] = s_best_i[warp][j];
-    }
+  if (warp < m_chunk && lane < cand_k) {
+    const size_t base =
+        (static_cast<size_t>(m_off + warp) * kLmCtasSm75 + cta) * cand_k + lane;
+    cta_vals[base] = best_v;
+    cta_ids[base] = best_i;
   }
 }
 

@@ -9,11 +9,135 @@
 #include "kernels/common/sm75_mma.cuh"
 #include "runtime/internal.hpp"
 
+#include <algorithm>
+#include <climits>
+#include <cmath>
 #include <cstdint>
 
 namespace {
 
 using onecat::sm75::check_kernel_launch;
+using onecat::sm75::warp_reduce_sum;
+
+// Workspace of the multi-step transition: the fed-back tokens, then one
+// (score, id) pair per sequence and scan CTA.
+constexpr int32_t kMkMaxCtas = 120;
+constexpr int32_t kMkMaxSeqs = 16;
+constexpr int32_t kMkHeaderInts = 32;
+constexpr size_t kMkStateMinBytes =
+    (kMkHeaderInts + 2 * static_cast<size_t>(kMkMaxSeqs) * kMkMaxCtas) *
+    sizeof(int32_t);
+
+__device__ __forceinline__ bool mk_better(float v, int32_t id, float best_v,
+                                          int32_t best_id) {
+  return v > best_v || (v == best_v && id < best_id);
+}
+
+// One transition step of all sequences: each CTA scans a slice of the local
+// vocabulary (16 warps, one row per warp) and keeps its best token per sequence.
+__global__ __launch_bounds__(512, 2) void v41_markov_scan_sm75_kernel(
+    const half* __restrict__ base_logits, const half* __restrict__ embed,
+    const uint16_t* __restrict__ head_bf16, const int32_t* __restrict__ tokens,
+    float* __restrict__ ws_val, int32_t* __restrict__ ws_idx, int32_t num_seqs,
+    int32_t block_size, int32_t step, int32_t local_vocab, int32_t full_vocab,
+    int32_t vocab_start, int32_t rank_dim) {
+  constexpr int kWarps = 16;
+  __shared__ float s_val[kWarps][kMkMaxSeqs];
+  __shared__ int32_t s_id[kWarps][kMkMaxSeqs];
+  __shared__ int32_t s_tok[kMkMaxSeqs];
+
+  const int32_t cta = static_cast<int32_t>(blockIdx.x);
+  const int32_t tid = static_cast<int32_t>(threadIdx.x);
+  const int32_t warp = tid >> 5;
+  const int32_t lane = tid & 31;
+  const int32_t v0 = static_cast<int32_t>(
+      static_cast<int64_t>(cta) * local_vocab / gridDim.x);
+  const int32_t v1 = static_cast<int32_t>(
+      static_cast<int64_t>(cta + 1) * local_vocab / gridDim.x);
+
+  if (tid < num_seqs) {
+    const int32_t tok = __ldg(tokens + tid);
+    s_tok[tid] = (tok < 0 || tok >= full_vocab) ? 0 : tok;
+  }
+  __syncthreads();
+
+  for (int32_t r = 0; r < num_seqs; ++r) {
+    const half* emb_row = embed + static_cast<size_t>(s_tok[r]) * rank_dim;
+    const half* logits =
+        base_logits +
+        (static_cast<size_t>(r) * block_size + step) * local_vocab;
+    float best_v = -INFINITY;
+    int32_t best_id = INT_MAX;
+    for (int32_t v = v0 + warp; v < v1; v += kWarps) {
+      const uint16_t* w_row = head_bf16 + static_cast<size_t>(v) * rank_dim;
+      float dot = 0.0f;
+      for (int32_t d = lane; d < rank_dim; d += 32) {
+        const float w =
+            __uint_as_float(static_cast<uint32_t>(__ldg(w_row + d)) << 16);
+        dot = fmaf(w, __half2float(__ldg(emb_row + d)), dot);
+      }
+      dot = warp_reduce_sum(dot);
+      if (lane == 0) {
+        const float score = __half2float(__ldg(logits + v)) + dot;
+        if (mk_better(score, vocab_start + v, best_v, best_id)) {
+          best_v = score;
+          best_id = vocab_start + v;
+        }
+      }
+    }
+    if (lane == 0) {
+      s_val[warp][r] = best_v;
+      s_id[warp][r] = best_id;
+    }
+  }
+  __syncthreads();
+
+  if (tid < num_seqs) {
+    float best_v = -INFINITY;
+    int32_t best_id = INT_MAX;
+    for (int32_t w = 0; w < kWarps; ++w) {
+      if (mk_better(s_val[w][tid], s_id[w][tid], best_v, best_id)) {
+        best_v = s_val[w][tid];
+        best_id = s_id[w][tid];
+      }
+    }
+    ws_val[tid * kMkMaxCtas + cta] = best_v;
+    ws_idx[tid * kMkMaxCtas + cta] = best_id;
+  }
+}
+
+// One warp per sequence: best of the scan CTAs -> draft token and next input.
+__global__ __launch_bounds__(32) void v41_markov_pick_sm75_kernel(
+    const float* __restrict__ ws_val, const int32_t* __restrict__ ws_idx,
+    int32_t* __restrict__ tokens, int32_t* __restrict__ draft_out,
+    int32_t num_ctas, int32_t block_size, int32_t step, int32_t full_vocab) {
+  const int32_t r = static_cast<int32_t>(blockIdx.x);
+  const int32_t lane = static_cast<int32_t>(threadIdx.x);
+  float best_v = -INFINITY;
+  int32_t best_id = INT_MAX;
+  for (int32_t c = lane; c < num_ctas; c += 32) {
+    const float v = ws_val[r * kMkMaxCtas + c];
+    const int32_t id = ws_idx[r * kMkMaxCtas + c];
+    if (mk_better(v, id, best_v, best_id)) {
+      best_v = v;
+      best_id = id;
+    }
+  }
+#pragma unroll
+  for (int off = 16; off > 0; off >>= 1) {
+    const float ov = __shfl_xor_sync(0xffffffffu, best_v, off);
+    const int32_t oi = __shfl_xor_sync(0xffffffffu, best_id, off);
+    if (mk_better(ov, oi, best_v, best_id)) {
+      best_v = ov;
+      best_id = oi;
+    }
+  }
+  if (lane == 0) {
+    const int32_t winner = (best_id == INT_MAX) ? 0 : best_id;
+    draft_out[r * block_size + step] = winner;
+    tokens[r] = (winner < 0 || winner >= full_vocab) ? 0 : winner;
+  }
+}
 
 __global__ __launch_bounds__(32, 4) void spec_greedy_pack_draft_meta_sm75_kernel(
     const int32_t* __restrict__ verify_tokens,
@@ -89,19 +213,42 @@ extern "C" OnecatStatus onecat_spec_markov_multi_step_bf16(
         "onecat_spec_markov_multi_step_bf16: TP4/8 P2P-LL multi-step only");
     return ONECAT_ERR_UNSUPPORTED;
   }
-  onecat::detail::ScopedDevice dg(onecat::detail::unwrap_stream_device(stream));
+  if (!desc->base_logits_fp16 || !desc->markov_embed_fp16 ||
+      !desc->markov_head_bf16 || !desc->prev_or_anchor_tokens ||
+      !desc->draft_out || !desc->workspace ||
+      desc->workspace_bytes < kMkStateMinBytes ||
+      desc->num_seqs > kMkMaxSeqs || desc->block_size <= 0 ||
+      desc->local_vocab <= 0 || desc->full_vocab <= 0) {
+    onecat::detail::set_last_error(
+        "onecat_spec_markov_multi_step_bf16: invalid args");
+    return ONECAT_ERR_INVALID_ARG;
+  }
+  const int dev = onecat::detail::unwrap_stream_device(stream);
+  onecat::detail::ScopedDevice dg(dev);
   if (dg.err != cudaSuccess) {
     return onecat::detail::check_cuda(dg.err, "spec_markov_multi_step_bf16");
   }
-  // TP1 fallback: run step-by-step using portable core local_argmax + pick_global
-  const int32_t steps = (desc->block_size > 1) ? (desc->block_size - 1) : 1;
-  for (int32_t s = 0; s < steps; ++s) {
-    OnecatSpecMarkovDesc sd = *desc;
-    sd.step = s;
-    OnecatStatus st = onecat_spec_markov_step_local_argmax_bf16(&sd, stream);
-    if (st != ONECAT_OK) return st;
-    st = onecat_spec_markov_pick_global_argmax(&sd, stream);
-    if (st != ONECAT_OK) return st;
+  const int32_t num_ctas = std::min<int32_t>(
+      onecat::sm75::device_sm_count_cached(dev), kMkMaxCtas);
+  const int32_t rank_dim = (desc->rank_dim > 0) ? desc->rank_dim : 256;
+  int32_t* ws = static_cast<int32_t*>(desc->workspace);
+  int32_t* fed_back = ws;
+  float* ws_val = reinterpret_cast<float*>(ws + kMkHeaderInts);
+  int32_t* ws_idx = ws + kMkHeaderInts + kMkMaxSeqs * kMkMaxCtas;
+  cudaStream_t cu_stream = onecat::detail::unwrap_stream(stream);
+  // Step 0 reads the caller's anchors, later steps the tokens fed back through
+  // the workspace; the caller's buffer is not written.
+  for (int32_t step = 0; step < desc->block_size; ++step) {
+    v41_markov_scan_sm75_kernel<<<num_ctas, 512, 0, cu_stream>>>(
+        static_cast<const half*>(desc->base_logits_fp16),
+        static_cast<const half*>(desc->markov_embed_fp16),
+        static_cast<const uint16_t*>(desc->markov_head_bf16),
+        step == 0 ? desc->prev_or_anchor_tokens : fed_back, ws_val, ws_idx,
+        desc->num_seqs, desc->block_size, step, desc->local_vocab,
+        desc->full_vocab, desc->vocab_start, rank_dim);
+    v41_markov_pick_sm75_kernel<<<desc->num_seqs, 32, 0, cu_stream>>>(
+        ws_val, ws_idx, fed_back, desc->draft_out, num_ctas, desc->block_size,
+        step, desc->full_vocab);
   }
-  return ONECAT_OK;
+  return check_kernel_launch("spec_markov_multi_step_sm75");
 }
