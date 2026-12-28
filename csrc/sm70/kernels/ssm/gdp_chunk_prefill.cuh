@@ -627,17 +627,25 @@ __global__ __launch_bounds__(128, 2) void gdp_chunk_wy_prep_kernel(
 
 // ============================================================================
 // Stage 2: HMMA884 Chunk-Recurrent State Update & Output Readout (BV = 8)
-// Grid = (num_v_heads * 8, num_seqs), Block = 128 threads (4 warps).
-// Holds S[8, 128] entirely in registers (8 FP32 regs/thread, 1 8x8 tile/quad).
+// Grid = (num_v_heads * 8, num_seqs), Block = 256 threads (8 warps).
+// Warps 0..3 hold S[8, 128] in registers (8 FP32 regs/thread, 1 8x8 tile/quad).
 // Dynamic per-chunk FP16 scaling of both S_0 and V_new prevents underflow and
-// overflow. SMEM = 25.8 KiB (3 CTAs/SM w/ MaxShared), regs <= 80, lmem == 0B.
+// overflow. A chunk depends on the one before it, so a prompt is one chain of
+// short steps and only their latency counts:
+//   - each warp has one 8x8 tile of a step: 6 of W @ S^T and 2 of Q_exp @ S^T,
+//     then 4 of V_new^T @ K_rev beside 2 of M_qk @ V_new;
+//   - warps 4..7 write the output while warps 0..3 go on with the next chunk;
+//   - the inputs of the next chunk are on their way in registers meanwhile.
+//   They
+//     are asked for at the top of the loop and used in the same pass of it: the
+//     compiler waits for all loads at the end of a pass.
+// SMEM = 42.1 KiB (2 CTAs/SM w/ MaxShared), regs <= 128, lmem == 0B.
 // ============================================================================
 
 struct __align__(16) GdpRecurrentSmem {
-  union {
-    __half s_w[48][136];    // 13,056 B (loaded before GEMM #1)
-    __half s_krev[48][136]; // 13,056 B (loaded before GEMM #4)
-  } wk;
+  __half s_w[48][136];      // 13,056 B (free for the next chunk after GEMM #1)
+  __half s_krev[48][160];   // 15,360 B (free for the next chunk after GEMM #2;
+                            //  stride 320 B = 0 extra bank conflicts on uint2)
   __half s_qexp[16][136];   //  4,352 B
   __half s_s[8][136];       //  2,176 B (scaled S_fp16)
   __half s_mqk[16][56];     //  1,792 B
@@ -646,11 +654,12 @@ struct __align__(16) GdpRecurrentSmem {
   __half s_vnew[48][16];    //  1,536 B (stride 16 = 0 bank conflicts on uint2)
   float s_o_inter[16][8];   //    512 B
   float s_o_intra[16][8];   //    512 B
-  float s_max[4];           //     16 B -> Total = 26,256 B (~25.6 KiB)
+  float s_max[8];           //     32 B -> Total = 41,632 B (~40.7 KiB)
 };
-static_assert(sizeof(GdpRecurrentSmem) <= 32768u, "GdpRecurrentSmem <= 32 KiB");
+static_assert(sizeof(GdpRecurrentSmem) <= 48u * 1024u,
+              "two GdpRecurrentSmem fit the 96 KiB of an SM");
 
-__global__ __launch_bounds__(128, 2) void gdp_chunk_recurrent_kernel(
+__global__ __launch_bounds__(256, 2) void gdp_chunk_recurrent_kernel(
     const __half* __restrict__ w_buf, const __half* __restrict__ u_buf,
     const __half* __restrict__ k_rev_buf, const __half* __restrict__ q_exp_buf,
     const __half* __restrict__ m_qk_buf, const float* __restrict__ g_end_buf,
@@ -685,7 +694,7 @@ __global__ __launch_bounds__(128, 2) void gdp_chunk_recurrent_kernel(
     if (c_base == 0) {
       const int32_t v_loc = tid & 7;
       const int32_t t_step = tid >> 3;
-      for (int32_t t = bos + t_step; t < eos; t += 16) {
+      for (int32_t t = bos + t_step; t < eos; t += 32) {
         const int64_t tok = static_cast<int64_t>(t);
         if (o_f32_scratch != nullptr) {
           o_f32_scratch[tok * out_dim + static_cast<int64_t>(vh) * 64 +
@@ -709,7 +718,8 @@ __global__ __launch_bounds__(128, 2) void gdp_chunk_recurrent_kernel(
   const int32_t vk = lane & 3;
   const int32_t am = (lane & 16) ? 4 : 0;
   const int32_t bn = am;
-  const int32_t k_base = warp * 32 + quad * 8;
+  const bool holds_s = warp < 4;
+  const int32_t k_base = (warp & 3) * 32 + quad * 8;
   const int32_t sk_col = k_base + c_loc;
 
   float* st_tile =
@@ -718,7 +728,8 @@ __global__ __launch_bounds__(128, 2) void gdp_chunk_recurrent_kernel(
 
   // Load initial state S[v_base..v_base+7, 0..127] directly into 8 regs/thread.
   GdpMma8x8 s;
-  {
+  s.zero();
+  if (holds_s) {
     const float* sr0 = st_tile + static_cast<int64_t>(r_e) * 128 + sk_col;
     const float* sr2 = st_tile + static_cast<int64_t>(r_o) * 128 + sk_col;
     const float2 a01 = *reinterpret_cast<const float2*>(sr0 + 0);
@@ -736,47 +747,87 @@ __global__ __launch_bounds__(128, 2) void gdp_chunk_recurrent_kernel(
   const int64_t base_slot =
       (static_cast<int64_t>(seq) * num_v_heads + vh) * group_chunks;
 
+  // The inputs of one chunk: W, Q_exp and U go into shared memory after the
+  // last use of the chunk before in GEMM #1, K_rev and M_qk after theirs in
+  // GEMM #2. A thread has 8 words of 16 bytes: words tid + i * 256 of the
+  // [rows, 128] matrices, and one of U (tid < 48) or M_qk (128..223).
+  uint4 in_w0, in_w1, in_w2, in_k0, in_k1, in_k2, in_q, in_um;
+  float in_g = 0.0f;
+  const int32_t sr = tid >> 4;
+  const int32_t sc8 = (tid & 15) << 3;
+  const bool has_u = tid < 48;
+  const int32_t m_word = tid - 128;
+  const bool has_m = m_word >= 0 && m_word < 96;
+  const int32_t mr = m_word / 6;
+  const int32_t mc8 = (m_word - mr * 6) * 8;
+  auto load_chunk = [&](int32_t c_idx) {
+    const int64_t chunk_slot = base_slot + c_idx;
+    const uint4* w =
+        reinterpret_cast<const uint4*>(w_buf + chunk_slot * (48LL * 128LL)) +
+        tid;
+    const uint4* k = reinterpret_cast<const uint4*>(
+                         k_rev_buf + chunk_slot * (48LL * 128LL)) +
+                     tid;
+    const uint4* q = reinterpret_cast<const uint4*>(
+                         q_exp_buf + chunk_slot * (16LL * 128LL)) +
+                     tid;
+    const uint4* u = reinterpret_cast<const uint4*>(
+        u_buf + chunk_slot * (48LL * 64LL) + tid * 64 + v_base);
+    const uint4* m = reinterpret_cast<const uint4*>(
+        m_qk_buf + chunk_slot * (16LL * 48LL) + mr * 48 + mc8);
+    in_w0 = __ldg(w);
+    in_w1 = __ldg(w + 256);
+    in_w2 = __ldg(w + 512);
+    in_q = __ldg(q);
+    if (has_u || has_m) in_um = __ldg(has_u ? u : m);
+    in_k0 = __ldg(k);
+    in_k1 = __ldg(k + 256);
+    in_k2 = __ldg(k + 512);
+    in_g = __ldg(g_end_buf + chunk_slot);
+  };
+  auto put = [](__half* at, uint4 v) { *reinterpret_cast<uint4*>(at) = v; };
+  auto put_wqu = [&]() {
+    put(&sm.s_w[sr][sc8], in_w0);
+    put(&sm.s_w[sr + 16][sc8], in_w1);
+    put(&sm.s_w[sr + 32][sc8], in_w2);
+    put(&sm.s_qexp[sr][sc8], in_q);
+    if (has_u) put(&sm.s_u[tid][0], in_um);
+  };
+  auto put_km = [&]() {
+    put(&sm.s_krev[sr][sc8], in_k0);
+    put(&sm.s_krev[sr + 16][sc8], in_k1);
+    put(&sm.s_krev[sr + 32][sc8], in_k2);
+    if (has_m) put(&sm.s_mqk[mr][mc8], in_um);
+  };
+  load_chunk(0);
+  put_wqu();
+  put_km();
+  float g_end = in_g;
+
+  // An 8x8 tile of the FP32 accumulators, by the first quad of a warp.
+  auto store_tile = [&](float(*to)[8], const GdpMma8x8& acc, float scale) {
+    to[r_e][c_loc + 0] = acc.v0 * scale;
+    to[r_e][c_loc + 1] = acc.v1 * scale;
+    to[r_o][c_loc + 0] = acc.v2 * scale;
+    to[r_o][c_loc + 1] = acc.v3 * scale;
+    to[r_e][c_loc + 4] = acc.v4 * scale;
+    to[r_e][c_loc + 5] = acc.v5 * scale;
+    to[r_o][c_loc + 4] = acc.v6 * scale;
+    to[r_o][c_loc + 5] = acc.v7 * scale;
+  };
+
   for (int32_t c_idx = 0; c_idx < n_chunks; ++c_idx) {
     const int32_t chunk_off = (c_base + c_idx) * 16;
     const int32_t chunk_len = min(16, seq_len - chunk_off);
-    const int64_t chunk_slot = base_slot + c_idx;
+    // Behind the last chunk this is the last one again, which changes nothing.
+    load_chunk(min(c_idx + 1, n_chunks - 1));
 
-    const __half* w_chunk = w_buf + chunk_slot * (48LL * 128LL);
-    const __half* u_chunk = u_buf + chunk_slot * (48LL * 64LL);
-    const __half* krev_chunk = k_rev_buf + chunk_slot * (48LL * 128LL);
-    const __half* qexp_chunk = q_exp_buf + chunk_slot * (16LL * 128LL);
-    const __half* mqk_chunk = m_qk_buf + chunk_slot * (16LL * 48LL);
-    const float g_end = __ldg(g_end_buf + chunk_slot);
-
-    // 1. Overlap S_0 max-reduction with U, M_qk, W, and Q_exp HBM loads so
-    //    16 KiB global-memory latency hides behind the warp reduction.
-    const float w_smax = gdp_warp_reduce_max(s.max_abs());
-    if (lane == 0) sm.s_max[warp] = w_smax;
-    if (tid < 48) {
-      *reinterpret_cast<uint4*>(&sm.s_u[tid][0]) =
-          __ldg(reinterpret_cast<const uint4*>(u_chunk + tid * 64 + v_base));
-    }
-    if (tid < 96) {
-      const int32_t mr = tid / 6;
-      const int32_t mc8 = (tid - mr * 6) * 8;
-      *reinterpret_cast<uint4*>(&sm.s_mqk[mr][mc8]) =
-          __ldg(reinterpret_cast<const uint4*>(mqk_chunk + mr * 48 + mc8));
-    }
-#pragma unroll
-    for (int32_t i = 0; i < 6; ++i) {
-      const int32_t idx = tid + i * 128;
-      const int32_t r = idx >> 4;
-      const int32_t c8 = (idx & 15) << 3;
-      *reinterpret_cast<uint4*>(&sm.wk.s_w[r][c8]) =
-          __ldg(reinterpret_cast<const uint4*>(w_chunk + r * 128 + c8));
-    }
-#pragma unroll
-    for (int32_t i = 0; i < 2; ++i) {
-      const int32_t idx = tid + i * 128;
-      const int32_t r = idx >> 4;
-      const int32_t c8 = (idx & 15) << 3;
-      *reinterpret_cast<uint4*>(&sm.s_qexp[r][c8]) =
-          __ldg(reinterpret_cast<const uint4*>(qexp_chunk + r * 128 + c8));
+    // 1. The scale of S_0. The barrier also ends the stores of this chunk's
+    // inputs.
+    //    With an S_0 of zeros the scales are zero, and so are its products.
+    if (holds_s) {
+      const float w_smax = gdp_warp_reduce_max(s.max_abs());
+      if (lane == 0) sm.s_max[warp] = w_smax;
     }
     __syncthreads();
 
@@ -786,7 +837,7 @@ __global__ __launch_bounds__(128, 2) void gdp_chunk_recurrent_kernel(
     const float sc_s = has_s ? (s_max * (1.0f / 64.0f)) : 0.0f;
     const float inv_sc_s = has_s ? (64.0f / s_max) : 0.0f;
 
-    if (has_s) {
+    if (holds_s) {
       *reinterpret_cast<half2*>(&sm.s_s[r_e][sk_col + 0]) =
           gdp_clamp_f2h2(s.v0 * inv_sc_s, s.v1 * inv_sc_s);
       *reinterpret_cast<half2*>(&sm.s_s[r_o][sk_col + 0]) =
@@ -795,107 +846,65 @@ __global__ __launch_bounds__(128, 2) void gdp_chunk_recurrent_kernel(
           gdp_clamp_f2h2(s.v4 * inv_sc_s, s.v5 * inv_sc_s);
       *reinterpret_cast<half2*>(&sm.s_s[r_o][sk_col + 4]) =
           gdp_clamp_f2h2(s.v6 * inv_sc_s, s.v7 * inv_sc_s);
-      __syncthreads();
+    }
+    __syncthreads();
 
-      // 2. Compute V_new[48, 8] = U - sc_s * (W @ S^T) AND overlap O_inter
-      //    (warps 2..3) with V_new tiles 4..5 (warps 0..1) -> zero idle warps!
-      auto run_ws_tile = [&](int32_t mt) {
-        GdpMma8x8 acc;
-        acc.zero();
-        const int32_t k0 = quad * 32;
+    // 2. GEMM #1: V_new[48, 8] = U - sc_s * (W @ S^T) by warps 0..5, a tile
+    //    of 8 rows each, and O_inter[16, 8] = Q_exp @ S^T by warps 6..7.
+    const bool is_v = warp < 6;
+    const __half(*rows)[136] =
+        is_v ? sm.s_w + warp * 8 : sm.s_qexp + (warp - 6) * 8;
+    GdpMma8x8 acc;
+    acc.zero();
+    const int32_t k0 = quad * 32;
 #pragma unroll
-        for (int32_t dk = 0; dk < 32; dk += 8) {
-          const uint4 wa = *reinterpret_cast<const uint4*>(
-              &sm.wk.s_w[mt * 8 + mma_row][k0 + dk]);
-          const uint4 sb =
-              *reinterpret_cast<const uint4*>(&sm.s_s[mma_row][k0 + dk]);
-          acc.mma_rc(wa.x, wa.y, sb.x, sb.y);
-          acc.mma_rc(wa.z, wa.w, sb.z, sb.w);
-        }
-        acc.reduce_quads();
-        if (quad == 0) {
-          const int32_t rr0 = mt * 8 + r_e;
-          const int32_t rr2 = mt * 8 + r_o;
-          const float2 u01 = __half22float2(
-              *reinterpret_cast<const half2*>(&sm.s_u[rr0][c_loc + 0]));
-          const float2 u23 = __half22float2(
-              *reinterpret_cast<const half2*>(&sm.s_u[rr2][c_loc + 0]));
-          const float2 u45 = __half22float2(
-              *reinterpret_cast<const half2*>(&sm.s_u[rr0][c_loc + 4]));
-          const float2 u67 = __half22float2(
-              *reinterpret_cast<const half2*>(&sm.s_u[rr2][c_loc + 4]));
-          sm.s_vnew_f32[rr0][c_loc + 0] = fmaf(-sc_s, acc.v0, u01.x);
-          sm.s_vnew_f32[rr0][c_loc + 1] = fmaf(-sc_s, acc.v1, u01.y);
-          sm.s_vnew_f32[rr2][c_loc + 0] = fmaf(-sc_s, acc.v2, u23.x);
-          sm.s_vnew_f32[rr2][c_loc + 1] = fmaf(-sc_s, acc.v3, u23.y);
-          sm.s_vnew_f32[rr0][c_loc + 4] = fmaf(-sc_s, acc.v4, u45.x);
-          sm.s_vnew_f32[rr0][c_loc + 5] = fmaf(-sc_s, acc.v5, u45.y);
-          sm.s_vnew_f32[rr2][c_loc + 4] = fmaf(-sc_s, acc.v6, u67.x);
-          sm.s_vnew_f32[rr2][c_loc + 5] = fmaf(-sc_s, acc.v7, u67.y);
-        }
-      };
-      run_ws_tile(warp);
-      if (warp < 2) {
-        run_ws_tile(4 + warp);
+    for (int32_t dk = 0; dk < 32; dk += 8) {
+      const uint4 wa = *reinterpret_cast<const uint4*>(&rows[mma_row][k0 + dk]);
+      const uint4 sb =
+          *reinterpret_cast<const uint4*>(&sm.s_s[mma_row][k0 + dk]);
+      acc.mma_rc(wa.x, wa.y, sb.x, sb.y);
+      acc.mma_rc(wa.z, wa.w, sb.z, sb.w);
+    }
+    acc.reduce_quads();
+    if (quad == 0) {
+      if (is_v) {
+        const int32_t rr0 = warp * 8 + r_e;
+        const int32_t rr2 = warp * 8 + r_o;
+        const float2 u01 = __half22float2(
+            *reinterpret_cast<const half2*>(&sm.s_u[rr0][c_loc + 0]));
+        const float2 u23 = __half22float2(
+            *reinterpret_cast<const half2*>(&sm.s_u[rr2][c_loc + 0]));
+        const float2 u45 = __half22float2(
+            *reinterpret_cast<const half2*>(&sm.s_u[rr0][c_loc + 4]));
+        const float2 u67 = __half22float2(
+            *reinterpret_cast<const half2*>(&sm.s_u[rr2][c_loc + 4]));
+        sm.s_vnew_f32[rr0][c_loc + 0] = fmaf(-sc_s, acc.v0, u01.x);
+        sm.s_vnew_f32[rr0][c_loc + 1] = fmaf(-sc_s, acc.v1, u01.y);
+        sm.s_vnew_f32[rr2][c_loc + 0] = fmaf(-sc_s, acc.v2, u23.x);
+        sm.s_vnew_f32[rr2][c_loc + 1] = fmaf(-sc_s, acc.v3, u23.y);
+        sm.s_vnew_f32[rr0][c_loc + 4] = fmaf(-sc_s, acc.v4, u45.x);
+        sm.s_vnew_f32[rr0][c_loc + 5] = fmaf(-sc_s, acc.v5, u45.y);
+        sm.s_vnew_f32[rr2][c_loc + 4] = fmaf(-sc_s, acc.v6, u67.x);
+        sm.s_vnew_f32[rr2][c_loc + 5] = fmaf(-sc_s, acc.v7, u67.y);
       } else {
-        const int32_t qt = warp - 2;
-        GdpMma8x8 acc;
-        acc.zero();
-        const int32_t k0 = quad * 32;
-#pragma unroll
-        for (int32_t dk = 0; dk < 32; dk += 8) {
-          const uint4 qa = *reinterpret_cast<const uint4*>(
-              &sm.s_qexp[qt * 8 + mma_row][k0 + dk]);
-          const uint4 sb =
-              *reinterpret_cast<const uint4*>(&sm.s_s[mma_row][k0 + dk]);
-          acc.mma_rc(qa.x, qa.y, sb.x, sb.y);
-          acc.mma_rc(qa.z, qa.w, sb.z, sb.w);
-        }
-        acc.reduce_quads();
-        if (quad == 0) {
-          const int32_t rr0 = qt * 8 + r_e;
-          const int32_t rr2 = qt * 8 + r_o;
-          sm.s_o_inter[rr0][c_loc + 0] = acc.v0 * sc_s;
-          sm.s_o_inter[rr0][c_loc + 1] = acc.v1 * sc_s;
-          sm.s_o_inter[rr2][c_loc + 0] = acc.v2 * sc_s;
-          sm.s_o_inter[rr2][c_loc + 1] = acc.v3 * sc_s;
-          sm.s_o_inter[rr0][c_loc + 4] = acc.v4 * sc_s;
-          sm.s_o_inter[rr0][c_loc + 5] = acc.v5 * sc_s;
-          sm.s_o_inter[rr2][c_loc + 4] = acc.v6 * sc_s;
-          sm.s_o_inter[rr2][c_loc + 5] = acc.v7 * sc_s;
-        }
+        store_tile(sm.s_o_inter + (warp - 6) * 8, acc, sc_s);
       }
-    } else {
-#pragma unroll
-      for (int32_t i = 0; i < 3; ++i) {
-        const int32_t idx = tid + i * 128;
-        const int32_t r = idx >> 3;
-        const int32_t c = idx & 7;
-        sm.s_vnew_f32[r][c] = __half2float(sm.s_u[r][c]);
-      }
-      sm.s_o_inter[tid >> 3][tid & 7] = 0.0f;
     }
-    __syncthreads();  // Completes s_vnew_f32, s_o_inter, and reads of sm.wk.s_w.
+    __syncthreads();  // Completes V_new, O_inter and the reads of W, Q_exp, U.
 
-    // 3. Load K_rev[48, 128] into sm.wk.s_krev + dynamic-scale V_new -> FP16.
-#pragma unroll
-    for (int32_t i = 0; i < 6; ++i) {
-      const int32_t idx = tid + i * 128;
-      const int32_t r = idx >> 4;
-      const int32_t c8 = (idx & 15) << 3;
-      *reinterpret_cast<uint4*>(&sm.wk.s_krev[r][c8]) =
-          __ldg(reinterpret_cast<const uint4*>(krev_chunk + r * 128 + c8));
-    }
+    // 3. The scale of V_new[48, 8], and the next chunk's W, Q_exp and U.
+    put_wqu();
+    const bool two = tid < 128;
     const float vn0 = sm.s_vnew_f32[tid >> 3][tid & 7];
-    const float vn1 = sm.s_vnew_f32[(tid + 128) >> 3][tid & 7];
-    const float vn2 = sm.s_vnew_f32[(tid + 256) >> 3][tid & 7];
-    const float w_vmax =
-        gdp_warp_reduce_max(fmaxf(fabsf(vn0), fmaxf(fabsf(vn1), fabsf(vn2))));
+    const float vn1 = two ? sm.s_vnew_f32[(tid >> 3) + 32][tid & 7] : 0.0f;
+    const float w_vmax = gdp_warp_reduce_max(fmaxf(fabsf(vn0), fabsf(vn1)));
     if (lane == 0) sm.s_max[warp] = w_vmax;
     __syncthreads();
 
-    const float v_max = fmaxf(fmaxf(sm.s_max[0], sm.s_max[1]),
-                              fmaxf(sm.s_max[2], sm.s_max[3]));
+    const float v_max = fmaxf(
+        fmaxf(fmaxf(sm.s_max[0], sm.s_max[1]), fmaxf(sm.s_max[2], sm.s_max[3])),
+        fmaxf(fmaxf(sm.s_max[4], sm.s_max[5]),
+              fmaxf(sm.s_max[6], sm.s_max[7])));
     const bool has_v = (v_max > 1e-30f);
     const float sc_v = has_v ? (v_max * (1.0f / 64.0f)) : 0.0f;
     const float inv_sc_v = has_v ? (64.0f / v_max) : 0.0f;
@@ -903,47 +912,14 @@ __global__ __launch_bounds__(128, 2) void gdp_chunk_recurrent_kernel(
       return __float2half_rn(
           fminf(fmaxf(v * inv_sc_v, -65504.0f), 65504.0f));
     };
-    sm.s_vnew[tid >> 3][tid & 7] = has_v ? to_vh(vn0) : __float2half_rn(0.0f);
-    sm.s_vnew[(tid + 128) >> 3][tid & 7] =
-        has_v ? to_vh(vn1) : __float2half_rn(0.0f);
-    sm.s_vnew[(tid + 256) >> 3][tid & 7] =
-        has_v ? to_vh(vn2) : __float2half_rn(0.0f);
+    sm.s_vnew[tid >> 3][tid & 7] = to_vh(vn0);
+    if (two) sm.s_vnew[(tid >> 3) + 32][tid & 7] = to_vh(vn1);
     __syncthreads();
 
-    // 4. Compute O_intra (warps 0..1) and update S[8, 128] across all 4 warps
-    //    via MMA_884_CR (O_inter is already complete from Step 2).
-    if (warp < 2) {
-      const int32_t qt = warp;
-      GdpMma8x8 acc;
-      acc.zero();
-      if (has_v) {
-        const int32_t m0 = quad * 12;
-#pragma unroll
-        for (int32_t dm = 0; dm < 12; dm += 4) {
-          const uint2 ma = *reinterpret_cast<const uint2*>(
-              &sm.s_mqk[qt * 8 + mma_row][m0 + dm]);
-          const uint2 vb =
-              *reinterpret_cast<const uint2*>(&sm.s_vnew[m0 + dm + vk][bn]);
-          acc.mma_rr(ma.x, ma.y, vb.x, vb.y);
-        }
-        acc.reduce_quads();
-      }
-      if (quad == 0) {
-        const int32_t rr0 = qt * 8 + r_e;
-        const int32_t rr2 = qt * 8 + r_o;
-        sm.s_o_intra[rr0][c_loc + 0] = acc.v0 * sc_v;
-        sm.s_o_intra[rr0][c_loc + 1] = acc.v1 * sc_v;
-        sm.s_o_intra[rr2][c_loc + 0] = acc.v2 * sc_v;
-        sm.s_o_intra[rr2][c_loc + 1] = acc.v3 * sc_v;
-        sm.s_o_intra[rr0][c_loc + 4] = acc.v4 * sc_v;
-        sm.s_o_intra[rr0][c_loc + 5] = acc.v5 * sc_v;
-        sm.s_o_intra[rr2][c_loc + 4] = acc.v6 * sc_v;
-        sm.s_o_intra[rr2][c_loc + 5] = acc.v7 * sc_v;
-      }
-    }
-
-    s.scale(g_end);
-    if (has_v) {
+    // 4. GEMM #2: S[8, 128] += V_new^T @ K_rev by warps 0..3 via MMA_884_CR,
+    //    and O_intra[16, 8] = M_qk @ V_new by warps 4..5.
+    if (holds_s) {
+      s.scale(g_end);
       GdpMma8x8 ds;
       ds.zero();
 #pragma unroll
@@ -951,33 +927,55 @@ __global__ __launch_bounds__(128, 2) void gdp_chunk_recurrent_kernel(
         const uint2 va =
             *reinterpret_cast<const uint2*>(&sm.s_vnew[m_off + vk][am]);
         const uint2 kb = *reinterpret_cast<const uint2*>(
-            &sm.wk.s_krev[m_off + vk][k_base + bn]);
+            &sm.s_krev[m_off + vk][k_base + bn]);
         ds.mma_cr(va.x, va.y, kb.x, kb.y);
       }
       s.fma_add(sc_v, ds);
+    } else if (warp < 6) {
+      const int32_t qt = warp - 4;
+      GdpMma8x8 acc;
+      acc.zero();
+      const int32_t m0 = quad * 12;
+#pragma unroll
+      for (int32_t dm = 0; dm < 12; dm += 4) {
+        const uint2 ma = *reinterpret_cast<const uint2*>(
+            &sm.s_mqk[qt * 8 + mma_row][m0 + dm]);
+        const uint2 vb =
+            *reinterpret_cast<const uint2*>(&sm.s_vnew[m0 + dm + vk][bn]);
+        acc.mma_rr(ma.x, ma.y, vb.x, vb.y);
+      }
+      acc.reduce_quads();
+      if (quad == 0) store_tile(sm.s_o_intra + qt * 8, acc, sc_v);
     }
     __syncthreads();
 
-    // 5. Write O[chunk_len, 8] (128 threads == 16 tokens x 8 V-channels).
-    const int32_t t_loc = tid >> 3;
-    const int32_t v_loc = tid & 7;
-    if (t_loc < chunk_len) {
-      const float o_val =
-          (sm.s_o_inter[t_loc][v_loc] + sm.s_o_intra[t_loc][v_loc]) *
-          kInvSqrt128;
-      const int64_t tok = static_cast<int64_t>(bos + chunk_off + t_loc);
-      if (o_f32_scratch != nullptr) {
-        o_f32_scratch[tok * out_dim + static_cast<int64_t>(vh) * 64 + v_base +
-                      v_loc] = o_val;
-      } else {
-        output[tok * out_row_stride + static_cast<int64_t>(vh) * 64 + v_base +
-               v_loc] = __float2half_rn(o_val);
+    // 5. Warps 4..7 write O[chunk_len, 8]: 128 threads == 16 tokens x 8
+    // V-channels.
+    if (!holds_s) {
+      const int32_t t_loc = (tid - 128) >> 3;
+      const int32_t v_loc = tid & 7;
+      if (t_loc < chunk_len) {
+        const float o_val =
+            (sm.s_o_inter[t_loc][v_loc] + sm.s_o_intra[t_loc][v_loc]) *
+            kInvSqrt128;
+        const int64_t tok = static_cast<int64_t>(bos + chunk_off + t_loc);
+        if (o_f32_scratch != nullptr) {
+          o_f32_scratch[tok * out_dim + static_cast<int64_t>(vh) * 64 + v_base +
+                        v_loc] = o_val;
+        } else {
+          output[tok * out_row_stride + static_cast<int64_t>(vh) * 64 + v_base +
+                 v_loc] = __float2half_rn(o_val);
+        }
       }
     }
+
+    // 6. The next chunk's K_rev and M_qk.
+    put_km();
+    g_end = in_g;
   }
 
   // Persist final updated FP32 state S[v_base..v_base+7, 0..127] back to HBM.
-  {
+  if (holds_s) {
     float* sr0 = st_tile + static_cast<int64_t>(r_e) * 128 + sk_col;
     float* sr2 = st_tile + static_cast<int64_t>(r_o) * 128 + sk_col;
     *reinterpret_cast<float2*>(sr0 + 0) = make_float2(s.v0, s.v1);
@@ -1095,7 +1093,7 @@ inline OnecatStatus try_launch_gdp_chunk_prefill(
 
     const dim3 rec_grid(static_cast<unsigned int>(num_v_heads * 8),
                         static_cast<unsigned int>(num_seqs));
-    gdp_chunk_recurrent_kernel<<<rec_grid, 128, 0, cu_stream>>>(
+    gdp_chunk_recurrent_kernel<<<rec_grid, 256, 0, cu_stream>>>(
         w_buf, u_buf, k_rev_buf, q_exp_buf, m_qk_buf, g_end_buf, ssm_state,
         state_slots, query_start_loc, o_f32_scratch, output, num_v_heads,
         out_row_stride, c_base, cur_chunks);
