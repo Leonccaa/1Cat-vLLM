@@ -129,6 +129,7 @@ pub(super) fn collect_chunk_vision_inputs(
             content_hash: img.content_hash,
             grid_thw: img.grid_thw,
             step_token_positions,
+            precomputed_embeds_fp16: img.precomputed_embeds_fp16.clone(),
         });
     }
 }

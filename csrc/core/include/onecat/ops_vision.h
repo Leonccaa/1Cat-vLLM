@@ -348,6 +348,18 @@ OnecatStatus onecat_vision_tail_query_sdpa_fp16(const void* qkv, const float* ro
                                                 int32_t dim, int32_t pairs, float eps,
                                                 OnecatStream stream);
 
+// GPU Conv1d (`k=3, stride=2, pad=1`) im2col: `[t_in, channels] -> [t_out, 3*channels]` FP16.
+OnecatStatus onecat_vision_conv1d_im2col_s2_fp16(const void* input, void* output, int32_t t_in,
+                                                 int32_t t_out, int32_t channels,
+                                                 OnecatStream stream);
+
+// Single-query multi-head FP16 decode attention with FP32 online softmax (`head_dim <= 128`):
+// `q[H, D], k[seq_kv, H, D], v[seq_kv, H, D] -> out[H, D]`.
+OnecatStatus onecat_vision_attn_decode_fp16(const void* q, const void* k, const void* v,
+                                            void* output, int32_t seq_kv, int32_t num_heads,
+                                            int32_t head_dim, float softmax_scale,
+                                            OnecatStream stream);
+
 #ifdef __cplusplus
 }
 #endif

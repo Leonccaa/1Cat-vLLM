@@ -8574,6 +8574,25 @@ crate::onecat_ffi_dispatch! {
         group: i32,
         stream: OnecatStream,
     ) -> OnecatStatus;
+    pub fn onecat_vision_conv1d_im2col_s2_fp16(
+        input: *const c_void,
+        output: *mut c_void,
+        t_in: i32,
+        t_out: i32,
+        channels: i32,
+        stream: OnecatStream,
+    ) -> OnecatStatus;
+    pub fn onecat_vision_attn_decode_fp16(
+        q: *const c_void,
+        k: *const c_void,
+        v: *const c_void,
+        output: *mut c_void,
+        seq_kv: i32,
+        num_heads: i32,
+        head_dim: i32,
+        softmax_scale: f32,
+        stream: OnecatStream,
+    ) -> OnecatStatus;
 }
 
 // --- ops_attention_tiered_kv.h ---

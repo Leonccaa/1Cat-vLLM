@@ -369,6 +369,7 @@ pub async fn onecat_status_handler(State(state): State<ServeState>) -> Json<Valu
             "l2_state": crate::metrics_spec::build_prefix_state_l2_status(&st.prefix_state_l2),
         },
         "throughput": build_throughput_status(&st, &state.metrics),
+        "realtime": state.metrics.realtime.status_json(),
         "startup": build_startup_status(startup, ple_warmup_status()),
     }))
 }
@@ -781,17 +782,14 @@ mod tests {
             finalize_structured_content(c, &mut content, "test");
             assert_eq!(content, long_dec);
         }
-
         let nested = r#"{"outer":{"ids":[18446744073709551617,-9223372036854775809],"vals":[392767522107398.7500031,1.234567890123456789e-25],"quoted":"73194681231709123344"}}"#;
         let mut nested_out = nested.to_string();
         finalize_structured_content(&json_obj, &mut nested_out, "test");
         assert_eq!(nested_out, nested);
-
         // Non-strict markdown fence is stripped while still preserving all numeric digits.
         let mut fenced = "```json\n{\"ref\":18446744073709551617}\n```".to_string();
         finalize_structured_content(&json_obj, &mut fenced, "test");
         assert_eq!(fenced, r#"{"ref":18446744073709551617}"#);
-
         // Invalid/truncated JSON is left untouched cleanly.
         let mut bad = r#"{"ref":18446744073709551617"#.to_string();
         finalize_structured_content(&json_obj, &mut bad, "test");

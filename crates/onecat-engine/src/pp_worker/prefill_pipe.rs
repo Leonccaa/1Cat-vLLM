@@ -561,6 +561,7 @@ pub(super) fn build_prefill_sub_step(
                 content_hash: vi.content_hash,
                 grid_thw: vi.grid_thw,
                 step_token_positions: rebased,
+                precomputed_embeds_fp16: vi.precomputed_embeds_fp16.clone(),
             });
         }
     }

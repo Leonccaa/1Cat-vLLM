@@ -231,6 +231,7 @@ pub(super) fn handle_pp_control_cmd(
     tokenizer: &OnecatTokenizer,
 ) {
     match cmd {
+        ControlCmd::WarmVisionCache(_) => {}
         ControlCmd::Pd(pd) => match *pd {
             PdControlCmd::PeekPrefix {
                 prompt_tokens,

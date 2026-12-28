@@ -278,6 +278,16 @@ pub trait ModelRunner: Send {
         0
     }
 
+    /// Pre-encodes uncached images into the runner's `VisionEmbedCache` while idle.
+    fn warm_vision_cache(
+        &mut self,
+        _sess: &Session,
+        _vision_inputs: &[VisionStepInput],
+        _stream: OnecatStream,
+    ) -> Result<usize> {
+        Ok(0)
+    }
+
     /// Number of speculative MTP draft tokens per round (0 when disabled).
     fn mtp_steps(&self) -> usize {
         0

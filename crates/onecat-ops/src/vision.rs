@@ -210,3 +210,57 @@ pub fn mgv_pixel_shuffle(
     })?;
     Ok(())
 }
+
+/// GPU Conv1d (`k=3, stride=2, pad=1`) im2col: `input[t_in, channels]` -> `output[t_out, 3*channels]` FP16.
+#[inline]
+pub fn conv1d_im2col_s2_fp16(
+    input: DevicePtr,
+    output: DeviceMutPtr,
+    t_in: i32,
+    t_out: i32,
+    channels: i32,
+    stream: OnecatStream,
+) -> Result<()> {
+    check(unsafe {
+        ffi::onecat_vision_conv1d_im2col_s2_fp16(
+            input.as_ptr(),
+            output.as_mut_ptr(),
+            t_in,
+            t_out,
+            channels,
+            stream,
+        )
+    })?;
+    Ok(())
+}
+
+/// Arguments for single-query multi-head FP16 decode attention (`head_dim <= 128`).
+pub struct AttnDecodeArgs {
+    pub q: DevicePtr,
+    pub k: DevicePtr,
+    pub v: DevicePtr,
+    pub output: DeviceMutPtr,
+    pub seq_kv: i32,
+    pub num_heads: i32,
+    pub head_dim: i32,
+    pub softmax_scale: f32,
+}
+
+/// Single-query multi-head FP16 decode attention with exact FP32 online softmax (`head_dim <= 128`).
+#[inline]
+pub fn attn_decode_fp16(args: &AttnDecodeArgs, stream: OnecatStream) -> Result<()> {
+    check(unsafe {
+        ffi::onecat_vision_attn_decode_fp16(
+            args.q.as_ptr(),
+            args.k.as_ptr(),
+            args.v.as_ptr(),
+            args.output.as_mut_ptr(),
+            args.seq_kv,
+            args.num_heads,
+            args.head_dim,
+            args.softmax_scale,
+            stream,
+        )
+    })?;
+    Ok(())
+}

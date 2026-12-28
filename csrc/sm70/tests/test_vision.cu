@@ -888,6 +888,140 @@ bool test_scatter_embed(OnecatSession sess, OnecatStream st) {
   return true;
 }
 
+// ============================================================================
+// Test 8: Conv1d(k=3, stride=2, pad=1) Im2Col FP16
+// ============================================================================
+
+bool test_conv1d_im2col_s2(OnecatSession sess, OnecatStream st) {
+  std::mt19937 rng(8008);
+  std::normal_distribution<float> nd(0.0f, 1.0f);
+
+  struct Case {
+    const char* label;
+    int32_t t_in;
+    int32_t channels;
+  };
+  const Case cases[] = {
+      {"conv1d_im2col_s2(odd,C=128)", 17, 128},
+      {"conv1d_im2col_s2(whisper,T=3000,C=1280)", 3000, 1280},
+  };
+  for (const auto& tc : cases) {
+    const int32_t t_out = (tc.t_in + 1) / 2;
+    const size_t in_elems = static_cast<size_t>(tc.t_in) * tc.channels;
+    const size_t out_elems = static_cast<size_t>(t_out) * tc.channels * 3;
+    std::vector<half> h_in(in_elems);
+    for (auto& x : h_in) x = f32_to_h(nd(rng));
+
+    std::vector<double> ref(out_elems, 0.0);
+    for (int32_t t = 0; t < t_out; ++t) {
+      for (int32_t dt = 0; dt < 3; ++dt) {
+        const int32_t src_t = t * 2 + dt - 1;
+        for (int32_t c = 0; c < tc.channels; ++c) {
+          const size_t dst =
+              (static_cast<size_t>(t) * 3 + dt) * tc.channels + c;
+          ref[dst] = (src_t >= 0 && src_t < tc.t_in)
+                         ? h_to_f64(h_in[static_cast<size_t>(src_t) *
+                                             tc.channels +
+                                         c])
+                         : 0.0;
+        }
+      }
+    }
+
+    DevBuf<half> d_in(sess, in_elems), d_out(sess, out_elems);
+    CHECK_COND(d_in.upload(h_in, st), "upload conv1d_im2col");
+    CHECK_OK(onecat_vision_conv1d_im2col_s2_fp16(d_in.ptr, d_out.ptr, tc.t_in,
+                                                 t_out, tc.channels, st));
+    std::vector<half> h_got;
+    CHECK_COND(d_out.download(h_got, st), "download conv1d_im2col");
+
+    const ErrorMetrics em = compare_f64(ref, halves_to_f64(h_got));
+    if (!check_metrics(tc.label, em, 0.999999, 1e-6)) return false;
+    std::printf("[PASS] %s: cos=%.7f max_abs=%.2e nans=%d\n", tc.label,
+                em.cosine, em.max_abs, em.nan_count);
+  }
+  return true;
+}
+
+// ============================================================================
+// Test 9: Single-Query Multi-Head FP16 Decode Attention (self & cross-attn)
+// ============================================================================
+
+bool test_attn_decode(OnecatSession sess, OnecatStream st) {
+  std::mt19937 rng(9009);
+  std::normal_distribution<float> nd(0.0f, 0.5f);
+
+  struct Case {
+    const char* label;
+    int32_t seq_kv;
+    int32_t num_heads;
+    int32_t head_dim;
+  };
+  const Case cases[] = {
+      {"attn_decode(seq=1,H=4,D=64)", 1, 4, 64},
+      {"attn_decode(seq=13,H=20,D=64)", 13, 20, 64},
+      {"attn_decode(seq=1500,H=20,D=64)", 1500, 20, 64},
+      {"attn_decode(seq=37,H=8,D=96)", 37, 8, 96},
+      {"attn_decode(seq=65,H=8,D=128)", 65, 8, 128},
+  };
+  for (const auto& tc : cases) {
+    const float scale = 1.0f / std::sqrt(static_cast<float>(tc.head_dim));
+    const size_t q_elems = static_cast<size_t>(tc.num_heads) * tc.head_dim;
+    const size_t kv_elems =
+        static_cast<size_t>(tc.seq_kv) * tc.num_heads * tc.head_dim;
+    std::vector<half> h_q(q_elems), h_k(kv_elems), h_v(kv_elems);
+    for (auto& x : h_q) x = f32_to_h(nd(rng));
+    for (auto& x : h_k) x = f32_to_h(nd(rng));
+    for (auto& x : h_v) x = f32_to_h(nd(rng));
+
+    std::vector<double> ref(q_elems, 0.0);
+    std::vector<double> scores(tc.seq_kv);
+    for (int32_t h = 0; h < tc.num_heads; ++h) {
+      const size_t h_off = static_cast<size_t>(h) * tc.head_dim;
+      double max_s = -std::numeric_limits<double>::infinity();
+      for (int32_t t = 0; t < tc.seq_kv; ++t) {
+        const size_t base = static_cast<size_t>(t) * q_elems + h_off;
+        double dot = 0.0;
+        for (int32_t d = 0; d < tc.head_dim; ++d) {
+          dot += h_to_f64(h_q[h_off + d]) * h_to_f64(h_k[base + d]);
+        }
+        scores[t] = dot * static_cast<double>(scale);
+        if (scores[t] > max_s) max_s = scores[t];
+      }
+      double sum_exp = 0.0;
+      for (int32_t t = 0; t < tc.seq_kv; ++t) {
+        scores[t] = std::exp(scores[t] - max_s);
+        sum_exp += scores[t];
+      }
+      for (int32_t d = 0; d < tc.head_dim; ++d) {
+        double acc = 0.0;
+        for (int32_t t = 0; t < tc.seq_kv; ++t) {
+          const size_t base = static_cast<size_t>(t) * q_elems + h_off;
+          acc += scores[t] * h_to_f64(h_v[base + d]);
+        }
+        ref[h_off + d] = acc / sum_exp;
+      }
+    }
+
+    DevBuf<half> d_q(sess, q_elems), d_k(sess, kv_elems), d_v(sess, kv_elems),
+        d_out(sess, q_elems);
+    CHECK_COND(d_q.upload(h_q, st) && d_k.upload(h_k, st) &&
+                   d_v.upload(h_v, st),
+               "upload attn_decode");
+    CHECK_OK(onecat_vision_attn_decode_fp16(d_q.ptr, d_k.ptr, d_v.ptr,
+                                            d_out.ptr, tc.seq_kv, tc.num_heads,
+                                            tc.head_dim, scale, st));
+    std::vector<half> h_got;
+    CHECK_COND(d_out.download(h_got, st), "download attn_decode");
+
+    const ErrorMetrics em = compare_f64(ref, halves_to_f64(h_got));
+    if (!check_metrics(tc.label, em, 0.99999, 5e-3)) return false;
+    std::printf("[PASS] %s: cos=%.7f max_abs=%.2e nans=%d\n", tc.label,
+                em.cosine, em.max_abs, em.nan_count);
+  }
+  return true;
+}
+
 }  // namespace
 
 int main() {
@@ -919,6 +1053,8 @@ int main() {
   ok &= test_varlen_sdpa(sess, st);
   ok &= test_spatial_merge(sess, st);
   ok &= test_scatter_embed(sess, st);
+  ok &= test_conv1d_im2col_s2(sess, st);
+  ok &= test_attn_decode(sess, st);
 
   onecat_session_sync(sess);
   onecat_session_destroy(sess);
@@ -927,6 +1063,6 @@ int main() {
     std::fprintf(stderr, "test_vision FAILED with %d failure(s).\n", g_failures);
     return 1;
   }
-  std::printf("=== ALL 7 PURE-SM70 VISION KERNEL TESTS PASSED ===\n");
+  std::printf("=== ALL 9 PURE-SM70 VISION KERNEL TESTS PASSED ===\n");
   return 0;
 }

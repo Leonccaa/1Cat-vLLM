@@ -22,6 +22,8 @@ pub struct VisionStepInput {
     /// Destination row index in `[0..num_tokens)` for each merged vision token of this image,
     /// or `-1` when that vision token lies outside the current prefill chunk.
     pub step_token_positions: Vec<i32>,
+    /// Optional precomputed FP16 embeddings `[num_tokens * text_hidden]` (e.g. GPU AudioTower).
+    pub precomputed_embeds_fp16: Option<Arc<Vec<u16>>>,
 }
 
 /// Host-side descriptor for a single forward step (prefill, chunked prefill, or decode).

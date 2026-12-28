@@ -6,7 +6,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use anyhow::{Result, bail, ensure};
 use onecat_kv::{HiCacheEvictOp, HiCachePrefetchOp, StateL2DemoteOp, StateL2PromoteOp};
-use onecat_models::blocks::TIERED_OVERFLOW_GRAPH_BIT;
+use onecat_models::blocks::{TIERED_OVERFLOW_GRAPH_BIT, step_io};
 use onecat_models::{
     MTP_DRAFT_GRAPH_BASE, MTP_SYNC_GRAPH_BASE, MTP_VERIFY_GRAPH_BASE, MtpRoundInput, MtpSyncInput,
     StepInput, spec_graph_key,
@@ -515,6 +515,36 @@ fn in_round_sync(
     }
 }
 
+pub(super) fn drain_worker_streams(
+    stream: OnecatStream,
+    restricted: Option<&onecat_ops::SmPartition>,
+    active: Option<&mut ActiveRankState>,
+) {
+    step_io::clear_active_decode_ring();
+    if let Some(st) = active {
+        let _ = st.overlap.drain_streams(stream);
+        if let Some(ref hc) = st.hicache_host {
+            let _ = hc.sync_stream();
+        }
+    } else {
+        let _ = onecat_ops::stream_sync(stream);
+    }
+    if let Some(p) = restricted {
+        let _ = p.sync();
+    }
+}
+
+pub(super) fn execute_warm_vision_cache(
+    ctx: &RankCtx,
+    active: Option<&mut ActiveRankState>,
+    inputs: &[onecat_models::VisionStepInput],
+    stream: OnecatStream,
+) -> Result<super::WorkerResult> {
+    if let Some(st) = active {
+        st.runner.warm_vision_cache(&ctx.sess, inputs, stream)?;
+    }
+    Ok(super::WorkerResult::Synced)
+}
 #[cfg(test)]
 mod tests {
     use super::{

@@ -506,6 +506,88 @@ pub(crate) fn build_ngram_seed_step(seeds: &[(i32, Vec<i32>)]) -> onecat_models:
     }
 }
 
+impl OnecatEngine {
+    /// Enqueues non-blocking idle-time VisionTower pre-encoding into `VisionEmbedCache`.
+    /// Silently no-ops when the engine lacks a vision tower, is sleeping, or shuts down.
+    pub fn warm_vision_cache(&self, images: Vec<VisionImageInput>) {
+        if images.is_empty() || !self.has_vision_tower || self.is_sleeping() || !self.is_alive() {
+            return;
+        }
+        let step_inputs: Vec<onecat_models::VisionStepInput> = images
+            .into_iter()
+            .filter(|im| im.num_vision_tokens > 0 && im.precomputed_embeds_fp16.is_none())
+            .map(|im| onecat_models::VisionStepInput {
+                image: im.image,
+                video_frames: im.video_frames,
+                content_hash: im.content_hash,
+                grid_thw: im.grid_thw,
+                step_token_positions: (0..im.num_vision_tokens as i32).collect(),
+                precomputed_embeds_fp16: None,
+            })
+            .collect();
+        if !step_inputs.is_empty() {
+            let _ = self
+                .shared
+                .push_control_cmd(super::types::ControlCmd::WarmVisionCache(step_inputs));
+        }
+    }
+}
+
+/// Dispatches pending idle-time `VisionEmbedCache` warmup across rank workers when no steps are queued.
+pub(super) fn run_idle_vision_warmup(
+    inputs: Vec<onecat_models::VisionStepInput>,
+    worker_txs: &[std::sync::mpsc::Sender<super::types::WorkerCmd>],
+    worker_done_rxs: &[std::sync::mpsc::Receiver<Result<super::types::WorkerResult>>],
+) {
+    let shared_inputs = Arc::new(inputs);
+    for tx in worker_txs {
+        if tx
+            .send(super::types::WorkerCmd::WarmVisionCache(Arc::clone(
+                &shared_inputs,
+            )))
+            .is_err()
+        {
+            return;
+        }
+    }
+    for rx in worker_done_rxs {
+        if let Ok(Err(e)) = rx.recv() {
+            tracing::warn!(error = %e, "idle VisionEmbedCache warmup failed");
+        }
+    }
+}
+
+/// Requeues side-effect ops from an aborted or unexecuted step back into the scheduler.
+pub(super) fn requeue_unexecuted_step_ops(
+    scheduler: &mut crate::scheduler::ContinuousScheduler,
+    step: &mut crate::scheduler::ScheduledStep,
+) -> bool {
+    let mut had_ops = false;
+    if !step.tail_saves.is_empty() {
+        scheduler.requeue_tail_saves(&step.tail_saves);
+        step.tail_saves.clear();
+        had_ops = true;
+    }
+    if !step.released_gdn_slots.is_empty() {
+        scheduler.requeue_released_gdn_slots(&step.released_gdn_slots);
+        step.released_gdn_slots.clear();
+        had_ops = true;
+    }
+    if !step.hicache_evict_ops.is_empty() || !step.hicache_prefetch_ops.is_empty() {
+        scheduler.requeue_hicache_ops(&step.hicache_evict_ops, &step.hicache_prefetch_ops);
+        step.hicache_evict_ops.clear();
+        step.hicache_prefetch_ops.clear();
+        had_ops = true;
+    }
+    if !step.state_l2_demote_ops.is_empty() || !step.state_l2_promote_ops.is_empty() {
+        scheduler.requeue_state_l2_ops(&step.state_l2_demote_ops, &step.state_l2_promote_ops);
+        step.state_l2_demote_ops.clear();
+        step.state_l2_promote_ops.clear();
+        had_ops = true;
+    }
+    had_ops
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

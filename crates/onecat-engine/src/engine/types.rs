@@ -177,14 +177,13 @@ pub(super) enum WorkerCmd {
     /// `Restricted`/`Full` lane execution so overlapped GPU work never violates SM disjointness.
     /// Apply queued releases before a lane can reset a recycled logical slot.
     DrainPrimary(Vec<i32>),
-    /// Synchronizes `TieredKvShared` generations and overflow state across all ranks in TP lockstep
-    /// before launching a Mini-PD Prefill Lane chunk on an overflow-capable tiered KV pool.
+    /// Syncs `TieredKvShared` generations across ranks before a Mini-PD Prefill Lane chunk.
     SyncTieredKv {
         dirty_generations: Vec<(i32, u64)>,
         overflow_active: bool,
     },
     Step(Arc<StepDispatch>),
-    /// Consumes the in-flight lookahead Step `N+1`, optionally chaining Step `N+2` before sync.
+    /// Consumes in-flight lookahead Step `N+1`, optionally chaining Step `N+2` before sync.
     ContinueLookahead {
         next_lookahead: Option<LookaheadPlan>,
         batch_size: i32,
@@ -198,6 +197,7 @@ pub(super) enum WorkerCmd {
         step: Arc<StepInput>,
         hicache_evict_ops: Vec<HiCacheEvictOp>,
     },
+    WarmVisionCache(Arc<Vec<onecat_models::VisionStepInput>>),
     Sleep,
     Wake,
     Shutdown,
@@ -417,6 +417,7 @@ pub(crate) enum ControlCmd {
     },
     Adapter(super::lora::ControlAdapterReq),
     Pd(Box<crate::pd_wire::PdControlCmd>),
+    WarmVisionCache(Vec<onecat_models::VisionStepInput>),
 }
 
 pub(super) struct RankInitReport {

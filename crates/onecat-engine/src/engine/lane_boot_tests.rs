@@ -116,6 +116,7 @@ fn needs_exclusive_primary_guards_vision_and_lora_steps() {
             content_hash: 1,
             grid_thw: Some([1, 2, 2]),
             step_token_positions: vec![0],
+            precomputed_embeds_fp16: None,
         });
     }
     assert!(tracker.needs_exclusive_primary(&vision_step, &buckets, &buckets, 128));
@@ -174,6 +175,7 @@ fn needs_exclusive_primary_guards_vision_reclaim_once_after_vision_prefill() {
             content_hash: 1,
             grid_thw: Some([1, 2, 2]),
             step_token_positions: vec![0],
+            precomputed_embeds_fp16: None,
         });
     }
     assert!(tracker.needs_exclusive_primary(&vision_step, &buckets, &buckets, 128));

@@ -14,7 +14,7 @@ use onecat_plan::SpecAccelPolicy;
 use tracing::{error, warn};
 
 use crate::request::{GenerateRequest, TokenLogprobInfo};
-use crate::scheduler::{ContinuousScheduler, ScheduledStep};
+use crate::scheduler::ContinuousScheduler;
 
 use super::lane_boot::{drain_any_lane_chunk, recreate_lane_runners_after_wake};
 use super::lane_worker::LaneWorkerPool;
@@ -29,36 +29,6 @@ pub(super) enum PendingAck {
     StandardTail,
     MtpRoundTail,
     MtpSyncAll,
-}
-
-pub(super) fn requeue_unexecuted_step_ops(
-    scheduler: &mut ContinuousScheduler,
-    step: &mut ScheduledStep,
-) -> bool {
-    let mut had_ops = false;
-    if !step.tail_saves.is_empty() {
-        scheduler.requeue_tail_saves(&step.tail_saves);
-        step.tail_saves.clear();
-        had_ops = true;
-    }
-    if !step.released_gdn_slots.is_empty() {
-        scheduler.requeue_released_gdn_slots(&step.released_gdn_slots);
-        step.released_gdn_slots.clear();
-        had_ops = true;
-    }
-    if !step.hicache_evict_ops.is_empty() || !step.hicache_prefetch_ops.is_empty() {
-        scheduler.requeue_hicache_ops(&step.hicache_evict_ops, &step.hicache_prefetch_ops);
-        step.hicache_evict_ops.clear();
-        step.hicache_prefetch_ops.clear();
-        had_ops = true;
-    }
-    if !step.state_l2_demote_ops.is_empty() || !step.state_l2_promote_ops.is_empty() {
-        scheduler.requeue_state_l2_ops(&step.state_l2_demote_ops, &step.state_l2_promote_ops);
-        step.state_l2_demote_ops.clear();
-        step.state_l2_promote_ops.clear();
-        had_ops = true;
-    }
-    had_ops
 }
 
 pub(super) type Rank0TokenReply = (Vec<i32>, Option<Vec<Option<TokenLogprobInfo>>>, bool);
@@ -142,11 +112,15 @@ pub(super) struct PendingControls {
     pub(super) sleep: Option<PendingSleep>,
     pub(super) embeds: VecDeque<PendingEmbed>,
     pub(super) adapters: VecDeque<super::lora::ControlAdapterReq>,
+    pub(super) warm_vision: Option<Vec<onecat_models::VisionStepInput>>,
 }
 
 impl PendingControls {
     pub(super) fn has_pending(&self) -> bool {
-        self.sleep.is_some() || !self.embeds.is_empty() || !self.adapters.is_empty()
+        self.sleep.is_some()
+            || !self.embeds.is_empty()
+            || !self.adapters.is_empty()
+            || self.warm_vision.is_some()
     }
 }
 
@@ -219,7 +193,19 @@ pub(super) fn fail_control_cmd(cmd: ControlCmd, msg: &str) {
         }
         ControlCmd::Adapter(req) => req.fail(msg),
         ControlCmd::Pd(pd) => pd.fail(msg),
+        ControlCmd::WarmVisionCache(_) => {}
     }
+}
+
+fn drop_prefill_lane(
+    lane_pool: &mut Option<LaneWorkerPool>,
+    scheduler: &mut ContinuousScheduler,
+    reason: impl Into<String>,
+) {
+    if let Some(p) = lane_pool.take() {
+        p.shutdown();
+    }
+    scheduler.disable_prefill_lane(reason);
 }
 
 pub(super) fn sleep_report(freed: u64, rem: u64) -> SleepReport {
@@ -268,6 +254,7 @@ pub(super) fn absorb_awake_controls(shared: &SharedState, pending: &mut PendingC
             }
             ControlCmd::Adapter(req) => pending.adapters.push_back(req),
             ControlCmd::Pd(pd) => pd.fail("PD disaggregation requires PP > 1 mode"),
+            ControlCmd::WarmVisionCache(inputs) => pending.warm_vision = Some(inputs),
         }
     }
 }
@@ -604,23 +591,21 @@ pub(super) fn run_sleeping_iteration(
                         if let Some(pool) = lane_pool.as_mut() {
                             match recreate_lane_runners_after_wake(pool, worker_txs) {
                                 Ok(true) => {}
-                                Ok(false) => {
-                                    if let Some(p) = lane_pool.take() {
-                                        p.shutdown();
-                                    }
-                                    scheduler.disable_prefill_lane(
-                                        "model runner did not recreate Prefill Lane after wake",
-                                    );
-                                }
+                                Ok(false) => drop_prefill_lane(
+                                    lane_pool,
+                                    scheduler,
+                                    "model runner did not recreate Prefill Lane after wake",
+                                ),
                                 Err(e) => {
                                     warn!(
                                         error = %e,
                                         "failed to recreate Prefill Lane after wake; falling back"
                                     );
-                                    if let Some(p) = lane_pool.take() {
-                                        p.shutdown();
-                                    }
-                                    scheduler.disable_prefill_lane(format!("wake failed: {e}"));
+                                    drop_prefill_lane(
+                                        lane_pool,
+                                        scheduler,
+                                        format!("wake failed: {e}"),
+                                    );
                                 }
                             }
                         } else if scheduler.prefill_lane_enabled() {
@@ -655,6 +640,7 @@ pub(super) fn run_sleeping_iteration(
             }
             ControlCmd::Adapter(req) => req.fail(SLEEPING_ERR),
             ControlCmd::Pd(pd) => pd.fail(SLEEPING_ERR),
+            ControlCmd::WarmVisionCache(_) => {}
         }
         return true;
     }
@@ -720,6 +706,15 @@ pub(super) fn process_awake_controls(
         }
     }
 
+    if !scheduler.has_work()
+        && !scheduler.has_active_lane_jobs()
+        && pending_controls.embeds.is_empty()
+        && pending_controls.sleep.is_none()
+        && !shared.has_incoming.load(Ordering::Acquire)
+        && let Some(inputs) = pending_controls.warm_vision.take()
+    {
+        super::submit::run_idle_vision_warmup(inputs, worker_txs, worker_done_rxs);
+    }
     if let Some((deadline, _)) = pending_controls.sleep.as_ref() {
         reject_incoming_fast(shared);
         if !scheduler.has_work()
@@ -734,10 +729,7 @@ pub(super) fn process_awake_controls(
                         error = %e,
                         "Prefill Lane suspend failed before Sleep; dropping lane pool"
                     );
-                    if let Some(p) = lane_pool.take() {
-                        p.shutdown();
-                    }
-                    scheduler.disable_prefill_lane(format!("suspend failed: {e}"));
+                    drop_prefill_lane(lane_pool, scheduler, format!("suspend failed: {e}"));
                 }
                 shared.lane_step_tokens.store(0, Ordering::Release);
                 match execute_sleep_workers(worker_txs, worker_done_rxs) {
@@ -760,10 +752,11 @@ pub(super) fn process_awake_controls(
                                 Ok(true)
                             )
                         {
-                            if let Some(p) = lane_pool.take() {
-                                p.shutdown();
-                            }
-                            scheduler.disable_prefill_lane("Sleep failed while lane suspended");
+                            drop_prefill_lane(
+                                lane_pool,
+                                scheduler,
+                                "Sleep failed while lane suspended",
+                            );
                         }
                         shared.sleeping.store(false, Ordering::SeqCst);
                         let _ = reply_tx.send(Err(e));

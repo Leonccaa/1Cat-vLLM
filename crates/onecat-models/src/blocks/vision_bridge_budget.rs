@@ -8,6 +8,7 @@ use onecat_ops::{OnecatStream, Session};
 use onecat_vision::{VisionTower, VisionTowerConfig, VisionWorkspace};
 
 use super::{ResolvedVisionItem, VisionEmbedCache};
+use crate::VisionStepInput;
 
 /// Safety floor kept free during ViT sub-batch scratch allocation so runtime allocator rounding
 /// and concurrent scatter/sampler buffers never hit `cudaErrorMemoryAllocation`.
@@ -74,6 +75,7 @@ pub(super) fn upload_resolved_embeds(
     sess: &Session,
     ws: &mut VisionWorkspace,
     embed_cache: &VisionEmbedCache,
+    vision_inputs: &[VisionStepInput],
     resolved: &[ResolvedVisionItem],
     miss_host: Option<(&[u16], &[usize])>,
     total_tokens: usize,
@@ -105,6 +107,25 @@ pub(super) fn upload_resolved_embeds(
                 ops_mem::memcpy_h2d_slice_async(
                     dst_base.elem_add::<u16>(tok_off * hidden),
                     slice,
+                    stream,
+                )?;
+                tok_off += tokens;
+            }
+            ResolvedVisionItem::Precomputed { input_idx, tokens } => {
+                let Some(ref embeds) = vision_inputs[input_idx].precomputed_embeds_fp16 else {
+                    bail!("precomputed multimodal embeddings missing at index {input_idx}");
+                };
+                if embeds.len() != tokens.saturating_mul(hidden) {
+                    bail!(
+                        "precomputed multimodal embeddings len {} != {} * {}",
+                        embeds.len(),
+                        tokens,
+                        hidden
+                    );
+                }
+                ops_mem::memcpy_h2d_slice_async(
+                    dst_base.elem_add::<u16>(tok_off * hidden),
+                    embeds.as_slice(),
                     stream,
                 )?;
                 tok_off += tokens;

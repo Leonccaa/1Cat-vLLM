@@ -441,6 +441,7 @@ async fn main() -> Result<()> {
             allowed_local_media_path,
             allow_private_media_urls,
             cors_allow_origin,
+            audio,
             max_body_mb,
             max_queue_depth,
             request_timeout_s,
@@ -601,6 +602,7 @@ async fn main() -> Result<()> {
                 media_policy,
                 pd_prefill_peers: pd_prefill,
                 pd_min_prompt_tokens: pd_min_prompt,
+                audio_bridge: audio.into_bridge_config(),
                 ..onecat_serve::ServeOpsConfig::default()
             };
             let reserved_port = reserved_port.context("only stage 0 serves HTTP")?;

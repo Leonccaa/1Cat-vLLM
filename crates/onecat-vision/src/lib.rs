@@ -9,6 +9,8 @@
 
 pub mod arch;
 pub mod audio;
+pub mod audio_tower;
+mod audio_tower_load;
 pub mod deepseek_vit;
 pub mod gemma4_vit;
 pub mod inkling2_vit;
@@ -24,6 +26,8 @@ mod preprocess_decode;
 mod preprocess_video;
 pub mod tower;
 mod tower_types;
+mod whisper_decoder;
+mod whisper_decoder_load;
 
 #[cfg(test)]
 mod sdpa_select_tests;
@@ -70,3 +74,7 @@ pub use tower::{
 };
 pub mod h3_image;
 pub mod h3_video;
+
+pub use audio_tower::{AudioTower, MIN_WHISPER_MEL_FRAMES};
+pub use audio_tower_load::AudioTowerConfig;
+pub use whisper_decoder::WhisperTranscription;

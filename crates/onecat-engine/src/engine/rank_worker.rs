@@ -30,9 +30,9 @@ mod rank_worker_aux;
 use rank_worker_aux::{
     execute_hicache_evicts_lockstep, execute_hicache_prefetches_lockstep,
     execute_state_l2_demotes_lockstep, execute_state_l2_promotes_lockstep,
-    execute_state_slab_to_hicache_handoff_lockstep, prepare_step_lockstep,
-    resolve_decode_graph_key, resolve_mtp_graph_bucket, run_mtp_prefill_sync, sync_in_round,
-    sync_tiered_kv_lockstep,
+    execute_state_slab_to_hicache_handoff_lockstep, execute_warm_vision_cache,
+    prepare_step_lockstep, resolve_decode_graph_key, resolve_mtp_graph_bucket,
+    run_mtp_prefill_sync, sync_in_round, sync_tiered_kv_lockstep,
 };
 
 #[allow(clippy::too_many_arguments)]
@@ -192,34 +192,31 @@ pub(super) fn rank_worker_main(
             }
             WorkerCmd::Shutdown => {
                 let stream = select_stream(main_restricted.as_ref(), &mut last_restricted, false);
-                step_io::clear_active_decode_ring();
-                if let Some(st) = active.as_mut() {
-                    let _ = st.overlap.drain_streams(stream);
-                    if let Some(ref hc) = st.hicache_host {
-                        let _ = hc.sync_stream();
-                    }
-                } else {
-                    let _ = stream_sync(stream);
-                }
-                if let Some(ref p) = main_restricted {
-                    let _ = p.sync();
-                }
+                rank_worker_aux::drain_worker_streams(
+                    stream,
+                    main_restricted.as_ref(),
+                    active.as_mut(),
+                );
                 drop(main_restricted);
                 break;
+            }
+            WorkerCmd::WarmVisionCache(inputs) => {
+                let s = select_stream(main_restricted.as_ref(), &mut last_restricted, false);
+                if done_tx
+                    .send(execute_warm_vision_cache(&ctx, active.as_mut(), &inputs, s))
+                    .is_err()
+                {
+                    break;
+                }
             }
             WorkerCmd::Sleep => {
                 let stream = select_stream(main_restricted.as_ref(), &mut last_restricted, false);
                 let before_used = query_used_vram(ctx.sess.device_id());
-                step_io::clear_active_decode_ring();
-                if let Some(st) = active.as_mut() {
-                    let _ = st.overlap.drain_streams(stream);
-                    if let Some(ref hc) = st.hicache_host {
-                        let _ = hc.sync_stream();
-                    }
-                }
-                if let Some(ref p) = main_restricted {
-                    let _ = p.sync();
-                }
+                rank_worker_aux::drain_worker_streams(
+                    stream,
+                    main_restricted.as_ref(),
+                    active.as_mut(),
+                );
                 let _ = ctx.sess.sync();
                 active = None;
                 if ctx.rank == 0 {

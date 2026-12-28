@@ -534,6 +534,22 @@ fn check_item_tokens(tokens: usize, eff: &VisionModelMetadata) -> Result<()> {
     Ok(())
 }
 
+/// Builds a `VisionImageInput` with the exact same `VisionEmbedCache` content hash
+/// used by `prepare_media_item`, enabling idle-time background `VisionTower` pre-encoding.
+pub(crate) fn build_vision_cache_warm_input(
+    img: RgbImage,
+    meta: VisionModelMetadata,
+    bounds: super::VisionPixelBounds,
+) -> Option<VisionImageInput> {
+    if meta.arch != VisionArch::QwenVl {
+        return None;
+    }
+    let eff = bounds.apply_to(&meta).ok()?;
+    prepare_media_item(false, vec![img], &eff)
+        .ok()
+        .map(|p| p.input)
+}
+
 #[cfg(test)]
 #[path = "vision_expand_tests.rs"]
 mod tests;
