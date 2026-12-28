@@ -24,17 +24,18 @@ using onecat::sm70::fp8_detail::launch_fp8_direct_kernel;
 using onecat::sm70::gemm_detail::cublaslt_nn_f16_f32acc;
 using onecat::sm70::nvfp4_detail::pack_h2_u32;
 
-__device__ __forceinline__ void fp8_store_u4_safe(half* dst, uint4 v,
-                                                  bool aligned16) {
-  if (aligned16) {
-    *reinterpret_cast<uint4*>(dst) = v;
-  } else {
-    auto* p = reinterpret_cast<uint32_t*>(dst);
-    p[0] = v.x;
-    p[1] = v.y;
-    p[2] = v.z;
-    p[3] = v.w;
-  }
+// The QPN8 dequantizer below writes its target and loads the weight codes in 16-byte steps.
+constexpr uintptr_t kQpn8Align = 16;
+
+inline size_t bytes_to_qpn8_align(const void* p) {
+  return (kQpn8Align - reinterpret_cast<uintptr_t>(p) % kQpn8Align) % kQpn8Align;
+}
+
+inline OnecatStatus require_qpn8_aligned_codes(const void* codes) {
+  if (bytes_to_qpn8_align(codes) == 0) return ONECAT_OK;
+  onecat::detail::set_last_error(
+      "FP8-QPN8 prefill requires weight codes on a 16-byte boundary");
+  return ONECAT_ERR_INVALID_ARG;
 }
 
 // ============================================================================
@@ -101,103 +102,6 @@ __global__ void fp8_block_dequant_scalar_slice_kernel(
     const float sc = __ldg(w_scales + static_cast<size_t>(nb) * num_kb + kb);
     const uint8_t b = w_codes[static_cast<size_t>(row) * k + col_k];
     out_fp16[idx] = __float2half_rn(fp8_e4m3_to_f32(b) * sc);
-  }
-}
-
-// 0-way bank-conflict 2-phase coalesced QPN8 -> row-major FP16 dequantizer:
-//   - Phase 1: 4 warps (128t) load 4 consecutive K-groups (64 K-cols) for one
-//     32-row N-tile coalesced (512 B/warp), dequant bit-exact, and store into
-//     XOR-swizzled `uint4 smem[32][8]` (`swiz(r) = (r & 3) | ((r & 8) >> 1)`).
-//   - Phase 2: 8 contiguous threads per row stream 128-byte coalesced `uint4`
-//     cache lines along K to `out_fp16` with zero 64-bit integer division.
-__global__ __launch_bounds__(128, 8) void fp8_qpn8_dequant_slice_kernel(
-    const uint4* __restrict__ qpn8_codes, const float* __restrict__ w_scales,
-    half* __restrict__ out_fp16, int n_offset, int n_count, int k, int block_n,
-    int block_k, int num_kb) {
-  __shared__ uint4 smem[32][8];
-
-  const int groups_k16 = k >> 4;
-  const int local_tile = static_cast<int>(blockIdx.y);
-  const int tile = (n_offset >> 5) + local_tile;
-  const int group_base = static_cast<int>(blockIdx.x) * 4;
-  const int warp = static_cast<int>(threadIdx.x) >> 5;
-  const int lane = static_cast<int>(threadIdx.x) & 31;
-  const int group = group_base + warp;
-  const bool bn_128 = (block_n == 128);
-  const bool bk_128 = (block_k == 128);
-
-  if (group < groups_k16) {
-    const int r = qpn8_col_from_lane(lane);
-    const int row = n_offset + local_tile * 32 + r;
-    const int nb = (block_n == 1) ? row : (bn_128 ? (row >> 7) : (row / block_n));
-    const int kb =
-        (num_kb == 1) ? 0 : (bk_128 ? (group >> 3) : ((group << 4) / block_k));
-    const float sc =
-        __ldg(w_scales + static_cast<size_t>(nb) * num_kb + kb) * 256.0f;
-
-    const uint4 q16 =
-        __ldcs(qpn8_codes +
-               (static_cast<size_t>(tile) * groups_k16 + group) * 32 + lane);
-    half2 h0, h1, h2, h3, h4, h5, h6, h7;
-    fp8x8_qpn8_to_half2x4_unscaled(make_uint2(q16.x, q16.y), h0, h1, h2, h3);
-    fp8x8_qpn8_to_half2x4_unscaled(make_uint2(q16.z, q16.w), h4, h5, h6, h7);
-
-    const float2 f0 = __half22float2(h0);
-    const float2 f1 = __half22float2(h1);
-    const float2 f2 = __half22float2(h2);
-    const float2 f3 = __half22float2(h3);
-    const float2 f4 = __half22float2(h4);
-    const float2 f5 = __half22float2(h5);
-    const float2 f6 = __half22float2(h6);
-    const float2 f7 = __half22float2(h7);
-
-    const half2 o0 = __floats2half2_rn(f0.x * sc, f0.y * sc);
-    const half2 o1 = __floats2half2_rn(f1.x * sc, f1.y * sc);
-    const half2 o2 = __floats2half2_rn(f2.x * sc, f2.y * sc);
-    const half2 o3 = __floats2half2_rn(f3.x * sc, f3.y * sc);
-    const half2 o4 = __floats2half2_rn(f4.x * sc, f4.y * sc);
-    const half2 o5 = __floats2half2_rn(f5.x * sc, f5.y * sc);
-    const half2 o6 = __floats2half2_rn(f6.x * sc, f6.y * sc);
-    const half2 o7 = __floats2half2_rn(f7.x * sc, f7.y * sc);
-
-    const uint4 v01 = make_uint4(*reinterpret_cast<const uint32_t*>(&o0),
-                                 *reinterpret_cast<const uint32_t*>(&o1),
-                                 *reinterpret_cast<const uint32_t*>(&o2),
-                                 *reinterpret_cast<const uint32_t*>(&o3));
-    const uint4 v23 = make_uint4(*reinterpret_cast<const uint32_t*>(&o4),
-                                 *reinterpret_cast<const uint32_t*>(&o5),
-                                 *reinterpret_cast<const uint32_t*>(&o6),
-                                 *reinterpret_cast<const uint32_t*>(&o7));
-    const int swiz = (r & 3) | ((r & 8) >> 1);
-    smem[r][(warp * 2 + 0) ^ swiz] = v01;
-    smem[r][(warp * 2 + 1) ^ swiz] = v23;
-  }
-  __syncthreads();
-
-  const int c_u4 = static_cast<int>(threadIdx.x) & 7;
-  const int valid_groups = min(4, groups_k16 - group_base);
-  const int valid_u4 = valid_groups * 2;
-  if (c_u4 < valid_u4) {
-    const int r0 = static_cast<int>(threadIdx.x) >> 3;
-    const int r1 = r0 + 16;
-    const int swiz0 = (r0 & 3) | ((r0 & 8) >> 1);
-    const int swiz1 = (r1 & 3) | ((r1 & 8) >> 1);
-    const uint4 val0 = smem[r0][c_u4 ^ swiz0];
-    const uint4 val1 = smem[r1][c_u4 ^ swiz1];
-
-    const int row0 = local_tile * 32 + r0;
-    const int row1 = local_tile * 32 + r1;
-    const int k_col = group_base * 16 + c_u4 * 8;
-    const bool aligned16 =
-        ((reinterpret_cast<uintptr_t>(out_fp16) & 15u) == 0u);
-    if (row0 < n_count) {
-      fp8_store_u4_safe(out_fp16 + static_cast<size_t>(row0) * k + k_col, val0,
-                        aligned16);
-    }
-    if (row1 < n_count) {
-      fp8_store_u4_safe(out_fp16 + static_cast<size_t>(row1) * k + k_col, val1,
-                        aligned16);
-    }
   }
 }
 
@@ -467,16 +371,17 @@ extern "C" OnecatStatus onecat_gemm_fp8(OnecatSession sess,
   const bool perch_qpn8_direct =
       (desc->layout == ONECAT_LAYOUT_FP8_QPN8 && block_n == 1 && num_kb == 1 &&
        desc->m <= 24);
+  const size_t ws_skip = bytes_to_qpn8_align(desc->workspace);
   if (desc->m <= 16 || perch_qpn8_direct || desc->workspace == nullptr ||
-      desc->workspace_bytes == 0) {
+      desc->workspace_bytes <= ws_skip) {
     return launch_fp8_direct_kernel(desc, block_n, block_k, num_kb, cu_stream);
   }
 
   // Prefill fast path (M > 16):
-  //   - QPN8 + 16B-aligned workspace: transposed [K, cur] dequant + per-device
+  //   - QPN8: transposed [K, cur] dequant + per-device
   //     cached cuBLASLt(OP_N, OP_N, FP32-accum) (~108 TFLOPS Volta s884gemm,
   //     balanced chunking, zero cold autotune spike).
-  //   - Blockwise / unaligned fallback: [cur, K] dequant + the FP32-accumulating
+  //   - Blockwise: [cur, K] dequant + the FP32-accumulating
   //     cuBLASLt GEMM shared with onecat_gemm_fp16 (never an FP16 split-K
   //     reduction; no way back to cublasGemmEx, which may pick one). Full
   //     chunks are multiples of 8 columns, so that a weight whose N is one
@@ -486,11 +391,17 @@ extern "C" OnecatStatus onecat_gemm_fp8(OnecatSession sess,
   const int k = desc->k;
   const int n_align = (desc->layout == ONECAT_LAYOUT_FP8_QPN8) ? 32 : 8;
   const size_t bytes_per_row = static_cast<size_t>(k) * sizeof(half);
-  size_t chunk_n = desc->workspace_bytes / bytes_per_row;
+  size_t chunk_n = (desc->workspace_bytes - ws_skip) / bytes_per_row;
   chunk_n =
       (chunk_n / static_cast<size_t>(n_align)) * static_cast<size_t>(n_align);
   if (chunk_n == 0) {
     return launch_fp8_direct_kernel(desc, block_n, block_k, num_kb, cu_stream);
+  }
+  const bool use_lt_nn = (desc->layout == ONECAT_LAYOUT_FP8_QPN8);
+  OnecatStatus st =
+      use_lt_nn ? require_qpn8_aligned_codes(desc->weight_codes) : ONECAT_OK;
+  if (st != ONECAT_OK) {
+    return st;
   }
   if (chunk_n > static_cast<size_t>(n)) {
     chunk_n = static_cast<size_t>(n);
@@ -504,16 +415,13 @@ extern "C" OnecatStatus onecat_gemm_fp8(OnecatSession sess,
     }
   }
 
-  auto* w_buf = static_cast<half*>(desc->workspace);
+  auto* w_buf = reinterpret_cast<half*>(static_cast<char*>(desc->workspace) +
+                                        ws_skip);
   auto* out_ptr = static_cast<half*>(desc->output);
   const auto* codes = static_cast<const uint8_t*>(desc->weight_codes);
   const auto* scales = static_cast<const float*>(desc->weight_scales);
-  const bool use_lt_nn = (desc->layout == ONECAT_LAYOUT_FP8_QPN8) &&
-                         ((reinterpret_cast<uintptr_t>(w_buf) & 15u) == 0u) &&
-                         ((reinterpret_cast<uintptr_t>(codes) & 15u) == 0u);
 
   cublasHandle_t cublas = nullptr;
-  OnecatStatus st = ONECAT_OK;
   if (!use_lt_nn) {
     cublas = onecat::detail::unwrap_cublas(sess);
     st = check_cublas(cublasSetStream(cublas, cu_stream),
@@ -524,8 +432,7 @@ extern "C" OnecatStatus onecat_gemm_fp8(OnecatSession sess,
   }
 
   const bool can_vec8 = ((k & 7) == 0) && ((block_k & 7) == 0) &&
-                        ((reinterpret_cast<uintptr_t>(codes) & 7u) == 0u) &&
-                        ((reinterpret_cast<uintptr_t>(w_buf) & 15u) == 0u);
+                        ((reinterpret_cast<uintptr_t>(codes) & 7u) == 0u);
 
   for (int n0 = 0; n0 < n; n0 += static_cast<int>(chunk_n)) {
     const int cur = std::min<int>(static_cast<int>(chunk_n), n - n0);
@@ -560,16 +467,7 @@ extern "C" OnecatStatus onecat_gemm_fp8(OnecatSession sess,
         return st;
       }
     } else {
-      if (desc->layout == ONECAT_LAYOUT_FP8_QPN8) {
-        const int groups_k16 = k >> 4;
-        const int n_tiles = ceil_div(cur, 32);
-        const dim3 grid(static_cast<unsigned>(ceil_div(groups_k16, 4)),
-                        static_cast<unsigned>(n_tiles), 1u);
-        fp8_qpn8_dequant_slice_kernel<<<grid, 128, 0, cu_stream>>>(
-            reinterpret_cast<const uint4*>(codes), scales, w_buf, n0, cur, k,
-            block_n, block_k, num_kb);
-        st = check_kernel_launch("fp8_qpn8_dequant_slice_kernel");
-      } else if (can_vec8) {
+      if (can_vec8) {
         const int k_vec = k >> 3;
         const dim3 grid(static_cast<unsigned>(ceil_div(k_vec, threads)),
                         static_cast<unsigned>(std::min<int>(cur, 65535)), 1u);
@@ -640,10 +538,16 @@ OnecatStatus launch_fp8_qpn8_grouped2_prefill_sm70(
     return ONECAT_ERR_UNSUPPORTED;
   }
   const size_t bytes_per_row = static_cast<size_t>(k) * sizeof(half);
-  if (desc->workspace == nullptr || desc->workspace_bytes < bytes_per_row * 32u) {
+  const size_t ws_skip = bytes_to_qpn8_align(desc->workspace);
+  if (desc->workspace == nullptr ||
+      desc->workspace_bytes < ws_skip + bytes_per_row * 32u) {
     onecat::detail::set_last_error(
         "launch_fp8_qpn8_grouped2_prefill_sm70: workspace too small");
     return ONECAT_ERR_UNSUPPORTED;
+  }
+  OnecatStatus st = require_qpn8_aligned_codes(desc->weight_codes);
+  if (st != ONECAT_OK) {
+    return st;
   }
 
   const int target_dev = onecat::sm70::resolve_device(sess, stream);
@@ -658,7 +562,8 @@ OnecatStatus launch_fp8_qpn8_grouped2_prefill_sm70(
   }
   const cudaStream_t cu_stream = onecat::detail::unwrap_stream(stream);
 
-  size_t chunk_n = (desc->workspace_bytes / bytes_per_row / 32u) * 32u;
+  size_t chunk_n =
+      ((desc->workspace_bytes - ws_skip) / bytes_per_row / 32u) * 32u;
   if (chunk_n > static_cast<size_t>(half_n)) {
     chunk_n = static_cast<size_t>(half_n);
   } else if (chunk_n < static_cast<size_t>(half_n)) {
@@ -670,7 +575,8 @@ OnecatStatus launch_fp8_qpn8_grouped2_prefill_sm70(
     }
   }
 
-  auto* w_buf = static_cast<half*>(desc->workspace);
+  auto* w_buf = reinterpret_cast<half*>(static_cast<char*>(desc->workspace) +
+                                        ws_skip);
   const auto* in_base = static_cast<const half*>(desc->input);
   auto* out_base = static_cast<half*>(desc->output);
   const auto* codes_base = static_cast<const uint8_t*>(desc->weight_codes);
@@ -678,19 +584,6 @@ OnecatStatus launch_fp8_qpn8_grouped2_prefill_sm70(
   const size_t w_grp_bytes = static_cast<size_t>(half_n) * k;
   const size_t s_grp_elems =
       static_cast<size_t>(ceil_div(half_n, block_n)) * num_kb;
-  const bool use_lt_nn = ((reinterpret_cast<uintptr_t>(w_buf) & 15u) == 0u) &&
-                         ((reinterpret_cast<uintptr_t>(codes_base) & 15u) == 0u);
-
-  cublasHandle_t cublas = nullptr;
-  OnecatStatus st = ONECAT_OK;
-  if (!use_lt_nn) {
-    cublas = onecat::detail::unwrap_cublas(sess);
-    st = check_cublas(cublasSetStream(cublas, cu_stream),
-                      "grouped2_prefill cublasSetStream");
-    if (st != ONECAT_OK) {
-      return st;
-    }
-  }
 
   for (int g = 0; g < 2; ++g) {
     const half* in_g = in_base + static_cast<size_t>(g) * m * k;
@@ -701,49 +594,30 @@ OnecatStatus launch_fp8_qpn8_grouped2_prefill_sm70(
     for (int n0 = 0; n0 < half_n; n0 += static_cast<int>(chunk_n)) {
       const int cur = std::min<int>(static_cast<int>(chunk_n), half_n - n0);
       const int groups_k16 = k >> 4;
-      if (use_lt_nn) {
-        const int gx = ceil_div(cur >> 5, 4);
-        const int gy4 = ceil_div(groups_k16, 4);
-        if (gx * gy4 >= 480) {
-          const dim3 grid(static_cast<unsigned>(gx),
-                          static_cast<unsigned>(gy4), 1u);
-          fp8_qpn8_dequant_kn_slice_kernel<4><<<grid, 128, 0, cu_stream>>>(
-              reinterpret_cast<const uint4*>(codes_g), scales_g, w_buf, n0, cur,
-              cur, k, block_n, block_k, num_kb);
-        } else {
-          const dim3 grid(static_cast<unsigned>(gx),
-                          static_cast<unsigned>(ceil_div(groups_k16, 2)), 1u);
-          fp8_qpn8_dequant_kn_slice_kernel<2><<<grid, 128, 0, cu_stream>>>(
-              reinterpret_cast<const uint4*>(codes_g), scales_g, w_buf, n0, cur,
-              cur, k, block_n, block_k, num_kb);
-        }
-        st = check_kernel_launch("fp8_qpn8_dequant_kn_slice_kernel(grouped2)");
-        if (st != ONECAT_OK) {
-          return st;
-        }
-        // Direct-strided store into `out_base[:, g*half_n + n0 : +cur]` (`ldc = n`).
-        st = cublaslt_nn_f16_f32acc(sess, dev_id, cur, m, k, 1.0f, w_buf, cur,
-                                    in_g, k, out_g + n0, n, cu_stream);
-        if (st != ONECAT_OK) {
-          return st;
-        }
-      } else {
-        const dim3 grid(static_cast<unsigned>(ceil_div(groups_k16, 4)),
-                        static_cast<unsigned>(ceil_div(cur, 32)), 1u);
-        fp8_qpn8_dequant_slice_kernel<<<grid, 128, 0, cu_stream>>>(
+      const int gx = ceil_div(cur >> 5, 4);
+      const int gy4 = ceil_div(groups_k16, 4);
+      if (gx * gy4 >= 480) {
+        const dim3 grid(static_cast<unsigned>(gx),
+                        static_cast<unsigned>(gy4), 1u);
+        fp8_qpn8_dequant_kn_slice_kernel<4><<<grid, 128, 0, cu_stream>>>(
             reinterpret_cast<const uint4*>(codes_g), scales_g, w_buf, n0, cur,
-            k, block_n, block_k, num_kb);
-        st = check_kernel_launch("fp8_qpn8_dequant_slice_kernel(grouped2)");
-        if (st != ONECAT_OK) {
-          return st;
-        }
-        st = gemm_fp16_tn_fp32acc(sess, cublas, dev_id, m, cur, k, 1.0f, 0.0f,
-                                  in_g, w_buf, out_g + n0, n, false, false,
-                                  "onecat_gemm_fp8_grouped2 prefill",
-                                  cu_stream);
-        if (st != ONECAT_OK) {
-          return st;
-        }
+            cur, k, block_n, block_k, num_kb);
+      } else {
+        const dim3 grid(static_cast<unsigned>(gx),
+                        static_cast<unsigned>(ceil_div(groups_k16, 2)), 1u);
+        fp8_qpn8_dequant_kn_slice_kernel<2><<<grid, 128, 0, cu_stream>>>(
+            reinterpret_cast<const uint4*>(codes_g), scales_g, w_buf, n0, cur,
+            cur, k, block_n, block_k, num_kb);
+      }
+      st = check_kernel_launch("fp8_qpn8_dequant_kn_slice_kernel(grouped2)");
+      if (st != ONECAT_OK) {
+        return st;
+      }
+      // Direct-strided store into `out_base[:, g*half_n + n0 : +cur]` (`ldc = n`).
+      st = cublaslt_nn_f16_f32acc(sess, dev_id, cur, m, k, 1.0f, w_buf, cur,
+                                  in_g, k, out_g + n0, n, cu_stream);
+      if (st != ONECAT_OK) {
+        return st;
       }
     }
   }

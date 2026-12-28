@@ -132,6 +132,22 @@ inline void select_sm70_lt_nn_algo(cublasLtHandle_t lt, void* ws,
   const bool allow_splitk =
       (ctas_64x64 < sms) && (k_lt >= 2048) && (ws != nullptr) && (ws_bytes > 0);
 
+  // Short grids: eight parts of K on 64x64 tiles, beyond the two to four parts
+  // the model below weighs. They pay where the parts leave SMs idle at one CTA
+  // each, and up to two full waves (two CTAs per SM) once a part is long enough
+  // (K >= 5120) to outweigh the shared SM and the sum of the parts; a weight of
+  // a single tile column (m_lt <= 64) was slower there in some shapes. At most
+  // half an SM count of tiles splits here, which keeps the promise above.
+  constexpr int32_t kShortGridParts = 8;
+  const int64_t split_ctas = ctas_64x64 * kShortGridParts;
+  if (k_lt >= 1024 && ws != nullptr &&
+      (split_ctas < sms ||
+       (split_ctas <= 4 * sms && k_lt >= 5120 && m_lt > 64)) &&
+      try_check_tile(21, 15u, kShortGridParts, plan.algo, plan.req_ws)) {
+    plan.has_algo = true;
+    return;
+  }
+
   struct NnSpec {
     int algo_id;
     uint32_t tile_id;
