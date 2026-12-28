@@ -8,7 +8,7 @@
 //   - Single-process `kv_replica_group` host RAM deduplication & leader-only D2H writes
 //   - Linux NUMA interleave guard preventing Socket-0 exhaustion on multi-socket nodes
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::HashMap;
 use std::sync::Arc;
 
 use anyhow::{Context, Result, bail};
@@ -385,12 +385,10 @@ pub(super) struct RankHiCacheHost {
     kv_block_bytes: usize,
     max_slots: usize,
     gdn_slot_bytes: usize,
-    max_gdn_host_bufs: usize,
     replica_group_size: usize,
     is_replica_leader: bool,
     slot_hashes: HashMap<usize, u64>,
     gdn_bufs: HashMap<usize, HostSlotBuf>,
-    gdn_buf_order: VecDeque<usize>,
     gdn_free_bufs: Vec<HostSlotBuf>,
     dma_stream: Stream,
     compute_ready_ev: Event,
@@ -465,18 +463,15 @@ impl RankHiCacheHost {
             gdn_slot_kb = format_args!("{:.1}", gdn_slot_bytes as f64 / 1024.0),
             "allocated unified L2 pinned CPU host HiCache slab (batched page_first DMA)"
         );
-        let max_gdn_host_bufs = hicache_max_gdn_host_bufs(per_rank_bytes, gdn_slot_bytes);
         Ok(Some(Self {
             kv_slab,
             kv_block_bytes,
             max_slots,
             gdn_slot_bytes,
-            max_gdn_host_bufs,
             replica_group_size,
             is_replica_leader,
             slot_hashes: HashMap::new(),
             gdn_bufs: HashMap::new(),
-            gdn_buf_order: VecDeque::new(),
             gdn_free_bufs: Vec::new(),
             dma_stream,
             compute_ready_ev,
@@ -490,35 +485,30 @@ impl RankHiCacheHost {
             return false;
         }
         evict_ops.iter().any(|op| {
-            op.src_state_slab_slot.is_some()
-                && !self.gdn_bufs.contains_key(&op.l2_slot_id)
-                && self.gdn_bufs.len() < self.max_gdn_host_bufs
+            op.src_state_slab_slot.is_some() && !self.gdn_bufs.contains_key(&op.l2_slot_id)
         })
+    }
+
+    fn recycle_gdn_buf(&mut self, l2_slot_id: usize) {
+        if let Some(old) = self.gdn_bufs.remove(&l2_slot_id)
+            && self.gdn_free_bufs.len() < MAX_RECYCLED_GDN_HOST_BUFS
+        {
+            self.gdn_free_bufs.push(old);
+        }
     }
 
     fn apply_gdn_drops(&mut self, evict_ops: &[HiCacheEvictOp]) {
         for op in evict_ops {
             if op.l1_block_id == onecat_kv::HICACHE_DROP_GDN_ONLY_L1_BLOCK {
-                self.gdn_buf_order.retain(|&s| s != op.l2_slot_id);
-                if let Some(old) = self.gdn_bufs.remove(&op.l2_slot_id)
-                    && self.gdn_free_bufs.len() < MAX_RECYCLED_GDN_HOST_BUFS
-                {
-                    self.gdn_free_bufs.push(old);
-                }
+                self.recycle_gdn_buf(op.l2_slot_id);
             }
         }
     }
 
+    /// Which state leaves when they become too many is the scheduler's choice alone (it sends a drop):
+    /// a rank that chose for itself could take one that the same step restores.
     fn alloc_or_reuse_gdn_buf(&mut self, l2_slot_id: usize) -> Result<&mut HostSlotBuf> {
         if !self.gdn_bufs.contains_key(&l2_slot_id) {
-            if self.gdn_bufs.len() >= self.max_gdn_host_bufs {
-                while let Some(oldest_slot) = self.gdn_buf_order.pop_front() {
-                    if let Some(recycled) = self.gdn_bufs.remove(&oldest_slot) {
-                        self.gdn_free_bufs.push(recycled);
-                        break;
-                    }
-                }
-            }
             let fresh = match self.gdn_free_bufs.pop() {
                 Some(b) => b,
                 None => match PinnedBuf::zeroed(self.gdn_slot_bytes) {
@@ -534,8 +524,6 @@ impl RankHiCacheHost {
                 },
             };
             self.gdn_bufs.insert(l2_slot_id, fresh);
-            self.gdn_buf_order.retain(|&s| s != l2_slot_id);
-            self.gdn_buf_order.push_back(l2_slot_id);
         }
         self.gdn_bufs
             .get_mut(&l2_slot_id)
@@ -647,12 +635,7 @@ impl RankHiCacheHost {
                     &self.dma_done_ev,
                 )?;
             } else if should_clear_gdn_buf_on_evict(prev_hash, op.block_hash) {
-                self.gdn_buf_order.retain(|&s| s != op.l2_slot_id);
-                if let Some(old) = self.gdn_bufs.remove(&op.l2_slot_id)
-                    && self.gdn_free_bufs.len() < MAX_RECYCLED_GDN_HOST_BUFS
-                {
-                    self.gdn_free_bufs.push(old);
-                }
+                self.recycle_gdn_buf(op.l2_slot_id);
             }
             self.slot_hashes.insert(op.l2_slot_id, op.block_hash);
         }

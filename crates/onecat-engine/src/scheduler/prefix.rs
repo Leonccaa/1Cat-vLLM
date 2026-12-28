@@ -211,6 +211,23 @@ impl ContinuousScheduler {
         }
     }
 
+    /// A GPU slot for a state that comes back from the host. The state that makes room for it can push
+    /// others down to HiCache and over its limit there, but never `keep`, the one to be restored.
+    fn alloc_restore_slot(&mut self, keep: Option<u64>) -> Option<i32> {
+        if let Some(hash) = keep {
+            self.kv_pool.pin_hicache(hash);
+        }
+        let slot = self
+            .hybrid_cache
+            .as_mut()
+            .and_then(HybridPrefixCache::alloc_checkpoint_slot);
+        self.sync_state_unit_evictions(true);
+        if let Some(hash) = keep {
+            self.kv_pool.unpin_hicache(hash);
+        }
+        slot
+    }
+
     pub(super) fn sync_hybrid_evictions(&mut self) {
         let evicted = self.kv_pool.take_evicted_hashes();
         if evicted.is_empty() {
@@ -763,12 +780,9 @@ impl ContinuousScheduler {
                     .count_unpinned_prefix_blocks(&l2_peek.hashes[..l2_peek.l1_blocks]);
                 let l2_needed = l2_total_blocks.saturating_sub(l2_peek.l1_blocks);
                 if newly_pinned + l2_needed < self.kv_pool.free_blocks()
-                    && let Some(dst_slot) = self
-                        .hybrid_cache
-                        .as_mut()
-                        .and_then(HybridPrefixCache::alloc_checkpoint_slot)
+                    && let Some(dst_slot) =
+                        self.alloc_restore_slot(with_kv.then_some(boundary_hash))
                 {
-                    self.sync_state_unit_evictions(true);
                     let promote_op = if !with_kv {
                         self.l2_state_cache
                             .as_mut()

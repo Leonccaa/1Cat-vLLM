@@ -522,3 +522,45 @@ fn prefill_lane_never_drops_checkpoints_when_l1_slots_fill_under_l2_offload() {
     let out_c = rxc.try_recv().unwrap();
     assert_eq!(out_c.cached_tokens, 64);
 }
+
+#[test]
+fn a_state_chosen_for_a_restore_is_not_dropped_to_make_room_for_it() {
+    let tok = TestTok;
+    let bpb = 4096usize;
+    let mut restored = 0;
+    // Two states fit on the GPU, two in the state tier, `cap` in HiCache. As many prompts as states
+    // fit, or one or two more, come again and again, each time in another order.
+    for (cap, more) in [(1, 0), (2, 0), (2, 1), (3, 0), (3, 1), (4, 2)] {
+        let kv = PagedKvPool::new(12, 4, true);
+        let mut sched = ContinuousScheduler::new(kv, 8, 4, 32, 128, true, 0, 0, vec![999])
+            .with_hybrid_prefix_cache(9, 2)
+            .with_hicache(256 * bpb, bpb)
+            .with_l2_state_cache(2);
+        sched.set_hicache_max_gdn_snapshots(cap);
+        let prompts = 4 + cap + more;
+        let mut rxs = Vec::new();
+        for id in 0..40 * prompts {
+            let i = 1 + (id * (1 + id / prompts % 3) + id / prompts) % prompts;
+            let first = 100 * i as i32;
+            let (req, rx) = make_req(id as u64 + 1, (first..first + 13).collect(), 1);
+            rxs.push(rx);
+            sched.enqueue(req);
+            while let Some(ScheduledWork::Standard(step)) = sched.schedule_next() {
+                for op in &step.hicache_prefetch_ops {
+                    if op.dst_gdn_snapshot_slot.is_none() {
+                        continue;
+                    }
+                    restored += 1;
+                    let gone = step.hicache_evict_ops.iter().any(|e| {
+                        e.l1_block_id == onecat_kv::HICACHE_DROP_GDN_ONLY_L1_BLOCK
+                            && e.l2_slot_id == op.l2_slot_id
+                    });
+                    assert!(!gone, "cap {cap}: a step restores the state it drops");
+                }
+                let tokens = vec![99i32; step.seqs.len()];
+                sched.commit_step(&step, &tokens, &tok);
+            }
+        }
+    }
+    assert!(restored > 0, "no state came back from HiCache");
+}

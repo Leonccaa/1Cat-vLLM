@@ -111,6 +111,19 @@ impl PagedKvPool {
         }
     }
 
+    /// Keeps a HiCache entry, with its state, until [`Self::unpin_hicache`].
+    pub fn pin_hicache(&mut self, block_hash: u64) {
+        if let Some(ref mut l2) = self.hicache {
+            l2.pin_hashes(&[block_hash]);
+        }
+    }
+
+    pub fn unpin_hicache(&mut self, block_hash: u64) {
+        if let Some(ref mut l2) = self.hicache {
+            l2.unpin_hashes(&[block_hash]);
+        }
+    }
+
     /// Releases in-flight L2 prefetch pins once the GPU step carrying `ops` has finished.
     pub fn unpin_hicache_prefetch_ops(&mut self, ops: &[HiCachePrefetchOp]) {
         if let Some(ref mut l2) = self.hicache {
