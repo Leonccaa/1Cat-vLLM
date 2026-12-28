@@ -3,6 +3,22 @@
 // Prefill MoE tile planner, numerical parity, 0-ULP L2-cached vs streaming
 // bit-exact verification, and M=4096 microbenchmark suite for SM70 NVFP4 &
 // MXFP4 QPN (single-launch pure BM=64 BK=128).
+//
+// The prompt path of onecat_moe_nvfp4_grouped_forward cuts the rows of every
+// expert into tiles of up to 96 rows. The blocks of the W13 kernel go to the
+// SMs in the order of the tiles, and a block reads the weights of its expert.
+// A long tile at the end keeps the other SMs waiting. Where the W13 weights of
+// an expert are larger than half of L2, its tiles must also be neighbors to
+// find them there. This test reads the tile list that a call leaves in its
+// workspace and checks on both sides of that border that
+//   - every row of every expert is in exactly one tile,
+//   - with large weights, the tiles of an expert with more than one stand one
+//     behind the other, in the order of its rows, before all experts with one
+//     tile, and
+//   - of all other tiles, those of three bands of 32 rows come before those of
+//     two, and these before those of one.
+// The experts get 0 to 193 rows, on both sides of every border, and there are
+// fewer, as many and more of them than the plan kernel has threads.
 
 #include "moe_nvfp4_fixture.cuh"
 
@@ -41,8 +57,8 @@ void fill_mxfp4_scales(void* p, size_t n) {
   CHECK_CU(cudaGetLastError());
 }
 
-int check_tiles(OnecatSession sess, OnecatStream stream, int E) {
-  constexpr int H = 256, I = 128;
+int check_tiles(OnecatSession sess, OnecatStream stream, int E, int H, int I,
+                bool keep_together) {
   const int rows_of[] = {0, 1, 32, 33, 64, 65, 96, 97, 192, 193};
   std::vector<int> count(E);
   std::vector<int32_t> ids;
@@ -111,7 +127,7 @@ int check_tiles(OnecatSession sess, OnecatStream stream, int E) {
     offset[e + 1] = offset[e] + count[e];
     expected += (count[e] + kTileRows - 1) / kTileRows;
   }
-  int wrong = 0, late = 0;
+  int wrong = 0, apart = 0, late = 0;
   std::vector<int> seen(M);
   for (int t = 0; t < std::min<int>(tiles, max_tiles); ++t) {
     const int e = expert[t], first = start[t];
@@ -122,15 +138,27 @@ int check_tiles(OnecatSession sess, OnecatStream stream, int E) {
       continue;
     }
     for (int r = 0; r < rows[t]; ++r) ++seen[first + r];
-    late += t > 0 && (rows[t] - 1) / kBandRows > (rows[t - 1] - 1) / kBandRows;
+    const bool split = keep_together && count[e] > kTileRows;
+    apart +=
+        split && first != offset[e] &&
+        (t == 0 || expert[t - 1] != e || start[t - 1] != first - kTileRows);
+    if (t == 0) continue;
+    const int prev = expert[t - 1];
+    if (prev < 0 || prev >= E) continue;  // counted as wrong
+    const bool prev_split = keep_together && count[prev] > kTileRows;
+    late += (split && !prev_split) ||
+            (!split && !prev_split &&
+             (rows[t] - 1) / kBandRows > (rows[t - 1] - 1) / kBandRows);
   }
   const int not_once =
       M - static_cast<int>(std::count(seen.begin(), seen.end(), 1));
-  const bool ok = tiles == expected && !wrong && !not_once && !late;
-  std::printf("[%s] %d experts, %d rows: %d of %d tiles, %d wrong, %d rows not "
-              "in one tile, %d tiles after a shorter one\n",
-              ok ? "PASS" : "FAIL", E, M, tiles, expected, wrong, not_once,
-              late);
+  const bool ok = tiles == expected && !wrong && !not_once && !apart && !late;
+  std::printf(
+      "[%s] H=%d I=%d, %d experts, %d rows: %d of %d tiles, %d wrong, "
+      "%d rows not in one tile, %d tiles apart from their expert, "
+      "%d out of order\n",
+      ok ? "PASS" : "FAIL", H, I, E, M, tiles, expected, wrong, not_once, apart,
+      late);
   return ok ? 0 : 1;
 }
 
@@ -1119,7 +1147,17 @@ int main() {
   CHECK_OK(onecat_stream_create(sess, 0, &stream));
   int failures = 0;
   for (int experts : {100, 256, 300, 513}) {
-    failures += check_tiles(sess, stream, experts);
+    failures += check_tiles(sess, stream, experts, 256, 128, false);
+  }
+  // The widest expert of hidden size 4096 that still fits into half of L2, and
+  // the next wider one.
+  int l2_bytes = 0;
+  CHECK_CU(cudaDeviceGetAttribute(&l2_bytes, cudaDevAttrL2CacheSize, 0));
+  constexpr int kHidden = 4096, kStep = 128;
+  const int fits = l2_bytes / 2 / kHidden / kStep * kStep;
+  for (int experts : {100, 300}) {
+    failures += check_tiles(sess, stream, experts, kHidden, fits, false);
+    failures += check_tiles(sess, stream, experts, kHidden, fits + kStep, true);
   }
   // DSv4.1-Flash exact H/I/top_k/swiglu_limit (H%128==0, I%128==64) + mixed
   // multi-tile (>64) & single-tile (<=64) + shared + N-slice.

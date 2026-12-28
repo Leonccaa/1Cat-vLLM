@@ -39,6 +39,9 @@ using onecat::sm70::wload::h2_bits;
 using onecat::sm70::wload::mma_m8n8k4_f32;
 
 constexpr int kNvfp4PfTileM = 96;
+// The tiles of one expert are kept together if its W13 weights (H * I bytes)
+// are larger than L2 divided by this.
+constexpr int kNvfp4PfL2Divisor = 2;
 
 __device__ __forceinline__ uint4 nvfp4_pf_ldg_cs_u4(const void* ptr) {
   uint4 v;
@@ -188,24 +191,39 @@ __global__ __launch_bounds__(256) void nvfp4_pf_hist_kernel(
 // Lays the rows of the experts one behind the other and cuts them into tiles.
 // Tiles of three bands come first and tiles of one band last, so that the
 // blocks at the end of a kernel, when SMs run out of work, are short ones.
-__global__ __launch_bounds__(256) void nvfp4_pf_scan_schedule_kernel(
+// With KeepTogether the experts with more than one tile come before all of
+// these, the tiles of each one behind the other: the block of every tile reads
+// the weights of its expert, and neighbors find them in L2.
+// The second launch bound lets ptxas take more registers for the KeepTogether
+// instance, which spills to the stack without it; 0 leaves the other as it is.
+template <bool KeepTogether>
+__global__
+__launch_bounds__(256, KeepTogether ? 1 : 0) void nvfp4_pf_scan_schedule_kernel(
     const int32_t* __restrict__ counts, int32_t* __restrict__ offsets,
     int32_t* __restrict__ cursors, int32_t* __restrict__ tile_exp,
     int32_t* __restrict__ tile_start, int32_t* __restrict__ tile_count,
     int32_t* __restrict__ num_tiles, int E) {
-  // Sums over the experts: rows; tiles of three bands; tiles of two bands and,
-  // 16 bits up, of one. Only an expert's last tile has less than three.
-  constexpr int kSums = 3;
+  // Sums over the experts: rows; with KeepTogether, tiles of the experts kept
+  // together; of the others, tiles of three bands; of two bands and, 16 bits
+  // up, of one. Only an expert's last tile has less than three.
+  constexpr int kThree = KeepTogether ? 2 : 1;
+  constexpr int kShort = kThree + 1;
+  constexpr int kSums = kShort + 1;
   __shared__ int s_warp[kSums][8];
   __shared__ int s_total[kSums];
   const int tx = static_cast<int>(threadIdx.x);
   const int lane = tx & 31;
   const int warp = tx >> 5;
-  auto sums_of = [](int c, int (&n)[kSums]) {
-    const int last = c % kNvfp4PfTileM;
+  auto together = [](int c) { return KeepTogether && c > kNvfp4PfTileM; };
+  auto sums_of = [&together](int c, int (&n)[kSums]) {
+    const int rest = c % kNvfp4PfTileM;
     n[0] = c;
-    n[1] = c / kNvfp4PfTileM + (last > 64);
-    n[2] = last > 64 || last == 0 ? 0 : (last > 32 ? 1 : 1 << 16);
+    if constexpr (KeepTogether) {
+      n[1] = together(c) ? (c + kNvfp4PfTileM - 1) / kNvfp4PfTileM : 0;
+    }
+    n[kThree] = together(c) ? 0 : c / kNvfp4PfTileM + (rest > 64);
+    n[kShort] =
+        together(c) || rest > 64 || rest == 0 ? 0 : (rest > 32 ? 1 : 1 << 16);
   };
 
   if (tx < kSums) s_total[tx] = 0;
@@ -217,8 +235,9 @@ __global__ __launch_bounds__(256) void nvfp4_pf_scan_schedule_kernel(
     for (int i = 0; i < kSums; ++i) atomicAdd(&s_total[i], n[i]);
   }
   __syncthreads();
-  const int first2 = s_total[1];
-  const int first1 = first2 + (s_total[2] & 0xFFFF);
+  const int first3 = KeepTogether ? s_total[1] : 0;
+  const int first2 = first3 + s_total[kThree];
+  const int first1 = first2 + (s_total[kShort] & 0xFFFF);
 
   int run[kSums] = {};
   for (int base = 0; base < E; base += 256) {
@@ -250,11 +269,14 @@ __global__ __launch_bounds__(256) void nvfp4_pf_scan_schedule_kernel(
     if (e < E) {
       offsets[e] = v[0];
       cursors[e] = v[0];
+      // One counter for both kinds, in a register: increments chosen per tile
+      // between two counters or elements of v would put them on the stack.
+      int next = together(c) ? v[1] : first3 + v[kThree];
       for (int at = 0; at < c; at += kNvfp4PfTileM) {
         const int rows = min(c - at, kNvfp4PfTileM);
-        const int t = rows > 64   ? v[1]++
-                      : rows > 32 ? first2 + (v[2] & 0xFFFF)
-                                  : first1 + (v[2] >> 16);
+        const int t = together(c) || rows > 64 ? next++
+                      : rows > 32              ? first2 + (v[kShort] & 0xFFFF)
+                                               : first1 + (v[kShort] >> 16);
         tile_exp[t] = e;
         tile_start[t] = v[0] + at;
         tile_count[t] = rows;
@@ -264,7 +286,7 @@ __global__ __launch_bounds__(256) void nvfp4_pf_scan_schedule_kernel(
   }
   if (tx == 0) {
     offsets[E] = run[0];
-    num_tiles[0] = first1 + (run[2] >> 16);
+    num_tiles[0] = first1 + (run[kShort] >> 16);
   }
 }
 
@@ -1199,14 +1221,23 @@ OnecatStatus launch_moe_nvfp4_prefill(const OnecatMoeNvfp4GroupedDesc* d,
       "nvfp4_pf memset counts");
   if (st != ONECAT_OK) return st;
 
+  int l2_bytes = 0;
+  st = onecat::detail::check_cuda(
+      cudaDeviceGetAttribute(&l2_bytes, cudaDevAttrL2CacheSize, dev_id),
+      "nvfp4_pf L2 size");
+  if (st != ONECAT_OK) return st;
+  const bool keep_together =
+      static_cast<int64_t>(H) * I * kNvfp4PfL2Divisor > l2_bytes;
+
   const int hblk = std::min(ceil_div(S, 256), 256);
   const size_t hist_smem =
       (E <= 1024) ? static_cast<size_t>(E) * sizeof(int32_t) : 0u;
   nvfp4_pf_hist_kernel<<<hblk, 256, hist_smem, cs>>>(d->expert_ids, counts, S,
                                                      E);
-  nvfp4_pf_scan_schedule_kernel<<<1, 256, 0, cs>>>(
-      counts, offsets, cursors, tile_exp, tile_start, tile_count, num_tiles_p,
-      E);
+  const auto schedule = keep_together ? nvfp4_pf_scan_schedule_kernel<true>
+                                      : nvfp4_pf_scan_schedule_kernel<false>;
+  schedule<<<1, 256, 0, cs>>>(counts, offsets, cursors, tile_exp, tile_start,
+                              tile_count, num_tiles_p, E);
   nvfp4_pf_scatter_kernel<<<hblk, 256, 0, cs>>>(
       d->expert_ids, cursors, sorted_tok, inv_perm, S, E, tk);
 
