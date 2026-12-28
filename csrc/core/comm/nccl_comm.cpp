@@ -798,6 +798,17 @@ OnecatStatus onecat_comm_barrier(OnecatComm comm, OnecatStream stream) {
       "ncclAllReduce(barrier)");
 }
 
+OnecatStatus onecat_comm_forget_buffers(OnecatComm comm) {
+  if (!comm) {
+    onecat::detail::set_last_error("onecat_comm_forget_buffers: comm is NULL");
+    return ONECAT_ERR_INVALID_ARG;
+  }
+  if (comm->backend == onecat::comm::CommBackend::LOCAL_P2P) {
+    onecat::comm::p2p_forget_buffers(comm);
+  }
+  return ONECAT_OK;
+}
+
 OnecatStatus onecat_comm_abort(OnecatComm comm) {
   if (!comm) {
     onecat::detail::set_last_error("onecat_comm_abort: comm is NULL");

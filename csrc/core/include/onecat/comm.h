@@ -134,6 +134,12 @@ OnecatStatus onecat_comm_all_reduce_rms_norm_fp16(
 
 OnecatStatus onecat_comm_barrier(OnecatComm comm, OnecatStream stream);
 
+// Forgets where the peers keep their buffers. Some collectives ask for that once
+// for each buffer of their own rank and never again. Every rank calls this when
+// the buffers it used with `comm` are gone, before the first collective with new
+// ones. Waits for nothing.
+OnecatStatus onecat_comm_forget_buffers(OnecatComm comm);
+
 // Aborts the collectives of the comm's group after a rank failed: every rank
 // that waits for data of a peer inside a kernel of the group (graph or not)
 // traps well within a second, so its next stream synchronisation reports

@@ -847,6 +847,13 @@ OnecatStatus p2p_recv(OnecatComm comm, void* buf, size_t nbytes,
   return ONECAT_OK;
 }
 
+void p2p_forget_buffers(OnecatComm comm) {
+  auto& g = *comm->p2p_group;
+  std::lock_guard<std::mutex> lk(g.ptr_cache_mu);
+  for (auto& entry : g.ptr_cache[comm->rank]) entry = {};
+  g.ptr_cache_next[comm->rank] = 0;
+}
+
 OnecatStatus p2p_abort(OnecatComm comm) {
   auto& g = *comm->p2p_group;
   if (g.abort_word &&

@@ -378,6 +378,10 @@ pub(super) fn capture_mtp_bucket_lockstep(
 pub(super) fn rank_worker_init(ctx: &RankCtx) -> Result<(ActiveRankState, RankInitReport)> {
     let init_res = (|| -> Result<_> {
         ctx.sess.bind_thread()?;
+        // After a sleep the group is still the same, but all buffers are new.
+        if let Some(ref comm) = ctx.comm {
+            onecat_ops::comm::forget_buffers(comm)?;
+        }
         load_gemm_code(&ctx.sess, ctx.sess.compute_stream())?;
 
         // Start optional rank-local sidecar page-cache warm-up BEFORE WeightArena loading

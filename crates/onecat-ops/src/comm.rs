@@ -354,6 +354,14 @@ pub fn barrier(comm: &Comm, stream: OnecatStream) -> Result<()> {
     Ok(())
 }
 
+/// Forgets where the peers of this rank keep their buffers, which some collectives ask for only once.
+/// Every rank has to call it when the buffers it used with `comm` are gone, before the first
+/// collective with new ones: an address can come back on one rank and move on another.
+pub fn forget_buffers(comm: &Comm) -> Result<()> {
+    check(unsafe { ffi::onecat_comm_forget_buffers(comm.raw()) })?;
+    Ok(())
+}
+
 /// Aborts the collectives of `comm`'s group after a rank failed: every rank that waits inside a
 /// kernel of the group for data of a peer traps well within a second, so its next stream
 /// synchronisation reports an error instead of hanging. The group is dead afterwards, and so are
