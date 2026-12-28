@@ -2708,6 +2708,29 @@ bool run_gdn_verify_3in1_case(OnecatSession sess, OnecatStream st,
                    "gdn_verify_3in1 out_k16 bitwise exact vs output");
       }
     }
+
+    // A sequence without a state gets zeros, the others what they had.
+    std::vector<int32_t> h_lost = h_slots;
+    h_lost[0] = -1;
+    CHECK_TRUE(d_slots.upload(h_lost, st), "upload a slot that doesn't exist");
+    std::vector<__half> lost_out_h, lost_k16_h, lost_cs_h;
+    std::vector<float> lost_ss_f;
+    if (!run_3in1_pass(d_o_f32.ptr, true, lost_out_h, lost_k16_h, lost_cs_h,
+                       lost_ss_f)) {
+      return false;
+    }
+    CHECK_TRUE(d_slots.upload(h_slots, st), "upload the slots again");
+    const size_t lost = static_cast<size_t>(h_qs_r2[1]) * total_v;
+    for (size_t i = 0; i < ver_out_h.size(); ++i) {
+      const unsigned short want =
+          i < lost ? 0u : __half_as_ushort(ver_out_h[i]);
+      const size_t tok = i / total_v, col = i % total_v;
+      const size_t k16 =
+          (col / 16 * static_cast<size_t>(ntok_r2) + tok) * 16 + col % 16;
+      CHECK_TRUE(__half_as_ushort(lost_out_h[i]) == want &&
+                     __half_as_ushort(lost_k16_h[k16]) == want,
+                 "gdn_verify_3in1 one sequence without a state");
+    }
   }
 
   if (compare_null_f16_degrades) {
@@ -2744,7 +2767,7 @@ bool run_gdn_verify_3in1_case(OnecatSession sess, OnecatStream st,
 
 bool test_gdn_verify_3in1_f32_scratch(OnecatSession sess, OnecatStream st) {
   std::printf(
-      "[RUN ] test_gdn_verify_3in1_f32_scratch (R0=0..5, VStrips=1/2/4, "
+      "[RUN ] test_gdn_verify_3in1_f32_scratch (R0=0..5, 1 to 48 sequences, "
       "1e-4 pre-RMSNorm parity)\n");
 
   // 0. Host validation: misaligned or output-aliasing `o_f32_scratch` rejected.
@@ -2817,6 +2840,23 @@ bool test_gdn_verify_3in1_f32_scratch(OnecatSession sess, OnecatStream st) {
                                 {5, 4, 6, 3, 5, 1, 2, 4}, 0.4f, 0.15f, 1e-6f,
                                 true, false, 9601u)) {
     return false;
+  }
+
+  // All 128 rows of a head in one block (121 to 240 heads and more than 320),
+  // and two blocks a head in between.
+  for (const int32_t seqs : {20, 34, 48}) {
+    std::vector<int32_t> r0(seqs), tc(seqs);
+    for (int32_t i = 0; i < seqs; ++i) {
+      r0[i] = i % 6;
+      tc[i] = 1 + (i * 5 + 2) % 6;
+    }
+    char lbl[48];
+    std::snprintf(lbl, sizeof(lbl), "seq=%d R0=0..5 Tc=1..6", seqs);
+    if (!run_gdn_verify_3in1_case(sess, st, lbl, r0, tc, 0.4f, 0.15f,
+                                  seqs == 34 ? -1e-6f : 1e-6f, true, false,
+                                  9800u + static_cast<uint32_t>(seqs))) {
+      return false;
+    }
   }
 
   // 4. Extreme small pre-RMSNorm scales (1e-4 regime): standard eps + FP16
