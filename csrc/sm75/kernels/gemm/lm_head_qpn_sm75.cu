@@ -171,32 +171,36 @@ __global__ __launch_bounds__(64, 8) void int4_qpn4_quant_pack_sm75_kernel(
 // 3. Optional FP16 BA Tail (QPN8 / QPN4 GEMM kernels in lm_head_qpn_scan_sm75.cuh)
 // ============================================================================
 
+// The fused b/a projection, [m, ba_n] = alpha * a @ ba_weight^T in FP16. With
+// a_out the first ba_n / 2 columns go to b_out and the others to a_out. Grid
+// (m, ceil(ba_n / 4)): a block computes four columns of one row, so the rows run
+// side by side and a row has the same bits at any number of rows. Blocks start x
+// first, so blocks next to each other read the same weight columns.
 __global__ __launch_bounds__(128, 4) void ba_fp16_tail_sm75_kernel(
     const half* __restrict__ a, const half* __restrict__ ba_w,
-    half* __restrict__ b_out, half* __restrict__ a_out, int m, int ba_n, int k,
+    half* __restrict__ b_out, half* __restrict__ a_out, int ba_n, int k,
     float alpha) {
-  const int row_out = static_cast<int>(blockIdx.x) * 4 + (threadIdx.x >> 5);
+  const int row_out = static_cast<int>(blockIdx.y) * 4 + (threadIdx.x >> 5);
   const int lane = static_cast<int>(threadIdx.x) & 31;
   if (row_out >= ba_n) return;
+  const int mi = static_cast<int>(blockIdx.x);
   const int half_ba = ba_n >> 1;
   const half* w_row = ba_w + static_cast<size_t>(row_out) * k;
-  for (int mi = 0; mi < m; ++mi) {
-    const half* a_row = a + static_cast<size_t>(mi) * k;
-    float acc = 0.0f;
-    for (int i = lane; i < k; i += 32) {
-      acc = fmaf(__half2float(__ldg(a_row + i)),
-                 __half2float(__ldg(w_row + i)), acc);
-    }
-    acc = warp_reduce_sum(acc);
-    if (lane == 0) {
-      const half val = __float2half_rn(acc * alpha);
-      if (a_out == nullptr) {
-        if (b_out) b_out[static_cast<size_t>(mi) * ba_n + row_out] = val;
-      } else if (row_out < half_ba) {
-        if (b_out) b_out[static_cast<size_t>(mi) * half_ba + row_out] = val;
-      } else {
-        a_out[static_cast<size_t>(mi) * half_ba + (row_out - half_ba)] = val;
-      }
+  const half* a_row = a + static_cast<size_t>(mi) * k;
+  float acc = 0.0f;
+  for (int i = lane; i < k; i += 32) {
+    acc = fmaf(__half2float(__ldg(a_row + i)), __half2float(__ldg(w_row + i)),
+               acc);
+  }
+  acc = warp_reduce_sum(acc);
+  if (lane == 0) {
+    const half val = __float2half_rn(acc * alpha);
+    if (a_out == nullptr) {
+      if (b_out) b_out[static_cast<size_t>(mi) * ba_n + row_out] = val;
+    } else if (row_out < half_ba) {
+      if (b_out) b_out[static_cast<size_t>(mi) * half_ba + row_out] = val;
+    } else {
+      a_out[static_cast<size_t>(mi) * half_ba + (row_out - half_ba)] = val;
     }
   }
 }
@@ -866,6 +870,12 @@ static OnecatStatus dispatch_gemm_qpn_sm75(const OnecatGemmInt8Qpn8Desc* desc,
     onecat::detail::set_last_error("onecat_gemm_qpn_sm75: invalid args");
     return ONECAT_ERR_INVALID_ARG;
   }
+  if (desc->ba_weight != nullptr && desc->ba_n > 0 && desc->a_out != nullptr &&
+      (desc->ba_n & 1) != 0) {
+    onecat::detail::set_last_error(
+        "onecat_gemm_qpn_sm75: a split a_out requires an even ba_n");
+    return ONECAT_ERR_INVALID_ARG;
+  }
   if (desc->m == 0) return ONECAT_OK;
   MultiOutPod pod{};
   pod.num_outs = desc->num_outs;
@@ -1000,12 +1010,13 @@ static OnecatStatus dispatch_gemm_qpn_sm75(const OnecatGemmInt8Qpn8Desc* desc,
   OnecatStatus st = check_kernel_launch("gemm_qpn_sm75");
   if (st != ONECAT_OK) return st;
   if (desc->ba_weight != nullptr && desc->ba_n > 0) {
-    const dim3 bg(static_cast<unsigned>(ceil_div(desc->ba_n, 4)));
+    const dim3 bg(static_cast<unsigned>(desc->m),
+                  static_cast<unsigned>(ceil_div(desc->ba_n, 4)));
     ba_fp16_tail_sm75_kernel<<<bg, 128, 0, cu_stream>>>(
         static_cast<const half*>(desc->a),
         static_cast<const half*>(desc->ba_weight),
         static_cast<half*>(desc->b_out), static_cast<half*>(desc->a_out),
-        desc->m, desc->ba_n, desc->k, desc->alpha);
+        desc->ba_n, desc->k, desc->alpha);
     return check_kernel_launch("ba_fp16_tail_sm75");
   }
   return ONECAT_OK;
