@@ -185,6 +185,7 @@ onecat_add_test_if_exists(test_dflash2_silu_variants "tests/test_dflash2_silu_va
 onecat_add_test_if_exists(test_dflash2_attn_split_counters "tests/test_dflash2_attn_split_counters")
 onecat_add_test_if_exists(bench_dflash2_silu_mul "tests/bench_dflash2_silu_mul")
 onecat_add_test_if_exists(test_vision_attn_tc "tests/test_vision_attn_tc")
+onecat_add_test_if_exists(test_vision_attn_route "tests/test_vision_attn_route")
 onecat_add_test_if_exists(test_wna16 "tests/test_wna16")
 onecat_add_test_if_exists(bench_fp16_dense_tc "tests/bench_fp16_dense_tc")
 onecat_add_test_if_exists(test_gguf "tests/test_gguf")

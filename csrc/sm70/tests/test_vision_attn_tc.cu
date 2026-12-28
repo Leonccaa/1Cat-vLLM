@@ -35,6 +35,7 @@ namespace {
 
 
 constexpr int32_t kHeadDim = 64;
+constexpr size_t kRefOffset = 4;  // halves the reference buffers are shifted by
 constexpr double kHalfEps = 1.0 / 2048.0;  // 2^-11
 constexpr double kRelL2Limit = 2e-3;
 constexpr double kMinCosine = 0.99999;
@@ -244,9 +245,9 @@ bool run_case(OnecatSession sess, OnecatStream st, const Case& c,
   }
 
   DevBuf<half> d_q(sess, elems), d_k(sess, elems), d_v(sess, elems);
-  DevBuf<half> d_out(sess, elems), d_ref(sess, elems);
+  DevBuf<half> d_out(sess, elems), d_fp32(sess, elems), d_ref(sess, elems + kRefOffset);
   DevBuf<int32_t> d_cu(sess, cu.size());
-  CHECK_COND(d_q.ptr && d_k.ptr && d_v.ptr && d_out.ptr && d_ref.ptr && d_cu.ptr,
+  CHECK_COND(d_q.ptr && d_k.ptr && d_v.ptr && d_out.ptr && d_fp32.ptr && d_ref.ptr && d_cu.ptr,
              "device allocation");
   CHECK_COND(d_q.upload(h_q, st) && d_k.upload(h_k, st) && d_v.upload(h_v, st) &&
                  d_cu.upload(cu, st),
@@ -264,14 +265,37 @@ bool run_case(OnecatSession sess, OnecatStream st, const Case& c,
   desc.head_dim = kHeadDim;
   desc.softmax_scale = scale;
 
-  // Reference: FP32 CUDA-core kernel, or FP64 on the host for the small shapes.
+  // Reference: FP32 CUDA-core kernel, or FP64 on the host for the small shapes. The FP32 op hands an
+  // aligned descriptor of images with 64 tokens or more on average to the flash kernel of the library,
+  // which on Turing is the kernel under test: the reference gets buffers 8 bytes off, which only the
+  // CUDA-core kernel accepts. The aligned descriptor is what the FP32 op is timed with.
+  const std::vector<half> pad(kRefOffset, __float2half_rn(0.0f));
+  auto shifted = [&](const std::vector<half>& h) {
+    std::vector<half> out = pad;
+    out.insert(out.end(), h.begin(), h.end());
+    return out;
+  };
+  DevBuf<half> d_ref_q(sess, elems + kRefOffset), d_ref_k(sess, elems + kRefOffset),
+      d_ref_v(sess, elems + kRefOffset);
+  CHECK_COND(d_ref_q.ptr && d_ref_k.ptr && d_ref_v.ptr, "device allocation");
+  CHECK_COND(d_ref_q.upload(shifted(h_q), st) && d_ref_k.upload(shifted(h_k), st) &&
+                 d_ref_v.upload(shifted(h_v), st),
+             "upload");
   OnecatVisionSdpaDesc ref_desc = desc;
-  ref_desc.output = d_ref.ptr;
-  CHECK_OK(onecat_memset_async(d_ref.ptr, kSentinelByte, elems * sizeof(half), st));
+  ref_desc.q = d_ref_q.ptr + kRefOffset;
+  ref_desc.k = d_ref_k.ptr + kRefOffset;
+  ref_desc.v = d_ref_v.ptr + kRefOffset;
+  ref_desc.output = d_ref.ptr + kRefOffset;
+  CHECK_OK(onecat_memset_async(d_ref.ptr, kSentinelByte, (elems + kRefOffset) * sizeof(half), st));
   auto launch_ref = [&]() { return onecat_vision_varlen_sdpa_fp16(&ref_desc, st); };
   CHECK_OK(launch_ref());
   std::vector<half> h_ref_half;
   CHECK_COND(d_ref.download(h_ref_half, st), "download reference");
+  h_ref_half.erase(h_ref_half.begin(), h_ref_half.begin() + kRefOffset);
+  OnecatVisionSdpaDesc fp32_desc = desc;
+  fp32_desc.output = d_fp32.ptr;
+  CHECK_OK(onecat_memset_async(d_fp32.ptr, kSentinelByte, elems * sizeof(half), st));
+  auto launch_fp32 = [&]() { return onecat_vision_varlen_sdpa_fp16(&fp32_desc, st); };
   std::vector<double> ref(valid_elems);
   if (c.cpu_reference) {
     ref = cpu_reference(h_q, h_k, h_v, cu, c.num_heads, scale);
@@ -279,6 +303,13 @@ bool run_case(OnecatSession sess, OnecatStream st, const Case& c,
     // The FP32 kernel is the reference of the large shapes: hold it to the FP64 result first.
     if (!within_limits("FP32 kernel against FP64", c,
                        compare(ref, h_ref_half, valid_elems, max_abs_v))) {
+      return false;
+    }
+    CHECK_OK(launch_fp32());
+    std::vector<half> h_fp32;
+    CHECK_COND(d_fp32.download(h_fp32, st), "download aligned FP32 output");
+    if (!within_limits("aligned FP32 op against FP64", c,
+                       compare(ref, h_fp32, valid_elems, max_abs_v))) {
       return false;
     }
   } else {
@@ -301,12 +332,12 @@ bool run_case(OnecatSession sess, OnecatStream st, const Case& c,
     CHECK_COND(bits == (kSentinelByte * 0x0101u), "trailing tokens were written");
   }
   const Errors e = compare(ref, h_got, valid_elems, max_abs_v);
-  // Timing: both kernels from CUDA graphs, reference, tensor-core kernel, reference, tensor-core
-  // kernel (A/B/A/B), each a median over timing_reps launches.
+  // Timing: both ops from CUDA graphs, FP32, tensor-core, FP32, tensor-core
+  // (A/B/A/B), each a median over timing_reps launches.
   bool timed = true;
   float ref_us[2], us[2];
   for (int round = 0; round < 2; ++round) {
-    ref_us[round] = time_graph_us(sess, st, 1, 2, c.timing_reps, timed, launch_ref);
+    ref_us[round] = time_graph_us(sess, st, 1, 2, c.timing_reps, timed, launch_fp32);
     us[round] = time_graph_us(sess, st, 2, 2, c.timing_reps, timed, launch);
   }
   CHECK_COND(timed, "timing");
@@ -351,6 +382,8 @@ int main(int argc, char** argv) {
       {"tile edges 63/65/31/97/128/33", 16, {63, 65, 31, 97, 128, 33}, 0, 1.0f, true, 31},
       {"unaligned, empty image, tail", 16, {5, 13, 0, 37, 105, 1, 64, 200}, 7, 1.0f, true, 31},
       {"sharp softmax (q x4)", 16, {96, 31, 257}, 0, 4.0f, true, 31},
+      {"one image of 1024, tail", 16, {1024}, 7, 1.0f, true, 31},
+      {"two images and an empty one, tail", 16, {700, 0, 900}, 7, 1.0f, true, 31},
       {"14600 patches", 4, {14600}, 0, 1.0f, false, 9},
       {"32000 patches", 2, {32000}, 0, 1.0f, false, 5},
       {"32000 patches, 3 images", 2, {14600, 9999, 7401}, 0, 1.0f, false, 5},

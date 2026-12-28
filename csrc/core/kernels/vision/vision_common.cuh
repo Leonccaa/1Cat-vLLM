@@ -4,9 +4,24 @@
 // vision_attn_tc_sm75.cu): the packed multi-image token layout described by `cu_seqlens`.
 #pragma once
 
+#include "onecat/types.h"
+
+#include <cuda_fp16.h>
 #include <cuda_runtime.h>
 
 #include <cstdint>
+
+namespace onecat::vision_detail {
+
+// HMMA FlashAttention-2 of the architecture backend. ONECAT_ERR_UNSUPPORTED,
+// with nothing launched, when it has no kernel for this head_dim.
+OnecatStatus launch_varlen_flash_sdpa(
+    const __half* q, const __half* k, const __half* v,
+    const int32_t* cu_seqlens, __half* output, int32_t total_tokens,
+    int32_t num_images, int32_t num_heads, int32_t head_dim,
+    float softmax_scale, int32_t cur_dev, cudaStream_t cu);
+
+}  // namespace onecat::vision_detail
 
 namespace onecat::vision {
 

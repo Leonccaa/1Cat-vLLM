@@ -100,8 +100,9 @@ OnecatStatus onecat_vision_varlen_sdpa_fp16(const OnecatVisionSdpaDesc* desc,
                                             OnecatStream stream);
 
 // Tensor-core variant of `onecat_vision_varlen_sdpa_fp16` (same descriptor and contract; FP32
-// accumulation, FP16 probabilities into the PV product): the Volta HMMA.884 kernel in
-// lib1cat_sm70.so, the Turing m16n8k8 kernel in lib1cat_sm75.so. `head_dim` must be 64
+// accumulation, FP16 probabilities into the PV product): a Volta HMMA.884 kernel in
+// lib1cat_sm70.so (the flash kernel of `onecat_vision_varlen_sdpa_fp16` for the image sizes at
+// which that one is faster), the Turing m16n8k8 kernel in lib1cat_sm75.so. `head_dim` must be 64
 // (ONECAT_ERR_UNSUPPORTED otherwise); `q`, `k`, `v` and
 // `output` must be 16-byte aligned (ONECAT_ERR_INVALID_ARG otherwise). Tokens behind
 // `cu_seqlens[num_images]` are not written.

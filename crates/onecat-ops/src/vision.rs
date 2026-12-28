@@ -70,8 +70,10 @@ pub const VARLEN_SDPA_TC_MIN_TOKENS: i32 = 32;
 /// cores (the Volta HMMA.884 kernel of lib1cat_sm70.so or the Turing m16n8k8 kernel of lib1cat_sm75.so;
 /// FP32 accumulation, FP16 probabilities into the PV product) from [`VARLEN_SDPA_TC_MIN_TOKENS`]
 /// tokens on; every other shape runs the FP32 kernel of [`varlen_sdpa_fp16`]. On Ampere
-/// (lib1cat_sm86.so) the tensor-core entry itself runs the FP32 kernel. This is the one place that
-/// chooses, the towers do not.
+/// (lib1cat_sm86.so) the tensor-core entry itself runs the FP32 kernel. In lib1cat_sm70.so the
+/// tensor-core entry takes the Volta flash kernel of [`varlen_sdpa_fp16`] (same precision) for the
+/// image sizes at which that one is faster; that depends on the device and is decided there. The
+/// towers do not choose.
 #[inline]
 pub fn varlen_sdpa(desc: &OnecatVisionSdpaDesc, stream: OnecatStream) -> Result<()> {
     if desc.head_dim == 64 && desc.total_tokens >= VARLEN_SDPA_TC_MIN_TOKENS {
