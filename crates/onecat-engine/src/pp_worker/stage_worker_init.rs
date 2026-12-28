@@ -68,6 +68,15 @@ pub(super) fn locate_dspark_dir(pack_dir: &std::path::Path) -> Option<PathBuf> {
     dirs.into_iter().find_map(|d| resolve_dspark_candidate(&d))
 }
 
+/// Clears the abort flag of a stage's init for its next part. A rank that was quick to leave the
+/// last part must not take the flag back before the others have read it: they would go on with that
+/// part and wait in its barrier for ever.
+pub(super) fn reset_graph_abort(graph_abort: &AtomicBool, ranks: &Barrier) {
+    ranks.wait();
+    graph_abort.store(false, Ordering::Release);
+    ranks.wait();
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(super) fn stage_rank_init(
     rank: usize,
@@ -303,8 +312,7 @@ pub(super) fn stage_rank_init(
     let mut captured_verify_buckets = Vec::new();
     let mut captured_verify_shapes = Vec::new();
     if plan.enable_cudagraph && !is_pd_prefill && enable_dspark_cfg {
-        graph_abort.store(false, Ordering::Release);
-        tp_barrier.wait();
+        reset_graph_abort(graph_abort, tp_barrier);
         for &(vb, vk) in &verify_capture_shapes(config.spec_dynamic) {
             if vb > runner.max_batch_cap() {
                 continue;
@@ -524,5 +532,34 @@ mod tests {
 
         assert!(resolve_dspark_candidate(&base.join("missing")).is_none());
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn a_rank_that_reads_the_abort_flag_late_still_sees_it() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::sync::{Arc, Barrier};
+        use std::time::Duration;
+
+        let ranks = Arc::new(Barrier::new(2));
+        let failed = Arc::new(AtomicBool::new(true));
+        let seen = [0, 1].map(|rank| {
+            let (ranks, failed) = (Arc::clone(&ranks), Arc::clone(&failed));
+            std::thread::spawn(move || {
+                // The second rank is still on its way to the flag when the first one is done.
+                if rank == 1 {
+                    std::thread::sleep(Duration::from_millis(100));
+                }
+                let seen = failed.load(Ordering::Acquire);
+                super::reset_graph_abort(&failed, &ranks);
+                seen
+            })
+        });
+        for rank in seen {
+            assert!(
+                rank.join().unwrap(),
+                "a rank missed the failure of the last part"
+            );
+        }
+        assert!(!failed.load(Ordering::Acquire));
     }
 }
