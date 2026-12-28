@@ -432,6 +432,19 @@ impl ModelRunner for Mistral5Rank {
         self.mtp.as_ref().is_some_and(|m| m.sync_launched_in_round)
     }
 
+    fn launch_mtp_sync_in_round(
+        &mut self,
+        sess: &Session,
+        comm: Option<&Comm>,
+        graph_cache: &GraphCache,
+        sync: &MtpSyncInput,
+        stream: OnecatStream,
+    ) -> Result<()> {
+        self.execute_mtp_sync_impl(sess, comm, graph_cache, sync, stream)?;
+        self.mtp_mut()?.sync_launched_in_round = true;
+        Ok(())
+    }
+
     fn take_last_draft_dist(&mut self) -> Option<crate::DraftTopKDist> {
         self.mtp.as_mut().and_then(|m| m.last_draft_dist.take())
     }

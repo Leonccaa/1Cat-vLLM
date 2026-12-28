@@ -8,7 +8,8 @@ use anyhow::{Result, bail, ensure};
 use onecat_kv::{HiCacheEvictOp, HiCachePrefetchOp, StateL2DemoteOp, StateL2PromoteOp};
 use onecat_models::blocks::TIERED_OVERFLOW_GRAPH_BIT;
 use onecat_models::{
-    MTP_DRAFT_GRAPH_BASE, MTP_SYNC_GRAPH_BASE, MTP_VERIFY_GRAPH_BASE, StepInput, spec_graph_key,
+    MTP_DRAFT_GRAPH_BASE, MTP_SYNC_GRAPH_BASE, MTP_VERIFY_GRAPH_BASE, MtpRoundInput, MtpSyncInput,
+    StepInput, spec_graph_key,
 };
 use onecat_ops::{OnecatStream, device_query};
 use onecat_plan::SpecAccelPolicy;
@@ -18,8 +19,9 @@ use super::super::host_state_slab::require_state_slab;
 use super::super::rank_worker_init::{
     ActiveRankState, RankCtx, capture_decode_bucket_lockstep, capture_mtp_bucket_lockstep,
 };
+use super::super::sampler::SpecVerdict;
 use super::super::submit::build_ngram_seed_step;
-use super::super::types::StepDispatch;
+use super::super::types::{MtpRoundDispatch, StepDispatch};
 
 /// Runs a potentially driver-synchronizing operation (e.g. `cudaMalloc`, `cudaFree`,
 /// `cudaMallocHost`, `cudaFreeHost`) in TP lockstep so no rank takes `libcuda`'s process-global
@@ -468,11 +470,56 @@ pub(super) fn run_mtp_prefill_sync(
         .draft_prefix_sync(&step.input, &saves, false, stream)
 }
 
+/// The draft layer's pass over a sampled round if every rank has the verdict, launched while the
+/// coordinator still commits the round.
+pub(super) fn sync_in_round(
+    ctx: &RankCtx,
+    st: &mut ActiveRankState,
+    dispatch: &MtpRoundDispatch,
+    ((counts, tokens, _), on_every_rank): &SpecVerdict,
+    stream: OnecatStream,
+) -> Result<()> {
+    if !on_every_rank {
+        return Ok(());
+    }
+    let sync = in_round_sync(&dispatch.round, dispatch.bucket, counts, tokens);
+    let comm = ctx.comm.as_ref();
+    st.runner
+        .launch_mtp_sync_in_round(&ctx.sess, comm, &st.graph_cache, &sync, stream)
+}
+
+/// What `Scheduler::commit_mtp_round_*` hands back after this verdict, for a round whose sequences all
+/// go on. A sequence that ends here has its slot written once more, as after a greedy round.
+fn in_round_sync(
+    round: &MtpRoundInput,
+    bucket_size: Option<usize>,
+    counts: &[i32],
+    tokens: &[i32],
+) -> MtpSyncInput {
+    let k1 = round.mtp_steps as usize + 1;
+    let accept_indices: Vec<i32> = counts
+        .iter()
+        .map(|&c| (c - 1).clamp(0, round.mtp_steps))
+        .collect();
+    let mut sync_tokens = tokens.to_vec();
+    for (row, &j) in sync_tokens.chunks_exact_mut(k1).zip(&accept_indices) {
+        row[j as usize + 1..].fill(0);
+    }
+    MtpSyncInput {
+        num_seqs: round.num_seqs,
+        mtp_steps: round.mtp_steps,
+        sync_tokens,
+        accept_indices,
+        mtp_seq_slots: round.mtp_seq_slots.clone(),
+        bucket_size,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::{
-        FREE_BESIDE_GRAPHS_BYTES, recorded_streams, required_free_for_lazy_graph_capture,
-        run_lockstep_cuda_alloc,
+        FREE_BESIDE_GRAPHS_BYTES, in_round_sync, recorded_streams,
+        required_free_for_lazy_graph_capture, run_lockstep_cuda_alloc,
     };
     use anyhow::bail;
     use std::collections::HashSet;
@@ -509,6 +556,36 @@ mod tests {
         assert_eq!(recorded_streams(&recorded, 5, 1), 6);
         // No larger one: the round runs its passes directly, as it would without graphs.
         assert_eq!(recorded_streams(&recorded, 17, 3), 17);
+    }
+
+    #[test]
+    fn the_in_round_sync_takes_each_sequence_up_to_its_last_accepted_token() {
+        let round = onecat_models::MtpRoundInput {
+            num_seqs: 3,
+            mtp_steps: 2,
+            last_accepted_tokens: vec![1, 2, 3],
+            base_kv_lens: vec![10, 20, 30],
+            verify_slot_mapping: vec![0; 9],
+            block_table: Vec::new(),
+            max_blocks_per_seq: 0,
+            max_kv_len: 40,
+            state_slots: vec![0, 1, 2],
+            out_state_slots: vec![0; 9],
+            mtp_seq_slots: vec![5, 6, 7],
+            materialize_logits: true,
+            rope_pos_deltas: Vec::new(),
+            draft_sampling: Vec::new(),
+        };
+        // Stopped at the first draft, at the second, and not at all.
+        let tokens = [11, 99, 99, 21, 22, 99, 31, 32, 33];
+        let sync = in_round_sync(&round, Some(4), &[1, 2, 3], &tokens);
+        assert_eq!(sync.sync_tokens, [11, 0, 0, 21, 22, 0, 31, 32, 33]);
+        assert_eq!(sync.accept_indices, [0, 1, 2]);
+        assert_eq!(sync.mtp_seq_slots, [5, 6, 7]);
+        assert_eq!(
+            (sync.num_seqs, sync.mtp_steps, sync.bucket_size),
+            (3, 2, Some(4))
+        );
     }
 
     #[test]

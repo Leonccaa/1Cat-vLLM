@@ -46,8 +46,9 @@ fn shortlist(p: &SamplingParams) -> Shortlist {
 /// support of `onecat_sample_tokens` with zero output distribution shift:
 ///
 /// - When `min_p > 0`: proves 100% of tokens surviving `min_p` across the full vocabulary
-///   fit inside the merged K-entry shortlist (every shard's K-th score is strictly below
-///   the conservative logit cutoff and total survivors across all shards `<= K`). Because
+///   fit inside the merged shortlist (every shard's K-th score is strictly below the
+///   conservative logit cutoff and total survivors across all shards `<= room`: K entries for the
+///   merge on the GPU, whatever the shards list for the one on the host). Because
 ///   `top_p` is applied strictly after `min_p` on that identical surviving set, combined
 ///   `min_p + top_p` is also mathematically exact whenever this holds.
 /// - When `min_p == 0` and `0 < top_p < 1`: runs an exact `O(K)` `tp`-way merge to find
@@ -61,6 +62,7 @@ pub(crate) fn covers_nucleus_for(
     temperature: f32,
     top_p: f32,
     min_p: f32,
+    room: usize,
 ) -> bool {
     let stride = SPARSE_TOPK_PACK_STRIDE;
     let Some(rank_stride) = rows.checked_mul(stride) else {
@@ -120,7 +122,7 @@ pub(crate) fn covers_nucleus_for(
                 }
                 if v >= cutoff_safe {
                     surviving += 1;
-                    if surviving > SPARSE_TOPK_K {
+                    if surviving > room {
                         return false;
                     }
                 }
@@ -185,8 +187,14 @@ pub(crate) fn covers_nucleus_for(
     covered.is_finite() && covered > total * (top_p + margin)
 }
 
-fn covers_nucleus(packed: &[f32], rows: usize, row: usize, p: &SamplingParams) -> bool {
-    covers_nucleus_for(packed, rows, row, p.temperature, p.top_p, p.min_p)
+fn covers_nucleus(
+    packed: &[f32],
+    rows: usize,
+    row: usize,
+    p: &SamplingParams,
+    room: usize,
+) -> bool {
+    covers_nucleus_for(packed, rows, row, p.temperature, p.top_p, p.min_p, room)
 }
 
 pub(super) struct GatheredShortlist {
@@ -201,6 +209,7 @@ fn uncovered_rows(
     packed: &[f32],
     sampling: &[SamplingParams],
     rows_per_seq: usize,
+    room: usize,
 ) -> Vec<Range<usize>> {
     let mut runs: Vec<Range<usize>> = Vec::new();
     let rows = sampling.len() * rows_per_seq;
@@ -210,7 +219,7 @@ fn uncovered_rows(
         }
         let start = seq * rows_per_seq;
         for row in start..start + rows_per_seq {
-            if covers_nucleus(packed, rows, row, p) {
+            if covers_nucleus(packed, rows, row, p, room) {
                 continue;
             }
             if let Some(last) = runs.last_mut().filter(|r| r.end == row) {
@@ -236,7 +245,7 @@ pub(super) fn try_gather_shortlist(
     rows_per_seq: i32,
     local_vocab: i32,
     vocab_offset: i32,
-    force_host_copy_r0: bool,
+    force_host_copy: bool,
     stream: OnecatStream,
 ) -> Result<Option<GatheredShortlist>> {
     if rows_per_seq <= 0
@@ -306,7 +315,7 @@ pub(super) fn try_gather_shortlist(
     let check_nucleus = sampling
         .iter()
         .any(|p| shortlist(p) == Shortlist::CheckNucleus);
-    let need_host = ((sharded || rank == 0) && check_nucleus) || (rank == 0 && force_host_copy_r0);
+    let need_host = (sharded || rank == 0) && (check_nucleus || force_host_copy);
     if need_host {
         let ranks = if sharded { world_size } else { 1 };
         let rows = num_rows as usize;
@@ -323,8 +332,10 @@ pub(super) fn try_gather_shortlist(
         stream_sync(stream)?;
         host_packed_len = n_packed;
         if check_nucleus {
-            uncovered = uncovered_rows(host, sampling, rows_per_seq as usize);
-            if uncovered.first() == Some(&(0..rows)) {
+            // The host merges all that the shards list, and reads an open row whole if it comes to it.
+            let room = if force_host_copy { ranks } else { 1 } * SPARSE_TOPK_K;
+            uncovered = uncovered_rows(host, sampling, rows_per_seq as usize, room);
+            if !force_host_copy && uncovered.first() == Some(&(0..rows)) {
                 return Ok(None);
             }
         }
@@ -374,18 +385,18 @@ mod tests {
             let head = if i % 2 == 0 { 0.96f32 } else { 0.94f32 };
             row[2 * SPARSE_TOPK_K] = 2.0 - head.ln();
         }
-        assert!(covers_nucleus(&packed, 2, 0, &p));
-        assert!(!covers_nucleus(&packed, 2, 1, &p));
+        assert!(covers_nucleus(&packed, 2, 0, &p, SPARSE_TOPK_K));
+        assert!(!covers_nucleus(&packed, 2, 1, &p, SPARSE_TOPK_K));
         p.top_p = 0.96;
-        assert!(!covers_nucleus(&packed, 2, 0, &p));
+        assert!(!covers_nucleus(&packed, 2, 0, &p, SPARSE_TOPK_K));
         p.top_p = 0.45;
         for row in packed.chunks_exact_mut(stride) {
             row[..SPARSE_TOPK_K].fill(0.0);
             row[2 * SPARSE_TOPK_K] = (SPARSE_TOPK_K as f32).ln();
         }
-        assert!(!covers_nucleus(&packed, 2, 0, &p));
-        assert!(!covers_nucleus(&packed[..stride], 1, 0, &p));
-        assert!(!covers_nucleus(&[], 0, 0, &p));
+        assert!(!covers_nucleus(&packed, 2, 0, &p, SPARSE_TOPK_K));
+        assert!(!covers_nucleus(&packed[..stride], 1, 0, &p, SPARSE_TOPK_K));
+        assert!(!covers_nucleus(&[], 0, 0, &p, SPARSE_TOPK_K));
         p.min_p = 0.01;
         assert_eq!(shortlist(&p), Shortlist::CheckNucleus);
         p.min_p = 1.0;
@@ -422,14 +433,14 @@ mod tests {
             row[cnt..SPARSE_TOPK_K].fill(4.0);
             row[2 * SPARSE_TOPK_K] = 12.0;
         }
-        assert!(covers_nucleus(&packed, 1, 0, &p));
+        assert!(covers_nucleus(&packed, 1, 0, &p, SPARSE_TOPK_K));
 
         // Sparse masked shards with -Inf padding (< K valid tokens) also pass cleanly.
         let mut sparse = vec![f32::NEG_INFINITY; 4 * stride];
         sparse[0] = 10.0;
         sparse[1] = 8.0;
         sparse[2 * SPARSE_TOPK_K] = 10.2;
-        assert!(covers_nucleus(&sparse, 1, 0, &p));
+        assert!(covers_nucleus(&sparse, 1, 0, &p, SPARSE_TOPK_K));
     }
 
     #[test]
@@ -451,7 +462,7 @@ mod tests {
         let r3 = &mut high_tail[3 * stride..4 * stride];
         r3[..SPARSE_TOPK_K].fill(4.701);
         r3[2 * SPARSE_TOPK_K] = 11.0;
-        assert!(!covers_nucleus(&high_tail, 1, 0, &p));
+        assert!(!covers_nucleus(&high_tail, 1, 0, &p, SPARSE_TOPK_K));
 
         // 2. > 64 combined survivors (33 on rank 0 + 32 on rank 1 = 65) rejects even when
         //    every shard's tail is strictly below cutoff_safe.
@@ -465,13 +476,16 @@ mod tests {
             row[cnt..SPARSE_TOPK_K].fill(0.0);
             row[2 * SPARSE_TOPK_K] = 12.0;
         }
-        assert!(!covers_nucleus(&too_many, 1, 0, &p));
+        assert!(!covers_nucleus(&too_many, 1, 0, &p, SPARSE_TOPK_K));
+        // The host merges all that the shards list.
+        assert!(covers_nucleus(&too_many, 1, 0, &p, 4 * SPARSE_TOPK_K));
+        assert!(!covers_nucleus(&high_tail, 1, 0, &p, 4 * SPARSE_TOPK_K));
 
         // 3. Non-finite LSE rejects safely.
         let mut bad_lse = vec![f32::NEG_INFINITY; 4 * stride];
         bad_lse[0] = 10.0;
         bad_lse[2 * SPARSE_TOPK_K] = f32::INFINITY;
-        assert!(!covers_nucleus(&bad_lse, 1, 0, &p));
+        assert!(!covers_nucleus(&bad_lse, 1, 0, &p, SPARSE_TOPK_K));
     }
 
     #[test]
@@ -492,7 +506,7 @@ mod tests {
         ok[1..10].fill(6.0);
         ok[10..SPARSE_TOPK_K].fill(3.0);
         ok[2 * SPARSE_TOPK_K] = 10.5;
-        assert!(covers_nucleus(&ok, 1, 0, &p));
+        assert!(covers_nucleus(&ok, 1, 0, &p, SPARSE_TOPK_K));
 
         // Even when top-1 holds >99% mass, >64 min_p survivors must reject so post-min_p
         // top_p normalization matches full-vocab `sample_tokens` exactly.
@@ -506,7 +520,7 @@ mod tests {
             row[cnt..SPARSE_TOPK_K].fill(0.0);
             row[2 * SPARSE_TOPK_K] = 10.01;
         }
-        assert!(!covers_nucleus(&over, 1, 0, &p));
+        assert!(!covers_nucleus(&over, 1, 0, &p, SPARSE_TOPK_K));
     }
 
     #[test]
@@ -539,7 +553,7 @@ mod tests {
             // 99% of shard probability mass sits in its high tokens.
             row[2 * SPARSE_TOPK_K] = 10.0 + (sum_shifted / 0.99).ln();
         }
-        assert!(covers_nucleus(&packed, 1, 0, &p));
+        assert!(covers_nucleus(&packed, 1, 0, &p, SPARSE_TOPK_K));
 
         // 65 tokens tied at the top score across shards must reject (excludes cutoff ties).
         let mut tied = vec![f32::NEG_INFINITY; 4 * stride];
@@ -549,7 +563,7 @@ mod tests {
             row[cnt..SPARSE_TOPK_K].fill(0.0);
             row[2 * SPARSE_TOPK_K] = 5.0 + (cnt as f32).ln();
         }
-        assert!(!covers_nucleus(&tied, 1, 0, &p));
+        assert!(!covers_nucleus(&tied, 1, 0, &p, SPARSE_TOPK_K));
     }
 
     #[test]
@@ -578,7 +592,7 @@ mod tests {
         }
         let sampling = [p.clone(), p.clone(), bounded, p];
         assert_eq!(
-            uncovered_rows(&packed, &sampling, 3),
+            uncovered_rows(&packed, &sampling, 3, SPARSE_TOPK_K),
             [0..1, 2..4, 5..6, 9..10, 11..12]
         );
     }
