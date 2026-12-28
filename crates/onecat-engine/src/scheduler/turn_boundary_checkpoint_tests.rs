@@ -127,7 +127,7 @@ fn turn_boundary_replaces_adjacent_replay_as_fork_within_slot_budget() {
     // Tight 1-slot-per-prompt budget: turn boundary 4992 replaces adjacent replay 5008 (no M=16
     // chop, 1 slot total) and is marked as a fork-protected split.
     let (targets_1, periodic_1, splits_1) =
-        plan_multiscale_boundaries_with_turn(5009, 16, 0, &[], Some(4992), policy, 1, 1);
+        plan_multiscale_boundaries_with_turn(5009, 16, 0, &[], Some(4992), policy, 1, 1, 0);
     assert_eq!(targets_1, vec![4992]);
     assert!(periodic_1.is_empty());
     assert_eq!(splits_1, vec![4992]);
@@ -135,11 +135,49 @@ fn turn_boundary_replaces_adjacent_replay_as_fork_within_slot_budget() {
     // Multi-slot budget: periodic checkpoints stay >= MIN_PERIODIC_BOUNDARY_GAP_TOKENS below 4992
     // and adjacent replay 5008 is omitted.
     let (targets_n, periodic_n, splits_n) =
-        plan_multiscale_boundaries_with_turn(20_009, 16, 0, &[], Some(19_984), policy, 16, 2);
+        plan_multiscale_boundaries_with_turn(20_009, 16, 0, &[], Some(19_984), policy, 16, 2, 4096);
     assert!(targets_n.contains(&19_984));
     assert!(!targets_n.contains(&20_000));
     assert_eq!(splits_n, vec![19_984]);
     assert!(periodic_n.iter().all(|&p| p + 256 <= 19_984));
+}
+
+/// A turn that is read in one pass is not cut in two where a periodic checkpoint is due. The one at its
+/// end takes that rank, so that it stays when the next turn supersedes it.
+#[test]
+fn a_turn_read_in_one_pass_is_not_cut_for_a_periodic_checkpoint() {
+    let policy = SparseCheckpointPolicy::sparse_default()
+        .with_retention_interval(DEFAULT_HYBRID_RETENTION_INTERVAL_TOKENS);
+    let plan = |prompt, cached, turn_end| {
+        plan_multiscale_boundaries_with_turn(
+            prompt,
+            16,
+            cached,
+            &[],
+            turn_end,
+            policy,
+            256,
+            8,
+            4096,
+        )
+    };
+    // It crosses 24,576.
+    assert_eq!(
+        plan(25_121, 23_280, None),
+        (vec![25_120], vec![25_120], vec![])
+    );
+    // It does not.
+    assert_eq!(plan(24_001, 23_280, None), (vec![24_000], vec![], vec![]));
+    // The end of a turn stays anyway.
+    assert_eq!(
+        plan(25_125, 23_280, Some(25_104)),
+        (vec![25_104], vec![], vec![25_104])
+    );
+    // Two passes: the first may as well end there.
+    assert_eq!(
+        plan(28_001, 23_280, None),
+        (vec![24_576, 28_000], vec![24_576], vec![])
+    );
 }
 
 #[test]

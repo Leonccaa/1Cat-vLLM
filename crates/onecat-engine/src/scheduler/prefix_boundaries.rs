@@ -103,6 +103,7 @@ fn plan_multiscale_boundaries_with_roles(
         policy,
         gdn_slot_capacity,
         max_concurrency,
+        0,
     )
 }
 
@@ -116,6 +117,7 @@ pub(crate) fn plan_multiscale_boundaries_with_turn(
     policy: SparseCheckpointPolicy,
     gdn_slot_capacity: usize,
     max_concurrency: usize,
+    pass_tokens: usize,
 ) -> (Vec<usize>, Vec<usize>, Vec<usize>) {
     if block_size == 0 || prompt_len <= block_size {
         return (Vec::new(), Vec::new(), Vec::new());
@@ -198,6 +200,10 @@ pub(crate) fn plan_multiscale_boundaries_with_turn(
             stride = next;
         }
 
+        // A turn that one pass reads is not cut in two for a checkpoint on its way: the one at its end
+        // takes the rank of a periodic one, so that it stays when the next turn supersedes it.
+        let one_pass = prompt_len.saturating_sub(cached_tokens) <= pass_tokens;
+        let mut passed = false;
         let mut last_periodic = 0usize;
         let mut periodic_count = 0usize;
         let mut pos = stride;
@@ -207,8 +213,11 @@ pub(crate) fn plan_multiscale_boundaries_with_turn(
             if pos >= cached_tokens.saturating_add(min_gap)
                 && targets.iter().all(|&t| t.abs_diff(pos) >= min_gap)
             {
-                targets.push(pos);
-                periodic_targets.push(pos);
+                passed = true;
+                if !one_pass {
+                    targets.push(pos);
+                    periodic_targets.push(pos);
+                }
             }
             match pos.checked_add(stride) {
                 Some(next) => pos = next,
@@ -227,11 +236,17 @@ pub(crate) fn plan_multiscale_boundaries_with_turn(
                 if cand >= cached_tokens.saturating_add(min_gap)
                     && targets.iter().all(|&t| t.abs_diff(cand) >= min_gap)
                 {
-                    targets.push(cand);
-                    periodic_targets.push(cand);
+                    passed = true;
+                    if !one_pass {
+                        targets.push(cand);
+                        periodic_targets.push(cand);
+                    }
                 }
             }
             step /= 2;
+        }
+        if one_pass && passed && active_turn.is_none() && targets.contains(&terminal_endpoint) {
+            periodic_targets.push(terminal_endpoint);
         }
     }
 
