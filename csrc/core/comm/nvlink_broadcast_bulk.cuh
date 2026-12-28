@@ -240,13 +240,9 @@ inline bool try_launch_p2p_broadcast_mesh4(OnecatComm comm, void* buf,
   const void* p0[kMaxP2PRanks] = {};
   void* p1[kMaxP2PRanks] = {};
   void* p2[kMaxP2PRanks] = {};
-  // Distinct odd tag so broadcast cache entries never collide with all_gather
-  // (even slice_bytes) or MLA/sandwich (16B-aligned device pointers) and reuse
-  // one slot across variable prefill payload sizes for the same buffer.
-  constexpr uintptr_t kBcastMesh4Tag = 0xB4CA570000000001ULL;
-  if (!p2p_exchange_3ptrs_cached(
-          comm, reinterpret_cast<const void*>(kBcastMesh4Tag), buf, buf,
-          /*allow_barrier=*/true, p0, p1, p2)) {
+  // Exchanged at every call: a rank cannot know whether a peer's buffer is still
+  // the one it had when this rank's was last seen.
+  if (!p2p_exchange_3ptrs(comm, nullptr, buf, nullptr, p0, p1, p2)) {
     return false;
   }
   const int self = comm->rank;

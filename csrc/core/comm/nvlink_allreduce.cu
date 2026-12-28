@@ -826,14 +826,9 @@ OnecatStatus p2p_all_reduce(OnecatComm comm, const void* send_buf,
     const void* p0[kMaxP2PRanks] = {};
     void* p1[kMaxP2PRanks] = {};
     void* p2[kMaxP2PRanks] = {};
-    // Distinct odd tag so AR direct-out entries never collide with broadcast
-    // (...01), MoE route-sum (...05), all_gather (even slice_bytes), or
-    // 16B-aligned device pointers (MLA/sandwich).
-    constexpr uintptr_t kArPipe4DirectTag = 0xA412E00000000003ULL;
+    // Exchanged at every call, as in the all-gather below.
     if (!is_capturing &&
-        p2p_exchange_3ptrs_cached(
-            comm, reinterpret_cast<const void*>(kArPipe4DirectTag), recv_buf,
-            recv_buf, /*allow_barrier=*/true, p0, p1, p2) &&
+        p2p_exchange_3ptrs(comm, nullptr, recv_buf, nullptr, p0, p1, p2) &&
         p1[0] != nullptr && p1[1] != nullptr && p1[2] != nullptr &&
         p1[3] != nullptr) {
       direct_out = true;
@@ -969,8 +964,9 @@ OnecatStatus p2p_all_gather(OnecatComm comm, const void* send_buf,
         (slice_bytes & 15u) == 0u && ptrs_a16 && !is_capturing) {
       const void* p0[kMaxP2PRanks] = {};
       void *p1[kMaxP2PRanks] = {}, *p2[kMaxP2PRanks] = {};
-      if (p2p_exchange_3ptrs_cached(comm, reinterpret_cast<const void*>(slice_bytes),
-                                    recv_buf, recv_buf, !is_capturing, p0, p1, p2)) {
+      // Every call exchanges the addresses: a rank cannot know whether a peer's buffer is still the
+      // one it had when this rank's was last seen.
+      if (p2p_exchange_3ptrs(comm, nullptr, recv_buf, nullptr, p0, p1, p2)) {
         const size_t so = static_cast<size_t>(self) * slice_bytes;
         const int target_blks = (slice_bytes >= (8u * 1024u * 1024u)) ? 32 : 16;
         const int blocks = std::max<int>(1, std::min<int>(target_blks, stream_sms));
@@ -1128,14 +1124,9 @@ OnecatStatus p2p_moe_route_sum_allreduce_fp32(
   const void* p0[kMaxP2PRanks] = {};
   void* p1[kMaxP2PRanks] = {};
   void* p2[kMaxP2PRanks] = {};
-  // Distinct odd tag so MoE route-sum direct-out entries never collide with
-  // broadcast (...01), AR direct-out (...03), all_gather (even slice_bytes),
-  // or 16B-aligned device pointers (MLA/sandwich).
-  constexpr uintptr_t kMoePipe4DirectTag = 0x00E50A4000000005ULL;
+  // Exchanged at every call, as in the all-gather above.
   if (!is_capturing &&
-      p2p_exchange_3ptrs_cached(
-          comm, reinterpret_cast<const void*>(kMoePipe4DirectTag), out_fp32,
-          out_fp32, /*allow_barrier=*/true, p0, p1, p2) &&
+      p2p_exchange_3ptrs(comm, nullptr, out_fp32, nullptr, p0, p1, p2) &&
       p1[0] != nullptr && p1[1] != nullptr && p1[2] != nullptr &&
       p1[3] != nullptr) {
     direct_out = true;
