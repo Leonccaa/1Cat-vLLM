@@ -25,6 +25,7 @@ mod layers;
 mod linear;
 mod moe;
 mod moe_fp8;
+mod mtp_experts;
 mod mtp_forward;
 mod mtp_round;
 mod mtp_sync;
@@ -73,6 +74,7 @@ use crate::blocks::{
 
 use self::buffers::{alloc_kv_and_gdn_caches, detect_moe_prepack_workspace_bytes};
 use self::dflash2_weights::{attach_dflash2_kv_caches, init_dflash2_fixed};
+use self::mtp_experts::quantize_draft_experts;
 use self::mtp_weights::{
     Qwen4MtpState, count_mtp_layers, has_standalone_mtp_weights, init_mtp_state,
 };
@@ -176,7 +178,7 @@ impl Qwen4MoeRank {
 
     pub fn new(
         sess: &Session,
-        arena: WeightArena,
+        mut arena: WeightArena,
         model_cfg: &ModelConfig,
         plan: &SM70ExecutionPlan,
         rank: usize,
@@ -299,6 +301,9 @@ impl Qwen4MoeRank {
         } else {
             0
         };
+        if mtp_steps > 0 {
+            quantize_draft_experts(sess, &mut arena, &layers, stream)?;
+        }
         let spec_steps = df_steps.max(mtp_steps);
         // Dynamic VRAM-aware speculative batch cap: up to 64 on >=24 GiB GPUs (e.g. 32GB V100),
         // up to 32 on 16 GiB GPUs (fits GDN + KV cleanly without OOM).
