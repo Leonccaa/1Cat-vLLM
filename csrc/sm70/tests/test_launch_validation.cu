@@ -8,6 +8,7 @@
 // per-device checks tell a query of the right device from one that always asks device 0.
 
 #include "comm/nvlink_comm_common.cuh"
+#include "kernels/attention/paged_attn_prefill_d256_v37_splits.h"
 #include "kernels/common/func_attr_once.hpp"
 #include "onecat/ops_spec_decode.h"
 #include "onecat/runtime.h"
@@ -122,6 +123,62 @@ void test_sm_count_of_an_unknown_device_fails() {
         "a failed query_stream_sm_count must not leave a CUDA error");
 }
 
+
+// The split count of the v37 head_dim 256 paged prefill is the one whose grid is
+// done first. The arguments are q_len, kv_len, gqa_ratio, is_causal, max_splits
+// and the SM count of the stream.
+void test_v37_prefill_splits_follow_the_grid_schedule() {
+  using onecat::paged_attn_detail::v37_prefill_splits;
+  // 48 row blocks fit the SMs at once, but each causal one reads other keys:
+  // two splits leave no SM with the whole length.
+  CHECK(v37_prefill_splits(1024, 2048, 6, true, 2, 80) == 2, "a part-filled grid is split");
+  CHECK(v37_prefill_splits(768, 2048, 8, true, 2, 80) == 2, "unequal causal CTAs are split");
+  CHECK(v37_prefill_splits(768, 2048, 8, false, 2, 80) == 1, "equal CTAs that fit are not");
+  // The grid starts at the last row block, split by split.
+  CHECK(v37_prefill_splits(1024, 2048, 8, true, 2, 80) == 2, "long row blocks start first");
+  CHECK(v37_prefill_splits(4096, 8192, 8, true, 3, 80) == 2, "the first split starts first");
+  // Each CTA costs more than the keys it reads, and each split is combined.
+  CHECK(v37_prefill_splits(1600, 153600, 6, true, 8, 80) == 1, "CTA overhead counts");
+  CHECK(v37_prefill_splits(1280, 8192, 8, true, 8, 80) == 1, "the combine pass counts");
+  // 64 KV tiles in 7 splits are 10 each, not 9.
+  CHECK(v37_prefill_splits(256, 8192, 6, true, 8, 80) == 7, "a split rounds its tiles up");
+  CHECK(v37_prefill_splits(256, 8192, 6, false, 8, 80) == 7, "equal CTAs fill idle SMs");
+  // The last token of a causal row block reads one key more than those before it.
+  CHECK(v37_prefill_splits(1604, 8193, 6, true, 8, 80) == 2, "a key past a tile counts");
+  // Row blocks are grouped by the tiles they read, each group ends at its last block.
+  CHECK(v37_prefill_splits(768, 16384, 6, true, 8, 80) == 7, "groups of equal row blocks");
+  // The same query on other SM counts: 72 SMs take no split, 80 SMs take three.
+  CHECK(v37_prefill_splits(1136, 4096, 8, true, 8, 80) == 3, "split for 80 SMs");
+  CHECK(v37_prefill_splits(1136, 4096, 8, true, 8, 72) == 1, "split for 72 SMs");
+  // 6 and 7 splits cost the same here.
+  CHECK(v37_prefill_splits(4000, 31274, 8, false, 8, 80) == 6, "the smallest of equal costs");
+}
+
+// The launcher's variant remembers the last answer. Each step of the walk changes one argument or
+// none, so an argument missing from the comparison returns the answer of the step before.
+void test_v37_prefill_splits_of_launch_equals_the_function() {
+  using onecat::paged_attn_detail::v37_prefill_splits;
+  using onecat::paged_attn_detail::v37_prefill_splits_of_launch;
+  const int32_t values[6][4] = {{256, 1024, 1136, 4096}, {4096, 8192, 8193, 153600},
+                                {4, 6, 8, 12},           {0, 1, 0, 1},
+                                {2, 3, 4, 8},            {16, 48, 72, 80}};
+  std::mt19937 rng(11);
+  int32_t x[6];
+  for (int i = 0; i < 6; ++i) x[i] = values[i][0];
+  int changed_by[6] = {};  // steps on which the argument changed the split count
+  int wrong = 0;
+  int32_t before = 0;
+  for (int step = 0; step < 20000; ++step) {
+    const uint32_t field = rng() % 7u;  // 6: the same shape again
+    if (field < 6u) x[field] = values[field][rng() % 4u];
+    const int32_t want = v37_prefill_splits(x[0], x[1], x[2], x[3] != 0, x[4], x[5]);
+    if (v37_prefill_splits_of_launch(x[0], x[1], x[2], x[3] != 0, x[4], x[5]) != want) ++wrong;
+    if (field < 6u && step > 0 && want != before) ++changed_by[field];
+    before = want;
+  }
+  CHECK(wrong == 0, "the remembered split count is that of the shape asked for");
+  for (const int changes : changed_by) CHECK(changes > 0, "every argument matters in the walk");
+}
 
 uint16_t bf16_bits(float value) {
   uint32_t bits = 0;
@@ -249,10 +306,12 @@ void test_markov_multi_step(OnecatSession session) {
 }  // namespace
 
 int main() {
+  test_v37_prefill_splits_follow_the_grid_schedule();
+  test_v37_prefill_splits_of_launch_equals_the_function();
   int32_t device_count = 0;
   if (onecat_device_count(&device_count) != ONECAT_OK || device_count <= 0) {
     std::printf("[SKIP] No CUDA GPU detected; skipping test_launch_validation.\n");
-    return 0;
+    return g_failures == 0 ? 0 : 1;
   }
   // The session lives on device 1 when there is one, so that "the device of the stream" and
   // "device 0" are different devices on a rig with several visible cards.

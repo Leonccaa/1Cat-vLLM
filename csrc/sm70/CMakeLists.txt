@@ -172,6 +172,7 @@ onecat_add_test_if_exists(test_moe_router_streams "tests/test_moe_router_streams
 onecat_add_test_if_exists(test_moe_w2_streams "tests/test_moe_w2_streams")
 onecat_add_test_if_exists(test_attn_ssm_spec "tests/test_attn_ssm_spec")
 onecat_add_test_if_exists(test_prefill_d128 "tests/test_prefill_d128")
+onecat_add_test_if_exists(test_prefill_d256_v37 "tests/test_prefill_d256_v37")
 onecat_add_test_if_exists(test_tiered_kv "tests/test_tiered_kv")
 onecat_add_test_if_exists(test_nvfp4_rows "tests/test_nvfp4_rows")
 onecat_add_test_if_exists(test_paged_vram "tests/test_paged_vram")
