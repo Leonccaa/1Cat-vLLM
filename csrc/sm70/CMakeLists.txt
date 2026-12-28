@@ -228,6 +228,14 @@ onecat_add_test_if_exists(test_prefill_sandwich_norm "tests/test_prefill_sandwic
 if(TEST test_prefill_sandwich_norm)
   set_tests_properties(test_prefill_sandwich_norm PROPERTIES SKIP_RETURN_CODE 77)
 endif()
+onecat_add_test_if_exists(test_exchange_rounds "tests/test_exchange_rounds")
+if(TEST test_exchange_rounds)
+  set_tests_properties(test_exchange_rounds PROPERTIES SKIP_RETURN_CODE 77)
+  # The same over buffers in host memory.
+  add_test(NAME test_exchange_rounds_host COMMAND test_exchange_rounds)
+  set_tests_properties(test_exchange_rounds_host PROPERTIES
+    ENVIRONMENT "ONECAT_DISABLE_NVLINK=1" SKIP_RETURN_CODE 77)
+endif()
 onecat_add_test_if_exists(test_fp16_gemm_accuracy "tests/test_fp16_gemm_accuracy")
 onecat_add_test_if_exists(test_gemm_fp16_stack "tests/test_gemm_fp16_stack")
 onecat_add_test_if_exists(test_fp8_block_prefill_accuracy "tests/test_fp8_block_prefill_accuracy")

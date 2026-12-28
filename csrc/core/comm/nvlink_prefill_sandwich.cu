@@ -156,9 +156,10 @@ void p2p_prefill_sandwich_norm_fp16_kernel(
   }
 
   // The last block to end tells the peers that all of this rank's rows are in
-  // their buffers, and waits until theirs are in its own.
-  __threadfence_system();
+  // their buffers, and waits until theirs are in its own. One thread's fence
+  // covers its block's writes, see p2p_block_barrier.
   __syncthreads();
+  if (tid == 0) __threadfence_system();
   if (tid == 0 && atomicAdd(tbl->done_counter, 1u) == gridDim.x - 1u) {
     __threadfence_system();
     *tbl->done_counter = 0u;

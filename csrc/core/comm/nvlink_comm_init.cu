@@ -450,8 +450,7 @@ void dispatch_alltoall_chunked(int world_size, int blocks, int threads,
 // ---- Kernel 5c: 1-RTT Zero-Fence LL + 32-CTA Pipelined 1-Hop NVLink P2P Pair Exchange ----
 __device__ __forceinline__ void p2p_pair_barrier(
     const P2PDevTable* __restrict__ tbl, uint32_t slot, int self, int peer, uint32_t gen) {
-  __threadfence_system();
-  __syncthreads();
+  __syncthreads();  // the release below covers every thread, see p2p_block_barrier
   if (threadIdx.x == 0) {
     st_release_sys_u32(&tbl->pair_flags[slot][peer][blockIdx.x], gen);
     const uint32_t* my_flag = &tbl->pair_flags[slot][self][blockIdx.x];

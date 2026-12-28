@@ -1020,11 +1020,13 @@ static __device__ __forceinline__ void p2p_load_reduce_fp32_v4(
 // exact_row_reduce.cu): W-1 threads push release flags over NVLink in parallel
 // and poll LOCAL flags (zero remote NVLink polling traffic, zero 512-thread
 // __threadfence_system()). Requires blockDim.x >= world_size (<= 8).
+// The release covers what every thread of the block wrote: __syncthreads puts
+// those writes before it in causality order, which is transitive (PTX ISA,
+// memory consistency model). A fence of each thread costs 4 to 8 us here.
 template <int WORLD_SIZE>
 static __device__ __forceinline__ void p2p_block_barrier(
     const P2PDevTable* tbl, uint32_t* const* flags_slot, int self,
     int world_size, uint32_t gen) {
-  __threadfence_system();
   __syncthreads();
   const int W = (WORLD_SIZE > 0) ? WORLD_SIZE : world_size;
   const int p = static_cast<int>(threadIdx.x);
