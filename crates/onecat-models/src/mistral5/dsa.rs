@@ -14,7 +14,7 @@ use onecat_ops::{
     Comm, DeviceMutPtr, DevicePtr, OnecatDcpLseCombineDesc, OnecatDcpMqaKvWriteDesc,
     OnecatDcpTokenSparseMqaDesc, OnecatDsaIndexerPrepDesc, OnecatDtype, OnecatGemmFp16Desc,
     OnecatKvCodec, OnecatLayerNormDesc, OnecatMlaIndexInt8Desc, OnecatMlaTopkLocalDesc,
-    OnecatMlaTopkMergeDesc, OnecatStream, Session,
+    OnecatStream, Session,
 };
 
 use crate::blocks::require_comm;
@@ -613,16 +613,7 @@ impl Mistral5ExecView<'_> {
                 positions: pos_ptr.as_typed_ptr::<i32>(),
                 owned_lb: DevicePtr::from_buf(&sc.d_idx_owned_lb).as_typed_ptr::<i32>(),
                 owned_counts: DevicePtr::from_buf(&sc.d_idx_owned_counts).as_typed_ptr::<i32>(),
-                out_topk_i32: if dcp > 1 {
-                    ptr::null_mut()
-                } else {
-                    tk_out.as_typed_mut_ptr::<i32>()
-                },
-                out_pairs_u64: if dcp > 1 {
-                    DeviceMutPtr::from_buf(&sc.d_idx_pairs_local).as_typed_mut_ptr::<u64>()
-                } else {
-                    ptr::null_mut()
-                },
+                out_topk_i32: tk_out.as_typed_mut_ptr::<i32>(),
                 num_rows: rows as i32,
                 score_stride: active_stride as i32,
                 max_owned_blocks: max_owned,
@@ -632,29 +623,14 @@ impl Mistral5ExecView<'_> {
                 topk,
                 ..Default::default()
             };
-            ops_mla::attn_mla_index_topk_local(&topk_desc, stream)?;
-
-            if dcp > 1 {
-                let comm_ref = require_comm(comm, "Mistral5 DSA topk pairs AllGather")?;
-                ops_comm::all_gather(
-                    comm_ref,
-                    DevicePtr::from_buf(&sc.d_idx_pairs_local),
-                    DeviceMutPtr::from_buf(&sc.d_idx_pairs_ag),
-                    rows * topk_u * 8,
-                    OnecatDtype::ONECAT_DTYPE_UINT8,
-                    stream,
-                )?;
-                let merge_desc = OnecatMlaTopkMergeDesc {
-                    gathered_pairs_u64: DevicePtr::from_buf(&sc.d_idx_pairs_ag)
-                        .as_typed_ptr::<u64>(),
-                    out_topk_i32: tk_out.as_typed_mut_ptr::<i32>(),
-                    num_rows: rows as i32,
-                    dcp_size: dcp as i32,
-                    topk,
-                    sort_ascending: 0,
-                };
-                ops_mla::attn_mla_index_topk_merge(&merge_desc, stream)?;
-            }
+            ops_mla::attn_mla_index_topk_global(
+                comm,
+                &topk_desc,
+                (dcp, sh.dcp_rank),
+                DeviceMutPtr::from_buf(&sc.d_idx_pairs_local),
+                DeviceMutPtr::from_buf(&sc.d_idx_pairs_ag),
+                stream,
+            )?;
             row_start += rows;
         }
         Ok(false)

@@ -1375,6 +1375,10 @@ OnecatStatus onecat_comm_create_local_p2p(const OnecatSession* sessions,
       ONECAT_CUDA_CHECK(cudaMemset(group->top1x_seq[r], 0, sizeof(uint32_t)));
     }
 
+    if (all_p2p && world_size == onecat::comm::kTopkDirectRanks) {
+      ONECAT_CUDA_CHECK(group->make_topk_direct(r));
+    }
+
     for (int32_t p = 0; p < world_size; ++p) {
       if (p != r) {
         ONECAT_CUDA_CHECK(cudaEventCreateWithFlags(

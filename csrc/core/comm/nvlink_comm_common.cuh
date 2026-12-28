@@ -90,6 +90,18 @@ inline constexpr int kAgLlThreads = 256;
 // 4 slots x 16,384 uint4s (256 KiB/slot) = 1 MiB/GPU, zero escaping!
 inline constexpr size_t kShLlSlotU4 = 16384u;
 inline constexpr size_t kShLlTotalBytes = 4u * kShLlSlotU4 * sizeof(uint4);
+// Histograms of the one-launch global top-k (kernels/attention/mla_indexer_topk_direct.cuh).
+// Peers write the buffer: [2 tags][2 phases][ranks][rows][64 packets]. The state stays on the
+// device, in u32: [0] tag, [1] blocks done, then arrivals, sums and per-split counts.
+inline constexpr int kTopkDirectRanks = 4;
+inline constexpr int kTopkDirectMaxRows = 64;
+inline constexpr int kTopkDirectArrivals = 64;
+inline constexpr int kTopkDirectSums = 256;
+inline constexpr int kTopkDirectCounts = kTopkDirectSums + 2 * kTopkDirectMaxRows * 256;
+inline constexpr size_t kTopkDirectBufBytes =
+    size_t{2 * 2 * kTopkDirectRanks * kTopkDirectMaxRows * 64} * sizeof(uint4);
+inline constexpr size_t kTopkDirectStateBytes =
+    size_t{kTopkDirectCounts} * sizeof(uint32_t) + size_t{kTopkDirectMaxRows * 32} * sizeof(uint4);
 
 struct P2PDevTable {
   void* stage_in[2][kMaxP2PRanks];
@@ -360,6 +372,8 @@ struct P2PGroup {
   uint32_t* ll_ar_counter[kMaxP2PRanks] = {};
   uint32_t* top1x_seq[kMaxP2PRanks] = {};
   uint32_t* sh_ll_seq[kMaxP2PRanks] = {};
+  uint4* topk_direct_buf[kTopkDirectRanks] = {};
+  uint32_t* topk_direct_state[kTopkDirectRanks] = {};
   P2PDevTable* dev_tables[kMaxP2PRanks] = {};
   // Set by `p2p_abort`, never cleared: an aborted group is dead. Host-pinned
   // and mapped, read by the spin-waits of every rank; none in a group that runs
@@ -413,6 +427,15 @@ struct P2PGroup {
   // Point-to-point Send/Recv mailboxes.
   PairMailbox mailboxes[kMaxP2PRanks][kMaxP2PRanks];
 
+  // Rank `r`'s buffers of the one-launch top-k, zeroed, on the current device.
+  cudaError_t make_topk_direct(int32_t r) {
+    cudaError_t e = cudaMalloc(&topk_direct_buf[r], kTopkDirectBufBytes);
+    if (e == cudaSuccess) e = cudaMemset(topk_direct_buf[r], 0, kTopkDirectBufBytes);
+    if (e == cudaSuccess) e = cudaMalloc(&topk_direct_state[r], kTopkDirectStateBytes);
+    if (e == cudaSuccess) e = cudaMemset(topk_direct_state[r], 0, kTopkDirectStateBytes);
+    return e;
+  }
+
   ~P2PGroup() {
     p2p_async_ar_destroy(*this);
     if (abort_word) (void)cudaFreeHost(abort_word);
@@ -456,6 +479,10 @@ struct P2PGroup {
       if (top1x_seq[r]) (void)cudaFree(top1x_seq[r]);
       free_shared(sh_ll_buf[r]);
       if (sh_ll_seq[r]) (void)cudaFree(sh_ll_seq[r]);
+      if (r < kTopkDirectRanks) {
+        if (topk_direct_buf[r]) (void)cudaFree(topk_direct_buf[r]);
+        if (topk_direct_state[r]) (void)cudaFree(topk_direct_state[r]);
+      }
       if (dev_tables[r]) (void)cudaFree(dev_tables[r]);
       if (fallback_stage[r]) (void)cudaFree(fallback_stage[r]);
       copy_path.release_rank(r);

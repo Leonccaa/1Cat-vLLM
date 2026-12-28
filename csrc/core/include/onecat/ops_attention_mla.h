@@ -163,6 +163,29 @@ OnecatStatus onecat_attn_mla_index_topk_local_pruned(
     const OnecatMlaTopkLocalDesc* desc, const void* blk_max_fp16,
     int32_t blk_max_stride, OnecatStream stream);
 
+// Ends a list of selected tokens that is filled from the front. Consumers that do not look for it
+// skip it like the -1 of an unused slot.
+#define ONECAT_TOPK_LIST_END (-2)
+
+// Global top-k of scores sharded over `ranks`, without exchanging candidates: this rank's part of
+// what onecat_attn_mla_index_topk_local and _merge select, in the same order, filled from the front
+// of `desc->out_topk_i32`. Three stages; the caller all-gathers `own_hist` ([num_rows, 256] u16)
+// into `all_hist` ([ranks, num_rows, 256]) after the first and after the second.
+//   1: scores -> own_hist, meta      2: scores, all_hist -> own_hist, meta
+//   3: scores, all_hist, meta -> out_topk_i32
+// `meta` is [num_rows, 4] u32. Mode A, ratio 1, single tokens only; topk <= 16383.
+OnecatStatus onecat_attn_mla_index_topk_shared(
+    const OnecatMlaTopkLocalDesc* desc, int32_t stage, int32_t ranks, int32_t rank,
+    const uint16_t* all_hist, uint16_t* own_hist, uint32_t* meta, OnecatStream stream);
+
+// The same selection for at most 64 rows (a decode round), in one launch: the ranks push the
+// histograms to each other over NVLink while the kernel runs, so all of them must call it in the
+// same order. `desc->out_topk_i32` gets this rank's part, spread evenly over the 32 parts the
+// attention cuts it into, with -1 between. topk must be a multiple of 32. ONECAT_ERR_UNSUPPORTED
+// without a direct four-GPU group.
+OnecatStatus onecat_attn_mla_index_topk_direct(
+    OnecatComm comm, const OnecatMlaTopkLocalDesc* desc, OnecatStream stream);
+
 typedef struct OnecatMlaTopkMergeDesc {
   const uint64_t* gathered_pairs_u64;  // [dcp_size, num_rows, topk]
   int32_t* out_topk_i32;               // [num_rows, topk] global IDs (-1 padded)

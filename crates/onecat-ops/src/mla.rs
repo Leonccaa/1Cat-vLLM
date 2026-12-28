@@ -2,9 +2,9 @@
 // Copyright (c) 2025-2026 1CatAI and contributors
 // 1Cat-vLLM 2.0.0 — Safe wrappers for MLA indexer, compressor (C2), latent KV cache, and MLA attention.
 
-use anyhow::Result;
+use anyhow::{Context, Result};
 use onecat_sys::ffi::{
-    OnecatC2PoolNormDesc, OnecatDcpMqaKvWriteDesc, OnecatDsaIndexerPrepDesc,
+    OnecatC2PoolNormDesc, OnecatDcpMqaKvWriteDesc, OnecatDsaIndexerPrepDesc, OnecatDtype,
     OnecatKvBlockTransferDesc, OnecatLayerNormDesc, OnecatMlaAttnDesc, OnecatMlaDcpCombineDesc,
     OnecatMlaDcpInt8AttnDesc, OnecatMlaDcpLatent576AttnDesc, OnecatMlaDcpTopkCoalDesc,
     OnecatMlaIdxHadamardPrepDesc, OnecatMlaIdxWkWprojDesc, OnecatMlaIndexInt8Desc,
@@ -310,6 +310,75 @@ pub fn attn_mla_index_topk_local_pruned(
         )
     })?;
     Ok(())
+}
+
+/// From this many rows on, [`attn_mla_index_topk_global`] takes three launches instead of one.
+const MIN_SHARED_TOPK_ROWS: i32 = 65;
+
+/// Global top-k of scores sharded over `ranks`, into `desc.out_topk_i32`. The ranks agree on the cut
+/// by histograms and each lists its own tokens: in one launch for the few rows of a decode round, in
+/// three for many. Where neither fits they exchange their candidates and merge them, and every rank
+/// lists all tokens. `own` holds `topk` pairs of 8 bytes a row (528 bytes at least), `all` those of
+/// every rank.
+pub fn attn_mla_index_topk_global(
+    comm: Option<&Comm>,
+    desc: &OnecatMlaTopkLocalDesc,
+    (ranks, rank): (usize, usize),
+    own: DeviceMutPtr,
+    all: DeviceMutPtr,
+    stream: OnecatStream,
+) -> Result<()> {
+    if ranks <= 1 {
+        return attn_mla_index_topk_local(desc, stream);
+    }
+    let comm = comm.context("a global index top-k over several ranks needs a communicator")?;
+    let (rows, dtype) = (
+        desc.num_rows.max(0) as usize,
+        OnecatDtype::ONECAT_DTYPE_UINT8,
+    );
+    if desc.num_rows >= MIN_SHARED_TOPK_ROWS && (66..16384).contains(&desc.topk) {
+        let hist_bytes = rows * 512;
+        let meta = own.byte_add(hist_bytes);
+        for stage in 1..=3 {
+            check(unsafe {
+                ffi::onecat_attn_mla_index_topk_shared(
+                    desc,
+                    stage,
+                    ranks as i32,
+                    rank as i32,
+                    all.as_const().as_typed_ptr::<u16>(),
+                    own.as_typed_mut_ptr::<u16>(),
+                    meta.as_typed_mut_ptr::<u32>(),
+                    stream,
+                )
+            })?;
+            if stage < 3 {
+                crate::comm::all_gather(comm, own.as_const(), all, hist_bytes, dtype, stream)?;
+            }
+        }
+        return Ok(());
+    }
+    if ranks == 4 && comm.world_size() == 4 && desc.topk % 32 == 0 && comm.has_nvlink_p2p() {
+        check(unsafe { ffi::onecat_attn_mla_index_topk_direct(comm.raw(), desc, stream) })?;
+        return Ok(());
+    }
+    let local = OnecatMlaTopkLocalDesc {
+        out_topk_i32: std::ptr::null_mut(),
+        out_pairs_u64: own.as_typed_mut_ptr::<u64>(),
+        ..*desc
+    };
+    attn_mla_index_topk_local(&local, stream)?;
+    let pair_bytes = rows * desc.topk.max(0) as usize * 8;
+    crate::comm::all_gather(comm, own.as_const(), all, pair_bytes, dtype, stream)?;
+    let merge = OnecatMlaTopkMergeDesc {
+        gathered_pairs_u64: all.as_const().as_typed_ptr::<u64>(),
+        out_topk_i32: desc.out_topk_i32,
+        num_rows: desc.num_rows,
+        dcp_size: ranks as i32,
+        topk: desc.topk,
+        sort_ascending: 0,
+    };
+    attn_mla_index_topk_merge(&merge, stream)
 }
 
 #[inline]

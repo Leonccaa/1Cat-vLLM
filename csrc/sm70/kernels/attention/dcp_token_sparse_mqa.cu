@@ -840,11 +840,13 @@ __global__ __launch_bounds__(128, 4) void dcp_token_sparse_mqa_d256_q16_kernel(
   for (int32_t j_base = j_beg; j_base < j_end; j_base += 128) {
     const int32_t j = j_base + tid;
     int64_t cand_slot_h = -1;
+    bool at_end = false;
     if (j < j_end) {
       const int32_t pos =
           dense_causal
               ? j
               : __ldg(topk_tokens + static_cast<int64_t>(tok) * topk_stride + j);
+      at_end = (pos == ONECAT_TOPK_LIST_END);
       if (pos >= 0 && pos < kv_limit) {
         const int32_t lb = (blk_shift >= 0) ? (pos >> blk_shift)
                                             : (pos / block_size);
@@ -866,17 +868,21 @@ __global__ __launch_bounds__(128, 4) void dcp_token_sparse_mqa_d256_q16_kernel(
     const bool take = (cand_slot_h >= 0);
     const uint32_t ballot = __ballot_sync(0xFFFFFFFFu, take);
     const int32_t lane_off = __popc(ballot & ((1u << lane) - 1u));
-    if (lane == 31) sm.s_warp_cnt[warp] = __popc(ballot);
+    const bool warp_end = __any_sync(0xFFFFFFFFu, at_end);
+    if (lane == 31) sm.s_warp_cnt[warp] = __popc(ballot) | (warp_end ? 256 : 0);
     __syncthreads();
 
     int32_t warp_off = 0;
     int32_t n_owned = 0;
+    bool last = false;
 #pragma unroll
     for (int w = 0; w < 4; ++w) {
-      const int32_t c = sm.s_warp_cnt[w];
+      const int32_t c = sm.s_warp_cnt[w] & 255;
+      last |= sm.s_warp_cnt[w] >= 256;
       if (w < warp) warp_off += c;
       n_owned += c;
     }
+    if (last) j_end = j_base;  // The list ends in this chunk: no other follows.
     if (n_owned == 0) {
       __syncthreads();
       continue;

@@ -7808,6 +7808,21 @@ crate::onecat_ffi_dispatch! {
         blk_max_stride: i32,
         stream: OnecatStream,
     ) -> OnecatStatus;
+    pub fn onecat_attn_mla_index_topk_shared(
+        desc: *const OnecatMlaTopkLocalDesc,
+        stage: i32,
+        ranks: i32,
+        rank: i32,
+        all_hist: *const u16,
+        own_hist: *mut u16,
+        meta: *mut u32,
+        stream: OnecatStream,
+    ) -> OnecatStatus;
+    pub fn onecat_attn_mla_index_topk_direct(
+        comm: OnecatComm,
+        desc: *const OnecatMlaTopkLocalDesc,
+        stream: OnecatStream,
+    ) -> OnecatStatus;
     pub fn onecat_attn_mla_index_topk_merge(
         desc: *const OnecatMlaTopkMergeDesc,
         stream: OnecatStream,
