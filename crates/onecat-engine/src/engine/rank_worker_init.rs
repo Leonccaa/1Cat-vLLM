@@ -26,8 +26,9 @@ use super::host_state_slab::HostStateSlab;
 use super::sampler::SamplerBuffers;
 use super::types::{OverlapRankState, RankInitReport};
 
-pub(super) const MTP_GRAPH_BUCKETS: [usize; 16] =
-    [1, 2, 3, 4, 5, 6, 7, 8, 10, 12, 14, 16, 20, 24, 32, 64];
+pub(super) const MTP_GRAPH_BUCKETS: [usize; 20] = [
+    1, 2, 3, 4, 5, 6, 7, 8, 10, 12, 14, 16, 20, 24, 28, 32, 40, 48, 56, 64,
+];
 
 /// Persistent per-rank CUDA session, NCCL comm, and synchronization primitives kept across Sleep/Wake.
 pub(super) struct RankCtx {
@@ -738,7 +739,7 @@ mod tests {
     /// without a stream costs as much time as one with a stream.
     #[test]
     fn a_round_of_up_to_eight_streams_is_not_padded_and_a_larger_one_by_a_quarter_at_most() {
-        for n in 1..=24usize {
+        for n in 1..=64usize {
             let b = MTP_GRAPH_BUCKETS.into_iter().find(|&b| b >= n).unwrap();
             assert!(
                 if n <= 8 { b == n } else { 4 * b <= 5 * n },
