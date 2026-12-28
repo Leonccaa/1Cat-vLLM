@@ -90,7 +90,9 @@ int main(int argc, char**) {
   int calls = 0, failures = 0;
   double longest = 0.0;
   const auto began = Clock::now();
-  const auto product = [&](int m, int n, int k, bool to_fp32) {
+  // The output of a product and the precision of its sums.
+  enum class Form { kFp32Out, kFp16Out, kFp16Sums };
+  const auto product = [&](int m, int n, int k, Form form) {
     OnecatGemmFp16Desc d{};
     d.a = in;
     d.b = in;
@@ -99,8 +101,8 @@ int main(int argc, char**) {
     d.n = n;
     d.k = k;
     d.alpha = 1.0f;
-    d.accumulate_fp32 = true;
-    d.out_fp32 = to_fp32;
+    d.accumulate_fp32 = form != Form::kFp16Sums;
+    d.out_fp32 = form == Form::kFp32Out;
     // The queue holds 1,021 calls: the next one waits for this GPU's own work,
     // not for the other one.
     if (++calls % 200 == 0) ST(onecat_stream_sync(here));
@@ -109,8 +111,9 @@ int main(int argc, char**) {
     const double took = ms_since(t);
     longest = took > longest ? took : longest;
     if (took > 300.0) {
+      constexpr const char* kNames[] = {" to FP32", "", " with FP16 sums"};
       std::fprintf(stderr, "[FAIL] %d x %d x %d%s came back after %.0f ms\n", m,
-                   n, k, to_fp32 ? " to FP32" : "", took);
+                   n, k, kNames[static_cast<int>(form)], took);
       ++failures;
     }
   };
@@ -119,13 +122,18 @@ int main(int argc, char**) {
   constexpr int kModelShapes[][3] = {{4096, 512, 5120}, {100, 512, 5120},
                                      {70000, 1, 512},   {9, 129280, 256},
                                      {9, 768, 4096},    {100, 4096, 16}};
-  for (const auto& s : kModelShapes) product(s[0], s[1], s[2], true);
-  for (int kind = 0; kind < 12 * 2; ++kind) {
+  for (const auto& s : kModelShapes)
+    product(s[0], s[1], s[2], Form::kFp32Out);
+  // The weight projection of the GLM indexer asks for FP16 sums: {m, n, k}.
+  constexpr int kFp16SumShapes[][3] = {
+      {4096, 32, 6144}, {100, 32, 6144}, {17, 32, 6144}, {9, 32, 6144}};
+  for (const auto& s : kFp16SumShapes)
+    product(s[0], s[1], s[2], Form::kFp16Sums);
+  for (int kind = 0; kind < 12 * 3; ++kind) {
     constexpr int kWidths[] = {2048, 4096, 64,   128,  320,  640,
                                1024, 1280, 2560, 5120, 6656, 10240};
-    const int k = kWidths[kind >> 1];
-    const bool to_fp32 =
-        (kind & 1) == 0;  // the output; the sums are in FP32 in any case
+    const int k = kWidths[kind / 3];
+    const Form form = static_cast<Form>(kind % 3);
     for (int n :
          {256, 2048, 8, 16, 32, 64, 128, 320, 640, 1024, 2560, 5120, 8192}) {
       for (int m : {4096, 9, 16, 17, 33, 65, 100, 200, 513, 1025, 3000}) {
@@ -133,7 +141,7 @@ int main(int argc, char**) {
                      cols = static_cast<size_t>(n);
         if (rows * k * 2 > kIn || cols * k * 2 > kIn || rows * n * 4 > kOut)
           continue;
-        product(m, n, k, to_fp32);
+        product(m, n, k, form);
       }
     }
   }
