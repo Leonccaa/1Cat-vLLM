@@ -706,7 +706,7 @@ pub(super) fn linear_forward_m8_or_fast(
 
 #[inline]
 #[allow(clippy::too_many_arguments)]
-pub(super) fn linear_forward_fast(
+pub(in crate::blocks) fn linear_forward_fast(
     w: &LinearWeight,
     sess: &Session,
     a: DevicePtr,

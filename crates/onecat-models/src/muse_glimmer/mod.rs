@@ -146,9 +146,9 @@ impl MuseGlimmerRank {
                     *global_scale *= mult;
                     true
                 }
-                // `pack_muse_glimmer` folds `output_multiplier` into dense FP16 `lm_head.weight`
-                // so both target logits and DFlash-2 `SpecCandidateSelector` (QPN8 top-K) see
-                // identically scaled logits with zero extra runtime scaling launch.
+                // `pack_muse_glimmer` folds `output_multiplier` into dense FP16 `lm_head.weight`,
+                // so target logits need no scaling launch of their own. The DFlash-2 selector reads
+                // the same head and follows its scale (`follow_head_scale`).
                 LinearWeight::Fp16 { .. } => true,
                 _ => false,
             }
@@ -316,6 +316,12 @@ impl MuseGlimmerRank {
         } else {
             None
         };
+        if lm_head_scaled_in_weight
+            && let Some(df) = dflash2.as_mut()
+            && let Some(selector) = df.candidate_selector.as_mut()
+        {
+            selector.follow_head_scale(mult);
+        }
         ops_mem::stream_sync(stream)?;
 
         let live_budget = budget::resolve_live_kv_and_swa_budget(

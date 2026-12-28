@@ -183,6 +183,8 @@ pub struct SpecCandidateSelector {
     pub tp_size: usize,
     pub max_batch: usize,
     pub max_steps: usize,
+    /// Factor of the head's scores that the learnt transitions know nothing of (`follow_head_scale`).
+    head_scale: f32,
 
     hidden_proj: LinearWeight,
     m8_hidden_proj: Option<PackedM8Weight>,
@@ -300,6 +302,7 @@ impl SpecCandidateSelector {
             tp_size,
             max_batch: max_b,
             max_steps: max_k,
+            head_scale: 1.0,
             hidden_proj,
             m8_hidden_proj,
             pred_table: DevicePtr::from_raw(pred_ptr),
@@ -314,6 +317,14 @@ impl SpecCandidateSelector {
             d_lookup,
             d_scores,
         }))
+    }
+
+    /// The transitions were trained beside a head without the model's own factor on its scores
+    /// (`output_multiplier`). A head that carries that factor gives smaller scores, so the
+    /// transitions take it too: what is added up is then `scale` times what was trained, and the
+    /// best path is the same.
+    pub fn follow_head_scale(&mut self, scale: f32) {
+        self.head_scale = scale;
     }
 
     /// Runs full-vocabulary Top-K unary projection + TP merge + low-rank bilinear
@@ -571,8 +582,20 @@ impl SpecCandidateSelector {
                     ba_n: 0,
                     m: total_rows as i32,
                     k: pw.k,
-                    alpha: 1.0,
+                    alpha: self.head_scale,
                 },
+                stream,
+            )?;
+        } else if self.head_scale != 1.0 {
+            super::dflash2::weights::linear_forward_fast(
+                &self.hidden_proj,
+                sess,
+                mask_hidden,
+                DeviceMutPtr::from_buf(&self.d_hidden_proj),
+                total_rows as i32,
+                self.head_scale,
+                ws_ptr,
+                ws_bytes,
                 stream,
             )?;
         } else {
