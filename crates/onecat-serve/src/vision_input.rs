@@ -51,8 +51,9 @@ pub use vision_cache::{PictureCache, PreparedPicture};
 /// Safety cap on fetched/decoded single media frame payloads & max concurrent CPU decode tasks.
 /// Note: there is intentionally NO cap on the number of images or frames per prompt.
 const MAX_IMAGE_PAYLOAD_BYTES: usize = 32 * 1024 * 1024;
-/// Hard per-request cap on total decoded RGB pixel bytes (256 MiB) preventing decompression-bomb OOM.
-pub const MAX_REQUEST_DECODED_BYTES: usize = 256 * 1024 * 1024;
+/// Hard per-request cap on total decoded RGB pixel bytes (1 GiB) preventing decompression-bomb OOM
+/// while supporting multi-turn GUI-agent prompts carrying 25+ full-resolution screenshots.
+pub const MAX_REQUEST_DECODED_BYTES: usize = 1024 * 1024 * 1024;
 /// Maximum concurrent remote media fetches/decodes per request.
 const MEDIA_FETCH_CONCURRENCY: usize = 4;
 pub const VISION_DECODE_MAX_CONCURRENCY: usize = 8;

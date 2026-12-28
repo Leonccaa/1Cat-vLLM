@@ -4,6 +4,7 @@
 // and Full MTP k=1..4 Speculative Decoding.
 
 mod compiled_loop;
+mod compiled_vision;
 mod host_kv_slab;
 pub(crate) mod host_state_slab;
 mod lane_boot;

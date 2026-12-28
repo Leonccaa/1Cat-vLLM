@@ -420,3 +420,348 @@ fn decode_time_live_skew_rebalance_heals_dp0_blackhole() {
     assert_eq!(dec.step_req.dp_batches[1].seqs.len(), 1);
     assert_eq!(sched.snapshot().live_rebalances, 1);
 }
+
+#[test]
+fn kv_full_decode_preempts_and_resumes_preserving_generated_tokens() {
+    let mut cfg = test_cfg(1);
+    cfg.block_size = 16;
+    cfg.usable_kv_pages_per_dp = 4; // 64 tokens total across the entire DP!
+    cfg.spec_max_k = 0; // 1 token/step for exact block-boundary control
+    cfg.enable_prefix_cache = false;
+    let mut sched = DpLockstepScheduler::new(cfg);
+
+    // 2 concurrent requests each taking 2 blocks (32 prompt tokens) -> 4/4 blocks occupied!
+    let (r1, mut rx1) = make_req(1, vec![10; 32], 3);
+    let (r2, mut rx2) = make_req(2, vec![20; 32], 3);
+    sched.enqueue(r1);
+    sched.enqueue(r2);
+
+    let pf = sched.build_next_step().expect("prefill both");
+    assert_eq!(pf.step_req.dp_batches[0].seqs.len(), 2);
+    let pf_outs: Vec<OnecatDpSeqOutput> = pf.step_req.dp_batches[0]
+        .seqs
+        .iter()
+        .map(|s| make_single_out(s.seq_id, s.req_slot, 0, 100 + s.seq_id as i32))
+        .collect();
+    sched.commit_step_with_phase(
+        &CompiledStepOutcome {
+            step_id: pf.step_req.step_id,
+            outputs: pf_outs,
+            device_step_ms: 5.0,
+            comm_ms: 0.0,
+            bucket_used: 2,
+        },
+        &DummyTokenizer,
+        true,
+    );
+    // Both received their 1st generated token from prefill.
+    assert!(rx1.try_recv().is_ok());
+    assert!(rx2.try_recv().is_ok());
+    assert_eq!(sched.snapshot().kv_blocks_free, 0);
+
+    // Next decode step needs block #3 for BOTH seqs (kv_len=32 -> 33), but 0 blocks are free!
+    // Must preempt seq 2 (newest) back to waiting so seq 1 finishes cleanly without crashing!
+    let dec1 = sched
+        .build_next_step()
+        .expect("decode seq 1 after preemption");
+    assert_eq!(sched.snapshot().preemptions_total, 1);
+    assert_eq!(sched.snapshot().waiting_reqs, 1);
+    assert_eq!(dec1.step_req.dp_batches[0].seqs.len(), 1);
+    let survivor = dec1.step_req.dp_batches[0].seqs[0].seq_id;
+    assert_eq!(survivor, 1);
+
+    // Run remaining 2 decode steps for seq 1 (max_tokens=3 -> finishes on token #3).
+    for tok in [102, 103] {
+        let cur = if tok == 102 {
+            dec1.step_req.step_id
+        } else {
+            sched
+                .build_next_step()
+                .expect("seq 1 final decode")
+                .step_req
+                .step_id
+        };
+        let slot = sched.active.get(&1).map(|s| s.req_slot).unwrap_or(0);
+        sched.commit_step_with_phase(
+            &CompiledStepOutcome {
+                step_id: cur,
+                outputs: vec![make_single_out(1, slot, 0, tok)],
+                device_step_ms: 2.0,
+                comm_ms: 0.0,
+                bucket_used: 1,
+            },
+            &DummyTokenizer,
+            false,
+        );
+    }
+    let mut seq1_done = false;
+    while let Ok(out) = rx1.try_recv() {
+        if out.finish_reason.is_some() {
+            seq1_done = true;
+            assert_eq!(out.completion_tokens, 3);
+        }
+    }
+    assert!(seq1_done, "seq 1 must complete cleanly");
+
+    // Now seq 2 resumes from waiting (all_tokens = 32 prompt + 1 already-generated token = 33).
+    let resume_pf = sched.build_next_step().expect("seq 2 re-prefill");
+    assert_eq!(
+        resume_pf.step_req.step_kind,
+        OnecatCompiledStepKind::ONECAT_STEP_PREFILL
+    );
+    let s2 = &resume_pf.step_req.dp_batches[0].seqs[0];
+    assert_eq!(s2.seq_id, 2);
+    assert_eq!(s2.num_tokens, 33);
+    sched.commit_step_with_phase(
+        &CompiledStepOutcome {
+            step_id: resume_pf.step_req.step_id,
+            outputs: vec![make_single_out(2, s2.req_slot, 0, 202)],
+            device_step_ms: 3.0,
+            comm_ms: 0.0,
+            bucket_used: 1,
+        },
+        &DummyTokenizer,
+        true,
+    );
+    // Token #2 streamed with completion_tokens=2 (no duplicate of token #1!).
+    let t2 = rx2.try_recv().expect("resumed token #2");
+    assert_eq!(t2.completion_tokens, 2);
+    assert!(t2.finish_reason.is_none());
+
+    // Final decode token #3 completes seq 2 with exact max_tokens=3!
+    let dec2 = sched.build_next_step().expect("seq 2 final decode");
+    let s2d = &dec2.step_req.dp_batches[0].seqs[0];
+    sched.commit_step_with_phase(
+        &CompiledStepOutcome {
+            step_id: dec2.step_req.step_id,
+            outputs: vec![make_single_out(2, s2d.req_slot, 0, 203)],
+            device_step_ms: 2.0,
+            comm_ms: 0.0,
+            bucket_used: 1,
+        },
+        &DummyTokenizer,
+        false,
+    );
+    let t3 = rx2.try_recv().expect("resumed final token #3");
+    assert_eq!(t3.completion_tokens, 3);
+    assert_eq!(t3.finish_reason, Some(crate::request::FinishReason::Length));
+}
+
+#[test]
+fn kv_full_sole_seq_finishes_cleanly_and_oversized_prompt_rejected() {
+    let mut cfg = test_cfg(1);
+    cfg.block_size = 16;
+    cfg.usable_kv_pages_per_dp = 2; // 32 tokens max!
+    cfg.spec_max_k = 0;
+    cfg.enable_prefix_cache = false;
+    let mut sched = DpLockstepScheduler::new(cfg);
+
+    // Oversized prompt (48 tokens > 32 max) must be rejected immediately with CapacityExceeded.
+    let (big, mut rx_big) = make_req(99, vec![1; 48], 4);
+    sched.enqueue(big);
+    assert!(sched.build_next_step().is_none());
+    let big_out = rx_big.try_recv().expect("capacity error expected");
+    assert_eq!(
+        big_out.finish_reason,
+        Some(crate::request::FinishReason::CapacityExceeded)
+    );
+
+    // Exact-fit 32-tok prompt prefills into 2/2 blocks, then decode needs block #3 -> Length!
+    let (exact, mut rx_ex) = make_req(100, vec![5; 32], 10);
+    sched.enqueue(exact);
+    let pf = sched.build_next_step().expect("exact-fit prefill");
+    let s = &pf.step_req.dp_batches[0].seqs[0];
+    sched.commit_step_with_phase(
+        &CompiledStepOutcome {
+            step_id: pf.step_req.step_id,
+            outputs: vec![make_single_out(100, s.req_slot, 0, 55)],
+            device_step_ms: 2.0,
+            comm_ms: 0.0,
+            bucket_used: 1,
+        },
+        &DummyTokenizer,
+        true,
+    );
+    assert!(rx_ex.try_recv().is_ok());
+
+    // Next step cannot allocate block #3 for sole seq -> gracefully emits FinishReason::Length!
+    assert!(sched.build_next_step().is_none());
+    let fin = rx_ex.try_recv().expect("graceful Length termination");
+    assert_eq!(
+        fin.finish_reason,
+        Some(crate::request::FinishReason::Length)
+    );
+    assert_eq!(sched.snapshot().running_reqs, 0);
+}
+
+#[test]
+fn unanchored_partial_prefix_skips_l1_attach_and_l2_recall_recovers_evicted_prefix() {
+    let mut cfg = test_cfg(1);
+    cfg.block_size = 512;
+    cfg.usable_kv_pages_per_dp = 5;
+    cfg.sota.l2_host_kv_gib = 1;
+    let mut sched = DpLockstepScheduler::new(cfg);
+
+    // Save a 2-block (1024-tok) prefix anchored ONLY at block #1 (1024).
+    let p_full: Vec<i32> = (1000..2024).collect();
+    let (r1, _rx1) = make_req(1, p_full.clone(), 1);
+    sched.enqueue(r1);
+    let s1 = sched.build_next_step().unwrap();
+    let d1 = &s1.step_req.dp_batches[0].seqs[0];
+    sched.commit_step_with_phase(
+        &CompiledStepOutcome {
+            step_id: s1.step_req.step_id,
+            outputs: vec![make_single_out(1, d1.req_slot, 0, 2)],
+            device_step_ms: 4.0,
+            comm_ms: 0.0,
+            bucket_used: 1,
+        },
+        &DummyTokenizer,
+        true,
+    );
+    let _ = sched.take_pending_kv_transfers();
+
+    // Idle offload mirrors p_full to L2 Host RAM with REAL src_pages!
+    let offload = sched.plan_idle_offload();
+    assert_eq!(offload.len(), 1);
+    assert_eq!(
+        offload[0].kind,
+        OnecatKvTransferKind::ONECAT_KV_XFER_L1_TO_L2
+    );
+    assert_eq!(offload[0].src_pages.len(), 2);
+
+    // Partial match (600 toks = only block #0, no SWA anchor at 512!) MUST NOT emit L1_ATTACH!
+    let mut p_partial = p_full[..512].to_vec();
+    p_partial.extend(std::iter::repeat_n(7777, 88));
+    let (r2, _rx2) = make_req(2, p_partial, 1);
+    sched.enqueue(r2);
+    let s2 = sched.build_next_step().unwrap();
+    assert!(
+        s2.kv_transfers.is_empty(),
+        "unanchored intermediate cut must not emit L1_ATTACH: {:?}",
+        s2.kv_transfers
+    );
+    let d2 = &s2.step_req.dp_batches[0].seqs[0];
+    assert_eq!(d2.start_pos, 0);
+    sched.commit_step_with_phase(
+        &CompiledStepOutcome {
+            step_id: s2.step_req.step_id,
+            outputs: vec![make_single_out(2, d2.req_slot, 0, 2)],
+            device_step_ms: 3.0,
+            comm_ms: 0.0,
+            bucket_used: 1,
+        },
+        &DummyTokenizer,
+        true,
+    );
+    let _ = sched.take_pending_kv_transfers();
+
+    // Now evict p_full from L1 by running a 4-block (2048-tok) unrelated prompt (pool has 5 blocks).
+    let p_evict: Vec<i32> = (9000..11048).collect();
+    let (r3, _rx3) = make_req(3, p_evict, 1);
+    sched.enqueue(r3);
+    let s3 = sched.build_next_step().unwrap();
+    let d3 = &s3.step_req.dp_batches[0].seqs[0];
+    sched.commit_step_with_phase(
+        &CompiledStepOutcome {
+            step_id: s3.step_req.step_id,
+            outputs: vec![make_single_out(3, d3.req_slot, 0, 2)],
+            device_step_ms: 5.0,
+            comm_ms: 0.0,
+            bucket_used: 1,
+        },
+        &DummyTokenizer,
+        true,
+    );
+    let _ = sched.take_pending_kv_transfers();
+
+    // Next turn extending p_full MUST recall from L2 Host RAM via ONECAT_KV_XFER_L2_TO_L1!
+    let mut p_recall = p_full;
+    p_recall.extend_from_slice(&[8881, 8882, 8883]);
+    let (r4, _rx4) = make_req(4, p_recall, 1);
+    sched.enqueue(r4);
+    let s4 = sched.build_next_step().unwrap();
+    assert!(
+        s4.kv_transfers
+            .iter()
+            .any(|t| t.kind == OnecatKvTransferKind::ONECAT_KV_XFER_L2_TO_L1),
+        "expected L2_TO_L1 recall transfer, got {:?}",
+        s4.kv_transfers
+    );
+    let d4 = &s4.step_req.dp_batches[0].seqs[0];
+    assert_eq!(d4.start_pos, 1024);
+    assert_eq!(d4.num_tokens, 3);
+    assert_eq!(sched.snapshot().l2_hits, 1);
+}
+
+#[test]
+fn prompt_end_anchor_survives_generation_crossing_block_boundary() {
+    let mut cfg = test_cfg(1);
+    cfg.block_size = 512;
+    cfg.usable_kv_pages_per_dp = 32;
+    cfg.spec_max_k = 0;
+    let mut sched = DpLockstepScheduler::new(cfg);
+
+    // 2040-tok prompt = 3 full 512-tok blocks (1536) + 504 remainder tokens.
+    // Generating 16 tokens pushes kv_len to 2055 (4 full blocks = 2048), crossing block #3!
+    let shared_doc: Vec<i32> = (10_000..11_536).collect();
+    let mut p1 = shared_doc.clone();
+    p1.extend(std::iter::repeat_n(42, 504));
+    let (r1, _rx1) = make_req(1, p1, 16);
+    sched.enqueue(r1);
+
+    let s1 = sched.build_next_step().unwrap();
+    let d1 = &s1.step_req.dp_batches[0].seqs[0];
+    sched.commit_step_with_phase(
+        &CompiledStepOutcome {
+            step_id: s1.step_req.step_id,
+            outputs: vec![make_single_out(1, d1.req_slot, 0, 500)],
+            device_step_ms: 4.0,
+            comm_ms: 0.0,
+            bucket_used: 1,
+        },
+        &DummyTokenizer,
+        true,
+    );
+    // Prompt-end anchor (1536 toks) must be saved IMMEDIATELY upon prefill completion!
+    let pf_saves = sched.take_pending_kv_transfers();
+    assert_eq!(pf_saves.len(), 1);
+    assert_eq!(
+        pf_saves[0].kind,
+        OnecatKvTransferKind::ONECAT_KV_XFER_L1_SAVE
+    );
+    assert_eq!(pf_saves[0].src_pages.len(), 3);
+
+    // Generate 15 more tokens so kv_len crosses 2048 (4 blocks) and finishes seq 1.
+    for step_i in 1..16 {
+        let dec = sched.build_next_step().unwrap();
+        let sd = &dec.step_req.dp_batches[0].seqs[0];
+        sched.commit_step_with_phase(
+            &CompiledStepOutcome {
+                step_id: dec.step_req.step_id,
+                outputs: vec![make_single_out(1, sd.req_slot, 0, 500 + step_i)],
+                device_step_ms: 1.0,
+                comm_ms: 0.0,
+                bucket_used: 1,
+            },
+            &DummyTokenizer,
+            false,
+        );
+    }
+    let _ = sched.take_pending_kv_transfers();
+
+    // Sibling request sharing `shared_doc` (1536 toks) with a different question MUST hit 1536!
+    let mut p2 = shared_doc;
+    p2.extend(std::iter::repeat_n(99, 500));
+    let (r2, _rx2) = make_req(2, p2, 4);
+    sched.enqueue(r2);
+    let s2 = sched.build_next_step().unwrap();
+    let d2 = &s2.step_req.dp_batches[0].seqs[0];
+    assert_eq!(d2.start_pos, 1536);
+    assert_eq!(d2.num_tokens, 500);
+    assert_eq!(s2.kv_transfers.len(), 1);
+    assert_eq!(
+        s2.kv_transfers[0].kind,
+        OnecatKvTransferKind::ONECAT_KV_XFER_L1_ATTACH
+    );
+}

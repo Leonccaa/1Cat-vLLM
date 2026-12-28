@@ -6,6 +6,7 @@
 // exporting `compiled_runner.h` (ABI 20400) with zero CUDA assumptions, zero `unsafe`, and
 // full CPU-Device async overlap.
 
+use std::collections::VecDeque;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 use std::thread;
@@ -15,14 +16,16 @@ use anyhow::{Context, Result, bail};
 use onecat_models::ModelRecipe;
 use onecat_ops::{BackendInfo, CompiledCreateParams, CompiledRunner, DeviceInfo};
 use onecat_plan::{EngineConfig, ModelConfig, PdRole, SM70ExecutionPlan};
-use tracing::{error, info};
+use tracing::{error, info, warn};
 
 use crate::pd_disagg::PdOrchestrator;
 use crate::prompt_token_cache::PromptTokenCache;
+use crate::request::{FinishReason, GenerateRequest, TokenOutput};
 use crate::scheduler::{DpLockstepScheduler, DpSchedulerConfig, DpSotaPolicyConfig};
 use crate::tokenizer::OnecatTokenizer;
 
 use super::OnecatEngine;
+use super::compiled_vision::CompiledVisionBridge;
 use super::telemetry::{ResidentKvSummary, StartupBreakdown};
 use super::types::{EngineStats, SharedState};
 
@@ -82,6 +85,9 @@ pub(super) fn start_compiled_engine(
 
     let dp_size = topo.dp_size.max(1) as u32;
     let max_conc_per_dp = (plan.max_concurrency.div_ceil(dp_size as usize)).max(1) as u32;
+    let l2_host_kv_gib = config.hicache_cpu_gb.max(plan.hicache_cpu_gb).max(0.0) as u32;
+    let l3_nvme_kv_gib = topo.l3_nvme_gb.max(0.0) as u32;
+    let l3_nvme_dir = (l3_nvme_kv_gib > 0).then(|| "/tmp/onecat_l3_nvme".to_owned());
     let create_params = CompiledCreateParams {
         dp_size,
         tp_size: plan.tp_size.max(1) as u32,
@@ -90,17 +96,18 @@ pub(super) fn start_compiled_engine(
         max_concurrency_per_dp: max_conc_per_dp,
         max_context: plan.max_context as u32,
         spec_max_k: plan.mtp_steps as u32,
-        l2_host_kv_gib: config.hicache_cpu_gb.max(plan.hicache_cpu_gb).max(0.0) as u32,
-        l3_nvme_kv_gib: topo.l3_nvme_gb.max(0.0) as u32,
+        l2_host_kv_gib,
+        l3_nvme_kv_gib,
         model_dir,
         pack_dir,
-        l3_nvme_dir: None,
+        l3_nvme_dir,
         recipe_json,
-        flags: if plan.mtp_steps > 0 || model_cfg.mtp_num_hidden_layers > 0 {
-            1 << 1
-        } else {
-            0
-        },
+        flags: (1 << 0)
+            | if plan.mtp_steps > 0 || model_cfg.mtp_num_hidden_layers > 0 {
+                1 << 1
+            } else {
+                0
+            },
     };
 
     let runner = CompiledRunner::create(&create_params)
@@ -166,7 +173,11 @@ pub(super) fn start_compiled_engine(
         plan.prefill_chunk.max(eff_block_size)
     };
     plan.prefill_chunk = eff_prefill_chunk;
-    let mut sota = DpSotaPolicyConfig::default();
+    let mut sota = DpSotaPolicyConfig {
+        l2_host_kv_gib: l2_host_kv_gib as usize,
+        max_prefix_anchors_per_dp: (info.l1_prefix_slots_per_dp as usize).max(1024),
+        ..DpSotaPolicyConfig::default()
+    };
     if !info.decode_buckets.is_empty() {
         sota.decode_buckets = info
             .decode_buckets
@@ -194,10 +205,12 @@ pub(super) fn start_compiled_engine(
 
     let coord_shared = Arc::clone(&shared);
     let coord_tok = Arc::clone(&tokenizer);
+    let vision_bridge =
+        CompiledVisionBridge::new(info.vision_ready, &config.model_path, &config.pack_dir);
     let coordinator = thread::Builder::new()
         .name("onecat-compiled-dp-coord".to_owned())
         .spawn(move || {
-            compiled_coordinator_loop(runner, sched_cfg, coord_shared, coord_tok);
+            compiled_coordinator_loop(runner, sched_cfg, vision_bridge, coord_shared, coord_tok);
         })
         .context("failed to spawn compiled DP coordinator thread")?;
 
@@ -235,38 +248,88 @@ pub(super) fn start_compiled_engine(
     })
 }
 
-fn drain_incoming_dp(shared: &SharedState, scheduler: &mut DpLockstepScheduler) {
+fn drain_incoming_dp(
+    shared: &SharedState,
+    scheduler: &mut DpLockstepScheduler,
+    pending_vision: &mut VecDeque<GenerateRequest>,
+) {
     if shared.has_incoming.load(Ordering::Acquire) {
         let mut inc = shared.incoming.lock();
         shared.has_incoming.store(false, Ordering::Release);
         shared.incoming_reqs.store(0, Ordering::Release);
         for req in inc.drain(..) {
-            scheduler.enqueue(req);
+            if req.vision_images.is_empty() {
+                scheduler.enqueue(req);
+            } else {
+                pending_vision.push_back(req);
+            }
         }
+    }
+}
+
+fn process_pending_vision_reqs(
+    runner: &CompiledRunner,
+    vision: &mut CompiledVisionBridge,
+    scheduler: &mut DpLockstepScheduler,
+    pending_vision: &mut VecDeque<GenerateRequest>,
+) {
+    while let Some(req) = pending_vision.pop_front() {
+        if req.cancel.is_cancelled() || req.tx.is_closed() {
+            continue;
+        }
+        if let Err(e) = vision.prepare_and_bind(runner, &req) {
+            warn!(seq_id = req.id, error = %e, "compiled backend vision encode/bind failed");
+            let _ = req.tx.send(TokenOutput {
+                token_id: -1,
+                text_delta: String::new(),
+                finish_reason: Some(FinishReason::CapacityExceeded),
+                prompt_tokens: req.prompt_tokens.len(),
+                cached_tokens: 0,
+                completion_tokens: 0,
+                logprob_info: None,
+                matched_stop: None,
+                telemetry: None,
+            });
+            continue;
+        }
+        scheduler.enqueue(req);
     }
 }
 
 fn compiled_coordinator_loop(
     runner: CompiledRunner,
     sched_cfg: DpSchedulerConfig,
+    mut vision: CompiledVisionBridge,
     shared: Arc<SharedState>,
     tokenizer: Arc<OnecatTokenizer>,
 ) {
     let mut scheduler = DpLockstepScheduler::new(sched_cfg);
+    let mut pending_vision: VecDeque<GenerateRequest> = VecDeque::new();
     let mut last_publish = Instant::now();
     let mut last_running = usize::MAX;
 
     loop {
         if shared.shutdown.load(Ordering::Acquire) {
+            while let Some(req) = pending_vision.pop_front() {
+                req.cancel.cancel();
+            }
             scheduler.abort_all();
             break;
         }
-        drain_incoming_dp(&shared, &mut scheduler);
+        drain_incoming_dp(&shared, &mut scheduler, &mut pending_vision);
+        if !pending_vision.is_empty() {
+            process_pending_vision_reqs(&runner, &mut vision, &mut scheduler, &mut pending_vision);
+        }
 
         let Some(planned) = scheduler.build_next_step() else {
+            if scheduler.has_work() || !pending_vision.is_empty() {
+                continue;
+            }
             let idle_ops = scheduler.plan_idle_offload();
-            if !idle_ops.is_empty() {
-                let _ = runner.kv_transfer(&idle_ops);
+            if !idle_ops.is_empty()
+                && let Err(e) = runner.kv_transfer(&idle_ops)
+            {
+                warn!(error = %e, "compiled backend idle offload kv_transfer failed (non-fatal)");
             }
             if last_running != 0 {
                 publish_dp_stats(&shared, &scheduler, 0.0, 0.0);
@@ -296,7 +359,7 @@ fn compiled_coordinator_loop(
         }
 
         // Overlap incoming request intake while device executes the submitted step.
-        drain_incoming_dp(&shared, &mut scheduler);
+        drain_incoming_dp(&shared, &mut scheduler, &mut pending_vision);
 
         let outcome = match runner.wait_step(planned.expected_outputs) {
             Ok(out) => out,
@@ -332,9 +395,7 @@ fn compiled_coordinator_loop(
         if !post_kv.is_empty()
             && let Err(e) = runner.kv_transfer(&post_kv)
         {
-            error!(error = %e, "compiled backend post-step kv_transfer failed");
-            scheduler.abort_all();
-            break;
+            warn!(error = %e, "compiled backend post-step kv_transfer failed (cache write skipped)");
         }
         shared.record_progress(scheduler.has_work());
 
@@ -379,6 +440,11 @@ fn publish_dp_stats(
     st.prefix_cache_total_prompt_tokens = snap.prefix_cache_total_prompt_tokens;
     st.prefix_cache_hits = snap.prefix_cache_hits;
     st.prefix_cache_lookups = snap.prefix_cache_lookups;
+    st.hicache_l2_blocks = snap.l2_blocks_stored;
+    st.hicache_l2_bytes = snap.l2_bytes_used;
+    st.hicache_hits = snap.l2_hits.saturating_add(snap.l3_hits);
+    st.hicache_evictions = snap.l2_offloads;
+    st.hicache_prefetches = snap.l2_hits.saturating_add(snap.l3_hits);
     st.mtp_rounds = snap.spec_rounds;
     st.mtp_accepted_tokens = snap.spec_accepted_tokens;
     if snap.spec_rounds > 0 {
@@ -397,6 +463,7 @@ fn publish_dp_stats(
     st.avg_queue_wait_ms = snap.avg_queue_wait_ms;
     let total_us = snap.prefill_time_us.saturating_add(snap.decode_time_us);
     st.scheduler.phase = snap.phase.as_str();
+    st.scheduler.preemptions_total = snap.preemptions_total;
     st.scheduler.prefill_time_us = snap.prefill_time_us;
     st.scheduler.decode_time_us = snap.decode_time_us;
     if total_us > 0 {

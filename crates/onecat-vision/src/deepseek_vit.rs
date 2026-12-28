@@ -339,6 +339,54 @@ pub fn prepare_deepseek_v41_patches(
     })
 }
 
+/// Prepares CHW BF16 patches (`[n_vit_h * n_vit_w, 3, 14, 14]`, normalized to `[-1, 1]`) for
+/// whole-step compiled backends with native on-accelerator ViT execution.
+pub fn prepare_deepseek_v41_patches_bf16(
+    img: &RgbImage,
+    cfg: &DeepseekV41VisionConfig,
+) -> Result<(DeepseekV41Grid, Vec<u16>)> {
+    let grid = plan_deepseek_v41_grid(
+        img.width,
+        img.height,
+        cfg.patch_size,
+        cfg.downsample_ratio,
+        cfg.min_pixels,
+        cfg.max_image_tokens,
+        cfg.max_wh_ratio,
+    )?;
+    let p = cfg.patch_size;
+    let canvas = if let Some(mwr) = cfg.max_wh_ratio
+        && img.width >= mwr.saturating_mul(img.height)
+    {
+        resize_rgb_bilinear(img, grid.best_height, grid.best_width)?
+    } else {
+        pad_rgb_preserve_aspect(img, grid.best_height, grid.best_width, [127, 127, 127])?
+    };
+
+    let n_patches = grid.n_vit_h * grid.n_vit_w;
+    let patch_dim = 3 * p * p;
+    let mut patches_bf16 = vec![0u16; n_patches * patch_dim];
+    for ph in 0..grid.n_vit_h {
+        for pw in 0..grid.n_vit_w {
+            let patch_base = (ph * grid.n_vit_w + pw) * patch_dim;
+            for c in 0..3 {
+                let c_base = patch_base + c * p * p;
+                for dy in 0..p {
+                    let y = ph * p + dy;
+                    for dx in 0..p {
+                        let x = pw * p + dx;
+                        let pix = canvas.data[(y * grid.best_width + x) * 3 + c] as f32;
+                        let norm = (pix / 255.0 - 0.5) / 0.5;
+                        patches_bf16[c_base + dy * p + dx] =
+                            (round_f32_to_bf16_f32(norm).to_bits() >> 16) as u16;
+                    }
+                }
+            }
+        }
+    }
+    Ok((grid, patches_bf16))
+}
+
 /// Exact DeepSeek-V4.1 3x3 aligner spatial unfold: right/bottom zero-pad `[n_h, n_w, c]` to a
 /// multiple of `r`, then pack `[n_llm_h * n_llm_w, c * r * r]` in channel-major `[c, ry, rx]` order.
 pub fn unfold_channel_major_fp16(

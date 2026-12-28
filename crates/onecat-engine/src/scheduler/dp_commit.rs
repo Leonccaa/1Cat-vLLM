@@ -11,8 +11,67 @@ use crate::tokenizer::TokenizerDecode;
 
 use super::detokenizer::{DeferredToken, emit_deferred_token};
 use super::dp_coordinator::{DpActiveSeq, DpLockstepScheduler};
+use super::dp_policy::DpSchedulerSnapshot;
 
 impl DpLockstepScheduler {
+    pub fn snapshot(&self) -> DpSchedulerSnapshot {
+        let kv_blocks_free: usize = self
+            .partitions
+            .iter()
+            .map(|p| p.kv_pool.free_blocks())
+            .sum();
+        let kv_blocks_total: usize = self
+            .partitions
+            .iter()
+            .map(|p| p.kv_pool.total_blocks())
+            .sum();
+        let (qw_p50, qw_p95, _) = self.queue_wait_window.percentiles();
+        let (itl_p50, itl_p95, itl_p99) = self.itl_window.percentiles();
+        DpSchedulerSnapshot {
+            running_reqs: self.active.len(),
+            waiting_reqs: self.waiting.len(),
+            kv_blocks_free,
+            kv_blocks_total,
+            total_prompt_tokens: self.total_prompt_tokens,
+            total_completion_tokens: self.total_completion_tokens,
+            prefix_cache_hit_tokens: self.prefix_cache_hit_tokens,
+            prefix_cache_total_prompt_tokens: self.prefix_cache_total_prompt_tokens,
+            prefix_cache_hits: self.prefix_cache_hits,
+            prefix_cache_lookups: self.prefix_cache_lookups,
+            spec_rounds: self.spec_rounds,
+            spec_accepted_tokens: self.spec_accepted_tokens,
+            spec_draft_proposed: self.spec_draft_proposed,
+            decode_batch_steps: self.decode_batch_steps,
+            migrations_planned: self.prefix_dir.total_migrations_planned(),
+            live_rebalances: self.live_rebalances,
+            hol_bypasses: self.hol_bypasses,
+            tiny_lfu_rejects: self.prefix_dir.tiny_lfu_rejects(),
+            linear_compactions: self.prefix_dir.linear_compactions(),
+            idle_offloads_planned: self.idle_offloads_planned,
+            preemptions_total: self.preemptions_total,
+            l2_hits: self.l2_hits,
+            l3_hits: self.l3_hits,
+            l2_offloads: self.l2_offloads,
+            l3_spills: self.l3_spills,
+            l2_blocks_stored: self.l2_dir.used_blocks(),
+            l2_bytes_used: self.l2_dir.used_bytes(),
+            prefill_time_us: self.prefill_time_us,
+            decode_time_us: self.decode_time_us,
+            last_device_step_ms: self.last_device_step_ms,
+            last_comm_ms: self.last_comm_ms,
+            last_bucket_used: self.last_bucket_used,
+            last_queue_wait_ms: self.queue_wait_window.last_ms(),
+            avg_queue_wait_ms: self.queue_wait_window.avg_ms(),
+            queue_wait_p50_ms: qw_p50,
+            queue_wait_p95_ms: qw_p95,
+            itl_p50_ms: itl_p50,
+            itl_p95_ms: itl_p95,
+            itl_p99_ms: itl_p99,
+            itl_max_ms: self.itl_window.max_ms(),
+            itl_samples: self.itl_window.total_samples(),
+            phase: self.phase,
+        }
+    }
     /// Commits returned device outputs using the shared O(1) sliding-window detokenizer
     /// (preserving structural `<think>` / tool-call tags and stop strings), records device
     /// step/ITL telemetry, and caches completed prompt+output prefixes in per-DP Radix pools.
@@ -53,6 +112,7 @@ impl DpLockstepScheduler {
         }
 
         let mut finished: Vec<(u64, bool)> = Vec::new();
+        let mut prefill_completed: Vec<u64> = Vec::new();
 
         for out in &outcome.outputs {
             let n_acc = (out.num_accepted as usize).min(out.tokens.len());
@@ -89,7 +149,13 @@ impl DpLockstepScheduler {
             );
             if done || seq.req.tx.is_closed() {
                 finished.push((out.seq_id, done));
+            } else if is_prefill && !seq.is_prefilling() {
+                prefill_completed.push(out.seq_id);
             }
+        }
+
+        for seq_id in prefill_completed {
+            self.anchor_completed_prompt_prefix(seq_id);
         }
 
         for (seq_id, cache_prefix) in finished {

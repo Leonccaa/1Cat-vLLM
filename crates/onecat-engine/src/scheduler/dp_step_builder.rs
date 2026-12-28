@@ -44,37 +44,47 @@ impl DpLockstepScheduler {
         };
 
         for (_, seq_id) in candidates {
-            let Some(seq) = self.active.get_mut(&seq_id) else {
-                continue;
+            let (dp, start, total) = match self.active.get(&seq_id) {
+                Some(seq) => (
+                    seq.dp_rank,
+                    seq.prompt_processed,
+                    seq.req.prompt_tokens.len(),
+                ),
+                None => continue,
             };
-            let dp = seq.dp_rank;
             if dp_budget[dp] == 0 {
                 continue;
             }
-            let start = seq.prompt_processed;
-            let total = seq.req.prompt_tokens.len();
             let eff_budget = dp_budget[dp].saturating_mul(solo_cp_mult);
             let chunk = (total - start).min(eff_budget);
             if chunk == 0 {
                 continue;
             }
             let mut tmp_slots = Vec::new();
-            if self.partitions[dp]
+            let mut alloc_ok = self.partitions[dp]
                 .kv_pool
                 .ensure_slots_into(seq_id, start, chunk, &mut tmp_slots)
-                .is_err()
-            {
+                .is_ok();
+            while !alloc_ok && self.preempt_dp_victim_except(dp, seq_id) {
+                tmp_slots.clear();
+                alloc_ok = self.partitions[dp]
+                    .kv_pool
+                    .ensure_slots_into(seq_id, start, chunk, &mut tmp_slots)
+                    .is_ok();
+            }
+            if !alloc_ok {
+                self.fail_dp_prefill_capacity(seq_id);
                 continue;
             }
-            let evicted = self.partitions[dp].kv_pool.take_evicted_hashes();
-            if !evicted.is_empty() {
-                self.prefix_dir.record_evicted(dp, &evicted);
-            }
+            self.drain_evicted_dp(dp);
             let pages = self.partitions[dp]
                 .kv_pool
                 .block_table(seq_id)
                 .map(<[i32]>::to_vec)
                 .unwrap_or_default();
+            let Some(seq) = self.active.get_mut(&seq_id) else {
+                continue;
+            };
 
             let b = &mut batches[dp];
             let token_offset = b.token_ids.len() as u32;
@@ -114,7 +124,11 @@ impl DpLockstepScheduler {
             b.seqs.push(OnecatDpSeqDesc {
                 seq_id,
                 seed: seq.req.sampling.seed,
-                media_handle: 0,
+                media_handle: if seq.req.vision_images.is_empty() {
+                    0
+                } else {
+                    seq_id
+                },
                 req_slot: seq.req_slot,
                 start_pos: start as i32,
                 token_offset,
@@ -269,6 +283,10 @@ impl DpLockstepScheduler {
         self.decode_quantum_steps = self.decode_quantum_steps.saturating_add(1);
         self.try_live_skew_rebalance(kv_transfers);
 
+        let use_spec = self.cfg.spec_max_k > 0;
+        let extra_tokens = if use_spec { self.cfg.spec_max_k + 1 } else { 1 };
+        self.make_dp_decode_space(extra_tokens);
+
         let dp_size = self.partitions.len();
         let mut batches: Vec<CompiledDpBatch> = (0..dp_size)
             .map(|d| CompiledDpBatch {
@@ -278,8 +296,6 @@ impl DpLockstepScheduler {
             .collect();
         let mut active_dp_mask = 0u32;
         let mut expected_outputs = 0usize;
-        let use_spec = self.cfg.spec_max_k > 0;
-        let extra_tokens = if use_spec { self.cfg.spec_max_k + 1 } else { 1 };
 
         let mut seq_ids: Vec<(usize, i32, u64)> = self
             .active
@@ -289,21 +305,21 @@ impl DpLockstepScheduler {
         seq_ids.sort_unstable();
 
         for (dp, _, seq_id) in seq_ids {
-            let Some(seq) = self.active.get(&seq_id) else {
+            let Some(kv_len) = self.active.get(&seq_id).map(|s| s.kv_len) else {
                 continue;
             };
             let mut tmp_slots = Vec::new();
             if self.partitions[dp]
                 .kv_pool
-                .ensure_slots_into(seq_id, seq.kv_len, extra_tokens, &mut tmp_slots)
+                .ensure_slots_into(seq_id, kv_len, extra_tokens, &mut tmp_slots)
                 .is_err()
             {
                 continue;
             }
-            let evicted = self.partitions[dp].kv_pool.take_evicted_hashes();
-            if !evicted.is_empty() {
-                self.prefix_dir.record_evicted(dp, &evicted);
-            }
+            self.drain_evicted_dp(dp);
+            let Some(seq) = self.active.get(&seq_id) else {
+                continue;
+            };
             let pages = self.partitions[dp]
                 .kv_pool
                 .block_table(seq_id)
