@@ -25,6 +25,7 @@ use onecat_ops::{
 use tracing::info;
 
 use super::PagedKvArena;
+use crate::runner_io::StepInput;
 
 #[path = "tiered_kv_lane.rs"]
 mod lane;
@@ -119,6 +120,30 @@ pub struct TieredKvShared {
     overflow_active: AtomicBool,
     lane_boundary_atomic: AtomicI32,
     state: Mutex<TieredKvHostState>,
+}
+
+/// See `TieredKvShared::most_pages_of_a_rank`. Block `b` lies on DCP rank `b % dcp`.
+fn most_pages_of_a_rank(
+    seq_lens: &[i32],
+    block_table: &[i32],
+    max_blocks_per_seq: usize,
+    block_size: usize,
+    dcp: usize,
+) -> (usize, usize) {
+    let mut all = vec![0usize; dcp];
+    let mut longest = 0;
+    for (&len, row) in seq_lens
+        .iter()
+        .zip(block_table.chunks(max_blocks_per_seq.max(1)))
+    {
+        let mut one = vec![0usize; dcp];
+        for &b in &row[..(len.max(0) as usize).div_ceil(block_size).min(row.len())] {
+            one[b.max(0) as usize % dcp] += 1;
+        }
+        longest = longest.max(one.iter().copied().max().unwrap_or(0));
+        all.iter_mut().zip(&one).for_each(|(a, o)| *a += o);
+    }
+    (all.into_iter().max().unwrap_or(0), longest)
 }
 
 struct NumaInterleaveGuard(bool);
@@ -387,6 +412,18 @@ impl TieredKvShared {
     #[inline]
     pub fn host_bytes_per_virtual_block(&self) -> usize {
         self.num_layers * self.compact_page_bytes
+    }
+
+    /// How many KV pages these sequences have on the DCP rank that holds the most of them: all
+    /// sequences together, and the one with the most.
+    fn most_pages_of_a_rank(&self, step: &StepInput) -> (usize, usize) {
+        most_pages_of_a_rank(
+            &step.seq_lens[..(step.num_seqs.max(0) as usize).min(step.seq_lens.len())],
+            &step.block_table,
+            step.max_blocks_per_seq.max(1) as usize,
+            self.block_size.max(1) as usize,
+            self.dcp_size,
+        )
     }
 
     /// Updates the dynamic Main / Mini-PD Prefill Lane GPU hot-slot partition boundary `b`.
@@ -677,5 +714,26 @@ impl TieredKvShared {
             out.overflow = out.overflow.saturating_add(vals[4]);
         }
         Ok(out)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::most_pages_of_a_rank;
+
+    #[test]
+    fn pages_are_counted_on_the_rank_that_holds_the_most_of_them() {
+        // Two sequences of 40 and 90 tokens, 8 entries a row, blocks of 16 tokens.
+        let table = [
+            2, 4, 7, 9, 9, 9, 9, 9, // 3 blocks: two on rank 0, one on rank 1
+            1, 3, 5, 8, 11, 6, 9, 9, // 6 blocks: two on rank 0, four on rank 1
+        ];
+        let count = |lens: &[i32], dcp| most_pages_of_a_rank(lens, &table, 8, 16, dcp);
+        assert_eq!(count(&[40, 90], 2), (5, 4));
+        assert_eq!(count(&[40, 90], 1), (9, 6));
+        assert_eq!(count(&[40], 2), (2, 2));
+        assert_eq!(count(&[0, -1], 2), (0, 0));
+        // Entries behind the length do not count, and a length past the row counts the row.
+        assert_eq!(count(&[16, 1_000], 2), (6, 6));
     }
 }

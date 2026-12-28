@@ -371,8 +371,8 @@ impl PrefillLaneRunner for Qwen4PrefillLaneRunner {
             *gdn_slot = phys_slot;
         }
         self.step_io.upload_step(step, |s| s, stream)?;
-        if let Some(ref mut sc_tkv) = self.tiered_scratch {
-            sc_tkv.stage_query_start_loc(&step.query_start_loc);
+        if let (Some(tkv), Some(sc_tkv)) = (&self.shared.tiered_kv, &mut self.tiered_scratch) {
+            sc_tkv.stage_sequences(tkv, step);
         }
         if !step.rope_pos_deltas.is_empty() && step.rope_pos_deltas.iter().any(|&d| d != 0) {
             for s in 0..num_seqs {

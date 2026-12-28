@@ -11,6 +11,7 @@ use onecat_ops::{
 };
 
 use super::{PagedKvArena, TieredKvShared};
+use crate::runner_io::StepInput;
 
 /// Private (`Send`, per-runner) scratch buffers and dedicated async write-behind stream.
 /// Main Path uses `lane_id = 0`; concurrent Mini-PD Prefill Lane uses `lane_id = 1`.
@@ -28,6 +29,8 @@ pub struct TieredKvLaneScratch {
     d_sub_q_start_table: DeviceBuffer,
     d_sub_zero_t2s: DeviceBuffer,
     h_query_start_loc: Vec<i32>,
+    /// The most KV pages of the staged sequences on one DCP rank: all of them, and of one sequence.
+    seq_pages: (usize, usize),
     write_behind_stream: Stream,
     ev_kv_written: Vec<Event>,
     ev_flush_done: Event,
@@ -71,16 +74,28 @@ impl TieredKvLaneScratch {
             d_sub_q_start_table,
             d_sub_zero_t2s: sess.alloc_zeroed(max_t * 4, stream)?,
             h_query_start_loc: Vec::with_capacity(max_b + 1),
+            seq_pages: (0, 0),
             write_behind_stream: Stream::new(sess, false)?,
             ev_kv_written,
             ev_flush_done: Event::new(sess, false)?,
         })
     }
 
-    #[inline]
-    pub fn stage_query_start_loc(&mut self, query_start_loc: &[i32]) {
+    /// Keeps what a prompt pass has to know on the host about its sequences.
+    pub fn stage_sequences(&mut self, shared: &TieredKvShared, step: &StepInput) {
         self.h_query_start_loc.clear();
-        self.h_query_start_loc.extend_from_slice(query_start_loc);
+        self.h_query_start_loc
+            .extend_from_slice(&step.query_start_loc);
+        self.seq_pages = if shared.is_overflow_active() {
+            shared.most_pages_of_a_rank(step)
+        } else {
+            (0, 0)
+        };
+    }
+
+    #[inline]
+    pub fn seq_pages(&self) -> (usize, usize) {
+        self.seq_pages
     }
 
     #[inline]

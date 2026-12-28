@@ -199,21 +199,20 @@ fn prefill_read_slots(local: usize, common_blocks: usize, dcp: usize, writes: us
 /// How many queries of a prompt pass one sparse attention call may take so that every page they read
 /// has one of the `avail_read` hot slots; `None` when the whole pass fits in one call.
 ///
-/// A sequence never reads more pages than it has blocks, however many queries read them. Only
-/// `queries * topk` would cut a pass over a short conversation into dozens of calls. `kv_blocks` is the
-/// longest sequence's; its blocks are counted as if one DCP rank held them all.
+/// A sequence never reads more pages than it has, however many queries read them. Only
+/// `queries * topk` would cut a pass over a conversation into dozens of calls. `all_pages` are those
+/// of all sequences on the DCP rank that holds the most, `longest_pages` those of one sequence.
 fn prefill_sub_queries(
     avail_read: usize,
     topk: usize,
-    num_seqs: usize,
     num_tokens: usize,
-    kv_blocks: usize,
+    (all_pages, longest_pages): (usize, usize),
 ) -> Option<usize> {
     let raw_sub = (avail_read / topk.max(1)).max(1);
-    if num_tokens <= raw_sub || num_seqs * kv_blocks <= avail_read {
+    if num_tokens <= raw_sub || all_pages <= avail_read {
         return None;
     }
-    if kv_blocks <= avail_read {
+    if longest_pages <= avail_read {
         return Some(num_tokens);
     }
     Some(if raw_sub >= 64 {
@@ -379,13 +378,11 @@ impl Qwen4ExecView<'_> {
             ((num_tokens as usize) / blk_sz + (num_seqs as usize) * 2).div_ceil(dcp) + 16;
         let avail_read = prefill_read_slots(part_hot, tkv.prefill_block_limit(), dcp, write_pages);
         let topk_num = sh.qsa_topk_num_pages.max(1) as usize;
-        let kv_blocks = (max_kv_len.max(1) as usize).div_ceil(blk_sz);
         let Some(safe_sub_q) = prefill_sub_queries(
             avail_read,
             topk_num,
-            num_seqs as usize,
             num_tokens as usize,
-            kv_blocks,
+            sc_tkv.seq_pages(),
         ) else {
             return Ok(None);
         };
@@ -742,15 +739,15 @@ mod tests {
 
     #[test]
     fn a_prompt_whose_blocks_all_fit_is_read_in_one_call() {
-        assert_eq!(prefill_sub_queries(AVAIL, TOPK, 1, 2_048, 650), None);
-        assert_eq!(prefill_sub_queries(AVAIL, TOPK, 1, 2_048, AVAIL), None);
-        assert_eq!(prefill_sub_queries(AVAIL, TOPK, 4, 2_048, 1_700), None);
+        for pages in [(650, 650), (AVAIL, AVAIL), (4 * 1_700, 1_700)] {
+            assert_eq!(prefill_sub_queries(AVAIL, TOPK, 2_048, pages), None);
+        }
     }
 
     #[test]
     fn prompts_that_fit_alone_but_not_together_are_read_one_by_one() {
         assert_eq!(
-            prefill_sub_queries(AVAIL, TOPK, 4, 2_048, 1_800),
+            prefill_sub_queries(AVAIL, TOPK, 2_048, (4 * 1_800, 1_800)),
             Some(2_048)
         );
     }
@@ -758,19 +755,19 @@ mod tests {
     #[test]
     fn a_longer_prompt_is_cut_so_that_its_queries_fit() {
         for (avail, topk) in [(AVAIL, TOPK), (40_000, TOPK), (1_000, TOPK), (6_887, 33)] {
-            let n = prefill_sub_queries(avail, topk, 1, 4_096, avail + 1).unwrap();
+            let n = prefill_sub_queries(avail, topk, 4_096, (avail + 1, avail + 1)).unwrap();
             assert!((1..=256).contains(&n) && n * topk <= avail, "{n} queries");
         }
-        assert_eq!(prefill_sub_queries(AVAIL, TOPK, 1, 48, 60_000), None);
+        assert_eq!(prefill_sub_queries(AVAIL, TOPK, 48, (60_000, 60_000)), None);
     }
 
     #[test]
     fn dcp_peers_split_the_same_queries_even_at_the_single_call_boundary() {
         // DCP2, one 4096-token pass reserves 145 slots per rank for writes.
         for (lo, hi, width) in [(16_397, 16_687, 64), (24_662, 24_952, 128)] {
-            let split = |local, common, blocks| {
+            let split = |local, common, pages| {
                 let read = prefill_read_slots(local, common, 2, 145);
-                prefill_sub_queries(read, TOPK, 1, 4096, blocks)
+                prefill_sub_queries(read, TOPK, 4096, (pages, pages))
             };
             assert_eq!(split(hi, 2 * hi, 32_768), Some(width + 64));
             for local in [lo, hi] {

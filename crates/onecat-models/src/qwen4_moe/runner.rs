@@ -59,8 +59,8 @@ impl ModelRunner for Qwen4MoeRank {
         }
 
         self.step_io.upload_step(input, |s| s, stream)?;
-        if let Some(ref mut sc_tkv) = self.tiered_scratch {
-            sc_tkv.stage_query_start_loc(&input.query_start_loc);
+        if let (Some(tkv), Some(sc_tkv)) = (&self.shared.tiered_kv, &mut self.tiered_scratch) {
+            sc_tkv.stage_sequences(tkv, input);
         }
         if !input.rope_pos_deltas.is_empty() && input.rope_pos_deltas.iter().any(|&d| d != 0) {
             for s in 0..num_seqs {
