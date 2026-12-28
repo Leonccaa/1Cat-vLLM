@@ -36,6 +36,24 @@ mod wire_codec;
 mod wire_ext;
 
 use std::sync::atomic::{AtomicBool, Ordering};
+
+/// Flush stdout/stderr after writing a synchronous stderr marker, then `_exit(code)`.
+/// `_exit` skips Rust/C atexit and static destructors: CUDA context / NCCL destroy may
+/// deadlock when a peer is already gone. The OS reclaims all VRAM and fds.
+pub(crate) fn fail_fast_exit(code: i32, reason: &str) -> ! {
+    use std::io::Write;
+    let ts = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    eprintln!(
+        "[{ts}] onecat FAIL-FAST pid={} code={code} reason={reason}",
+        std::process::id()
+    );
+    let _ = std::io::stdout().flush();
+    let _ = std::io::stderr().flush();
+    onecat_ops::host::exit_without_handlers(code)
+}
 use std::sync::{Arc, mpsc as std_mpsc};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
@@ -112,7 +130,7 @@ pub fn run_pp_worker_with_scheduler_config(
         "booting multi-node PP worker"
     );
 
-    let mut master = connect_with_retry(master_str, Duration::from_secs(120))?;
+    let mut master = connect_with_retry(master_str, Duration::from_secs(240))?;
     let _ = master.set_nodelay(true);
 
     let (recv_gate_listener, gate_port) = if !model_cfg.family.uses_looped_pp() {

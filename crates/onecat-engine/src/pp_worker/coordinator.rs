@@ -568,6 +568,30 @@ impl PpCoordinator {
         }
         self.stage0_pool.shutdown();
     }
+
+    /// Bounded fail-fast shutdown: write TAG_SHUTDOWN to each peer with a *per-peer* timeout
+    /// derived from the total budget (so a dead peer cannot starve a live one), then return
+    /// immediately. Does NOT drain in-flight frames or call `stage0_pool.shutdown()`, both of
+    /// which may block indefinitely on a dead downstream stage; the caller is expected to
+    /// `_exit(1)` right after so the OS reclaims VRAM and sockets.
+    pub(crate) fn shutdown_with_deadline(&mut self, budget: std::time::Duration) {
+        if self.shutdown_sent {
+            return;
+        }
+        self.shutdown_sent = true;
+        let start = std::time::Instant::now();
+        let peers = self.peer_streams.len().max(1) as u32;
+        let per_peer_cap = (budget / peers).max(std::time::Duration::from_millis(200));
+        for sock in &mut self.peer_streams {
+            let left = budget.saturating_sub(start.elapsed());
+            if left.is_zero() {
+                break;
+            }
+            let timeout = left.min(per_peer_cap);
+            let _ = sock.set_write_timeout(Some(timeout));
+            let _ = write_frame(sock, TAG_SHUTDOWN, &[]);
+        }
+    }
 }
 
 impl Drop for PpCoordinator {

@@ -8,7 +8,9 @@ use std::time::{Duration, Instant};
 
 use tracing::error;
 
-use crate::pp_worker::{PpCoordinator, PpStepResult, PpStepWire, widest_draft_count};
+use crate::pp_worker::{
+    PpCoordinator, PpStepResult, PpStepWire, fail_fast_exit, widest_draft_count,
+};
 use crate::scheduler::{ContinuousScheduler, ScheduledWork};
 use crate::tokenizer::OnecatTokenizer;
 
@@ -111,7 +113,12 @@ pub(super) fn pp_coordinator_loop(
 
         let ScheduledWork::Standard(mut scheduled) = work else {
             error!("MTP round scheduled unexpectedly on PP coordinator");
-            break;
+            fail_fast_pp(
+                &exit_guard,
+                &mut scheduler,
+                &mut pp_coord,
+                "MTP round scheduled unexpectedly on PP coordinator",
+            );
         };
         // Release any slots freed by client cancellations or preemptions before dispatching the step
         // so in-flight verify micro-batches, staging blocks, radix state, and Stage-3 penalty
@@ -345,7 +352,12 @@ pub(super) fn pp_coordinator_loop(
             Ok(res) => res,
             Err(e) => {
                 error!(error = %e, "PP multi-node step failed");
-                break;
+                fail_fast_pp(
+                    &exit_guard,
+                    &mut scheduler,
+                    &mut pp_coord,
+                    &format!("PP multi-node step failed: {e:#}"),
+                );
             }
         };
         let step_s = t_step.elapsed().as_secs_f64();
@@ -455,8 +467,29 @@ pub(super) fn pp_coordinator_loop(
         if aborted > 0 {
             error!(aborted, "aborted in-flight PP requests on coordinator exit");
         }
-        pp_coord.shutdown();
+        pp_coord.shutdown_with_deadline(Duration::from_millis(2500));
     });
+}
+
+/// Fail-fast path for fatal multi-node errors: drop readiness & fail inflight requests,
+/// broadcast TAG_SHUTDOWN with a bounded per-peer timeout, then `_exit(1)` via
+/// `onecat_ops::host::exit_without_handlers` (skipping CUDA/NCCL destructors) so systemd
+/// restarts and rebuilds the cluster.
+fn fail_fast_pp(
+    exit_guard: &super::single_node_control::CoordinatorExitGuard<'_>,
+    scheduler: &mut ContinuousScheduler,
+    pp_coord: &mut PpCoordinator,
+    reason: &str,
+) -> ! {
+    exit_guard.mark_exited_and_drain();
+    let aborted = scheduler.abort_all_requests();
+    error!(
+        aborted,
+        reason = reason,
+        "PP fail-fast: aborting coordinator and exiting"
+    );
+    pp_coord.shutdown_with_deadline(Duration::from_millis(2500));
+    fail_fast_exit(1, reason);
 }
 
 /// The end of the coordinator loop. It is marked as ended before its teardown, as in the
