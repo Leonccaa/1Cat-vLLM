@@ -790,6 +790,16 @@ OnecatStatus launch_moe_fp8_fused_common(OnecatSession sess,
     return ONECAT_ERR_INVALID_ARG;
   }
   if (desc->num_tokens == 0) return ONECAT_OK;
+  // These kernels read FP8 codes. Any other packing would be read as row-major
+  // FP8 bytes, past the end of the 4-bit tensors.
+  if (desc->layout != ONECAT_LAYOUT_ROW_MAJOR &&
+      desc->layout != ONECAT_LAYOUT_FP8_BLOCK32 &&
+      desc->layout != ONECAT_LAYOUT_FP8_QPN8) {
+    onecat::detail::set_last_error(
+        "onecat_moe_fused_forward: unsupported layout on SM75 (expected "
+        "ROW_MAJOR, FP8_BLOCK32 or FP8_QPN8)");
+    return ONECAT_ERR_UNSUPPORTED;
+  }
 
   const int32_t H = desc->hidden_size;
   const int32_t I = desc->intermediate_size;

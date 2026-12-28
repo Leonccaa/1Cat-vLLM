@@ -15,7 +15,9 @@ use onecat_weights::WeightArena;
 
 use crate::LinearWeight;
 use crate::blocks::dense_ops::prepack_fp8_qpn8_in_place;
-use crate::blocks::{LmHeadConfig, LmHeadWeight, UnifiedLmHead, VocabParallelEmbed};
+use crate::blocks::{
+    LmHeadConfig, LmHeadWeight, UnifiedLmHead, VocabParallelEmbed, is_unsupported,
+};
 
 use super::types::{
     GlmDampGate, GlmDenseMlpWeights, GlmFfnWeights, GlmIndexerWeights, GlmLayer, GlmMoeWeights,
@@ -263,7 +265,7 @@ pub(super) fn load_stage_weights(
                 stream,
             )?;
             let w13_is_qpngu = if (moe_inter_local % 32) == 0 && (hidden_size % 32) == 0 {
-                ops_moe::moe_mxfp4_qpngu_repack(
+                repacked_to_gu(ops_moe::moe_mxfp4_qpngu_repack(
                     &OnecatMoeMxfp4QpnGuRepackDesc {
                         qcodes: w13_c_raw as *mut _,
                         qscales: w13_s_raw as *mut _,
@@ -274,8 +276,7 @@ pub(super) fn load_stage_weights(
                         hidden_size,
                     },
                     stream,
-                )?;
-                true
+                ))?
             } else {
                 false
             };
@@ -481,7 +482,7 @@ pub(super) fn load_stage_weights(
                     && (shared_inter_local % 32) == 0
                     && (gu_k % 16) == 0
                 {
-                    ops_moe::moe_fp8_qpn8gu_repack(
+                    m.shared_is_qpn8gu = repacked_to_gu(ops_moe::moe_fp8_qpn8gu_repack(
                         &OnecatMoeFp8Qpn8GuRepackDesc {
                             qpn8_codes: DeviceMutPtr::from_raw_u64(gu_codes.as_u64()).as_mut_ptr(),
                             workspace: d_prepack_ws.as_mut_ptr(),
@@ -490,8 +491,7 @@ pub(super) fn load_stage_weights(
                             hidden_size: gu_k,
                         },
                         stream,
-                    )?;
-                    m.shared_is_qpn8gu = true;
+                    ))?;
                 }
             }
         }
@@ -547,4 +547,36 @@ pub(super) fn load_stage_weights(
         num_win_ring_slots,
         num_loop_topk_slots,
     })
+}
+
+/// The interleaved gate/up layouts (`QPN_GU`, `QPN8_GU`) exist only where the backend has the
+/// kernels that read them. `Ok(false)` means the repack was refused without touching the codes,
+/// so the weights stay in the QPN layout that the per-expert path reads.
+fn repacked_to_gu(repack: Result<()>) -> Result<bool> {
+    match repack {
+        Ok(()) => Ok(true),
+        Err(err) if is_unsupported(&err) => Ok(false),
+        Err(err) => Err(err),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use onecat_ops::{OnecatError, OnecatStatus};
+
+    fn abi(status: OnecatStatus) -> Result<()> {
+        Err(OnecatError::Abi {
+            status,
+            detail: String::new(),
+        }
+        .into())
+    }
+
+    #[test]
+    fn refused_gu_repack_keeps_the_qpn_layout() {
+        assert!(repacked_to_gu(Ok(())).unwrap());
+        assert!(!repacked_to_gu(abi(OnecatStatus::ONECAT_ERR_UNSUPPORTED)).unwrap());
+        assert!(repacked_to_gu(abi(OnecatStatus::ONECAT_ERR_INVALID_ARG)).is_err());
+    }
 }
