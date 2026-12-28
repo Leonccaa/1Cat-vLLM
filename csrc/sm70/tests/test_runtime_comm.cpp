@@ -1080,7 +1080,17 @@ bool test_nvlink_p2p_collectives(int32_t dev_count) {
 
       // Also verify in-place single-host-thread sequential launch (proves
       // host-free device barrier on BOTH NVLink P2P and host-mapped PCIe!).
+      // The PCIe copy path, on by default from 1 MiB, meets on the host and
+      // needs one thread per rank, so a PCIe group runs this block without it.
       {
+        const OnecatCommTransport transport = onecat_comm_transport(comms[0]);
+        const bool pcie =
+            transport == ONECAT_COMM_TRANSPORT_PCIE_DIRECT_P2P ||
+            transport == ONECAT_COMM_TRANSPORT_PCIE_HOST_MAPPED;
+        for (int32_t r = 0; pcie && r < W; ++r) {
+          CHECK_OK(onecat_comm_set_copy_path(comms[static_cast<size_t>(r)],
+                                             false));
+        }
         for (int32_t r = 0; r < W; ++r) {
           CHECK_OK(onecat_memcpy_h2d_async(d_out[static_cast<size_t>(r)],
                                            h_in[static_cast<size_t>(r)].data(),
@@ -1106,6 +1116,10 @@ bool test_nvlink_p2p_collectives(int32_t dev_count) {
             CHECK_TRUE(std::fabs(got - exp) <= 2e-3,
                        "in-place sequential P2P AllReduce mismatch");
           }
+        }
+        for (int32_t r = 0; pcie && r < W; ++r) {
+          CHECK_OK(onecat_comm_set_copy_path(comms[static_cast<size_t>(r)],
+                                             true));
         }
       }
 
