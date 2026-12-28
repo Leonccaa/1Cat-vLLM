@@ -8,7 +8,8 @@
 
 // ============================================================================
 // Grouped Turing TensorCore Gated NVFP4 W13 + SwiGLU/GeGLU (QPN2 & RAW)
-//   4 warps (128 threads), warp-level Gate/Up split (zero doubled acc regs!):
+//   4 warps (128 threads), warp-level Gate/Up split (zero doubled acc regs!).
+//   QPN2 is instantiated with BM=16 only, BM=64 and BM=32 serve RAW:
 //     BM=64: 2 M-warps x (Gate, Up), BN_half=32, union SMEM = 10.5 KiB
 //     BM=32: 2 M-warps x (Gate, Up), BN_half=32, union SMEM =  5.3 KiB
 //     BM=16: 2 N-warps x (Gate, Up), BN_half=64, union SMEM =  4.2 KiB
@@ -199,7 +200,6 @@ void moe_fp4_qpn2_tc_w13_sm75_kernel(
           }
         }
       } else {
-        // Use __ldg for QPN2 weights so sibling M-warps hit L1 cache!
         const uint2 q0 = __ldg(ec + static_cast<size_t>(g0) * 32u);
         const uint2 q1 = __ldg(ec + static_cast<size_t>(g0 + 1) * 32u);
         const uint32_t sc0_u = pack_h2_u32(fp8_e4m3_to_half2_pow7_dup(
@@ -285,10 +285,10 @@ void moe_fp4_qpn2_tc_w13_sm75_kernel(
           const float u1 = acc[mi][cb][1] * mult;
           const half h0 = __float2half_rn(
               IS_SOFTCAP ? apply_softcap_swiglu_pf(g0, u0, swiglu_limit, up_softcap)
-                         : apply_gated_act_pf(g0, u0, swiglu_limit, act));
+                         : apply_gated_act(g0, u0, swiglu_limit, act));
           const half h1 = __float2half_rn(
               IS_SOFTCAP ? apply_softcap_swiglu_pf(g1, u1, swiglu_limit, up_softcap)
-                         : apply_gated_act_pf(g1, u1, swiglu_limit, act));
+                         : apply_gated_act(g1, u1, swiglu_limit, act));
           *reinterpret_cast<half2*>(
               inter_sorted + static_cast<size_t>(beg + r0) * inter_size + col) =
               __halves2half2(h0, h1);
@@ -300,10 +300,10 @@ void moe_fp4_qpn2_tc_w13_sm75_kernel(
           const float u3 = acc[mi][cb][3] * mult;
           const half h2 = __float2half_rn(
               IS_SOFTCAP ? apply_softcap_swiglu_pf(g2, u2, swiglu_limit, up_softcap)
-                         : apply_gated_act_pf(g2, u2, swiglu_limit, act));
+                         : apply_gated_act(g2, u2, swiglu_limit, act));
           const half h3 = __float2half_rn(
               IS_SOFTCAP ? apply_softcap_swiglu_pf(g3, u3, swiglu_limit, up_softcap)
-                         : apply_gated_act_pf(g3, u3, swiglu_limit, act));
+                         : apply_gated_act(g3, u3, swiglu_limit, act));
           *reinterpret_cast<half2*>(
               inter_sorted + static_cast<size_t>(beg + r1) * inter_size + col) =
               __halves2half2(h2, h3);

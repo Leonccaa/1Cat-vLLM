@@ -11,6 +11,7 @@
 
 #include "kernels/common/sm75_mma.cuh"
 #include "kernels/gemm/nvfp4_common.cuh"
+#include "kernels/moe/moe_gated_act_sm75.cuh"
 #include "runtime/internal.hpp"
 
 #include <algorithm>
@@ -40,10 +41,9 @@ using onecat::sm75::align_up_size;
 using onecat::sm75::ceil_div;
 using onecat::sm75::check_kernel_launch;
 using onecat::sm75::e2m1x4_to_h2x2_scaled;
-using onecat::sm75::gelu_tanh_f32;
 using onecat::sm75::ld_global_cs_u4;
+using onecat::sm75::moe_detail::apply_gated_act;
 using onecat::sm75::resolve_device;
-using onecat::sm75::silu_f32;
 using onecat::sm75::warp_reduce_sum;
 
 static __device__ __forceinline__ uint32_t pack_qpn2_word(uint32_t raw_w) {
@@ -74,17 +74,6 @@ static __device__ __forceinline__ float clamped_relu2_f32(float x,
   if (isnan(c)) return c;
   const float r = fmaxf(0.0f, __half2float(__float2half_rn(c)));
   return r * r;
-}
-
-static __device__ __forceinline__ float apply_gated_act(
-    float g, float u, float swiglu_limit, OnecatMoeActivation act) {
-  if (act == ONECAT_MOE_ACT_GEGLU) return gelu_tanh_f32(g) * u;
-  if (swiglu_limit > 0.0f) {
-    if (g > swiglu_limit) g = swiglu_limit;
-    if (u > swiglu_limit) u = swiglu_limit;
-    if (u < -swiglu_limit) u = -swiglu_limit;
-  }
-  return silu_f32(g) * u;
 }
 
 // Fast 16-element dot product for QPN2 E2M1 nibbles (MXFP4 UE8M0 or NVFP4 FP8)

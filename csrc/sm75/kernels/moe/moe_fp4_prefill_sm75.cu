@@ -9,6 +9,8 @@
 
 #include "kernels/common/sm75_mma.cuh"
 #include "kernels/gemm/nvfp4_common.cuh"
+#include "kernels/moe/moe_gated_act_sm75.cuh"
+#include "kernels/moe/moe_fp4_rows64_sm75.h"
 #include "runtime/internal.hpp"
 
 #include <algorithm>
@@ -25,17 +27,9 @@ using onecat::sm70::qpn2_lane_from_col;
 using onecat::sm75::align_up_size;
 using onecat::sm75::ceil_div;
 using onecat::sm75::check_kernel_launch;
-using onecat::sm75::gelu_tanh_f32;
 using onecat::sm75::ldmatrix_x4;
 using onecat::sm75::mma_m16n8k8_pair_f16_f32;
-using onecat::sm75::silu_f32;
 using onecat::sm75::smem_u32_addr;
-
-struct MoeFp4TileDesc {
-  int32_t expert;
-  int32_t beg;
-  int32_t cnt;
-};
 
 static __device__ __forceinline__ uint32_t pack_h2_u32(half2 h) {
   return *reinterpret_cast<const uint32_t*>(&h);
@@ -55,17 +49,6 @@ static __device__ __forceinline__ float clamped_relu2_f32_pf(float x,
   if (isnan(c)) return c;
   const float r = fmaxf(0.0f, __half2float(__float2half_rn(c)));
   return r * r;
-}
-
-static __device__ __forceinline__ float apply_gated_act_pf(
-    float g, float u, float swiglu_limit, OnecatMoeActivation act) {
-  if (act == ONECAT_MOE_ACT_GEGLU) return gelu_tanh_f32(g) * u;
-  if (swiglu_limit > 0.0f) {
-    if (g > swiglu_limit) g = swiglu_limit;
-    if (u > swiglu_limit) u = swiglu_limit;
-    if (u < -swiglu_limit) u = -swiglu_limit;
-  }
-  return silu_f32(g) * u;
 }
 
 static __device__ __forceinline__ float apply_softcap_swiglu_pf(
@@ -785,6 +768,18 @@ OnecatStatus launch_moe_mxfp4_latent_prefill_tc(
   return ONECAT_OK;
 }
 
+namespace {
+
+// Rows per expert from which QPN2 takes the kernels over 64-row tiles
+// (moe_fp4_rows64_sm75.cu). From here on the RAW path uses 64-row tiles too.
+constexpr int32_t kRows64MinRowsPerExpert = 24;
+
+bool use_rows64(int32_t slots, int32_t experts) {
+  return slots >= kRows64MinRowsPerExpert * experts;
+}
+
+}  // namespace
+
 OnecatStatus launch_moe_nvfp4_grouped_prefill_tc(
     const OnecatMoeNvfp4GroupedDesc* desc, cudaStream_t cu_stream) {
   const int32_t M = desc->num_tokens;
@@ -830,11 +825,15 @@ OnecatStatus launch_moe_nvfp4_grouped_prefill_tc(
   for (int32_t m0 = 0; m0 < M; m0 += max_chunk) {
     const int32_t mc = std::min(max_chunk, M - m0);
     const int32_t S = mc * K;
-    const int32_t bm = (S / E >= 24) ? 64 : ((S / E >= 12) ? 32 : 16);
-    const int32_t max_tiles = (S + bm - 1) / bm + E;
-    const int32_t bn_w13 = (bm >= 32) ? 32 : 64;
-    const int32_t bn_w2 = (bm >= 32) ? 64 : 128;
-
+    const bool rows64 = !is_raw && use_rows64(S, E);
+    // Rows per expert tile of the kernels in run_pair. QPN2 uses 16-row tiles
+    // whenever it does not take the 64-row kernels.
+    const int32_t bm = !is_raw ? 16
+                               : ((S / E >= kRows64MinRowsPerExpert)
+                                      ? 64
+                                      : ((S / E >= 12) ? 32 : 16));
+    const int32_t tile_rows = rows64 ? kRows64TileRows : bm;
+    const int32_t max_tiles = (S + tile_rows - 1) / tile_rows + E;
     size_t off = 0;
     auto alloc_ws = [&](size_t bytes) -> uint8_t* {
       uint8_t* p = ws_base + off;
@@ -869,19 +868,18 @@ OnecatStatus launch_moe_nvfp4_grouped_prefill_tc(
         static_cast<unsigned>(ceil_div(S, 256)), 256, 0, cu_stream>>>(
         ids_c, counts, S, E);
     moe_fp4_build_tiles_sm75_kernel<<<1, 256, 0, cu_stream>>>(
-        counts, cursors, tiles, num_tiles_dev, E, bm);
+        counts, cursors, tiles, num_tiles_dev, E, tile_rows);
     moe_fp4_scatter_perm_sm75_kernel<<<static_cast<unsigned>(ceil_div(S, 256)),
                                        256, 0, cu_stream>>>(ids_c, cursors,
                                                             perm, S, E);
     OnecatStatus st = check_kernel_launch("moe_nvfp4_grouped_plan_sm75");
     if (st != ONECAT_OK) return st;
 
-    const dim3 g13(static_cast<unsigned>(ceil_div(I, bn_w13)),
-                   static_cast<unsigned>(max_tiles));
-    const dim3 g2(static_cast<unsigned>(ceil_div(H, bn_w2)),
-                  static_cast<unsigned>(max_tiles));
-
     auto run_pair = [&]<bool kRaw, int kBm>() -> OnecatStatus {
+      const dim3 g13(static_cast<unsigned>(ceil_div(I, kBm >= 32 ? 32 : 64)),
+                     static_cast<unsigned>(max_tiles));
+      const dim3 g2(static_cast<unsigned>(ceil_div(H, kBm >= 32 ? 64 : 128)),
+                    static_cast<unsigned>(max_tiles));
       moe_fp4_qpn2_tc_w13_sm75_kernel<kRaw, kBm><<<g13, 128, 0, cu_stream>>>(
           x_c, desc->w13_codes, static_cast<const uint8_t*>(desc->w13_scales),
           desc->w13_gscales, desc->w13_global_scale_host, perm, tiles,
@@ -898,7 +896,13 @@ OnecatStatus launch_moe_nvfp4_grouped_prefill_tc(
       return check_kernel_launch("moe_nvfp4_grouped_w2_tc_sm75");
     };
 
-    if (is_raw) {
+    if (rows64) {
+      st = launch_nvfp4_rows64_w13(*desc, x_c, inter_sorted, perm, tiles,
+                                   num_tiles_dev, max_tiles, cu_stream);
+      if (st != ONECAT_OK) return st;
+      st = launch_nvfp4_rows64_w2(*desc, inter_sorted, out_slots, perm, tiles,
+                                  num_tiles_dev, max_tiles, cu_stream);
+    } else if (is_raw) {
       if (bm == 64) {
         st = run_pair.template operator()<true, 64>();
       } else if (bm == 32) {
@@ -907,13 +911,7 @@ OnecatStatus launch_moe_nvfp4_grouped_prefill_tc(
         st = run_pair.template operator()<true, 16>();
       }
     } else {
-      if (bm == 64) {
-        st = run_pair.template operator()<false, 64>();
-      } else if (bm == 32) {
-        st = run_pair.template operator()<false, 32>();
-      } else {
-        st = run_pair.template operator()<false, 16>();
-      }
+      st = run_pair.template operator()<false, 16>();
     }
     if (st != ONECAT_OK) return st;
 
