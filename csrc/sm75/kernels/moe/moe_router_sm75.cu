@@ -8,6 +8,8 @@
 #include "onecat/ops_gemm.h"
 #include "onecat/ops_moe.h"
 
+#include "moe_router_fused_sm75.hpp"
+
 #include "kernels/common/sm75_mma.cuh"
 #include "runtime/internal.hpp"
 
@@ -519,18 +521,6 @@ __global__ __launch_bounds__(128, 4) void shared_gate_up_silu_fp16_sm75_kernel(
   }
 }
 
-__global__ __launch_bounds__(256, 4) void router_pack_copy_u4_sm75_kernel(
-    const uint4* __restrict__ src_rw, uint4* __restrict__ dst_rw,
-    const uint4* __restrict__ src_sw, uint4* __restrict__ dst_sw) {
-  constexpr int kTotalU4 = 256 * (2048 / 8);
-  const int tid = static_cast<int>(blockIdx.x) * blockDim.x + threadIdx.x;
-  const int stride = static_cast<int>(gridDim.x) * blockDim.x;
-  for (int i = tid; i < kTotalU4; i += stride) {
-    dst_rw[i] = __ldg(src_rw + i);
-    dst_sw[i] = __ldg(src_sw + i);
-  }
-}
-
 __global__ __launch_bounds__(256, 4) void clamp_swiglu_inplace_sm75_kernel(
     half* __restrict__ data, int32_t count, float limit) {
   const int32_t i =
@@ -592,22 +582,21 @@ extern "C" OnecatStatus onecat_router_pack_fp16_weights(
   if (dg.err != cudaSuccess) {
     return onecat::detail::check_cuda(dg.err, "router_pack_fp16_weights");
   }
-  router_pack_copy_u4_sm75_kernel<<<256, 256, 0,
-                                    onecat::detail::unwrap_stream(stream)>>>(
-      static_cast<const uint4*>(src_rw), static_cast<uint4*>(dst_rw),
-      static_cast<const uint4*>(src_sw), static_cast<uint4*>(dst_sw));
-  return check_kernel_launch("router_pack_copy_u4_sm75");
+  return onecat::sm75::router_fused_pack(src_rw, dst_rw, src_sw, dst_sw,
+                                         onecat::detail::unwrap_stream(stream));
 }
 
 extern "C" size_t onecat_moe_router_scratch_bytes(int32_t num_experts,
                                                   int32_t hidden_size,
                                                   int32_t shared_inter,
                                                   int32_t top_k) {
-  (void)hidden_size;
-  (void)shared_inter;
-  (void)top_k;
   const int32_t E = (num_experts > 0) ? num_experts : 256;
   if (E > kMaxExpertsSmem) return 0u;
+  if (onecat::sm75::router_fused_shape(E, hidden_size > 0 ? hidden_size : 2048,
+                                       shared_inter > 0 ? shared_inter : 128,
+                                       top_k > 0 ? top_k : 8)) {
+    return onecat::sm75::router_fused_scratch_bytes();
+  }
   // Enough FP32 logits scratch for M <= 8 decode without global state/malloc.
   return align_up_size(8u * static_cast<size_t>(E) * sizeof(float), 256u);
 }
@@ -631,6 +620,13 @@ extern "C" OnecatStatus onecat_moe_router_plan_shared_up(
         "onecat_moe_router_plan_shared_up: unsupported shape");
     return ONECAT_ERR_INVALID_ARG;
   }
+  // These shapes read the weights in the order of onecat_router_pack_fp16_weights.
+  const bool fused = onecat::sm75::router_fused_shape(E, H, SI, K);
+  if (fused && m > 8 && desc->router_out == nullptr) {
+    onecat::detail::set_last_error(
+        "onecat_moe_router_plan_shared_up: router_out needed above 8 rows");
+    return ONECAT_ERR_INVALID_ARG;
+  }
 
   onecat::detail::ScopedDevice dg(onecat::detail::unwrap_stream_device(stream));
   if (dg.err != cudaSuccess) {
@@ -639,59 +635,64 @@ extern "C" OnecatStatus onecat_moe_router_plan_shared_up(
   cudaStream_t cu_stream = onecat::detail::unwrap_stream(stream);
   OnecatStatus st = ONECAT_OK;
 
-  // 1. Router logits + Softmax Top-K (writes topk expert_ids into desc->perm).
-  const size_t need_f32_logits =
-      static_cast<size_t>(m) * static_cast<size_t>(E) * sizeof(float);
-  if (desc->scratch != nullptr && desc->scratch_bytes >= need_f32_logits) {
-    float* d_logits = static_cast<float*>(desc->scratch);
-    const dim3 rgrid(static_cast<unsigned>(ceil_div(E, 4)),
-                     static_cast<unsigned>(m));
-    router_gemv_fp16_sm75_kernel<true><<<rgrid, 128, 0, cu_stream>>>(
-        static_cast<const half*>(desc->x),
-        static_cast<const half*>(desc->rw_packed), d_logits, m, E, H);
-    st = check_kernel_launch("router_gemv_fp16_sm75");
-    if (st != ONECAT_OK) return st;
-
-    moe_router_topk_sm75_kernel<true><<<static_cast<unsigned>(m), 128, 0,
-                                        cu_stream>>>(
-        d_logits, nullptr, desc->perm, desc->weights, m, E, K, 0, true, 1.0f);
-    st = check_kernel_launch("moe_router_topk_sm75");
-    if (st != ONECAT_OK) return st;
-  } else if (desc->router_out != nullptr) {
-    const dim3 rgrid(static_cast<unsigned>(ceil_div(E, 4)),
-                     static_cast<unsigned>(m));
-    router_gemv_fp16_sm75_kernel<false><<<rgrid, 128, 0, cu_stream>>>(
-        static_cast<const half*>(desc->x),
-        static_cast<const half*>(desc->rw_packed), desc->router_out, m, E, H);
-    st = check_kernel_launch("router_gemv_fp16_sm75");
-    if (st != ONECAT_OK) return st;
-
-    moe_router_topk_sm75_kernel<false><<<static_cast<unsigned>(m), 128, 0,
-                                         cu_stream>>>(
-        desc->router_out, nullptr, desc->perm, desc->weights, m, E, K, 0, true,
-        1.0f);
-    st = check_kernel_launch("moe_router_topk_sm75");
-    if (st != ONECAT_OK) return st;
+  if (fused) {
+    st = onecat::sm75::router_fused_launch(desc, SI, cu_stream);
+    if (st != ONECAT_OK || m <= onecat::sm75::kRouterFusedPlanRows) return st;
   } else {
-    // Zero-scratch fused path when both scratch and router_out are unavailable.
-    router_gemv_topk_fused_sm75_kernel<<<static_cast<unsigned>(m), 256, 0,
-                                         cu_stream>>>(
+    // 1. Router logits + Softmax Top-K (writes topk expert_ids into desc->perm).
+    const size_t need_f32_logits =
+        static_cast<size_t>(m) * static_cast<size_t>(E) * sizeof(float);
+    if (desc->scratch != nullptr && desc->scratch_bytes >= need_f32_logits) {
+      float* d_logits = static_cast<float*>(desc->scratch);
+      const dim3 rgrid(static_cast<unsigned>(ceil_div(E, 4)),
+                       static_cast<unsigned>(m));
+      router_gemv_fp16_sm75_kernel<true><<<rgrid, 128, 0, cu_stream>>>(
+          static_cast<const half*>(desc->x),
+          static_cast<const half*>(desc->rw_packed), d_logits, m, E, H);
+      st = check_kernel_launch("router_gemv_fp16_sm75");
+      if (st != ONECAT_OK) return st;
+
+      moe_router_topk_sm75_kernel<true><<<static_cast<unsigned>(m), 128, 0,
+                                          cu_stream>>>(
+          d_logits, nullptr, desc->perm, desc->weights, m, E, K, 0, true, 1.0f);
+      st = check_kernel_launch("moe_router_topk_sm75");
+      if (st != ONECAT_OK) return st;
+    } else if (desc->router_out != nullptr) {
+      const dim3 rgrid(static_cast<unsigned>(ceil_div(E, 4)),
+                       static_cast<unsigned>(m));
+      router_gemv_fp16_sm75_kernel<false><<<rgrid, 128, 0, cu_stream>>>(
+          static_cast<const half*>(desc->x),
+          static_cast<const half*>(desc->rw_packed), desc->router_out, m, E, H);
+      st = check_kernel_launch("router_gemv_fp16_sm75");
+      if (st != ONECAT_OK) return st;
+
+      moe_router_topk_sm75_kernel<false><<<static_cast<unsigned>(m), 128, 0,
+                                           cu_stream>>>(
+          desc->router_out, nullptr, desc->perm, desc->weights, m, E, K, 0, true,
+          1.0f);
+      st = check_kernel_launch("moe_router_topk_sm75");
+      if (st != ONECAT_OK) return st;
+    } else {
+      // Zero-scratch fused path when both scratch and router_out are unavailable.
+      router_gemv_topk_fused_sm75_kernel<<<static_cast<unsigned>(m), 256, 0,
+                                           cu_stream>>>(
+          static_cast<const half*>(desc->x),
+          static_cast<const half*>(desc->rw_packed), desc->perm, desc->weights,
+          m, E, H, K);
+      st = check_kernel_launch("router_gemv_topk_fused_sm75");
+      if (st != ONECAT_OK) return st;
+    }
+
+    // 2. Shared expert gate+up+SiLU = silu(X @ SW_gate^T) * (X @ SW_up^T)
+    const dim3 sgrid(static_cast<unsigned>(ceil_div(SI, 4)),
+                     static_cast<unsigned>(m));
+    shared_gate_up_silu_fp16_sm75_kernel<<<sgrid, 128, 0, cu_stream>>>(
         static_cast<const half*>(desc->x),
-        static_cast<const half*>(desc->rw_packed), desc->perm, desc->weights,
-        m, E, H, K);
-    st = check_kernel_launch("router_gemv_topk_fused_sm75");
+        static_cast<const half*>(desc->sw_packed),
+        static_cast<half*>(desc->shared_out), m, SI, H);
+    st = check_kernel_launch("shared_gate_up_silu_fp16_sm75");
     if (st != ONECAT_OK) return st;
   }
-
-  // 2. Shared expert gate+up+SiLU = silu(X @ SW_gate^T) * (X @ SW_up^T)
-  const dim3 sgrid(static_cast<unsigned>(ceil_div(SI, 4)),
-                   static_cast<unsigned>(m));
-  shared_gate_up_silu_fp16_sm75_kernel<<<sgrid, 128, 0, cu_stream>>>(
-      static_cast<const half*>(desc->x),
-      static_cast<const half*>(desc->sw_packed),
-      static_cast<half*>(desc->shared_out), m, SI, H);
-  st = check_kernel_launch("shared_gate_up_silu_fp16_sm75");
-  if (st != ONECAT_OK) return st;
 
   // 3. Build CSR plan in-place from expert_ids staged in desc->perm.
   moe_build_csr_plan_inplace_sm75_kernel<<<1, 256, 0, cu_stream>>>(
