@@ -189,6 +189,8 @@ impl Cluster {
             stage0_pool: LocalPpStagePool::simulated(),
             peer_streams: vec![sock],
             pp_size: 3,
+            interactive_pp: true,
+            prices: Default::default(),
             dcp_size: 1,
             vocab_size: 1 << 20,
             block_size: BLOCK_SIZE,

@@ -372,6 +372,11 @@ pub(super) fn pp_coordinator_loop(
                 &tokenizer,
             );
             if is_dspark_round {
+                if pp_coord.interactive_pp && pp_coord.spec_dynamic {
+                    pp_coord
+                        .prices
+                        .observe(&verify_len_per_seq, cs.mtp_accepted_tokens, step_s);
+                }
                 mtp_rounds += cs.mtp_rounds as u64;
                 mtp_accepted_tokens += cs.mtp_accepted_tokens as u64;
                 spec_telemetry.record_spec_batch(

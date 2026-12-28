@@ -24,6 +24,7 @@ mod pipeline;
 mod pipeline_tests;
 mod prefill_pipe;
 mod radix_sync;
+pub(crate) mod round_prices;
 mod stage_cmd_bus;
 mod stage_lockstep;
 mod stage_sparse_state;

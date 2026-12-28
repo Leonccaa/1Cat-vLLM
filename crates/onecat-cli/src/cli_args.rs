@@ -14,6 +14,9 @@ use onecat_plan::{
 /// SGLang-aligned scheduler & unified prefix-cache CLI knobs shared across `plan`, `bench`, and `serve`.
 #[derive(Args, Debug, Clone)]
 pub(crate) struct SchedulerCliArgs {
+    /// Short PP coalescing deadline and bounded prefill bursts for interactive serving.
+    #[arg(long)]
+    pub(crate) interactive_pp: bool,
     /// Waiting-queue scheduling policy: `lpm` (Longest Prefix Match, default) or `fcfs`.
     #[arg(long, default_value = "lpm")]
     pub(crate) schedule_policy: String,
@@ -96,6 +99,7 @@ impl SchedulerCliArgs {
         // `--hicache-gb 0` explicitly disables ALL L2 offload (both KV and prefix state).
         let auto_l2_state_pool = !matches!(hicache_gb, Some(v) if v <= 0.0);
         let cfg = SchedulerPolicyConfig {
+            interactive_pp: self.interactive_pp,
             schedule_policy: SchedulePolicyKind::parse_str(&self.schedule_policy)?,
             radix_eviction_policy: RadixEvictionPolicyKind::parse_str(&self.radix_eviction_policy)?,
             hybrid_checkpoints_level: HybridCheckpointLevelKind::parse_str(

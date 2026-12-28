@@ -484,6 +484,7 @@ impl ContinuousScheduler {
             HybridCheckpointLevelKind::Chunked => HybridCheckpointLevel::Chunked,
         };
         self.short_prompt_chunking = cfg.short_prompt_chunking;
+        self.policy.set_interactive_pp(cfg.interactive_pp);
         self = self
             .with_radix_eviction_policy(evict)
             .with_hybrid_checkpoint_level(level);

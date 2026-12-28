@@ -246,6 +246,8 @@ impl Default for SchedulerMetricsSnapshot {
 pub(super) struct PhaseBudgetConfig {
     /// Minimum accumulated uncached prefill tokens to immediately interrupt active Decode (`PP>1`).
     coalesce_tokens: usize,
+    /// Small uncached-token threshold that flushes immediately without coalescing delay (`PP>1`).
+    immediate_tokens: usize,
     /// Maximum time a small prefill waits while Decode runs before coalesced flush (`PP>1`).
     coalesce_max_wait: Duration,
     /// Maximum uninterrupted prefill chunks in a single mixed-load burst (`PP>1`: 8×4096 = 32K).
@@ -267,6 +269,7 @@ impl PhaseBudgetConfig {
         if pp_stages > 1 {
             Self {
                 coalesce_tokens: 4096,
+                immediate_tokens: 0,
                 coalesce_max_wait: Duration::from_millis(1500),
                 max_burst_chunks: 8,
                 max_burst_time: Duration::from_millis(2500),
@@ -279,6 +282,7 @@ impl PhaseBudgetConfig {
         } else {
             Self {
                 coalesce_tokens: 0,
+                immediate_tokens: 0,
                 coalesce_max_wait: Duration::ZERO,
                 max_burst_chunks: 1,
                 max_burst_time: Duration::ZERO,
@@ -335,6 +339,7 @@ pub(super) struct StepBudgetController {
     decode_due: bool,
     ordinary_due: bool,
     pp_stages: usize,
+    interactive_pp: bool,
     burst_phase: BurstPhase,
     pp_tail_hold_steps: usize,
     pub(super) prefill_yields: u64,
@@ -356,6 +361,7 @@ impl Default for StepBudgetController {
             decode_due: false,
             ordinary_due: false,
             pp_stages: 0,
+            interactive_pp: false,
             burst_phase: BurstPhase::DecodeCoalescing,
             pp_tail_hold_steps: 0,
             prefill_yields: 0,
@@ -389,9 +395,28 @@ impl StepBudgetController {
         self.watermark.set_conservativeness(factor);
     }
 
+    fn rebuild_budget_cfg(&mut self) {
+        let mut cfg = PhaseBudgetConfig::for_pp_stages(self.pp_stages);
+        if self.interactive_pp && self.pp_stages > 1 {
+            cfg.immediate_tokens = 128;
+            cfg.coalesce_max_wait = Duration::from_millis(75);
+            cfg.max_burst_chunks = 2;
+            cfg.min_chunks_before_time_yield = 1;
+            cfg.max_burst_time = Duration::from_millis(180);
+            cfg.opportunistic_yield_chunks = 1;
+            cfg.opportunistic_yield_time = cfg.max_burst_time;
+        }
+        self.budget_cfg = cfg;
+    }
+
+    pub(super) fn set_interactive_pp(&mut self, enabled: bool) {
+        self.interactive_pp = enabled;
+        self.rebuild_budget_cfg();
+    }
+
     pub(super) fn set_pp_stages(&mut self, stages: usize) {
         self.pp_stages = stages;
-        self.budget_cfg = PhaseBudgetConfig::for_pp_stages(stages);
+        self.rebuild_budget_cfg();
         self.burst_phase = BurstPhase::DecodeCoalescing;
     }
 
@@ -578,7 +603,10 @@ impl StepBudgetController {
                 if total_uncached == 0 {
                     return true;
                 }
-                if total_uncached >= threshold || oldest_wait >= cfg.coalesce_max_wait {
+                if total_uncached <= cfg.immediate_tokens
+                    || total_uncached >= threshold
+                    || oldest_wait >= cfg.coalesce_max_wait
+                {
                     self.burst_phase = BurstPhase::PrefillBurst {
                         started_at: now,
                         chunks: 0,
@@ -665,6 +693,13 @@ impl StepBudgetController {
     }
 
     pub(super) fn prefill_budget(&self, configured: usize, mixed: bool) -> usize {
+        if mixed && self.pp_stages > 1 && self.budget_cfg.immediate_tokens != 0 {
+            let seconds = self.budget_cfg.max_burst_time.as_secs_f64();
+            let predicted = self
+                .seconds_per_token
+                .map_or(1024, |cost| (seconds / cost) as usize);
+            return configured.min((predicted / 256).clamp(2, 8) * 256);
+        }
         if self.pp_stages > 1 || !mixed {
             return configured;
         }

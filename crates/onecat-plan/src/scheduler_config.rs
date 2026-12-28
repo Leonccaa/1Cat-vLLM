@@ -159,6 +159,9 @@ impl PdRole {
 /// Strongly-typed SGLang-aligned scheduler & unified prefix-cache configuration.
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub struct SchedulerPolicyConfig {
+    /// Bound interactive PP queueing and overlap mixed standard/speculative decode.
+    #[serde(default)]
+    pub interactive_pp: bool,
     #[serde(default)]
     pub schedule_policy: SchedulePolicyKind,
     #[serde(default)]
@@ -214,6 +217,7 @@ fn default_prefill_lane() -> bool {
 impl Default for SchedulerPolicyConfig {
     fn default() -> Self {
         Self {
+            interactive_pp: false,
             schedule_policy: SchedulePolicyKind::Lpm,
             radix_eviction_policy: RadixEvictionPolicyKind::StateCost,
             hybrid_checkpoints_level: HybridCheckpointLevelKind::ForkEndpoint,

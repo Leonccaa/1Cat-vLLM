@@ -159,6 +159,29 @@ fn small_prefills_coalesce_during_decode_until_4096_tokens_or_1500ms_deadline() 
 }
 
 #[test]
+fn interactive_deadlines_keep_bulk_and_single_stage_defaults() {
+    let start = Instant::now();
+    for pp in [2, 3] {
+        // Order-independent configuration: setting interactive_pp before or after set_pp_stages.
+        let mut c = StepBudgetController::default();
+        c.set_interactive_pp(true);
+        c.set_pp_stages(pp);
+        let running = [make_seq(1, 512, 512, start), make_seq(2, 1025, 896, start)];
+        assert!(c.decode_due(&running, 2048, start + Duration::from_millis(74)));
+        assert!(!c.decode_due(&running, 2048, start + Duration::from_millis(75)));
+        c.clear_prefill_turn();
+        let hot = [make_seq(1, 512, 512, start), make_seq(2, 1024, 896, start)];
+        assert!(!c.decode_due(&hot, 2048, start));
+        assert_eq!(c.prefill_budget(4096, false), 4096);
+        assert_eq!(c.prefill_budget(4096, true), 1024);
+        c.after_prefill(true, false, 1, start);
+        assert!(c.decode_due(&running, 2048, start + Duration::from_millis(181)));
+        c.set_interactive_pp(false);
+        assert_eq!(c.prefill_budget(4096, true), 4096);
+    }
+}
+
+#[test]
 fn large_cold_prompt_triggers_prefill_first_burst_with_zero_wait() {
     let now = Instant::now();
     let mut c = StepBudgetController::default();

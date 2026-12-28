@@ -295,6 +295,24 @@ impl PpCoordinator {
         Ok(())
     }
 
+    pub(super) fn read_mixed_standard(&mut self, count: usize) -> Result<StageStepReply> {
+        let sock = self
+            .peer_streams
+            .last_mut()
+            .ok_or_else(|| anyhow::anyhow!("missing final PP stage"))?;
+        let (tag, data) = read_frame(sock).context("reading mixed decode reply")?;
+        if tag != TAG_TOKENS {
+            bail!("expected mixed decode tokens, got tag {tag}");
+        }
+        let (id, reply) = StageStepReply::decode_tagged(&data)?;
+        if id != 0
+            || !matches!(&reply, StageStepReply::Standard { tokens, .. } if tokens.len() == count)
+        {
+            bail!("unexpected mixed decode reply id or token count");
+        }
+        Ok(reply)
+    }
+
     pub(super) fn read_verify_reply(&mut self) -> Result<VerifyReplyTuple> {
         let last_sock = self
             .peer_streams
