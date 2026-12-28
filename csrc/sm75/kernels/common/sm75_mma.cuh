@@ -243,6 +243,9 @@ static __device__ __forceinline__ float fast_exp2_f32(float x) {
 // Branchless In-Register FP8 / NVFP4 / MXFP4 / INT8 / INT4 Dequant Primitives
 // ============================================================================
 
+// fp8x4_to_h2x2_unscaled returns the value divided by this.
+inline constexpr float kFp8UnscaledGain = 256.0f;
+
 static __device__ __forceinline__ void fp8x4_to_h2x2_unscaled(
     uint32_t q4, uint32_t& out0, uint32_t& out1) {
   const uint32_t p01 = __byte_perm(q4, 0u, 0x4140u);

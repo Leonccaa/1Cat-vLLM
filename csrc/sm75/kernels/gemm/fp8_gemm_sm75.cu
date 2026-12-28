@@ -4,6 +4,8 @@
 // STRICT HYGIENE: Zero Torch / Python / getenv. lmem == 0, shared <= 64 KiB on SM75.
 
 #include "kernels/common/sm75_mma.cuh"
+#include "kernels/gemm/fp8_block_tc_sm75.h"
+#include "kernels/gemm/fp8_qpn8_tile_sm75.h"
 #include "kernels/gemm/fp16_gemm_core.cuh"
 #include "kernels/gemm/nvfp4_common.cuh"
 #include "onecat/ops_gemm.h"
@@ -233,6 +235,33 @@ OnecatStatus launch_fp8_tc_tiled_sm75(int dev, const half* a,
   return ONECAT_OK;
 }
 
+// One weight of `n_rows` rows (fused: gate rows, then up rows) into `num_outs`
+// outputs, as the arguments of the m16n8k8 tile.
+onecat::sm75::gemm_detail::Fp8TileArgs fp8_tile_args(
+    const void* input, const void* w_codes, const void* w_scales,
+    void* const* outputs, const int32_t* widths, int32_t num_outs,
+    bool fuse_silu_mul, int32_t m, int32_t n_rows, int32_t k, int32_t bn,
+    int32_t bk, void* workspace, size_t workspace_bytes) {
+  onecat::sm75::gemm_detail::Fp8TileArgs t{};
+  t.input = static_cast<const half*>(input);
+  t.codes = w_codes;
+  t.scales = static_cast<const float*>(w_scales);
+  for (int32_t i = 0; i < num_outs; ++i) {
+    t.outputs[i] = static_cast<half*>(outputs[i]);
+    t.widths[i] = widths[i];
+  }
+  t.num_outs = num_outs;
+  t.fuse_silu_mul = fuse_silu_mul;
+  t.m = m;
+  t.n_out = fuse_silu_mul ? n_rows / 2 : n_rows;
+  t.k = k;
+  t.block_n = bn;
+  t.block_k = bk;
+  t.workspace = workspace;
+  t.workspace_bytes = workspace_bytes;
+  return t;
+}
+
 OnecatStatus launch_fp8_single_sm75(OnecatSession sess, int dev,
                                     const void* input, const void* w_codes,
                                     const void* w_scales, const void* bias,
@@ -277,6 +306,16 @@ OnecatStatus launch_fp8_single_sm75(OnecatSession sess, int dev,
     return check_kernel_launch("fp8_turing_k4_n8_sm75_kernel");
   }
 
+  if (prepacked && bptr == nullptr) {
+    const auto tile = fp8_tile_args(a, w_codes, sc, &output, &n, 1, false, m,
+                                    n, k, bn, bk, workspace, workspace_bytes);
+    const int32_t sms = device_sm_count_cached(dev);
+    if (onecat::sm75::gemm_detail::fp8_qpn8_tile_takes(tile, sms)) {
+      return onecat::sm75::gemm_detail::launch_fp8_qpn8_tile_sm75(tile, sms,
+                                                                  cu_stream);
+    }
+  }
+
   // 2. Native m16n8k8 + ldmatrix decode path for 9 <= M <= 32 prepacked QPN8
   if (prepacked && m <= 32 && bk_tc_ok && bn >= 8 && (bn % 8) == 0 &&
       ((reinterpret_cast<uintptr_t>(a) & 15u) == 0u)) {
@@ -299,8 +338,14 @@ OnecatStatus launch_fp8_single_sm75(OnecatSession sess, int dev,
           static_cast<half*>(output), n, k, bn, bk);
       return check_kernel_launch("fp8_raw_gemv_m1_v16_sm75_kernel");
     }
-    if (m >= 2 && aligned16 && (n % 16) == 0 && (k % 128) == 0 &&
-        (bk % 128) == 0 && bn >= 16 && (bn % 16) == 0) {
+    const bool tc_rows = m >= 2 && aligned16 && (n % 16) == 0 && bn >= 16 &&
+                         (bn % 16) == 0;
+    if (tc_rows && onecat::sm75::gemm_detail::fp8_block_takes(m, n, k, bk)) {
+      return onecat::sm75::gemm_detail::launch_fp8_block_tc_sm75(
+          a, w_codes, sc, bptr, output, m, n, k, bn, bk,
+          device_sm_count_cached(dev), cu_stream);
+    }
+    if (tc_rows && onecat::sm75::gemm_detail::fp8_block_bn16_reads(k, bk)) {
       const unsigned blk = static_cast<unsigned>(n >> 4);
       if (m <= 8) {
         fp8_raw_tc_n16_sm75_kernel<true, false><<<blk, 128, 0, cu_stream>>>(
@@ -670,6 +715,22 @@ OnecatStatus onecat_dense_linear_ex(OnecatSession sess,
       return onecat_gemm_gguf(sess, &gd, stream);
     }
 
+    if (desc->weight_dtype == ONECAT_DTYPE_FP8_E4M3 &&
+        desc->layout == ONECAT_LAYOUT_FP8_QPN8) {
+      const int32_t bn = (desc->block_n > 0) ? desc->block_n : 128;
+      const int32_t bk = (desc->block_k > 0) ? desc->block_k : 128;
+      const auto tile = fp8_tile_args(
+          desc->a_fp16, desc->w_codes[0], desc->w_scales[0], desc->outputs,
+          &half_n, 1, true, desc->m, total_n, desc->k, bn, bk, desc->workspace,
+          desc->workspace_bytes);
+      const int32_t sms = device_sm_count_cached(dev);
+      if ((total_n % 16) == 0 &&
+          onecat::sm75::gemm_detail::fp8_qpn8_tile_takes(tile, sms)) {
+        return onecat::sm75::gemm_detail::launch_fp8_qpn8_tile_sm75(tile, sms,
+                                                                    cu_stream);
+      }
+    }
+
     const size_t tmp_bytes = align_up_size(
         static_cast<size_t>(desc->m) * total_n * sizeof(half), 256u);
     if (!desc->workspace || desc->workspace_bytes < tmp_bytes) {
@@ -705,7 +766,27 @@ OnecatStatus onecat_dense_linear_ex(OnecatSession sess,
   }
 
   bool dp_already_pushed = false;
-  if (multi_split) {
+  bool tiled = false;
+  if (multi_split && desc->weight_dtype == ONECAT_DTYPE_FP8_E4M3 &&
+      desc->layout == ONECAT_LAYOUT_FP8_QPN8 &&
+      desc->num_outs <= onecat::sm75::gemm_detail::kFp8TileMaxOuts) {
+    const int32_t bn = (desc->block_n > 0) ? desc->block_n : 128;
+    const int32_t bk = (desc->block_k > 0) ? desc->block_k : 128;
+    const auto tile = fp8_tile_args(
+        desc->a_fp16, desc->w_codes[0], desc->w_scales[0], desc->outputs,
+        desc->out_n_list, desc->num_outs, false, desc->m, desc->w_n_list[0],
+        desc->k, bn, bk, desc->workspace, desc->workspace_bytes);
+    const int32_t sms = device_sm_count_cached(dev);
+    if (onecat::sm75::gemm_detail::fp8_qpn8_tile_takes(tile, sms)) {
+      OnecatStatus st = onecat::sm75::gemm_detail::launch_fp8_qpn8_tile_sm75(
+          tile, sms, cu_stream);
+      if (st != ONECAT_OK) return st;
+      tiled = true;
+    }
+  }
+  if (tiled) {
+    // The tile wrote every output; the BA tail and the push below remain.
+  } else if (multi_split) {
     const int32_t total_n = desc->w_n_list[0];
     const int32_t bn = (desc->block_n > 0) ? desc->block_n : 128;
     const int32_t bk = (desc->block_k > 0) ? desc->block_k : 128;
