@@ -316,13 +316,17 @@ impl MuseGlimmerRank {
 
         let n_verify = (layout.actual_b * layout.k1) as i32;
         if round.materialize_logits {
-            self.project_exact_logits(
-                sess,
-                DevicePtr::from_buf(&self.scratch.d_hidden),
-                n_verify,
-                false,
-                stream,
-            )?;
+            if verify_lm_in_graph && self.greedy_head_projects_exactly() {
+                self.finish_exact_logits(n_verify, false, stream)?;
+            } else {
+                self.project_exact_logits(
+                    sess,
+                    DevicePtr::from_buf(&self.scratch.d_hidden),
+                    n_verify,
+                    false,
+                    stream,
+                )?;
+            }
             let sync_key =
                 spec_graph_key(MTP_SYNC_GRAPH_BASE, layout.eff_b, layout.active_k, max_k);
             let df = self

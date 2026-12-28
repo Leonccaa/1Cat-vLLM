@@ -570,12 +570,30 @@ impl MuseGlimmerRank {
             0,
             stream,
         )?;
+        self.finish_exact_logits(num_rows, run_local_argmax, stream)
+    }
+
+    /// The part of `project_exact_logits` behind the projection.
+    pub(super) fn finish_exact_logits(
+        &self,
+        num_rows: i32,
+        run_local_argmax: bool,
+        stream: OnecatStream,
+    ) -> Result<()> {
         self.lm_head.apply_softcap_mask_and_local_argmax(
             num_rows,
             self.shared.meta.final_logit_softcapping,
             run_local_argmax,
             stream,
         )
+    }
+
+    /// Whether `run_verify_greedy_argmax` leaves in `d_logits` what `project_exact_logits` would
+    /// project for the same rows.
+    pub(super) fn greedy_head_projects_exactly(&self) -> bool {
+        let mult = self.shared.meta.output_multiplier;
+        let unscaled = !self.lm_head_scaled_in_weight && (mult - 1.0).abs() > 1e-6 && mult > 0.0;
+        !unscaled && self.lm_head.qpn4_draft().is_none() && self.lm_head.qpn8_target().is_none()
     }
 
     #[inline]
