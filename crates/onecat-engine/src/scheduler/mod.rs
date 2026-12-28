@@ -1284,7 +1284,9 @@ impl ContinuousScheduler {
             } else if mixed && !self.decoders_fit() {
                 self.policy.clear_prefill_turn();
             }
-            let budget = self.policy.prefill_budget(self.prefill_chunk, mixed);
+            let budget =
+                self.policy
+                    .prefill_budget_for_running(self.prefill_chunk, mixed, &self.running);
             if let Some(step) = self.build_prefill_step(budget) {
                 let produces_output = step.seqs.iter().any(|s| s.produces_output);
                 let active_decoders = self.running.iter().filter(|s| !s.is_prefilling()).count();

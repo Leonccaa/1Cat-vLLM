@@ -266,7 +266,22 @@ pub(super) struct PhaseBudgetConfig {
 
 impl PhaseBudgetConfig {
     pub(super) fn for_pp_stages(pp_stages: usize) -> Self {
-        if pp_stages > 1 {
+        if pp_stages == 2 {
+            // 2-stage PP2: 2 chunks saturate the 2-stage pipeline, bounding mixed-load
+            // decode ITL pauses while keeping short/warm concurrent TTFT snappy
+            // (~200ms coalescing window = ~12-15 DSpark5 rounds).
+            Self {
+                coalesce_tokens: 4096,
+                coalesce_max_wait: Duration::from_millis(200),
+                max_burst_chunks: 2,
+                max_burst_time: Duration::from_millis(700),
+                min_chunks_before_time_yield: 1,
+                opportunistic_yield_chunks: 2,
+                opportunistic_yield_time: Duration::from_millis(500),
+                pp1_stall_seconds: 0.0,
+                pp1_tile_granularity: 4096,
+            }
+        } else if pp_stages > 2 {
             Self {
                 coalesce_tokens: 4096,
                 immediate_tokens: 0,
@@ -710,6 +725,33 @@ impl StepBudgetController {
         let tile = self.budget_cfg.pp1_tile_granularity.max(1);
         let tiled = (predicted / tile).max(2) * tile;
         configured.min(tiled)
+    }
+
+    /// Context-aware mixed prefill step budget: caps `PP>1` mixed chunks at `2048` once any
+    /// prefilling sequence reaches `>= 128K` KV tokens to prevent multi-second decode freezes.
+    pub(super) fn prefill_budget_for_running(
+        &self,
+        configured: usize,
+        mixed: bool,
+        running: &[ActiveSequence],
+    ) -> usize {
+        const PP_MIXED_LONG_CTX_THRESHOLD: usize = 131_072;
+        const PP_MIXED_LONG_CTX_CHUNK_CAP: usize = 2_048;
+        if self.pp_stages > 1 && mixed {
+            let max_prefill_kv = running
+                .iter()
+                .filter(|s| s.is_prefilling())
+                .map(|s| s.kv_len.max(s.prompt_processed))
+                .max()
+                .unwrap_or(0);
+            if max_prefill_kv >= PP_MIXED_LONG_CTX_THRESHOLD
+                && configured > PP_MIXED_LONG_CTX_CHUNK_CAP
+            {
+                return PP_MIXED_LONG_CTX_CHUNK_CAP;
+            }
+            return configured;
+        }
+        self.prefill_budget(configured, mixed)
     }
 }
 
