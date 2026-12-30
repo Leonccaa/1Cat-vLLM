@@ -24,7 +24,7 @@ constexpr int kMixThreads = 256;
 constexpr int kMixWarps = kMixThreads / 32;
 constexpr int kMaxMarkovRank = 512;
 constexpr int kVocabChunkThreads = 128;
-constexpr int kVocabChunkRows = 256;
+constexpr int kVocabChunkRows = 64;
 
 // ============================================================================
 // 1. Logit Softcap + Unpadded Vocabulary Tail Masking (-inf)
@@ -180,15 +180,16 @@ __global__ __launch_bounds__(128, 2) void spec_markov_rnn_step_kernel(
 }
 
 template <bool kBaseFp32>
-__global__ __launch_bounds__(kVocabChunkThreads, 2) void spec_markov_vocab_chunk_kernel(
+__global__ __launch_bounds__(kVocabChunkThreads, 8) void spec_markov_vocab_chunk_kernel(
     const void* __restrict__ base_logits, const half* __restrict__ fold_weight,
     const float* __restrict__ fold_bias, const half* __restrict__ latent_fp16,
     float* __restrict__ part_vals, int32_t* __restrict__ part_ids,
     int32_t num_seqs, int32_t rank_dim, int32_t local_vocab_size,
     int32_t vocab_offset, int32_t num_valid, int32_t base_row_stride,
     int32_t num_chunks, float softcap) {
-  const int32_t chunk = static_cast<int32_t>(blockIdx.x);
-  const int32_t b = static_cast<int32_t>(blockIdx.y);
+  // Blocks beside each other read the same rows for one sequence each.
+  const int32_t b = static_cast<int32_t>(blockIdx.x);
+  const int32_t chunk = static_cast<int32_t>(blockIdx.y);
   const int32_t tid = threadIdx.x;
   const int32_t warp = tid >> 5;
   const int32_t lane = tid & 31;
@@ -196,7 +197,7 @@ __global__ __launch_bounds__(kVocabChunkThreads, 2) void spec_markov_vocab_chunk
     return;
   }
 
-  __shared__ float s_lat[kMaxMarkovRank];
+  __shared__ __align__(8) float s_lat[kMaxMarkovRank];
   __shared__ float s_wval[4];
   __shared__ int32_t s_wid[4];
 
@@ -208,18 +209,40 @@ __global__ __launch_bounds__(kVocabChunkThreads, 2) void spec_markov_vocab_chunk
 
   float best_val = -INFINITY;
   int32_t best_id = -1;
-  const int32_t v_base = chunk * kVocabChunkRows;
   const int64_t base_off = static_cast<int64_t>(b) * base_row_stride;
   const float inv_cap = (softcap > 0.0f) ? (1.0f / softcap) : 0.0f;
-
-  for (int32_t off = tid; off < kVocabChunkRows; off += kVocabChunkThreads) {
-    const int32_t v = v_base + off;
-    if (v < num_valid && v < local_vocab_size) {
-      const half* fw = fold_weight + static_cast<int64_t>(v) * rank_dim;
-      float bias = fold_bias[v];
-      for (int32_t j = 0; j < rank_dim; ++j) {
-        bias = fmaf(__half2float(fw[j]), s_lat[j], bias);
+  // A warp takes four rows at a time and reads each one's columns side by side, two a lane.
+  // Of the four sums a lane keeps half at each of two exchanges, so that the lanes of a
+  // group of eight end up with the row that has the group's number.
+  constexpr int32_t kWarps = kVocabChunkThreads / 32;
+  const int32_t group = lane >> 3;
+  for (int32_t v0 = chunk * kVocabChunkRows + 4 * warp;
+       v0 < (chunk + 1) * kVocabChunkRows; v0 += 4 * kWarps) {
+    float sum[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+    const half* fw = fold_weight + static_cast<int64_t>(v0) * rank_dim;
+    for (int32_t j = 2 * lane; j < rank_dim; j += 64) {
+      const float2 x = *reinterpret_cast<const float2*>(s_lat + j);
+#pragma unroll
+      for (int32_t r = 0; r < 4; ++r) {
+        if (v0 + r < local_vocab_size) {
+          const float2 w = __half22float2(
+              *reinterpret_cast<const half2*>(fw + r * rank_dim + j));
+          sum[r] = fmaf(w.x, x.x, fmaf(w.y, x.y, sum[r]));
+        }
       }
+    }
+    const bool upper = (lane & 16) != 0, odd = (lane & 8) != 0;
+    const float s0 = (upper ? sum[2] : sum[0]) +
+                     __shfl_xor_sync(0xffffffffu, upper ? sum[0] : sum[2], 16);
+    const float s1 = (upper ? sum[3] : sum[1]) +
+                     __shfl_xor_sync(0xffffffffu, upper ? sum[1] : sum[3], 16);
+    float total = (odd ? s1 : s0) + __shfl_xor_sync(0xffffffffu, odd ? s0 : s1, 8);
+#pragma unroll
+    for (int32_t off = 4; off > 0; off >>= 1) {
+      total += __shfl_xor_sync(0xffffffffu, total, off);
+    }
+    const int32_t v = v0 + group;
+    if (v < num_valid && v < local_vocab_size) {
       float base_v;
       if constexpr (kBaseFp32) {
         base_v = static_cast<const float*>(base_logits)[base_off + v];
@@ -227,7 +250,7 @@ __global__ __launch_bounds__(kVocabChunkThreads, 2) void spec_markov_vocab_chunk
         base_v =
             __half2float(static_cast<const half*>(base_logits)[base_off + v]);
       }
-      float val = base_v + bias;
+      float val = base_v + (fold_bias[v] + total);
       if (softcap > 0.0f) {
         val = tanhf(val * inv_cap) * softcap;
       }
@@ -432,7 +455,8 @@ OnecatStatus onecat_spec_markov_vocab_argmax(
       desc->fold_bias_fp32 == nullptr || desc->latent_out_fp16 == nullptr ||
       desc->out_max_vals == nullptr || desc->out_max_ids == nullptr ||
       desc->num_seqs < 0 || desc->rank_dim <= 0 ||
-      desc->rank_dim > kMaxMarkovRank || desc->local_vocab_size <= 0) {
+      desc->rank_dim > kMaxMarkovRank || desc->rank_dim % 2 != 0 ||
+      desc->local_vocab_size <= 0) {
     onecat::detail::set_last_error(
         "onecat_spec_markov_vocab_argmax: invalid args");
     return ONECAT_ERR_INVALID_ARG;
@@ -468,8 +492,8 @@ OnecatStatus onecat_spec_markov_vocab_argmax(
                                       "onecat_spec_markov_vocab_argmax");
   }
   const cudaStream_t cu_stream = onecat::detail::unwrap_stream(stream);
-  const dim3 grid(static_cast<uint32_t>(num_chunks),
-                  static_cast<uint32_t>(desc->num_seqs));
+  const dim3 grid(static_cast<uint32_t>(desc->num_seqs),
+                  static_cast<uint32_t>(num_chunks));
 
   if (desc->base_logits_fp32) {
     spec_markov_vocab_chunk_kernel<true>

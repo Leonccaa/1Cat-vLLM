@@ -257,6 +257,7 @@ onecat_add_test_if_exists(test_fp8_block_prefill_accuracy "tests/test_fp8_block_
 onecat_add_test_if_exists(test_fp8_qpn8_prefill_splitk "tests/test_fp8_qpn8_prefill_splitk")
 onecat_add_test_if_exists(test_moe_nvfp4_group_split "tests/test_moe_nvfp4_group_split")
 onecat_add_test_if_exists(test_moe_prefill_tiles "tests/test_moe_prefill_tiles")
+onecat_add_test_if_exists(test_markov_vocab "tests/test_markov_vocab")
 onecat_add_test_if_exists(test_mla_latent576_damp_gate "tests/test_mla_latent576_damp_gate")
 
 # Benchmark (not a CTest): all-reduce of a host-mapped pair on the kernels and on the copy path.
