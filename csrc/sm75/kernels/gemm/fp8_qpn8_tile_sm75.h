@@ -8,6 +8,7 @@
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
 
+#include <climits>
 #include <cstddef>
 #include <cstdint>
 
@@ -19,40 +20,97 @@ inline constexpr int32_t kFp8TileTokens = 64;
 inline constexpr int32_t kFp8TileCtasPerSm = 2;
 inline constexpr int32_t kFp8TileMaxOuts = 4;
 // Selection bounds, from timings against the other paths of fp8_gemm_sm75.cu on
-// 72 SMs. Tokens kFp8TileFirstTokens..kFp8TileLastTokens; a plain GEMM from
-// kFp8TilePlainFirstN output columns, a fused one from kFp8TileFusedFirstN; K
-// from kFp8TileFirstK, from kFp8TileLongFirstK for more than
-// kFp8TileShortTokens tokens, and from kFp8TileFourRowFirstK for more than
-// kFp8TileThreeRowTokens tokens (four rows of CTAs; at K = 4096 some of those
-// ran up to 1.22 times as long). A plain GEMM with more than
-// kFp8TilePlainFullTokens tokens, which fills all 16-token blocks of two rows,
-// starts at kFp8TilePlainFullFirstK (at K = 1024 some ran up to 1.03 times as
-// long).
+// 72 SMs. Tokens kFp8TileFirstTokens..kFp8TileLastTokens, that is half a row of
+// CTAs to four rows. The first K and the first width depend on the CTAs a GEMM
+// gives the SMs: its rows along the tokens and its output columns. A plain GEMM
+// is wide from kFp8TilePlainWideN columns, a fused one from kFp8TileFusedWideN.
 inline constexpr int32_t kFp8TileFirstTokens = 17;
-inline constexpr int32_t kFp8TileShortTokens = 128;
-inline constexpr int32_t kFp8TileThreeRowTokens = 3 * kFp8TileTokens;
-inline constexpr int32_t kFp8TileLastTokens = 256;
-inline constexpr int32_t kFp8TilePlainFirstN = 2560;
-inline constexpr int32_t kFp8TileFusedFirstN = 256;
-inline constexpr int32_t kFp8TileFirstK = 1024;
-inline constexpr int32_t kFp8TileLongFirstK = 4096;
-inline constexpr int32_t kFp8TileFourRowFirstK = 4608;
-inline constexpr int32_t kFp8TilePlainFullTokens = kFp8TileShortTokens - 16;
-inline constexpr int32_t kFp8TilePlainFullFirstK = 1088;
+inline constexpr int32_t kFp8TileHalfRowTokens = kFp8TileTokens / 2;
+inline constexpr int32_t kFp8TileLastTokens = 4 * kFp8TileTokens;
+inline constexpr int32_t kFp8TilePlainWideN = 2560;
+inline constexpr int32_t kFp8TileFusedWideN = 256;
+// Output columns from which the tile runs: up to half a row, and beyond it; a
+// plain GEMM on two rows from kFp8TilePlainTwoRowFirstN.
+inline constexpr int32_t kFp8TilePlainHalfRowFirstN = 64;
+inline constexpr int32_t kFp8TilePlainFirstN = 256;
+inline constexpr int32_t kFp8TilePlainTwoRowFirstN = 384;
+inline constexpr int32_t kFp8TileFusedHalfRowFirstN = 32;
+inline constexpr int32_t kFp8TileFusedFirstN = 128;
+inline constexpr int32_t kFp8TileNoK = INT32_MAX;
 
-inline bool fp8_qpn8_tile_serves(int32_t m, int32_t n_out, bool fuse_silu_mul,
-                                 int32_t k) {
-  int32_t first_k =
-      m > kFp8TileShortTokens ? kFp8TileLongFirstK : kFp8TileFirstK;
-  if (m > kFp8TileThreeRowTokens) first_k = kFp8TileFourRowFirstK;
-  if (!fuse_silu_mul && m > kFp8TilePlainFullTokens &&
-      first_k < kFp8TilePlainFullFirstK) {
-    first_k = kFp8TilePlainFullFirstK;
+// The first K of a GEMM of m tokens and n_out output columns, kFp8TileNoK if
+// the tile serves none.
+inline int32_t fp8_qpn8_tile_first_k(int32_t m, int32_t n_out,
+                                     bool fuse_silu_mul) {
+  constexpr int32_t kOneRow = kFp8TileTokens;
+  constexpr int32_t kTwoRows = 2 * kFp8TileTokens;
+  constexpr int32_t kThreeRows = 3 * kFp8TileTokens;
+  const bool half_row = m <= kFp8TileHalfRowTokens;
+  if (fuse_silu_mul) {
+    if (n_out <
+        (half_row ? kFp8TileFusedHalfRowFirstN : kFp8TileFusedFirstN)) {
+      return kFp8TileNoK;
+    }
+    if (m <= kTwoRows || n_out < kFp8TileFusedWideN) return 1024;
+    if (m <= kThreeRows) {
+      if (n_out <= 1024) return 1024;
+      // Above 2048 columns the upper half of the third row starts later, and
+      // with its last 16-token block not below the K at which the tile ran
+      // before.
+      if (m > kThreeRows - 16) return n_out <= 2048 ? 3072 : 4096;
+      return m > kThreeRows - 32 && n_out > 2048 ? 3072 : 2048;
+    }
+    if (n_out <= 512) return 1536;
+    return n_out >= 1536 && n_out <= 2048 ? 1536 : 4608;
   }
-  const int32_t first_n =
+  if (n_out < kFp8TilePlainWideN) {
+    if (n_out <
+        (half_row ? kFp8TilePlainHalfRowFirstN : kFp8TilePlainFirstN)) {
+      return kFp8TileNoK;
+    }
+    if (m <= kOneRow) {
+      // Below 1024 columns the last 16-token block of the row starts later.
+      if (m > kOneRow - 16 && n_out < 1024) return 2048;
+      return !half_row && n_out < 320 ? 1536 : 1024;
+    }
+    if (m <= kTwoRows) {
+      if (n_out < kFp8TilePlainTwoRowFirstN) return kFp8TileNoK;
+      // The last 16-token block of the second row starts later below 512.
+      return m > kTwoRows - 16 && n_out < 512 ? 3072 : 2048;
+    }
+    // With its last 16-token block the third row pays up to 1024 columns only.
+    if (m <= kThreeRows - 16) return 3072;
+    return m <= kThreeRows && n_out <= 1024 ? 3072 : kFp8TileNoK;
+  }
+  if (m <= kTwoRows - 16) return 1024;
+  if (m <= kTwoRows) return 1088;
+  if (m <= kTwoRows + 16 && n_out >= 3072) return 1024;
+  return m <= kThreeRows ? 3072 : 4608;
+}
+
+// block_n below 8 (a scale per weight row): the other path of these GEMMs is the
+// dequantisation with cuBLAS, which stays ahead on narrow ones, on plain GEMMs
+// of more than two rows of CTAs and on fused ones of four.
+inline bool fp8_qpn8_tile_serves(int32_t m, int32_t n_out, bool fuse_silu_mul,
+                                 int32_t k, int32_t block_n) {
+  if (m < kFp8TileFirstTokens || m > kFp8TileLastTokens) return false;
+  const int32_t per_row_first_n =
       fuse_silu_mul ? kFp8TileFusedFirstN : kFp8TilePlainFirstN;
-  return m >= kFp8TileFirstTokens && m <= kFp8TileLastTokens &&
-         n_out >= first_n && k >= first_k;
+  const int32_t per_row_last_m = (fuse_silu_mul ? 3 : 2) * kFp8TileTokens;
+  if (block_n < 8) {
+    if (m > per_row_last_m || n_out < per_row_first_n) return false;
+    // A fused GEMM of three rows is level with cuBLAS at short K between 1024
+    // and 1528 columns. It also stays on cuBLAS above 2048 columns up to the
+    // plain wide bound, and beyond it above 160 tokens.
+    if (fuse_silu_mul && m > 2 * kFp8TileTokens) {
+      if (n_out > 1024 && n_out < 1528 && k < 3072) return false;
+      if (n_out > 2048 &&
+          (n_out <= kFp8TilePlainWideN || m > per_row_last_m - 32)) {
+        return false;
+      }
+    }
+  }
+  return k >= fp8_qpn8_tile_first_k(m, n_out, fuse_silu_mul);
 }
 
 // Output columns of one CTA: 128, or 64 of a fused gate + up (128 weight rows).

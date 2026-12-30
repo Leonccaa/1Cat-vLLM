@@ -59,7 +59,9 @@ __device__ __forceinline__ half* out_at(const TileKernelArgs& p, int token,
   return ptr + static_cast<size_t>(token) * width + (c - begin);
 }
 
-template <int kEpi, bool kSilu>
+// kPerColumn: block_n below a group of 8 columns (per-channel scales), so the
+// two columns of a lane take a scale each.
+template <int kEpi, bool kSilu, bool kPerColumn>
 __global__ __launch_bounds__(kThreads, kFp8TileCtasPerSm) void
 fp8_qpn8_tile_sm75_kernel(TileKernelArgs p) {
   __shared__ alignas(16) half sA[2][kFp8TileTokens][32];
@@ -101,10 +103,17 @@ fp8_qpn8_tile_sm75_kernel(TileKernelArgs p) {
     }
   }
   // Offsets, not pointers, so that they take one register each.
-  int s_row[kGroups];
+  // With kPerColumn the lane's second column has a scale row of its own.
+  int s_row[kGroups], s_row_odd[kGroups];
 #pragma unroll
   for (int j = 0; j < kGroups; ++j) {
-    s_row[j] = col[j] < 0 ? 0 : col[j] / p.block_n * p.num_kb;
+    if constexpr (kPerColumn) {
+      const int c = col[j] < 0 ? 0 : col[j] + 2 * t;
+      s_row[j] = c / p.block_n * p.num_kb;
+      s_row_odd[j] = (c + 1) / p.block_n * p.num_kb;
+    } else {
+      s_row[j] = col[j] < 0 ? 0 : col[j] / p.block_n * p.num_kb;
+    }
   }
   const uint4* const w_base = p.codes + lane;
 
@@ -219,9 +228,21 @@ fp8_qpn8_tile_sm75_kernel(TileKernelArgs p) {
           const float scale =
               col[j] >= 0 ? __ldg(p.scales + s_row[j] + kb) * onecat::sm75::kFp8UnscaledGain
                           : 0.0f;
+          if constexpr (kPerColumn) {
+            const float scale_odd =
+                col[j] >= 0 ? __ldg(p.scales + s_row_odd[j] + kb) *
+                                  onecat::sm75::kFp8UnscaledGain
+                            : 0.0f;
 #pragma unroll
-          for (int e = 0; e < 4; ++e) {
-            acc[b][j][e] = fmaf(part[j][e], scale, acc[b][j][e]);
+            for (int e = 0; e < 4; ++e) {
+              acc[b][j][e] = fmaf(part[j][e], (e & 1) ? scale_odd : scale,
+                                  acc[b][j][e]);
+            }
+          } else {
+#pragma unroll
+            for (int e = 0; e < 4; ++e) {
+              acc[b][j][e] = fmaf(part[j][e], scale, acc[b][j][e]);
+            }
           }
         }
       }
@@ -299,15 +320,16 @@ __global__ __launch_bounds__(256, 4) void fp8_qpn8_tile_reduce_sm75_kernel(
   }
 }
 
-template <bool kSilu>
+template <bool kSilu, bool kPerColumn>
 OnecatStatus launch_tile(const TileKernelArgs& p, const dim3& grid,
                          cudaStream_t stream) {
   if (p.split_k == 1) {
-    fp8_qpn8_tile_sm75_kernel<kSilu ? kStoreSilu : kStore, kSilu>
+    fp8_qpn8_tile_sm75_kernel<kSilu ? kStoreSilu : kStore, kSilu, kPerColumn>
         <<<grid, kThreads, 0, stream>>>(p);
     return onecat::sm75::check_kernel_launch("fp8_qpn8_tile_sm75_kernel");
   }
-  fp8_qpn8_tile_sm75_kernel<kPartials, kSilu><<<grid, kThreads, 0, stream>>>(p);
+  fp8_qpn8_tile_sm75_kernel<kPartials, kSilu, kPerColumn>
+      <<<grid, kThreads, 0, stream>>>(p);
   OnecatStatus status =
       onecat::sm75::check_kernel_launch("fp8_qpn8_tile_sm75_kernel(split)");
   if (status != ONECAT_OK) return status;
@@ -321,9 +343,15 @@ OnecatStatus launch_tile(const TileKernelArgs& p, const dim3& grid,
 }  // namespace
 
 bool fp8_qpn8_tile_takes(const Fp8TileArgs& a, int32_t sms) {
-  if (!fp8_qpn8_tile_serves(a.m, a.n_out, a.fuse_silu_mul, a.k)) return false;
-  const bool shape_ok = (a.k % 64) == 0 && a.block_n >= 8 && (a.block_n % 8) == 0 &&
-                        a.block_k >= 64 && (a.block_k & (a.block_k - 1)) == 0;
+  if (!fp8_qpn8_tile_serves(a.m, a.n_out, a.fuse_silu_mul, a.k, a.block_n)) {
+    return false;
+  }
+  // A scale covers whole groups of 8 columns or divides one; along K it covers
+  // a power of two of 64-K steps or the whole row.
+  const bool shape_ok =
+      (a.k % 64) == 0 && a.block_n > 0 &&
+      (a.block_n % 8 == 0 || 8 % a.block_n == 0) && a.block_k >= 64 &&
+      ((a.block_k & (a.block_k - 1)) == 0 || a.block_k >= a.k);
   const bool aligned =
       (reinterpret_cast<uintptr_t>(a.input) & 15u) == 0u &&
       (reinterpret_cast<uintptr_t>(a.codes) & 15u) == 0u;
@@ -374,9 +402,11 @@ OnecatStatus launch_fp8_qpn8_tile_sm75(const Fp8TileArgs& a, int32_t sms,
   p.n_out = a.n_out;
   p.k = a.k;
   p.block_n = a.block_n;
-  p.num_kb = (a.k + a.block_k - 1) / a.block_k;
+  // A block_k beyond K is one scale over the whole row.
+  const int32_t scale_k = std::min(a.block_k, a.k);
+  p.num_kb = onecat::sm75::ceil_div(a.k, scale_k);
   int32_t shift = 0;
-  while ((64 << shift) < a.block_k) ++shift;
+  while ((64 << shift) < scale_k) ++shift;
   p.kb_shift = shift;
   const int32_t columns = fp8_qpn8_column_ctas(a.n_out, a.fuse_silu_mul);
   p.split_k =
@@ -385,8 +415,12 @@ OnecatStatus launch_fp8_qpn8_tile_sm75(const Fp8TileArgs& a, int32_t sms,
       static_cast<unsigned>(columns),
       static_cast<unsigned>(onecat::sm75::ceil_div(a.m, kFp8TileTokens)),
       static_cast<unsigned>(p.split_k));
-  return a.fuse_silu_mul ? launch_tile<true>(p, grid, stream)
-                         : launch_tile<false>(p, grid, stream);
+  if (a.block_n < 8) {
+    return a.fuse_silu_mul ? launch_tile<true, true>(p, grid, stream)
+                           : launch_tile<false, true>(p, grid, stream);
+  }
+  return a.fuse_silu_mul ? launch_tile<true, false>(p, grid, stream)
+                         : launch_tile<false, false>(p, grid, stream);
 }
 
 }  // namespace onecat::sm75::gemm_detail

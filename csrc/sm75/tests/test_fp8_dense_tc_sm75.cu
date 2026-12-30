@@ -32,6 +32,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <random>
+#include <utility>
 #include <vector>
 
 #define CHECK_OK(expr)                                                  \
@@ -98,6 +99,9 @@ struct Problem {
     std::mt19937 rng(seed), rng_x(seed + 1);
     std::uniform_real_distribution<float> ux(-0.5f, 0.5f);
     std::uniform_real_distribution<float> us(0.5f / 64, 1.5f / 64);
+    // Scales of single rows or pairs differ by up to 2^6, so that a column
+    // read with its neighbour's scale is far off.
+    std::uniform_int_distribution<int> octave(-3, 3);
     x.resize(static_cast<size_t>(m) * k);
     for (half& v : x) v = __float2half(ux(rng_x));
     w.resize(static_cast<size_t>(n) * k);
@@ -107,7 +111,10 @@ struct Problem {
     }
     const int cols = (k + bk - 1) / bk;
     s.resize(static_cast<size_t>((n + bn - 1) / bn) * cols);
-    for (float& v : s) v = us(rng);
+    for (float& v : s) {
+      v = us(rng);
+      if (bn < 8) v = std::ldexp(v, octave(rng));
+    }
     y.assign(static_cast<size_t>(m) * n, 0.0);
     std::vector<double> row(k);
     std::vector<float> xf(x.size());
@@ -565,23 +572,6 @@ void rule_cases() {
   check(tile::fp8_qpn8_tile_takes(a, 72), "base");
   check(!takes([](auto& b) { b.m = 16; }), "m 16");
   check(takes([](auto& b) { b.m = 17; }), "m 17");
-  check(takes([](auto& b) { b.m = 192; }), "three rows at long k");
-  check(!takes([](auto& b) { b.m = 193; }), "four rows below their k");
-  check(takes([](auto& b) {
-          b.m = 193;
-          b.k = 4608;
-        }),
-        "four rows at their k");
-  check(!takes([](auto& b) {
-          b.m = 256;
-          b.k = 4544;
-        }),
-        "m 256 below the four-row k");
-  check(takes([](auto& b) {
-          b.m = 256;
-          b.k = 4608;
-        }),
-        "m 256");
   check(!takes([](auto& b) {
           b.m = 257;
           b.k = 8192;
@@ -590,37 +580,112 @@ void rule_cases() {
   check(takes([](auto& b) { b.k = 1024; }), "k at the first");
   check(!takes([](auto& b) { b.k = 960; }), "k below the first");
   check(!takes([](auto& b) { b.k = 2080; }), "k not 64");
-  check(takes([](auto& b) {
-          b.m = 112;
-          b.k = 1024;
-        }),
-        "plain up to 112 tokens at the first k");
-  check(!takes([](auto& b) {
-          b.m = 113;
-          b.k = 1024;
-        }),
-        "plain above 112 tokens at the first k");
-  check(takes([](auto& b) {
-          b.m = 128;
-          b.k = 1088;
-        }),
-        "plain full rows at their k");
-  check(tile::fp8_qpn8_tile_serves(128, 4096, true, 1024),
-        "fused full rows at the first k");
-  check(!takes([](auto& b) {
-          b.m = 129;
-          b.k = 4032;
-        }),
-        "long k from 129 tokens");
+  // Each bound of the first width and the first K, on both sides.
   const auto plain = [](auto& b, int n) { b.n_out = b.widths[0] = n; };
-  check(!takes([&](auto& b) { plain(b, 2552); }), "narrow plain");
-  check(takes([&](auto& b) { plain(b, 2560); }), "plain at the first n");
-  check(tile::fp8_qpn8_tile_serves(64, 256, true, 4096), "fused first n");
-  check(!tile::fp8_qpn8_tile_serves(64, 248, true, 4096), "fused narrow");
-  check(tile::fp8_qpn8_tile_serves(64, 4096, true, 1024), "fused short k");
-  check(!tile::fp8_qpn8_tile_serves(64, 4096, true, 960), "fused below k");
-  check(!tile::fp8_qpn8_tile_serves(129, 4096, true, 4032),
-        "fused long k from 129 tokens");
+  const auto at = [&](int m, int n, int k) {
+    return takes([&](auto& b) {
+      b.m = m;
+      b.k = k;
+      plain(b, n);
+    });
+  };
+  check(at(32, 64, 1024) && !at(32, 56, 1024), "half a row from 64 columns");
+  check(at(33, 256, 1536) && !at(33, 248, 1536), "from 256 columns");
+  check(at(64, 2048, 1024), "one row at the first k");
+  check(at(33, 320, 1024) && !at(33, 312, 1472) && at(33, 312, 1536) &&
+            at(32, 312, 1024),
+        "one row, short k from 320 columns");
+  check(at(48, 1016, 1024) && !at(49, 1016, 1984) && at(49, 1016, 2048) &&
+            at(49, 1024, 1024),
+        "the last 16 tokens of a row below 1024 columns from K 2048");
+  check(!at(65, 2048, 1024) && at(65, 384, 2048) && !at(65, 376, 8192) &&
+            !at(65, 384, 1984),
+        "two rows, narrow");
+  check(at(112, 504, 2048) && !at(113, 504, 3008) && at(113, 504, 3072) &&
+            at(128, 512, 2048),
+        "two full rows, narrow");
+  check(at(129, 256, 3072) && !at(129, 256, 3008) && !at(192, 2552, 3008),
+        "three rows, narrow");
+  check(at(176, 1544, 3072) && at(177, 1024, 3072) && !at(177, 1032, 8192) &&
+            !at(192, 2552, 8192),
+        "three full rows, narrow up to 1024 columns");
+  check(!at(193, 256, 8192) && !at(193, 1024, 8192) && !at(256, 2552, 8192),
+        "four rows, narrow");
+  check(at(112, 2560, 1024) && !at(113, 2560, 1024) && at(113, 2560, 1088) &&
+            at(128, 8192, 1088) && !at(128, 8192, 1024),
+        "two rows, wide");
+  check(at(144, 3072, 1024) && !at(144, 3064, 1024) && !at(145, 3072, 3008) &&
+            at(145, 3072, 3072),
+        "three rows to 144 tokens, wide");
+  check(at(192, 2560, 3072) && !at(192, 2560, 3008),
+        "three rows, wide");
+  check(at(193, 2560, 4608) && !at(193, 8192, 4544), "four rows, wide");
+  const auto fused = [](int m, int n, int k) {
+    return tile::fp8_qpn8_tile_serves(m, n, true, k, 128);
+  };
+  check(fused(32, 32, 1024) && !fused(32, 24, 1024), "fused half a row");
+  check(fused(33, 128, 1024) && !fused(33, 120, 1024), "fused from 128");
+  check(fused(128, 4096, 1024) && !fused(64, 4096, 960), "fused two rows");
+  check(fused(192, 1024, 1024) && !fused(192, 1032, 1984) &&
+            fused(176, 1032, 2048) && !fused(177, 1032, 3008) &&
+            fused(177, 1032, 3072),
+        "fused three rows");
+  check(fused(177, 2048, 3072) && !fused(177, 2056, 4032) &&
+            fused(177, 2056, 4096) && !fused(192, 8192, 4032),
+        "fused three full rows above 2048 columns");
+  check(fused(176, 2048, 2048) && !fused(161, 2056, 3008) &&
+            fused(161, 2056, 3072) && fused(160, 2056, 2048),
+        "fused upper half of the third row above 2048 columns");
+  check(fused(256, 248, 1024) && !fused(256, 256, 1472) &&
+            fused(256, 256, 1536) && fused(256, 512, 1536) &&
+            !fused(256, 520, 4544) && !fused(256, 1528, 4544) &&
+            fused(256, 1536, 1536) && fused(256, 2048, 1536) &&
+            !fused(256, 2056, 4544) && fused(256, 2056, 4608),
+        "fused four rows");
+  // A scale per weight row.
+  const auto rows = [&](int bn, int bk, int m, int n, int k) {
+    return takes([&](auto& b) {
+      b.block_n = bn;
+      b.block_k = bk;
+      b.m = m;
+      b.k = k;
+      plain(b, n);
+    });
+  };
+  check(rows(1, 4096, 64, 4096, 4096) && rows(2, 128, 64, 4096, 4096) &&
+            rows(4, 128, 64, 4096, 4096),
+        "block_n 1, 2 and 4");
+  check(!rows(3, 128, 64, 4096, 4096) && !rows(12, 128, 64, 4096, 4096),
+        "block_n neither divides nor holds 8 rows");
+  check(rows(1, 8192, 128, 512, 8192) && !rows(1, 8192, 129, 4096, 8192) &&
+            rows(8, 128, 129, 4096, 8192),
+        "a scale per row, plain up to two rows of CTAs");
+  check(tile::fp8_qpn8_tile_serves(160, 4096, true, 4096, 1) &&
+            tile::fp8_qpn8_tile_serves(192, 1024, true, 4096, 1) &&
+            !tile::fp8_qpn8_tile_serves(193, 1024, true, 8192, 1),
+        "a scale per row, fused up to three rows of CTAs");
+  const auto rows_fused = [](int m, int n, int k) {
+    return tile::fp8_qpn8_tile_serves(m, n, true, k, 1);
+  };
+  check(rows_fused(128, 1032, 2048) && rows_fused(129, 1024, 2048) &&
+            !rows_fused(129, 1032, 3008) && rows_fused(129, 1032, 3072) &&
+            !rows_fused(176, 1520, 3008) && rows_fused(176, 1528, 2048),
+        "a scale per row, fused three rows below 1528 columns");
+  check(rows_fused(129, 2048, 2048) && rows_fused(177, 2048, 3072) &&
+            !rows_fused(129, 2056, 8192) && !rows_fused(129, 2560, 8192) &&
+            rows_fused(129, 2568, 2048) && rows_fused(160, 8192, 2048) &&
+            !rows_fused(161, 2568, 8192),
+        "a scale per row, fused three rows above 2048 columns");
+  check(!rows(1, 8192, 64, 248, 8192) && !rows(1, 1024, 32, 64, 1024),
+        "a scale per row from 256 columns");
+  check(!tile::fp8_qpn8_tile_serves(64, 120, true, 4096, 1) &&
+            tile::fp8_qpn8_tile_serves(64, 128, true, 4096, 1),
+        "a scale per row, fused from 128 columns");
+  check(rows(1, 6144, 64, 4096, 6144) && !rows(1, 6144, 64, 4096, 8192),
+        "block_k no power of two only as the whole K");
+  check(rows(128, INT32_MAX, 64, 4096, 4096), "block_k beyond K");
+  check(tile::fp8_qpn8_tile_split(17, 2, false, 4096, 72) > 1,
+        "the narrow per-row cases split K");
   check(!takes([](auto& b) { b.block_k = 32; }), "block_k below a step");
   check(!takes([&](auto& b) { plain(b, 4100); }), "n not 8");
   check(!takes([](auto& b) { b.input += 4; }), "input alignment");
@@ -628,8 +693,6 @@ void rule_cases() {
           b.codes = static_cast<const unsigned char*>(b.codes) + 8;
         }),
         "code alignment");
-  check(!takes([](auto& b) { b.block_n = 4; }), "block_n below 8");
-  check(!takes([](auto& b) { b.block_n = 12; }), "block_n not 8");
   const auto two = [](auto& b, int w0, int w1) {
     b.num_outs = 2;
     b.widths[0] = w0;
@@ -857,6 +920,61 @@ int main() {
     qpn_case(sess, stream, m, {2048, 384, 192}, 1088, 128, false,
              {ws, false, false, false, 128, true});
   }
+
+  // Narrow outputs on the tile: one to four rows of CTAs, plain, several and
+  // fused.
+  for (const auto& [m, n] : {std::pair{17, 64}, std::pair{32, 256},
+                             std::pair{48, 328}, std::pair{128, 512},
+                             std::pair{192, 256}, std::pair{192, 520}}) {
+    const int k = m > 128 ? 3072 : (m > 64 ? 2048 : 1024);
+    qpn_case(sess, stream, m, {n}, k, 128, false);
+    // Without the tile a zero bias: other bytes, so the tile ran.
+    expect_other_bytes(
+        "narrow", qpn_case(sess, stream, m, {n}, k, 128, false, {ws, true}),
+        qpn_case(sess, stream, m, {n}, k, 128, false,
+                 {ws, true, false, true}));
+  }
+  qpn_case(sess, stream, 128, {128, 128, 136}, 3072, 128, false);
+  for (const auto& [m, n] : {std::pair{17, 32}, std::pair{64, 128},
+                             std::pair{128, 192}, std::pair{256, 128}}) {
+    qpn_case(sess, stream, m, {n}, 1024, 128, true);
+  }
+  // Wide outputs below the former first K of their row count.
+  qpn_case(sess, stream, 144, {3072}, 1024, 128, false);
+  qpn_case(sess, stream, 192, {2560}, 3072, 128, false);
+  qpn_case(sess, stream, 192, {512}, 1024, 128, true);
+  qpn_case(sess, stream, 256, {512}, 1536, 128, true);
+  // A scale per weight row, pair or four rows, over the whole K (also no power
+  // of two) and per 128 of K; column counts that are no multiple of 128, and
+  // the gate and up rows of a fused weight.
+  for (const int bn : {1, 2, 4}) {
+    const Call plain_call{ws, true, false, false, bn};
+    const Call linear{ws, false, false, false, bn};
+    for (const int k : {2496, 4096}) {
+      for (const int bk : {k, 128}) {
+        // Plain up to two rows of CTAs: one row, then two.
+        for (const int m : {17, 65, 96}) {
+          const int n = m > 64 ? 392 : 264;
+          qpn_case(sess, stream, m, {n}, k, bk, false, plain_call);
+          qpn_case(sess, stream, m, {n - 24, 16, 8}, k, bk, false, linear);
+        }
+        for (const int m : {17, 65, 192}) {
+          qpn_case(sess, stream, m, {200}, k, bk, true, linear);
+        }
+      }
+      // Without the tile a zero bias: other bytes, so the tile ran.
+      for (const int m : {17, 65, 96}) {
+        expect_other_bytes(
+            "per row",
+            qpn_case(sess, stream, m, {392}, k, k, false, plain_call),
+            qpn_case(sess, stream, m, {392}, k, k, false,
+                     {ws, true, false, true, bn}));
+      }
+    }
+  }
+  // A block_k beyond K.
+  qpn_case(sess, stream, 64, {256}, 2048, (1 << 30) + 64, false,
+           {ws, true, false, false, 1});
 
   onecat_stream_destroy(stream);
   onecat_session_destroy(sess);
