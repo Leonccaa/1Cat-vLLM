@@ -131,6 +131,7 @@ impl Qwen4ExecView<'_> {
                 fc_hidden,
                 pre_fc_norm_embedding,
                 pre_fc_norm_hidden,
+                hidden_norm_groups,
                 per_branch_hidden_norm,
             } => {
                 let emb_in = if !pre_fc_norm_embedding.is_null() {
@@ -170,8 +171,8 @@ impl Qwen4ExecView<'_> {
                             weight: pre_fc_norm_hidden.as_ptr(),
                             output: sc.d_hc_normed.as_mut_ptr(),
                             num_tokens,
-                            hc_count: mtp.hc_count,
-                            hidden_size: h,
+                            hc_count: *hidden_norm_groups,
+                            hidden_size: mtp.seq_hidden_dim / hidden_norm_groups,
                             eps: sh.rms_eps,
                             per_branch_weight: *per_branch_hidden_norm,
                             ..Default::default()

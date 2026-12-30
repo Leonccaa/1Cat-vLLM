@@ -4,7 +4,7 @@
 //
 // Built on shared `blocks::{PagedKvArena, HybridGdnPool, StepDeviceStaging, UnifiedLmHead, VisionBridge, BucketedGraphRunner}`:
 //   - 4-stream mHC Hyper-Connections (`hc.rs`) + 1-hop TP4 HCX NVLink P2P
-//   - Layer-1 PLE Ngram Embedding with RAM-mmappable `ple_ngram_fp8.bin` (`ple.rs`)
+//   - PLE Ngram Embedding with memory-mapped FP8 or GGML rows (`ple.rs`)
 //   - 30 GDN linear-attention layers (`gdn.rs`) + 10 QSA sparse-attention layers (`qsa.rs`)
 //   - 256-choose-8 FP8 block-128 MoE + gated shared expert (`moe.rs`)
 //   - Vocab-parallel `UnifiedLmHead` + QPN4/QPN8 FR-Spec argmax + DFlash2 split verify (`dflash2_*.rs`)
@@ -60,7 +60,7 @@ use tracing::info;
 
 use self::ple_prefetch::{
     PlePrefetchYieldGuard, decode_ple_rows_parallel, decode_ple_rows_serial, decodes_in_parallel,
-    prefetch_ple_row, start_ple_prefetch_if_cold,
+    start_ple_prefetch_if_cold,
 };
 pub use self::ple_prefetch::{
     PleWarmupSnapshot, join_ple_prefetch, ple_warmup_status, start_ple_prefetch_for_pack_dir,

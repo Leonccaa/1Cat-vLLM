@@ -8,22 +8,22 @@ use std::sync::atomic::AtomicI64;
 use anyhow::{Context, Result};
 use onecat_ops::linear as ops_linear;
 use onecat_ops::mem as ops_mem;
-use onecat_ops::mem::decode_fp8_row_lut;
 use onecat_ops::norm_hc as ops_hc;
 use onecat_ops::{
     DeviceMutPtr, DevicePtr, OnecatGemmFp16MultiDesc, OnecatGemmInt8Qpn8Desc, OnecatHcNormDesc,
     OnecatNgramGateDesc, OnecatStream, PinnedRing, Session,
 };
-use onecat_weights::WeightArena;
+use onecat_weights::{SourceDtype, WeightArena};
 use tracing::info;
 
 use crate::LinearWeight;
 
 use super::linear::{linear_forward_fast, pack_m8_concat};
 use super::ple_lock::{lock_table_when_warm, open_shared_table};
+use super::ple_prefetch::PleRowDecoder;
 use super::shared::Qwen4ExecView;
 use super::types::{PleScratch, PleShared, PleTable};
-use super::{PlePrefetchYieldGuard, prefetch_ple_row, start_ple_prefetch_if_cold};
+use super::{PlePrefetchYieldGuard, decode_ple_rows_serial, start_ple_prefetch_if_cold};
 
 // ============================================================================
 // Exact OCP FP8 E4M3FN -> IEEE FP16 Conversion for Precomputed PLE LUT
@@ -56,26 +56,48 @@ pub(super) fn init_ple_state(
     total_gdn_slots: usize,
     stream: OnecatStream,
 ) -> Result<Option<(Arc<PleShared>, PleScratch)>> {
-    // Dynamic PLE discovery across all layers (RAM-mmappable ple_ngram_fp8.bin -> zero VRAM!)
     let mut found_meta = None;
     for li in 0..num_layers.max(2) {
         if let Some(m) = arena.get_opt(&format!("layers.{li}.ple.meta_i64")) {
-            found_meta = Some(m);
+            found_meta = Some((li, m));
             break;
         }
     }
-    let Some((meta_t, meta_ptr)) = found_meta else {
+    let Some((ple_layer_idx, (meta_t, meta_ptr))) = found_meta else {
         return Ok(None);
     };
+    anyhow::ensure!(
+        matches!(meta_t.shape.as_slice(), [4..=10]) && meta_t.nbytes == meta_t.shape[0] as u64 * 8,
+        "invalid PLE metadata size"
+    );
     let meta_vals: Vec<i64> = ops_mem::read_device_vec(
         DevicePtr::from_raw(meta_ptr),
         meta_t.shape[0] as usize,
         stream,
     )?;
-    let ple_layer_idx = meta_vals[0] as usize;
-    let ple_num_rows = meta_vals[1] as usize;
-    let ple_row_dim = meta_vals[2] as usize;
+    anyhow::ensure!(
+        meta_vals[0] == ple_layer_idx as i64 && ple_layer_idx < num_layers,
+        "invalid PLE layer index"
+    );
+    let ple_num_rows = usize::try_from(meta_vals[1])?;
+    let ple_row_dim = usize::try_from(meta_vals[2])?;
     let eos_token_id = meta_vals[3];
+    anyhow::ensure!(
+        ple_num_rows > 0 && ple_row_dim.checked_mul(16) == Some(hidden_size as usize),
+        "invalid PLE table shape"
+    );
+    let ggml = meta_vals
+        .get(9)
+        .map(|&id| {
+            SourceDtype::from_ggml_id(u32::try_from(id)?)
+                .filter(|dt| dt.is_quantized())
+                .context("invalid PLE GGML type")
+        })
+        .transpose()?;
+    let row_bytes = match ggml {
+        Some(dtype) => dtype.row_bytes(ple_row_dim)?,
+        None => ple_row_dim,
+    };
 
     let (_, mult_ptr) = arena.get(&format!("layers.{ple_layer_idx}.ple.layer_multipliers"))?;
     let (_, offs_ptr) = arena.get(&format!("layers.{ple_layer_idx}.ple.ngram_heads_offsets"))?;
@@ -89,6 +111,12 @@ pub(super) fn init_ple_state(
     let mult_v: Vec<i64> = ops_mem::read_device_vec(DevicePtr::from_raw(mult_ptr), 3, stream)?;
     let offs_v: Vec<i64> = ops_mem::read_device_vec(DevicePtr::from_raw(offs_ptr), 16, stream)?;
     let vsiz_v: Vec<i64> = ops_mem::read_device_vec(DevicePtr::from_raw(vsiz_ptr), 16, stream)?;
+    for (&off, &size) in offs_v.iter().zip(&vsiz_v) {
+        anyhow::ensure!(
+            off >= 0 && size > 0 && off.checked_add(size).is_some_and(|end| end <= meta_vals[1]),
+            "invalid PLE head range"
+        );
+    }
     let ws_v: Vec<f32> = ops_mem::read_device_vec(DevicePtr::from_raw(ws_ptr), 1, stream)?;
     let path_bytes: Vec<u8> = ops_mem::read_device_vec(
         DevicePtr::from_raw(path_ptr),
@@ -101,10 +129,10 @@ pub(super) fn init_ple_state(
         arena.pack_dir(),
         &path_str,
         ple_num_rows,
-        ple_row_dim,
+        row_bytes,
     )?;
     let expected_bytes = ple_num_rows
-        .checked_mul(ple_row_dim)
+        .checked_mul(row_bytes)
         .filter(|&n| n > 0)
         .ok_or_else(|| anyhow::anyhow!("invalid PLE table shape {ple_num_rows}x{ple_row_dim}"))?;
     let mmap = open_shared_table(&table_path).with_context(|| {
@@ -153,7 +181,8 @@ pub(super) fn init_ple_state(
             row_dim = ple_row_dim,
             weight_scale = ws_v[0],
             table = %table_path.display(),
-            "mapped RAM-resident PLE FP8 ngram table (0 VRAM)"
+            dtype = ggml.map_or("FP8", SourceDtype::as_str),
+            "mapped RAM-resident PLE ngram table (0 VRAM)"
         );
     }
 
@@ -205,7 +234,11 @@ pub(super) fn init_ple_state(
             multipliers,
             head_offsets,
             head_vocab_sizes,
-            fp8_lut: build_ple_fp8_to_fp16_lut(ws_v[0]),
+            decoder: PleRowDecoder {
+                row_bytes,
+                ggml,
+                fp8_lut: build_ple_fp8_to_fp16_lut(ws_v[0]),
+            },
         },
         ngram_ctx,
     });
@@ -226,29 +259,36 @@ impl PleTable {
         let mixed2 =
             current.wrapping_mul(self.multipliers[0]) ^ prev1.wrapping_mul(self.multipliers[1]);
         let mixed3 = mixed2 ^ p2.wrapping_mul(self.multipliers[2]);
-        let row_dim = self.row_dim;
         let max_rows = self.num_rows;
         for (h, offset) in out_offs.iter_mut().take(16).enumerate() {
             let mixed = if h < 8 { mixed2 } else { mixed3 };
-            let row = (mixed.rem_euclid(self.head_vocab_sizes[h]) + self.head_offsets[h]) as usize;
-            *offset = row.min(max_rows - 1) * row_dim;
+            let idx = if self.decoder.ggml.is_some() {
+                (mixed as u64 % self.head_vocab_sizes[h] as u64) as i64
+            } else {
+                mixed.rem_euclid(self.head_vocab_sizes[h])
+            };
+            let row = (idx + self.head_offsets[h]) as usize;
+            *offset = row.min(max_rows - 1) * self.decoder.row_bytes;
         }
     }
 
     #[inline]
-    fn fill_token_embedding_into(&self, dst: &mut [u16], current: i64, prev1: i64, prev2: i64) {
-        let table = self.mmap.as_slice();
-        let row_dim = self.row_dim;
+    fn fill_token_embedding_into(
+        &self,
+        dst: &mut [u16],
+        current: i64,
+        prev1: i64,
+        prev2: i64,
+    ) -> Result<()> {
         let mut row_offs = [0usize; 16];
         self.compute_token_row_offs(current, prev1, prev2, &mut row_offs);
-        for &off in &row_offs {
-            prefetch_ple_row(table, off, row_dim);
-        }
-        for (h, &off) in row_offs.iter().enumerate() {
-            let src = &table[off..off + row_dim];
-            let out_slice = &mut dst[h * row_dim..(h + 1) * row_dim];
-            decode_fp8_row_lut(src, out_slice, &self.fp8_lut);
-        }
+        decode_ple_rows_serial(
+            self.mmap.as_slice(),
+            &row_offs,
+            self.row_dim,
+            &self.decoder,
+            dst,
+        )
     }
 }
 
@@ -332,7 +372,7 @@ impl PleShared {
                         cur,
                         ctx[1],
                         ctx[0],
-                    );
+                    )?;
                     anchor_ctx[s] = [ctx[1], cur];
                 }
                 for (s, &ctx) in anchor_ctx.iter().enumerate().take(actual_b) {
@@ -347,7 +387,7 @@ impl PleShared {
                             0,
                             ctx[1],
                             ctx[0],
-                        );
+                        )?;
                         ctx = [ctx[1], 0];
                         self.set_ctx(out_state_slots[tok], ctx);
                     }
@@ -370,34 +410,15 @@ impl PleShared {
                     }
                 }
 
-                let table = self.table.mmap.as_slice();
-                let total_rows = draft_tokens * 16;
-                const PREFETCH_AHEAD: usize = 16;
-                for &off in scratch.row_offs.iter().take(total_rows.min(PREFETCH_AHEAD)) {
-                    prefetch_ple_row(table, off, row_dim);
-                }
-                let mut idx = 0usize;
                 for s in 0..actual_b {
-                    for j in 0..k {
-                        let tok_base = (s * k1 + 1 + j) * 16;
-                        for h in 0..16usize {
-                            if idx + PREFETCH_AHEAD < total_rows {
-                                prefetch_ple_row(
-                                    table,
-                                    scratch.row_offs[idx + PREFETCH_AHEAD],
-                                    row_dim,
-                                );
-                            }
-                            let off = scratch.row_offs[idx];
-                            let dst_off = (tok_base + h) * row_dim;
-                            decode_fp8_row_lut(
-                                &table[off..off + row_dim],
-                                &mut h_buf[dst_off..dst_off + row_dim],
-                                &self.table.fp8_lut,
-                            );
-                            idx += 1;
-                        }
-                    }
+                    // Each sequence starts with an anchor already decoded above.
+                    decode_ple_rows_serial(
+                        self.table.mmap.as_slice(),
+                        &scratch.row_offs[s * k * 16..(s + 1) * k * 16],
+                        row_dim,
+                        &self.table.decoder,
+                        &mut h_buf[(s * k1 + 1) * emb_dim..(s + 1) * k1 * emb_dim],
+                    )?;
                 }
             } else {
                 let draft_ids = wait_for_draft_ids()?;
@@ -417,7 +438,7 @@ impl PleShared {
                             cur,
                             ctx[1],
                             ctx[0],
-                        );
+                        )?;
                         ctx = [ctx[1], cur];
                         self.set_ctx(out_state_slots[tok], ctx);
                     }
@@ -461,7 +482,7 @@ impl PleShared {
                     cur,
                     ctx[1],
                     ctx[0],
-                );
+                )?;
                 self.set_ctx(slot, [ctx[1], cur]);
             }
             for i in actual_b..bucket_size {
@@ -709,7 +730,11 @@ mod tests {
             multipliers: [1_000_003, 1_000_033, 1_000_037],
             head_offsets: std::array::from_fn(|h| (h as i64) * 32),
             head_vocab_sizes: [32i64; 16],
-            fp8_lut: build_ple_fp8_to_fp16_lut(0.5),
+            decoder: PleRowDecoder {
+                row_bytes: row_dim,
+                ggml: None,
+                fp8_lut: build_ple_fp8_to_fp16_lut(0.5),
+            },
         };
         let (emb_dim, qsl) = (16 * row_dim, [0usize, 36, 548, n]);
         let (mut row_offs, mut direct) = (vec![0usize; n * 16], vec![0u16; n * emb_dim]);
@@ -721,14 +746,16 @@ mod tests {
                 let out = &mut row_offs[tok * 16..(tok + 1) * 16];
                 table.compute_token_row_offs(cur, ctx[1], ctx[0], out);
                 let dst = &mut direct[tok * emb_dim..(tok + 1) * emb_dim];
-                table.fill_token_embedding_into(dst, cur, ctx[1], ctx[0]);
+                table
+                    .fill_token_embedding_into(dst, cur, ctx[1], ctx[0])
+                    .unwrap();
                 ctx = [ctx[1], cur];
             }
         }
         let (mut serial, mut par) = (vec![0u16; n * emb_dim], vec![0u16; n * emb_dim]);
         let raw = table.mmap.as_slice();
-        decode_ple_rows_serial(raw, &row_offs, row_dim, &table.fp8_lut, &mut serial);
-        decode_ple_rows_parallel(raw, &row_offs, row_dim, &table.fp8_lut, &mut par, n);
+        decode_ple_rows_serial(raw, &row_offs, row_dim, &table.decoder, &mut serial).unwrap();
+        decode_ple_rows_parallel(raw, &row_offs, row_dim, &table.decoder, &mut par).unwrap();
         assert!(par.iter().any(|&v| v != 0));
         assert_eq!(par, serial);
         assert_eq!(par, direct);

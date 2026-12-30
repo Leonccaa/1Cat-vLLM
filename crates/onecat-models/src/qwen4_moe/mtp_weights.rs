@@ -62,6 +62,7 @@ pub(super) enum Qwen4MtpInputProj {
         fc_hidden: LinearWeight,
         pre_fc_norm_embedding: DevicePtr,
         pre_fc_norm_hidden: DevicePtr,
+        hidden_norm_groups: i32,
         per_branch_hidden_norm: bool,
     },
     /// Standard Qwen3.5/3.6-MoE single-stream MTP projection:
@@ -296,20 +297,30 @@ pub(super) fn init_mtp_state(
         let pre_fc_norm_embedding = arena
             .get_opt("mtp.pre_fc_norm_embedding.weight")
             .map_or(DevicePtr::null(), |(_, p)| DevicePtr::from_raw(p));
-        let (pre_fc_norm_hidden, per_branch_hidden_norm) =
-            match arena.get_opt("mtp.pre_fc_norm_hidden.weight") {
-                Some((meta, p)) => {
-                    let per_branch =
-                        meta.shape.first().copied().unwrap_or(0) == (seq_hidden_dim as i64);
-                    (DevicePtr::from_raw(p), per_branch)
+        // GGUF NextN normalizes the flattened residual before splitting it into HC streams.
+        let (pre_fc_norm_hidden, hidden_norm_groups, per_branch_hidden_norm) =
+            if let Some((meta, p)) = arena.get_opt("mtp.nextn.hnorm.weight") {
+                anyhow::ensure!(
+                    meta.shape == [seq_hidden_dim as i64],
+                    "invalid NextN hnorm width"
+                );
+                (DevicePtr::from_raw(p), 1, false)
+            } else {
+                match arena.get_opt("mtp.pre_fc_norm_hidden.weight") {
+                    Some((meta, p)) => {
+                        let per_branch =
+                            meta.shape.first().copied().unwrap_or(0) == (seq_hidden_dim as i64);
+                        (DevicePtr::from_raw(p), hc_count, per_branch)
+                    }
+                    None => (DevicePtr::null(), hc_count, false),
                 }
-                None => (DevicePtr::null(), false),
             };
         Qwen4MtpInputProj::FlashNextHc {
             fc_embedding,
             fc_hidden,
             pre_fc_norm_embedding,
             pre_fc_norm_hidden,
+            hidden_norm_groups,
             per_branch_hidden_norm,
         }
     } else {

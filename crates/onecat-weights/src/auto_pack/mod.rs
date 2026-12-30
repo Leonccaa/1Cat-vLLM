@@ -146,7 +146,10 @@ pub fn resolve_or_prepare_pack_dir_with_options(
         Some(r) => PackCache::new(r),
         None => PackCache::default_location(),
     };
-    let canonical_model = fs::canonicalize(model_path).unwrap_or_else(|_| model_path.to_path_buf());
+    let mut key_model = model_path.to_path_buf();
+    if fmt != SourceFormat::Gguf {
+        key_model = fs::canonicalize(model_path).unwrap_or_else(|_| model_path.to_path_buf());
+    }
     let cfg_dir = if model_path.is_file() {
         model_path.parent().unwrap_or_else(|| Path::new("."))
     } else {
@@ -155,11 +158,11 @@ pub fn resolve_or_prepare_pack_dir_with_options(
     let base_tag = match fmt {
         SourceFormat::Safetensors if detect_wna16_config(cfg_dir)?.is_some() => "auto_v21_wna16",
         SourceFormat::Safetensors => "auto_v2_st",
-        SourceFormat::Gguf => "auto_v22_gguf",
+        SourceFormat::Gguf => "auto_v23_gguf",
         SourceFormat::Onecw => unreachable!(),
     };
     let key = PackCacheKey {
-        model_path: canonical_model,
+        model_path: key_model,
         tp_size: u32::try_from(tp_size)?,
         pp_size: u32::try_from(pp_size)?,
         pp_stage: u32::try_from(pp_stage)?,

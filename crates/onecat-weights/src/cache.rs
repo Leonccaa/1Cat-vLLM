@@ -164,6 +164,14 @@ fn hash_single_file(path: &Path, h: &mut Fnv1a128) -> Result<()> {
         .file_name()
         .map(|s| s.to_string_lossy().into_owned())
         .unwrap_or_default();
+    // The PLE table can occupy a separate shard without changing the first shard at all.
+    if crate::gguf::parse_gguf_shard_name(&name).is_some() {
+        for shard in crate::gguf::resolve_gguf_paths(path)? {
+            let file = shard.file_name().context("missing GGUF shard name")?;
+            hash_file_stat(&file.to_string_lossy(), &shard, h)?;
+        }
+        return Ok(());
+    }
     hash_file_stat(&name, path, h)?;
     if !name
         .to_ascii_lowercase()
@@ -417,6 +425,16 @@ pub(crate) fn available_disk_bytes(_path: &Path) -> Option<u64> {
 
 fn estimate_source_weight_bytes(model_path: &Path) -> u64 {
     if model_path.is_file() {
+        if model_path
+            .extension()
+            .is_some_and(|s| s.eq_ignore_ascii_case("gguf"))
+            && let Ok(shards) = crate::gguf::resolve_gguf_paths(model_path)
+        {
+            return shards
+                .iter()
+                .filter_map(|p| fs::metadata(p).ok())
+                .fold(0u64, |total, m| total.saturating_add(m.len()));
+        }
         return fs::metadata(model_path).map_or(0, |m| m.len());
     }
     let mut total = 0u64;
@@ -553,6 +571,56 @@ mod tests {
             .set_len(ONECW_DATA_ALIGN)
             .unwrap();
         assert!(check().unwrap_err().to_string().contains("truncated"));
+    }
+
+    #[test]
+    fn gguf_shard_one_cache_key_tracks_ple_shard() {
+        let tmp = TempRoot::new("gguf_ple");
+        let real = tmp.0.join("real");
+        fs::create_dir(&real).unwrap();
+        let target = real.join("test-00001-of-00002.gguf");
+        fs::write(&target, b"model").unwrap();
+        fs::write(real.join("test-00002-of-00002.gguf"), b"wrong ple").unwrap();
+        let model = tmp.0.join("test-00001-of-00002.gguf");
+        std::os::unix::fs::symlink(&target, &model).unwrap();
+        let table = tmp.0.join("test-00002-of-00002.gguf");
+        fs::write(&table, b"ple").unwrap();
+        let key = PackCacheKey {
+            model_path: model.clone(),
+            tp_size: 1,
+            pp_size: 1,
+            pp_stage: 0,
+            quant_tag: "auto_v23_gguf".into(),
+            format_version: ONECW_VERSION,
+        };
+        let old = key.fingerprint().unwrap();
+        assert_eq!(estimate_source_weight_bytes(&model), 8);
+        fs::write(&table, b"new ple").unwrap();
+        assert_ne!(old, key.fingerprint().unwrap());
+
+        let cache_dir = tmp.0.join("packs");
+        let pack = cache_dir.join(key.fingerprint_hex().unwrap());
+        fs::create_dir_all(&pack).unwrap();
+        write_dummy_1cw(&pack.join("rank0.1cw"), 0, 1, 1);
+        fs::write(pack.join("config.json"), "{}").unwrap();
+        fs::write(
+            pack.join("pack_meta.json"),
+            serde_json::json!({
+                "source_format": "gguf",
+                "gguf_tokenizer_schema": crate::gguf_pack::GGUF_TOKENIZER_SCHEMA_VERSION,
+                "has_ple": false
+            })
+            .to_string(),
+        )
+        .unwrap();
+        assert_eq!(
+            crate::auto_pack::resolve_or_prepare_pack_dir(&model, None, Some(&cache_dir), 1, 1, 0)
+                .unwrap(),
+            pack
+        );
+
+        fs::remove_file(table).unwrap();
+        assert!(key.fingerprint().is_err());
     }
 
     #[test]

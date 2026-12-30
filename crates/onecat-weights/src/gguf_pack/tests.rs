@@ -567,3 +567,6 @@ fn multi_shard_gguf_opens_by_dir_and_shard1_and_packs_moe_gdn_hc() {
 
 #[path = "qwen35_tests.rs"]
 mod qwen35;
+
+#[path = "qwen4_tests.rs"]
+mod qwen4_tests;

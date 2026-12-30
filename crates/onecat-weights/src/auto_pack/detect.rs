@@ -9,7 +9,7 @@ use anyhow::{Context, Result, bail};
 use serde_json::Value;
 use tracing::info;
 
-use crate::gguf_pack::is_gguf_pack_tokenizer_current;
+use crate::gguf_pack::has_current_tokenizer_schema;
 use crate::hf_linear::has_linear;
 use crate::pack_dsv41::{
     DsparkPackOptions, Dsv41PackOptions, pack_deepseek_v41_dspark, pack_deepseek_v41_stage,
@@ -430,17 +430,53 @@ pub(super) fn dispatch_specialized_family(
     Ok(None)
 }
 
-/// Whether a cached pack can be used as it is: a GGUF pack needs its config and a current tokenizer, and a pack that
-/// left out a vision tower the packer now packs is a miss while vision is on.
+/// GGUF packs may depend on a separate, memory-mapped PLE table in addition to the rank files.
 pub(super) fn is_reusable(hit: &Path, fmt: SourceFormat) -> bool {
-    if fmt == SourceFormat::Gguf
-        && !(hit.join("config.json").is_file() && is_gguf_pack_tokenizer_current(hit))
-    {
-        return false;
+    if fmt == SourceFormat::Gguf {
+        let Some(meta) = fs::read(hit.join("pack_meta.json"))
+            .ok()
+            .and_then(|raw| serde_json::from_slice::<Value>(&raw).ok())
+        else {
+            return false;
+        };
+        if !hit.join("config.json").is_file() || !has_current_tokenizer_schema(&meta) {
+            return false;
+        }
+        if meta["has_ple"] == true
+            && (!hit.join("ple_meta.json").is_file()
+                || meta["ple_bytes"]
+                    .as_u64()
+                    .is_none_or(|n| n == 0 || crate::preflight::detect_ple_file_bytes(hit) != n))
+        {
+            return false;
+        }
     }
     let stale = crate::loader_vision::pack_needs_vision_repack(hit);
     if stale {
         info!(pack_dir = %hit.display(), "cached pack has no vision tower (packed before vision was packed); packing again with it");
     }
     !stale
+}
+
+#[cfg(test)]
+#[test]
+fn gguf_ple_cache_hit_requires_the_complete_table() {
+    let dir = std::env::temp_dir().join(format!("onecat_ple_hit_{}", std::process::id()));
+    fs::create_dir(&dir).unwrap();
+    fs::write(dir.join("config.json"), "{}").unwrap();
+    fs::write(dir.join("pack_meta.json"), serde_json::json!({
+        "source_format": "gguf", "gguf_tokenizer_schema": crate::gguf_pack::GGUF_TOKENIZER_SCHEMA_VERSION,
+        "has_ple": true, "ple_bytes": 72
+    }).to_string()).unwrap();
+    fs::write(
+        dir.join("ple_meta.json"),
+        r#"{"table_file":"ple_ngram_gguf.bin"}"#,
+    )
+    .unwrap();
+    assert!(!is_reusable(&dir, SourceFormat::Gguf));
+    fs::write(dir.join("ple_ngram_gguf.bin"), [0; 71]).unwrap();
+    assert!(!is_reusable(&dir, SourceFormat::Gguf));
+    fs::write(dir.join("ple_ngram_gguf.bin"), [0; 72]).unwrap();
+    assert!(is_reusable(&dir, SourceFormat::Gguf));
+    fs::remove_dir_all(dir).unwrap();
 }

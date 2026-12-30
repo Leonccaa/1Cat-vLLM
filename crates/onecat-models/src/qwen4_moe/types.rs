@@ -52,7 +52,7 @@ pub(super) struct PleTable {
     pub(super) multipliers: [i64; 3],
     pub(super) head_offsets: [i64; 16],
     pub(super) head_vocab_sizes: [i64; 16],
-    pub(super) fp8_lut: [u16; 256],
+    pub(super) decoder: super::ple_prefetch::PleRowDecoder,
 }
 
 /// Shared read-only + disjoint-slot PLE state (`Send + Sync`, shared via `Arc<PleShared>`
