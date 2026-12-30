@@ -4,6 +4,7 @@
 
 use super::tests::{TmpGuard, bf16, f32b, write_st};
 use super::*;
+use crate::auto_pack::{HfPackOptions, pack_hf_safetensors_with_options};
 use crate::gguf_dequant::f16_to_f32;
 use crate::hf_attn::emit_fused_full_attn_qkv;
 use crate::hf_linear::{RankCtx, ShardMode, emit_sharded_linear};
@@ -181,6 +182,48 @@ fn pack_qwen4_optional_tp_sharded_embed_tokens_splits_rows_cleanly() {
     assert_eq!(t1.shape, vec![16, 16]);
     assert_eq!(t0.nbytes, 16 * 16 * 2);
     assert!(sh0.manifest().arena_bytes < rep0.manifest().arena_bytes);
+
+    let o_auto = tmp.0.join("out_auto");
+    pack_hf_safetensors_with_options(
+        &mdir,
+        &o_auto,
+        &HfPackOptions {
+            tp_size: 2,
+            shard_embed_tokens: true,
+            ..HfPackOptions::default()
+        },
+    )
+    .unwrap();
+    let auto0 = OnecwFile::open(&o_auto.join("rank0.1cw")).unwrap();
+    let ta0 = find_emb(&auto0);
+    assert_eq!(ta0.shape, vec![16, 16]);
+    assert!(!ta0.replicated);
+
+    let unsup_dir = tmp.0.join("llama_unsup");
+    fs::create_dir_all(&unsup_dir).unwrap();
+    fs::write(
+        unsup_dir.join("config.json"),
+        serde_json::to_vec(&json!({
+            "architectures": ["LlamaForCausalLM"],
+            "model_type": "llama",
+            "hidden_size": 16, "vocab_size": 32, "num_hidden_layers": 1,
+            "num_attention_heads": 2, "num_key_value_heads": 2
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    let err = pack_hf_safetensors_with_options(
+        &unsup_dir,
+        &tmp.0.join("out_unsup"),
+        &HfPackOptions {
+            tp_size: 2,
+            shard_embed_tokens: true,
+            ..HfPackOptions::default()
+        },
+    )
+    .unwrap_err()
+    .to_string();
+    assert!(err.contains("--shard-embed"), "unexpected error: {err}");
 }
 
 #[test]

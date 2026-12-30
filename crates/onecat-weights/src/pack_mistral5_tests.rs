@@ -659,17 +659,21 @@ fn mistral5_nvfp4_repack_skip_mtp_shard_embed_and_normalized_config() {
         vec![4, 32, 4]
     );
 
-    // 2. Auto-detect normalized config.json (no params.json) via pack_hf_safetensors_with_options.
+    // 2. Auto-detect normalized config.json (no params.json) + shard_embed_tokens via HfPackOptions.
     let mdir_norm = tmp.0.join("NemoChonk-NormCfg");
     build_synthetic_mistral5(&mdir_norm, false, true);
     let out_norm = tmp.0.join("pack_norm_tp2");
     let norm_opts = HfPackOptions {
         tp_size: 2,
+        shard_embed_tokens: true,
         ..HfPackOptions::default()
     };
     let sum_norm = pack_hf_safetensors_with_options(&mdir_norm, &out_norm, &norm_opts).unwrap();
     assert_eq!(sum_norm.model_arch, "Mistral5ForCausalLM");
     assert!(sum_norm.has_mtp);
+    let f0_norm = OnecwFile::open(&out_norm.join("rank0.1cw")).unwrap();
+    assert!(!f0_norm.tensor("embed_tokens.weight").unwrap().replicated);
+    assert_eq!(shape_of(&f0_norm, "embed_tokens.weight"), vec![8, 64]);
 }
 
 #[test]

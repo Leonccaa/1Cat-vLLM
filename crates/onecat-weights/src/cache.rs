@@ -79,6 +79,7 @@ pub(crate) fn pack_tag(base: &str, opts: &HfPackOptions) -> Result<String> {
     if sources.iter().all(|p| p.is_none())
         && opts.mmproj.is_none()
         && opts.dedup_replicated
+        && !opts.shard_embed_tokens
         && opts.layer_split.is_none()
     {
         // Preserve the original cache identity for ordinary packs without overlays.
@@ -107,6 +108,10 @@ pub(crate) fn pack_tag(base: &str, opts: &HfPackOptions) -> Result<String> {
         h.update(b"mmproj\0");
         h.update_lp(path.as_os_str().as_encoded_bytes());
         hash_source(&path, &mut h)?;
+    }
+    // Hashed only when enabled, so existing overlay packs keep their identity.
+    if opts.shard_embed_tokens {
+        h.update(b"shard_embed\0");
     }
     Ok(format!("{base}_{:032x}", h.0))
 }
@@ -628,6 +633,10 @@ mod tests {
         let tmp = TempRoot::new("overlay");
         let mut opts = HfPackOptions::default();
         let tag = |o: &HfPackOptions| pack_tag("hf", o).unwrap();
+        assert_eq!(tag(&opts), "hf");
+        opts.shard_embed_tokens = true;
+        assert_ne!(tag(&opts), "hf");
+        opts.shard_embed_tokens = false;
         assert_eq!(tag(&opts), "hf");
         opts.dflash2_dir = Some(tmp.0.clone());
         let shard = tmp.0.join("model.safetensors");

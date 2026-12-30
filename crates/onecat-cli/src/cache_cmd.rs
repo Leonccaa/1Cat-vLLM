@@ -23,6 +23,7 @@ pub(crate) struct PackOverlayArgs {
     pub(crate) embed_from: Option<PathBuf>,
     pub(crate) mmproj: Option<PathBuf>,
     pub(crate) prepack_qpn2: bool,
+    pub(crate) shard_embed: bool,
 }
 
 /// Auto-detects tensor-parallel size when `--tp` is omitted:
@@ -139,6 +140,7 @@ pub(crate) fn resolve_model_and_pack(
         mmproj: overlays.mmproj,
         prepack_qpn2: overlays.prepack_qpn2,
         dedup_replicated: true,
+        shard_embed_tokens: overlays.shard_embed,
     };
     let resolved_pack =
         resolve_or_prepare_pack_dir_with_options(model, explicit_pack_dir, cache_dir, &opts)?;
@@ -181,6 +183,7 @@ pub(crate) struct PackCliArgs {
     pub(crate) mmproj: Option<PathBuf>,
     pub(crate) qpn2: bool,
     pub(crate) dedup_replicated: bool,
+    pub(crate) shard_embed: bool,
     pub(crate) refresh_tokenizer: bool,
 }
 
@@ -201,9 +204,10 @@ pub(crate) fn run_pack(args: PackCliArgs) -> Result<()> {
             || args.pp != 1
             || args.pp_stage != 0
             || args.qpn2
+            || args.shard_embed
         {
             bail!(
-                "--refresh-tokenizer only refreshes tokenizer metadata in-place and cannot be combined with weight-packing options (--dflash2-dir, --dspark-dir, --embed-from, --mmproj, --layer-split, --pp, --pp-stage, --qpn2)"
+                "--refresh-tokenizer only refreshes tokenizer metadata in-place and cannot be combined with weight-packing options (--dflash2-dir, --dspark-dir, --embed-from, --mmproj, --layer-split, --pp, --pp-stage, --qpn2, --shard-embed)"
             );
         }
         let profile = refresh_gguf_tokenizer_in_pack(&args.model, &args.out)?;
@@ -228,19 +232,27 @@ pub(crate) fn run_pack(args: PackCliArgs) -> Result<()> {
                 mmproj: args.mmproj,
                 prepack_qpn2: args.qpn2,
                 dedup_replicated: args.dedup_replicated,
+                shard_embed_tokens: args.shard_embed,
             },
         )?,
-        SourceFormat::Gguf => pack_gguf_to_onecw_with_sidecars(
-            &args.model,
-            &args.out,
-            args.tp,
-            args.pp,
-            args.dedup_replicated,
-            GgufPackSidecars {
-                dflash2_dir: args.dflash2_dir.as_deref(),
-                mmproj: args.mmproj.as_deref(),
-            },
-        )?,
+        SourceFormat::Gguf => {
+            if args.shard_embed {
+                bail!(
+                    "--shard-embed is only supported for Mistral 5 and Qwen4-MoE Safetensors models (got gguf)"
+                );
+            }
+            pack_gguf_to_onecw_with_sidecars(
+                &args.model,
+                &args.out,
+                args.tp,
+                args.pp,
+                args.dedup_replicated,
+                GgufPackSidecars {
+                    dflash2_dir: args.dflash2_dir.as_deref(),
+                    mmproj: args.mmproj.as_deref(),
+                },
+            )?
+        }
         SourceFormat::Onecw => {
             bail!(
                 "'{}' is already a .1cw weight pack (no re-packing needed)",
@@ -512,6 +524,7 @@ mod tests {
             mmproj: None,
             qpn2: false,
             dedup_replicated: true,
+            shard_embed: false,
             refresh_tokenizer: true,
         }
     }
