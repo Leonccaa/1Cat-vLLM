@@ -515,7 +515,7 @@ impl Mistral5ExecView<'_> {
             gemm_fp16(
                 sess,
                 norm1,
-                DevicePtr::from_buf(&gdp.wqkv_gate),
+                gdp.wqkv_gate.as_ptr(),
                 DeviceMutPtr::from_buf(&sc.d_qkv_gate),
                 num_tokens,
                 fused_stride,

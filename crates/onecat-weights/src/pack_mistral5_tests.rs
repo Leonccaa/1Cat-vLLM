@@ -156,22 +156,22 @@ fn push_wide_res(items: &mut Vec<StItem>, lp: &str, conn: &str) {
 fn push_gdp_layer(items: &mut Vec<StItem>, lp: &str) {
     push_bf16(items, format!("{lp}.attention_norm.weight"), vec![64], 1.0);
     push_wide_res(items, lp, "attention_connection");
-    for (k, sh) in [
-        ("wq.weight", vec![64, 64]),
-        ("wk.weight", vec![192, 64]),
-        ("wv.weight", vec![96, 64]),
-        ("wo_gate.weight", vec![32, 64]),
-        ("wo.weight", vec![64, 32]),
-        ("w_decay.weight", vec![4, 64]),
-        ("w_beta.weight", vec![12, 64]),
-        ("q_conv1d.weight", vec![64, 4]),
-        ("k_conv1d.weight", vec![192, 1, 4]),
-        ("v_conv1d.weight", vec![96, 4]),
-        ("o_norm.weight", vec![32]),
-        ("decay.A_log", vec![4]),
-        ("decay.dt_bias", vec![4]),
+    for (k, sh, val) in [
+        ("wq.weight", vec![64, 64], 0.25),
+        ("wk.weight", vec![192, 64], 0.5),
+        ("wv.weight", vec![96, 64], 0.75),
+        ("wo_gate.weight", vec![32, 64], 1.0),
+        ("wo.weight", vec![64, 32], 0.25),
+        ("w_decay.weight", vec![4, 64], 1.25),
+        ("w_beta.weight", vec![12, 64], 1.5),
+        ("q_conv1d.weight", vec![64, 4], 0.25),
+        ("k_conv1d.weight", vec![192, 1, 4], 0.25),
+        ("v_conv1d.weight", vec![96, 4], 0.25),
+        ("o_norm.weight", vec![32], 0.25),
+        ("decay.A_log", vec![4], 0.25),
+        ("decay.dt_bias", vec![4], 0.25),
     ] {
-        push_bf16(items, format!("{lp}.attention.{k}"), sh, 0.25);
+        push_bf16(items, format!("{lp}.attention.{k}"), sh, val);
     }
 }
 
@@ -480,17 +480,40 @@ fn mistral5_params_json_auto_detect_mxfp4_tp1_tp2_tp4_and_dedup() {
             f0.tensor("wide_residual_readout.read_logit").unwrap().dtype,
             "fp32"
         );
-        assert_eq!(
-            shape_of(&f0, "layers.0.attention.wk.weight"),
-            vec![192 / tpi, 64]
-        );
+        let expected_gdp_rows = (400 / tp).next_multiple_of(32);
+        let check_fused = |f: &OnecwFile| {
+            let t = f.tensor("layers.0.attention.wqkv_gate.weight").unwrap();
+            assert_eq!((t.dtype.as_str(), t.layout.as_str()), ("fp16", "row_major"));
+            assert_eq!(t.shape, vec![expected_gdp_rows as i64, 64]);
+            for k in ["wq", "wk", "wv", "wo_gate", "w_decay", "w_beta"] {
+                assert!(!f.has_tensor(&format!("layers.0.attention.{k}.weight")));
+            }
+            let b = f
+                .read_tensor_bytes("layers.0.attention.wqkv_gate.weight")
+                .unwrap()
+                .unwrap();
+            assert_eq!(b.len(), expected_gdp_rows * 64 * 2);
+            let at = |row: usize| f16_to_f32(u16::from_le_bytes([b[row * 128], b[row * 128 + 1]]));
+            let mut off = 0usize;
+            for (rows, val) in [
+                (64 / tp, 0.25),
+                (192 / tp, 0.5),
+                (96 / tp, 0.75),
+                (32 / tp, 1.0),
+                (4 / tp, 1.25),
+                (12 / tp, 1.5),
+            ] {
+                assert_eq!(at(off), val);
+                assert_eq!(at(off + rows - 1), val);
+                off += rows;
+            }
+            assert_eq!(at(off), 0.0);
+            assert_eq!(at(expected_gdp_rows - 1), 0.0);
+        };
+        check_fused(&f0);
         assert_eq!(
             shape_of(&f0, "layers.0.attention.k_conv1d.weight"),
             vec![192 / tpi, 4]
-        );
-        assert_eq!(
-            shape_of(&f0, "layers.0.attention.w_beta.weight"),
-            vec![12 / tpi, 64]
         );
         assert_eq!(
             shape_of(&f0, "layers.0.attention.wo.weight"),
@@ -582,6 +605,7 @@ fn mistral5_params_json_auto_detect_mxfp4_tp1_tp2_tp4_and_dedup() {
 
         if tp > 1 {
             let f1 = OnecwFile::open(&out.join("rank1.1cw")).unwrap();
+            check_fused(&f1);
             assert_ne!(f1.header().flags & ONECW_FLAG_REPLICATED_OMITTED, 0);
             for rep_k in [
                 "embed_tokens.weight",
@@ -607,6 +631,7 @@ fn mistral5_nvfp4_repack_skip_mtp_shard_embed_and_normalized_config() {
         dedup_replicated: true,
         shard_embed_tokens: true,
         skip_embedded_mtp: true,
+        fuse_gdp_wqkv: false,
         checksum: true,
         ..Mistral5PackOptions::default()
     };
@@ -620,6 +645,20 @@ fn mistral5_nvfp4_repack_skip_mtp_shard_embed_and_normalized_config() {
     assert!(!f0.tensor_names().iter().any(|n| n.starts_with("mtp.")));
     assert!(!f0.tensor("embed_tokens.weight").unwrap().replicated);
     assert_eq!(shape_of(&f0, "embed_tokens.weight"), vec![8, 64]);
+    assert!(!f0.has_tensor("layers.0.attention.wqkv_gate.weight"));
+    for (k, r) in [
+        ("wq", 32),
+        ("wk", 96),
+        ("wv", 48),
+        ("wo_gate", 16),
+        ("w_decay", 2),
+        ("w_beta", 6),
+    ] {
+        assert_eq!(
+            shape_of(&f0, &format!("layers.0.attention.{k}.weight")),
+            vec![r, 64]
+        );
+    }
 
     let w1 = f0.tensor("layers.2.experts.w1.weight").unwrap();
     assert_eq!(

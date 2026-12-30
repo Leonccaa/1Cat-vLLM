@@ -23,7 +23,7 @@ use super::m8_pack::pack_mistral5_static_m8;
 use super::types::{
     Mistral5BlockSpec, Mistral5BlockWeights, Mistral5DenseFfnWeights, Mistral5DsaIndexerWeights,
     Mistral5DsaWeights, Mistral5FfnWeights, Mistral5GdpWeights, Mistral5LatentMoEWeights,
-    Mistral5MixerWeights, Mistral5MtpWeights, Mistral5Weights, WideResLogits,
+    Mistral5MixerWeights, Mistral5MtpWeights, Mistral5Weights, WeightSlice, WideResLogits,
 };
 
 const MXFP4_PREPACK_WS_MIN_BYTES: usize = 64 * 1024 * 1024;
@@ -290,21 +290,21 @@ fn load_gdp_weights(
     stream: OnecatStream,
 ) -> Result<Mistral5GdpWeights> {
     let ap = format!("{mp}.attention");
-    let wqkv_gate = gpu_concat_fp16_rows_padded(
-        sess,
-        arena,
-        &[
-            format!("{ap}.wq.weight"),
-            format!("{ap}.wk.weight"),
-            format!("{ap}.wv.weight"),
-            format!("{ap}.wo_gate.weight"),
-            format!("{ap}.w_decay.weight"),
-            format!("{ap}.w_beta.weight"),
-        ],
-        32,
-        "GDP wqkv_gate_db",
-        stream,
-    )?;
+    let fused_key = format!("{ap}.wqkv_gate.weight");
+    let wqkv_gate = if arena.has(&fused_key) {
+        WeightSlice::from_arena_fp16_padded(arena, &fused_key, 32)?
+    } else {
+        let keys =
+            ["wq", "wk", "wv", "wo_gate", "w_decay", "w_beta"].map(|s| format!("{ap}.{s}.weight"));
+        WeightSlice::from_buf(gpu_concat_fp16_rows_padded(
+            sess,
+            arena,
+            &keys,
+            32,
+            "GDP wqkv_gate_db",
+            stream,
+        )?)
+    };
     let (conv1d_weight, conv1d_bias) = load_gdp_conv1d(sess, arena, &ap, stream)?;
     Ok(Mistral5GdpWeights {
         wqkv_gate,

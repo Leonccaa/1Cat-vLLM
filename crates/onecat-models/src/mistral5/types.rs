@@ -6,7 +6,7 @@
 use std::sync::{Arc, OnceLock};
 
 use anyhow::{Result, bail};
-use onecat_ops::{DeviceBuffer, DevicePtr, Event, OnecatKvCodec, PinnedBuf};
+use onecat_ops::{DeviceBuffer, DevicePtr, Event, OnecatDtype, OnecatKvCodec, PinnedBuf};
 use onecat_weights::WeightArena;
 
 use onecat_plan::ModelConfig;
@@ -96,10 +96,76 @@ pub(super) struct WideResLogits {
     pub(super) retention: DevicePtr,
 }
 
+/// GPU weight slice borrowed from `WeightArena`, or owned when fused at load.
+pub(super) struct WeightSlice {
+    ptr: DevicePtr,
+    len: usize,
+    _owned: Option<DeviceBuffer>,
+}
+
+impl WeightSlice {
+    pub(super) fn from_buf(buf: DeviceBuffer) -> Self {
+        let ptr = DevicePtr::from_buf(&buf);
+        let len = buf.len();
+        Self {
+            ptr,
+            len,
+            _owned: Some(buf),
+        }
+    }
+
+    pub(super) fn from_arena_fp16_padded(
+        arena: &WeightArena,
+        key: &str,
+        row_align: usize,
+    ) -> Result<Self> {
+        let (meta, raw_ptr) = arena.get(key)?;
+        if meta.dtype != OnecatDtype::ONECAT_DTYPE_FP16 {
+            bail!("Mistral5 '{key}' expected FP16, got {:?}", meta.dtype);
+        }
+        let [rows, cols] = meta.shape.as_slice() else {
+            bail!("Mistral5 '{key}' expected 2D shape, got {:?}", meta.shape);
+        };
+        let (rows, cols) = (
+            usize::try_from(*rows).unwrap_or(0),
+            usize::try_from(*cols).unwrap_or(0),
+        );
+        let need = rows
+            .checked_mul(cols)
+            .and_then(|n| n.checked_mul(2))
+            .unwrap_or(usize::MAX);
+        if rows == 0
+            || cols == 0
+            || !rows.is_multiple_of(row_align)
+            || (meta.nbytes as usize) < need
+        {
+            bail!(
+                "Mistral5 '{key}': invalid [{rows}, {cols}] or nbytes={}",
+                meta.nbytes
+            );
+        }
+        Ok(Self {
+            ptr: DevicePtr::from_raw(raw_ptr),
+            len: need,
+            _owned: None,
+        })
+    }
+
+    #[inline]
+    pub(super) fn len(&self) -> usize {
+        self.len
+    }
+
+    #[inline]
+    pub(super) fn as_ptr(&self) -> DevicePtr {
+        self.ptr
+    }
+}
+
 /// GPU-resident weights for one Gated DeltaProduct (GDP) linear-attention mixer.
 pub(super) struct Mistral5GdpWeights {
     /// Fused `[q_dim + k_dim + v_dim + out_dim + decay + beta, hidden_size]` FP16 projection.
-    pub(super) wqkv_gate: DeviceBuffer,
+    pub(super) wqkv_gate: WeightSlice,
     /// Optional exact-FP16 M8-packed `wqkv_gate` for `1 <= M <= 32` decode/verify.
     pub(super) wqkv_gate_m8: Option<PackedFp16M8>,
     /// Fused `[conv_dim_local, conv_kernel]` FP16 causal conv1d filter.

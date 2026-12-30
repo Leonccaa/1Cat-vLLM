@@ -731,7 +731,7 @@ pub(super) fn pack_mistral5_static_m8_unchecked(
         match &mut b.mixer {
             Mistral5MixerWeights::Gdp(g) => {
                 let gdp_n = (g.wqkv_gate.len() / row_b) as i32;
-                let wptr = DevicePtr::from_buf(&g.wqkv_gate);
+                let wptr = g.wqkv_gate.as_ptr();
                 g.wqkv_gate_m8 = pack_m8_single(sess, wptr, gdp_n, d.hidden, stream)?;
                 g.o_proj_m8 = pack_m8_linear(sess, &g.o_proj, stream)?;
                 for p in [&g.wqkv_gate_m8, &g.o_proj_m8] {
