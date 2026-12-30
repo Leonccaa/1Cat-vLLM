@@ -1076,6 +1076,24 @@ OnecatStatus launch_moe_mxfp4_latent_prefill_tc(
   return ONECAT_OK;
 }
 
+// Workspace with which the tiled prefill runs `M` tokens in one chunk.
+static size_t gated_prefill_bytes(int32_t M, int32_t E, int32_t K, int32_t H, int32_t I,
+                                  size_t slot_elem_bytes) {
+  const size_t meta_fixed =
+      align_up_size(static_cast<size_t>(E) * 8u + 256u, 256u) +
+      align_up_size(static_cast<size_t>(E) * sizeof(MoeFp4TileDesc) + 256u, 256u) + 4096u;
+  const size_t per_token =
+      static_cast<size_t>(K) *
+      (2u * static_cast<size_t>(I) + slot_elem_bytes * static_cast<size_t>(H) + 16u);
+  return meta_fixed + per_token * static_cast<size_t>(M);
+}
+
+size_t nvfp4_grouped_tiled_bytes(int32_t num_tokens, int32_t num_experts, int32_t top_k,
+                                 int32_t hidden_size, int32_t intermediate_size) {
+  return gated_prefill_bytes(num_tokens, num_experts, top_k, hidden_size, intermediate_size,
+                             sizeof(half));
+}
+
 template <bool IS_MXFP4, bool OUT_FP32>
 static OnecatStatus launch_moe_fp4_gated_prefill_tc_impl(
     const void* hidden_states, const void* w13_codes, const void* w13_scales,
@@ -1091,19 +1109,13 @@ static OnecatStatus launch_moe_fp4_gated_prefill_tc_impl(
     return ONECAT_ERR_UNSUPPORTED;
   }
   const size_t slot_elem_bytes = OUT_FP32 ? sizeof(float) : sizeof(half);
-  const size_t meta_fixed =
-      align_up_size(static_cast<size_t>(E) * 8u + 256u, 256u) +
-      align_up_size(static_cast<size_t>(E) * sizeof(MoeFp4TileDesc) + 256u, 256u);
-  const size_t per_tok_bytes =
-      static_cast<size_t>(K) * (2u * static_cast<size_t>(I) +
-                                slot_elem_bytes * static_cast<size_t>(H) + 16u);
-  if (workspace_bytes < meta_fixed + per_tok_bytes * 8u + 4096u) {
+  const size_t fixed_bytes = gated_prefill_bytes(0, E, K, H, I, slot_elem_bytes);
+  const size_t per_tok_bytes = gated_prefill_bytes(1, E, K, H, I, slot_elem_bytes) - fixed_bytes;
+  if (workspace_bytes < gated_prefill_bytes(8, E, K, H, I, slot_elem_bytes)) {
     return ONECAT_ERR_UNSUPPORTED;
   }
-  const int32_t max_chunk = static_cast<int32_t>(
-      std::min<size_t>(static_cast<size_t>(M),
-                       (workspace_bytes - meta_fixed - 4096u) / per_tok_bytes));
-  if (max_chunk < 8) return ONECAT_ERR_UNSUPPORTED;
+  const int32_t max_chunk = static_cast<int32_t>(std::min<size_t>(
+      static_cast<size_t>(M), (workspace_bytes - fixed_bytes) / per_tok_bytes));
 
   uint8_t* ws_base = static_cast<uint8_t*>(workspace);
   const half* x_all = static_cast<const half*>(hidden_states);

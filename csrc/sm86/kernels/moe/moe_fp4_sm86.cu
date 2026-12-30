@@ -729,6 +729,18 @@ extern "C" OnecatStatus onecat_moe_skinny_nvfp4_w2(
   return check_kernel_launch("skinny_nvfp4_w2_sm86");
 }
 
+// The grouped forward keeps only the W13 output in the workspace.
+extern "C" size_t onecat_moe_nvfp4_grouped_workspace_bytes(int32_t num_tokens,
+                                                           int32_t num_experts, int32_t top_k,
+                                                           int32_t hidden_size,
+                                                           int32_t intermediate_size) {
+  if (num_tokens <= 0 || num_experts <= 0 || top_k <= 0 || hidden_size <= 0 ||
+      intermediate_size <= 0) {
+    return 0;
+  }
+  return static_cast<size_t>(num_tokens) * top_k * intermediate_size * sizeof(half);
+}
+
 extern "C" OnecatStatus onecat_moe_nvfp4_grouped_forward(
     OnecatSession sess, const OnecatMoeNvfp4GroupedDesc* desc,
     OnecatStream stream) {

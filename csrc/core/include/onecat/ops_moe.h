@@ -428,6 +428,14 @@ typedef struct OnecatMoeSkinnyNvfp4W2Desc {
 OnecatStatus onecat_moe_skinny_nvfp4_w2(
     const OnecatMoeSkinnyNvfp4W2Desc* desc, OnecatStream stream);
 
+// Workspace bytes with which onecat_moe_nvfp4_grouped_forward of the answering library runs
+// `num_tokens` tokens (QPN2 or RAW) as with any larger workspace: same kernels, and no smaller
+// chunks or column strips. It does not shrink as num_tokens grows, so the size for the largest
+// step serves every shorter one. 0 for an argument that is not positive.
+size_t onecat_moe_nvfp4_grouped_workspace_bytes(int32_t num_tokens, int32_t num_experts,
+                                                int32_t top_k, int32_t hidden_size,
+                                                int32_t intermediate_size);
+
 typedef struct OnecatMoeNvfp4GroupedDesc {
   const void* hidden_states;      // [num_tokens, hidden_size] FP16
   const void* w13_codes;          // [E, ...] RAW or QPN2 (or VEC4) NVFP4 codes

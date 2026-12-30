@@ -780,6 +780,18 @@ bool use_rows64(int32_t slots, int32_t experts) {
 
 }  // namespace
 
+size_t nvfp4_grouped_tiled_bytes(int32_t num_tokens, int32_t num_experts, int32_t top_k,
+                                 int32_t hidden_size, int32_t intermediate_size) {
+  const size_t meta_fixed =
+      align_up_size(static_cast<size_t>(num_experts) * 8u + 256u, 256u) +
+      align_up_size(static_cast<size_t>(num_experts) * sizeof(MoeFp4TileDesc) + 256u, 256u) +
+      4096u;
+  const size_t per_token =
+      static_cast<size_t>(top_k) *
+      (2u * static_cast<size_t>(intermediate_size) + 2u * static_cast<size_t>(hidden_size) + 16u);
+  return meta_fixed + per_token * static_cast<size_t>(num_tokens);
+}
+
 OnecatStatus launch_moe_nvfp4_grouped_prefill_tc(
     const OnecatMoeNvfp4GroupedDesc* desc, cudaStream_t cu_stream) {
   const int32_t M = desc->num_tokens;
@@ -797,20 +809,13 @@ OnecatStatus launch_moe_nvfp4_grouped_prefill_tc(
     return ONECAT_ERR_UNSUPPORTED;
   }
 
-  const size_t meta_fixed =
-      align_up_size(static_cast<size_t>(E) * 8u + 256u, 256u) +
-      align_up_size(static_cast<size_t>(E) * sizeof(MoeFp4TileDesc) + 256u,
-                    256u);
-  const size_t per_tok_bytes =
-      static_cast<size_t>(K) *
-      (2u * static_cast<size_t>(I) + 2u * static_cast<size_t>(H) + 16u);
-  if (desc->workspace_bytes < meta_fixed + per_tok_bytes * 8u + 4096u) {
+  const size_t fixed_bytes = nvfp4_grouped_tiled_bytes(0, E, K, H, I);
+  const size_t per_tok_bytes = nvfp4_grouped_tiled_bytes(1, E, K, H, I) - fixed_bytes;
+  if (desc->workspace_bytes < nvfp4_grouped_tiled_bytes(8, E, K, H, I)) {
     return ONECAT_ERR_UNSUPPORTED;
   }
   const int32_t max_chunk = static_cast<int32_t>(std::min<size_t>(
-      static_cast<size_t>(M),
-      (desc->workspace_bytes - meta_fixed - 4096u) / per_tok_bytes));
-  if (max_chunk < 8) return ONECAT_ERR_UNSUPPORTED;
+      static_cast<size_t>(M), (desc->workspace_bytes - fixed_bytes) / per_tok_bytes));
 
   uint8_t* ws_base = static_cast<uint8_t*>(desc->workspace);
   const half* x_all = static_cast<const half*>(desc->hidden_states);

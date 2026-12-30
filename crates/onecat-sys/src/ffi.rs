@@ -8232,6 +8232,13 @@ crate::onecat_ffi_dispatch! {
         desc: *const OnecatMoeSkinnyNvfp4W2Desc,
         stream: OnecatStream,
     ) -> OnecatStatus;
+    pub fn onecat_moe_nvfp4_grouped_workspace_bytes(
+        num_tokens: i32,
+        num_experts: i32,
+        top_k: i32,
+        hidden_size: i32,
+        intermediate_size: i32,
+    ) -> usize;
     pub fn onecat_moe_nvfp4_grouped_forward(
         sess: OnecatSession,
         desc: *const OnecatMoeNvfp4GroupedDesc,

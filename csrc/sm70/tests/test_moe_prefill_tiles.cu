@@ -20,7 +20,7 @@
 // The experts get 0 to 193 rows, on both sides of every border, and there are
 // fewer, as many and more of them than the plan kernel has threads.
 
-#include "moe_nvfp4_fixture.cuh"
+#include "tests/moe_nvfp4_fixture.cuh"
 
 #include <algorithm>
 #include <cmath>

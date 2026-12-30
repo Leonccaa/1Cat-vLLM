@@ -133,6 +133,13 @@ function(onecat_sm75_add_test target_name src_path)
   endif()
 endfunction()
 
+# one source for SM70 and SM75
+onecat_sm75_add_test(test_moe_nvfp4_workspace_path
+  "${ONECAT_CORE_DIR}/tests/test_moe_nvfp4_workspace_path.cu")
+if(TARGET test_moe_nvfp4_workspace_path)
+  # the names of the recorded kernels come from the driver
+  target_link_libraries(test_moe_nvfp4_workspace_path PRIVATE CUDA::cuda_driver)
+endif()
 onecat_sm75_add_test(test_abi_layout "${ONECAT_CORE_DIR}/tests/test_abi_layout.cu")
 onecat_sm75_add_test(test_qsa_topk_order "${ONECAT_CORE_DIR}/tests/test_qsa_topk_order.cu")
 onecat_sm75_add_test(test_comm_abort_rendezvous "${ONECAT_CORE_DIR}/tests/test_comm_abort_rendezvous.cu")
