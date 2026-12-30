@@ -1224,6 +1224,7 @@ bool validate_layer_desc(const OnecatTieredKvLayerDesc* d) {
       (d->data_bytes_per_page % d->block_size) != 0 ||
       ((d->data_bytes_per_page / d->block_size) % 16) != 0 ||
       d->scale_bytes_per_page < 0 || (d->scale_bytes_per_page % 16) != 0 ||
+      (d->scale_bytes_per_page / sizeof(float)) % d->block_size != 0 ||
       d->dcp_size <= 0 || (d->dcp_size & (d->dcp_size - 1)) != 0 ||
       d->dcp_rank < 0 || d->dcp_rank >= d->dcp_size) {
     onecat::detail::set_last_error(

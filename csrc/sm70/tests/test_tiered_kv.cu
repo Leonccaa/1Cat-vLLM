@@ -483,6 +483,14 @@ static void test_active_tiered_lifecycle(OnecatStream stream, const char* name,
     std::exit(1);
   }
 
+  if (scale_bytes > 0) {
+    auto invalid = layer;
+    invalid.scale_bytes_per_page = 32;  // Only eight floats for 16 tokens.
+    if (onecat_tiered_kv_init_directory(&invalid, 0, stream) != ONECAT_ERR_INVALID_ARG) {
+      std::fprintf(stderr, "FAIL %s: accepted fractional scales per token\n", name);
+      std::exit(1);
+    }
+  }
   if (dcp_size == 1) {
     // Seed Main [0,3) and Prefill [3,4). Pin page 3 while requesting Main's page 0.
     const int32_t split = 3;
