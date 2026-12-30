@@ -532,11 +532,11 @@ impl Qwen4ExecView<'_> {
         {
             let outs_arr = [
                 DeviceMutPtr::from_buf(&self.scratch.d_hc_gate_logits),
-                DeviceMutPtr::from_buf(&self.scratch.d_hidden),
+                self.hidden(),
             ];
             ops_linear::gemm_int8_qpn8_sm70(
                 &OnecatGemmInt8Qpn8Desc {
-                    a: ple_scratch.d_emb.as_ptr(),
+                    a: self.ple_emb(ple_scratch).as_ptr(),
                     codes: pw.codes.as_ptr(),
                     scales_f16: pw.scales_f16.as_ptr(),
                     outputs: DeviceMutPtr::slice_as_raw_ptrs(&outs_arr),
@@ -573,12 +573,12 @@ impl Qwen4ExecView<'_> {
             let ws_arr = [*kw, *vw];
             let outs_arr = [
                 DeviceMutPtr::from_buf(&self.scratch.d_hc_gate_logits),
-                DeviceMutPtr::from_buf(&self.scratch.d_hidden),
+                self.hidden(),
             ];
             let ns_arr = [*kn, *vn];
             ops_linear::gemm_fp16_multi5_sm70(
                 &OnecatGemmFp16MultiDesc {
-                    a: ple_scratch.d_emb.as_ptr(),
+                    a: self.ple_emb(ple_scratch).as_ptr(),
                     weights: DevicePtr::slice_as_raw_ptrs(&ws_arr),
                     outputs: DeviceMutPtr::slice_as_raw_ptrs(&outs_arr),
                     n_list: ns_arr.as_ptr(),
@@ -595,7 +595,7 @@ impl Qwen4ExecView<'_> {
             linear_forward_fast(
                 &ple.key_proj,
                 sess,
-                DevicePtr::from_buf(&ple_scratch.d_emb),
+                self.ple_emb(ple_scratch).as_const(),
                 DeviceMutPtr::from_buf(&self.scratch.d_hc_gate_logits),
                 num_tokens,
                 1.0,
@@ -606,8 +606,8 @@ impl Qwen4ExecView<'_> {
             linear_forward_fast(
                 &ple.value_proj,
                 sess,
-                DevicePtr::from_buf(&ple_scratch.d_emb),
-                DeviceMutPtr::from_buf(&self.scratch.d_hidden),
+                self.ple_emb(ple_scratch).as_const(),
+                self.hidden(),
                 num_tokens,
                 1.0,
                 ws_ptr,
@@ -615,7 +615,9 @@ impl Qwen4ExecView<'_> {
                 stream,
             )?;
         }
-        if was_async {
+        // The second part of a split pass reads `d_emb` after the first one has released it, so it
+        // releases it again.
+        if was_async || self.window.is_later_part() {
             // Layer 1's key/value projections are the sole consumer of `d_emb`;
             // release it now so next-chunk PLE H2D overlaps Layers 2..39.
             ple_scratch.d_emb_safe.record(stream)?;
@@ -625,13 +627,13 @@ impl Qwen4ExecView<'_> {
             ops_hc::ngram_embed_gate_norm_fp16(
                 &OnecatNgramGateDesc {
                     key: self.scratch.d_hc_gate_logits.as_ptr(),
-                    query: self.scratch.d_hyper.as_ptr(),
-                    value: self.scratch.d_hidden.as_ptr(),
+                    query: self.hyper().as_ptr(),
+                    value: self.hidden().as_ptr(),
                     norm_key_w: ple.norm_key.as_ptr(),
                     norm_query_w: ple.norm_query.as_ptr(),
                     norm_conv_w: ple.norm_conv.as_ptr(),
                     out_gated: ple_scratch.d_gated_val.as_mut_ptr(),
-                    out_normalized: self.scratch.d_hc_normed.as_mut_ptr(),
+                    out_normalized: self.hc_normed().as_mut_ptr(),
                     num_tokens,
                     hc_count: self.shared.hc_count,
                     hidden_size: self.shared.hidden_size,
@@ -657,9 +659,9 @@ impl Qwen4ExecView<'_> {
             )?;
             ops_hc::hc_rms_norm_fp16(
                 &OnecatHcNormDesc {
-                    x: self.scratch.d_hyper.as_ptr(),
+                    x: self.hyper().as_ptr(),
                     weight: ple.norm_query.as_ptr(),
-                    output: self.scratch.d_hc_normed.as_mut_ptr(),
+                    output: self.hc_normed().as_mut_ptr(),
                     num_tokens,
                     hc_count: self.shared.hc_count,
                     hidden_size: self.shared.hidden_size,
@@ -672,8 +674,8 @@ impl Qwen4ExecView<'_> {
             ops_hc::ngram_embed_gate_mul_fp16(
                 &OnecatNgramGateDesc {
                     key: self.scratch.d_hc_gate_logits.as_ptr(),
-                    query: self.scratch.d_hc_normed.as_ptr(),
-                    value: self.scratch.d_hidden.as_ptr(),
+                    query: self.hc_normed().as_ptr(),
+                    value: self.hidden().as_ptr(),
                     out_gated: ple_scratch.d_gated_val.as_mut_ptr(),
                     num_tokens,
                     hc_count: self.shared.hc_count,
@@ -686,7 +688,7 @@ impl Qwen4ExecView<'_> {
                 &OnecatHcNormDesc {
                     x: ple_scratch.d_gated_val.as_ptr(),
                     weight: ple.norm_conv.as_ptr(),
-                    output: self.scratch.d_hc_normed.as_mut_ptr(),
+                    output: self.hc_normed().as_mut_ptr(),
                     num_tokens,
                     hc_count: self.shared.hc_count,
                     hidden_size: self.shared.hidden_size,

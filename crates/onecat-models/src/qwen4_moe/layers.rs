@@ -540,7 +540,7 @@ impl Qwen4ExecView<'_> {
         Ok(true)
     }
 
-    fn run_target_embedding(
+    pub(super) fn run_target_embedding(
         &self,
         comm: Option<&Comm>,
         token_ids_ptr: DevicePtr,

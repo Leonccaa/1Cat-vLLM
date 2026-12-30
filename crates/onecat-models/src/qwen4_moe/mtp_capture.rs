@@ -31,33 +31,21 @@ impl Qwen4MoeRank {
         let GraphCaptureDims {
             num_seqs,
             num_tokens,
-            max_q_len,
-            max_kv_len,
-            max_blocks_per_seq,
+            ..
         } = dims;
         let ptrs = self.resolve_target_step_ptrs(false, DevicePtr::null())?;
         let p2p_ll = self.lm_head.ensure_p2p_ll_ready(comm, true)?;
         let sp_hc_graph_safe = self.dflash2.is_some() || self.mtp.is_some();
         let split = self.split.take();
+        let per_pass_kv = self.tiered_scratch.is_some() || self.dcp.is_some();
+        let save = split.map(|s| (s, &mut self.split));
+        let two_part = &mut self.two_part;
+        let parts = two_part.prepare(&self.shared, per_pass_kv, comm, num_tokens, save, stream)?;
         let mut view = self.exec_view(sp_hc_graph_safe);
         view.split = split;
-        let completed = view.forward_target_layers_range_with_ptrs(
-            sess,
-            comm,
-            p2p_ll,
-            &ptrs,
-            0,
-            self.shared.layers.len(),
-            true,
-            true,
-            num_seqs,
-            num_tokens,
-            max_q_len,
-            max_kv_len,
-            max_blocks_per_seq,
-            cancel,
-            stream,
-        )?;
+        let parts = parts.as_ref();
+        let completed =
+            view.forward_prompt_pass(sess, comm, p2p_ll, &ptrs, parts, dims, cancel, stream)?;
         self.vision.clear_pending();
         if !completed {
             return Ok(crate::ForwardOutcome::Aborted);

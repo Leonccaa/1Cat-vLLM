@@ -20,6 +20,7 @@ use crate::{PrefillLaneChunkInput, PrefillLaneRunner};
 
 use super::mtp_weights::Qwen4LaneMtpScratch;
 use super::shared::{Qwen4ExecView, Qwen4Scratch, Qwen4Shared};
+use super::two_part::{RowWindow, TwoPartStaging};
 use super::types::{PleScratch, Qwen4DFlash2CtxScratch, TargetStepPtrs};
 
 const MIN_QWEN4_LANE_WS_BYTES: usize = 64 * 1024 * 1024;
@@ -84,6 +85,7 @@ pub(super) struct Qwen4PrefillLaneRunner {
     h_rope_positions: Vec<i32>,
     has_rope_pos_delta: bool,
     max_chunk_tokens: usize,
+    two_part: TwoPartStaging,
 }
 
 impl Qwen4PrefillLaneRunner {
@@ -214,6 +216,7 @@ impl Qwen4PrefillLaneRunner {
         let d_seq_lens_cblocks = lane_sess.alloc_zeroed(max_lane_seqs * 4, stream)?;
         let d_gdn_state_slots = lane_sess.alloc_zeroed(max_lane_seqs * 4, stream)?;
         let d_rope_positions = lane_sess.alloc_zeroed(alloc_tokens * 4, stream)?;
+        let two_part = TwoPartStaging::alloc(lane_sess, alloc_tokens, max_lane_seqs, stream)?;
         let phys_dummy_gdn = shared.gdn_pool.phys_dummy_slot;
 
         // Drain async zeroing / `d_ones_f32` H2D queued on `lane_sess.compute_stream()` before
@@ -239,6 +242,7 @@ impl Qwen4PrefillLaneRunner {
             h_rope_positions: vec![0; alloc_tokens],
             has_rope_pos_delta: false,
             max_chunk_tokens,
+            two_part,
         })
     }
 
@@ -261,6 +265,7 @@ impl Qwen4PrefillLaneRunner {
             allow_verify_gdn_3in1: false,
             sp_hc_graph_safe: false,
             split: None,
+            window: RowWindow::default(),
         }
     }
 }
@@ -426,20 +431,24 @@ impl PrefillLaneRunner for Qwen4PrefillLaneRunner {
         //    Pass `p2p_ll = None` so Prefill Lane NEVER invokes the 64-CTA 1-hop decode kernel on
         //    its restricted SM partition (Layers 1..39 use barrier-free 3-link NVLink `hc_peer`,
         //    and Layer 0 / tiny tail chunks use `hc_mix_fast` + `all_reduce <= 32 CTAs`).
-        let _ = self.exec_view().forward_target_layers_range_with_ptrs(
+        let per_pass_kv = self.tiered_scratch.is_some() || self.dcp.is_some();
+        self.two_part.stage_step(step);
+        let two_part = &mut self.two_part;
+        let parts = two_part.prepare(
+            &self.shared,
+            per_pass_kv,
+            comm,
+            dims.num_tokens,
+            None,
+            stream,
+        )?;
+        let _ = self.exec_view().forward_prompt_pass(
             sess,
             comm,
             None,
             &ptrs,
-            0,
-            self.shared.layers.len(),
-            true,
-            true,
-            dims.num_seqs,
-            dims.num_tokens,
-            dims.max_q_len,
-            dims.max_kv_len,
-            dims.max_blocks_per_seq,
+            parts.as_ref(),
+            dims,
             None,
             stream,
         )?;
