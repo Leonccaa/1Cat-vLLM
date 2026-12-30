@@ -55,7 +55,11 @@ __global__ __launch_bounds__(256, 2) void moe_latent_pf_bm128_kernel(
   const int tn0 = static_cast<int>(blockIdx.x) * 4;
 
   // This warp's share of a tile: a piece of 32 columns, and in groups of 8 rows
-  // all of a wide tile or the first or second half of a tall one.
+  // all of a wide tile or the first or second half of a tall one. Both halves
+  // take as many groups: each number has a loop of its own with the block's
+  // barriers in it, and all warps have to reach the same ones. With an odd
+  // number the second half's last group lies past the tile, like a group's
+  // unset rows, and is never written out.
   struct Share {
     int tn, g0, groups;
     bool wide, valid;
@@ -68,7 +72,7 @@ __global__ __launch_bounds__(256, 2) void moe_latent_pf_bm128_kernel(
     const int groups = (tile_rows + 7) >> 3, half_up = (groups + 1) >> 1;
     const bool second = !v.wide && wid >= 4;
     v.g0 = second ? half_up : 0;
-    v.groups = v.wide ? groups : (second ? groups >> 1 : half_up);
+    v.groups = v.wide ? groups : half_up;
     return v;
   };
   const Share mine = share_of(rows);
