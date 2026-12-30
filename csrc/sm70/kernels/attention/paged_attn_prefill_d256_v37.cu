@@ -13,7 +13,7 @@
 #include <cfloat>
 #include "comm/nvlink_comm_common.cuh"
 #include "paged_attn_common.cuh"
-#include "paged_attn_prefill_d256_v37_splits.h"
+#include "kernels/attention/prefill_d256_splits.h"
 #include "runtime/internal.hpp"
 
 namespace {

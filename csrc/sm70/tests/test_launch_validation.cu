@@ -8,7 +8,7 @@
 // per-device checks tell a query of the right device from one that always asks device 0.
 
 #include "comm/nvlink_comm_common.cuh"
-#include "kernels/attention/paged_attn_prefill_d256_v37_splits.h"
+#include "kernels/attention/prefill_d256_splits.h"
 #include "kernels/common/func_attr_once.hpp"
 #include "onecat/ops_spec_decode.h"
 #include "onecat/runtime.h"

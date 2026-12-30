@@ -34,6 +34,9 @@ const HIGH_REG_ALLOWLIST_PATTERNS: &[&str] = &[
     "flash_prefill_fa2_d512_sm75",
     "flash_prefill_fa2_fp16_d128_sm75",
     "flash_prefill_fa2_fp16_d256_sm75",
+    // Grouped-query head_dim 256 paged prefill: its 128x128 tile keeps 128 accumulator and 64
+    // score registers per thread live, at one 256-thread CTA per SM.
+    "sm75_d256_prefill_kernel",
     "fa2_prefill_d128",
     "gqa_decode_tc_d128_sm75",
     "varlen_flash_sdpa",

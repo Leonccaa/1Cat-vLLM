@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: LicenseRef-MITNC-1.0
 // Copyright (c) 2025-2026 1CatAI and contributors
-// Split-KV count of the v37 head_dim 256 paged prefill: a host function of its
-// arguments, tested without a card.
+// Split-KV count of the grouped-query head_dim 256 paged prefill (sm_70 and sm_75):
+// a host function of its arguments, tested without a card.
 #pragma once
 
 #include <algorithm>
@@ -16,8 +16,8 @@ namespace onecat::paged_attn_detail {
 // row block down, each to the SM that is free next. The cost of a split count is
 // the time at which the last SM is done, plus the combine pass, both in units of
 // one KV tile (128 keys) of one CTA. Both constants are fitted to the times of
-// every split count on a V100 (this kernel) and on an RTX 8000 (a native sm_75
-// kernel with the same grid, not in this tree).
+// every split count on a V100 (the sm_70 kernel) and on an RTX 8000 (the sm_75
+// kernel with the same grid).
 inline constexpr double kV37CtaOverheadTiles = 0.5;  // prologue + epilogue
 inline constexpr double kV37CombineTiles = 0.018;    // per row block and split
 
