@@ -13,6 +13,7 @@
 
 #include "onecat/ops_attention.h"
 
+#include "kernels/attention/fa2_split_plan_sm75.h"
 #include "kernels/attention/paged_attn_core.cuh"
 #include "kernels/attention/tq4_nc_common.cuh"
 #include "kernels/common/sm75_mma.cuh"
@@ -940,7 +941,8 @@ __global__ __launch_bounds__(256, 1) void flash_prefill_fa2_fp16_d256_sm75_kerne
   }
 }
 
-template <int kD>
+// kParts: the widest split count the instance takes; the loops over it are unrolled.
+template <int kD, int kParts>
 __global__ __launch_bounds__(kD, 2) void fa2_splitkv_combine_sm75_kernel(
     const float* __restrict__ part_o, const float* __restrict__ part_lse,
     const half* __restrict__ gate, half* __restrict__ output,
@@ -951,18 +953,18 @@ __global__ __launch_bounds__(kD, 2) void fa2_splitkv_combine_sm75_kernel(
   if (row >= total_rows || d >= kD) return;
 
   float max_lse = kNegInf;
-  float lse_v[4];
+  float lse_v[kParts];
 #pragma unroll
-  for (int s = 0; s < 4; ++s) {
+  for (int s = 0; s < kParts; ++s) {
     lse_v[s] = (s < split_k)
                    ? __ldg(part_lse + static_cast<size_t>(s) * total_rows + row)
                    : kNegInf;
     if (lse_v[s] > max_lse) max_lse = lse_v[s];
   }
   float denom = 0.0f;
-  float w[4];
+  float w[kParts];
 #pragma unroll
-  for (int s = 0; s < 4; ++s) {
+  for (int s = 0; s < kParts; ++s) {
     w[s] = (s < split_k && lse_v[s] > -1e30f && max_lse > -1e30f)
                ? __expf(lse_v[s] - max_lse)
                : 0.0f;
@@ -971,7 +973,7 @@ __global__ __launch_bounds__(kD, 2) void fa2_splitkv_combine_sm75_kernel(
   const float inv_denom = (denom > 0.0f) ? (1.0f / denom) : 0.0f;
   float acc = 0.0f;
 #pragma unroll
-  for (int s = 0; s < 4; ++s) {
+  for (int s = 0; s < kParts; ++s) {
     if (w[s] > 0.0f) {
       acc = fmaf(w[s],
                  part_o[(static_cast<size_t>(s) * total_rows + row) * kD + d],
@@ -992,9 +994,25 @@ __global__ __launch_bounds__(kD, 2) void fa2_splitkv_combine_sm75_kernel(
 OnecatStatus launch_flash_prefill_d256_grouped_sm75(const OnecatPagedAttnDesc* desc,
                                                     cudaStream_t stream, bool& ran);
 
+template <int kD>
+static OnecatStatus launch_fa2_splitkv_combine(const float* part_o, const float* part_lse,
+                                               const half* gate, half* output,
+                                               int32_t num_tokens, int32_t num_q_heads,
+                                               int32_t split_k, cudaStream_t stream) {
+  const unsigned total_rows = static_cast<unsigned>(num_tokens * num_q_heads);
+  if (split_k <= 4) {
+    fa2_splitkv_combine_sm75_kernel<kD, 4><<<total_rows, kD, 0, stream>>>(
+        part_o, part_lse, gate, output, num_tokens, num_q_heads, split_k);
+  } else {
+    fa2_splitkv_combine_sm75_kernel<kD, kFa2MaxSplits><<<total_rows, kD, 0, stream>>>(
+        part_o, part_lse, gate, output, num_tokens, num_q_heads, split_k);
+  }
+  return check_kernel_launch("fa2_splitkv_combine_sm75");
+}
+
 OnecatStatus launch_flash_prefill_fa2_sm75(const OnecatPagedAttnDesc* desc,
                                            const void* gate,
-                                           cudaStream_t stream) {
+                                           cudaStream_t stream, int32_t sms) {
   if (!desc || desc->num_seqs <= 0 || desc->max_q_len <= 0) return ONECAT_OK;
   if (((reinterpret_cast<uintptr_t>(desc->q) & 15u) != 0u) ||
       ((reinterpret_cast<uintptr_t>(desc->output) & 3u) != 0u)) {
@@ -1032,43 +1050,42 @@ OnecatStatus launch_flash_prefill_fa2_sm75(const OnecatPagedAttnDesc* desc,
   if (desc->kv_codec == ONECAT_KV_FP16 && desc->block_size == 16 &&
       (desc->head_dim == 128 || desc->head_dim == 256) &&
       !needs_bound_ahead(desc->is_causal, desc->sliding_window, desc->max_q_len)) {
-    const int32_t sms = device_sm_count_cached(dev);
     const int32_t num_q_tiles = ceil_div(desc->max_q_len, 64);
-    const int32_t base_ctas = desc->num_q_heads * num_q_tiles * desc->num_seqs;
     int32_t split_k = 1;
     float* part_lse = nullptr;
     float* part_o = nullptr;
-    if (desc->max_kv_len >= 8192 && desc->workspace != nullptr &&
-        base_ctas > 0 && base_ctas < sms * 4) {
-      const size_t total_rows =
-          static_cast<size_t>(desc->num_tokens) * desc->num_q_heads;
-      auto wave_eff = [&](int32_t s) -> float {
-        const int32_t c = base_ctas * s;
-        const int32_t waves = (c + sms - 1) / sms;
-        return static_cast<float>(c) / static_cast<float>(waves * sms);
+    if (desc->workspace != nullptr) {
+      const size_t rows = static_cast<size_t>(desc->num_tokens) * desc->num_q_heads;
+      auto lse_bytes = [&](int32_t s) {
+        return (static_cast<size_t>(s) * rows * sizeof(float) + 255u) & ~size_t(255u);
       };
-      float best_eff = wave_eff(1);
-      for (int32_t s = 2; s <= 4; ++s) {
-        const size_t lse_b =
-            ((static_cast<size_t>(s) * total_rows * sizeof(float) + 255u) &
-             ~size_t(255u));
-        const size_t po_b = static_cast<size_t>(s) * total_rows *
-                            static_cast<size_t>(desc->head_dim) * sizeof(float);
-        if (lse_b + po_b > desc->workspace_bytes) break;
-        const float eff = wave_eff(s);
-        if (eff > best_eff + 0.03f) {
-          best_eff = eff;
-          split_k = s;
-        }
+      auto part_bytes = [&](int32_t s) {
+        return lse_bytes(s) + static_cast<size_t>(s) * rows *
+                                  static_cast<size_t>(desc->head_dim) * sizeof(float);
+      };
+      int32_t max_splits = kFa2MaxSplits;
+      while (max_splits > 1 && part_bytes(max_splits) > desc->workspace_bytes) --max_splits;
+      if (max_splits > 1) {
+        // CTAs resident per SM: the d128 kernel takes 32 KiB of shared memory, the d256 one more
+        // than half of the 64 KiB.
+        const bool is_d128 = desc->head_dim == 128;
+        const Fa2SplitGrid grid{desc->max_q_len,
+                                desc->max_kv_len,
+                                desc->num_q_heads,
+                                desc->num_kv_heads,
+                                desc->num_seqs,
+                                is_d128 ? 64 : 32,
+                                sms * (is_d128 ? 2 : 1),
+                                sms,
+                                device_sm_count_cached(dev),
+                                desc->sliding_window,
+                                desc->is_causal};
+        split_k = fa2_prefill_splits(grid, max_splits);
       }
       if (split_k > 1) {
-        const size_t lse_b =
-            ((static_cast<size_t>(split_k) * total_rows * sizeof(float) +
-              255u) &
-             ~size_t(255u));
         part_lse = static_cast<float*>(desc->workspace);
-        part_o = reinterpret_cast<float*>(
-            static_cast<uint8_t*>(desc->workspace) + lse_b);
+        part_o = reinterpret_cast<float*>(static_cast<uint8_t*>(desc->workspace) +
+                                          lse_bytes(split_k));
       }
     }
 
@@ -1097,12 +1114,9 @@ OnecatStatus launch_flash_prefill_fa2_sm75(const OnecatPagedAttnDesc* desc,
           desc->is_causal, split_k);
       OnecatStatus st = check_kernel_launch("flash_prefill_fa2_fp16_d128_sm75");
       if (st != ONECAT_OK || split_k == 1) return st;
-      const unsigned total_rows =
-          static_cast<unsigned>(desc->num_tokens * desc->num_q_heads);
-      fa2_splitkv_combine_sm75_kernel<128><<<total_rows, 128, 0, stream>>>(
-          part_o, part_lse, g_ptr, static_cast<half*>(desc->output),
-          desc->num_tokens, desc->num_q_heads, split_k);
-      return check_kernel_launch("fa2_splitkv_combine_d128_sm75");
+      return launch_fa2_splitkv_combine<128>(part_o, part_lse, g_ptr,
+                                             static_cast<half*>(desc->output), desc->num_tokens,
+                                             desc->num_q_heads, split_k, stream);
     } else {
       constexpr size_t kSmem = sizeof(Fa2Fp16D256Smem);
       static std::atomic<uint32_t> s_d256_mask{0u};
@@ -1129,12 +1143,9 @@ OnecatStatus launch_flash_prefill_fa2_sm75(const OnecatPagedAttnDesc* desc,
           desc->is_causal, split_k);
       OnecatStatus st = check_kernel_launch("flash_prefill_fa2_fp16_d256_sm75");
       if (st != ONECAT_OK || split_k == 1) return st;
-      const unsigned total_rows =
-          static_cast<unsigned>(desc->num_tokens * desc->num_q_heads);
-      fa2_splitkv_combine_sm75_kernel<256><<<total_rows, 256, 0, stream>>>(
-          part_o, part_lse, g_ptr, static_cast<half*>(desc->output),
-          desc->num_tokens, desc->num_q_heads, split_k);
-      return check_kernel_launch("fa2_splitkv_combine_d256_sm75");
+      return launch_fa2_splitkv_combine<256>(part_o, part_lse, g_ptr,
+                                             static_cast<half*>(desc->output), desc->num_tokens,
+                                             desc->num_q_heads, split_k, stream);
     }
   }
 

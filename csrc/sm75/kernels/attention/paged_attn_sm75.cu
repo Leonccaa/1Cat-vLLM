@@ -6,6 +6,7 @@
 
 #include "onecat/ops_attention.h"
 
+#include "comm/nvlink_comm_common.cuh"
 #include "kernels/attention/paged_attn_core.cuh"
 #include "kernels/attention/tq4_nc_common.cuh"
 #include "kernels/common/sm75_mma.cuh"
@@ -19,7 +20,7 @@
 namespace onecat::sm75::attn_detail {
 OnecatStatus launch_flash_prefill_fa2_sm75(const OnecatPagedAttnDesc* desc,
                                            const void* gate,
-                                           cudaStream_t cu_stream);
+                                           cudaStream_t cu_stream, int32_t sms);
 OnecatStatus launch_gqa_paged_decode_sm75(const OnecatPagedAttnDesc* desc,
                                           const void* gate,
                                           cudaStream_t cu_stream);
@@ -818,9 +819,16 @@ OnecatStatus dispatch_paged_attn_sm75(OnecatSession sess,
   const bool is_fast_d = is_std_d || (desc->head_dim == 512);
 
   if (desc->max_q_len > 16 && is_fast_d) {
+    // A stream bound to an SM partition has that share of the card only. The exec SM cap of a
+    // session is left out: it tells the decode kernels where their captured graphs will replay
+    // and confines nothing on this stream. Captured graphs hold at most 8 query rows, so this
+    // query never runs under capture.
+    int32_t sms = 0;
+    const OnecatStatus sms_st = onecat::comm::query_stream_sm_count(dev, cu_stream, &sms);
+    if (sms_st != ONECAT_OK) return sms_st;
     OnecatStatus fa2_st =
         onecat::sm75::attn_detail::launch_flash_prefill_fa2_sm75(desc, gate,
-                                                                 cu_stream);
+                                                                 cu_stream, sms);
     if (fa2_st != ONECAT_ERR_UNSUPPORTED) return fa2_st;
     if (is_std_d) {
       const dim3 grid(static_cast<unsigned>(ceil_div(desc->max_q_len, 16)),
