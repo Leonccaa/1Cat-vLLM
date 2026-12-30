@@ -10,8 +10,11 @@
 // 3a. High-Bandwidth M=1 Streaming GEMV for AWQ_QPN (8 Warps/CTA, BN=32)
 // ============================================================================
 
-template <bool IS_4BIT, bool FUSE_SILU>
-__global__ __launch_bounds__(256, FUSE_SILU ? 2 : 3)
+// The FRAC_ZP instances ask for four blocks per SM, as many as the other
+// instances reach: with three, a launch that fills the card once takes a second
+// wave (fused SiLU, 8704 outputs on 72 SMs, was 14 percent slower).
+template <bool IS_4BIT, bool FUSE_SILU, bool FRAC_ZP>
+__global__ __launch_bounds__(256, FRAC_ZP ? 4 : (FUSE_SILU ? 2 : 3))
 void wna16_gemv_qpn_m1_sm75_kernel(
     const void* __restrict__ qweight, const half* __restrict__ scales,
     const void* __restrict__ qzeros, const half* __restrict__ input,
@@ -33,64 +36,77 @@ void wna16_gemv_qpn_m1_sm75_kernel(
 
   float acc = 0.0f;
   float acc_u = 0.0f;
-  constexpr uint32_t k1024u = 0x64006400u;
-  const half2 k1024_h2 = *reinterpret_cast<const half2*>(&k1024u);
   const int chunks_per_g = eff_group >> 3;
-  if (col_ok && chunks_per_g > 0 && (eff_group & 7) == 0 && ng >= kWarps) {
-    // Group-hoisted fast path: 16x fewer scale/zero loads, LOP3 + half2 __hfma2!
-    for (int g = warp; g < ng; g += kWarps) {
-      const float sc_f =
-          __half2float(load_wna16_scale_h(scales, col, g, n_weight, ng, true));
-      const half2 zp2 = __half2half2(load_wna16_zero_h(
-          qzeros, col, g, n_weight, ng, IS_4BIT ? 4 : 8, has_zero, zeros_fp16,
-          true));
-      const half2 k1024_p_zp = __hadd2(k1024_h2, zp2);
-      const half2 sc_one = __float2half2_rn(1.0f);
-      float g_acc = 0.0f;
-      float g_acc_u = 0.0f;
-      float scu_f = 0.0f;
-      half2 zpu2 = zp2;
-      half2 k1024_p_zpu = k1024_p_zp;
-      if constexpr (FUSE_SILU) {
-        const int ucol = col + n_out;
-        scu_f = __half2float(
-            load_wna16_scale_h(scales, ucol, g, n_weight, ng, true));
-        zpu2 = __half2half2(load_wna16_zero_h(qzeros, ucol, g, n_weight, ng,
-                                             IS_4BIT ? 4 : 8, has_zero,
-                                             zeros_fp16, true));
-        k1024_p_zpu = __hadd2(k1024_h2, zpu2);
+  const bool grouped = col_ok && chunks_per_g > 0 && (eff_group & 7) == 0;
+  // One warp's part of one group, the chunks [j_first, j_end) of it: scale and
+  // zero point are loaded once for all of them.
+  auto run_group = [&](int g, int j_first, int j_end) {
+    const float sc_f =
+        __half2float(load_wna16_scale_h(scales, col, g, n_weight, ng, true));
+    const half2 zp2 = __half2half2(load_wna16_zero_h(
+        qzeros, col, g, n_weight, ng, IS_4BIT ? 4 : 8, has_zero, zeros_fp16,
+        true));
+    const half2 zp_arg = wna16_qpn_unscaled_zp<FRAC_ZP>(zp2);
+    const half2 sc_one = __float2half2_rn(1.0f);
+    float g_acc = 0.0f;
+    float g_acc_u = 0.0f;
+    float scu_f = 0.0f;
+    half2 zpu2 = zp2;
+    half2 zpu_arg = zp_arg;
+    if constexpr (FUSE_SILU) {
+      const int ucol = col + n_out;
+      scu_f = __half2float(
+          load_wna16_scale_h(scales, ucol, g, n_weight, ng, true));
+      zpu2 = __half2half2(load_wna16_zero_h(qzeros, ucol, g, n_weight, ng,
+                                           IS_4BIT ? 4 : 8, has_zero,
+                                           zeros_fp16, true));
+      zpu_arg = wna16_qpn_unscaled_zp<FRAC_ZP>(zpu2);
+    }
+    const int kc_base = g * chunks_per_g;
+    for (int j = j_first; j < j_end; ++j) {
+      const int kc = kc_base + j;
+      const uint4 av = __ldg(a_row + kc);
+      const size_t off =
+          wna16_qpn_offset(col, kc, k_chunks, n_weight, full_tiles);
+      if constexpr (IS_4BIT) {
+        g_acc += wna16_dot8_u4_qpn_unscaled_f32<FRAC_ZP>(
+            __ldcs(static_cast<const uint32_t*>(qweight) + off), zp_arg, av);
+      } else {
+        g_acc += wna16_dot8_u8_f32(
+            __ldcs(static_cast<const uint2*>(qweight) + off), zp2, sc_one,
+            av);
       }
-      const int kc_base = g * chunks_per_g;
-      for (int j = 0; j < chunks_per_g; ++j) {
-        const int kc = kc_base + j;
-        const uint4 av = __ldg(a_row + kc);
-        const size_t off =
-            wna16_qpn_offset(col, kc, k_chunks, n_weight, full_tiles);
+      if constexpr (FUSE_SILU) {
+        const size_t uoff =
+            wna16_qpn_offset(col + n_out, kc, k_chunks, n_weight, full_tiles);
         if constexpr (IS_4BIT) {
-          g_acc += wna16_dot8_u4_qpn_unscaled_f32(
-              __ldcs(static_cast<const uint32_t*>(qweight) + off), k1024_p_zp,
+          g_acc_u += wna16_dot8_u4_qpn_unscaled_f32<FRAC_ZP>(
+              __ldcs(static_cast<const uint32_t*>(qweight) + uoff), zpu_arg,
               av);
         } else {
-          g_acc += wna16_dot8_u8_f32(
-              __ldcs(static_cast<const uint2*>(qweight) + off), zp2, sc_one,
+          g_acc_u += wna16_dot8_u8_f32(
+              __ldcs(static_cast<const uint2*>(qweight) + uoff), zpu2, sc_one,
               av);
         }
-        if constexpr (FUSE_SILU) {
-          const size_t uoff =
-              wna16_qpn_offset(col + n_out, kc, k_chunks, n_weight, full_tiles);
-          if constexpr (IS_4BIT) {
-            g_acc_u += wna16_dot8_u4_qpn_unscaled_f32(
-                __ldcs(static_cast<const uint32_t*>(qweight) + uoff),
-                k1024_p_zpu, av);
-          } else {
-            g_acc_u += wna16_dot8_u8_f32(
-                __ldcs(static_cast<const uint2*>(qweight) + uoff), zpu2, sc_one,
-                av);
-          }
-        }
       }
-      acc = fmaf(g_acc, sc_f, acc);
-      if constexpr (FUSE_SILU) acc_u = fmaf(g_acc_u, scu_f, acc_u);
+    }
+    acc = fmaf(g_acc, sc_f, acc);
+    if constexpr (FUSE_SILU) acc_u = fmaf(g_acc_u, scu_f, acc_u);
+  };
+  if (grouped && ng >= kWarps) {
+    // Group-hoisted fast path: 16x fewer scale/zero loads, LOP3 + half2 __hfma2!
+    for (int g = warp; g < ng; g += kWarps) run_group(g, 0, chunks_per_g);
+  } else if (FRAC_ZP && grouped) {
+    // Fewer groups than warps: every warp takes a contiguous run of chunks and
+    // walks the groups in it, so that the zero points are prepared once per
+    // group instead of once per chunk.
+    const int total = ng * chunks_per_g;
+    const int last = (warp + 1) * total / kWarps;
+    for (int kc = warp * total / kWarps; kc < last;) {
+      const int g = kc / chunks_per_g;
+      const int base = g * chunks_per_g;
+      run_group(g, kc - base, min(last - base, chunks_per_g));
+      kc = base + chunks_per_g;
     }
   } else if (col_ok) {
     for (int kc = warp; kc < k_chunks; kc += kWarps) {
@@ -105,9 +121,9 @@ void wna16_gemv_qpn_m1_sm75_kernel(
           wna16_qpn_offset(col, kc, k_chunks, n_weight, full_tiles);
       if constexpr (IS_4BIT) {
         acc = fmaf(
-            wna16_dot8_u4_qpn_unscaled_f32(
+            wna16_dot8_u4_qpn_unscaled_f32<FRAC_ZP>(
                 __ldcs(static_cast<const uint32_t*>(qweight) + off),
-                __hadd2(k1024_h2, zp2), av),
+                wna16_qpn_unscaled_zp<FRAC_ZP>(zp2), av),
             sc_f, acc);
       } else {
         acc += wna16_dot8_u8_f32(
@@ -125,9 +141,9 @@ void wna16_gemv_qpn_m1_sm75_kernel(
             wna16_qpn_offset(ucol, kc, k_chunks, n_weight, full_tiles);
         if constexpr (IS_4BIT) {
           acc_u = fmaf(
-              wna16_dot8_u4_qpn_unscaled_f32(
+              wna16_dot8_u4_qpn_unscaled_f32<FRAC_ZP>(
                   __ldcs(static_cast<const uint32_t*>(qweight) + uoff),
-                  __hadd2(k1024_h2, zpu2), av),
+                  wna16_qpn_unscaled_zp<FRAC_ZP>(zpu2), av),
               scu_f, acc_u);
         } else {
           acc_u += wna16_dot8_u8_f32(
@@ -244,8 +260,30 @@ void wna16_gemv_row_m1_sm75_kernel(
 //     100% coalesced QPN weight reads, zero K-loop SMEM, zero local spill!
 // ============================================================================
 
+// Blocks per SM of an UNROLL8 instance. The unrolled loop wants more registers
+// than a 65,536-register SM gives at this residency; asking for the residency
+// keeps the wave count of the instances without unrolling.
 template <bool IS_4BIT, bool FUSE_SILU, bool M_LE8>
-__global__ __launch_bounds__(128, 4) void wna16_tc_qpn_sm75_kernel(
+constexpr int kWna16TcUnrollBlocks =
+    IS_4BIT ? ((!FUSE_SILU && M_LE8) ? 7 : 6)
+            : (FUSE_SILU ? 6 : (M_LE8 ? 8 : 6));
+
+// The fused SiLU instances left out here would spill registers to the stack
+// under that residency; they are not unrolled by eight.
+template <bool IS_4BIT, bool FUSE_SILU, bool M_LE8, bool FEW_GROUPS>
+constexpr bool kWna16TcUnrolls =
+    !FUSE_SILU || (IS_4BIT ? !FEW_GROUPS : M_LE8);
+
+// FEW_GROUPS adds the loop for fewer groups than warps; it is an own instance
+// so that the code of the other one does not grow with it.
+// UNROLL8 takes eight chunks per iteration of the chunk loop. It is for loops of
+// eight chunks and more: a shorter loop runs in the remainder code, which was
+// 44 percent slower at four chunks (4-bit, group size 32).
+template <bool IS_4BIT, bool FUSE_SILU, bool M_LE8, bool FRAC_ZP,
+          bool FEW_GROUPS = false, bool UNROLL8 = false>
+__global__ __launch_bounds__(
+    128, UNROLL8 ? kWna16TcUnrollBlocks<IS_4BIT, FUSE_SILU, M_LE8> : 4)
+    void wna16_tc_qpn_sm75_kernel(
     const void* __restrict__ qweight, const half* __restrict__ scales,
     const void* __restrict__ qzeros, const half* __restrict__ input,
     const half* __restrict__ bias, half* __restrict__ output, int m, int n_out,
@@ -292,7 +330,7 @@ __global__ __launch_bounds__(128, 4) void wna16_tc_qpn_sm75_kernel(
 
   // Hoist scale & zero-point loads across all chunks of a quantization group!
   auto run_group_range = [&](int row_base_off, int kc_beg, int kc_end,
-                             int g_idx, float& r00, float& r01, float& r02,
+                             int kc_step, int g_idx, float& r00, float& r01, float& r02,
                              float& r03, float& r10, float& r11, float& r12,
                              float& r13, float& r20, float& r21, float& r22,
                              float& r23, float& r30, float& r31, float& r32,
@@ -306,8 +344,16 @@ __global__ __launch_bounds__(128, 4) void wna16_tc_qpn_sm75_kernel(
           qzeros, c_col, g_idx, n_weight, ng, IS_4BIT ? 4 : 8, has_zero,
           zeros_fp16, true));
       const half2 k1024_p_zp = IS_4BIT ? __hadd2(k1024_h2, zph) : zph;
+      half2 zp_word = k1024_p_zp;
+      if constexpr (FRAC_ZP) {
+        // The halves of a zero point are equal, so the addend takes the high
+        // one and needs no shuffle of its own.
+        zp_word = __halves2half2(
+            __low2half(k1024_p_zp),
+            __low2half(wna16_qpn_frac_addend(k1024_p_zp, zph, sch)));
+      }
       sc_lane = *reinterpret_cast<const uint32_t*>(&sch);
-      zp_lane = *reinterpret_cast<const uint32_t*>(&k1024_p_zp);
+      zp_lane = *reinterpret_cast<const uint32_t*>(&zp_word);
     }
     // Pre-shuffle per-column scale & zero ONCE per group (16x fewer shuffles!)
     const uint32_t sc0_u = __shfl_sync(0xffffffffu, sc_lane, g_id);
@@ -322,20 +368,32 @@ __global__ __launch_bounds__(128, 4) void wna16_tc_qpn_sm75_kernel(
       zp3_u = __shfl_sync(0xffffffffu, zp_lane, 24 + g_id);
     }
     const half2 sc0 = *reinterpret_cast<const half2*>(&sc0_u);
-    const half2 zp0 = *reinterpret_cast<const half2*>(&zp0_u);
+    half2 zp0 = *reinterpret_cast<const half2*>(&zp0_u);
     const half2 sc1 = *reinterpret_cast<const half2*>(&sc1_u);
-    const half2 zp1 = *reinterpret_cast<const half2*>(&zp1_u);
+    half2 zp1 = *reinterpret_cast<const half2*>(&zp1_u);
     const half2 sc2 = *reinterpret_cast<const half2*>(&sc2_u);
-    const half2 zp2 = *reinterpret_cast<const half2*>(&zp2_u);
+    half2 zp2 = *reinterpret_cast<const half2*>(&zp2_u);
     const half2 sc3 = *reinterpret_cast<const half2*>(&sc3_u);
-    const half2 zp3 = *reinterpret_cast<const half2*>(&zp3_u);
+    half2 zp3 = *reinterpret_cast<const half2*>(&zp3_u);
+
+    // With FRAC_ZP the word of a zero point holds 1024 + zp in its low half and
+    // the addend of the scaling FMA in its high half. deq_lane takes it apart at
+    // each use: held apart over the whole chunk loop it cost the fused SiLU
+    // instances a block per SM. The af values are zero; one per column group,
+    // as a shared one changes the code the compiler builds without FRAC_ZP.
+    half2 af0 = __float2half2_rn(0.0f), af1 = af0, af2 = af0, af3 = af0;
 
     auto deq_lane = [&](uint32_t w4_lane, uint2 w8_lane, int sl, half2 zp_h,
-                        half2 sc_h) -> uint32_t {
+                        half2 sc_h, half2 addend) -> uint32_t {
       half2 bh;
       if constexpr (IS_4BIT) {
         const uint32_t wq = __shfl_sync(0xffffffffu, w4_lane, sl);
-        bh = wna16_pair_u4_qpn_to_h2(wq >> (t_id * 4), zp_h, sc_h);
+        if constexpr (FRAC_ZP) {
+          addend = __half2half2(__high2half(zp_h));
+          zp_h = __half2half2(__low2half(zp_h));
+        }
+        bh = wna16_pair_u4_qpn_to_h2<FRAC_ZP>(wq >> (t_id * 4), zp_h, sc_h,
+                                              addend);
       } else {
         const uint32_t wx = __shfl_sync(0xffffffffu, w8_lane.x, sl);
         const uint32_t wy = __shfl_sync(0xffffffffu, w8_lane.y, sl);
@@ -345,7 +403,7 @@ __global__ __launch_bounds__(128, 4) void wna16_tc_qpn_sm75_kernel(
       return *reinterpret_cast<const uint32_t*>(&bh);
     };
 
-    for (int kc = kc_beg; kc < kc_end; ++kc) {
+    auto chunk = [&](int kc) {
       const int k_off = kc * 8 + 2 * t_id;
       const uint32_t a0 =
           r0_ok ? __ldg(reinterpret_cast<const uint32_t*>(a_r0 + k_off)) : 0u;
@@ -362,8 +420,8 @@ __global__ __launch_bounds__(128, 4) void wna16_tc_qpn_sm75_kernel(
           w8_lane = __ldcs(static_cast<const uint2*>(qweight) + off);
         }
       }
-      const uint32_t b0 = deq_lane(w4_lane, w8_lane, g_id, zp0, sc0);
-      const uint32_t b1 = deq_lane(w4_lane, w8_lane, 8 + g_id, zp1, sc1);
+      const uint32_t b0 = deq_lane(w4_lane, w8_lane, g_id, zp0, sc0, af0);
+      const uint32_t b1 = deq_lane(w4_lane, w8_lane, 8 + g_id, zp1, sc1, af1);
       if constexpr (M_LE8) {
         // Transposed C^T[16, 8] = W[16, 8] @ A[8, 8]^T -> 2x fewer MMAs!
         mma_m16n8k8_f16_f32(r00, r01, r10, r11, b0, b1, a0);
@@ -372,8 +430,10 @@ __global__ __launch_bounds__(128, 4) void wna16_tc_qpn_sm75_kernel(
         mma_m16n8k8_f16_f32(r10, r11, r12, r13, a0, a1, b1);
       }
       if constexpr (kCb > 2) {
-        const uint32_t b2 = deq_lane(w4_lane, w8_lane, 16 + g_id, zp2, sc2);
-        const uint32_t b3 = deq_lane(w4_lane, w8_lane, 24 + g_id, zp3, sc3);
+        const uint32_t b2 =
+            deq_lane(w4_lane, w8_lane, 16 + g_id, zp2, sc2, af2);
+        const uint32_t b3 =
+            deq_lane(w4_lane, w8_lane, 24 + g_id, zp3, sc3, af3);
         if constexpr (M_LE8) {
           mma_m16n8k8_f16_f32(r20, r21, r30, r31, b2, b3, a0);
         } else {
@@ -381,6 +441,17 @@ __global__ __launch_bounds__(128, 4) void wna16_tc_qpn_sm75_kernel(
           mma_m16n8k8_f16_f32(r30, r31, r32, r33, a0, a1, b3);
         }
       }
+    };
+    if constexpr (UNROLL8) {
+#pragma unroll 8
+      for (int kc = kc_beg; kc < kc_end; kc += kc_step) chunk(kc);
+    } else if constexpr (FRAC_ZP) {
+      // Left to itself the compiler built a loop for these instances that was
+      // up to 46 percent slower at group size 32.
+#pragma unroll 4
+      for (int kc = kc_beg; kc < kc_end; kc += kc_step) chunk(kc);
+    } else {
+      for (int kc = kc_beg; kc < kc_end; kc += kc_step) chunk(kc);
     }
   };
 
@@ -388,21 +459,35 @@ __global__ __launch_bounds__(128, 4) void wna16_tc_qpn_sm75_kernel(
   if (chunks_per_g > 0 && (eff_group & 7) == 0 && ng >= 4) {
     for (int g = warp; g < ng; g += 4) {
       const int kcb = g * chunks_per_g;
-      run_group_range(0, kcb, kcb + chunks_per_g, g, c00, c01, c02, c03, c10,
+      run_group_range(0, kcb, kcb + chunks_per_g, 1, g, c00, c01, c02, c03, c10,
                       c11, c12, c13, c20, c21, c22, c23, c30, c31, c32, c33);
       if constexpr (FUSE_SILU) {
-        run_group_range(n_out, kcb, kcb + chunks_per_g, g, u00, u01, u02, u03,
+        run_group_range(n_out, kcb, kcb + chunks_per_g, 1, g, u00, u01, u02, u03,
                         u10, u11, u12, u13, u20, u21, u22, u23, u30, u31, u32,
                         u33);
+      }
+    }
+  } else if (FEW_GROUPS && chunks_per_g > 0 && (eff_group & 7) == 0) {
+    // Fewer groups than warps: every warp takes every fourth chunk of a group,
+    // and the zero points are prepared once per group instead of once per chunk.
+    for (int g = 0; g < ng; ++g) {
+      const int kcb = g * chunks_per_g;
+      run_group_range(0, kcb + warp, kcb + chunks_per_g, 4, g, c00, c01, c02,
+                      c03, c10, c11, c12, c13, c20, c21, c22, c23, c30, c31,
+                      c32, c33);
+      if constexpr (FUSE_SILU) {
+        run_group_range(n_out, kcb + warp, kcb + chunks_per_g, 4, g, u00, u01,
+                        u02, u03, u10, u11, u12, u13, u20, u21, u22, u23, u30,
+                        u31, u32, u33);
       }
     }
   } else {
     for (int kc = warp; kc < k_chunks; kc += 4) {
       const int g = (kc * 8) / eff_group;
-      run_group_range(0, kc, kc + 1, g, c00, c01, c02, c03, c10, c11, c12, c13,
+      run_group_range(0, kc, kc + 1, 1, g, c00, c01, c02, c03, c10, c11, c12, c13,
                       c20, c21, c22, c23, c30, c31, c32, c33);
       if constexpr (FUSE_SILU) {
-        run_group_range(n_out, kc, kc + 1, g, u00, u01, u02, u03, u10, u11, u12,
+        run_group_range(n_out, kc, kc + 1, 1, g, u00, u01, u02, u03, u10, u11, u12,
                         u13, u20, u21, u22, u23, u30, u31, u32, u33);
       }
     }

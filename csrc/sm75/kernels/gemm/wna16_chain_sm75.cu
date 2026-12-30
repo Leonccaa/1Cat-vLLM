@@ -170,24 +170,24 @@ static __device__ __forceinline__ half2 wna16_pair_u4_to_h2(
   return __hmul2(__hsub2(q, zp_h2), sc_h2);
 }
 
-// Single-LOP3 exact pair dequant for canonical AWQ_QPN 4-bit ([k0,k2,k4,k6,k1,k3,k5,k7]).
-// `shifted_word = word >> (pair_idx * 4)` has k_{2p} in bits [3:0] and k_{2p+1} in [19:16].
-static __device__ __forceinline__ half2 wna16_pair_u4_qpn_to_h2(
-    uint32_t shifted_word, half2 k1024_plus_zp, half2 sc_h2) {
-  uint32_t u;
-#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 700)
-  asm("lop3.b32 %0, %1, %2, %3, 0xEA;"
-      : "=r"(u)
-      : "r"(shifted_word), "n"(0x000F000Fu), "n"(0x64006400u));
-#else
-  u = (shifted_word & 0x000F000Fu) | 0x64006400u;
-#endif
-  return __hmul2(__hsub2(*reinterpret_cast<const half2*>(&u), k1024_plus_zp),
-                 sc_h2);
+// The 4-bit AWQ_QPN kernels carry a FRAC_ZP flag, set for FP16 zero points. FP16
+// has no fraction bits left at 1024, so 1024 + zp is rounded to an integer.
+// Without the flag (no zero point, packed integer zero points) that sum is exact
+// and is subtracted in one step. With it, the scaled dequantisation adds what the
+// rounding dropped as the addend of the scaling FMA, and the GEMV, which scales
+// after the sum, subtracts 1024 and the zero point one after the other.
+static __device__ __forceinline__ half2 wna16_qpn_frac_addend(
+    half2 k1024_plus_zp, half2 zp_h2, half2 sc_h2) {
+  constexpr uint32_t k1024u = 0x64006400u;
+  const half2 k1024 = *reinterpret_cast<const half2*>(&k1024u);
+  return __hmul2(__hsub2(__hsub2(k1024_plus_zp, k1024), zp_h2), sc_h2);
 }
 
-static __device__ __forceinline__ half2 wna16_pair_u4_qpn_unscaled_h2(
-    uint32_t shifted_word, half2 k1024_plus_zp) {
+// Single-LOP3 exact pair dequant for canonical AWQ_QPN 4-bit ([k0,k2,k4,k6,k1,k3,k5,k7]).
+// `shifted_word = word >> (pair_idx * 4)` has k_{2p} in bits [3:0] and k_{2p+1} in [19:16].
+template <bool FRAC_ZP>
+static __device__ __forceinline__ half2 wna16_pair_u4_qpn_to_h2(
+    uint32_t shifted_word, half2 k1024_plus_zp, half2 sc_h2, half2 frac_addend) {
   uint32_t u;
 #if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 700)
   asm("lop3.b32 %0, %1, %2, %3, 0xEA;"
@@ -196,7 +196,45 @@ static __device__ __forceinline__ half2 wna16_pair_u4_qpn_unscaled_h2(
 #else
   u = (shifted_word & 0x000F000Fu) | 0x64006400u;
 #endif
-  return __hsub2(*reinterpret_cast<const half2*>(&u), k1024_plus_zp);
+  const half2 d =
+      __hsub2(*reinterpret_cast<const half2*>(&u), k1024_plus_zp);
+  if constexpr (FRAC_ZP) {
+    return __hfma2(d, sc_h2, frac_addend);
+  } else {
+    return __hmul2(d, sc_h2);
+  }
+}
+
+// `zp_arg` is zp with FRAC_ZP and 1024 + zp without.
+template <bool FRAC_ZP>
+static __device__ __forceinline__ half2 wna16_qpn_unscaled_zp(half2 zp_h2) {
+  if constexpr (FRAC_ZP) {
+    return zp_h2;
+  } else {
+    constexpr uint32_t k1024u = 0x64006400u;
+    return __hadd2(*reinterpret_cast<const half2*>(&k1024u), zp_h2);
+  }
+}
+
+template <bool FRAC_ZP>
+static __device__ __forceinline__ half2 wna16_pair_u4_qpn_unscaled_h2(
+    uint32_t shifted_word, half2 zp_arg) {
+  uint32_t u;
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 700)
+  asm("lop3.b32 %0, %1, %2, %3, 0xEA;"
+      : "=r"(u)
+      : "r"(shifted_word), "n"(0x000F000Fu), "n"(0x64006400u));
+#else
+  u = (shifted_word & 0x000F000Fu) | 0x64006400u;
+#endif
+  if constexpr (FRAC_ZP) {
+    constexpr uint32_t k1024u = 0x64006400u;
+    return __hsub2(__hsub2(*reinterpret_cast<const half2*>(&u),
+                           *reinterpret_cast<const half2*>(&k1024u)),
+                   zp_arg);
+  } else {
+    return __hsub2(*reinterpret_cast<const half2*>(&u), zp_arg);
+  }
 }
 
 static __device__ __forceinline__ half2 wna16_pair_u8_to_h2(
@@ -209,12 +247,13 @@ static __device__ __forceinline__ half2 wna16_pair_u8_to_h2(
   return __hmul2(__hsub2(q, zp_h2), sc_h2);
 }
 
+template <bool FRAC_ZP>
 static __device__ __forceinline__ float wna16_dot8_u4_qpn_unscaled_f32(
-    uint32_t word, half2 k1024_plus_zp, uint4 av) {
-  const half2 w0 = wna16_pair_u4_qpn_unscaled_h2(word, k1024_plus_zp);
-  const half2 w1 = wna16_pair_u4_qpn_unscaled_h2(word >> 4, k1024_plus_zp);
-  const half2 w2 = wna16_pair_u4_qpn_unscaled_h2(word >> 8, k1024_plus_zp);
-  const half2 w3 = wna16_pair_u4_qpn_unscaled_h2(word >> 12, k1024_plus_zp);
+    uint32_t word, half2 zp_arg, uint4 av) {
+  const half2 w0 = wna16_pair_u4_qpn_unscaled_h2<FRAC_ZP>(word, zp_arg);
+  const half2 w1 = wna16_pair_u4_qpn_unscaled_h2<FRAC_ZP>(word >> 4, zp_arg);
+  const half2 w2 = wna16_pair_u4_qpn_unscaled_h2<FRAC_ZP>(word >> 8, zp_arg);
+  const half2 w3 = wna16_pair_u4_qpn_unscaled_h2<FRAC_ZP>(word >> 12, zp_arg);
   half2 p = __hmul2(w0, *reinterpret_cast<const half2*>(&av.x));
   p = __hfma2(w1, *reinterpret_cast<const half2*>(&av.y), p);
   p = __hfma2(w2, *reinterpret_cast<const half2*>(&av.z), p);
@@ -271,6 +310,7 @@ static __device__ __forceinline__ float wna16_dot8_u8_f32(
   return s;
 }
 
+template <bool FRAC_ZP>
 __global__ __launch_bounds__(256, 4) void dequant_wna16_slice_sm75_kernel(
     const void* __restrict__ qweight, const half* __restrict__ scales,
     const void* __restrict__ qzeros, half* __restrict__ out_fp16, int n_off,
@@ -301,10 +341,14 @@ __global__ __launch_bounds__(256, 4) void dequant_wna16_slice_sm75_kernel(
       constexpr uint32_t k1024u = 0x64006400u;
       const half2 k1024_p_zp =
           __hadd2(*reinterpret_cast<const half2*>(&k1024u), zp2);
-      h0 = wna16_pair_u4_qpn_to_h2(word, k1024_p_zp, sc2);
-      h1 = wna16_pair_u4_qpn_to_h2(word >> 4, k1024_p_zp, sc2);
-      h2 = wna16_pair_u4_qpn_to_h2(word >> 8, k1024_p_zp, sc2);
-      h3 = wna16_pair_u4_qpn_to_h2(word >> 12, k1024_p_zp, sc2);
+      half2 addend = __float2half2_rn(0.0f);
+      if constexpr (FRAC_ZP) {
+        addend = wna16_qpn_frac_addend(k1024_p_zp, zp2, sc2);
+      }
+      h0 = wna16_pair_u4_qpn_to_h2<FRAC_ZP>(word, k1024_p_zp, sc2, addend);
+      h1 = wna16_pair_u4_qpn_to_h2<FRAC_ZP>(word >> 4, k1024_p_zp, sc2, addend);
+      h2 = wna16_pair_u4_qpn_to_h2<FRAC_ZP>(word >> 8, k1024_p_zp, sc2, addend);
+      h3 = wna16_pair_u4_qpn_to_h2<FRAC_ZP>(word >> 12, k1024_p_zp, sc2, addend);
     } else {
       h0 = wna16_pair_u4_to_h2(word, zp2, sc2);
       h1 = wna16_pair_u4_to_h2(word >> 8, zp2, sc2);
@@ -368,6 +412,28 @@ __global__ __launch_bounds__(256, 4) void wna16_add_bias_slice_sm75_kernel(
                              __half2float(__ldg(bias + n0 + c)));
 }
 
+// Whether the kernels have to keep the fraction of the zero points (FRAC_ZP).
+// Only the 4-bit AWQ_QPN decode adds 1024 to them.
+static bool wna16_frac_zp(int32_t bits, bool is_qpn, const void* qzeros,
+                          bool has_zero_point, bool zeros_are_fp16) {
+  return bits == 4 && is_qpn && has_zero_point && zeros_are_fp16 &&
+         qzeros != nullptr;
+}
+
+// One thread per group of 8 weights; the caller checks the launch.
+template <typename... Args>
+static void launch_wna16_dequant_slice(bool frac_zp, size_t total,
+                                       cudaStream_t cu_stream, Args... args) {
+  const unsigned blocks = static_cast<unsigned>((total + 255u) / 256u);
+  if (frac_zp) {
+    dequant_wna16_slice_sm75_kernel<true><<<blocks, 256, 0, cu_stream>>>(
+        args...);
+  } else {
+    dequant_wna16_slice_sm75_kernel<false><<<blocks, 256, 0, cu_stream>>>(
+        args...);
+  }
+}
+
 OnecatStatus launch_wna16_direct_sm75(const OnecatGemmWna16Desc* desc,
                                       int32_t n_out, int32_t eff_group,
                                       int32_t ng, bool is_qpn,
@@ -378,12 +444,16 @@ OnecatStatus launch_wna16_direct_sm75(const OnecatGemmWna16Desc* desc,
   auto* out = static_cast<half*>(desc->output);
   const bool is4 = (desc->bits == 4);
   const bool fs = desc->fuse_silu_mul;
+  const bool frac_zp =
+      wna16_frac_zp(desc->bits, is_qpn, desc->qzeros, desc->has_zero_point,
+                    desc->zeros_are_fp16);
 
   if (desc->m == 1) {
-    auto dispatch_m1 = [&]<bool B4, bool FS>() -> OnecatStatus {
+    auto dispatch_m1 = [&]<bool B4, bool FS, bool FRAC_ZP>() -> OnecatStatus {
       if (is_qpn) {
         const unsigned gx = static_cast<unsigned>(ceil_div(n_out, 32));
-        wna16_gemv_qpn_m1_sm75_kernel<B4, FS><<<gx, 256, 0, cu_stream>>>(
+        wna16_gemv_qpn_m1_sm75_kernel<B4, FS, FRAC_ZP>
+            <<<gx, 256, 0, cu_stream>>>(
             desc->qweight, sc, desc->qzeros, inp, bi, out, n_out, desc->n,
             desc->k, eff_group, ng, desc->has_zero_point, desc->zeros_are_fp16);
         return check_kernel_launch("wna16_gemv_qpn_m1_sm75");
@@ -394,22 +464,52 @@ OnecatStatus launch_wna16_direct_sm75(const OnecatGemmWna16Desc* desc,
           desc->k, eff_group, ng, desc->has_zero_point, desc->zeros_are_fp16);
       return check_kernel_launch("wna16_gemv_row_m1_sm75");
     };
-    if (is4) {
-      return fs ? dispatch_m1.template operator()<true, true>()
-                : dispatch_m1.template operator()<true, false>();
+    if (frac_zp) {
+      return fs ? dispatch_m1.template operator()<true, true, true>()
+                : dispatch_m1.template operator()<true, false, true>();
     }
-    return fs ? dispatch_m1.template operator()<false, true>()
-              : dispatch_m1.template operator()<false, false>();
+    if (is4) {
+      return fs ? dispatch_m1.template operator()<true, true, false>()
+                : dispatch_m1.template operator()<true, false, false>();
+    }
+    return fs ? dispatch_m1.template operator()<false, true, false>()
+              : dispatch_m1.template operator()<false, false, false>();
   }
 
   // M >= 2: Native Turing m16n8k8 TensorCore WNA16 kernel!
   const bool le8 = (desc->m <= 8);
   const unsigned gy = le8 ? 1u : static_cast<unsigned>(ceil_div(desc->m, 16));
-  auto dispatch_tc = [&]<bool B4, bool FS, bool LE8>() -> OnecatStatus {
+  auto dispatch_tc = [&]<bool B4, bool FS, bool LE8,
+                        bool FRAC_ZP>() -> OnecatStatus {
     if (is_qpn) {
       constexpr int kTileN = (!LE8 && FS) ? 16 : 32;
       const dim3 grid(static_cast<unsigned>(ceil_div(n_out, kTileN)), gy);
-      wna16_tc_qpn_sm75_kernel<B4, FS, LE8><<<grid, 128, 0, cu_stream>>>(
+      auto* kernel = wna16_tc_qpn_sm75_kernel<B4, FS, LE8, FRAC_ZP>;
+      // Chunks per loop of a warp: a whole group, or every fourth chunk of it
+      // with fewer groups than warps (FRAC_ZP only; without it such a launch
+      // runs one chunk per loop).
+      const bool grouped = (eff_group & 7) == 0;
+      const int loop_chunks = !grouped ? 0
+                              : ng >= 4 ? eff_group >> 3
+                              : FRAC_ZP ? eff_group >> 5
+                                        : 0;
+      const bool unroll = loop_chunks >= 8;
+      if constexpr (FRAC_ZP) {
+        if (ng < 4) {
+          kernel = wna16_tc_qpn_sm75_kernel<B4, FS, LE8, true, true>;
+          if constexpr (kWna16TcUnrolls<B4, FS, LE8, true>) {
+            if (unroll) {
+              kernel = wna16_tc_qpn_sm75_kernel<B4, FS, LE8, true, true, true>;
+            }
+          }
+        }
+      }
+      if constexpr (kWna16TcUnrolls<B4, FS, LE8, false>) {
+        if (unroll && !(FRAC_ZP && ng < 4)) {
+          kernel = wna16_tc_qpn_sm75_kernel<B4, FS, LE8, FRAC_ZP, false, true>;
+        }
+      }
+      kernel<<<grid, 128, 0, cu_stream>>>(
           desc->qweight, sc, desc->qzeros, inp, bi, out, desc->m, n_out,
           desc->n, desc->k, eff_group, ng, desc->has_zero_point,
           desc->zeros_are_fp16);
@@ -422,20 +522,28 @@ OnecatStatus launch_wna16_direct_sm75(const OnecatGemmWna16Desc* desc,
     return check_kernel_launch("wna16_tc_row_sm75");
   };
 
+  if (frac_zp) {
+    if (fs) {
+      return le8 ? dispatch_tc.template operator()<true, true, true, true>()
+                 : dispatch_tc.template operator()<true, true, false, true>();
+    }
+    return le8 ? dispatch_tc.template operator()<true, false, true, true>()
+               : dispatch_tc.template operator()<true, false, false, true>();
+  }
   if (is4) {
     if (fs) {
-      return le8 ? dispatch_tc.template operator()<true, true, true>()
-                 : dispatch_tc.template operator()<true, true, false>();
+      return le8 ? dispatch_tc.template operator()<true, true, true, false>()
+                 : dispatch_tc.template operator()<true, true, false, false>();
     }
-    return le8 ? dispatch_tc.template operator()<true, false, true>()
-               : dispatch_tc.template operator()<true, false, false>();
+    return le8 ? dispatch_tc.template operator()<true, false, true, false>()
+               : dispatch_tc.template operator()<true, false, false, false>();
   }
   if (fs) {
-    return le8 ? dispatch_tc.template operator()<false, true, true>()
-               : dispatch_tc.template operator()<false, true, false>();
+    return le8 ? dispatch_tc.template operator()<false, true, true, false>()
+               : dispatch_tc.template operator()<false, true, false, false>();
   }
-  return le8 ? dispatch_tc.template operator()<false, false, true>()
-             : dispatch_tc.template operator()<false, false, false>();
+  return le8 ? dispatch_tc.template operator()<false, false, true, false>()
+             : dispatch_tc.template operator()<false, false, false, false>();
 }
 
 }  // namespace
@@ -526,10 +634,11 @@ extern "C" OnecatStatus onecat_dequant_wna16_to_fp16(
   }
   const bool is_qpn = (desc->layout == ONECAT_LAYOUT_AWQ_QPN);
   const size_t total = static_cast<size_t>(desc->n) * (desc->k >> 3);
-  dequant_wna16_slice_sm75_kernel<<<static_cast<unsigned>((total + 255u) / 256u),
-                                    256, 0,
-                                    onecat::detail::unwrap_stream(stream)>>>(
-      desc->qweight, static_cast<const half*>(desc->scales), desc->qzeros,
+  launch_wna16_dequant_slice(
+      wna16_frac_zp(desc->bits, is_qpn, desc->qzeros, desc->has_zero_point,
+                    desc->zeros_are_fp16),
+      total, onecat::detail::unwrap_stream(stream), desc->qweight,
+      static_cast<const half*>(desc->scales), desc->qzeros,
       static_cast<half*>(desc->out_fp16), 0, desc->n, desc->n, desc->k,
       desc->bits, eff_group, ng, desc->has_zero_point, desc->zeros_are_fp16,
       is_qpn);
@@ -561,6 +670,9 @@ extern "C" OnecatStatus onecat_gemm_wna16(OnecatSession sess,
   }
   cudaStream_t cu_stream = onecat::detail::unwrap_stream(stream);
   const bool is_qpn = (desc->layout == ONECAT_LAYOUT_AWQ_QPN);
+  const bool frac_zp =
+      wna16_frac_zp(desc->bits, is_qpn, desc->qzeros, desc->has_zero_point,
+                    desc->zeros_are_fp16);
 
   // Decode fast path (M <= 16) or zero-workspace fallback (zero cudaMalloc!).
   if (desc->m <= 16 || sess == nullptr || desc->workspace == nullptr ||
@@ -600,9 +712,9 @@ extern "C" OnecatStatus onecat_gemm_wna16(OnecatSession sess,
       const int32_t cur =
           std::min<int32_t>(static_cast<int32_t>(chunk_n), n_out - n0);
       const size_t total = static_cast<size_t>(cur) * (desc->k >> 3);
-      dequant_wna16_slice_sm75_kernel<<<
-          static_cast<unsigned>((total + 255u) / 256u), 256, 0, cu_stream>>>(
-          desc->qweight, static_cast<const half*>(desc->scales), desc->qzeros,
+      launch_wna16_dequant_slice(
+          frac_zp, total, cu_stream, desc->qweight,
+          static_cast<const half*>(desc->scales), desc->qzeros,
           w_fp16, n0, cur, desc->n, desc->k, desc->bits, eff_group, ng,
           desc->has_zero_point, desc->zeros_are_fp16, is_qpn);
       st = check_kernel_launch("dequant_wna16_slice_sm75");
@@ -661,15 +773,16 @@ extern "C" OnecatStatus onecat_gemm_wna16(OnecatSession sess,
     auto* w_fp16 = reinterpret_cast<half*>(ws_bytes);
     auto* gu_buf = reinterpret_cast<half*>(ws_bytes + w_bytes);
     const size_t total = static_cast<size_t>(cur) * (desc->k >> 3);
-    const unsigned dblk = static_cast<unsigned>((total + 255u) / 256u);
-    dequant_wna16_slice_sm75_kernel<<<dblk, 256, 0, cu_stream>>>(
-        desc->qweight, static_cast<const half*>(desc->scales), desc->qzeros,
+    launch_wna16_dequant_slice(
+        frac_zp, total, cu_stream, desc->qweight,
+        static_cast<const half*>(desc->scales), desc->qzeros,
         w_fp16, n0, cur, desc->n, desc->k, desc->bits, eff_group, ng,
         desc->has_zero_point, desc->zeros_are_fp16, is_qpn);
     st = check_kernel_launch("dequant_wna16_slice_sm75(gate)");
     if (st != ONECAT_OK) return st;
-    dequant_wna16_slice_sm75_kernel<<<dblk, 256, 0, cu_stream>>>(
-        desc->qweight, static_cast<const half*>(desc->scales), desc->qzeros,
+    launch_wna16_dequant_slice(
+        frac_zp, total, cu_stream, desc->qweight,
+        static_cast<const half*>(desc->scales), desc->qzeros,
         w_fp16 + static_cast<size_t>(cur) * desc->k, n_out + n0, cur, desc->n,
         desc->k, desc->bits, eff_group, ng, desc->has_zero_point,
         desc->zeros_are_fp16, is_qpn);
