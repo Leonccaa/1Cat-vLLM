@@ -25,7 +25,16 @@ async fn test_a_picture_sent_again_is_prepared_once_and_reads_the_same() {
     let (cache, meta) = (PictureCache::default(), test_vision_meta());
     let prompt = async |desk: Option<PictureDesk<'_>>, limit: usize| {
         let mel = AudioMelConfig::default();
-        let media = decode_media_parts(&parts, &client, &policy, &mel, limit, desk).await?;
+        let media = decode_media_parts(
+            &parts,
+            &client,
+            &policy,
+            &mel,
+            Transparency::OverWhite,
+            limit,
+            desk,
+        )
+        .await?;
         let bounds = desk.map_or_else(VisionPixelBounds::default, |d| d.request_bounds);
         let text = format!("A{VISION_PLACEHOLDER}BC{VISION_PLACEHOLDER}D");
         expand_media_prompt_with(&text, media, &meta, bounds, |s| {

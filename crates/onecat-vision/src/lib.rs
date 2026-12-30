@@ -62,11 +62,11 @@ pub use pixtral_vit::{
 };
 pub use preprocess::{
     MAX_IMAGE_DIM, MAX_IMAGE_PIXELS, MediaStepItem, PreparedVisionBatch, PreprocessConfig,
-    ResizedGrid, RgbImage, Rope2DTables, build_rope_2d_tables, decode_base64_data_url,
-    decode_image_bytes, decode_image_data_url, decode_ppm, decode_raw_rgb, fnv1a_64_bytes,
-    fnv1a_64_image, pack_rgb_patches, pack_rgb_video_slice, prepare_media_step_batch,
-    prepare_step_vision_batch, prepare_video_batch, prepare_vision_batch, resize_rgb_bilinear,
-    smart_resize_grid,
+    ResizedGrid, RgbImage, Rope2DTables, Transparency, build_rope_2d_tables,
+    decode_base64_data_url, decode_image_bytes, decode_image_data_url, decode_ppm, decode_raw_rgb,
+    fnv1a_64_bytes, fnv1a_64_image, pack_rgb_patches, pack_rgb_video_slice,
+    prepare_media_step_batch, prepare_step_vision_batch, prepare_video_batch, prepare_vision_batch,
+    resize_rgb_bilinear, smart_resize_grid,
 };
 pub use tower::{
     VisionBlockWeights, VisionLayerNormWeights, VisionLinear, VisionMlpWeights, VisionTower,

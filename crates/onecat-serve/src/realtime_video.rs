@@ -8,9 +8,9 @@ use anyhow::{Context, Result, bail};
 use base64::Engine as _;
 use onecat_vision::{
     AudioFeatures, AudioMelConfig, DEFAULT_AUDIO_SAMPLE_RATE, DecodedAudio, MAX_AUDIO_BYTES,
-    RgbImage, VisionArch, VisionModelMetadata, decode_base64_data_url, decode_image_bytes,
-    decode_wav_mono_f32_to_rate, extract_log_mel_spectrogram, fnv1a_64_image, resize_rgb_bilinear,
-    smart_resize_grid,
+    RgbImage, Transparency, VisionArch, VisionModelMetadata, decode_base64_data_url,
+    decode_image_bytes, decode_wav_mono_f32_to_rate, extract_log_mel_spectrogram, fnv1a_64_image,
+    resize_rgb_bilinear, smart_resize_grid,
 };
 
 use crate::realtime_types::{
@@ -241,7 +241,10 @@ impl VideoStreamBuffer {
 }
 
 /// Decodes a raw base64 or `data:image/...;base64,...` frame payload into an `RgbImage`.
-pub fn decode_realtime_image_payload(raw_or_data_url: &str) -> Result<RgbImage> {
+pub fn decode_realtime_image_payload(
+    raw_or_data_url: &str,
+    transparency: Transparency,
+) -> Result<RgbImage> {
     let trimmed = raw_or_data_url.trim();
     if trimmed.is_empty() {
         bail!("empty image payload");
@@ -275,7 +278,7 @@ pub fn decode_realtime_image_payload(raw_or_data_url: &str) -> Result<RgbImage> 
             bytes.len()
         );
     }
-    decode_image_bytes(&bytes, None).context("failed to decode realtime image bytes")
+    decode_image_bytes(&bytes, None, transparency).context("failed to decode realtime image bytes")
 }
 
 /// Decodes and pre-resizes a realtime frame on arrival (off the response critical path)
@@ -285,7 +288,7 @@ pub fn decode_and_presize_realtime_frame(
     meta: VisionModelMetadata,
     bounds: VisionPixelBounds,
 ) -> Result<RgbImage> {
-    let img = decode_realtime_image_payload(payload)?;
+    let img = decode_realtime_image_payload(payload, meta.arch.transparency())?;
     if meta.arch != VisionArch::QwenVl {
         return Ok(img);
     }

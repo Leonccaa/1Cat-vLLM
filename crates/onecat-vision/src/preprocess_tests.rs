@@ -61,7 +61,7 @@ fn test_ppm_and_base64_data_url_decode() {
         "data:image/x-portable-pixmap;base64,{}",
         base64::engine::general_purpose::STANDARD.encode(&p6)
     );
-    let img = decode_image_data_url(&url, None).unwrap();
+    let img = decode_image_data_url(&url, None, Transparency::Discard).unwrap();
     assert_eq!((img.width, img.height), (2, 2));
     assert_eq!(img.data[9..12], [100, 110, 120]);
     assert_eq!(
@@ -214,7 +214,7 @@ fn test_decode_rejects_ppm_and_png_dimension_bombs_before_allocation() {
     png.extend_from_slice(&0u32.to_be_bytes());
     png.extend_from_slice(b"IDAT");
     png.extend_from_slice(&crc32(b"IDAT").to_be_bytes());
-    let err = decode_image_bytes(&png, None).unwrap_err();
+    let err = decode_image_bytes(&png, None, Transparency::Discard).unwrap_err();
     assert!(
         err.to_string().contains("pixel count") || err.to_string().contains("limits"),
         "unexpected error: {err}"

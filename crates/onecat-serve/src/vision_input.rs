@@ -14,7 +14,7 @@ use base64::Engine as _;
 use futures::future::try_join_all;
 use onecat_engine::VisionImageInput;
 use onecat_vision::{
-    RgbImage, VisionAdapterConfig, VisionModelMetadata, build_mrope_3d_positions,
+    RgbImage, Transparency, VisionAdapterConfig, VisionModelMetadata, build_mrope_3d_positions,
     decode_base64_data_url, decode_image_bytes,
 };
 use tokio::sync::Semaphore;
@@ -207,14 +207,19 @@ pub fn collect_message_media_ordered(
     out
 }
 
-async fn decode_bytes_blocking(bytes: Vec<u8>, label: String) -> Result<RgbImage> {
+async fn decode_bytes_blocking(
+    bytes: Vec<u8>,
+    label: String,
+    transparency: Transparency,
+) -> Result<RgbImage> {
     run_bounded_blocking(move || {
-        decode_image_bytes(&bytes, None).with_context(|| format!("failed to decode {label}"))
+        decode_image_bytes(&bytes, None, transparency)
+            .with_context(|| format!("failed to decode {label}"))
     })
     .await
 }
 
-async fn decode_base64_blocking(b64: String) -> Result<RgbImage> {
+async fn decode_base64_blocking(b64: String, transparency: Transparency) -> Result<RgbImage> {
     run_bounded_blocking(move || {
         let bytes = if b64.bytes().any(|b| b.is_ascii_whitespace()) {
             let cleaned: Vec<u8> = b64.bytes().filter(|b| !b.is_ascii_whitespace()).collect();
@@ -227,7 +232,8 @@ async fn decode_base64_blocking(b64: String) -> Result<RgbImage> {
                 .context("failed to decode base64 image payload")?
         };
         check_payload_size("base64 image payload", bytes.len())?;
-        decode_image_bytes(&bytes, None).context("failed to decode base64 image payload")
+        decode_image_bytes(&bytes, None, transparency)
+            .context("failed to decode base64 image payload")
     })
     .await
 }
@@ -328,27 +334,24 @@ async fn fetch_remote_media_bytes(
     fetch_remote_media_bytes_capped(url, http, policy, MAX_IMAGE_PAYLOAD_BYTES, "image").await
 }
 
-/// Decodes one `ImagePart` off the Tokio worker pool using the default strict security policy.
-pub async fn decode_image_part(part: &ImagePart, http: &reqwest::Client) -> Result<RgbImage> {
-    decode_image_part_with_policy(part, http, &MediaSecurityPolicy::default()).await
-}
-
 /// Decodes one `ImagePart` enforcing `policy` for remote `http(s)://` SSRF and `file://` allowlist.
 pub async fn decode_image_part_with_policy(
     part: &ImagePart,
     http: &reqwest::Client,
     policy: &MediaSecurityPolicy,
+    transparency: Transparency,
 ) -> Result<RgbImage> {
     if let Some(ref raw) = part.raw_bytes {
         check_payload_size("base64 image payload", raw.len())?;
-        return decode_bytes_blocking(raw.clone(), "base64 image payload".into()).await;
+        let label = "base64 image payload".into();
+        return decode_bytes_blocking(raw.clone(), label, transparency).await;
     }
     if let Some(ref b64) = part.base64_data {
         let est = part
             .decoded_bytes
             .unwrap_or_else(|| (b64.len() / 4).saturating_mul(3).saturating_add(3));
         check_payload_size("base64 image payload", est)?;
-        return decode_base64_blocking(b64.clone()).await;
+        return decode_base64_blocking(b64.clone(), transparency).await;
     }
     let Some(ref url) = part.url else {
         bail!("image block has neither valid base64 image data nor an image URL");
@@ -363,13 +366,15 @@ pub async fn decode_image_part_with_policy(
             let (_mime, bytes) =
                 decode_base64_data_url(&owned_url).context("failed to decode image data URL")?;
             check_payload_size("data URL image payload", bytes.len())?;
-            decode_image_bytes(&bytes, None).context("failed to decode image data URL")
+            decode_image_bytes(&bytes, None, transparency)
+                .context("failed to decode image data URL")
         })
         .await;
     }
     if is_http_scheme(url) {
         let bytes = fetch_remote_media_bytes(url, http, policy).await?;
-        return decode_bytes_blocking(bytes, format!("remote image '{url}'")).await;
+        let label = format!("remote image '{url}'");
+        return decode_bytes_blocking(bytes, label, transparency).await;
     }
     if let Some(path) = url.strip_prefix("file://") {
         let safe_path = validate_local_media_path(path, policy)?;
@@ -382,7 +387,8 @@ pub async fn decode_image_part_with_policy(
             .await
             .with_context(|| format!("failed to read local image '{path}'"))?;
         check_payload_size(&format!("local image '{path}'"), bytes.len())?;
-        return decode_bytes_blocking(bytes, format!("local image '{path}'")).await;
+        let label = format!("local image '{path}'");
+        return decode_bytes_blocking(bytes, label, transparency).await;
     }
     bail!("unsupported image URL scheme '{url}' (expected data:, http://, https://, or file://)")
 }
@@ -392,6 +398,7 @@ struct MediaDecodeCtx<'a> {
     http: &'a reqwest::Client,
     policy: &'a MediaSecurityPolicy,
     mel_cfg: &'a AudioMelConfig,
+    transparency: Transparency,
     fetch_sem: &'a Semaphore,
     decoded_budget: &'a AtomicUsize,
     max_decoded_bytes: usize,
@@ -416,7 +423,7 @@ async fn decode_image_part_bounded(part: &ImagePart, ctx: &MediaDecodeCtx<'_>) -
             ctx.max_decoded_bytes
         );
     }
-    let img = decode_image_part_with_policy(part, ctx.http, ctx.policy).await?;
+    let img = decode_image_part_with_policy(part, ctx.http, ctx.policy, ctx.transparency).await?;
     reserve_decoded_bytes(ctx.decoded_budget, img.data.len(), ctx.max_decoded_bytes)?;
     Ok(img)
 }
@@ -496,9 +503,19 @@ pub async fn decode_media_parts_with_budget(
     http: &reqwest::Client,
     policy: &MediaSecurityPolicy,
     max_decoded_bytes: usize,
+    transparency: Transparency,
 ) -> Result<Vec<DecodedMedia>> {
     let mel = AudioMelConfig::default();
-    decode_media_parts(media_parts, http, policy, &mel, max_decoded_bytes, None).await
+    decode_media_parts(
+        media_parts,
+        http,
+        policy,
+        &mel,
+        transparency,
+        max_decoded_bytes,
+        None,
+    )
+    .await
 }
 
 async fn decode_media_parts(
@@ -506,6 +523,7 @@ async fn decode_media_parts(
     http: &reqwest::Client,
     policy: &MediaSecurityPolicy,
     mel_cfg: &AudioMelConfig,
+    transparency: Transparency,
     max_decoded_bytes: usize,
     desk: Option<PictureDesk<'_>>,
 ) -> Result<Vec<DecodedMedia>> {
@@ -515,6 +533,7 @@ async fn decode_media_parts(
         http,
         policy,
         mel_cfg,
+        transparency,
         fetch_sem: &fetch_sem,
         decoded_budget: &decoded_budget,
         max_decoded_bytes,
@@ -528,16 +547,12 @@ async fn decode_media_parts(
     .await
 }
 
-/// Decodes one `MediaPart` (static image or multi-frame video clip) using default security policy.
-pub async fn decode_media_part(part: &MediaPart, http: &reqwest::Client) -> Result<DecodedMedia> {
-    decode_media_part_with_policy(part, http, &MediaSecurityPolicy::default()).await
-}
-
 /// Decodes one `MediaPart` enforcing `policy` on all image/video frame URLs and local paths.
 pub async fn decode_media_part_with_policy(
     part: &MediaPart,
     http: &reqwest::Client,
     policy: &MediaSecurityPolicy,
+    transparency: Transparency,
 ) -> Result<DecodedMedia> {
     let fetch_sem = Semaphore::new(MEDIA_FETCH_CONCURRENCY);
     let decoded_budget = AtomicUsize::new(0);
@@ -546,6 +561,7 @@ pub async fn decode_media_part_with_policy(
         http,
         policy,
         mel_cfg: &mel_cfg,
+        transparency,
         fetch_sem: &fetch_sem,
         decoded_budget: &decoded_budget,
         max_decoded_bytes: MAX_REQUEST_DECODED_BYTES,
@@ -743,6 +759,7 @@ pub async fn prepare_media_prompt_async(
         &state.http_client,
         policy,
         &mel_cfg,
+        state.vision_meta.arch.transparency(),
         MAX_REQUEST_DECODED_BYTES,
         Some(desk),
     )

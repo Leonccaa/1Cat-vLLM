@@ -8,7 +8,7 @@ use anyhow::{Context, Result, bail};
 use crate::pixtral_preprocess::resize_rgb_bicubic;
 use crate::preprocess_decode::validate_image_dims;
 pub use crate::preprocess_decode::{
-    MAX_IMAGE_DIM, MAX_IMAGE_PIXELS, decode_base64_data_url, decode_image_bytes,
+    MAX_IMAGE_DIM, MAX_IMAGE_PIXELS, Transparency, decode_base64_data_url, decode_image_bytes,
     decode_image_data_url, decode_ppm, decode_raw_rgb, fnv1a_64_bytes, fnv1a_64_image,
 };
 pub use crate::preprocess_video::{

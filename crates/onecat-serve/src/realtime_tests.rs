@@ -3,7 +3,7 @@
 // 1Cat-vLLM 2.0.1 — Unit tests for Omni realtime video-frame dedup, audio VAD, and protocol wiring.
 
 use base64::Engine as _;
-use onecat_vision::RgbImage;
+use onecat_vision::{RgbImage, VisionArch, VisionModelMetadata};
 use serde_json::json;
 
 use crate::realtime_types::{
@@ -11,7 +11,7 @@ use crate::realtime_types::{
 };
 use crate::realtime_video::{
     AudioStreamBuffer, FrameIngestOutcome, VadTransition, VideoStreamBuffer, compute_luma_8x8,
-    compute_pcm16_rms, mean_luma_delta,
+    compute_pcm16_rms, decode_and_presize_realtime_frame, mean_luma_delta,
 };
 use crate::vision_input::{DecodedMedia, VisionPixelBounds};
 
@@ -413,4 +413,25 @@ fn openai_and_dashscope_compat_vad_rate_and_delta_type() {
         ev_text_delta_compat("r1", "i1", "ok", cfg.use_legacy_text_delta)["type"],
         "response.output_text.delta"
     );
+}
+
+#[test]
+fn realtime_frame_is_turned_upright_and_read_like_the_family_reference() {
+    // A 64x32 transparent black PNG with EXIF orientation 6 (a quarter turn), written by Pillow.
+    let frame = "iVBORw0KGgoAAAANSUhEUgAAAEAAAAAgCAYAAACinX6EAAAAGmVYSWZNTQAqAAAACAABARIAAwAAAAEABgAAAAAAANZnS2kA\
+                 AAAeSURBVHja7cEBDQAAAMKg909tDwcUAAAAAAAAAPBuICAAAbBFbbcAAAAASUVORK5CYII=";
+    let decode = |arch| {
+        let meta = VisionModelMetadata {
+            arch,
+            min_pixels: 32 * 32,
+            ..VisionModelMetadata::default()
+        };
+        decode_and_presize_realtime_frame(frame, meta, VisionPixelBounds::default()).unwrap()
+    };
+    let qwen = decode(VisionArch::QwenVl);
+    assert_eq!((qwen.width, qwen.height), (32, 64));
+    assert!(qwen.data.iter().all(|&v| v == 255));
+    let deepseek = decode(VisionArch::DeepSeekVl);
+    assert_eq!((deepseek.width, deepseek.height), (32, 64));
+    assert!(deepseek.data.iter().all(|&v| v == 0));
 }
