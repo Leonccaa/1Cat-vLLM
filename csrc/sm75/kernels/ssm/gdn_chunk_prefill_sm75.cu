@@ -1155,6 +1155,8 @@ OnecatStatus try_launch_gdn_chunk_prefill_sm75_impl(
 
 namespace onecat::gdn_detail {
 
+bool takes_short_prompts(bool) { return false; }
+
 OnecatStatus try_launch_gdn_chunk_prefill(const OnecatGdnStepDesc* desc,
                                           int target_dev,
                                           cudaStream_t cu_stream,

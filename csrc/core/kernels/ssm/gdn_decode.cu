@@ -1298,16 +1298,15 @@ OnecatStatus gdn_forward_impl(OnecatSession sess,
   auto* ssm_ptr = static_cast<float*>(desc->ssm_state);
   auto* out_ptr = static_cast<__half*>(desc->output);
 
-  // Keep sub-chunk prefills and hot-prefix tails (< 64 tok/seq, i.e. smaller than
-  // one full C=64 WY chunk such as 16/32/48-token prefix splits) on exact 1-kernel
-  // FP32 recurrence instead of under-utilized C=64 FP16 WY chunks, making short
-  // prefix-cache splits (e.g. 48 vs 16+32 vs 32+16) bit-identical while preserving
-  // full-chunk (>= 64 tok/seq) WY prefill throughput.
+  // Sequences shorter than one C=64 WY chunk would leave the chunk kernels
+  // idle. Where nothing better is there for them, the 1-kernel FP32 recurrence
+  // takes them.
   const bool eligible_chunk =
       (desc->out_state_slots == nullptr) && (desc->workspace != nullptr) &&
       (desc->conv_kernel == 4) && (desc->k_head_dim == 128) &&
-      (desc->v_head_dim == 128) && (desc->num_tokens >= 64) &&
-      (desc->num_tokens >= 64 * desc->num_seqs);
+      (desc->v_head_dim == 128) &&
+      ((desc->num_tokens >= 64 && desc->num_tokens >= 64 * desc->num_seqs) ||
+       onecat::gdn_detail::takes_short_prompts(StateVK));
 
   bool ran_chunked_wy = false;
   if (eligible_chunk) {

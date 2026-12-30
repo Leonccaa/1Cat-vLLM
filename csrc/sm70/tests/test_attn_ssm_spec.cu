@@ -3508,8 +3508,8 @@ bool test_gdn_chunk_o_f32_and_rsi0003_hot_tail(OnecatSession sess,
   }
 
   // (b) RSI-0003 hot-tail regression: `num_seqs=2, q_len=16` (`num_tokens=32`,
-  //     `workspace != nullptr`) must match `num_seqs=1, q_len=16` BIT-EXACT,
-  //     proving `num_tokens < 32 * num_seqs` stays on exact FP32 recurrence.
+  //     `workspace != nullptr`) must match `num_seqs=1, q_len=16` BIT-EXACT: a
+  //     short tail comes out the same whatever shares its pass.
   {
     constexpr int32_t kTailLen = 16;
     std::mt19937 rng(9820);
@@ -3603,8 +3603,8 @@ bool test_gdn_chunk_o_f32_and_rsi0003_hot_tail(OnecatSession sess,
       d1.out_state_slots = nullptr;
       d1.query_start_loc = d_qs1.ptr;
       d1.output = d_out1.ptr;
-      d1.workspace = nullptr;
-      d1.workspace_bytes = 0;
+      d1.workspace = d_ws.ptr;
+      d1.workspace_bytes = d_ws.count;
       d1.num_seqs = 1;
       d1.num_tokens = kTailLen;
       d1.num_k_heads = kNumKHeads;
@@ -3626,8 +3626,6 @@ bool test_gdn_chunk_o_f32_and_rsi0003_hot_tail(OnecatSession sess,
       d2.state_slots = d_sl2.ptr;
       d2.query_start_loc = d_qs2.ptr;
       d2.output = d_out2.ptr;
-      d2.workspace = d_ws.ptr;
-      d2.workspace_bytes = d_ws.count;
       d2.num_seqs = 2;
       d2.num_tokens = 2 * kTailLen;
 

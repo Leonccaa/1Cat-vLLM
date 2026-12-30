@@ -1419,6 +1419,8 @@ OnecatStatus try_launch_gdn_decode_splitv_sm80(const OnecatGdnStepDesc* desc,
   return ONECAT_OK;
 }
 
+bool takes_short_prompts(bool) { return false; }
+
 OnecatStatus try_launch_gdn_chunk_prefill(const OnecatGdnStepDesc* desc,
                                           int target_dev,
                                           cudaStream_t cu_stream,

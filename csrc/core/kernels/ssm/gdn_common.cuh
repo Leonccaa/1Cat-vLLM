@@ -25,6 +25,8 @@ OnecatStatus try_launch_gdn_chunk_prefill(const OnecatGdnStepDesc* desc,
                                           cudaStream_t cu_stream,
                                           bool state_vk,
                                           bool* ran_chunked_wy);
+// Whether that function takes sequences shorter than a chunk of 64 tokens too.
+bool takes_short_prompts(bool state_vk);
 
 #ifdef ONECAT_SM80_BACKEND
 OnecatStatus try_launch_gdn_decode_splitv_sm80(const OnecatGdnStepDesc* desc,
