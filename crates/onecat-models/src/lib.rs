@@ -606,8 +606,8 @@ pub trait ModelRunner: Send {
         false
     }
 
-    /// Executes one backbone-only forward pass (no LM head) for `step` using caller-managed
-    /// temporary KV/state slots and returns `[step.num_tokens * hidden_size]` FP32 final
+    /// Executes one backbone-only forward pass (no LM head) for `step`, which `prepare_step` has
+    /// taken in, using caller-managed temporary KV/state slots and returns `[step.num_tokens * hidden_size]` FP32 final
     /// normalized hidden states on rank 0 (empty `Some(Vec::new())` on rank > 0, or `Ok(None)`
     /// when unsupported).
     fn embed_step(

@@ -615,6 +615,32 @@ bool test_varlen_sdpa(OnecatSession sess, OnecatStream st) {
     std::vector<half> h_got;
     CHECK_COND(d_out.download(h_got, st), "download sdpa");
 
+    // Ranks that share the batch: any range of rows has the bits of the whole.
+    if (total_tokens >= 64 * num_images) {
+      const size_t row = static_cast<size_t>(tc.num_heads) * tc.head_dim;
+      const int32_t stride = (total_tokens / 4 + 31) / 32 * 32;
+      for (int32_t first = 0; first < total_tokens; first += stride) {
+        const int32_t rows = std::min(stride, total_tokens - first);
+        // Two blocks of rows behind the range, which must stay as they are.
+        const size_t guard = 256 * row;
+        std::vector<half> h_part(rows * row + guard, half(7.0f));
+        DevBuf<half> d_part(sess, h_part.size());
+        CHECK_COND(d_part.upload(h_part, st), "upload sdpa rows");
+        OnecatVisionSdpaDesc part = sdpa_desc;
+        part.q = d_q.ptr + first * row;
+        part.output = d_part.ptr;
+        CHECK_OK(onecat_vision_varlen_sdpa_rows_fp16(&part, first, rows, st));
+        CHECK_COND(d_part.download(h_part, st), "download sdpa rows");
+        CHECK_COND(std::memcmp(h_part.data(), h_got.data() + first * row,
+                               rows * row * sizeof(half)) == 0,
+                   "sdpa rows differ from the whole batch");
+        for (size_t i = rows * row; i < h_part.size(); ++i) {
+          CHECK_COND(static_cast<float>(h_part[i]) == 7.0f,
+                     "sdpa rows wrote behind their range");
+        }
+      }
+    }
+
     // Exact CPU FP64 bidirectional per-image self-attention reference.
     std::vector<double> ref(elems, 0.0);
     for (int32_t img = 0; img < num_images; ++img) {

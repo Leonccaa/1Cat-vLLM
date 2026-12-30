@@ -551,7 +551,6 @@ impl ModelRunner for Gemma4Rank {
         step: &StepInput,
         stream: OnecatStream,
     ) -> Result<Option<Vec<f32>>> {
-        self.prepare_step(sess, step, stream)?;
         let dims = step.forward_dims();
         self.forward_backbone_tokens(
             sess,
@@ -587,6 +586,7 @@ impl ModelRunner for Gemma4Rank {
         }
         let step =
             build_dummy_embed_step(token_ids, self.bufs.dummy_kv_block, self.bufs.block_size, 0)?;
+        self.prepare_step(sess, &step, stream)?;
         let Some(hidden) = self.embed_step(sess, comm, &step, stream)? else {
             return Ok(None);
         };

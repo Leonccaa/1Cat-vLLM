@@ -86,12 +86,8 @@ impl ModelRunner for Qwen35DenseRank {
             .gdn_pool
             .zero_slots_shared(&input.reset_state_slots, stream)?;
         self.flush_pending_gdn_replays(sess, &input.state_slots, stream)?;
-        let _ = self.vision.prepare_prefill(
-            sess,
-            input.is_pure_decode,
-            &input.vision_inputs,
-            stream,
-        )?;
+        self.vision
+            .stage_prefill(sess, input.is_pure_decode, &input.vision_inputs, stream)?;
         let gdn_pool = &self.shared.gdn_pool;
         self.two_part_meta.stage_step(input);
         self.step_io
@@ -194,6 +190,7 @@ impl ModelRunner for Qwen35DenseRank {
             max_kv_len,
             max_blocks_per_seq,
         } = dims;
+        self.vision.encode_staged(sess, comm, stream)?;
         let res = match self.try_forward_two_part_cancelable(
             sess,
             comm,

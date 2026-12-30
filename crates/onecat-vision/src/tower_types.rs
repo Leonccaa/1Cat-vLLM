@@ -13,6 +13,8 @@ use onecat_plan::{ModelConfig, ModelFamily};
 use crate::load::VisionPosEmbed;
 use crate::preprocess::PreprocessConfig;
 
+use crate::tower_split::SPLIT_SLACK_ROWS;
+
 /// Configuration for a pure-SM70 Vision Transformer + spatial merger + MLP projector.
 #[derive(Debug, Clone)]
 pub struct VisionTowerConfig {
@@ -440,6 +442,8 @@ impl VisionWorkspace {
             + max_patches * half_dim * 8
             + max_patches * patch_dim * 2
             + max_patches * cfg.hidden_size * 20
+            + SPLIT_SLACK_ROWS * cfg.hidden_size * 4
+            + SPLIT_SLACK_ROWS.div_ceil(m2) * cfg.text_hidden_size * 2
             + max_patches * cfg.intermediate_size * 2 * mlp_mult
             + max_merged * (cfg.merged_dim() + cfg.projector_hidden_size + cfg.text_hidden_size) * 2
             + max_merged * 4
@@ -479,6 +483,9 @@ impl VisionWorkspace {
         let num_merged = num_patches.div_ceil(m2);
         let half_dim = cfg.head_dim / 2;
         let hidden_bytes = num_patches * cfg.hidden_size * 2;
+        // What the ranks exchange comes in equal shares, the last one padded.
+        let gathered = num_patches + SPLIT_SLACK_ROWS;
+        let gathered_bytes = gathered * cfg.hidden_size * 2;
         let mut synced = false;
 
         ensure_buf_stream(
@@ -534,8 +541,8 @@ impl VisionWorkspace {
         ensure_buf_stream(sess, &mut self.d_normed, hidden_bytes, stream, &mut synced)?;
         ensure_buf_stream(sess, &mut self.d_qkv, hidden_bytes * 3, stream, &mut synced)?;
         ensure_buf_stream(sess, &mut self.d_q, hidden_bytes, stream, &mut synced)?;
-        ensure_buf_stream(sess, &mut self.d_k, hidden_bytes, stream, &mut synced)?;
-        ensure_buf_stream(sess, &mut self.d_v, hidden_bytes, stream, &mut synced)?;
+        ensure_buf_stream(sess, &mut self.d_k, gathered_bytes, stream, &mut synced)?;
+        ensure_buf_stream(sess, &mut self.d_v, gathered_bytes, stream, &mut synced)?;
         ensure_buf_stream(
             sess,
             &mut self.d_attn_out,
@@ -567,7 +574,7 @@ impl VisionWorkspace {
         ensure_buf_stream(
             sess,
             &mut self.d_vision_embeds,
-            num_merged * cfg.text_hidden_size * 2,
+            gathered.div_ceil(m2) * cfg.text_hidden_size * 2,
             stream,
             &mut synced,
         )?;
@@ -691,6 +698,10 @@ impl VisionWorkspace {
             embeds_fp16,
             stream,
         )
+    }
+
+    pub fn ensure_vision_positions_capacity(&mut self, sess: &Session, count: usize) -> Result<()> {
+        ensure_buf(sess, &mut self.d_vision_positions, count * 4)
     }
 
     pub fn upload_vision_positions(

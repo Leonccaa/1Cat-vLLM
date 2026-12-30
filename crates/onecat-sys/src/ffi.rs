@@ -8797,6 +8797,12 @@ crate::onecat_ffi_dispatch! {
         desc: *const OnecatVisionSdpaDesc,
         stream: OnecatStream,
     ) -> OnecatStatus;
+    pub fn onecat_vision_varlen_sdpa_rows_fp16(
+        desc: *const OnecatVisionSdpaDesc,
+        first_row: i32,
+        num_rows: i32,
+        stream: OnecatStream,
+    ) -> OnecatStatus;
     pub fn onecat_vision_varlen_sdpa_tc_fp16(
         desc: *const OnecatVisionSdpaDesc,
         stream: OnecatStream,

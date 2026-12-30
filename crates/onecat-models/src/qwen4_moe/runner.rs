@@ -33,12 +33,8 @@ impl ModelRunner for Qwen4MoeRank {
         self.shared.gdn_pool.reclaim_abandoned_verify_round_shared();
         self.zero_recurrent_slots(&input.reset_state_slots, stream)?;
         self.flush_pending_gdn_replays(sess, &input.state_slots, stream)?;
-        let _ = self.vision.prepare_prefill(
-            sess,
-            input.is_pure_decode,
-            &input.vision_inputs,
-            stream,
-        )?;
+        self.vision
+            .stage_prefill(sess, input.is_pure_decode, &input.vision_inputs, stream)?;
 
         let num_seqs = input.num_seqs as usize;
         let num_tokens = input.num_tokens as usize;

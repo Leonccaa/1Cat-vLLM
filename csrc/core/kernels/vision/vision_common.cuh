@@ -21,6 +21,13 @@ OnecatStatus launch_varlen_flash_sdpa(
     int32_t num_images, int32_t num_heads, int32_t head_dim,
     float softmax_scale, int32_t cur_dev, cudaStream_t cu);
 
+// The same for the rows [first_row, first_row + num_rows) of the output only.
+OnecatStatus launch_varlen_flash_sdpa_rows(
+    const __half* q, const __half* k, const __half* v,
+    const int32_t* cu_seqlens, __half* output, int32_t first_row,
+    int32_t num_rows, int32_t num_images, int32_t num_heads, int32_t head_dim,
+    float softmax_scale, int32_t cur_dev, cudaStream_t cu);
+
 }  // namespace onecat::vision_detail
 
 namespace onecat::vision {

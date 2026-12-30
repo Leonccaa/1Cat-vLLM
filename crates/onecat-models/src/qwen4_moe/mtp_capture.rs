@@ -33,6 +33,7 @@ impl Qwen4MoeRank {
             num_tokens,
             ..
         } = dims;
+        self.vision.encode_staged(sess, comm, stream)?;
         let ptrs = self.resolve_target_step_ptrs(false, DevicePtr::null())?;
         let p2p_ll = self.lm_head.ensure_p2p_ll_ready(comm, true)?;
         let sp_hc_graph_safe = self.dflash2.is_some() || self.mtp.is_some();

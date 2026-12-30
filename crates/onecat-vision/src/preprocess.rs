@@ -199,6 +199,16 @@ pub struct Rope2DTables {
     pub half_dim: usize,
 }
 
+/// `(cos, sin)` of `position * freq` for the positions `0..n`, one row of `freqs.len()` each,
+/// evaluated in FP64.
+pub(crate) fn angle_table(n: usize, freqs: &[f64]) -> (Vec<f32>, Vec<f32>) {
+    let angles = || (0..n).flat_map(|p| freqs.iter().map(move |&f| p as f64 * f));
+    (
+        angles().map(|a| a.cos() as f32).collect(),
+        angles().map(|a| a.sin() as f32).collect(),
+    )
+}
+
 /// Builds exact FP64-evaluated 2D `(h_idx, w_idx)` RoPE `(cos, sin)` tables `[total_tokens, D/2]`
 /// for an arbitrary multi-image list of `(grid_h, grid_w)`.
 pub fn build_rope_2d_tables(
@@ -239,16 +249,14 @@ pub fn build_rope_2d_tables(
 
     let mut cos = Vec::with_capacity(total_tokens * half_dim);
     let mut sin = Vec::with_capacity(total_tokens * half_dim);
+    // Every row and column index gives the same angles wherever it occurs.
+    let positions = grids.iter().map(|&(h, w)| h.max(w)).max().unwrap_or(0);
+    let (cos_at, sin_at) = angle_table(positions, &inv_freq);
     let push_coord = |h_idx: usize, w_idx: usize, cos: &mut Vec<f32>, sin: &mut Vec<f32>| {
-        for &freq in &inv_freq {
-            let (s, c) = ((h_idx as f64) * freq).sin_cos();
-            cos.push(c as f32);
-            sin.push(s as f32);
-        }
-        for &freq in &inv_freq {
-            let (s, c) = ((w_idx as f64) * freq).sin_cos();
-            cos.push(c as f32);
-            sin.push(s as f32);
+        for i in [h_idx, w_idx] {
+            let at = i * quarter_dim..(i + 1) * quarter_dim;
+            cos.extend_from_slice(&cos_at[at.clone()]);
+            sin.extend_from_slice(&sin_at[at]);
         }
     };
 

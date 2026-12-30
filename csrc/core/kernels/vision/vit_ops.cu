@@ -981,6 +981,43 @@ extern "C" OnecatStatus onecat_vision_varlen_sdpa_fp16(
   return check_kernel_launch("vision_varlen_sdpa_generic_kernel");
 }
 
+extern "C" OnecatStatus onecat_vision_varlen_sdpa_rows_fp16(
+    const OnecatVisionSdpaDesc* desc, int32_t first_row, int32_t num_rows,
+    OnecatStream stream) {
+  if (desc == nullptr || desc->q == nullptr || desc->k == nullptr ||
+      desc->v == nullptr || desc->cu_seqlens == nullptr ||
+      desc->output == nullptr) {
+    onecat::detail::set_last_error("vision_varlen_sdpa_rows: null pointer");
+    return ONECAT_ERR_INVALID_ARG;
+  }
+  if (first_row < 0 || num_rows < 0 || desc->num_images <= 0 ||
+      desc->num_heads <= 0 || desc->num_heads > 65535 || desc->head_dim <= 0 ||
+      num_rows > desc->total_tokens - first_row) {
+    onecat::detail::set_last_error("vision_varlen_sdpa_rows: invalid dims");
+    return ONECAT_ERR_INVALID_ARG;
+  }
+  if (num_rows == 0) return ONECAT_OK;
+  if (!host_is_aligned16(desc->q) || !host_is_aligned16(desc->k) ||
+      !host_is_aligned16(desc->v) || !host_is_aligned16(desc->output)) {
+    return ONECAT_ERR_UNSUPPORTED;
+  }
+  const int32_t device = onecat::detail::unwrap_stream_device(stream);
+  onecat::detail::ScopedDevice dev_guard(device);
+  if (dev_guard.err != cudaSuccess) {
+    return onecat::detail::check_cuda(dev_guard.err, "vision_varlen_sdpa_rows");
+  }
+  const float scale =
+      (desc->softmax_scale > 0.0f)
+          ? desc->softmax_scale
+          : (1.0f / std::sqrt(static_cast<float>(desc->head_dim)));
+  return onecat::vision_detail::launch_varlen_flash_sdpa_rows(
+      static_cast<const half*>(desc->q), static_cast<const half*>(desc->k),
+      static_cast<const half*>(desc->v), desc->cu_seqlens,
+      static_cast<half*>(desc->output), first_row, num_rows, desc->num_images,
+      desc->num_heads, desc->head_dim, scale, device,
+      onecat::detail::unwrap_stream(stream));
+}
+
 extern "C" OnecatStatus onecat_vision_spatial_merge_fp16(
     const OnecatVisionSpatialMergeDesc* desc, OnecatStream stream) {
   if (desc == nullptr) {

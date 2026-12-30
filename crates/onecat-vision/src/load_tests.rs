@@ -147,6 +147,11 @@ fn test_pos_embed_of_a_large_grid_is_the_same_row_by_row() {
         assert_eq!(all.len(), (58 * 94 + 4 * 6) * d);
         let small = interpolate_pos_embed_fp16(&pe, &grid[2..], 2, grouped).unwrap();
         assert_eq!(all[58 * 94 * d..], small[..]);
+        // A rank asks for its own rows and gets those of the whole table.
+        let rows = interpolate_pos_embed_rows_fp16(&pe, &grid, 2, grouped, 1376..2752).unwrap();
+        assert_eq!(all[1376 * d..2752 * d], rows[..]);
+        let tail = interpolate_pos_embed_rows_fp16(&pe, &grid, 2, grouped, 5472..6000).unwrap();
+        assert_eq!(all[5472 * d..], tail[..]);
         // The last patch of the large picture is the table's last corner.
         for k in 0..d {
             let (got, want) = (all[(58 * 94 - 1) * d + k], raw[(side * side - 1) * d + k]);

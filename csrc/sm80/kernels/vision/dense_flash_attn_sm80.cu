@@ -254,4 +254,13 @@ OnecatStatus launch_varlen_flash_sdpa(const __half*, const __half*,
   return ONECAT_ERR_UNSUPPORTED;
 }
 
+// No kernel for a part of the rows here yet: every GPU encodes whole pictures.
+OnecatStatus launch_varlen_flash_sdpa_rows(const __half*, const __half*,
+                                           const __half*, const int32_t*,
+                                           __half*, int32_t, int32_t, int32_t,
+                                           int32_t, int32_t, float, int32_t,
+                                           cudaStream_t) {
+  return ONECAT_ERR_UNSUPPORTED;
+}
+
 }  // namespace onecat::vision_detail

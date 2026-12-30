@@ -5,7 +5,7 @@
 use anyhow::{Result, bail};
 use onecat_ops::mem as ops_mem;
 use onecat_ops::vision as ops_vision;
-use onecat_ops::{DeviceMutPtr, DevicePtr, OnecatStream, Session};
+use onecat_ops::{Comm, DeviceMutPtr, DevicePtr, OnecatStream, Session, device_free_vram};
 use onecat_vision::{
     MAX_VIT_SUBBATCH_MERGED_TOKENS, MediaStepItem, RgbImage, VisionTower, VisionTowerConfig,
     VisionWorkspace, fnv1a_64_image, smart_resize_grid,
@@ -26,6 +26,10 @@ pub use vision_bridge_cache::{
     DEFAULT_VISION_CACHE_MAX_BYTES, DEFAULT_VISION_CACHE_MAX_ENTRIES, VisionCacheKey,
     VisionEmbedCache,
 };
+
+#[path = "vision_bridge_staged.rs"]
+mod staged;
+use staged::{IDLE_VISION_BYTES, keeps_scratch};
 
 /// Optional external cache hook for projected image embeddings (device-resident override seam).
 pub trait VisionEmbedCacheHook: Send {
@@ -104,6 +108,10 @@ pub struct VisionBridge {
     embed_cache: VisionEmbedCache,
     expected_text_hidden: i32,
     pending_vision_tokens: i32,
+    /// Pictures of the prepared step, encoded once its forward pass begins.
+    staged: Vec<VisionStepInput>,
+    /// Scratch bytes `keeps_scratch` has already agreed to.
+    kept_bytes: usize,
 }
 
 impl VisionBridge {
@@ -141,6 +149,8 @@ impl VisionBridge {
             embed_cache: VisionEmbedCache::default(),
             expected_text_hidden,
             pending_vision_tokens: 0,
+            staged: Vec::new(),
+            kept_bytes: IDLE_VISION_BYTES,
         })
     }
 
@@ -183,6 +193,7 @@ impl VisionBridge {
     #[inline]
     pub fn clear_pending(&mut self) {
         self.pending_vision_tokens = 0;
+        self.staged.clear();
     }
 
     #[inline]
@@ -214,7 +225,7 @@ impl VisionBridge {
         vision_inputs: &[VisionStepInput],
         stream: OnecatStream,
     ) -> Result<i32> {
-        self.prepare_prefill_with_cache(sess, is_pure_decode, vision_inputs, None, stream)
+        self.prepare_prefill_with_cache(sess, None, is_pure_decode, vision_inputs, None, stream)
     }
 
     /// Same as `prepare_prefill`, also consulting an optional external `VisionEmbedCacheHook`
@@ -222,6 +233,7 @@ impl VisionBridge {
     pub fn prepare_prefill_with_cache(
         &mut self,
         sess: &Session,
+        comm: Option<&Comm>,
         is_pure_decode: bool,
         vision_inputs: &[VisionStepInput],
         mut cache: Option<&mut dyn VisionEmbedCacheHook>,
@@ -232,15 +244,19 @@ impl VisionBridge {
             return Ok(0);
         }
         if vision_inputs.is_empty() {
-            // Keep small thumbnails and reuse the workspace across successive media
-            // prefills. Only retire large ViT scratch on a text prefill, after the
-            // preceding scatter. Decode graphs never own these buffers.
-            const IDLE_VISION_BYTES: usize = 64 * 1024 * 1024;
-            if let Some(ws) = self.workspace.as_mut()
-                && ws.retained_bytes() > IDLE_VISION_BYTES
-            {
-                ops_mem::stream_sync(stream)?;
-                *ws = VisionWorkspace::empty(sess)?;
+            // Reuse the workspace across media prefills. Retire large ViT scratch only on a text
+            // prefill, after the preceding scatter, and only if device memory is short. Decode
+            // graphs never own these buffers.
+            if let Some(ws) = self.workspace.as_mut() {
+                let held = ws.retained_bytes();
+                if held > self.kept_bytes {
+                    if keeps_scratch(held, device_free_vram(sess.device_id())?) {
+                        self.kept_bytes = held;
+                    } else {
+                        ops_mem::stream_sync(stream)?;
+                        *ws = VisionWorkspace::empty(sess)?;
+                    }
+                }
             }
             return Ok(0);
         }
@@ -355,8 +371,12 @@ impl VisionBridge {
                 });
             }
         }
-        let subbatch_limit =
-            resolve_live_subbatch_limit(sess, vt, ws, MAX_VIT_SUBBATCH_MERGED_TOKENS);
+        // Ranks that share a batch must cut it alike, whatever each has free: `stage_prefill` has
+        // taken the memory for the largest one.
+        let subbatch_limit = match comm {
+            Some(_) => MAX_VIT_SUBBATCH_MERGED_TOKENS,
+            None => resolve_live_subbatch_limit(sess, vt, ws, MAX_VIT_SUBBATCH_MERGED_TOKENS),
+        };
         if miss_entries.len() > 1 && total_miss_tokens > subbatch_limit {
             let mut miss_host = vec![0u16; total_miss_tokens.saturating_mul(hidden)];
             let mut miss_offsets: Vec<usize> = Vec::with_capacity(miss_entries.len());
@@ -385,7 +405,7 @@ impl VisionBridge {
                         sb_tokens
                     );
                 }
-                let sub_ptr = vt.encode_prepared(sess, ws, &batch, stream)?;
+                let sub_ptr = vt.encode_prepared(sess, comm, ws, &batch, stream)?;
                 let mut local_off = 0usize;
                 for &(_, key, m_toks) in &miss_entries[sb_start..idx] {
                     if let Some(ref mut ext) = cache {
@@ -446,7 +466,7 @@ impl VisionBridge {
                 total_miss_tokens
             );
         }
-        let miss_out_ptr = vt.encode_prepared(sess, ws, &batch, stream)?;
+        let miss_out_ptr = vt.encode_prepared(sess, comm, ws, &batch, stream)?;
 
         let mut miss_offsets: Vec<usize> = Vec::with_capacity(miss_entries.len());
         let mut m_off = 0usize;
@@ -536,6 +556,9 @@ impl VisionBridge {
         num_text_tokens: i32,
         stream: OnecatStream,
     ) -> Result<()> {
+        if !self.staged.is_empty() {
+            bail!("{} staged picture(s) were never encoded", self.staged.len());
+        }
         if self.pending_vision_tokens > 0 {
             if let Some(ref ink) = self.inkling2 {
                 return ink.scatter(

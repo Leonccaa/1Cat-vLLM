@@ -99,6 +99,15 @@ typedef struct OnecatVisionSdpaDesc {
 OnecatStatus onecat_vision_varlen_sdpa_fp16(const OnecatVisionSdpaDesc* desc,
                                             OnecatStream stream);
 
+// The same attention for query rows `[first_row, first_row + num_rows)` only,
+// so that the ranks of a group can share one batch. `k`, `v`, `cu_seqlens` and
+// `total_tokens` describe the whole batch; `q` and `output` hold the `num_rows`
+// rows asked for. A row comes out with the bits of the whole-batch call.
+// ONECAT_ERR_UNSUPPORTED, with nothing launched, without a kernel for it.
+OnecatStatus onecat_vision_varlen_sdpa_rows_fp16(
+    const OnecatVisionSdpaDesc* desc, int32_t first_row, int32_t num_rows,
+    OnecatStream stream);
+
 // Tensor-core variant of `onecat_vision_varlen_sdpa_fp16` (same descriptor and contract; FP32
 // accumulation, FP16 probabilities into the PV product): a Volta HMMA.884 kernel in
 // lib1cat_sm70.so (the flash kernel of `onecat_vision_varlen_sdpa_fp16` for the image sizes at

@@ -717,7 +717,6 @@ impl ModelRunner for LlamaQwenRank {
         step: &StepInput,
         stream: OnecatStream,
     ) -> Result<Option<Vec<f32>>> {
-        self.prepare_step(sess, step, stream)?;
         let dims = step.forward_dims();
         self.forward_backbone_tokens(
             sess,
@@ -757,6 +756,7 @@ impl ModelRunner for LlamaQwenRank {
             self.kv_arena.block_size,
             0,
         )?;
+        self.prepare_step(sess, &step, stream)?;
         let Some(hidden) = self.embed_step(sess, comm, &step, stream)? else {
             return Ok(None);
         };

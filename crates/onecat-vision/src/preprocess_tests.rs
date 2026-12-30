@@ -236,3 +236,44 @@ fn test_decode_rejects_ppm_and_png_dimension_bombs_before_allocation() {
     assert!(cfg.with_pixel_bounds(Some(64 * 64), Some(32 * 32)).is_err());
     assert!(cfg.with_pixel_bounds(Some(10_000_000), None).is_err());
 }
+
+#[test]
+fn test_rope_tables_are_the_plain_formula_value_for_value() {
+    // Qwen, spatial-merge order: head_dim 72, so 18 frequencies a coordinate.
+    let grids = [(6usize, 10usize), (4, 2)];
+    let t = build_rope_2d_tables(&grids, 72, 2, 10_000.0, true).unwrap();
+    let mut at = 0;
+    for (gh, gw) in grids {
+        for i in 0..gh * gw {
+            let (block, cell) = (i / 4, i % 4);
+            let y = (block / (gw / 2)) * 2 + cell / 2;
+            let x = (block % (gw / 2)) * 2 + cell % 2;
+            for (half, p) in [(0, y), (1, x)] {
+                for j in 0..18 {
+                    let a = p as f64 * (1.0 / 10_000f64.powf((2 * j) as f64 / 36.0));
+                    let k = at * 36 + half * 18 + j;
+                    assert_eq!((t.cos[k], t.sin[k]), (a.cos() as f32, a.sin() as f32));
+                }
+            }
+            at += 1;
+        }
+    }
+    assert_eq!((at, t.cos.len()), (t.total_tokens, t.total_tokens * 36));
+
+    // Pixtral, raster order: rows take the even frequencies, columns the odd ones.
+    let (cos, sin) = crate::build_pixtral_rope_2d(&[(5, 7), (3, 2)], 128, 10_000.0).unwrap();
+    let mut at = 0;
+    for (gh, gw) in [(5usize, 7usize), (3, 2)] {
+        for i in 0..gh * gw {
+            for (half, p) in [(0, i / gw), (1, i % gw)] {
+                for j in 0..32 {
+                    let a = p as f64 * (1.0 / 10_000f64.powf((2 * (2 * j + half)) as f64 / 128.0));
+                    let k = at * 64 + half * 32 + j;
+                    assert_eq!((cos[k], sin[k]), (a.cos() as f32, a.sin() as f32));
+                }
+            }
+            at += 1;
+        }
+    }
+    assert_eq!(cos.len(), at * 64);
+}

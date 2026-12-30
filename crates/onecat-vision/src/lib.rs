@@ -25,6 +25,7 @@ pub mod preprocess;
 mod preprocess_decode;
 mod preprocess_video;
 pub mod tower;
+mod tower_split;
 mod tower_types;
 mod whisper_decoder;
 mod whisper_decoder_load;
@@ -49,7 +50,7 @@ pub use inkling2_vit::{
 pub use load::{
     DEFAULT_IMAGE_TOKEN_ID, DEFAULT_MAX_PIXELS, DEFAULT_MIN_PIXELS, DEFAULT_VISION_END_TOKEN_ID,
     DEFAULT_VISION_START_TOKEN_ID, VisionModelMetadata, VisionPosEmbed, has_vision_weights,
-    interpolate_pos_embed_fp16,
+    interpolate_pos_embed_fp16, interpolate_pos_embed_rows_fp16,
 };
 pub use mrope::{build_mrope_3d_positions, default_mrope_section, resolve_mrope_config};
 pub use pixtral_vit::{

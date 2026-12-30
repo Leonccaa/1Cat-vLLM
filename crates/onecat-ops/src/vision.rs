@@ -60,6 +60,19 @@ pub fn varlen_sdpa_fp16(desc: &OnecatVisionSdpaDesc, stream: OnecatStream) -> Re
     Ok(())
 }
 
+/// `varlen_sdpa_fp16` for query rows `[first_row, first_row + num_rows)` only: `q` and `output`
+/// hold those rows, everything else in `desc` describes the whole batch. Same bits per row.
+#[inline]
+pub fn varlen_sdpa_rows_fp16(
+    desc: &OnecatVisionSdpaDesc,
+    first_row: i32,
+    num_rows: i32,
+    stream: OnecatStream,
+) -> Result<()> {
+    check(unsafe { ffi::onecat_vision_varlen_sdpa_rows_fp16(desc, first_row, num_rows, stream) })?;
+    Ok(())
+}
+
 /// Smallest `total_tokens` for which the tensor-core kernel is faster than the FP32 kernel on both
 /// architectures: measured with one image of 1, 2, 4, 8, 16 and 32 patches (16 heads), the FP32
 /// kernel is faster up to 16 patches on a Tesla V100 and up to 4 on a Quadro RTX 8000, the tensor-core

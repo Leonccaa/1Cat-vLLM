@@ -147,7 +147,6 @@ impl Inkling2Rank {
         step: &StepInput,
         stream: OnecatStream,
     ) -> Result<Option<Vec<f32>>> {
-        self.prepare_step(sess, step, stream)?;
         let dims = step.forward_dims();
         self.forward_backbone_tokens(
             sess,
@@ -189,6 +188,7 @@ impl Inkling2Rank {
             self.kv_arena.block_size,
             self.dummy_state_slot,
         )?;
+        self.prepare_step(sess, &step, stream)?;
         let Some(hidden) = self.embed_step_impl(sess, comm, &step, stream)? else {
             return Ok(None);
         };
