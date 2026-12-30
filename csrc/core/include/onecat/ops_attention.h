@@ -240,10 +240,12 @@ typedef struct OnecatQsaTopkPagesDesc {
   const int32_t* token_to_seq;
   const int32_t* query_positions;
   const int32_t* seq_lens;
+  // Rows with more pages than topk_num_pages: page order descending, unused
+  // entries (-1) first; the bitonic merge (<= 544 candidates): by score, -1 last.
   int32_t* out_topk_pages;
   int32_t num_seqs;
   int32_t num_tokens;
-  int32_t max_pages;
+  int32_t max_pages;  // plain, gated and merge kernels: at most 277888
   int32_t page_size_idx;
   int32_t block_size;
   int32_t topk_num_pages;

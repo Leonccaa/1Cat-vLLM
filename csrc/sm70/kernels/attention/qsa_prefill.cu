@@ -3,6 +3,7 @@
 // 1Cat-vLLM 2.0.0 — L2 Attention: QSA Sparse Prefill (Page-16 Union Plan +
 // BN=64 16-Warp Split-D HMMA884 Forward). Zero getenv, regs <= 128, lmem == 0.
 
+#include "kernels/attention/qsa_union_plan.cuh"
 #include "qsa_common.cuh"
 
 #include <atomic>
@@ -16,143 +17,6 @@ namespace {
 //       - BN=64 = 4 page16s per tile, 8-way XOR bank-conflict-free KV SMEM
 //       - Optional fused q_gate sigmoid epilogue, regs <= 128, LOCAL == 0!
 // ============================================================================
-
-__global__ __launch_bounds__(256, 2) void qsa_sparse_page16_union_plan_kernel(
-    const int32_t* __restrict__ block_table,
-    const int32_t* __restrict__ topk_pages,
-    const int32_t* __restrict__ token_to_seq,
-    const int32_t* __restrict__ seq_lens,
-    const int32_t* __restrict__ query_positions,
-    int32_t* __restrict__ group_phys, int32_t* __restrict__ group_lp,
-    uint16_t* __restrict__ group_qmask, int32_t* __restrict__ group_num_pages,
-    int32_t num_seqs, int32_t num_tokens, int32_t topk_num_pages,
-    int32_t max_blocks_per_seq, int32_t max_union_pages) {
-  constexpr unsigned long long kEmptyKey = 0xFFFFFFFFFFFFFFFFULL;
-  __shared__ unsigned long long s_keys[kQsaUnionHashCap];    // 32,768 B
-  __shared__ uint32_t s_masks[kQsaUnionHashCap / 2];         //  8,192 B
-  __shared__ uint32_t s_count;                               //      4 B
-  // Total static SMEM = 40,964 B <= 48 KiB.
-
-  const int32_t group_idx = static_cast<int32_t>(blockIdx.x);
-  const int32_t tid = static_cast<int32_t>(threadIdx.x);
-  const int32_t lane = tid & 31;
-  const int32_t q_tok_base = group_idx * 16;
-  const int32_t q_cnt =
-      (q_tok_base + 16 <= num_tokens) ? 16 : (num_tokens - q_tok_base);
-  if (q_cnt <= 0) {
-    if (tid == 0) {
-      group_num_pages[group_idx] = 0;
-    }
-    return;
-  }
-
-#pragma unroll 4
-  for (int32_t i = tid; i < kQsaUnionHashCap; i += 256) {
-    s_keys[i] = kEmptyKey;
-  }
-#pragma unroll 4
-  for (int32_t i = tid; i < kQsaUnionHashCap / 2; i += 256) {
-    s_masks[i] = 0u;
-  }
-  if (tid == 0) {
-    s_count = 0u;
-  }
-  __syncthreads();
-
-  const int32_t total_pairs = q_cnt * topk_num_pages;
-  for (int32_t idx = tid; idx < total_pairs; idx += 256) {
-    const int32_t ql = idx / topk_num_pages;
-    const int32_t p = idx - ql * topk_num_pages;
-    const int32_t tok = q_tok_base + ql;
-    const int32_t seq = __ldg(token_to_seq + tok);
-    if (seq < 0 || seq >= num_seqs) {
-      continue;
-    }
-    const int32_t seq_len = __ldg(seq_lens + seq);
-    const int32_t q_pos = __ldg(query_positions + tok);
-    const int32_t max_valid_pos = (q_pos + 1 < seq_len) ? (q_pos + 1) : seq_len;
-    if (max_valid_pos <= 0) {
-      continue;
-    }
-    const int32_t logical_page =
-        __ldg(topk_pages + static_cast<int64_t>(tok) * topk_num_pages + p);
-    if (logical_page < 0 || logical_page >= max_blocks_per_seq ||
-        (logical_page << 4) >= max_valid_pos) {
-      continue;
-    }
-    const int32_t phys_block = __ldg(
-        block_table + static_cast<int64_t>(seq) * max_blocks_per_seq +
-        logical_page);
-    if (phys_block < 0) {
-      continue;
-    }
-
-    const unsigned long long key =
-        (static_cast<unsigned long long>(static_cast<uint32_t>(phys_block))
-         << 32) |
-        static_cast<unsigned long long>(static_cast<uint32_t>(logical_page));
-    uint32_t slot =
-        (static_cast<uint32_t>(phys_block) * 2654435761u ^
-         static_cast<uint32_t>(logical_page) * 2246822519u) &
-        static_cast<uint32_t>(kQsaUnionHashMask);
-    for (int32_t probe = 0; probe < kQsaUnionHashCap; ++probe) {
-      unsigned long long cur = s_keys[slot];
-      if (cur == key) {
-        atomicOr(&s_masks[slot >> 1],
-                 (1u << static_cast<uint32_t>(ql)) << ((slot & 1u) << 4));
-        break;
-      }
-      if (cur == kEmptyKey) {
-        const unsigned long long prev = atomicCAS(&s_keys[slot], kEmptyKey, key);
-        if (prev == kEmptyKey || prev == key) {
-          atomicOr(&s_masks[slot >> 1],
-                   (1u << static_cast<uint32_t>(ql)) << ((slot & 1u) << 4));
-          break;
-        }
-      }
-      slot = (slot + 1u) & static_cast<uint32_t>(kQsaUnionHashMask);
-    }
-  }
-  __syncthreads();
-
-  int32_t* out_phys =
-      group_phys + static_cast<int64_t>(group_idx) * max_union_pages;
-  int32_t* out_lp =
-      group_lp + static_cast<int64_t>(group_idx) * max_union_pages;
-  uint16_t* out_qmask =
-      group_qmask + static_cast<int64_t>(group_idx) * max_union_pages;
-
-  for (int32_t i = tid; i < kQsaUnionHashCap; i += 256) {
-    const unsigned long long k = s_keys[i];
-    const bool active = (k != kEmptyKey);
-    const uint32_t ballot = __ballot_sync(0xFFFFFFFFu, active);
-    if (ballot != 0u) {
-      uint32_t base = 0u;
-      if (lane == 0) {
-        base = atomicAdd(&s_count, static_cast<uint32_t>(__popc(ballot)));
-      }
-      base = __shfl_sync(0xFFFFFFFFu, base, 0);
-      if (active) {
-        const uint32_t dst =
-            base + static_cast<uint32_t>(
-                       __popc(ballot & ((1u << static_cast<uint32_t>(lane)) - 1u)));
-        if (static_cast<int32_t>(dst) < max_union_pages) {
-          out_phys[dst] = static_cast<int32_t>(k >> 32);
-          out_lp[dst] = static_cast<int32_t>(k & 0xFFFFFFFFULL);
-          out_qmask[dst] = static_cast<uint16_t>(
-              (s_masks[i >> 1] >> ((i & 1) << 4)) & 0xFFFFu);
-        }
-      }
-    }
-  }
-  __syncthreads();
-
-  if (tid == 0) {
-    const int32_t cnt = static_cast<int32_t>(s_count);
-    group_num_pages[group_idx] =
-        (cnt < max_union_pages) ? cnt : max_union_pages;
-  }
-}
 
 struct SmemQsaPage16Bn64 {
   alignas(16) __half Q[64][264];    // 33,792 B
@@ -662,10 +526,7 @@ OnecatStatus launch_qsa_sparse_prefill_union_d256(
   const int32_t gqa_ratio = d->num_q_heads / d->num_kv_heads;
   const int32_t groups_per_kv = gqa_ratio >> 2;
   const int32_t num_groups = (d->num_tokens + 15) >> 4;
-  int32_t max_union_pages = 16 * d->topk_num_pages;
-  if (max_union_pages > kQsaUnionHashCap) {
-    max_union_pages = kQsaUnionHashCap;
-  }
+  const int32_t max_union_pages = 16 * d->topk_num_pages;
 
   const size_t phys_bytes =
       ((static_cast<size_t>(num_groups) * max_union_pages * sizeof(int32_t) +
@@ -694,14 +555,11 @@ OnecatStatus launch_qsa_sparse_prefill_union_d256(
   int32_t* group_num_pages =
       reinterpret_cast<int32_t*>(base + phys_bytes + lp_bytes + mask_bytes);
 
-  qsa_sparse_page16_union_plan_kernel<<<static_cast<unsigned int>(num_groups),
-                                        256, 0, stream>>>(
-      d->block_table, d->topk_pages, d->token_to_seq, d->seq_lens,
-      d->query_positions, group_phys, group_lp, group_qmask, group_num_pages,
-      d->num_seqs, d->num_tokens, d->topk_num_pages, d->max_blocks_per_seq,
-      max_union_pages);
   OnecatStatus st = onecat::detail::check_cuda(
-      cudaGetLastError(), "qsa_sparse_prefill_union(plan)");
+      onecat::qsa_plan::launch_union_plan<16>(*d, num_groups, group_phys,
+                                              group_lp, group_qmask,
+                                              group_num_pages, stream),
+      "qsa_sparse_prefill_union(plan)");
   if (st != ONECAT_OK) {
     return st;
   }

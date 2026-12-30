@@ -135,6 +135,9 @@ endfunction()
 
 onecat_sm86_add_test(test_abi_layout "${ONECAT_CORE_DIR}/tests/test_abi_layout.cu")
 onecat_sm86_add_test(test_hc_down_silu "${ONECAT_CORE_DIR}/tests/test_hc_down_silu.cu")
+onecat_sm86_add_test(test_qsa_topk_order "${ONECAT_CORE_DIR}/tests/test_qsa_topk_order.cu")
+onecat_sm86_add_test(test_qsa_union_plan "${ONECAT_CORE_DIR}/tests/test_qsa_union_plan.cu")
+target_compile_definitions(test_qsa_union_plan PRIVATE ONECAT_QSA_PLAN_G8)
 
 file(GLOB ONECAT_SM86_TEST_SRCS CONFIGURE_DEPENDS
   "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_*.cu"

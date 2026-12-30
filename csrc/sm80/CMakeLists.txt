@@ -139,8 +139,11 @@ function(onecat_sm80_add_test target_name src_path)
 endfunction()
 
 onecat_sm80_add_test(test_abi_layout "${ONECAT_CORE_DIR}/tests/test_abi_layout.cu")
+onecat_sm80_add_test(test_qsa_topk_order "${ONECAT_CORE_DIR}/tests/test_qsa_topk_order.cu")
 onecat_sm80_add_test(test_comm_abort_rendezvous "${ONECAT_CORE_DIR}/tests/test_comm_abort_rendezvous.cu")
 onecat_sm80_add_test(test_hc_down_silu "${ONECAT_CORE_DIR}/tests/test_hc_down_silu.cu")
+onecat_sm80_add_test(test_qsa_union_plan "${ONECAT_CORE_DIR}/tests/test_qsa_union_plan.cu")
+target_compile_definitions(test_qsa_union_plan PRIVATE ONECAT_QSA_PLAN_G8)
 
 file(GLOB ONECAT_SM80_TEST_SRCS CONFIGURE_DEPENDS
   "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_*.cu"

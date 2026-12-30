@@ -9,6 +9,7 @@
 
 #include "onecat/ops_attention.h"
 
+#include "kernels/attention/qsa_union_plan.cuh"
 #include "kernels/common/sm75_mma.cuh"
 #include "runtime/internal.hpp"
 
@@ -30,7 +31,6 @@ using onecat::sm75::ldmatrix_x4;
 using onecat::sm75::mma_m16n8k8_pair_f16_f32;
 using onecat::sm75::smem_u32_addr;
 
-static constexpr int32_t kQsaUnionHashCap = 4096;
 static constexpr float kNegInf = -1e38f;
 static constexpr float kLog2E = 1.4426950408889634074f;
 
@@ -47,130 +47,6 @@ static __device__ __forceinline__ half apply_qsa_gate(float val, half g_raw) {
   const float g = __half2float(g_raw);
   const float v_h = __half2float(__float2half_rn(val));
   return __float2half_rn(v_h / (1.0f + __expf(-g)));
-}
-
-template <int kGroupTok, int kHashCap>
-__global__ __launch_bounds__(256, (kHashCap <= 2048) ? 2 : 1)
-void qsa_page16_union_plan_sm75_kernel(
-    const int32_t* __restrict__ block_table,
-    const int32_t* __restrict__ topk_pages,
-    const int32_t* __restrict__ token_to_seq,
-    const int32_t* __restrict__ seq_lens,
-    const int32_t* __restrict__ query_positions,
-    int32_t* __restrict__ group_phys, int32_t* __restrict__ group_lp,
-    uint16_t* __restrict__ group_qmask, int32_t* __restrict__ group_num_pages,
-    int32_t num_seqs, int32_t num_tokens, int32_t topk_num_pages,
-    int32_t max_blocks_per_seq, int32_t max_union_pages) {
-  constexpr unsigned long long kEmptyKey = 0xFFFFFFFFFFFFFFFFULL;
-  constexpr int32_t kHashMask = kHashCap - 1;
-  __shared__ unsigned long long s_keys[kHashCap];
-  __shared__ uint32_t s_masks[kHashCap / 2];
-  __shared__ uint32_t s_count;
-
-  const int32_t group_idx = static_cast<int32_t>(blockIdx.x);
-  const int32_t tid = static_cast<int32_t>(threadIdx.x);
-  const int32_t lane = tid & 31;
-  const int32_t q_tok_base = group_idx * kGroupTok;
-  const int32_t q_cnt = min(kGroupTok, num_tokens - q_tok_base);
-  if (q_cnt <= 0) {
-    if (tid == 0) group_num_pages[group_idx] = 0;
-    return;
-  }
-
-#pragma unroll 4
-  for (int32_t i = tid; i < kHashCap; i += 256) s_keys[i] = kEmptyKey;
-#pragma unroll 4
-  for (int32_t i = tid; i < kHashCap / 2; i += 256) s_masks[i] = 0u;
-  if (tid == 0) s_count = 0u;
-  __syncthreads();
-
-  const int32_t total_pairs = q_cnt * topk_num_pages;
-  for (int32_t idx = tid; idx < total_pairs; idx += 256) {
-    const int32_t ql = idx / topk_num_pages;
-    const int32_t p = idx - ql * topk_num_pages;
-    const int32_t tok = q_tok_base + ql;
-    const int32_t seq = __ldg(token_to_seq + tok);
-    if (seq < 0 || seq >= num_seqs) continue;
-    const int32_t seq_len = __ldg(seq_lens + seq);
-    const int32_t q_pos = (query_positions != nullptr)
-                              ? __ldg(query_positions + tok)
-                              : (seq_len - 1);
-    const int32_t max_valid = (q_pos + 1 < seq_len) ? (q_pos + 1) : seq_len;
-    if (max_valid <= 0) continue;
-    const int32_t logical_page =
-        __ldg(topk_pages + static_cast<int64_t>(tok) * topk_num_pages + p);
-    if (logical_page < 0 || logical_page >= max_blocks_per_seq ||
-        (logical_page << 4) >= max_valid) {
-      continue;
-    }
-    const int32_t phys_block = __ldg(
-        block_table + static_cast<int64_t>(seq) * max_blocks_per_seq +
-        logical_page);
-    if (phys_block < 0) continue;
-
-    const unsigned long long key =
-        (static_cast<unsigned long long>(static_cast<uint32_t>(phys_block))
-         << 32) |
-        static_cast<unsigned long long>(static_cast<uint32_t>(logical_page));
-    uint32_t slot =
-        (static_cast<uint32_t>(phys_block) * 2654435761u ^
-         static_cast<uint32_t>(logical_page) * 2246822519u) &
-        static_cast<uint32_t>(kHashMask);
-    for (int32_t probe = 0; probe < kHashCap; ++probe) {
-      const unsigned long long cur = s_keys[slot];
-      if (cur == key) {
-        atomicOr(&s_masks[slot >> 1],
-                 (1u << static_cast<uint32_t>(ql)) << ((slot & 1u) << 4));
-        break;
-      }
-      if (cur == kEmptyKey) {
-        const unsigned long long prev = atomicCAS(&s_keys[slot], kEmptyKey, key);
-        if (prev == kEmptyKey || prev == key) {
-          atomicOr(&s_masks[slot >> 1],
-                   (1u << static_cast<uint32_t>(ql)) << ((slot & 1u) << 4));
-          break;
-        }
-      }
-      slot = (slot + 1u) & static_cast<uint32_t>(kHashMask);
-    }
-  }
-  __syncthreads();
-
-  int32_t* out_phys =
-      group_phys + static_cast<int64_t>(group_idx) * max_union_pages;
-  int32_t* out_lp =
-      group_lp + static_cast<int64_t>(group_idx) * max_union_pages;
-  uint16_t* out_qmask =
-      group_qmask + static_cast<int64_t>(group_idx) * max_union_pages;
-
-  for (int32_t i = tid; i < kHashCap; i += 256) {
-    const unsigned long long k = s_keys[i];
-    const bool active = (k != kEmptyKey);
-    const uint32_t ballot = __ballot_sync(0xFFFFFFFFu, active);
-    if (ballot != 0u) {
-      uint32_t base = 0u;
-      if (lane == 0) {
-        base = atomicAdd(&s_count, static_cast<uint32_t>(__popc(ballot)));
-      }
-      base = __shfl_sync(0xFFFFFFFFu, base, 0);
-      if (active) {
-        const uint32_t dst =
-            base + static_cast<uint32_t>(__popc(
-                       ballot & ((1u << static_cast<uint32_t>(lane)) - 1u)));
-        if (static_cast<int32_t>(dst) < max_union_pages) {
-          out_phys[dst] = static_cast<int32_t>(k >> 32);
-          out_lp[dst] = static_cast<int32_t>(k & 0xFFFFFFFFULL);
-          out_qmask[dst] = static_cast<uint16_t>(
-              (s_masks[i >> 1] >> ((i & 1) << 4)) & 0xFFFFu);
-        }
-      }
-    }
-  }
-  __syncthreads();
-  if (tid == 0) {
-    const int32_t cnt = static_cast<int32_t>(s_count);
-    group_num_pages[group_idx] = (cnt < max_union_pages) ? cnt : max_union_pages;
-  }
 }
 
 struct __align__(16) SmemQsaUnionD256Sm75 {
@@ -732,10 +608,8 @@ OnecatStatus launch_qsa_sparse_prefill_union_d256_sm75(
   const bool use_g8 = ((gqa_ratio & 7) == 0);
   const int32_t group_tok = use_g8 ? 8 : 16;
   const int32_t groups_per_kv = use_g8 ? (gqa_ratio >> 3) : (gqa_ratio >> 2);
-  const int32_t hash_cap = use_g8 ? 2048 : kQsaUnionHashCap;
   const int32_t num_groups = ceil_div(d->num_tokens, group_tok);
-  int32_t max_union_pages = group_tok * d->topk_num_pages;
-  if (max_union_pages > hash_cap) max_union_pages = hash_cap;
+  const int32_t max_union_pages = group_tok * d->topk_num_pages;
 
   const size_t phys_bytes =
       ((static_cast<size_t>(num_groups) * max_union_pages * sizeof(int32_t) +
@@ -762,22 +636,12 @@ OnecatStatus launch_qsa_sparse_prefill_union_d256_sm75(
   int32_t* group_num_pages =
       reinterpret_cast<int32_t*>(base + phys_bytes + lp_bytes + mask_bytes);
 
-  if (use_g8) {
-    qsa_page16_union_plan_sm75_kernel<8, 2048>
-        <<<static_cast<unsigned>(num_groups), 256, 0, stream>>>(
-            d->block_table, d->topk_pages, d->token_to_seq, d->seq_lens,
-            d->query_positions, group_phys, group_lp, group_qmask,
-            group_num_pages, d->num_seqs, d->num_tokens, d->topk_num_pages,
-            d->max_blocks_per_seq, max_union_pages);
-  } else {
-    qsa_page16_union_plan_sm75_kernel<16, kQsaUnionHashCap>
-        <<<static_cast<unsigned>(num_groups), 256, 0, stream>>>(
-            d->block_table, d->topk_pages, d->token_to_seq, d->seq_lens,
-            d->query_positions, group_phys, group_lp, group_qmask,
-            group_num_pages, d->num_seqs, d->num_tokens, d->topk_num_pages,
-            d->max_blocks_per_seq, max_union_pages);
-  }
-  OnecatStatus st = check_kernel_launch("qsa_page16_union_plan_sm75");
+  const auto launch_plan = use_g8 ? onecat::qsa_plan::launch_union_plan<8>
+                                  : onecat::qsa_plan::launch_union_plan<16>;
+  OnecatStatus st = onecat::detail::check_cuda(
+      launch_plan(*d, num_groups, group_phys, group_lp, group_qmask,
+                  group_num_pages, stream),
+      "qsa_page16_union_plan_sm75");
   if (st != ONECAT_OK) return st;
 
   static std::atomic<uint32_t> s_attr_mask{0u};
