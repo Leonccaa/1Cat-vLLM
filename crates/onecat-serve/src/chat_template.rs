@@ -27,6 +27,7 @@ use self::load::load_hf_template_config;
 use self::mistral_chat::{is_mistral_ident, render_mistral5_chat};
 use self::muse_glimmer_chat::render_muse_glimmer_chat;
 use crate::control_tokens::ControlTokens;
+use crate::media_order::{carries_media, tag_media_placeholders, take_media_order};
 use crate::parsers::muse_glimmer::is_muse_glimmer_ident;
 use crate::text_scan::find_last;
 
@@ -211,8 +212,9 @@ pub struct RenderedPrompt {
     pub text: String,
     pub implicit_thinking: bool,
     pub image_count: usize,
-    /// Optional permutation of input `messages` indices when the active template reorders
-    /// turns (e.g. Qwen4 tool-response alignment), so multimodal extraction preserves placeholder order.
+    /// Input `messages` indices in the order the prompt prints them, when that order can differ
+    /// from the input (a template that reorders turns, such as tool results sorted by call id), so
+    /// multimodal extraction follows the placeholders.
     pub message_order: Option<Vec<usize>>,
 }
 
@@ -347,6 +349,9 @@ impl ChatTemplateRenderer {
             })
             .sum();
         let has_user_ctrl = self.control_tokens.found_in(raw_messages);
+        // With media in one message only, there is no order a template could change.
+        let tag_media = self.hf_template.is_some()
+            && raw_messages.iter().filter(|m| carries_media(m)).count() > 1;
         let escaped_msgs_buf;
         let escaped_tools_buf;
         let escaped_extra_buf;
@@ -359,6 +364,9 @@ impl ChatTemplateRenderer {
             };
             if has_user_ctrl {
                 self.control_tokens.escape_in_place(&mut msgs);
+            }
+            if tag_media {
+                tag_media_placeholders(&mut msgs);
             }
             escaped_msgs_buf = msgs;
             if image_count > 0 {
@@ -426,6 +434,12 @@ impl ChatTemplateRenderer {
                 )
         } else {
             text
+        };
+        let (text, message_order) = if tag_media {
+            let (text, order) = take_media_order(text, raw_messages)?;
+            (text, Some(order))
+        } else {
+            (text, message_order)
         };
         let implicit_thinking = detect_implicit_thinking(&text);
         Ok(RenderedPrompt {

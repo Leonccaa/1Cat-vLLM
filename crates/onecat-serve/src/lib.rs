@@ -18,6 +18,7 @@ pub mod grammar;
 mod grammar_tok;
 mod json_extract;
 pub mod lora_api;
+mod media_order;
 mod media_parse;
 pub mod media_policy;
 pub mod metrics;
