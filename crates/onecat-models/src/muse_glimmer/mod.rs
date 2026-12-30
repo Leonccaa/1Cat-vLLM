@@ -30,7 +30,7 @@ use tracing::info;
 use crate::LinearWeight;
 use crate::blocks::dflash2::{
     DFlash2DraftHeadMode, DFlash2DraftRing, DFlash2HostConfig, DFlash2Meta, RopeTableKey,
-    SharedDFlash2Engine, SharedDFlash2Rope, detect_dflash2_meta,
+    SharedDFlash2Engine, SharedDFlash2Rope, detect_dflash2_meta, spec_batch_cap,
 };
 use crate::blocks::{
     ForwardOutcome, LmHeadConfig, LmHeadWeight, PagedKvArena, StepCancelContext, StepDeviceStaging,
@@ -43,7 +43,6 @@ pub use self::types::muse_glimmer_spec_widths_for_bucket;
 use self::types::{MuseGlimmerLayerWeights, MuseGlimmerScratch, MuseGlimmerShared, StepPtrs};
 
 const FP16_ONE_BITS: u16 = 0x3C00;
-const DFLASH2_MAX_BATCH_CAP: usize = 32;
 const DFLASH2_MAX_STEPS_CAP: usize = 7;
 
 pub struct MuseGlimmerRank {
@@ -169,7 +168,8 @@ impl MuseGlimmerRank {
                 .clamp(1, dm.max_steps())
         });
         let df_max_batch = if df_steps > 0 {
-            plan.max_concurrency.clamp(1, DFLASH2_MAX_BATCH_CAP)
+            let cap = spec_batch_cap(plan.vram.total_vram_bytes);
+            plan.max_concurrency.clamp(1, cap)
         } else {
             0
         };

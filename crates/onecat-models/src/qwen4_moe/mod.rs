@@ -305,15 +305,9 @@ impl Qwen4MoeRank {
             quantize_draft_experts(sess, &mut arena, &layers, stream)?;
         }
         let spec_steps = df_steps.max(mtp_steps);
-        // Dynamic VRAM-aware speculative batch cap: up to 64 on >=24 GiB GPUs (e.g. 32GB V100),
-        // up to 32 on 16 GiB GPUs (fits GDN + KV cleanly without OOM).
-        let spec_batch_cap = if plan.vram.total_vram_bytes >= 24 * 1024 * 1024 * 1024 {
-            64
-        } else {
-            32
-        };
         let spec_max_batch = if spec_steps > 0 {
-            max_batch.clamp(1, spec_batch_cap)
+            let cap = crate::blocks::dflash2::spec_batch_cap(plan.vram.total_vram_bytes);
+            max_batch.clamp(1, cap)
         } else {
             0
         };

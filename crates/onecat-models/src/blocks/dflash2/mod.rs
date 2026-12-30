@@ -147,6 +147,12 @@ pub fn discrete_spec_capture_widths(max_k: usize) -> Vec<usize> {
     }
 }
 
+/// The most requests one round drafts for. With more of them running, rounds with drafts and rounds
+/// without take turns. A smaller card keeps the room for KV and states.
+pub const fn spec_batch_cap(total_vram_bytes: u64) -> usize {
+    if total_vram_bytes >= 24 << 30 { 64 } else { 32 }
+}
+
 /// Computes `(total_bytes, scale_byte_offset, scale_bytes)` for one DFlash2 K or V layer buffer.
 /// For `Fp8E4m3` / `Int8PerTokenHead`, quantized KV elements occupy `[0..data_bytes)` and
 /// 256B-aligned per-token-head FP32 scales occupy `[scale_offset..total_bytes)` inside the buffer.
@@ -759,6 +765,13 @@ mod spec_graph_tests {
         assert!(!spec_paged_gqa_takes(1, 7, 128, 32, 8));
         assert!(!spec_paged_gqa_takes(1, 8, 64, 32, 8));
         assert!(!spec_paged_gqa_takes(1, 8, 128, 32, 16));
+    }
+
+    #[test]
+    fn a_32_gb_card_drafts_for_64_requests_at_once() {
+        const GIB: u64 = 1 << 30;
+        assert_eq!(super::spec_batch_cap(32 * GIB), 64);
+        assert_eq!(super::spec_batch_cap(16 * GIB), 32);
     }
 
     #[test]
