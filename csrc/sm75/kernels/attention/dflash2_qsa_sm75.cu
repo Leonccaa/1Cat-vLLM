@@ -839,7 +839,11 @@ extern "C" OnecatStatus onecat_spec_paged_gqa_fp16(
   cudaStream_t cu_stream = onecat::detail::unwrap_stream(stream);
 
   const int32_t gqa_ratio = desc->num_q_heads / desc->num_kv_heads;
-  if (onecat::sm75::attn_detail::dflash2_ctx_attn_serves_sm75(desc)) {
+  // The context kernel masks a non-causal window only behind a query.
+  const bool bound_ahead =
+      needs_bound_ahead(desc->is_causal, desc->sliding_window, 8);
+  if (!bound_ahead &&
+      onecat::sm75::attn_detail::dflash2_ctx_attn_serves_sm75(desc)) {
     return onecat::sm75::attn_detail::launch_dflash2_ctx_attn_sm75(desc, dev,
                                                                    cu_stream);
   }
@@ -893,9 +897,8 @@ extern "C" OnecatStatus onecat_spec_paged_gqa_fp16(
   const dim3 grid(static_cast<unsigned>(cta_groups),
                   static_cast<unsigned>(eff_splits));
   auto* const gqa_kernel =
-      needs_bound_ahead(desc->is_causal, desc->sliding_window, 8)
-          ? dflash2_paged_gqa_m8_g4_sm75_kernel<true>
-          : dflash2_paged_gqa_m8_g4_sm75_kernel<false>;
+      bound_ahead ? dflash2_paged_gqa_m8_g4_sm75_kernel<true>
+                  : dflash2_paged_gqa_m8_g4_sm75_kernel<false>;
   gqa_kernel<<<grid, 128, 0, cu_stream>>>(
       static_cast<const half*>(desc->q), static_cast<const half*>(desc->k_cache),
       static_cast<const half*>(desc->v_cache), desc->block_table, desc->seq_lens,
