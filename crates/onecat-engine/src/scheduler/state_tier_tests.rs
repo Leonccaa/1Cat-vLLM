@@ -154,6 +154,48 @@ fn premix_l1_to_l2_demotion_preserves_l1_kv_and_promotes_with_zero_unit_eviction
     );
 }
 
+/// Once the GPU's slots are full, a new state still finds a free one: the state that was in it left
+/// beside an earlier step. No pass waits for a copy, and none is written over while it runs.
+#[test]
+fn full_slots_are_emptied_a_step_before_they_are_written() {
+    let tok = TestTok;
+    let kv = PagedKvPool::new(1024, 4, true);
+    let mut sched = ContinuousScheduler::new(kv, 8, 4, 32, 128, true, 0, 0, vec![999])
+        .with_hybrid_prefix_cache(9, 16)
+        .with_l2_state_cache(64);
+    let (mut rxs, mut copies) = (Vec::new(), 0usize);
+    for id in 1..=40u64 {
+        let base = id as i32 * 100;
+        let (req, rx) = make_req(id, (base..base + 12).collect(), 1);
+        rxs.push(rx);
+        sched.enqueue(req);
+        while let Some(ScheduledWork::Standard(step)) = sched.schedule_next() {
+            let mut written: Vec<i32> = step.save_gdn_copies.iter().map(|&(_, to)| to).collect();
+            written.extend(step.tail_saves.iter().map(|&(_, to, _)| to));
+            written.extend(step.pending_gdn_saves.iter().map(|s| s.2));
+            for op in &step.state_l2_demote_ops {
+                assert!(op.ahead, "the pass of prompt {id} waits for a copy");
+                assert!(!written.contains(&(op.src_l1_slot as i32)), "prompt {id}");
+                copies += 1;
+            }
+            let tokens = vec![99i32; step.seqs.len()];
+            sched.commit_step(&step, &tokens, &tok);
+        }
+    }
+    assert!(copies >= 40 - 16, "{copies} states moved to the host");
+
+    // A step that is given back may hand its copies to the one that writes to their slots.
+    let op = StateL2DemoteOp {
+        block_hash: 7,
+        src_l1_slot: 9,
+        l2_state_slot: 0,
+        ahead: true,
+    };
+    sched.requeue_state_l2_ops(&[op], &[]);
+    let (again, _) = sched.take_state_l2_ops();
+    assert_eq!(again, [StateL2DemoteOp { ahead: false, ..op }]);
+}
+
 /// A conversation whose state left the GPU first and whose KV blocks followed later has one half in
 /// each host tier (`L2StateCache` and HiCache). Its next turn must find both.
 #[test]

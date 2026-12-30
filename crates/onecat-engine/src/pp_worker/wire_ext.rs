@@ -97,6 +97,7 @@ impl StateTierOps {
                 block_hash: r.u64()?,
                 src_l1_slot: r.u32()? as usize,
                 l2_state_slot: r.u32()? as usize,
+                ahead: false,
             });
         }
         let mut promotes = Vec::new();

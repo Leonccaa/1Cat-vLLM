@@ -423,6 +423,7 @@ mod tests {
                     block_hash: 0x1122_3344_5566_7788,
                     src_l1_slot: 65,
                     l2_state_slot: 3,
+                    ahead: false,
                 }],
                 promotes: vec![onecat_kv::StateL2PromoteOp {
                     block_hash: 0x99AA_BBCC_DDEE_FF00,

@@ -311,21 +311,54 @@ pub(super) fn execute_state_l2_demotes_lockstep(
     demote_ops: &[StateL2DemoteOp],
     stream: OnecatStream,
 ) -> Result<()> {
-    if demote_ops.is_empty() {
+    if let Some(ref mut slab) = st.state_slab {
+        slab.join_ahead(stream)?;
+    }
+    run_state_l2_demotes(ctx, st, demote_ops, false, stream)
+}
+
+/// Starts the demotions that this step need not wait for, once its promotions are on their way.
+pub(super) fn start_state_l2_demotes_ahead_lockstep(
+    ctx: &RankCtx,
+    st: &mut ActiveRankState,
+    demote_ops: &[StateL2DemoteOp],
+    stream: OnecatStream,
+) -> Result<()> {
+    run_state_l2_demotes(ctx, st, demote_ops, true, stream)
+}
+
+fn run_state_l2_demotes(
+    ctx: &RankCtx,
+    st: &mut ActiveRankState,
+    demote_ops: &[StateL2DemoteOp],
+    ahead: bool,
+    stream: OnecatStream,
+) -> Result<()> {
+    let of_kind = |op: &&StateL2DemoteOp| op.ahead == ahead;
+    let ops: Vec<_> = demote_ops.iter().filter(of_kind).copied().collect();
+    if ops.is_empty() {
         return Ok(());
     }
     let slab = require_state_slab(st.state_slab.as_mut())?;
     let runner = st.runner.as_ref();
-    if slab.needs_materialization(demote_ops) {
+    let materialize = slab.needs_materialization(&ops);
+    let mut run = || {
+        if ahead {
+            slab.start_demotes_ahead(runner, &ops, stream)
+        } else {
+            slab.execute_demotes(runner, &ops, stream)
+        }
+    };
+    if materialize {
         run_lockstep_cuda_alloc(
             ctx.world_size,
             &ctx.graph_barrier,
             &ctx.lockstep_failed_gen,
             &mut st.lockstep_gen,
-            || slab.execute_demotes(runner, demote_ops, stream),
+            run,
         )
     } else {
-        slab.execute_demotes(runner, demote_ops, stream)
+        run()
     }
 }
 
@@ -416,6 +449,17 @@ pub(super) fn prepare_step_lockstep(
     )
 }
 
+/// An embedding pass uses state slots and the staging buffer of the copies to the host.
+pub(super) fn settle_before_embed(st: &mut ActiveRankState, stream: OnecatStream) -> Result<()> {
+    if st.overlap.in_flight_slot.is_some() {
+        st.overlap.drain_streams(stream)?;
+    }
+    if let Some(ref mut slab) = st.state_slab {
+        slab.finish_ahead()?;
+    }
+    Ok(())
+}
+
 pub(super) fn drain_before_lane(
     primary: OnecatStream,
     restricted: Option<&onecat_ops::SmPartition>,
@@ -427,6 +471,10 @@ pub(super) fn drain_before_lane(
         partition.sync()?;
     }
     if let Some(state) = active {
+        // The lane may write a slot that the last step only began to copy to the host.
+        if let Some(ref mut slab) = state.state_slab {
+            slab.finish_ahead()?;
+        }
         state.runner.release_gdn_slots(slots);
     }
     Ok(super::WorkerResult::Synced)
@@ -523,6 +571,10 @@ pub(super) fn drain_worker_streams(
     step_io::clear_active_decode_ring();
     if let Some(st) = active {
         let _ = st.overlap.drain_streams(stream);
+        if let Some(ref mut slab) = st.state_slab {
+            let _ = slab.finish_ahead();
+            let _ = slab.sync_stream();
+        }
         if let Some(ref hc) = st.hicache_host {
             let _ = hc.sync_stream();
         }

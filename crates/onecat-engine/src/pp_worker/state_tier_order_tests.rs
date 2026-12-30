@@ -14,6 +14,7 @@ fn demote(block_hash: u64) -> StateOps {
         block_hash,
         src_l1_slot: 9,
         l2_state_slot: block_hash as usize,
+        ahead: false,
     };
     (vec![op], Vec::new())
 }

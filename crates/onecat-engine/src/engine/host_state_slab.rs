@@ -201,6 +201,9 @@ pub(crate) struct HostStateSlab {
     dma_stream: Stream,
     compute_ready_ev: Event,
     dma_done_ev: Event,
+    ahead_done_ev: Event,
+    /// Copies of [`Self::start_demotes_ahead`] that no pass has waited for yet.
+    ahead_running: bool,
 }
 
 impl HostStateSlab {
@@ -232,6 +235,7 @@ impl HostStateSlab {
         let dma_stream = Stream::new(sess, false)?;
         let compute_ready_ev = Event::new(sess, false)?;
         let dma_done_ev = Event::new(sess, false)?;
+        let ahead_done_ev = Event::new(sess, false)?;
 
         info!(
             rank,
@@ -276,6 +280,8 @@ impl HostStateSlab {
             dma_stream,
             compute_ready_ev,
             dma_done_ev,
+            ahead_done_ev,
+            ahead_running: false,
         }))
     }
 
@@ -337,6 +343,7 @@ impl HostStateSlab {
         let dma_stream = Stream::new(sess, false)?;
         let compute_ready_ev = Event::new(sess, false)?;
         let dma_done_ev = Event::new(sess, false)?;
+        let ahead_done_ev = Event::new(sess, false)?;
 
         info!(
             rank,
@@ -358,6 +365,8 @@ impl HostStateSlab {
             dma_stream,
             compute_ready_ev,
             dma_done_ev,
+            ahead_done_ev,
+            ahead_running: false,
         }))
     }
 
@@ -464,6 +473,48 @@ impl HostStateSlab {
         }
         ops_mem::event_record(&self.dma_done_ev, dma_raw)?;
         PagedKvArena::wait_dma_event(compute_stream, &self.dma_done_ev)
+    }
+
+    /// Starts the demotions of states whose slots are written from the next step on. They run
+    /// beside the pass, behind the promotions that it waits for, until [`Self::join_ahead`].
+    pub(super) fn start_demotes_ahead(
+        &mut self,
+        runner: &dyn ModelRunner,
+        ops: &[StateL2DemoteOp],
+        compute_stream: OnecatStream,
+    ) -> Result<()> {
+        let dma_raw = self.dma_stream.raw();
+        ops_mem::event_record(&self.compute_ready_ev, compute_stream)?;
+        ops_mem::stream_wait_event(dma_raw, &self.compute_ready_ev)?;
+        for op in ops {
+            let dst = self.slot_mut_ptr(op.l2_state_slot)?;
+            runner.evict_gdn_slot_to_host_async(
+                op.src_l1_slot,
+                dst,
+                dma_raw,
+                &self.ahead_done_ev,
+            )?;
+        }
+        ops_mem::event_record(&self.ahead_done_ev, dma_raw)?;
+        self.ahead_running = true;
+        Ok(())
+    }
+
+    /// Lets `compute_stream` wait until the slots of [`Self::start_demotes_ahead`] may be written.
+    pub(super) fn join_ahead(&mut self, compute_stream: OnecatStream) -> Result<()> {
+        if std::mem::take(&mut self.ahead_running) {
+            PagedKvArena::wait_dma_event(compute_stream, &self.ahead_done_ev)?;
+        }
+        Ok(())
+    }
+
+    /// Waits on the host for the copies of [`Self::start_demotes_ahead`]: for work that no
+    /// [`Self::join_ahead`] stands before, a chunk of the prefill lane or an embedding pass.
+    pub(super) fn finish_ahead(&mut self) -> Result<()> {
+        if std::mem::take(&mut self.ahead_running) {
+            self.dma_stream.sync()?;
+        }
+        Ok(())
     }
 
     /// Executes L2 -> L1 state promotions on `dma_stream` BEFORE `restore_gdn_states` reads `dst_l1_slot`.
