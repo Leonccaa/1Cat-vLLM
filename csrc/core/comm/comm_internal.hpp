@@ -23,6 +23,7 @@ enum class CommBackend : int32_t {
 };
 
 struct P2PGroup;
+struct AsyncAllReduceState;
 
 inline size_t dtype_element_bytes(OnecatDtype dtype) noexcept {
   switch (dtype) {
@@ -49,13 +50,53 @@ OnecatStatus p2p_all_reduce(OnecatComm comm, const void* send_buf,
                             void* recv_buf, size_t count, OnecatDtype dtype,
                             OnecatStream stream);
 
-// Copy path of host-mapped groups (nvlink_copy_allreduce.cu); both run with the rank's device
-// current. Sets `*take` when `p2p_all_reduce` hands this call to `p2p_all_reduce_host_copy`.
+// Transport-agnostic async copy-engine AllReduce (comm_async.cu).
+OnecatStatus p2p_sandwich_norm_begin(OnecatComm comm,
+                                     const OnecatCommSandwichNormDesc* desc,
+                                     void* residual_out, OnecatStream stream,
+                                     uint64_t* out_token);
+OnecatStatus p2p_sandwich_norm_finish(OnecatComm comm, uint64_t token,
+                                      OnecatStream stream);
+OnecatStatus p2p_all_reduce_begin(OnecatComm comm, const void* send_buf,
+                                  void* recv_buf, size_t count,
+                                  OnecatDtype dtype, OnecatStream stream,
+                                  uint64_t* out_token);
+OnecatStatus p2p_all_reduce_end(OnecatComm comm, uint64_t token,
+                                OnecatStream stream);
+void p2p_async_ar_abort(P2PGroup& g) noexcept;
+void p2p_async_ar_destroy(P2PGroup& g) noexcept;
+void preload_comm_async_module(int world_size);
+void preload_comm_wide_res_module(int world_size);
+
+// Copy path of PCIe local groups (nvlink_copy_allreduce.cu); runs with the rank's device current.
+// Sets `*take` when `p2p_all_reduce` hands this call to host-mapped or peer-DMA copy engines.
 OnecatStatus p2p_copy_path_route(OnecatComm comm, size_t bytes,
                                  OnecatStream stream, bool* take);
 OnecatStatus p2p_all_reduce_host_copy(OnecatComm comm, const void* send_buf,
                                       void* recv_buf, size_t count,
                                       OnecatDtype dtype, OnecatStream stream);
+OnecatStatus p2p_all_reduce_peer_dma(OnecatComm comm, const void* send_buf,
+                                     void* recv_buf, size_t count,
+                                     OnecatDtype dtype, OnecatStream stream);
+
+// Pure-C++ host L3-cache AVX2/F16C reduction (pcie_host_reduce.cpp), bit-exact to rs_ag_order.cuh.
+// Writes the reduced stripe to `num_outputs` NUMA-local output buffers (1 on single-socket hosts,
+// 2+ on multi-socket NUMA hosts so every GPU pulls H2D 100% locally with zero cross-UPI H2D).
+void host_reduce_chunk_fp16(const uint16_t* const* inputs, uint16_t* const* outputs,
+                            int32_t num_outputs, int32_t world_size, size_t stripe_begin,
+                            size_t stripe_count, size_t global_elem_base,
+                            size_t rank0_seeded);
+void host_reduce_chunk_fp32(const float* const* inputs, float* const* outputs,
+                            int32_t num_outputs, int32_t world_size, size_t stripe_begin,
+                            size_t stripe_count, size_t global_elem_base,
+                            size_t rank0_seeded);
+
+// CUDA-Graph-safe shared-host-RAM RS+Norm+AG for host-mapped PCIe TP4/TP8 (pcie_fused_norm.cu).
+OnecatStatus launch_pcie_host_rs_norm_ag_fp16(
+    OnecatComm comm, void* hidden_inout, void* residual_inout,
+    const void* norm_weight, float eps, bool gemma_style, int32_t num_tokens,
+    int32_t hidden_size, OnecatStream stream);
+void preload_comm_pcie_norm_module(int world_size);
 
 OnecatStatus p2p_broadcast(OnecatComm comm, void* buf, size_t nbytes,
                            int32_t root_rank, OnecatStream stream);
@@ -88,6 +129,8 @@ OnecatStatus p2p_all_reduce_rms_norm_fp16(OnecatComm comm, void* hidden_inout,
 OnecatStatus p2p_barrier(OnecatComm comm, OnecatStream stream);
 // Sets the abort word of the comm's group: the spin-waits of its ranks trap.
 OnecatStatus p2p_abort(OnecatComm comm);
+// Empties the rank's part of the cache of `p2p_exchange_3ptrs_cached`.
+void p2p_forget_buffers(OnecatComm comm);
 
 // Standalone zero-spill SM70 residual-add + RMSNorm FP16 kernel (used for
 // world_size == 1, large-batch fused fallback, and NCCL backend).
@@ -123,6 +166,7 @@ bool p2p_exchange_3ptrs_cached(OnecatComm comm, const void* p0, void* p1,
 
 struct OnecatCommImpl {
   onecat::comm::CommBackend backend = onecat::comm::CommBackend::SINGLE_GPU;
+  OnecatCommTransport transport = ONECAT_COMM_TRANSPORT_SINGLE_GPU;
   int32_t rank = 0;
   int32_t world_size = 1;
   int32_t device_id = 0;

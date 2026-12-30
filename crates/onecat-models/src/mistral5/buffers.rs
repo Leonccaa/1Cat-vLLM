@@ -8,7 +8,7 @@ use onecat_ops::mem as ops_mem;
 use onecat_ops::mla as ops_mla;
 use onecat_ops::{
     DeviceBuffer, DeviceMutPtr, DevicePtr, Event, HostMutPtr, HostPtr, OnecatKvCodec, OnecatStream,
-    PinnedBuf, Session, device_query,
+    PinnedBuf, Session, device_free_vram, device_query,
 };
 use onecat_plan::{KvCodecKind, ModelConfig, SM70ExecutionPlan, VramBudget};
 use tracing::{info, warn};
@@ -19,7 +19,7 @@ use crate::blocks::kv_budget::{
     query_live_kv_budget,
 };
 use crate::blocks::{
-    GdnPoolConfig, HybridGdnPool, LmHeadConfig, StepDeviceStaging, StepStagingConfig,
+    GdnPoolConfig, HybridGdnPool, LmHeadConfig, SampledDraft, StepDeviceStaging, StepStagingConfig,
     UnifiedLmHead, resolve_max_batch,
 };
 
@@ -28,7 +28,6 @@ use super::types::{
     Mistral5DsaKvLayer, Mistral5DsaKvPool, Mistral5MtpState, Mistral5RuntimeAlloc, Mistral5Scratch,
     Mistral5ScratchCfg, Mistral5Weights,
 };
-use super::vision::MISTRAL5_VISION_SCRATCH_RESERVE_BYTES;
 use super::{compute_warmup_vram_reserve, qpn8_qpn4_bytes};
 
 pub(super) const MIB: usize = 1024 * 1024;
@@ -83,9 +82,8 @@ pub(super) fn resolve_dsa_kv_codec(kind: KvCodecKind) -> OnecatKvCodec {
     match kind {
         KvCodecKind::Fp8E4m3 => OnecatKvCodec::ONECAT_KV_FP8_E4M3,
         KvCodecKind::Int8PerTokenHead => OnecatKvCodec::ONECAT_KV_INT8_PER_TOKEN_HEAD,
-        KvCodecKind::Fp16 | KvCodecKind::Nvfp4Planar | KvCodecKind::Tq4Nc => {
-            OnecatKvCodec::ONECAT_KV_FP16
-        }
+        KvCodecKind::Tq4Nc => OnecatKvCodec::ONECAT_KV_TQ4_NC,
+        KvCodecKind::Fp16 | KvCodecKind::Nvfp4Planar => OnecatKvCodec::ONECAT_KV_FP16,
     }
 }
 
@@ -123,12 +121,13 @@ pub(super) fn dsa_kv_per_block_bytes(
     dsa_head_dim: usize,
 ) -> DsaKvBlockBytes {
     let is_fp16 = kv_codec == OnecatKvCodec::ONECAT_KV_FP16;
-    let kv_b = block_size * local_kv_heads * head_dim * if is_fp16 { 2 } else { 1 };
-    let sc_b = if is_fp16 {
-        0
-    } else {
-        block_size * local_kv_heads * 4
+    let bpe_x2 = match kv_codec {
+        OnecatKvCodec::ONECAT_KV_FP16 => 4,
+        OnecatKvCodec::ONECAT_KV_TQ4_NC => 1,
+        _ => 2,
     };
+    let kv_b = (block_size * local_kv_heads * head_dim * bpe_x2) / 2;
+    let sc_b = usize::from(!is_fp16) * block_size * local_kv_heads * 4;
     // Official `mtp.dsa.fp8_kv_cache: false`: MTP KV stays FP16 with zero KV scales.
     let mtp_b = block_size * local_kv_heads * head_dim * 2;
     let (idx_k, idx_s) = (
@@ -448,10 +447,10 @@ pub(super) fn alloc_mistral5_scratch(
 
 fn alloc_mtp_state(
     sess: &Session,
-    dims: [usize; 6],
+    dims: ([usize; 6], usize),
     stream: OnecatStream,
 ) -> Result<Mistral5MtpState> {
-    let [h, mt, usable_gdn, steps, mb, bt_rows] = dims;
+    let ([h, mt, usable_gdn, steps, mb, bt_rows], tp) = dims;
     let (slots, v_toks) = (usable_gdn + 2, mb * (steps + 1));
     let draft_out_cap = (mb * steps).max(1);
     let round_out_len = draft_out_cap + v_toks;
@@ -488,7 +487,7 @@ fn alloc_mtp_state(
         bt_shadow: vec![Vec::new(); bt_rows],
         bt_shadow_valid: vec![false; bt_rows],
         last_t2s_key: None,
-        stochastic: None,
+        sampled: SampledDraft::alloc(sess, mb, steps, tp, stream)?,
         last_draft_dist: None,
     })
 }
@@ -501,7 +500,6 @@ pub(super) fn alloc_mistral5_runtime(
     weights: &Mistral5Weights,
     num_gdp_layers: usize,
     num_dsa_layers: usize,
-    has_vision: bool,
     rank: usize,
     stream: OnecatStream,
 ) -> Result<Mistral5RuntimeAlloc> {
@@ -563,7 +561,7 @@ pub(super) fn alloc_mistral5_runtime(
     )?;
     // TP=1 initializes QPN8/QPN4 immediately; TP>1 defers to `warmup_comm` with cross-rank VRAM sync.
     if tp_size <= 1 && lm_head.is_active() {
-        let lm_free = device_query(sess.device_id())?.free_vram_bytes as usize;
+        let lm_free = device_free_vram(sess.device_id())? as usize;
         let (qpn8, qpn4) = qpn8_qpn4_bytes(weights.vocab_local, hidden as i32);
         if qpn8 > 0 && lm_free >= qpn8.saturating_add(2 * GIB) {
             lm_head.init_qpn8_qpn4_heads(sess, lm_free >= qpn8 + qpn4 + 2 * GIB, stream)?;
@@ -629,20 +627,20 @@ pub(super) fn alloc_mistral5_runtime(
     );
     let min_kv_b = (plan.max_context.div_ceil(block_size).div_ceil(dcp_size) + 1)
         .saturating_mul(blk_b.bytes_per_phys_block);
-    // Reserve deferred `warmup_comm` allocations (`down_rep`, static M8, QPN8/QPN4) BEFORE both
+    // Reserve deferred `warmup_comm` allocations (`down_rep`, QPN8/QPN4) BEFORE both
     // GDP prefix-slot sizing AND DSA KV sizing so neither steals warmup headroom.
-    let pre_kv_free = device_query(sess.device_id())?.free_vram_bytes as usize;
+    let pre_kv_free = device_free_vram(sess.device_id())? as usize;
     let warmup_res = compute_warmup_vram_reserve(
         weights,
         model_cfg,
         tp_size,
-        rank,
         has_mtp,
         lm_head.is_active(),
         pre_kv_free,
     );
     let deferred = PostKvDeferredReserve {
-        vision_workspace_bytes: usize::from(has_vision) * MISTRAL5_VISION_SCRATCH_RESERVE_BYTES,
+        // The picture scratch is allocated before this: the live query does not see it as free.
+        vision_workspace_bytes: 0,
         graph_headroom_bytes: default_graph_headroom_bytes(plan.enable_cudagraph, mtp_steps),
         prefill_lane_bytes: prefill_lane_res,
         deferred_runtime_bytes: DEFAULT_DEFERRED_RUNTIME_BYTES,
@@ -756,7 +754,7 @@ pub(super) fn alloc_mistral5_runtime(
         max_batch,
     ];
     let mtp = has_mtp
-        .then(|| alloc_mtp_state(sess, mtp_dims, stream))
+        .then(|| alloc_mtp_state(sess, (mtp_dims, tp_size), stream))
         .transpose()?;
 
     ops_mem::stream_sync(stream)?;

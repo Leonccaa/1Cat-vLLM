@@ -10,15 +10,16 @@ use std::sync::{Arc, Mutex};
 use std::thread;
 
 use anyhow::{Context, Result, ensure};
+use onecat_kv::{StateL2DemoteOp, StateL2PromoteOp};
 use onecat_models::StepInput;
 use onecat_models::deepseek_v41::DSPARK_BLOCK_SIZE;
 
 use super::*;
 use crate::pp_worker::wire::{
-    REPLY_STATUS_ERR, STEP_MODE_PREFILL_DSPARK, STEP_MODE_VERIFY6_DSPARK,
+    PrefixControlDelta, REPLY_STATUS_ERR, STEP_MODE_PREFILL_DSPARK, STEP_MODE_VERIFY6_DSPARK,
 };
 
-const BLOCK_SIZE: usize = 16;
+pub(super) const BLOCK_SIZE: usize = 16;
 const STAGING_BASE: i32 = 10_000;
 const END_TOKEN: i32 = 1;
 
@@ -31,7 +32,14 @@ fn text(slot: i32, pos: i32, end: i32) -> i32 {
     }
 }
 
-struct Stage {
+/// The host state copies of one frame.
+pub(super) type StateOps = (Vec<StateL2DemoteOp>, Vec<StateL2PromoteOp>);
+
+pub(super) struct Stage {
+    /// The host state copies received, in order: `(step offset of their frame, copies)`.
+    pub(super) state_ops: Vec<(u64, StateOps)>,
+    /// Frames received.
+    pub(super) frames: usize,
     /// Where the sequence in slot 0 ends.
     end: i32,
     kv: HashMap<i32, [i32; BLOCK_SIZE]>,
@@ -60,6 +68,13 @@ impl Stage {
     /// Checks the KV of the sequences of the step up to their first token, writes the tokens of the
     /// step and accepts every draft.
     fn step(&mut self, frame: &PpWireFrame) -> Result<StageStepReply> {
+        self.frames += 1;
+        for delta in &frame.prefix_deltas {
+            if let PrefixControlDelta::StateTier(ops) = delta {
+                let ops = (ops.demotes.clone(), ops.promotes.clone());
+                self.state_ops.push((frame.step.step_offset, ops));
+            }
+        }
         self.copy_kv_blocks(frame)?;
         let input = &frame.step.input;
         let stride = input.max_blocks_per_seq as usize;
@@ -140,9 +155,11 @@ fn serve(mut sock: TcpStream, stage: &Mutex<Stage>) -> Result<()> {
     }
 }
 
-struct Cluster {
-    coord: PpCoordinator,
-    stage: Arc<Mutex<Stage>>,
+pub(super) struct Cluster {
+    pub(super) coord: PpCoordinator,
+    pub(super) stage: Arc<Mutex<Stage>>,
+    /// Host state copies the scheduler hands over with the next step.
+    pub(super) state_ops: StateOps,
     end: i32,
     step_offset: u64,
     /// Position of the next input token per slot.
@@ -152,12 +169,14 @@ struct Cluster {
 }
 
 impl Cluster {
-    fn new(end: i32) -> Self {
+    pub(super) fn new(end: i32) -> Self {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let sock = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
         let (peer, _) = listener.accept().unwrap();
         let stage = Arc::new(Mutex::new(Stage {
             end,
+            state_ops: Vec::new(),
+            frames: 0,
             kv: HashMap::new(),
             copies: Vec::new(),
         }));
@@ -170,6 +189,8 @@ impl Cluster {
             stage0_pool: LocalPpStagePool::simulated(),
             peer_streams: vec![sock],
             pp_size: 3,
+            interactive_pp: true,
+            prices: Default::default(),
             dcp_size: 1,
             vocab_size: 1 << 20,
             block_size: BLOCK_SIZE,
@@ -185,6 +206,8 @@ impl Cluster {
             in_flight: VecDeque::new(),
             in_flight_prefill_replies: 0,
             in_flight_prefill_slots: Vec::new(),
+            uses_looped_pp: false,
+            loop_b_pending: false,
             maintenance: FrameMaintenance::default(),
             radix_tracker: DistributedRadixTracker::new(BLOCK_SIZE),
             bt_tx_sync: SlotBlockTableSync::default(),
@@ -196,6 +219,7 @@ impl Cluster {
         Self {
             coord,
             stage,
+            state_ops: StateOps::default(),
             end,
             step_offset: 0,
             next: HashMap::new(),
@@ -228,6 +252,8 @@ impl Cluster {
         }
         let num_tokens = positions.len() as i32;
         self.step_offset += 1;
+        let (demotes, promotes) = std::mem::take(&mut self.state_ops);
+        self.coord.queue_state_tier_ops(demotes, promotes);
         let step = PpStepWire {
             input: StepInput {
                 lora_adapter_ids: Vec::new(),
@@ -279,11 +305,11 @@ impl Cluster {
         }
     }
 
-    fn prefill(&mut self, slot: i32, tokens: i32) {
+    pub(super) fn prefill(&mut self, slot: i32, tokens: i32) {
         self.step(&[slot], &[0], &[tokens - 1], false);
     }
 
-    fn decode(&mut self, slots: &[i32]) {
+    pub(super) fn decode(&mut self, slots: &[i32]) {
         let at: Vec<i32> = slots.iter().map(|slot| self.next[slot]).collect();
         self.step(slots, &at, &at, true);
     }

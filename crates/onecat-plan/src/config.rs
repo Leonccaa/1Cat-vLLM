@@ -156,6 +156,28 @@ impl EngineConfig {
         }
     }
 
+    pub(crate) fn validated_devices(&self) -> anyhow::Result<Vec<i32>> {
+        let selected_ids = self.resolved_devices();
+        if selected_ids.len() != self.tp_size && selected_ids.len() != self.world_size() {
+            anyhow::bail!(
+                "selected devices ({:?}) count {} != local tp_size ({}) or world_size ({})",
+                selected_ids,
+                selected_ids.len(),
+                self.tp_size,
+                self.world_size()
+            );
+        }
+
+        for group in selected_ids.chunks(self.tp_size) {
+            for (i, id) in group.iter().enumerate() {
+                if group[..i].contains(id) {
+                    anyhow::bail!("duplicate GPU device {id} in TP group {group:?}");
+                }
+            }
+        }
+        Ok(selected_ids)
+    }
+
     pub fn effective_served_name(&self) -> String {
         if let Some(ref name) = self.served_name {
             return name.clone();

@@ -499,43 +499,6 @@ __global__ __launch_bounds__(256, 4) void ba_gemv_generic_kernel(
   }
 }
 
-// ============================================================================
-// 6. High-Throughput WMMA m16n16k16 Signed-INT8 QPN8 Kernel (M = 9..64)
-//    Ported from v1.6.1 csrc/sm70_turbomind/ops/fp8_qpn8_sm70.cu.
-//    - 1.6x-3.1x speedup on general K % 128 == 0 and small-N K=2048 shapes.
-//    - Supports 1..5 split outputs (SplitOutPod), alpha, and optional FusedBA.
-//    - Zero stack arrays (lmem == 0B), regs <= 128 on all instantiations.
-// ============================================================================
-
-constexpr int kMaxWmmaSkTiles = 80;
-constexpr int kMaxWmmaSkSlots = 128;
-__device__ float g_qpn8_wmma_part[kMaxWmmaSkSlots][64 * 16];
-__device__ unsigned g_qpn8_wmma_done[kMaxWmmaSkTiles];
-
-__device__ __forceinline__ void qpn8_wmma_stcg_f32(float* p, float v) {
-  asm volatile("st.global.cg.f32 [%0], %1;" ::"l"(p), "f"(v) : "memory");
-}
-
-__device__ __forceinline__ float qpn8_wmma_ldcg_f32(const float* p) {
-  float v;
-  asm volatile("ld.global.cg.f32 %0, [%1];" : "=f"(v) : "l"(p));
-  return v;
-}
-
-__device__ __forceinline__ unsigned qpn8_wmma_atom_add_acq_rel(unsigned* p,
-                                                               unsigned v) {
-  unsigned r;
-  asm volatile("atom.acq_rel.gpu.global.add.u32 %0, [%1], %2;"
-               : "=r"(r)
-               : "l"(p), "r"(v)
-               : "memory");
-  return r;
-}
-
-__device__ __forceinline__ int qpn8_wmma_col_from_lane(int lane) {
-  return ((lane >> 2) & 3) * 8 + (lane & 3) + ((lane & 16) ? 4 : 0);
-}
-
 __device__ __forceinline__ uint4 int8x8_scaled_to_u4_fast(uint2 q,
                                                           half2 scale2) {
   constexpr unsigned kMask = 0x00ff00ffu;
@@ -561,431 +524,9 @@ __device__ __forceinline__ uint4 int8x8_scaled_to_u4_fast(uint2 q,
 
 #include "fp8_qpn8_mbatch.cuh"
 
-template <int TileCols>
-struct __align__(16) WmmaQpn8Smem {
-  static constexpr int kWStride = 24;
-  static constexpr int kRStride = (TileCols == 32) ? 36 : 20;
-  union {
-    struct {
-      half w[8][TileCols][kWStride];
-      half a[8][16][16];
-    };
-    float red[8][16][kRStride];
-  };
-  bool is_last;
-};
-
-template <int RowTiles16, int TileCols, int CtaSplits, bool kSplitOut,
-          bool FusedBA>
-__global__ __launch_bounds__(256, 2) void int8_qpn8_wmma_sm70_kernel(
-    const uint8_t* __restrict__ codes, const half* __restrict__ group_scales,
-    const half* __restrict__ input, half* __restrict__ output,
-    SplitOutPod split_pod, const half* __restrict__ ba_weight,
-    half* __restrict__ b_output, half* __restrict__ a_output, int ba_n, int n,
-    int k, int m, float alpha) {
-  static_assert(RowTiles16 >= 1 && RowTiles16 <= 4,
-                "WMMA QPN8 supports 1..4 16-row tiles per CTA");
-  static_assert(TileCols == 16 || TileCols == 32,
-                "WMMA QPN8 supports 16 or 32 columns per CTA");
-  static_assert(CtaSplits == 1 || TileCols == 16,
-                "Multi-CTA split-K uses TileCols == 16");
-  static_assert(TileCols == 16 || RowTiles16 <= 2,
-                "TileCols == 32 caps RowTiles16 <= 2 to keep regs <= 128");
-
-  using Smem = WmmaQpn8Smem<TileCols>;
-  __shared__ Smem smem;
-
-  const int tid = static_cast<int>(threadIdx.x);
-  const int warp = tid >> 5;
-  const int lane = tid & 31;
-  const int qpn_tiles = n / TileCols;
-  const int total_qpn_ctas = qpn_tiles * CtaSplits;
-  const int row_tile_base =
-      (CtaSplits == 1) ? (static_cast<int>(blockIdx.y) * RowTiles16 * 16) : 0;
-  const bool in_aligned = ((reinterpret_cast<uintptr_t>(input) & 15u) == 0u);
-  const int r_half = lane >> 1;
-  const int c_half = (lane & 1) << 3;
-
-  auto load_a_frag =
-      [&](nvcuda::wmma::fragment<nvcuda::wmma::matrix_a, 16, 16, 16, half,
-                                 nvcuda::wmma::row_major>& a_frag,
-          int rt, int group) {
-        const int r0 = row_tile_base + rt * 16;
-        if (in_aligned && r0 + 16 <= m) {
-          nvcuda::wmma::load_matrix_sync(
-              a_frag, input + static_cast<size_t>(r0) * k + group * 16, k);
-        } else {
-          if (r0 + r_half < m) {
-            const half* ap =
-                input + static_cast<size_t>(r0 + r_half) * k + group * 16 +
-                c_half;
-            if (in_aligned) {
-              *reinterpret_cast<uint4*>(&smem.a[warp][r_half][c_half]) =
-                  __ldg(reinterpret_cast<const uint4*>(ap));
-            } else {
-#pragma unroll
-              for (int j = 0; j < 8; ++j) {
-                smem.a[warp][r_half][c_half + j] = __ldg(ap + j);
-              }
-            }
-          } else {
-            *reinterpret_cast<uint4*>(&smem.a[warp][r_half][c_half]) =
-                make_uint4(0u, 0u, 0u, 0u);
-          }
-          __syncwarp();
-          nvcuda::wmma::load_matrix_sync(a_frag, &smem.a[warp][0][0], 16);
-          __syncwarp();
-        }
-      };
-
-  if constexpr (FusedBA) {
-    if (static_cast<int>(blockIdx.x) >= total_qpn_ctas) {
-      const int ba_cta = static_cast<int>(blockIdx.x) - total_qpn_ctas;
-      const int ba_col_base = ba_cta * 16;
-      if (ba_col_base >= ba_n) return;
-      const int groups_k16 = k >> 4;
-      const int groups_per_warp = groups_k16 >> 3;
-      const int group_begin = warp * groups_per_warp;
-      const bool ba_aligned =
-          ((reinterpret_cast<uintptr_t>(ba_weight) & 15u) == 0u);
-
-      nvcuda::wmma::fragment<nvcuda::wmma::accumulator, 16, 16, 16, float>
-          ba_acc[RowTiles16];
-#pragma unroll
-      for (int rt = 0; rt < RowTiles16; ++rt) {
-        nvcuda::wmma::fill_fragment(ba_acc[rt], 0.0f);
-      }
-
-      for (int group = group_begin; group < group_begin + groups_per_warp;
-           ++group) {
-        nvcuda::wmma::fragment<nvcuda::wmma::matrix_b, 16, 16, 16, half,
-                               nvcuda::wmma::col_major>
-            b_frag;
-        if (ba_aligned && ba_col_base + 16 <= ba_n) {
-          nvcuda::wmma::load_matrix_sync(
-              b_frag,
-              ba_weight + static_cast<size_t>(ba_col_base) * k + group * 16, k);
-        } else {
-          if (ba_col_base + r_half < ba_n) {
-            const half* bp =
-                ba_weight + static_cast<size_t>(ba_col_base + r_half) * k +
-                group * 16 + c_half;
-            if (ba_aligned) {
-              *reinterpret_cast<uint4*>(&smem.w[warp][r_half][c_half]) =
-                  __ldg(reinterpret_cast<const uint4*>(bp));
-            } else {
-#pragma unroll
-              for (int j = 0; j < 8; ++j) {
-                smem.w[warp][r_half][c_half + j] = __ldg(bp + j);
-              }
-            }
-          } else {
-            *reinterpret_cast<uint4*>(&smem.w[warp][r_half][c_half]) =
-                make_uint4(0u, 0u, 0u, 0u);
-          }
-          __syncwarp();
-          nvcuda::wmma::load_matrix_sync(b_frag, &smem.w[warp][0][0],
-                                         Smem::kWStride);
-        }
-#pragma unroll
-        for (int rt = 0; rt < RowTiles16; ++rt) {
-          nvcuda::wmma::fragment<nvcuda::wmma::matrix_a, 16, 16, 16, half,
-                                 nvcuda::wmma::row_major>
-              a_frag;
-          load_a_frag(a_frag, rt, group);
-          nvcuda::wmma::mma_sync(ba_acc[rt], a_frag, b_frag, ba_acc[rt]);
-        }
-        __syncwarp();
-      }
-
-      __syncthreads();
-      const int r_l = tid >> 4;
-      const int c_l = tid & 15;
-      const int half_ba = ba_n >> 1;
-      const int out_col = ba_col_base + c_l;
-#pragma unroll
-      for (int rt = 0; rt < RowTiles16; ++rt) {
-        nvcuda::wmma::store_matrix_sync(&smem.red[warp][0][0], ba_acc[rt],
-                                        Smem::kRStride,
-                                        nvcuda::wmma::mem_row_major);
-        __syncthreads();
-        const int out_row = row_tile_base + rt * 16 + r_l;
-        if (out_row < m && out_col < ba_n) {
-          float sum = 0.0f;
-#pragma unroll
-          for (int w = 0; w < 8; ++w) sum += smem.red[w][r_l][c_l];
-          const half val = __float2half_rn(sum * alpha);
-          if (a_output == nullptr) {
-            b_output[static_cast<size_t>(out_row) * ba_n + out_col] = val;
-          } else if (out_col < half_ba) {
-            b_output[static_cast<size_t>(out_row) * half_ba + out_col] = val;
-          } else {
-            a_output[static_cast<size_t>(out_row) * half_ba +
-                     (out_col - half_ba)] = val;
-          }
-        }
-        if (rt + 1 < RowTiles16) __syncthreads();
-      }
-      return;
-    }
-  }
-
-  const int tile_idx = (CtaSplits == 1)
-                           ? static_cast<int>(blockIdx.x)
-                           : (static_cast<int>(blockIdx.x) / CtaSplits);
-  const int cta_s = (CtaSplits == 1)
-                        ? 0
-                        : (static_cast<int>(blockIdx.x) - tile_idx * CtaSplits);
-  const int col_base = tile_idx * TileCols;
-  const int tile32 = col_base >> 5;
-  const int groups_k16 = k >> 4;
-  constexpr int kTotalSplits = 8 * CtaSplits;
-  const int groups_per_warp = groups_k16 / kTotalSplits;
-  const int global_w = cta_s * 8 + warp;
-  const int group_begin = global_w * groups_per_warp;
-
-  int code_lane = 0;
-  int local_col = 0;
-  if constexpr (TileCols == 32) {
-    code_lane = lane;
-    local_col = qpn8_wmma_col_from_lane(lane);
-  } else {
-    const int half_n = (col_base >> 4) & 1;
-    code_lane = ((lane & 8) << 1) | (half_n << 3) | (lane & 7);
-    local_col =
-        (lane < 16) ? (qpn8_wmma_col_from_lane(code_lane) - half_n * 16) : 0;
-  }
-
-  const uint4* code_ptr = reinterpret_cast<const uint4*>(codes) +
-                          static_cast<size_t>(tile32) * groups_k16 * 32 +
-                          code_lane;
-  const half* scale_col_ptr = group_scales + col_base + local_col;
-
-  constexpr int kNTiles16 = TileCols / 16;
-  nvcuda::wmma::fragment<nvcuda::wmma::accumulator, 16, 16, 16, float>
-      acc[RowTiles16][kNTiles16];
-#pragma unroll
-  for (int rt = 0; rt < RowTiles16; ++rt) {
-#pragma unroll
-    for (int nt = 0; nt < kNTiles16; ++nt) {
-      nvcuda::wmma::fill_fragment(acc[rt][nt], 0.0f);
-    }
-  }
-
-  int loaded_sg = -1;
-  half2 scale2 = __float2half2_rn(0.0f);
-
-#pragma unroll 1
-  for (int group = group_begin; group < group_begin + groups_per_warp;
-       ++group) {
-    const int sg = group >> 3;
-    if (sg != loaded_sg) {
-      if (TileCols == 32 || lane < 16) {
-        const half sh = __ldg(scale_col_ptr + static_cast<size_t>(sg) * n);
-        scale2 = __halves2half2(sh, sh);
-      }
-      loaded_sg = sg;
-    }
-
-    if (TileCols == 32 || lane < 16) {
-      const uint4 q = __ldcs(code_ptr + static_cast<size_t>(group) * 32);
-      half* dst = &smem.w[warp][local_col][0];
-      *reinterpret_cast<uint4*>(dst) =
-          int8x8_scaled_to_u4_fast(make_uint2(q.x, q.y), scale2);
-      *reinterpret_cast<uint4*>(dst + 8) =
-          int8x8_scaled_to_u4_fast(make_uint2(q.z, q.w), scale2);
-    }
-    __syncwarp();
-
-    nvcuda::wmma::fragment<nvcuda::wmma::matrix_b, 16, 16, 16, half,
-                           nvcuda::wmma::col_major>
-        b_frag[kNTiles16];
-#pragma unroll
-    for (int nt = 0; nt < kNTiles16; ++nt) {
-      nvcuda::wmma::load_matrix_sync(b_frag[nt], &smem.w[warp][nt * 16][0],
-                                     Smem::kWStride);
-    }
-
-#pragma unroll
-    for (int rt = 0; rt < RowTiles16; ++rt) {
-      nvcuda::wmma::fragment<nvcuda::wmma::matrix_a, 16, 16, 16, half,
-                             nvcuda::wmma::row_major>
-          a_frag;
-      load_a_frag(a_frag, rt, group);
-#pragma unroll
-      for (int nt = 0; nt < kNTiles16; ++nt) {
-        nvcuda::wmma::mma_sync(acc[rt][nt], a_frag, b_frag[nt], acc[rt][nt]);
-      }
-    }
-    __syncwarp();
-  }
-
-  __syncthreads();
-
-  if constexpr (CtaSplits == 1) {
-#pragma unroll
-    for (int rt = 0; rt < RowTiles16; ++rt) {
-#pragma unroll
-      for (int nt = 0; nt < kNTiles16; ++nt) {
-        nvcuda::wmma::store_matrix_sync(&smem.red[warp][0][nt * 16],
-                                        acc[rt][nt], Smem::kRStride,
-                                        nvcuda::wmma::mem_row_major);
-      }
-      __syncthreads();
-      constexpr int kBandElems = 16 * TileCols;
-      constexpr int kIters = kBandElems / 256;
-#pragma unroll
-      for (int it = 0; it < kIters; ++it) {
-        const int el = tid + it * 256;
-        const int r_l = (TileCols == 32) ? (el >> 5) : (el >> 4);
-        const int c_l = (TileCols == 32) ? (el & 31) : (el & 15);
-        const int out_row = row_tile_base + rt * 16 + r_l;
-        if (out_row < m) {
-          float sum = 0.0f;
-#pragma unroll
-          for (int w = 0; w < 8; ++w) sum += smem.red[w][r_l][c_l];
-          qpn8_store_elem<kSplitOut>(output, split_pod, out_row, col_base + c_l,
-                                     n, sum, alpha);
-        }
-      }
-      if (rt + 1 < RowTiles16) __syncthreads();
-    }
-  } else {
-    const int my_slot = tile_idx * CtaSplits + cta_s;
-    const int r_l = tid >> 4;
-    const int c_l = tid & 15;
-    float my_vals[RowTiles16];
-#pragma unroll
-    for (int rt = 0; rt < RowTiles16; ++rt) {
-      nvcuda::wmma::store_matrix_sync(&smem.red[warp][0][0], acc[rt][0],
-                                      Smem::kRStride,
-                                      nvcuda::wmma::mem_row_major);
-      __syncthreads();
-      float sum = 0.0f;
-#pragma unroll
-      for (int w = 0; w < 8; ++w) sum += smem.red[w][r_l][c_l];
-      my_vals[rt] = sum;
-      if (rt * 16 + r_l < m) {
-        qpn8_wmma_stcg_f32(&g_qpn8_wmma_part[my_slot][rt * 256 + tid], sum);
-      }
-      if (rt + 1 < RowTiles16) __syncthreads();
-    }
-    __threadfence();
-    __syncthreads();
-    if (tid == 0) {
-      const unsigned prev =
-          qpn8_wmma_atom_add_acq_rel(&g_qpn8_wmma_done[tile_idx], 1u);
-      smem.is_last = (prev == static_cast<unsigned>(CtaSplits - 1));
-      if (smem.is_last) atomicExch(&g_qpn8_wmma_done[tile_idx], 0u);
-    }
-    __syncthreads();
-    if (!smem.is_last) return;
-
-    const int col = col_base + c_l;
-#pragma unroll
-    for (int rt = 0; rt < RowTiles16; ++rt) {
-      const int out_row = rt * 16 + r_l;
-      if (out_row < m) {
-        float total = 0.0f;
-#pragma unroll
-        for (int cs = 0; cs < CtaSplits; ++cs) {
-          total +=
-              (cs == cta_s)
-                  ? my_vals[rt]
-                  : qpn8_wmma_ldcg_f32(
-                        &g_qpn8_wmma_part[tile_idx * CtaSplits + cs]
-                                         [rt * 256 + tid]);
-        }
-        qpn8_store_elem<kSplitOut>(output, split_pod, out_row, col, n, total,
-                                   alpha);
-      }
-    }
-  }
-}
-
-template <bool kSplitOut, bool FusedBA>
-OnecatStatus dispatch_int8_qpn8_wmma_impl(
-    const uint8_t* cw, const half* sc, const half* ah, half* out0,
-    const SplitOutPod& pod, const half* baw, half* bo, half* ao, int32_t ba_n,
-    int32_t total_n, int32_t k, int32_t m, float alpha, cudaStream_t stream) {
-  const int ba_ctas = FusedBA ? ((ba_n + 15) >> 4) : 0;
-  const int groups_k16 = k >> 4;
-  auto launch_tc16 = [&](auto cs_tag) -> OnecatStatus {
-    constexpr int CS = decltype(cs_tag)::value;
-    const unsigned int gx =
-        static_cast<unsigned int>((total_n >> 4) * CS + ba_ctas);
-    if (m <= 16) {
-      int8_qpn8_wmma_sm70_kernel<1, 16, CS, kSplitOut, FusedBA>
-          <<<gx, 256u, 0, stream>>>(cw, sc, ah, out0, pod, baw, bo, ao, ba_n,
-                                    total_n, k, m, alpha);
-    } else if (m <= 32) {
-      int8_qpn8_wmma_sm70_kernel<2, 16, CS, kSplitOut, FusedBA>
-          <<<gx, 256u, 0, stream>>>(cw, sc, ah, out0, pod, baw, bo, ao, ba_n,
-                                    total_n, k, m, alpha);
-    } else if (m <= 48) {
-      int8_qpn8_wmma_sm70_kernel<3, 16, CS, kSplitOut, FusedBA>
-          <<<gx, 256u, 0, stream>>>(cw, sc, ah, out0, pod, baw, bo, ao, ba_n,
-                                    total_n, k, m, alpha);
-    } else {
-      int8_qpn8_wmma_sm70_kernel<4, 16, CS, kSplitOut, FusedBA>
-          <<<gx, 256u, 0, stream>>>(cw, sc, ah, out0, pod, baw, bo, ao, ba_n,
-                                    total_n, k, m, alpha);
-    }
-    return check_kernel_launch("int8_qpn8_wmma_sm70_kernel");
-  };
-
-  if (total_n >= 2560) {
-    const unsigned int gx =
-        static_cast<unsigned int>((total_n >> 5) + ba_ctas);
-    if (m <= 16) {
-      int8_qpn8_wmma_sm70_kernel<1, 32, 1, kSplitOut, FusedBA>
-          <<<gx, 256u, 0, stream>>>(cw, sc, ah, out0, pod, baw, bo, ao, ba_n,
-                                    total_n, k, m, alpha);
-    } else {
-      const dim3 grid(gx, static_cast<unsigned int>((m + 31) >> 5), 1u);
-      int8_qpn8_wmma_sm70_kernel<2, 32, 1, kSplitOut, FusedBA>
-          <<<grid, 256u, 0, stream>>>(cw, sc, ah, out0, pod, baw, bo, ao, ba_n,
-                                      total_n, k, m, alpha);
-    }
-    return check_kernel_launch("int8_qpn8_wmma_sm70_kernel(tc32)");
-  }
-  if (total_n >= 1280) {
-    return launch_tc16(std::integral_constant<int, 1>{});
-  }
-  const int tiles16 = total_n >> 4;
-  if (tiles16 <= kMaxWmmaSkTiles && tiles16 * 4 <= kMaxWmmaSkSlots &&
-      (groups_k16 % 32 == 0)) {
-    return launch_tc16(std::integral_constant<int, 4>{});
-  }
-  if (tiles16 <= kMaxWmmaSkTiles && tiles16 * 2 <= kMaxWmmaSkSlots &&
-      (groups_k16 % 16 == 0)) {
-    return launch_tc16(std::integral_constant<int, 2>{});
-  }
-  return launch_tc16(std::integral_constant<int, 1>{});
-}
-
-OnecatStatus launch_int8_qpn8_wmma_sm70(
-    const uint8_t* cw, const half* sc, const half* ah, half* out0,
-    const SplitOutPod& pod, const half* baw, half* bo, half* ao, int32_t ba_n,
-    int32_t total_n, int32_t k, int32_t m, float alpha, bool split_out,
-    bool fused_ba, cudaStream_t stream) {
-  if (fused_ba && split_out) {
-    return dispatch_int8_qpn8_wmma_impl<true, true>(
-        cw, sc, ah, out0, pod, baw, bo, ao, ba_n, total_n, k, m, alpha, stream);
-  }
-  if (fused_ba) {
-    return dispatch_int8_qpn8_wmma_impl<false, true>(
-        cw, sc, ah, out0, pod, baw, bo, ao, ba_n, total_n, k, m, alpha, stream);
-  }
-  if (split_out) {
-    return dispatch_int8_qpn8_wmma_impl<true, false>(
-        cw, sc, ah, out0, pod, baw, bo, ao, ba_n, total_n, k, m, alpha, stream);
-  }
-  return dispatch_int8_qpn8_wmma_impl<false, false>(
-      cw, sc, ah, out0, pod, baw, bo, ao, ba_n, total_n, k, m, alpha, stream);
-}
-
 }  // namespace
+
+#include "fp8_qpn8_gemm_wmma.cuh"
 
 extern "C" OnecatStatus onecat_int8_qpn8_quant_pack_fp16(
     const void* const* srcs, const int32_t* n_list, int32_t num_srcs,
@@ -1107,41 +648,10 @@ extern "C" OnecatStatus onecat_gemm_int8_qpn8_sm70(
   const unsigned int qpn_ctas = static_cast<unsigned int>(total_n >> 4);
   const int32_t ba_row_stride = (a_out == nullptr) ? ba_n : (ba_n >> 1);
 
-  // Single-launch row-streamed INT8-QPN8 HMMA884 for M = 17..128 (zero
-  // workspace, double-buffered SMEM activations, 100% SM saturation on DFlash2
-  // `fc` K=25600 and all draft projections).
-  if (total_m >= 17 && total_m <= 128 && !fused_ba && num_outs <= 5 &&
-      !((k == 2048 || k == 2560) && total_m <= 32 && total_n >= 1280) &&
-      ((reinterpret_cast<uintptr_t>(a) & 15u) == 0u)) {
-    bool all_out_mod32 = true;
-    for (int i = 0; i < num_outs; ++i) {
-      if ((n_list[i] % 32) != 0) all_out_mod32 = false;
-    }
-    if (all_out_mod32) {
-      onecat::sm70::dense_detail::MultiOutPod mo{};
-      mo.num_outs = num_outs;
-      int32_t acc = 0;
-      for (int i = 0; i < num_outs; ++i) {
-        mo.outs[i] = static_cast<half*>(outputs[i]);
-        mo.out_n[i] = n_list[i];
-        acc += n_list[i];
-        mo.out_end[i] = acc;
-      }
-      OnecatStatus st = onecat::sm70::dense_detail::launch_int8_qpn8_rows(
-          cw, sc, static_cast<const half*>(a), mo, alpha, total_m, total_n, k,
-          cu_stream);
-      if (st == ONECAT_OK) return ONECAT_OK;
-      if (st != ONECAT_ERR_UNSUPPORTED) return st;
-    }
-  }
-
-  // Unified single-pass SMEM-staged Volta HMMA884 fast path for M = 17..512
-  // (eliminates 4x weight re-reads on 27B DFlash2-7 C=8/16 and Qwen4-35B!).
+  // Single-launch row-streamed INT8-QPN8 HMMA884 (M=17..128, zero workspace)
+  // and unified SMEM-staged Volta HMMA884 (M=33..512; M=9..32 fallback uses
+  // int8_qpn8_hmma_m16_sk_kernel).
   if (total_m >= 17 && total_m <= 512 && !fused_ba && num_outs <= 5 &&
-      (total_m > 64 ||
-       onecat::sm70::ceil_div(total_n, 128) *
-               onecat::sm70::ceil_div(total_m, 64) >=
-           32) &&
       !((k == 2048 || k == 2560) && total_m <= 32 && total_n >= 1280) &&
       ((reinterpret_cast<uintptr_t>(a) & 15u) == 0u)) {
     bool all_out_mod32 = true;
@@ -1158,9 +668,22 @@ extern "C" OnecatStatus onecat_gemm_int8_qpn8_sm70(
         acc += n_list[i];
         mo.out_end[i] = acc;
       }
-      return onecat::sm70::dense_detail::launch_int8_qpn8_tiled_hmma(
-          static_cast<const half*>(a), cw, sc, mo, total_m, total_n, k, alpha,
-          cu_stream);
+      if (total_m <= 128) {
+        OnecatStatus st = onecat::sm70::dense_detail::launch_int8_qpn8_rows(
+            cw, sc, static_cast<const half*>(a), mo, alpha, total_m, total_n, k,
+            cu_stream);
+        if (st == ONECAT_OK) return ONECAT_OK;
+        if (st != ONECAT_ERR_UNSUPPORTED) return st;
+      }
+      if (total_m >= 33 &&
+          (total_m > 64 ||
+           onecat::sm70::ceil_div(total_n, 128) *
+                   onecat::sm70::ceil_div(total_m, 64) >=
+               32)) {
+        return onecat::sm70::dense_detail::launch_int8_qpn8_tiled_hmma(
+            static_cast<const half*>(a), cw, sc, mo, total_m, total_n, k, alpha,
+            cu_stream);
+      }
     }
   }
 
@@ -1292,6 +815,16 @@ extern "C" OnecatStatus onecat_gemm_int8_qpn8_sm70(
     }
 
     if (m >= 9) {
+      if (!fused_ba && ((reinterpret_cast<uintptr_t>(ah) & 15u) == 0u)) {
+        OnecatStatus st =
+            split_out
+                ? launch_int8_qpn8_hmma_m16_sk_impl<true>(
+                      cw, sc, ah, out0, pod, total_n, k, m, alpha, cu_stream)
+                : launch_int8_qpn8_hmma_m16_sk_impl<false>(
+                      cw, sc, ah, out0, pod, total_n, k, m, alpha, cu_stream);
+        if (st != ONECAT_OK) return st;
+        continue;
+      }
       OnecatStatus st = launch_int8_qpn8_wmma_sm70(
           cw, sc, ah, out0, pod, baw, bo, ao, ba_n, total_n, k, m, alpha,
           split_out, fused_ba, cu_stream);

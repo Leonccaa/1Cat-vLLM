@@ -8,6 +8,7 @@
 //   - Zero runtime cudaMalloc: fixed device buffers for CUDA-Graph-capturable decode & verify
 
 mod forward;
+mod two_part;
 mod weights;
 
 use std::ffi::c_void;
@@ -23,8 +24,8 @@ use tracing::info;
 
 use crate::blocks::{
     LmHeadConfig, LmHeadWeight, NgramLookupDrafter, PagedKvArena, PoolingStrategy,
-    StepDeviceStaging, StepStagingConfig, UnifiedLmHead, VisionBridge, build_dummy_embed_step,
-    pool_and_normalize, read_fp16_hidden_f32, resolve_max_batch,
+    StepDeviceStaging, StepStagingConfig, TwoPartMetaBuf, UnifiedLmHead, VisionBridge,
+    build_dummy_embed_step, pool_and_normalize, read_fp16_hidden_f32, resolve_max_batch,
 };
 use crate::{
     GraphCaptureDims, ModelRunner, MtpRoundInput, MtpSyncInput, StepInput, VisionStepInput,
@@ -67,6 +68,7 @@ pub struct LlamaQwenRank {
     pub(super) cos_sin_cache: DeviceBuffer,
     pub(super) kv_arena: PagedKvArena,
     pub(super) step_io: StepDeviceStaging,
+    pub(super) two_part_meta: TwoPartMetaBuf,
     pub(super) lm_head: UnifiedLmHead,
     pub(super) ngram_drafter: Option<NgramLookupDrafter>,
     pub(super) vision_bridge: Option<VisionBridge>,
@@ -295,6 +297,7 @@ impl LlamaQwenRank {
             model_cfg.mrope_interleaved,
         );
 
+        let two_part_meta = TwoPartMetaBuf::alloc(sess, max_batch, stream)?;
         Ok(Self {
             lora: Default::default(),
             _arena: arena,
@@ -321,6 +324,7 @@ impl LlamaQwenRank {
             cos_sin_cache,
             kv_arena,
             step_io,
+            two_part_meta,
             lm_head,
             ngram_drafter,
             vision_bridge,
@@ -393,6 +397,7 @@ impl ModelRunner for LlamaQwenRank {
         if !input.is_pure_decode && !input.vision_inputs.is_empty() {
             self.pending_vision.extend_from_slice(&input.vision_inputs);
         }
+        self.two_part_meta.stage_step(input);
         self.step_io.upload_step(input, |s| s, stream)
     }
 
@@ -404,6 +409,7 @@ impl ModelRunner for LlamaQwenRank {
     ) -> Result<GraphCaptureDims> {
         self.lora.clear();
         self.pending_vision.clear();
+        self.two_part_meta.clear();
         self.step_io.prepare_decode_graph_capture(
             bucket_size,
             self.kv_arena.dummy_block,
@@ -424,6 +430,7 @@ impl ModelRunner for LlamaQwenRank {
         self.lora.clear();
         debug_assert!(input.is_pure_decode);
         self.pending_vision.clear();
+        self.two_part_meta.clear();
         self.step_io.prepare_decode_graph_replay(
             input,
             bucket_size,
@@ -489,6 +496,12 @@ impl ModelRunner for LlamaQwenRank {
     #[inline]
     fn has_vision_tower(&self) -> bool {
         self.vision_bridge.is_some()
+    }
+
+    fn vision_workspace_retained_bytes(&self) -> usize {
+        self.vision_bridge
+            .as_ref()
+            .map_or(0, VisionBridge::workspace_retained_bytes)
     }
 
     #[inline]
@@ -704,7 +717,6 @@ impl ModelRunner for LlamaQwenRank {
         step: &StepInput,
         stream: OnecatStream,
     ) -> Result<Option<Vec<f32>>> {
-        self.prepare_step(sess, step, stream)?;
         let dims = step.forward_dims();
         self.forward_backbone_tokens(
             sess,
@@ -744,6 +756,7 @@ impl ModelRunner for LlamaQwenRank {
             self.kv_arena.block_size,
             0,
         )?;
+        self.prepare_step(sess, &step, stream)?;
         let Some(hidden) = self.embed_step(sess, comm, &step, stream)? else {
             return Ok(None);
         };

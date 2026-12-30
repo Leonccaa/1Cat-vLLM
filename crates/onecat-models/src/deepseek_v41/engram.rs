@@ -237,9 +237,12 @@ impl DeepseekV41Rank {
         let local_cols = engram.local_cols as usize;
         let hidden_stride_bytes = (self.hc_count as usize) * (self.hidden_size as usize) * 4;
         let gathered_bytes_per_row = self.tp_size * local_cols * 2;
-        // Borrow `d_workspace` when prefilling, capped to a single 4 MiB/rank NVLink
-        // push-write slot (16 MiB total for TP4 -> <= 320 rows) for 1-barrier AllGather!
-        let max_ws_bytes = if self.tp_size > 1 {
+        // Borrow `d_workspace` when prefilling. On TP4 full-mesh NVLink, `p2p_allgather_direct4`
+        // handles arbitrary >= 1 MiB slices in one zero-stage launch, so use the full workspace
+        // (fits 4096 rows = 200 MiB in 1 shot). Otherwise cap to a single 16 MiB staging slot
+        // (<= 320 rows) for 1-barrier AllGather.
+        let direct_tp4_nvlink = self.tp_size == 4 && comm.is_some_and(Comm::has_nvlink_p2p);
+        let max_ws_bytes = if self.tp_size > 1 && !direct_tp4_nvlink {
             self.d_workspace.len().min(16 * 1024 * 1024)
         } else {
             self.d_workspace.len()
@@ -247,7 +250,7 @@ impl DeepseekV41Rank {
         let (use_ws_gather, chunk) =
             if total > self.engram_gather_chunk_rows && max_ws_bytes >= gathered_bytes_per_row {
                 let max_rows = (max_ws_bytes / gathered_bytes_per_row).max(1);
-                let chunk_rows = if self.tp_size > 1 {
+                let chunk_rows = if self.tp_size > 1 && !direct_tp4_nvlink {
                     max_rows.min(320)
                 } else {
                     max_rows

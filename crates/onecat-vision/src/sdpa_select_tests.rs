@@ -15,8 +15,8 @@ struct Shape {
     heads: i32,
     head_dim: i32,
     images: &'static [i32],
-    // true: the tower op must take the tensor-core kernel, so its output differs from the FP32 kernel
-    // (probabilities rounded to FP16); false: it must take the FP32 kernel, bit for bit.
+    // true: the tower op must take a tensor-core kernel, so its output differs from the CUDA-core
+    // kernel (probabilities rounded to FP16); false: it must take the FP32 kernel, bit for bit.
     tensor_core: bool,
 }
 
@@ -51,28 +51,43 @@ fn run_case(sess: &Session, shape: &Shape, seed: u32) -> Result<()> {
     let cu_buf = sess.alloc_buffer(cu.len() * 4)?;
     ops_mem::memcpy_h2d_slice_async(DeviceMutPtr::from_buf(&cu_buf), &cu, stream)?;
     let chosen = sess.alloc_buffer(len * 2)?;
-    let reference = sess.alloc_buffer(len * 2)?;
-    let desc = |output: &DeviceBuffer| OnecatVisionSdpaDesc {
-        q: DevicePtr::from_buf(&q).as_ptr(),
-        k: DevicePtr::from_buf(&k).as_ptr(),
-        v: DevicePtr::from_buf(&v).as_ptr(),
+    // The FP32 op has its own tensor-core kernel for 16-byte aligned buffers of large images: the
+    // reference of a tensor-core shape sits 8 bytes off, which only the CUDA-core kernel accepts.
+    let shift = if shape.tensor_core { 8 } else { 0 };
+    let shifted = |buf: &DeviceBuffer| -> Result<DeviceBuffer> {
+        let out = sess.alloc_buffer(len * 2 + shift)?;
+        ops_mem::memcpy_d2d_async(
+            DeviceMutPtr::from_buf_offset(&out, shift),
+            DevicePtr::from_buf(buf),
+            len * 2,
+            stream,
+        )?;
+        Ok(out)
+    };
+    let (ref_q, ref_k, ref_v) = (shifted(&q)?, shifted(&k)?, shifted(&v)?);
+    let reference = sess.alloc_buffer(len * 2 + shift)?;
+    let desc = |q, k, v, output: &DeviceBuffer, off| OnecatVisionSdpaDesc {
+        q: DevicePtr::from_buf_offset(q, off).as_ptr(),
+        k: DevicePtr::from_buf_offset(k, off).as_ptr(),
+        v: DevicePtr::from_buf_offset(v, off).as_ptr(),
         cu_seqlens: DevicePtr::from_buf(&cu_buf).as_typed_ptr::<i32>(),
-        output: DeviceMutPtr::from_buf(output).as_mut_ptr(),
+        output: DeviceMutPtr::from_buf_offset(output, off).as_mut_ptr(),
         total_tokens: total,
         num_images: shape.images.len() as i32,
         num_heads: shape.heads,
         head_dim: shape.head_dim,
         softmax_scale: 1.0 / (shape.head_dim as f32).sqrt(),
     };
-    ops_vision::varlen_sdpa(&desc(&chosen), stream)?;
-    ops_vision::varlen_sdpa_fp16(&desc(&reference), stream)?;
-    let download = |buf: &DeviceBuffer| -> Result<Vec<u16>> {
+    ops_vision::varlen_sdpa(&desc(&q, &k, &v, &chosen, 0), stream)?;
+    ops_vision::varlen_sdpa_fp16(&desc(&ref_q, &ref_k, &ref_v, &reference, shift), stream)?;
+    let download = |buf: &DeviceBuffer, off: usize| -> Result<Vec<u16>> {
         let mut host = vec![0u16; len];
-        ops_mem::memcpy_d2h_slice_async(&mut host, DevicePtr::from_buf(buf), stream)?;
+        let src = DevicePtr::from_buf_offset(buf, off);
+        ops_mem::memcpy_d2h_slice_async(&mut host, src, stream)?;
         ops_mem::stream_sync(stream)?;
         Ok(host)
     };
-    let (got, want) = (download(&chosen)?, download(&reference)?);
+    let (got, want) = (download(&chosen, 0)?, download(&reference, shift)?);
 
     if !shape.tensor_core {
         assert_eq!(
@@ -89,7 +104,7 @@ fn run_case(sess: &Session, shape: &Shape, seed: u32) -> Result<()> {
     );
     // Per element, the FP16 rounding of P and of the output bound the difference by
     // 2^-11 * (max|v| + 2 max|O_ref|); allow twice that (the bound of test_vision_attn_tc).
-    let max_v = download(&v)?
+    let max_v = download(&v, 0)?
         .iter()
         .map(|&x| f16_to_f32(x).abs())
         .fold(0.0f32, f32::max);

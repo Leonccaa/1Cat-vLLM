@@ -332,15 +332,28 @@ pub fn active_structured_prefix(
             tail
         }
     } else if implicit_thinking {
-        let close_candidates = [
-            ("</think>", false),
-            ("[/THINK]", false),
-            ("<channel|>", false),
-            ("<|content_text|>", false),
-            ("<|end_message|>", true),
-        ];
+        let allow_thinking_end = trimmed.starts_with("<thinking>");
+        let close_candidates: &[(&str, bool)] = if allow_thinking_end {
+            &[
+                ("</think>", false),
+                ("</thinking>", false),
+                ("[/THINK]", false),
+                ("<channel|>", false),
+                ("<|content_text|>", false),
+                ("<|end_message|>", true),
+            ]
+        } else {
+            &[
+                ("</think>", false),
+                ("[/THINK]", false),
+                ("<channel|>", false),
+                ("<|content_text|>", false),
+                ("<|end_message|>", true),
+            ]
+        };
         let (_, end_off, via_end_msg) = close_candidates
-            .into_iter()
+            .iter()
+            .copied()
             .filter_map(|(tag, is_end)| prefix.find(tag).map(|i| (i, i + tag.len(), is_end)))
             .min_by_key(|&(i, _, _)| i)?;
         let tail = &prefix[end_off..];

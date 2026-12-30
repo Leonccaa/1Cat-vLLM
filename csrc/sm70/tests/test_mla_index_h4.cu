@@ -267,6 +267,7 @@ int main() {
       {"two ranks, pages of 8", {6, 1, 8}, 1300, 8, 2, 1, 1, 64},
       {"one key for two tokens", {7, 3}, 1200, 16, 4, 1, 2, 64},
       {"pages of 24", {7, 3}, 1200, 24, 4, 1, 1, 24},
+      {"ratio 4, pages of 16", {7, 3}, 1200, 16, 4, 1, 4, 64},
       {"stride of 16", {7, 3}, 1000, 16, 4, 1, 1, 16},
       {"a sequence shorter than a page", {3}, 5, 16, 1, 0, 1, 64},
   };

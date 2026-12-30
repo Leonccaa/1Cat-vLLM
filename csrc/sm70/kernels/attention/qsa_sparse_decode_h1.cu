@@ -3,6 +3,7 @@
 // 1Cat-vLLM 2.0.0 — L2 Attention: Qwen4 C=1 M<=8 Union-Page HMMA884 Sparse
 // Decode (Page16, D=256, FP16). Zero getenv, regs <= 128, LOCAL == 0 on SM70.
 
+#include "kernels/attention/qsa_union_plan.cuh"
 #include "qsa_common.cuh"
 #include "comm/nvlink_comm_common.cuh"
 
@@ -117,6 +118,10 @@ __device__ __forceinline__ void qs_write_gated_out4(const QsaSparseH1Args& a,
   *reinterpret_cast<uint2*>(out_p) = out_u2;
 }
 
+using onecat::qsa_plan::bits_before;
+using onecat::qsa_plan::clear_bits;
+using onecat::qsa_plan::each_bit;
+
 __global__ __launch_bounds__(256, 2) void qsa_topk_pages_union_m8_kernel(
     const int32_t* __restrict__ topk_pages,
     const int32_t* __restrict__ token_to_seq,
@@ -124,11 +129,15 @@ __global__ __launch_bounds__(256, 2) void qsa_topk_pages_union_m8_kernel(
     uint8_t* __restrict__ u_mask, int32_t* __restrict__ u_meta,
     int32_t num_seqs, int32_t num_tokens, int32_t topk_num_pages,
     int32_t max_blocks_per_seq, int32_t u_stride, int32_t min_sparse_kv_len) {
-  constexpr int kHashCap = 4096;
-  constexpr int kBitmaskMaxPages = kHashCap * 4;  // 16,384 pages (256K ctx)
-  __shared__ int32_t s_ht_key[kHashCap];
-  __shared__ uint32_t s_ht_mask[kHashCap];
-  __shared__ int32_t s_u_cnt;
+  // The union is listed in ascending page order: the attention kernel sums the
+  // pages in list order, so equal inputs give equal bytes.
+  constexpr int32_t kBytePages = 1024;      // up to here one row mask per page
+  constexpr int32_t kWindowPages = 65536;   // pages one pass over bits covers
+  constexpr int32_t kMaxEntries = 8 * 256;  // rows * topk_num_pages
+  __shared__ __align__(16) uint32_t s_bits[kWindowPages / 32];
+  __shared__ __align__(16) uint16_t s_before[kWindowPages / 32];
+  __shared__ __align__(16) uint32_t s_mask[kMaxEntries / 4];  // by entry, 4 each
+  __shared__ uint32_t s_warp[8];
   __shared__ int32_t s_t0;
   __shared__ int32_t s_nt;
 
@@ -137,6 +146,13 @@ __global__ __launch_bounds__(256, 2) void qsa_topk_pages_union_m8_kernel(
   const int32_t lane = tid & 31;
   if (req >= num_seqs) return;
 
+  const int32_t seq_len = __ldg(seq_lens + req);
+  const int32_t active_pages =
+      (seq_len > 0) ? min(max_blocks_per_seq, (seq_len + 15) >> 4) : 0;
+  const bool by_byte = active_pages <= kBytePages;
+  clear_bits(s_bits, by_byte ? (active_pages + 3) >> 2
+                             : (min(active_pages, kWindowPages) + 31) >> 5);
+  if (!by_byte) clear_bits(s_mask, (u_stride + 3) >> 2);
   if (tid < 32) {
     int32_t t0_v = 0, nt_v = 0;
     qs_fast_req_rows_warp(token_to_seq, num_seqs, num_tokens, req, lane, t0_v,
@@ -150,7 +166,6 @@ __global__ __launch_bounds__(256, 2) void qsa_topk_pages_union_m8_kernel(
 
   const int32_t t0 = s_t0;
   const int32_t nt = s_nt;
-  const int32_t seq_len = __ldg(seq_lens + req);
   if (nt <= 0 || (min_sparse_kv_len > 0 && seq_len <= min_sparse_kv_len)) {
     if (tid == 0) {
       u_meta[req * 3 + 0] = 0;
@@ -165,117 +180,86 @@ __global__ __launch_bounds__(256, 2) void qsa_topk_pages_union_m8_kernel(
   int32_t* const req_u_pages = u_pages + static_cast<int64_t>(req) * u_stride;
   uint8_t* const req_u_mask = u_mask + static_cast<int64_t>(req) * u_stride;
   const int32_t total = nt * topk_num_pages;
-
-  // Fast direct bitmask union for active_pages <= 16,384 (up to 256K context at
-  // block_size=16, fixing the 4096/4097 off-by-1 cliff at 64K): reuses existing
-  // 16 KiB s_ht_mask (0 extra SMEM), zero hash probing, zero atomicCAS (~2 us!).
-  const int32_t active_pages =
-      (seq_len > 0) ? min(max_blocks_per_seq, (seq_len + 15) >> 4) : 0;
-  if (active_pages <= kBitmaskMaxPages) {
-    const int32_t num_words = (active_pages + 3) >> 2;
-    for (int32_t w = tid; w < num_words; w += 256) {
-      s_ht_mask[w] = 0u;
-    }
-    if (tid == 0) s_u_cnt = 0;
-    __syncthreads();
-
+  int32_t count = 0;
+  if (by_byte) {
     for (int32_t idx = tid; idx < total; idx += 256) {
-      const int32_t r = idx / topk_num_pages;
-      const int32_t lp = __ldg(req_topk + idx);
-      if (lp >= 0 && lp < active_pages) {
-        atomicOr(&s_ht_mask[lp >> 2], 1u << (((lp & 3) << 3) + r));
+      const int32_t page = __ldg(req_topk + idx);
+      if (page >= 0 && page < active_pages) {
+        atomicOr(&s_bits[page >> 2],
+                 1u << (((page & 3) << 3) + idx / topk_num_pages));
       }
     }
     __syncthreads();
-
-    for (int32_t w_iter = 0; w_iter < num_words; w_iter += 256) {
-      const int32_t w = w_iter + tid;
-      const uint32_t v = (w < num_words) ? s_ht_mask[w] : 0u;
-      int32_t n_nz = 0;
-      if (v != 0u) {
-        if (v & 0x000000ffu) ++n_nz;
-        if (v & 0x0000ff00u) ++n_nz;
-        if (v & 0x00ff0000u) ++n_nz;
-        if (v & 0xff000000u) ++n_nz;
-      }
-      int32_t w_scan = n_nz;
+    // Each thread lists the pages of one word, behind those of the words below.
+    const uint32_t v = (tid << 2) < active_pages ? s_bits[tid] : 0u;
+    const int32_t own =
+        __popc((((v & 0x7f7f7f7fu) + 0x7f7f7f7fu) | v) & 0x80808080u);
+    int32_t sum = own;
 #pragma unroll
-      for (int off = 1; off < 32; off <<= 1) {
-        const int32_t prev = __shfl_up_sync(0xffffffffu, w_scan, off);
-        if (lane >= off) w_scan += prev;
-      }
-      int32_t warp_base = 0;
-      if (lane == 31 && w_scan > 0) {
-        warp_base = atomicAdd(&s_u_cnt, w_scan);
-      }
-      warp_base = __shfl_sync(0xffffffffu, warp_base, 31);
-      if (v != 0u) {
-        int32_t pos = warp_base + w_scan - n_nz;
-#pragma unroll
-        for (int b = 0; b < 4; ++b) {
-          const uint32_t m = (v >> (b * 8)) & 0xffu;
-          if (m != 0u && pos < u_stride) {
-            req_u_pages[pos] = (w << 2) + b;
-            req_u_mask[pos] = static_cast<uint8_t>(m);
-            ++pos;
-          }
-        }
-      }
+    for (int32_t d = 1; d < 32; d <<= 1) {
+      const int32_t left = __shfl_up_sync(0xffffffffu, sum, d);
+      if (lane >= d) sum += left;
     }
+    if (lane == 31) s_warp[tid >> 5] = static_cast<uint32_t>(sum);
     __syncthreads();
+    int32_t entry = sum - own;
+#pragma unroll
+    for (int32_t w = 0; w < 8; ++w) {
+      const int32_t n = static_cast<int32_t>(s_warp[w]);
+      if (w < (tid >> 5)) entry += n;
+      count += n;
+    }
+#pragma unroll
+    for (int32_t b = 0; b < 4; ++b) {
+      const uint32_t rows = (v >> (b << 3)) & 0xffu;
+      if (rows == 0u) continue;
+      req_u_pages[entry] = (tid << 2) + b;
+      req_u_mask[entry++] = static_cast<uint8_t>(rows);
+    }
     if (tid == 0) {
-      u_meta[req * 3 + 0] = (s_u_cnt < u_stride) ? s_u_cnt : u_stride;
+      u_meta[req * 3 + 0] = count;
       u_meta[req * 3 + 1] = t0;
       u_meta[req * 3 + 2] = nt;
     }
     return;
   }
-
-  for (int32_t i = tid; i < kHashCap; i += 256) {
-    s_ht_key[i] = -1;
-    s_ht_mask[i] = 0u;
-  }
-  __syncthreads();
-
-  for (int32_t idx = tid; idx < total; idx += 256) {
-    const int32_t r = idx / topk_num_pages;
-    const int32_t lp = __ldg(req_topk + idx);
-    if (lp < 0 || lp >= max_blocks_per_seq) continue;
-    uint32_t slot =
-        (static_cast<uint32_t>(lp) * 2654435761u) & (kHashCap - 1u);
-    for (int probe = 0; probe < kHashCap; ++probe) {
-      const int32_t cur = *reinterpret_cast<volatile int32_t*>(&s_ht_key[slot]);
-      if (cur == lp) {
-        atomicOr(&s_ht_mask[slot], 1u << r);
-        break;
-      }
-      if (cur == -1) {
-        const int32_t prev = atomicCAS(&s_ht_key[slot], -1, lp);
-        if (prev == -1 || prev == lp) {
-          atomicOr(&s_ht_mask[slot], 1u << r);
-          break;
-        }
-      }
-      slot = (slot + 1u) & (kHashCap - 1u);
+  for (int32_t first = 0; first < active_pages; first += kWindowPages) {
+    const int32_t pages = min(kWindowPages, active_pages - first);
+    const int32_t words = (pages + 31) >> 5;
+    if (first > 0) {
+      clear_bits(s_bits, words);
+      __syncthreads();
     }
-  }
-  if (tid == 0) s_u_cnt = 0;
-  __syncthreads();
-
-  for (int32_t i = tid; i < kHashCap; i += 256) {
-    const int32_t lp = s_ht_key[i];
-    if (lp >= 0) {
-      const int32_t pos = atomicAdd(&s_u_cnt, 1);
-      if (pos < u_stride) {
-        req_u_pages[pos] = lp;
-        req_u_mask[pos] = static_cast<uint8_t>(s_ht_mask[i]);
+    for (int32_t idx = tid; idx < total; idx += 256) {
+      const int32_t page = __ldg(req_topk + idx) - first;
+      if (page >= 0 && page < pages) {
+        atomicOr(&s_bits[page >> 5], 1u << (page & 31));
       }
     }
+    __syncthreads();
+
+    const uint32_t found = bits_before(s_bits, s_before, words, s_warp);
+    for (int32_t idx = tid; idx < total; idx += 256) {
+      const int32_t page = __ldg(req_topk + idx) - first;
+      if (page >= 0 && page < pages) {
+        const uint32_t below = s_bits[page >> 5] & ((1u << (page & 31)) - 1u);
+        const int32_t at = count + s_before[page >> 5] + __popc(below);
+        atomicOr(&s_mask[at >> 2],
+                 1u << (((at & 3) << 3) + idx / topk_num_pages));
+      }
+    }
+    each_bit(s_bits, s_before, words, [&](int32_t entry, int32_t w, int32_t b) {
+      req_u_pages[count + entry] = first + (w << 5) + b;
+    });
+    __syncthreads();
+    count += static_cast<int32_t>(found);
   }
-  __syncthreads();
+  for (int32_t i = tid; i < count; i += 256) {
+    req_u_mask[i] = static_cast<uint8_t>(s_mask[i >> 2] >> ((i & 3) << 3));
+  }
 
   if (tid == 0) {
-    u_meta[req * 3 + 0] = (s_u_cnt < u_stride) ? s_u_cnt : u_stride;
+    u_meta[req * 3 + 0] = count;
     u_meta[req * 3 + 1] = t0;
     u_meta[req * 3 + 2] = nt;
   }

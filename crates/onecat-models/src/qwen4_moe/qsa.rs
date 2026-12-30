@@ -14,7 +14,7 @@ use onecat_ops::{
 
 use crate::LinearWeight;
 
-use super::linear::{linear_forward_fast, linear_forward_m8_or_fast};
+use super::linear::linear_forward_fast;
 use super::shared::Qwen4ExecView;
 use super::types::{PackedM8Weight, Qwen4AttnWeights, TargetStepPtrs};
 
@@ -262,6 +262,13 @@ impl Qwen4ExecView<'_> {
             }
         }
 
+        if !qsa_in_fused
+            && self.try_stack_attn_inputs(attn, true, attn_in_ptr, num_tokens, max_q_len, stream)?
+        {
+            idx_qk_done = attn.indexer.is_some();
+            qsa_in_fused = true;
+        }
+
         if !qsa_in_fused {
             linear_forward_fast(
                 &attn.q_proj,
@@ -355,7 +362,7 @@ impl Qwen4ExecView<'_> {
                 idx_q_norm_w: idx.q_norm_w.as_ptr(),
                 idx_k_norm_w: idx.k_norm_w.as_ptr(),
                 query_start_loc: ptrs.q_start.as_typed_ptr::<i32>(),
-                block_table: DevicePtr::from_buf(self.d_block_table).as_typed_ptr::<i32>(),
+                block_table: self.block_table().as_typed_ptr::<i32>(),
                 state_slots: ptrs.state_slots.as_typed_ptr::<i32>(),
                 out_state_slots: ptrs.out_state_slots.as_typed_ptr::<i32>(),
                 raw_k_ring: sh.qsa_raw_k_rings[li].as_mut_ptr(),
@@ -413,7 +420,7 @@ impl Qwen4ExecView<'_> {
                         cos_sin_cache: sh.cos_sin_cache.as_ptr(),
                         positions: ptrs.positions.as_typed_ptr::<i32>(),
                         query_start_loc: ptrs.q_start.as_typed_ptr::<i32>(),
-                        block_table: DevicePtr::from_buf(self.d_block_table).as_typed_ptr::<i32>(),
+                        block_table: self.block_table().as_typed_ptr::<i32>(),
                         state_slots: ptrs.state_slots.as_typed_ptr::<i32>(),
                         out_state_slots: ptrs.out_state_slots.as_typed_ptr::<i32>(),
                         raw_k_ring: sh.qsa_raw_k_rings[li].as_mut_ptr(),
@@ -493,7 +500,7 @@ impl Qwen4ExecView<'_> {
                 let scorer_desc = OnecatQsaScorerDesc {
                     q_idx: sc.d_idx_q.as_ptr(),
                     k_idx_cache: sh.k_idx_caches[li].as_ptr(),
-                    block_table: DevicePtr::from_buf(self.d_block_table).as_typed_ptr::<i32>(),
+                    block_table: self.block_table().as_typed_ptr::<i32>(),
                     token_to_seq: ptrs.tok_to_seq.as_typed_ptr::<i32>(),
                     seq_lens: ptrs.seq_lens_cb.as_typed_ptr::<i32>(),
                     out_scores: ws_ptr.as_typed_mut_ptr::<f32>(),
@@ -554,7 +561,7 @@ impl Qwen4ExecView<'_> {
             let scorer_desc = OnecatQsaScorerDesc {
                 q_idx: sc.d_idx_q.as_ptr(),
                 k_idx_cache: sh.k_idx_caches[li].as_ptr(),
-                block_table: DevicePtr::from_buf(self.d_block_table).as_typed_ptr::<i32>(),
+                block_table: self.block_table().as_typed_ptr::<i32>(),
                 token_to_seq: ptrs.tok_to_seq.as_typed_ptr::<i32>(),
                 seq_lens: ptrs.seq_lens_cb.as_typed_ptr::<i32>(),
                 out_scores: ws_ptr.as_typed_mut_ptr::<f32>(),
@@ -572,7 +579,7 @@ impl Qwen4ExecView<'_> {
                 v_cache: kv.v_cache.as_ptr(),
                 k_scales: ks.as_ptr(),
                 v_scales: vs.as_ptr(),
-                block_table: DevicePtr::from_buf(self.d_block_table).as_typed_ptr::<i32>(),
+                block_table: self.block_table().as_typed_ptr::<i32>(),
                 topk_pages: DevicePtr::from_buf(&sc.d_topk_pages).as_typed_ptr::<i32>(),
                 token_to_seq: ptrs.tok_to_seq.as_typed_ptr::<i32>(),
                 seq_lens: ptrs.seq_lens.as_typed_ptr::<i32>(),
@@ -776,19 +783,12 @@ impl Qwen4ExecView<'_> {
             attn_oproj_fused_qpn8 = Some(pw);
         }
         if attn_oproj_fused_qpn8.is_none() {
-            let m8_o_proj = if self.allow_m8_decode_proj(max_q_len) {
-                attn.m8_o_proj.as_ref()
-            } else {
-                None
-            };
-            linear_forward_m8_or_fast(
-                &attn.o_proj,
-                m8_o_proj,
+            self.project_attn_output(
                 sess,
-                DevicePtr::from_buf(&sc.d_attn_out),
+                (&attn.o_proj, attn.m8_o_proj.as_ref()),
                 attn_out_dst,
                 num_tokens,
-                1.0,
+                max_q_len,
                 ws_ptr,
                 ws_bytes,
                 stream,

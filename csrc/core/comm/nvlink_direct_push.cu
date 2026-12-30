@@ -738,10 +738,11 @@ __device__ __forceinline__ bool top1x_better(float v, uint32_t id, float bv,
          (v == bv && static_cast<int32_t>(id) < static_cast<int32_t>(bid));
 }
 
-template <int WORLD_SIZE, bool HOST_MAPPED = false>
+template <int WORLD_SIZE, bool FENCED_TX = false>
 __global__ __launch_bounds__(512, 1) void p2p_top1x_argmax_kernel(
-    const P2PDevTable* __restrict__ tbl, const uint2* __restrict__ local_packed,
-    int32_t* __restrict__ out_ids, int32_t num_rows, int self) {
+    const P2PDevTable* __restrict__ tbl, const void* __restrict__ local_vals_or_packed,
+    const int32_t* __restrict__ local_ids, int32_t* __restrict__ out_ids,
+    int32_t num_rows, int self) {
   static_assert(WORLD_SIZE == 2 || WORLD_SIZE == 4 || WORLD_SIZE == 8);
   constexpr int kHops = (WORLD_SIZE == 8) ? 3 : ((WORLD_SIZE == 4) ? 2 : 1);
   constexpr uint32_t kHopStride = (WORLD_SIZE == 8) ? 3u : 2u;
@@ -756,9 +757,14 @@ __global__ __launch_bounds__(512, 1) void p2p_top1x_argmax_kernel(
   float v = __int_as_float(0x7fc00000);
   uint32_t id = 0x7fffffffu;
   if (row < num_rows) {
-    const uint2 p = __ldg(local_packed + row);
-    v = __uint_as_float(p.x);
-    id = p.y;
+    if (local_ids != nullptr) {
+      v = __ldg(static_cast<const float*>(local_vals_or_packed) + row);
+      id = static_cast<uint32_t>(__ldg(local_ids + row));
+    } else {
+      const uint2 p = __ldg(static_cast<const uint2*>(local_vals_or_packed) + row);
+      v = __uint_as_float(p.x);
+      id = p.y;
+    }
   }
 
   uint4* const self_buf = tbl->top1x_buf[self];
@@ -771,7 +777,7 @@ __global__ __launch_bounds__(512, 1) void p2p_top1x_argmax_kernel(
     if (row < num_rows) {
       float ov;
       uint32_t oid;
-      if constexpr (HOST_MAPPED) {
+      if constexpr (FENCED_TX) {
         uint32_t* const p_tx =
             reinterpret_cast<uint32_t*>(tbl->top1x_buf[partner] + slot);
         st_cg_u32(&p_tx[0], __float_as_uint(v));
@@ -816,6 +822,13 @@ __global__ __launch_bounds__(512, 1) void p2p_top1x_argmax_kernel(
 }
 
 }  // namespace
+
+OnecatStatus launch_p2p_push_rms_norm_256x3_h6144_fp16(
+    const P2PDevTable* tbl, __half* hidden_inout, __half* residual_inout,
+    const __half* norm_weight, float eps, int32_t num_tokens, int self,
+    bool recv_only, cudaStream_t cu_stream);
+
+void preload_comm_direct_push_ext_module(int world_size);
 
 OnecatStatus launch_p2p_1stage_push_rms_norm_basic(
     int world_size, int32_t num_tokens, int32_t threads, cudaStream_t cu_stream,
@@ -874,7 +887,9 @@ void preload_comm_direct_push_module(int world_size) {
     (void)cudaFuncGetAttributes(&attr, p2p_top1x_argmax_kernel<4, true>);
   } else if (world_size == 8) {
     (void)cudaFuncGetAttributes(&attr, p2p_top1x_argmax_kernel<8, false>);
+    (void)cudaFuncGetAttributes(&attr, p2p_top1x_argmax_kernel<8, true>);
   }
+  preload_comm_direct_push_ext_module(world_size);
 }
 
 }  // namespace onecat::comm
@@ -981,6 +996,15 @@ OnecatStatus onecat_comm_1stage_push_rms_norm_fp16(
   const int32_t threads = onecat::comm::choose_push_norm_threads(hidden_size);
   const int self = comm->rank;
   const bool write_k16 = (k16_output != nullptr);
+
+  if (W == 4 && hidden_size == 6144 && !gemma_style && k16_output == nullptr &&
+      residual_inout != nullptr && num_tokens <= 32) {
+    return onecat::comm::launch_p2p_push_rms_norm_256x3_h6144_fp16(
+        tbl, static_cast<__half*>(hidden_inout),
+        static_cast<__half*>(residual_inout),
+        static_cast<const __half*>(norm_weight), eps, num_tokens, self,
+        recv_only, cu_stream);
+  }
 
   const int32_t grid = recv_only ? num_tokens : std::min<int32_t>(num_tokens, 64);
 
@@ -1311,10 +1335,13 @@ OnecatStatus onecat_comm_1stage_push_moe_route_sum_rms_norm_fp16(
   return ONECAT_OK;
 }
 
-OnecatStatus onecat_comm_top1x_argmax(OnecatComm comm, const void* local_packed,
-                                      int32_t* out_ids, int32_t num_rows,
-                                      OnecatStream stream) {
-  if (!comm || !local_packed || !out_ids || num_rows < 0) {
+static OnecatStatus dispatch_top1x_argmax_impl(OnecatComm comm,
+                                               const void* local_vals_or_packed,
+                                               const int32_t* local_ids,
+                                               int32_t* out_ids,
+                                               int32_t num_rows,
+                                               OnecatStream stream) {
+  if (!comm || !local_vals_or_packed || !out_ids || num_rows < 0) {
     onecat::detail::set_last_error("onecat_comm_top1x_argmax: invalid arg");
     return ONECAT_ERR_INVALID_ARG;
   }
@@ -1342,29 +1369,62 @@ OnecatStatus onecat_comm_top1x_argmax(OnecatComm comm, const void* local_packed,
 
   const int threads =
       (num_rows <= 64) ? 64 : ((num_rows <= 256) ? 256 : 512);
-  const auto* lp = static_cast<const uint2*>(local_packed);
+  // Both host-mapped PCIe and direct PCIe P2P lack native 16B P2P atomicity, so
+  // route any non-NVLink transport through the system-fenced 32-bit TX path.
+  const bool fenced_tx = !comm->has_nvlink_p2p;
   if (W == 8) {
-    onecat::comm::p2p_top1x_argmax_kernel<8, false>
-        <<<1, threads, 0, cu_stream>>>(tbl, lp, out_ids, num_rows, self);
+    if (fenced_tx) {
+      onecat::comm::p2p_top1x_argmax_kernel<8, true>
+          <<<1, threads, 0, cu_stream>>>(tbl, local_vals_or_packed, local_ids,
+                                         out_ids, num_rows, self);
+    } else {
+      onecat::comm::p2p_top1x_argmax_kernel<8, false>
+          <<<1, threads, 0, cu_stream>>>(tbl, local_vals_or_packed, local_ids,
+                                         out_ids, num_rows, self);
+    }
   } else if (W == 4) {
-    if (g.host_mapped) {
+    if (fenced_tx) {
       onecat::comm::p2p_top1x_argmax_kernel<4, true>
-          <<<1, threads, 0, cu_stream>>>(tbl, lp, out_ids, num_rows, self);
+          <<<1, threads, 0, cu_stream>>>(tbl, local_vals_or_packed, local_ids,
+                                         out_ids, num_rows, self);
     } else {
       onecat::comm::p2p_top1x_argmax_kernel<4, false>
-          <<<1, threads, 0, cu_stream>>>(tbl, lp, out_ids, num_rows, self);
+          <<<1, threads, 0, cu_stream>>>(tbl, local_vals_or_packed, local_ids,
+                                         out_ids, num_rows, self);
     }
   } else {
-    if (g.host_mapped) {
+    if (fenced_tx) {
       onecat::comm::p2p_top1x_argmax_kernel<2, true>
-          <<<1, threads, 0, cu_stream>>>(tbl, lp, out_ids, num_rows, self);
+          <<<1, threads, 0, cu_stream>>>(tbl, local_vals_or_packed, local_ids,
+                                         out_ids, num_rows, self);
     } else {
       onecat::comm::p2p_top1x_argmax_kernel<2, false>
-          <<<1, threads, 0, cu_stream>>>(tbl, lp, out_ids, num_rows, self);
+          <<<1, threads, 0, cu_stream>>>(tbl, local_vals_or_packed, local_ids,
+                                         out_ids, num_rows, self);
     }
   }
   ONECAT_CUDA_CHECK(cudaGetLastError());
   return ONECAT_OK;
+}
+
+OnecatStatus onecat_comm_top1x_argmax(OnecatComm comm, const void* local_packed,
+                                      int32_t* out_ids, int32_t num_rows,
+                                      OnecatStream stream) {
+  return dispatch_top1x_argmax_impl(comm, local_packed, nullptr, out_ids,
+                                    num_rows, stream);
+}
+
+OnecatStatus onecat_comm_top1x_argmax_split(OnecatComm comm,
+                                            const float* local_vals,
+                                            const int32_t* local_ids,
+                                            int32_t* out_ids, int32_t num_rows,
+                                            OnecatStream stream) {
+  if (!local_ids) {
+    onecat::detail::set_last_error("onecat_comm_top1x_argmax_split: local_ids is NULL");
+    return ONECAT_ERR_INVALID_ARG;
+  }
+  return dispatch_top1x_argmax_impl(comm, local_vals, local_ids, out_ids,
+                                    num_rows, stream);
 }
 
 }  // extern "C"

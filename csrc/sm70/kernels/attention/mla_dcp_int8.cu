@@ -840,6 +840,277 @@ __global__ __launch_bounds__(64, 8) void mla_dcp_combine_invrope_kernel(
       *reinterpret_cast<const uint32_t*>(&h3));
 }
 
+static __device__ __forceinline__ void mla_st_cs_v4(uint4* p, uint4 v) {
+  asm volatile("st.global.cs.v4.u32 [%0], {%1,%2,%3,%4};"
+               :
+               : "l"(p), "r"(v.x), "r"(v.y), "r"(v.z), "r"(v.w)
+               : "memory");
+}
+
+// High-bandwidth warp-streaming (8 or 16 heads/CTA, 256T) DCP=4 LSE + Sink
+// Combine + Tail-64 InvRoPE: ZERO SMEM, ZERO __syncthreads(), single-RTT
+// dual-head LSE fetch + continuous 4-burst __ldcs / st.global.cs.v4.u32
+// pipeline (h0.d0 -> h0.d1 -> h1.d0 -> h1.d1) with bit-exact FP32 math.
+template <bool TwoHeads>
+__global__ __launch_bounds__(256, 4) void mla_dcp_combine_invrope_s4_warp_kernel(
+    const void* __restrict__ out_partials_fp16,
+    const float* __restrict__ lse_partials_fp32,
+    const float* __restrict__ attn_sink_fp32,
+    const float* __restrict__ cos_sin_cache,
+    const int32_t* __restrict__ positions, __half* __restrict__ out_fp16,
+    int64_t peer_stride_bytes, int32_t num_tokens, int32_t num_q_heads,
+    int32_t max_position, int32_t group2_layout,
+    int32_t out_group_stride_tokens, int32_t out_token_offset) {
+  constexpr int D = 512;
+  const int32_t tok = static_cast<int32_t>(blockIdx.x);
+  const int tid = static_cast<int>(threadIdx.x);
+  const int warp = tid >> 5;
+  const int lane = tid & 31;
+  const int32_t h0 =
+      static_cast<int32_t>(blockIdx.y) * (TwoHeads ? 16 : 8) + warp;
+  if (tok >= num_tokens || h0 >= num_q_heads) return;
+
+  // Issue h0.d0 streaming loads immediately so HBM2 read latency overlaps LSE
+  // loads, warp-shuffle max reduction, and expf(). Accumulation stays guarded
+  // by `if (w != 0.0f)` so inactive shards remain 100% NaN-safe and bit-exact.
+  const size_t head_idx0 = static_cast<size_t>(tok) * num_q_heads + h0;
+  const uint8_t* const p_base_d0 =
+      static_cast<const uint8_t*>(out_partials_fp16) +
+      (head_idx0 * D + static_cast<size_t>(lane) * 8u) * sizeof(__half);
+  const int64_t ps1 = peer_stride_bytes;
+  const int64_t ps2 = 2 * peer_stride_bytes;
+  const int64_t ps3 = 3 * peer_stride_bytes;
+  uint4 u0 = __ldcs(reinterpret_cast<const uint4*>(p_base_d0));
+  uint4 u1 = __ldcs(reinterpret_cast<const uint4*>(p_base_d0 + ps1));
+  uint4 u2 = __ldcs(reinterpret_cast<const uint4*>(p_base_d0 + ps2));
+  uint4 u3 = __ldcs(reinterpret_cast<const uint4*>(p_base_d0 + ps3));
+
+  // Fetch LSE + Sink for h0 (lanes 0..4) and h1 = h0 + 8 (lanes 8..12) in one
+  // parallel RTT; XOR-shuffles with offsets 1,2,4 keep 8-lane groups disjoint.
+  float my_lv = -1e30f;
+  if constexpr (TwoHeads) {
+    if (lane < 16) {
+      const int sub = lane & 7;
+      const int32_t hl = (lane < 8) ? h0 : (h0 + 8);
+      if (sub < 4) {
+        const float* lse_s = reinterpret_cast<const float*>(
+            reinterpret_cast<const uint8_t*>(lse_partials_fp32) +
+            static_cast<int64_t>(sub) * peer_stride_bytes);
+        my_lv = __ldg(lse_s + static_cast<size_t>(tok) * num_q_heads + hl);
+      } else if (sub == 4 && attn_sink_fp32 != nullptr) {
+        my_lv = __ldg(attn_sink_fp32 + hl);
+      }
+    }
+  } else {
+    if (lane < 4) {
+      const float* lse_s = reinterpret_cast<const float*>(
+          reinterpret_cast<const uint8_t*>(lse_partials_fp32) +
+          static_cast<int64_t>(lane) * peer_stride_bytes);
+      my_lv = __ldg(lse_s + static_cast<size_t>(tok) * num_q_heads + h0);
+    } else if (lane == 4 && attn_sink_fp32 != nullptr) {
+      my_lv = __ldg(attn_sink_fp32 + h0);
+    }
+  }
+  float g_max = (my_lv > -1e20f) ? my_lv : -1e30f;
+  g_max = fmaxf(g_max, __shfl_xor_sync(0xFFFFFFFFu, g_max, 1));
+  g_max = fmaxf(g_max, __shfl_xor_sync(0xFFFFFFFFu, g_max, 2));
+  g_max = fmaxf(g_max, __shfl_xor_sync(0xFFFFFFFFu, g_max, 4));
+  const bool valid_w = TwoHeads ? (lane < 16 && (lane & 7) < 5) : (lane < 5);
+  const float my_w =
+      (valid_w && my_lv > -1e20f) ? expf(my_lv - g_max) : 0.0f;
+
+  const float* cs = nullptr;
+  if (cos_sin_cache != nullptr && lane >= 24) {
+    int32_t rp = __ldg(positions + tok);
+    if (rp < 0) rp = 0;
+    if (rp >= max_position) rp = max_position - 1;
+    cs = cos_sin_cache + static_cast<int64_t>(rp) * 64;
+  }
+
+  const float w0 = __shfl_sync(0xFFFFFFFFu, my_w, 0);
+  const float w1 = __shfl_sync(0xFFFFFFFFu, my_w, 1);
+  const float w2 = __shfl_sync(0xFFFFFFFFu, my_w, 2);
+  const float w3 = __shfl_sync(0xFFFFFFFFu, my_w, 3);
+  const float ws = __shfl_sync(0xFFFFFFFFu, my_w, 4);
+  const float z = (((ws + w0) + w1) + w2) + w3;
+  const float inv = (z > 0.0f) ? (1.0f / z) : 0.0f;
+
+  const size_t out_row0 =
+      (group2_layout != 0 && num_q_heads == 16)
+          ? ((static_cast<size_t>(h0 >> 3) * out_group_stride_tokens +
+              static_cast<size_t>(out_token_offset + tok)) *
+                 8u +
+             static_cast<size_t>(h0 & 7))
+          : (static_cast<size_t>(out_token_offset + tok) * num_q_heads + h0);
+  __half* const dst_row0 = out_fp16 + out_row0 * D;
+
+  const int d0 = lane * 8;
+  const int d1 = (lane + 32) * 8;
+
+  auto acc_u4 = [](uint4 v, float w, float& a0, float& a1, float& a2, float& a3,
+                   float& a4, float& a5, float& a6, float& a7) {
+    const float2 f0 = __half22float2(*reinterpret_cast<const half2*>(&v.x));
+    const float2 f1 = __half22float2(*reinterpret_cast<const half2*>(&v.y));
+    const float2 f2 = __half22float2(*reinterpret_cast<const half2*>(&v.z));
+    const float2 f3 = __half22float2(*reinterpret_cast<const half2*>(&v.w));
+    a0 = fmaf(w, f0.x, a0);
+    a1 = fmaf(w, f0.y, a1);
+    a2 = fmaf(w, f1.x, a2);
+    a3 = fmaf(w, f1.y, a3);
+    a4 = fmaf(w, f2.x, a4);
+    a5 = fmaf(w, f2.y, a5);
+    a6 = fmaf(w, f3.x, a6);
+    a7 = fmaf(w, f3.y, a7);
+  };
+
+  auto store_d0 = [&](__half* dst_row, float a0, float a1, float a2, float a3,
+                      float a4, float a5, float a6, float a7, float inv_scale) {
+    const half2 r0 = __floats2half2_rn(a0 * inv_scale, a1 * inv_scale);
+    const half2 r1 = __floats2half2_rn(a2 * inv_scale, a3 * inv_scale);
+    const half2 r2 = __floats2half2_rn(a4 * inv_scale, a5 * inv_scale);
+    const half2 r3 = __floats2half2_rn(a6 * inv_scale, a7 * inv_scale);
+    mla_st_cs_v4(reinterpret_cast<uint4*>(dst_row + d0),
+                 make_uint4(*reinterpret_cast<const uint32_t*>(&r0),
+                            *reinterpret_cast<const uint32_t*>(&r1),
+                            *reinterpret_cast<const uint32_t*>(&r2),
+                            *reinterpret_cast<const uint32_t*>(&r3)));
+  };
+
+  auto store_d1_invrope = [&](__half* dst_row, float a0, float a1, float a2,
+                              float a3, float a4, float a5, float a6, float a7,
+                              float inv_scale) {
+    float v0 = a0 * inv_scale, v1 = a1 * inv_scale;
+    float v2 = a2 * inv_scale, v3 = a3 * inv_scale;
+    float v4 = a4 * inv_scale, v5 = a5 * inv_scale;
+    float v6 = a6 * inv_scale, v7 = a7 * inv_scale;
+    if (cs != nullptr) {
+      const int p_base = (lane - 24) * 4;
+      auto rot_pair = [&](float& x, float& y, int pi) {
+        x = __half2float(__float2half_rn(x));
+        y = __half2float(__float2half_rn(y));
+        const float c = __ldg(cs + pi), s = -__ldg(cs + 32 + pi);
+        const float rx = x * c - y * s, ry = x * s + y * c;
+        x = rx;
+        y = ry;
+      };
+      rot_pair(v0, v1, p_base + 0);
+      rot_pair(v2, v3, p_base + 1);
+      rot_pair(v4, v5, p_base + 2);
+      rot_pair(v6, v7, p_base + 3);
+    }
+    const half2 r0 = __floats2half2_rn(v0, v1);
+    const half2 r1 = __floats2half2_rn(v2, v3);
+    const half2 r2 = __floats2half2_rn(v4, v5);
+    const half2 r3 = __floats2half2_rn(v6, v7);
+    mla_st_cs_v4(reinterpret_cast<uint4*>(dst_row + d1),
+                 make_uint4(*reinterpret_cast<const uint32_t*>(&r0),
+                            *reinterpret_cast<const uint32_t*>(&r1),
+                            *reinterpret_cast<const uint32_t*>(&r2),
+                            *reinterpret_cast<const uint32_t*>(&r3)));
+  };
+
+  // Burst 1: h0.d0 compute + issue h0.d1 loads (+512 B) + store h0.d0.
+  {
+    float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f;
+    float a4 = 0.0f, a5 = 0.0f, a6 = 0.0f, a7 = 0.0f;
+    if (w0 != 0.0f) {
+      acc_u4(u0, w0, a0, a1, a2, a3, a4, a5, a6, a7);
+      u0 = __ldcs(reinterpret_cast<const uint4*>(p_base_d0 + 512));
+    }
+    if (w1 != 0.0f) {
+      acc_u4(u1, w1, a0, a1, a2, a3, a4, a5, a6, a7);
+      u1 = __ldcs(reinterpret_cast<const uint4*>(p_base_d0 + ps1 + 512));
+    }
+    if (w2 != 0.0f) {
+      acc_u4(u2, w2, a0, a1, a2, a3, a4, a5, a6, a7);
+      u2 = __ldcs(reinterpret_cast<const uint4*>(p_base_d0 + ps2 + 512));
+    }
+    if (w3 != 0.0f) {
+      acc_u4(u3, w3, a0, a1, a2, a3, a4, a5, a6, a7);
+      u3 = __ldcs(reinterpret_cast<const uint4*>(p_base_d0 + ps3 + 512));
+    }
+    store_d0(dst_row0, a0, a1, a2, a3, a4, a5, a6, a7, inv);
+  }
+
+  if constexpr (TwoHeads) {
+    const float wb0 = __shfl_sync(0xFFFFFFFFu, my_w, 8);
+    const float wb1 = __shfl_sync(0xFFFFFFFFu, my_w, 9);
+    const float wb2 = __shfl_sync(0xFFFFFFFFu, my_w, 10);
+    const float wb3 = __shfl_sync(0xFFFFFFFFu, my_w, 11);
+    const float wbs = __shfl_sync(0xFFFFFFFFu, my_w, 12);
+    const float zb = (((wbs + wb0) + wb1) + wb2) + wb3;
+    const float inv_b = (zb > 0.0f) ? (1.0f / zb) : 0.0f;
+
+    // Burst 2: h0.d1 compute + seamlessly issue h1.d0 loads (+8192 B) before
+    // h0.d1 InvRoPE + store so h1.d0 HBM2 latency overlaps completely.
+    {
+      float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f;
+      float a4 = 0.0f, a5 = 0.0f, a6 = 0.0f, a7 = 0.0f;
+      if (w0 != 0.0f) acc_u4(u0, w0, a0, a1, a2, a3, a4, a5, a6, a7);
+      if (wb0 != 0.0f)
+        u0 = __ldcs(reinterpret_cast<const uint4*>(p_base_d0 + 8192));
+      if (w1 != 0.0f) acc_u4(u1, w1, a0, a1, a2, a3, a4, a5, a6, a7);
+      if (wb1 != 0.0f)
+        u1 = __ldcs(reinterpret_cast<const uint4*>(p_base_d0 + ps1 + 8192));
+      if (w2 != 0.0f) acc_u4(u2, w2, a0, a1, a2, a3, a4, a5, a6, a7);
+      if (wb2 != 0.0f)
+        u2 = __ldcs(reinterpret_cast<const uint4*>(p_base_d0 + ps2 + 8192));
+      if (w3 != 0.0f) acc_u4(u3, w3, a0, a1, a2, a3, a4, a5, a6, a7);
+      if (wb3 != 0.0f)
+        u3 = __ldcs(reinterpret_cast<const uint4*>(p_base_d0 + ps3 + 8192));
+      store_d1_invrope(dst_row0, a0, a1, a2, a3, a4, a5, a6, a7, inv);
+    }
+
+    const size_t out_row_delta =
+        (group2_layout != 0 && num_q_heads == 16)
+            ? (static_cast<size_t>(out_group_stride_tokens) * 8u)
+            : 8u;
+    __half* const dst_row1 = dst_row0 + out_row_delta * D;
+
+    // Burst 3: h1.d0 compute + issue h1.d1 loads (+8704 B) + store h1.d0.
+    {
+      float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f;
+      float a4 = 0.0f, a5 = 0.0f, a6 = 0.0f, a7 = 0.0f;
+      if (wb0 != 0.0f) {
+        acc_u4(u0, wb0, a0, a1, a2, a3, a4, a5, a6, a7);
+        u0 = __ldcs(reinterpret_cast<const uint4*>(p_base_d0 + 8704));
+      }
+      if (wb1 != 0.0f) {
+        acc_u4(u1, wb1, a0, a1, a2, a3, a4, a5, a6, a7);
+        u1 = __ldcs(reinterpret_cast<const uint4*>(p_base_d0 + ps1 + 8704));
+      }
+      if (wb2 != 0.0f) {
+        acc_u4(u2, wb2, a0, a1, a2, a3, a4, a5, a6, a7);
+        u2 = __ldcs(reinterpret_cast<const uint4*>(p_base_d0 + ps2 + 8704));
+      }
+      if (wb3 != 0.0f) {
+        acc_u4(u3, wb3, a0, a1, a2, a3, a4, a5, a6, a7);
+        u3 = __ldcs(reinterpret_cast<const uint4*>(p_base_d0 + ps3 + 8704));
+      }
+      store_d0(dst_row1, a0, a1, a2, a3, a4, a5, a6, a7, inv_b);
+    }
+
+    // Burst 4: h1.d1 compute + InvRoPE + store h1.d1.
+    {
+      float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f;
+      float a4 = 0.0f, a5 = 0.0f, a6 = 0.0f, a7 = 0.0f;
+      if (wb0 != 0.0f) acc_u4(u0, wb0, a0, a1, a2, a3, a4, a5, a6, a7);
+      if (wb1 != 0.0f) acc_u4(u1, wb1, a0, a1, a2, a3, a4, a5, a6, a7);
+      if (wb2 != 0.0f) acc_u4(u2, wb2, a0, a1, a2, a3, a4, a5, a6, a7);
+      if (wb3 != 0.0f) acc_u4(u3, wb3, a0, a1, a2, a3, a4, a5, a6, a7);
+      store_d1_invrope(dst_row1, a0, a1, a2, a3, a4, a5, a6, a7, inv_b);
+    }
+  } else {
+    float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f;
+    float a4 = 0.0f, a5 = 0.0f, a6 = 0.0f, a7 = 0.0f;
+    if (w0 != 0.0f) acc_u4(u0, w0, a0, a1, a2, a3, a4, a5, a6, a7);
+    if (w1 != 0.0f) acc_u4(u1, w1, a0, a1, a2, a3, a4, a5, a6, a7);
+    if (w2 != 0.0f) acc_u4(u2, w2, a0, a1, a2, a3, a4, a5, a6, a7);
+    if (w3 != 0.0f) acc_u4(u3, w3, a0, a1, a2, a3, a4, a5, a6, a7);
+    store_d1_invrope(dst_row0, a0, a1, a2, a3, a4, a5, a6, a7, inv);
+  }
+}
+
 constexpr int kDynSmemHmma16 = static_cast<int>(
     sizeof(half) * (32 * 520) + sizeof(float) * (8 * 16 * 20 + 16 * 16) +
     sizeof(half) * (16 * 40));
@@ -996,7 +1267,8 @@ OnecatStatus onecat_attn_paged_latent_write_int8(const OnecatPagedLatentInt8Writ
   const int32_t dcp_size = (desc->dcp_size > 0) ? desc->dcp_size : 1;
   if (!desc->src_fp16 || !desc->kv_cache_i8 || !desc->kv_scales_fp32 || !desc->block_table ||
       !desc->token_to_seq || !desc->positions || desc->max_blocks_per_seq <= 0 ||
-      desc->block_size <= 0 || (desc->ratio != 1 && desc->ratio != 2) ||
+      desc->block_size <= 0 ||
+      (desc->ratio != 1 && desc->ratio != 2 && desc->ratio != 4) ||
       (desc->block_size % desc->ratio) != 0 || desc->dim <= 0 || (desc->dim % 64) != 0 ||
       desc->dim > 512 || (dcp_size & (dcp_size - 1)) != 0 || desc->dcp_rank < 0 ||
       desc->dcp_rank >= dcp_size) {
@@ -1167,6 +1439,26 @@ OnecatStatus onecat_attn_mla_dcp_combine_invrope(const OnecatMlaDcpCombineDesc* 
     return onecat::detail::check_cuda(dev_guard.err, "onecat_attn_mla_dcp_combine_invrope");
   const int32_t grp_stride =
       (desc->out_group_stride_tokens > 0) ? desc->out_group_stride_tokens : desc->num_tokens;
+  if (desc->num_shards == 4 && (desc->num_q_heads & 7) == 0 &&
+      desc->num_tokens >= 32) {
+    const bool two_h = ((desc->num_q_heads & 15) == 0);
+    const dim3 grid(
+        static_cast<unsigned int>(desc->num_tokens),
+        static_cast<unsigned int>(desc->num_q_heads >> (two_h ? 4 : 3)));
+    auto launch_s4 = [&]<bool TwoH>() {
+      mla_dcp_combine_invrope_s4_warp_kernel<TwoH><<<
+          grid, 256, 0, onecat::detail::unwrap_stream(stream)>>>(
+          desc->out_partials_fp16, desc->lse_partials_fp32, desc->attn_sink_fp32,
+          desc->cos_sin_cache, desc->positions,
+          static_cast<__half*>(desc->out_fp16), desc->peer_stride_bytes,
+          desc->num_tokens, desc->num_q_heads, desc->max_position,
+          desc->group2_layout, grp_stride, desc->out_token_offset);
+    };
+    if (two_h) launch_s4.template operator()<true>();
+    else launch_s4.template operator()<false>();
+    return onecat::detail::check_cuda(
+        cudaGetLastError(), "onecat_attn_mla_dcp_combine_invrope(s4_warp)");
+  }
   const dim3 grid(static_cast<unsigned int>(desc->num_tokens),
                   static_cast<unsigned int>(desc->num_q_heads));
   mla_dcp_combine_invrope_kernel<<<grid, 64, 0, onecat::detail::unwrap_stream(stream)>>>(

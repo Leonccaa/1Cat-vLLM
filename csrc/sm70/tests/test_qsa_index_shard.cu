@@ -9,7 +9,9 @@
 // keep the dense short-row contract, leave gated rows untouched and match a
 // CPU page-score oracle. Splitting the batch must not change a score bit. The
 // native full-index path must choose the same pages except at near-ties. Rows
-// lie on both sides of the local top-K's 9216-page key cache.
+// have up to 10,000 pages. (3) An index that the ranks have put together again
+// (embedding lookup, all-gather, a table for the scorer) must give the native
+// path's pages.
 // STRICT HYGIENE: Zero Torch / ATen / c10 / Python headers. Pure C++20 / CUDA.
 
 #include "onecat/ops.h"
@@ -486,6 +488,11 @@ bool run_select(OnecatSession sess, OnecatStream st, const SelCase& c,
       CHECK_OK(onecat_qsa_shard_select_local(&d, st));
       CHECK_OK(onecat_stream_sync(st));
       CHECK_TRUE(download(local, d_local), "local pairs");
+      for (size_t i = 0; i + 1 < pairs; ++i)
+        CHECK_TRUE(
+            (i + 1) % topk == 0 || local[i] > local[i + 1] || local[i + 1] == 0,
+            "TP%d rank %d row %zu: pair %zu is not above the next", count, r,
+            i / topk, i % topk);
       gathered.insert(gathered.end(), local.begin(), local.end());
     }
     CHECK_TRUE(upload(d_gathered, gathered), "gathered upload");
@@ -511,9 +518,11 @@ bool run_select(OnecatSession sess, OnecatStream st, const SelCase& c,
   return true;
 }
 
-// The native full-index scorer and top-K on the same FP16 rows.
+// The native full-index scorer and top-K on the same FP16 rows, or on `whole`, whose
+// row for group g of page p of a sequence `table` names.
 bool run_native(OnecatSession sess, OnecatStream st, const SelCase& c,
-                SelInputs& in, std::vector<int32_t>& out) {
+                SelInputs& in, std::vector<int32_t>& out,
+                const Dev* whole = nullptr, const Dev* table = nullptr) {
   const size_t rows = c.t2s.size();
   Dev idx(c.global_f16.size()), scores(rows * c.max_pages * kGroups * 4),
       pages(rows * c.topk * 4);
@@ -521,16 +530,16 @@ bool run_native(OnecatSession sess, OnecatStream st, const SelCase& c,
   CHECK_CUDA(cudaStreamSynchronize(nullptr));
   OnecatQsaScorerDesc sd{};
   sd.q_idx = in.q.p;
-  sd.k_idx_cache = idx.p;
-  sd.block_table = in.bt.as<int32_t>();
+  sd.k_idx_cache = whole ? whole->p : idx.p;
+  sd.block_table = whole ? table->as<int32_t>() : in.bt.as<int32_t>();
   sd.token_to_seq = in.t2s.as<int32_t>();
   sd.seq_lens = in.cb.as<int32_t>();
   sd.out_scores = scores.as<float>();
   sd.num_rows = static_cast<int32_t>(rows);
   sd.idx_heads = 4;
   sd.idx_dim = kDim;
-  sd.page_size = kGroups;
-  sd.max_pages = c.max_pages;
+  sd.page_size = whole ? 1 : kGroups;
+  sd.max_pages = whole ? c.max_pages * kGroups : c.max_pages;
   CHECK_OK(onecat_qsa_index_score_gated(sess, &sd, 0, st));
   OnecatQsaTopkPagesDesc td{};
   td.scores = scores.as<float>();
@@ -626,6 +635,196 @@ bool check_row(const SelCase& c, int row, const std::vector<int32_t>& out,
   return true;
 }
 
+// The merge alone, on lists that the scorer hardly ever gives: many pages in
+// several lists, with other keys or the same, pages whose numbers differ by
+// 2048, short and empty lists, a tail page and pages past the end among them.
+bool test_merge_lists(OnecatStream st) {
+  std::printf("[RUN ] merge of the shards' lists\n");
+  Rng rng{0xabcdef01ull};
+  int checked = 0;
+  for (int count : {1, 2, 4})
+    for (int topk : {1, 17, 129, 256})
+      for (int span : {300, 5000, 65536}) {  // pages the lists are drawn from
+        const int rows = 7, max_pages = 65536;
+        std::vector<int32_t> lens = {max_pages * kBlock - 5, 3000 * kBlock},
+                             t2s, qpos;
+        std::vector<uint64_t> lists(static_cast<size_t>(count) * rows * topk,
+                                    0);
+        std::vector<int32_t> want(static_cast<size_t>(rows) * topk, -1);
+        for (int row = 0; row < rows; ++row) {
+          const int seq = row % 2, visible = (lens[seq] + kBlock - 1) / kBlock;
+          t2s.push_back(seq);
+          qpos.push_back(lens[seq] - 1 - rng.below(kBlock * 40));
+          const int nvp = std::min(visible, (qpos[row] + kBlock) / kBlock);
+          const int tail = qpos[row] / kBlock;
+          const int stride = row == 3 ? 2048 : 1;  // pages of few hash slots
+          std::vector<uint32_t> best(max_pages, 0);
+          for (int r = 0; r < count; ++r) {
+            const int n =
+                row == 5 ? 0 : (row == 6 ? rng.below(topk + 1) : topk);
+            std::set<int> pages;
+            for (int tries = 0;
+                 static_cast<int>(pages.size()) < n && tries < 8 * n + 64;
+                 ++tries) {
+              const int64_t p = static_cast<int64_t>(rng.below(span)) * stride;
+              pages.insert(
+                  static_cast<int>(rng.below(40) == 0 ? tail : p % max_pages));
+            }
+            std::vector<uint64_t> list;
+            for (int p : pages) {
+              const uint32_t key =
+                  0x80000001u + (row == 2 ? rng.below(3) : rng.below(1 << 24));
+              list.push_back(static_cast<uint64_t>(key) << 32 |
+                             static_cast<uint32_t>(~p));
+              if (p != tail && p < nvp) best[p] = std::max(best[p], key);
+            }
+            std::sort(list.rbegin(), list.rend());
+            std::copy(
+                list.begin(), list.end(),
+                lists.begin() + (static_cast<size_t>(r) * rows + row) * topk);
+          }
+          std::vector<uint64_t> all;
+          for (int p = 0; p < max_pages; ++p)
+            if (best[p] != 0)
+              all.push_back(static_cast<uint64_t>(best[p]) << 32 |
+                            static_cast<uint32_t>(~p));
+          std::sort(all.rbegin(), all.rend());
+          int32_t* w = want.data() + static_cast<size_t>(row) * topk;
+          if (nvp <= topk) {
+            for (int i = 0; i < topk; ++i) w[i] = i < nvp ? i : -1;
+            continue;
+          }
+          const int lead = tail < nvp ? 1 : 0;
+          if (lead == 1) w[0] = tail;
+          for (int i = lead;
+               i < topk && i - lead < static_cast<int>(all.size()); ++i)
+            w[i] = static_cast<int32_t>(~static_cast<uint32_t>(all[i - lead]));
+        }
+        Dev d_lists(lists.size() * 8), d_out(want.size() * 4), d_t2s(rows * 4),
+            d_pos(rows * 4), d_len(8);
+        std::vector<int32_t> got(want.size(), 0x7777);
+        CHECK_TRUE(upload(d_lists, lists) && upload(d_out, got) &&
+                       upload(d_t2s, t2s) && upload(d_pos, qpos) &&
+                       upload(d_len, lens),
+                   "merge upload");
+        CHECK_CUDA(cudaStreamSynchronize(nullptr));
+        OnecatQsaShardSelectDesc d{};
+        d.token_to_seq = d_t2s.as<int32_t>();
+        d.query_positions = d_pos.as<int32_t>();
+        d.seq_lens = d_len.as<int32_t>();
+        d.gathered_pairs = d_lists.p;
+        d.out_topk_pages = d_out.as<int32_t>();
+        d.num_seqs = 2;
+        d.num_rows = rows;
+        d.max_pages = max_pages;
+        d.block_size = kBlock;
+        d.topk_num_pages = topk;
+        d.shard_count = count;
+        CHECK_OK(onecat_qsa_shard_select_merge(&d, st));
+        CHECK_OK(onecat_stream_sync(st));
+        CHECK_TRUE(download(got, d_out), "merge download");
+        for (size_t i = 0; i < want.size(); ++i)
+          CHECK_TRUE(got[i] == want[i],
+                     "TP%d top %d of %d pages, row %zu slot %zu: %d, want %d",
+                     count, topk, span, i / topk, i % topk, got[i], want[i]);
+        checked += rows;
+      }
+  std::printf("[PASS] merge of the shards' lists (%d rows)\n", checked);
+  return true;
+}
+
+// A rank's own list from scores made for it, against a full sort. Each row is a
+// pattern of its own.
+bool test_local_lists(OnecatStream st) {
+  std::printf("[RUN ] a rank's list of its best pages\n");
+  Rng rng{0x13572468ull};
+  const int rows = 7;
+  int checked = 0;
+  for (int count : {1, 2, 4})
+    for (int topk : {1, 17, 129, 256})
+      for (int pages : {300, 1024, 1025, 1100, 3000, 10240, 33000}) {
+        const int rpb = kGroups / count, rank = rng.below(count);
+        const int stride = (pages * rpb + 31) / 32 * 32;
+        const std::vector<int32_t> lens = {pages * kBlock - 3}, t2s(rows, 0);
+        std::vector<int32_t> qpos(rows);
+        std::vector<float> scores(static_cast<size_t>(rows) * stride, -1.0f);
+        std::vector<uint64_t> want(static_cast<size_t>(rows) * topk, 0),
+            got(want.size(), ~0ull);
+        for (int row = 0; row < rows; ++row) {
+          qpos[row] = lens[0] - 1 - (row % 3) * 5;
+          const int visible = (qpos[row] + kBlock) / kBlock,
+                    tail = qpos[row] / kBlock;
+          const int groups = (qpos[row] + 1) / (kBlock / kGroups);
+          std::vector<uint64_t> all;
+          for (int p = 0; p < pages; ++p) {
+            float best = 0.0f;
+            bool any = false;
+            for (int j = 0; j < rpb; ++j) {
+              float v = rng.uni(0.0f, 50.0f);
+              if (row == 1) v = 7.0f;  // all alike
+              if (row == 2)
+                v = static_cast<float>(rng.below(3));  // three scores
+              if (row == 3)
+                v = 5.0f + rng.below(900) * 4.8e-7f;  // alike in the upper bits
+              // As few pages above a bound as a bound for every 32 of 512 pages
+              // allows.
+              if (row == 4)
+                v = (p < 512 && p % 32 < 8 ? 60.0f : 0.0f) +
+                    rng.uni(0.0f, 10.0f);
+              if (row == 5) v = static_cast<float>(p) * 0.01f;
+              if (row == 6) v = static_cast<float>(pages - p) * 0.01f;
+              scores[static_cast<size_t>(row) * stride + p * rpb + j] = v;
+              if (p * kGroups + j * count + rank >= groups) continue;
+              best = any ? std::max(best, v) : v;
+              any = true;
+            }
+            if (!any || p == tail || p >= visible) continue;
+            uint32_t bits;
+            std::memcpy(&bits, &best, 4);
+            bits |= 0x80000000u;  // the order of floats that are not negative
+            all.push_back(static_cast<uint64_t>(bits) << 32 |
+                          static_cast<uint32_t>(~p));
+          }
+          std::sort(all.rbegin(), all.rend());
+          std::copy_n(all.begin(), std::min<size_t>(topk, all.size()),
+                      want.begin() + static_cast<size_t>(row) * topk);
+        }
+        Dev d_scores(scores.size() * 4), d_out(got.size() * 8), d_t2s(rows * 4),
+            d_pos(rows * 4), d_len(4);
+        CHECK_TRUE(upload(d_scores, scores) && upload(d_out, got) &&
+                       upload(d_t2s, t2s) && upload(d_pos, qpos) &&
+                       upload(d_len, lens),
+                   "local upload");
+        CHECK_CUDA(cudaStreamSynchronize(nullptr));
+        OnecatQsaShardSelectDesc d{};
+        d.token_to_seq = d_t2s.as<int32_t>();
+        d.query_positions = d_pos.as<int32_t>();
+        d.seq_lens = d_len.as<int32_t>();
+        d.scores = d_scores.as<float>();
+        d.local_pairs = d_out.p;
+        d.num_seqs = 1;
+        d.num_rows = rows;
+        d.max_pages = pages;
+        d.block_size = kBlock;
+        d.topk_num_pages = topk;
+        d.shard_rank = rank;
+        d.shard_count = count;
+        CHECK_OK(onecat_qsa_shard_select_local(&d, st));
+        CHECK_OK(onecat_stream_sync(st));
+        CHECK_TRUE(download(got, d_out), "local download");
+        for (size_t i = 0; i < want.size(); ++i)
+          CHECK_TRUE(got[i] == want[i],
+                     "TP%d top %d of %d pages, row %zu slot %zu: %016llx, want "
+                     "%016llx",
+                     count, topk, pages, i / topk, i % topk,
+                     static_cast<unsigned long long>(got[i]),
+                     static_cast<unsigned long long>(want[i]));
+        checked += rows;
+      }
+  std::printf("[PASS] a rank's list of its best pages (%d rows)\n", checked);
+  return true;
+}
+
 bool test_shard_select(OnecatSession sess, OnecatStream st) {
   std::printf("[RUN ] sharded page selection TP1/TP2/TP4\n");
   Rng rng{0xfeedbeefull};
@@ -677,6 +876,61 @@ bool test_shard_select(OnecatSession sess, OnecatStream st) {
   return true;
 }
 
+// What a prompt pass does on a sharded index: every rank looks its rows of the
+// passes' pages up in the order of the block table, the parts are gathered one
+// behind the other, and the native path runs on them.
+bool test_whole_index(OnecatSession sess, OnecatStream st) {
+  std::printf("[RUN ] an index put together from its shards\n");
+  Rng rng{0x1234567ull};
+  const SelCase c = make_case(rng);
+  SelInputs in(c);
+  CHECK_TRUE(in.put(c), "select upload");
+  CHECK_CUDA(cudaStreamSynchronize(nullptr));
+  std::vector<int32_t> want, got;
+  if (!run_native(sess, st, c, in, want)) return false;
+  const size_t pages = c.bt.size(), part = pages + 777;
+  for (int count : {2, 4}) {
+    const size_t rpb = kGroups / count, part_bytes = part * rpb * kFp16Row;
+    Dev whole(part_bytes * count);
+    CHECK_TRUE(whole.p, "whole alloc");
+    for (int r = 0; r < count; ++r) {
+      std::vector<uint8_t> host(static_cast<size_t>(c.num_blocks) * rpb *
+                                kFp16Row);
+      for (int b = 0; b < c.num_blocks; ++b)
+        for (int j = r; j < kGroups; j += count)
+          std::memcpy(
+              host.data() + (static_cast<size_t>(b) * rpb + j / count) * kFp16Row,
+              c.global_f16.data() +
+                  (static_cast<size_t>(b) * kGroups + j) * kFp16Row,
+              kFp16Row);
+      Dev shard(host.size());
+      CHECK_TRUE(upload(shard, host), "shard upload");
+      CHECK_CUDA(cudaStreamSynchronize(nullptr));
+      CHECK_OK(onecat_embedding_lookup_fp16(
+          in.bt.as<int32_t>(), shard.p, whole.as<uint8_t>() + r * part_bytes,
+          static_cast<int32_t>(pages), static_cast<int32_t>(kDim * rpb),
+          INT32_MAX, st));
+      CHECK_OK(onecat_stream_sync(st));
+    }
+    std::vector<int32_t> rows;
+    for (size_t i = 0; i < pages; ++i)
+      for (int g = 0; g < kGroups; ++g)
+        rows.push_back(static_cast<int32_t>((g % count) * part * rpb + i * rpb +
+                                            g / count));
+    Dev table(rows.size() * 4);
+    CHECK_TRUE(upload(table, rows), "table upload");
+    CHECK_CUDA(cudaStreamSynchronize(nullptr));
+    if (!run_native(sess, st, c, in, got, &whole, &table)) return false;
+    // The native path lists a row's pages as its warps come to them.
+    for (size_t row = 0; row < c.t2s.size(); ++row)
+      for (auto* v : {&want, &got})
+        std::sort(v->begin() + row * c.topk, v->begin() + (row + 1) * c.topk);
+    CHECK_TRUE(got == want, "TP%d: pages differ from the native path", count);
+  }
+  std::printf("[PASS] an index put together from its shards\n");
+  return true;
+}
+
 }  // namespace
 
 int main() {
@@ -696,7 +950,10 @@ int main() {
   OnecatStream st = onecat_session_compute_stream(sess);
   bool ok = test_pre_index_codec(st, 40, true);
   ok = ok && test_pre_index_codec(st, 150, false);
+  ok = test_local_lists(st) && ok;
+  ok = test_merge_lists(st) && ok;
   ok = test_shard_select(sess, st) && ok;
+  ok = test_whole_index(sess, st) && ok;
   onecat_stream_sync(st);
   onecat_session_destroy(sess);
   if (!ok || g_failures > 0) {

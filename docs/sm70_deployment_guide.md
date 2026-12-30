@@ -118,6 +118,10 @@ onecat cache ls
 onecat cache clear
 ```
 
+Qwen4 GGUF 的主干层数为 `block_count - nextn_predict_layers`。如果文件包含一层 NextN 权重，打包时会将其单独存为 `mtp.*`。仅有主干权重的文件也能加载。指定 `--mtp-steps 0` 可关闭投机解码；指定 `--dflash2-dir` 时优先打包外部草稿模型。
+
+含 PLE 的分片模型需将所有分片放在同一目录，指定第一片即可。`ple_ngram_gguf.bin` 保留原始 GGML 量化块（例如 IQ4_NL），运行时只解码用到的行。迁移时请复制整个权重包，包括该文件与 `ple_meta.json`。旧版将 NextN 计入主干或遗漏 PLE 的 `.1cw` 需从原始 GGUF 重新打包到新目录。
+
 ---
 
 ## 三、多机流水线并行（DeepSeek-V4.1 `PP4×TP4` + Engram + DSpark5）

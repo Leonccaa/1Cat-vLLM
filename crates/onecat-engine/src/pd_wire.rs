@@ -52,7 +52,32 @@ pub(crate) fn generate_instance_id() -> u64 {
     if mixed == 0 { 1 } else { mixed }
 }
 
-/// Disaggregated PD control commands processed on `pp_coordinator_loop`.
+/// Parameters to activate a SHM-imported compiled-backend Decode sequence.
+pub(crate) struct CompiledPdActivateSpec {
+    pub(crate) xfer_id: u64,
+    pub(crate) skip_blocks: usize,
+    pub(crate) total_blocks: usize,
+    pub(crate) req: GenerateRequest,
+    pub(crate) first_token: i32,
+    #[allow(dead_code)]
+    pub(crate) first_logprob: Option<crate::request::TokenLogprobInfo>,
+    pub(crate) prefill_cached_tokens: usize,
+}
+
+/// Result of attempting to import and activate a compiled-backend PD Decode sequence.
+pub(crate) enum CompiledPdActivateOutcome {
+    Activated {
+        xfer_ms: f64,
+        delta_blocks: usize,
+        cached_blocks: usize,
+        xfer_bytes: u64,
+    },
+    Busy(Box<CompiledPdActivateSpec>),
+    NeedFullExport(Box<CompiledPdActivateSpec>),
+    Fatal(String),
+}
+
+/// Disaggregated PD control commands processed on `pp_coordinator_loop` / `compiled_coordinator_loop`.
 pub(crate) enum PdControlCmd {
     PeekPrefix {
         prompt_tokens: Vec<i32>,
@@ -62,6 +87,7 @@ pub(crate) enum PdControlCmd {
     },
     EnqueuePrefill {
         xfer_id: u64,
+        decode_cached_blocks: usize,
         req: GenerateRequest,
         ready_tx: oneshot::Sender<Result<PdPrefillReady>>,
     },
@@ -84,6 +110,14 @@ pub(crate) enum PdControlCmd {
     ActivateDecode {
         spec: PdActivateDecodeSpec,
         reply_tx: oneshot::Sender<Result<()>>,
+    },
+    ActivateCompiledDecode {
+        spec: Box<CompiledPdActivateSpec>,
+        reply_tx: oneshot::Sender<CompiledPdActivateOutcome>,
+    },
+    ReleaseCompiledShm {
+        xfer_id: u64,
+        reply_tx: oneshot::Sender<()>,
     },
 }
 
@@ -110,6 +144,12 @@ impl PdControlCmd {
             }
             Self::ActivateDecode { reply_tx, .. } => {
                 let _ = reply_tx.send(Err(anyhow::anyhow!("{msg}")));
+            }
+            Self::ActivateCompiledDecode { reply_tx, .. } => {
+                let _ = reply_tx.send(CompiledPdActivateOutcome::Fatal(msg.to_string()));
+            }
+            Self::ReleaseCompiledShm { reply_tx, .. } => {
+                let _ = reply_tx.send(());
             }
         }
     }

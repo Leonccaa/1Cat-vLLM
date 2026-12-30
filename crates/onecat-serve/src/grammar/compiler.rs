@@ -7,15 +7,17 @@ use std::sync::{Arc, OnceLock};
 use llguidance::toktrie::TokenId;
 use llguidance::{Matcher, ParserFactory};
 use onecat_engine::request::TokenMaskProvider;
-use serde_json::Value;
+use serde_json::{Value, json};
 use tokenizers::Tokenizer;
 
 use crate::grammar_tok::{extract_json_candidate, single_byte_validator_factory};
 use crate::parsers::ParserFamily;
 
+use super::tool_grammar_atem::build_muse_glimmer_atem_lark;
 use super::{
     AllowedTokenMask, ConstraintKind, JsonSchemaSpec, LlGuidanceConstraint, ResponseFormat,
-    default_schema_name,
+    ToolChoice, ToolGrammarOptions, compile_tool_grammar, default_schema_name,
+    extract_tool_definitions,
 };
 
 /// Validated structured-output specification produced by `JsonSchemaCompiler::compile`.
@@ -361,6 +363,37 @@ impl JsonSchemaCompiler {
         }
         Ok(Some(StructuredConstraint::new(kind)))
     }
+}
+
+/// [`compile_tool_grammar`] for a request that may carry a `response_format`. With a JSON one, a
+/// `tool_choice: "auto"` turn calls tools or gives the JSON answer. Only Muse-Glimmer has such a
+/// grammar so far; for the other families `response_format` covers the whole turn.
+pub fn compile_tool_grammar_with_response(
+    tools: Option<&[Value]>,
+    choice: &ToolChoice,
+    response: Option<&StructuredConstraint>,
+    opts: ToolGrammarOptions,
+) -> Result<Option<StructuredConstraint>, String> {
+    let any_object = json!({ "type": "object" });
+    let answer = match response.map(|r| &r.kind) {
+        Some(ConstraintKind::JsonObject) => Some(&any_object),
+        Some(ConstraintKind::JsonSchema { schema, .. }) => Some(schema),
+        _ => None,
+    };
+    let (ToolChoice::Auto, ParserFamily::MuseGlimmer, Some(answer)) = (choice, opts.family, answer)
+    else {
+        return compile_tool_grammar(tools, choice, opts);
+    };
+    let mut defs = tools.map(extract_tool_definitions).unwrap_or_default();
+    if defs.is_empty() {
+        return Ok(None);
+    }
+    // As in any `auto` turn, the arguments are not held to the tool's schema.
+    for def in &mut defs {
+        def.parameters = any_object.clone();
+    }
+    let grammar = build_muse_glimmer_atem_lark(&defs, Some(answer), opts)?;
+    JsonSchemaCompiler::compile(&ResponseFormat::Grammar { grammar })
 }
 
 #[cfg(test)]

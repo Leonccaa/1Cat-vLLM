@@ -33,7 +33,7 @@ fn v100_ecc_on_32gb(n: usize) -> Vec<DeviceInfo> {
             sm_clock_mhz: 1530,
             mem_clock_mhz: 877,
             total_vram_bytes: total,
-            free_vram_bytes: free,
+            free_vram_bytes: Some(free),
             nvlink_peers_mask: all_bits & !(1u32 << id),
             ecc_uncorrected: 0,
             name: "Tesla V100-SXM2-32GB".to_string(),
@@ -52,7 +52,7 @@ fn v100_16gb(n: usize) -> Vec<DeviceInfo> {
             sm_clock_mhz: 1530,
             mem_clock_mhz: 877,
             total_vram_bytes: 16 * GIB,
-            free_vram_bytes: 15 * GIB + 512 * MIB,
+            free_vram_bytes: Some(15 * GIB + 512 * MIB),
             nvlink_peers_mask: all_bits & !(1u32 << id),
             ecc_uncorrected: 0,
             name: "Tesla V100-SXM2-16GB".to_string(),
@@ -632,7 +632,7 @@ fn issue_1930_4x16gb_pcie_plan_fits_and_occupied_vram_oom_reports_free_breakdown
     // and warn about external occupancy rather than blaming weights alone.
     let mut hw_busy = hw_pcie16;
     for d in &mut hw_busy {
-        d.free_vram_bytes = 6 * GIB;
+        d.free_vram_bytes = Some(6 * GIB);
     }
     let err = SM70ExecutionPlan::resolve(&cfg, &hw_busy, &qwen4_35b_cfg(true))
         .unwrap_err()
@@ -647,7 +647,7 @@ fn issue_1930_4x16gb_pcie_plan_fits_and_occupied_vram_oom_reports_free_breakdown
     let mut hw_nv16 = v100_16gb(4);
     for d in &mut hw_nv16 {
         d.total_vram_bytes = 16_150 * MIB;
-        d.free_vram_bytes = 15_850 * MIB;
+        d.free_vram_bytes = Some(15_850 * MIB);
     }
     let nv16_cfg = EngineConfig {
         tp_size: 4,

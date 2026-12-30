@@ -13,8 +13,8 @@ pub use onecat_sys::{
     OnecatCompiledStepKind, OnecatDpSeqDesc, OnecatDpSeqOutput, OnecatError, OnecatKvTransferKind,
     OnecatMacroBlockKind, OnecatSmPartitionInfo, OnecatVramPoolStats, PinnedRing, Session,
     SmPartition, SmPartitionSupport, Stream, Tracer, VramPool, abi_version, device_count,
-    device_query, last_error_message, probe_all_devices, stream_sync, stream_wait_event,
-    verify_abi_version,
+    device_free_vram, device_query, last_error_message, probe_all_devices, stream_sync,
+    stream_wait_event, verify_abi_version,
 };
 
 /// Query the loaded native backend library's architecture range and capability bitmask.

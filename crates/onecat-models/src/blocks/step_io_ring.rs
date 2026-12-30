@@ -488,6 +488,8 @@ impl StepDeviceStaging {
             self.bt_shadow_valid[row_idx] = false;
             self.row_cached_slot[row_idx] = -1;
         }
+        self.bt_strided_cap_valid = false;
+        self.bt_strided_bucket = 0;
         if !src_row.is_empty() {
             ops_mem::memcpy_h2d_slice_async(dst, src_row, stream)
         } else {
@@ -529,6 +531,42 @@ impl StepDeviceStaging {
     #[inline]
     pub fn take_staged_vision_inputs(&mut self) -> Vec<VisionStepInput> {
         std::mem::take(&mut self.pending_vision_inputs)
+    }
+
+    /// Prepares multimodal inputs via the generic `VisionBridge` during `prepare_step`
+    /// (under TP lockstep) so `scatter_prepared_vision` performs zero `cudaMalloc`/`cudaFree`.
+    pub fn prepare_vision_prefill(
+        &mut self,
+        sess: &Session,
+        is_pure_decode: bool,
+        vision_inputs: &[VisionStepInput],
+        stream: OnecatStream,
+    ) -> Result<i32> {
+        self.pending_vision_inputs.clear();
+        if let Some(ref mut vb) = self.vision_bridge {
+            vb.prepare_prefill(sess, is_pure_decode, vision_inputs, stream)
+        } else if !is_pure_decode && !vision_inputs.is_empty() {
+            bail!(
+                "{} vision item(s), but .1cw pack has no VisionTower weights",
+                vision_inputs.len()
+            );
+        } else {
+            Ok(0)
+        }
+    }
+
+    /// Scatters embeddings prepared by [`Self::prepare_vision_prefill`] into `text_embeds_inout`.
+    pub fn scatter_prepared_vision(
+        &mut self,
+        text_embeds_inout: DeviceMutPtr,
+        num_text_tokens: i32,
+        stream: OnecatStream,
+    ) -> Result<()> {
+        if let Some(ref mut vb) = self.vision_bridge {
+            vb.scatter_if_pending(text_embeds_inout, num_text_tokens, stream)?;
+            vb.clear_pending();
+        }
+        Ok(())
     }
 
     /// Encodes staged multimodal inputs and scatters into `text_embeds_inout`.

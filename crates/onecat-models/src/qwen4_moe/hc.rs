@@ -70,15 +70,14 @@ impl Qwen4ExecView<'_> {
         stream: OnecatStream,
     ) -> Result<bool> {
         let sh = self.shared;
-        let sc = self.scratch;
         if fuse_inj && let Some(w_inj) = self.fp16_inject_ptr(hc) {
             ops_hc::hc_rms_norm_inj_fp16(
                 &OnecatHcNormDesc {
                     x: x_ptr.as_ptr(),
                     weight: hc.hc_norm.as_ptr(),
                     w_inj: w_inj.as_ptr(),
-                    output: sc.d_hc_normed.as_mut_ptr(),
-                    out_inj: sc.d_hc_inj.as_mut_ptr(),
+                    output: self.hc_normed().as_mut_ptr(),
+                    out_inj: self.hc_inj().as_mut_ptr(),
                     num_tokens,
                     hc_count: sh.hc_count,
                     hidden_size: sh.hidden_size,
@@ -93,7 +92,7 @@ impl Qwen4ExecView<'_> {
             &OnecatHcNormDesc {
                 x: x_ptr.as_ptr(),
                 weight: hc.hc_norm.as_ptr(),
-                output: sc.d_hc_normed.as_mut_ptr(),
+                output: self.hc_normed().as_mut_ptr(),
                 num_tokens,
                 hc_count: sh.hc_count,
                 hidden_size: sh.hidden_size,
@@ -108,7 +107,7 @@ impl Qwen4ExecView<'_> {
 
     #[inline]
     #[allow(clippy::too_many_arguments)]
-    fn run_hc_combine_step(
+    pub(super) fn run_hc_combine_step(
         &self,
         x_in: DevicePtr,
         x_out: DeviceMutPtr,
@@ -119,7 +118,6 @@ impl Qwen4ExecView<'_> {
         stream: OnecatStream,
     ) -> Result<(bool, bool)> {
         let sh = self.shared;
-        let sc = self.scratch;
         if let Some(nhc) = next_hc {
             let m8_fuses_inj = !force_inj_kernel
                 && self.hc_m8_packed_eligible(nhc, num_tokens)
@@ -134,18 +132,18 @@ impl Qwen4ExecView<'_> {
                 || (num_tokens > 8 && sh.hc_count == 4 && matches!(sh.hidden_size, 2048 | 2560))
             {
                 let (next_w_inj, out_next_inj, inj_done) = match next_inj {
-                    Some(w) => (w, DeviceMutPtr::from_buf(&sc.d_hc_inj), true),
+                    Some(w) => (w, self.hc_inj(), true),
                     None => (DevicePtr::null(), DeviceMutPtr::null(), false),
                 };
                 ops_hc::hc_combine_rms_norm_inj_fp16(
                     &OnecatHcCombineDesc {
                         x_residual: x_in.as_ptr(),
                         block_out: blk_ptr.as_ptr(),
-                        inj_logits: sc.d_hc_inj.as_ptr(),
+                        inj_logits: self.hc_inj().as_ptr(),
                         norm_w: nhc.hc_norm.as_ptr(),
                         next_w_inj: next_w_inj.as_ptr(),
                         out_hyper: x_out.as_mut_ptr(),
-                        out_normed: sc.d_hc_normed.as_mut_ptr(),
+                        out_normed: self.hc_normed().as_mut_ptr(),
                         out_next_inj: out_next_inj.as_mut_ptr(),
                         num_tokens,
                         hc_count: sh.hc_count,
@@ -161,10 +159,10 @@ impl Qwen4ExecView<'_> {
                 &OnecatHcCombineDesc {
                     x_residual: x_in.as_ptr(),
                     block_out: blk_ptr.as_ptr(),
-                    inj_logits: sc.d_hc_inj.as_ptr(),
+                    inj_logits: self.hc_inj().as_ptr(),
                     norm_w: nhc.hc_norm.as_ptr(),
                     out_hyper: x_out.as_mut_ptr(),
-                    out_normed: sc.d_hc_normed.as_mut_ptr(),
+                    out_normed: self.hc_normed().as_mut_ptr(),
                     num_tokens,
                     hc_count: sh.hc_count,
                     hidden_size: sh.hidden_size,
@@ -180,7 +178,7 @@ impl Qwen4ExecView<'_> {
             &OnecatHcCombineDesc {
                 x_residual: x_in.as_ptr(),
                 block_out: blk_ptr.as_ptr(),
-                inj_logits: sc.d_hc_inj.as_ptr(),
+                inj_logits: self.hc_inj().as_ptr(),
                 out_hyper: x_out.as_mut_ptr(),
                 num_tokens,
                 hc_count: sh.hc_count,
@@ -208,7 +206,7 @@ impl Qwen4ExecView<'_> {
         linear_forward_fast(
             &hc.down,
             sess,
-            DevicePtr::from_buf(&sc.d_hc_normed),
+            self.hc_normed().as_const(),
             DeviceMutPtr::from_buf(&sc.d_hc_lora),
             num_tokens,
             1.0,
@@ -251,7 +249,7 @@ impl Qwen4ExecView<'_> {
             stream,
         )?;
         ops_hc::hc_mix_epilogue_fp16(
-            DevicePtr::from_buf(&sc.d_hc_normed),
+            self.hc_normed().as_const(),
             DevicePtr::from_buf(&sc.d_hc_gate_logits),
             out_hidden,
             num_tokens,
@@ -272,13 +270,12 @@ impl Qwen4ExecView<'_> {
         ws_bytes: usize,
         stream: OnecatStream,
     ) -> Result<()> {
-        let sc = self.scratch;
         if let Some(ref inj) = hc.inject {
             linear_forward_fast(
                 inj,
                 sess,
-                DevicePtr::from_buf(&sc.d_hc_normed),
-                DeviceMutPtr::from_buf(&sc.d_hc_inj),
+                self.hc_normed().as_const(),
+                self.hc_inj(),
                 num_tokens,
                 1.0,
                 ws_ptr,
@@ -311,13 +308,8 @@ impl Qwen4ExecView<'_> {
         //    d_hyper -> d_hc_normed [T, HC*H]
         if !norm_already_done {
             let fuse_inj = !m8_fuses_inj && compute_inject && !inj_done;
-            inj_done |= self.run_hc_norm_step(
-                hc,
-                DevicePtr::from_buf(&sc.d_hyper),
-                num_tokens,
-                fuse_inj,
-                stream,
-            )?;
+            inj_done |=
+                self.run_hc_norm_step(hc, self.hyper().as_const(), num_tokens, fuse_inj, stream)?;
         }
 
         // Fast Volta SM70 Packed M8 fused mHC path for 1 <= M <= 8 (~800 GB/s,
@@ -326,11 +318,11 @@ impl Qwen4ExecView<'_> {
         if m8_ok && let (Some(down_p), Some(up_p)) = (&hc.m8_down_packed, &hc.m8_up_packed) {
             let do_inj = compute_inject && !inj_done && hc.m8_down_has_inj;
             ops_hc::hc_down_silu_inj_m8_packed(
-                DevicePtr::from_buf(&sc.d_hc_normed),
+                self.hc_normed().as_const(),
                 DevicePtr::from_buf(down_p),
                 DeviceMutPtr::from_buf(&sc.d_hc_lora),
                 if do_inj {
-                    DeviceMutPtr::from_buf(&sc.d_hc_inj)
+                    self.hc_inj()
                 } else {
                     DeviceMutPtr::null()
                 },
@@ -341,8 +333,8 @@ impl Qwen4ExecView<'_> {
             ops_hc::hc_up_mix_m8_packed(
                 DevicePtr::from_buf(&sc.d_hc_lora),
                 DevicePtr::from_buf(up_p),
-                DevicePtr::from_buf(&sc.d_hc_normed),
-                DeviceMutPtr::from_buf(&sc.d_hidden),
+                self.hc_normed().as_const(),
+                self.hidden(),
                 num_tokens,
                 stream,
             )?;
@@ -358,8 +350,8 @@ impl Qwen4ExecView<'_> {
             ops_hc::hc_up_mix(
                 DevicePtr::from_buf(&sc.d_hc_lora),
                 w_up,
-                DevicePtr::from_buf(&sc.d_hc_normed),
-                DeviceMutPtr::from_buf(&sc.d_hidden),
+                self.hc_normed().as_const(),
+                self.hidden(),
                 num_tokens,
                 stream,
             )?;
@@ -367,7 +359,7 @@ impl Qwen4ExecView<'_> {
             self.run_hc_up_epilogue(
                 sess,
                 hc,
-                DeviceMutPtr::from_buf(&sc.d_hidden),
+                self.hidden(),
                 num_tokens,
                 ws_ptr,
                 ws_bytes,
@@ -430,7 +422,7 @@ impl Qwen4ExecView<'_> {
         ) else {
             return Ok(false);
         };
-        let (sh, sc) = (self.shared, self.scratch);
+        let sh = self.shared;
         ops_hc::hc_1hop_ex(
             &OnecatHc1HopDesc {
                 p2p_ll_handle: handle.raw(),
@@ -438,15 +430,15 @@ impl Qwen4ExecView<'_> {
                 oproj_codes: oproj_codes.as_ptr(),
                 oproj_scales: oproj_scales.as_ptr(),
                 qpn8_mode,
-                res_in: sc.d_hyper.as_ptr(),
-                inj_in: sc.d_hc_inj.as_ptr(),
+                res_in: self.hyper().as_ptr(),
+                inj_in: self.hc_inj().as_ptr(),
                 norm_w: nhc.hc_norm.as_ptr(),
                 wd_fp16: wd.as_ptr(),
                 inj_w: inj_w.as_ptr(),
                 wu_fp16: wu.as_ptr(),
-                res_out: sc.d_hyper.as_mut_ptr(),
+                res_out: self.hyper().as_mut_ptr(),
                 blk_out: blk_out_dst.as_mut_ptr(),
-                inj_out: sc.d_hc_inj.as_mut_ptr(),
+                inj_out: self.hc_inj().as_mut_ptr(),
                 num_tokens,
                 hidden_size: sh.hidden_size,
                 lora_dim: sh.hc_lowrank,
@@ -480,7 +472,7 @@ impl Qwen4ExecView<'_> {
             oproj_scales,
             qpn8_mode,
             next_hc,
-            DeviceMutPtr::from_buf(&self.scratch.d_hidden),
+            self.hidden(),
             num_tokens,
             stream,
         )
@@ -518,23 +510,22 @@ impl Qwen4ExecView<'_> {
         stream: OnecatStream,
     ) -> Result<(bool, bool)> {
         let sh = self.shared;
-        let sc = self.scratch;
         let reduced_ptr = if sh.tp_size > 1 {
             ops_comm::all_reduce(
                 require_comm(comm, "HC all_reduce_and_hc_combine")?,
                 src_ptr,
-                DeviceMutPtr::from_buf(&sc.d_hidden),
+                self.hidden(),
                 (num_tokens as usize) * (sh.hidden_size as usize),
                 OnecatDtype::ONECAT_DTYPE_FP16,
                 stream,
             )?;
-            DevicePtr::from_buf(&sc.d_hidden)
+            self.hidden().as_const()
         } else {
             src_ptr
         };
         self.run_hc_combine_step(
-            DevicePtr::from_buf(&sc.d_hyper),
-            DeviceMutPtr::from_buf(&sc.d_hyper),
+            self.hyper().as_const(),
+            self.hyper(),
             reduced_ptr,
             next_hc,
             num_tokens,
@@ -593,7 +584,7 @@ impl Qwen4ExecView<'_> {
         let h = sh.hidden_size as usize;
         let hyper_bytes = (sh.hyper_dim as usize) * 2;
         let mut inj_done = inj_already_done;
-        let hyper_slice = DevicePtr::from_buf_offset(&sc.d_hyper, sp_row_start * hyper_bytes);
+        let hyper_slice = self.hyper().as_const().byte_add(sp_row_start * hyper_bytes);
         if !norm_already_done {
             inj_done |= self.run_hc_norm_step(
                 hc,
@@ -609,13 +600,13 @@ impl Qwen4ExecView<'_> {
         }
         if let (Some(peer), Some(w_up)) = (hc_peer, self.fp16_up_ptr(hc, true)) {
             let out_hidden = if write_to_d_hidden {
-                sc.d_hidden.as_mut_ptr()
+                self.hidden().as_mut_ptr()
             } else {
                 std::ptr::null_mut()
             };
             return peer.up_mix_allgather(
                 &OnecatHcPeerUpMixDesc {
-                    x_normed: sc.d_hc_normed.as_ptr(),
+                    x_normed: self.hc_normed().as_ptr(),
                     lora: sc.d_hc_lora.as_ptr(),
                     w_up: w_up.as_ptr(),
                     out_hidden,
@@ -630,7 +621,7 @@ impl Qwen4ExecView<'_> {
             ops_hc::hc_up_mix(
                 DevicePtr::from_buf(&sc.d_hc_lora),
                 w_up,
-                DevicePtr::from_buf(&sc.d_hc_normed),
+                self.hc_normed().as_const(),
                 DeviceMutPtr::from_buf(&sc.d_hc_gate_logits),
                 sp_my_rows,
                 stream,
@@ -638,18 +629,18 @@ impl Qwen4ExecView<'_> {
             ops_comm::all_gather(
                 comm,
                 DevicePtr::from_buf(&sc.d_hc_gate_logits),
-                DeviceMutPtr::from_buf(&sc.d_hidden),
+                self.hidden(),
                 sp_lt * h,
                 OnecatDtype::ONECAT_DTYPE_FP16,
                 stream,
             )?;
-            return Ok(DevicePtr::from_buf(&sc.d_hidden));
+            return Ok(self.hidden().as_const());
         }
         let hidden_off = sp_row_start * h * 2;
         self.run_hc_up_epilogue(
             sess,
             hc,
-            DeviceMutPtr::from_buf_offset(&sc.d_hidden, hidden_off),
+            self.hidden().byte_add(hidden_off),
             sp_my_rows,
             ws_ptr,
             ws_bytes,
@@ -657,13 +648,13 @@ impl Qwen4ExecView<'_> {
         )?;
         ops_comm::all_gather(
             comm,
-            DevicePtr::from_buf_offset(&sc.d_hidden, hidden_off),
-            DeviceMutPtr::from_buf(&sc.d_hidden),
+            self.hidden().as_const().byte_add(hidden_off),
+            self.hidden(),
             sp_lt * h,
             OnecatDtype::ONECAT_DTYPE_FP16,
             stream,
         )?;
-        Ok(DevicePtr::from_buf(&sc.d_hidden))
+        Ok(self.hidden().as_const())
     }
 
     /// TP4 Sequence-Parallel ReduceScatter/AllReduce + local-slice HC combine (+ fused RMSNorm + inject).
@@ -682,16 +673,15 @@ impl Qwen4ExecView<'_> {
         stream: OnecatStream,
     ) -> Result<(bool, bool)> {
         let sh = self.shared;
-        let sc = self.scratch;
         let h = sh.hidden_size as usize;
         let hyper_off = sp_row_start * (sh.hyper_dim as usize) * 2;
-        let hyper_in = DevicePtr::from_buf_offset(&sc.d_hyper, hyper_off);
-        let hyper_out = DeviceMutPtr::from_buf_offset(&sc.d_hyper, hyper_off);
+        let hyper_in = self.hyper().as_const().byte_add(hyper_off);
+        let hyper_out = self.hyper().byte_add(hyper_off);
         if let Some(peer) = hc_peer {
             let (norm_w, out_normed, per_branch_weight, norm_done) = match next_hc {
                 Some(nhc) => (
                     nhc.hc_norm.as_ptr(),
-                    sc.d_hc_normed.as_mut_ptr(),
+                    self.hc_normed().as_mut_ptr(),
                     nhc.per_branch_norm,
                     true,
                 ),
@@ -699,7 +689,7 @@ impl Qwen4ExecView<'_> {
             };
             let (next_w_inj, out_next_inj, inj_done) =
                 match next_hc.and_then(|nhc| self.fp16_inject_ptr(nhc)) {
-                    Some(w) => (w.as_ptr(), sc.d_hc_inj.as_mut_ptr(), true),
+                    Some(w) => (w.as_ptr(), self.hc_inj().as_mut_ptr(), true),
                     None => (std::ptr::null(), std::ptr::null_mut(), false),
                 };
             peer.reduce_combine_norm(
@@ -711,7 +701,7 @@ impl Qwen4ExecView<'_> {
                     },
                     second: std::ptr::null(),
                     x_residual: hyper_in.as_ptr(),
-                    inj_logits: sc.d_hc_inj.as_ptr(),
+                    inj_logits: self.hc_inj().as_ptr(),
                     norm_w,
                     next_w_inj,
                     out_hyper: hyper_out.as_mut_ptr(),
@@ -732,12 +722,12 @@ impl Qwen4ExecView<'_> {
         ops_comm::all_reduce(
             comm,
             src_ptr,
-            DeviceMutPtr::from_buf(&sc.d_hidden),
+            self.hidden(),
             (num_tokens as usize) * h,
             OnecatDtype::ONECAT_DTYPE_FP16,
             stream,
         )?;
-        let blk_slice = DevicePtr::from_buf_offset(&sc.d_hidden, sp_row_start * h * 2);
+        let blk_slice = self.hidden().as_const().byte_add(sp_row_start * h * 2);
         self.run_hc_combine_step(
             hyper_in, hyper_out, blk_slice, next_hc, sp_my_rows, true, stream,
         )
@@ -751,13 +741,12 @@ impl Qwen4ExecView<'_> {
         stream: OnecatStream,
     ) -> Result<()> {
         let sh = self.shared;
-        let sc = self.scratch;
         if sh.tp_size > 1 {
             ops_comm::all_reduce_rms_norm_fp16(
                 require_comm(comm, "all_reduce_add_rms_norm")?,
                 &OnecatCommRmsNormDesc {
-                    hidden_inout: sc.d_hidden.as_mut_ptr(),
-                    residual_inout: sc.d_residual.as_mut_ptr(),
+                    hidden_inout: self.hidden().as_mut_ptr(),
+                    residual_inout: self.residual().as_mut_ptr(),
                     norm_weight: norm_weight.as_ptr(),
                     num_tokens,
                     hidden_size: sh.hidden_size,
@@ -770,8 +759,8 @@ impl Qwen4ExecView<'_> {
         } else {
             ops_hc::fused_add_rms_norm_fp16(
                 &OnecatRmsNormDesc {
-                    hidden_inout: sc.d_hidden.as_mut_ptr(),
-                    residual_inout: sc.d_residual.as_mut_ptr(),
+                    hidden_inout: self.hidden().as_mut_ptr(),
+                    residual_inout: self.residual().as_mut_ptr(),
                     weight: norm_weight.as_ptr(),
                     num_tokens,
                     hidden_size: sh.hidden_size,

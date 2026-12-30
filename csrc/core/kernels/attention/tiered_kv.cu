@@ -419,7 +419,8 @@ __global__ __launch_bounds__(256, 4) void tiered_kv_prepare_writes_map_kernel(
   const int32_t pb = vb >> dcp_shift;
   const int32_t hs = (pb < d.host_pages) ? d.pb_to_slot[pb] : -1;
   const uint64_t gen = d.generations[vb];
-  if (hs >= 0 && hs < d.hot_capacity && d.hot_owners[hs] == pb &&
+  const HotPartition part = get_partition(d);
+  if (hs >= part.begin && hs < part.end && d.hot_owners[hs] == pb &&
       gen != 0ULL && d.hot_tags[hs] == gen) {
     w.phys_write_slots[r] = hs * d.block_size + off;
   } else {
@@ -650,7 +651,8 @@ __device__ __forceinline__ int32_t remap_virtual_block(
   const int32_t pb = vb >> dcp_shift;
   const int32_t hs = (pb < d.host_pages) ? d.pb_to_slot[pb] : -1;
   const uint64_t gen = d.generations[vb];
-  if (hs >= 0 && hs < d.hot_capacity && d.hot_owners[hs] == pb &&
+  const HotPartition part = get_partition(d);
+  if (hs >= part.begin && hs < part.end && d.hot_owners[hs] == pb &&
       gen != 0ULL && d.hot_tags[hs] == gen) {
     return (hs << dcp_shift) | d.dcp_rank;
   }
@@ -869,7 +871,7 @@ __global__ __launch_bounds__(256, 2) void tiered_kv_prepare_writes_fused_kernel(
                              : -1;
       const uint64_t gen =
           (my_vb >= 0 && my_vb < d.virtual_host_dummy) ? d.generations[my_vb] : 0ULL;
-      const bool valid = hs >= 0 && hs < d.hot_capacity &&
+      const bool valid = hs >= part.begin && hs < part.end &&
                          d.hot_owners[hs] == my_pb && gen != 0ULL &&
                          d.hot_tags[hs] == gen;
       w.phys_write_slots[r] =
@@ -1222,6 +1224,7 @@ bool validate_layer_desc(const OnecatTieredKvLayerDesc* d) {
       (d->data_bytes_per_page % d->block_size) != 0 ||
       ((d->data_bytes_per_page / d->block_size) % 16) != 0 ||
       d->scale_bytes_per_page < 0 || (d->scale_bytes_per_page % 16) != 0 ||
+      (d->scale_bytes_per_page / sizeof(float)) % d->block_size != 0 ||
       d->dcp_size <= 0 || (d->dcp_size & (d->dcp_size - 1)) != 0 ||
       d->dcp_rank < 0 || d->dcp_rank >= d->dcp_size) {
     onecat::detail::set_last_error(

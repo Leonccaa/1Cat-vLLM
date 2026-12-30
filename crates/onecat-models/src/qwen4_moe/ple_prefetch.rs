@@ -13,6 +13,7 @@ use std::time::{Duration, Instant};
 
 use onecat_ops::mem as ops_mem;
 use onecat_ops::mem::{MmapReadOnly, decode_fp8_row_lut, prefetch_t0};
+use onecat_weights::{SourceDtype, dequant_to_f16};
 use tracing::info;
 
 use super::ple_lock::lock_table_early;
@@ -173,8 +174,14 @@ impl Drop for InflightJobGuard {
     }
 }
 
+pub(super) struct PleRowDecoder {
+    pub(super) row_bytes: usize,
+    pub(super) ggml: Option<SourceDtype>,
+    pub(super) fp8_lut: [u16; 256],
+}
+
 #[inline(always)]
-pub(super) fn prefetch_ple_row(table: &[u8], off: usize, row_dim: usize) {
+fn prefetch_ple_row(table: &[u8], off: usize, row_dim: usize) {
     prefetch_t0(table, off);
     if row_dim > 64 {
         prefetch_t0(table, off + 64);
@@ -190,27 +197,29 @@ pub(super) fn decode_ple_rows_serial(
     table: &[u8],
     row_offs: &[usize],
     row_dim: usize,
-    fp8_lut: &[u16; 256],
+    decoder: &PleRowDecoder,
     h_buf: &mut [u16],
-) {
+) -> anyhow::Result<()> {
     let total_rows = row_offs.len();
     if total_rows == 0 || row_dim == 0 {
-        return;
+        return Ok(());
     }
     const PREFETCH_AHEAD: usize = 16;
     for &off in row_offs.iter().take(total_rows.min(PREFETCH_AHEAD)) {
-        prefetch_ple_row(table, off, row_dim);
+        prefetch_ple_row(table, off, decoder.row_bytes);
     }
     for (idx, &off) in row_offs.iter().enumerate() {
         if idx + PREFETCH_AHEAD < total_rows {
-            prefetch_ple_row(table, row_offs[idx + PREFETCH_AHEAD], row_dim);
+            prefetch_ple_row(table, row_offs[idx + PREFETCH_AHEAD], decoder.row_bytes);
         }
-        decode_fp8_row_lut(
-            &table[off..off + row_dim],
-            &mut h_buf[idx * row_dim..(idx + 1) * row_dim],
-            fp8_lut,
-        );
+        let src = &table[off..off + decoder.row_bytes];
+        let dst = &mut h_buf[idx * row_dim..(idx + 1) * row_dim];
+        match decoder.ggml {
+            Some(dtype) => dequant_to_f16(dtype, src, dst)?,
+            None => decode_fp8_row_lut(src, dst, &decoder.fp8_lut),
+        }
     }
+    Ok(())
 }
 
 /// Are the rows of `num_tokens` tokens worth several threads? Rows that may have to come from the disk
@@ -226,32 +235,38 @@ pub(super) fn decode_ple_rows_parallel(
     table: &[u8],
     row_offs: &[usize],
     row_dim: usize,
-    fp8_lut: &[u16; 256],
+    decoder: &PleRowDecoder,
     h_buf: &mut [u16],
-    _num_tokens: usize,
-) {
+) -> anyhow::Result<()> {
     let total_rows = row_offs.len();
     let workers = (total_rows / 64).min(8);
     if total_rows == 0 || row_dim == 0 || workers <= 1 {
-        decode_ple_rows_serial(table, row_offs, row_dim, fp8_lut, h_buf);
-        return;
+        return decode_ple_rows_serial(table, row_offs, row_dim, decoder, h_buf);
     }
     let chunk_rows = total_rows.div_ceil(workers);
     let chunk_elems = chunk_rows * row_dim;
-    thread::scope(|s| {
+    thread::scope(|s| -> anyhow::Result<()> {
         let mut iter = row_offs
             .chunks(chunk_rows)
             .zip(h_buf.chunks_mut(chunk_elems));
         let first = iter.next();
-        for (offs_chunk, dst_chunk) in iter {
-            s.spawn(move || {
-                decode_ple_rows_serial(table, offs_chunk, row_dim, fp8_lut, dst_chunk);
-            });
-        }
+        let handles: Vec<_> = iter
+            .map(|(offs_chunk, dst_chunk)| {
+                s.spawn(move || {
+                    decode_ple_rows_serial(table, offs_chunk, row_dim, decoder, dst_chunk)
+                })
+            })
+            .collect();
         if let Some((offs_chunk, dst_chunk)) = first {
-            decode_ple_rows_serial(table, offs_chunk, row_dim, fp8_lut, dst_chunk);
+            decode_ple_rows_serial(table, offs_chunk, row_dim, decoder, dst_chunk)?;
         }
-    });
+        for handle in handles {
+            handle
+                .join()
+                .map_err(|_| anyhow::anyhow!("PLE decode worker panicked"))??;
+        }
+        Ok(())
+    })
 }
 
 fn resolve_ple_bin_path(pack_dir: &Path) -> Option<PathBuf> {
@@ -266,7 +281,9 @@ fn resolve_ple_bin_path(pack_dir: &Path) -> Option<PathBuf> {
         }
         if let (Some(rows), Some(dim)) = (
             val.get("num_rows").and_then(|v| v.as_u64()),
-            val.get("row_dim").and_then(|v| v.as_u64()),
+            val.get("row_bytes")
+                .or_else(|| val.get("row_dim"))
+                .and_then(|v| v.as_u64()),
         ) && let Some(expected) = rows.checked_mul(dim)
             && file_meta.len() != expected
         {

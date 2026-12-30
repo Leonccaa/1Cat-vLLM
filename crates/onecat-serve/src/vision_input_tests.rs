@@ -103,11 +103,36 @@ async fn test_base64_png_decode_and_content_hash_isolation() {
     assert!(resp_text.contains(VISION_PLACEHOLDER) && resp_parts.len() == 1);
 
     let client = reqwest::Client::new();
-    let img_red = decode_image_part(&parts[0], &client).await.unwrap();
-    let img_resp = decode_image_part(&resp_parts[0], &client).await.unwrap();
-    let img_red_dup =
-        decode_image_data_url(&format!("data:image/png;base64,{red_b64}"), None).unwrap();
-    let img_blue = decode_image_part(&anth_part, &client).await.unwrap();
+    let img_red = decode_image_part_with_policy(
+        &parts[0],
+        &client,
+        &MediaSecurityPolicy::default(),
+        Transparency::OverWhite,
+    )
+    .await
+    .unwrap();
+    let img_resp = decode_image_part_with_policy(
+        &resp_parts[0],
+        &client,
+        &MediaSecurityPolicy::default(),
+        Transparency::OverWhite,
+    )
+    .await
+    .unwrap();
+    let img_red_dup = decode_image_data_url(
+        &format!("data:image/png;base64,{red_b64}"),
+        None,
+        Transparency::OverWhite,
+    )
+    .unwrap();
+    let img_blue = decode_image_part_with_policy(
+        &anth_part,
+        &client,
+        &MediaSecurityPolicy::default(),
+        Transparency::OverWhite,
+    )
+    .await
+    .unwrap();
     assert_eq!((img_red.width, img_red.height), (32, 32));
     assert_eq!(&img_red.data[0..3], &[220, 20, 20]);
     assert_eq!(&img_blue.data[0..3], &[20, 40, 220]);
@@ -249,9 +274,14 @@ async fn test_video_url_multiframe_expansion_bounds_and_3d_mrope() {
     let (text, parts) = extract_content_and_media(Some(&content));
     assert!(parts.len() == 1 && text.contains(VIDEO_PLACEHOLDER));
 
-    let decoded = decode_media_part(&parts[0], &reqwest::Client::new())
-        .await
-        .unwrap();
+    let decoded = decode_media_part_with_policy(
+        &parts[0],
+        &reqwest::Client::new(),
+        &MediaSecurityPolicy::default(),
+        Transparency::OverWhite,
+    )
+    .await
+    .unwrap();
     let prep = expand_media_prompt_with(
         &text,
         vec![decoded],
@@ -295,7 +325,7 @@ async fn test_bounded_async_decode_pool_concurrency() {
         handles.push(tokio::spawn(async move {
             run_bounded_blocking(move || {
                 p.fetch_max(a.fetch_add(1, Ordering::SeqCst) + 1, Ordering::SeqCst);
-                let img = decode_image_bytes(&png, None)?;
+                let img = decode_image_bytes(&png, None, Transparency::OverWhite)?;
                 a.fetch_sub(1, Ordering::SeqCst);
                 Ok(img)
             })
@@ -352,6 +382,7 @@ async fn test_unlimited_images_20_concurrent_and_deferred_base64_decode() {
         &client,
         &MediaSecurityPolicy::default(),
         MAX_REQUEST_DECODED_BYTES,
+        Transparency::OverWhite,
     )
     .await
     .unwrap();
@@ -394,88 +425,11 @@ async fn test_per_request_decoded_bytes_cap_rejects_excess_media() {
         &client,
         &MediaSecurityPolicy::default(),
         10_000, // 5 * 3072 = 15360 > 10_000
+        Transparency::OverWhite,
     )
     .await
     .unwrap_err();
     assert!(err.to_string().contains("per-request limit"));
-}
-
-#[tokio::test]
-async fn test_remote_fetch_blocks_redirects_and_aborts_oversized_chunked_stream() {
-    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let addr = listener.local_addr().unwrap();
-    let server = tokio::spawn(async move {
-        for _ in 0..2 {
-            let Ok((mut sock, _)) = listener.accept().await else {
-                break;
-            };
-            tokio::spawn(async move {
-                let mut req_buf = [0u8; 1024];
-                let n = tokio::io::AsyncReadExt::read(&mut sock, &mut req_buf)
-                    .await
-                    .unwrap_or(0);
-                let req_str = String::from_utf8_lossy(&req_buf[..n]);
-                if req_str.contains("/redirect") {
-                    let _ = sock
-                        .write_all(
-                            b"HTTP/1.1 302 Found\r\nLocation: http://169.254.169.254/latest\r\nContent-Length: 0\r\n\r\n",
-                        )
-                        .await;
-                } else {
-                    // Chunked response without Content-Length exceeding MAX_IMAGE_PAYLOAD_BYTES.
-                    let _ = sock
-                        .write_all(b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n")
-                        .await;
-                    let chunk = vec![b'A'; 1024 * 1024];
-                    let hdr = format!("{:x}\r\n", chunk.len());
-                    for _ in 0..35 {
-                        if sock.write_all(hdr.as_bytes()).await.is_err()
-                            || sock.write_all(&chunk).await.is_err()
-                            || sock.write_all(b"\r\n").await.is_err()
-                        {
-                            break;
-                        }
-                    }
-                    let _ = sock.write_all(b"0\r\n\r\n").await;
-                }
-            });
-        }
-    });
-
-    let no_redir_client = reqwest::Client::builder()
-        .redirect(reqwest::redirect::Policy::none())
-        .build()
-        .unwrap();
-    let allow_local = MediaSecurityPolicy {
-        allowed_local_dirs: Vec::new(),
-        allow_private_urls: true,
-    };
-
-    let redir_part = ImagePart {
-        url: Some(format!("http://{addr}/redirect")),
-        media_type: None,
-        decoded_bytes: None,
-        raw_bytes: None,
-        base64_data: None,
-    };
-    let err = decode_image_part_with_policy(&redir_part, &no_redir_client, &allow_local)
-        .await
-        .unwrap_err();
-    assert!(err.to_string().contains("redirect"));
-
-    let bomb_part = ImagePart {
-        url: Some(format!("http://{addr}/chunked-bomb")),
-        media_type: None,
-        decoded_bytes: None,
-        raw_bytes: None,
-        base64_data: None,
-    };
-    let err = decode_image_part_with_policy(&bomb_part, &no_redir_client, &allow_local)
-        .await
-        .unwrap_err();
-    assert!(err.to_string().contains("exceeds"));
-
-    server.abort();
 }
 
 fn encode_test_wav_pcm16_sine(sample_rate: u32, num_samples: usize, freq_hz: f64) -> Vec<u8> {
@@ -540,6 +494,7 @@ async fn test_input_audio_base64_wav_extraction_and_text_only_diagnostic() {
         &client,
         &MediaSecurityPolicy::default(),
         MAX_REQUEST_DECODED_BYTES,
+        Transparency::OverWhite,
     )
     .await
     .unwrap();
@@ -548,6 +503,7 @@ async fn test_input_audio_base64_wav_extraction_and_text_only_diagnostic() {
         &client,
         &MediaSecurityPolicy::default(),
         MAX_REQUEST_DECODED_BYTES,
+        Transparency::OverWhite,
     )
     .await
     .unwrap();
@@ -595,9 +551,14 @@ async fn test_audio_url_ssrf_rejection_and_oversized_wav_rejection() {
         let (text, media) = extract_content_and_media(Some(&val));
         assert!(text.contains(AUDIO_PLACEHOLDER));
         assert_eq!(media.len(), 1);
-        let err = decode_media_part_with_policy(&media[0], &client, &strict_policy)
-            .await
-            .unwrap_err();
+        let err = decode_media_part_with_policy(
+            &media[0],
+            &client,
+            &strict_policy,
+            Transparency::OverWhite,
+        )
+        .await
+        .unwrap_err();
         assert!(
             err.to_string().contains("blocked") || err.to_string().contains("disabled"),
             "expected SSRF/file rejection for {blocked_url}, got: {err}"
@@ -796,3 +757,6 @@ fn test_mistral5_pixtral_2d_grid_and_unlimited_images() {
     assert_eq!(prep20.vision_images.len(), 20);
     assert_eq!(prep20.prompt_tokens.len(), 40);
 }
+
+#[path = "remote_media_tests.rs"]
+mod remote_media;

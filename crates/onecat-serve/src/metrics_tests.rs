@@ -5,7 +5,7 @@
 use std::sync::Arc;
 use std::time::Duration;
 
-use onecat_engine::EngineStats;
+use onecat_engine::{EngineStats, MfuCounters};
 
 use super::*;
 
@@ -160,4 +160,33 @@ fn test_active_request_guard_records_outcome_exactly_once() {
     assert_eq!(metrics.requests_ok(), 1);
     assert_eq!(metrics.requests_err(), 2);
     assert_eq!(metrics.active_requests(), 0);
+}
+
+#[test]
+fn test_mfu_counter_family_follows_estimation_gate() {
+    // Disabled (default): the `vllm:estimated_*` family must not appear at all
+    // (the #1532 registration-gating lesson).
+    let out = render_prometheus(&EngineStats::default(), "test-model");
+    assert!(!out.contains("vllm:estimated_flops_per_gpu_total"));
+    assert!(!out.contains("vllm:estimated_read_bytes_per_gpu_total"));
+    assert!(!out.contains("vllm:estimated_write_bytes_per_gpu_total"));
+
+    // Enabled: cumulative counters render with the `model_name` label.
+    let stats = EngineStats {
+        mfu: Some(MfuCounters {
+            flops: 1_234_567,
+            read_bytes: 8_901_234,
+            write_bytes: 56_789,
+        }),
+        ..EngineStats::default()
+    };
+    let out = render_prometheus(&stats, "test-model");
+    assert!(out.contains("vllm:estimated_flops_per_gpu_total{model_name=\"test-model\"} 1234567"));
+    assert!(
+        out.contains("vllm:estimated_read_bytes_per_gpu_total{model_name=\"test-model\"} 8901234")
+    );
+    assert!(
+        out.contains("vllm:estimated_write_bytes_per_gpu_total{model_name=\"test-model\"} 56789")
+    );
+    assert!(out.contains("# TYPE vllm:estimated_flops_per_gpu_total counter"));
 }

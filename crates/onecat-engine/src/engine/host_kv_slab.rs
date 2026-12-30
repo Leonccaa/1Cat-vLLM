@@ -40,8 +40,15 @@ pub(super) fn hicache_per_rank_bytes(hicache_cpu_gb: f32, tp_size: usize) -> usi
 
 /// Spend the per-rank remainder on complete snapshots and KV. Only the KV
 /// share is pooled across ranks that store identical blocks.
-pub(super) fn hicache_limits(bytes: usize, state: usize, replicas: usize) -> (usize, usize) {
-    let slots = (bytes / 2).checked_div(state).unwrap_or(0);
+pub(super) fn hicache_limits(
+    bytes: usize,
+    state: usize,
+    replicas: usize,
+    state_tier: bool,
+) -> (usize, usize) {
+    // With a separate state tier, HiCache only needs room for its spills.
+    let reserved = bytes / if state_tier { 8 } else { 2 };
+    let slots = reserved.checked_div(state).unwrap_or(0);
     if state != 0 && slots == 0 {
         return (0, 0);
     }
@@ -160,6 +167,7 @@ impl SchedulerRebuildConfig {
             hicache_per_rank_bytes(self.hicache_cpu_gb, self.tp_size),
             gdn_host_bytes_per_slot,
             1,
+            false,
         );
         self.build_tiered(
             usable_kv_blocks,
@@ -172,6 +180,7 @@ impl SchedulerRebuildConfig {
             active_mtp_max_batch,
             kv_host_bytes_per_block,
             slots,
+            0,
         )
     }
 
@@ -188,6 +197,7 @@ impl SchedulerRebuildConfig {
         active_mtp_max_batch: usize,
         kv_host_bytes_per_block: usize,
         hicache_snapshot_slots: usize,
+        l2_state_slots: usize,
     ) -> ContinuousScheduler {
         let allow_prefix_reuse = self.allow_prefix_reuse_base
             && prefix_state_restorable(self.has_gdn, num_gdn_prefix_slots);
@@ -220,7 +230,6 @@ impl SchedulerRebuildConfig {
                     pure_swa,
                 )
                 .with_tail_snapshots(self.model_family.snapshots_window_at_request_end())
-                .with_split_saves(self.model_family.max_rows_after_saved_state())
                 .with_sparse_checkpoint_policy(policy);
         }
         scheduler = scheduler.with_scheduler_policy_config(&self.scheduler_policy);
@@ -234,6 +243,7 @@ impl SchedulerRebuildConfig {
                 scheduler.set_hicache_max_gdn_snapshots(hicache_snapshot_slots);
             }
         }
+        scheduler = scheduler.with_l2_state_cache(l2_state_slots);
         if let Some(ref lane_plan) = self.prefill_lane {
             scheduler = scheduler.with_prefill_lane(lane_plan.clone());
         }
@@ -399,6 +409,7 @@ impl RankHiCacheHost {
         model_cfg: &ModelConfig,
         runner: &mut dyn ModelRunner,
         shared_registry: Option<&SharedHostKvRegistry>,
+        state_tier: bool,
         stream: OnecatStream,
     ) -> Result<Option<Self>> {
         let gdn_slot_bytes = runner.gdn_host_bytes_per_slot();
@@ -419,8 +430,12 @@ impl RankHiCacheHost {
         } else {
             plan.host_kv.kv_replica_group_size.max(1)
         };
-        let (kv_budget, max_gdn_host_bufs) =
-            hicache_limits(per_rank_bytes, gdn_slot_bytes, replica_group_size);
+        let (kv_budget, max_gdn_host_bufs) = hicache_limits(
+            per_rank_bytes,
+            gdn_slot_bytes,
+            replica_group_size,
+            state_tier,
+        );
         if kv_block_bytes == 0 || kv_budget < kv_block_bytes {
             return Ok(None);
         }
@@ -486,8 +501,8 @@ impl RankHiCacheHost {
         }))
     }
 
-    fn recycle_gdn_buf(&mut self, slot: usize) {
-        if let Some(old) = self.gdn_bufs.remove(&slot)
+    fn recycle_gdn_buf(&mut self, l2_slot_id: usize) {
+        if let Some(old) = self.gdn_bufs.remove(&l2_slot_id)
             && self.gdn_free_bufs.len() < MAX_RECYCLED_GDN_HOST_BUFS
         {
             self.gdn_free_bufs.push(old);
@@ -502,6 +517,8 @@ impl RankHiCacheHost {
         }
     }
 
+    /// Which state leaves when they become too many is the scheduler's choice alone (it sends a drop):
+    /// a rank that chose for itself could take one that the same step restores.
     fn alloc_or_reuse_gdn_buf(&mut self, l2_slot_id: usize) -> Result<&mut HostSlotBuf> {
         if !self.gdn_bufs.contains_key(&l2_slot_id) {
             // The scheduler owns eviction and knows which snapshots are pinned.
@@ -708,5 +725,20 @@ mod tests {
         registry.register_capacity(49_324, 60_000, 13);
         assert_eq!(registry.rank_limits(49_904, 60_000), (49_324, 60_000, 13));
         assert_eq!(registry.rank_limits(49_324, 60_000), (49_324, 60_000, 13));
+    }
+
+    #[test]
+    fn hicache_gives_text_all_that_its_state_snapshots_cannot_take() {
+        // Mistral 5 Nano with FP8 KV, `--hicache-gb 64`: 17 GB per rank, half of it for the state
+        // tier.
+        let (kv, state) = (102_528usize, 7_102_464usize);
+        let budget = 17_179_869_184usize - 1209 * state;
+        for (state_tier, blocks, snapshots) in [(true, 73_350, 151), (false, 41_970, 604)] {
+            let (text, cap) = hicache_limits(budget, state, 1, state_tier);
+            assert_eq!(text / kv, blocks);
+            assert_eq!(cap, snapshots);
+            assert!(text + cap * state <= budget);
+        }
+        assert_eq!(hicache_limits(budget, 0, 1, false), (budget, 0));
     }
 }

@@ -25,9 +25,8 @@ impl Qwen4ExecView<'_> {
         stream: OnecatStream,
     ) -> Result<()> {
         let c = self.shared.hyper_dim;
-        let at = |buf: &DeviceBuffer, first: i32| {
-            DeviceMutPtr::from_buf_offset(buf, (first * c) as usize * 2).as_mut_ptr()
-        };
+        let at =
+            |rows: DeviceMutPtr, first: i32| rows.byte_add((first * c) as usize * 2).as_mut_ptr();
         SplitSave::run(
             self.split.as_ref(),
             num_tokens,
@@ -35,14 +34,14 @@ impl Qwen4ExecView<'_> {
             |first, rows, starts| {
                 ops_hc::ngram_embed_dilated_conv_add_fp16(
                     &OnecatNgramDilatedConvDesc {
-                        conv_in: at(&self.scratch.d_hc_normed, first),
-                        gated_value: at(gated, first),
+                        conv_in: at(self.hc_normed(), first),
+                        gated_value: at(DeviceMutPtr::from_buf(gated), first),
                         conv_weight: ple.conv_weight.as_ptr(),
                         conv_state: ple.conv_state.as_mut_ptr(),
                         state_slots: state_slots.as_typed_ptr::<i32>(),
                         out_state_slots: out_state_slots.as_typed_ptr::<i32>(),
                         query_start_loc: starts.as_typed_ptr::<i32>(),
-                        hyper_inout: at(&self.scratch.d_hyper, first),
+                        hyper_inout: at(self.hyper(), first),
                         num_seqs,
                         num_tokens: rows,
                         channels: c,

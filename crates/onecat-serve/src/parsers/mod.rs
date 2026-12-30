@@ -35,6 +35,7 @@ use onecat_engine::FinishReason;
 use crate::chat_template::mistral_chat::is_mistral_ident;
 use crate::chat_templates_deepseek::is_deepseek_v41_ident;
 
+pub(crate) use dsml::{DSML_V32_IMPLICIT_TOOL_OPENS, DSML_V41_IMPLICIT_TOOL_OPENS};
 pub(crate) use gemma4::find_gemma4_close_tag;
 pub(crate) use glm::has_glm_closed_call;
 pub(crate) use hermes::{find_hermes_close_tag, find_json_close_tag};
@@ -122,7 +123,7 @@ impl ParserFamily {
             "gemma" | "gemma4" => Some(Self::Gemma4),
             "mistral" | "mistral5" | "nemochonk" | "tekken" => Some(Self::Mistral5),
             "muse_glimmer" | "muse-glimmer" | "museglimmer" | "atem" => Some(Self::MuseGlimmer),
-            "glm" | "glm4" | "glm45" | "glm47" | "glm5" => Some(Self::Glm),
+            "glm" | "glm4" | "glm45" | "glm47" | "glm5" | "glm54" | "glm_loop" => Some(Self::Glm),
             "generic" | "default" => Some(Self::Generic),
             _ => None,
         }
@@ -247,7 +248,17 @@ impl OutputStreamParser {
         tool_schemas: Option<Arc<ToolParamSchemaIndex>>,
     ) -> Self {
         let reasoning = if parse_reasoning {
+            let extra_tool_ends = if parse_tools {
+                match family {
+                    ParserFamily::DeepSeekV41 => DSML_V41_IMPLICIT_TOOL_OPENS,
+                    ParserFamily::DeepSeekV32 => DSML_V32_IMPLICIT_TOOL_OPENS,
+                    _ => &[],
+                }
+            } else {
+                &[]
+            };
             ReasoningStreamParser::with_style(family.reasoning_style(), implicit_thinking)
+                .with_extra_tool_end_tags(extra_tool_ends)
         } else if matches!(family.reasoning_style(), ReasoningStyle::ThinkTag { .. }) {
             ReasoningStreamParser::new_disabled_strip_leading_close()
         } else if family.reasoning_style() == ReasoningStyle::MistralThink {

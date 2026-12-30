@@ -69,6 +69,8 @@ pub struct ServeOpsConfig {
     pub pd_prefill_peers: Vec<String>,
     /// Minimum prompt length (in tokens) to offload to remote Prefill in Decode mode (`0` = all).
     pub pd_min_prompt_tokens: usize,
+    /// Optional native GPU AudioTower + ASR/TTS bridge configuration for `/v1/realtime`.
+    pub audio_bridge: crate::realtime_audio::AudioBridgeConfig,
 }
 
 impl Default for ServeOpsConfig {
@@ -88,6 +90,7 @@ impl Default for ServeOpsConfig {
             media_policy: MediaSecurityPolicy::default(),
             pd_prefill_peers: Vec::new(),
             pd_min_prompt_tokens: 0,
+            audio_bridge: crate::realtime_audio::AudioBridgeConfig::default(),
         }
     }
 }
@@ -371,6 +374,8 @@ fn is_inference_path(path: &str) -> bool {
             | "/v1/messages"
             | "/v1/messages/count_tokens"
             | "/tokenize"
+            | "/v1/realtime"
+            | "/api-ws/v1/realtime"
     )
 }
 
@@ -409,7 +414,7 @@ pub fn validate_api_key_headers(headers: &axum::http::HeaderMap, expected: &str)
     {
         return true;
     }
-    false
+    crate::realtime_types::validate_ws_protocol_api_key(headers, expected)
 }
 
 fn extract_or_generate_request_id(headers: &axum::http::HeaderMap) -> String {
@@ -729,7 +734,10 @@ async fn ops_guard_middleware(
         finish_span(active_span, status);
         None
     };
-    let resp = attach_response_guards(resp, inflight_guard, span_guard, force_rx);
+    let resp = match status {
+        101 => resp,
+        _ => attach_response_guards(resp, inflight_guard, span_guard, force_rx),
+    };
 
     info!(
         request_id = %req_id,

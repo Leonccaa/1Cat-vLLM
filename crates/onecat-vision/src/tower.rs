@@ -8,22 +8,24 @@
 //   MLP-fc2) -> PostLayerNorm -> SpatialMerge -> Projector -> ScatterEmbed
 
 use anyhow::{Context, Result, bail};
+use onecat_ops::comm as ops_comm;
 use onecat_ops::mem as ops_mem;
 use onecat_ops::norm_hc as ops_norm;
 use onecat_ops::tensor as ops_tensor;
 use onecat_ops::vision as ops_vision;
 use onecat_ops::{
-    DeviceMutPtr, DevicePtr, OnecatRmsNormDesc, OnecatSplit4WayDesc, OnecatStream,
-    OnecatVisionLayerNormDesc, OnecatVisionPatchifyDesc, OnecatVisionRope2dDesc,
+    Comm, DeviceMutPtr, DevicePtr, OnecatDtype, OnecatRmsNormDesc, OnecatSplit4WayDesc,
+    OnecatStream, OnecatVisionLayerNormDesc, OnecatVisionPatchifyDesc, OnecatVisionRope2dDesc,
     OnecatVisionSdpaDesc, OnecatVisionSpatialMergeDesc, Session,
 };
 
-use crate::load::interpolate_pos_embed_fp16;
+use crate::load::interpolate_pos_embed_rows_fp16;
 use crate::preprocess::{
     MediaStepItem, PreparedVisionBatch, RgbImage, prepare_media_step_batch,
     prepare_step_vision_batch, prepare_video_batch, prepare_vision_batch,
 };
 
+use crate::tower_split::{PatchShare, split_group};
 pub use crate::tower_types::{
     VisionBlockWeights, VisionLayerNormWeights, VisionLinear, VisionMlpWeights, VisionTowerConfig,
     VisionTowerWeights, VisionWorkspace,
@@ -168,11 +170,26 @@ impl VisionTower {
         prepare_media_step_batch(items, &self.config.preprocess_config())
     }
 
+    /// Whether any ViT block uses a gated SwiGLU MLP (which requires extra `d_mlp_aux`/`d_mlp_gate_up`
+    /// scratch buffers beyond standard GELU).
+    #[inline]
+    pub fn is_gated_mlp(&self) -> bool {
+        self.weights
+            .blocks
+            .iter()
+            .any(|b| matches!(b.mlp, VisionMlpWeights::SwiGlu { .. }))
+    }
+
     /// Runs the full Vision Tower on a prepared multi-image batch and returns a `DevicePtr`
     /// to projected FP16 embeddings `[total_merged_tokens, text_hidden_size]`.
+    ///
+    /// With `comm`, its ranks share the patches of a batch that is large enough (`tower_split`).
+    /// They must then all call this with the same batch, and none may allocate device memory
+    /// meanwhile: grow the workspace first (`ensure_batch_capacity`).
     pub fn encode_prepared(
         &self,
         sess: &Session,
+        comm: Option<&Comm>,
         ws: &mut VisionWorkspace,
         batch: &PreparedVisionBatch,
         stream: OnecatStream,
@@ -187,20 +204,23 @@ impl VisionTower {
                 self.config.patch_dim()
             );
         }
-        ws.ensure_capacity(sess, &self.config, batch.total_patches, batch.num_images)?;
-        if self
-            .weights
-            .blocks
-            .iter()
-            .any(|b| matches!(b.mlp, VisionMlpWeights::SwiGlu { .. }))
-        {
-            ws.ensure_gated_mlp_capacity(sess, &self.config, batch.total_patches)?;
-        }
+        self.ensure_batch_capacity(sess, ws, batch.total_patches, batch.num_images, stream)?;
+        let group = split_group(&self.config, batch, comm);
+        let share = match group {
+            Some(c) => PatchShare::of(
+                batch.total_patches,
+                c.rank().max(0) as usize,
+                c.world_size().max(1) as usize,
+            ),
+            None => PatchShare::whole(batch.total_patches),
+        };
+        let own = share.first..share.first + share.rows;
 
+        let half_dim = self.config.head_dim / 2;
         // 1. Async H2D upload of packed RGB pixels, varlen boundaries, grids, 2D RoPE, and pos_embed.
         ops_mem::memcpy_h2d_slice_async(
             DeviceMutPtr::from_buf(&ws.d_rgb_u8),
-            &batch.packed_rgb_u8,
+            &batch.packed_rgb_u8[own.start * batch.patch_dim..own.end * batch.patch_dim],
             stream,
         )?;
         ops_mem::memcpy_h2d_slice_async(
@@ -217,22 +237,23 @@ impl VisionTower {
         }
         ops_mem::memcpy_h2d_slice_async(
             DeviceMutPtr::from_buf(&ws.d_rope_cos),
-            &batch.rope_cos,
+            &batch.rope_cos[own.start * half_dim..own.end * half_dim],
             stream,
         )?;
         ops_mem::memcpy_h2d_slice_async(
             DeviceMutPtr::from_buf(&ws.d_rope_sin),
-            &batch.rope_sin,
+            &batch.rope_sin[own.start * half_dim..own.end * half_dim],
             stream,
         )?;
 
         let mut pos_embed_pending = false;
         if let Some(ref pe) = self.weights.pos_embed {
-            let pos_f16 = interpolate_pos_embed_fp16(
+            let pos_f16 = interpolate_pos_embed_rows_fp16(
                 pe,
                 &batch.grid_hw,
                 self.config.merge_size,
                 batch.merge_grouped,
+                own.clone(),
             )?;
             ops_mem::memcpy_h2d_slice_async(
                 DeviceMutPtr::from_buf(&ws.d_pos_embed),
@@ -243,8 +264,18 @@ impl VisionTower {
         }
 
         let total_patches = i32::try_from(batch.total_patches).context("total_patches > i32")?;
+        let own_first = share.first as i32;
+        let own_patches = share.rows as i32;
+        let own_offset = share.first * self.config.hidden_size;
+        let own_k = DeviceMutPtr::from_buf(&ws.d_k).elem_add::<u16>(own_offset);
+        let own_v = DeviceMutPtr::from_buf(&ws.d_v).elem_add::<u16>(own_offset);
         let num_images = i32::try_from(batch.num_images).context("num_images > i32")?;
-        let total_merged = i32::try_from(batch.total_merged_tokens).context("merged > i32")?;
+        let m2 = (self.config.merge_size * self.config.merge_size).max(1);
+        let own_merged = match group {
+            Some(_) => share.rows / m2,
+            None => batch.total_merged_tokens,
+        };
+        let total_merged = i32::try_from(own_merged).context("merged > i32")?;
         let hidden = self.config.hidden_size as i32;
         let num_heads = self.config.num_heads as i32;
         let head_dim = self.config.head_dim as i32;
@@ -256,7 +287,7 @@ impl VisionTower {
             &OnecatVisionPatchifyDesc {
                 src_rgb_u8: DevicePtr::from_buf(&ws.d_rgb_u8).as_typed_ptr::<u8>(),
                 dst_fp16: ws.d_patches_fp16.as_mut_ptr(),
-                num_patches: total_patches,
+                num_patches: own_patches,
                 patch_dim: batch.patch_dim as i32,
                 mean_r: self.config.image_mean[0],
                 mean_g: self.config.image_mean[1],
@@ -272,14 +303,14 @@ impl VisionTower {
             sess,
             DevicePtr::from_buf(&ws.d_patches_fp16),
             DeviceMutPtr::from_buf(&ws.d_hidden),
-            total_patches,
+            own_patches,
             0.0,
             stream,
         )?;
 
         // 3. N x Vision Transformer encoder blocks.
         //    Block 0 fuses `d_hidden = patch_embed + pos_embed` directly into `norm1`!
-        let mlp_numel = (batch.total_patches * self.config.intermediate_size) as i64;
+        let mlp_numel = (share.rows * self.config.intermediate_size) as i64;
         let inter_i32 = self.config.intermediate_size as i32;
         for blk in &self.weights.blocks {
             let (res_in, res_out) = if pos_embed_pending {
@@ -297,7 +328,7 @@ impl VisionTower {
                 res_in,
                 DeviceMutPtr::from_buf(&ws.d_normed),
                 res_out,
-                total_patches,
+                own_patches,
                 hidden,
                 eps,
                 stream,
@@ -306,7 +337,7 @@ impl VisionTower {
                 sess,
                 DevicePtr::from_buf(&ws.d_normed),
                 DeviceMutPtr::from_buf(&ws.d_qkv),
-                total_patches,
+                own_patches,
                 0.0,
                 stream,
             )?;
@@ -314,10 +345,10 @@ impl VisionTower {
                 &OnecatSplit4WayDesc {
                     src: ws.d_qkv.as_ptr(),
                     out0: ws.d_q.as_mut_ptr(),
-                    out1: ws.d_k.as_mut_ptr(),
-                    out2: ws.d_v.as_mut_ptr(),
+                    out1: own_k.as_mut_ptr(),
+                    out2: own_v.as_mut_ptr(),
                     out3: DeviceMutPtr::null().as_mut_ptr(),
-                    num_tokens: total_patches,
+                    num_tokens: own_patches,
                     d0: hidden,
                     d1: hidden,
                     d2: hidden,
@@ -328,36 +359,48 @@ impl VisionTower {
             ops_vision::rope_2d_fp16(
                 &OnecatVisionRope2dDesc {
                     q_inout: ws.d_q.as_mut_ptr(),
-                    k_inout: ws.d_k.as_mut_ptr(),
+                    k_inout: own_k.as_mut_ptr(),
                     rotary_pos_cos: DevicePtr::from_buf(&ws.d_rope_cos).as_typed_ptr::<f32>(),
                     rotary_pos_sin: DevicePtr::from_buf(&ws.d_rope_sin).as_typed_ptr::<f32>(),
-                    total_tokens: total_patches,
+                    total_tokens: own_patches,
                     num_heads,
                     head_dim,
                     neox_style: self.config.neox_rope,
                 },
                 stream,
             )?;
-            ops_vision::varlen_sdpa(
-                &OnecatVisionSdpaDesc {
-                    q: ws.d_q.as_ptr(),
-                    k: ws.d_k.as_ptr(),
-                    v: ws.d_v.as_ptr(),
-                    cu_seqlens: DevicePtr::from_buf(&ws.d_cu_seqlens).as_typed_ptr::<i32>(),
-                    output: ws.d_attn_out.as_mut_ptr(),
-                    total_tokens: total_patches,
-                    num_images,
-                    num_heads,
-                    head_dim,
-                    softmax_scale: scale,
-                },
-                stream,
-            )?;
+            let sdpa = OnecatVisionSdpaDesc {
+                q: ws.d_q.as_ptr(),
+                k: ws.d_k.as_ptr(),
+                v: ws.d_v.as_ptr(),
+                cu_seqlens: DevicePtr::from_buf(&ws.d_cu_seqlens).as_typed_ptr::<i32>(),
+                output: ws.d_attn_out.as_mut_ptr(),
+                total_tokens: total_patches,
+                num_images,
+                num_heads,
+                head_dim,
+                softmax_scale: scale,
+            };
+            if let Some(c) = group {
+                for (own, all) in [(own_k, &ws.d_k), (own_v, &ws.d_v)] {
+                    ops_comm::all_gather(
+                        c,
+                        own.as_const(),
+                        DeviceMutPtr::from_buf(all),
+                        share.stride * self.config.hidden_size,
+                        OnecatDtype::ONECAT_DTYPE_FP16,
+                        stream,
+                    )?;
+                }
+                ops_vision::varlen_sdpa_rows_fp16(&sdpa, own_first, own_patches, stream)?;
+            } else {
+                ops_vision::varlen_sdpa(&sdpa, stream)?;
+            }
             blk.out_proj.forward(
                 sess,
                 DevicePtr::from_buf(&ws.d_attn_out),
                 DeviceMutPtr::from_buf(&ws.d_normed),
-                total_patches,
+                own_patches,
                 0.0,
                 stream,
             )?;
@@ -367,7 +410,7 @@ impl VisionTower {
                 Some(DevicePtr::from_buf(&ws.d_hidden)),
                 DeviceMutPtr::from_buf(&ws.d_attn_out),
                 Some(DeviceMutPtr::from_buf(&ws.d_hidden)),
-                total_patches,
+                own_patches,
                 hidden,
                 eps,
                 stream,
@@ -378,7 +421,7 @@ impl VisionTower {
                         sess,
                         DevicePtr::from_buf(&ws.d_attn_out),
                         DeviceMutPtr::from_buf(&ws.d_mlp_mid),
-                        total_patches,
+                        own_patches,
                         0.0,
                         stream,
                     )?;
@@ -392,7 +435,7 @@ impl VisionTower {
                         sess,
                         DevicePtr::from_buf(&ws.d_mlp_mid),
                         DeviceMutPtr::from_buf(&ws.d_hidden),
-                        total_patches,
+                        own_patches,
                         1.0,
                         stream,
                     )?;
@@ -406,7 +449,7 @@ impl VisionTower {
                         sess,
                         DevicePtr::from_buf(&ws.d_attn_out),
                         DeviceMutPtr::from_buf(&ws.d_mlp_mid),
-                        total_patches,
+                        own_patches,
                         0.0,
                         stream,
                     )?;
@@ -414,7 +457,7 @@ impl VisionTower {
                         sess,
                         DevicePtr::from_buf(&ws.d_attn_out),
                         DeviceMutPtr::from_buf(&ws.d_mlp_aux),
-                        total_patches,
+                        own_patches,
                         0.0,
                         stream,
                     )?;
@@ -422,7 +465,7 @@ impl VisionTower {
                         DevicePtr::from_buf(&ws.d_mlp_mid),
                         DevicePtr::from_buf(&ws.d_mlp_aux),
                         DeviceMutPtr::from_buf(&ws.d_mlp_gate_up),
-                        total_patches,
+                        own_patches,
                         inter_i32,
                         inter_i32,
                         stream,
@@ -430,7 +473,7 @@ impl VisionTower {
                     ops_norm::silu_and_mul_fp16(
                         DevicePtr::from_buf(&ws.d_mlp_gate_up),
                         DeviceMutPtr::from_buf(&ws.d_mlp_mid),
-                        total_patches,
+                        own_patches,
                         inter_i32,
                         0.0,
                         stream,
@@ -439,7 +482,7 @@ impl VisionTower {
                         sess,
                         DevicePtr::from_buf(&ws.d_mlp_mid),
                         DeviceMutPtr::from_buf(&ws.d_hidden),
-                        total_patches,
+                        own_patches,
                         1.0,
                         stream,
                     )?;
@@ -461,7 +504,7 @@ impl VisionTower {
                 res_in,
                 DeviceMutPtr::from_buf(&ws.d_normed),
                 None,
-                total_patches,
+                own_patches,
                 hidden,
                 eps,
                 stream,
@@ -485,7 +528,7 @@ impl VisionTower {
                 grid_hw: DevicePtr::from_opt(grid_hw_opt).as_typed_ptr::<i32>(),
                 cu_seqlens: DevicePtr::from_opt(cu_opt).as_typed_ptr::<i32>(),
                 num_images,
-                num_patches: total_patches,
+                num_patches: own_patches,
                 hidden_size: hidden,
                 merge_size: self.config.merge_size as i32,
             },
@@ -499,22 +542,50 @@ impl VisionTower {
             0.0,
             stream,
         )?;
-        let proj_numel = (batch.total_merged_tokens * self.config.projector_hidden_size) as i64;
+        let proj_numel = (own_merged * self.config.projector_hidden_size) as i64;
         ops_vision::gelu_fp16(
             DevicePtr::from_buf(&ws.d_proj_mid),
             DeviceMutPtr::from_buf(&ws.d_proj_mid),
             proj_numel,
             stream,
         )?;
+        let embeds = DeviceMutPtr::from_buf(&ws.d_vision_embeds);
+        let own_embeds = embeds.elem_add::<u16>(share.first / m2 * self.config.text_hidden_size);
         self.weights.projector_fc2.forward(
             sess,
             DevicePtr::from_buf(&ws.d_proj_mid),
-            DeviceMutPtr::from_buf(&ws.d_vision_embeds),
+            own_embeds,
             total_merged,
             0.0,
             stream,
         )?;
+        if let Some(c) = group {
+            ops_comm::all_gather(
+                c,
+                own_embeds.as_const(),
+                embeds,
+                share.stride / m2 * self.config.text_hidden_size,
+                OnecatDtype::ONECAT_DTYPE_FP16,
+                stream,
+            )?;
+        }
         Ok(ws.vision_embeds_ptr())
+    }
+
+    /// Grows `ws` to hold a batch, so that `encode_prepared` allocates nothing for it.
+    pub fn ensure_batch_capacity(
+        &self,
+        sess: &Session,
+        ws: &mut VisionWorkspace,
+        patches: usize,
+        images: usize,
+        stream: OnecatStream,
+    ) -> Result<()> {
+        ws.ensure_capacity_on_stream(sess, &self.config, patches, images, stream)?;
+        if self.is_gated_mlp() {
+            ws.ensure_gated_mlp_capacity_on_stream(sess, &self.config, patches, stream)?;
+        }
+        Ok(())
     }
 
     /// Preprocesses raw RGB images on host and encodes them on GPU in one call.
@@ -526,7 +597,7 @@ impl VisionTower {
         stream: OnecatStream,
     ) -> Result<(DevicePtr, PreparedVisionBatch)> {
         let batch = prepare_vision_batch(images, &self.config.preprocess_config())?;
-        let ptr = self.encode_prepared(sess, ws, &batch, stream)?;
+        let ptr = self.encode_prepared(sess, None, ws, &batch, stream)?;
         Ok((ptr, batch))
     }
 
@@ -550,7 +621,7 @@ impl VisionTower {
         if batch.total_merged_tokens == 0 {
             return Ok(0);
         }
-        let vis_embeds = self.encode_prepared(sess, ws, batch, stream)?;
+        let vis_embeds = self.encode_prepared(sess, None, ws, batch, stream)?;
         ops_mem::memcpy_h2d_slice_async(
             DeviceMutPtr::from_buf(&ws.d_vision_positions),
             target.vision_positions,
@@ -695,7 +766,7 @@ mod tests {
         cfg.validate().unwrap();
         assert_eq!((cfg.patch_dim(), cfg.merged_dim()), (1536, 4608));
         let est = VisionWorkspace::estimated_vram_bytes(&cfg, 2304, 4);
-        assert_eq!(est, 100_714_804);
+        assert_eq!(est, 102_549_812);
 
         let mut bad = cfg.clone();
         bad.head_dim = 64;

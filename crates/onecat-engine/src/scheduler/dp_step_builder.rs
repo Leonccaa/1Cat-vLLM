@@ -2,13 +2,15 @@
 // Copyright (c) 2025-2026 1CatAI and contributors
 // 1CatRT V2 — Lockstep DPxEP Prefill Wave Builder, Decode Step Builder & Live Skew Rebalance.
 
+use onecat_kv::PrefixKey;
 use onecat_ops::{
     CompiledDpBatch, CompiledKvTransfer, CompiledStepRequest, OnecatCompiledStepKind,
     OnecatDpSeqDesc, OnecatKvTransferKind,
 };
 
 use super::dp_coordinator::{DpLockstepScheduler, PlannedLockstepStep};
-use super::dp_policy::should_live_rebalance;
+use super::dp_policy::{should_live_rebalance, vision_salted_prefix_tokens};
+use super::dp_tiering::PREFILL_INWAVE_ANCHOR_MAX_TAIL;
 
 impl DpLockstepScheduler {
     pub(super) fn build_prefill_wave(
@@ -37,6 +39,47 @@ impl DpLockstepScheduler {
             })
             .collect();
         candidates.sort_unstable();
+        // Keep heavy long-context prefill waves strictly separated from light warm waves on multi-DP:
+        // - >=2 DPs holding heavy prompts: run a pure symmetric Dual-DP heavy wave (never let a tiny
+        //   rider eat a DP's budget and strand the peer DP's heavy chunk).
+        // - Exactly 1 DP holding a solo heavy prompt + light requests present: never piggyback light
+        //   riders onto the solo heavy (which breaks context-parallel 2x chunking, idles peer DP cards,
+        //   and invalidates CP prefix continuation). Run pure solo CP when mid-burst, or drain all
+        //   light requests together in one fast pure-light wave first.
+        if dp_size > 1 && candidates.len() > 1 {
+            let heavy_thresh = (self.cfg.prefill_chunk_per_dp / 2).max(4_096);
+            let mut heavy_dp_mask = 0u32;
+            let mut heavy_cnt = 0usize;
+            let mut solo_heavy_id = 0u64;
+            let mut solo_heavy_started = false;
+            for &(rem, id) in &candidates {
+                if rem >= heavy_thresh
+                    && let Some(seq) = self.active.get(&id)
+                {
+                    heavy_dp_mask |= 1u32 << seq.dp_rank.min(31);
+                    heavy_cnt += 1;
+                    solo_heavy_id = id;
+                    solo_heavy_started = seq.prompt_processed > 0;
+                }
+            }
+            let heavy_dps = heavy_dp_mask.count_ones();
+            if heavy_dps >= 2 {
+                candidates.retain(|&(rem, _)| rem >= heavy_thresh);
+            } else if heavy_dps == 1 {
+                let has_light = candidates.iter().any(|&(rem, _)| rem < heavy_thresh);
+                if has_light {
+                    let prefill_cap = self.cfg.sota.max_consec_prefill_with_decoders.max(1);
+                    if heavy_cnt == 1
+                        && solo_heavy_started
+                        && self.consec_prefill_steps <= prefill_cap
+                    {
+                        candidates.retain(|&(_, id)| id == solo_heavy_id);
+                    } else {
+                        candidates.retain(|&(rem, _)| rem < heavy_thresh);
+                    }
+                }
+            }
+        }
         let solo_cp_mult = if candidates.len() == 1 && dp_size > 1 {
             dp_size
         } else {
@@ -44,37 +87,94 @@ impl DpLockstepScheduler {
         };
 
         for (_, seq_id) in candidates {
-            let Some(seq) = self.active.get_mut(&seq_id) else {
-                continue;
+            let (dp, start, total) = match self.active.get(&seq_id) {
+                Some(seq) => (
+                    seq.dp_rank,
+                    seq.prompt_processed,
+                    seq.req.prompt_tokens.len(),
+                ),
+                None => continue,
             };
-            let dp = seq.dp_rank;
             if dp_budget[dp] == 0 {
                 continue;
             }
-            let start = seq.prompt_processed;
-            let total = seq.req.prompt_tokens.len();
             let eff_budget = dp_budget[dp].saturating_mul(solo_cp_mult);
-            let chunk = (total - start).min(eff_budget);
+            // Do not carve a ragged partial sliver out of a prompt (cold or warm) just to fill
+            // leftover wave budget when this DP already has work; wait for a clean full wave.
+            if !batches[dp].seqs.is_empty() && (total - start) > eff_budget {
+                continue;
+            }
+            let mut chunk = (total - start).min(eff_budget);
+            // Keep non-final chunk boundaries aligned (16 tokens when budget allows, else even)
+            // so multi-chunk prefill resumes cleanly for strided/compressed KV caches.
+            if start + chunk < total {
+                let align = if eff_budget >= 16 {
+                    16
+                } else if eff_budget >= 2 {
+                    2
+                } else {
+                    1
+                };
+                let aligned_end = ((start + chunk) / align) * align;
+                if aligned_end <= start {
+                    continue;
+                }
+                chunk = aligned_end - start;
+            }
             if chunk == 0 {
                 continue;
             }
+            // When a prompt crosses a new full-block boundary whose tail exceeds the sliding
+            // state ring headroom (`STATE_RING_ANCHOR_MAX_TAIL`), stop cleanly at the aligned
+            // block boundary so the state snapshot at `aligned` is captured 100% bit-exactly
+            // before processing the remaining tail tokens.
+            let bs = self.cfg.block_size.max(1);
+            let aligned = (total / bs) * bs;
+            let tail = total.saturating_sub(aligned);
+            if self.cfg.enable_prefix_cache
+                && start + chunk == total
+                && aligned > start
+                && (start == 0 || aligned.saturating_sub(start) >= bs.saturating_mul(2))
+                && aligned >= bs.saturating_mul(2)
+                && tail > PREFILL_INWAVE_ANCHOR_MAX_TAIL
+                && let Some(seq_ref) = self.active.get(&seq_id)
+            {
+                let salted = vision_salted_prefix_tokens(
+                    &seq_ref.req.prompt_tokens[..aligned],
+                    &seq_ref.req.vision_images,
+                    bs,
+                );
+                let key = PrefixKey::from_tokens(&salted, bs);
+                let tip_hash = key.block_hashes.last().copied().unwrap_or(0);
+                if tip_hash != 0 && !self.dp_anchors[dp].contains(tip_hash) {
+                    chunk = aligned - start;
+                }
+            }
             let mut tmp_slots = Vec::new();
-            if self.partitions[dp]
+            let mut alloc_ok = self.partitions[dp]
                 .kv_pool
                 .ensure_slots_into(seq_id, start, chunk, &mut tmp_slots)
-                .is_err()
-            {
+                .is_ok();
+            while !alloc_ok && self.preempt_dp_victim_except(dp, seq_id) {
+                tmp_slots.clear();
+                alloc_ok = self.partitions[dp]
+                    .kv_pool
+                    .ensure_slots_into(seq_id, start, chunk, &mut tmp_slots)
+                    .is_ok();
+            }
+            if !alloc_ok {
+                self.fail_dp_prefill_capacity(seq_id);
                 continue;
             }
-            let evicted = self.partitions[dp].kv_pool.take_evicted_hashes();
-            if !evicted.is_empty() {
-                self.prefix_dir.record_evicted(dp, &evicted);
-            }
+            self.drain_evicted_dp(dp);
             let pages = self.partitions[dp]
                 .kv_pool
                 .block_table(seq_id)
                 .map(<[i32]>::to_vec)
                 .unwrap_or_default();
+            let Some(seq) = self.active.get_mut(&seq_id) else {
+                continue;
+            };
 
             let b = &mut batches[dp];
             let token_offset = b.token_ids.len() as u32;
@@ -114,7 +214,11 @@ impl DpLockstepScheduler {
             b.seqs.push(OnecatDpSeqDesc {
                 seq_id,
                 seed: seq.req.sampling.seed,
-                media_handle: 0,
+                media_handle: if seq.req.vision_images.is_empty() {
+                    0
+                } else {
+                    seq_id
+                },
                 req_slot: seq.req_slot,
                 start_pos: start as i32,
                 token_offset,
@@ -256,6 +360,7 @@ impl DpLockstepScheduler {
             prefix_hash: 0,
             src_pages: src_pages[..n_pg].to_vec(),
             dst_pages: dst_pages[..n_pg].to_vec(),
+            pd_params: [0; 3],
         });
         self.steps_since_rebalance = 0;
         self.live_rebalances = self.live_rebalances.saturating_add(1);
@@ -269,6 +374,10 @@ impl DpLockstepScheduler {
         self.decode_quantum_steps = self.decode_quantum_steps.saturating_add(1);
         self.try_live_skew_rebalance(kv_transfers);
 
+        let use_spec = self.cfg.spec_max_k > 0;
+        let extra_tokens = if use_spec { self.cfg.spec_max_k + 1 } else { 1 };
+        self.make_dp_decode_space(extra_tokens);
+
         let dp_size = self.partitions.len();
         let mut batches: Vec<CompiledDpBatch> = (0..dp_size)
             .map(|d| CompiledDpBatch {
@@ -278,8 +387,6 @@ impl DpLockstepScheduler {
             .collect();
         let mut active_dp_mask = 0u32;
         let mut expected_outputs = 0usize;
-        let use_spec = self.cfg.spec_max_k > 0;
-        let extra_tokens = if use_spec { self.cfg.spec_max_k + 1 } else { 1 };
 
         let mut seq_ids: Vec<(usize, i32, u64)> = self
             .active
@@ -289,21 +396,21 @@ impl DpLockstepScheduler {
         seq_ids.sort_unstable();
 
         for (dp, _, seq_id) in seq_ids {
-            let Some(seq) = self.active.get(&seq_id) else {
+            let Some(kv_len) = self.active.get(&seq_id).map(|s| s.kv_len) else {
                 continue;
             };
             let mut tmp_slots = Vec::new();
             if self.partitions[dp]
                 .kv_pool
-                .ensure_slots_into(seq_id, seq.kv_len, extra_tokens, &mut tmp_slots)
+                .ensure_slots_into(seq_id, kv_len, extra_tokens, &mut tmp_slots)
                 .is_err()
             {
                 continue;
             }
-            let evicted = self.partitions[dp].kv_pool.take_evicted_hashes();
-            if !evicted.is_empty() {
-                self.prefix_dir.record_evicted(dp, &evicted);
-            }
+            self.drain_evicted_dp(dp);
+            let Some(seq) = self.active.get(&seq_id) else {
+                continue;
+            };
             let pages = self.partitions[dp]
                 .kv_pool
                 .block_table(seq_id)

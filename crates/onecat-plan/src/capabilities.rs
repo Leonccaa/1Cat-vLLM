@@ -12,6 +12,7 @@ use crate::model_config::{ModelConfig, ModelFamily};
 use crate::state_pool_budget::PrefixStateKind;
 
 const DEEPSEEK_EXTRA_EOS: &[i32] = &[1, 128805];
+const GLM_LOOP_EXTRA_EOS: &[i32] = &[154_820, 154_827, 154_829];
 const MISTRAL5_EXTRA_EOS: &[i32] = &[2];
 const MUSE_GLIMMER_EXTRA_EOS: &[i32] = &[200_001, 200_008];
 
@@ -115,6 +116,20 @@ impl ModelFamily {
                 supports_l2_hicache: false,
                 supports_l2_state_offload: true,
             },
+            Self::GlmLoop => ModelCapabilities {
+                supports_dynamic_k: true,
+                supports_decode_lookahead: false,
+                uses_physical_kv_positions: false,
+                supports_decode_graph_with_rope_deltas: true,
+                supports_pipeline_parallel: true,
+                has_non_gdn_recurrent_prefix_state: true,
+                extra_eos_token_ids: GLM_LOOP_EXTRA_EOS,
+                uses_deepseek_prompt_format: false,
+                bos_prefix: None,
+                fixed_kv_codec: Some(KvCodecKind::Int8PerTokenHead),
+                supports_l2_hicache: false,
+                supports_l2_state_offload: true,
+            },
             Self::Inkling2 => ModelCapabilities {
                 supports_dynamic_k: true,
                 supports_decode_lookahead: true,
@@ -187,21 +202,39 @@ impl ModelFamily {
         self.capabilities().supports_pipeline_parallel
     }
 
+    /// Whether this family runs a looped PP4 topology requiring a Stage-2 -> Stage-1 return link.
+    #[inline]
+    pub const fn uses_looped_pp(self) -> bool {
+        matches!(self, Self::GlmLoop)
+    }
+
+    /// Number of inter-stage 2-rank IB NCCL links required for `pp_size` pipeline stages.
+    #[inline]
+    pub const fn pp_link_count(self, pp_size: usize) -> usize {
+        if self.uses_looped_pp() && pp_size >= 4 {
+            pp_size
+        } else {
+            pp_size.saturating_sub(1)
+        }
+    }
+
     #[inline]
     /// Whether the prefix state is only a sliding-window tail that can still be copied after the
     /// step that wrote it, so a finished answer can become a prefix checkpoint.
     pub const fn snapshots_window_at_request_end(self) -> bool {
-        matches!(self, Self::MuseGlimmer)
+        matches!(self, Self::MuseGlimmer | Self::GlmLoop)
     }
 
     /// How many tokens a prompt pass may run past a prefix checkpoint whose recurrent state it saves
     /// on the way through. 0: the family saves only at the end of a pass, so a checkpoint cuts it.
-    pub const fn max_rows_after_saved_state(self) -> usize {
+    pub fn max_rows_after_saved_state(self, accel: Option<&AccelerationProfile>) -> usize {
         match self {
             Self::Mistral5 => usize::MAX,
-            // The draft window is saved after the pass, from a ring with at least one 16-token block
-            // to spare: `dflash2_ring::Layout::spare`.
-            Self::Qwen4Moe => 16,
+            // A native MTP drafter has no window of its own to save.
+            Self::Qwen4Moe if self.uses_shifted_mtp_prefix(accel) => usize::MAX,
+            // The DFlash2 window is saved after the pass, from a ring with at least two 16-token
+            // blocks to spare: `dflash2_ring_pages`.
+            Self::Qwen4Moe => 32,
             _ => 0,
         }
     }
@@ -311,7 +344,7 @@ impl ModelConfig {
                     PrefixStateKind::None
                 }
             }
-            ModelFamily::DeepseekV41 => PrefixStateKind::Recurrent,
+            ModelFamily::DeepseekV41 | ModelFamily::GlmLoop => PrefixStateKind::Recurrent,
             ModelFamily::MuseGlimmer => PrefixStateKind::SlidingWindow,
             ModelFamily::Inkling2 => PrefixStateKind::HybridRecurrentAndSwa,
         }

@@ -5,7 +5,7 @@
 // Architectural principle:
 //   1. Allocate ALL fixed non-KV GPU buffers first (weights, LM head + QPN, scratch/workspace,
 //      weight prepacks, DCP/vision sidecars, drafter non-KV weights & scratch), then `stream_sync`.
-//   2. Query actual live `free_now` via `device_query(sess.device_id())`.
+//   2. Query actual live `free_now` via `device_free_vram(sess.device_id())`.
 //   3. Reserve ONLY:
 //        (a) `target_free = total_vram * (1 - gpu_memory_util)` (strict `--gpu-memory-util` floor)
 //        (b) `PostKvDeferredReserve` (genuinely unallocated post-KV items: lazy vision workspace,
@@ -15,7 +15,7 @@
 //      to a conservative pre-load `plan.vram.num_kv_blocks` estimate, while guaranteeing
 //      `peak_used <= total_vram * gpu_memory_util` and zero OOM under multi-process occupancy.
 
-use onecat_ops::{Session, device_query};
+use onecat_ops::{Session, device_free_vram, device_query};
 use onecat_plan::SM70ExecutionPlan;
 
 const MIB: usize = 1024 * 1024;
@@ -39,7 +39,7 @@ pub const fn default_graph_headroom_bytes(enable_cudagraph: bool, spec_steps: us
     }
 }
 
-/// Genuine post-KV GPU allocations that do not yet exist when `device_query` runs right before
+/// Genuine post-KV GPU allocations that do not yet exist when the free VRAM is measured right before
 /// allocating the KV cache arena.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct PostKvDeferredReserve {
@@ -72,13 +72,13 @@ impl PostKvDeferredReserve {
 pub struct LiveKvBudget {
     /// Available VRAM bytes for KV cache (and any dynamic prefix state carved from this pool).
     pub avail_bytes: usize,
-    /// Raw `free_vram_bytes` reported by `device_query` (`0` when falling back to plan).
+    /// Raw free bytes reported by `device_free_vram` (`0` when falling back to plan).
     pub free_now_bytes: usize,
     /// Target unallocated VRAM floor (`total * (1 - gmu)`).
     pub target_free_bytes: usize,
     /// Sum of `PostKvDeferredReserve` components reserved beyond `target_free_bytes`.
     pub deferred_bytes: usize,
-    /// `true` when sized from live `device_query`; `false` when using `fallback_plan_kv_bytes`.
+    /// `true` when sized from live `device_free_vram`; `false` when using `fallback_plan_kv_bytes`.
     pub used_live_query: bool,
 }
 
@@ -139,7 +139,7 @@ pub fn compute_live_kv_budget(
     }
 }
 
-/// Queries live device VRAM via `device_query(sess.device_id())` and computes the exact
+/// Queries live device VRAM and computes the exact
 /// available KV + prefix-state budget honoring `plan.gpu_memory_util` and `deferred` reserves.
 pub fn query_live_kv_budget(
     sess: &Session,
@@ -147,8 +147,9 @@ pub fn query_live_kv_budget(
     deferred: PostKvDeferredReserve,
     fallback_plan_kv_bytes: usize,
 ) -> LiveKvBudget {
-    match device_query(sess.device_id()) {
-        Ok(q) => {
+    let device = sess.device_id();
+    match device_query(device).and_then(|q| Ok((q, device_free_vram(device)?))) {
+        Ok((q, free)) => {
             let total = if q.total_vram_bytes > 0 {
                 q.total_vram_bytes
             } else {
@@ -158,7 +159,7 @@ pub fn query_live_kv_budget(
                 total,
                 plan.vram.usable_vram_bytes,
                 plan.gpu_memory_util,
-                Some(q.free_vram_bytes as usize),
+                Some(free as usize),
                 deferred,
                 fallback_plan_kv_bytes,
             )
@@ -238,7 +239,7 @@ mod tests {
         );
         assert!(b97.avail_bytes > b92.avail_bytes + 1_500 * MIB);
 
-        // Fallback when `device_query` is unavailable uses `fallback_plan_kv_bytes - post_kv_fixed`.
+        // Without the live measurement: `fallback_plan_kv_bytes - post_kv_fixed`.
         let fb = compute_live_kv_budget(total, 28 * GIB, 0.90, None, deferred, 4 * GIB_USIZE);
         assert!(!fb.used_live_query);
         assert_eq!(fb.avail_bytes, 4 * GIB_USIZE - 384 * MIB);

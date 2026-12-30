@@ -234,12 +234,15 @@ bool test_device_session_events(int32_t dev_count) {
     CHECK_TRUE(info.sm_major >= 6, "unexpected SM major");
     CHECK_TRUE(info.sm_count > 0, "expected positive sm_count");
     CHECK_TRUE(info.total_vram_bytes > 0, "expected positive VRAM");
+    uint64_t free_bytes = 0;
+    CHECK_OK(onecat_device_free_vram(d, &free_bytes));
+    CHECK_TRUE(free_bytes <= info.total_vram_bytes, "free VRAM above total");
     std::printf(
         "  GPU %d: %s | SM%d%d | %d SMs | SM %d MHz / Mem %d MHz | "
         "VRAM %.2f/%.2f GiB | P2P mask 0x%x\n",
         info.device_id, info.name, info.sm_major, info.sm_minor, info.sm_count,
         info.sm_clock_mhz, info.mem_clock_mhz,
-        static_cast<double>(info.free_vram_bytes) / (1024.0 * 1024.0 * 1024.0),
+        static_cast<double>(free_bytes) / (1024.0 * 1024.0 * 1024.0),
         static_cast<double>(info.total_vram_bytes) / (1024.0 * 1024.0 * 1024.0),
         info.nvlink_peers_mask);
   }
@@ -1080,7 +1083,17 @@ bool test_nvlink_p2p_collectives(int32_t dev_count) {
 
       // Also verify in-place single-host-thread sequential launch (proves
       // host-free device barrier on BOTH NVLink P2P and host-mapped PCIe!).
+      // The PCIe copy path, on by default from 1 MiB, meets on the host and
+      // needs one thread per rank, so a PCIe group runs this block without it.
       {
+        const OnecatCommTransport transport = onecat_comm_transport(comms[0]);
+        const bool pcie =
+            transport == ONECAT_COMM_TRANSPORT_PCIE_DIRECT_P2P ||
+            transport == ONECAT_COMM_TRANSPORT_PCIE_HOST_MAPPED;
+        for (int32_t r = 0; pcie && r < W; ++r) {
+          CHECK_OK(onecat_comm_set_copy_path(comms[static_cast<size_t>(r)],
+                                             false));
+        }
         for (int32_t r = 0; r < W; ++r) {
           CHECK_OK(onecat_memcpy_h2d_async(d_out[static_cast<size_t>(r)],
                                            h_in[static_cast<size_t>(r)].data(),
@@ -1106,6 +1119,10 @@ bool test_nvlink_p2p_collectives(int32_t dev_count) {
             CHECK_TRUE(std::fabs(got - exp) <= 2e-3,
                        "in-place sequential P2P AllReduce mismatch");
           }
+        }
+        for (int32_t r = 0; pcie && r < W; ++r) {
+          CHECK_OK(onecat_comm_set_copy_path(comms[static_cast<size_t>(r)],
+                                             true));
         }
       }
 
@@ -1817,6 +1834,106 @@ bool test_nvlink_p2p_collectives(int32_t dev_count) {
       }
     }
     std::printf("  [PASS] NVLink P2P AllToAll + Interleaved AllGather (64B..5MiB)\n");
+  }
+
+  // 8g. Async Copy-Engine AllReduce begin/end (Peer-DMA FIFO, bit-exact vs sync).
+  {
+    const size_t fp16_cnt = 2097157u;  // ~4 MiB + 10 B (multi-chunk + tail)
+    const size_t fp16_bytes = fp16_cnt * sizeof(uint16_t);
+    std::vector<void*> d_in0(static_cast<size_t>(W), nullptr);
+    std::vector<void*> d_in1(static_cast<size_t>(W), nullptr);
+    std::vector<void*> d_async0(static_cast<size_t>(W), nullptr);
+    std::vector<void*> d_async1(static_cast<size_t>(W), nullptr);
+    std::vector<void*> d_ref0(static_cast<size_t>(W), nullptr);
+    std::vector<void*> d_ref1(static_cast<size_t>(W), nullptr);
+    for (int32_t r = 0; r < W; ++r) {
+      auto& s = sessions[static_cast<size_t>(r)];
+      auto& st = streams[static_cast<size_t>(r)];
+      CHECK_OK(onecat_vram_alloc(s, fp16_bytes, &d_in0[static_cast<size_t>(r)]));
+      CHECK_OK(onecat_vram_alloc(s, fp16_bytes, &d_in1[static_cast<size_t>(r)]));
+      CHECK_OK(
+          onecat_vram_alloc(s, fp16_bytes, &d_async0[static_cast<size_t>(r)]));
+      CHECK_OK(
+          onecat_vram_alloc(s, fp16_bytes, &d_async1[static_cast<size_t>(r)]));
+      CHECK_OK(onecat_vram_alloc(s, fp16_bytes, &d_ref0[static_cast<size_t>(r)]));
+      CHECK_OK(onecat_vram_alloc(s, fp16_bytes, &d_ref1[static_cast<size_t>(r)]));
+      std::vector<uint16_t> h0(fp16_cnt);
+      std::vector<uint16_t> h1(fp16_cnt);
+      for (size_t i = 0; i < fp16_cnt; ++i) {
+        const float v0 = (i % 13 == 0)
+                             ? -0.0f
+                             : (0.125f * static_cast<float>(r + 1) +
+                                0.03125f * static_cast<float>((i % 19) - 9));
+        const float v1 = -0.25f * static_cast<float>(r + 1) +
+                         0.0625f * static_cast<float>((i % 23) - 11);
+        h0[i] = float_to_fp16(v0);
+        h1[i] = float_to_fp16(v1);
+      }
+      CHECK_OK(onecat_memcpy_h2d_async(d_in0[static_cast<size_t>(r)], h0.data(),
+                                       fp16_bytes, st));
+      CHECK_OK(onecat_memcpy_h2d_async(d_in1[static_cast<size_t>(r)], h1.data(),
+                                       fp16_bytes, st));
+      CHECK_OK(onecat_stream_sync(st));
+    }
+    CHECK_TRUE(run_all_ranks([&](int32_t r) {
+                 auto c = comms[static_cast<size_t>(r)];
+                 auto st = streams[static_cast<size_t>(r)];
+                 if (onecat_comm_all_reduce(c, d_in0[static_cast<size_t>(r)],
+                                            d_ref0[static_cast<size_t>(r)],
+                                            fp16_cnt, ONECAT_DTYPE_FP16,
+                                            st) != ONECAT_OK ||
+                     onecat_comm_all_reduce(c, d_in1[static_cast<size_t>(r)],
+                                            d_ref1[static_cast<size_t>(r)],
+                                            fp16_cnt, ONECAT_DTYPE_FP16,
+                                            st) != ONECAT_OK) {
+                   return false;
+                 }
+                 uint64_t tok0 = 0;
+                 uint64_t tok1 = 0;
+                 if (onecat_comm_all_reduce_begin(
+                         c, d_in0[static_cast<size_t>(r)],
+                         d_async0[static_cast<size_t>(r)], fp16_cnt,
+                         ONECAT_DTYPE_FP16, st, &tok0) != ONECAT_OK ||
+                     onecat_comm_all_reduce_begin(
+                         c, d_in1[static_cast<size_t>(r)],
+                         d_async1[static_cast<size_t>(r)], fp16_cnt,
+                         ONECAT_DTYPE_FP16, st, &tok1) != ONECAT_OK ||
+                     onecat_comm_all_reduce_end(c, tok0, st) != ONECAT_OK ||
+                     onecat_comm_all_reduce_end(c, tok1, st) != ONECAT_OK) {
+                   return false;
+                 }
+                 return onecat_stream_sync(st) == ONECAT_OK;
+               }),
+               "NVLink Peer-DMA async all_reduce begin/end FIFO failed");
+    std::vector<uint16_t> h_got(fp16_cnt);
+    std::vector<uint16_t> h_exp(fp16_cnt);
+    for (int32_t r = 0; r < W; ++r) {
+      auto st = streams[static_cast<size_t>(r)];
+      CHECK_OK(onecat_memcpy_d2h_async(
+          h_got.data(), d_async0[static_cast<size_t>(r)], fp16_bytes, st));
+      CHECK_OK(onecat_memcpy_d2h_async(
+          h_exp.data(), d_ref0[static_cast<size_t>(r)], fp16_bytes, st));
+      CHECK_OK(onecat_stream_sync(st));
+      CHECK_TRUE(std::memcmp(h_got.data(), h_exp.data(), fp16_bytes) == 0,
+                 "NVLink Peer-DMA async all_reduce buf0 bit-exact mismatch");
+      CHECK_OK(onecat_memcpy_d2h_async(
+          h_got.data(), d_async1[static_cast<size_t>(r)], fp16_bytes, st));
+      CHECK_OK(onecat_memcpy_d2h_async(
+          h_exp.data(), d_ref1[static_cast<size_t>(r)], fp16_bytes, st));
+      CHECK_OK(onecat_stream_sync(st));
+      CHECK_TRUE(std::memcmp(h_got.data(), h_exp.data(), fp16_bytes) == 0,
+                 "NVLink Peer-DMA async all_reduce buf1 bit-exact mismatch");
+      auto& s = sessions[static_cast<size_t>(r)];
+      onecat_vram_free(s, d_ref1[static_cast<size_t>(r)]);
+      onecat_vram_free(s, d_ref0[static_cast<size_t>(r)]);
+      onecat_vram_free(s, d_async1[static_cast<size_t>(r)]);
+      onecat_vram_free(s, d_async0[static_cast<size_t>(r)]);
+      onecat_vram_free(s, d_in1[static_cast<size_t>(r)]);
+      onecat_vram_free(s, d_in0[static_cast<size_t>(r)]);
+    }
+    std::printf(
+        "  [PASS] NVLink Peer-DMA Async AllReduce begin/end (2-in-flight FIFO, "
+        "4MiB+10B bit-exact)\n");
   }
 
   for (int32_t r = 0; r < W; ++r) {

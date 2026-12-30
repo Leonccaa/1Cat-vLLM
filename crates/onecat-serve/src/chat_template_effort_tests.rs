@@ -211,3 +211,51 @@ fn muse_glimmer_reads_off_like_none() {
     );
     assert_eq!(got.as_deref(), Ok("low"));
 }
+
+/// How the templates of GLM-5.3 and GLM-5.4 read the effort.
+const GLM: &str = r#"{%- set effort = reasoning_effort if reasoning_effort is defined and reasoning_effort in ['low', 'high'] else 'max' -%}
+{{ effort }}"#;
+
+#[test]
+fn less_thinking_is_low_where_it_cannot_be_turned_off() {
+    for (explicit, effort, expected) in [
+        (None, None, "max"),
+        (Some(true), None, "max"),
+        (None, Some("max"), "max"),
+        (None, Some("high"), "high"),
+        (None, Some("medium"), "low"),
+        (None, Some("low"), "low"),
+        (None, Some("minimal"), "low"),
+        (None, Some("none"), "low"),
+        (None, Some("off"), "low"),
+        (Some(false), None, "low"),
+        (Some(false), Some("high"), "low"),
+    ] {
+        let got = rendered(
+            GLM,
+            TemplateFamily::QwenChatMl,
+            explicit,
+            effort,
+            json!(null),
+        );
+        assert_eq!(got.as_deref(), Ok(expected), "{explicit:?} {effort:?}");
+    }
+}
+
+#[test]
+fn a_template_with_a_switch_or_more_efforts_decides_for_itself() {
+    for more in [
+        "{% if enable_thinking %}{% endif %}",
+        "{% if x == 'medium' %}{% endif %}",
+    ] {
+        let template = format!("{GLM}{more}");
+        let got = rendered(
+            &template,
+            TemplateFamily::QwenChatMl,
+            Some(false),
+            None,
+            json!(null),
+        );
+        assert_eq!(got.as_deref(), Ok("max"), "{more}");
+    }
+}

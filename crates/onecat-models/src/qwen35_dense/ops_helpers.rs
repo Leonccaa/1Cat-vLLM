@@ -659,7 +659,7 @@ impl Qwen35DenseRank {
         step: &StepInput,
         stream: OnecatStream,
     ) -> Result<Option<Vec<f32>>> {
-        self.prepare_step(sess, step, stream)?;
+        self.vision.encode_staged(sess, comm, stream)?;
         let dims = step.forward_dims();
         self.forward_target_layers(
             sess,
@@ -701,6 +701,7 @@ impl Qwen35DenseRank {
             self.shared.kv_arena.block_size,
             self.shared.gdn_pool.dummy_slot,
         )?;
+        self.prepare_step(sess, &step, stream)?;
         let Some(hidden) = self.embed_step_impl(sess, comm, &step, stream)? else {
             return Ok(None);
         };

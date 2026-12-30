@@ -19,10 +19,12 @@
 #include <string>
 
 int main() {
-  static_assert(ONECAT_ABI_VERSION == 20400u,
-                "expected 1CatRT 2.0.0 ABI 20400");
+  static_assert(ONECAT_ABI_VERSION == 20403u,
+                "expected 1CatRT 2.0.0 ABI 20403");
   static_assert(sizeof(OnecatMoeSkinnyW2Desc) == 160);
-  static_assert(sizeof(OnecatMoeSkinnyNvfp4W2Desc) == 176);
+  static_assert(sizeof(OnecatMoeSkinnyNvfp4W2Desc) == 184);
+  static_assert(ONECAT_NVFP4_SCALES_FP8 == 0 && ONECAT_NVFP4_SCALES_S6_PLANES == 1,
+                "scale_format values are ABI; ffi.rs mirrors them");
   if (onecat_abi_version() != ONECAT_ABI_VERSION) {
     std::fprintf(stderr,
                  "[FAIL] onecat_abi_version() returned %u, expected %u\n",
@@ -116,8 +118,8 @@ int main() {
     return 1;
   }
 
-  if (num_structs != 159u) {
-    std::fprintf(stderr, "[FAIL] expected 159 guarded ABI structs, got %zu\n",
+  if (num_structs != 182u) {
+    std::fprintf(stderr, "[FAIL] expected 182 guarded ABI structs, got %zu\n",
                  num_structs);
     return 1;
   }
@@ -234,6 +236,21 @@ int main() {
   static_assert(sizeof(OnecatDpSeqOutput) > 0, "empty desc");
   static_assert(sizeof(OnecatCompiledStepResult) > 0, "empty desc");
   static_assert(sizeof(OnecatKvTransferOp) > 0, "empty desc");
+  static_assert(sizeof(OnecatGemmFp16StridedBatchedDesc) > 0, "empty desc");
+  static_assert(sizeof(OnecatDampGateDesc) > 0, "empty desc");
+  static_assert(sizeof(OnecatMlaIdxHadamardPrepDesc) > 0, "empty desc");
+  static_assert(sizeof(OnecatMlaLatent576PrepDesc) > 0, "empty desc");
+  static_assert(sizeof(OnecatMlaDcpLatent576AttnDesc) > 0, "empty desc");
+  static_assert(sizeof(OnecatMlaIdxWkWprojDesc) > 0, "empty desc");
+  static_assert(sizeof(OnecatMlaDcpTopkCoalDesc) > 0, "empty desc");
+  static_assert(sizeof(OnecatMoeMxfp4QpnGuRepackDesc) > 0, "empty desc");
+  static_assert(sizeof(OnecatMoeFp8Qpn8GuRepackDesc) > 0, "empty desc");
+  static_assert(sizeof(OnecatMoeRouterCoopPlanDesc) > 0, "empty desc");
+  static_assert(sizeof(OnecatMoeMxfp4QpnGuForwardDesc) > 0, "empty desc");
+  static_assert(sizeof(OnecatMoeFp8Qpn8GuSharedDesc) > 0, "empty desc");
+  static_assert(sizeof(OnecatGemmFp8Qpn8StridedDpDesc) > 0, "empty desc");
+  static_assert(sizeof(OnecatCommQkvRecvSplitRmsNormDesc) > 0, "empty desc");
+  static_assert(sizeof(OnecatCommPushRmsNormF32Desc) > 0, "empty desc");
 
   std::printf(
       "[PASS] test_abi_layout: verified %zu ABI structs "

@@ -186,17 +186,16 @@ pub fn extract_tool_definitions(tools: &[Value]) -> Vec<ToolDefinition> {
 }
 
 /// Selects the active token-mask constraint across `tool_choice` and `response_format`.
-/// Mandatory tool choices (`Required` / `Named`) prioritize tool grammar; under `Auto` (even
-/// when `parallel_tool_calls: false`) or `None`, an explicit `response_format` grammar is kept.
+/// A tool grammar comes first: it holds mandatory calls or, under `Auto`, already allows the
+/// `response_format` answer. Without one, an explicit `response_format` grammar is kept.
 pub fn resolve_active_mask_constraint<'a>(
     tool_choice: &ToolChoice,
     tool_constraint: Option<&'a StructuredConstraint>,
     response_constraint: Option<&'a StructuredConstraint>,
 ) -> Option<&'a StructuredConstraint> {
     match tool_choice {
-        ToolChoice::Required | ToolChoice::Named(_) => tool_constraint.or(response_constraint),
-        ToolChoice::Auto => response_constraint.or(tool_constraint),
         ToolChoice::None => response_constraint,
+        _ => tool_constraint.or(response_constraint),
     }
 }
 
@@ -273,7 +272,12 @@ pub fn build_tool_lark(
         ParserFamily::Inkling2 => Ok(build_inkling2_lark(tools, require_call, opts)),
         ParserFamily::Gemma4 => Ok(build_gemma4_lark(tools, require_call, opts)),
         ParserFamily::Mistral5 => Ok(build_mistral5_lark(tools, require_call, opts)),
-        ParserFamily::MuseGlimmer => build_muse_glimmer_atem_lark(tools, require_call, opts),
+        ParserFamily::MuseGlimmer if require_call => {
+            build_muse_glimmer_atem_lark(tools, None, opts)
+        }
+        ParserFamily::MuseGlimmer => {
+            Err("the Muse-Glimmer tool grammar only supports mandatory tool calls".to_string())
+        }
         ParserFamily::Glm => build_glm_xml_lark(tools, require_call, opts),
     }
 }

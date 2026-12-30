@@ -20,7 +20,7 @@ use crate::vram_budget::{MIB, target_min_kv_bytes};
 const WINDOW: usize = 2048;
 
 /// Context-proportional RoPE tables and family-specific post-KV allocations (Muse-Glimmer
-/// QPN8/QPN4 LM-head + vision workspace + DFlash2 scratch/RoPE; Gemma 4 dual RoPE tables).
+/// QPN8/QPN4 LM-head + vision workspace + DFlash2 scratch; Gemma 4 dual RoPE tables).
 pub(crate) fn family_aux_headroom_bytes(
     model_cfg: &ModelConfig,
     config: &EngineConfig,
@@ -58,13 +58,9 @@ pub(crate) fn family_aux_headroom_bytes(
                 0
             };
             let df_extra = if mtp_steps > 0 {
-                let df_hd = pack_probe.and_then(|p| p.df_kv_geom).map_or(128, |g| g.2);
-                let df_rope =
-                    crate::dflash2_rope_table_bytes(ctx_tokens.max(4096), Some(df_hd)) as u64;
                 let fp16_df = pack_probe.is_none_or(|p| p.has_fp16_dflash2);
                 let df_floor = if fp16_df { 512 * MIB } else { 192 * MIB };
-                let df_scratch = (max_tokens * (h_u64 * 10 + 4096) * 2).max(df_floor);
-                df_rope.saturating_add(df_scratch)
+                (max_tokens * (h_u64 * 10 + 4096) * 2).max(df_floor)
             } else {
                 0
             };
@@ -235,5 +231,24 @@ mod tests {
             "expected >=1.8 GiB saved on NVFP4 lm_head, got {} MiB",
             (aux_fp16 - aux_nvfp4) / MIB
         );
+    }
+
+    /// The drafter allocates no cos/sin table (it reads the target's or computes a step's rows),
+    /// so what drafting adds to the headroom does not grow with the context.
+    #[test]
+    fn a_glimmer_drafter_reserves_no_rope_table_of_its_own() {
+        let cfg = EngineConfig::default();
+        let model = ModelConfig::from_json_value(&serde_json::json!({
+            "architectures": ["MuseGlimmerForConditionalGeneration"],
+            "model_type": "muse_glimmer",
+            "text_config": {"hidden_size": 5120, "num_hidden_layers": 52, "head_dim": 128}
+        }))
+        .unwrap();
+        let drafting = |ctx: usize| {
+            family_aux_headroom_bytes(&model, &cfg, None, 7, 4096, ctx)
+                - family_aux_headroom_bytes(&model, &cfg, None, 0, 4096, ctx)
+        };
+        assert!(drafting(65_536) > 0);
+        assert_eq!(drafting(1_048_576), drafting(65_536));
     }
 }

@@ -5,9 +5,9 @@
 
 use anyhow::Result;
 use onecat_kv::{
-    CheckpointTier, HiCachePrefetchOp, HybridCacheTierMetrics, HybridCheckpointLevel,
-    HybridPrefixCache, HybridStateKind, PrefixL2Match, PrefixMatch, RadixEvictionPolicy,
-    SparseCheckpointPolicy,
+    CheckpointTier, DetachedStateEviction, HiCachePrefetchOp, HybridCacheTierMetrics,
+    HybridCheckpointLevel, HybridPrefixCache, HybridStateKind, PrefixL2Match, PrefixMatch,
+    RadixEvictionPolicy, SparseCheckpointPolicy,
 };
 
 use crate::request::{GenerateRequest, VisionImageInput};
@@ -153,57 +153,11 @@ impl ContinuousScheduler {
         };
         for ev in detached {
             if allow_l2_offload
-                && let Some(ref mut l2_st) = self.l2_state_cache
+                && self.l2_state_cache.is_some()
                 && let HybridStateKind::GdnSlot(slot) = ev.state
                 && slot >= 0
             {
-                if ev.outdated && !l2_st.takes_outdated(ev.block_hash) {
-                    // Every other state may still be asked for.
-                    let gone = HybridStateKind::GdnSlot(-1);
-                    self.kv_pool
-                        .reclaim_unit_evicted_state(ev.block_hash, &gone, false);
-                    continue;
-                }
-                let (demote_op, truly_evicted) = l2_st.record_demote(
-                    ev.block_hash,
-                    ev.token_count,
-                    ev.rebuild_tokens,
-                    ev.is_fork,
-                    slot as usize,
-                    &self.pending_state_l2_promotes,
-                    &self.pending_state_l2_demotes,
-                );
-                if ev.turn_end {
-                    l2_st.note_turn_end(ev.block_hash);
-                }
-                if ev.outdated {
-                    l2_st.outdate(ev.block_hash);
-                }
-                if let Some(op) = demote_op {
-                    self.pending_state_l2_demotes.push(op);
-                }
-                match truly_evicted {
-                    Some((evicted_l2_hash, Some(evicted_l2_slot))) => {
-                        let offload = self.kv_pool.has_hicache();
-                        let state = if offload {
-                            HybridStateKind::HostStateSlot(evicted_l2_slot)
-                        } else {
-                            HybridStateKind::GdnSlot(-1)
-                        };
-                        self.kv_pool
-                            .reclaim_unit_evicted_state(evicted_l2_hash, &state, offload);
-                    }
-                    Some((_, None)) => {
-                        // Every HostStateSlab slot is pinned by in-flight ops in this step;
-                        // fall back to direct GPU unit offload/reclaim of the incoming entry.
-                        self.kv_pool.reclaim_unit_evicted_state(
-                            ev.block_hash,
-                            &ev.state,
-                            allow_l2_offload,
-                        );
-                    }
-                    None => {}
-                }
+                self.demote_state(&ev, slot);
                 continue;
             }
             self.kv_pool
@@ -211,12 +165,90 @@ impl ContinuousScheduler {
         }
     }
 
+    /// Moves the state in GPU slot `slot` to the host state tier, if there is one. The state that
+    /// makes room there goes on into HiCache with its KV blocks, or both are dropped without it.
+    fn demote_state(&mut self, ev: &DetachedStateEviction, slot: i32) {
+        let block_hash = ev.block_hash;
+        let Some(ref mut l2_st) = self.l2_state_cache else {
+            return;
+        };
+        if ev.outdated && !l2_st.takes_outdated(block_hash) {
+            // Every other state may still be asked for.
+            let gone = HybridStateKind::GdnSlot(-1);
+            self.kv_pool
+                .reclaim_unit_evicted_state(block_hash, &gone, false);
+            return;
+        }
+        let (demote_op, truly_evicted) = l2_st.record_demote(
+            block_hash,
+            ev.token_count,
+            ev.rebuild_tokens,
+            ev.is_fork,
+            slot as usize,
+            &self.pending_state_l2_promotes,
+            &self.pending_state_l2_demotes,
+        );
+        if ev.turn_end {
+            l2_st.note_turn_end(block_hash);
+        }
+        if ev.outdated {
+            l2_st.outdate(block_hash);
+        }
+        self.pending_state_l2_demotes.extend(demote_op);
+        let offload = self.kv_pool.has_hicache();
+        match truly_evicted {
+            Some((evicted_l2_hash, Some(evicted_l2_slot))) => {
+                let state = if offload {
+                    HybridStateKind::HostStateSlot(evicted_l2_slot)
+                } else {
+                    HybridStateKind::GdnSlot(-1)
+                };
+                self.kv_pool
+                    .reclaim_unit_evicted_state(evicted_l2_hash, &state, offload);
+            }
+            Some((_, None)) => {
+                // Every HostStateSlab slot is pinned by in-flight ops in this step;
+                // fall back to direct GPU unit offload/reclaim of the incoming entry.
+                self.kv_pool.reclaim_unit_evicted_state(
+                    block_hash,
+                    &HybridStateKind::GdnSlot(slot),
+                    offload,
+                );
+            }
+            None => {}
+        }
+    }
+
+    /// A GPU slot for a state that comes back from the host. The state that makes room for it can push
+    /// others down to HiCache and over its limit there, but never `keep`, the one to be restored.
+    fn alloc_restore_slot(&mut self, keep: Option<u64>) -> Option<i32> {
+        if let Some(hash) = keep {
+            self.kv_pool.pin_hicache(hash);
+        }
+        let slot = self
+            .hybrid_cache
+            .as_mut()
+            .and_then(HybridPrefixCache::alloc_checkpoint_slot);
+        self.sync_state_unit_evictions(true);
+        if let Some(hash) = keep {
+            self.kv_pool.unpin_hicache(hash);
+        }
+        slot
+    }
+
     pub(super) fn sync_hybrid_evictions(&mut self) {
+        self.sync_hybrid_evictions_to(true);
+    }
+
+    /// `state_tier`: states of evicted blocks go to the host state tier if there is one, copied by the
+    /// next step. Without it they leave with their blocks, for a pass that carries only those copies.
+    pub(super) fn sync_hybrid_evictions_to(&mut self, state_tier: bool) {
         let evicted = self.kv_pool.take_evicted_hashes();
         if evicted.is_empty() {
             return;
         }
         let has_l2 = self.kv_pool.has_hicache();
+        let mut to_state_tier = Vec::new();
         let mut cancelled_save_slots = Vec::new();
         if let Some(ref mut hc) = self.hybrid_cache {
             for &h in &evicted {
@@ -234,6 +266,12 @@ impl ContinuousScheduler {
                     }
                     if has_l2 {
                         match removed.state {
+                            // States go to their own tier first, when they have one.
+                            HybridStateKind::GdnSlot(slot)
+                                if slot >= 0 && state_tier && self.l2_state_cache.is_some() =>
+                            {
+                                to_state_tier.push((h, slot, removed));
+                            }
                             HybridStateKind::GdnSlot(slot) if slot >= 0 => {
                                 self.kv_pool
                                     .attach_evicted_gdn_snapshot(h, slot as usize, None);
@@ -246,6 +284,18 @@ impl ContinuousScheduler {
                     }
                 }
             }
+        }
+        for (h, slot, e) in to_state_tier {
+            let ev = DetachedStateEviction {
+                block_hash: h,
+                state: e.state,
+                token_count: e.token_count,
+                rebuild_tokens: e.rebuild_tokens,
+                is_fork: e.is_fork,
+                turn_end: e.turn_end,
+                outdated: e.tier == CheckpointTier::Superseded,
+            };
+            self.demote_state(&ev, slot);
         }
         for slot in cancelled_save_slots {
             self.cancel_pending_decode_save_for_dst(slot);
@@ -763,20 +813,9 @@ impl ContinuousScheduler {
                     .count_unpinned_prefix_blocks(&l2_peek.hashes[..l2_peek.l1_blocks]);
                 let l2_needed = l2_total_blocks.saturating_sub(l2_peek.l1_blocks);
                 if newly_pinned + l2_needed < self.kv_pool.free_blocks()
-                    && let Some(dst_slot) = self
-                        .hybrid_cache
-                        .as_mut()
-                        .and_then(HybridPrefixCache::alloc_checkpoint_slot)
+                    && let Some(dst_slot) =
+                        self.alloc_restore_slot(with_kv.then_some(boundary_hash))
                 {
-                    // Making room for the destination can spill another state.
-                    // Protect the source until the restore pins its own KV chain.
-                    if with_kv && let Some(l2) = self.kv_pool.hicache_mut() {
-                        l2.pin_hashes(&[boundary_hash]);
-                    }
-                    self.sync_state_unit_evictions(true);
-                    if with_kv && let Some(l2) = self.kv_pool.hicache_mut() {
-                        l2.unpin_hashes(&[boundary_hash]);
-                    }
                     let promote_op = if !with_kv {
                         self.l2_state_cache
                             .as_mut()
@@ -1078,13 +1117,34 @@ impl ContinuousScheduler {
     ) -> (Vec<usize>, Vec<usize>, SharedCheckpoints) {
         let turn_boundary =
             trailing_turn_boundary(prompt_tokens, &self.eos_token_ids, bs, cached_tokens);
-        let (targets, periodic, planned) = self.plan_hybrid_checkpoints_inner(
+        let (mut targets, mut periodic, planned) = self.plan_hybrid_checkpoints_inner(
             prompt_tokens.len(),
             bs,
             cached_tokens,
             split_boundaries,
             turn_boundary,
         );
+        // An edited chat suffix can start one page before replay. Keep a low-priority
+        // SWA tail only with spare slots for all targets and the answer.
+        if self.tail_snapshots
+            && !periodic.is_empty()
+            && turn_boundary.is_none()
+            && let Some(&replay) = targets.last()
+            && prompt_tokens.len() - replay < bs
+            && prompt_tokens[replay..]
+                .iter()
+                .any(|t| self.eos_token_ids.contains(t))
+            && let Some(prev) = replay.checked_sub(bs)
+            && prev > cached_tokens
+            && targets.binary_search(&prev).is_err()
+            && self
+                .hybrid_cache
+                .as_ref()
+                .is_some_and(|hc| hc.free_gdn_slots() > targets.len() + 1)
+        {
+            targets.insert(targets.len() - 1, prev);
+            periodic.push(prev);
+        }
         let shared = SharedCheckpoints::new(planned, turn_boundary, split_boundaries);
         (targets, periodic, shared)
     }
@@ -1133,6 +1193,7 @@ impl ContinuousScheduler {
             hc.policy(),
             cap,
             effective_conc,
+            self.prefill_chunk,
         )
     }
 
@@ -1162,9 +1223,7 @@ impl ContinuousScheduler {
         let start = seq.prompt_processed;
         let planned_end = start + chunk;
         // The first checkpoint inside a pass of its own is saved on the way through.
-        // A native MTP drafter lags one token behind, so its state is saved at the end of a pass only.
-        let mut on_the_way = !self.mtp_prefix_next
-            && self.policy.pp_stages() <= 1
+        let mut on_the_way = self.policy.pp_stages() <= 1
             && self.running.iter().filter(|s| s.is_prefilling()).count() == 1;
 
         for &target in &seq.checkpoint_targets {

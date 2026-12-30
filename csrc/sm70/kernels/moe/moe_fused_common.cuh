@@ -71,12 +71,12 @@ OnecatStatus launch_moe_qpn_route_small_or_mid(
     const int32_t* expert_ids, int32_t* perm, int32_t* gids, int32_t* goff,
     int S, int E, int ngroups_max, cudaStream_t cu_stream);
 
-OnecatStatus launch_moe_qpn_w13_k5120(
+OnecatStatus launch_moe_qpn_w13_k(
     const uint8_t* w13_qcodes, const uint8_t* w13_qscales,
     const float* w13_gscales, const half* hidden, const float* expert_weights,
     half* act_buf, const int32_t* perm, const int32_t* gids,
-    const int32_t* goff, int I, int top_k, int ngroups_max, float swiglu_limit,
-    cudaStream_t cu_stream);
+    const int32_t* goff, int H, int I, int top_k, int ngroups_max,
+    float swiglu_limit, cudaStream_t cu_stream);
 
 OnecatStatus launch_v41_router_hmma_scores(
     const half* x_fp16, const half* w_fp16, const float* bias_fp32,

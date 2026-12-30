@@ -21,7 +21,7 @@ fn full_mesh_v100s(n: usize) -> Vec<DeviceInfo> {
             sm_clock_mhz: 1530,
             mem_clock_mhz: 877,
             total_vram_bytes: 32 * GIB,
-            free_vram_bytes: 31 * GIB,
+            free_vram_bytes: Some(31 * GIB),
             nvlink_peers_mask: all_bits & !(1u32 << id),
             ecc_uncorrected: 0,
             name: "Tesla V100-SXM2-32GB".to_string(),
@@ -30,23 +30,7 @@ fn full_mesh_v100s(n: usize) -> Vec<DeviceInfo> {
 }
 
 fn deepseek_v41_cfg() -> ModelConfig {
-    ModelConfig::from_json_value(&json!({
-        "architectures": ["DeepseekV41ForCausalLM"],
-        "model_type": "deepseek_v41",
-        "quantization_config": {"quant_method": "mxfp4", "scale_fmt": "ue8m0"},
-        "vocab_size": 129280,
-        "hidden_size": 5120,
-        "intermediate_size": 12288,
-        "num_hidden_layers": 40,
-        "num_attention_heads": 64,
-        "num_key_value_heads": 64,
-        "head_dim": 192,
-        "n_routed_experts": 384,
-        "num_experts_per_tok": 8,
-        "moe_intermediate_size": 1536,
-        "shared_expert_intermediate_size": 1536
-    }))
-    .unwrap()
+    crate::fixtures::deepseek_config().unwrap()
 }
 
 fn qwen4_moe_cfg() -> ModelConfig {
@@ -416,7 +400,7 @@ fn sm86_tp2_nvlink_plan_and_mixed_sm_rejection() {
             sm_clock_mhz: 1695,
             mem_clock_mhz: 9751,
             total_vram_bytes: 48 * GIB,
-            free_vram_bytes: 47 * GIB,
+            free_vram_bytes: Some(47 * GIB),
             nvlink_peers_mask: 0b11 & !(1u32 << id),
             ecc_uncorrected: 0,
             name: "NVIDIA GeForce RTX 3090".to_string(),
@@ -450,6 +434,118 @@ fn sm86_tp2_nvlink_plan_and_mixed_sm_rejection() {
     assert_eq!(plan.accel.comm.policy, CommAccelPolicy::P2pLl1Rtt);
 
     // Mixed SM70 + SM86 device group must fail strictly.
+    let mut mixed = hw2;
+    mixed[1].sm_major = 7;
+    mixed[1].sm_minor = 0;
+    assert!(SM70ExecutionPlan::resolve(&cfg, &mixed, &model).is_err());
+}
+
+#[test]
+fn sm80_a100_plan_and_mixed_sm_rejection() {
+    use crate::{CommAccelPolicy, GemmAccelPolicy, QuantScheme};
+
+    let hw1 = vec![DeviceInfo {
+        device_id: 0,
+        sm_major: 8,
+        sm_minor: 0,
+        sm_count: 108,
+        sm_clock_mhz: 1410,
+        mem_clock_mhz: 1593,
+        total_vram_bytes: 80 * GIB,
+        free_vram_bytes: Some(79 * GIB),
+        nvlink_peers_mask: 0,
+        ecc_uncorrected: 0,
+        name: "NVIDIA A100-SXM4-80GB".to_string(),
+    }];
+
+    let model = ModelConfig::from_json_value(&json!({
+        "architectures": ["Qwen3_5ForCausalLM"],
+        "model_type": "qwen3_5_text",
+        "vocab_size": 248320,
+        "hidden_size": 5120,
+        "intermediate_size": 17408,
+        "num_hidden_layers": 64,
+        "num_attention_heads": 24,
+        "num_key_value_heads": 4,
+        "head_dim": 256,
+        "quantization_config": {"quant_method": "fp8", "weight_block_size": [128, 128]}
+    }))
+    .unwrap();
+    assert_eq!(model.quant_scheme, QuantScheme::Fp8Block);
+
+    let cfg = EngineConfig {
+        tp_size: 1,
+        strict_plan: true,
+        ..EngineConfig::default()
+    };
+    let plan = SM70ExecutionPlan::resolve(&cfg, &hw1, &model).unwrap();
+    assert_eq!(plan.sm_version, "SM80");
+    assert!(plan.kernels.gemm.contains("sm80"));
+    assert!(plan.kernels.attention.contains("sm80"));
+    assert_eq!(plan.accel.gemm.policy, GemmAccelPolicy::Fp8Qpn8);
+    assert_eq!(plan.accel.comm.policy, CommAccelPolicy::SingleGpu);
+
+    // Mixed SM80 + SM86 device group must fail strictly.
+    let mut hw2 = vec![hw1[0].clone(), hw1[0].clone()];
+    hw2[1].device_id = 1;
+    hw2[1].sm_minor = 6;
+    let cfg_tp2 = EngineConfig {
+        tp_size: 2,
+        strict_plan: true,
+        ..EngineConfig::default()
+    };
+    assert!(SM70ExecutionPlan::resolve(&cfg_tp2, &hw2, &model).is_err());
+}
+
+#[test]
+fn sm75_tp2_nvlink_plan_and_mixed_sm_rejection() {
+    use crate::{CommAccelPolicy, GemmAccelPolicy, QuantScheme};
+
+    let hw2: Vec<DeviceInfo> = (0..2)
+        .map(|id| DeviceInfo {
+            device_id: id,
+            sm_major: 7,
+            sm_minor: 5,
+            sm_count: 68,
+            sm_clock_mhz: 1545,
+            mem_clock_mhz: 7000,
+            total_vram_bytes: 22 * GIB,
+            free_vram_bytes: Some(21 * GIB),
+            nvlink_peers_mask: 0b11 & !(1u32 << id),
+            ecc_uncorrected: 0,
+            name: "NVIDIA GeForce RTX 2080 Ti".to_string(),
+        })
+        .collect();
+
+    let model = ModelConfig::from_json_value(&json!({
+        "architectures": ["Qwen3_5ForCausalLM"],
+        "model_type": "qwen3_5_text",
+        "vocab_size": 248320,
+        "hidden_size": 5120,
+        "intermediate_size": 17408,
+        "num_hidden_layers": 64,
+        "num_attention_heads": 24,
+        "num_key_value_heads": 4,
+        "head_dim": 256,
+        "quantization_config": {"quant_method": "fp8", "weight_block_size": [128, 128]}
+    }))
+    .unwrap();
+    assert_eq!(model.quant_scheme, QuantScheme::Fp8Block);
+
+    let cfg = EngineConfig {
+        tp_size: 2,
+        max_concurrency: 8,
+        strict_plan: true,
+        ..EngineConfig::default()
+    };
+    let plan = SM70ExecutionPlan::resolve(&cfg, &hw2, &model).unwrap();
+    assert_eq!(plan.sm_version, "SM75");
+    assert!(plan.kernels.gemm.contains("sm75"));
+    assert!(plan.kernels.attention.contains("sm75"));
+    assert_eq!(plan.accel.gemm.policy, GemmAccelPolicy::Fp8Qpn8);
+    assert_eq!(plan.accel.comm.policy, CommAccelPolicy::P2pLl1Rtt);
+
+    // Mixed SM75 + SM70 device group must fail strictly.
     let mut mixed = hw2;
     mixed[1].sm_major = 7;
     mixed[1].sm_minor = 0;
@@ -509,10 +605,10 @@ fn a_host_backed_kv_pool_leaves_its_prefix_share_to_the_states() {
     assert!(plan.host_kv.active_sparse_enabled());
     let share = plan.host_kv.prefix_hicache_bytes_per_rank;
     assert_eq!(share * 4, 30 * GIB, "a quarter of the budget");
-    assert_eq!(plan.host_kv.prefix_kv_bytes_per_rank(true), 0);
+    assert_eq!(plan.host_text_bytes_per_rank(true), 0);
     // The runner measures again and may keep the pool on the GPU: evicted text then needs its
     // copies, and has the share the pool would have taken.
-    assert_eq!(plan.host_kv.prefix_kv_bytes_per_rank(false) * 4, 90 * GIB);
+    assert_eq!(plan.host_text_bytes_per_rank(false) * 4, 90 * GIB);
     let state = &plan.prefix_state;
     assert!(state.l2_host_bytes_per_rank <= share);
     assert!(state.l2_host_bytes_per_rank + state.host_bytes_per_slot > share);
@@ -539,10 +635,12 @@ fn a_host_backed_kv_pool_leaves_its_prefix_share_to_the_states() {
             assert_eq!(clamped.prefix_state.l2_host_slots, 0);
         }
     }
+    // A budget too small to back the pool pays for both kinds of entries: what the states do not
+    // take is for text.
     let small = q4(2.0);
     assert!(!small.host_kv.active_sparse_enabled());
     assert_eq!(
-        small.host_kv.prefix_kv_bytes_per_rank(false),
+        small.host_text_bytes_per_rank(false) + small.prefix_state.l2_host_bytes_per_rank,
         small.host_kv.prefix_hicache_bytes_per_rank
     );
     assert!(
@@ -575,4 +673,45 @@ fn replicated_kv_does_not_multiply_private_state_when_clamped() {
         state.l2_host_slots,
         (GIB / 4 / state.host_bytes_per_slot) as usize
     );
+}
+
+#[test]
+fn rejects_duplicate_devices_within_a_tp_group() {
+    let hw = full_mesh_v100s(2);
+    let model = qwen25_fp16_cfg();
+    let mut cfg = EngineConfig {
+        tp_size: 2,
+        max_context: 4096,
+        devices: vec![1, 0],
+        ..EngineConfig::default()
+    };
+    SM70ExecutionPlan::resolve(&cfg, &hw, &model).unwrap();
+    cfg.devices = vec![0, 0];
+    let err = SM70ExecutionPlan::resolve(&cfg, &hw, &model).unwrap_err();
+    assert!(err.to_string().contains("duplicate GPU device 0"));
+}
+
+#[test]
+fn pipeline_stages_can_reuse_local_device_ids() {
+    let mut cfg = dsv41_pp4_tp4_cfg();
+    cfg.devices = [0, 1, 2, 3].repeat(4);
+    dsv41_plan(&cfg).unwrap();
+    cfg.devices[7] = 0;
+    let err = dsv41_plan(&cfg).unwrap_err();
+    assert!(err.to_string().contains("duplicate GPU device 0"));
+}
+
+#[test]
+fn a_card_whose_free_vram_was_not_measured_is_refused() {
+    let mut cards = full_mesh_v100s(4);
+    cards[2].free_vram_bytes = None;
+    let config = EngineConfig {
+        devices: vec![0, 1, 2, 3],
+        tp_size: 4,
+        ..EngineConfig::default()
+    };
+    let err = SM70ExecutionPlan::resolve(&config, &cards, &deepseek_v41_cfg())
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains("free VRAM of GPU 2 was not measured"), "{err}");
 }

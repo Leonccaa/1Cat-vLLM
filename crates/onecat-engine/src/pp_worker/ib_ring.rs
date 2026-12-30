@@ -6,12 +6,14 @@ use std::sync::{Arc, Condvar, Mutex, mpsc as std_mpsc};
 use std::thread::{self, JoinHandle};
 
 use anyhow::{Context, Result, bail};
-use onecat_models::deepseek_v41::PP_RING_SLOTS;
+use onecat_models::PP_RING_SLOTS;
 use onecat_ops::comm as ops_comm;
 use onecat_ops::{
     Comm, DeviceMutPtr, Event, ONECAT_NCCL_ID_BYTES, OnecatStream, Session, Stream, stream_sync,
     stream_wait_event,
 };
+
+use super::ib_gate::{PpIbRecvGate, PpIbRecvGateWake};
 
 /// Pure-Rust double-buffered `[2]` slot rotation tracker (unit-testable without GPU).
 #[derive(Debug, Default, Clone)]
@@ -124,12 +126,33 @@ pub(super) fn create_pp_link_comms(
     Ok((recv_comm, send_comm))
 }
 
+/// Initializes the optional Stage-2 -> Stage-1 Cycle-0 return IB NCCL communicator for looped
+/// PP4 architectures (`uses_looped_pp()`): Stage 2 = rank 0 (sender), Stage 1 = rank 1 (receiver).
+pub(super) fn create_pp_loop_comm(
+    sess: &Session,
+    pp_stage: usize,
+    pp_size: usize,
+    loop_uid: &[u8; ONECAT_NCCL_ID_BYTES],
+    stream: OnecatStream,
+) -> Result<Option<Comm>> {
+    if pp_size < 4 || (pp_stage != 1 && pp_stage != 2) {
+        return Ok(None);
+    }
+    let rank = if pp_stage == 2 { 0 } else { 1 };
+    let comm = Comm::new(sess, rank, 2, 0, 1, Some(loop_uid), None)
+        .with_context(|| format!("failed creating PP loop-back IB link on stage {pp_stage}"))?;
+    comm.barrier(stream)?;
+    stream_sync(stream)?;
+    Ok(Some(comm))
+}
+
 #[derive(Default)]
 struct IbRecvSyncState {
     posted_seq: u64,
     slot_consumed_seq: [u64; PP_RING_SLOTS],
     full_buf_free_seq: u64,
     aborted: Option<String>,
+    recv_gate_wake: Option<Arc<PpIbRecvGateWake>>,
 }
 
 /// Cross-thread CUDA event & ordering bridge between Rank 0's dedicated non-blocking IB Receiver
@@ -157,12 +180,42 @@ impl PpIbRecvShared {
         })
     }
 
+    pub(super) fn set_recv_gate_wake(&self, wake: Arc<PpIbRecvGateWake>) {
+        let already_aborted = if let Ok(mut st) = self.sync.lock() {
+            if st.aborted.is_some() {
+                true
+            } else {
+                st.recv_gate_wake = Some(wake.clone());
+                false
+            }
+        } else {
+            true
+        };
+        if already_aborted {
+            wake.wake_shutdown();
+        }
+    }
+
+    pub(super) fn is_aborted(&self) -> bool {
+        match self.sync.lock() {
+            Ok(st) => st.aborted.is_some(),
+            Err(_) => true,
+        }
+    }
+
     pub(super) fn abort(&self, msg: &str) {
-        if let Ok(mut st) = self.sync.lock() {
+        let wake = if let Ok(mut st) = self.sync.lock() {
             if st.aborted.is_none() {
                 st.aborted = Some(msg.to_string());
             }
+            let w = st.recv_gate_wake.take();
             self.cv.notify_all();
+            w
+        } else {
+            None
+        };
+        if let Some(w) = wake {
+            w.wake_shutdown();
         }
     }
 
@@ -297,6 +350,7 @@ enum IbRecvCmd {
         step_seq: u64,
         nbytes: usize,
         async_gen: Option<u64>,
+        gated: bool,
     },
     Shutdown,
 }
@@ -321,8 +375,12 @@ impl PpIbRecvWorker {
         full_ptr: DeviceMutPtr,
         async_slot_bytes: usize,
         recv_peer: i32,
+        recv_gate: Option<PpIbRecvGate>,
         shared: Arc<PpIbRecvShared>,
     ) -> Result<Self> {
+        if let Some(ref gate) = recv_gate {
+            shared.set_recv_gate_wake(gate.wake_handle());
+        }
         let (tx, rx) = std_mpsc::channel::<IbRecvCmd>();
         let shared_c = Arc::clone(&shared);
         let handle = thread::Builder::new()
@@ -336,6 +394,7 @@ impl PpIbRecvWorker {
                     full_ptr,
                     async_slot_bytes,
                     recv_peer,
+                    recv_gate,
                     shared_c,
                     rx,
                 );
@@ -353,12 +412,14 @@ impl PpIbRecvWorker {
         step_seq: u64,
         nbytes: usize,
         async_gen: Option<u64>,
+        gated: bool,
     ) -> Result<()> {
         self.tx
             .send(IbRecvCmd::Post {
                 step_seq,
                 nbytes,
                 async_gen,
+                gated,
             })
             .map_err(|_| anyhow::anyhow!("PP IB receiver thread disconnected"))
     }
@@ -387,6 +448,7 @@ fn ib_recv_worker_main(
     full_ptr: DeviceMutPtr,
     async_slot_bytes: usize,
     recv_peer: i32,
+    mut recv_gate: Option<PpIbRecvGate>,
     shared: Arc<PpIbRecvShared>,
     rx: std_mpsc::Receiver<IbRecvCmd>,
 ) {
@@ -404,6 +466,7 @@ fn ib_recv_worker_main(
                 step_seq,
                 nbytes,
                 async_gen,
+                gated,
             } => {
                 let res = (|| -> Result<()> {
                     if nbytes == 0 {
@@ -417,6 +480,12 @@ fn ib_recv_worker_main(
                         }
                         let slot = (agen as usize) & 1;
                         shared.wait_slot_consumable(slot, agen, raw_stream)?;
+                        if gated && let Some(gate) = recv_gate.as_mut() {
+                            if shared.is_aborted() {
+                                bail!("PP IB receiver aborted before gated recv");
+                            }
+                            gate.wait_ready(step_seq)?;
+                        }
                         ops_comm::recv(
                             &pp_recv_comm,
                             ring_ptrs[slot],
@@ -430,6 +499,12 @@ fn ib_recv_worker_main(
                         ev.record(raw_stream)?;
                     } else {
                         shared.wait_full_buf_free(step_seq)?;
+                        if gated && let Some(gate) = recv_gate.as_mut() {
+                            if shared.is_aborted() {
+                                bail!("PP IB receiver aborted before gated recv");
+                            }
+                            gate.wait_ready(step_seq)?;
+                        }
                         ops_comm::recv(&pp_recv_comm, full_ptr, nbytes, recv_peer, raw_stream)?;
                         stream_sync(raw_stream)?;
                     }

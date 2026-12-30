@@ -9,6 +9,10 @@ use crate::openai_types::{ChatCompletionRequest, ChatMessage};
 use crate::responses::{ResponsesRequest, try_responses_input_to_messages};
 use crate::vision_input::collect_message_media_ordered;
 
+// A child, for the helpers above.
+#[path = "media_order_tests.rs"]
+mod media_order_tests;
+
 const QWEN25_HF_TPL: &str = r#"{%- for message in messages %}
 {%- if message.role == "assistant" %}
 <|im_start|>assistant

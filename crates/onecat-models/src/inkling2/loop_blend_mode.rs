@@ -164,8 +164,8 @@ fn decide_from_headroom(
 pub(super) fn query_min_free_vram(devices: &[i32]) -> Option<u64> {
     let mut min: Option<u64> = None;
     for &device_id in devices {
-        let info = onecat_ops::device_query(device_id).ok()?;
-        min = Some(min.map_or(info.free_vram_bytes, |m: u64| m.min(info.free_vram_bytes)));
+        let free = onecat_ops::device_free_vram(device_id).ok()?;
+        min = Some(min.map_or(free, |m: u64| m.min(free)));
     }
     min
 }

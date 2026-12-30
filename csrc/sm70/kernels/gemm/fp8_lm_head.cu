@@ -9,6 +9,7 @@
 namespace {
 
 using onecat::sm70::check_kernel_launch;
+using onecat::sm70::MmaAcc8;
 using onecat::sm70::fp8_detail::int8x8_to_u32x4_fast;
 
 // ============================================================================
@@ -1193,6 +1194,7 @@ __global__ __launch_bounds__(256, 4) void lm_head_int4_qpn4_certify_stage2_kerne
 }
 
 #include "fp8_lm_head_generic.cuh"
+#include "lm_head_rows.cuh"
 
 #undef FP16_MMA_8N8K4
 
@@ -1247,7 +1249,11 @@ OnecatStatus dispatch_qpn_lm_head(const OnecatLmHeadQpnDesc* desc,
     float* ov = desc->out_vals + static_cast<size_t>(m_off) * top_k;
     int32_t* oi = desc->out_ids + static_cast<size_t>(m_off) * top_k;
 
-    if (k == 2048) {
+    if (kInt4 && rows_stage1_takes(m, n, k, ah)) {
+      const OnecatStatus first =
+          launch_rows_stage1<kTop2>(cw, sc, ah, n, vn, m, k, voff, cu_stream);
+      if (first != ONECAT_OK) return first;
+    } else if (k == 2048) {
       if constexpr (kInt4) {
         if (m <= 8) {
           lm_head_int4_qpn4_argmax_stage1_kernel<1, kTop2, 2048><<<dim3(kQpn8LmGridX, 1u, 1u), 256u, 0, cu_stream>>>(cw, sc, ah, n, vn, m, voff);

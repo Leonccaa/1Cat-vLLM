@@ -59,6 +59,7 @@ pub struct ChatSseDriver {
     cached_tokens: usize,
     completion_tokens: usize,
     reasoning_tokens: usize,
+    pub(crate) budget: crate::glimmer_budget::Counter,
     pending_logprobs: Vec<Value>,
     pending_token_ids: Vec<i32>,
     output_preview: String,
@@ -92,6 +93,7 @@ impl ChatSseDriver {
             cached_tokens: 0,
             completion_tokens: 0,
             reasoning_tokens: 0,
+            budget: None,
             pending_logprobs: Vec::new(),
             pending_token_ids: Vec::new(),
             output_preview: String::new(),
@@ -320,6 +322,7 @@ impl ChatSseDriver {
             crate::openai_types::ContextUsage::new(self.prompt_tokens, self.completion_tokens, max)
         }))
         .with_reasoning_tokens(self.reasoning_tokens)
+        .with_budget(&self.budget)
     }
 
     fn final_metrics(&self) -> Option<ResponseMetrics> {

@@ -78,6 +78,10 @@ static __device__ __forceinline__ void bounded_warp_argmax(float& val, int32_t& 
   }
 }
 
+OnecatStatus try_launch_fp16_strided_batched_decode(
+    const OnecatGemmFp16StridedBatchedDesc* desc, cudaStream_t cu_stream,
+    bool* handled);
+
 OnecatStatus try_launch_fp16_decode(OnecatSession sess,
                                     const OnecatGemmFp16Desc* desc,
                                     cudaStream_t cu_stream, bool* handled);

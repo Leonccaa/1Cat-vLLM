@@ -40,7 +40,9 @@ typedef enum OnecatKvTransferKind {
   ONECAT_KV_XFER_L2_TO_L1 = 3,
   ONECAT_KV_XFER_L2_TO_L3 = 4,
   ONECAT_KV_XFER_L3_TO_L2 = 5,
-  ONECAT_KV_XFER_CROSS_DP_MIGRATE = 6
+  ONECAT_KV_XFER_CROSS_DP_MIGRATE = 6,
+  ONECAT_KV_XFER_PD_EXPORT = 7,
+  ONECAT_KV_XFER_PD_IMPORT = 8
 } OnecatKvTransferKind;
 
 // ---- Startup Compilation & Topology Plan ----

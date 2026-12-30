@@ -1061,7 +1061,7 @@ OnecatStatus onecat_attn_paged_latent_write_fp16(
   if (!desc->src_fp16 || !desc->kv_cache_fp16 || !desc->block_table ||
       !desc->token_to_seq || !desc->positions ||
       desc->max_blocks_per_seq <= 0 || desc->block_size <= 0 ||
-      (desc->ratio != 1 && desc->ratio != 2) ||
+      (desc->ratio != 1 && desc->ratio != 2 && desc->ratio != 4) ||
       (desc->block_size % desc->ratio) != 0 || desc->dim <= 0 ||
       (desc->dim & 7) != 0) {
     onecat::detail::set_last_error(
@@ -1107,7 +1107,7 @@ OnecatStatus onecat_attn_mla_index_score_partial(
       !desc->out_scores ||
       (idx_heads != 4 && idx_heads != 8 && idx_heads != 32) ||
       page_size_comp <= 0 || max_blocks_per_seq <= 0 ||
-      (ratio != 1 && ratio != 2)) {
+      (ratio != 1 && ratio != 2 && ratio != 4)) {
     onecat::detail::set_last_error(
         "onecat_attn_mla_index_score_partial: invalid args");
     return ONECAT_ERR_INVALID_ARG;
@@ -1177,7 +1177,8 @@ OnecatStatus onecat_attn_mla_index_topk_causal(
     return ONECAT_OK;
   }
   if (!desc->scores || !desc->positions || !desc->out_topk_i32 ||
-      (desc->ratio != 1 && desc->ratio != 2) || desc->max_comp_len <= 0 ||
+      (desc->ratio != 1 && desc->ratio != 2 && desc->ratio != 4) ||
+      desc->max_comp_len <= 0 ||
       desc->max_pages_cap <= 0) {
     onecat::detail::set_last_error(
         "onecat_attn_mla_index_topk_causal: invalid args");
@@ -1249,7 +1250,7 @@ OnecatStatus onecat_attn_mla_index_topk_causal_fp16(
   }
   if (desc->num_rows <= 0 || desc->topk <= 0) return ONECAT_OK;
   if (!desc->scores || !desc->positions || !desc->out_topk_i32 ||
-      (desc->ratio != 1 && desc->ratio != 2) || desc->max_comp_len <= 0 ||
+      (desc->ratio != 1 && desc->ratio != 2 && desc->ratio != 4) || desc->max_comp_len <= 0 ||
       desc->max_pages_cap <= 0) {
     onecat::detail::set_last_error(
         "onecat_attn_mla_index_topk_causal_fp16: invalid args");
