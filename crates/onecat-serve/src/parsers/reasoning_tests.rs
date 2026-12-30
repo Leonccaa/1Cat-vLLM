@@ -365,7 +365,13 @@ fn test_deepseek_v41_and_v32_dsml_implicit_think_end_recovery() {
         "</｜DSML｜ invoke>\n",
         "</｜DSML｜ calls>",
     );
-    let parsed_ns = parse_complete(ParserFamily::DeepSeekV41, v41_omitted_close, true, true, true);
+    let parsed_ns = parse_complete(
+        ParserFamily::DeepSeekV41,
+        v41_omitted_close,
+        true,
+        true,
+        true,
+    );
     assert_eq!(
         parsed_ns.reasoning.as_deref(),
         Some("<thinking>\nNeed to inspect the repository.\n</thinking>\n")
@@ -373,7 +379,10 @@ fn test_deepseek_v41_and_v32_dsml_implicit_think_end_recovery() {
     assert!(parsed_ns.content.is_empty());
     assert_eq!(parsed_ns.tool_calls.len(), 1);
     assert_eq!(parsed_ns.tool_calls[0].name, "bash");
-    assert_eq!(parsed_ns.tool_calls[0].arguments, "{\"command\":\"ls -la\"}");
+    assert_eq!(
+        parsed_ns.tool_calls[0].arguments,
+        "{\"command\":\"ls -la\"}"
+    );
 
     // Same payload streamed 1 Unicode char at a time across multi-byte `<｜DSML｜ calls>`!
     let mut stream = OutputStreamParser::new(ParserFamily::DeepSeekV41, true, true, true);
@@ -388,7 +397,10 @@ fn test_deepseek_v41_and_v32_dsml_implicit_think_end_recovery() {
     assert!(parsed_st.content.is_empty());
     assert_eq!(parsed_st.tool_calls.len(), 1);
     assert_eq!(parsed_st.tool_calls[0].name, "bash");
-    assert_eq!(parsed_st.tool_calls[0].arguments, "{\"command\":\"ls -la\"}");
+    assert_eq!(
+        parsed_st.tool_calls[0].arguments,
+        "{\"command\":\"ls -la\"}"
+    );
 
     // 2. Explicit `<think>` opened without closing `</think>` before parallel V4.1 DSML calls.
     let v41_explicit_unclosed = concat!(
@@ -449,7 +461,13 @@ fn test_deepseek_v41_and_v32_dsml_implicit_think_end_recovery() {
         "</｜DSML｜invoke>\n",
         "</｜DSML｜function_calls>",
     );
-    let p32 = parse_complete(ParserFamily::DeepSeekV32, v32_omitted_close, true, true, true);
+    let p32 = parse_complete(
+        ParserFamily::DeepSeekV32,
+        v32_omitted_close,
+        true,
+        true,
+        true,
+    );
     assert_eq!(p32.reasoning.as_deref(), Some("Looking up docs.\n"));
     assert!(p32.content.is_empty());
     assert_eq!(p32.tool_calls.len(), 1);
