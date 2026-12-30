@@ -12,6 +12,7 @@ use crate::tokenizer::TokenizerDecode;
 use super::detokenizer::{DeferredToken, emit_deferred_token};
 use super::dp_coordinator::{DpActiveSeq, DpLockstepScheduler};
 use super::dp_policy::DpSchedulerSnapshot;
+use super::dp_tiering::STATE_RING_ANCHOR_MAX_TAIL;
 
 impl DpLockstepScheduler {
     pub fn snapshot(&self) -> DpSchedulerSnapshot {
@@ -111,8 +112,10 @@ impl DpLockstepScheduler {
             self.last_bucket_used = outcome.bucket_used;
         }
 
+        let bs = self.cfg.block_size.max(1);
         let mut finished: Vec<(u64, bool)> = Vec::new();
         let mut prefill_completed: Vec<u64> = Vec::new();
+        let mut decode_boundary_anchors: Vec<(u64, usize)> = Vec::new();
 
         for out in &outcome.outputs {
             let n_acc = (out.num_accepted as usize).min(out.tokens.len());
@@ -122,6 +125,7 @@ impl DpLockstepScheduler {
             let Some(seq) = self.active.get_mut(&out.seq_id) else {
                 continue;
             };
+            let prev_blocks = seq.kv_len / bs;
             if let Some(prev) = seq.last_token_at {
                 let per_tok_ms =
                     (now.saturating_duration_since(prev).as_secs_f64() * 1000.0) / (n_acc as f64);
@@ -139,6 +143,20 @@ impl DpLockstepScheduler {
                     .record_spec_round(out.draft_proposed as usize, n_acc.saturating_sub(1));
             }
 
+            if is_prefill && self.pd_pending_prefills.contains_key(&out.seq_id) {
+                let first_tok = out.tokens[0];
+                let first_lp =
+                    out.logprobs[0]
+                        .is_finite()
+                        .then(|| crate::request::TokenLogprobInfo {
+                            logprob: out.logprobs[0],
+                            top_logprobs: Vec::new(),
+                        });
+                let _ = self.pd_on_prefill_done(out.seq_id, first_tok, first_lp);
+                prefill_completed.push(out.seq_id);
+                finished.push((out.seq_id, true));
+                continue;
+            }
             let done = apply_seq_tokens(
                 seq,
                 &out.tokens[..n_acc],
@@ -147,15 +165,43 @@ impl DpLockstepScheduler {
                 tokenizer,
                 &mut self.total_completion_tokens,
             );
+            let new_blocks = seq.kv_len / bs;
+            if is_prefill && !seq.is_prefilling() && !seq.req.tx.is_closed() {
+                prefill_completed.push(out.seq_id);
+            }
             if done || seq.req.tx.is_closed() {
                 finished.push((out.seq_id, done));
-            } else if is_prefill && !seq.is_prefilling() {
-                prefill_completed.push(out.seq_id);
+            } else if !is_prefill && new_blocks > prev_blocks {
+                let aligned = new_blocks * bs;
+                if seq.kv_len.saturating_sub(aligned) <= STATE_RING_ANCHOR_MAX_TAIL {
+                    decode_boundary_anchors.push((out.seq_id, aligned));
+                }
+            }
+        }
+
+        if is_prefill && self.cfg.enable_prefix_cache {
+            let boundary_paused: Vec<(u64, usize)> = self
+                .active
+                .iter()
+                .filter_map(|(&id, s)| {
+                    let aligned_prompt = (s.req.prompt_tokens.len() / bs) * bs;
+                    (s.is_prefilling()
+                        && s.prompt_processed == aligned_prompt
+                        && aligned_prompt >= bs.saturating_mul(2))
+                    .then_some((id, aligned_prompt))
+                })
+                .collect();
+            for (seq_id, aligned) in boundary_paused {
+                self.anchor_prefix_at(seq_id, aligned, true);
             }
         }
 
         for seq_id in prefill_completed {
             self.anchor_completed_prompt_prefix(seq_id);
+        }
+
+        for (seq_id, aligned) in decode_boundary_anchors {
+            self.anchor_prefix_at(seq_id, aligned, false);
         }
 
         for (seq_id, cache_prefix) in finished {
@@ -164,7 +210,7 @@ impl DpLockstepScheduler {
     }
 }
 
-fn apply_seq_tokens<T: TokenizerDecode>(
+pub(super) fn apply_seq_tokens<T: TokenizerDecode>(
     seq: &mut DpActiveSeq,
     tokens: &[i32],
     eos_token_ids: &[i32],

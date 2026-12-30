@@ -144,6 +144,12 @@ fn lockstep_dp2_pure_phase_prefill_to_spec_decode_and_prefix_reuse() {
     );
     assert_eq!(step2.step_req.spec_k, 5);
     assert_eq!(step2.step_req.active_dp_mask, 0b11);
+    // 1024-tok p1 is anchored immediately at prefill completion before decode advances the ring.
+    assert_eq!(step2.kv_transfers.len(), 1);
+    assert_eq!(
+        step2.kv_transfers[0].kind,
+        OnecatKvTransferKind::ONECAT_KV_XFER_L1_SAVE
+    );
 
     out1.step_id = step2.step_req.step_id;
     out1.outputs[0].num_accepted = 2;
@@ -167,9 +173,10 @@ fn lockstep_dp2_pure_phase_prefill_to_spec_decode_and_prefix_reuse() {
     assert!(fin2.finish_reason.is_some());
     assert_eq!(sched.snapshot().running_reqs, 0);
 
-    // 1024-tok p1 admits to L1 immediately; 512-tok 1-shot p2 is filtered by TinyLFU!
+    // p1 was already anchored at prefill completion (no duplicate L1_SAVE on release);
+    // 512-tok 1-shot p2 is filtered by TinyLFU!
     let pending_saves = sched.take_pending_kv_transfers();
-    assert_eq!(pending_saves.len(), 1);
+    assert!(pending_saves.is_empty());
     assert_eq!(sched.snapshot().tiny_lfu_rejects, 1);
 
     // Idle offload plans L1->L2/L3 mirror for the admitted 1024-tok prefix.
@@ -702,39 +709,49 @@ fn prompt_end_anchor_survives_generation_crossing_block_boundary() {
     cfg.spec_max_k = 0;
     let mut sched = DpLockstepScheduler::new(cfg);
 
-    // 2040-tok prompt = 3 full 512-tok blocks (1536) + 504 remainder tokens.
-    // Generating 16 tokens pushes kv_len to 2055 (4 full blocks = 2048), crossing block #3!
+    // 2040-tok prompt = 3 full 512-tok blocks (1536) + 504 remainder tokens (>128 ring headroom).
+    // Scheduler splits cleanly at the 1536 boundary so the sliding state snapshot is captured
+    // bit-exactly before processing the 504-tok tail, and also captures the 2048 boundary during decode.
     let shared_doc: Vec<i32> = (10_000..11_536).collect();
     let mut p1 = shared_doc.clone();
     p1.extend(std::iter::repeat_n(42, 504));
     let (r1, _rx1) = make_req(1, p1, 16);
     sched.enqueue(r1);
 
+    // Single unsplit wave: 0..2040 (is_final=true); in-wave anchor captures 1536 bit-exactly!
     let s1 = sched.build_next_step().unwrap();
     let d1 = &s1.step_req.dp_batches[0].seqs[0];
+    assert_eq!(d1.start_pos, 0);
+    assert_eq!(d1.num_tokens, 2040);
+    assert_eq!(d1.flags & 1, 1);
     sched.commit_step_with_phase(
         &CompiledStepOutcome {
             step_id: s1.step_req.step_id,
             outputs: vec![make_single_out(1, d1.req_slot, 0, 500)],
-            device_step_ms: 4.0,
+            device_step_ms: 3.0,
             comm_ms: 0.0,
             bucket_used: 1,
         },
         &DummyTokenizer,
         true,
     );
-    // Prompt-end anchor (1536 toks) must be saved IMMEDIATELY upon prefill completion!
-    let pf_saves = sched.take_pending_kv_transfers();
-    assert_eq!(pf_saves.len(), 1);
+    let pending = sched.take_pending_kv_transfers();
+    assert_eq!(pending.len(), 1);
     assert_eq!(
-        pf_saves[0].kind,
+        pending[0].kind,
         OnecatKvTransferKind::ONECAT_KV_XFER_L1_SAVE
     );
-    assert_eq!(pf_saves[0].src_pages.len(), 3);
+    assert_eq!(pending[0].src_pages.len(), 3);
 
     // Generate 15 more tokens so kv_len crosses 2048 (4 blocks) and finishes seq 1.
+    let mut saw_2048_save = false;
     for step_i in 1..16 {
         let dec = sched.build_next_step().unwrap();
+        if dec.kv_transfers.iter().any(|t| {
+            t.kind == OnecatKvTransferKind::ONECAT_KV_XFER_L1_SAVE && t.src_pages.len() == 4
+        }) {
+            saw_2048_save = true;
+        }
         let sd = &dec.step_req.dp_batches[0].seqs[0];
         sched.commit_step_with_phase(
             &CompiledStepOutcome {
@@ -748,7 +765,14 @@ fn prompt_end_anchor_survives_generation_crossing_block_boundary() {
             false,
         );
     }
-    let _ = sched.take_pending_kv_transfers();
+    let final_saves = sched.take_pending_kv_transfers();
+    if final_saves
+        .iter()
+        .any(|t| t.kind == OnecatKvTransferKind::ONECAT_KV_XFER_L1_SAVE && t.src_pages.len() == 4)
+    {
+        saw_2048_save = true;
+    }
+    assert!(saw_2048_save, "expected decode boundary L1_SAVE at 2048");
 
     // Sibling request sharing `shared_doc` (1536 toks) with a different question MUST hit 1536!
     let mut p2 = shared_doc;

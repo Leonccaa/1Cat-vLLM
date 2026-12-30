@@ -13,7 +13,9 @@ use fancy_regex::Regex;
 use serde::Deserialize;
 use serde_json::Value;
 
-use crate::tokenizer_parts::{cuts_out_no_blank, line_breaks_end_matches, normalizes_parts_alike};
+use crate::tokenizer_parts::{
+    cuts_out_no_blank, is_identity_normalizer, line_breaks_end_matches, normalizes_parts_alike,
+};
 
 const DEFAULT_TEKKEN_SPECIAL_TOKENS: usize = 1000;
 
@@ -519,12 +521,13 @@ impl OnecatTokenizer {
             Self::HuggingFace(t) => t,
         };
         let normalizer = serde_json::to_value(t.get_normalizer()).ok()?;
+        let identity_norm = is_identity_normalizer(&normalizer);
         let normalizer_ok = normalizes_parts_alike(&normalizer);
         let pre_tokenizer = serde_json::to_string(&t.get_pre_tokenizer()).ok()?;
         let added = t.get_added_tokens_decoder();
         let plain = added
             .values()
-            .all(|a| !(a.normalized || a.lstrip || a.rstrip || a.single_word));
+            .all(|a| !(a.lstrip || a.rstrip || a.single_word) && (identity_norm || !a.normalized));
         let pre_ok = !pre_tokenizer.contains("Metaspace")
             && !pre_tokenizer.contains("\"add_prefix_space\":true");
         (normalizer_ok && pre_ok && plain)

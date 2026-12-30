@@ -10,24 +10,20 @@
 //   - Decode-time step-boundary cross-DP skew live rebalance (`CROSS_DP_MIGRATE`)
 //   - TinyLFU short-prompt L1 admission filter, linear turn-chain compaction & idle tier-down.
 
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{HashMap, VecDeque};
 use std::time::Instant;
 
-use onecat_kv::{
-    DpPrefixDirectory, DpRoutingDecision, DpRoutingPolicy, L3NvmeKvCache, PagedKvPool, PrefixKey,
-};
+use onecat_kv::{DpPrefixDirectory, DpRoutingPolicy, L3NvmeKvCache, PagedKvPool, PrefixKey};
 use onecat_ops::{CompiledKvTransfer, CompiledStepRequest, OnecatKvTransferKind};
 use onecat_plan::TopologyConfig;
 
-use crate::request::{FinishReason, GenerateRequest, TokenOutput};
+use crate::request::GenerateRequest;
 
 use super::detokenizer::SeqDetokState;
 use super::dp_policy::{
-    DpRollingWindow, DpSotaPolicyConfig, PrefillLane, WaitingOrderKey,
-    can_admit_onto_dp_prefill_wave, classify_prefill_lane, coalesce_window, min_decode_quantum_for,
-    rank_waiting_candidates, sibling_prefix_fingerprint, vision_salted_prefix_tokens,
+    DpRollingWindow, DpSotaPolicyConfig, min_decode_quantum_for, vision_salted_prefix_tokens,
 };
-use super::dp_tiering::{DpAnchorCache, DpHostL2Dir};
+use super::dp_tiering::{DpAnchorCache, DpHostL2Dir, STATE_RING_ANCHOR_MAX_TAIL};
 use super::policy::SchedulerPhase;
 
 #[cfg(test)]
@@ -137,11 +133,13 @@ pub struct DpLockstepScheduler {
     pub(super) l3_nvme: L3NvmeKvCache,
     pub(super) waiting: VecDeque<WaitingDpItem>,
     pub(super) active: HashMap<u64, DpActiveSeq>,
+    pub(super) pd_pending_prefills: HashMap<u64, super::dp_pd::PendingCompiledPdPrefill>,
+    pub(super) completed_pd_prefills: Vec<super::dp_pd::CompletedCompiledPdPrefill>,
     pub(super) pending_kv_transfers: Vec<CompiledKvTransfer>,
     pub(super) next_step_id: u64,
     pub(super) decode_quantum_steps: u32,
-    consec_prefill_steps: u32,
-    cold_defer_waves: u32,
+    pub(super) consec_prefill_steps: u32,
+    pub(super) cold_defer_waves: u32,
     pub(super) steps_since_rebalance: u32,
     pub(super) phase: SchedulerPhase,
     pub(super) total_prompt_tokens: u64,
@@ -210,6 +208,8 @@ impl DpLockstepScheduler {
             l3_nvme,
             waiting: VecDeque::new(),
             active: HashMap::new(),
+            pd_pending_prefills: HashMap::new(),
+            completed_pd_prefills: Vec::new(),
             pending_kv_transfers: Vec::new(),
             next_step_id: 1,
             decode_quantum_steps: 0,
@@ -262,6 +262,17 @@ impl DpLockstepScheduler {
         !self.waiting.is_empty() || !self.active.is_empty()
     }
 
+    /// Minimum free-block ratio (`free / total`) across all DP L1 KV partitions.
+    pub fn l1_free_block_ratio(&self) -> f64 {
+        self.partitions
+            .iter()
+            .map(|p| {
+                let total = p.kv_pool.total_blocks().max(1);
+                p.kv_pool.free_blocks() as f64 / total as f64
+            })
+            .fold(1.0_f64, f64::min)
+    }
+
     #[inline]
     pub fn l3_nvme(&self) -> &L3NvmeKvCache {
         &self.l3_nvme
@@ -281,21 +292,40 @@ impl DpLockstepScheduler {
         for seq_id in ids {
             self.release_seq(seq_id, false);
         }
+        self.pd_abort_pending_prefills("compiled scheduler aborted");
         self.phase = SchedulerPhase::Idle;
     }
 
     /// Prunes client-cancelled requests and releases their physical KV pages and request slots.
     pub fn prune_cancelled(&mut self) {
-        self.waiting
-            .retain(|item| !item.req.cancel.is_cancelled() && !item.req.tx.is_closed());
+        let pd_map = &mut self.pd_pending_prefills;
+        self.waiting.retain(|item| {
+            let is_pd = pd_map.contains_key(&item.req.id);
+            let alive = !item.req.cancel.is_cancelled() && (is_pd || !item.req.tx.is_closed());
+            if !alive
+                && is_pd
+                && let Some(p) = pd_map.remove(&item.req.id)
+            {
+                let _ = p
+                    .ready_tx
+                    .send(Err(anyhow::anyhow!("PD prefill cancelled")));
+            }
+            alive
+        });
         let dead: Vec<u64> = self
             .active
             .iter()
             .filter_map(|(&id, s)| {
-                (s.req.cancel.is_cancelled() || s.req.tx.is_closed()).then_some(id)
+                let is_pd = self.pd_pending_prefills.contains_key(&id);
+                (s.req.cancel.is_cancelled() || (!is_pd && s.req.tx.is_closed())).then_some(id)
             })
             .collect();
         for id in dead {
+            if let Some(p) = self.pd_pending_prefills.remove(&id) {
+                let _ = p
+                    .ready_tx
+                    .send(Err(anyhow::anyhow!("PD prefill cancelled")));
+            }
             self.release_seq(id, false);
         }
     }
@@ -303,6 +333,41 @@ impl DpLockstepScheduler {
     /// Admits waiting requests onto optimal DP partitions and builds the next lockstep step.
     /// Strictly enforces pure-phase separation (`PREFILL` vs `DECODE`/`SPEC_ROUND`) while using
     /// `Min-Decode-Quantum` + adaptive coalescing and Anti-HoL 3-lane admission.
+    /// Returns `(seq_id, wait_ms)` if the coordinator is transitioning from Idle into a multi-DP
+    /// long cold prompt (`>= 2048` tokens). Wakes immediately on the Condvar as soon as request #2
+    /// arrives so simultaneous bursts pair into lockstep DP2 waves instead of splitting 1+2+2+...+1,
+    /// while leaving short prompts (`< 2048`) and C=1 decode at 0 ms wait.
+    /// Returns `(seq_id, blind_wait_ms, peer_wait_ms)` when transitioning from Idle into a
+    /// multi-DP long prompt (`>= 2048` tokens):
+    /// - `blind_wait_ms`: used only when NO peer HTTP request is currently parsing/tokenizing
+    ///   (`0ms` for `>= 12K` prompts whose own parse/tokenize time already exceeds burst arrival
+    ///   jitter, giving true solo `C=1` requests zero idle wait).
+    /// - `peer_wait_ms`: ceiling when `pending_http_admissions > 0` (another request is actively
+    ///   parsing/tokenizing right now); wakes immediately on Condvar as soon as the peer submits
+    ///   or errors out.
+    pub fn idle_burst_coalesce_target(&self) -> Option<(u64, u64, u64)> {
+        if self.active.is_empty() && self.partitions.len() >= 2 && self.waiting.len() == 1 {
+            let len = self.waiting[0].req.prompt_tokens.len();
+            if len < 2_048 {
+                return None;
+            }
+            let blind_ms = if len >= 12_288 { 0 } else { 2 };
+            let peer_ms = if len >= 262_144 {
+                200
+            } else if len >= 131_072 {
+                150
+            } else if len >= 32_768 {
+                100
+            } else if len >= 12_288 {
+                60
+            } else {
+                25
+            };
+            return Some((self.waiting[0].req.id, blind_ms, peer_ms));
+        }
+        None
+    }
+
     pub fn build_next_step(&mut self) -> Option<PlannedLockstepStep> {
         self.prune_cancelled();
         let mut kv_transfers = std::mem::take(&mut self.pending_kv_transfers);
@@ -347,363 +412,6 @@ impl DpLockstepScheduler {
         None
     }
 
-    fn should_defer_admit_for_coalesce(&self, active_decoders: usize) -> bool {
-        if self.waiting.is_empty() || active_decoders == 0 {
-            return false;
-        }
-        let quantum = min_decode_quantum_for(active_decoders);
-        if self.decode_quantum_steps < quantum {
-            return true;
-        }
-        let dp_size = self.partitions.len().max(1);
-        if self.waiting.len() >= dp_size {
-            let total_uncached: usize = self
-                .waiting
-                .iter()
-                .map(|item| {
-                    let (matched, _) = self
-                        .prefix_dir
-                        .estimate_best_match(&item.req.prompt_tokens, 0);
-                    item.req.prompt_tokens.len().saturating_sub(matched)
-                })
-                .sum();
-            if total_uncached >= self.cfg.prefill_chunk_per_dp || self.waiting.len() >= dp_size * 2
-            {
-                return false;
-            }
-        }
-        let window = coalesce_window(active_decoders);
-        let oldest_wait = self
-            .waiting
-            .iter()
-            .map(|item| item.enqueued_at.elapsed())
-            .max()
-            .unwrap_or_default();
-        oldest_wait < window
-    }
-
-    fn admit_waiting(&mut self) -> Vec<CompiledKvTransfer> {
-        let mut transfers = Vec::new();
-        if self.waiting.is_empty() {
-            return transfers;
-        }
-
-        let max_pool_blocks = self.cfg.usable_kv_pages_per_dp.max(1);
-        let mut valid_queue: Vec<WaitingDpItem> = Vec::with_capacity(self.waiting.len());
-        while let Some(item) = self.waiting.pop_front() {
-            let plen = item.req.prompt_tokens.len();
-            let prompt_blocks = plen.div_ceil(self.cfg.block_size.max(1));
-            if plen == 0 || plen > self.cfg.max_context || prompt_blocks > max_pool_blocks {
-                let (reason, prompt_tokens, cached_tokens, text_delta) =
-                    if let Some(d) = item.preempted_detok {
-                        (
-                            FinishReason::Length,
-                            d.prompt_len,
-                            d.cached_tokens,
-                            d.decoded_text[d.emitted_len..].to_owned(),
-                        )
-                    } else {
-                        (FinishReason::CapacityExceeded, plen, 0, String::new())
-                    };
-                let _ = item.req.tx.send(TokenOutput {
-                    token_id: -1,
-                    text_delta,
-                    finish_reason: Some(reason),
-                    prompt_tokens,
-                    cached_tokens,
-                    completion_tokens: item.preempted_generated_tokens.len(),
-                    logprob_info: None,
-                    matched_stop: None,
-                    telemetry: None,
-                });
-            } else {
-                valid_queue.push(item);
-            }
-        }
-        if valid_queue.is_empty() {
-            return transfers;
-        }
-
-        let mut keys: Vec<WaitingOrderKey> = valid_queue
-            .iter()
-            .enumerate()
-            .map(|(idx, item)| {
-                let ptoks = vision_salted_prefix_tokens(
-                    &item.req.prompt_tokens,
-                    &item.req.vision_images,
-                    self.cfg.block_size,
-                );
-                let (matched, grp_hash) = self.prefix_dir.estimate_best_match(&ptoks, 0);
-                let uncached = item.req.prompt_tokens.len().saturating_sub(matched);
-                WaitingOrderKey {
-                    lane: if item.is_preempted() {
-                        PrefillLane::ShortWarm
-                    } else {
-                        classify_prefill_lane(uncached)
-                    },
-                    prefix_group_hash: grp_hash,
-                    matched_tokens: matched,
-                    uncached_tokens: uncached,
-                    fifo_idx: idx,
-                }
-            })
-            .collect();
-
-        let has_warm = keys.iter().any(|k| k.lane != PrefillLane::ColdHeavy);
-        let has_cold = keys.iter().any(|k| k.lane == PrefillLane::ColdHeavy);
-        let force_cold = has_cold && self.cold_defer_waves >= self.cfg.sota.cold_defer_cap;
-        let warm_bypass_cold = has_warm && has_cold && !force_cold;
-
-        rank_waiting_candidates(&mut keys, force_cold);
-        // Always prioritize preempted sequences resuming ahead of fresh arrivals.
-        let is_preempted_flags: Vec<bool> = valid_queue
-            .iter()
-            .map(WaitingDpItem::is_preempted)
-            .collect();
-        keys.sort_by_key(|k| !is_preempted_flags[k.fifo_idx]);
-
-        let dp_size = self.partitions.len();
-        let chunk_per_dp = self.cfg.prefill_chunk_per_dp.max(1);
-        let sib_min_uncached = (chunk_per_dp / 2).max(1);
-        let bs = self.cfg.block_size.max(1);
-        let mut active_decoders_per_dp = vec![0usize; dp_size];
-        let mut dp_prefill_rem = vec![0usize; dp_size];
-        let mut dp_prefill_cnt = vec![0usize; dp_size];
-        let mut active_sibling_fps: HashSet<u64> = HashSet::new();
-        for s in self.active.values() {
-            if s.dp_rank >= dp_size {
-                continue;
-            }
-            if s.is_prefilling() {
-                let rem = s.req.prompt_tokens.len().saturating_sub(s.prompt_processed);
-                dp_prefill_rem[s.dp_rank] = dp_prefill_rem[s.dp_rank].saturating_add(rem);
-                dp_prefill_cnt[s.dp_rank] += 1;
-                if s.req.prompt_tokens.len() >= sib_min_uncached {
-                    let salted =
-                        vision_salted_prefix_tokens(&s.req.prompt_tokens, &s.req.vision_images, bs);
-                    let fp = sibling_prefix_fingerprint(&salted, bs);
-                    if fp != 0 {
-                        active_sibling_fps.insert(fp);
-                    }
-                }
-            } else {
-                active_decoders_per_dp[s.dp_rank] += 1;
-            }
-        }
-        let mut loads: Vec<usize> = self.partitions.iter().map(|p| p.active_count).collect();
-        let mut slots: Vec<Option<WaitingDpItem>> = valid_queue.into_iter().map(Some).collect();
-        let mut admitted_warm = false;
-        let mut admitted_cold = false;
-
-        for key in &keys {
-            let is_preempted = is_preempted_flags[key.fifo_idx];
-            if !is_preempted && warm_bypass_cold && key.lane == PrefillLane::ColdHeavy {
-                continue;
-            }
-            let Some(item_ref) = slots[key.fifo_idx].as_ref() else {
-                continue;
-            };
-            let salted = vision_salted_prefix_tokens(
-                &item_ref.req.prompt_tokens,
-                &item_ref.req.vision_images,
-                bs,
-            );
-            let sib_fp = sibling_prefix_fingerprint(&salted, bs);
-            if !is_preempted
-                && sib_fp != 0
-                && key.uncached_tokens >= sib_min_uncached
-                && active_sibling_fps.contains(&sib_fp)
-            {
-                continue;
-            }
-            let decision = self
-                .prefix_dir
-                .route(&salted, 0, &loads, self.cfg.max_slots_per_dp);
-            let Some(mut decision) = decision else {
-                break;
-            };
-            let mut target_dp = decision.target_dp();
-            let prompt_blocks = item_ref.req.prompt_tokens.len().div_ceil(bs).max(1);
-            let uncached_blocks = key.uncached_tokens.div_ceil(bs).max(1);
-            let needed_blocks = uncached_blocks.min(max_pool_blocks);
-            let reserve = self.dp_decode_reserve(target_dp, active_decoders_per_dp[target_dp]);
-            let wave_ok = is_preempted
-                || can_admit_onto_dp_prefill_wave(
-                    dp_prefill_rem[target_dp],
-                    dp_prefill_cnt[target_dp],
-                    key.uncached_tokens,
-                    chunk_per_dp,
-                );
-            let kv_ok = self.partitions[target_dp].kv_pool.free_blocks()
-                >= needed_blocks.saturating_add(reserve);
-
-            if !kv_ok || !wave_ok {
-                if !wave_ok && kv_ok && decision.matched_blocks() > 0 {
-                    continue;
-                }
-                let fallback_dp = (0..dp_size)
-                    .filter(|&d| {
-                        d != target_dp
-                            && loads[d] < self.cfg.max_slots_per_dp
-                            && (is_preempted
-                                || can_admit_onto_dp_prefill_wave(
-                                    dp_prefill_rem[d],
-                                    dp_prefill_cnt[d],
-                                    key.uncached_tokens,
-                                    chunk_per_dp,
-                                ))
-                            && self.partitions[d].kv_pool.free_blocks()
-                                >= prompt_blocks.saturating_add(
-                                    self.dp_decode_reserve(d, active_decoders_per_dp[d]),
-                                )
-                    })
-                    .min_by_key(|&d| (dp_prefill_rem[d], loads[d]));
-                let Some(fb) = fallback_dp else {
-                    continue;
-                };
-                target_dp = fb;
-                decision = DpRoutingDecision::DirectAdmit {
-                    dp_rank: fb,
-                    matched_blocks: 0,
-                };
-            }
-
-            let Some(req_slot) = self.partitions[target_dp].alloc_slot() else {
-                continue;
-            };
-            let Some(item) = slots[key.fifo_idx].take() else {
-                self.partitions[target_dp].free_slot(req_slot);
-                continue;
-            };
-
-            self.queue_wait_window
-                .record(item.enqueued_at.elapsed().as_secs_f64() * 1000.0);
-            if key.lane == PrefillLane::ColdHeavy {
-                admitted_cold = true;
-            } else {
-                admitted_warm = true;
-            }
-
-            let seq_id = item.req.id;
-            self.admit_one_seq(item, target_dp, req_slot, decision, &mut transfers);
-            loads[target_dp] = self.partitions[target_dp].active_count;
-            if let Some(admitted) = self.active.get(&seq_id) {
-                let rem = admitted
-                    .req
-                    .prompt_tokens
-                    .len()
-                    .saturating_sub(admitted.prompt_processed);
-                dp_prefill_rem[target_dp] = dp_prefill_rem[target_dp].saturating_add(rem);
-                dp_prefill_cnt[target_dp] += 1;
-                if sib_fp != 0 && rem >= sib_min_uncached {
-                    active_sibling_fps.insert(sib_fp);
-                }
-            }
-            if loads.iter().all(|&l| l >= self.cfg.max_slots_per_dp) && dp_size > 0 {
-                break;
-            }
-        }
-
-        for item in slots.into_iter().flatten() {
-            self.waiting.push_back(item);
-        }
-
-        if admitted_cold {
-            self.cold_defer_waves = 0;
-        } else if warm_bypass_cold && admitted_warm {
-            self.cold_defer_waves = self.cold_defer_waves.saturating_add(1);
-            self.hol_bypasses = self.hol_bypasses.saturating_add(1);
-        }
-
-        transfers
-    }
-
-    /// Always reserves decode headroom whenever active decoders are present (including for
-    /// resuming preempted sequences) to prevent immediate re-admit preemption ping-pong storms.
-    #[inline]
-    fn dp_decode_reserve(&self, dp: usize, active_decoders: usize) -> usize {
-        if active_decoders == 0 || self.cfg.sota.decode_reserve_blocks_per_seq == 0 {
-            return 0;
-        }
-        let total = self.partitions[dp].kv_pool.total_blocks();
-        if total < 32 {
-            return 0;
-        }
-        active_decoders
-            .saturating_mul(self.cfg.sota.decode_reserve_blocks_per_seq)
-            .min(total / 8)
-    }
-
-    fn admit_one_seq(
-        &mut self,
-        item: WaitingDpItem,
-        target_dp: usize,
-        req_slot: i32,
-        decision: DpRoutingDecision,
-        transfers: &mut Vec<CompiledKvTransfer>,
-    ) {
-        let req = item.req;
-        let enqueued_at = item.enqueued_at;
-        let is_resume = item.preempted_detok.is_some();
-        let seq_id = req.id;
-        let prompt_len = req.prompt_tokens.len();
-        self.prefix_cache_lookups = self.prefix_cache_lookups.saturating_add(1);
-        self.prefix_cache_total_prompt_tokens = self
-            .prefix_cache_total_prompt_tokens
-            .saturating_add(prompt_len as u64);
-
-        let prefix_tokens = vision_salted_prefix_tokens(
-            &req.prompt_tokens,
-            &req.vision_images,
-            self.cfg.block_size,
-        );
-        let (cached_tokens, parent_prefix_hash) = self.attach_admitted_prefix(
-            seq_id,
-            &prefix_tokens,
-            target_dp,
-            req_slot,
-            decision,
-            transfers,
-        );
-        self.drain_evicted_dp(target_dp);
-
-        if cached_tokens > 0 {
-            self.prefix_cache_hits = self.prefix_cache_hits.saturating_add(1);
-            self.prefix_cache_hit_tokens = self
-                .prefix_cache_hit_tokens
-                .saturating_add(cached_tokens as u64);
-        }
-        if !is_resume {
-            self.total_prompt_tokens = self.total_prompt_tokens.saturating_add(prompt_len as u64);
-        }
-
-        let all_tokens = req.prompt_tokens.clone();
-        let detok = item.preempted_detok.unwrap_or_else(|| {
-            SeqDetokState::new(
-                prompt_len,
-                cached_tokens,
-                req.sampling.stop_strings.clone(),
-                req.tx.clone(),
-            )
-            .with_queued_at(enqueued_at)
-        });
-        self.active.insert(
-            seq_id,
-            DpActiveSeq {
-                req,
-                dp_rank: target_dp,
-                req_slot,
-                prompt_processed: cached_tokens,
-                kv_len: cached_tokens,
-                parent_prefix_hash,
-                last_token_at: None,
-                generated_tokens: item.preempted_generated_tokens,
-                all_tokens,
-                detok,
-            },
-        );
-    }
-
     pub(super) fn release_seq(&mut self, seq_id: u64, cache_prefix: bool) {
         let Some(seq) = self.active.remove(&seq_id) else {
             return;
@@ -721,6 +429,8 @@ impl DpLockstepScheduler {
             );
             let commit_tokens = salted_commit.as_ref();
             let full_blocks = commit_tokens.len() / self.cfg.block_size;
+            let aligned_len = full_blocks * self.cfg.block_size;
+            let ring_tail = commit_tokens.len().saturating_sub(aligned_len);
             let key = PrefixKey::from_tokens(commit_tokens, self.cfg.block_size);
             let tip_hash = key.block_hashes.last().copied().unwrap_or(0);
             if tip_hash != 0
@@ -728,41 +438,50 @@ impl DpLockstepScheduler {
                     .prefix_dir
                     .should_admit_l1(tip_hash, commit_tokens.len())
             {
-                self.partitions[dp]
-                    .kv_pool
-                    .commit_prefix_blocks(seq_id, commit_tokens);
-                let _ = self.partitions[dp].kv_pool.attach_state_anchor(tip_hash);
+                let already_anchored = self.dp_anchors[dp].contains(tip_hash);
                 let mut saved_pages = Vec::new();
-                if full_blocks > 0
+                if full_blocks > 0 && !already_anchored && ring_tail <= STATE_RING_ANCHOR_MAX_TAIL {
+                    self.partitions[dp]
+                        .kv_pool
+                        .commit_prefix_blocks(seq_id, commit_tokens);
+                    let _ = self.partitions[dp].kv_pool.attach_state_anchor(tip_hash);
+                    if let Some(pages) = self.partitions[dp].kv_pool.block_table(seq_id) {
+                        let count = full_blocks.min(pages.len());
+                        saved_pages = pages[..count].to_vec();
+                        self.dp_anchors[dp].insert(tip_hash, saved_pages.clone());
+                        self.pending_kv_transfers.push(CompiledKvTransfer {
+                            kind: OnecatKvTransferKind::ONECAT_KV_XFER_L1_SAVE,
+                            src_dp: dp as u32,
+                            dst_dp: dp as u32,
+                            src_slot: seq.req_slot,
+                            dst_slot: -1,
+                            prefix_hash: tip_hash,
+                            src_pages: saved_pages.clone(),
+                            dst_pages: Vec::new(),
+                            pd_params: [0; 3],
+                        });
+                    }
+                    self.prefix_dir.record_resident(dp, &key.block_hashes);
+                    let _ = self.prefix_dir.record_turn_extension(
+                        dp,
+                        seq.parent_prefix_hash,
+                        tip_hash,
+                        commit_tokens.len(),
+                    );
+                } else if full_blocks > 0
+                    && already_anchored
                     && let Some(pages) = self.partitions[dp].kv_pool.block_table(seq_id)
                 {
                     let count = full_blocks.min(pages.len());
                     saved_pages = pages[..count].to_vec();
-                    self.dp_anchors[dp].insert(tip_hash, saved_pages.clone());
-                    self.pending_kv_transfers.push(CompiledKvTransfer {
-                        kind: OnecatKvTransferKind::ONECAT_KV_XFER_L1_SAVE,
-                        src_dp: dp as u32,
-                        dst_dp: dp as u32,
-                        src_slot: seq.req_slot,
-                        dst_slot: -1,
-                        prefix_hash: tip_hash,
-                        src_pages: saved_pages.clone(),
-                        dst_pages: Vec::new(),
-                    });
                 }
-                self.prefix_dir.record_resident(dp, &key.block_hashes);
-                let _ = self.prefix_dir.record_turn_extension(
-                    dp,
-                    seq.parent_prefix_hash,
-                    tip_hash,
-                    commit_tokens.len(),
-                );
-                // Under L1 pressure (>= 50% used), proactively back up to L2 DRAM before eviction!
+                // Defer mid-burst L1->L2 mirroring unless L1 is under true eviction pressure
+                // (>= 90% used) or the engine is idle; L1_SAVE prefix anchoring remains immediate.
                 let total_b = self.partitions[dp].kv_pool.total_blocks();
                 let free_b = self.partitions[dp].kv_pool.free_blocks();
                 if self.l2_dir.is_enabled()
                     && !saved_pages.is_empty()
-                    && free_b.saturating_mul(2) <= total_b
+                    && free_b.saturating_mul(10) <= total_b
                 {
                     let mut extra_ops = Vec::new();
                     self.enqueue_l1_to_l2_mirror(dp, -1, tip_hash, saved_pages, &mut extra_ops);

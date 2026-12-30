@@ -245,6 +245,7 @@ pub(super) fn handle_pp_control_cmd(
             }
             PdControlCmd::EnqueuePrefill {
                 xfer_id,
+                decode_cached_blocks: _,
                 req,
                 ready_tx,
             } => {
@@ -285,6 +286,10 @@ pub(super) fn handle_pp_control_cmd(
                     }
                 });
                 let _ = reply_tx.send(res);
+            }
+            other @ (PdControlCmd::ActivateCompiledDecode { .. }
+            | PdControlCmd::ReleaseCompiledShm { .. }) => {
+                other.fail("compiled SHM PD command is unsupported on PP loop");
             }
         },
         other => super::single_node_control::fail_control_cmd(

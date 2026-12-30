@@ -10,9 +10,12 @@ mod commit;
 mod decode_interruption;
 mod decode_snapshot;
 mod detokenizer;
+mod dp_admission;
 mod dp_commit;
 pub mod dp_coordinator;
+mod dp_pd;
 pub mod dp_policy;
+mod dp_preemption;
 mod dp_step_builder;
 mod dp_tiering;
 mod lane;
@@ -1377,6 +1380,8 @@ pub(super) fn pack_block_tables(rows: &[Vec<i32>], max_blocks: usize) -> Vec<i32
     flat
 }
 
+#[cfg(test)]
+mod dp_coordinator_wave4c_tests;
 #[cfg(test)]
 mod dp_fairness_tests;
 #[cfg(test)]

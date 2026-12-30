@@ -224,6 +224,7 @@ pub(crate) fn prepare_anthropic_prompt(
 pub async fn anthropic_messages_handler(
     State(state): State<ServeState>,
     ext_span: Option<Extension<ActiveRequestSpan>>,
+    ext_admit: Option<Extension<onecat_engine::HttpAdmissionTicket>>,
     ApiJson(req): ApiJson<AnthropicMessagesRequest>,
 ) -> Response {
     let span = ext_span.map_or_else(ActiveRequestSpan::disabled, |Extension(s)| s);
@@ -426,6 +427,7 @@ pub async fn anthropic_messages_handler(
         token_mask,
         lora_adapter,
     );
+    crate::release_admission(ext_admit);
     let msg_id = format!("msg_{}", Uuid::new_v4().simple());
     let parser_family = state.parser_family;
     let tool_schemas = parse_tools

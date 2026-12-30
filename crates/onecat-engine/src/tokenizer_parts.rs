@@ -43,6 +43,16 @@ fn takes_no_blank(pattern: &str) -> bool {
     blank.iter().all(|x| !pattern.contains(x))
 }
 
+/// Whether a normalizer is a pure identity transform (`null` or a `Sequence` of empty/identity
+/// normalizers, as in DeepSeek-V3/V4.1 where added tokens carry `normalized: true`).
+pub(crate) fn is_identity_normalizer(normalizer: &serde_json::Value) -> bool {
+    normalizer.is_null()
+        || (normalizer["type"] == "Sequence"
+            && normalizer["normalizers"]
+                .as_array()
+                .is_some_and(|all| all.iter().all(is_identity_normalizer)))
+}
+
 /// Whether a normalizer gives the same text for parts as for the whole: none, NFC, or a list of such ones,
 /// which is empty in DeepSeek's tokenizers.
 pub(crate) fn normalizes_parts_alike(normalizer: &serde_json::Value) -> bool {

@@ -51,6 +51,7 @@ pub use crate::openai_types::*;
 pub async fn chat_completions_handler(
     State(state): State<ServeState>,
     ext_span: Option<Extension<ActiveRequestSpan>>,
+    ext_admit: Option<Extension<onecat_engine::HttpAdmissionTicket>>,
     ApiJson(req): ApiJson<ChatCompletionRequest>,
 ) -> Response {
     let span = ext_span.map_or_else(ActiveRequestSpan::disabled, |Extension(s)| s);
@@ -218,6 +219,7 @@ pub async fn chat_completions_handler(
         lora_adapter,
         choice_specs,
     );
+    crate::release_admission(ext_admit);
 
     let req_id = format!("chatcmpl-{}", Uuid::new_v4().simple());
     let created = unix_now();
@@ -450,6 +452,7 @@ pub async fn chat_completions_handler(
 pub async fn completions_handler(
     State(state): State<ServeState>,
     ext_span: Option<Extension<ActiveRequestSpan>>,
+    ext_admit: Option<Extension<onecat_engine::HttpAdmissionTicket>>,
     ApiJson(req): ApiJson<CompletionRequest>,
 ) -> Response {
     let span = ext_span.map_or_else(ActiveRequestSpan::disabled, |Extension(s)| s);
@@ -605,6 +608,7 @@ pub async fn completions_handler(
     let mut handles = state
         .engine
         .submit_prompt_batch_with_lora(prompt_batch, lora_adapter);
+    crate::release_admission(ext_admit);
     let req_id = format!("cmpl-{}", Uuid::new_v4().simple());
     let created = unix_now();
 

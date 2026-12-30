@@ -314,6 +314,7 @@ pub async fn responses_handler(
     State(state): State<ServeState>,
     headers: HeaderMap,
     ext_span: Option<Extension<ActiveRequestSpan>>,
+    ext_admit: Option<Extension<onecat_engine::HttpAdmissionTicket>>,
     ApiJson(req): ApiJson<ResponsesRequest>,
 ) -> Response {
     let span = ext_span.map_or_else(ActiveRequestSpan::disabled, |Extension(s)| s);
@@ -564,6 +565,7 @@ pub async fn responses_handler(
         token_mask,
         lora_adapter,
     );
+    crate::release_admission(ext_admit);
     let resp_id = format!("resp_{}", Uuid::new_v4().simple());
     let created_at = unix_now();
     let parser_family = state.parser_family;

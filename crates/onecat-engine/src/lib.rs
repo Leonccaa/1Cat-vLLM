@@ -6,6 +6,7 @@ pub mod engine;
 #[cfg(test)]
 mod gguf_tokenizer_tests;
 mod pd_decode;
+mod pd_decode_compiled;
 pub mod pd_disagg;
 pub mod pd_wire;
 pub mod pp_worker;
@@ -16,8 +17,9 @@ pub mod tokenizer;
 mod tokenizer_parts;
 
 pub use engine::{
-    EngineStats, MfuCounters, OnecatEngine, ResidentKvSummary, SpecGpuTimingSample,
-    SpecGpuTimingSummary, SpecRoundSample, SpecSteadySummary, SpecTelemetryStats, StartupBreakdown,
+    EngineStats, HttpAdmissionTicket, MfuCounters, OnecatEngine, ResidentKvSummary,
+    SpecGpuTimingSample, SpecGpuTimingSummary, SpecRoundSample, SpecSteadySummary,
+    SpecTelemetryStats, StartupBreakdown,
 };
 pub use onecat_kv::L2StateMetrics;
 pub use onecat_models::{PleWarmupSnapshot, ple_warmup_status};

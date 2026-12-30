@@ -301,7 +301,7 @@ fn a_tokenizer_whose_pieces_depend_on_each_other_is_not_cached() {
     let prepend = r#"{"type":"Prepend","prepend":"▁"}"#;
     for tok in [
         hf("null", BYTE_LEVEL, strips),
-        hf("null", BYTE_LEVEL, normalized),
+        hf(r#"{"type":"NFC"}"#, BYTE_LEVEL, normalized),
         hf("null", metaspace, PLAIN),
         hf(
             "null",
@@ -318,4 +318,32 @@ fn a_tokenizer_whose_pieces_depend_on_each_other_is_not_cached() {
             tok.encode_prompt(&text).unwrap()
         );
     }
+}
+
+#[test]
+fn identity_sequence_normalizer_and_multistage_split_are_exact() {
+    let empty_seq = r#"{"type":"Sequence","normalizers":[]}"#;
+    let normalized = r#""normalized":true,"lstrip":false,"rstrip":false,"single_word":false"#;
+    let ds_pre = r##"{"type":"Sequence","pretokenizers":[
+        {"type":"Split","pattern":{"Regex":"\\p{N}{1,3}"},"behavior":"Isolated","invert":false},
+        {"type":"Split","pattern":{"Regex":"[\u4e00-\u9fa5]+"},"behavior":"Isolated","invert":false},
+        {"type":"Split","pattern":{"Regex":"[!\"#$%&'()*+,\\-./:;<=>?@\\[\\\\\\]^_`{|}~][A-Za-z]+|[^\\r\\n\\p{L}\\p{P}\\p{S}]?[\\p{L}\\p{M}]+| ?[\\p{P}\\p{S}]+[\\r\\n]*|\\s*[\\r\\n]+|\\s+(?!\\S)|\\s+"},"behavior":"Isolated","invert":false},
+        {"type":"ByteLevel","add_prefix_space":false,"trim_offsets":true,"use_regex":false}
+    ]}"##;
+    let tok = hf(empty_seq, ds_pre, normalized);
+    let cache = PromptTokenCache::new(&tok);
+    assert!(cache.specials.is_some());
+    assert!(cache.lines);
+
+    let mut big = String::new();
+    big.push_str("<|a|>user\n");
+    for i in 0..400 {
+        big.push_str(&format!(
+            "  [S1-B{i}] hello world 12345!\n!punct_next\n   indented line\n\n/slash\n"
+        ));
+    }
+    big.push_str("<think>end");
+    let want = tok.encode_prompt(&big).unwrap();
+    assert_eq!(cache.encode_prompt(&tok, &big).unwrap(), want);
+    assert_eq!(cache.encode_prompt(&tok, &big).unwrap(), want);
 }

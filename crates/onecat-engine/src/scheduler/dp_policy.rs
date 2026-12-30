@@ -69,10 +69,12 @@ impl Default for DpSotaPolicyConfig {
             cold_defer_cap: 3,
             rebalance_cooldown_steps: 4,
             rebalance_min_skew: 2,
-            decode_buckets: vec![1, 2, 3, 4, 8, 16, 32, 64, 128],
-            idle_offload_batch: 4,
+            decode_buckets: vec![
+                1, 2, 3, 4, 6, 8, 12, 16, 24, 32, 40, 48, 56, 64, 80, 96, 112, 128,
+            ],
+            idle_offload_batch: 1,
             decode_reserve_blocks_per_seq: 2,
-            max_prefix_anchors_per_dp: 4096,
+            max_prefix_anchors_per_dp: 1536,
             l2_host_kv_gib: 0,
             max_consec_prefill_with_decoders: 4,
         }
@@ -86,8 +88,33 @@ pub fn min_decode_quantum_for(active_decoders: usize) -> u32 {
     match active_decoders {
         0 => 0,
         1..=3 => 2,
-        4..=15 => 4,
-        _ => 8,
+        4..=15 => 6,
+        16..=39 => 12,
+        _ => 18,
+    }
+}
+
+/// Early-fire accumulated uncached warm-token threshold before the coalescing SLO window expires.
+/// Accumulates small warm suffixes into one dense prefill wave instead of repeatedly interrupting
+/// high-concurrency Decode for single small arrivals.
+#[inline]
+pub fn warm_batch_token_threshold(active_decoders: usize) -> usize {
+    match active_decoders {
+        0 => 0,
+        1..=4 => 2048,
+        5..=15 => 3072,
+        16..=39 => 6144,
+        _ => 8192,
+    }
+}
+
+/// Early-fire accumulated warm-request count threshold (`clamp(active / 5, 4, 14)`).
+#[inline]
+pub fn warm_batch_count_threshold(active_decoders: usize) -> usize {
+    if active_decoders == 0 {
+        0
+    } else {
+        (active_decoders / 5).clamp(4, 14)
     }
 }
 
@@ -164,7 +191,7 @@ pub fn can_admit_onto_dp_prefill_wave(
     let chunk = chunk_per_dp.max(1);
     let half = (chunk / 2).max(1);
     if dp_prefill_rem >= chunk {
-        uncached_tokens <= half && dp_prefill_cnt < 4
+        uncached_tokens <= half && dp_prefill_cnt < 8
     } else {
         uncached_tokens <= chunk && dp_prefill_rem.saturating_add(uncached_tokens) <= chunk * 2
     }
@@ -172,16 +199,26 @@ pub fn can_admit_onto_dp_prefill_wave(
 
 /// Adaptive micro-batch coalescing window `W_coalesce(active_decoders)`.
 /// Zero when idle (no TTFT penalty on `C=1`); widens smoothly under concurrency so bursts of
-/// scattered warm suffixes coalesce into symmetric dual-DP prefill waves instead of freezing
-/// Decode one request at a time.
+/// scattered warm suffixes coalesce into symmetric multi-request prefill waves instead of
+/// freezing Decode one request at a time.
 #[inline]
 pub fn coalesce_window(active_decoders: usize) -> Duration {
     match active_decoders {
         0 => Duration::ZERO,
-        1..=3 => Duration::from_millis(4),
-        4..=15 => Duration::from_millis(8),
-        16..=63 => Duration::from_millis(12),
-        _ => Duration::from_millis(16),
+        1..=4 => Duration::from_millis(80),
+        5..=15 => Duration::from_millis(180),
+        16..=39 => Duration::from_millis(400),
+        _ => Duration::from_millis(650),
+    }
+}
+
+/// Adaptive coalescing window for cold-only arrivals so multi-DP cold prompts pair cleanly.
+#[inline]
+pub fn cold_coalesce_window(active_decoders: usize) -> Duration {
+    match active_decoders {
+        0 => Duration::ZERO,
+        1..=15 => Duration::from_millis(120),
+        _ => Duration::from_millis(300),
     }
 }
 
@@ -216,6 +253,15 @@ pub fn should_live_rebalance(
     if loads.len() < 2 || steps_since_rebalance < cooldown {
         return None;
     }
+    // If a single active decoder is stranded on a non-zero DP while DP 0 is empty
+    // (e.g. loads = [0, 1]), migrate it to DP 0 so specialized single-stream decode activates.
+    let total_load: usize = loads.iter().sum();
+    if total_load == 1
+        && loads[0] == 0
+        && let Some((src_dp, _)) = loads.iter().enumerate().find(|&(_, &l)| l == 1)
+    {
+        return Some((src_dp, 0));
+    }
     let (src_dp, &max_load) = loads.iter().enumerate().max_by_key(|&(_, &l)| l)?;
     let (dst_dp, &min_load) = loads.iter().enumerate().min_by_key(|&(_, &l)| l)?;
     if src_dp == dst_dp || max_load < min_load.saturating_add(min_skew.max(2)) {
@@ -225,9 +271,8 @@ pub fn should_live_rebalance(
         return Some((src_dp, dst_dp));
     }
     let cur_bucket = decode_bucket_for(max_load, buckets);
-    let new_src_bucket = decode_bucket_for(max_load - 1, buckets);
-    let new_dst_bucket = decode_bucket_for(min_load + 1, buckets);
-    if new_src_bucket.max(new_dst_bucket) < cur_bucket {
+    let balanced_target = decode_bucket_for((max_load + min_load).div_ceil(2), buckets);
+    if balanced_target < cur_bucket {
         Some((src_dp, dst_dp))
     } else {
         None

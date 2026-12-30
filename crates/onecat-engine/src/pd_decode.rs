@@ -73,7 +73,7 @@ impl PdOrchestrator {
         req: GenerateRequest,
     ) -> Option<GenerateRequest> {
         if self.role != PdRole::Decode
-            || self.local_transport.is_none()
+            || (self.local_transport.is_none() && !self.compiled_shm)
             || req.lora_adapter.is_some()
         {
             return Some(req);
@@ -108,6 +108,36 @@ impl PdOrchestrator {
             .read()
             .clone()
             .ok_or_else(|| anyhow::anyhow!("PD client not attached"))?;
+        if self.compiled_shm {
+            let peer = self.get_or_create_decode_peer(peer_url);
+            let _guard = peer.connect_lock.lock().await;
+            if !force_reconnect && peer.connected_prefill_instance_id.read().is_some() {
+                return Ok(peer.peer_id);
+            }
+            client_cfg
+                .transport
+                .probe_ready(peer_url)
+                .await
+                .with_context(|| {
+                    format!("PD Prefill peer {peer_url} not ready for SHM handshake")
+                })?;
+            let hs_req = PdHandshakeRequest {
+                decode_instance_id: self.instance_id,
+                pp_size: 1,
+                tp_size: self.tp_size,
+                dcp_size: 1,
+                block_size: self.block_size,
+                model_name: self.model_name.clone(),
+                stage_nccl_uids: Vec::new(),
+            };
+            let remote_resp = client_cfg
+                .transport
+                .handshake(peer_url, hs_req)
+                .await
+                .with_context(|| format!("PD SHM handshake HTTP to {peer_url} failed"))?;
+            *peer.connected_prefill_instance_id.write() = Some(remote_resp.prefill_instance_id);
+            return Ok(peer.peer_id);
+        }
         let tr = self
             .local_transport
             .as_ref()
@@ -200,6 +230,12 @@ impl PdOrchestrator {
                 return;
             }
         };
+
+        if self.compiled_shm {
+            self.orchestrate_compiled_shm_decode(req, cfg, peer_url)
+                .await;
+            return;
+        }
 
         let decode_cached_blocks = self
             .cmd_peek_prefix(
@@ -477,7 +513,7 @@ impl PdOrchestrator {
         }
     }
 
-    async fn cmd_peek_prefix(
+    pub(crate) async fn cmd_peek_prefix(
         &self,
         prompt_tokens: Vec<i32>,
         vision_images: Vec<VisionImageInput>,
@@ -537,7 +573,7 @@ impl PdOrchestrator {
     }
 }
 
-fn send_terminal(
+pub(crate) fn send_terminal(
     tx: &tokio::sync::mpsc::UnboundedSender<TokenOutput>,
     prompt_tokens: usize,
     cached_tokens: usize,
@@ -556,7 +592,7 @@ fn send_terminal(
     });
 }
 
-fn decode_single_token(tokenizer: &OnecatTokenizer, tok: i32) -> String {
+pub(crate) fn decode_single_token(tokenizer: &OnecatTokenizer, tok: i32) -> String {
     if tok < 0 {
         return String::new();
     }
@@ -571,7 +607,7 @@ fn decode_single_token(tokenizer: &OnecatTokenizer, tok: i32) -> String {
     }
 }
 
-async fn wait_until_cancelled(
+pub(crate) async fn wait_until_cancelled(
     cancel: &CancellationToken,
     tx: &tokio::sync::mpsc::UnboundedSender<TokenOutput>,
 ) {
@@ -609,7 +645,7 @@ fn resolve_prefill_peer(
 
 /// Decides whether the prefill-emitted first token terminates the request immediately on the
 /// zero-KV-transfer fast path (`Some(FinishReason)`) or must proceed to KV transfer (`None`).
-fn pd_first_token_finish_reason(
+pub(crate) fn pd_first_token_finish_reason(
     first_token: i32,
     eos_token_ids: &[i32],
     sampling: &SamplingParams,

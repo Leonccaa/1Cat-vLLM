@@ -19,6 +19,7 @@ use onecat_plan::{EngineConfig, ModelConfig, PdRole, SM70ExecutionPlan};
 use tracing::{error, info, warn};
 
 use crate::pd_disagg::PdOrchestrator;
+use crate::pd_wire::PdControlCmd;
 use crate::prompt_token_cache::PromptTokenCache;
 use crate::request::{FinishReason, GenerateRequest, TokenOutput};
 use crate::scheduler::{DpLockstepScheduler, DpSchedulerConfig, DpSotaPolicyConfig};
@@ -27,7 +28,7 @@ use crate::tokenizer::OnecatTokenizer;
 use super::OnecatEngine;
 use super::compiled_vision::CompiledVisionBridge;
 use super::telemetry::{ResidentKvSummary, StartupBreakdown};
-use super::types::{EngineStats, SharedState};
+use super::types::{ControlCmd, EngineStats, SharedState};
 
 const STATS_PUBLISH_INTERVAL: Duration = Duration::from_millis(50);
 
@@ -108,6 +109,11 @@ pub(super) fn start_compiled_engine(
             } else {
                 0
             },
+        device_ids: if config.devices.len() == (dp_size as usize * plan.tp_size.max(1)) {
+            config.devices.clone()
+        } else {
+            Vec::new()
+        },
     };
 
     let runner = CompiledRunner::create(&create_params)
@@ -214,21 +220,37 @@ pub(super) fn start_compiled_engine(
         })
         .context("failed to spawn compiled DP coordinator thread")?;
 
-    let pd_orchestrator = PdOrchestrator::new(
-        PdRole::Colocated,
-        config.effective_served_name(),
-        1,
-        plan.tp_size.saturating_mul(eff_dp),
-        plan.dcp_size,
-        eff_block_size,
-        plan.max_context,
-        total_kv_blocks,
-        model_cfg.vocab_size,
-        eos_token_ids.clone(),
-        Arc::clone(&tokenizer),
-        Arc::clone(&shared),
-        None,
-    );
+    let pd_role = plan.scheduler.pd_role;
+    let pd_orchestrator = if pd_role.is_disaggregated() {
+        PdOrchestrator::new_compiled_shm(
+            pd_role,
+            config.effective_served_name(),
+            plan.tp_size.saturating_mul(eff_dp),
+            eff_block_size,
+            plan.max_context,
+            total_kv_blocks,
+            model_cfg.vocab_size,
+            eos_token_ids.clone(),
+            Arc::clone(&tokenizer),
+            Arc::clone(&shared),
+        )
+    } else {
+        PdOrchestrator::new(
+            PdRole::Colocated,
+            config.effective_served_name(),
+            1,
+            plan.tp_size.saturating_mul(eff_dp),
+            plan.dcp_size,
+            eff_block_size,
+            plan.max_context,
+            total_kv_blocks,
+            model_cfg.vocab_size,
+            eos_token_ids.clone(),
+            Arc::clone(&tokenizer),
+            Arc::clone(&shared),
+            None,
+        )
+    };
 
     Ok(OnecatEngine {
         loras: Default::default(),
@@ -296,6 +318,104 @@ fn process_pending_vision_reqs(
     }
 }
 
+fn drain_compiled_control_cmds(
+    shared: &SharedState,
+    runner: &CompiledRunner,
+    scheduler: &mut DpLockstepScheduler,
+    pending_vision: &mut VecDeque<GenerateRequest>,
+    deferred_activates: &mut VecDeque<(
+        Box<crate::pd_wire::CompiledPdActivateSpec>,
+        tokio::sync::oneshot::Sender<crate::pd_wire::CompiledPdActivateOutcome>,
+    )>,
+    tokenizer: &OnecatTokenizer,
+) {
+    if shared.has_control.load(Ordering::Acquire) {
+        let mut q = shared.control_cmd.lock();
+        shared.has_control.store(false, Ordering::Release);
+        for cmd in q.drain(..) {
+            match cmd {
+                ControlCmd::Pd(pd) => match *pd {
+                    PdControlCmd::PeekPrefix {
+                        prompt_tokens,
+                        vision_images,
+                        lora_hash,
+                        reply_tx,
+                    } => {
+                        let matched = scheduler.pd_peek_prefix_blocks(
+                            &prompt_tokens,
+                            &vision_images,
+                            lora_hash,
+                        );
+                        let _ = reply_tx.send(matched);
+                    }
+                    PdControlCmd::EnqueuePrefill {
+                        xfer_id,
+                        decode_cached_blocks,
+                        req,
+                        ready_tx,
+                    } => {
+                        scheduler.pd_register_prefill(
+                            req.id,
+                            xfer_id,
+                            decode_cached_blocks,
+                            ready_tx,
+                        );
+                        if req.vision_images.is_empty() {
+                            scheduler.enqueue(req);
+                        } else {
+                            pending_vision.push_back(req);
+                        }
+                    }
+                    PdControlCmd::ReleasePrefillHold { xfer_id, reply_tx } => {
+                        DpLockstepScheduler::pd_release_compiled_shm(runner, xfer_id);
+                        let _ = reply_tx.send(true);
+                    }
+                    PdControlCmd::ReleaseCompiledShm { xfer_id, reply_tx } => {
+                        DpLockstepScheduler::pd_release_compiled_shm(runner, xfer_id);
+                        let _ = reply_tx.send(());
+                    }
+                    PdControlCmd::ActivateCompiledDecode { spec, reply_tx } => {
+                        deferred_activates.push_back((spec, reply_tx));
+                    }
+                    other => {
+                        other.fail("PD command unsupported on compiled SHM coordinator");
+                    }
+                },
+                other => super::single_node_control::fail_control_cmd(
+                    other,
+                    "control command unsupported on compiled DPxEP backend",
+                ),
+            }
+        }
+    }
+
+    let decoding_active = scheduler.has_work();
+    let max_imports = if decoding_active { 4usize } else { 16usize };
+    let mut imported_small = 0usize;
+    let mut imported_large = false;
+    while let Some((spec, reply_tx)) = deferred_activates.pop_front() {
+        let delta_blocks = spec.total_blocks.saturating_sub(spec.skip_blocks);
+        let is_large = delta_blocks > 32;
+        if decoding_active
+            && ((is_large && (imported_large || imported_small > 0))
+                || imported_small >= max_imports)
+        {
+            deferred_activates.push_front((spec, reply_tx));
+            break;
+        }
+        let outcome = scheduler.pd_try_activate_compiled_decode(spec, runner, tokenizer);
+        let _ = reply_tx.send(outcome);
+        if is_large {
+            imported_large = true;
+            if decoding_active {
+                break;
+            }
+        } else {
+            imported_small += 1;
+        }
+    }
+}
+
 fn compiled_coordinator_loop(
     runner: CompiledRunner,
     sched_cfg: DpSchedulerConfig,
@@ -305,7 +425,13 @@ fn compiled_coordinator_loop(
 ) {
     let mut scheduler = DpLockstepScheduler::new(sched_cfg);
     let mut pending_vision: VecDeque<GenerateRequest> = VecDeque::new();
+    let mut deferred_activates: VecDeque<(
+        Box<crate::pd_wire::CompiledPdActivateSpec>,
+        tokio::sync::oneshot::Sender<crate::pd_wire::CompiledPdActivateOutcome>,
+    )> = VecDeque::new();
     let mut last_publish = Instant::now();
+    let mut idle_since: Option<Instant> = None;
+    let mut idle_coalesced_seq: Option<u64> = None;
     let mut last_running = usize::MAX;
 
     loop {
@@ -313,23 +439,82 @@ fn compiled_coordinator_loop(
             while let Some(req) = pending_vision.pop_front() {
                 req.cancel.cancel();
             }
+            while let Some((_, tx)) = deferred_activates.pop_front() {
+                let _ = tx.send(crate::pd_wire::CompiledPdActivateOutcome::Fatal(
+                    "engine shutting down".to_owned(),
+                ));
+            }
             scheduler.abort_all();
             break;
         }
+        drain_compiled_control_cmds(
+            &shared,
+            &runner,
+            &mut scheduler,
+            &mut pending_vision,
+            &mut deferred_activates,
+            tokenizer.as_ref(),
+        );
         drain_incoming_dp(&shared, &mut scheduler, &mut pending_vision);
+        if pending_vision.is_empty()
+            && let Some((solo_seq, blind_ms, peer_ms)) = scheduler.idle_burst_coalesce_target()
+            && idle_coalesced_seq != Some(solo_seq)
+        {
+            idle_coalesced_seq = Some(solo_seq);
+            if shared.pending_http_admissions.load(Ordering::Acquire) > 0 {
+                let deadline = Instant::now() + Duration::from_millis(peer_ms);
+                let mut guard = shared.incoming.lock();
+                while guard.is_empty()
+                    && shared.pending_http_admissions.load(Ordering::Acquire) > 0
+                    && !shared.shutdown.load(Ordering::Acquire)
+                {
+                    let rem = deadline.saturating_duration_since(Instant::now());
+                    if rem.is_zero() {
+                        break;
+                    }
+                    shared.wake.wait_for(&mut guard, rem);
+                }
+                drop(guard);
+                drain_incoming_dp(&shared, &mut scheduler, &mut pending_vision);
+            } else if blind_ms > 0 {
+                let mut guard = shared.incoming.lock();
+                if guard.is_empty() && !shared.shutdown.load(Ordering::Acquire) {
+                    shared
+                        .wake
+                        .wait_for(&mut guard, Duration::from_millis(blind_ms));
+                }
+                drop(guard);
+                drain_incoming_dp(&shared, &mut scheduler, &mut pending_vision);
+            }
+        }
         if !pending_vision.is_empty() {
             process_pending_vision_reqs(&runner, &mut vision, &mut scheduler, &mut pending_vision);
         }
 
         let Some(planned) = scheduler.build_next_step() else {
-            if scheduler.has_work() || !pending_vision.is_empty() {
+            if scheduler.has_work()
+                || !pending_vision.is_empty()
+                || !deferred_activates.is_empty()
+                || shared.has_control.load(Ordering::Acquire)
+            {
                 continue;
             }
-            let idle_ops = scheduler.plan_idle_offload();
-            if !idle_ops.is_empty()
-                && let Err(e) = runner.kv_transfer(&idle_ops)
-            {
-                warn!(error = %e, "compiled backend idle offload kv_transfer failed (non-fatal)");
+            let since = *idle_since.get_or_insert_with(Instant::now);
+            let incoming_empty = shared.incoming.lock().is_empty();
+            // When L1 HBM has >=50% free blocks, wait 5s of true idle before synchronous L1->L2
+            // PCIe offload so back-to-back long-context requests never incur 350-1200ms kv_ms stalls.
+            let offload_dwell = if scheduler.l1_free_block_ratio() >= 0.50 {
+                Duration::from_secs(5)
+            } else {
+                Duration::from_millis(100)
+            };
+            if incoming_empty && since.elapsed() >= offload_dwell {
+                let idle_ops = scheduler.plan_idle_offload();
+                if !idle_ops.is_empty()
+                    && let Err(e) = runner.kv_transfer(&idle_ops)
+                {
+                    warn!(error = %e, "compiled backend idle offload kv_transfer failed (non-fatal)");
+                }
             }
             if last_running != 0 {
                 publish_dp_stats(&shared, &scheduler, 0.0, 0.0);
@@ -337,11 +522,16 @@ fn compiled_coordinator_loop(
             }
             shared.update_busy_state(false);
             let mut guard = shared.incoming.lock();
-            if guard.is_empty() && !shared.shutdown.load(Ordering::Acquire) {
+            if guard.is_empty()
+                && !shared.has_control.load(Ordering::Acquire)
+                && deferred_activates.is_empty()
+                && !shared.shutdown.load(Ordering::Acquire)
+            {
                 shared.wake.wait_for(&mut guard, Duration::from_millis(20));
             }
             continue;
         };
+        idle_since = None;
 
         if !planned.kv_transfers.is_empty()
             && let Err(e) = runner.kv_transfer(&planned.kv_transfers)
@@ -392,11 +582,14 @@ fn compiled_coordinator_loop(
 
         scheduler.commit_step_with_phase(&outcome, tokenizer.as_ref(), is_prefill);
         let post_kv = scheduler.take_pending_kv_transfers();
+        let mut post_kv_ok = true;
         if !post_kv.is_empty()
             && let Err(e) = runner.kv_transfer(&post_kv)
         {
+            post_kv_ok = false;
             warn!(error = %e, "compiled backend post-step kv_transfer failed (cache write skipped)");
         }
+        scheduler.pd_flush_completed_prefills(post_kv_ok);
         shared.record_progress(scheduler.has_work());
 
         let snap = scheduler.snapshot();

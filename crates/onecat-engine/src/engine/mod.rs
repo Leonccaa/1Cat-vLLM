@@ -7,6 +7,7 @@ mod compiled_loop;
 mod compiled_vision;
 mod host_kv_slab;
 pub(crate) mod host_state_slab;
+mod http_admission;
 mod lane_boot;
 mod lane_worker;
 mod lora;
@@ -52,6 +53,7 @@ use crate::scheduler::ContinuousScheduler;
 use crate::tokenizer::OnecatTokenizer;
 
 use self::host_kv_slab::SharedHostKvRegistry;
+pub use self::http_admission::HttpAdmissionTicket;
 pub use self::mfu::MfuCounters;
 use self::pd_api::intersect_captured_spec_ks;
 use self::rank_worker::rank_worker_main;

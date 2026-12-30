@@ -378,9 +378,40 @@ pub fn build_router_from_state(state: ServeState) -> Router {
         .route("/tokenize", post(tokenize_handler))
         .route("/metrics", get(metrics_handler))
         .with_state(state.clone())
-        .merge(pd_api::pd_routes(state))
+        .merge(pd_api::pd_routes(state.clone()))
+        .layer(axum::middleware::from_fn_with_state(
+            Arc::clone(&state.engine),
+            http_admission_middleware,
+        ))
         .layer(axum::middleware::from_fn(pd_api::pd_peer_header_middleware));
     apply_ops_layers(router, ops)
+}
+
+#[inline]
+pub(crate) fn release_admission(ext: Option<axum::Extension<onecat_engine::HttpAdmissionTicket>>) {
+    if let Some(axum::Extension(ticket)) = ext {
+        ticket.release();
+    }
+}
+
+async fn http_admission_middleware(
+    axum::extract::State(engine): axum::extract::State<Arc<OnecatEngine>>,
+    mut req: axum::extract::Request,
+    next: axum::middleware::Next,
+) -> axum::response::Response {
+    if req.method() == axum::http::Method::POST
+        && matches!(
+            req.uri().path(),
+            "/v1/chat/completions" | "/v1/completions" | "/v1/messages" | "/v1/responses"
+        )
+    {
+        let ticket = engine.begin_http_admission();
+        req.extensions_mut().insert(ticket.clone());
+        let resp = next.run(req).await;
+        ticket.release();
+        return resp;
+    }
+    next.run(req).await
 }
 
 pub fn build_router_with_name(engine: Arc<OnecatEngine>, served_name: String) -> Result<Router> {
