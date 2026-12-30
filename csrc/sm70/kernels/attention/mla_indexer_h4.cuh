@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: LicenseRef-MITNC-1.0
 // Copyright (c) 2025-2026 1CatAI and contributors
 // 1Cat-vLLM 2.3.0 — L2 Attention: INT8 index scores for four heads (Mistral 5),
-// included by `mla_indexer_v4.cu` alone, after its dequantization helpers.
+// included by `mla_indexer_v4.cu` alone, after idx_dcp_filter_block,
+// idx_neg_inf_half and MLA_IDX4_MMA_8N8K4, which it takes from there.
 //
 //   score(row, key) = sum over 4 heads of weight * max(0, q_head . key)
 //
@@ -177,19 +178,19 @@ void mla_index_score_int8_h4_kernel(
         for (int u = 0; u < 8; ++u) {
           const uint4 v = raw[c][u];
           const half2 s = (u < 4) ? s0 : s1;
-          k[c][2 * u] = idx_dequant_i8x8_half(make_uint2(v.x, v.y), s);
-          k[c][2 * u + 1] = idx_dequant_i8x8_half(make_uint2(v.z, v.w), s);
+          k[c][2 * u] = onecat::mla_detail::dequant_i8x8_half(make_uint2(v.x, v.y), s);
+          k[c][2 * u + 1] = onecat::mla_detail::dequant_i8x8_half(make_uint2(v.z, v.w), s);
         }
-        const bool ok0 = idx_scale_fits_half(scale[c].x);
-        const bool ok1 = idx_scale_fits_half(scale[c].y);
+        const bool ok0 = onecat::mla_detail::scale_fits_half(scale[c].x);
+        const bool ok1 = onecat::mla_detail::scale_fits_half(scale[c].y);
         if (!(ok0 && ok1)) {
 #pragma unroll
           for (int u = 0; u < 8; ++u) {
             if ((u < 4) ? ok0 : ok1) continue;
             const uint4 v = raw[c][u];
             const float s = (u < 4) ? scale[c].x : scale[c].y;
-            k[c][2 * u] = idx_dequant_i8x8_to_h2x4(make_uint2(v.x, v.y), s);
-            k[c][2 * u + 1] = idx_dequant_i8x8_to_h2x4(make_uint2(v.z, v.w), s);
+            k[c][2 * u] = onecat::mla_detail::dequant_i8x8_exact(make_uint2(v.x, v.y), s);
+            k[c][2 * u + 1] = onecat::mla_detail::dequant_i8x8_exact(make_uint2(v.z, v.w), s);
           }
         }
       }

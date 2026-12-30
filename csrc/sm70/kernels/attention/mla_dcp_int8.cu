@@ -1267,7 +1267,8 @@ OnecatStatus onecat_attn_paged_latent_write_int8(const OnecatPagedLatentInt8Writ
   const int32_t dcp_size = (desc->dcp_size > 0) ? desc->dcp_size : 1;
   if (!desc->src_fp16 || !desc->kv_cache_i8 || !desc->kv_scales_fp32 || !desc->block_table ||
       !desc->token_to_seq || !desc->positions || desc->max_blocks_per_seq <= 0 ||
-      desc->block_size <= 0 || (desc->ratio != 1 && desc->ratio != 2) ||
+      desc->block_size <= 0 ||
+      (desc->ratio != 1 && desc->ratio != 2 && desc->ratio != 4) ||
       (desc->block_size % desc->ratio) != 0 || desc->dim <= 0 || (desc->dim % 64) != 0 ||
       desc->dim > 512 || (dcp_size & (dcp_size - 1)) != 0 || desc->dcp_rank < 0 ||
       desc->dcp_rank >= dcp_size) {

@@ -1057,7 +1057,7 @@ static inline void launch_mla_index_prefill_p16_pair(
   auto* bm_h =
       EmitBlkMax ? static_cast<__half*>(desc->out_blk_max_fp16) : nullptr;
   if (desc->num_seqs == 1 && out_a16) {
-    const int32_t ratio_shift = (desc->ratio == 2) ? 1 : 0;
+    const int32_t ratio_shift = __builtin_ctz(static_cast<unsigned>(desc->ratio));
     idx_p16_prefill_h32_seq1_kernel<kPageShift, QAg4, EmitBlkMax>
         <<<grid, 512u, 98304u, cu_stream>>>(
             static_cast<const __half*>(desc->q_idx_fp16),

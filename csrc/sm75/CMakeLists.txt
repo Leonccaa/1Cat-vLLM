@@ -140,6 +140,24 @@ if(TARGET test_moe_nvfp4_workspace_path)
   # the names of the recorded kernels come from the driver
   target_link_libraries(test_moe_nvfp4_workspace_path PRIVATE CUDA::cuda_driver)
 endif()
+
+onecat_sm75_add_test(test_mla_latent_int8 "${ONECAT_CORE_DIR}/tests/test_mla_latent_int8.cu")
+onecat_sm75_add_test(test_mla_attn_scalar_fp16 "${ONECAT_CORE_DIR}/tests/test_mla_attn_scalar_fp16.cu")
+# The latent test knows which kernel the library of its architecture holds.
+target_compile_definitions(test_mla_latent_int8 PRIVATE ONECAT_TARGET_SM75)
+
+# Benchmark (not a CTest): latent MLA attention over the INT8 cache, scalar against tensor-core
+# kernel.
+add_executable(bench_mla_latent_tc "${ONECAT_CORE_DIR}/tests/bench_mla_latent_tc.cu")
+target_include_directories(bench_mla_latent_tc PRIVATE
+  "${ONECAT_CORE_DIR}/include" "${CMAKE_CURRENT_SOURCE_DIR}" "${ONECAT_CORE_DIR}")
+target_compile_options(bench_mla_latent_tc PRIVATE
+  $<$<COMPILE_LANGUAGE:CUDA>:-O3 -Wno-deprecated-gpu-targets --expt-relaxed-constexpr>)
+target_compile_definitions(bench_mla_latent_tc PRIVATE ONECAT_TARGET_SM75)
+set_target_properties(bench_mla_latent_tc PROPERTIES
+  CUDA_ARCHITECTURES "75-real" BUILD_RPATH "\$ORIGIN")
+target_link_libraries(bench_mla_latent_tc PRIVATE 1cat_sm75 CUDA::cudart pthread)
+
 onecat_sm75_add_test(test_abi_layout "${ONECAT_CORE_DIR}/tests/test_abi_layout.cu")
 onecat_sm75_add_test(test_qsa_topk_order "${ONECAT_CORE_DIR}/tests/test_qsa_topk_order.cu")
 onecat_sm75_add_test(test_kda_recurrent "${ONECAT_CORE_DIR}/tests/test_kda_recurrent.cu")

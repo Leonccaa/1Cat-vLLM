@@ -211,6 +211,9 @@ onecat_add_test_if_exists(test_mhc_mixes_collapse "tests/test_mhc_mixes_collapse
 onecat_add_test_if_exists(test_mla_topk_local "tests/test_mla_topk_local")
 onecat_add_test_if_exists(test_dsa_indexer_prep "tests/test_dsa_indexer_prep")
 onecat_add_test_if_exists(test_mla_index_h4 "tests/test_mla_index_h4")
+onecat_add_test_if_exists(test_mla_latent_int8 "tests/test_mla_latent_int8")
+onecat_add_test_if_exists(test_mla_attn_scalar_fp16 "tests/test_mla_attn_scalar_fp16")
+onecat_add_test_if_exists(test_glm_kv_int8 "tests/test_glm_kv_int8")
 onecat_add_test_if_exists(test_wave10_megafused "tests/test_wave10_megafused")
 onecat_add_test_if_exists(test_wave10c_tp8_sharded "tests/test_wave10c_tp8_sharded")
 onecat_add_test_if_exists(test_wave10_tp4_sharded "tests/test_wave10_tp4_sharded")
@@ -284,6 +287,19 @@ if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/bench_copy_allreduce.cpp")
   target_compile_options(bench_copy_allreduce PRIVATE -O3)
   set_target_properties(bench_copy_allreduce PROPERTIES BUILD_RPATH "\$ORIGIN")
   target_link_libraries(bench_copy_allreduce PRIVATE 1cat_sm70 pthread)
+endif()
+
+# Benchmark (not a CTest): latent MLA attention over the INT8 cache, scalar against tensor-core
+# kernel.
+if(EXISTS "${ONECAT_CORE_DIR}/tests/bench_mla_latent_tc.cu")
+  add_executable(bench_mla_latent_tc "${ONECAT_CORE_DIR}/tests/bench_mla_latent_tc.cu")
+  target_include_directories(bench_mla_latent_tc PRIVATE
+    "${ONECAT_CORE_DIR}/include" "${CMAKE_CURRENT_SOURCE_DIR}" "${ONECAT_CORE_DIR}")
+  target_compile_options(bench_mla_latent_tc PRIVATE
+    $<$<COMPILE_LANGUAGE:CUDA>:-O3 -Wno-deprecated-gpu-targets --expt-relaxed-constexpr>)
+  set_target_properties(bench_mla_latent_tc PROPERTIES
+    CUDA_ARCHITECTURES "70" BUILD_RPATH "\$ORIGIN")
+  target_link_libraries(bench_mla_latent_tc PRIVATE 1cat_sm70 CUDA::cudart pthread)
 endif()
 
 if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/bench_local_topk.cu")

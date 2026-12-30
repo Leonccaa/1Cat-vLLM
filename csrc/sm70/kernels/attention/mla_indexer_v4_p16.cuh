@@ -16,7 +16,7 @@
       : "r"(A0), "r"(A1), "r"(B0), "r"(B1))
 
 // Single-check 16-byte INT8 -> 2x uint4 FP16 PRMT dequantizer (falls back to
-// exact FP32 path outside [1e-4, 511.75]). Bit-identical to idx_dequant_i8x8_fast.
+// exact FP32 path outside [1e-4, 511.75]). Bit-identical to mla_detail::dequant_i8x8_fast.
 __device__ __forceinline__ void idx_p16_dequant_i8x16_fast(
     uint4 raw16, float scale, uint4& lo, uint4& hi) {
   const float asc = fabsf(scale);
@@ -49,8 +49,8 @@ __device__ __forceinline__ void idx_p16_dequant_i8x16_fast(
     hi = dq8(raw16.z, raw16.w);
     return;
   }
-  lo = idx_dequant_i8x8_to_h2x4(make_uint2(raw16.x, raw16.y), scale);
-  hi = idx_dequant_i8x8_to_h2x4(make_uint2(raw16.z, raw16.w), scale);
+  lo = onecat::mla_detail::dequant_i8x8_exact(make_uint2(raw16.x, raw16.y), scale);
+  hi = onecat::mla_detail::dequant_i8x8_exact(make_uint2(raw16.z, raw16.w), scale);
 }
 
 // 4-lane parallel page_size==16 block-table lookup + streaming __ldcs INT8 K prefetch:

@@ -30,67 +30,6 @@ __device__ __forceinline__ int32_t idx_dcp_filter_block(
   return -1;
 }
 
-__device__ __forceinline__ uint4 idx_dequant_i8x8_to_h2x4(uint2 raw8,
-                                                          float scale) {
-  const int32_t w0 = static_cast<int32_t>(raw8.x);
-  const int32_t w1 = static_cast<int32_t>(raw8.y);
-  const half2 h0 = __floats2half2_rn(
-      static_cast<float>(static_cast<int8_t>(w0 & 0xFF)) * scale,
-      static_cast<float>(static_cast<int8_t>((w0 >> 8) & 0xFF)) * scale);
-  const half2 h1 = __floats2half2_rn(
-      static_cast<float>(static_cast<int8_t>((w0 >> 16) & 0xFF)) * scale,
-      static_cast<float>(static_cast<int8_t>((w0 >> 24) & 0xFF)) * scale);
-  const half2 h2 = __floats2half2_rn(
-      static_cast<float>(static_cast<int8_t>(w1 & 0xFF)) * scale,
-      static_cast<float>(static_cast<int8_t>((w1 >> 8) & 0xFF)) * scale);
-  const half2 h3 = __floats2half2_rn(
-      static_cast<float>(static_cast<int8_t>((w1 >> 16) & 0xFF)) * scale,
-      static_cast<float>(static_cast<int8_t>((w1 >> 24) & 0xFF)) * scale);
-  return make_uint4(*reinterpret_cast<const uint32_t*>(&h0),
-                    *reinterpret_cast<const uint32_t*>(&h1),
-                    *reinterpret_cast<const uint32_t*>(&h2),
-                    *reinterpret_cast<const uint32_t*>(&h3));
-}
-
-// Fast zero-I2F PRMT + FP16 HADD2/HMUL2 dequant of 8 signed int8s -> 4x half2.
-// Exact for all int8 in [-128, 127]: (u8 ^ 0x80) placed into FP16 1024.0 mantissa,
-// minus 1152.0 (0xE480), times FP16 scale. Extreme scales need the FP32 path.
-__device__ __forceinline__ bool idx_scale_fits_half(float scale) {
-  const float asc = fabsf(scale);
-  return asc >= 1e-4f && asc <= 511.75f;
-}
-
-__device__ __forceinline__ uint4 idx_dequant_i8x8_half(uint2 raw8, half2 sc2) {
-  const uint32_t u0 = raw8.x ^ 0x80808080u;
-  const uint32_t u1 = raw8.y ^ 0x80808080u;
-  const uint32_t exp1024 = 0x64006400u;
-  uint32_t p0, p1, p2, p3;
-  asm("prmt.b32 %0, %1, %2, 0x7170;" : "=r"(p0) : "r"(u0), "r"(exp1024));
-  asm("prmt.b32 %0, %1, %2, 0x7372;" : "=r"(p1) : "r"(u0), "r"(exp1024));
-  asm("prmt.b32 %0, %1, %2, 0x7170;" : "=r"(p2) : "r"(u1), "r"(exp1024));
-  asm("prmt.b32 %0, %1, %2, 0x7372;" : "=r"(p3) : "r"(u1), "r"(exp1024));
-  const half2 bias = __half2half2(__ushort_as_half(0xE480u));
-  const half2 h0 =
-      __hmul2(__hadd2(*reinterpret_cast<const half2*>(&p0), bias), sc2);
-  const half2 h1 =
-      __hmul2(__hadd2(*reinterpret_cast<const half2*>(&p1), bias), sc2);
-  const half2 h2 =
-      __hmul2(__hadd2(*reinterpret_cast<const half2*>(&p2), bias), sc2);
-  const half2 h3 =
-      __hmul2(__hadd2(*reinterpret_cast<const half2*>(&p3), bias), sc2);
-  return make_uint4(*reinterpret_cast<const uint32_t*>(&h0),
-                    *reinterpret_cast<const uint32_t*>(&h1),
-                    *reinterpret_cast<const uint32_t*>(&h2),
-                    *reinterpret_cast<const uint32_t*>(&h3));
-}
-
-__device__ __forceinline__ uint4 idx_dequant_i8x8_fast(uint2 raw8,
-                                                       float scale) {
-  return idx_scale_fits_half(scale)
-             ? idx_dequant_i8x8_half(raw8, __float2half2_rn(scale))
-             : idx_dequant_i8x8_to_h2x4(raw8, scale);
-}
-
 __device__ __forceinline__ __half idx_neg_inf_half() {
   return __ushort_as_half(0xFC00u);
 }
@@ -369,9 +308,9 @@ __global__ __launch_bounds__(256, 2) void mla_index_score_int8_mode_a_kernel(
       const int swz_j = (j & 3) | ((j & 8) >> 1);
       if (ok_buf[u]) {
         s_ks_u4[j * 16 + (g_lo ^ swz_j)] =
-            idx_dequant_i8x8_fast(make_uint2(raw_buf[u].x, raw_buf[u].y), sc_buf[u]);
+            onecat::mla_detail::dequant_i8x8_fast(make_uint2(raw_buf[u].x, raw_buf[u].y), sc_buf[u]);
         s_ks_u4[j * 16 + ((g_lo | 1) ^ swz_j)] =
-            idx_dequant_i8x8_fast(make_uint2(raw_buf[u].z, raw_buf[u].w), sc_buf[u]);
+            onecat::mla_detail::dequant_i8x8_fast(make_uint2(raw_buf[u].z, raw_buf[u].w), sc_buf[u]);
       } else {
         const uint4 z = make_uint4(0u, 0u, 0u, 0u);
         s_ks_u4[j * 16 + (g_lo ^ swz_j)] = z;
@@ -799,9 +738,9 @@ __global__ __launch_bounds__(256, 2) void mla_index_score_int8_mode_b_kernel(
         for (int u = 0; u < 2; ++u) {
           const int i = tid + u * 256, j = i >> 3, c = (i & 7) << 4;
           if (ok_buf[u]) {
-            *reinterpret_cast<uint4*>(&ks[j][c]) = idx_dequant_i8x8_fast(
+            *reinterpret_cast<uint4*>(&ks[j][c]) = onecat::mla_detail::dequant_i8x8_fast(
                 make_uint2(raw_buf[u].x, raw_buf[u].y), sc_buf[u]);
-            *reinterpret_cast<uint4*>(&ks[j][c + 8]) = idx_dequant_i8x8_fast(
+            *reinterpret_cast<uint4*>(&ks[j][c + 8]) = onecat::mla_detail::dequant_i8x8_fast(
                 make_uint2(raw_buf[u].z, raw_buf[u].w), sc_buf[u]);
           } else {
             *reinterpret_cast<uint4*>(&ks[j][c]) = make_uint4(0u, 0u, 0u, 0u);
@@ -910,12 +849,16 @@ OnecatStatus onecat_attn_mla_index_score_int8_dcp(
   const bool mode_b = (desc->cand_blocks != nullptr);
   const bool reuse_owned = ((desc->q_is_ag_layout & 0x10) != 0);
   const int32_t q_layout = desc->q_is_ag_layout & 0xF;
+  // Ratio 4 (pool of 4 tokens) is only qualified for Mode A: Mode B needs
+  // page_size_comp % 8 == 0 and has no ratio-4 test.
+  const bool ratio_supported = desc->ratio == 1 || desc->ratio == 2 ||
+                               (desc->ratio == 4 && !mode_b);
   if (!desc->q_idx_fp16 || !desc->k_idx_cache_i8 || !desc->k_idx_scales_fp32 ||
       !desc->q_weights_fp32 || !desc->block_table || !desc->token_to_seq ||
       !desc->positions || !desc->out_scores_fp16 ||
       (desc->idx_heads != 4 && desc->idx_heads != 8 && desc->idx_heads != 32) ||
       desc->page_size_comp <= 0 || desc->max_blocks_per_seq <= 0 ||
-      (desc->ratio != 1 && desc->ratio != 2) ||
+      !ratio_supported ||
       (dcp_size & (dcp_size - 1)) != 0 || desc->dcp_rank < 0 ||
       desc->dcp_rank >= dcp_size ||
       (q_layout != 0 && dcp_size > 1 && (desc->idx_heads % dcp_size) != 0)) {

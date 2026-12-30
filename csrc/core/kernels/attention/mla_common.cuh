@@ -101,6 +101,52 @@ inline OnecatStatus v41_device_caps_cached(int dev_id, V41DeviceCaps* out) {
 
 namespace onecat::mla_detail {
 
+// Writes the cache row (physical block * comp_bs + offset in the block) of the compressed (latent)
+// entry `entry` of a top-k list to `*row` and returns true; returns false and leaves `*row` alone
+// when the token must skip it: `entry` outside [0, comp_limit) (-1 and future positions), a logical
+// block past the table width or an unmapped block. The one rule of the latent kernels; the
+// row is 64-bit because the kernel multiplies it by the 512-wide latent.
+static __device__ __forceinline__ bool mla_comp_row(const int32_t* seq_bt, int32_t entry,
+                                                    int32_t comp_limit, int32_t comp_bs,
+                                                    int32_t max_blocks_per_seq, int64_t* row) {
+  if (entry < 0 || entry >= comp_limit) return false;
+  const int32_t lb = entry / comp_bs;
+  const int32_t off = entry - lb * comp_bs;
+  if (lb < 0 || lb >= max_blocks_per_seq) return false;
+  const int32_t pb = __ldg(seq_bt + lb);
+  if (pb < 0) return false;
+  *row = static_cast<int64_t>(pb) * comp_bs + off;
+  return true;
+}
+
+// Per-64-group INT8 latent/pool rows (`onecat_attn_paged_latent_write_int8`)
+// dequantised to FP16 pairs, in two variants. This one is exact: FP32 product
+// of code and scale, one rounding step to FP16. (The DCP attention does not use
+// it: mla_dcp_int8_common.cuh has its own dequant_i8x8_to_h2x4, a PRMT variant
+// like `dequant_i8x8_fast` below, but with the fast range up to |scale| 32768.)
+// `dequant_i8x8_half` below is the one of the INT8 indexer and the latent
+// attention: it rounds the scale to FP16 first, so a row
+// can differ from this variant in the last FP16 bit. Scales outside
+// [1e-4, 511.75] take this variant: `dequant_i8x8_fast` tests for them itself,
+// the four-head indexer (mla_indexer_h4.cuh) around `dequant_i8x8_half`.
+static __device__ __forceinline__ uint4 dequant_i8x8_exact(uint2 raw8,
+                                                             float sc) {
+  const int32_t w0 = static_cast<int32_t>(raw8.x),
+                w1 = static_cast<int32_t>(raw8.y);
+  const half2 h0 = __floats2half2_rn(float(int8_t(w0 & 0xFF)) * sc,
+                                     float(int8_t((w0 >> 8) & 0xFF)) * sc);
+  const half2 h1 = __floats2half2_rn(float(int8_t((w0 >> 16) & 0xFF)) * sc,
+                                     float(int8_t((w0 >> 24) & 0xFF)) * sc);
+  const half2 h2 = __floats2half2_rn(float(int8_t(w1 & 0xFF)) * sc,
+                                     float(int8_t((w1 >> 8) & 0xFF)) * sc);
+  const half2 h3 = __floats2half2_rn(float(int8_t((w1 >> 16) & 0xFF)) * sc,
+                                     float(int8_t((w1 >> 24) & 0xFF)) * sc);
+  return make_uint4(*reinterpret_cast<const uint32_t*>(&h0),
+                    *reinterpret_cast<const uint32_t*>(&h1),
+                    *reinterpret_cast<const uint32_t*>(&h2),
+                    *reinterpret_cast<const uint32_t*>(&h3));
+}
+
 OnecatStatus launch_v41_mhc_transition_sh5(
     const void* prev_block_out, float* hidden_inout_fp32,
     const float* prev_post_fp32, const float* prev_comb_fp32,
@@ -131,5 +177,47 @@ OnecatStatus try_launch_v41_mhc_expand_prefill_h5120(
 
 OnecatStatus try_launch_v41_mhc_collapse_norm_prefill_h5120(
     const OnecatHcCollapseExpandDesc* desc, int dev_id, cudaStream_t cu_stream);
+
+// Whether `scale` is in the range `dequant_i8x8_half` is meant for.
+static __device__ __forceinline__ bool scale_fits_half(float scale) {
+  const float asc = fabsf(scale);
+  return asc >= 1e-4f && asc <= 511.75f;
+}
+
+// Fast zero-I2F PRMT + FP16 HADD2/HMUL2 dequant of 8 signed int8s -> 4x half2.
+// Exact for all int8 in [-128, 127]: (u8 ^ 0x80) placed into FP16 1024.0 mantissa,
+// minus 1152.0 (0xE480), times FP16 scale (the scale is rounded to FP16 first).
+// Scales with |scale| outside [1e-4, 511.75] take the exact variant above.
+// Used by the INT8 indexer and the INT8 latent attention, not by the DCP attention.
+static __device__ __forceinline__ uint4 dequant_i8x8_half(uint2 raw8, half2 sc2) {
+  const uint32_t u0 = raw8.x ^ 0x80808080u;
+  const uint32_t u1 = raw8.y ^ 0x80808080u;
+  const uint32_t exp1024 = 0x64006400u;
+  uint32_t p0, p1, p2, p3;
+  asm("prmt.b32 %0, %1, %2, 0x7170;" : "=r"(p0) : "r"(u0), "r"(exp1024));
+  asm("prmt.b32 %0, %1, %2, 0x7372;" : "=r"(p1) : "r"(u0), "r"(exp1024));
+  asm("prmt.b32 %0, %1, %2, 0x7170;" : "=r"(p2) : "r"(u1), "r"(exp1024));
+  asm("prmt.b32 %0, %1, %2, 0x7372;" : "=r"(p3) : "r"(u1), "r"(exp1024));
+  const half2 bias = __half2half2(__ushort_as_half(0xE480u));
+  const half2 h0 =
+      __hmul2(__hadd2(*reinterpret_cast<const half2*>(&p0), bias), sc2);
+  const half2 h1 =
+      __hmul2(__hadd2(*reinterpret_cast<const half2*>(&p1), bias), sc2);
+  const half2 h2 =
+      __hmul2(__hadd2(*reinterpret_cast<const half2*>(&p2), bias), sc2);
+  const half2 h3 =
+      __hmul2(__hadd2(*reinterpret_cast<const half2*>(&p3), bias), sc2);
+  return make_uint4(*reinterpret_cast<const uint32_t*>(&h0),
+                    *reinterpret_cast<const uint32_t*>(&h1),
+                    *reinterpret_cast<const uint32_t*>(&h2),
+                    *reinterpret_cast<const uint32_t*>(&h3));
+}
+
+static __device__ __forceinline__ uint4 dequant_i8x8_fast(uint2 raw8,
+                                                       float scale) {
+  return scale_fits_half(scale)
+             ? dequant_i8x8_half(raw8, __float2half2_rn(scale))
+             : dequant_i8x8_exact(raw8, scale);
+}
 
 }  // namespace onecat::mla_detail

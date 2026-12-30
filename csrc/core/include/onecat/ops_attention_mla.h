@@ -66,7 +66,7 @@ typedef struct OnecatPagedLatentInt8WriteDesc {
   int32_t num_tokens;
   int32_t max_blocks_per_seq;
   int32_t block_size;
-  int32_t ratio;                   // 1 or 2
+  int32_t ratio;                   // 1, 2 or 4 (4: csrc/sm70 only)
   int32_t dim;                     // 512 or 128 (multiple of 64)
   int32_t dcp_size;                // 1, 2, 4, 8
   int32_t dcp_rank;                // [0, dcp_size)
@@ -119,10 +119,10 @@ typedef struct OnecatMlaIndexInt8Desc {
   int32_t num_seqs;
   int32_t num_rows;
   int32_t idx_heads;               // 4, 8, or 32
-  int32_t page_size_comp;          // block_size / ratio (8 or 16)
+  int32_t page_size_comp;          // block_size / ratio (4, 8 or 16)
   int32_t max_blocks_per_seq;
   int32_t max_owned_blocks;
-  int32_t ratio;                   // 1 or 2
+  int32_t ratio;                   // 1, 2 or 4 (4: Mode A of csrc/sm70 only)
   int32_t max_comp_len;
   int32_t score_stride;
   int32_t num_cand_blocks;         // Mode B count (e.g. 2048); 0 in Mode A
@@ -393,6 +393,46 @@ typedef struct OnecatDcpMqaKvWriteDesc {
 
 OnecatStatus onecat_dcp_mqa_kv_write(const OnecatDcpMqaKvWriteDesc* desc,
                                      OnecatStream stream);
+
+// ---- Latent MLA Attention over the Per-64-Group INT8 Latent Cache ----
+// NoPE latent attention (K == V). The scalar kernel (8 q heads per CTA, split-K
+// over the workspace for up to 8 tokens) runs while its split launch is small:
+// num_tokens * ceil(num_q_heads / 8) * 8 key-list parts at most one per SM of
+// the device for 3 to 8 tokens, twice as many parts at most three per SM for
+// one and two tokens. Beyond that, and without a workspace, the tensor-core
+// kernel of the library's architecture runs (16 q heads per CTA, no
+// workspace). That kernel loads `q_fp16` and `comp_cache_i8` in 16-byte
+// vectors: with one of the two not 16-byte aligned the call stays on the scalar
+// kernel. A library without such a kernel runs every call on the scalar
+// kernel. The key rows come from the cache written by
+// `onecat_attn_paged_latent_write_int8` (ratio 1, dim 512, dcp_size 1). Block IDs
+// are physical: a virtual dummy block is not translated. No window, sink or
+// RoPE; the top-k list may hold -1 and positions beyond the token, which are
+// skipped.
+
+typedef struct OnecatMlaLatentInt8Desc {
+  const void* q_fp16;              // [num_tokens, num_q_heads, 512] FP16
+  const void* comp_cache_i8;       // [phys_blocks, block_size, 512] INT8
+  const float* comp_scales_fp32;   // [phys_blocks, block_size, 8] FP32
+  const int32_t* block_table;      // [num_seqs, max_blocks_per_seq] physical block IDs
+  const int32_t* token_to_seq;     // [num_tokens]
+  const int32_t* positions;        // [num_tokens]
+  const int32_t* topk_indices;     // [num_tokens, topk] latent positions, -1 = skip
+  void* out_fp16;                  // [num_tokens, num_q_heads, 512] FP16
+  void* workspace;                 // Split-K scratch
+  size_t workspace_bytes;
+  int32_t num_tokens;
+  int32_t num_q_heads;
+  int32_t head_dim;                // 512
+  int32_t max_blocks_per_seq;
+  int32_t block_size;
+  int32_t topk;
+  float softmax_scale;
+} OnecatMlaLatentInt8Desc;
+
+OnecatStatus onecat_attn_mla_latent_int8(OnecatSession sess,
+                                         const OnecatMlaLatentInt8Desc* desc,
+                                         OnecatStream stream);
 
 // ---- Indexer Head-64 Interleaved RoPE + 128-pt Orthonormal Hadamard Prep ----
 // Fused Q (head-64 interleave RoPE + 128-pt Hadamard) + K (FP32 LayerNorm -> FP16
