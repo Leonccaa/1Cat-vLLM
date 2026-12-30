@@ -272,6 +272,7 @@ impl PhaseBudgetConfig {
             // (~200ms coalescing window = ~12-15 DSpark5 rounds).
             Self {
                 coalesce_tokens: 4096,
+                immediate_tokens: 0,
                 coalesce_max_wait: Duration::from_millis(200),
                 max_burst_chunks: 2,
                 max_burst_time: Duration::from_millis(700),
@@ -744,12 +745,9 @@ impl StepBudgetController {
                 .map(|s| s.kv_len.max(s.prompt_processed))
                 .max()
                 .unwrap_or(0);
-            if max_prefill_kv >= PP_MIXED_LONG_CTX_THRESHOLD
-                && configured > PP_MIXED_LONG_CTX_CHUNK_CAP
-            {
-                return PP_MIXED_LONG_CTX_CHUNK_CAP;
+            if max_prefill_kv >= PP_MIXED_LONG_CTX_THRESHOLD {
+                return self.prefill_budget(configured.min(PP_MIXED_LONG_CTX_CHUNK_CAP), mixed);
             }
-            return configured;
         }
         self.prefill_budget(configured, mixed)
     }

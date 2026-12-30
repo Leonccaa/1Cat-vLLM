@@ -658,3 +658,34 @@ fn pp2_phase_budget_coalesces_at_200ms_and_caps_long_ctx_mixed_chunk() {
     assert!(!c.decode_due(&running, 4096, now + Duration::from_millis(300)));
     assert!(c.decode_due(&running, 4096, now + Duration::from_millis(750)));
 }
+
+#[test]
+fn interactive_pp_bounds_the_mixed_chunk_at_every_context_length() {
+    let now = Instant::now();
+    let mut c = StepBudgetController::default();
+    c.set_pp_stages(2);
+    let decoder = make_seq(1, 1024, 1024, now);
+    let short = vec![make_seq(2, 65_536, 32_768, now), decoder];
+    let long = vec![
+        make_seq(3, 200_000, 150_000, now),
+        make_seq(4, 1024, 1024, now),
+    ];
+    assert_eq!(c.prefill_budget_for_running(4096, true, &short), 4096);
+    assert_eq!(c.prefill_budget_for_running(4096, true, &long), 2048);
+
+    // Without a measured cost the interactive budget is 1024 tokens.
+    c.set_interactive_pp(true);
+    for running in [&short, &long] {
+        assert_eq!(c.prefill_budget_for_running(4096, true, running), 1024);
+        assert_eq!(c.prefill_budget_for_running(512, true, running), 512);
+        assert_eq!(c.prefill_budget_for_running(4096, false, running), 4096);
+    }
+
+    // With a measured cost it is what fits into 180 ms, 512 to 2048 tokens.
+    for (cost, budget) in [(0.01, 512), (0.00012, 1280), (0.00005, 2048)] {
+        c.seconds_per_token = Some(cost);
+        for running in [&short, &long] {
+            assert_eq!(c.prefill_budget_for_running(4096, true, running), budget);
+        }
+    }
+}
