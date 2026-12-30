@@ -549,8 +549,7 @@ impl MuseGlimmerRank {
             return Ok(());
         }
         let mult = self.shared.meta.output_multiplier;
-        let scaled_in = if !self.lm_head_scaled_in_weight && (mult - 1.0).abs() > 1e-6 && mult > 0.0
-        {
+        let scaled_in = if self.lm_input_needs_scaling() {
             let h = self.shared.hidden_size;
             let bytes = (num_rows as usize) * (h as usize) * 2;
             ops_mem::memcpy_d2d_async(
@@ -599,12 +598,9 @@ impl MuseGlimmerRank {
         )
     }
 
-    /// Whether `run_verify_greedy_argmax` leaves in `d_logits` what `project_exact_logits` would
-    /// project for the same rows.
-    pub(super) fn greedy_head_projects_exactly(&self) -> bool {
+    pub(super) fn lm_input_needs_scaling(&self) -> bool {
         let mult = self.shared.meta.output_multiplier;
-        let unscaled = !self.lm_head_scaled_in_weight && (mult - 1.0).abs() > 1e-6 && mult > 0.0;
-        !unscaled && self.lm_head.qpn4_draft().is_none() && self.lm_head.qpn8_target().is_none()
+        !self.lm_head_scaled_in_weight && (mult - 1.0).abs() > 1e-6 && mult > 0.0
     }
 
     #[inline]
