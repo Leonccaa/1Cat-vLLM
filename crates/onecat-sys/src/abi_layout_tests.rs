@@ -7021,6 +7021,16 @@ const EXPECTED_LAYOUT: &[(&str, Option<&str>, usize)] = &[
         offset_of!(ffi::OnecatTpMergeSampleDesc, seeds),
     ),
     (
+        "OnecatTpMergeSampleDesc",
+        Some("out_merged_probs"),
+        offset_of!(ffi::OnecatTpMergeSampleDesc, out_merged_probs),
+    ),
+    (
+        "OnecatTpMergeSampleDesc",
+        Some("gathered_rows"),
+        offset_of!(ffi::OnecatTpMergeSampleDesc, gathered_rows),
+    ),
+    (
         "OnecatSpecRejectionTopkDesc",
         None,
         size_of::<ffi::OnecatSpecRejectionTopkDesc>(),

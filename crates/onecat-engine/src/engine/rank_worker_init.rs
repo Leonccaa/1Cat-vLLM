@@ -12,8 +12,9 @@ use std::time::Instant;
 use anyhow::{Result, bail};
 use onecat_models::blocks::GraphBucketPolicy;
 use onecat_models::{
-    MTP_DRAFT_GRAPH_BASE, MTP_SYNC_GRAPH_BASE, MTP_VERIFY_GRAPH_BASE, ModelRunner,
-    build_model_runner, spec_graph_key, start_rank_sidecar_prefetch, tensors_freed_after_load,
+    MTP_DRAFT_GRAPH_BASE, MTP_SAMPLED_DRAFT_GRAPH_BASE, MTP_SYNC_GRAPH_BASE, MTP_VERIFY_GRAPH_BASE,
+    ModelRunner, build_model_runner, spec_graph_key, start_rank_sidecar_prefetch,
+    tensors_freed_after_load,
 };
 use onecat_ops::linear::load_gemm_code;
 use onecat_ops::{
@@ -277,20 +278,15 @@ pub(super) fn capture_mtp_bucket_lockstep(
     ctx: &RankCtx,
     runner: &mut dyn ModelRunner,
     graph_cache: &GraphCache,
-    bucket: usize,
+    b: usize,
     k: usize,
     max_k: usize,
     graph_key_bit: u64,
     strict_fail: bool,
     stream: OnecatStream,
 ) -> Result<bool> {
-    let (sess, comm, bar, abort) = (
-        &ctx.sess,
-        ctx.comm.as_ref(),
-        &ctx.graph_barrier,
-        &ctx.mtp_graph_abort,
-    );
-    let b = bucket;
+    let (sess, comm) = (&ctx.sess, ctx.comm.as_ref());
+    let (bar, abort) = (&ctx.graph_barrier, &ctx.mtp_graph_abort);
     runner.set_mtp_capture_width(k);
     let draft_res = capture_mtp_phase(
         runner,
@@ -302,11 +298,28 @@ pub(super) fn capture_mtp_bucket_lockstep(
         |r| {
             r.prepare_mtp_draft_capture(sess, b, stream)?;
             r.forward_mtp_draft_prepared(sess, comm, b, stream)?;
-            stream_sync(stream)?;
-            Ok(())
+            Ok(stream_sync(stream)?)
         },
         |r| r.forward_mtp_draft_prepared(sess, comm, b, stream),
     );
+    let sampled_res = if runner.has_sampled_mtp_draft(b) {
+        capture_mtp_phase(
+            runner,
+            graph_cache,
+            bar,
+            abort,
+            spec_graph_key(MTP_SAMPLED_DRAFT_GRAPH_BASE, b, k, max_k) | graph_key_bit,
+            stream,
+            |r| {
+                r.prepare_mtp_draft_capture(sess, b, stream)?;
+                r.forward_sampled_mtp_draft_prepared(sess, comm, b, stream)?;
+                Ok(stream_sync(stream)?)
+            },
+            |r| r.forward_sampled_mtp_draft_prepared(sess, comm, b, stream),
+        )
+    } else {
+        Ok(())
+    };
     let verify_res = capture_mtp_phase(
         runner,
         graph_cache,
@@ -317,8 +330,7 @@ pub(super) fn capture_mtp_bucket_lockstep(
         |r| {
             r.prepare_mtp_verify_capture(sess, b, stream)?;
             r.forward_mtp_verify_prepared(sess, comm, b, stream)?;
-            stream_sync(stream)?;
-            Ok(())
+            Ok(stream_sync(stream)?)
         },
         |r| r.forward_mtp_verify_prepared(sess, comm, b, stream),
     );
@@ -332,8 +344,7 @@ pub(super) fn capture_mtp_bucket_lockstep(
         |r| {
             r.prepare_mtp_sync_capture(sess, b, stream)?;
             r.forward_mtp_sync_prepared(sess, comm, b, stream)?;
-            stream_sync(stream)?;
-            Ok(())
+            Ok(stream_sync(stream)?)
         },
         |r| r.forward_mtp_sync_prepared(sess, comm, b, stream),
     );
@@ -346,16 +357,16 @@ pub(super) fn capture_mtp_bucket_lockstep(
     }
     ctx.graph_barrier.wait();
 
-    if let Err(e) = draft_res.and(verify_res).and(sync_res) {
+    if let Err(e) = draft_res.and(sampled_res).and(verify_res).and(sync_res) {
         if strict_fail {
             bail!(
-                "MTP CUDA Graph capture failed for B={bucket} k={k} on rank {}: {e}",
+                "MTP CUDA Graph capture failed for B={b} k={k} on rank {}: {e}",
                 ctx.rank
             );
         }
         warn!(
             rank = ctx.rank,
-            bucket,
+            bucket = b,
             k,
             error = %e,
             "MTP CUDA Graph capture failed for tier; skipping tier"
@@ -365,7 +376,7 @@ pub(super) fn capture_mtp_bucket_lockstep(
     if aborted {
         if strict_fail {
             bail!(
-                "MTP CUDA Graph capture aborted on peer rank for B={bucket} k={k} (rank {})",
+                "MTP CUDA Graph capture aborted on peer rank for B={b} k={k} (rank {})",
                 ctx.rank
             );
         }

@@ -13,10 +13,7 @@ use onecat_ops::{
 };
 use onecat_plan::AccelerationProfile;
 
-use crate::blocks::{
-    ForwardOutcome, PoolingStrategy, SpecGpuTiming, StepCancelContext, build_dummy_embed_step,
-    pool_and_normalize, read_fp16_hidden_f32,
-};
+use crate::blocks::{ForwardOutcome, PoolingStrategy, SpecGpuTiming, StepCancelContext};
 use crate::{
     GraphCaptureDims, ModelRunner, MtpRoundInput, MtpSyncInput, PrefillLaneRunner, StepInput,
 };
@@ -350,7 +347,21 @@ impl ModelRunner for Mistral5Rank {
         bucket_size: usize,
         stream: OnecatStream,
     ) -> Result<()> {
-        self.forward_mtp_draft_prepared_impl(sess, comm, bucket_size, stream)
+        self.forward_mtp_draft_prepared_impl(sess, comm, bucket_size, false, stream)
+    }
+
+    fn has_sampled_mtp_draft(&self, bucket_size: usize) -> bool {
+        self.can_sample_draft(bucket_size)
+    }
+
+    fn forward_sampled_mtp_draft_prepared(
+        &mut self,
+        sess: &Session,
+        comm: Option<&Comm>,
+        bucket_size: usize,
+        stream: OnecatStream,
+    ) -> Result<()> {
+        self.forward_mtp_draft_prepared_impl(sess, comm, bucket_size, true, stream)
     }
 
     fn prepare_mtp_verify_capture(
@@ -544,26 +555,7 @@ impl ModelRunner for Mistral5Rank {
         step: &StepInput,
         stream: OnecatStream,
     ) -> Result<Option<Vec<f32>>> {
-        self.prepare_step(sess, step, stream)?;
-        let dims = step.forward_dims();
-        let ev = Mistral5ExecView {
-            split: None,
-            shared: &self.shared,
-            scratch: &self.scratch,
-            step_io: &self.step_io,
-            d_gdn_state_slots: &self.d_gdn_state_slots,
-            d_embed_local_ids: None,
-            allow_fused_1stage_ar: true,
-        };
-        ev.forward_backbone(sess, comm, dims, None, Some(&mut self.vision), None, stream)?;
-        let hidden = read_fp16_hidden_f32(
-            &self.scratch.d_hidden,
-            dims.num_tokens as usize,
-            self.shared.ctx.hidden_size as usize,
-            self.shared.ctx.rank,
-            stream,
-        )?;
-        Ok(Some(hidden))
+        self.embed_step_impl(sess, comm, step, stream)
     }
 
     fn embed_tokens(
@@ -575,28 +567,7 @@ impl ModelRunner for Mistral5Rank {
         dimensions: Option<usize>,
         stream: OnecatStream,
     ) -> Result<Option<Vec<f32>>> {
-        if token_ids.is_empty() {
-            return Ok(Some(Vec::new()));
-        }
-        let step = build_dummy_embed_step(
-            token_ids,
-            self.shared.dsa_kv.virtual_dummy_block,
-            self.shared.dsa_kv.block_size,
-            self.shared.gdn_pool.dummy_slot,
-        )?;
-        let Some(hidden) = self.embed_step(sess, comm, &step, stream)? else {
-            return Ok(None);
-        };
-        if self.shared.ctx.rank != 0 {
-            return Ok(Some(Vec::new()));
-        }
-        Ok(Some(pool_and_normalize(
-            &hidden,
-            token_ids.len(),
-            self.shared.ctx.hidden_size as usize,
-            pooling,
-            dimensions,
-        )))
+        self.embed_tokens_impl(sess, comm, token_ids, pooling, dimensions, stream)
     }
 
     fn warmup_comm(

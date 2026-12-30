@@ -318,6 +318,8 @@ typedef struct OnecatTpMergeSampleDesc {
   int32_t k;                           // 1..=64
   int32_t top_logprobs_n;              // 0..=k
   const uint64_t* seeds;               // Optional [num_rows] (NULL => scalar seed)
+  float* out_merged_probs;             // Optional [num_rows, k] probabilities drawn from
+  int32_t gathered_rows;               // Rows between two shards in gathered_* (0 => num_rows)
 } OnecatTpMergeSampleDesc;
 
 OnecatStatus onecat_tp_merge_topk_and_sample(

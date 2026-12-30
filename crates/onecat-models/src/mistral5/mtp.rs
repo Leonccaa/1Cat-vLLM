@@ -527,7 +527,7 @@ impl Mistral5Rank {
     }
 
     /// Populates MTP DSA KV/indexer cache after a target prefill step and saves
-    /// `(d_hidden_slots[slot], d_draft0_tokens[slot])` for sequences finishing prefill.
+    /// `d_hidden_slots[slot]`, what the first draft is taken from, for sequences finishing prefill.
     pub(super) fn mtp_prefill_sync_impl(
         &mut self,
         sess: &Session,
@@ -633,16 +633,7 @@ impl Mistral5Rank {
         for (i, f) in finished.iter().enumerate() {
             let src = DevicePtr::from_buf_offset(&mtp.d_x, i * row_b);
             let h_dst = DeviceMutPtr::from_buf_offset(&mtp.d_hidden_slots, f.slot * row_b);
-            let l_dst = DeviceMutPtr::from_buf_offset(&self.lm_head.d_last_hidden, i * row_b);
             ops_mem::memcpy_d2d_async(h_dst, src, row_b, stream)?;
-            ops_mem::memcpy_d2d_async(l_dst, src, row_b, stream)?;
-        }
-        let lm_in = DevicePtr::from_buf(&self.lm_head.d_last_hidden);
-        let n = finished.len() as i32;
-        self.run_mtp_lm_head_argmax(sess, comm, lm_in, n, ctrl.d_next_tok, stream)?;
-        for (i, f) in finished.iter().enumerate() {
-            let dst = DeviceMutPtr::from_buf_offset(&mtp.d_draft0_tokens, f.slot * 4);
-            ops_mem::memcpy_d2d_async(dst, ctrl.d_next_tok.as_const().byte_add(i * 4), 4, stream)?;
         }
         Ok(())
     }
@@ -657,11 +648,43 @@ impl Mistral5Rank {
         base_max_kv_len: i32,
         max_blocks_per_seq: i32,
         fixed_max_kv: bool,
+        sampled: bool,
         stream: OnecatStream,
     ) -> Result<()> {
         let (mtp, ctrl) = (self.mtp_ref()?, self.mtp_ctrl_ptrs(eff_b)?);
         let row_b = (self.shared.ctx.hidden_size as usize) * 2;
         ops_spec::mtp_prep_round(&self.prep_round_desc(mtp, &ctrl, eff_b, k), stream)?;
+        let advance = |step: usize| {
+            let adv = OnecatMtpAdvanceDesc {
+                meta: DevicePtr::from_buf(&mtp.d_round_meta).as_typed_ptr::<i32>(),
+                mtp_d_draft_next_tok: ctrl.d_next_tok.as_const().as_typed_ptr::<i32>(),
+                mtp_d_token_ids: DeviceMutPtr::from_buf(&mtp.d_draft_tokens_in)
+                    .as_typed_mut_ptr::<i32>(),
+                d_token_ids: DeviceMutPtr::from_buf(&self.step_io.d_token_ids)
+                    .as_typed_mut_ptr::<i32>(),
+                mtp_d_draft_out: DeviceMutPtr::from_buf(&mtp.d_round_out).as_typed_mut_ptr::<i32>(),
+                mtp_d_positions: ctrl.d_pos.as_typed_mut_ptr::<i32>(),
+                mtp_d_slot_mapping: ctrl.d_slot.as_typed_mut_ptr::<i32>(),
+                mtp_d_seq_lens: ctrl.d_seq_lens.as_typed_mut_ptr::<i32>(),
+                actual_b: eff_b as i32,
+                eff_b: eff_b as i32,
+                k: k as i32,
+                step_s: step as i32,
+            };
+            ops_spec::mtp_advance_draft(&adv, stream)
+        };
+        // The sync before this round left the hidden state of the first draft. Its token is taken
+        // here, where it is known whether to draw it.
+        let take = |hidden: DevicePtr, step: usize| {
+            let (b, out) = (eff_b as i32, ctrl.d_next_tok);
+            if sampled {
+                self.run_mtp_lm_head_sample(comm, hidden, eff_b, step, out, stream)
+            } else {
+                self.run_mtp_lm_head_argmax(sess, comm, hidden, b, out, stream)
+            }
+        };
+        take(DevicePtr::from_buf(&mtp.d_draft_h_in), 0)?;
+        advance(0)?;
 
         for step in 1..k {
             let max_kv = if fixed_max_kv {
@@ -680,31 +703,8 @@ impl Mistral5Rank {
                 dims: (eff_b as i32, eff_b as i32, 1, max_kv, max_blocks_per_seq),
             };
             self.forward_mtp_step(sess, comm, &step_args, stream)?;
-            self.run_mtp_lm_head_argmax(
-                sess,
-                comm,
-                DevicePtr::from_buf(&mtp.d_draft_h_out),
-                eff_b as i32,
-                ctrl.d_next_tok,
-                stream,
-            )?;
-            let adv = OnecatMtpAdvanceDesc {
-                meta: DevicePtr::from_buf(&mtp.d_round_meta).as_typed_ptr::<i32>(),
-                mtp_d_draft_next_tok: ctrl.d_next_tok.as_const().as_typed_ptr::<i32>(),
-                mtp_d_token_ids: DeviceMutPtr::from_buf(&mtp.d_draft_tokens_in)
-                    .as_typed_mut_ptr::<i32>(),
-                d_token_ids: DeviceMutPtr::from_buf(&self.step_io.d_token_ids)
-                    .as_typed_mut_ptr::<i32>(),
-                mtp_d_draft_out: DeviceMutPtr::from_buf(&mtp.d_round_out).as_typed_mut_ptr::<i32>(),
-                mtp_d_positions: ctrl.d_pos.as_typed_mut_ptr::<i32>(),
-                mtp_d_slot_mapping: ctrl.d_slot.as_typed_mut_ptr::<i32>(),
-                mtp_d_seq_lens: ctrl.d_seq_lens.as_typed_mut_ptr::<i32>(),
-                actual_b: eff_b as i32,
-                eff_b: eff_b as i32,
-                k: k as i32,
-                step_s: step as i32,
-            };
-            ops_spec::mtp_advance_draft(&adv, stream)?;
+            take(DevicePtr::from_buf(&mtp.d_draft_h_out), step)?;
+            advance(step)?;
             if step + 1 < k {
                 let (dst, src) = (
                     DeviceMutPtr::from_buf(&mtp.d_draft_h_in),

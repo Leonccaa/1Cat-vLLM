@@ -789,6 +789,7 @@ constexpr OnecatAbiLayoutEntry kAbiLayoutTable[] = {
     ONECAT_ABI_FIELD(OnecatTpMergeSampleDesc, step_offset), ONECAT_ABI_FIELD(OnecatTpMergeSampleDesc, tp_size),
     ONECAT_ABI_FIELD(OnecatTpMergeSampleDesc, num_rows), ONECAT_ABI_FIELD(OnecatTpMergeSampleDesc, k),
     ONECAT_ABI_FIELD(OnecatTpMergeSampleDesc, top_logprobs_n), ONECAT_ABI_FIELD(OnecatTpMergeSampleDesc, seeds),
+    ONECAT_ABI_FIELD(OnecatTpMergeSampleDesc, out_merged_probs), ONECAT_ABI_FIELD(OnecatTpMergeSampleDesc, gathered_rows),
     ONECAT_ABI_SIZE(OnecatSpecRejectionTopkDesc),
     ONECAT_ABI_FIELD(OnecatSpecRejectionTopkDesc, gathered_packed), ONECAT_ABI_FIELD(OnecatSpecRejectionTopkDesc, gathered_vals),
     ONECAT_ABI_FIELD(OnecatSpecRejectionTopkDesc, gathered_ids), ONECAT_ABI_FIELD(OnecatSpecRejectionTopkDesc, gathered_lse),

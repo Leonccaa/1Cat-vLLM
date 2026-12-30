@@ -4712,6 +4712,8 @@ pub struct OnecatTpMergeSampleDesc {
     pub k: i32,
     pub top_logprobs_n: i32,
     pub seeds: *const u64,
+    pub out_merged_probs: *mut f32,
+    pub gathered_rows: i32,
 }
 
 impl Default for OnecatTpMergeSampleDesc {
@@ -4739,6 +4741,8 @@ impl Default for OnecatTpMergeSampleDesc {
             k: 64,
             top_logprobs_n: 0,
             seeds: std::ptr::null(),
+            out_merged_probs: std::ptr::null_mut(),
+            gathered_rows: 0,
         }
     }
 }

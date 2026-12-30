@@ -153,6 +153,14 @@ impl Qwen4MoeRank {
             .unwrap_or(0)
     }
 
+    pub(super) fn max_spec_batch(&self) -> usize {
+        self.dflash2
+            .as_ref()
+            .map(|d| d.shared.max_batch)
+            .or_else(|| self.mtp.as_ref().map(|m| m.shared.max_batch))
+            .unwrap_or(0)
+    }
+
     #[inline]
     pub(super) fn active_capture_k(&self) -> usize {
         let max_k = self.max_spec_steps();

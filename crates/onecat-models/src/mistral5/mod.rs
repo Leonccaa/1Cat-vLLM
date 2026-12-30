@@ -5,6 +5,7 @@
 
 mod buffers;
 mod dsa;
+mod embed;
 mod layers;
 mod m8_pack;
 mod moe;

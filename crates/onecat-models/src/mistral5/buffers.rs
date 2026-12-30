@@ -19,7 +19,7 @@ use crate::blocks::kv_budget::{
     query_live_kv_budget,
 };
 use crate::blocks::{
-    GdnPoolConfig, HybridGdnPool, LmHeadConfig, StepDeviceStaging, StepStagingConfig,
+    GdnPoolConfig, HybridGdnPool, LmHeadConfig, SampledDraft, StepDeviceStaging, StepStagingConfig,
     UnifiedLmHead, resolve_max_batch,
 };
 
@@ -447,10 +447,10 @@ pub(super) fn alloc_mistral5_scratch(
 
 fn alloc_mtp_state(
     sess: &Session,
-    dims: [usize; 6],
+    dims: ([usize; 6], usize),
     stream: OnecatStream,
 ) -> Result<Mistral5MtpState> {
-    let [h, mt, usable_gdn, steps, mb, bt_rows] = dims;
+    let ([h, mt, usable_gdn, steps, mb, bt_rows], tp) = dims;
     let (slots, v_toks) = (usable_gdn + 2, mb * (steps + 1));
     let draft_out_cap = (mb * steps).max(1);
     let round_out_len = draft_out_cap + v_toks;
@@ -487,7 +487,7 @@ fn alloc_mtp_state(
         bt_shadow: vec![Vec::new(); bt_rows],
         bt_shadow_valid: vec![false; bt_rows],
         last_t2s_key: None,
-        stochastic: None,
+        sampled: SampledDraft::alloc(sess, mb, steps, tp, stream)?,
         last_draft_dist: None,
     })
 }
@@ -755,7 +755,7 @@ pub(super) fn alloc_mistral5_runtime(
         max_batch,
     ];
     let mtp = has_mtp
-        .then(|| alloc_mtp_state(sess, mtp_dims, stream))
+        .then(|| alloc_mtp_state(sess, (mtp_dims, tp_size), stream))
         .transpose()?;
 
     ops_mem::stream_sync(stream)?;

@@ -30,8 +30,8 @@ use super::UnifiedLmHead;
 pub const STOCHASTIC_DRAFT_TOPK: usize = 32;
 /// Matches `kQpn8TopkMaxM = 64` in `qpn8_lm_head_topk.cu`; larger batches are chunked transparently.
 pub const STOCHASTIC_DRAFT_MAX_ROWS: usize = 64;
-const DRAFT_SEED_DOMAIN: u64 = 0xD4AF_75EE_D000_0001;
-const DRAFT_STEP_MIX: u64 = 0x9E37_79B9_7F4A_7C15;
+pub(super) const DRAFT_SEED_DOMAIN: u64 = 0xD4AF_75EE_D000_0001;
+pub(super) const DRAFT_STEP_MIX: u64 = 0x9E37_79B9_7F4A_7C15;
 
 /// Lazily allocated scratch for QPN8 Top-32 stochastic drafting (`<= 80 KiB` total).
 pub struct SpecStochasticScratch {

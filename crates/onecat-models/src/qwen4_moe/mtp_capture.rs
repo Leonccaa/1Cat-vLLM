@@ -11,12 +11,81 @@ use onecat_ops::{
     Session,
 };
 
+use crate::GraphCaptureDims;
 use crate::spec_graph_key;
 
 use super::super::Qwen4MoeRank;
 use super::super::mtp_round::{fill_rope_positions, mtp_round_meta_offsets};
 
 impl Qwen4MoeRank {
+    /// The target's pass over a step that is on the GPU, and the logits of its last rows.
+    pub(in crate::qwen4_moe) fn forward_prepared_impl(
+        &mut self,
+        sess: &Session,
+        comm: Option<&Comm>,
+        dims: GraphCaptureDims,
+        logit_token_indices: Option<&[i32]>,
+        cancel: Option<crate::StepCancelContext<'_>>,
+        stream: OnecatStream,
+    ) -> Result<crate::ForwardOutcome> {
+        let GraphCaptureDims {
+            num_seqs,
+            num_tokens,
+            max_q_len,
+            max_kv_len,
+            max_blocks_per_seq,
+        } = dims;
+        let ptrs = self.resolve_target_step_ptrs(false, DevicePtr::null())?;
+        let p2p_ll = self.lm_head.ensure_p2p_ll_ready(comm, true)?;
+        let sp_hc_graph_safe = self.dflash2.is_some() || self.mtp.is_some();
+        let split = self.split.take();
+        let mut view = self.exec_view(sp_hc_graph_safe);
+        view.split = split;
+        let completed = view.forward_target_layers_range_with_ptrs(
+            sess,
+            comm,
+            p2p_ll,
+            &ptrs,
+            0,
+            self.shared.layers.len(),
+            true,
+            true,
+            num_seqs,
+            num_tokens,
+            max_q_len,
+            max_kv_len,
+            max_blocks_per_seq,
+            cancel,
+            stream,
+        )?;
+        self.vision.clear_pending();
+        if !completed {
+            return Ok(crate::ForwardOutcome::Aborted);
+        }
+
+        if self.lm_head.is_sharded() || self.shared.rank == 0 {
+            let (lm_input, lm_rows) = self.lm_head.select_lm_input(
+                &self.scratch.d_hidden,
+                num_seqs,
+                num_tokens,
+                logit_token_indices,
+                false,
+                stream,
+            )?;
+            self.lm_head.project_and_local_argmax(
+                sess,
+                lm_input,
+                lm_rows,
+                DeviceMutPtr::from_buf(&self.scratch.d_workspace),
+                self.scratch.d_workspace.len(),
+                8,
+                0,
+                stream,
+            )?;
+        }
+        Ok(crate::ForwardOutcome::Completed(self.lm_head.logits_ptr()))
+    }
+
     /// Copies target verify hidden/hyper output into `mtp.d_verify_target_hidden`.
     pub(in crate::qwen4_moe) fn copy_verify_target_hidden_dmtp(
         &self,
@@ -39,7 +108,9 @@ impl Qwen4MoeRank {
     }
 
     /// Runs GPU-orchestrated `mtp_prep_round` + `K-1` autoregressive draft steps +
-    /// `mtp_advance_draft` (shared by both CUDA Graph capture and eager fallback).
+    /// `mtp_advance_draft` (shared by both CUDA Graph capture and eager fallback). With `sampled`
+    /// every token is drawn under its request's sampling parameters. The first is then drawn here
+    /// too, because the sync before the round leaves its likeliest token.
     #[allow(clippy::too_many_arguments)]
     pub(in crate::qwen4_moe) fn run_mtp_draft_steps_dmtp(
         &mut self,
@@ -50,6 +121,7 @@ impl Qwen4MoeRank {
         base_max_kv_len: i32,
         max_blocks_per_seq: i32,
         fixed_max_kv: bool,
+        sampled: bool,
         stream: OnecatStream,
     ) -> Result<()> {
         let _ = self.lm_head.ensure_p2p_ll_ready(comm, false)?;
@@ -98,6 +170,11 @@ impl Qwen4MoeRank {
             )?;
             (dim as usize) * 2
         };
+        if sampled {
+            let hidden = self.first_draft_hidden_dmtp(sess, eff_b, stream)?;
+            self.sample_draft_token_dmtp(comm, hidden, eff_b, 0, stream)?;
+            self.advance_draft_dmtp(eff_b, k, 0, stream)?;
+        }
 
         for step in 1..k {
             let step_off = (step - 1) * eff_b * 4;
@@ -157,41 +234,15 @@ impl Qwen4MoeRank {
                 stream,
             )?;
 
-            let next_tok_ptr = DeviceMutPtr::from_buf(&self.mtp_ref()?.d_draft_next_tok);
-            self.run_mtp_lm_head_argmax(
-                sess,
-                comm,
-                DevicePtr::from_buf(&self.scratch.d_hidden),
-                eff_b as i32,
-                next_tok_ptr,
-                stream,
-            )?;
-
+            let hidden = DevicePtr::from_buf(&self.scratch.d_hidden);
+            if sampled {
+                self.sample_draft_token_dmtp(comm, hidden, eff_b, step, stream)?;
+            } else {
+                let next_tok = DeviceMutPtr::from_buf(&self.mtp_ref()?.d_draft_next_tok);
+                self.run_mtp_lm_head_argmax(sess, comm, hidden, eff_b as i32, next_tok, stream)?;
+            }
+            self.advance_draft_dmtp(eff_b, k, step, stream)?;
             let mtp = self.mtp_ref()?;
-            ops_spec::mtp_advance_draft(
-                &OnecatMtpAdvanceDesc {
-                    meta: DevicePtr::from_buf(&mtp.d_round_meta).as_typed_ptr::<i32>(),
-                    mtp_d_draft_next_tok: DevicePtr::from_buf(&mtp.d_draft_next_tok)
-                        .as_typed_ptr::<i32>(),
-                    mtp_d_token_ids: DeviceMutPtr::from_buf(&mtp.d_tokens)
-                        .as_typed_mut_ptr::<i32>(),
-                    d_token_ids: DeviceMutPtr::from_buf(&self.step_io.d_token_ids)
-                        .as_typed_mut_ptr::<i32>(),
-                    mtp_d_draft_out: DeviceMutPtr::from_buf(&mtp.d_round_out)
-                        .as_typed_mut_ptr::<i32>(),
-                    mtp_d_positions: DeviceMutPtr::from_buf(&mtp.d_positions)
-                        .as_typed_mut_ptr::<i32>(),
-                    mtp_d_slot_mapping: DeviceMutPtr::from_buf(&mtp.d_slots)
-                        .as_typed_mut_ptr::<i32>(),
-                    mtp_d_seq_lens: DeviceMutPtr::from_buf(&mtp.d_seq_lens)
-                        .as_typed_mut_ptr::<i32>(),
-                    actual_b: eff_b as i32,
-                    eff_b: eff_b as i32,
-                    k: k as i32,
-                    step_s: step as i32,
-                },
-                stream,
-            )?;
             if step + 1 < k {
                 ops_mem::memcpy_d2d_async(
                     DeviceMutPtr::from_buf(&mtp.d_in_hidden),
@@ -202,6 +253,36 @@ impl Qwen4MoeRank {
             }
         }
         Ok(())
+    }
+
+    /// Hands draft `step` to the verify pass and to the next draft step.
+    fn advance_draft_dmtp(
+        &self,
+        eff_b: usize,
+        k: usize,
+        step: usize,
+        stream: OnecatStream,
+    ) -> Result<()> {
+        let mtp = self.mtp_ref()?;
+        ops_spec::mtp_advance_draft(
+            &OnecatMtpAdvanceDesc {
+                meta: DevicePtr::from_buf(&mtp.d_round_meta).as_typed_ptr::<i32>(),
+                mtp_d_draft_next_tok: DevicePtr::from_buf(&mtp.d_draft_next_tok)
+                    .as_typed_ptr::<i32>(),
+                mtp_d_token_ids: DeviceMutPtr::from_buf(&mtp.d_tokens).as_typed_mut_ptr::<i32>(),
+                d_token_ids: DeviceMutPtr::from_buf(&self.step_io.d_token_ids)
+                    .as_typed_mut_ptr::<i32>(),
+                mtp_d_draft_out: DeviceMutPtr::from_buf(&mtp.d_round_out).as_typed_mut_ptr::<i32>(),
+                mtp_d_positions: DeviceMutPtr::from_buf(&mtp.d_positions).as_typed_mut_ptr::<i32>(),
+                mtp_d_slot_mapping: DeviceMutPtr::from_buf(&mtp.d_slots).as_typed_mut_ptr::<i32>(),
+                mtp_d_seq_lens: DeviceMutPtr::from_buf(&mtp.d_seq_lens).as_typed_mut_ptr::<i32>(),
+                actual_b: eff_b as i32,
+                eff_b: eff_b as i32,
+                k: k as i32,
+                step_s: step as i32,
+            },
+            stream,
+        )
     }
 
     pub(in crate::qwen4_moe) fn prepare_mtp_draft_capture_dmtp(
@@ -290,6 +371,7 @@ impl Qwen4MoeRank {
         sess: &Session,
         comm: Option<&Comm>,
         bucket_size: usize,
+        sampled: bool,
         stream: OnecatStream,
     ) -> Result<()> {
         let k = self
@@ -303,6 +385,7 @@ impl Qwen4MoeRank {
             self.shared.graph_max_kv_len,
             self.step_io.max_blocks_per_seq_cap as i32,
             true,
+            sampled,
             stream,
         )
     }
