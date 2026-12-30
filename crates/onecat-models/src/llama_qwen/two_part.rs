@@ -49,6 +49,7 @@ impl LlamaQwenRank {
             self.tp_size,
             num_tokens,
             self.hidden_size,
+            &[],
         ) else {
             return Ok(None);
         };
@@ -116,6 +117,7 @@ impl LlamaQwenRank {
             num_tokens,
             &mut pacer,
             stream,
+            None,
             |layer_idx, part| {
                 let (pm, q_start, seq_lens) = match part {
                     TwoPartId::A => (&plan.part_a, meta.q_start_a, meta.seq_lens_a),

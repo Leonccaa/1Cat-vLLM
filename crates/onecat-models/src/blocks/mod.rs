@@ -29,6 +29,7 @@ pub mod step_io;
 mod step_io_ring;
 pub mod tiered_kv;
 pub mod two_part_prefill;
+pub mod two_part_rows;
 pub mod vision_bridge;
 
 pub(crate) use slot_ring::{SlotClaim, SlotRing};
@@ -83,6 +84,7 @@ pub use two_part_prefill::{
     PartSliceMeta, TwoPartDeviceMeta, TwoPartId, TwoPartMetaBuf, TwoPartPlan, TwoPartPolicy,
     TwoPartSublayer, TwoPartWsPartition, run_two_part_layers,
 };
+pub use two_part_rows::{OwnRows, own_rows_serve};
 pub use vision_bridge::{VisionBridge, VisionEmbedCacheHook};
 
 use anyhow::{Result, bail};

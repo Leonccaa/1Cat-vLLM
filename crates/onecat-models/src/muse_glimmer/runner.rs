@@ -40,6 +40,7 @@ impl ModelRunner for MuseGlimmerRank {
         stream: OnecatStream,
     ) -> Result<()> {
         self.step_io.validate_step(input)?;
+        self.two_part_meta.stage_step(input);
         self.invalidate_dflash2_block_table();
         if let Some(vis) = self.vision.as_mut() {
             vis.stage_and_ensure(sess, input.is_pure_decode, &input.vision_inputs)?;
@@ -57,6 +58,7 @@ impl ModelRunner for MuseGlimmerRank {
         bucket_size: usize,
         stream: OnecatStream,
     ) -> Result<GraphCaptureDims> {
+        self.two_part_meta.clear();
         self.invalidate_dflash2_block_table();
         if let Some(vis) = self.vision.as_mut() {
             vis.clear_pending();
@@ -83,6 +85,7 @@ impl ModelRunner for MuseGlimmerRank {
         stream: OnecatStream,
     ) -> Result<()> {
         debug_assert!(input.is_pure_decode);
+        self.two_part_meta.clear();
         self.invalidate_dflash2_block_table();
         if let Some(vis) = self.vision.as_mut() {
             vis.clear_pending();

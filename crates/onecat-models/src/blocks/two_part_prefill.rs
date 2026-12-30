@@ -15,6 +15,7 @@ use onecat_ops::{
 
 use crate::StepInput;
 use crate::blocks::LayerCancelPacer;
+use crate::blocks::two_part_rows::{OwnRows, cut_by_waves};
 
 /// Minimum token count to activate two-part prefill on PCIe transports (Host-Mapped & Direct P2P).
 pub const TWO_PART_MIN_TOKENS_PCIE: i32 = 256;
@@ -98,6 +99,7 @@ impl TwoPartPlan {
     /// Part A (`seq_len - b_toks`) and its full causal length (`seq_len`) in Part B so both
     /// Paged Attention KV writes and GDN recurrent states remain 100% causally exact on a single
     /// compute stream.
+    #[allow(clippy::too_many_arguments)]
     pub fn build(
         transport: OnecatCommTransport,
         policy: TwoPartPolicy,
@@ -106,6 +108,7 @@ impl TwoPartPlan {
         seq_lens: &[i32],
         num_tokens: i32,
         hidden_size: i32,
+        matrices: &[(i32, i32)],
     ) -> Option<Self> {
         if !Self::should_enable(transport, policy, tp_size, num_tokens, hidden_size) {
             return None;
@@ -120,7 +123,8 @@ impl TwoPartPlan {
 
         // Align split to 128-row cuBLASLt tiles for large chunks (>= 512) or 64 rows for 256..511.
         let split_tok = if num_tokens >= 512 {
-            ((num_tokens / 2 + 63) & !127).clamp(128, num_tokens - 128)
+            let middle = ((num_tokens / 2 + 63) & !127).clamp(128, num_tokens - 128);
+            cut_by_waves(num_tokens, middle, matrices)
         } else {
             ((num_tokens / 2 + 31) & !63).clamp(64, num_tokens - 64)
         };
@@ -286,7 +290,8 @@ impl TwoPartMetaBuf {
         self.staged_eligible = true;
     }
 
-    /// Builds a `TwoPartPlan` if the staged step qualifies for the active communicator transport.
+    /// Builds a `TwoPartPlan` if the staged step qualifies for the active communicator transport. It
+    /// is cut in the middle, or where the dense products `(outputs, inputs)` in `matrices` take least.
     pub fn try_plan(
         &self,
         comm: Option<&Comm>,
@@ -294,6 +299,7 @@ impl TwoPartMetaBuf {
         tp_size: usize,
         num_tokens: i32,
         hidden_size: i32,
+        matrices: &[(i32, i32)],
     ) -> Option<TwoPartPlan> {
         if !self.staged_eligible || self.staged_num_tokens != num_tokens {
             return None;
@@ -307,6 +313,7 @@ impl TwoPartMetaBuf {
             &self.staged_seq_lens,
             num_tokens,
             hidden_size,
+            matrices,
         )
     }
 
@@ -488,6 +495,10 @@ impl TwoPartWsPartition {
 ///
 /// Strict FIFO with at most 2 async AllReduce tokens in flight and 100% disjoint `H_A` / `H_B`
 /// halves of `d_hidden` and `d_residual`.
+///
+/// With `own_rows` every rank finishes a share of the rows with the norms it names and the peers get
+/// finished rows; `run_norm_add` and `on_layer_residual_slice` are not called then. Without it every
+/// rank gets the sums and runs both norms on all rows.
 #[allow(clippy::too_many_arguments)]
 pub fn run_two_part_layers<FA, FM, FN, FC>(
     comm: &Comm,
@@ -498,6 +509,7 @@ pub fn run_two_part_layers<FA, FM, FN, FC>(
     num_tokens: i32,
     pacer: &mut LayerCancelPacer<'_>,
     stream: OnecatStream,
+    own_rows: Option<&OwnRows<'_>>,
     mut run_attn: FA,
     mut run_mlp: FM,
     mut run_norm_add: FN,
@@ -510,16 +522,35 @@ where
     FC: FnMut(usize, TwoPartId) -> Result<()>,
 {
     let h = hidden_size as usize;
-    let a_toks = split_tok as usize;
-    let b_toks = (num_tokens - split_tok) as usize;
-    let a_elems = a_toks * h;
-    let b_elems = b_toks * h;
-    let b_off_b = a_elems * 2;
-
-    let h_a_in = DevicePtr::from_buf(d_hidden);
-    let h_a_out = DeviceMutPtr::from_buf(d_hidden);
-    let h_b_in = DevicePtr::from_buf_offset(d_hidden, b_off_b);
-    let h_b_out = DeviceMutPtr::from_buf_offset(d_hidden, b_off_b);
+    let begin = |layer: usize, sublayer: TwoPartSublayer, part: TwoPartId| {
+        if let Some(own_rows) = own_rows {
+            return own_rows.begin(comm, layer, sublayer, part, stream);
+        }
+        let (first, rows) = match part {
+            TwoPartId::A => (0, split_tok),
+            TwoPartId::B => (split_tok, num_tokens - split_tok),
+        };
+        let at = first as usize * h * 2;
+        ops_comm::all_reduce_begin(
+            comm,
+            DevicePtr::from_buf_offset(d_hidden, at),
+            DeviceMutPtr::from_buf_offset(d_hidden, at),
+            rows as usize * h,
+            OnecatDtype::ONECAT_DTYPE_FP16,
+            stream,
+        )
+    };
+    let mut finish = |token, layer: usize, sublayer: TwoPartSublayer, part: TwoPartId| {
+        ops_comm::all_reduce_end(comm, token, stream)?;
+        if own_rows.is_some() {
+            return Ok(());
+        }
+        run_norm_add(layer, sublayer, part)?;
+        match sublayer {
+            TwoPartSublayer::Attn => Ok(()),
+            TwoPartSublayer::Mlp => on_layer_residual_slice(layer, part),
+        }
+    };
 
     let mut pending_prev_mlp_b: Option<(usize, AsyncAllReduceToken)> = None;
 
@@ -531,78 +562,42 @@ where
             return Ok(false);
         }
 
-        // 1. Attention Part A (overlaps with previous layer's MLP_B AllReduce on H_B)
+        // 1. Attention Part A (overlaps with previous layer's MLP_B exchange on H_B)
         run_attn(i, TwoPartId::A)?;
-        let tok_aa = ops_comm::all_reduce_begin(
-            comm,
-            h_a_in,
-            h_a_out,
-            a_elems,
-            OnecatDtype::ONECAT_DTYPE_FP16,
-            stream,
-        )?;
+        let tok_aa = begin(i, TwoPartSublayer::Attn, TwoPartId::A)?;
 
-        // 2. Finish previous layer's MLP_B AllReduce + input_layernorm for layer i Part B
+        // 2. Finish previous layer's MLP_B exchange + input_layernorm for layer i Part B
         if let Some((prev_i, tok_prev_mb)) = pending_prev_mlp_b.take() {
-            ops_comm::all_reduce_end(comm, tok_prev_mb, stream)?;
-            run_norm_add(prev_i, TwoPartSublayer::Mlp, TwoPartId::B)?;
-            on_layer_residual_slice(prev_i, TwoPartId::B)?;
+            finish(tok_prev_mb, prev_i, TwoPartSublayer::Mlp, TwoPartId::B)?;
         }
 
-        // 3. Attention Part B (overlaps with Attn_A AllReduce on H_A)
+        // 3. Attention Part B (overlaps with Attn_A exchange on H_A)
         run_attn(i, TwoPartId::B)?;
-        let tok_ab = ops_comm::all_reduce_begin(
-            comm,
-            h_b_in,
-            h_b_out,
-            b_elems,
-            OnecatDtype::ONECAT_DTYPE_FP16,
-            stream,
-        )?;
+        let tok_ab = begin(i, TwoPartSublayer::Attn, TwoPartId::B)?;
 
-        // 4. Finish Attn_A AllReduce + post_attention_layernorm for Part A
-        ops_comm::all_reduce_end(comm, tok_aa, stream)?;
-        run_norm_add(i, TwoPartSublayer::Attn, TwoPartId::A)?;
+        // 4. Finish Attn_A exchange + post_attention_layernorm for Part A
+        finish(tok_aa, i, TwoPartSublayer::Attn, TwoPartId::A)?;
 
-        // 5. MLP Part A (overlaps with Attn_B AllReduce on H_B)
+        // 5. MLP Part A (overlaps with Attn_B exchange on H_B)
         run_mlp(i, TwoPartId::A)?;
-        let tok_ma = ops_comm::all_reduce_begin(
-            comm,
-            h_a_in,
-            h_a_out,
-            a_elems,
-            OnecatDtype::ONECAT_DTYPE_FP16,
-            stream,
-        )?;
+        let tok_ma = begin(i, TwoPartSublayer::Mlp, TwoPartId::A)?;
 
-        // 6. Finish Attn_B AllReduce + post_attention_layernorm for Part B
-        ops_comm::all_reduce_end(comm, tok_ab, stream)?;
-        run_norm_add(i, TwoPartSublayer::Attn, TwoPartId::B)?;
+        // 6. Finish Attn_B exchange + post_attention_layernorm for Part B
+        finish(tok_ab, i, TwoPartSublayer::Attn, TwoPartId::B)?;
 
-        // 7. MLP Part B (overlaps with MLP_A AllReduce on H_A)
+        // 7. MLP Part B (overlaps with MLP_A exchange on H_A)
         run_mlp(i, TwoPartId::B)?;
-        let tok_mb = ops_comm::all_reduce_begin(
-            comm,
-            h_b_in,
-            h_b_out,
-            b_elems,
-            OnecatDtype::ONECAT_DTYPE_FP16,
-            stream,
-        )?;
+        let tok_mb = begin(i, TwoPartSublayer::Mlp, TwoPartId::B)?;
 
-        // 8. Finish MLP_A AllReduce + next_norm for Part A (before layer i+1 reads H_A / R_A)
-        ops_comm::all_reduce_end(comm, tok_ma, stream)?;
-        run_norm_add(i, TwoPartSublayer::Mlp, TwoPartId::A)?;
-        on_layer_residual_slice(i, TwoPartId::A)?;
+        // 8. Finish MLP_A exchange + next_norm for Part A (before layer i+1 reads H_A / R_A)
+        finish(tok_ma, i, TwoPartSublayer::Mlp, TwoPartId::A)?;
 
         pending_prev_mlp_b = Some((i, tok_mb));
         pacer.after_layer(i, stream)?;
     }
 
     if let Some((last_i, tok_last_mb)) = pending_prev_mlp_b.take() {
-        ops_comm::all_reduce_end(comm, tok_last_mb, stream)?;
-        run_norm_add(last_i, TwoPartSublayer::Mlp, TwoPartId::B)?;
-        on_layer_residual_slice(last_i, TwoPartId::B)?;
+        finish(tok_last_mb, last_i, TwoPartSublayer::Mlp, TwoPartId::B)?;
     }
 
     Ok(!pacer.check_before_head(num_layers))
@@ -623,6 +618,7 @@ mod tests {
             &[12288],
             4096,
             5120,
+            &[],
         )
         .expect("plan should build");
         assert_eq!(plan.part_a.tok_offset, 0);
@@ -653,6 +649,7 @@ mod tests {
             &[700, 2500, 1000],
             3000,
             5120,
+            &[],
         )
         .expect("plan should build");
         assert_eq!(plan.part_a.num_tokens, 1536);
@@ -680,6 +677,7 @@ mod tests {
                 &[256],
                 256,
                 1024,
+                &[],
             )
             .is_none()
         );
@@ -693,6 +691,7 @@ mod tests {
                 &[384],
                 384,
                 1024,
+                &[],
             )
             .is_some()
         );

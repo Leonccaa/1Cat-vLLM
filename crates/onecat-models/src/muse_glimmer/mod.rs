@@ -4,11 +4,13 @@
 //
 // Zero unsafe. Zero production `.unwrap()/.expect()`.
 
+mod attention;
 mod budget;
 mod dflash2;
 mod draft_ring;
 mod layers;
 mod runner;
+mod two_part;
 mod types;
 mod vision;
 
@@ -34,11 +36,12 @@ use crate::blocks::dflash2::{
 };
 use crate::blocks::{
     ForwardOutcome, LmHeadConfig, LmHeadWeight, PagedKvArena, StepCancelContext, StepDeviceStaging,
-    StepStagingConfig, UnifiedLmHead, resolve_max_batch,
+    StepStagingConfig, TwoPartMetaBuf, UnifiedLmHead, resolve_max_batch,
 };
 use crate::inkling2::swa_ring::SwaRingManager;
 
 use self::layers::forward_backbone;
+use self::two_part::StagedParts;
 pub use self::types::muse_glimmer_spec_widths_for_bucket;
 use self::types::{MuseGlimmerLayerWeights, MuseGlimmerScratch, MuseGlimmerShared, StepPtrs};
 
@@ -50,6 +53,7 @@ pub struct MuseGlimmerRank {
     scratch: MuseGlimmerScratch,
     accel: AccelerationProfile,
     step_io: StepDeviceStaging,
+    two_part_meta: TwoPartMetaBuf,
     lm_head: UnifiedLmHead,
     lm_head_scaled_in_weight: bool,
     dflash2: Option<SharedDFlash2Engine>,
@@ -380,6 +384,7 @@ impl MuseGlimmerRank {
         let graph_max_kv_len = max_kv_tokens.min(max_pos).max(block_size) as i32;
         let max_blocks_per_seq_cap = (graph_max_kv_len as usize).div_ceil(block_size).max(1);
 
+        let two_part_meta = TwoPartMetaBuf::alloc(sess, max_batch, stream)?;
         let step_io = StepDeviceStaging::alloc(
             sess,
             &StepStagingConfig {
@@ -522,6 +527,7 @@ impl MuseGlimmerRank {
             scratch,
             accel: plan.accel.clone(),
             step_io,
+            two_part_meta,
             lm_head,
             lm_head_scaled_in_weight,
             dflash2,
@@ -641,6 +647,8 @@ impl MuseGlimmerRank {
             swa_slot_mapping: self.swa_slot_mapping_ptr(),
             swa_block_table: self.swa_block_table_ptr(),
         };
+        let meta = &mut self.two_part_meta;
+        let two_part = StagedParts::stage(meta, comm, &self.shared, num_tokens, stream)?;
         let completed = forward_backbone(
             sess,
             comm,
@@ -658,6 +666,7 @@ impl MuseGlimmerRank {
             cancel,
             stream,
             self.vision.as_mut(),
+            two_part.as_ref(),
         )?;
         if !completed {
             return Ok(ForwardOutcome::Aborted);
@@ -743,48 +752,4 @@ fn env_usize(name: &str) -> Option<usize> {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::muse_glimmer_spec_widths_for_bucket;
-
-    #[test]
-    fn bucket_widths_scale_7_4_3_across_concurrency() {
-        assert_eq!(muse_glimmer_spec_widths_for_bucket(7, 1), vec![7, 4, 2, 1]);
-        assert_eq!(muse_glimmer_spec_widths_for_bucket(7, 2), vec![7, 4, 2, 1]);
-        assert_eq!(muse_glimmer_spec_widths_for_bucket(7, 4), vec![7, 4, 2, 1]);
-        assert_eq!(muse_glimmer_spec_widths_for_bucket(7, 8), vec![4, 2, 1]);
-        assert_eq!(muse_glimmer_spec_widths_for_bucket(7, 16), vec![3, 2, 1]);
-        assert_eq!(muse_glimmer_spec_widths_for_bucket(7, 32), vec![3, 2, 1]);
-        assert_eq!(muse_glimmer_spec_widths_for_bucket(4, 1), vec![4, 2, 1]);
-        assert_eq!(muse_glimmer_spec_widths_for_bucket(4, 16), vec![3, 2, 1]);
-        assert_eq!(muse_glimmer_spec_widths_for_bucket(2, 16), vec![2, 1]);
-        assert!(muse_glimmer_spec_widths_for_bucket(0, 1).is_empty());
-    }
-
-    #[test]
-    fn swa_ring_geometry_for_glimmer_fp16_tp4() {
-        // 13 global + 39 SWA-2048 layers, 1 local KV head of 128, 4096-token steps,
-        // 16 sequences and 16 prefix snapshots.
-        let l = onecat_plan::Inkling2CacheLayout::resolve(
-            13,
-            39,
-            0,
-            0,
-            onecat_plan::KvCodecKind::Fp16,
-            16,
-            1,
-            128,
-            2048,
-            4096,
-            16,
-            16,
-        );
-        assert_eq!(l.ring_blocks, 385);
-        assert_eq!(l.tail_blocks, 129);
-        assert_eq!(l.num_active_rings, 18);
-        assert_eq!(l.main_global_bytes_per_block, 13 * 8192);
-        assert_eq!(
-            l.total_swa_fixed_bytes,
-            39 * ((19 * 385 + 1) + (16 * 129 + 1)) * 8192
-        );
-    }
-}
+mod tests;

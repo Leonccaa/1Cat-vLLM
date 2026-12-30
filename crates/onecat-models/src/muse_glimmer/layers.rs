@@ -15,15 +15,13 @@
 
 use std::ptr;
 
-use anyhow::{Result, bail};
-use onecat_ops::attention as ops_attention;
+use anyhow::Result;
 use onecat_ops::comm as ops_comm;
 use onecat_ops::norm_hc as ops_norm;
 use onecat_ops::tensor as ops_tensor;
 use onecat_ops::{
     Comm, DeviceBuffer, DeviceMutPtr, DevicePtr, DirectPushMailbox, OnecatCommSandwichNormDesc,
-    OnecatDtype, OnecatPagedAttnDesc, OnecatQkNormRopeKvDesc, OnecatRmsNormDesc,
-    OnecatSplit4WayDesc, OnecatStream, Session,
+    OnecatDtype, OnecatRmsNormDesc, OnecatSplit4WayDesc, OnecatStream, Session,
 };
 
 use crate::LinearWeight;
@@ -33,6 +31,8 @@ use crate::blocks::dense_ops::{
 use crate::blocks::dflash2::DFlash2Shared;
 use crate::blocks::{LayerCancelPacer, PagedKvArena, StepCancelContext, require_comm};
 
+use super::attention::{StepShape, write_kv_and_attend};
+use super::two_part::{StagedParts, run_layers_in_two_parts};
 use super::types::{MuseGlimmerLayerWeights, MuseGlimmerScratch, MuseGlimmerShared, StepPtrs};
 
 #[allow(clippy::too_many_arguments)]
@@ -53,6 +53,7 @@ pub(super) fn forward_backbone(
     cancel: Option<StepCancelContext<'_>>,
     stream: OnecatStream,
     vision: Option<&mut super::vision::MuseGlimmerVisionState>,
+    two_part: Option<&StagedParts>,
 ) -> Result<bool> {
     if num_tokens <= 0 || num_seqs <= 0 {
         return Ok(true);
@@ -127,6 +128,22 @@ pub(super) fn forward_backbone(
         stream,
     )?;
 
+    if let (Some(staged), Some(comm)) = (two_part, comm) {
+        return run_layers_in_two_parts(
+            sess,
+            comm,
+            sh,
+            sc,
+            swa_kv,
+            df_shared.zip(df_aux_taps),
+            ptrs,
+            staged,
+            max_blocks_per_seq,
+            &mut pacer,
+            stream,
+        );
+    }
+
     let num_layers = sh.layers.len();
     let in_k16_range = (9..=40).contains(&num_tokens) && !split_rows;
     let mut hidden_k16_valid = false;
@@ -149,75 +166,23 @@ pub(super) fn forward_backbone(
             stream,
         )?;
 
-        // 2b. Weightless QK-Norm + optional RoPE (iRoPE: SWA uses RoPE, global is NoPE) + KV write.
-        let (arena, slot_mapping, block_table) = if l.in_swa_ring {
-            let Some(ring) = swa_kv else {
-                bail!("MuseGlimmer layer {i} keeps its KV in the SWA ring, but no ring was given");
-            };
-            (ring, ptrs.swa_slot_mapping, ptrs.swa_block_table)
-        } else {
-            (&sh.kv_arena, ptrs.slot_mapping, ptrs.block_table)
-        };
-        let kv = arena.layer(l.kv_layer);
-        ops_attention::qk_norm_rope_kv_write(
-            &OnecatQkNormRopeKvDesc {
-                q: sc.d_q.as_mut_ptr(),
-                k: sc.d_k.as_mut_ptr(),
-                v: sc.d_v.as_ptr(),
-                q_norm_w: sh.d_ones_d.as_ptr(),
-                k_norm_w: sh.d_ones_d.as_ptr(),
-                cos_sin_cache: sh.cos_sin_cache.as_ptr(),
-                positions: ptrs.positions.as_typed_ptr::<i32>(),
-                slot_mapping: slot_mapping.as_typed_ptr::<i32>(),
-                k_cache: kv.k_cache.as_mut_ptr(),
-                v_cache: kv.v_cache.as_mut_ptr(),
-                k_scales: kv.k_scales_mut_ptr(),
-                v_scales: kv.v_scales_mut_ptr(),
-                num_tokens,
-                num_q_heads: sh.local_q_heads,
-                num_kv_heads: sh.local_kv_heads,
-                head_dim: sh.head_dim,
-                rotary_dim: l.rotary_dim,
-                block_size: arena.block_size,
-                rms_eps: pre_eps,
-                gemma_norm: false,
-                neox_style: true,
-                kv_codec: arena.kv_codec,
-            },
-            stream,
-        )?;
-
-        // 2c. Gated PagedAttention (`sigmoid(gate) * attn_out`) with per-layer sliding window.
-        let pa_desc = OnecatPagedAttnDesc {
-            q: sc.d_q.as_ptr(),
-            k_cache: kv.k_cache.as_ptr(),
-            v_cache: kv.v_cache.as_ptr(),
-            k_scales: kv.k_scales_ptr(),
-            v_scales: kv.v_scales_ptr(),
-            block_table: block_table.as_typed_ptr::<i32>(),
-            seq_lens: ptrs.seq_lens.as_typed_ptr::<i32>(),
-            query_start_loc: ptrs.query_start_loc.as_typed_ptr::<i32>(),
-            output: sc.d_attn_out.as_mut_ptr(),
-            workspace: ws_ptr.as_mut_ptr(),
-            workspace_bytes: ws_bytes,
-            num_seqs,
-            num_tokens,
-            max_q_len,
-            max_kv_len,
-            max_blocks_per_seq,
-            num_q_heads: sh.local_q_heads,
-            num_kv_heads: sh.local_kv_heads,
-            head_dim: sh.head_dim,
-            block_size: arena.block_size,
-            sliding_window: l.sliding_window,
-            softmax_scale: sh.softmax_scale,
-            kv_codec: arena.kv_codec,
-            is_causal: true,
-        };
-        ops_attention::paged_attention_gated_fp16(
+        // 2b, 2c. QK-Norm, RoPE and KV write, then the gated PagedAttention.
+        write_kv_and_attend(
             sess,
-            &pa_desc,
-            DevicePtr::from_buf(&sc.d_gate),
+            sh,
+            sc,
+            swa_kv,
+            i,
+            ptrs,
+            StepShape {
+                num_seqs,
+                num_tokens,
+                max_q_len,
+                max_kv_len,
+                max_blocks_per_seq,
+            },
+            ws_ptr,
+            ws_bytes,
             stream,
         )?;
 
@@ -386,6 +351,17 @@ fn project_qkvg(
         ws_bytes,
         stream,
     )?;
+    split_qkvg(sc, num_tokens, q_dim, kv_dim, stream)
+}
+
+/// `[q, gate, k, v]` of `num_tokens` rows from `d_gate_up` to their buffers.
+pub(super) fn split_qkvg(
+    sc: &MuseGlimmerScratch,
+    num_tokens: i32,
+    q_dim: i32,
+    kv_dim: i32,
+    stream: OnecatStream,
+) -> Result<()> {
     ops_tensor::split_4way_fp16(
         &OnecatSplit4WayDesc {
             src: sc.d_gate_up.as_ptr(),
@@ -684,7 +660,7 @@ fn ar_sandwich_norm(
 
 #[allow(clippy::too_many_arguments)]
 #[inline]
-fn rms_norm_inplace_or_copy(
+pub(super) fn rms_norm_inplace_or_copy(
     input: DevicePtr,
     weight: *const std::ffi::c_void,
     output: DeviceMutPtr,

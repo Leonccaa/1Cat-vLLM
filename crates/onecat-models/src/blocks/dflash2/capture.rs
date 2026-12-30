@@ -18,6 +18,12 @@ use super::weights::pack_m8_concat;
 use super::{DFlash2Shared, SharedDFlash2Engine};
 
 impl DFlash2Shared {
+    /// Which of the drafter's taps reads the residual behind `layer`, if one does.
+    pub fn tap_of_layer(&self, layer: usize) -> Option<usize> {
+        let slot = self.tap_slot_for_layer.get(layer).copied()?;
+        usize::try_from(slot).ok()
+    }
+
     /// Captures the post-layer target hidden state (un-normalized residual stream `hidden + residual`)
     /// into caller-owned `d_aux_taps` after decoder layer `layer_idx` finishes, when `layer_idx` is
     /// in `self.target_layer_ids`. Safe for concurrent Main Path + Prefill Lane execution on

@@ -46,6 +46,7 @@ impl Qwen35DenseRank {
             self.shared.tp_size,
             num_tokens,
             self.shared.hidden_size,
+            &[],
         ) else {
             return Ok(None);
         };
@@ -175,6 +176,7 @@ impl Qwen35ExecView<'_> {
             num_tokens,
             &mut pacer,
             stream,
+            None,
             |layer_idx, part| {
                 let (pm, pp) = part_ptrs(part);
                 let h_off_b = (pm.tok_offset as usize) * row_bytes;

@@ -449,6 +449,50 @@ OnecatStatus onecat_comm_all_reduce_begin(OnecatComm comm, const void* send_buf,
                                             dtype, stream, out_token);
 }
 
+OnecatStatus onecat_comm_sandwich_norm_begin(
+    OnecatComm comm, const OnecatCommSandwichNormDesc* desc, void* residual_out,
+    OnecatStream stream, uint64_t* out_token) {
+  if (!comm || !desc || !out_token || !desc->hidden_inout ||
+      !desc->residual_inout || !desc->post_norm_weight ||
+      !desc->next_norm_weight || desc->num_tokens < 0 ||
+      desc->hidden_size <= 0) {
+    onecat::detail::set_last_error(
+        "onecat_comm_sandwich_norm_begin: invalid arg");
+    return ONECAT_ERR_INVALID_ARG;
+  }
+  *out_token = 0u;
+  if (desc->num_tokens == 0) {
+    return ONECAT_OK;
+  }
+  if (comm->backend != onecat::comm::CommBackend::LOCAL_P2P ||
+      !comm->p2p_group) {
+    onecat::detail::set_last_error(
+        "onecat_comm_sandwich_norm_begin: requires local P2P communicator");
+    return ONECAT_ERR_UNSUPPORTED;
+  }
+  return onecat::comm::p2p_sandwich_norm_begin(comm, desc, residual_out, stream,
+                                               out_token);
+}
+
+OnecatStatus onecat_comm_sandwich_norm_finish(OnecatComm comm, uint64_t token,
+                                              OnecatStream stream) {
+  if (!comm || !stream) {
+    onecat::detail::set_last_error(
+        "onecat_comm_sandwich_norm_finish: invalid arg");
+    return ONECAT_ERR_INVALID_ARG;
+  }
+  if (token == 0u) {
+    return ONECAT_OK;
+  }
+  if (comm->backend != onecat::comm::CommBackend::LOCAL_P2P ||
+      !comm->p2p_group) {
+    onecat::detail::set_last_error(
+        "onecat_comm_sandwich_norm_finish: requires local P2P communicator");
+    return ONECAT_ERR_UNSUPPORTED;
+  }
+  return onecat::comm::p2p_sandwich_norm_finish(comm, token, stream);
+}
+
 OnecatStatus onecat_comm_all_reduce_end(OnecatComm comm, uint64_t token,
                                         OnecatStream stream) {
   if (!comm) {

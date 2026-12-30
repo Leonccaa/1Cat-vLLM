@@ -224,6 +224,40 @@ pub fn all_reduce_begin(
     Ok(AsyncAllReduceToken(token))
 }
 
+/// The exchange of `desc`'s rows with the norms behind it: their partial sums go to the ranks that
+/// finish them. [`sandwich_norm_finish`] is next, then [`all_reduce_end`]. `residual_out`, if it is not
+/// null, takes the residual of all rows.
+#[inline]
+pub fn sandwich_norm_begin(
+    comm: &Comm,
+    desc: &OnecatCommSandwichNormDesc,
+    residual_out: DeviceMutPtr,
+    stream: OnecatStream,
+) -> Result<AsyncAllReduceToken> {
+    let mut token = 0u64;
+    check(unsafe {
+        ffi::onecat_comm_sandwich_norm_begin(
+            comm.raw(),
+            desc,
+            residual_out.as_mut_ptr(),
+            stream,
+            &mut token,
+        )
+    })?;
+    Ok(AsyncAllReduceToken(token))
+}
+
+/// Sums and norms this rank's own rows on `stream` and sends them to all.
+#[inline]
+pub fn sandwich_norm_finish(
+    comm: &Comm,
+    token: AsyncAllReduceToken,
+    stream: OnecatStream,
+) -> Result<()> {
+    check(unsafe { ffi::onecat_comm_sandwich_norm_finish(comm.raw(), token.0, stream) })?;
+    Ok(())
+}
+
 #[inline]
 pub fn all_reduce_end(comm: &Comm, token: AsyncAllReduceToken, stream: OnecatStream) -> Result<()> {
     check(unsafe { ffi::onecat_comm_all_reduce_end(comm.raw(), token.0, stream) })?;
