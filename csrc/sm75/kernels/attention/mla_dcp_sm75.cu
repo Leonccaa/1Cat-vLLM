@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: LicenseRef-MITNC-1.0
 // Copyright (c) 2025-2026 1CatAI and contributors
 // 1CatRT V2 — Native Turing SM75 MLA Indexer (Partial FP32/FP16),
-// Causal Top-K, Sliding Window Ring Prep/Commit, DCP INT8 MLA & InvRoPE Combine.
+// Sliding Window Ring Prep/Commit, DCP INT8 MLA & InvRoPE Combine.
 // STRICT HYGIENE: Zero Torch / Python / getenv. lmem == 0B. SMEM <= 64 KiB.
 
 #include "onecat/comm.h"
@@ -28,7 +28,7 @@ using onecat::sm75::warp_reduce_sum;
 constexpr float kNegInf = -1e30f;
 
 // ============================================================================
-// 1. MLA Indexer Score Partial (FP32 / FP16) & Causal Top-K
+// 1. MLA Indexer Score Partial (FP32 / FP16)
 // ============================================================================
 
 template <bool OUT_FP16>
@@ -92,46 +92,6 @@ __global__ __launch_bounds__(128, 4) void mla_index_score_partial_sm75_kernel(
     } else {
       static_cast<float*>(out_scores)[out_idx] = total;
     }
-  }
-}
-
-template <bool IN_FP16>
-__global__ __launch_bounds__(256, 2) void mla_index_topk_causal_sm75_kernel(
-    const void* __restrict__ scores, const int32_t* __restrict__ positions,
-    int32_t* __restrict__ out_topk, int32_t num_rows, int32_t ratio,
-    int32_t max_comp_len, int32_t topk) {
-  const int32_t row = static_cast<int32_t>(blockIdx.x);
-  if (row >= num_rows || threadIdx.x != 0) return;
-  const int32_t pos = positions[row];
-  const int32_t vis = min(max_comp_len, (pos + 1) / max(1, ratio));
-  int32_t* dst = out_topk + static_cast<size_t>(row) * topk;
-  for (int k = 0; k < topk; ++k) dst[k] = -1;
-  if (vis <= topk) {
-    for (int c = 0; c < vis; ++c) dst[c] = c;
-    return;
-  }
-  for (int k = 0; k < topk; ++k) {
-    float bv = -INFINITY;
-    int32_t bi = -1;
-    for (int c = 0; c < vis; ++c) {
-      const size_t idx = static_cast<size_t>(row) * max_comp_len + c;
-      const float v =
-          IN_FP16 ? __half2float(static_cast<const half*>(scores)[idx])
-                  : static_cast<const float*>(scores)[idx];
-      if (!(v > bv)) continue;
-      bool dup = false;
-      for (int j = 0; j < k; ++j) {
-        if (dst[j] == c) {
-          dup = true;
-          break;
-        }
-      }
-      if (!dup) {
-        bv = v;
-        bi = c;
-      }
-    }
-    dst[k] = bi;
   }
 }
 
@@ -569,32 +529,6 @@ extern "C" OnecatStatus onecat_attn_mla_index_score_partial_fp16(
       desc->num_rows, desc->idx_heads, desc->page_size_comp,
       desc->max_blocks_per_seq, desc->ratio, desc->max_comp_len);
   return check_kernel_launch("mla_index_score_partial_fp16_sm75");
-}
-
-extern "C" OnecatStatus onecat_attn_mla_index_topk_causal(
-    const OnecatMlaTopkCausalDesc* desc, OnecatStream stream) {
-  if (!desc || desc->num_rows <= 0) return ONECAT_OK;
-  onecat::detail::ScopedDevice dg(onecat::detail::unwrap_stream_device(stream));
-  if (dg.err != cudaSuccess) return onecat::detail::check_cuda(dg.err, "mtk");
-  mla_index_topk_causal_sm75_kernel<false><<<
-      static_cast<unsigned>(desc->num_rows), 256, 0,
-      onecat::detail::unwrap_stream(stream)>>>(
-      desc->scores, desc->positions, desc->out_topk_i32, desc->num_rows,
-      desc->ratio, desc->max_comp_len, desc->topk);
-  return check_kernel_launch("mla_index_topk_causal_sm75");
-}
-
-extern "C" OnecatStatus onecat_attn_mla_index_topk_causal_fp16(
-    const OnecatMlaTopkCausalDesc* desc, OnecatStream stream) {
-  if (!desc || desc->num_rows <= 0) return ONECAT_OK;
-  onecat::detail::ScopedDevice dg(onecat::detail::unwrap_stream_device(stream));
-  if (dg.err != cudaSuccess) return onecat::detail::check_cuda(dg.err, "mtk16");
-  mla_index_topk_causal_sm75_kernel<true><<<
-      static_cast<unsigned>(desc->num_rows), 256, 0,
-      onecat::detail::unwrap_stream(stream)>>>(
-      desc->scores, desc->positions, desc->out_topk_i32, desc->num_rows,
-      desc->ratio, desc->max_comp_len, desc->topk);
-  return check_kernel_launch("mla_index_topk_causal_fp16_sm75");
 }
 
 extern "C" OnecatStatus onecat_attn_mla_ring_prep_fp16(
