@@ -303,6 +303,7 @@ pub(super) fn prepack_moe_nvfp4(
                         k_cols: hidden_size,
                         vec4_interleaved: use_vec4,
                         is_w13: true,
+                        ..Default::default()
                     },
                     stream,
                 )?;
@@ -331,6 +332,7 @@ pub(super) fn prepack_moe_nvfp4(
                         k_cols: moe_inter_local,
                         vec4_interleaved: use_vec4,
                         is_w13: false,
+                        ..Default::default()
                     },
                     stream,
                 )?;

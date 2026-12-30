@@ -360,6 +360,15 @@ OnecatStatus onecat_moe_gguf_forward(OnecatSession sess,
                                      OnecatStream stream);
 
 // ---- Wave-2.2.1 Native NVFP4 Skinny & Grouped MoE (Decode + Prefill) ----
+// Scale format of the NVFP4 expert block scales (`scale_format` field of the
+// descriptors below). 0 = FP8 E4M3 raster, one byte per 16 weights (default).
+// 1 = six-bit planes in the card order (base + 6-bit delta per row; as many
+// bytes per expert as the raw planes, about a quarter fewer than the FP8 raster,
+// see kernels/moe/skinny_moe_nvfp4_s6.cuh). A kernel that cannot read
+// a format returns ONECAT_ERR_INVALID_ARG.
+#define ONECAT_NVFP4_SCALES_FP8 0
+#define ONECAT_NVFP4_SCALES_S6_PLANES 1
+
 typedef struct OnecatMoeNvfp4PrepackDesc {
   const void* raw_codes;   // [num_experts, n_rows, k_cols/2] uint8 RAW E2M1
   const void* raw_scales;  // [num_experts, n_rows, k_cols/16] uint8 FP8 E4M3FN
@@ -370,6 +379,11 @@ typedef struct OnecatMoeNvfp4PrepackDesc {
   int32_t k_cols;
   bool vec4_interleaved;   // true = gate+up VEC4 (W13) or K-pair VEC4 (W2)
   bool is_w13;             // Only used when vec4_interleaved=true
+  int32_t scale_format;  // ONECAT_NVFP4_SCALES_*: format of raw_scales AND of
+                         // dst_qscales. 0 = FP8 raster; 1 = raw six-bit planes
+                         // (crates/onecat-weights/src/scale_planes.rs) in,
+                         // card-order planes out (same size per expert as the
+                         // raw planes); needs the VEC4 layout
 } OnecatMoeNvfp4PrepackDesc;
 
 OnecatStatus onecat_moe_nvfp4_qpn_prepack(
@@ -392,6 +406,7 @@ typedef struct OnecatMoeSkinnyNvfp4W13Desc {
   int32_t top_k;
   float swiglu_limit;          // <= 0 disables clamp
   bool vec4_interleaved;       // true = VEC4 gate+up interleaved layout
+  int32_t scale_format;        // ONECAT_NVFP4_SCALES_* of w13_qscales
 } OnecatMoeSkinnyNvfp4W13Desc;
 
 OnecatStatus onecat_moe_skinny_nvfp4_w13_swiglu(
@@ -423,6 +438,7 @@ typedef struct OnecatMoeSkinnyNvfp4W2Desc {
   bool vec4_packed;            // true = K-pair VEC4 QPN2 layout
   void* tile_counters;         // onecat_moe_skinny_w2_counter_bytes, zero at allocation
   size_t tile_counter_bytes;
+  int32_t scale_format;        // ONECAT_NVFP4_SCALES_* of w2_qscales
 } OnecatMoeSkinnyNvfp4W2Desc;
 
 OnecatStatus onecat_moe_skinny_nvfp4_w2(
@@ -463,6 +479,7 @@ typedef struct OnecatMoeNvfp4GroupedDesc {
   bool vec4_interleaved;          // true = VEC4 QPN2 layout for W13 & W2
   const float* per_expert_scale;  // Optional [num_experts] FP32 (NULL => 1.0f)
   OnecatMoeActivation activation; // 0 = SwiGLU, 1 = GeGLU (gelu_tanh)
+  int32_t scale_format;           // ONECAT_NVFP4_SCALES_* of w13_scales and w2_scales
 } OnecatMoeNvfp4GroupedDesc;
 
 OnecatStatus onecat_moe_nvfp4_grouped_forward(

@@ -105,20 +105,30 @@ __device__ __forceinline__ void dequant_nvfp4_qpn2_x8(uint32_t q, half2 sc7,
   dequant_e2m1x8_qpn2<true>(q, sc7, b0, b1, b2, b3);
 }
 
-// Decode 2 FP8 E4M3FN bytes packed in `s4` (pair_idx 0 -> bytes 0,1; 1 -> 2,3)
-// into duplicated `fp8 * 2^7` half2s (unconditionally <= 57344, overflow-free).
-__device__ __forceinline__ void decode_fp8_scale_pair_pow7(uint32_t s4,
-                                                           int pair_idx,
-                                                           half2& out0,
-                                                           half2& out1) {
-  const uint32_t p = (pair_idx == 0) ? __byte_perm(s4, 0u, 0x4140u)
-                                     : __byte_perm(s4, 0u, 0x4342u);
+// Decode 2 FP8 E4M3FN bytes held one per 16-bit half of `p` (value 0..0x7E in
+// bits 0..7 of each half) into duplicated `fp8 * 2^7` half2s (unconditionally
+// <= 57344, overflow-free). Kernels that rebuild the bytes themselves (scale
+// planes) enter here; the byte-packed raster enters through the function below.
+__device__ __forceinline__ void decode_fp8_scale_halves_pow7(uint32_t p,
+                                                             half2& out0,
+                                                             half2& out1) {
   const uint32_t v = ((p << 8) & 0x80008000u) | ((p << 7) & 0x3F803F80u);
   constexpr uint32_t kPow15 = 0x78007800u;
   const half2 sc = __hmul2(u32_as_h2(v), u32_as_h2(kPow15));
   const uint32_t su = h2_bits(sc);
   out0 = u32_as_h2(__byte_perm(su, 0u, 0x1010u));
   out1 = u32_as_h2(__byte_perm(su, 0u, 0x3232u));
+}
+
+// Decode 2 FP8 E4M3FN bytes packed in `s4` (pair_idx 0 -> bytes 0,1; 1 -> 2,3)
+// into duplicated `fp8 * 2^7` half2s.
+__device__ __forceinline__ void decode_fp8_scale_pair_pow7(uint32_t s4,
+                                                           int pair_idx,
+                                                           half2& out0,
+                                                           half2& out1) {
+  const uint32_t p = (pair_idx == 0) ? __byte_perm(s4, 0u, 0x4140u)
+                                     : __byte_perm(s4, 0u, 0x4342u);
+  decode_fp8_scale_halves_pow7(p, out0, out1);
 }
 
 // W4A16 (AWQ / GPTQ-Int4) 8 unsigned 4-bit nibbles packed in QPN2 order

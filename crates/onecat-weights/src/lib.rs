@@ -50,6 +50,7 @@ pub mod preflight;
 mod qsa_probe;
 pub mod rebalance_pp;
 pub mod safetensors;
+pub mod scale_planes;
 mod slice_io;
 pub mod source;
 mod st_reader;

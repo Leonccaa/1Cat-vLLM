@@ -19,10 +19,12 @@
 #include <string>
 
 int main() {
-  static_assert(ONECAT_ABI_VERSION == 20402u,
-                "expected 1CatRT 2.0.0 ABI 20402");
+  static_assert(ONECAT_ABI_VERSION == 20403u,
+                "expected 1CatRT 2.0.0 ABI 20403");
   static_assert(sizeof(OnecatMoeSkinnyW2Desc) == 160);
-  static_assert(sizeof(OnecatMoeSkinnyNvfp4W2Desc) == 176);
+  static_assert(sizeof(OnecatMoeSkinnyNvfp4W2Desc) == 184);
+  static_assert(ONECAT_NVFP4_SCALES_FP8 == 0 && ONECAT_NVFP4_SCALES_S6_PLANES == 1,
+                "scale_format values are ABI; ffi.rs mirrors them");
   if (onecat_abi_version() != ONECAT_ABI_VERSION) {
     std::fprintf(stderr,
                  "[FAIL] onecat_abi_version() returned %u, expected %u\n",
