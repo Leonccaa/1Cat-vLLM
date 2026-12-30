@@ -641,3 +641,29 @@ fn a_host_backed_kv_pool_leaves_its_prefix_share_to_the_states() {
             <= small.host_kv.prefix_hicache_bytes_per_rank
     );
 }
+
+#[test]
+fn rejects_duplicate_devices_within_a_tp_group() {
+    let hw = full_mesh_v100s(2);
+    let model = qwen25_fp16_cfg();
+    let mut cfg = EngineConfig {
+        tp_size: 2,
+        max_context: 4096,
+        devices: vec![1, 0],
+        ..EngineConfig::default()
+    };
+    SM70ExecutionPlan::resolve(&cfg, &hw, &model).unwrap();
+    cfg.devices = vec![0, 0];
+    let err = SM70ExecutionPlan::resolve(&cfg, &hw, &model).unwrap_err();
+    assert!(err.to_string().contains("duplicate GPU device 0"));
+}
+
+#[test]
+fn pipeline_stages_can_reuse_local_device_ids() {
+    let mut cfg = dsv41_pp4_tp4_cfg();
+    cfg.devices = [0, 1, 2, 3].repeat(4);
+    dsv41_plan(&cfg).unwrap();
+    cfg.devices[7] = 0;
+    let err = dsv41_plan(&cfg).unwrap_err();
+    assert!(err.to_string().contains("duplicate GPU device 0"));
+}
