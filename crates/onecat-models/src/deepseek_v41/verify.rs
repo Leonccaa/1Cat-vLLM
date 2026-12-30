@@ -3,7 +3,6 @@
 // 1Cat-vLLM 2.0.0 — DeepSeek-V4.1 6-token speculative verify capture/replay, C2 rollback, & KV block copy.
 
 use anyhow::{Result, bail};
-use onecat_ops::comm as ops_comm;
 use onecat_ops::mem as ops_mem;
 use onecat_ops::mla as ops_mla;
 use onecat_ops::{
@@ -11,7 +10,7 @@ use onecat_ops::{
     OnecatStream, Session,
 };
 
-use crate::blocks::require_comm;
+use crate::blocks::{DcpBlockPool, DcpBlockRegion, DcpCopyStaging, copy_dcp_blocks};
 use crate::{GraphCaptureDims, StepInput};
 
 use super::DeepseekV41Rank;
@@ -21,6 +20,30 @@ use super::types::{
 };
 
 impl DeepseekV41Rank {
+    /// Warms up Stage 3's 1-hop (TP4) or 2-hop dual-island (TP8) NVLink P2P-LL top1x handle
+    /// before any CUDA Graph capture so verify graphs and persistent Markov use lock-free top1x.
+    pub fn ensure_lm_head_p2p_ll_ready(&self, comm: Option<&Comm>) -> Result<bool> {
+        if !self.is_last_stage() || !self.lm_head.is_sharded() || !matches!(self.tp_size, 4 | 8) {
+            return Ok(false);
+        }
+        Ok(self.lm_head.ensure_p2p_ll_ready(comm, false)?.is_some())
+    }
+
+    /// Returns the in-graph verify token buffer when final-stage Verify CUDA Graphs already fused
+    /// `local_argmax_fp16 + p2p_ll_top1x` directly into `d_verify_tokens`.
+    #[inline]
+    pub fn verify_tokens_buf(&self) -> Option<&onecat_ops::DeviceBuffer> {
+        if self.is_last_stage()
+            && self.lm_head.is_sharded()
+            && matches!(self.tp_size, 4 | 8)
+            && self.lm_head.p2p_ll_handle().is_some()
+        {
+            Some(&self.lm_head.d_verify_tokens)
+        } else {
+            None
+        }
+    }
+
     fn clear_dspark_ctx_ring_slot(&self, slot: i32, stream: OnecatStream) -> Result<()> {
         let Some(dspark) = &self.dspark else {
             return Ok(());
@@ -347,6 +370,9 @@ impl DeepseekV41Rank {
     ) -> Result<()> {
         let total_toks = batch_bucket * verify_k;
         self.step_image_runs.clear();
+        if let Some(dv) = self.dsv41_vision.as_mut() {
+            dv.clear_prepared();
+        }
         self.reset_c2_slots(&input.reset_state_slots, stream)?;
         self.prepare_engram_rows(input, total_toks, async_engram, stream)?;
         self.step_io.prepare_verify_step_replay(
@@ -472,168 +498,44 @@ impl DeepseekV41Rank {
         dst_blocks: &[i32],
         stream: OnecatStream,
     ) -> Result<()> {
-        let n = src_blocks.len().min(dst_blocks.len());
-        if n == 0 || self.comp_cache_ratios.is_empty() {
+        if self.comp_cache_ratios.is_empty() {
             return Ok(());
         }
-        let dcp = self.dcp_size.max(1);
-        let mut same_src = Vec::with_capacity(n);
-        let mut same_dst = Vec::with_capacity(n);
-        let mut cross_pairs = Vec::new();
-        for i in 0..n {
-            let s = src_blocks[i];
-            let d = dst_blocks[i];
-            if s < 0 || d < 0 || s == d {
-                continue;
-            }
-            if dcp == 1
-                || s == self.dummy_kv_block
-                || d == self.dummy_kv_block
-                || ((s as usize) % dcp) == ((d as usize) % dcp)
-            {
-                same_src.push(s);
-                same_dst.push(d);
-            } else {
-                cross_pairs.push((s, d));
+        let mut regions = Vec::with_capacity(4 * self.comp_cache_ratios.len());
+        for (i, &ratio) in self.comp_cache_ratios.iter().enumerate() {
+            let comp_bs = (self.block_size / ratio.max(1)) as usize;
+            for (buf, bytes_per_block) in [
+                (&self.comp_kv_i8[i], comp_bs * 512),
+                (&self.comp_kv_scales[i], comp_bs * 8 * 4),
+                (&self.k_idx_i8[i], comp_bs * 128),
+                (&self.k_idx_scales[i], comp_bs * 2 * 4),
+            ] {
+                regions.push(DcpBlockRegion {
+                    base: DeviceMutPtr::from_buf(buf),
+                    bytes_per_block,
+                });
             }
         }
-
-        let max_pairs = (self.d_kv_copy_src.len() / std::mem::size_of::<i32>())
-            .min(self.d_kv_copy_dst.len() / std::mem::size_of::<i32>())
-            .min(self.h_kv_copy_src.len())
-            .min(self.h_kv_copy_dst.len());
-        if !same_src.is_empty() && max_pairs > 0 {
-            let mut off = 0usize;
-            while off < same_src.len() {
-                if off > 0 {
-                    ops_mem::stream_sync(stream)?;
-                }
-                let chunk = (same_src.len() - off).min(max_pairs);
-                self.h_kv_copy_src[..chunk].copy_from_slice(&same_src[off..off + chunk]);
-                self.h_kv_copy_dst[..chunk].copy_from_slice(&same_dst[off..off + chunk]);
-                self.d_kv_copy_src
-                    .copy_from_host_slice(&self.h_kv_copy_src[..chunk], stream)?;
-                self.d_kv_copy_dst
-                    .copy_from_host_slice(&self.h_kv_copy_dst[..chunk], stream)?;
-                let dcp_i32 = dcp as i32;
-                let rank_i32 = self.dcp_rank as i32;
-                for (i, &ratio) in self.comp_cache_ratios.iter().enumerate() {
-                    let comp_bs = self.block_size / ratio.max(1);
-                    let copy_buf = |cache_bytes: DeviceMutPtr, bytes_per_block: i32| {
-                        ops_mla::kv_block_copy_bytes(
-                            &ops_mla::KvBlockCopyBytesArgs {
-                                cache_bytes,
-                                src_vblocks: DevicePtr::from_buf(&self.d_kv_copy_src),
-                                dst_vblocks: DevicePtr::from_buf(&self.d_kv_copy_dst),
-                                num_pairs: chunk as i32,
-                                bytes_per_block,
-                                dcp_size: dcp_i32,
-                                dcp_rank: rank_i32,
-                                virtual_dummy_block: self.dummy_kv_block,
-                                phys_dummy_block: self.phys_dummy_kv_block,
-                            },
-                            stream,
-                        )
-                    };
-                    copy_buf(DeviceMutPtr::from_buf(&self.comp_kv_i8[i]), comp_bs * 512)?;
-                    copy_buf(
-                        DeviceMutPtr::from_buf(&self.comp_kv_scales[i]),
-                        comp_bs * 8 * 4,
-                    )?;
-                    copy_buf(DeviceMutPtr::from_buf(&self.k_idx_i8[i]), comp_bs * 128)?;
-                    copy_buf(
-                        DeviceMutPtr::from_buf(&self.k_idx_scales[i]),
-                        comp_bs * 2 * 4,
-                    )?;
-                }
-                off += chunk;
-            }
-        }
-
-        if !cross_pairs.is_empty() {
-            let tp_comm = require_comm(
-                self.dcp_comm.as_ref().or(comm),
-                "DCP cross-rank KV block copy",
-            )?;
-            let ws_mut = DeviceMutPtr::from_buf(&self.d_workspace);
-            let ws_ptr = DevicePtr::from_buf(&self.d_workspace);
-            for (svb, dvb) in cross_pairs {
-                let src_rank = (svb as usize) % dcp;
-                let dst_rank = (dvb as usize) % dcp;
-                let src_pb = (svb as usize) / dcp;
-                let dst_pb = (dvb as usize) / dcp;
-                for (i, &ratio) in self.comp_cache_ratios.iter().enumerate() {
-                    let comp_bs = (self.block_size / ratio.max(1)) as usize;
-                    let b_kv = comp_bs * 512;
-                    let b_kvs = comp_bs * 8 * 4;
-                    let b_ik = comp_bs * 128;
-                    let b_iks = comp_bs * 2 * 4;
-                    let total_b = b_kv + b_kvs + b_ik + b_iks;
-                    if self.dcp_rank == src_rank {
-                        let mut o = 0usize;
-                        ops_mem::memcpy_d2d_async(
-                            ws_mut.byte_add(o),
-                            DevicePtr::from_buf_offset(&self.comp_kv_i8[i], src_pb * b_kv),
-                            b_kv,
-                            stream,
-                        )?;
-                        o += b_kv;
-                        ops_mem::memcpy_d2d_async(
-                            ws_mut.byte_add(o),
-                            DevicePtr::from_buf_offset(&self.comp_kv_scales[i], src_pb * b_kvs),
-                            b_kvs,
-                            stream,
-                        )?;
-                        o += b_kvs;
-                        ops_mem::memcpy_d2d_async(
-                            ws_mut.byte_add(o),
-                            DevicePtr::from_buf_offset(&self.k_idx_i8[i], src_pb * b_ik),
-                            b_ik,
-                            stream,
-                        )?;
-                        o += b_ik;
-                        ops_mem::memcpy_d2d_async(
-                            ws_mut.byte_add(o),
-                            DevicePtr::from_buf_offset(&self.k_idx_scales[i], src_pb * b_iks),
-                            b_iks,
-                            stream,
-                        )?;
-                    }
-                    ops_comm::broadcast(tp_comm, ws_mut, total_b, src_rank as i32, stream)?;
-                    if self.dcp_rank == dst_rank {
-                        let mut o = 0usize;
-                        ops_mem::memcpy_d2d_async(
-                            DeviceMutPtr::from_buf_offset(&self.comp_kv_i8[i], dst_pb * b_kv),
-                            ws_ptr.byte_add(o),
-                            b_kv,
-                            stream,
-                        )?;
-                        o += b_kv;
-                        ops_mem::memcpy_d2d_async(
-                            DeviceMutPtr::from_buf_offset(&self.comp_kv_scales[i], dst_pb * b_kvs),
-                            ws_ptr.byte_add(o),
-                            b_kvs,
-                            stream,
-                        )?;
-                        o += b_kvs;
-                        ops_mem::memcpy_d2d_async(
-                            DeviceMutPtr::from_buf_offset(&self.k_idx_i8[i], dst_pb * b_ik),
-                            ws_ptr.byte_add(o),
-                            b_ik,
-                            stream,
-                        )?;
-                        o += b_ik;
-                        ops_mem::memcpy_d2d_async(
-                            DeviceMutPtr::from_buf_offset(&self.k_idx_scales[i], dst_pb * b_iks),
-                            ws_ptr.byte_add(o),
-                            b_iks,
-                            stream,
-                        )?;
-                    }
-                }
-            }
-        }
-        Ok(())
+        copy_dcp_blocks(
+            DcpBlockPool {
+                comm: self.dcp_comm.as_ref().or(comm),
+                dcp_size: self.dcp_size,
+                dcp_rank: self.dcp_rank,
+                dummy_block: self.dummy_kv_block,
+                phys_dummy_block: self.phys_dummy_kv_block,
+                regions: &regions,
+            },
+            src_blocks,
+            dst_blocks,
+            DcpCopyStaging {
+                host_src: &mut self.h_kv_copy_src,
+                host_dst: &mut self.h_kv_copy_dst,
+                device_src: &self.d_kv_copy_src,
+                device_dst: &self.d_kv_copy_dst,
+                scratch: &self.d_workspace,
+            },
+            stream,
+        )
     }
 
     /// Sets `verify_save_c2` flag (used for eager verify steps outside CUDA Graphs).

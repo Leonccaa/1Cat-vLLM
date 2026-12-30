@@ -3,9 +3,9 @@
 // 1Cat-vLLM 2.0.0 — L2 Attention: page selection on a TP-sharded QSA index.
 // Rank r stores group g of every page iff g % TP == r, as FP16 or INT8 rows
 // (qsa_index_codec.cuh). It scores those groups, keeps its top-K pages (max
-// over their causal groups, tail page excluded) and merges the AllGathered
-// candidates into the global top-K. The best group of a page is on some rank.
-// That rank lists the page unless K others precede it in the global order
+// over their causal groups, tail page excluded), best first, and merges the
+// AllGathered lists into the global top-K. The best group of a page is on some
+// rank. That rank lists the page unless K others precede it in the global order
 // too, so the merge equals scoring the whole index on one rank.
 // Zero getenv, LOCAL == 0 on SM70.
 
@@ -264,57 +264,54 @@ __device__ __forceinline__ bool resolve_row(const OnecatQsaShardSelectDesc& d,
 
 constexpr int kSelThreads = 512;
 constexpr int kSelWarps = kSelThreads / 32;
-constexpr int kSelBins = 2048;
-constexpr int kSmemKeyCap = 9216;  // 36 KiB of cached page keys (+8 KiB hist)
+constexpr int kMergeCap = 1024;  // >= 4 shards * 256 pages
+constexpr int kListCap = kMergeCap / 4;
+constexpr int kKeptCap = 1024;  // pairs that the local lists are sorted from
 
-// Finds the bin holding the remaining-th largest key (bins scanned from the
-// top). Returns via smem: chosen bin and the number of keys in higher bins.
-__device__ __forceinline__ void find_bin_from_top(
-    const uint32_t* __restrict__ hist, int32_t nbins, uint32_t remaining,
-    uint32_t* __restrict__ s_warp, uint32_t* s_bin, uint32_t* s_above,
-    int32_t tid) {
-  const int32_t per = nbins / kSelThreads;  // 4 or 2 bins per thread
-  // Thread t owns bins counted from the top: [t * per, t * per + per).
-  uint32_t own = 0;
-  for (int32_t i = 0; i < per; ++i) own += hist[nbins - 1 - (tid * per + i)];
-  const int32_t lane = tid & 31, warp = tid >> 5;
-  uint32_t incl = own;
-#pragma unroll
-  for (int off = 1; off < 32; off <<= 1) {
-    const uint32_t v = __shfl_up_sync(0xffffffffu, incl, off);
-    if (lane >= off) incl += v;
-  }
-  if (lane == 31) s_warp[warp] = incl;
-  __syncthreads();
-  uint32_t base = 0;
-  for (int w = 0; w < warp; ++w) base += s_warp[w];
-  const uint32_t excl = base + incl - own;
-  if (own > 0u && excl < remaining && excl + own >= remaining) {
-    uint32_t acc = excl;
-    for (int32_t i = 0; i < per; ++i) {
-      const int32_t bin = nbins - 1 - (tid * per + i);
-      const uint32_t c = hist[bin];
-      if (acc + c >= remaining) {
-        *s_bin = static_cast<uint32_t>(bin);
-        *s_above = acc;
-        break;
-      }
-      acc += c;
+// The upper bits of the `nth` largest (from 1) of a warp's 32 keys, the rest 0.
+__device__ __forceinline__ uint32_t warp_nth_largest(uint32_t v, int nth) {
+  constexpr int kLowBit = 12;  // sign, exponent and eleven bits of a score
+  uint32_t among = 0xffffffffu, bits = 0u;
+#pragma unroll 1
+  for (int bit = 31; bit >= kLowBit; --bit) {
+    const uint32_t ones =
+        among & __ballot_sync(0xffffffffu, ((v >> bit) & 1u) != 0u);
+    const int n = __popc(ones);
+    if (n >= nth) {
+      among = ones;
+      bits |= 1u << bit;
+    } else {
+      among &= ~ones;
+      nth -= n;
     }
   }
-  __syncthreads();
+  return bits;
 }
 
-// Local top-K: one CTA per row. Writes topk_num_pages packed pairs, 0 = empty.
+// How many of the 32 pairs of a list, largest first, are larger than `v`.
+__device__ __forceinline__ int larger_in_list(const uint64_t* list,
+                                              uint64_t v) {
+  int n = 0;
+#pragma unroll
+  for (int step = 16; step > 0; step >>= 1)
+    n += list[n + step - 1] > v ? step : 0;
+  return n + (list[n] > v ? 1 : 0);
+}
+
+// Local top-K: one CTA per row. Writes topk_num_pages packed pairs, largest
+// first, 0 = empty. With many pages every thread finds the best of its own;
+// what enough of these reach in every warp bounds the K-th best of all from
+// below, and few pages are above that. Those are sorted.
 __global__ __launch_bounds__(kSelThreads, 1) void qsa_shard_local_topk_kernel(
     OnecatQsaShardSelectDesc d, ShardGeom gm, int32_t score_stride) {
-  extern __shared__ uint32_t s_keys[];
-  __shared__ uint32_t s_hist[kSelBins];
-  __shared__ uint32_t s_warp[kSelWarps];
-  __shared__ uint32_t s_bin, s_above, s_count, s_tie_base;
+  __shared__ __align__(16) uint64_t s_kept[kKeptCap];
+  __shared__ __align__(16) uint64_t s_sorted[kKeptCap];
+  __shared__ uint32_t s_bound[kSelWarps];
+  __shared__ uint32_t s_count;
 
   const int32_t tok = static_cast<int32_t>(blockIdx.x);
   const int32_t tid = static_cast<int32_t>(threadIdx.x);
+  const int32_t lane = tid & 31, warp = tid >> 5;
   if (tok >= d.num_rows) return;
   RowMeta m{};
   if (!resolve_row(d, tok, m)) return;
@@ -325,12 +322,12 @@ __global__ __launch_bounds__(kSelThreads, 1) void qsa_shard_local_topk_kernel(
   uint64_t* out =
       static_cast<uint64_t*>(d.local_pairs) + static_cast<int64_t>(tok) * topk;
   const int32_t n = m.num_valid_pages;
-  const bool cached = (n <= kSmemKeyCap);
 
-  // Key 0 marks an excluded page (tail or no causal local group); real keys
-  // are >= float_to_ordered_u32(-INF) > 0.
-  auto compute_key = [&](int32_t p) -> uint32_t {
-    if (p == m.tail_page) return 0u;
+  // A page's pair: the key above the page's complement, so that of equal keys
+  // the lower page is larger. 0 marks an excluded page (tail or no causal local
+  // group); real keys are >= float_to_ordered_u32(-INF) > 0.
+  auto pair_of = [&](int32_t p) -> uint64_t {
+    if (p >= n || p == m.tail_page) return 0ULL;
     float best = 0.0f;
     bool any = false;
     for (int32_t jl = 0; jl < gm.rpb; ++jl) {
@@ -341,124 +338,119 @@ __global__ __launch_bounds__(kSelThreads, 1) void qsa_shard_local_topk_kernel(
         any = true;
       }
     }
-    return any ? float_to_ordered_u32(best) : 0u;
+    if (!any) return 0ULL;
+    return (static_cast<uint64_t>(float_to_ordered_u32(best)) << 32) |
+           static_cast<uint64_t>(~static_cast<uint32_t>(p));
   };
-  if (cached) {
-    for (int32_t p = tid; p < n; p += kSelThreads) s_keys[p] = compute_key(p);
-    __syncthreads();
-  }
-  auto key_of = [&](int32_t p) -> uint32_t {
-    return cached ? s_keys[p] : compute_key(p);
+  // Neighbouring pages score alike. A warp has others of every 512 pages, so a
+  // run of good ones is shared out.
+  auto page_of = [&](int32_t from) {
+    return from + ((tid + from / kSelThreads * 160) & (kSelThreads - 1));
   };
 
-  // Three radix passes (11 + 11 + 10 bits) find the threshold key tau such
-  // that fewer than topk keys exceed it.
-  uint32_t prefix = 0u, prefix_mask = 0u,
-           remaining = static_cast<uint32_t>(topk);
+  uint64_t bound = 0ULL;
+  if (tid == 0) s_count = 0u;
+  if (n > kKeptCap) {
+    uint64_t best = 0ULL;
+    for (int32_t from = 0; from < n; from += kSelThreads)
+      best = max(best, pair_of(page_of(from)));
+    const uint32_t mine = warp_nth_largest(static_cast<uint32_t>(best >> 32),
+                                           (topk + kSelWarps - 1) / kSelWarps);
+    if (lane == 0) s_bound[warp] = mine;
+    __syncthreads();
+    uint32_t least = ~0u;
+#pragma unroll
+    for (int w = 0; w < kSelWarps; ++w) least = min(least, s_bound[w]);
+    bound = static_cast<uint64_t>(least) << 32;
+  }
+  __syncthreads();
+  auto keep = [&] {
+    for (int32_t from = 0; from < n; from += kSelThreads) {
+      const uint64_t v = pair_of(page_of(from));
+      if (v != 0ULL && v >= bound) {
+        const uint32_t at = atomicAdd(&s_count, 1u);
+        if (at < static_cast<uint32_t>(kKeptCap)) s_kept[at] = v;
+      }
+    }
+    __syncthreads();
+  };
+  keep();
+  uint32_t kept = s_count;
+  if (kept > static_cast<uint32_t>(kKeptCap)) {
+    // Too many for the room: the K-th best itself, bit by bit.
+    uint64_t kth = 0ULL;
 #pragma unroll 1
-  for (int pass = 0; pass < 3; ++pass) {
-    const int32_t shift = pass == 0 ? 21 : (pass == 1 ? 10 : 0);
-    const int32_t nbins = pass == 2 ? 1024 : 2048;
-    for (int32_t b = tid; b < kSelBins; b += kSelThreads) s_hist[b] = 0u;
-    __syncthreads();
-    for (int32_t p = tid; p < n; p += kSelThreads) {
-      const uint32_t key = key_of(p);
-      if (key != 0u && (key & prefix_mask) == prefix) {
-        atomicAdd(&s_hist[(key >> shift) & static_cast<uint32_t>(nbins - 1)],
-                  1u);
-      }
+    for (int bit = 63; bit >= 0; --bit) {
+      const uint64_t tried = kth | (1ULL << bit);
+      __syncthreads();
+      if (tid == 0) s_count = 0u;
+      __syncthreads();
+      uint32_t reach = 0u;
+      for (int32_t from = 0; from < n; from += kSelThreads)
+        reach += pair_of(page_of(from)) >= tried;
+      if (reach > 0u) atomicAdd(&s_count, reach);
+      __syncthreads();
+      if (s_count >= static_cast<uint32_t>(topk)) kth = tried;
     }
     __syncthreads();
-    if (tid == 0) {
-      s_bin = 0u;
-      s_above = 0u;
-    }
+    if (tid == 0) s_count = 0u;
+    bound = kth;
     __syncthreads();
-    find_bin_from_top(s_hist, nbins, remaining, s_warp, &s_bin, &s_above, tid);
-    remaining -= s_above;
-    prefix |= s_bin << shift;
-    prefix_mask |= static_cast<uint32_t>(nbins - 1) << shift;
-    __syncthreads();
+    keep();
+    kept = s_count;
   }
-  const uint32_t tau = prefix;
-  const uint32_t take_ties = remaining;  // >= 1 when n - 1 >= topk
 
-  if (tid == 0) {
-    s_count = 0u;
-    s_tie_base = 0u;
+  // Sorted in lists of 32, a warp each; then a pair's place is the number of
+  // larger ones in all lists. The fill behind the last pair is distinct too.
+  constexpr int kOwn = kKeptCap / kSelThreads;
+  uint64_t pair[kOwn];
+#pragma unroll
+  for (int t = 0; t < kOwn; ++t) {
+    const uint32_t i = static_cast<uint32_t>(tid + t * kSelThreads);
+    if ((i & ~31u) >= kept) continue;
+    pair[t] = i < kept ? s_kept[i] : static_cast<uint64_t>(lane);
+    int place = 0;
+#pragma unroll
+    for (int off = 1; off < 32; ++off)
+      place += __shfl_sync(0xffffffffu, pair[t], (lane + off) & 31) > pair[t];
+    s_sorted[(i & ~31u) + place] = pair[t];
   }
   __syncthreads();
-  for (int32_t p = tid; p < n; p += kSelThreads) {
-    const uint32_t key = key_of(p);
-    if (key != 0u && key > tau) {
-      const uint32_t pos = atomicAdd(&s_count, 1u);
-      if (pos < static_cast<uint32_t>(topk)) {
-        out[pos] = (static_cast<uint64_t>(key) << 32) |
-                   static_cast<uint64_t>(~static_cast<uint32_t>(p));
-      }
-    }
+  const int lists = static_cast<int>((kept + 31u) / 32u);
+#pragma unroll
+  for (int t = 0; t < kOwn; ++t) {
+    if (static_cast<uint32_t>(tid + t * kSelThreads) >= kept) continue;
+    int place = 0;
+#pragma unroll 4
+    for (int l = 0; l < lists; ++l)
+      place += larger_in_list(s_sorted + l * 32, pair[t]);
+    if (place < topk) out[place] = pair[t];
   }
-  __syncthreads();
-  const uint32_t gt = s_count;
-  // Ties at tau: keep the lowest pages, scanning pages in ascending order.
-  const int32_t lane = tid & 31, warp = tid >> 5;
-  for (int32_t base = 0; base < n; base += kSelThreads) {
-    const int32_t p = base + tid;
-    const bool tie = (p < n) && (key_of(p) == tau) && (tau != 0u);
-    const uint32_t ballot = __ballot_sync(0xffffffffu, tie);
-    if (lane == 0) s_warp[warp] = static_cast<uint32_t>(__popc(ballot));
-    __syncthreads();
-    uint32_t before = s_tie_base;
-    for (int w = 0; w < warp; ++w) before += s_warp[w];
-    before += static_cast<uint32_t>(__popc(ballot & ((1u << lane) - 1u)));
-    if (tie && before < take_ties &&
-        gt + before < static_cast<uint32_t>(topk)) {
-      out[gt + before] = (static_cast<uint64_t>(tau) << 32) |
-                         static_cast<uint64_t>(~static_cast<uint32_t>(p));
-    }
-    __syncthreads();
-    if (tid == 0) {
-      uint32_t tot = 0;
-      for (int w = 0; w < kSelWarps; ++w) tot += s_warp[w];
-      s_tie_base += tot;
-    }
-    __syncthreads();
-    if (s_tie_base >= take_ties) break;
-  }
-  // Pad if the row had fewer real candidates than topk (including tau == 0 where no ties emit).
-  const uint32_t filled =
-      min(gt + min(s_tie_base, take_ties), static_cast<uint32_t>(topk));
-  for (uint32_t i = filled + static_cast<uint32_t>(tid);
+  // Pad if the row had fewer real candidates than topk.
+  for (uint32_t i = kept + static_cast<uint32_t>(tid);
        i < static_cast<uint32_t>(topk); i += kSelThreads) {
     out[i] = 0ULL;
   }
 }
 
-constexpr int kMergeCap = 1024;  // >= 4 shards * 256 pages
+constexpr int kListWords = kListCap / 32;
+constexpr int kPageSlots = 2048;
 
-__device__ __forceinline__ void bitonic_sort_1024(uint64_t* s, bool descending,
-                                                  int32_t tid) {
-#pragma unroll 1
-  for (int32_t k = 2; k <= kMergeCap; k <<= 1) {
-#pragma unroll 1
-    for (int32_t j = k >> 1; j > 0; j >>= 1) {
-      const int32_t i = (tid / j) * (2 * j) + (tid % j);
-      const int32_t l = i + j;
-      const uint64_t a = s[i], b = s[l];
-      const bool up = ((i & k) == 0) != descending;
-      if (up ? (a > b) : (a < b)) {
-        s[i] = b;
-        s[l] = a;
-      }
-      __syncthreads();
-    }
-  }
-}
-
-// Merge: one CTA (512 threads) per row over shard_count * topk candidates.
+// Merge: one CTA (512 threads) per row over the shards' lists, each largest
+// first. A page that several shards list stays where its key is largest. A
+// pair's place in the result is the number of larger pairs that stay: those
+// before it in its own list, and in every other list as many as a binary
+// search finds.
 __global__ __launch_bounds__(kSelThreads, 1) void qsa_shard_merge_kernel(
     OnecatQsaShardSelectDesc d) {
-  __shared__ __align__(16) uint64_t s[kMergeCap];
+  __shared__ __align__(16) uint64_t s_pair[4][kListCap];
+  // Pairs by page: the last one of a slot, and the one before each.
+  __shared__ int32_t s_last[kPageSlots];
+  __shared__ int16_t s_prev[kMergeCap];
+  // A bit for each pair that stays, and how many do before each word.
+  __shared__ uint32_t s_stays[4][kListWords + 1];
+  __shared__ int32_t s_before[4][kListWords + 1];
+
   const int32_t tok = static_cast<int32_t>(blockIdx.x);
   const int32_t tid = static_cast<int32_t>(threadIdx.x);
   if (tok >= d.num_rows) return;
@@ -473,55 +465,90 @@ __global__ __launch_bounds__(kSelThreads, 1) void qsa_shard_merge_kernel(
     return;
   }
   const uint64_t* gathered = static_cast<const uint64_t*>(d.gathered_pairs);
-  const int32_t total = d.shard_count * topk;
-  // Pass 1: key by (page, score) to bring copies of a page together.
-  for (int32_t i = tid; i < kMergeCap; i += kSelThreads) {
-    uint64_t v = ~0ULL;
-    if (i < total) {
-      const int32_t r = i / topk, k = i - r * topk;
-      const uint64_t c = __ldg(
-          gathered + (static_cast<int64_t>(r) * d.num_rows + tok) * topk + k);
-      if (c != 0ULL) {
-        const uint32_t page = ~static_cast<uint32_t>(c);
-        const uint32_t key = static_cast<uint32_t>(c >> 32);
-        if (static_cast<int32_t>(page) != m.tail_page &&
-            static_cast<int32_t>(page) < m.num_valid_pages) {
-          v = (static_cast<uint64_t>(page) << 32) | key;
+  constexpr int kOwn = kMergeCap / kSelThreads;  // pairs of a thread
+  uint64_t pair[kOwn];
+  bool stays[kOwn];
+#pragma unroll
+  for (int t = 0; t < kOwn; ++t) {
+    const int32_t i = tid + t * kSelThreads, r = i / kListCap, k = i % kListCap;
+    pair[t] =
+        (r < d.shard_count && k < topk)
+            ? __ldg(gathered +
+                    (static_cast<int64_t>(r) * d.num_rows + tok) * topk + k)
+            : 0ULL;
+    s_pair[r][k] = pair[t];
+    const int32_t page = static_cast<int32_t>(~static_cast<uint32_t>(pair[t]));
+    stays[t] =
+        pair[t] != 0ULL && page != m.tail_page && page < m.num_valid_pages;
+  }
+  for (int32_t i = tid; i < kPageSlots; i += kSelThreads) s_last[i] = -1;
+  __syncthreads();
+#pragma unroll
+  for (int t = 0; t < kOwn; ++t) {
+    if (stays[t]) {
+      const int32_t i = tid + t * kSelThreads;
+      const uint32_t slot = static_cast<uint32_t>(pair[t]) % kPageSlots;
+      s_prev[i] = static_cast<int16_t>(atomicExch(&s_last[slot], i));
+    }
+  }
+  __syncthreads();
+#pragma unroll
+  for (int t = 0; t < kOwn; ++t) {
+    const int32_t i = tid + t * kSelThreads;
+    if (stays[t]) {
+      int32_t j = s_last[static_cast<uint32_t>(pair[t]) % kPageSlots];
+      for (; j >= 0; j = s_prev[j]) {
+        const uint64_t other = s_pair[j / kListCap][j % kListCap];
+        if (static_cast<uint32_t>(other) == static_cast<uint32_t>(pair[t]) &&
+            (other > pair[t] || (other == pair[t] && j < i))) {
+          stays[t] = false;
+          break;
         }
       }
     }
-    s[i] = v;
+    const uint32_t word = __ballot_sync(0xffffffffu, stays[t]);
+    if ((tid & 31) == 0) s_stays[i / kListCap][i % kListCap / 32] = word;
+  }
+  if (tid < 4) s_stays[tid][kListWords] = 0u;
+  __syncthreads();
+  if (tid < 4 * (kListWords + 1)) {
+    const int32_t r = tid / (kListWords + 1), w = tid % (kListWords + 1);
+    int32_t before = 0;
+    for (int32_t i = 0; i < w; ++i) before += __popc(s_stays[r][i]);
+    s_before[r][w] = before;
   }
   __syncthreads();
-  bitonic_sort_1024(s, false, tid);
-  // Keep the last (highest-score) entry of each page, repack as score pairs.
-  uint64_t keep[2];
-  for (int32_t t = 0; t < 2; ++t) {
+  const int32_t lead =
+      (m.tail_page >= 0 && m.tail_page < m.num_valid_pages) ? 1 : 0;
+#pragma unroll
+  for (int t = 0; t < kOwn; ++t) {
+    if (!stays[t]) continue;
     const int32_t i = tid + t * kSelThreads;
-    const uint64_t v = s[i];
-    const bool valid = (v != ~0ULL);
-    const bool last = (i == kMergeCap - 1) || ((s[i + 1] >> 32) != (v >> 32));
-    keep[t] = (valid && last)
-                  ? ((v << 32) |
-                     static_cast<uint64_t>(~static_cast<uint32_t>(v >> 32)))
-                  : 0ULL;
-  }
-  __syncthreads();
-  s[tid] = keep[0];
-  s[tid + kSelThreads] = keep[1];
-  __syncthreads();
-  bitonic_sort_1024(s, true, tid);
-  const bool has_tail = (m.tail_page >= 0 && m.tail_page < m.num_valid_pages);
-  const int32_t lead = has_tail ? 1 : 0;
-  for (int32_t i = tid; i < topk; i += kSelThreads) {
-    if (has_tail && i == 0) {
-      out_row[0] = m.tail_page;
-    } else {
-      const uint64_t v = s[i - lead];
-      out_row[i] =
-          (v == 0ULL) ? -1 : static_cast<int32_t>(~static_cast<uint32_t>(v));
+    int32_t place = lead;
+#pragma unroll
+    for (int32_t r = 0; r < 4; ++r) {
+      int32_t larger = i % kListCap;
+      if (r != i / kListCap) {
+        larger = 0;
+#pragma unroll
+        for (int32_t step = kListCap; step > 0; step >>= 1) {
+          if (larger + step <= kListCap &&
+              s_pair[r][larger + step - 1] > pair[t])
+            larger += step;
+        }
+      }
+      const uint32_t below = (1u << (larger % 32)) - 1u;
+      place +=
+          s_before[r][larger / 32] + __popc(s_stays[r][larger / 32] & below);
     }
+    if (place < topk)
+      out_row[place] = static_cast<int32_t>(~static_cast<uint32_t>(pair[t]));
   }
+  if (tid == 0 && lead == 1) out_row[0] = m.tail_page;
+  int32_t filled = lead;
+#pragma unroll
+  for (int32_t r = 0; r < 4; ++r) filled += s_before[r][kListWords];
+  for (int32_t i = filled + tid; i < topk; i += kSelThreads) out_row[i] = -1;
 }
 
 int32_t select_shard_grid_x(int32_t row_groups, int32_t col_tiles) {
@@ -622,11 +649,9 @@ OnecatStatus onecat_qsa_shard_select_local(const OnecatQsaShardSelectDesc* desc,
   }
   cudaStream_t cu_stream = onecat::detail::unwrap_stream(stream);
   const int32_t score_stride = ((desc->max_pages * gm.rpb + 31) / 32) * 32;
-  const int32_t cap = std::min(desc->max_pages, kSmemKeyCap);
-  const size_t smem = static_cast<size_t>(cap) * sizeof(uint32_t);
   qsa_shard_local_topk_kernel<<<static_cast<unsigned int>(desc->num_rows),
-                                kSelThreads, smem, cu_stream>>>(*desc, gm,
-                                                                score_stride);
+                                kSelThreads, 0, cu_stream>>>(*desc, gm,
+                                                             score_stride);
   return onecat::detail::check_cuda(cudaGetLastError(),
                                     "onecat_qsa_shard_select_local");
 }

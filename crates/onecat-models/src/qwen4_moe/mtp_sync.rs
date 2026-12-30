@@ -231,6 +231,38 @@ impl Qwen4MoeRank {
             df.sync_launched_in_round = false;
             return Ok(());
         }
+        self.sync_dflash2_context(sess, graph_cache, actual_b, sync.bucket_size, stream)
+    }
+
+    /// Launches the drafter's sync of a sampled round on this rank. It writes the context of every
+    /// verified position whatever was accepted, so it need not wait for the coordinator.
+    pub(super) fn launch_dflash2_sync_in_round(
+        &mut self,
+        sess: &Session,
+        graph_cache: &GraphCache,
+        sync: &MtpSyncInput,
+        stream: OnecatStream,
+    ) -> Result<()> {
+        if self.dflash2.is_none() {
+            return Ok(());
+        }
+        let actual_b = sync.num_seqs as usize;
+        self.sync_dflash2_context(sess, graph_cache, actual_b, sync.bucket_size, stream)?;
+        let df = self.dflash2_mut()?;
+        df.sync_launched_in_round = true;
+        df.prev_round_synced_async = true;
+        Ok(())
+    }
+
+    fn sync_dflash2_context(
+        &self,
+        sess: &Session,
+        graph_cache: &GraphCache,
+        actual_b: usize,
+        bucket_size: Option<usize>,
+        stream: OnecatStream,
+    ) -> Result<()> {
+        let df = self.dflash2_ref()?;
         let max_k = df.shared.steps;
         let verified_k = df.last_verify_k.clamp(1, max_k);
         let eff_b = df.last_verify_eff_b.max(actual_b);
@@ -240,15 +272,14 @@ impl Qwen4MoeRank {
         let slot_ptr = df.sync_slots();
         let sync_key = spec_graph_key(MTP_SYNC_GRAPH_BASE, eff_b, verified_k, max_k)
             | self.active_graph_key_bit();
-        if sync.bucket_size == Some(eff_b) && graph_cache.has(sync_key) {
+        if bucket_size == Some(eff_b) && graph_cache.has(sync_key) {
             graph_cache.launch(sync_key, stream)?;
             return Ok(());
         }
         self.populate_dflash2_context_kv(sess, num_tokens, k1 as i32, pos_ptr, slot_ptr, stream)
     }
 
-    /// Commits GDN verify accept, skips GPU launch if `MTP_SYNC_GRAPH` was already overlapped
-    /// in-round, or launches `MTP_SYNC_GRAPH` / eager sync reading `step_io.*` directly from Verify.
+    /// Commits GDN verify accept, then runs the drafter's sync unless the round already did.
     pub(super) fn execute_mtp_sync_dmtp(
         &mut self,
         sess: &Session,
@@ -267,14 +298,48 @@ impl Qwen4MoeRank {
             actual_b,
             true,
         );
-        {
-            let mtp = self.mtp_mut()?;
-            if mtp.sync_launched_in_round {
-                mtp.sync_launched_in_round = false;
-                return Ok(());
-            }
+        if std::mem::take(&mut self.mtp_mut()?.sync_launched_in_round) {
+            return Ok(());
         }
+        self.run_mtp_sync_dmtp(sess, comm, graph_cache, sync, stream)
+    }
 
+    pub(super) fn sync_launched_in_round(&self) -> bool {
+        self.dflash2
+            .as_ref()
+            .is_some_and(|df| df.sync_launched_in_round)
+            || self.mtp.as_ref().is_some_and(|m| m.sync_launched_in_round)
+    }
+
+    /// Launches the drafter's sync of a sampled round on this rank, which knows the verdict: the
+    /// coordinator's own sync for the round then only commits the recurrent states.
+    pub(super) fn launch_sync_in_round(
+        &mut self,
+        sess: &Session,
+        comm: Option<&Comm>,
+        graph_cache: &GraphCache,
+        sync: &MtpSyncInput,
+        stream: OnecatStream,
+    ) -> Result<()> {
+        if self.dflash2.is_some() || self.mtp.is_none() {
+            return self.launch_dflash2_sync_in_round(sess, graph_cache, sync, stream);
+        }
+        self.run_mtp_sync_dmtp(sess, comm, graph_cache, sync, stream)?;
+        self.mtp_mut()?.sync_launched_in_round = true;
+        Ok(())
+    }
+
+    /// Runs the drafter over the verified tokens, `MTP_SYNC_GRAPH` or eager, reading `step_io.*`
+    /// directly from Verify.
+    fn run_mtp_sync_dmtp(
+        &mut self,
+        sess: &Session,
+        comm: Option<&Comm>,
+        graph_cache: &GraphCache,
+        sync: &MtpSyncInput,
+        stream: OnecatStream,
+    ) -> Result<()> {
+        let actual_b = sync.num_seqs as usize;
         let (k, max_k, last_eff_b, last_used_graph, max_kv, max_blk, seq_hidden_dim) = {
             let mtp = self.mtp_ref()?;
             (

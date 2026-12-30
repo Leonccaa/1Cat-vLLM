@@ -18,7 +18,50 @@ use super::MuseGlimmerRank;
 use super::layers::forward_backbone;
 use super::types::StepPtrs;
 
+// What the captured greedy head leaves in d_logits for a sampled round.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum VerifyHead {
+    Certified,
+    Finished,
+    Raw,
+}
+
+impl VerifyHead {
+    fn select(qpn4: bool, qpn8: bool, softcap: f32) -> Self {
+        if qpn4 || qpn8 {
+            Self::Certified
+        } else if softcap > 0.0 {
+            Self::Finished
+        } else {
+            Self::Raw
+        }
+    }
+
+    fn replay(self, captured: bool, needs_scaling: bool) -> SampledLogits {
+        match (captured, self) {
+            (true, Self::Finished) => SampledLogits::Reuse,
+            (true, Self::Raw) if !needs_scaling => SampledLogits::Finish,
+            _ => SampledLogits::Project,
+        }
+    }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum SampledLogits {
+    Reuse,
+    Finish,
+    Project,
+}
+
 impl MuseGlimmerRank {
+    fn verify_head(&self) -> VerifyHead {
+        VerifyHead::select(
+            self.lm_head.qpn4_draft().is_some(),
+            self.lm_head.qpn8_target().is_some(),
+            self.shared.meta.final_logit_softcapping,
+        )
+    }
+
     #[inline]
     pub(super) fn df_ref(&self) -> Result<&SharedDFlash2Engine> {
         self.dflash2
@@ -195,6 +238,7 @@ impl MuseGlimmerRank {
             None,
             stream,
             None,
+            None,
         )?;
         if self.lm_head.can_capture_argmax(comm) {
             self.run_verify_greedy_argmax(
@@ -311,18 +355,27 @@ impl MuseGlimmerRank {
                 None,
                 stream,
                 None,
+                None,
             )?;
         }
 
         let n_verify = (layout.actual_b * layout.k1) as i32;
         if round.materialize_logits {
-            self.project_exact_logits(
-                sess,
-                DevicePtr::from_buf(&self.scratch.d_hidden),
-                n_verify,
-                false,
-                stream,
-            )?;
+            match self
+                .verify_head()
+                .replay(verify_lm_in_graph, self.lm_input_needs_scaling())
+            {
+                // Captured exact projection already scaled, capped and masked the logits.
+                SampledLogits::Reuse => {}
+                SampledLogits::Finish => self.finish_exact_logits(n_verify, false, stream)?,
+                SampledLogits::Project => self.project_exact_logits(
+                    sess,
+                    DevicePtr::from_buf(&self.scratch.d_hidden),
+                    n_verify,
+                    false,
+                    stream,
+                )?,
+            }
             let sync_key =
                 spec_graph_key(MTP_SYNC_GRAPH_BASE, layout.eff_b, layout.active_k, max_k);
             let df = self
@@ -442,7 +495,7 @@ impl MuseGlimmerRank {
         )
     }
 
-    /// Runs strictly-monotonic greedy target verify LM head + masked argmax (skips `tanh` softcap).
+    /// Use rounded logits on softcapped dense heads and retain QPN certification.
     pub(super) fn run_verify_greedy_argmax(
         &self,
         sess: &Session,
@@ -451,30 +504,70 @@ impl MuseGlimmerRank {
         out_ids: DeviceMutPtr,
         stream: OnecatStream,
     ) -> Result<()> {
-        if self.lm_head.qpn4_draft().is_some() || self.lm_head.qpn8_target().is_some() {
-            return self.lm_head.run_qpn8_certify_argmax(
+        // Although tanh is monotone, rounding its output to FP16 can create a tie.
+        // A pre-cap winner need not win the lower-token-ID tie break after rounding.
+        match self.verify_head() {
+            VerifyHead::Certified => {
+                return self.lm_head.run_qpn8_certify_argmax(
+                    sess,
+                    comm,
+                    DevicePtr::from_buf(&self.scratch.d_hidden),
+                    num_rows,
+                    out_ids,
+                    true,
+                    DeviceMutPtr::from_buf(&self.scratch.d_workspace),
+                    self.scratch.d_workspace.len(),
+                    stream,
+                );
+            }
+            VerifyHead::Finished => self.project_exact_logits(
                 sess,
-                comm,
                 DevicePtr::from_buf(&self.scratch.d_hidden),
                 num_rows,
-                out_ids,
                 true,
+                stream,
+            )?,
+            VerifyHead::Raw => self.lm_head.project_and_local_argmax(
+                sess,
+                DevicePtr::from_buf(&self.scratch.d_hidden),
+                num_rows,
                 DeviceMutPtr::from_buf(&self.scratch.d_workspace),
                 self.scratch.d_workspace.len(),
+                8,
+                0,
                 stream,
-            );
+            )?,
         }
-        self.lm_head.project_and_local_argmax(
-            sess,
-            DevicePtr::from_buf(&self.scratch.d_hidden),
-            num_rows,
-            DeviceMutPtr::from_buf(&self.scratch.d_workspace),
-            self.scratch.d_workspace.len(),
-            8,
-            0,
-            stream,
-        )?;
         self.lm_head
             .finish_greedy_argmax(comm, num_rows, out_ids, true, true, false, stream)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{SampledLogits, VerifyHead};
+
+    #[test]
+    fn qpn_keeps_certification_and_needs_full_sampled_logits() {
+        for (q4, q8) in [(true, false), (false, true), (true, true)] {
+            for cap in [0.0, 30.0] {
+                let head = VerifyHead::select(q4, q8, cap);
+                assert_eq!(head, VerifyHead::Certified);
+                assert_eq!(head.replay(true, false), SampledLogits::Project);
+            }
+        }
+    }
+
+    #[test]
+    fn captured_dense_logits_are_finished_once() {
+        let capped = VerifyHead::select(false, false, 30.0);
+        let raw = VerifyHead::select(false, false, 0.0);
+        for scale in [false, true] {
+            assert_eq!(capped.replay(true, scale), SampledLogits::Reuse);
+            assert_eq!(capped.replay(false, scale), SampledLogits::Project);
+            assert_eq!(raw.replay(false, scale), SampledLogits::Project);
+        }
+        assert_eq!(raw.replay(true, false), SampledLogits::Finish);
+        assert_eq!(raw.replay(true, true), SampledLogits::Project);
     }
 }

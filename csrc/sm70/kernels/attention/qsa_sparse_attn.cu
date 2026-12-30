@@ -972,8 +972,7 @@ OnecatStatus dispatch_qsa_sparse_specialized(const OnecatQsaSparseAttnDesc* d,
       if (d->num_tokens >= 32 && d->topk_num_pages <= 192 &&
           d->workspace != nullptr) {
         const int32_t num_groups = (d->num_tokens + 15) >> 4;
-        int32_t max_u = 16 * d->topk_num_pages;
-        if (max_u > kQsaUnionHashCap) max_u = kQsaUnionHashCap;
+        const int32_t max_u = 16 * d->topk_num_pages;
         const size_t need_bytes =
             static_cast<size_t>(num_groups) * max_u * 10u +
             static_cast<size_t>(num_groups) * 4u + 1024u;

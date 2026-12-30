@@ -230,6 +230,7 @@ impl Gemma4Rank {
                         vec4_interleaved: false,
                         per_expert_scale,
                         activation: OnecatMoeActivation::ONECAT_MOE_ACT_GEGLU,
+                        ..Default::default()
                     },
                     stream,
                 )?;

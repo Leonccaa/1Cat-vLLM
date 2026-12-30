@@ -261,7 +261,7 @@ fn checkpoint(name: &str, files: &[(&str, &str)]) -> PathBuf {
 }
 
 fn load(dir: &Path) -> Result<ChatTemplateRenderer, String> {
-    ChatTemplateRenderer::from_model_paths(dir, dir, "qwen", "qwen")
+    ChatTemplateRenderer::from_model_paths(dir, dir, "qwen", "qwen", &[])
 }
 
 #[test]

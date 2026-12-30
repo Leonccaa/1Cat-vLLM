@@ -433,6 +433,7 @@ pub(crate) fn evaluate_mistral5_single(
         (dcp_size, max_tokens, max_batch, mtp_steps),
         mtp_kv_l,
         free_vram.saturating_sub(weights),
+        crate::vision_switch::vision_switched_on(),
     );
     let free_before = usable
         .saturating_sub(weights.saturating_add(base_gdp))
@@ -617,28 +618,8 @@ fn mistral5_moe_layer_count(c: &ModelConfig) -> usize {
     }
 }
 
-fn pick_m8_geom_ok(n: usize, k: usize) -> Option<(usize, usize)> {
-    const RULES: [(usize, usize, usize, usize, usize); 6] = [
-        (16_384, usize::MAX, 32, 128, 8),
-        (1025, usize::MAX, 16, 256, 8),
-        (1, 1024, 8, 512, 8),
-        (1, usize::MAX, 16, 256, 8),
-        (1, usize::MAX, 32, 128, 8),
-        (1, usize::MAX, 32, 64, 4),
-    ];
-    if n == 0 || k == 0 {
-        return None;
-    }
-    RULES
-        .into_iter()
-        .find(|&(lo, hi, nt, kt, _)| {
-            n >= lo && n <= hi && n.is_multiple_of(nt) && k.is_multiple_of(kt)
-        })
-        .map(|(_, _, nt, _, w)| (nt, w))
-}
-
-/// Exact per-rank VRAM reserved for replicated `down_proj_rep` + fused `down_gate_shared_m8`
-/// (`down + gate + shared_w1`), matching `buffers.rs` and `runner.rs`.
+/// Exact per-rank VRAM reserved for the replicated `down_proj`, matching `buffers.rs` and
+/// `runner.rs`.
 pub(crate) fn estimate_mistral5_down_rep_bytes(
     config: &EngineConfig,
     c: &ModelConfig,
@@ -650,72 +631,7 @@ pub(crate) fn estimate_mistral5_down_rep_bytes(
         return 0;
     }
     let total = n_moe + usize::from(mtp_kv_l > 0);
-    let shared_loc = (c.shared_expert_intermediate_size / tp).max(1);
-    let rows = 2 * c.moe_latent_dim + c.num_experts.max(1) + shared_loc;
-    ((total * rows * c.hidden_size * 2) as u64).next_multiple_of(MIB)
-}
-
-/// Exact per-rank VRAM used by `pack_mistral5_static_m8` when `free_after_weights` clears
-/// `MIN_FREE_AFTER_STATIC_M8` (`5 GiB`), matching `m8_pack.rs`.
-pub(crate) fn estimate_mistral5_static_m8_bytes(
-    config: &EngineConfig,
-    c: &ModelConfig,
-    mtp_kv_l: usize,
-    free_after_weights: u64,
-) -> u64 {
-    const MIN_FREE_AFTER_STATIC_M8: u64 = 5 * GIB;
-    let (tp, h) = (config.tp_size.max(1), c.hidden_size.max(1));
-    let lin = |n, k| pick_m8_geom_ok(n, k).map_or(0, |_| (n as u64) * (k as u64) * 2);
-    let mut est = 0u64;
-    if c.num_gdn_layers() > 0 {
-        let (lv, vd, r) = (
-            (c.linear_num_value_heads / tp).max(1),
-            c.linear_value_head_dim.max(1),
-            c.gdp_householder_rank.max(1),
-        );
-        let gdp_n = (gdp_conv_channels(c, tp) + lv * vd + lv + r * lv).next_multiple_of(32);
-        est += (c.num_gdn_layers() as u64) * (lin(gdp_n, h) + lin(h, lv * vd));
-    }
-    let n_dsa = c.num_full_attention_layers() + mtp_kv_l;
-    if n_dsa > 0 {
-        let dsa_q = (c.num_attention_heads / tp).max(1) * c.head_dim.max(1);
-        let dsa_kv = 2 * ((c.num_key_value_heads / tp).max(1) * c.head_dim.max(1));
-        let (idx_d, idx_h) = (c.dsa_head_dim.max(64), c.dsa_num_heads.max(1));
-        let dsa_n = (dsa_q + dsa_kv + idx_d + idx_h).next_multiple_of(16);
-        est += (n_dsa as u64) * (lin(dsa_n, h) + lin(idx_h * idx_d, h) + lin(h, dsa_q));
-    }
-    if c.num_dense_ffn_layers() > 0 {
-        let il = (c.intermediate_size / tp).max(1);
-        est += (c.num_dense_ffn_layers() as u64) * (lin(il, h) + lin(h, il));
-    }
-    let n_moe = mistral5_moe_layer_count(c);
-    if n_moe > 0 {
-        let (lat, ne) = (c.moe_latent_dim.max(1), c.num_experts.max(1));
-        let ll = (c.moe_latent_dim / tp).max(1);
-        let sl = (c.shared_expert_intermediate_size / tp).max(1);
-        let fused_dgs = tp > 1
-            && pick_m8_geom_ok(lat + ne + sl, h)
-                .is_some_and(|(t, w)| (w == 8 || w == 16) && (lat + ne).is_multiple_of(t));
-        let fused_dg = fused_dgs
-            || (tp > 1 && pick_m8_geom_ok(lat + ne, h).is_some_and(|(_, w)| w == 8 || w == 16));
-        let k_pad = (sl + ll).next_multiple_of(256);
-        let up_b = if (sl & 15) == 0 && (ll & 15) == 0 && pick_m8_geom_ok(h, k_pad).is_some() {
-            (h as u64) * (k_pad as u64) * 2
-        } else {
-            lin(h, ll) + lin(h, sl)
-        };
-        let per = u64::from(!fused_dg) * lin(ne, h) + u64::from(!fused_dgs) * lin(sl, h) + up_b;
-        est += ((n_moe + usize::from(mtp_kv_l > 0)) as u64) * per;
-    }
-    if mtp_kv_l > 0 {
-        est += lin(h, 2 * h);
-    }
-    est += lin(local_vocab_size(c, tp), h);
-    if est > 0 && free_after_weights >= est.saturating_add(MIN_FREE_AFTER_STATIC_M8) {
-        est
-    } else {
-        0
-    }
+    ((total * c.moe_latent_dim * c.hidden_size * 2) as u64).next_multiple_of(MIB)
 }
 
 /// Exact per-rank VRAM used by `UnifiedLmHead::init_qpn8_qpn4_heads` (INT8-QPN8 + INT4-QPN4
@@ -723,7 +639,7 @@ pub(crate) fn estimate_mistral5_static_m8_bytes(
 pub(crate) fn estimate_mistral5_lm_qpn_bytes(
     config: &EngineConfig,
     c: &ModelConfig,
-    free_after_m8: u64,
+    free_after_weights: u64,
 ) -> u64 {
     let (tp, h) = (config.tp_size.max(1), c.hidden_size);
     let lv = local_vocab_size(c, tp);
@@ -733,9 +649,9 @@ pub(crate) fn estimate_mistral5_lm_qpn_bytes(
     let (lv64, h64) = (lv as u64, h as u64);
     let q8 = lv64 * h64 + (h64 / 128) * lv64 * 2;
     let q4 = (lv64 * h64) / 2 + (h64 / 64) * lv64 * 2;
-    if free_after_m8 >= q8 + q4 + 2 * GIB {
+    if free_after_weights >= q8 + q4 + 2 * GIB {
         q8 + q4
-    } else if free_after_m8 >= q8 + 2 * GIB {
+    } else if free_after_weights >= q8 + 2 * GIB {
         q8
     } else {
         0
@@ -748,7 +664,9 @@ fn estimate_mistral5_scratch_bytes(
     dims: (usize, usize, usize, usize),
     mtp_kv_l: usize,
     free_after_weights: u64,
+    vision_on: bool,
 ) -> u64 {
+    const MIN_FREE_AFTER_DOWN_REP: u64 = 2 * GIB;
     let (dcp_size, max_step_tokens, max_batch, mtp_steps) = dims;
     let tp = config.tp_size.max(1);
     let top_k = c.num_experts_per_tok.max(1);
@@ -761,16 +679,18 @@ fn estimate_mistral5_scratch_bytes(
         + (max_batch.max(16) as u64) * (c.vocab_size as u64) * 2;
     let local_q = (c.num_attention_heads / tp).max(1);
     let dcp_b = estimate_dcp_scratch_bytes(tp, dcp_size, max_step_tokens, local_q, c.head_dim);
-    let m8_b = estimate_mistral5_static_m8_bytes(config, c, mtp_kv_l, free_after_weights);
-    let qpn_b = estimate_mistral5_lm_qpn_bytes(config, c, free_after_weights.saturating_sub(m8_b));
-    let down_b = estimate_mistral5_down_rep_bytes(config, c, mtp_kv_l);
-    let vis_ws = if c.architecture.contains("ConditionalGeneration") {
-        256 * MIB
+    let raw_down_b = estimate_mistral5_down_rep_bytes(config, c, mtp_kv_l);
+    let down_b = if free_after_weights >= raw_down_b.saturating_add(MIN_FREE_AFTER_DOWN_REP) {
+        raw_down_b
     } else {
         0
     };
+    let qpn_free = free_after_weights.saturating_sub(down_b);
+    let qpn_b = estimate_mistral5_lm_qpn_bytes(config, c, qpn_free);
+    let vis_ws =
+        u64::from(vision_on && c.architecture.contains("ConditionalGeneration")) * 256 * MIB;
     let extra = if mtp_steps > 0 { 384 * MIB } else { 320 * MIB };
-    runtime_ws + act_b + logits_b + dcp_b + down_b + m8_b + qpn_b + vis_ws + extra
+    runtime_ws + act_b + logits_b + dcp_b + down_b + qpn_b + vis_ws + extra
 }
 
 fn is_nope_value(v: Option<&Value>) -> bool {

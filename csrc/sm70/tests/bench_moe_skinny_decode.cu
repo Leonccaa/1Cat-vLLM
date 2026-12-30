@@ -33,7 +33,7 @@
 // Routes file: one call per line, `<rows> <id>,<id>,...` (rows * K ids,
 // token-major).
 
-#include "moe_nvfp4_fixture.cuh"
+#include "tests/moe_nvfp4_fixture.cuh"
 
 #include <algorithm>
 #include <cstdint>

@@ -572,3 +572,47 @@ pub(crate) fn prepare_dense_mlp_only(
         down_per_rank,
     })
 }
+
+/// Unpacks one AWQ 4-bit expert projection from `RawSafetensorsStore` into canonical `Wna16Linear`
+/// by delegating to the single-source `pack_wna16_unpack::unpack_awq4_bytes` decoder.
+pub(crate) fn unpack_awq4_raw_store(
+    store: &RawSafetensorsStore,
+    prefix: &str,
+) -> Result<crate::pack_wna16::Wna16Linear> {
+    let (qw_k, sc_k, qz_k) = (
+        format!("{prefix}.qweight"),
+        format!("{prefix}.scales"),
+        format!("{prefix}.qzeros"),
+    );
+    let qw_m = store
+        .meta(&qw_k)
+        .ok_or_else(|| anyhow::anyhow!("missing '{qw_k}'"))?;
+    let sc_m = store
+        .meta(&sc_k)
+        .ok_or_else(|| anyhow::anyhow!("missing '{sc_k}'"))?;
+    if qw_m.shape.len() != 2 || sc_m.shape.len() != 2 {
+        bail!(
+            "AWQ MoE '{prefix}' expected 2D qweight/scales, got {:?} / {:?}",
+            qw_m.shape,
+            sc_m.shape
+        );
+    }
+    let (k, n_pack) = (qw_m.shape[0], qw_m.shape[1]);
+    let ng = sc_m.shape[0];
+    let qw_bytes = store.read_tensor(&qw_k)?;
+    let sc_fp16 = bytes_to_fp16_raw(sc_m.dtype, &store.read_tensor(&sc_k)?)?;
+    let sc_u16s = crate::pack_wna16_unpack::bytes_to_u16s(&sc_fp16);
+    let qz_buf = if store.has(&qz_k) {
+        Some(store.read_tensor(&qz_k)?)
+    } else {
+        None
+    };
+    Ok(crate::pack_wna16_unpack::unpack_awq4_bytes(
+        &qw_bytes,
+        &sc_u16s,
+        qz_buf.as_deref(),
+        k,
+        n_pack,
+        ng,
+    ))
+}

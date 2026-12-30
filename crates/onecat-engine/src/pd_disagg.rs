@@ -65,6 +65,7 @@ pub struct PdOrchestrator {
     pub(crate) tokenizer: Arc<OnecatTokenizer>,
     pub(crate) shared: Arc<SharedState>,
     pub(crate) local_transport: Option<Arc<PdClusterTransport>>,
+    pub(crate) compiled_shm: bool,
     pub(crate) client: RwLock<Option<Arc<PdClientConfig>>>,
     pub(crate) decode_peers: RwLock<HashMap<String, Arc<DecodePeerConn>>>,
     pub(crate) prefill_connected_decodes: RwLock<HashMap<u64, String>>,
@@ -106,6 +107,7 @@ impl PdOrchestrator {
             tokenizer,
             shared,
             local_transport,
+            compiled_shm: false,
             client: RwLock::new(None),
             decode_peers: RwLock::new(HashMap::new()),
             prefill_connected_decodes: RwLock::new(HashMap::new()),
@@ -126,10 +128,49 @@ impl PdOrchestrator {
         self.instance_id
     }
 
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn new_compiled_shm(
+        role: PdRole,
+        model_name: String,
+        tp_size: usize,
+        block_size: usize,
+        max_context: usize,
+        total_kv_blocks: usize,
+        vocab_size: usize,
+        eos_token_ids: Vec<i32>,
+        tokenizer: Arc<OnecatTokenizer>,
+        shared: Arc<SharedState>,
+    ) -> Arc<Self> {
+        Arc::new(Self {
+            role,
+            instance_id: generate_instance_id(),
+            model_name,
+            pp_size: 1,
+            tp_size: tp_size.max(1),
+            dcp_size: 1,
+            block_size: block_size.max(1),
+            max_context,
+            total_kv_blocks,
+            vocab_size,
+            eos_token_ids,
+            tokenizer,
+            shared,
+            local_transport: None,
+            compiled_shm: true,
+            client: RwLock::new(None),
+            decode_peers: RwLock::new(HashMap::new()),
+            prefill_connected_decodes: RwLock::new(HashMap::new()),
+            next_peer_id: AtomicU64::new(1),
+            next_xfer_id: AtomicU64::new(1),
+            rr_cursor: AtomicUsize::new(0),
+            metrics: PdMetrics::default(),
+        })
+    }
+
     #[inline]
     pub fn is_decode_client_active(&self) -> bool {
         self.role == PdRole::Decode
-            && self.local_transport.is_some()
+            && (self.local_transport.is_some() || self.compiled_shm)
             && self.client.read().is_some()
     }
 
@@ -147,8 +188,10 @@ impl PdOrchestrator {
                 self.role
             );
         }
-        if self.local_transport.is_none() {
-            bail!("Decode engine has no PdClusterTransport initialized (requires PP > 1)");
+        if self.local_transport.is_none() && !self.compiled_shm {
+            bail!(
+                "Decode engine has no PdClusterTransport initialized (requires PP > 1 or compiled SHM PD)"
+            );
         }
         let cleaned: Vec<String> = peers
             .into_iter()
@@ -250,6 +293,35 @@ impl PdOrchestrator {
         if self.role != PdRole::Prefill {
             bail!("PD handshake rejected: node role is {:?}", self.role);
         }
+        if self.compiled_shm {
+            if req.tp_size != self.tp_size || req.block_size != self.block_size {
+                bail!(
+                    "PD compiled SHM geometry mismatch: decode=(tp={},bs={}) vs prefill=(tp={},bs={})",
+                    req.tp_size,
+                    req.block_size,
+                    self.tp_size,
+                    self.block_size
+                );
+            }
+            let peer_id = req.decode_instance_id;
+            self.prefill_connected_decodes
+                .write()
+                .insert(peer_id, format!("decode-shm-{peer_id:016x}"));
+            info!(
+                decode_instance_id = peer_id,
+                tp_size = self.tp_size,
+                block_size = self.block_size,
+                "PD Prefill accepted Decode compiled SHM peer"
+            );
+            return Ok(PdHandshakeResponse {
+                prefill_instance_id: self.instance_id,
+                pp_size: 1,
+                tp_size: self.tp_size,
+                dcp_size: 1,
+                block_size: self.block_size,
+                has_dspark: true,
+            });
+        }
         let tr = self
             .local_transport
             .as_ref()
@@ -330,6 +402,7 @@ impl PdOrchestrator {
         self.shared
             .push_control_cmd(ControlCmd::Pd(Box::new(PdControlCmd::EnqueuePrefill {
                 xfer_id,
+                decode_cached_blocks: req.decode_cached_blocks,
                 req: gen_req,
                 ready_tx,
             })))?;

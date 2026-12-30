@@ -7,18 +7,15 @@ use std::ptr;
 use anyhow::{Result, bail};
 use onecat_ops::attention as ops_attn;
 use onecat_ops::linear as ops_linear;
-use onecat_ops::spec as ops_spec;
-use onecat_ops::tensor as ops_tensor;
 use onecat_ops::{
-    DeviceBuffer, DeviceMutPtr, DevicePtr, OnecatConcat5WayDesc, OnecatGemmFp16MultiDesc,
-    OnecatGemmInt8Qpn8Desc, OnecatKvCodec, OnecatQkNormRopeKvDesc, OnecatSliceCopyDesc,
-    OnecatSpecCtxKvWriteDesc, OnecatSpecRmsNormResDesc, OnecatStream, Session,
+    Comm, DeviceBuffer, DeviceMutPtr, DevicePtr, OnecatGemmFp16MultiDesc, OnecatGemmInt8Qpn8Desc,
+    OnecatQkNormRopeKvDesc, OnecatStream, Session,
 };
 
 use crate::LinearWeight;
 use crate::blocks::dense_ops::{DenseLinearExCall, try_forward_dense_linear_ex};
 
-use super::weights::{linear_forward_fast, linear_forward_m8_or_fast};
+use super::weights::linear_forward_fast;
 use super::{DFlash2CtxScratchRef, DFlash2Shared, SharedDFlash2Engine};
 
 /// Returns `true` when `gemm_int8_qpn8_sm70` can execute without cross-stream global BSS
@@ -31,18 +28,40 @@ pub(super) fn dflash2_allow_qpn8_ctx_gemm(allow_global_bss: bool, num_tokens: i3
 
 impl DFlash2Shared {
     /// Populates DFlash2's context KV caches across all draft layers from caller-owned
-    /// `scratch.d_aux_taps` using private projection buffers (`scratch`). Safe for concurrent
-    /// Main Path and Prefill Lane execution on disjoint `slot_mapping` slots.
-    ///
-    /// Supports:
-    /// - Automatic sub-chunking by `scratch.ctx_chunk_cap` (1 pass on Main Path; compact VRAM on Lane)
-    /// - 5-way single-launch `concat_5way_fp16` AND arbitrary `1..=8` target counts via slice copy
-    /// - Fused 2-launch QPN8 + `spec_ctx_kv_norm_rope_write` fast path when `kv_codec == FP16`
-    /// - Full `FP16`, `FP8_E4M3`, and `INT8_PER_TOKEN_HEAD` KV cache codecs with 256B-aligned scales
+    /// `scratch.d_aux_taps` using private projection buffers (`scratch`). Backward-compatible
+    /// wrapper for replicated `dflash2.fc` hosts (passes `comm = None`).
     #[allow(clippy::too_many_arguments)]
     pub fn populate_context_kv_with_scratch(
         &self,
         sess: &Session,
+        scratch: &DFlash2CtxScratchRef<'_>,
+        num_tokens: i32,
+        positions_ptr: DevicePtr,
+        slot_mapping_ptr: DevicePtr,
+        d_workspace: &DeviceBuffer,
+        stream: OnecatStream,
+    ) -> Result<()> {
+        self.populate_context_kv_with_scratch_comm(
+            sess,
+            None,
+            scratch,
+            num_tokens,
+            positions_ptr,
+            slot_mapping_ptr,
+            d_workspace,
+            stream,
+        )
+    }
+
+    /// Populates DFlash2's context KV caches across all draft layers from caller-owned
+    /// `scratch.d_aux_taps`, supporting both replicated and TP K-sharded `dflash2.fc` (with 1x
+    /// FP16 AllReduce before `hidden_norm`), automatic sub-chunking by `scratch.ctx_chunk_cap`,
+    /// fused 2-launch FP16 context KV, and FP16 / FP8_E4M3 / INT8_PER_TOKEN_HEAD codecs.
+    #[allow(clippy::too_many_arguments)]
+    pub fn populate_context_kv_with_scratch_comm(
+        &self,
+        sess: &Session,
+        comm: Option<&Comm>,
         scratch: &DFlash2CtxScratchRef<'_>,
         num_tokens: i32,
         positions_ptr: DevicePtr,
@@ -84,163 +103,46 @@ impl DFlash2Shared {
             let pos_chunk_ptr = positions_ptr.byte_add(tok_off * 4);
             let slot_chunk_ptr = slot_mapping_ptr.byte_add(tok_off * 4);
 
-            // 1. Concatenate tapped target hidden states [cur_toks, H] x N -> d_aux_cat on GPU.
-            if num_targets == 5 {
-                ops_tensor::concat_5way_fp16(
-                    &OnecatConcat5WayDesc {
-                        src0: DevicePtr::from_buf_offset(&scratch.d_aux_taps[0], tap_byte_off)
-                            .as_ptr(),
-                        src1: DevicePtr::from_buf_offset(&scratch.d_aux_taps[1], tap_byte_off)
-                            .as_ptr(),
-                        src2: DevicePtr::from_buf_offset(&scratch.d_aux_taps[2], tap_byte_off)
-                            .as_ptr(),
-                        src3: DevicePtr::from_buf_offset(&scratch.d_aux_taps[3], tap_byte_off)
-                            .as_ptr(),
-                        src4: DevicePtr::from_buf_offset(&scratch.d_aux_taps[4], tap_byte_off)
-                            .as_ptr(),
-                        dst: scratch.d_aux_cat.as_mut_ptr(),
-                        num_rows: cur_toks_i32,
-                        cols_per_src: h,
-                    },
-                    stream,
-                )?;
-            } else {
-                let dst_stride = (num_targets as i32) * h;
-                for (slot, tap) in scratch.d_aux_taps.iter().enumerate() {
-                    ops_tensor::tensor_slice_copy_fp16(
-                        &OnecatSliceCopyDesc {
-                            src: DevicePtr::from_buf_offset(tap, tap_byte_off).as_ptr(),
-                            dst: scratch.d_aux_cat.as_mut_ptr(),
-                            num_rows: cur_toks_i32,
-                            copy_cols: h,
-                            src_stride: h,
-                            src_col_off: 0,
-                            dst_stride,
-                            dst_col_off: (slot as i32) * h,
-                        },
-                        stream,
-                    )?;
-                }
-            }
-
-            // 2. Project `fc` [H, N * H] + BF16-RNE RMSNorm(`hidden_norm`) -> `d_ctx_hidden`.
-            let m8_fc = if scratch.allow_global_bss {
-                self.m8_fc.as_ref()
-            } else {
-                None
-            };
-            linear_forward_m8_or_fast(
-                &self.fc,
-                m8_fc,
+            // 1-2. Gather tapped target hidden states -> `fc` -> fused 1-stage NVLink push+norm
+            //      (or AR + BF16-RNE RMSNorm).
+            self.project_aux_to_ctx_hidden(
                 sess,
-                DevicePtr::from_buf(scratch.d_aux_cat),
-                DeviceMutPtr::from_buf(scratch.d_ctx_hidden),
-                cur_toks_i32,
-                1.0,
+                comm,
+                scratch,
+                cur_toks,
+                tap_byte_off,
                 ws_ptr,
                 ws_bytes,
                 stream,
             )?;
-            ops_spec::spec_rmsnorm_f32_res(
-                &OnecatSpecRmsNormResDesc {
-                    x: scratch.d_ctx_hidden.as_ptr(),
-                    residual_f32: ptr::null_mut(),
-                    weight: self.hidden_norm.as_ptr(),
-                    out: scratch.d_ctx_hidden.as_mut_ptr(),
-                    num_tokens: cur_toks_i32,
-                    hidden_size: h,
-                    eps: self.host.rms_eps,
-                    residual_scale: 1.0,
-                    has_residual: false,
-                },
-                stream,
-            )?;
 
-            // 3. Fast 2-launch fused all-layer context KV path for FP16 batches (`cur_toks <= 128`).
-            if self.kv_codec == OnecatKvCodec::ONECAT_KV_FP16
-                && cur_toks_i32 <= 128
-                && dflash2_allow_qpn8_ctx_gemm(scratch.allow_global_bss, cur_toks_i32)
-                && cur_toks <= self.max_df_toks
-                && self.head_dim == 128
-                && let (Some(pw), Some(d_ctx_kv_all)) =
-                    (self.m8_all_ctx_kv.as_ref(), scratch.d_ctx_kv_all)
+            // The chunk's cos/sin rows, once for all layers.
+            let rope =
+                self.rope
+                    .fill_step(pos_chunk_ptr, cur_toks_i32, scratch.d_rope_rows, stream)?;
+
+            // 3. Fast 2-launch fused all-layer context KV path (FP16 / INT8 / FP8, D=64/128, M<=128).
+            if self.can_use_fused_all_ctx_kv(
+                cur_toks,
+                scratch.allow_global_bss,
+                scratch.d_ctx_kv_all.is_some(),
+            ) && let (Some(pw), Some(d_ctx_kv_all)) =
+                (self.m8_all_ctx_kv.as_ref(), scratch.d_ctx_kv_all)
             {
-                let outs_arr = [DeviceMutPtr::from_buf(d_ctx_kv_all)];
-                let ns_arr = [pw.n];
-                ops_linear::gemm_int8_qpn8_sm70(
-                    &OnecatGemmInt8Qpn8Desc {
-                        a: scratch.d_ctx_hidden.as_ptr(),
-                        codes: pw.codes.as_ptr(),
-                        scales_f16: pw.scales_f16.as_ptr(),
-                        outputs: DeviceMutPtr::slice_as_raw_ptrs(&outs_arr),
-                        n_list: ns_arr.as_ptr(),
-                        num_outs: ns_arr.len() as i32,
-                        ba_weight: ptr::null(),
-                        b_out: ptr::null_mut(),
-                        a_out: ptr::null_mut(),
-                        ba_n: 0,
-                        m: cur_toks_i32,
-                        k: pw.k,
-                        alpha: 1.0,
-                    },
+                self.project_all_ctx_kv_gemm(
+                    pw,
+                    scratch.d_ctx_hidden,
+                    d_ctx_kv_all,
+                    cur_toks_i32,
                     stream,
                 )?;
-
-                if self.num_layers <= 16 {
-                    let mut k_norm_ptrs = [DevicePtr::null(); 16];
-                    let mut k_cache_ptrs = [DeviceMutPtr::null(); 16];
-                    let mut v_cache_ptrs = [DeviceMutPtr::null(); 16];
-                    for d in 0..self.num_layers {
-                        k_norm_ptrs[d] = self.layers[d].k_norm_w;
-                        k_cache_ptrs[d] = DeviceMutPtr::from_buf(&self.k_caches[d]);
-                        v_cache_ptrs[d] = DeviceMutPtr::from_buf(&self.v_caches[d]);
-                    }
-                    ops_attn::spec_ctx_kv_norm_rope_write(
-                        &OnecatSpecCtxKvWriteDesc {
-                            ctx_kv_all: d_ctx_kv_all.as_ptr(),
-                            k_norm_ptrs: DevicePtr::slice_as_raw_ptrs(
-                                &k_norm_ptrs[..self.num_layers],
-                            ),
-                            k_cache_ptrs: DeviceMutPtr::slice_as_raw_ptrs(
-                                &k_cache_ptrs[..self.num_layers],
-                            ),
-                            v_cache_ptrs: DeviceMutPtr::slice_as_raw_ptrs(
-                                &v_cache_ptrs[..self.num_layers],
-                            ),
-                            cos_sin_cache: self.cos_sin_cache.as_ptr(),
-                            positions: pos_chunk_ptr.as_typed_ptr::<i32>(),
-                            slot_mapping: slot_chunk_ptr.as_typed_ptr::<i32>(),
-                            num_layers: self.num_layers as i32,
-                            num_tokens: cur_toks_i32,
-                            num_kv_heads: self.local_kv_heads,
-                            rms_eps: self.host.rms_eps,
-                        },
-                        stream,
-                    )?;
-                } else {
-                    let k_norm_ptrs: Vec<DevicePtr> =
-                        self.layers.iter().map(|l| l.k_norm_w).collect();
-                    let k_cache_ptrs: Vec<DeviceMutPtr> =
-                        self.k_caches.iter().map(DeviceMutPtr::from_buf).collect();
-                    let v_cache_ptrs: Vec<DeviceMutPtr> =
-                        self.v_caches.iter().map(DeviceMutPtr::from_buf).collect();
-                    ops_attn::spec_ctx_kv_norm_rope_write(
-                        &OnecatSpecCtxKvWriteDesc {
-                            ctx_kv_all: d_ctx_kv_all.as_ptr(),
-                            k_norm_ptrs: DevicePtr::slice_as_raw_ptrs(&k_norm_ptrs),
-                            k_cache_ptrs: DeviceMutPtr::slice_as_raw_ptrs(&k_cache_ptrs),
-                            v_cache_ptrs: DeviceMutPtr::slice_as_raw_ptrs(&v_cache_ptrs),
-                            cos_sin_cache: self.cos_sin_cache.as_ptr(),
-                            positions: pos_chunk_ptr.as_typed_ptr::<i32>(),
-                            slot_mapping: slot_chunk_ptr.as_typed_ptr::<i32>(),
-                            num_layers: self.num_layers as i32,
-                            num_tokens: cur_toks_i32,
-                            num_kv_heads: self.local_kv_heads,
-                            rms_eps: self.host.rms_eps,
-                        },
-                        stream,
-                    )?;
-                }
+                self.write_preprojected_ctx_kv_chunk(
+                    d_ctx_kv_all,
+                    cur_toks_i32,
+                    rope,
+                    slot_chunk_ptr,
+                    stream,
+                )?;
                 tok_off += cur_toks;
                 continue;
             }
@@ -400,8 +302,8 @@ impl DFlash2Shared {
                     v: scratch.d_draft_v.as_ptr(),
                     q_norm_w: ptr::null(),
                     k_norm_w: l.k_norm_w.as_ptr(),
-                    cos_sin_cache: self.cos_sin_cache.as_ptr(),
-                    positions: pos_chunk_ptr.as_typed_ptr::<i32>(),
+                    cos_sin_cache: rope.cos_sin_cache.as_ptr(),
+                    positions: rope.positions.as_typed_ptr::<i32>(),
                     slot_mapping: slot_chunk_ptr.as_typed_ptr::<i32>(),
                     k_cache: self.k_caches[d].as_mut_ptr(),
                     v_cache: self.v_caches[d].as_mut_ptr(),
@@ -619,14 +521,109 @@ impl SharedDFlash2Engine {
         d_workspace: &DeviceBuffer,
         stream: OnecatStream,
     ) -> Result<()> {
-        let scratch = self.ctx_scratch_ref();
-        self.shared.populate_context_kv_with_scratch(
+        self.populate_context_kv_comm(
             sess,
+            None,
+            num_tokens,
+            positions_ptr,
+            slot_mapping_ptr,
+            d_workspace,
+            stream,
+        )
+    }
+
+    /// Populates DFlash2's context KV caches with `tp_comm` support for K-sharded `dflash2.fc`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn populate_context_kv_comm(
+        &self,
+        sess: &Session,
+        comm: Option<&Comm>,
+        num_tokens: i32,
+        positions_ptr: DevicePtr,
+        slot_mapping_ptr: DevicePtr,
+        d_workspace: &DeviceBuffer,
+        stream: OnecatStream,
+    ) -> Result<()> {
+        let scratch = self.ctx_scratch_ref();
+        self.shared.populate_context_kv_with_scratch_comm(
+            sess,
+            comm,
             &scratch,
             num_tokens,
             positions_ptr,
             slot_mapping_ptr,
             d_workspace,
+            stream,
+        )
+    }
+
+    /// Phase-1 token-independent context KV projection (`aux_cat + fc + norm + fused 5L k/v_proj`)
+    /// into `self.d_ctx_kv_all`. Returns `Ok(true)` when pre-projected, `Ok(false)` to fall back.
+    pub fn prepare_ctx_kv_proj_comm(
+        &self,
+        sess: &Session,
+        comm: Option<&Comm>,
+        num_tokens: i32,
+        d_workspace: &DeviceBuffer,
+        stream: OnecatStream,
+    ) -> Result<bool> {
+        if num_tokens <= 0 {
+            return Ok(false);
+        }
+        let n = num_tokens as usize;
+        if n > self.ctx_chunk_cap
+            || self.d_aux_taps.len() != self.shared.target_layer_ids.len()
+            || !self
+                .shared
+                .can_use_fused_all_ctx_kv(n, true, !self.d_ctx_kv_all.is_empty())
+        {
+            return Ok(false);
+        }
+        let Some(ref pw) = self.shared.m8_all_ctx_kv else {
+            return Ok(false);
+        };
+        let scratch = self.ctx_scratch_ref();
+        self.shared.project_aux_to_ctx_hidden(
+            sess,
+            comm,
+            &scratch,
+            n,
+            0,
+            DeviceMutPtr::from_buf(d_workspace),
+            d_workspace.len(),
+            stream,
+        )?;
+        self.shared.project_all_ctx_kv_gemm(
+            pw,
+            &self.d_ctx_hidden,
+            &self.d_ctx_kv_all,
+            num_tokens,
+            stream,
+        )?;
+        Ok(true)
+    }
+
+    /// Phase-2 single-launch fused 5-layer K-Norm + NeoX RoPE + quantized KV cache write consuming
+    /// `self.d_ctx_kv_all` pre-projected by `prepare_ctx_kv_proj_comm`.
+    pub fn commit_preprojected_ctx_kv(
+        &self,
+        num_tokens: i32,
+        positions_ptr: DevicePtr,
+        slot_mapping_ptr: DevicePtr,
+        stream: OnecatStream,
+    ) -> Result<()> {
+        if num_tokens <= 0 {
+            return Ok(());
+        }
+        let rope =
+            self.shared
+                .rope
+                .fill_step(positions_ptr, num_tokens, &self.d_ctx_rope_rows, stream)?;
+        self.shared.write_preprojected_ctx_kv_chunk(
+            &self.d_ctx_kv_all,
+            num_tokens,
+            rope,
+            slot_mapping_ptr,
             stream,
         )
     }

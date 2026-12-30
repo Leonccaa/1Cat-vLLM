@@ -4,7 +4,7 @@
 
 use std::fmt::Write;
 
-use onecat_engine::{L2StateMetrics, SchedulerMetricsSnapshot, SpecTelemetryStats};
+use onecat_engine::{L2StateMetrics, MfuCounters, SchedulerMetricsSnapshot, SpecTelemetryStats};
 use serde_json::{Value, json};
 
 /// Builds the `/v1/1cat/status` `prefix_cache.l2_state` JSON payload when Premix L2 state tiering is active.
@@ -52,6 +52,26 @@ pub(super) fn append_prefix_state_l2_telemetry(
          # TYPE onecat_prefix_state_l2_evictions_total counter\n\
          onecat_prefix_state_l2_evictions_total{{model=\"{escaped}\"}} {}\n",
         m.capacity, m.used, m.demotes, m.zero_copy_demotes, m.promotes, m.evictions,
+    );
+}
+
+/// Appends the V1-compatible MFU counter family (Issue #2315) when analytic per-GPU estimation
+/// is enabled (`ONECAT_MFU_METRICS`). Absent entirely when disabled (the #1532
+/// registration-gating lesson): neither the families nor their names are exported.
+pub(super) fn append_mfu_telemetry(out: &mut String, escaped: &str, mfu: Option<&MfuCounters>) {
+    let Some(m) = mfu else { return };
+    let _ = write!(
+        out,
+        "# HELP vllm:estimated_flops_per_gpu_total Estimated number of floating point operations per GPU (for Model Flops Utilization calculations). Analytic estimate; rate(...[1m]) / 1e12 = TFLOPS per GPU.\n\
+         # TYPE vllm:estimated_flops_per_gpu_total counter\n\
+         vllm:estimated_flops_per_gpu_total{{model_name=\"{escaped}\"}} {}\n\
+         # HELP vllm:estimated_read_bytes_per_gpu_total Estimated number of bytes read from memory per GPU (for Model Flops Utilization calculations). (rate(read[1m]) + rate(write[1m])) / 1e9 = GB/s per GPU.\n\
+         # TYPE vllm:estimated_read_bytes_per_gpu_total counter\n\
+         vllm:estimated_read_bytes_per_gpu_total{{model_name=\"{escaped}\"}} {}\n\
+         # HELP vllm:estimated_write_bytes_per_gpu_total Estimated number of bytes written to memory per GPU (for Model Flops Utilization calculations).\n\
+         # TYPE vllm:estimated_write_bytes_per_gpu_total counter\n\
+         vllm:estimated_write_bytes_per_gpu_total{{model_name=\"{escaped}\"}} {}\n",
+        m.flops, m.read_bytes, m.write_bytes,
     );
 }
 

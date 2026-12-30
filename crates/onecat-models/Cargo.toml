@@ -14,3 +14,6 @@ onecat-ops.workspace = true
 onecat-plan.workspace = true
 onecat-weights.workspace = true
 onecat-vision = { path = "../onecat-vision" }
+
+[dev-dependencies]
+onecat-plan = { workspace = true, features = ["test-support"] }

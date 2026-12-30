@@ -50,7 +50,7 @@ impl PleTable {
         row_offs: &mut Vec<usize>,
         h_buf: &mut [u16],
         warming_up: bool,
-    ) {
+    ) -> Result<()> {
         let left = token_ids.len() - ready;
         if left * 16 > row_offs.len() {
             row_offs.resize(left * 16, 0);
@@ -69,12 +69,12 @@ impl PleTable {
                 after(s, tok, ctx);
             }
         }
-        let (table, lut) = (self.mmap.as_slice(), &self.fp8_lut);
+        let table = self.mmap.as_slice();
         let h_buf = &mut h_buf[ready * 16 * self.row_dim..];
         if decodes_in_parallel(&self.mmap, left, warming_up) {
-            decode_ple_rows_parallel(table, row_offs, self.row_dim, lut, h_buf, left);
+            decode_ple_rows_parallel(table, row_offs, self.row_dim, &self.decoder, h_buf)
         } else {
-            decode_ple_rows_serial(table, row_offs, self.row_dim, lut, h_buf);
+            decode_ple_rows_serial(table, row_offs, self.row_dim, &self.decoder, h_buf)
         }
     }
 }
@@ -127,7 +127,7 @@ impl PleShared {
                 &mut scratch.row_offs,
                 h_buf,
                 ple_yield.is_active(),
-            );
+            )?;
             slot_idx
         };
         scratch.submit_ple_h2d(
@@ -175,7 +175,7 @@ impl PleShared {
             &mut scratch.row_offs,
             h_buf,
             ple_yield.is_active(),
-        );
+        )?;
         scratch.ahead = Some(AheadRows {
             ctx,
             tokens: next.to_vec(),

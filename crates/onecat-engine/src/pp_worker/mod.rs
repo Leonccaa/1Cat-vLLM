@@ -8,10 +8,15 @@
 
 mod adaptive_verify;
 mod block_table_sync;
+mod cluster_boot;
 mod coordinator;
 mod dspark;
 mod frame_maintenance;
+mod ib_gate;
 mod ib_ring;
+mod looped_pp_async;
+mod looped_pp_exec;
+mod looped_pp_step;
 pub(crate) mod pd_ctrl;
 mod pd_xfer;
 mod pipeline;
@@ -19,11 +24,17 @@ mod pipeline;
 mod pipeline_tests;
 mod prefill_pipe;
 mod radix_sync;
+pub(crate) mod round_prices;
 mod stage_cmd_bus;
+mod stage_dispatch;
+mod stage_lockstep;
 mod stage_sparse_state;
+mod stage_spec_access;
 mod stage_step;
+mod stage_step_io;
 mod stage_step_pack;
 mod stage_step_spec;
+mod stage_transport;
 mod stage_worker;
 mod stage_worker_init;
 mod wire;
@@ -31,13 +42,31 @@ mod wire_codec;
 mod wire_ext;
 
 use std::sync::atomic::{AtomicBool, Ordering};
+
+/// Flush stdout/stderr after writing a synchronous stderr marker, then `_exit(code)`.
+/// `_exit` skips Rust/C atexit and static destructors: CUDA context / NCCL destroy may
+/// deadlock when a peer is already gone. The OS reclaims all VRAM and fds.
+pub(crate) fn fail_fast_exit(code: i32, reason: &str) -> ! {
+    use std::io::Write;
+    let ts = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    eprintln!(
+        "[{ts}] onecat FAIL-FAST pid={} code={code} reason={reason}",
+        std::process::id()
+    );
+    let _ = std::io::stdout().flush();
+    let _ = std::io::stderr().flush();
+    onecat_ops::host::exit_without_handlers(code)
+}
 use std::sync::{Arc, mpsc as std_mpsc};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail};
 use onecat_ops::host::{CpuDmaLatencyGuard, set_tcp_busy_poll};
-use onecat_ops::{ONECAT_NCCL_ID_BYTES, probe_all_devices, verify_abi_version};
+use onecat_ops::{ONECAT_NCCL_ID_BYTES, verify_abi_version};
 use onecat_plan::{EngineConfig, ModelConfig, SM70ExecutionPlan};
 use tracing::{error, info, warn};
 
@@ -51,8 +80,10 @@ use crate::engine::teardown_watchdog::TeardownWatchdog;
 use self::block_table_sync::SlotBlockTableSync;
 use self::stage_worker::LocalPpStagePool;
 use self::wire::{
-    PpWireFrame, REPLY_STATUS_ERR, TAG_CLUSTER_READY, TAG_HELLO, TAG_NCCL_INIT, TAG_SHUTDOWN,
-    TAG_STAGE_READY, TAG_STEP, TAG_TOKENS, WireWriter, connect_with_retry, read_frame, write_frame,
+    PpWireFrame, REPLY_STATUS_ERR, STEP_LOOP_OP_FLUSH_B, STEP_LOOP_OP_INTERLEAVE,
+    STEP_LOOP_OP_MASK, STEP_LOOP_OP_PASS_A_ONLY, TAG_CLUSTER_READY, TAG_HELLO, TAG_NCCL_INIT,
+    TAG_SHUTDOWN, TAG_STAGE_READY, TAG_STEP, TAG_TOKENS, WireWriter, connect_with_retry,
+    read_frame, write_frame,
 };
 
 // ============================================================================
@@ -85,7 +116,7 @@ pub fn run_pp_worker_with_scheduler_config(
         .ok_or_else(|| anyhow::anyhow!("--pp-master <ip:port> is required for PP worker"))?;
 
     let abi = verify_abi_version()?;
-    let hw_infos = probe_all_devices()?;
+    let hw_infos = SM70ExecutionPlan::probe_devices(&config)?;
     let model_cfg = ModelConfig::from_engine_config(&config)?;
     let plan = SM70ExecutionPlan::resolve_with_scheduler_config(
         &config,
@@ -105,28 +136,44 @@ pub fn run_pp_worker_with_scheduler_config(
         "booting multi-node PP worker"
     );
 
-    let mut master = connect_with_retry(master_str, Duration::from_secs(120))?;
+    let mut master = connect_with_retry(master_str, Duration::from_secs(240))?;
     let _ = master.set_nodelay(true);
 
-    let mut hello = WireWriter::with_capacity(12);
+    let (recv_gate_listener, gate_port) = if !model_cfg.family.uses_looped_pp() {
+        let is_ipv6 = master.local_addr().is_ok_and(|a| a.is_ipv6());
+        let (lis, port) = ib_gate::bind_recv_gate_listener(is_ipv6)?;
+        (Some(lis), port)
+    } else {
+        (None, 0)
+    };
+    let mut hello = WireWriter::with_capacity(16);
     hello.u32(config.pp_stage as u32);
     hello.u32(config.tp_size as u32);
     hello.u32(config.pp_size as u32);
+    hello.u32(u32::from(gate_port));
     write_frame(&mut master, TAG_HELLO, &hello.buf)?;
 
-    let num_links = config.pp_size - 1;
+    let num_links = model_cfg.family.pp_link_count(config.pp_size);
     let expected_bytes = num_links * ONECAT_NCCL_ID_BYTES;
     let (tag, uid_payload) = read_frame(&mut master)?;
-    if tag != TAG_NCCL_INIT || uid_payload.len() != expected_bytes {
+    if tag != TAG_NCCL_INIT || uid_payload.len() < expected_bytes {
         bail!(
-            "expected TAG_NCCL_INIT ({expected_bytes} bytes for {num_links} PP links), got tag={tag} len={}",
+            "expected TAG_NCCL_INIT (>={expected_bytes} bytes for {num_links} PP links), got tag={tag} len={}",
             uid_payload.len()
         );
     }
-    let link_uids: Vec<[u8; ONECAT_NCCL_ID_BYTES]> =
-        uid_payload.as_chunks::<ONECAT_NCCL_ID_BYTES>().0.to_vec();
+    let link_uids: Vec<[u8; ONECAT_NCCL_ID_BYTES]> = uid_payload[..expected_bytes]
+        .as_chunks::<ONECAT_NCCL_ID_BYTES>()
+        .0
+        .to_vec();
+    let next_stage_addr = ib_gate::decode_gate_addr(&uid_payload[expected_bytes..])?;
+    let gate_init = ib_gate::PpGateInit {
+        recv_listener: recv_gate_listener,
+        next_stage_addr,
+    };
 
-    let mut pool = LocalPpStagePool::start(&config, &model_cfg, &plan, &link_uids, t_boot)?;
+    let mut pool =
+        LocalPpStagePool::start(&config, &model_cfg, &plan, &link_uids, gate_init, t_boot)?;
     write_frame(&mut master, TAG_STAGE_READY, &pool.report.encode())?;
 
     let (ctag, _cpayload) = read_frame(&mut master)?;
@@ -183,16 +230,16 @@ pub fn run_pp_worker_with_scheduler_config(
         None
     };
     let master_wake = master.try_clone().ok();
-    let (pending_tx, pending_rx) = std_mpsc::channel::<u32>();
+    let (pending_tx, pending_rx) = std_mpsc::channel::<Option<u32>>();
     let worker_failed = Arc::new(AtomicBool::new(false));
     let failed_c = Arc::clone(&worker_failed);
     let reply_handle = std::thread::Builder::new()
         .name(format!("onecat-pp{pp_stage}-reply"))
         .spawn(move || {
-            while let Ok(mb_id) = pending_rx.recv() {
+            while let Ok(mb_opt) = pending_rx.recv() {
                 match collector.collect_next() {
                     Ok(reply) => {
-                        if let Some(ref mut sock) = master_tx
+                        if let (Some(sock), Some(mb_id)) = (master_tx.as_mut(), mb_opt)
                             && let Err(e) =
                                 write_frame(sock, TAG_TOKENS, &reply.encode_tagged(mb_id))
                         {
@@ -238,6 +285,7 @@ pub fn run_pp_worker_with_scheduler_config(
     let mut reader_aborted = false;
     let mut loop_err: Option<anyhow::Error> = None;
     let mut bt_rx_sync = SlotBlockTableSync::default();
+    let mut stashed_mb_id: Option<u32> = None;
     let block_size = plan.block_size.max(1);
     loop {
         if worker_failed.load(Ordering::Acquire) {
@@ -263,10 +311,24 @@ pub fn run_pp_worker_with_scheduler_config(
                 },
             ) {
                 Ok(decoded) => {
+                    let loop_op = decoded.mode & STEP_LOOP_OP_MASK;
                     let frame = Arc::new(decoded);
                     match pool.submit_local_step(frame) {
                         Ok(mb_id) => {
-                            if pending_tx.send(mb_id).is_err() {
+                            let reply_mb = if is_last_stage {
+                                match loop_op {
+                                    STEP_LOOP_OP_PASS_A_ONLY => {
+                                        stashed_mb_id = Some(mb_id);
+                                        None
+                                    }
+                                    STEP_LOOP_OP_INTERLEAVE => stashed_mb_id.replace(mb_id),
+                                    STEP_LOOP_OP_FLUSH_B => stashed_mb_id.take(),
+                                    _ => Some(mb_id),
+                                }
+                            } else {
+                                Some(mb_id)
+                            };
+                            if pending_tx.send(reply_mb).is_err() {
                                 reader_aborted = true;
                                 break;
                             }

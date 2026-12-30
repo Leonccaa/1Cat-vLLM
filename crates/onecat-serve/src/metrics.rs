@@ -53,6 +53,7 @@ pub struct ServeMetrics {
     req_decode_time_count: AtomicU64,
     req_summary_count: AtomicU64,
     recent_prefixes: Mutex<VecDeque<u64>>,
+    pub realtime: crate::realtime_types::RealtimeMetrics,
 }
 
 impl Default for ServeMetrics {
@@ -94,6 +95,7 @@ impl ServeMetrics {
             req_decode_time_count: AtomicU64::new(0),
             req_summary_count: AtomicU64::new(0),
             recent_prefixes: Mutex::new(VecDeque::with_capacity(256)),
+            realtime: crate::realtime_types::RealtimeMetrics::default(),
         }
     }
 
@@ -601,6 +603,7 @@ pub fn render_prometheus_with_serve(
         &escaped,
         &stats.prefix_state_l2,
     );
+    super::metrics_spec::append_mfu_telemetry(&mut out, &escaped, stats.mfu.as_ref());
 
     if let Some(m) = serve {
         let ttft_cnt = m.ttft_count.load(Ordering::Relaxed);

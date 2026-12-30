@@ -38,6 +38,7 @@ pub struct Mistral5PackOptions {
     pub dedup_replicated: bool,
     pub shard_embed_tokens: bool,
     pub skip_embedded_mtp: bool,
+    pub fuse_gdp_wqkv: bool,
     pub gdp_heads_major: bool,
     pub checksum: bool,
     pub skip_verify: bool,
@@ -51,6 +52,7 @@ impl Default for Mistral5PackOptions {
             dedup_replicated: true,
             shard_embed_tokens: false,
             skip_embedded_mtp: false,
+            fuse_gdp_wqkv: true,
             gdp_heads_major: true,
             checksum: false,
             skip_verify: false,
@@ -254,7 +256,7 @@ pub fn pack_mistral5_to_onecw(
     info!(
         model = %model_dir.display(), arch = %spec.arch, tp, layers = spec.num_layers,
         experts = spec.num_experts, expert_quant = expert_quant.as_str(), pack_embedded_mtp,
-        mtp_layers, has_dflash2 = false, shard_embed,
+        mtp_layers, has_dflash2 = false, shard_embed, fuse_gdp_wqkv = opts.fuse_gdp_wqkv,
         dedup_replicated = opts.dedup_replicated && tp > 1, workers = packer_threads(),
         "packing Mistral 5 (NemoChonk) to .1cw in parallel pure Rust"
     );
@@ -376,6 +378,7 @@ pub fn pack_mistral5_to_onecw(
         "model_arch": spec.arch, "tp_size": tp, "pp_size": 1,
         "dedup_replicated": opts.dedup_replicated && tp > 1,
         "shard_embed_tokens": shard_embed, "lm_head_sharded": shard_lm_head && tp > 1,
+        "fuse_gdp_wqkv": opts.fuse_gdp_wqkv,
         "expert_quant": expert_quant.as_str(), "has_mtp": pack_embedded_mtp,
         "has_dflash2": has_dflash2, "has_vision": vision_plan.has_vision(),
         "vision_layers": vision_plan.num_layers,

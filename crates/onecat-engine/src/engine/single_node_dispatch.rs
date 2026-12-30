@@ -136,6 +136,7 @@ pub(super) fn plan_lookahead(
     Some(LookaheadPlan { bucket })
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(super) fn commit_standard_step<T: TokenizerDecode + ?Sized>(
     scheduler: &mut ContinuousScheduler,
     scheduled: &ScheduledStep,
@@ -148,6 +149,7 @@ pub(super) fn commit_standard_step<T: TokenizerDecode + ?Sized>(
         &mut LoopMetrics,
     ),
     step_s: f64,
+    mfu: &super::mfu::MfuShared,
 ) {
     let (pending_emissions, seq_generated, metrics) = state;
     let commit_stats = if scheduled.needs_sync_detok() {
@@ -190,6 +192,7 @@ pub(super) fn commit_standard_step<T: TokenizerDecode + ?Sized>(
     };
     metrics.total_prompt_tokens += commit_stats.prefill_tokens as u64;
     metrics.total_completion_tokens += commit_stats.decode_tokens as u64;
+    super::mfu::record_standard_step(mfu, &scheduled.input, &scheduled.seqs);
     if commit_stats.prefill_tokens == 0 && commit_stats.decode_tokens > 0 {
         let wall_us = (step_s.max(0.0) * 1_000_000.0).round() as u64;
         metrics.spec.record_regular_decode_step(
@@ -281,7 +284,12 @@ pub(super) fn recv_rank0_tokens_with_adoption(
     }
 }
 
-fn pick_bucket(buckets: &[usize], num_seqs: i32, kv_len: i32, max_kv: i32) -> Option<usize> {
+pub(super) fn pick_bucket(
+    buckets: &[usize],
+    num_seqs: i32,
+    kv_len: i32,
+    max_kv: i32,
+) -> Option<usize> {
     (kv_len <= max_kv).then(|| {
         buckets
             .iter()

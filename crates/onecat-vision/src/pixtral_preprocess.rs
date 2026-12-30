@@ -5,7 +5,7 @@
 
 use anyhow::{Result, bail};
 
-use crate::preprocess::RgbImage;
+use crate::preprocess::{RgbImage, angle_table};
 
 /// Canonical Mistral 5 Tekken multimodal special token IDs (`tekken.json` v15).
 pub const PIXTRAL_DEFAULT_IMAGE_TOKEN_ID: i32 = 10;
@@ -160,20 +160,24 @@ pub fn build_pixtral_rope_2d(
     let total_patches: usize = grids_hw.iter().map(|&(h, w)| h * w).sum();
     let mut cos = Vec::with_capacity(total_patches * half_dim);
     let mut sin = Vec::with_capacity(total_patches * half_dim);
+    // Every row and column index gives the same angles wherever it occurs.
+    let every_other =
+        |from: usize| -> Vec<f64> { inv_freqs.iter().skip(from).step_by(2).copied().collect() };
+    let rows = angle_table(
+        grids_hw.iter().map(|g| g.0).max().unwrap_or(0),
+        &every_other(0),
+    );
+    let cols = angle_table(
+        grids_hw.iter().map(|g| g.1).max().unwrap_or(0),
+        &every_other(1),
+    );
     for &(gh, gw) in grids_hw {
         for r in 0..gh {
-            let rf = r as f64;
             for c in 0..gw {
-                let cf = c as f64;
-                for j in 0..quarter {
-                    let ang = rf * inv_freqs[2 * j];
-                    cos.push(ang.cos() as f32);
-                    sin.push(ang.sin() as f32);
-                }
-                for j in 0..quarter {
-                    let ang = cf * inv_freqs[2 * j + 1];
-                    cos.push(ang.cos() as f32);
-                    sin.push(ang.sin() as f32);
+                for ((cos_at, sin_at), i) in [(&rows, r), (&cols, c)] {
+                    let at = i * quarter..(i + 1) * quarter;
+                    cos.extend_from_slice(&cos_at[at.clone()]);
+                    sin.extend_from_slice(&sin_at[at]);
                 }
             }
         }

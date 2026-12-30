@@ -9,6 +9,8 @@
 
 pub mod arch;
 pub mod audio;
+pub mod audio_tower;
+mod audio_tower_load;
 pub mod deepseek_vit;
 pub mod gemma4_vit;
 pub mod inkling2_vit;
@@ -23,7 +25,10 @@ pub mod preprocess;
 mod preprocess_decode;
 mod preprocess_video;
 pub mod tower;
+mod tower_split;
 mod tower_types;
+mod whisper_decoder;
+mod whisper_decoder_load;
 
 #[cfg(test)]
 mod sdpa_select_tests;
@@ -45,7 +50,7 @@ pub use inkling2_vit::{
 pub use load::{
     DEFAULT_IMAGE_TOKEN_ID, DEFAULT_MAX_PIXELS, DEFAULT_MIN_PIXELS, DEFAULT_VISION_END_TOKEN_ID,
     DEFAULT_VISION_START_TOKEN_ID, VisionModelMetadata, VisionPosEmbed, has_vision_weights,
-    interpolate_pos_embed_fp16,
+    interpolate_pos_embed_fp16, interpolate_pos_embed_rows_fp16,
 };
 pub use mrope::{build_mrope_3d_positions, default_mrope_section, resolve_mrope_config};
 pub use pixtral_vit::{
@@ -58,11 +63,11 @@ pub use pixtral_vit::{
 };
 pub use preprocess::{
     MAX_IMAGE_DIM, MAX_IMAGE_PIXELS, MediaStepItem, PreparedVisionBatch, PreprocessConfig,
-    ResizedGrid, RgbImage, Rope2DTables, build_rope_2d_tables, decode_base64_data_url,
-    decode_image_bytes, decode_image_data_url, decode_ppm, decode_raw_rgb, fnv1a_64_bytes,
-    fnv1a_64_image, pack_rgb_patches, pack_rgb_video_slice, prepare_media_step_batch,
-    prepare_step_vision_batch, prepare_video_batch, prepare_vision_batch, resize_rgb_bilinear,
-    smart_resize_grid,
+    ResizedGrid, RgbImage, Rope2DTables, Transparency, build_rope_2d_tables,
+    decode_base64_data_url, decode_image_bytes, decode_image_data_url, decode_ppm, decode_raw_rgb,
+    fnv1a_64_bytes, fnv1a_64_image, pack_rgb_patches, pack_rgb_video_slice,
+    prepare_media_step_batch, prepare_step_vision_batch, prepare_video_batch, prepare_vision_batch,
+    resize_rgb_bilinear, smart_resize_grid,
 };
 pub use tower::{
     VisionBlockWeights, VisionLayerNormWeights, VisionLinear, VisionMlpWeights, VisionTower,
@@ -70,3 +75,7 @@ pub use tower::{
 };
 pub mod h3_image;
 pub mod h3_video;
+
+pub use audio_tower::{AudioTower, MIN_WHISPER_MEL_FRAMES};
+pub use audio_tower_load::AudioTowerConfig;
+pub use whisper_decoder::WhisperTranscription;

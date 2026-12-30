@@ -14,11 +14,13 @@
 use std::collections::HashMap;
 use std::ops::Range;
 
-use anyhow::Result;
 use onecat_models::DraftTopKDist;
 
 use crate::request::{MAX_TOP_LOGPROBS, SamplingParams, TokenLogprobInfo};
 
+use super::fp16_scan::{
+    best_word, f16_bits_to_f32, fp16_finite_key, fp16_lower_bound_key, key_to_f16_f32, words_from,
+};
 use super::spec::SpecRejectionOutput;
 use super::{SEED_STEP_MIX, SPARSE_TOPK_K, SPARSE_TOPK_PACK_STRIDE};
 
@@ -44,33 +46,6 @@ fn better_cand(va: f32, ia: i32, vb: f32, ib: i32) -> bool {
     (va > vb) || (va == vb && ia < ib)
 }
 
-/// Exact IEEE-754 binary16 -> binary32 decode (handles normals, subnormals, zero, inf, NaN).
-#[inline]
-pub(super) fn f16_bits_to_f32(bits: u16) -> f32 {
-    let sign = ((bits & 0x8000) as u32) << 16;
-    let exp = (bits >> 10) & 0x1F;
-    let mant = (bits & 0x03FF) as u32;
-    let f32_bits = if exp == 0 {
-        if mant == 0 {
-            sign
-        } else {
-            let mut m = mant;
-            let mut e: i32 = -14;
-            while (m & 0x0400) == 0 {
-                m <<= 1;
-                e -= 1;
-            }
-            m &= 0x03FF;
-            sign | (((e + 127) as u32) << 23) | (m << 13)
-        }
-    } else if exp == 31 {
-        sign | 0x7F80_0000 | (mant << 13)
-    } else {
-        sign | (((exp as u32) + 112) << 23) | (mant << 13)
-    };
-    f32::from_bits(f32_bits)
-}
-
 pub(super) struct TargetRowDist {
     pub ids: Vec<i32>,
     pub probs: Vec<f32>,
@@ -80,8 +55,19 @@ pub(super) struct TargetRowDist {
     pub top_logprobs: Vec<(i32, f32)>,
 }
 
+/// The least score that a word may be drawn with if the best word of its row has the score `best`, a
+/// little lower for the rounding of the exact rule. `-inf` without a `min_p`.
+pub(super) fn least_score(best: f32, p: &SamplingParams) -> f32 {
+    if p.min_p > 0.0 {
+        best + p.temperature * p.min_p.ln() - (1e-3 * p.temperature.max(1.0) + 1e-4)
+    } else {
+        f32::NEG_INFINITY
+    }
+}
+
 /// Merges `num_shards` packed Top-64 shard slices for one certified covered row and computes
 /// the exact filtered target distribution `p(v)` matching `rejection_sampler.cu::compute_filtered_probs_t0`.
+/// Words that cannot be drawn are not merged; with `min_p` all of the lists' words may be.
 pub(super) fn target_dist_from_shortlist(
     packed: &[f32],
     num_shards: usize,
@@ -115,11 +101,18 @@ pub(super) fn target_dist_from_shortlist(
         (f32::NEG_INFINITY, false)
     };
 
-    let mut s_val = [f32::NEG_INFINITY; SPARSE_TOPK_K];
-    let mut s_id = [-1i32; SPARSE_TOPK_K];
+    let warm = p.temperature > 0.0 && p.temperature.recip().is_finite();
+    let most = match p.top_k {
+        _ if !warm => 1,
+        1.. => (p.top_k as usize).min(k),
+        _ if p.min_p > 0.0 => n_shards * k,
+        _ => k,
+    };
+    let told = want_top_lp.min(k);
+    let mut least = f32::NEG_INFINITY;
+    let (mut s_val, mut s_id) = (Vec::with_capacity(16), Vec::with_capacity(16));
     let mut cursors = [0usize; 16];
-    let mut n_valid = 0usize;
-    for slot in 0..k {
+    for slot in 0..most.max(told) {
         let mut best: Option<(usize, f32, i32)> = None;
         for (r, cur) in cursors.iter().enumerate().take(n_shards) {
             if *cur >= k {
@@ -138,20 +131,18 @@ pub(super) fn target_dist_from_shortlist(
         let Some((r, v, id)) = best else {
             break;
         };
-        s_val[slot] = v;
-        s_id[slot] = id;
+        if slot == 0 && warm {
+            least = least_score(v, p);
+        }
+        if v < least && slot >= told {
+            break;
+        }
+        s_val.push(v);
+        s_id.push(id);
         cursors[r] += 1;
-        n_valid += 1;
     }
 
-    filter_sorted_candidates(
-        &s_val[..n_valid],
-        &s_id[..n_valid],
-        global_lse,
-        has_lse,
-        p,
-        want_top_lp,
-    )
+    filter_sorted_candidates(&s_val, &s_id, global_lse, has_lse, p, want_top_lp)
 }
 
 fn filter_sorted_candidates(
@@ -282,48 +273,6 @@ fn filter_sorted_candidates(
     }
 }
 
-#[inline]
-fn fp16_finite_key(bits: u16) -> i16 {
-    if (bits & 0x7C00) == 0x7C00 {
-        i16::MIN
-    } else if (bits & 0x8000) != 0 {
-        -((bits & 0x7FFF) as i16)
-    } else {
-        bits as i16
-    }
-}
-
-#[inline]
-fn key_to_f16_f32(key: i16) -> f32 {
-    let bits = if key < 0 {
-        0x8000u16 | ((-key) as u16)
-    } else {
-        key as u16
-    };
-    f16_bits_to_f32(bits)
-}
-
-#[inline]
-fn fp16_lower_bound_key(cut_f32: f32) -> i16 {
-    if !cut_f32.is_finite() {
-        return if cut_f32.is_sign_positive() {
-            31744
-        } else {
-            -31743
-        };
-    }
-    let (mut lo, mut hi) = (-31743i32, 31744i32);
-    while lo < hi {
-        let mid = lo + ((hi - lo) >> 1);
-        if key_to_f16_f32(mid as i16) < cut_f32 {
-            lo = mid + 1;
-        } else {
-            hi = mid;
-        }
-    }
-    (lo - 1).clamp(-31743, 31744) as i16
-}
-
 fn top_logprobs_from_fp16(
     logits_f16: &[u16],
     take_lp: usize,
@@ -373,15 +322,7 @@ pub(super) fn target_dist_from_full_vocab_fp16(
     want_logprobs: bool,
     want_top_lp: usize,
 ) -> TargetRowDist {
-    let mut max_key = i16::MIN;
-    let mut best_id = 0i32;
-    for (i, &bits) in logits_f16.iter().enumerate() {
-        let key = fp16_finite_key(bits);
-        if key > max_key {
-            max_key = key;
-            best_id = i as i32;
-        }
-    }
+    let (max_key, best_id) = best_word(logits_f16);
     if max_key == i16::MIN {
         return filter_sorted_candidates(&[], &[], f32::NEG_INFINITY, false, p, want_top_lp);
     }
@@ -440,39 +381,31 @@ pub(super) fn target_dist_from_full_vocab_fp16(
         -31743
     };
 
-    // Fast path: `min_p`-only / full-softmax (`top_k <= 0`, `top_p >= 1.0`): 1 integer-key scan.
-    if p.top_k <= 0 && (p.top_p <= 0.0 || p.top_p >= 1.0) {
-        let scan_key = if need_global_lse {
-            min_p_key.min(lse_cut_key)
-        } else {
-            min_p_key
-        };
+    // Fast path: full softmax (`top_k <= 0`, `top_p >= 1.0`, no `min_p`): 1 integer-key scan, words in
+    // their own order. With `min_p` the few that are left go in the order of a list's, so a seed draws
+    // the same word whether the row was read whole or not.
+    if p.top_k <= 0 && p.min_p <= 0.0 && (p.top_p <= 0.0 || p.top_p >= 1.0) {
         let (mut ids, mut probs, mut vals) = (
             Vec::with_capacity(256),
             Vec::with_capacity(256),
             Vec::with_capacity(256),
         );
         let (mut filt_sum, mut sum_all) = (0.0f64, 0.0f64);
-        for (i, &bits) in logits_f16.iter().enumerate() {
-            let key = fp16_finite_key(bits);
-            if key < scan_key {
-                continue;
-            }
+        words_from(logits_f16, min_p_key, |id, key, bits| {
             let v = f16_bits_to_f32(bits);
             let w_f64 = (((v - max_v) * inv_t) as f64).exp();
             if need_global_lse && key >= lse_cut_key {
                 sum_all += w_f64;
             }
-            let id = i as i32;
             let w = w_f64 as f32;
-            if key < min_p_key || (p.min_p > 0.0 && id != best_id && w < p.min_p) || w <= 0.0 {
-                continue;
+            if w <= 0.0 {
+                return;
             }
             ids.push(id);
             probs.push(w);
             vals.push(v);
             filt_sum += w as f64;
-        }
+        });
         let inv_filt = 1.0 / filt_sum.max(1e-38);
         for pr in &mut probs {
             *pr = ((*pr as f64) * inv_filt) as f32;
@@ -536,18 +469,13 @@ pub(super) fn target_dist_from_full_vocab_fp16(
             f32::NEG_INFINITY
         };
         let mut cands = Vec::with_capacity(512);
-        for (i, &bits) in logits_f16.iter().enumerate() {
-            let key = fp16_finite_key(bits);
-            if key < min_p_key {
-                continue;
-            }
+        words_from(logits_f16, min_p_key, |id, _, bits| {
             let v = f16_bits_to_f32(bits);
-            let id = i as i32;
             if p.min_p > 0.0 && id != best_id && ((v - max_v) * inv_t).exp() < p.min_p {
-                continue;
+                return;
             }
             cands.push((v, id));
-        }
+        });
         if p.top_k > 0 && (p.top_k as usize) < cands.len() {
             let k = p.top_k as usize;
             cands.select_nth_unstable_by(k, cmp_desc);
@@ -706,6 +634,16 @@ pub(super) fn draft_q_slice(
     )
 }
 
+/// The verdict on a round's drafts, or the rows it cannot go on without: the lists leave them open and
+/// their logits were not there.
+#[derive(Debug)]
+pub(super) enum Verdict {
+    Drawn(SpecRejectionOutput),
+    Needs(Vec<usize>),
+}
+
+/// Draws the verdict from the lists `packed_host` and, for the rows in `full_rows` or without lists,
+/// from the logits in `uncovered_f16`. A row behind a refused draft is never read.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn eval_leviathan_batch(
     packed_host: &[f32],
@@ -720,21 +658,23 @@ pub(super) fn eval_leviathan_batch(
     vk: usize,
     want_logprobs: bool,
     max_top_lp: usize,
-) -> Result<SpecRejectionOutput> {
+) -> Verdict {
     let total_rows = n_seqs * vk;
     let k = vk.saturating_sub(1);
     let mut counts = vec![1i32; n_seqs];
     let mut out_tokens = vec![0i32; total_rows];
     let mut lp_out = want_logprobs.then(|| vec![None; total_rows]);
+    let mut needs = Vec::new();
     for s in 0..n_seqs {
         let sp = &sampling[s];
         let top_lp_n = sp.top_logprobs.min(max_top_lp);
         for j in 0..vk {
             let row = s * vk + j;
             let target = if packed_host.is_empty() || is_row_uncovered(full_rows, row) {
-                let row_f16 = uncovered_f16
-                    .get(&row)
-                    .ok_or_else(|| anyhow::anyhow!("missing uncovered logits row {row}"))?;
+                let Some(row_f16) = uncovered_f16.get(&row) else {
+                    needs.push(row);
+                    break;
+                };
                 target_dist_from_full_vocab_fp16(row_f16, sp, sp.logprobs, top_lp_n)
             } else {
                 target_dist_from_shortlist(packed_host, num_shards, total_rows, row, sp, top_lp_n)
@@ -762,7 +702,11 @@ pub(super) fn eval_leviathan_batch(
             }
         }
     }
-    Ok((counts, out_tokens, lp_out))
+    if needs.is_empty() {
+        Verdict::Drawn((counts, out_tokens, lp_out))
+    } else {
+        Verdict::Needs(needs)
+    }
 }
 
 #[cfg(test)]

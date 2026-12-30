@@ -167,7 +167,7 @@ OnecatStatus onecat_vram_alloc(OnecatSession sess, size_t nbytes,
 }
 
 void onecat_vram_free(OnecatSession sess, void* ptr) {
-  if (!ptr) {
+  if (!ptr || onecat::detail::free_paged_vram(ptr)) {
     return;
   }
   onecat::detail::ScopedDevice sd(onecat::detail::unwrap_device(sess));

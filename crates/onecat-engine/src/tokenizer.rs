@@ -13,6 +13,10 @@ use fancy_regex::Regex;
 use serde::Deserialize;
 use serde_json::Value;
 
+use crate::tokenizer_parts::{
+    cuts_out_no_blank, is_identity_normalizer, line_breaks_end_matches, normalizes_parts_alike,
+};
+
 const DEFAULT_TEKKEN_SPECIAL_TOKENS: usize = 1000;
 
 fn default_num_special_tokens() -> usize {
@@ -517,16 +521,66 @@ impl OnecatTokenizer {
             Self::HuggingFace(t) => t,
         };
         let normalizer = serde_json::to_value(t.get_normalizer()).ok()?;
-        let normalizer_ok = normalizer.is_null() || normalizer["type"] == "NFC";
+        let identity_norm = is_identity_normalizer(&normalizer);
+        let normalizer_ok = normalizes_parts_alike(&normalizer);
         let pre_tokenizer = serde_json::to_string(&t.get_pre_tokenizer()).ok()?;
         let added = t.get_added_tokens_decoder();
         let plain = added
             .values()
-            .all(|a| !(a.normalized || a.lstrip || a.rstrip || a.single_word));
+            .all(|a| !(a.lstrip || a.rstrip || a.single_word) && (identity_norm || !a.normalized));
         let pre_ok = !pre_tokenizer.contains("Metaspace")
             && !pre_tokenizer.contains("\"add_prefix_space\":true");
         (normalizer_ok && pre_ok && plain)
             .then(|| added.into_iter().map(|(id, a)| (a.content, id)).collect())
+    }
+
+    /// Every token added on top of the vocabulary as `(text, special)`, `special` marking those
+    /// the tokenizer declares as control tokens. Tekken's unused `<SPECIAL_n>` slots are left out.
+    pub fn added_tokens(&self) -> Vec<(String, bool)> {
+        match self {
+            Self::HuggingFace(t) => t
+                .get_added_tokens_decoder()
+                .into_values()
+                .map(|a| (a.content, a.special))
+                .collect(),
+            Self::Tekken(t) => t
+                .special_tokens
+                .iter()
+                .filter(|st| !st.is_placeholder)
+                .map(|st| (st.token_str.clone(), true))
+                .collect(),
+        }
+    }
+
+    /// Whether a text gives the same ids when it is cut between a line break and the next line that
+    /// has something on it, and the parts are encoded one by one.
+    pub fn splits_at_lines(&self) -> bool {
+        let pattern = match self {
+            Self::Tekken(t) => return line_breaks_end_matches(t.pattern.as_str()),
+            Self::HuggingFace(t) => serde_json::to_value(t.get_pre_tokenizer()).ok(),
+        };
+        // `[Split by pattern, ByteLevel]`, as the chat models have it, or with more splits in front, which cut
+        // out what holds no white space: a line break and the line behind it stay in one piece.
+        let Some(pre) = pattern.filter(|p| p["type"] == "Sequence") else {
+            return false;
+        };
+        let all = pre["pretokenizers"]
+            .as_array()
+            .map_or(&[][..], Vec::as_slice);
+        let [first @ .., last, bytes] = all else {
+            return false;
+        };
+        let by = |split: &serde_json::Value, fits: fn(&str) -> bool| {
+            split["type"] == "Split"
+                && split["behavior"] == "Isolated"
+                && split["invert"] == false
+                && split["pattern"]["Regex"].as_str().is_some_and(fits)
+        };
+        first.iter().all(|s| by(s, cuts_out_no_blank))
+            && by(last, line_breaks_end_matches)
+            && bytes["type"] == "ByteLevel"
+            && bytes["use_regex"] == false
+            && bytes["add_prefix_space"] == false
     }
 
     pub fn is_tekken(&self) -> bool {

@@ -86,10 +86,10 @@ fn dummy_mtp(num_seqs: i32, mtp_steps: i32) -> ScheduledWork {
 }
 
 #[test]
-fn captured_graph_tracker_guards_only_first_lazy_bucket_over_four() {
-    let mut tracker = CapturedGraphTracker::default();
+fn captured_graph_tracker_guards_only_first_capture_of_a_bucket_boot_leaves_out() {
+    let mut tracker = CapturedGraphTracker::new(ModelFamily::Qwen4Moe);
     let buckets = [1, 2, 4, 8, 16];
-    // Eager buckets <= 4 and prefill steps never trigger lazy-capture lane drain.
+    // Boot captures 1, 2 and 4; these and prefill steps never trigger a lazy-capture lane drain.
     assert!(!tracker.needs_lazy_capture(&dummy_step(4, true), &buckets, &buckets, 128));
     assert!(!tracker.needs_lazy_capture(&dummy_step(8, false), &buckets, &buckets, 128));
     assert!(!tracker.needs_lazy_capture(&dummy_mtp(4, 7), &buckets, &buckets, 128));
@@ -104,8 +104,33 @@ fn captured_graph_tracker_guards_only_first_lazy_bucket_over_four() {
 }
 
 #[test]
+fn a_bucket_of_three_is_captured_at_first_use_and_drains_the_lane() {
+    let mut tracker = CapturedGraphTracker::new(ModelFamily::Qwen4Moe);
+    let buckets = [1, 2, 3, 4];
+    assert!(tracker.needs_lazy_capture(&dummy_mtp(3, 7), &buckets, &buckets, 128));
+    assert!(!tracker.needs_lazy_capture(&dummy_mtp(3, 7), &buckets, &buckets, 128));
+    assert!(tracker.needs_lazy_capture(&dummy_step(3, true), &buckets, &buckets, 128));
+    assert!(!tracker.needs_lazy_capture(&dummy_step(3, true), &buckets, &buckets, 128));
+}
+
+#[test]
+fn a_step_its_rope_offsets_keep_off_the_graph_is_not_the_first_use() {
+    let buckets = [1, 2, 4, 8];
+    let mut with_offsets = dummy_step(8, true);
+    if let ScheduledWork::Standard(s) = &mut with_offsets {
+        s.input.rope_pos_deltas = vec![3; 8];
+    }
+    let mut tracker = CapturedGraphTracker::new(ModelFamily::Qwen4Moe);
+    assert!(!tracker.needs_lazy_capture(&with_offsets, &buckets, &buckets, 128));
+    assert!(tracker.needs_lazy_capture(&dummy_step(8, true), &buckets, &buckets, 128));
+    // A family whose graph takes rope offsets records at that step.
+    let mut tracker = CapturedGraphTracker::new(ModelFamily::Qwen35Dense);
+    assert!(tracker.needs_lazy_capture(&with_offsets, &buckets, &buckets, 128));
+}
+
+#[test]
 fn needs_exclusive_primary_guards_vision_and_lora_steps() {
-    let mut tracker = CapturedGraphTracker::default();
+    let mut tracker = CapturedGraphTracker::new(ModelFamily::Qwen4Moe);
     let buckets = [1, 2, 4, 8];
     let mut vision_step = dummy_step(1, false);
     if let ScheduledWork::Standard(ref mut s) = vision_step {
@@ -116,6 +141,7 @@ fn needs_exclusive_primary_guards_vision_and_lora_steps() {
             content_hash: 1,
             grid_thw: Some([1, 2, 2]),
             step_token_positions: vec![0],
+            precomputed_embeds_fp16: None,
         });
     }
     assert!(tracker.needs_exclusive_primary(&vision_step, &buckets, &buckets, 128));
@@ -163,7 +189,7 @@ fn dummy_evict_op() -> onecat_kv::HiCacheEvictOp {
 
 #[test]
 fn needs_exclusive_primary_guards_vision_reclaim_once_after_vision_prefill() {
-    let mut tracker = CapturedGraphTracker::default();
+    let mut tracker = CapturedGraphTracker::new(ModelFamily::Qwen4Moe);
     let buckets = [1, 2, 4, 8];
     let mut vision_step = dummy_step(1, false);
     if let ScheduledWork::Standard(ref mut s) = vision_step {
@@ -174,6 +200,7 @@ fn needs_exclusive_primary_guards_vision_reclaim_once_after_vision_prefill() {
             content_hash: 1,
             grid_thw: Some([1, 2, 2]),
             step_token_positions: vec![0],
+            precomputed_embeds_fp16: None,
         });
     }
     assert!(tracker.needs_exclusive_primary(&vision_step, &buckets, &buckets, 128));
@@ -191,7 +218,7 @@ fn needs_exclusive_primary_guards_vision_reclaim_once_after_vision_prefill() {
 
 #[test]
 fn needs_exclusive_primary_guards_hicache_evict_ops_on_standard_and_mtp() {
-    let mut tracker = CapturedGraphTracker::default();
+    let mut tracker = CapturedGraphTracker::new(ModelFamily::Qwen4Moe);
     let buckets = [1, 2, 4, 8];
 
     let mut std_evict = dummy_step(1, true);

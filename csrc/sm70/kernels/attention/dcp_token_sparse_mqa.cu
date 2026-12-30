@@ -362,6 +362,12 @@ __global__ __launch_bounds__(128, 4) void dcp_token_sparse_mqa_d256_kernel(
             attn_prefetch_l2(static_cast<const __half*>(v_cache) +
                              (next_sh << 8) + ((lane - 4) << 6));
           }
+        } else if constexpr (kCodec == ONECAT_KV_TQ4_NC) {
+          if (lane == 0) {
+            attn_prefetch_l2(static_cast<const uint8_t*>(k_cache) + (next_sh << 7));
+          } else if (lane == 1) {
+            attn_prefetch_l2(static_cast<const uint8_t*>(v_cache) + (next_sh << 7));
+          }
         } else {
           if (lane < 2) {
             attn_prefetch_l2(static_cast<const uint8_t*>(k_cache) +
@@ -392,6 +398,42 @@ __global__ __launch_bounds__(128, 4) void dcp_token_sparse_mqa_d256_kernel(
         online_softmax_update_head(s1, 1.0f, kv_vec, m1, l1, acc1);
         online_softmax_update_head(s2, 1.0f, kv_vec, m2, l2, acc2);
         online_softmax_update_head(s3, 1.0f, kv_vec, m3, l3, acc3);
+      } else if constexpr (kCodec == ONECAT_KV_TQ4_NC) {
+        const uint32_t raw_k = __ldg(
+            reinterpret_cast<const uint32_t*>(
+                static_cast<const uint8_t*>(k_cache) + (slot_h << 7)) +
+            lane);
+        const uint32_t raw_v = __ldg(
+            reinterpret_cast<const uint32_t*>(
+                static_cast<const uint8_t*>(v_cache) + (slot_h << 7)) +
+            lane);
+        const float k_eff_scale =
+            ((k_scales != nullptr) ? __ldg(k_scales + slot_h) : 1.0f) *
+            scale_log2;
+        const float v_eff_scale =
+            ((v_scales != nullptr) ? __ldg(v_scales + slot_h) : 1.0f);
+        auto unpack_tq4 = [](uint32_t packed, Float8Reg& out) {
+          out.v0 = onecat::tq4::centroid(packed & 15u);
+          out.v1 = onecat::tq4::centroid((packed >> 4) & 15u);
+          out.v2 = onecat::tq4::centroid((packed >> 8) & 15u);
+          out.v3 = onecat::tq4::centroid((packed >> 12) & 15u);
+          out.v4 = onecat::tq4::centroid((packed >> 16) & 15u);
+          out.v5 = onecat::tq4::centroid((packed >> 20) & 15u);
+          out.v6 = onecat::tq4::centroid((packed >> 24) & 15u);
+          out.v7 = onecat::tq4::centroid((packed >> 28) & 15u);
+          onecat::tq4::h8_reg_norm(out.v0, out.v1, out.v2, out.v3,
+                                   out.v4, out.v5, out.v6, out.v7);
+        };
+        unpack_tq4(raw_k, kv_vec);
+        const float s0 = warp_reduce_sum(dot_qh2_f8(q0, kv_vec)) * k_eff_scale;
+        const float s1 = warp_reduce_sum(dot_qh2_f8(q1, kv_vec)) * k_eff_scale;
+        const float s2 = warp_reduce_sum(dot_qh2_f8(q2, kv_vec)) * k_eff_scale;
+        const float s3 = warp_reduce_sum(dot_qh2_f8(q3, kv_vec)) * k_eff_scale;
+        unpack_tq4(raw_v, kv_vec);
+        online_softmax_update_head(s0, v_eff_scale, kv_vec, m0, l0, acc0);
+        online_softmax_update_head(s1, v_eff_scale, kv_vec, m1, l1, acc1);
+        online_softmax_update_head(s2, v_eff_scale, kv_vec, m2, l2, acc2);
+        online_softmax_update_head(s3, v_eff_scale, kv_vec, m3, l3, acc3);
       } else {
         constexpr float kCodecMul =
             (kCodec == ONECAT_KV_FP8_E4M3) ? 256.0f : 1.0f;
@@ -798,11 +840,13 @@ __global__ __launch_bounds__(128, 4) void dcp_token_sparse_mqa_d256_q16_kernel(
   for (int32_t j_base = j_beg; j_base < j_end; j_base += 128) {
     const int32_t j = j_base + tid;
     int64_t cand_slot_h = -1;
+    bool at_end = false;
     if (j < j_end) {
       const int32_t pos =
           dense_causal
               ? j
               : __ldg(topk_tokens + static_cast<int64_t>(tok) * topk_stride + j);
+      at_end = (pos == ONECAT_TOPK_LIST_END);
       if (pos >= 0 && pos < kv_limit) {
         const int32_t lb = (blk_shift >= 0) ? (pos >> blk_shift)
                                             : (pos / block_size);
@@ -824,17 +868,21 @@ __global__ __launch_bounds__(128, 4) void dcp_token_sparse_mqa_d256_q16_kernel(
     const bool take = (cand_slot_h >= 0);
     const uint32_t ballot = __ballot_sync(0xFFFFFFFFu, take);
     const int32_t lane_off = __popc(ballot & ((1u << lane) - 1u));
-    if (lane == 31) sm.s_warp_cnt[warp] = __popc(ballot);
+    const bool warp_end = __any_sync(0xFFFFFFFFu, at_end);
+    if (lane == 31) sm.s_warp_cnt[warp] = __popc(ballot) | (warp_end ? 256 : 0);
     __syncthreads();
 
     int32_t warp_off = 0;
     int32_t n_owned = 0;
+    bool last = false;
 #pragma unroll
     for (int w = 0; w < 4; ++w) {
-      const int32_t c = sm.s_warp_cnt[w];
+      const int32_t c = sm.s_warp_cnt[w] & 255;
+      last |= sm.s_warp_cnt[w] >= 256;
       if (w < warp) warp_off += c;
       n_owned += c;
     }
+    if (last) j_end = j_base;  // The list ends in this chunk: no other follows.
     if (n_owned == 0) {
       __syncthreads();
       continue;
@@ -1279,7 +1327,7 @@ OnecatStatus dispatch_dcp_token_sparse_mqa(
       (d->q_is_ag_layout != 0 && d->dcp_size > 1) ? d->dcp_size : 1;
   const int32_t q_per_kv_local = d->num_q_heads / d->num_kv_heads;
   const int32_t group_q = num_q_groups * q_per_kv_local;
-  const bool use_q16 = (d->num_kv_heads == 1) && (group_q > 4) && (group_q <= 16);
+  const bool use_q16 = (kCodec != ONECAT_KV_TQ4_NC) && (d->num_kv_heads == 1) && (group_q > 4) && (group_q <= 16);
   const int32_t q_tiles = use_q16 ? 1 : ceil_div(group_q, 4);
 
   const int64_t rows_per_sub =
@@ -1433,6 +1481,9 @@ OnecatStatus onecat_attn_dcp_token_sparse_mqa(
     case ONECAT_KV_INT8_PER_TOKEN_HEAD:
       return dispatch_dcp_token_sparse_mqa<ONECAT_KV_INT8_PER_TOKEN_HEAD>(
           desc, dev, cu_stream);
+    case ONECAT_KV_TQ4_NC:
+      return dispatch_dcp_token_sparse_mqa<ONECAT_KV_TQ4_NC>(desc, dev,
+                                                             cu_stream);
     default:
       onecat::detail::set_last_error(
           "onecat_attn_dcp_token_sparse_mqa: unsupported kv_codec "

@@ -2,14 +2,18 @@
 // Copyright (c) 2025-2026 1CatAI and contributors
 // 1Cat-vLLM 2.0.0 — Safe wrappers for MLA indexer, compressor (C2), latent KV cache, and MLA attention.
 
-use anyhow::Result;
+use anyhow::{Context, Result};
 use onecat_sys::ffi::{
-    OnecatC2PoolNormDesc, OnecatDcpMqaKvWriteDesc, OnecatDsaIndexerPrepDesc,
-    OnecatKvBlockTransferDesc, OnecatLayerNormDesc, OnecatMlaAttnDesc, OnecatMlaDcpCombineDesc,
-    OnecatMlaDcpInt8AttnDesc, OnecatMlaIndexInt8Desc, OnecatMlaIndexPartialDesc,
-    OnecatMlaIndexerDesc, OnecatMlaPrepDesc, OnecatMlaRingCommitDesc, OnecatMlaRingPrepDesc,
-    OnecatMlaTopkCausalDesc, OnecatMlaTopkLocalDesc, OnecatMlaTopkMergeDesc,
-    OnecatPagedLatentInt8WriteDesc, OnecatPagedLatentWriteDesc, OnecatRopeTailDesc, OnecatStream,
+    OnecatC2PoolNormDesc, OnecatDcpMqaKvWriteDesc, OnecatDsaIndexerPrepDesc, OnecatDtype,
+    OnecatHadamard128Desc, OnecatKvBlockTransferDesc, OnecatLayerNormDesc, OnecatMlaAttnDesc,
+    OnecatMlaDcpCombineDesc, OnecatMlaDcpInt8AttnDesc, OnecatMlaDcpLatent576AttnDesc,
+    OnecatMlaDcpTopkCoalDesc, OnecatMlaIdxHadamardPrepDesc, OnecatMlaIdxWkWprojDesc,
+    OnecatMlaIndexInt8Desc, OnecatMlaIndexPartialDesc, OnecatMlaIndexerDesc,
+    OnecatMlaLatent576PrepDesc, OnecatMlaLatentInt8Desc, OnecatMlaPrepDesc,
+    OnecatMlaRingCommitDesc, OnecatMlaRingPrepDesc, OnecatMlaTopkCausalDesc,
+    OnecatMlaTopkLocalDesc, OnecatMlaTopkMergeDesc, OnecatPagedLatentInt8WriteDesc,
+    OnecatPagedLatentWriteDesc, OnecatPooledKeyDesc, OnecatPooledKeyExpandDesc, OnecatRopeTailDesc,
+    OnecatStream,
 };
 use onecat_sys::{Comm, Session, check, ffi};
 
@@ -310,6 +314,75 @@ pub fn attn_mla_index_topk_local_pruned(
     Ok(())
 }
 
+/// From this many rows on, [`attn_mla_index_topk_global`] takes three launches instead of one.
+const MIN_SHARED_TOPK_ROWS: i32 = 65;
+
+/// Global top-k of scores sharded over `ranks`, into `desc.out_topk_i32`. The ranks agree on the cut
+/// by histograms and each lists its own tokens: in one launch for the few rows of a decode round, in
+/// three for many. Where neither fits they exchange their candidates and merge them, and every rank
+/// lists all tokens. `own` holds `topk` pairs of 8 bytes a row (528 bytes at least), `all` those of
+/// every rank.
+pub fn attn_mla_index_topk_global(
+    comm: Option<&Comm>,
+    desc: &OnecatMlaTopkLocalDesc,
+    (ranks, rank): (usize, usize),
+    own: DeviceMutPtr,
+    all: DeviceMutPtr,
+    stream: OnecatStream,
+) -> Result<()> {
+    if ranks <= 1 {
+        return attn_mla_index_topk_local(desc, stream);
+    }
+    let comm = comm.context("a global index top-k over several ranks needs a communicator")?;
+    let (rows, dtype) = (
+        desc.num_rows.max(0) as usize,
+        OnecatDtype::ONECAT_DTYPE_UINT8,
+    );
+    if desc.num_rows >= MIN_SHARED_TOPK_ROWS && (66..16384).contains(&desc.topk) {
+        let hist_bytes = rows * 512;
+        let meta = own.byte_add(hist_bytes);
+        for stage in 1..=3 {
+            check(unsafe {
+                ffi::onecat_attn_mla_index_topk_shared(
+                    desc,
+                    stage,
+                    ranks as i32,
+                    rank as i32,
+                    all.as_const().as_typed_ptr::<u16>(),
+                    own.as_typed_mut_ptr::<u16>(),
+                    meta.as_typed_mut_ptr::<u32>(),
+                    stream,
+                )
+            })?;
+            if stage < 3 {
+                crate::comm::all_gather(comm, own.as_const(), all, hist_bytes, dtype, stream)?;
+            }
+        }
+        return Ok(());
+    }
+    if ranks == 4 && comm.world_size() == 4 && desc.topk % 32 == 0 && comm.has_nvlink_p2p() {
+        check(unsafe { ffi::onecat_attn_mla_index_topk_direct(comm.raw(), desc, stream) })?;
+        return Ok(());
+    }
+    let local = OnecatMlaTopkLocalDesc {
+        out_topk_i32: std::ptr::null_mut(),
+        out_pairs_u64: own.as_typed_mut_ptr::<u64>(),
+        ..*desc
+    };
+    attn_mla_index_topk_local(&local, stream)?;
+    let pair_bytes = rows * desc.topk.max(0) as usize * 8;
+    crate::comm::all_gather(comm, own.as_const(), all, pair_bytes, dtype, stream)?;
+    let merge = OnecatMlaTopkMergeDesc {
+        gathered_pairs_u64: all.as_const().as_typed_ptr::<u64>(),
+        out_topk_i32: desc.out_topk_i32,
+        num_rows: desc.num_rows,
+        dcp_size: ranks as i32,
+        topk: desc.topk,
+        sort_ascending: 0,
+    };
+    attn_mla_index_topk_merge(&merge, stream)
+}
+
 #[inline]
 pub fn attn_mla_index_topk_merge(
     desc: &OnecatMlaTopkMergeDesc,
@@ -447,5 +520,122 @@ pub fn dsa_indexer_prep_int8(desc: &OnecatDsaIndexerPrepDesc, stream: OnecatStre
 #[inline]
 pub fn dcp_mqa_kv_write(desc: &OnecatDcpMqaKvWriteDesc, stream: OnecatStream) -> Result<()> {
     check(unsafe { ffi::onecat_dcp_mqa_kv_write(desc, stream) })?;
+    Ok(())
+}
+
+#[inline]
+pub fn attn_mla_idx_prep_hadamard_fp16(
+    desc: &OnecatMlaIdxHadamardPrepDesc,
+    stream: OnecatStream,
+) -> Result<()> {
+    check(unsafe { ffi::onecat_attn_mla_idx_prep_hadamard_fp16(desc, stream) })?;
+    Ok(())
+}
+
+#[inline]
+pub fn attn_mla_latent576_prep_fp16(
+    desc: &OnecatMlaLatent576PrepDesc,
+    stream: OnecatStream,
+) -> Result<()> {
+    check(unsafe { ffi::onecat_attn_mla_latent576_prep_fp16(desc, stream) })?;
+    Ok(())
+}
+
+#[inline]
+pub fn attn_mla_ring576_commit_fp16(
+    desc: &OnecatMlaRingCommitDesc,
+    stream: OnecatStream,
+) -> Result<()> {
+    check(unsafe { ffi::onecat_attn_mla_ring576_commit_fp16(desc, stream) })?;
+    Ok(())
+}
+
+#[inline]
+pub fn attn_mla_dcp_latent576(
+    sess: &Session,
+    desc: &OnecatMlaDcpLatent576AttnDesc,
+    stream: OnecatStream,
+) -> Result<()> {
+    check(unsafe { ffi::onecat_attn_mla_dcp_latent576(sess.raw(), desc, stream) })?;
+    Ok(())
+}
+
+pub fn attn_mla_dcp_latent576_p2p(
+    sess: &Session,
+    comm: &Comm,
+    desc: &OnecatMlaDcpLatent576AttnDesc,
+    stream: OnecatStream,
+) -> Result<()> {
+    check(unsafe { ffi::onecat_attn_mla_dcp_latent576_p2p(sess.raw(), comm.raw(), desc, stream) })?;
+    Ok(())
+}
+
+#[inline]
+pub fn attn_mla_dcp_latent576_ll_fused(
+    sess: &Session,
+    comm: &Comm,
+    desc: &OnecatMlaDcpLatent576AttnDesc,
+    combine_desc: &OnecatMlaDcpCombineDesc,
+    stream: OnecatStream,
+) -> Result<()> {
+    check(unsafe {
+        ffi::onecat_attn_mla_dcp_latent576_ll_fused(
+            sess.raw(),
+            comm.raw(),
+            desc,
+            combine_desc,
+            stream,
+        )
+    })?;
+    Ok(())
+}
+
+#[inline]
+pub fn attn_mla_idx_wk_wproj_fused_fp8(
+    desc: &OnecatMlaIdxWkWprojDesc,
+    stream: OnecatStream,
+) -> Result<()> {
+    check(unsafe { ffi::onecat_attn_mla_idx_wk_wproj_fused_fp8(desc, stream) })?;
+    Ok(())
+}
+
+#[inline]
+pub fn attn_mla_index_topk_dcp_coal(
+    comm: &Comm,
+    desc: &OnecatMlaDcpTopkCoalDesc,
+    stream: OnecatStream,
+) -> Result<()> {
+    check(unsafe { ffi::onecat_attn_mla_index_topk_dcp_coal(comm.raw(), desc, stream) })?;
+    Ok(())
+}
+
+#[inline]
+pub fn hadamard128_fp16(desc: &OnecatHadamard128Desc, stream: OnecatStream) -> Result<()> {
+    check(unsafe { ffi::onecat_hadamard128_fp16(desc, stream) })?;
+    Ok(())
+}
+
+#[inline]
+pub fn pooled_key_update_fp16(desc: &OnecatPooledKeyDesc, stream: OnecatStream) -> Result<()> {
+    check(unsafe { ffi::onecat_pooled_key_update_fp16(desc, stream) })?;
+    Ok(())
+}
+
+#[inline]
+pub fn pooled_key_expand_topk(
+    desc: &OnecatPooledKeyExpandDesc,
+    stream: OnecatStream,
+) -> Result<()> {
+    check(unsafe { ffi::onecat_pooled_key_expand_topk(desc, stream) })?;
+    Ok(())
+}
+
+#[inline]
+pub fn attn_mla_latent_int8(
+    sess: &Session,
+    desc: &OnecatMlaLatentInt8Desc,
+    stream: OnecatStream,
+) -> Result<()> {
+    check(unsafe { ffi::onecat_attn_mla_latent_int8(sess.raw(), desc, stream) })?;
     Ok(())
 }

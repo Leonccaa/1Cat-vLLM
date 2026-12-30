@@ -13,6 +13,65 @@ use crate::source::{SourceDtype, WeightSource};
 /// Maps logical AWQ 4-bit column `0..8` to its nibble position in the packed INT32 word.
 pub(crate) const AWQ_REVERSE_ORDER: [usize; 8] = [0, 4, 1, 5, 2, 6, 3, 7];
 
+/// Single-source AWQ 4-bit nibble + scale + optional zero-point unpacker over raw tensor bytes.
+/// Shared by both `WeightSource`-based packers (`unpack_awq`) and `RawSafetensorsStore`-based
+/// per-expert MoE packers (`pack_qwen4_moe_3d::unpack_awq4_raw_store`).
+pub(crate) fn unpack_awq4_bytes(
+    qw_bytes: &[u8],
+    sc_fp16_u16s: &[u16],
+    qz_bytes: Option<&[u8]>,
+    k: usize,
+    n_pack: usize,
+    ng: usize,
+) -> Wna16Linear {
+    let n = n_pack * 8;
+    let group_size = if ng <= 1 { -1 } else { (k / ng) as i32 };
+    let qw_words = bytes_to_u32s(qw_bytes);
+    let mut q_nk = vec![0u8; n * (k / 2)];
+    for ki in 0..k {
+        for np in 0..n_pack {
+            let word = qw_words[ki * n_pack + np];
+            for (c, &rev) in AWQ_REVERSE_ORDER.iter().enumerate() {
+                let nib = ((word >> (4 * rev)) & 0x0F) as u8;
+                let row = np * 8 + c;
+                let dst = row * (k / 2) + (ki / 2);
+                if (ki & 1) == 0 {
+                    q_nk[dst] = nib;
+                } else {
+                    q_nk[dst] |= nib << 4;
+                }
+            }
+        }
+    }
+
+    let scales = transpose_u16(sc_fp16_u16s, ng, n);
+    let qzeros = qz_bytes.map(|bytes| {
+        let qz_words = bytes_to_u32s(bytes);
+        let mut z_tn = vec![0u16; n * ng];
+        for g in 0..ng {
+            for np in 0..n_pack {
+                let word = qz_words[g * n_pack + np];
+                for (c, &rev) in AWQ_REVERSE_ORDER.iter().enumerate() {
+                    let z = ((word >> (4 * rev)) & 0x0F) as f32;
+                    z_tn[(np * 8 + c) * ng + g] = f32_to_f16(z);
+                }
+            }
+        }
+        z_tn
+    });
+
+    Wna16Linear {
+        qweight: q_nk,
+        scales,
+        qzeros,
+        n,
+        k,
+        bits: 4,
+        group_size,
+        dtype_str: "int4_awq",
+    }
+}
+
 pub(crate) fn unpack_awq(
     src: &dyn WeightSource,
     prefix: &str,
@@ -40,56 +99,22 @@ pub(crate) fn unpack_awq(
         );
     }
     let (k, n_pack) = (qw_m.shape[0], qw_m.shape[1]);
-    let n = n_pack * 8;
     let ng = sc_m.shape[0];
-    let group_size = if ng <= 1 { -1 } else { (k / ng) as i32 };
-
-    let qw_words = bytes_to_u32s(&src.read_tensor_vec(&qw_key)?);
-    let mut q_nk = vec![0u8; n * (k / 2)];
-    for ki in 0..k {
-        for np in 0..n_pack {
-            let word = qw_words[ki * n_pack + np];
-            for (c, &rev) in AWQ_REVERSE_ORDER.iter().enumerate() {
-                let nib = ((word >> (4 * rev)) & 0x0F) as u8;
-                let row = np * 8 + c;
-                let dst = row * (k / 2) + (ki / 2);
-                if (ki & 1) == 0 {
-                    q_nk[dst] = nib;
-                } else {
-                    q_nk[dst] |= nib << 4;
-                }
-            }
-        }
-    }
-
-    let scales = transpose_u16(&read_fp16_u16s(src, &sc_key)?, ng, n);
-    let qzeros = if cfg.has_zero_point && src.meta(&qz_key).is_some() {
-        let qz_words = bytes_to_u32s(&src.read_tensor_vec(&qz_key)?);
-        let mut z_tn = vec![0u16; n * ng];
-        for g in 0..ng {
-            for np in 0..n_pack {
-                let word = qz_words[g * n_pack + np];
-                for (c, &rev) in AWQ_REVERSE_ORDER.iter().enumerate() {
-                    let z = ((word >> (4 * rev)) & 0x0F) as f32;
-                    z_tn[(np * 8 + c) * ng + g] = f32_to_f16(z);
-                }
-            }
-        }
-        Some(z_tn)
+    let qw_bytes = src.read_tensor_vec(&qw_key)?;
+    let sc_u16s = read_fp16_u16s(src, &sc_key)?;
+    let qz_buf = if cfg.has_zero_point && src.meta(&qz_key).is_some() {
+        Some(src.read_tensor_vec(&qz_key)?)
     } else {
         None
     };
-
-    Ok(Wna16Linear {
-        qweight: q_nk,
-        scales,
-        qzeros,
-        n,
+    Ok(unpack_awq4_bytes(
+        &qw_bytes,
+        &sc_u16s,
+        qz_buf.as_deref(),
         k,
-        bits: 4,
-        group_size,
-        dtype_str: "int4_awq",
-    })
+        n_pack,
+        ng,
+    ))
 }
 
 pub(crate) fn unpack_gptq(

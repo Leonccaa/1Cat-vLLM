@@ -22,8 +22,26 @@ struct DsmlDialect {
     param_close: &'static str,
 }
 
+pub(crate) const DSML_V41_BLOCK_OPENS: &[&str] = &["<｜DSML｜ calls>"];
+pub(crate) const DSML_V32_BLOCK_OPENS: &[&str] = &[
+    "<｜DSML｜function_calls>",
+    "<｜DSML｜tool_calls>",
+    "<｜DSML｜toolcalls>",
+    "<｜DSML｜tool>",
+];
+/// Protocol-unique DSML tool-call opening markers (block wrapper or bare invoke) that
+/// implicitly close an active reasoning block when DeepSeek omits `</think>`.
+pub(crate) const DSML_V41_IMPLICIT_TOOL_OPENS: &[&str] = &["<｜DSML｜ calls>", "<｜DSML｜ invoke "];
+pub(crate) const DSML_V32_IMPLICIT_TOOL_OPENS: &[&str] = &[
+    "<｜DSML｜function_calls>",
+    "<｜DSML｜tool_calls>",
+    "<｜DSML｜toolcalls>",
+    "<｜DSML｜tool>",
+    "<｜DSML｜invoke ",
+];
+
 const DSML_V41: DsmlDialect = DsmlDialect {
-    block_opens: &["<｜DSML｜ calls>"],
+    block_opens: DSML_V41_BLOCK_OPENS,
     block_closes: &["</｜DSML｜ calls>"],
     invoke_open_prefix: "<｜DSML｜ invoke ",
     invoke_close: "</｜DSML｜ invoke>",
@@ -32,12 +50,7 @@ const DSML_V41: DsmlDialect = DsmlDialect {
 };
 
 const DSML_V32_V4: DsmlDialect = DsmlDialect {
-    block_opens: &[
-        "<｜DSML｜function_calls>",
-        "<｜DSML｜tool_calls>",
-        "<｜DSML｜toolcalls>",
-        "<｜DSML｜tool>",
-    ],
+    block_opens: DSML_V32_BLOCK_OPENS,
     block_closes: &[
         "</｜DSML｜function_calls>",
         "</｜DSML｜tool_calls>",

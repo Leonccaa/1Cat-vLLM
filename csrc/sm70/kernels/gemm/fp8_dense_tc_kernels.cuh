@@ -24,6 +24,7 @@
 #include "../common/sm70_weight_loaders.cuh"
 #include "dense_tc_mma_sm70.cuh"
 #include "fp8_dense_tc.h"
+#include "fp8_gemm_common.cuh"
 
 namespace onecat::sm70::fp8_detail {
 namespace {  // internal linkage: every includer holds its own instantiations
@@ -83,12 +84,13 @@ __device__ __forceinline__ void accumulate_scaled(
 // (no tail to mask). `scales` is the FP32 grid with `scale_cols` columns, a
 // scale row per `block_n` weight rows; `kb_shift` as fp8_tc_kb_shift.
 // 16 / Warps CTAs per SM: 512 threads, so a thread has up to 128 registers.
-template <int Warps, int RowTiles, int TokenGroups, bool kFull>
+template <int Warps, int RowTiles, int TokenGroups, bool kFull,
+          bool kPerRowScale, typename ScaleT>
 __global__ __launch_bounds__(Warps * 32, 16 / Warps) void fp8_block_tc_kernel(
-    const uint8_t* __restrict__ codes, const float* __restrict__ scales,
+    const uint8_t* __restrict__ codes, const ScaleT* __restrict__ scales,
     const half* __restrict__ input, const half* __restrict__ bias,
-    half* __restrict__ output, int m, int n, int k, int block_n,
-    int scale_cols, int kb_shift) {
+    half* __restrict__ output, int m, int n, int k, int block_n, int scale_cols,
+    int kb_shift) {
   constexpr int kRows = 8 * RowTiles;
   constexpr int kTokens = kFp8TcTokenGroup * TokenGroups;
   __shared__ float partials[Warps][kTokens][kRows + 1];
@@ -110,22 +112,23 @@ __global__ __launch_bounds__(Warps * 32, 16 / Warps) void fp8_block_tc_kernel(
   // weight rows this thread accumulates, and own token j of every group
   // (operand B).
   const uint4* w_ptr[RowTiles];
-  const float* s_row[RowTiles];
-  const float* s_row2[RowTiles];
+  // E8M0 scales of a whole step are read as one word (fp8_tc_scale_words).
+  constexpr bool kScaleWords = kFull && std::is_same_v<ScaleT, uint8_t>;
+  const ScaleT* s_row[RowTiles];
+  const ScaleT* s_row2[RowTiles];
 #pragma unroll
   for (int tile = 0; tile < RowTiles; ++tile) {
     const int own = min(row0 + 8 * tile + j, n - 1);
     w_ptr[tile] =
         reinterpret_cast<const uint4*>(codes + static_cast<size_t>(own) * k) +
         quad_pair;
-    s_row[tile] =
-        scales +
-        static_cast<size_t>(min(row0 + 8 * tile + c_row, n - 1) / block_n) *
-            scale_cols;
+    s_row[tile] = scales + static_cast<size_t>(scale_row_block<ScaleT>(
+                               min(row0 + 8 * tile + c_row, n - 1), block_n)) *
+                               scale_cols;
     s_row2[tile] =
-        scales +
-        static_cast<size_t>(min(row0 + 8 * tile + c_row + 2, n - 1) / block_n) *
-            scale_cols;
+        scales + static_cast<size_t>(scale_row_block<ScaleT>(
+                     min(row0 + 8 * tile + c_row + 2, n - 1), block_n)) *
+                     scale_cols;
   }
   const uint4* x_ptr[TokenGroups];
 #pragma unroll
@@ -158,15 +161,21 @@ __global__ __launch_bounds__(Warps * 32, 16 / Warps) void fp8_block_tc_kernel(
       // factor and loads nothing.
       const int chunk = 4 * window + quad_pair;
       const bool valid = kFull ? true : (chunk < chunks_k);
-      const int scale_col = (chunk >> 1) >> kb_shift;
+      const int scale_col = kPerRowScale ? 0 : ((chunk >> 1) >> kb_shift);
 #pragma unroll
       for (int tile = 0; tile < RowTiles; ++tile) {
         q[u][tile] = valid ? __ldcs(w_ptr[tile] + 4 * window)
                            : make_uint4(0, 0, 0, 0);
-        f_row[u][tile] =
-            valid ? __ldg(s_row[tile] + scale_col) * kTcUnscaledGain : 0.0f;
-        f_row2[u][tile] =
-            valid ? __ldg(s_row2[tile] + scale_col) * kTcUnscaledGain : 0.0f;
+        if constexpr (!kPerRowScale && !kScaleWords) {
+          f_row[u][tile] =
+              valid ? block_scale_f32(__ldg(s_row[tile] + scale_col)) *
+                          kTcUnscaledGain
+                    : 0.0f;
+          f_row2[u][tile] =
+              valid ? block_scale_f32(__ldg(s_row2[tile] + scale_col)) *
+                          kTcUnscaledGain
+                    : 0.0f;
+        }
       }
 #pragma unroll
       for (int group = 0; group < TokenGroups; ++group) {
@@ -176,6 +185,22 @@ __global__ __launch_bounds__(Warps * 32, 16 / Warps) void fp8_block_tc_kernel(
                              : make_uint4(0, 0, 0, 0);
       }
     }
+    if constexpr (kScaleWords) {
+      // The step's four scale bytes: blocks 0, 1 of window 0, 2, 3 of window 1.
+#pragma unroll
+      for (int tile = 0; tile < RowTiles; ++tile) {
+        const uint32_t word =
+            __ldg(reinterpret_cast<const uint32_t*>(s_row[tile] + 2 * window0));
+        const uint32_t word2 = __ldg(
+            reinterpret_cast<const uint32_t*>(s_row2[tile] + 2 * window0));
+#pragma unroll
+        for (int u = 0; u < kTcWindowsPerStep; ++u) {
+          const int block = 2 * u + (quad_pair >> 1);
+          f_row[u][tile] = block_scale_f32(word, block) * kTcUnscaledGain;
+          f_row2[u][tile] = block_scale_f32(word2, block) * kTcUnscaledGain;
+        }
+      }
+    }
 #pragma unroll
     for (int u = 0; u < kTcWindowsPerStep; ++u) {
 #pragma unroll
@@ -183,11 +208,15 @@ __global__ __launch_bounds__(Warps * 32, 16 / Warps) void fp8_block_tc_kernel(
         const ChunkPairs w = expand_chunk(q[u][tile]);
 #pragma unroll
         for (int group = 0; group < TokenGroups; ++group) {
-          onecat::sm70::MmaAcc8 chunk;
-          chunk.zero();
-          mma_chunk_fp8(chunk, w, xa[u][group], xb[u][group]);
-          accumulate_scaled(total[tile][group], chunk, f_row[u][tile],
-                            f_row2[u][tile]);
+          if constexpr (kPerRowScale) {
+            mma_chunk_fp8(total[tile][group], w, xa[u][group], xb[u][group]);
+          } else {
+            onecat::sm70::MmaAcc8 chunk;
+            chunk.zero();
+            mma_chunk_fp8(chunk, w, xa[u][group], xb[u][group]);
+            accumulate_scaled(total[tile][group], chunk, f_row[u][tile],
+                              f_row2[u][tile]);
+          }
         }
       }
     }
@@ -225,6 +254,11 @@ __global__ __launch_bounds__(Warps * 32, 16 / Warps) void fp8_block_tc_kernel(
       float sum = 0.0f;
 #pragma unroll
       for (int w = 0; w < Warps; ++w) sum += partials[w][e / kRows][row];
+      if constexpr (kPerRowScale) {
+        sum *= block_scale_f32(
+                   __ldg(scales + scale_row_block<ScaleT>(col, block_n))) *
+               kTcUnscaledGain;
+      }
       if (bias != nullptr) sum += __half2float(__ldg(bias + col));
       output[static_cast<size_t>(out_token) * n + col] = __float2half_rn(sum);
     }
@@ -232,7 +266,7 @@ __global__ __launch_bounds__(Warps * 32, 16 / Warps) void fp8_block_tc_kernel(
 }
 
 // Launch of one CTA shape for a call fp8_tc_decode_served accepted.
-template <int Warps, int RowTiles, int TokenGroups>
+template <int Warps, int RowTiles, int TokenGroups, typename ScaleT>
 OnecatStatus launch_fp8_tc_kernel(const OnecatGemmFp8Desc* desc, int block_n,
                                   int block_k, cudaStream_t stream) {
   const dim3 grid(
@@ -240,19 +274,37 @@ OnecatStatus launch_fp8_tc_kernel(const OnecatGemmFp8Desc* desc, int block_n,
       static_cast<unsigned>(
           onecat::sm70::ceil_div(desc->m, kFp8TcTokenGroup * TokenGroups)));
   const auto* codes = static_cast<const uint8_t*>(desc->weight_codes);
-  const auto* scales = static_cast<const float*>(desc->weight_scales);
+  const auto* scales = static_cast<const ScaleT*>(desc->weight_scales);
   const auto* input = static_cast<const half*>(desc->input);
   const auto* bias = static_cast<const half*>(desc->bias);
   auto* output = static_cast<half*>(desc->output);
   const int scale_cols = onecat::sm70::ceil_div(desc->k, block_k);
   const int kb_shift = fp8_tc_kb_shift(desc->k, block_k);
-  if (desc->k % (kTcWindowsPerStep * 4 * kFp8TcKChunk) == 0) {
-    fp8_block_tc_kernel<Warps, RowTiles, TokenGroups, true>
+  const bool k_full =
+      std::is_same_v<ScaleT, uint8_t>
+          ? fp8_tc_scale_words(desc)
+          : desc->k % (kTcWindowsPerStep * 4 * kFp8TcKChunk) == 0;
+  const bool per_row = (scale_cols == 1);
+  if (k_full && per_row) {
+    // Byte scales have one scale column at K = 32 only, never a whole step.
+    if constexpr (!std::is_same_v<ScaleT, uint8_t>) {
+      fp8_block_tc_kernel<Warps, RowTiles, TokenGroups, true, true, ScaleT>
+          <<<grid, Warps * 32, 0, stream>>>(codes, scales, input, bias, output,
+                                            desc->m, desc->n, desc->k, block_n,
+                                            scale_cols, kb_shift);
+    }
+  } else if (k_full) {
+    fp8_block_tc_kernel<Warps, RowTiles, TokenGroups, true, false, ScaleT>
+        <<<grid, Warps * 32, 0, stream>>>(codes, scales, input, bias, output,
+                                          desc->m, desc->n, desc->k, block_n,
+                                          scale_cols, kb_shift);
+  } else if (per_row) {
+    fp8_block_tc_kernel<Warps, RowTiles, TokenGroups, false, true, ScaleT>
         <<<grid, Warps * 32, 0, stream>>>(codes, scales, input, bias, output,
                                           desc->m, desc->n, desc->k, block_n,
                                           scale_cols, kb_shift);
   } else {
-    fp8_block_tc_kernel<Warps, RowTiles, TokenGroups, false>
+    fp8_block_tc_kernel<Warps, RowTiles, TokenGroups, false, false, ScaleT>
         <<<grid, Warps * 32, 0, stream>>>(codes, scales, input, bias, output,
                                           desc->m, desc->n, desc->k, block_n,
                                           scale_cols, kb_shift);

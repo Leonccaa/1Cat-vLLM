@@ -11,7 +11,10 @@
 
 #include <atomic>
 #include <cfloat>
+#include "comm/nvlink_comm_common.cuh"
 #include "paged_attn_common.cuh"
+#include "kernels/attention/prefill_d256_splits.h"
+#include "runtime/internal.hpp"
 
 namespace {
 
@@ -301,7 +304,7 @@ __global__ __launch_bounds__(256, 1) void flash_v100_v37_fa2_d256_128x128_kernel
     sm.meta[1] = sm.row_kv_hi[0];
   }
   const int32_t active_kv_tiles = (sm.row_kv_hi[last_valid_r] + 127) >> 7;
-  // Uniform split boundaries across all m_tiles so all 80 SMs in a wave read
+  // Uniform split boundaries across all m_tiles so all SMs in a wave read
   // the exact same KV tile simultaneously (maximizing L2 KV hit rate).
   const int32_t total_kv_tiles = (akv_init + 127) >> 7;
   const int32_t tiles_per_split = (total_kv_tiles + split_k - 1) / split_k;
@@ -1164,33 +1167,28 @@ OnecatStatus try_launch_v37_prefill_d256_impl(const OnecatPagedAttnDesc* desc,
   const int32_t max_ws_splits = static_cast<int32_t>(rem_ws / per_split_bytes);
   if (max_ws_splits < 1) return ONECAT_OK;
 
-  // Choose split_k to minimize total wave + prologue/epilogue + combine cost
-  // across the 80-SM V100 while keeping >= 8 KV tiles per split.
+  // Choose split_k by the time the grid takes on the SMs of this stream (a
+  // prefill lane runs on a part of the device), keeping >= 8 KV tiles per split.
   const int32_t m_tiles = m_rows_padded >> 7;
   const int32_t kv_tiles = (kv_len + 127) >> 7;
-  const int32_t q_tiles = (q_len + 127) >> 7;
-  const int32_t eff_tiles =
-      desc->is_causal ? std::max<int32_t>(1, kv_tiles - (q_tiles >> 1))
-                      : kv_tiles;
   const int32_t max_kv_splits = std::max<int32_t>(1, kv_tiles / 8);
   const int32_t max_sk = std::min<int32_t>({max_ws_splits, max_kv_splits, 8});
 
+  OnecatStatus st = ONECAT_OK;
   int32_t split_k = 1;
-  double best_cost = 1e30;
-  for (int32_t sk = 1; sk <= max_sk; ++sk) {
-    const int32_t ctas = m_tiles * sk;
-    const int32_t waves = (ctas + 79) / 80;
-    const double cost =
-        static_cast<double>(waves) *
-            (static_cast<double>(eff_tiles) / static_cast<double>(sk) + 2.5) +
-        1.5 * static_cast<double>(sk);
-    if (cost < best_cost) {
-      best_cost = cost;
-      split_k = sk;
-    }
+  if (max_sk > 1) {
+    int device = 0;
+    st = onecat::detail::check_cuda(cudaGetDevice(&device),
+                                    "onecat_paged_attention(prefill_d256_v37)");
+    if (st != ONECAT_OK) return st;
+    int32_t sms = 0;
+    st = onecat::comm::query_stream_sm_count(device, cu_stream, &sms);
+    if (st != ONECAT_OK) return st;
+    split_k = onecat::paged_attn_detail::v37_prefill_splits_of_launch(
+        q_len, kv_len, gqa_ratio, desc->is_causal, max_sk, sms);
   }
 
-  OnecatStatus st = ensure_v37_fa2_smem_attr<kCodec>();
+  st = ensure_v37_fa2_smem_attr<kCodec>();
   if (st != ONECAT_OK) return st;
 
   auto* ws = static_cast<uint8_t*>(desc->workspace);

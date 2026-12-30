@@ -320,7 +320,7 @@ static __device__ __forceinline__ uint4 h2560_poll_u4(const uint4* p) {
       asm volatile("ld.volatile.global.v4.u32 {%0,%1,%2,%3}, [%4];"
                    : "=r"(v.x), "=r"(v.y), "=r"(v.z), "=r"(v.w)
                    : "l"(p));
-      if (((++iter & 0x3ffu) == 0u) && (clock64() - start > 4000000000LL)) {
+      if (((++iter & 0x3ffu) == 0u) && (clock64() - start > 45000000000LL)) {
         __trap();
       }
     } while (hcx_has_sentinel_u4(v));

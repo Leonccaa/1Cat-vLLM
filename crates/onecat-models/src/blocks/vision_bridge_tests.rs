@@ -2,6 +2,7 @@
 // Copyright (c) 2025-2026 1CatAI and contributors
 // Unit tests for VisionEmbedCache LRU behavior.
 
+use super::staged::StagedSize;
 use super::*;
 
 fn mk(content_hash: u64, grid_thw: [i32; 3]) -> VisionCacheKey {
@@ -52,4 +53,24 @@ fn vision_embed_cache_byte_budget_evicts_multiple_small_entries() {
     assert!(cache.insert(k3, 2, 5, vec![30u16; 10]));
     assert_eq!((cache.len(), cache.used_bytes()), (1, 20));
     assert!(cache.peek(k1).is_none() && cache.peek(k2).is_none() && cache.peek(k3).is_some());
+}
+
+#[test]
+fn encoder_scratch_stays_while_768_mib_are_free() {
+    let mib = 1usize << 20;
+    assert!(keeps_scratch(10 * mib, 0));
+    assert!(keeps_scratch(330 * mib, 768 << 20));
+    assert!(!keeps_scratch(330 * mib, (768 << 20) - 1));
+}
+
+#[test]
+fn staged_size_is_the_largest_batch_the_encoder_gets() {
+    let mut s = StagedSize::default();
+    s.add(1024, 0);
+    s.add(300, 5);
+    assert_eq!((s.images, s.batch_tokens()), (6, 1324));
+    s.add(3000, 0);
+    assert_eq!(s.batch_tokens(), MAX_VIT_SUBBATCH_MERGED_TOKENS);
+    s.add(MAX_VIT_SUBBATCH_MERGED_TOKENS + 7, 0);
+    assert_eq!(s.batch_tokens(), MAX_VIT_SUBBATCH_MERGED_TOKENS + 7);
 }

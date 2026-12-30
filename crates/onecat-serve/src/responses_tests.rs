@@ -3,6 +3,7 @@
 // 1Cat-vLLM 2.2.1 — Unit tests for OpenAI Responses API input coalescing, reasoning items & incomplete responses.
 
 use super::*;
+use crate::grammar::compile_tool_grammar;
 use crate::parsers::{ParserFamily, parse_complete, parse_complete_with_finish_and_tools};
 
 #[test]

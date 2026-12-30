@@ -10,7 +10,9 @@
 //     and its finished rows have to be waited for;
 //   - row counts that are no multiple of the ranks, fewer rows than ranks,
 //     widths that are no multiple of the threads, both norm styles;
-//   - shapes the kernel does not take are refused before anything is launched.
+//   - shapes the kernel does not take are refused before anything is launched;
+//   - after onecat_comm_forget_buffers every rank may have other buffers, also
+//     ones that were something else before.
 //
 // Needs GPUs 0 and 1 (and 2 and 3) with NVLink between them all; exit code 77
 // without.
@@ -175,6 +177,16 @@ class Group {
     for (auto& t : threads) t.join();
     std::printf("%s\n", ok.load() ? "same bits" : "DIFFERENT");
     return ok.load();
+  }
+
+  // As after a sleep: on every second rank the buffers have changed places.
+  bool other_buffers() {
+    for (int r = 0; r < W_; ++r) {
+      REQUIRE_OK(onecat_comm_forget_buffers(ranks_[r].comm));
+      if (r & 1) std::swap(ranks_[r].hidden[0], ranks_[r].hidden[1]);
+    }
+    std::printf("  other buffers now\n");
+    return true;
   }
 
   // Every call must come back with "unsupported" and leave the group usable.
@@ -361,6 +373,7 @@ int main() {
     ran = true;
     ok = g.refuses() && ok;
     for (const Case& c : kCases) ok = g.run(c) && ok;
+    ok = g.other_buffers() && g.run(kCases[0]) && ok;
   }
   if (!ran) return 77;
   std::printf("%s\n", ok ? "[PASS] all steps have the bits of the three kernels"

@@ -40,24 +40,50 @@ int32_t onecat_comm_world_size(OnecatComm comm);
 // NVLink fast-path eligibility. Direct PCIe transport returns false.
 bool onecat_comm_has_nvlink_p2p(OnecatComm comm);
 
-// Routes the large all-reduces of a host-mapped group (no peer access) through the copy engines
-// instead of the SM kernels: pinned host staging in chunks, a small summing kernel, the same bytes.
-// The SMs stay free for another stream. It takes the calls from a minimum size on (where it was
-// measured faster than the kernels); smaller and graph-captured all-reduces keep the kernels.
-// Per communicator, off by default; every rank of the group switches it at the same point of its
-// call sequence. An all-reduce on the copy path needs a non-default stream and at most 4 distinct
-// issuing streams per rank and group; every rank calls it from its own thread, as the ranks meet
-// on the host. Switch, size and graph capture must be alike on all ranks of a call, as each rank
-// picks the route alone. A failure of one rank inside the call, the default stream included, is
-// returned by every rank of the call; after a failure at a point where peers may already read a
-// rank's staging, the group refuses the copy path.
-// ONECAT_ERR_UNSUPPORTED on a group that is not host-mapped (peer access, NVLink, NCCL, one GPU).
+// Physical collective transport resolved once at communicator creation.
+typedef enum OnecatCommTransport {
+  ONECAT_COMM_TRANSPORT_SINGLE_GPU = 0,
+  ONECAT_COMM_TRANSPORT_NVLINK_MESH = 1,
+  ONECAT_COMM_TRANSPORT_NVLINK_DUAL_ISLAND = 2,
+  ONECAT_COMM_TRANSPORT_PCIE_DIRECT_P2P = 3,
+  ONECAT_COMM_TRANSPORT_PCIE_HOST_MAPPED = 4,
+  ONECAT_COMM_TRANSPORT_NCCL = 5
+} OnecatCommTransport;
+
+OnecatCommTransport onecat_comm_transport(OnecatComm comm);
+
+// Routes large all-reduces of a PCIe local group (host-mapped or direct PCIe P2P) through the copy
+// engines instead of the SM kernels while preserving exact rs_ag_order.cuh bit parity:
+// - PCIE_HOST_MAPPED: pipelined D2H -> multi-threaded host AVX2/F16C L3 reduce -> full-duplex H2D
+//   (0 B GPU VRAM staging, 1x D2H + 1x H2D traffic, SMs 100% free).
+// - PCIE_DIRECT_P2P: pipelined cudaMemcpyPeerAsync RS+AG on the copy engines (0 B extra VRAM).
+// Enabled by default on PCIe local groups; smaller and graph-captured all-reduces keep the GPU
+// kernels. Every rank of the group toggles it at the same point of its call sequence.
+// Requires a non-default stream and at most 4 distinct issuing streams per rank and group; every
+// rank calls it from its own thread. ONECAT_ERR_UNSUPPORTED on NVLink, NCCL, or single-GPU comms.
 OnecatStatus onecat_comm_set_copy_path(OnecatComm comm, bool enabled);
 
 // High-speed NVLink P2P / NCCL AllReduce (sum) in FP16 or FP32.
 OnecatStatus onecat_comm_all_reduce(OnecatComm comm, const void* send_buf,
                                     void* recv_buf, size_t count,
                                     OnecatDtype dtype, OnecatStream stream);
+
+// Transport-agnostic asynchronous copy-engine AllReduce (sum) in FP16 or FP32
+// for two-part prefill compute/comm overlap across NVLink full-mesh, direct PCIe
+// P2P, and host-mapped PCIe. Returns a non-zero opaque token in `*out_token` to
+// pass to `onecat_comm_all_reduce_end` on the same stream (returns `0` when
+// `count == 0`, or ONECAT_ERR_UNSUPPORTED on single-GPU, NCCL, dual-island,
+// small counts below RS+AG, or during CUDA Graph capture).
+// At most 2 tokens may be in flight simultaneously per rank, completed in FIFO
+// order across all ranks. In-place `send_buf == recv_buf` is supported.
+OnecatStatus onecat_comm_all_reduce_begin(OnecatComm comm, const void* send_buf,
+                                          void* recv_buf, size_t count,
+                                          OnecatDtype dtype,
+                                          OnecatStream stream,
+                                          uint64_t* out_token);
+
+OnecatStatus onecat_comm_all_reduce_end(OnecatComm comm, uint64_t token,
+                                        OnecatStream stream);
 
 // Broadcast raw bytes from `root_rank` across peers (used by .1cw weight loader
 // for 100+ GB/s NVLink shared-weight replication).
@@ -107,6 +133,12 @@ OnecatStatus onecat_comm_all_reduce_rms_norm_fp16(
     OnecatComm comm, const OnecatCommRmsNormDesc* desc, OnecatStream stream);
 
 OnecatStatus onecat_comm_barrier(OnecatComm comm, OnecatStream stream);
+
+// Forgets where the peers keep their buffers. Some collectives ask for that once
+// for each buffer of their own rank and never again. Every rank calls this when
+// the buffers it used with `comm` are gone, before the first collective with new
+// ones. Waits for nothing.
+OnecatStatus onecat_comm_forget_buffers(OnecatComm comm);
 
 // Aborts the collectives of the comm's group after a rank failed: every rank
 // that waits for data of a peer inside a kernel of the group (graph or not)
@@ -187,6 +219,23 @@ OnecatStatus onecat_comm_1stage_push_sandwich_norm_fp16(
 OnecatStatus onecat_comm_prefill_sandwich_norm_fp16(
     OnecatComm comm, const OnecatCommSandwichNormDesc* desc, OnecatStream stream);
 
+// The same step in the way of onecat_comm_all_reduce_begin: the copy engines
+// carry the rows while the stream goes on with other work. `begin` sends the
+// partial sums to the ranks that finish the rows, `finish` sums and norms a
+// rank's own rows on `stream` and sends them to all, and
+// onecat_comm_all_reduce_end waits for the others' (and does what `finish` does
+// if it was not called). At most 2 of both kinds in flight. Full-mesh NVLink or
+// direct PCIe P2P, 2 or 4 ranks, not in a graph. Each rank finishes
+// ceil(num_tokens / ranks) rows, at most 32 MiB / (ranks - 1) of them, and only
+// those rows of its `residual_inout` are updated. `residual_out` (optional, on
+// all ranks or none) takes the finished residual of all rows, laid out like
+// `residual_inout`.
+OnecatStatus onecat_comm_sandwich_norm_begin(
+    OnecatComm comm, const OnecatCommSandwichNormDesc* desc, void* residual_out,
+    OnecatStream stream, uint64_t* out_token);
+OnecatStatus onecat_comm_sandwich_norm_finish(OnecatComm comm, uint64_t token,
+                                              OnecatStream stream);
+
 // 1-stage zero-barrier sentinel-push AllReduce + multi-stream wide residual
 // write + optional dual-read RMSNorm (FP16).
 typedef struct OnecatCommWideResDesc {
@@ -238,6 +287,14 @@ OnecatStatus onecat_comm_top1x_argmax(OnecatComm comm, const void* local_packed,
                                       int32_t* out_ids, int32_t num_rows,
                                       OnecatStream stream);
 
+// 1-RTT greedy Top-1 argmax over separate local_vals (FP32) and local_ids (INT32)
+// arrays across TP2/TP4/TP8 (NVLink & direct PCIe P2P) and TP2/TP4 (host-mapped PCIe).
+OnecatStatus onecat_comm_top1x_argmax_split(OnecatComm comm,
+                                            const float* local_vals,
+                                            const int32_t* local_ids,
+                                            int32_t* out_ids, int32_t num_rows,
+                                            OnecatStream stream);
+
 OnecatStatus onecat_p2p_ll_init(OnecatComm comm, void** out_handle);
 void onecat_p2p_ll_release(void* handle);
 OnecatStatus onecat_p2p_ll_get_bufs(void* handle, void* out_bufs);
@@ -269,6 +326,62 @@ typedef struct OnecatP2pArConvRmsNormDesc {
 // `out_norm` must not lie over `partial`: a row also reads the one before it.
 OnecatStatus onecat_p2p_ll_ar_conv_rmsnorm(
     void* handle, const OnecatP2pArConvRmsNormDesc* desc, OnecatStream stream);
+
+OnecatStatus onecat_p2p_ll_all_gather_cols_fp16(
+    void* handle, const void* local_in, void* out_full, int32_t num_rows,
+    int32_t local_cols, OnecatStream stream);
+
+OnecatStatus onecat_p2p_ll_vocab_embed_rmsnorm(
+    void* handle, const int32_t* token_ids, const void* embed_weight,
+    const void* norm_weight, void* out_norm, float* out_res_f32,
+    int32_t num_tokens, int32_t hidden_size, int32_t vocab_local,
+    int32_t vocab_offset, float eps, OnecatStream stream);
+
+OnecatStatus onecat_p2p_ll_topk_merge(
+    void* handle, const float* local_vals, const int32_t* local_ids,
+    float* out_vals, int32_t* out_ids, int32_t num_rows, int32_t top_k,
+    OnecatStream stream);
+
+
+typedef struct OnecatCommQkvRecvSplitRmsNormDesc {
+  const void* local_in_fp16;      // [num_tokens, q_lora_rank + kv_dim] FP16 local escaped partial
+  const void* q_norm_weight_fp16; // [q_lora_rank] FP16
+  void* out_q_latent_fp16;        // [num_tokens, q_lora_rank] FP16
+  void* out_kv_raw_fp16;          // [num_tokens, kv_dim] FP16
+  int32_t num_tokens;
+  int32_t q_lora_rank;
+  int32_t kv_dim;
+  float eps;
+} OnecatCommQkvRecvSplitRmsNormDesc;
+
+OnecatStatus onecat_comm_1stage_qkv_recv_split_rmsnorm_fp16(
+    OnecatComm comm, const OnecatCommQkvRecvSplitRmsNormDesc* desc,
+    OnecatStream stream);
+
+typedef struct OnecatCommPushRmsNormF32Desc {
+  float* src_f32;                 // [num_tokens, hidden_size] FP32 local partial
+  void* hidden_out_fp16;          // [num_tokens, hidden_size] FP16 normed output
+  void* residual_inout_fp16;      // [num_tokens, hidden_size] FP16 residual (updated in-place)
+  const void* norm_weight_fp16;   // [hidden_size] FP16
+  int32_t num_tokens;
+  int32_t hidden_size;
+  float eps;
+  bool zero_src_f32;              // If true, zeroes src_f32[0..num_tokens*hidden_size) after read
+} OnecatCommPushRmsNormF32Desc;
+
+OnecatStatus onecat_comm_1stage_push_rms_norm_f32_in(
+    OnecatComm comm, const OnecatCommPushRmsNormF32Desc* desc,
+    OnecatStream stream);
+
+// Fused MoE route-sum (FP16 down_slots + optional FP16 shared -> FP32) +
+// TP4 NVLink Pipelined RS-AG FP32 AllReduce (bit-exact FP32 across arbitrary M,
+// automatically chunked to fit stage_in/stage_out).
+// Returns ONECAT_ERR_UNSUPPORTED if comm is not TP4 full-mesh NVLink P2P
+// (caller falls back cleanly to route_sum + all_reduce).
+OnecatStatus onecat_comm_p2p_moe_route_sum_allreduce_fp32(
+    OnecatComm comm, const void* down_slots_fp16, const int32_t* inv_perm,
+    const void* shared_out_fp16, float* out_fp32, int32_t num_tokens,
+    int32_t hidden_size, int32_t top_k, OnecatStream stream);
 
 #ifdef __cplusplus
 }

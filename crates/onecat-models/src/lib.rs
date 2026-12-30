@@ -5,11 +5,20 @@
 pub mod blocks;
 pub mod deepseek_v41;
 pub mod gemma4;
+pub mod glm_loop;
 pub mod inkling2;
 mod linear_weight;
 pub mod llama_qwen;
+pub mod looped_pp;
 pub mod mistral5;
 pub mod muse_glimmer;
+mod pipeline_stage;
+pub use pipeline_stage::{
+    PP_ASYNC_MAX_TOKENS, PP_RING_SLOTS, PipelineStage, PipelineStageConfig, PipelineStageVisitor,
+    StageBuilder, StageSpeculator, handover_ring_slot_bytes, visit_pipeline_stage,
+};
+#[cfg(test)]
+mod pipeline_stage_tests;
 pub mod qwen35_dense;
 pub mod qwen4_moe;
 pub mod recipe;
@@ -29,11 +38,16 @@ pub use blocks::{
     CANCEL_PACER_MIN_TOKENS, ForwardOutcome, LayerCancelPacer, PoolingStrategy, SpecGpuTiming,
     StepCancelContext, StepCancelGate, decode_f32_base64, encode_f32_base64, pool_and_normalize,
 };
-pub use deepseek_v41::DeepseekV41Rank;
+pub use deepseek_v41::{DeepseekV41Rank, DraftTicket};
 pub use gemma4::Gemma4Rank;
+pub use glm_loop::GlmLoopRank;
 pub use inkling2::Inkling2Rank;
 pub use linear_weight::LinearWeight;
 pub use llama_qwen::LlamaQwenRank;
+pub use looped_pp::{
+    LOOPED_PP_PASS_B_GRAPH_BIT, LoopedAltIoShape, LoopedExecEnv, LoopedPpConfig, LoopedPpPass,
+    LoopedPpStage, LoopedPpStageInfo, LoopedSpecVerifyCommit, init_looped_pp_stage,
+};
 pub use mistral5::Mistral5Rank;
 pub use muse_glimmer::MuseGlimmerRank;
 pub use qwen4_moe::{PleWarmupSnapshot, Qwen4MoeRank, ple_warmup_status};
@@ -48,6 +62,8 @@ pub use runner_io::{
 pub const MTP_DRAFT_GRAPH_BASE: u64 = 0x10000;
 pub const MTP_VERIFY_GRAPH_BASE: u64 = 0x20000;
 pub const MTP_SYNC_GRAPH_BASE: u64 = 0x30000;
+/// The MTP draft whose tokens are drawn on the GPU under each request's sampling parameters.
+pub const MTP_SAMPLED_DRAFT_GRAPH_BASE: u64 = 0x40000;
 
 /// Two-dimensional CUDA Graph cache key for `(bucket_size, k)` speculative tiers.
 /// Keeps `base + bucket_size` for `k == max_k` and separates secondary tiers `k < max_k`
@@ -141,6 +157,22 @@ pub trait ModelRunner: Send {
         num_rows: i32,
         stream: OnecatStream,
     ) -> Result<*const c_void>;
+
+    /// Maximum rows per chunk supported by [`Self::gather_full_logits_range`].
+    fn lm_head_max_full_logit_rows(&self) -> usize {
+        1
+    }
+
+    /// Gathers full `[num_rows, vocab_size]` FP16 logits starting at `row_start`.
+    fn gather_full_logits_range(
+        &self,
+        _comm: Option<&Comm>,
+        _row_start: usize,
+        _num_rows: usize,
+        _stream: OnecatStream,
+    ) -> Result<*const c_void> {
+        Ok(self.logits_ptr())
+    }
 
     /// Maximum `max_kv_len` valid for captured decode CUDA Graphs.
     fn graph_max_kv_len(&self) -> i32;
@@ -254,6 +286,22 @@ pub trait ModelRunner: Send {
         false
     }
 
+    /// Bytes currently retained in lazy runtime vision scratch buffers (used to avoid double-counting
+    /// the post-KV vision headroom when gating lazy CUDA Graph capture).
+    fn vision_workspace_retained_bytes(&self) -> usize {
+        0
+    }
+
+    /// Pre-encodes uncached images into the runner's `VisionEmbedCache` while idle.
+    fn warm_vision_cache(
+        &mut self,
+        _sess: &Session,
+        _vision_inputs: &[VisionStepInput],
+        _stream: OnecatStream,
+    ) -> Result<usize> {
+        Ok(0)
+    }
+
     /// Number of speculative MTP draft tokens per round (0 when disabled).
     fn mtp_steps(&self) -> usize {
         0
@@ -307,6 +355,22 @@ pub trait ModelRunner: Send {
         _stream: OnecatStream,
     ) -> Result<()> {
         bail!("MTP draft forward not supported by this model runner")
+    }
+
+    /// Whether a draft of `bucket_size` rows can be sampled on the GPU. Its graph is then
+    /// captured beside the greedy one, after the same `prepare_mtp_draft_capture`.
+    fn has_sampled_mtp_draft(&self, _bucket_size: usize) -> bool {
+        false
+    }
+
+    fn forward_sampled_mtp_draft_prepared(
+        &mut self,
+        _sess: &Session,
+        _comm: Option<&Comm>,
+        _bucket_size: usize,
+        _stream: OnecatStream,
+    ) -> Result<()> {
+        bail!("sampled MTP draft not supported by this model runner")
     }
 
     fn prepare_mtp_verify_capture(
@@ -403,6 +467,20 @@ pub trait ModelRunner: Send {
     /// acceptance commit and can be piggybacked onto the next `WorkerCmd::MtpRound`.
     fn mtp_sync_launched_in_round(&self) -> bool {
         false
+    }
+
+    /// Runs the post-verify sync of a sampled round as soon as this rank knows the verdict, so the
+    /// coordinator's own sync for that round has nothing left to do. A runner without support does
+    /// nothing here and syncs on the coordinator's word.
+    fn launch_mtp_sync_in_round(
+        &mut self,
+        _sess: &Session,
+        _comm: Option<&Comm>,
+        _graph_cache: &GraphCache,
+        _sync: &MtpSyncInput,
+        _stream: OnecatStream,
+    ) -> Result<()> {
+        Ok(())
     }
 
     /// Consumes the sparse draft distribution `q` recorded during the immediately preceding
@@ -533,8 +611,8 @@ pub trait ModelRunner: Send {
         false
     }
 
-    /// Executes one backbone-only forward pass (no LM head) for `step` using caller-managed
-    /// temporary KV/state slots and returns `[step.num_tokens * hidden_size]` FP32 final
+    /// Executes one backbone-only forward pass (no LM head) for `step`, which `prepare_step` has
+    /// taken in, using caller-managed temporary KV/state slots and returns `[step.num_tokens * hidden_size]` FP32 final
     /// normalized hidden states on rank 0 (empty `Some(Vec::new())` on rank > 0, or `Ok(None)`
     /// when unsupported).
     fn embed_step(
@@ -641,6 +719,14 @@ pub fn start_rank_sidecar_prefetch(
     }
 }
 
+/// Which tensors of the weight arena the model copies while it loads and then gives back.
+pub fn tensors_freed_after_load(model_cfg: &ModelConfig) -> fn(&str) -> bool {
+    match model_cfg.family {
+        ModelFamily::Mistral5 => mistral5::is_fused_at_load,
+        _ => |_| false,
+    }
+}
+
 /// Instantiates the right rank model runner for the resolved `SM70ExecutionPlan`.
 pub fn build_model_runner(
     sess: &Session,
@@ -669,6 +755,10 @@ pub fn build_model_runner(
         }
         ModelFamily::DeepseekV41 => {
             let runner = DeepseekV41Rank::new(sess, arena, model_cfg, plan, rank)?;
+            Ok(Box::new(runner))
+        }
+        ModelFamily::GlmLoop => {
+            let runner = GlmLoopRank::new_with_pp(sess, arena, model_cfg, plan, rank, None)?;
             Ok(Box::new(runner))
         }
         ModelFamily::Gemma4 => {

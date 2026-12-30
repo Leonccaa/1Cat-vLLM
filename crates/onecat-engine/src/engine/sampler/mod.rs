@@ -21,9 +21,11 @@ use onecat_ops::{
 use crate::request::{MAX_TOP_LOGPROBS, SamplingParams, TokenLogprobInfo, TokenMaskProvider};
 use crate::scheduler::PenaltyHistoryCsr;
 
+mod fp16_scan;
 mod leviathan;
 mod shortlist;
 mod spec;
+mod whole_rows;
 use self::shortlist::try_gather_shortlist;
 pub(crate) use self::shortlist::{Shortlist, covers_nucleus_for, shortlist_for};
 #[cfg(test)]
@@ -32,7 +34,7 @@ mod tests;
 use self::spec::upload_staged_row_params;
 #[allow(unused_imports)]
 pub(in crate::engine) use self::spec::{
-    execute_sparse_spec_rejection, execute_sparse_spec_rejection_masked,
+    SpecVerdict, execute_sparse_spec_rejection, execute_sparse_spec_rejection_masked,
 };
 pub(crate) use self::spec::{full_vocab_chunks, match_spec_samples};
 

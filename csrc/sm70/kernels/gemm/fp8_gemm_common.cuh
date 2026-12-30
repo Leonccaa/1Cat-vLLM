@@ -19,6 +19,40 @@
 
 namespace onecat::sm70::fp8_detail {
 
+// One block scale as FP32. FP32 scales (block-32 / block-128 checkpoints) are
+// used as stored; MX32 scales are E8M0 bytes, exactly 2^(e - 127), rebuilt from
+// the byte without a table.
+__device__ __forceinline__ float block_scale_f32(float scale) { return scale; }
+__device__ __forceinline__ float block_scale_f32(uint8_t e8m0) {
+  return onecat::sm70::e8m0_to_f32(e8m0);
+}
+
+// The factor of E8M0 byte `index` of a word of four.
+__device__ __forceinline__ float block_scale_f32(uint32_t e8m0x4, int index) {
+  return block_scale_f32(static_cast<uint8_t>(e8m0x4 >> (8 * index)));
+}
+
+// Scale block of weight row `row` / K element `k_index`. MX32 (byte scales) has
+// the fixed 1 x 32 block, so no integer division by the runtime block size is
+// needed.
+template <typename ScaleT>
+__device__ __forceinline__ int scale_row_block(int row, int block_n) {
+  if constexpr (std::is_same_v<ScaleT, uint8_t>) {
+    return row;
+  } else {
+    return row / block_n;
+  }
+}
+
+template <typename ScaleT>
+__device__ __forceinline__ int scale_k_block(int k_index, int block_k) {
+  if constexpr (std::is_same_v<ScaleT, uint8_t>) {
+    return k_index >> 5;
+  } else {
+    return k_index / block_k;
+  }
+}
+
 static __device__ __forceinline__ void fp8_scale_h2x4_safe(
     half2& h0, half2& h1, half2& h2, half2& h3, float sc) {
   const float asc = fabsf(sc);
@@ -172,6 +206,9 @@ static __device__ __forceinline__ void qpn8_store_elem(half* __restrict__ output
 OnecatStatus launch_fp8_direct_kernel(const OnecatGemmFp8Desc* desc,
                                       int block_n, int block_k, int num_kb,
                                       cudaStream_t stream);
+
+OnecatStatus launch_fp8_qpn8_grouped2_prefill_sm70(
+    OnecatSession sess, const OnecatGemmFp8Desc* desc, OnecatStream stream);
 
 OnecatStatus launch_int8_qpn8_non2048(const half* ah, const uint8_t* cw,
                                       const half* sc, half* out0,

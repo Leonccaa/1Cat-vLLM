@@ -14,7 +14,7 @@ use tracing::info;
 
 use crate::LinearWeight;
 use crate::blocks::{
-    BucketedGraphRunner, GraphBucketPolicy, LmHeadConfig, LmHeadWeight, PagedKvArena,
+    BucketedGraphRunner, GraphBucketPolicy, LmHeadConfig, LmHeadWeight, PagedKvArena, SampledDraft,
     TieredKvConfig, TieredKvShared, UnifiedLmHead,
 };
 
@@ -53,7 +53,8 @@ pub(super) fn count_mtp_layers(arena: &WeightArena) -> usize {
 }
 
 pub(super) fn has_mtp_indexer(arena: &WeightArena) -> Result<bool> {
-    Ok(LinearWeight::resolve_opt(arena, "mtp.layers.0.self_attn.indexer.index_qk_proj")?.is_some())
+    let proj = LinearWeight::resolve_opt(arena, "mtp.layers.0.self_attn.indexer.index_qk_proj")?;
+    Ok(proj.is_some())
 }
 
 /// A single indexed draft layer writes the prefill chunk, then reads just
@@ -68,11 +69,16 @@ pub(super) fn tier_min_hot_pages(
     steps: usize,
     topk: usize,
 ) -> Option<usize> {
-    if layers != 1 || !indexed {
+    if layers != 1 || !indexed || block == 0 {
         return None;
     }
-    let writes = max_tokens.div_ceil(block) + 2 * batch;
-    Some(writes.max(batch * (steps + 1) * topk))
+    let writes = max_tokens
+        .div_ceil(block)
+        .checked_add(batch.checked_mul(2)?)?;
+    let reads = batch
+        .checked_mul(steps.checked_add(1)?)?
+        .checked_mul(topk)?;
+    Some(writes.max(reads))
 }
 
 /// Input projection scheme for standalone MTP.
@@ -86,6 +92,7 @@ pub(super) enum Qwen4MtpInputProj {
         fc_hidden: LinearWeight,
         pre_fc_norm_embedding: DevicePtr,
         pre_fc_norm_hidden: DevicePtr,
+        hidden_norm_groups: i32,
         per_branch_hidden_norm: bool,
     },
     /// Standard Qwen3.5/3.6-MoE single-stream MTP projection:
@@ -123,8 +130,8 @@ impl Qwen4MtpShared {
         self.tiered_kv.as_ref().filter(|t| t.is_overflow_active())
     }
 
-    // The next draft step immediately reuses the lane's write slots. Join
-    // before reuse, including the KV-only prefill path with no attention.
+    // Reads can evict writes and KV-only prefill immediately reuses the slots.
+    // Stream order guarantees visibility without a write-behind fork and join.
     pub(super) fn flush_tiered_writes(
         &self,
         scratch: Option<&crate::blocks::TieredKvLaneScratch>,
@@ -132,10 +139,8 @@ impl Qwen4MtpShared {
         tokens: i32,
         stream: OnecatStream,
     ) -> Result<()> {
-        if let (Some(tier), Some(lane)) = (self.active_tier(), scratch)
-            && lane.flush_layer_writes(tier, &self.kv_arena, 0, slots, tokens, stream)?
-        {
-            lane.join_write_behind(tier, stream)?;
+        if let (Some(tier), Some(lane)) = (self.active_tier(), scratch) {
+            lane.flush_layer_inline(tier, &self.kv_arena, 0, slots, tokens, stream)?;
         }
         Ok(())
     }
@@ -270,7 +275,7 @@ pub(super) struct Qwen4MtpState {
     pub(super) last_verify_k: usize,
     pub(super) last_verify_eff_b: usize,
     pub(super) last_verify_used_graph: bool,
-    pub(super) stochastic: Option<crate::blocks::SpecStochasticScratch>,
+    pub(super) sampled: SampledDraft,
     pub(super) last_draft_dist: Option<crate::DraftTopKDist>,
 }
 
@@ -315,7 +320,7 @@ pub(super) fn init_mtp_state(
     block_size: i32,
     kv_codec: KvCodecKind,
     total_kv_blocks: usize,
-    tier: Option<TieredKvConfig>,
+    tier: Option<(TieredKvConfig, &TieredKvShared)>,
     qsa_index: &QsaIndexLayout,
     qsa_ring_slot_bytes: usize,
     total_gdn_slots: usize,
@@ -345,20 +350,30 @@ pub(super) fn init_mtp_state(
         let pre_fc_norm_embedding = arena
             .get_opt("mtp.pre_fc_norm_embedding.weight")
             .map_or(DevicePtr::null(), |(_, p)| DevicePtr::from_raw(p));
-        let (pre_fc_norm_hidden, per_branch_hidden_norm) =
-            match arena.get_opt("mtp.pre_fc_norm_hidden.weight") {
-                Some((meta, p)) => {
-                    let per_branch =
-                        meta.shape.first().copied().unwrap_or(0) == (seq_hidden_dim as i64);
-                    (DevicePtr::from_raw(p), per_branch)
+        // GGUF NextN normalizes the flattened residual before splitting it into HC streams.
+        let (pre_fc_norm_hidden, hidden_norm_groups, per_branch_hidden_norm) =
+            if let Some((meta, p)) = arena.get_opt("mtp.nextn.hnorm.weight") {
+                anyhow::ensure!(
+                    meta.shape == [seq_hidden_dim as i64],
+                    "invalid NextN hnorm width"
+                );
+                (DevicePtr::from_raw(p), 1, false)
+            } else {
+                match arena.get_opt("mtp.pre_fc_norm_hidden.weight") {
+                    Some((meta, p)) => {
+                        let per_branch =
+                            meta.shape.first().copied().unwrap_or(0) == (seq_hidden_dim as i64);
+                        (DevicePtr::from_raw(p), hc_count, per_branch)
+                    }
+                    None => (DevicePtr::null(), hc_count, false),
                 }
-                None => (DevicePtr::null(), false),
             };
         Qwen4MtpInputProj::FlashNextHc {
             fc_embedding,
             fc_hidden,
             pre_fc_norm_embedding,
             pre_fc_norm_hidden,
+            hidden_norm_groups,
             per_branch_hidden_norm,
         }
     } else {
@@ -532,7 +547,7 @@ pub(super) fn init_mtp_state(
     let kv_arena = PagedKvArena::alloc_dcp(
         sess,
         num_layers,
-        tier.map_or(total_kv_blocks, |cfg| cfg.l1_hot_virtual_blocks + 1),
+        tier.map_or(total_kv_blocks, |(cfg, _)| cfg.l1_hot_virtual_blocks + 1),
         block_size as usize,
         local_kv_heads as usize,
         head_dim as usize,
@@ -546,7 +561,18 @@ pub(super) fn init_mtp_state(
         bail!("tiered MTP requires a single QSA draft layer");
     }
     let tiered_kv = tier
-        .map(|cfg| TieredKvShared::alloc(sess, &kv_arena, cfg, rank, stream))
+        .map(|(cfg, target)| {
+            // Fast-path IDs are bounded by the smallest target across ranks.
+            // This rank's physical target capacity excludes its dummy page.
+            TieredKvShared::alloc_with_identity(
+                sess,
+                &kv_arena,
+                cfg,
+                target.hot_capacity(),
+                rank,
+                stream,
+            )
+        })
         .transpose()?;
     let mut k_idx_caches = Vec::new();
     let mut qsa_raw_k_rings = Vec::new();
@@ -684,7 +710,7 @@ pub(super) fn init_mtp_state(
         last_verify_k: 0,
         last_verify_eff_b: 0,
         last_verify_used_graph: false,
-        stochastic: None,
+        sampled: SampledDraft::alloc(sess, max_b, k_cap, tp_size, stream)?,
         last_draft_dist: None,
     })
 }

@@ -25,6 +25,7 @@ use crate::pack_vision::pack_vision_tensors_to_writers;
 use crate::source::{SourceDtype, WeightSource};
 
 mod config_json;
+mod qwen4;
 #[cfg(test)]
 mod tests;
 mod tokenizer;
@@ -36,6 +37,7 @@ mod writer_hybrid;
 
 pub use config_json::synthesize_gguf_config_json;
 use config_json::write_gguf_config_json;
+pub(crate) use tokenizer::has_current_tokenizer_schema;
 pub use tokenizer::{
     GGUF_TOKENIZER_SCHEMA_VERSION, detect_stale_gguf_tokenizer_pack,
     is_gguf_pack_tokenizer_current, synthesize_gguf_tokenizer_json,
@@ -50,6 +52,8 @@ pub(super) struct GgufModelSpec {
     pub(super) hidden_size: usize,
     pub(super) intermediate_size: usize,
     pub(super) num_layers: usize,
+    embedded_mtp: bool,
+    ple: Option<qwen4::PleSpec>,
     pub(super) num_heads: usize,
     pub(super) num_kv_heads: usize,
     pub(super) head_dim: usize,
@@ -148,7 +152,7 @@ pub fn pack_gguf_to_onecw_with_sidecars(
         .with_context(|| format!("failed to create pack output dir '{}'", out_dir.display()))?;
 
     let src = GgufSource::open(gguf_path)?;
-    let spec = extract_gguf_spec(&src, tp_size)?;
+    let mut spec = extract_gguf_spec(&src, tp_size)?;
     let mmproj = sidecars
         .mmproj
         .map(|p| MmprojSource::open_for_text(p, &spec.gguf_arch, spec.hidden_size))
@@ -173,6 +177,23 @@ pub fn pack_gguf_to_onecw_with_sidecars(
     } else {
         DraftKind::None
     };
+    // An explicit drafter takes precedence and must not collide with embedded mtp.* weights.
+    spec.embedded_mtp &= draft_kind == DraftKind::None;
+    let output_has = |name: &str| out_dir.join(name).symlink_metadata().is_ok();
+    if output_has("ple_meta.json")
+        || output_has("ple_ngram_gguf.bin")
+        || (spec.ple.is_some() && output_has("rank0.1cw"))
+    {
+        bail!(
+            "refusing to mix PLE and existing weights in '{}'; use an empty output directory",
+            out_dir.display()
+        );
+    }
+    let ple_bytes = if let Some(ple) = &spec.ple {
+        ple.write_table(&src, out_dir)?
+    } else {
+        0
+    };
     info!(
         gguf = %src.path().display(),
         shards = src.shard_count(),
@@ -183,7 +204,8 @@ pub fn pack_gguf_to_onecw_with_sidecars(
         hidden = spec.hidden_size,
         experts = spec.num_experts,
         tp = tp_size,
-        has_draft = draft_kind != DraftKind::None,
+        has_draft = spec.embedded_mtp || draft_kind != DraftKind::None,
+        has_ple = spec.ple.is_some(),
         has_vision = mmproj.is_some(),
         "packing GGUF weights to native .1cw in pure Rust"
     );
@@ -289,9 +311,9 @@ pub fn pack_gguf_to_onecw_with_sidecars(
         !copied_tok_json,
     )?;
 
-    let has_mtp = draft_kind == DraftKind::Dmtp;
+    let has_mtp = spec.embedded_mtp || draft_kind == DraftKind::Dmtp;
     let has_dflash2 = draft_kind == DraftKind::DFlash2;
-    let total_disk_bytes: u64 = rank_stats.iter().map(|s| s.file_bytes).sum();
+    let total_disk_bytes = rank_stats.iter().map(|s| s.file_bytes).sum::<u64>() + ple_bytes;
     let arena_bytes = rank_stats.first().map_or(0, |s| s.arena_bytes);
     let replicated_bytes = rank_stats.first().map_or(0, |s| s.replicated_bytes);
     let elapsed_s = t0.elapsed().as_secs_f64();
@@ -312,6 +334,8 @@ pub fn pack_gguf_to_onecw_with_sidecars(
         "dedup_replicated": dedup_replicated && tp_size > 1,
         "lm_head_sharded": spec.lm_head_sharded,
         "has_mtp": has_mtp,
+        "has_ple": spec.ple.is_some(),
+        "ple_bytes": ple_bytes,
         "has_dflash2": has_dflash2,
         "has_vision": mmproj.is_some(),
         "mmproj": mmproj.as_ref().map(|m| m.path().display().to_string()),
@@ -368,7 +392,7 @@ fn extract_gguf_spec(src: &GgufSource, tp_size: usize) -> Result<GgufModelSpec> 
         );
     }
     let (vocab_size, hidden_size) = (embed.shape[0], md.hidden_size().unwrap_or(embed.shape[1]));
-    let num_layers = md.num_layers().unwrap_or_else(|| {
+    let blocks = md.num_layers().unwrap_or_else(|| {
         (0..)
             .take_while(|n| {
                 src.meta(&format!("blk.{n}.attn_norm.weight")).is_some()
@@ -376,9 +400,21 @@ fn extract_gguf_spec(src: &GgufSource, tp_size: usize) -> Result<GgufModelSpec> 
             })
             .count()
     });
-    if num_layers == 0 {
-        bail!("GGUF reports 0 transformer layers");
+    let is_qwen4 = matches!(gguf_arch.as_str(), "qwen4exp" | "qwen4" | "qwen4moe");
+    let nextn = if is_qwen4 && let Some(n) = md.get(&format!("{gguf_arch}.nextn_predict_layers")) {
+        n.as_usize().context("invalid Qwen4 nextn_predict_layers")?
+    } else {
+        0
+    };
+    if nextn > 1 || nextn >= blocks {
+        bail!("unsupported GGUF block_count={blocks}, nextn_predict_layers={nextn}");
     }
+    let num_layers = blocks - nextn;
+    // llama.cpp probes eh_proj: nextn_predict_layers=1 without it is a trunk-only file.
+    let embedded_mtp = nextn == 1
+        && src
+            .meta(&format!("blk.{num_layers}.nextn.eh_proj.weight"))
+            .is_some();
 
     let num_experts = get_u("expert_count")
         .or_else(|| {
@@ -559,7 +595,8 @@ fn extract_gguf_spec(src: &GgufSource, tp_size: usize) -> Result<GgufModelSpec> 
     };
 
     let (hc_count, hc_lowrank) = if has_hc {
-        let count = get_u("hc_count")
+        let count = get_u("hyper_connection.count")
+            .or_else(|| get_u("hc_count"))
             .or_else(|| {
                 src.meta("output_hc_norm.weight")
                     .or_else(|| src.meta("blk.0.hc_attn_norm.weight"))
@@ -570,7 +607,8 @@ fn extract_gguf_spec(src: &GgufSource, tp_size: usize) -> Result<GgufModelSpec> 
                     })
             })
             .unwrap_or(4);
-        let lowrank = get_u("hc_lowrank")
+        let lowrank = get_u("hyper_connection.low_rank")
+            .or_else(|| get_u("hc_lowrank"))
             .or_else(|| {
                 src.meta("blk.0.hc_attn_down.weight")
                     .or_else(|| src.meta("output_hc_down.weight"))
@@ -608,6 +646,19 @@ fn extract_gguf_spec(src: &GgufSource, tp_size: usize) -> Result<GgufModelSpec> 
     let lm_head_sharded = has_output_weight && tp_size > 1 && vocab_size.is_multiple_of(tp_size);
     let (primary_ggml_quant, avg_bits_per_weight) = summarize_layer0_quant(src, tp_size);
 
+    let ple = if is_qwen4 {
+        qwen4::PleSpec::read(
+            src,
+            &gguf_arch,
+            num_layers,
+            hidden_size,
+            hc_count,
+            hc_lowrank,
+            embedded_mtp,
+        )?
+    } else {
+        None
+    };
     Ok(GgufModelSpec {
         gguf_arch,
         hf_arch,
@@ -616,6 +667,8 @@ fn extract_gguf_spec(src: &GgufSource, tp_size: usize) -> Result<GgufModelSpec> 
         hidden_size,
         intermediate_size,
         num_layers,
+        embedded_mtp,
+        ple,
         num_heads,
         num_kv_heads,
         head_dim,

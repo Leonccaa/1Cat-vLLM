@@ -6,6 +6,8 @@ use std::io::Cursor;
 
 use anyhow::{Context, Result, bail};
 use base64::Engine as _;
+use image::ImageDecoder as _;
+use image::metadata::Orientation;
 
 use crate::preprocess::RgbImage;
 
@@ -14,6 +16,16 @@ pub const MAX_IMAGE_DIM: u32 = 16_384;
 /// Hard total pixel cap (`width * height <= 64M` pixels) enforced prior to decoding/resizing.
 pub const MAX_IMAGE_PIXELS: u64 = 67_108_864;
 const MAX_DECODE_ALLOC_BYTES: u64 = MAX_IMAGE_PIXELS * 4;
+
+/// How a transparent picture becomes RGB.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Transparency {
+    /// The alpha channel is dropped and the colour stored beneath it is kept
+    /// (`PIL.Image.convert("RGB")`).
+    Discard,
+    /// The picture is laid over white.
+    OverWhite,
+}
 
 /// Validates image width/height against `MAX_IMAGE_DIM` and `MAX_IMAGE_PIXELS` before allocation.
 pub(crate) fn validate_image_dims(width: usize, height: usize) -> Result<()> {
@@ -226,49 +238,83 @@ fn default_image_limits() -> image::Limits {
     limits
 }
 
-fn decode_via_image_crate(bytes: &[u8]) -> std::result::Result<RgbImage, ImageDecodeFailure> {
-    let mut probe = image::ImageReader::new(Cursor::new(bytes))
-        .with_guessed_format()
-        .map_err(|e| ImageDecodeFailure::Other(e.to_string()))?;
-    probe.limits(default_image_limits());
-    let (w, h) = match probe.into_dimensions() {
-        Ok(dims) => dims,
-        Err(image::ImageError::Limits(e)) => {
-            return Err(ImageDecodeFailure::Limit(format!(
-                "image exceeds decode limits: {e}"
-            )));
+/// Composites straight alpha over white, rounding like Pillow (`Image.alpha_composite` on an opaque
+/// background).
+fn over_white(img: image::DynamicImage) -> image::RgbImage {
+    // Takes the picture over: an RGBA8 buffer is read in place, not copied.
+    let rgba = img.into_rgba8();
+    let mut rgb = image::RgbImage::new(rgba.width(), rgba.height());
+    for (out, px) in rgb.pixels_mut().zip(rgba.pixels()) {
+        let alpha = u32::from(px[3]);
+        for c in 0..3 {
+            let v = u32::from(px[c]) * alpha + 255 * (255 - alpha) + 128;
+            out[c] = (((v >> 8) + v) >> 8) as u8;
         }
-        Err(e) => return Err(ImageDecodeFailure::Other(e.to_string())),
-    };
-    validate_image_dims(w as usize, h as usize)
-        .map_err(|e| ImageDecodeFailure::Limit(e.to_string()))?;
+    }
+    rgb
+}
 
+impl From<image::ImageError> for ImageDecodeFailure {
+    fn from(e: image::ImageError) -> Self {
+        match e {
+            image::ImageError::Limits(e) => {
+                Self::Limit(format!("image exceeds decode limits: {e}"))
+            }
+            e => Self::Other(e.to_string()),
+        }
+    }
+}
+
+fn decode_via_image_crate(
+    bytes: &[u8],
+    transparency: Transparency,
+) -> std::result::Result<RgbImage, ImageDecodeFailure> {
     let mut reader = image::ImageReader::new(Cursor::new(bytes))
         .with_guessed_format()
         .map_err(|e| ImageDecodeFailure::Other(e.to_string()))?;
     reader.limits(default_image_limits());
-    let dyn_img = match reader.decode() {
-        Ok(img) => img,
-        Err(image::ImageError::Limits(e)) => {
-            return Err(ImageDecodeFailure::Limit(format!(
-                "image exceeds decode limits: {e}"
-            )));
-        }
-        Err(e) => return Err(ImageDecodeFailure::Other(e.to_string())),
+    let mut decoder = reader.into_decoder()?;
+    // The caps are symmetric in width and height, so they also hold for the upright picture.
+    let (w, h) = decoder.dimensions();
+    validate_image_dims(w as usize, h as usize)
+        .map_err(|e| ImageDecodeFailure::Limit(e.to_string()))?;
+    // EXIF is optional metadata: a chunk that cannot be read leaves the picture as stored.
+    // Some writers keep the JPEG segment's `Exif\0\0` prefix in PNG and WebP chunks.
+    let orientation = decoder
+        .exif_metadata()
+        .ok()
+        .flatten()
+        .and_then(|chunk| {
+            Orientation::from_exif_chunk(chunk.strip_prefix(b"Exif\0\0").unwrap_or(&chunk))
+        })
+        .unwrap_or(Orientation::NoTransforms);
+    let mut limits = default_image_limits();
+    limits.reserve(decoder.total_bytes())?;
+    decoder.set_limits(limits)?;
+    let mut dyn_img = image::DynamicImage::from_decoder(decoder)?;
+    dyn_img.apply_orientation(orientation);
+    let rgb = if transparency == Transparency::OverWhite && dyn_img.color().has_alpha() {
+        over_white(dyn_img)
+    } else {
+        dyn_img.into_rgb8()
     };
-    let rgb = dyn_img.to_rgb8();
     let (rw, rh) = (rgb.width() as usize, rgb.height() as usize);
     validate_image_dims(rw, rh).map_err(|e| ImageDecodeFailure::Limit(e.to_string()))?;
     RgbImage::new(rw, rh, rgb.into_raw()).map_err(|e| ImageDecodeFailure::Other(e.to_string()))
 }
 
 /// Auto-detects PPM (`P6`/`P3`), PNG, JPEG, WebP, BMP, or GIF via `image`, or decodes
-/// raw interleaved RGB when `raw_dims` is supplied.
-pub fn decode_image_bytes(bytes: &[u8], raw_dims: Option<(usize, usize)>) -> Result<RgbImage> {
+/// raw interleaved RGB when `raw_dims` is supplied. Encoded pictures are turned upright as their
+/// EXIF orientation says; `transparency` says how an alpha channel becomes RGB.
+pub fn decode_image_bytes(
+    bytes: &[u8],
+    raw_dims: Option<(usize, usize)>,
+    transparency: Transparency,
+) -> Result<RgbImage> {
     if bytes.len() >= 2 && bytes[0] == b'P' && (bytes[1] == b'6' || bytes[1] == b'3') {
         return decode_ppm(bytes);
     }
-    let img_err = match decode_via_image_crate(bytes) {
+    let img_err = match decode_via_image_crate(bytes, transparency) {
         Ok(rgb) => return Ok(rgb),
         Err(ImageDecodeFailure::Limit(msg)) => bail!("{msg}"),
         Err(ImageDecodeFailure::Other(msg)) => msg,
@@ -286,7 +332,12 @@ pub fn decode_image_bytes(bytes: &[u8], raw_dims: Option<(usize, usize)>) -> Res
 pub fn decode_image_data_url(
     url_or_b64: &str,
     raw_dims: Option<(usize, usize)>,
+    transparency: Transparency,
 ) -> Result<RgbImage> {
     let (_mime, bytes) = decode_base64_data_url(url_or_b64)?;
-    decode_image_bytes(&bytes, raw_dims)
+    decode_image_bytes(&bytes, raw_dims, transparency)
 }
+
+#[cfg(test)]
+#[path = "preprocess_decode_tests.rs"]
+mod tests;

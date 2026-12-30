@@ -24,13 +24,14 @@ use super::lane_boot::{
 use super::lane_worker::LaneWorkerPool;
 use super::single_node_control::{
     CoordinatorExitGuard, PendingAck, PendingControls, absorb_awake_controls, drain_pending_acks,
-    process_awake_controls, recv_rank0_tokens, requeue_unexecuted_step_ops, run_sleeping_iteration,
+    process_awake_controls, recv_rank0_tokens, run_sleeping_iteration,
 };
 use super::single_node_dispatch::{
     DispatchOpts, InFlightWork, LookaheadCtx, RoundWakePacer, broadcast_cmd, commit_standard_step,
     dispatch_work, flush_deferred_sync, plan_lookahead, recv_rank0_mtp_round_paced,
     recv_rank0_tokens_with_adoption,
 };
+use super::submit::requeue_unexecuted_step_ops;
 use super::types::{
     BtRecyclePool, LoopMetrics, SchedulerRebuildConfig, SharedState, WorkerCmd, WorkerResult,
     drain_incoming_fast, reject_incoming_fast,
@@ -84,7 +85,7 @@ pub(super) fn coordinator_loop<T: TokenizerDecode + 'static>(
     let mut pending_controls = PendingControls::default();
     let mut is_sleeping = false;
     let mut main_dirty = MainStreamDirty::default();
-    let mut captured_graphs = CapturedGraphTracker::default();
+    let mut captured_graphs = CapturedGraphTracker::new(sched_cfg.model_family);
     let mut last_kv_overflow_active = false;
     let mut fatal_exit = false;
     let world_size = worker_done_rxs.len();
@@ -448,6 +449,7 @@ pub(super) fn coordinator_loop<T: TokenizerDecode + 'static>(
                         &tokenizer,
                         (&mut pending_emissions, &mut seq_generated, &mut metrics),
                         cur.started_at.elapsed().as_secs_f64(),
+                        &shared.mfu,
                     );
                     shared.record_progress(true);
                     if lookahead_launched {
@@ -559,6 +561,7 @@ pub(super) fn coordinator_loop<T: TokenizerDecode + 'static>(
                                                     &mut metrics,
                                                 ),
                                                 drain_t0.elapsed().as_secs_f64(),
+                                                &shared.mfu,
                                             );
                                         }
                                     }
@@ -671,6 +674,7 @@ pub(super) fn coordinator_loop<T: TokenizerDecode + 'static>(
                     commit_stats.mtp_accepted_tokens,
                     round_us,
                 );
+                super::mfu::record_mtp_round(&shared.mfu, &scheduled_mtp.round);
                 let had_trim = commit_stats.mtp_verified_tokens > commit_stats.mtp_accepted_tokens;
                 shared.push_spec_round_sample(super::telemetry::SpecRoundSample {
                     wall_us: round_us as f32,

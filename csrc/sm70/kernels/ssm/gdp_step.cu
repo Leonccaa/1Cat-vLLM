@@ -6,6 +6,7 @@
 // Compile-time silicon invariants: max_lmem == 0B, regs <= 128, CUDA-Graph safe.
 
 #include "gdp_chunk_prefill.cuh"
+#include "gdp_decode.cuh"
 #include "kernels/ssm/gdn_common.cuh"
 
 #include <climits>
@@ -15,6 +16,7 @@
 namespace {
 
 using onecat::sm70::ceil_div;
+using onecat::sm70::gdp_detail::gdp_compute_decay_mul;
 using onecat::sm70::resolve_device;
 
 // ============================================================================
@@ -60,18 +62,6 @@ __device__ __forceinline__ void gdp_load_conv_w4(
     w2 = __half2float(__ldg(w_row + 2));
     w3 = __half2float(__ldg(w_row + 3));
   }
-}
-
-__device__ __forceinline__ float gdp_compute_decay_mul(
-    float decay_raw_val, float dt_b, float neg_exp_a, float decay_lower_bound,
-    bool clamp_decay) {
-  const float x = decay_raw_val + dt_b;
-  const float sp = (x <= 20.0f) ? log1pf(expf(x)) : x;
-  float g = neg_exp_a * sp;
-  if (clamp_decay && g < decay_lower_bound) {
-    g = decay_lower_bound;
-  }
-  return expf(g);
 }
 
 // ============================================================================
@@ -1260,6 +1250,13 @@ OnecatStatus onecat_gdp_forward(OnecatSession sess,
   auto* ssm_ptr = static_cast<float*>(desc->ssm_state);
   auto* qkv_scratch_ptr = static_cast<__half*>(desc->qkv_conv_scratch);
   auto* out_ptr = static_cast<__half*>(desc->output);
+
+  bool one_launch = false;
+  const OnecatStatus decode_st = onecat::sm70::gdp_detail::try_launch_gdp_decode(
+      *desc, qkv_stride, z_stride, decay_stride, beta_stride, out_stride,
+      qk_l2_eps, rms_eps, !alias_qkv && !clamp_decay, target_dev, cu_stream,
+      &one_launch);
+  if (decode_st != ONECAT_OK || one_launch) return decode_st;
 
   // ---- Stage 1: Causal Conv1D + SiLU + Conv State Update ----
   const int32_t num_c_blocks = ceil_div(conv_dim, 256);

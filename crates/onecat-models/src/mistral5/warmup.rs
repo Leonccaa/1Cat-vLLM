@@ -2,24 +2,20 @@
 // Copyright (c) 2025-2026 1CatAI and contributors
 //! Serialized TP lockstep VRAM warmup phases for Mistral 5 (NemoChonk).
 
+use std::sync::Barrier;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Barrier};
 
 use anyhow::Result;
 use onecat_ops::comm as ops_comm;
 use onecat_ops::mem as ops_mem;
-use onecat_ops::{Comm, DeviceMutPtr, DevicePtr, OnecatDtype, OnecatStream, Session, device_query};
+use onecat_ops::{
+    Comm, DeviceMutPtr, DevicePtr, OnecatDtype, OnecatStream, Session, device_free_vram,
+};
 
 use crate::LinearWeight;
 
-use super::m8_pack::{
-    MIN_FREE_AFTER_STATIC_M8, estimate_static_m8_bytes, has_static_m8, pack_m8_pair,
-    pack_m8_single, pack_m8_triple, pack_mistral5_static_m8_unchecked,
-};
-use super::qpn8_qpn4_bytes;
-use super::types::{
-    DownProjRepCache, Mistral5FfnWeights, Mistral5LatentMoEWeights, Mistral5Rank, StaticM8Dims,
-};
+use super::types::{Mistral5FfnWeights, Mistral5LatentMoEWeights, Mistral5Rank};
+use super::{MIN_FREE_AFTER_DOWN_REP, estimate_down_rep_bytes, qpn8_qpn4_bytes};
 
 /// Runs one warmup phase without allowing an early error return to strand peers at a later
 /// barrier. The post-phase barrier also covers Rust drops during closure unwinding.
@@ -50,7 +46,7 @@ pub(super) fn lockstep_phase<T>(
 
 /// Synchronizes `[pre_kv_free, live_free, req_a, req_b, floor]` across all TP ranks via
 /// `all_gather`, returning global `(min_pre, min_live, max_a, max_b, max_floor)` so optional
-/// VRAM-gated allocations (QPN8/QPN4 LM-head, static M8 packs) decide in 100% lockstep.
+/// VRAM-gated allocations (QPN8/QPN4 LM-head) decide in 100% lockstep.
 pub(super) fn comm_sync_vram_bounds(
     sess: &Session,
     comm: Option<&Comm>,
@@ -115,7 +111,7 @@ pub(super) fn comm_sync_vram_bounds(
         }
     }
     barrier.wait();
-    // No peer may enter QPN/static-M8 allocation or graph capture until every rank has finished
+    // No peer may enter QPN allocation or graph capture until every rank has finished
     // these cudaFree calls (including partial preparation cleanup on the error path).
     drop(buffers);
     barrier.wait();
@@ -165,19 +161,48 @@ pub(super) fn warmup_mistral5_lockstep(
         if rank.lm_head.is_sharded() || rank.mtp.is_some() {
             let _ = rank.lm_head.ensure_p2p_ll_ready(comm, false)?;
         }
-        let sh = &rank.shared;
-        let latent_dim = sh.moe_latent_dim.max(0) as usize;
-        let latent_local = sh.moe_latent_local.max(0) as usize;
-        let hidden = sh.ctx.hidden_size.max(0) as usize;
-        let per_layer_bytes = latent_dim.saturating_mul(hidden).saturating_mul(2);
-        let moe_count = sh
-            .weights
-            .blocks
-            .iter()
-            .filter(|b| matches!(b.ffn, Mistral5FfnWeights::LatentMoE(_)))
-            .count()
-            + usize::from(sh.weights.mtp.is_some());
-        if per_layer_bytes > 0 && moe_count > 0 {
+        Ok(())
+    })?;
+
+    // Cross-rank lockstep `down_rep_cache` init (all TP ranks sync global min free VRAM so
+    // tight-VRAM setups skip `down_rep_cache` consistently instead of OOMing during warmup).
+    let sh = &rank.shared;
+    let latent_dim = sh.moe_latent_dim.max(0) as usize;
+    let latent_local = sh.moe_latent_local.max(0) as usize;
+    let hidden = sh.ctx.hidden_size.max(0) as usize;
+    let per_layer_bytes = latent_dim.saturating_mul(hidden).saturating_mul(2);
+    let moe_count = sh
+        .weights
+        .blocks
+        .iter()
+        .filter(|b| matches!(b.ffn, Mistral5FfnWeights::LatentMoE(_)))
+        .count()
+        + usize::from(sh.weights.mtp.is_some());
+    let down_rep_est = estimate_down_rep_bytes(moe_count, latent_dim, hidden);
+    let live_free_down = lockstep_phase(barrier, abort, || {
+        Ok(device_free_vram(sess.device_id())? as usize)
+    })?;
+    let [min_pre_down, min_live_down, max_down_est, _, max_floor_down] = comm_sync_vram_bounds(
+        sess,
+        Some(comm_ref),
+        tp,
+        [
+            rank.pre_kv_free_bytes,
+            live_free_down,
+            down_rep_est,
+            0,
+            rank.warmup_floor_bytes,
+        ],
+        stream,
+        barrier,
+        abort,
+    )?;
+    let allow_down_rep = per_layer_bytes > 0
+        && down_rep_est > 0
+        && min_pre_down >= max_down_est.saturating_add(MIN_FREE_AFTER_DOWN_REP)
+        && min_live_down >= max_down_est.saturating_add(max_floor_down);
+    lockstep_phase(barrier, abort, || {
+        if allow_down_rep {
             let gather_one = |moe: &Mistral5LatentMoEWeights| -> Result<()> {
                 if moe.down_rep_cache.get().is_some() {
                     return Ok(());
@@ -195,57 +220,7 @@ pub(super) fn warmup_mistral5_lockstep(
                         OnecatDtype::ONECAT_DTYPE_FP16,
                         stream,
                     )?;
-                    let down_gate_shared_m8 = if let LinearWeight::Fp16 {
-                        weight: sw1_w,
-                        n: sw1_n,
-                        k: sw1_k,
-                    } = moe.shared_w1
-                        && sw1_k == (hidden as i32)
-                    {
-                        pack_m8_triple(
-                            sess,
-                            DevicePtr::from_buf(&dst),
-                            latent_dim as i32,
-                            moe.gate_weight,
-                            sh.num_experts,
-                            sw1_w,
-                            sw1_n,
-                            hidden as i32,
-                            stream,
-                        )?
-                    } else {
-                        None
-                    };
-                    let down_gate_m8 = if down_gate_shared_m8.is_none() {
-                        pack_m8_pair(
-                            sess,
-                            DevicePtr::from_buf(&dst),
-                            latent_dim as i32,
-                            moe.gate_weight,
-                            sh.num_experts,
-                            hidden as i32,
-                            stream,
-                        )?
-                    } else {
-                        None
-                    };
-                    let rep_m8 = if down_gate_shared_m8.is_none() && down_gate_m8.is_none() {
-                        pack_m8_single(
-                            sess,
-                            DevicePtr::from_buf(&dst),
-                            latent_dim as i32,
-                            hidden as i32,
-                            stream,
-                        )?
-                    } else {
-                        None
-                    };
-                    let _ = moe.down_rep_cache.set(DownProjRepCache {
-                        rep: dst,
-                        rep_m8,
-                        down_gate_m8,
-                        down_gate_shared_m8,
-                    });
+                    let _ = moe.down_rep_cache.set(dst);
                 }
                 Ok(())
             };
@@ -273,14 +248,15 @@ pub(super) fn warmup_mistral5_lockstep(
         (0, 0)
     };
     let live_free = lockstep_phase(barrier, abort, || {
-        Ok(device_query(sess.device_id())?.free_vram_bytes as usize)
+        Ok(device_free_vram(sess.device_id())? as usize)
     })?;
+    let down_rep_used = if allow_down_rep { down_rep_est } else { 0 };
     let [min_pre, min_live, max_q8, max_q4_tot, max_floor] = comm_sync_vram_bounds(
         sess,
         Some(comm_ref),
         tp,
         [
-            rank.pre_kv_free_bytes,
+            rank.pre_kv_free_bytes.saturating_sub(down_rep_used),
             live_free,
             qpn8_b,
             qpn8_b.saturating_add(qpn4_b),
@@ -301,42 +277,6 @@ pub(super) fn warmup_mistral5_lockstep(
             rank.lm_head
                 .init_qpn8_qpn4_heads(sess, enable_qpn4, stream)?;
             ops_mem::stream_sync(stream)?;
-        }
-        Ok(())
-    })?;
-
-    // Cross-rank lockstep static M8 weight packing (all TP ranks sync global min free VRAM).
-    let m8_dims = StaticM8Dims::from_shared(&rank.shared);
-    let m8_est = if has_static_m8(&rank.shared.weights) {
-        0
-    } else {
-        estimate_static_m8_bytes(&rank.shared.weights, m8_dims)
-    };
-    let live_after_qpn = lockstep_phase(barrier, abort, || {
-        Ok(device_query(sess.device_id())?.free_vram_bytes as usize)
-    })?;
-    let [min_pre_m8, min_live_m8, max_est_m8, _, max_floor_m8] = comm_sync_vram_bounds(
-        sess,
-        Some(comm_ref),
-        tp,
-        [
-            rank.pre_kv_free_bytes,
-            live_after_qpn,
-            m8_est,
-            0,
-            rank.warmup_floor_bytes,
-        ],
-        stream,
-        barrier,
-        abort,
-    )?;
-    lockstep_phase(barrier, abort, || {
-        if max_est_m8 > 0
-            && min_pre_m8 >= max_est_m8.saturating_add(MIN_FREE_AFTER_STATIC_M8)
-            && min_live_m8 >= max_est_m8.saturating_add(max_floor_m8)
-            && let Some(shared_mut) = Arc::get_mut(&mut rank.shared)
-        {
-            pack_mistral5_static_m8_unchecked(sess, &mut shared_mut.weights, m8_dims, stream)?;
         }
         Ok(())
     })

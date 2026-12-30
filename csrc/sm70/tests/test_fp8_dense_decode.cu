@@ -579,6 +579,101 @@ void check_route_taken(const Ctx& c, const Shape& s, std::mt19937_64& rng) {
 
 }  // namespace
 
+
+static void check_qpn8_per_channel(const Ctx& c, std::mt19937_64& rng) {
+  double lut[256];
+  for (int code = 0; code < 256; ++code) lut[code] = e4m3_value(static_cast<uint8_t>(code));
+  const struct {
+    const char* name;
+    int n, k;
+  } qshapes[] = {
+      {"glm54 o_proj 6144x4096", 6144, 4096},
+      {"glm54 shared_down 6144x1536", 6144, 1536},
+      {"glm54 idx wq_b 4096x1536", 4096, 1536},
+  };
+  const int rows[] = {1, 4, 6, 8, 12, 16, 24, 64};
+  DevBuf d_ws(c.sess, 64 * 1024 * 1024);
+  for (const auto& qs : qshapes) {
+    Shape s{qs.name, qs.n, qs.k, 1, qs.k, false, true, ONECAT_LAYOUT_FP8_BLOCK32};
+    Weights w = make_weights(s, rng);
+    // Keep 7-bit mantissa scales so prefill FP16 dequant (4-bit e4m3 * 7-bit scale = 11-bit FP16)
+    // is exact (same contract as test_fp8_block_prefill_accuracy.cu).
+    for (float& sc : w.scales) {
+      int exp = 0;
+      float man = std::frexp(sc, &exp);
+      sc = std::ldexp(std::round(man * 128.0f) / 128.0f, exp);
+    }
+    DevBuf d_raw(c.sess, w.codes.size());
+    DevBuf d_qpn8(c.sess, w.codes.size());
+    DevBuf d_scales(c.sess, w.scales.size() * sizeof(float));
+    upload(c, d_raw.ptr, w.codes);
+    upload(c, d_scales.ptr, w.scales);
+    MUST_OK(onecat_moe_fp8_qpn8_prepack(d_raw.ptr, d_qpn8.ptr, 1, qs.n, qs.k, c.stream));
+    for (int m : rows) {
+      std::vector<__half> x = random_rows(m, qs.k, rng);
+      DevBuf d_x(c.sess, x.size() * sizeof(__half));
+      DevBuf d_out(c.sess, static_cast<size_t>(m) * qs.n * sizeof(__half));
+      upload(c, d_x.ptr, x);
+      OnecatGemmFp8Desc desc{};
+      desc.input = d_x.ptr;
+      desc.weight_codes = d_qpn8.ptr;
+      desc.weight_scales = d_scales.ptr;
+      desc.output = d_out.ptr;
+      desc.workspace = d_ws.ptr;
+      desc.workspace_bytes = 64 * 1024 * 1024;
+      desc.m = m;
+      desc.n = qs.n;
+      desc.k = qs.k;
+      desc.block_n = 1;
+      desc.block_k = qs.k;
+      desc.layout = ONECAT_LAYOUT_FP8_QPN8;
+      MUST_OK(onecat_gemm_fp8(c.sess, &desc, c.stream));
+      MUST_OK(onecat_stream_sync(c.stream));
+      std::vector<__half> got = download<__half>(c, d_out.ptr, static_cast<size_t>(m) * qs.n);
+      std::vector<double> xd(x.size());
+      for (size_t i = 0; i < x.size(); ++i) xd[i] = __half2float(x[i]);
+      std::vector<int> cols;
+      const int stride = std::max(1, qs.n / 64);
+      for (int col = 0; col < qs.n; ++col) {
+        if (col % stride == 0 || col < 8 || col >= qs.n - 8) cols.push_back(col);
+      }
+      std::vector<double> ref(cols.size() * m);
+      double sum_sq = 0.0;
+      for (size_t ci = 0; ci < cols.size(); ++ci) {
+        const int col = cols[ci];
+        const double sc = static_cast<double>(w.scales[col]);
+        for (int row = 0; row < m; ++row) {
+          double acc = 0.0;
+          const double* xr = xd.data() + static_cast<size_t>(row) * qs.k;
+          const uint8_t* wr = w.codes.data() + static_cast<size_t>(col) * qs.k;
+          for (int p = 0; p < qs.k; ++p) acc += lut[wr[p]] * xr[p];
+          acc *= sc;
+          ref[ci * m + row] = acc;
+          sum_sq += acc * acc;
+        }
+      }
+      const double rms = std::sqrt(sum_sq / static_cast<double>(ref.size()));
+      double worst = 0.0;
+      for (size_t ci = 0; ci < cols.size(); ++ci) {
+        for (int row = 0; row < m; ++row) {
+          const double gv = __half2float(got[static_cast<size_t>(row) * qs.n + cols[ci]]);
+          const double rv = ref[ci * m + row];
+          const double bound = 4.9e-4 * std::fabs(rv) + 1e-5 * rms;
+          const double err = std::fabs(gv - rv);
+          worst = std::isnan(err) ? HUGE_VAL : std::max(worst, err / bound);
+        }
+      }
+      ++g_accuracy_calls;
+      ++g_accuracy_calls_tensor_cores;
+      if (worst > kAccumulationMargin) {
+        std::printf("[FAIL] qpn8 per-ch %s M=%d worst=%.2f > %.2f\n",
+                    qs.name, m, worst, kAccumulationMargin);
+        ++g_failures;
+      }
+    }
+  }
+}
+
 int main() {
   check_rule_m_independent();
 
@@ -629,6 +724,7 @@ int main() {
   }
 #endif
 
+  check_qpn8_per_channel(c, rng);
   onecat_session_sync(c.sess);
   onecat_session_destroy(c.sess);
   std::printf("%d accuracy calls (%d on the tensor cores), row invariance of "

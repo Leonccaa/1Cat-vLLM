@@ -13,7 +13,7 @@
 extern "C" {
 #endif
 
-#define ONECAT_ABI_VERSION 20400u
+#define ONECAT_ABI_VERSION 20403u
 
 typedef enum OnecatStatus {
   ONECAT_OK = 0,
@@ -87,7 +87,9 @@ typedef enum OnecatQuantLayout {
   ONECAT_LAYOUT_MXFP4_V41 = 6,        // DeepSeek-V4.1 UE8M0 MXFP4
   ONECAT_LAYOUT_AWQ_QPN = 7,          // WNA16 (AWQ/GPTQ/W8A16) SM70 QPN
   ONECAT_LAYOUT_MARLIN = 8,           // WNA16 SM70 Marlin packed
-  ONECAT_LAYOUT_GGUF_NATIVE = 9       // Native raw GGML block stream
+  ONECAT_LAYOUT_GGUF_NATIVE = 9,      // Native raw GGML block stream
+  ONECAT_LAYOUT_FP8_MX32 = 11         // MXFP8: row-major FP8 E4M3 [N, K] + E8M0
+                                      // bytes [N, K/32] (1 x 32 blocks)
 } OnecatQuantLayout;
 
 typedef enum OnecatMoeActivation {
@@ -104,7 +106,6 @@ typedef struct OnecatDeviceInfo {
   int32_t sm_clock_mhz;
   int32_t mem_clock_mhz;
   uint64_t total_vram_bytes;
-  uint64_t free_vram_bytes;
   uint32_t nvlink_peers_mask;
   uint64_t ecc_uncorrected;
   char name[64];

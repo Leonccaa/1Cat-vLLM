@@ -27,7 +27,9 @@ use crate::source::{SourceFormat, WeightSource};
 mod detect;
 mod pack;
 
-use detect::{build_hf_spec, dispatch_specialized_family, is_reusable};
+use detect::{
+    build_hf_spec, dispatch_specialized_family, is_reusable, validate_shard_embed_support,
+};
 use pack::{create_hf_writer, emit_hf_replicated_phase, emit_hf_sharded_phase, pack_hf_rank};
 
 /// Extended options for pure-Rust HuggingFace Safetensors -> `.1cw` packing across all families.
@@ -44,6 +46,8 @@ pub struct HfPackOptions {
     pub mmproj: Option<PathBuf>,
     pub prepack_qpn2: bool,
     pub dedup_replicated: bool,
+    /// Shard `embed_tokens.weight` as `[V/tp, H]` across TP ranks (Mistral 5 / Qwen4-MoE, TP>1).
+    pub shard_embed_tokens: bool,
 }
 
 impl Default for HfPackOptions {
@@ -59,6 +63,7 @@ impl Default for HfPackOptions {
             mmproj: None,
             prepack_qpn2: false,
             dedup_replicated: true,
+            shard_embed_tokens: false,
         }
     }
 }
@@ -146,20 +151,24 @@ pub fn resolve_or_prepare_pack_dir_with_options(
         Some(r) => PackCache::new(r),
         None => PackCache::default_location(),
     };
-    let canonical_model = fs::canonicalize(model_path).unwrap_or_else(|_| model_path.to_path_buf());
+    let mut key_model = model_path.to_path_buf();
+    if fmt != SourceFormat::Gguf {
+        key_model = fs::canonicalize(model_path).unwrap_or_else(|_| model_path.to_path_buf());
+    }
     let cfg_dir = if model_path.is_file() {
         model_path.parent().unwrap_or_else(|| Path::new("."))
     } else {
         model_path
     };
+    validate_shard_embed_support(cfg_dir, fmt, opts)?;
     let base_tag = match fmt {
         SourceFormat::Safetensors if detect_wna16_config(cfg_dir)?.is_some() => "auto_v21_wna16",
         SourceFormat::Safetensors => "auto_v2_st",
-        SourceFormat::Gguf => "auto_v22_gguf",
+        SourceFormat::Gguf => "auto_v23_gguf",
         SourceFormat::Onecw => unreachable!(),
     };
     let key = PackCacheKey {
-        model_path: canonical_model,
+        model_path: key_model,
         tp_size: u32::try_from(tp_size)?,
         pp_size: u32::try_from(pp_size)?,
         pp_stage: u32::try_from(pp_stage)?,
@@ -218,11 +227,7 @@ pub fn resolve_or_prepare_pack_dir_with_options(
     Ok(committed)
 }
 
-/// Pure-Rust streaming HuggingFace Safetensors -> `.1cw` v1 packer supporting:
-/// - `Qwen4Moe` (FP8 block-128 MoE + GDN + QSA + 4-stream mHC + PLE + optional DFlash2)
-/// - `DeepseekV41` (FP8 block-32 MLA + mHC + 384 MXFP4 experts + optional DSpark5)
-/// - `Qwen3_5ForConditionalGeneration` / `Qwen3.8-27B-QUASAR-NVFP4` (GDN + gated FullAttn + NVFP4 + MTP + ViT)
-/// - Standard Llama / Qwen2 / Qwen2.5 / Qwen3 / Qwen3.6 dense GQA (FP16 / BF16 / FP8 / NVFP4)
+/// Pure-Rust streaming HuggingFace Safetensors -> `.1cw` v1 packer.
 pub fn pack_hf_safetensors_to_onecw(
     model_path: &Path,
     out_dir: &Path,
@@ -251,11 +256,8 @@ pub fn pack_hf_safetensors_with_options(
     out_dir: &Path,
     opts: &HfPackOptions,
 ) -> Result<PackSummary> {
-    let t0 = Instant::now();
-    let tp_size = opts.tp_size;
-    let pp_size = opts.pp_size;
-    let prepack_qpn2 = opts.prepack_qpn2;
-    let dedup_replicated = opts.dedup_replicated;
+    let (t0, tp_size, pp_size) = (Instant::now(), opts.tp_size, opts.pp_size);
+    let (prepack_qpn2, dedup_replicated) = (opts.prepack_qpn2, opts.dedup_replicated);
     if !matches!(tp_size, 1 | 2 | 4 | 8) {
         bail!("tp_size must be 1, 2, 4, or 8 (got {tp_size})");
     }
@@ -267,6 +269,7 @@ pub fn pack_hf_safetensors_with_options(
     } else {
         model_path
     };
+    validate_shard_embed_support(cfg_dir, SourceFormat::Safetensors, opts)?;
 
     // Route specialized MoE / MLA families (Qwen4-MoE, DeepSeek-V4.1, DSpark5) first.
     if let Some(routed) = dispatch_specialized_family(cfg_dir, out_dir, opts)? {

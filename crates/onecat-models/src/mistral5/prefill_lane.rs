@@ -2,7 +2,7 @@
 // Copyright (c) 2025-2026 1CatAI and contributors
 // 1Cat-vLLM 2.3.0 — Same-GPU Mini-PD `PrefillLaneRunner` for `Mistral5Rank` (NemoChonk).
 //
-// Shares read-only weights (incl. `OnceLock<DownProjRepCache>`), `HybridGdnPool`, DCP-DSA KV
+// Shares read-only weights (incl. the replicated `down_proj`), `HybridGdnPool`, DCP-DSA KV
 // pool (`Mistral5DsaKvPool`), and FP16 MTP KV layer via `Arc<Mistral5Shared>`, while allocating
 // strictly private per-lane `Mistral5Scratch`, `StepDeviceStaging`, `d_embed_local_ids`, and
 // `Mistral5LaneMtpScratch` bound ONLY to `lane_sess` and `lane_comm`. Zero LM-head compute.

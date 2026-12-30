@@ -6,7 +6,8 @@
 //   - Track A Fixed-K (`active_k == max_steps`) & Track B Dynamic-K (`1 <= active_k <= max_steps`)
 //   - All KV cache codecs (`FP16`, `FP8_E4M3`, `INT8_PER_TOKEN_HEAD`)
 //   - `G=4` long-context attention path when `max_kv_len > 16384` (matching `v1.6.1`)
-//   - Causal (`is_causal = true`) and bidirectional (`is_causal = false`) draft blocks
+//   - Causal (`is_causal = true`, Qwen4) and bidirectional (`is_causal = false`, Qwen3.8) draft blocks
+//   - Fused TP4 P2P-LL `ar_conv_rmsnorm` for `H in {2048, 5120, 6144}` and arbitrary `block_size <= 16`
 
 use std::ptr;
 
@@ -25,10 +26,11 @@ use onecat_ops::{
 
 use crate::LinearWeight;
 use crate::blocks::dense_ops::{DenseLinearExCall, try_forward_dense_linear_ex};
-use crate::blocks::{UnifiedLmHead, require_comm};
+use crate::blocks::{UnifiedLmHead, VocabParallelEmbed, require_comm};
 
+use super::SharedDFlash2Engine;
+use super::sharded::embed_and_norm_draft_tokens;
 use super::weights::{linear_forward_fast, linear_forward_m8_or_fast};
-use super::{DFlash2DraftHeadMode, SharedDFlash2Engine};
 
 /// Matches `v1.6.1` (`dflash2_fp16_m8_sm70.cu`): route small-batch long contexts (`> 16384`
 /// effective context length) through `paged_attention`'s `G=4` 1.0x KV streaming path instead of
@@ -63,18 +65,19 @@ pub(crate) const DFLASH_SM70_GATE_UP_INPUT_SCALE: f32 = 32.0;
 pub(crate) const DFLASH_SM70_WIDE_OUTPUT_SCALE: f32 = 256.0;
 
 impl SharedDFlash2Engine {
-    /// Runs DFlash2 parallel-block draft forward for `eff_b * (active_k + 1)` tokens
-    /// (`[anchor, mask_1..mask_{active_k}]` per sequence) -> draft `lm_head` + greedy argmax into
-    /// `self.d_draft_out_ids` (`[eff_b * active_k]`).
+    /// Runs DFlash2 parallel-block draft backbone (`[anchor, mask_1..mask_{active_k}]` per
+    /// sequence) with optional `VocabParallelEmbed` support, returning the gathered
+    /// `[eff_b * active_k, hidden_size]` mask hidden states pointer.
     ///
     /// Cleanly handles both Track A Fixed-K (`active_k == self.steps`) and Track B Adaptive
     /// Dynamic-K (`1 <= active_k <= self.steps`), all 3 KV codecs, and `G=4` long contexts.
     #[allow(clippy::too_many_arguments)]
-    pub fn forward_draft(
+    pub fn forward_draft_backbone_with_embed(
         &self,
         sess: &Session,
         comm: Option<&Comm>,
         embed_tokens: DevicePtr,
+        vocab_embed: Option<&VocabParallelEmbed>,
         lm_head: &UnifiedLmHead,
         d_block_table: &DeviceBuffer,
         d_workspace: &DeviceBuffer,
@@ -83,7 +86,7 @@ impl SharedDFlash2Engine {
         max_kv_len: i32,
         max_blocks_per_seq: i32,
         stream: OnecatStream,
-    ) -> Result<()> {
+    ) -> Result<DevicePtr> {
         let sh = &self.shared;
         if eff_b == 0 || eff_b > sh.max_batch {
             bail!(
@@ -108,11 +111,10 @@ impl SharedDFlash2Engine {
         let softmax_scale = 1.0f32 / (sh.head_dim as f32).sqrt();
         let p2p_ll = lm_head.ensure_p2p_ll_ready(comm, false)?;
         let can_fused_df_ar = sh.host.tp_size == 4
-            && (h == 2048 || h == 5120)
-            && (8 % k1) == 0
+            && (h == 2048 || h == 5120 || h == 6144)
+            && k1 <= 16
             && sh.conv_taps == 2
             && sh.conv_group_size == 16
-            && (num_tokens % 8) == 0
             && p2p_ll.is_some();
         // The fused exchange mixes every row with the one before it, so what it reads has a buffer of
         // its own that its output does not write over.
@@ -123,27 +125,29 @@ impl SharedDFlash2Engine {
         };
 
         // 1. Embed query block `[anchor, mask_1..mask_{active_k}]` -> FP32 residual + layer 0 norm.
-        ops_tensor::embedding_lookup_fp16(
-            self.df_slot_ptr(0),
+        embed_and_norm_draft_tokens(
+            vocab_embed,
             embed_tokens,
-            DeviceMutPtr::from_buf(&self.d_draft_embed_fp16),
+            comm,
+            p2p_ll,
+            sh.host.tp_size,
+            self.df_slot_ptr(0),
+            sh.layers[0].input_layernorm,
+            &self.d_draft_embed_fp16,
+            DeviceMutPtr::from_buf(&self.d_draft_hidden),
+            DeviceMutPtr::from_buf(&self.d_draft_residual),
             num_tokens,
             h,
             sh.host.vocab_size,
+            sh.host.rms_eps,
             stream,
         )?;
-        ops_spec::spec_rmsnorm_f32_res(
-            &OnecatSpecRmsNormResDesc {
-                x: self.d_draft_embed_fp16.as_ptr(),
-                residual_f32: self.d_draft_residual.as_mut_ptr(),
-                weight: sh.layers[0].input_layernorm.as_ptr(),
-                out: self.d_draft_hidden.as_mut_ptr(),
-                num_tokens,
-                hidden_size: h,
-                eps: sh.host.rms_eps,
-                residual_scale: 1.0,
-                has_residual: false,
-            },
+
+        // The round's cos/sin rows, once for all layers.
+        let rope = sh.rope.fill_step(
+            self.df_slot_ptr(1),
+            num_tokens,
+            &self.d_draft_rope_rows,
             stream,
         )?;
 
@@ -168,14 +172,13 @@ impl SharedDFlash2Engine {
 
         for (d, l) in sh.layers.iter().enumerate() {
             // 2a. attention_conv.prepare
-            linear_forward_m8_or_fast(
+            self.project_draft_conv_delta(
+                sess,
+                comm,
+                p2p_ll,
                 &l.attn_conv_proj,
                 l.m8_attn_conv.as_ref(),
-                sess,
-                DevicePtr::from_buf(&self.d_draft_hidden),
-                DeviceMutPtr::from_buf(&self.d_draft_conv_delta),
                 num_tokens,
-                1.0,
                 ws_ptr,
                 ws_bytes,
                 stream,
@@ -226,8 +229,8 @@ impl SharedDFlash2Engine {
                 v: self.d_draft_v.as_ptr(),
                 q_norm_w: l.q_norm_w.as_ptr(),
                 k_norm_w: l.k_norm_w.as_ptr(),
-                cos_sin_cache: sh.cos_sin_cache.as_ptr(),
-                positions: self.df_slot_ptr(1).as_typed_ptr::<i32>(),
+                cos_sin_cache: rope.cos_sin_cache.as_ptr(),
+                positions: rope.positions.as_typed_ptr::<i32>(),
                 slot_mapping: self.df_slot_ptr(2).as_typed_ptr::<i32>(),
                 k_cache: sh.k_caches[d].as_mut_ptr(),
                 v_cache: sh.v_caches[d].as_mut_ptr(),
@@ -247,7 +250,6 @@ impl SharedDFlash2Engine {
             ops_attn::qk_norm_rope_kv_write(&qk_desc, stream)?;
 
             // 2c. Paged GQA attention over `[context KV | query block]`.
-            //     Supports FP16/FP8/INT8 KV codecs, Dynamic-K `k1 in 2..=8`, `is_causal`, and `G=4` > 16K.
             if use_spec_paged_gqa {
                 ops_attn::spec_paged_gqa_fp16(
                     &OnecatSpecPagedGqaDesc {
@@ -404,14 +406,13 @@ impl SharedDFlash2Engine {
             }
 
             // 2e. mlp_conv.prepare + SwiGLU + down_proj + AllReduce + mlp_conv.finish + next/final norm.
-            linear_forward_m8_or_fast(
+            self.project_draft_conv_delta(
+                sess,
+                comm,
+                p2p_ll,
                 &l.mlp_conv_proj,
                 l.m8_mlp_conv.as_ref(),
-                sess,
-                DevicePtr::from_buf(&self.d_draft_hidden),
-                DeviceMutPtr::from_buf(&self.d_draft_conv_delta),
                 num_tokens,
-                1.0,
                 ws_ptr,
                 ws_bytes,
                 stream,
@@ -584,56 +585,39 @@ impl SharedDFlash2Engine {
             DevicePtr::from_buf(&self.d_draft_mask_hidden)
         };
 
-        let out_draft_ptr = DeviceMutPtr::from_buf(&self.d_draft_out_ids);
-        if let Some(ref selector) = self.candidate_selector
-            && lm_head.vocab_owned()
-        {
-            return selector.select_greedy(
-                sess,
-                comm,
-                lm_head,
-                mask_hidden_ptr,
-                self.df_slot_ptr(0),
-                k1 as i32,
-                eff_b,
-                active_k,
-                out_draft_ptr,
-                ws_ptr,
-                ws_bytes,
-                stream,
-            );
-        }
-        match sh.host.draft_head_mode {
-            DFlash2DraftHeadMode::QpnOrCertify => {
-                lm_head.run_qpn_draft_argmax(
-                    sess,
-                    comm,
-                    mask_hidden_ptr,
-                    num_draft_rows,
-                    out_draft_ptr,
-                    ws_ptr,
-                    ws_bytes,
-                    stream,
-                )?;
-            }
-            DFlash2DraftHeadMode::HotNvfp4OrFp16 => {
-                lm_head.run_hot_nvfp4_draft_and_local_argmax(
-                    sess,
-                    mask_hidden_ptr,
-                    num_draft_rows,
-                    ws_ptr,
-                    ws_bytes,
-                    stream,
-                )?;
-                lm_head.finish_hot_nvfp4_draft_argmax(
-                    comm,
-                    num_draft_rows,
-                    out_draft_ptr,
-                    stream,
-                )?;
-            }
-        }
-        Ok(())
+        Ok(mask_hidden_ptr)
+    }
+
+    /// Runs DFlash2 parallel-block draft forward + greedy draft LM head into `self.d_draft_out_ids`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn forward_draft(
+        &self,
+        sess: &Session,
+        comm: Option<&Comm>,
+        embed_tokens: DevicePtr,
+        lm_head: &UnifiedLmHead,
+        d_block_table: &DeviceBuffer,
+        d_workspace: &DeviceBuffer,
+        eff_b: usize,
+        active_k: usize,
+        max_kv_len: i32,
+        max_blocks_per_seq: i32,
+        stream: OnecatStream,
+    ) -> Result<()> {
+        self.forward_draft_with_embed(
+            sess,
+            comm,
+            embed_tokens,
+            None,
+            lm_head,
+            d_block_table,
+            d_workspace,
+            eff_b,
+            active_k,
+            max_kv_len,
+            max_blocks_per_seq,
+            stream,
+        )
     }
 
     #[allow(clippy::too_many_arguments)]

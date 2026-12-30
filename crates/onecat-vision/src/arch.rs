@@ -5,6 +5,8 @@
 use anyhow::{Result, bail};
 use serde_json::Value;
 
+use crate::preprocess::Transparency;
+
 /// Supported multimodal Vision Transformer adapter families.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
 pub enum VisionArch {
@@ -76,6 +78,18 @@ impl VisionArch {
             return Self::from_model_hint(mt);
         }
         Self::QwenVl
+    }
+
+    /// How the family reads a transparent picture. White is what `transformers` (`convert_to_rgb`
+    /// since 5.21.1), `mistral_common` and `qwen_vl_utils` lay it over. The DeepSeek-V4.1
+    /// checkpoint's `image_processor.py` drops the alpha channel.
+    #[inline]
+    pub fn transparency(self) -> Transparency {
+        if self == Self::DeepSeekVl {
+            Transparency::Discard
+        } else {
+            Transparency::OverWhite
+        }
     }
 
     #[inline]

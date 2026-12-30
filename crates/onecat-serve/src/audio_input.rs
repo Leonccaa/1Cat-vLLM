@@ -173,6 +173,7 @@ pub(super) async fn decode_audio_part_bounded(
     part: &AudioPart,
     http: &reqwest::Client,
     policy: &MediaSecurityPolicy,
+    mel_cfg: &AudioMelConfig,
     fetch_sem: &Semaphore,
     decoded_budget: &AtomicUsize,
     max_decoded_bytes: usize,
@@ -187,14 +188,54 @@ pub(super) async fn decode_audio_part_bounded(
     if decoded_budget.load(Ordering::Acquire) >= max_decoded_bytes {
         bail!("total decoded media bytes exceeds {max_decoded_bytes}-byte per-request limit");
     }
-    let features =
-        decode_audio_part_with_policy(part, http, policy, &AudioMelConfig::default()).await?;
+    let features = decode_audio_part_with_policy(part, http, policy, mel_cfg).await?;
     let mel_bytes = features
         .log_mel
         .len()
         .saturating_mul(std::mem::size_of::<f32>());
     super::reserve_decoded_bytes(decoded_budget, mel_bytes, max_decoded_bytes)?;
     Ok(features)
+}
+
+/// Resolves any raw `DecodedMedia::Audio` items on the GPU `AudioTower` into precomputed FP16
+/// LLM embeddings, returning a clear error if no audio encoder is attached.
+pub(super) async fn resolve_audio_media_items(
+    state: &crate::ServeState,
+    decoded_media: Vec<super::DecodedMedia>,
+) -> Result<Vec<super::DecodedMedia>> {
+    let mut resolved = Vec::with_capacity(decoded_media.len());
+    let ple_id = if state.vision_meta.image_token_id > 0 {
+        state.vision_meta.image_token_id
+    } else {
+        248_056
+    };
+    for item in decoded_media {
+        match item {
+            super::DecodedMedia::Audio(feat) => {
+                let Some(ref tower) = state.audio_tower else {
+                    return Err(unsupported_audio_encoder_error(
+                        Some(&state.served_name),
+                        &feat,
+                    ));
+                };
+                let content_hash = feat.content_hash;
+                let (embeds_fp16, num_tokens, encode_ms) = tower.encode_features(feat).await?;
+                tracing::debug!(
+                    audio_tokens = num_tokens,
+                    encode_ms,
+                    "encoded audio on GPU AudioTower"
+                );
+                resolved.push(super::DecodedMedia::AudioEmbed {
+                    embeds_fp16,
+                    num_tokens,
+                    content_hash,
+                    ple_media_token_id: ple_id,
+                });
+            }
+            other => resolved.push(other),
+        }
+    }
+    Ok(resolved)
 }
 
 /// Builds a clear diagnostic when audio inputs are supplied to a text/vision-only model without

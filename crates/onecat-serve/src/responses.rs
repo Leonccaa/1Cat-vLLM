@@ -31,15 +31,16 @@ use self::responses_store::{
 use crate::ServeState;
 use crate::chat_template::{RenderOptions, validate_tool_result_references_with_mode};
 use crate::grammar::{
-    JsonSchemaCompiler, ResponseFormat, ToolChoice, ToolGrammarOptions, compile_tool_grammar,
-    parse_openai_tool_choice, resolve_active_mask_constraint, validate_json_response,
+    JsonSchemaCompiler, ResponseFormat, ToolChoice, ToolGrammarOptions,
+    compile_tool_grammar_with_response, parse_openai_tool_choice, resolve_active_mask_constraint,
+    validate_json_response,
 };
 use crate::lora_api::resolve_requested_lora;
 use crate::metrics::{ActiveRequestGuard, EndpointKind};
 use crate::openai::openai_prompt::{ReasoningParse, resolve_reasoning_parse, validate_kv_capacity};
 use crate::openai::{
     SamplingInput, SamplingValidationInput, build_sampling_params_with_defaults,
-    resolve_openai_thinking_controls, validate_sampling_input, wrap_thinking_budget,
+    resolve_openai_thinking_controls, validate_sampling_input,
 };
 use crate::openai_types::{StopParam, inject_constraint_instruction, openai_error};
 use crate::otel::ActiveRequestSpan;
@@ -313,6 +314,7 @@ pub async fn responses_handler(
     State(state): State<ServeState>,
     headers: HeaderMap,
     ext_span: Option<Extension<ActiveRequestSpan>>,
+    ext_admit: Option<Extension<onecat_engine::HttpAdmissionTicket>>,
     ApiJson(req): ApiJson<ResponsesRequest>,
 ) -> Response {
     let span = ext_span.map_or_else(ActiveRequestSpan::disabled, |Extension(s)| s);
@@ -443,9 +445,10 @@ pub async fn responses_handler(
             c
         }
     });
-    let tool_constraint = match compile_tool_grammar(
+    let tool_constraint = match compile_tool_grammar_with_response(
         tools_slice,
         &tool_choice,
+        constraint.as_ref(),
         ToolGrammarOptions {
             family: state.parser_family,
             parallel_tool_calls,
@@ -549,13 +552,7 @@ pub async fn responses_handler(
         Ok(m) => m,
         Err(err) => return responses_bad_request(guard, err),
     };
-    let token_mask = wrap_thinking_budget(
-        base_mask,
-        thinking_budget,
-        state.close_think_token,
-        state.open_think_token,
-        implicit_thinking,
-    );
+    let (token_mask, _) = state.budget_mask(base_mask, thinking_budget, implicit_thinking);
 
     let t_submit = Instant::now();
     let req_timeout = state.ops.request_timeout();
@@ -568,6 +565,7 @@ pub async fn responses_handler(
         token_mask,
         lora_adapter,
     );
+    crate::release_admission(ext_admit);
     let resp_id = format!("resp_{}", Uuid::new_v4().simple());
     let created_at = unix_now();
     let parser_family = state.parser_family;
@@ -667,7 +665,9 @@ pub async fn responses_handler(
         && constraint
             .as_ref()
             .is_some_and(|c| c.is_strict() && validate_json_response(c, &parsed.content).is_err());
-    if let Some(ref c) = constraint {
+    if parsed.tool_calls.is_empty()
+        && let Some(ref c) = constraint
+    {
         finalize_structured_content(
             c,
             &mut parsed.content,

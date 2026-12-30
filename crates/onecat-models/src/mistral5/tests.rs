@@ -15,8 +15,8 @@ use super::buffers::{
     compute_idx_score_stride, dcp_virtual_to_phys_block, dsa_kv_per_block_bytes,
     resolve_dsa_kv_codec,
 };
+use super::decode_rows::{DECODE_ROWS_MAX_TOKENS, decode_rows_shape, decode_rows_stack};
 use super::dsa::resolve_idx_active_stride_and_chunk;
-use super::m8_pack::{M8_PACKED_MAX_TOKENS, pick_m8_geom};
 use super::moe::{can_fuse_route_sum_ar, can_fuse_router_plan, moe_normed_scratch_bytes};
 use super::mtp::{FinishedPrompt, finished_prompts};
 use super::types::{build_mistral5_blocks, compute_bt_row_delta, trim_trailing_neg_one};
@@ -147,7 +147,7 @@ fn kv_codec_mapping_and_per_block_bytes_keep_mtp_fp16() {
     );
     assert_eq!(
         resolve_dsa_kv_codec(KvCodecKind::Tq4Nc),
-        OnecatKvCodec::ONECAT_KV_FP16
+        OnecatKvCodec::ONECAT_KV_TQ4_NC
     );
 
     // NemoChonk: 8 trunk DSA layers, MQA-1 D=256, block_size=16, dsa_head_dim=128.
@@ -394,34 +394,27 @@ fn qpn8_qpn4_bytes_match_lm_head_quant_layout() {
 }
 
 #[test]
-fn m8_packed_geom_covers_all_mistral5_tp4_trunk_and_lm_head_shapes() {
-    // Very wide N >= 16384 (LM-Head): Tile=32, Warps=8.
-    assert_eq!(pick_m8_geom(65_536, 3072), Some((32, 8)));
-    // Trunk N > 1024 with K%256==0 (1-wave 80..290 CTAs): Tile=16, Warps=8.
-    assert_eq!(pick_m8_geom(4640, 3072), Some((16, 8)));
-    assert_eq!(pick_m8_geom(4752, 3072), Some((16, 8)));
-    assert_eq!(pick_m8_geom(4096, 3072), Some((16, 8)));
-    assert_eq!(pick_m8_geom(3072, 3072), Some((16, 8)));
-    assert_eq!(pick_m8_geom(3072, 4096), Some((16, 8)));
-    assert_eq!(pick_m8_geom(3072, 6144), Some((16, 8)));
-    assert_eq!(pick_m8_geom(1680, 3072), Some((16, 8)));
-    assert_eq!(pick_m8_geom(1280, 3072), Some((16, 8)));
-    assert_eq!(pick_m8_geom(3072, 768), Some((16, 8)));
-    assert_eq!(pick_m8_geom(3072, 1024), Some((16, 8)));
-    assert_eq!(pick_m8_geom(3072, 1280), Some((16, 8)));
-    // Small N <= 1024 with K%512==0 (shared_w1 128 CTAs, down_proj_rep 96, idx wq_b 64): (8, 8).
-    assert_eq!(pick_m8_geom(1024, 3072), Some((8, 8)));
-    assert_eq!(pick_m8_geom(768, 3072), Some((8, 8)));
-    assert_eq!(pick_m8_geom(512, 3072), Some((8, 8)));
-    // Narrow-K fallbacks: GDP o_proj [3072, 384] -> (32, 8), unfused up_proj [3072, 192] -> (32, 4).
-    assert_eq!(pick_m8_geom(3072, 384), Some((32, 8)));
-    assert_eq!(pick_m8_geom(3072, 192), Some((32, 4)));
-    assert_eq!(pick_m8_geom(0, 3072), None);
+fn decode_gemm_takes_every_mistral5_tp4_weight_in_place() {
+    // Columns: hidden (GDP/DSA/MoE inputs, FFN, LM head), eh_proj, and the row-sharded outputs.
+    for k in [3072, 6144, 384, 1024, 192] {
+        for m in 1..=DECODE_ROWS_MAX_TOKENS {
+            assert!(decode_rows_shape(m, k), "m={m} k={k}");
+        }
+        assert!(!decode_rows_shape(0, k));
+        assert!(!decode_rows_shape(DECODE_ROWS_MAX_TOKENS + 1, k));
+    }
+    assert!(!decode_rows_shape(4, 96));
+    // Rows above another matrix: DSA [wq; wk; wv], MoE down_proj and router.
+    for rows in [1536, 768, 512] {
+        assert!(decode_rows_stack(rows));
+    }
+    assert!(!decode_rows_stack(132));
+    assert!(!decode_rows_stack(0));
 }
 
 #[test]
-fn concurrent_m32_m8_and_moe_fusion_guards_and_scratch_sizing() {
-    assert_eq!(M8_PACKED_MAX_TOKENS, 32);
+fn concurrent_m32_and_moe_fusion_guards_and_scratch_sizing() {
+    assert_eq!(DECODE_ROWS_MAX_TOKENS, 32);
 
     // Fused router + route plan covers M=1..=64 (C=1..=16 verify) for 512E top-10.
     assert!(!can_fuse_router_plan(0, 512, 10));

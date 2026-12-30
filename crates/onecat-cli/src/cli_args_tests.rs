@@ -579,6 +579,19 @@ fn scheduler_policy_of(
 }
 
 #[test]
+fn mixed_load_quanta_parse_on_every_scheduler_command() {
+    for command in ["serve", "plan", "bench"] {
+        let default = scheduler_policy_of(command, &[]).unwrap();
+        assert_eq!(default.decode_yield_rounds, None, "{command}");
+        assert_eq!(default.prefill_burst_chunks, None, "{command}");
+        let quanta = ["--decode-yield-rounds", "16", "--prefill-burst-chunks", "4"];
+        let set = scheduler_policy_of(command, &quanta).unwrap();
+        assert_eq!(set.decode_yield_rounds, Some(16), "{command}");
+        assert_eq!(set.prefill_burst_chunks, Some(4), "{command}");
+    }
+}
+
+#[test]
 fn short_prompt_flags_are_off_by_default_and_parse_on_every_scheduler_command() {
     for command in ["serve", "plan", "bench"] {
         let default = scheduler_policy_of(command, &[]).unwrap();

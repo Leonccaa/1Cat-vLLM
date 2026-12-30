@@ -56,10 +56,6 @@ static __device__ __forceinline__ int qsa_kv_swz_u4(int row, int col_u4) {
   return col_u4 ^ (((row & 1) << 2) | ((row >> 1) & 3));
 }
 
-inline constexpr int kQsaUnionHashCap = 4096;
-inline constexpr int kQsaUnionHashMask = kQsaUnionHashCap - 1;
-
-
 inline constexpr int kQsaDenseD = 256;
 inline constexpr int kQsaDenseRT = 32;
 inline constexpr int kQsaDenseKT = 32;

@@ -10,6 +10,7 @@ use serde::{Deserialize, Serialize};
 use crate::accel::{OnecwPackProbe, SpecAccelPolicy};
 use crate::config::KvCodecKind;
 use crate::model_config::{ModelConfig, ModelFamily};
+use crate::plan::SM70ExecutionPlan;
 use crate::qsa_index::{QSA_INDEX_DIM, QsaIndexMode};
 
 const GIB: u64 = 1024 * 1024 * 1024;
@@ -83,6 +84,19 @@ impl HostKvPlan {
     }
 }
 
+impl SM70ExecutionPlan {
+    /// Host RAM per rank for copies of evicted KV blocks. The state tier is paid from the same
+    /// share, except when the plan backs the KV pool with host RAM: then the share is all theirs.
+    pub fn host_text_bytes_per_rank(&self, host_backed: bool) -> u64 {
+        let share = self.host_kv.prefix_kv_bytes_per_rank(host_backed);
+        if self.prefix_state.l2_state_enabled() && !self.host_kv.active_sparse_enabled() {
+            share.saturating_sub(self.prefix_state.l2_host_bytes_per_rank)
+        } else {
+            share
+        }
+    }
+}
+
 /// Computes how many TP ranks store identical KV blocks (enabling single-process host
 /// deduplication in L4 `SharedHostKvSlab`).
 pub fn kv_replica_group_size(model_cfg: &ModelConfig, tp_size: usize, dcp_size: usize) -> usize {
@@ -91,7 +105,10 @@ pub fn kv_replica_group_size(model_cfg: &ModelConfig, tp_size: usize, dcp_size: 
     if dcp > 1 {
         return 1;
     }
-    if model_cfg.family == ModelFamily::DeepseekV41 {
+    if matches!(
+        model_cfg.family,
+        ModelFamily::DeepseekV41 | ModelFamily::GlmLoop
+    ) {
         return tp;
     }
     let kv_heads = model_cfg.num_key_value_heads;

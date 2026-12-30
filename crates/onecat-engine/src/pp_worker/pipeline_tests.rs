@@ -625,6 +625,7 @@ fn stage_ready_report_and_variable_verify_k_accept_packing_roundtrip() {
         usable_kv_blocks: 4096,
         usable_gdn_slots: 64,
         num_prefix_slots: 64,
+        l2_state_slots: 32,
         graph_max_kv_len: 16384,
         captured_buckets: vec![1, 2, 4, 8, 16],
         captured_verify_buckets: vec![1, 2, 4, 8],
@@ -642,6 +643,7 @@ fn stage_ready_report_and_variable_verify_k_accept_packing_roundtrip() {
     assert_eq!(dec.captured_verify_buckets, rep.captured_verify_buckets);
     assert_eq!(dec.usable_kv_blocks, rep.usable_kv_blocks);
     assert_eq!(dec.num_prefix_slots, 64);
+    assert_eq!(dec.l2_state_slots, 32);
 
     // Variable verify_k=3 (C=16 Track B) accept packing with b=2 sequences.
     let mut step = make_test_step(
@@ -785,3 +787,6 @@ fn acceptance_aware_controller_adapts_track_b_and_exact_non_pow2_pp2_shapes_hit_
         }
     }
 }
+
+#[path = "prefill_interleave_tests.rs"]
+mod prefill_interleave_tests;

@@ -533,31 +533,62 @@ __global__ __launch_bounds__(1024, 1) void mla_index_topk_local_reg_kernel(
       page_size_comp, ratio, elem_group_size, num_cand_blocks, topk);
 }
 
-__global__ __launch_bounds__(256, 4) void mla_index_topk_local_prefill_kernel(
-    const __half* __restrict__ scores_fp16,
-    const int32_t* __restrict__ token_to_seq,
-    const int32_t* __restrict__ positions,
-    const int32_t* __restrict__ owned_lb,
-    const int32_t* __restrict__ owned_counts,
-    const int32_t* __restrict__ cand_blocks, int32_t* __restrict__ out_topk_i32,
-    uint64_t* __restrict__ out_pairs_u64, int32_t score_stride,
-    int32_t max_owned_blocks, int32_t page_size_comp, int32_t ratio,
-    int32_t elem_group_size, int32_t num_cand_blocks, int32_t topk) {
-  idx_local_radix_body<256, 8, false>(
-      scores_fp16, token_to_seq, positions, owned_lb, owned_counts, cand_blocks,
-      out_topk_i32, out_pairs_u64, score_stride, max_owned_blocks,
-      page_size_comp, ratio, elem_group_size, num_cand_blocks, topk);
-}
+// ============================================================================
+// 3. Global DCP Top-K Merge (100% Deterministic Ascending (rank, slot) Ties)
+// ============================================================================
 
-// ============================================================================
-// 3. Global DCP Top-K Merge (100% Deterministic Ascending (rank, slot) Order)
-//    3a. 1024-Thread Register-Cached Unsorted Fast Path (total_in <= 8192,
-//        sort_ascending == 0): vectorized ulonglong2 (128b) loads into p0..p7,
-//        11-bit (2048-bin, 8 KiB) + optional 5-bit (32-bin, 1-warp!) radix
-//        selection, deterministic CTA prefix-scan emit, and coalesced SMEM-
-//        staged int2 output flush (lmem == 0B).
-//    3b. 256-Thread Streaming + Optional Bitonic Asc Sort Fallback.
-// ============================================================================
+template <int kThreads>
+__device__ __forceinline__ void idx_smem_bitonic_sort_asc_out(
+    int32_t* s_ids, int32_t* out_row, uint32_t written, int32_t topk, int tid,
+    int warp, int lane) {
+  int32_t n_pow2 = 1;
+  while (n_pow2 < topk) n_pow2 <<= 1;
+  for (int32_t p = static_cast<int32_t>(written) + tid; p < n_pow2; p += kThreads)
+    s_ids[p] = INT_MAX;
+  __syncthreads();
+  auto warp_bitonic_merge = [&](int32_t v, bool asc, int32_t j_start) {
+    for (int32_t j = j_start; j > 0; j >>= 1) {
+      const int32_t partner = __shfl_xor_sync(0xFFFFFFFFu, v, j);
+      v = ((((lane & j) != 0) == asc)) ? max(v, partner) : min(v, partner);
+    }
+    return v;
+  };
+  for (int32_t base = warp * 32; base < n_pow2; base += kThreads) {
+    int32_t v = s_ids[base + lane];
+#pragma unroll
+    for (int32_t k = 2; k <= 32 && k <= n_pow2; k <<= 1)
+      v = warp_bitonic_merge(v, (((base + lane) & k) == 0), k >> 1);
+    s_ids[base + lane] = v;
+  }
+  __syncthreads();
+  for (int32_t k = 64; k <= n_pow2; k <<= 1) {
+    for (int32_t j = k >> 1; j >= 32; j >>= 1) {
+      for (int32_t i = tid; i < n_pow2; i += kThreads) {
+        const int32_t ixj = i ^ j;
+        if (ixj > i) {
+          const int32_t a = s_ids[i], b = s_ids[ixj];
+          const bool asc = ((i & k) == 0);
+          if ((asc && a > b) || (!asc && a < b)) { s_ids[i] = b; s_ids[ixj] = a; }
+        }
+      }
+      __syncthreads();
+    }
+    const bool final_stage = (k == n_pow2);
+    for (int32_t base = warp * 32; base < n_pow2; base += kThreads) {
+      const int32_t v = warp_bitonic_merge(s_ids[base + lane], (base & k) == 0, 16);
+      if (final_stage) {
+        if (base + lane < topk) out_row[base + lane] = (v == INT_MAX) ? -1 : v;
+      } else {
+        s_ids[base + lane] = v;
+      }
+    }
+    if (!final_stage) __syncthreads();
+  }
+  if (n_pow2 < 64) {
+    for (int32_t p = tid; p < topk; p += kThreads)
+      out_row[p] = (s_ids[p] == INT_MAX) ? -1 : s_ids[p];
+  }
+}
 
 template <bool SortAsc>
 __global__
@@ -808,68 +839,8 @@ __launch_bounds__(1024, 1) void mla_index_topk_merge_reg_unsorted_kernel(
   if constexpr (SortAsc) {
     // Inline 1024-thread hybrid warp-shuffle + SMEM bitonic sort directly on
     // `s_buf.out_ids` (topk <= 2048, zero global reloads of gathered_pairs_u64!).
-    int32_t n_pow2 = 1;
-    while (n_pow2 < topk) n_pow2 <<= 1;
-    for (int32_t p = static_cast<int32_t>(written) + tid; p < n_pow2;
-         p += kThreads) {
-      s_buf.out_ids[p] = INT_MAX;
-    }
-    __syncthreads();
-
-    auto warp_bitonic_merge = [&](int32_t v, bool asc, int32_t j_start) {
-      for (int32_t j = j_start; j > 0; j >>= 1) {
-        const int32_t partner = __shfl_xor_sync(0xFFFFFFFFu, v, j);
-        const bool take_max = (((lane & j) != 0) == asc);
-        v = take_max ? max(v, partner) : min(v, partner);
-      }
-      return v;
-    };
-
-    for (int32_t base = warp * 32; base < n_pow2; base += kThreads) {
-      int32_t v = s_buf.out_ids[base + lane];
-#pragma unroll
-      for (int32_t k = 2; k <= 32 && k <= n_pow2; k <<= 1) {
-        const bool asc = (((base + lane) & k) == 0);
-        v = warp_bitonic_merge(v, asc, k >> 1);
-      }
-      s_buf.out_ids[base + lane] = v;
-    }
-    __syncthreads();
-
-    for (int32_t k = 64; k <= n_pow2; k <<= 1) {
-      for (int32_t j = k >> 1; j >= 32; j >>= 1) {
-        for (int32_t i = tid; i < n_pow2; i += kThreads) {
-          const int32_t ixj = i ^ j;
-          if (ixj > i) {
-            const int32_t a = s_buf.out_ids[i], b = s_buf.out_ids[ixj];
-            const bool asc = ((i & k) == 0);
-            if ((asc && a > b) || (!asc && a < b)) {
-              s_buf.out_ids[i] = b;
-              s_buf.out_ids[ixj] = a;
-            }
-          }
-        }
-        __syncthreads();
-      }
-      const bool final_stage = (k == n_pow2);
-      for (int32_t base = warp * 32; base < n_pow2; base += kThreads) {
-        const int32_t v =
-            warp_bitonic_merge(s_buf.out_ids[base + lane], (base & k) == 0, 16);
-        if (final_stage) {
-          if (base + lane < topk) {
-            out_row[base + lane] = (v == INT_MAX) ? -1 : v;
-          }
-        } else {
-          s_buf.out_ids[base + lane] = v;
-        }
-      }
-      if (!final_stage) __syncthreads();
-    }
-    if (n_pow2 < 64) {
-      for (int32_t p = tid; p < topk; p += kThreads) {
-        out_row[p] = (s_buf.out_ids[p] == INT_MAX) ? -1 : s_buf.out_ids[p];
-      }
-    }
+    idx_smem_bitonic_sort_asc_out<kThreads>(s_buf.out_ids, out_row, written,
+                                            topk, tid, warp, lane);
     return;
   }
 
@@ -1012,73 +983,13 @@ __global__ __launch_bounds__(256, 4) void mla_index_topk_merge_kernel(
     return;
   }
 
-  // Round up to next power-of-2 for hybrid register-shuffle + SMEM bitonic sort.
-  int32_t n_pow2 = 1;
-  while (n_pow2 < topk) n_pow2 <<= 1;
-  for (int32_t p = static_cast<int32_t>(written) + tid; p < n_pow2;
-       p += kThreads) {
-    s_mem.ids[p] = INT_MAX;
-  }
-  __syncthreads();
-
-  auto warp_bitonic_merge = [&](int32_t v, bool asc, int32_t j_start) {
-    for (int32_t j = j_start; j > 0; j >>= 1) {
-      const int32_t partner = __shfl_xor_sync(0xFFFFFFFFu, v, j);
-      const bool take_max = (((lane & j) != 0) == asc);
-      v = take_max ? max(v, partner) : min(v, partner);
-    }
-    return v;
-  };
-
-  // Stages k = 2..32: 100% in-register warp shuffle.
-  for (int32_t base = warp * 32; base < n_pow2; base += kThreads) {
-    int32_t v = s_mem.ids[base + lane];
-#pragma unroll
-    for (int32_t k = 2; k <= 32 && k <= n_pow2; k <<= 1) {
-      const bool asc = (((base + lane) & k) == 0);
-      v = warp_bitonic_merge(v, asc, k >> 1);
-    }
-    s_mem.ids[base + lane] = v;
-  }
-  __syncthreads();
-
-  // Stages k = 64..n_pow2: SMEM for j >= 32, register warp-shuffle for j = 16..1.
-  for (int32_t k = 64; k <= n_pow2; k <<= 1) {
-    for (int32_t j = k >> 1; j >= 32; j >>= 1) {
-      for (int32_t i = tid; i < n_pow2; i += kThreads) {
-        const int32_t ixj = i ^ j;
-        if (ixj > i) {
-          const int32_t a = s_mem.ids[i], b = s_mem.ids[ixj];
-          const bool asc = ((i & k) == 0);
-          if ((asc && a > b) || (!asc && a < b)) {
-            s_mem.ids[i] = b;
-            s_mem.ids[ixj] = a;
-          }
-        }
-      }
-      __syncthreads();
-    }
-    const bool final_stage = (k == n_pow2);
-    for (int32_t base = warp * 32; base < n_pow2; base += kThreads) {
-      const int32_t v =
-          warp_bitonic_merge(s_mem.ids[base + lane], (base & k) == 0, 16);
-      if (final_stage) {
-        if (base + lane < topk) out_row[base + lane] = (v == INT_MAX) ? -1 : v;
-      } else {
-        s_mem.ids[base + lane] = v;
-      }
-    }
-    if (!final_stage) __syncthreads();
-  }
-  if (n_pow2 < 64) {
-    for (int32_t p = tid; p < topk; p += kThreads) {
-      out_row[p] = (s_mem.ids[p] == INT_MAX) ? -1 : s_mem.ids[p];
-    }
-  }
+  idx_smem_bitonic_sort_asc_out<kThreads>(s_mem.ids, out_row, written, topk,
+                                          tid, warp, lane);
 }
 
 }  // namespace
 
+#include "mla_indexer_topk_prefill.cuh"
 #include "mla_indexer_topk_pruned.cuh"
 
 extern "C" {
@@ -1120,7 +1031,8 @@ OnecatStatus onecat_attn_mla_index_topk_local(
   const bool mcta_vec_ok =
       ((reinterpret_cast<uintptr_t>(desc->scores_fp16) & 15u) == 0u) &&
       ((desc->score_stride & 7) == 0);
-  if (!mode_b && desc->elem_group_size == 1 && desc->num_rows <= kMctaMaxRows &&
+  const int32_t mcta_limit = (kMctaMaxRows < 32) ? kMctaMaxRows : 32;
+  if (!mode_b && desc->elem_group_size == 1 && desc->num_rows <= mcta_limit &&
       desc->score_stride > 4096 && mcta_vec_ok) {
     uint32_t* part_hist = nullptr;
     uint32_t* meta = nullptr;
@@ -1143,16 +1055,52 @@ OnecatStatus onecat_attn_mla_index_topk_local(
           cudaGetLastError(), "onecat_attn_mla_index_topk_local(mcta)");
     }
   }
-  auto launch_tk = [&](auto fn, unsigned int nth) {
-    fn<<<static_cast<unsigned int>(desc->num_rows), nth, 0, cu_stream>>>(
+  const int32_t pf_per_blk = (desc->elem_group_size == 8)
+                                 ? std::max<int32_t>(1, desc->page_size_comp >> 3)
+                                 : desc->page_size_comp;
+  const bool pf_per_blk_pow2 =
+      (pf_per_blk > 0) && ((pf_per_blk & (pf_per_blk - 1)) == 0);
+  if (desc->num_rows > 32 && !mode_b &&
+      (desc->elem_group_size == 1 || desc->elem_group_size == 8) &&
+      desc->topk <= 2048 && mcta_vec_ok && pf_per_blk_pow2) {
+    auto launch_pf = [&](auto fn, unsigned int nth) {
+      fn<<<static_cast<unsigned int>(desc->num_rows), nth, 0, cu_stream>>>(
+          static_cast<const __half*>(desc->scores_fp16), desc->token_to_seq,
+          desc->positions, desc->owned_lb, desc->owned_counts,
+          desc->out_topk_i32, desc->out_pairs_u64, desc->score_stride,
+          desc->max_owned_blocks, desc->page_size_comp, desc->ratio,
+          desc->elem_group_size, desc->topk);
+    };
+    const int64_t pf_max_scan = std::min<int64_t>(
+        desc->score_stride,
+        static_cast<int64_t>(desc->max_owned_blocks) * pf_per_blk);
+    if (desc->num_rows <= 80 && desc->score_stride > 4096) {
+      launch_pf(mla_index_topk_local_pf1024_kernel, 1024u);
+    } else if (desc->topk <= 512) {
+      if (pf_max_scan <= 20480) {
+        launch_pf(mla_index_topk_local_pf512_k512_r5_kernel, 512u);
+      } else {
+        launch_pf(mla_index_topk_local_pf512_k512_r8_kernel, 512u);
+      }
+    } else if (pf_max_scan <= 4096) {
+      launch_pf(mla_index_topk_local_pf256_k2048_r2_kernel, 256u);
+    } else {
+      launch_pf(mla_index_topk_local_pf512_kernel, 512u);
+    }
+  } else if (desc->num_rows > 32 && mode_b && desc->elem_group_size == 1 &&
+             desc->topk <= 2048 && mcta_vec_ok) {
+    mla_index_topk_local_pf512_mode_b_kernel<<<
+        static_cast<unsigned int>(desc->num_rows), 512u, 0, cu_stream>>>(
         static_cast<const __half*>(desc->scores_fp16), desc->token_to_seq,
-        desc->positions, desc->owned_lb, desc->owned_counts, desc->cand_blocks,
-        desc->out_topk_i32, desc->out_pairs_u64, desc->score_stride,
-        desc->max_owned_blocks, desc->page_size_comp, desc->ratio,
-        desc->elem_group_size, desc->num_cand_blocks, desc->topk);
-  };
-  if (desc->num_rows <= 80) launch_tk(mla_index_topk_local_reg_kernel, 1024u);
-  else launch_tk(mla_index_topk_local_prefill_kernel, 256u);
+        desc->positions, desc->cand_blocks, desc->out_topk_i32,
+        desc->out_pairs_u64, desc->score_stride, desc->ratio,
+        desc->num_cand_blocks, desc->topk);
+  } else {
+    mla_index_topk_local_reg_kernel<<<static_cast<unsigned int>(desc->num_rows), 1024u, 0, cu_stream>>>(
+        static_cast<const __half*>(desc->scores_fp16), desc->token_to_seq, desc->positions, desc->owned_lb, desc->owned_counts,
+        desc->cand_blocks, desc->out_topk_i32, desc->out_pairs_u64, desc->score_stride, desc->max_owned_blocks, desc->page_size_comp,
+        desc->ratio, desc->elem_group_size, desc->num_cand_blocks, desc->topk);
+  }
   return onecat::detail::check_cuda(cudaGetLastError(),
                                     "onecat_attn_mla_index_topk_local");
 }
@@ -1161,42 +1109,33 @@ OnecatStatus onecat_attn_mla_index_topk_local_pruned(
     const OnecatMlaTopkLocalDesc* desc, const void* blk_max_fp16,
     int32_t blk_max_stride, OnecatStream stream) {
   if (desc == nullptr) {
-    onecat::detail::set_last_error(
-        "onecat_attn_mla_index_topk_local_pruned: null desc");
+    onecat::detail::set_last_error("onecat_attn_mla_index_topk_local_pruned: null desc");
     return ONECAT_ERR_INVALID_ARG;
   }
   if (desc->num_rows <= 0 || desc->topk <= 0) return ONECAT_OK;
   if (desc->num_rows > 80 || desc->score_stride <= 40960 ||
-      blk_max_fp16 == nullptr || blk_max_stride <= 0 ||
-      blk_max_stride > 65536 || desc->cand_blocks != nullptr ||
-      desc->elem_group_size != 1 || desc->topk > 512) {
+      blk_max_fp16 == nullptr || blk_max_stride <= 0 || blk_max_stride > 65536 ||
+      desc->cand_blocks != nullptr || desc->elem_group_size != 1 || desc->topk > 512) {
     return onecat_attn_mla_index_topk_local(desc, stream);
   }
   if (!desc->scores_fp16 || !desc->token_to_seq || !desc->positions ||
       (!desc->out_topk_i32 && !desc->out_pairs_u64) ||
       (desc->ratio != 1 && desc->ratio != 2) || !desc->owned_lb ||
-      !desc->owned_counts || desc->max_owned_blocks <= 0 ||
-      desc->page_size_comp <= 0) {
-    onecat::detail::set_last_error(
-        "onecat_attn_mla_index_topk_local_pruned: invalid args");
+      !desc->owned_counts || desc->max_owned_blocks <= 0 || desc->page_size_comp <= 0) {
+    onecat::detail::set_last_error("onecat_attn_mla_index_topk_local_pruned: invalid args");
     return ONECAT_ERR_INVALID_ARG;
   }
-  onecat::detail::ScopedDevice dev_guard(
-      onecat::detail::unwrap_stream_device(stream));
+  onecat::detail::ScopedDevice dev_guard(onecat::detail::unwrap_stream_device(stream));
   if (dev_guard.err != cudaSuccess) {
-    return onecat::detail::check_cuda(
-        dev_guard.err, "onecat_attn_mla_index_topk_local_pruned");
+    return onecat::detail::check_cuda(dev_guard.err, "onecat_attn_mla_index_topk_local_pruned");
   }
   cudaStream_t cu_stream = onecat::detail::unwrap_stream(stream);
-  mla_index_topk_local_pruned_kernel<<<static_cast<unsigned int>(desc->num_rows),
-                                       512u, 0, cu_stream>>>(
-      static_cast<const __half*>(desc->scores_fp16),
-      static_cast<const __half*>(blk_max_fp16), desc->token_to_seq,
-      desc->positions, desc->owned_lb, desc->owned_counts, desc->out_topk_i32,
-      desc->out_pairs_u64, desc->score_stride, blk_max_stride,
-      desc->max_owned_blocks, desc->page_size_comp, desc->ratio, desc->topk);
-  return onecat::detail::check_cuda(
-      cudaGetLastError(), "onecat_attn_mla_index_topk_local_pruned");
+  mla_index_topk_local_pruned_kernel<<<static_cast<unsigned int>(desc->num_rows), 512u, 0, cu_stream>>>(
+      static_cast<const __half*>(desc->scores_fp16), static_cast<const __half*>(blk_max_fp16),
+      desc->token_to_seq, desc->positions, desc->owned_lb, desc->owned_counts, desc->out_topk_i32,
+      desc->out_pairs_u64, desc->score_stride, blk_max_stride, desc->max_owned_blocks,
+      desc->page_size_comp, desc->ratio, desc->topk);
+  return onecat::detail::check_cuda(cudaGetLastError(), "onecat_attn_mla_index_topk_local_pruned");
 }
 
 OnecatStatus onecat_attn_mla_index_topk_merge(
@@ -1225,24 +1164,44 @@ OnecatStatus onecat_attn_mla_index_topk_merge(
   }
   cudaStream_t cu_stream = onecat::detail::unwrap_stream(stream);
   const int64_t total_in = static_cast<int64_t>(desc->dcp_size) * desc->topk;
+  const unsigned int nrows = static_cast<unsigned int>(desc->num_rows);
+  if (desc->num_rows > 32 && desc->num_rows <= 4096 && total_in <= 8192 &&
+      desc->topk <= 2048 && (desc->topk & 1) == 0 &&
+      (reinterpret_cast<uintptr_t>(desc->gathered_pairs_u64) & 15u) == 0u) {
+    if (total_in <= 2048 && desc->topk <= 512 && desc->sort_ascending != 0) {
+      mla_index_topk_merge_pf128_kernel<true><<<nrows, 128u, 0, cu_stream>>>(
+          desc->gathered_pairs_u64, desc->out_topk_i32, desc->num_rows,
+          desc->dcp_size, desc->topk);
+    } else if (total_in <= 2048) {
+      auto fn = (desc->sort_ascending != 0)
+                    ? mla_index_topk_merge_pf512_kernel<true, 2, 2>
+                    : mla_index_topk_merge_pf512_kernel<false, 2, 2>;
+      fn<<<nrows, 512u, 0, cu_stream>>>(desc->gathered_pairs_u64,
+                                        desc->out_topk_i32, desc->num_rows,
+                                        desc->dcp_size, desc->topk);
+    } else {
+      auto fn = (desc->sort_ascending != 0)
+                    ? mla_index_topk_merge_pf512_kernel<true, 8, 4>
+                    : mla_index_topk_merge_pf512_kernel<false, 8, 4>;
+      fn<<<nrows, 512u, 0, cu_stream>>>(desc->gathered_pairs_u64,
+                                        desc->out_topk_i32, desc->num_rows,
+                                        desc->dcp_size, desc->topk);
+    }
+    return onecat::detail::check_cuda(
+        cudaGetLastError(), "onecat_attn_mla_index_topk_merge(pf)");
+  }
   if (desc->num_rows <= 4096 && total_in <= 8192 &&
       (desc->sort_ascending == 0 || desc->topk <= 2048)) {
-    if (desc->sort_ascending != 0) {
-      mla_index_topk_merge_reg_unsorted_kernel<true><<<
-          static_cast<unsigned int>(desc->num_rows), 1024u, 0, cu_stream>>>(
-          desc->gathered_pairs_u64, desc->out_topk_i32, desc->num_rows,
-          desc->dcp_size, desc->topk);
-    } else {
-      mla_index_topk_merge_reg_unsorted_kernel<false><<<
-          static_cast<unsigned int>(desc->num_rows), 1024u, 0, cu_stream>>>(
-          desc->gathered_pairs_u64, desc->out_topk_i32, desc->num_rows,
-          desc->dcp_size, desc->topk);
-    }
+    auto fn = (desc->sort_ascending != 0)
+                  ? mla_index_topk_merge_reg_unsorted_kernel<true>
+                  : mla_index_topk_merge_reg_unsorted_kernel<false>;
+    fn<<<nrows, 1024u, 0, cu_stream>>>(desc->gathered_pairs_u64,
+                                       desc->out_topk_i32, desc->num_rows,
+                                       desc->dcp_size, desc->topk);
     return onecat::detail::check_cuda(
         cudaGetLastError(), "onecat_attn_mla_index_topk_merge(reg1024)");
   }
-  mla_index_topk_merge_kernel<<<static_cast<unsigned int>(desc->num_rows), 256,
-                                0, cu_stream>>>(
+  mla_index_topk_merge_kernel<<<nrows, 256u, 0, cu_stream>>>(
       desc->gathered_pairs_u64, desc->out_topk_i32, desc->num_rows,
       desc->dcp_size, desc->topk, desc->sort_ascending);
   return onecat::detail::check_cuda(cudaGetLastError(),

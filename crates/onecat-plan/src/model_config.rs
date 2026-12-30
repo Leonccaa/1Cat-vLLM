@@ -16,6 +16,7 @@ pub enum ModelFamily {
     Qwen35Dense,
     Qwen4Moe,
     DeepseekV41,
+    GlmLoop,
     Inkling2,
     Gemma4,
     Mistral5,
@@ -28,6 +29,7 @@ impl ModelFamily {
             Self::Qwen35Dense => "qwen35_dense",
             Self::Qwen4Moe => "qwen4_moe",
             Self::DeepseekV41 => "deepseek_v41",
+            Self::GlmLoop => "glm_loop",
             Self::Inkling2 => "inkling2",
             Self::Gemma4 => "gemma4",
             Self::Mistral5 => "mistral5",
@@ -90,6 +92,8 @@ pub struct ModelConfig {
     pub sources: Arc<ModelSources>,
     #[serde(skip)]
     pub qsa_indexer: crate::QsaIndexer,
+    #[serde(default)]
+    pub glm_loop: crate::GlmLoopConfig,
     #[serde(default)]
     pub has_dflash2: bool,
     pub family: ModelFamily,
@@ -459,6 +463,11 @@ impl ModelConfig {
         let mut cfg = Self {
             sources: Arc::default(),
             qsa_indexer: Default::default(),
+            glm_loop: if family == ModelFamily::GlmLoop {
+                crate::GlmLoopConfig::from_json(text, num_hidden_layers)
+            } else {
+                Default::default()
+            },
             has_dflash2: false,
             family,
             architecture,
@@ -504,7 +513,10 @@ impl ModelConfig {
             hybrid_layer_pattern: String::new(),
             gdp_householder_rank: 0,
             moe_latent_dim: 0,
-            moe_routed_scale: 0.0,
+            moe_routed_scale: text
+                .get("routed_scaling_factor")
+                .and_then(Value::as_f64)
+                .map_or(0.0, |v| v as f32),
             moe_act_tanh_clamp: 0.0,
             shortcut_moe_pos1: false,
             wide_residual_streams: 0,
@@ -588,6 +600,8 @@ fn detect_family(arch: &str, model_type: &str, num_experts: usize) -> ModelFamil
             && num_experts > 0)
     {
         ModelFamily::Qwen4Moe
+    } else if a.contains("glm_loop") || a.contains("glmloop") || m.contains("glm_loop") {
+        ModelFamily::GlmLoop
     } else if a.contains("deepseek") || m.contains("deepseek") {
         ModelFamily::DeepseekV41
     } else if a.contains("inkling") || m.contains("inkling") {
@@ -671,19 +685,16 @@ fn detect_quant_scheme(root: &Value, text: &Value) -> (QuantScheme, f32) {
 }
 
 fn detect_compressed_tensors_wna16(qc: &Value) -> Option<(QuantScheme, f32)> {
-    let groups = qc.get("config_groups")?.as_object()?;
-    for group in groups.values() {
+    for group in qc.get("config_groups")?.as_object()?.values() {
         let Some(w) = group.get("weights").and_then(Value::as_object) else {
             continue;
         };
-        let is_int = w
+        if !w
             .get("type")
             .and_then(Value::as_str)
-            .is_some_and(|t| t.eq_ignore_ascii_case("int"));
-        if !is_int {
-            continue;
-        }
-        if group.get("input_activations").is_some_and(|a| !a.is_null()) {
+            .is_some_and(|t| t.eq_ignore_ascii_case("int"))
+            || group.get("input_activations").is_some_and(|a| !a.is_null())
+        {
             continue;
         }
         match w.get("num_bits").and_then(Value::as_u64) {
@@ -696,16 +707,15 @@ fn detect_compressed_tensors_wna16(qc: &Value) -> Option<(QuantScheme, f32)> {
 }
 
 fn detect_compressed_tensors_fp8(qc: &Value) -> Option<(QuantScheme, f32)> {
-    let groups = qc.get("config_groups")?.as_object()?;
-    for group in groups.values() {
+    for group in qc.get("config_groups")?.as_object()?.values() {
         let Some(w) = group.get("weights").and_then(Value::as_object) else {
             continue;
         };
-        let is_float = w
-            .get("type")
+        if w.get("type")
             .and_then(Value::as_str)
-            .is_some_and(|t| t.eq_ignore_ascii_case("float"));
-        if is_float && w.get("num_bits").and_then(Value::as_u64) == Some(8) {
+            .is_some_and(|t| t.eq_ignore_ascii_case("float"))
+            && w.get("num_bits").and_then(Value::as_u64) == Some(8)
+        {
             return Some((QuantScheme::Fp8Block, 8.16));
         }
     }
@@ -736,7 +746,7 @@ fn parse_layer_types(
                 "qsa" | "qsa_attention" | "sparse_attention" | "dsa" | "dsa_attention" => {
                     LayerKind::QsaAttention
                 }
-                "mla" | "mla_attention" => LayerKind::MlaAttention,
+                "mla" | "mla_attention" | "indexed_attention" => LayerKind::MlaAttention,
                 "moe_ffn" | "moe" => LayerKind::MoeFfn,
                 "dense_ffn" | "ffn" | "mlp" => LayerKind::DenseFfn,
                 other => bail!("unknown layer_type '{other}' in config.json"),
@@ -757,21 +767,15 @@ fn parse_layer_types(
     }
 
     let interval = get_usize(text, "full_attention_interval", 4).max(1);
-    let out = (0..num_layers)
-        .map(|i| {
-            let is_full = (i + 1).is_multiple_of(interval);
-            match family {
-                ModelFamily::Qwen35Dense if is_hybrid_qwen35 && !is_full => {
-                    LayerKind::LinearAttention
-                }
-                ModelFamily::Qwen4Moe | ModelFamily::Mistral5 if is_full => LayerKind::QsaAttention,
-                ModelFamily::Qwen4Moe | ModelFamily::Mistral5 => LayerKind::LinearAttention,
-                ModelFamily::DeepseekV41 => LayerKind::MlaAttention,
-                _ => LayerKind::FullAttention,
-            }
+    Ok((0..num_layers)
+        .map(|i| match (family, (i + 1).is_multiple_of(interval)) {
+            (ModelFamily::Qwen35Dense, false) if is_hybrid_qwen35 => LayerKind::LinearAttention,
+            (ModelFamily::Qwen4Moe | ModelFamily::Mistral5, true) => LayerKind::QsaAttention,
+            (ModelFamily::Qwen4Moe | ModelFamily::Mistral5, false) => LayerKind::LinearAttention,
+            (ModelFamily::DeepseekV41 | ModelFamily::GlmLoop, _) => LayerKind::MlaAttention,
+            _ => LayerKind::FullAttention,
         })
-        .collect();
-    Ok(out)
+        .collect())
 }
 
 fn get_usize(v: &Value, key: &str, default: usize) -> usize {

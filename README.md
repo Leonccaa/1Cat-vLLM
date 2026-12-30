@@ -510,8 +510,8 @@ Scan the WeChat code or [join the 1CatAI Discord](https://discord.gg/JXg75npf3e)
 <tr>
 <td align="center" width="50%" valign="top">
 <b>1CatRT WeChat group 11</b><br>
-<a href="docs/assets/wechat-group-qr-11-20261222.png"><img src="docs/assets/wechat-group-qr-11-20261222.png" alt="WeChat QR code for 1CatRT group 11" width="206"></a><br>
-<sub>Scan before 29 December 2026</sub>
+<a href="docs/assets/wechat-group-qr-11-20261229.png"><img src="docs/assets/wechat-group-qr-11-20261229.png" alt="WeChat QR code for 1CatRT group 11" width="206"></a><br>
+<sub>Scan before 5 January 2027</sub>
 </td>
 <td align="center" width="50%" valign="top">
 <b>1CatAI Discord</b><br>

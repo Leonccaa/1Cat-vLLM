@@ -15,7 +15,8 @@ use onecat_sys::{Comm, check, ffi};
 use crate::mem::{DeviceMutPtr, DevicePtr};
 
 pub use onecat_sys::ffi::{
-    OnecatCommMoeRouteSumRmsNormDesc, OnecatCommSandwichNormDesc, OnecatCommSegmentRmsDesc,
+    OnecatCommMoeRouteSumRmsNormDesc, OnecatCommPushRmsNormF32Desc,
+    OnecatCommQkvRecvSplitRmsNormDesc, OnecatCommSandwichNormDesc, OnecatCommSegmentRmsDesc,
     OnecatCommWideResDesc,
 };
 
@@ -195,6 +196,74 @@ pub fn all_reduce(
     Ok(())
 }
 
+/// Opaque handle returned by [`all_reduce_begin`] and consumed by [`all_reduce_end`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct AsyncAllReduceToken(u64);
+
+#[inline]
+pub fn all_reduce_begin(
+    comm: &Comm,
+    send_buf: DevicePtr,
+    recv_buf: DeviceMutPtr,
+    count: usize,
+    dtype: OnecatDtype,
+    stream: OnecatStream,
+) -> Result<AsyncAllReduceToken> {
+    let mut token = 0u64;
+    check(unsafe {
+        ffi::onecat_comm_all_reduce_begin(
+            comm.raw(),
+            send_buf.as_ptr(),
+            recv_buf.as_mut_ptr(),
+            count,
+            dtype,
+            stream,
+            &mut token,
+        )
+    })?;
+    Ok(AsyncAllReduceToken(token))
+}
+
+/// The exchange of `desc`'s rows with the norms behind it: their partial sums go to the ranks that
+/// finish them. [`sandwich_norm_finish`] is next, then [`all_reduce_end`]. `residual_out`, if it is not
+/// null, takes the residual of all rows.
+#[inline]
+pub fn sandwich_norm_begin(
+    comm: &Comm,
+    desc: &OnecatCommSandwichNormDesc,
+    residual_out: DeviceMutPtr,
+    stream: OnecatStream,
+) -> Result<AsyncAllReduceToken> {
+    let mut token = 0u64;
+    check(unsafe {
+        ffi::onecat_comm_sandwich_norm_begin(
+            comm.raw(),
+            desc,
+            residual_out.as_mut_ptr(),
+            stream,
+            &mut token,
+        )
+    })?;
+    Ok(AsyncAllReduceToken(token))
+}
+
+/// Sums and norms this rank's own rows on `stream` and sends them to all.
+#[inline]
+pub fn sandwich_norm_finish(
+    comm: &Comm,
+    token: AsyncAllReduceToken,
+    stream: OnecatStream,
+) -> Result<()> {
+    check(unsafe { ffi::onecat_comm_sandwich_norm_finish(comm.raw(), token.0, stream) })?;
+    Ok(())
+}
+
+#[inline]
+pub fn all_reduce_end(comm: &Comm, token: AsyncAllReduceToken, stream: OnecatStream) -> Result<()> {
+    check(unsafe { ffi::onecat_comm_all_reduce_end(comm.raw(), token.0, stream) })?;
+    Ok(())
+}
+
 #[inline]
 pub fn broadcast(
     comm: &Comm,
@@ -316,6 +385,14 @@ pub fn all_reduce_rms_norm_fp16(
 #[inline]
 pub fn barrier(comm: &Comm, stream: OnecatStream) -> Result<()> {
     check(unsafe { ffi::onecat_comm_barrier(comm.raw(), stream) })?;
+    Ok(())
+}
+
+/// Forgets where the peers of this rank keep their buffers, which some collectives ask for only once.
+/// Every rank has to call it when the buffers it used with `comm` are gone, before the first
+/// collective with new ones: an address can come back on one rank and move on another.
+pub fn forget_buffers(comm: &Comm) -> Result<()> {
+    check(unsafe { ffi::onecat_comm_forget_buffers(comm.raw()) })?;
     Ok(())
 }
 
@@ -474,6 +551,28 @@ pub fn top1x_argmax(
 }
 
 #[inline]
+pub fn top1x_argmax_split(
+    comm: &Comm,
+    local_vals: DevicePtr,
+    local_ids: DevicePtr,
+    out_ids: DeviceMutPtr,
+    num_rows: i32,
+    stream: OnecatStream,
+) -> Result<()> {
+    check(unsafe {
+        ffi::onecat_comm_top1x_argmax_split(
+            comm.raw(),
+            local_vals.as_typed_ptr::<f32>(),
+            local_ids.as_typed_ptr::<i32>(),
+            out_ids.as_typed_mut_ptr::<i32>(),
+            num_rows,
+            stream,
+        )
+    })?;
+    Ok(())
+}
+
+#[inline]
 pub fn p2p_ll_top1x(
     handle: &P2pLlHandle,
     local_vals_or_packed: DevicePtr,
@@ -505,4 +604,180 @@ pub fn p2p_ll_ar_conv_rmsnorm(
 ) -> Result<()> {
     check(unsafe { ffi::onecat_p2p_ll_ar_conv_rmsnorm(handle.as_raw(), desc, stream) })?;
     Ok(())
+}
+
+#[inline]
+pub fn p2p_ll_all_gather_cols_fp16(
+    handle: &P2pLlHandle,
+    local_in: DevicePtr,
+    out_full: DeviceMutPtr,
+    num_rows: i32,
+    local_cols: i32,
+    stream: OnecatStream,
+) -> Result<()> {
+    check(unsafe {
+        ffi::onecat_p2p_ll_all_gather_cols_fp16(
+            handle.as_raw(),
+            local_in.as_ptr(),
+            out_full.as_mut_ptr(),
+            num_rows,
+            local_cols,
+            stream,
+        )
+    })?;
+    Ok(())
+}
+
+#[derive(Clone, Copy)]
+pub struct P2pLlVocabEmbedNormArgs {
+    pub token_ids: DevicePtr,
+    pub embed_weight: DevicePtr,
+    pub norm_weight: DevicePtr,
+    pub out_norm: DeviceMutPtr,
+    pub out_res_f32: DeviceMutPtr,
+    pub num_tokens: i32,
+    pub hidden_size: i32,
+    pub vocab_local: i32,
+    pub vocab_offset: i32,
+    pub eps: f32,
+}
+
+#[inline]
+pub fn p2p_ll_vocab_embed_rmsnorm(
+    handle: &P2pLlHandle,
+    args: &P2pLlVocabEmbedNormArgs,
+    stream: OnecatStream,
+) -> Result<()> {
+    check(unsafe {
+        ffi::onecat_p2p_ll_vocab_embed_rmsnorm(
+            handle.as_raw(),
+            args.token_ids.as_typed_ptr::<i32>(),
+            args.embed_weight.as_ptr(),
+            args.norm_weight.as_ptr(),
+            args.out_norm.as_mut_ptr(),
+            args.out_res_f32.as_typed_mut_ptr::<f32>(),
+            args.num_tokens,
+            args.hidden_size,
+            args.vocab_local,
+            args.vocab_offset,
+            args.eps,
+            stream,
+        )
+    })?;
+    Ok(())
+}
+
+#[derive(Clone, Copy)]
+pub struct P2pLlTopkMergeArgs {
+    pub local_vals: DevicePtr,
+    pub local_ids: DevicePtr,
+    pub out_vals: DeviceMutPtr,
+    pub out_ids: DeviceMutPtr,
+    pub num_rows: i32,
+    pub top_k: i32,
+}
+
+#[inline]
+pub fn p2p_ll_topk_merge(
+    handle: &P2pLlHandle,
+    args: &P2pLlTopkMergeArgs,
+    stream: OnecatStream,
+) -> Result<()> {
+    check(unsafe {
+        ffi::onecat_p2p_ll_topk_merge(
+            handle.as_raw(),
+            args.local_vals.as_typed_ptr::<f32>(),
+            args.local_ids.as_typed_ptr::<i32>(),
+            args.out_vals.as_typed_mut_ptr::<f32>(),
+            args.out_ids.as_typed_mut_ptr::<i32>(),
+            args.num_rows,
+            args.top_k,
+            stream,
+        )
+    })?;
+    Ok(())
+}
+
+#[inline]
+pub fn comm_1stage_qkv_recv_split_rmsnorm_fp16(
+    comm: &Comm,
+    desc: &OnecatCommQkvRecvSplitRmsNormDesc,
+    stream: OnecatStream,
+) -> Result<()> {
+    check(unsafe {
+        ffi::onecat_comm_1stage_qkv_recv_split_rmsnorm_fp16(comm.raw(), desc, stream)
+    })?;
+    Ok(())
+}
+
+#[inline]
+pub fn comm_1stage_push_rms_norm_f32_in(
+    comm: &Comm,
+    desc: &OnecatCommPushRmsNormF32Desc,
+    stream: OnecatStream,
+) -> Result<()> {
+    check(unsafe { ffi::onecat_comm_1stage_push_rms_norm_f32_in(comm.raw(), desc, stream) })?;
+    Ok(())
+}
+
+#[derive(Clone, Copy)]
+pub struct P2pMoeRouteSumAllReduceArgs {
+    pub down_slots_fp16: DevicePtr,
+    pub inv_perm: DevicePtr,
+    pub shared_out_fp16: DevicePtr,
+    pub out_fp32: DeviceMutPtr,
+    pub num_tokens: i32,
+    pub hidden_size: i32,
+    pub top_k: i32,
+}
+
+#[inline]
+pub fn p2p_moe_route_sum_allreduce_fp32(
+    comm: &Comm,
+    args: &P2pMoeRouteSumAllReduceArgs,
+    stream: OnecatStream,
+) -> Result<()> {
+    check(unsafe {
+        ffi::onecat_comm_p2p_moe_route_sum_allreduce_fp32(
+            comm.raw(),
+            args.down_slots_fp16.as_ptr(),
+            args.inv_perm.as_typed_ptr::<i32>(),
+            args.shared_out_fp16.as_ptr(),
+            args.out_fp32.as_typed_mut_ptr::<f32>(),
+            args.num_tokens,
+            args.hidden_size,
+            args.top_k,
+            stream,
+        )
+    })?;
+    Ok(())
+}
+
+/// Attempts the fused TP4 NVLink MoE route-sum + FP32 AllReduce; returns `Ok(true)` if executed,
+/// `Ok(false)` on `ONECAT_ERR_UNSUPPORTED` (caller falls back to route-sum + `all_reduce`), or
+/// `Err` on failure.
+#[inline]
+pub fn try_p2p_moe_route_sum_allreduce_fp32(
+    comm: &Comm,
+    args: &P2pMoeRouteSumAllReduceArgs,
+    stream: OnecatStream,
+) -> Result<bool> {
+    let st = unsafe {
+        ffi::onecat_comm_p2p_moe_route_sum_allreduce_fp32(
+            comm.raw(),
+            args.down_slots_fp16.as_ptr(),
+            args.inv_perm.as_typed_ptr::<i32>(),
+            args.shared_out_fp16.as_ptr(),
+            args.out_fp32.as_typed_mut_ptr::<f32>(),
+            args.num_tokens,
+            args.hidden_size,
+            args.top_k,
+            stream,
+        )
+    };
+    if st == OnecatStatus::ONECAT_ERR_UNSUPPORTED {
+        return Ok(false);
+    }
+    check(st)?;
+    Ok(true)
 }

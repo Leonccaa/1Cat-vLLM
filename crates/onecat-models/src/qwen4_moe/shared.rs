@@ -15,6 +15,7 @@ use onecat_plan::{
 };
 use onecat_weights::WeightArena;
 
+use super::two_part::RowWindow;
 use crate::blocks::SplitSave;
 use crate::blocks::{
     DcpAttentionState, HybridGdnPool, PagedKvArena, TieredKvLaneScratch, TieredKvShared,
@@ -66,6 +67,7 @@ pub(super) struct Qwen4Shared {
     pub(super) qsa_page_size_idx: i32,
     pub(super) qsa_topk_num_pages: i32,
     pub(super) qsa_index: QsaIndexLayout,
+    pub(super) whole_index: Option<super::qsa_whole::WholeIndex>,
     pub(super) has_qsa_indexer: bool,
     pub(super) gdn_sigmoid_output_gate: bool,
     pub(super) qsa_ring_slot_bytes: usize,
@@ -279,6 +281,8 @@ pub(super) struct Qwen4ExecView<'a> {
     pub(super) allow_verify_gdn_3in1: bool,
     pub(super) sp_hc_graph_safe: bool,
     pub(super) split: Option<SplitSave>,
+    /// The rows this view works on: all of the pass, or one part of a two-part prefill.
+    pub(super) window: RowWindow,
 }
 
 /// Returns `true` when `run_skinny_*_single_pass` is eligible: strictly on Main Path decode /

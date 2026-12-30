@@ -395,13 +395,15 @@ impl Qwen4ExecView<'_> {
         num_tokens: i32,
         stream: OnecatStream,
     ) -> Result<()> {
-        let (sh, sc) = (self.shared, self.scratch);
+        let sh = self.shared;
         if sp_hc_active {
             let hyper_row_bytes = (sh.hyper_dim as usize) * 2;
             let hidden_row_bytes = (sh.hidden_size as usize) * 2;
             if sp_my_rows > 0 {
                 ops_hc::hc_stream_mean_fp16(
-                    DevicePtr::from_buf_offset(&sc.d_hyper, sp_row_start * hyper_row_bytes),
+                    self.hyper()
+                        .as_const()
+                        .byte_add(sp_row_start * hyper_row_bytes),
                     DeviceMutPtr::from_buf_offset(tap_buf, sp_row_start * hidden_row_bytes),
                     sp_my_rows,
                     sh.hc_count,
@@ -419,8 +421,8 @@ impl Qwen4ExecView<'_> {
             )?;
         } else {
             ops_hc::hc_stream_mean_fp16(
-                DevicePtr::from_buf(&sc.d_hyper),
-                DeviceMutPtr::from_buf(tap_buf),
+                self.hyper().as_const(),
+                self.hidden_rows(tap_buf),
                 num_tokens,
                 sh.hc_count,
                 sh.hidden_size,

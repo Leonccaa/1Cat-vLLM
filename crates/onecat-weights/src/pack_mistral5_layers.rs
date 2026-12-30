@@ -513,11 +513,74 @@ pub(crate) fn prepare_mistral5_rep_layer(
     Ok(out)
 }
 
+fn fuse_gdp_wqkv_entries(
+    entries: &mut Vec<PreparedShardedEntry>,
+    da: &str,
+    tp: usize,
+) -> Result<()> {
+    let keys = [
+        format!("{da}.wq.weight"),
+        format!("{da}.wk.weight"),
+        format!("{da}.wv.weight"),
+        format!("{da}.wo_gate.weight"),
+        format!("{da}.w_decay.weight"),
+        format!("{da}.w_beta.weight"),
+    ];
+    if !keys.iter().all(|k| entries.iter().any(|e| e.name == *k)) {
+        return Ok(());
+    }
+    let mut parts = Vec::with_capacity(keys.len());
+    for k in &keys {
+        let Some(idx) = entries.iter().position(|e| e.name == *k) else {
+            return Ok(());
+        };
+        parts.push(entries.remove(idx));
+    }
+    let cols = parts[0].shape.get(1).copied().unwrap_or(0) as usize;
+    let mut total_rows = 0usize;
+    for p in &parts {
+        if p.dtype != "fp16"
+            || p.shape.len() != 2
+            || p.shape[1] as usize != cols
+            || p.per_rank.len() != tp
+        {
+            bail!(
+                "fuse_gdp_wqkv_entries: incompatible entry '{}' ({:?}, {})",
+                p.name,
+                p.shape,
+                p.dtype
+            );
+        }
+        total_rows += p.shape[0] as usize;
+    }
+    let padded_rows = total_rows.next_multiple_of(32);
+    let pad_bytes = (padded_rows - total_rows) * cols * 2;
+    let total_bytes = padded_rows * cols * 2;
+    let mut per_rank = Vec::with_capacity(tp);
+    for r in 0..tp {
+        let mut buf = Vec::with_capacity(total_bytes);
+        for p in &parts {
+            buf.extend_from_slice(&p.per_rank[r]);
+        }
+        buf.resize(buf.len() + pad_bytes, 0);
+        per_rank.push(buf);
+    }
+    entries.push(PreparedShardedEntry {
+        name: format!("{da}.wqkv_gate.weight"),
+        dtype: "fp16",
+        layout: "row_major",
+        shape: vec![padded_rows as i64, cols as i64],
+        per_rank,
+    });
+    Ok(())
+}
+
 fn prepare_gdp_entries(
     ctx: LayerCtx<'_>,
     src_lp: &str,
     dst_lp: &str,
     spec: &Mistral5Spec,
+    fuse_wqkv: bool,
 ) -> Result<Vec<PreparedShardedEntry>> {
     let r = spec.gdp_householder_rank.max(1);
     let k_g = (spec.linear_num_key_heads, r, spec.linear_key_head_dim);
@@ -566,6 +629,9 @@ fn prepare_gdp_entries(
             out.push(ctx.row_sharded(&sk, format!("{da}.{suf}"), as_fp32, false)?);
         }
     }
+    if fuse_wqkv {
+        fuse_gdp_wqkv_entries(&mut out, &da, ctx.tp)?;
+    }
     Ok(out)
 }
 
@@ -598,7 +664,13 @@ pub(crate) fn emit_mistral5_sharded_layer(
 
     let mut entries = Vec::with_capacity(24);
     if is_gdp {
-        entries.extend(prepare_gdp_entries(ctx, src_lp, dst_lp, spec)?);
+        entries.extend(prepare_gdp_entries(
+            ctx,
+            src_lp,
+            dst_lp,
+            spec,
+            opts.fuse_gdp_wqkv,
+        )?);
     } else if is_dsa {
         let (sa, da) = (format!("{src_lp}.attention"), format!("{dst_lp}.attention"));
         ctx.push_projs(&mut entries, &sa, &da, &[("wq", 0), ("wo", 1)], false)?;

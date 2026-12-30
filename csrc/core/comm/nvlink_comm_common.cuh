@@ -9,12 +9,14 @@
 #include <cuda_fp16.h>
 
 #include <algorithm>
+#include <atomic>
 #include <condition_variable>
 #include <cstdint>
 #include <cstring>
 #include <memory>
 #include <mutex>
 #include <new>
+#include <thread>
 #include <vector>
 
 namespace onecat::comm {
@@ -88,6 +90,18 @@ inline constexpr int kAgLlThreads = 256;
 // 4 slots x 16,384 uint4s (256 KiB/slot) = 1 MiB/GPU, zero escaping!
 inline constexpr size_t kShLlSlotU4 = 16384u;
 inline constexpr size_t kShLlTotalBytes = 4u * kShLlSlotU4 * sizeof(uint4);
+// Histograms of the one-launch global top-k (kernels/attention/mla_indexer_topk_direct.cuh).
+// Peers write the buffer: [2 tags][2 phases][ranks][rows][64 packets]. The state stays on the
+// device, in u32: [0] tag, [1] blocks done, then arrivals, sums and per-split counts.
+inline constexpr int kTopkDirectRanks = 4;
+inline constexpr int kTopkDirectMaxRows = 64;
+inline constexpr int kTopkDirectArrivals = 64;
+inline constexpr int kTopkDirectSums = 256;
+inline constexpr int kTopkDirectCounts = kTopkDirectSums + 2 * kTopkDirectMaxRows * 256;
+inline constexpr size_t kTopkDirectBufBytes =
+    size_t{2 * 2 * kTopkDirectRanks * kTopkDirectMaxRows * 64} * sizeof(uint4);
+inline constexpr size_t kTopkDirectStateBytes =
+    size_t{kTopkDirectCounts} * sizeof(uint32_t) + size_t{kTopkDirectMaxRows * 32} * sizeof(uint4);
 
 struct P2PDevTable {
   void* stage_in[2][kMaxP2PRanks];
@@ -176,9 +190,11 @@ struct AgreeingBarrier {
   int32_t last_failed_rank = -1;   // the same for the last completed round
   bool aborted = false;
   int32_t abort_rank = -1;
+  std::atomic<bool> aborted_fast{false};
 
   // Wakes any rank waiting at a copy-path rendezvous when the TP group aborts.
   void abort(int32_t rank) {
+    aborted_fast.store(true, std::memory_order_release);
     std::lock_guard<std::mutex> lk(mu);
     if (!aborted) {
       aborted = true;
@@ -210,28 +226,75 @@ struct AgreeingBarrier {
   }
 };
 
-// Copy path of the host-mapped all-reduce (`onecat_comm_set_copy_path`, nvlink_copy_allreduce.cu):
-// the input of every rank goes device -> pinned host -> every peer's device in chunks on two helper
-// streams per slot, on the copy engines, and a small kernel sums the stacked copies. A slot belongs
-// to one issuing stream of a rank for the life of the group.
+// Lightweight lock-free atomic barrier for the inner chunk pipeline of CopyPath:
+// ~150 ns latency across TP2/TP4/TP8 threads, abort-aware with progressive backoff.
+struct ChunkSpinBarrier {
+  std::atomic<int32_t> arrived{0};
+  std::atomic<uint64_t> generation{0};
+  std::atomic<int32_t> round_failed{-1};
+  std::atomic<int32_t> last_failed{-1};
+
+  int32_t arrive_and_agree(int32_t world_size, int32_t rank, bool ok,
+                           const std::atomic<bool>& aborted_fast) noexcept {
+    if (aborted_fast.load(std::memory_order_acquire)) return 0;
+    const uint64_t my_gen = generation.load(std::memory_order_acquire);
+    if (!ok) {
+      int32_t cur = round_failed.load(std::memory_order_relaxed);
+      while ((cur < 0 || rank < cur) &&
+             !round_failed.compare_exchange_weak(cur, rank, std::memory_order_acq_rel)) {
+      }
+    }
+    if (arrived.fetch_add(1, std::memory_order_acq_rel) + 1 == world_size) {
+      const int32_t failed = round_failed.exchange(-1, std::memory_order_acq_rel);
+      last_failed.store(failed, std::memory_order_release);
+      arrived.store(0, std::memory_order_release);
+      generation.store(my_gen + 1u, std::memory_order_release);
+      return failed;
+    }
+    uint32_t spins = 0;
+    while (generation.load(std::memory_order_acquire) == my_gen) {
+      if (aborted_fast.load(std::memory_order_acquire)) return 0;
+      if (++spins < 4096u) {
+#if defined(__x86_64__) || defined(_M_X64)
+        asm volatile("pause" ::: "memory");
+#endif
+      } else {
+        std::this_thread::yield();
+      }
+    }
+    return last_failed.load(std::memory_order_acquire);
+  }
+};
+
+// Unified Copy-Engine path for PCIe local groups (`nvlink_copy_allreduce.cu`):
+// - PCIE_HOST_MAPPED: 4-slot L3-resident pinned host ring (4 MiB/rank + 4 MiB shared out, 0 B VRAM)
+//   running full-duplex D2H -> multi-threaded AVX2/F16C host reduce -> H2D.
+// - PCIE_DIRECT_P2P: 2-slot pipelined cudaMemcpyPeerAsync RS+AG over existing stage_in (0 B VRAM).
 struct CopyPath {
   static constexpr int32_t kMaxStreams = 4;
-  static constexpr int32_t kChunks = 16;
-  // Helper streams and events of a slot: all of them exist or none.
+  static constexpr int32_t kRingSlots = 4;
+  static constexpr int32_t kMaxNumaNodes = 4;
+  // 512 KiB per ring slot (2 MiB/rank total): stays hot inside Xeon L3/DDIO cache even on
+  // multi-GPU dual-socket hosts while keeping PCIe DMA bursts near peak efficiency.
+  static constexpr size_t kMaxChunkBytes = 512u * 1024u;
+  static constexpr size_t kRingBytes = static_cast<size_t>(kRingSlots) * kMaxChunkBytes;
   struct Handles {
     cudaStream_t d2h = nullptr;
     cudaStream_t h2d = nullptr;
     cudaEvent_t in_ev = nullptr;
-    cudaEvent_t chunk_ev[kChunks] = {};  // chunk is in the host buffer
-    cudaEvent_t done_ev = nullptr;       // every peer chunk is on the device
+    cudaEvent_t chunk_d2h_ev[kRingSlots] = {};
+    cudaEvent_t chunk_h2d_ev[kRingSlots] = {};
+    cudaEvent_t done_ev = nullptr;
 
-    // The caller has made the rank's device current.
     void destroy() {
       if (d2h) (void)cudaStreamDestroy(d2h);
       if (h2d) (void)cudaStreamDestroy(h2d);
       if (in_ev) (void)cudaEventDestroy(in_ev);
       if (done_ev) (void)cudaEventDestroy(done_ev);
-      for (cudaEvent_t ev : chunk_ev) {
+      for (cudaEvent_t ev : chunk_d2h_ev) {
+        if (ev) (void)cudaEventDestroy(ev);
+      }
+      for (cudaEvent_t ev : chunk_h2d_ev) {
         if (ev) (void)cudaEventDestroy(ev);
       }
       *this = Handles{};
@@ -239,27 +302,43 @@ struct CopyPath {
   };
   struct Slot {
     cudaStream_t issuing = nullptr;
-    void* stage = nullptr;  // [world_size][bytes] on the rank's device, input of the reduction
-    size_t stage_bytes = 0;
-    void* host = nullptr;  // pinned copy of the rank's input that the peers read
-    size_t host_bytes = 0;
+    void* host_in = nullptr;  // NUMA-local pinned 4-slot ring (kRingBytes) for this rank's D2H
     Handles handles;
   };
   Slot slot[kMaxStreams][kMaxP2PRanks];
-  const Slot* published[kMaxP2PRanks] = {};  // slot each rank uses in the current call
+  // Per-NUMA-socket shared pinned 4-slot output rings so every GPU pulls H2D 100% locally.
+  int32_t rank_numa_slot[kMaxP2PRanks] = {};
+  int32_t numa_os_node[kMaxNumaNodes] = {-1, -1, -1, -1};
+  int32_t num_numa_slots = 0;
+  void* host_out[kMaxNumaNodes] = {};
+  const Slot* published[kMaxP2PRanks] = {};
+  void* peer_recv_buf[kMaxP2PRanks] = {};
+  cudaEvent_t last_h2d_ev[kMaxP2PRanks][kRingSlots] = {};
+  bool last_h2d_live[kMaxP2PRanks][kRingSlots] = {};
+  cudaEvent_t last_peer_red_ev[kMaxP2PRanks][2] = {};
+  bool last_peer_red_live[kMaxP2PRanks][2] = {};
   bool enabled[kMaxP2PRanks] = {};
-  // Set by every rank once a call failed after the peers may have queued copies that read its host
-  // buffer: later calls refuse the copy path instead of reusing buffers those copies may still read.
   bool failed[kMaxP2PRanks] = {};
   AgreeingBarrier barrier;
+  ChunkSpinBarrier chunk_bar;
 
-  // Frees what rank `r` created; the caller has made its device current.
   void release_rank(int32_t r) {
     for (int32_t st = 0; st < kMaxStreams; ++st) {
       Slot& s = slot[st][r];
-      if (s.stage) (void)cudaFree(s.stage);
-      if (s.host) (void)cudaFreeHost(s.host);
+      if (s.host_in) {
+        (void)cudaFreeHost(s.host_in);
+        s.host_in = nullptr;
+      }
       s.handles.destroy();
+    }
+    if (r == 0) {
+      for (int32_t n = 0; n < kMaxNumaNodes; ++n) {
+        if (host_out[n]) {
+          (void)cudaFreeHost(host_out[n]);
+          host_out[n] = nullptr;
+        }
+      }
+      num_numa_slots = 0;
     }
   }
 };
@@ -293,6 +372,8 @@ struct P2PGroup {
   uint32_t* ll_ar_counter[kMaxP2PRanks] = {};
   uint32_t* top1x_seq[kMaxP2PRanks] = {};
   uint32_t* sh_ll_seq[kMaxP2PRanks] = {};
+  uint4* topk_direct_buf[kTopkDirectRanks] = {};
+  uint32_t* topk_direct_state[kTopkDirectRanks] = {};
   P2PDevTable* dev_tables[kMaxP2PRanks] = {};
   // Set by `p2p_abort`, never cleared: an aborted group is dead. Host-pinned
   // and mapped, read by the spin-waits of every rank; none in a group that runs
@@ -318,6 +399,10 @@ struct P2PGroup {
   // Copy-engine all-reduce of a host-mapped group; empty until a rank switches it on.
   CopyPath copy_path;
 
+  // Lazy transport-agnostic async AllReduce state (owned & managed in comm_async.cu).
+  std::mutex async_ar_mu;
+  AsyncAllReduceState* async_ar = nullptr;
+
   // AllGather & Direct-P2P pointer exchange coordination + graph-safe cache.
   struct P2pPtrPairCache {
     const void* self_p0 = nullptr;
@@ -342,7 +427,17 @@ struct P2PGroup {
   // Point-to-point Send/Recv mailboxes.
   PairMailbox mailboxes[kMaxP2PRanks][kMaxP2PRanks];
 
+  // Rank `r`'s buffers of the one-launch top-k, zeroed, on the current device.
+  cudaError_t make_topk_direct(int32_t r) {
+    cudaError_t e = cudaMalloc(&topk_direct_buf[r], kTopkDirectBufBytes);
+    if (e == cudaSuccess) e = cudaMemset(topk_direct_buf[r], 0, kTopkDirectBufBytes);
+    if (e == cudaSuccess) e = cudaMalloc(&topk_direct_state[r], kTopkDirectStateBytes);
+    if (e == cudaSuccess) e = cudaMemset(topk_direct_state[r], 0, kTopkDirectStateBytes);
+    return e;
+  }
+
   ~P2PGroup() {
+    p2p_async_ar_destroy(*this);
     if (abort_word) (void)cudaFreeHost(abort_word);
     auto free_shared = [&](void* p) {
       if (!p) return;
@@ -384,6 +479,10 @@ struct P2PGroup {
       if (top1x_seq[r]) (void)cudaFree(top1x_seq[r]);
       free_shared(sh_ll_buf[r]);
       if (sh_ll_seq[r]) (void)cudaFree(sh_ll_seq[r]);
+      if (r < kTopkDirectRanks) {
+        if (topk_direct_buf[r]) (void)cudaFree(topk_direct_buf[r]);
+        if (topk_direct_state[r]) (void)cudaFree(topk_direct_state[r]);
+      }
       if (dev_tables[r]) (void)cudaFree(dev_tables[r]);
       if (fallback_stage[r]) (void)cudaFree(fallback_stage[r]);
       copy_path.release_rank(r);
@@ -921,11 +1020,13 @@ static __device__ __forceinline__ void p2p_load_reduce_fp32_v4(
 // exact_row_reduce.cu): W-1 threads push release flags over NVLink in parallel
 // and poll LOCAL flags (zero remote NVLink polling traffic, zero 512-thread
 // __threadfence_system()). Requires blockDim.x >= world_size (<= 8).
+// The release covers what every thread of the block wrote: __syncthreads puts
+// those writes before it in causality order, which is transitive (PTX ISA,
+// memory consistency model). A fence of each thread costs 4 to 8 us here.
 template <int WORLD_SIZE>
 static __device__ __forceinline__ void p2p_block_barrier(
     const P2PDevTable* tbl, uint32_t* const* flags_slot, int self,
     int world_size, uint32_t gen) {
-  __threadfence_system();
   __syncthreads();
   const int W = (WORLD_SIZE > 0) ? WORLD_SIZE : world_size;
   const int p = static_cast<int>(threadIdx.x);

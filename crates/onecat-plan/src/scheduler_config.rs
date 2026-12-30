@@ -159,6 +159,9 @@ impl PdRole {
 /// Strongly-typed SGLang-aligned scheduler & unified prefix-cache configuration.
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub struct SchedulerPolicyConfig {
+    /// Bound interactive PP queueing and overlap mixed standard/speculative decode.
+    #[serde(default)]
+    pub interactive_pp: bool,
     #[serde(default)]
     pub schedule_policy: SchedulePolicyKind,
     #[serde(default)]
@@ -193,7 +196,22 @@ pub struct SchedulerPolicyConfig {
     /// Lockstep Attention-DP x Global-EP and L3 NVMe topology knobs.
     #[serde(default)]
     pub topology: TopologyConfig,
+    /// Decode rounds the pipeline scheduler runs between two prefill bursts while answers are being
+    /// generated (`None`: 4 to 8, by the number of running answers). Needs `--pp > 1`.
+    #[serde(default)]
+    pub decode_yield_rounds: Option<usize>,
+    /// Prefill chunks the pipeline scheduler runs in one burst while answers are being generated
+    /// (`None`: up to 8 chunks or 2.5 s; 2 chunks or 0.7 s with two stages, 2 chunks or 0.18 s with
+    /// `--interactive-pp`). Needs `--pp > 1`.
+    #[serde(default)]
+    pub prefill_burst_chunks: Option<usize>,
 }
+
+/// Largest accepted `decode_yield_rounds`: beyond it a long prompt waits for whole answers.
+pub const MAX_DECODE_YIELD_ROUNDS: usize = 256;
+
+/// Largest accepted `prefill_burst_chunks`: beyond it a running answer stalls for a whole long prompt.
+pub const MAX_PREFILL_BURST_CHUNKS: usize = 64;
 
 fn default_schedule_conservativeness() -> f32 {
     DEFAULT_SCHEDULE_CONSERVATIVENESS
@@ -214,6 +232,7 @@ fn default_prefill_lane() -> bool {
 impl Default for SchedulerPolicyConfig {
     fn default() -> Self {
         Self {
+            interactive_pp: false,
             schedule_policy: SchedulePolicyKind::Lpm,
             radix_eviction_policy: RadixEvictionPolicyKind::StateCost,
             hybrid_checkpoints_level: HybridCheckpointLevelKind::ForkEndpoint,
@@ -225,6 +244,8 @@ impl Default for SchedulerPolicyConfig {
             auto_l2_state_pool: true,
             prefill_lane: false,
             short_prompt_chunking: None,
+            decode_yield_rounds: None,
+            prefill_burst_chunks: None,
             topology: TopologyConfig::default(),
         }
     }
@@ -249,6 +270,32 @@ impl SchedulerPolicyConfig {
                 "--prefix-state-vram-ratio must be in [{MIN_PREFIX_STATE_VRAM_RATIO}, {MAX_PREFIX_STATE_VRAM_RATIO}] (got {})",
                 self.prefix_state_vram_ratio
             );
+        }
+        Ok(())
+    }
+
+    /// `validate`, and the knobs that depend on the number of pipeline stages.
+    pub fn validate_for_stages(&self, pp_size: usize) -> Result<()> {
+        self.validate()?;
+        for (flag, value, most) in [
+            (
+                "--decode-yield-rounds",
+                self.decode_yield_rounds,
+                MAX_DECODE_YIELD_ROUNDS,
+            ),
+            (
+                "--prefill-burst-chunks",
+                self.prefill_burst_chunks,
+                MAX_PREFILL_BURST_CHUNKS,
+            ),
+        ] {
+            let Some(value) = value else { continue };
+            if pp_size <= 1 {
+                bail!("{flag} needs --pp > 1: only the pipeline scheduler runs prefill in bursts");
+            }
+            if !(1..=most).contains(&value) {
+                bail!("{flag} must be in [1, {most}] (got {value})");
+            }
         }
         Ok(())
     }

@@ -352,6 +352,59 @@ __device__ __forceinline__ void nvfp4_w2_store_hmma(half (&s_y)[4][8][32],
   __syncwarp();
 }
 
+// One K16 half of two row blocks sharing a single dequantisation of the weights
+// (`c0` rows 0..7, `c1` rows 8..15; `has_r1` false skips the second block).
+__device__ __forceinline__ void nvfp4_mma_dual_k16(float (&c0)[8], float (&c1)[8],
+                                                   uint32_t qx, uint32_t qy,
+                                                   half2 sc7, uint4 a0, uint4 a1,
+                                                   uint4 b0, uint4 b1,
+                                                   bool has_r1) {
+  half2 h0, h1, h2, h3;
+  onecat::sm70::wload::dequant_nvfp4_qpn2_x8(qx, sc7, h0, h1, h2, h3);
+  const uint32_t p0 = onecat::sm70::wload::h2_bits(h0);
+  const uint32_t p1 = onecat::sm70::wload::h2_bits(h1);
+  const uint32_t p2 = onecat::sm70::wload::h2_bits(h2);
+  const uint32_t p3 = onecat::sm70::wload::h2_bits(h3);
+  onecat::sm70::wload::mma_m8n8k4_f32(c0, a0.x, a0.y, p0, p1);
+  onecat::sm70::wload::mma_m8n8k4_f32(c0, a0.z, a0.w, p2, p3);
+  if (has_r1) {
+    onecat::sm70::wload::mma_m8n8k4_f32(c1, b0.x, b0.y, p0, p1);
+    onecat::sm70::wload::mma_m8n8k4_f32(c1, b0.z, b0.w, p2, p3);
+  }
+  onecat::sm70::wload::dequant_nvfp4_qpn2_x8(qy, sc7, h0, h1, h2, h3);
+  const uint32_t q0 = onecat::sm70::wload::h2_bits(h0);
+  const uint32_t q1 = onecat::sm70::wload::h2_bits(h1);
+  const uint32_t q2 = onecat::sm70::wload::h2_bits(h2);
+  const uint32_t q3 = onecat::sm70::wload::h2_bits(h3);
+  onecat::sm70::wload::mma_m8n8k4_f32(c0, a1.x, a1.y, q0, q1);
+  onecat::sm70::wload::mma_m8n8k4_f32(c0, a1.z, a1.w, q2, q3);
+  if (has_r1) {
+    onecat::sm70::wload::mma_m8n8k4_f32(c1, b1.x, b1.y, q0, q1);
+    onecat::sm70::wload::mma_m8n8k4_f32(c1, b1.z, b1.w, q2, q3);
+  }
+}
+
+// `scale_format` of an NVFP4 MoE descriptor: FP8 raster passes, an unknown value
+// and planes for a kernel that cannot read them are rejected by name (no silent
+// fallback to the raster, the bytes would be read as the wrong format).
+inline OnecatStatus nvfp4_check_scale_format(int32_t scale_format,
+                                             bool kernel_reads_planes,
+                                             const char* who) {
+  if (scale_format == ONECAT_NVFP4_SCALES_FP8) return ONECAT_OK;
+  if (scale_format != ONECAT_NVFP4_SCALES_S6_PLANES) {
+    onecat::detail::set_last_error("%s: unknown scale_format %d", who,
+                                   static_cast<int>(scale_format));
+    return ONECAT_ERR_INVALID_ARG;
+  }
+  if (!kernel_reads_planes) {
+    onecat::detail::set_last_error(
+        "%s: scale_format 1 (6-bit scale planes) is not supported by this kernel",
+        who);
+    return ONECAT_ERR_INVALID_ARG;
+  }
+  return ONECAT_OK;
+}
+
 OnecatStatus launch_skinny_nvfp4_w13_ex(const OnecatMoeSkinnyNvfp4W13Desc* d,
                                         int32_t activation,
                                         OnecatStream stream);

@@ -623,6 +623,14 @@ extern "C" OnecatStatus onecat_dense_linear_ex(
   // 2. FP8 E4M3 (QPN8 SOTA M=1..40 + Unified Tiled HMMA M=41..512 + Fallback)
   // ==========================================================================
   if (desc->weight_dtype == ONECAT_DTYPE_FP8_E4M3) {
+    // The fused and split paths read FP32 scales; MX32 only as one plain GEMM.
+    if (desc->layout == ONECAT_LAYOUT_FP8_MX32 &&
+        !(num_w == 1 && num_o == 1 && !fuse_silu && a_fp16 != nullptr)) {
+      onecat::detail::set_last_error(
+          "onecat_dense_linear_ex: ONECAT_LAYOUT_FP8_MX32 only as one weight "
+          "and one output");
+      return ONECAT_ERR_UNSUPPORTED;
+    }
     const int32_t bn = (desc->block_n > 0) ? desc->block_n : 128;
     const int32_t bk = (desc->block_k > 0) ? desc->block_k : 128;
     const bool is_per_channel = (bn == 1 && bk >= k);

@@ -6,6 +6,7 @@
 #include "comm/nvlink_comm_common.cuh"
 #include "mla_common.cuh"
 #include "mla_mhc_ll_fused.cuh"
+#include "mla_mhc_prefill_smem.cuh"
 
 namespace {
 
@@ -426,6 +427,7 @@ __global__ __launch_bounds__(256, 3) void v41_mhc_transition_wmma_sh5_kernel(
     float* __restrict__ partials_fp32, int32_t num_tokens,
     int32_t hidden_size) {
   using namespace nvcuda;
+  using onecat::mla_detail::prefill_smem_detail::st_global_cs_f4;
   __shared__ alignas(16) __half s_x[2][16][72];
   __shared__ alignas(16) __half s_w[2][32][72];
   __shared__ float s_acc[4][16][32];
@@ -529,22 +531,22 @@ __global__ __launch_bounds__(256, 3) void v41_mhc_transition_wmma_sh5_kernel(
     float4 nx3 = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
 
     if (active) {
-      const float4 r0 = base4[idx4];
-      const float4 r1 = base4[H4 + idx4];
-      const float4 r2 = base4[2 * H4 + idx4];
-      const float4 r3 = base4[3 * H4 + idx4];
+      const float4 r0 = __ldcs(base4 + idx4);
+      const float4 r1 = __ldcs(base4 + H4 + idx4);
+      const float4 r2 = __ldcs(base4 + 2 * H4 + idx4);
+      const float4 r3 = __ldcs(base4 + 3 * H4 + idx4);
       if constexpr (HasExpand) {
         float4 yv;
         if constexpr (BlockOutFp32) {
-          yv = __ldg(reinterpret_cast<const float4*>(
-                         static_cast<const float*>(prev_block_out) +
-                         static_cast<int64_t>(tok) * H) +
-                     idx4);
+          yv = __ldcs(reinterpret_cast<const float4*>(
+                          static_cast<const float*>(prev_block_out) +
+                          static_cast<int64_t>(tok) * H) +
+                      idx4);
         } else {
-          const uint2 yu = __ldg(reinterpret_cast<const uint2*>(
-                                     static_cast<const __half*>(prev_block_out) +
-                                     static_cast<int64_t>(tok) * H) +
-                                 idx4);
+          const uint2 yu = __ldcs(reinterpret_cast<const uint2*>(
+                                      static_cast<const __half*>(prev_block_out) +
+                                      static_cast<int64_t>(tok) * H) +
+                                  idx4);
           const float2 ya = __half22float2(*reinterpret_cast<const half2*>(&yu.x));
           const float2 yb = __half22float2(*reinterpret_cast<const half2*>(&yu.y));
           yv = make_float4(ya.x, ya.y, yb.x, yb.y);
@@ -579,10 +581,10 @@ __global__ __launch_bounds__(256, 3) void v41_mhc_transition_wmma_sh5_kernel(
                           mix(p3, yv.y, r0.y, r1.y, r2.y, r3.y, c03, c13, c23, c33),
                           mix(p3, yv.z, r0.z, r1.z, r2.z, r3.z, c03, c13, c23, c33),
                           mix(p3, yv.w, r0.w, r1.w, r2.w, r3.w, c03, c13, c23, c33));
-        base4[idx4] = nx0;
-        base4[H4 + idx4] = nx1;
-        base4[2 * H4 + idx4] = nx2;
-        base4[3 * H4 + idx4] = nx3;
+        st_global_cs_f4(base4 + idx4, nx0);
+        st_global_cs_f4(base4 + H4 + idx4, nx1);
+        st_global_cs_f4(base4 + 2 * H4 + idx4, nx2);
+        st_global_cs_f4(base4 + 3 * H4 + idx4, nx3);
       } else {
         nx0 = r0;
         nx1 = r1;
@@ -597,7 +599,9 @@ __global__ __launch_bounds__(256, 3) void v41_mhc_transition_wmma_sh5_kernel(
             fmaf(cp3, nx3.y, fmaf(cp2, nx2.y, fmaf(cp1, nx1.y, cp0 * nx0.y))),
             fmaf(cp3, nx3.z, fmaf(cp2, nx2.z, fmaf(cp1, nx1.z, cp0 * nx0.z))),
             fmaf(cp3, nx3.w, fmaf(cp2, nx2.w, fmaf(cp1, nx1.w, cp0 * nx0.w))));
-        reinterpret_cast<float4*>(collapse_cbuf_fp32 + static_cast<int64_t>(tok) * H)[idx4] = cv;
+        st_global_cs_f4(
+            reinterpret_cast<float4*>(collapse_cbuf_fp32 + static_cast<int64_t>(tok) * H) + idx4,
+            cv);
         csq = fmaf(cv.x, cv.x, fmaf(cv.y, cv.y, fmaf(cv.z, cv.z, fmaf(cv.w, cv.w, csq))));
       }
       xsq = fmaf(nx0.x, nx0.x, fmaf(nx0.y, nx0.y, fmaf(nx0.z, nx0.z, fmaf(nx0.w, nx0.w, xsq))));

@@ -52,18 +52,13 @@ constexpr size_t kDpartBytes = 3u * 1024u * 1024u;           // 3 MiB
 constexpr size_t kBarBytes = 8u * sizeof(uint32_t);
 constexpr size_t kSeqBytes = 4u * sizeof(uint32_t);
 
-// DFlash2 4-page 0x7f7f-sentinel AR ring + control words (up to 8 parallel
-// 8-row chunks = M<=64 per wave, hidden_size in {2048, 5120}).
-constexpr int32_t kDfPushMaxChunks = 8;
-constexpr size_t kDfPushMaxHidden = 5120u;
-constexpr size_t kDfPushRankBytes = 8u * kDfPushMaxHidden * 2u;  // 80 KiB
-constexpr size_t kDfPushSlotBytes = 4u * kDfPushRankBytes;       // 320 KiB
-constexpr size_t kDfPushChunkBytes = 4u * kDfPushSlotBytes;      // 1.28 MiB
-constexpr size_t kDfPushEpochOff =
-    static_cast<size_t>(kDfPushMaxChunks) * kDfPushChunkBytes;   // 10 MiB
-constexpr size_t kDfPushCtrlStride = 128u;                      // 32 uint32s per chunk
-constexpr size_t kDfPushCtrlBytes =
-    static_cast<size_t>(kDfPushMaxChunks) * kDfPushCtrlStride;  // 1 KiB
+// DFlash2 4-page 0x7f7f-sentinel AR ring + control words (unified single-ring layout:
+// up to 96 rows/launch at H=6144, 115 rows/launch at H=5120, 288 rows/launch at H=2048;
+// arbitrary block_size 1..16).
+constexpr size_t kDfPushRankBytes = 96u * 6144u * 2u;       // 1152 KiB per rank per slot
+constexpr size_t kDfPushSlotBytes = 4u * kDfPushRankBytes;  // 4.5 MiB per slot
+constexpr size_t kDfPushEpochOff = 4u * kDfPushSlotBytes;   // 18 MiB (4-page ring)
+constexpr size_t kDfPushCtrlBytes = 128u;                   // 32 uint32s: [0]=slot,[1]=done,[4..7]=dirty_u4s
 constexpr size_t kDfPushTotalBytes = kDfPushEpochOff + kDfPushCtrlBytes;
 
 // Top1x 1-hop full-mesh (TP4) or 2-hop dual-island bridge (TP8) 4-slot tagged ring
@@ -299,9 +294,11 @@ __global__ __launch_bounds__(512, 1) void p2p_ll_top1x_tp4_kernel(Top1xArgs a) {
 }
 
 // ============================================================================
-// 2. DFlash2 Fused 8-CTA Zero-Barrier TP4 NVLink P2P AllReduce + Grouped Conv
-//    (taps=2, group_size=16) + BF16-RNE Residual Add & RMSNorm (H=2048, M=8/chunk)
-//    1 CTA/row covering full H=2048 (zero grid barrier, zero libtorch, lmem=0).
+// 2. DFlash2 Fused Zero-Barrier TP4 NVLink P2P AllReduce + Grouped Conv
+//    (taps=2, group_size=16) + BF16-RNE Residual Add & RMSNorm (H=2048 & H=6144)
+//    1 CTA/row covering full H (256 threads for H=2048, 768 threads for H=6144),
+//    arbitrary block_size in 1..16, per-slot dirty-u4 clearing (zero grid barrier,
+//    zero libtorch, portable SM70/SM86, lmem=0).
 // ============================================================================
 
 constexpr uint16_t kDfPushSentinel = 0x7f7fu;
@@ -321,6 +318,7 @@ struct DFlashArConvNormArgs {
   unsigned char* ar_p1;
   unsigned char* ar_p2;
   int32_t rank;
+  int32_t num_rows;
   int32_t block_size;
   int32_t d_stride0;
   int32_t d_stride1;
@@ -443,101 +441,92 @@ __device__ __forceinline__ void df_poll3_u4(const uint4* in_p0,
   }
 }
 
-// 8-CTA x (kH/8)-thread (1 CTA per row, full kH in {2048, 5120} per CTA)
-// Zero-Barrier TP4 NVLink P2P AllReduce + Grouped Conv + BF16-RNE Residual Add
-// & RMSNorm:
-//   - Eliminates global spin barrier & global sq_part L2 round-trip (intra-CTA
-//     warp SMEM sum in deterministic left-to-right order!).
-//   - Two-stage 3-way poll (reuses 3 uint4 regs -> ~56 regs, lmem == 0B).
-//   - Defers 2-ahead sentinel clearing off critical path via L2-coherent st.cg
-//     and commits epoch via lock-free last-CTA atomicAdd.
-template <int32_t kH>
-__global__ __launch_bounds__(kH / 8, (kH == 2048) ? 2 : 1)
-    void dflash_ar_conv_rmsnorm_tp4_kernel(DFlashArConvNormArgs a) {
-  static_assert(kH == 2048 || kH == 5120);
-  constexpr int32_t kU4PerRow = kH / 8;    // 256 (H=2048) or 640 (H=5120)
-  constexpr int32_t kWarps = kU4PerRow / 32;  // 8 or 20
-  const int32_t row = static_cast<int32_t>(blockIdx.x);    // 0..7 within chunk
-  const int32_t chunk = static_cast<int32_t>(blockIdx.y);  // 0..chunks-1
-  const int32_t tid = static_cast<int32_t>(threadIdx.x);   // 0..kU4PerRow-1
-  const int32_t warp = tid >> 5;
-  const int32_t lane = tid & 31;
+// Zero-Barrier TP4 NVLink P2P AllReduce + Grouped Conv (taps=2, group_size=16)
+// + BF16-RNE Residual Add & RMSNorm for H in {2048, 5120, 6144} and arbitrary
+// block_size in {1..16}:
+//   - 1 CTA/row covering full H (kRowU4 = H/8 threads: 256 for H=2048, 640 for
+//     H=5120, 768 for H=6144 -> 1 uint4/thread, 0B spill, regs <= 96, portable).
+//   - Intra-CTA SMEM warp sum in deterministic left-to-right order (zero grid bar).
+//   - Per-slot dirty-u4 high-water mark in ctrl[4..7] ensures 2-ahead sentinel
+//     clear cleans 100% of prior data even when num_tokens or H changes across calls.
+template <int32_t kHidden>
+__global__ __launch_bounds__(kHidden / 8, (kHidden == 2048) ? 2 : 1)
+void dflash_ar_conv_rmsnorm_tp4_kernel(DFlashArConvNormArgs a) {
+  static_assert(kHidden == 2048 || kHidden == 5120 || kHidden == 6144,
+                "dflash_ar_conv_rmsnorm_tp4_kernel supports H in {2048, 5120, 6144}");
+  constexpr int32_t kRowU4 = kHidden / 8;
+  constexpr int32_t kWarps = kRowU4 / 32;
+
+  const int32_t row = static_cast<int32_t>(blockIdx.x);   // 0..num_rows-1
+  const int32_t tid = static_cast<int32_t>(threadIdx.x);  // 0..kRowU4-1
+  const int32_t warp = tid >> 5;                          // 0..kWarps-1
+  const int32_t lane = tid & 31;                          // 0..31
   const int32_t rk = a.rank;
   const int32_t p0 = rk ^ 1, p1 = rk ^ 2, p2 = rk ^ 3;
 
-  const size_t chunk_byte_off = static_cast<size_t>(chunk) * kDfPushChunkBytes;
-  unsigned char* const self_buf = a.ar_self + chunk_byte_off;
-  unsigned char* const b_p0 = a.ar_p0 + chunk_byte_off;
-  unsigned char* const b_p1 = a.ar_p1 + chunk_byte_off;
-  unsigned char* const b_p2 = a.ar_p2 + chunk_byte_off;
-
-  const int64_t row_off = static_cast<int64_t>(chunk) * 8;
-  const half* const partial_c = a.partial + row_off * kH;
-  const half* const delta_c = a.delta + row_off * a.d_stride0;
-  const float* const residual_c = a.residual + row_off * kH;
-  half* const out_norm_c = a.out_norm + row_off * kH;
-  float* const out_res_c = a.out_res + row_off * kH;
-
-  const int32_t row_u4_off = row * kU4PerRow + tid;
-  const uint4* const partial_u4 = reinterpret_cast<const uint4*>(partial_c);
+  const int32_t row_u4_off = row * kRowU4 + tid;
+  const uint4* const partial_u4 = reinterpret_cast<const uint4*>(a.partial);
   uint4 raw_own = __ldg(partial_u4 + row_u4_off);
   if (a.row_scales != nullptr) {
-    const float sc =
-        __ldg(a.row_scales + row_off + row) * a.inv_residual_scale;
+    const float sc = __ldg(a.row_scales + row) * a.inv_residual_scale;
     raw_own = df_scale_u4(raw_own, sc);
   }
 
-  uint32_t* const ctrl = reinterpret_cast<uint32_t*>(
-      a.ar_self + kDfPushEpochOff +
-      static_cast<size_t>(chunk) * kDfPushCtrlStride);
+  uint32_t* const ctrl =
+      reinterpret_cast<uint32_t*>(a.ar_self + kDfPushEpochOff);
   const uint32_t slot = ll_ld_vol_u32(&ctrl[0]) & 3u;
+  const uint32_t clr_slot = (slot + 2u) & 3u;
+  const uint32_t clr_u4s = ll_ld_vol_u32(&ctrl[4u + clr_slot]);
   const size_t slot_base = static_cast<size_t>(slot) * kDfPushSlotBytes;
   const size_t own_off = slot_base + static_cast<size_t>(rk) * kDfPushRankBytes;
 
   // 1. Push sentinel-escaped own 16B packet to 3 remote peers (1 full row/CTA).
   const uint4 own_v = df_escape_sentinel_u4(raw_own);
-  ll_st_vol_u4(reinterpret_cast<uint4*>(b_p0 + own_off) + row_u4_off, own_v);
-  ll_st_vol_u4(reinterpret_cast<uint4*>(b_p1 + own_off) + row_u4_off, own_v);
-  ll_st_vol_u4(reinterpret_cast<uint4*>(b_p2 + own_off) + row_u4_off, own_v);
+  ll_st_vol_u4(reinterpret_cast<uint4*>(a.ar_p0 + own_off) + row_u4_off, own_v);
+  ll_st_vol_u4(reinterpret_cast<uint4*>(a.ar_p1 + own_off) + row_u4_off, own_v);
+  ll_st_vol_u4(reinterpret_cast<uint4*>(a.ar_p2 + own_off) + row_u4_off, own_v);
 
-  // 2. Overlap local HBM/L2 loads with 1-way NVLink flight (sentinel clears
-  //    deferred off critical path after out_norm!).
-  const int32_t pos = row & (a.block_size - 1);
-  const int32_t grp = tid >> 1;
+  // 2. Overlap local HBM/L2 loads with 1-way NVLink flight.
+  const int32_t pos = ((a.block_size & (a.block_size - 1)) == 0)
+                          ? (row & (a.block_size - 1))
+                          : (row % a.block_size);
+  const int32_t grp = tid >> 1;  // group_size=16 -> 128 (H=2048) or 384 (H=6144)
   const uint4* const base_u4 = reinterpret_cast<const uint4*>(a.base);
   const uint4 bv0 = __ldg(base_u4 + tid);
-  const half2 d0 = __half2half2(__ldg(delta_c + row * a.d_stride0 + grp));
+  const float dv0 = __half2float(
+      __ldg(a.delta + static_cast<int64_t>(row) * a.d_stride0 + grp));
 
   uint4 own_prev = make_uint4(0u, 0u, 0u, 0u);
   uint4 bv1 = make_uint4(0u, 0u, 0u, 0u);
-  half2 d1 = __float2half2_rn(0.0f);
-  const int32_t prev_u4_off = (row - 1) * kU4PerRow + tid;
+  float dv1 = 0.0f;
+  const int32_t prev_u4_off = (row - 1) * kRowU4 + tid;
   if (pos >= 1) {
     uint4 raw_prev = __ldg(partial_u4 + prev_u4_off);
     if (a.row_scales != nullptr) {
       const float sc_prev =
-          __ldg(a.row_scales + row_off + row - 1) * a.inv_residual_scale;
+          __ldg(a.row_scales + (row - 1)) * a.inv_residual_scale;
       raw_prev = df_scale_u4(raw_prev, sc_prev);
     }
     own_prev = df_escape_sentinel_u4(raw_prev);
-    bv1 = __ldg(base_u4 + kU4PerRow + tid);
-    d1 = __half2half2(__ldg(delta_c + row * a.d_stride0 + a.d_stride1 + grp));
+    bv1 = __ldg(base_u4 + kRowU4 + tid);
+    dv1 = __half2float(__ldg(
+        a.delta + static_cast<int64_t>(row) * a.d_stride0 + a.d_stride1 + grp));
   }
 
   const float4* const r_f4 = reinterpret_cast<const float4*>(
-      residual_c + static_cast<int64_t>(row) * kH);
+      a.residual + static_cast<int64_t>(row) * kHidden);
   const float4 r0_f4 = __ldg(r_f4 + tid * 2);
   const float4 r1_f4 = __ldg(r_f4 + tid * 2 + 1);
   const uint4 wh_u4 = __ldg(reinterpret_cast<const uint4*>(a.norm_weight) + tid);
 
   // 3. Two-stage 3-way NVLink poll + canonical (0, 1, 2, 3) FP16 reduction
-  //    + Grouped Conv (taps=2, group_size=16).
+  //    + Grouped Conv (taps=2, group_size=16) in FP32 matching spec_grouped_conv_fp16.
   const uint4* const in_p0 = reinterpret_cast<const uint4*>(
-      self_buf + slot_base + static_cast<size_t>(p0) * kDfPushRankBytes);
+      a.ar_self + slot_base + static_cast<size_t>(p0) * kDfPushRankBytes);
   const uint4* const in_p1 = reinterpret_cast<const uint4*>(
-      self_buf + slot_base + static_cast<size_t>(p1) * kDfPushRankBytes);
+      a.ar_self + slot_base + static_cast<size_t>(p1) * kDfPushRankBytes);
   const uint4* const in_p2 = reinterpret_cast<const uint4*>(
-      self_buf + slot_base + static_cast<size_t>(p2) * kDfPushRankBytes);
+      a.ar_self + slot_base + static_cast<size_t>(p2) * kDfPushRankBytes);
 
   uint4 q0 = make_uint4(0u, 0u, 0u, 0u);
   uint4 q1 = make_uint4(0u, 0u, 0u, 0u);
@@ -545,49 +534,51 @@ __global__ __launch_bounds__(kH / 8, (kH == 2048) ? 2 : 1)
   df_poll3_u4(in_p0, in_p1, in_p2, row_u4_off, q0, q1, q2);
   const uint4 xv0 = df_reduce_canon(rk, own_v, q0, q1, q2);
 
-  half2 acc0 = __hmul2(__hadd2(*reinterpret_cast<const half2*>(&bv0.x), d0),
-                       *reinterpret_cast<const half2*>(&xv0.x));
-  half2 acc1 = __hmul2(__hadd2(*reinterpret_cast<const half2*>(&bv0.y), d0),
-                       *reinterpret_cast<const half2*>(&xv0.y));
-  half2 acc2 = __hmul2(__hadd2(*reinterpret_cast<const half2*>(&bv0.z), d0),
-                       *reinterpret_cast<const half2*>(&xv0.z));
-  half2 acc3 = __hmul2(__hadd2(*reinterpret_cast<const half2*>(&bv0.w), d0),
-                       *reinterpret_cast<const half2*>(&xv0.w));
+  auto tap0_f2 = [](uint32_t b_w, uint32_t x_w, float dv) -> float2 {
+    const float2 bf = __half22float2(*reinterpret_cast<const half2*>(&b_w));
+    const float2 xf = __half22float2(*reinterpret_cast<const half2*>(&x_w));
+    return make_float2(fmaf(bf.x + dv, xf.x, 0.0f),
+                       fmaf(bf.y + dv, xf.y, 0.0f));
+  };
+  auto tap1_f2 = [](uint32_t b_w, uint32_t x_w, float dv, float2 acc) -> float2 {
+    const float2 bf = __half22float2(*reinterpret_cast<const half2*>(&b_w));
+    const float2 xf = __half22float2(*reinterpret_cast<const half2*>(&x_w));
+    return make_float2(fmaf(bf.x + dv, xf.x, acc.x),
+                       fmaf(bf.y + dv, xf.y, acc.y));
+  };
+
+  float2 c0 = tap0_f2(bv0.x, xv0.x, dv0);
+  float2 c1 = tap0_f2(bv0.y, xv0.y, dv0);
+  float2 c2 = tap0_f2(bv0.z, xv0.z, dv0);
+  float2 c3 = tap0_f2(bv0.w, xv0.w, dv0);
 
   if (pos >= 1) {
     df_poll3_u4(in_p0, in_p1, in_p2, prev_u4_off, q0, q1, q2);
     const uint4 xv1 = df_reduce_canon(rk, own_prev, q0, q1, q2);
-    acc0 = __hadd2(acc0,
-                   __hmul2(__hadd2(*reinterpret_cast<const half2*>(&bv1.x), d1),
-                           *reinterpret_cast<const half2*>(&xv1.x)));
-    acc1 = __hadd2(acc1,
-                   __hmul2(__hadd2(*reinterpret_cast<const half2*>(&bv1.y), d1),
-                           *reinterpret_cast<const half2*>(&xv1.y)));
-    acc2 = __hadd2(acc2,
-                   __hmul2(__hadd2(*reinterpret_cast<const half2*>(&bv1.z), d1),
-                           *reinterpret_cast<const half2*>(&xv1.z)));
-    acc3 = __hadd2(acc3,
-                   __hmul2(__hadd2(*reinterpret_cast<const half2*>(&bv1.w), d1),
-                           *reinterpret_cast<const half2*>(&xv1.w)));
+    c0 = tap1_f2(bv1.x, xv1.x, dv1, c0);
+    c1 = tap1_f2(bv1.y, xv1.y, dv1, c1);
+    c2 = tap1_f2(bv1.z, xv1.z, dv1, c2);
+    c3 = tap1_f2(bv1.w, xv1.w, dv1, c3);
   }
 
-  // 4. BF16-RNE Residual add + intra-CTA SMEM RMSNorm (zero grid bar!).
-  const float2 f0 = __half22float2(acc0);
-  const float2 f1 = __half22float2(acc1);
-  const float2 f2 = __half22float2(acc2);
-  const float2 f3 = __half22float2(acc3);
+  // Round conv output to FP16 matching unfused spec_grouped_conv_fp16 -> spec_rmsnorm_f32_res.
+  const float2 f0 = __half22float2(__floats2half2_rn(c0.x, c0.y));
+  const float2 f1 = __half22float2(__floats2half2_rn(c1.x, c1.y));
+  const float2 f2 = __half22float2(__floats2half2_rn(c2.x, c2.y));
+  const float2 f3 = __half22float2(__floats2half2_rn(c3.x, c3.y));
 
-  const float v0 = df_bf16_rne(f0.x * a.residual_scale + r0_f4.x);
-  const float v1 = df_bf16_rne(f0.y * a.residual_scale + r0_f4.y);
-  const float v2 = df_bf16_rne(f1.x * a.residual_scale + r0_f4.z);
-  const float v3 = df_bf16_rne(f1.y * a.residual_scale + r0_f4.w);
-  const float v4 = df_bf16_rne(f2.x * a.residual_scale + r1_f4.x);
-  const float v5 = df_bf16_rne(f2.y * a.residual_scale + r1_f4.y);
-  const float v6 = df_bf16_rne(f3.x * a.residual_scale + r1_f4.z);
-  const float v7 = df_bf16_rne(f3.y * a.residual_scale + r1_f4.w);
+  // 4. BF16-RNE Residual add + intra-CTA SMEM RMSNorm (zero grid bar!).
+  const float v0 = df_bf16_rne(fmaf(f0.x, a.residual_scale, r0_f4.x));
+  const float v1 = df_bf16_rne(fmaf(f0.y, a.residual_scale, r0_f4.y));
+  const float v2 = df_bf16_rne(fmaf(f1.x, a.residual_scale, r0_f4.z));
+  const float v3 = df_bf16_rne(fmaf(f1.y, a.residual_scale, r0_f4.w));
+  const float v4 = df_bf16_rne(fmaf(f2.x, a.residual_scale, r1_f4.x));
+  const float v5 = df_bf16_rne(fmaf(f2.y, a.residual_scale, r1_f4.y));
+  const float v6 = df_bf16_rne(fmaf(f3.x, a.residual_scale, r1_f4.z));
+  const float v7 = df_bf16_rne(fmaf(f3.y, a.residual_scale, r1_f4.w));
 
   float4* const ro_f4 =
-      reinterpret_cast<float4*>(out_res_c + static_cast<int64_t>(row) * kH);
+      reinterpret_cast<float4*>(a.out_res + static_cast<int64_t>(row) * kHidden);
   ro_f4[tid * 2] = make_float4(v0, v1, v2, v3);
   ro_f4[tid * 2 + 1] = make_float4(v4, v5, v6, v7);
 
@@ -601,13 +592,13 @@ __global__ __launch_bounds__(kH / 8, (kH == 2048) ? 2 : 1)
     s_wsq[warp] = sq;
   }
   __syncthreads();
-  float total_sq = s_wsq[0];
+  float total_sq = 0.0f;
 #pragma unroll
-  for (int32_t wi = 1; wi < kWarps; ++wi) {
-    total_sq += s_wsq[wi];
+  for (int w = 0; w < kWarps; ++w) {
+    total_sq += s_wsq[w];
   }
   const float inv_rms =
-      rsqrtf(total_sq * (1.0f / static_cast<float>(kH)) + a.eps);
+      rsqrtf(total_sq * (1.0f / static_cast<float>(kHidden)) + a.eps);
 
   const float2 w01 = __half22float2(*reinterpret_cast<const half2*>(&wh_u4.x));
   const float2 w23 = __half22float2(*reinterpret_cast<const half2*>(&wh_u4.y));
@@ -632,41 +623,44 @@ __global__ __launch_bounds__(kH / 8, (kH == 2048) ? 2 : 1)
   out_u4.y = *reinterpret_cast<const uint32_t*>(&o23);
   out_u4.z = *reinterpret_cast<const uint32_t*>(&o45);
   out_u4.w = *reinterpret_cast<const uint32_t*>(&o67);
-  reinterpret_cast<uint4*>(out_norm_c + static_cast<int64_t>(row) * kH)[tid] =
+  reinterpret_cast<uint4*>(a.out_norm + static_cast<int64_t>(row) * kHidden)[tid] =
       out_u4;
 
   // 5. Defer 2-ahead sentinel clear off the RMSNorm critical path via
   //    L2-coherent st.cg + lock-free last-CTA epoch commit!
   const uint4 empty_v =
       make_uint4(0x7f7f7f7fu, 0x7f7f7f7fu, 0x7f7f7f7fu, 0x7f7f7f7fu);
-  const size_t clr_base =
-      static_cast<size_t>((slot + 2u) & 3u) * kDfPushSlotBytes;
-  ll_st_cg_u4(
-      reinterpret_cast<uint4*>(self_buf + clr_base +
-                               static_cast<size_t>(p0) * kDfPushRankBytes) +
-          row_u4_off,
-      empty_v);
-  ll_st_cg_u4(
-      reinterpret_cast<uint4*>(self_buf + clr_base +
-                               static_cast<size_t>(p1) * kDfPushRankBytes) +
-          row_u4_off,
-      empty_v);
-  ll_st_cg_u4(
-      reinterpret_cast<uint4*>(self_buf + clr_base +
-                               static_cast<size_t>(p2) * kDfPushRankBytes) +
-          row_u4_off,
-      empty_v);
+  const size_t clr_base = static_cast<size_t>(clr_slot) * kDfPushSlotBytes;
+  uint4* const clr_p0 = reinterpret_cast<uint4*>(
+      a.ar_self + clr_base + static_cast<size_t>(p0) * kDfPushRankBytes);
+  uint4* const clr_p1 = reinterpret_cast<uint4*>(
+      a.ar_self + clr_base + static_cast<size_t>(p1) * kDfPushRankBytes);
+  uint4* const clr_p2 = reinterpret_cast<uint4*>(
+      a.ar_self + clr_base + static_cast<size_t>(p2) * kDfPushRankBytes);
+  const uint32_t gstride =
+      static_cast<uint32_t>(a.num_rows) * static_cast<uint32_t>(kRowU4);
+  for (uint32_t u = static_cast<uint32_t>(row_u4_off); u < clr_u4s;
+       u += gstride) {
+    ll_st_cg_u4(clr_p0 + u, empty_v);
+    ll_st_cg_u4(clr_p1 + u, empty_v);
+    ll_st_cg_u4(clr_p2 + u, empty_v);
+  }
 
   __threadfence();
   __syncthreads();
   if (tid == 0) {
-    if (atomicAdd(&ctrl[16], 1u) == 7u) {
-      ll_st_vol_u32(&ctrl[16], 0u);
+    if (atomicAdd(&ctrl[1], 1u) == static_cast<uint32_t>(a.num_rows - 1)) {
+      ll_st_vol_u32(&ctrl[4u + clr_slot], 0u);
+      ll_st_vol_u32(&ctrl[4u + slot], gstride);
+      ll_st_vol_u32(&ctrl[1], 0u);
       ll_st_vol_u32(&ctrl[0], (slot + 1u) & 3u);
       __threadfence();
     }
   }
 }
+
+
+#include "comm/nvlink_p2p_ll_ext.cuh"
 
 }  // namespace
 
@@ -818,6 +812,11 @@ OnecatStatus onecat_p2p_ll_init(OnecatComm comm, void** out_handle) {
     if (is_tp4) {
       (void)cudaFuncGetAttributes(&attr, dflash_ar_conv_rmsnorm_tp4_kernel<2048>);
       (void)cudaFuncGetAttributes(&attr, dflash_ar_conv_rmsnorm_tp4_kernel<5120>);
+      (void)cudaFuncGetAttributes(&attr, dflash_ar_conv_rmsnorm_tp4_kernel<6144>);
+      (void)cudaFuncGetAttributes(&attr, p2p_ll_all_gather_cols_tp4_kernel);
+      (void)cudaFuncGetAttributes(&attr, p2p_ll_vocab_embed_rmsnorm_tp4_kernel<2048>);
+      (void)cudaFuncGetAttributes(&attr, p2p_ll_vocab_embed_rmsnorm_tp4_kernel<6144>);
+      (void)cudaFuncGetAttributes(&attr, p2p_ll_topk_merge_tp4_kernel);
     }
     (void)cudaGetLastError();
 
@@ -962,23 +961,22 @@ OnecatStatus onecat_p2p_ll_ar_conv_rmsnorm(
       desc->delta == nullptr || desc->base == nullptr ||
       desc->residual_f32 == nullptr || desc->norm_weight == nullptr ||
       desc->out_norm == nullptr || desc->out_res_f32 == nullptr ||
-      desc->num_tokens < 0 || (desc->num_tokens % 8) != 0 ||
-      desc->block_size <= 0) {
+      desc->num_tokens < 0 || desc->block_size <= 0) {
     onecat::detail::set_last_error(
         "onecat_p2p_ll_ar_conv_rmsnorm: invalid argument");
     return ONECAT_ERR_INVALID_ARG;
   }
-  if ((8 % desc->block_size) != 0) {
+  if (desc->block_size > 16) {
     onecat::detail::set_last_error(
-        "onecat_p2p_ll_ar_conv_rmsnorm: fast P2P-LL mailbox requires block_size "
-        "dividing 8");
+        "onecat_p2p_ll_ar_conv_rmsnorm: fast P2P-LL mailbox requires "
+        "block_size in 1..16");
     return ONECAT_ERR_UNSUPPORTED;
   }
   const int32_t hidden_size = (desc->hidden_size > 0) ? desc->hidden_size : 2048;
-  if (hidden_size != 2048 && hidden_size != 5120) {
+  if (hidden_size != 2048 && hidden_size != 5120 && hidden_size != 6144) {
     onecat::detail::set_last_error(
         "onecat_p2p_ll_ar_conv_rmsnorm: fast P2P-LL mailbox requires "
-        "hidden_size in {2048, 5120}");
+        "hidden_size in {2048, 5120, 6144}");
     return ONECAT_ERR_UNSUPPORTED;
   }
   const int32_t num_tokens = desc->num_tokens;
@@ -1025,11 +1023,13 @@ OnecatStatus onecat_p2p_ll_ar_conv_rmsnorm(
   cudaStream_t cu_stream = onecat::detail::unwrap_stream(stream);
 
   const int32_t rk = h->rank;
-  const int32_t total_chunks = num_tokens / 8;
-  for (int32_t c0 = 0; c0 < total_chunks; c0 += kDfPushMaxChunks) {
-    const int32_t cur_chunks =
-        (total_chunks - c0 < kDfPushMaxChunks) ? (total_chunks - c0) : kDfPushMaxChunks;
-    const int64_t row_off = static_cast<int64_t>(c0) * 8;
+  const int32_t max_slot_rows = static_cast<int32_t>(
+      kDfPushRankBytes / (static_cast<size_t>(hidden_size) * sizeof(half)));
+  const int32_t chunk_cap = (max_slot_rows / block_size) * block_size;
+  for (int32_t r0 = 0; r0 < num_tokens; r0 += chunk_cap) {
+    const int32_t cur_rows =
+        (num_tokens - r0 < chunk_cap) ? (num_tokens - r0) : chunk_cap;
+    const int64_t row_off = static_cast<int64_t>(r0);
     DFlashArConvNormArgs args{};
     args.out_norm = static_cast<half*>(out_norm) + row_off * hidden_size;
     args.out_res = static_cast<float*>(out_res_f32) + row_off * hidden_size;
@@ -1046,24 +1046,191 @@ OnecatStatus onecat_p2p_ll_ar_conv_rmsnorm(
     args.ar_p1 = g->dflash_ar[rk ^ 2];
     args.ar_p2 = g->dflash_ar[rk ^ 3];
     args.rank = rk;
+    args.num_rows = cur_rows;
     args.block_size = block_size;
     args.d_stride0 = d_stride0;
     args.d_stride1 = d_stride1;
     args.residual_scale = residual_scale;
-    args.inv_residual_scale = (residual_scale != 0.0f) ? (1.0f / residual_scale) : 1.0f;
+    args.inv_residual_scale =
+        (residual_scale != 0.0f) ? (1.0f / residual_scale) : 1.0f;
     args.eps = eps;
 
-    const dim3 grid(8u, static_cast<unsigned int>(cur_chunks), 1u);
-    if (hidden_size == 5120) {
+    const dim3 grid(static_cast<unsigned int>(cur_rows), 1u, 1u);
+    if (hidden_size == 2048) {
+      dflash_ar_conv_rmsnorm_tp4_kernel<2048><<<grid, 256u, 0, cu_stream>>>(args);
+    } else if (hidden_size == 5120) {
       dflash_ar_conv_rmsnorm_tp4_kernel<5120><<<grid, 640u, 0, cu_stream>>>(args);
     } else {
-      dflash_ar_conv_rmsnorm_tp4_kernel<2048><<<grid, 256u, 0, cu_stream>>>(args);
+      dflash_ar_conv_rmsnorm_tp4_kernel<6144><<<grid, 768u, 0, cu_stream>>>(args);
     }
     OnecatStatus st = onecat::detail::check_cuda(
         cudaGetLastError(), "onecat_p2p_ll_ar_conv_rmsnorm");
     if (st != ONECAT_OK) return st;
   }
   return ONECAT_OK;
+}
+
+
+OnecatStatus onecat_p2p_ll_all_gather_cols_fp16(
+    void* handle, const void* local_in, void* out_full, int32_t num_rows,
+    int32_t local_cols, OnecatStream stream) {
+  if (handle == nullptr || num_rows < 0 || local_cols <= 0) {
+    onecat::detail::set_last_error(
+        "onecat_p2p_ll_all_gather_cols_fp16: invalid argument");
+    return ONECAT_ERR_INVALID_ARG;
+  }
+  if (num_rows == 0) return ONECAT_OK;
+  if (local_in == nullptr || out_full == nullptr) {
+    onecat::detail::set_last_error(
+        "onecat_p2p_ll_all_gather_cols_fp16: null pointer");
+    return ONECAT_ERR_INVALID_ARG;
+  }
+  const auto* h = static_cast<const Tp4LlRankHandle*>(handle);
+  const auto* g = h->group.get();
+  const uintptr_t ptr_bits = reinterpret_cast<uintptr_t>(local_in) |
+                             reinterpret_cast<uintptr_t>(out_full);
+  const size_t local_bytes =
+      static_cast<size_t>(num_rows) * static_cast<size_t>(local_cols) * sizeof(half);
+  if (g->world_size != kTp4 || (local_cols & 7) != 0 || (ptr_bits & 15u) != 0u ||
+      local_bytes > kDfPushRankBytes) {
+    return ONECAT_ERR_UNSUPPORTED;
+  }
+  onecat::detail::ScopedDevice dev_guard(h->device_id);
+  if (dev_guard.err != cudaSuccess) {
+    return onecat::detail::check_cuda(dev_guard.err,
+                                      "onecat_p2p_ll_all_gather_cols_fp16");
+  }
+  cudaStream_t cu_stream = onecat::detail::unwrap_stream(stream);
+  const int32_t rk = h->rank;
+  const int32_t local_u4 = local_cols >> 3;
+  int32_t threads = (local_u4 + 31) & ~31;
+  if (threads < 32) threads = 32;
+  if (threads > 256) threads = 256;
+  const int32_t grid = (num_rows < 64) ? num_rows : 64;
+  P2pAgColsArgs args{};
+  args.local_in = static_cast<const half*>(local_in);
+  args.out_full = static_cast<half*>(out_full);
+  args.ar_self = g->dflash_ar[rk];
+  args.ar_p0 = g->dflash_ar[rk ^ 1];
+  args.ar_p1 = g->dflash_ar[rk ^ 2];
+  args.ar_p2 = g->dflash_ar[rk ^ 3];
+  args.rank = rk;
+  args.num_rows = num_rows;
+  args.local_u4 = local_u4;
+  p2p_ll_all_gather_cols_tp4_kernel<<<static_cast<unsigned int>(grid),
+                                      static_cast<unsigned int>(threads), 0,
+                                      cu_stream>>>(args);
+  return onecat::detail::check_cuda(cudaGetLastError(),
+                                    "onecat_p2p_ll_all_gather_cols_fp16");
+}
+
+OnecatStatus onecat_p2p_ll_vocab_embed_rmsnorm(
+    void* handle, const int32_t* token_ids, const void* embed_weight,
+    const void* norm_weight, void* out_norm, float* out_res_f32,
+    int32_t num_tokens, int32_t hidden_size, int32_t vocab_local,
+    int32_t vocab_offset, float eps, OnecatStream stream) {
+  if (handle == nullptr || num_tokens < 0 || vocab_local <= 0) {
+    onecat::detail::set_last_error(
+        "onecat_p2p_ll_vocab_embed_rmsnorm: invalid argument");
+    return ONECAT_ERR_INVALID_ARG;
+  }
+  if (num_tokens == 0) return ONECAT_OK;
+  if (token_ids == nullptr || embed_weight == nullptr ||
+      norm_weight == nullptr || out_norm == nullptr) {
+    onecat::detail::set_last_error(
+        "onecat_p2p_ll_vocab_embed_rmsnorm: null pointer");
+    return ONECAT_ERR_INVALID_ARG;
+  }
+  const auto* h = static_cast<const Tp4LlRankHandle*>(handle);
+  const auto* g = h->group.get();
+  if (g->world_size != kTp4 || (hidden_size != 2048 && hidden_size != 6144)) {
+    return ONECAT_ERR_UNSUPPORTED;
+  }
+  onecat::detail::ScopedDevice dev_guard(h->device_id);
+  if (dev_guard.err != cudaSuccess) {
+    return onecat::detail::check_cuda(dev_guard.err,
+                                      "onecat_p2p_ll_vocab_embed_rmsnorm");
+  }
+  cudaStream_t cu_stream = onecat::detail::unwrap_stream(stream);
+  const int32_t rk = h->rank;
+  const int32_t chunk_cap = static_cast<int32_t>(
+      kDfPushRankBytes / (static_cast<size_t>(hidden_size) * sizeof(half)));
+  for (int32_t r0 = 0; r0 < num_tokens; r0 += chunk_cap) {
+    const int32_t cur_rows =
+        (num_tokens - r0 < chunk_cap) ? (num_tokens - r0) : chunk_cap;
+    const int64_t row_off = static_cast<int64_t>(r0);
+    P2pEmbedRmsArgs args{};
+    args.token_ids = token_ids + row_off;
+    args.embed_weight = static_cast<const half*>(embed_weight);
+    args.norm_weight = static_cast<const half*>(norm_weight);
+    args.out_norm = static_cast<half*>(out_norm) + row_off * hidden_size;
+    args.out_res_f32 = (out_res_f32 != nullptr)
+                           ? (out_res_f32 + row_off * hidden_size)
+                           : nullptr;
+    args.ar_self = g->dflash_ar[rk];
+    args.ar_p0 = g->dflash_ar[rk ^ 1];
+    args.ar_p1 = g->dflash_ar[rk ^ 2];
+    args.ar_p2 = g->dflash_ar[rk ^ 3];
+    args.rank = rk;
+    args.num_rows = cur_rows;
+    args.vocab_local = vocab_local;
+    args.vocab_offset = vocab_offset;
+    args.eps = eps;
+    const dim3 grid(static_cast<unsigned int>(cur_rows), 1u, 1u);
+    if (hidden_size == 2048) {
+      p2p_ll_vocab_embed_rmsnorm_tp4_kernel<2048><<<grid, 256u, 0, cu_stream>>>(args);
+    } else {
+      p2p_ll_vocab_embed_rmsnorm_tp4_kernel<6144><<<grid, 768u, 0, cu_stream>>>(args);
+    }
+    OnecatStatus st = onecat::detail::check_cuda(
+        cudaGetLastError(), "onecat_p2p_ll_vocab_embed_rmsnorm");
+    if (st != ONECAT_OK) return st;
+  }
+  return ONECAT_OK;
+}
+
+OnecatStatus onecat_p2p_ll_topk_merge(
+    void* handle, const float* local_vals, const int32_t* local_ids,
+    float* out_vals, int32_t* out_ids, int32_t num_rows, int32_t top_k,
+    OnecatStream stream) {
+  if (handle == nullptr || num_rows < 0 || top_k < 1 || top_k > 32) {
+    onecat::detail::set_last_error("onecat_p2p_ll_topk_merge: invalid argument");
+    return ONECAT_ERR_INVALID_ARG;
+  }
+  if (num_rows == 0) return ONECAT_OK;
+  if (local_vals == nullptr || local_ids == nullptr || out_vals == nullptr ||
+      out_ids == nullptr) {
+    onecat::detail::set_last_error("onecat_p2p_ll_topk_merge: null pointer");
+    return ONECAT_ERR_INVALID_ARG;
+  }
+  const auto* h = static_cast<const Tp4LlRankHandle*>(handle);
+  const auto* g = h->group.get();
+  if (g->world_size != kTp4 ||
+      static_cast<int64_t>(num_rows) * static_cast<int64_t>(top_k) > kTop1MaxRows) {
+    return ONECAT_ERR_UNSUPPORTED;
+  }
+  onecat::detail::ScopedDevice dev_guard(h->device_id);
+  if (dev_guard.err != cudaSuccess) {
+    return onecat::detail::check_cuda(dev_guard.err, "onecat_p2p_ll_topk_merge");
+  }
+  cudaStream_t cu_stream = onecat::detail::unwrap_stream(stream);
+  const int32_t rk = h->rank;
+  P2pTopkMergeArgs args{};
+  args.local_vals = local_vals;
+  args.local_ids = local_ids;
+  args.out_vals = out_vals;
+  args.out_ids = out_ids;
+  args.buf_self = g->top1[rk];
+  args.buf_p0 = g->top1[rk ^ 1];
+  args.buf_p1 = g->top1[rk ^ 2];
+  args.buf_p2 = g->top1[rk ^ 3];
+  args.seq_ptr = g->top1_seq[rk];
+  args.rank = rk;
+  args.num_rows = num_rows;
+  args.top_k = top_k;
+  p2p_ll_topk_merge_tp4_kernel<<<1u, 256u, 0, cu_stream>>>(args);
+  return onecat::detail::check_cuda(cudaGetLastError(),
+                                    "onecat_p2p_ll_topk_merge");
 }
 
 }  // extern "C"
