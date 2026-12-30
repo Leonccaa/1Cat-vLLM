@@ -1,8 +1,9 @@
 // SPDX-License-Identifier: Apache-2.0
 // Tensor-core decode GEMM for FP8 E4M3 weights stored row-major [N, K] with
-// FP32 block scales on a [ceil(N / block_n), ceil(K / block_k)] grid (layouts
-// ONECAT_LAYOUT_FP8_BLOCK32 and ONECAT_LAYOUT_ROW_MAJOR of onecat_gemm_fp8:
-// 128 x 128 and 32 x 32 blocks, per-row and per-tensor scales). The weight is
+// block scales on a [ceil(N / block_n), ceil(K / block_k)] grid: FP32 scales
+// (layouts ONECAT_LAYOUT_FP8_BLOCK32 and ONECAT_LAYOUT_ROW_MAJOR of
+// onecat_gemm_fp8: 128 x 128 and 32 x 32 blocks, per-row and per-tensor scales)
+// or the E8M0 bytes of 1 x 32 blocks (ONECAT_LAYOUT_FP8_MX32). The weight is
 // the MMA operand A (rows = output columns), the activations the operand B
 // (columns = tokens), so one warp instruction serves 8 tokens at the price of
 // one and the time of M = 2 and M = 8 is the weight traffic. The codes are read
@@ -13,7 +14,9 @@
 //
 // One selection point, `fp8_tc_decode_served`, and one launch entry,
 // `launch_fp8_tc_decode`; both called from launch_fp8_direct_kernel
-// (fp8_gemm_decode.cu), the path of M <= 16 and of calls without a workspace.
+// (fp8_gemm_decode.cu), the path of M <= 16, of calls without a workspace and
+// of MX32 calls up to kFp8TcMx32MaxRows rows that fp8_tc_mx32_direct_rows
+// keeps there.
 //
 // Rows are independent of the call they are part of: the order in which the K
 // products of one output are summed depends on N, K and the SM count of the
@@ -40,6 +43,10 @@ inline constexpr int kFp8TcKChunk = 16;
 inline constexpr int kFp8TcKBlock = 2 * kFp8TcKChunk;
 // Rows a launch can address: grid.y counts CTA columns of 16 tokens.
 inline constexpr int kFp8TcMaxTokens = 2 * kFp8TcTokenGroup * 65535;
+
+// Rows up to which onecat_gemm_fp8 runs an MX32 call with a prefill workspace
+// here instead of dequantising the whole weight for cuBLAS.
+inline constexpr int kFp8TcMx32MaxRows = 48;
 
 // CTA shape of a launch: warps splitting K, 8-row weight tiles and 8-token
 // groups per CTA.
@@ -69,7 +76,15 @@ constexpr bool fp8_tc_sizes_served(int m, int k, int block_k) {
          fp8_tc_kb_shift(k, block_k) >= 0;
 }
 
-// Whether the tensor-core GEMM serves a call of the two row-major layouts
+// Whether every step of an MX32 call finds its four scale bytes in one aligned
+// word: whole steps of 128 K, and a scale base (a row then holds a multiple of
+// four bytes) on a word boundary.
+inline bool fp8_tc_scale_words(const OnecatGemmFp8Desc* desc) {
+  return desc->k % (4 * kFp8TcKBlock) == 0 &&
+         (reinterpret_cast<uintptr_t>(desc->weight_scales) & 3u) == 0u;
+}
+
+// Whether the tensor-core GEMM serves a call of the row-major layouts
 // (the QPN8 layout has left launch_fp8_direct_kernel before it asks): the
 // sizes above, and 16-byte aligned codes and input (the kernel loads 16-byte
 // vectors). `block_k` is the resolved block size of the call. Everything else
@@ -79,6 +94,24 @@ inline bool fp8_tc_decode_served(const OnecatGemmFp8Desc* desc, int block_k) {
       ((reinterpret_cast<uintptr_t>(desc->weight_codes) & 15u) == 0u) &&
       ((reinterpret_cast<uintptr_t>(desc->input) & 15u) == 0u);
   return aligned16 && fp8_tc_sizes_served(desc->m, desc->k, block_k);
+}
+
+// Past 16 rows the tensor cores stay ahead of cuBLAS on whole 128-K steps with
+// word-aligned scales (fp8_tc_scale_words); a weight of few outputs only up to
+// this K (a grid of few CTAs reads the whole K in each of them, which cuBLAS
+// splits), one of this many outputs on at every K (timed on V100).
+inline constexpr int kFp8TcMx32AnyOutputsMaxK = 4096;
+inline constexpr int kFp8TcMx32LongKMinOutputs = 128;
+
+// Whether an MX32 call of 17 to kFp8TcMx32MaxRows rows that carries a prefill
+// workspace stays on the direct path; M does not enter. An input off a 16-byte
+// boundary always does (the CUDA-core GEMV): cuBLAS refuses it.
+inline bool fp8_tc_mx32_direct_rows(const OnecatGemmFp8Desc* desc,
+                                    int block_k) {
+  if ((reinterpret_cast<uintptr_t>(desc->input) & 15u) != 0u) return true;
+  return fp8_tc_decode_served(desc, block_k) && fp8_tc_scale_words(desc) &&
+         (desc->k <= kFp8TcMx32AnyOutputsMaxK ||
+          desc->n >= kFp8TcMx32LongKMinOutputs);
 }
 
 // The CTA shape for a call of M tokens and N outputs on a device with
@@ -97,6 +130,32 @@ constexpr Fp8TcShape select_fp8_tc_shape(int m, int n, int sm_count) {
   const int row_tiles =
       (token_groups == 2 && (n + 15) / 16 >= 2 * sm_count) ? 2 : 1;
   return {warps, row_tiles, token_groups};
+}
+
+// CTAs of 4 warps an SM holds at once (the launch bounds of the Volta kernel).
+inline constexpr int kFp8TcFourWarpCtasPerSm = 4;
+// 8-row tiles per SM from which a grid counts as very large.
+inline constexpr int kFp8TcVeryLargeTilesPerSm = 64;
+
+// The Volta CTA shape for E8M0 scales: that of the FP32 scales, except that one
+// token group also takes two row tiles per CTA
+//  * when the halved grid fills whole waves of resident CTAs, the last one to
+//    within a tenth (a half-empty last wave loses more than the second tile
+//    saves);
+//  * on a very large grid, whose rows are then read in longer runs.
+// The warps, and with them the summation order, stay those of the FP32 scales.
+constexpr Fp8TcShape select_fp8_tc_shape_mx32(int m, int n, int sm_count) {
+  Fp8TcShape shape = select_fp8_tc_shape(m, n, sm_count);
+  if (shape.token_groups != 1) return shape;
+  const int wave = kFp8TcFourWarpCtasPerSm * sm_count;
+  const int halved = (n + 15) / 16;
+  const int last = halved % wave;
+  const bool fills_waves =
+      10 * halved >= 9 * wave && (10 * last <= wave || 10 * last >= 9 * wave);
+  if (fills_waves || (n + 7) / 8 >= kFp8TcVeryLargeTilesPerSm * sm_count) {
+    shape.row_tiles = 2;
+  }
+  return shape;
 }
 
 // Launches the kernel for a call `fp8_tc_decode_served` accepted. `sm_count`:

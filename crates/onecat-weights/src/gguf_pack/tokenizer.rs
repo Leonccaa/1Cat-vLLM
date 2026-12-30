@@ -418,6 +418,10 @@ pub fn is_gguf_pack_tokenizer_current(pack_dir: &Path) -> bool {
     let Ok(meta) = serde_json::from_slice::<Value>(&raw) else {
         return false;
     };
+    has_current_tokenizer_schema(&meta)
+}
+
+pub(crate) fn has_current_tokenizer_schema(meta: &Value) -> bool {
     if meta.get("source_format").and_then(Value::as_str) != Some("gguf") {
         return true;
     }

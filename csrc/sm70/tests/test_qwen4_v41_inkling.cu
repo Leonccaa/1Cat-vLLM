@@ -2947,6 +2947,100 @@ bool test_hc_prefill_peer_up_mix_tp4(int32_t dev_count) {
       suite_ok &= check_metrics(tag, compare_f64(ref, got), 2e-3, 0.99999);
     }
 
+    // A pass is several pushes and one gather. A recorded pass moves the banks on the GPU when it is
+    // replayed, without the host: the next pass must still get the pointer the kernels write to.
+    if (suite_ok) {
+      constexpr int32_t kRows = 32;  // a rank
+      constexpr size_t kOut = static_cast<size_t>(4) * kRows;
+      std::vector<half> h_x(kOut * 4 * kH), h_l[2];
+      for (half& v : h_x) v = f32_to_h(x_dist(rng));
+      for (auto& l : h_l) {
+        l.resize(kOut * kLora);
+        for (half& v : l) v = f32_to_h(l_dist(rng));
+      }
+      OnecatStatus rst[4] = {};
+      int wrong[4] = {};
+      std::thread workers[4];
+      for (int r = 0; r < 4; ++r) {
+        workers[r] = std::thread([&, r]() {
+          OnecatStream cs = onecat_session_compute_stream(sess4[r]);
+          const size_t x_n = static_cast<size_t>(kRows) * 4 * kH;
+          const size_t l_n = static_cast<size_t>(kRows) * kLora;
+          const size_t out_bytes = kOut * kH * sizeof(half);
+          DevBuf d_x(sess4[r], x_n * sizeof(half));
+          DevBuf d_l0(sess4[r], l_n * sizeof(half));
+          DevBuf d_l1(sess4[r], l_n * sizeof(half));
+          DevBuf d_push(sess4[r], out_bytes);
+          DevBuf d_gather(sess4[r], out_bytes);
+          OnecatGraphCache cache = nullptr;
+          auto step = [&](OnecatStatus st) {
+            if (rst[r] == ONECAT_OK) rst[r] = st;
+          };
+          step(onecat_memcpy_h2d_async(d_x.ptr, h_x.data() + r * x_n, x_n * sizeof(half), cs));
+          step(onecat_memcpy_h2d_async(d_l0.ptr, h_l[0].data() + r * l_n, l_n * sizeof(half), cs));
+          step(onecat_memcpy_h2d_async(d_l1.ptr, h_l[1].data() + r * l_n, l_n * sizeof(half), cs));
+          step(onecat_stream_sync(cs));
+          step(onecat_graph_cache_create(sess4[r], &cache));
+          // `pushes` times into the banks, the last time into `out`
+          auto pass = [&](int pushes, const void* lora, void* out) -> void* {
+            void* last = nullptr;
+            for (int i = 0; i <= pushes; ++i) {
+              OnecatHcPeerUpMixDesc d{};
+              d.x_normed = d_x.ptr;
+              d.lora = lora;
+              d.w_up = d_wup[r];
+              d.out_hidden = (i == pushes) ? out : nullptr;
+              d.stride_rows = d.local_rows = kRows;
+              d.out_rows = 4 * kRows;
+              void* got = nullptr;
+              step(onecat_hc_prefill_peer_up_mix_allgather(pools[r], &d, &got, cs));
+              if (i < pushes) last = got;
+            }
+            return last;
+          };
+          step(onecat_graph_begin_capture(cache, cs));
+          pass(2, d_l0.ptr, d_gather.ptr);
+          step(onecat_graph_end_capture(cache, 1, cs));
+          std::vector<half> a(kOut * kH), b(kOut * kH);
+          for (int replays = 1; replays <= 3; ++replays) {
+            // after the replays both banks hold the outputs of l0; the pass after them reads l1
+            for (int i = 0; i < replays; ++i) step(onecat_graph_launch(cache, 1, cs));
+            OnecatHcPeerUpMixDesc d{};
+            d.x_normed = d_x.ptr;
+            d.lora = d_l1.ptr;
+            d.w_up = d_wup[r];
+            d.stride_rows = d.local_rows = kRows;
+            d.out_rows = 4 * kRows;
+            void* bank = nullptr;
+            step(onecat_hc_prefill_peer_up_mix_allgather(pools[r], &d, &bank, cs));
+            if (rst[r] == ONECAT_OK && bank != nullptr) {
+              step(onecat_memcpy_d2d_async(d_push.ptr, bank, out_bytes, cs));
+            }
+            d.out_hidden = d_gather.ptr;
+            step(onecat_hc_prefill_peer_up_mix_allgather(pools[r], &d, &bank, cs));
+            step(copy_d2h(a, d_push.ptr, cs));
+            step(copy_d2h(b, d_gather.ptr, cs));
+            if (rst[r] == ONECAT_OK && std::memcmp(a.data(), b.data(), out_bytes) != 0) {
+              ++wrong[r];
+            }
+          }
+          if (cache != nullptr) onecat_graph_cache_destroy(cache);
+        });
+      }
+      for (int r = 0; r < 4; ++r) workers[r].join();
+      for (int r = 0; r < 4; ++r) {
+        if (rst[r] != ONECAT_OK || wrong[r] != 0) {
+          std::fprintf(stderr,
+                       "[FAIL] hc_prefill_peer after replayed passes (H=%d,r=%d): st=%d, %d of 3 "
+                       "passes read the wrong bank\n",
+                       kH, r, static_cast<int>(rst[r]), wrong[r]);
+          ++g_failures;
+          suite_ok = false;
+        }
+      }
+      if (suite_ok) std::printf("[PASS] hc_prefill_peer after replayed passes (H=%d)\n", kH);
+    }
+
     for (int r = 0; r < 4; ++r) {
       if (d_wup[r] != nullptr) onecat_vram_free(sess4[r], d_wup[r]);
       onecat_hc_prefill_peer_destroy(pools[r]);

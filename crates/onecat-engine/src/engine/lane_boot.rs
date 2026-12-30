@@ -6,16 +6,17 @@ use std::sync::atomic::Ordering;
 use std::sync::{Arc, mpsc as std_mpsc};
 
 use anyhow::Result;
-use onecat_models::PrefillLaneRunner;
+use onecat_models::blocks::DEFAULT_PRIORITY_BUCKETS;
+use onecat_models::{PrefillLaneRunner, StepInput};
 use onecat_ops::{Comm, Session, SmPartition};
-use onecat_plan::{PrefillLaneTier, SM70ExecutionPlan};
+use onecat_plan::{ModelFamily, PrefillLaneTier, SM70ExecutionPlan};
 use tracing::{error, info, warn};
 
 use crate::scheduler::{ContinuousScheduler, ScheduledWork};
 
 use super::lane_worker::{LaneRankBundle, LaneWorkerPool};
 use super::single_node_control::{PendingAck, drain_pending_acks};
-use super::single_node_dispatch::flush_deferred_sync;
+use super::single_node_dispatch::{flush_deferred_sync, pick_bucket};
 use super::types::{LoopMetrics, SharedState, WorkerCmd, WorkerResult};
 
 type LaneRunnersRes = Result<Option<Vec<Box<dyn PrefillLaneRunner>>>>;
@@ -251,17 +252,36 @@ pub(super) fn recreate_lane_runners_after_wake(
     }
 }
 
-/// Tracks which lazy CUDA Graph buckets (`> 4`) have already been captured so the coordinator
-/// drains any in-flight Mini-PD Prefill Lane chunk and runs one-time lazy graph capture cleanly
-/// on `primary` (preventing concurrent `cudaStreamBeginCapture` vs `LaneWorker` execution).
-#[derive(Default)]
+/// Whether the decode CUDA Graph may serve this step. The rank worker records and replays by
+/// this, and the coordinator drains the Prefill Lane before a recording for the same steps.
+pub(super) fn admits_decode_graph(input: &StepInput, family: ModelFamily) -> bool {
+    input.is_pure_decode
+        && input.lora_adapter_ids.is_empty()
+        && (input.rope_pos_deltas.is_empty() || family.supports_decode_graph_with_rope_deltas())
+}
+
+/// Tracks which lazy CUDA Graph buckets have already been captured, so that the coordinator
+/// drains any in-flight Mini-PD Prefill Lane chunk and runs the one-time capture cleanly on
+/// `primary` (preventing concurrent `cudaStreamBeginCapture` vs `LaneWorker` execution). Every
+/// size outside `DEFAULT_PRIORITY_BUCKETS`, which boot captures, is lazy: a speculative round of
+/// 3 as much as one of 8.
 pub(super) struct CapturedGraphTracker {
+    family: ModelFamily,
     decode: HashSet<usize>,
     mtp: HashSet<(usize, usize)>,
     vision_scratch_armed: bool,
 }
 
 impl CapturedGraphTracker {
+    pub(super) fn new(family: ModelFamily) -> Self {
+        Self {
+            family,
+            decode: HashSet::new(),
+            mtp: HashSet::new(),
+            vision_scratch_armed: false,
+        }
+    }
+
     pub(super) fn reset(&mut self) {
         self.decode.clear();
         self.mtp.clear();
@@ -269,7 +289,7 @@ impl CapturedGraphTracker {
     }
 
     /// Returns `true` when `work` must run exclusively on `primary` with zero concurrent
-    /// Prefill Lane activity: one-time lazy CUDA Graph capture (`> 4`), multimodal vision
+    /// Prefill Lane activity: one-time lazy CUDA Graph capture, multimodal vision
     /// prefill (dynamic scratch allocations), the following text prefill that may release
     /// oversized `VisionWorkspace` buffers via `cudaFree`, active LoRA prefill/decode, or
     /// HiCache evictions that may allocate/free pinned host buffers.
@@ -320,33 +340,26 @@ impl CapturedGraphTracker {
         match work {
             ScheduledWork::Standard(s) => {
                 let inp = &s.input;
-                if !inp.is_pure_decode
-                    || !inp.lora_adapter_ids.is_empty()
-                    || inp.max_kv_len > max_kv
-                {
+                if !admits_decode_graph(inp, self.family) {
                     return false;
                 }
-                let Some(b) = graph_buckets
-                    .iter()
-                    .copied()
-                    .find(|&cap| cap >= inp.num_seqs as usize)
+                let Some(b) = pick_bucket(graph_buckets, inp.num_seqs, inp.max_kv_len, max_kv)
                 else {
                     return false;
                 };
-                b > 4 && self.decode.insert(b)
+                !DEFAULT_PRIORITY_BUCKETS.contains(&b) && self.decode.insert(b)
             }
             ScheduledWork::MtpRound(m) => {
-                if m.round.max_kv_len > max_kv {
-                    return false;
-                }
-                let Some(b) = mtp_graph_buckets
-                    .iter()
-                    .copied()
-                    .find(|&cap| cap >= m.round.num_seqs as usize)
-                else {
+                let Some(b) = pick_bucket(
+                    mtp_graph_buckets,
+                    m.round.num_seqs,
+                    m.round.max_kv_len,
+                    max_kv,
+                ) else {
                     return false;
                 };
-                b > 4 && self.mtp.insert((b, m.round.mtp_steps as usize))
+                !DEFAULT_PRIORITY_BUCKETS.contains(&b)
+                    && self.mtp.insert((b, m.round.mtp_steps as usize))
             }
         }
     }

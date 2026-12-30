@@ -3,34 +3,137 @@
 // 1Cat-vLLM 2.2.1 — Shared DFlash2 parallel-block speculative decoding engine (`blocks/dflash2`).
 //
 // Reusable across `Qwen35DenseRank` (`Qwen3.8-27B`/`Qwen3.5`/`Qwen3.6`), `Qwen4MoeRank`,
-// `Gemma4Rank`, and `Inkling2Rank`:
+// `Gemma4Rank`, `Inkling2Rank`, and `GlmLoopRank`:
 //   - Track A Fixed-K (`active_k == max_steps`, CUDA Graph accelerated)
 //   - Track B Adaptive Dynamic-K (`1 <= active_k <= max_steps`, `AdaptiveSpecController`)
 //   - All KV codecs (`FP16`, `FP8_E4M3`, `INT8_PER_TOKEN_HEAD`) with 256B-aligned scales
 //   - `G=4` long-context attention routing when `max_kv_len > 16384` (matching `v1.6.1`)
 //   - Causal (`is_causal = true`, Qwen4) and bidirectional (`is_causal = false`, Qwen3.8) draft blocks
+//   - Backward-compatible TP sharded `embed_tokens`, K-sharded `fc`, and N-sharded `conv_proj`
 
 pub mod capture;
 pub mod ctx_kv;
 pub mod forward;
+mod rope;
 pub mod round;
+pub use rope::{DFlash2Rope, StepRope};
+pub(crate) use rope::{RopeTableKey, SharedDFlash2Rope};
+pub mod sharded;
 pub mod weights;
 
 use std::sync::Arc;
 
-use anyhow::Result;
-use onecat_ops::{DeviceBuffer, DeviceMutPtr, DevicePtr, Event, OnecatKvCodec, PinnedBuf, Session};
+use anyhow::{Result, bail};
+use onecat_ops::mem as ops_mem;
+use onecat_ops::{
+    DeviceBuffer, DeviceMutPtr, DevicePtr, Event, OnecatKvCodec, OnecatStream, PinnedBuf, Session,
+};
 use onecat_plan::KvCodecKind;
+use onecat_weights::WeightArena;
 
 use crate::LinearWeight;
-
-pub use weights::{detect_dflash2_meta, has_dflash2_weights, parse_dflash2_meta_slice};
 
 /// Canonical `dflash2.meta` / `dflash2.config_meta` `i32` length (22 elements = 88 bytes).
 /// Legacy 20-element packs are transparently accepted (`is_causal = true`, `rope_theta = None`).
 pub const DFLASH2_META_LEN: usize = 22;
+/// Most rows of one context chunk: the context KV scratch is sub-chunked to this.
+const DFLASH2_CTX_CHUNK_MAX: usize = 512;
 pub const DFLASH2_LEGACY_META_LEN: usize = 20;
 pub const DFLASH2_MAX_TARGETS: usize = 8;
+
+/// Returns `true` when `arena` contains packed DFlash2 weights (`dflash2.meta` or `dflash2.config_meta`
+/// alongside `dflash2.fc.*`).
+#[inline]
+pub fn has_dflash2_weights(arena: &WeightArena) -> bool {
+    (arena.has("dflash2.meta") || arena.has("dflash2.config_meta"))
+        && (arena.has("dflash2.fc.weight")
+            || arena.has("dflash2.fc.weight_packed")
+            || arena.has("dflash2.fc.qweight"))
+}
+
+/// Reads and parses `dflash2.meta` (or legacy `dflash2.config_meta`) from `WeightArena`.
+/// Returns `Ok(None)` when no DFlash2 weights are packed in the checkpoint.
+pub fn detect_dflash2_meta(
+    arena: &WeightArena,
+    stream: OnecatStream,
+) -> Result<Option<DFlash2Meta>> {
+    if !has_dflash2_weights(arena) {
+        return Ok(None);
+    }
+    let Some((meta_desc, meta_ptr)) = arena
+        .get_opt("dflash2.meta")
+        .or_else(|| arena.get_opt("dflash2.config_meta"))
+    else {
+        return Ok(None);
+    };
+    let meta_len = meta_desc.shape.first().copied().unwrap_or(0) as usize;
+    if meta_len < DFLASH2_LEGACY_META_LEN {
+        bail!(
+            "dflash2 metadata tensor too short: got {meta_len} i32s, need >= {DFLASH2_LEGACY_META_LEN}"
+        );
+    }
+    let raw = ops_mem::read_device_vec::<i32>(DevicePtr::from_raw(meta_ptr), meta_len, stream)?;
+    parse_dflash2_meta_slice(&raw).map(Some)
+}
+
+/// Parses a raw `i32` metadata slice (20-element legacy or 22-element v2.2.1 layout).
+pub fn parse_dflash2_meta_slice(raw: &[i32]) -> Result<DFlash2Meta> {
+    if raw.len() < DFLASH2_LEGACY_META_LEN {
+        bail!(
+            "dflash2 metadata slice too short: got {}, need >= {DFLASH2_LEGACY_META_LEN}",
+            raw.len()
+        );
+    }
+    let num_layers = raw[0] as usize;
+    let hidden_size = raw[1];
+    let intermediate_size = raw[2] as usize;
+    let num_attention_heads = raw[3] as usize;
+    let num_key_value_heads = raw[4] as usize;
+    let head_dim = raw[5];
+    let block_size = (raw[6] as usize).max(2);
+    let mask_token_id = raw[7];
+    let conv_taps = raw[8].max(1);
+    let conv_group_size = raw[9].max(1);
+    let sliding_window = raw[10].max(0);
+    let num_targets = (raw[11] as usize).clamp(1, DFLASH2_MAX_TARGETS);
+    if num_layers == 0 || hidden_size <= 0 || head_dim <= 0 || num_attention_heads == 0 {
+        bail!(
+            "invalid dflash2 metadata dims: layers={num_layers}, hidden={hidden_size}, heads={num_attention_heads}, head_dim={head_dim}"
+        );
+    }
+    let mut target_layer_ids = Vec::with_capacity(num_targets);
+    for &id in raw.iter().skip(12).take(num_targets) {
+        if id < 0 {
+            bail!("invalid negative target_layer_id {id} in dflash2 metadata");
+        }
+        target_layer_ids.push(id as usize);
+    }
+    // Legacy 20-element Qwen4 packs default to `is_causal = true`; v2.2.1 packs encode raw[20].
+    let is_causal = raw.get(20).copied().unwrap_or(1) != 0;
+    let rope_theta = raw
+        .get(21)
+        .copied()
+        .filter(|&bits| bits != 0)
+        .map(|bits| f32::from_bits(bits as u32) as f64)
+        .filter(|t| t.is_finite() && *t > 0.0);
+
+    Ok(DFlash2Meta {
+        num_layers,
+        hidden_size,
+        intermediate_size,
+        num_attention_heads,
+        num_key_value_heads,
+        head_dim,
+        block_size,
+        mask_token_id,
+        conv_taps,
+        conv_group_size,
+        sliding_window,
+        target_layer_ids,
+        is_causal,
+        rope_theta,
+    })
+}
 
 /// Returns discrete speculative draft widths (`k`, sorted descending starting with `max_k`)
 /// captured for Zero-Eager multi-tier CUDA Graphs (`7->[7,3,1]`, `4->[4,2,1]`, etc.).
@@ -45,6 +148,12 @@ pub fn discrete_spec_capture_widths(max_k: usize) -> Vec<usize> {
         7 => vec![7, 3, 1],
         k => vec![k, (k / 2).max(1), 1],
     }
+}
+
+/// The most requests one round drafts for. With more of them running, rounds with drafts and rounds
+/// without take turns. A smaller card keeps the room for KV and states.
+pub const fn spec_batch_cap(total_vram_bytes: u64) -> usize {
+    if total_vram_bytes >= 24 << 30 { 64 } else { 32 }
 }
 
 /// Computes `(total_bytes, scale_byte_offset, scale_bytes)` for one DFlash2 K or V layer buffer.
@@ -140,15 +249,10 @@ impl DFlash2Meta {
         )
     }
 
-    /// Physical VRAM bytes required for DFlash2's FP32 RoPE cos/sin table allocated after KV sizing.
-    #[inline]
-    pub fn rope_table_bytes(&self, max_pos: usize) -> usize {
-        onecat_plan::dflash2_rope_table_bytes(max_pos, Some(self.head_dim as usize))
-    }
-
     /// Conservative VRAM estimate for DFlash2 runtime scratch, aux tap buffers, and optional
     /// FP16->INT8 QPN8 packed weights (`has_fp16_weights = false` skips ~2.6 GiB phantom QPN8
-    /// charge for NVFP4/FP8 drafters whose projections are never QPN8-repacked).
+    /// charge for NVFP4/FP8 drafters whose projections are never QPN8-repacked), including
+    /// `m8_attn_conv`, `m8_mlp_conv`, QPN8 FP16 scales, and `step_io`/slab metadata.
     pub fn estimate_scratch_vram_bytes_ex(
         &self,
         tp_size: usize,
@@ -161,30 +265,38 @@ impl DFlash2Meta {
         let k1 = self.max_steps() + 1;
         let max_df_toks = df_max_batch.max(1) * k1;
         let n_taps = self.target_layer_ids.len().max(1);
+        let ctx_chunk_cap = max_step_tokens.clamp(1, 512);
         let inter_local = (self.intermediate_size / tp).max(1);
         let q_dim_local = (self.num_attention_heads / tp).max(1) * (self.head_dim as usize);
         let kv_dim_local = (self.num_key_value_heads / tp).max(1) * (self.head_dim as usize);
+        let conv_groups = h / (self.conv_group_size.max(1) as usize);
+        let conv_n = 2 * (self.conv_taps.max(1) as usize) * conv_groups;
 
-        // Aux taps + aux concat + ctx_hidden + ctx_kv_all + draft activations
-        let tap_bytes = (n_taps * 2 + 1) * max_step_tokens * h * 2;
-        let kv_tmp_bytes = max_step_tokens * kv_dim_local * 4
+        // Aux taps (full max_step_tokens) + sub-chunked aux concat & ctx_hidden (<= 512 rows)
+        let tap_bytes = n_taps * max_step_tokens * h * 2 + (n_taps + 1) * ctx_chunk_cap * h * 2;
+        let kv_tmp_bytes = ctx_chunk_cap.max(max_df_toks) * kv_dim_local * 4
             + max_df_toks * self.num_layers * 2 * kv_dim_local * 2;
-        let draft_act_bytes = max_df_toks * (h * 12 + q_dim_local * 4 + inter_local * 6);
+        let draft_act_bytes =
+            max_df_toks * (h * 12 + q_dim_local * 4 + inter_local * 6 + conv_n * 4);
 
+        // QPN8 packed copies of FP16 DFlash2 projections (~1 B/param codes + 1/64 FP16 scales),
+        // including `m8_attn_conv` and `m8_mlp_conv` per layer.
         let qpn8_bytes = if has_fp16_weights {
             let fc_qpn8 = h * (n_taps * h);
             let per_layer_qpn8 = (q_dim_local + 2 * kv_dim_local) * h
                 + 2 * kv_dim_local * h
                 + h * q_dim_local
+                + 2 * conv_n * h
                 + 3 * inter_local * h;
             let all_ctx_kv_qpn8 = self.num_layers * 2 * kv_dim_local * h;
-            fc_qpn8 + self.num_layers * per_layer_qpn8 + all_ctx_kv_qpn8
+            let code_bytes = fc_qpn8 + self.num_layers * per_layer_qpn8 + all_ctx_kv_qpn8;
+            code_bytes + code_bytes / 64
         } else {
             0
         };
 
-        // Add 64 MiB alignment / metadata / graph pool safety margin.
-        tap_bytes + kv_tmp_bytes + draft_act_bytes + qpn8_bytes + 64 * 1024 * 1024
+        // Add 96 MiB alignment / metadata slabs / step_io / graph pool safety margin.
+        tap_bytes + kv_tmp_bytes + draft_act_bytes + qpn8_bytes + 96 * 1024 * 1024
     }
 
     /// Conservative VRAM estimate assuming FP16 DFlash2 linear projections.
@@ -204,8 +316,8 @@ pub enum DFlash2DraftHeadMode {
     /// Uses `UnifiedLmHead::run_hot_nvfp4_draft_and_local_argmax` + `finish_hot_nvfp4_draft_argmax`
     /// (supports any `hidden_size % 16 == 0`, e.g. `Qwen3.8-27B` `H=5120`, `Gemma4`, `Inkling2`).
     HotNvfp4OrFp16,
-    /// Uses `UnifiedLmHead::run_qpn_draft_argmax` (`HotVocabQpn4`/`Qpn4`/`Qpn8` for `H=2048` Qwen4,
-    /// falling back to `run_qpn8_certify_argmax`).
+    /// Uses `UnifiedLmHead::run_qpn_draft_argmax` (`HotVocabQpn4`/`Qpn4`/`Qpn8` for `H=2048` Qwen4
+    /// and `H=6144` GLM-5.4 Stage 3, falling back to `run_qpn8_certify_argmax`).
     QpnOrCertify,
 }
 
@@ -228,6 +340,8 @@ pub struct DFlash2HostConfig {
     pub max_batch: usize,
     pub max_blocks_per_seq_cap: usize,
     pub dummy_kv_block: i32,
+    /// Draft rounds that can be unread at once on a pipeline (`0`: the host reads its drafts itself).
+    pub draft_d2h_slots: usize,
     pub dummy_gdn_slot: i32,
     pub phys_dummy_gdn_slot: i32,
     pub df_max_batch: usize,
@@ -260,7 +374,7 @@ pub struct DFlash2LayerWeights {
     pub k_norm_w: DevicePtr,
     /// `[2, taps, hidden]` FP16 grouped convolution base kernel.
     pub attn_conv_base: DevicePtr,
-    /// `[2 * taps * num_groups, hidden]` FP16 dynamic kernel projection.
+    /// `[2 * taps * num_groups, hidden]` (or N-sharded `[..., hidden]`) FP16 dynamic kernel projection.
     pub attn_conv_proj: LinearWeight,
     pub mlp_conv_base: DevicePtr,
     pub mlp_conv_proj: LinearWeight,
@@ -311,6 +425,10 @@ pub struct DFlash2Shared {
     pub conv_num_groups: i32,
     pub sliding_window: i32,
     pub is_causal: bool,
+    /// True when `dflash2.fc.weight` is K-sharded across TP ranks (`k == n_taps * hidden / tp`).
+    pub fc_is_k_sharded: bool,
+    /// True when `attention_conv/mlp_conv.kernel_projection` are N-sharded across TP ranks.
+    pub conv_proj_is_n_sharded: bool,
     /// 0-based target decoder layer indices whose post-layer residual outputs are captured.
     pub target_layer_ids: Vec<usize>,
     /// O(1) lookup table mapping `layer_idx -> tap_slot` (`-1` when not tapped).
@@ -324,7 +442,8 @@ pub struct DFlash2Shared {
     pub final_norm: DevicePtr,
     pub layers: Vec<DFlash2LayerWeights>,
 
-    pub cos_sin_cache: DeviceBuffer,
+    /// Where the cos/sin rows of the drafter's positions come from.
+    pub rope: DFlash2Rope,
     pub k_caches: Vec<DeviceBuffer>,
     pub v_caches: Vec<DeviceBuffer>,
     pub df_kv_bytes: usize,
@@ -339,6 +458,8 @@ pub struct DFlash2CtxScratch {
     pub d_ctx_hidden: DeviceBuffer,
     pub d_draft_k: DeviceBuffer,
     pub d_draft_v: DeviceBuffer,
+    /// The cos/sin rows of a context chunk (`DFlash2Rope::fill_step`); empty with a lent table.
+    pub d_rope_rows: DeviceBuffer,
     pub ctx_chunk_cap: usize,
 }
 
@@ -349,6 +470,7 @@ pub struct DFlash2CtxScratchRef<'a> {
     pub d_ctx_hidden: &'a DeviceBuffer,
     pub d_draft_k: &'a DeviceBuffer,
     pub d_draft_v: &'a DeviceBuffer,
+    pub d_rope_rows: &'a DeviceBuffer,
     pub d_ctx_kv_all: Option<&'a DeviceBuffer>,
     pub ctx_chunk_cap: usize,
     /// `true` on Main Path (exclusive owner of decode-only global BSS GEMMs);
@@ -369,6 +491,11 @@ impl DFlash2CtxScratch {
         let chunk_cap = ctx_chunk_cap.clamp(1, max_t);
         let h = shared.hidden_size as usize;
         let n_taps = shared.target_layer_ids.len();
+        let aux_cat_cols = if shared.fc_is_k_sharded {
+            shared.fc.in_features() as usize
+        } else {
+            n_taps * h
+        };
         let df_kv_dim = (shared.local_kv_heads * shared.head_dim) as usize;
         let mut d_aux_taps = Vec::with_capacity(n_taps);
         for _ in 0..n_taps {
@@ -376,10 +503,11 @@ impl DFlash2CtxScratch {
         }
         Ok(Self {
             d_aux_taps,
-            d_aux_cat: sess.alloc_buffer(chunk_cap * n_taps * h * 2)?,
+            d_aux_cat: sess.alloc_buffer(chunk_cap * aux_cat_cols * 2)?,
             d_ctx_hidden: sess.alloc_buffer(chunk_cap * h * 2)?,
             d_draft_k: sess.alloc_buffer(chunk_cap * df_kv_dim * 2)?,
             d_draft_v: sess.alloc_buffer(chunk_cap * df_kv_dim * 2)?,
+            d_rope_rows: shared.rope.alloc_step_rows(sess, chunk_cap)?,
             ctx_chunk_cap: chunk_cap,
         })
     }
@@ -392,6 +520,7 @@ impl DFlash2CtxScratch {
             d_ctx_hidden: &self.d_ctx_hidden,
             d_draft_k: &self.d_draft_k,
             d_draft_v: &self.d_draft_v,
+            d_rope_rows: &self.d_rope_rows,
             d_ctx_kv_all: None,
             ctx_chunk_cap: self.ctx_chunk_cap,
             allow_global_bss: false,
@@ -408,6 +537,11 @@ pub struct SharedDFlash2Engine {
     pub d_aux_cat: DeviceBuffer,
     pub d_ctx_hidden: DeviceBuffer,
     pub d_ctx_kv_all: DeviceBuffer,
+    pub ctx_chunk_cap: usize,
+    /// The cos/sin rows of a context chunk and of a draft round (`DFlash2Rope::fill_step`); empty
+    /// with a lent table.
+    pub d_ctx_rope_rows: DeviceBuffer,
+    pub d_draft_rope_rows: DeviceBuffer,
 
     // Coalesced single-DMA i32 metadata slabs (5 draft slots & 13 verify slots, 256B-aligned)
     pub meta_slot_elems: usize,
@@ -432,6 +566,8 @@ pub struct SharedDFlash2Engine {
     pub attn_split_counter_slots: i32,
     pub d_draft_hidden: DeviceBuffer,
     pub d_draft_conv_delta: DeviceBuffer,
+    pub d_draft_conv_local: DeviceBuffer,
+    pub d_draft_conv_gather: DeviceBuffer,
     pub d_draft_conv_out: DeviceBuffer,
     pub d_draft_q: DeviceBuffer,
     pub d_draft_k: DeviceBuffer,
@@ -465,6 +601,13 @@ pub struct SharedDFlash2Engine {
     pub draft_ring: Option<DFlash2DraftRing>,
     /// Ring slots the draft block writes this round (`eff_b * k1`), staged by the host model.
     pub draft_ring_slots: Vec<i32>,
+    /// True when the host only captures `MTP_DRAFT_GRAPH_BASE` (e.g. PP4 Stage-last DFlash2).
+    pub draft_only_graph: bool,
+    /// Destinations of the draft rounds the reply thread has not read yet.
+    pub(crate) draft_d2h_ring: std::sync::Arc<crate::deepseek_v41::DraftD2hRing>,
+    pub(crate) ev_draft_compute: Event,
+    pub(crate) ev_prev_draft_d2h: Event,
+    pub(crate) has_prev_draft_d2h: bool,
 }
 
 /// Where the drafter's KV lives when the host keeps it in a sliding-window ring: the ring's
@@ -489,8 +632,9 @@ impl SharedDFlash2Engine {
             d_ctx_hidden: &self.d_ctx_hidden,
             d_draft_k: &self.d_draft_k,
             d_draft_v: &self.d_draft_v,
+            d_rope_rows: &self.d_ctx_rope_rows,
             d_ctx_kv_all: Some(&self.d_ctx_kv_all),
-            ctx_chunk_cap: self.shared.host.max_step_tokens.max(1),
+            ctx_chunk_cap: self.ctx_chunk_cap,
             allow_global_bss: true,
         }
     }
@@ -629,6 +773,13 @@ mod spec_graph_tests {
         assert!(!spec_paged_gqa_takes(1, 7, 128, 32, 8));
         assert!(!spec_paged_gqa_takes(1, 8, 64, 32, 8));
         assert!(!spec_paged_gqa_takes(1, 8, 128, 32, 16));
+    }
+
+    #[test]
+    fn a_32_gb_card_drafts_for_64_requests_at_once() {
+        const GIB: u64 = 1 << 30;
+        assert_eq!(super::spec_batch_cap(32 * GIB), 64);
+        assert_eq!(super::spec_batch_cap(16 * GIB), 32);
     }
 
     #[test]

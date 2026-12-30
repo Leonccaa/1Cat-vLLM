@@ -33,6 +33,15 @@ fn build_gguf_config_json(spec: &GgufModelSpec) -> Value {
     obj.insert("hidden_size".into(), json!(spec.hidden_size));
     obj.insert("intermediate_size".into(), json!(spec.intermediate_size));
     obj.insert("num_hidden_layers".into(), json!(spec.num_layers));
+    if spec.embedded_mtp {
+        obj.insert("mtp_num_hidden_layers".into(), json!(1));
+    }
+    if let Some(ple) = &spec.ple {
+        obj.insert("ple_layer_ids".into(), json!([ple.layer + 1]));
+        obj.insert("ngram_size".into(), json!(3));
+        obj.insert("heads_per_ngram".into(), json!(8));
+        obj.insert("ple_conv_kernel_size".into(), json!(4));
+    }
     obj.insert("num_attention_heads".into(), json!(spec.num_heads));
     obj.insert("num_key_value_heads".into(), json!(spec.num_kv_heads));
     obj.insert("head_dim".into(), json!(spec.head_dim));

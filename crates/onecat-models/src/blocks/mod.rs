@@ -4,6 +4,7 @@
 
 pub mod cancel_gate;
 pub mod dcp;
+pub mod dcp_block_copy;
 pub mod dense_ops;
 pub mod dflash2;
 pub mod embed_pool;
@@ -16,6 +17,10 @@ mod lm_head_fast;
 pub mod lm_head_quant;
 pub mod lora;
 pub mod moe_dispatch;
+pub mod sampled_draft;
+mod slot_ring;
+#[cfg(test)]
+mod slot_ring_tests;
 pub mod spec_driver;
 pub mod spec_selector;
 pub mod spec_stochastic;
@@ -24,12 +29,17 @@ pub mod split_save;
 pub mod step_io;
 mod step_io_ring;
 pub mod tiered_kv;
+pub mod two_part_prefill;
+pub mod two_part_rows;
 pub mod vision_bridge;
+
+pub(crate) use slot_ring::{SlotClaim, SlotRing};
 
 pub use cancel_gate::{
     CANCEL_PACER_MIN_TOKENS, ForwardOutcome, LayerCancelPacer, StepCancelContext, StepCancelGate,
 };
 pub use dcp::{DcpAttentionArgs, DcpAttentionState, VocabParallelEmbed};
+pub use dcp_block_copy::{DcpBlockPool, DcpBlockRegion, DcpCopyStaging, copy_dcp_blocks};
 pub use dense_ops::{DenseGqaBuffers, DenseGqaDims, forward_dense_gqa_attn, forward_dense_mlp};
 pub use dflash2::{
     DFLASH2_LEGACY_META_LEN, DFLASH2_MAX_TARGETS, DFLASH2_META_LEN, DFlash2CtxScratch,
@@ -55,6 +65,7 @@ pub use kv_budget::{
 pub use lm_head::{LmHeadConfig, LmHeadWeight, UnifiedLmHead, finish_ngram_verify_lm_head};
 pub use lm_head_quant::{BoundedW8A8State, HotNvfp4DraftHead, HotQpnDraftHead, PackedQpnWeight};
 pub use moe_dispatch::{MoeExpertDims, MoeExperts, MoeForwardArgs, forward_moe_experts};
+pub use sampled_draft::SampledDraft;
 pub use spec_driver::{NgramLookupDrafter, SpecRoundHelpers, SpecRoundOutcome, SpeculativeDriver};
 pub use spec_selector::{
     DEFAULT_SELECTOR_TOP_K, SelectorBufferBytes, SelectorLayout, SpecCandidateSelector,
@@ -71,6 +82,11 @@ pub use tiered_kv::{
     TIERED_OVERFLOW_GRAPH_BIT, TieredKvConfig, TieredKvLaneScratch, TieredKvShared,
     TieredKvTelemetry,
 };
+pub use two_part_prefill::{
+    PartSliceMeta, TwoPartDeviceMeta, TwoPartId, TwoPartMetaBuf, TwoPartPlan, TwoPartPolicy,
+    TwoPartSublayer, TwoPartWsPartition, run_two_part_layers,
+};
+pub use two_part_rows::{OwnRows, own_rows_serve};
 pub use vision_bridge::{VisionBridge, VisionEmbedCacheHook};
 
 use anyhow::{Result, bail};

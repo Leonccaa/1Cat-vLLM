@@ -10,7 +10,8 @@ use onecat_ops::{Comm, DeviceMutPtr, DevicePtr, GraphCache, OnecatStream, Sessio
 
 use crate::blocks::should_run_stochastic_draft;
 use crate::{
-    MTP_DRAFT_GRAPH_BASE, MTP_SYNC_GRAPH_BASE, MTP_VERIFY_GRAPH_BASE, MtpRoundInput, spec_graph_key,
+    MTP_DRAFT_GRAPH_BASE, MTP_SAMPLED_DRAFT_GRAPH_BASE, MTP_SYNC_GRAPH_BASE, MTP_VERIFY_GRAPH_BASE,
+    MtpRoundInput, spec_graph_key,
 };
 
 use super::Qwen4MoeRank;
@@ -442,16 +443,21 @@ impl Qwen4MoeRank {
             }
         }
 
-        let use_stochastic = {
+        let sampled = {
             let mtp = self.mtp_ref()?;
             let active_lm = mtp.own_lm_head.as_ref().unwrap_or(&self.lm_head);
             should_run_stochastic_draft(round.materialize_logits, &round.draft_sampling, active_lm)
+                && self.can_sample_draft_dmtp(eff_b)
         };
-        if let Some(ref mut mtp) = self.mtp {
-            mtp.last_draft_dist = None;
+        self.mtp_mut()?.last_draft_dist = None;
+        if sampled {
+            let specs = round
+                .draft_sampling
+                .get(..actual_b)
+                .ok_or_else(|| anyhow::anyhow!("draft_sampling shorter than the batch"))?;
+            self.mtp_mut()?.sampled.upload(specs, stream)?;
         }
-        let use_split_verify = !use_stochastic
-            && use_graph
+        let use_split_verify = use_graph
             && self.shared.use_hc
             && self.shared.ple.as_ref().is_some_and(|p| p.layer_idx == 1)
             && self.shared.layers.len() > 1
@@ -468,20 +474,9 @@ impl Qwen4MoeRank {
         // 2. Draft + Target Verify (zero mid-round host sync when PLE is absent or Split-Verify active!)
         let mut drafts_on_host = false;
         self.spec_timer.mark_start(sess, stream)?;
-        if use_stochastic {
-            self.run_mtp_draft_steps_stochastic_dmtp(
-                sess,
-                comm,
-                actual_b,
-                eff_b,
-                k,
-                round.max_kv_len,
-                dst_stride as i32,
-                &round.draft_sampling,
-                stream,
-            )?;
-            drafts_on_host = true;
-        } else if use_graph {
+        let sampled_key = spec_graph_key(MTP_SAMPLED_DRAFT_GRAPH_BASE, eff_b, k, max_k) | graph_bit;
+        let draft_key = if sampled { sampled_key } else { draft_key };
+        if use_graph && graph_cache.has(draft_key) {
             graph_cache.launch(draft_key, stream)?;
         } else {
             self.run_mtp_draft_steps_dmtp(
@@ -492,6 +487,7 @@ impl Qwen4MoeRank {
                 round.max_kv_len,
                 dst_stride as i32,
                 false,
+                sampled,
                 stream,
             )?;
         }
@@ -509,6 +505,9 @@ impl Qwen4MoeRank {
                     DevicePtr::from_buf(&mtp.d_round_out),
                     copy_stream,
                 )?;
+                if sampled {
+                    mtp.sampled.download(eff_b, k, copy_stream)?;
+                }
             }
             if let (Some(mtp), Some(ple), Some(ple_scratch)) = (
                 self.mtp.as_ref(),
@@ -554,6 +553,9 @@ impl Qwen4MoeRank {
                         DevicePtr::from_buf(&mtp.d_round_out),
                         stream,
                     )?;
+                    if sampled {
+                        mtp.sampled.download(eff_b, k, stream)?;
+                    }
                     ops_mem::stream_sync(stream)?;
                     drafts_on_host = true;
                 }
@@ -653,9 +655,17 @@ impl Qwen4MoeRank {
                     DevicePtr::from_buf(&mtp.d_round_out),
                     stream,
                 )?;
+                if sampled {
+                    mtp.sampled.download(eff_b, k, stream)?;
+                }
                 ops_mem::stream_sync(stream)?;
             }
-            return Ok((mtp.h_round_out[..actual_b * k].to_vec(), Vec::new()));
+            let drafts = mtp.h_round_out[..actual_b * k].to_vec();
+            if sampled {
+                let dist = mtp.sampled.distribution(&drafts, actual_b, eff_b, k);
+                mtp.last_draft_dist = Some(dist);
+            }
+            return Ok((drafts, Vec::new()));
         }
 
         let ver_out_ptr =

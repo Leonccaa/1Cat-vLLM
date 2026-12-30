@@ -3,7 +3,7 @@
 // Tensor-core varlen vision self-attention (`onecat_vision_varlen_sdpa_tc_fp16`): bidirectional, no
 // mask, one attention window per image (`cu_seqlens`), head_dim 64, FP16 in/out, FP32 accumulation
 // and online softmax. Volta kernel (mma.m8n8k4) in vision_attn_tc.cu (lib1cat_sm70.so), Turing kernel
-// (mma.m16n8k8, ldmatrix) in vision_attn_tc_sm75.cu (lib1cat_sm75.so); `vit_ops.cu` keeps the FP32 CUDA-core kernel as the reference.
+// (mma.m16n8k8, ldmatrix) in vision_attn_tc64_sm75.cu and vision_attn_tc_sm75.cu (lib1cat_sm75.so); `vit_ops.cu` keeps the FP32 CUDA-core kernel as the reference.
 #pragma once
 
 #include "onecat/ops_vision.h"

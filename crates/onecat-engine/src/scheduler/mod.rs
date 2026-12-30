@@ -7,12 +7,17 @@
 mod adaptive_spec;
 mod batch;
 mod commit;
+mod decode_interruption;
 mod decode_snapshot;
 mod detokenizer;
+mod dp_admission;
 mod dp_commit;
 pub mod dp_coordinator;
+mod dp_pd;
 pub mod dp_policy;
+mod dp_preemption;
 mod dp_step_builder;
+mod dp_tiering;
 mod lane;
 mod loop_guard;
 mod pd_handoff;
@@ -474,6 +479,8 @@ impl ContinuousScheduler {
             .set_schedule_policy(SchedulePolicy::from(cfg.schedule_policy));
         self.policy
             .set_conservativeness(cfg.schedule_conservativeness);
+        self.policy
+            .set_mixed_load_quanta(cfg.decode_yield_rounds, cfg.prefill_burst_chunks);
         let evict = match cfg.radix_eviction_policy {
             RadixEvictionPolicyKind::StateCost => RadixEvictionPolicy::StateCost,
             RadixEvictionPolicyKind::Lru => RadixEvictionPolicy::Lru,
@@ -484,6 +491,7 @@ impl ContinuousScheduler {
             HybridCheckpointLevelKind::Chunked => HybridCheckpointLevel::Chunked,
         };
         self.short_prompt_chunking = cfg.short_prompt_chunking;
+        self.policy.set_interactive_pp(cfg.interactive_pp);
         self = self
             .with_radix_eviction_policy(evict)
             .with_hybrid_checkpoint_level(level);
@@ -675,6 +683,24 @@ impl ContinuousScheduler {
             .map_or_else(L2StateMetrics::default, L2StateCache::metrics)
     }
 
+    /// Frees slots for the states that the next steps will save, once this step has all of its own.
+    /// The states in them go to the host beside the pass. Without that every new state would find
+    /// all slots taken, and its pass would wait for the copy of another one.
+    pub(super) fn make_state_room_ahead(&mut self) {
+        if self.l2_state_cache.is_none() || self.policy.pp_stages() > 1 {
+            return;
+        }
+        self.sync_state_unit_evictions(true);
+        let own = self.pending_state_l2_demotes.len();
+        if let Some(ref mut hc) = self.hybrid_cache {
+            hc.make_room_ahead(state_slots_ahead(hc.gdn_slot_capacity()));
+        }
+        self.sync_state_unit_evictions(true);
+        for op in &mut self.pending_state_l2_demotes[own..] {
+            op.ahead = true;
+        }
+    }
+
     pub fn take_state_l2_ops(&mut self) -> (Vec<StateL2DemoteOp>, Vec<StateL2PromoteOp>) {
         (
             std::mem::take(&mut self.pending_state_l2_demotes),
@@ -689,7 +715,12 @@ impl ContinuousScheduler {
     ) {
         if !demotes.is_empty() {
             let mut r = Vec::with_capacity(demotes.len() + self.pending_state_l2_demotes.len());
-            r.extend_from_slice(demotes);
+            // The step that takes them now may be the one that writes to their slots.
+            r.extend(
+                demotes
+                    .iter()
+                    .map(|&op| StateL2DemoteOp { ahead: false, ..op }),
+            );
             r.append(&mut self.pending_state_l2_demotes);
             self.pending_state_l2_demotes = r;
         }
@@ -948,7 +979,7 @@ impl ContinuousScheduler {
                 return Err(e);
             }
         };
-        self.sync_hybrid_evictions();
+        self.sync_hybrid_evictions_to(false);
         let evict_ops = self.kv_pool.take_evict_ops();
         let bt = self.kv_pool.block_table(temp_id).unwrap_or(&[]).to_vec();
         Ok((temp_id, gdn_slot, slots, bt, evict_ops))
@@ -1282,7 +1313,9 @@ impl ContinuousScheduler {
             } else if mixed && !self.decoders_fit() {
                 self.policy.clear_prefill_turn();
             }
-            let budget = self.policy.prefill_budget(self.prefill_chunk, mixed);
+            let budget =
+                self.policy
+                    .prefill_budget_for_running(self.prefill_chunk, mixed, &self.running);
             if let Some(step) = self.build_prefill_step(budget) {
                 let produces_output = step.seqs.iter().any(|s| s.produces_output);
                 let active_decoders = self.running.iter().filter(|s| !s.is_prefilling()).count();
@@ -1329,6 +1362,16 @@ impl ContinuousScheduler {
     }
 }
 
+/// Slots for saved states that are kept free, of `capacity`: a pass saves one for every prompt that
+/// it ends, and few pools are so small that they could not spare any.
+fn state_slots_ahead(capacity: usize) -> usize {
+    if capacity < 16 {
+        0
+    } else {
+        (capacity / 8).clamp(2, 8)
+    }
+}
+
 pub(super) fn pack_block_tables(rows: &[Vec<i32>], max_blocks: usize) -> Vec<i32> {
     let mut flat = vec![-1i32; rows.len() * max_blocks];
     for (row, bt) in rows.iter().enumerate() {
@@ -1337,6 +1380,10 @@ pub(super) fn pack_block_tables(rows: &[Vec<i32>], max_blocks: usize) -> Vec<i32
     flat
 }
 
+#[cfg(test)]
+mod dp_coordinator_wave4c_tests;
+#[cfg(test)]
+mod dp_fairness_tests;
 #[cfg(test)]
 mod hardening_tests;
 #[cfg(test)]

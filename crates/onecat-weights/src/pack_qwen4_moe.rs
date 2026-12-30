@@ -12,10 +12,11 @@ use anyhow::{Result, bail};
 use crate::pack_ops::rescale_fp8_e4m3_inplace;
 use crate::pack_qwen4::pack_qwen4_moe_3d::{
     prepare_dense_mlp_only, prepare_packed3d_dense, prepare_packed3d_fp8, prepare_packed3d_nvfp4,
-    prepare_per_expert_dense,
+    prepare_per_expert_dense, unpack_awq4_raw_store,
 };
 pub(crate) use crate::pack_qwen4::pack_qwen4_moe_write::write_moe_payload_for_rank;
 use crate::pack_qwen4_aux::{append_col_split_tp, row_slice_bytes};
+use crate::pack_wna16::{PreparedWna16, concat_wna16};
 use crate::st_reader::RawSafetensorsStore;
 use crate::stream_writer::bytes_to_f32_raw;
 
@@ -25,6 +26,7 @@ pub(crate) enum Qwen4MoeSourceFmt {
     PerExpertFp8,
     PerExpertNvfp4Ct,
     PerExpertNvfp4Modelopt,
+    PerExpertWna16Awq,
     PerExpertDense,
     Packed3dDense,
     Packed3dFp8,
@@ -38,6 +40,10 @@ pub(crate) fn detect_moe_source_fmt(
     mlp_prefix: &str,
 ) -> Qwen4MoeSourceFmt {
     let e0 = format!("{mlp_prefix}.experts.0");
+    if store.has(&format!("{e0}.gate_proj.qweight")) && store.has(&format!("{e0}.gate_proj.scales"))
+    {
+        return Qwen4MoeSourceFmt::PerExpertWna16Awq;
+    }
     if store.has(&format!("{e0}.gate_proj.weight_packed"))
         && store.has(&format!("{e0}.gate_proj.weight_scale"))
     {
@@ -115,6 +121,32 @@ pub(crate) struct Nvfp4MoeChunk {
     pub(crate) w2_g: Vec<f32>,
 }
 
+#[derive(Clone, Copy)]
+pub(crate) struct Wna16MoeDims {
+    pub(crate) num_experts: usize,
+    pub(crate) tp: usize,
+    pub(crate) hidden_size: usize,
+    pub(crate) inter_local: usize,
+    pub(crate) ng13: usize,
+    pub(crate) ng2: usize,
+    pub(crate) has_zp: bool,
+    pub(crate) use_qpn: bool,
+    pub(crate) layout: &'static str,
+    pub(crate) w13_qw_nbytes: u64,
+    pub(crate) w13_sc_nbytes: u64,
+    pub(crate) w2_qw_nbytes: u64,
+    pub(crate) w2_sc_nbytes: u64,
+}
+
+pub(crate) struct Wna16MoeChunk {
+    pub(crate) w13_qw: Vec<Vec<u8>>,
+    pub(crate) w13_sc: Vec<Vec<u8>>,
+    pub(crate) w13_qz: Option<Vec<Vec<u8>>>,
+    pub(crate) w2_qw: Vec<Vec<u8>>,
+    pub(crate) w2_sc: Vec<Vec<u8>>,
+    pub(crate) w2_qz: Option<Vec<Vec<u8>>>,
+}
+
 pub(crate) struct DenseMoeData {
     pub(crate) num_experts: usize,
     pub(crate) hidden_size: usize,
@@ -134,6 +166,11 @@ pub(crate) enum PreparedMoePayload {
         canon_prefix: String,
         dims: Nvfp4MoeDims,
         chunks: Vec<Nvfp4MoeChunk>,
+    },
+    Wna16 {
+        canon_prefix: String,
+        dims: Wna16MoeDims,
+        chunks: Vec<Wna16MoeChunk>,
     },
     DenseExperts {
         canon_prefix: String,
@@ -382,6 +419,67 @@ fn prepare_nvfp4_chunk(
     })
 }
 
+fn prepare_wna16_chunk(
+    store: &RawSafetensorsStore,
+    base: &str,
+    e_start: usize,
+    e_end: usize,
+    d: Wna16MoeDims,
+) -> Result<Wna16MoeChunk> {
+    let count = e_end - e_start;
+    let w13_qw_cap = count * 2 * d.inter_local * (d.hidden_size / 2);
+    let w13_sc_cap = count * 2 * d.inter_local * d.ng13 * 2;
+    let w2_qw_cap = count * d.hidden_size * (d.inter_local / 2);
+    let w2_sc_cap = count * d.hidden_size * d.ng2 * 2;
+    let mut w13_qw: Vec<Vec<u8>> = (0..d.tp).map(|_| Vec::with_capacity(w13_qw_cap)).collect();
+    let mut w13_sc: Vec<Vec<u8>> = (0..d.tp).map(|_| Vec::with_capacity(w13_sc_cap)).collect();
+    let mut w13_qz: Option<Vec<Vec<u8>>> = d
+        .has_zp
+        .then(|| (0..d.tp).map(|_| Vec::with_capacity(w13_sc_cap)).collect());
+    let mut w2_qw: Vec<Vec<u8>> = (0..d.tp).map(|_| Vec::with_capacity(w2_qw_cap)).collect();
+    let mut w2_sc: Vec<Vec<u8>> = (0..d.tp).map(|_| Vec::with_capacity(w2_sc_cap)).collect();
+    let mut w2_qz: Option<Vec<Vec<u8>>> = d
+        .has_zp
+        .then(|| (0..d.tp).map(|_| Vec::with_capacity(w2_sc_cap)).collect());
+
+    for e in e_start..e_end {
+        let g = unpack_awq4_raw_store(store, &format!("{base}.{e}.gate_proj"))?;
+        let u = unpack_awq4_raw_store(store, &format!("{base}.{e}.up_proj"))?;
+        let dn = unpack_awq4_raw_store(store, &format!("{base}.{e}.down_proj"))?;
+        for r in 0..d.tp {
+            let row0 = r * d.inter_local;
+            let w13_r = concat_wna16(&[
+                &g.slice_rows(row0, d.inter_local)?,
+                &u.slice_rows(row0, d.inter_local)?,
+            ])?;
+            let w2_r = dn
+                .slice_cols(row0, d.inter_local)?
+                .ok_or_else(|| anyhow::anyhow!("unaligned WNA16 MoE W2 col slice"))?;
+            let p13 = PreparedWna16::build(&w13_r, d.use_qpn)?;
+            let p2 = PreparedWna16::build(&w2_r, d.use_qpn)?;
+            w13_qw[r].extend_from_slice(&p13.qw);
+            w13_sc[r].extend_from_slice(&p13.sc);
+            if let (Some(dst), Some(src)) = (w13_qz.as_mut(), p13.qz.as_ref()) {
+                dst[r].extend_from_slice(src);
+            }
+            w2_qw[r].extend_from_slice(&p2.qw);
+            w2_sc[r].extend_from_slice(&p2.sc);
+            if let (Some(dst), Some(src)) = (w2_qz.as_mut(), p2.qz.as_ref()) {
+                dst[r].extend_from_slice(src);
+            }
+        }
+    }
+
+    Ok(Wna16MoeChunk {
+        w13_qw,
+        w13_sc,
+        w13_qz,
+        w2_qw,
+        w2_sc,
+        w2_qz,
+    })
+}
+
 /// Prepares one MoE (or Dense MLP) layer under `src_mlp_prefix` into canonical `canon_mlp_prefix`.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn prepare_moe_or_dense_mlp(
@@ -491,6 +589,69 @@ pub(crate) fn prepare_moe_or_dense_mlp(
                 Ok(out)
             })?;
             Ok(PreparedMoePayload::Nvfp4 {
+                canon_prefix: canon_mlp_prefix.to_string(),
+                dims,
+                chunks,
+            })
+        }
+        Qwen4MoeSourceFmt::PerExpertWna16Awq => {
+            let g0 = unpack_awq4_raw_store(store, &format!("{base}.0.gate_proj"))?;
+            let d0 = unpack_awq4_raw_store(store, &format!("{base}.0.down_proj"))?;
+            let gs13 = g0.eff_group_size();
+            let gs2 = if d0.group_size <= 0 {
+                inter_local
+            } else {
+                d0.group_size as usize
+            };
+            if !inter_local.is_multiple_of(2) || !inter_local.is_multiple_of(gs2) {
+                bail!(
+                    "WNA16 MoE inter_local={inter_local} not aligned to group_size={gs2} at tp={tp}"
+                );
+            }
+            let use_qpn = hidden_size.is_multiple_of(8)
+                && gs13.is_multiple_of(8)
+                && inter_local.is_multiple_of(8)
+                && gs2.is_multiple_of(8);
+            let ng13 = hidden_size / gs13;
+            let ng2 = inter_local / gs2;
+            let dims = Wna16MoeDims {
+                num_experts,
+                tp,
+                hidden_size,
+                inter_local,
+                ng13,
+                ng2,
+                has_zp: g0.qzeros.is_some(),
+                use_qpn,
+                layout: if use_qpn { "awq_qpn" } else { "row_major" },
+                w13_qw_nbytes: (num_experts * 2 * inter_local * (hidden_size / 2)) as u64,
+                w13_sc_nbytes: (num_experts * 2 * inter_local * ng13 * 2) as u64,
+                w2_qw_nbytes: (num_experts * hidden_size * (inter_local / 2)) as u64,
+                w2_sc_nbytes: (num_experts * hidden_size * ng2 * 2) as u64,
+            };
+            let n_chunks = expert_threads.min(num_experts.max(1));
+            let chunk_size = num_experts.div_ceil(n_chunks);
+            let chunks = std::thread::scope(|s| -> Result<Vec<Wna16MoeChunk>> {
+                let base_r = base.as_str();
+                let mut handles = Vec::with_capacity(n_chunks);
+                let mut start = 0usize;
+                while start < num_experts {
+                    let end = (start + chunk_size).min(num_experts);
+                    handles.push(
+                        s.spawn(move || prepare_wna16_chunk(store, base_r, start, end, dims)),
+                    );
+                    start = end;
+                }
+                let mut out = Vec::with_capacity(handles.len());
+                for h in handles {
+                    out.push(
+                        h.join()
+                            .map_err(|_| anyhow::anyhow!("WNA16 MoE worker panicked"))??,
+                    );
+                }
+                Ok(out)
+            })?;
+            Ok(PreparedMoePayload::Wna16 {
                 canon_prefix: canon_mlp_prefix.to_string(),
                 dims,
                 chunks,

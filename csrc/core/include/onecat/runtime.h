@@ -13,7 +13,12 @@ extern "C" {
 
 // ---- Hardware Probe ----
 OnecatStatus onecat_device_count(int32_t* out_count);
+// Static properties of a card. Never creates a CUDA context, so it is safe to call for cards
+// this process does not use.
 OnecatStatus onecat_device_query(int32_t device_id, OnecatDeviceInfo* out_info);
+// Free VRAM of a card right now. Creates the primary context of `device_id` in this process
+// (cudaMemGetInfo needs it): call it only for cards the process runs on.
+OnecatStatus onecat_device_free_vram(int32_t device_id, uint64_t* out_free_bytes);
 
 // ---- Device Session (owns cuBLAS/cuBLASLt handles & primary streams) ----
 OnecatStatus onecat_session_create(int32_t device_id, OnecatSession* out_sess);
@@ -46,6 +51,24 @@ OnecatStatus onecat_event_elapsed_us(OnecatEvent start, OnecatEvent end,
 OnecatStatus onecat_vram_alloc(OnecatSession sess, size_t nbytes,
                                void** out_ptr);
 void onecat_vram_free(OnecatSession sess, void* ptr);
+
+// Device memory in physical pieces, readable and writable by every peer GPU, freed with onecat_vram_free. A new
+// piece begins at each of the ascending offsets `cuts` (multiples of 2 MiB): only whole pieces can be released or
+// shared, and each costs load time. ONECAT_ERR_UNSUPPORTED without the CUDA virtual memory API.
+OnecatStatus onecat_vram_alloc_paged(OnecatSession sess, size_t nbytes,
+                                     const size_t* cuts, int32_t num_cuts,
+                                     void** out_ptr);
+// Frees the pieces that lie wholly in [ptr, ptr + nbytes) of paged memory; other memory is left alone. The range
+// must not be read or written again.
+OnecatStatus onecat_vram_release_pages(void* ptr, size_t nbytes,
+                                       size_t* out_released);
+// bases[world]: paged memory of every rank, with the same content in [offset, offset + nbytes). Of the pieces
+// wholly inside, `rank` keeps every world-th and maps the others' in place of its own (a remainder below `world`
+// pieces stays with all of them). Each rank calls this once, after all of them finished writing the content; the
+// range is read-only from then on. Does nothing when some rank's memory is not paged, or cut in another way there.
+OnecatStatus onecat_vram_share_pages(void* const* bases, int32_t world,
+                                     int32_t rank, size_t offset, size_t nbytes,
+                                     size_t* out_released);
 
 OnecatStatus onecat_memcpy_h2d_async(void* dst_dev, const void* src_host,
                                      size_t nbytes, OnecatStream stream);

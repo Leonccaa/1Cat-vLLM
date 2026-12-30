@@ -7,10 +7,12 @@ use std::ffi::c_void;
 use anyhow::{Result, bail};
 use onecat_sys::ffi::{
     OnecatDequantNvfp4Desc, OnecatDequantWna16Desc, OnecatGemmFp8Desc, OnecatGemmFp16Desc,
-    OnecatGemmFp16HmmaDesc, OnecatGemmFp16M8PackedDesc, OnecatGemmFp16MultiDesc,
-    OnecatGemmGgufDesc, OnecatGemmInt8Qpn8Desc, OnecatGemmNvfp4Desc, OnecatGemmWna16Desc,
-    OnecatGgmlType, OnecatNvfp4DirectPushDesc, OnecatNvfp4QkvzBaDesc, OnecatNvfp4Qpn2ExDesc,
-    OnecatNvfp4Qpn2Split4Desc, OnecatStream,
+    OnecatGemmFp16HeadBatchedDesc, OnecatGemmFp16HmmaDesc, OnecatGemmFp16M8PackedDesc,
+    OnecatGemmFp16MultiDesc, OnecatGemmFp16RowsDesc, OnecatGemmFp16StackDesc,
+    OnecatGemmFp16StridedBatchedDesc, OnecatGemmGgufDesc, OnecatGemmInt8Qpn8Desc,
+    OnecatGemmNvfp4Desc, OnecatGemmWna16Desc, OnecatGgmlType, OnecatNvfp4DirectPushDesc,
+    OnecatNvfp4QkvzBaDesc, OnecatNvfp4Qpn2ExDesc, OnecatNvfp4Qpn2Split4Desc, OnecatStatus,
+    OnecatStream,
 };
 use onecat_sys::{Comm, Session, check, ffi};
 
@@ -18,7 +20,9 @@ use crate::mem::{DeviceMutPtr, DevicePtr};
 
 pub use crate::lm_head::*;
 pub use crate::tensor::*;
-pub use onecat_sys::ffi::{OnecatDenseLinearExDesc, OnecatGemmBf16Desc, OnecatLoraBgmvDesc};
+pub use onecat_sys::ffi::{
+    OnecatDenseLinearExDesc, OnecatGemmBf16Desc, OnecatGemmFp8Qpn8StridedDpDesc, OnecatLoraBgmvDesc,
+};
 
 /// Typed parameter bundle for WNA16 QPN repacking.
 #[derive(Debug, Copy, Clone)]
@@ -56,9 +60,42 @@ pub fn load_gemm_code(sess: &Session, stream: OnecatStream) -> Result<()> {
 }
 
 #[inline]
+pub fn gemm_fp16_head_batched(
+    sess: &Session,
+    desc: &OnecatGemmFp16HeadBatchedDesc,
+    stream: OnecatStream,
+) -> Result<()> {
+    check(unsafe { ffi::onecat_gemm_fp16_head_batched(sess.raw(), desc, stream) })?;
+    Ok(())
+}
+
+#[inline]
 pub fn gemm_nvfp4(sess: &Session, desc: &OnecatGemmNvfp4Desc, stream: OnecatStream) -> Result<()> {
     check(unsafe { ffi::onecat_gemm_nvfp4(sess.raw(), desc, stream) })?;
     Ok(())
+}
+
+/// Workspace FP16 weight-cache mode for [`gemm_nvfp4_cached`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(i32)]
+pub enum Nvfp4CacheMode {
+    Normal = 0,
+    Write = 1,
+    Reuse = 2,
+}
+
+#[inline]
+pub fn gemm_nvfp4_cached(
+    sess: &Session,
+    desc: &OnecatGemmNvfp4Desc,
+    mode: Nvfp4CacheMode,
+    stream: OnecatStream,
+) -> Result<usize> {
+    let mut kept_bytes = 0usize;
+    check(unsafe {
+        ffi::onecat_gemm_nvfp4_cached(sess.raw(), desc, mode as i32, &mut kept_bytes, stream)
+    })?;
+    Ok(kept_bytes)
 }
 
 #[inline]
@@ -514,6 +551,19 @@ pub fn gemm_fp16_multi5_sm70(desc: &OnecatGemmFp16MultiDesc, stream: OnecatStrea
     Ok(())
 }
 
+/// Up to five FP16 weights that read the same input, in one launch, for the 17 to 256 rows of a
+/// pass that checks drafts. Returns `false`, having done nothing, for a shape or a backend it is
+/// not made for.
+#[inline]
+pub fn gemm_fp16_stack(desc: &OnecatGemmFp16StackDesc, stream: OnecatStream) -> Result<bool> {
+    let status = unsafe { ffi::onecat_gemm_fp16_stack(desc, stream) };
+    if status == OnecatStatus::ONECAT_ERR_UNSUPPORTED {
+        return Ok(false);
+    }
+    check(status)?;
+    Ok(true)
+}
+
 #[inline]
 pub fn fp16_pack_m8_concat(
     srcs: &[DevicePtr],
@@ -547,6 +597,24 @@ pub fn fp16_pack_m8_concat(
 #[inline]
 pub fn gemm_fp16_m8_packed(desc: &OnecatGemmFp16M8PackedDesc, stream: OnecatStream) -> Result<()> {
     check(unsafe { ffi::onecat_gemm_fp16_m8_packed(desc, stream) })?;
+    Ok(())
+}
+
+/// Whether the loaded backend has the kernel of [`gemm_fp16_rows`] (written for SM70). A product of no
+/// rows is done at once where it is there; the other backends refuse whatever they are asked.
+pub fn has_gemm_fp16_rows() -> bool {
+    static HAS: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *HAS.get_or_init(|| {
+        let nothing = OnecatGemmFp16RowsDesc::default();
+        let status = unsafe { ffi::onecat_gemm_fp16_rows(&nothing, OnecatStream::null()) };
+        status == OnecatStatus::ONECAT_OK
+    })
+}
+
+/// Exact FP16 GEMM for 1 to 32 tokens over row-major weights (no packed copy).
+#[inline]
+pub fn gemm_fp16_rows(desc: &OnecatGemmFp16RowsDesc, stream: OnecatStream) -> Result<()> {
+    check(unsafe { ffi::onecat_gemm_fp16_rows(desc, stream) })?;
     Ok(())
 }
 
@@ -627,5 +695,25 @@ pub fn int4_qpn4_quant_pack_fp16(
 #[inline]
 pub fn lora_bgmv_add_fp16(desc: &OnecatLoraBgmvDesc, stream: OnecatStream) -> Result<()> {
     check(unsafe { ffi::onecat_lora_bgmv_add_fp16(desc, stream) })?;
+    Ok(())
+}
+
+#[inline]
+pub fn gemm_fp16_strided_batched(
+    sess: &Session,
+    desc: &OnecatGemmFp16StridedBatchedDesc,
+    stream: OnecatStream,
+) -> Result<()> {
+    check(unsafe { ffi::onecat_gemm_fp16_strided_batched(sess.raw(), desc, stream) })?;
+    Ok(())
+}
+
+#[inline]
+pub fn gemm_fp8_qpn8_strided_dp(
+    comm: &Comm,
+    desc: &OnecatGemmFp8Qpn8StridedDpDesc,
+    stream: OnecatStream,
+) -> Result<()> {
+    check(unsafe { ffi::onecat_gemm_fp8_qpn8_strided_dp(comm.raw(), desc, stream) })?;
     Ok(())
 }

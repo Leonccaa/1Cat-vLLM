@@ -8,11 +8,12 @@ use std::ptr;
 use anyhow::Result;
 use onecat_ops::comm as ops_comm;
 use onecat_ops::linear as ops_linear;
+use onecat_ops::mem as ops_mem;
 use onecat_ops::mla as ops_mla;
 use onecat_ops::{
-    Comm, DeviceMutPtr, DevicePtr, OnecatDtype, OnecatGemmFp16Desc, OnecatMlaDcpCombineDesc,
-    OnecatMlaDcpInt8AttnDesc, OnecatMlaIndexInt8Desc, OnecatMlaTopkLocalDesc,
-    OnecatMlaTopkMergeDesc, OnecatRopeTailDesc, OnecatStream, Session,
+    Comm, DeviceBuffer, DeviceMutPtr, DevicePtr, OnecatDtype, OnecatGemmFp16Desc,
+    OnecatMlaDcpCombineDesc, OnecatMlaDcpInt8AttnDesc, OnecatMlaIndexInt8Desc,
+    OnecatMlaTopkLocalDesc, OnecatMlaTopkMergeDesc, OnecatRopeTailDesc, OnecatStream, Session,
 };
 
 use crate::blocks::require_comm;
@@ -25,6 +26,17 @@ use super::types::{
 };
 
 impl DeepseekV41Rank {
+    fn fork_shared(
+        &self,
+        stream: OnecatStream,
+        f: impl FnOnce(OnecatStream) -> Result<()>,
+    ) -> Result<()> {
+        ops_mem::event_record(&self.ev_shared_start, stream)?;
+        ops_mem::stream_wait_event(self.shared_stream.raw(), &self.ev_shared_start)?;
+        f(self.shared_stream.raw())?;
+        ops_mem::event_record(&self.ev_shared_done, self.shared_stream.raw())
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub(super) fn run_mla_indexer_dcp(
         &self,
@@ -52,15 +64,12 @@ impl DeepseekV41Rank {
             && (1..=64).contains(&num_tokens);
 
         if !idx_q_precomputed {
-            linear_forward_fast(
-                &idx.wq_b,
-                sess,
+            let (q_in, q_out) = (
                 DevicePtr::from_buf(&self.d_q_latent),
                 DeviceMutPtr::from_buf(&self.d_idx_q),
-                num_tokens,
-                ws_ptr,
-                ws_bytes,
-                stream,
+            );
+            linear_forward_fast(
+                &idx.wq_b, sess, q_in, q_out, num_tokens, ws_ptr, ws_bytes, stream,
             )?;
         }
         if !use_ll_idx {
@@ -86,9 +95,7 @@ impl DeepseekV41Rank {
         let max_pages_cap = max_blocks_per_seq * page_size_comp;
         let max_comp_len = ((max_kv_len + ratio - 1) / ratio).min(max_pages_cap).max(1);
 
-        // Enable Layer-20 candidate-block pruning (`2048 x 8 = 16,384` keys) whenever compressed
-        // KV exceeds 16K so Layers 24/28/32/36 avoid O(N^2) Mode-A score writes & top-k scans on
-        // 32K..1M prefill and decode. Depends solely on `max_comp_len` for Stage 2/3 lockstep.
+        // Enable Layer-20 candidate-block pruning (`2048 x 8 = 16,384` keys) when compressed KV > 16K.
         let cand_prune_active = max_comp_len > 16_384;
         let use_cand_prune = cand_prune_active && dsv41_uses_cand_pruning(layer.global_id);
         let is_cand_source = cand_prune_active && layer.global_id == DSV41_CAND_SOURCE_LAYER;
@@ -103,80 +110,80 @@ impl DeepseekV41Rank {
                 .min(self.idx_score_stride)
         } else {
             let mc = max_comp_len as usize;
+            // `1/dcp + 12.5% + 2048` skew headroom (+50% over uniform DCP=4 parity).
             let est = if mc <= 16_384 {
                 mc
             } else {
-                // Allow up to `1/dcp + 25% + 2048` skew headroom (50% + 2048 at DCP=4) so
-                // RadixCache block fragmentation never truncates the newest compressed KV blocks.
-                ((mc / dcp) + (mc / 4) + 2048).min(mc)
+                ((mc / dcp) + (mc / 8) + 2048).min(mc)
             };
             est.next_multiple_of(64).min(self.idx_score_stride)
         };
 
-        let score_buf_elems = self.d_idx_scores.len() / 2;
-        let max_rows_by_scores = score_buf_elems
+        let max_rows_by_scores = (self.d_idx_scores.len() / 2)
             .checked_div(active_score_stride)
             .unwrap_or(1)
             .max(1);
         let default_chunk = self.idx_score_chunk_rows.min(max_rows_by_scores).max(1);
         let total = num_tokens as usize;
 
-        // On large prefill (M > idx_score_chunk_rows), borrow idle `self.d_workspace` (~292 MiB)
-        // to expand indexer chunks from 240 -> 1024..4096 rows (cutting AllGather launches & K
-        // reloads by 4.5x-18x with ZERO extra VRAM; decode/verify graphs keep `self.d_idx_*`).
-        // Emit 8-token `blk_max` for ALL Mode-A layers (`L2/L8/L14` on Stage 0 + `L20` on Stage 1)
-        // whenever `active_score_stride >= 8192` so every long-context Mode-A layer hits our
-        // 3x-6x faster bit-exact `blk_max`-pruned Top-512 kernel!
-        let use_pruned_topk = !use_cand_prune
+        // Overlay idle `d_workspace` (~275 MiB) & `d_idx_scores` (>= 64 MiB) on large prefill.
+        let emit_blk_max = !use_cand_prune
             && (is_cand_source
-                || (active_score_stride >= 8_192
+                || (total <= 80
+                    && active_score_stride >= 8_192
                     && active_score_stride.is_multiple_of(8)
                     && active_score_stride / 8 <= 65_536
                     && !self.d_idx_blk_max.is_empty()));
-        let emit_blk_max = use_pruned_topk;
         let align256 = |x: usize| (x + 255) & !255;
-        let idx_q_row = (self.local_idx_heads as usize) * (self.idx_dim as usize) * 2;
-        let idx_qw_row = idx_q_row + (self.local_idx_heads as usize) * 4;
-        let q_ag_row = if dcp > 1 { dcp * idx_q_row } else { 0 };
-        let w_ag_row = if dcp > 1 {
-            dcp * (self.local_idx_heads as usize) * 4
+        let lh = self.local_idx_heads as usize;
+        let idx_q_row = lh * (self.idx_dim as usize) * 2;
+        let idx_qw_row = idx_q_row + lh * 4;
+        let (q_ag_row, w_ag_row) = if dcp > 1 {
+            (dcp * idx_q_row, dcp * lh * 4)
         } else {
-            0
+            (0, 0)
         };
         let scores_row = active_score_stride * 2;
-        let blk_max_row = if emit_blk_max {
-            (active_score_stride / 8).max(1) * 2
-        } else {
-            0
-        };
-        let pair_k = if is_cand_source && !use_cand_prune {
-            (self.idx_topk as usize).max(DSV41_CAND_TOPK_BLOCKS as usize)
-        } else {
-            self.idx_topk as usize
-        };
-        let pairs_loc_row = if dcp > 1 { pair_k * 8 } else { 0 };
-        let pairs_ag_row = if dcp > 1 { dcp * pair_k * 8 } else { 0 };
-        let row_ws_bytes =
-            q_ag_row + w_ag_row + scores_row + blk_max_row + pairs_loc_row + pairs_ag_row;
-        let ws_cap_rows = if total > self.idx_score_chunk_rows && row_ws_bytes > 0 {
-            let max_cap = if is_cand_source && !use_cand_prune && dcp > 1 {
-                1024
+        let bm_cols = (active_score_stride / 8).max(1);
+        let blk_max_row = if emit_blk_max { bm_cols * 2 } else { 0 };
+        let tok_pl_row = usize::from(dcp > 1) * (self.idx_topk as usize) * 8;
+        let tok_pa_row = dcp * tok_pl_row;
+        let cand_active = is_cand_source && !use_cand_prune;
+        let cand_pl_row =
+            usize::from(cand_active && dcp > 1) * (DSV41_CAND_TOPK_BLOCKS as usize) * 8;
+        let cand_pa_row = dcp * cand_pl_row;
+        let (aux_len, ws_len) = (self.d_idx_scores.len(), self.d_workspace.len());
+        let ws_p12_row = blk_max_row + scores_row.max(tok_pa_row);
+        let ws_cap_rows = if total > self.idx_score_chunk_rows && ws_p12_row > 0 {
+            let c_p12 = ws_len.saturating_sub(256) / ws_p12_row;
+            let c_p3 = ws_len.checked_div(cand_pa_row).unwrap_or(usize::MAX);
+            let c_qw = aux_len
+                .saturating_sub(256)
+                .checked_div(q_ag_row + w_ag_row)
+                .unwrap_or(usize::MAX);
+            let c_pl = aux_len
+                .checked_div(tok_pl_row.max(cand_pl_row))
+                .unwrap_or(usize::MAX);
+            let raw_cap = c_p12.min(c_p3).min(c_qw).min(c_pl).min(total.min(4096));
+            if raw_cap > default_chunk && raw_cap < total {
+                let n_chunks = total.div_ceil(raw_cap);
+                total.div_ceil(n_chunks).next_multiple_of(8).min(raw_cap)
             } else {
-                total
-            };
-            (self.d_workspace.len().saturating_sub(2048) / row_ws_bytes).min(max_cap)
+                raw_cap
+            }
         } else {
             0
         };
         let (chunk, ws_layout) = if ws_cap_rows > default_chunk {
-            let o_q = 0usize;
-            let o_w = align256(o_q + ws_cap_rows * q_ag_row);
-            let o_sc = align256(o_w + ws_cap_rows * w_ag_row);
-            let o_bm = align256(o_sc + ws_cap_rows * scores_row);
-            let o_pl = align256(o_bm + ws_cap_rows * blk_max_row);
-            let o_pa = align256(o_pl + ws_cap_rows * pairs_loc_row);
-            if o_pa + ws_cap_rows * pairs_ag_row <= self.d_workspace.len() {
-                (ws_cap_rows, Some((o_q, o_w, o_sc, o_bm, o_pl, o_pa)))
+            let o_w = align256(ws_cap_rows * q_ag_row);
+            let o_sc = align256(ws_cap_rows * blk_max_row);
+            let aux_need = (o_w + ws_cap_rows * w_ag_row)
+                .max(ws_cap_rows * tok_pl_row)
+                .max(ws_cap_rows * cand_pl_row);
+            let ws_need =
+                (o_sc + ws_cap_rows * scores_row.max(tok_pa_row)).max(ws_cap_rows * cand_pa_row);
+            if aux_need <= aux_len && ws_need <= ws_len {
+                (ws_cap_rows, Some((o_w, o_sc)))
             } else {
                 (default_chunk, None)
             }
@@ -219,14 +226,8 @@ impl DeepseekV41Rank {
 
         let (owned_lb_ptr, owned_cnt_ptr, owned_lb_mut, owned_cnt_mut, max_owned, num_cand) =
             if use_cand_prune {
-                (
-                    ptr::null(),
-                    ptr::null(),
-                    ptr::null_mut(),
-                    ptr::null_mut(),
-                    0,
-                    DSV41_CAND_TOPK_BLOCKS,
-                )
+                let (np, nm) = (ptr::null(), ptr::null_mut());
+                (np, np, nm, nm, 0, DSV41_CAND_TOPK_BLOCKS)
             } else {
                 (
                     DevicePtr::from_buf(&self.d_idx_owned_lb).as_typed_ptr::<i32>(),
@@ -238,6 +239,7 @@ impl DeepseekV41Rank {
                 )
             };
         let mut row_start = 0usize;
+        let mut pending_cand_merge = false;
         while row_start < total {
             let rows = (total - row_start).min(chunk);
             let q_ptr = DevicePtr::from_buf_offset(&self.d_idx_q, row_start * idx_q_row);
@@ -261,19 +263,25 @@ impl DeepseekV41Rank {
                 ptr::null()
             };
 
-            let ws_pair = |off: Option<usize>, fb: &onecat_ops::DeviceBuffer| match off {
+            let bp = |off: Option<usize>, ov: &DeviceBuffer, fb: &DeviceBuffer| match off {
                 Some(o) => (
-                    DeviceMutPtr::from_buf_offset(&self.d_workspace, o),
-                    DevicePtr::from_buf_offset(&self.d_workspace, o),
+                    DeviceMutPtr::from_buf_offset(ov, o),
+                    DevicePtr::from_buf_offset(ov, o),
                 ),
                 None => (DeviceMutPtr::from_buf(fb), DevicePtr::from_buf(fb)),
             };
-            let (q_ag_dst, q_ag_src) = ws_pair(ws_layout.map(|l| l.0), &self.d_idx_q_ag);
-            let (w_ag_dst, w_ag_src) = ws_pair(ws_layout.map(|l| l.1), &self.d_idx_w_ag);
-            let (sc_dst, sc_src) = ws_pair(ws_layout.map(|l| l.2), &self.d_idx_scores);
-            let (bm_dst, bm_src) = ws_pair(ws_layout.map(|l| l.3), &self.d_idx_blk_max);
-            let (pl_dst, pl_src) = ws_pair(ws_layout.map(|l| l.4), &self.d_idx_pairs_local);
-            let (pa_dst, pa_src) = ws_pair(ws_layout.map(|l| l.5), &self.d_idx_pairs_ag);
+            let buf_rw = |b: &DeviceBuffer, o: usize| {
+                (
+                    DeviceMutPtr::from_buf_offset(b, o),
+                    DevicePtr::from_buf_offset(b, o),
+                )
+            };
+            let (aux, ws) = (&self.d_idx_scores, &self.d_workspace);
+            let (q_ag_dst, q_ag_src) = bp(ws_layout.map(|_| 0), aux, &self.d_idx_q_ag);
+            let (w_ag_dst, w_ag_src) = bp(ws_layout.map(|l| l.0), aux, &self.d_idx_w_ag);
+            let (sc_dst, sc_src) = bp(ws_layout.map(|l| l.1), ws, &self.d_idx_scores);
+            let (bm_dst, bm_src) = bp(ws_layout.map(|_| 0), ws, &self.d_idx_blk_max);
+            let (pl_dst, pl_src) = bp(ws_layout.map(|_| 0), aux, &self.d_idx_pairs_local);
 
             let (q_for_score, w_for_score, q_is_ag) = if dcp > 1 {
                 let tp_comm = require_comm(dcp_comm, "DCP MLA indexer Q/W all_gather")?;
@@ -330,6 +338,12 @@ impl DeepseekV41Rank {
             } else {
                 (q_ptr, w_ptr, 0i32)
             };
+            if pending_cand_merge {
+                // Prior chunk's `merge(CandBlocks)` ran on `shared_stream` behind `Q+W AllGather`
+                // (`aux`); join before `idx_p16` overwrites `d_workspace`.
+                ops_mem::stream_wait_event(stream, &self.ev_shared_done)?;
+                pending_cand_merge = false;
+            }
             let reuse_owned = !use_cand_prune && (*mode_a_compacted || row_start > 0);
             let q_layout_flags = q_is_ag | if reuse_owned { 0x10 } else { 0 };
 
@@ -376,14 +390,15 @@ impl DeepseekV41Rank {
                 *mode_a_compacted = true;
             }
 
-            let dcp_gather_merge =
-                |topk: i32, out_i32: DeviceMutPtr, sort_asc: i32| -> Result<()> {
+            let dcp_ag_pairs =
+                |topk: i32, src: DevicePtr, pa_off: Option<usize>| -> Result<DevicePtr> {
                     let tp_comm = require_comm(dcp_comm, "DCP MLA indexer topk pairs all_gather")?;
+                    let (pa_dst, pa_src) = bp(pa_off, ws, &self.d_idx_pairs_ag);
                     let pair_cnt = rows * (topk as usize);
                     if has_ll_dcp && pair_cnt <= 245_760 && (pair_cnt & 1) == 0 {
                         ops_mla::attn_mla_dcp_ll_all_gather_u64(
                             tp_comm,
-                            pl_src,
+                            src,
                             pa_dst,
                             pair_cnt as i32,
                             stream,
@@ -391,27 +406,59 @@ impl DeepseekV41Rank {
                     } else {
                         ops_comm::all_gather(
                             tp_comm,
-                            pl_src,
+                            src,
                             pa_dst,
                             pair_cnt * 8,
                             OnecatDtype::ONECAT_DTYPE_UINT8,
                             stream,
                         )?;
                     }
-                    ops_mla::attn_mla_index_topk_merge(
-                        &OnecatMlaTopkMergeDesc {
-                            gathered_pairs_u64: pa_src.as_typed_ptr::<u64>(),
-                            out_topk_i32: out_i32.as_typed_mut_ptr::<i32>(),
-                            num_rows: rows as i32,
-                            dcp_size: dcp as i32,
-                            topk,
-                            sort_ascending: sort_asc,
-                        },
-                        stream,
-                    )
+                    Ok(pa_src)
                 };
+            let run_merge = |topk: i32,
+                             pa_src: DevicePtr,
+                             out: DeviceMutPtr,
+                             sort: i32,
+                             m_stream: OnecatStream|
+             -> Result<()> {
+                ops_mla::attn_mla_index_topk_merge(
+                    &OnecatMlaTopkMergeDesc {
+                        gathered_pairs_u64: pa_src.as_typed_ptr::<u64>(),
+                        out_topk_i32: out.as_typed_mut_ptr::<i32>(),
+                        num_rows: rows as i32,
+                        dcp_size: dcp as i32,
+                        topk,
+                        sort_ascending: sort,
+                    },
+                    m_stream,
+                )
+            };
 
-            // Token Top-512 selection (local radix + NVLink LL AllGather + exact merge when DCP > 1).
+            // Disjoint `tok_pl` vs `cand_pl` lets Layer-20 `cand_topk_local` (zero P2P!) overlap
+            // on `shared_stream` concurrently with `topk_local_pruned + AG(Top-512) + merge(Top-512)`.
+            let (tok_pl, cand_pl, ovl_cand_local) = if cand_active && dcp > 1 && ws_layout.is_some()
+            {
+                let cand_off = align256(rows * tok_pl_row);
+                let tok_b = rows * tok_pl_row;
+                let cand_b = rows * cand_pl_row;
+                if cand_off + cand_b <= aux_len {
+                    (buf_rw(aux, 0), buf_rw(aux, cand_off), true)
+                } else if tok_b <= self.d_shared_workspace.len() && cand_b <= aux_len {
+                    (buf_rw(&self.d_shared_workspace, 0), buf_rw(aux, 0), true)
+                } else {
+                    ((pl_dst, pl_src), (pl_dst, pl_src), false)
+                }
+            } else {
+                ((pl_dst, pl_src), (pl_dst, pl_src), false)
+            };
+            let out_sel = |out: DeviceMutPtr, pl: DeviceMutPtr| {
+                if dcp > 1 {
+                    (ptr::null_mut(), pl.as_typed_mut_ptr::<u64>())
+                } else {
+                    (out.as_typed_mut_ptr::<i32>(), ptr::null_mut())
+                }
+            };
+            let (tok_out_i32, tok_out_u64) = out_sel(tk_out, tok_pl.0);
             let topk_desc = OnecatMlaTopkLocalDesc {
                 scores_fp16: sc_src.as_ptr(),
                 token_to_seq: t2s_ptr.as_typed_ptr::<i32>(),
@@ -419,16 +466,8 @@ impl DeepseekV41Rank {
                 owned_lb: owned_lb_ptr,
                 owned_counts: owned_cnt_ptr,
                 cand_blocks: cand_ptr,
-                out_topk_i32: if dcp > 1 {
-                    ptr::null_mut()
-                } else {
-                    tk_out.as_typed_mut_ptr::<i32>()
-                },
-                out_pairs_u64: if dcp > 1 {
-                    pl_dst.as_typed_mut_ptr::<u64>()
-                } else {
-                    ptr::null_mut()
-                },
+                out_topk_i32: tok_out_i32,
+                out_pairs_u64: tok_out_u64,
                 num_rows: rows as i32,
                 score_stride: active_score_stride as i32,
                 max_owned_blocks: max_owned,
@@ -438,41 +477,58 @@ impl DeepseekV41Rank {
                 num_cand_blocks: num_cand,
                 topk: self.idx_topk,
             };
+            let cand_out = DeviceMutPtr::from_buf_offset(
+                &self.d_cand_blocks,
+                row_start * (DSV41_CAND_TOPK_BLOCKS as usize) * 4,
+            );
+            let (cand_out_i32, cand_out_u64) = out_sel(cand_out, cand_pl.0);
+            let cand_desc = OnecatMlaTopkLocalDesc {
+                scores_fp16: bm_src.as_ptr(),
+                cand_blocks: ptr::null(),
+                out_topk_i32: cand_out_i32,
+                out_pairs_u64: cand_out_u64,
+                score_stride: bm_cols as i32,
+                elem_group_size: 8,
+                num_cand_blocks: 0,
+                topk: DSV41_CAND_TOPK_BLOCKS,
+                ..topk_desc
+            };
+
+            if ovl_cand_local {
+                self.fork_shared(stream, |s| {
+                    ops_mla::attn_mla_index_topk_local(&cand_desc, s)
+                })?;
+            }
             if emit_blk_max {
-                let blk_stride = (active_score_stride / 8).max(1) as i32;
-                ops_mla::attn_mla_index_topk_local_pruned(&topk_desc, bm_src, blk_stride, stream)?;
+                ops_mla::attn_mla_index_topk_local_pruned(
+                    &topk_desc,
+                    bm_src,
+                    bm_cols as i32,
+                    stream,
+                )?;
             } else {
                 ops_mla::attn_mla_index_topk_local(&topk_desc, stream)?;
             }
             if dcp > 1 {
-                dcp_gather_merge(self.idx_topk, tk_out, 1)?;
+                let pa = dcp_ag_pairs(self.idx_topk, tok_pl.1, ws_layout.map(|l| l.1))?;
+                run_merge(self.idx_topk, pa, tk_out, 1, stream)?;
             }
-
-            // Layer 20 also extracts top-2048 8-token candidate blocks for Layers 24/28/32/36!
-            if is_cand_source && !use_cand_prune {
-                let cand_out = DeviceMutPtr::from_buf_offset(
-                    &self.d_cand_blocks,
-                    row_start * (DSV41_CAND_TOPK_BLOCKS as usize) * 4,
-                );
-                ops_mla::attn_mla_index_topk_local(
-                    &OnecatMlaTopkLocalDesc {
-                        scores_fp16: bm_src.as_ptr(),
-                        cand_blocks: ptr::null(),
-                        out_topk_i32: if dcp > 1 {
-                            ptr::null_mut()
-                        } else {
-                            cand_out.as_typed_mut_ptr::<i32>()
-                        },
-                        score_stride: (active_score_stride / 8).max(1) as i32,
-                        elem_group_size: 8,
-                        num_cand_blocks: 0,
-                        topk: DSV41_CAND_TOPK_BLOCKS,
-                        ..topk_desc
-                    },
-                    stream,
-                )?;
+            if cand_active {
+                if ovl_cand_local {
+                    ops_mem::stream_wait_event(stream, &self.ev_shared_done)?;
+                } else {
+                    ops_mla::attn_mla_index_topk_local(&cand_desc, stream)?;
+                }
                 if dcp > 1 {
-                    dcp_gather_merge(DSV41_CAND_TOPK_BLOCKS, cand_out, 0)?;
+                    let k_cand = DSV41_CAND_TOPK_BLOCKS;
+                    let pa = dcp_ag_pairs(k_cand, cand_pl.1, ws_layout.map(|_| 0))?;
+                    if row_start + rows < total && ws_layout.is_some() {
+                        // Non-last chunk: overlap `merge(CandBlocks)` behind next chunk's Q+W AG.
+                        self.fork_shared(stream, |s| run_merge(k_cand, pa, cand_out, 0, s))?;
+                        pending_cand_merge = true;
+                    } else {
+                        run_merge(k_cand, pa, cand_out, 0, stream)?;
+                    }
                 }
             }
 
@@ -497,18 +553,13 @@ impl DeepseekV41Rank {
         let dcp_comm = self.dcp_comm.as_ref().or(comm);
         let ws_ptr = DeviceMutPtr::from_buf(&self.d_workspace);
         let ws_bytes = self.d_workspace.len();
-        let (comp_i8_ptr, comp_sc_ptr, has_comp) = if layer.ratio > 0 {
-            if let Some(cslot) = layer.comp_cache_slot {
-                (
-                    DevicePtr::from_buf(&self.comp_kv_i8[cslot]),
-                    DevicePtr::from_buf(&self.comp_kv_scales[cslot]),
-                    true,
-                )
-            } else {
-                (DevicePtr::null(), DevicePtr::null(), false)
-            }
-        } else {
-            (DevicePtr::null(), DevicePtr::null(), false)
+        let (comp_i8_ptr, comp_sc_ptr, has_comp) = match (layer.ratio > 0, layer.comp_cache_slot) {
+            (true, Some(cslot)) => (
+                DevicePtr::from_buf(&self.comp_kv_i8[cslot]),
+                DevicePtr::from_buf(&self.comp_kv_scales[cslot]),
+                true,
+            ),
+            _ => (DevicePtr::null(), DevicePtr::null(), false),
         };
 
         let use_dcp = has_comp && self.dcp_size > 1;
@@ -526,11 +577,71 @@ impl DeepseekV41Rank {
         };
 
         let total = num_tokens as usize;
-        // Direct-P2P zero-AG / zero-A2A fast path (4-GPU intra-island full-mesh NVLink,
-        // 100% CUDA-Graph capturable via pinned peer pointers registered in warmup_comm!):
-        //   - M <= 15 fits inside 256 KiB 32x256 1-RTT LL AG/A2A (faster than 2x P2P barrier).
-        //   - M = 16..240 uses fixed `d_dcp_o_lse_recv` (+ `d_workspace` for M<=20 Split-K=2).
-        //   - M > 240 (prefill) uses `d_workspace` for multi-hundred-row fused64 chunks.
+        let base_attn = OnecatMlaDcpInt8AttnDesc {
+            q_fp16: ptr::null(),
+            win_ring_fp16: self.win_ring_caches[layer.win_cache_slot].as_ptr(),
+            kv_normed_fp16: kv_normed_ptr,
+            comp_cache_i8: comp_i8_ptr.as_ptr(),
+            comp_scales_fp32: comp_sc_ptr.as_typed_ptr::<f32>(),
+            block_table: DevicePtr::from_buf(&self.step_io.d_block_table).as_typed_ptr::<i32>(),
+            token_to_seq: ptr::null(),
+            query_start_loc: DevicePtr::from_buf(&self.step_io.d_query_start_loc)
+                .as_typed_ptr::<i32>(),
+            state_slots: DevicePtr::from_buf(&self.step_io.d_state_slots).as_typed_ptr::<i32>(),
+            positions: DevicePtr::from_buf(&self.step_io.d_positions).as_typed_ptr::<i32>(),
+            topk_indices: ptr::null(),
+            out_local_fp16: ptr::null_mut(),
+            lse_local_fp32: ptr::null_mut(),
+            workspace: ws_ptr.as_mut_ptr(),
+            workspace_bytes: ws_bytes,
+            peer_stride_bytes: 0,
+            num_tokens: 0,
+            token_offset: 0,
+            local_q_heads: self.local_q_heads,
+            head_dim: self.head_dim,
+            max_blocks_per_seq,
+            block_size: self.block_size,
+            ratio: if has_comp { layer.ratio } else { 0 },
+            window_size: DSV41_SLIDING_WINDOW,
+            win_ring_len: DSV41_WIN_RING_LEN,
+            topk: if has_comp { self.idx_topk } else { 0 },
+            dcp_size: active_dcp as i32,
+            dcp_rank: active_rank as i32,
+            virtual_dummy_block: self.dummy_kv_block,
+            phys_dummy_block: self.phys_dummy_kv_block,
+            softmax_scale,
+        };
+        let run_combine = |out_p: DevicePtr,
+                           lse_p: DevicePtr,
+                           pos_c: DevicePtr,
+                           stride: i64,
+                           rows: usize,
+                           off: usize,
+                           shards: i32|
+         -> Result<()> {
+            ops_mla::attn_mla_dcp_combine_invrope(
+                &OnecatMlaDcpCombineDesc {
+                    out_partials_fp16: out_p.as_ptr(),
+                    lse_partials_fp32: lse_p.as_typed_ptr::<f32>(),
+                    attn_sink_fp32: layer.attn_sink.as_typed_ptr::<f32>(),
+                    cos_sin_cache: rope_cache_ptr.as_typed_ptr::<f32>(),
+                    positions: pos_c.as_typed_ptr::<i32>(),
+                    out_fp16: self.d_attn_out.as_mut_ptr(),
+                    peer_stride_bytes: stride,
+                    num_tokens: rows as i32,
+                    num_q_heads: self.local_q_heads,
+                    head_dim: self.head_dim,
+                    num_shards: shards,
+                    max_position: self.max_rope_pos,
+                    group2_layout,
+                    out_group_stride_tokens: num_tokens,
+                    out_token_offset: off as i32,
+                },
+                stream,
+            )
+        };
+
+        // Direct-P2P zero-AG/A2A fast path (4-GPU intra-island NVLink, CUDA-Graph safe).
         let use_direct_p2p = use_dcp
             && active_dcp == 4
             && (total >= 16 || (self.local_q_heads == 8 && total >= 1))
@@ -546,111 +657,59 @@ impl DeepseekV41Rank {
                 ws_bytes.checked_div(per_row_all).unwrap_or(0)
             };
             if p2p_max_rows >= 1 {
+                let recv_buf = if use_recv_buf {
+                    &self.d_dcp_o_lse_recv
+                } else {
+                    &self.d_workspace
+                };
+                let (p2p_ws_ptr, p2p_ws_bytes) = if use_recv_buf {
+                    (ws_ptr.as_mut_ptr(), ws_bytes)
+                } else {
+                    (ptr::null_mut(), 0)
+                };
                 while row_start < total {
                     let rows = (total - row_start).min(p2p_max_rows);
-                    let o_slice_bytes = rows * q_row_bytes;
-                    let lse_slice_bytes = rows * lse_row_bytes;
-                    let slot_bytes = (o_slice_bytes + lse_slice_bytes).next_multiple_of(16);
-                    let q_chunk =
-                        DevicePtr::from_buf_offset(&self.d_q_full, row_start * q_row_bytes);
-                    let t2s_chunk =
+                    let o_slice = rows * q_row_bytes;
+                    let slot_bytes = (o_slice + rows * lse_row_bytes).next_multiple_of(16);
+                    let q_c = DevicePtr::from_buf_offset(&self.d_q_full, row_start * q_row_bytes);
+                    let t2s_c =
                         DevicePtr::from_buf_offset(&self.step_io.d_token_to_seq, row_start * 4);
-                    let pos_chunk =
+                    let pos_c =
                         DevicePtr::from_buf_offset(&self.step_io.d_positions, row_start * 4);
-                    let topk_chunk = DevicePtr::from_buf_offset(
+                    let topk_c = DevicePtr::from_buf_offset(
                         &self.d_idx_topk,
                         row_start * (self.idx_topk as usize) * 4,
-                    )
-                    .as_typed_ptr::<i32>();
-                    let (recv_out, recv_lse, p2p_ws_ptr, p2p_ws_bytes) = if use_recv_buf {
-                        (
-                            DeviceMutPtr::from_buf(&self.d_dcp_o_lse_recv),
-                            DeviceMutPtr::from_buf_offset(&self.d_dcp_o_lse_recv, o_slice_bytes),
-                            ws_ptr.as_mut_ptr(),
-                            ws_bytes,
-                        )
-                    } else {
-                        (
-                            DeviceMutPtr::from_buf(&self.d_workspace),
-                            DeviceMutPtr::from_buf_offset(&self.d_workspace, o_slice_bytes),
-                            ptr::null_mut(),
-                            0,
-                        )
-                    };
-
+                    );
                     ops_mla::attn_mla_dcp_int8_p2p(
                         sess,
                         tp_comm,
                         &OnecatMlaDcpInt8AttnDesc {
-                            q_fp16: q_chunk.as_ptr(),
-                            win_ring_fp16: self.win_ring_caches[layer.win_cache_slot].as_ptr(),
-                            kv_normed_fp16: kv_normed_ptr,
-                            comp_cache_i8: comp_i8_ptr.as_ptr(),
-                            comp_scales_fp32: comp_sc_ptr.as_typed_ptr::<f32>(),
-                            block_table: DevicePtr::from_buf(&self.step_io.d_block_table)
-                                .as_typed_ptr::<i32>(),
-                            token_to_seq: t2s_chunk.as_typed_ptr::<i32>(),
-                            query_start_loc: DevicePtr::from_buf(&self.step_io.d_query_start_loc)
-                                .as_typed_ptr::<i32>(),
-                            state_slots: DevicePtr::from_buf(&self.step_io.d_state_slots)
-                                .as_typed_ptr::<i32>(),
-                            positions: DevicePtr::from_buf(&self.step_io.d_positions)
-                                .as_typed_ptr::<i32>(),
-                            topk_indices: topk_chunk,
-                            out_local_fp16: recv_out.as_mut_ptr(),
-                            lse_local_fp32: recv_lse.as_typed_mut_ptr::<f32>(),
+                            q_fp16: q_c.as_ptr(),
+                            token_to_seq: t2s_c.as_typed_ptr::<i32>(),
+                            topk_indices: topk_c.as_typed_ptr::<i32>(),
+                            out_local_fp16: DeviceMutPtr::from_buf(recv_buf).as_mut_ptr(),
+                            lse_local_fp32: DeviceMutPtr::from_buf_offset(recv_buf, o_slice)
+                                .as_typed_mut_ptr::<f32>(),
                             workspace: p2p_ws_ptr,
                             workspace_bytes: p2p_ws_bytes,
                             peer_stride_bytes: slot_bytes as i64,
                             num_tokens: rows as i32,
                             token_offset: row_start as i32,
-                            local_q_heads: self.local_q_heads,
-                            head_dim: self.head_dim,
-                            max_blocks_per_seq,
-                            block_size: self.block_size,
                             ratio: layer.ratio,
-                            window_size: DSV41_SLIDING_WINDOW,
-                            win_ring_len: DSV41_WIN_RING_LEN,
                             topk: self.idx_topk,
                             dcp_size: 4,
-                            dcp_rank: active_rank as i32,
-                            virtual_dummy_block: self.dummy_kv_block,
-                            phys_dummy_block: self.phys_dummy_kv_block,
-                            softmax_scale,
+                            ..base_attn
                         },
                         stream,
                     )?;
-
-                    let (recv_out_ro, recv_lse_ro) = if use_recv_buf {
-                        (
-                            DevicePtr::from_buf(&self.d_dcp_o_lse_recv),
-                            DevicePtr::from_buf_offset(&self.d_dcp_o_lse_recv, o_slice_bytes),
-                        )
-                    } else {
-                        (
-                            DevicePtr::from_buf(&self.d_workspace),
-                            DevicePtr::from_buf_offset(&self.d_workspace, o_slice_bytes),
-                        )
-                    };
-                    ops_mla::attn_mla_dcp_combine_invrope(
-                        &OnecatMlaDcpCombineDesc {
-                            out_partials_fp16: recv_out_ro.as_ptr(),
-                            lse_partials_fp32: recv_lse_ro.as_typed_ptr::<f32>(),
-                            attn_sink_fp32: layer.attn_sink.as_typed_ptr::<f32>(),
-                            cos_sin_cache: rope_cache_ptr.as_typed_ptr::<f32>(),
-                            positions: pos_chunk.as_typed_ptr::<i32>(),
-                            out_fp16: self.d_attn_out.as_mut_ptr(),
-                            peer_stride_bytes: slot_bytes as i64,
-                            num_tokens: rows as i32,
-                            num_q_heads: self.local_q_heads,
-                            head_dim: self.head_dim,
-                            num_shards: 4,
-                            max_position: self.max_rope_pos,
-                            group2_layout,
-                            out_group_stride_tokens: num_tokens,
-                            out_token_offset: row_start as i32,
-                        },
-                        stream,
+                    run_combine(
+                        DevicePtr::from_buf(recv_buf),
+                        DevicePtr::from_buf_offset(recv_buf, o_slice),
+                        pos_c,
+                        slot_bytes as i64,
+                        rows,
+                        row_start,
+                        4,
                     )?;
                     row_start += rows;
                 }
@@ -659,10 +718,8 @@ impl DeepseekV41Rank {
         }
         while row_start < total {
             let rows = (total - row_start).min(DSV41_DCP_CHUNK_ROWS);
-            let o_slice_bytes = rows * q_row_bytes;
-            let lse_slice_bytes = rows * lse_row_bytes;
-            let slot_bytes = (o_slice_bytes + lse_slice_bytes).next_multiple_of(16);
-
+            let o_slice = rows * q_row_bytes;
+            let slot_bytes = (o_slice + rows * lse_row_bytes).next_multiple_of(16);
             let q_chunk = DevicePtr::from_buf_offset(&self.d_q_full, row_start * q_row_bytes);
             let q_for_attn = if use_dcp {
                 let tp_comm = require_comm(dcp_comm, "DCP MLA Q all_gather")?;
@@ -678,10 +735,9 @@ impl DeepseekV41Rank {
             } else {
                 q_chunk
             };
-
-            let t2s_chunk = DevicePtr::from_buf_offset(&self.step_io.d_token_to_seq, row_start * 4);
-            let pos_chunk = DevicePtr::from_buf_offset(&self.step_io.d_positions, row_start * 4);
-            let topk_chunk = if has_comp {
+            let t2s_c = DevicePtr::from_buf_offset(&self.step_io.d_token_to_seq, row_start * 4);
+            let pos_c = DevicePtr::from_buf_offset(&self.step_io.d_positions, row_start * 4);
+            let topk_c = if has_comp {
                 DevicePtr::from_buf_offset(
                     &self.d_idx_topk,
                     row_start * (self.idx_topk as usize) * 4,
@@ -690,53 +746,23 @@ impl DeepseekV41Rank {
             } else {
                 ptr::null()
             };
-
             ops_mla::attn_mla_dcp_int8(
                 sess,
                 &OnecatMlaDcpInt8AttnDesc {
                     q_fp16: q_for_attn.as_ptr(),
-                    win_ring_fp16: self.win_ring_caches[layer.win_cache_slot].as_ptr(),
-                    kv_normed_fp16: kv_normed_ptr,
-                    comp_cache_i8: comp_i8_ptr.as_ptr(),
-                    comp_scales_fp32: comp_sc_ptr.as_typed_ptr::<f32>(),
-                    block_table: DevicePtr::from_buf(&self.step_io.d_block_table)
-                        .as_typed_ptr::<i32>(),
-                    token_to_seq: t2s_chunk.as_typed_ptr::<i32>(),
-                    query_start_loc: DevicePtr::from_buf(&self.step_io.d_query_start_loc)
-                        .as_typed_ptr::<i32>(),
-                    state_slots: DevicePtr::from_buf(&self.step_io.d_state_slots)
-                        .as_typed_ptr::<i32>(),
-                    positions: DevicePtr::from_buf(&self.step_io.d_positions).as_typed_ptr::<i32>(),
-                    topk_indices: topk_chunk,
+                    token_to_seq: t2s_c.as_typed_ptr::<i32>(),
+                    topk_indices: topk_c,
                     out_local_fp16: self.d_dcp_o_lse_send.as_mut_ptr(),
-                    lse_local_fp32: DeviceMutPtr::from_buf_offset(
-                        &self.d_dcp_o_lse_send,
-                        o_slice_bytes,
-                    )
-                    .as_typed_mut_ptr::<f32>(),
-                    workspace: ws_ptr.as_mut_ptr(),
-                    workspace_bytes: ws_bytes,
+                    lse_local_fp32: DeviceMutPtr::from_buf_offset(&self.d_dcp_o_lse_send, o_slice)
+                        .as_typed_mut_ptr::<f32>(),
                     peer_stride_bytes: slot_bytes as i64,
                     num_tokens: rows as i32,
                     token_offset: row_start as i32,
-                    local_q_heads: self.local_q_heads,
-                    head_dim: self.head_dim,
-                    max_blocks_per_seq,
-                    block_size: self.block_size,
-                    ratio: if has_comp { layer.ratio } else { 0 },
-                    window_size: DSV41_SLIDING_WINDOW,
-                    win_ring_len: DSV41_WIN_RING_LEN,
-                    topk: if has_comp { self.idx_topk } else { 0 },
-                    dcp_size: active_dcp as i32,
-                    dcp_rank: active_rank as i32,
-                    virtual_dummy_block: self.dummy_kv_block,
-                    phys_dummy_block: self.phys_dummy_kv_block,
-                    softmax_scale,
+                    ..base_attn
                 },
                 stream,
             )?;
-
-            let (out_partials, lse_partials, combine_stride) = if use_dcp {
+            let out_buf = if use_dcp {
                 let tp_comm = require_comm(dcp_comm, "DCP MLA O+LSE all_to_all")?;
                 ops_comm::all_to_all(
                     tp_comm,
@@ -746,40 +772,19 @@ impl DeepseekV41Rank {
                     OnecatDtype::ONECAT_DTYPE_UINT8,
                     stream,
                 )?;
-                (
-                    DevicePtr::from_buf(&self.d_dcp_o_lse_recv),
-                    DevicePtr::from_buf_offset(&self.d_dcp_o_lse_recv, o_slice_bytes),
-                    slot_bytes as i64,
-                )
+                &self.d_dcp_o_lse_recv
             } else {
-                (
-                    DevicePtr::from_buf(&self.d_dcp_o_lse_send),
-                    DevicePtr::from_buf_offset(&self.d_dcp_o_lse_send, o_slice_bytes),
-                    slot_bytes as i64,
-                )
+                &self.d_dcp_o_lse_send
             };
-
-            ops_mla::attn_mla_dcp_combine_invrope(
-                &OnecatMlaDcpCombineDesc {
-                    out_partials_fp16: out_partials.as_ptr(),
-                    lse_partials_fp32: lse_partials.as_typed_ptr::<f32>(),
-                    attn_sink_fp32: layer.attn_sink.as_typed_ptr::<f32>(),
-                    cos_sin_cache: rope_cache_ptr.as_typed_ptr::<f32>(),
-                    positions: pos_chunk.as_typed_ptr::<i32>(),
-                    out_fp16: self.d_attn_out.as_mut_ptr(),
-                    peer_stride_bytes: combine_stride,
-                    num_tokens: rows as i32,
-                    num_q_heads: self.local_q_heads,
-                    head_dim: self.head_dim,
-                    num_shards: active_dcp as i32,
-                    max_position: self.max_rope_pos,
-                    group2_layout,
-                    out_group_stride_tokens: num_tokens,
-                    out_token_offset: row_start as i32,
-                },
-                stream,
+            run_combine(
+                DevicePtr::from_buf(out_buf),
+                DevicePtr::from_buf_offset(out_buf, o_slice),
+                pos_c,
+                slot_bytes as i64,
+                rows,
+                row_start,
+                active_dcp as i32,
             )?;
-
             row_start += rows;
         }
         Ok(())

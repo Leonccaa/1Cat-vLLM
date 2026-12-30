@@ -14,7 +14,7 @@ use base64::Engine as _;
 use futures::future::try_join_all;
 use onecat_engine::VisionImageInput;
 use onecat_vision::{
-    RgbImage, VisionAdapterConfig, VisionModelMetadata, build_mrope_3d_positions,
+    RgbImage, Transparency, VisionAdapterConfig, VisionModelMetadata, build_mrope_3d_positions,
     decode_base64_data_url, decode_image_bytes,
 };
 use tokio::sync::Semaphore;
@@ -37,6 +37,8 @@ mod vision_cache;
 #[path = "vision_expand.rs"]
 pub(crate) mod vision_expand;
 
+pub(crate) use self::vision_expand::build_vision_cache_warm_input;
+
 pub use crate::chat_template::{
     MediaPart, VIDEO_PLACEHOLDER, VISION_PLACEHOLDER, VisionPixelBounds, extract_content_and_media,
     parse_video_part,
@@ -51,8 +53,9 @@ pub use vision_cache::{PictureCache, PreparedPicture};
 /// Safety cap on fetched/decoded single media frame payloads & max concurrent CPU decode tasks.
 /// Note: there is intentionally NO cap on the number of images or frames per prompt.
 const MAX_IMAGE_PAYLOAD_BYTES: usize = 32 * 1024 * 1024;
-/// Hard per-request cap on total decoded RGB pixel bytes (256 MiB) preventing decompression-bomb OOM.
-pub const MAX_REQUEST_DECODED_BYTES: usize = 256 * 1024 * 1024;
+/// Hard per-request cap on total decoded RGB pixel bytes (1 GiB) preventing decompression-bomb OOM
+/// while supporting multi-turn GUI-agent prompts carrying 25+ full-resolution screenshots.
+pub const MAX_REQUEST_DECODED_BYTES: usize = 1024 * 1024 * 1024;
 /// Maximum concurrent remote media fetches/decodes per request.
 const MEDIA_FETCH_CONCURRENCY: usize = 4;
 pub const VISION_DECODE_MAX_CONCURRENCY: usize = 8;
@@ -120,6 +123,12 @@ pub enum DecodedMedia {
         bounds: VisionPixelBounds,
     },
     Audio(AudioFeatures),
+    AudioEmbed {
+        embeds_fp16: Arc<Vec<u16>>,
+        num_tokens: usize,
+        content_hash: u64,
+        ple_media_token_id: i32,
+    },
     /// A picture that came inside the request, prepared now or for an earlier one.
     Prepared(Arc<PreparedPicture>),
 }
@@ -139,6 +148,7 @@ pub struct PreparedMultimodalPrompt {
     pub vision_images: Vec<VisionImageInput>,
     pub mrope_positions: Vec<[i32; 3]>,
     pub mrope_position_delta: i32,
+    pub audio_tokens: usize,
 }
 
 #[inline]
@@ -197,14 +207,19 @@ pub fn collect_message_media_ordered(
     out
 }
 
-async fn decode_bytes_blocking(bytes: Vec<u8>, label: String) -> Result<RgbImage> {
+async fn decode_bytes_blocking(
+    bytes: Vec<u8>,
+    label: String,
+    transparency: Transparency,
+) -> Result<RgbImage> {
     run_bounded_blocking(move || {
-        decode_image_bytes(&bytes, None).with_context(|| format!("failed to decode {label}"))
+        decode_image_bytes(&bytes, None, transparency)
+            .with_context(|| format!("failed to decode {label}"))
     })
     .await
 }
 
-async fn decode_base64_blocking(b64: String) -> Result<RgbImage> {
+async fn decode_base64_blocking(b64: String, transparency: Transparency) -> Result<RgbImage> {
     run_bounded_blocking(move || {
         let bytes = if b64.bytes().any(|b| b.is_ascii_whitespace()) {
             let cleaned: Vec<u8> = b64.bytes().filter(|b| !b.is_ascii_whitespace()).collect();
@@ -217,7 +232,8 @@ async fn decode_base64_blocking(b64: String) -> Result<RgbImage> {
                 .context("failed to decode base64 image payload")?
         };
         check_payload_size("base64 image payload", bytes.len())?;
-        decode_image_bytes(&bytes, None).context("failed to decode base64 image payload")
+        decode_image_bytes(&bytes, None, transparency)
+            .context("failed to decode base64 image payload")
     })
     .await
 }
@@ -318,27 +334,24 @@ async fn fetch_remote_media_bytes(
     fetch_remote_media_bytes_capped(url, http, policy, MAX_IMAGE_PAYLOAD_BYTES, "image").await
 }
 
-/// Decodes one `ImagePart` off the Tokio worker pool using the default strict security policy.
-pub async fn decode_image_part(part: &ImagePart, http: &reqwest::Client) -> Result<RgbImage> {
-    decode_image_part_with_policy(part, http, &MediaSecurityPolicy::default()).await
-}
-
 /// Decodes one `ImagePart` enforcing `policy` for remote `http(s)://` SSRF and `file://` allowlist.
 pub async fn decode_image_part_with_policy(
     part: &ImagePart,
     http: &reqwest::Client,
     policy: &MediaSecurityPolicy,
+    transparency: Transparency,
 ) -> Result<RgbImage> {
     if let Some(ref raw) = part.raw_bytes {
         check_payload_size("base64 image payload", raw.len())?;
-        return decode_bytes_blocking(raw.clone(), "base64 image payload".into()).await;
+        let label = "base64 image payload".into();
+        return decode_bytes_blocking(raw.clone(), label, transparency).await;
     }
     if let Some(ref b64) = part.base64_data {
         let est = part
             .decoded_bytes
             .unwrap_or_else(|| (b64.len() / 4).saturating_mul(3).saturating_add(3));
         check_payload_size("base64 image payload", est)?;
-        return decode_base64_blocking(b64.clone()).await;
+        return decode_base64_blocking(b64.clone(), transparency).await;
     }
     let Some(ref url) = part.url else {
         bail!("image block has neither valid base64 image data nor an image URL");
@@ -353,13 +366,15 @@ pub async fn decode_image_part_with_policy(
             let (_mime, bytes) =
                 decode_base64_data_url(&owned_url).context("failed to decode image data URL")?;
             check_payload_size("data URL image payload", bytes.len())?;
-            decode_image_bytes(&bytes, None).context("failed to decode image data URL")
+            decode_image_bytes(&bytes, None, transparency)
+                .context("failed to decode image data URL")
         })
         .await;
     }
     if is_http_scheme(url) {
         let bytes = fetch_remote_media_bytes(url, http, policy).await?;
-        return decode_bytes_blocking(bytes, format!("remote image '{url}'")).await;
+        let label = format!("remote image '{url}'");
+        return decode_bytes_blocking(bytes, label, transparency).await;
     }
     if let Some(path) = url.strip_prefix("file://") {
         let safe_path = validate_local_media_path(path, policy)?;
@@ -372,72 +387,68 @@ pub async fn decode_image_part_with_policy(
             .await
             .with_context(|| format!("failed to read local image '{path}'"))?;
         check_payload_size(&format!("local image '{path}'"), bytes.len())?;
-        return decode_bytes_blocking(bytes, format!("local image '{path}'")).await;
+        let label = format!("local image '{path}'");
+        return decode_bytes_blocking(bytes, label, transparency).await;
     }
     bail!("unsupported image URL scheme '{url}' (expected data:, http://, https://, or file://)")
 }
 
-async fn decode_image_part_bounded(
-    part: &ImagePart,
-    http: &reqwest::Client,
-    policy: &MediaSecurityPolicy,
-    fetch_sem: &Semaphore,
-    decoded_budget: &AtomicUsize,
+#[derive(Clone, Copy)]
+struct MediaDecodeCtx<'a> {
+    http: &'a reqwest::Client,
+    policy: &'a MediaSecurityPolicy,
+    mel_cfg: &'a AudioMelConfig,
+    transparency: Transparency,
+    fetch_sem: &'a Semaphore,
+    decoded_budget: &'a AtomicUsize,
     max_decoded_bytes: usize,
-) -> Result<RgbImage> {
-    if decoded_budget.load(Ordering::Acquire) >= max_decoded_bytes {
-        bail!("total decoded media bytes exceeds {max_decoded_bytes}-byte per-request limit");
+    desk: Option<PictureDesk<'a>>,
+}
+
+async fn decode_image_part_bounded(part: &ImagePart, ctx: &MediaDecodeCtx<'_>) -> Result<RgbImage> {
+    if ctx.decoded_budget.load(Ordering::Acquire) >= ctx.max_decoded_bytes {
+        bail!(
+            "total decoded media bytes exceeds {}-byte per-request limit",
+            ctx.max_decoded_bytes
+        );
     }
-    let _permit = fetch_sem
+    let _permit = ctx
+        .fetch_sem
         .acquire()
         .await
         .map_err(|_| anyhow::anyhow!("media fetch semaphore closed"))?;
-    if decoded_budget.load(Ordering::Acquire) >= max_decoded_bytes {
-        bail!("total decoded media bytes exceeds {max_decoded_bytes}-byte per-request limit");
+    if ctx.decoded_budget.load(Ordering::Acquire) >= ctx.max_decoded_bytes {
+        bail!(
+            "total decoded media bytes exceeds {}-byte per-request limit",
+            ctx.max_decoded_bytes
+        );
     }
-    let img = decode_image_part_with_policy(part, http, policy).await?;
-    reserve_decoded_bytes(decoded_budget, img.data.len(), max_decoded_bytes)?;
+    let img = decode_image_part_with_policy(part, ctx.http, ctx.policy, ctx.transparency).await?;
+    reserve_decoded_bytes(ctx.decoded_budget, img.data.len(), ctx.max_decoded_bytes)?;
     Ok(img)
 }
 
 async fn decode_media_part_bounded(
     part: &MediaPart,
-    http: &reqwest::Client,
-    policy: &MediaSecurityPolicy,
-    fetch_sem: &Semaphore,
-    decoded_budget: &AtomicUsize,
-    max_decoded_bytes: usize,
-    desk: Option<PictureDesk<'_>>,
+    ctx: &MediaDecodeCtx<'_>,
 ) -> Result<DecodedMedia> {
     let sent = match part {
         MediaPart::Image { part, bounds } => vision_cache::inline_payload(part).zip(Some(*bounds)),
         _ => None,
     };
-    let Some((desk, (payload, bounds))) = desk.zip(sent) else {
-        return decode_media_part_unprepared(
-            part,
-            http,
-            policy,
-            fetch_sem,
-            decoded_budget,
-            max_decoded_bytes,
-        )
-        .await;
+    let Some((desk, (payload, bounds))) = ctx.desk.zip(sent) else {
+        return decode_media_part_unprepared(part, ctx).await;
     };
     let bounds = bounds.or(desk.request_bounds);
     if let Some(picture) = desk.cache.get(payload, bounds) {
-        reserve_decoded_bytes(decoded_budget, picture.decoded_bytes, max_decoded_bytes)?;
+        reserve_decoded_bytes(
+            ctx.decoded_budget,
+            picture.decoded_bytes,
+            ctx.max_decoded_bytes,
+        )?;
         return Ok(DecodedMedia::Prepared(picture));
     }
-    let decoded = decode_media_part_unprepared(
-        part,
-        http,
-        policy,
-        fetch_sem,
-        decoded_budget,
-        max_decoded_bytes,
-    )
-    .await?;
+    let decoded = decode_media_part_unprepared(part, ctx).await?;
     let DecodedMedia::Image { image, .. } = decoded else {
         return Ok(decoded);
     };
@@ -452,40 +463,19 @@ async fn decode_media_part_bounded(
 
 async fn decode_media_part_unprepared(
     part: &MediaPart,
-    http: &reqwest::Client,
-    policy: &MediaSecurityPolicy,
-    fetch_sem: &Semaphore,
-    decoded_budget: &AtomicUsize,
-    max_decoded_bytes: usize,
+    ctx: &MediaDecodeCtx<'_>,
 ) -> Result<DecodedMedia> {
     match part {
         MediaPart::Image { part, bounds } => Ok(DecodedMedia::Image {
-            image: decode_image_part_bounded(
-                part,
-                http,
-                policy,
-                fetch_sem,
-                decoded_budget,
-                max_decoded_bytes,
-            )
-            .await?,
+            image: decode_image_part_bounded(part, ctx).await?,
             bounds: *bounds,
         }),
         MediaPart::Video { frames, bounds } => {
             if frames.is_empty() {
                 bail!("video content part contains zero frames");
             }
-            let decoded = try_join_all(frames.iter().map(|f| {
-                decode_image_part_bounded(
-                    f,
-                    http,
-                    policy,
-                    fetch_sem,
-                    decoded_budget,
-                    max_decoded_bytes,
-                )
-            }))
-            .await?;
+            let decoded =
+                try_join_all(frames.iter().map(|f| decode_image_part_bounded(f, ctx))).await?;
             Ok(DecodedMedia::Video {
                 frames: decoded,
                 bounds: *bounds,
@@ -494,11 +484,12 @@ async fn decode_media_part_unprepared(
         MediaPart::Audio(audio) => Ok(DecodedMedia::Audio(
             audio_input::decode_audio_part_bounded(
                 audio,
-                http,
-                policy,
-                fetch_sem,
-                decoded_budget,
-                max_decoded_bytes,
+                ctx.http,
+                ctx.policy,
+                ctx.mel_cfg,
+                ctx.fetch_sem,
+                ctx.decoded_budget,
+                ctx.max_decoded_bytes,
             )
             .await?,
         )),
@@ -512,36 +503,48 @@ pub async fn decode_media_parts_with_budget(
     http: &reqwest::Client,
     policy: &MediaSecurityPolicy,
     max_decoded_bytes: usize,
+    transparency: Transparency,
 ) -> Result<Vec<DecodedMedia>> {
-    decode_media_parts(media_parts, http, policy, max_decoded_bytes, None).await
+    let mel = AudioMelConfig::default();
+    decode_media_parts(
+        media_parts,
+        http,
+        policy,
+        &mel,
+        transparency,
+        max_decoded_bytes,
+        None,
+    )
+    .await
 }
 
 async fn decode_media_parts(
     media_parts: &[MediaPart],
     http: &reqwest::Client,
     policy: &MediaSecurityPolicy,
+    mel_cfg: &AudioMelConfig,
+    transparency: Transparency,
     max_decoded_bytes: usize,
     desk: Option<PictureDesk<'_>>,
 ) -> Result<Vec<DecodedMedia>> {
     let fetch_sem = Semaphore::new(MEDIA_FETCH_CONCURRENCY);
     let decoded_budget = AtomicUsize::new(0);
-    try_join_all(media_parts.iter().map(|p| {
-        decode_media_part_bounded(
-            p,
-            http,
-            policy,
-            &fetch_sem,
-            &decoded_budget,
-            max_decoded_bytes,
-            desk,
-        )
-    }))
+    let ctx = MediaDecodeCtx {
+        http,
+        policy,
+        mel_cfg,
+        transparency,
+        fetch_sem: &fetch_sem,
+        decoded_budget: &decoded_budget,
+        max_decoded_bytes,
+        desk,
+    };
+    try_join_all(
+        media_parts
+            .iter()
+            .map(|p| decode_media_part_bounded(p, &ctx)),
+    )
     .await
-}
-
-/// Decodes one `MediaPart` (static image or multi-frame video clip) using default security policy.
-pub async fn decode_media_part(part: &MediaPart, http: &reqwest::Client) -> Result<DecodedMedia> {
-    decode_media_part_with_policy(part, http, &MediaSecurityPolicy::default()).await
 }
 
 /// Decodes one `MediaPart` enforcing `policy` on all image/video frame URLs and local paths.
@@ -549,19 +552,22 @@ pub async fn decode_media_part_with_policy(
     part: &MediaPart,
     http: &reqwest::Client,
     policy: &MediaSecurityPolicy,
+    transparency: Transparency,
 ) -> Result<DecodedMedia> {
     let fetch_sem = Semaphore::new(MEDIA_FETCH_CONCURRENCY);
     let decoded_budget = AtomicUsize::new(0);
-    decode_media_part_bounded(
-        part,
+    let mel_cfg = AudioMelConfig::default();
+    let ctx = MediaDecodeCtx {
         http,
         policy,
-        &fetch_sem,
-        &decoded_budget,
-        MAX_REQUEST_DECODED_BYTES,
-        None,
-    )
-    .await
+        mel_cfg: &mel_cfg,
+        transparency,
+        fetch_sem: &fetch_sem,
+        decoded_budget: &decoded_budget,
+        max_decoded_bytes: MAX_REQUEST_DECODED_BYTES,
+        desk: None,
+    };
+    decode_media_part_bounded(part, &ctx).await
 }
 
 /// Pure prompt expansion core for mixed images and multi-frame videos: replaces each vision/video
@@ -580,6 +586,7 @@ where
     let mut prompt_tokens = Vec::new();
     let mut vision_images = Vec::with_capacity(decoded_media.len());
     let mut media_spans: Vec<(usize, [i32; 3])> = Vec::with_capacity(decoded_media.len());
+    let mut audio_tokens = 0usize;
 
     if decoded_media.is_empty() {
         prompt_tokens.extend(encode_segment(
@@ -608,6 +615,23 @@ where
                 DecodedMedia::Prepared(picture) => picture,
                 DecodedMedia::Image { image, bounds } => prepare(false, vec![image], bounds)?,
                 DecodedMedia::Video { frames, bounds } => prepare(true, frames, bounds)?,
+                DecodedMedia::AudioEmbed {
+                    embeds_fp16,
+                    num_tokens,
+                    content_hash,
+                    ple_media_token_id,
+                } => {
+                    let token_offset = prompt_tokens.len();
+                    prompt_tokens.extend(std::iter::repeat_n(ple_media_token_id, num_tokens));
+                    vision_images.push(VisionImageInput::new_precomputed_embeds(
+                        embeds_fp16,
+                        content_hash,
+                        token_offset,
+                        num_tokens,
+                    )?);
+                    audio_tokens = audio_tokens.saturating_add(num_tokens);
+                    continue;
+                }
                 DecodedMedia::Audio(feat) => {
                     return Err(unsupported_audio_encoder_error(None, &feat));
                 }
@@ -639,6 +663,7 @@ where
         vision_images,
         mrope_positions,
         mrope_position_delta,
+        audio_tokens,
     })
 }
 
@@ -661,26 +686,18 @@ where
     Ok((prep.prompt_tokens, prep.vision_images))
 }
 
-async fn expand_decoded_media_async(
+pub(crate) async fn expand_decoded_media_async(
     state: &ServeState,
     decoded_media: Vec<DecodedMedia>,
     rendered_text: &str,
     request_bounds: VisionPixelBounds,
 ) -> Result<PreparedMultimodalPrompt> {
-    if let Some(feat) = decoded_media.iter().find_map(|item| match item {
-        DecodedMedia::Audio(f) => Some(f),
-        DecodedMedia::Image { .. } | DecodedMedia::Video { .. } | DecodedMedia::Prepared(_) => None,
-    }) {
-        return Err(unsupported_audio_encoder_error(
-            Some(&state.served_name),
-            feat,
-        ));
-    }
+    let resolved = audio_input::resolve_audio_media_items(state, decoded_media).await?;
     let engine = Arc::clone(&state.engine);
     let meta = state.vision_meta;
     let text = rendered_text.to_owned();
     run_bounded_blocking(move || {
-        expand_media_prompt_with(&text, decoded_media, &meta, request_bounds, |seg| {
+        expand_media_prompt_with(&text, resolved, &meta, request_bounds, |seg| {
             vision_expand::encode_rendered_text_safe(&engine, seg, false)
         })
     })
@@ -727,6 +744,11 @@ pub async fn prepare_media_prompt_async(
         &state.served_name,
     )?;
     let policy = &state.ops.config.media_policy;
+    let mel_cfg = if state.audio_tower.is_some() {
+        AudioMelConfig::whisper_128()
+    } else {
+        AudioMelConfig::default()
+    };
     let desk = PictureDesk {
         cache: &state.pictures,
         meta: &state.vision_meta,
@@ -736,6 +758,8 @@ pub async fn prepare_media_prompt_async(
         media_parts,
         &state.http_client,
         policy,
+        &mel_cfg,
+        state.vision_meta.arch.transparency(),
         MAX_REQUEST_DECODED_BYTES,
         Some(desk),
     )

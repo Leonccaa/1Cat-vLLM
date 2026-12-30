@@ -533,18 +533,24 @@ async fn proxy_pd_post(state: Arc<PdDisaggRouter>, req: Request, is_inference: b
             rb = rb.header(X_ONECAT_PD_PREFILL.clone(), p.guard.worker_url());
         }
 
-        match tokio::time::timeout(timeout, rb.send()).await {
+        let deadline = tokio::time::Instant::now() + timeout;
+        match tokio::time::timeout_at(deadline, rb.send()).await {
             Ok(Ok(upstream)) => {
                 if upstream.status() == StatusCode::SERVICE_UNAVAILABLE {
-                    let (trip_breaker, cap_resp) = classify_upstream_503(upstream).await;
-                    if trip_breaker {
-                        state.decode.record_probe_for_worker(
+                    match classify_upstream_503(upstream, deadline).await {
+                        Ok(Some(cap)) => last_capacity_503 = Some(cap),
+                        Ok(None) => state.decode.record_probe_for_worker(
                             sel_decode.guard.worker_slot(),
                             false,
                             true,
-                        );
-                    } else if cap_resp.is_some() {
-                        last_capacity_503 = cap_resp;
+                        ),
+                        Err(_) => {
+                            return openai_error(
+                                StatusCode::GATEWAY_TIMEOUT,
+                                "timeout_error",
+                                "PD Decode 503 response body timed out",
+                            );
+                        }
                     }
                     excluded_decode.push(sel_decode.guard.worker_url().to_string());
                     continue;

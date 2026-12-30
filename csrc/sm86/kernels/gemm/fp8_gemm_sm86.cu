@@ -887,6 +887,12 @@ OnecatStatus onecat_gemm_fp8(OnecatSession sess, const OnecatGemmFp8Desc* desc,
     return ONECAT_ERR_INVALID_ARG;
   }
   if (desc->m == 0) return ONECAT_OK;
+  if (desc->layout == ONECAT_LAYOUT_FP8_MX32) {
+    onecat::detail::set_last_error(
+        "onecat_gemm_fp8: ONECAT_LAYOUT_FP8_MX32 is not "
+        "supported");
+    return ONECAT_ERR_UNSUPPORTED;
+  }
   const int dev = resolve_device(sess, stream);
   onecat::detail::ScopedDevice dg(dev);
   ONECAT_CUDA_CHECK(dg.err);
@@ -906,6 +912,12 @@ OnecatStatus onecat_gemm_fp8_grouped2_sm70(OnecatSession sess,
     return ONECAT_ERR_INVALID_ARG;
   }
   if (desc->m == 0) return ONECAT_OK;
+  if (desc->layout == ONECAT_LAYOUT_FP8_MX32) {
+    onecat::detail::set_last_error(
+        "onecat_gemm_fp8_grouped2_sm70: ONECAT_LAYOUT_FP8_MX32 is not "
+        "supported");
+    return ONECAT_ERR_UNSUPPORTED;
+  }
   const int dev = resolve_device(sess, stream);
   onecat::detail::ScopedDevice dg(dev);
   ONECAT_CUDA_CHECK(dg.err);
@@ -969,6 +981,13 @@ OnecatStatus onecat_dense_linear_ex(OnecatSession sess,
     return ONECAT_ERR_INVALID_ARG;
   }
   if (desc->m == 0) return ONECAT_OK;
+  if (desc->weight_dtype == ONECAT_DTYPE_FP8_E4M3 &&
+      desc->layout == ONECAT_LAYOUT_FP8_MX32) {
+    onecat::detail::set_last_error(
+        "onecat_dense_linear_ex: ONECAT_LAYOUT_FP8_MX32 is not "
+        "supported");
+    return ONECAT_ERR_UNSUPPORTED;
+  }
   const int dev = resolve_device(sess, stream);
   onecat::detail::ScopedDevice dg(dev);
   ONECAT_CUDA_CHECK(dg.err);
@@ -1285,6 +1304,17 @@ OnecatStatus onecat_dense_linear_ex_rmsnorm(
   sub.workspace = static_cast<uint8_t*>(desc->workspace) + x_bytes;
   sub.workspace_bytes = desc->workspace_bytes - x_bytes;
   return onecat_dense_linear_ex(sess, &sub, stream);
+}
+
+OnecatStatus onecat_gemm_fp8_qpn8_strided_dp(
+    OnecatComm comm, const OnecatGemmFp8Qpn8StridedDpDesc* desc,
+    OnecatStream stream) {
+  (void)comm;
+  (void)desc;
+  (void)stream;
+  onecat::detail::set_last_error(
+      "onecat_gemm_fp8_qpn8_strided_dp: unsupported on SM86");
+  return ONECAT_ERR_UNSUPPORTED;
 }
 
 }  // extern "C"

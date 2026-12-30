@@ -371,6 +371,11 @@ fn decode_ple_rows_parallel_matches_serial_across_token_counts() {
         *slot = ((i as u16).wrapping_mul(257)) ^ 0x3C00;
     }
 
+    let decoder = PleRowDecoder {
+        row_bytes: row_dim,
+        ggml: None,
+        fp8_lut: lut,
+    };
     for n in [0usize, 1, 16, 17, 36, 64, 512, 513, 2071] {
         let total_rows = n * 16;
         let row_offs: Vec<usize> = (0..total_rows)
@@ -379,8 +384,8 @@ fn decode_ple_rows_parallel_matches_serial_across_token_counts() {
         let mut serial = vec![0u16; total_rows * row_dim];
         let mut par = vec![0u16; total_rows * row_dim];
 
-        decode_ple_rows_serial(&table, &row_offs, row_dim, &lut, &mut serial);
-        decode_ple_rows_parallel(&table, &row_offs, row_dim, &lut, &mut par, n);
+        decode_ple_rows_serial(&table, &row_offs, row_dim, &decoder, &mut serial).unwrap();
+        decode_ple_rows_parallel(&table, &row_offs, row_dim, &decoder, &mut par).unwrap();
         assert_eq!(par, serial, "parity mismatch at num_tokens={n}");
     }
 }

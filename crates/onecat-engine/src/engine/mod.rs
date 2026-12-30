@@ -4,11 +4,14 @@
 // and Full MTP k=1..4 Speculative Decoding.
 
 mod compiled_loop;
+mod compiled_vision;
 mod host_kv_slab;
-mod host_state_slab;
+pub(crate) mod host_state_slab;
+mod http_admission;
 mod lane_boot;
 mod lane_worker;
 mod lora;
+pub(crate) mod mfu;
 mod pd_api;
 mod pp_loop;
 #[cfg(test)]
@@ -32,9 +35,7 @@ use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail};
 use onecat_models::PoolingStrategy;
-use onecat_ops::{
-    Comm, Session, SmPartition, probe_all_devices, query_backend_info, verify_abi_version,
-};
+use onecat_ops::{Comm, Session, SmPartition, query_backend_info, verify_abi_version};
 use onecat_plan::{
     BackendCapabilities, EngineConfig, ModelConfig, PdRole, SM70ExecutionPlan,
     SchedulerPolicyConfig, SpecAccelPolicy,
@@ -52,6 +53,8 @@ use crate::scheduler::ContinuousScheduler;
 use crate::tokenizer::OnecatTokenizer;
 
 use self::host_kv_slab::SharedHostKvRegistry;
+pub use self::http_admission::HttpAdmissionTicket;
+pub use self::mfu::MfuCounters;
 use self::pd_api::intersect_captured_spec_ks;
 use self::rank_worker::rank_worker_main;
 use self::single_node::coordinator_loop;
@@ -108,7 +111,7 @@ impl OnecatEngine {
             onecat_ops::ensure_eager_cuda_module_loading();
         }
         let abi = verify_abi_version()?;
-        let hw_infos = probe_all_devices()?;
+        let hw_infos = SM70ExecutionPlan::probe_devices(&config)?;
         let model_cfg = ModelConfig::from_engine_config(&config)?;
         let mut plan = SM70ExecutionPlan::resolve_with_scheduler_config(
             &config,
@@ -423,7 +426,7 @@ impl OnecatEngine {
             prefill_lane: plan.prefill_lane.enabled.then(|| plan.prefill_lane.clone()),
             scheduler_policy: plan.scheduler,
         };
-        let split_saves_override = reports
+        let split_saves = reports
             .iter()
             .filter_map(|r| r.max_rows_after_saved_state)
             .min();
@@ -431,7 +434,7 @@ impl OnecatEngine {
             && reports
                 .iter()
                 .all(|r| r.supports_decode_frontier_checkpoints);
-        let mut scheduler = sched_cfg
+        let scheduler = sched_cfg
             .build_tiered(
                 usable_kv_blocks,
                 l1_hot_kv_blocks,
@@ -443,20 +446,28 @@ impl OnecatEngine {
                 active_mtp_max_batch,
                 kv_host_bytes_per_block,
                 hicache_snapshot_slots,
+                l2_state_slots,
             )
-            .with_l2_state_cache(l2_state_slots)
-            .with_mtp_prefix_next(model_cfg.family.uses_shifted_mtp_prefix(Some(&plan.accel)))
+            .with_drafter(model_cfg.family, Some(&plan.accel), split_saves)
             .with_decode_frontier_checkpoints(decode_frontier)
             .with_captured_spec_ks(captured_spec_ks);
-        if let Some(max_rows) = split_saves_override {
-            scheduler = scheduler.with_split_saves(max_rows);
-        }
 
         let coord_shared = Arc::clone(&shared);
         let coord_tok = Arc::clone(&tokenizer);
         plan.enable_prefix_cache = scheduler.prefix_reuse_enabled();
         plan.spec_dynamic = scheduler.dynamic_spec_enabled();
         let coord_txs = starting.txs.clone();
+
+        // Analytic MFU estimation (Issue #2315): opt-in via `ONECAT_MFU_METRICS=1|true` (same
+        // parsing as `ONECAT_PP_PROFILE`; EngineConfig stays under its 25-field cap). The
+        // coordinator accumulates per-GPU FLOPs/traffic counters published on `/metrics`.
+        if std::env::var("ONECAT_MFU_METRICS")
+            .is_ok_and(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+        {
+            let est = self::mfu::MfuEstimator::new(&model_cfg, &config);
+            info!(summary = est.summary(), "MFU metrics enabled");
+            shared.mfu.set_estimator(est);
+        }
 
         let coordinator = thread::Builder::new()
             .name("onecat-scheduler".to_string())

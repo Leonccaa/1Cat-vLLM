@@ -40,7 +40,6 @@ use crate::parsers::{
 pub(crate) use crate::sampling_defaults::{
     SamplingInput, SamplingValidationInput, build_sampling_params_with_defaults, hash_session_key,
     resolve_openai_thinking_controls, validate_completion_compat, validate_sampling_input,
-    wrap_thinking_budget,
 };
 use crate::status::{finalize_structured_content, resolve_context_budget};
 use crate::unix_now;
@@ -52,6 +51,7 @@ pub use crate::openai_types::*;
 pub async fn chat_completions_handler(
     State(state): State<ServeState>,
     ext_span: Option<Extension<ActiveRequestSpan>>,
+    ext_admit: Option<Extension<onecat_engine::HttpAdmissionTicket>>,
     ApiJson(req): ApiJson<ChatCompletionRequest>,
 ) -> Response {
     let span = ext_span.map_or_else(ActiveRequestSpan::disabled, |Extension(s)| s);
@@ -190,6 +190,7 @@ pub async fn chat_completions_handler(
     let t_submit = Instant::now();
     let req_timeout = state.ops.request_timeout();
     let mut choice_specs = Vec::with_capacity(seeds.len());
+    let mut budget = None;
     for seed in seeds {
         let mut choice_sampling = sampling.clone();
         choice_sampling.n = 1;
@@ -204,15 +205,12 @@ pub async fn chat_completions_handler(
             Ok(m) => m,
             Err(err) => return bad_request(guard, err),
         };
-        let token_mask = wrap_thinking_budget(
-            base_mask,
-            thinking_budget,
-            state.close_think_token,
-            state.open_think_token,
-            implicit_thinking,
-        );
+        let (token_mask, counter) =
+            state.budget_mask(base_mask, thinking_budget, implicit_thinking);
+        budget = counter;
         choice_specs.push((choice_sampling, token_mask));
     }
+    let budget = budget.filter(|_| choice_specs.len() == 1);
     let mut handles = state.engine.submit_choices_with_lora(
         prompt_tokens,
         vision_images,
@@ -221,6 +219,7 @@ pub async fn chat_completions_handler(
         lora_adapter,
         choice_specs,
     );
+    crate::release_admission(ext_admit);
 
     let req_id = format!("chatcmpl-{}", Uuid::new_v4().simple());
     let created = unix_now();
@@ -244,11 +243,12 @@ pub async fn chat_completions_handler(
                 parse_tools,
                 tool_schemas,
             );
-            let driver =
+            let mut driver =
                 ChatSseDriver::new(req_id, model, created, include_usage, prompt_len, parser)
                     .with_return_token_ids(return_token_ids)
                     .with_continuous_usage_stats(continuous_usage_stats)
                     .with_max_context(state.engine.plan().max_context);
+            driver.budget = budget;
             return stream_chat_sse(
                 handles.remove(0),
                 guard,
@@ -363,14 +363,18 @@ pub async fn chat_completions_handler(
             let err = crate::openai_multi_stream::MultiChoiceError::INVALID_TOOL_CALL;
             return openai_error(StatusCode::INTERNAL_SERVER_ERROR, err.err_type, err.message);
         }
-        if let Some(ref reasoning) = parsed.reasoning {
+        if budget.is_none()
+            && let Some(ref reasoning) = parsed.reasoning
+        {
             reasoning_tokens_total += state
                 .engine
                 .encode_raw(reasoning)
                 .map(|ids| ids.len())
                 .unwrap_or(0);
         }
-        if let Some(ref c) = constraint {
+        if parsed.tool_calls.is_empty()
+            && let Some(ref c) = constraint
+        {
             finalize_structured_content(
                 c,
                 &mut parsed.content,
@@ -427,7 +431,8 @@ pub async fn chat_completions_handler(
             comp_tokens,
             state.engine.plan().max_context,
         )))
-        .with_reasoning_tokens(reasoning_tokens_total);
+        .with_reasoning_tokens(reasoning_tokens_total)
+        .with_budget(&budget);
     let metrics = single_telemetry
         .as_ref()
         .and_then(crate::openai_types::ResponseMetrics::from_telemetry);
@@ -447,6 +452,7 @@ pub async fn chat_completions_handler(
 pub async fn completions_handler(
     State(state): State<ServeState>,
     ext_span: Option<Extension<ActiveRequestSpan>>,
+    ext_admit: Option<Extension<onecat_engine::HttpAdmissionTicket>>,
     ApiJson(req): ApiJson<CompletionRequest>,
 ) -> Response {
     let span = ext_span.map_or_else(ActiveRequestSpan::disabled, |Extension(s)| s);
@@ -602,6 +608,7 @@ pub async fn completions_handler(
     let mut handles = state
         .engine
         .submit_prompt_batch_with_lora(prompt_batch, lora_adapter);
+    crate::release_admission(ext_admit);
     let req_id = format!("cmpl-{}", Uuid::new_v4().simple());
     let created = unix_now();
 

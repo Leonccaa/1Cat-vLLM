@@ -20,7 +20,7 @@ use crate::chat_template::{
 };
 use crate::grammar::{
     JsonSchemaCompiler, ResponseFormat, StructuredConstraint, ToolChoice, ToolGrammarOptions,
-    compile_tool_grammar, parse_openai_tool_choice,
+    compile_tool_grammar_with_response, parse_openai_tool_choice,
 };
 use crate::metrics::{ActiveRequestGuard, EndpointKind};
 use crate::openai_types::{
@@ -356,9 +356,10 @@ pub(crate) fn prepare_chat_prompt(
             c
         }
     });
-    let tool_constraint = compile_tool_grammar(
+    let tool_constraint = compile_tool_grammar_with_response(
         tools_slice,
         &tool_choice,
+        constraint.as_ref(),
         ToolGrammarOptions {
             family: parser_family,
             parallel_tool_calls,

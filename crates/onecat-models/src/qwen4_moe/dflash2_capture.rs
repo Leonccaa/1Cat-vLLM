@@ -103,7 +103,7 @@ impl Qwen4MoeRank {
         stream: OnecatStream,
     ) -> Result<()> {
         if self.dflash2.is_none() && self.mtp.is_some() {
-            return self.forward_mtp_draft_prepared_dmtp(sess, comm, bucket_size, stream);
+            return self.forward_mtp_draft_prepared_dmtp(sess, comm, bucket_size, false, stream);
         }
         let active_k = self.active_capture_k();
         self.forward_dflash2_draft_inner(

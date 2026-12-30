@@ -9,16 +9,17 @@ use anyhow::{Context, Result, bail};
 use serde_json::Value;
 use tracing::info;
 
-use crate::gguf_pack::is_gguf_pack_tokenizer_current;
+use crate::gguf_pack::has_current_tokenizer_schema;
 use crate::hf_linear::has_linear;
 use crate::pack_dsv41::{
     DsparkPackOptions, Dsv41PackOptions, pack_deepseek_v41_dspark, pack_deepseek_v41_stage,
 };
 use crate::pack_gemma4::{Gemma4PackOptions, pack_gemma4_to_onecw};
+use crate::pack_glm_loop::{GlmLoopPackOptions, pack_glm_loop_stage};
 use crate::pack_inkling2::{Inkling2PackOptions, pack_inkling2_to_onecw};
 use crate::pack_mistral5::{Mistral5PackOptions, is_mistral5_params_json, pack_mistral5_to_onecw};
 use crate::pack_muse_glimmer::{MuseGlimmerPackOptions, pack_muse_glimmer_to_onecw};
-use crate::pack_qwen4::{Qwen4PackOptions, pack_qwen4_to_onecw};
+use crate::pack_qwen4::{Qwen4PackOptions, pack_qwen4_to_onecw_with_options};
 use crate::safetensors::SafetensorsSource;
 use crate::source::{SourceFormat, WeightSource};
 
@@ -132,19 +133,29 @@ pub(super) fn build_hf_spec(
     )
     .ok_or_else(|| anyhow::anyhow!("could not locate final norm.weight in safetensors"))?;
 
-    let lm_head_key = resolve_key(
-        src,
-        &[
-            "lm_head.weight".to_string(),
-            format!("{prefix}.lm_head.weight"),
-            "model.lm_head.weight".to_string(),
-        ],
-    );
+    // A compressed-tensors NVFP4 head may only have `.weight_packed`; prefer it when present so
+    // downstream format detection and row slicing use the same source tensor.
+    let lm_head_key = [
+        "lm_head".to_string(),
+        format!("{prefix}.lm_head"),
+        "model.lm_head".to_string(),
+    ]
+    .into_iter()
+    .find_map(|module| {
+        let packed = format!("{module}.weight_packed");
+        if src.meta(&packed).is_some() {
+            return Some(packed);
+        }
+        let weight = format!("{module}.weight");
+        src.meta(&weight).is_some().then_some(weight)
+    });
     let lm_head_sharded = match (&lm_head_key, tie_word_embeddings) {
         (Some(k), false) if tp_size > 1 => src
             .meta(k)
             .is_some_and(|m| m.shape.len() == 2 && m.shape[0] % tp_size == 0),
-        (None, false) => bail!("lm_head.weight not found and tie_word_embeddings=false"),
+        (None, false) => {
+            bail!("lm_head weight (or weight_packed) not found and tie_word_embeddings=false")
+        }
         _ => false,
     };
 
@@ -267,10 +278,86 @@ fn dispatch_mistral5(cfg_dir: &Path, out_dir: &Path, opts: &HfPackOptions) -> Re
         tp_size: opts.tp_size,
         dflash2_dir: opts.dflash2_dir.clone(),
         dedup_replicated: opts.dedup_replicated,
+        shard_embed_tokens: opts.shard_embed_tokens,
         skip_embedded_mtp: opts.dflash2_dir.is_some(),
         ..Mistral5PackOptions::default()
     };
     pack_mistral5_to_onecw(cfg_dir, out_dir, &m5_opts)
+}
+
+fn is_mistral5_cfg(arch: &str, mt: &str) -> bool {
+    arch.contains("mistral5")
+        || mt.contains("mistral5")
+        || arch.contains("nemochonk")
+        || mt.contains("nemochonk")
+}
+
+fn is_qwen4_moe_cfg(arch: &str, mt: &str, num_experts: usize) -> bool {
+    arch.contains("qwen4")
+        || mt.contains("qwen4")
+        || ((arch.contains("qwen3_5")
+            || arch.contains("qwen3_6")
+            || mt.contains("qwen3_5_moe")
+            || mt.contains("qwen3_6_moe"))
+            && num_experts > 0)
+}
+
+fn read_arch_mt_experts(root: &Value) -> (String, String, usize) {
+    let text = root.get("text_config").unwrap_or(root);
+    let arch = root
+        .get("architectures")
+        .and_then(Value::as_array)
+        .and_then(|a| a.first())
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    let mt = text
+        .get("model_type")
+        .or_else(|| root.get("model_type"))
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    let num_experts = opt_usize(text, "num_experts")
+        .or_else(|| opt_usize(text, "n_routed_experts"))
+        .unwrap_or(0);
+    (arch, mt, num_experts)
+}
+
+/// Rejects `--shard-embed` before cache hashing or packing for sources/families that do not shard
+/// `embed_tokens.weight`.
+pub(super) fn validate_shard_embed_support(
+    cfg_dir: &Path,
+    fmt: SourceFormat,
+    opts: &HfPackOptions,
+) -> Result<()> {
+    if !opts.shard_embed_tokens {
+        return Ok(());
+    }
+    if fmt != SourceFormat::Safetensors {
+        bail!(
+            "--shard-embed is only supported for Mistral 5 and Qwen4-MoE Safetensors models (got {})",
+            fmt.as_str()
+        );
+    }
+    let cfg_path = cfg_dir.join("config.json");
+    if !cfg_path.is_file() {
+        let params_path = cfg_dir.join("params.json");
+        if params_path.is_file() {
+            let root: Value = serde_json::from_str(&fs::read_to_string(&params_path)?)?;
+            if is_mistral5_params_json(&root) {
+                return Ok(());
+            }
+        }
+        bail!("--shard-embed is only supported for Mistral 5 and Qwen4-MoE models");
+    }
+    let root: Value = serde_json::from_str(&fs::read_to_string(&cfg_path)?)?;
+    let (arch, mt, num_experts) = read_arch_mt_experts(&root);
+    if is_mistral5_cfg(&arch, &mt) || is_qwen4_moe_cfg(&arch, &mt, num_experts) {
+        return Ok(());
+    }
+    bail!(
+        "--shard-embed is only supported for Mistral 5 and Qwen4-MoE models (got arch='{arch}', model_type='{mt}')"
+    );
 }
 
 pub(super) fn dispatch_specialized_family(
@@ -291,29 +378,10 @@ pub(super) fn dispatch_specialized_family(
     }
     let root: Value = serde_json::from_str(&fs::read_to_string(&cfg_path)?)?;
     let text = root.get("text_config").unwrap_or(&root);
-    let arch = root
-        .get("architectures")
-        .and_then(Value::as_array)
-        .and_then(|a| a.first())
-        .and_then(Value::as_str)
-        .unwrap_or("")
-        .to_ascii_lowercase();
-    let mt = text
-        .get("model_type")
-        .or_else(|| root.get("model_type"))
-        .and_then(Value::as_str)
-        .unwrap_or("")
-        .to_ascii_lowercase();
-    if arch.contains("mistral5")
-        || mt.contains("mistral5")
-        || arch.contains("nemochonk")
-        || mt.contains("nemochonk")
-    {
+    let (arch, mt, num_experts) = read_arch_mt_experts(&root);
+    if is_mistral5_cfg(&arch, &mt) {
         return Ok(Some(dispatch_mistral5(cfg_dir, out_dir, opts)?));
     }
-    let num_experts = opt_usize(text, "num_experts")
-        .or_else(|| opt_usize(text, "n_routed_experts"))
-        .unwrap_or(0);
     let num_hidden_layers = opt_usize(text, "num_hidden_layers").unwrap_or(0);
     let is_standalone_dspark = arch.contains("dspark")
         || ((root.get("dspark_n_routed_experts").is_some()
@@ -328,6 +396,18 @@ pub(super) fn dispatch_specialized_family(
             ..DsparkPackOptions::default()
         };
         return Ok(Some(pack_deepseek_v41_dspark(cfg_dir, out_dir, &ds_opts)?));
+    }
+    if arch.contains("glm_loop") || arch.contains("glmloop") || mt.contains("glm_loop") {
+        let glm_opts = GlmLoopPackOptions {
+            tp_size: opts.tp_size,
+            pp_size: opts.pp_size,
+            pp_stage: opts.pp_stage,
+            layer_split: opts.layer_split.clone(),
+            dflash2_dir: opts.dflash2_dir.clone(),
+            dedup_replicated: opts.dedup_replicated,
+            ..GlmLoopPackOptions::default()
+        };
+        return Ok(Some(pack_glm_loop_stage(cfg_dir, out_dir, &glm_opts)?));
     }
     if arch.contains("deepseek") || mt.contains("deepseek") {
         let v41_opts = Dsv41PackOptions {
@@ -385,14 +465,7 @@ pub(super) fn dispatch_specialized_family(
         };
         return Ok(Some(pack_inkling2_to_onecw(cfg_dir, out_dir, &ink_opts)?));
     }
-    if arch.contains("qwen4")
-        || mt.contains("qwen4")
-        || ((arch.contains("qwen3_5")
-            || arch.contains("qwen3_6")
-            || mt.contains("qwen3_5_moe")
-            || mt.contains("qwen3_6_moe"))
-            && num_experts > 0)
-    {
+    if is_qwen4_moe_cfg(&arch, &mt, num_experts) {
         if opts.pp_size != 1 {
             bail!("Qwen4-MoE packer requires pp_size=1 (got {})", opts.pp_size);
         }
@@ -402,22 +475,64 @@ pub(super) fn dispatch_specialized_family(
             dedup_replicated: opts.dedup_replicated,
             skip_ple_if_exists: true,
         };
-        return Ok(Some(pack_qwen4_to_onecw(cfg_dir, out_dir, &q4_opts)?));
+        return Ok(Some(pack_qwen4_to_onecw_with_options(
+            cfg_dir,
+            out_dir,
+            &q4_opts,
+            None,
+            opts.shard_embed_tokens,
+        )?));
     }
     Ok(None)
 }
 
-/// Whether a cached pack can be used as it is: a GGUF pack needs its config and a current tokenizer, and a pack that
-/// left out a vision tower the packer now packs is a miss while vision is on.
+/// GGUF packs may depend on a separate, memory-mapped PLE table in addition to the rank files.
 pub(super) fn is_reusable(hit: &Path, fmt: SourceFormat) -> bool {
-    if fmt == SourceFormat::Gguf
-        && !(hit.join("config.json").is_file() && is_gguf_pack_tokenizer_current(hit))
-    {
-        return false;
+    if fmt == SourceFormat::Gguf {
+        let Some(meta) = fs::read(hit.join("pack_meta.json"))
+            .ok()
+            .and_then(|raw| serde_json::from_slice::<Value>(&raw).ok())
+        else {
+            return false;
+        };
+        if !hit.join("config.json").is_file() || !has_current_tokenizer_schema(&meta) {
+            return false;
+        }
+        if meta["has_ple"] == true
+            && (!hit.join("ple_meta.json").is_file()
+                || meta["ple_bytes"]
+                    .as_u64()
+                    .is_none_or(|n| n == 0 || crate::preflight::detect_ple_file_bytes(hit) != n))
+        {
+            return false;
+        }
     }
     let stale = crate::loader_vision::pack_needs_vision_repack(hit);
     if stale {
         info!(pack_dir = %hit.display(), "cached pack has no vision tower (packed before vision was packed); packing again with it");
     }
     !stale
+}
+
+#[cfg(test)]
+#[test]
+fn gguf_ple_cache_hit_requires_the_complete_table() {
+    let dir = std::env::temp_dir().join(format!("onecat_ple_hit_{}", std::process::id()));
+    fs::create_dir(&dir).unwrap();
+    fs::write(dir.join("config.json"), "{}").unwrap();
+    fs::write(dir.join("pack_meta.json"), serde_json::json!({
+        "source_format": "gguf", "gguf_tokenizer_schema": crate::gguf_pack::GGUF_TOKENIZER_SCHEMA_VERSION,
+        "has_ple": true, "ple_bytes": 72
+    }).to_string()).unwrap();
+    fs::write(
+        dir.join("ple_meta.json"),
+        r#"{"table_file":"ple_ngram_gguf.bin"}"#,
+    )
+    .unwrap();
+    assert!(!is_reusable(&dir, SourceFormat::Gguf));
+    fs::write(dir.join("ple_ngram_gguf.bin"), [0; 71]).unwrap();
+    assert!(!is_reusable(&dir, SourceFormat::Gguf));
+    fs::write(dir.join("ple_ngram_gguf.bin"), [0; 72]).unwrap();
+    assert!(is_reusable(&dir, SourceFormat::Gguf));
+    fs::remove_dir_all(dir).unwrap();
 }

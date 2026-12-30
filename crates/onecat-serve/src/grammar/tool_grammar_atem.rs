@@ -6,6 +6,7 @@ use std::fmt::Write as _;
 
 use llguidance::api::TopLevelGrammar;
 use llguidance::toktrie::TokTrie;
+use serde_json::Value;
 
 use super::tool_grammar::{
     ToolDefinition, ToolGrammarOptions, escape_lark_regex_literal, lark_literal,
@@ -68,10 +69,11 @@ pub(super) fn append_muse_harmony_json_rules(g: &mut String, schema_str: &str) {
 
 /// Generates a Muse-Glimmer native Harmony + ATEM XML
 /// `<atem:function_calls>\n<atem:invoke name="..."><atem:parameter name="...">...</atem:parameter></atem:invoke>\n</atem:function_calls>`
-/// `llguidance` Lark grammar matching `MuseGlimmerAtemStreamParser`.
+/// `llguidance` Lark grammar matching `MuseGlimmerAtemStreamParser`. The turn has to call tools,
+/// or may instead give the user an answer that matches the JSON Schema `answer`.
 pub(super) fn build_muse_glimmer_atem_lark(
     tools: &[ToolDefinition],
-    require_call: bool,
+    answer: Option<&Value>,
     opts: ToolGrammarOptions,
 ) -> Result<String, String> {
     let mut g = String::new();
@@ -82,39 +84,41 @@ pub(super) fn build_muse_glimmer_atem_lark(
     };
     let _ = writeln!(g, "start: {start_rhs}");
 
-    if require_call {
-        // Every call is its own message, addressed to its tool. The model announces the calls
-        // in a commentary message first, which must not open a call the grammar cannot check.
-        g.push_str(if opts.parallel_tool_calls {
-            "body: (commentary muse_start)? fn_msg (muse_eom muse_start fn_msg)*\n"
-        } else {
-            "body: (commentary muse_start)? fn_msg\n"
-        });
-        g.push_str("commentary: \" to=commentary\" muse_message muse_commentary_close\n");
-        let msgs: Vec<String> = (0..tools.len()).map(|i| format!("msg_{i}")).collect();
-        let _ = writeln!(g, "fn_msg: {}", msgs.join(" | "));
-        for (i, tool) in tools.iter().enumerate() {
-            let _ = writeln!(
-                g,
-                "msg_{i}: {} muse_message {} call_{i} {}",
-                lark_literal(&format!(" to={}", tool.name)),
-                lark_literal("<atem:function_calls>\n"),
-                lark_literal("\n</atem:function_calls>")
-            );
-        }
+    // Every call is its own message, addressed to its tool. The model announces the calls
+    // in a commentary message first.
+    let calls = if opts.parallel_tool_calls {
+        "(commentary muse_start)? fn_msg (muse_eom muse_start fn_msg)*"
     } else {
-        let open_esc = escape_lark_regex_literal("<atem:function_calls>");
+        "(commentary muse_start)? fn_msg"
+    };
+    let commentary_body = if let Some(schema) = answer {
+        let _ = writeln!(g, "body: answer | {calls}");
         let _ = writeln!(
             g,
-            "body: muse_chan_hdr? (SAFE_TEXT? | prefix_to_atem \"\\n\" fn_call {})",
+            "answer: \" to=user\" muse_message json\njson: %json {schema}"
+        );
+        // Commentary would be visible text next to the calls, where a client expects JSON or
+        // nothing. The message stays, empty: without it the model tends to pick a wrong tool.
+        "muse_eom"
+    } else {
+        let _ = writeln!(g, "body: {calls}");
+        // The announcement must not open a call the grammar cannot check.
+        "muse_commentary_close"
+    };
+    let _ = writeln!(
+        g,
+        "commentary: \" to=commentary\" muse_message {commentary_body}"
+    );
+    let msgs: Vec<String> = (0..tools.len()).map(|i| format!("msg_{i}")).collect();
+    let _ = writeln!(g, "fn_msg: {}", msgs.join(" | "));
+    for (i, tool) in tools.iter().enumerate() {
+        let _ = writeln!(
+            g,
+            "msg_{i}: {} muse_message {} call_{i} {}",
+            lark_literal(&format!(" to={}", tool.name)),
+            lark_literal("<atem:function_calls>\n"),
             lark_literal("\n</atem:function_calls>")
         );
-        let _ = writeln!(g, "SAFE_TEXT: /(?s:.+)/ & ~/(?s:.*){open_esc}(?s:.*)/");
-        let _ = writeln!(g, "prefix_to_atem[lazy]: /(.|\\n)*{open_esc}/");
-        g.push_str("muse_chan_hdr: \" to=\" MUSE_CHAN muse_message\n");
-        g.push_str("MUSE_CHAN: /[A-Za-z0-9_.\\-]+/\n");
-        let alts: Vec<String> = (0..tools.len()).map(|i| format!("call_{i}")).collect();
-        let _ = writeln!(g, "fn_call: {}", alts.join(" | "));
     }
 
     let pclose_esc = escape_lark_regex_literal(ATEM_PARAM_CLOSE);
@@ -141,7 +145,7 @@ pub(super) fn build_muse_glimmer_atem_lark(
             lark_literal("\n<atem:parameter name=\""),
             lark_literal("\">")
         );
-        g.push_str("ATEM_IDENT: /[A-Za-z0-9_.\\-]+/\n");
+        g.push_str("ATEM_IDENT: /[^\"<>\\n]+/\n");
     }
     if needs_str_close {
         g.push_str("atem_str_close[lazy]: ATEM_STRING_END\n");
@@ -161,12 +165,14 @@ pub(super) fn build_muse_glimmer_atem_lark(
 mod tests {
     use serde_json::json;
 
+    use crate::chat_template::{ChatTemplateRenderer, TemplateFamily};
     use crate::grammar::tool_grammar::build_json_with_optional_thinking_lark;
     use crate::grammar::{
         JsonSchemaCompiler, ResponseFormat, ToolChoice, ToolGrammarOptions, build_tool_lark,
-        compile_tool_grammar, extract_tool_definitions,
+        compile_tool_grammar, extract_tool_definitions, resolve_active_mask_constraint,
     };
     use crate::grammar_tok::{build_parser_factory_from_vocab, unpack_bitmask_u32};
+    use crate::openai::openai_prompt::{ChatPromptInput, prepare_chat_prompt};
     use crate::parsers::{ParserFamily, parse_complete};
 
     #[test]
@@ -316,5 +322,65 @@ mod tests {
         let prefix = format!("{}</atem:invok", &call[..call.find("a<b").unwrap()]);
         assert!(allowed(&prefix, b'x' as usize));
         assert!(!allowed(&prefix, b'e' as usize));
+    }
+
+    #[test]
+    fn muse_glimmer_json_format_leaves_auto_turns_free_to_call_tools() {
+        let tool = |name: &str| {
+            json!({ "type": "function", "function": { "name": name, "parameters": {
+                "type": "object",
+                "properties": { "$top": { "type": "array", "uniqueItems": true } }
+            } } })
+        };
+        let call = |name: &str| {
+            format!(
+                " to={name}<|message|><atem:function_calls>\n<atem:invoke name=\"{name}\">\n<atem:parameter name=\"$top\">3</atem:parameter>\n</atem:invoke>\n</atem:function_calls>"
+            )
+        };
+        let next = "<|eom|><|start|>assistant";
+        let two = format!("{}{next}{}", call("ls"), call("pwd"));
+        let announced = |text| format!(" to=commentary<|message|>{text}{next}{}", call("ls"));
+        let renderer =
+            ChatTemplateRenderer::from_template_str(None, "", "", TemplateFamily::MuseGlimmer)
+                .unwrap();
+        let schema = json!({ "properties": { "a": { "type": "integer" } }, "required": ["a"] });
+        for (format, wrong) in [
+            (json!({ "type": "json_object" }), "[1]"),
+            (
+                json!({ "type": "json_schema", "schema": schema }),
+                "{\"a\": \"1\"}",
+            ),
+        ] {
+            let format: ResponseFormat = serde_json::from_value(format).unwrap();
+            let accepts = |parallel_tool_calls, turn: &str| {
+                let input = ChatPromptInput {
+                    messages: serde_json::from_value(json!([{ "role": "user", "content": "hi" }]))
+                        .unwrap(),
+                    tools: Some(vec![tool("ls"), tool("pwd")]),
+                    tool_choice: None,
+                    parallel_tool_calls: Some(parallel_tool_calls),
+                    response_format: Some(format.clone()),
+                    enable_thinking: None,
+                    reasoning_effort: None,
+                    chat_template_kwargs: None,
+                    add_generation_prompt: true,
+                    min_pixels: None,
+                    max_pixels: None,
+                };
+                let p = prepare_chat_prompt(&renderer, ParserFamily::MuseGlimmer, input).unwrap();
+                let (tool, response) = (p.tool_constraint.as_ref(), p.constraint.as_ref());
+                let mask = resolve_active_mask_constraint(&p.tool_choice, tool, response).unwrap();
+                mask.validate(turn).is_ok()
+            };
+            assert!(accepts(true, &two));
+            assert!(accepts(false, &call("ls")));
+            assert!(!accepts(false, &two));
+            assert!(!accepts(true, &call("rm")));
+            assert!(accepts(true, " to=user<|message|>{\"a\": 1}"));
+            assert!(!accepts(true, &format!(" to=user<|message|>{wrong}")));
+            // The text of a commentary message would end up in `content`, which is for the JSON.
+            assert!(accepts(true, &announced("")));
+            assert!(!accepts(true, &announced("Listing.")));
+        }
     }
 }

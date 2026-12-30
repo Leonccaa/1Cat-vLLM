@@ -3,8 +3,10 @@
 // 1Cat-vLLM 2.0.0 — L2 Native MXFP4 QPN Mid-Batch / Prefill MoE & V41 Router (SM70).
 // STRICT HYGIENE: Zero Torch / ATen / c10 / Python. Zero env lookups. lmem == 0.
 
+#include "../common/func_attr_once.hpp"
+#include "onecat/comm.h"
 #include "moe_fused_common.cuh"
-#include "moe_mxfp4_prefill_bm64.cuh"
+#include "moe_mxfp4_prefill_bm128.cuh"
 
 namespace {
 
@@ -16,7 +18,7 @@ using onecat::sm70::silu_f32;
 using onecat::sm70::moe_detail::launch_moe_count_experts;
 using onecat::sm70::moe_detail::launch_moe_qpn_decode_fused;
 using onecat::sm70::moe_detail::launch_moe_qpn_route_small_or_mid;
-using onecat::sm70::moe_detail::launch_moe_qpn_w13_k5120;
+using onecat::sm70::moe_detail::launch_moe_qpn_w13_k;
 using onecat::sm70::moe_detail::launch_moe_scatter_slots;
 using onecat::sm70::moe_detail::launch_v41_router_hmma_scores;
 using onecat::sm70::moe_detail::qpn_dequant8_tm;
@@ -607,80 +609,341 @@ __global__ __launch_bounds__(128, 8) void moe_qpn_swiglu_prob_kernel(
   }
 }
 
-// Coalesced vectorized route-sum: sums top_k FP16 slots (optionally gathered
-// via `inv_perm` from contiguous sorted W2 output) + optional FP16 shared
-// expert output into FP32 output[M, H] with ZERO atomics.
-__global__ __launch_bounds__(256) void moe_qpn_route_sum_fp32_kernel(
-    const half* __restrict__ down_slots, const int32_t* __restrict__ inv_perm,
+static __device__ __forceinline__ void qpn_accum_half4(uint2 u, float4& sum) {
+  const float2 a = __half22float2(*reinterpret_cast<const half2*>(&u.x));
+  const float2 b = __half22float2(*reinterpret_cast<const half2*>(&u.y));
+  sum.x += a.x;
+  sum.y += a.y;
+  sum.z += b.x;
+  sum.w += b.y;
+}
+
+// Coalesced slice-aware route-sum: 256T (4 elems/thread -> contiguous 256B
+// uint2 __ldcs loads + gap-free 512B float4 stores), warp-broadcast inv_perm,
+// and 3-deep rolling unrolled top_k==6 fast path (<= 28 regs, zero atomics).
+__global__ __launch_bounds__(256, 4) void moe_qpn_route_sum_fp32_kernel(
+    const half* __restrict__ down_slice, const int32_t* __restrict__ inv_perm,
     const half* __restrict__ shared_fp16, float* __restrict__ out_f32,
-    int num_tokens, int top_k, int hidden_size) {
-  const int col4 = static_cast<int>(blockIdx.x * blockDim.x + threadIdx.x);
-  const int col = col4 * 4;
-  if (col >= hidden_size) return;
+    int num_tokens, int top_k, int hidden_size, int n_off, int n_slice,
+    int valid_cols) {
+  const int tid = static_cast<int>(threadIdx.x);
+  const int lane = tid & 31;
+  const int col = (static_cast<int>(blockIdx.x) * 256 + tid) * 4;
+  const bool active = (col < valid_cols);
+  const int g_col = n_off + col;
 
   for (int tok = static_cast<int>(blockIdx.y); tok < num_tokens;
        tok += static_cast<int>(gridDim.y)) {
-    float4 sum = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
     const size_t base_slot = static_cast<size_t>(tok) * top_k;
-    for (int k = 0; k < top_k; ++k) {
-      const int32_t row_idx =
-          (inv_perm != nullptr) ? __ldg(inv_perm + base_slot + k)
-                                : static_cast<int32_t>(base_slot + k);
-      if (row_idx < 0) continue;
-      const uint2 u = __ldg(reinterpret_cast<const uint2*>(
-          down_slots + static_cast<size_t>(row_idx) * hidden_size + col));
-      const float2 a = __half22float2(*reinterpret_cast<const half2*>(&u.x));
-      const float2 b = __half22float2(*reinterpret_cast<const half2*>(&u.y));
-      sum.x += a.x;
-      sum.y += a.y;
-      sum.z += b.x;
-      sum.w += b.y;
+    float4 sum = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+
+    if (top_k == 6) {
+      int32_t r0, r1, r2, r3, r4, r5;
+      if (inv_perm != nullptr) {
+        const int32_t lane_inv =
+            (lane < 6) ? __ldg(inv_perm + base_slot + lane) : -1;
+        r0 = __shfl_sync(0xFFFFFFFFu, lane_inv, 0);
+        r1 = __shfl_sync(0xFFFFFFFFu, lane_inv, 1);
+        r2 = __shfl_sync(0xFFFFFFFFu, lane_inv, 2);
+        r3 = __shfl_sync(0xFFFFFFFFu, lane_inv, 3);
+        r4 = __shfl_sync(0xFFFFFFFFu, lane_inv, 4);
+        r5 = __shfl_sync(0xFFFFFFFFu, lane_inv, 5);
+      } else {
+        const int32_t b = static_cast<int32_t>(base_slot);
+        r0 = b;
+        r1 = b + 1;
+        r2 = b + 2;
+        r3 = b + 3;
+        r4 = b + 4;
+        r5 = b + 5;
+      }
+      if (active) {
+        auto ld_row = [&](int32_t row_idx) -> uint2 {
+          return (row_idx >= 0)
+                     ? __ldcs(reinterpret_cast<const uint2*>(
+                           down_slice +
+                           static_cast<size_t>(row_idx) * n_slice + col))
+                     : make_uint2(0u, 0u);
+        };
+        uint2 u0 = ld_row(r0);
+        uint2 u1 = ld_row(r1);
+        uint2 u2 = ld_row(r2);
+        qpn_accum_half4(u0, sum);
+        u0 = ld_row(r3);
+        qpn_accum_half4(u1, sum);
+        u1 = ld_row(r4);
+        qpn_accum_half4(u2, sum);
+        u2 = ld_row(r5);
+        qpn_accum_half4(u0, sum);
+        const uint2 sh_u =
+            (shared_fp16 != nullptr)
+                ? __ldcs(reinterpret_cast<const uint2*>(
+                      shared_fp16 + static_cast<size_t>(tok) * hidden_size +
+                      g_col))
+                : make_uint2(0u, 0u);
+        qpn_accum_half4(u1, sum);
+        qpn_accum_half4(u2, sum);
+        if (shared_fp16 != nullptr) {
+          qpn_accum_half4(sh_u, sum);
+        }
+        *reinterpret_cast<float4*>(
+            out_f32 + static_cast<size_t>(tok) * hidden_size + g_col) = sum;
+      }
+    } else if (active) {
+      for (int k = 0; k < top_k; ++k) {
+        const int32_t row_idx =
+            (inv_perm != nullptr) ? __ldg(inv_perm + base_slot + k)
+                                  : static_cast<int32_t>(base_slot + k);
+        if (row_idx < 0) continue;
+        const uint2 u = __ldcs(reinterpret_cast<const uint2*>(
+            down_slice + static_cast<size_t>(row_idx) * n_slice + col));
+        qpn_accum_half4(u, sum);
+      }
+      if (shared_fp16 != nullptr) {
+        const uint2 u = __ldcs(reinterpret_cast<const uint2*>(
+            shared_fp16 + static_cast<size_t>(tok) * hidden_size + g_col));
+        qpn_accum_half4(u, sum);
+      }
+      *reinterpret_cast<float4*>(
+          out_f32 + static_cast<size_t>(tok) * hidden_size + g_col) = sum;
     }
-    if (shared_fp16 != nullptr) {
-      const uint2 u = __ldg(reinterpret_cast<const uint2*>(
-          shared_fp16 + static_cast<size_t>(tok) * hidden_size + col));
-      const float2 a = __half22float2(*reinterpret_cast<const half2*>(&u.x));
-      const float2 b = __half22float2(*reinterpret_cast<const half2*>(&u.y));
-      sum.x += a.x;
-      sum.y += a.y;
-      sum.z += b.x;
-      sum.w += b.y;
-    }
-    *reinterpret_cast<float4*>(out_f32 + static_cast<size_t>(tok) * hidden_size +
-                               col) = sum;
   }
+}
+
+bool qpn_is_fast_shape(int H, int I) {
+  return (H == 5120 && (I == 288 || I == 576 || I == 640)) ||
+         (H == 6144 && I == 512);
+}
+
+inline int qpn_bm64_max_tiles(int S, int ngroups_max) {
+  return ngroups_max + (S - ngroups_max) / 64;
+}
+
+bool qpn_can_use_bm64(int M, int E, int top_k, int H, int I) {
+  const int64_t s64 = static_cast<int64_t>(M) * top_k;
+  if (s64 <= 0 || s64 > 2147483647LL) return false;
+  const int S = static_cast<int>(s64);
+  const bool fast_shape = qpn_is_fast_shape(H, I);
+  if (fast_shape &&
+      ((M <= 8 && S <= 64) || (M <= 64 && S <= 384 && E <= 512))) {
+    return false;
+  }
+  const bool use_mid = (M <= 192 && fast_shape);
+  const bool use_inv_perm = (!use_mid && !(S <= 64 || (S <= 512 && E <= 512)));
+  const int ngroups_max = std::min(S, E);
+  const int64_t mt64 =
+      static_cast<int64_t>(ngroups_max) + (s64 - ngroups_max) / 64LL;
+  return use_inv_perm && (s64 >= 16LL * E) && ((H % 64) == 0) && (I >= 64) &&
+         ((I % 32) == 0) && (mt64 <= 65535LL);
+}
+
+size_t qpn_bm64_base_ws(int M, int E, int top_k, int I) {
+  const int S = M * top_k;
+  const int ngroups_max = std::min(S, E);
+  const int max_tiles = std::max(1, qpn_bm64_max_tiles(S, ngroups_max));
+  const size_t act_bytes =
+      align_up_size(static_cast<size_t>(S) * I * sizeof(half), 256u);
+  const size_t counts_bytes =
+      align_up_size(static_cast<size_t>(E) * sizeof(int32_t), 256u);
+  const size_t gids_bytes =
+      align_up_size(static_cast<size_t>(ngroups_max) * sizeof(int32_t), 256u);
+  const size_t goff_bytes = align_up_size(
+      static_cast<size_t>(ngroups_max + 1) * sizeof(int32_t), 256u);
+  const size_t perm_bytes =
+      align_up_size(static_cast<size_t>(S) * sizeof(int32_t), 256u);
+  const size_t tg_bytes =
+      align_up_size(static_cast<size_t>(max_tiles) * sizeof(int32_t), 256u);
+  return act_bytes + 2u * counts_bytes + gids_bytes + goff_bytes +
+         2u * perm_bytes + 2u * tg_bytes + 256u;
+}
+
+size_t qpn_bm64_min_ws(int M, int E, int top_k, int H, int I) {
+  const int S = M * top_k;
+  const int min_slice = std::min(H, 256);
+  const size_t min_down =
+      align_up_size(static_cast<size_t>(S) * min_slice * sizeof(half), 256u);
+  return qpn_bm64_base_ws(M, E, top_k, I) + min_down;
 }
 
 
 OnecatStatus moe_mxfp4_qpn_chunk_fp32(
-    const half* hidden, const uint8_t* w13_qcodes, const uint8_t* w13_qscales,
-    const float* w13_gscales, const uint8_t* w2_qcodes,
-    const uint8_t* w2_qscales, const float* w2_gscales,
-    const int32_t* expert_ids, const float* expert_weights,
-    const half* shared_fp16, OnecatEvent shared_done_ev, float* out_f32,
-    uint8_t* ws, size_t ws_bytes, int M, int E, int top_k, int H, int I,
-    float swiglu_limit, OnecatStream stream, cudaStream_t cu_stream) {
+    OnecatComm comm, const half* hidden, const uint8_t* w13_qcodes,
+    const uint8_t* w13_qscales, const float* w13_gscales,
+    const uint8_t* w2_qcodes, const uint8_t* w2_qscales,
+    const float* w2_gscales, const int32_t* expert_ids,
+    const float* expert_weights, const half* shared_fp16,
+    OnecatEvent shared_done_ev, float* out_f32, uint8_t* ws, size_t ws_bytes,
+    int M, int E, int top_k, int H, int I, float swiglu_limit,
+    OnecatStream stream, cudaStream_t cu_stream) {
   const int S = M * top_k;
   const int ngroups_max = std::min(S, E);
   OnecatStatus st = ONECAT_OK;
+  const auto finish_ar = [&]() -> OnecatStatus {
+    return (comm != nullptr)
+               ? onecat_comm_all_reduce(comm, out_f32, out_f32,
+                                        static_cast<size_t>(M) * H,
+                                        ONECAT_DTYPE_FP32, stream)
+               : ONECAT_OK;
+  };
 
-  // Fast 3-launch decode & mid-batch verify path (M <= 64, S <= 384, H=5120,
-  // I in {288, 576, 640}): ZERO cudaMemsetAsync, ZERO down_slots HBM traffic,
-  // ZERO separate SwiGLU or route_sum launch!
+  // Fast 3-launch decode & mid-batch verify path (M <= 64, S <= 384):
+  // H=5120 (I in {288, 576, 640}) or H=6144 (I=512). ZERO cudaMemsetAsync!
+  const bool fast_shape = qpn_is_fast_shape(H, I);
   const bool use_fused_route_w2 =
-      (H == 5120 && (I == 288 || I == 576 || I == 640)) &&
-      ((M <= 8 && S <= 64) || (M <= 64 && S <= 384 && E <= 512));
+      fast_shape && ((M <= 8 && S <= 64) || (M <= 64 && S <= 384 && E <= 512));
   if (use_fused_route_w2) {
-    return launch_moe_qpn_decode_fused(
+    st = launch_moe_qpn_decode_fused(
         hidden, w13_qcodes, w13_qscales, w13_gscales, w2_qcodes, w2_qscales,
         w2_gscales, expert_ids, expert_weights, shared_fp16, shared_done_ev,
         out_f32, ws, ws_bytes, M, E, top_k, H, I, swiglu_limit, stream,
         cu_stream);
+    return (st == ONECAT_OK) ? finish_ar() : st;
   }
 
-  // Mid-batch & Prefill workspace partitioning.
-  const bool use_mid =
-      (M <= 192 && H == 5120 && (I == 288 || I == 576 || I == 640));
+  // Prefill path: expert-contiguous 8-band descending sorted BM=64 planner +
+  // single-launch BM=64 W13 (8W or fused 8W+in-CTA split-K=2 256T 16W/SM, or
+  // fallback <3>/<4> for odd I/32) + BM=64xBN=256 W2 (256T, 16W/SM, 64 KiB L1)
+  // + coalesced 256T route_sum.
+  if (qpn_can_use_bm64(M, E, top_k, H, I)) {
+    const int max_tiles = qpn_bm64_max_tiles(S, ngroups_max);
+    const size_t need_min = qpn_bm64_min_ws(M, E, top_k, H, I);
+    if (ws_bytes < need_min) {
+      char msg[256];
+      std::snprintf(msg, sizeof(msg),
+                    "onecat_moe_mxfp4_qpn_forward_fp32: workspace too small "
+                    "(got %zu B, need >= %zu B for bm64 M=%d)",
+                    ws_bytes, need_min, M);
+      onecat::detail::set_last_error(msg);
+      return ONECAT_ERR_OOM;
+    }
+
+    int cur_dev = 0;
+    const cudaError_t dev_err = cudaGetDevice(&cur_dev);
+    if (dev_err != cudaSuccess) {
+      return onecat::detail::check_cuda(
+          dev_err, "moe_mxfp4_qpn_chunk_fp32(cudaGetDevice)");
+    }
+    static onecat::sm70::FuncAttrOnce bm64_w2_exact_carveout;
+    static onecat::sm70::FuncAttrOnce bm64_w2_gen_carveout;
+    const bool w2_exact_shape = ((I & 63) == 0) && ((H & 255) == 0);
+    if (w2_exact_shape) {
+      st = bm64_w2_exact_carveout.ensure_carveout(
+          reinterpret_cast<const void*>(
+              onecat::sm70::moe_detail::moe_qpn_pf_zb_bm64_bn256_w2_kernel<
+                  true>),
+          cur_dev, 50, "moe_qpn_pf_zb_bm64_bn256_w2_kernel<true>");
+    } else {
+      st = bm64_w2_gen_carveout.ensure_carveout(
+          reinterpret_cast<const void*>(
+              onecat::sm70::moe_detail::moe_qpn_pf_zb_bm64_bn256_w2_kernel<
+                  false>),
+          cur_dev, 50, "moe_qpn_pf_zb_bm64_bn256_w2_kernel<false>");
+    }
+    if (st != ONECAT_OK) return st;
+
+    const size_t act_bytes = align_up_size(static_cast<size_t>(S) * I * sizeof(half), 256u);
+    const size_t counts_bytes = align_up_size(static_cast<size_t>(E) * sizeof(int32_t), 256u);
+    const size_t gids_bytes = align_up_size(static_cast<size_t>(ngroups_max) * sizeof(int32_t), 256u);
+    const size_t goff_bytes = align_up_size(static_cast<size_t>(ngroups_max + 1) * sizeof(int32_t), 256u);
+    const size_t perm_bytes = align_up_size(static_cast<size_t>(S) * sizeof(int32_t), 256u);
+    const size_t tg_bytes = align_up_size(static_cast<size_t>(std::max(1, max_tiles)) * sizeof(int32_t), 256u);
+
+    size_t off = 0;
+    auto* act_buf = reinterpret_cast<half*>(ws + off); off += act_bytes;
+    auto* counts = reinterpret_cast<int32_t*>(ws + off); off += counts_bytes;
+    auto* cursors = reinterpret_cast<int32_t*>(ws + off); off += counts_bytes;
+    auto* gids = reinterpret_cast<int32_t*>(ws + off); off += gids_bytes;
+    auto* goff = reinterpret_cast<int32_t*>(ws + off); off += goff_bytes;
+    auto* perm = reinterpret_cast<int32_t*>(ws + off); off += perm_bytes;
+    auto* inv_perm = reinterpret_cast<int32_t*>(ws + off); off += perm_bytes;
+    auto* tile_grp = reinterpret_cast<int32_t*>(ws + off); off += tg_bytes;
+    auto* tile_base = reinterpret_cast<int32_t*>(ws + off); off += tg_bytes;
+    auto* tile_cnt = reinterpret_cast<int32_t*>(ws + off); off += 256u;
+    auto* down_slice = reinterpret_cast<half*>(ws + off);
+    const size_t avail_down = (ws_bytes > off) ? (ws_bytes - off) : 0u;
+
+    constexpr int kW2Bn = 256;
+    int n_slice = H;
+    const size_t full_down = static_cast<size_t>(S) * H * sizeof(half);
+    if (full_down > avail_down) {
+      int max_cols =
+          static_cast<int>(avail_down / (static_cast<size_t>(S) * sizeof(half)));
+      max_cols = (max_cols / kW2Bn) * kW2Bn;
+      if (max_cols < kW2Bn) max_cols = std::min(H, kW2Bn);
+      const int n_slices = ceil_div(H, max_cols);
+      n_slice = ceil_div(ceil_div(H, n_slices), kW2Bn) * kW2Bn;
+      if (n_slice > max_cols) n_slice = max_cols;
+    }
+
+    st = onecat::detail::check_cuda(
+        cudaMemsetAsync(counts, 0, static_cast<size_t>(E) * sizeof(int32_t),
+                        cu_stream),
+        "moe_qpn cudaMemsetAsync(counts)");
+    if (st != ONECAT_OK) return st;
+
+    st = launch_moe_count_experts(expert_ids, counts, S, E, cu_stream);
+    if (st != ONECAT_OK) return st;
+
+    moe_qpn_compact_prefix_kernel<<<1, 256, 0, cu_stream>>>(
+        counts, cursors, gids, goff, E, ngroups_max);
+    st = check_kernel_launch("moe_qpn_compact_prefix_kernel");
+    if (st != ONECAT_OK) return st;
+
+    st = launch_moe_scatter_slots(expert_ids, cursors, perm, inv_perm, S, E,
+                                  cu_stream);
+    if (st != ONECAT_OK) return st;
+
+    st = onecat::sm70::moe_detail::launch_moe_qpn_prefill_plan_and_w13(
+        w13_qcodes, w13_qscales, w13_gscales, hidden, expert_weights, act_buf,
+        perm, gids, goff, tile_grp, tile_base, tile_cnt, ngroups_max, max_tiles,
+        I, H, top_k, swiglu_limit, cur_dev, cu_stream);
+    if (st != ONECAT_OK) return st;
+
+    for (int n0 = 0; n0 < H; n0 += n_slice) {
+      const int cur_cols = std::min(n_slice, H - n0);
+      const dim3 grid_w2(static_cast<unsigned>(ceil_div(cur_cols >> 5, 8)),
+                         static_cast<unsigned>(max_tiles));
+      if (w2_exact_shape && ((cur_cols & 255) == 0)) {
+        onecat::sm70::moe_detail::moe_qpn_pf_zb_bm64_bn256_w2_kernel<true>
+            <<<grid_w2, 256, 0, cu_stream>>>(
+                w2_qcodes, w2_qscales, w2_gscales, act_buf, down_slice, gids,
+                goff, tile_grp, tile_base, tile_cnt, H, I, n0, n_slice);
+        st = check_kernel_launch("moe_qpn_pf_zb_bm64_bn256_w2_kernel<true>");
+      } else {
+        onecat::sm70::moe_detail::moe_qpn_pf_zb_bm64_bn256_w2_kernel<false>
+            <<<grid_w2, 256, 0, cu_stream>>>(
+                w2_qcodes, w2_qscales, w2_gscales, act_buf, down_slice, gids,
+                goff, tile_grp, tile_base, tile_cnt, H, I, n0, n_slice);
+        st = check_kernel_launch("moe_qpn_pf_zb_bm64_bn256_w2_kernel<false>");
+      }
+      if (st != ONECAT_OK) return st;
+
+      if (n0 == 0 && shared_done_ev != nullptr) {
+        st = onecat_stream_wait_event(stream, shared_done_ev);
+        if (st != ONECAT_OK) return st;
+      }
+
+      if (comm != nullptr && n_slice == H && n0 == 0) {
+        st = onecat_comm_p2p_moe_route_sum_allreduce_fp32(
+            comm, down_slice, inv_perm, shared_fp16, out_f32, M, H, top_k,
+            stream);
+        if (st == ONECAT_OK) return ONECAT_OK;
+        if (st != ONECAT_ERR_UNSUPPORTED) return st;
+      }
+
+      const dim3 grid_sum(static_cast<unsigned>(ceil_div(cur_cols / 4, 256)),
+                          static_cast<unsigned>(std::min(M, 65535)));
+      moe_qpn_route_sum_fp32_kernel<<<grid_sum, 256, 0, cu_stream>>>(
+          down_slice, inv_perm, shared_fp16, out_f32, M, top_k, H, n0, n_slice,
+          cur_cols);
+      st = check_kernel_launch("moe_qpn_route_sum_fp32_kernel");
+      if (st != ONECAT_OK) return st;
+    }
+    return finish_ar();
+  }
+
+  // Mid-batch & V7 fallback workspace partitioning.
+  const bool use_mid = (M <= 192 && fast_shape);
   const bool use_inv_perm = (!use_mid && !(S <= 64 || (S <= 512 && E <= 512)));
   const int max_tiles = (S + 31) / 32 + ngroups_max;
   const size_t act_bytes =
@@ -766,25 +1029,25 @@ OnecatStatus moe_mxfp4_qpn_chunk_fp32(
   }
 
   if (use_mid) {
-    st = launch_moe_qpn_w13_k5120(w13_qcodes, w13_qscales, w13_gscales, hidden,
-                                  expert_weights, act_buf, perm, gids, goff, I,
-                                  top_k, ngroups_max, swiglu_limit, cu_stream);
+    st = launch_moe_qpn_w13_k(w13_qcodes, w13_qscales, w13_gscales, hidden,
+                              expert_weights, act_buf, perm, gids, goff, H, I,
+                              top_k, ngroups_max, swiglu_limit, cu_stream);
     if (st != ONECAT_OK) return st;
 
     const dim3 grid_w2(static_cast<unsigned>(ngroups_max),
                        static_cast<unsigned>(H >> 5));
     if (I == 288) {
       moe_qpn_w2_mid_kernel<288, 9><<<grid_w2, 288, 0, cu_stream>>>(
-          w2_qcodes, w2_qscales, w2_gscales, act_buf, down_slots, perm, gids,
-          goff, H);
+          w2_qcodes, w2_qscales, w2_gscales, act_buf, down_slots, perm, gids, goff, H);
+    } else if (I == 512) {
+      moe_qpn_w2_mid_kernel<512, 8><<<grid_w2, 256, 0, cu_stream>>>(
+          w2_qcodes, w2_qscales, w2_gscales, act_buf, down_slots, perm, gids, goff, H);
     } else if (I == 576) {
       moe_qpn_w2_mid_kernel<576, 6><<<grid_w2, 192, 0, cu_stream>>>(
-          w2_qcodes, w2_qscales, w2_gscales, act_buf, down_slots, perm, gids,
-          goff, H);
+          w2_qcodes, w2_qscales, w2_gscales, act_buf, down_slots, perm, gids, goff, H);
     } else {
       moe_qpn_w2_mid_kernel<640, 10><<<grid_w2, 320, 0, cu_stream>>>(
-          w2_qcodes, w2_qscales, w2_gscales, act_buf, down_slots, perm, gids,
-          goff, H);
+          w2_qcodes, w2_qscales, w2_gscales, act_buf, down_slots, perm, gids, goff, H);
     }
     st = check_kernel_launch("moe_qpn_w2_mid_kernel");
     if (st != ONECAT_OK) return st;
@@ -802,90 +1065,56 @@ OnecatStatus moe_mxfp4_qpn_chunk_fp32(
         "moe_qpn cudaMemsetAsync(tile_cnt)");
     if (st != ONECAT_OK) return st;
 
-    const bool use_bm64 = use_inv_perm && (S >= 16 * E) && ((H % 64) == 0) &&
-                          (I >= 64) && ((I % 32) == 0);
-    if (use_bm64) {
-      moe_qpn_build_mtiles_kernel<64>
-          <<<static_cast<unsigned>(ceil_div(ngroups_max, 256)), 256, 0,
-             cu_stream>>>(goff, ngroups_max, tile_grp, tile_base, tile_cnt);
-      st = check_kernel_launch("moe_qpn_build_mtiles_kernel(64)");
-      if (st != ONECAT_OK) return st;
+    moe_qpn_build_mtiles_kernel<32>
+        <<<static_cast<unsigned>(ceil_div(ngroups_max, 256)), 256, 0,
+           cu_stream>>>(goff, ngroups_max, tile_grp, tile_base, tile_cnt);
+    st = check_kernel_launch("moe_qpn_build_mtiles_kernel(32)");
+    if (st != ONECAT_OK) return st;
 
-      const int mt64 = (S + 63) / 64 + ngroups_max;
-      const dim3 grid_w13(static_cast<unsigned>((((2 * I) >> 5) + 3) / 4),
-                          static_cast<unsigned>(mt64));
-      onecat::sm70::moe_detail::moe_qpn_pf_v8_bm64_kernel<true>
-          <<<grid_w13, 128, 0, cu_stream>>>(
-              w13_qcodes, w13_qscales, w13_gscales, hidden, down_slots, perm,
-              gids, goff, tile_grp, tile_base, tile_cnt, 2 * I, H, top_k);
-      st = check_kernel_launch("moe_qpn_pf_v8_bm64_kernel(w13)");
-      if (st != ONECAT_OK) return st;
-
-      moe_qpn_swiglu_prob_kernel<<<static_cast<unsigned>(S), 128, 0, cu_stream>>>(
-          down_slots, expert_weights, perm, act_buf, S, I, swiglu_limit);
-      st = check_kernel_launch("moe_qpn_swiglu_prob_kernel");
-      if (st != ONECAT_OK) return st;
-
-      const dim3 grid_w2(static_cast<unsigned>(((H >> 5) + 3) / 4),
-                         static_cast<unsigned>(mt64));
-      onecat::sm70::moe_detail::moe_qpn_pf_v8_bm64_kernel<false>
-          <<<grid_w2, 128, 0, cu_stream>>>(
-              w2_qcodes, w2_qscales, w2_gscales, act_buf, down_slots, perm,
-              gids, goff, tile_grp, tile_base, tile_cnt, H, I, top_k);
-      st = check_kernel_launch("moe_qpn_pf_v8_bm64_kernel(w2)");
-      if (st != ONECAT_OK) return st;
+    const dim3 grid_w13(static_cast<unsigned>((((2 * I) >> 5) + 3) / 4),
+                        static_cast<unsigned>(max_tiles));
+    if ((H % 64) == 0) {
+      moe_qpn_pf_v7_gemm_kernel<1, 4, 4, 64, true, true><<<grid_w13, 128, 0, cu_stream>>>(
+          w13_qcodes, w13_qscales, w13_gscales, hidden, down_slots, perm, gids,
+          goff, tile_grp, tile_base, tile_cnt, 2 * I, H, top_k);
     } else {
-      moe_qpn_build_mtiles_kernel<32>
-          <<<static_cast<unsigned>(ceil_div(ngroups_max, 256)), 256, 0,
-             cu_stream>>>(goff, ngroups_max, tile_grp, tile_base, tile_cnt);
-      st = check_kernel_launch("moe_qpn_build_mtiles_kernel(32)");
-      if (st != ONECAT_OK) return st;
-
-      const dim3 grid_w13(static_cast<unsigned>((((2 * I) >> 5) + 3) / 4),
-                          static_cast<unsigned>(max_tiles));
-      if ((H % 64) == 0) {
-        moe_qpn_pf_v7_gemm_kernel<1, 4, 4, 64, true, true><<<grid_w13, 128, 0, cu_stream>>>(
-            w13_qcodes, w13_qscales, w13_gscales, hidden, down_slots, perm, gids,
-            goff, tile_grp, tile_base, tile_cnt, 2 * I, H, top_k);
-      } else {
-        moe_qpn_pf_v7_gemm_kernel<1, 4, 4, 32, true, true><<<grid_w13, 128, 0, cu_stream>>>(
-            w13_qcodes, w13_qscales, w13_gscales, hidden, down_slots, perm, gids,
-            goff, tile_grp, tile_base, tile_cnt, 2 * I, H, top_k);
-      }
-      st = check_kernel_launch("moe_qpn_pf_v7_gemm_kernel(w13)");
-      if (st != ONECAT_OK) return st;
-
-      moe_qpn_swiglu_prob_kernel<<<static_cast<unsigned>(S), 128, 0, cu_stream>>>(
-          down_slots, expert_weights, perm, act_buf, S, I, swiglu_limit);
-      st = check_kernel_launch("moe_qpn_swiglu_prob_kernel");
-      if (st != ONECAT_OK) return st;
-
-      const dim3 grid_w2(static_cast<unsigned>(((H >> 5) + 3) / 4),
-                         static_cast<unsigned>(max_tiles));
-      if ((I % 64) == 0) {
-        if (use_inv_perm) {
-          moe_qpn_pf_v7_gemm_kernel<1, 4, 4, 64, false, true><<<grid_w2, 128, 0, cu_stream>>>(
-              w2_qcodes, w2_qscales, w2_gscales, act_buf, down_slots, perm, gids,
-              goff, tile_grp, tile_base, tile_cnt, H, I, top_k);
-        } else {
-          moe_qpn_pf_v7_gemm_kernel<1, 4, 4, 64, false, false><<<grid_w2, 128, 0, cu_stream>>>(
-              w2_qcodes, w2_qscales, w2_gscales, act_buf, down_slots, perm, gids,
-              goff, tile_grp, tile_base, tile_cnt, H, I, top_k);
-        }
-      } else {
-        if (use_inv_perm) {
-          moe_qpn_pf_v7_gemm_kernel<1, 4, 4, 32, false, true><<<grid_w2, 128, 0, cu_stream>>>(
-              w2_qcodes, w2_qscales, w2_gscales, act_buf, down_slots, perm, gids,
-              goff, tile_grp, tile_base, tile_cnt, H, I, top_k);
-        } else {
-          moe_qpn_pf_v7_gemm_kernel<1, 4, 4, 32, false, false><<<grid_w2, 128, 0, cu_stream>>>(
-              w2_qcodes, w2_qscales, w2_gscales, act_buf, down_slots, perm, gids,
-              goff, tile_grp, tile_base, tile_cnt, H, I, top_k);
-        }
-      }
-      st = check_kernel_launch("moe_qpn_pf_v7_gemm_kernel(w2)");
-      if (st != ONECAT_OK) return st;
+      moe_qpn_pf_v7_gemm_kernel<1, 4, 4, 32, true, true><<<grid_w13, 128, 0, cu_stream>>>(
+          w13_qcodes, w13_qscales, w13_gscales, hidden, down_slots, perm, gids,
+          goff, tile_grp, tile_base, tile_cnt, 2 * I, H, top_k);
     }
+    st = check_kernel_launch("moe_qpn_pf_v7_gemm_kernel(w13)");
+    if (st != ONECAT_OK) return st;
+
+    moe_qpn_swiglu_prob_kernel<<<static_cast<unsigned>(S), 128, 0, cu_stream>>>(
+        down_slots, expert_weights, perm, act_buf, S, I, swiglu_limit);
+    st = check_kernel_launch("moe_qpn_swiglu_prob_kernel");
+    if (st != ONECAT_OK) return st;
+
+    const dim3 grid_w2(static_cast<unsigned>(((H >> 5) + 3) / 4),
+                       static_cast<unsigned>(max_tiles));
+    if ((I % 64) == 0) {
+      if (use_inv_perm) {
+        moe_qpn_pf_v7_gemm_kernel<1, 4, 4, 64, false, true><<<grid_w2, 128, 0, cu_stream>>>(
+            w2_qcodes, w2_qscales, w2_gscales, act_buf, down_slots, perm, gids,
+            goff, tile_grp, tile_base, tile_cnt, H, I, top_k);
+      } else {
+        moe_qpn_pf_v7_gemm_kernel<1, 4, 4, 64, false, false><<<grid_w2, 128, 0, cu_stream>>>(
+            w2_qcodes, w2_qscales, w2_gscales, act_buf, down_slots, perm, gids,
+            goff, tile_grp, tile_base, tile_cnt, H, I, top_k);
+      }
+    } else {
+      if (use_inv_perm) {
+        moe_qpn_pf_v7_gemm_kernel<1, 4, 4, 32, false, true><<<grid_w2, 128, 0, cu_stream>>>(
+            w2_qcodes, w2_qscales, w2_gscales, act_buf, down_slots, perm, gids,
+            goff, tile_grp, tile_base, tile_cnt, H, I, top_k);
+      } else {
+        moe_qpn_pf_v7_gemm_kernel<1, 4, 4, 32, false, false><<<grid_w2, 128, 0, cu_stream>>>(
+            w2_qcodes, w2_qscales, w2_gscales, act_buf, down_slots, perm, gids,
+            goff, tile_grp, tile_base, tile_cnt, H, I, top_k);
+      }
+    }
+    st = check_kernel_launch("moe_qpn_pf_v7_gemm_kernel(w2)");
+    if (st != ONECAT_OK) return st;
   }
 
   if (shared_done_ev != nullptr) {
@@ -896,365 +1125,24 @@ OnecatStatus moe_mxfp4_qpn_chunk_fp32(
   const dim3 grid_sum(static_cast<unsigned>(ceil_div(H / 4, 256)),
                       static_cast<unsigned>(std::min(M, 65535)));
   moe_qpn_route_sum_fp32_kernel<<<grid_sum, 256, 0, cu_stream>>>(
-      down_slots, inv_perm, shared_fp16, out_f32, M, top_k, H);
-  return check_kernel_launch("moe_qpn_route_sum_fp32_kernel");
-}
-
-// Zero-SMEM, Zero-Barrier 1-warp-per-token DeepSeek-V4.1 sqrt(softplus) router
-// (E=384 K=6 and DSpark5 E=128 K=3):
-//   - Precomputed=true  (M<=16): 1 warp/CTA (M SMs in parallel), reads float2
-//     (sc, ch) from L2, zero exp/log/sqrt, zero __syncthreads()!
-//   - Precomputed=false (M>16) : 8 warps/CTA, 128-bit float4 coalesced loads,
-//     zero SMEM, zero __syncthreads(), lmem == 0!
-template <int E, int K, bool Precomputed>
-__global__ __launch_bounds__(Precomputed ? 32 : 256, Precomputed ? 16 : 4) void
-v41_router_topk_sqrtsoftplus_kernel(
-    const float* __restrict__ logits_or_pairs_fp32,
-    const float* __restrict__ bias_fp32, int32_t* __restrict__ out_ids,
-    float* __restrict__ out_weights, int32_t num_tokens,
-    float routed_scaling_factor, bool norm_topk_prob) {
-  constexpr int ITEMS = E / 32;
-  const int warp = Precomputed ? 0 : (static_cast<int>(threadIdx.x) >> 5);
-  const int lane = static_cast<int>(threadIdx.x) & 31;
-  const int tok = Precomputed ? static_cast<int>(blockIdx.x)
-                              : (static_cast<int>(blockIdx.x) * 8 + warp);
-  if (tok >= num_tokens) return;
-
-  float sc[ITEMS];
-  float ch[ITEMS];
-  if constexpr (Precomputed) {
-    const float2* row = reinterpret_cast<const float2*>(logits_or_pairs_fp32) +
-                        static_cast<size_t>(tok) * E;
-#pragma unroll
-    for (int i = 0; i < ITEMS; ++i) {
-      const float2 p = __ldg(row + i * 32 + lane);
-      sc[i] = p.x;
-      ch[i] = p.y;
-    }
-  } else {
-    constexpr int VEC4S = ITEMS / 4;
-    const float4* r4 = reinterpret_cast<const float4*>(
-        logits_or_pairs_fp32 + static_cast<size_t>(tok) * E);
-    const float4* b4 = reinterpret_cast<const float4*>(bias_fp32);
-#pragma unroll
-    for (int v = 0; v < VEC4S; ++v) {
-      const int idx4 = v * 32 + lane;
-      const float4 xv = __ldg(r4 + idx4);
-      const float4 bv =
-          (b4 != nullptr) ? __ldg(b4 + idx4) : make_float4(0.0f, 0.0f, 0.0f, 0.0f);
-      const float xs[4] = {xv.x, xv.y, xv.z, xv.w};
-      const float bs[4] = {bv.x, bv.y, bv.z, bv.w};
-#pragma unroll
-      for (int c = 0; c < 4; ++c) {
-        const float x = xs[c];
-        const float sp =
-            (x > 20.0f) ? x
-                        : ((x < -20.0f) ? __expf(x) : __logf(1.0f + __expf(x)));
-        const float s = sqrtf(fmaxf(sp, 0.0f));
-        sc[v * 4 + c] = s;
-        ch[v * 4 + c] = s + bs[c];
-      }
-    }
-  }
-
-  int32_t win_ids[K];
-  float win_ws[K];
-  float sum_w = 0.0f;
-
-#pragma unroll
-  for (int k = 0; k < K; ++k) {
-    float bv = -INFINITY;
-    int32_t be = E;
-#pragma unroll
-    for (int i = 0; i < ITEMS; ++i) {
-      const int e = Precomputed ? (i * 32 + lane)
-                                : (((i >> 2) * 32 + lane) * 4 + (i & 3));
-      const float v = ch[i];
-      if (v > bv || (v == bv && e < be)) {
-        bv = v;
-        be = e;
-      }
-    }
-#pragma unroll
-    for (int mask = 16; mask > 0; mask >>= 1) {
-      const float ov = __shfl_xor_sync(0xFFFFFFFFu, bv, mask);
-      const int32_t oe = __shfl_xor_sync(0xFFFFFFFFu, be, mask);
-      if (ov > bv || (ov == bv && oe < be)) {
-        bv = ov;
-        be = oe;
-      }
-    }
-    if (be < 0 || be >= E) be = 0;
-    float w_owner = 0.0f;
-#pragma unroll
-    for (int i = 0; i < ITEMS; ++i) {
-      const int e = Precomputed ? (i * 32 + lane)
-                                : (((i >> 2) * 32 + lane) * 4 + (i & 3));
-      if (e == be) {
-        w_owner = sc[i];
-        ch[i] = -INFINITY;
-      }
-    }
-    const int owner_lane = Precomputed ? (be & 31) : ((be >> 2) & 31);
-    const float w_val = __shfl_sync(0xFFFFFFFFu, w_owner, owner_lane);
-    win_ids[k] = be;
-    win_ws[k] = w_val;
-    sum_w += w_val;
-  }
-
-  if (lane == 0) {
-    float scale = routed_scaling_factor;
-    if (norm_topk_prob) {
-      scale /= fmaxf(sum_w, 1e-20f);
-    }
-    const size_t out_off = static_cast<size_t>(tok) * K;
-#pragma unroll
-    for (int k = 0; k < K; ++k) {
-      out_ids[out_off + k] = win_ids[k];
-      out_weights[out_off + k] = win_ws[k] * scale;
-    }
-  }
-}
-
-// Ultra-fast 1-CTA-per-expert Router GEMV + sqrt(softplus) + bias for M <= 16:
-// grid=(E, ceil_div(M, 8)), 128 threads (4 warps cooperating on K=5120 -> ONLY
-// 5 uint4 loads/thread, ZERO SMEM & ZERO __syncthreads() in K-loop!).
-// Bit-exact deterministic accumulation order across all M = 1..16!
-__global__ __launch_bounds__(128, 8) void v41_router_gemv_scores_kernel(
-    const half* __restrict__ x_fp16, const half* __restrict__ w_fp16,
-    const float* __restrict__ bias_fp32, float2* __restrict__ out_pairs,
-    int32_t num_tokens, int32_t num_experts, int32_t hidden_size) {
-  __shared__ float s_w[4][8];
-
-  const int e = static_cast<int>(blockIdx.x);
-  if (e >= num_experts) return;
-
-  const int tid = static_cast<int>(threadIdx.x);
-  const int warp = tid >> 5;
-  const int lane = tid & 31;
-  const half* w_row = w_fp16 + static_cast<size_t>(e) * hidden_size;
-
-  for (int tok_base = static_cast<int>(blockIdx.y) * 8; tok_base < num_tokens;
-       tok_base += static_cast<int>(gridDim.y) * 8) {
-    const int bm = min(8, num_tokens - tok_base);
-
-    float acc[8] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
-    for (int k = tid * 8; k < hidden_size; k += 1024) {
-      const uint4 wv = __ldg(reinterpret_cast<const uint4*>(w_row + k));
-      const float2 wf0 = __half22float2(*reinterpret_cast<const half2*>(&wv.x));
-      const float2 wf1 = __half22float2(*reinterpret_cast<const half2*>(&wv.y));
-      const float2 wf2 = __half22float2(*reinterpret_cast<const half2*>(&wv.z));
-      const float2 wf3 = __half22float2(*reinterpret_cast<const half2*>(&wv.w));
-#pragma unroll
-      for (int m = 0; m < 8; ++m) {
-        if (m < bm) {
-          const uint4 xv = __ldg(reinterpret_cast<const uint4*>(
-              x_fp16 + static_cast<size_t>(tok_base + m) * hidden_size + k));
-          const float2 xf0 =
-              __half22float2(*reinterpret_cast<const half2*>(&xv.x));
-          const float2 xf1 =
-              __half22float2(*reinterpret_cast<const half2*>(&xv.y));
-          const float2 xf2 =
-              __half22float2(*reinterpret_cast<const half2*>(&xv.z));
-          const float2 xf3 =
-              __half22float2(*reinterpret_cast<const half2*>(&xv.w));
-          float a = acc[m];
-          a = fmaf(xf0.x, wf0.x, a);
-          a = fmaf(xf0.y, wf0.y, a);
-          a = fmaf(xf1.x, wf1.x, a);
-          a = fmaf(xf1.y, wf1.y, a);
-          a = fmaf(xf2.x, wf2.x, a);
-          a = fmaf(xf2.y, wf2.y, a);
-          a = fmaf(xf3.x, wf3.x, a);
-          a = fmaf(xf3.y, wf3.y, a);
-          acc[m] = a;
-        }
-      }
-    }
-
-#pragma unroll
-    for (int m = 0; m < 8; ++m) {
-      if (m < bm) {
-        float x = acc[m];
-#pragma unroll
-        for (int mask = 16; mask > 0; mask >>= 1) {
-          x += __shfl_xor_sync(0xFFFFFFFFu, x, mask);
-        }
-        if (lane == 0) s_w[warp][m] = x;
-      }
-    }
-    __syncthreads();
-
-    if (warp == 0 && lane < bm) {
-      const float x =
-          (s_w[0][lane] + s_w[1][lane]) + (s_w[2][lane] + s_w[3][lane]);
-      const float sp =
-          (x > 20.0f) ? x
-                      : ((x < -20.0f) ? __expf(x) : __logf(1.0f + __expf(x)));
-      const float s = sqrtf(fmaxf(sp, 0.0f));
-      const float b = (bias_fp32 != nullptr) ? __ldg(bias_fp32 + e) : 0.0f;
-      out_pairs[static_cast<size_t>(tok_base + lane) * num_experts + e] =
-          make_float2(s, s + b);
-    }
-    __syncthreads();
-  }
-}
-
-__global__ __launch_bounds__(256, 4) void moe_router_gemv_scores_generic_kernel(
-    const half* __restrict__ x_fp16, const half* __restrict__ w_fp16,
-    const float* __restrict__ bias_fp32, float2* __restrict__ out_pairs,
-    int32_t num_tokens, int32_t num_experts, int32_t hidden_size) {
-  __shared__ float s_red[8];
-  const int32_t e = static_cast<int32_t>(blockIdx.x);
-  const int32_t tid = static_cast<int32_t>(threadIdx.x);
-  if (e >= num_experts) return;
-
-  const half* w_row = w_fp16 + static_cast<size_t>(e) * hidden_size;
-  for (int32_t tok = static_cast<int32_t>(blockIdx.y); tok < num_tokens;
-       tok += static_cast<int32_t>(gridDim.y)) {
-    const half* x_row = x_fp16 + static_cast<size_t>(tok) * hidden_size;
-    float acc = 0.0f;
-    for (int32_t k = tid; k < hidden_size; k += 256) {
-      acc = fmaf(__half2float(__ldg(x_row + k)), __half2float(__ldg(w_row + k)),
-                 acc);
-    }
-    const float x = onecat::sm70::block_reduce_sum<8>(acc, s_red);
-    if (tid == 0) {
-      const float sp =
-          (x > 20.0f) ? x
-                      : ((x < -20.0f) ? __expf(x) : __logf(1.0f + __expf(x)));
-      const float s = sqrtf(fmaxf(sp, 0.0f));
-      const float b = (bias_fp32 != nullptr) ? __ldg(bias_fp32 + e) : 0.0f;
-      out_pairs[static_cast<size_t>(tok) * num_experts + e] =
-          make_float2(s, s + b);
-    }
-    __syncthreads();
-  }
-}
-
-template <bool Precomputed>
-__global__
-__launch_bounds__(256, 4) void moe_router_topk_sqrtsoftplus_generic_kernel(
-    const float* __restrict__ logits_or_pairs_fp32,
-    const float* __restrict__ bias_fp32, int32_t* __restrict__ out_ids,
-    float* __restrict__ out_weights, int32_t num_tokens, int32_t num_experts,
-    int32_t top_k, float routed_scaling_factor, bool norm_topk_prob) {
-  __shared__ float s_wv[8];
-  __shared__ int32_t s_wi[8];
-  __shared__ float s_ws[8];
-
-  const int32_t tok = static_cast<int32_t>(blockIdx.x);
-  if (tok >= num_tokens) return;
-  const int32_t tid = static_cast<int32_t>(threadIdx.x);
-  const int32_t warp = tid >> 5;
-  const int32_t lane = tid & 31;
-  const size_t out_off = static_cast<size_t>(tok) * top_k;
-
-  auto eval_pair = [&](int32_t e) -> float2 {
-    if constexpr (Precomputed) {
-      return __ldg(reinterpret_cast<const float2*>(logits_or_pairs_fp32) +
-                   static_cast<size_t>(tok) * num_experts + e);
-    } else {
-      const float x = __ldg(logits_or_pairs_fp32 +
-                            static_cast<size_t>(tok) * num_experts + e);
-      const float sp =
-          (x > 20.0f) ? x
-                      : ((x < -20.0f) ? __expf(x) : __logf(1.0f + __expf(x)));
-      const float s = sqrtf(fmaxf(sp, 0.0f));
-      const float b = (bias_fp32 != nullptr) ? __ldg(bias_fp32 + e) : 0.0f;
-      return make_float2(s, s + b);
-    }
-  };
-
-  float prev_val = INFINITY;
-  int32_t prev_id = -1;
-  float sum_w = 0.0f;
-
-  for (int32_t k = 0; k < top_k; ++k) {
-    float bv = -INFINITY;
-    int32_t bi = num_experts;
-    float bs = 0.0f;
-    for (int32_t e = tid; e < num_experts; e += 256) {
-      const float2 p = eval_pair(e);
-      if (p.y < prev_val || (p.y == prev_val && e > prev_id)) {
-        if (p.y > bv || (p.y == bv && e < bi)) {
-          bv = p.y;
-          bi = e;
-          bs = p.x;
-        }
-      }
-    }
-#pragma unroll
-    for (int off = 16; off > 0; off >>= 1) {
-      const float ov = __shfl_xor_sync(0xffffffffu, bv, off);
-      const int32_t oi = __shfl_xor_sync(0xffffffffu, bi, off);
-      const float os = __shfl_xor_sync(0xffffffffu, bs, off);
-      if (ov > bv || (ov == bv && oi < bi)) {
-        bv = ov;
-        bi = oi;
-        bs = os;
-      }
-    }
-    if (lane == 0) {
-      s_wv[warp] = bv;
-      s_wi[warp] = bi;
-      s_ws[warp] = bs;
-    }
-    __syncthreads();
-    if (warp == 0) {
-      float v = (lane < 8) ? s_wv[lane] : -INFINITY;
-      int32_t id = (lane < 8) ? s_wi[lane] : num_experts;
-      float sc = (lane < 8) ? s_ws[lane] : 0.0f;
-#pragma unroll
-      for (int off = 4; off > 0; off >>= 1) {
-        const float ov = __shfl_xor_sync(0xffffffffu, v, off);
-        const int32_t oi = __shfl_xor_sync(0xffffffffu, id, off);
-        const float os = __shfl_xor_sync(0xffffffffu, sc, off);
-        if (ov > v || (ov == v && oi < id)) {
-          v = ov;
-          id = oi;
-          sc = os;
-        }
-      }
-      if (lane == 0) {
-        s_wv[0] = v;
-        s_wi[0] = id;
-        s_ws[0] = sc;
-      }
-    }
-    __syncthreads();
-    prev_val = s_wv[0];
-    prev_id = s_wi[0];
-    sum_w += s_ws[0];
-    if (tid == 0) {
-      const int32_t safe_id =
-          (prev_id >= 0 && prev_id < num_experts) ? prev_id : 0;
-      out_ids[out_off + k] = safe_id;
-      out_weights[out_off + k] = s_ws[0];
-    }
-    __syncthreads();
-  }
-
-  const float scale =
-      (norm_topk_prob && sum_w > 0.0f)
-          ? (routed_scaling_factor / (sum_w + 1e-20f))
-          : routed_scaling_factor;
-  for (int32_t k = tid; k < top_k; k += 256) {
-    out_weights[out_off + k] *= scale;
-  }
+      down_slots, inv_perm, shared_fp16, out_f32, M, top_k, H, 0, H, H);
+  st = check_kernel_launch("moe_qpn_route_sum_fp32_kernel");
+  return (st == ONECAT_OK) ? finish_ar() : st;
 }
 
 }  // namespace
 
+#include "moe_mxfp4_router_kernels.cuh"
+
 static OnecatStatus moe_mxfp4_qpn_forward_impl(
-    OnecatSession sess, const void* hidden_states, const void* w13_qcodes,
-    const void* w13_qscales, const float* w13_gscales, const void* w2_qcodes,
-    const void* w2_qscales, const float* w2_gscales, const int32_t* expert_ids,
-    const float* expert_weights, const void* shared_out_fp16,
-    OnecatEvent shared_done_event, float* output_fp32, void* workspace,
-    size_t workspace_bytes, int32_t num_tokens, int32_t num_experts,
-    int32_t top_k, int32_t hidden_size, int32_t intermediate_size,
-    float swiglu_limit, OnecatStream stream) {
+    OnecatSession sess, OnecatComm comm, const void* hidden_states,
+    const void* w13_qcodes, const void* w13_qscales, const float* w13_gscales,
+    const void* w2_qcodes, const void* w2_qscales, const float* w2_gscales,
+    const int32_t* expert_ids, const float* expert_weights,
+    const void* shared_out_fp16, OnecatEvent shared_done_event,
+    float* output_fp32, void* workspace, size_t workspace_bytes,
+    int32_t num_tokens, int32_t num_experts, int32_t top_k, int32_t hidden_size,
+    int32_t intermediate_size, float swiglu_limit, OnecatStream stream) {
   if (num_tokens < 0 || num_experts <= 0 || top_k <= 0 || hidden_size <= 0 ||
       intermediate_size <= 0 || (hidden_size % 32) != 0 ||
       (intermediate_size % 32) != 0) {
@@ -1292,7 +1180,8 @@ static OnecatStatus moe_mxfp4_qpn_forward_impl(
   auto* ws = static_cast<uint8_t*>(workspace);
 
   // Compute max tokens per chunk that fits workspace_bytes (avoiding OOM for
-  // any prompt length).
+  // any prompt length). On the bm64 prefill path, prefer N-slicing W2 over
+  // token chunking so W13 weights are read once.
   const size_t fixed_meta =
       align_up_size(static_cast<size_t>(num_experts) * 4u, 256u) * 6u + 4096u;
   const size_t per_tok_bytes =
@@ -1302,19 +1191,59 @@ static OnecatStatus moe_mxfp4_qpn_forward_impl(
                sizeof(half) +
            16u) +
       64u;
-  int max_chunk = num_tokens;
-  if (num_tokens > 8 && workspace_bytes > fixed_meta) {
-    const size_t fit = (workspace_bytes - fixed_meta) / per_tok_bytes;
-    if (fit < static_cast<size_t>(max_chunk)) {
-      max_chunk = std::max(1, static_cast<int>(fit));
-    }
-  }
+  const bool shape_allows_bm64 =
+      ((hidden_size % 64) == 0) && (intermediate_size >= 64) &&
+      ((intermediate_size % 32) == 0);
 
-  for (int t0 = 0; t0 < num_tokens; t0 += max_chunk) {
-    const int cm = std::min(max_chunk, num_tokens - t0);
+  for (int t0 = 0; t0 < num_tokens;) {
+    const int rem = num_tokens - t0;
+    const int64_t rem_s = static_cast<int64_t>(rem) * top_k;
+    int cm = rem;
+    if (shape_allows_bm64 &&
+        !(rem <= 192 && qpn_is_fast_shape(hidden_size, intermediate_size)) &&
+        rem_s >= 16LL * num_experts && (rem_s > 512LL || num_experts > 512)) {
+      if (!qpn_can_use_bm64(cm, num_experts, top_k, hidden_size,
+                            intermediate_size) ||
+          qpn_bm64_min_ws(cm, num_experts, top_k, hidden_size,
+                          intermediate_size) > workspace_bytes) {
+        int lo = 1;
+        int hi = rem;
+        while (lo < hi) {
+          const int mid = lo + ((hi - lo + 1) >> 1);
+          const int64_t sm = static_cast<int64_t>(mid) * top_k;
+          const int64_t ng = std::min<int64_t>(sm, num_experts);
+          const int64_t mt64 = ng + (sm - ng) / 64LL;
+          if (sm <= 2147483647LL && mt64 <= 65535LL &&
+              qpn_bm64_min_ws(mid, num_experts, top_k, hidden_size,
+                              intermediate_size) <= workspace_bytes) {
+            lo = mid;
+          } else {
+            hi = mid - 1;
+          }
+        }
+        cm = lo;
+      }
+      if (!qpn_can_use_bm64(cm, num_experts, top_k, hidden_size,
+                            intermediate_size)) {
+        cm = rem;
+        if (rem > 8 && workspace_bytes > fixed_meta) {
+          const size_t fit = (workspace_bytes - fixed_meta) / per_tok_bytes;
+          if (fit < static_cast<size_t>(cm)) {
+            cm = std::max(1, static_cast<int>(fit));
+          }
+        }
+      }
+    } else if (rem > 8 && workspace_bytes > fixed_meta) {
+      const size_t fit = (workspace_bytes - fixed_meta) / per_tok_bytes;
+      if (fit < static_cast<size_t>(cm)) {
+        cm = std::max(1, static_cast<int>(fit));
+      }
+    }
+
     OnecatStatus st = moe_mxfp4_qpn_chunk_fp32(
-        x_h + static_cast<size_t>(t0) * hidden_size, w13c, w13s, w13_gscales,
-        w2c, w2s, w2_gscales, expert_ids + static_cast<size_t>(t0) * top_k,
+        comm, x_h + static_cast<size_t>(t0) * hidden_size, w13c, w13s,
+        w13_gscales, w2c, w2s, w2_gscales,
+        expert_ids + static_cast<size_t>(t0) * top_k,
         expert_weights + static_cast<size_t>(t0) * top_k,
         sh_h ? (sh_h + static_cast<size_t>(t0) * hidden_size) : nullptr,
         (t0 == 0) ? shared_done_event : nullptr,
@@ -1322,42 +1251,50 @@ static OnecatStatus moe_mxfp4_qpn_forward_impl(
         workspace_bytes, cm, num_experts, top_k, hidden_size, intermediate_size,
         swiglu_limit, stream, cu_stream);
     if (st != ONECAT_OK) return st;
+    t0 += cm;
   }
   return ONECAT_OK;
+}
+
+static OnecatStatus moe_mxfp4_qpn_forward_desc_impl(
+    OnecatSession sess, OnecatComm comm, const OnecatMoeMxfp4ForwardDesc* desc,
+    bool use_ev, const char* caller, OnecatStream stream) {
+  if (desc == nullptr) {
+    onecat::detail::set_last_error(caller);
+    return ONECAT_ERR_INVALID_ARG;
+  }
+  return moe_mxfp4_qpn_forward_impl(
+      sess, comm, desc->hidden_states, desc->w13_qcodes, desc->w13_qscales,
+      desc->w13_gscales, desc->w2_qcodes, desc->w2_qscales, desc->w2_gscales,
+      desc->expert_ids, desc->expert_weights, desc->shared_out_fp16,
+      use_ev ? desc->shared_done_event : nullptr, desc->output_fp32,
+      desc->workspace, desc->workspace_bytes, desc->num_tokens,
+      desc->num_experts, desc->top_k, desc->hidden_size,
+      desc->intermediate_size, desc->swiglu_limit, stream);
 }
 
 extern "C" OnecatStatus onecat_moe_mxfp4_qpn_forward_fp32(
     OnecatSession sess, const OnecatMoeMxfp4ForwardDesc* desc,
     OnecatStream stream) {
-  if (desc == nullptr) {
-    onecat::detail::set_last_error(
-        "onecat_moe_mxfp4_qpn_forward_fp32: null desc");
-    return ONECAT_ERR_INVALID_ARG;
-  }
-  return moe_mxfp4_qpn_forward_impl(
-      sess, desc->hidden_states, desc->w13_qcodes, desc->w13_qscales,
-      desc->w13_gscales, desc->w2_qcodes, desc->w2_qscales, desc->w2_gscales,
-      desc->expert_ids, desc->expert_weights, desc->shared_out_fp16, nullptr,
-      desc->output_fp32, desc->workspace, desc->workspace_bytes,
-      desc->num_tokens, desc->num_experts, desc->top_k, desc->hidden_size,
-      desc->intermediate_size, desc->swiglu_limit, stream);
+  return moe_mxfp4_qpn_forward_desc_impl(
+      sess, nullptr, desc, false, "onecat_moe_mxfp4_qpn_forward_fp32: null desc",
+      stream);
 }
 
 extern "C" OnecatStatus onecat_moe_mxfp4_qpn_forward_overlap_fp32(
     OnecatSession sess, const OnecatMoeMxfp4ForwardDesc* desc,
     OnecatStream stream) {
-  if (desc == nullptr) {
-    onecat::detail::set_last_error(
-        "onecat_moe_mxfp4_qpn_forward_overlap_fp32: null desc");
-    return ONECAT_ERR_INVALID_ARG;
-  }
-  return moe_mxfp4_qpn_forward_impl(
-      sess, desc->hidden_states, desc->w13_qcodes, desc->w13_qscales,
-      desc->w13_gscales, desc->w2_qcodes, desc->w2_qscales, desc->w2_gscales,
-      desc->expert_ids, desc->expert_weights, desc->shared_out_fp16,
-      desc->shared_done_event, desc->output_fp32, desc->workspace,
-      desc->workspace_bytes, desc->num_tokens, desc->num_experts, desc->top_k,
-      desc->hidden_size, desc->intermediate_size, desc->swiglu_limit, stream);
+  return moe_mxfp4_qpn_forward_desc_impl(
+      sess, nullptr, desc, true,
+      "onecat_moe_mxfp4_qpn_forward_overlap_fp32: null desc", stream);
+}
+
+extern "C" OnecatStatus onecat_moe_mxfp4_qpn_forward_overlap_ar_fp32(
+    OnecatSession sess, OnecatComm comm, const OnecatMoeMxfp4ForwardDesc* desc,
+    OnecatStream stream) {
+  return moe_mxfp4_qpn_forward_desc_impl(
+      sess, comm, desc, true,
+      "onecat_moe_mxfp4_qpn_forward_overlap_ar_fp32: null desc", stream);
 }
 
 extern "C" OnecatStatus onecat_moe_router_topk_sqrtsoftplus_fp32(

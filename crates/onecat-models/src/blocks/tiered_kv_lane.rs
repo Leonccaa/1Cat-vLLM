@@ -2,7 +2,7 @@
 // Copyright (c) 2025-2026 1CatAI and contributors
 // 1CatRT V2 — Per-Lane Scratch & Async Write-Behind Stream for `TieredKvShared`.
 
-use anyhow::{Result, bail};
+use anyhow::{Context, Result, bail};
 use onecat_ops::attention as ops_attn;
 use onecat_ops::mem as ops_mem;
 use onecat_ops::{
@@ -11,6 +11,7 @@ use onecat_ops::{
 };
 
 use super::{PagedKvArena, TieredKvShared};
+use crate::runner_io::StepInput;
 
 /// Private (`Send`, per-runner) scratch buffers and dedicated async write-behind stream.
 /// Main Path uses `lane_id = 0`; concurrent Mini-PD Prefill Lane uses `lane_id = 1`.
@@ -28,6 +29,8 @@ pub struct TieredKvLaneScratch {
     d_sub_q_start_table: DeviceBuffer,
     d_sub_zero_t2s: DeviceBuffer,
     h_query_start_loc: Vec<i32>,
+    /// The most KV pages of the staged sequences on one DCP rank: all of them, and of one sequence.
+    seq_pages: (usize, usize),
     write_behind_stream: Stream,
     ev_kv_written: Vec<Event>,
     ev_flush_done: Event,
@@ -71,16 +74,28 @@ impl TieredKvLaneScratch {
             d_sub_q_start_table,
             d_sub_zero_t2s: sess.alloc_zeroed(max_t * 4, stream)?,
             h_query_start_loc: Vec::with_capacity(max_b + 1),
+            seq_pages: (0, 0),
             write_behind_stream: Stream::new(sess, false)?,
             ev_kv_written,
             ev_flush_done: Event::new(sess, false)?,
         })
     }
 
-    #[inline]
-    pub fn stage_query_start_loc(&mut self, query_start_loc: &[i32]) {
+    /// Keeps what a prompt pass has to know on the host about its sequences.
+    pub fn stage_sequences(&mut self, shared: &TieredKvShared, step: &StepInput) {
         self.h_query_start_loc.clear();
-        self.h_query_start_loc.extend_from_slice(query_start_loc);
+        self.h_query_start_loc
+            .extend_from_slice(&step.query_start_loc);
+        self.seq_pages = if shared.is_overflow_active() {
+            shared.most_pages_of_a_rank(step)
+        } else {
+            (0, 0)
+        };
+    }
+
+    #[inline]
+    pub fn seq_pages(&self) -> (usize, usize) {
+        self.seq_pages
     }
 
     #[inline]
@@ -179,6 +194,40 @@ impl TieredKvLaneScratch {
         num_tokens: i32,
         compute_stream: OnecatStream,
     ) -> Result<bool> {
+        if shared.supports_async_write_behind() {
+            let wb = self.write_behind_stream.raw();
+            let written = self
+                .ev_kv_written
+                .get(layer_idx)
+                .context("missing write-behind event for KV layer")?;
+            ops_mem::event_record(written, compute_stream)?;
+            ops_mem::stream_wait_event(wb, written)?;
+            self.flush_layer_inline(shared, kv_arena, layer_idx, virtual_slots, num_tokens, wb)?;
+            ops_mem::event_record(&self.ev_flush_done, wb)?;
+            Ok(true)
+        } else {
+            self.flush_layer_inline(
+                shared,
+                kv_arena,
+                layer_idx,
+                virtual_slots,
+                num_tokens,
+                compute_stream,
+            )?;
+            Ok(false)
+        }
+    }
+
+    /// Order the flush before the next read or scratch reuse on the same stream.
+    pub(crate) fn flush_layer_inline(
+        &self,
+        shared: &TieredKvShared,
+        kv_arena: &PagedKvArena,
+        layer_idx: usize,
+        virtual_slots: DevicePtr,
+        num_tokens: i32,
+        stream: OnecatStream,
+    ) -> Result<()> {
         if layer_idx >= self.num_layers {
             bail!(
                 "TieredKvLaneScratch::flush_layer_writes: layer_idx {layer_idx} >= {}",
@@ -193,17 +242,7 @@ impl TieredKvLaneScratch {
                 .as_typed_mut_ptr::<i32>(),
             num_tokens,
         };
-        if shared.supports_async_write_behind() {
-            let wb = self.write_behind_stream.raw();
-            ops_mem::event_record(&self.ev_kv_written[layer_idx], compute_stream)?;
-            ops_mem::stream_wait_event(wb, &self.ev_kv_written[layer_idx])?;
-            ops_attn::tiered_kv_flush_writes(&layer_desc, &write_desc, wb)?;
-            ops_mem::event_record(&self.ev_flush_done, wb)?;
-            Ok(true)
-        } else {
-            ops_attn::tiered_kv_flush_writes(&layer_desc, &write_desc, compute_stream)?;
-            Ok(false)
-        }
+        ops_attn::tiered_kv_flush_writes(&layer_desc, &write_desc, stream)
     }
 
     /// Closes the CUDA-Graph-safe fork-join edge so `compute_stream` waits for all async

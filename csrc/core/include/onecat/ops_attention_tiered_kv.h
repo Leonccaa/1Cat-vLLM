@@ -75,7 +75,7 @@ typedef struct OnecatTieredKvLayerDesc {
   int32_t miss_capacity;         // Capacity of miss_list
   int32_t block_size;            // Tokens per page (e.g. 16)
   int32_t data_bytes_per_page;   // K (or V) payload bytes per page (mult of 16)
-  int32_t scale_bytes_per_page;  // K (or V) scale bytes per page (0 or mult of 16)
+  int32_t scale_bytes_per_page;  // 0 or 16-byte aligned with whole float scales per token
   int32_t dcp_size;              // 1 or power-of-two >= 2
   int32_t dcp_rank;              // rank % dcp_size
   int32_t virtual_host_dummy;    // Virtual dummy block ID in host block space

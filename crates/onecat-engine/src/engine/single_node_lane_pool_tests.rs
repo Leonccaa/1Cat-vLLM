@@ -94,7 +94,7 @@ impl Rig {
             Hot::All => BLOCKS,
             Hot::Quarter => BLOCKS / 4,
         };
-        let sched = cfg.build_tiered(BLOCKS, hot, 0, 32, 0, 33, 0, 0, 0, 0);
+        let sched = cfg.build_tiered(BLOCKS, hot, 0, 32, 0, 33, 0, 0, 0, 0, 0);
         let count = || Arc::new(AtomicUsize::new(0));
         static RIGS: AtomicUsize = AtomicUsize::new(0);
         let mut rig = Self {

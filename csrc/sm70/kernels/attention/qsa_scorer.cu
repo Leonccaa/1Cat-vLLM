@@ -22,10 +22,15 @@ using onecat::sm70::warp_reduce_sum;
 // ============================================================================
 // Volta SM70 HMMA884 Multi-Query QSA Scorer: idx_heads == 4, idx_dim == 128
 // Absorbed from v1.6.1 qsa_indexer_sm70.cu (mqa_multiquery).
-// Reuses each 32-key tile across 8 query tokens (32 Q heads) via TensorCore
-// mma.sync.m8n8k4 -> 8x less K HBM2 traffic, exact left-to-right ReLU head sum,
-// optional runtime min_sparse_cblocks early-exit for CUDA Graph short contexts,
-// LOCAL == 0, STACK == 0, regs <= 64.
+// Reuses each 32-key tile across up to 8 query tokens (32 Q heads) of a sequence
+// via TensorCore mma.sync.m8n8k4, exact left-to-right ReLU head sum, optional
+// runtime min_sparse_cblocks early-exit for CUDA Graph short contexts, LOCAL == 0,
+// STACK == 0.
+//
+// A block goes over the keys once for every sequence of its 8 rows, not once a
+// row. A sequence of at most 8 rows belongs to the block in which it begins, so
+// its keys are read once wherever its rows lie. What a row scores does not depend
+// on the rows beside it.
 // ============================================================================
 
 #define QSA_SCORER_MMA(C, A0, A1, B0, B1)                           \
@@ -37,8 +42,58 @@ using onecat::sm70::warp_reduce_sum;
         "+f"(C[5]), "+f"(C[6]), "+f"(C[7])                          \
       : "r"(A0), "r"(A1), "r"(B0), "r"(B1))
 
+// Rows [row, row + rows) of one sequence, at most 8, scored against its keys.
+struct ScorerPass {
+  int32_t row, rows, seq, visible;
+};
+
+// The passes of the block of rows [first, first + 8). A sequence of at most 8 rows
+// is scored whole by the block in which it begins, a longer one by every block
+// for the rows that lie in it.
+__device__ __forceinline__ int32_t scorer_passes(
+    const int32_t* __restrict__ token_to_seq,
+    const int32_t* __restrict__ seq_lens, int32_t first, int32_t num_rows,
+    int32_t total_cols, ScorerPass* out) {
+  const int32_t end = min(first + 8, num_rows);
+  const int32_t seq_first = __ldg(token_to_seq + first);
+  // Where the sequence of the first row begins, looked for among the 8 rows before.
+  int32_t row = first;
+  while (row > 0 && first - row < 8 &&
+         __ldg(token_to_seq + row - 1) == seq_first) {
+    --row;
+  }
+  int32_t passes = 0;
+  while (row < end) {
+    const int32_t seq = __ldg(token_to_seq + row);
+    int32_t next = row + 1;
+    while (next < num_rows && next - row < 9 &&
+           __ldg(token_to_seq + next) == seq) {
+      ++next;
+    }
+    // Eight rows back may be the middle of a long sequence, never of a short one.
+    const bool whole = next - row <= 8;
+    const int32_t from = whole ? row : max(row, first);
+    if (whole ? row >= first : true) {
+      const int32_t len = (seq >= 0) ? __ldg(seq_lens + seq) : 0;
+      if (!whole) {
+        next = from + 1;
+        while (next < end && __ldg(token_to_seq + next) == seq) ++next;
+      }
+      out[passes].row = from;
+      out[passes].rows = next - from;
+      out[passes].seq = seq;
+      out[passes].visible = min(max(len, 0), total_cols);
+      ++passes;
+    }
+    row = next;
+  }
+  return passes;
+}
+
+// Four blocks an SM, 128 registers a thread: with more, three fit and the launches of
+// 240 to 320 blocks take a fifth longer.
 template <bool kGatedSkip, bool kSharded = false>
-__global__ __launch_bounds__(128, 3) void qsa_score_4h_128d_hmma_kernel(
+__global__ __launch_bounds__(128, 4) void qsa_score_4h_128d_hmma_kernel(
     const __half* __restrict__ q_idx, const __half* __restrict__ k_idx_cache,
     const int32_t* __restrict__ block_table,
     const int32_t* __restrict__ token_to_seq,
@@ -51,11 +106,11 @@ __global__ __launch_bounds__(128, 3) void qsa_score_4h_128d_hmma_kernel(
 
   __shared__ __align__(16) __half s_q[32][kLd];
   __shared__ __align__(16) __half s_k[4][8][kLd];
-  __shared__ int32_t s_meta[4];  // [0]=same_seq, [1]=seq, [2]=visible
+  __shared__ ScorerPass s_pass[8];
+  __shared__ int32_t s_passes;
 
-  const int32_t row_base = static_cast<int32_t>(blockIdx.x) * 8;
-  const int32_t tm = min(8, num_rows - row_base);
-  if (tm <= 0) return;
+  const int32_t first_row = static_cast<int32_t>(blockIdx.x) * 8;
+  if (first_row >= num_rows) return;
 
   const int32_t total_cols = max_pages * page_size;
   const int32_t global_col_tiles = (total_cols + 31) >> 5;
@@ -84,37 +139,24 @@ __global__ __launch_bounds__(128, 3) void qsa_score_4h_128d_hmma_kernel(
   };
 
   if (tid == 0) {
-    const int32_t s0 = __ldg(token_to_seq + row_base);
-    int32_t same = 1;
-    int32_t max_vis = 0;
-    for (int i = 0; i < tm; ++i) {
-      const int32_t si = __ldg(token_to_seq + row_base + i);
-      if (si != s0) same = 0;
-      const int32_t raw_v = (si >= 0) ? __ldg(seq_lens + si) : 0;
-      const int32_t v =
-          (raw_v < 0) ? 0 : ((raw_v > total_cols) ? total_cols : raw_v);
-      if (v > max_vis) max_vis = v;
-    }
-    s_meta[0] = same;
-    s_meta[1] = s0;
-    s_meta[2] = max_vis;
+    s_passes = scorer_passes(token_to_seq, seq_lens, first_row, num_rows,
+                             total_cols, s_pass);
   }
   __syncthreads();
+  const int32_t passes = s_passes;
 
-  const bool same_seq = (s_meta[0] != 0);
-  const int32_t seq0 = s_meta[1];
-  const int32_t max_vis = s_meta[2];
-
-  // Runtime CUDA-Graph early exit when sequence fits inside dense QSA budget!
-  if constexpr (kGatedSkip) {
-    if (max_vis <= min_sparse_cblocks ||
-        to_global_blk(start_blk) * 32 >= max_vis) {
-      return;
+  for (int32_t u = 0; u < passes; ++u) {
+    const int32_t row_base = s_pass[u].row;
+    const int32_t tm = s_pass[u].rows;
+    const int32_t seq0 = s_pass[u].seq;
+    const int32_t visible = s_pass[u].visible;
+    // Runtime CUDA-Graph early exit when sequence fits inside dense QSA budget!
+    if constexpr (kGatedSkip) {
+      if (visible <= min_sparse_cblocks ||
+          to_global_blk(start_blk) * 32 >= visible) {
+        continue;
+      }
     }
-  }
-
-  if (same_seq) {
-    const int32_t visible = max_vis;
     const int32_t* seq_blocks =
         (seq0 >= 0) ? (block_table + static_cast<int64_t>(seq0) * max_pages)
                     : nullptr;
@@ -271,104 +313,7 @@ __global__ __launch_bounds__(128, 3) void qsa_score_4h_128d_hmma_kernel(
         kv_valid = kv_valid_next;
       }
     }
-    return;
-  }
-
-  // Fallback for heterogeneous row-groups (different sequences within 8 rows).
-  for (int rloc = 0; rloc < tm; ++rloc) {
-    const int32_t row = row_base + rloc;
-    const int32_t seq = __ldg(token_to_seq + row);
-    const int32_t raw_v = (seq >= 0) ? __ldg(seq_lens + seq) : 0;
-    const int32_t visible =
-        (raw_v < 0) ? 0 : ((raw_v > total_cols) ? total_cols : raw_v);
-    if constexpr (kGatedSkip) {
-      if (visible <= min_sparse_cblocks ||
-          to_global_blk(start_blk) * 32 >= visible) {
-        continue;
-      }
-    }
-    const __half* q_row = q_idx + static_cast<int64_t>(row) * (4 * kDim);
-    const uint2 qv = __ldg(reinterpret_cast<const uint2*>(q_row) + tid);
-    *reinterpret_cast<uint2*>(&s_q[0][0] + tid * 4) = qv;
-    __syncthreads();
-
-    const int32_t* seq_blocks =
-        (seq >= 0) ? (block_table + static_cast<int64_t>(seq) * max_pages)
-                   : nullptr;
-    float* out_row = out_scores + static_cast<int64_t>(row) * out_stride;
-    const uint2 q0_r = *reinterpret_cast<const uint2*>(&s_q[0][0] + lane * 4);
-    const uint2 q1_r =
-        *reinterpret_cast<const uint2*>(&s_q[0][0] + kDim + lane * 4);
-    const uint2 q2_r =
-        *reinterpret_cast<const uint2*>(&s_q[0][0] + 2 * kDim + lane * 4);
-    const uint2 q3_r =
-        *reinterpret_cast<const uint2*>(&s_q[0][0] + 3 * kDim + lane * 4);
-    const half2 q0_01 = *reinterpret_cast<const half2*>(&q0_r.x);
-    const half2 q0_23 = *reinterpret_cast<const half2*>(&q0_r.y);
-    const half2 q1_01 = *reinterpret_cast<const half2*>(&q1_r.x);
-    const half2 q1_23 = *reinterpret_cast<const half2*>(&q1_r.y);
-    const half2 q2_01 = *reinterpret_cast<const half2*>(&q2_r.x);
-    const half2 q2_23 = *reinterpret_cast<const half2*>(&q2_r.y);
-    const half2 q3_01 = *reinterpret_cast<const half2*>(&q3_r.x);
-    const half2 q3_23 = *reinterpret_cast<const half2*>(&q3_r.y);
-
-    const int32_t vis_tiles = to_local_vis_tiles(visible);
-    const int32_t loop_tiles = kGatedSkip ? vis_tiles : local_col_tiles;
-    for (int32_t blk_x = start_blk; blk_x < loop_tiles; blk_x += blk_step) {
-      const int32_t g_col_base = to_global_blk(blk_x) * 32;
-      const int32_t l_col_base = blk_x * 32;
-#pragma unroll
-      for (int step = 0; step < 8; ++step) {
-        const int32_t col_in_tile = step * 4 + warp;
-        const int32_t g_col = g_col_base + col_in_tile;
-        const int32_t l_col = l_col_base + col_in_tile;
-        if (g_col >= total_cols) continue;
-        if (g_col >= visible || seq_blocks == nullptr) {
-          if constexpr (!kGatedSkip) {
-            if (lane == 0) out_row[l_col] = -INFINITY;
-          }
-          continue;
-        }
-        const int32_t lp =
-            (page_shift >= 0) ? (g_col >> page_shift) : (g_col / page_size);
-        const int32_t po =
-            (page_shift >= 0) ? (g_col & page_mask) : (g_col - lp * page_size);
-        const int32_t phys = __ldg(seq_blocks + lp);
-        if (phys < 0) {
-          if (lane == 0) out_row[l_col] = -INFINITY;
-          continue;
-        }
-        const int64_t k_off =
-            (static_cast<int64_t>(phys) * page_size + po) * kDim + lane * 4;
-        const uint2 kv =
-            __ldg(reinterpret_cast<const uint2*>(k_idx_cache + k_off));
-        const half2 k01 = *reinterpret_cast<const half2*>(&kv.x);
-        const half2 k23 = *reinterpret_cast<const half2*>(&kv.y);
-        const float k0 = __low2float(k01), k1 = __high2float(k01);
-        const float k2 = __low2float(k23), k3 = __high2float(k23);
-        float d0 = warp_reduce_sum(
-            fmaf(__low2float(q0_01), k0,
-                 fmaf(__high2float(q0_01), k1,
-                      fmaf(__low2float(q0_23), k2, __high2float(q0_23) * k3))));
-        float d1 = warp_reduce_sum(
-            fmaf(__low2float(q1_01), k0,
-                 fmaf(__high2float(q1_01), k1,
-                      fmaf(__low2float(q1_23), k2, __high2float(q1_23) * k3))));
-        float d2 = warp_reduce_sum(
-            fmaf(__low2float(q2_01), k0,
-                 fmaf(__high2float(q2_01), k1,
-                      fmaf(__low2float(q2_23), k2, __high2float(q2_23) * k3))));
-        float d3 = warp_reduce_sum(
-            fmaf(__low2float(q3_01), k0,
-                 fmaf(__high2float(q3_01), k1,
-                      fmaf(__low2float(q3_23), k2, __high2float(q3_23) * k3))));
-        if (lane == 0) {
-          out_row[l_col] =
-              ((fmaxf(d0, 0.0f) + fmaxf(d1, 0.0f)) + fmaxf(d2, 0.0f)) +
-              fmaxf(d3, 0.0f);
-        }
-      }
-    }
+    // The next pass writes other queries and keys.
     __syncthreads();
   }
 }

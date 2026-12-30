@@ -510,8 +510,8 @@ onecat serve --model /models/Qwen3.8-Flash-Next-NVFP4 \
 <tr>
 <td align="center" width="50%" valign="top">
 <b>1CatRT 交流群 11</b><br>
-<a href="docs/assets/wechat-group-qr-11-20261222.png"><img src="docs/assets/wechat-group-qr-11-20261222.png" alt="1CatRT 交流群 11 微信二维码" width="206"></a><br>
-<sub>请在 2026 年 12 月 29 日前扫码</sub>
+<a href="docs/assets/wechat-group-qr-11-20261229.png"><img src="docs/assets/wechat-group-qr-11-20261229.png" alt="1CatRT 交流群 11 微信二维码" width="206"></a><br>
+<sub>请在 2027 年 1 月 5 日前扫码</sub>
 </td>
 <td align="center" width="50%" valign="top">
 <b>1CatAI 官方 Discord</b><br>

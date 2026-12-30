@@ -354,15 +354,9 @@ OnecatStatus onecat_device_query(int32_t device_id,
       &mem_clock_khz, cudaDevAttrMemoryClockRate, device_id));
   out_info->mem_clock_mhz = mem_clock_khz / 1000;
 
-  {
-    onecat::detail::ScopedDevice sd(device_id);
-    ONECAT_CUDA_CHECK(sd.err);
-    size_t free_bytes = 0;
-    size_t total_bytes = 0;
-    ONECAT_CUDA_CHECK(cudaMemGetInfo(&free_bytes, &total_bytes));
-    out_info->free_vram_bytes = static_cast<uint64_t>(free_bytes);
-    out_info->total_vram_bytes = static_cast<uint64_t>(total_bytes);
-  }
+  // totalGlobalMem is what cudaMemGetInfo reports as total; reading it from the properties
+  // keeps this probe free of a CUDA context on cards the process does not use.
+  out_info->total_vram_bytes = static_cast<uint64_t>(prop.totalGlobalMem);
 
   uint32_t peers_mask = 0;
   if (!onecat::detail::is_nvlink_disabled_by_env()) {
@@ -387,6 +381,33 @@ OnecatStatus onecat_device_query(int32_t device_id,
   out_info->nvlink_peers_mask = peers_mask;
   out_info->ecc_uncorrected = 0;
 
+  return ONECAT_OK;
+}
+
+OnecatStatus onecat_device_free_vram(int32_t device_id,
+                                     uint64_t* out_free_bytes) {
+  if (!out_free_bytes) {
+    onecat::detail::set_last_error(
+        "onecat_device_free_vram: out_free_bytes is NULL");
+    return ONECAT_ERR_INVALID_ARG;
+  }
+  int32_t count = 0;
+  OnecatStatus st = onecat_device_count(&count);
+  if (st != ONECAT_OK) {
+    return st;
+  }
+  if (device_id < 0 || device_id >= count) {
+    onecat::detail::set_last_error(
+        "onecat_device_free_vram: device_id %d out of range [0, %d)",
+        device_id, count);
+    return ONECAT_ERR_INVALID_ARG;
+  }
+  onecat::detail::ScopedDevice sd(device_id);
+  ONECAT_CUDA_CHECK(sd.err);
+  size_t free_bytes = 0;
+  size_t total_bytes = 0;
+  ONECAT_CUDA_CHECK(cudaMemGetInfo(&free_bytes, &total_bytes));
+  *out_free_bytes = static_cast<uint64_t>(free_bytes);
   return ONECAT_OK;
 }
 

@@ -2,9 +2,12 @@
 // Copyright (c) 2025-2026 1CatAI and contributors
 // 1Cat-vLLM 2.0.0 — DeepSeek-V4.1 #1690 Batch-Adaptive Verify Widths & Multi-Block Staging Ring.
 
-use onecat_models::deepseek_v41::{DSPARK_BLOCK_SIZE, DSPARK_VERIFY_K, PP_ASYNC_MAX_TOKENS};
+use onecat_models::PP_ASYNC_MAX_TOKENS;
+use onecat_models::deepseek_v41::{DSPARK_BLOCK_SIZE, DSPARK_VERIFY_K};
 
-use super::wire::{PpWireFrame, STEP_MODE_VERIFY6_DSPARK, VERIFY_GRAPH_KEY_BASE};
+use super::wire::{
+    PpWireFrame, STEP_MODE_BASE_MASK, STEP_MODE_VERIFY6_DSPARK, VERIFY_GRAPH_KEY_BASE,
+};
 
 /// Maximum decode concurrency eligible for DSpark5 PP4 pipelined speculative verify (`C=1..64`).
 pub(super) const DSPARK_MAX_CONCURRENCY: usize = 64;
@@ -17,6 +20,30 @@ pub(super) const STAGING_BLOCKS_PER_SLOT: usize = 8;
 /// `B=1: 5, B=2: 5, B=4: 4, B=8: 3, B=16: 2, B=32: 2, B=64: 1` (`verify_k = 1 + draft_k`).
 pub(super) const ADAPTIVE_DSPARK_WIDTHS: [(usize, usize); 7] =
     [(1, 5), (2, 5), (4, 4), (8, 3), (16, 2), (32, 2), (64, 1)];
+
+/// Looped-PP speculative draft-width breakpoints `(min_total_batch, draft_k)`:
+/// `C1..4: 5, C5..11: 3, C12..63: 2, C64+: 1` (`verify_k = 1 + draft_k`).
+/// Preserves `C1:5, C2:5, C4:5, C8:3, C16:2` while eliminating `C=5..7` (`M=12`) and
+/// `C=12..15` (`M=16`) ramp/tail latency spikes.
+pub(super) const LOOPED_PP_SPEC_WIDTHS: [(usize, usize); 7] =
+    [(1, 5), (2, 5), (4, 5), (5, 3), (12, 2), (32, 2), (64, 1)];
+
+#[inline]
+pub(super) fn resolve_looped_pp_verify_k(total_batch: usize, spec_dynamic: bool) -> usize {
+    if !spec_dynamic {
+        return DSPARK_VERIFY_K;
+    }
+    let b = total_batch.max(1);
+    let mut chosen = LOOPED_PP_SPEC_WIDTHS[0].1;
+    for &(min_b, width) in &LOOPED_PP_SPEC_WIDTHS {
+        if b >= min_b {
+            chosen = width;
+        } else {
+            break;
+        }
+    }
+    chosen.clamp(1, DSPARK_BLOCK_SIZE) + 1
+}
 
 /// Resolves the active speculative draft width `k_draft` in `1..=DSPARK_BLOCK_SIZE`:
 /// - Track A (`spec_dynamic == false`, `--no-spec-dynamic`): exact Fixed-K (`5`).
@@ -251,7 +278,7 @@ where
     FV: Fn(usize, usize) -> bool,
 {
     let step = &frame.step;
-    if frame.mode == STEP_MODE_VERIFY6_DSPARK {
+    if (frame.mode & STEP_MODE_BASE_MASK) == STEP_MODE_VERIFY6_DSPARK {
         let verify_k = (step.input.max_q_len as usize).clamp(1, DSPARK_VERIFY_K);
         if let Some(vb) = step.graph_bucket
             && has_verify(vb, verify_k)
@@ -414,5 +441,39 @@ impl SpecSlotState {
             needed += 1;
         }
         self.free_staging_blocks(cap) >= needed
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn looped_pp_verify_k_ramp_and_tail_breakpoints() {
+        let cases: &[(usize, usize)] = &[
+            (1, 6),
+            (2, 6),
+            (3, 6),
+            (4, 6),
+            (5, 4),
+            (6, 4),
+            (7, 4),
+            (8, 4),
+            (9, 4),
+            (11, 4),
+            (12, 3),
+            (15, 3),
+            (16, 3),
+            (32, 3),
+            (64, 2),
+        ];
+        for &(c, exp_vk) in cases {
+            assert_eq!(resolve_looped_pp_verify_k(c, true), exp_vk, "C={c}");
+            assert_eq!(
+                resolve_looped_pp_verify_k(c, false),
+                DSPARK_VERIFY_K,
+                "C={c} fixed"
+            );
+        }
     }
 }

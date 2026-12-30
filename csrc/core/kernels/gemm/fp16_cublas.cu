@@ -14,6 +14,7 @@ using onecat::sm70::check_kernel_launch;
 using onecat::sm70::fp16_detail::bounded_warp_argmax;
 using onecat::sm70::fp16_detail::kNegInfF32;
 using onecat::sm70::fp16_detail::try_launch_fp16_decode;
+using onecat::sm70::fp16_detail::try_launch_fp16_strided_batched_decode;
 using onecat::sm70::fp16_detail::write_gemv_elem;
 
 template <bool OutFp32>
@@ -423,19 +424,22 @@ extern "C" OnecatStatus onecat_gemm_fp16_load_code(OnecatSession sess,
   onecat::detail::ScopedDevice dev_guard(
       onecat::sm70::resolve_device(sess, stream));
   ONECAT_CUDA_CHECK(dev_guard.err);
-  // With an FP16 output the first three load everything that a grid of 3,780
-  // shapes from 9 x 8 x 64 to 4,096 x 13,312 x 10,240 needs of cuBLAS 12.8, the
-  // others up to the ninth are for versions that choose differently. An FP32
-  // output takes code of its own on Turing (the last one).
+  // With FP32 sums and an FP16 output the first three load everything that a
+  // grid of 3,780 shapes from 9 x 8 x 64 to 4,096 x 13,312 x 10,240 needs of
+  // cuBLAS 12.8, the others up to the ninth are for versions that choose
+  // differently. An FP32 output takes code of its own on Turing (the tenth).
+  // FP16 sums take code of their own on Volta and Turing (the last one, with 17
+  // rows: no backend serves that shape with a kernel of its own).
   struct Dims {
     int32_t m, n, k;
-    bool out_fp32 = false;
+    bool out_fp32 = false, fp32_sums = true;
   };
   constexpr Dims kShapes[] = {
       {4096, 2048, 2048}, {4096, 256, 4096}, {9, 256, 4096},
       {9, 2048, 2048},    {17, 64, 1024},    {40, 320, 2560},
       {100, 2048, 1024},  {300, 1024, 128},  {1025, 2048, 2560},
-      {4096, 256, 2048, true}};
+      {4096, 256, 2048, true},
+      {17, 256, 4096, false, false}};
   constexpr size_t kIn = 4096u * 4096u * sizeof(half),
                    kOut = 4096u * 2048u * sizeof(half);
   void* room = nullptr;
@@ -453,7 +457,7 @@ extern "C" OnecatStatus onecat_gemm_fp16_load_code(OnecatSession sess,
     desc.n = d.n;
     desc.k = d.k;
     desc.alpha = 1.0f;
-    desc.accumulate_fp32 = true;
+    desc.accumulate_fp32 = d.fp32_sums;
     desc.out_fp32 = d.out_fp32;
     st = onecat_gemm_fp16(sess, &desc, stream);
   }
@@ -1023,6 +1027,59 @@ extern "C" OnecatStatus onecat_pinned_alloc(void** out_ptr, size_t bytes) {
   return onecat::detail::check_cuda_pinned_alloc(
       cudaHostAlloc(out_ptr, bytes, cudaHostAllocPortable | cudaHostAllocMapped),
       "onecat_pinned_alloc", bytes);
+}
+
+extern "C" OnecatStatus onecat_gemm_fp16_strided_batched(
+    OnecatSession sess, const OnecatGemmFp16StridedBatchedDesc* desc,
+    OnecatStream stream) {
+  if (desc == nullptr) {
+    onecat::detail::set_last_error(
+        "onecat_gemm_fp16_strided_batched: null desc");
+    return ONECAT_ERR_INVALID_ARG;
+  }
+  if (desc->m == 0 || desc->n == 0 || desc->batch_count == 0) {
+    return ONECAT_OK;
+  }
+  if (desc->m < 0 || desc->n < 0 || desc->k <= 0 || desc->batch_count < 0 ||
+      desc->a == nullptr || desc->b == nullptr || desc->c == nullptr) {
+    onecat::detail::set_last_error(
+        "onecat_gemm_fp16_strided_batched: invalid arguments");
+    return ONECAT_ERR_INVALID_ARG;
+  }
+  onecat::detail::ScopedDevice dev_guard(
+      onecat::sm70::resolve_device(sess, stream));
+  if (dev_guard.err != cudaSuccess) {
+    return onecat::detail::check_cuda(dev_guard.err,
+                                      "onecat_gemm_fp16_strided_batched");
+  }
+  cublasHandle_t handle = onecat::detail::unwrap_cublas(sess);
+  if (handle == nullptr) {
+    onecat::detail::set_last_error(
+        "onecat_gemm_fp16_strided_batched: null session cuBLAS handle");
+    return ONECAT_ERR_INVALID_ARG;
+  }
+  const cudaStream_t cu_stream = onecat::detail::unwrap_stream(stream);
+  bool bmm_handled = false;
+  OnecatStatus st = try_launch_fp16_strided_batched_decode(desc, cu_stream, &bmm_handled);
+  if (st != ONECAT_OK || bmm_handled) return st;
+  st = check_cublas(cublasSetStream(handle, cu_stream),
+                    "cublasSetStream(strided_batched)");
+  if (st != ONECAT_OK) return st;
+
+  const int32_t lda = (desc->lda > 0) ? desc->lda : desc->k;
+  const int32_t ldb = (desc->ldb > 0) ? desc->ldb : desc->k;
+  const int32_t ldc = (desc->ldc > 0) ? desc->ldc : desc->n;
+  const float alpha = desc->alpha;
+  const float beta = desc->beta;
+  // Row-major C[m, n] = A[m, k] @ B[n, k]^T <=> Col-major C^T[n, m] = B^T^T[n, k] @ A^T[k, m]
+  // i.e. cublas(OP_T, OP_N, m=N, n=M, k=K, B_rm, ldb, strideB, A_rm, lda, strideA, C_rm, ldc, strideC).
+  return check_cublas(
+      cublasGemmStridedBatchedEx(
+          handle, CUBLAS_OP_T, CUBLAS_OP_N, desc->n, desc->m, desc->k, &alpha,
+          desc->b, CUDA_R_16F, ldb, desc->stride_b, desc->a, CUDA_R_16F, lda,
+          desc->stride_a, &beta, desc->c, CUDA_R_16F, ldc, desc->stride_c,
+          desc->batch_count, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP),
+      "cublasGemmStridedBatchedEx(fp16)");
 }
 
 extern "C" OnecatStatus onecat_pinned_free(void* ptr) {

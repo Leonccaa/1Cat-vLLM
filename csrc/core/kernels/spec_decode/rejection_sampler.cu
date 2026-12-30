@@ -692,8 +692,10 @@ __global__ __launch_bounds__(128, 4) void tp_merge_topk_and_sample_kernel(
   const int32_t tid = static_cast<int32_t>(threadIdx.x);
 
   tp_merge_row_topk_smem(a.gathered_packed, a.gathered_vals, a.gathered_ids,
-                         a.gathered_lse, nullptr, a.tp_size, a.num_rows, row,
-                         a.k, tid, s_val, s_id, &s_lse, &s_probe, &s_has_lse);
+                         a.gathered_lse, nullptr, a.tp_size,
+                         a.gathered_rows > 0 ? a.gathered_rows : a.num_rows,
+                         row, a.k, tid, s_val, s_id, &s_lse, &s_probe,
+                         &s_has_lse);
 
   if (tid < a.k) {
     if (a.out_merged_vals != nullptr)
@@ -733,6 +735,10 @@ __global__ __launch_bounds__(128, 4) void tp_merge_topk_and_sample_kernel(
     compute_filtered_probs_t0(s_val, s_id, s_prob, a.k, temp, top_p, top_k,
                               min_p, s_lse, s_has_lse, lse_eff, n_valid, kept);
     if (a.out_global_lse != nullptr) a.out_global_lse[row] = lse_eff;
+    if (a.out_merged_probs != nullptr) {
+      float* out = a.out_merged_probs + static_cast<int64_t>(row) * a.k;
+      for (int32_t i = 0; i < a.k; ++i) out[i] = (i < kept) ? s_prob[i] : 0.0f;
+    }
 
     const float inv_t = temp_greedy ? 1.0f : raw_inv_t;
     if (a.top_logprobs_n > 0 && a.out_top_logprob_vals != nullptr &&

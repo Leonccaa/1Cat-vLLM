@@ -1050,6 +1050,17 @@ OnecatStatus try_dense_softcap_prefill(OnecatSession sess,
 
 }  // namespace
 
+namespace onecat::moe_detail {
+// Optional arch-specific override (e.g., Turing SM75 grouped TC + vectorized
+// decode). Backends that do not define a strong symbol inherit this default
+// and fall through to the portable core path with zero CMake exclusions.
+__attribute__((weak)) OnecatStatus try_launch_moe_nvfp4_softcap_arch(
+    OnecatSession /*sess*/, const OnecatMoeNvfp4SoftcapDesc* /*desc*/,
+    cudaStream_t /*cu_stream*/) {
+  return ONECAT_ERR_UNSUPPORTED;
+}
+}  // namespace onecat::moe_detail
+
 extern "C" {
 
 OnecatStatus onecat_moe_nvfp4_softcap_forward(
@@ -1095,6 +1106,13 @@ OnecatStatus onecat_moe_nvfp4_softcap_forward(
                                       "onecat_moe_nvfp4_softcap_forward");
   }
   const cudaStream_t cu_stream = onecat::detail::unwrap_stream(stream);
+  {
+    OnecatStatus arch_st = onecat::moe_detail::try_launch_moe_nvfp4_softcap_arch(
+        sess, desc, cu_stream);
+    if (arch_st != ONECAT_ERR_UNSUPPORTED) {
+      return arch_st;
+    }
+  }
   bool prefill_handled = false;
   OnecatStatus pf_st =
       try_nvfp4_softcap_prefill(sess, desc, cu_stream, prefill_handled);

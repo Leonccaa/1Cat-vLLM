@@ -215,3 +215,81 @@ fn full_vocab_fp16_pruning_matches_naive_exact_across_modes() {
     let (ref_ids, _) = naive_full_vocab_fp16(&flat, &sp_flat);
     assert_eq!(fast_flat.ids, ref_ids);
 }
+
+/// Two sequences of three rows whose best word is far ahead. The first one's second draft is refused, so
+/// its third row is never read.
+#[test]
+fn a_row_that_the_lists_leave_open_is_needed_only_if_the_draw_comes_to_it() {
+    let (words, best) = (512usize, |row: usize| 10 + row);
+    let score = |row: usize, word: usize| {
+        if word == best(row) {
+            20.0
+        } else {
+            -0.01 * word as f32
+        }
+    };
+    let mut packed = Vec::new();
+    for row in 0..6 {
+        let mut order: Vec<usize> = (0..words).collect();
+        order.sort_by(|&a, &b| score(row, b).total_cmp(&score(row, a)));
+        order.truncate(SPARSE_TOPK_K);
+        packed.extend(order.iter().map(|&w| score(row, w)));
+        packed.extend(order.iter().map(|&w| f32::from_bits(w as u32)));
+        packed.extend([20.0, f32::NEG_INFINITY]);
+    }
+    let logits = |row: usize| {
+        (0..words)
+            .map(|w| f32_to_f16_bits(score(row, w)))
+            .collect::<Vec<_>>()
+    };
+    let drafts = [best(0), 7, best(3), best(4)].map(|w| w as i32);
+    let q = DraftTopKDist {
+        draft_tokens: drafts.to_vec(),
+        ids: drafts.to_vec(),
+        probs: vec![1.0; 4],
+        top_k: 1,
+    };
+    let sampling = vec![
+        SamplingParams {
+            temperature: 1.0,
+            min_p: 0.005,
+            top_k: -1,
+            ..SamplingParams::default()
+        };
+        2
+    ];
+    let verdict = |whole: &[usize], open: &[Range<usize>]| {
+        let whole = whole.iter().map(|&row| (row, logits(row))).collect();
+        eval_leviathan_batch(
+            &packed,
+            &whole,
+            open,
+            &q,
+            &drafts,
+            &sampling,
+            &[3, 4],
+            1,
+            2,
+            3,
+            false,
+            0,
+        )
+    };
+    let tokens = |v: Verdict| match v {
+        Verdict::Drawn((counts, tokens, _)) => (counts, tokens),
+        Verdict::Needs(rows) => panic!("needs {rows:?}"),
+    };
+    let right = tokens(verdict(&[], &[]));
+    assert_eq!(right.0, [2, 3]);
+    assert_eq!(right.1[..2], [best(0) as i32, best(1) as i32]);
+    assert_eq!(right.1[3..], [3, 4, 5].map(|row| best(row) as i32));
+    let behind = std::slice::from_ref(&(2..3));
+    assert_eq!(tokens(verdict(&[], behind)), right, "nobody reads row 2");
+    let needs = |v: Verdict| match v {
+        Verdict::Drawn(_) => panic!("drawn from a row that is open"),
+        Verdict::Needs(rows) => rows,
+    };
+    assert_eq!(needs(verdict(&[], &[1..3, 5..6])), [1, 5]);
+    assert_eq!(needs(verdict(&[1], &[1..3, 5..6])), [5]);
+    assert_eq!(tokens(verdict(&[1, 5], &[1..3, 5..6])), right);
+}

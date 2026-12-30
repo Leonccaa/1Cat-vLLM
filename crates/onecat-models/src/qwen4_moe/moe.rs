@@ -239,7 +239,7 @@ impl Qwen4ExecView<'_> {
                     x_residual: sc.d_moe_out.as_ptr(),
                     block_out: sc.d_shared_out.as_ptr(),
                     inj_logits: sc.d_shared_gate_logit.as_ptr(),
-                    out_hyper: sc.d_hidden.as_mut_ptr(),
+                    out_hyper: self.hidden().as_mut_ptr(),
                     num_tokens,
                     hc_count: 1,
                     hidden_size: sh.hidden_size,
@@ -260,7 +260,7 @@ impl Qwen4ExecView<'_> {
             ops_hc::add_fp16(
                 DevicePtr::from_buf(&sc.d_moe_out),
                 DevicePtr::from_buf(&sc.d_shared_out),
-                DeviceMutPtr::from_buf(&sc.d_hidden),
+                self.hidden(),
                 (num_tokens as i64) * (sh.hidden_size as i64),
                 stream,
             )?;
@@ -308,7 +308,7 @@ impl Qwen4ExecView<'_> {
                     0.0,
                     stream,
                 )?;
-                let out_dst = rs_out_dst.unwrap_or_else(|| DeviceMutPtr::from_buf(&sc.d_hidden));
+                let out_dst = rs_out_dst.unwrap_or_else(|| self.hidden());
                 linear_forward_fast(
                     down,
                     sess,
@@ -643,7 +643,7 @@ impl Qwen4ExecView<'_> {
         let src_ptr = if out_in_moe_buf {
             DevicePtr::from_buf(&sc.d_moe_out)
         } else {
-            DevicePtr::from_buf(&sc.d_hidden)
+            self.hidden().as_const()
         };
 
         if sh.use_hc {
@@ -686,9 +686,9 @@ impl Qwen4ExecView<'_> {
                     &OnecatHc1HopDesc {
                         p2p_ll_handle: handle.raw(),
                         partial: sc.d_moe_out.as_ptr(),
-                        res_in: sc.d_hyper.as_ptr(),
-                        inj_in: sc.d_hc_inj.as_ptr(),
-                        res_out: sc.d_hyper.as_mut_ptr(),
+                        res_in: self.hyper().as_ptr(),
+                        inj_in: self.hc_inj().as_ptr(),
+                        res_out: self.hyper().as_mut_ptr(),
                         num_tokens,
                         hidden_size: sh.hidden_size,
                         hc_count: sh.hc_count,
@@ -735,7 +735,7 @@ impl Qwen4ExecView<'_> {
         } else {
             if out_in_moe_buf {
                 ops_mem::memcpy_d2d_async(
-                    DeviceMutPtr::from_buf(&sc.d_hidden),
+                    self.hidden(),
                     DevicePtr::from_buf(&sc.d_moe_out),
                     (num_tokens as usize) * (sh.hidden_size as usize) * 2,
                     stream,

@@ -13,6 +13,7 @@
 #include "skinny_moe_nvfp4_common.cuh"
 #include "skinny_moe_nvfp4_plan.cuh"
 #include "skinny_moe_nvfp4_split.cuh"
+#include "skinny_moe_nvfp4_s6.cuh"
 
 extern "C" OnecatStatus onecat_p2p_ll_get_bufs(void* handle, void* out_bufs);
 
@@ -38,6 +39,7 @@ using onecat::sm70::nvfp4_moe_detail::nvfp4_load_expert_scale;
 using onecat::sm70::nvfp4_moe_detail::nvfp4_load_gscale;
 using onecat::sm70::nvfp4_moe_detail::nvfp4_load_u2_safe;
 using onecat::sm70::nvfp4_moe_detail::nvfp4_shared_gate;
+using onecat::sm70::nvfp4_moe_detail::s6_w2_kloop;
 using onecat::sm70::nvfp4_moe_detail::nvfp4_w2_kloop;
 using onecat::sm70::nvfp4_moe_detail::nvfp4_w2_store_hmma;
 using onecat::sm70::nvfp4_moe_detail::qpn2_lane_from_col;
@@ -351,6 +353,21 @@ OnecatStatus launch_skinny_nvfp4_w2_fused_m8(
   return check_kernel_launch("skinny_moe_nvfp4_w2_fused_m8_kernel");
 }
 
+// The K loop of the workspace kernel by scale format (planes are VEC4 only).
+template <bool Vec4, bool TwoRowGroups, int SCALE_FMT>
+__device__ __forceinline__ void w2_ws_kloop(
+    float (&c0)[8], float (&c1)[8], const uint8_t* __restrict__ qcodes,
+    const uint8_t* __restrict__ qscales, const uint4* xr0, const uint4* xr1,
+    int e, int tile, int n_tiles, int G, int lane, bool cache_l1) {
+  if constexpr (SCALE_FMT == 1) {
+    s6_w2_kloop<TwoRowGroups>(c0, c1, qcodes, qscales, xr0, xr1, e, tile,
+                              n_tiles, G, lane, cache_l1);
+  } else {
+    nvfp4_w2_kloop<Vec4, TwoRowGroups>(c0, c1, qcodes, qscales, xr0, xr1, e,
+                                       tile, n_tiles, G, lane, cache_l1);
+  }
+}
+
 // ============================================================================
 // 2. Zero-Atomic Workspace-Backed Single-Pass W2 (M = 1..512, Qwen4 + Flash-Next)
 //    - ZERO atomics, ZERO __threadfence, ZERO static M64 globals!
@@ -358,7 +375,7 @@ OnecatStatus launch_skinny_nvfp4_w2_fused_m8(
 //    - Fused HMMA884 shared_down + shared_gate in parallel y-blocks!
 // ============================================================================
 
-template <bool Vec4>
+template <bool Vec4, int SCALE_FMT>
 __global__ __launch_bounds__(128, 6)
 void skinny_moe_nvfp4_w2_ws_kernel(
     const uint8_t* __restrict__ qcodes, const uint8_t* __restrict__ qscales,
@@ -431,8 +448,8 @@ void skinny_moe_nvfp4_w2_ws_kernel(
         inter + static_cast<size_t>((r < cnt) ? my_sl : sl0) * I);
     float c0[8] = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
     float dummy[8] = {};
-    nvfp4_w2_kloop<Vec4, false>(c0, dummy, qcodes, qscales, xr0, xr0, e, tile,
-                                n_tiles, G, lane, false);
+    w2_ws_kloop<Vec4, false, SCALE_FMT>(c0, dummy, qcodes, qscales, xr0, xr0,
+                                        e, tile, n_tiles, G, lane, false);
     flush_rows(c0, my_sl, cnt);
     return;
   }
@@ -454,15 +471,16 @@ void skinny_moe_nvfp4_w2_ws_kernel(
           inter + static_cast<size_t>((r < rows1) ? my_sl1 : sl1) * I);
       float c0[8] = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
       float c1[8] = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
-      nvfp4_w2_kloop<Vec4, true>(c0, c1, qcodes, qscales, xr0, xr1, e, tile,
-                                 n_tiles, G, lane, cache_l1);
+      w2_ws_kloop<Vec4, true, SCALE_FMT>(c0, c1, qcodes, qscales, xr0, xr1, e,
+                                         tile, n_tiles, G, lane, cache_l1);
       flush_rows(c0, my_sl0, rows0);
       flush_rows(c1, my_sl1, rows1);
     } else {
       float c0[8] = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
       float dummy[8] = {};
-      nvfp4_w2_kloop<Vec4, false>(c0, dummy, qcodes, qscales, xr0, xr0, e, tile,
-                                  n_tiles, G, lane, cache_l1);
+      w2_ws_kloop<Vec4, false, SCALE_FMT>(c0, dummy, qcodes, qscales, xr0,
+                                          xr0, e, tile, n_tiles, G, lane,
+                                          cache_l1);
       flush_rows(c0, my_sl0, rows0);
     }
   }
@@ -717,6 +735,21 @@ struct Nvfp4HcxTp4LlBufs {
   uint32_t* seq;
 };
 
+// The V100 W2 kernels index the scale planes of a whole layer with 32 bits
+// (s6_w2_layer_indexable).
+OnecatStatus check_s6_w2_layer(int32_t experts, int32_t hidden, int32_t inter,
+                               const char* who) {
+  if (onecat::sm70::nvfp4_moe_detail::s6_w2_layer_indexable(experts, hidden,
+                                                            inter >> 4)) {
+    return ONECAT_OK;
+  }
+  onecat::detail::set_last_error(
+      "%s: scale_format 1 (6-bit scale planes) needs num_experts > 0 and a "
+      "layer below 2^32 words (16 GiB); got %d experts",
+      who, static_cast<int>(experts));
+  return ONECAT_ERR_INVALID_ARG;
+}
+
 }  // namespace
 
 namespace onecat::sm70::nvfp4_moe_detail {
@@ -785,6 +818,20 @@ OnecatStatus launch_skinny_nvfp4_w2_ex(const OnecatMoeSkinnyNvfp4W2Desc* d,
           ? w2_ws_strip_tiles(S, M, H, has_shared, d->workspace_bytes)
           : 0;
   const bool fused_m8 = w2_uses_fused_m8(M, H, I, tk);
+  // Only the workspace kernel of the VEC4 layout reads planes; the fused M <= 8
+  // kernel and the zero-workspace kernel read the FP8 raster.
+  const OnecatStatus fmt =
+      onecat::sm70::nvfp4_moe_detail::nvfp4_check_scale_format(
+          d->scale_format,
+          strip_tiles > 0 && !fused_m8 && d->vec4_packed &&
+              onecat::sm70::nvfp4_moe_detail::s6_w2_inter_supported(I),
+          "nvfp4_w2");
+  if (fmt != ONECAT_OK) return fmt;
+  if (d->scale_format == ONECAT_NVFP4_SCALES_S6_PLANES) {
+    const OnecatStatus indexable =
+        check_s6_w2_layer(d->num_experts, H, I, "nvfp4_w2");
+    if (indexable != ONECAT_OK) return indexable;
+  }
   // A shared expert has its own blocks in the workspace kernel: run as a
   // single stage per half they would be computed once per half.
   if (stage != W2Stage::kKernelAndReduce &&
@@ -835,13 +882,19 @@ OnecatStatus launch_skinny_nvfp4_w2_ex(const OnecatMoeSkinnyNvfp4W2Desc* d,
           static_cast<unsigned>(sh_blocks + std::max(1, mg) * z_split),
           static_cast<unsigned>(ceil_div(cur_tiles, 4)), 1u);
       if (stage != W2Stage::kReduceOnly) {
-        if (d->vec4_packed) {
-          skinny_moe_nvfp4_w2_ws_kernel<true><<<grid_w2, 128, 0, cs>>>(
+        if (d->scale_format == ONECAT_NVFP4_SCALES_S6_PLANES) {
+          // `reads_planes` above has required the VEC4 layout.
+          skinny_moe_nvfp4_w2_ws_kernel<true, 1><<<grid_w2, 128, 0, cs>>>(
+              qc, qs, d->w2_gscales, d->w2_global_scale_host, per_expert_scale,
+              inter, d->perm, d->gids, d->goff, hx, sa, sd, sg, ws_y, ws_sh, M,
+              H, I, mg, sh_blocks, t0, cur_tiles, strip_cols, z_split);
+        } else if (d->vec4_packed) {
+          skinny_moe_nvfp4_w2_ws_kernel<true, 0><<<grid_w2, 128, 0, cs>>>(
               qc, qs, d->w2_gscales, d->w2_global_scale_host, per_expert_scale,
               inter, d->perm, d->gids, d->goff, hx, sa, sd, sg, ws_y, ws_sh, M,
               H, I, mg, sh_blocks, t0, cur_tiles, strip_cols, z_split);
         } else {
-          skinny_moe_nvfp4_w2_ws_kernel<false><<<grid_w2, 128, 0, cs>>>(
+          skinny_moe_nvfp4_w2_ws_kernel<false, 0><<<grid_w2, 128, 0, cs>>>(
               qc, qs, d->w2_gscales, d->w2_global_scale_host, per_expert_scale,
               inter, d->perm, d->gids, d->goff, hx, sa, sd, sg, ws_y, ws_sh, M,
               H, I, mg, sh_blocks, t0, cur_tiles, strip_cols, z_split);
@@ -923,6 +976,19 @@ OnecatStatus onecat_moe_nvfp4_grouped_forward(
        d->activation != ONECAT_MOE_ACT_GEGLU)) {
     onecat::detail::set_last_error("nvfp4_grouped: invalid args");
     return ONECAT_ERR_INVALID_ARG;
+  }
+  // Planes are read by the V100 VEC4 kernels of both
+  // paths (skinny and prefill) for the sizes whose layout they have; anything else
+  // is rejected before any kernel runs, instead of W13 reading planes and W2 bytes.
+  const OnecatStatus fmt = onecat::sm70::nvfp4_moe_detail::nvfp4_check_scale_format(
+      d->scale_format,
+      onecat::sm70::nvfp4_moe_detail::nvfp4_grouped_reads_planes(*d),
+      "nvfp4_grouped");
+  if (fmt != ONECAT_OK) return fmt;
+  if (d->scale_format == ONECAT_NVFP4_SCALES_S6_PLANES) {
+    // Checked for the whole layer: the group windows below index it by expert.
+    const OnecatStatus indexable = check_s6_w2_layer(E, H, I, "nvfp4_grouped");
+    if (indexable != ONECAT_OK) return indexable;
   }
   const int32_t act_mode = static_cast<int32_t>(d->activation);
   const int dev_id = resolve_device(sess, stream);
@@ -1050,6 +1116,7 @@ OnecatStatus onecat_moe_nvfp4_grouped_forward(
       w2.top_k = tk;
       w2.num_experts = groups;
       w2.vec4_packed = d->vec4_interleaved;
+      w2.scale_format = d->scale_format;
       w2.tile_counters = w2_counters;
       w2.tile_counter_bytes = w2_counter_bytes;
       return w2;
@@ -1073,6 +1140,7 @@ OnecatStatus onecat_moe_nvfp4_grouped_forward(
       w13.top_k = tk;
       w13.swiglu_limit = d->swiglu_limit;
       w13.vec4_interleaved = d->vec4_interleaved;
+      w13.scale_format = d->scale_format;
       OnecatStatus half_st = launch_skinny_nvfp4_w13_ex(&w13, act_mode, on);
       if (half_st != ONECAT_OK) return half_st;
 

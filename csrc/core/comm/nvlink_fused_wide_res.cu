@@ -415,6 +415,25 @@ OnecatStatus launch_prefill_wide_res(OnecatComm comm,
 
 }  // namespace
 
+void preload_comm_wide_res_module(int world_size) {
+  cudaFuncAttributes attr{};
+  if (world_size == 4) {
+    (void)cudaFuncGetAttributes(
+        &attr, p2p_prefill_push_rs_wide_res_rmsnorm_ag_kernel<4, true, true>);
+    (void)cudaFuncGetAttributes(
+        &attr, p2p_prefill_push_rs_wide_res_rmsnorm_ag_kernel<4, true, false>);
+    (void)cudaFuncGetAttributes(
+        &attr, p2p_prefill_push_rs_wide_res_rmsnorm_ag_kernel<4, false, false>);
+  } else if (world_size == 2) {
+    (void)cudaFuncGetAttributes(
+        &attr, p2p_prefill_push_rs_wide_res_rmsnorm_ag_kernel<2, true, true>);
+    (void)cudaFuncGetAttributes(
+        &attr, p2p_prefill_push_rs_wide_res_rmsnorm_ag_kernel<2, true, false>);
+    (void)cudaFuncGetAttributes(
+        &attr, p2p_prefill_push_rs_wide_res_rmsnorm_ag_kernel<2, false, false>);
+  }
+}
+
 }  // namespace onecat::comm
 
 extern "C" {
@@ -445,7 +464,7 @@ OnecatStatus onecat_comm_prefill_push_rs_wide_res_rmsnorm_ag_fp16(
     return ONECAT_ERR_INVALID_ARG;
   }
   if (comm->backend != onecat::comm::CommBackend::LOCAL_P2P ||
-      !comm->p2p_group || !comm->p2p_group->has_device_comm()) {
+      !comm->p2p_group || !comm->has_nvlink_p2p) {
     return ONECAT_ERR_UNSUPPORTED;
   }
   const int W = comm->p2p_group->world_size;

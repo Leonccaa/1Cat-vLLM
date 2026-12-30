@@ -122,7 +122,23 @@ impl Inkling2Rank {
                 stream,
             )?;
         }
-        Ok(())
+        self.stage_dspark_capture_ring(bucket, k1, stream)
+    }
+
+    /// Points the window ring at its dummy place. A tier is captured when it is first needed, and the ring's
+    /// tables then still are those of the last round: the captured forwards would write their dummy tokens
+    /// into the windows of running requests.
+    fn stage_dspark_capture_ring(
+        &mut self,
+        bucket: usize,
+        k1: usize,
+        stream: OnecatStream,
+    ) -> Result<()> {
+        let stride = self.step_io.max_blocks_per_seq_cap.max(1);
+        match self.swa_ring.as_mut() {
+            Some(swa) => swa.stage_graph_capture_tokens(bucket, bucket * k1, stride, stream),
+            None => Ok(()),
+        }
     }
 
     /// B-2.2: the captured Draft graph body — draft layer kernels + RNN-Markov sampler at the
@@ -189,7 +205,7 @@ impl Inkling2Rank {
             self.d_verify_out_slots
                 .copy_from_host_slice(&h_out, stream)?;
         }
-        Ok(())
+        self.stage_dspark_capture_ring(bucket, k1, stream)
     }
 
     /// B-2.2: the captured Verify graph body — node #0 scatters the device-resident step-major

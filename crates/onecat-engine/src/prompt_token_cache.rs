@@ -6,7 +6,8 @@
 //! two seconds of tokenizing per turn for a few hundred new tokens. Special tokens cut a prompt into pieces
 //! that every supported tokenizer encodes independently of each other, so the ids of a piece can be kept and
 //! reused exactly. A piece is found by its full text, never by a hash alone. Pieces not seen before are
-//! encoded on several threads when there is enough of them.
+//! encoded on several threads when there is enough of them, long ones cut at starts of lines where the
+//! tokenizer allows it: 100K tokens in one message take a thread a third of a second.
 
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -19,8 +20,8 @@ use crate::tokenizer::OnecatTokenizer;
 
 /// Text and ids kept per generation; two generations are alive at once.
 const GENERATION_BYTES: usize = 256 << 20;
-/// Below this much unseen text one thread is as fast as several.
-const PARALLEL_MIN_BYTES: usize = 64 << 10;
+/// A thread is worth starting for this much unseen text, some 1 ms of work.
+const THREAD_MIN_BYTES: usize = 1 << 10;
 const MAX_THREADS: usize = 8;
 
 type Pieces = HashMap<Arc<str>, Arc<[u32]>>;
@@ -65,6 +66,8 @@ enum Piece<'a> {
 pub struct PromptTokenCache {
     /// `None` when the tokenizer's pieces are not independent.
     specials: Option<Specials>,
+    /// Whether a piece may be cut at the start of a line.
+    lines: bool,
     kept: Mutex<Generations>,
     generation_bytes: usize,
 }
@@ -78,6 +81,7 @@ impl PromptTokenCache {
         let specials = tokenizer.independent_specials().map(Specials::new);
         Self {
             specials,
+            lines: tokenizer.splits_at_lines(),
             kept: Mutex::new(Generations::default()),
             generation_bytes,
         }
@@ -98,19 +102,19 @@ impl PromptTokenCache {
                 }
             }
         }
-        let missing: Vec<(usize, &str)> = pieces
+        let (at, missing): (Vec<usize>, Vec<&str>) = pieces
             .iter()
             .enumerate()
             .filter_map(|(i, p)| match p {
                 Piece::Text(t) if found[i].is_none() => Some((i, *t)),
                 _ => None,
             })
-            .collect();
-        let fresh = encode_pieces(tokenizer, &missing)?;
+            .unzip();
+        let fresh = encode_pieces(tokenizer, &missing, self.lines)?;
         let mut kept = self.kept.lock();
-        for ((i, t), ids) in missing.iter().zip(fresh) {
-            kept.insert(Arc::from(*t), Arc::clone(&ids), self.generation_bytes);
-            found[*i] = Some(ids);
+        for ((i, t), ids) in at.into_iter().zip(missing).zip(fresh) {
+            kept.insert(Arc::from(t), Arc::clone(&ids), self.generation_bytes);
+            found[i] = Some(ids);
         }
         drop(kept);
 
@@ -234,31 +238,70 @@ fn split_at_specials<'a>(specials: &Specials, text: &'a str) -> Vec<Piece<'a>> {
     pieces
 }
 
+/// Whether a line with something on it starts at `rest`, which stands behind a line break. A slash
+/// right there may belong to what comes before the break, and blanks up to another break do.
+fn starts_a_line(rest: &[u8]) -> bool {
+    let blanks = rest
+        .iter()
+        .take_while(|b| matches!(b, b' ' | b'\t'))
+        .count();
+    let first = rest.get(blanks);
+    first.is_some_and(|c| c.is_ascii_graphic() && (blanks > 0 || *c != b'/'))
+}
+
+/// The parts of `text` of at least `size` bytes, each but the first starting with a line.
+fn parts_at_lines(text: &str, size: usize) -> impl Iterator<Item = &str> {
+    let mut rest = text;
+    std::iter::from_fn(move || {
+        if rest.is_empty() {
+            return None;
+        }
+        let bytes = rest.as_bytes();
+        let end = (size.max(1)..bytes.len())
+            .find(|&i| bytes[i - 1] == b'\n' && starts_a_line(&bytes[i..]));
+        let (part, left) = rest.split_at(end.unwrap_or(rest.len()));
+        rest = left;
+        Some(part)
+    })
+}
+
 fn encode_pieces(
     tokenizer: &OnecatTokenizer,
-    missing: &[(usize, &str)],
+    missing: &[&str],
+    lines: bool,
 ) -> Result<Vec<Arc<[u32]>>> {
-    let one = |t: &str| tokenizer.encode_prompt(t).map(Arc::<[u32]>::from);
-    let bytes: usize = missing.iter().map(|(_, t)| t.len()).sum();
+    let bytes: usize = missing.iter().map(|t| t.len()).sum();
     let threads = std::thread::available_parallelism()
         .map_or(1, |n| n.get())
         .min(MAX_THREADS)
-        .min(missing.len());
-    if threads < 2 || bytes < PARALLEL_MIN_BYTES {
-        return missing.iter().map(|(_, t)| one(t)).collect();
+        .min(bytes / THREAD_MIN_BYTES);
+    // Several parts a thread, because some take longer than others.
+    let size = match (threads, lines) {
+        (0 | 1, _) | (_, false) => usize::MAX,
+        _ => (bytes / (threads * 3)).max(THREAD_MIN_BYTES / 2),
+    };
+    let parts: Vec<(usize, &str)> = missing
+        .iter()
+        .enumerate()
+        .flat_map(|(i, t)| parts_at_lines(t, size).map(move |p| (i, p)))
+        .collect();
+    let threads = threads.min(parts.len());
+    if threads < 2 {
+        let one = |t: &&str| tokenizer.encode_prompt(t).map(Arc::<[u32]>::from);
+        return missing.iter().map(one).collect();
     }
     let next = AtomicUsize::new(0);
-    let parts = std::thread::scope(|scope| {
+    let done = std::thread::scope(|scope| {
         let workers: Vec<_> = (0..threads)
             .map(|_| {
                 scope.spawn(|| {
                     let mut done = Vec::new();
                     loop {
-                        let i = next.fetch_add(1, Ordering::Relaxed);
-                        let Some((_, t)) = missing.get(i) else {
+                        let k = next.fetch_add(1, Ordering::Relaxed);
+                        let Some((i, t)) = parts.get(k) else {
                             return Ok(done);
                         };
-                        done.push((i, one(t)?));
+                        done.push((k, *i, tokenizer.encode_prompt(t)?));
                     }
                 })
             })
@@ -268,9 +311,17 @@ fn encode_pieces(
             .map(|w| w.join().unwrap_or_else(|p| std::panic::resume_unwind(p)))
             .collect::<Result<Vec<_>>>()
     })?;
-    let mut all: Vec<_> = parts.into_iter().flatten().collect();
-    all.sort_unstable_by_key(|(i, _)| *i);
-    Ok(all.into_iter().map(|(_, ids)| ids).collect())
+    let mut done: Vec<_> = done.into_iter().flatten().collect();
+    done.sort_unstable_by_key(|&(k, ..)| k);
+    let mut all = vec![Vec::new(); missing.len()];
+    for (_, i, ids) in done {
+        if all[i].is_empty() {
+            all[i] = ids;
+        } else {
+            all[i].extend(ids);
+        }
+    }
+    Ok(all.into_iter().map(Arc::from).collect())
 }
 
 #[cfg(test)]

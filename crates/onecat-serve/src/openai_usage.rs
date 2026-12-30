@@ -10,9 +10,17 @@ use crate::openai::openai_prompt::{PromptTokensDetails, UsageTimings};
 
 /// Reasoning-token details included in OpenAI `usage.completion_tokens_details`
 /// (1Cat-vLLM v1 parity: `completion_tokens_details.reasoning_tokens`).
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Default)]
 pub struct CompletionTokensDetails {
     pub reasoning_tokens: usize,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub thinking_budget: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reasoning_segments: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub thinking_budget_hit: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub thinking_budget_enforced: Option<bool>,
 }
 
 /// Per-request context occupancy reported in single-choice OpenAI `usage.context`.
@@ -113,9 +121,24 @@ impl Usage {
         self
     }
 
+    pub(crate) fn with_budget(mut self, counter: &crate::glimmer_budget::Counter) -> Self {
+        if let Some(budget) = counter {
+            let (used, segments) = budget.counts();
+            self.completion_tokens_details = Some(CompletionTokensDetails {
+                reasoning_tokens: used,
+                thinking_budget: Some(budget.limit),
+                reasoning_segments: Some(segments),
+                thinking_budget_hit: Some(used >= budget.limit),
+                thinking_budget_enforced: Some(used <= budget.limit),
+            });
+        }
+        self
+    }
+
     pub fn with_reasoning_tokens(mut self, reasoning_tokens: usize) -> Self {
         self.completion_tokens_details = Some(CompletionTokensDetails {
             reasoning_tokens: reasoning_tokens.min(self.completion_tokens),
+            ..Default::default()
         });
         self
     }

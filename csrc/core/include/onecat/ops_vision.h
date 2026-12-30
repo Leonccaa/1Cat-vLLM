@@ -99,9 +99,19 @@ typedef struct OnecatVisionSdpaDesc {
 OnecatStatus onecat_vision_varlen_sdpa_fp16(const OnecatVisionSdpaDesc* desc,
                                             OnecatStream stream);
 
+// The same attention for query rows `[first_row, first_row + num_rows)` only,
+// so that the ranks of a group can share one batch. `k`, `v`, `cu_seqlens` and
+// `total_tokens` describe the whole batch; `q` and `output` hold the `num_rows`
+// rows asked for. A row comes out with the bits of the whole-batch call.
+// ONECAT_ERR_UNSUPPORTED, with nothing launched, without a kernel for it.
+OnecatStatus onecat_vision_varlen_sdpa_rows_fp16(
+    const OnecatVisionSdpaDesc* desc, int32_t first_row, int32_t num_rows,
+    OnecatStream stream);
+
 // Tensor-core variant of `onecat_vision_varlen_sdpa_fp16` (same descriptor and contract; FP32
-// accumulation, FP16 probabilities into the PV product): the Volta HMMA.884 kernel in
-// lib1cat_sm70.so, the Turing m16n8k8 kernel in lib1cat_sm75.so. `head_dim` must be 64
+// accumulation, FP16 probabilities into the PV product): a Volta HMMA.884 kernel in
+// lib1cat_sm70.so (the flash kernel of `onecat_vision_varlen_sdpa_fp16` for the image sizes at
+// which that one is faster), the Turing m16n8k8 kernel in lib1cat_sm75.so. `head_dim` must be 64
 // (ONECAT_ERR_UNSUPPORTED otherwise); `q`, `k`, `v` and
 // `output` must be 16-byte aligned (ONECAT_ERR_INVALID_ARG otherwise). Tokens behind
 // `cu_seqlens[num_images]` are not written.
@@ -346,6 +356,18 @@ OnecatStatus onecat_vision_tail_query_sdpa_fp16(const void* qkv, const float* ro
                                                 int32_t tail_queries, int32_t heads,
                                                 int32_t dim, int32_t pairs, float eps,
                                                 OnecatStream stream);
+
+// GPU Conv1d (`k=3, stride=2, pad=1`) im2col: `[t_in, channels] -> [t_out, 3*channels]` FP16.
+OnecatStatus onecat_vision_conv1d_im2col_s2_fp16(const void* input, void* output, int32_t t_in,
+                                                 int32_t t_out, int32_t channels,
+                                                 OnecatStream stream);
+
+// Single-query multi-head FP16 decode attention with FP32 online softmax (`head_dim <= 128`):
+// `q[H, D], k[seq_kv, H, D], v[seq_kv, H, D] -> out[H, D]`.
+OnecatStatus onecat_vision_attn_decode_fp16(const void* q, const void* k, const void* v,
+                                            void* output, int32_t seq_kv, int32_t num_heads,
+                                            int32_t head_dim, float softmax_scale,
+                                            OnecatStream stream);
 
 #ifdef __cplusplus
 }

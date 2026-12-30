@@ -4,6 +4,7 @@
 // Grouped NVFP4, DeepSeek-V4.1 MXFP4 & Mistral 5 Latent Clamped-ReLU^2 MoE).
 // STRICT HYGIENE: Zero Torch / Python / getenv. Zero SM70 deps. lmem == 0B.
 
+#include "onecat/comm.h"
 #include "onecat/ops_gemm.h"
 #include "onecat/ops_moe.h"
 
@@ -598,6 +599,10 @@ extern "C" OnecatStatus onecat_moe_nvfp4_qpn_prepack(
     onecat::detail::set_last_error("onecat_moe_nvfp4_qpn_prepack: invalid");
     return ONECAT_ERR_INVALID_ARG;
   }
+  if (!onecat::detail::nvfp4_scales_are_fp8(desc->scale_format,
+                                            "onecat_moe_nvfp4_qpn_prepack")) {
+    return ONECAT_ERR_INVALID_ARG;
+  }
   onecat::detail::ScopedDevice dg(onecat::detail::unwrap_stream_device(stream));
   if (dg.err != cudaSuccess) {
     return onecat::detail::check_cuda(dg.err, "moe_nvfp4_qpn_prepack");
@@ -671,7 +676,9 @@ extern "C" OnecatStatus onecat_moe_skinny_nvfp4_w13_swiglu(
     const OnecatMoeSkinnyNvfp4W13Desc* desc, OnecatStream stream) {
   if (!desc || !desc->x || !desc->w13_qcodes || !desc->w13_qscales ||
       !desc->perm || !desc->gids || !desc->goff || !desc->inter_slots ||
-      desc->num_tokens < 0) {
+      desc->num_tokens < 0 ||
+      !onecat::detail::nvfp4_scales_are_fp8(desc->scale_format,
+                                            "onecat_moe_skinny_nvfp4_w13_swiglu")) {
     return ONECAT_ERR_INVALID_ARG;
   }
   if (desc->num_tokens == 0) return ONECAT_OK;
@@ -699,7 +706,9 @@ extern "C" OnecatStatus onecat_moe_skinny_nvfp4_w2(
     const OnecatMoeSkinnyNvfp4W2Desc* desc, OnecatStream stream) {
   if (!desc || !desc->inter_slots || !desc->w2_qcodes || !desc->w2_qscales ||
       !desc->topk_weights || !desc->perm || !desc->gids || !desc->goff ||
-      !desc->output || desc->num_tokens < 0) {
+      !desc->output || desc->num_tokens < 0 ||
+      !onecat::detail::nvfp4_scales_are_fp8(desc->scale_format,
+                                            "onecat_moe_skinny_nvfp4_w2")) {
     return ONECAT_ERR_INVALID_ARG;
   }
   if (desc->p2p_ll_handle != nullptr) return ONECAT_ERR_UNSUPPORTED;
@@ -728,12 +737,26 @@ extern "C" OnecatStatus onecat_moe_skinny_nvfp4_w2(
   return check_kernel_launch("skinny_nvfp4_w2_sm86");
 }
 
+// The grouped forward keeps only the W13 output in the workspace.
+extern "C" size_t onecat_moe_nvfp4_grouped_workspace_bytes(int32_t num_tokens,
+                                                           int32_t num_experts, int32_t top_k,
+                                                           int32_t hidden_size,
+                                                           int32_t intermediate_size) {
+  if (num_tokens <= 0 || num_experts <= 0 || top_k <= 0 || hidden_size <= 0 ||
+      intermediate_size <= 0) {
+    return 0;
+  }
+  return static_cast<size_t>(num_tokens) * top_k * intermediate_size * sizeof(half);
+}
+
 extern "C" OnecatStatus onecat_moe_nvfp4_grouped_forward(
     OnecatSession sess, const OnecatMoeNvfp4GroupedDesc* desc,
     OnecatStream stream) {
   if (!desc || !desc->hidden_states || !desc->w13_codes || !desc->w13_scales ||
       !desc->w2_codes || !desc->w2_scales || !desc->expert_ids ||
-      !desc->expert_weights || !desc->output || desc->num_tokens < 0) {
+      !desc->expert_weights || !desc->output || desc->num_tokens < 0 ||
+      !onecat::detail::nvfp4_scales_are_fp8(desc->scale_format,
+                                            "onecat_moe_nvfp4_grouped_forward")) {
     return ONECAT_ERR_INVALID_ARG;
   }
   if (desc->num_tokens == 0) return ONECAT_OK;
@@ -865,6 +888,23 @@ extern "C" OnecatStatus onecat_moe_mxfp4_qpn_forward_overlap_fp32(
     OnecatSession sess, const OnecatMoeMxfp4ForwardDesc* desc,
     OnecatStream stream) {
   return onecat_moe_mxfp4_qpn_forward_fp32(sess, desc, stream);
+}
+
+extern "C" OnecatStatus onecat_moe_mxfp4_qpn_forward_overlap_ar_fp32(
+    OnecatSession sess, OnecatComm comm, const OnecatMoeMxfp4ForwardDesc* desc,
+    OnecatStream stream) {
+  if (desc != nullptr && desc->shared_done_event != nullptr) {
+    OnecatStatus ev_st = onecat_stream_wait_event(stream, desc->shared_done_event);
+    if (ev_st != ONECAT_OK) return ev_st;
+  }
+  OnecatStatus st = onecat_moe_mxfp4_qpn_forward_fp32(sess, desc, stream);
+  if (st != ONECAT_OK || comm == nullptr || desc == nullptr || desc->num_tokens <= 0) {
+    return st;
+  }
+  return onecat_comm_all_reduce(
+      comm, desc->output_fp32, desc->output_fp32,
+      static_cast<size_t>(desc->num_tokens) * static_cast<size_t>(desc->hidden_size),
+      ONECAT_DTYPE_FP32, stream);
 }
 
 extern "C" OnecatStatus onecat_moe_mxfp4_qpn_forward_sg4_planned_fp32(
@@ -1115,4 +1155,64 @@ extern "C" OnecatStatus onecat_moe_mxfp4_qpn_latent_forward(
     cudaFree(inter_buf);
   }
   return st;
+}
+
+extern "C" OnecatStatus onecat_moe_mxfp4_qpngu_repack(
+    const OnecatMoeMxfp4QpnGuRepackDesc* desc, OnecatStream stream) {
+  (void)desc;
+  (void)stream;
+  onecat::detail::set_last_error(
+      "onecat_moe_mxfp4_qpngu_repack: unsupported on SM86 backend");
+  return ONECAT_ERR_UNSUPPORTED;
+}
+
+extern "C" OnecatStatus onecat_moe_fp8_qpn8gu_repack(
+    const OnecatMoeFp8Qpn8GuRepackDesc* desc, OnecatStream stream) {
+  (void)desc;
+  (void)stream;
+  onecat::detail::set_last_error(
+      "onecat_moe_fp8_qpn8gu_repack: unsupported on SM86 backend");
+  return ONECAT_ERR_UNSUPPORTED;
+}
+
+extern "C" OnecatStatus onecat_moe_router_sigmoid_topk_plan_fp16(
+    const OnecatMoeRouterCoopPlanDesc* desc, OnecatStream stream) {
+  (void)desc;
+  (void)stream;
+  onecat::detail::set_last_error(
+      "onecat_moe_router_sigmoid_topk_plan_fp16: unsupported on SM86 backend");
+  return ONECAT_ERR_UNSUPPORTED;
+}
+
+extern "C" OnecatStatus onecat_moe_mxfp4_qpngu_forward_f32(
+    OnecatSession sess, const OnecatMoeMxfp4QpnGuForwardDesc* desc,
+    OnecatStream stream) {
+  (void)sess;
+  (void)desc;
+  (void)stream;
+  onecat::detail::set_last_error(
+      "onecat_moe_mxfp4_qpngu_forward_f32: unsupported on SM86 backend");
+  return ONECAT_ERR_UNSUPPORTED;
+}
+
+extern "C" OnecatStatus onecat_moe_fp8_qpn8gu_shared_atom_f32(
+    OnecatSession sess, const OnecatMoeFp8Qpn8GuSharedDesc* desc,
+    OnecatStream stream) {
+  (void)sess;
+  (void)desc;
+  (void)stream;
+  onecat::detail::set_last_error(
+      "onecat_moe_fp8_qpn8gu_shared_atom_f32: unsupported on SM86 backend");
+  return ONECAT_ERR_UNSUPPORTED;
+}
+
+extern "C" OnecatStatus onecat_moe_f32_to_f16_zero(
+    float* moe_out_f32, void* out_f16, int32_t numel, OnecatStream stream) {
+  (void)moe_out_f32;
+  (void)out_f16;
+  (void)numel;
+  (void)stream;
+  onecat::detail::set_last_error(
+      "onecat_moe_f32_to_f16_zero: unsupported on SM86 backend");
+  return ONECAT_ERR_UNSUPPORTED;
 }

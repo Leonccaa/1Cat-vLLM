@@ -11,6 +11,7 @@
 //! model without prefix state, and each checkpoint inside one is copied once the step has run.
 
 use onecat_kv::{CheckpointTier, HybridStateKind};
+use onecat_plan::{AccelerationProfile, ModelFamily};
 
 use super::{ActiveSequence, ContinuousScheduler};
 
@@ -26,6 +27,20 @@ impl ContinuousScheduler {
     pub fn with_split_saves(mut self, max_rows: usize) -> Self {
         self.split_saves = max_rows;
         self
+    }
+
+    /// What the loaded drafter means for prefix checkpoints: whether their keys hold the next token,
+    /// and how far a pass may run past one that it saves. The runners' own `split_saves` go first.
+    pub(crate) fn with_drafter(
+        self,
+        family: ModelFamily,
+        accel: Option<&AccelerationProfile>,
+        split_saves: Option<usize>,
+    ) -> Self {
+        self.with_mtp_prefix_next(family.uses_shifted_mtp_prefix(accel))
+            .with_split_saves(
+                split_saves.unwrap_or_else(|| family.max_rows_after_saved_state(accel)),
+            )
     }
 
     /// `(src_active_slot, dst_prefix_slot, token_count)` copies queued since the last dispatch.

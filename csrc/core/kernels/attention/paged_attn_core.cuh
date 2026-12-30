@@ -47,6 +47,31 @@ find_seq_for_token(int32_t tok, const int32_t* __restrict__ query_start_loc,
 }
 
 
+// Keys [kv_start, kv_end) the query at position `q_pos` sees: up to itself when causal, else the
+// whole sequence; with a sliding window only keys less than `sliding_window` away from it.
+static __device__ __forceinline__ void visible_kv_range(
+    int32_t q_pos, int32_t seq_len, int32_t sliding_window, bool is_causal,
+    int32_t& kv_start, int32_t& kv_end) {
+  kv_start = (sliding_window > 0) ? max(0, q_pos - sliding_window + 1) : 0;
+  kv_end = is_causal            ? q_pos + 1
+           : sliding_window > 0 ? min(seq_len, q_pos + sliding_window)
+                                : seq_len;
+}
+
+// The decode kernels take the window from the last key a query sees, which is each row's own window
+// in causal calls. Non-causal calls with a window run the instances built with kRowWindow instead.
+static inline bool needs_row_window(bool is_causal, int32_t sliding_window) {
+  return !is_causal && sliding_window > 0;
+}
+
+// A non-causal call with more query rows than its sliding window has rows that must not see the
+// last keys. Prompt kernels check that only in the instances built with kBoundAhead, which leaves
+// the code of every other call as it is.
+static inline bool needs_bound_ahead(bool is_causal, int32_t sliding_window,
+                                     int32_t query_rows) {
+  return !is_causal && sliding_window > 0 && sliding_window < query_rows;
+}
+
 static __device__ __forceinline__ int32_t
 flash_v100_2cta_active_splits(int32_t total_kv, int32_t max_splits) {
   if (total_kv <= 0) {

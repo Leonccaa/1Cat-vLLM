@@ -262,6 +262,7 @@ OnecatStatus onecat_comm_create(OnecatSession sess, int32_t rank,
 
   if (world_size == 1) {
     impl->backend = onecat::comm::CommBackend::SINGLE_GPU;
+    impl->transport = ONECAT_COMM_TRANSPORT_SINGLE_GPU;
     impl->has_nvlink_p2p = false;
     *out_comm = impl.release();
     return ONECAT_OK;
@@ -308,6 +309,7 @@ OnecatStatus onecat_comm_create(OnecatSession sess, int32_t rank,
   // `has_nvlink_p2p` gates direct-P2P kernel paths that require `CommBackend::LOCAL_P2P`
   // (`p2p_group != nullptr`), so an NCCL communicator must always report `false`.
   impl->backend = onecat::comm::CommBackend::NCCL;
+  impl->transport = ONECAT_COMM_TRANSPORT_NCCL;
   impl->nccl_comm = nccl_handle;
   impl->nccl_barrier_buf = barrier_buf;
   impl->has_nvlink_p2p = false;
@@ -325,6 +327,10 @@ int32_t onecat_comm_world_size(OnecatComm comm) {
 
 bool onecat_comm_has_nvlink_p2p(OnecatComm comm) {
   return comm ? comm->has_nvlink_p2p : false;
+}
+
+OnecatCommTransport onecat_comm_transport(OnecatComm comm) {
+  return comm ? comm->transport : ONECAT_COMM_TRANSPORT_SINGLE_GPU;
 }
 
 OnecatStatus onecat_comm_all_reduce(OnecatComm comm, const void* send_buf,
@@ -412,6 +418,97 @@ OnecatStatus onecat_comm_broadcast(OnecatComm comm, void* buf, size_t nbytes,
                                      static_cast<ncclComm_t>(comm->nccl_comm),
                                      onecat::detail::unwrap_stream(stream)),
                     "ncclBroadcast");
+}
+
+OnecatStatus onecat_comm_all_reduce_begin(OnecatComm comm, const void* send_buf,
+                                          void* recv_buf, size_t count,
+                                          OnecatDtype dtype,
+                                          OnecatStream stream,
+                                          uint64_t* out_token) {
+  if (!comm || !out_token) {
+    onecat::detail::set_last_error(
+        "onecat_comm_all_reduce_begin: comm or out_token is NULL");
+    return ONECAT_ERR_INVALID_ARG;
+  }
+  *out_token = 0u;
+  if (count == 0) {
+    return ONECAT_OK;
+  }
+  if (!send_buf || !recv_buf) {
+    onecat::detail::set_last_error(
+        "onecat_comm_all_reduce_begin: send_buf or recv_buf is NULL");
+    return ONECAT_ERR_INVALID_ARG;
+  }
+  if (comm->backend != onecat::comm::CommBackend::LOCAL_P2P ||
+      !comm->p2p_group) {
+    onecat::detail::set_last_error(
+        "onecat_comm_all_reduce_begin: requires local P2P/PCIe communicator");
+    return ONECAT_ERR_UNSUPPORTED;
+  }
+  return onecat::comm::p2p_all_reduce_begin(comm, send_buf, recv_buf, count,
+                                            dtype, stream, out_token);
+}
+
+OnecatStatus onecat_comm_sandwich_norm_begin(
+    OnecatComm comm, const OnecatCommSandwichNormDesc* desc, void* residual_out,
+    OnecatStream stream, uint64_t* out_token) {
+  if (!comm || !desc || !out_token || !desc->hidden_inout ||
+      !desc->residual_inout || !desc->post_norm_weight ||
+      !desc->next_norm_weight || desc->num_tokens < 0 ||
+      desc->hidden_size <= 0) {
+    onecat::detail::set_last_error(
+        "onecat_comm_sandwich_norm_begin: invalid arg");
+    return ONECAT_ERR_INVALID_ARG;
+  }
+  *out_token = 0u;
+  if (desc->num_tokens == 0) {
+    return ONECAT_OK;
+  }
+  if (comm->backend != onecat::comm::CommBackend::LOCAL_P2P ||
+      !comm->p2p_group) {
+    onecat::detail::set_last_error(
+        "onecat_comm_sandwich_norm_begin: requires local P2P communicator");
+    return ONECAT_ERR_UNSUPPORTED;
+  }
+  return onecat::comm::p2p_sandwich_norm_begin(comm, desc, residual_out, stream,
+                                               out_token);
+}
+
+OnecatStatus onecat_comm_sandwich_norm_finish(OnecatComm comm, uint64_t token,
+                                              OnecatStream stream) {
+  if (!comm || !stream) {
+    onecat::detail::set_last_error(
+        "onecat_comm_sandwich_norm_finish: invalid arg");
+    return ONECAT_ERR_INVALID_ARG;
+  }
+  if (token == 0u) {
+    return ONECAT_OK;
+  }
+  if (comm->backend != onecat::comm::CommBackend::LOCAL_P2P ||
+      !comm->p2p_group) {
+    onecat::detail::set_last_error(
+        "onecat_comm_sandwich_norm_finish: requires local P2P communicator");
+    return ONECAT_ERR_UNSUPPORTED;
+  }
+  return onecat::comm::p2p_sandwich_norm_finish(comm, token, stream);
+}
+
+OnecatStatus onecat_comm_all_reduce_end(OnecatComm comm, uint64_t token,
+                                        OnecatStream stream) {
+  if (!comm) {
+    onecat::detail::set_last_error("onecat_comm_all_reduce_end: comm is NULL");
+    return ONECAT_ERR_INVALID_ARG;
+  }
+  if (token == 0u) {
+    return ONECAT_OK;
+  }
+  if (comm->backend != onecat::comm::CommBackend::LOCAL_P2P ||
+      !comm->p2p_group) {
+    onecat::detail::set_last_error(
+        "onecat_comm_all_reduce_end: requires local P2P/PCIe communicator");
+    return ONECAT_ERR_UNSUPPORTED;
+  }
+  return onecat::comm::p2p_all_reduce_end(comm, token, stream);
 }
 
 OnecatStatus onecat_comm_all_gather(OnecatComm comm, const void* send_buf,
@@ -695,6 +792,16 @@ OnecatStatus onecat_comm_all_reduce_rms_norm_fp16(
         gemma_style, num_tokens, hidden_size, stream);
   }
 
+  if (desc->recv_only) {
+    return onecat_comm_1stage_push_rms_norm_fp16(comm, desc, stream);
+  }
+  if (desc->k16_output != nullptr) {
+    onecat::detail::set_last_error(
+        "onecat_comm_all_reduce_rms_norm_fp16: k16_output is unsupported when "
+        "recv_only=false");
+    return ONECAT_ERR_UNSUPPORTED;
+  }
+
   if (comm->backend == onecat::comm::CommBackend::LOCAL_P2P) {
     return onecat::comm::p2p_all_reduce_rms_norm_fp16(
         comm, hidden_inout, residual_inout, norm_weight, eps, gemma_style,
@@ -733,6 +840,17 @@ OnecatStatus onecat_comm_barrier(OnecatComm comm, OnecatStream stream) {
                        static_cast<ncclComm_t>(comm->nccl_comm),
                        onecat::detail::unwrap_stream(stream)),
       "ncclAllReduce(barrier)");
+}
+
+OnecatStatus onecat_comm_forget_buffers(OnecatComm comm) {
+  if (!comm) {
+    onecat::detail::set_last_error("onecat_comm_forget_buffers: comm is NULL");
+    return ONECAT_ERR_INVALID_ARG;
+  }
+  if (comm->backend == onecat::comm::CommBackend::LOCAL_P2P) {
+    onecat::comm::p2p_forget_buffers(comm);
+  }
+  return ONECAT_OK;
 }
 
 OnecatStatus onecat_comm_abort(OnecatComm comm) {

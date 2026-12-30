@@ -5,6 +5,7 @@
 use serde_json::Value;
 
 use crate::chat_template::{MediaPart, VIDEO_PLACEHOLDER};
+use crate::grammar::compile_tool_grammar;
 use crate::parsers::{ParserFamily, parse_complete};
 
 use super::*;

@@ -211,6 +211,12 @@ pub fn try_extract_content_and_media(
                         }
                         text.push_str(&escape_literal_media_placeholders(&doc_text));
                     }
+                    "tool_reference" => crate::tool_reference::append_tool_reference(
+                        &mut text,
+                        part.get("tool_name").and_then(Value::as_str),
+                        part.get("name").and_then(Value::as_str),
+                        part.get("id").and_then(Value::as_str),
+                    ),
                     other => {
                         return Err(format!("unsupported content[{idx}] type '{other}'"));
                     }

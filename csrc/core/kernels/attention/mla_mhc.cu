@@ -5,6 +5,7 @@
 
 #include "kernels/attention/mla_mhc_mixes_dispatch.hpp"
 #include "mla_common.cuh"
+#include "mla_mhc_pp_fused.cuh"
 
 namespace {
 
@@ -1066,24 +1067,19 @@ extern "C" {
 OnecatStatus onecat_hc_init_fp32(const void* embed_fp16, float* hidden_fp32,
                                  float* pre_fp32, int32_t num_tokens,
                                  int32_t hidden_size, OnecatStream stream) {
-  if (num_tokens <= 0) {
-    return ONECAT_OK;
-  }
+  if (num_tokens <= 0) return ONECAT_OK;
   if (!embed_fp16 || !hidden_fp32 || !pre_fp32 || hidden_size <= 0) {
     onecat::detail::set_last_error("onecat_hc_init_fp32: invalid args");
     return ONECAT_ERR_INVALID_ARG;
   }
-  onecat::detail::ScopedDevice dev_guard(
-      onecat::detail::unwrap_stream_device(stream));
+  onecat::detail::ScopedDevice dev_guard(onecat::detail::unwrap_stream_device(stream));
   if (dev_guard.err != cudaSuccess) {
     return onecat::detail::check_cuda(dev_guard.err, "onecat_hc_init_fp32");
   }
   const dim3 grid(static_cast<unsigned int>(num_tokens),
                   static_cast<unsigned int>((hidden_size + 255) / 256));
-  v41_mhc_init_fp32_kernel<<<grid, 256, 0,
-                             onecat::detail::unwrap_stream(stream)>>>(
-      static_cast<const __half*>(embed_fp16), hidden_fp32, pre_fp32, num_tokens,
-      hidden_size);
+  v41_mhc_init_fp32_kernel<<<grid, 256, 0, onecat::detail::unwrap_stream(stream)>>>(
+      static_cast<const __half*>(embed_fp16), hidden_fp32, pre_fp32, num_tokens, hidden_size);
   return onecat::detail::check_cuda(cudaGetLastError(), "onecat_hc_init_fp32");
 }
 
@@ -1093,13 +1089,10 @@ OnecatStatus onecat_hc_mixes_fp32(const OnecatHcMixesDesc* desc,
     onecat::detail::set_last_error("onecat_hc_mixes_fp32: null desc");
     return ONECAT_ERR_INVALID_ARG;
   }
-  if (desc->num_tokens <= 0) {
-    return ONECAT_OK;
-  }
-  if (!desc->hidden_fp32 || !desc->fn_weight_fp16 || !desc->scale_fp32 ||
-      !desc->base_fp32 || !desc->out_pre_fp32 || !desc->out_post_fp32 ||
-      !desc->out_comb_fp32 || !desc->ws_mixes_fp32 || desc->hidden_size <= 0 ||
-      desc->sinkhorn_iters <= 0) {
+  if (desc->num_tokens <= 0) return ONECAT_OK;
+  if (!desc->hidden_fp32 || !desc->fn_weight_fp16 || !desc->scale_fp32 || !desc->base_fp32 ||
+      !desc->out_pre_fp32 || !desc->out_post_fp32 || !desc->out_comb_fp32 ||
+      !desc->ws_mixes_fp32 || desc->hidden_size <= 0 || desc->sinkhorn_iters <= 0) {
     onecat::detail::set_last_error("onecat_hc_mixes_fp32: invalid args");
     return ONECAT_ERR_INVALID_ARG;
   }
@@ -1111,28 +1104,20 @@ OnecatStatus onecat_hc_mixes_fp32(const OnecatHcMixesDesc* desc,
   cudaStream_t cu_stream = onecat::detail::unwrap_stream(stream);
   if (mhc_mixes_on_wmma(desc->num_tokens, desc->hidden_size)) {
     const unsigned blocks = static_cast<unsigned>((desc->num_tokens + 15) / 16);
-    v41_mhc_transition_wmma_kernel<false, false, false>
-        <<<blocks, 256, 0, cu_stream>>>(
-            nullptr, const_cast<float*>(desc->hidden_fp32), nullptr, nullptr,
-            nullptr, nullptr, nullptr,
-            static_cast<const __half*>(desc->fn_weight_fp16), desc->scale_fp32,
-            desc->base_fp32, desc->out_pre_fp32, desc->out_post_fp32,
-            desc->out_comb_fp32, desc->num_tokens, desc->hidden_size,
-            desc->norm_eps, desc->hc_eps, desc->sinkhorn_iters);
-    return onecat::detail::check_cuda(cudaGetLastError(),
-                                      "onecat_hc_mixes_fp32(wmma)");
+    v41_mhc_transition_wmma_kernel<false, false, false><<<blocks, 256, 0, cu_stream>>>(
+        nullptr, const_cast<float*>(desc->hidden_fp32), nullptr, nullptr, nullptr, nullptr, nullptr,
+        static_cast<const __half*>(desc->fn_weight_fp16), desc->scale_fp32, desc->base_fp32,
+        desc->out_pre_fp32, desc->out_post_fp32, desc->out_comb_fp32, desc->num_tokens,
+        desc->hidden_size, desc->norm_eps, desc->hc_eps, desc->sinkhorn_iters);
+    return onecat::detail::check_cuda(cudaGetLastError(), "onecat_hc_mixes_fp32(wmma)");
   }
   OnecatStatus st = launch_mhc_proj(desc, device, cu_stream, "onecat_hc_mixes_fp32(proj)");
-  if (st != ONECAT_OK) {
-    return st;
-  }
-  v41_mhc_sinkhorn_kernel<<<static_cast<unsigned int>(desc->num_tokens), 32, 0,
-                            cu_stream>>>(
-      desc->ws_mixes_fp32, desc->scale_fp32, desc->base_fp32,
-      desc->out_pre_fp32, desc->out_post_fp32, desc->out_comb_fp32,
-      desc->num_tokens, desc->hc_eps, desc->sinkhorn_iters);
-  return onecat::detail::check_cuda(cudaGetLastError(),
-                                    "onecat_hc_mixes_fp32(sinkhorn)");
+  if (st != ONECAT_OK) return st;
+  v41_mhc_sinkhorn_kernel<<<static_cast<unsigned int>(desc->num_tokens), 32, 0, cu_stream>>>(
+      desc->ws_mixes_fp32, desc->scale_fp32, desc->base_fp32, desc->out_pre_fp32,
+      desc->out_post_fp32, desc->out_comb_fp32, desc->num_tokens, desc->hc_eps,
+      desc->sinkhorn_iters);
+  return onecat::detail::check_cuda(cudaGetLastError(), "onecat_hc_mixes_fp32(sinkhorn)");
 }
 
 OnecatStatus onecat_hc_collapse_norm_fp16(
@@ -1150,22 +1135,23 @@ OnecatStatus onecat_hc_collapse_norm_fp16(
         "onecat_hc_collapse_norm_fp16: invalid args");
     return ONECAT_ERR_INVALID_ARG;
   }
-  onecat::detail::ScopedDevice dev_guard(
-      onecat::detail::unwrap_stream_device(stream));
+  const int dev = onecat::detail::unwrap_stream_device(stream);
+  onecat::detail::ScopedDevice dev_guard(dev);
   if (dev_guard.err != cudaSuccess) {
-    return onecat::detail::check_cuda(dev_guard.err,
-                                      "onecat_hc_collapse_norm_fp16");
+    return onecat::detail::check_cuda(dev_guard.err, "onecat_hc_collapse_norm_fp16");
   }
-  v41_mhc_collapse_norm_fp16_kernel<<<
-      static_cast<unsigned int>(desc->num_tokens), kMhcCollapseThreads,
-      mhc_collapse_smem_bytes(desc->hidden_size),
-      onecat::detail::unwrap_stream(stream)>>>(
-      desc->hidden_fp32, desc->pre_fp32,
-      static_cast<const __half*>(desc->norm_w_fp16),
-      static_cast<__half*>(desc->out_fp16), desc->num_tokens, desc->hidden_size,
-      desc->eps);
-  return onecat::detail::check_cuda(cudaGetLastError(),
-                                    "onecat_hc_collapse_norm_fp16");
+  cudaStream_t cu_stream = onecat::detail::unwrap_stream(stream);
+  if (desc->num_tokens >= 128 && desc->hidden_size == 5120) {
+    const OnecatStatus st =
+        onecat::mla_detail::try_launch_v41_mhc_collapse_norm_prefill_h5120(desc, dev, cu_stream);
+    if (st != ONECAT_ERR_UNSUPPORTED) return st;
+  }
+  v41_mhc_collapse_norm_fp16_kernel<<<static_cast<unsigned int>(desc->num_tokens),
+                                      kMhcCollapseThreads,
+                                      mhc_collapse_smem_bytes(desc->hidden_size), cu_stream>>>(
+      desc->hidden_fp32, desc->pre_fp32, static_cast<const __half*>(desc->norm_w_fp16),
+      static_cast<__half*>(desc->out_fp16), desc->num_tokens, desc->hidden_size, desc->eps);
+  return onecat::detail::check_cuda(cudaGetLastError(), "onecat_hc_collapse_norm_fp16");
 }
 
 OnecatStatus onecat_hc_mixes_collapse_norm_fp16(const OnecatHcMixesDesc* desc,
@@ -1235,23 +1221,22 @@ OnecatStatus onecat_hc_expand_fp32(const OnecatHcCollapseExpandDesc* desc,
   if (dev_guard.err != cudaSuccess) {
     return onecat::detail::check_cuda(dev_guard.err, "onecat_hc_expand_fp32");
   }
-  const int32_t work_cols = ((desc->hidden_size & 3) == 0)
-                                ? (desc->hidden_size >> 2)
-                                : desc->hidden_size;
-  const dim3 grid(static_cast<unsigned int>(desc->num_tokens),
-                  static_cast<unsigned int>((work_cols + 255) / 256));
   cudaStream_t cu_stream = onecat::detail::unwrap_stream(stream);
+  if (desc->num_tokens >= 128 && desc->hidden_size == 5120) {
+    const OnecatStatus st =
+        onecat::mla_detail::try_launch_v41_mhc_expand_prefill_h5120(desc, cu_stream);
+    if (st != ONECAT_ERR_UNSUPPORTED) return st;
+  }
+  const int32_t work_cols = ((desc->hidden_size & 3) == 0) ? (desc->hidden_size >> 2) : desc->hidden_size;
+  const dim3 grid(static_cast<unsigned int>(desc->num_tokens), static_cast<unsigned int>((work_cols + 255) / 256));
   if (desc->block_out_fp32) {
     v41_mhc_expand_fp32_kernel<true><<<grid, 256, 0, cu_stream>>>(
-        desc->block_out, desc->hidden_inout_fp32, desc->post_fp32,
-        desc->comb_fp32, desc->num_tokens, desc->hidden_size);
+        desc->block_out, desc->hidden_inout_fp32, desc->post_fp32, desc->comb_fp32, desc->num_tokens, desc->hidden_size);
   } else {
     v41_mhc_expand_fp32_kernel<false><<<grid, 256, 0, cu_stream>>>(
-        desc->block_out, desc->hidden_inout_fp32, desc->post_fp32,
-        desc->comb_fp32, desc->num_tokens, desc->hidden_size);
+        desc->block_out, desc->hidden_inout_fp32, desc->post_fp32, desc->comb_fp32, desc->num_tokens, desc->hidden_size);
   }
-  return onecat::detail::check_cuda(cudaGetLastError(),
-                                    "onecat_hc_expand_fp32");
+  return onecat::detail::check_cuda(cudaGetLastError(), "onecat_hc_expand_fp32");
 }
 
 OnecatStatus onecat_hc_expand_and_mixes_fp32(const OnecatHcTransitionDesc* desc,
@@ -1353,33 +1338,32 @@ OnecatStatus onecat_hc_transition_fp32(const OnecatHcTransitionDesc* desc,
     onecat::detail::set_last_error("onecat_hc_transition_fp32: invalid args");
     return ONECAT_ERR_INVALID_ARG;
   }
-  onecat::detail::ScopedDevice dev_guard(
-      onecat::detail::unwrap_stream_device(stream));
+  const int dev = onecat::detail::unwrap_stream_device(stream);
+  onecat::detail::ScopedDevice dev_guard(dev);
   if (dev_guard.err != cudaSuccess) {
-    return onecat::detail::check_cuda(dev_guard.err,
-                                      "onecat_hc_transition_fp32");
+    return onecat::detail::check_cuda(dev_guard.err, "onecat_hc_transition_fp32");
   }
   cudaStream_t cu_stream = onecat::detail::unwrap_stream(stream);
+  if (num_tokens >= 128 && hidden_size == 5120) {
+    const OnecatStatus st =
+        onecat::mla_detail::try_launch_v41_mhc_transition_smem4(desc, dev, cu_stream);
+    if (st != ONECAT_ERR_UNSUPPORTED) return st;
+  }
   if (num_tokens >= 128 && hidden_size == 5120 &&
       desc->ws_mixes_fp32 != desc->collapse_inv_rms_fp32) {
     OnecatStatus st = onecat::mla_detail::launch_v41_mhc_transition_sh5(
-        desc->prev_block_out, desc->hidden_inout_fp32, desc->prev_post_fp32,
-        desc->prev_comb_fp32, desc->collapse_pre_fp32, desc->collapse_cbuf_fp32,
-        desc->collapse_inv_rms_fp32, desc->next_fn_weight_fp16,
-        desc->next_scale_fp32, desc->next_base_fp32, desc->out_pre_fp32,
-        desc->out_post_fp32, desc->out_comb_fp32, desc->ws_mixes_fp32,
-        num_tokens, hidden_size, desc->prev_block_out_fp32, desc->norm_eps,
-        desc->hc_eps, desc->sinkhorn_iters, cu_stream);
+        desc->prev_block_out, desc->hidden_inout_fp32, desc->prev_post_fp32, desc->prev_comb_fp32,
+        desc->collapse_pre_fp32, desc->collapse_cbuf_fp32, desc->collapse_inv_rms_fp32,
+        desc->next_fn_weight_fp16, desc->next_scale_fp32, desc->next_base_fp32, desc->out_pre_fp32,
+        desc->out_post_fp32, desc->out_comb_fp32, desc->ws_mixes_fp32, num_tokens, hidden_size,
+        desc->prev_block_out_fp32, desc->norm_eps, desc->hc_eps, desc->sinkhorn_iters, cu_stream);
     if (st != ONECAT_OK) return st;
-    const dim3 sgrid(
-        static_cast<unsigned int>(num_tokens),
-        static_cast<unsigned int>(((hidden_size >> 2) + 255) / 256));
+    const dim3 sgrid(static_cast<unsigned int>(num_tokens), static_cast<unsigned int>(((hidden_size >> 2) + 255) / 256));
     v41_rms_scale_fp32_to_fp16_kernel<<<sgrid, 256, 0, cu_stream>>>(
         desc->collapse_cbuf_fp32, desc->collapse_inv_rms_fp32,
         static_cast<const __half*>(desc->collapse_norm_w_fp16),
         static_cast<__half*>(desc->collapse_out_fp16), num_tokens, hidden_size);
-    return onecat::detail::check_cuda(cudaGetLastError(),
-                                      "onecat_hc_transition_fp32(scale)");
+    return onecat::detail::check_cuda(cudaGetLastError(), "onecat_hc_transition_fp32(scale)");
   }
   if (mhc_mixes_on_wmma(num_tokens, hidden_size)) {
     const unsigned blocks = static_cast<unsigned>((num_tokens + 15) / 16);
@@ -1495,6 +1479,19 @@ OnecatStatus onecat_hc_transition_fp32(const OnecatHcTransitionDesc* desc,
   }
   mix_desc.ws_mixes_fp32 = desc->ws_mixes_fp32;
   return onecat_hc_mixes_fp32(&mix_desc, stream);
+}
+
+OnecatStatus onecat_hc_unpack_mixes_collapse_norm_fp16(
+    const void* src_fp16, const float* src_scales, const OnecatHcTransitionDesc* desc,
+    OnecatStream stream) {
+  return onecat::mla_detail::launch_hc_unpack_mixes_collapse_norm_fp16(
+      src_fp16, src_scales, desc, stream);
+}
+
+OnecatStatus onecat_hc_expand_pack_fp16_scaled(const OnecatHcCollapseExpandDesc* desc,
+                                               void* dst_fp16, float* dst_scales,
+                                               OnecatStream stream) {
+  return onecat::mla_detail::launch_hc_expand_pack_fp16_scaled(desc, dst_fp16, dst_scales, stream);
 }
 
 }  // extern "C"

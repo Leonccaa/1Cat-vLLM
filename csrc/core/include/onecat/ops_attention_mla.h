@@ -66,7 +66,7 @@ typedef struct OnecatPagedLatentInt8WriteDesc {
   int32_t num_tokens;
   int32_t max_blocks_per_seq;
   int32_t block_size;
-  int32_t ratio;                   // 1 or 2
+  int32_t ratio;                   // 1, 2 or 4 (4: csrc/sm70 only)
   int32_t dim;                     // 512 or 128 (multiple of 64)
   int32_t dcp_size;                // 1, 2, 4, 8
   int32_t dcp_rank;                // [0, dcp_size)
@@ -119,10 +119,10 @@ typedef struct OnecatMlaIndexInt8Desc {
   int32_t num_seqs;
   int32_t num_rows;
   int32_t idx_heads;               // 4, 8, or 32
-  int32_t page_size_comp;          // block_size / ratio (8 or 16)
+  int32_t page_size_comp;          // block_size / ratio (4, 8 or 16)
   int32_t max_blocks_per_seq;
   int32_t max_owned_blocks;
-  int32_t ratio;                   // 1 or 2
+  int32_t ratio;                   // 1, 2 or 4 (4: Mode A of csrc/sm70 only)
   int32_t max_comp_len;
   int32_t score_stride;
   int32_t num_cand_blocks;         // Mode B count (e.g. 2048); 0 in Mode A
@@ -162,6 +162,29 @@ OnecatStatus onecat_attn_mla_index_topk_local(
 OnecatStatus onecat_attn_mla_index_topk_local_pruned(
     const OnecatMlaTopkLocalDesc* desc, const void* blk_max_fp16,
     int32_t blk_max_stride, OnecatStream stream);
+
+// Ends a list of selected tokens that is filled from the front. Consumers that do not look for it
+// skip it like the -1 of an unused slot.
+#define ONECAT_TOPK_LIST_END (-2)
+
+// Global top-k of scores sharded over `ranks`, without exchanging candidates: this rank's part of
+// what onecat_attn_mla_index_topk_local and _merge select, in the same order, filled from the front
+// of `desc->out_topk_i32`. Three stages; the caller all-gathers `own_hist` ([num_rows, 256] u16)
+// into `all_hist` ([ranks, num_rows, 256]) after the first and after the second.
+//   1: scores -> own_hist, meta      2: scores, all_hist -> own_hist, meta
+//   3: scores, all_hist, meta -> out_topk_i32
+// `meta` is [num_rows, 4] u32. Mode A, ratio 1, single tokens only; topk <= 16383.
+OnecatStatus onecat_attn_mla_index_topk_shared(
+    const OnecatMlaTopkLocalDesc* desc, int32_t stage, int32_t ranks, int32_t rank,
+    const uint16_t* all_hist, uint16_t* own_hist, uint32_t* meta, OnecatStream stream);
+
+// The same selection for at most 64 rows (a decode round), in one launch: the ranks push the
+// histograms to each other over NVLink while the kernel runs, so all of them must call it in the
+// same order. `desc->out_topk_i32` gets this rank's part, spread evenly over the 32 parts the
+// attention cuts it into, with -1 between. topk must be a multiple of 32. ONECAT_ERR_UNSUPPORTED
+// without a direct four-GPU group.
+OnecatStatus onecat_attn_mla_index_topk_direct(
+    OnecatComm comm, const OnecatMlaTopkLocalDesc* desc, OnecatStream stream);
 
 typedef struct OnecatMlaTopkMergeDesc {
   const uint64_t* gathered_pairs_u64;  // [dcp_size, num_rows, topk]
@@ -370,6 +393,207 @@ typedef struct OnecatDcpMqaKvWriteDesc {
 
 OnecatStatus onecat_dcp_mqa_kv_write(const OnecatDcpMqaKvWriteDesc* desc,
                                      OnecatStream stream);
+
+// ---- Latent MLA Attention over the Per-64-Group INT8 Latent Cache ----
+// NoPE latent attention (K == V). The scalar kernel (8 q heads per CTA, split-K
+// over the workspace for up to 8 tokens) runs while its split launch is small:
+// num_tokens * ceil(num_q_heads / 8) * 8 key-list parts at most one per SM of
+// the device for 3 to 8 tokens, twice as many parts at most three per SM for
+// one and two tokens. Beyond that, and without a workspace, the tensor-core
+// kernel of the library's architecture runs (16 q heads per CTA, no
+// workspace). That kernel loads `q_fp16` and `comp_cache_i8` in 16-byte
+// vectors: with one of the two not 16-byte aligned the call stays on the scalar
+// kernel. A library without such a kernel runs every call on the scalar
+// kernel. The key rows come from the cache written by
+// `onecat_attn_paged_latent_write_int8` (ratio 1, dim 512, dcp_size 1). Block IDs
+// are physical: a virtual dummy block is not translated. No window, sink or
+// RoPE; the top-k list may hold -1 and positions beyond the token, which are
+// skipped.
+
+typedef struct OnecatMlaLatentInt8Desc {
+  const void* q_fp16;              // [num_tokens, num_q_heads, 512] FP16
+  const void* comp_cache_i8;       // [phys_blocks, block_size, 512] INT8
+  const float* comp_scales_fp32;   // [phys_blocks, block_size, 8] FP32
+  const int32_t* block_table;      // [num_seqs, max_blocks_per_seq] physical block IDs
+  const int32_t* token_to_seq;     // [num_tokens]
+  const int32_t* positions;        // [num_tokens]
+  const int32_t* topk_indices;     // [num_tokens, topk] latent positions, -1 = skip
+  void* out_fp16;                  // [num_tokens, num_q_heads, 512] FP16
+  void* workspace;                 // Split-K scratch
+  size_t workspace_bytes;
+  int32_t num_tokens;
+  int32_t num_q_heads;
+  int32_t head_dim;                // 512
+  int32_t max_blocks_per_seq;
+  int32_t block_size;
+  int32_t topk;
+  float softmax_scale;
+} OnecatMlaLatentInt8Desc;
+
+OnecatStatus onecat_attn_mla_latent_int8(OnecatSession sess,
+                                         const OnecatMlaLatentInt8Desc* desc,
+                                         OnecatStream stream);
+
+// ---- Indexer Head-64 Interleaved RoPE + 128-pt Orthonormal Hadamard Prep ----
+// Fused Q (head-64 interleave RoPE + 128-pt Hadamard) + K (FP32 LayerNorm -> FP16
+// -> head-64 interleave RoPE -> 128-pt Hadamard -> per-64-group INT8 DCP write) +
+// optional head weight scaling (`q_weights_out = weights_raw * weights_scale`).
+typedef struct OnecatMlaIdxHadamardPrepDesc {
+  void* q_inout_fp16;              // Optional [num_tokens, idx_heads, 128] FP16 (rotated + Hadamard in-place)
+  const void* k_raw_fp16;          // Optional [num_tokens, 128] FP16
+  const void* k_norm_weight_fp16;  // [128] FP16 (LayerNorm weight)
+  const void* k_norm_bias_fp16;    // Optional [128] FP16 (LayerNorm bias)
+  const void* weights_raw_fp16;    // Optional [num_tokens, idx_heads] FP16
+  void* k_cache_i8;                // [phys_blocks, block_size, 128] INT8
+  float* k_scales_fp32;            // [phys_blocks, block_size, 2] FP32
+  float* q_weights_out_fp32;       // Optional [num_tokens, idx_heads] FP32
+  const float* cos_sin_cache;      // [max_position, 64] FP32 (first 32 cos, next 32 sin)
+  const int32_t* block_table;      // [num_seqs, max_blocks_per_seq]
+  const int32_t* token_to_seq;     // [num_tokens]
+  const int32_t* positions;        // [num_tokens]
+  int32_t num_tokens;
+  int32_t idx_heads;               // e.g. 32
+  int32_t max_position;
+  int32_t max_blocks_per_seq;
+  int32_t block_size;
+  int32_t dcp_size;                // Power of 2 (1, 2, 4, 8)
+  int32_t dcp_rank;                // [0, dcp_size)
+  int32_t virtual_dummy_block;
+  int32_t phys_dummy_block;
+  float norm_eps;                  // e.g. 1e-6f
+  float weights_scale;             // e.g. (128 * 32)^(-0.5) = 1/64
+} OnecatMlaIdxHadamardPrepDesc;
+
+OnecatStatus onecat_attn_mla_idx_prep_hadamard_fp16(
+    const OnecatMlaIdxHadamardPrepDesc* desc, OnecatStream stream);
+
+// ---- 576-Dim Absorbed MLA (512 Latent + 64 RoPE) Prep, Paged INT8+FP16 Write & Two-Bank Attn ----
+
+typedef struct OnecatMlaLatent576PrepDesc {
+  const void* q_rope_in_fp16;      // Optional [num_tokens, num_q_heads, q_in_stride] FP16 (rope at +q_in_offset)
+  void* q_rope_out_fp16;           // Optional [num_tokens, num_q_heads, q_out_stride] FP16 (writes at +q_out_offset)
+  const void* kv_a_raw_fp16;       // [num_tokens, 576] FP16 (0..512 c_kv raw, 512..576 k_rope raw)
+  const void* kv_norm_w_fp16;      // [512] FP16
+  void* kv_normed_out_fp16;        // Optional [num_tokens, 576] FP16
+  void* win_ring_fp16;             // Optional [total_slots, win_ring_len, 576] FP16
+  void* c_kv_cache_i8;             // Optional [phys_blocks, block_size, 512] INT8
+  float* c_kv_scales_fp32;         // Optional [phys_blocks, block_size, 8] FP32
+  void* k_rope_cache_fp16;         // Optional [phys_blocks, block_size, 64] FP16
+  const float* cos_sin_cache;      // [max_position, 64] FP32
+  const int32_t* block_table;      // Optional [num_seqs, max_blocks_per_seq]
+  const int32_t* token_to_seq;     // [num_tokens]
+  const int32_t* state_slots;      // Optional [num_seqs]
+  const int32_t* positions;        // [num_tokens]
+  int32_t num_tokens;
+  int32_t num_q_heads;
+  int32_t q_in_stride;             // e.g. 256
+  int32_t q_in_offset;             // e.g. 192
+  int32_t q_out_stride;            // e.g. 576
+  int32_t q_out_offset;            // e.g. 512
+  int32_t max_position;
+  int32_t max_blocks_per_seq;
+  int32_t block_size;
+  int32_t win_ring_len;            // e.g. 144
+  int32_t dcp_size;
+  int32_t dcp_rank;
+  int32_t virtual_dummy_block;
+  int32_t phys_dummy_block;
+  int32_t write_paged;             // 1: write DCP INT8 c_kv + FP16 k_rope
+  int32_t direct_ring_write;       // 1: write win_ring directly
+  float norm_eps;
+} OnecatMlaLatent576PrepDesc;
+
+OnecatStatus onecat_attn_mla_latent576_prep_fp16(
+    const OnecatMlaLatent576PrepDesc* desc, OnecatStream stream);
+
+OnecatStatus onecat_attn_mla_ring576_commit_fp16(
+    const OnecatMlaRingCommitDesc* desc, OnecatStream stream);
+
+typedef struct OnecatMlaDcpLatent576AttnDesc {
+  const void* q_fp16;              // [dcp_size, num_tokens, local_q_heads, 576] FP16
+  const void* win_ring_fp16;       // Optional [total_slots, win_ring_len, 576] FP16 (window_size > 0)
+  const void* kv_cur_fp16;         // Optional [total_step_tokens, 576] FP16 (prefill wp >= first_pos)
+  const void* c_kv_cache_i8;       // [phys_blocks, block_size, 512] INT8
+  const float* c_kv_scales_fp32;   // [phys_blocks, block_size, 8] FP32
+  const void* k_rope_cache_fp16;   // [phys_blocks, block_size, 64] FP16
+  const int32_t* block_table;      // [num_seqs, max_blocks_per_seq]
+  const int32_t* token_to_seq;     // [num_tokens]
+  const int32_t* query_start_loc;  // [num_seqs + 1]
+  const int32_t* state_slots;      // Optional [num_seqs] (when window_size > 0)
+  const int32_t* positions;        // [total_step_tokens] (chunk begins at token_offset)
+  const int32_t* topk_indices;     // [num_tokens, topk] global token positions (-1 padded)
+  void* out_local_fp16;            // [dcp_size] slots @ peer_stride_bytes: [num_tokens, local_q_heads, 512]
+  float* lse_local_fp32;           // [dcp_size] slots @ peer_stride_bytes: [num_tokens, local_q_heads]
+  void* workspace;                 // Split-K scratch
+  size_t workspace_bytes;
+  int64_t peer_stride_bytes;
+  int32_t num_tokens;
+  int32_t token_offset;
+  int32_t local_q_heads;           // 16 or 8
+  int32_t max_blocks_per_seq;
+  int32_t block_size;
+  int32_t window_size;             // 0: single sparse bank; >0 (e.g. 128): two-bank sparse + SWA
+  int32_t win_ring_len;            // e.g. 144
+  int32_t topk;                    // e.g. 2048
+  int32_t dcp_size;                // 1, 2, 4, 8
+  int32_t dcp_rank;                // [0, dcp_size)
+  int32_t virtual_dummy_block;
+  int32_t phys_dummy_block;
+  float softmax_scale;             // e.g. 256^(-0.5) = 0.0625f
+} OnecatMlaDcpLatent576AttnDesc;
+
+OnecatStatus onecat_attn_mla_dcp_latent576(
+    OnecatSession sess, const OnecatMlaDcpLatent576AttnDesc* desc,
+    OnecatStream stream);
+
+OnecatStatus onecat_attn_mla_dcp_latent576_p2p(
+    OnecatSession sess, OnecatComm comm,
+    const OnecatMlaDcpLatent576AttnDesc* desc, OnecatStream stream);
+
+
+OnecatStatus onecat_attn_mla_dcp_latent576_ll_fused(
+    OnecatSession sess, OnecatComm comm,
+    const OnecatMlaDcpLatent576AttnDesc* desc,
+    const OnecatMlaDcpCombineDesc* combine_desc, OnecatStream stream);
+
+typedef struct OnecatMlaIdxWkWprojDesc {
+  const void* normed_fp16;        // [num_tokens, k] FP16
+  const void* wk_fp8_codes;       // [n_wk, k] row-major FP8 E4M3
+  const float* wk_scales;         // [n_wk] per-channel FP32 scales
+  const void* wproj_fp16;         // [n_wproj, k] row-major FP16
+  void* out_wk_fp16;              // [num_tokens, n_wk] FP16
+  float* out_weights_fp32;        // [num_tokens, n_wproj] FP32 (scaled by weight_scale)
+  void* workspace;                // >= 4 * num_tokens * (n_wk + n_wproj) * 4 bytes
+  size_t workspace_bytes;
+  int32_t num_tokens;
+  int32_t k;
+  int32_t n_wk;
+  int32_t n_wproj;
+  float weight_scale;
+} OnecatMlaIdxWkWprojDesc;
+
+OnecatStatus onecat_attn_mla_idx_wk_wproj_fused_fp8(
+    const OnecatMlaIdxWkWprojDesc* desc, OnecatStream stream);
+
+typedef struct OnecatMlaDcpTopkCoalDesc {
+  const void* scores_fp16;        // [num_rows, score_stride] FP16
+  const int32_t* token_to_seq;    // [num_rows]
+  const int32_t* positions;       // [num_rows]
+  const int32_t* owned_lb;        // [num_seqs, max_owned_blocks]
+  const int32_t* owned_counts;    // [num_seqs]
+  uint64_t* local_pairs_u64;      // [num_rows, topk] u64 local pairs scratch
+  void* scratch_buf;              // Pre-zeroed double-buffered per-token scratch (>= num_rows * 17408 B)
+  size_t scratch_bytes;
+  int32_t* out_topk_i32;          // [num_rows, topk] global token positions (-1 padded)
+  int32_t num_rows;
+  int32_t score_stride;
+  int32_t max_owned_blocks;
+  int32_t block_size;
+  int32_t topk;
+} OnecatMlaDcpTopkCoalDesc;
+
+OnecatStatus onecat_attn_mla_index_topk_dcp_coal(
+    OnecatComm comm, const OnecatMlaDcpTopkCoalDesc* desc, OnecatStream stream);
 
 #ifdef __cplusplus
 }

@@ -18,6 +18,14 @@
 //   T6  the per-device cache the rule reads SM count and capability from (mla_common.cuh): every
 //       visible device against onecat_device_query, on the first and on the cached call, and a
 //       device that does not exist is refused before and after another device is cached.
+//   T7  onecat_hc_transition_fp32 prefill SMEM-collapse path (H=5120, M=128/129/131, FP32 & FP16
+//       prev_block_out, plus in-place aliased out_pre/out_post/out_comb) against FP64 reference.
+//   T8  onecat_hc_unpack_mixes_collapse_norm_fp16 (Stage-Entry fusion: M=1,7,64,257,4096 at H=5120
+//       + generic H=1028 + aliased pre + zero/subnormal/large rows) bit-exact hidden vs unpack &
+//       < 1e-6 FP32 mHC vs FP64 reference.
+//   T9  onecat_hc_expand_pack_fp16_scaled (Stage-Exit fusion: M=1,7,64,257,4096 at H=5120 +
+//       generic H=1028, FP32 & FP16 block_out, zero/subnormal/large rows) bit-exact (0 mismatches)
+//       on dst_fp16 & dst_scales vs expand + pack, with hidden_fp32 untouched.
 // STRICT HYGIENE: no Torch, no getenv.
 
 #include "kernels/attention/mla_common.cuh"
@@ -634,6 +642,548 @@ bool test_device_caps_cache() {
   return true;
 }
 
+// T7: Prefill SMEM-collapse mHC transition (H=5120, M>=128) including odd-token tail
+// (active1 == false), both FP32 & FP16 prev_block_out, and in-place aliasing of
+// prev_post/out_post, prev_comb/out_comb, and collapse_pre/out_pre.
+bool test_transition_prefill(OnecatSession sess, OnecatStream stream) {
+  struct TrCase {
+    int tokens;
+    bool block_out_fp32;
+    bool alias_inplace;
+  };
+  constexpr TrCase kTrCases[] = {
+      {128, true, false},
+      {129, false, false},
+      {131, true, true},
+  };
+  constexpr int kH = 5120;
+  constexpr size_t kK = static_cast<size_t>(kStreams) * kH;
+  constexpr float kNormEps = 1e-6f;
+  constexpr float kHcEps = 1e-6f;
+  std::mt19937 rng(77);
+  std::normal_distribution<float> gauss(0.0f, 1.0f);
+
+  const float fn_std = 1.0f / std::sqrt(static_cast<float>(kK));
+  std::vector<__half> fn(static_cast<size_t>(kMixCols) * kK);
+  for (auto& v : fn) v = __float2half_rn(gauss(rng) * fn_std);
+  std::vector<float> scale = {0.7f, 1.3f, 0.9f};
+  std::vector<float> base(kMixCols);
+  for (auto& v : base) v = 0.5f * gauss(rng);
+  std::vector<__half> norm_w(kH);
+  for (auto& v : norm_w) v = __float2half_rn(1.0f + 0.25f * gauss(rng));
+
+  Dev d_fn(sess, fn.size() * 2);
+  Dev d_scale(sess, scale.size() * 4);
+  Dev d_base(sess, base.size() * 4);
+  Dev d_norm_w(sess, norm_w.size() * 2);
+  upload(d_fn, fn, stream);
+  upload(d_scale, scale, stream);
+  upload(d_base, base, stream);
+  upload(d_norm_w, norm_w, stream);
+
+  for (const TrCase tc : kTrCases) {
+    const int M = tc.tokens;
+    std::vector<float> hidden(static_cast<size_t>(M) * kK);
+    for (auto& v : hidden) v = gauss(rng);
+    std::vector<float> prev_out_f32(static_cast<size_t>(M) * kH);
+    std::vector<__half> prev_out_f16(static_cast<size_t>(M) * kH);
+    for (size_t i = 0; i < prev_out_f32.size(); ++i) {
+      const float g = gauss(rng);
+      prev_out_f16[i] = __float2half_rn(g);
+      prev_out_f32[i] = tc.block_out_fp32 ? g : __half2float(prev_out_f16[i]);
+    }
+    std::vector<float> prev_post(static_cast<size_t>(M) * kStreams);
+    std::vector<float> prev_comb(static_cast<size_t>(M) * kStreams * kStreams);
+    std::vector<float> cpre(static_cast<size_t>(M) * kStreams);
+    for (auto& v : prev_post) v = 0.5f + 0.2f * gauss(rng);
+    for (auto& v : prev_comb) v = 0.25f + 0.1f * gauss(rng);
+    for (auto& v : cpre) v = 0.25f + 0.1f * gauss(rng);
+
+    // Exact FP64 host reference for expand -> collapse -> mixes + Sinkhorn.
+    std::vector<double> ref_hidden(hidden.size());
+    std::vector<double> ref_col(static_cast<size_t>(M) * kH);
+    std::vector<double> ref_pre, ref_post, ref_comb;
+    ref_pre.reserve(static_cast<size_t>(M) * kStreams);
+    ref_post.reserve(static_cast<size_t>(M) * kStreams);
+    ref_comb.reserve(static_cast<size_t>(M) * kStreams * kStreams);
+    for (int t = 0; t < M; ++t) {
+      const float* x_in = &hidden[static_cast<size_t>(t) * kK];
+      const float* y_in = &prev_out_f32[static_cast<size_t>(t) * kH];
+      const float* p_in = &prev_post[static_cast<size_t>(t) * kStreams];
+      const float* c_in = &prev_comb[static_cast<size_t>(t) * kStreams * kStreams];
+      const float* cp_in = &cpre[static_cast<size_t>(t) * kStreams];
+      double* x_out = &ref_hidden[static_cast<size_t>(t) * kK];
+      double xsq = 0.0, csq = 0.0;
+      std::vector<double> cv(kH, 0.0);
+      for (int d = 0; d < kH; ++d) {
+        const double y = y_in[d];
+        double r[4] = {x_in[0 * kH + d], x_in[1 * kH + d], x_in[2 * kH + d], x_in[3 * kH + d]};
+        double csum_d = 0.0;
+        for (int s = 0; s < kStreams; ++s) {
+          const double nx = p_in[s] * y + c_in[0 * 4 + s] * r[0] + c_in[1 * 4 + s] * r[1] +
+                            c_in[2 * 4 + s] * r[2] + c_in[3 * 4 + s] * r[3];
+          x_out[s * kH + d] = nx;
+          xsq += nx * nx;
+          csum_d += cp_in[s] * nx;
+        }
+        cv[d] = csum_d;
+        csq += csum_d * csum_d;
+      }
+      const double inv_c = 1.0 / std::sqrt(csq / static_cast<double>(kH) + kNormEps);
+      for (int d = 0; d < kH; ++d) {
+        ref_col[static_cast<size_t>(t) * kH + d] = cv[d] * inv_c * __half2float(norm_w[d]);
+      }
+      const double inv_rms = 1.0 / std::sqrt(xsq / static_cast<double>(kK) + kNormEps);
+      double mix[kMixCols];
+      for (int c = 0; c < kMixCols; ++c) {
+        const __half* w = &fn[static_cast<size_t>(c) * kK];
+        double dot = 0.0;
+        for (size_t i = 0; i < kK; ++i) dot += x_out[i] * __half2float(w[i]);
+        mix[c] = dot * inv_rms;
+      }
+      for (int s = 0; s < kStreams; ++s) {
+        ref_pre.push_back(sigmoid(mix[s] * scale[0] + base[s]) + kHcEps);
+      }
+      for (int s = 0; s < kStreams; ++s) {
+        ref_post.push_back(2.0 * sigmoid(mix[4 + s] * scale[1] + base[4 + s]));
+      }
+      double m[kStreams][kStreams];
+      for (int r = 0; r < kStreams; ++r) {
+        double peak = -INFINITY, sum = 0.0;
+        for (int c = 0; c < kStreams; ++c) {
+          m[r][c] = mix[8 + 4 * r + c] * scale[2] + base[8 + 4 * r + c];
+          peak = std::max(peak, m[r][c]);
+        }
+        for (int c = 0; c < kStreams; ++c) sum += (m[r][c] = std::exp(m[r][c] - peak));
+        for (int c = 0; c < kStreams; ++c) m[r][c] = m[r][c] / sum + kHcEps;
+      }
+      const auto norm_cols = [&]() {
+        for (int c = 0; c < kStreams; ++c) {
+          double sum = 0.0;
+          for (int r = 0; r < kStreams; ++r) sum += m[r][c];
+          for (int r = 0; r < kStreams; ++r) m[r][c] /= sum + kHcEps;
+        }
+      };
+      norm_cols();
+      for (int it = 1; it < kSinkhornIters; ++it) {
+        for (int r = 0; r < kStreams; ++r) {
+          double sum = 0.0;
+          for (int c = 0; c < kStreams; ++c) sum += m[r][c];
+          for (int c = 0; c < kStreams; ++c) m[r][c] /= sum + kHcEps;
+        }
+        norm_cols();
+      }
+      for (int r = 0; r < kStreams; ++r)
+        for (int c = 0; c < kStreams; ++c) ref_comb.push_back(m[r][c]);
+    }
+
+    Dev d_hidden(sess, hidden.size() * 4);
+    Dev d_prev(sess, tc.block_out_fp32 ? prev_out_f32.size() * 4 : prev_out_f16.size() * 2);
+    Dev d_post(sess, prev_post.size() * 4);
+    Dev d_comb(sess, prev_comb.size() * 4);
+    Dev d_cpre(sess, cpre.size() * 4);
+    Dev d_col(sess, static_cast<size_t>(M) * kH * 2);
+    Dev d_cbuf(sess, static_cast<size_t>(M) * kH * 4);
+    Dev d_inv(sess, static_cast<size_t>(M) * 4);
+    Dev d_ws(sess, static_cast<size_t>(M) * 26 * 5 * 4);
+    Dev d_opre(sess, prev_post.size() * 4);
+    Dev d_opost(sess, prev_post.size() * 4);
+    Dev d_ocomb(sess, prev_comb.size() * 4);
+
+    upload(d_hidden, hidden, stream);
+    if (tc.block_out_fp32) {
+      upload(d_prev, prev_out_f32, stream);
+    } else {
+      upload(d_prev, prev_out_f16, stream);
+    }
+    upload(d_post, prev_post, stream);
+    upload(d_comb, prev_comb, stream);
+    upload(d_cpre, cpre, stream);
+
+    OnecatHcTransitionDesc td{};
+    td.prev_block_out = d_prev.ptr;
+    td.hidden_inout_fp32 = static_cast<float*>(d_hidden.ptr);
+    td.prev_post_fp32 = static_cast<const float*>(d_post.ptr);
+    td.prev_comb_fp32 = static_cast<const float*>(d_comb.ptr);
+    td.collapse_pre_fp32 = static_cast<const float*>(d_cpre.ptr);
+    td.collapse_norm_w_fp16 = d_norm_w.ptr;
+    td.collapse_out_fp16 = d_col.ptr;
+    td.collapse_cbuf_fp32 = static_cast<float*>(d_cbuf.ptr);
+    td.collapse_inv_rms_fp32 = static_cast<float*>(d_inv.ptr);
+    td.next_fn_weight_fp16 = d_fn.ptr;
+    td.next_scale_fp32 = static_cast<const float*>(d_scale.ptr);
+    td.next_base_fp32 = static_cast<const float*>(d_base.ptr);
+    td.out_pre_fp32 = static_cast<float*>(tc.alias_inplace ? d_cpre.ptr : d_opre.ptr);
+    td.out_post_fp32 = static_cast<float*>(tc.alias_inplace ? d_post.ptr : d_opost.ptr);
+    td.out_comb_fp32 = static_cast<float*>(tc.alias_inplace ? d_comb.ptr : d_ocomb.ptr);
+    td.ws_mixes_fp32 = static_cast<float*>(d_ws.ptr);
+    td.num_tokens = M;
+    td.hidden_size = kH;
+    td.prev_block_out_fp32 = tc.block_out_fp32;
+    td.norm_eps = kNormEps;
+    td.hc_eps = kHcEps;
+    td.sinkhorn_iters = kSinkhornIters;
+    REQUIRE_OK(onecat_hc_transition_fp32(&td, stream));
+
+    const auto got_h = download<float>(d_hidden, hidden.size(), stream);
+    const auto got_col = download<__half>(d_col, static_cast<size_t>(M) * kH, stream);
+    const auto got_pre =
+        download<float>(tc.alias_inplace ? d_cpre : d_opre, prev_post.size(), stream);
+    const auto got_post =
+        download<float>(tc.alias_inplace ? d_post : d_opost, prev_post.size(), stream);
+    const auto got_comb =
+        download<float>(tc.alias_inplace ? d_comb : d_ocomb, prev_comb.size(), stream);
+
+    const double err_h = max_abs_diff(got_h, ref_hidden);
+    const double err_pre = max_abs_diff(got_pre, ref_pre);
+    const double err_post = max_abs_diff(got_post, ref_post);
+    const double err_comb = max_abs_diff(got_comb, ref_comb);
+    const double err_col = rel_rms(got_col, ref_col);
+    std::printf(
+        "transition prefill M=%d f32=%d alias=%d: max |h| %.2e |pre| %.2e |post| %.2e |comb| %.2e, "
+        "col rel RMS %.2e\n",
+        M, tc.block_out_fp32 ? 1 : 0, tc.alias_inplace ? 1 : 0, err_h, err_pre, err_post,
+        err_comb, err_col);
+    if (!(err_h < 2e-5 && err_pre < 2e-5 && err_post < 2e-5 && err_comb < 2e-5 &&
+          err_col < 5e-4)) {
+      std::fprintf(stderr,
+                   "[FAIL] transition prefill M=%d f32=%d alias=%d misses FP64 reference\n",
+                   M, tc.block_out_fp32 ? 1 : 0, tc.alias_inplace ? 1 : 0);
+      return false;
+    }
+  }
+  return true;
+}
+
+// T8: Stage-Entry fused unpack + mixes + collapse-RMSNorm across M=1,7,64,257,4096 (H=5120)
+// and generic fallback H=1028, including zero/subnormal/large scales and in-place pre aliasing.
+bool test_pp_stage_entry_fused(OnecatSession sess, OnecatStream stream) {
+  struct EntryCase {
+    int tokens;
+    int hidden;
+    bool alias_pre;
+  };
+  constexpr EntryCase kEntryCases[] = {
+      {1, 5120, false},    {7, 5120, true},     {64, 5120, false},
+      {257, 5120, true},   {4096, 5120, false}, {7, 1028, false},
+  };
+  constexpr float kNormEps = 1e-6f;
+  constexpr float kHcEps = 1e-6f;
+  std::mt19937 rng(88);
+  std::normal_distribution<float> gauss(0.0f, 1.0f);
+
+  for (const EntryCase ec : kEntryCases) {
+    const int M = ec.tokens;
+    const int H = ec.hidden;
+    const size_t K = static_cast<size_t>(kStreams) * H;
+    const float fn_std = 1.0f / std::sqrt(static_cast<float>(K));
+
+    std::vector<__half> src_fp16(static_cast<size_t>(M) * K);
+    std::vector<float> src_scales(static_cast<size_t>(M) * kStreams);
+    std::vector<float> cpre(static_cast<size_t>(M) * kStreams);
+    std::vector<__half> norm_w(H);
+    std::vector<__half> fn(static_cast<size_t>(kMixCols) * K);
+    std::vector<float> scale = {0.7f, 1.3f, 0.9f};
+    std::vector<float> base(kMixCols);
+
+    for (auto& v : src_fp16) v = __float2half_rn(gauss(rng) * 100.0f);
+    for (auto& v : src_scales) v = 0.01f + 0.05f * std::fabs(gauss(rng));
+    // Edge rows: zero scale, tiny subnormal scale, large scale.
+    src_scales[0] = 0.0f;
+    if (M >= 1) {
+      src_scales[1] = 1e-38f;
+      src_scales[2] = 1e4f;
+    }
+    for (auto& v : cpre) v = 0.25f + 0.1f * gauss(rng);
+    for (auto& v : norm_w) v = __float2half_rn(1.0f + 0.25f * gauss(rng));
+    for (auto& v : fn) v = __float2half_rn(gauss(rng) * fn_std);
+    for (auto& v : base) v = 0.5f * gauss(rng);
+
+    Dev d_src(sess, src_fp16.size() * 2);
+    Dev d_sc(sess, src_scales.size() * 4);
+    Dev d_cpre(sess, cpre.size() * 4);
+    Dev d_nw(sess, norm_w.size() * 2);
+    Dev d_fn(sess, fn.size() * 2);
+    Dev d_scale(sess, scale.size() * 4);
+    Dev d_base(sess, base.size() * 4);
+    Dev d_h_ref(sess, static_cast<size_t>(M) * K * 4);
+    Dev d_h_f(sess, static_cast<size_t>(M) * K * 4);
+    Dev d_col_ref(sess, static_cast<size_t>(M) * H * 2);
+    Dev d_col_f(sess, static_cast<size_t>(M) * H * 2);
+    Dev d_opre(sess, static_cast<size_t>(M) * kStreams * 4);
+    Dev d_opost(sess, static_cast<size_t>(M) * kStreams * 4);
+    Dev d_ocomb(sess, static_cast<size_t>(M) * kStreams * kStreams * 4);
+    Dev d_ws(sess, static_cast<size_t>(M) * kMixCols * 4);
+
+    upload(d_src, src_fp16, stream);
+    upload(d_sc, src_scales, stream);
+    upload(d_cpre, cpre, stream);
+    upload(d_nw, norm_w, stream);
+    upload(d_fn, fn, stream);
+    upload(d_scale, scale, stream);
+    upload(d_base, base, stream);
+
+    // Unfused reference: unpack -> collapse_norm (exact hidden + collapse parity).
+    REQUIRE_OK(onecat_tensor_unpack_fp16_scaled_to_fp32(
+        d_src.ptr, static_cast<const float*>(d_sc.ptr), static_cast<float*>(d_h_ref.ptr),
+        M * kStreams, H, stream));
+    OnecatHcCollapseExpandDesc col_ref{};
+    col_ref.hidden_fp32 = static_cast<const float*>(d_h_ref.ptr);
+    col_ref.pre_fp32 = static_cast<const float*>(d_cpre.ptr);
+    col_ref.norm_w_fp16 = d_nw.ptr;
+    col_ref.out_fp16 = d_col_ref.ptr;
+    col_ref.num_tokens = M;
+    col_ref.hidden_size = H;
+    col_ref.eps = kNormEps;
+    REQUIRE_OK(onecat_hc_collapse_norm_fp16(&col_ref, stream));
+
+    // Fused Stage-Entry call.
+    OnecatHcTransitionDesc td{};
+    td.hidden_inout_fp32 = static_cast<float*>(d_h_f.ptr);
+    td.collapse_pre_fp32 = static_cast<const float*>(d_cpre.ptr);
+    td.collapse_norm_w_fp16 = d_nw.ptr;
+    td.collapse_out_fp16 = d_col_f.ptr;
+    td.next_fn_weight_fp16 = d_fn.ptr;
+    td.next_scale_fp32 = static_cast<const float*>(d_scale.ptr);
+    td.next_base_fp32 = static_cast<const float*>(d_base.ptr);
+    td.out_pre_fp32 = static_cast<float*>(ec.alias_pre ? d_cpre.ptr : d_opre.ptr);
+    td.out_post_fp32 = static_cast<float*>(d_opost.ptr);
+    td.out_comb_fp32 = static_cast<float*>(d_ocomb.ptr);
+    td.ws_mixes_fp32 = static_cast<float*>(d_ws.ptr);
+    td.num_tokens = M;
+    td.hidden_size = H;
+    td.norm_eps = kNormEps;
+    td.hc_eps = kHcEps;
+    td.sinkhorn_iters = kSinkhornIters;
+    REQUIRE_OK(onecat_hc_unpack_mixes_collapse_norm_fp16(
+        d_src.ptr, static_cast<const float*>(d_sc.ptr), &td, stream));
+
+    const auto h_ref = download<float>(d_h_ref, static_cast<size_t>(M) * K, stream);
+    const auto h_got = download<float>(d_h_f, static_cast<size_t>(M) * K, stream);
+    if (!same_bits(h_ref, h_got)) {
+      std::fprintf(stderr, "[FAIL] T8 stage-entry M=%d H=%d: hidden_fp32 not bit-exact vs unpack\n",
+                   M, H);
+      return false;
+    }
+
+    const auto col_r = download<__half>(d_col_ref, static_cast<size_t>(M) * H, stream);
+    const auto col_g = download<__half>(d_col_f, static_cast<size_t>(M) * H, stream);
+    int max_col_ulp = 0;
+    for (size_t i = 0; i < col_r.size(); ++i) {
+      uint16_t a, b;
+      std::memcpy(&a, &col_r[i], 2);
+      std::memcpy(&b, &col_g[i], 2);
+      max_col_ulp = std::max(max_col_ulp, std::abs(static_cast<int>(a) - static_cast<int>(b)));
+    }
+
+    const auto pre_g =
+        download<float>(ec.alias_pre ? d_cpre : d_opre, static_cast<size_t>(M) * kStreams, stream);
+    const auto post_g = download<float>(d_opost, static_cast<size_t>(M) * kStreams, stream);
+    const auto comb_g =
+        download<float>(d_ocomb, static_cast<size_t>(M) * kStreams * kStreams, stream);
+
+    // Check FP64 host reference on representative tokens (all tokens when M <= 64, sampled when larger).
+    std::vector<int> check_toks;
+    if (M <= 64) {
+      for (int t = 0; t < M; ++t) check_toks.push_back(t);
+    } else {
+      for (int t : {0, 1, 2, 3, 7, 63, 64, M / 2, M - 4, M - 1}) {
+        if (t >= 0 && t < M) check_toks.push_back(t);
+      }
+    }
+    double max_pre = 0.0, max_post = 0.0, max_comb = 0.0;
+    for (int t : check_toks) {
+      const float* x = &h_ref[static_cast<size_t>(t) * K];
+      double xsq = 0.0;
+      for (size_t i = 0; i < K; ++i) xsq += static_cast<double>(x[i]) * x[i];
+      const double inv_rms = 1.0 / std::sqrt(xsq / static_cast<double>(K) + kNormEps);
+      double mix[kMixCols];
+      for (int c = 0; c < kMixCols; ++c) {
+        const __half* w = &fn[static_cast<size_t>(c) * K];
+        double dot = 0.0;
+        for (size_t i = 0; i < K; ++i) dot += static_cast<double>(x[i]) * __half2float(w[i]);
+        mix[c] = dot * inv_rms;
+      }
+      for (int s = 0; s < kStreams; ++s) {
+        max_pre = std::max(
+            max_pre, std::fabs(pre_g[t * kStreams + s] -
+                               (sigmoid(mix[s] * scale[0] + base[s]) + kHcEps)));
+        max_post = std::max(
+            max_post, std::fabs(post_g[t * kStreams + s] -
+                                2.0 * sigmoid(mix[4 + s] * scale[1] + base[4 + s])));
+      }
+      double m[kStreams][kStreams];
+      for (int r = 0; r < kStreams; ++r) {
+        double pk = -INFINITY, sm = 0.0;
+        for (int c = 0; c < kStreams; ++c) {
+          m[r][c] = mix[8 + 4 * r + c] * scale[2] + base[8 + 4 * r + c];
+          pk = std::max(pk, m[r][c]);
+        }
+        for (int c = 0; c < kStreams; ++c) sm += (m[r][c] = std::exp(m[r][c] - pk));
+        for (int c = 0; c < kStreams; ++c) m[r][c] = m[r][c] / sm + kHcEps;
+      }
+      const auto norm_cols = [&]() {
+        for (int c = 0; c < kStreams; ++c) {
+          double sm = 0.0;
+          for (int r = 0; r < kStreams; ++r) sm += m[r][c];
+          for (int r = 0; r < kStreams; ++r) m[r][c] /= sm + kHcEps;
+        }
+      };
+      norm_cols();
+      for (int it = 1; it < kSinkhornIters; ++it) {
+        for (int r = 0; r < kStreams; ++r) {
+          double sm = 0.0;
+          for (int c = 0; c < kStreams; ++c) sm += m[r][c];
+          for (int c = 0; c < kStreams; ++c) m[r][c] /= sm + kHcEps;
+        }
+        norm_cols();
+      }
+      for (int r = 0; r < kStreams; ++r)
+        for (int c = 0; c < kStreams; ++c)
+          max_comb = std::max(max_comb, std::fabs(comb_g[t * 16 + r * 4 + c] - m[r][c]));
+    }
+    std::printf(
+        "T8 stage-entry M=%d H=%d alias=%d: hidden bit-exact, col_max_ulp=%d, "
+        "max_err pre=%.2e post=%.2e comb=%.2e\n",
+        M, H, ec.alias_pre ? 1 : 0, max_col_ulp, max_pre, max_post, max_comb);
+    if (!(max_pre < 1e-6 && max_post < 1e-6 && max_comb < 1e-6 && max_col_ulp <= 1)) {
+      std::fprintf(stderr, "[FAIL] T8 stage-entry M=%d H=%d exceeds tolerance\n", M, H);
+      return false;
+    }
+  }
+  // Argument checks.
+  bool ok = expect_status("T8 null desc",
+                          onecat_hc_unpack_mixes_collapse_norm_fp16(nullptr, nullptr, nullptr, stream),
+                          ONECAT_ERR_INVALID_ARG);
+  OnecatHcTransitionDesc empty{};
+  empty.num_tokens = 0;
+  ok &= expect_status("T8 zero tokens",
+                      onecat_hc_unpack_mixes_collapse_norm_fp16(nullptr, nullptr, &empty, stream),
+                      ONECAT_OK);
+  return ok;
+}
+
+// T9: Stage-Exit fused expand + scaled FP16 pack across M=1,7,64,257,4096 (H=5120) and generic
+// H=1028, both FP32 & FP16 block_out, zero/subnormal/large rows: bit-exact (0 mismatches) on
+// dst_fp16 and dst_scales, and read-only hidden_fp32 untouched.
+bool test_pp_stage_exit_fused(OnecatSession sess, OnecatStream stream) {
+  struct ExitCase {
+    int tokens;
+    int hidden;
+    bool block_out_fp32;
+  };
+  constexpr ExitCase kExitCases[] = {
+      {1, 5120, true},    {7, 5120, false},  {64, 5120, true},
+      {257, 5120, true},  {4096, 5120, true}, {7, 1028, true},
+      {7, 1028, false},
+  };
+  std::mt19937 rng(99);
+  std::normal_distribution<float> gauss(0.0f, 3.0f);
+
+  for (const ExitCase ec : kExitCases) {
+    const int M = ec.tokens;
+    const int H = ec.hidden;
+    const size_t K = static_cast<size_t>(kStreams) * H;
+
+    std::vector<float> hidden(static_cast<size_t>(M) * K);
+    std::vector<float> blk_f32(static_cast<size_t>(M) * H);
+    std::vector<__half> blk_f16(static_cast<size_t>(M) * H);
+    std::vector<float> post(static_cast<size_t>(M) * kStreams);
+    std::vector<float> comb(static_cast<size_t>(M) * kStreams * kStreams);
+
+    for (auto& v : hidden) v = gauss(rng);
+    for (size_t i = 0; i < blk_f32.size(); ++i) {
+      const float g = gauss(rng);
+      blk_f32[i] = g;
+      blk_f16[i] = __float2half_rn(g);
+    }
+    for (auto& v : post) v = 0.5f + 0.2f * gauss(rng);
+    for (auto& v : comb) v = 0.25f + 0.1f * gauss(rng);
+
+    // Edge rows on token 0: stream 0 all-zero output, stream 1 subnormal, stream 2 large (+/-).
+    for (int d = 0; d < H; ++d) {
+      hidden[0 * H + d] = 0.0f;
+      hidden[1 * H + d] = 1e-38f;
+      hidden[2 * H + d] = (d & 1) ? 1e20f : -1e20f;
+    }
+    post[0] = 0.0f;
+    comb[0] = comb[4] = comb[8] = comb[12] = 0.0f;
+
+    Dev d_h_ref(sess, hidden.size() * 4);
+    Dev d_h_ro(sess, hidden.size() * 4);
+    Dev d_blk(sess, ec.block_out_fp32 ? blk_f32.size() * 4 : blk_f16.size() * 2);
+    Dev d_post(sess, post.size() * 4);
+    Dev d_comb(sess, comb.size() * 4);
+    Dev d_p_ref(sess, static_cast<size_t>(M) * K * 2);
+    Dev d_s_ref(sess, static_cast<size_t>(M) * kStreams * 4);
+    Dev d_p_f(sess, static_cast<size_t>(M) * K * 2);
+    Dev d_s_f(sess, static_cast<size_t>(M) * kStreams * 4);
+
+    upload(d_h_ref, hidden, stream);
+    upload(d_h_ro, hidden, stream);
+    if (ec.block_out_fp32) {
+      upload(d_blk, blk_f32, stream);
+    } else {
+      upload(d_blk, blk_f16, stream);
+    }
+    upload(d_post, post, stream);
+    upload(d_comb, comb, stream);
+
+    // Unfused reference: expand in-place -> pack_fp32_to_fp16_scaled.
+    OnecatHcCollapseExpandDesc exp_desc{};
+    exp_desc.block_out = d_blk.ptr;
+    exp_desc.hidden_inout_fp32 = static_cast<float*>(d_h_ref.ptr);
+    exp_desc.post_fp32 = static_cast<const float*>(d_post.ptr);
+    exp_desc.comb_fp32 = static_cast<const float*>(d_comb.ptr);
+    exp_desc.num_tokens = M;
+    exp_desc.hidden_size = H;
+    exp_desc.block_out_fp32 = ec.block_out_fp32;
+    REQUIRE_OK(onecat_hc_expand_fp32(&exp_desc, stream));
+    REQUIRE_OK(onecat_tensor_pack_fp32_to_fp16_scaled(
+        static_cast<const float*>(d_h_ref.ptr), d_p_ref.ptr, static_cast<float*>(d_s_ref.ptr),
+        M * kStreams, H, stream));
+
+    // Fused Stage-Exit call (read-only hidden_fp32).
+    OnecatHcCollapseExpandDesc fused_desc{};
+    fused_desc.block_out = d_blk.ptr;
+    fused_desc.hidden_fp32 = static_cast<const float*>(d_h_ro.ptr);
+    fused_desc.post_fp32 = static_cast<const float*>(d_post.ptr);
+    fused_desc.comb_fp32 = static_cast<const float*>(d_comb.ptr);
+    fused_desc.num_tokens = M;
+    fused_desc.hidden_size = H;
+    fused_desc.block_out_fp32 = ec.block_out_fp32;
+    REQUIRE_OK(onecat_hc_expand_pack_fp16_scaled(&fused_desc, d_p_f.ptr,
+                                                 static_cast<float*>(d_s_f.ptr), stream));
+
+    const auto p_ref = download<uint16_t>(d_p_ref, static_cast<size_t>(M) * K, stream);
+    const auto p_got = download<uint16_t>(d_p_f, static_cast<size_t>(M) * K, stream);
+    const auto s_ref = download<uint32_t>(d_s_ref, static_cast<size_t>(M) * kStreams, stream);
+    const auto s_got = download<uint32_t>(d_s_f, static_cast<size_t>(M) * kStreams, stream);
+    const auto h_after = download<float>(d_h_ro, hidden.size(), stream);
+
+    const bool p_ok = same_bits(p_ref, p_got);
+    const bool s_ok = same_bits(s_ref, s_got);
+    const bool h_untouched = same_bits(hidden, h_after);
+    std::printf(
+        "T9 stage-exit M=%d H=%d f32=%d: fp16_bit_exact=%d scale_bit_exact=%d hidden_ro=%d\n", M, H,
+        ec.block_out_fp32 ? 1 : 0, p_ok ? 1 : 0, s_ok ? 1 : 0, h_untouched ? 1 : 0);
+    if (!(p_ok && s_ok && h_untouched)) {
+      std::fprintf(stderr, "[FAIL] T9 stage-exit M=%d H=%d f32=%d bit mismatch\n", M, H,
+                   ec.block_out_fp32 ? 1 : 0);
+      return false;
+    }
+  }
+  bool ok = expect_status("T9 null desc",
+                          onecat_hc_expand_pack_fp16_scaled(nullptr, nullptr, nullptr, stream),
+                          ONECAT_ERR_INVALID_ARG);
+  OnecatHcCollapseExpandDesc empty{};
+  empty.num_tokens = 0;
+  ok &= expect_status("T9 zero tokens",
+                      onecat_hc_expand_pack_fp16_scaled(&empty, nullptr, nullptr, stream),
+                      ONECAT_OK);
+  return ok;
+}
+
 }  // namespace
 
 int main() {
@@ -647,7 +1197,10 @@ int main() {
   const bool ok = test_projection_rule() && test_device_caps_cache() &&
                   test_all_paths_run(kDevice) && test_fused_equals_sequence(sess, stream) &&
                   test_reference(sess, stream) &&
-                  test_batch_split(sess, stream) && test_arguments(sess, stream);
+                  test_batch_split(sess, stream) && test_arguments(sess, stream) &&
+                  test_transition_prefill(sess, stream) &&
+                  test_pp_stage_entry_fused(sess, stream) &&
+                  test_pp_stage_exit_fused(sess, stream);
   onecat_session_sync(sess);
   onecat_session_destroy(sess);
   std::printf(ok ? "[PASS] test_mhc_mixes_collapse\n" : "[FAIL] test_mhc_mixes_collapse\n");

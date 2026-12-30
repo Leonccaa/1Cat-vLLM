@@ -14,8 +14,10 @@ use onecat_sys::{Comm, Session, check, ffi};
 use crate::mem::{DeviceMutPtr, DevicePtr};
 
 pub use onecat_sys::ffi::{
-    OnecatMoeActivation, OnecatMoeDenseDesc, OnecatMoeDenseSoftcapDesc, OnecatMoeMxfp4LatentDesc,
-    OnecatMoeNvfp4GroupedDesc, OnecatMoeNvfp4PrepackDesc, OnecatMoeNvfp4SoftcapDesc,
+    OnecatMoeActivation, OnecatMoeDenseDesc, OnecatMoeDenseSoftcapDesc,
+    OnecatMoeFp8Qpn8GuRepackDesc, OnecatMoeFp8Qpn8GuSharedDesc, OnecatMoeMxfp4LatentDesc,
+    OnecatMoeMxfp4QpnGuForwardDesc, OnecatMoeMxfp4QpnGuRepackDesc, OnecatMoeNvfp4GroupedDesc,
+    OnecatMoeNvfp4PrepackDesc, OnecatMoeNvfp4SoftcapDesc, OnecatMoeRouterCoopPlanDesc,
     OnecatMoeSkinnyNvfp4W2Desc, OnecatMoeSkinnyNvfp4W13Desc,
 };
 
@@ -98,6 +100,28 @@ pub fn moe_skinny_nvfp4_w13_swiglu(
 pub fn moe_skinny_nvfp4_w2(desc: &OnecatMoeSkinnyNvfp4W2Desc, stream: OnecatStream) -> Result<()> {
     check(unsafe { ffi::onecat_moe_skinny_nvfp4_w2(desc, stream) })?;
     Ok(())
+}
+
+/// Workspace bytes with which [`moe_nvfp4_grouped_forward`] runs `num_tokens` tokens as with any
+/// larger workspace (same kernels, no smaller chunks or strips). It does not shrink as
+/// `num_tokens` grows. 0 for an argument that is not positive.
+#[inline]
+pub fn moe_nvfp4_grouped_workspace_bytes(
+    num_tokens: i32,
+    num_experts: i32,
+    top_k: i32,
+    hidden_size: i32,
+    intermediate_size: i32,
+) -> usize {
+    unsafe {
+        ffi::onecat_moe_nvfp4_grouped_workspace_bytes(
+            num_tokens,
+            num_experts,
+            top_k,
+            hidden_size,
+            intermediate_size,
+        )
+    }
 }
 
 #[inline]
@@ -317,6 +341,19 @@ pub fn moe_mxfp4_qpn_forward_overlap_fp32(
 }
 
 #[inline]
+pub fn moe_mxfp4_qpn_forward_overlap_ar_fp32(
+    sess: &Session,
+    comm: &crate::Comm,
+    desc: &OnecatMoeMxfp4ForwardDesc,
+    stream: OnecatStream,
+) -> Result<()> {
+    check(unsafe {
+        ffi::onecat_moe_mxfp4_qpn_forward_overlap_ar_fp32(sess.raw(), comm.raw(), desc, stream)
+    })?;
+    Ok(())
+}
+
+#[inline]
 pub fn moe_mxfp4_qpn_forward_sg4_planned_fp32(
     sess: &Session,
     desc: &OnecatMoeMxfp4ForwardDesc,
@@ -493,6 +530,71 @@ pub fn moe_router_gemv_topk_plan_sqrtsoftplus_fp32(
             out_perm.as_typed_mut_ptr::<i32>(),
             out_gids.as_typed_mut_ptr::<i32>(),
             out_goff.as_typed_mut_ptr::<i32>(),
+            stream,
+        )
+    })?;
+    Ok(())
+}
+
+#[inline]
+pub fn moe_mxfp4_qpngu_repack(
+    desc: &OnecatMoeMxfp4QpnGuRepackDesc,
+    stream: OnecatStream,
+) -> Result<()> {
+    check(unsafe { ffi::onecat_moe_mxfp4_qpngu_repack(desc, stream) })?;
+    Ok(())
+}
+
+#[inline]
+pub fn moe_fp8_qpn8gu_repack(
+    desc: &OnecatMoeFp8Qpn8GuRepackDesc,
+    stream: OnecatStream,
+) -> Result<()> {
+    check(unsafe { ffi::onecat_moe_fp8_qpn8gu_repack(desc, stream) })?;
+    Ok(())
+}
+
+#[inline]
+pub fn moe_router_sigmoid_topk_plan_fp16(
+    desc: &OnecatMoeRouterCoopPlanDesc,
+    stream: OnecatStream,
+) -> Result<()> {
+    check(unsafe { ffi::onecat_moe_router_sigmoid_topk_plan_fp16(desc, stream) })?;
+    Ok(())
+}
+
+#[inline]
+pub fn moe_mxfp4_qpngu_forward_f32(
+    sess: &Session,
+    desc: &OnecatMoeMxfp4QpnGuForwardDesc,
+    stream: OnecatStream,
+) -> Result<()> {
+    check(unsafe { ffi::onecat_moe_mxfp4_qpngu_forward_f32(sess.raw(), desc, stream) })?;
+    Ok(())
+}
+
+#[inline]
+pub fn moe_fp8_qpn8gu_shared_atom_f32(
+    sess: &Session,
+    desc: &OnecatMoeFp8Qpn8GuSharedDesc,
+    stream: OnecatStream,
+) -> Result<()> {
+    check(unsafe { ffi::onecat_moe_fp8_qpn8gu_shared_atom_f32(sess.raw(), desc, stream) })?;
+    Ok(())
+}
+
+#[inline]
+pub fn moe_f32_to_f16_zero(
+    moe_out_f32: DeviceMutPtr,
+    out_f16: DeviceMutPtr,
+    numel: i32,
+    stream: OnecatStream,
+) -> Result<()> {
+    check(unsafe {
+        ffi::onecat_moe_f32_to_f16_zero(
+            moe_out_f32.as_typed_mut_ptr::<f32>(),
+            out_f16.as_mut_ptr(),
+            numel,
             stream,
         )
     })?;

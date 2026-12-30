@@ -631,6 +631,13 @@ __global__ __launch_bounds__(128, 4) void fp16_split_out_sm86_kernel(
 
 namespace onecat::sm70::fp16_detail {
 
+OnecatStatus try_launch_fp16_strided_batched_decode(
+    const OnecatGemmFp16StridedBatchedDesc* /*desc*/,
+    cudaStream_t /*cu_stream*/, bool* handled) {
+  if (handled != nullptr) *handled = false;
+  return ONECAT_OK;
+}
+
 OnecatStatus try_launch_fp16_decode(OnecatSession /*sess*/,
                                     const OnecatGemmFp16Desc* desc,
                                     cudaStream_t cu_stream, bool* handled) {
@@ -917,6 +924,22 @@ OnecatStatus onecat_gemm_fp16_m8_packed_split(
     n_off += n_sub;
   }
   return ONECAT_OK;
+}
+
+// Not made for this architecture: short steps run on the GEMMs of longer ones.
+OnecatStatus onecat_gemm_fp16_rows(const OnecatGemmFp16RowsDesc* desc,
+                                   OnecatStream stream) {
+  (void)desc;
+  (void)stream;
+  return ONECAT_ERR_UNSUPPORTED;
+}
+
+// Not made for this architecture: the caller multiplies one weight after the other.
+OnecatStatus onecat_gemm_fp16_stack(const OnecatGemmFp16StackDesc* desc,
+                                    OnecatStream stream) {
+  (void)desc;
+  (void)stream;
+  return ONECAT_ERR_UNSUPPORTED;
 }
 
 }  // extern "C"

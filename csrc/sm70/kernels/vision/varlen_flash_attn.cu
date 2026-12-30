@@ -121,8 +121,8 @@ template <int32_t kD>
 __global__ __launch_bounds__(kThreads, 1) void varlen_flash_sdpa_kernel(
     const __half* __restrict__ q, const __half* __restrict__ k,
     const __half* __restrict__ v, const int32_t* __restrict__ cu_seqlens,
-    __half* __restrict__ output, int32_t total_tokens, int32_t num_images,
-    int32_t num_heads, float scale_log2) {
+    __half* __restrict__ output, int32_t first_row, int32_t num_rows,
+    int32_t num_images, int32_t num_heads, float scale_log2) {
   static_assert(kD % 8 == 0 && kD >= 64 && kD <= kW, "unsupported head_dim");
   constexpr int32_t kCols8 = kD / 8;          // 16-byte columns of a row
   constexpr int32_t kC4 = kD / 4;             // HMMA steps along head_dim
@@ -133,10 +133,13 @@ __global__ __launch_bounds__(kThreads, 1) void varlen_flash_sdpa_kernel(
   auto& sm = *reinterpret_cast<VarlenSmem<kD>*>(smem_raw);
   __half(*out_sm)[kW] = &sm.K[0];  // K and V once a segment is finished
 
-  const int32_t base = static_cast<int32_t>(blockIdx.x) * kBM;
-  if (base >= total_tokens) return;
+  // `q` and `output` start at `first_row`; `base` and the image bounds count
+  // the rows of the whole batch.
+  const int32_t q_base = static_cast<int32_t>(blockIdx.x) * kBM;
+  if (q_base >= num_rows) return;
+  const int32_t base = first_row + q_base;
   const int32_t head = static_cast<int32_t>(blockIdx.y);
-  const int32_t tile_end = min(base + kBM, total_tokens);
+  const int32_t tile_end = base + min(kBM, num_rows - q_base);
 
   const int32_t tid = static_cast<int32_t>(threadIdx.x);
   const int32_t warp = tid >> 5;
@@ -162,7 +165,7 @@ __global__ __launch_bounds__(kThreads, 1) void varlen_flash_sdpa_kernel(
 
 #pragma unroll 1
   for (int32_t r = r0; r < kBM; r += kThreads / 16) {
-    const uint4 x = load(q, base + r, total_tokens);
+    const uint4 x = load(q, q_base + r, num_rows);
     if (loads) *reinterpret_cast<uint4*>(&sm.Q[r][c8 * 8]) = x;
   }
 
@@ -343,8 +346,9 @@ __global__ __launch_bounds__(kThreads, 1) void varlen_flash_sdpa_kernel(
         const int32_t r = (lane >> 4) + j * 2;
         const int32_t at = warp * 8 + (r & 7) + (r >> 3) * kGroup;
         const int32_t row = base + at;
-        if (row >= img_start && row < img_end) {
-          *reinterpret_cast<uint4*>(output + row * row_stride + col_off) =
+        if (row >= img_start && row < min(img_end, tile_end)) {
+          *reinterpret_cast<uint4*>(output + (q_base + at) * row_stride +
+                                    col_off) =
               *reinterpret_cast<const uint4*>(&out_sm[at][c8 * 8]);
         }
       }
@@ -356,8 +360,9 @@ __global__ __launch_bounds__(kThreads, 1) void varlen_flash_sdpa_kernel(
 template <int32_t kD>
 OnecatStatus launch(const __half* q, const __half* k, const __half* v,
                     const int32_t* cu_seqlens, __half* output,
-                    int32_t total_tokens, int32_t num_images, int32_t num_heads,
-                    float softmax_scale, int32_t cur_dev, cudaStream_t cu) {
+                    int32_t first_row, int32_t num_rows, int32_t num_images,
+                    int32_t num_heads, float softmax_scale, int32_t cur_dev,
+                    cudaStream_t cu) {
   static std::atomic<uint32_t> prepared{0u};
   const uint32_t dev_bit = 1u << (cur_dev & 31);
   if ((prepared.load(std::memory_order_relaxed) & dev_bit) == 0u) {
@@ -370,10 +375,10 @@ OnecatStatus launch(const __half* q, const __half* k, const __half* v,
     prepared.fetch_or(dev_bit, std::memory_order_relaxed);
   }
   constexpr float kLog2E = 1.44269504088896340736f;
-  const dim3 grid(static_cast<unsigned int>((total_tokens + kBM - 1) / kBM),
+  const dim3 grid(static_cast<unsigned int>((num_rows + kBM - 1) / kBM),
                   static_cast<unsigned int>(num_heads), 1u);
   varlen_flash_sdpa_kernel<kD><<<grid, kThreads, sizeof(VarlenSmem<kD>), cu>>>(
-      q, k, v, cu_seqlens, output, total_tokens, num_images, num_heads,
+      q, k, v, cu_seqlens, output, first_row, num_rows, num_images, num_heads,
       softmax_scale * kLog2E);
   return onecat::sm70::check_kernel_launch("varlen_flash_sdpa_kernel");
 }
@@ -381,16 +386,16 @@ OnecatStatus launch(const __half* q, const __half* k, const __half* v,
 }  // namespace
 
 // ONECAT_ERR_UNSUPPORTED (nothing launched) for a head_dim without a kernel.
-OnecatStatus launch_varlen_flash_sdpa(
+OnecatStatus launch_varlen_flash_sdpa_rows(
     const __half* q, const __half* k, const __half* v,
-    const int32_t* cu_seqlens, __half* output, int32_t total_tokens,
-    int32_t num_images, int32_t num_heads, int32_t head_dim,
+    const int32_t* cu_seqlens, __half* output, int32_t first_row,
+    int32_t num_rows, int32_t num_images, int32_t num_heads, int32_t head_dim,
     float softmax_scale, int32_t cur_dev, cudaStream_t cu) {
   switch (head_dim) {
 #define ONECAT_VARLEN_CASE(D)                                                \
   case D:                                                                    \
-    return launch<D>(q, k, v, cu_seqlens, output, total_tokens, num_images,  \
-                     num_heads, softmax_scale, cur_dev, cu)
+    return launch<D>(q, k, v, cu_seqlens, output, first_row, num_rows,       \
+                     num_images, num_heads, softmax_scale, cur_dev, cu)
     ONECAT_VARLEN_CASE(64);
     ONECAT_VARLEN_CASE(72);
     ONECAT_VARLEN_CASE(80);
@@ -400,6 +405,16 @@ OnecatStatus launch_varlen_flash_sdpa(
     default:
       return ONECAT_ERR_UNSUPPORTED;
   }
+}
+
+OnecatStatus launch_varlen_flash_sdpa(
+    const __half* q, const __half* k, const __half* v,
+    const int32_t* cu_seqlens, __half* output, int32_t total_tokens,
+    int32_t num_images, int32_t num_heads, int32_t head_dim,
+    float softmax_scale, int32_t cur_dev, cudaStream_t cu) {
+  return launch_varlen_flash_sdpa_rows(q, k, v, cu_seqlens, output, 0,
+                                       total_tokens, num_images, num_heads,
+                                       head_dim, softmax_scale, cur_dev, cu);
 }
 
 }  // namespace onecat::vision_detail

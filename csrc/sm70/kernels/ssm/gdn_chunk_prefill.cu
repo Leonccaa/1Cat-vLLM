@@ -5,6 +5,7 @@
 
 #include "kernels/ssm/gdn_common.cuh"
 
+#include <algorithm>
 #include <atomic>
 #include <mutex>
 
@@ -1339,6 +1340,7 @@ inline GdnChunkWorkspace layout_gdn_chunk_workspace(void* base,
   return ws;
 }
 
+#include "gdn_prompt_strips.cuh"
 
 template <bool StateVK>
 OnecatStatus try_launch_gdn_chunk_prefill_impl(const OnecatGdnStepDesc* desc,
@@ -1381,19 +1383,8 @@ OnecatStatus try_launch_gdn_chunk_prefill_impl(const OnecatGdnStepDesc* desc,
     return st1;
   }
 
-  const dim3 prep_ap_grid(static_cast<unsigned int>(max_chunks),
-                          static_cast<unsigned int>(desc->num_k_heads),
-                          static_cast<unsigned int>(desc->num_seqs));
-  gdn_chunk_prep_ap_sm70_kernel<<<prep_ap_grid, 256, 0, cu_stream>>>(
-      ws.q_norm, ws.k_norm, ws.g_buf, ws.beta_buf, ws.a_bar_buf, ws.p_buf,
-      desc->state_slots, desc->query_start_loc, desc->num_tokens,
-      desc->num_k_heads, desc->num_v_heads);
-  OnecatStatus st2 = onecat::detail::check_cuda(
-      cudaGetLastError(), "onecat_gdn_forward(chunk_prep_ap)");
-  if (st2 != ONECAT_OK) {
-    return st2;
-  }
-
+  const dim3 rms_grid(static_cast<unsigned int>((desc->num_tokens + 3) / 4),
+                      static_cast<unsigned int>(desc->num_v_heads));
   constexpr size_t kRecSmem1 = sizeof(GdnRecurrentSmem<1>);
   constexpr size_t kRecSmem2 = sizeof(GdnRecurrentSmem<2>);
   static std::mutex rec_smem_mu;
@@ -1414,8 +1405,36 @@ OnecatStatus try_launch_gdn_chunk_prefill_impl(const OnecatGdnStepDesc* desc,
       set_smem(reinterpret_cast<const void*>(gdn_chunk_recurrent_sm70_kernel<StateVK, 2>), kRecSmem1);
       set_smem(reinterpret_cast<const void*>(gdn_chunk_recurrent_sm70_kernel<StateVK, 3>), kRecSmem1);
       set_smem(reinterpret_cast<const void*>(gdn_chunk_recurrent_sm70_kernel<StateVK, 4>), kRecSmem2);
+      if constexpr (StateVK) {
+        prepare_prompt_strips<StateVK>();
+      }
       rec_smem_mask.fetch_or(dev_bit, std::memory_order_release);
     }
+  }
+
+  if constexpr (StateVK) {
+    // Too few tokens for a whole chunk of every sequence.
+    if (desc->num_tokens < 64 * std::max(1, desc->num_seqs)) {
+      launch_prompt_strips<StateVK>(desc, ws, ssm_ptr, cu_stream);
+      gdn_chunk_gated_rmsnorm_kernel<<<rms_grid, 128, 0, cu_stream>>>(
+          ws.o_f32, z_ptr, nw_ptr, out_ptr, desc->num_tokens, desc->num_v_heads,
+          desc->rms_eps, desc->gemma_norm);
+      return onecat::detail::check_cuda(cudaGetLastError(),
+                                        "onecat_gdn_forward(prompt_strips)");
+    }
+  }
+
+  const dim3 prep_ap_grid(static_cast<unsigned int>(max_chunks),
+                          static_cast<unsigned int>(desc->num_k_heads),
+                          static_cast<unsigned int>(desc->num_seqs));
+  gdn_chunk_prep_ap_sm70_kernel<<<prep_ap_grid, 256, 0, cu_stream>>>(
+      ws.q_norm, ws.k_norm, ws.g_buf, ws.beta_buf, ws.a_bar_buf, ws.p_buf,
+      desc->state_slots, desc->query_start_loc, desc->num_tokens,
+      desc->num_k_heads, desc->num_v_heads);
+  OnecatStatus st2 = onecat::detail::check_cuda(
+      cudaGetLastError(), "onecat_gdn_forward(chunk_prep_ap)");
+  if (st2 != ONECAT_OK) {
+    return st2;
   }
 
   auto launch_rec = [&]<int kMode>(dim3 grid) {
@@ -1445,8 +1464,6 @@ OnecatStatus try_launch_gdn_chunk_prefill_impl(const OnecatGdnStepDesc* desc,
     return st3;
   }
 
-  const dim3 rms_grid(static_cast<unsigned int>((desc->num_tokens + 3) / 4),
-                      static_cast<unsigned int>(desc->num_v_heads));
   gdn_chunk_gated_rmsnorm_kernel<<<rms_grid, 128, 0, cu_stream>>>(
       ws.o_f32, z_ptr, nw_ptr, out_ptr, desc->num_tokens,
       desc->num_v_heads, desc->rms_eps, desc->gemma_norm);
@@ -1461,6 +1478,8 @@ OnecatStatus try_launch_gdn_chunk_prefill_impl(const OnecatGdnStepDesc* desc,
 }  // namespace
 
 namespace onecat::gdn_detail {
+
+bool takes_short_prompts(bool state_vk) { return state_vk; }
 
 OnecatStatus try_launch_gdn_chunk_prefill(const OnecatGdnStepDesc* desc,
                                           int target_dev,

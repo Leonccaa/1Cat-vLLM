@@ -23,7 +23,7 @@ fn two_16gb_v100s() -> Vec<DeviceInfo> {
             sm_clock_mhz: 1530,
             mem_clock_mhz: 877,
             total_vram_bytes: 16 * GIB,
-            free_vram_bytes: 15 * GIB + 512 * 1024 * 1024,
+            free_vram_bytes: Some(15 * GIB + 512 * 1024 * 1024),
             nvlink_peers_mask: 0b11 & !(1u32 << id),
             ecc_uncorrected: 0,
             name: "Tesla V100-SXM2-16GB".to_string(),
@@ -109,4 +109,53 @@ fn without_the_setting_the_plan_names_none() {
     let plan = resolve(None).unwrap();
     assert_eq!(plan.scheduler.short_prompt_chunking, None);
     assert!(plan.manifest_string().contains("short_prompt_chunk=off"));
+}
+
+#[test]
+fn mixed_load_quanta_need_a_pipeline_and_a_sane_size() {
+    let set = |decode_yield_rounds, prefill_burst_chunks| SchedulerPolicyConfig {
+        decode_yield_rounds,
+        prefill_burst_chunks,
+        ..SchedulerPolicyConfig::default()
+    };
+    assert!(set(None, None).validate_for_stages(1).is_ok());
+    assert!(set(Some(16), Some(4)).validate_for_stages(3).is_ok());
+    for (config, stages, flag) in [
+        (
+            set(Some(16), None),
+            1,
+            "--decode-yield-rounds needs --pp > 1",
+        ),
+        (
+            set(None, Some(4)),
+            1,
+            "--prefill-burst-chunks needs --pp > 1",
+        ),
+        (set(Some(0), None), 3, "--decode-yield-rounds must be in"),
+        (set(None, Some(65)), 3, "--prefill-burst-chunks must be in"),
+    ] {
+        let err = config.validate_for_stages(stages).unwrap_err().to_string();
+        assert!(err.contains(flag), "{err}");
+    }
+}
+
+#[test]
+fn a_plan_without_a_pipeline_refuses_the_mixed_load_quanta() {
+    let scheduler = SchedulerPolicyConfig {
+        decode_yield_rounds: Some(16),
+        ..policy(None)
+    };
+    let err = SM70ExecutionPlan::resolve_with_scheduler_config(
+        &config(),
+        &two_16gb_v100s(),
+        &qwen35_dense_cfg(),
+        false,
+        scheduler,
+    )
+    .unwrap_err()
+    .to_string();
+    assert!(
+        err.contains("--decode-yield-rounds needs --pp > 1"),
+        "{err}"
+    );
 }

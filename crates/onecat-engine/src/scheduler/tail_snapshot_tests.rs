@@ -25,6 +25,10 @@ fn tokenizer() -> Tokenizer {
 }
 
 fn sched(tail: bool) -> ContinuousScheduler {
+    drafting_sched(tail, 0)
+}
+
+fn drafting_sched(tail: bool, mtp_steps: usize) -> ContinuousScheduler {
     ContinuousScheduler::new(
         PagedKvPool::new(4096, 16, true),
         ACTIVE,
@@ -32,8 +36,8 @@ fn sched(tail: bool) -> ContinuousScheduler {
         4096,
         262_144,
         true,
-        0,
-        0,
+        mtp_steps,
+        4,
         vec![63],
     )
     .with_hybrid_prefix_cache(PREFIX_START, 16)
@@ -206,6 +210,29 @@ fn a_split_save_keeps_the_prompt_in_one_pass_and_the_next_turn_starts_from_it() 
     }
 }
 
+/// A native MTP drafter writes the KV of a position once it knows the next token, so its prefixes are
+/// keyed by that token too. A pass that runs past the checkpoint knows it.
+#[test]
+fn a_native_mtp_drafter_keeps_the_prompt_in_one_pass_too() {
+    let mut s = drafting_sched(false, 5)
+        .with_mtp_prefix_next(true)
+        .with_split_saves(usize::MAX);
+    let (tx, _rx) = mpsc::unbounded_channel();
+    s.enqueue(request(1, prompt(100, 9), 1, tx));
+    let mut passes = Vec::new();
+    while let Some(ScheduledWork::Standard(step)) = s.schedule_next() {
+        passes.push((step.input.num_tokens, step.split_save.map(|c| c.2)));
+        s.commit_step(&step, &vec![7i32; step.seqs.len()], &tokenizer());
+    }
+    assert_eq!(passes, vec![(100, Some(96))]);
+    let mut other = prompt(100, 9);
+    other[96] += 1;
+    assert_eq!(run(&mut s, 2, other, 1).cached, 0);
+    let mut next = prompt(100, 9);
+    next.extend(prompt(50, 21));
+    assert_eq!(run(&mut s, 3, next, 1).cached, 96);
+}
+
 #[test]
 fn two_prompts_in_one_step_are_cut_at_their_checkpoints() {
     let mut s = sched(false).with_split_saves(64);
@@ -225,7 +252,7 @@ fn two_prompts_in_one_step_are_cut_at_their_checkpoints() {
 /// whole block.
 #[test]
 fn a_pass_runs_no_further_past_a_saved_state_than_qwen4_can_go_back() {
-    let rows = onecat_plan::ModelFamily::Qwen4Moe.max_rows_after_saved_state();
+    let rows = onecat_plan::ModelFamily::Qwen4Moe.max_rows_after_saved_state(None);
     let mut s = sched(false).with_split_saves(rows);
     let first = prompt(1000, 9);
     run(&mut s, 1, first.clone(), 1);
@@ -237,13 +264,23 @@ fn a_pass_runs_no_further_past_a_saved_state_than_qwen4_can_go_back() {
     while let Some(ScheduledWork::Standard(step)) = s.schedule_next() {
         let past = step.split_save.map(|c| step.input.num_tokens - c.2);
         assert!(
-            past.is_none_or(|n| n <= 16),
+            past.is_none_or(|n| n as usize <= rows),
             "{past:?} tokens past the save"
         );
         passes.push(step.input.num_tokens);
         s.commit_step(&step, &vec![7i32; step.seqs.len()], &tokenizer());
     }
     assert!(!passes.is_empty());
+}
+
+#[test]
+fn a_loaded_runner_goes_before_its_family_on_rows_past_a_saved_state() {
+    let qwen4 = onecat_plan::ModelFamily::Qwen4Moe;
+    let family = qwen4.max_rows_after_saved_state(None);
+    for (own, rows) in [(None, family), (Some(5), 5), (Some(64), 64)] {
+        let s = sched(false).with_drafter(qwen4, None, own);
+        assert_eq!(s.split_saves, rows);
+    }
 }
 
 #[test]
@@ -569,4 +606,27 @@ fn prefill_lane_defers_prompts_with_premix_l2_state_hit_to_main_path() {
         0,
         "Prefill Lane must not admit a prompt requiring Premix L2 state promotion"
     );
+}
+
+#[test]
+fn long_window_prompt_reuses_the_block_before_an_edited_suffix_when_slots_allow() {
+    for (slots, expected) in [(3, 65_536), (8, 131_056)] {
+        let pool = PagedKvPool::new(34_525, 16, true);
+        let mut s = ContinuousScheduler::new(pool, 1, 1, 4096, 266_240, true, 0, 0, vec![63])
+            .with_hybrid_prefix_cache_kind(1, slots, true)
+            .with_tail_snapshots(true)
+            .with_sparse_checkpoint_policy(
+                SparseCheckpointPolicy::sparse_default()
+                    .with_retention_interval(DEFAULT_HYBRID_RETENTION_INTERVAL_TOKENS),
+            );
+        let mut first = prompt(131_078, 3);
+        first[131_075] = 63;
+        let mut next = first[..131_062].to_vec();
+        next.extend(prompt(65_546, 11));
+        let saved = run(&mut s, 1, first, 39);
+        let hit = run(&mut s, 2, next, 1);
+        assert_eq!(hit.cached, expected, "{:?}", saved.tail_saves);
+        assert!(saved.tail_saves.iter().any(|s| s.2 == 131_072));
+        assert!(saved.tail_saves.iter().any(|s| s.2 == 65_536));
+    }
 }

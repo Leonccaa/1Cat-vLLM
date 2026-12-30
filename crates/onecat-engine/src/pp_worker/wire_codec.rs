@@ -12,7 +12,7 @@ use super::wire::{
     REPLY_STATUS_ERR, REPLY_STATUS_OK, REPLY_STATUS_PREFILL_DSPARK, REPLY_STATUS_VERIFY6_DSPARK,
 };
 use super::wire_ext::{
-    decode_logprobs, decode_step_extensions, encode_logprobs, encode_step_extensions,
+    StateTierOps, decode_logprobs, decode_step_extensions, encode_logprobs, encode_step_extensions,
     logprobs_bits_eq, logprobs_wire_capacity, step_extensions_wire_capacity,
 };
 
@@ -197,6 +197,54 @@ pub(crate) struct PpStepWire {
 }
 
 impl PpStepWire {
+    pub(super) fn empty_flush() -> Self {
+        Self {
+            input: StepInput {
+                lora_adapter_ids: Vec::new(),
+                token_ids: Vec::new(),
+                positions: Vec::new(),
+                slot_mapping: Vec::new(),
+                block_table: Vec::new(),
+                max_blocks_per_seq: 0,
+                seq_lens: Vec::new(),
+                query_start_loc: vec![0],
+                state_slots: Vec::new(),
+                reset_state_slots: Vec::new(),
+                logit_token_indices: Vec::new(),
+                num_seqs: 0,
+                num_tokens: 0,
+                max_q_len: 1,
+                max_kv_len: 0,
+                is_pure_decode: true,
+                mtp_shifted_tokens: Vec::new(),
+                mtp_seq_slots: Vec::new(),
+                mtp_produces_output: Vec::new(),
+                engram_prefix_seeds: Vec::new(),
+                vision_inputs: Vec::new(),
+                mrope_positions: None,
+                rope_pos_deltas: Vec::new(),
+            },
+            graph_bucket: None,
+            temperatures: Vec::new(),
+            top_ps: Vec::new(),
+            top_ks: Vec::new(),
+            min_ps: Vec::new(),
+            repetition_penalties: Vec::new(),
+            presence_penalties: Vec::new(),
+            frequency_penalties: Vec::new(),
+            logit_bias: Vec::new(),
+            token_mask_bitmasks: Vec::new(),
+            want_logprobs: Vec::new(),
+            top_logprobs: Vec::new(),
+            restore_state_copies: Vec::new(),
+            save_state_copies: Vec::new(),
+            penalty_history_seeds: Vec::new(),
+            all_greedy: true,
+            seeds: Vec::new(),
+            step_offset: 0,
+        }
+    }
+
     #[inline]
     pub(super) fn has_penalties(&self) -> bool {
         self.repetition_penalties
@@ -247,6 +295,7 @@ const PREFIX_DELTA_PIN: u8 = 1;
 const PREFIX_DELTA_EVICT: u8 = 2;
 const PREFIX_DELTA_RELEASE_SEQ: u8 = 3;
 const PREFIX_DELTA_RELEASE_SLOT: u8 = 4;
+const PREFIX_DELTA_STATE_TIER: u8 = 5;
 
 /// Compact prefix-cache control delta piggybacked inside `PpWireFrame` (zero extra network RTT)
 /// so PP Stages 1..P-1 maintain exact lockstep KV/MLA block state with Stage 0's `RadixCache`.
@@ -272,6 +321,9 @@ pub(crate) enum PrefixControlDelta {
     ReleaseSlot {
         slot: i32,
     },
+    /// Copies between the GPU state slots and the host slab: they wait for a frame like the other
+    /// deltas, and a stage runs them in this order.
+    StateTier(StateTierOps),
 }
 
 impl PrefixControlDelta {
@@ -308,6 +360,10 @@ impl PrefixControlDelta {
                 w.u8(PREFIX_DELTA_RELEASE_SLOT);
                 w.i32(*slot);
             }
+            Self::StateTier(ops) => {
+                w.u8(PREFIX_DELTA_STATE_TIER);
+                ops.encode_into(w);
+            }
         }
     }
 
@@ -342,6 +398,7 @@ impl PrefixControlDelta {
                 let slot = r.i32()?;
                 Ok(Self::ReleaseSlot { slot })
             }
+            PREFIX_DELTA_STATE_TIER => Ok(Self::StateTier(StateTierOps::decode_from(r)?)),
             other => bail!("unexpected PrefixControlDelta tag {other}"),
         }
     }

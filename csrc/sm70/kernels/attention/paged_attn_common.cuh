@@ -121,6 +121,29 @@ struct MmaTile8x32 {
   }
 };
 
+static __device__ __forceinline__ void pv_2cta_rescale_only(
+    MmaTile8x32& o, int32_t rt, const float* row_scale, int32_t lane) {
+  const int32_t r0 = rt * 8 + ((lane & 16) ? 4 : 0) + (lane & 1);
+  const float s0 = row_scale[r0];
+  const float s1 = row_scale[r0 + 2];
+  if (s0 != 1.0f || s1 != 1.0f) {
+    o.scale_rows(s0, s1);
+  }
+}
+
+template <int32_t kPStride, bool kPSwizzle>
+static __device__ __forceinline__ void pv_2cta_mma_step(
+    MmaTile8x32& o, uint32_t p_nz_mask, int32_t rt, const __half* s_p,
+    int32_t a_row, int32_t g, uint2 vh) {
+  if ((p_nz_mask & (1u << rt)) != 0u) {
+    const int32_t pg = kPSwizzle ? (g ^ a_row) : g;
+    const uint2 pa =
+        *reinterpret_cast<const uint2*>(s_p + (rt * 8 + a_row) * kPStride +
+                                        (pg << 2));
+    o.mma_rr(pa.x, pa.y, vh.x, vh.y);
+  }
+}
+
 template <int kHeadDim>
 struct FlashOAccum;
 

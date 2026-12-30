@@ -179,7 +179,7 @@ impl Pipeline {
         let count = if options.two_devices { 2 } else { 4 };
         let mut free = u64::MAX;
         for id in 0..count {
-            free = free.min(onecat_ops::device_query(id)?.free_vram_bytes);
+            free = free.min(onecat_ops::device_free_vram(id)?);
         }
         let compact = pack_weights(options, free);
         let mut sessions = (0..count)

@@ -60,6 +60,19 @@ pub fn varlen_sdpa_fp16(desc: &OnecatVisionSdpaDesc, stream: OnecatStream) -> Re
     Ok(())
 }
 
+/// `varlen_sdpa_fp16` for query rows `[first_row, first_row + num_rows)` only: `q` and `output`
+/// hold those rows, everything else in `desc` describes the whole batch. Same bits per row.
+#[inline]
+pub fn varlen_sdpa_rows_fp16(
+    desc: &OnecatVisionSdpaDesc,
+    first_row: i32,
+    num_rows: i32,
+    stream: OnecatStream,
+) -> Result<()> {
+    check(unsafe { ffi::onecat_vision_varlen_sdpa_rows_fp16(desc, first_row, num_rows, stream) })?;
+    Ok(())
+}
+
 /// Smallest `total_tokens` for which the tensor-core kernel is faster than the FP32 kernel on both
 /// architectures: measured with one image of 1, 2, 4, 8, 16 and 32 patches (16 heads), the FP32
 /// kernel is faster up to 16 patches on a Tesla V100 and up to 4 on a Quadro RTX 8000, the tensor-core
@@ -70,8 +83,10 @@ pub const VARLEN_SDPA_TC_MIN_TOKENS: i32 = 32;
 /// cores (the Volta HMMA.884 kernel of lib1cat_sm70.so or the Turing m16n8k8 kernel of lib1cat_sm75.so;
 /// FP32 accumulation, FP16 probabilities into the PV product) from [`VARLEN_SDPA_TC_MIN_TOKENS`]
 /// tokens on; every other shape runs the FP32 kernel of [`varlen_sdpa_fp16`]. On Ampere
-/// (lib1cat_sm86.so) the tensor-core entry itself runs the FP32 kernel. This is the one place that
-/// chooses, the towers do not.
+/// (lib1cat_sm86.so) the tensor-core entry itself runs the FP32 kernel. In lib1cat_sm70.so the
+/// tensor-core entry takes the Volta flash kernel of [`varlen_sdpa_fp16`] (same precision) for the
+/// image sizes at which that one is faster; that depends on the device and is decided there. The
+/// towers do not choose.
 #[inline]
 pub fn varlen_sdpa(desc: &OnecatVisionSdpaDesc, stream: OnecatStream) -> Result<()> {
     if desc.head_dim == 64 && desc.total_tokens >= VARLEN_SDPA_TC_MIN_TOKENS {
@@ -203,6 +218,60 @@ pub fn mgv_pixel_shuffle(
             merged,
             hidden,
             group,
+            stream,
+        )
+    })?;
+    Ok(())
+}
+
+/// GPU Conv1d (`k=3, stride=2, pad=1`) im2col: `input[t_in, channels]` -> `output[t_out, 3*channels]` FP16.
+#[inline]
+pub fn conv1d_im2col_s2_fp16(
+    input: DevicePtr,
+    output: DeviceMutPtr,
+    t_in: i32,
+    t_out: i32,
+    channels: i32,
+    stream: OnecatStream,
+) -> Result<()> {
+    check(unsafe {
+        ffi::onecat_vision_conv1d_im2col_s2_fp16(
+            input.as_ptr(),
+            output.as_mut_ptr(),
+            t_in,
+            t_out,
+            channels,
+            stream,
+        )
+    })?;
+    Ok(())
+}
+
+/// Arguments for single-query multi-head FP16 decode attention (`head_dim <= 128`).
+pub struct AttnDecodeArgs {
+    pub q: DevicePtr,
+    pub k: DevicePtr,
+    pub v: DevicePtr,
+    pub output: DeviceMutPtr,
+    pub seq_kv: i32,
+    pub num_heads: i32,
+    pub head_dim: i32,
+    pub softmax_scale: f32,
+}
+
+/// Single-query multi-head FP16 decode attention with exact FP32 online softmax (`head_dim <= 128`).
+#[inline]
+pub fn attn_decode_fp16(args: &AttnDecodeArgs, stream: OnecatStream) -> Result<()> {
+    check(unsafe {
+        ffi::onecat_vision_attn_decode_fp16(
+            args.q.as_ptr(),
+            args.k.as_ptr(),
+            args.v.as_ptr(),
+            args.output.as_mut_ptr(),
+            args.seq_kv,
+            args.num_heads,
+            args.head_dim,
+            args.softmax_scale,
             stream,
         )
     })?;

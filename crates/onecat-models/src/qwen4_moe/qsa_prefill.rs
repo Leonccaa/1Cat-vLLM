@@ -291,7 +291,12 @@ impl Qwen4ExecView<'_> {
     ) -> Result<()> {
         let sh = self.shared;
         let sc = self.scratch;
-        if sh.qsa_index.mode().is_sharded() {
+        let whole = self.whole_index(comm, scorer_desc, num_seqs, (ws_ptr, ws_bytes), stream)?;
+        let (scorer_desc, ws_bytes) = match &whole {
+            Some((scorer, left)) => (scorer, *left),
+            None => (scorer_desc, ws_bytes),
+        };
+        if whole.is_none() && sh.qsa_index.mode().is_sharded() {
             return self.run_qsa_shard_select(
                 sess,
                 comm,

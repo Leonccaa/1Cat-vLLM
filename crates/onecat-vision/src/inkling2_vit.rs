@@ -685,7 +685,7 @@ fn bind_lin(arena: &WeightArena, prefix: &str, out_f: usize, in_f: usize) -> Res
 #[cfg(test)]
 mod parity_tests {
     use super::*;
-    use crate::preprocess::decode_image_bytes;
+    use crate::preprocess::{Transparency, decode_image_bytes};
 
     #[test]
     #[ignore]
@@ -721,8 +721,16 @@ mod parity_tests {
         let tower = Inkling2VisionTower::from_arena(&arena0, stream)?
             .ok_or_else(|| anyhow::anyhow!("missing Inkling2VisionTower in rank0.1cw"))?;
 
-        let img_a = decode_image_bytes(&std::fs::read("/tmp/inkling2_vis_a.png")?, None)?;
-        let img_b = decode_image_bytes(&std::fs::read("/tmp/inkling2_vis_b.png")?, None)?;
+        let img_a = decode_image_bytes(
+            &std::fs::read("/tmp/inkling2_vis_a.png")?,
+            None,
+            Transparency::Discard,
+        )?;
+        let img_b = decode_image_bytes(
+            &std::fs::read("/tmp/inkling2_vis_b.png")?,
+            None,
+            Transparency::Discard,
+        )?;
         let (pa, ga, na) = prepare_inkling2_image(&img_a, INKLING2_MAX_IMAGE_TOKENS)?;
         let (pb, gb, nb) = prepare_inkling2_image(&img_b, INKLING2_MAX_IMAGE_TOKENS)?;
         let h = tower.text_hidden_size;
