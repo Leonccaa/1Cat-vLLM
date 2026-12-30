@@ -12,8 +12,8 @@ use serde_json::{Value, json};
 
 use super::{
     estimate_mistral5_down_rep_bytes, estimate_mistral5_lm_qpn_bytes,
-    estimate_mistral5_scratch_bytes, estimate_mistral5_static_m8_bytes, from_mistral_params_value,
-    mistral5_gdp_slot_bytes_per_rank, parse_hybrid_layer_pattern,
+    estimate_mistral5_scratch_bytes, from_mistral_params_value, mistral5_gdp_slot_bytes_per_rank,
+    parse_hybrid_layer_pattern,
 };
 use crate::{
     AccelerationRegistry, CommAccelPolicy, DEFAULT_AUTO_MAX_CONCURRENCY, EngineConfig,
@@ -416,14 +416,14 @@ fn budgets_realistic_4x32gb_and_4x16gb_vram_and_exact_kv_indexer_bytes() {
         ..EngineConfig::default()
     };
 
-    // 1. Exact per-rank component formulas matching runtime `buffers.rs`, `runner.rs`, `m8_pack.rs`.
+    // 1. Exact per-rank component formulas matching runtime `buffers.rs` and `runner.rs`.
     assert_eq!(
         estimate_mistral5_down_rep_bytes(&cfg_c64, &mxfp4, 1),
-        522 * MIB
+        131 * MIB
     );
     assert_eq!(
         estimate_mistral5_down_rep_bytes(&cfg_c64, &mxfp4, 0),
-        504 * MIB
+        126 * MIB
     );
     assert_eq!(
         estimate_mistral5_lm_qpn_bytes(&cfg_c64, &mxfp4, 10 * GIB),
@@ -434,17 +434,9 @@ fn budgets_realistic_4x32gb_and_4x16gb_vram_and_exact_kv_indexer_bytes() {
         195 * MIB
     );
     assert_eq!(estimate_mistral5_lm_qpn_bytes(&cfg_c64, &mxfp4, GIB), 0);
-    assert_eq!(
-        estimate_mistral5_static_m8_bytes(&cfg_c64, &mxfp4, 1, 13 * GIB),
-        1_985_052_672
-    );
-    assert_eq!(
-        estimate_mistral5_static_m8_bytes(&cfg_c64, &mxfp4, 1, 6 * GIB),
-        0
-    );
 
     // 2. 4x32GB C=64 MTP3 honestly budgets physical candidate GDP slots (spec_b * (mtp_steps + 1)),
-    //    down_rep_res, QPN8/QPN4 LM head, and static M8 packs.
+    //    down_rep_res and the QPN8/QPN4 LM head.
     let plan32_mtp3 = SM70ExecutionPlan::resolve(&cfg_c64, &hw32, &mxfp4).unwrap();
     let plan32_mtp0 = SM70ExecutionPlan::resolve(
         &EngineConfig {
@@ -459,7 +451,9 @@ fn budgets_realistic_4x32gb_and_4x16gb_vram_and_exact_kv_indexer_bytes() {
     let min_base_gdp_c64_mtp3 = ((64 + 5 + 64 * 4) as u64) * gdp_slot;
     assert!(plan32_mtp3.vram.gdn_state_bytes >= min_base_gdp_c64_mtp3);
     assert!(plan32_mtp3.vram.gdn_state_bytes > plan32_mtp0.vram.gdn_state_bytes + 1_000 * MIB);
-    assert!(plan32_mtp3.vram.activation_workspace_bytes >= 522 * MIB + 297 * MIB + 1_985_052_672);
+    assert!(plan32_mtp3.vram.activation_workspace_bytes >= 131 * MIB + 297 * MIB);
+    // Decode reads the weights prefill reads: no second copy of them is budgeted.
+    assert!(plan32_mtp3.vram.activation_workspace_bytes < 3 * GIB);
     assert_eq!(plan32_mtp3.vram.kv_block_bytes / 16, 2_610);
 
     // 3. Exact indexer scale bytes `(dsa_head_dim / 64) * 4` (= 8B at d=128, 16B at d=256).
@@ -474,7 +468,7 @@ fn budgets_realistic_4x32gb_and_4x16gb_vram_and_exact_kv_indexer_bytes() {
     );
 
     // 4. 4x16GB: full 95B checkpoint fails cleanly (insufficient VRAM); a 256-expert text-only
-    //    variant fits, clamps `spec_b` to 32 (< 24 GiB), skips static M8, and still budgets
+    //    variant fits, clamps `spec_b` to 32 (< 24 GiB), and still budgets
     //    down_rep_res + QPN8/QPN4 + 32*(3+1) physical candidate GDP slots.
     assert!(SM70ExecutionPlan::resolve(&cfg_c64, &hw16, &mxfp4).is_err());
     let mut small16_val = official_nemochonk_params();
@@ -485,11 +479,7 @@ fn budgets_realistic_4x32gb_and_4x16gb_vram_and_exact_kv_indexer_bytes() {
     let min_base_gdp_16 = ((64 + 5 + 32 * 4) as u64) * gdp_slot;
     assert!(plan16.vram.gdn_state_bytes >= min_base_gdp_16);
     assert!(plan16.vram.gdn_state_bytes < min_base_gdp_c64_mtp3);
-    assert!(plan16.vram.activation_workspace_bytes >= 479 * MIB + 297 * MIB);
-    assert!(
-        plan16.vram.activation_workspace_bytes + 1_500 * MIB
-            < plan32_mtp3.vram.activation_workspace_bytes
-    );
+    assert!(plan16.vram.activation_workspace_bytes >= 131 * MIB + 297 * MIB);
     assert!(plan16.vram.num_kv_blocks >= 16);
 
     // 5. Mistral 5 Mini-PD v2 restricted chunk sizing: 2048 on 32 GiB GPUs (capped by
@@ -609,7 +599,7 @@ fn tight_vram_guards_down_rep_cache_and_honors_vision_switch() {
         ..EngineConfig::default()
     };
     let raw_down = estimate_mistral5_down_rep_bytes(&cfg_tp2, &mxfp4, 1);
-    assert!(raw_down > 500 * MIB);
+    assert_eq!(raw_down, 131 * MIB);
 
     // 1. Tight free_after_weights skips both `down_rep` and `qpn8`; crossing `raw_down + 2 GiB`
     //    enables `down_rep` while keeping `qpn8` off (because `down_rep` is deducted from `rem`).

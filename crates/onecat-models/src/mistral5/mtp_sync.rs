@@ -17,7 +17,7 @@ use crate::{
     MtpRoundInput, MtpSyncInput, spec_graph_key,
 };
 
-use super::m8_pack::{M8_PACKED_MAX_TOKENS, forward_m8_packed};
+use super::decode_rows::{decode_rows_fit, forward_decode_rows};
 use super::mtp::{MtpCtrlPtrs, MtpStepArgs, MtpStepScratch};
 use super::types::{Mistral5MtpState, Mistral5Rank};
 
@@ -308,13 +308,15 @@ impl Mistral5Rank {
         let draft_out_cap = self.mtp_ref()?.draft_out_cap;
         if round.materialize_logits {
             let rows = actual_verify as i32;
-            if (1..=M8_PACKED_MAX_TOKENS).contains(&rows)
+            let hidden = self.shared.ctx.hidden_size;
+            if decode_rows_fit(rows, hidden)
                 && (self.lm_head.is_sharded() || self.shared.ctx.rank == 0)
-                && let Some(ref m8) = self.shared.weights.lm_head_m8
+                && let Some(head) = self.shared.weights.lm_head_weight.as_fp16_ptr()
             {
-                forward_m8_packed(
-                    m8,
+                forward_decode_rows(
                     d_hid,
+                    head,
+                    [self.shared.weights.vocab_local, hidden],
                     DeviceMutPtr::from_buf(&self.lm_head.d_logits),
                     rows,
                     stream,

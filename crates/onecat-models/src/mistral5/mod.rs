@@ -4,10 +4,10 @@
 // Pure safe Rust (zero unsafe, zero production unwrap/expect).
 
 mod buffers;
+mod decode_rows;
 mod dsa;
 mod embed;
 mod layers;
-mod m8_pack;
 mod moe;
 mod mtp;
 mod mtp_stochastic;
@@ -34,9 +34,8 @@ use tracing::info;
 use crate::blocks::{ModelContext, SpecGpuTimer, SplitSavePlan};
 
 use buffers::MIB;
-use m8_pack::{MIN_FREE_AFTER_STATIC_M8, estimate_static_m8_bytes};
 pub use types::{Mistral5BlockSpec, Mistral5Rank, build_mistral5_blocks};
-use types::{Mistral5Shared, Mistral5Weights, StaticM8Dims};
+use types::{Mistral5Shared, Mistral5Weights};
 use vision::Mistral5VisionState;
 
 const GIB: usize = 1024 * 1024 * 1024;
@@ -140,36 +139,28 @@ pub(super) fn qpn8_qpn4_bytes(vocab_local: i32, hidden_size: i32) -> (usize, usi
     (q8, q4)
 }
 
-/// Minimum VRAM headroom required after allocating `down_rep_cache` (`down_proj_rep` + fused
-/// `down_gate_shared_m8`) during TP>1 warmup.
+/// Minimum VRAM headroom required after allocating `down_rep_cache` during TP>1 warmup.
 pub(super) const MIN_FREE_AFTER_DOWN_REP: usize = 2 * GIB;
 
 /// Exact per-rank VRAM needed by `down_rep_cache` for TP>1 LatentMoE layers.
 pub(super) fn estimate_down_rep_bytes(
     moe_count: usize,
     moe_latent_dim: usize,
-    num_experts: usize,
-    shared_inter_local: usize,
     hidden_size: usize,
 ) -> usize {
-    if moe_count == 0 || moe_latent_dim == 0 || hidden_size == 0 {
-        return 0;
-    }
-    let rows = 2 * moe_latent_dim + num_experts.max(1) + shared_inter_local.max(1);
     moe_count
-        .saturating_mul(rows)
+        .saturating_mul(moe_latent_dim)
         .saturating_mul(hidden_size)
         .saturating_mul(2)
         .next_multiple_of(MIB)
 }
 
 /// Computes total VRAM to reserve before GDP prefix & DSA KV sizing for deferred TP>1
-/// `warmup_comm` allocations (`down_rep_cache`, static M8 packs, and QPN8/QPN4 LM-head).
+/// `warmup_comm` allocations (`down_rep_cache` and QPN8/QPN4 LM-head).
 fn compute_warmup_vram_reserve(
     weights: &Mistral5Weights,
     model_cfg: &ModelConfig,
     tp_size: usize,
-    rank: usize,
     has_mtp: bool,
     lm_active: bool,
     pre_kv_free: usize,
@@ -180,14 +171,7 @@ fn compute_warmup_vram_reserve(
     let hidden = model_cfg.hidden_size.max(1);
     let num_moe_total =
         weights.blocks.iter().filter(|b| b.spec.is_moe).count() + usize::from(has_mtp);
-    let shared_loc = (model_cfg.shared_expert_intermediate_size / tp_size).max(1);
-    let raw_down_rep = estimate_down_rep_bytes(
-        num_moe_total,
-        model_cfg.moe_latent_dim,
-        model_cfg.num_experts,
-        shared_loc,
-        hidden,
-    );
+    let raw_down_rep = estimate_down_rep_bytes(num_moe_total, model_cfg.moe_latent_dim, hidden);
     let down_rep_res = if raw_down_rep > 0
         && pre_kv_free >= raw_down_rep.saturating_add(MIN_FREE_AFTER_DOWN_REP)
     {
@@ -195,19 +179,9 @@ fn compute_warmup_vram_reserve(
     } else {
         0
     };
-    let est_m8 = estimate_static_m8_bytes(
-        weights,
-        StaticM8Dims::from_model_cfg(model_cfg, tp_size, rank),
-    );
-    let static_m8_res =
-        if est_m8 > 0 && pre_kv_free >= est_m8.saturating_add(MIN_FREE_AFTER_STATIC_M8) {
-            est_m8.next_multiple_of(MIB)
-        } else {
-            0
-        };
     let qpn_lm_res = if lm_active && weights.lm_head_weight.as_fp16_ptr().is_some() {
         let (q8, q4) = qpn8_qpn4_bytes(weights.vocab_local, hidden as i32);
-        let rem = pre_kv_free.saturating_sub(down_rep_res.saturating_add(static_m8_res));
+        let rem = pre_kv_free.saturating_sub(down_rep_res);
         if q8 > 0 && rem >= q8.saturating_add(2 * GIB) {
             (if rem >= q8 + q4 + 2 * GIB {
                 q8 + q4
@@ -221,7 +195,7 @@ fn compute_warmup_vram_reserve(
     } else {
         0
     };
-    down_rep_res + static_m8_res + qpn_lm_res
+    down_rep_res + qpn_lm_res
 }
 
 /// True for the tensors that `load_mistral5_weights` copies into fused matrices.

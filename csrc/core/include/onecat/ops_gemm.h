@@ -337,6 +337,30 @@ typedef struct OnecatGemmFp16StackDesc {
 OnecatStatus onecat_gemm_fp16_stack(const OnecatGemmFp16StackDesc* desc,
                                     OnecatStream stream);
 
+// Exact FP16 decode GEMM (1 <= m <= 32) over row-major weights, as prefill reads them: no packed copy.
+typedef struct OnecatGemmFp16RowsDesc {
+  const void* a;           // [m, k] (or [m, k0] with weight1)
+  const void* a1;          // Optional 2nd input: of weight1, else of the rows from split_a on
+  const void* weights[3];  // One below the other: [weight_rows[i], k] each (weight_rows a multiple of 8 but the last)
+  const void* weight1;     // Optional, beside weights[0]: [n, k - k0]
+  void* outputs[5];        // Cut along the weight's rows; output i is [m, n_list[i]]
+  int32_t weight_rows[3];
+  int32_t n_list[5];
+  int32_t num_outs;
+  int32_t m;
+  int32_t k;               // All columns, a multiple of 64
+  int32_t k0;              // Columns of weights[0] when weight1 is given (a multiple of 64)
+  int32_t split_a;         // First weight row that reads a1 and takes clamp_limit (a multiple of 8)
+  int32_t a_row_stride;    // FP16 elements between rows of a (0 = contiguous)
+  int32_t a1_row_stride;
+  int32_t out_fp32;        // Bit i: output i is FP32
+  int32_t shape;           // -1: the fastest one; benchmarks: bit 0 warps interleaved, bit 1 eight warps instead of four
+  float clamp_limit;       // >0: Clamped-ReLU^2; <0: ReLU^2; 0: linear
+} OnecatGemmFp16RowsDesc;
+
+OnecatStatus onecat_gemm_fp16_rows(const OnecatGemmFp16RowsDesc* desc,
+                                   OnecatStream stream);
+
 // ---- Wave-3 GEMM: Fused NVFP4 QKVZ+BA / Split-4 / M=1 Argmax, QPN8/QPN4 ----
 typedef struct OnecatNvfp4QkvzBaDesc {
   const void* a_fp16;

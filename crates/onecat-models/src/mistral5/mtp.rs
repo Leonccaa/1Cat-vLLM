@@ -20,9 +20,9 @@ use onecat_ops::{
 use crate::blocks::StepDeviceStaging;
 use crate::{GraphCaptureDims, StepInput};
 
+use super::decode_rows::try_decode_rows;
 use super::dsa::DsaLayerArgs;
 use super::layers::rms_norm_fp16;
-use super::m8_pack::{M8_PACKED_MAX_TOKENS, forward_m8_packed};
 use super::types::{
     Mistral5ExecView, Mistral5MtpState, Mistral5Rank, compute_bt_row_delta, trim_trailing_neg_one,
 };
@@ -160,17 +160,14 @@ impl Mistral5ExecView<'_> {
         };
         let eh_m = DeviceMutPtr::from_buf(d_eh_cat);
         ops_tensor::concat_2way_fp16(e_ptr, h_ptr, eh_m, num_tokens, h, h, stream)?;
-        if (1..=M8_PACKED_MAX_TOKENS).contains(&num_tokens)
-            && let Some(ref m8) = mtp_w.eh_proj_m8
-        {
-            forward_m8_packed(
-                m8,
-                DevicePtr::from_buf(d_eh_cat),
-                DeviceMutPtr::from_buf(d_x),
-                num_tokens,
-                stream,
-            )?;
-        } else {
+        if !try_decode_rows(
+            &mtp_w.eh_proj,
+            DevicePtr::from_buf(d_eh_cat),
+            DeviceMutPtr::from_buf(d_x),
+            num_tokens,
+            None,
+            stream,
+        )? {
             let (ws, ws_b) = (sc.d_workspace.as_mut_ptr(), sc.d_workspace.len());
             mtp_w.eh_proj.forward(
                 sess,

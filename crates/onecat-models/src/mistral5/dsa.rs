@@ -19,7 +19,9 @@ use onecat_ops::{
 
 use crate::blocks::require_comm;
 
-use super::m8_pack::{M8_PACKED_MAX_TOKENS, forward_m8_packed, forward_m8_packed_split};
+use super::decode_rows::{
+    decode_rows_fit, decode_rows_stack, forward_decode_rows_split, try_decode_rows,
+};
 use super::types::{Mistral5DsaKvLayer, Mistral5DsaWeights, Mistral5ExecView};
 
 /// Reusable input descriptor for one Mistral 5 DSA attention layer (trunk or MTP).
@@ -116,94 +118,92 @@ impl Mistral5ExecView<'_> {
         let ws_ptr = DeviceMutPtr::from_buf(&sc.d_workspace);
         let ws_bytes = sc.d_workspace.len();
 
-        // 1. Exact-FP16 fused 4/5-way M8-packed [wq, wkv, idx_wk, idx_wproj, pad] for 1 <= M <= 32,
-        //    falling back to unfused row-major wqkv GEMMs for prefill (M > 32).
-        let use_m8 = (1..=M8_PACKED_MAX_TOKENS).contains(&args.num_tokens);
-        let (q_src_in_qkv, k_src_ptr, v_src_ptr, kv_stride, kw_ready) = if use_m8
-            && let Some(ref f) = args.dsa.wqkv_idx_m8
-        {
-            let k_bytes = num_tokens_u * (f.idx_dim as usize) * 2;
-            let w_bytes = num_tokens_u * (f.idx_heads as usize) * 2;
-            ensure!(
-                k_bytes + w_bytes <= sc.d_idx_kw.len(),
-                "Mistral5 DSA d_idx_kw overflow"
-            );
-            let outs = [
-                DeviceMutPtr::from_buf(&sc.d_dsa_out),
-                DeviceMutPtr::from_buf(&sc.d_dsa_qkv),
-                DeviceMutPtr::from_buf(&sc.d_idx_kw),
-                DeviceMutPtr::from_buf_offset(&sc.d_idx_kw, k_bytes),
-                DeviceMutPtr::from_buf(&sc.d_update_tmp),
-            ];
-            let dims = [f.q_dim, f.kv_dim, f.idx_dim, f.idx_heads, f.pad_rows];
-            let n_outs = if f.pad_rows > 0 { 5 } else { 4 };
-            forward_m8_packed_split(
-                &f.weight,
-                args.normed_attn,
-                &outs[..n_outs],
-                &dims[..n_outs],
-                args.num_tokens,
-                stream,
-            )?;
-            (
-                false,
-                sc.d_dsa_qkv.as_ptr(),
-                DevicePtr::from_buf_offset(&sc.d_dsa_qkv, (head_dim as usize) * 2).as_ptr(),
-                kv_dim,
-                true,
-            )
-        } else if args.num_tokens == 1 {
-            let total_qkv = local_q_dim + kv_dim;
-            gemm_fp16_nn(
-                sess,
-                args.normed_attn,
-                DevicePtr::from_buf(&args.dsa.wqkv),
-                DeviceMutPtr::from_buf(&sc.d_dsa_qkv),
-                1,
-                total_qkv,
-                h,
-                stream,
-            )?;
-            (
-                true,
-                DevicePtr::from_buf_offset(&sc.d_dsa_qkv, (local_q_dim as usize) * 2).as_ptr(),
-                DevicePtr::from_buf_offset(&sc.d_dsa_qkv, ((local_q_dim + head_dim) as usize) * 2)
-                    .as_ptr(),
-                total_qkv,
-                false,
-            )
-        } else {
-            gemm_fp16_nn(
-                sess,
-                args.normed_attn,
-                DevicePtr::from_buf(&args.dsa.wqkv),
-                DeviceMutPtr::from_buf(&sc.d_dsa_out),
-                args.num_tokens,
-                local_q_dim,
-                h,
-                stream,
-            )?;
-            gemm_fp16_nn(
-                sess,
-                args.normed_attn,
-                DevicePtr::from_buf_offset(
-                    &args.dsa.wqkv,
-                    (local_q_dim as usize) * (h as usize) * 2,
-                ),
-                DeviceMutPtr::from_buf(&sc.d_dsa_qkv),
-                args.num_tokens,
-                kv_dim,
-                h,
-                stream,
-            )?;
-            (
-                false,
-                sc.d_dsa_qkv.as_ptr(),
-                DevicePtr::from_buf_offset(&sc.d_dsa_qkv, (head_dim as usize) * 2).as_ptr(),
-                kv_dim,
-                false,
-            )
+        // 1. [wq, wkv, idx_wk, idx_wproj] in one launch for the few tokens of a decode step, else
+        //    unfused wqkv GEMMs (prefill).
+        let (x, m) = (args.normed_attn, args.num_tokens);
+        let plain = |w: DevicePtr, out: DeviceMutPtr, n: i32| {
+            gemm_fp16_nn(sess, x, w, out, m, n, h, stream)
         };
+        let total_qkv = local_q_dim + kv_dim;
+        let (idx_dim, idx_heads) = (sh.dsa_head_dim, sh.dsa_heads);
+        let (q_src_in_qkv, k_src_ptr, v_src_ptr, kv_stride, kw_ready) =
+            if decode_rows_fit(args.num_tokens, h) && decode_rows_stack(total_qkv) {
+                let k_bytes = num_tokens_u * (idx_dim as usize) * 2;
+                let w_bytes = num_tokens_u * (idx_heads as usize) * 2;
+                ensure!(
+                    k_bytes + w_bytes <= sc.d_idx_kw.len(),
+                    "Mistral5 DSA d_idx_kw overflow"
+                );
+                forward_decode_rows_split(
+                    args.normed_attn,
+                    &[
+                        (DevicePtr::from_buf(&args.dsa.wqkv), total_qkv),
+                        (
+                            DevicePtr::from_buf(&args.dsa.indexer.wk_weights_proj),
+                            idx_dim + idx_heads,
+                        ),
+                    ],
+                    h,
+                    &[
+                        (DeviceMutPtr::from_buf(&sc.d_dsa_out), local_q_dim),
+                        (DeviceMutPtr::from_buf(&sc.d_dsa_qkv), kv_dim),
+                        (DeviceMutPtr::from_buf(&sc.d_idx_kw), idx_dim),
+                        (
+                            DeviceMutPtr::from_buf_offset(&sc.d_idx_kw, k_bytes),
+                            idx_heads,
+                        ),
+                    ],
+                    0,
+                    None,
+                    args.num_tokens,
+                    stream,
+                )?;
+                (
+                    false,
+                    sc.d_dsa_qkv.as_ptr(),
+                    DevicePtr::from_buf_offset(&sc.d_dsa_qkv, (head_dim as usize) * 2).as_ptr(),
+                    kv_dim,
+                    true,
+                )
+            } else if args.num_tokens == 1 {
+                plain(
+                    DevicePtr::from_buf(&args.dsa.wqkv),
+                    DeviceMutPtr::from_buf(&sc.d_dsa_qkv),
+                    total_qkv,
+                )?;
+                (
+                    true,
+                    DevicePtr::from_buf_offset(&sc.d_dsa_qkv, (local_q_dim as usize) * 2).as_ptr(),
+                    DevicePtr::from_buf_offset(
+                        &sc.d_dsa_qkv,
+                        ((local_q_dim + head_dim) as usize) * 2,
+                    )
+                    .as_ptr(),
+                    total_qkv,
+                    false,
+                )
+            } else {
+                plain(
+                    DevicePtr::from_buf(&args.dsa.wqkv),
+                    DeviceMutPtr::from_buf(&sc.d_dsa_out),
+                    local_q_dim,
+                )?;
+                plain(
+                    DevicePtr::from_buf_offset(
+                        &args.dsa.wqkv,
+                        (local_q_dim as usize) * (h as usize) * 2,
+                    ),
+                    DeviceMutPtr::from_buf(&sc.d_dsa_qkv),
+                    kv_dim,
+                )?;
+                (
+                    false,
+                    sc.d_dsa_qkv.as_ptr(),
+                    DevicePtr::from_buf_offset(&sc.d_dsa_qkv, (head_dim as usize) * 2).as_ptr(),
+                    kv_dim,
+                    false,
+                )
+            };
 
         // 2. DCP-filtered MQA-1 KV cache write (FP16 / UE8M0 FP8 E4M3 / INT8).
         self.write_dsa_kv(args, k_src_ptr, v_src_ptr, kv_stride, stream)?;
@@ -229,9 +229,14 @@ impl Mistral5ExecView<'_> {
         )?;
 
         // 5. Row-sharded o_proj [H, local_q_dim] -> out_attn [T, H] + TP AllReduce.
-        if use_m8 && let Some(ref m8) = args.dsa.o_proj_m8 {
-            forward_m8_packed(m8, attn_out_src, args.out_attn, args.num_tokens, stream)?;
-        } else {
+        if !try_decode_rows(
+            &args.dsa.o_proj,
+            attn_out_src,
+            args.out_attn,
+            args.num_tokens,
+            None,
+            stream,
+        )? {
             args.dsa.o_proj.forward(
                 sess,
                 attn_out_src.as_ptr(),
@@ -445,17 +450,14 @@ impl Mistral5ExecView<'_> {
             eps: sh.dsa_norm_eps,
         };
         ops_mla::layernorm_fp16(&ln_desc, stream)?;
-        if (1..=M8_PACKED_MAX_TOKENS).contains(&args.num_tokens)
-            && let Some(ref m8) = idx.wq_b_m8
-        {
-            forward_m8_packed(
-                m8,
-                DevicePtr::from_buf(&sc.d_idx_q_in),
-                DeviceMutPtr::from_buf(&sc.d_idx_q),
-                args.num_tokens,
-                stream,
-            )?;
-        } else {
+        if !try_decode_rows(
+            &idx.wq_b,
+            DevicePtr::from_buf(&sc.d_idx_q_in),
+            DeviceMutPtr::from_buf(&sc.d_idx_q),
+            args.num_tokens,
+            None,
+            stream,
+        )? {
             idx.wq_b.forward(
                 sess,
                 sc.d_idx_q_in.as_ptr(),
@@ -468,7 +470,7 @@ impl Mistral5ExecView<'_> {
         }
 
         // 3b. Fused wk_weights_proj [idx_dim + idx_heads, H]: skipped when already produced by
-        //     fused 4/5-way M8-packed DSA projection (`kw_ready`).
+        //     fused decode projection (`kw_ready`).
         let k_bytes = num_tokens_u * (idx_dim as usize) * 2;
         let w_bytes = num_tokens_u * (idx_heads as usize) * 2;
         ensure!(

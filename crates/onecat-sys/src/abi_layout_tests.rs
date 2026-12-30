@@ -3203,6 +3203,96 @@ const EXPECTED_LAYOUT: &[(&str, Option<&str>, usize)] = &[
         offset_of!(ffi::OnecatGemmFp16M8PackedDesc, a1_row_stride),
     ),
     (
+        "OnecatGemmFp16RowsDesc",
+        None,
+        size_of::<ffi::OnecatGemmFp16RowsDesc>(),
+    ),
+    (
+        "OnecatGemmFp16RowsDesc",
+        Some("a"),
+        offset_of!(ffi::OnecatGemmFp16RowsDesc, a),
+    ),
+    (
+        "OnecatGemmFp16RowsDesc",
+        Some("a1"),
+        offset_of!(ffi::OnecatGemmFp16RowsDesc, a1),
+    ),
+    (
+        "OnecatGemmFp16RowsDesc",
+        Some("weights"),
+        offset_of!(ffi::OnecatGemmFp16RowsDesc, weights),
+    ),
+    (
+        "OnecatGemmFp16RowsDesc",
+        Some("weight1"),
+        offset_of!(ffi::OnecatGemmFp16RowsDesc, weight1),
+    ),
+    (
+        "OnecatGemmFp16RowsDesc",
+        Some("outputs"),
+        offset_of!(ffi::OnecatGemmFp16RowsDesc, outputs),
+    ),
+    (
+        "OnecatGemmFp16RowsDesc",
+        Some("weight_rows"),
+        offset_of!(ffi::OnecatGemmFp16RowsDesc, weight_rows),
+    ),
+    (
+        "OnecatGemmFp16RowsDesc",
+        Some("n_list"),
+        offset_of!(ffi::OnecatGemmFp16RowsDesc, n_list),
+    ),
+    (
+        "OnecatGemmFp16RowsDesc",
+        Some("num_outs"),
+        offset_of!(ffi::OnecatGemmFp16RowsDesc, num_outs),
+    ),
+    (
+        "OnecatGemmFp16RowsDesc",
+        Some("m"),
+        offset_of!(ffi::OnecatGemmFp16RowsDesc, m),
+    ),
+    (
+        "OnecatGemmFp16RowsDesc",
+        Some("k"),
+        offset_of!(ffi::OnecatGemmFp16RowsDesc, k),
+    ),
+    (
+        "OnecatGemmFp16RowsDesc",
+        Some("k0"),
+        offset_of!(ffi::OnecatGemmFp16RowsDesc, k0),
+    ),
+    (
+        "OnecatGemmFp16RowsDesc",
+        Some("split_a"),
+        offset_of!(ffi::OnecatGemmFp16RowsDesc, split_a),
+    ),
+    (
+        "OnecatGemmFp16RowsDesc",
+        Some("a_row_stride"),
+        offset_of!(ffi::OnecatGemmFp16RowsDesc, a_row_stride),
+    ),
+    (
+        "OnecatGemmFp16RowsDesc",
+        Some("a1_row_stride"),
+        offset_of!(ffi::OnecatGemmFp16RowsDesc, a1_row_stride),
+    ),
+    (
+        "OnecatGemmFp16RowsDesc",
+        Some("out_fp32"),
+        offset_of!(ffi::OnecatGemmFp16RowsDesc, out_fp32),
+    ),
+    (
+        "OnecatGemmFp16RowsDesc",
+        Some("shape"),
+        offset_of!(ffi::OnecatGemmFp16RowsDesc, shape),
+    ),
+    (
+        "OnecatGemmFp16RowsDesc",
+        Some("clamp_limit"),
+        offset_of!(ffi::OnecatGemmFp16RowsDesc, clamp_limit),
+    ),
+    (
         "OnecatNvfp4QkvzBaDesc",
         None,
         size_of::<ffi::OnecatNvfp4QkvzBaDesc>(),

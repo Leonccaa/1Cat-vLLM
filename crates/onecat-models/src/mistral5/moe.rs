@@ -19,12 +19,11 @@ use onecat_ops::{
 use crate::LinearWeight;
 use crate::blocks::require_comm;
 
-use super::layers::{all_reduce_fp16, gemm_fp16, gemm_fp16_beta, rms_norm_fp16};
-use super::m8_pack::{
-    M8_PACKED_MAX_TOKENS, forward_m8_packed, forward_m8_packed_beta_strided,
-    forward_m8_packed_dual_a, forward_m8_packed_fp32, forward_m8_packed_relu2,
-    forward_m8_packed_split_dual_a_relu2, forward_m8_packed_split_fp32_mask,
+use super::decode_rows::{
+    ActivatedRows, decode_rows_fit, decode_rows_stack, forward_decode_rows,
+    forward_decode_rows_split, try_decode_rows, try_decode_rows_sum,
 };
+use super::layers::{all_reduce_fp16, gemm_fp16, gemm_fp16_beta, rms_norm_fp16};
 use super::types::{Mistral5ExecView, Mistral5LatentMoEWeights, even_rows};
 
 /// Bytes for `d_moe_normed`: holds either `[max_tokens, latent]` FP16 or up to `64` tokens of
@@ -99,11 +98,11 @@ impl Mistral5ExecView<'_> {
             sc.d_workspace.len(),
         );
         let ws_raw = ws_ptr.as_mut_ptr();
-        let rep_cache = moe.down_rep_cache.get();
+        let down_rep = moe.down_rep_cache.get().map(DevicePtr::from_buf);
 
         // 1 & 2. Replicated Sigmoid + score-space bias Top-K router + latent down-projection.
-        //    For 1 <= M <= 32 with `down_gate_m8`, fuse [down_proj_rep (FP16), gate (FP32)] into
-        //    ONE 80-CTA Tile=16 HMMA884 launch (zero quantization, 1x shortcut_in read).
+        //    For 1 <= M <= 32, [down_proj_rep (FP16), gate (FP32), shared_w1 (Clamped-ReLU2)] go in
+        //    ONE launch (zero quantization, 1x shortcut_in read).
         let mut r_desc = OnecatMoeSigmoidTopkDesc {
             router_biases: moe.router_biases.as_typed_ptr::<f32>(),
             out_topk_ids: DeviceMutPtr::from_buf(&sc.d_topk_ids).as_typed_mut_ptr::<i32>(),
@@ -119,22 +118,39 @@ impl Mistral5ExecView<'_> {
         let fuse_router_plan = can_fuse_router_plan(num_tokens, sh.num_experts, sh.top_k);
         let mut router_fused_in_moe = false;
         let mut shared_w1_done = false;
-        let latent_in = if (1..=M8_PACKED_MAX_TOKENS).contains(&num_tokens)
-            && let Some(dgs) = rep_cache.and_then(|c| c.down_gate_shared_m8.as_ref())
+        let latent_in = if decode_rows_fit(num_tokens, h)
+            && let Some(rep) = down_rep
+            && let LinearWeight::Fp16 {
+                weight: shared_w1,
+                n: shared_w1_n,
+                k: shared_w1_k,
+            } = moe.shared_w1
+            && [shared_w1_n, shared_w1_k] == [sh.shared_inter_local, h]
+            && decode_rows_stack(sh.moe_latent_dim)
+            && decode_rows_stack(sh.num_experts)
         {
-            forward_m8_packed_split_dual_a_relu2(
-                dgs,
+            forward_decode_rows_split(
                 shortcut_in,
-                ffn_in,
-                sh.moe_latent_dim + sh.num_experts,
                 &[
-                    DeviceMutPtr::from_buf(&sc.d_latent_full),
-                    DeviceMutPtr::from_buf(&sc.d_router_logits),
-                    DeviceMutPtr::from_buf(&sc.d_ffn_inter),
+                    (rep, sh.moe_latent_dim),
+                    (moe.gate_weight, sh.num_experts),
+                    (shared_w1, sh.shared_inter_local),
                 ],
-                &[sh.moe_latent_dim, sh.num_experts, sh.shared_inter_local],
+                h,
+                &[
+                    (DeviceMutPtr::from_buf(&sc.d_latent_full), sh.moe_latent_dim),
+                    (DeviceMutPtr::from_buf(&sc.d_router_logits), sh.num_experts),
+                    (
+                        DeviceMutPtr::from_buf(&sc.d_ffn_inter),
+                        sh.shared_inter_local,
+                    ),
+                ],
                 0b010,
-                sh.moe_clamp_limit,
+                Some(ActivatedRows {
+                    a: ffn_in,
+                    first_row: sh.moe_latent_dim + sh.num_experts,
+                    clamp_limit: sh.moe_clamp_limit,
+                }),
                 num_tokens,
                 stream,
             )?;
@@ -146,36 +162,15 @@ impl Mistral5ExecView<'_> {
                 ops_norm::moe_sigmoid_bias_topk_fp32(&r_desc, stream)?;
             }
             DevicePtr::from_buf(&sc.d_latent_full)
-        } else if (1..=M8_PACKED_MAX_TOKENS).contains(&num_tokens)
-            && let Some(dg) = rep_cache.and_then(|c| c.down_gate_m8.as_ref())
-        {
-            forward_m8_packed_split_fp32_mask(
-                dg,
-                shortcut_in,
-                &[
-                    DeviceMutPtr::from_buf(&sc.d_latent_full),
-                    DeviceMutPtr::from_buf(&sc.d_router_logits),
-                ],
-                &[sh.moe_latent_dim, sh.num_experts],
-                0b10,
-                num_tokens,
-                stream,
-            )?;
-            if fuse_router_plan {
-                router_fused_in_moe = true;
-            } else {
-                r_desc.logits_fp32 = DevicePtr::from_buf(&sc.d_router_logits).as_typed_ptr::<f32>();
-                ops_norm::moe_sigmoid_bias_topk_fp32(&r_desc, stream)?;
-            }
-            DevicePtr::from_buf(&sc.d_latent_full)
         } else {
-            if (1..=M8_PACKED_MAX_TOKENS).contains(&num_tokens)
-                && let Some(ref m8) = moe.gate_m8
-            {
-                forward_m8_packed_fp32(
-                    m8,
+            if decode_rows_fit(num_tokens, h) {
+                forward_decode_rows_split(
                     shortcut_in,
-                    DeviceMutPtr::from_buf(&sc.d_router_logits),
+                    &[(moe.gate_weight, sh.num_experts)],
+                    h,
+                    &[(DeviceMutPtr::from_buf(&sc.d_router_logits), sh.num_experts)],
+                    1,
+                    None,
                     num_tokens,
                     stream,
                 )?;
@@ -208,22 +203,23 @@ impl Mistral5ExecView<'_> {
                 ops_norm::moe_sigmoid_bias_topk_fp32(&r_desc, stream)?;
             }
 
-            if (1..=M8_PACKED_MAX_TOKENS).contains(&num_tokens)
-                && let Some(m8) = rep_cache.and_then(|c| c.rep_m8.as_ref())
+            if decode_rows_fit(num_tokens, h)
+                && let Some(rep) = down_rep
             {
-                forward_m8_packed(
-                    m8,
+                forward_decode_rows(
                     shortcut_in,
+                    rep,
+                    [sh.moe_latent_dim, h],
                     DeviceMutPtr::from_buf(&sc.d_latent_full),
                     num_tokens,
                     stream,
                 )?;
                 DevicePtr::from_buf(&sc.d_latent_full)
-            } else if let Some(rep_buf) = rep_cache.map(|c| &c.rep) {
+            } else if let Some(rep) = down_rep {
                 gemm_fp16(
                     sess,
                     shortcut_in,
-                    DevicePtr::from_buf(rep_buf),
+                    rep,
                     DeviceMutPtr::from_buf(&sc.d_latent_full),
                     num_tokens,
                     sh.moe_latent_dim,
@@ -434,72 +430,60 @@ impl Mistral5ExecView<'_> {
             sh.shared_inter_local > 0,
             "Mistral5 shared_inter_local must be positive"
         );
-        if !shared_w1_done {
-            if (1..=M8_PACKED_MAX_TOKENS).contains(&num_tokens)
-                && let Some(ref m8) = moe.shared_w1_m8
-            {
-                forward_m8_packed_relu2(
-                    m8,
-                    ffn_in,
-                    DeviceMutPtr::from_buf(&sc.d_ffn_inter),
-                    num_tokens,
-                    sh.moe_clamp_limit,
-                    stream,
-                )?;
-            } else {
-                moe.shared_w1.forward(
-                    sess,
-                    ffn_in.as_ptr(),
-                    sc.d_ffn_inter.as_mut_ptr(),
-                    num_tokens,
-                    ws_raw,
-                    ws_b,
-                    stream,
-                )?;
-                ops_norm::clamped_relu2_fp16(
-                    DevicePtr::from_buf(&sc.d_ffn_inter),
-                    DeviceMutPtr::from_buf(&sc.d_ffn_inter),
-                    (num_tokens as i64) * (sh.shared_inter_local as i64),
-                    sh.moe_clamp_limit,
-                    stream,
-                )?;
-            }
-        }
-        if (1..=M8_PACKED_MAX_TOKENS).contains(&num_tokens)
-            && let Some(ref m8) = moe.shared_up_m8
-        {
-            let up_ptr = if tp == 1 {
-                DevicePtr::from_buf(moe_normed_buf)
-            } else {
-                DevicePtr::from_buf_offset(
-                    moe_normed_buf,
-                    sh.ctx.rank * (sh.moe_latent_local as usize) * 2,
-                )
-            };
-            let a1_stride = if tp == 1 { 0 } else { sh.moe_latent_dim };
-            forward_m8_packed_dual_a(
-                m8,
-                DevicePtr::from_buf(&sc.d_ffn_inter),
-                sh.shared_inter_local,
-                up_ptr,
-                sh.moe_latent_local,
-                a1_stride,
-                out_buf,
+        if !shared_w1_done
+            && !try_decode_rows(
+                &moe.shared_w1,
+                ffn_in,
+                DeviceMutPtr::from_buf(&sc.d_ffn_inter),
                 num_tokens,
+                Some(sh.moe_clamp_limit),
+                stream,
+            )?
+        {
+            moe.shared_w1.forward(
+                sess,
+                ffn_in.as_ptr(),
+                sc.d_ffn_inter.as_mut_ptr(),
+                num_tokens,
+                ws_raw,
+                ws_b,
                 stream,
             )?;
+            ops_norm::clamped_relu2_fp16(
+                DevicePtr::from_buf(&sc.d_ffn_inter),
+                DeviceMutPtr::from_buf(&sc.d_ffn_inter),
+                (num_tokens as i64) * (sh.shared_inter_local as i64),
+                sh.moe_clamp_limit,
+                stream,
+            )?;
+        }
+        let (up_ptr, up_stride) = if tp == 1 {
+            (DevicePtr::from_buf(moe_normed_buf), 0)
         } else {
-            if (1..=M8_PACKED_MAX_TOKENS).contains(&num_tokens)
-                && let Some(ref m8) = moe.shared_w2_m8
-            {
-                forward_m8_packed(
-                    m8,
-                    DevicePtr::from_buf(&sc.d_ffn_inter),
-                    out_buf,
-                    num_tokens,
-                    stream,
-                )?;
-            } else {
+            let offset = sh.ctx.rank * (sh.moe_latent_local as usize) * 2;
+            (
+                DevicePtr::from_buf_offset(moe_normed_buf, offset),
+                sh.moe_latent_dim,
+            )
+        };
+        if !try_decode_rows_sum(
+            &moe.shared_w2,
+            DevicePtr::from_buf(&sc.d_ffn_inter),
+            &moe.up_proj,
+            up_ptr,
+            up_stride,
+            out_buf,
+            num_tokens,
+            stream,
+        )? {
+            if !try_decode_rows(
+                &moe.shared_w2,
+                DevicePtr::from_buf(&sc.d_ffn_inter),
+                out_buf,
+                num_tokens,
+                None,
+                stream,
+            )? {
                 moe.shared_w2.forward(
                     sess,
                     sc.d_ffn_inter.as_ptr(),
@@ -511,65 +495,43 @@ impl Mistral5ExecView<'_> {
                 )?;
             }
 
-            if (1..=M8_PACKED_MAX_TOKENS).contains(&num_tokens)
-                && let Some(ref m8) = moe.up_proj_m8
-            {
-                let up_ptr = if tp == 1 {
-                    DevicePtr::from_buf(moe_normed_buf)
-                } else {
-                    DevicePtr::from_buf_offset(
-                        moe_normed_buf,
-                        sh.ctx.rank * (sh.moe_latent_local as usize) * 2,
-                    )
+            let up_in = if tp == 1 || num_tokens_u == 1 {
+                up_ptr
+            } else {
+                let cp = OnecatSliceCopyDesc {
+                    src: moe_normed_buf.as_ptr(),
+                    dst: sc.d_latent_local.as_mut_ptr(),
+                    num_rows: num_tokens,
+                    copy_cols: sh.moe_latent_local,
+                    src_stride: sh.moe_latent_dim,
+                    src_col_off: (sh.ctx.rank as i32) * sh.moe_latent_local,
+                    dst_stride: sh.moe_latent_local,
+                    dst_col_off: 0,
                 };
-                let a_stride = if tp == 1 { 0 } else { sh.moe_latent_dim };
-                forward_m8_packed_beta_strided(
-                    m8, up_ptr, out_buf, num_tokens, 1.0, a_stride, stream,
+                ops_tensor::tensor_slice_copy_fp16(&cp, stream)?;
+                DevicePtr::from_buf(&sc.d_latent_local)
+            };
+            if let LinearWeight::Fp16 { weight, n, k } = moe.up_proj {
+                gemm_fp16_beta(
+                    sess, up_in, weight, out_buf, num_tokens, n, k, 1.0, false, stream,
                 )?;
             } else {
-                let up_in = if tp == 1 {
-                    DevicePtr::from_buf(moe_normed_buf)
-                } else if num_tokens_u == 1 {
-                    DevicePtr::from_buf_offset(
-                        moe_normed_buf,
-                        sh.ctx.rank * (sh.moe_latent_local as usize) * 2,
-                    )
-                } else {
-                    let cp = OnecatSliceCopyDesc {
-                        src: moe_normed_buf.as_ptr(),
-                        dst: sc.d_latent_local.as_mut_ptr(),
-                        num_rows: num_tokens,
-                        copy_cols: sh.moe_latent_local,
-                        src_stride: sh.moe_latent_dim,
-                        src_col_off: (sh.ctx.rank as i32) * sh.moe_latent_local,
-                        dst_stride: sh.moe_latent_local,
-                        dst_col_off: 0,
-                    };
-                    ops_tensor::tensor_slice_copy_fp16(&cp, stream)?;
-                    DevicePtr::from_buf(&sc.d_latent_local)
-                };
-                if let LinearWeight::Fp16 { weight, n, k } = moe.up_proj {
-                    gemm_fp16_beta(
-                        sess, up_in, weight, out_buf, num_tokens, n, k, 1.0, false, stream,
-                    )?;
-                } else {
-                    moe.up_proj.forward(
-                        sess,
-                        up_in.as_ptr(),
-                        sc.d_update_tmp.as_mut_ptr(),
-                        num_tokens,
-                        ws_raw,
-                        ws_b,
-                        stream,
-                    )?;
-                    ops_norm::add_fp16(
-                        out_buf.as_const(),
-                        DevicePtr::from_buf(&sc.d_update_tmp),
-                        out_buf,
-                        (num_tokens as i64) * (h as i64),
-                        stream,
-                    )?;
-                }
+                moe.up_proj.forward(
+                    sess,
+                    up_in.as_ptr(),
+                    sc.d_update_tmp.as_mut_ptr(),
+                    num_tokens,
+                    ws_raw,
+                    ws_b,
+                    stream,
+                )?;
+                ops_norm::add_fp16(
+                    out_buf.as_const(),
+                    DevicePtr::from_buf(&sc.d_update_tmp),
+                    out_buf,
+                    (num_tokens as i64) * (h as i64),
+                    stream,
+                )?;
             }
         }
         if !defer_output_ar {

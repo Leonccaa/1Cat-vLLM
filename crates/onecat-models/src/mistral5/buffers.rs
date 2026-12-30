@@ -627,14 +627,13 @@ pub(super) fn alloc_mistral5_runtime(
     );
     let min_kv_b = (plan.max_context.div_ceil(block_size).div_ceil(dcp_size) + 1)
         .saturating_mul(blk_b.bytes_per_phys_block);
-    // Reserve deferred `warmup_comm` allocations (`down_rep`, static M8, QPN8/QPN4) BEFORE both
+    // Reserve deferred `warmup_comm` allocations (`down_rep`, QPN8/QPN4) BEFORE both
     // GDP prefix-slot sizing AND DSA KV sizing so neither steals warmup headroom.
     let pre_kv_free = device_free_vram(sess.device_id())? as usize;
     let warmup_res = compute_warmup_vram_reserve(
         weights,
         model_cfg,
         tp_size,
-        rank,
         has_mtp,
         lm_head.is_active(),
         pre_kv_free,

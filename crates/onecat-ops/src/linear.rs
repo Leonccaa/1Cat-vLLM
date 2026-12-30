@@ -8,10 +8,11 @@ use anyhow::{Result, bail};
 use onecat_sys::ffi::{
     OnecatDequantNvfp4Desc, OnecatDequantWna16Desc, OnecatGemmFp8Desc, OnecatGemmFp16Desc,
     OnecatGemmFp16HeadBatchedDesc, OnecatGemmFp16HmmaDesc, OnecatGemmFp16M8PackedDesc,
-    OnecatGemmFp16MultiDesc, OnecatGemmFp16StackDesc, OnecatGemmFp16StridedBatchedDesc,
-    OnecatGemmGgufDesc, OnecatGemmInt8Qpn8Desc, OnecatGemmNvfp4Desc, OnecatGemmWna16Desc,
-    OnecatGgmlType, OnecatNvfp4DirectPushDesc, OnecatNvfp4QkvzBaDesc, OnecatNvfp4Qpn2ExDesc,
-    OnecatNvfp4Qpn2Split4Desc, OnecatStatus, OnecatStream,
+    OnecatGemmFp16MultiDesc, OnecatGemmFp16RowsDesc, OnecatGemmFp16StackDesc,
+    OnecatGemmFp16StridedBatchedDesc, OnecatGemmGgufDesc, OnecatGemmInt8Qpn8Desc,
+    OnecatGemmNvfp4Desc, OnecatGemmWna16Desc, OnecatGgmlType, OnecatNvfp4DirectPushDesc,
+    OnecatNvfp4QkvzBaDesc, OnecatNvfp4Qpn2ExDesc, OnecatNvfp4Qpn2Split4Desc, OnecatStatus,
+    OnecatStream,
 };
 use onecat_sys::{Comm, Session, check, ffi};
 
@@ -596,6 +597,24 @@ pub fn fp16_pack_m8_concat(
 #[inline]
 pub fn gemm_fp16_m8_packed(desc: &OnecatGemmFp16M8PackedDesc, stream: OnecatStream) -> Result<()> {
     check(unsafe { ffi::onecat_gemm_fp16_m8_packed(desc, stream) })?;
+    Ok(())
+}
+
+/// Whether the loaded backend has the kernel of [`gemm_fp16_rows`] (written for SM70). A product of no
+/// rows is done at once where it is there; the other backends refuse whatever they are asked.
+pub fn has_gemm_fp16_rows() -> bool {
+    static HAS: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *HAS.get_or_init(|| {
+        let nothing = OnecatGemmFp16RowsDesc::default();
+        let status = unsafe { ffi::onecat_gemm_fp16_rows(&nothing, OnecatStream::null()) };
+        status == OnecatStatus::ONECAT_OK
+    })
+}
+
+/// Exact FP16 GEMM for 1 to 32 tokens over row-major weights (no packed copy).
+#[inline]
+pub fn gemm_fp16_rows(desc: &OnecatGemmFp16RowsDesc, stream: OnecatStream) -> Result<()> {
+    check(unsafe { ffi::onecat_gemm_fp16_rows(desc, stream) })?;
     Ok(())
 }
 

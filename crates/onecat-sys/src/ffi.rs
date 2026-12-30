@@ -967,6 +967,52 @@ impl Default for OnecatGemmFp16M8PackedDesc {
 
 #[repr(C)]
 #[derive(Debug, Copy, Clone)]
+pub struct OnecatGemmFp16RowsDesc {
+    pub a: *const c_void,
+    pub a1: *const c_void,
+    pub weights: [*const c_void; 3],
+    pub weight1: *const c_void,
+    pub outputs: [*mut c_void; 5],
+    pub weight_rows: [i32; 3],
+    pub n_list: [i32; 5],
+    pub num_outs: i32,
+    pub m: i32,
+    pub k: i32,
+    pub k0: i32,
+    pub split_a: i32,
+    pub a_row_stride: i32,
+    pub a1_row_stride: i32,
+    pub out_fp32: i32,
+    pub shape: i32,
+    pub clamp_limit: f32,
+}
+
+impl Default for OnecatGemmFp16RowsDesc {
+    fn default() -> Self {
+        Self {
+            a: std::ptr::null(),
+            a1: std::ptr::null(),
+            weights: [std::ptr::null(); 3],
+            weight1: std::ptr::null(),
+            outputs: [std::ptr::null_mut(); 5],
+            weight_rows: [0; 3],
+            n_list: [0; 5],
+            num_outs: 0,
+            m: 0,
+            k: 0,
+            k0: 0,
+            split_a: 0,
+            a_row_stride: 0,
+            a1_row_stride: 0,
+            out_fp32: 0,
+            shape: -1,
+            clamp_limit: 0.0,
+        }
+    }
+}
+
+#[repr(C)]
+#[derive(Debug, Copy, Clone)]
 pub struct OnecatNvfp4QkvzBaDesc {
     pub a_fp16: *const c_void,
     pub qkvz_codes: *const c_void,
@@ -7094,6 +7140,10 @@ crate::onecat_ffi_dispatch! {
     ) -> OnecatStatus;
     pub fn onecat_gemm_fp16_m8_packed_split(
         desc: *const OnecatGemmFp16M8PackedDesc,
+        stream: OnecatStream,
+    ) -> OnecatStatus;
+    pub fn onecat_gemm_fp16_rows(
+        desc: *const OnecatGemmFp16RowsDesc,
         stream: OnecatStream,
     ) -> OnecatStatus;
     pub fn onecat_nvfp4_gemm_qkvz_ba_m8(

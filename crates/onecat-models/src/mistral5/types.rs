@@ -18,8 +18,6 @@ use crate::blocks::{
 use crate::blocks::{SplitSave, SplitSavePlan};
 use crate::{DraftTopKDist, LinearWeight};
 
-use super::m8_pack::{PackedDsaFusedM8, PackedFp16M8};
-
 /// Resolved decoder-block topology pairing each mixer (`M`=GDP, `*`=DSA) with its optional
 /// following FFN (`-`=Dense at `i+1`, `E`=Shortcut LatentMoE folded into checkpoint `layers.{i}`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -98,17 +96,13 @@ pub(super) struct WideResLogits {
 /// GPU weight slice borrowed from `WeightArena`, or owned when fused at load.
 pub(super) struct WeightSlice {
     ptr: DevicePtr,
-    len: usize,
     _owned: Option<DeviceBuffer>,
 }
 
 impl WeightSlice {
     pub(super) fn from_buf(buf: DeviceBuffer) -> Self {
-        let ptr = DevicePtr::from_buf(&buf);
-        let len = buf.len();
         Self {
-            ptr,
-            len,
+            ptr: DevicePtr::from_buf(&buf),
             _owned: Some(buf),
         }
     }
@@ -145,14 +139,8 @@ impl WeightSlice {
         }
         Ok(Self {
             ptr: DevicePtr::from_raw(raw_ptr),
-            len: need,
             _owned: None,
         })
-    }
-
-    #[inline]
-    pub(super) fn len(&self) -> usize {
-        self.len
     }
 
     #[inline]
@@ -165,8 +153,6 @@ impl WeightSlice {
 pub(super) struct Mistral5GdpWeights {
     /// Fused `[q_dim + k_dim + v_dim + out_dim + decay + beta, hidden_size]` FP16 projection.
     pub(super) wqkv_gate: WeightSlice,
-    /// Optional exact-FP16 M8-packed `wqkv_gate` for `1 <= M <= 32` decode/verify.
-    pub(super) wqkv_gate_m8: Option<PackedFp16M8>,
     /// Fused `[conv_dim_local, conv_kernel]` FP16 causal conv1d filter.
     pub(super) conv1d_weight: DeviceBuffer,
     /// Optional `[conv_dim_local]` FP16 conv1d bias (null if absent).
@@ -179,8 +165,6 @@ pub(super) struct Mistral5GdpWeights {
     pub(super) o_norm: DevicePtr,
     /// `[hidden_size, local_out_dim]` row-sharded output projection.
     pub(super) o_proj: LinearWeight,
-    /// Optional exact-FP16 M8-packed `o_proj` for `1 <= M <= 32` decode/verify.
-    pub(super) o_proj_m8: Option<PackedFp16M8>,
 }
 
 /// GPU-resident weights for one 4-head NoPE DSA lightning indexer (replicated across TP/DCP).
@@ -188,7 +172,6 @@ pub(super) struct Mistral5DsaIndexerWeights {
     pub(super) q_input_norm_w: DevicePtr,
     pub(super) q_input_norm_b: DevicePtr,
     pub(super) wq_b: LinearWeight,
-    pub(super) wq_b_m8: Option<PackedFp16M8>,
     /// Fused `[idx_head_dim + idx_heads, hidden_size]` FP16 `[wk; weights_proj]`.
     pub(super) wk_weights_proj: DeviceBuffer,
     pub(super) k_norm_w: DevicePtr,
@@ -199,11 +182,8 @@ pub(super) struct Mistral5DsaIndexerWeights {
 pub(super) struct Mistral5DsaWeights {
     /// Fused `[local_q_heads * head_dim + 2 * head_dim, hidden_size]` FP16 `[wq; wk; wv]`.
     pub(super) wqkv: DeviceBuffer,
-    /// Optional 4-way exact-FP16 M8-packed `[wq, wkv, idx_wk, idx_wproj]` split projection (`M<=32`).
-    pub(super) wqkv_idx_m8: Option<PackedDsaFusedM8>,
     /// `[hidden_size, local_q_heads * head_dim]` row-sharded output projection.
     pub(super) o_proj: LinearWeight,
-    pub(super) o_proj_m8: Option<PackedFp16M8>,
     pub(super) indexer: Mistral5DsaIndexerWeights,
 }
 
@@ -214,19 +194,7 @@ pub(super) enum Mistral5MixerWeights {
 
 pub(super) struct Mistral5DenseFfnWeights {
     pub(super) w1: LinearWeight,
-    pub(super) w1_m8: Option<PackedFp16M8>,
     pub(super) w2: LinearWeight,
-    pub(super) w2_m8: Option<PackedFp16M8>,
-}
-
-/// TP-replicated `down_proj` FP16 weight + exact-FP16 M8-packed copies initialized once in
-/// `warmup_comm` (lock-free atomic read on every MoE decode/verify step).
-pub(super) struct DownProjRepCache {
-    pub(super) rep: DeviceBuffer,
-    pub(super) rep_m8: Option<PackedFp16M8>,
-    pub(super) down_gate_m8: Option<PackedFp16M8>,
-    /// Optional 3-way N-split dual-A `[down_proj_rep, gate (FP32), shared_w1 (ClampedRelu2)]` M8.
-    pub(super) down_gate_shared_m8: Option<PackedFp16M8>,
 }
 
 /// GPU-resident weights for one Shortcut LatentMoE (512E MXFP4/NVFP4 + Clamped-ReLU2 shared expert).
@@ -237,27 +205,19 @@ pub(super) struct Mistral5LatentMoEWeights {
     pub(super) shortcut_norm: DevicePtr,
     /// `[num_experts, hidden_size]` FP16 replicated router gate weight.
     pub(super) gate_weight: DevicePtr,
-    /// Optional exact-FP16 M8-packed `gate_weight` (`out_fp32`) for `1 <= M <= 32`.
-    pub(super) gate_m8: Option<PackedFp16M8>,
     /// Optional `[num_experts]` FP32 load-balancing router biases (score space).
     pub(super) router_biases: DevicePtr,
     /// `[latent_local, hidden_size]` column-sharded down-projection.
     pub(super) down_proj: LinearWeight,
-    /// TP-replicated `down_proj` + fused `[down_proj_rep (FP16), gate (FP32)]` M8 cache populated
-    /// once during `warmup_comm` before any concurrent Mini-PD Prefill Lane execution.
-    pub(super) down_rep_cache: OnceLock<DownProjRepCache>,
+    /// TP-replicated `down_proj`, gathered once during `warmup_comm` before any concurrent Mini-PD
+    /// Prefill Lane execution.
+    pub(super) down_rep_cache: OnceLock<DeviceBuffer>,
     /// `[latent_dim]` FP16 replicated latent RMSNorm weight.
     pub(super) routed_norm: DevicePtr,
     /// `[hidden_size, latent_local]` row-sharded up-projection (fused with `shared_w2` AllReduce).
     pub(super) up_proj: LinearWeight,
-    /// Optional exact-FP16 M8-packed `up_proj` (`beta=1.0`, strided A) for `1 <= M <= 32`.
-    pub(super) up_proj_m8: Option<PackedFp16M8>,
     pub(super) shared_w1: LinearWeight,
-    pub(super) shared_w1_m8: Option<PackedFp16M8>,
     pub(super) shared_w2: LinearWeight,
-    pub(super) shared_w2_m8: Option<PackedFp16M8>,
-    /// Optional K-concatenated `[shared_w2, up_proj, zero_pad]` M8 weight for single-launch `1<=M<=32`.
-    pub(super) shared_up_m8: Option<PackedFp16M8>,
     /// QPN-prepacked routed expert matrices (`scale_mode`: 0=MXFP4, 1=NVFP4).
     pub(super) w1_qcodes: DevicePtr,
     pub(super) w1_qscales: DevicePtr,
@@ -292,7 +252,6 @@ pub(super) struct Mistral5MtpWeights {
     pub(super) norm_h: DevicePtr,
     pub(super) norm: DevicePtr,
     pub(super) eh_proj: LinearWeight,
-    pub(super) eh_proj_m8: Option<PackedFp16M8>,
     pub(super) attn_norm: DevicePtr,
     pub(super) dsa: Mistral5DsaWeights,
     pub(super) ffn_norm: DevicePtr,
@@ -306,7 +265,6 @@ pub(super) struct Mistral5Weights {
     pub(super) wide_readout_logit: DevicePtr,
     pub(super) final_norm: DevicePtr,
     pub(super) lm_head_weight: LmHeadWeight,
-    pub(super) lm_head_m8: Option<PackedFp16M8>,
     pub(super) lm_head_sharded: bool,
     pub(super) vocab_local: i32,
     pub(super) vocab_offset: i32,
@@ -659,55 +617,6 @@ impl Mistral5Shared {
             moe_latent_local: self.moe_latent_local.max(1) as usize,
             moe_inter_local: self.moe_inter_local.max(1) as usize,
             ffn_inter_local: self.dense_inter_local.max(self.shared_inter_local).max(1) as usize,
-        }
-    }
-}
-
-/// Projection dimensions for estimating & packing static exact-FP16 M8 weights.
-#[derive(Debug, Clone, Copy)]
-pub(super) struct StaticM8Dims {
-    pub(super) tp: usize,
-    pub(super) rank: usize,
-    pub(super) hidden: i32,
-    pub(super) dsa_q_dim: i32,
-    pub(super) dsa_kv_dim: i32,
-    pub(super) idx_dim: i32,
-    pub(super) idx_heads: i32,
-    pub(super) num_experts: i32,
-    pub(super) latent_dim: i32,
-    pub(super) shared_loc: i32,
-}
-
-impl StaticM8Dims {
-    pub(super) fn from_model_cfg(cfg: &ModelConfig, tp_size: usize, rank: usize) -> Self {
-        let tp = tp_size.max(1);
-        let head_dim = cfg.head_dim.max(1) as i32;
-        Self {
-            tp,
-            rank,
-            hidden: cfg.hidden_size.max(1) as i32,
-            dsa_q_dim: ((cfg.num_attention_heads / tp).max(1) as i32) * head_dim,
-            dsa_kv_dim: 2 * head_dim,
-            idx_dim: cfg.dsa_head_dim.max(64) as i32,
-            idx_heads: cfg.dsa_num_heads.max(1) as i32,
-            num_experts: cfg.num_experts.max(1) as i32,
-            latent_dim: cfg.moe_latent_dim.max(1) as i32,
-            shared_loc: (cfg.shared_expert_intermediate_size / tp).max(1) as i32,
-        }
-    }
-
-    pub(super) fn from_shared(sh: &Mistral5Shared) -> Self {
-        Self {
-            tp: sh.ctx.tp_size.max(1),
-            rank: sh.ctx.rank,
-            hidden: sh.ctx.hidden_size.max(1),
-            dsa_q_dim: sh.local_q_heads.max(1) * sh.head_dim.max(1),
-            dsa_kv_dim: 2 * sh.head_dim.max(1),
-            idx_dim: sh.dsa_head_dim.max(64),
-            idx_heads: sh.dsa_heads.max(1),
-            num_experts: sh.num_experts.max(1),
-            latent_dim: sh.moe_latent_dim.max(1),
-            shared_loc: sh.shared_inter_local.max(1),
         }
     }
 }
