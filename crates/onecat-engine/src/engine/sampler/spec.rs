@@ -11,18 +11,17 @@ use std::sync::{Arc, Mutex};
 use anyhow::{Result, bail};
 use onecat_models::DraftTopKDist;
 use onecat_ops::comm as ops_comm;
-use onecat_ops::mem as ops_mem;
 use onecat_ops::spec::{self as ops_spec, OnecatTpMergeSampleDesc};
-use onecat_ops::tensor as ops_tensor;
 use onecat_ops::{
-    Comm, DeviceBuffer, DeviceMutPtr, DevicePtr, OnecatDtype, OnecatSampleDesc,
-    OnecatSliceCopyDesc, OnecatStream, Session, stream_sync,
+    Comm, DeviceBuffer, DeviceMutPtr, DevicePtr, OnecatDtype, OnecatSampleDesc, OnecatStream,
+    Session, stream_sync,
 };
 
 use crate::request::{MAX_TOP_LOGPROBS, SamplingParams, TokenLogprobInfo, TokenMaskProvider};
 use crate::scheduler::PenaltyHistoryCsr;
 
-use super::leviathan::eval_leviathan_batch;
+use super::leviathan::{Verdict, eval_leviathan_batch};
+use super::whole_rows::{WholeRows, runs_of, transpose_gathered_shards_fp16};
 use super::{
     Rank0HostBufs, SEED_STEP_MIX, SPARSE_TOPK_K, SamplerBuffers, apply_penalties_bias_and_mask,
     shard_vocab_range, try_gather_shortlist, validate_seeds,
@@ -45,6 +44,10 @@ pub(crate) fn full_vocab_chunks(
 pub(in crate::engine) type SpecRejectionOutput =
     (Vec<i32>, Vec<i32>, Option<Vec<Option<TokenLogprobInfo>>>);
 
+/// A round's verdict, and whether every rank reached it: they do for a stochastic draft (same gathered
+/// shortlist and rows, same seeds) unless a request can't use lists at all.
+pub(in crate::engine) type SpecVerdict = (SpecRejectionOutput, bool);
+
 #[allow(clippy::too_many_arguments)]
 pub(in crate::engine) fn execute_sparse_spec_rejection(
     sess: &Session,
@@ -63,7 +66,7 @@ pub(in crate::engine) fn execute_sparse_spec_rejection(
     vocab_size: i32,
     seq_seeds: &[u64],
     stream: OnecatStream,
-) -> Result<SpecRejectionOutput> {
+) -> Result<SpecVerdict> {
     execute_sparse_spec_rejection_masked(
         sess,
         rank,
@@ -105,11 +108,11 @@ pub(in crate::engine) fn execute_sparse_spec_rejection_masked(
     vocab_size: i32,
     seq_seeds: &[u64],
     stream: OnecatStream,
-) -> Result<SpecRejectionOutput> {
+) -> Result<SpecVerdict> {
     validate_seeds(sampling, seq_seeds, num_seqs as usize)?;
     let total_rows = (num_seqs as usize) * (verify_k as usize);
     if total_rows == 0 {
-        return Ok((Vec::new(), Vec::new(), None));
+        return Ok(((Vec::new(), Vec::new(), None), false));
     }
     if total_rows > sb.max_rows || (num_seqs as usize) > sb.max_batch {
         bail!(
@@ -221,99 +224,57 @@ pub(in crate::engine) fn execute_sparse_spec_rejection_masked(
 
     let dt = OnecatDtype::ONECAT_DTYPE_FP16;
     if let Some(q_dist) = draft_dist {
-        let mut uncovered_f16: HashMap<usize, Vec<u16>> = HashMap::new();
-        for (row_start, chunk_rows) in full_vocab_chunks(&full_rows, chunk_rows_cap) {
-            let chunk_logits_ptr =
-                if let Some(full_buf) = full_logits_guard.as_deref().and_then(|opt| opt.as_ref()) {
-                    let c = comm.ok_or_else(|| anyhow::anyhow!("TP > 1 requires Comm"))?;
-                    if chunk_rows == 1 {
-                        let src = DevicePtr::from_raw(logits_ptr).byte_add(row_start * local_v * 2);
-                        ops_comm::all_gather(
-                            c,
-                            src,
-                            DeviceMutPtr::from_buf(full_buf),
-                            local_v,
-                            dt,
-                            stream,
-                        )?;
-                        full_buf.as_ptr()
-                    } else if batch_gather_ok {
-                        let src = DevicePtr::from_raw(logits_ptr).byte_add(row_start * local_v * 2);
-                        ops_comm::all_gather(
-                            c,
-                            src,
-                            DeviceMutPtr::from_buf(full_buf),
-                            chunk_rows * local_v,
-                            dt,
-                            stream,
-                        )?;
-                        if rank == 0 {
-                            transpose_gathered_shards_fp16(
-                                full_buf,
-                                transpose_dst_off,
-                                world_size,
-                                chunk_rows,
-                                local_v,
-                                full_v,
-                                stream,
-                            )?;
-                            DevicePtr::from_buf_offset(full_buf, transpose_dst_off).as_ptr()
-                        } else {
-                            full_buf.as_ptr()
-                        }
-                    } else {
-                        for r in 0..chunk_rows {
-                            let src = DevicePtr::from_raw(logits_ptr)
-                                .byte_add((row_start + r) * local_v * 2);
-                            let dst = DeviceMutPtr::from_buf_offset(full_buf, r * full_v * 2);
-                            ops_comm::all_gather(c, src, dst, local_v, dt, stream)?;
-                        }
-                        full_buf.as_ptr()
-                    }
-                } else {
-                    DevicePtr::from_raw(logits_ptr)
-                        .byte_add(row_start * full_v * 2)
-                        .as_ptr()
-                };
-            if rank == 0 {
-                let mut host_chunk = vec![0u16; chunk_rows * full_v];
-                ops_mem::memcpy_d2h_slice_async(
-                    &mut host_chunk,
-                    DevicePtr::from_raw(chunk_logits_ptr),
-                    stream,
-                )?;
-                stream_sync(stream)?;
-                for r in 0..chunk_rows {
-                    uncovered_f16.insert(
-                        row_start + r,
-                        host_chunk[r * full_v..(r + 1) * full_v].to_vec(),
-                    );
+        // A rank that has the lists of all shards draws the verdict itself, and what it reads of a row
+        // that they leave open: that row's logits, once the draw comes to it. Without lists every row
+        // is read whole, by rank 0 alone.
+        let on_every_rank = host_packed_len > 0 && (sharded || world_size == 1);
+        let reads = rank == 0 || on_every_rank;
+        let rows = WholeRows {
+            comm,
+            logits: DevicePtr::from_raw(logits_ptr),
+            gathered: full_logits_guard.as_deref().and_then(|opt| opt.as_ref()),
+            shards: world_size,
+            words: (local_v, full_v),
+            most: chunk_rows_cap,
+            stream,
+        };
+        let mut whole = HashMap::new();
+        let mut wanted = match host_packed_len {
+            0 => full_rows.clone(),
+            _ => Vec::new(),
+        };
+        loop {
+            rows.read(&wanted, reads, &mut whole)?;
+            if !reads {
+                return Ok(((Vec::new(), Vec::new(), None), false));
+            }
+            let h_sl = sb
+                .h_shortlist
+                .lock()
+                .map_err(|_| anyhow::anyhow!("SamplerBuffers h_shortlist lock poisoned"))?;
+            let verdict = eval_leviathan_batch(
+                &h_sl.gathered_packed[..host_packed_len],
+                &whole,
+                &full_rows,
+                q_dist,
+                draft_tokens,
+                sampling,
+                seq_seeds,
+                if sharded { world_size } else { 1 },
+                n_seqs,
+                vk,
+                want_logprobs && rank == 0,
+                max_top_lp,
+            );
+            match verdict {
+                Verdict::Drawn(tokens) => return Ok((tokens, on_every_rank)),
+                Verdict::Needs(rows) if rows.iter().any(|row| whole.contains_key(row)) => {
+                    bail!("spec rejection: rows {rows:?} were read and are still open")
                 }
+                Verdict::Needs(rows) => wanted = runs_of(&rows),
             }
         }
-        if rank != 0 {
-            return Ok((Vec::new(), Vec::new(), None));
-        }
-        let h_sl = sb
-            .h_shortlist
-            .lock()
-            .map_err(|_| anyhow::anyhow!("SamplerBuffers h_shortlist lock poisoned"))?;
-        return eval_leviathan_batch(
-            &h_sl.gathered_packed[..host_packed_len],
-            &uncovered_f16,
-            &full_rows,
-            q_dist,
-            draft_tokens,
-            sampling,
-            seq_seeds,
-            if sharded { world_size } else { 1 },
-            n_seqs,
-            vk,
-            want_logprobs,
-            max_top_lp,
-        );
     }
-
     if let (Some(gathered_ptr), Some(b0)) = (packed, &r0_bufs) {
         // The standard sparse sampler also returns the requested logprobs.
         // Avoid a second merge and an independent draw for the same row.
@@ -476,41 +437,14 @@ pub(in crate::engine) fn execute_sparse_spec_rejection_masked(
                 max_top_lp,
             )
         });
-        Ok((counts, accepted_tokens, logprobs))
+        Ok(((counts, accepted_tokens, logprobs), false))
     } else {
         // Non-zero TP ranks do not read back sampled tokens onto CPU. Subsequent GPU work
         // executes FIFO on the same stream, shortlist host staging is double-buffered, and
         // rank 0's `all_gather` + `stream_sync` causally drains every peer collective before
         // the coordinator dispatches the next round.
-        Ok((Vec::new(), Vec::new(), None))
+        Ok(((Vec::new(), Vec::new(), None), false))
     }
-}
-
-fn transpose_gathered_shards_fp16(
-    full_buf: &DeviceBuffer,
-    dst_byte_off: usize,
-    world_size: usize,
-    chunk_rows: usize,
-    local_v: usize,
-    full_v: usize,
-    stream: OnecatStream,
-) -> Result<()> {
-    let shard_bytes = chunk_rows * local_v * 2;
-    let dst = DeviceMutPtr::from_buf_offset(full_buf, dst_byte_off).as_mut_ptr();
-    for r in 0..world_size {
-        let desc = OnecatSliceCopyDesc {
-            src: DevicePtr::from_buf_offset(full_buf, r * shard_bytes).as_ptr(),
-            dst,
-            num_rows: chunk_rows as i32,
-            copy_cols: local_v as i32,
-            src_stride: local_v as i32,
-            src_col_off: 0,
-            dst_stride: full_v as i32,
-            dst_col_off: (r * local_v) as i32,
-        };
-        ops_tensor::tensor_slice_copy_fp16(&desc, stream)?;
-    }
-    Ok(())
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

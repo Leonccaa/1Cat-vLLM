@@ -10,6 +10,7 @@ use serde::{Deserialize, Serialize};
 use crate::accel::{OnecwPackProbe, SpecAccelPolicy};
 use crate::config::KvCodecKind;
 use crate::model_config::{ModelConfig, ModelFamily};
+use crate::plan::SM70ExecutionPlan;
 use crate::qsa_index::{QSA_INDEX_DIM, QsaIndexMode};
 
 const GIB: u64 = 1024 * 1024 * 1024;
@@ -83,6 +84,19 @@ impl HostKvPlan {
     }
 }
 
+impl SM70ExecutionPlan {
+    /// Host RAM per rank for copies of evicted KV blocks. The state tier is paid from the same
+    /// share, except when the plan backs the KV pool with host RAM: then the share is all theirs.
+    pub fn host_text_bytes_per_rank(&self, host_backed: bool) -> u64 {
+        let share = self.host_kv.prefix_kv_bytes_per_rank(host_backed);
+        if self.prefix_state.l2_state_enabled() && !self.host_kv.active_sparse_enabled() {
+            share.saturating_sub(self.prefix_state.l2_host_bytes_per_rank)
+        } else {
+            share
+        }
+    }
+}
+
 /// Computes how many TP ranks store identical KV blocks (enabling single-process host
 /// deduplication in L4 `SharedHostKvSlab`).
 pub fn kv_replica_group_size(model_cfg: &ModelConfig, tp_size: usize, dcp_size: usize) -> usize {
@@ -91,7 +105,10 @@ pub fn kv_replica_group_size(model_cfg: &ModelConfig, tp_size: usize, dcp_size: 
     if dcp > 1 {
         return 1;
     }
-    if model_cfg.family == ModelFamily::DeepseekV41 {
+    if matches!(
+        model_cfg.family,
+        ModelFamily::DeepseekV41 | ModelFamily::GlmLoop
+    ) {
         return tp;
     }
     let kv_heads = model_cfg.num_key_value_heads;
@@ -122,13 +139,9 @@ pub fn compact_kv_page_bytes(
 
 /// Canonical KV codec for autoregressive MTP draft layers (Qwen4 / Flash-Next).
 ///
-/// Under a host-backed Active Sparse KV pool (`--hicache-gb`) with DCP active (`dcp_size > 1`),
-/// MTP draft layers keep a GPU-resident page for every virtual block (no CPU tier). Compressing
-/// FP16 draft KV to per-token-head INT8 halves that GPU overhead and expands pool capacity by
-/// ~23–36% with zero output-distribution drift (the target verifies every draft token) and no
-/// decode slowdown (DCP attention natively executes INT8). Non-DCP MTP retains FP16 so the fast
-/// unscaled fused decode kernel stays active; GPU-only pools and already-quantized codecs keep
-/// `target`.
+/// TQ4-NC targets use INT8 draft KV. A host-backed pool with DCP also uses INT8 for an
+/// FP16 target. The same codec applies whether draft pages stay on GPU or join the active
+/// host tier. Non-DCP FP16 keeps the fast unscaled fused decode kernel.
 #[inline]
 pub const fn resolve_mtp_draft_kv_codec(
     target: KvCodecKind,

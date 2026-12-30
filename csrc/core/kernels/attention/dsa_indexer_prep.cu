@@ -6,6 +6,7 @@
 // STRICT HYGIENE: Zero Torch / ATen / c10 / Python. Zero getenv(). lmem == 0B.
 
 #include "kernels/common/core_common.cuh"
+#include "kernels/attention/tq4_nc_common.cuh"
 
 #include <cmath>
 #include <cstdint>
@@ -451,6 +452,50 @@ __global__ __launch_bounds__(64, 16) void dcp_mqa_kv_write_d256_kernel(
   if constexpr (kCodec == ONECAT_KV_FP16) {
     reinterpret_cast<uint4*>(static_cast<__half*>(dst_cache) + kv_base)[lane] =
         raw;
+  } else if constexpr (kCodec == ONECAT_KV_TQ4_NC) {
+    const float2 f0 = __half22float2(*reinterpret_cast<const half2*>(&raw.x));
+    const float2 f1 = __half22float2(*reinterpret_cast<const half2*>(&raw.y));
+    const float2 f2 = __half22float2(*reinterpret_cast<const half2*>(&raw.z));
+    const float2 f3 = __half22float2(*reinterpret_cast<const half2*>(&raw.w));
+    float v0 = f0.x, v1 = f0.y, v2 = f1.x, v3 = f1.y;
+    float v4 = f2.x, v5 = f2.y, v6 = f3.x, v7 = f3.y;
+    onecat::tq4::h8_reg_norm(v0, v1, v2, v3, v4, v5, v6, v7);
+    float sq = v0 * v0 + v1 * v1 + v2 * v2 + v3 * v3 +
+               v4 * v4 + v5 * v5 + v6 * v6 + v7 * v7;
+    sq = warp_reduce_sum(sq);
+    const float norm_x = sqrtf(sq);
+    float scale = 0.0f;
+    uint32_t packed = 0u;
+    if (norm_x > 1e-12f) {
+      const float inv_std = 16.0f / norm_x;  // sqrt(256) / ||x||_2
+      const uint8_t q0 = onecat::tq4::quantize_scalar(v0 * inv_std);
+      const uint8_t q1 = onecat::tq4::quantize_scalar(v1 * inv_std);
+      const uint8_t q2 = onecat::tq4::quantize_scalar(v2 * inv_std);
+      const uint8_t q3 = onecat::tq4::quantize_scalar(v3 * inv_std);
+      const uint8_t q4 = onecat::tq4::quantize_scalar(v4 * inv_std);
+      const uint8_t q5 = onecat::tq4::quantize_scalar(v5 * inv_std);
+      const uint8_t q6 = onecat::tq4::quantize_scalar(v6 * inv_std);
+      const uint8_t q7 = onecat::tq4::quantize_scalar(v7 * inv_std);
+      const float c0 = onecat::tq4::centroid(q0);
+      const float c1 = onecat::tq4::centroid(q1);
+      const float c2 = onecat::tq4::centroid(q2);
+      const float c3 = onecat::tq4::centroid(q3);
+      const float c4 = onecat::tq4::centroid(q4);
+      const float c5 = onecat::tq4::centroid(q5);
+      const float c6 = onecat::tq4::centroid(q6);
+      const float c7 = onecat::tq4::centroid(q7);
+      float c_sq = c0 * c0 + c1 * c1 + c2 * c2 + c3 * c3 +
+                   c4 * c4 + c5 * c5 + c6 * c6 + c7 * c7;
+      c_sq = warp_reduce_sum(c_sq);
+      scale = (c_sq > 1e-12f) ? (norm_x / sqrtf(c_sq)) : 0.0f;
+      packed = static_cast<uint32_t>((q1 << 4) | q0) |
+               (static_cast<uint32_t>((q3 << 4) | q2) << 8) |
+               (static_cast<uint32_t>((q5 << 4) | q4) << 16) |
+               (static_cast<uint32_t>((q7 << 4) | q6) << 24);
+    }
+    reinterpret_cast<uint32_t*>(static_cast<uint8_t*>(dst_cache) + (slot_h << 7))[lane] =
+        packed;
+    if (lane == 0) dst_scales[slot_h] = scale;
   } else {
     const float2 f0 = __half22float2(*reinterpret_cast<const half2*>(&raw.x));
     const float2 f1 = __half22float2(*reinterpret_cast<const half2*>(&raw.y));
@@ -742,7 +787,8 @@ OnecatStatus onecat_dcp_mqa_kv_write(const OnecatDcpMqaKvWriteDesc* desc,
   }
   const bool needs_scales =
       (desc->kv_codec == ONECAT_KV_FP8_E4M3 ||
-       desc->kv_codec == ONECAT_KV_INT8_PER_TOKEN_HEAD);
+       desc->kv_codec == ONECAT_KV_INT8_PER_TOKEN_HEAD ||
+       desc->kv_codec == ONECAT_KV_TQ4_NC);
   if (needs_scales && (desc->k_scales == nullptr || desc->v_scales == nullptr)) {
     onecat::detail::set_last_error(
         "onecat_dcp_mqa_kv_write: quantized KV codec requires k_scales/v_scales");
@@ -765,6 +811,14 @@ OnecatStatus onecat_dcp_mqa_kv_write(const OnecatDcpMqaKvWriteDesc* desc,
           desc, k_stride, v_stride, dcp_mask, dcp_shift, cu_stream);
     case ONECAT_KV_INT8_PER_TOKEN_HEAD:
       return dispatch_dcp_mqa_kv_write<ONECAT_KV_INT8_PER_TOKEN_HEAD>(
+          desc, k_stride, v_stride, dcp_mask, dcp_shift, cu_stream);
+    case ONECAT_KV_TQ4_NC:
+      if (desc->head_dim != 256 || (k_stride & 7) != 0 || (v_stride & 7) != 0) {
+        onecat::detail::set_last_error(
+            "onecat_dcp_mqa_kv_write: ONECAT_KV_TQ4_NC requires aligned head_dim==256");
+        return ONECAT_ERR_UNSUPPORTED;
+      }
+      return dispatch_dcp_mqa_kv_write<ONECAT_KV_TQ4_NC>(
           desc, k_stride, v_stride, dcp_mask, dcp_shift, cu_stream);
     default:
       onecat::detail::set_last_error(

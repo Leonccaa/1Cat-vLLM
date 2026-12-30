@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: LicenseRef-MITNC-1.0
 // Copyright (c) 2025-2026 1CatAI and contributors
 // Tensor-core varlen vision self-attention, Volta kernel (mma.sync.m8n8k4) and public entry
-// `onecat_vision_varlen_sdpa_tc_fp16` (see vision_attn_tc.h). The Turing kernel is in
-// vision_attn_tc_sm75.cu.
+// `onecat_vision_varlen_sdpa_tc_fp16` (see vision_attn_tc.h). The Turing kernels are in
+// vision_attn_tc64_sm75.cu (D = 64, buffers aligned to 128 bytes) and vision_attn_tc_sm75.cu (the rest).
 //
 // The Volta kernel is the D = 64, FP16 flash prefill of the paged attention without the page table:
 // the same fragment layouts, swizzled shared tiles, QK^T and PV loops (paged_attn_common.cuh, one
@@ -35,6 +35,7 @@ constexpr int32_t kBM = 64;       // query rows per CTA
 constexpr int32_t kBN = 32;       // keys per iteration
 constexpr int32_t kThreads = 256;
 constexpr int32_t kPStride = 40;  // 80 B = 20 banks: conflict-free P reads (as the paged kernel)
+constexpr int32_t kTileCtasPerSm = 2;
 
 // Online-softmax step of one accumulator row of the 8x32 tile (MmaTile8x32): this lane holds the
 // scores x0, x1, x4, x5 of the row; `ok*` marks the visible ones. `p*` receive exp2(score - m) of
@@ -65,7 +66,7 @@ __device__ __forceinline__ float softmax_row_step(
   return alpha;
 }
 
-__global__ __launch_bounds__(kThreads, 2) void vision_flash_v100_varlen_kernel(
+__global__ __launch_bounds__(kThreads, kTileCtasPerSm) void vision_flash_v100_varlen_kernel(
     const VarlenSdpaTcArgs a) {
   __shared__ alignas(16) __half s_q[kBM][kHeadDim];
   __shared__ alignas(16) __half s_kv[kBN][kHeadDim];
@@ -219,6 +220,34 @@ __global__ __launch_bounds__(kThreads, 2) void vision_flash_v100_varlen_kernel(
   }
 }
 
+// The library has two HMMA.884 kernels for this contract (FP32 accumulation and FP16 probabilities
+// in both): the one above (64-row tiles, kTileCtasPerSm CTAs on an SM) and the flash kernel of the
+// FP32 entry (128-row blocks, one image at a time, one CTA on an SM). The flash kernel takes about
+// half the time on large images. The kernel above stays where the flash kernel needs a second round of
+// CTAs for one image that the tiles finish in one, and for several small images or too few CTAs to
+// even out blocks that hold two images. Measured on a Tesla V100 with 1 to 32 heads.
+constexpr int32_t kFlashMinSingleImageTokens = 192;
+constexpr int32_t kFlashMinMeanImageTokens = 512;  // several images
+constexpr int32_t kFlashBlockRows = 128;
+
+// `num_sms` of the stream's device.
+bool flash_is_faster(const VarlenSdpaTcArgs& args, int32_t num_sms) {
+  const int64_t flash_ctas =
+      static_cast<int64_t>(
+          onecat::sm70::ceil_div(args.total_tokens, kFlashBlockRows)) *
+      args.num_heads;
+  if (args.num_images == 1) {
+    const int64_t tile_ctas =
+        static_cast<int64_t>(onecat::sm70::ceil_div(args.total_tokens, kBM)) *
+        args.num_heads;
+    return args.total_tokens >= kFlashMinSingleImageTokens &&
+           (flash_ctas <= num_sms || tile_ctas > kTileCtasPerSm * num_sms);
+  }
+  return args.total_tokens >=
+             static_cast<int64_t>(kFlashMinMeanImageTokens) * args.num_images &&
+         flash_ctas > num_sms;
+}
+
 OnecatStatus launch_varlen_sdpa_tc(const VarlenSdpaTcArgs& args,
                                    cudaStream_t stream) {
   const dim3 grid(
@@ -279,5 +308,15 @@ extern "C" OnecatStatus onecat_vision_varlen_sdpa_tc_fp16(
       (desc->softmax_scale > 0.0f)
           ? desc->softmax_scale
           : 1.0f / std::sqrt(static_cast<float>(kVarlenSdpaTcHeadDim))};
+  const int32_t dev = onecat::detail::unwrap_stream_device(stream);
+  int32_t num_sms = 0;
+  const OnecatStatus sm_st = onecat::detail::device_sm_count(dev, &num_sms);
+  if (sm_st != ONECAT_OK) return sm_st;
+  if (flash_is_faster(args, num_sms)) {
+    return onecat::vision_detail::launch_varlen_flash_sdpa(
+        args.q, args.k, args.v, args.cu_seqlens, args.output, args.total_tokens,
+        args.num_images, args.num_heads, kVarlenSdpaTcHeadDim,
+        args.softmax_scale, dev, cu);
+  }
   return launch_varlen_sdpa_tc(args, cu);
 }

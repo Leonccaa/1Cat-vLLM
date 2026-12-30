@@ -12,11 +12,12 @@ pub use self::pack_dmtp::{
     DmtpSpec, detect_dmtp_source, pack_dmtp_replicated_phase, pack_dmtp_sharded_phase,
     pack_dmtp_sidecar,
 };
+use crate::fp8_block128::{Fp8Block128Weight, ensure_fp16_finite};
 use crate::gguf::{GgufMetadata, GgufSource, GgufValue};
 use crate::onecw_writer::OnecwWriter;
 use crate::pack_qwen4_aux::split_cols_tp;
 use crate::source::WeightSource;
-use crate::st_reader::RawSafetensorsStore;
+use crate::st_reader::{RawSafetensorsStore, RawStDtype};
 use crate::stream_writer::{StreamingOnecwWriter, bytes_to_fp16_raw};
 
 #[path = "pack_dmtp.rs"]
@@ -87,11 +88,14 @@ impl DFlash2Spec {
 
     /// Parses DFlash2 config from HuggingFace Safetensors `config.json`.
     pub fn from_safetensors_config(cfg: &Value) -> Result<Self> {
-        let root = cfg.get("text_config").unwrap_or(cfg);
+        let root = cfg
+            .get("transformer_layer_config")
+            .or_else(|| cfg.get("text_config"))
+            .unwrap_or(cfg);
         let dcfg = cfg
             .get("dflash_config")
             .or_else(|| root.get("dflash_config"))
-            .unwrap_or(root);
+            .unwrap_or(cfg);
         let (num_layers, hidden_size) = (
             req_u(root, "num_hidden_layers")?,
             req_u(root, "hidden_size")?,
@@ -103,24 +107,39 @@ impl DFlash2Spec {
         let num_key_value_heads = opt_u(root, "num_key_value_heads").unwrap_or(num_attention_heads);
         let head_dim = opt_u(root, "head_dim")
             .unwrap_or_else(|| hidden_size.checked_div(num_attention_heads).unwrap_or(128));
-        let target_layer_ids: Vec<i32> = dcfg
+        // `target_layer_ids` is 0-based; `aux_hidden_state_layer_ids` (Speculators / GLM-5.4) is 1-based.
+        let target_layer_ids: Vec<i32> = if let Some(arr) = dcfg
             .get("target_layer_ids")
             .or_else(|| root.get("target_layer_ids"))
             .and_then(Value::as_array)
-            .map(|a| {
-                a.iter()
-                    .filter_map(|v| v.as_i64().map(|x| x as i32))
-                    .collect()
-            })
-            .unwrap_or_default();
+        {
+            arr.iter()
+                .filter_map(|v| v.as_i64().map(|x| x as i32))
+                .collect()
+        } else if let Some(arr) = dcfg
+            .get("aux_hidden_state_layer_ids")
+            .or_else(|| cfg.get("aux_hidden_state_layer_ids"))
+            .and_then(Value::as_array)
+        {
+            arr.iter()
+                .filter_map(|v| v.as_i64().map(|x| (x - 1).max(0) as i32))
+                .collect()
+        } else {
+            Vec::new()
+        };
         if target_layer_ids.is_empty() || target_layer_ids.len() > 8 {
             bail!("DFlash2 Safetensors invalid target_layer_ids ({target_layer_ids:?})");
         }
         // Mirror of v1.6.1 `qwen3_dflash.py:_dflash_layer_causal`.
+        let non_causal = dcfg
+            .get("sliding_window_non_causal")
+            .or_else(|| cfg.get("sliding_window_non_causal"))
+            .and_then(Value::as_bool);
         let dc = dcfg
             .get("causal")
             .or_else(|| dcfg.get("is_causal"))
-            .and_then(Value::as_bool);
+            .and_then(Value::as_bool)
+            .or_else(|| non_causal.map(|nc| !nc));
         let is_causal = root
             .get("is_causal")
             .and_then(Value::as_bool)
@@ -628,14 +647,20 @@ fn req_u(v: &Value, k: &str) -> Result<usize> {
 fn opt_u(v: &Value, k: &str) -> Option<usize> {
     v.get(k).and_then(Value::as_u64).map(|x| x as usize)
 }
+/// Reads a safetensors tensor as FP16 bytes. `F8_E4M3` weights are dequantized with their
+/// 128x128 block scales; every narrowing result must stay finite (no silent clamping).
 fn read_st_fp16(store: &RawSafetensorsStore, k: &str) -> Result<(Vec<u8>, Vec<usize>)> {
     let m = store
         .meta(k)
         .ok_or_else(|| anyhow::anyhow!("missing safetensors '{k}'"))?;
-    Ok((
-        bytes_to_fp16_raw(m.dtype, &store.read_tensor(k)?)?,
-        m.shape.clone(),
-    ))
+    let fp16 = if m.dtype == RawStDtype::Fp8E4m3 {
+        Fp8Block128Weight::read(store, k)?.dequant_fp16(k)?
+    } else {
+        let fp16 = bytes_to_fp16_raw(m.dtype, &store.read_tensor(k)?)?;
+        ensure_fp16_finite(k, &fp16)?;
+        fp16
+    };
+    Ok((fp16, m.shape.clone()))
 }
 fn read_gguf_fp16(g: &GgufSource, k: &str) -> Result<(Vec<u8>, Vec<usize>)> {
     let m = g
@@ -686,3 +711,7 @@ mod tests;
 #[cfg(test)]
 #[path = "pack_dflash2_extra_tests.rs"]
 mod extra_tests;
+
+#[cfg(test)]
+#[path = "pack_dflash2_fp8_tests.rs"]
+mod fp8_tests;

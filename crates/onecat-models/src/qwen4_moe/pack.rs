@@ -303,6 +303,7 @@ pub(super) fn prepack_moe_nvfp4(
                         k_cols: hidden_size,
                         vec4_interleaved: use_vec4,
                         is_w13: true,
+                        ..Default::default()
                     },
                     stream,
                 )?;
@@ -331,6 +332,7 @@ pub(super) fn prepack_moe_nvfp4(
                         k_cols: moe_inter_local,
                         vec4_interleaved: use_vec4,
                         is_w13: false,
+                        ..Default::default()
                     },
                     stream,
                 )?;
@@ -418,16 +420,16 @@ pub(super) fn pack_hc_and_attn_weights(
     // startup and eager graph capture never OOM.
     let use_hc_1hop = tp_size == 4 && nvlink_full_mesh;
     let tight_vram = total_vram_bytes > 0 && total_vram_bytes < 24 * 1024 * 1024 * 1024;
-    let live_free_init = onecat_ops::runtime::device_query(sess.device_id())
+    let live_free_init = onecat_ops::runtime::device_free_vram(sess.device_id())
         .ok()
-        .map_or(usize::MAX, |info| info.free_vram_bytes as usize);
+        .map_or(usize::MAX, |free| free as usize);
     let skip_opt_hc_m8 = !use_hc_1hop && (tight_vram || live_free_init < 2 * 1024 * 1024 * 1024);
     let has_opt_m8_headroom = |needed_bytes: usize| -> bool {
-        onecat_ops::runtime::device_query(sess.device_id())
+        onecat_ops::runtime::device_free_vram(sess.device_id())
             .ok()
-            .is_none_or(|info| {
+            .is_none_or(|free| {
                 // Keep >= 1 GiB free for KV/GDN/deferred runtime when packing optional decode M8 weights.
-                (info.free_vram_bytes as usize) >= needed_bytes.saturating_add(1024 * 1024 * 1024)
+                (free as usize) >= needed_bytes.saturating_add(1024 * 1024 * 1024)
             })
     };
 

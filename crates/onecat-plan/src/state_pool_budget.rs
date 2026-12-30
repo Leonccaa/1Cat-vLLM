@@ -368,6 +368,12 @@ pub fn estimate_prefix_state_slot_bytes(
                 let slot = ring_bytes.saturating_add(c2_bytes);
                 (kind, slot, slot)
             }
+            ModelFamily::GlmLoop => {
+                // Cycle-1 128-token 576-dim FP16 SWA ring per local loop layer (max 16 on Stage 1).
+                let max_loop = model_cfg.glm_loop.loop_layers.clamp(1, 16) as u64;
+                let slot = max_loop.saturating_mul(144 * 576 * 2);
+                (kind, slot, slot)
+            }
             ModelFamily::Mistral5 => {
                 let slot = crate::mistral5_config::mistral5_gdp_slot_bytes_per_rank(model_cfg, tp);
                 (kind, slot, slot)

@@ -28,6 +28,12 @@ pub(super) const STEP_MODE_STANDARD: u8 = 0;
 pub(super) const STEP_MODE_PREFILL_DSPARK: u8 = 1;
 pub(super) const STEP_MODE_VERIFY6_DSPARK: u8 = 2;
 pub(super) const STEP_MODE_PREFILL_DSPARK_CTX_ONLY: u8 = 3;
+pub(super) const STEP_MODE_BASE_MASK: u8 = 0x0F;
+pub(super) const STEP_LOOP_OP_MASK: u8 = 0xF0;
+pub(super) const STEP_LOOP_OP_BOTH: u8 = 0x00;
+pub(super) const STEP_LOOP_OP_PASS_A_ONLY: u8 = 0x10;
+pub(super) const STEP_LOOP_OP_INTERLEAVE: u8 = 0x20;
+pub(super) const STEP_LOOP_OP_FLUSH_B: u8 = 0x30;
 
 pub(super) const REPLY_STATUS_OK: u8 = 0;
 pub(super) const REPLY_STATUS_ERR: u8 = 1;
@@ -283,6 +289,7 @@ pub(super) fn pack_verify_accepts(
 mod tests {
     use onecat_models::StepInput;
 
+    use crate::pp_worker::wire_ext::StateTierOps;
     use crate::request::TokenLogprobInfo;
 
     use super::*;
@@ -411,7 +418,19 @@ mod tests {
             commit_accept_idx: Vec::new(),
             kv_copy_src: Vec::new(),
             kv_copy_dst: Vec::new(),
-            prefix_deltas: Vec::new(),
+            prefix_deltas: vec![PrefixControlDelta::StateTier(StateTierOps {
+                demotes: vec![onecat_kv::StateL2DemoteOp {
+                    block_hash: 0x1122_3344_5566_7788,
+                    src_l1_slot: 65,
+                    l2_state_slot: 3,
+                    ahead: false,
+                }],
+                promotes: vec![onecat_kv::StateL2PromoteOp {
+                    block_hash: 0x99AA_BBCC_DDEE_FF00,
+                    l2_state_slot: 4,
+                    dst_l1_slot: 66,
+                }],
+            })],
         };
 
         assert!(!frame.step.is_pure_greedy());
@@ -429,6 +448,7 @@ mod tests {
         assert_eq!(dec.step.top_logprobs, top_logprobs);
         assert_eq!(dec.step.restore_state_copies, vec![(65, 0), (66, 2)]);
         assert_eq!(dec.step.save_state_copies, vec![(0, 67)]);
+        assert_eq!(dec.prefix_deltas, frame.prefix_deltas);
         assert_eq!(
             dec.step.penalty_history_seeds,
             vec![(0, vec![(11, 0), (22, 2)])]

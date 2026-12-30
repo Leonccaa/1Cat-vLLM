@@ -39,9 +39,13 @@ pub(crate) fn trailing_turn_boundary(
     }
     let replay = ((prompt_tokens.len() - 1) / block_size) * block_size;
     let scan_start = replay.saturating_sub(block_size.saturating_mul(2));
+    // Tekken/Mistral models use `</s>` (2) in `eos_token_ids` and `[/INST]` (4) to close a user
+    // turn; when an assistant header (e.g. `[THINK][/THINK]`) crosses a block edge after `[/INST]`,
+    // the previous `</s>` is outside the scan window.
+    let tekken_inst_close = eos_token_ids.contains(&2).then_some(4i32);
     let last_eos_idx = prompt_tokens[scan_start..]
         .iter()
-        .rposition(|t| eos_token_ids.contains(t))
+        .rposition(|t| eos_token_ids.contains(t) || tekken_inst_close == Some(*t))
         .map(|rel| scan_start + rel)?;
     // A delimiter on the last token of a block (`(last_eos_idx + 1) % block_size == 0`) closes
     // that block completely inside the shared prefix; the boundary after it is the next block edge.
@@ -99,6 +103,7 @@ fn plan_multiscale_boundaries_with_roles(
         policy,
         gdn_slot_capacity,
         max_concurrency,
+        0,
     )
 }
 
@@ -112,6 +117,7 @@ pub(crate) fn plan_multiscale_boundaries_with_turn(
     policy: SparseCheckpointPolicy,
     gdn_slot_capacity: usize,
     max_concurrency: usize,
+    pass_tokens: usize,
 ) -> (Vec<usize>, Vec<usize>, Vec<usize>) {
     if block_size == 0 || prompt_len <= block_size {
         return (Vec::new(), Vec::new(), Vec::new());
@@ -194,6 +200,10 @@ pub(crate) fn plan_multiscale_boundaries_with_turn(
             stride = next;
         }
 
+        // A turn that one pass reads is not cut in two for a checkpoint on its way: the one at its end
+        // takes the rank of a periodic one, so that it stays when the next turn supersedes it.
+        let one_pass = prompt_len.saturating_sub(cached_tokens) <= pass_tokens;
+        let mut passed = false;
         let mut last_periodic = 0usize;
         let mut periodic_count = 0usize;
         let mut pos = stride;
@@ -203,8 +213,11 @@ pub(crate) fn plan_multiscale_boundaries_with_turn(
             if pos >= cached_tokens.saturating_add(min_gap)
                 && targets.iter().all(|&t| t.abs_diff(pos) >= min_gap)
             {
-                targets.push(pos);
-                periodic_targets.push(pos);
+                passed = true;
+                if !one_pass {
+                    targets.push(pos);
+                    periodic_targets.push(pos);
+                }
             }
             match pos.checked_add(stride) {
                 Some(next) => pos = next,
@@ -223,11 +236,17 @@ pub(crate) fn plan_multiscale_boundaries_with_turn(
                 if cand >= cached_tokens.saturating_add(min_gap)
                     && targets.iter().all(|&t| t.abs_diff(cand) >= min_gap)
                 {
-                    targets.push(cand);
-                    periodic_targets.push(cand);
+                    passed = true;
+                    if !one_pass {
+                        targets.push(cand);
+                        periodic_targets.push(cand);
+                    }
                 }
             }
             step /= 2;
+        }
+        if one_pass && passed && active_turn.is_none() && targets.contains(&terminal_endpoint) {
+            periodic_targets.push(terminal_endpoint);
         }
     }
 

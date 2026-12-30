@@ -119,7 +119,7 @@ __device__ __forceinline__ void hc_peer_wait_all(uintptr_t my_sync_ptr,
       const long long w0 = clock64();
       while (clock64() - w0 < 64) {
       }
-      if (w0 - t0 > 8000000000LL) __trap();
+      if (w0 - t0 > 45000000000LL) __trap();
     }
   }
   __syncthreads();
@@ -886,14 +886,14 @@ OnecatStatus dispatch_up_mix_allgather(
     // Double-buffer (slot = ag_epoch & 1) safety invariant:
     //   1) Call E writes slot = E & 1 and synchronizes all 4 ranks on ag_sync
     //      epoch E+1 before any rank's consumer reads slot = E & 1.
-    //   2) Call E+1 writes the opposite bank slot = (E+1) & 1 and synchronizes
-    //      all 4 ranks on ag_sync epoch E+2 (via signal+wait or gather_to_out)
-    //      strictly AFTER every rank's stream has finished consuming slot = E & 1.
-    //   3) Therefore, when any rank enters Call E+2 (reusing slot = E & 1), all
-    //      4 ranks are guaranteed past Call E's consumer; in SP-HC production
-    //      every consecutive pair of up_mix_allgather calls is additionally
-    //      separated by a 4-rank rs_sync barrier in reduce_combine_norm
-    //      (including before final_hc, which uses out_hidden != nullptr).
+    //   2) The next push writes the other slot. In SP-HC production a 4-rank
+    //      rs_sync barrier in reduce_combine_norm lies between two pushes, and
+    //      a rank signals it after its attention or MoE has read the bank.
+    //   3) The gather below takes two epochs and ends with a barrier of its
+    //      own, so the first push of the next pass cannot meet a peer that
+    //      still reads the gather's bank.
+    // A pass is 2 pushes a layer and one gather, an even number of epochs, so
+    // replaying a recorded pass never changes which slot the host expects.
     if (desc->local_rows > 0) {
       const dim3 grid(kColBlks,
                       static_cast<unsigned int>((desc->local_rows + 63) / 64));
@@ -926,6 +926,10 @@ OnecatStatus dispatch_up_mix_allgather(
         ag_ptrs, pool->ag_sync_ptrs[rk], pool->ag_ep_ptr, pool->bank_elems,
         static_cast<__half*>(desc->out_hidden), rk, stride_rows,
         desc->out_rows, 16);
+    // Second epoch: every rank has finished its gather (see the invariant).
+    hc_peer_signal_and_wait_kernel<<<1, 32, 0, cu_stream>>>(
+        sync_ptrs, pool->ag_ep_ptr, rk);
+    pool->ag_epoch += 1u;
     if (out_ag_ptr != nullptr) {
       *out_ag_ptr = desc->out_hidden;
     }

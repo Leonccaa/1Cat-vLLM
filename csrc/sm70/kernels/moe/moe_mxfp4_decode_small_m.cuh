@@ -15,26 +15,28 @@ using onecat::sm70::moe_detail::qpn_e8m0_to_half2;
 
 static __device__ __forceinline__ int moe_small_fast_div_tok(int slot,
                                                              int topk) {
+  if (topk == 8) return slot >> 3;
   if (topk == 6) return slot / 6;
   if (topk == 3) return slot / 3;
   return slot / topk;
 }
 
-// Small-M (M <= 8, K=5120) Split-K=5 Zero-Barrier W13 Stage 1:
-//   - grid=(I/32, ngroups_max, 5), 128 threads (2 warps gate, 2 warps up).
+// Small-M (M <= 24, K in {5120, 6144}) Split-K Zero-Barrier W13 Stage 1:
+//   - grid=(I/32, ngroups_max, KS), 128 threads (2 warps gate, 2 warps up).
 //   - Each warp owns 32 K-groups (512 cols) with __ldcs weights & __ldg x.
 //   - <= 64 regs, 4 KiB SMEM, lmem == 0B!
-__global__ __launch_bounds__(128, 6) void moe_qpn_w13_ks5_zb32_kernel(
+template <int K, int KS>
+__global__ __launch_bounds__(128, 6) void moe_qpn_w13_ks_zb32_kernel(
     const uint8_t* __restrict__ qcodes, const uint8_t* __restrict__ qscales,
     const float* __restrict__ gscales, const half* __restrict__ x,
     float* __restrict__ part_gu, const int32_t* __restrict__ perm,
     const int32_t* __restrict__ gids, const int32_t* __restrict__ goff, int I,
     int S, int topk) {
-  constexpr int K = 5120;
-  constexpr int G = K >> 4;   // 320
-  constexpr int SG = G >> 1;  // 160
-  constexpr int G_KS = 64;    // 320 / 5
-  constexpr int G_W = 32;     // 64 / 2
+  static_assert((K == 5120 && KS == 5) || (K == 6144 && KS == 6));
+  constexpr int G = K >> 4;     // 320 or 384
+  constexpr int SG = G >> 1;    // 160 or 192
+  constexpr int G_KS = G / KS;  // 64
+  constexpr int G_W = G_KS / 2; // 32
 
   __shared__ float cs[2][2][8 * 32];  // 4,096 B
   __shared__ int32_t slots[8];
@@ -148,11 +150,13 @@ __global__ __launch_bounds__(128, 6) void moe_qpn_w13_ks5_zb32_kernel(
   }
 }
 
-// Small-M W13 Split-K=5 Reduce + SwiGLU + Prob Scale (grid=(I/32, S), 32 thr):
-// 100% 128B coalesced loads from part_gu[5, S, 2, I], lmem == 0B!
-__global__ __launch_bounds__(32, 16) void moe_qpn_w13_ks5_swiglu_reduce_kernel(
+// Small-M W13 Split-K Reduce + SwiGLU + Prob Scale (grid=(I/32, S), 32 thr):
+// 100% 128B coalesced loads from part_gu[KS, S, 2, I], lmem == 0B!
+template <int KS>
+__global__ __launch_bounds__(32, 16) void moe_qpn_w13_ks_swiglu_reduce_kernel(
     const float* __restrict__ part_gu, const float* __restrict__ probs,
     half* __restrict__ act_slots, int I, int S, float swiglu_limit) {
+  static_assert(KS == 5 || KS == 6);
   const int slot = static_cast<int>(blockIdx.y);
   const int col = static_cast<int>(blockIdx.x) * 32 + static_cast<int>(threadIdx.x);
   if (slot >= S || col >= I) return;
@@ -160,14 +164,18 @@ __global__ __launch_bounds__(32, 16) void moe_qpn_w13_ks5_swiglu_reduce_kernel(
   const size_t step = static_cast<size_t>(S) * 2 * I;
   const size_t off_g = static_cast<size_t>(slot) * 2 * I + col;
   const size_t off_u = off_g + I;
-  const float gsum =
+  float gsum =
       ((__ldg(part_gu + off_g) + __ldg(part_gu + off_g + step)) +
        (__ldg(part_gu + off_g + 2 * step) + __ldg(part_gu + off_g + 3 * step))) +
       __ldg(part_gu + off_g + 4 * step);
-  const float usum =
+  float usum =
       ((__ldg(part_gu + off_u) + __ldg(part_gu + off_u + step)) +
        (__ldg(part_gu + off_u + 2 * step) + __ldg(part_gu + off_u + 3 * step))) +
       __ldg(part_gu + off_u + 4 * step);
+  if constexpr (KS == 6) {
+    gsum += __ldg(part_gu + off_g + 5 * step);
+    usum += __ldg(part_gu + off_u + 5 * step);
+  }
   float gate = __half2float(__float2half_rn(gsum));
   float up = __half2float(__float2half_rn(usum));
   if (swiglu_limit > 0.0f) {
@@ -179,23 +187,22 @@ __global__ __launch_bounds__(32, 16) void moe_qpn_w13_ks5_swiglu_reduce_kernel(
   act_slots[static_cast<size_t>(slot) * I + col] = __float2half_rn(val);
 }
 
-// Single-Kernel Zero-Barrier Zero-XS-SMEM W13 + SwiGLU (K=5120, M<=8, S<=64):
-//   - grid=(I/32, ngroups_max), 256 thr (SPLITK=4: 4 gate + 4 up warps, 80 K-grps/warp).
-//   - Eliminates 17.4 KiB `xs` SMEM and ALL 20 K-loop __syncthreads() barriers:
-//     all 6x5120x2B = 60 KiB of `x` stays 100% L1-cached via __ldg, weights
-//     stream via __ldcs with 2-group lookahead, 1-wave 320-CTA SM saturation!
-template <int SPLITK>
+// Single-Kernel Zero-Barrier Zero-XS-SMEM W13 + SwiGLU (K in {5120, 6144}):
+//   - grid=(I/32, ngroups_max), 256 thr (SPLITK=4: 4 gate + 4 up warps).
+//   - Eliminates 17.4 KiB `xs` SMEM and ALL K-loop __syncthreads() barriers:
+//     all activations stay L1-cached via __ldg, weights stream via __ldcs.
+template <int K, int SPLITK>
 __global__ __launch_bounds__(SPLITK * 64, (SPLITK == 4) ? 3 : 5) void
-moe_qpn_w13_zb_swiglu_k5120_kernel(
+moe_qpn_w13_zb_swiglu_kernel(
     const uint8_t* __restrict__ qcodes, const uint8_t* __restrict__ qscales,
     const float* __restrict__ gscales, const half* __restrict__ x,
     const float* __restrict__ probs, half* __restrict__ act_slots,
     const int32_t* __restrict__ perm, const int32_t* __restrict__ gids,
     const int32_t* __restrict__ goff, int I, int topk, float swiglu_limit) {
+  static_assert(K == 5120 || K == 6144);
   static_assert(SPLITK == 2 || SPLITK == 4);
-  constexpr int K = 5120;
-  constexpr int G = K >> 4;   // 320
-  constexpr int SG = G >> 1;  // 160
+  constexpr int G = K >> 4;   // 320 or 384
+  constexpr int SG = G >> 1;  // 160 or 192
   constexpr int G_W = G / SPLITK;
 
   __shared__ float cs[2][SPLITK][8 * 32];  // 8,192 B (SPLITK=4) or 4,096 B
@@ -512,6 +519,164 @@ __global__ __launch_bounds__(96, 8) void moe_qpn_w2_sg_w3_lowreg_kernel(
     const int col = t & 31;
     out_sg[static_cast<size_t>(tok) * N + tile * 32 + col] =
         (acc[0][tok][col] + acc[1][tok][col]) + acc[2][tok][col];
+  }
+}
+
+// Vectorized float4 initialization of W2 FP32 accumulator from optional FP16
+// shared-expert output (or zero) before Expert-Major W2 accumulation.
+__global__ __launch_bounds__(256, 4) void moe_qpn_w2_init_from_shared_kernel(
+    const half* __restrict__ shared_fp16, float* __restrict__ out_f32,
+    int numel4) {
+  const int i =
+      static_cast<int>(blockIdx.x) * 256 + static_cast<int>(threadIdx.x);
+  if (i >= numel4) return;
+  float4 v = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+  if (shared_fp16 != nullptr) {
+    const half* sp = shared_fp16 + static_cast<size_t>(i) * 4;
+    if ((reinterpret_cast<uintptr_t>(sp) & 7u) == 0u) {
+      const uint2 sh = __ldg(reinterpret_cast<const uint2*>(sp));
+      const float2 s0 = __half22float2(*reinterpret_cast<const half2*>(&sh.x));
+      const float2 s1 = __half22float2(*reinterpret_cast<const half2*>(&sh.y));
+      v = make_float4(s0.x, s0.y, s1.x, s1.y);
+    } else {
+      v = make_float4(__half2float(sp[0]), __half2float(sp[1]),
+                      __half2float(sp[2]), __half2float(sp[3]));
+    }
+  }
+  reinterpret_cast<float4*>(out_f32)[i] = v;
+}
+
+// Zero-SMEM, Zero-Barrier Expert-Major W2 for K=512 (H%128==0, M<=24):
+//   - grid=(H/128, ngroups_max), 128 threads (4 warps, each warp owns 1
+//     contiguous 32-col tile and streams all 32 K-groups = 8 KiB contiguously).
+//   - All 48 CTAs of expert grp stream 1.5 MiB contiguous in HBM2 (725-750 GB/s),
+//     0 B SMEM, 0 barriers, <= 64 regs, lmem == 0B!
+__global__ __launch_bounds__(128, 8) void moe_qpn_w2_emajor_zb512_kernel(
+    const uint8_t* __restrict__ qcodes, const uint8_t* __restrict__ qscales,
+    const float* __restrict__ gscales, const half* __restrict__ act_slots,
+    const int32_t* __restrict__ perm, const int32_t* __restrict__ gids,
+    const int32_t* __restrict__ goff, float* __restrict__ out_f32, int N,
+    int topk, int ngroups_max) {
+  constexpr int K = 512;
+  constexpr int G = 32;
+  constexpr int SG_K = 16;
+
+  const int grp = static_cast<int>(blockIdx.y);
+  if (grp >= ngroups_max) return;
+  const int beg = __ldg(goff + grp);
+  const int end = __ldg(goff + grp + 1);
+  const int cnt = end - beg;
+  if (cnt <= 0) return;
+
+  const int tid = static_cast<int>(threadIdx.x);
+  const int warp = tid >> 5;
+  const int lane = tid & 31;
+  const int tile = static_cast<int>(blockIdx.x) * 4 + warp;
+  const int qp = (lane >> 2) & 3;
+  const int r = (lane & 3) + ((lane & 16) ? 4 : 0);
+  const int row0 = (lane & 1) + ((lane & 16) ? 4 : 0);
+  const int row2 = row0 | 2;
+  const int col0 = qp * 8 + (((lane >> 1) & 1) << 1);
+  const int lane_r0 = (lane & ~3) | (lane & 1);
+  const int lane_r2 = lane_r0 | 2;
+
+  const int e = __ldg(gids + grp);
+  const float ep_sc = __ldg(gscales + e) * 16384.0f;
+  const uint2* const cb =
+      reinterpret_cast<const uint2*>(qcodes) +
+      (static_cast<size_t>(e) * (N >> 5) + tile) * G * 32 + lane;
+  const uint8_t* const sb =
+      qscales + (static_cast<size_t>(e) * (N >> 5) + tile) * SG_K * 32 + lane;
+
+  for (int base = 0; base < cnt; base += 8) {
+    const int rows = min(8, cnt - base);
+    const int my_slot = (r < rows) ? __ldg(perm + beg + base + r) : -1;
+    const int my_tok =
+        (my_slot >= 0) ? moe_small_fast_div_tok(my_slot, topk) : -1;
+    const half* const xr =
+        (my_slot >= 0) ? (act_slots + static_cast<size_t>(my_slot) * K)
+                       : nullptr;
+    float c[8] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+
+    uint2 q0_n = __ldcs(cb);
+    uint2 q1_n = __ldcs(cb + 32);
+    uint8_t sc_n = __ldg(sb);
+#pragma unroll 1
+    for (int sgi = 0; sgi < SG_K; ++sgi) {
+      const uint2 q0 = q0_n;
+      const uint2 q1 = q1_n;
+      const uint8_t sc = sc_n;
+      if (sgi + 1 < SG_K) {
+        q0_n = __ldcs(cb + static_cast<size_t>((sgi + 1) * 2) * 32);
+        q1_n = __ldcs(cb + static_cast<size_t>((sgi + 1) * 2 + 1) * 32);
+        sc_n = __ldg(sb + static_cast<size_t>(sgi + 1) * 32);
+      }
+      const half2 sc2 = qpn_e8m0_to_half2(sc);
+      const int k0 = sgi * 32;
+      half2 b0, b1, b2, b3, b4, b5, b6, b7;
+      {
+        const uint4 a01 =
+            (xr != nullptr) ? __ldg(reinterpret_cast<const uint4*>(xr + k0))
+                            : make_uint4(0u, 0u, 0u, 0u);
+        const uint4 a23 =
+            (xr != nullptr) ? __ldg(reinterpret_cast<const uint4*>(xr + k0 + 8))
+                            : make_uint4(0u, 0u, 0u, 0u);
+        qpn_dequant8_tm(q0.x, sc2, b0, b1, b2, b3);
+        qpn_dequant8_tm(q0.y, sc2, b4, b5, b6, b7);
+        ONECAT_QPN_MMA_8N8K4(c, a01.x, a01.y,
+                             *reinterpret_cast<const uint32_t*>(&b0),
+                             *reinterpret_cast<const uint32_t*>(&b1));
+        ONECAT_QPN_MMA_8N8K4(c, a01.z, a01.w,
+                             *reinterpret_cast<const uint32_t*>(&b2),
+                             *reinterpret_cast<const uint32_t*>(&b3));
+        ONECAT_QPN_MMA_8N8K4(c, a23.x, a23.y,
+                             *reinterpret_cast<const uint32_t*>(&b4),
+                             *reinterpret_cast<const uint32_t*>(&b5));
+        ONECAT_QPN_MMA_8N8K4(c, a23.z, a23.w,
+                             *reinterpret_cast<const uint32_t*>(&b6),
+                             *reinterpret_cast<const uint32_t*>(&b7));
+      }
+      {
+        const uint4 a01 = (xr != nullptr)
+                              ? __ldg(reinterpret_cast<const uint4*>(xr + k0 + 16))
+                              : make_uint4(0u, 0u, 0u, 0u);
+        const uint4 a23 = (xr != nullptr)
+                              ? __ldg(reinterpret_cast<const uint4*>(xr + k0 + 24))
+                              : make_uint4(0u, 0u, 0u, 0u);
+        qpn_dequant8_tm(q1.x, sc2, b0, b1, b2, b3);
+        qpn_dequant8_tm(q1.y, sc2, b4, b5, b6, b7);
+        ONECAT_QPN_MMA_8N8K4(c, a01.x, a01.y,
+                             *reinterpret_cast<const uint32_t*>(&b0),
+                             *reinterpret_cast<const uint32_t*>(&b1));
+        ONECAT_QPN_MMA_8N8K4(c, a01.z, a01.w,
+                             *reinterpret_cast<const uint32_t*>(&b2),
+                             *reinterpret_cast<const uint32_t*>(&b3));
+        ONECAT_QPN_MMA_8N8K4(c, a23.x, a23.y,
+                             *reinterpret_cast<const uint32_t*>(&b4),
+                             *reinterpret_cast<const uint32_t*>(&b5));
+        ONECAT_QPN_MMA_8N8K4(c, a23.z, a23.w,
+                             *reinterpret_cast<const uint32_t*>(&b6),
+                             *reinterpret_cast<const uint32_t*>(&b7));
+      }
+    }
+    const int tok0 = __shfl_sync(0xFFFFFFFFu, my_tok, lane_r0);
+    const int tok2 = __shfl_sync(0xFFFFFFFFu, my_tok, lane_r2);
+    if (row0 < rows && tok0 >= 0) {
+      float* const dst0 =
+          out_f32 + static_cast<size_t>(tok0) * N + tile * 32 + col0;
+      atomicAdd(dst0 + 0, c[0] * ep_sc);
+      atomicAdd(dst0 + 1, c[1] * ep_sc);
+      atomicAdd(dst0 + 4, c[4] * ep_sc);
+      atomicAdd(dst0 + 5, c[5] * ep_sc);
+    }
+    if (row2 < rows && tok2 >= 0) {
+      float* const dst2 =
+          out_f32 + static_cast<size_t>(tok2) * N + tile * 32 + col0;
+      atomicAdd(dst2 + 0, c[2] * ep_sc);
+      atomicAdd(dst2 + 1, c[3] * ep_sc);
+      atomicAdd(dst2 + 4, c[6] * ep_sc);
+      atomicAdd(dst2 + 5, c[7] * ep_sc);
+    }
   }
 }
 

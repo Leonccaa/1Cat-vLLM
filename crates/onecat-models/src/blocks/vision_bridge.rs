@@ -2,15 +2,13 @@
 // Copyright (c) 2025-2026 1CatAI and contributors
 // 1Cat-vLLM 2.0.0 — Shared Multimodal Vision Bridge (`VisionBridge`) & Bounded LRU `VisionEmbedCache`.
 
-use std::collections::HashMap;
-
 use anyhow::{Result, bail};
 use onecat_ops::mem as ops_mem;
 use onecat_ops::vision as ops_vision;
-use onecat_ops::{DeviceMutPtr, DevicePtr, OnecatStream, Session};
+use onecat_ops::{Comm, DeviceMutPtr, DevicePtr, OnecatStream, Session, device_free_vram};
 use onecat_vision::{
-    MediaStepItem, RgbImage, VisionTower, VisionTowerConfig, VisionWorkspace, fnv1a_64_image,
-    smart_resize_grid,
+    MAX_VIT_SUBBATCH_MERGED_TOKENS, MediaStepItem, RgbImage, VisionTower, VisionTowerConfig,
+    VisionWorkspace, fnv1a_64_image, smart_resize_grid,
 };
 use onecat_weights::WeightArena;
 
@@ -18,187 +16,20 @@ use crate::VisionStepInput;
 
 #[path = "vision_bridge_inkling2.rs"]
 mod inkling2_bridge;
+#[path = "vision_bridge_budget.rs"]
+mod vision_bridge_budget;
+#[path = "vision_bridge_cache.rs"]
+mod vision_bridge_cache;
 use inkling2_bridge::Inkling2BridgeState;
+use vision_bridge_budget::{resolve_live_subbatch_limit, upload_resolved_embeds};
+pub use vision_bridge_cache::{
+    DEFAULT_VISION_CACHE_MAX_BYTES, DEFAULT_VISION_CACHE_MAX_ENTRIES, VisionCacheKey,
+    VisionEmbedCache,
+};
 
-/// Default maximum cached media entries in `VisionEmbedCache`.
-pub const DEFAULT_VISION_CACHE_MAX_ENTRIES: usize = 64;
-
-/// Default maximum host FP16 embedding memory budget in `VisionEmbedCache` (128 MiB).
-pub const DEFAULT_VISION_CACHE_MAX_BYTES: usize = 128 * 1024 * 1024;
-
-use onecat_vision::MAX_VIT_SUBBATCH_MERGED_TOKENS;
-
-/// Canonical lookup key for a projected image or video embedding slice.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub struct VisionCacheKey {
-    pub content_hash: u64,
-    pub grid_thw: [i32; 3],
-}
-
-#[derive(Debug, Clone)]
-struct CachedVisionEmbed {
-    embeds_fp16: Vec<u16>,
-    last_used_tick: u64,
-}
-
-impl CachedVisionEmbed {
-    #[inline]
-    fn byte_len(&self) -> usize {
-        self.embeds_fp16.len() * std::mem::size_of::<u16>()
-    }
-}
-
-/// Bounded cross-prompt LRU cache for projected ViT FP16 embeddings keyed by `(content_hash, grid_thw)`.
-///
-/// Even when the system prompt changes (causing a KV RadixCache miss), matching images/videos hit
-/// this cache and skip all ViT layers in `0 ms`, scattering cached FP16 embeddings directly into the
-/// LLM hidden states.
-#[derive(Debug, Clone)]
-pub struct VisionEmbedCache {
-    entries: HashMap<VisionCacheKey, CachedVisionEmbed>,
-    max_entries: usize,
-    max_bytes: usize,
-    used_bytes: usize,
-    tick: u64,
-    hits: u64,
-    misses: u64,
-}
-
-impl Default for VisionEmbedCache {
-    fn default() -> Self {
-        Self::new(
-            DEFAULT_VISION_CACHE_MAX_ENTRIES,
-            DEFAULT_VISION_CACHE_MAX_BYTES,
-        )
-    }
-}
-
-impl VisionEmbedCache {
-    pub fn new(max_entries: usize, max_bytes: usize) -> Self {
-        Self {
-            entries: HashMap::new(),
-            max_entries,
-            max_bytes,
-            used_bytes: 0,
-            tick: 0,
-            hits: 0,
-            misses: 0,
-        }
-    }
-
-    #[inline]
-    pub fn cache_hits(&self) -> u64 {
-        self.hits
-    }
-
-    #[inline]
-    pub fn cache_misses(&self) -> u64 {
-        self.misses
-    }
-
-    #[inline]
-    pub fn len(&self) -> usize {
-        self.entries.len()
-    }
-
-    #[inline]
-    pub fn is_empty(&self) -> bool {
-        self.entries.is_empty()
-    }
-
-    #[inline]
-    pub fn used_bytes(&self) -> usize {
-        self.used_bytes
-    }
-
-    #[inline]
-    pub fn max_entries(&self) -> usize {
-        self.max_entries
-    }
-
-    #[inline]
-    pub fn max_bytes(&self) -> usize {
-        self.max_bytes
-    }
-
-    pub fn clear(&mut self) {
-        self.entries.clear();
-        self.used_bytes = 0;
-    }
-
-    /// Looks up a cached FP16 embedding slice, updating LRU recency and hit/miss counters.
-    pub fn get(&mut self, key: VisionCacheKey) -> Option<&[u16]> {
-        self.tick = self.tick.wrapping_add(1);
-        let now = self.tick;
-        if let Some(entry) = self.entries.get_mut(&key) {
-            entry.last_used_tick = now;
-            self.hits += 1;
-            Some(entry.embeds_fp16.as_slice())
-        } else {
-            self.misses += 1;
-            None
-        }
-    }
-
-    /// Non-mutating lookup used after `get()` has already recorded recency and hit counts.
-    #[inline]
-    pub fn peek(&self, key: VisionCacheKey) -> Option<&[u16]> {
-        self.entries.get(&key).map(|e| e.embeds_fp16.as_slice())
-    }
-
-    /// Inserts projected FP16 embeddings `[merged_tokens * hidden_size]` under `key`, evicting
-    /// least-recently-used entries as needed to stay within `(max_entries, max_bytes)`.
-    /// Returns `false` if the entry is invalid or larger than the total cache byte cap.
-    pub fn insert(
-        &mut self,
-        key: VisionCacheKey,
-        merged_tokens: usize,
-        hidden_size: usize,
-        embeds_fp16: Vec<u16>,
-    ) -> bool {
-        if key.content_hash == 0
-            || merged_tokens == 0
-            || hidden_size == 0
-            || self.max_entries == 0
-            || embeds_fp16.len() != merged_tokens.saturating_mul(hidden_size)
-        {
-            return false;
-        }
-        let bytes = embeds_fp16.len() * std::mem::size_of::<u16>();
-        if bytes > self.max_bytes {
-            return false;
-        }
-        if let Some(prev) = self.entries.remove(&key) {
-            self.used_bytes = self.used_bytes.saturating_sub(prev.byte_len());
-        }
-        while !self.entries.is_empty()
-            && (self.entries.len() >= self.max_entries
-                || self.used_bytes.saturating_add(bytes) > self.max_bytes)
-        {
-            let lru_key = self
-                .entries
-                .iter()
-                .min_by_key(|(_, e)| e.last_used_tick)
-                .map(|(k, _)| *k);
-            let Some(evict_k) = lru_key else {
-                break;
-            };
-            if let Some(evicted) = self.entries.remove(&evict_k) {
-                self.used_bytes = self.used_bytes.saturating_sub(evicted.byte_len());
-            }
-        }
-        self.tick = self.tick.wrapping_add(1);
-        self.used_bytes = self.used_bytes.saturating_add(bytes);
-        self.entries.insert(
-            key,
-            CachedVisionEmbed {
-                embeds_fp16,
-                last_used_tick: self.tick,
-            },
-        );
-        true
-    }
-}
+#[path = "vision_bridge_staged.rs"]
+mod staged;
+use staged::{IDLE_VISION_BYTES, keeps_scratch};
 
 /// Optional external cache hook for projected image embeddings (device-resident override seam).
 pub trait VisionEmbedCacheHook: Send {
@@ -219,9 +50,10 @@ pub trait VisionEmbedCacheHook: Send {
     }
 }
 
-enum ResolvedVisionItem {
+pub(super) enum ResolvedVisionItem {
     DeviceHit { ptr: DevicePtr, tokens: usize },
     HostHit { key: VisionCacheKey, tokens: usize },
+    Precomputed { input_idx: usize, tokens: usize },
     Miss { miss_idx: usize, tokens: usize },
 }
 
@@ -267,58 +99,6 @@ fn resolve_cache_key(vi: &VisionStepInput, cfg: &VisionTowerConfig) -> VisionCac
     }
 }
 
-#[allow(clippy::too_many_arguments)]
-fn upload_resolved_embeds(
-    sess: &Session,
-    ws: &mut VisionWorkspace,
-    embed_cache: &VisionEmbedCache,
-    resolved: &[ResolvedVisionItem],
-    miss_host: Option<(&[u16], &[usize])>,
-    total_tokens: usize,
-    hidden: usize,
-    stream: OnecatStream,
-) -> Result<()> {
-    ws.ensure_vision_embeds_capacity(sess, total_tokens, hidden)?;
-    let dst_base = ws.vision_embeds_mut_ptr();
-    let mut tok_off = 0usize;
-    for item in resolved {
-        match *item {
-            ResolvedVisionItem::DeviceHit { ptr, tokens } => {
-                ops_mem::memcpy_d2d_async(
-                    dst_base.elem_add::<u16>(tok_off * hidden),
-                    ptr,
-                    tokens * hidden * 2,
-                    stream,
-                )?;
-                tok_off += tokens;
-            }
-            ResolvedVisionItem::HostHit { key, tokens } => {
-                let Some(slice) = embed_cache.peek(key) else {
-                    bail!("VisionEmbedCache hit entry missing before upload");
-                };
-                ops_mem::memcpy_h2d_slice_async(
-                    dst_base.elem_add::<u16>(tok_off * hidden),
-                    slice,
-                    stream,
-                )?;
-                tok_off += tokens;
-            }
-            ResolvedVisionItem::Miss { miss_idx, tokens } => {
-                if let Some((host, offsets)) = miss_host {
-                    let start = offsets[miss_idx] * hidden;
-                    ops_mem::memcpy_h2d_slice_async(
-                        dst_base.elem_add::<u16>(tok_off * hidden),
-                        &host[start..start + tokens * hidden],
-                        stream,
-                    )?;
-                }
-                tok_off += tokens;
-            }
-        }
-    }
-    Ok(())
-}
-
 /// Consolidated VisionTower loader, cross-prompt `VisionEmbedCache`, multi-frame video encoder,
 /// and `<|image_pad|>` / `<|video_pad|>` scatter injector.
 pub struct VisionBridge {
@@ -328,11 +108,13 @@ pub struct VisionBridge {
     embed_cache: VisionEmbedCache,
     expected_text_hidden: i32,
     pending_vision_tokens: i32,
+    /// Pictures of the prepared step, encoded once its forward pass begins.
+    staged: Vec<VisionStepInput>,
+    /// Scratch bytes `keeps_scratch` has already agreed to.
+    kept_bytes: usize,
 }
 
 impl VisionBridge {
-    /// Post-KV physical VRAM reserve for lazy `VisionWorkspace` growth (`384 MiB`) when `.1cw`
-    /// packs `VisionTower` weights; returns `0` on text-only packs.
     #[inline]
     pub fn estimated_post_kv_workspace_bytes(arena: &WeightArena) -> usize {
         if onecat_vision::has_vision_weights(arena) {
@@ -367,6 +149,8 @@ impl VisionBridge {
             embed_cache: VisionEmbedCache::default(),
             expected_text_hidden,
             pending_vision_tokens: 0,
+            staged: Vec::new(),
+            kept_bytes: IDLE_VISION_BYTES,
         })
     }
 
@@ -395,6 +179,13 @@ impl VisionBridge {
     }
 
     #[inline]
+    pub fn workspace_retained_bytes(&self) -> usize {
+        self.workspace
+            .as_ref()
+            .map_or(0, VisionWorkspace::retained_bytes)
+    }
+
+    #[inline]
     pub fn pending_tokens(&self) -> i32 {
         self.pending_vision_tokens
     }
@@ -402,6 +193,7 @@ impl VisionBridge {
     #[inline]
     pub fn clear_pending(&mut self) {
         self.pending_vision_tokens = 0;
+        self.staged.clear();
     }
 
     #[inline]
@@ -433,7 +225,7 @@ impl VisionBridge {
         vision_inputs: &[VisionStepInput],
         stream: OnecatStream,
     ) -> Result<i32> {
-        self.prepare_prefill_with_cache(sess, is_pure_decode, vision_inputs, None, stream)
+        self.prepare_prefill_with_cache(sess, None, is_pure_decode, vision_inputs, None, stream)
     }
 
     /// Same as `prepare_prefill`, also consulting an optional external `VisionEmbedCacheHook`
@@ -441,6 +233,7 @@ impl VisionBridge {
     pub fn prepare_prefill_with_cache(
         &mut self,
         sess: &Session,
+        comm: Option<&Comm>,
         is_pure_decode: bool,
         vision_inputs: &[VisionStepInput],
         mut cache: Option<&mut dyn VisionEmbedCacheHook>,
@@ -451,15 +244,19 @@ impl VisionBridge {
             return Ok(0);
         }
         if vision_inputs.is_empty() {
-            // Keep small thumbnails and reuse the workspace across successive media
-            // prefills. Only retire large ViT scratch on a text prefill, after the
-            // preceding scatter. Decode graphs never own these buffers.
-            const IDLE_VISION_BYTES: usize = 64 * 1024 * 1024;
-            if let Some(ws) = self.workspace.as_mut()
-                && ws.retained_bytes() > IDLE_VISION_BYTES
-            {
-                ops_mem::stream_sync(stream)?;
-                *ws = VisionWorkspace::empty(sess)?;
+            // Reuse the workspace across media prefills. Retire large ViT scratch only on a text
+            // prefill, after the preceding scatter, and only if device memory is short. Decode
+            // graphs never own these buffers.
+            if let Some(ws) = self.workspace.as_mut() {
+                let held = ws.retained_bytes();
+                if held > self.kept_bytes {
+                    if keeps_scratch(held, device_free_vram(sess.device_id())?) {
+                        self.kept_bytes = held;
+                    } else {
+                        ops_mem::stream_sync(stream)?;
+                        *ws = VisionWorkspace::empty(sess)?;
+                    }
+                }
             }
             return Ok(0);
         }
@@ -492,6 +289,14 @@ impl VisionBridge {
         for (i, vi) in vision_inputs.iter().enumerate() {
             let tokens = vi.step_token_positions.len();
             all_positions.extend_from_slice(&vi.step_token_positions);
+            if vi.precomputed_embeds_fp16.is_some() {
+                has_any_hit = true;
+                resolved.push(ResolvedVisionItem::Precomputed {
+                    input_idx: i,
+                    tokens,
+                });
+                continue;
+            }
             let key = resolve_cache_key(vi, vt.config());
             let expected_elems = tokens.saturating_mul(hidden);
 
@@ -522,12 +327,13 @@ impl VisionBridge {
             return Ok(0);
         }
 
-        // Fast path: 100% VisionEmbedCache hit — skip ALL ViT layers in 0 ms!
+        // Fast path: 100% VisionEmbedCache / precomputed hit — skip ALL ViT layers in 0 ms!
         if miss_entries.is_empty() {
             upload_resolved_embeds(
                 sess,
                 ws,
                 &self.embed_cache,
+                vision_inputs,
                 &resolved,
                 None,
                 total_tokens,
@@ -565,8 +371,13 @@ impl VisionBridge {
                 });
             }
         }
-        // Bound simultaneous scratch allocations to the same budget as a single image.
-        if miss_entries.len() > 1 && total_miss_tokens > MAX_VIT_SUBBATCH_MERGED_TOKENS {
+        // Ranks that share a batch must cut it alike, whatever each has free: `stage_prefill` has
+        // taken the memory for the largest one.
+        let subbatch_limit = match comm {
+            Some(_) => MAX_VIT_SUBBATCH_MERGED_TOKENS,
+            None => resolve_live_subbatch_limit(sess, vt, ws, MAX_VIT_SUBBATCH_MERGED_TOKENS),
+        };
+        if miss_entries.len() > 1 && total_miss_tokens > subbatch_limit {
             let mut miss_host = vec![0u16; total_miss_tokens.saturating_mul(hidden)];
             let mut miss_offsets: Vec<usize> = Vec::with_capacity(miss_entries.len());
             let mut m_off = 0usize;
@@ -580,7 +391,7 @@ impl VisionBridge {
                 let mut sb_tokens = 0usize;
                 while idx < miss_entries.len() {
                     let next_toks = miss_entries[idx].2;
-                    if sb_tokens > 0 && sb_tokens + next_toks > MAX_VIT_SUBBATCH_MERGED_TOKENS {
+                    if sb_tokens > 0 && sb_tokens + next_toks > subbatch_limit {
                         break;
                     }
                     sb_tokens += next_toks;
@@ -594,7 +405,7 @@ impl VisionBridge {
                         sb_tokens
                     );
                 }
-                let sub_ptr = vt.encode_prepared(sess, ws, &batch, stream)?;
+                let sub_ptr = vt.encode_prepared(sess, comm, ws, &batch, stream)?;
                 let mut local_off = 0usize;
                 for &(_, key, m_toks) in &miss_entries[sb_start..idx] {
                     if let Some(ref mut ext) = cache {
@@ -621,6 +432,7 @@ impl VisionBridge {
                 sess,
                 ws,
                 &self.embed_cache,
+                vision_inputs,
                 &resolved,
                 Some((&miss_host, &miss_offsets)),
                 total_tokens,
@@ -654,7 +466,7 @@ impl VisionBridge {
                 total_miss_tokens
             );
         }
-        let miss_out_ptr = vt.encode_prepared(sess, ws, &batch, stream)?;
+        let miss_out_ptr = vt.encode_prepared(sess, comm, ws, &batch, stream)?;
 
         let mut miss_offsets: Vec<usize> = Vec::with_capacity(miss_entries.len());
         let mut m_off = 0usize;
@@ -707,6 +519,7 @@ impl VisionBridge {
                 sess,
                 ws,
                 &self.embed_cache,
+                vision_inputs,
                 &resolved,
                 Some((&miss_host, &miss_offsets)),
                 total_tokens,
@@ -743,6 +556,9 @@ impl VisionBridge {
         num_text_tokens: i32,
         stream: OnecatStream,
     ) -> Result<()> {
+        if !self.staged.is_empty() {
+            bail!("{} staged picture(s) were never encoded", self.staged.len());
+        }
         if self.pending_vision_tokens > 0 {
             if let Some(ref ink) = self.inkling2 {
                 return ink.scatter(
@@ -766,6 +582,34 @@ impl VisionBridge {
             }
         }
         Ok(())
+    }
+
+    /// Pre-encodes uncached `vision_inputs` into `VisionEmbedCache` during idle cycles
+    /// without staging scatter tokens (`pending_vision_tokens` stays 0). Bit-exact with prefill.
+    pub fn warm_cache(
+        &mut self,
+        sess: &Session,
+        vision_inputs: &[VisionStepInput],
+        stream: OnecatStream,
+    ) -> Result<usize> {
+        if vision_inputs.is_empty() || !self.has_vision() {
+            return Ok(0);
+        }
+        if let Some(vt) = self.tower.as_ref() {
+            let all_cached = vision_inputs.iter().all(|vi| {
+                vi.precomputed_embeds_fp16.is_some()
+                    || self
+                        .embed_cache
+                        .peek(resolve_cache_key(vi, vt.config()))
+                        .is_some()
+            });
+            if all_cached {
+                return Ok(0);
+            }
+        }
+        let n = self.prepare_prefill(sess, false, vision_inputs, stream)?;
+        self.clear_pending();
+        Ok(n as usize)
     }
 
     /// One-shot encode (with `VisionEmbedCache` skip) and scatter into `text_embeds_inout`.

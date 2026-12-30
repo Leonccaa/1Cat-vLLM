@@ -466,7 +466,7 @@ fn collect_shard_set(dir: &Path, prefix: &str, total: usize, width: usize) -> Re
     Ok(indexed.into_iter().map(|(_, p)| p).collect())
 }
 
-fn resolve_gguf_paths(path: &Path) -> Result<Vec<PathBuf>> {
+pub(crate) fn resolve_gguf_paths(path: &Path) -> Result<Vec<PathBuf>> {
     if path.is_file() {
         if let Some(fname) = path.file_name().and_then(|s| s.to_str())
             && let Some((prefix, _idx, total, width)) = parse_gguf_shard_name(fname)

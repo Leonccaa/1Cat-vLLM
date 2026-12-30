@@ -19,8 +19,8 @@ use onecat_ops::{
 use crate::GraphCaptureDims;
 use crate::blocks::{LayerCancelPacer, SplitSave, StepCancelContext, require_comm};
 
+use super::decode_rows::{decode_rows_fit, forward_decode_rows, try_decode_rows};
 use super::dsa::DsaLayerArgs;
-use super::m8_pack::{M8_PACKED_MAX_TOKENS, forward_m8_packed, forward_m8_packed_relu2};
 use super::types::{
     Mistral5BlockWeights, Mistral5DenseFfnWeights, Mistral5ExecView, Mistral5FfnWeights,
     Mistral5GdpWeights, Mistral5MixerWeights, WideResLogits, even_rows,
@@ -501,12 +501,11 @@ impl Mistral5ExecView<'_> {
         let fused_stride = ((qkv_gate_dim + db_dim) as usize).next_multiple_of(32) as i32;
         let norm1 = DevicePtr::from_buf(&sc.d_norm1);
 
-        if (1..=M8_PACKED_MAX_TOKENS).contains(&num_tokens)
-            && let Some(ref m8) = gdp.wqkv_gate_m8
-        {
-            forward_m8_packed(
-                m8,
+        if decode_rows_fit(num_tokens, h) {
+            forward_decode_rows(
                 norm1,
+                gdp.wqkv_gate.as_ptr(),
+                [fused_stride, h],
                 DeviceMutPtr::from_buf(&sc.d_qkv_gate),
                 num_tokens,
                 stream,
@@ -515,7 +514,7 @@ impl Mistral5ExecView<'_> {
             gemm_fp16(
                 sess,
                 norm1,
-                DevicePtr::from_buf(&gdp.wqkv_gate),
+                gdp.wqkv_gate.as_ptr(),
                 DeviceMutPtr::from_buf(&sc.d_qkv_gate),
                 num_tokens,
                 fused_stride,
@@ -582,17 +581,14 @@ impl Mistral5ExecView<'_> {
             },
         )?;
 
-        if (1..=M8_PACKED_MAX_TOKENS).contains(&num_tokens)
-            && let Some(ref m8) = gdp.o_proj_m8
-        {
-            forward_m8_packed(
-                m8,
-                DevicePtr::from_buf(&sc.d_gdp_out),
-                DeviceMutPtr::from_buf(&sc.d_update),
-                num_tokens,
-                stream,
-            )?;
-        } else {
+        if !try_decode_rows(
+            &gdp.o_proj,
+            DevicePtr::from_buf(&sc.d_gdp_out),
+            DeviceMutPtr::from_buf(&sc.d_update),
+            num_tokens,
+            None,
+            stream,
+        )? {
             let (ws, ws_b) = (sc.d_workspace.as_mut_ptr(), sc.d_workspace.len());
             gdp.o_proj.forward(
                 sess,
@@ -628,18 +624,14 @@ impl Mistral5ExecView<'_> {
     ) -> Result<()> {
         let (sh, sc) = (self.shared, self.scratch);
         let (ws, ws_b) = (sc.d_workspace.as_mut_ptr(), sc.d_workspace.len());
-        if (1..=M8_PACKED_MAX_TOKENS).contains(&num_tokens)
-            && let Some(ref m8) = dense.w1_m8
-        {
-            forward_m8_packed_relu2(
-                m8,
-                DevicePtr::from_buf(&sc.d_norm1),
-                DeviceMutPtr::from_buf(&sc.d_ffn_inter),
-                num_tokens,
-                sh.moe_clamp_limit,
-                stream,
-            )?;
-        } else {
+        if !try_decode_rows(
+            &dense.w1,
+            DevicePtr::from_buf(&sc.d_norm1),
+            DeviceMutPtr::from_buf(&sc.d_ffn_inter),
+            num_tokens,
+            Some(sh.moe_clamp_limit),
+            stream,
+        )? {
             dense.w1.forward(
                 sess,
                 sc.d_norm1.as_ptr(),
@@ -657,17 +649,14 @@ impl Mistral5ExecView<'_> {
                 stream,
             )?;
         }
-        if (1..=M8_PACKED_MAX_TOKENS).contains(&num_tokens)
-            && let Some(ref m8) = dense.w2_m8
-        {
-            forward_m8_packed(
-                m8,
-                DevicePtr::from_buf(&sc.d_ffn_inter),
-                DeviceMutPtr::from_buf(&sc.d_update),
-                num_tokens,
-                stream,
-            )?;
-        } else {
+        if !try_decode_rows(
+            &dense.w2,
+            DevicePtr::from_buf(&sc.d_ffn_inter),
+            DeviceMutPtr::from_buf(&sc.d_update),
+            num_tokens,
+            None,
+            stream,
+        )? {
             dense.w2.forward(
                 sess,
                 sc.d_ffn_inter.as_ptr(),

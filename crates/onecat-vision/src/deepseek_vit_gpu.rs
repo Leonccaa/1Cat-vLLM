@@ -65,6 +65,11 @@ pub struct DeepseekV41VisionTower {
     image_newline: DeviceBuffer,
     // Small host-RAM LRU cache of encoded `[num_tokens, text_hidden]` FP16 spans keyed by content_hash.
     span_cache: VecDeque<(u64, usize, Vec<u16>)>,
+    // Persistent staging buffers populated inside `prepare_prefill` (under TP lockstep)
+    // so `scatter_prepared` inside `forward_prepared` performs zero `cudaMalloc`/`cudaFree`/sync.
+    d_staged_spans: Option<DeviceBuffer>,
+    d_staged_pos: Option<DeviceBuffer>,
+    staged_token_count: i32,
 }
 
 impl DeepseekV41VisionTower {
@@ -181,7 +186,134 @@ impl DeepseekV41VisionTower {
             image_end,
             image_newline,
             span_cache: VecDeque::with_capacity(DSV41_VISION_CACHE_CAP),
+            d_staged_spans: None,
+            d_staged_pos: None,
+            staged_token_count: 0,
         }))
+    }
+
+    /// Clears any staged vision tokens from a prior step without freeing reusable staging VRAM.
+    #[inline]
+    pub fn clear_prepared(&mut self) {
+        self.staged_token_count = 0;
+    }
+
+    /// Encodes all cache-miss DeepSeek-V4.1 images and stages the combined FP16 spans + token
+    /// positions into persistent device buffers.
+    ///
+    /// All ephemeral ViT `cudaMalloc`/`cudaFree` allocations and host transfers complete and
+    /// synchronize before this method returns, so callers can run it inside a TP lockstep
+    /// barrier before entering `forward_prepared` (preventing NVIDIA R570+/R580 driver UVA
+    /// lock deadlocks against GPU-spinning NVLink P2P collectives).
+    pub fn prepare_prefill(
+        &mut self,
+        sess: &Session,
+        items: &[DeepseekV41VisionWork<'_>],
+        stream: OnecatStream,
+    ) -> Result<i32> {
+        self.staged_token_count = 0;
+        if items.is_empty() {
+            return Ok(0);
+        }
+        let text_h = self.cfg.text_hidden_size;
+        let mut flat_spans: Vec<u16> = Vec::new();
+        let mut flat_pos: Vec<i32> = Vec::new();
+
+        for item in items {
+            if item.step_token_positions.is_empty() {
+                continue;
+            }
+            if self.lookup_cache(item.content_hash).is_none() {
+                let (d_span, n_tok) = self.encode_one_image_gpu(sess, item.image, stream)?;
+                let mut host = vec![0u16; n_tok * text_h];
+                d_span.copy_to_host_slice(&mut host, stream)?;
+                ops_mem::stream_sync(stream)?;
+                drop(d_span);
+                self.insert_cache(item.content_hash, n_tok, host);
+            }
+            let cached = self.lookup_cache(item.content_hash).ok_or_else(|| {
+                anyhow::anyhow!("DeepSeek-V4.1 vision span missing after cache insertion")
+            })?;
+            let n_span_tokens = cached.len() / text_h;
+            if n_span_tokens != item.step_token_positions.len() {
+                bail!(
+                    "DeepSeek-V4.1 vision produced {n_span_tokens} tokens != {} step_token_positions",
+                    item.step_token_positions.len()
+                );
+            }
+            flat_spans.extend_from_slice(cached);
+            flat_pos.extend_from_slice(item.step_token_positions);
+        }
+
+        if flat_pos.is_empty() {
+            return Ok(0);
+        }
+
+        let need_span_bytes = flat_spans.len() * 2;
+        let grow_spans = self
+            .d_staged_spans
+            .as_ref()
+            .is_none_or(|b| b.len() < need_span_bytes);
+        let need_pos_bytes = flat_pos.len() * 4;
+        let grow_pos = self
+            .d_staged_pos
+            .as_ref()
+            .is_none_or(|b| b.len() < need_pos_bytes);
+        if (grow_spans && self.d_staged_spans.is_some())
+            || (grow_pos && self.d_staged_pos.is_some())
+        {
+            ops_mem::stream_sync(stream)?;
+        }
+        if grow_spans {
+            self.d_staged_spans = None;
+            self.d_staged_spans = Some(sess.alloc_buffer(need_span_bytes)?);
+        }
+        if grow_pos {
+            self.d_staged_pos = None;
+            self.d_staged_pos = Some(sess.alloc_buffer(need_pos_bytes)?);
+        }
+
+        let d_spans = self.d_staged_spans.as_ref().ok_or_else(|| {
+            anyhow::anyhow!("DeepSeek-V4.1 vision d_staged_spans missing after allocation")
+        })?;
+        let d_pos = self.d_staged_pos.as_ref().ok_or_else(|| {
+            anyhow::anyhow!("DeepSeek-V4.1 vision d_staged_pos missing after allocation")
+        })?;
+        d_spans.copy_from_host_slice(&flat_spans, stream)?;
+        d_pos.copy_from_host_slice(&flat_pos, stream)?;
+        ops_mem::stream_sync(stream)?;
+
+        self.staged_token_count = flat_pos.len() as i32;
+        Ok(self.staged_token_count)
+    }
+
+    /// Scatters embeddings staged by [`Self::prepare_prefill`] into `text_embeds_inout`.
+    ///
+    /// Performs zero `cudaMalloc`/`cudaFree`, zero host copies, and zero stream syncs, making
+    /// it safe to execute inside `forward_prepared` alongside GPU-spinning NVLink P2P kernels.
+    pub fn scatter_prepared(
+        &mut self,
+        text_embeds_inout: DeviceMutPtr,
+        num_text_tokens: i32,
+        stream: OnecatStream,
+    ) -> Result<i32> {
+        let n_tok = std::mem::take(&mut self.staged_token_count);
+        if n_tok <= 0 {
+            return Ok(0);
+        }
+        let (Some(d_spans), Some(d_pos)) = (&self.d_staged_spans, &self.d_staged_pos) else {
+            bail!("DeepSeek-V4.1 vision scatter_prepared called without staged buffers");
+        };
+        ops_vision::scatter_embed_fp16(
+            DevicePtr::from_buf(d_spans),
+            DevicePtr::from_buf(d_pos),
+            text_embeds_inout,
+            n_tok,
+            num_text_tokens,
+            self.cfg.text_hidden_size as i32,
+            stream,
+        )?;
+        Ok(n_tok)
     }
 
     /// Encodes all staged DeepSeek-V4.1 images (hitting the host LRU cache when repeated)
@@ -194,50 +326,13 @@ impl DeepseekV41VisionTower {
         num_text_tokens: i32,
         stream: OnecatStream,
     ) -> Result<i32> {
-        if items.is_empty() {
+        let prepared = self.prepare_prefill(sess, items, stream)?;
+        if prepared == 0 {
             return Ok(0);
         }
-        let mut total_scattered = 0i32;
-        let text_h = self.cfg.text_hidden_size;
-        for item in items {
-            if item.step_token_positions.is_empty() {
-                continue;
-            }
-            let d_span = if let Some(cached) = self.lookup_cache(item.content_hash) {
-                let buf = sess.alloc_buffer(cached.len() * 2)?;
-                buf.copy_from_host_slice(cached, stream)?;
-                buf
-            } else {
-                let (buf, n_tok) = self.encode_one_image_gpu(sess, item.image, stream)?;
-                let mut host = vec![0u16; n_tok * text_h];
-                buf.copy_to_host_slice(&mut host, stream)?;
-                ops_mem::stream_sync(stream)?;
-                self.insert_cache(item.content_hash, n_tok, host);
-                buf
-            };
-
-            let n_span_tokens = d_span.len() / (text_h * 2);
-            if n_span_tokens != item.step_token_positions.len() {
-                bail!(
-                    "DeepSeek-V4.1 vision produced {n_span_tokens} tokens != {} step_token_positions",
-                    item.step_token_positions.len()
-                );
-            }
-            let d_pos = sess.alloc_buffer(item.step_token_positions.len() * 4)?;
-            d_pos.copy_from_host_slice(item.step_token_positions, stream)?;
-            ops_vision::scatter_embed_fp16(
-                DevicePtr::from_buf(&d_span),
-                DevicePtr::from_buf(&d_pos),
-                text_embeds_inout,
-                n_span_tokens as i32,
-                num_text_tokens,
-                text_h as i32,
-                stream,
-            )?;
-            ops_mem::stream_sync(stream)?;
-            total_scattered += n_span_tokens as i32;
-        }
-        Ok(total_scattered)
+        let scattered = self.scatter_prepared(text_embeds_inout, num_text_tokens, stream)?;
+        ops_mem::stream_sync(stream)?;
+        Ok(scattered)
     }
 
     fn lookup_cache(&self, content_hash: u64) -> Option<&[u16]> {
@@ -551,6 +646,8 @@ impl DeepseekV41VisionTower {
             row_bytes,
             stream,
         )?;
+        // Drain GPU copies reading ephemeral ViT/aligner buffers before dropping them.
+        ops_mem::stream_sync(stream)?;
         Ok((d_span, n_tok))
     }
 }

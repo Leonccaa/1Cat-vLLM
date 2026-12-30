@@ -4,6 +4,8 @@
 //
 // Zero unsafe. Zero production `.unwrap()/.expect()`.
 
+use std::sync::Arc;
+
 use anyhow::Result;
 use onecat_ops::{DeviceBuffer, DevicePtr, OnecatStream, Session};
 use onecat_weights::{MuseGlimmerPackMeta, WeightArena};
@@ -75,7 +77,7 @@ pub(super) struct MuseGlimmerShared {
     pub(super) embed_tokens: DevicePtr,
     pub(super) final_norm: DevicePtr,
     pub(super) layers: Vec<MuseGlimmerLayerWeights>,
-    pub(super) cos_sin_cache: DeviceBuffer,
+    pub(super) cos_sin_cache: Arc<DeviceBuffer>,
     pub(super) d_ones_h: DeviceBuffer,
     pub(super) d_ones_d: DeviceBuffer,
     pub(super) kv_arena: PagedKvArena,

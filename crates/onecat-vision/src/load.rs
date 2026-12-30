@@ -70,6 +70,17 @@ pub fn interpolate_pos_embed_fp16(
     merge_size: usize,
     merge_grouped: bool,
 ) -> Result<Vec<u16>> {
+    interpolate_pos_embed_rows_fp16(pe, grid_hw, merge_size, merge_grouped, 0..usize::MAX)
+}
+
+/// `interpolate_pos_embed_fp16` for the patches in `rows` only (cut to the batch).
+pub fn interpolate_pos_embed_rows_fp16(
+    pe: &VisionPosEmbed,
+    grid_hw: &[i32],
+    merge_size: usize,
+    merge_grouped: bool,
+    rows: std::ops::Range<usize>,
+) -> Result<Vec<u16>> {
     if !grid_hw.len().is_multiple_of(2) || merge_size == 0 || pe.num_grid_per_side == 0 {
         bail!("interpolate_pos_embed_fp16: invalid grid_hw or merge_size");
     }
@@ -102,7 +113,9 @@ pub fn interpolate_pos_embed_fp16(
         }
     }
 
-    let mut out = vec![0u16; total_patches * d];
+    let end = rows.end.min(total_patches);
+    let coords = &coords[rows.start.min(end)..end];
+    let mut out = vec![0u16; coords.len() * d];
     fill_rows(&mut out, d, |first, part| {
         for (dst, &(hi, wi)) in part.chunks_exact_mut(d).zip(&coords[first..]) {
             let hf = (hi.floor() as usize).min(n - 1);

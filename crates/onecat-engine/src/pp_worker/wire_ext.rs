@@ -3,10 +3,13 @@
 // 1Cat-vLLM 2.0.0 — Backwards-Clean PP Wire Extensions (Logit Bias, Token Bitmasks & Logprobs).
 
 use anyhow::{Result, bail};
+use onecat_kv::{StateL2DemoteOp, StateL2PromoteOp};
 
+use crate::engine::host_state_slab::require_state_slab;
 use crate::request::TokenLogprobInfo;
 
 use super::block_table_sync::BlockTableDelta;
+use super::wire::PrefixControlDelta;
 use super::wire_codec::{PpStepWire, WireReader, WireWriter};
 
 const EXT_LOGIT_BIAS: u8 = 1 << 0;
@@ -40,6 +43,73 @@ pub(crate) fn widest_draft_count(verify_len_per_seq: &[usize]) -> usize {
         .iter()
         .max()
         .map_or(0, |len| len.saturating_sub(1))
+}
+
+/// The host state copies of one step: the demotions run before the promotions.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct StateTierOps {
+    pub(super) demotes: Vec<StateL2DemoteOp>,
+    pub(super) promotes: Vec<StateL2PromoteOp>,
+}
+
+/// For a stage that reports no host state slots (the looped ones): a state copy sent to it is an error.
+pub(super) fn refuse_state_tier(deltas: &[PrefixControlDelta]) -> Result<()> {
+    let copies = |d: &PrefixControlDelta| matches!(d, PrefixControlDelta::StateTier(_));
+    if deltas.iter().any(copies) {
+        require_state_slab(None::<()>)?;
+    }
+    Ok(())
+}
+
+/// Wire size of one `StateL2DemoteOp` or `StateL2PromoteOp`.
+const STATE_OP_BYTES: usize = 16;
+
+impl StateTierOps {
+    pub(super) fn encode_into(&self, w: &mut WireWriter) {
+        w.u32(self.demotes.len() as u32);
+        for op in &self.demotes {
+            w.u64(op.block_hash);
+            w.u32(op.src_l1_slot as u32);
+            w.u32(op.l2_state_slot as u32);
+        }
+        w.u32(self.promotes.len() as u32);
+        for op in &self.promotes {
+            w.u64(op.block_hash);
+            w.u32(op.l2_state_slot as u32);
+            w.u32(op.dst_l1_slot as u32);
+        }
+    }
+
+    pub(super) fn decode_from(r: &mut WireReader<'_>) -> Result<Self> {
+        let count = |r: &mut WireReader<'_>| -> Result<usize> {
+            let n = r.u32()? as usize;
+            if n > r.remaining() / STATE_OP_BYTES {
+                bail!(
+                    "wire frame truncated for {n} state copies (remaining {} bytes)",
+                    r.remaining()
+                );
+            }
+            Ok(n)
+        };
+        let mut demotes = Vec::new();
+        for _ in 0..count(r)? {
+            demotes.push(StateL2DemoteOp {
+                block_hash: r.u64()?,
+                src_l1_slot: r.u32()? as usize,
+                l2_state_slot: r.u32()? as usize,
+                ahead: false,
+            });
+        }
+        let mut promotes = Vec::new();
+        for _ in 0..count(r)? {
+            promotes.push(StateL2PromoteOp {
+                block_hash: r.u64()?,
+                l2_state_slot: r.u32()? as usize,
+                dst_l1_slot: r.u32()? as usize,
+            });
+        }
+        Ok(Self { demotes, promotes })
+    }
 }
 
 #[derive(Debug, Default)]
@@ -459,6 +529,7 @@ pub(super) struct StageReadyReport {
     pub(super) usable_kv_blocks: usize,
     pub(super) usable_gdn_slots: usize,
     pub(super) num_prefix_slots: usize,
+    pub(super) l2_state_slots: usize,
     pub(super) graph_max_kv_len: i32,
     pub(super) captured_buckets: Vec<usize>,
     pub(super) captured_verify_buckets: Vec<usize>,
@@ -499,6 +570,7 @@ impl StageReadyReport {
         w.f64(self.graph_s);
         w.u64(self.total_file_bytes);
         w.u32(self.num_prefix_slots as u32);
+        w.u32(self.l2_state_slots as u32);
         w.buf
     }
 
@@ -536,10 +608,16 @@ impl StageReadyReport {
         } else {
             0
         };
+        let l2_state_slots = if r.remaining() >= 4 {
+            r.u32()? as usize
+        } else {
+            0
+        };
         Ok(Self {
             usable_kv_blocks,
             usable_gdn_slots,
             num_prefix_slots,
+            l2_state_slots,
             graph_max_kv_len,
             captured_buckets,
             captured_verify_buckets,

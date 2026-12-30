@@ -90,6 +90,8 @@ pub struct StepDeviceStaging {
     pub(super) row_d2d_slot: Vec<i32>,
     pub(super) row_d2d_len: Vec<usize>,
     pub(super) row_d2d_clear_end: Vec<usize>,
+    pub(super) bt_strided_cap_valid: bool,
+    pub(super) bt_strided_bucket: usize,
     ring_id: u64,
     pub h_pad_tokens: PinnedBuf<i32>,
     pub h_pad_positions: PinnedBuf<i32>,
@@ -171,6 +173,8 @@ impl StepDeviceStaging {
             row_d2d_slot: vec![-1; max_batch],
             row_d2d_len: vec![0; max_batch],
             row_d2d_clear_end: vec![0; max_batch],
+            bt_strided_cap_valid: false,
+            bt_strided_bucket: 0,
             ring_id: NEXT_RING_ID.fetch_add(1, Ordering::Relaxed),
             h_pad_tokens: t,
             h_pad_positions: p,
@@ -284,9 +288,60 @@ impl StepDeviceStaging {
         Ok(())
     }
 
-    fn mark_flat_bt_write(&mut self, written_elems: usize) {
+    /// Host-only invalidation of `d_block_table` row shadows after external GPU writes (zero H2D).
+    /// Preserves `d_slot_block_table` / `slot_bt_shadow` so subsequent steps still skip PCIe H2D.
+    #[inline]
+    pub fn invalidate_bt_shadow(&mut self) {
         self.bt_shadow_valid.fill(false);
         self.row_cached_slot.fill(-1);
+        self.bt_strided_cap_valid = false;
+        self.bt_strided_bucket = 0;
+    }
+
+    /// Marks `row_idx` externally modified up to `written_cols` (preserving `-1` tail clear).
+    #[inline]
+    pub fn mark_bt_row_dirty(&mut self, row_idx: usize, written_cols: usize) {
+        if row_idx < self.last_row_bt_len.len() {
+            self.last_row_bt_len[row_idx] = self.last_row_bt_len[row_idx]
+                .max(written_cols)
+                .min(self.max_blocks_per_seq_cap);
+            self.bt_shadow_valid[row_idx] = false;
+            self.row_cached_slot[row_idx] = -1;
+        }
+        self.bt_strided_cap_valid = false;
+        self.bt_strided_bucket = 0;
+    }
+
+    /// Records an external flat (non-cap-strided) write of `written_elems` ints to `d_block_table`.
+    #[inline]
+    pub fn mark_bt_written_flat(&mut self, written_elems: usize) {
+        self.mark_flat_bt_write(written_elems);
+    }
+
+    #[inline]
+    pub fn row_bt_len(&self, row_idx: usize) -> usize {
+        self.last_row_bt_len.get(row_idx).copied().unwrap_or(0)
+    }
+
+    #[inline]
+    pub fn set_row_bt_len(&mut self, row_idx: usize, len: usize) {
+        if row_idx < self.last_row_bt_len.len() {
+            self.last_row_bt_len[row_idx] = len.min(self.max_blocks_per_seq_cap);
+        }
+    }
+
+    #[inline]
+    pub fn has_strided_bt_cap(&self) -> bool {
+        self.bt_strided_cap_valid
+    }
+
+    #[inline]
+    pub fn strided_bt_bucket(&self) -> usize {
+        self.bt_strided_bucket
+    }
+
+    fn mark_flat_bt_write(&mut self, written_elems: usize) {
+        self.invalidate_bt_shadow();
         let stride = self.max_blocks_per_seq_cap;
         for (r, slot) in self.last_row_bt_len.iter_mut().enumerate() {
             let start = r * stride;
@@ -433,7 +488,7 @@ impl StepDeviceStaging {
         let spec = (0..batch_size, q_len, stride, batch_size * stride, pad_sl);
         self.finish_padded_rows(spec, pad, flags, stream)?;
         self.last_row_bt_len[..batch_size].fill(1);
-        self.bt_shadow_valid.fill(false);
+        self.invalidate_bt_shadow();
         Ok(GraphCaptureDims {
             num_seqs: batch_size as i32,
             num_tokens: total as i32,
@@ -519,7 +574,7 @@ impl StepDeviceStaging {
         };
         let pad = (dummy_kv_block, block_size, dummy_state_slot);
         let spec = (actual_b..bucket_size, 1, dst_stride, bt_len, 1);
-        self.bt_shadow_valid.fill(false);
+        self.invalidate_bt_shadow();
         self.finish_padded_rows(spec, pad, flags, stream)?;
         let ring = self.as_decode_ring(block_size);
         ACTIVE_DECODE_RING.with(|c| c.set(Some(ring)));
@@ -562,7 +617,7 @@ impl StepDeviceStaging {
             input.max_blocks_per_seq.max(0) as usize,
         );
         let active_len = src_stride.min(dst_stride);
-        let sparse_bt = active_len > 0 && active_len * 2 < dst_stride;
+        let sparse_bt = active_len > 0 && active_len <= dst_stride;
         let flags = [
             false,
             !self.d_token_to_seq.is_empty(),
@@ -630,7 +685,7 @@ impl StepDeviceStaging {
             }
             let total = batch_bucket * verify_k;
             self.h_pad_q_start[batch_bucket] = total as i32;
-            self.flush_padded_h2d_sparse_bt(total, batch_bucket, dst_stride, flags, stream)
+            self.flush_padded_h2d_sparse_bt(total, batch_bucket, dst_stride, flags, stream)?;
         } else {
             let bt_len = batch_bucket * dst_stride;
             let spec = (
@@ -640,12 +695,14 @@ impl StepDeviceStaging {
                 bt_len,
                 verify_k as i32,
             );
-            self.bt_shadow_valid.fill(false);
+            self.invalidate_bt_shadow();
             self.finish_padded_rows(spec, (dummy_kv_block, 1, dummy_state_slot), flags, stream)?;
             self.last_row_bt_len[..actual_b].fill(active_len);
             self.last_row_bt_len[actual_b..batch_bucket].fill(1);
-            Ok(())
         }
+        self.bt_strided_cap_valid = true;
+        self.bt_strided_bucket = batch_bucket;
+        Ok(())
     }
 
     /// Uploads `[eff_b * (k + 1)]` verify metadata for an `MtpRoundInput` with host drafts.
@@ -712,7 +769,7 @@ impl StepDeviceStaging {
         let pad_sl = (k1 as i32).min(block_size.max(1));
         let spec = (actual_b..eff_b, k1, dst_stride, eff_b * dst_stride, pad_sl);
         let pad = (dummy_kv_block, block_size, dummy_state_slot);
-        self.bt_shadow_valid.fill(false);
+        self.invalidate_bt_shadow();
         self.finish_padded_rows(spec, pad, flags, stream)?;
         if use_graph {
             self.last_row_bt_len[..actual_b].fill(src_stride.min(dst_stride));

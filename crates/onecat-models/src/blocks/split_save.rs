@@ -19,6 +19,11 @@ pub struct SplitSave {
 }
 
 impl SplitSave {
+    /// The number of the pass's tokens after which the state is saved.
+    pub fn rows(&self) -> i32 {
+        self.rows
+    }
+
     /// Runs `step(first token, tokens, query starts)` over the whole pass, or over its two parts with
     /// `copy` between them.
     pub fn run(
@@ -79,5 +84,49 @@ impl SplitSavePlan {
 
     pub fn take(&mut self) -> Option<SplitSave> {
         self.next.take()
+    }
+
+    /// `split` as the part of the pass that starts at token `first` and holds `tokens` tokens makes
+    /// it. The state has to be saved inside that part.
+    pub fn rebase(
+        &mut self,
+        split: SplitSave,
+        first: i32,
+        tokens: i32,
+        stream: OnecatStream,
+    ) -> Result<SplitSave> {
+        let starts = part_starts(split.rows, first, tokens)?;
+        let rows = starts[1];
+        self.host.copy_from_slice(&starts);
+        self.device.copy_from_host_slice(&self.host[..], stream)?;
+        Ok(SplitSave {
+            rows,
+            starts: DevicePtr::from_buf(&self.device),
+            ..split
+        })
+    }
+}
+
+/// The query starts of the two parts of the part `[first, first + tokens)` of a pass that saves its
+/// state after `rows` tokens.
+fn part_starts(rows: i32, first: i32, tokens: i32) -> Result<[i32; 4]> {
+    let local = rows - first;
+    ensure!(
+        local > 0 && local < tokens,
+        "split save after {rows} is outside the part [{first}, {first} + {tokens})"
+    );
+    Ok([0, local, 0, tokens - local])
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_later_part_saves_at_its_own_row_and_refuses_a_save_outside_of_it() {
+        assert_eq!(part_starts(2032, 1024, 1024).unwrap(), [0, 1008, 0, 16]);
+        for rows in [1024, 2048, 16] {
+            assert!(part_starts(rows, 1024, 1024).is_err(), "{rows}");
+        }
     }
 }

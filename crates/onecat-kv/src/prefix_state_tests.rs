@@ -49,6 +49,33 @@ fn gdn_snapshot_slot_alloc_reuse_pin_and_lru_eviction() {
 }
 
 #[test]
+fn room_made_ahead_takes_what_the_next_checkpoints_would_and_leaves_pinned_ones() {
+    let mut cache = HybridPrefixCache::new_gdn(10, 4);
+    for (i, hash) in [0xA1u64, 0xA2, 0xA3, 0xA4].into_iter().enumerate() {
+        let slot = cache.alloc_checkpoint_slot().unwrap();
+        cache.insert_checkpoint(hash, 16 * (i + 1), HybridStateKind::GdnSlot(slot));
+    }
+    assert!(cache.pin(0xA1));
+    cache.make_room_ahead(2);
+    assert_eq!(cache.free_gdn_slots(), 2);
+    assert!(cache.contains(0xA1) && cache.contains(0xA4));
+    let gone: Vec<_> = cache
+        .drain_detached_evictions()
+        .iter()
+        .map(|e| e.block_hash)
+        .collect();
+    assert_eq!(gone, [0xA2, 0xA3]);
+    // There is room already: nothing goes, and the next checkpoint takes the slot freed first.
+    cache.make_room_ahead(2);
+    assert!(cache.drain_detached_evictions().is_empty());
+    assert_eq!(cache.alloc_checkpoint_slot(), Some(11));
+    // All that is left is pinned.
+    assert!(cache.pin(0xA4));
+    cache.make_room_ahead(4);
+    assert_eq!(cache.free_gdn_slots(), 1);
+}
+
+#[test]
 fn rsi0076_checkpoint_tier_evicts_periodic_before_endpoint_and_protects_endpoints() {
     let mut cache = HybridPrefixCache::new_gdn(10, 3);
     let s0 = cache

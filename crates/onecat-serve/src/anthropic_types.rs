@@ -32,6 +32,8 @@ pub struct AnthropicContentBlock {
     #[serde(default)]
     pub name: Option<String>,
     #[serde(default)]
+    pub tool_name: Option<String>,
+    #[serde(default)]
     pub input: Option<Value>,
     #[serde(default)]
     pub content: Option<Value>,
@@ -256,6 +258,13 @@ pub fn try_anthropic_to_template_messages(
                             let t = require_anthropic_text(blk.text, "system", idx, &blk.kind)?;
                             parts.push(t);
                         }
+                        "tool_reference" => {
+                            parts.push(crate::tool_reference::tool_reference_text(
+                                blk.tool_name.as_deref(),
+                                blk.name.as_deref(),
+                                blk.id.as_deref(),
+                            ));
+                        }
                         other => {
                             return Err(format!("unsupported system[{idx}] block type '{other}'"));
                         }
@@ -423,6 +432,15 @@ fn convert_anthropic_blocks(
                     &crate::vision_input::vision_expand::escape_literal_media_placeholders(
                         &doc_text,
                     ),
+                );
+            }
+            "tool_reference" => {
+                saw_text_block = true;
+                crate::tool_reference::append_tool_reference(
+                    &mut text,
+                    blk.tool_name.as_deref(),
+                    blk.name.as_deref(),
+                    blk.id.as_deref(),
                 );
             }
             other => {

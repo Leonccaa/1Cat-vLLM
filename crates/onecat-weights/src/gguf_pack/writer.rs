@@ -24,6 +24,16 @@ pub(super) struct RankCtx<'a> {
 }
 
 impl<'a> RankCtx<'a> {
+    fn output_name(&self, name: impl Into<String>) -> String {
+        let name = name.into();
+        if self.spec.embedded_mtp
+            && let Some(suffix) = name.strip_prefix(&format!("layers.{}.", self.spec.num_layers))
+        {
+            return format!("mtp.layers.0.{suffix}");
+        }
+        name
+    }
+
     pub(super) fn add_sharded(
         &mut self,
         name: impl Into<String>,
@@ -33,7 +43,7 @@ impl<'a> RankCtx<'a> {
         shape: Vec<i64>,
     ) -> Result<()> {
         self.writer.add_tensor(
-            name,
+            self.output_name(name),
             Some(bytes),
             dtype,
             layout,
@@ -54,8 +64,17 @@ impl<'a> RankCtx<'a> {
         shape: Vec<i64>,
         nbytes: u64,
     ) -> Result<()> {
-        self.writer
-            .add_tensor(name, bytes, dtype, layout, shape, nbytes, true, 1.0, false)
+        self.writer.add_tensor(
+            self.output_name(name),
+            bytes,
+            dtype,
+            layout,
+            shape,
+            nbytes,
+            true,
+            1.0,
+            false,
+        )
     }
 
     pub(super) fn emit_rep_fp16(
@@ -263,6 +282,13 @@ pub(super) fn pack_gguf_replicated_phase(
     for i in 0..spec.num_layers {
         emit_layer_replicated(&mut ctx, i)?;
     }
+    if let Some(ple) = &spec.ple {
+        ple.emit(&mut ctx)?;
+    }
+    if spec.embedded_mtp {
+        super::qwen4::emit_mtp(&mut ctx)?;
+        emit_layer_replicated(&mut ctx, spec.num_layers)?;
+    }
     Ok(())
 }
 
@@ -286,7 +312,7 @@ pub(super) fn pack_gguf_sharded_phase(
         let v_loc = spec.vocab_size / tp_size;
         ctx.emit_row_concat("lm_head.weight", &[("output.weight", rank * v_loc, v_loc)])?;
     }
-    for i in 0..spec.num_layers {
+    for i in 0..spec.num_layers + usize::from(spec.embedded_mtp) {
         if spec
             .layer_types
             .get(i)
@@ -525,7 +551,7 @@ pub(super) fn dequant_row_slice_fp16(
     Ok(u16_to_le_bytes(&f16))
 }
 
-fn dequant_col_slice_fp16(
+pub(super) fn dequant_col_slice_fp16(
     src: &GgufSource,
     name: &str,
     col_start: usize,

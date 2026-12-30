@@ -6,6 +6,7 @@
 
 #include "qsa_common.cuh"
 #include "../common/func_attr_once.hpp"
+#include "dflash2_ctx_kv_quant.cuh"
 
 namespace {
 
@@ -1409,6 +1410,15 @@ OnecatStatus onecat_spec_ctx_kv_norm_rope_write(
   }
   return onecat::detail::check_cuda(
       cudaGetLastError(), "onecat_spec_ctx_kv_norm_rope_write(generic)");
+}
+
+
+OnecatStatus onecat_spec_ctx_kv_norm_rope_write_quant(
+    const OnecatSpecCtxKvWriteDesc* desc, float* const* k_scale_ptrs,
+    float* const* v_scale_ptrs, int32_t head_dim, OnecatKvCodec kv_codec,
+    OnecatStream stream) {
+  return onecat::sm70::ctx_kv_detail::dispatch_ctx_kv_quant(
+      desc, k_scale_ptrs, v_scale_ptrs, head_dim, kv_codec, stream);
 }
 
 }  // extern "C"

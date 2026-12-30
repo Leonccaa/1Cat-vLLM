@@ -3,7 +3,7 @@
 // 1Cat-vLLM 2.0.0 — Stage 0 Pipeline-Parallel Coordinator Client & Cluster Handshake.
 
 use std::collections::VecDeque;
-use std::net::{TcpListener, TcpStream};
+use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -19,14 +19,16 @@ use crate::engine::StartupBreakdown;
 
 use super::adaptive_verify::{AdaptiveVerifyController, STAGING_BLOCKS_PER_SLOT, SpecSlotState};
 use super::block_table_sync::SlotBlockTableSync;
+use super::cluster_boot::collect_ready_reports;
 use super::frame_maintenance::FrameMaintenance;
+use super::ib_gate::{PpGateInit, encode_gate_addr};
 use super::pd_ctrl::PdClusterTransport;
 use super::radix_sync::DistributedRadixTracker;
 use super::stage_worker::LocalPpStagePool;
 use super::wire::{
-    PpStepWire, PpWireFrame, StageReadyReport, StageStepReply, TAG_CLUSTER_READY, TAG_HELLO,
-    TAG_NCCL_INIT, TAG_SHUTDOWN, TAG_STAGE_READY, TAG_STEP, TAG_TOKENS, WireReader, WireWriter,
-    parse_master_port, read_frame, write_frame,
+    PpStepWire, PpWireFrame, StageStepReply, TAG_CLUSTER_READY, TAG_HELLO, TAG_NCCL_INIT,
+    TAG_SHUTDOWN, TAG_STEP, TAG_TOKENS, WireReader, WireWriter, parse_master_port, read_frame,
+    write_frame,
 };
 
 #[derive(Debug, Clone)]
@@ -45,13 +47,14 @@ pub(super) struct InFlightMb {
 
 #[inline]
 pub(super) fn is_dsv41_eos(tok: i32) -> bool {
-    tok == 1 || tok == 128805
+    matches!(tok, 1 | 128805 | 154820 | 154827 | 154829)
 }
 
 pub(crate) struct PpClusterGeometry {
     pub(crate) usable_kv_blocks: usize,
     pub(crate) usable_gdn_slots: usize,
     pub(crate) num_prefix_slots: usize,
+    pub(crate) l2_state_slots: usize,
     pub(crate) captured_buckets: Vec<usize>,
     pub(crate) graph_max_kv_len: i32,
     pub(crate) has_vision_tower: bool,
@@ -69,7 +72,11 @@ pub(crate) struct PpCoordinator {
     pub(super) captured_buckets: Vec<usize>,
     pub(super) captured_verify_shapes: Vec<(usize, usize)>,
     pub(super) dspark_enabled: bool,
-    pub(super) spec_dynamic: bool,
+    pub(crate) spec_dynamic: bool,
+    pub(super) uses_looped_pp: bool,
+    pub(super) loop_b_pending: bool,
+    pub(crate) interactive_pp: bool,
+    pub(crate) prices: super::round_prices::RoundPrices,
     pub(super) adaptive_verify: AdaptiveVerifyController,
     pub(super) staging_base: i32,
     pub(super) staging_per_slot: usize,
@@ -124,7 +131,7 @@ impl PpCoordinator {
             pp_size - 1
         );
 
-        let num_links = pp_size - 1;
+        let num_links = model_cfg.family.pp_link_count(pp_size);
         let mut link_uids = Vec::with_capacity(num_links);
         let mut link_uids_wire = Vec::with_capacity(num_links * ONECAT_NCCL_ID_BYTES);
         for _ in 0..num_links {
@@ -133,7 +140,9 @@ impl PpCoordinator {
             link_uids.push(uid);
         }
 
+        let uses_looped_pp = model_cfg.family.uses_looped_pp();
         let mut peers: Vec<Option<TcpStream>> = (0..pp_size).map(|_| None).collect();
+        let mut peer_gate_addrs: Vec<Option<SocketAddr>> = vec![None; pp_size];
         let mut connected = 0usize;
         while connected < pp_size - 1 {
             let (mut sock, addr) = listener.accept()?;
@@ -148,6 +157,13 @@ impl PpCoordinator {
             let peer_stage = r.u32()? as usize;
             let peer_tp = r.u32()? as usize;
             let peer_pp = r.u32()? as usize;
+            let peer_gate_port = if r.remaining() >= 4 {
+                u16::try_from(r.u32()?).with_context(|| {
+                    format!("invalid PP IB gate port from stage {peer_stage} ({addr})")
+                })?
+            } else {
+                0
+            };
             if peer_stage == 0 || peer_stage >= pp_size || peer_pp != pp_size {
                 bail!(
                     "invalid PP peer hello from {addr}: stage={peer_stage} pp={peer_pp} (expected 1..{} / {})",
@@ -164,7 +180,10 @@ impl PpCoordinator {
             if peers[peer_stage].is_some() {
                 bail!("duplicate connection for PP stage {peer_stage} from {addr}");
             }
-            info!(peer_stage, %addr, "PP stage connected");
+            if !uses_looped_pp && peer_gate_port != 0 {
+                peer_gate_addrs[peer_stage] = Some(SocketAddr::new(addr.ip(), peer_gate_port));
+            }
+            info!(peer_stage, %addr, peer_gate_port, "PP stage connected");
             peers[peer_stage] = Some(sock);
             connected += 1;
         }
@@ -177,36 +196,31 @@ impl PpCoordinator {
             peer_streams.push(sock);
         }
 
-        // Broadcast the per-link 2-rank IB NCCL unique IDs (`pp_size - 1` links) immediately.
-        for sock in &mut peer_streams {
-            write_frame(sock, TAG_NCCL_INIT, &link_uids_wire)?;
+        // Broadcast per-link IB NCCL unique IDs + optional downstream send-gate address.
+        for (idx, sock) in peer_streams.iter_mut().enumerate() {
+            let stage_id = idx + 1;
+            if let Some(gate_addr) = peer_gate_addrs.get(stage_id + 1).copied().flatten() {
+                let mut payload = Vec::with_capacity(link_uids_wire.len() + 20);
+                payload.extend_from_slice(&link_uids_wire);
+                encode_gate_addr(gate_addr, &mut payload);
+                write_frame(sock, TAG_NCCL_INIT, &payload)?;
+            } else {
+                write_frame(sock, TAG_NCCL_INIT, &link_uids_wire)?;
+            }
         }
 
         // Start Stage 0's local TP4 pool (runs per-link IB NCCL init + .1cw load + CUDA Graph
         // capture in parallel with Stages 1..PP-1!).
-        let stage0_pool = LocalPpStagePool::start(config, model_cfg, plan, &link_uids, t_boot)?;
+        let stage0_gate = PpGateInit {
+            recv_listener: None,
+            next_stage_addr: peer_gate_addrs.get(1).copied().flatten(),
+        };
+        let stage0_pool =
+            LocalPpStagePool::start(config, model_cfg, plan, &link_uids, stage0_gate, t_boot)?;
 
         // Collect StageReadyReport from Stages 1..PP-1.
         let mut all_reports = vec![stage0_pool.report.clone()];
-        for (idx, sock) in peer_streams.iter_mut().enumerate() {
-            let stage_id = idx + 1;
-            let (tag, payload) = read_frame(sock).with_context(|| {
-                format!("failed reading TAG_STAGE_READY from PP stage {stage_id}")
-            })?;
-            if tag != TAG_STAGE_READY {
-                bail!("expected TAG_STAGE_READY from stage {stage_id}, got tag {tag}");
-            }
-            let rep = StageReadyReport::decode(&payload)?;
-            info!(
-                stage = stage_id,
-                usable_kv_blocks = rep.usable_kv_blocks,
-                pread_h2d_s = format!("{:.3}", rep.pread_h2d_s),
-                graph_s = format!("{:.3}", rep.graph_s),
-                buckets = ?rep.captured_buckets,
-                "PP stage ready"
-            );
-            all_reports.push(rep);
-        }
+        all_reports.extend(collect_ready_reports(&mut peer_streams)?);
 
         let raw_usable_kv_blocks = all_reports
             .iter()
@@ -221,6 +235,11 @@ impl PpCoordinator {
         let num_prefix_slots = all_reports
             .iter()
             .map(|r| r.num_prefix_slots)
+            .min()
+            .unwrap_or(0);
+        let l2_state_slots = all_reports
+            .iter()
+            .map(|r| r.l2_state_slots)
             .min()
             .unwrap_or(0);
         let graph_max_kv_len = all_reports
@@ -358,7 +377,7 @@ impl PpCoordinator {
             mtp_steps: if dspark_enabled { DSPARK_BLOCK_SIZE } else { 0 },
             mtp_captured_buckets,
             kv_resident: Default::default(),
-            l2_state_slots: 0,
+            l2_state_slots,
             lm_head_policy: plan.accel.lm_head.policy.as_str().to_string(),
             lm_head_reason: plan.accel.lm_head.reason.clone(),
         };
@@ -377,6 +396,10 @@ impl PpCoordinator {
                 captured_verify_shapes,
                 dspark_enabled,
                 spec_dynamic,
+                uses_looped_pp,
+                loop_b_pending: false,
+                interactive_pp: plan.scheduler.interactive_pp,
+                prices: super::round_prices::RoundPrices::default(),
                 adaptive_verify: AdaptiveVerifyController::default(),
                 staging_base,
                 staging_per_slot,
@@ -397,6 +420,7 @@ impl PpCoordinator {
                 usable_kv_blocks,
                 usable_gdn_slots,
                 num_prefix_slots,
+                l2_state_slots,
                 captured_buckets,
                 graph_max_kv_len,
                 has_vision_tower: stage0_has_vision_tower,
@@ -531,6 +555,30 @@ impl PpCoordinator {
         }
         self.stage0_pool.shutdown();
     }
+
+    /// Bounded fail-fast shutdown: write TAG_SHUTDOWN to each peer with a *per-peer* timeout
+    /// derived from the total budget (so a dead peer cannot starve a live one), then return
+    /// immediately. Does NOT drain in-flight frames or call `stage0_pool.shutdown()`, both of
+    /// which may block indefinitely on a dead downstream stage; the caller is expected to
+    /// `_exit(1)` right after so the OS reclaims VRAM and sockets.
+    pub(crate) fn shutdown_with_deadline(&mut self, budget: std::time::Duration) {
+        if self.shutdown_sent {
+            return;
+        }
+        self.shutdown_sent = true;
+        let start = std::time::Instant::now();
+        let peers = self.peer_streams.len().max(1) as u32;
+        let per_peer_cap = (budget / peers).max(std::time::Duration::from_millis(200));
+        for sock in &mut self.peer_streams {
+            let left = budget.saturating_sub(start.elapsed());
+            if left.is_zero() {
+                break;
+            }
+            let timeout = left.min(per_peer_cap);
+            let _ = sock.set_write_timeout(Some(timeout));
+            let _ = write_frame(sock, TAG_SHUTDOWN, &[]);
+        }
+    }
 }
 
 impl Drop for PpCoordinator {
@@ -542,3 +590,7 @@ impl Drop for PpCoordinator {
 #[cfg(test)]
 #[path = "kv_copy_order_tests.rs"]
 mod kv_copy_order_tests;
+
+#[cfg(test)]
+#[path = "state_tier_order_tests.rs"]
+mod state_tier_order_tests;

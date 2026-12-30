@@ -22,6 +22,8 @@ pub struct StateL2DemoteOp {
     pub block_hash: u64,
     pub src_l1_slot: usize,
     pub l2_state_slot: usize,
+    /// The slot is free only from the next step on, so this one need not wait for the copy.
+    pub ahead: bool,
 }
 
 /// Async H2D operation promoting a warm L2 CPU host state into a freshly allocated GPU L1 slot.
@@ -229,6 +231,7 @@ impl L2StateCache {
                 block_hash,
                 src_l1_slot,
                 l2_state_slot,
+                ahead: false,
             }),
             evicted,
         )

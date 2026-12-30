@@ -19,11 +19,10 @@ use tracing::info;
 use crate::LinearWeight;
 use crate::blocks::{LmHeadWeight, VocabParallelEmbed, resolve_max_batch};
 
-use super::m8_pack::pack_mistral5_static_m8;
 use super::types::{
     Mistral5BlockSpec, Mistral5BlockWeights, Mistral5DenseFfnWeights, Mistral5DsaIndexerWeights,
     Mistral5DsaWeights, Mistral5FfnWeights, Mistral5GdpWeights, Mistral5LatentMoEWeights,
-    Mistral5MixerWeights, Mistral5MtpWeights, Mistral5Weights, WideResLogits,
+    Mistral5MixerWeights, Mistral5MtpWeights, Mistral5Weights, WeightSlice, WideResLogits,
 };
 
 const MXFP4_PREPACK_WS_MIN_BYTES: usize = 64 * 1024 * 1024;
@@ -290,32 +289,30 @@ fn load_gdp_weights(
     stream: OnecatStream,
 ) -> Result<Mistral5GdpWeights> {
     let ap = format!("{mp}.attention");
-    let wqkv_gate = gpu_concat_fp16_rows_padded(
-        sess,
-        arena,
-        &[
-            format!("{ap}.wq.weight"),
-            format!("{ap}.wk.weight"),
-            format!("{ap}.wv.weight"),
-            format!("{ap}.wo_gate.weight"),
-            format!("{ap}.w_decay.weight"),
-            format!("{ap}.w_beta.weight"),
-        ],
-        32,
-        "GDP wqkv_gate_db",
-        stream,
-    )?;
+    let fused_key = format!("{ap}.wqkv_gate.weight");
+    let wqkv_gate = if arena.has(&fused_key) {
+        WeightSlice::from_arena_fp16_padded(arena, &fused_key, 32)?
+    } else {
+        let keys =
+            ["wq", "wk", "wv", "wo_gate", "w_decay", "w_beta"].map(|s| format!("{ap}.{s}.weight"));
+        WeightSlice::from_buf(gpu_concat_fp16_rows_padded(
+            sess,
+            arena,
+            &keys,
+            32,
+            "GDP wqkv_gate_db",
+            stream,
+        )?)
+    };
     let (conv1d_weight, conv1d_bias) = load_gdp_conv1d(sess, arena, &ap, stream)?;
     Ok(Mistral5GdpWeights {
         wqkv_gate,
-        wqkv_gate_m8: None,
         conv1d_weight,
         conv1d_bias,
         a_log: req_fp32_ptr(arena, &format!("{ap}.decay.A_log"))?,
         dt_bias: opt_fp32_ptr(arena, &format!("{ap}.decay.dt_bias"))?,
         o_norm: req_ptr(arena, &format!("{ap}.o_norm.weight"))?.1,
         o_proj: LinearWeight::resolve(arena, &format!("{ap}.wo"))?,
-        o_proj_m8: None,
     })
 }
 
@@ -349,14 +346,11 @@ fn load_dsa_weights(
     )?;
     Ok(Mistral5DsaWeights {
         wqkv,
-        wqkv_idx_m8: None,
         o_proj: LinearWeight::resolve(arena, &format!("{ap}.wo"))?,
-        o_proj_m8: None,
         indexer: Mistral5DsaIndexerWeights {
             q_input_norm_w: req_ptr(arena, &format!("{ip}.q_input_norm.weight"))?.1,
             q_input_norm_b: opt_ptr(arena, &format!("{ip}.q_input_norm.bias")),
             wq_b: LinearWeight::resolve(arena, &format!("{ip}.wq_b"))?,
-            wq_b_m8: None,
             wk_weights_proj,
             k_norm_w: req_ptr(arena, &format!("{ip}.k_norm.weight"))?.1,
             k_norm_b: opt_ptr(arena, &format!("{ip}.k_norm.bias")),
@@ -426,6 +420,7 @@ fn prepack_nvfp4_in_place(
             k_cols,
             vec4_interleaved: false,
             is_w13: false,
+            ..Default::default()
         },
         stream,
     )?;
@@ -544,18 +539,13 @@ fn load_latent_moe_weights(
         shortcut_read_logit,
         shortcut_norm,
         gate_weight: req_ptr(arena, &format!("{prefix}.gate.weight"))?.1,
-        gate_m8: None,
         router_biases: opt_fp32_ptr(arena, &format!("{prefix}.router_biases"))?,
         down_proj: LinearWeight::resolve(arena, &format!("{prefix}.routed_expert_down_proj"))?,
         down_rep_cache: OnceLock::new(),
         routed_norm: req_ptr(arena, &format!("{prefix}.routed_expert_norm.weight"))?.1,
         up_proj: LinearWeight::resolve(arena, &format!("{prefix}.routed_expert_up_proj"))?,
-        up_proj_m8: None,
         shared_w1: LinearWeight::resolve(arena, &format!("{prefix}.shared_experts.w1"))?,
-        shared_w1_m8: None,
         shared_w2: LinearWeight::resolve(arena, &format!("{prefix}.shared_experts.w2"))?,
-        shared_w2_m8: None,
-        shared_up_m8: None,
         w1_qcodes: w1_p,
         w1_qscales: s1_p,
         w1_gscales,
@@ -594,7 +584,6 @@ fn load_mtp_weights(
         norm_h: req_ptr(arena, "mtp.norm_h.weight")?.1,
         norm: req_ptr(arena, "mtp.norm.weight")?.1,
         eh_proj: LinearWeight::resolve(arena, "mtp.eh_proj")?,
-        eh_proj_m8: None,
         attn_norm: req_ptr(arena, "mtp.layers.0.attention_norm.weight")?.1,
         dsa: load_dsa_weights(sess, arena, "mtp.layers.0.attention", stream)?,
         ffn_norm,
@@ -730,12 +719,7 @@ pub(super) fn load_mistral5_weights(
                 (
                     Some(conn),
                     norm,
-                    Mistral5FfnWeights::Dense(Mistral5DenseFfnWeights {
-                        w1,
-                        w1_m8: None,
-                        w2,
-                        w2_m8: None,
-                    }),
+                    Mistral5FfnWeights::Dense(Mistral5DenseFfnWeights { w1, w2 }),
                 )
             }
         } else {
@@ -777,19 +761,16 @@ pub(super) fn load_mistral5_weights(
         );
     }
 
-    let mut weights = Mistral5Weights {
+    Ok(Mistral5Weights {
         _arena: arena,
         embed,
         wide_readout_logit,
         final_norm,
         lm_head_weight,
-        lm_head_m8: None,
         lm_head_sharded,
         vocab_local,
         vocab_offset,
         blocks: loaded_blocks,
         mtp,
-    };
-    pack_mistral5_static_m8(sess, &mut weights, model_cfg, tp_size, rank, stream)?;
-    Ok(weights)
+    })
 }

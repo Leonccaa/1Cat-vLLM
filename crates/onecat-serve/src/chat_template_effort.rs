@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: LicenseRef-MITNC-1.0
 // Copyright (c) 2025-2026 1CatAI and contributors
 
-//! The `reasoning_effort` values the server itself reads as "thinking off", and which of them a
+//! The `reasoning_effort` values the server itself reads as "thinking off", and which efforts a
 //! checkpoint's template knows.
 
 use std::collections::HashSet;
@@ -12,25 +12,46 @@ pub(crate) fn turns_thinking_off(effort: &str) -> bool {
 }
 
 /// The thinking-off values `template` spells as a string literal in its code, so that it can
-/// compare `reasoning_effort` against them. Plain text and comments do not count.
+/// compare `reasoning_effort` against them.
 pub(super) fn known_off_efforts(template: &str) -> HashSet<String> {
-    let mut known = HashSet::new();
+    let mut literals = code_literals(template);
+    literals.retain(|literal| turns_thinking_off(literal));
+    literals
+}
+
+/// Whether a template knows the efforts `low` and `high` only and has no switch for thinking, as
+/// the ones of GLM-5.3 and GLM-5.4: it takes any other effort for its highest.
+pub(super) fn knows_low_and_high_only(template: &str) -> bool {
+    if !template.contains("reasoning_effort") || template.contains("enable_thinking") {
+        return false;
+    }
+    let literals = code_literals(template);
+    literals.contains("low")
+        && literals.contains("high")
+        && !["medium", "minimal", "none", "off"]
+            .iter()
+            .any(|effort| literals.contains(*effort))
+}
+
+/// The string literals of the code of `template`. Plain text and comments do not count.
+fn code_literals(template: &str) -> HashSet<String> {
+    let mut literals = HashSet::new();
     let mut rest = template;
     while let Some((_, after_brace)) = rest.split_once('{') {
         rest = match after_brace.chars().next() {
             Some('#') => after_brace[1..]
                 .split_once("#}")
                 .map_or("", |(_, tail)| tail),
-            Some('{') => scan_tag(&after_brace[1..], "}}", &mut known),
-            Some('%') => scan_tag(&after_brace[1..], "%}", &mut known),
+            Some('{') => scan_tag(&after_brace[1..], "}}", &mut literals),
+            Some('%') => scan_tag(&after_brace[1..], "%}", &mut literals),
             _ => after_brace,
         };
     }
-    known
+    literals
 }
 
-/// Collects the matching string literals of one tag and returns what follows its `end` mark.
-fn scan_tag<'a>(tag: &'a str, end: &str, known: &mut HashSet<String>) -> &'a str {
+/// Collects the string literals of one tag and returns what follows its `end` mark.
+fn scan_tag<'a>(tag: &'a str, end: &str, literals: &mut HashSet<String>) -> &'a str {
     let mut depth = 0usize;
     let mut chars = tag.char_indices();
     while let Some((at, c)) = chars.next() {
@@ -44,9 +65,7 @@ fn scan_tag<'a>(tag: &'a str, end: &str, known: &mut HashSet<String>) -> &'a str
                         _ => literal.push(inner),
                     }
                 }
-                if turns_thinking_off(&literal) {
-                    known.insert(literal);
-                }
+                literals.insert(literal);
             }
             _ if depth == 0 && tag[at..].starts_with(end) => return &tag[at + end.len()..],
             '{' => depth += 1,

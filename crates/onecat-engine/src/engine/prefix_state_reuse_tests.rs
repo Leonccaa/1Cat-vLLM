@@ -106,7 +106,7 @@ fn pp_plan(pd_role: PdRole) -> SM70ExecutionPlan {
         sm_clock_mhz: 1530,
         mem_clock_mhz: 877,
         total_vram_bytes: 32 * gib,
-        free_vram_bytes: 31 * gib,
+        free_vram_bytes: Some(31 * gib),
         nvlink_peers_mask: 0,
         ecc_uncorrected: 0,
         name: "Tesla V100-SXM2-32GB".to_string(),
@@ -346,6 +346,7 @@ fn pipeline_zero_state_slots_disables_prefix_reuse() {
         KV_BLOCKS,
         ACTIVE_STATE_SLOTS,
         0,
+        0,
         &[EOS],
     );
     let cached = assert_repeat_matches_cold(sched, "pipeline, 0 slots");
@@ -361,6 +362,7 @@ fn pd_decode_local_prefill_does_not_reuse_prefix_without_state() {
         &mut plan,
         KV_BLOCKS,
         ACTIVE_STATE_SLOTS,
+        0,
         0,
         &[EOS],
     );
@@ -449,7 +451,7 @@ fn spare_active_ram_preserves_a_prefix_after_virtual_block_reuse() {
     plan.prefix_state.l2_host_slots = 8;
     for dcp in [1, 2] {
         // Ample room, evicted history, less than one checkpoint, and no spare RAM.
-        for (used_kib, hits) in [(128, 3), (352, 0), (360, 0), (384, 0)] {
+        for (used_kib, hits) in [(128, 3), (256, 0), (264, 0), (384, 0)] {
             let mut cfg = scheduler_config(&qwen4_gdn_cfg());
             cfg.dcp_size = dcp;
             cfg.prefill_chunk = 48;
@@ -461,15 +463,13 @@ fn spare_active_ram_preserves_a_prefix_after_virtual_block_reuse() {
                 Some(used_kib * 1024),
             );
             assert_eq!(bytes, (384 - used_kib) * 1024);
-            let (kv, slots) = super::host_kv_slab::hicache_limits(bytes, 16384, 1);
-            let mut sched = cfg
-                .build_tiered(12, 4, kv, 4, 2, 5, 0, 0, 4096, slots)
-                .with_l2_state_cache(8);
+            let (kv, slots) = super::host_kv_slab::hicache_limits(bytes, 16384, 1, true);
+            let mut sched = cfg.build_tiered(12, 4, kv, 4, 2, 5, 0, 0, 4096, slots, 8);
             let mut model = StatefulModel::default();
             let a = &prompt()[..49];
             let cold = run_request(&mut sched, &mut model, 1, a, &tok);
             let old: Vec<_> = model.written.drain(..).step_by(16).take(3).collect();
-            let end = if used_kib == 352 { 9 } else { 5 };
+            let end = if used_kib == 256 { 17 } else { 5 };
             for id in 2..=end {
                 run_request(&mut sched, &mut model, id, &[id as i32; 49], &tok);
             }
@@ -490,14 +490,18 @@ fn spare_active_ram_preserves_a_prefix_after_virtual_block_reuse() {
 }
 
 #[test]
-fn one_spill_snapshot_survives_competing_demotions() {
+fn the_state_tier_takes_evictions_before_the_single_spill_slot() {
     let tok = dummy_tokenizer();
-    for (gpu, host, lengths) in [(2, 8, &[177][..]), (1, 1, &[17, 17][..])] {
+    // The same long prompt fits both evicted states in the larger state tier.
+    // With one host slot the older checkpoint must survive in HiCache instead.
+    for (gpu, host, lengths, spills) in [
+        (2, 8, &[177][..], 0),
+        (2, 1, &[177][..], 1),
+        (1, 1, &[17, 17][..], 1),
+    ] {
         let mut cfg = scheduler_config(&qwen4_gdn_cfg());
         cfg.prefill_chunk = 16;
-        let mut sched = cfg
-            .build_tiered(12, 4, 16384, 4, gpu, 5, 0, 0, 4096, 1)
-            .with_l2_state_cache(host);
+        let mut sched = cfg.build_tiered(12, 4, 16384, 4, gpu, 5, 0, 0, 4096, 1, host);
         let mut model = StatefulModel::default();
         let cold = run_request(&mut sched, &mut model, 1, &[1; 17], &tok);
         for (i, &len) in lengths.iter().enumerate() {
@@ -510,7 +514,7 @@ fn one_spill_snapshot_survives_competing_demotions() {
             );
         }
         let warm = run_request(&mut sched, &mut model, 9, &[1; 17], &tok);
-        assert_eq!(model.spill.len(), 1);
+        assert_eq!(model.spill.len(), spills);
         assert_eq!(warm.cached_tokens, 16);
         assert_eq!(warm.state, cold.state);
     }
@@ -526,8 +530,8 @@ fn only_kv_bytes_are_shared_by_replicas() {
     plan.prefix_state.l2_host_slots = 15;
     plan.prefix_state.l2_host_bytes_per_rank = (15 * slot) as u64;
     let spare = effective_prefix_hicache_bytes(&plan, 4, None);
-    let (kv, count) = hicache_limits(spare, slot, 2);
+    let (kv, count) = hicache_limits(spare, slot, 2, true);
     assert!(kv > 0 && count > 0);
     assert_eq!(2 * kv + 4 * (15 + count) * slot, 2 << 30);
-    assert_eq!(hicache_limits(spare, 0, 2), (2 * spare, 0));
+    assert_eq!(hicache_limits(spare, 0, 2, true), (2 * spare, 0));
 }

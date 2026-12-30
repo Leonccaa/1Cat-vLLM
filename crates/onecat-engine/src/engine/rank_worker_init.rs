@@ -12,11 +12,14 @@ use std::time::Instant;
 use anyhow::{Result, bail};
 use onecat_models::blocks::GraphBucketPolicy;
 use onecat_models::{
-    MTP_DRAFT_GRAPH_BASE, MTP_SYNC_GRAPH_BASE, MTP_VERIFY_GRAPH_BASE, ModelRunner,
-    build_model_runner, spec_graph_key, start_rank_sidecar_prefetch,
+    MTP_DRAFT_GRAPH_BASE, MTP_SAMPLED_DRAFT_GRAPH_BASE, MTP_SYNC_GRAPH_BASE, MTP_VERIFY_GRAPH_BASE,
+    ModelRunner, build_model_runner, spec_graph_key, start_rank_sidecar_prefetch,
+    tensors_freed_after_load,
 };
 use onecat_ops::linear::load_gemm_code;
-use onecat_ops::{Comm, GraphCache, OnecatStream, Session, device_query, stream_sync};
+use onecat_ops::{
+    Comm, GraphCache, OnecatStream, Session, device_free_vram, device_query, stream_sync,
+};
 use onecat_plan::{EngineConfig, ModelConfig, SM70ExecutionPlan};
 use onecat_weights::{LoadOptions, WeightArena};
 use tracing::{info, warn};
@@ -26,8 +29,9 @@ use super::host_state_slab::HostStateSlab;
 use super::sampler::SamplerBuffers;
 use super::types::{OverlapRankState, RankInitReport};
 
-pub(super) const MTP_GRAPH_BUCKETS: [usize; 16] =
-    [1, 2, 3, 4, 5, 6, 7, 8, 10, 12, 14, 16, 20, 24, 32, 64];
+pub(super) const MTP_GRAPH_BUCKETS: [usize; 20] = [
+    1, 2, 3, 4, 5, 6, 7, 8, 10, 12, 14, 16, 20, 24, 28, 32, 40, 48, 56, 64,
+];
 
 /// Persistent per-rank CUDA session, NCCL comm, and synchronization primitives kept across Sleep/Wake.
 pub(super) struct RankCtx {
@@ -156,9 +160,8 @@ pub(super) fn resolve_spec_capture_widths(
 }
 
 pub(super) fn query_used_vram(device_id: i32) -> u64 {
-    device_query(device_id)
-        .ok()
-        .map_or(0, |i| i.total_vram_bytes.saturating_sub(i.free_vram_bytes))
+    let total = device_query(device_id).map_or(0, |info| info.total_vram_bytes);
+    total.saturating_sub(device_free_vram(device_id).unwrap_or(total))
 }
 
 /// Captures one decode bucket `bucket` in TP lockstep (warmup -> barrier -> capture -> barrier).
@@ -275,20 +278,15 @@ pub(super) fn capture_mtp_bucket_lockstep(
     ctx: &RankCtx,
     runner: &mut dyn ModelRunner,
     graph_cache: &GraphCache,
-    bucket: usize,
+    b: usize,
     k: usize,
     max_k: usize,
     graph_key_bit: u64,
     strict_fail: bool,
     stream: OnecatStream,
 ) -> Result<bool> {
-    let (sess, comm, bar, abort) = (
-        &ctx.sess,
-        ctx.comm.as_ref(),
-        &ctx.graph_barrier,
-        &ctx.mtp_graph_abort,
-    );
-    let b = bucket;
+    let (sess, comm) = (&ctx.sess, ctx.comm.as_ref());
+    let (bar, abort) = (&ctx.graph_barrier, &ctx.mtp_graph_abort);
     runner.set_mtp_capture_width(k);
     let draft_res = capture_mtp_phase(
         runner,
@@ -300,11 +298,28 @@ pub(super) fn capture_mtp_bucket_lockstep(
         |r| {
             r.prepare_mtp_draft_capture(sess, b, stream)?;
             r.forward_mtp_draft_prepared(sess, comm, b, stream)?;
-            stream_sync(stream)?;
-            Ok(())
+            Ok(stream_sync(stream)?)
         },
         |r| r.forward_mtp_draft_prepared(sess, comm, b, stream),
     );
+    let sampled_res = if runner.has_sampled_mtp_draft(b) {
+        capture_mtp_phase(
+            runner,
+            graph_cache,
+            bar,
+            abort,
+            spec_graph_key(MTP_SAMPLED_DRAFT_GRAPH_BASE, b, k, max_k) | graph_key_bit,
+            stream,
+            |r| {
+                r.prepare_mtp_draft_capture(sess, b, stream)?;
+                r.forward_sampled_mtp_draft_prepared(sess, comm, b, stream)?;
+                Ok(stream_sync(stream)?)
+            },
+            |r| r.forward_sampled_mtp_draft_prepared(sess, comm, b, stream),
+        )
+    } else {
+        Ok(())
+    };
     let verify_res = capture_mtp_phase(
         runner,
         graph_cache,
@@ -315,8 +330,7 @@ pub(super) fn capture_mtp_bucket_lockstep(
         |r| {
             r.prepare_mtp_verify_capture(sess, b, stream)?;
             r.forward_mtp_verify_prepared(sess, comm, b, stream)?;
-            stream_sync(stream)?;
-            Ok(())
+            Ok(stream_sync(stream)?)
         },
         |r| r.forward_mtp_verify_prepared(sess, comm, b, stream),
     );
@@ -330,8 +344,7 @@ pub(super) fn capture_mtp_bucket_lockstep(
         |r| {
             r.prepare_mtp_sync_capture(sess, b, stream)?;
             r.forward_mtp_sync_prepared(sess, comm, b, stream)?;
-            stream_sync(stream)?;
-            Ok(())
+            Ok(stream_sync(stream)?)
         },
         |r| r.forward_mtp_sync_prepared(sess, comm, b, stream),
     );
@@ -344,16 +357,16 @@ pub(super) fn capture_mtp_bucket_lockstep(
     }
     ctx.graph_barrier.wait();
 
-    if let Err(e) = draft_res.and(verify_res).and(sync_res) {
+    if let Err(e) = draft_res.and(sampled_res).and(verify_res).and(sync_res) {
         if strict_fail {
             bail!(
-                "MTP CUDA Graph capture failed for B={bucket} k={k} on rank {}: {e}",
+                "MTP CUDA Graph capture failed for B={b} k={k} on rank {}: {e}",
                 ctx.rank
             );
         }
         warn!(
             rank = ctx.rank,
-            bucket,
+            bucket = b,
             k,
             error = %e,
             "MTP CUDA Graph capture failed for tier; skipping tier"
@@ -363,7 +376,7 @@ pub(super) fn capture_mtp_bucket_lockstep(
     if aborted {
         if strict_fail {
             bail!(
-                "MTP CUDA Graph capture aborted on peer rank for B={bucket} k={k} (rank {})",
+                "MTP CUDA Graph capture aborted on peer rank for B={b} k={k} (rank {})",
                 ctx.rank
             );
         }
@@ -378,6 +391,10 @@ pub(super) fn capture_mtp_bucket_lockstep(
 pub(super) fn rank_worker_init(ctx: &RankCtx) -> Result<(ActiveRankState, RankInitReport)> {
     let init_res = (|| -> Result<_> {
         ctx.sess.bind_thread()?;
+        // After a sleep the group is still the same, but all buffers are new.
+        if let Some(ref comm) = ctx.comm {
+            onecat_ops::comm::forget_buffers(comm)?;
+        }
         load_gemm_code(&ctx.sess, ctx.sess.compute_stream())?;
 
         // Start optional rank-local sidecar page-cache warm-up BEFORE WeightArena loading
@@ -395,6 +412,7 @@ pub(super) fn rank_worker_init(ctx: &RankCtx) -> Result<(ActiveRankState, RankIn
             chunk_bytes: 16 * 1024 * 1024,
             repack_qpn2: ctx.config.repack_qpn2_on_load,
             strict_plan: ctx.config.strict_plan,
+            releasable: tensors_freed_after_load(&ctx.model_cfg),
         };
 
         let arena = WeightArena::load_rank(
@@ -408,12 +426,16 @@ pub(super) fn rank_worker_init(ctx: &RankCtx) -> Result<(ActiveRankState, RankIn
         let timings = arena.timings.clone();
 
         let mut rank_plan = ctx.plan.clone();
-        let after_load = device_query(ctx.sess.device_id())?;
-        rank_plan.vram = ctx.plan.vram.for_loaded_rank(
-            arena.manifest.arena_bytes,
-            after_load.free_vram_bytes,
-            ctx.plan.block_size,
-        );
+        let free_after_load = device_free_vram(ctx.sess.device_id())?;
+        rank_plan.vram = ctx
+            .plan
+            .vram
+            .for_loaded_rank(
+                arena.manifest.arena_bytes,
+                free_after_load,
+                ctx.plan.block_size,
+            )
+            .with_freed_weights(arena.freed as u64, ctx.plan.block_size);
         let mut runner =
             build_model_runner(&ctx.sess, arena, &ctx.model_cfg, &rank_plan, ctx.rank)?;
         // Different ranks may downsize the draft batch differently. Capture exactly the same
@@ -441,25 +463,6 @@ pub(super) fn rank_worker_init(ctx: &RankCtx) -> Result<(ActiveRankState, RankIn
         let max_rows =
             max_batch.max(runner.mtp_max_batch().max(16) * (runner.mtp_steps().max(7) + 1));
         let overlap = OverlapRankState::alloc(&ctx.sess, max_batch, stream)?;
-        let hicache_host = RankHiCacheHost::alloc(
-            &ctx.sess,
-            ctx.rank,
-            ctx.world_size,
-            &ctx.plan,
-            &ctx.model_cfg,
-            runner.as_mut(),
-            Some(ctx.shared_host_kv.as_ref()),
-            stream,
-        )?;
-        // Agree before capture. Prefill splits and the decision to enter a
-        // lockstep state allocation must be identical on all ranks.
-        if ctx.plan.host_kv.active_sparse_enabled() {
-            ctx.shared_host_kv.register_capacity(
-                runner.l1_hot_kv_blocks(),
-                runner.usable_kv_blocks(),
-                hicache_host.as_ref().map_or(0, |h| h.max_gdn_host_bufs),
-            );
-        }
         let state_slab = HostStateSlab::alloc(
             &ctx.sess,
             ctx.rank,
@@ -468,6 +471,25 @@ pub(super) fn rank_worker_init(ctx: &RankCtx) -> Result<(ActiveRankState, RankIn
             runner.as_mut(),
             stream,
         )?;
+        let hicache_host = RankHiCacheHost::alloc(
+            &ctx.sess,
+            ctx.rank,
+            ctx.world_size,
+            &ctx.plan,
+            &ctx.model_cfg,
+            runner.as_mut(),
+            Some(ctx.shared_host_kv.as_ref()),
+            state_slab.is_some(),
+            stream,
+        )?;
+        // Agree on prefill splits and checkpoint capacity before graph capture.
+        if ctx.plan.host_kv.active_sparse_enabled() {
+            ctx.shared_host_kv.register_capacity(
+                runner.l1_hot_kv_blocks(),
+                runner.usable_kv_blocks(),
+                hicache_host.as_ref().map_or(0, |h| h.max_gdn_host_bufs),
+            );
+        }
         let sampler_bufs = SamplerBuffers::alloc(
             &ctx.sess,
             ctx.rank,
@@ -668,15 +690,14 @@ pub(super) fn rank_worker_init(ctx: &RankCtx) -> Result<(ActiveRankState, RankIn
     };
 
     let graph_s = t_graph.elapsed().as_secs_f64();
-    let after_graph = device_query(ctx.sess.device_id())?;
-    let used = after_graph
-        .total_vram_bytes
-        .saturating_sub(after_graph.free_vram_bytes);
+    let total_vram_bytes = device_query(ctx.sess.device_id())?.total_vram_bytes;
+    let free_after_graph = device_free_vram(ctx.sess.device_id())?;
+    let used = total_vram_bytes.saturating_sub(free_after_graph);
     info!(
         rank = ctx.rank,
         usable_blocks = runner.usable_kv_blocks(),
         graph_growth_bytes = used.saturating_sub(before_graph),
-        free_bytes = after_graph.free_vram_bytes,
+        free_bytes = free_after_graph,
         spec_batch_limit = mtp_max_b,
         "measured resident capacity after eager graph capture"
     );
@@ -692,7 +713,7 @@ pub(super) fn rank_worker_init(ctx: &RankCtx) -> Result<(ActiveRankState, RankIn
         mtp_captured_buckets,
         mtp_lazy_buckets,
         captured_spec_ks,
-        free_after_capture: after_graph.free_vram_bytes,
+        free_after_capture: free_after_graph,
         usable_kv_blocks,
         l1_hot_kv_blocks: runner.l1_hot_kv_blocks(),
         usable_gdn_slots: runner.usable_gdn_slots(),
@@ -740,7 +761,7 @@ mod tests {
     /// without a stream costs as much time as one with a stream.
     #[test]
     fn a_round_of_up_to_eight_streams_is_not_padded_and_a_larger_one_by_a_quarter_at_most() {
-        for n in 1..=24usize {
+        for n in 1..=64usize {
             let b = MTP_GRAPH_BUCKETS.into_iter().find(|&b| b >= n).unwrap();
             assert!(
                 if n <= 8 { b == n } else { 4 * b <= 5 * n },

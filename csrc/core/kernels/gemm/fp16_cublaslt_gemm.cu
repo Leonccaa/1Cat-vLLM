@@ -271,6 +271,11 @@ static int batch_invariant_max_rows(int split_k, int n, size_t ws_bytes) {
 static bool try_init_batch_invariant_lt_algo(
     cublasLtHandle_t lt, const Fp16LtCachedDescs& d, int dev, int n, int m,
     int k, size_t ws_bytes, cublasLtMatmulAlgo_t* out_algo) {
+  // Volta SM70 HMMA884 algo_id=21 table is strictly V100-only; on Ampere SM80+
+  // let cuBLASLt's native heuristic pick multi-stage cp.async m16n8k16 SASS.
+  if (!is_v100(dev)) {
+    return false;
+  }
   const int want_sk = batch_invariant_split_k(dev, n, k, ws_bytes);
   const uint32_t red_scheme = (want_sk > 1)
                                   ? CUBLASLT_REDUCTION_SCHEME_COMPUTE_TYPE
@@ -614,7 +619,7 @@ static OnecatStatus try_fp16_cublaslt_tn(OnecatSession sess, int dev, int n,
           }
         }
         if (first_valid < 0) first_valid = i;
-        if (!row_invariant) {
+        if (!row_invariant || !is_v100(dev)) {
           break;  // the first valid entry of the heuristic is taken
         }
         if (m > 128 && n >= 512) {
@@ -721,6 +726,331 @@ static OnecatStatus try_fp16_cublaslt_tn(OnecatSession sess, int dev, int n,
   return check_fp16_gemm(status, caller, "cublasLtMatmul");
 }
 
+// ============================================================================
+// SM70 Prefill FP32-Output cuBLASLt(OP_T, OP_N, FP32-accum) Path
+// (e.g. MoE Router 4096x384x5120 & C2 Compressor 4096x512x5120):
+// Zero-overhead deterministic SM70 s884gemm (algo_id=21) wave-time selector.
+// Because C is CUDA_R_32F and beta == 0, CUBLASLT_REDUCTION_SCHEME_INPLACE
+// performs deterministic turnstile semaphore reduction directly in exact FP32
+// with <= 4 KiB workspace and zero separate splitKreduce_kernel launch.
+// ============================================================================
+
+struct Fp16LtF32Key {
+  int dev;
+  int m_lt;  // N (router experts / output cols)
+  int n_lt;  // M (prefill tokens)
+  int k_lt;  // K (hidden dim)
+  int ldc;
+  bool operator==(const Fp16LtF32Key& o) const {
+    return dev == o.dev && m_lt == o.m_lt && n_lt == o.n_lt &&
+           k_lt == o.k_lt && ldc == o.ldc;
+  }
+};
+
+struct Fp16LtF32KeyHash {
+  size_t operator()(const Fp16LtF32Key& s) const noexcept {
+    size_t h = static_cast<size_t>(s.dev);
+    h = (h * 1315423911ULL) ^ static_cast<size_t>(s.m_lt);
+    h = (h * 1315423911ULL) ^ static_cast<size_t>(s.n_lt);
+    h = (h * 1315423911ULL) ^ static_cast<size_t>(s.k_lt);
+    h = (h * 1315423911ULL) ^ static_cast<size_t>(s.ldc);
+    return h;
+  }
+};
+
+struct Fp16LtF32Plan {
+  cublasLtMatmulDesc_t opDesc = nullptr;
+  cublasLtMatrixLayout_t layA = nullptr;
+  cublasLtMatrixLayout_t layB = nullptr;
+  cublasLtMatrixLayout_t layC = nullptr;
+  cublasLtMatmulAlgo_t algo{};
+  size_t req_ws = 0;
+  bool has_algo = false;
+};
+
+static std::mutex g_fp16_lt_f32_mu;
+static std::unordered_map<Fp16LtF32Key, Fp16LtF32Plan, Fp16LtF32KeyHash>
+    g_fp16_lt_f32_cache;
+
+static void destroy_fp16_lt_f32_plan(const Fp16LtF32Plan& p) {
+  if (p.layC) cublasLtMatrixLayoutDestroy(p.layC);
+  if (p.layB) cublasLtMatrixLayoutDestroy(p.layB);
+  if (p.layA) cublasLtMatrixLayoutDestroy(p.layA);
+  if (p.opDesc) cublasLtMatmulDescDestroy(p.opDesc);
+}
+
+static bool build_fp16_lt_f32_plan(cublasLtHandle_t lt, void* ws,
+                                   size_t ws_bytes, int sm_count, int32_t m_lt,
+                                   int32_t n_lt, int32_t k_lt, int32_t ldc,
+                                   Fp16LtF32Plan& plan) {
+  plan = Fp16LtF32Plan{};
+  if (cublasLtMatmulDescCreate(&plan.opDesc, CUBLAS_COMPUTE_32F, CUDA_R_32F) !=
+      CUBLAS_STATUS_SUCCESS) {
+    return false;
+  }
+  const cublasOperation_t opT = CUBLAS_OP_T;
+  const cublasOperation_t opN = CUBLAS_OP_N;
+  cublasLtMatmulDescSetAttribute(plan.opDesc, CUBLASLT_MATMUL_DESC_TRANSA, &opT,
+                                 sizeof(opT));
+  cublasLtMatmulDescSetAttribute(plan.opDesc, CUBLASLT_MATMUL_DESC_TRANSB, &opN,
+                                 sizeof(opN));
+  if (cublasLtMatrixLayoutCreate(&plan.layA, CUDA_R_16F,
+                                 static_cast<uint64_t>(k_lt),
+                                 static_cast<uint64_t>(m_lt), k_lt) !=
+          CUBLAS_STATUS_SUCCESS ||
+      cublasLtMatrixLayoutCreate(&plan.layB, CUDA_R_16F,
+                                 static_cast<uint64_t>(k_lt),
+                                 static_cast<uint64_t>(n_lt), k_lt) !=
+          CUBLAS_STATUS_SUCCESS ||
+      cublasLtMatrixLayoutCreate(&plan.layC, CUDA_R_32F,
+                                 static_cast<uint64_t>(m_lt),
+                                 static_cast<uint64_t>(n_lt), ldc) !=
+          CUBLAS_STATUS_SUCCESS) {
+    destroy_fp16_lt_f32_plan(plan);
+    plan = Fp16LtF32Plan{};
+    return false;
+  }
+
+  const int64_t sms = (sm_count > 0) ? sm_count : 80;
+
+  auto try_check_tile = [&](uint32_t tile_id, int32_t sk,
+                            cublasLtMatmulAlgo_t& out_algo,
+                            size_t& out_ws) -> bool {
+    const uint32_t schemes[2] = {
+        (sk > 1) ? static_cast<uint32_t>(CUBLASLT_REDUCTION_SCHEME_INPLACE)
+                 : static_cast<uint32_t>(CUBLASLT_REDUCTION_SCHEME_NONE),
+        static_cast<uint32_t>(CUBLASLT_REDUCTION_SCHEME_COMPUTE_TYPE),
+    };
+    const int n_schemes = (sk > 1) ? 2 : 1;
+    for (int si = 0; si < n_schemes; ++si) {
+      cublasLtMatmulAlgo_t cand{};
+      if (cublasLtMatmulAlgoInit(lt, CUBLAS_COMPUTE_32F, CUDA_R_32F, CUDA_R_16F,
+                                 CUDA_R_16F, CUDA_R_32F, CUDA_R_32F, 21,
+                                 &cand) != CUBLAS_STATUS_SUCCESS) {
+        return false;
+      }
+      const uint32_t red_scheme = schemes[si];
+      cublasLtMatmulHeuristicResult_t chk{};
+      if (cublasLtMatmulAlgoConfigSetAttribute(
+              &cand, CUBLASLT_ALGO_CONFIG_TILE_ID, &tile_id, sizeof(tile_id)) ==
+              CUBLAS_STATUS_SUCCESS &&
+          cublasLtMatmulAlgoConfigSetAttribute(
+              &cand, CUBLASLT_ALGO_CONFIG_SPLITK_NUM, &sk, sizeof(sk)) ==
+              CUBLAS_STATUS_SUCCESS &&
+          cublasLtMatmulAlgoConfigSetAttribute(
+              &cand, CUBLASLT_ALGO_CONFIG_REDUCTION_SCHEME, &red_scheme,
+              sizeof(red_scheme)) == CUBLAS_STATUS_SUCCESS &&
+          cublasLtMatmulAlgoCheck(lt, plan.opDesc, plan.layA, plan.layB,
+                                  plan.layC, plan.layC, &cand, &chk) ==
+              CUBLAS_STATUS_SUCCESS &&
+          chk.state == CUBLAS_STATUS_SUCCESS &&
+          chk.workspaceSize <= ws_bytes &&
+          (chk.workspaceSize == 0 || ws != nullptr)) {
+        out_algo = cand;
+        out_ws = chk.workspaceSize;
+        return true;
+      }
+    }
+    return false;
+  };
+
+  // Calibrated Volta TN FP32-out wave-time model (lower is better).
+  // 128x128/256x128/128x256/128x64/64x128 run 1 CTA/SM; 64x64 runs 2 CTAs/SM.
+  struct F32TileSpec {
+    uint32_t tile_id;
+    int32_t tm;
+    int32_t tn;
+    int32_t occ;
+    float wave_k;
+  };
+  static constexpr F32TileSpec kSpecs[] = {
+      {20u, 128, 128, 1, 1.00f},
+      {24u, 256, 128, 1, 2.08f},
+      {23u, 128, 256, 1, 2.20f},
+      {18u, 128,  64, 1, 0.86f},
+      {17u,  64, 128, 1, 0.86f},
+      {15u,  64,  64, 2, 0.86f},
+  };
+
+  const bool allow_splitk =
+      (k_lt >= 2048) && (ws != nullptr) && (ws_bytes >= 1024u);
+  const float c_elems_m =
+      static_cast<float>(static_cast<int64_t>(m_lt) * n_lt) * 1e-6f;
+
+  auto est_cost = [&](const F32TileSpec& t, int32_t sk) -> float {
+    const int64_t gm = (static_cast<int64_t>(m_lt) + t.tm - 1) / t.tm;
+    const int64_t gn = (static_cast<int64_t>(n_lt) + t.tn - 1) / t.tn;
+    const int64_t ctas = gm * gn * sk;
+    const int64_t per_wave = sms * t.occ;
+    const int64_t waves = (ctas + per_wave - 1) / per_wave;
+    const float k_part = static_cast<float>(k_lt) / static_cast<float>(sk);
+    float compute = static_cast<float>(waves) * t.wave_k * k_part;
+    if (waves == 1 && t.occ == 1 && k_part >= 2048.0f) {
+      compute *= 1.38f;
+    }
+    const float inpl_ovh =
+        (sk <= 1) ? 0.0f
+                  : (static_cast<float>(sk - 1) * (40.0f + 410.0f * c_elems_m));
+    return compute + inpl_ovh + 45.0f * static_cast<float>(waves);
+  };
+
+  cublasLtMatmulAlgo_t best_algo{};
+  size_t best_ws = 0;
+  float best_cost = 1e30f;
+  bool found = false;
+
+  for (const F32TileSpec& sp : kSpecs) {
+    const float c1 = est_cost(sp, 1);
+    if (c1 < best_cost) {
+      cublasLtMatmulAlgo_t cand{};
+      size_t cand_ws = 0;
+      if (try_check_tile(sp.tile_id, 1, cand, cand_ws)) {
+        best_algo = cand;
+        best_ws = cand_ws;
+        best_cost = c1;
+        found = true;
+      }
+    }
+    if (allow_splitk) {
+      for (int32_t try_sk : {2, 3, 4, 5}) {
+        if ((k_lt / try_sk) < 512) continue;
+        const float ck = est_cost(sp, try_sk);
+        if (ck >= best_cost) continue;
+        cublasLtMatmulAlgo_t cand{};
+        size_t cand_ws = 0;
+        if (try_check_tile(sp.tile_id, try_sk, cand, cand_ws)) {
+          best_algo = cand;
+          best_ws = cand_ws;
+          best_cost = ck;
+          found = true;
+        }
+      }
+    }
+  }
+
+  if (found) {
+    plan.algo = best_algo;
+    plan.req_ws = best_ws;
+    plan.has_algo = true;
+    return true;
+  }
+
+  // Fallback to heuristic (exact FP32 reduction: NONE/INPLACE/COMPUTE_TYPE).
+  cublasLtMatmulPreference_t pref = nullptr;
+  if (cublasLtMatmulPreferenceCreate(&pref) == CUBLAS_STATUS_SUCCESS) {
+    cublasLtMatmulPreferenceSetAttribute(
+        pref, CUBLASLT_MATMUL_PREF_MAX_WORKSPACE_BYTES, &ws_bytes,
+        sizeof(ws_bytes));
+    const uint32_t red_mask = CUBLASLT_REDUCTION_SCHEME_NONE |
+                              CUBLASLT_REDUCTION_SCHEME_INPLACE |
+                              CUBLASLT_REDUCTION_SCHEME_COMPUTE_TYPE;
+    cublasLtMatmulPreferenceSetAttribute(
+        pref, CUBLASLT_MATMUL_PREF_REDUCTION_SCHEME_MASK, &red_mask,
+        sizeof(red_mask));
+    constexpr int kMaxHeur = 16;
+    cublasLtMatmulHeuristicResult_t heur[kMaxHeur];
+    int n_found = 0;
+    if (cublasLtMatmulAlgoGetHeuristic(lt, plan.opDesc, plan.layA, plan.layB,
+                                       plan.layC, plan.layC, pref, kMaxHeur,
+                                       heur, &n_found) ==
+        CUBLAS_STATUS_SUCCESS) {
+      for (int i = 0; i < n_found; ++i) {
+        if (heur[i].state == CUBLAS_STATUS_SUCCESS &&
+            heur[i].workspaceSize <= ws_bytes &&
+            (heur[i].workspaceSize == 0 || ws != nullptr)) {
+          plan.algo = heur[i].algo;
+          plan.req_ws = heur[i].workspaceSize;
+          plan.has_algo = true;
+          break;
+        }
+      }
+    }
+    cublasLtMatmulPreferenceDestroy(pref);
+  }
+  if (!plan.has_algo) {
+    destroy_fp16_lt_f32_plan(plan);
+    plan = Fp16LtF32Plan{};
+    return false;
+  }
+  return true;
+}
+
+static OnecatStatus try_fp16_cublaslt_tn_f32out(
+    OnecatSession sess, int dev, int n, int m, int k, int ldc, float alpha,
+    const void* b_ptr, const void* a_ptr, void* c_ptr, cudaStream_t stream,
+    bool* handled) {
+  *handled = false;
+  cublasLtHandle_t lt = onecat::detail::unwrap_cublaslt(sess);
+  size_t raw_ws_bytes = 0;
+  void* ws = onecat::detail::unwrap_cublas_ws(sess, &raw_ws_bytes);
+  if (lt == nullptr) {
+    return ONECAT_OK;
+  }
+  const size_t ws_bytes =
+      (ws != nullptr)
+          ? std::min<size_t>(raw_ws_bytes, 32ULL * 1024ULL * 1024ULL)
+          : 0u;
+
+  const Fp16LtF32Key key{dev, n, m, k, ldc};
+  Fp16LtF32Plan plan{};
+  bool cached = false;
+  bool transient = false;
+  {
+    std::lock_guard<std::mutex> lk(g_fp16_lt_f32_mu);
+    auto it = g_fp16_lt_f32_cache.find(key);
+    if (it != g_fp16_lt_f32_cache.end()) {
+      plan = it->second;
+      cached = true;
+    }
+  }
+  if (!cached) {
+    int sm_count = 80;
+    (void)cudaDeviceGetAttribute(&sm_count, cudaDevAttrMultiProcessorCount,
+                                 dev);
+    Fp16LtF32Plan built{};
+    if (!build_fp16_lt_f32_plan(lt, ws, ws_bytes, sm_count, n, m, k, ldc,
+                                built)) {
+      return ONECAT_OK;
+    }
+    Fp16LtF32Plan dup{};
+    {
+      std::lock_guard<std::mutex> lk(g_fp16_lt_f32_mu);
+      auto it = g_fp16_lt_f32_cache.find(key);
+      if (it != g_fp16_lt_f32_cache.end()) {
+        dup = built;
+        plan = it->second;
+      } else if (g_fp16_lt_f32_cache.size() < 256u) {
+        g_fp16_lt_f32_cache.emplace(key, built);
+        plan = built;
+      } else {
+        plan = built;
+        transient = true;
+      }
+    }
+    if (dup.opDesc != nullptr) {
+      destroy_fp16_lt_f32_plan(dup);
+    }
+  }
+
+  const bool use_algo =
+      plan.has_algo &&
+      (plan.req_ws == 0 || (ws != nullptr && plan.req_ws <= ws_bytes));
+  const float beta = 0.0f;
+  cublasStatus_t status = CUBLAS_STATUS_NOT_SUPPORTED;
+  if (use_algo) {
+    status = cublasLtMatmul(lt, plan.opDesc, &alpha, b_ptr, plan.layA, a_ptr,
+                            plan.layB, &beta, c_ptr, plan.layC, c_ptr,
+                            plan.layC, &plan.algo, ws, ws_bytes, stream);
+  }
+  if (transient) {
+    destroy_fp16_lt_f32_plan(plan);
+  }
+  if (status == CUBLAS_STATUS_SUCCESS) {
+    *handled = true;
+  }
+  return ONECAT_OK;
+}
+
 }  // namespace
 
 // Plain cublasGemmEx picks split-K for a narrow N and a long K whose partial sums are reduced in
@@ -738,11 +1068,20 @@ OnecatStatus onecat::sm70::fp16_detail::gemm_fp16_tn_fp32acc(
     float alpha, float beta, const void* a, const void* b, void* c, int ldc,
     bool out_fp32, bool row_invariant, const char* caller,
     cudaStream_t cu_stream) {
+  if (out_fp32 && m >= 256 && beta == 0.0f && n >= 64 && k >= 256 &&
+      (n & 7) == 0 && (k & 7) == 0 && (ldc & 7) == 0 && is_v100(dev)) {
+    bool lt_f32_handled = false;
+    const OnecatStatus st = try_fp16_cublaslt_tn_f32out(
+        sess, dev, n, m, k, ldc, alpha, b, a, c, cu_stream, &lt_f32_handled);
+    if (st != ONECAT_OK || lt_f32_handled) {
+      return st;
+    }
+  }
   const bool use_lt =
       !out_fp32 && m >= 1 &&
       (!row_invariant || ((beta == 0.0f || beta == 1.0f) && n >= 8 &&
                           k >= 64 && (n & 7) == 0 && (k & 7) == 0));
-  if (use_lt && row_invariant && m > kFp16LtDecodeMaxRows) {
+  if (use_lt && row_invariant && m > kFp16LtDecodeMaxRows && is_v100(dev)) {
     // Partial sums that do not fit the workspace would need another split, and with it other
     // bits: such a call is made in slices of its rows, none of them as short as a decode step.
     size_t ws_bytes = 0;

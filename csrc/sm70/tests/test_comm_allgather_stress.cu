@@ -4,7 +4,8 @@
 //
 // Row counts cover the 1-RTT LL path (1/8/96/254 rows), the 16 B aligned
 // oneshot path (256 rows) and the unaligned oneshot path whose odd source
-// slices land 8 B off a 16 B boundary (255/935/1557 rows). Every burst issues
+// slices land 8 B off a 16 B boundary (255/935/1557 rows), and at TP4 the
+// direct path of slices from 1 MiB on (1040 rows). Every burst issues
 // several back-to-back AllGathers, alternating eager launches and CUDA graph
 // replays, while a spin kernel on a side stream shares the SMs so CTAs and
 // warps of one collective progress unevenly. Each 64-bit word encodes
@@ -13,6 +14,9 @@
 // A wedged collective (two LL tags in one CTA) fails via the timeout.
 // TP4 reuses the same communicators for DCP2's 2048 B Q exchange (with
 // self copy) and 2064 B output+LSE exchange (no self copy), twice per burst.
+// At last every rank takes its receive buffers in an order of its own, as after
+// one rank's buffer has moved: a rank must not write where a peer's was before.
+// The same with the sum and the broadcast of large buffers in place.
 //
 // Usage: test_comm_allgather_stress [--tp 2|4] [--bursts N] [--timeout-s S]
 // Exit 77 when fewer than two GPUs are visible.
@@ -36,8 +40,10 @@ namespace {
 constexpr int kSkip = 77;
 constexpr size_t kCandidates = 129;
 constexpr size_t kRowBytes = kCandidates * sizeof(uint64_t);
-constexpr int kRows[] = {1, 8, 96, 254, 255, 256, 935, 1557};
+constexpr int kRows[] = {1, 8, 96, 254, 255, 256, 935, 1040, 1557};
+constexpr int kDirectRows = 1040;
 constexpr int kMaxRows = 1557;
+constexpr size_t kInPlace = 655360;  // FP32 numbers; from 524288 on direct
 constexpr int kRing = 4;          // back-to-back calls per burst
 constexpr int kPairExchange = 0;  // case/graph key outside the AllGather rows
 
@@ -111,8 +117,11 @@ inline uint64_t word(uint32_t round, int src, size_t idx) {
          (static_cast<uint64_t>(src) << 24) | static_cast<uint64_t>(idx);
 }
 
-const char* path_name(size_t slice_bytes) {
+const char* path_name(size_t slice_bytes, int world) {
   if ((slice_bytes & 7u) == 0u && (slice_bytes >> 3) <= 32768u) return "LL";
+  if (world == 4 && (slice_bytes & 15u) == 0u && slice_bytes >= (1u << 20)) {
+    return "direct";
+  }
   if ((slice_bytes & 15u) == 0u) return "oneshot-a16";
   return "oneshot-unaligned";
 }
@@ -211,24 +220,116 @@ class Group {
     } else {
       const size_t slice = slice_bytes(rows, 0);
       std::printf("  TP%d rows=%4d slice=%7zu B path=%-17s bursts=%d x %d\n",
-                  W_, rows, slice, path_name(slice), bursts, kRing);
+                  W_, rows, slice, path_name(slice, W_), bursts, kRing);
     }
     std::fflush(stdout);
     // Rounds stay unique across cases so stale data is attributable.
     const uint32_t base = next_round_;
     next_round_ += static_cast<uint32_t>(bursts) * kRing;
+    return on_all_ranks([&](int r) { return rank_loop(r, rows, bursts, base); });
+  }
+
+  bool run_own_order(int rows) {
+    std::printf("  TP%d rows=%4d slice=%7zu B path=%-17s own buffer order\n",
+                W_, rows, slice_bytes(rows, 0),
+                path_name(slice_bytes(rows, 0), W_));
+    std::fflush(stdout);
+    const uint32_t base = next_round_;
+    next_round_ += 2 * kRing;
+    return on_all_ranks([&](int r) { return own_order(r, rows, base); });
+  }
+
+  bool run_own_order_in_place(bool sum) {
+    std::printf("  TP%d %s of %zu B in place, own buffer order\n", W_,
+                sum ? "sum" : "broadcast", kInPlace * 4);
+    std::fflush(stdout);
+    return on_all_ranks([&](int r) { return own_order_in_place(r, sum); });
+  }
+
+ private:
+  template <class F>
+  bool on_all_ranks(F f) {
     std::atomic<bool> ok{true};
     std::vector<std::thread> threads;
     for (int r = 0; r < W_; ++r) {
       threads.emplace_back([&, r] {
-        if (!rank_loop(r, rows, bursts, base)) ok.store(false);
+        if (!f(r)) ok.store(false);
       });
     }
     for (auto& t : threads) t.join();
     return ok.load();
   }
 
- private:
+  // One AllGather a call. In the first calls all ranks take the same buffer,
+  // then rank r the one r places further on.
+  bool own_order(int r, int rows, uint32_t base) {
+    Rank& k = ranks_[r];
+    REQUIRE_OK(onecat_session_bind_thread(k.sess));
+    REQUIRE_CUDA(cudaSetDevice(k.dev));
+    const size_t slice = slice_bytes(rows, 0);
+    bool ok = true;
+    for (int c = 0; c < 2 * kRing; ++c) {
+      const int i = c < kRing ? c : (c + r) % kRing;
+      const uint32_t round = base + static_cast<uint32_t>(c);
+      uint64_t* hs = k.h_send + static_cast<size_t>(i) * kMaxRows * kCandidates;
+      for (size_t j = 0; j < slice / sizeof(uint64_t); ++j) {
+        hs[j] = word(round, r, j);
+      }
+      REQUIRE_OK(onecat_memcpy_h2d_async(k.send[i], hs, slice, k.stream));
+      REQUIRE_OK(onecat_memset_async(k.recv[i], 0xEE, W_ * slice, k.stream));
+      REQUIRE_OK(onecat_comm_all_gather(k.comm, k.send[i], k.recv[i],
+                                        slice / sizeof(int32_t),
+                                        ONECAT_DTYPE_INT32, k.stream));
+      REQUIRE_OK(onecat_memcpy_d2h_async(
+          k.h_recv + static_cast<size_t>(i) * W_ * kMaxRows * kRowBytes,
+          k.recv[i], W_ * slice, k.stream));
+      REQUIRE_OK(onecat_event_record(k.done, k.stream));
+      if (!wait_done(k, rows, c, false)) return false;
+      ok = verify(k, r, rows, c, i, false, round) && ok;
+    }
+    return ok;
+  }
+
+  // A sum of FP32 numbers, or a broadcast from the last rank, in place in
+  // buffers that every rank takes in an order of its own.
+  bool own_order_in_place(int r, bool sum) {
+    Rank& k = ranks_[r];
+    REQUIRE_OK(onecat_session_bind_thread(k.sess));
+    REQUIRE_CUDA(cudaSetDevice(k.dev));
+    auto* hs = reinterpret_cast<float*>(k.h_send);
+    const auto* hr = reinterpret_cast<const float*>(k.h_recv);
+    // Small whole numbers: their sums are exact.
+    const auto value = [](int src, int c, size_t j) {
+      return static_cast<float>((src + 1) * 1000 + c * 100 +
+                                static_cast<int>(j % 97));
+    };
+    for (int c = 0; c < 2 * kRing; ++c) {
+      void* buf = k.recv[c < kRing ? c : (c + r) % kRing];
+      for (size_t j = 0; j < kInPlace; ++j) hs[j] = value(r, c, j);
+      REQUIRE_OK(onecat_memcpy_h2d_async(buf, hs, kInPlace * 4, k.stream));
+      if (sum) {
+        REQUIRE_OK(onecat_comm_all_reduce(k.comm, buf, buf, kInPlace,
+                                          ONECAT_DTYPE_FP32, k.stream));
+      } else {
+        REQUIRE_OK(
+            onecat_comm_broadcast(k.comm, buf, kInPlace * 4, W_ - 1, k.stream));
+      }
+      REQUIRE_OK(
+          onecat_memcpy_d2h_async(k.h_recv, buf, kInPlace * 4, k.stream));
+      REQUIRE_OK(onecat_event_record(k.done, k.stream));
+      if (!wait_done(k, kDirectRows, c, false)) return false;
+      size_t bad = 0;
+      for (size_t j = 0; j < kInPlace; ++j) {
+        float want = value(W_ - 1, c, j);
+        for (int p = 0; sum && p < W_ - 1; ++p) want += value(p, c, j);
+        bad += hr[j] != want;
+      }
+      REQUIRE(bad == 0, "TP%d rank %d %s call %d: %zu of %zu numbers wrong", W_,
+              r, sum ? "sum" : "broadcast", c, bad, kInPlace);
+    }
+    return true;
+  }
+
   bool launch_burst(Rank& k, int r, int rows) {
     for (int i = 0; i < kRing; ++i) {
       const size_t slice = slice_bytes(rows, i);
@@ -379,6 +480,10 @@ bool run_tp(int W, const Options& opt) {
   for (int rows : kRows) {
     if (!g.run_case(rows)) return false;
   }
+  bool ok = g.run_own_order(kDirectRows);
+  ok = g.run_own_order_in_place(true) && ok;
+  ok = g.run_own_order_in_place(false) && ok;
+  if (!ok) return false;
   std::printf("[PASS] TP%d LOCAL_P2P AllGather stress\n", W);
   if (W == 4) {
     if (!g.run_case(kPairExchange)) return false;

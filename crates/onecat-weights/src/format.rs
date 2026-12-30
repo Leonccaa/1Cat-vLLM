@@ -233,6 +233,7 @@ impl OnecwTensorMeta {
             "fp8_block32" | "fp8_block128" | "fp8_block" => {
                 Ok(OnecatQuantLayout::ONECAT_LAYOUT_FP8_BLOCK32)
             }
+            "fp8_mx32" => Ok(OnecatQuantLayout::ONECAT_LAYOUT_FP8_MX32),
             "fp8_qpn8" => Ok(OnecatQuantLayout::ONECAT_LAYOUT_FP8_QPN8),
             "mxfp4_v41" => Ok(OnecatQuantLayout::ONECAT_LAYOUT_MXFP4_V41),
             "awq_qpn" => Ok(OnecatQuantLayout::ONECAT_LAYOUT_AWQ_QPN),
@@ -339,6 +340,10 @@ mod tests {
         assert_eq!(
             dummy_meta("int4_gptq", "row_major").parse_dtype().unwrap(),
             OnecatDtype::ONECAT_DTYPE_INT4_GPTQ
+        );
+        assert_eq!(
+            dummy_meta("uint8", "fp8_mx32").parse_layout().unwrap(),
+            OnecatQuantLayout::ONECAT_LAYOUT_FP8_MX32
         );
         assert_eq!(
             dummy_meta("w8a16", "row_major").parse_dtype().unwrap(),

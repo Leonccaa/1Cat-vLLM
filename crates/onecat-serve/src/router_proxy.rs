@@ -75,10 +75,11 @@ pub(crate) fn forward_proxy_headers(
 /// circuit breaker; draining/sleeping/unavailable 503s trip the breaker immediately.
 pub(crate) async fn classify_upstream_503(
     upstream: reqwest::Response,
-) -> (bool, Option<(Option<HeaderValue>, Bytes)>) {
+    deadline: tokio::time::Instant,
+) -> Result<Option<(Option<HeaderValue>, Bytes)>, tokio::time::error::Elapsed> {
     let ct = upstream.headers().get(header::CONTENT_TYPE).cloned();
-    let Ok(body) = upstream.bytes().await else {
-        return (true, None);
+    let Ok(body) = tokio::time::timeout_at(deadline, upstream.bytes()).await? else {
+        return Ok(None);
     };
     let is_capacity = serde_json::from_slice::<Value>(&body)
         .ok()
@@ -89,11 +90,7 @@ pub(crate) async fn classify_upstream_503(
                 .map(|t| t == "kv_capacity_exceeded")
         })
         .unwrap_or(false);
-    if is_capacity {
-        (false, Some((ct, body)))
-    } else {
-        (true, None)
-    }
+    Ok(is_capacity.then_some((ct, body)))
 }
 
 pub(crate) fn record_response_id_affinity(
@@ -520,14 +517,22 @@ async fn proxy_post_with_affinity(
             state.config().api_key.as_deref(),
         );
 
-        match tokio::time::timeout(timeout, rb.send()).await {
+        let deadline = tokio::time::Instant::now() + timeout;
+        match tokio::time::timeout_at(deadline, rb.send()).await {
             Ok(Ok(upstream)) => {
                 if upstream.status() == StatusCode::SERVICE_UNAVAILABLE {
-                    let (trip_breaker, cap_resp) = classify_upstream_503(upstream).await;
-                    if trip_breaker {
-                        state.record_probe_for_worker(selected.guard.worker_slot(), false, true);
-                    } else if cap_resp.is_some() {
-                        last_capacity_503 = cap_resp;
+                    match classify_upstream_503(upstream, deadline).await {
+                        Ok(Some(cap)) => last_capacity_503 = Some(cap),
+                        Ok(None) => {
+                            state.record_probe_for_worker(selected.guard.worker_slot(), false, true)
+                        }
+                        Err(_) => {
+                            return openai_error(
+                                StatusCode::GATEWAY_TIMEOUT,
+                                "timeout_error",
+                                "upstream 503 response body timed out",
+                            );
+                        }
                     }
                     excluded_urls.push(selected.guard.worker_url().to_string());
                     continue;

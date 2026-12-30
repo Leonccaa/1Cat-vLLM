@@ -159,11 +159,13 @@ impl Qwen4ExecView<'_> {
         let kv = &mtp.kv_arena.layers[li];
         let ks = DeviceMutPtr::from_opt_buf(kv.k_scales.as_ref());
         let vs = DeviceMutPtr::from_opt_buf(kv.v_scales.as_ref());
-        let kv_slot_mapping = if let Some(dcp) = self.dcp {
-            dcp.map_slots(slot_mapping_ptr, num_tokens, &mtp.kv_arena, stream)?
-        } else {
-            slot_mapping_ptr
-        };
+        let (kv_slot_mapping, _) = self.prepare_arena_write(
+            (&mtp.kv_arena, mtp.tiered_kv.as_ref()),
+            li,
+            slot_mapping_ptr,
+            num_tokens,
+            stream,
+        )?;
 
         ops_attn::qk_norm_rope_kv_write(
             &OnecatQkNormRopeKvDesc {
@@ -233,7 +235,7 @@ impl Qwen4ExecView<'_> {
                 stream,
             )?;
         }
-        Ok(())
+        mtp.flush_tiered_writes(self.tiered_scratch, slot_mapping_ptr, num_tokens, stream)
     }
 
     /// Phase 2 of the 1-layer MTP prefill fast path: runs `q_proj` (+ `q_gate_proj`), Q-only

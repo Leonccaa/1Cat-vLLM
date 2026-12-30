@@ -18,6 +18,12 @@ use super::weights::pack_m8_concat;
 use super::{DFlash2Shared, SharedDFlash2Engine};
 
 impl DFlash2Shared {
+    /// Which of the drafter's taps reads the residual behind `layer`, if one does.
+    pub fn tap_of_layer(&self, layer: usize) -> Option<usize> {
+        let slot = self.tap_slot_for_layer.get(layer).copied()?;
+        usize::try_from(slot).ok()
+    }
+
     /// Captures the post-layer target hidden state (un-normalized residual stream `hidden + residual`)
     /// into caller-owned `d_aux_taps` after decoder layer `layer_idx` finishes, when `layer_idx` is
     /// in `self.target_layer_ids`. Safe for concurrent Main Path + Prefill Lane execution on
@@ -71,6 +77,37 @@ impl DFlash2Shared {
                 stream,
             )?;
         }
+        Ok(true)
+    }
+
+    /// Captures a contiguous row slice `[tok_offset .. tok_offset + num_tokens)` of a replicated
+    /// `d_residual` into the matching slice of `d_aux_taps` (used by two-part prefill).
+    #[inline]
+    pub fn capture_target_hidden_slice_into(
+        &self,
+        layer_idx: usize,
+        d_residual: &DeviceBuffer,
+        d_aux_taps: &[DeviceBuffer],
+        tok_offset: i32,
+        num_tokens: i32,
+        stream: OnecatStream,
+    ) -> Result<bool> {
+        let Some(&slot_i8) = self.tap_slot_for_layer.get(layer_idx) else {
+            return Ok(false);
+        };
+        if slot_i8 < 0 || num_tokens <= 0 {
+            return Ok(false);
+        }
+        let tap_slot = slot_i8 as usize;
+        let row_bytes = (self.hidden_size as usize) * 2;
+        let off_bytes = (tok_offset as usize) * row_bytes;
+        let copy_bytes = (num_tokens as usize) * row_bytes;
+        ops_mem::memcpy_d2d_async(
+            DeviceMutPtr::from_buf_offset(&d_aux_taps[tap_slot], off_bytes),
+            DevicePtr::from_buf_offset(d_residual, off_bytes),
+            copy_bytes,
+            stream,
+        )?;
         Ok(true)
     }
 
@@ -378,9 +415,9 @@ impl SharedDFlash2Engine {
             .saturating_add(temp_extra)
             .saturating_add(512 * 1024 * 1024);
         let local_ok: i32 = i32::from(
-            onecat_ops::runtime::device_query(sess.device_id())
+            onecat_ops::runtime::device_free_vram(sess.device_id())
                 .ok()
-                .is_none_or(|info| (info.free_vram_bytes as usize) >= required_free),
+                .is_none_or(|free| (free as usize) >= required_free),
         );
         let all_ok = if let (true, Some(c)) = (tp > 1, comm) {
             lm_head

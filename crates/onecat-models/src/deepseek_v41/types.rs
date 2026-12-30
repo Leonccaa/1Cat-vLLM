@@ -2,19 +2,20 @@
 // Copyright (c) 2025-2026 1CatAI and contributors
 // 1Cat-vLLM 2.0.0 — DeepSeek-V4.1 constants, layer schedule, weight descriptors, and FP8 QPN8 helpers.
 
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 
 use anyhow::Result;
+use onecat_ops::linear as ops_linear;
 use onecat_ops::mem as ops_mem;
 use onecat_ops::moe as ops_moe;
 use onecat_ops::{
-    Comm, DeviceBuffer, DeviceMutPtr, DevicePtr, Event, OnecatQuantLayout, OnecatStream, PinnedBuf,
-    Session,
+    DeviceBuffer, DeviceMutPtr, DevicePtr, Event, OnecatGemmFp16Desc, OnecatQuantLayout,
+    OnecatStream, PinnedBuf, Session,
 };
 use onecat_weights::WeightArena;
 
 use crate::LinearWeight;
-use crate::blocks::BucketedGraphRunner;
+use crate::blocks::{BucketedGraphRunner, SlotClaim, SlotRing};
 
 use super::engram::EngramGpuWeights;
 
@@ -107,10 +108,14 @@ pub(super) fn compute_dsv41_prefix_snapshot_slots_with_ratio(
 
 /// Resolves prefix snapshot slot count from post-load `free_vram_bytes`, active slot reserve,
 /// configured `--prefix-state-vram-ratio`, and optional `ONECAT_PREFIX_SNAPSHOT_SLOTS` override.
+/// `ring_reserve_bytes` are the rank-0 handover rings the engine allocates after the constructor:
+/// they are not in `free_vram_bytes` yet but belong to the headroom, as when the model owned them.
+#[allow(clippy::too_many_arguments)]
 pub(super) fn resolve_dsv41_prefix_snapshot_slots(
     enable_prefix_cache: bool,
     free_vram_bytes: u64,
     headroom_bytes: u64,
+    ring_reserve_bytes: usize,
     active_state_slots: usize,
     num_layers: usize,
     num_c2_states: usize,
@@ -119,8 +124,9 @@ pub(super) fn resolve_dsv41_prefix_snapshot_slots(
     let active_bytes = active_state_slots
         .saturating_mul(num_layers * (DSV41_WIN_RING_LEN as usize) * 512 * 2)
         .saturating_add(active_state_slots.saturating_mul(num_c2_states * 2 * 512 * 4));
-    let avail =
-        (free_vram_bytes.saturating_sub(headroom_bytes) as usize).saturating_sub(active_bytes);
+    let avail = (free_vram_bytes.saturating_sub(headroom_bytes) as usize)
+        .saturating_sub(ring_reserve_bytes)
+        .saturating_sub(active_bytes);
     let env_override = std::env::var("ONECAT_PREFIX_SNAPSHOT_SLOTS")
         .ok()
         .and_then(|s| s.trim().parse::<usize>().ok());
@@ -145,8 +151,6 @@ pub(super) const DSV41_ENGRAM_PREAD_THREADS: usize = 32;
 
 pub const DSPARK_BLOCK_SIZE: usize = 5;
 pub const DSPARK_VERIFY_K: usize = 6;
-pub const PP_RING_SLOTS: usize = 2;
-pub const PP_ASYNC_MAX_TOKENS: usize = 4096;
 pub(super) const DSPARK_NOISE_TOKEN_ID: i32 = 128799;
 pub(super) const DSPARK_RING_LEN: i32 = 256;
 pub(super) const DSPARK_NUM_LAYERS: usize = 3;
@@ -309,6 +313,58 @@ pub(super) fn is_qpn8_direct(w: &LinearWeight, m: i32) -> bool {
         )
 }
 
+/// Returns `true` when `w` is an FP8-QPN8 weight guaranteed to take the prefill cuBLASLt(NN)
+/// path (`use_lt_nn`, zero `cublasHandle_t` use) inside `ws_bytes`, allowing safe `shared_stream`
+/// overlap with non-cuBLAS routed MXFP4 MoE once the router GEMM has completed.
+#[inline]
+pub(super) fn is_qpn8_prefill(w: &LinearWeight, ws_bytes: usize) -> bool {
+    let LinearWeight::Fp8 {
+        codes,
+        layout: OnecatQuantLayout::ONECAT_LAYOUT_FP8_QPN8,
+        n,
+        k,
+        block_n,
+        block_k,
+        ..
+    } = *w
+    else {
+        return false;
+    };
+    let per_ch = block_n == 1 && block_k >= k;
+    let blk_ok = (block_n % 32) == 0 && (block_k % 16) == 0;
+    let ws_ok = k > 0 && ws_bytes >= (k as usize) * 64;
+    (codes.as_u64() & 15) == 0 && (n % 32) == 0 && (k % 16) == 0 && (per_ch || blk_ok) && ws_ok
+}
+
+/// Executes the FP16->FP32 MoE router projection (`[m, k] @ [n, k]^T -> [m, n]` FP32).
+#[inline]
+pub(super) fn router_gemm_fp16(
+    sess: &Session,
+    input: DevicePtr,
+    weight: DevicePtr,
+    logits_out: DeviceMutPtr,
+    (m, n, k): (i32, i32, i32),
+    stream: OnecatStream,
+) -> Result<()> {
+    ops_linear::gemm_fp16(
+        sess,
+        &OnecatGemmFp16Desc {
+            a: input.as_ptr(),
+            b: weight.as_ptr(),
+            bias: std::ptr::null(),
+            c: logits_out.as_mut_ptr(),
+            m,
+            n,
+            k,
+            alpha: 1.0,
+            beta: 0.0,
+            out_fp32: true,
+            accumulate_fp32: true,
+        },
+        stream,
+    )
+}
+
 /// Executes a `LinearWeight`, always forwarding the caller's scratch workspace so SOTA
 /// FP8-QPN8 K16-packed (`M = 9..40`) and tiled Split-K HMMA884 (`M = 41..256`) kernels
 /// run at full speed before falling back to workspace-chunked cuBLAS on prefill (`M > 256`).
@@ -338,20 +394,6 @@ pub(super) fn linear_forward_fast(
 // ============================================================================
 // Layer, MoE, DSpark5, and Pipeline Topology Structs (Automatically Send!)
 // ============================================================================
-
-/// Optional pipeline-parallel communicators and stage topology for multi-node PP x TP.
-/// Separate `pp_recv_comm` and `pp_send_comm` allow full-duplex overlap on dedicated
-/// `pp_recv_stream` and `pp_send_stream`; optional `dcp_comm` holds the 4-GPU intra-island
-/// full-mesh communicator for TP8 (`DCP=4`) MLA attention & indexer collectives.
-pub struct PipelineStageConfig {
-    pub pp_recv_comm: Option<Comm>,
-    pub pp_send_comm: Option<Comm>,
-    pub dcp_comm: Option<Comm>,
-    pub pp_recv_peer: i32,
-    pub pp_send_peer: i32,
-    pub pp_stage: usize,
-    pub pp_size: usize,
-}
 
 pub(super) struct MhcWeights {
     pub(super) fn_weight: DevicePtr, // [24, 4*H] FP16
@@ -434,36 +476,95 @@ pub(super) struct DsparkLayer {
     pub(super) moe: MoeWeights,
 }
 
-pub(super) struct DraftD2hSlot {
-    pub(super) ev_d2h_done: Event,
-    pub(super) h_buf: PinnedBuf<i32>,
-    pub(super) h_vtoks: PinnedBuf<i32>,
+pub(crate) struct DraftD2hSlot {
+    pub(crate) ev_d2h_done: Event,
+    pub(crate) h_buf: PinnedBuf<i32>,
+    pub(crate) h_vtoks: PinnedBuf<i32>,
 }
 
-pub(super) struct DraftD2hRing {
-    pub(super) slots: [Mutex<DraftD2hSlot>; PP_RING_SLOTS],
+/// The destinations of the draft rounds whose drafts are not read yet. Such rounds carry different
+/// sequences, so a drafter holds one slot per sequence it can serve.
+pub(crate) type DraftD2hRing = SlotRing<DraftD2hSlot>;
+
+impl DraftD2hRing {
+    pub(crate) fn alloc(
+        sess: &Session,
+        slots: usize,
+        max_drafts: usize,
+        max_vtoks: usize,
+    ) -> Result<Arc<Self>> {
+        let slots = (0..slots)
+            .map(|_| {
+                Ok(DraftD2hSlot {
+                    ev_d2h_done: Event::new(sess, false)?,
+                    h_buf: PinnedBuf::filled(max_drafts, 0i32)?,
+                    h_vtoks: PinnedBuf::filled(max_vtoks, 0i32)?,
+                })
+            })
+            .collect::<Result<_>>()?;
+        Ok(Self::new(slots))
+    }
 }
 
 /// Async rank-0 handle returned by `dspark_enqueue_draft_5` / `dspark_enqueue_draft_5_gpu_greedy`
-/// so Stage 3's reply thread waits for `copy_stream` D2H while Rank 0 immediately submits the
-/// next micro-batch onto `compute_stream`.
-pub struct DsparkDraftTicket {
-    pub(super) slot: usize,
-    pub(super) actual_b: usize,
-    pub(super) eff_steps: usize,
-    pub(super) vtoks_len: usize,
-    pub(super) ring: Arc<DraftD2hRing>,
+/// and `GlmLoopRank::dflash2_commit_ctx_and_enqueue_draft` so Stage 3's reply thread waits for
+/// `copy_stream` D2H while Rank 0 immediately submits the next micro-batch onto `compute_stream`.
+pub struct DraftTicket {
+    /// The ring slot the round's copy writes, this ticket's until it is dropped.
+    pub(crate) slot: SlotClaim<DraftD2hSlot>,
+    pub(crate) actual_b: usize,
+    pub(crate) eff_steps: usize,
+    pub(crate) vtoks_len: usize,
 }
 
-impl DsparkDraftTicket {
+impl DraftTicket {
+    /// Queues non-blocking `copy_stream` D2H of `[actual_b * eff_steps]` draft IDs into a free slot
+    /// of `ring` and returns a live `DraftTicket` (zero host `stream_sync`).
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn enqueue_draft_d2h(
+        ring: &Arc<DraftD2hRing>,
+        d_draft_out: &DeviceBuffer,
+        ev_compute: &Event,
+        ev_prev_d2h: &Event,
+        actual_b: usize,
+        eff_steps: usize,
+        compute_stream: OnecatStream,
+        copy_stream: OnecatStream,
+    ) -> Result<Self> {
+        let slot = ring.claim()?;
+        let out_n = actual_b * eff_steps;
+        let use_copy = !copy_stream.is_null() && copy_stream != compute_stream;
+        let d2h_stream = if use_copy {
+            ev_compute.record(compute_stream)?;
+            copy_stream
+        } else {
+            compute_stream
+        };
+        {
+            let mut guard = slot.lock()?;
+            if use_copy {
+                ops_mem::stream_wait_event(d2h_stream, ev_compute)?;
+            }
+            if out_n > 0 {
+                let copy_n = out_n.min(guard.h_buf.len());
+                d_draft_out.copy_to_host_slice(&mut guard.h_buf[..copy_n], d2h_stream)?;
+            }
+            guard.ev_d2h_done.record(d2h_stream)?;
+            ev_prev_d2h.record(d2h_stream)?;
+        }
+        Ok(Self {
+            slot,
+            actual_b,
+            eff_steps,
+            vtoks_len: 0,
+        })
+    }
     /// Blocks until the queued `copy_stream` D2H completes and returns `(vtoks, [actual_b * 5] drafts)`.
     pub fn finish_with_vtoks(self) -> Result<(Vec<i32>, Vec<i32>)> {
         if self.actual_b == 0 || self.eff_steps == 0 {
             return Ok((Vec::new(), Vec::new()));
         }
-        let guard = self.ring.slots[self.slot & 1]
-            .lock()
-            .map_err(|_| anyhow::anyhow!("DsparkDraftTicket slot mutex poisoned"))?;
+        let guard = self.slot.lock()?;
         guard.ev_d2h_done.sync()?;
         let vtoks = if self.vtoks_len > 0 {
             guard.h_vtoks[..self.vtoks_len].to_vec()
@@ -517,11 +618,10 @@ pub(super) struct DsparkDrafter {
     /// Coalesced 832B pinned host staging buffer uploaded in one H2D transfer per draft step.
     pub(super) h_draft_meta: PinnedBuf<i32>,
     pub(super) draft_d2h_ring: Arc<DraftD2hRing>,
-    pub(super) ev_verify_done: [Event; PP_RING_SLOTS],
-    pub(super) ev_draft_compute: [Event; PP_RING_SLOTS],
+    pub(super) ev_verify_done: Event,
+    pub(super) ev_draft_compute: Event,
     pub(super) ev_prev_vtoks_d2h: Event,
     pub(super) ev_prev_draft_d2h: Event,
-    pub(super) next_draft_slot: usize,
     pub(super) has_prev_vtoks_d2h: bool,
     pub(super) has_prev_draft_d2h: bool,
     pub(super) draft_runner: BucketedGraphRunner,
@@ -622,6 +722,22 @@ mod snapshot_slot_tests {
         assert!(
             low_ratio < mid && mid < high_ratio,
             "vram_ratio must scale snapshot slots monotonically (low={low_ratio}, mid={mid}, high={high_ratio})"
+        );
+    }
+
+    /// The handover rings a rank-0 stage allocates after the constructor are free VRAM when the
+    /// slots are sized, but not when the KV pool is: the slot count must account for them.
+    #[test]
+    fn prefix_snapshot_slots_leave_the_handover_ring_reserve_alone() {
+        let (free, headroom) = (4 * GIB as u64, 2 * GIB as u64);
+        let slots = |ring_reserve: usize| {
+            resolve_dsv41_prefix_snapshot_slots(true, free, headroom, ring_reserve, 4, 10, 3, 0.25)
+        };
+        let without_rings = slots(0);
+        let with_rings = slots(GIB);
+        assert!(
+            0 < with_rings && with_rings < without_rings,
+            "a 1 GiB ring reserve must shrink the slots (without={without_rings}, with={with_rings})"
         );
     }
 }

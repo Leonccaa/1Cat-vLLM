@@ -12,21 +12,48 @@
 
 namespace onecat::sm70::fp8_detail {
 
+namespace {
+
+template <typename ScaleT>
+OnecatStatus launch_fp8_tc_shape(const OnecatGemmFp8Desc* desc,
+                                 const Fp8TcShape& shape, int block_n,
+                                 int block_k, cudaStream_t stream) {
+  if (shape.warps == 8) {
+    return shape.token_groups == 2 ? launch_fp8_tc_kernel<8, 1, 2, ScaleT>(
+                                         desc, block_n, block_k, stream)
+                                   : launch_fp8_tc_kernel<8, 1, 1, ScaleT>(
+                                         desc, block_n, block_k, stream);
+  }
+  if (shape.row_tiles == 2 && shape.token_groups == 2) {
+    return launch_fp8_tc_kernel<4, 2, 2, ScaleT>(desc, block_n, block_k,
+                                                 stream);
+  }
+  // Two row tiles with one token group: a shape of the byte scales only.
+  if constexpr (std::is_same_v<ScaleT, uint8_t>) {
+    if (shape.row_tiles == 2) {
+      return launch_fp8_tc_kernel<4, 2, 1, ScaleT>(desc, block_n, block_k,
+                                                   stream);
+    }
+  }
+  return shape.token_groups == 2 ? launch_fp8_tc_kernel<4, 1, 2, ScaleT>(
+                                       desc, block_n, block_k, stream)
+                                 : launch_fp8_tc_kernel<4, 1, 1, ScaleT>(
+                                       desc, block_n, block_k, stream);
+}
+
+}  // namespace
+
 OnecatStatus launch_fp8_tc_decode(const OnecatGemmFp8Desc* desc, int block_n,
                                   int block_k, int sm_count,
                                   cudaStream_t stream) {
-  const Fp8TcShape shape = select_fp8_tc_shape(desc->m, desc->n, sm_count);
-  if (shape.warps == 8) {
-    return shape.token_groups == 2
-               ? launch_fp8_tc_kernel<8, 1, 2>(desc, block_n, block_k, stream)
-               : launch_fp8_tc_kernel<8, 1, 1>(desc, block_n, block_k, stream);
+  if (desc->layout == ONECAT_LAYOUT_FP8_MX32) {
+    return launch_fp8_tc_shape<uint8_t>(
+        desc, select_fp8_tc_shape_mx32(desc->m, desc->n, sm_count), block_n,
+        block_k, stream);
   }
-  if (shape.row_tiles == 2) {
-    return launch_fp8_tc_kernel<4, 2, 2>(desc, block_n, block_k, stream);
-  }
-  return shape.token_groups == 2
-             ? launch_fp8_tc_kernel<4, 1, 2>(desc, block_n, block_k, stream)
-             : launch_fp8_tc_kernel<4, 1, 1>(desc, block_n, block_k, stream);
+  return launch_fp8_tc_shape<float>(
+      desc, select_fp8_tc_shape(desc->m, desc->n, sm_count), block_n, block_k,
+      stream);
 }
 
 }  // namespace onecat::sm70::fp8_detail

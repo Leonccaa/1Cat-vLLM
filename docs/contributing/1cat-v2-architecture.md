@@ -1,6 +1,6 @@
 # 1Cat-LLM v2 Architecture, Operator & Model Engineering Constitution
 
-> Canonical agent & developer contract for the **1Cat-LLM v2** native inference engine (`lib1cat_<arch>.so` (`sm70` / `sm86`) + pure-Rust 2024 `onecat` binary). Legacy V1 (PyTorch/Python) is preserved read-only on `release/v1.6` and tag `v1.6.1`.
+> Canonical agent & developer contract for the **1CatRT v2** native inference engine (`lib1cat_<arch>.so` (`sm70` / `sm75` / `sm80` / `sm86`) + pure-Rust 2024 `onecat` binary). Legacy V1 (PyTorch/Python) is preserved read-only on `release/v1.6` and tag `v1.6.1`.
 >
 > For the full codebase navigation map, reusable block catalog, step-by-step onboarding playbooks, and `v2.3–v3.0` roadmap, see [`docs/design/v2-codebase-guide-and-roadmap.md`](../design/v2-codebase-guide-and-roadmap.md).
 
@@ -19,9 +19,9 @@
        |                                       Zero-Unsafe Modular Model Recipes (default <= 800 LOC) + Shared blocks/*)
 [L2.5] crates/onecat-ops -> onecat-sys        (Safe typed GPU/Host/Pinned/P2P-LL wrappers; single-source dlopen FFI)
        |  pure C ABI: csrc/core/include/onecat/*.h (386 symbols, ABI 20305 layout-checked structs, zero CUDA/Torch headers)
-[L2] csrc/{core,sm70,sm86}/kernels/{common,   (Portable core + orthogonal AOT sm_70 / sm_86 kernels across 8 families;
-       gemm,attention,moe,norm_quant,ssm,      max_lmem == 0B; SM86 enforces shared <= 99 KiB)
-       spec_decode,vision}
+[L2] csrc/{core,sm70,sm75,sm80,sm86}/kernels/ (Portable core + orthogonal AOT sm_70 / sm_75 / sm_80 / sm_86 kernels
+     {common,gemm,attention,moe,norm_quant,    across 8 families; max_lmem == 0B; SM75 <= 64 KiB, SM80 <= 164 KiB,
+      ssm,spec_decode,vision}                  SM86 <= 99 KiB SMEM)
        |
 [L1] csrc/core/comm/{nvlink_*, nccl_comm}     (1-RTT Zero-Barrier LL AllReduce, DirectPush AR+RMSNorm,
        |                                       1-Hop P2P-LL Top1x Argmax, Multi-Node IB NCCL via dlopen)
@@ -33,10 +33,10 @@ Dependencies strictly flow top-down (`L5 -> L4 -> L3 -> L2.5 -> L2/L1/L0`). Neve
 
 ---
 
-## 2. Hard Invariants (CI-Enforced via `tools/v2/check_v2_hygiene.sh` [21 Source + ELF + Fmt/Clippy] & `onecat audit-ptx`)
+## 2. Hard Invariants (CI-Enforced via `tools/v2/check_v2_hygiene.sh` [22 Source/Symbol + ELF + Fmt/Clippy] & `onecat audit-ptx`)
 
 1. **Zero Python / PyTorch / Runtime JIT**: Zero `.py` files under `csrc/`, `crates/`, `tools/v2/`, `docker/`, `.github/`; zero `libtorch*`/`libpython*` in `readelf -d` (`DT_NEEDED`).
-2. **Capability-Family Taxonomy & Multi-Arch Orthogonality (Gate 21)**: Every kernel lives under `csrc/{core,sm70,sm86}/kernels/<family>/` (`common`, `gemm`, `attention`, `moe`, `norm_quant`, `ssm`, `spec_decode`, `vision`). `csrc/sm70/` must never reference SM86, `csrc/sm86/` must never include `csrc/sm70/` or Volta `m8n8k4` PTX, `csrc/core/` stays architecture-neutral, and upper Rust crates (`models/engine/serve/kv/weights/vision`) remain 100% shared without arch-specific feature branches.
+2. **Capability-Family Taxonomy & Multi-Arch Orthogonality (Gates 21–22)**: Every kernel lives under `csrc/{core,sm70,sm75,sm80,sm86}/kernels/<family>/` (`common`, `gemm`, `attention`, `moe`, `norm_quant`, `ssm`, `spec_decode`, `vision`). Each arch tree is strictly isolated (`sm70` never references `sm75`/`sm80`/`sm86`; `sm75` never includes sibling arch trees or Volta `m8n8k4` / Ampere `cp.async`/`m16n8k16` PTX; `sm80`/`sm86` never include sibling arch trees or Volta `m8n8k4` PTX; `csrc/core/` stays arch-neutral), every `lib1cat_sm*.so` exports all mandatory C ABI symbols (Gate 22), and upper Rust crates (`models/engine/serve/kv/weights/vision`) remain 100% shared without arch-specific feature branches.
 3. **Generic C ABI Naming & 1:1 FFI Parity**: Never expose model- or shape-prefixed C ABI functions under `csrc/sm70/include/onecat/` (use capability names such as `onecat_rel_paged_attention`, `onecat_sconv_*`, `onecat_moe_nvfp4_*`). Every header declaration must match `crates/onecat-sys/src/ffi.rs` 1:1.
 4. **Single-Source FFI & Zero `unsafe` in Upper Crates**: `extern "C"` lives exclusively in `crates/onecat-sys/`. `crates/onecat-ops/` wraps raw pointers into typed descriptors (zero `clippy::too_many_arguments` exemptions). `onecat-{models,engine,serve,vision}` must contain **zero `unsafe` blocks**.
 5. **Cohesive-First Anti-Monolith LOC Caps**:
@@ -44,7 +44,7 @@ Dependencies strictly flow top-down (`L5 -> L4 -> L3 -> L2.5 -> L2/L1/L0`). Neve
    - CUDA `.cu` / `.cuh` files under `csrc/sm70/{kernels,comm}`: **`<= 1,500 LOC`**
    - Public C ABI headers under `csrc/sm70/include/onecat/*.h`: **`<= 800 LOC`**
 6. **Zero Panic / Zero Env-Var Zoo**: Zero production `.unwrap()` / `.expect()` across `crates/onecat-{kv,weights,vision,plan,models,engine,serve,cli}/src/` (allowed inside `#[cfg(test)]`). Zero `getenv()` in `csrc/sm70/kernels/`. All runtime knobs flow through `onecat-plan::EngineConfig` (**`<= 25` typed fields**) into `SM70ExecutionPlan`.
-7. **Compile-Time Silicon Hygiene**: `onecat audit-ptx --strict` (`--arch sm70` / `--arch sm86`) requires single-arch cubins, **`max_lmem == 0B`** (zero local/stack spill, even for allowlisted kernels), `regs <= 128` outside explicitly allowlisted WMMA prefill/GDN kernels, and `shared <= 99 KiB` on SM86.
+7. **Compile-Time Silicon Hygiene**: `onecat audit-ptx --strict` (`--arch sm70` / `--arch sm75` / `--arch sm80` / `--arch sm86`) requires single-arch cubins, **`max_lmem == 0B`** (zero local/stack spill, even for allowlisted kernels), `regs <= 128` outside explicitly allowlisted WMMA prefill/GDN kernels, `shared <= 64 KiB` on SM75, `shared <= 164 KiB` on SM80, and `shared <= 99 KiB` on SM86.
 8. **Zero-Config Commercial Defaults & Dual-Track SpecDecode Benchmarking**:
    - `onecat serve` defaults to Vision ON (unlimited images), Tool Calling ON, Prefix Cache ON, Adaptive Speculative Decoding ON (`--spec-dynamic`).
    - Always benchmark speed regressions on **Track A (`--no-spec-dynamic`, fixed-K raw `ms/round`)** and report **Track B (default dynamic)** separately on real workloads. Never mask verify latency regressions behind high acceptance rates.

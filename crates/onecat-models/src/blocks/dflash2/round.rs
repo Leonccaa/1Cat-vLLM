@@ -36,7 +36,7 @@ impl SharedDFlash2Engine {
                     spec_graph_key(MTP_VERIFY_GRAPH_BASE, b, active_k, self.shared.steps);
                 b <= self.shared.max_batch
                     && graph_cache.has(draft_key)
-                    && graph_cache.has(verify_key)
+                    && (self.draft_only_graph || graph_cache.has(verify_key))
             });
         let eff_b = if use_graph {
             bucket_size.unwrap_or(actual_b)
@@ -642,17 +642,20 @@ impl SharedDFlash2Engine {
             let prev_len = self.last_uploaded_bt_row_lens[i];
             let bt_row = &self.h_ver_block_table[row_off..row_off + row_len];
             let cached_row = &self.last_uploaded_bt[row_off..row_off + prev_len.min(row_len)];
-            let (diff_lo, diff_hi) = if prev_len == 0 || prev_len > row_len {
+            let (diff_lo, diff_hi) = if prev_len == 0 {
                 (0usize, row_len)
-            } else if cached_row == &bt_row[..prev_len] {
+            } else if prev_len >= row_len && cached_row == bt_row {
+                (row_len, row_len)
+            } else if prev_len < row_len && cached_row == &bt_row[..prev_len] {
                 (prev_len, row_len)
             } else {
+                let common = prev_len.min(row_len);
                 let mut lo = 0usize;
-                while lo < prev_len && cached_row[lo] == bt_row[lo] {
+                while lo < common && cached_row[lo] == bt_row[lo] {
                     lo += 1;
                 }
-                let mut hi = row_len.max(prev_len);
-                if row_len == prev_len {
+                let mut hi = row_len;
+                if prev_len >= row_len {
                     while hi > lo && cached_row[hi - 1] == bt_row[hi - 1] {
                         hi -= 1;
                     }
@@ -667,8 +670,8 @@ impl SharedDFlash2Engine {
                 )?;
                 self.last_uploaded_bt[row_off + diff_lo..row_off + diff_hi]
                     .copy_from_slice(&bt_row[diff_lo..diff_hi]);
-                self.last_uploaded_bt_row_lens[i] = row_len;
             }
+            self.last_uploaded_bt_row_lens[i] = row_len;
         }
         Ok(())
     }

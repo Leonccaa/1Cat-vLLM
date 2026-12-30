@@ -13,11 +13,11 @@ use onecat_ops::{
 };
 
 use crate::{
-    MTP_DRAFT_GRAPH_BASE, MTP_SYNC_GRAPH_BASE, MTP_VERIFY_GRAPH_BASE, MtpRoundInput, MtpSyncInput,
-    spec_graph_key,
+    MTP_DRAFT_GRAPH_BASE, MTP_SAMPLED_DRAFT_GRAPH_BASE, MTP_SYNC_GRAPH_BASE, MTP_VERIFY_GRAPH_BASE,
+    MtpRoundInput, MtpSyncInput, spec_graph_key,
 };
 
-use super::m8_pack::{M8_PACKED_MAX_TOKENS, forward_m8_packed};
+use super::decode_rows::{decode_rows_fit, forward_decode_rows};
 use super::mtp::{MtpCtrlPtrs, MtpStepArgs, MtpStepScratch};
 use super::types::{Mistral5MtpState, Mistral5Rank};
 
@@ -230,36 +230,24 @@ impl Mistral5Rank {
         }
 
         let dst_stride = self.step_io.max_blocks_per_seq_cap as i32;
-        let use_stochastic = round.materialize_logits
-            && !round.draft_sampling.is_empty()
+        let sampled = round.materialize_logits
             && round.draft_sampling.iter().any(|s| s.temperature > 0.0)
-            && self.can_run_stochastic_qpn8_draft(actual_b);
+            && self.can_sample_draft(eff_b);
+        if sampled {
+            let specs = round.draft_sampling.get(..actual_b);
+            let specs =
+                specs.ok_or_else(|| anyhow::anyhow!("draft_sampling shorter than batch"))?;
+            self.mtp_mut()?.sampled.upload(specs, stream)?;
+        }
+        let draft_base = if sampled {
+            MTP_SAMPLED_DRAFT_GRAPH_BASE
+        } else {
+            MTP_DRAFT_GRAPH_BASE
+        };
+        let draft_key = spec_graph_key(draft_base, eff_b, k, max_k);
         self.spec_timer.mark_start(sess, stream)?;
-        let mut stoch_drafts: Option<Vec<i32>> = None;
-        if use_stochastic {
-            let base_max_kv = round
-                .base_kv_lens
-                .iter()
-                .take(actual_b)
-                .copied()
-                .max()
-                .unwrap_or(0);
-            stoch_drafts = Some(self.run_mtp_draft_steps_stochastic(
-                sess,
-                comm,
-                actual_b,
-                eff_b,
-                k,
-                base_max_kv,
-                dst_stride,
-                &round.draft_sampling,
-                stream,
-            )?);
-        } else if use_graph {
-            graph_cache.launch(
-                spec_graph_key(MTP_DRAFT_GRAPH_BASE, eff_b, k, max_k),
-                stream,
-            )?;
+        if use_graph && graph_cache.has(draft_key) {
+            graph_cache.launch(draft_key, stream)?;
         } else {
             let base_max_kv = round
                 .base_kv_lens
@@ -268,34 +256,43 @@ impl Mistral5Rank {
                 .copied()
                 .max()
                 .unwrap_or(0);
-            self.run_mtp_draft_steps(sess, comm, eff_b, k, base_max_kv, dst_stride, false, stream)?;
+            self.run_mtp_draft_steps(
+                sess,
+                comm,
+                eff_b,
+                k,
+                base_max_kv,
+                dst_stride,
+                false,
+                sampled,
+                stream,
+            )?;
         }
         self.spec_timer.mark_after_draft(stream)?;
 
-        // Overlap non-greedy draft token D2H on `copy_stream` with the 7.5 ms Target Verify pass
-        // so sampling starts immediately without a blocking `stream_sync` before rejection.
-        let mut overlapped_draft_d2h = false;
+        // Overlap non-greedy draft token (and distribution) D2H on `copy_stream` with the 7.5 ms
+        // Target Verify pass so sampling starts without a blocking `stream_sync` before rejection.
         let n_drafts = actual_b * k;
-        if round.materialize_logits && stoch_drafts.is_none() {
+        if round.materialize_logits {
             let copy_stream = sess.copy_stream();
-            if !copy_stream.is_null() && copy_stream != stream {
-                let mtp = self.mtp_mut()?;
-                ensure!(
-                    n_drafts <= mtp.h_round_out.len(),
-                    "h_round_out draft overflow"
-                );
+            let overlap = !copy_stream.is_null() && copy_stream != stream;
+            let d2h_stream = if overlap { copy_stream } else { stream };
+            let mtp = self.mtp_mut()?;
+            ensure!(
+                n_drafts <= mtp.h_round_out.len(),
+                "h_round_out draft overflow"
+            );
+            if overlap {
                 mtp.draft_done_ev.record(stream)?;
-                ops_mem::stream_wait_event(copy_stream, &mtp.draft_done_ev)?;
-                let d_draft = DevicePtr::from_buf(&mtp.d_round_out);
-                ops_mem::memcpy_d2h_slice_async(
-                    &mut mtp.h_round_out[..n_drafts],
-                    d_draft,
-                    copy_stream,
-                )?;
-                mtp.draft_d2h_done_ev.record(copy_stream)?;
-                mtp.draft_d2h_inflight = true;
-                overlapped_draft_d2h = true;
+                ops_mem::stream_wait_event(d2h_stream, &mtp.draft_done_ev)?;
             }
+            let d_draft = DevicePtr::from_buf(&mtp.d_round_out);
+            ops_mem::memcpy_d2h_slice_async(&mut mtp.h_round_out[..n_drafts], d_draft, d2h_stream)?;
+            if sampled {
+                mtp.sampled.download(eff_b, k, d2h_stream)?;
+            }
+            mtp.draft_d2h_done_ev.record(d2h_stream)?;
+            mtp.draft_d2h_inflight = true;
         }
 
         if use_graph {
@@ -311,13 +308,15 @@ impl Mistral5Rank {
         let draft_out_cap = self.mtp_ref()?.draft_out_cap;
         if round.materialize_logits {
             let rows = actual_verify as i32;
-            if (1..=M8_PACKED_MAX_TOKENS).contains(&rows)
+            let hidden = self.shared.ctx.hidden_size;
+            if decode_rows_fit(rows, hidden)
                 && (self.lm_head.is_sharded() || self.shared.ctx.rank == 0)
-                && let Some(ref m8) = self.shared.weights.lm_head_m8
+                && let Some(head) = self.shared.weights.lm_head_weight.as_fp16_ptr()
             {
-                forward_m8_packed(
-                    m8,
+                forward_decode_rows(
                     d_hid,
+                    head,
+                    [self.shared.weights.vocab_local, hidden],
                     DeviceMutPtr::from_buf(&self.lm_head.d_logits),
                     rows,
                     stream,
@@ -331,23 +330,15 @@ impl Mistral5Rank {
                     .project_logits_only(sess, d_hid, rows, ws, ws_b, 32, 0, stream)?;
             }
             self.spec_timer.mark_after_verify(stream)?;
-            if let Some(drafts) = stoch_drafts {
-                return Ok((drafts, Vec::new()));
-            }
             let mtp = self.mtp_mut()?;
-            if overlapped_draft_d2h {
-                mtp.draft_d2h_done_ev.sync()?;
-                mtp.draft_d2h_inflight = false;
-            } else {
-                ensure!(
-                    n_drafts <= mtp.h_round_out.len(),
-                    "h_round_out draft overflow"
-                );
-                let d_draft = DevicePtr::from_buf(&mtp.d_round_out);
-                ops_mem::memcpy_d2h_slice_async(&mut mtp.h_round_out[..n_drafts], d_draft, stream)?;
-                ops_mem::stream_sync(stream)?;
+            mtp.draft_d2h_done_ev.sync()?;
+            mtp.draft_d2h_inflight = false;
+            let drafts = mtp.h_round_out[..n_drafts].to_vec();
+            if sampled {
+                let dist = mtp.sampled.distribution(&drafts, actual_b, eff_b, k);
+                mtp.last_draft_dist = Some(dist);
             }
-            return Ok((mtp.h_round_out[..n_drafts].to_vec(), Vec::new()));
+            return Ok((drafts, Vec::new()));
         }
 
         let ver_out =
@@ -509,11 +500,15 @@ impl Mistral5Rank {
         sess: &Session,
         comm: Option<&Comm>,
         b: usize,
+        sampled: bool,
         st: OnecatStream,
     ) -> Result<()> {
         let k = self.active_capture_k()?;
-        let bt = self.step_io.max_blocks_per_seq_cap as i32;
-        self.run_mtp_draft_steps(sess, comm, b, k, self.shared.graph_max_kv_len, bt, true, st)
+        let (bt, max_kv) = (
+            self.step_io.max_blocks_per_seq_cap as i32,
+            self.shared.graph_max_kv_len,
+        );
+        self.run_mtp_draft_steps(sess, comm, b, k, max_kv, bt, true, sampled, st)
     }
 
     pub(super) fn prepare_mtp_verify_capture_impl(
@@ -711,14 +706,8 @@ impl Mistral5Rank {
                 stream,
             )?;
         }
-        self.run_mtp_lm_head_argmax(
-            sess,
-            comm,
-            DevicePtr::from_buf(&mtp.d_draft_h_out),
-            eff_b as i32,
-            ctrl.d_next_tok,
-            stream,
-        )?;
+        // Only the hidden state counts: the next draft takes its first token from it. The token this
+        // kernel also stores is whatever `d_next_tok` holds, and that draft writes over it.
         let commit = OnecatMtpCommitSyncDesc {
             sync_meta: DevicePtr::from_buf(&mtp.d_sync_meta).as_typed_ptr::<i32>(),
             d_last_hidden: mtp.d_draft_h_out.as_ptr(),

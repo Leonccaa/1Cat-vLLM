@@ -3,7 +3,7 @@
 // 1Cat-vLLM 2.0.0 — DeepSeek-V4.1 DSpark5 sidecar weight loader, QPN/QPN8 prepack, & buffer alloc.
 
 use std::path::Path;
-use std::sync::{Arc, Barrier, Mutex};
+use std::sync::Barrier;
 
 use anyhow::{Context, Result};
 use onecat_ops::mem as ops_mem;
@@ -27,7 +27,7 @@ use super::types::{
     DSPARK_META_OFF_MARKOV_PREV, DSPARK_META_OFF_POSITIONS, DSPARK_META_OFF_SLOTS,
     DSPARK_META_OFF_TOKENS, DSPARK_NOISE_TOKEN_ID, DSPARK_NUM_EXPERTS, DSPARK_NUM_LAYERS,
     DSPARK_RING_LEN, DSPARK_TOP_K, DSPARK_VERIFY_K, DSV41_SLIDING_WINDOW, DraftD2hRing,
-    DraftD2hSlot, DsparkDrafter, DsparkLayer, MhcWeights, MoeWeights, prepack_fp8_qpn8_in_place,
+    DsparkDrafter, DsparkLayer, MhcWeights, MoeWeights, prepack_fp8_qpn8_in_place,
 };
 
 impl DeepseekV41Rank {
@@ -179,6 +179,7 @@ impl DeepseekV41Rank {
             chunk_bytes: 16 * 1024 * 1024,
             repack_qpn2: false,
             strict_plan: false,
+            releasable: |_| false,
         };
         let arena = WeightArena::load_rank(
             sess,
@@ -458,25 +459,17 @@ impl DeepseekV41Rank {
             h_ctx_slots: PinnedBuf::filled(DSPARK_AUX_MAX_TOKS, -1)?,
             h_ctx_positions: PinnedBuf::filled(DSPARK_AUX_MAX_TOKS, 0)?,
             h_draft_meta,
-            draft_d2h_ring: Arc::new(DraftD2hRing {
-                slots: [
-                    Mutex::new(DraftD2hSlot {
-                        ev_d2h_done: Event::new(sess, false)?,
-                        h_buf: PinnedBuf::filled(max_dt, 0)?,
-                        h_vtoks: PinnedBuf::filled(max_db * DSPARK_VERIFY_K, 0)?,
-                    }),
-                    Mutex::new(DraftD2hSlot {
-                        ev_d2h_done: Event::new(sess, false)?,
-                        h_buf: PinnedBuf::filled(max_dt, 0)?,
-                        h_vtoks: PinnedBuf::filled(max_db * DSPARK_VERIFY_K, 0)?,
-                    }),
-                ],
-            }),
-            ev_verify_done: [Event::new(sess, false)?, Event::new(sess, false)?],
-            ev_draft_compute: [Event::new(sess, false)?, Event::new(sess, false)?],
+            // One slot per sequence state slot: draft rounds in flight carry different sequences.
+            draft_d2h_ring: DraftD2hRing::alloc(
+                sess,
+                total_slots,
+                max_dt,
+                max_db * DSPARK_VERIFY_K,
+            )?,
+            ev_verify_done: Event::new(sess, false)?,
+            ev_draft_compute: Event::new(sess, false)?,
             ev_prev_vtoks_d2h: Event::new(sess, false)?,
             ev_prev_draft_d2h: Event::new(sess, false)?,
-            next_draft_slot: 0,
             has_prev_vtoks_d2h: false,
             has_prev_draft_d2h: false,
             draft_runner,

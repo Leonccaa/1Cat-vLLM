@@ -8,7 +8,7 @@ use std::sync::Arc;
 use anyhow::Result;
 use onecat_ops::mem as ops_mem;
 use onecat_ops::{
-    Comm, DeviceMutPtr, DevicePtr, Event, GraphCache, HostMutPtr, HostPtr, OnecatStream, Session,
+    Comm, DeviceMutPtr, Event, GraphCache, HostMutPtr, HostPtr, OnecatStream, Session,
 };
 use onecat_plan::AccelerationProfile;
 
@@ -33,12 +33,8 @@ impl ModelRunner for Qwen4MoeRank {
         self.shared.gdn_pool.reclaim_abandoned_verify_round_shared();
         self.zero_recurrent_slots(&input.reset_state_slots, stream)?;
         self.flush_pending_gdn_replays(sess, &input.state_slots, stream)?;
-        let _ = self.vision.prepare_prefill(
-            sess,
-            input.is_pure_decode,
-            &input.vision_inputs,
-            stream,
-        )?;
+        self.vision
+            .stage_prefill(sess, input.is_pure_decode, &input.vision_inputs, stream)?;
 
         let num_seqs = input.num_seqs as usize;
         let num_tokens = input.num_tokens as usize;
@@ -59,8 +55,9 @@ impl ModelRunner for Qwen4MoeRank {
         }
 
         self.step_io.upload_step(input, |s| s, stream)?;
-        if let Some(ref mut sc_tkv) = self.tiered_scratch {
-            sc_tkv.stage_query_start_loc(&input.query_start_loc);
+        self.two_part.stage_step(input);
+        if let (Some(tkv), Some(sc_tkv)) = (&self.shared.tiered_kv, &mut self.tiered_scratch) {
+            sc_tkv.stage_sequences(tkv, input);
         }
         if !input.rope_pos_deltas.is_empty() && input.rope_pos_deltas.iter().any(|&d| d != 0) {
             for s in 0..num_seqs {
@@ -120,6 +117,7 @@ impl ModelRunner for Qwen4MoeRank {
         stream: OnecatStream,
     ) -> Result<GraphCaptureDims> {
         self.vision.clear_pending();
+        self.two_part.clear();
         self.has_rope_pos_delta = false;
         let dummy_gdn = self.shared.gdn_pool.dummy_slot;
         let phys_dummy_gdn = self.shared.gdn_pool.phys_dummy_slot;
@@ -166,6 +164,7 @@ impl ModelRunner for Qwen4MoeRank {
         stream: OnecatStream,
     ) -> Result<()> {
         self.vision.clear_pending();
+        self.two_part.clear();
         self.step_io.has_active_mrope = false;
         self.has_rope_pos_delta = false;
         let actual_b = input.num_seqs as usize;
@@ -309,62 +308,7 @@ impl ModelRunner for Qwen4MoeRank {
         cancel: Option<crate::StepCancelContext<'_>>,
         stream: OnecatStream,
     ) -> Result<crate::ForwardOutcome> {
-        let GraphCaptureDims {
-            num_seqs,
-            num_tokens,
-            max_q_len,
-            max_kv_len,
-            max_blocks_per_seq,
-        } = dims;
-        let ptrs = self.resolve_target_step_ptrs(false, DevicePtr::null())?;
-        let p2p_ll = self.lm_head.ensure_p2p_ll_ready(comm, true)?;
-        let sp_hc_graph_safe = self.dflash2.is_some() || self.mtp.is_some();
-        let split = self.split.take();
-        let mut view = self.exec_view(sp_hc_graph_safe);
-        view.split = split;
-        let completed = view.forward_target_layers_range_with_ptrs(
-            sess,
-            comm,
-            p2p_ll,
-            &ptrs,
-            0,
-            self.shared.layers.len(),
-            true,
-            true,
-            num_seqs,
-            num_tokens,
-            max_q_len,
-            max_kv_len,
-            max_blocks_per_seq,
-            cancel,
-            stream,
-        )?;
-        self.vision.clear_pending();
-        if !completed {
-            return Ok(crate::ForwardOutcome::Aborted);
-        }
-
-        if self.lm_head.is_sharded() || self.shared.rank == 0 {
-            let (lm_input, lm_rows) = self.lm_head.select_lm_input(
-                &self.scratch.d_hidden,
-                num_seqs,
-                num_tokens,
-                logit_token_indices,
-                false,
-                stream,
-            )?;
-            self.lm_head.project_and_local_argmax(
-                sess,
-                lm_input,
-                lm_rows,
-                DeviceMutPtr::from_buf(&self.scratch.d_workspace),
-                self.scratch.d_workspace.len(),
-                8,
-                0,
-                stream,
-            )?;
-        }
-        Ok(crate::ForwardOutcome::Completed(self.lm_head.logits_ptr()))
+        self.forward_prepared_impl(sess, comm, dims, logit_token_indices, cancel, stream)
     }
 
     fn logits_ptr(&self) -> *const c_void {
@@ -421,6 +365,15 @@ impl ModelRunner for Qwen4MoeRank {
     }
 
     fn active_kv_host_bytes(&self) -> usize {
+        // A tiered draft needs its own virtual-page restore before history is safe.
+        if self
+            .shared
+            .mtp
+            .as_ref()
+            .is_some_and(|m| m.tiered_kv.is_some())
+        {
+            return 0;
+        }
         let pool = &self.shared.tiered_kv;
         pool.as_ref().map_or(0, |kv| kv.host_bytes())
     }
@@ -475,11 +428,7 @@ impl ModelRunner for Qwen4MoeRank {
     }
 
     fn mtp_max_batch(&self) -> usize {
-        self.dflash2
-            .as_ref()
-            .map(|d| d.shared.max_batch)
-            .or_else(|| self.mtp.as_ref().map(|m| m.shared.max_batch))
-            .unwrap_or(0)
+        self.max_spec_batch()
     }
 
     fn can_replay_mtp_graphs(&self, comm: Option<&Comm>) -> bool {
@@ -512,6 +461,20 @@ impl ModelRunner for Qwen4MoeRank {
         stream: OnecatStream,
     ) -> Result<()> {
         self.forward_mtp_draft_prepared_impl(sess, comm, bucket_size, stream)
+    }
+
+    fn has_sampled_mtp_draft(&self, bucket_size: usize) -> bool {
+        self.can_sample_draft_dmtp(bucket_size)
+    }
+
+    fn forward_sampled_mtp_draft_prepared(
+        &mut self,
+        sess: &Session,
+        comm: Option<&Comm>,
+        bucket_size: usize,
+        stream: OnecatStream,
+    ) -> Result<()> {
+        self.forward_mtp_draft_prepared_dmtp(sess, comm, bucket_size, true, stream)
     }
 
     fn prepare_mtp_verify_capture(
@@ -608,11 +571,19 @@ impl ModelRunner for Qwen4MoeRank {
         self.execute_mtp_sync_impl(sess, comm, graph_cache, sync, stream)
     }
 
+    fn launch_mtp_sync_in_round(
+        &mut self,
+        sess: &Session,
+        comm: Option<&Comm>,
+        graph_cache: &GraphCache,
+        sync: &MtpSyncInput,
+        stream: OnecatStream,
+    ) -> Result<()> {
+        self.launch_sync_in_round(sess, comm, graph_cache, sync, stream)
+    }
+
     fn mtp_sync_launched_in_round(&self) -> bool {
-        self.dflash2
-            .as_ref()
-            .is_some_and(|df| df.sync_launched_in_round)
-            || self.mtp.as_ref().is_some_and(|m| m.sync_launched_in_round)
+        self.sync_launched_in_round()
     }
 
     fn take_last_draft_dist(&mut self) -> Option<crate::DraftTopKDist> {
@@ -751,37 +722,26 @@ impl ModelRunner for Qwen4MoeRank {
         self.vision.has_vision()
     }
 
+    fn vision_workspace_retained_bytes(&self) -> usize {
+        self.vision.workspace_retained_bytes()
+    }
+
+    fn warm_vision_cache(
+        &mut self,
+        sess: &Session,
+        vision_inputs: &[crate::VisionStepInput],
+        stream: OnecatStream,
+    ) -> Result<usize> {
+        self.vision.warm_cache(sess, vision_inputs, stream)
+    }
+
     fn warmup_comm(
         &mut self,
         sess: &Session,
         comm: Option<&Comm>,
         stream: OnecatStream,
     ) -> Result<()> {
-        self.lm_head
-            .reconcile_optional_packs_lockstep(sess, comm, stream)?;
-        if let Some(ref mut mtp) = self.mtp
-            && let Some(ref mut own) = mtp.own_lm_head
-        {
-            own.reconcile_optional_packs_lockstep(sess, comm, stream)?;
-        }
-        let sh = &self.shared;
-        if sh.use_hc
-            && sh.tp_size == 4
-            && matches!(sh.hidden_size, 2048 | 2560)
-            && let Some(c) = comm
-        {
-            let _ = self.exec_view(false).ensure_hc_peer_pool(sess, c, stream);
-        }
-        if self.lm_head.is_sharded() || self.dflash2.is_some() || sh.use_hc {
-            let _ = self.lm_head.ensure_p2p_ll_ready(comm, false)?;
-        }
-        if let Some(ref mtp) = self.mtp
-            && let Some(ref own) = mtp.own_lm_head
-            && own.is_sharded()
-        {
-            let _ = own.ensure_p2p_ll_ready(comm, false)?;
-        }
-        Ok(())
+        self.warmup_comm_impl(sess, comm, stream)
     }
 
     fn create_prefill_lane_runner(

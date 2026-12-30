@@ -490,119 +490,365 @@ __global__ __launch_bounds__(320, 2) void p2p_prefill_push_rs_rms_norm_ag_h5120_
   p2p_commit_generation(tbl, gen);
 }
 
+// ---- Kernel 6d: Pipelined 1-Kernel Bulk Prefill TP4 Full-Replicated AR +
+// Residual Add + RMSNorm FP16 (H=4096/5120/6144, exact 2 uint4/thread).
+// Overlaps Phase 3(chunk c-1) local HBM residual+RMSNorm inside Phase 1(chunk c)
+// NVLink RS push, uses st.global.cg to keep staging chunks L2-hot on Volta, and
+// preserves full-replicated residual_inout + bit-identical 4-rank outputs with
+// zero host barriers (100% CUDA Graph safe, lmem == 0B, <= 128 regs). ----
+template <int kVecH, int kT>
+__global__ __launch_bounds__(kT, (kT <= 256) ? 2 : 1)
+void p2p_prefill_pipe_ar_rms_norm_fp16_kernel(
+    const P2PDevTable* __restrict__ tbl, __half* __restrict__ hidden_inout,
+    __half* __restrict__ residual_inout, const __half* __restrict__ norm_weight,
+    float eps, bool gemma_style, int32_t num_tokens, int tpr_step, int self) {
+  static_assert(kVecH == 2 * kT, "requires exact 2 uint4 per thread");
+  __shared__ float s_warp_sums[32];
+  const int tid = static_cast<int>(threadIdx.x);
+  uint4* const hidden_v = reinterpret_cast<uint4*>(hidden_inout);
+  uint4* const res_v = (residual_inout != nullptr)
+                           ? reinterpret_cast<uint4*>(residual_inout)
+                           : nullptr;
+  const uint4* const weight_v = reinterpret_cast<const uint4*>(norm_weight);
+  const uint4 reg_w0 = __ldg(weight_v + tid);
+  const uint4 reg_w1 = __ldg(weight_v + tid + kT);
+  const float weight_bias = gemma_style ? 1.0f : 0.0f;
+  constexpr float kHiddenF = static_cast<float>(kVecH * 8);
+
+  const int total_tpr = num_tokens >> 2;
+  const size_t shard_u4 = static_cast<size_t>(tpr_step) * static_cast<size_t>(kVecH);
+  const int p1 = (self + 1) & 3;
+  const int p2 = (self + 2) & 3;
+  const int p3 = (self + 3) & 3;
+  const int rot = static_cast<int>(blockIdx.x) % 3;
+  const int qp1 = (rot == 0) ? p1 : ((rot == 1) ? p2 : p3);
+  const int qp2 = (rot == 0) ? p2 : ((rot == 1) ? p3 : p1);
+  const int qp3 = (rot == 0) ? p3 : ((rot == 1) ? p1 : p2);
+  auto slot_of = [](int src, int dst) { return (src < dst) ? src : (src - 1); };
+
+  auto finish_peer_row = [&](const uint4* out_ptr, size_t lrow_u4,
+                             size_t dst_row_u4) {
+    const uint4 sh0 = ld_global_cv_v4_u32(out_ptr + lrow_u4 + tid);
+    const uint4 sh1 = ld_global_cv_v4_u32(out_ptr + lrow_u4 + tid + kT);
+    if (res_v == nullptr) {
+      hidden_v[dst_row_u4 + tid] = sh0;
+      hidden_v[dst_row_u4 + tid + kT] = sh1;
+      return;
+    }
+    const uint4 r0 = res_v[dst_row_u4 + tid];
+    const uint4 r1 = res_v[dst_row_u4 + tid + kT];
+    float a0, a1, a2, a3, a4, a5, a6, a7;
+    unpack_u4_to_f8(sh0, a0, a1, a2, a3, a4, a5, a6, a7);
+    add_u4_to_f8(r0, a0, a1, a2, a3, a4, a5, a6, a7);
+    const uint4 x0 = pack_f8_to_u4(a0, a1, a2, a3, a4, a5, a6, a7);
+    res_v[dst_row_u4 + tid] = x0;
+    unpack_u4_to_f8(sh1, a0, a1, a2, a3, a4, a5, a6, a7);
+    add_u4_to_f8(r1, a0, a1, a2, a3, a4, a5, a6, a7);
+    const uint4 x1 = pack_f8_to_u4(a0, a1, a2, a3, a4, a5, a6, a7);
+    res_v[dst_row_u4 + tid + kT] = x1;
+    const float ssq =
+        fast_block_reduce_sum(sum_sq_u4(x0) + sum_sq_u4(x1), s_warp_sums);
+    const float inv_rms = rsqrtf(ssq / kHiddenF + eps);
+    hidden_v[dst_row_u4 + tid] = norm_scale_u4(x0, reg_w0, inv_rms, weight_bias);
+    hidden_v[dst_row_u4 + tid + kT] =
+        norm_scale_u4(x1, reg_w1, inv_rms, weight_bias);
+  };
+
+  uint32_t gen = ld_global_cv_u32(tbl->local_gen);
+  int prev_base = -1;
+  int prev_tpr = 0;
+
+  for (int base_lrow = 0; base_lrow < total_tpr; base_lrow += tpr_step) {
+    ++gen;
+    const uint32_t slot = gen & 1u;
+    const uint32_t prev_slot = slot ^ 1u;
+    const int cur_tpr = ((total_tpr - base_lrow) < tpr_step)
+                            ? (total_tpr - base_lrow)
+                            : tpr_step;
+
+    // Phase 1(cur): peer-staggered NVLink RS push, interleaved with Phase 3(prev).
+    {
+      uint4* const p1_in = reinterpret_cast<uint4*>(tbl->stage_in[slot][qp1]) +
+                           static_cast<size_t>(slot_of(self, qp1)) * shard_u4;
+      uint4* const p2_in = reinterpret_cast<uint4*>(tbl->stage_in[slot][qp2]) +
+                           static_cast<size_t>(slot_of(self, qp2)) * shard_u4;
+      uint4* const p3_in = reinterpret_cast<uint4*>(tbl->stage_in[slot][qp3]) +
+                           static_cast<size_t>(slot_of(self, qp3)) * shard_u4;
+      const uint4* const lo =
+          reinterpret_cast<const uint4*>(tbl->stage_out[prev_slot][self]);
+      const int max_r =
+          (prev_base >= 0 && prev_tpr > cur_tpr) ? prev_tpr : cur_tpr;
+      for (int lrow = static_cast<int>(blockIdx.x); lrow < max_r;
+           lrow += static_cast<int>(gridDim.x)) {
+        const size_t lu = static_cast<size_t>(lrow) * static_cast<size_t>(kVecH);
+        if (lrow < cur_tpr) {
+          const size_t sr1 =
+              static_cast<size_t>(qp1 * total_tpr + base_lrow + lrow) *
+              static_cast<size_t>(kVecH);
+          const size_t sr2 =
+              static_cast<size_t>(qp2 * total_tpr + base_lrow + lrow) *
+              static_cast<size_t>(kVecH);
+          const size_t sr3 =
+              static_cast<size_t>(qp3 * total_tpr + base_lrow + lrow) *
+              static_cast<size_t>(kVecH);
+          const uint4 a1 = __ldcs(hidden_v + sr1 + tid);
+          const uint4 a2 = __ldcs(hidden_v + sr2 + tid);
+          const uint4 a3 = __ldcs(hidden_v + sr3 + tid);
+          const uint4 b1 = __ldcs(hidden_v + sr1 + tid + kT);
+          const uint4 b2 = __ldcs(hidden_v + sr2 + tid + kT);
+          const uint4 b3 = __ldcs(hidden_v + sr3 + tid + kT);
+          st_cg_v4_u32(p1_in + lu + tid, a1);
+          st_cg_v4_u32(p2_in + lu + tid, a2);
+          st_cg_v4_u32(p3_in + lu + tid, a3);
+          st_cg_v4_u32(p1_in + lu + tid + kT, b1);
+          st_cg_v4_u32(p2_in + lu + tid + kT, b2);
+          st_cg_v4_u32(p3_in + lu + tid + kT, b3);
+        }
+        if (prev_base >= 0 && lrow < prev_tpr) {
+          finish_peer_row(
+              lo + static_cast<size_t>(slot_of(p1, self)) * shard_u4, lu,
+              static_cast<size_t>(p1 * total_tpr + prev_base + lrow) *
+                  static_cast<size_t>(kVecH));
+          finish_peer_row(
+              lo + static_cast<size_t>(slot_of(p2, self)) * shard_u4, lu,
+              static_cast<size_t>(p2 * total_tpr + prev_base + lrow) *
+                  static_cast<size_t>(kVecH));
+          finish_peer_row(
+              lo + static_cast<size_t>(slot_of(p3, self)) * shard_u4, lu,
+              static_cast<size_t>(p3 * total_tpr + prev_base + lrow) *
+                  static_cast<size_t>(kVecH));
+        }
+      }
+    }
+
+    p2p_block_barrier<4>(tbl, tbl->ready_flags[slot], self, 4, gen);
+
+    // Phase 2(cur): own-shard FP32 reduce + push sum_h (or norm_h if res==null)
+    // + own-shard residual add & RMSNorm.
+    {
+      const uint4* const li =
+          reinterpret_cast<const uint4*>(tbl->stage_in[slot][self]);
+      const uint4* const in1 =
+          li + static_cast<size_t>(slot_of(p1, self)) * shard_u4;
+      const uint4* const in2 =
+          li + static_cast<size_t>(slot_of(p2, self)) * shard_u4;
+      const uint4* const in3 =
+          li + static_cast<size_t>(slot_of(p3, self)) * shard_u4;
+      uint4* const p1_out = reinterpret_cast<uint4*>(tbl->stage_out[slot][qp1]) +
+                            static_cast<size_t>(slot_of(self, qp1)) * shard_u4;
+      uint4* const p2_out = reinterpret_cast<uint4*>(tbl->stage_out[slot][qp2]) +
+                            static_cast<size_t>(slot_of(self, qp2)) * shard_u4;
+      uint4* const p3_out = reinterpret_cast<uint4*>(tbl->stage_out[slot][qp3]) +
+                            static_cast<size_t>(slot_of(self, qp3)) * shard_u4;
+
+      for (int lrow = static_cast<int>(blockIdx.x); lrow < cur_tpr;
+           lrow += static_cast<int>(gridDim.x)) {
+        const size_t ru =
+            static_cast<size_t>(self * total_tpr + base_lrow + lrow) *
+            static_cast<size_t>(kVecH);
+        const size_t lu = static_cast<size_t>(lrow) * static_cast<size_t>(kVecH);
+        auto do_half = [&](int c) -> uint4 {
+          const uint4 v0 = __ldcs(hidden_v + ru + c);
+          const uint4 v1 = ld_global_cv_v4_u32(in1 + lu + c);
+          const uint4 v2 = ld_global_cv_v4_u32(in2 + lu + c);
+          const uint4 v3 = ld_global_cv_v4_u32(in3 + lu + c);
+          float a0, a1, a2, a3, a4, a5, a6, a7;
+          reduce4_sym_fp16_u4(v0, v1, v2, v3, a0, a1, a2, a3, a4, a5, a6, a7);
+          const uint4 sm = pack_f8_to_u4(a0, a1, a2, a3, a4, a5, a6, a7);
+          if (res_v != nullptr) {
+            st_cg_v4_u32(p1_out + lu + c, sm);
+            st_cg_v4_u32(p2_out + lu + c, sm);
+            st_cg_v4_u32(p3_out + lu + c, sm);
+            unpack_u4_to_f8(sm, a0, a1, a2, a3, a4, a5, a6, a7);
+            add_u4_to_f8(res_v[ru + c], a0, a1, a2, a3, a4, a5, a6, a7);
+            const uint4 rx = pack_f8_to_u4(a0, a1, a2, a3, a4, a5, a6, a7);
+            res_v[ru + c] = rx;
+            return rx;
+          }
+          return sm;
+        };
+        const uint4 rx0 = do_half(tid);
+        const uint4 rx1 = do_half(tid + kT);
+        const float ssq =
+            fast_block_reduce_sum(sum_sq_u4(rx0) + sum_sq_u4(rx1), s_warp_sums);
+        const float inv_rms = rsqrtf(ssq / kHiddenF + eps);
+        const uint4 n0 = norm_scale_u4(rx0, reg_w0, inv_rms, weight_bias);
+        const uint4 n1 = norm_scale_u4(rx1, reg_w1, inv_rms, weight_bias);
+        hidden_v[ru + tid] = n0;
+        hidden_v[ru + tid + kT] = n1;
+        if (res_v == nullptr) {
+          st_cg_v4_u32(p1_out + lu + tid, n0);
+          st_cg_v4_u32(p2_out + lu + tid, n0);
+          st_cg_v4_u32(p3_out + lu + tid, n0);
+          st_cg_v4_u32(p1_out + lu + tid + kT, n1);
+          st_cg_v4_u32(p2_out + lu + tid + kT, n1);
+          st_cg_v4_u32(p3_out + lu + tid + kT, n1);
+        }
+      }
+    }
+
+    p2p_block_barrier<4>(tbl, tbl->gather_flags[slot], self, 4, gen);
+    prev_base = base_lrow;
+    prev_tpr = cur_tpr;
+  }
+
+  // Drain final chunk's Phase 3.
+  if (prev_base >= 0) {
+    const uint4* const lo =
+        reinterpret_cast<const uint4*>(tbl->stage_out[gen & 1u][self]);
+    for (int lrow = static_cast<int>(blockIdx.x); lrow < prev_tpr;
+         lrow += static_cast<int>(gridDim.x)) {
+      const size_t lu = static_cast<size_t>(lrow) * static_cast<size_t>(kVecH);
+      finish_peer_row(
+          lo + static_cast<size_t>(slot_of(p1, self)) * shard_u4, lu,
+          static_cast<size_t>(p1 * total_tpr + prev_base + lrow) *
+              static_cast<size_t>(kVecH));
+      finish_peer_row(
+          lo + static_cast<size_t>(slot_of(p2, self)) * shard_u4, lu,
+          static_cast<size_t>(p2 * total_tpr + prev_base + lrow) *
+              static_cast<size_t>(kVecH));
+      finish_peer_row(
+          lo + static_cast<size_t>(slot_of(p3, self)) * shard_u4, lu,
+          static_cast<size_t>(p3 * total_tpr + prev_base + lrow) *
+              static_cast<size_t>(kVecH));
+    }
+  }
+
+  p2p_commit_generation(tbl, gen);
+}
+
 // ---- Kernel 6b: Barrier-Based Fused P2P AR + Residual + RMSNorm FP16 ----
 // Handles W == 8, generic W, large M (65..128), and unaligned/odd hidden_size.
 
 template <int WORLD_SIZE, bool VEC16>
-__global__ void p2p_allreduce_rms_norm_fp16_kernel(
+__global__ __launch_bounds__(512, 1) void p2p_allreduce_rms_norm_fp16_kernel(
     const P2PDevTable* __restrict__ tbl, __half* __restrict__ hidden_inout,
     __half* __restrict__ residual_inout, const __half* __restrict__ norm_weight,
-    float eps, bool gemma_style, int32_t hidden_size, int self,
-    int world_size) {
+    float eps, bool gemma_style, int32_t num_tokens, int32_t hidden_size,
+    int self, int world_size) {
   const uint32_t gen = ld_global_cv_u32(tbl->local_gen) + 1u;
   const uint32_t slot = gen & 1u;
-
-  const size_t tok = static_cast<size_t>(blockIdx.x);
-  const size_t row_off = tok * static_cast<size_t>(hidden_size);
   const float weight_bias = gemma_style ? 1.0f : 0.0f;
 
   if constexpr (VEC16) {
     const int vec_h = hidden_size >> 3;
-    const size_t row_u4 = row_off >> 3;
-    uint4* self_stage_v =
-        reinterpret_cast<uint4*>(tbl->stage_in[slot][self]) + row_u4;
-    uint4* hidden_v = reinterpret_cast<uint4*>(hidden_inout) + row_u4;
-    uint4* res_v = (residual_inout != nullptr)
-                       ? (reinterpret_cast<uint4*>(residual_inout) + row_u4)
-                       : nullptr;
-    uint4* mid_v = (res_v != nullptr) ? res_v : hidden_v;
-    const uint4* weight_v = reinterpret_cast<const uint4*>(norm_weight);
+    uint4* const self_stage_base =
+        reinterpret_cast<uint4*>(tbl->stage_in[slot][self]);
+    uint4* const hidden_base = reinterpret_cast<uint4*>(hidden_inout);
+    uint4* const res_base = (residual_inout != nullptr)
+                                ? reinterpret_cast<uint4*>(residual_inout)
+                                : nullptr;
+    const uint4* const weight_v = reinterpret_cast<const uint4*>(norm_weight);
 
-    for (int i = threadIdx.x; i < vec_h; i += blockDim.x) {
-      self_stage_v[i] = hidden_v[i];
+    for (int32_t tok = static_cast<int32_t>(blockIdx.x); tok < num_tokens;
+         tok += static_cast<int32_t>(gridDim.x)) {
+      const size_t row_u4 = static_cast<size_t>(tok) * static_cast<size_t>(vec_h);
+      for (int i = threadIdx.x; i < vec_h; i += blockDim.x) {
+        self_stage_base[row_u4 + i] = hidden_base[row_u4 + i];
+      }
     }
 
     p2p_block_barrier<WORLD_SIZE>(tbl, tbl->ready_flags[slot], self, world_size,
                                   gen);
 
-    uint4 reg_x0 = make_uint4(0u, 0u, 0u, 0u);
-    uint4 reg_x1 = make_uint4(0u, 0u, 0u, 0u);
-    float sum_sq = 0.0f;
+    for (int32_t tok = static_cast<int32_t>(blockIdx.x); tok < num_tokens;
+         tok += static_cast<int32_t>(gridDim.x)) {
+      const size_t row_u4 = static_cast<size_t>(tok) * static_cast<size_t>(vec_h);
+      uint4* const hidden_v = hidden_base + row_u4;
+      uint4* const res_v = (res_base != nullptr) ? (res_base + row_u4) : nullptr;
+      uint4* const mid_v = (res_v != nullptr) ? res_v : hidden_v;
 
-    for (int i = threadIdx.x, iter = 0; i < vec_h; i += blockDim.x, ++iter) {
-      float a0, a1, a2, a3, a4, a5, a6, a7;
-      p2p_load_reduce_fp16_v4<WORLD_SIZE>(tbl->stage_in[slot], row_u4 + i, self,
-                                          world_size, hidden_v[i], a0, a1, a2,
-                                          a3, a4, a5, a6, a7);
-      if (res_v != nullptr) {
-        add_u4_to_f8(res_v[i], a0, a1, a2, a3, a4, a5, a6, a7);
+      uint4 reg_x0 = make_uint4(0u, 0u, 0u, 0u);
+      uint4 reg_x1 = make_uint4(0u, 0u, 0u, 0u);
+      float sum_sq = 0.0f;
+
+      for (int i = threadIdx.x, iter = 0; i < vec_h; i += blockDim.x, ++iter) {
+        float a0, a1, a2, a3, a4, a5, a6, a7;
+        p2p_load_reduce_fp16_v4<WORLD_SIZE>(tbl->stage_in[slot], row_u4 + i, self,
+                                            world_size, hidden_v[i], a0, a1, a2,
+                                            a3, a4, a5, a6, a7);
+        if (res_v != nullptr) {
+          add_u4_to_f8(res_v[i], a0, a1, a2, a3, a4, a5, a6, a7);
+        }
+        const uint4 out_h = pack_f8_to_u4(a0, a1, a2, a3, a4, a5, a6, a7);
+        if (res_v != nullptr) {
+          res_v[i] = out_h;
+        } else if (iter >= 2) {
+          hidden_v[i] = out_h;
+        }
+        if (iter == 0) reg_x0 = out_h;
+        if (iter == 1) reg_x1 = out_h;
+        sum_sq += sum_sq_u4(out_h);
       }
-      const uint4 out_h = pack_f8_to_u4(a0, a1, a2, a3, a4, a5, a6, a7);
-      if (res_v != nullptr) {
-        res_v[i] = out_h;
-      } else if (iter >= 2) {
-        hidden_v[i] = out_h;
+
+      const float total_sum_sq = block_reduce_sum(sum_sq);
+      const float inv_rms =
+          rsqrtf(total_sum_sq / static_cast<float>(hidden_size) + eps);
+
+      for (int i = threadIdx.x, iter = 0; i < vec_h; i += blockDim.x, ++iter) {
+        const uint4 x_u4 =
+            (iter == 0) ? reg_x0 : ((iter == 1) ? reg_x1 : mid_v[i]);
+        hidden_v[i] =
+            norm_scale_u4(x_u4, __ldg(weight_v + i), inv_rms, weight_bias);
       }
-      if (iter == 0) reg_x0 = out_h;
-      if (iter == 1) reg_x1 = out_h;
-      sum_sq += sum_sq_u4(out_h);
-    }
-
-    const float total_sum_sq = block_reduce_sum(sum_sq);
-    const float inv_rms =
-        rsqrtf(total_sum_sq / static_cast<float>(hidden_size) + eps);
-
-    for (int i = threadIdx.x, iter = 0; i < vec_h; i += blockDim.x, ++iter) {
-      const uint4 x_u4 =
-          (iter == 0) ? reg_x0 : ((iter == 1) ? reg_x1 : mid_v[i]);
-      hidden_v[i] =
-          norm_scale_u4(x_u4, __ldg(weight_v + i), inv_rms, weight_bias);
     }
   } else {
-    uint16_t* self_stage_row =
-        reinterpret_cast<uint16_t*>(tbl->stage_in[slot][self]) + row_off;
-    const uint16_t* hidden_row_u16 =
-        reinterpret_cast<const uint16_t*>(hidden_inout + row_off);
-    for (int d = threadIdx.x; d < hidden_size; d += blockDim.x) {
-      self_stage_row[d] = hidden_row_u16[d];
+    uint16_t* const self_stage_base =
+        reinterpret_cast<uint16_t*>(tbl->stage_in[slot][self]);
+    const uint16_t* const hidden_base_u16 =
+        reinterpret_cast<const uint16_t*>(hidden_inout);
+    for (int32_t tok = static_cast<int32_t>(blockIdx.x); tok < num_tokens;
+         tok += static_cast<int32_t>(gridDim.x)) {
+      const size_t row_off =
+          static_cast<size_t>(tok) * static_cast<size_t>(hidden_size);
+      for (int d = threadIdx.x; d < hidden_size; d += blockDim.x) {
+        self_stage_base[row_off + d] = hidden_base_u16[row_off + d];
+      }
     }
 
     p2p_block_barrier<WORLD_SIZE>(tbl, tbl->ready_flags[slot], self, world_size,
                                   gen);
 
-    __half* target_mid = (residual_inout != nullptr)
-                             ? (residual_inout + row_off)
-                             : (hidden_inout + row_off);
-    float sum_sq = 0.0f;
     const int W = (WORLD_SIZE > 0) ? WORLD_SIZE : world_size;
+    for (int32_t tok = static_cast<int32_t>(blockIdx.x); tok < num_tokens;
+         tok += static_cast<int32_t>(gridDim.x)) {
+      const size_t row_off =
+          static_cast<size_t>(tok) * static_cast<size_t>(hidden_size);
+      const uint16_t* const hidden_row_u16 = hidden_base_u16 + row_off;
+      __half* const target_mid = (residual_inout != nullptr)
+                                     ? (residual_inout + row_off)
+                                     : (hidden_inout + row_off);
+      float sum_sq = 0.0f;
 
-    for (int d = threadIdx.x; d < hidden_size; d += blockDim.x) {
-      float acc = 0.0f;
-      for (int p = 0; p < W; ++p) {
-        const uint16_t* peer_row =
-            reinterpret_cast<const uint16_t*>(tbl->stage_in[slot][p]) + row_off;
-        const uint16_t raw =
-            (p == self) ? hidden_row_u16[d] : ld_global_cv_u16(&peer_row[d]);
-        acc += __half2float(u16_to_half(raw));
+      for (int d = threadIdx.x; d < hidden_size; d += blockDim.x) {
+        float acc = 0.0f;
+        for (int p = 0; p < W; ++p) {
+          const uint16_t* peer_row =
+              reinterpret_cast<const uint16_t*>(tbl->stage_in[slot][p]) +
+              row_off;
+          const uint16_t raw =
+              (p == self) ? hidden_row_u16[d] : ld_global_cv_u16(&peer_row[d]);
+          acc += __half2float(u16_to_half(raw));
+        }
+        if (residual_inout != nullptr) {
+          acc += __half2float(residual_inout[row_off + d]);
+        }
+        const __half h_val = __float2half_rn(acc);
+        target_mid[d] = h_val;
+        const float f_val = __half2float(h_val);
+        sum_sq += f_val * f_val;
       }
-      if (residual_inout != nullptr) {
-        acc += __half2float(residual_inout[row_off + d]);
+
+      const float total_sum_sq = block_reduce_sum(sum_sq);
+      const float inv_rms =
+          rsqrtf(total_sum_sq / static_cast<float>(hidden_size) + eps);
+
+      __half* const hidden_row = hidden_inout + row_off;
+      for (int d = threadIdx.x; d < hidden_size; d += blockDim.x) {
+        const float x = __half2float(target_mid[d]);
+        const float w = __half2float(norm_weight[d]) + weight_bias;
+        hidden_row[d] = __float2half_rn(x * inv_rms * w);
       }
-      const __half h_val = __float2half_rn(acc);
-      target_mid[d] = h_val;
-      const float f_val = __half2float(h_val);
-      sum_sq += f_val * f_val;
-    }
-
-    const float total_sum_sq = block_reduce_sum(sum_sq);
-    const float inv_rms =
-        rsqrtf(total_sum_sq / static_cast<float>(hidden_size) + eps);
-
-    __half* hidden_row = hidden_inout + row_off;
-    for (int d = threadIdx.x; d < hidden_size; d += blockDim.x) {
-      const float x = __half2float(target_mid[d]);
-      const float w = __half2float(norm_weight[d]) + weight_bias;
-      hidden_row[d] = __float2half_rn(x * inv_rms * w);
     }
   }
 
@@ -692,35 +938,38 @@ __global__ void rms_norm_residual_fp16_kernel(
 
 template <bool VEC16>
 void dispatch_ar_rms_norm_fp16(int world_size, int num_tokens, int threads,
-                               cudaStream_t stream, const P2PDevTable* tbl,
-                               __half* hidden_inout, __half* residual_inout,
+                               int stream_sms, cudaStream_t stream,
+                               const P2PDevTable* tbl, __half* hidden_inout,
+                               __half* residual_inout,
                                const __half* norm_weight, float eps,
                                bool gemma_style, int32_t hidden_size,
                                int self) {
+  const int grid = std::max<int>(
+      1, std::min<int>(std::min<int>(num_tokens, 16), stream_sms));
   switch (world_size) {
     case 2:
       p2p_allreduce_rms_norm_fp16_kernel<2, VEC16>
-          <<<num_tokens, threads, 0, stream>>>(
+          <<<grid, threads, 0, stream>>>(
               tbl, hidden_inout, residual_inout, norm_weight, eps, gemma_style,
-              hidden_size, self, 2);
+              num_tokens, hidden_size, self, 2);
       break;
     case 4:
       p2p_allreduce_rms_norm_fp16_kernel<4, VEC16>
-          <<<num_tokens, threads, 0, stream>>>(
+          <<<grid, threads, 0, stream>>>(
               tbl, hidden_inout, residual_inout, norm_weight, eps, gemma_style,
-              hidden_size, self, 4);
+              num_tokens, hidden_size, self, 4);
       break;
     case 8:
       p2p_allreduce_rms_norm_fp16_kernel<8, VEC16>
-          <<<num_tokens, threads, 0, stream>>>(
+          <<<grid, threads, 0, stream>>>(
               tbl, hidden_inout, residual_inout, norm_weight, eps, gemma_style,
-              hidden_size, self, 8);
+              num_tokens, hidden_size, self, 8);
       break;
     default:
       p2p_allreduce_rms_norm_fp16_kernel<0, VEC16>
-          <<<num_tokens, threads, 0, stream>>>(
+          <<<grid, threads, 0, stream>>>(
               tbl, hidden_inout, residual_inout, norm_weight, eps, gemma_style,
-              hidden_size, self, world_size);
+              num_tokens, hidden_size, self, world_size);
       break;
   }
 }
@@ -799,12 +1048,30 @@ OnecatStatus p2p_all_reduce_rms_norm_fp16(OnecatComm comm, void* hidden_inout,
         self);
   }
 
-  // Fast path 2: Barrier-based fused P2P AR+Residual+RMSNorm (<= 16 CTAs so all
-  // CTAs stay simultaneously resident even inside 16-SM Restricted Green Contexts).
-  if (g.has_device_comm() && num_tokens <= 16 &&
+  // Fast path 2a: Shared-Host-RAM RS+Norm+AG for host-mapped PCIe TP4/TP8
+  // medium decode/spec batches (16 <= M <= 128, 16B aligned): halves H2D PCIe
+  // reads vs OneShot (1.5x vs 3.0x on TP4) while staying 100% CUDA-Graph safe.
+  if (g.host_mapped && !comm->has_nvlink_p2p && (W == 4 || W == 8) &&
+      can_vec16 && num_tokens >= 16 && num_tokens <= 128 &&
+      total_elems * sizeof(__half) <= kStageSlotBytes) {
+    return launch_pcie_host_rs_norm_ag_fp16(
+        comm, hidden_inout, residual_inout, norm_weight, eps, gemma_style,
+        num_tokens, hidden_size, stream);
+  }
+
+  // Fast path 2b: Barrier-based fused P2P AR+Residual+RMSNorm (grid-strided
+  // <= 16 CTAs for Green-Context safety). Lifted to M <= 128 on PCIe so
+  // MTP/DFlash2 decode batches never fall through to separate AR + RMSNorm;
+  // NVLink keeps M >= 128 routing straight into pipelined Fast path 3 below.
+  const int32_t max_fused_tokens = comm->has_nvlink_p2p ? 16 : 128;
+  if (g.has_device_comm() && num_tokens <= max_fused_tokens &&
       total_elems * sizeof(__half) <= kStageSlotBytes) {
     detail::ScopedDevice sd(comm->device_id);
     ONECAT_CUDA_CHECK(sd.err);
+    int32_t stream_sms = 0;
+    const OnecatStatus sms_st =
+        query_onecat_stream_sm_count(comm->device_id, stream, &stream_sms);
+    if (sms_st != ONECAT_OK) return sms_st;
 
     cudaStream_t cu_stream = detail::unwrap_stream(stream);
     const P2PDevTable* tbl = g.dev_tables[comm->rank];
@@ -812,19 +1079,81 @@ OnecatStatus p2p_all_reduce_rms_norm_fp16(OnecatComm comm, void* hidden_inout,
     const int self = comm->rank;
 
     if (can_vec16) {
-      dispatch_ar_rms_norm_fp16<true>(W, num_tokens, threads, cu_stream, tbl,
+      dispatch_ar_rms_norm_fp16<true>(W, num_tokens, threads, stream_sms,
+                                      cu_stream, tbl,
                                       static_cast<__half*>(hidden_inout),
                                       static_cast<__half*>(residual_inout),
                                       static_cast<const __half*>(norm_weight),
                                       eps, gemma_style, hidden_size, self);
     } else {
-      dispatch_ar_rms_norm_fp16<false>(W, num_tokens, threads, cu_stream, tbl,
+      dispatch_ar_rms_norm_fp16<false>(W, num_tokens, threads, stream_sms,
+                                       cu_stream, tbl,
                                        static_cast<__half*>(hidden_inout),
                                        static_cast<__half*>(residual_inout),
                                        static_cast<const __half*>(norm_weight),
                                        eps, gemma_style, hidden_size, self);
     }
     ONECAT_CUDA_CHECK(cudaGetLastError());
+    return ONECAT_OK;
+  }
+
+  // Fast path 3: Pipelined 1-kernel bulk prefill TP4 full-replicated AR +
+  // Residual Add + RMSNorm (M >= 128, H in {4096, 5120, 6144}, NVLink P2P).
+  // Keeps M <= 64 decode paths 100% untouched; handles (M & 3) tail rows via
+  // 1-stage sentinel push so arbitrary M >= 128 gets full prefill speedup.
+  if (g.all_p2p && comm->has_nvlink_p2p && W == 4 && can_vec16 &&
+      num_tokens >= 128 &&
+      (hidden_size == 6144 || hidden_size == 5120 || hidden_size == 4096)) {
+    detail::ScopedDevice sd(comm->device_id);
+    ONECAT_CUDA_CHECK(sd.err);
+    int32_t stream_sms = 0;
+    const OnecatStatus sms_st =
+        query_onecat_stream_sm_count(comm->device_id, stream, &stream_sms);
+    if (sms_st != ONECAT_OK) return sms_st;
+    cudaStream_t cu_stream = detail::unwrap_stream(stream);
+    const P2PDevTable* tbl = g.dev_tables[comm->rank];
+    const int self = comm->rank;
+    const int32_t main_tokens = num_tokens & ~3;
+    const int total_tpr = main_tokens >> 2;
+    const int vec_h = hidden_size >> 3;
+    const int max_tpr = static_cast<int>(
+        (kStageSlotBytes / sizeof(uint4)) / (3u * static_cast<size_t>(vec_h)));
+    int num_chunks = (total_tpr + max_tpr - 1) / max_tpr;
+    if (total_tpr >= 512 && num_chunks < 4) num_chunks = 4;
+    else if (total_tpr >= 128 && num_chunks < 2) num_chunks = 2;
+    const int tpr_step = (total_tpr + num_chunks - 1) / num_chunks;
+    const int blocks = std::max<int>(
+        1, std::min<int>(std::min<int>(64, stream_sms), tpr_step));
+    auto* h_ptr = static_cast<__half*>(hidden_inout);
+    auto* r_ptr = static_cast<__half*>(residual_inout);
+    const auto* w_ptr = static_cast<const __half*>(norm_weight);
+    if (hidden_size == 6144) {
+      p2p_prefill_pipe_ar_rms_norm_fp16_kernel<768, 384>
+          <<<blocks, 384, 0, cu_stream>>>(tbl, h_ptr, r_ptr, w_ptr, eps,
+                                          gemma_style, main_tokens, tpr_step,
+                                          self);
+    } else if (hidden_size == 5120) {
+      p2p_prefill_pipe_ar_rms_norm_fp16_kernel<640, 320>
+          <<<blocks, 320, 0, cu_stream>>>(tbl, h_ptr, r_ptr, w_ptr, eps,
+                                          gemma_style, main_tokens, tpr_step,
+                                          self);
+    } else {
+      p2p_prefill_pipe_ar_rms_norm_fp16_kernel<512, 256>
+          <<<blocks, 256, 0, cu_stream>>>(tbl, h_ptr, r_ptr, w_ptr, eps,
+                                          gemma_style, main_tokens, tpr_step,
+                                          self);
+    }
+    ONECAT_CUDA_CHECK(cudaGetLastError());
+    const int32_t rem = num_tokens & 3;
+    if (rem > 0) {
+      const size_t off =
+          static_cast<size_t>(main_tokens) * static_cast<size_t>(hidden_size);
+      const int32_t tail_threads = choose_push_norm_threads(hidden_size);
+      return launch_p2p_1stage_push_rms_norm_basic(
+          4, rem, tail_threads, cu_stream, tbl, h_ptr + off,
+          (r_ptr != nullptr) ? (r_ptr + off) : nullptr, w_ptr, eps, gemma_style,
+          hidden_size, self);
+    }
     return ONECAT_OK;
   }
 
@@ -853,6 +1182,9 @@ void preload_comm_fused_norm_module(int world_size) {
     (void)cudaFuncGetAttributes(&attr, p2p_allreduce_rms_norm_fp16_kernel<4, false>);
     (void)cudaFuncGetAttributes(&attr, p2p_prefill_push_rs_rms_norm_ag_fp16_kernel<4>);
     (void)cudaFuncGetAttributes(&attr, p2p_prefill_push_rs_rms_norm_ag_h5120_fp16_kernel<4>);
+    (void)cudaFuncGetAttributes(&attr, p2p_prefill_pipe_ar_rms_norm_fp16_kernel<768, 384>);
+    (void)cudaFuncGetAttributes(&attr, p2p_prefill_pipe_ar_rms_norm_fp16_kernel<640, 320>);
+    (void)cudaFuncGetAttributes(&attr, p2p_prefill_pipe_ar_rms_norm_fp16_kernel<512, 256>);
   } else if (world_size == 8) {
     (void)cudaFuncGetAttributes(&attr, p2p_allreduce_rms_norm_fp16_kernel<8, true>);
     (void)cudaFuncGetAttributes(&attr, p2p_allreduce_rms_norm_fp16_kernel<8, false>);
@@ -884,8 +1216,11 @@ OnecatStatus onecat_comm_prefill_push_rs_rms_norm_ag_fp16(
   if (num_tokens == 0) {
     return ONECAT_OK;
   }
+  // SM-driven PUSH RS+Norm+AG requires full-mesh NVLink P2P; direct PCIe P2P
+  // and host-mapped PCIe fall back to the unified Copy-Engine AllReduce +
+  // local vectorized Residual+RMSNorm path (3x faster and 0% SM spin).
   if (comm->backend != onecat::comm::CommBackend::LOCAL_P2P ||
-      !comm->p2p_group || !comm->p2p_group->has_device_comm()) {
+      !comm->p2p_group || !comm->has_nvlink_p2p) {
     return ONECAT_ERR_UNSUPPORTED;
   }
   auto& g = *comm->p2p_group;

@@ -50,7 +50,7 @@
 // outputs are only compared against each other. The same binary runs on Volta
 // and Turing.
 
-#include "moe_nvfp4_fixture.cuh"
+#include "tests/moe_nvfp4_fixture.cuh"
 
 #include <algorithm>
 #include <cstring>

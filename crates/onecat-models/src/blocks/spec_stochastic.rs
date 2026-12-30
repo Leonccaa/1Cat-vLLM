@@ -20,7 +20,7 @@ use onecat_ops::lm_head as ops_lm_head;
 use onecat_ops::mem as ops_mem;
 use onecat_ops::{
     Comm, DeviceBuffer, DeviceMutPtr, DevicePtr, OnecatDtype, OnecatLmHeadQpnDesc, OnecatStream,
-    PinnedBuf, Session, device_query,
+    PinnedBuf, Session, device_free_vram,
 };
 
 use crate::{DraftSamplingSpec, DraftTopKDist};
@@ -30,8 +30,8 @@ use super::UnifiedLmHead;
 pub const STOCHASTIC_DRAFT_TOPK: usize = 32;
 /// Matches `kQpn8TopkMaxM = 64` in `qpn8_lm_head_topk.cu`; larger batches are chunked transparently.
 pub const STOCHASTIC_DRAFT_MAX_ROWS: usize = 64;
-const DRAFT_SEED_DOMAIN: u64 = 0xD4AF_75EE_D000_0001;
-const DRAFT_STEP_MIX: u64 = 0x9E37_79B9_7F4A_7C15;
+pub(super) const DRAFT_SEED_DOMAIN: u64 = 0xD4AF_75EE_D000_0001;
+pub(super) const DRAFT_STEP_MIX: u64 = 0x9E37_79B9_7F4A_7C15;
 
 /// Lazily allocated scratch for QPN8 Top-32 stochastic drafting (`<= 80 KiB` total).
 pub struct SpecStochasticScratch {
@@ -138,7 +138,7 @@ pub fn init_qpn8_qpn4_lockstep_if_headroom(
     } else {
         0
     };
-    let live_free = device_query(sess.device_id())?.free_vram_bytes as usize;
+    let live_free = device_free_vram(sess.device_id())? as usize;
     let local_q8_ok = i32::from(live_free >= qpn8_bytes.saturating_add(reserve_bytes));
     let local_q4_ok = i32::from(
         allow_qpn4

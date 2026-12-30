@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: LicenseRef-MITNC-1.0
 // Copyright (c) 2025-2026 1CatAI and contributors
 // 1Cat-vLLM 2.0.0 — Engine telemetry, sleep/wake lifecycle types, worker dispatch & prompt helpers.
+// onecat-loc-exempt: cohesive engine telemetry/type hub (Issue #2315 adds 4 lines for the MFU
+// counter family; splitting SharedState/EngineStats would scatter one logical surface).
 
 use std::collections::{HashSet, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
@@ -30,6 +32,7 @@ use crate::scheduler::{ContinuousScheduler, PenaltyHistoryCsr, SchedulerMetricsS
 
 pub(super) use super::host_kv_slab::SchedulerRebuildConfig;
 
+use super::mfu::{MfuCounters, MfuShared};
 use super::telemetry::{
     SpecGpuTimingSample, SpecRoundSample, SpecTelemetryStats, push_bounded_sample,
 };
@@ -99,6 +102,8 @@ pub struct EngineStats {
     pub spec: SpecTelemetryStats,
     /// SGLang-aligned scheduler phase, policy, preemption, queue-wait & ITL telemetry snapshot.
     pub scheduler: SchedulerMetricsSnapshot,
+    /// Analytic per-GPU MFU counters; `None` unless `ONECAT_MFU_METRICS` is on (Issue #2315).
+    pub mfu: Option<MfuCounters>,
 }
 
 /// Lookahead metadata enabling GPU-resident Step `N+1` CUDA Graph chaining (`OverlapScheduler v2`).
@@ -172,14 +177,13 @@ pub(super) enum WorkerCmd {
     /// `Restricted`/`Full` lane execution so overlapped GPU work never violates SM disjointness.
     /// Apply queued releases before a lane can reset a recycled logical slot.
     DrainPrimary(Vec<i32>),
-    /// Synchronizes `TieredKvShared` generations and overflow state across all ranks in TP lockstep
-    /// before launching a Mini-PD Prefill Lane chunk on an overflow-capable tiered KV pool.
+    /// Syncs `TieredKvShared` generations across ranks before a Mini-PD Prefill Lane chunk.
     SyncTieredKv {
         dirty_generations: Vec<(i32, u64)>,
         overflow_active: bool,
     },
     Step(Arc<StepDispatch>),
-    /// Consumes the in-flight lookahead Step `N+1`, optionally chaining Step `N+2` before sync.
+    /// Consumes in-flight lookahead Step `N+1`, optionally chaining Step `N+2` before sync.
     ContinueLookahead {
         next_lookahead: Option<LookaheadPlan>,
         batch_size: i32,
@@ -193,6 +197,7 @@ pub(super) enum WorkerCmd {
         step: Arc<StepInput>,
         hicache_evict_ops: Vec<HiCacheEvictOp>,
     },
+    WarmVisionCache(Arc<Vec<onecat_models::VisionStepInput>>),
     Sleep,
     Wake,
     Shutdown,
@@ -412,6 +417,7 @@ pub(crate) enum ControlCmd {
     },
     Adapter(super::lora::ControlAdapterReq),
     Pd(Box<crate::pd_wire::PdControlCmd>),
+    WarmVisionCache(Vec<onecat_models::VisionStepInput>),
 }
 
 pub(super) struct RankInitReport {
@@ -447,6 +453,7 @@ pub(crate) struct SharedState {
     pub(super) incoming: Mutex<Vec<GenerateRequest>>,
     pub(super) has_incoming: AtomicBool,
     pub(super) incoming_reqs: AtomicUsize,
+    pub(super) pending_http_admissions: AtomicUsize,
     pub(super) active_embeds: AtomicUsize,
     pub(super) gpu_step_tokens: AtomicUsize,
     pub(super) lane_step_tokens: AtomicUsize,
@@ -472,6 +479,7 @@ pub(crate) struct SharedState {
     pub(super) step_counter: AtomicU64,
     pub(super) last_progress_ms: AtomicU64,
     pub(super) busy_since_ms: AtomicU64,
+    pub(super) mfu: MfuShared,
 }
 
 #[allow(dead_code)]
@@ -483,6 +491,7 @@ impl SharedState {
             incoming: Mutex::new(Vec::new()),
             has_incoming: AtomicBool::new(false),
             incoming_reqs: AtomicUsize::new(0),
+            pending_http_admissions: AtomicUsize::new(0),
             active_embeds: AtomicUsize::new(0),
             gpu_step_tokens: AtomicUsize::new(0),
             lane_step_tokens: AtomicUsize::new(0),
@@ -507,6 +516,7 @@ impl SharedState {
             step_counter: AtomicU64::new(0),
             last_progress_ms: AtomicU64::new(0),
             busy_since_ms: AtomicU64::new(0),
+            mfu: MfuShared::default(),
         }
     }
 
@@ -612,6 +622,7 @@ impl SharedState {
             .load(Ordering::Acquire)
             .saturating_add(lane_toks);
         st.gpu_step_in_flight = st.gpu_step_tokens > 0;
+        st.mfu = self.mfu.snapshot();
         st
     }
 

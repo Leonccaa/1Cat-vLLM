@@ -3,16 +3,30 @@
 // 1Cat-vLLM 2.0.0 — L2 Attention: Qwen4 QSA Page-Level Top-K Selector
 // (4-Pass Radix Select & Multi-CTA Variants). Zero getenv, LOCAL == 0 on SM70.
 
+#include "comm/nvlink_comm_common.cuh"
 #include "kernels/attention/qsa_core.cuh"
+#include "kernels/attention/qsa_page_order.cuh"
+#include "kernels/attention/qsa_union_plan.cuh"
 
 #include <atomic>
 
 namespace {
 
+using onecat::qsa_order::bitonic_sort_u64_512_emit;
+using onecat::qsa_order::emit_marked_pages;
+using onecat::qsa_order::find_256bin_bucket;
+using onecat::qsa_order::kMaxCountedTies;
+using onecat::qsa_order::mark_largest_ties;
+using onecat::qsa_order::mark_page;
+using onecat::qsa_order::page_words;
+using onecat::qsa_order::warp_bitonic_merge_compact;
+using onecat::qsa_plan::clear_bits;
+
 // ============================================================================
 // 3. Qwen4 QSA Page-Level Top-K Selector (512-Bin Coarse + Radix, LOCAL == 0)
 //    Aggregates causal compressed-block scores per logical KV page, pins the
-//    query's own tail page (+INFINITY), and emits exact topk_num_pages indices.
+//    query's own tail page (+INFINITY), and emits exact topk_num_pages indices,
+//    in an order fixed by the query from the plain, gated and radix merge kernels.
 // ============================================================================
 
 __device__ __forceinline__ float compute_page_score(
@@ -87,49 +101,18 @@ __device__ __forceinline__ bool qsa_resolve_tok_meta(
   return true;
 }
 
-__device__ __forceinline__ void qsa_find_256bin_bucket(
-    uint32_t* __restrict__ s_hist, uint32_t* __restrict__ s_warp_tot,
-    volatile uint32_t* s_chosen, volatile uint32_t* s_remaining,
-    volatile uint32_t* s_chosen_cnt, int32_t tid, int32_t warp, int32_t lane) {
-  const uint32_t r_cur = *s_remaining, my_cnt = (tid < 256) ? s_hist[255 - tid] : 0u;
-  if (tid < 256) s_hist[255 - tid] = 0u;
-  uint32_t w_sum = my_cnt;
-#pragma unroll
-  for (int off = 1; off < 32; off <<= 1) {
-    const uint32_t pv = __shfl_up_sync(0xffffffffu, w_sum, off);
-    if (lane >= off) w_sum += pv;
-  }
-  if (tid < 256 && lane == 31) s_warp_tot[warp] = w_sum;
-  __syncthreads();
-  if (tid < 256) {
-    uint32_t warp_base = 0u;
-#pragma unroll
-    for (int w = 0; w < 8; ++w) if (w < warp) warp_base += s_warp_tot[w];
-    const uint32_t cur_inc = warp_base + w_sum, cur_exc = cur_inc - my_cnt;
-    if (my_cnt > 0u && cur_exc < r_cur && cur_inc >= r_cur) {
-      *s_chosen = static_cast<uint32_t>(255 - tid); *s_remaining = r_cur - cur_exc; *s_chosen_cnt = my_cnt;
-    } else if (tid == 255 && cur_inc < r_cur) {
-      *s_chosen = 0u; *s_remaining = 0u; *s_chosen_cnt = 0u;
-    }
-  }
-  __syncthreads();
-}
-
-template <int kNumSlots>
+template <int kNumSlots, typename EmitFn>
 __device__ __forceinline__ void qsa_radix_select_u64(
     uint64_t v0, bool a0, uint64_t v1, bool a1, uint64_t v2, bool a2, uint64_t v3, bool a3,
     uint32_t* __restrict__ s_hist, uint32_t* __restrict__ s_warp_tot,
     volatile uint32_t* s_chosen, volatile uint32_t* s_chosen_cnt, volatile uint32_t* s_remaining,
-    uint32_t* s_out_cnt, int32_t* __restrict__ out_base, uint32_t out_limit,
-    int start_shift, int32_t tid, int32_t warp, int32_t lane) {
-  auto emit_val = [&](uint64_t v, uint32_t pos) {
-    if (pos < out_limit) out_base[pos] = (v == 0ULL) ? -1 : static_cast<int32_t>(~static_cast<uint32_t>(v));
-  };
+    EmitFn emit_fn, int start_shift, int32_t tid, int32_t warp, int32_t lane) {
+  // The bucket counts bound the pages emitted by the number that remains.
+  auto emit_val = [&](uint64_t v) { emit_fn(static_cast<int32_t>(~static_cast<uint32_t>(v))); };
   auto filter_slot = [&](uint64_t v, bool& a, int shift, uint32_t chosen, bool accept_eq) {
     const uint32_t bkt = static_cast<uint32_t>((v >> shift) & 0xFFu);
     const bool emit = a && (accept_eq ? (bkt >= chosen) : (bkt > chosen));
-    const uint32_t mask = __ballot_sync(0xffffffffu, emit);
-    if (emit) { emit_val(v, qsa_warp_alloc_pos(mask, lane, s_out_cnt)); a = false; }
+    if (emit) { emit_val(v); a = false; }
     else if (a && bkt < chosen) { a = false; }
   };
   int shift = start_shift;
@@ -141,7 +124,7 @@ __device__ __forceinline__ void qsa_radix_select_u64(
       qsa_hist_add_u32(s_hist, static_cast<uint32_t>((v3 >> shift) & 0xFFu), a3, lane);
     }
     __syncthreads();
-    qsa_find_256bin_bucket(s_hist, s_warp_tot, s_chosen, s_remaining, s_chosen_cnt, tid, warp, lane);
+    find_256bin_bucket(s_hist, s_warp_tot, s_chosen, s_remaining, s_chosen_cnt, tid, warp, lane);
     const uint32_t chosen = *s_chosen, c_cnt = *s_chosen_cnt, rem_cur = *s_remaining;
     const bool accept_eq = (rem_cur == c_cnt);
     filter_slot(v0, a0, shift, chosen, accept_eq);
@@ -150,8 +133,7 @@ __device__ __forceinline__ void qsa_radix_select_u64(
     if (accept_eq || rem_cur == 0u) return;
     if (shift == 0) {
       auto emit_eq = [&](uint64_t v, bool a) {
-        const uint32_t mask = __ballot_sync(0xffffffffu, a);
-        if (a) emit_val(v, qsa_warp_alloc_pos(mask, lane, s_out_cnt));
+        if (a) emit_val(v);
       };
       emit_eq(v0, a0); emit_eq(v1, a1);
       if constexpr (kNumSlots > 2) { emit_eq(v2, a2); emit_eq(v3, a3); }
@@ -159,12 +141,6 @@ __device__ __forceinline__ void qsa_radix_select_u64(
     }
     shift = (shift >= 8) ? (shift - 8) : 0;
   }
-}
-
-__device__ __forceinline__ uint64_t qsa_shfl_xor_u64(uint64_t v, int mask) {
-  const uint32_t lo = __shfl_xor_sync(0xffffffffu, static_cast<uint32_t>(v), mask);
-  const uint32_t hi = __shfl_xor_sync(0xffffffffu, static_cast<uint32_t>(v >> 32), mask);
-  return (static_cast<uint64_t>(hi) << 32) | lo;
 }
 
 template <int kWarps, typename EmitFn>
@@ -200,11 +176,12 @@ __device__ __forceinline__ void qsa_emit_zero_bin_chunk(
   }
 }
 
+template <typename EmitFn>
 __device__ __forceinline__ void qsa_radix_select_ties_smem(
     const uint32_t* __restrict__ s_tie_key, const int32_t* __restrict__ s_tie_id,
     uint32_t* __restrict__ s_hist, uint32_t* __restrict__ s_warp_tot,
     volatile uint32_t* s_chosen, volatile uint32_t* s_chosen_cnt, volatile uint32_t* s_remaining,
-    uint32_t* s_out_cnt, int32_t* __restrict__ out_base, uint32_t n_ties, uint32_t rem,
+    EmitFn emit_fn, uint32_t n_ties,
     uint32_t b_thr, int32_t tid, int32_t warp, int32_t lane) {
   const uint32_t i0 = static_cast<uint32_t>(tid), i1 = i0 + 256u;
   const bool a0 = (i0 < n_ties), a1 = (i1 < n_ties);
@@ -212,16 +189,18 @@ __device__ __forceinline__ void qsa_radix_select_ties_smem(
   const uint64_t v1 = a1 ? ((static_cast<uint64_t>(s_tie_key[i1]) << 32) | static_cast<uint64_t>(~static_cast<uint32_t>(s_tie_id[i1]))) : 0ULL;
   const int start_shift = (b_thr >= 63u && b_thr < 463u) ? 43 : 56;
   qsa_radix_select_u64<2>(v0, a0, v1, a1, 0ULL, false, 0ULL, false, s_hist, s_warp_tot,
-                          s_chosen, s_chosen_cnt, s_remaining, s_out_cnt, out_base, rem,
-                          start_shift, tid, warp, lane);
+                          s_chosen, s_chosen_cnt, s_remaining, emit_fn, start_shift, tid, warp, lane);
 }
 
-template <int kThreads = 256, typename LoadKeyFn, typename EmitFn>
+// kMarks: the pages go into the bitmap `bits`, a word per warp (num_items are
+// pages from 0 on); otherwise each is handed to emit_item with its place.
+template <int kThreads = 256, bool kMarks = false, typename LoadKeyFn, typename EmitFn>
 __device__ __forceinline__ uint32_t qsa_radix_fallback_4pass(
     LoadKeyFn load_key, EmitFn emit_item, int32_t num_items, uint32_t K,
     uint32_t* __restrict__ s_hist, uint32_t* __restrict__ s_warp_tot,
     volatile uint32_t* s_chosen, volatile uint32_t* s_chosen_cnt, volatile uint32_t* s_remaining,
-    uint32_t* s_gt_count, volatile uint32_t* s_eq_written, int32_t tid, int32_t warp, int32_t lane) {
+    uint32_t* s_gt_count, volatile uint32_t* s_eq_written, int32_t tid, int32_t warp, int32_t lane,
+    uint32_t* bits = nullptr) {
   constexpr int kWarps = kThreads / 32;
   if (tid < 256) s_hist[tid] = 0u;
   if (tid == 0) {
@@ -240,7 +219,7 @@ __device__ __forceinline__ uint32_t qsa_radix_fallback_4pass(
       qsa_hist_add_u32(s_hist, (key >> shift) & 0xFFu, (p < num_items) && ((key & prefix_mask) == cur_prefix), lane);
     }
     __syncthreads();
-    qsa_find_256bin_bucket(s_hist, s_warp_tot, s_chosen, s_remaining, s_chosen_cnt, tid, warp, lane);
+    find_256bin_bucket(s_hist, s_warp_tot, s_chosen, s_remaining, s_chosen_cnt, tid, warp, lane);
     cur_prefix |= ((*s_chosen) << shift);
     if (*s_chosen_cnt <= 1u || *s_remaining == *s_chosen_cnt) break;
   }
@@ -250,7 +229,12 @@ __device__ __forceinline__ uint32_t qsa_radix_fallback_4pass(
     const uint32_t key = (p < num_items) ? load_key(p) : 0u;
     const bool hit = (p < num_items) && (key > pivot);
     const uint32_t mask = __ballot_sync(0xffffffffu, hit);
-    if (hit) { const uint32_t pos = qsa_warp_alloc_pos(mask, lane, s_gt_count); if (pos < K) emit_item(pos, p, key); }
+    if constexpr (kMarks) {
+      // At most K keys lie above the pivot.
+      if (lane == 0 && mask != 0u) { atomicAdd(s_gt_count, static_cast<uint32_t>(__popc(mask))); atomicOr(&bits[p >> 5], mask); }
+    } else {
+      if (hit) { const uint32_t pos = qsa_warp_alloc_pos(mask, lane, s_gt_count); if (pos < K) emit_item(pos, p, key); }
+    }
   }
   __syncthreads();
   const uint32_t gt_cnt = *static_cast<volatile uint32_t*>(s_gt_count);
@@ -266,7 +250,12 @@ __device__ __forceinline__ uint32_t qsa_radix_fallback_4pass(
 #pragma unroll
     for (int w = 0; w < kWarps; ++w) { const uint32_t wc = s_warp_tot[w]; if (w < warp) woff += wc; step += wc; }
     const uint32_t eq_base = *s_eq_written;
-    if (hit) { const uint32_t ep = eq_base + woff + loff; if (ep < need_eq) emit_item(gt_cnt + ep, p, pivot); }
+    if constexpr (kMarks) {
+      const uint32_t taken = __ballot_sync(0xffffffffu, hit && eq_base + woff + loff < need_eq);
+      if (lane == 0 && taken != 0u) atomicOr(&bits[p >> 5], taken);
+    } else {
+      if (hit) { const uint32_t ep = eq_base + woff + loff; if (ep < need_eq) emit_item(gt_cnt + ep, p, pivot); }
+    }
     __syncthreads();
     if (tid == 0) *s_eq_written = eq_base + step;
     __syncthreads();
@@ -279,6 +268,9 @@ constexpr int32_t kTopkMaxBatchTokens = 128;
 constexpr int32_t kTopkMaxCachedPages = 16448;
 constexpr int32_t kTopkCtaBudget = 160;
 constexpr int32_t kTopkSingleCtaMaxPages = 1024;
+// Longest rows whose bitmap of selected pages fits the shared memory: the
+// multi-CTA kernel has 14,416 bytes of its own, which leaves 8,684 words.
+constexpr int32_t kQsaMaxMarkedPages = 8684 * 32;
 
 __device__ uint32_t g_qsa_topk_keys[kTopkMaxBatchTokens][kTopkMaxCachedPages];
 __device__ uint32_t g_qsa_topk_hist[kTopkMaxBatchTokens][512];
@@ -353,8 +345,10 @@ __global__ __launch_bounds__(256, 2) void qsa_scores_to_topk_pages_multicta_kern
   constexpr int kThreads = 256;
   constexpr uint32_t kMaxTieSort = 512u;
   __shared__ __align__(16) uint32_t s_hist_packed[8][256];
-  __shared__ uint32_t s_hist[512], s_tie_key[kMaxTieSort];
-  __shared__ int32_t s_tie_id[kMaxTieSort];
+  extern __shared__ __align__(16) uint32_t s_dyn[];  // bitmaps above 2048 words
+  __shared__ uint32_t s_hist[512];
+  __shared__ __align__(16) uint32_t s_tie_key[kMaxTieSort];
+  __shared__ __align__(16) int32_t s_tie_id[kMaxTieSort];
   __shared__ uint32_t s_warp_tot[8], s_b_thr, s_gt_target, s_rem, s_tie_total;
   __shared__ uint32_t s_gt_count, s_tie_written, s_chosen, s_chosen_cnt, s_remaining, s_eq_written;
   __shared__ bool s_is_last;
@@ -454,6 +448,10 @@ __global__ __launch_bounds__(256, 2) void qsa_scores_to_topk_pages_multicta_kern
     s_tie_total = 0u; s_gt_count = 0u; s_tie_written = 0u;
   }
   __syncthreads();
+  // The histograms are merged; their memory holds the bitmap of selected pages.
+  const int32_t words = page_words(num_valid_pages);
+  uint32_t* const s_bits = page_words(max_pages) <= 8 * 256 ? &s_hist_packed[0][0] : s_dyn;
+  clear_bits(s_bits, words);
   qsa_find_512bin_threshold(s_hist, s_warp_tot, &s_b_thr, &s_gt_target, &s_rem,
                             &s_tie_total, K, tid, warp, lane);
   const uint32_t b_thr = s_b_thr, gt_target = s_gt_target, rem = s_rem, tie_total = s_tie_total;
@@ -461,7 +459,12 @@ __global__ __launch_bounds__(256, 2) void qsa_scores_to_topk_pages_multicta_kern
     return use_key_cache ? qsa_ldcg_u32(tok_keys + p)
                          : qsa_load_page_key_p4(score_row, p, tail_page, causal_cblocks);
   };
-  auto emit_page = [&](uint32_t pos, int32_t p, uint32_t) { out_row[pos] = p; };
+  auto mark_one = [&](int32_t p) { mark_page(s_bits, p); };
+  auto emit_page = [&](uint32_t, int32_t p, uint32_t) { mark_page(s_bits, p); };
+  auto list_pages = [&] {
+    __syncthreads();
+    emit_marked_pages(s_bits, words, out_row, topk_num_pages, s_warp_tot);
+  };
 
   if (b_thr == 32u) {
     uint32_t eq_done = 0u;
@@ -480,6 +483,7 @@ __global__ __launch_bounds__(256, 2) void qsa_scores_to_topk_pages_multicta_kern
         ez(p, ok ? load_key(p) : 0u, ok);
       }
     }
+    list_pages();
     return;
   }
 
@@ -488,8 +492,9 @@ __global__ __launch_bounds__(256, 2) void qsa_scores_to_topk_pages_multicta_kern
     auto emit_one = [&](int32_t p, uint32_t key, uint32_t bin, bool valid) {
       const bool is_gt = valid && (accept_eq ? (bin >= b_thr) : (bin > b_thr));
       const bool is_tie = valid && (!accept_eq) && (bin == b_thr);
+      // A warp holds 32 pages in a row, its ballot is their bitmap word.
       const uint32_t gm = __ballot_sync(0xffffffffu, is_gt);
-      if (is_gt) { const uint32_t pos = qsa_warp_alloc_pos(gm, lane, &s_gt_count); if (pos < K) out_row[pos] = p; }
+      if (lane == 0 && gm != 0u) s_bits[p >> 5] = gm;
       const uint32_t tm = __ballot_sync(0xffffffffu, is_tie);
       if (is_tie) { const uint32_t tpos = qsa_warp_alloc_pos(tm, lane, &s_tie_written); if (tpos < kMaxTieSort) { s_tie_key[tpos] = key; s_tie_id[tpos] = p; } }
     };
@@ -505,14 +510,19 @@ __global__ __launch_bounds__(256, 2) void qsa_scores_to_topk_pages_multicta_kern
         emit_one(p, key, ok ? qsa_coarse_bin_512(key) : 0u, ok);
       }
     }
-    if (tid == 0) { s_remaining = rem; s_eq_written = 0u; }
+    if (tid == 0) s_remaining = rem;
     __syncthreads();
     if (!accept_eq && rem > 0u) {
       const uint32_t nt = (s_tie_written < kMaxTieSort) ? s_tie_written : kMaxTieSort;
-      qsa_radix_select_ties_smem(s_tie_key, s_tie_id, s_hist, s_warp_tot, &s_chosen,
-                                 &s_chosen_cnt, &s_remaining, &s_eq_written,
-                                 out_row + gt_target, nt, rem, b_thr, tid, warp, lane);
+      if (nt <= kMaxCountedTies) {
+        mark_largest_ties(s_tie_key, s_tie_id, nt, rem, s_bits);
+      } else {
+        qsa_radix_select_ties_smem(s_tie_key, s_tie_id, s_hist, s_warp_tot, &s_chosen,
+                                   &s_chosen_cnt, &s_remaining, mark_one, nt, b_thr, tid,
+                                   warp, lane);
+      }
     }
+    list_pages();
     return;
   }
 
@@ -523,9 +533,10 @@ __global__ __launch_bounds__(256, 2) void qsa_scores_to_topk_pages_multicta_kern
     if (tid + 768 < num_valid_pages) qsa_stcg_u32(tok_keys + tid + 768, rk3);
     __syncthreads();
   }
-  (void)qsa_radix_fallback_4pass(load_key, emit_page, num_valid_pages, K, s_hist,
-                                 s_warp_tot, &s_chosen, &s_chosen_cnt, &s_remaining,
-                                 &s_gt_count, &s_eq_written, tid, warp, lane);
+  (void)qsa_radix_fallback_4pass<kThreads, true>(load_key, emit_page, num_valid_pages, K, s_hist,
+                                                 s_warp_tot, &s_chosen, &s_chosen_cnt, &s_remaining,
+                                                 &s_gt_count, &s_eq_written, tid, warp, lane, s_bits);
+  list_pages();
 }
 
 __global__ __launch_bounds__(256, 2) void qsa_scores_to_topk_pages_kernel(
@@ -536,9 +547,12 @@ __global__ __launch_bounds__(256, 2) void qsa_scores_to_topk_pages_kernel(
     int32_t topk_num_pages, int32_t min_sparse_kv_len, int32_t smem_keys_cap) {
   constexpr int kThreads = 256;
   constexpr uint32_t kMaxTieSort = 512u;
-  extern __shared__ uint32_t s_keys[];
-  __shared__ uint32_t s_hist[512], s_tie_key[kMaxTieSort];
-  __shared__ int32_t s_tie_id[kMaxTieSort];
+  // Page keys and behind them the bitmap of selected pages; a row too long for
+  // the cache keeps the bitmap in the key memory.
+  extern __shared__ __align__(16) uint32_t s_keys[];
+  __shared__ uint32_t s_hist[512];
+  __shared__ __align__(16) uint32_t s_tie_key[kMaxTieSort];
+  __shared__ __align__(16) int32_t s_tie_id[kMaxTieSort];
   __shared__ uint32_t s_warp_tot[8], s_remaining, s_chosen, s_chosen_cnt;
   __shared__ uint32_t s_gt_count, s_eq_written, s_b_thr, s_gt_target, s_rem, s_tie_total, s_tie_written;
 
@@ -569,6 +583,9 @@ __global__ __launch_bounds__(256, 2) void qsa_scores_to_topk_pages_kernel(
   const uint32_t K = static_cast<uint32_t>(topk_num_pages);
   s_hist[tid] = 0u; s_hist[tid + 256] = 0u;
   if (tid == 0) { s_b_thr = 0u; s_gt_target = 0u; s_rem = K; s_tie_total = 0u; s_gt_count = 0u; s_tie_written = 0u; }
+  const int32_t words = page_words(num_valid_pages);
+  uint32_t* const s_bits = use_smem_keys ? s_keys + ((smem_keys_cap + 3) & ~3) : s_keys;
+  clear_bits(s_bits, words);
   __syncthreads();
   for (int32_t base = 0; base < num_valid_pages; base += kThreads) {
     const int32_t p = base + tid; const bool ok = (p < num_valid_pages);
@@ -580,13 +597,19 @@ __global__ __launch_bounds__(256, 2) void qsa_scores_to_topk_pages_kernel(
   qsa_find_512bin_threshold(s_hist, s_warp_tot, &s_b_thr, &s_gt_target, &s_rem, &s_tie_total, K, tid, warp, lane);
   const uint32_t b_thr = s_b_thr, gt_target = s_gt_target, rem = s_rem, tie_total = s_tie_total;
   auto load_key = [&](int32_t p) -> uint32_t { return use_smem_keys ? s_keys[p] : load_page_key(p); };
-  auto emit_page = [&](uint32_t pos, int32_t p, uint32_t) { out_row[pos] = p; };
+  auto mark_one = [&](int32_t p) { mark_page(s_bits, p); };
+  auto emit_page = [&](uint32_t, int32_t p, uint32_t) { mark_page(s_bits, p); };
+  auto list_pages = [&] {
+    __syncthreads();
+    emit_marked_pages(s_bits, words, out_row, topk_num_pages, s_warp_tot);
+  };
   if (b_thr == 32u) {
     uint32_t eq_done = 0u;
     for (int32_t base = 0; base < num_valid_pages; base += kThreads) {
       const int32_t p = base + tid; const bool ok = (p < num_valid_pages);
       qsa_emit_zero_bin_chunk<8>(p, ok ? load_key(p) : 0u, ok, K, gt_target, rem, eq_done, &s_gt_count, s_warp_tot, warp, lane, emit_page);
     }
+    list_pages();
     return;
   }
   if (tie_total <= kMaxTieSort || rem == tie_total) {
@@ -597,20 +620,25 @@ __global__ __launch_bounds__(256, 2) void qsa_scores_to_topk_pages_kernel(
       const bool is_gt = ok && (accept_eq ? (bin >= b_thr) : (bin > b_thr));
       const bool is_tie = ok && (!accept_eq) && (bin == b_thr);
       const uint32_t gm = __ballot_sync(0xffffffffu, is_gt);
-      if (is_gt) { const uint32_t pos = qsa_warp_alloc_pos(gm, lane, &s_gt_count); if (pos < K) out_row[pos] = p; }
+      if (lane == 0 && gm != 0u) s_bits[p >> 5] = gm;
       const uint32_t tm = __ballot_sync(0xffffffffu, is_tie);
       if (is_tie) { const uint32_t tp = qsa_warp_alloc_pos(tm, lane, &s_tie_written); if (tp < kMaxTieSort) { s_tie_key[tp] = key; s_tie_id[tp] = p; } }
     }
-    if (tid == 0) { s_remaining = rem; s_eq_written = 0u; }
+    if (tid == 0) s_remaining = rem;
     __syncthreads();
     if (!accept_eq && rem > 0u) {
       const uint32_t nt = (s_tie_written < kMaxTieSort) ? s_tie_written : kMaxTieSort;
-      qsa_radix_select_ties_smem(s_tie_key, s_tie_id, s_hist, s_warp_tot, &s_chosen, &s_chosen_cnt, &s_remaining, &s_eq_written, out_row + gt_target, nt, rem, b_thr, tid, warp, lane);
+      if (nt <= kMaxCountedTies) {
+        mark_largest_ties(s_tie_key, s_tie_id, nt, rem, s_bits);
+      } else {
+        qsa_radix_select_ties_smem(s_tie_key, s_tie_id, s_hist, s_warp_tot, &s_chosen, &s_chosen_cnt, &s_remaining, mark_one, nt, b_thr, tid, warp, lane);
+      }
     }
+    list_pages();
     return;
   }
-  const uint32_t written = qsa_radix_fallback_4pass(load_key, emit_page, num_valid_pages, K, s_hist, s_warp_tot, &s_chosen, &s_chosen_cnt, &s_remaining, &s_gt_count, &s_eq_written, tid, warp, lane);
-  for (int32_t i = static_cast<int32_t>(written) + tid; i < topk_num_pages; i += kThreads) out_row[i] = -1;
+  (void)qsa_radix_fallback_4pass<kThreads, true>(load_key, emit_page, num_valid_pages, K, s_hist, s_warp_tot, &s_chosen, &s_chosen_cnt, &s_remaining, &s_gt_count, &s_eq_written, tid, warp, lane, s_bits);
+  list_pages();
 }
 
 template <typename KernelFn>
@@ -706,54 +734,6 @@ __device__ __forceinline__ void qsa_hist_add_fast_u32(
     atomicAdd(&s_hist[32], static_cast<uint32_t>(__popc(zmask)));
   }
   if (ok && bin != 32u) atomicAdd(&s_hist[bin], 1u);
-}
-
-__device__ __forceinline__ uint64_t qsa_warp_bitonic_merge_compact(
-    uint64_t v, bool desc, int32_t lane, int start_j) {
-#pragma unroll 1
-  for (int j = start_j; j >= 1; j >>= 1) {
-    const uint64_t o = qsa_shfl_xor_u64(v, j);
-    const bool take_max = ((lane & j) == 0) ? desc : !desc;
-    v = take_max ? ((v >= o) ? v : o) : ((v <= o) ? v : o);
-  }
-  return v;
-}
-
-__device__ __forceinline__ void qsa_bitonic_sort_u64_512_emit(
-    uint64_t* __restrict__ s_t64, uint64_t tv, uint32_t nt, uint32_t rem,
-    uint64_t* __restrict__ out_dst, int32_t tid, int32_t warp, int32_t lane) {
-  const uint32_t n_pow2 = (nt <= 32u) ? 32u : ((nt <= 64u) ? 64u : ((nt <= 128u) ? 128u : ((nt <= 256u) ? 256u : 512u)));
-  const bool wdesc = (n_pow2 == 32u) ? true : ((warp & 1) == 0);
-  if (static_cast<uint32_t>(tid) < n_pow2) {
-#pragma unroll 1
-    for (int k = 2; k <= 32; k <<= 1) {
-      tv = qsa_warp_bitonic_merge_compact(tv, (((lane & k) != 0) != wdesc), lane, k >> 1);
-    }
-    if (n_pow2 == 32u) { if (static_cast<uint32_t>(tid) < rem) out_dst[tid] = tv; return; }
-    s_t64[tid] = tv;
-  }
-  __syncthreads();
-#pragma unroll 1
-  for (uint32_t kbit = 64u; kbit <= n_pow2; kbit <<= 1) {
-#pragma unroll 1
-    for (uint32_t j = kbit >> 1; j >= 32u; j >>= 1) {
-      if (static_cast<uint32_t>(tid) < (n_pow2 >> 1)) {
-        const uint32_t i = ((static_cast<uint32_t>(tid) & ~(j - 1u)) << 1) | (static_cast<uint32_t>(tid) & (j - 1u));
-        const uint32_t ixj = i | j;
-        const uint64_t a = s_t64[i], b = s_t64[ixj];
-        const bool desc = (kbit == n_pow2) ? true : ((i & kbit) == 0u);
-        if (desc ? (b > a) : (a > b)) { s_t64[i] = b; s_t64[ixj] = a; }
-      }
-      __syncthreads();
-    }
-    if (static_cast<uint32_t>(tid) < n_pow2) {
-      const bool desc = (kbit == n_pow2) ? true : ((static_cast<uint32_t>(tid) & kbit) == 0u);
-      const uint64_t mv = qsa_warp_bitonic_merge_compact(s_t64[tid], desc, lane, 16);
-      if (kbit == n_pow2) { if (static_cast<uint32_t>(tid) < rem) out_dst[tid] = mv; }
-      else s_t64[tid] = mv;
-    }
-    if (kbit < n_pow2) __syncthreads();
-  }
 }
 
 __global__ __launch_bounds__(512, 1) void qsa_scores_to_local_topk_pairs_kernel(
@@ -887,8 +867,8 @@ __global__ __launch_bounds__(512, 1) void qsa_scores_to_local_topk_pairs_kernel(
       const uint32_t nt = (s_tie_written < kMaxTieSort) ? s_tie_written : kMaxTieSort;
       const uint64_t tv = (static_cast<uint32_t>(tid) < nt)
                               ? qsa_pack_key_page(s_tie_key[tid], s_tie_id[tid]) : 0ULL;
-      qsa_bitonic_sort_u64_512_emit(reinterpret_cast<uint64_t*>(s_hist_packed),
-                                    tv, nt, rem, out_row + gt_target, tid, warp, lane);
+      bitonic_sort_u64_512_emit(reinterpret_cast<uint64_t*>(s_hist_packed),
+                                tv, nt, rem, out_row + gt_target, tid, warp, lane);
     }
     return;
   }
@@ -1146,7 +1126,7 @@ __global__ __launch_bounds__(512, 2) void qsa_scores_to_local_topk_4cta_kernel(
 
   const uint64_t tv = (static_cast<uint32_t>(tid) < nt)
       ? static_cast<uint64_t>(__ldcg(reinterpret_cast<const unsigned long long*>(&g_qsa_loc4_ties[tok][tid]))) : 0ULL;
-  qsa_bitonic_sort_u64_512_emit(s_t64, tv, nt, rem, out_row + (K - rem), tid, warp, lane);
+  bitonic_sort_u64_512_emit(s_t64, tv, nt, rem, out_row + (K - rem), tid, warp, lane);
 }
 
 // Compact 512-thread Bitonic Top-K merge for <=544 candidates (6.4 KB SASS, REG:22,
@@ -1186,13 +1166,13 @@ __global__ __launch_bounds__(512, 2) void qsa_merge_sharded_topk_544_bitonic_ker
   const bool d0 = ((warp & 1) == 0);
 #pragma unroll 1
   for (int sz = 2; sz <= 32; sz <<= 1) {
-    v = qsa_warp_bitonic_merge_compact(v, ((lane & sz) == 0) ? d0 : !d0, lane, sz >> 1);
+    v = warp_bitonic_merge_compact(v, ((lane & sz) == 0) ? d0 : !d0, lane, sz >> 1);
   }
   s_a[tid] = v;
   if (warp == 8 && total > 512u) {
 #pragma unroll 1
     for (int sz = 2; sz <= 32; sz <<= 1) {
-      vex = qsa_warp_bitonic_merge_compact(vex, ((lane & sz) == 0), lane, sz >> 1);
+      vex = warp_bitonic_merge_compact(vex, ((lane & sz) == 0), lane, sz >> 1);
     }
     s_ex[lane] = vex;
   }
@@ -1208,7 +1188,7 @@ __global__ __launch_bounds__(512, 2) void qsa_merge_sharded_topk_544_bitonic_ker
       }
       __syncthreads();
     }
-    s_a[tid] = qsa_warp_bitonic_merge_compact(s_a[tid], ((tid & kbit) == 0), lane, 16);
+    s_a[tid] = warp_bitonic_merge_compact(s_a[tid], ((tid & kbit) == 0), lane, 16);
     __syncthreads();
   }
   if (tid < 256) {
@@ -1224,7 +1204,7 @@ __global__ __launch_bounds__(512, 2) void qsa_merge_sharded_topk_544_bitonic_ker
       }
       asm volatile("bar.sync 1, 256;" ::: "memory");
     }
-    uint64_t win = qsa_warp_bitonic_merge_compact(s_a[tid], true, lane, 16);
+    uint64_t win = warp_bitonic_merge_compact(s_a[tid], true, lane, 16);
     if (total > 512u && tid < topk_num_pages) {
       const uint32_t r = static_cast<uint32_t>(topk_num_pages - 1 - tid);
       if (r < (total - 512u)) {
@@ -1245,7 +1225,8 @@ __global__ __launch_bounds__(256, 4) void qsa_merge_sharded_topk_pages_kernel(
     int32_t min_sparse_kv_len, int32_t shard_count) {
   constexpr int kThreads = 256;
   __shared__ uint32_t s_hist[512], s_warp_tot[8], s_b_thr, s_gt_target, s_rem, s_tie_total;
-  __shared__ uint32_t s_chosen, s_chosen_cnt, s_out_cnt;
+  __shared__ uint32_t s_chosen, s_chosen_cnt;
+  extern __shared__ __align__(16) uint32_t s_bits[];  // selected pages
   const int32_t tok = static_cast<int32_t>(blockIdx.x), tid = static_cast<int32_t>(threadIdx.x);
   const int32_t warp = tid >> 5, lane = tid & 31;
   if (tok >= num_tokens) return;
@@ -1275,8 +1256,15 @@ __global__ __launch_bounds__(256, 4) void qsa_merge_sharded_topk_pages_kernel(
   if (total_cands > 768u) load_cand(static_cast<uint32_t>(tid) + 768u, v3, a3);
 
   s_hist[tid] = 0u; s_hist[tid + 256] = 0u;
-  if (tid == 0) { s_b_thr = 0u; s_gt_target = 0u; s_rem = K; s_tie_total = 0u; s_out_cnt = 0u; }
+  if (tid == 0) { s_b_thr = 0u; s_gt_target = 0u; s_rem = K; s_tie_total = 0u; }
+  const int32_t words = page_words(num_valid_pages);
+  clear_bits(s_bits, words);
   __syncthreads();
+  auto mark_one = [&](int32_t p) { mark_page(s_bits, p); };
+  auto list_pages = [&] {
+    __syncthreads();
+    emit_marked_pages(s_bits, words, out_row, topk_num_pages, s_warp_tot);
+  };
   auto coarse_add = [&](uint64_t v, bool a) {
     qsa_hist_add_u32(s_hist, a ? qsa_coarse_bin_512(static_cast<uint32_t>(v >> 32)) : 0u, a, lane);
   };
@@ -1291,10 +1279,8 @@ __global__ __launch_bounds__(256, 4) void qsa_merge_sharded_topk_pages_kernel(
   auto coarse_filter = [&](uint64_t v, bool& a) {
     const uint32_t b = a ? qsa_coarse_bin_512(static_cast<uint32_t>(v >> 32)) : 0u;
     const bool emit = a && (accept_eq ? (b >= b_thr) : (b > b_thr));
-    const uint32_t mask = __ballot_sync(0xffffffffu, emit);
     if (emit) {
-      const uint32_t pos = qsa_warp_alloc_pos(mask, lane, &s_out_cnt);
-      if (pos < K) out_row[pos] = static_cast<int32_t>(~static_cast<uint32_t>(v));
+      mark_page(s_bits, static_cast<int32_t>(~static_cast<uint32_t>(v)));
       a = false;
     } else if (a && b < b_thr) { a = false; }
   };
@@ -1302,18 +1288,15 @@ __global__ __launch_bounds__(256, 4) void qsa_merge_sharded_topk_pages_kernel(
   if (total_cands > 256u) coarse_filter(v1, a1);
   if (total_cands > 512u) coarse_filter(v2, a2);
   if (total_cands > 768u) coarse_filter(v3, a3);
-  if (tie_total == 0u && rem == 0u) {
-    __syncthreads();
-    for (uint32_t i = s_out_cnt + static_cast<uint32_t>(tid); i < K; i += static_cast<uint32_t>(kThreads))
-      out_row[i] = -1;
+  if (accept_eq || rem == 0u) {
+    list_pages();
     return;
   }
-  if (accept_eq || rem == 0u) return;
   const int start_shift = (b_thr == 32u) ? ((max_pages <= 256) ? 0 : ((max_pages <= 65536) ? 8 : 16))
                                          : ((b_thr >= 63u && b_thr < 463u) ? 43 : 56);
   qsa_radix_select_u64<4>(v0, a0, v1, a1, v2, a2, v3, a3, s_hist, s_warp_tot,
-                          &s_chosen, &s_chosen_cnt, &s_rem, &s_out_cnt, out_row,
-                          K, start_shift, tid, warp, lane);
+                          &s_chosen, &s_chosen_cnt, &s_rem, mark_one, start_shift, tid, warp, lane);
+  list_pages();
 }
 
 }  // namespace
@@ -1324,7 +1307,7 @@ static OnecatStatus launch_qsa_topk_pages_impl(
     const OnecatQsaTopkPagesDesc* desc, int32_t min_sparse_kv_len,
     const char* tag, OnecatStream stream) {
   if (desc == nullptr || desc->num_seqs < 0 || desc->num_tokens < 0 ||
-      desc->max_pages <= 0 || desc->page_size_idx <= 0 ||
+      desc->max_pages <= 0 || desc->max_pages > kQsaMaxMarkedPages || desc->page_size_idx <= 0 ||
       desc->block_size <= 0 || desc->topk_num_pages <= 0) {
     onecat::detail::set_last_error("onecat_attn_qsa_scores_to_topk_pages: invalid args");
     return ONECAT_ERR_INVALID_ARG;
@@ -1348,7 +1331,10 @@ static OnecatStatus launch_qsa_topk_pages_impl(
     parts = (parts < 1) ? 1 : ((parts > 20) ? 20 : parts);
     const dim3 grid(static_cast<unsigned int>(parts),
                     static_cast<unsigned int>(desc->num_tokens), 1u);
-    qsa_scores_to_topk_pages_multicta_kernel<<<grid, 256, 0, cu_stream>>>(
+    const size_t bits_bytes = page_words(desc->max_pages) <= 8 * 256
+                                  ? 0u
+                                  : static_cast<size_t>(page_words(desc->max_pages)) * sizeof(uint32_t);
+    qsa_scores_to_topk_pages_multicta_kernel<<<grid, 256, bits_bytes, cu_stream>>>(
         desc->scores, desc->token_to_seq, desc->query_positions, desc->seq_lens,
         desc->out_topk_pages, desc->num_seqs, desc->num_tokens, desc->max_pages,
         desc->block_size, desc->topk_num_pages, min_sparse_kv_len);
@@ -1356,7 +1342,8 @@ static OnecatStatus launch_qsa_topk_pages_impl(
   }
   constexpr int32_t kSmemMaxPages = 8704;
   const int32_t smem_keys_cap = (desc->max_pages < kSmemMaxPages) ? desc->max_pages : kSmemMaxPages;
-  const size_t smem_bytes = static_cast<size_t>(smem_keys_cap) * sizeof(uint32_t);
+  const size_t smem_bytes =
+      static_cast<size_t>(((smem_keys_cap + 3) & ~3) + page_words(smem_keys_cap)) * sizeof(uint32_t);
   if (smem_bytes > 16384u) {
     static std::atomic<uint32_t> s_done_main{0u};
     qsa_ensure_carveout_once(dev_id, s_done_main, qsa_scores_to_topk_pages_kernel);
@@ -1404,21 +1391,28 @@ OnecatStatus onecat_qsa_topk_pages_local_sharded(
   const int32_t local_col_tiles = ((desc->max_pages * 4 + 31) / 32 + shard_count - 1) / shard_count;
   const int32_t local_total_cols = local_col_tiles * 32, local_max_pages = local_col_tiles * 8;
   if (desc->num_tokens <= kQsaLoc4MaxTok && local_max_pages <= 4096) {
-    const dim3 grid(4u, static_cast<unsigned int>(desc->num_tokens), 1u);
-    if (local_max_pages <= 2048) {
-      qsa_scores_to_local_topk_4cta_kernel<false><<<grid, 512, 0, cu_stream>>>(
-          desc->scores, desc->token_to_seq, desc->query_positions, desc->seq_lens,
-          static_cast<uint64_t*>(out_local_pairs), desc->num_seqs, desc->num_tokens,
-          desc->max_pages, local_total_cols, desc->block_size, desc->topk_num_pages,
-          desc->min_sparse_kv_len, shard_rank, shard_count);
-    } else {
-      qsa_scores_to_local_topk_4cta_kernel<true><<<grid, 512, 0, cu_stream>>>(
-          desc->scores, desc->token_to_seq, desc->query_positions, desc->seq_lens,
-          static_cast<uint64_t*>(out_local_pairs), desc->num_seqs, desc->num_tokens,
-          desc->max_pages, local_total_cols, desc->block_size, desc->topk_num_pages,
-          desc->min_sparse_kv_len, shard_rank, shard_count);
+    int32_t stream_sms = 0;
+    const OnecatStatus sms_st =
+        onecat::comm::query_onecat_stream_sm_count(dev_id, stream, &stream_sms);
+    if (sms_st != ONECAT_OK) return sms_st;
+    if (stream_sms > 0 && static_cast<int64_t>(stream_sms) * 2 >=
+                              static_cast<int64_t>(desc->num_tokens) * 4) {
+      const dim3 grid(4u, static_cast<unsigned int>(desc->num_tokens), 1u);
+      if (local_max_pages <= 2048) {
+        qsa_scores_to_local_topk_4cta_kernel<false><<<grid, 512, 0, cu_stream>>>(
+            desc->scores, desc->token_to_seq, desc->query_positions, desc->seq_lens,
+            static_cast<uint64_t*>(out_local_pairs), desc->num_seqs, desc->num_tokens,
+            desc->max_pages, local_total_cols, desc->block_size, desc->topk_num_pages,
+            desc->min_sparse_kv_len, shard_rank, shard_count);
+      } else {
+        qsa_scores_to_local_topk_4cta_kernel<true><<<grid, 512, 0, cu_stream>>>(
+            desc->scores, desc->token_to_seq, desc->query_positions, desc->seq_lens,
+            static_cast<uint64_t*>(out_local_pairs), desc->num_seqs, desc->num_tokens,
+            desc->max_pages, local_total_cols, desc->block_size, desc->topk_num_pages,
+            desc->min_sparse_kv_len, shard_rank, shard_count);
+      }
+      return onecat::detail::check_cuda(cudaGetLastError(), "onecat_qsa_topk_pages_local_sharded");
     }
-    return onecat::detail::check_cuda(cudaGetLastError(), "onecat_qsa_topk_pages_local_sharded");
   }
   constexpr int32_t kLocalSmemMaxPages = 8192;
   const int32_t smem_keys_cap = (local_max_pages < kLocalSmemMaxPages) ? local_max_pages : kLocalSmemMaxPages;
@@ -1448,8 +1442,8 @@ OnecatStatus onecat_qsa_topk_pages_merge_sharded(
     const OnecatQsaTopkPagesDesc* desc, const void* gathered_pairs,
     int32_t shard_count, OnecatStream stream) {
   if (desc == nullptr || desc->num_seqs < 0 || desc->num_tokens < 0 ||
-      desc->max_pages <= 0 || desc->block_size <= 0 || desc->topk_num_pages <= 0 ||
-      shard_count <= 0 || shard_count * desc->topk_num_pages > 1024) {
+      desc->max_pages <= 0 || desc->max_pages > kQsaMaxMarkedPages || desc->block_size <= 0 ||
+      desc->topk_num_pages <= 0 || shard_count <= 0 || shard_count * desc->topk_num_pages > 1024) {
     onecat::detail::set_last_error("onecat_qsa_topk_pages_merge_sharded: invalid args");
     return ONECAT_ERR_INVALID_ARG;
   }
@@ -1473,7 +1467,9 @@ OnecatStatus onecat_qsa_topk_pages_merge_sharded(
         desc->topk_num_pages, desc->min_sparse_kv_len, shard_count);
     return onecat::detail::check_cuda(cudaGetLastError(), "onecat_qsa_topk_pages_merge_sharded");
   }
-  qsa_merge_sharded_topk_pages_kernel<<<static_cast<unsigned int>(desc->num_tokens), 256, 0, cu_stream>>>(
+  qsa_merge_sharded_topk_pages_kernel<<<static_cast<unsigned int>(desc->num_tokens), 256,
+                                        static_cast<size_t>(page_words(desc->max_pages)) * sizeof(uint32_t),
+                                        cu_stream>>>(
       static_cast<const uint64_t*>(gathered_pairs), desc->token_to_seq,
       desc->query_positions, desc->seq_lens, desc->out_topk_pages,
       desc->num_seqs, desc->num_tokens, desc->max_pages, desc->block_size,

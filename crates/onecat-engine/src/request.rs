@@ -266,6 +266,8 @@ pub struct VisionImageInput {
     pub content_hash: u64,
     pub token_offset: usize,
     pub num_vision_tokens: usize,
+    /// Optional precomputed FP16 embeddings `[num_vision_tokens * hidden]` (e.g. AudioTower).
+    pub precomputed_embeds_fp16: Option<Arc<Vec<u16>>>,
 }
 
 impl VisionImageInput {
@@ -282,6 +284,7 @@ impl VisionImageInput {
             content_hash,
             token_offset,
             num_vision_tokens,
+            precomputed_embeds_fp16: None,
         }
     }
 
@@ -303,6 +306,26 @@ impl VisionImageInput {
             content_hash,
             token_offset,
             num_vision_tokens,
+            precomputed_embeds_fp16: None,
+        })
+    }
+
+    /// Creates a multimodal span backed directly by precomputed FP16 embeddings (e.g. GPU AudioTower).
+    pub fn new_precomputed_embeds(
+        embeds_fp16: Arc<Vec<u16>>,
+        content_hash: u64,
+        token_offset: usize,
+        num_tokens: usize,
+    ) -> Result<Self> {
+        let dummy = RgbImage::solid(1, 1, [0, 0, 0])?;
+        Ok(Self {
+            image: Arc::new(dummy),
+            video_frames: Vec::new(),
+            grid_thw: None,
+            content_hash,
+            token_offset,
+            num_vision_tokens: num_tokens,
+            precomputed_embeds_fp16: Some(embeds_fp16),
         })
     }
 

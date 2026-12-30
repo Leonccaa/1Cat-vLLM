@@ -122,16 +122,36 @@ __global__ __launch_bounds__(256, 4) void rms_norm_fp16_kernel(
   if constexpr (Vec8) {
     const int vec_h = hidden_size >> 3;
     const uint4* x_v = reinterpret_cast<const uint4*>(x_row);
-    for (int i = threadIdx.x; i < vec_h; i += 256) {
-      sum_sq += sum_sq_u4(x_v[i]);
-    }
-    sum_sq = block_reduce_sum<8>(sum_sq, smem);
-    const float inv_rms =
-        rsqrtf(sum_sq / static_cast<float>(hidden_size) + eps);
     const uint4* w_v = reinterpret_cast<const uint4*>(weight);
     uint4* o_v = reinterpret_cast<uint4*>(o_row);
-    for (int i = threadIdx.x; i < vec_h; i += 256) {
-      o_v[i] = scale_rms_u4<GemmaStyle>(x_v[i], __ldg(w_v + i), inv_rms);
+    if (vec_h <= 512) {
+      // Cache x (<=2 uint4s/thread for hidden_size <= 4096) in registers and
+      // overlap weight loads with block_reduce_sum to avoid 2nd GMEM pass.
+      const int i0 = threadIdx.x;
+      const int i1 = threadIdx.x + 256;
+      const uint4 x0 = (i0 < vec_h) ? x_v[i0] : make_uint4(0u, 0u, 0u, 0u);
+      const uint4 x1 = (i1 < vec_h) ? x_v[i1] : make_uint4(0u, 0u, 0u, 0u);
+      const uint4 w0 =
+          (i0 < vec_h) ? __ldg(w_v + i0) : make_uint4(0u, 0u, 0u, 0u);
+      const uint4 w1 =
+          (i1 < vec_h) ? __ldg(w_v + i1) : make_uint4(0u, 0u, 0u, 0u);
+      if (i0 < vec_h) sum_sq += sum_sq_u4(x0);
+      if (i1 < vec_h) sum_sq += sum_sq_u4(x1);
+      sum_sq = block_reduce_sum<8>(sum_sq, smem);
+      const float inv_rms =
+          rsqrtf(sum_sq / static_cast<float>(hidden_size) + eps);
+      if (i0 < vec_h) o_v[i0] = scale_rms_u4<GemmaStyle>(x0, w0, inv_rms);
+      if (i1 < vec_h) o_v[i1] = scale_rms_u4<GemmaStyle>(x1, w1, inv_rms);
+    } else {
+      for (int i = threadIdx.x; i < vec_h; i += 256) {
+        sum_sq += sum_sq_u4(x_v[i]);
+      }
+      sum_sq = block_reduce_sum<8>(sum_sq, smem);
+      const float inv_rms =
+          rsqrtf(sum_sq / static_cast<float>(hidden_size) + eps);
+      for (int i = threadIdx.x; i < vec_h; i += 256) {
+        o_v[i] = scale_rms_u4<GemmaStyle>(x_v[i], __ldg(w_v + i), inv_rms);
+      }
     }
   } else {
     for (int i = threadIdx.x; i < hidden_size; i += 256) {
@@ -185,17 +205,43 @@ __global__ __launch_bounds__(256, 4) void fused_add_rms_norm_fp16_kernel(
     const int vec_h = hidden_size >> 3;
     uint4* h_v = reinterpret_cast<uint4*>(h_row);
     uint4* r_v = reinterpret_cast<uint4*>(r_row);
-    for (int i = threadIdx.x; i < vec_h; i += 256) {
-      const uint4 r_new = add_u4_f32_to_fp16(h_v[i], r_v[i]);
-      r_v[i] = r_new;
-      sum_sq += sum_sq_u4(r_new);
-    }
-    sum_sq = block_reduce_sum<8>(sum_sq, smem);
-    const float inv_rms =
-        rsqrtf(sum_sq / static_cast<float>(hidden_size) + eps);
     const uint4* w_v = reinterpret_cast<const uint4*>(weight);
-    for (int i = threadIdx.x; i < vec_h; i += 256) {
-      h_v[i] = scale_rms_u4<GemmaStyle>(r_v[i], __ldg(w_v + i), inv_rms);
+    if (vec_h <= 512) {
+      const int i0 = threadIdx.x;
+      const int i1 = threadIdx.x + 256;
+      uint4 r0 = make_uint4(0u, 0u, 0u, 0u);
+      uint4 r1 = make_uint4(0u, 0u, 0u, 0u);
+      const uint4 w0 =
+          (i0 < vec_h) ? __ldg(w_v + i0) : make_uint4(0u, 0u, 0u, 0u);
+      const uint4 w1 =
+          (i1 < vec_h) ? __ldg(w_v + i1) : make_uint4(0u, 0u, 0u, 0u);
+      if (i0 < vec_h) {
+        r0 = add_u4_f32_to_fp16(h_v[i0], r_v[i0]);
+        r_v[i0] = r0;
+        sum_sq += sum_sq_u4(r0);
+      }
+      if (i1 < vec_h) {
+        r1 = add_u4_f32_to_fp16(h_v[i1], r_v[i1]);
+        r_v[i1] = r1;
+        sum_sq += sum_sq_u4(r1);
+      }
+      sum_sq = block_reduce_sum<8>(sum_sq, smem);
+      const float inv_rms =
+          rsqrtf(sum_sq / static_cast<float>(hidden_size) + eps);
+      if (i0 < vec_h) h_v[i0] = scale_rms_u4<GemmaStyle>(r0, w0, inv_rms);
+      if (i1 < vec_h) h_v[i1] = scale_rms_u4<GemmaStyle>(r1, w1, inv_rms);
+    } else {
+      for (int i = threadIdx.x; i < vec_h; i += 256) {
+        const uint4 r_new = add_u4_f32_to_fp16(h_v[i], r_v[i]);
+        r_v[i] = r_new;
+        sum_sq += sum_sq_u4(r_new);
+      }
+      sum_sq = block_reduce_sum<8>(sum_sq, smem);
+      const float inv_rms =
+          rsqrtf(sum_sq / static_cast<float>(hidden_size) + eps);
+      for (int i = threadIdx.x; i < vec_h; i += 256) {
+        h_v[i] = scale_rms_u4<GemmaStyle>(r_v[i], __ldg(w_v + i), inv_rms);
+      }
     }
   } else {
     for (int i = threadIdx.x; i < hidden_size; i += 256) {
@@ -386,7 +432,10 @@ __global__ __launch_bounds__(256, 4) void silu_and_mul_fp16_kernel(
     const uint4* u_v =
         reinterpret_cast<const uint4*>(row_in + intermediate_size);
     uint4* o_v = reinterpret_cast<uint4*>(row_out);
-    for (int v = threadIdx.x; v < vec_h; v += blockDim.x) {
+    const int start = static_cast<int>(blockIdx.y) * static_cast<int>(blockDim.x) +
+                      static_cast<int>(threadIdx.x);
+    const int stride = static_cast<int>(gridDim.y) * static_cast<int>(blockDim.x);
+    for (int v = start; v < vec_h; v += stride) {
       const uint4 g4 = g_v[v];
       const uint4 u4 = u_v[v];
       o_v[v] = make_uint4(silu_mul_pair_u32(g4.x, u4.x, limit),
@@ -751,7 +800,13 @@ extern "C" OnecatStatus onecat_silu_and_mul_fp16(
                     ((reinterpret_cast<uintptr_t>(gate_up) & 15u) == 0u) &&
                     ((reinterpret_cast<uintptr_t>(output) & 15u) == 0u);
   if (vec8) {
-    silu_and_mul_fp16_kernel<true><<<num_tokens, 256, 0, cu_stream>>>(
+    const int vec_h = intermediate_size >> 3;
+    const int ctas_y = (num_tokens <= 32 && vec_h > 256)
+                           ? ((vec_h + 255) / 256)
+                           : 1;
+    const dim3 grid(static_cast<unsigned>(num_tokens),
+                    static_cast<unsigned>(ctas_y));
+    silu_and_mul_fp16_kernel<true><<<grid, 256, 0, cu_stream>>>(
         static_cast<const half*>(gate_up), static_cast<half*>(output),
         num_tokens, intermediate_size, limit);
   } else {

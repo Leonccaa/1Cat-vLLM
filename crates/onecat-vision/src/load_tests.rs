@@ -6,7 +6,7 @@ use std::io::Cursor;
 
 use base64::Engine as _;
 
-use crate::preprocess::{RgbImage, decode_image_bytes, decode_image_data_url};
+use crate::preprocess::{RgbImage, Transparency, decode_image_bytes, decode_image_data_url};
 
 use super::*;
 
@@ -29,7 +29,7 @@ fn test_real_png_jpeg_bmp_decode_roundtrip() {
         "data:image/png;base64,{}",
         base64::engine::general_purpose::STANDARD.encode(&png_bytes)
     );
-    let decoded_png = decode_image_data_url(&data_url, None).unwrap();
+    let decoded_png = decode_image_data_url(&data_url, None, Transparency::Discard).unwrap();
     assert_eq!((decoded_png.width, decoded_png.height), (8, 6));
     assert_eq!(&decoded_png.data[0..3], &[0, 0, 200]);
     assert_eq!(
@@ -42,7 +42,7 @@ fn test_real_png_jpeg_bmp_decode_roundtrip() {
     dyn_img
         .write_to(&mut Cursor::new(&mut jpg_bytes), image::ImageFormat::Jpeg)
         .unwrap();
-    let decoded_jpg = decode_image_bytes(&jpg_bytes, None).unwrap();
+    let decoded_jpg = decode_image_bytes(&jpg_bytes, None, Transparency::Discard).unwrap();
     assert_eq!((decoded_jpg.width, decoded_jpg.height), (8, 6));
 
     // BMP roundtrip (exact lossless)
@@ -50,7 +50,7 @@ fn test_real_png_jpeg_bmp_decode_roundtrip() {
     dyn_img
         .write_to(&mut Cursor::new(&mut bmp_bytes), image::ImageFormat::Bmp)
         .unwrap();
-    let decoded_bmp = decode_image_bytes(&bmp_bytes, None).unwrap();
+    let decoded_bmp = decode_image_bytes(&bmp_bytes, None, Transparency::Discard).unwrap();
     assert_eq!(decoded_bmp, decoded_png);
 
     let _ = RgbImage::solid(4, 4, [1, 2, 3]).unwrap();
@@ -147,6 +147,11 @@ fn test_pos_embed_of_a_large_grid_is_the_same_row_by_row() {
         assert_eq!(all.len(), (58 * 94 + 4 * 6) * d);
         let small = interpolate_pos_embed_fp16(&pe, &grid[2..], 2, grouped).unwrap();
         assert_eq!(all[58 * 94 * d..], small[..]);
+        // A rank asks for its own rows and gets those of the whole table.
+        let rows = interpolate_pos_embed_rows_fp16(&pe, &grid, 2, grouped, 1376..2752).unwrap();
+        assert_eq!(all[1376 * d..2752 * d], rows[..]);
+        let tail = interpolate_pos_embed_rows_fp16(&pe, &grid, 2, grouped, 5472..6000).unwrap();
+        assert_eq!(all[5472 * d..], tail[..]);
         // The last patch of the large picture is the table's last corner.
         for k in 0..d {
             let (got, want) = (all[(58 * 94 - 1) * d + k], raw[(side * side - 1) * d + k]);

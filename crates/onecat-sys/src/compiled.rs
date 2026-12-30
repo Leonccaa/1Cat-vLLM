@@ -31,6 +31,7 @@ pub struct CompiledCreateParams {
     pub l3_nvme_dir: Option<String>,
     pub recipe_json: String,
     pub flags: u32,
+    pub device_ids: Vec<i32>,
 }
 
 /// Safe metadata returned by `onecat_compiled_create`.
@@ -78,6 +79,7 @@ pub struct CompiledKvTransfer {
     pub prefix_hash: u64,
     pub src_pages: Vec<i32>,
     pub dst_pages: Vec<i32>,
+    pub pd_params: [u32; 3],
 }
 
 /// Safe output returned by `CompiledRunner::wait_step`.
@@ -115,6 +117,20 @@ impl CompiledRunner {
         let c_recipe = CString::new(params.recipe_json.as_str())
             .map_err(|_| OnecatError::InvalidArg("recipe_json contains NUL byte".to_owned()))?;
 
+        let world = (params.dp_size.max(1) * params.tp_size.max(1)) as usize;
+        let mut packed_mods: u64 = 0;
+        if params.device_ids.len() == world {
+            packed_mods = (1u64 << 63) | 0x7FFF_FFFF_FFFF_FFFFu64;
+            for (i, &dev) in params.device_ids.iter().take(7).enumerate() {
+                let shift = i * 8;
+                packed_mods =
+                    (packed_mods & !(0xFFu64 << shift)) | (((dev.max(0) as u8) as u64) << shift);
+            }
+            if params.device_ids.len() >= 8 {
+                packed_mods = (packed_mods & !(0x7Fu64 << 56))
+                    | ((((params.device_ids[7].max(0) as u8) & 0x7F) as u64) << 56);
+            }
+        }
         let desc = OnecatCompiledCreateDesc {
             struct_size: std::mem::size_of::<OnecatCompiledCreateDesc>() as u32,
             dp_size: params.dp_size,
@@ -132,7 +148,7 @@ impl CompiledRunner {
             pack_dir: c_pack.as_ptr(),
             l3_nvme_dir: c_nvme.as_ref().map_or(ptr::null(), |c| c.as_ptr()),
             recipe_json: c_recipe.as_ptr(),
-            reserved: [0u64; 8],
+            reserved: [packed_mods, 0, 0, 0, 0, 0, 0, 0],
         };
 
         let mut raw = OnecatCompiledRunner(ptr::null_mut());
@@ -189,7 +205,7 @@ impl CompiledRunner {
                 } else {
                     op.dst_pages.as_ptr()
                 },
-                reserved: [0u32; 4],
+                reserved: [op.pd_params[0], op.pd_params[1], op.pd_params[2], 0u32],
             });
         }
         check(unsafe {

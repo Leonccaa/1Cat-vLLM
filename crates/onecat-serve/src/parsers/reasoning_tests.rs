@@ -346,3 +346,283 @@ fn test_multi_block_reasoning_reentry_for_gemma4_inkling_and_muse_glimmer() {
     assert_eq!(r, "r1r2");
     assert_eq!(c, "midend");
 }
+
+#[test]
+fn test_deepseek_v41_and_v32_dsml_implicit_think_end_recovery() {
+    use crate::parsers::{
+        OutputStreamParser, ParserFamily, collect_parsed_events, parse_complete,
+        parse_complete_with_finish,
+    };
+    use onecat_engine::FinishReason;
+
+    // 1. Exact production failure mode: implicit thinking without `</think>`, with drifted
+    //    paired `<thinking>...</thinking>` tags followed directly by `<｜DSML｜ calls>`.
+    //    Both `<thinking>` and `</thinking>` are stripped cleanly so multi-turn history is
+    //    never poisoned with nested `<think><thinking>...</thinking></think>`.
+    let v41_omitted_close = concat!(
+        "<thinking>\nNeed to inspect the repository.\n</thinking>\n",
+        "<｜DSML｜ calls>\n",
+        "<｜DSML｜ invoke name=\"bash\">\n",
+        "<｜DSML｜ parameter name=\"command\" string=\"true\">ls -la</｜DSML｜ parameter>\n",
+        "</｜DSML｜ invoke>\n",
+        "</｜DSML｜ calls>",
+    );
+    let parsed_ns = parse_complete(
+        ParserFamily::DeepSeekV41,
+        v41_omitted_close,
+        true,
+        true,
+        true,
+    );
+    assert_eq!(
+        parsed_ns.reasoning.as_deref(),
+        Some("\nNeed to inspect the repository.\n")
+    );
+    assert!(parsed_ns.content.is_empty());
+    assert_eq!(parsed_ns.tool_calls.len(), 1);
+    assert_eq!(parsed_ns.tool_calls[0].name, "bash");
+    assert_eq!(
+        parsed_ns.tool_calls[0].arguments,
+        "{\"command\":\"ls -la\"}"
+    );
+
+    // Same payload streamed 1 Unicode char at a time across multi-byte `<｜DSML｜ calls>`!
+    let mut stream = OutputStreamParser::new(ParserFamily::DeepSeekV41, true, true, true);
+    let mut events = Vec::new();
+    for ch in v41_omitted_close.chars() {
+        let mut buf = [0u8; 4];
+        events.extend(stream.push(ch.encode_utf8(&mut buf)));
+    }
+    events.extend(stream.finish());
+    let parsed_st = collect_parsed_events(ParserFamily::DeepSeekV41, events);
+    assert_eq!(parsed_st.reasoning, parsed_ns.reasoning);
+    assert!(parsed_st.content.is_empty());
+    assert_eq!(parsed_st.tool_calls.len(), 1);
+    assert_eq!(parsed_st.tool_calls[0].name, "bash");
+    assert_eq!(
+        parsed_st.tool_calls[0].arguments,
+        "{\"command\":\"ls -la\"}"
+    );
+
+    // 1b. Paired `<thinking>...</thinking>` followed by plain final text (no tool call)
+    //     also closes reasoning cleanly so the answer is never trapped in `reasoning`.
+    let v41_thinking_text = "<thinking>\nLet me compute 6*7.\n</thinking>\n42";
+    let p_txt = parse_complete(
+        ParserFamily::DeepSeekV41,
+        v41_thinking_text,
+        true,
+        true,
+        true,
+    );
+    assert_eq!(p_txt.reasoning.as_deref(), Some("\nLet me compute 6*7.\n"));
+    assert_eq!(p_txt.content, "42");
+    assert!(p_txt.tool_calls.is_empty());
+
+    // 1c. Unclosed `<thinking>` without `</thinking>` or `</think>` still hands off on DSML.
+    let v41_unclosed_thinking = concat!(
+        "<thinking>\nRunning bash directly.\n",
+        "<｜DSML｜ calls>\n",
+        "<｜DSML｜ invoke name=\"bash\">\n",
+        "<｜DSML｜ parameter name=\"command\" string=\"true\">uname -a</｜DSML｜ parameter>\n",
+        "</｜DSML｜ invoke>\n",
+        "</｜DSML｜ calls>",
+    );
+    let p_unclosed_t = parse_complete(
+        ParserFamily::DeepSeekV41,
+        v41_unclosed_thinking,
+        true,
+        true,
+        true,
+    );
+    assert_eq!(
+        p_unclosed_t.reasoning.as_deref(),
+        Some("\nRunning bash directly.\n")
+    );
+    assert!(p_unclosed_t.content.is_empty());
+    assert_eq!(p_unclosed_t.tool_calls.len(), 1);
+    assert_eq!(p_unclosed_t.tool_calls[0].name, "bash");
+    assert_eq!(
+        p_unclosed_t.tool_calls[0].arguments,
+        "{\"command\":\"uname -a\"}"
+    );
+
+    // 1d. Normal reasoning NOT opened with `<thinking>` at byte 0 that mentions `</thinking>`
+    //     mid-thought must NOT close reasoning prematurely.
+    let mid_mention = "The XML tag <thinking>foo</thinking> is just an example.</think>\nFinal.";
+    let p_mid = parse_complete(ParserFamily::DeepSeekV41, mid_mention, true, true, true);
+    assert_eq!(
+        p_mid.reasoning.as_deref(),
+        Some("The XML tag <thinking>foo</thinking> is just an example.")
+    );
+    assert_eq!(p_mid.content, "Final.");
+    assert!(p_mid.tool_calls.is_empty());
+
+    // 1e. Bare `<｜DSML｜ invoke>` (omitting BOTH `</think>` and `<｜DSML｜ calls>`) streamed 1 char.
+    let v41_bare_invoke = concat!(
+        "Checking disk space.\n",
+        "<｜DSML｜ invoke name=\"bash\">\n",
+        "<｜DSML｜ parameter name=\"command\" string=\"true\">df -h</｜DSML｜ parameter>\n",
+        "</｜DSML｜ invoke>",
+    );
+    let mut s_bare = OutputStreamParser::new(ParserFamily::DeepSeekV41, true, true, true);
+    let mut ev_bare = Vec::new();
+    for ch in v41_bare_invoke.chars() {
+        let mut buf = [0u8; 4];
+        ev_bare.extend(s_bare.push(ch.encode_utf8(&mut buf)));
+    }
+    ev_bare.extend(s_bare.finish());
+    let p_bare = collect_parsed_events(ParserFamily::DeepSeekV41, ev_bare);
+    assert_eq!(p_bare.reasoning.as_deref(), Some("Checking disk space.\n"));
+    assert!(p_bare.content.is_empty());
+    assert_eq!(p_bare.tool_calls.len(), 1);
+    assert_eq!(p_bare.tool_calls[0].name, "bash");
+    assert_eq!(p_bare.tool_calls[0].arguments, "{\"command\":\"df -h\"}");
+
+    // 1f. DeepSeek-V3.2 bare `<｜DSML｜invoke>` without `</think>` or wrapper.
+    let v32_bare = concat!(
+        "Searching.\n",
+        "<｜DSML｜invoke name=\"lookup\">\n",
+        "<｜DSML｜parameter name=\"q\" string=\"true\">V100</｜DSML｜parameter>\n",
+        "</｜DSML｜invoke>",
+    );
+    let p32_bare = parse_complete(ParserFamily::DeepSeekV32, v32_bare, true, true, true);
+    assert_eq!(p32_bare.reasoning.as_deref(), Some("Searching.\n"));
+    assert!(p32_bare.content.is_empty());
+    assert_eq!(p32_bare.tool_calls.len(), 1);
+    assert_eq!(p32_bare.tool_calls[0].name, "lookup");
+    assert_eq!(p32_bare.tool_calls[0].arguments, "{\"q\":\"V100\"}");
+
+    // 1g. `/v1/responses` streaming (`ResponsesStreamDriver`) parity for DeepSeek-V4.1
+    //     `<thinking>...</thinking>` + `<｜DSML｜ calls>` streamed 1 char at a time.
+    let mut driver = crate::responses::ResponsesStreamDriver::new(
+        "resp_ds_test".to_string(),
+        "DeepSeek-V4.1-Flash-uncensored".to_string(),
+        1_700_000_000,
+        64,
+        OutputStreamParser::new(ParserFamily::DeepSeekV41, true, true, true),
+    );
+    let mut resp_events = Vec::new();
+    let chars: Vec<char> = v41_omitted_close.chars().collect();
+    for (i, ch) in chars.iter().enumerate() {
+        let mut buf = [0u8; 4];
+        let fr = (i + 1 == chars.len()).then_some(FinishReason::Stop);
+        resp_events.extend(driver.push_token(ch.encode_utf8(&mut buf), fr, 64, i + 1));
+    }
+    let completed = resp_events
+        .iter()
+        .find(|(kind, _)| *kind == "response.completed")
+        .expect("response.completed event");
+    let body: serde_json::Value = serde_json::from_str(&completed.1).expect("valid json");
+    let outputs = body["response"]["output"].as_array().expect("output array");
+    assert_eq!(
+        outputs.len(),
+        2,
+        "expected reasoning + function_call: {outputs:?}"
+    );
+    assert_eq!(outputs[0]["type"], "reasoning");
+    assert_eq!(
+        outputs[0]["content"][0]["text"],
+        "\nNeed to inspect the repository.\n"
+    );
+    assert_eq!(outputs[1]["type"], "function_call");
+    assert_eq!(outputs[1]["name"], "bash");
+    assert_eq!(outputs[1]["arguments"], "{\"command\":\"ls -la\"}");
+
+    // 2. Explicit `<think>` opened without closing `</think>` before parallel V4.1 DSML calls.
+    let v41_explicit_unclosed = concat!(
+        "<think>Checking weather and time.\n",
+        "<｜DSML｜ calls>\n",
+        "<｜DSML｜ invoke name=\"get_weather\">\n",
+        "<｜DSML｜ parameter name=\"city\" string=\"true\">Tokyo</｜DSML｜ parameter>\n",
+        "</｜DSML｜ invoke>\n",
+        "<｜DSML｜ invoke name=\"get_time\">\n",
+        "<｜DSML｜ parameter name=\"tz\" string=\"true\">Asia/Tokyo</｜DSML｜ parameter>\n",
+        "</｜DSML｜ invoke>\n",
+        "</｜DSML｜ calls>",
+    );
+    let p_exp = parse_complete(
+        ParserFamily::DeepSeekV41,
+        v41_explicit_unclosed,
+        false,
+        true,
+        true,
+    );
+    assert_eq!(
+        p_exp.reasoning.as_deref(),
+        Some("Checking weather and time.\n")
+    );
+    assert!(p_exp.content.is_empty());
+    assert_eq!(p_exp.tool_calls.len(), 2);
+    assert_eq!(p_exp.tool_calls[0].name, "get_weather");
+    assert_eq!(p_exp.tool_calls[1].name, "get_time");
+
+    // 3. Immediate DSML at byte 0 of implicit thinking (streamed 1 char at a time).
+    let immediate = concat!(
+        "<｜DSML｜ calls>\n",
+        "<｜DSML｜ invoke name=\"bash\">\n",
+        "<｜DSML｜ parameter name=\"command\" string=\"true\">pwd</｜DSML｜ parameter>\n",
+        "</｜DSML｜ invoke>\n",
+        "</｜DSML｜ calls>",
+    );
+    let mut s0 = OutputStreamParser::new(ParserFamily::DeepSeekV41, true, true, true);
+    let mut ev0 = Vec::new();
+    for ch in immediate.chars() {
+        let mut buf = [0u8; 4];
+        ev0.extend(s0.push(ch.encode_utf8(&mut buf)));
+    }
+    ev0.extend(s0.finish());
+    let p0 = collect_parsed_events(ParserFamily::DeepSeekV41, ev0);
+    assert!(p0.reasoning.is_none());
+    assert!(p0.content.is_empty());
+    assert_eq!(p0.tool_calls.len(), 1);
+    assert_eq!(p0.tool_calls[0].name, "bash");
+    assert_eq!(p0.tool_calls[0].arguments, "{\"command\":\"pwd\"}");
+
+    // 4. DeepSeek-V3.2 `<｜DSML｜function_calls>` implicit think-end recovery.
+    let v32_omitted_close = concat!(
+        "Looking up docs.\n",
+        "<｜DSML｜function_calls>\n",
+        "<｜DSML｜invoke name=\"lookup\">\n",
+        "<｜DSML｜parameter name=\"q\" string=\"true\">SM70</｜DSML｜parameter>\n",
+        "</｜DSML｜invoke>\n",
+        "</｜DSML｜function_calls>",
+    );
+    let p32 = parse_complete(
+        ParserFamily::DeepSeekV32,
+        v32_omitted_close,
+        true,
+        true,
+        true,
+    );
+    assert_eq!(p32.reasoning.as_deref(), Some("Looking up docs.\n"));
+    assert!(p32.content.is_empty());
+    assert_eq!(p32.tool_calls.len(), 1);
+    assert_eq!(p32.tool_calls[0].name, "lookup");
+    assert_eq!(p32.tool_calls[0].arguments, "{\"q\":\"SM70\"}");
+
+    // 5. Pure chat (`parse_tools = false`) quoting `<｜DSML｜ calls>` stays inside reasoning.
+    let quoted = "The tag <｜DSML｜ calls> starts a tool block.</think>\nExplained.";
+    let p_chat = parse_complete(ParserFamily::DeepSeekV41, quoted, true, true, false);
+    assert_eq!(
+        p_chat.reasoning.as_deref(),
+        Some("The tag <｜DSML｜ calls> starts a tool block.")
+    );
+    assert_eq!(p_chat.content, "Explained.");
+    assert!(p_chat.tool_calls.is_empty());
+
+    // 6. Truncated unclosed DSML frame after omitted `</think>` never fabricates a call.
+    let truncated = concat!(
+        "Plan.\n<｜DSML｜ calls>\n<｜DSML｜ invoke name=\"bash\">\n",
+        "<｜DSML｜ parameter name=\"command\" string=\"true\">ls",
+    );
+    let p_trunc = parse_complete_with_finish(
+        ParserFamily::DeepSeekV41,
+        truncated,
+        true,
+        true,
+        true,
+        FinishReason::Length,
+    );
+    assert_eq!(p_trunc.reasoning.as_deref(), Some("Plan.\n"));
+    assert!(p_trunc.tool_calls.is_empty());
+}

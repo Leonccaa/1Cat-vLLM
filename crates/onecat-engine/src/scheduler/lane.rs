@@ -430,7 +430,7 @@ impl ContinuousScheduler {
         }
         let (toks, imgs, tenant) = (&req.prompt_tokens, &req.vision_images, req.lora_hash());
         // Prompts requiring Premix CPU L2 state promotion MUST run on Main Path where
-        // `execute_state_l2_promotes_lockstep` materializes the promoted GPU slot before
+        // `execute_prefix_transfers` materializes the promoted GPU slot before
         // `restore_gdn_copies` reads it.
         if self.allow_prefix_reuse && self.has_l2_state_hit_beyond_l1(toks, imgs, tenant) {
             return false;

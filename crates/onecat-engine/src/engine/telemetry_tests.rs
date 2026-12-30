@@ -24,7 +24,7 @@ fn mock_v100_16gb(id: i32) -> DeviceInfo {
         sm_clock_mhz: 1530,
         mem_clock_mhz: 877,
         total_vram_bytes: 16 * gib,
-        free_vram_bytes: 15 * gib,
+        free_vram_bytes: Some(15 * gib),
         nvlink_peers_mask: 0b1111 & !(1u32 << id),
         ecc_uncorrected: 0,
         name: "Tesla V100-SXM2-16GB".to_string(),

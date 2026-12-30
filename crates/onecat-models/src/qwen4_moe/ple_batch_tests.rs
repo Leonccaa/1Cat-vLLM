@@ -23,7 +23,11 @@ fn table() -> PleTable {
         multipliers: [1_000_003, 1_000_033, 1_000_037],
         head_offsets: std::array::from_fn(|h| (h as i64) * 32),
         head_vocab_sizes: [32i64; 16],
-        fp8_lut: std::array::from_fn(|i| (i as u16).wrapping_mul(257) ^ 0x3C00),
+        decoder: super::super::ple_prefetch::PleRowDecoder {
+            row_bytes: 128,
+            ggml: None,
+            fp8_lut: std::array::from_fn(|i| (i as u16).wrapping_mul(257) ^ 0x3C00),
+        },
     }
 }
 
@@ -43,8 +47,41 @@ fn rows(t: &PleTable, ids: &[i32], starts: &[usize], held: &[u16], ready: usize)
         &mut offs,
         &mut out,
         false,
-    );
+    )
+    .unwrap();
     out
+}
+
+#[test]
+fn iq4_rows_use_byte_stride_and_decode_in_head_order() {
+    let mut t = table();
+    let dtype = onecat_weights::SourceDtype::IQ4_NL;
+    let row_bytes = dtype.row_bytes(t.row_dim).unwrap();
+    let mut bytes = vec![0x88; t.num_rows * row_bytes];
+    for (r, row) in bytes.chunks_exact_mut(row_bytes).enumerate() {
+        for block in row.chunks_exact_mut(18) {
+            block[..2].copy_from_slice(&onecat_weights::f32_to_f16(r as f32).to_le_bytes());
+        }
+    }
+    let path = std::env::temp_dir().join(format!("onecat_iq4_{}.bin", std::process::id()));
+    std::fs::write(&path, bytes).unwrap();
+    t.mmap = Arc::new(ops_mem::MmapReadOnly::open_random(&path).unwrap());
+    std::fs::remove_file(&path).unwrap();
+    t.decoder.ggml = Some(dtype);
+    t.decoder.row_bytes = row_bytes;
+    t.multipliers = [1, 0, 0];
+    for n in [1, 256] {
+        let out = rows(&t, &vec![31; n], &[0, n], &[], 0);
+        for (h, head) in out.chunks_exact(t.row_dim).enumerate() {
+            let expected = onecat_weights::f32_to_f16(((h % 16) * 32 + 31) as f32);
+            assert!(head.iter().all(|v| *v == expected));
+        }
+    }
+    t.multipliers[0] = i64::MAX;
+    t.head_vocab_sizes[0] = 31;
+    let mut offsets = [0; 16];
+    t.compute_token_row_offs(2, EOS, EOS, &mut offsets);
+    assert_eq!(offsets[0], ((u64::MAX - 1) % 31) as usize * row_bytes);
 }
 
 #[test]

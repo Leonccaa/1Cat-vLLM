@@ -94,6 +94,46 @@ pub fn hc_transition_fp32(desc: &OnecatHcTransitionDesc, stream: OnecatStream) -
     Ok(())
 }
 
+/// Fused scaled-FP16 4-stream unpack -> FP32 `hidden_inout_fp32` + next-block mHC mixes +
+/// delayed-pre collapse RMSNorm -> `collapse_out_fp16` in one pass.
+#[inline]
+pub fn hc_unpack_mixes_collapse_norm_fp16(
+    src_fp16: DevicePtr,
+    src_scales: DevicePtr,
+    desc: &OnecatHcTransitionDesc,
+    stream: OnecatStream,
+) -> Result<()> {
+    check(unsafe {
+        ffi::onecat_hc_unpack_mixes_collapse_norm_fp16(
+            src_fp16.as_ptr(),
+            src_scales.as_typed_ptr::<f32>(),
+            desc,
+            stream,
+        )
+    })?;
+    Ok(())
+}
+
+/// Fused 4-stream FP32 mHC expand + per-row absmax scaled FP16 pack directly into `dst_fp16` and
+/// `dst_scales` without writing back `hidden_fp32`.
+#[inline]
+pub fn hc_expand_pack_fp16_scaled(
+    desc: &OnecatHcCollapseExpandDesc,
+    dst_fp16: DeviceMutPtr,
+    dst_scales: DeviceMutPtr,
+    stream: OnecatStream,
+) -> Result<()> {
+    check(unsafe {
+        ffi::onecat_hc_expand_pack_fp16_scaled(
+            desc,
+            dst_fp16.as_mut_ptr(),
+            dst_scales.as_typed_mut_ptr::<f32>(),
+            stream,
+        )
+    })?;
+    Ok(())
+}
+
 #[inline]
 pub fn comm_ll_ar_mhc_transition_fp32(
     comm: &Comm,

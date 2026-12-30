@@ -97,3 +97,41 @@ fn dcp2_eviction_falls_back_cleanly_when_only_opposite_parity_remains_evictable(
     assert_eq!(pool.free_blocks(), scan_free(&pool));
     pool.radix.assert_invariants();
 }
+
+/// A full pool, one prompt after the other, with and without HiCache: every page keeps its shard, also
+/// when an odd number of pages has left a free block of the other one. Nothing more is evicted for it
+/// than one block a shard.
+#[test]
+fn a_page_keeps_its_dcp_shard_in_a_full_pool_with_hicache() {
+    for hicache in [false, true] {
+        let mut pool = PagedKvPool::new(64, 4, true).with_dcp_size(2);
+        if hicache {
+            pool.enable_hicache(1 << 20, 64);
+        }
+        let (mut pages, mut copies) = (0, 0);
+        for seq in 0..200u64 {
+            let len = 4 * (1 + (seq as usize * 7) % 9);
+            let prompt: Vec<i32> = (0..len as i32).map(|i| seq as i32 * 100 + i).collect();
+            pool.register_sequence(seq, &prompt, true).unwrap();
+            pool.append_slots(seq, len).unwrap();
+            for (page, &block) in pool.block_table(seq).unwrap().iter().enumerate() {
+                assert_eq!(
+                    block as usize % 2,
+                    page % 2,
+                    "HiCache {hicache}, prompt {seq}, page {page}"
+                );
+            }
+            pages += len / 4;
+            copies += std::mem::take(&mut pool.pending_evict_ops).len();
+            pool.commit_prefix_blocks(seq, &prompt);
+            pool.free_sequence(seq);
+        }
+        assert_eq!(pool.free_blocks(), scan_free(&pool));
+        assert!(
+            copies <= pages,
+            "{copies} copies to the host for {pages} pages"
+        );
+        assert_eq!(copies > 0, hicache);
+        pool.radix.assert_invariants();
+    }
+}

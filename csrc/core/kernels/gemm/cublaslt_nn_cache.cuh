@@ -45,21 +45,197 @@ struct LtNnPlan {
   cublasLtMatrixLayout_t lay_b = nullptr;
   cublasLtMatrixLayout_t lay_c = nullptr;
   cublasLtMatmulAlgo_t algo{};
+  size_t req_ws = 0;
   bool has_algo = false;
 };
 
 struct LtNnDevState {
   std::mutex mu;
-  int cc_major = 0;
+  int cc_version = 0;  // major * 10 + minor (e.g. 70=Volta, 75=Turing, 86=Ampere)
+  int sm_count = 0;
   std::unordered_map<LtNnKey, LtNnPlan, LtNnKeyHash> plans;
 };
 
 inline LtNnDevState g_lt_nn_devs[16];
 
-inline LtNnPlan build_lt_nn_plan(cublasLtHandle_t lt, size_t ws_bytes,
-                                 int cc_major, int32_t m_lt, int32_t n_lt,
-                                 int32_t k_lt, int32_t lda, int32_t ldb,
-                                 int32_t ldc) {
+// Zero-overhead deterministic SM70 (Volta) s884gemm (algo_id=21/3) wave-time
+// tile selector. Never performs runtime cudaEventSynchronize micro-timing
+// (zero cold spikes, CUDA Graph capture safe), strictly enforces exact FP32
+// reduction (NONE or COMPUTE_TYPE; never INPLACE on FP16 output), and preserves
+// split_k == 1 (req_ws == 0) whenever ctas_64x64 >= sm_count for concurrent
+// shared_stream safety.
+inline void select_sm70_lt_nn_algo(cublasLtHandle_t lt, void* ws,
+                                   size_t ws_bytes, int sm_count, int32_t m_lt,
+                                   int32_t n_lt, int32_t k_lt, LtNnPlan& plan) {
+  const int64_t sms = (sm_count > 0) ? sm_count : 80;
+
+  auto try_check_tile = [&](int algo_id, uint32_t tile_id, int32_t sk,
+                            cublasLtMatmulAlgo_t& out_algo,
+                            size_t& out_ws) -> bool {
+    cublasLtMatmulAlgo_t cand{};
+    if (cublasLtMatmulAlgoInit(lt, CUBLAS_COMPUTE_32F, CUDA_R_32F, CUDA_R_16F,
+                               CUDA_R_16F, CUDA_R_16F, CUDA_R_16F, algo_id,
+                               &cand) != CUBLAS_STATUS_SUCCESS) {
+      return false;
+    }
+    const uint32_t red_scheme = (sk > 1)
+                                    ? CUBLASLT_REDUCTION_SCHEME_COMPUTE_TYPE
+                                    : CUBLASLT_REDUCTION_SCHEME_NONE;
+    cublasLtMatmulHeuristicResult_t chk{};
+    if (cublasLtMatmulAlgoConfigSetAttribute(
+            &cand, CUBLASLT_ALGO_CONFIG_TILE_ID, &tile_id, sizeof(tile_id)) !=
+            CUBLAS_STATUS_SUCCESS ||
+        cublasLtMatmulAlgoConfigSetAttribute(
+            &cand, CUBLASLT_ALGO_CONFIG_SPLITK_NUM, &sk, sizeof(sk)) !=
+            CUBLAS_STATUS_SUCCESS ||
+        cublasLtMatmulAlgoConfigSetAttribute(
+            &cand, CUBLASLT_ALGO_CONFIG_REDUCTION_SCHEME, &red_scheme,
+            sizeof(red_scheme)) != CUBLAS_STATUS_SUCCESS ||
+        cublasLtMatmulAlgoCheck(lt, plan.op_desc, plan.lay_a, plan.lay_b,
+                                plan.lay_c, plan.lay_c, &cand, &chk) !=
+            CUBLAS_STATUS_SUCCESS ||
+        chk.state != CUBLAS_STATUS_SUCCESS || chk.workspaceSize > ws_bytes ||
+        (chk.workspaceSize > 0 && ws == nullptr)) {
+      return false;
+    }
+    out_algo = cand;
+    out_ws = chk.workspaceSize;
+    return true;
+  };
+
+  // Fast path: whenever 256x128 (tile_id=24) fills >= 1 wave on SM70 with
+  // wave_eff >= 0.75 (e.g. all M=4096 DeepSeek-V4.1 projections), pick
+  // CUTLASS 256x128 split_k=1 (~90-108 TFLOP/s, req_ws == 0).
+  const int64_t ctas_256x128 =
+      ((static_cast<int64_t>(m_lt) + 255) / 256) *
+      ((static_cast<int64_t>(n_lt) + 127) / 128);
+  const int64_t waves_256x128 = (ctas_256x128 + sms - 1) / sms;
+  if (m_lt >= 256 && n_lt >= 256 && ctas_256x128 >= sms &&
+      static_cast<float>(ctas_256x128) >=
+          0.75f * static_cast<float>(waves_256x128 * sms)) {
+    cublasLtMatmulAlgo_t fast_algo{};
+    size_t fast_ws = 0;
+    if (try_check_tile(21, 24u, 1, fast_algo, fast_ws)) {
+      plan.algo = fast_algo;
+      plan.req_ws = fast_ws;
+      plan.has_algo = true;
+      return;
+    }
+  }
+
+  // Tail chunks & partial-wave grids: calibrated Volta occupancy wave-time
+  // model (lower is better). Split-K is ONLY enabled when even 64x64
+  // under-populates the SMs (preserving req_ws == 0 for shared_stream overlap).
+  const int64_t ctas_64x64 =
+      ((static_cast<int64_t>(m_lt) + 63) / 64) *
+      ((static_cast<int64_t>(n_lt) + 63) / 64);
+  const bool allow_splitk =
+      (ctas_64x64 < sms) && (k_lt >= 2048) && (ws != nullptr) && (ws_bytes > 0);
+
+  // Short grids: eight parts of K on 64x64 tiles, beyond the two to four parts
+  // the model below weighs. They pay where the parts leave SMs idle at one CTA
+  // each, and up to two full waves (two CTAs per SM) once a part is long enough
+  // (K >= 5120) to outweigh the shared SM and the sum of the parts; a weight of
+  // a single tile column (m_lt <= 64) was slower there in some shapes. At most
+  // half an SM count of tiles splits here, which keeps the promise above.
+  constexpr int32_t kShortGridParts = 8;
+  const int64_t split_ctas = ctas_64x64 * kShortGridParts;
+  if (k_lt >= 1024 && ws != nullptr &&
+      (split_ctas < sms ||
+       (split_ctas <= 4 * sms && k_lt >= 5120 && m_lt > 64)) &&
+      try_check_tile(21, 15u, kShortGridParts, plan.algo, plan.req_ws)) {
+    plan.has_algo = true;
+    return;
+  }
+
+  struct NnSpec {
+    int algo_id;
+    uint32_t tile_id;
+    int32_t tm;
+    int32_t tn;
+    int32_t occ;
+    float wave_k;
+  };
+  static constexpr NnSpec kSm70Specs[] = {
+      {21, 24u, 256, 128, 1, 2.00f},
+      {21, 23u, 128, 256, 1, 2.15f},
+      {3,  20u, 128, 128, 1, 1.15f},
+      {21, 20u, 128, 128, 1, 1.17f},
+      {3,  18u, 128,  64, 2, 1.24f},
+      {21, 17u,  64, 128, 2, 1.32f},
+      {21, 15u,  64,  64, 2, 0.88f},
+  };
+
+  auto est_cost = [&](const NnSpec& sp, int32_t sk) -> float {
+    const int64_t gm = (static_cast<int64_t>(m_lt) + sp.tm - 1) / sp.tm;
+    const int64_t gn = (static_cast<int64_t>(n_lt) + sp.tn - 1) / sp.tn;
+    const int64_t ctas = gm * gn * sk;
+    const int64_t per_wave = sms * sp.occ;
+    const int64_t waves = (ctas + per_wave - 1) / per_wave;
+    const float last_frac =
+        static_cast<float>(ctas - (waves - 1) * per_wave) /
+        static_cast<float>(per_wave);
+    const float eff_waves =
+        static_cast<float>(waves - 1) + (0.72f + 0.28f * last_frac);
+    const float k_part = static_cast<float>(k_lt) / static_cast<float>(sk);
+    // Single-wave 128x128 (1 CTA/SM) at long K >= 4096 stalls vs 2-CTA/SM 128x64.
+    const float stall =
+        (sp.tile_id == 20u && waves == 1 && k_part >= 4096.0f &&
+         ctas >= (sms * 3) / 4)
+            ? 1.45f
+            : 1.0f;
+    const float sk_mul =
+        (sk <= 1) ? 1.0f : (1.14f + 0.04f * static_cast<float>(sk - 2));
+    return eff_waves * sp.wave_k * k_part * stall * sk_mul;
+  };
+
+  cublasLtMatmulAlgo_t best_algo{};
+  size_t best_ws = 0;
+  float best_cost = 1e30f;
+  bool found = false;
+
+  for (const NnSpec& sp : kSm70Specs) {
+    const int64_t ctas_sk1 =
+        ((static_cast<int64_t>(m_lt) + sp.tm - 1) / sp.tm) *
+        ((static_cast<int64_t>(n_lt) + sp.tn - 1) / sp.tn);
+    const float c1 = est_cost(sp, 1);
+    if (c1 < best_cost) {
+      cublasLtMatmulAlgo_t cand{};
+      size_t cand_ws = 0;
+      if (try_check_tile(sp.algo_id, sp.tile_id, 1, cand, cand_ws)) {
+        best_algo = cand;
+        best_ws = cand_ws;
+        best_cost = c1;
+        found = true;
+      }
+    }
+    if (allow_splitk && sp.algo_id == 21 && ctas_sk1 < sms) {
+      for (int32_t try_sk : {2, 3, 4}) {
+        if ((k_lt / try_sk) < 256) continue;
+        const float ck = est_cost(sp, try_sk);
+        if (ck >= best_cost) continue;
+        cublasLtMatmulAlgo_t cand{};
+        size_t cand_ws = 0;
+        if (try_check_tile(21, sp.tile_id, try_sk, cand, cand_ws)) {
+          best_algo = cand;
+          best_ws = cand_ws;
+          best_cost = ck;
+          found = true;
+        }
+      }
+    }
+  }
+  if (found) {
+    plan.algo = best_algo;
+    plan.req_ws = best_ws;
+    plan.has_algo = true;
+  }
+}
+
+inline LtNnPlan build_lt_nn_plan(cublasLtHandle_t lt, void* ws, size_t ws_bytes,
+                                 int cc_version, int sm_count, int32_t m_lt,
+                                 int32_t n_lt, int32_t k_lt, int32_t lda,
+                                 int32_t ldb, int32_t ldc) {
   LtNnPlan plan{};
   cublasLtMatmulDescCreate(&plan.op_desc, CUBLAS_COMPUTE_32F, CUDA_R_32F);
   const cublasOperation_t op_n = CUBLAS_OP_N;
@@ -77,46 +253,11 @@ inline LtNnPlan build_lt_nn_plan(cublasLtHandle_t lt, size_t ws_bytes,
                              static_cast<uint64_t>(m_lt),
                              static_cast<uint64_t>(n_lt), ldc);
 
-  // On Volta SM70 (cc_major == 7), deterministically construct s884gemm id=21
-  // with splitK=1, red=NONE. On Ampere+ (cc_major >= 8), NEVER force id=21
-  // because id=21 maps to single-stage s1688_128x128_stages_32x1 instead of
-  // 3-stage s16816_256x128_32x3.
-  if (cc_major == 7) {
-    static constexpr int kTilesBig[4] = {24, 20, 18, 17};
-    static constexpr int kTilesMid[4] = {20, 17, 18, 24};
-    static constexpr int kTilesSmall[4] = {18, 17, 20, 24};
-    const int* tile_order =
-        (m_lt >= 256 && n_lt >= 128)
-            ? kTilesBig
-            : ((n_lt >= 128) ? kTilesMid : kTilesSmall);
-    for (int ti = 0; ti < 4; ++ti) {
-      const int tile_id = tile_order[ti];
-      cublasLtMatmulAlgo_t cand{};
-      if (cublasLtMatmulAlgoInit(lt, CUBLAS_COMPUTE_32F, CUDA_R_32F, CUDA_R_16F,
-                                 CUDA_R_16F, CUDA_R_16F, CUDA_R_16F, 21,
-                                 &cand) != CUBLAS_STATUS_SUCCESS) {
-        continue;
-      }
-      const uint32_t tile_u32 = static_cast<uint32_t>(tile_id);
-      const int32_t sk_one = 1;
-      const uint32_t red_none = CUBLASLT_REDUCTION_SCHEME_NONE;
-      cublasLtMatmulAlgoConfigSetAttribute(&cand, CUBLASLT_ALGO_CONFIG_TILE_ID,
-                                           &tile_u32, sizeof(tile_u32));
-      cublasLtMatmulAlgoConfigSetAttribute(
-          &cand, CUBLASLT_ALGO_CONFIG_SPLITK_NUM, &sk_one, sizeof(sk_one));
-      cublasLtMatmulAlgoConfigSetAttribute(
-          &cand, CUBLASLT_ALGO_CONFIG_REDUCTION_SCHEME, &red_none,
-          sizeof(red_none));
-      cublasLtMatmulHeuristicResult_t chk{};
-      if (cublasLtMatmulAlgoCheck(lt, plan.op_desc, plan.lay_a, plan.lay_b,
-                                  plan.lay_c, plan.lay_c, &cand, &chk) ==
-              CUBLAS_STATUS_SUCCESS &&
-          chk.state == CUBLAS_STATUS_SUCCESS && chk.workspaceSize <= ws_bytes) {
-        plan.algo = cand;
-        plan.has_algo = true;
-        break;
-      }
-    }
+  // On Volta SM70 (cc_version == 70), use deterministic wave-aware CUTLASS
+  // s884gemm tile selection (exact FP32 reduction only, zero runtime timing).
+  // On Turing SM75 (s1688) and Ampere+ (s16816), keep native heuristic path.
+  if (cc_version == 70) {
+    select_sm70_lt_nn_algo(lt, ws, ws_bytes, sm_count, m_lt, n_lt, k_lt, plan);
   }
   if (!plan.has_algo) {
     cublasLtMatmulPreference_t pref = nullptr;
@@ -166,7 +307,7 @@ inline LtNnPlan build_lt_nn_plan(cublasLtHandle_t lt, size_t ws_bytes,
         cublasLtMatmulAlgoConfigGetAttribute(
             &heur[i].algo, CUBLASLT_ALGO_CONFIG_SPLITK_NUM, &split_k,
             sizeof(split_k), &sz);
-        if (cc_major == 7) {
+        if (cc_version == 70) {
           if (algo_id == 21 && tile_id == 24 && split_k < best_splitk) {
             best_idx = i;
             best_splitk = split_k;
@@ -175,8 +316,8 @@ inline LtNnPlan build_lt_nn_plan(cublasLtHandle_t lt, size_t ws_bytes,
             alt_splitk = split_k;
           }
         } else {
-          // Ampere+: prefer top-ranked heuristic with split_k == 1 (exact
-          // FP32 accumulation, s16816 multi-stage pipeline).
+          // Turing SM75 & Ampere+: prefer top-ranked heuristic with split_k == 1
+          // (exact FP32 accumulation, native s1688/s16816 pipeline).
           if (split_k == 1) {
             best_idx = i;
             break;
@@ -196,6 +337,7 @@ inline LtNnPlan build_lt_nn_plan(cublasLtHandle_t lt, size_t ws_bytes,
       }
       if (best_idx >= 0) {
         plan.algo = heur[best_idx].algo;
+        plan.req_ws = heur[best_idx].workspaceSize;
         plan.has_algo = true;
       }
     }
@@ -224,47 +366,79 @@ inline OnecatStatus cublaslt_nn_f16_f32acc(
     return ONECAT_ERR_CUDA;
   }
   const size_t ws_bytes =
-      std::min<size_t>(raw_ws_bytes, 32ULL * 1024ULL * 1024ULL);
+      (ws != nullptr)
+          ? std::min<size_t>(raw_ws_bytes, 32ULL * 1024ULL * 1024ULL)
+          : 0u;
 
   auto& st = g_lt_nn_devs[dev & 15];
   LtNnPlan plan{};
+  bool cached = false;
   bool transient = false;
-  int cc_major = 0;
+  int cc_version = 0;
+  int sm_count = 80;
   const LtNnKey key{m_lt, n_lt, k_lt, lda, ldb, ldc};
   {
     std::lock_guard<std::mutex> lk(st.mu);
-    if (st.cc_major == 0) {
-      int maj = 7;
+    if (st.cc_version == 0) {
+      int maj = 7, min = 0;
       if (cudaDeviceGetAttribute(&maj, cudaDevAttrComputeCapabilityMajor,
+                                 dev) == cudaSuccess &&
+          cudaDeviceGetAttribute(&min, cudaDevAttrComputeCapabilityMinor,
                                  dev) == cudaSuccess) {
-        st.cc_major = maj;
+        st.cc_version = maj * 10 + min;
       } else {
-        st.cc_major = 7;
+        st.cc_version = 70;
+      }
+      int sms = 80;
+      if (cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, dev) ==
+              cudaSuccess &&
+          sms > 0) {
+        st.sm_count = sms;
+      } else {
+        st.sm_count = 80;
       }
     }
-    cc_major = st.cc_major;
+    cc_version = st.cc_version;
+    sm_count = st.sm_count;
     auto it = st.plans.find(key);
     if (it != st.plans.end()) {
       plan = it->second;
-    } else if (st.plans.size() < 512u) {
-      plan = build_lt_nn_plan(lt, ws_bytes, cc_major, m_lt, n_lt, k_lt, lda,
-                              ldb, ldc);
-      st.plans.emplace(key, plan);
-    } else {
-      transient = true;
+      cached = true;
     }
   }
-  if (transient) {
-    plan = build_lt_nn_plan(lt, ws_bytes, cc_major, m_lt, n_lt, k_lt, lda, ldb,
-                            ldc);
+  if (!cached) {
+    // Build deterministically outside st.mu (zero GPU sync, zero timing).
+    LtNnPlan built = build_lt_nn_plan(lt, ws, ws_bytes, cc_version, sm_count,
+                                      m_lt, n_lt, k_lt, lda, ldb, ldc);
+    LtNnPlan dup{};
+    {
+      std::lock_guard<std::mutex> lk(st.mu);
+      auto it = st.plans.find(key);
+      if (it != st.plans.end()) {
+        dup = built;
+        plan = it->second;
+      } else if (st.plans.size() < 512u) {
+        st.plans.emplace(key, built);
+        plan = built;
+      } else {
+        plan = built;
+        transient = true;
+      }
+    }
+    if (dup.op_desc != nullptr) {
+      destroy_lt_nn_plan(dup);
+    }
   }
 
+  const bool use_algo =
+      plan.has_algo &&
+      (plan.req_ws == 0 || (ws != nullptr && plan.req_ws <= ws_bytes));
   const float beta = 0.0f;
   cublasStatus_t status = cublasLtMatmul(
       lt, plan.op_desc, &alpha, a_ptr, plan.lay_a, b_ptr, plan.lay_b, &beta,
       c_ptr, plan.lay_c, c_ptr, plan.lay_c,
-      plan.has_algo ? &plan.algo : nullptr, ws, ws_bytes, cu_stream);
-  if (status != CUBLAS_STATUS_SUCCESS && plan.has_algo) {
+      use_algo ? &plan.algo : nullptr, ws, ws_bytes, cu_stream);
+  if (status != CUBLAS_STATUS_SUCCESS && use_algo) {
     status = cublasLtMatmul(lt, plan.op_desc, &alpha, a_ptr, plan.lay_a, b_ptr,
                             plan.lay_b, &beta, c_ptr, plan.lay_c, c_ptr,
                             plan.lay_c, nullptr, ws, ws_bytes, cu_stream);

@@ -28,9 +28,6 @@ use crate::blocks::vision_bridge::{VisionCacheKey, VisionEmbedCache};
 /// Max merged visual tokens per ViT GPU sub-batch (keeps ViT scratch bounded for unlimited images).
 const MAX_VIT_SUBBATCH_MERGED_TOKENS: usize = 4096;
 
-/// VRAM safety reserve for lazy `PixtralWorkspace` growth (256 MiB).
-pub(super) const MISTRAL5_VISION_SCRATCH_RESERVE_BYTES: usize = 256 * 1024 * 1024;
-
 /// Extracts the `merged_h * merged_w` `[IMG]` scatter positions from a Mistral 5 Pixtral
 /// `VisionStepInput` whose `step_token_positions` covers either the full 2D grid
 /// `merged_h * (merged_w + 1)` (with trailing `[IMG_BREAK]`/`[IMG_END]` per row) or a flat
@@ -97,6 +94,21 @@ impl Mistral5VisionState {
             d_scatter_pos: None,
             cap_scatter_pos: 0,
         })
+    }
+
+    /// Allocates the scratch of the largest sub-batch. Called before the KV pool takes what is
+    /// free: grown on demand (about 700 MB a GPU) it ran out of memory under parallel pictures.
+    pub(super) fn preallocate(&mut self, sess: &Session) -> Result<()> {
+        let Some(ref tower) = self.tower else {
+            return Ok(());
+        };
+        let (merged, text_h) = (MAX_VIT_SUBBATCH_MERGED_TOKENS, tower.text_hidden_size);
+        let patches = merged * tower.merge_size * tower.merge_size;
+        self.ws
+            .ensure_capacity(sess, tower, patches, merged, merged)?;
+        self.ensure_scatter_embeds(sess, merged * text_h)?;
+        self.ensure_scatter_pos(sess, merged)?;
+        Ok(())
     }
 
     #[inline]
@@ -235,19 +247,21 @@ impl Mistral5VisionState {
                 miss_indices.push(idx);
             }
         }
-        if !hit_pos.is_empty() {
-            let n_hit = hit_pos.len();
-            let d_emb = self.ensure_scatter_embeds(sess, hit_embeds.len())?;
-            d_emb.copy_from_host_slice(&hit_embeds, stream)?;
+        for (embeds, pos) in hit_embeds
+            .chunks(MAX_VIT_SUBBATCH_MERGED_TOKENS * text_h)
+            .zip(hit_pos.chunks(MAX_VIT_SUBBATCH_MERGED_TOKENS))
+        {
+            let d_emb = self.ensure_scatter_embeds(sess, embeds.len())?;
+            d_emb.copy_from_host_slice(embeds, stream)?;
             let emb_ptr = DevicePtr::from_buf(d_emb);
-            let d_pos = self.ensure_scatter_pos(sess, n_hit)?;
-            d_pos.copy_from_host_slice(&hit_pos, stream)?;
+            let d_pos = self.ensure_scatter_pos(sess, pos.len())?;
+            d_pos.copy_from_host_slice(pos, stream)?;
             let pos_ptr = DevicePtr::from_buf(d_pos);
             ops_vision::scatter_embed_fp16(
                 emb_ptr,
                 pos_ptr,
                 d_hidden,
-                n_hit as i32,
+                pos.len() as i32,
                 num_tokens,
                 text_h as i32,
                 stream,

@@ -551,7 +551,6 @@ impl ModelRunner for Gemma4Rank {
         step: &StepInput,
         stream: OnecatStream,
     ) -> Result<Option<Vec<f32>>> {
-        self.prepare_step(sess, step, stream)?;
         let dims = step.forward_dims();
         self.forward_backbone_tokens(
             sess,
@@ -587,6 +586,7 @@ impl ModelRunner for Gemma4Rank {
         }
         let step =
             build_dummy_embed_step(token_ids, self.bufs.dummy_kv_block, self.bufs.block_size, 0)?;
+        self.prepare_step(sess, &step, stream)?;
         let Some(hidden) = self.embed_step(sess, comm, &step, stream)? else {
             return Ok(None);
         };
@@ -604,6 +604,13 @@ impl ModelRunner for Gemma4Rank {
 
     fn has_vision_tower(&self) -> bool {
         self.vision_bridge.is_some() || self.unified_vision.is_some()
+    }
+
+    fn vision_workspace_retained_bytes(&self) -> usize {
+        self.vision_bridge.as_ref().map_or(
+            0,
+            crate::blocks::vision_bridge::VisionBridge::workspace_retained_bytes,
+        )
     }
 
     fn warmup_comm(

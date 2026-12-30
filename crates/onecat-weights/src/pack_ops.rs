@@ -362,7 +362,8 @@ pub fn infer_fp8_block_size(dim: usize, s_dim: usize) -> usize {
 }
 
 /// Dequantizes a block-scaled FP8 E4M3FN matrix `[rows, cols]` with FP32 `scale_inv` `[s_rows, s_cols]`
-/// into contiguous FP16 bytes (used for tiny GDN `in_proj_ba` projections on FP8 checkpoints).
+/// (little-endian bytes) into contiguous FP16 bytes (used for tiny GDN `in_proj_ba` projections on
+/// FP8 checkpoints).
 pub fn dequant_fp8_block_to_fp16(
     weight_fp8: &[u8],
     scale_inv_f32: &[u8],
@@ -371,29 +372,45 @@ pub fn dequant_fp8_block_to_fp16(
     s_rows: usize,
     s_cols: usize,
 ) -> Result<Vec<u8>> {
+    if scale_inv_f32.len() != s_rows * s_cols * 4 {
+        bail!("FP8 block dequant size mismatch");
+    }
+    let scales: Vec<f32> = scale_inv_f32
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .map(|c| f32::from_le_bytes(*c))
+        .collect();
+    dequant_fp8_block_f32_to_fp16(weight_fp8, &scales, rows, cols, s_rows, s_cols)
+}
+
+/// The one FP8-block to FP16 dequantization: `f16(f32(code) * scale)` with the product in FP32 and
+/// one round-to-nearest-even to FP16. The block edges follow from the scale grid
+/// (`infer_fp8_block_size`); a partial tail block uses the last scale.
+pub fn dequant_fp8_block_f32_to_fp16(
+    weight_fp8: &[u8],
+    scale_inv: &[f32],
+    rows: usize,
+    cols: usize,
+    s_rows: usize,
+    s_cols: usize,
+) -> Result<Vec<u8>> {
     if s_rows == 0 || s_cols == 0 {
         bail!("FP8 block dequant requires nonzero scale dimensions");
     }
-    if weight_fp8.len() != rows * cols || scale_inv_f32.len() != s_rows * s_cols * 4 {
+    if weight_fp8.len() != rows * cols || scale_inv.len() != s_rows * s_cols {
         bail!("FP8 block dequant size mismatch");
     }
     let bn = infer_fp8_block_size(rows, s_rows);
     let bk = infer_fp8_block_size(cols, s_cols);
-    let mut out = vec![0u8; rows * cols * 2];
+    let mut out = Vec::with_capacity(rows * cols * 2);
     for r in 0..rows {
-        let sr = (r / bn).min(s_rows - 1);
-        for c in 0..cols {
-            let sc_col = (c / bk).min(s_cols - 1);
-            let s_off = (sr * s_cols + sc_col) * 4;
-            let scale = f32::from_le_bytes([
-                scale_inv_f32[s_off],
-                scale_inv_f32[s_off + 1],
-                scale_inv_f32[s_off + 2],
-                scale_inv_f32[s_off + 3],
-            ]);
-            let w = fp8_e4m3_to_f32(weight_fp8[r * cols + c]) * scale;
-            let o_off = (r * cols + c) * 2;
-            out[o_off..o_off + 2].copy_from_slice(&f32_to_f16(w).to_le_bytes());
+        let scale_row = &scale_inv[(r / bn).min(s_rows - 1) * s_cols..][..s_cols];
+        for (block, row_block) in weight_fp8[r * cols..][..cols].chunks(bk).enumerate() {
+            let scale = scale_row[block.min(s_cols - 1)];
+            for &code in row_block {
+                out.extend_from_slice(&f32_to_f16(fp8_e4m3_to_f32(code) * scale).to_le_bytes());
+            }
         }
     }
     Ok(out)
