@@ -9,9 +9,8 @@ use std::thread::{self, JoinHandle};
 use std::time::Instant;
 
 use anyhow::{Context, Result, bail};
-use onecat_models::deepseek_v41::{
-    DSPARK_VERIFY_K, DsparkDraftTicket, PP_RING_SLOTS, PdStageKvView,
-};
+use onecat_models::deepseek_v41::{DSPARK_VERIFY_K, PdStageKvView};
+use onecat_models::{DraftTicket, PP_RING_SLOTS};
 use onecat_ops::{
     Comm, DeviceBuffer, DeviceMutPtr, Event, ONECAT_NCCL_ID_BYTES, PinnedBuf, Session, Stream,
     stream_sync,
@@ -137,12 +136,12 @@ pub(super) enum StageRankReply {
         accepted_counts: Vec<i32>,
         accepted_tokens: Vec<i32>,
         logprobs: Vec<Option<TokenLogprobInfo>>,
-        ticket: DsparkDraftTicket,
+        ticket: DraftTicket,
     },
     PendingVerifyDsparkGreedy {
         verify_k: usize,
         input_token_ids: Vec<i32>,
-        ticket: DsparkDraftTicket,
+        ticket: DraftTicket,
     },
 }
 

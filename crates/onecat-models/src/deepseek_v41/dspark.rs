@@ -24,7 +24,7 @@ use super::types::{
     DSPARK_BLOCK_SIZE, DSPARK_MAX_DRAFT_BATCH, DSPARK_META_OFF_ANCHORS,
     DSPARK_META_OFF_MARKOV_PREV, DSPARK_META_OFF_POSITIONS, DSPARK_META_OFF_SLOTS,
     DSPARK_META_OFF_TOKENS, DSPARK_NOISE_TOKEN_ID, DSPARK_NUM_EXPERTS, DSPARK_RING_LEN,
-    DSPARK_TOP_K, DSPARK_VERIFY_K, DSV41_RMS_EPS, DsparkDraftTicket, linear_forward_fast,
+    DSPARK_TOP_K, DSPARK_VERIFY_K, DSV41_RMS_EPS, DraftTicket, linear_forward_fast,
 };
 
 impl DeepseekV41Rank {
@@ -447,7 +447,7 @@ impl DeepseekV41Rank {
         vtoks_external: Option<&DeviceBuffer>,
         vtoks_len: usize,
         stream: OnecatStream,
-    ) -> Result<Option<DsparkDraftTicket>> {
+    ) -> Result<Option<DraftTicket>> {
         if self.rank == 0 && self.dspark_ref()?.has_prev_draft_d2h {
             ops_mem::stream_wait_event(stream, &self.dspark_ref()?.ev_prev_draft_d2h)?;
         }
@@ -483,7 +483,7 @@ impl DeepseekV41Rank {
                 dspark.ev_prev_draft_d2h.record(copy_stream)?;
             }
             dspark.has_prev_draft_d2h = true;
-            Ok(Some(DsparkDraftTicket {
+            Ok(Some(DraftTicket {
                 slot,
                 actual_b,
                 eff_steps,
@@ -510,7 +510,7 @@ impl DeepseekV41Rank {
         draft_steps: usize,
         staged_ctx_count: usize,
         stream: OnecatStream,
-    ) -> Result<Option<DsparkDraftTicket>> {
+    ) -> Result<Option<DraftTicket>> {
         if actual_b == 0 || self.dspark.is_none() {
             return Ok(None);
         }
@@ -587,7 +587,7 @@ impl DeepseekV41Rank {
         draft_steps: usize,
         stream: OnecatStream,
         ev_meta_done: Option<&Event>,
-    ) -> Result<Option<DsparkDraftTicket>> {
+    ) -> Result<Option<DraftTicket>> {
         let actual_b = anchor_tokens.len();
         if actual_b == 0 || self.dspark.is_none() {
             return Ok(None);

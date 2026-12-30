@@ -23,8 +23,8 @@ use onecat_ops::{Comm, DeviceBuffer, DeviceMutPtr, DevicePtr, Event, PinnedBuf, 
 use onecat_plan::{AccelerationProfile, GlmLoopConfig};
 use onecat_weights::WeightArena;
 
+use crate::PP_RING_SLOTS;
 use crate::blocks::{SharedDFlash2Engine, StepDeviceStaging, UnifiedLmHead, VocabParallelEmbed};
-use crate::deepseek_v41::PP_RING_SLOTS;
 
 pub use types::{GLM_LOOP_PASS_B_GRAPH_BIT, GlmLoopPass, GlmPipelineConfig};
 

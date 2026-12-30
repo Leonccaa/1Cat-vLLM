@@ -10,12 +10,13 @@ use onecat_plan::{KvCodecKind, ModelConfig, SM70ExecutionPlan};
 use onecat_weights::WeightArena;
 use tracing::{info, warn};
 
+use crate::PP_ASYNC_MAX_TOKENS;
 use crate::blocks::{
     DEFAULT_DEFERRED_RUNTIME_BYTES, DFlash2DraftHeadMode, DFlash2HostConfig, PostKvDeferredReserve,
     SharedDFlash2Engine, StepDeviceStaging, StepStagingConfig, VocabParallelEmbed,
     default_graph_headroom_bytes, detect_dflash2_meta, query_live_kv_budget,
 };
-use crate::deepseek_v41::{DSPARK_VERIFY_K, PP_ASYNC_MAX_TOKENS};
+use crate::deepseek_v41::DSPARK_VERIFY_K;
 
 use super::GlmLoopRank;
 use super::types::{

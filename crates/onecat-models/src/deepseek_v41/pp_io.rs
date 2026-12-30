@@ -1,24 +1,19 @@
 // SPDX-License-Identifier: LicenseRef-MITNC-1.0
 // Copyright (c) 2025-2026 1CatAI and contributors
-// 1Cat-vLLM 2.0.0 — DeepSeek-V4.1 PP4 stage topology queries, IB NCCL send/recv, and payload pack/unpack.
+// 1Cat-vLLM 2.0.0 — DeepSeek-V4.1 PP stage topology queries and handover payload pack/unpack.
 
 use anyhow::{Result, bail};
-use onecat_ops::comm as ops_comm;
 use onecat_ops::mem as ops_mem;
 use onecat_ops::mhc as ops_mhc;
 use onecat_ops::mla as ops_mla;
 use onecat_ops::tensor as ops_tensor;
 use onecat_ops::{
-    Comm, DeviceMutPtr, DevicePtr, OnecatHcCollapseExpandDesc, OnecatHcTransitionDesc,
+    DeviceMutPtr, DevicePtr, OnecatHcCollapseExpandDesc, OnecatHcTransitionDesc,
     OnecatPagedLatentInt8WriteDesc, OnecatStream,
 };
 
-use crate::blocks::require_comm;
-
 use super::DeepseekV41Rank;
-use super::types::{
-    DSV41_CAND_TOPK_BLOCKS, DSV41_HC_EPS, DSV41_HC_SINKHORN_ITERS, DSV41_RMS_EPS, PP_RING_SLOTS,
-};
+use super::types::{DSV41_CAND_TOPK_BLOCKS, DSV41_HC_EPS, DSV41_HC_SINKHORN_ITERS, DSV41_RMS_EPS};
 
 /// Fail-closed stage boundary validation so a mis-packed or mis-rebalanced PP stage fails
 /// immediately with an actionable message instead of producing a corrupted PP ring topology.
@@ -74,30 +69,6 @@ impl DeepseekV41Rank {
             bytes += (DSV41_CAND_TOPK_BLOCKS as usize) * 4;
         }
         bytes
-    }
-
-    /// Attaches separate inter-stage recv/send NCCL communicators (rank 0 only) for full-duplex
-    /// multi-node PP4 x TP4 handoff on dedicated `pp_recv_stream` and `pp_send_stream`.
-    pub fn attach_pp_comms(
-        &mut self,
-        pp_recv_comm: Option<Comm>,
-        pp_send_comm: Option<Comm>,
-        pp_recv_peer: i32,
-        pp_send_peer: i32,
-        pp_stage: usize,
-        pp_size: usize,
-    ) {
-        self.pp_recv_comm = pp_recv_comm;
-        self.pp_send_comm = pp_send_comm;
-        self.pp_recv_peer = pp_recv_peer;
-        self.pp_send_peer = pp_send_peer;
-        self.pp_stage = pp_stage;
-        self.pp_size = pp_size.max(1);
-    }
-
-    /// Enables external PP send/recv control so local stage forward can be captured in CUDA Graphs.
-    pub fn set_pp_external_io(&mut self, enabled: bool) {
-        self.pp_external_io = enabled;
     }
 
     #[inline]
@@ -165,165 +136,6 @@ impl DeepseekV41Rank {
             )
     }
 
-    /// Returns rank-0 double-buffered `[2]` async IB recv ring pointers, full `d_pp_recv` pointer,
-    /// and per-slot async capacity in bytes for a dedicated non-blocking IB receiver thread.
-    #[inline]
-    pub fn pp_recv_ring_ptrs(&self) -> ([DeviceMutPtr; PP_RING_SLOTS], DeviceMutPtr, usize) {
-        let slot_bytes = self.d_pp_recv_ring[0]
-            .len()
-            .min(self.d_pp_recv_ring[1].len());
-        (
-            [
-                DeviceMutPtr::from_buf(&self.d_pp_recv_ring[0]),
-                DeviceMutPtr::from_buf(&self.d_pp_recv_ring[1]),
-            ],
-            DeviceMutPtr::from_buf(&self.d_pp_recv),
-            slot_bytes,
-        )
-    }
-
-    /// Copies received activations from rank-0 async ring slot `slot & 1` into the fixed
-    /// CUDA-Graph ingress buffer `d_pp_recv` on `stream` (~0.5-2 us HBM D2D).
-    pub fn pp_stage_recv_slot_to_graph(
-        &self,
-        slot: usize,
-        num_tokens: i32,
-        stream: OnecatStream,
-    ) -> Result<()> {
-        if self.is_first_stage() || self.pp_size <= 1 || num_tokens <= 0 || self.rank != 0 {
-            return Ok(());
-        }
-        let nbytes = self.pp_recv_nbytes(num_tokens);
-        let ring_buf = &self.d_pp_recv_ring[slot & 1];
-        if nbytes == 0 || nbytes > ring_buf.len() || nbytes > self.d_pp_recv.len() {
-            return Ok(());
-        }
-        ops_mem::memcpy_d2d_async(
-            DeviceMutPtr::from_buf(&self.d_pp_recv),
-            DevicePtr::from_buf(ring_buf),
-            nbytes,
-            stream,
-        )
-    }
-
-    /// Copies egress activations from the fixed CUDA-Graph output buffer `d_pp_send` into
-    /// rank-0 double-buffered async send ring slot `slot & 1` on `stream` (~0.5-2 us HBM D2D)
-    /// so `compute_stream` can immediately start the next micro-batch without stalling on IB send.
-    pub fn pp_stage_graph_to_send_slot(
-        &self,
-        slot: usize,
-        num_tokens: i32,
-        stream: OnecatStream,
-    ) -> Result<bool> {
-        if self.is_last_stage() || self.pp_size <= 1 || num_tokens <= 0 || self.rank != 0 {
-            return Ok(false);
-        }
-        let nbytes = self.pp_send_nbytes(num_tokens);
-        let ring_buf = &self.d_pp_send_ring[slot & 1];
-        if nbytes == 0 || nbytes > ring_buf.len() || nbytes > self.d_pp_send.len() {
-            return Ok(false);
-        }
-        ops_mem::memcpy_d2d_async(
-            DeviceMutPtr::from_buf(ring_buf),
-            DevicePtr::from_buf(&self.d_pp_send),
-            nbytes,
-            stream,
-        )?;
-        Ok(true)
-    }
-
-    /// Receives upstream stage activations on rank 0 over 56G FDR IB NCCL into `d_pp_recv`.
-    pub fn pp_recv_ib_rank0(&mut self, num_tokens: i32, stream: OnecatStream) -> Result<()> {
-        if self.is_first_stage() || self.pp_size <= 1 || num_tokens <= 0 || self.rank != 0 {
-            return Ok(());
-        }
-        let nbytes = self.pp_recv_nbytes(num_tokens);
-        let pp_comm = self.pp_recv_comm.as_ref().ok_or_else(|| {
-            anyhow::anyhow!("PP stage {} rank 0 missing pp_recv_comm", self.pp_stage)
-        })?;
-        ops_comm::recv(
-            pp_comm,
-            DeviceMutPtr::from_buf(&self.d_pp_recv),
-            nbytes,
-            self.pp_recv_peer,
-            stream,
-        )
-    }
-
-    /// Broadcasts the already-received `d_pp_recv` buffer from rank 0 across local TP4 NVLink P2P.
-    pub fn pp_broadcast_recv_tp(
-        &mut self,
-        tp_comm: Option<&Comm>,
-        num_tokens: i32,
-        stream: OnecatStream,
-    ) -> Result<()> {
-        if self.is_first_stage() || self.pp_size <= 1 || num_tokens <= 0 || self.tp_size <= 1 {
-            return Ok(());
-        }
-        let nbytes = self.pp_recv_nbytes(num_tokens);
-        let tp_comm = require_comm(tp_comm, "PP broadcast_recv_tp")?;
-        ops_comm::broadcast(
-            tp_comm,
-            DeviceMutPtr::from_buf(&self.d_pp_recv),
-            nbytes,
-            0,
-            stream,
-        )
-    }
-
-    /// Convenience combined IB recv (rank 0) + NVLink P2P broadcast (all local TP ranks).
-    pub fn pp_recv_before_forward(
-        &mut self,
-        tp_comm: Option<&Comm>,
-        num_tokens: i32,
-        stream: OnecatStream,
-    ) -> Result<()> {
-        self.pp_recv_ib_rank0(num_tokens, stream)?;
-        self.pp_broadcast_recv_tp(tp_comm, num_tokens, stream)
-    }
-
-    /// Sends this stage's double-buffered async slot `d_pp_send_ring[slot & 1]` from rank 0
-    /// over 56G FDR IB NCCL on `pp_send_stream`.
-    pub fn pp_send_ib_rank0_slot(
-        &self,
-        slot: usize,
-        num_tokens: i32,
-        stream: OnecatStream,
-    ) -> Result<()> {
-        if self.is_last_stage() || self.pp_size <= 1 || num_tokens <= 0 || self.rank != 0 {
-            return Ok(());
-        }
-        let nbytes = self.pp_send_nbytes(num_tokens);
-        let pp_comm = self.pp_send_comm.as_ref().ok_or_else(|| {
-            anyhow::anyhow!("PP stage {} rank 0 missing pp_send_comm", self.pp_stage)
-        })?;
-        ops_comm::send(
-            pp_comm,
-            DevicePtr::from_buf(&self.d_pp_send_ring[slot & 1]),
-            nbytes,
-            self.pp_send_peer,
-            stream,
-        )
-    }
-
-    /// Sends this stage's packed activations from rank 0 to `pp_stage + 1` over 56G FDR IB NCCL.
-    pub fn pp_send_after_forward(&mut self, num_tokens: i32, stream: OnecatStream) -> Result<()> {
-        if self.is_last_stage() || self.pp_size <= 1 || num_tokens <= 0 || self.rank != 0 {
-            return Ok(());
-        }
-        let nbytes = self.pp_send_nbytes(num_tokens);
-        let pp_comm = self.pp_send_comm.as_ref().ok_or_else(|| {
-            anyhow::anyhow!("PP stage {} rank 0 missing pp_send_comm", self.pp_stage)
-        })?;
-        ops_comm::send(
-            pp_comm,
-            DevicePtr::from_buf(&self.d_pp_send),
-            nbytes,
-            self.pp_send_peer,
-            stream,
-        )
-    }
-
     /// Unpacks upstream PP boundary payload (`hidden_fp32`, `pre_a`, optional mirrored KV & topk).
     /// When `allow_fuse_layer0_attn` holds on prefill (`M >= 64`, `H == 5120`, `hc == 4`), fuses
     /// unpack + Layer 0 pre-attn mHC mixes + delayed-pre collapse RMSNorm into one pass and returns
@@ -331,7 +143,6 @@ impl DeepseekV41Rank {
     #[allow(clippy::too_many_arguments)]
     pub(super) fn unpack_pp_ingress(
         &mut self,
-        comm: Option<&Comm>,
         num_tokens: i32,
         max_blocks_per_seq: i32,
         hidden_fp32_bytes: usize,
@@ -339,9 +150,6 @@ impl DeepseekV41Rank {
         allow_fuse_layer0_attn: bool,
         stream: OnecatStream,
     ) -> Result<bool> {
-        if !self.pp_external_io && self.pp_size > 1 {
-            self.pp_recv_before_forward(comm, num_tokens, stream)?;
-        }
         let mut attn_mhc_precomputed = false;
         if !self.d_pp_recv.is_empty() {
             let mut off = 0usize;
@@ -579,7 +387,7 @@ impl DeepseekV41Rank {
         Ok(false)
     }
 
-    /// Packs this stage's egress payload into `d_pp_send` (rank 0) and sends if internal I/O.
+    /// Packs this stage's egress payload into `d_pp_send` (rank 0); the engine sends it.
     pub(super) fn pack_pp_egress(
         &mut self,
         num_tokens: i32,
@@ -648,9 +456,6 @@ impl DeepseekV41Rank {
                     stream,
                 )?;
             }
-        }
-        if !self.pp_external_io && self.pp_size > 1 {
-            self.pp_send_after_forward(num_tokens, stream)?;
         }
         Ok(())
     }

@@ -10,8 +10,9 @@ use std::time::Instant;
 use anyhow::Result;
 use onecat_models::deepseek_v41::{DSPARK_BLOCK_SIZE, DSPARK_VERIFY_K};
 use onecat_models::{
-    DeepseekV41Rank, GraphCaptureDims, LOOPED_PP_PASS_B_GRAPH_BIT, LoopedExecEnv, LoopedPpConfig,
-    LoopedPpPass, LoopedPpStage, MTP_DRAFT_GRAPH_BASE, init_looped_pp_stage, spec_graph_key,
+    GraphCaptureDims, LOOPED_PP_PASS_B_GRAPH_BIT, LoopedExecEnv, LoopedPpConfig, LoopedPpPass,
+    LoopedPpStage, MTP_DRAFT_GRAPH_BASE, init_looped_pp_stage, spec_graph_key,
+    visit_pipeline_stage,
 };
 use onecat_ops::mem as ops_mem;
 use onecat_ops::{Comm, DevicePtr, GraphCache, OnecatStream, Session, stream_sync};
@@ -26,18 +27,18 @@ use super::adaptive_verify::{verify_capture_shapes, verify_graph_key};
 use super::ib_gate::PpIbSendGateShared;
 use super::ib_ring::PpIbRecvShared;
 use super::looped_pp_async::LoopedRecvPlanBus;
-use super::stage_step::execute_pp_rank_step;
+use super::stage_dispatch::{InitTraitStage, TraitStageStep};
 use super::stage_step_spec::{
     preinit_sparse_state_tls, record_output_tokens_tls, run_standard_sample,
 };
 use super::stage_worker::{
     PinnedI32Buf, StageAsyncState, StageRankInit, StageRankReply, StageSamplerBufs,
 };
-use super::stage_worker_init::{reset_graph_abort, stage_rank_init};
+use super::stage_worker_init::reset_graph_abort;
 use super::wire::{PpStepWire, PpWireFrame, StageStepReply};
 
 pub(super) enum PpStageRunner {
-    DeepseekV41(Box<DeepseekV41Rank>),
+    Stage(Box<dyn TraitStageStep>),
     LoopedPp(Box<dyn LoopedPpStage>),
 }
 
@@ -80,21 +81,24 @@ pub(super) fn init_pp_stage_runner(
         )
         .map(|(r, gc, sb, rep)| (PpStageRunner::LoopedPp(r), gc, sb, None, rep))
     } else {
-        stage_rank_init(
-            rank,
-            world_size,
-            sess,
-            tp_comm,
-            dcp_comm,
-            pp_send_comm,
-            config,
-            dspark_dir,
+        visit_pipeline_stage(
             model_cfg,
-            plan,
-            tp_barrier,
-            graph_abort,
-        )
-        .map(|(r, gc, sb, slab, rep)| (PpStageRunner::DeepseekV41(Box::new(r)), gc, sb, slab, rep))
+            InitTraitStage {
+                rank,
+                world_size,
+                sess,
+                tp_comm,
+                dcp_comm,
+                pp_send_comm,
+                config,
+                dspark_dir,
+                model_cfg,
+                plan,
+                tp_barrier,
+                graph_abort,
+            },
+        )?
+        .map(|(r, gc, sb, slab, rep)| (PpStageRunner::Stage(r), gc, sb, slab, rep))
     }
 }
 
@@ -125,12 +129,11 @@ pub(super) fn execute_pp_stage_runner_step(
     raw_loop_stream: Option<OnecatStream>,
 ) -> Result<StageRankReply> {
     match runner {
-        PpStageRunner::DeepseekV41(r) => execute_pp_rank_step(
+        PpStageRunner::Stage(r) => r.execute_step(
             rank,
             world_size,
             sess,
             tp_comm,
-            r,
             graph_cache,
             sb,
             state_slab,

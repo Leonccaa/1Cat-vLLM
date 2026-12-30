@@ -6,7 +6,7 @@ use std::sync::Barrier;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use anyhow::{Result, bail};
-use onecat_models::{DeepseekV41Rank, ModelRunner, StepInput};
+use onecat_models::{PipelineStage, StepInput};
 use onecat_ops::{OnecatStream, Session, stream_sync};
 
 /// Runs a potentially driver-synchronizing operation (e.g. vision ViT `cudaMalloc`/`cudaFree`
@@ -48,7 +48,7 @@ pub(super) fn prepare_pp_step_maybe_vision_lockstep(
     rank: usize,
     world_size: usize,
     sess: &Session,
-    runner: &mut DeepseekV41Rank,
+    runner: &mut impl PipelineStage,
     input: &StepInput,
     tp_barrier: &Barrier,
     lockstep_failed_gen: &AtomicU64,

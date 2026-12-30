@@ -4,14 +4,15 @@
 
 use std::ffi::c_void;
 
-use anyhow::{Result, bail};
+use anyhow::Result;
 use onecat_ops::{Comm, DeviceBuffer, DeviceMutPtr, GraphCache, OnecatStream, Session};
 use onecat_plan::{ModelConfig, ModelFamily, SM70ExecutionPlan};
 use onecat_weights::WeightArena;
 
-use crate::deepseek_v41::{DsparkDraftTicket, PP_RING_SLOTS};
+use crate::deepseek_v41::DraftTicket;
 use crate::glm_loop::{GLM_LOOP_PASS_B_GRAPH_BIT, GlmLoopPass, GlmLoopRank, GlmPipelineConfig};
-use crate::{GraphCaptureDims, ModelRunner, StepInput};
+use crate::pipeline_stage::unserved_family;
+use crate::{GraphCaptureDims, ModelRunner, PP_RING_SLOTS, StepInput};
 
 /// Graph-key bit distinguishing Pass B (Cycle 1 / Coda) from Pass A on looped middle stages.
 pub const LOOPED_PP_PASS_B_GRAPH_BIT: u64 = GLM_LOOP_PASS_B_GRAPH_BIT;
@@ -151,7 +152,7 @@ pub trait LoopedPpStage: ModelRunner + Send {
         env: LoopedExecEnv<'_>,
         graph_cache: &GraphCache,
         commit: &LoopedSpecVerifyCommit<'_>,
-    ) -> Result<Option<DsparkDraftTicket>>;
+    ) -> Result<Option<DraftTicket>>;
 }
 
 impl LoopedPpStage for GlmLoopRank {
@@ -334,7 +335,7 @@ impl LoopedPpStage for GlmLoopRank {
         env: LoopedExecEnv<'_>,
         graph_cache: &GraphCache,
         commit: &LoopedSpecVerifyCommit<'_>,
-    ) -> Result<Option<DsparkDraftTicket>> {
+    ) -> Result<Option<DraftTicket>> {
         self.dflash2_commit_ctx_and_enqueue_draft(
             env.sess,
             env.tp_comm,
@@ -368,6 +369,6 @@ pub fn init_looped_pp_stage(
             }
             Ok(Box::new(runner))
         }
-        other => bail!("looped PP stage is not supported for model family {other:?}"),
+        other => Err(unserved_family(other)),
     }
 }

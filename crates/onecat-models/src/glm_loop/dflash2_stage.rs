@@ -254,7 +254,7 @@ impl GlmLoopRank {
         draft_k: usize,
         ctx_proj_ready: bool,
         stream: OnecatStream,
-    ) -> Result<Option<crate::deepseek_v41::DsparkDraftTicket>> {
+    ) -> Result<Option<crate::deepseek_v41::DraftTicket>> {
         let Some(df_max_steps) = self.dflash2.as_ref().map(|d| d.max_steps()) else {
             return Ok(None);
         };
@@ -309,7 +309,7 @@ impl GlmLoopRank {
         let Some(ref mut df) = self.dflash2 else {
             return Ok(None);
         };
-        let ticket = crate::deepseek_v41::DsparkDraftTicket::enqueue_draft_d2h(
+        let ticket = crate::deepseek_v41::DraftTicket::enqueue_draft_d2h(
             &df.draft_d2h_ring,
             &df.d_draft_out_ids,
             &df.ev_draft_compute,

@@ -2,7 +2,8 @@
 // Copyright (c) 2025-2026 1CatAI and contributors
 // 1Cat-vLLM 2.0.0 — DeepSeek-V4.1 #1690 Batch-Adaptive Verify Widths & Multi-Block Staging Ring.
 
-use onecat_models::deepseek_v41::{DSPARK_BLOCK_SIZE, DSPARK_VERIFY_K, PP_ASYNC_MAX_TOKENS};
+use onecat_models::PP_ASYNC_MAX_TOKENS;
+use onecat_models::deepseek_v41::{DSPARK_BLOCK_SIZE, DSPARK_VERIFY_K};
 
 use super::wire::{
     PpWireFrame, STEP_MODE_BASE_MASK, STEP_MODE_VERIFY6_DSPARK, VERIFY_GRAPH_KEY_BASE,

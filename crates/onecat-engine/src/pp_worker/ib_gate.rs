@@ -15,7 +15,7 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail};
-use onecat_models::deepseek_v41::PP_RING_SLOTS;
+use onecat_models::PP_RING_SLOTS;
 use onecat_ops::host::set_tcp_busy_poll;
 use onecat_ops::{Event, OnecatStream, Session};
 

@@ -8,9 +8,9 @@ use onecat_ops::mem as ops_mem;
 use onecat_ops::mla as ops_mla;
 use onecat_ops::{Comm, DeviceBuffer, DeviceMutPtr, DevicePtr, OnecatStream, Session, stream_sync};
 
+use crate::PP_RING_SLOTS;
 use crate::StepInput;
 use crate::blocks::{DcpBlockPool, DcpBlockRegion, DcpCopyStaging, copy_dcp_blocks, require_comm};
-use crate::deepseek_v41::PP_RING_SLOTS;
 
 use super::GlmLoopRank;
 use super::types::{

@@ -7,7 +7,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Barrier, Mutex};
 
 use anyhow::{Result, bail};
-use onecat_models::deepseek_v41::{DSPARK_VERIFY_K, PP_RING_SLOTS};
+use onecat_models::PP_RING_SLOTS;
+use onecat_models::deepseek_v41::DSPARK_VERIFY_K;
 use onecat_models::{LoopedAltIoShape, LoopedExecEnv, LoopedPpStage, StepInput};
 use onecat_ops::{Comm, Event, GraphCache, OnecatStream, Session, stream_sync, stream_wait_event};
 

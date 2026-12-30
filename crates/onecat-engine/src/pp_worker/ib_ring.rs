@@ -6,7 +6,7 @@ use std::sync::{Arc, Condvar, Mutex, mpsc as std_mpsc};
 use std::thread::{self, JoinHandle};
 
 use anyhow::{Context, Result, bail};
-use onecat_models::deepseek_v41::PP_RING_SLOTS;
+use onecat_models::PP_RING_SLOTS;
 use onecat_ops::comm as ops_comm;
 use onecat_ops::{
     Comm, DeviceMutPtr, Event, ONECAT_NCCL_ID_BYTES, OnecatStream, Session, Stream, stream_sync,

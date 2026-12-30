@@ -2,53 +2,13 @@
 // Copyright (c) 2025-2026 1CatAI and contributors
 // 1Cat-vLLM 2.0.0 — PP Stage Rank Step Execution (Full-Duplex IB Ring, CUDA Graph & Zero-Sync Stage 3).
 
+use std::sync::Barrier;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Barrier, OnceLock};
 use std::time::Instant;
 
 use anyhow::{Result, bail};
-use onecat_models::deepseek_v41::DSPARK_VERIFY_K;
-use onecat_models::{DeepseekV41Rank, ModelRunner};
-use onecat_ops::{
-    Comm, DeviceBuffer, Event, GraphCache, OnecatStream, Session, stream_sync, stream_wait_event,
-};
-use tracing::info;
-
-#[inline]
-fn pp_profile_enabled() -> bool {
-    static ENABLED: OnceLock<bool> = OnceLock::new();
-    *ENABLED.get_or_init(|| {
-        std::env::var("ONECAT_PP_PROFILE").is_ok_and(|v| v == "1" || v.eq_ignore_ascii_case("true"))
-    })
-}
-
-static PP_PROF_COUNT: AtomicU64 = AtomicU64::new(0);
-
-fn log_pp_prof(
-    kind: &'static str,
-    step: &super::wire::PpStepWire,
-    ts: [Option<Instant>; 4],
-    every: u64,
-) {
-    if let [Some(t0), Some(tp), Some(tr), Some(tf)] = ts {
-        let cnt = PP_PROF_COUNT.fetch_add(1, Ordering::Relaxed);
-        if every <= 1 || cnt.is_multiple_of(every) {
-            let now = Instant::now();
-            info!(
-                kind,
-                num_seqs = step.input.num_seqs,
-                num_tokens = step.input.num_tokens,
-                max_kv = step.input.max_kv_len,
-                prep_ms = format_args!("{:.2}", tp.duration_since(t0).as_secs_f64() * 1e3),
-                recv_ms = format_args!("{:.2}", tr.duration_since(tp).as_secs_f64() * 1e3),
-                fwd_ms = format_args!("{:.2}", tf.duration_since(tr).as_secs_f64() * 1e3),
-                tail_ms = format_args!("{:.2}", now.duration_since(tf).as_secs_f64() * 1e3),
-                tot_ms = format_args!("{:.2}", now.duration_since(t0).as_secs_f64() * 1e3),
-                "PP_PROF stage"
-            );
-        }
-    }
-}
+use onecat_models::PipelineStage;
+use onecat_ops::{Comm, GraphCache, OnecatStream, Session, stream_sync, stream_wait_event};
 
 use crate::engine::host_state_slab::{HostStateSlab, require_state_slab};
 
@@ -56,23 +16,30 @@ use super::adaptive_verify::{engram_pre_graph_key, resolve_step_graph_and_xfer, 
 use super::ib_gate::{PpIbSendGateShared, should_gate_prefill_ib};
 use super::ib_ring::PpIbRecvShared;
 use super::stage_lockstep::prepare_pp_step_maybe_vision_lockstep;
+use super::stage_spec_access::{
+    clear_draft_aux_capture, has_draft, has_verify_rollback_state, max_verify_k,
+    require_speculator, verify_tokens_buf,
+};
+use super::stage_step_io::{log_pp_prof, pp_profile_enabled, read_dev_i32, read_dev_i32_event};
 use super::stage_step_spec::{
     record_output_tokens_tls, record_prompt_tokens_tls, reset_sparse_slots_tls,
     run_standard_sample, run_verify6_sparse_rejection, seed_penalty_slots_tls,
 };
-use super::stage_worker::{PinnedI32Buf, StageAsyncState, StageRankReply, StageSamplerBufs};
+use super::stage_transport::StageTransport;
+use super::stage_worker::{StageAsyncState, StageRankReply, StageSamplerBufs};
 use super::wire::{
     PpWireFrame, PrefixControlDelta, STEP_MODE_PREFILL_DSPARK, STEP_MODE_PREFILL_DSPARK_CTX_ONLY,
     STEP_MODE_VERIFY6_DSPARK, StageStepReply, pack_verify_accepts,
 };
 
 #[allow(clippy::too_many_arguments)]
-pub(super) fn execute_pp_rank_step(
+pub(super) fn execute_pp_rank_step<R: PipelineStage>(
     rank: usize,
     world_size: usize,
     sess: &Session,
     tp_comm: Option<&Comm>,
-    runner: &mut DeepseekV41Rank,
+    runner: &mut R,
+    transport: &StageTransport,
     graph_cache: &GraphCache,
     sb: &mut StageSamplerBufs,
     state_slab: &mut Option<HostStateSlab>,
@@ -90,6 +57,7 @@ pub(super) fn execute_pp_rank_step(
     stream: OnecatStream,
     pp_send_stream: Option<OnecatStream>,
 ) -> Result<StageRankReply> {
+    let verify_k_cap = max_verify_k(runner);
     let prof = rank == 0 && pp_profile_enabled();
     let t_step0 = prof.then(Instant::now);
 
@@ -125,10 +93,10 @@ pub(super) fn execute_pp_rank_step(
         }
     }
     if !frame.commit_slots.is_empty() {
-        runner.commit_verify_accept(
+        require_speculator(runner)?.verify_commit_accept(
             &frame.commit_slots,
             &frame.commit_accept_idx,
-            DSPARK_VERIFY_K as i32,
+            verify_k_cap as i32,
             stream,
         )?;
         // `SharedEngramHost::commit_verify_accept` is serialized and deduplicated across
@@ -144,7 +112,7 @@ pub(super) fn execute_pp_rank_step(
     let is_prefill_dspark = frame.mode == STEP_MODE_PREFILL_DSPARK;
     let is_prefill_dspark_ctx = frame.mode == STEP_MODE_PREFILL_DSPARK_CTX_ONLY;
     let verify_k = if is_verify {
-        (step.input.max_q_len as usize).clamp(1, DSPARK_VERIFY_K)
+        (step.input.max_q_len as usize).clamp(1, verify_k_cap)
     } else {
         1
     };
@@ -168,7 +136,7 @@ pub(super) fn execute_pp_rank_step(
     if is_verify {
         match use_graph_key {
             Some((_, vb)) => {
-                runner.prepare_verify_replay_async_engram(
+                require_speculator(runner)?.prepare_verify_replay(
                     sess,
                     &step.input,
                     vb,
@@ -178,20 +146,26 @@ pub(super) fn execute_pp_rank_step(
             }
             None => {
                 runner.prepare_step(sess, &step.input, stream)?;
-                runner.set_verify_save_c2(true);
-                runner.dspark_set_direct_aux_capture(step.input.num_tokens);
+                let spec = require_speculator(runner)?;
+                spec.set_verify_save_rollback_state(true);
+                spec.draft_set_direct_aux_capture(step.input.num_tokens);
             }
         }
-        if runner.is_last_stage() && runner.has_dspark() {
-            staged_ctx_count =
-                runner.dspark_stage_verify_ctx_meta(&step.input, verify_k, stream)?;
+        if runner.is_last_stage() && has_draft(runner) {
+            staged_ctx_count = require_speculator(runner)?.draft_stage_verify_ctx_meta(
+                &step.input,
+                verify_k,
+                stream,
+            )?;
         }
     } else {
-        runner.set_verify_save_c2(false);
+        if let Some(spec) = runner.speculator() {
+            spec.set_verify_save_rollback_state(false);
+        }
         match use_graph_key {
             Some((_, bucket)) => {
-                runner.dspark_clear_aux_capture();
-                runner.prepare_graph_replay_async_engram(sess, &step.input, bucket, stream)?;
+                clear_draft_aux_capture(runner);
+                runner.prepare_pipelined_graph_replay(sess, &step.input, bucket, stream)?;
             }
             None => {
                 prepare_pp_step_maybe_vision_lockstep(
@@ -208,12 +182,14 @@ pub(super) fn execute_pp_rank_step(
                 )?;
                 if (is_prefill_dspark || is_prefill_dspark_ctx)
                     && runner.is_last_stage()
-                    && runner.has_dspark()
+                    && has_draft(runner)
                 {
-                    prefill_ctx_meta =
-                        Some(runner.dspark_prepare_prefill_aux(&step.input, stream)?);
+                    prefill_ctx_meta = Some(
+                        require_speculator(runner)?
+                            .draft_prepare_prefill_aux(&step.input, stream)?,
+                    );
                 } else {
-                    runner.dspark_clear_aux_capture();
+                    clear_draft_aux_capture(runner);
                 }
             }
         }
@@ -244,7 +220,7 @@ pub(super) fn execute_pp_rank_step(
     let zero_sync_greedy_last = runner.is_last_stage()
         && is_verify
         && step.is_pure_greedy()
-        && runner.has_dspark()
+        && has_draft(runner)
         && b_seqs > 0
         && b_seqs <= 16;
     if (!runner.is_last_stage() && (use_graph_key.is_some() || is_async_xfer))
@@ -256,10 +232,11 @@ pub(super) fn execute_pp_rank_step(
     let t_after_prep = prof.then(Instant::now);
 
     // 2. Upstream IB recv via Rank-0 non-blocking `PpIbRecvWorker` (`pp_recv_stream` + double-
-    //    buffered `d_pp_recv_ring[2]`) -> NVLink P2P broadcast (`compute_stream`).
+    //    buffered `recv_ring[2]`) -> NVLink P2P broadcast (`compute_stream`).
     //    Zero CPU sync on CUDA-Graph steps: GPU hardware waits on `ev_recv_done[slot]`, copies
-    //    `ring[slot] -> d_pp_recv` (~1 us), and signals `ev_recv_consumed[slot]` so `PpIbRecvWorker`
-    //    immediately posts `ncclRecv` for micro-batch `m+2` into `slot` while `m` computes!
+    //    `ring[slot]` into the graph ingress buffer (~1 us), and signals
+    //    `ev_recv_consumed[slot]` so `PpIbRecvWorker` immediately posts `ncclRecv` for
+    //    micro-batch `m+2` into `slot` while `m` computes!
     if !runner.is_first_stage() {
         if rank == 0 {
             let res = (|| -> Result<()> {
@@ -270,7 +247,7 @@ pub(super) fn execute_pp_rank_step(
                     let slot = (agen as usize) & 1;
                     shared.wait_recv_posted(step_seq)?;
                     shared.wait_recv_event_on_compute(slot, stream)?;
-                    runner.pp_stage_recv_slot_to_graph(slot, xfer_tokens, stream)?;
+                    transport.stage_recv_slot_to_graph(runner, slot, xfer_tokens, stream)?;
                 } else {
                     // Large/eager step receiving directly into full `d_pp_recv`: drain prior
                     // reads of `d_pp_recv` on `compute_stream`, unblock IB receiver, then wait.
@@ -298,7 +275,7 @@ pub(super) fn execute_pp_rank_step(
                 wait_res?;
             }
         }
-        runner.pp_broadcast_recv_tp(tp_comm, xfer_tokens, stream)?;
+        transport.broadcast_recv_tp(runner, tp_comm, xfer_tokens, stream)?;
     }
     if prof {
         let _ = stream_sync(stream);
@@ -306,27 +283,21 @@ pub(super) fn execute_pp_rank_step(
     let t_after_recv = prof.then(Instant::now);
 
     // 3. Local stage forward pass (CUDA Graph replay or eager prefill/decode/verify).
-    if runner.is_last_stage() && runner.has_dspark() {
-        runner.dspark_wait_prev_vtoks_d2h(stream)?;
+    if runner.is_last_stage() && has_draft(runner) {
+        require_speculator(runner)?.draft_wait_prev_verify_tokens(stream)?;
     }
     match use_graph_key {
         Some((gkey, _)) => {
             let pre_key = engram_pre_graph_key(gkey);
             if graph_cache.has(pre_key) {
-                if runner.engram_channel_count() >= 2 {
-                    // PP2 Stage 0: channel 0 (L1) is local RAM; overlap remote channel 1 (L14)
-                    // IB Engram RPC 100% behind GPU `pre_key` (`layers 0..14`).
-                    runner.finish_engram_channel_upload(0, stream)?;
-                    graph_cache.launch(pre_key, stream)?;
-                    runner.finish_engram_channel_upload(1, stream)?;
-                } else {
-                    // Single-channel PP4 stage: overlap Engram peer RTT behind `pre_key`.
-                    graph_cache.launch(pre_key, stream)?;
-                    runner.finish_engram_upload(stream)?;
-                }
+                // Stage 0 overlaps the remote Engram channel RTT with the head graph segment; the
+                // runner decides which uploads the head needs before it and which ones the tail.
+                runner.before_graph_head_launch(stream)?;
+                graph_cache.launch(pre_key, stream)?;
+                runner.before_graph_launch(stream)?;
                 graph_cache.launch(gkey, stream)?;
             } else {
-                runner.finish_engram_upload(stream)?;
+                runner.before_graph_launch(stream)?;
                 graph_cache.launch(gkey, stream)?;
             }
         }
@@ -344,8 +315,9 @@ pub(super) fn execute_pp_rank_step(
                 stream,
             )?;
             if is_verify {
-                runner.set_verify_save_c2(false);
-                runner.dspark_clear_aux_capture();
+                let spec = require_speculator(runner)?;
+                spec.set_verify_save_rollback_state(false);
+                spec.draft_clear_aux_capture();
             }
         }
     }
@@ -355,11 +327,11 @@ pub(super) fn execute_pp_rank_step(
     let t_after_fwd = prof.then(Instant::now);
 
     // 4. Downstream full-duplex IB send on dedicated `pp_send_stream` + double-buffered
-    //    `d_pp_send_ring[2]` (Stages `0..PP-2`) OR sampling + DSpark5 (last stage).
+    //    `send_ring[2]` (Stages `0..PP-2`) OR sampling + DSpark5 (last stage).
     if !runner.is_last_stage() {
         let mut used_send_ring = false;
         let send_nbytes = if rank == 0 {
-            runner.pp_send_nbytes(xfer_tokens)
+            runner.handover_send_nbytes(xfer_tokens)
         } else {
             0
         };
@@ -373,13 +345,13 @@ pub(super) fn execute_pp_rank_step(
                 if wait_prev {
                     stream_wait_event(stream, &async_state.ev_send_done[slot])?;
                 }
-                if runner.pp_stage_graph_to_send_slot(slot, xfer_tokens, stream)? {
+                if transport.stage_graph_to_send_slot(runner, slot, xfer_tokens, stream)? {
                     async_state.ev_compute_done[slot].record(stream)?;
                     if gate_send && let Some(gate) = ib_send_gate {
                         gate.notify_when_ready(slot, step_seq, stream)?;
                     }
                     stream_wait_event(send_stream, &async_state.ev_compute_done[slot])?;
-                    runner.pp_send_ib_rank0_slot(slot, xfer_tokens, send_stream)?;
+                    transport.send_ring_slot(runner, slot, xfer_tokens, send_stream)?;
                     async_state.ev_send_done[slot].record(send_stream)?;
                     used_send_ring = true;
                 }
@@ -390,13 +362,17 @@ pub(super) fn execute_pp_rank_step(
                     gate.notify_when_ready(0, step_seq, stream)?;
                 }
                 stream_wait_event(send_stream, &async_state.ev_compute_done[0])?;
-                runner.pp_send_after_forward(xfer_tokens, send_stream)?;
+                transport.send_graph_egress(runner, xfer_tokens, send_stream)?;
             }
         }
         // Snapshot per-batch C2 verify history into per-slot buffers so pipelined micro-batches
         // never overwrite each other's rollback state (overlapped with IB send on `pp_send_stream`).
-        if is_verify && runner.has_c2_states() {
-            runner.snapshot_verify_c2_by_slot(&step.input.state_slots, verify_k, stream)?;
+        if is_verify && has_verify_rollback_state(runner) {
+            require_speculator(runner)?.snapshot_verify_rollback_by_slot(
+                &step.input.state_slots,
+                verify_k,
+                stream,
+            )?;
         }
         if !step.save_state_copies.is_empty() {
             runner.save_gdn_states(&step.save_state_copies, stream)?;
@@ -425,8 +401,12 @@ pub(super) fn execute_pp_rank_step(
     }
 
     // Last stage (Stage PP-1): snapshot C2 if any (no-op on Stage 3), save prefix tail states, then sample / DSpark5.
-    if is_verify && runner.has_c2_states() {
-        runner.snapshot_verify_c2_by_slot(&step.input.state_slots, verify_k, stream)?;
+    if is_verify && has_verify_rollback_state(runner) {
+        require_speculator(runner)?.snapshot_verify_rollback_by_slot(
+            &step.input.state_slots,
+            verify_k,
+            stream,
+        )?;
     }
     if !step.save_state_copies.is_empty() {
         runner.save_gdn_states(&step.save_state_copies, stream)?;
@@ -457,9 +437,7 @@ pub(super) fn execute_pp_rank_step(
         let total_verify = b * verify_k;
         if zero_sync_greedy_last {
             let has_fused = (xfer_tokens as usize) <= 512
-                && runner
-                    .verify_tokens_buf()
-                    .is_some_and(|buf| buf.len() >= total_verify * 4);
+                && verify_tokens_buf(runner).is_some_and(|buf| buf.len() >= total_verify * 4);
             if !has_fused {
                 runner.greedy_argmax_prepared(
                     tp_comm,
@@ -468,9 +446,9 @@ pub(super) fn execute_pp_rank_step(
                     stream,
                 )?;
             }
-            runner.dspark_record_verify_done(stream)?;
+            require_speculator(runner)?.draft_record_verify_done(stream)?;
             let draft_steps = verify_k.saturating_sub(1).clamp(1, 5);
-            let ticket = runner.dspark_enqueue_draft_5_gpu_greedy(
+            let ticket = require_speculator(runner)?.draft_enqueue_greedy(
                 sess,
                 tp_comm,
                 (!has_fused).then_some(&sb.d_out_tokens),
@@ -503,9 +481,7 @@ pub(super) fn execute_pp_rank_step(
         let (raw_counts, raw_tokens, raw_logprobs, ctx_already_launched) = if step.is_pure_greedy()
         {
             let has_fused = (xfer_tokens as usize) <= 512
-                && runner
-                    .verify_tokens_buf()
-                    .is_some_and(|buf| buf.len() >= total_verify * 4);
+                && verify_tokens_buf(runner).is_some_and(|buf| buf.len() >= total_verify * 4);
             if !has_fused {
                 runner.greedy_argmax_prepared(
                     tp_comm,
@@ -519,14 +495,18 @@ pub(super) fn execute_pp_rank_step(
             // transfers `d_verify_tokens` to pinned host RAM and CPU prepares draft anchors!
             async_state.ev_verify_done.record(stream)?;
             let launched_ctx = if staged_ctx_count > 0 {
-                runner.dspark_launch_staged_ctx_commit(sess, tp_comm, staged_ctx_count, stream)?;
+                require_speculator(runner)?.draft_launch_staged_ctx_commit(
+                    sess,
+                    tp_comm,
+                    staged_ctx_count,
+                    stream,
+                )?;
                 true
             } else {
                 false
             };
             let tok_src_buf = if has_fused {
-                runner
-                    .verify_tokens_buf()
+                verify_tokens_buf(runner)
                     .ok_or_else(|| anyhow::anyhow!("verify_tokens_buf unavailable"))?
             } else {
                 &sb.d_out_tokens
@@ -554,7 +534,11 @@ pub(super) fn execute_pp_rank_step(
                 .collect();
             (counts, vtoks, Vec::new(), launched_ctx)
         } else {
-            runner.materialize_verify_logits_fp16(sess, total_verify as i32, stream)?;
+            require_speculator(runner)?.materialize_verify_logits_fp16(
+                sess,
+                total_verify as i32,
+                stream,
+            )?;
             let (counts, tokens, logprobs) = run_verify6_sparse_rejection(
                 rank, world_size, sess, tp_comm, tp_barrier, runner, step, verify_k, vocab_size,
                 stream,
@@ -564,21 +548,17 @@ pub(super) fn execute_pp_rank_step(
 
         let (acc_counts, acc_tokens, anc_toks, anc_pos, anc_slots, ctx_slots, ctx_pos) =
             pack_verify_accepts(step, &raw_counts, &raw_tokens, b, verify_k);
-        let draft_ticket = if runner.has_dspark() {
+        let draft_ticket = if has_draft(runner) {
             if !ctx_already_launched {
+                let spec = require_speculator(runner)?;
                 if staged_ctx_count > 0 {
-                    runner.dspark_launch_staged_ctx_commit(
-                        sess,
-                        tp_comm,
-                        staged_ctx_count,
-                        stream,
-                    )?;
+                    spec.draft_launch_staged_ctx_commit(sess, tp_comm, staged_ctx_count, stream)?;
                 } else {
-                    runner.dspark_commit_context_kv(sess, tp_comm, &ctx_slots, &ctx_pos, stream)?;
+                    spec.draft_commit_context(sess, tp_comm, &ctx_slots, &ctx_pos, stream)?;
                 }
             }
             let draft_steps = verify_k.saturating_sub(1).clamp(1, 5);
-            let ticket = runner.dspark_enqueue_draft_5(
+            let ticket = require_speculator(runner)?.draft_enqueue(
                 sess,
                 tp_comm,
                 &anc_toks,
@@ -590,7 +570,7 @@ pub(super) fn execute_pp_rank_step(
             )?;
             // Zero tail `stream_sync` on ALL ranks (including Rank 0!): `ev_prep_done` guards
             // pinned host inputs at entry to the next micro-batch while the dedicated reply thread
-            // completes `copy_stream` D2H via `DsparkDraftTicket`.
+            // completes `copy_stream` D2H via `DraftTicket`.
             async_state.prep_pending = true;
             ticket
         } else {
@@ -628,9 +608,15 @@ pub(super) fn execute_pp_rank_step(
             record_prompt_tokens_tls(sess, world_size, step, tp_barrier, stream)?;
         }
         if let Some((ctx_slots, ctx_positions)) = prefill_ctx_meta {
-            runner.dspark_commit_context_kv(sess, tp_comm, &ctx_slots, &ctx_positions, stream)?;
+            require_speculator(runner)?.draft_commit_context(
+                sess,
+                tp_comm,
+                &ctx_slots,
+                &ctx_positions,
+                stream,
+            )?;
         }
-        runner.dspark_clear_aux_capture();
+        clear_draft_aux_capture(runner);
         stream_sync(stream)?;
         log_pp_prof(
             "prefill_ctx",
@@ -651,7 +637,7 @@ pub(super) fn execute_pp_rank_step(
     // Standard or PrefillWithDspark sampling
     let b_i32 = step.input.num_seqs;
     let has_pen = step.has_penalties();
-    let is_dspark_prefill = is_prefill_dspark && runner.has_dspark();
+    let is_dspark_prefill = is_prefill_dspark && has_draft(runner);
     let need_all_ranks_tokens = is_dspark_prefill || has_pen;
     let step_logprobs = if step.is_pure_greedy() {
         runner.greedy_argmax_prepared(
@@ -686,7 +672,13 @@ pub(super) fn execute_pp_rank_step(
             record_output_tokens_tls(&step.input.state_slots, &host_tokens);
         }
         if let Some((ctx_slots, ctx_positions)) = prefill_ctx_meta {
-            runner.dspark_commit_context_kv(sess, tp_comm, &ctx_slots, &ctx_positions, stream)?;
+            require_speculator(runner)?.draft_commit_context(
+                sess,
+                tp_comm,
+                &ctx_slots,
+                &ctx_positions,
+                stream,
+            )?;
         }
         let mut anc_pos = Vec::with_capacity(b);
         let mut anc_slots = Vec::with_capacity(b);
@@ -703,7 +695,7 @@ pub(super) fn execute_pp_rank_step(
         let mut drafts = Vec::new();
         for chunk_start in (0..b).step_by(16) {
             let chunk_end = (chunk_start + 16).min(b);
-            let sub = runner.dspark_draft_5(
+            let sub = require_speculator(runner)?.draft_block(
                 sess,
                 tp_comm,
                 &host_tokens[chunk_start..chunk_end],
@@ -716,7 +708,7 @@ pub(super) fn execute_pp_rank_step(
                 tp_barrier.wait();
             }
         }
-        runner.dspark_clear_aux_capture();
+        clear_draft_aux_capture(runner);
         log_pp_prof(
             "prefill_last",
             step,
@@ -752,44 +744,4 @@ pub(super) fn execute_pp_rank_step(
         async_state.prep_pending = true;
         Ok(StageRankReply::Ready(StageStepReply::Empty))
     }
-}
-
-fn read_dev_i32_event(
-    dev: &DeviceBuffer,
-    pinned: &mut PinnedI32Buf,
-    n: usize,
-    stream: OnecatStream,
-    ev_ready: &Event,
-) -> Result<Vec<i32>> {
-    let mut out = vec![0i32; n];
-    if n <= pinned.len {
-        let dst = &mut pinned.as_mut_slice()[..n];
-        dev.copy_to_host_slice(dst, stream)?;
-        ev_ready.record(stream)?;
-        ev_ready.sync()?;
-        out.copy_from_slice(dst);
-    } else {
-        dev.copy_to_host_slice(&mut out, stream)?;
-        stream_sync(stream)?;
-    }
-    Ok(out)
-}
-
-fn read_dev_i32(
-    dev: &DeviceBuffer,
-    pinned: &mut PinnedI32Buf,
-    n: usize,
-    stream: OnecatStream,
-) -> Result<Vec<i32>> {
-    let mut out = vec![0i32; n];
-    if n <= pinned.len {
-        let dst = &mut pinned.as_mut_slice()[..n];
-        dev.copy_to_host_slice(dst, stream)?;
-        stream_sync(stream)?;
-        out.copy_from_slice(dst);
-    } else {
-        dev.copy_to_host_slice(&mut out, stream)?;
-        stream_sync(stream)?;
-    }
-    Ok(out)
 }
