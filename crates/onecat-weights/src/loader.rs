@@ -198,6 +198,9 @@ impl WeightArena {
             file_data_bytes
         };
         let mut actual_evict_bytes = 0u64;
+        // Freed after the broadcast: under WSL2 freeing pinned memory waits for the kernels of all
+        // GPUs, and a peer's broadcast kernel waits for ours (#2366).
+        let mut ring_slot = None;
         if file_data_bytes > 0 {
             let low_ram_evict = should_evict_page_cache() || is_low_ram_cgroup();
             if !low_ram_evict {
@@ -209,7 +212,8 @@ impl WeightArena {
             }
 
             let chunk_bytes = opts.chunk_bytes.max(1024 * 1024);
-            let ring = PinnedRing::new(sess, opts.ring_slots.max(2), chunk_bytes)?;
+            let ring =
+                &*ring_slot.insert(PinnedRing::new(sess, opts.ring_slots.max(2), chunk_bytes)?);
             let copy_stream = sess.copy_stream();
             let n_threads = reader_threads(opts.loader_threads, world_size);
 
@@ -243,7 +247,7 @@ impl WeightArena {
 
                 let dst_off = arena_dst_base_offset + done - shift as usize;
                 let dst_dev = DeviceMutPtr::from_buf_offset(&arena, dst_off);
-                ops_mem::pinned_ring_submit_h2d(&ring, slot_idx, dst_dev, this_len, copy_stream)?;
+                ops_mem::pinned_ring_submit_h2d(ring, slot_idx, dst_dev, this_len, copy_stream)?;
                 done += this_len;
             }
             checks.finish()?;
@@ -289,6 +293,7 @@ impl WeightArena {
             stream_sync(comm_stream)?;
         }
         let shared = share_embedding(sess, comm, &arena, &manifest, rank, world_size)?;
+        drop(ring_slot);
         let broadcast_s = t_bcast.elapsed().as_secs_f64();
 
         // 3. Build tensor lookup table
