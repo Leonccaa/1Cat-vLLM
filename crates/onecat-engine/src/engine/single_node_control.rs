@@ -404,8 +404,8 @@ pub(super) fn apply_wake_reports(
             active_mtp_mb,
             kv_host_bpb,
             gdn_host_bps,
+            l2_state_slots,
         )
-        .with_l2_state_cache(l2_state_slots)
         .with_ngram_prefix_seed(uses_ngram && active_mtp > 0)
         .with_drafter(sched_cfg.model_family, r0.accel.as_ref(), split_saves)
         .with_decode_frontier_checkpoints(decode_frontier)

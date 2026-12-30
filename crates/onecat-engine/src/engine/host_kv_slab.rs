@@ -37,12 +37,24 @@ pub(super) fn hicache_per_rank_bytes(hicache_cpu_gb: f32, tp_size: usize) -> usi
     ((hicache_cpu_gb as f64) * (1024.0 * 1024.0 * 1024.0) / (tp_size.max(1) as f64)) as usize
 }
 
+/// Bytes of a rank's HiCache budget that hold state snapshots: half, or an eighth where
+/// `HostStateSlab` has a budget of its own and HiCache keeps only what that one spills.
 #[inline]
-pub(super) fn hicache_effective_block_bytes(kv_bpb: usize, gdn_bps: usize) -> usize {
-    if kv_bpb == 0 {
-        0
+fn hicache_state_bytes(per_rank_bytes: usize, state_tier: bool) -> usize {
+    per_rank_bytes / if state_tier { 8 } else { 2 }
+}
+
+/// What the state snapshots leave of a rank's HiCache budget for copies of KV blocks.
+#[inline]
+pub(super) fn hicache_text_bytes(
+    per_rank_bytes: usize,
+    gdn_slot_bytes: usize,
+    state_tier: bool,
+) -> usize {
+    if gdn_slot_bytes == 0 {
+        per_rank_bytes
     } else {
-        kv_bpb.saturating_add(gdn_bps / 16)
+        per_rank_bytes - hicache_state_bytes(per_rank_bytes, state_tier)
     }
 }
 
@@ -50,8 +62,12 @@ pub(super) fn hicache_effective_block_bytes(kv_bpb: usize, gdn_bps: usize) -> us
 /// `SchedulerRebuildConfig` (`L2HostHiCache`) and `RankHiCacheHost` so metadata and buffers stay
 /// strictly in lockstep.
 #[inline]
-pub(super) fn hicache_max_gdn_host_bufs(per_rank_bytes: usize, gdn_slot_bytes: usize) -> usize {
-    (per_rank_bytes / 2)
+pub(super) fn hicache_max_gdn_host_bufs(
+    per_rank_bytes: usize,
+    gdn_slot_bytes: usize,
+    state_tier: bool,
+) -> usize {
+    hicache_state_bytes(per_rank_bytes, state_tier)
         .checked_div(gdn_slot_bytes)
         .map_or(0, |n| n.max(16))
 }
@@ -173,6 +189,7 @@ impl SchedulerRebuildConfig {
             active_mtp_max_batch,
             kv_host_bytes_per_block,
             gdn_host_bytes_per_slot,
+            0,
         )
     }
 
@@ -189,6 +206,7 @@ impl SchedulerRebuildConfig {
         active_mtp_max_batch: usize,
         kv_host_bytes_per_block: usize,
         gdn_host_bytes_per_slot: usize,
+        l2_state_slots: usize,
     ) -> ContinuousScheduler {
         let allow_prefix_reuse = self.allow_prefix_reuse_base
             && prefix_state_restorable(self.has_gdn, num_gdn_prefix_slots);
@@ -224,24 +242,29 @@ impl SchedulerRebuildConfig {
                 .with_sparse_checkpoint_policy(policy);
         }
         scheduler = scheduler.with_scheduler_policy_config(&self.scheduler_policy);
-        let eff_bpb =
-            hicache_effective_block_bytes(kv_host_bytes_per_block, gdn_host_bytes_per_slot);
+        let state_tier = l2_state_slots > 0;
+        let text_bytes = hicache_text_bytes(
+            prefix_hicache_bytes_per_rank,
+            gdn_host_bytes_per_slot,
+            state_tier,
+        );
         let supports_hicache = hicache_carries_prefix_state(self.has_gdn, gdn_host_bytes_per_slot);
         if allow_prefix_reuse
             && supports_hicache
-            && prefix_hicache_bytes_per_rank > 0
-            && eff_bpb > 0
-            && prefix_hicache_bytes_per_rank >= eff_bpb
+            && kv_host_bytes_per_block > 0
+            && text_bytes >= kv_host_bytes_per_block
         {
-            scheduler.enable_hicache(prefix_hicache_bytes_per_rank, eff_bpb);
+            scheduler.enable_hicache(text_bytes, kv_host_bytes_per_block);
             if gdn_host_bytes_per_slot > 0 {
                 let cap = hicache_max_gdn_host_bufs(
                     prefix_hicache_bytes_per_rank,
                     gdn_host_bytes_per_slot,
+                    state_tier,
                 );
                 scheduler.set_hicache_max_gdn_snapshots(cap);
             }
         }
+        scheduler = scheduler.with_l2_state_cache(l2_state_slots);
         if let Some(ref lane_plan) = self.prefill_lane {
             scheduler = scheduler.with_prefill_lane(lane_plan.clone());
         }
@@ -339,7 +362,7 @@ pub(super) fn effective_prefix_hicache_bytes(
     host_backed: bool,
 ) -> usize {
     if plan.host_kv.total_host_ram_bytes > 0 {
-        plan.host_kv.prefix_kv_bytes_per_rank(host_backed) as usize
+        plan.host_text_bytes_per_rank(host_backed) as usize
     } else {
         hicache_per_rank_bytes(plan.hicache_cpu_gb, world_size)
     }
@@ -404,6 +427,7 @@ impl RankHiCacheHost {
         model_cfg: &ModelConfig,
         runner: &mut dyn ModelRunner,
         shared_registry: Option<&SharedHostKvRegistry>,
+        state_tier: bool,
         stream: OnecatStream,
     ) -> Result<Option<Self>> {
         let gdn_slot_bytes = runner.gdn_host_bytes_per_slot();
@@ -414,11 +438,13 @@ impl RankHiCacheHost {
         let kv_block_bytes = runner.kv_host_bytes_per_block();
         let host_backed = runner.l1_hot_kv_blocks() < runner.usable_kv_blocks();
         let per_rank_bytes = effective_prefix_hicache_bytes(plan, world_size, host_backed);
-        let eff_bpb = hicache_effective_block_bytes(kv_block_bytes, gdn_slot_bytes);
-        if per_rank_bytes == 0 || eff_bpb == 0 || per_rank_bytes < eff_bpb {
+        let text_bytes = hicache_text_bytes(per_rank_bytes, gdn_slot_bytes, state_tier);
+        if kv_block_bytes == 0 || text_bytes < kv_block_bytes {
             return Ok(None);
         }
-        let max_slots = per_rank_bytes / eff_bpb;
+        let max_slots = text_bytes / kv_block_bytes;
+        let max_gdn_host_bufs =
+            hicache_max_gdn_host_bufs(per_rank_bytes, gdn_slot_bytes, state_tier);
         let kv_slab_bytes = max_slots
             .checked_mul(kv_block_bytes)
             .context("RankHiCacheHost kv_slab byte size overflow")?;
@@ -457,7 +483,7 @@ impl RankHiCacheHost {
             rank_budget_bytes = per_rank_bytes,
             replica_group_size,
             is_replica_leader,
-            amortized_gdn_bytes_per_block = eff_bpb.saturating_sub(kv_block_bytes),
+            max_state_snapshots = max_gdn_host_bufs,
             kv_slab_mb = format_args!("{:.1}", kv_slab_bytes as f64 / (1024.0 * 1024.0)),
             gdn_slot_kb = format_args!("{:.1}", gdn_slot_bytes as f64 / 1024.0),
             "allocated unified L2 pinned CPU host HiCache slab (batched page_first DMA)"
@@ -722,5 +748,22 @@ mod tests {
         registry.register_capacity(49_324, 60_000);
         assert_eq!(registry.rank_limits(49_904, 60_000), (49_324, 60_000));
         assert_eq!(registry.rank_limits(49_324, 60_000), (49_324, 60_000));
+    }
+
+    #[test]
+    fn hicache_gives_text_all_that_its_state_snapshots_cannot_take() {
+        // Mistral 5 Nano with FP8 KV, `--hicache-gb 64`: 17 GB per rank, half of it for the state
+        // tier.
+        let (kv, state) = (102_528usize, 7_102_464usize);
+        let budget = 17_179_869_184usize - 1209 * state;
+        for (state_tier, blocks, snapshots) in [(true, 73_334, 151), (false, 41_905, 604)] {
+            let text = hicache_text_bytes(budget, state, state_tier);
+            assert_eq!(text / kv, blocks);
+            let cap = hicache_max_gdn_host_bufs(budget, state, state_tier);
+            assert_eq!(cap, snapshots);
+            assert!(text + cap * state <= budget);
+        }
+        assert_eq!(hicache_text_bytes(budget, 0, false), budget);
+        assert_eq!(hicache_max_gdn_host_bufs(budget, 0, true), 0);
     }
 }

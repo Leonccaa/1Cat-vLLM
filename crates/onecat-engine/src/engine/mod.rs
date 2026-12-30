@@ -442,8 +442,8 @@ impl OnecatEngine {
                 active_mtp_max_batch,
                 kv_host_bytes_per_block,
                 gdn_host_bytes_per_slot,
+                l2_state_slots,
             )
-            .with_l2_state_cache(l2_state_slots)
             .with_drafter(model_cfg.family, Some(&plan.accel), split_saves)
             .with_decode_frontier_checkpoints(decode_frontier)
             .with_captured_spec_ks(captured_spec_ks);

@@ -10,6 +10,7 @@ use serde::{Deserialize, Serialize};
 use crate::accel::{OnecwPackProbe, SpecAccelPolicy};
 use crate::config::KvCodecKind;
 use crate::model_config::{ModelConfig, ModelFamily};
+use crate::plan::SM70ExecutionPlan;
 use crate::qsa_index::{QSA_INDEX_DIM, QsaIndexMode};
 
 const GIB: u64 = 1024 * 1024 * 1024;
@@ -75,6 +76,19 @@ impl HostKvPlan {
             0
         } else {
             self.active_host_bytes_per_rank
+        }
+    }
+}
+
+impl SM70ExecutionPlan {
+    /// Host RAM per rank for copies of evicted KV blocks. The state tier is paid from the same
+    /// share, except when the plan backs the KV pool with host RAM: then the share is all theirs.
+    pub fn host_text_bytes_per_rank(&self, host_backed: bool) -> u64 {
+        let share = self.host_kv.prefix_kv_bytes_per_rank(host_backed);
+        if self.prefix_state.l2_state_enabled() && !self.host_kv.active_sparse_enabled() {
+            share.saturating_sub(self.prefix_state.l2_host_bytes_per_rank)
+        } else {
+            share
         }
     }
 }

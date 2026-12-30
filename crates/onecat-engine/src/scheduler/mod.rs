@@ -953,7 +953,7 @@ impl ContinuousScheduler {
                 return Err(e);
             }
         };
-        self.sync_hybrid_evictions();
+        self.sync_hybrid_evictions_to(false);
         let evict_ops = self.kv_pool.take_evict_ops();
         let bt = self.kv_pool.block_table(temp_id).unwrap_or(&[]).to_vec();
         Ok((temp_id, gdn_slot, slots, bt, evict_ops))

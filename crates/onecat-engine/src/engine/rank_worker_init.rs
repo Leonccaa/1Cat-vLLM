@@ -458,6 +458,14 @@ pub(super) fn rank_worker_init(ctx: &RankCtx) -> Result<(ActiveRankState, RankIn
         let max_rows =
             max_batch.max(runner.mtp_max_batch().max(16) * (runner.mtp_steps().max(7) + 1));
         let overlap = OverlapRankState::alloc(&ctx.sess, max_batch, stream)?;
+        let state_slab = HostStateSlab::alloc(
+            &ctx.sess,
+            ctx.rank,
+            &ctx.plan,
+            &ctx.model_cfg,
+            runner.as_mut(),
+            stream,
+        )?;
         let hicache_host = RankHiCacheHost::alloc(
             &ctx.sess,
             ctx.rank,
@@ -466,14 +474,7 @@ pub(super) fn rank_worker_init(ctx: &RankCtx) -> Result<(ActiveRankState, RankIn
             &ctx.model_cfg,
             runner.as_mut(),
             Some(ctx.shared_host_kv.as_ref()),
-            stream,
-        )?;
-        let state_slab = HostStateSlab::alloc(
-            &ctx.sess,
-            ctx.rank,
-            &ctx.plan,
-            &ctx.model_cfg,
-            runner.as_mut(),
+            state_slab.is_some(),
             stream,
         )?;
         let sampler_bufs = SamplerBuffers::alloc(

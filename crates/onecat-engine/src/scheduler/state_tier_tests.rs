@@ -377,6 +377,60 @@ fn reasoning_turn_prompt_checkpoint_survives_via_l2_when_turn2_strips_thought_to
     );
 }
 
+/// KV blocks that leave the GPU before their state must not take the state along into HiCache when
+/// a state tier exists: HiCache has room for text only, and the state tier has the places.
+#[test]
+fn a_state_whose_kv_blocks_leave_first_goes_to_the_state_tier() {
+    let tok = TestTok;
+    let bpb = 4096usize;
+    // 12 KV blocks of 4 tokens and 8 state slots on the GPU: the KV blocks run out first.
+    let kv = PagedKvPool::new(12, 4, true);
+    let mut sched = ContinuousScheduler::new(kv, 8, 4, 32, 128, true, 0, 0, vec![999])
+        .with_hybrid_prefix_cache(9, 8)
+        .with_hicache(64 * bpb, bpb)
+        .with_l2_state_cache(8);
+
+    let mut rxs = Vec::new();
+    let mut run = |sched: &mut ContinuousScheduler, id: u64, prompt: Vec<i32>| {
+        let (req, rx) = make_req(id, prompt, 1);
+        rxs.push(rx);
+        sched.enqueue(req);
+        let (mut demotes, mut promotes, mut fetched) = (Vec::new(), Vec::new(), Vec::new());
+        while let Some(ScheduledWork::Standard(step)) = sched.schedule_next() {
+            assert!(
+                step.hicache_evict_ops
+                    .iter()
+                    .all(|op| op.gdn_snapshot_slot.is_none()),
+                "no state may go to HiCache"
+            );
+            demotes.extend_from_slice(&step.state_l2_demote_ops);
+            promotes.extend_from_slice(&step.state_l2_promote_ops);
+            fetched.extend_from_slice(&step.hicache_prefetch_ops);
+            let tokens = vec![99i32; step.seqs.len()];
+            sched.commit_step(&step, &tokens, &tok);
+        }
+        (demotes, promotes, fetched)
+    };
+
+    let p1: Vec<i32> = (100..113).collect();
+    run(&mut sched, 1, p1.clone());
+    let mut demoted = 0;
+    for (id, first) in [(2, 200), (3, 300), (4, 400), (5, 500)] {
+        demoted += run(&mut sched, id, (first..first + 13).collect()).0.len();
+    }
+    assert!(demoted > 0, "p1's state must have moved to the state tier");
+
+    let hit_before = sched.prefix_cache_hit_tokens();
+    let (_, promotes, fetched) = run(&mut sched, 6, p1);
+    assert_eq!(sched.prefix_cache_hit_tokens() - hit_before, 12);
+    assert_eq!(fetched.len(), 3);
+    assert_eq!(
+        promotes.len(),
+        1,
+        "the state comes back from the state tier"
+    );
+}
+
 #[test]
 fn a_step_never_writes_the_host_slot_one_of_its_promotions_reads() {
     let tok = TestTok;
@@ -563,4 +617,29 @@ fn a_state_chosen_for_a_restore_is_not_dropped_to_make_room_for_it() {
         }
     }
     assert!(restored > 0, "no state came back from HiCache");
+}
+
+#[test]
+fn an_embedding_request_leaves_no_state_behind_that_waits_for_a_step() {
+    let tok = TestTok;
+    let bpb = 4096usize;
+    let kv = PagedKvPool::new(12, 4, true);
+    let mut sched = ContinuousScheduler::new(kv, 8, 4, 32, 128, true, 0, 0, vec![999])
+        .with_hybrid_prefix_cache(9, 4)
+        .with_hicache(64 * bpb, bpb)
+        .with_l2_state_cache(8);
+    let (mut demotes, mut promotes, mut rxs) = (Vec::new(), Vec::new(), Vec::new());
+    for id in 1..=2 {
+        let (req, rx) = make_req(id, (100 * id as i32..).take(13).collect(), 1);
+        rxs.push(rx);
+        sched.enqueue(req);
+        run_to_completion(&mut sched, &tok, &mut demotes, &mut promotes);
+    }
+    assert!(sched.pending_state_l2_demotes.is_empty());
+    // It needs all blocks, so both prompts go with their states. Its pass carries these copies only.
+    let (temp, slot, _, _, evicts) = sched.alloc_temp_embed_seq(12 * 4).expect("room");
+    assert!(sched.pending_state_l2_demotes.is_empty());
+    let states = evicts.iter().filter(|op| op.gdn_snapshot_slot.is_some());
+    assert_eq!(states.count(), 2);
+    sched.free_temp_embed_seq(temp, slot);
 }

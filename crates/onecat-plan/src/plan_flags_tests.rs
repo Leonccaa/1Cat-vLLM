@@ -605,19 +605,20 @@ fn a_host_backed_kv_pool_leaves_its_prefix_share_to_the_states() {
     assert!(plan.host_kv.active_sparse_enabled());
     let share = plan.host_kv.prefix_hicache_bytes_per_rank;
     assert_eq!(share * 4, 30 * GIB, "a quarter of the budget");
-    assert_eq!(plan.host_kv.prefix_kv_bytes_per_rank(true), 0);
+    assert_eq!(plan.host_text_bytes_per_rank(true), 0);
     // The runner measures again and may keep the pool on the GPU: evicted text then needs its
     // copies, and has the share the pool would have taken.
-    assert_eq!(plan.host_kv.prefix_kv_bytes_per_rank(false) * 4, 90 * GIB);
+    assert_eq!(plan.host_text_bytes_per_rank(false) * 4, 90 * GIB);
     let state = &plan.prefix_state;
     assert!(state.l2_host_bytes_per_rank <= share);
     assert!(state.l2_host_bytes_per_rank + state.host_bytes_per_slot > share);
 
-    // A budget too small to back the pool keeps both kinds of entries in the prefix share.
+    // A budget too small to back the pool pays for both kinds of entries: what the states do not
+    // take is for text.
     let small = q4(2.0);
     assert!(!small.host_kv.active_sparse_enabled());
     assert_eq!(
-        small.host_kv.prefix_kv_bytes_per_rank(false),
+        small.host_text_bytes_per_rank(false) + small.prefix_state.l2_host_bytes_per_rank,
         small.host_kv.prefix_hicache_bytes_per_rank
     );
     assert!(
