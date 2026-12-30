@@ -143,6 +143,14 @@ impl SharedDFlash2Engine {
             stream,
         )?;
 
+        // The round's cos/sin rows, once for all layers.
+        let rope = sh.rope.fill_step(
+            self.df_slot_ptr(1),
+            num_tokens,
+            &self.d_draft_rope_rows,
+            stream,
+        )?;
+
         // 2. Execute DFlash2 layers (BF16-RNE residual + grouped conv + paged GQA + SwiGLU).
         let has_scales = sh.host.kv_codec.has_scales();
         let effective_ctx_len = if sh.sliding_window > 0 {
@@ -221,8 +229,8 @@ impl SharedDFlash2Engine {
                 v: self.d_draft_v.as_ptr(),
                 q_norm_w: l.q_norm_w.as_ptr(),
                 k_norm_w: l.k_norm_w.as_ptr(),
-                cos_sin_cache: sh.cos_sin_cache.as_ptr(),
-                positions: self.df_slot_ptr(1).as_typed_ptr::<i32>(),
+                cos_sin_cache: rope.cos_sin_cache.as_ptr(),
+                positions: rope.positions.as_typed_ptr::<i32>(),
                 slot_mapping: self.df_slot_ptr(2).as_typed_ptr::<i32>(),
                 k_cache: sh.k_caches[d].as_mut_ptr(),
                 v_cache: sh.v_caches[d].as_mut_ptr(),

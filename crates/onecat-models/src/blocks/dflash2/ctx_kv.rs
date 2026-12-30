@@ -116,6 +116,11 @@ impl DFlash2Shared {
                 stream,
             )?;
 
+            // The chunk's cos/sin rows, once for all layers.
+            let rope =
+                self.rope
+                    .fill_step(pos_chunk_ptr, cur_toks_i32, scratch.d_rope_rows, stream)?;
+
             // 3. Fast 2-launch fused all-layer context KV path (FP16 / INT8 / FP8, D=64/128, M<=128).
             if self.can_use_fused_all_ctx_kv(
                 cur_toks,
@@ -134,7 +139,7 @@ impl DFlash2Shared {
                 self.write_preprojected_ctx_kv_chunk(
                     d_ctx_kv_all,
                     cur_toks_i32,
-                    pos_chunk_ptr,
+                    rope,
                     slot_chunk_ptr,
                     stream,
                 )?;
@@ -297,8 +302,8 @@ impl DFlash2Shared {
                     v: scratch.d_draft_v.as_ptr(),
                     q_norm_w: ptr::null(),
                     k_norm_w: l.k_norm_w.as_ptr(),
-                    cos_sin_cache: self.cos_sin_cache.as_ptr(),
-                    positions: pos_chunk_ptr.as_typed_ptr::<i32>(),
+                    cos_sin_cache: rope.cos_sin_cache.as_ptr(),
+                    positions: rope.positions.as_typed_ptr::<i32>(),
                     slot_mapping: slot_chunk_ptr.as_typed_ptr::<i32>(),
                     k_cache: self.k_caches[d].as_mut_ptr(),
                     v_cache: self.v_caches[d].as_mut_ptr(),
@@ -610,10 +615,14 @@ impl SharedDFlash2Engine {
         if num_tokens <= 0 {
             return Ok(());
         }
+        let rope =
+            self.shared
+                .rope
+                .fill_step(positions_ptr, num_tokens, &self.d_ctx_rope_rows, stream)?;
         self.shared.write_preprojected_ctx_kv_chunk(
             &self.d_ctx_kv_all,
             num_tokens,
-            positions_ptr,
+            rope,
             slot_mapping_ptr,
             stream,
         )

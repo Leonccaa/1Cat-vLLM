@@ -67,6 +67,43 @@ pub fn rope_init_fp64_cache_ex(
     Ok(())
 }
 
+/// The arguments of `rope_init_fp64_cache_ex` that say which table it writes.
+#[derive(Debug, Copy, Clone)]
+pub struct RopeFp64Table {
+    pub max_position: i32,
+    pub rotary_dim: i32,
+    pub rope_theta: f64,
+    pub yarn_factor: f64,
+    pub yarn_original_max_position: i32,
+}
+
+/// Fills `rows_fp32` (`[num_rows, rotary_dim]` FP32) with the cos/sin rows of `positions`
+/// (`[num_rows]` i32 on the device): row `r` is, bit for bit, row `positions[r]` of `table` as
+/// `rope_init_fp64_cache_ex` writes it.
+#[inline]
+pub fn rope_fill_fp64_rows(
+    rows_fp32: DeviceMutPtr,
+    positions: DevicePtr,
+    num_rows: i32,
+    table: &RopeFp64Table,
+    stream: OnecatStream,
+) -> Result<()> {
+    check(unsafe {
+        ffi::onecat_rope_fill_fp64_rows(
+            rows_fp32.as_mut_ptr(),
+            positions.as_typed_ptr::<i32>(),
+            num_rows,
+            table.max_position,
+            table.rotary_dim,
+            table.rope_theta,
+            table.yarn_factor,
+            table.yarn_original_max_position,
+            stream,
+        )
+    })?;
+    Ok(())
+}
+
 #[inline]
 pub fn qk_norm_rope_kv_write(desc: &OnecatQkNormRopeKvDesc, stream: OnecatStream) -> Result<()> {
     check(unsafe { ffi::onecat_qk_norm_rope_kv_write(desc, stream) })?;

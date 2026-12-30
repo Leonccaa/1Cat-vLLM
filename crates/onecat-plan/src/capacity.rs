@@ -40,10 +40,10 @@ pub struct VramBudget {
 /// plus concurrent scatter embeds and allocator headroom. Text-only packs reserve `0 B`.
 pub const VISION_WORKSPACE_HEADROOM_BYTES: usize = 768 * 1024 * 1024;
 
-/// Physical VRAM bytes required for a DFlash2 FP32 RoPE cos/sin table allocated after KV arena
-/// sizing (`(max_context.max(4096) + 16) * df_head_dim * 4`, e.g. `512 MiB` at 1M context).
+/// Physical VRAM bytes of the FP32 RoPE cos/sin table of Qwen4's DFlash2 drafter, allocated after
+/// KV arena sizing (`(max_context.max(4096) + 16) * df_head_dim * 4`, e.g. `512 MiB` at 1M context).
 #[inline]
-pub fn dflash2_rope_table_bytes(max_context: usize, df_head_dim: Option<usize>) -> usize {
+fn dflash2_rope_table_bytes(max_context: usize, df_head_dim: Option<usize>) -> usize {
     df_head_dim.map_or(0, |d| {
         (max_context.max(4096) + 16)
             .saturating_mul(d)
@@ -52,7 +52,7 @@ pub fn dflash2_rope_table_bytes(max_context: usize, df_head_dim: Option<usize>) 
 }
 
 /// Shared post-KV physical VRAM headroom for auxiliary runtime buffers allocated after KV sizing:
-/// - DFlash2 RoPE cos/sin table (when DFlash2 metadata is present)
+/// - Qwen4's DFlash2 RoPE cos/sin table (when DFlash2 metadata is present)
 /// - Lazy `VisionWorkspace` scratch (`VISION_WORKSPACE_HEADROOM_BYTES` when vision weights exist)
 ///
 /// Text-only models without DFlash2 reserve `0 B`.

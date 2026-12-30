@@ -7691,6 +7691,17 @@ crate::onecat_ffi_dispatch! {
         yarn_original_max_position: i32,
         stream: OnecatStream,
     ) -> OnecatStatus;
+    pub fn onecat_rope_fill_fp64_rows(
+        rows_fp32: *mut c_void,
+        positions: *const i32,
+        num_rows: i32,
+        max_position: i32,
+        rotary_dim: i32,
+        rope_theta: f64,
+        yarn_factor: f64,
+        yarn_original_max_position: i32,
+        stream: OnecatStream,
+    ) -> OnecatStatus;
     pub fn onecat_qk_norm_rope_kv_write(
         desc: *const OnecatQkNormRopeKvDesc,
         stream: OnecatStream,

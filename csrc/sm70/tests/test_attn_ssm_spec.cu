@@ -271,6 +271,84 @@ bool test_rope_init_fp64_cache(OnecatSession sess, OnecatStream st) {
   return true;
 }
 
+// The rows `onecat_rope_fill_fp64_rows` writes for a position list are, bit for
+// bit, those rows of the table `onecat_rope_init_fp64_cache_ex` writes for the
+// same arguments: without YaRN, with YaRN over the table's own range and with
+// an explicit original range.
+bool test_rope_fill_fp64_rows(OnecatSession sess, OnecatStream st) {
+  std::printf("[RUN ] test_rope_fill_fp64_rows (rows of a position list)\n");
+
+  struct Table {
+    int32_t max_pos;
+    int32_t rot_dim;
+    double theta;
+    double yarn_factor;
+    int32_t yarn_orig;
+  };
+  const Table tables[] = {
+      {1000001, 64, 1000000.0, 1.0, 0},
+      {870400, 128, 10000.0, 1.0, 0},
+      {8192, 64, 10000.0, 4.0, 0},
+      {4096, 64, 10000000.0, 4.0, 262144},
+  };
+  for (const Table& t : tables) {
+    // Unordered, with a repeat, the first and the last row, and enough rows for
+    // more than one block of the kernel.
+    std::vector<int32_t> positions = {t.max_pos - 1, 0, 1, 17, 4095,
+                                      17, t.max_pos / 2, 2047};
+    for (int32_t r = 0; r < 1024; ++r) {
+      positions.push_back(static_cast<int32_t>(
+          (static_cast<int64_t>(r) * 7919 + 13) % t.max_pos));
+    }
+    const int32_t num_rows = static_cast<int32_t>(positions.size());
+
+    DevBuf<float> d_table(sess, static_cast<size_t>(t.max_pos) * t.rot_dim);
+    DevBuf<float> d_rows(sess, static_cast<size_t>(num_rows) * t.rot_dim);
+    DevBuf<int32_t> d_positions(sess, positions.size());
+    CHECK_TRUE(d_table.ptr != nullptr && d_rows.ptr != nullptr &&
+                   d_positions.ptr != nullptr,
+               "alloc table, rows and positions");
+    CHECK_TRUE(d_positions.upload(positions, st), "upload positions");
+    CHECK_OK(onecat_rope_init_fp64_cache_ex(d_table.ptr, t.max_pos, t.rot_dim,
+                                            t.theta, t.yarn_factor, t.yarn_orig,
+                                            st));
+    CHECK_OK(onecat_rope_fill_fp64_rows(d_rows.ptr, d_positions.ptr, num_rows,
+                                        t.max_pos, t.rot_dim, t.theta,
+                                        t.yarn_factor, t.yarn_orig, st));
+    std::vector<float> h_table, h_rows;
+    CHECK_TRUE(d_table.download(h_table, st) && d_rows.download(h_rows, st),
+               "download table and rows");
+    int32_t differing = 0;
+    for (int32_t r = 0; r < num_rows; ++r) {
+      differing += std::memcmp(
+                       &h_rows[static_cast<size_t>(r) * t.rot_dim],
+                       &h_table[static_cast<size_t>(positions[r]) * t.rot_dim],
+                       t.rot_dim * sizeof(float)) != 0;
+    }
+    std::printf("       max_pos=%d rot=%d yarn=%.1f orig=%d: %d of %d rows "
+                "differ\n",
+                t.max_pos, t.rot_dim, t.yarn_factor, t.yarn_orig, differing,
+                num_rows);
+    CHECK_TRUE(differing == 0, "rows equal the table's rows bit for bit");
+  }
+
+  DevBuf<float> d_rows(sess, 64);
+  DevBuf<int32_t> d_positions(sess, 1);
+  CHECK_TRUE(onecat_rope_fill_fp64_rows(d_rows.ptr, nullptr, 1, 16, 64,
+                                        10000.0, 1.0, 0,
+                                        st) == ONECAT_ERR_INVALID_ARG,
+             "null positions are refused");
+  CHECK_TRUE(onecat_rope_fill_fp64_rows(d_rows.ptr, d_positions.ptr, 0, 16, 64,
+                                        10000.0, 1.0, 0,
+                                        st) == ONECAT_ERR_INVALID_ARG,
+             "an empty position list is refused");
+  CHECK_TRUE(onecat_rope_fill_fp64_rows(d_rows.ptr, d_positions.ptr, 1, 16, 63,
+                                        10000.0, 1.0, 0,
+                                        st) == ONECAT_ERR_INVALID_ARG,
+             "an odd rotary dimension is refused");
+  return true;
+}
+
 // ============================================================================
 // Test 2: Fused QK-Norm + Partial RoPE (64/256) + KV Write (FP16, INT8, FP8)
 // ============================================================================
@@ -7442,6 +7520,7 @@ int main(int argc, char** argv) {
     ok &= test_paged_gqa_decode_window(sess, st);
   } else {
     ok &= test_rope_init_fp64_cache(sess, st);
+    ok &= test_rope_fill_fp64_rows(sess, st);
     ok &= test_qk_norm_rope_kv_write(sess, st);
     ok &= test_qk_norm_mrope_kv_write(sess, st);
     ok &= test_paged_attention_all(sess, st);

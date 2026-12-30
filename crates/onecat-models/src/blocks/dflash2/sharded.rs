@@ -24,7 +24,7 @@ use super::ctx_kv::dflash2_allow_qpn8_ctx_gemm;
 use super::weights::linear_forward_m8_or_fast;
 use super::{
     DFlash2CtxScratchRef, DFlash2DraftHeadMode, DFlash2RoundLayout, DFlash2Shared, PackedM8Weight,
-    SharedDFlash2Engine,
+    SharedDFlash2Engine, StepRope,
 };
 
 /// Looks up DFlash2 draft query token embeddings, transparently handling both TP vocab-sharded
@@ -639,7 +639,7 @@ impl DFlash2Shared {
         &self,
         d_ctx_kv_all: &DeviceBuffer,
         cur_toks_i32: i32,
-        pos_chunk_ptr: DevicePtr,
+        rope: StepRope,
         slot_chunk_ptr: DevicePtr,
         stream: OnecatStream,
     ) -> Result<()> {
@@ -655,8 +655,8 @@ impl DFlash2Shared {
             k_norm_ptrs: DevicePtr::slice_as_raw_ptrs(&k_norm_ptrs),
             k_cache_ptrs: DeviceMutPtr::slice_as_raw_ptrs(&k_cache_ptrs),
             v_cache_ptrs: DeviceMutPtr::slice_as_raw_ptrs(&v_cache_ptrs),
-            cos_sin_cache: self.cos_sin_cache.as_ptr(),
-            positions: pos_chunk_ptr.as_typed_ptr::<i32>(),
+            cos_sin_cache: rope.cos_sin_cache.as_ptr(),
+            positions: rope.positions.as_typed_ptr::<i32>(),
             slot_mapping: slot_chunk_ptr.as_typed_ptr::<i32>(),
             num_layers: n_layers as i32,
             num_tokens: cur_toks_i32,
