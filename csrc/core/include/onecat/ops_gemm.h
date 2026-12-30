@@ -80,6 +80,29 @@ OnecatStatus onecat_gemm_nvfp4_cached(OnecatSession sess,
                                       size_t* out_kept_bytes,
                                       OnecatStream stream);
 
+// Head-batched GEMM: out[t, h, :n] = x[t, h, :k] @ w[h] for every token t and
+// head h, with w[h] a row-major [k, n] matrix (FP32 accumulation). In the sm_70
+// and sm_75 libraries a few rows (2 to 8 on Volta, 2 to 16 on Turing) of a
+// product in the range of the tensor-core kernel
+// (csrc/core/kernels/gemm/fp16_head_batched.cuh), with 16-byte aligned x
+// and w, run on that kernel, which reads every weight once for all rows;
+// every other call, and every call in the sm_80 and sm_86 libraries, runs on
+// cuBLAS. Both accumulate in FP32 and round once to FP16; they differ in the
+// order of the sum over k.
+typedef struct OnecatGemmFp16HeadBatchedDesc {
+  const void* x;  // [M, H, K] FP16
+  const void* w;  // [H, K, N] FP16
+  void* out;      // [M, H, N] FP16
+  int32_t m;
+  int32_t heads;
+  int32_t k;
+  int32_t n;
+} OnecatGemmFp16HeadBatchedDesc;
+
+OnecatStatus onecat_gemm_fp16_head_batched(
+    OnecatSession sess, const OnecatGemmFp16HeadBatchedDesc* desc,
+    OnecatStream stream);
+
 // Offline/load-time NVFP4 layout repacker (Raw [N, K/2] + [N, K/16] -> SM70
 // QPN2). Signature preserved for direct onecat-weights loader call site.
 OnecatStatus onecat_repack_nvfp4_to_qpn2(OnecatSession sess,

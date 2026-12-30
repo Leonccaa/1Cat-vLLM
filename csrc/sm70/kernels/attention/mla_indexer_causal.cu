@@ -1061,7 +1061,7 @@ OnecatStatus onecat_attn_paged_latent_write_fp16(
   if (!desc->src_fp16 || !desc->kv_cache_fp16 || !desc->block_table ||
       !desc->token_to_seq || !desc->positions ||
       desc->max_blocks_per_seq <= 0 || desc->block_size <= 0 ||
-      (desc->ratio != 1 && desc->ratio != 2) ||
+      (desc->ratio != 1 && desc->ratio != 2 && desc->ratio != 4) ||
       (desc->block_size % desc->ratio) != 0 || desc->dim <= 0 ||
       (desc->dim & 7) != 0) {
     onecat::detail::set_last_error(

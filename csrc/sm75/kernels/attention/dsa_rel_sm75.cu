@@ -955,14 +955,17 @@ __global__ __launch_bounds__(128, 4) void paged_latent_write_fp16_sm75_kernel(
   const int32_t tok = static_cast<int32_t>(blockIdx.x);
   if (tok >= num_tokens) return;
   const int32_t pos = positions[tok];
-  if (ratio > 1 && (pos % ratio) != (ratio - 1)) return;
-  const int32_t cpos = pos / max(1, ratio);
+  if (pos < 0 || (ratio > 1 && (pos % ratio) != (ratio - 1))) return;
   const int32_t seq = token_to_seq[tok];
-  const int32_t blk =
-      block_table[static_cast<size_t>(seq) * max_blocks + (cpos / block_size)];
+  if (seq < 0) return;
+  // block_size counts tokens: a block holds block_size / ratio compressed rows.
+  const int32_t lb = pos / block_size;
+  if (lb >= max_blocks) return;
+  const int32_t blk = block_table[static_cast<size_t>(seq) * max_blocks + lb];
   if (blk < 0) return;
-  const int32_t boff = cpos % block_size;
-  half* dst = cache + (static_cast<size_t>(blk) * block_size + boff) * dim;
+  const int32_t comp_bs = block_size / max(1, ratio);
+  const int32_t boff = (pos % block_size) / max(1, ratio);
+  half* dst = cache + (static_cast<size_t>(blk) * comp_bs + boff) * dim;
   const half* sp = src + static_cast<size_t>(tok) * dim;
   for (int d = static_cast<int32_t>(threadIdx.x); d < dim; d += 128) {
     dst[d] = sp[d];
@@ -1379,7 +1382,22 @@ extern "C" OnecatStatus onecat_attn_c2_pool_norm_fp16(
 
 extern "C" OnecatStatus onecat_attn_paged_latent_write_fp16(
     const OnecatPagedLatentWriteDesc* desc, OnecatStream stream) {
-  if (!desc || desc->num_tokens <= 0) return ONECAT_OK;
+  if (!desc) {
+    onecat::detail::set_last_error(
+        "onecat_attn_paged_latent_write_fp16: null desc");
+    return ONECAT_ERR_INVALID_ARG;
+  }
+  if (desc->num_tokens <= 0) return ONECAT_OK;
+  if (!desc->src_fp16 || !desc->kv_cache_fp16 || !desc->block_table ||
+      !desc->token_to_seq || !desc->positions ||
+      desc->max_blocks_per_seq <= 0 || desc->block_size <= 0 ||
+      (desc->ratio != 1 && desc->ratio != 2 && desc->ratio != 4) ||
+      (desc->block_size % desc->ratio) != 0 || desc->dim <= 0 ||
+      (desc->dim & 7) != 0) {
+    onecat::detail::set_last_error(
+        "onecat_attn_paged_latent_write_fp16: invalid args");
+    return ONECAT_ERR_INVALID_ARG;
+  }
   onecat::detail::ScopedDevice dg(onecat::detail::unwrap_stream_device(stream));
   if (dg.err != cudaSuccess) return onecat::detail::check_cuda(dg.err, "plw");
   paged_latent_write_fp16_sm75_kernel<<<

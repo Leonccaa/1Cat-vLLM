@@ -7,10 +7,10 @@ use std::ffi::c_void;
 use anyhow::{Result, bail};
 use onecat_sys::ffi::{
     OnecatDequantNvfp4Desc, OnecatDequantWna16Desc, OnecatGemmFp8Desc, OnecatGemmFp16Desc,
-    OnecatGemmFp16HmmaDesc, OnecatGemmFp16M8PackedDesc, OnecatGemmFp16MultiDesc,
-    OnecatGemmFp16StackDesc, OnecatGemmFp16StridedBatchedDesc, OnecatGemmGgufDesc,
-    OnecatGemmInt8Qpn8Desc, OnecatGemmNvfp4Desc, OnecatGemmWna16Desc, OnecatGgmlType,
-    OnecatNvfp4DirectPushDesc, OnecatNvfp4QkvzBaDesc, OnecatNvfp4Qpn2ExDesc,
+    OnecatGemmFp16HeadBatchedDesc, OnecatGemmFp16HmmaDesc, OnecatGemmFp16M8PackedDesc,
+    OnecatGemmFp16MultiDesc, OnecatGemmFp16StackDesc, OnecatGemmFp16StridedBatchedDesc,
+    OnecatGemmGgufDesc, OnecatGemmInt8Qpn8Desc, OnecatGemmNvfp4Desc, OnecatGemmWna16Desc,
+    OnecatGgmlType, OnecatNvfp4DirectPushDesc, OnecatNvfp4QkvzBaDesc, OnecatNvfp4Qpn2ExDesc,
     OnecatNvfp4Qpn2Split4Desc, OnecatStatus, OnecatStream,
 };
 use onecat_sys::{Comm, Session, check, ffi};
@@ -55,6 +55,16 @@ pub fn gemm_fp16(sess: &Session, desc: &OnecatGemmFp16Desc, stream: OnecatStream
 /// before the first exchange.
 pub fn load_gemm_code(sess: &Session, stream: OnecatStream) -> Result<()> {
     check(unsafe { ffi::onecat_gemm_fp16_load_code(sess.raw(), stream) })?;
+    Ok(())
+}
+
+#[inline]
+pub fn gemm_fp16_head_batched(
+    sess: &Session,
+    desc: &OnecatGemmFp16HeadBatchedDesc,
+    stream: OnecatStream,
+) -> Result<()> {
+    check(unsafe { ffi::onecat_gemm_fp16_head_batched(sess.raw(), desc, stream) })?;
     Ok(())
 }
 
