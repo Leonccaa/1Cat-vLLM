@@ -17,6 +17,7 @@ use tracing::{error, info};
 use crate::request::TokenLogprobInfo;
 
 use super::host_kv_slab::SharedHostKvRegistry;
+use super::lane_boot::admits_decode_graph;
 use super::rank_worker_init::{ActiveRankState, RankCtx, query_used_vram, rank_worker_init};
 use super::sampler::{
     execute_sparse_spec_rejection, execute_sparse_spec_rejection_masked, sample_standard_step,
@@ -571,11 +572,7 @@ fn execute_rank_step(
         st.runner
             .restore_gdn_states(&step.restore_gdn_copies, stream)?;
     }
-    let allow_decode_graph = ctx
-        .model_cfg
-        .family
-        .supports_decode_graph_with_rope_deltas()
-        || step.input.rope_pos_deltas.is_empty();
+    let allow_decode_graph = admits_decode_graph(&step.input, ctx.model_cfg.family);
 
     let replay_graph =
         resolve_decode_graph_key(ctx, st, allow_decode_graph, step.graph_bucket, stream)?;

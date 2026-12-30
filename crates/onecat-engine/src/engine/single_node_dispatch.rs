@@ -284,7 +284,12 @@ pub(super) fn recv_rank0_tokens_with_adoption(
     }
 }
 
-fn pick_bucket(buckets: &[usize], num_seqs: i32, kv_len: i32, max_kv: i32) -> Option<usize> {
+pub(super) fn pick_bucket(
+    buckets: &[usize],
+    num_seqs: i32,
+    kv_len: i32,
+    max_kv: i32,
+) -> Option<usize> {
     (kv_len <= max_kv).then(|| {
         buckets
             .iter()

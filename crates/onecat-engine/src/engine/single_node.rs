@@ -85,7 +85,7 @@ pub(super) fn coordinator_loop<T: TokenizerDecode + 'static>(
     let mut pending_controls = PendingControls::default();
     let mut is_sleeping = false;
     let mut main_dirty = MainStreamDirty::default();
-    let mut captured_graphs = CapturedGraphTracker::default();
+    let mut captured_graphs = CapturedGraphTracker::new(sched_cfg.model_family);
     let mut last_kv_overflow_active = false;
     let mut fatal_exit = false;
     let world_size = worker_done_rxs.len();
