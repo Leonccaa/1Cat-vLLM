@@ -128,13 +128,15 @@ fn pp_mode_keeps_full_chunk_budget_and_runs_uninterrupted_prefill_burst() {
 }
 
 #[test]
-fn small_prefills_coalesce_during_decode_until_4096_tokens_or_1500ms_deadline() {
+fn small_prefills_interrupt_decode_at_most_every_1500ms_unless_4096_tokens_wait() {
     let now = Instant::now();
     let mut c = StepBudgetController::default();
     c.set_pp_stages(4);
     assert_eq!(c.prefill_budget(4096, true), 4096);
 
     let t_recent = now.checked_sub(Duration::from_millis(200)).unwrap_or(now);
+    c.after_prefill(true, true, 1, t_recent);
+    c.clear_prefill_turn();
     let running = vec![
         make_seq(1, 1024, 1024, t_recent),
         make_seq(2, 800, 0, t_recent),
@@ -153,9 +155,10 @@ fn small_prefills_coalesce_during_decode_until_4096_tokens_or_1500ms_deadline() 
     assert!(!c.decode_due(&tail_only, 4096, now));
 
     c.clear_prefill_turn();
-    let t_old = now.checked_sub(Duration::from_millis(1600)).unwrap_or(now);
-    let one_old_small = vec![make_seq(1, 1024, 1024, t_old), make_seq(5, 300, 0, t_old)];
-    assert!(!c.decode_due(&one_old_small, 4096, now));
+    let one_small = vec![make_seq(1, 1024, 1024, t_recent), make_seq(5, 300, 0, now)];
+    assert!(c.decode_due(&one_small, 4096, now));
+    assert!(c.decode_due(&one_small, 4096, now + Duration::from_millis(1299)));
+    assert!(!c.decode_due(&one_small, 4096, now + Duration::from_millis(1300)));
 }
 
 #[test]
@@ -167,6 +170,8 @@ fn interactive_deadlines_keep_bulk_and_single_stage_defaults() {
         c.set_interactive_pp(true);
         c.set_pp_stages(pp);
         let running = [make_seq(1, 512, 512, start), make_seq(2, 1025, 896, start)];
+        c.after_prefill(true, true, 1, start);
+        c.clear_prefill_turn();
         assert!(c.decode_due(&running, 2048, start + Duration::from_millis(74)));
         assert!(!c.decode_due(&running, 2048, start + Duration::from_millis(75)));
         c.clear_prefill_turn();
@@ -617,24 +622,20 @@ fn scheduler_telemetry_tracks_phase_shares_itl_and_preemptions() {
 
 #[test]
 fn pp2_phase_budget_coalesces_at_200ms_and_caps_long_ctx_mixed_chunk() {
-    let now = Instant::now();
+    let interrupted = Instant::now();
+    let now = interrupted + Duration::from_millis(200);
     let mut c = StepBudgetController::default();
     c.set_pp_stages(2);
 
-    // Small prefill coalesces while decode runs, then flushes at 200ms deadline.
-    let t_recent = now.checked_sub(Duration::from_millis(100)).unwrap_or(now);
-    let recent_small = vec![
-        make_seq(1, 1024, 1024, t_recent),
-        make_seq(2, 300, 0, t_recent),
+    // After an interruption a small prefill coalesces while decode runs, then flushes at 200ms.
+    let small = vec![
+        make_seq(1, 1024, 1024, interrupted),
+        make_seq(2, 300, 0, interrupted),
     ];
-    assert!(c.decode_due(&recent_small, 4096, now));
-
-    let t_expired = now.checked_sub(Duration::from_millis(250)).unwrap_or(now);
-    let expired_small = vec![
-        make_seq(1, 1024, 1024, t_expired),
-        make_seq(2, 300, 0, t_expired),
-    ];
-    assert!(!c.decode_due(&expired_small, 4096, now));
+    c.after_prefill(true, true, 1, interrupted);
+    c.clear_prefill_turn();
+    assert!(c.decode_due(&small, 4096, interrupted + Duration::from_millis(199)));
+    assert!(!c.decode_due(&small, 4096, now));
 
     // >= 128K mixed prefill caps chunk to 2048 while pure prefill stays at 4096.
     let mut long_prefill = make_seq(3, 200_000, 150_000, now);
@@ -689,3 +690,6 @@ fn interactive_pp_bounds_the_mixed_chunk_at_every_context_length() {
         }
     }
 }
+
+#[path = "mixed_load_tests.rs"]
+mod mixed_load;

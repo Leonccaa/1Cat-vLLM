@@ -170,7 +170,7 @@ impl SM70ExecutionPlan {
         enable_dcp: bool,
         scheduler: SchedulerPolicyConfig,
     ) -> Result<Self> {
-        scheduler.validate()?;
+        scheduler.validate_for_stages(config.pp_size)?;
         // Fixed before any capacity decision so every KV backend gets the same positions.
         let qwen4_rope = model_cfg.resolve_qwen4_rope(config.max_context)?;
         if !matches!(config.tp_size, 1 | 2 | 4 | 8) {

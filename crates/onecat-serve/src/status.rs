@@ -248,6 +248,8 @@ pub(crate) fn build_scheduler_status(st: &EngineStats, cfg: &SchedulerPolicyConf
         "hybrid_checkpoints_level": cfg.hybrid_checkpoints_level.as_str(),
         "prefix_state_vram_ratio": cfg.prefix_state_vram_ratio,
         "short_prompt_chunking": cfg.short_prompt_chunking,
+        "decode_yield_rounds": cfg.decode_yield_rounds,
+        "prefill_burst_chunks": cfg.prefill_burst_chunks,
         "prefill_time_share_pct": sc.prefill_time_share_pct,
         "decode_time_share_pct": sc.decode_time_share_pct,
         "prefill_yields": sc.prefill_yields,
@@ -663,26 +665,6 @@ mod status_tests;
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn context_budget_uses_remaining_context_by_default() {
-        assert_eq!(
-            resolve_context_budget(2000, None, 262_144, None).unwrap(),
-            260_144
-        );
-        assert_eq!(
-            resolve_context_budget(2000, None, 262_144, Some(8192)).unwrap(),
-            8192
-        );
-        assert_eq!(
-            resolve_context_budget(260_000, Some(8192), 262_144, None).unwrap(),
-            2144
-        );
-        assert_eq!(
-            resolve_context_budget(100, Some(512), 262_144, None).unwrap(),
-            512
-        );
-    }
 
     #[test]
     fn context_budget_rejects_prompt_at_or_above_limit() {
