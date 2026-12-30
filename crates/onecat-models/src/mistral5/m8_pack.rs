@@ -13,7 +13,7 @@ use onecat_ops::mem as ops_mem;
 use onecat_ops::tensor as ops_tensor;
 use onecat_ops::{
     DeviceBuffer, DeviceMutPtr, DevicePtr, OnecatGemmFp16M8PackedDesc, OnecatSliceCopyDesc,
-    OnecatStream, Session, device_query,
+    OnecatStream, Session, device_free_vram,
 };
 use onecat_plan::ModelConfig;
 use tracing::info;
@@ -649,7 +649,7 @@ pub(super) fn pack_mistral5_static_m8(
     }
     let d = StaticM8Dims::from_model_cfg(model_cfg, tp_size, rank);
     let est_bytes = estimate_static_m8_bytes(weights, d);
-    let free_b = device_query(sess.device_id())?.free_vram_bytes as usize;
+    let free_b = device_free_vram(sess.device_id())? as usize;
     if est_bytes == 0 || free_b < est_bytes.saturating_add(MIN_FREE_AFTER_STATIC_M8) {
         return Ok(());
     }

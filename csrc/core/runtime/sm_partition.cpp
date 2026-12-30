@@ -37,6 +37,7 @@ struct DriverApi {
   decltype(&cuInit) init = nullptr;
   decltype(&cuDriverGetVersion) driver_get_version = nullptr;
   decltype(&cuDeviceGet) device_get = nullptr;
+  decltype(&cuDevicePrimaryCtxGetState) primary_ctx_get_state = nullptr;
   decltype(&cuGetErrorName) get_error_name = nullptr;
   decltype(&cuGetErrorString) get_error_string = nullptr;
 #if defined(CUDA_VERSION) && CUDA_VERSION >= 12050
@@ -67,7 +68,9 @@ const DriverApi& get_driver_api() {
     g_driver.core_ok =
         load_sym_opt(h, "cuInit", g_driver.init) &&
         load_sym_opt(h, "cuDriverGetVersion", g_driver.driver_get_version) &&
-        load_sym_opt(h, "cuDeviceGet", g_driver.device_get);
+        load_sym_opt(h, "cuDeviceGet", g_driver.device_get) &&
+        load_sym_opt(h, "cuDevicePrimaryCtxGetState",
+                     g_driver.primary_ctx_get_state);
     (void)load_sym_opt(h, "cuGetErrorName", g_driver.get_error_name);
     (void)load_sym_opt(h, "cuGetErrorString", g_driver.get_error_string);
 #if defined(CUDA_VERSION) && CUDA_VERSION >= 12050
@@ -153,6 +156,31 @@ int32_t query_driver_version_best_effort(const DriverApi& drv) noexcept {
 }
 
 }  // namespace
+
+namespace onecat::detail {
+
+OnecatStatus primary_context_active(int device, bool* out_active) {
+  const DriverApi& drv = get_driver_api();
+  if (!drv.core_ok) {
+    set_last_error(
+        "primary_context_active: the CUDA driver API is not available");
+    return ONECAT_ERR_CUDA;
+  }
+  CUdevice dev = 0;
+  unsigned int flags = 0;
+  int active = 0;
+  if (drv.init(0) != CUDA_SUCCESS || drv.device_get(&dev, device) != CUDA_SUCCESS ||
+      drv.primary_ctx_get_state(dev, &flags, &active) != CUDA_SUCCESS) {
+    set_last_error(
+        "primary_context_active: cuDevicePrimaryCtxGetState failed for device %d",
+        device);
+    return ONECAT_ERR_CUDA;
+  }
+  *out_active = active != 0;
+  return ONECAT_OK;
+}
+
+}  // namespace onecat::detail
 
 struct OnecatSmPartitionImpl {
   OnecatStreamImpl stream_wrapper{};

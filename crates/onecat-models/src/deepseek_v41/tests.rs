@@ -8,7 +8,7 @@ use std::time::Instant;
 
 use anyhow::Result;
 use onecat_ops::mem as ops_mem;
-use onecat_ops::{Comm, GraphCache, Session, probe_all_devices};
+use onecat_ops::{Comm, GraphCache, Session};
 use onecat_plan::{EngineConfig, ModelConfig, SM70ExecutionPlan};
 use onecat_weights::{LoadOptions, WeightArena};
 
@@ -53,7 +53,7 @@ fn run_stage_verify6_and_dspark_bench(stage_name: &str, stage: usize, dspark: bo
         ..EngineConfig::default()
     };
 
-    let hw = probe_all_devices()?;
+    let hw = SM70ExecutionPlan::probe_devices(&cfg)?;
     let model_cfg = ModelConfig::from_engine_config(&cfg)?;
     let plan = SM70ExecutionPlan::resolve(&cfg, &hw, &model_cfg)?;
     let barrier = Arc::new(Barrier::new(tp));

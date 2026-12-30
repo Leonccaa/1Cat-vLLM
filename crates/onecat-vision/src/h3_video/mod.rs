@@ -163,7 +163,7 @@ impl Pipeline {
         let count = if options.two_devices { 2 } else { 4 };
         let mut free = u64::MAX;
         for id in 0..count {
-            free = free.min(onecat_ops::device_query(id)?.free_vram_bytes);
+            free = free.min(onecat_ops::device_free_vram(id)?);
         }
         // On 4x 32GB V100 with >=25 GiB free, unpack DiT INT8 + merge Turbo LoRA into FP16 once
         // at load time for zero runtime dequant/LoRA overhead; keep TE packed INT8 for 15s VRAM headroom.

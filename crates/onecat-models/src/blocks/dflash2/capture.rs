@@ -409,9 +409,9 @@ impl SharedDFlash2Engine {
             .saturating_add(temp_extra)
             .saturating_add(512 * 1024 * 1024);
         let local_ok: i32 = i32::from(
-            onecat_ops::runtime::device_query(sess.device_id())
+            onecat_ops::runtime::device_free_vram(sess.device_id())
                 .ok()
-                .is_none_or(|info| (info.free_vram_bytes as usize) >= required_free),
+                .is_none_or(|free| (free as usize) >= required_free),
         );
         let all_ok = if let (true, Some(c)) = (tp > 1, comm) {
             lm_head

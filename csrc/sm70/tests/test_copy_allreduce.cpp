@@ -536,11 +536,9 @@ bool test_zero_vram_staging_large_tensor() {
   constexpr size_t kLargeCount = (32u * 1024u * 1024u);  // 64 MiB FP16
   RankBuf bufs[kRanks];
   EXPECT(alloc_bufs(g, bufs, ONECAT_DTYPE_FP16, kLargeCount), "allocation failed");
-  size_t free_before[kRanks] = {};
+  uint64_t free_before[kRanks] = {};
   for (int32_t r = 0; r < kRanks; ++r) {
-    OnecatDeviceInfo info = {};
-    EXPECT_OK(onecat_device_query(r, &info));
-    free_before[r] = info.free_vram_bytes;
+    EXPECT_OK(onecat_device_free_vram(r, &free_before[r]));
   }
   EXPECT(run_ranks([&](int32_t r) {
            return fill(r, bufs[r], 7, g.compute[r]) &&
@@ -550,10 +548,10 @@ bool test_zero_vram_staging_large_tensor() {
          }),
          "64 MiB host-reduce all-reduce failed");
   for (int32_t r = 0; r < kRanks; ++r) {
-    OnecatDeviceInfo info = {};
-    EXPECT_OK(onecat_device_query(r, &info));
+    uint64_t free_after = 0;
+    EXPECT_OK(onecat_device_free_vram(r, &free_after));
     // Allow minor driver-internal event/stream metadata (< 4 MiB), never W * 64 MiB = 128 MiB.
-    EXPECT(free_before[r] <= info.free_vram_bytes + (4u << 20),
+    EXPECT(free_before[r] <= free_after + (4u << 20),
            "host-reduce copy path must not allocate tensor-sized GPU VRAM staging");
   }
   free_bufs(g, bufs);

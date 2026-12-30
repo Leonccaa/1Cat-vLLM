@@ -106,7 +106,7 @@ fn pp_plan(pd_role: PdRole) -> SM70ExecutionPlan {
         sm_clock_mhz: 1530,
         mem_clock_mhz: 877,
         total_vram_bytes: 32 * gib,
-        free_vram_bytes: 31 * gib,
+        free_vram_bytes: Some(31 * gib),
         nvlink_peers_mask: 0,
         ecc_uncorrected: 0,
         name: "Tesla V100-SXM2-32GB".to_string(),

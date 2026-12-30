@@ -888,7 +888,7 @@ constexpr OnecatAbiLayoutEntry kAbiLayoutTable[] = {
     ONECAT_ABI_FIELD(OnecatDeviceInfo, device_id), ONECAT_ABI_FIELD(OnecatDeviceInfo, sm_major),
     ONECAT_ABI_FIELD(OnecatDeviceInfo, sm_minor), ONECAT_ABI_FIELD(OnecatDeviceInfo, sm_count),
     ONECAT_ABI_FIELD(OnecatDeviceInfo, sm_clock_mhz), ONECAT_ABI_FIELD(OnecatDeviceInfo, mem_clock_mhz),
-    ONECAT_ABI_FIELD(OnecatDeviceInfo, total_vram_bytes), ONECAT_ABI_FIELD(OnecatDeviceInfo, free_vram_bytes),
+    ONECAT_ABI_FIELD(OnecatDeviceInfo, total_vram_bytes),
     ONECAT_ABI_FIELD(OnecatDeviceInfo, nvlink_peers_mask), ONECAT_ABI_FIELD(OnecatDeviceInfo, ecc_uncorrected),
     ONECAT_ABI_FIELD(OnecatDeviceInfo, name),
     ONECAT_ABI_SIZE(OnecatVramPoolStats),

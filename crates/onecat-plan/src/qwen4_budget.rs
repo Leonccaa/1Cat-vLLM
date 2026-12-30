@@ -719,7 +719,7 @@ mod tests {
             sm_clock_mhz: 1530,
             mem_clock_mhz: 877,
             total_vram_bytes: 34_069_626_880,
-            free_vram_bytes: 33_600_000_000,
+            free_vram_bytes: Some(33_600_000_000),
             nvlink_peers_mask: 0,
             ecc_uncorrected: 0,
             name: "Tesla V100-SXM2-32GB".to_string(),

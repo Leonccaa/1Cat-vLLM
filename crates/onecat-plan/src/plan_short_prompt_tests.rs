@@ -23,7 +23,7 @@ fn two_16gb_v100s() -> Vec<DeviceInfo> {
             sm_clock_mhz: 1530,
             mem_clock_mhz: 877,
             total_vram_bytes: 16 * GIB,
-            free_vram_bytes: 15 * GIB + 512 * 1024 * 1024,
+            free_vram_bytes: Some(15 * GIB + 512 * 1024 * 1024),
             nvlink_peers_mask: 0b11 & !(1u32 << id),
             ecc_uncorrected: 0,
             name: "Tesla V100-SXM2-16GB".to_string(),

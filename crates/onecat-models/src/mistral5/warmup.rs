@@ -8,7 +8,9 @@ use std::sync::{Arc, Barrier};
 use anyhow::Result;
 use onecat_ops::comm as ops_comm;
 use onecat_ops::mem as ops_mem;
-use onecat_ops::{Comm, DeviceMutPtr, DevicePtr, OnecatDtype, OnecatStream, Session, device_query};
+use onecat_ops::{
+    Comm, DeviceMutPtr, DevicePtr, OnecatDtype, OnecatStream, Session, device_free_vram,
+};
 
 use crate::LinearWeight;
 
@@ -190,7 +192,7 @@ pub(super) fn warmup_mistral5_lockstep(
         hidden,
     );
     let live_free_down = lockstep_phase(barrier, abort, || {
-        Ok(device_query(sess.device_id())?.free_vram_bytes as usize)
+        Ok(device_free_vram(sess.device_id())? as usize)
     })?;
     let [min_pre_down, min_live_down, max_down_est, _, max_floor_down] = comm_sync_vram_bounds(
         sess,
@@ -308,7 +310,7 @@ pub(super) fn warmup_mistral5_lockstep(
         (0, 0)
     };
     let live_free = lockstep_phase(barrier, abort, || {
-        Ok(device_query(sess.device_id())?.free_vram_bytes as usize)
+        Ok(device_free_vram(sess.device_id())? as usize)
     })?;
     let down_rep_used = if allow_down_rep { down_rep_est } else { 0 };
     let [min_pre, min_live, max_q8, max_q4_tot, max_floor] = comm_sync_vram_bounds(
@@ -349,7 +351,7 @@ pub(super) fn warmup_mistral5_lockstep(
         estimate_static_m8_bytes(&rank.shared.weights, m8_dims)
     };
     let live_after_qpn = lockstep_phase(barrier, abort, || {
-        Ok(device_query(sess.device_id())?.free_vram_bytes as usize)
+        Ok(device_free_vram(sess.device_id())? as usize)
     })?;
     let [min_pre_m8, min_live_m8, max_est_m8, _, max_floor_m8] = comm_sync_vram_bounds(
         sess,

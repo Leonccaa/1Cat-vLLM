@@ -119,11 +119,21 @@ void free_to_host(OnecatStreamImpl& s) noexcept;
 // on NVLink hardware and provides an explicit escape hatch on flaky PCIe/ACS hosts).
 bool is_nvlink_disabled_by_env() noexcept;
 
+// True when this process already holds the primary context of `device`
+// (driver API; creates no context).
+OnecatStatus primary_context_active(int device, bool* out_active);
+
 // RAII device switcher so multi-GPU calls on one host thread never leak device
-// state.
+// state. It restores the previous device only when this process already holds
+// that device's primary context: a thread that never chose a device has the
+// implicit default device 0 current, and cudaSetDevice(0) creates the primary
+// context of card 0 (CUDA 12), so restoring it would put a context and its
+// VRAM on card 0 in every process that touches any other card. Such a thread
+// stays on the first device it touched.
 struct ScopedDevice {
   int prev_device = -1;
   bool switched = false;
+  bool restore_prev = false;
   cudaError_t err = cudaSuccess;
 
   explicit ScopedDevice(int target_device) noexcept {
@@ -139,16 +149,22 @@ struct ScopedDevice {
       return;
     }
     if (cur != target_device) {
+      bool prev_has_context = false;
+      if (primary_context_active(cur, &prev_has_context) != ONECAT_OK) {
+        err = cudaErrorInitializationError;
+        return;
+      }
       err = cudaSetDevice(target_device);
       if (err == cudaSuccess) {
         prev_device = cur;
+        restore_prev = prev_has_context;
         switched = true;
       }
     }
   }
 
   ~ScopedDevice() noexcept {
-    if (switched && prev_device >= 0) {
+    if (switched && restore_prev && prev_device >= 0) {
       (void)cudaSetDevice(prev_device);
     }
   }

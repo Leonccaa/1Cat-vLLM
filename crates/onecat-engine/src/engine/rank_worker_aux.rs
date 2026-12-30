@@ -11,7 +11,7 @@ use onecat_models::{
     MTP_DRAFT_GRAPH_BASE, MTP_SYNC_GRAPH_BASE, MTP_VERIFY_GRAPH_BASE, MtpRoundInput, MtpSyncInput,
     StepInput, spec_graph_key,
 };
-use onecat_ops::{OnecatStream, device_query};
+use onecat_ops::{OnecatStream, device_free_vram};
 use onecat_plan::SpecAccelPolicy;
 use tracing::warn;
 
@@ -95,7 +95,7 @@ fn all_ranks_can_record(
         &ctx.lockstep_failed_gen,
         lockstep_gen,
         || {
-            let free = device_query(ctx.sess.device_id())?.free_vram_bytes;
+            let free = device_free_vram(ctx.sess.device_id())?;
             ensure!(
                 free >= min_free,
                 "only {} MiB of GPU memory are free (need {} MiB including vision reserve)",

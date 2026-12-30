@@ -234,12 +234,15 @@ bool test_device_session_events(int32_t dev_count) {
     CHECK_TRUE(info.sm_major >= 6, "unexpected SM major");
     CHECK_TRUE(info.sm_count > 0, "expected positive sm_count");
     CHECK_TRUE(info.total_vram_bytes > 0, "expected positive VRAM");
+    uint64_t free_bytes = 0;
+    CHECK_OK(onecat_device_free_vram(d, &free_bytes));
+    CHECK_TRUE(free_bytes <= info.total_vram_bytes, "free VRAM above total");
     std::printf(
         "  GPU %d: %s | SM%d%d | %d SMs | SM %d MHz / Mem %d MHz | "
         "VRAM %.2f/%.2f GiB | P2P mask 0x%x\n",
         info.device_id, info.name, info.sm_major, info.sm_minor, info.sm_count,
         info.sm_clock_mhz, info.mem_clock_mhz,
-        static_cast<double>(info.free_vram_bytes) / (1024.0 * 1024.0 * 1024.0),
+        static_cast<double>(free_bytes) / (1024.0 * 1024.0 * 1024.0),
         static_cast<double>(info.total_vram_bytes) / (1024.0 * 1024.0 * 1024.0),
         info.nvlink_peers_mask);
   }

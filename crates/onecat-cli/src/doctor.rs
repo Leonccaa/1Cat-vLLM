@@ -133,9 +133,7 @@ fn build_doctor_report(
             "sm_count": g.sm_count,
             "sm_clock_mhz": g.sm_clock_mhz,
             "mem_clock_mhz": g.mem_clock_mhz,
-            "free_vram_bytes": g.free_vram_bytes,
             "total_vram_bytes": g.total_vram_bytes,
-            "free_vram_gib": (g.free_vram_bytes as f64 / GIB * 100.0).round() / 100.0,
             "total_vram_gib": (g.total_vram_bytes as f64 / GIB * 100.0).round() / 100.0,
             "ecc_uncorrected": g.ecc_uncorrected,
             "nvlink_peers_mask": g.nvlink_peers_mask,
@@ -206,6 +204,7 @@ pub(crate) fn run_doctor(min_sm_clock: i32, json_out: bool) -> Result<()> {
     let abi = verify_abi_version()?;
     let backend = query_backend_info()?;
     let resolved_lib = resolve_active_backend_lib(&backend);
+    // Static properties only: free VRAM would need a CUDA context on every card (see `nvidia-smi`).
     let gpus = probe_all_devices()?;
     if gpus.is_empty() {
         bail!("no CUDA GPUs detected");
@@ -239,11 +238,11 @@ pub(crate) fn run_doctor(min_sm_clock: i32, json_out: bool) -> Result<()> {
     println!("Detected GPUs       : {}", gpus.len());
     println!(
         "{:<4} {:<26} {:<6} {:<4} {:<10} {:<10} {:<15} {:<6} {:<10}",
-        "ID", "Name", "Arch", "SMs", "SM_MHz", "Mem_MHz", "Free/Tot GiB", "ECC", "NVL_Mask"
+        "ID", "Name", "Arch", "SMs", "SM_MHz", "Mem_MHz", "Total GiB", "ECC", "NVL_Mask"
     );
     for g in &gpus {
         println!(
-            "{:<4} {:<26} SM{}.{:<2} {:<4} {:<10} {:<10} {:>5.2}/{:<8.2} {:<6} 0x{:08x}",
+            "{:<4} {:<26} SM{}.{:<2} {:<4} {:<10} {:<10} {:<15.2} {:<6} 0x{:08x}",
             g.device_id,
             g.name,
             g.sm_major,
@@ -251,7 +250,6 @@ pub(crate) fn run_doctor(min_sm_clock: i32, json_out: bool) -> Result<()> {
             g.sm_count,
             g.sm_clock_mhz,
             g.mem_clock_mhz,
-            g.free_vram_bytes as f64 / GIB,
             g.total_vram_bytes as f64 / GIB,
             g.ecc_uncorrected,
             g.nvlink_peers_mask,
@@ -344,7 +342,7 @@ mod tests {
             sm_clock_mhz: 1530,
             mem_clock_mhz: 877,
             total_vram_bytes: 32 * 1024 * 1024 * 1024,
-            free_vram_bytes: 31 * 1024 * 1024 * 1024,
+            free_vram_bytes: Some(31 * 1024 * 1024 * 1024),
             nvlink_peers_mask: 0,
             ecc_uncorrected: 0,
             name: name.to_string(),

@@ -13,7 +13,12 @@ extern "C" {
 
 // ---- Hardware Probe ----
 OnecatStatus onecat_device_count(int32_t* out_count);
+// Static properties of a card. Never creates a CUDA context, so it is safe to call for cards
+// this process does not use.
 OnecatStatus onecat_device_query(int32_t device_id, OnecatDeviceInfo* out_info);
+// Free VRAM of a card right now. Creates the primary context of `device_id` in this process
+// (cudaMemGetInfo needs it): call it only for cards the process runs on.
+OnecatStatus onecat_device_free_vram(int32_t device_id, uint64_t* out_free_bytes);
 
 // ---- Device Session (owns cuBLAS/cuBLASLt handles & primary streams) ----
 OnecatStatus onecat_session_create(int32_t device_id, OnecatSession* out_sess);

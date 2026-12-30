@@ -66,7 +66,7 @@ use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail};
 use onecat_ops::host::{CpuDmaLatencyGuard, set_tcp_busy_poll};
-use onecat_ops::{ONECAT_NCCL_ID_BYTES, probe_all_devices, verify_abi_version};
+use onecat_ops::{ONECAT_NCCL_ID_BYTES, verify_abi_version};
 use onecat_plan::{EngineConfig, ModelConfig, SM70ExecutionPlan};
 use tracing::{error, info, warn};
 
@@ -116,7 +116,7 @@ pub fn run_pp_worker_with_scheduler_config(
         .ok_or_else(|| anyhow::anyhow!("--pp-master <ip:port> is required for PP worker"))?;
 
     let abi = verify_abi_version()?;
-    let hw_infos = probe_all_devices()?;
+    let hw_infos = SM70ExecutionPlan::probe_devices(&config)?;
     let model_cfg = ModelConfig::from_engine_config(&config)?;
     let plan = SM70ExecutionPlan::resolve_with_scheduler_config(
         &config,

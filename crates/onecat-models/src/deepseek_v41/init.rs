@@ -7,7 +7,7 @@ use std::sync::Mutex;
 use anyhow::{Result, bail};
 use onecat_ops::mem as ops_mem;
 use onecat_ops::mla as ops_mla;
-use onecat_ops::{DeviceMutPtr, DevicePtr, Event, PinnedBuf, Session, Stream, device_query};
+use onecat_ops::{DeviceMutPtr, DevicePtr, Event, PinnedBuf, Session, Stream, device_free_vram};
 use onecat_plan::{AccelDecision, ModelConfig, SM70ExecutionPlan, SpecAccelPolicy};
 use onecat_weights::WeightArena;
 use tracing::info;
@@ -535,10 +535,10 @@ impl DeepseekV41Rank {
             .transpose()?
             .flatten()
             .map(Box::new);
-        let pre_ring_info = device_query(sess.device_id())?;
+        let pre_ring_free_vram = device_free_vram(sess.device_id())?;
         let num_prefix_slots = resolve_dsv41_prefix_snapshot_slots(
             plan.enable_prefix_cache && plan.scheduler.pd_role != onecat_plan::PdRole::Decode,
-            pre_ring_info.free_vram_bytes,
+            pre_ring_free_vram,
             headroom_bytes,
             ring_reserve_bytes,
             active_state_slots,
@@ -564,8 +564,8 @@ impl DeepseekV41Rank {
             let comp_bs = (block_size / r.max(1)) as usize;
             bytes_per_phys_block += comp_bs * (512 + 8 * 4 + 128 + 2 * 4);
         }
-        let dev_info = device_query(sess.device_id())?;
-        let avail_for_kv = dev_info.free_vram_bytes.saturating_sub(headroom_bytes);
+        let free_vram_bytes = device_free_vram(sess.device_id())?;
+        let avail_for_kv = free_vram_bytes.saturating_sub(headroom_bytes);
         let max_safe_phys = (avail_for_kv as usize)
             .saturating_sub(ring_reserve_bytes)
             .checked_div(bytes_per_phys_block)

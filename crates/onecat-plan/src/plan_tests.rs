@@ -23,7 +23,7 @@ fn make_v100(id: i32, nvlink_mask: u32, sm_clock_mhz: i32, ecc: u64) -> DeviceIn
         sm_clock_mhz,
         mem_clock_mhz: 877,
         total_vram_bytes: 32 * GIB,
-        free_vram_bytes: 31 * GIB,
+        free_vram_bytes: Some(31 * GIB),
         nvlink_peers_mask: nvlink_mask,
         ecc_uncorrected: ecc,
         name: "Tesla V100-SXM2-32GB".to_string(),
@@ -643,17 +643,17 @@ fn live_memory_limits_only_selected_ranks_and_loaded_arena_is_charged_once() {
     let resolve =
         |devices: &[DeviceInfo]| SM70ExecutionPlan::resolve(&cfg, devices, &qwen35_dense_cfg());
     let original = resolve(&hw).unwrap().vram;
-    hw[3].free_vram_bytes = 0;
+    hw[3].free_vram_bytes = Some(0);
     assert_eq!(
         resolve(&hw).unwrap().vram.num_kv_blocks,
         original.num_kv_blocks
     );
-    hw[1].free_vram_bytes = 30 * GIB;
+    hw[1].free_vram_bytes = Some(30 * GIB);
     assert_eq!(
         resolve(&hw).unwrap().vram.num_kv_blocks,
         original.num_kv_blocks
     );
-    hw[1].free_vram_bytes = 28 * GIB;
+    hw[1].free_vram_bytes = Some(28 * GIB);
     let v = resolve(&hw).unwrap().vram;
     assert!(v.num_kv_blocks < original.num_kv_blocks);
     assert_eq!(v.kv_capacity_tokens, (v.num_kv_blocks - 1) * cfg.block_size);
@@ -672,7 +672,7 @@ fn live_memory_limits_only_selected_ranks_and_loaded_arena_is_charged_once() {
     );
     let tight = v.for_loaded_rank(v.estimated_weights_bytes, 0, cfg.block_size);
     assert!(VramBudget::require_blocks(tight.num_kv_blocks, 16).is_err());
-    hw[1].free_vram_bytes = 0;
+    hw[1].free_vram_bytes = Some(0);
     assert!(resolve(&hw).is_err());
 }
 
@@ -730,7 +730,7 @@ fn tp2_27b_prefill_chunk_keeps_4096_on_32gb_and_steps_down_without_oom_on_16gb()
     let mut hw16 = full_mesh_v100s(2);
     for dev in &mut hw16 {
         dev.total_vram_bytes = 16 * GIB;
-        dev.free_vram_bytes = 15 * GIB + 512 * 1024 * 1024;
+        dev.free_vram_bytes = Some(15 * GIB + 512 * 1024 * 1024);
     }
 
     let q35_nvfp4 = qwen35_dense_cfg();

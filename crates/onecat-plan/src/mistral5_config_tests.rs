@@ -98,7 +98,7 @@ fn v100_mesh(n: usize, total_vram_bytes: u64, free_vram_bytes: u64, name: &str) 
             sm_clock_mhz: 1530,
             mem_clock_mhz: 877,
             total_vram_bytes,
-            free_vram_bytes,
+            free_vram_bytes: Some(free_vram_bytes),
             nvlink_peers_mask: all_bits & !(1u32 << id),
             ecc_uncorrected: 0,
             name: name.to_string(),

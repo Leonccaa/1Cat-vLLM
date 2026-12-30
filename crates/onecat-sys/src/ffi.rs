@@ -6,7 +6,7 @@
 
 use std::ffi::{c_char, c_void};
 
-pub const ONECAT_ABI_VERSION: u32 = 20401;
+pub const ONECAT_ABI_VERSION: u32 = 20402;
 pub const ONECAT_NCCL_ID_BYTES: usize = 128;
 
 // ============================================================================
@@ -217,7 +217,6 @@ pub struct OnecatDeviceInfo {
     pub sm_clock_mhz: i32,
     pub mem_clock_mhz: i32,
     pub total_vram_bytes: u64,
-    pub free_vram_bytes: u64,
     pub nvlink_peers_mask: u32,
     pub ecc_uncorrected: u64,
     pub name: [c_char; 64],
@@ -233,7 +232,6 @@ impl Default for OnecatDeviceInfo {
             sm_clock_mhz: 0,
             mem_clock_mhz: 0,
             total_vram_bytes: 0,
-            free_vram_bytes: 0,
             nvlink_peers_mask: 0,
             ecc_uncorrected: 0,
             name: [0; 64],
@@ -6432,6 +6430,7 @@ crate::onecat_ffi_dispatch! {
     pub fn onecat_query_backend_info(out: *mut OnecatBackendInfo) -> OnecatStatus;
     pub fn onecat_device_count(out_count: *mut i32) -> OnecatStatus;
     pub fn onecat_device_query(device_id: i32, out_info: *mut OnecatDeviceInfo) -> OnecatStatus;
+    pub fn onecat_device_free_vram(device_id: i32, out_free_bytes: *mut u64) -> OnecatStatus;
     pub fn onecat_session_create(device_id: i32, out_sess: *mut OnecatSession) -> OnecatStatus;
     pub fn onecat_session_destroy(sess: OnecatSession);
     pub fn onecat_session_device_id(sess: OnecatSession) -> i32;
