@@ -79,6 +79,7 @@ typedef struct OnecatHcNormDesc {
 OnecatStatus onecat_hc_rms_norm_fp16(const OnecatHcNormDesc* desc,
                                      OnecatStream stream);
 
+// output[i] = silu(x[i] * scale): the scale goes in before the SiLU.
 OnecatStatus onecat_silu_scale_fp16(const void* x, void* output, int64_t numel,
                                     float scale, OnecatStream stream);
 

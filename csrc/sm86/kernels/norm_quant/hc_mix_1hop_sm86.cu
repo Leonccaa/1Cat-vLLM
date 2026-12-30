@@ -727,7 +727,7 @@ __global__ __launch_bounds__(256, 4) void silu_scale_fp16_sm86_kernel(
   const int64_t idx =
       static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
   if (idx < numel) {
-    output[idx] = __float2half(silu_f32(__half2float(__ldg(input + idx))) * scale);
+    output[idx] = __float2half(silu_f32(__half2float(__ldg(input + idx)) * scale));
   }
 }
 

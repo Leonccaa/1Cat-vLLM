@@ -134,6 +134,7 @@ function(onecat_sm86_add_test target_name src_path)
 endfunction()
 
 onecat_sm86_add_test(test_abi_layout "${ONECAT_CORE_DIR}/tests/test_abi_layout.cu")
+onecat_sm86_add_test(test_hc_down_silu "${ONECAT_CORE_DIR}/tests/test_hc_down_silu.cu")
 
 file(GLOB ONECAT_SM86_TEST_SRCS CONFIGURE_DEPENDS
   "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_*.cu"
