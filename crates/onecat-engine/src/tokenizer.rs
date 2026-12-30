@@ -13,6 +13,8 @@ use fancy_regex::Regex;
 use serde::Deserialize;
 use serde_json::Value;
 
+use crate::tokenizer_parts::{cuts_out_no_blank, line_breaks_end_matches, normalizes_parts_alike};
+
 const DEFAULT_TEKKEN_SPECIAL_TOKENS: usize = 1000;
 
 fn default_num_special_tokens() -> usize {
@@ -447,30 +449,6 @@ pub enum OnecatTokenizer {
     Tekken(Arc<TekkenTokenizer>),
 }
 
-/// Whether `pattern` is one of GPT-4's family: a match that holds a line break ends with the last one of
-/// its run, or a slash behind it, and the line that follows is no part of it and does not change it.
-/// (In GPT-2's pattern it does: there the last line break before a word is a match of its own.)
-fn line_breaks_end_matches(pattern: &str) -> bool {
-    let Some(words) = pattern.strip_suffix(r"|\s*[\r\n]+|\s+(?!\S)|\s+") else {
-        return false;
-    };
-    // The character before a word, which is no line break, and punctuation with the line breaks behind.
-    let mut rest = words.to_string();
-    for harmless in [
-        r"[^\r\n\p{L}\p{N}]?",
-        r"[^\s\p{L}\p{N}]+[\r\n]*",
-        r"[^\s\p{L}\p{N}]+[\r\n/]*",
-        r"[^\s\p{L}\p{M}\p{N}]+[\r\n]*",
-    ] {
-        rest = rest.replace(harmless, "");
-    }
-    // Nothing else may take white space, or anything at all.
-    let blank = [
-        r"\s", r"\S", r"\r", r"\n", r"\w", r"\W", r"\D", r"\P", "[^", ".",
-    ];
-    blank.iter().all(|x| !rest.contains(x))
-}
-
 impl OnecatTokenizer {
     pub fn from_hf(tokenizer: tokenizers::Tokenizer) -> Self {
         Self::HuggingFace(Arc::new(tokenizer))
@@ -541,7 +519,7 @@ impl OnecatTokenizer {
             Self::HuggingFace(t) => t,
         };
         let normalizer = serde_json::to_value(t.get_normalizer()).ok()?;
-        let normalizer_ok = normalizer.is_null() || normalizer["type"] == "NFC";
+        let normalizer_ok = normalizes_parts_alike(&normalizer);
         let pre_tokenizer = serde_json::to_string(&t.get_pre_tokenizer()).ok()?;
         let added = t.get_added_tokens_decoder();
         let plain = added
@@ -576,22 +554,30 @@ impl OnecatTokenizer {
     pub fn splits_at_lines(&self) -> bool {
         let pattern = match self {
             Self::Tekken(t) => return line_breaks_end_matches(t.pattern.as_str()),
-            // `[Split by pattern, ByteLevel]`, as the chat models have it.
             Self::HuggingFace(t) => serde_json::to_value(t.get_pre_tokenizer()).ok(),
         };
-        let Some(pre) = pattern else { return false };
-        let (split, bytes) = (&pre["pretokenizers"][0], &pre["pretokenizers"][1]);
-        pre["type"] == "Sequence"
-            && pre["pretokenizers"].as_array().map(Vec::len) == Some(2)
-            && split["type"] == "Split"
-            && split["behavior"] == "Isolated"
-            && split["invert"] == false
+        // `[Split by pattern, ByteLevel]`, as the chat models have it, or with more splits in front, which cut
+        // out what holds no white space: a line break and the line behind it stay in one piece.
+        let Some(pre) = pattern.filter(|p| p["type"] == "Sequence") else {
+            return false;
+        };
+        let all = pre["pretokenizers"]
+            .as_array()
+            .map_or(&[][..], Vec::as_slice);
+        let [first @ .., last, bytes] = all else {
+            return false;
+        };
+        let by = |split: &serde_json::Value, fits: fn(&str) -> bool| {
+            split["type"] == "Split"
+                && split["behavior"] == "Isolated"
+                && split["invert"] == false
+                && split["pattern"]["Regex"].as_str().is_some_and(fits)
+        };
+        first.iter().all(|s| by(s, cuts_out_no_blank))
+            && by(last, line_breaks_end_matches)
             && bytes["type"] == "ByteLevel"
             && bytes["use_regex"] == false
             && bytes["add_prefix_space"] == false
-            && split["pattern"]["Regex"]
-                .as_str()
-                .is_some_and(line_breaks_end_matches)
     }
 
     pub fn is_tekken(&self) -> bool {
