@@ -41,9 +41,10 @@ constexpr int kStageK = 64;                    // K per A stage
 constexpr int kStageGroups = kStageK / 16;     // k16 groups per A stage
 constexpr int kThreads = 256;
 constexpr int kChunkHalves = 8;                // one 16-byte shared-memory chunk
-constexpr int kTilesPerHalf = 4;               // W13: tiles of gate (and of up)
+constexpr int kTilesPerHalf = kRows64W13Columns / 32;  // W13, gate (and up)
 constexpr int kTilesPerCta = kThreads / 32;    // one 32-column tile per warp
 constexpr int kW2Strip = kTilesPerCta * 32;    // W2 output columns per CTA
+static_assert(kW2Strip == kRows64W2Columns);
 
 // Dense 128-byte A rows (eight 16-byte chunks); chunk c of row r is stored at
 // c ^ (r & 7): ldmatrix (eight consecutive rows, one chunk) and the staging
@@ -356,9 +357,13 @@ union StageOrExchange {
 };
 
 // W13 + gated activation. Warps 0..3 accumulate gate, warps 4..7 up of the same
-// four 32-column tiles (128 intermediate columns per CTA).
-template <class Act>
-__global__ __launch_bounds__(kThreads, 2) void nvfp4_rows64_w13_sm75_kernel(
+// four 32-column tiles (128 intermediate columns per CTA). With kSkipEmptyBlocks
+// the gate exchange passes over the 16-row blocks that hold no row of the tile.
+// It takes as long for one row as for 64, which shows where most tiles are
+// part-filled and H is small.
+template <class Act, bool kSkipEmptyBlocks>
+__global__ __launch_bounds__(kThreads, kRows64CtasPerSm)
+void nvfp4_rows64_w13_sm75_kernel(
     WeightArgs weights, Act act, const half* __restrict__ x,
     half* __restrict__ act_sorted, const int32_t* __restrict__ perm,
     const MoeFp4TileDesc* __restrict__ tiles,
@@ -405,10 +410,12 @@ __global__ __launch_bounds__(kThreads, 2) void nvfp4_rows64_w13_sm75_kernel(
                          gate_tile * 32 + t * 2;
 #pragma unroll
   for (int pass = 0; pass < 2; ++pass) {
+    if (kSkipEmptyBlocks && pass * 32 >= rows) break;
     __syncthreads();
     if (!is_up) {
 #pragma unroll
       for (int mm = 0; mm < 2; ++mm) {
+        if (kSkipEmptyBlocks && (pass * 2 + mm) * 16 >= rows) break;
 #pragma unroll
         for (int n = 0; n < 4; ++n) {
           const float(&c)[4] = acc[pass * 2 + mm][n];
@@ -421,6 +428,7 @@ __global__ __launch_bounds__(kThreads, 2) void nvfp4_rows64_w13_sm75_kernel(
     if (is_up && valid) {
 #pragma unroll
       for (int mm = 0; mm < 2; ++mm) {
+        if (kSkipEmptyBlocks && (pass * 2 + mm) * 16 >= rows) break;
 #pragma unroll
         for (int n = 0; n < 4; ++n) {
           const float4 gate4 = smem.exchange[tile_in_cta][mm][n][lane];
@@ -444,7 +452,8 @@ __global__ __launch_bounds__(kThreads, 2) void nvfp4_rows64_w13_sm75_kernel(
 }
 
 // W2 (one 256-column output strip per CTA, no atomics).
-__global__ __launch_bounds__(kThreads, 2) void nvfp4_rows64_w2_sm75_kernel(
+__global__ __launch_bounds__(kThreads, kRows64CtasPerSm)
+void nvfp4_rows64_w2_sm75_kernel(
     WeightArgs weights, const float* __restrict__ gscales, float gscale_host,
     const half* __restrict__ act_sorted, half* __restrict__ out_slots,
     const int32_t* __restrict__ perm,
@@ -507,12 +516,12 @@ WeightArgs weight_args(const void* codes, const void* scales) {
           static_cast<const uint8_t*>(scales)};
 }
 
-template <bool IsGeglu>
+template <bool IsGeglu, bool kSkipEmptyBlocks>
 void launch_w13(const OnecatMoeNvfp4GroupedDesc& d, dim3 grid, const half* x,
                 half* act_sorted, const int32_t* perm,
                 const MoeFp4TileDesc* tiles, const int32_t* num_tiles,
                 cudaStream_t stream) {
-  nvfp4_rows64_w13_sm75_kernel<Nvfp4Act<IsGeglu>>
+  nvfp4_rows64_w13_sm75_kernel<Nvfp4Act<IsGeglu>, kSkipEmptyBlocks>
       <<<grid, kThreads, 0, stream>>>(
           weight_args(d.w13_codes, d.w13_scales),
           Nvfp4Act<IsGeglu>{d.w13_gscales, d.w13_global_scale_host,
@@ -528,14 +537,16 @@ OnecatStatus launch_nvfp4_rows64_w13(const OnecatMoeNvfp4GroupedDesc& d,
                                      const int32_t* perm,
                                      const MoeFp4TileDesc* tiles,
                                      const int32_t* num_tiles,
-                                     int32_t max_tiles, cudaStream_t stream) {
+                                     int32_t max_tiles, bool skip_empty_blocks,
+                                     cudaStream_t stream) {
   const int n_y = ceil_div(d.intermediate_size >> 5, kTilesPerHalf);
   const dim3 grid(static_cast<unsigned>(max_tiles) * n_y);
   const bool geglu = d.activation == ONECAT_MOE_ACT_GEGLU;
-  geglu ? launch_w13<true>(d, grid, x, act_sorted, perm, tiles, num_tiles,
-                           stream)
-        : launch_w13<false>(d, grid, x, act_sorted, perm, tiles, num_tiles,
-                            stream);
+  const auto launch =
+      skip_empty_blocks
+          ? (geglu ? launch_w13<true, true> : launch_w13<false, true>)
+          : (geglu ? launch_w13<true, false> : launch_w13<false, false>);
+  launch(d, grid, x, act_sorted, perm, tiles, num_tiles, stream);
   return check_kernel_launch("moe_nvfp4_grouped_w13_rows64_sm75");
 }
 

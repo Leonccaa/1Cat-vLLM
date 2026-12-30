@@ -2,13 +2,14 @@
 // Copyright (c) 2025-2026 1CatAI and contributors
 // onecat_moe_nvfp4_grouped_forward on the tensor core path (M >= 8), checked
 // against an FP64 host reference computed from the RAW weights: both weight
-// layouts (QPN2 takes the 64-row kernels from 24 rows per expert on), tile
-// fillings around the 64-row tile and that dispatch limit, column counts that
+// layouts (QPN2 takes the 64-row kernels from 24 rows per expert on, and below
+// that once their W13 and W2 grids both have two CTAs per SM), tile fillings
+// around the 64-row tile and both dispatch limits, column counts that
 // end inside a 64-wide K stage or a 256-wide W2 output strip, the activations,
 // NaN in gate or up under the clamp, the scales (also negative, subnormal and
 // zero ones) and the chunked workspace.
 // The same rows must also come out byte for byte whatever the prefill chunk
-// size, on both sides of the dispatch limit.
+// size, on both sides of the dispatch limits.
 
 #include "onecat/ops_moe.h"
 #include "onecat/runtime.h"
@@ -487,6 +488,29 @@ int main() {
       run_case(sess, stream, c, layout);
       ++passed;
     }
+  }
+  // Below 24 rows per expert: with H = 512 and I = 256 both 64-row kernels have
+  // two CTAs per tile and an SM runs two at a time, so `sms` tiles are the
+  // fewest that fill the GPU. The experts get 22 rows on average, so their tiles
+  // end in different 16-row blocks. I = 224 ends inside a CTA and stays on the
+  // 16-row kernels at any count.
+  int device = 0, sms = 0;
+  CHECK_CUDA(cudaGetDevice(&device));
+  CHECK_CUDA(
+      cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, device));
+  const int below = 64 * (sms - 1);
+  const int experts = 64 * sms / 22;
+  const Case cta_cases[] = {
+      // name                        M           H    I    E        K  act  limit gsc   pes    shared one  chunk
+      {"below the CTA bound",        below,      512, 256, experts, 1, kSwi, 0.0f, true, false, false, false, 0},
+      {"at the CTA bound",           below + 1,  512, 256, experts, 1, kSwi, 0.0f, true, false, false, false, 0},
+      {"at the CTA bound, geglu",    below + 1,  512, 256, experts, 1, kGel, 0.3f, true, false, false, false, 0},
+      {"last tile of 50 rows",       below + 50, 512, 256, experts, 1, kSwi, 0.0f, true, false, false, true,  0},
+      {"partial W13 CTA",            below + 1,  512, 224, experts, 1, kSwi, 0.0f, true, false, false, false, 0},
+  };
+  for (const Case& c : cta_cases) {
+    run_case(sess, stream, c, ONECAT_LAYOUT_NVFP4_QPN2);
+    ++passed;
   }
   bool equal = run_chunk_sizes(sess, stream, 2048, 1536, 256);
   equal = run_chunk_sizes(sess, stream, 4096, 2048, 288) && equal;
