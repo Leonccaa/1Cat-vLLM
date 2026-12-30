@@ -875,9 +875,9 @@ impl PagedKvPool {
         }
         // 2. When `dcp_size > 1`, evict from RadixCache into `free_unhashed_shards` until the
         //    requested parity shard has a block (preserving DCP parity instead of returning a
-        //    single arbitrary-parity LRU leaf block), while avoiding un-drained HiCache evictions
-        //    when other unhashed shards still have free blocks.
-        if self.dcp_size > 1 && (self.hicache.is_none() || self.free_unhashed_count == 0) {
+        //    single arbitrary-parity LRU leaf block). A block of another shard that comes free on
+        //    the way serves one of the next pages.
+        if self.dcp_size > 1 {
             while self.free_unhashed_shards[preferred].is_empty() {
                 if !self.evict_one_radix_to_unhashed() {
                     break;
