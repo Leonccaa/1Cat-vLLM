@@ -940,6 +940,11 @@ OnecatStatus launch_moe_fp8_fused_common(OnecatSession sess,
     return ONECAT_ERR_INVALID_ARG;
   }
   if (desc->num_tokens == 0) return ONECAT_OK;
+  if (desc->layout == ONECAT_LAYOUT_FP8_MX32) {
+    onecat::detail::set_last_error(
+        "onecat_moe_fused_forward: ONECAT_LAYOUT_FP8_MX32 is not supported");
+    return ONECAT_ERR_UNSUPPORTED;
+  }
   onecat::detail::ScopedDevice dg(resolve_device(sess, stream));
   if (dg.err != cudaSuccess) {
     return onecat::detail::check_cuda(dg.err, "onecat_moe_fused_forward");

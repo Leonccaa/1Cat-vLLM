@@ -13,6 +13,7 @@ use onecat_ops::{
 };
 
 use crate::LinearWeight;
+use crate::linear_weight::fp8_scale_offset;
 
 use super::DeepseekV41Rank;
 use super::types::{
@@ -426,7 +427,7 @@ impl DeepseekV41Rank {
                 } => {
                     let row_byte_off = g * (g_out as usize) * (k as usize);
                     let scale_row_off =
-                        g * ((g_out / block_n) as usize) * ((k / block_k) as usize) * 4;
+                        fp8_scale_offset(layout, g * (g_out as usize), k, block_n, block_k);
                     LinearWeight::Fp8 {
                         codes: codes.byte_add(row_byte_off),
                         scales: scales.byte_add(scale_row_off),

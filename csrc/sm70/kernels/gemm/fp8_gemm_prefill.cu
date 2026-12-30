@@ -6,9 +6,14 @@
 #include "kernels/gemm/cublaslt_nn_cache.cuh"
 #include "dense_tiled_hmma.cuh"
 #include "fp16_gemm_common.cuh"
+#include "fp8_dense_tc.h"
 #include "fp8_gemm_common.cuh"
 
 namespace {
+
+using onecat::sm70::fp8_detail::block_scale_f32;
+using onecat::sm70::fp8_detail::scale_k_block;
+using onecat::sm70::fp8_detail::scale_row_block;
 
 using onecat::sm70::align_up_size;
 using onecat::sm70::ceil_div;
@@ -42,8 +47,9 @@ inline OnecatStatus require_qpn8_aligned_codes(const void* codes) {
 // 1. Blockwise FP8 E4M3 -> FP16 Row-Slice Dequantizers (Prefill Workspace)
 // ============================================================================
 
+template <typename ScaleT>
 __global__ __launch_bounds__(256, 4) void fp8_block_dequant_vec8_slice_kernel(
-    const uint8_t* __restrict__ w_codes, const float* __restrict__ w_scales,
+    const uint8_t* __restrict__ w_codes, const ScaleT* __restrict__ w_scales,
     half* __restrict__ out_fp16, int n_offset, int n_count, int k, int block_n,
     int block_k, int num_kb) {
   const int k_vec = k >> 3;
@@ -53,14 +59,15 @@ __global__ __launch_bounds__(256, 4) void fp8_block_dequant_vec8_slice_kernel(
   const bool bk_128 = (block_k == 128);
   const int kv = static_cast<int>(blockIdx.x) * blockDim.x + threadIdx.x;
   if (kv >= k_vec) return;
-  const int kb = bk_128 ? (kv >> 4) : ((kv << 3) / block_k);
+  const int kb = bk_128 ? (kv >> 4) : scale_k_block<ScaleT>(kv << 3, block_k);
 
   for (int local_row = static_cast<int>(blockIdx.y); local_row < n_count;
        local_row += static_cast<int>(gridDim.y)) {
     const int row = n_offset + local_row;
-    const int nb = bn_128 ? (row >> 7) : (row / block_n);
-    const float sc =
-        __ldg(w_scales + static_cast<size_t>(nb) * num_kb + kb) * 256.0f;
+    const int nb = bn_128 ? (row >> 7) : scale_row_block<ScaleT>(row, block_n);
+    const float sc = block_scale_f32(__ldg(
+                         w_scales + static_cast<size_t>(nb) * num_kb + kb)) *
+                     256.0f;
 
     const uint2 q = __ldcs(w_u2 + static_cast<size_t>(row) * k_vec + kv);
     half2 h01, h23, h45, h67;
@@ -85,8 +92,9 @@ __global__ __launch_bounds__(256, 4) void fp8_block_dequant_vec8_slice_kernel(
   }
 }
 
+template <typename ScaleT>
 __global__ void fp8_block_dequant_scalar_slice_kernel(
-    const uint8_t* __restrict__ w_codes, const float* __restrict__ w_scales,
+    const uint8_t* __restrict__ w_codes, const ScaleT* __restrict__ w_scales,
     half* __restrict__ out_fp16, int n_offset, int n_count, int k, int block_n,
     int block_k, int num_kb) {
   const size_t total = static_cast<size_t>(n_count) * k;
@@ -97,9 +105,10 @@ __global__ void fp8_block_dequant_scalar_slice_kernel(
     const int col_k =
         static_cast<int>(idx - static_cast<size_t>(local_row) * k);
     const int row = n_offset + local_row;
-    const int nb = row / block_n;
-    const int kb = col_k / block_k;
-    const float sc = __ldg(w_scales + static_cast<size_t>(nb) * num_kb + kb);
+    const int nb = scale_row_block<ScaleT>(row, block_n);
+    const int kb = scale_k_block<ScaleT>(col_k, block_k);
+    const float sc = block_scale_f32(
+        __ldg(w_scales + static_cast<size_t>(nb) * num_kb + kb));
     const uint8_t b = w_codes[static_cast<size_t>(row) * k + col_k];
     out_fp16[idx] = __float2half_rn(fp8_e4m3_to_f32(b) * sc);
   }
@@ -304,6 +313,7 @@ extern "C" OnecatStatus onecat_gemm_fp8(OnecatSession sess,
   }
   if (desc->layout != ONECAT_LAYOUT_FP8_BLOCK32 &&
       desc->layout != ONECAT_LAYOUT_FP8_QPN8 &&
+      desc->layout != ONECAT_LAYOUT_FP8_MX32 &&
       desc->layout != ONECAT_LAYOUT_ROW_MAJOR) {
     onecat::detail::set_last_error("onecat_gemm_fp8: unsupported quant layout");
     return ONECAT_ERR_UNSUPPORTED;
@@ -315,6 +325,13 @@ extern "C" OnecatStatus onecat_gemm_fp8(OnecatSession sess,
   const bool is_per_channel = (block_n == 1 && block_k >= desc->k);
   const bool qpn8_scale_ok =
       is_per_channel || ((block_n % 32) == 0 && (block_k % 16) == 0);
+
+  if (desc->layout == ONECAT_LAYOUT_FP8_MX32 &&
+      (desc->block_n != 1 || desc->block_k != 32 || (desc->k % 32) != 0)) {
+    onecat::detail::set_last_error(
+        "onecat_gemm_fp8: MX32 requires block_n==1, block_k==32, k%32==0");
+    return ONECAT_ERR_INVALID_ARG;
+  }
 
   if (desc->layout == ONECAT_LAYOUT_FP8_QPN8) {
     if ((desc->n % 32) != 0 || (desc->k % 16) != 0 || !qpn8_scale_ok) {
@@ -371,8 +388,16 @@ extern "C" OnecatStatus onecat_gemm_fp8(OnecatSession sess,
   const bool perch_qpn8_direct =
       (desc->layout == ONECAT_LAYOUT_FP8_QPN8 && block_n == 1 && num_kb == 1 &&
        desc->m <= 24);
+  // MX32: calls that have a prefill workspace also stay on the direct path up
+  // to kFp8TcMx32MaxRows rows, where that path is the faster one or cuBLAS does
+  // not take the input.
+  const bool mx32_direct =
+      desc->layout == ONECAT_LAYOUT_FP8_MX32 &&
+      desc->m <= onecat::sm70::fp8_detail::kFp8TcMx32MaxRows &&
+      onecat::sm70::fp8_detail::fp8_tc_mx32_direct_rows(desc, block_k);
   const size_t ws_skip = bytes_to_qpn8_align(desc->workspace);
-  if (desc->m <= 16 || perch_qpn8_direct || desc->workspace == nullptr ||
+  if (desc->m <= 16 || perch_qpn8_direct || mx32_direct ||
+      desc->workspace == nullptr ||
       desc->workspace_bytes <= ws_skip) {
     return launch_fp8_direct_kernel(desc, block_n, block_k, num_kb, cu_stream);
   }
@@ -471,15 +496,31 @@ extern "C" OnecatStatus onecat_gemm_fp8(OnecatSession sess,
         const int k_vec = k >> 3;
         const dim3 grid(static_cast<unsigned>(ceil_div(k_vec, threads)),
                         static_cast<unsigned>(std::min<int>(cur, 65535)), 1u);
-        fp8_block_dequant_vec8_slice_kernel<<<grid, threads, 0, cu_stream>>>(
-            codes, scales, w_buf, n0, cur, k, block_n, block_k, num_kb);
+        if (desc->layout == ONECAT_LAYOUT_FP8_MX32) {
+          fp8_block_dequant_vec8_slice_kernel<uint8_t>
+              <<<grid, threads, 0, cu_stream>>>(
+                  codes, static_cast<const uint8_t*>(desc->weight_scales),
+                  w_buf, n0, cur, k, block_n, block_k, num_kb);
+        } else {
+          fp8_block_dequant_vec8_slice_kernel<float>
+              <<<grid, threads, 0, cu_stream>>>(codes, scales, w_buf, n0, cur,
+                                                k, block_n, block_k, num_kb);
+        }
         st = check_kernel_launch("fp8_block_dequant_vec8_slice_kernel");
       } else {
         const size_t total = static_cast<size_t>(cur) * k;
         const int blocks = static_cast<int>(
             std::min<size_t>(ceil_div<size_t>(total, threads), 65535u));
-        fp8_block_dequant_scalar_slice_kernel<<<blocks, threads, 0, cu_stream>>>(
-            codes, scales, w_buf, n0, cur, k, block_n, block_k, num_kb);
+        if (desc->layout == ONECAT_LAYOUT_FP8_MX32) {
+          fp8_block_dequant_scalar_slice_kernel<uint8_t>
+              <<<blocks, threads, 0, cu_stream>>>(
+                  codes, static_cast<const uint8_t*>(desc->weight_scales),
+                  w_buf, n0, cur, k, block_n, block_k, num_kb);
+        } else {
+          fp8_block_dequant_scalar_slice_kernel<float>
+              <<<blocks, threads, 0, cu_stream>>>(codes, scales, w_buf, n0, cur,
+                                                  k, block_n, block_k, num_kb);
+        }
         st = check_kernel_launch("fp8_block_dequant_scalar_slice_kernel");
       }
       if (st != ONECAT_OK) {

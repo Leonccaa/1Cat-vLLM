@@ -199,6 +199,12 @@ impl LinearWeight {
             } else {
                 128
             };
+            if !fp8_layout_takes_blocks(w_meta.layout, block_n, block_k) {
+                bail!(
+                    "FP8 weight '{weight_name}': layout fp8_mx32 holds scales of 1 x 32 blocks, \
+                     not of {block_n} x {block_k}"
+                );
+            }
             return Ok(Self::Fp8 {
                 codes: DevicePtr::from_raw(w_ptr),
                 scales: DevicePtr::from_raw(s_ptr),
@@ -643,6 +649,29 @@ impl LinearWeight {
     }
 }
 
+/// Layout `fp8_mx32` (MXFP8, E8M0 scale bytes) has 1 x 32 blocks only; the FP32 scales of the other
+/// FP8 layouts come in any grid.
+fn fp8_layout_takes_blocks(layout: OnecatQuantLayout, block_n: i32, block_k: i32) -> bool {
+    layout != OnecatQuantLayout::ONECAT_LAYOUT_FP8_MX32 || (block_n, block_k) == (1, 32)
+}
+
+/// Byte offset of the scales of weight row `first_row` in an FP8 weight: one E8M0 byte per block in
+/// layout `fp8_mx32`, one FP32 scale per block in the other FP8 layouts.
+pub(crate) fn fp8_scale_offset(
+    layout: OnecatQuantLayout,
+    first_row: usize,
+    k: i32,
+    block_n: i32,
+    block_k: i32,
+) -> usize {
+    let scale_size = if layout == OnecatQuantLayout::ONECAT_LAYOUT_FP8_MX32 {
+        size_of::<u8>()
+    } else {
+        size_of::<f32>()
+    };
+    (first_row / block_n as usize) * (k / block_k) as usize * scale_size
+}
+
 #[cfg(test)]
 mod tests {
     use std::fs;
@@ -651,6 +680,36 @@ mod tests {
 
     use super::*;
     use crate::blocks::{LmHeadWeight, resolve_linear_lm_head};
+
+    #[test]
+    fn the_mx32_layout_takes_1x32_blocks_only_and_fp32_scales_any_grid() {
+        use OnecatQuantLayout::{ONECAT_LAYOUT_FP8_BLOCK32, ONECAT_LAYOUT_FP8_MX32};
+        assert!(fp8_layout_takes_blocks(ONECAT_LAYOUT_FP8_MX32, 1, 32));
+        assert!(!fp8_layout_takes_blocks(ONECAT_LAYOUT_FP8_MX32, 1, 64));
+        assert!(!fp8_layout_takes_blocks(ONECAT_LAYOUT_FP8_MX32, 128, 128));
+        for (block_n, block_k) in [(1, 32), (32, 32), (128, 128)] {
+            assert!(fp8_layout_takes_blocks(
+                ONECAT_LAYOUT_FP8_BLOCK32,
+                block_n,
+                block_k
+            ));
+        }
+    }
+
+    #[test]
+    fn the_scale_offset_of_a_row_counts_bytes_for_mx32_and_fp32_scales_otherwise() {
+        use OnecatQuantLayout::{ONECAT_LAYOUT_FP8_BLOCK32, ONECAT_LAYOUT_FP8_MX32};
+        // Row 1024 of a weight of K 4096: 1024 rows of 128 scale bytes.
+        assert_eq!(
+            fp8_scale_offset(ONECAT_LAYOUT_FP8_MX32, 1024, 4096, 1, 32),
+            1024 * 128
+        );
+        // The same row with 128 x 128 blocks: 8 rows of 32 FP32 scales.
+        assert_eq!(
+            fp8_scale_offset(ONECAT_LAYOUT_FP8_BLOCK32, 1024, 4096, 128, 128),
+            8 * 32 * 4
+        );
+    }
 
     #[test]
     fn lm_head_from_linear_keeps_fp16_fast_path_and_routes_gguf_via_linear() {

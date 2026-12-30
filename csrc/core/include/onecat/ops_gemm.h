@@ -130,9 +130,9 @@ OnecatStatus onecat_dequant_nvfp4_to_fp16(OnecatSession sess,
 
 typedef struct OnecatGemmFp8Desc {
   const void* input;          // [M, K] FP16
-  const void* weight_codes;   // FP8 E4M3 (Block32/128 or QPN8)
-  const void* weight_scales;  // FP32 block scales [ceil(N/bn), ceil(K/bk)] or
-                              // QPN8 scales
+  const void* weight_codes;   // FP8 E4M3 (Block32/128, MX32 or QPN8)
+  const void* weight_scales;  // FP32 block scales [ceil(N/bn), ceil(K/bk)],
+                              // QPN8 scales, or (MX32) E8M0 bytes [N, K/32]
   const void* bias;           // Optional [N] FP16
   void* output;               // [M, N] FP16
   void* workspace;            // Scratch for prefill dequant
@@ -142,7 +142,8 @@ typedef struct OnecatGemmFp8Desc {
   int32_t k;
   int32_t block_n;           // e.g. 128 or 32
   int32_t block_k;           // e.g. 128 or 32
-  OnecatQuantLayout layout;  // FP8_BLOCK32 or FP8_QPN8
+  OnecatQuantLayout layout;  // FP8_BLOCK32, FP8_MX32 (block_n 1, block_k 32) or
+                             // FP8_QPN8
 } OnecatGemmFp8Desc;
 
 OnecatStatus onecat_gemm_fp8(OnecatSession sess, const OnecatGemmFp8Desc* desc,

@@ -800,6 +800,12 @@ OnecatStatus onecat_gemm_fp8(OnecatSession sess, const OnecatGemmFp8Desc* desc,
     return ONECAT_ERR_INVALID_ARG;
   }
   if (desc->m == 0) return ONECAT_OK;
+  if (desc->layout == ONECAT_LAYOUT_FP8_MX32) {
+    onecat::detail::set_last_error(
+        "onecat_gemm_fp8: ONECAT_LAYOUT_FP8_MX32 is not "
+        "supported");
+    return ONECAT_ERR_UNSUPPORTED;
+  }
   const int dev = resolve_device(sess, stream);
   onecat::detail::ScopedDevice dg(dev);
   ONECAT_CUDA_CHECK(dg.err);
@@ -819,6 +825,12 @@ OnecatStatus onecat_gemm_fp8_grouped2_sm70(OnecatSession sess,
     return ONECAT_ERR_INVALID_ARG;
   }
   if (desc->m == 0) return ONECAT_OK;
+  if (desc->layout == ONECAT_LAYOUT_FP8_MX32) {
+    onecat::detail::set_last_error(
+        "onecat_gemm_fp8_grouped2_sm70: ONECAT_LAYOUT_FP8_MX32 is not "
+        "supported");
+    return ONECAT_ERR_UNSUPPORTED;
+  }
   const int dev = resolve_device(sess, stream);
   onecat::detail::ScopedDevice dg(dev);
   ONECAT_CUDA_CHECK(dg.err);
@@ -882,6 +894,13 @@ OnecatStatus onecat_dense_linear_ex(OnecatSession sess,
     return ONECAT_ERR_INVALID_ARG;
   }
   if (desc->m == 0) return ONECAT_OK;
+  if (desc->weight_dtype == ONECAT_DTYPE_FP8_E4M3 &&
+      desc->layout == ONECAT_LAYOUT_FP8_MX32) {
+    onecat::detail::set_last_error(
+        "onecat_dense_linear_ex: ONECAT_LAYOUT_FP8_MX32 is not "
+        "supported");
+    return ONECAT_ERR_UNSUPPORTED;
+  }
   const int dev = resolve_device(sess, stream);
   onecat::detail::ScopedDevice dg(dev);
   ONECAT_CUDA_CHECK(dg.err);

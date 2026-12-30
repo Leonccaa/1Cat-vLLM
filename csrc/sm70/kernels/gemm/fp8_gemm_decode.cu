@@ -18,6 +18,9 @@ using onecat::sm70::fp8x8_qpn8_to_half2x4_unscaled;
 using onecat::sm70::MmaAcc8;
 using onecat::sm70::qpn8_col_from_lane;
 using onecat::sm70::warp_reduce_sum;
+using onecat::sm70::fp8_detail::block_scale_f32;
+using onecat::sm70::fp8_detail::scale_k_block;
+using onecat::sm70::fp8_detail::scale_row_block;
 
 // ============================================================================
 // 2. Decode / Small-M Vectorized Blockwise FP8 GEMV Kernel (lmem == 0)
@@ -42,10 +45,10 @@ __device__ __forceinline__ float dot8_u4_scaled_f32(uint4 av, float w0,
   return s;
 }
 
-template <int MaxM>
+template <int MaxM, typename ScaleT>
 __global__ __launch_bounds__(128, 4) void fp8_block_gemv_vec8_sm70_kernel(
     const half* __restrict__ input, const uint8_t* __restrict__ w_codes,
-    const float* __restrict__ w_scales, const half* __restrict__ bias,
+    const ScaleT* __restrict__ w_scales, const half* __restrict__ bias,
     half* __restrict__ output, int m, int n, int k, int block_n, int block_k,
     int num_kb) {
   const int lane = threadIdx.x & 31;
@@ -57,10 +60,10 @@ __global__ __launch_bounds__(128, 4) void fp8_block_gemv_vec8_sm70_kernel(
   }
 
   const int k_vec = k >> 3;
-  const int nb = col / block_n;
+  const int nb = scale_row_block<ScaleT>(col, block_n);
   const uint2* w_u2 = reinterpret_cast<const uint2*>(w_codes) +
                       static_cast<size_t>(col) * k_vec;
-  const float* sc_row = w_scales + static_cast<size_t>(nb) * num_kb;
+  const ScaleT* sc_row = w_scales + static_cast<size_t>(nb) * num_kb;
   const float bval =
       (lane == 0 && bias != nullptr) ? __half2float(__ldg(bias + col)) : 0.0f;
 
@@ -76,8 +79,8 @@ __global__ __launch_bounds__(128, 4) void fp8_block_gemv_vec8_sm70_kernel(
 
     for (int kv = lane; kv < k_vec; kv += 32) {
       const uint2 q = __ldcs(w_u2 + kv);
-      const int kb = (kv << 3) / block_k;
-      const float sc = __ldg(sc_row + kb) * 256.0f;
+      const int kb = scale_k_block<ScaleT>(kv << 3, block_k);
+      const float sc = block_scale_f32(__ldg(sc_row + kb)) * 256.0f;
 
       half2 h01, h23, h45, h67;
       fp8x4_linear_to_half2x2_unscaled(q.x, h01, h23);
@@ -215,9 +218,10 @@ __global__ __launch_bounds__(128, 4) void fp8_block_gemv_vec8_sm70_kernel(
   }
 }
 
+template <typename ScaleT>
 __global__ void fp8_block_gemv_scalar_sm70_kernel(
     const half* __restrict__ input, const uint8_t* __restrict__ w_codes,
-    const float* __restrict__ w_scales, const half* __restrict__ bias,
+    const ScaleT* __restrict__ w_scales, const half* __restrict__ bias,
     half* __restrict__ output, int m, int n, int k, int block_n, int block_k,
     int num_kb) {
   const int lane = threadIdx.x & 31;
@@ -228,9 +232,9 @@ __global__ void fp8_block_gemv_scalar_sm70_kernel(
     return;
   }
 
-  const int nb = col / block_n;
+  const int nb = scale_row_block<ScaleT>(col, block_n);
   const uint8_t* w_row = w_codes + static_cast<size_t>(col) * k;
-  const float* sc_row = w_scales + static_cast<size_t>(nb) * num_kb;
+  const ScaleT* sc_row = w_scales + static_cast<size_t>(nb) * num_kb;
   const float bval =
       (lane == 0 && bias != nullptr) ? __half2float(__ldg(bias + col)) : 0.0f;
 
@@ -240,7 +244,8 @@ __global__ void fp8_block_gemv_scalar_sm70_kernel(
     float acc = 0.0f;
     for (int ki = lane; ki < k; ki += 32) {
       const float w =
-          fp8_e4m3_to_f32(w_row[ki]) * __ldg(sc_row + (ki / block_k));
+          fp8_e4m3_to_f32(w_row[ki]) *
+          block_scale_f32(__ldg(sc_row + scale_k_block<ScaleT>(ki, block_k)));
       acc = fmaf(__half2float(a_row[ki]), w, acc);
     }
     acc = warp_reduce_sum(acc);
@@ -775,6 +780,54 @@ fp8_qpn8_perch_tile_hmma_sm70_kernel(
   }
 }
 
+// Row-major blockwise FP8 GEMV for scales of type `ScaleT` (float: block-32/128
+// checkpoints, uint8_t: MX32 E8M0 bytes).
+template <typename ScaleT>
+OnecatStatus launch_blockwise_gemv(const OnecatGemmFp8Desc* desc, int block_n,
+                                   int block_k, int num_kb,
+                                   cudaStream_t stream) {
+  const int m = desc->m;
+  const int n = desc->n;
+  const int k = desc->k;
+  const auto* input = static_cast<const half*>(desc->input);
+  const auto* codes = static_cast<const uint8_t*>(desc->weight_codes);
+  const auto* scales = static_cast<const ScaleT*>(desc->weight_scales);
+  const auto* bias = static_cast<const half*>(desc->bias);
+  auto* output = static_cast<half*>(desc->output);
+
+  // Blockwise row-major FP8 E4M3 (supports arbitrary 32x32, 128x128, etc.).
+  const bool can_vec8 = ((k & 7) == 0) && ((block_k & 7) == 0) &&
+                        ((reinterpret_cast<uintptr_t>(codes) & 7u) == 0u) &&
+                        ((reinterpret_cast<uintptr_t>(input) & 15u) == 0u);
+  const int threads = (n < 256) ? 32 : 128;
+  const int warps = threads >> 5;
+  if (can_vec8) {
+    if (m == 1) {
+      const dim3 grid(ceil_div(n, warps), 1);
+      fp8_block_gemv_vec8_sm70_kernel<1, ScaleT>
+          <<<grid, threads, 0, stream>>>(input, codes, scales, bias, output, m,
+                                         n, k, block_n, block_k, num_kb);
+    } else if (m <= 4) {
+      const dim3 grid(ceil_div(n, warps), ceil_div(m, 4));
+      fp8_block_gemv_vec8_sm70_kernel<4, ScaleT>
+          <<<grid, threads, 0, stream>>>(input, codes, scales, bias, output, m,
+                                         n, k, block_n, block_k, num_kb);
+    } else {
+      const int gy = ceil_div(m, 8);
+      const dim3 grid(ceil_div(n, warps), gy < 65535 ? gy : 65535);
+      fp8_block_gemv_vec8_sm70_kernel<8, ScaleT>
+          <<<grid, threads, 0, stream>>>(input, codes, scales, bias, output, m,
+                                         n, k, block_n, block_k, num_kb);
+    }
+    return check_kernel_launch("fp8_block_gemv_vec8_sm70_kernel");
+  }
+
+  const dim3 grid(ceil_div(n, warps), m < 65535 ? m : 65535);
+  fp8_block_gemv_scalar_sm70_kernel<ScaleT><<<grid, threads, 0, stream>>>(
+      input, codes, scales, bias, output, m, n, k, block_n, block_k, num_kb);
+  return check_kernel_launch("fp8_block_gemv_scalar_sm70_kernel");
+}
+
 }  // namespace
 
 namespace onecat::sm70::fp8_detail {
@@ -911,36 +964,11 @@ OnecatStatus launch_fp8_direct_kernel(const OnecatGemmFp8Desc* desc,
 #endif
 
   // Blockwise row-major FP8 E4M3 (supports arbitrary 32x32, 128x128, etc.).
-  const bool can_vec8 = ((k & 7) == 0) && ((block_k & 7) == 0) &&
-                        ((reinterpret_cast<uintptr_t>(codes) & 7u) == 0u) &&
-                        ((reinterpret_cast<uintptr_t>(input) & 15u) == 0u);
-  const int threads = (n < 256) ? 32 : 128;
-  const int warps = threads >> 5;
-  if (can_vec8) {
-    if (m == 1) {
-      const dim3 grid(ceil_div(n, warps), 1);
-      fp8_block_gemv_vec8_sm70_kernel<1>
-          <<<grid, threads, 0, stream>>>(input, codes, scales, bias, output, m,
-                                         n, k, block_n, block_k, num_kb);
-    } else if (m <= 4) {
-      const dim3 grid(ceil_div(n, warps), ceil_div(m, 4));
-      fp8_block_gemv_vec8_sm70_kernel<4>
-          <<<grid, threads, 0, stream>>>(input, codes, scales, bias, output, m,
-                                         n, k, block_n, block_k, num_kb);
-    } else {
-      const int gy = ceil_div(m, 8);
-      const dim3 grid(ceil_div(n, warps), gy < 65535 ? gy : 65535);
-      fp8_block_gemv_vec8_sm70_kernel<8>
-          <<<grid, threads, 0, stream>>>(input, codes, scales, bias, output, m,
-                                         n, k, block_n, block_k, num_kb);
-    }
-    return check_kernel_launch("fp8_block_gemv_vec8_sm70_kernel");
+  if (desc->layout == ONECAT_LAYOUT_FP8_MX32) {
+    return launch_blockwise_gemv<uint8_t>(desc, block_n, block_k, num_kb,
+                                          stream);
   }
-
-  const dim3 grid(ceil_div(n, warps), m < 65535 ? m : 65535);
-  fp8_block_gemv_scalar_sm70_kernel<<<grid, threads, 0, stream>>>(
-      input, codes, scales, bias, output, m, n, k, block_n, block_k, num_kb);
-  return check_kernel_launch("fp8_block_gemv_scalar_sm70_kernel");
+  return launch_blockwise_gemv<float>(desc, block_n, block_k, num_kb, stream);
 }
 
 }  // namespace onecat::sm70::fp8_detail

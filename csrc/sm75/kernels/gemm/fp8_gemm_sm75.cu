@@ -7,6 +7,7 @@
 #include "kernels/gemm/fp8_block_tc_sm75.h"
 #include "kernels/gemm/fp8_qpn8_tile_sm75.h"
 #include "kernels/gemm/fp16_gemm_core.cuh"
+#include "kernels/gemm/fp8_mx32_sm75.h"
 #include "kernels/gemm/nvfp4_common.cuh"
 #include "onecat/ops_gemm.h"
 #include "onecat/ops_moe.h"
@@ -271,6 +272,29 @@ OnecatStatus launch_fp8_single_sm75(OnecatSession sess, int dev,
                                     int32_t block_k, OnecatQuantLayout layout,
                                     cudaStream_t cu_stream) {
   if (m == 0) return ONECAT_OK;
+  // MX32 (E8M0 byte scales) has its own kernels; only the chunked cuBLAS
+  // prefill below is shared with the FP32-scale layouts.
+  const bool mx32 = layout == ONECAT_LAYOUT_FP8_MX32;
+  OnecatGemmFp8Desc mx32_desc{};
+  if (mx32) {
+    if (!onecat::sm75::gemm_detail::mx32_blocks_valid(k, block_n, block_k)) {
+      onecat::detail::set_last_error(
+          "onecat_gemm_fp8: MX32 requires block_n==1, block_k==32, k%32==0");
+      return ONECAT_ERR_INVALID_ARG;
+    }
+    mx32_desc = {input,     w_codes,         w_scales, bias, output,
+                 workspace, workspace_bytes, m,        n,    k,
+                 block_n,   block_k,         layout};
+    const int sm_count = device_sm_count_cached(dev);
+    if (m <= onecat::sm75::gemm_detail::kMx32DecodeMaxRows ||
+        workspace == nullptr ||
+        (m <= onecat::sm75::gemm_detail::kMx32DirectMaxRows &&
+         onecat::sm75::gemm_detail::mx32_direct_rows_sm75(&mx32_desc,
+                                                          sm_count))) {
+      return onecat::sm75::gemm_detail::launch_fp8_mx32_direct_sm75(
+          &mx32_desc, sm_count, cu_stream);
+    }
+  }
   const int32_t bn = (block_n > 0) ? block_n : 128;
   const int32_t bk = (block_k > 0) ? block_k : 128;
   const bool prepacked =
@@ -376,6 +400,10 @@ OnecatStatus launch_fp8_single_sm75(OnecatSession sess, int dev,
     chunk_n = static_cast<size_t>(n);
   }
   if (chunk_n == 0) {
+    if (mx32) {
+      return onecat::sm75::gemm_detail::launch_fp8_mx32_direct_sm75(
+          &mx32_desc, device_sm_count_cached(dev), cu_stream);
+    }
     if (prepacked && bk_tc_ok && bn >= 8 && (bn % 8) == 0 &&
         ((reinterpret_cast<uintptr_t>(a) & 15u) == 0u)) {
       return launch_fp8_tc_tiled_sm75(
@@ -417,7 +445,11 @@ OnecatStatus launch_fp8_single_sm75(OnecatSession sess, int dev,
 
   for (int32_t n0 = 0; n0 < n; n0 += static_cast<int32_t>(chunk_n)) {
     const int32_t ns = std::min<int32_t>(static_cast<int32_t>(chunk_n), n - n0);
-    if (prepacked) {
+    if (mx32) {
+      st = onecat::sm75::gemm_detail::launch_fp8_mx32_dequant_sm75(
+          static_cast<const uint8_t*>(w_codes),
+          static_cast<const uint8_t*>(w_scales), w_fp16, n0, ns, k, cu_stream);
+    } else if (prepacked) {
       const int64_t lanes = static_cast<int64_t>(ns >> 3) * (k >> 6) * 32;
       const unsigned blk = static_cast<unsigned>((lanes + 255) / 256);
       fp8_prepacked_dequant_slice_sm75_kernel<<<blk, 256, 0, cu_stream>>>(
@@ -530,6 +562,12 @@ OnecatStatus onecat_gemm_fp8_grouped2_sm70(OnecatSession sess,
     return ONECAT_ERR_INVALID_ARG;
   }
   if (desc->m == 0) return ONECAT_OK;
+  if (desc->layout == ONECAT_LAYOUT_FP8_MX32) {
+    onecat::detail::set_last_error(
+        "onecat_gemm_fp8_grouped2_sm70: ONECAT_LAYOUT_FP8_MX32 is not "
+        "supported");
+    return ONECAT_ERR_UNSUPPORTED;
+  }
   const int dev = resolve_device(sess, stream);
   onecat::detail::ScopedDevice dg(dev);
   ONECAT_CUDA_CHECK(dg.err);
@@ -591,6 +629,15 @@ OnecatStatus onecat_dense_linear_ex(OnecatSession sess,
     return ONECAT_ERR_INVALID_ARG;
   }
   if (desc->m == 0) return ONECAT_OK;
+  // The fused and split paths read FP32 scales; MX32 only as one plain GEMM.
+  if (desc->weight_dtype == ONECAT_DTYPE_FP8_E4M3 &&
+      desc->layout == ONECAT_LAYOUT_FP8_MX32 &&
+      (desc->fuse_silu_mul || desc->num_weights != 1 || desc->num_outs != 1)) {
+    onecat::detail::set_last_error(
+        "onecat_dense_linear_ex: ONECAT_LAYOUT_FP8_MX32 only as one weight "
+        "and one output");
+    return ONECAT_ERR_UNSUPPORTED;
+  }
   const int dev = resolve_device(sess, stream);
   onecat::detail::ScopedDevice dg(dev);
   ONECAT_CUDA_CHECK(dg.err);

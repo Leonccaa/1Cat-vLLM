@@ -87,7 +87,9 @@ typedef enum OnecatQuantLayout {
   ONECAT_LAYOUT_MXFP4_V41 = 6,        // DeepSeek-V4.1 UE8M0 MXFP4
   ONECAT_LAYOUT_AWQ_QPN = 7,          // WNA16 (AWQ/GPTQ/W8A16) SM70 QPN
   ONECAT_LAYOUT_MARLIN = 8,           // WNA16 SM70 Marlin packed
-  ONECAT_LAYOUT_GGUF_NATIVE = 9       // Native raw GGML block stream
+  ONECAT_LAYOUT_GGUF_NATIVE = 9,      // Native raw GGML block stream
+  ONECAT_LAYOUT_FP8_MX32 = 11         // MXFP8: row-major FP8 E4M3 [N, K] + E8M0
+                                      // bytes [N, K/32] (1 x 32 blocks)
 } OnecatQuantLayout;
 
 typedef enum OnecatMoeActivation {
