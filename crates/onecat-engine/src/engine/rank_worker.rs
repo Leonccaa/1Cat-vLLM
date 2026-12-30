@@ -6,9 +6,8 @@ use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Barrier, mpsc as std_mpsc};
 
 use anyhow::Result;
-use onecat_kv::HiCacheEvictOp;
 use onecat_models::blocks::step_io;
-use onecat_models::{ForwardOutcome, StepCancelContext, StepInput};
+use onecat_models::{ForwardOutcome, StepCancelContext};
 use onecat_ops::comm as ops_comm;
 use onecat_ops::{Comm, DeviceMutPtr, OnecatStream, Session, SmPartition, stream_sync};
 use onecat_plan::{EngineConfig, ModelConfig, SM70ExecutionPlan};
@@ -362,14 +361,20 @@ pub(super) fn rank_worker_main(
                 }
             }
             WorkerCmd::EmbedChunk {
+                tiered,
                 step,
                 hicache_evict_ops,
             } => {
                 let stream = select_stream(main_restricted.as_ref(), &mut last_restricted, false);
                 let res = match active.as_mut() {
-                    Some(st) => {
-                        execute_rank_embed_chunk(&ctx, st, &step, &hicache_evict_ops, stream)
-                    }
+                    Some(st) => rank_worker_aux::execute_rank_embed_chunk(
+                        &ctx,
+                        st,
+                        &step,
+                        &hicache_evict_ops,
+                        tiered,
+                        stream,
+                    ),
                     None => Err(anyhow::anyhow!("rank {} worker is sleeping", ctx.rank)),
                 };
                 if send_worker_res(&ctx, &done_tx, res) {
@@ -389,24 +394,6 @@ fn send_worker_res(
         let _ = onecat_ops::comm::abort(c);
     }
     tx.send(res).is_err()
-}
-
-fn execute_rank_embed_chunk(
-    ctx: &RankCtx,
-    st: &mut ActiveRankState,
-    step: &StepInput,
-    hicache_evict_ops: &[HiCacheEvictOp],
-    stream: OnecatStream,
-) -> Result<WorkerResult> {
-    rank_worker_aux::settle_before_embed(st, stream)?;
-    execute_state_slab_to_hicache_handoff_lockstep(ctx, st, hicache_evict_ops)?;
-    execute_hicache_evicts_lockstep(ctx, st, hicache_evict_ops, stream)?;
-    prepare_step_lockstep(ctx, st, step, stream)?;
-    let hidden = st
-        .runner
-        .embed_step(&ctx.sess, ctx.comm.as_ref(), step, stream)?;
-    stream_sync(stream)?;
-    Ok(WorkerResult::EmbedHidden(hidden))
 }
 
 fn execute_rank_mtp_round(
