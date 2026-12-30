@@ -106,6 +106,7 @@ pub struct ReasoningStreamParser {
     held_close: String,
     strip_leading_close: bool,
     leading_close_tag: &'static str,
+    extra_tool_end_tags: &'static [&'static str],
 }
 
 impl ReasoningStreamParser {
@@ -136,7 +137,16 @@ impl ReasoningStreamParser {
             held_close: String::new(),
             strip_leading_close: false,
             leading_close_tag: THINK_END,
+            extra_tool_end_tags: &[],
         }
+    }
+
+    /// Registers protocol-unique tool-call opening markers (e.g. DeepSeek DSML `<｜DSML｜ calls>`)
+    /// that implicitly close an active reasoning block and stay preserved for the downstream
+    /// tool-call parser when the model omits `</think>`.
+    pub(crate) fn with_extra_tool_end_tags(mut self, tags: &'static [&'static str]) -> Self {
+        self.extra_tool_end_tags = tags;
+        self
     }
 
     /// Creates a pass-through parser for `enable_thinking=false` on `<think>`-family models
@@ -160,6 +170,7 @@ impl ReasoningStreamParser {
             held_close: String::new(),
             strip_leading_close: true,
             leading_close_tag: tag,
+            extra_tool_end_tags: &[],
         }
     }
 
@@ -429,8 +440,9 @@ impl ReasoningStreamParser {
         let end_tags = self.end_tags(implicit);
         let earliest_end = end_tags
             .iter()
+            .chain(self.extra_tool_end_tags.iter())
             .filter_map(|&tag| self.buf.find(tag).map(|pos| (pos, tag)))
-            .min_by_key(|(pos, _)| *pos);
+            .min_by_key(|(pos, tag)| (*pos, std::cmp::Reverse(tag.len())));
         // Mistral 5 absorbs duplicate/re-emitted `[THINK]` markers inside reasoning.
         let earliest = if self.style == ReasoningStyle::MistralThink {
             match self.buf.find(MISTRAL_THINK_START) {
@@ -451,11 +463,13 @@ impl ReasoningStreamParser {
                 self.buf.drain(..pos + tag.len());
                 return !self.buf.is_empty();
             }
-            // Implicit end tags (like `<tool_call>` or Inkling/Gemma4/Mistral tool start) are preserved for the tool parser.
+            // Implicit end tags (like `<tool_call>` or DeepSeek/Inkling/Gemma4/Mistral tool start)
+            // are preserved for the downstream tool parser.
             let preserve_tag = tag == TOOL_CALL_START
                 || tag == INKLING_TOOL_START
                 || tag == GEMMA4_TOOL_START
-                || tag == MISTRAL_TOOL_START;
+                || tag == MISTRAL_TOOL_START
+                || self.extra_tool_end_tags.contains(&tag);
             if preserve_tag {
                 self.buf.drain(..pos);
                 self.state = State::After { strip_newlines: 0 };
@@ -473,7 +487,8 @@ impl ReasoningStreamParser {
             return !self.buf.is_empty();
         }
 
-        let mut keep = max_partial_tag_overlap(&self.buf, end_tags);
+        let mut keep = max_partial_tag_overlap(&self.buf, end_tags)
+            .max(max_partial_tag_overlap(&self.buf, self.extra_tool_end_tags));
         if self.style == ReasoningStyle::MistralThink {
             keep = keep.max(partial_tag_overlap(&self.buf, MISTRAL_THINK_START));
         }

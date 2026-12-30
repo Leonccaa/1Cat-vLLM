@@ -9,8 +9,9 @@ use onecat_engine::request::TokenMaskProvider;
 
 use crate::grammar_tok::{active_structured_prefix, unpack_bitmask_u32};
 use crate::parsers::{
-    ParserFamily, find_gemma4_close_tag, find_hermes_close_tag, find_json_close_tag,
-    has_glm_closed_call, has_mistral_closed_call, has_muse_glimmer_closed_call,
+    DSML_V32_BLOCK_OPENS, DSML_V41_BLOCK_OPENS, ParserFamily, find_gemma4_close_tag,
+    find_hermes_close_tag, find_json_close_tag, has_glm_closed_call, has_mistral_closed_call,
+    has_muse_glimmer_closed_call,
 };
 
 /// Lightweight, lock-free `TokenMaskProvider` enforcing `parallel_tool_calls: false` under
@@ -68,6 +69,16 @@ impl SingleToolStopMask {
                     .find("<tool_call>")
                     .is_some_and(|p| has_closed_hermes_tool_call(&prefix[p..]))
             }
+            ParserFamily::DeepSeekV41 => DSML_V41_BLOCK_OPENS
+                .iter()
+                .filter_map(|tag| prefix.find(tag))
+                .min()
+                .is_some_and(|p| family_has_closed_tool_call(self.family, &prefix[p..])),
+            ParserFamily::DeepSeekV32 => DSML_V32_BLOCK_OPENS
+                .iter()
+                .filter_map(|tag| prefix.find(tag))
+                .min()
+                .is_some_and(|p| family_has_closed_tool_call(self.family, &prefix[p..])),
             ParserFamily::Gemma4 => prefix
                 .find("<|tool_call>")
                 .is_some_and(|p| has_gemma4_close(&prefix[p + "<|tool_call>".len()..])),
@@ -287,5 +298,21 @@ mod tests {
             )
             .unwrap();
         assert_eq!(unpack_bitmask_u32(&m5_bits, sz), vec![0, 0, 0, 0, 1, 0]);
+
+        // DeepSeek-V4.1 & V3.2 implicit DSML tool call without closing `</think>`.
+        let ds_v41 = SingleToolStopMask::new(
+            ParserFamily::DeepSeekV41,
+            vec![4],
+            Arc::new(vec!["x".to_string(); sz]),
+            true,
+        );
+        let ds_open = "Plan.\n<｜DSML｜ calls>\n<｜DSML｜ invoke name=\"bash\">";
+        assert!(ds_v41.allowed_token_bitmask(ds_open, sz).is_none());
+        let ds_closed = concat!(
+            "Plan.\n<｜DSML｜ calls>\n",
+            "<｜DSML｜ invoke name=\"bash\"></｜DSML｜ invoke></｜DSML｜ calls>",
+        );
+        let ds_bits = ds_v41.allowed_token_bitmask(ds_closed, sz).unwrap();
+        assert_eq!(unpack_bitmask_u32(&ds_bits, sz), vec![0, 0, 0, 0, 1, 0]);
     }
 }
