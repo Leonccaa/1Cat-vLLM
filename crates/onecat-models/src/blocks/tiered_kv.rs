@@ -95,6 +95,7 @@ pub struct TieredKvShared {
     l1_hot_virtual_blocks: usize,
     virtual_dummy_block: i32,
     hot_capacity: usize,
+    identity_pages: usize,
     prefill_block_limit: AtomicUsize,
     phys_hot_dummy: i32,
     host_pages: usize,
@@ -110,7 +111,7 @@ pub struct TieredKvShared {
     d_generations: DeviceBuffer,
     d_lane_boundary: DeviceBuffer,
     d_invalidate_ids: DeviceBuffer,
-    /// Pre-allocated identity seed indices `[0..hot_capacity)` & per-layer arena pointer
+    /// Pre-allocated identity seed indices `[0..identity_pages)` & per-layer arena pointer
     /// tables so `seed_l1_pages_to_host` performs ZERO runtime `cudaMalloc`/`cudaFree`/H2D.
     d_seed_ids: DeviceBuffer,
     d_layer_k_ptrs: DeviceBuffer,
@@ -173,6 +174,20 @@ impl TieredKvShared {
         rank: usize,
         stream: OnecatStream,
     ) -> Result<Self> {
+        let pages = kv_arena.phys_dummy_block as usize;
+        Self::alloc_with_identity(sess, kv_arena, cfg, pages, rank, stream)
+    }
+
+    /// A second arena may have extra slots beyond the common fast path. Keep
+    /// them empty at startup and after a drain, and never seed them to RAM.
+    pub(crate) fn alloc_with_identity(
+        sess: &Session,
+        kv_arena: &PagedKvArena,
+        cfg: TieredKvConfig,
+        identity_pages: usize,
+        rank: usize,
+        stream: OnecatStream,
+    ) -> Result<Self> {
         let num_layers = kv_arena.num_layers();
         let dcp_size = kv_arena.dcp_size.max(1);
         let dcp_rank = kv_arena.dcp_rank;
@@ -197,6 +212,9 @@ impl TieredKvShared {
         }
 
         let hot_capacity = kv_arena.phys_dummy_block as usize;
+        if identity_pages == 0 || identity_pages > hot_capacity {
+            bail!("invalid identity page count {identity_pages} for {hot_capacity} hot slots");
+        }
         let phys_hot_dummy = kv_arena.phys_dummy_block;
         let virtual_dummy_block = cfg.total_virtual_blocks as i32;
         let host_pages = if cfg.total_virtual_blocks > dcp_rank {
@@ -248,11 +266,9 @@ impl TieredKvShared {
 
         // Pre-populate identity seed IDs and per-layer arena base pointers once at boot so
         // `seed_l1_pages_to_host()` never allocates GPU memory or issues stack-temp H2D copies.
-        let seed_ids: Vec<i32> = (0..hot_capacity as i32).collect();
-        let d_seed_ids = sess.alloc_buffer(hot_capacity.max(1) * 4)?;
-        if !seed_ids.is_empty() {
-            d_seed_ids.copy_from_host_slice(&seed_ids, stream)?;
-        }
+        let seed_ids: Vec<i32> = (0..identity_pages as i32).collect();
+        let d_seed_ids = sess.alloc_buffer(identity_pages * 4)?;
+        d_seed_ids.copy_from_host_slice(&seed_ids, stream)?;
         let k_addrs: Vec<u64> = kv_arena
             .layers
             .iter()
@@ -308,6 +324,7 @@ impl TieredKvShared {
             l1_hot_virtual_blocks: cfg.l1_hot_virtual_blocks.min(kv_arena.usable_blocks),
             virtual_dummy_block,
             hot_capacity,
+            identity_pages,
             prefill_block_limit: AtomicUsize::new(cfg.l1_hot_virtual_blocks),
             phys_hot_dummy,
             host_pages,
@@ -339,7 +356,7 @@ impl TieredKvShared {
 
         for li in 0..num_layers {
             let desc = this.layer_desc(kv_arena, li, 0);
-            ops_attn::tiered_kv_init_directory(&desc, hot_capacity as i32, stream)?;
+            ops_attn::tiered_kv_init_directory(&desc, identity_pages as i32, stream)?;
         }
 
         if rank == 0 {
@@ -528,7 +545,7 @@ impl TieredKvShared {
             // directory back to clean identity mapping so the next Fast Path wave is fresh.
             for li in 0..self.num_layers {
                 let desc = self.layer_desc(kv_arena, li, 0);
-                ops_attn::tiered_kv_init_directory(&desc, self.hot_capacity as i32, stream)?;
+                ops_attn::tiered_kv_init_directory(&desc, self.identity_pages as i32, stream)?;
             }
             st.host_seeded = false;
         }
@@ -538,14 +555,11 @@ impl TieredKvShared {
     }
 
     /// One-time transition when active blocks first cross GPU L1 capacity: copies all live
-    /// identity-mapped L1 hot pages `[0..hot_capacity)` into compact Host RAM and re-syncs
+    /// identity-mapped L1 hot pages `[0..identity_pages)` into compact Host RAM and re-syncs
     /// GPU hot tags with current `d_generations` so zero live KV data is ever lost.
     /// Performs zero runtime `cudaMalloc`/`cudaFree` or host-temp H2D copies.
     fn seed_l1_pages_to_host(&self, kv_arena: &PagedKvArena, stream: OnecatStream) -> Result<()> {
-        let count = self.hot_capacity;
-        if count == 0 {
-            return Ok(());
-        }
+        let count = self.identity_pages;
         for li in 0..self.num_layers {
             let off = li * 8;
             ops_attn::tiered_kv_pack_blocks(

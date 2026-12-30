@@ -2,7 +2,7 @@
 // Copyright (c) 2025-2026 1CatAI and contributors
 // 1CatRT V2 — Per-Lane Scratch & Async Write-Behind Stream for `TieredKvShared`.
 
-use anyhow::{Result, bail};
+use anyhow::{Context, Result, bail};
 use onecat_ops::attention as ops_attn;
 use onecat_ops::mem as ops_mem;
 use onecat_ops::{
@@ -194,6 +194,40 @@ impl TieredKvLaneScratch {
         num_tokens: i32,
         compute_stream: OnecatStream,
     ) -> Result<bool> {
+        if shared.supports_async_write_behind() {
+            let wb = self.write_behind_stream.raw();
+            let written = self
+                .ev_kv_written
+                .get(layer_idx)
+                .context("missing write-behind event for KV layer")?;
+            ops_mem::event_record(written, compute_stream)?;
+            ops_mem::stream_wait_event(wb, written)?;
+            self.flush_layer_inline(shared, kv_arena, layer_idx, virtual_slots, num_tokens, wb)?;
+            ops_mem::event_record(&self.ev_flush_done, wb)?;
+            Ok(true)
+        } else {
+            self.flush_layer_inline(
+                shared,
+                kv_arena,
+                layer_idx,
+                virtual_slots,
+                num_tokens,
+                compute_stream,
+            )?;
+            Ok(false)
+        }
+    }
+
+    /// Order the flush before the next read or scratch reuse on the same stream.
+    pub(crate) fn flush_layer_inline(
+        &self,
+        shared: &TieredKvShared,
+        kv_arena: &PagedKvArena,
+        layer_idx: usize,
+        virtual_slots: DevicePtr,
+        num_tokens: i32,
+        stream: OnecatStream,
+    ) -> Result<()> {
         if layer_idx >= self.num_layers {
             bail!(
                 "TieredKvLaneScratch::flush_layer_writes: layer_idx {layer_idx} >= {}",
@@ -208,17 +242,7 @@ impl TieredKvLaneScratch {
                 .as_typed_mut_ptr::<i32>(),
             num_tokens,
         };
-        if shared.supports_async_write_behind() {
-            let wb = self.write_behind_stream.raw();
-            ops_mem::event_record(&self.ev_kv_written[layer_idx], compute_stream)?;
-            ops_mem::stream_wait_event(wb, &self.ev_kv_written[layer_idx])?;
-            ops_attn::tiered_kv_flush_writes(&layer_desc, &write_desc, wb)?;
-            ops_mem::event_record(&self.ev_flush_done, wb)?;
-            Ok(true)
-        } else {
-            ops_attn::tiered_kv_flush_writes(&layer_desc, &write_desc, compute_stream)?;
-            Ok(false)
-        }
+        ops_attn::tiered_kv_flush_writes(&layer_desc, &write_desc, stream)
     }
 
     /// Closes the CUDA-Graph-safe fork-join edge so `compute_stream` waits for all async
