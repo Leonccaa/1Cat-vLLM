@@ -4,12 +4,14 @@
 // (paired m16n8k8 + ldmatrix.x4/.trans + fast_exp2_f32 + in-register softmax).
 // Supports Qwen-VL / Gemma4-ViT / Pixtral / Muse-Glimmer / Inkling-2 Vision
 // head_dim in {64, 72, 80, 96, 128} with <= 26.5 KiB SMEM (2 CTAs/SM <= 64 KiB)
+// (head_dim 64 with buffers aligned to kVisionTc64Alignment: vision_attn_tc64_sm75.cu)
 // and safe fallback to onecat_vision_varlen_sdpa_fp16 for unsupported shapes.
 // STRICT HYGIENE: Zero Torch / Python / getenv. lmem == 0B. SMEM <= 64 KiB.
 
 #include "onecat/ops_vision.h"
 
 #include "kernels/common/sm75_mma.cuh"
+#include "kernels/vision/vision_attn_tc64_sm75.h"
 #include "kernels/vision/vision_common.cuh"
 #include "runtime/internal.hpp"
 
@@ -347,6 +349,14 @@ OnecatStatus launch_varlen_flash_sdpa(
     return ONECAT_ERR_UNSUPPORTED;
   }
   if (head_dim == 64) {
+    const uintptr_t addresses =
+        reinterpret_cast<uintptr_t>(q) | reinterpret_cast<uintptr_t>(k) |
+        reinterpret_cast<uintptr_t>(v) | reinterpret_cast<uintptr_t>(output);
+    if (addresses % onecat::sm75::kVisionTc64Alignment == 0u) {
+      return onecat::sm75::launch_vision_varlen_sdpa_tc64(
+          q, k, v, cu_seqlens, output, total_tokens, num_images, num_heads,
+          softmax_scale, cu);
+    }
     return launch_vision_tc_impl<64, 64>(q, k, v, cu_seqlens, output,
                                          total_tokens, num_images, num_heads,
                                          softmax_scale, cur_dev, cu);

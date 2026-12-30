@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: LicenseRef-MITNC-1.0
 // Copyright (c) 2025-2026 1CatAI and contributors
 // Tensor-core varlen vision self-attention, Volta kernel (mma.sync.m8n8k4) and public entry
-// `onecat_vision_varlen_sdpa_tc_fp16` (see vision_attn_tc.h). The Turing kernel is in
-// vision_attn_tc_sm75.cu.
+// `onecat_vision_varlen_sdpa_tc_fp16` (see vision_attn_tc.h). The Turing kernels are in
+// vision_attn_tc64_sm75.cu (D = 64, buffers aligned to 128 bytes) and vision_attn_tc_sm75.cu (the rest).
 //
 // The Volta kernel is the D = 64, FP16 flash prefill of the paged attention without the page table:
 // the same fragment layouts, swizzled shared tiles, QK^T and PV loops (paged_attn_common.cuh, one

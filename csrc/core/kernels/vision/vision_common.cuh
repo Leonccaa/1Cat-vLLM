@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: LicenseRef-MITNC-1.0
 // Copyright (c) 2025-2026 1CatAI and contributors
 // Helpers shared by the vision kernels of every architecture (vit_ops.cu, vision_attn_tc.cu,
-// vision_attn_tc_sm75.cu): the packed multi-image token layout described by `cu_seqlens`.
+// vision_attn_tc_sm75.cu, vision_attn_tc64_sm75.cu): the packed multi-image token layout described by `cu_seqlens`.
 #pragma once
 
 #include "onecat/types.h"
@@ -25,13 +25,10 @@ OnecatStatus launch_varlen_flash_sdpa(
 
 namespace onecat::vision {
 
-// Index of the first image whose end lies behind `tok`, i.e. the image that holds token `tok`
-// (empty images are skipped). For a token behind the last image it returns `num_images - 1`; callers
-// that can see such tokens compare against `cu_seqlens[num_images]` first.
-__device__ __forceinline__ int32_t find_first_image_for_token(
-    int32_t tok, const int32_t* __restrict__ cu_seqlens, int32_t num_images) {
-  int32_t lo = 0;
-  int32_t hi = num_images - 1;
+// Index of the first image in [lo, hi] whose end lies behind `tok`, i.e. the image that holds token
+// `tok` (empty images are skipped); `hi` when no earlier image does.
+__device__ __forceinline__ int32_t find_first_image_in_range(
+    int32_t tok, const int32_t* __restrict__ cu_seqlens, int32_t lo, int32_t hi) {
   while (lo < hi) {
     const int32_t mid = lo + ((hi - lo) >> 1);
     if (__ldg(cu_seqlens + mid + 1) <= tok) {
@@ -41,6 +38,13 @@ __device__ __forceinline__ int32_t find_first_image_for_token(
     }
   }
   return lo;
+}
+
+// The same over all images. For a token behind the last image it returns `num_images - 1`; callers
+// that can see such tokens compare against `cu_seqlens[num_images]` first.
+__device__ __forceinline__ int32_t find_first_image_for_token(
+    int32_t tok, const int32_t* __restrict__ cu_seqlens, int32_t num_images) {
+  return find_first_image_in_range(tok, cu_seqlens, 0, num_images - 1);
 }
 
 // [begin, end) token range of the image that holds `tok`; an empty range for a token that no
