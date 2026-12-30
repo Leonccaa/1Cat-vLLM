@@ -40,6 +40,7 @@ mod prefill_lane;
 mod qsa;
 mod qsa_prefill;
 mod qsa_select;
+mod qsa_whole;
 mod row_stack;
 mod runner;
 mod shared;
@@ -267,6 +268,8 @@ impl Qwen4MoeRank {
                 qsa_index.mode().as_str()
             );
         }
+        let index_dim = qsa_indexer_dim.max(0) as usize;
+        let whole_index = qsa_whole::WholeIndex::alloc(sess, &qsa_index, index_dim, stream)?;
 
         let max_batch = resolve_max_batch(plan);
         let has_dflash2_weights = crate::blocks::dflash2::has_dflash2_weights(&arena);
@@ -719,6 +722,7 @@ impl Qwen4MoeRank {
             qsa_page_size_idx,
             qsa_topk_num_pages,
             qsa_index,
+            whole_index,
             has_qsa_indexer,
             gdn_sigmoid_output_gate,
             qsa_ring_slot_bytes: caches.qsa_ring_slot_bytes,
