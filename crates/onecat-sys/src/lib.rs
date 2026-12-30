@@ -33,7 +33,7 @@ pub use ffi::{
     OnecatGemmGgufDesc, OnecatGemmInt8Qpn8Desc, OnecatGemmNvfp4Desc, OnecatGemmWna16Desc,
     OnecatGgmlType, OnecatHadamard128Desc, OnecatHc1HopDesc, OnecatHcCollapseExpandDesc,
     OnecatHcCombineDesc, OnecatHcMixesDesc, OnecatHcNormDesc, OnecatHcPack1HopDesc,
-    OnecatHcPeerReduceDesc, OnecatHcPeerUpMixDesc, OnecatHcTransitionDesc,
+    OnecatHcPeerReduceDesc, OnecatHcPeerUpMixDesc, OnecatHcTransitionDesc, OnecatKdaRecurrentDesc,
     OnecatKvClipNormWriteDesc, OnecatKvCodec, OnecatKvTransferKind, OnecatKvTransferOp,
     OnecatLayerNormDesc, OnecatLmHeadQpnDesc, OnecatLocalTopkDesc, OnecatLogitSoftcapDesc,
     OnecatLoopControllerDesc, OnecatLoraBgmvDesc, OnecatMacroBlockKind, OnecatMlaAttnDesc,

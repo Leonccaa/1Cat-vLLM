@@ -293,6 +293,40 @@ OnecatStatus onecat_gdp_forward(OnecatSession sess,
                                 const OnecatGdpStepDesc* desc,
                                 OnecatStream stream);
 
+// ---- KDA (Kimi Delta Attention): delta rule with a per-channel decay gate ----
+// Per head and token: h *= exp(gate[k]); v' = beta * (v - h k); h += v' (x) k; o = h q.
+// q and k are L2-normalised, beta = sigmoid(beta_raw),
+// gate[k] = lower_bound * sigmoid(exp(a_log) * (g_raw + dt_bias)).
+typedef struct OnecatKdaRecurrentDesc {
+  const void* qkv;       // [num_tokens, 3 * num_heads * head_dim] FP16 after the short conv: q | k | v
+  const void* g_raw;     // [num_tokens, num_heads * head_dim] FP16 raw gate input
+  const void* beta_raw;  // [num_tokens, num_heads] FP16 pre-sigmoid beta
+  const void* a_log;     // [num_heads] FP32
+  const void* dt_bias;   // [num_heads * head_dim] FP32
+  void* ssm_state;       // [max_slots, num_heads, head_dim (V), head_dim (K)] FP32, updated in place
+  const int32_t* state_slots;      // [num_seqs] (negative slot: sequence skipped)
+  const int32_t* query_start_loc;  // [num_seqs + 1]
+  void* output;          // [num_tokens, num_heads, head_dim] FP32
+  int32_t num_seqs;
+  int32_t num_tokens;
+  int32_t num_heads;
+  int32_t head_dim;         // must be 128
+  int32_t qkv_row_stride;   // elements between two tokens of `qkv`
+  int32_t beta_row_stride;  // elements between two tokens of `beta_raw`
+  float lower_bound;        // gate floor, e.g. -5.0
+  float scale;              // query scale, head_dim^-0.5
+} OnecatKdaRecurrentDesc;
+
+OnecatStatus onecat_kda_recurrent_forward(const OnecatKdaRecurrentDesc* desc,
+                                          OnecatStream stream);
+
+// out = rms_norm(x) * weight * sigmoid(gate) per row of 128 values (the KDA head size):
+// x FP32 [num_rows, 128], gate FP16 [num_rows, 128], weight FP16 [128], out FP16 [num_rows, 128].
+OnecatStatus onecat_kda_gated_rmsnorm(const void* x_fp32, const void* gate,
+                                      const void* weight, void* out,
+                                      int32_t num_rows, float eps,
+                                      OnecatStream stream);
+
 #ifdef __cplusplus
 }
 #endif

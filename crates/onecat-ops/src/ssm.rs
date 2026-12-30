@@ -5,8 +5,8 @@
 use anyhow::Result;
 use onecat_sys::ffi::{
     OnecatAttnResStackDesc, OnecatGdnSplitDesc, OnecatGdnStepDesc, OnecatGdnVerify3In1Desc,
-    OnecatGdpStepDesc, OnecatLoopControllerDesc, OnecatSconvDynamicDesc, OnecatSconvResidualDesc,
-    OnecatSconvStepDesc, OnecatStream,
+    OnecatGdpStepDesc, OnecatKdaRecurrentDesc, OnecatLoopControllerDesc, OnecatSconvDynamicDesc,
+    OnecatSconvResidualDesc, OnecatSconvStepDesc, OnecatStream,
 };
 use onecat_sys::{Session, check, ffi};
 
@@ -174,5 +174,35 @@ pub fn loop_controller_blend_norm(
 #[inline]
 pub fn gdp_forward(sess: &Session, desc: &OnecatGdpStepDesc, stream: OnecatStream) -> Result<()> {
     check(unsafe { ffi::onecat_gdp_forward(sess.raw(), desc, stream) })?;
+    Ok(())
+}
+
+#[inline]
+pub fn kda_recurrent_forward(desc: &OnecatKdaRecurrentDesc, stream: OnecatStream) -> Result<()> {
+    check(unsafe { ffi::onecat_kda_recurrent_forward(desc, stream) })?;
+    Ok(())
+}
+
+#[inline]
+pub fn kda_gated_rmsnorm(
+    x_fp32: DevicePtr,
+    gate: DevicePtr,
+    weight: DevicePtr,
+    out: DeviceMutPtr,
+    num_rows: i32,
+    eps: f32,
+    stream: OnecatStream,
+) -> Result<()> {
+    check(unsafe {
+        ffi::onecat_kda_gated_rmsnorm(
+            x_fp32.as_ptr(),
+            gate.as_ptr(),
+            weight.as_ptr(),
+            out.as_mut_ptr(),
+            num_rows,
+            eps,
+            stream,
+        )
+    })?;
     Ok(())
 }

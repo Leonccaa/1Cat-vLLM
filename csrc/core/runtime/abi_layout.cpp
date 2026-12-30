@@ -1564,6 +1564,18 @@ constexpr OnecatAbiLayoutEntry kAbiLayoutTable[] = {
     ONECAT_ABI_FIELD(OnecatPooledKeyDesc, k_fp16), ONECAT_ABI_FIELD(OnecatPooledKeyDesc, gate_fp16), ONECAT_ABI_FIELD(OnecatPooledKeyDesc, ape_fp16), ONECAT_ABI_FIELD(OnecatPooledKeyDesc, positions), ONECAT_ABI_FIELD(OnecatPooledKeyDesc, token_to_seq), ONECAT_ABI_FIELD(OnecatPooledKeyDesc, state_slots), ONECAT_ABI_FIELD(OnecatPooledKeyDesc, ring_k_fp16), ONECAT_ABI_FIELD(OnecatPooledKeyDesc, ring_gate_fp16), ONECAT_ABI_FIELD(OnecatPooledKeyDesc, pooled_fp16), ONECAT_ABI_FIELD(OnecatPooledKeyDesc, num_tokens), ONECAT_ABI_FIELD(OnecatPooledKeyDesc, pool_size), ONECAT_ABI_FIELD(OnecatPooledKeyDesc, ring_size),
     ONECAT_ABI_SIZE(OnecatPooledKeyExpandDesc),
     ONECAT_ABI_FIELD(OnecatPooledKeyExpandDesc, pool_topk), ONECAT_ABI_FIELD(OnecatPooledKeyExpandDesc, positions), ONECAT_ABI_FIELD(OnecatPooledKeyExpandDesc, out_topk), ONECAT_ABI_FIELD(OnecatPooledKeyExpandDesc, num_rows), ONECAT_ABI_FIELD(OnecatPooledKeyExpandDesc, topk_pools), ONECAT_ABI_FIELD(OnecatPooledKeyExpandDesc, pool_size),
+    ONECAT_ABI_SIZE(OnecatKdaRecurrentDesc),
+    ONECAT_ABI_FIELD(OnecatKdaRecurrentDesc, qkv), ONECAT_ABI_FIELD(OnecatKdaRecurrentDesc, g_raw),
+    ONECAT_ABI_FIELD(OnecatKdaRecurrentDesc, beta_raw), ONECAT_ABI_FIELD(OnecatKdaRecurrentDesc, a_log),
+    ONECAT_ABI_FIELD(OnecatKdaRecurrentDesc, dt_bias), ONECAT_ABI_FIELD(OnecatKdaRecurrentDesc, ssm_state),
+    ONECAT_ABI_FIELD(OnecatKdaRecurrentDesc, state_slots), ONECAT_ABI_FIELD(OnecatKdaRecurrentDesc, query_start_loc),
+    ONECAT_ABI_FIELD(OnecatKdaRecurrentDesc, output),
+    ONECAT_ABI_FIELD(OnecatKdaRecurrentDesc, num_seqs),
+    ONECAT_ABI_FIELD(OnecatKdaRecurrentDesc, num_tokens), ONECAT_ABI_FIELD(OnecatKdaRecurrentDesc, num_heads),
+    ONECAT_ABI_FIELD(OnecatKdaRecurrentDesc, head_dim), ONECAT_ABI_FIELD(OnecatKdaRecurrentDesc, qkv_row_stride),
+    ONECAT_ABI_FIELD(OnecatKdaRecurrentDesc, beta_row_stride),
+    ONECAT_ABI_FIELD(OnecatKdaRecurrentDesc, lower_bound),
+    ONECAT_ABI_FIELD(OnecatKdaRecurrentDesc, scale),
 };
 
 }  // namespace
