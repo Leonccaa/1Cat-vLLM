@@ -874,6 +874,10 @@ OnecatStatus launch_mla_dcp_fused64_local(
       (target_dev >= 0 && target_dev < 32) ? (1u << target_dev) : 0u;
   const MlaP2pPeers4 empty_peers{};
   if (desc->local_q_heads == 8) {
+    if (dcp_size == 4 && desc->head_dim == 512 && desc->num_tokens >= 64) {
+      return launch_mla_dcp_prefill_h32_2cta<false, 8>(desc, empty_peers,
+                                                       dev_bit, cu_stream);
+    }
     mla_ensure_max_smem(mla_dcp_int8_fused64_hmma_kernel<false, false, 8>,
                         smem_mask_f32, dev_bit, kDynSmem32);
     mla_dcp_int8_fused64_hmma_kernel<false, false, 8>
@@ -897,8 +901,8 @@ OnecatStatus launch_mla_dcp_fused64_local(
   }
   if (desc->local_q_heads == 16 && dcp_size == 4 && desc->head_dim == 512 &&
       desc->num_tokens >= 64) {
-    return launch_mla_dcp_prefill_h32_2cta<false>(desc, empty_peers, dev_bit,
-                                                  cu_stream);
+    return launch_mla_dcp_prefill_h32_2cta<false, 16>(desc, empty_peers,
+                                                      dev_bit, cu_stream);
   }
   mla_ensure_max_smem(mla_dcp_int8_fused64_hmma_kernel<false, false, 16>,
                       smem_mask_f64, dev_bit, kDynSmem64);
@@ -1018,9 +1022,9 @@ OnecatStatus onecat_attn_mla_dcp_int8_p2p(
                         smem_mask_p2p, dev_bit, kDynSmem64);
     mla_ensure_max_smem(mla_dcp_int8_fused64_hmma_kernel<true, true, 16>,
                         smem_mask_p2p_sk, dev_bit, kDynSmem64);
-    if (desc->num_tokens >= 64) {
-      onecat::mla_detail::preload_mla_dcp_prefill_h32_2cta_smem(dev_bit);
-    }
+  }
+  if (desc->num_tokens >= 64) {
+    onecat::mla_detail::preload_mla_dcp_prefill_h32_2cta_smem(dev_bit);
   }
 
   const void* q_arr[onecat::comm::kMaxP2PRanks] = {};
@@ -1154,14 +1158,19 @@ OnecatStatus onecat_attn_mla_dcp_int8_p2p(
     }
   }
 
-  // Single-kernel persistent Push-Ring prefill fast path (LocalH=16, M>=256):
+  // Single-kernel persistent Push-Ring prefill fast path (LocalH=16/8, M>=256):
   // fuses pre/post 4-GPU barriers and eliminates NVLink PULL+PUSH contention.
-  if (!is_h8 && num_splits == 1 &&
+  if (num_splits == 1 &&
       desc->num_tokens >= onecat::mla_detail::kPrefillH32PushRingMinTokens) {
     bool ring_launched = false;
     OnecatStatus ring_st =
-        onecat::mla_detail::try_launch_mla_dcp_prefill_h32_push_ring(
-            comm, desc, peers, target_dev, dev_bit, cu_stream, &ring_launched);
+        is_h8
+            ? onecat::mla_detail::try_launch_mla_dcp_prefill_h32_push_ring<8>(
+                  comm, desc, peers, target_dev, dev_bit, cu_stream,
+                  &ring_launched)
+            : onecat::mla_detail::try_launch_mla_dcp_prefill_h32_push_ring<16>(
+                  comm, desc, peers, target_dev, dev_bit, cu_stream,
+                  &ring_launched);
     if (ring_launched) return ring_st;
   }
 
@@ -1225,7 +1234,11 @@ OnecatStatus onecat_attn_mla_dcp_int8_p2p(
                                     "onecat_attn_mla_dcp_int8_p2p(reduce)");
     if (st != ONECAT_OK) return st;
   } else {
-    if (is_h8) {
+    if (is_h8 && desc->num_tokens >= 64) {
+      st = onecat::mla_detail::launch_mla_dcp_prefill_h32_2cta<true, 8>(
+          desc, peers, dev_bit, cu_stream);
+      if (st != ONECAT_OK) return st;
+    } else if (is_h8) {
       mla_dcp_int8_fused64_hmma_kernel<true, false, 8>
           <<<static_cast<unsigned int>(desc->num_tokens), 256, kDynSmem32,
              cu_stream>>>(
