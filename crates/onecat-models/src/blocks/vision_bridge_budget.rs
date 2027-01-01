@@ -62,7 +62,7 @@ pub(super) fn resolve_live_subbatch_limit(
     dynamic_vit_subbatch_token_limit(
         vt.config(),
         vt.is_gated_mlp(),
-        free as usize,
+        (free as usize).saturating_sub(vt.fetch_bytes()),
         ws.encode_scratch_bytes(),
         max_merged_cap,
     )

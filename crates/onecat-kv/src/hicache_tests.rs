@@ -485,7 +485,7 @@ fn hicache_dcp4_prefetch_aborts_cleanly_when_required_shard_exhausted() {
 #[test]
 fn state_slab_unit_eviction_spills_kv_and_host_state_atomically_to_l2() {
     let bpb = 1024usize;
-    let mut pool = PagedKvPool::new(8, 4, true);
+    let mut pool = PagedKvPool::new(8, 4, true).with_l1_hot_blocks(1);
     pool.enable_state_unit_eviction();
     pool.enable_hicache(32 * bpb, bpb);
     pool.set_hicache_max_gdn_snapshots(2);
@@ -509,12 +509,23 @@ fn state_slab_unit_eviction_spills_kv_and_host_state_atomically_to_l2() {
     assert_eq!(pool.l2_cached_blocks(), 2);
     assert!(pool.hicache().unwrap().has_gdn_snapshot(hashes1[1]));
     let evict_ops = pool.take_evict_ops();
+    // Workers synchronize the tier before saving. Even the last evicted block
+    // must still read the host page, not the GPU slot with the same number.
+    assert!(
+        evict_ops
+            .iter()
+            .any(|op| op.l1_block_id >= 1 && op.l1_block_id < 8)
+    );
+    assert!(pool.has_active_overflow());
     let anchor_op = evict_ops
         .iter()
         .find(|op| op.block_hash == hashes1[1])
         .expect("anchor block must emit HiCacheEvictOp");
     assert_eq!(anchor_op.gdn_snapshot_slot, None);
     assert_eq!(anchor_op.src_state_slab_slot, Some(7));
+    pool.register_sequence(2, &[1], true).unwrap();
+    pool.free_sequence(2);
+    assert!(!pool.has_active_overflow());
 
     // Verify bounded snapshot cap stays strictly <= 2 as additional snapshots arrive.
     let mut l2 = L2HostHiCache::new(16 * bpb, bpb);
@@ -607,4 +618,75 @@ fn atomic_l2_restore_rolls_back_partial_alloc_with_zero_orphans_or_dangling_pref
     pool.free_sequence(3);
     assert_eq!(pool.free_blocks(), 4);
     pool.radix.assert_invariants();
+}
+
+#[test]
+fn a_displaced_pending_snapshot_does_not_reclaim_a_busy_buffer() {
+    let mut pool = PagedKvPool::new(2, 4, true);
+    pool.enable_hicache(2 * 1024, 1024);
+    pool.set_hicache_max_gdn_snapshots(1);
+    let l2 = pool.hicache_mut().unwrap();
+    l2.record_evict(1, 0, None, None).unwrap();
+    l2.record_evict(2, 1, None, None).unwrap();
+    assert!(pool.attach_evicted_gdn_snapshot(1, 7, None));
+    assert!(pool.attach_evicted_gdn_snapshot(2, 8, None));
+    let ops = pool.take_evict_ops();
+    assert_eq!(ops.len(), 2);
+    assert_eq!(ops[0].l1_block_id, HICACHE_DROP_GDN_ONLY_L1_BLOCK);
+    assert_eq!(ops[1].gdn_snapshot_slot, Some(8));
+    let l2 = pool.hicache_mut().unwrap();
+    assert!(l2.plan_prefetch(1, 0, Some(9)).is_none());
+    let read = l2.plan_prefetch(2, 0, Some(9)).unwrap();
+    assert!(!l2.attach_gdn_snapshot(1, 7, None));
+    l2.unpin_prefetch_ops(&[read]);
+    assert!(l2.attach_gdn_snapshot(1, 7, None));
+}
+
+#[test]
+fn requeued_drop_cannot_consume_a_new_checkpoint() {
+    let mut pool = PagedKvPool::new(2, 4, true);
+    pool.enable_hicache(2048, 1024);
+    pool.set_hicache_max_gdn_snapshots(1);
+    let l2 = pool.hicache_mut().unwrap();
+    l2.record_evict(1, 0, None, None).unwrap();
+    l2.record_evict(2, 1, None, None).unwrap();
+    assert!(pool.attach_evicted_gdn_snapshot(1, 7, None));
+    pool.take_evict_ops();
+    assert!(pool.attach_evicted_state_slab_snapshot(2, 0));
+    let ops = pool.take_evict_ops();
+    pool.requeue_evict_ops(&ops);
+    assert!(pool.attach_evicted_gdn_snapshot(1, 8, None));
+    let ops = pool.take_evict_ops();
+    let save = ops.last().unwrap();
+    assert_eq!(save.l1_block_id, HICACHE_SKIP_KV_EVICT_L1_BLOCK);
+    assert_eq!(save.gdn_snapshot_slot, Some(8));
+    assert_eq!(save.block_hash, 1);
+}
+
+#[test]
+fn a_reused_slot_keeps_the_last_host_checkpoint() {
+    let mut pool = PagedKvPool::new(2, 4, true);
+    pool.enable_hicache(1024, 1024);
+    pool.set_hicache_max_gdn_snapshots(1);
+    for hash in 1..=4 {
+        let op = pool
+            .hicache_mut()
+            .unwrap()
+            .record_evict(hash, 0, None, None)
+            .unwrap();
+        pool.requeue_evict_ops(&[op]);
+        assert!(pool.attach_evicted_state_slab_snapshot(hash, hash as usize));
+    }
+    let ops = pool.take_evict_ops();
+    let (save, drops) = ops.split_last().unwrap();
+    assert!(
+        drops
+            .iter()
+            .all(|op| op.l1_block_id == HICACHE_DROP_GDN_ONLY_L1_BLOCK)
+    );
+    assert_eq!(save.src_state_slab_slot, Some(4));
+    assert_eq!(save.block_hash, 4);
+    let l2 = pool.hicache_mut().unwrap();
+    assert_eq!(l2.gdn_snapshot_order.len(), 1);
+    assert_eq!(l2.plan_prefetch(4, 1, Some(1)).unwrap().l2_slot_id, 0);
 }

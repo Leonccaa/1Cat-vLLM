@@ -11,6 +11,7 @@
 #include "kernels/gemm/nvfp4_common.cuh"
 #include "kernels/moe/moe_gated_act_sm75.cuh"
 #include "kernels/moe/moe_fp4_rows64_sm75.h"
+#include "kernels/moe/moe_fp4_scales_sm75.cuh"
 #include "runtime/internal.hpp"
 
 #include <algorithm>
@@ -147,9 +148,10 @@ __global__ __launch_bounds__(256, 4) void moe_fp4_scatter_perm_sm75_kernel(
 //   Register-staged double-buffered s_A + bank-free ldmatrix_x4 +
 //   mma_m16n8k8_pair_f16_f32, single barrier per K-tile, zero spill.
 // ============================================================================
-template <bool IS_MXFP4, bool IS_RAW, int kBM, bool IS_W1, bool OUT_FP32>
-__global__ __launch_bounds__(128, (kBM == 64) ? 3 : 4)
-void moe_fp4_qpn2_tc_sm75_kernel(
+template <bool IS_MXFP4, bool IS_RAW, int kBM, bool IS_W1, bool OUT_FP32,
+          bool S6 = false>
+__global__
+__launch_bounds__(128, (kBM == 64) ? 3 : 4) void moe_fp4_qpn2_tc_sm75_kernel(
     const half* __restrict__ a_in, const void* __restrict__ w_codes,
     const uint8_t* __restrict__ w_scales, const float* __restrict__ w_gscales,
     float gscale_host, const int32_t* __restrict__ perm,
@@ -214,6 +216,15 @@ void moe_fp4_qpn2_tc_sm75_kernel(
   const uint8_t* ec_raw = static_cast<const uint8_t*>(w_codes) +
                           static_cast<size_t>(e) * n_dim * (k_dim >> 1);
   const uint8_t* es_raw = w_scales + static_cast<size_t>(e) * n_dim * g16_cnt;
+  // Six-bit planes; tiles beyond n_dim have none.
+  static_assert(!S6 || (!IS_MXFP4 && !IS_RAW));
+  [[maybe_unused]] S6TiledSrc planes{};
+  if constexpr (S6) {
+    if (n_valid) {
+      planes = S6TiledSrc::open(
+          w_scales, static_cast<size_t>(e) * n_tiles + qpn_tile, g16_cnt, lane);
+    }
+  }
 
   auto prefetch_A_regs = [&](int32_t g32, uint4 reg_a[kLoadIters]) {
     const int32_t k_base = g32 << 5;
@@ -364,10 +375,16 @@ void moe_fp4_qpn2_tc_sm75_kernel(
             }
           }
         } else {
-          const uint32_t sc0_u = pack_h2_u32(fp8_e4m3_to_half2_pow7_dup(
-              __ldg(es + static_cast<size_t>(g0) * 32u)));
-          const uint32_t sc1_u = pack_h2_u32(fp8_e4m3_to_half2_pow7_dup(
-              __ldg(es + static_cast<size_t>(g0 + 1) * 32u)));
+          uint32_t sc0_u, sc1_u;
+          if constexpr (S6) {
+            sc0_u = pack_h2_u32(fp8_e4m3_to_half2_pow7_dup(planes.at(g0)));
+            sc1_u = pack_h2_u32(fp8_e4m3_to_half2_pow7_dup(planes.at(g0 + 1)));
+          } else {
+            sc0_u = pack_h2_u32(fp8_e4m3_to_half2_pow7_dup(
+                __ldg(es + static_cast<size_t>(g0) * 32u)));
+            sc1_u = pack_h2_u32(fp8_e4m3_to_half2_pow7_dup(
+                __ldg(es + static_cast<size_t>(g0 + 1) * 32u)));
+          }
 #pragma unroll
           for (int cb = 0; cb < 4; ++cb) {
             const int sl = qpn2_lane_from_col(cb * 8 + g_id);
@@ -910,19 +927,20 @@ OnecatStatus launch_moe_nvfp4_grouped_prefill_tc(
     OnecatStatus st = check_kernel_launch("moe_nvfp4_grouped_plan_sm75");
     if (st != ONECAT_OK) return st;
 
-    auto run_pair = [&]<bool kRaw, int kBm>() -> OnecatStatus {
+    auto run_pair = [&]<bool kRaw, int kBm, bool kS6>() -> OnecatStatus {
       const dim3 g13(static_cast<unsigned>(ceil_div(I, kBm >= 32 ? 32 : 64)),
                      static_cast<unsigned>(max_tiles));
       const dim3 g2(static_cast<unsigned>(ceil_div(H, kBm >= 32 ? 64 : 128)),
                     static_cast<unsigned>(max_tiles));
-      moe_fp4_qpn2_tc_w13_sm75_kernel<kRaw, kBm><<<g13, 128, 0, cu_stream>>>(
-          x_c, desc->w13_codes, static_cast<const uint8_t*>(desc->w13_scales),
-          desc->w13_gscales, desc->w13_global_scale_host, perm, tiles,
-          num_tiles_dev, inter_sorted, I, H, K, desc->swiglu_limit,
-          desc->activation);
+      moe_fp4_qpn2_tc_w13_sm75_kernel<kRaw, kBm, false, kS6>
+          <<<g13, 128, 0, cu_stream>>>(
+              x_c, desc->w13_codes,
+              static_cast<const uint8_t*>(desc->w13_scales), desc->w13_gscales,
+              desc->w13_global_scale_host, perm, tiles, num_tiles_dev,
+              inter_sorted, I, H, K, desc->swiglu_limit, desc->activation);
       OnecatStatus s1 = check_kernel_launch("moe_nvfp4_grouped_w13_tc_sm75");
       if (s1 != ONECAT_OK) return s1;
-      moe_fp4_qpn2_tc_sm75_kernel<false, kRaw, kBm, false, false>
+      moe_fp4_qpn2_tc_sm75_kernel<false, kRaw, kBm, false, false, kS6>
           <<<g2, 128, 0, cu_stream>>>(
               inter_sorted, desc->w2_codes,
               static_cast<const uint8_t*>(desc->w2_scales), desc->w2_gscales,
@@ -940,14 +958,16 @@ OnecatStatus launch_moe_nvfp4_grouped_prefill_tc(
                                   num_tiles_dev, max_tiles, cu_stream);
     } else if (is_raw) {
       if (bm == 64) {
-        st = run_pair.template operator()<true, 64>();
+        st = run_pair.template operator()<true, 64, false>();
       } else if (bm == 32) {
-        st = run_pair.template operator()<true, 32>();
+        st = run_pair.template operator()<true, 32, false>();
       } else {
-        st = run_pair.template operator()<true, 16>();
+        st = run_pair.template operator()<true, 16, false>();
       }
     } else {
-      st = run_pair.template operator()<false, 16>();
+      with_s6(desc->scale_format, [&](auto s6) {
+        st = run_pair.template operator()<false, 16, s6()>();
+      });
     }
     if (st != ONECAT_OK) return st;
 

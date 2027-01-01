@@ -255,6 +255,7 @@ pub(super) fn looped_stage_rank_init(
             repack_qpn2: config.repack_qpn2_on_load,
             strict_plan: config.strict_plan,
             releasable: |_| false,
+            shareable: |_| false,
         };
         let _evictor = RankCacheEvictor::maybe_start(&config.pack_dir, rank, world_size);
         let arena = WeightArena::load_rank(

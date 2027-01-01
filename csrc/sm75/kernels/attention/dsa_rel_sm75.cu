@@ -984,7 +984,7 @@ __global__ __launch_bounds__(256, 4) void paged_latent_write_int8_sm75_kernel(
   const int32_t tok = static_cast<int32_t>(blockIdx.x);
   if (tok >= num_tokens) return;
   const int32_t pos = positions[tok];
-  // ratio is 1 or 2: the last token of each pair is stored.
+  // ratio is 1, 2 or 4: the last token of each group is stored.
   if (pos < 0 || ((pos + 1) & (ratio - 1)) != 0) return;
   const int32_t seq = token_to_seq[tok];
   const int32_t lblk = pos / block_size;
@@ -993,7 +993,7 @@ __global__ __launch_bounds__(256, 4) void paged_latent_write_int8_sm75_kernel(
       dcp_phys_block(block_table[static_cast<size_t>(seq) * max_blocks + lblk],
                      dcp_size, dcp_rank, v_dummy, p_dummy);
   if (pblk < 0) return;
-  const int32_t shift = ratio >> 1;
+  const int32_t shift = ratio >> 1;  // log2 of 1, 2, 4
   const size_t slot = static_cast<size_t>(pblk) * (block_size >> shift) +
                       ((pos - lblk * block_size) >> shift);
 
@@ -1414,7 +1414,7 @@ extern "C" OnecatStatus onecat_attn_paged_latent_write_int8(
     const OnecatPagedLatentInt8WriteDesc* desc, OnecatStream stream) {
   if (!desc || desc->num_tokens <= 0) return ONECAT_OK;
   const int32_t dcp_size = std::max(1, desc->dcp_size);
-  if ((desc->ratio != 1 && desc->ratio != 2) || desc->block_size <= 0 ||
+  if ((desc->ratio != 1 && desc->ratio != 2 && desc->ratio != 4) || desc->block_size <= 0 ||
       desc->block_size % desc->ratio != 0 || desc->dim <= 0 || desc->dim > 512 ||
       desc->dim % 64 != 0 || (dcp_size & (dcp_size - 1)) != 0 || desc->dcp_rank < 0 ||
       desc->dcp_rank >= dcp_size) {

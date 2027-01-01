@@ -189,6 +189,11 @@ pub trait ModelRunner: Send {
     /// Cap sparse prefill splits by the common L1 budget, measured in virtual blocks.
     fn limit_tiered_prefill(&mut self, _blocks: usize) {}
 
+    /// Pinned RAM already allocated to the active KV pool on this rank.
+    fn active_kv_host_bytes(&self) -> usize {
+        0
+    }
+
     /// Number of usable GDN recurrent state slots (excluding reserved dummy & prefix-snapshot slots).
     fn usable_gdn_slots(&self) -> usize;
 
@@ -718,6 +723,15 @@ pub fn start_rank_sidecar_prefetch(
 pub fn tensors_freed_after_load(model_cfg: &ModelConfig) -> fn(&str) -> bool {
     match model_cfg.family {
         ModelFamily::Mistral5 => mistral5::is_fused_at_load,
+        _ => |_| false,
+    }
+}
+
+/// Which replicated tensors the ranks may keep one copy of together: the blocks of a picture encoder
+/// that copies each of them before it runs (`onecat_vision::VisionTower`).
+pub fn tensors_kept_once(model_cfg: &ModelConfig) -> fn(&str) -> bool {
+    match model_cfg.family {
+        ModelFamily::Qwen4Moe | ModelFamily::Qwen35Dense => onecat_vision::is_tower_block_tensor,
         _ => |_| false,
     }
 }

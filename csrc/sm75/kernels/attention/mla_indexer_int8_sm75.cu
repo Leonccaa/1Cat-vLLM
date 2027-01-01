@@ -698,12 +698,17 @@ extern "C" OnecatStatus onecat_attn_mla_index_score_int8_dcp(
   const bool mode_b = (desc->cand_blocks != nullptr);
   const bool reuse_owned = ((desc->q_is_ag_layout & 0x10) != 0);
   const int32_t q_layout = desc->q_is_ag_layout & 0xF;
+  // Ratio 4 (pooled keys) only changes the visible columns, (pos + 1) / ratio. It is
+  // taken for Mode A: Mode B needs page_size_comp % 8 == 0, which four pools per
+  // block do not give.
+  const bool ratio_supported = desc->ratio == 1 || desc->ratio == 2 ||
+                               (desc->ratio == 4 && !mode_b);
   if (!desc->q_idx_fp16 || !desc->k_idx_cache_i8 || !desc->k_idx_scales_fp32 ||
       !desc->q_weights_fp32 || !desc->block_table || !desc->token_to_seq ||
       !desc->positions || !desc->out_scores_fp16 ||
       (desc->idx_heads != 4 && desc->idx_heads != 8 && desc->idx_heads != 32) ||
       desc->page_size_comp <= 0 || desc->max_blocks_per_seq <= 0 ||
-      (desc->ratio != 1 && desc->ratio != 2) ||
+      !ratio_supported ||
       (dcp_size & (dcp_size - 1)) != 0 || desc->dcp_rank < 0 ||
       desc->dcp_rank >= dcp_size ||
       (q_layout != 0 && dcp_size > 1 && (desc->idx_heads % dcp_size) != 0)) {

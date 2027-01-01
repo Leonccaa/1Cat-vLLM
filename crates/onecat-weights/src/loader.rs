@@ -24,7 +24,7 @@ use crate::loader_io::{
     PayloadChecks, advise_dontneed, advise_sequential, infer_wna16_group_sizes, reader_threads,
     repack_arena_weights, should_evict_page_cache,
 };
-use crate::loader_pages::{alloc_arena, arena_cuts, share_embedding};
+use crate::loader_pages::{alloc_arena, arena_cuts, share_replicated};
 use crate::loader_vision::{drop_for_load, next_read};
 use crate::onecw_writer::OnecwFile;
 use crate::preflight::detect_ple_file_bytes;
@@ -74,6 +74,8 @@ pub struct LoadOptions {
     pub strict_plan: bool,
     /// Tensors the model may give back once loaded (`WeightArena::release`).
     pub releasable: fn(&str) -> bool,
+    /// Tensors the ranks may share one copy of: the model copies them before use (`is_shared`).
+    pub shareable: fn(&str) -> bool,
 }
 
 impl Default for LoadOptions {
@@ -85,6 +87,7 @@ impl Default for LoadOptions {
             repack_qpn2: true,
             strict_plan: true,
             releasable: |_| false,
+            shareable: |_| false,
         }
     }
 }
@@ -97,8 +100,9 @@ pub struct WeightArena {
     pub manifest: OnecwManifest,
     pub tensors: HashMap<String, LoadedTensor>,
     pub timings: LoadTimings,
-    /// Bytes of the arena given back so far (`loader_pages`).
+    /// Bytes of the arena given back so far, and ranges that may lie on other ranks (`loader_pages`).
     pub freed: usize,
+    pub(crate) elsewhere: Vec<(u64, u64)>,
 }
 
 unsafe impl Send for WeightArena {}
@@ -173,7 +177,7 @@ impl WeightArena {
         let mut checks = PayloadChecks::new(&manifest, &skips, header.data_bytes, &path)?;
 
         let arena_bytes = manifest.arena_bytes as usize;
-        let cuts = arena_cuts(&manifest, world_size, opts.releasable);
+        let cuts = arena_cuts(&manifest, world_size, opts.releasable, opts.shareable);
         let arena = alloc_arena(sess, arena_bytes, &cuts).with_context(|| {
             format!(
                 "failed to allocate {:.2} GiB VRAM Weight Arena on rank {rank}",
@@ -292,7 +296,8 @@ impl WeightArena {
             )?;
             stream_sync(comm_stream)?;
         }
-        let shared = share_embedding(sess, comm, &arena, &manifest, rank, world_size)?;
+        let ranks = (rank, world_size);
+        let shared = share_replicated(sess, comm, &arena, &manifest, ranks, opts.shareable)?;
         drop(ring_slot);
         let broadcast_s = t_bcast.elapsed().as_secs_f64();
 
@@ -349,7 +354,7 @@ impl WeightArena {
             broadcast_s = format_args!("{:.3}", timings.broadcast_s),
             repack_s = format_args!("{:.3}", timings.repack_s),
             repacked = timings.repacked_tensors,
-            embed_shared_mib = shared >> 20,
+            shared_mib = shared.0 >> 20,
             ple_evict,
             ple_evict_gb = format_args!("{:.2}", actual_evict_bytes as f64 / 1e9),
             ple_retain_gb = format_args!(
@@ -366,7 +371,8 @@ impl WeightArena {
             manifest,
             tensors,
             timings,
-            freed: shared,
+            freed: shared.0,
+            elsewhere: shared.1,
         })
     }
 
@@ -391,10 +397,6 @@ impl WeightArena {
 
     pub fn has(&self, name: &str) -> bool {
         self.tensors.contains_key(name)
-    }
-
-    pub fn arena_bytes(&self) -> usize {
-        self.arena.len()
     }
 
     pub(crate) fn buffer(&self) -> &DeviceBuffer {

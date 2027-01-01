@@ -25,6 +25,7 @@ use crate::preprocess::{
     prepare_step_vision_batch, prepare_video_batch, prepare_vision_batch,
 };
 
+use crate::tower_fetch::BlockFetch;
 use crate::tower_split::{PatchShare, split_group};
 pub use crate::tower_types::{
     VisionBlockWeights, VisionLayerNormWeights, VisionLinear, VisionMlpWeights, VisionTowerConfig,
@@ -35,6 +36,8 @@ pub use crate::tower_types::{
 pub struct VisionTower {
     config: VisionTowerConfig,
     weights: VisionTowerWeights,
+    /// Set when the ranks keep one copy of the blocks together.
+    pub(crate) fetch: Option<BlockFetch>,
 }
 
 impl VisionTower {
@@ -124,12 +127,22 @@ impl VisionTower {
             config.text_hidden_size,
             config.projector_hidden_size,
         )?;
-        Ok(Self { config, weights })
+        Ok(Self {
+            config,
+            weights,
+            fetch: None,
+        })
     }
 
     #[inline]
     pub fn config(&self) -> &VisionTowerConfig {
         &self.config
+    }
+
+    /// Scratch for the block that runs, when the ranks keep one copy of the blocks together.
+    #[inline]
+    pub fn fetch_bytes(&self) -> usize {
+        self.fetch.as_ref().map_or(0, BlockFetch::bytes)
     }
 
     #[inline]
@@ -312,7 +325,15 @@ impl VisionTower {
         //    Block 0 fuses `d_hidden = patch_embed + pos_embed` directly into `norm1`!
         let mlp_numel = (share.rows * self.config.intermediate_size) as i64;
         let inter_i32 = self.config.intermediate_size as i32;
-        for blk in &self.weights.blocks {
+        if let Some(f) = &self.fetch {
+            f.prepare(&ws.d_block, stream)?;
+        }
+        for (i, kept) in self.weights.blocks.iter().enumerate() {
+            let here = match &self.fetch {
+                Some(f) => Some(f.fetch(i, kept, &ws.d_block, stream)?),
+                None => None,
+            };
+            let blk = here.as_ref().unwrap_or(kept);
             let (res_in, res_out) = if pos_embed_pending {
                 pos_embed_pending = false;
                 (
@@ -585,7 +606,7 @@ impl VisionTower {
         if self.is_gated_mlp() {
             ws.ensure_gated_mlp_capacity_on_stream(sess, &self.config, patches, stream)?;
         }
-        Ok(())
+        ws.ensure_block(sess, self.fetch_bytes(), stream)
     }
 
     /// Preprocesses raw RGB images on host and encodes them on GPU in one call.
