@@ -1,16 +1,14 @@
 // SPDX-License-Identifier: LicenseRef-MITNC-1.0
 // Copyright (c) 2025-2026 1CatAI and contributors
 //! One prompt pass in two parts against the same prompt in two passes, through a real Qwen4-MoE pack,
-//! without and with a prefix state saved on the way.
+//! without and with prefix states saved on the way.
 
 use std::ops::Range;
 use std::path::PathBuf;
 use std::sync::atomic::Ordering;
 
 use onecat_ops::mem as ops_mem;
-use onecat_ops::{
-    Comm, DeviceBuffer, DeviceMutPtr, DevicePtr, OnecatStream, Session, probe_all_devices,
-};
+use onecat_ops::{Comm, DeviceBuffer, DeviceMutPtr, DevicePtr, OnecatStream, Session};
 use onecat_plan::{EngineConfig, ModelConfig, SM70ExecutionPlan};
 use onecat_weights::{LoadOptions, WeightArena};
 
@@ -28,9 +26,23 @@ const NEXT_TOKENS: i32 = 64;
 /// only sequence, inside the second of two, and exactly where the second of two begins.
 const CASES: [&[i32]; 3] = [&[TOKENS], &[300, 724], &[512, 512]];
 
-/// Rows after which the pass over one prompt saves its state: near the end and right behind the cut
-/// (both in the later part), inside the first part and on the cut (both keep the pass whole).
-const SAVE_ROWS: [i32; 4] = [1008, 516, 256, 512];
+/// The prompt lengths of the sequences of a pass and the rows after which it saves the state of the
+/// sequence that is read there.
+type SavingPass = (&'static [i32], &'static [i32]);
+
+/// One state near the end, right behind the cut, inside the first part and on the cut; several of one
+/// sequence; one or more of several sequences. No two of a sequence lie `NEXT_TOKENS` apart: what is
+/// read after the first would end in the second.
+const SAVING: [SavingPass; 8] = [
+    (&[TOKENS], &[1008]),
+    (&[TOKENS], &[516]),
+    (&[TOKENS], &[256]),
+    (&[TOKENS], &[512]),
+    (&[TOKENS], &[256, 768, 960, 1008]),
+    (&[TOKENS], &[256, 512, 1008]),
+    (&[300, 724], &[256, 1008]),
+    (&[200, 312, 512], &[128, 176, 496, 1008]),
+];
 
 /// What a prefix slot holds before a run: a part the run has to save and leaves like this was not
 /// written.
@@ -120,16 +132,14 @@ fn run_pass(
     (sess, comm, stream): (&Session, &Comm, OnecatStream),
     step: &StepInput,
     split: bool,
-    save: Option<([i32; 2], i32)>,
+    saves: &[(i32, i32, i32)],
     out: &mut Vec<u16>,
 ) -> Option<(i32, i32)> {
     runner.prepare_step(sess, step, stream).unwrap();
     if !split {
         runner.two_part.clear();
     }
-    if let Some((slots, rows)) = save {
-        runner.plan_split_save(slots, rows, step, stream).unwrap();
-    }
+    runner.plan_split_saves(saves, step).unwrap();
     let hidden = runner.shared.hidden_size;
     let policy = TwoPartPolicy::PcieOnly;
     let meta = &runner.two_part.meta;
@@ -253,90 +263,129 @@ fn differing(a: &[(String, Vec<u8>)], b: &[(String, Vec<u8>)]) -> Vec<String> {
         .collect()
 }
 
-/// What one run over the prompt with a saved state leaves behind.
+/// What one run over the prompts with saved states leaves behind.
 struct Saved {
-    /// Hidden states of the pass, then of the pass that goes on from the saved state.
+    /// Hidden states of the pass, then of the passes that go on from each saved state.
     pass: Vec<u16>,
     resumed: Vec<u16>,
-    prefix: Vec<(String, Vec<u8>)>,
-    end: Vec<(String, Vec<u8>)>,
-    prepared: Option<(i32, Option<i32>)>,
+    /// The saved states, then those the sequences end with.
+    states: Vec<Vec<(String, Vec<u8>)>>,
+    prepared: Option<(i32, [usize; 2])>,
 }
 
-/// How a run reads the prompt.
-#[derive(Clone, Copy, PartialEq)]
+/// How a run reads the prompts.
+#[derive(Clone, Copy, PartialEq, Debug)]
 enum Reading {
     /// One step, split where the runner allows it.
     TwoParts,
-    /// One step over the whole prompt.
+    /// One step over the whole pass.
     Whole,
-    /// Two steps cut behind token 512, the state saved by the second one.
+    /// Two steps cut behind token 512, each saving the states inside it and at its end.
     Chunks,
+    /// A step up to each saved state, which is copied behind it, as without saves inside a pass.
+    Cuts,
 }
 
-/// Reads the prompt in state slot `1 + place`, saves the state after `rows` tokens into the prefix
-/// slot `prefix`, then restores it and reads the tokens that follow row `rows`.
+/// Reads the prompts in the state slots from `1 + place` on, saves the states into the prefix slots
+/// from `prefix` on, then restores each and reads the tokens that follow it.
 fn run_saved(
     runner: &mut Qwen4MoeRank,
     on: (&Session, &Comm, OnecatStream),
     block_size: i32,
     place: i32,
     prefix: i32,
-    rows: i32,
+    (lengths, rows): SavingPass,
     reading: Reading,
 ) -> Saved {
     let stream = on.2;
-    let active = 1 + place;
-    let pool = &runner.shared.gdn_pool;
-    let (from, to) = pool.snapshot_slots(active, prefix).unwrap();
-    spoil_slot(runner, prefix as usize, to, stream);
-    let mut pass = Vec::new();
-    let mut prepared = None;
-    if reading == Reading::Chunks {
-        let step = prompt_step(block_size, place, &[(0, 0..512)]);
-        run_pass(runner, on, &step, false, None, &mut pass);
-        let step = prompt_step(block_size, place, &[(0, 512..TOKENS)]);
-        let save = Some(([active, prefix], rows - 512));
-        run_pass(runner, on, &step, false, save, &mut pass);
-    } else {
-        let step = prompt_step(block_size, place, &[(0, 0..TOKENS)]);
-        let split = reading == Reading::TwoParts;
-        run_pass(
-            runner,
-            on,
-            &step,
-            split,
-            Some(([active, prefix], rows)),
-            &mut pass,
-        );
-        prepared = runner.two_part.prepared;
+    // Per save its slots, its row in the pass, and its sequence with the tokens read of it.
+    let saves: Vec<_> = (prefix..)
+        .zip(rows)
+        .map(|(dst, &row)| {
+            let (seq, read) = chunks(lengths, 0..row).pop().unwrap();
+            (1 + place + seq as i32, dst, row, seq, read.end)
+        })
+        .collect();
+    // An active slot has a physical one only from the first step of its sequence on.
+    let physical = |runner: &Qwen4MoeRank, slot: i32| {
+        let physical = runner.shared.gdn_pool.translate_slot(slot);
+        usize::try_from(physical).expect("a slot in use")
+    };
+    for &(_, dst, ..) in &saves {
+        spoil_slot(runner, dst as usize, physical(runner, dst), stream);
     }
-    let saved = slot_state(runner, prefix as usize, to, stream);
-    let end = slot_state(runner, active as usize, from, stream);
-    runner
-        .restore_gdn_states(&[(prefix, active)], stream)
-        .unwrap();
-    let restored = slot_state(runner, active as usize, from, stream);
-    let step = prompt_step(block_size, place, &[(0, rows..rows + NEXT_TOKENS)]);
+    let mut stops: Vec<i32> = match reading {
+        Reading::TwoParts | Reading::Whole => Vec::new(),
+        Reading::Chunks => vec![512],
+        Reading::Cuts => rows.to_vec(),
+    };
+    stops.push(TOKENS);
+    let (mut pass, mut prepared, mut from) = (Vec::new(), None, 0);
+    for to in stops {
+        let step = prompt_step(block_size, place, &chunks(lengths, from..to));
+        let ends = |row: i32| row == to;
+        let inside: Vec<_> = saves
+            .iter()
+            .filter(|s| from < s.2 && s.2 < to)
+            .map(|&(src, dst, row, ..)| (src, dst, row - from))
+            .collect();
+        let split = reading == Reading::TwoParts;
+        run_pass(runner, on, &step, split, &inside, &mut pass);
+        prepared = runner.two_part.prepared;
+        let behind: Vec<_> = saves
+            .iter()
+            .filter(|s| ends(s.2))
+            .map(|&(src, dst, ..)| (src, dst))
+            .collect();
+        runner.save_gdn_states(&behind, stream).unwrap();
+        from = to;
+    }
+    let mut states = Vec::new();
+    for &(_, dst, row, ..) in &saves {
+        let saved = slot_state(runner, dst as usize, physical(runner, dst), stream);
+        let left = unwritten(&saved);
+        assert!(left.is_empty(), "save after {row}: not written: {left:?}");
+        states.push(saved);
+    }
+    for seq in 0..lengths.len() as i32 {
+        let active = 1 + place + seq;
+        let at = physical(runner, active);
+        states.push(slot_state(runner, active as usize, at, stream));
+    }
     let mut resumed = Vec::new();
-    run_pass(runner, on, &step, false, None, &mut resumed);
-    let left = unwritten(&saved);
-    assert!(left.is_empty(), "save after {rows}: not written: {left:?}");
-    // The restore brought the saved recurrent state back, the pass had left another one behind.
-    let device = |name: &String| recurrent(name) && name != "ple ngram context";
-    assert!(!differing(&saved, &restored).iter().any(device));
-    assert!(differing(&saved, &end).iter().any(device));
+    for (&(src, dst, _, seq, read), saved) in saves.iter().zip(&states) {
+        let device = |name: &String| recurrent(name) && name != "ple ngram context";
+        let at = physical(runner, src);
+        let before = slot_state(runner, src as usize, at, stream);
+        runner.restore_gdn_states(&[(dst, src)], stream).unwrap();
+        let restored = slot_state(runner, src as usize, at, stream);
+        // The restore brought the saved recurrent state back, what ran before had left another one.
+        assert!(!differing(saved, &restored).iter().any(device));
+        assert!(differing(saved, &before).iter().any(device));
+        let step = prompt_step(block_size, place, &[(seq, read..read + NEXT_TOKENS)]);
+        run_pass(runner, on, &step, false, &[], &mut resumed);
+    }
     Saved {
         pass,
         resumed,
-        prefix: saved,
-        end,
+        states,
         prepared,
     }
 }
 
-/// A state saved on the way through a split pass is the one two consecutive chunks save, and so is
-/// everything read after it. A save inside the first part or on the cut keeps the pass whole.
+/// How two runs differ: whether the hidden states are equal, those of the resumed passes too, and the
+/// recurrent state parts that are not.
+fn compare(a: &Saved, b: &Saved) -> (bool, bool, Vec<String>) {
+    let states = a.states.iter().zip(&b.states).enumerate();
+    let parts = states.flat_map(|(n, (a, b))| {
+        let names = differing(a, b).into_iter().filter(|name| recurrent(name));
+        names.map(move |name| format!("{n}: {name}"))
+    });
+    (a.pass == b.pass, a.resumed == b.resumed, parts.collect())
+}
+
+/// States saved on the way through a split pass, by either part and at the cut, are the ones two
+/// consecutive chunks save, and so is everything read after them.
 fn saved_states(
     runner: &mut Qwen4MoeRank,
     on: (&Session, &Comm, OnecatStream),
@@ -344,51 +393,44 @@ fn saved_states(
     rank: usize,
     failures: &mut Vec<String>,
 ) {
-    // One prefix slot for the split run and one for its reference; every run overwrites its slot first.
+    // Every run overwrites its prefix slots first.
     let prefix = (runner.shared.gdn_pool.usable_slots + 1) as i32;
-    for rows in SAVE_ROWS {
-        let splits = rows > 512;
-        let got = run_saved(runner, on, block_size, 0, prefix, rows, Reading::TwoParts);
-        let expected_plan = splits.then_some((512, Some(rows - 512)));
-        if got.prepared != expected_plan {
-            failures.push(format!("save after {rows}: prepared {:?}", got.prepared));
-        }
-        let reading = if splits {
-            Reading::Chunks
-        } else {
-            Reading::Whole
+    for case in SAVING {
+        let rows = case.1;
+        let got = run_saved(runner, on, block_size, 0, prefix, case, Reading::TwoParts);
+        // A part that saves runs its recurrent steps up to each state and then to its end.
+        let steps = |from: i32, to: i32| {
+            let inside: Vec<_> = rows.iter().filter(|&&r| from < r && r <= to).collect();
+            inside.len() + usize::from(inside.last().is_some_and(|&&r| r < to))
         };
-        let want = run_saved(runner, on, block_size, 2, prefix + 1, rows, reading);
-        let state = differing(&got.prefix, &want.prefix);
-        let end = differing(&got.end, &want.end);
-        if got.pass != want.pass
-            || got.resumed != want.resumed
-            || !state.is_empty()
-            || !end.is_empty()
-        {
-            failures.push(format!(
-                "save after {rows}: hidden equal {}, resumed equal {}, saved state differs in {state:?}, end state in {end:?}",
-                got.pass == want.pass,
-                got.resumed == want.resumed
-            ));
+        let expected = Some((512, [steps(0, 512), steps(512, TOKENS)]));
+        if got.prepared != expected {
+            failures.push(format!("{case:?}: prepared {:?}", got.prepared));
         }
-        println!(
-            "rank {rank}, save after {rows}: prepared {:?}, {} state parts, {} hidden and {} resumed values compared",
-            got.prepared,
-            got.prefix.len() + got.end.len(),
-            got.pass.len(),
-            got.resumed.len()
-        );
-        if splits {
-            // For the record only: kernels round differently for the shapes of one whole pass.
-            let whole = run_saved(runner, on, block_size, 2, prefix + 1, rows, Reading::Whole);
+        for reading in [Reading::Chunks, Reading::Whole, Reading::Cuts] {
+            let want = run_saved(runner, on, block_size, 3, prefix, case, reading);
+            let (pass, resumed, parts) = compare(&got, &want);
             println!(
-                "rank {rank}, save after {rows}: against one whole pass, hidden equal {}, saved state differs in {} of {} parts",
-                got.pass == whole.pass,
-                differing(&got.prefix, &whole.prefix).len(),
-                whole.prefix.len()
+                "rank {rank}, {case:?}, two parts against {reading:?}: hidden equal {pass}, resumed equal {resumed}, {} of {} state parts differ",
+                parts.len(),
+                got.states
+                    .iter()
+                    .flatten()
+                    .filter(|p| recurrent(&p.0))
+                    .count()
             );
+            // For the record only: kernels may round differently for passes of other shapes.
+            if reading == Reading::Chunks && !(pass && resumed && parts.is_empty()) {
+                failures.push(format!("{case:?}: differs from {reading:?} in {parts:?}"));
+            }
         }
+        let whole = run_saved(runner, on, block_size, 0, prefix, case, Reading::Whole);
+        let cuts = run_saved(runner, on, block_size, 3, prefix, case, Reading::Cuts);
+        let (pass, resumed, parts) = compare(&whole, &cuts);
+        println!(
+            "rank {rank}, {case:?}, Whole against Cuts: hidden equal {pass}, resumed equal {resumed}, {} state parts differ",
+            parts.len()
+        );
     }
 }
 
@@ -404,11 +446,11 @@ fn two_parts_leave_the_hidden_states_of_two_consecutive_passes() {
         pack_dir: pack.clone(),
         tp_size: 2,
         max_context: 16384,
-        max_concurrency: 4,
+        max_concurrency: 8,
         prefill_chunk: TOKENS as usize,
         ..EngineConfig::default()
     };
-    let hw = probe_all_devices().unwrap();
+    let hw = SM70ExecutionPlan::probe_devices(&cfg).unwrap();
     let model_cfg = ModelConfig::from_engine_config(&cfg).unwrap();
     let plan = SM70ExecutionPlan::resolve(&cfg, &hw, &model_cfg).unwrap();
     let sessions: Vec<Session> = (0..2).map(|dev| Session::new(dev).unwrap()).collect();
@@ -436,10 +478,10 @@ fn two_parts_leave_the_hidden_states_of_two_consecutive_passes() {
                 let block_size = plan.block_size as i32;
                 let hidden = runner.shared.hidden_size as usize;
                 let mut failures = Vec::new();
-                // The saved states at the end need two; without them the run must not start.
+                // Without a slot for each state of a pass the run must not start.
                 let prefix_slots = runner.num_gdn_prefix_slots();
                 println!("rank {rank}: {prefix_slots} prefix state slots");
-                assert!(prefix_slots >= 2, "rank {rank}: {prefix_slots} prefix state slots");
+                assert!(prefix_slots >= 4, "rank {rank}: {prefix_slots} prefix state slots");
 
                 for lengths in CASES {
                     // The split run has slots 1 and 2, the run in passes 3 and 4; every case resets them.
@@ -452,17 +494,17 @@ fn two_parts_leave_the_hidden_states_of_two_consecutive_passes() {
 
                     let mut split = Vec::new();
                     let step = prompt_step(block_size, split_place, &chunks(lengths, 0..TOKENS));
-                    let (cut, later_seq) = run_pass(&mut runner, on, &step, true, None, &mut split)
+                    let (cut, later_seq) = run_pass(&mut runner, on, &step, true, &[], &mut split)
                         .expect("this transport splits the pass");
                     assert_eq!((cut, later_seq), (512, lengths.len() as i32 - 1));
                     let step = prompt_step(block_size, split_place, &next);
-                    run_pass(&mut runner, on, &step, false, None, &mut split);
+                    run_pass(&mut runner, on, &step, false, &[], &mut split);
 
                     let mut passes = Vec::new();
                     let ahead = [chunks(lengths, 0..cut), chunks(lengths, cut..TOKENS)];
                     for part in ahead.iter().chain([&next]) {
                         let step = prompt_step(block_size, passes_place, part);
-                        let cut = run_pass(&mut runner, on, &step, false, None, &mut passes);
+                        let cut = run_pass(&mut runner, on, &step, false, &[], &mut passes);
                         assert!(cut.is_none());
                     }
 

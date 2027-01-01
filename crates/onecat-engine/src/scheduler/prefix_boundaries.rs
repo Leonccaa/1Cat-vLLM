@@ -4,6 +4,8 @@
 
 use onecat_kv::{CheckpointTier, HybridPrefixCache, SparseCheckpointPolicy};
 
+use crate::request::VisionImageInput;
+
 /// Default base periodic checkpoint stride for long hybrid/SWA prefills.
 ///
 /// Short prompts (`<= 8192` tokens, `replay <= 8176`) add zero periodic overhead beyond their
@@ -19,7 +21,52 @@ const MAX_CHECKPOINT_SLOTS_PER_PROMPT: usize = 16;
 /// Minimum distance (in tokens) between a periodic checkpoint and `cached_tokens`, `replay`,
 /// or a detected shared-prefix split boundary (`>= 129`, preventing Mini-PD `< 129`-token
 /// tail chunks and avoiding wasted slots adjacent to existing boundaries).
-const MIN_PERIODIC_BOUNDARY_GAP_TOKENS: usize = 256;
+pub(super) const MIN_PERIODIC_BOUNDARY_GAP_TOKENS: usize = 256;
+
+/// State pools with fewer slots than this hold hardly more than the ends of the running chats.
+pub(crate) const SMALL_STATE_POOL_SLOTS: usize = 8;
+
+/// Adds one periodic checkpoint near the end of a long prompt, so that a prompt which differs only
+/// at its end can resume there. It lies a whole number of prefill chunks after the target before
+/// it, so that no pass is cut for it, and at least a retention interval minus a chunk before the
+/// end: a difference in that last stretch then costs at most one interval.
+pub(crate) fn add_tail_boundary(
+    targets: &mut Vec<usize>,
+    periodic: &mut Vec<usize>,
+    prompt_len: usize,
+    block_size: usize,
+    cached_tokens: usize,
+    chunk: usize,
+    interval: usize,
+) {
+    if interval == 0 || chunk == 0 || block_size == 0 || prompt_len <= interval {
+        return;
+    }
+    let replay = ((prompt_len - 1) / block_size) * block_size;
+    let margin = interval
+        .saturating_sub(chunk)
+        .max(MIN_PERIODIC_BOUNDARY_GAP_TOKENS);
+    let limit = replay.saturating_sub(margin);
+    let anchor = targets
+        .iter()
+        .copied()
+        .filter(|&t| t <= limit)
+        .fold(cached_tokens, usize::max);
+    let Some(span) = limit.checked_sub(anchor) else {
+        return;
+    };
+    let at = (anchor + span / chunk * chunk) / block_size * block_size;
+    if at >= cached_tokens + MIN_PERIODIC_BOUNDARY_GAP_TOKENS
+        && targets
+            .iter()
+            .all(|&t| t.abs_diff(at) >= MIN_PERIODIC_BOUNDARY_GAP_TOKENS)
+        && let Err(pos) = targets.binary_search(&at)
+    {
+        targets.insert(pos, at);
+        let pos = periodic.partition_point(|&t| t < at);
+        periodic.insert(pos, at);
+    }
+}
 
 /// Returns the block-aligned turn-end boundary strictly before `replay` when a prompt ends
 /// with a short generation-prompt suffix after the final turn-delimiter token (`eos_token_ids`).
@@ -293,6 +340,12 @@ impl SharedCheckpoints {
         }
     }
 
+    /// Leaves only those for which `keep` holds; a state saved at another one is no longer protected.
+    pub(super) fn retain(&mut self, keep: impl Fn(&usize) -> bool) {
+        self.forks.retain(&keep);
+        self.turn_end = self.turn_end.filter(&keep);
+    }
+
     pub(super) fn is_fork(&self, at: usize) -> bool {
         self.forks.binary_search(&at).is_ok()
     }
@@ -300,6 +353,25 @@ impl SharedCheckpoints {
     pub(super) fn turn_end(&self) -> Option<usize> {
         self.turn_end
     }
+}
+
+/// Where a prompt is cut at one of its pictures: at the last block boundary up to the picture's end,
+/// which every prompt with this picture at this place shares whatever text follows, and at the first
+/// one behind it, which also a prompt reaches that repeats that text up to there.
+pub(crate) fn picture_boundaries(
+    img: &VisionImageInput,
+    prompt_len: usize,
+    block_size: usize,
+) -> impl Iterator<Item = usize> {
+    let end = img.token_offset.saturating_add(img.num_vision_tokens);
+    let within = end.min(prompt_len - 1) / block_size * block_size;
+    let behind = end.div_ceil(block_size) * block_size;
+    [
+        (within > 0).then_some(within),
+        (behind > within && behind < prompt_len).then_some(behind),
+    ]
+    .into_iter()
+    .flatten()
 }
 
 /// Computes the FlashStates incremental rebuild span for a checkpoint at `token_count`.

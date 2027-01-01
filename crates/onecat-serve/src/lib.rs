@@ -6,6 +6,7 @@ pub mod anthropic;
 mod anthropic_stream;
 mod anthropic_types;
 pub mod audio_tower_worker;
+mod chat_prompt;
 pub mod chat_template;
 mod chat_template_lists;
 mod chat_template_pycompat;
@@ -59,6 +60,7 @@ mod text_scan;
 pub mod thinking_budget;
 mod tool_history;
 mod tool_reference;
+mod turn_start;
 pub mod vision_input;
 
 use std::sync::{Arc, OnceLock};

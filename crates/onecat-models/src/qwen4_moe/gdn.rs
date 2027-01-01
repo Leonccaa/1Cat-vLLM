@@ -15,7 +15,7 @@ use onecat_ops::{
 
 use crate::LinearWeight;
 use crate::StepInput;
-use crate::blocks::SplitSave;
+use crate::blocks::RecurrentPart;
 
 use super::Qwen4MoeRank;
 use super::linear::linear_forward_fast;
@@ -459,7 +459,8 @@ impl Qwen4ExecView<'_> {
             let at = |buf: &DeviceBuffer, first: i32, width: i32| {
                 DeviceMutPtr::from_buf_offset(buf, (first * width) as usize * 2).as_mut_ptr()
             };
-            let step = |first: i32, rows: i32, starts: DevicePtr| {
+            let step = |part: &RecurrentPart| {
+                let first = part.first_token;
                 let desc = OnecatGdnStepDesc {
                     qkv: at(&sc.d_qkv, first, pool.qkv_dim_local),
                     z: at(&sc.d_z_or_gate, first, pool.v_dim_local),
@@ -472,14 +473,14 @@ impl Qwen4ExecView<'_> {
                     norm_weight: gdn.norm_weight.as_ptr(),
                     conv_state: state.conv_state.as_mut_ptr(),
                     ssm_state: state.ssm_state.as_mut_ptr(),
-                    state_slots: ptrs.gdn_state_slots.as_typed_ptr::<i32>(),
+                    state_slots: part.of_sequences(ptrs.gdn_state_slots).as_typed_ptr(),
                     out_state_slots: ptrs.out_state_slots.as_typed_ptr::<i32>(),
-                    query_start_loc: starts.as_typed_ptr::<i32>(),
+                    query_start_loc: part.starts.as_typed_ptr::<i32>(),
                     output: at(&sc.d_attn_out, first, pool.v_dim_local),
                     workspace: ws_ptr.as_mut_ptr(),
                     workspace_bytes: ws_bytes,
-                    num_seqs,
-                    num_tokens: rows,
+                    num_seqs: part.num_seqs,
+                    num_tokens: part.num_tokens,
                     num_k_heads: pool.k_heads_local,
                     num_v_heads: pool.v_heads_local,
                     k_head_dim: pool.k_head_dim,
@@ -495,7 +496,8 @@ impl Qwen4ExecView<'_> {
                     ops_ssm::gdn_forward(sess, &desc, stream)
                 }
             };
-            SplitSave::run(self.split.as_ref(), num_tokens, ptrs.q_start, step, |s| {
+            let whole = [num_seqs, num_tokens];
+            RecurrentPart::run(self.split, whole, ptrs.q_start, step, |s| {
                 let (src, dst) = s.physical;
                 pool.copy_layer_slot(gdn.gdn_state_idx, src, dst, stream)
             })?;
@@ -530,27 +532,28 @@ impl Qwen4MoeRank {
     /// The QSA rings, the native MTP drafter's included, need no copy: a prefix ends on a whole 4-token
     /// group, and the next pass then reads nothing from them. The DFlash2 window is copied after the
     /// pass, as far back as its ring has room.
-    pub(super) fn plan_split_save_impl(
+    pub(super) fn plan_split_saves_impl(
         &mut self,
-        slots: [i32; 2],
-        rows: i32,
+        saves: &[(i32, i32, i32)],
         input: &StepInput,
-        stream: OnecatStream,
     ) -> Result<()> {
         let sh = &self.shared;
         let ring = self.dflash2.as_ref().and_then(|d| d.ring.as_ref());
-        ensure!(
-            rows >= 2
-                && ring.is_none_or(|r| (input.num_tokens - rows) as usize <= r.layout.spare()),
-            "qwen4 split save after {rows} of {} tokens",
-            input.num_tokens
-        );
-        if let Some(ple) = &sh.ple {
-            let last = |i: i32| input.token_ids[(rows - i) as usize] as i64;
-            ple.set_ctx(slots[1], [last(2), last(1)]);
+        for &(_, prefix, rows) in saves {
+            // The tokens of the sequence whose state is saved.
+            let seq = (input.query_start_loc.windows(2)).find(|q| q[0] < rows && rows <= q[1]);
+            let (before, after) = seq.map_or((0, 0), |q| (rows - q[0], q[1] - rows));
+            ensure!(
+                before >= 2 && ring.is_none_or(|r| after as usize <= r.layout.spare()),
+                "qwen4 split save after {before} tokens of a sequence, {after} before its end"
+            );
+            if let Some(ple) = &sh.ple {
+                let last = |i: i32| input.token_ids[(rows - i) as usize] as i64;
+                ple.set_ctx(prefix, [last(2), last(1)]);
+            }
         }
-        self.split
-            .set(&sh.gdn_pool, slots, rows, input.num_tokens, stream)
+        let pool = &sh.gdn_pool;
+        self.split.set(pool, saves, &input.query_start_loc)
     }
 
     /// Restores ALL Qwen4 recurrent states (30-layer GDN conv/ssm, 10-layer QSA raw-K rings,

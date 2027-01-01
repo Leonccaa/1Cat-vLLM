@@ -27,6 +27,53 @@ fn verify_fixed_width_is_local_only() {
     );
 }
 
+/// `--no-prefix-cache` is on `plan`, `bench` and `serve` and off by default.
+#[test]
+fn no_prefix_cache_is_a_flag_of_plan_bench_and_serve() {
+    for command in ["plan", "bench", "serve"] {
+        let flagged = |extra: &[&'static str]| {
+            let base = ["onecat", command, "--model", "/models/qwen"];
+            Cli::try_parse_from(base.into_iter().chain(extra.iter().copied()))
+                .unwrap()
+                .command
+        };
+        let (off, on) = (flagged(&[]), flagged(&["--no-prefix-cache"]));
+        match (off, on) {
+            (
+                Commands::Plan {
+                    no_prefix_cache: false,
+                    ..
+                },
+                Commands::Plan {
+                    no_prefix_cache: true,
+                    ..
+                },
+            )
+            | (
+                Commands::Bench {
+                    no_prefix_cache: false,
+                    ..
+                },
+                Commands::Bench {
+                    no_prefix_cache: true,
+                    ..
+                },
+            )
+            | (
+                Commands::Serve {
+                    no_prefix_cache: false,
+                    ..
+                },
+                Commands::Serve {
+                    no_prefix_cache: true,
+                    ..
+                },
+            ) => {}
+            other => panic!("`{command}` does not parse --no-prefix-cache as a switch: {other:?}"),
+        }
+    }
+}
+
 #[test]
 fn cli_phase1_commercial_defaults_and_flags_parse() {
     let cli = Cli::try_parse_from(["onecat", "serve", "--model", "/models/qwen"]).unwrap();

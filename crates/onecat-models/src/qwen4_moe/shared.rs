@@ -16,7 +16,7 @@ use onecat_plan::{
 use onecat_weights::WeightArena;
 
 use super::two_part::RowWindow;
-use crate::blocks::SplitSave;
+use crate::blocks::RecurrentPart;
 use crate::blocks::{
     DcpAttentionState, HybridGdnPool, PagedKvArena, TieredKvLaneScratch, TieredKvShared,
     UnifiedLmHead, VisionBridge, VocabParallelEmbed,
@@ -280,7 +280,7 @@ pub(super) struct Qwen4ExecView<'a> {
     pub(super) df_aux_taps: Option<&'a [DeviceBuffer]>,
     pub(super) allow_verify_gdn_3in1: bool,
     pub(super) sp_hc_graph_safe: bool,
-    pub(super) split: Option<SplitSave>,
+    pub(super) split: &'a [RecurrentPart],
     /// The rows this view works on: all of the pass, or one part of a two-part prefill.
     pub(super) window: RowWindow,
 }

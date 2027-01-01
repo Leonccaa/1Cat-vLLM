@@ -302,6 +302,66 @@ fn mtp_decode_frontier_captures_mid_round_and_final_boundaries_without_slot_leak
     assert_eq!(rx4.try_recv().unwrap().cached_tokens, 128);
 }
 
+/// Without the capability (a runner that keeps the trait default, GLM among them) neither plain
+/// nor speculative decoding saves any state: the checkpoint of the prefill stays the only one and
+/// the next turn resumes there, although it echoes the whole answer.
+#[test]
+fn without_decode_frontier_checkpoints_only_the_prefill_checkpoint_is_saved() {
+    let tok = dummy_tokenizer();
+    let prompt1: Vec<i32> = (1..=70).map(|i| (i % 50) + 1).collect();
+    let token_at = |n: usize| ((n * 7 + 3) % 45) as i32 + 1;
+    for mtp_steps in [0, 3] {
+        let mut s = make_scheduler(mtp_steps, false);
+        let (r1, _rx1) = make_req(1, prompt1.clone(), 61, 0.0);
+        s.enqueue(r1);
+        let mut answer: Vec<i32> = Vec::new();
+        let mut rounds = 0;
+        for _ in 0..256 {
+            match s.schedule_next() {
+                Some(ScheduledWork::Standard(step)) => {
+                    assert!(step.tail_saves.is_empty());
+                    assert!(!step.input.is_pure_decode || step.save_gdn_copies.is_empty());
+                    let t = token_at(answer.len());
+                    if step.seqs.first().is_some_and(|m| m.produces_output) {
+                        answer.push(t);
+                    }
+                    s.commit_step(&step, &[t], &tok);
+                }
+                Some(ScheduledWork::MtpRound(mtp)) => {
+                    assert!(mtp.tail_saves.is_empty());
+                    rounds += 1;
+                    let k = mtp.round.mtp_steps as usize;
+                    let verify: Vec<i32> =
+                        (0..=k).map(|off| token_at(answer.len() + off)).collect();
+                    let (stats, _) = s.commit_mtp_round(&mtp, &verify[..k], &verify, None, &tok);
+                    answer.extend_from_slice(&verify[..stats.decode_tokens]);
+                }
+                None => break,
+            }
+            assert!(s.running.iter().all(|seq| seq.decode_checkpoint.is_none()));
+        }
+        assert_eq!(answer.len(), 61);
+        assert_eq!(rounds > 0, mtp_steps > 0);
+        assert!(s.pending_tail_saves.is_empty());
+        let hc = s.hybrid_cache.as_ref().unwrap();
+        assert_eq!(
+            (hc.len(), hc.free_gdn_slots()),
+            (1, PREFIX_SLOTS - 1),
+            "mtp_steps {mtp_steps}"
+        );
+
+        let mut prompt2 = prompt1.clone();
+        prompt2.extend_from_slice(&answer);
+        prompt2.extend((0..20).map(|i| ((i + 15) % 45) + 1));
+        let (r2, mut rx2) = make_req(2, prompt2, 1, 0.0);
+        s.enqueue(r2);
+        while let Some(ScheduledWork::Standard(step)) = s.schedule_next() {
+            s.commit_step(&step, &[7], &tok);
+        }
+        assert_eq!(rx2.try_recv().unwrap().cached_tokens, 64);
+    }
+}
+
 #[test]
 fn cancel_and_preempt_recycle_rolling_decode_slot_without_leaks() {
     let tok = dummy_tokenizer();

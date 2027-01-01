@@ -148,6 +148,8 @@ pub struct PreparedMultimodalPrompt {
     pub mrope_positions: Vec<[i32; 3]>,
     pub mrope_position_delta: i32,
     pub audio_tokens: usize,
+    /// Prompt length after each media item, in prompt order.
+    pub media_ends: Vec<usize>,
 }
 
 #[inline]
@@ -581,6 +583,7 @@ where
     let mut vision_images = Vec::with_capacity(decoded_media.len());
     let mut media_spans: Vec<(usize, [i32; 3])> = Vec::with_capacity(decoded_media.len());
     let mut audio_tokens = 0usize;
+    let mut media_ends = Vec::with_capacity(decoded_media.len());
 
     if decoded_media.is_empty() {
         prompt_tokens.extend(encode_segment(
@@ -624,6 +627,7 @@ where
                         num_tokens,
                     )?);
                     audio_tokens = audio_tokens.saturating_add(num_tokens);
+                    media_ends.push(prompt_tokens.len());
                     continue;
                 }
                 DecodedMedia::Audio(feat) => {
@@ -633,6 +637,7 @@ where
             let mut entry = picture.input.clone();
             entry.token_offset += prompt_tokens.len();
             prompt_tokens.extend_from_slice(&picture.tokens);
+            media_ends.push(prompt_tokens.len());
             if meta.image_token_id != onecat_vision::INKLING2_IMAGE_TOKEN_ID {
                 media_spans.push((entry.token_offset, picture.grid_thw));
             }
@@ -658,6 +663,7 @@ where
         mrope_positions,
         mrope_position_delta,
         audio_tokens,
+        media_ends,
     })
 }
 
@@ -778,4 +784,4 @@ pub async fn prepare_multimodal_prompt(
 mod picture_cache_tests;
 #[cfg(test)]
 #[path = "vision_input_tests.rs"]
-mod tests;
+pub(crate) mod tests;

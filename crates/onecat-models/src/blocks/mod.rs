@@ -78,7 +78,7 @@ pub use spec_stochastic::{
     sample_qpn8_draft_step, should_run_stochastic_draft,
 };
 pub use spec_timing::{SpecGpuTimer, SpecGpuTiming};
-pub use split_save::{SplitSave, SplitSavePlan};
+pub use split_save::{RecurrentPart, SplitSavePlan};
 pub use step_io::{StepDeviceStaging, StepStagingConfig};
 pub use tiered_kv::{
     TIERED_OVERFLOW_GRAPH_BIT, TieredKvConfig, TieredKvLaneScratch, TieredKvShared,

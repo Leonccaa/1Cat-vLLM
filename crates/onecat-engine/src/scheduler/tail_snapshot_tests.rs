@@ -7,7 +7,7 @@ use tokenizers::Tokenizer;
 use tokio::sync::mpsc;
 
 use super::super::prefix::DEFAULT_HYBRID_RETENTION_INTERVAL_TOKENS;
-use super::super::{ContinuousScheduler, ScheduledWork};
+use super::super::{ContinuousScheduler, ScheduledStep, ScheduledWork};
 use crate::request::{
     CancellationToken, FinishReason, GenerateRequest, SamplingParams, TokenOutput,
 };
@@ -186,6 +186,11 @@ fn prompt_checkpoints_do_not_cut_the_prefill_chunk() {
     }
 }
 
+/// The rows of a pass behind which it saves a state on its way.
+fn saved_rows(step: &ScheduledStep) -> Vec<i32> {
+    step.split_saves.iter().map(|c| c.2).collect()
+}
+
 #[test]
 fn a_split_save_keeps_the_prompt_in_one_pass_and_the_next_turn_starts_from_it() {
     // Four tokens follow the checkpoint: 3 allowed cut the pass, 4 do not.
@@ -195,13 +200,13 @@ fn a_split_save_keeps_the_prompt_in_one_pass_and_the_next_turn_starts_from_it() 
         s.enqueue(request(1, prompt(100, 9), 1, tx));
         let mut passes = Vec::new();
         while let Some(ScheduledWork::Standard(step)) = s.schedule_next() {
-            passes.push((step.input.num_tokens, step.split_save.map(|c| c.2)));
+            passes.push((step.input.num_tokens, saved_rows(&step)));
             s.commit_step(&step, &vec![7i32; step.seqs.len()], &tokenizer());
         }
         let want = if split {
-            vec![(100, Some(96))]
+            vec![(100, vec![96])]
         } else {
-            vec![(96, None), (4, None)]
+            vec![(96, vec![]), (4, vec![])]
         };
         assert_eq!(passes, want);
         let mut next = prompt(100, 9);
@@ -221,10 +226,10 @@ fn a_native_mtp_drafter_keeps_the_prompt_in_one_pass_too() {
     s.enqueue(request(1, prompt(100, 9), 1, tx));
     let mut passes = Vec::new();
     while let Some(ScheduledWork::Standard(step)) = s.schedule_next() {
-        passes.push((step.input.num_tokens, step.split_save.map(|c| c.2)));
+        passes.push((step.input.num_tokens, saved_rows(&step)));
         s.commit_step(&step, &vec![7i32; step.seqs.len()], &tokenizer());
     }
-    assert_eq!(passes, vec![(100, Some(96))]);
+    assert_eq!(passes, vec![(100, vec![96])]);
     let mut other = prompt(100, 9);
     other[96] += 1;
     assert_eq!(run(&mut s, 2, other, 1).cached, 0);
@@ -234,7 +239,7 @@ fn a_native_mtp_drafter_keeps_the_prompt_in_one_pass_too() {
 }
 
 #[test]
-fn two_prompts_in_one_step_are_cut_at_their_checkpoints() {
+fn two_prompts_in_one_step_save_their_states_on_the_way() {
     let mut s = sched(false).with_split_saves(64);
     let mut keep = Vec::new();
     for id in 1..=2 {
@@ -242,9 +247,18 @@ fn two_prompts_in_one_step_are_cut_at_their_checkpoints() {
         s.enqueue(request(id, prompt(100, id as i32 * 7), 1, tx));
         keep.push(rx);
     }
+    let mut passes = Vec::new();
     while let Some(ScheduledWork::Standard(step)) = s.schedule_next() {
-        assert!(step.split_save.is_none() || step.input.num_seqs == 1);
+        let slots: Vec<_> = step.split_saves.iter().map(|c| c.0).collect();
+        assert_eq!(slots, step.input.state_slots);
+        passes.push((step.input.num_tokens, saved_rows(&step)));
         s.commit_step(&step, &vec![7i32; step.seqs.len()], &tokenizer());
+    }
+    assert_eq!(passes, vec![(200, vec![96, 196])]);
+    for id in 1..=2 {
+        let mut next = prompt(100, id as i32 * 7);
+        next.extend(prompt(50, 21));
+        assert_eq!(run(&mut s, 2 + id, next, 1).cached, 96);
     }
 }
 
@@ -262,7 +276,7 @@ fn a_pass_runs_no_further_past_a_saved_state_than_qwen4_can_go_back() {
     s.enqueue(request(2, next, 1, tx));
     let mut passes = Vec::new();
     while let Some(ScheduledWork::Standard(step)) = s.schedule_next() {
-        let past = step.split_save.map(|c| step.input.num_tokens - c.2);
+        let past = saved_rows(&step).first().map(|r| step.input.num_tokens - r);
         assert!(
             past.is_none_or(|n| n as usize <= rows),
             "{past:?} tokens past the save"
@@ -298,11 +312,12 @@ fn a_checkpoint_evicted_after_the_cut_was_chosen_is_not_saved_in_that_pass() {
     s.running[0].prompt_processed = 0;
     s.running[0].checkpoint_targets = vec![96, 144];
     let (chunk, passed) = s.choose_prefill_chunk(0, 150, 4096);
-    assert_eq!((chunk, passed), (150, Some(144)));
+    assert_eq!((chunk, &passed[..]), (150, &[144][..]));
     let hash = s.checkpoint_hash(&s.running[0].req, 96).unwrap();
     s.hybrid_cache.as_mut().unwrap().invalidate_hash(hash);
-    let saved = s.plan_split_save(0, 0, passed.unwrap(), &mut Vec::new());
-    assert_eq!(saved.map(|c| c.2), Some(144));
+    let mut saves = Vec::new();
+    s.plan_split_saves(0, 0, 0, &passed, &mut None, &mut saves, &mut Vec::new());
+    assert_eq!(saves.iter().map(|c| c.2).collect::<Vec<_>>(), [144]);
 }
 
 /// Four turns of one conversation; `keep_answers` false is a chat template that drops each answer's

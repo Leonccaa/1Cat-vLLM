@@ -23,14 +23,6 @@ fn a_tap_behind_the_last_layer_does_not_hold_back_the_final_mix() {
 }
 
 #[test]
-fn a_state_saved_in_the_first_part_keeps_the_pass_whole() {
-    assert!(save_allows_cut(None, 1024));
-    assert!(save_allows_cut(Some(1025), 1024));
-    assert!(!save_allows_cut(Some(1024), 1024));
-    assert!(!save_allows_cut(Some(16), 1024));
-}
-
-#[test]
 fn the_later_part_numbers_its_tokens_from_its_own_first_sequence() {
     let mut out = [-1; 7];
     part_token_to_seq(&[0, 3, 7], &mut out);

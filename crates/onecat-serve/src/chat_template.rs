@@ -348,6 +348,17 @@ impl ChatTemplateRenderer {
                 }
             })
             .sum();
+        self.render_with_image_count(raw_messages, raw_opts, image_count)
+    }
+
+    /// [`Self::render`] for messages of a prompt with `image_count` pictures, whichever of its
+    /// messages hold them: their text is escaped as in that prompt.
+    pub(crate) fn render_with_image_count(
+        &self,
+        raw_messages: &[TemplateMessage],
+        raw_opts: &RenderOptions<'_>,
+        image_count: usize,
+    ) -> Result<RenderedPrompt, String> {
         let has_msg_ctrl = self.control_tokens.found_in(raw_messages);
         let has_opt_ctrl = crate::control_tokens::opts_contain_ctrl_esc(raw_opts);
         // With media in one message only, there is no order a template could change.

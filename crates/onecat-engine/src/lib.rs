@@ -32,7 +32,7 @@ pub use pd_wire::{
 };
 pub use request::{
     CancellationToken, FinishReason, GenerateRequest, GenerationHandle, MAX_TOP_LOGPROBS,
-    RequestTelemetry, SamplingParams, TokenLogprobInfo, TokenOutput, VisionImageInput,
+    RequestTelemetry, SamplingParams, TokenLogprobInfo, TokenOutput, TurnStart, VisionImageInput,
 };
 pub use scheduler::{
     ContinuousScheduler, SchedulePolicy, SchedulerMetricsSnapshot, SchedulerPhase,

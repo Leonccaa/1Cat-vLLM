@@ -16,7 +16,7 @@ use crate::blocks::{
     HybridGdnPool, LmHeadWeight, ModelContext, SampledDraft, SpecGpuTimer, StepDeviceStaging,
     UnifiedLmHead, VocabParallelEmbed,
 };
-use crate::blocks::{SplitSave, SplitSavePlan};
+use crate::blocks::{RecurrentPart, SplitSavePlan};
 use crate::{DraftTopKDist, LinearWeight};
 
 /// Resolved decoder-block topology pairing each mixer (`M`=GDP, `*`=DSA) with its optional
@@ -631,7 +631,7 @@ pub(super) fn even_rows(num_tokens: i32, tp_size: usize) -> i32 {
 /// Zero-copy borrowed execution view uniting shared weights/arenas with per-lane private scratch
 /// (`Mistral5Rank` sets `allow_fused_1stage_ar = true`; `Mistral5PrefillLaneRunner` sets `false`).
 pub(super) struct Mistral5ExecView<'a> {
-    pub(super) split: Option<SplitSave>,
+    pub(super) split: &'a [RecurrentPart],
     pub(super) shared: &'a Mistral5Shared,
     pub(super) scratch: &'a Mistral5Scratch,
     pub(super) step_io: &'a StepDeviceStaging,
@@ -689,7 +689,7 @@ impl Mistral5Rank {
     #[inline]
     pub(super) fn exec_view(&self) -> Mistral5ExecView<'_> {
         Mistral5ExecView {
-            split: None,
+            split: &[],
             shared: &self.shared,
             scratch: &self.scratch,
             step_io: &self.step_io,

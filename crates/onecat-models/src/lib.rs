@@ -227,21 +227,16 @@ pub trait ModelRunner: Send {
     }
 
     /// Runtime override for `max_rows_after_saved_state` (tokens a prefill chunk may run past an
-    /// inline `split_save` checkpoint). `None` inherits `ModelFamily::max_rows_after_saved_state`.
+    /// inline `split_saves` checkpoint). `None` inherits `ModelFamily::max_rows_after_saved_state`.
     fn max_rows_after_saved_state(&self) -> Option<usize> {
         None
     }
 
-    /// Makes the next forward pass copy the recurrent state of `slots[0]` into the prefix slot
-    /// `slots[1]` as it stands after the first `rows` tokens of `input`. Called after
-    /// `prepare_step(input)`, only for families whose `max_rows_after_saved_state` is not 0.
-    fn plan_split_save(
-        &mut self,
-        _slots: [i32; 2],
-        _rows: i32,
-        _input: &StepInput,
-        _stream: OnecatStream,
-    ) -> Result<()> {
+    /// Makes the next forward pass copy recurrent states into prefix slots on its way: for each
+    /// `(active slot, prefix slot, rows)`, in the order of their rows, the state as it stands after
+    /// the first `rows` tokens of `input`. Called after `prepare_step(input)`, only for families whose
+    /// `max_rows_after_saved_state` is not 0.
+    fn plan_split_saves(&mut self, _saves: &[(i32, i32, i32)], _input: &StepInput) -> Result<()> {
         anyhow::bail!("this model cannot save its state inside a pass")
     }
 

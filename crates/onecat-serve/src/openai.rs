@@ -14,17 +14,21 @@ use futures::future::join_all;
 use onecat_engine::FinishReason;
 use uuid::Uuid;
 
+#[path = "openai_finish.rs"]
+mod openai_finish;
 #[path = "openai_prompt.rs"]
 pub(crate) mod openai_prompt;
 
+use self::openai_finish::{bad_request, finish_nonstream_metrics};
 use self::openai_prompt::{
-    ChatPromptInput, EncodedChatPrompt, PreparedChatPrompt, encode_chat_prompt,
-    openai_finish_reason_error, prepare_chat_prompt, validate_kv_capacity,
+    ChatPromptInput, PreparedChatPrompt, openai_finish_reason_error, prepare_chat_prompt,
+    validate_kv_capacity,
 };
 use crate::ServeState;
+use crate::chat_prompt::EncodedChatPrompt;
 use crate::grammar::resolve_active_mask_constraint;
 use crate::lora_api::resolve_requested_lora;
-use crate::metrics::{ActiveRequestGuard, EndpointKind};
+use crate::metrics::EndpointKind;
 use crate::openai_multi_stream::{
     MultiChatMeta, MultiCompletionMeta, stream_multi_chat_sse, stream_multi_completion_sse,
 };
@@ -115,9 +119,18 @@ pub async fn chat_completions_handler(
         Ok(p) => p,
         Err(err) => return bad_request(guard, err),
     };
+    let (encoded, turn_start) = match prepared.encode(&state, &span).await {
+        Ok(e) => e,
+        Err(err) => return openai_prompt::chat_prompt_error(guard, err),
+    };
+    let EncodedChatPrompt {
+        prompt_tokens,
+        vision_images,
+        mrope_positions,
+        mrope_position_delta,
+        ..
+    } = encoded;
     let PreparedChatPrompt {
-        tmpl_msgs,
-        rendered,
         constraint,
         tool_constraint,
         tools,
@@ -127,19 +140,9 @@ pub async fn chat_completions_handler(
         parse_tools,
         parse_reasoning,
         implicit_thinking,
-        request_bounds,
+        ..
     } = prepared;
     let tools_slice = tools.as_deref();
-
-    let EncodedChatPrompt {
-        prompt_tokens,
-        vision_images,
-        mrope_positions,
-        mrope_position_delta,
-    } = match encode_chat_prompt(&state, &span, &tmpl_msgs, &rendered, request_bounds).await {
-        Ok(e) => e,
-        Err(err) => return bad_request(guard, err),
-    };
 
     let prompt_len = prompt_tokens.len();
     span.record_tokens(prompt_len, 0);
@@ -182,6 +185,7 @@ pub async fn chat_completions_handler(
         },
     );
     sampling.ignore_eos = req.ignore_eos.unwrap_or(false);
+    sampling.turn_start = turn_start;
     let seeds = derive_choice_seeds(req.seed, sampling.n);
     let active_mask_constraint =
         resolve_active_mask_constraint(&tool_choice, tool_constraint.as_ref(), constraint.as_ref());
@@ -756,35 +760,6 @@ pub async fn completions_handler(
     };
     guard.finish_ok();
     Json(resp).into_response()
-}
-
-fn finish_nonstream_metrics(
-    guard: &ActiveRequestGuard,
-    span: &ActiveRequestSpan,
-    t_submit: Instant,
-    timing: (Option<Instant>, Option<Instant>),
-    prompt_len: usize,
-    total_completion: usize,
-) {
-    if let Some(ft) = timing.0 {
-        let pf = ft.duration_since(t_submit);
-        span.record_prefill(pf);
-        let dec = timing
-            .1
-            .filter(|&lt| lt >= ft)
-            .map_or(std::time::Duration::ZERO, |lt| lt.duration_since(ft));
-        if !dec.is_zero() {
-            span.record_decode(dec);
-        }
-        guard.metrics().record_request_timing(pf, dec);
-    }
-    span.record_tokens(prompt_len, total_completion);
-    guard.metrics().record_tokens(prompt_len, total_completion);
-}
-
-fn bad_request(guard: ActiveRequestGuard, msg: impl Into<String>) -> Response {
-    guard.finish_err();
-    openai_error(StatusCode::BAD_REQUEST, "invalid_request_error", msg)
 }
 
 #[cfg(test)]

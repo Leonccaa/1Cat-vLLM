@@ -15,7 +15,8 @@ use serde::{Deserialize, Serialize};
 use tokio::sync::oneshot;
 
 use crate::request::{
-    GenerateRequest, SamplingParams, TokenLogprobInfo, TokenMaskProvider, VisionImageInput,
+    GenerateRequest, SamplingParams, TokenLogprobInfo, TokenMaskProvider, TurnStart,
+    VisionImageInput,
 };
 use crate::scheduler::{
     PdActivateDecodeSpec, PdDecodeReserveSpec, PdPrefillReady, PdReserveOutcome,
@@ -195,6 +196,7 @@ pub struct PdSamplingWire {
     #[serde(default)]
     pub ignore_eos: bool,
     pub session_id: Option<u64>,
+    pub turn_start: Option<TurnStart>,
 }
 
 impl PdSamplingWire {
@@ -214,6 +216,7 @@ impl PdSamplingWire {
             stop_token_ids: p.stop_token_ids.clone(),
             ignore_eos: p.ignore_eos,
             session_id: p.session_id,
+            turn_start: p.turn_start,
         }
     }
 
@@ -236,6 +239,7 @@ impl PdSamplingWire {
             top_logprobs: self.top_logprobs,
             n: 1,
             session_id: self.session_id,
+            turn_start: self.turn_start,
         }
     }
 }
@@ -491,6 +495,10 @@ mod tests {
 
     #[test]
     fn sampling_and_vision_wire_roundtrip_and_uid_validation() {
+        let turn_start = Some(TurnStart {
+            tokens: 4096,
+            after_answer: true,
+        });
         let sp = SamplingParams {
             temperature: 0.7,
             top_p: 0.95,
@@ -499,6 +507,7 @@ mod tests {
             logprobs: true,
             top_logprobs: 5,
             ignore_eos: true,
+            turn_start,
             ..SamplingParams::default()
         };
         let wire = PdSamplingWire::from_params(&sp);
@@ -509,6 +518,7 @@ mod tests {
         assert_eq!(back.logit_bias, vec![(42, -2.5)]);
         assert_eq!(back.top_logprobs, 5);
         assert!(back.ignore_eos);
+        assert_eq!(back.turn_start, turn_start);
 
         let img = RgbImage::solid(16, 16, [10, 20, 30]).unwrap();
         let vi = VisionImageInput::new(img, 0xDEAD_BEEF, 4, 8);

@@ -29,6 +29,7 @@ use self::responses_store::{
     resolve_responses_conversation,
 };
 use crate::ServeState;
+use crate::chat_prompt::{ChatPromptError, EncodedChatPrompt, RenderedChat, encode_chat_request};
 use crate::chat_template::{RenderOptions, validate_tool_result_references_with_mode};
 use crate::grammar::{
     JsonSchemaCompiler, ResponseFormat, ToolChoice, ToolGrammarOptions,
@@ -37,7 +38,9 @@ use crate::grammar::{
 };
 use crate::lora_api::resolve_requested_lora;
 use crate::metrics::{ActiveRequestGuard, EndpointKind};
-use crate::openai::openai_prompt::{ReasoningParse, resolve_reasoning_parse, validate_kv_capacity};
+use crate::openai::openai_prompt::{
+    ReasoningParse, resolve_reasoning_parse, server_error, validate_kv_capacity,
+};
 use crate::openai::{
     SamplingInput, SamplingValidationInput, build_sampling_params_with_defaults,
     resolve_openai_thinking_controls, validate_sampling_input,
@@ -53,7 +56,7 @@ use crate::responses_tools::{ResponsesTools, flatten_call_history};
 use crate::sampling_defaults::hash_session_key;
 use crate::status::{finalize_structured_content, resolve_context_budget};
 use crate::unix_now;
-use crate::vision_input;
+use crate::vision_input::VisionPixelBounds;
 
 pub use self::responses_store::{
     normalize_responses_tools, responses_input_to_messages, try_responses_input_to_messages,
@@ -420,17 +423,14 @@ pub async fn responses_handler(
             explicit_et,
             reasoning_effort.is_some(),
         );
-    let rendered = state.chat_renderer.render(
-        &msgs,
-        &RenderOptions {
-            add_generation_prompt: true,
-            enable_thinking,
-            reasoning_effort,
-            tools: tool_choice.template_tools(template_tools),
-            extra_kwargs: extra_kwargs.as_ref(),
-        },
-    );
-    let rendered = match rendered {
+    let render_options = RenderOptions {
+        add_generation_prompt: true,
+        enable_thinking,
+        reasoning_effort,
+        tools: tool_choice.template_tools(template_tools),
+        extra_kwargs: extra_kwargs.as_ref(),
+    };
+    let rendered = match state.chat_renderer.render(&msgs, &render_options) {
         Ok(rendered) => rendered,
         Err(err) => return responses_bad_request(guard, err),
     };
@@ -459,50 +459,27 @@ pub async fn responses_handler(
         Err(err) => return responses_bad_request(guard, err),
     };
 
-    let request_bounds = vision_input::VisionPixelBounds {
-        min_pixels: req.min_pixels,
-        max_pixels: req.max_pixels,
+    let chat = RenderedChat {
+        messages: &msgs,
+        rendered: &rendered,
+        request_bounds: VisionPixelBounds {
+            min_pixels: req.min_pixels,
+            max_pixels: req.max_pixels,
+        },
     };
-    let (prompt_tokens, vision_images, mrope_positions, mrope_position_delta) =
-        if vision_input::has_media(&msgs) {
-            let t_media = Instant::now();
-            let media_parts = vision_input::collect_message_media_ordered(
-                &msgs,
-                rendered.message_order.as_deref(),
-            );
-            match vision_input::prepare_media_prompt_async(
-                &state,
-                &media_parts,
-                &rendered.text,
-                request_bounds,
-            )
-            .await
-            {
-                Ok(p) => {
-                    span.record_vision_decode(t_media.elapsed());
-                    (
-                        p.prompt_tokens,
-                        p.vision_images,
-                        (!p.mrope_positions.is_empty()).then_some(p.mrope_positions),
-                        p.mrope_position_delta,
-                    )
-                }
-                Err(e) => return responses_bad_request(guard, e.to_string()),
-            }
-        } else {
-            let t_tok = Instant::now();
-            match vision_input::vision_expand::encode_rendered_text_safe(
-                &state.engine,
-                &rendered.text,
-                true,
-            ) {
-                Ok(toks) => {
-                    span.record_tokenize(t_tok.elapsed());
-                    (toks, Vec::new(), None, 0)
-                }
-                Err(e) => return responses_bad_request(guard, e.to_string()),
-            }
+    let (encoded, turn_start) =
+        match encode_chat_request(&state, &span, &chat, &render_options).await {
+            Ok(e) => e,
+            Err(ChatPromptError::Request(err)) => return responses_bad_request(guard, err),
+            Err(ChatPromptError::Server(err)) => return server_error(guard, err),
         };
+    let EncodedChatPrompt {
+        prompt_tokens,
+        vision_images,
+        mrope_positions,
+        mrope_position_delta,
+        ..
+    } = encoded;
     let prompt_len = prompt_tokens.len();
     span.record_tokens(prompt_len, 0);
     state.metrics.observe_prompt_prefix(&prompt_tokens);
@@ -522,7 +499,7 @@ pub async fn responses_handler(
     if let Err(msg) = validate_kv_capacity(&state, prompt_len) {
         return responses_bad_request(guard, msg);
     }
-    let sampling = build_sampling_params_with_defaults(
+    let mut sampling = build_sampling_params_with_defaults(
         &state.default_sampling,
         SamplingInput {
             temperature: req.temperature,
@@ -539,6 +516,7 @@ pub async fn responses_handler(
             ..Default::default()
         },
     );
+    sampling.turn_start = turn_start;
 
     let active_mask_constraint =
         resolve_active_mask_constraint(&tool_choice, tool_constraint.as_ref(), constraint.as_ref());

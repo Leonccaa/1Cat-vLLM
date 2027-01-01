@@ -218,8 +218,12 @@ impl ContinuousScheduler {
         );
         // The prompt's own checkpoint already extended the state this turn started from. A second
         // child would make that state look like a fork shared by two conversations.
-        let prompt_end = (seq.req.prompt_tokens.len().saturating_sub(1) / bs) * bs;
-        let twin = (seq.split_checkpoints.turn_end().into_iter())
+        let prompt_len = seq.req.prompt_tokens.len();
+        let prompt_end = (prompt_len.saturating_sub(1) / bs) * bs;
+        let last_saved = seq.checkpoint_targets.iter().rev().copied();
+        let twin = last_saved
+            .filter(|&t| t <= prompt_len)
+            .take(1)
             .chain((prompt_end > 0).then_some(prompt_end))
             .filter_map(|t| self.checkpoint_hash(&seq.req, t))
             .find(|&h| {

@@ -37,13 +37,15 @@ impl Qwen4MoeRank {
         let ptrs = self.resolve_target_step_ptrs(false, DevicePtr::null())?;
         let p2p_ll = self.lm_head.ensure_p2p_ll_ready(comm, true)?;
         let sp_hc_graph_safe = self.dflash2.is_some() || self.mtp.is_some();
-        let split = self.split.take();
         let per_pass_kv = self.tiered_scratch.is_some() || self.dcp.is_some();
-        let save = split.map(|s| (s, &mut self.split));
-        let two_part = &mut self.two_part;
-        let parts = two_part.prepare(&self.shared, per_pass_kv, comm, num_tokens, save, stream)?;
+        let (two_part, saves) = (&mut self.two_part, &mut self.split);
+        let planned = Some(&mut *saves);
+        let parts =
+            two_part.prepare(&self.shared, per_pass_kv, comm, num_tokens, planned, stream)?;
+        // The two parts of a pass have taken the saves already.
+        let [split] = saves.take([num_tokens], stream)?;
         let mut view = self.exec_view(sp_hc_graph_safe);
-        view.split = split;
+        view.split = &split;
         let parts = parts.as_ref();
         let completed =
             view.forward_prompt_pass(sess, comm, p2p_ll, &ptrs, parts, dims, cancel, stream)?;

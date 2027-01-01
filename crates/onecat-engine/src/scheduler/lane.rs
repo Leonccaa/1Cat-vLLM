@@ -535,7 +535,7 @@ impl ContinuousScheduler {
             };
             let seq_id = entry.req.id;
             let prompt_len = entry.req.prompt_tokens.len();
-            let pfx = match self.register_admitted_prefix(
+            let mut pfx = match self.register_admitted_prefix(
                 seq_id,
                 &entry.req.prompt_tokens,
                 &entry.req.vision_images,
@@ -549,6 +549,9 @@ impl ContinuousScheduler {
                     continue;
                 }
             };
+            let resumed = !entry.preempted_generated_tokens.is_empty();
+            self.plan_turn_start(&entry.req, &mut pfx, resumed, false);
+            self.plan_tail_checkpoint(prompt_len, &mut pfx);
             let need_tokens = prompt_len.saturating_sub(pfx.cached_tokens);
             if pfx.cached_tokens >= prompt_len - 1
                 || self
@@ -855,7 +858,7 @@ impl ContinuousScheduler {
                 (
                     job.split_checkpoints.clone(),
                     job.checkpoint_targets.clone(),
-                    job.restored_prefix_hash,
+                    self.extended_checkpoint(&job.req, token_count, job.restored_prefix_hash),
                     job.req.sampling.session_id,
                 )
             };

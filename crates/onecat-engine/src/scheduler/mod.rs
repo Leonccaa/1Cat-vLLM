@@ -28,7 +28,9 @@ pub(crate) mod prefix;
 mod prefix_boundaries;
 mod prompt_keys;
 mod spec_cost;
+mod tail_checkpoint;
 mod tail_snapshot;
+mod turn_start;
 mod vision_prefix;
 
 use std::collections::{HashMap, VecDeque};
@@ -180,8 +182,9 @@ pub struct ScheduledStep {
     pub restore_gdn_copies: Vec<(i32, i32)>,
     /// `(src_active_gdn_slot, dst_prefix_gdn_slot)` async D2D copies run AFTER forward.
     pub save_gdn_copies: Vec<(i32, i32)>,
-    /// `(src_active, dst_prefix, rows)`: state to save INSIDE a prompt pass, after `rows` tokens.
-    pub split_save: Option<(i32, i32, i32)>,
+    /// `(src_active, dst_prefix, rows)`: states to save INSIDE a prompt pass, after its first `rows`
+    /// tokens, in the order of `rows`.
+    pub split_saves: Vec<(i32, i32, i32)>,
     /// Logical GDN slots released by finished/cancelled/preempted sequences since the previous step.
     pub released_gdn_slots: Vec<i32>,
     /// `(src_active, dst_prefix, token_count)` window tails saved before those slots are released.
@@ -294,10 +297,12 @@ pub struct ContinuousScheduler {
     pub(super) tail_snapshots: bool,
     /// Rolling block-aligned decode-frontier checkpoints for recurrent hybrid models (`decode_snapshot.rs`).
     pub(super) decode_frontier_checkpoints: bool,
-    /// Tokens a prompt pass may run past a checkpoint it saves on the way (`split_save`); 0 = never.
+    /// Tokens a prompt pass may run past a checkpoint it saves on the way; 0 = never.
     pub(super) split_saves: usize,
     pub(super) pending_tail_saves: Vec<(i32, i32, i32)>,
     pub(super) pending_tail_save_pins: Vec<(i32, u64, bool)>,
+    /// What earlier prompts of the chats looked like, to tell which checkpoint a new one needs.
+    seen_turns: turn_start::SeenTurns,
     /// Active source slots `(src_slot, dst_prefix_slot, call_runner_release)` held until their
     /// queued `pending_tail_saves` copy executes on GPU.
     pub(super) pending_decode_src_recycles: Vec<(i32, i32, bool)>,
@@ -389,6 +394,7 @@ impl ContinuousScheduler {
             split_saves: 0,
             pending_tail_saves: Vec::new(),
             pending_tail_save_pins: Vec::new(),
+            seen_turns: turn_start::SeenTurns::default(),
             pending_decode_src_recycles: Vec::new(),
             deferred_gdn_slot_recycles: Vec::new(),
             pending_hicache_prefetch: Vec::new(),
@@ -1163,7 +1169,7 @@ impl ContinuousScheduler {
             } = entry;
             let seq_id = req.id;
             let is_readmit = self.detok_states.contains_key(&seq_id);
-            let plan = match self.register_admitted_prefix(
+            let mut plan = match self.register_admitted_prefix(
                 seq_id,
                 &req.prompt_tokens,
                 &req.vision_images,
@@ -1180,6 +1186,9 @@ impl ContinuousScheduler {
                     continue;
                 }
             };
+            let resumed = !preempted_generated_tokens.is_empty();
+            self.plan_turn_start(&req, &mut plan, resumed, self.policy.pp_stages() <= 1);
+            self.plan_tail_checkpoint(req.prompt_tokens.len(), &mut plan);
             if is_readmit {
                 self.rollback_prefix_lookup_stats(plan.cached_tokens, req.prompt_tokens.len());
             }

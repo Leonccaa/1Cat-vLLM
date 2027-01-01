@@ -24,7 +24,7 @@ impl Mistral5Rank {
     ) -> Result<Option<Vec<f32>>> {
         let dims = step.forward_dims();
         let ev = Mistral5ExecView {
-            split: None,
+            split: &[],
             shared: &self.shared,
             scratch: &self.scratch,
             step_io: &self.step_io,

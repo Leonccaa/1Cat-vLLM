@@ -371,7 +371,7 @@ impl Mistral5Rank {
             d_gdn_state_slots: alloc.d_gdn_state_slots,
             h_gdn_state_slots: alloc.h_gdn_state_slots,
             d_verify_out_gdn_slots: alloc.d_verify_out_gdn_slots,
-            split: SplitSavePlan::alloc(sess, stream)?,
+            split: SplitSavePlan::alloc(sess, alloc.max_step_tokens, alloc.max_batch, stream)?,
             pre_kv_free_bytes: alloc.pre_kv_free_bytes,
             warmup_floor_bytes: alloc.warmup_floor_bytes,
             vision,

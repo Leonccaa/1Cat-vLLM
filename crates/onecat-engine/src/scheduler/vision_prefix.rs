@@ -151,7 +151,7 @@ impl ContinuousScheduler {
     }
 
     /// The keys a prompt can match: at least one real token stays uncached so logits are produced.
-    fn with_admission_keys<R>(
+    pub(super) fn with_admission_keys<R>(
         &self,
         prompt_tokens: &[i32],
         images: &[VisionImageInput],

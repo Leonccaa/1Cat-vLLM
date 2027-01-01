@@ -27,7 +27,7 @@ impl ModelRunner for Qwen4MoeRank {
         input: &StepInput,
         stream: OnecatStream,
     ) -> Result<()> {
-        self.split.take();
+        self.split.clear();
         self.step_io.validate_step(input)?;
         self.vision.clear_pending();
         self.shared.gdn_pool.reclaim_abandoned_verify_round_shared();
@@ -391,14 +391,8 @@ impl ModelRunner for Qwen4MoeRank {
             && self.mtp.is_none()
     }
 
-    fn plan_split_save(
-        &mut self,
-        slots: [i32; 2],
-        rows: i32,
-        input: &StepInput,
-        stream: OnecatStream,
-    ) -> Result<()> {
-        self.plan_split_save_impl(slots, rows, input, stream)
+    fn plan_split_saves(&mut self, saves: &[(i32, i32, i32)], input: &StepInput) -> Result<()> {
+        self.plan_split_saves_impl(saves, input)
     }
 
     fn release_gdn_slots(&mut self, slots: &[i32]) {

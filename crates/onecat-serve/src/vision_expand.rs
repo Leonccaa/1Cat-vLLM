@@ -265,7 +265,7 @@ pub(crate) fn escape_template_messages_for_media(
         .collect()
 }
 
-pub(super) fn split_media_placeholders(text: &str) -> Vec<&str> {
+pub(crate) fn split_media_placeholders(text: &str) -> Vec<&str> {
     let mut segments = Vec::new();
     let mut rest = text;
     loop {

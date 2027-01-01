@@ -990,20 +990,12 @@ impl HybridPrefixCache {
         if self.eviction_policy == RadixEvictionPolicy::StateCost && victim_prio.is_finite() {
             self.aging_clock = self.aging_clock.max(victim_prio);
         }
-        self.evictions = self.evictions.saturating_add(1);
-        let removed = self.invalidate_hash(victim)?;
-        self.detached_evictions.push(DetachedStateEviction {
-            block_hash: victim,
-            state: removed.state.clone(),
-            token_count: removed.token_count,
-            rebuild_tokens: removed.rebuild_tokens,
-            is_fork: removed.is_fork,
-            turn_end: removed.turn_end,
-            outdated: removed.tier == CheckpointTier::Superseded,
-        });
-        Some(removed.state)
+        self.detach(victim)
     }
 }
+
+#[path = "prefix_state_successor.rs"]
+mod successor;
 
 #[cfg(test)]
 #[path = "prefix_state_tests.rs"]

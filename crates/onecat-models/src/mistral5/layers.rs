@@ -17,7 +17,7 @@ use onecat_ops::{
 };
 
 use crate::GraphCaptureDims;
-use crate::blocks::{LayerCancelPacer, SplitSave, StepCancelContext, require_comm};
+use crate::blocks::{LayerCancelPacer, RecurrentPart, StepCancelContext, require_comm};
 
 use super::decode_rows::{decode_rows_fit, forward_decode_rows, try_decode_rows};
 use super::dsa::DsaLayerArgs;
@@ -524,7 +524,6 @@ impl Mistral5ExecView<'_> {
             )?;
         }
 
-        // The step over `rows` tokens from `first` on, whose query starts are at `starts`.
         let qkv = |first: i32, col: i32| {
             let off = (first * fused_stride + col) as usize * 2;
             DevicePtr::from_buf_offset(&sc.d_qkv_gate, off).as_ptr()
@@ -532,7 +531,8 @@ impl Mistral5ExecView<'_> {
         let from = |buf: &DeviceBuffer, first: i32, stride: i32| {
             DeviceMutPtr::from_buf_offset(buf, (first * stride) as usize * 2).as_mut_ptr()
         };
-        let step = |first: i32, rows: i32, starts: DevicePtr| OnecatGdpStepDesc {
+        let slots = DevicePtr::from_buf(self.d_gdn_state_slots);
+        let desc = |part: &RecurrentPart, first: i32| OnecatGdpStepDesc {
             qkv_raw: qkv(first, 0),
             gate_z: qkv(first, conv_dim),
             decay_raw: qkv(first, qkv_gate_dim),
@@ -544,14 +544,14 @@ impl Mistral5ExecView<'_> {
             o_norm_weight: gdp.o_norm.as_ptr(),
             conv_state: state.conv_state.as_mut_ptr(),
             ssm_state: state.ssm_state.as_mut_ptr(),
-            state_slots: DevicePtr::from_buf(self.d_gdn_state_slots).as_typed_ptr::<i32>(),
+            state_slots: part.of_sequences(slots).as_typed_ptr::<i32>(),
             out_state_slots: DevicePtr::from_opt(out_state_slots).as_typed_ptr::<i32>(),
-            query_start_loc: starts.as_typed_ptr::<i32>(),
+            query_start_loc: part.starts.as_typed_ptr::<i32>(),
             qkv_conv_scratch: from(&sc.d_conv_scratch, first, conv_dim),
             o_f32_scratch: DeviceMutPtr::from_buf(&sc.d_o_f32).as_typed_mut_ptr::<f32>(),
             output: from(&sc.d_gdp_out, first, out_dim),
-            num_seqs,
-            num_tokens: rows,
+            num_seqs: part.num_seqs,
+            num_tokens: part.num_tokens,
             num_k_heads: sh.local_k_heads,
             num_v_heads: sh.local_v_heads,
             k_head_dim: sh.gdp_k_dim,
@@ -570,11 +570,11 @@ impl Mistral5ExecView<'_> {
             norm_before_gate: false,
             per_channel_norm_weight: true,
         };
-        SplitSave::run(
-            self.split.as_ref(),
-            num_tokens,
+        RecurrentPart::run(
+            self.split,
+            [num_seqs, num_tokens],
             DevicePtr::from_buf(&self.step_io.d_query_start_loc),
-            |first, rows, starts| ops_ssm::gdp_forward(sess, &step(first, rows, starts), stream),
+            |part| ops_ssm::gdp_forward(sess, &desc(part, part.first_token), stream),
             |s| {
                 let (src, dst) = s.physical;
                 sh.gdn_pool.copy_layer_slot(gdp_layer_idx, src, dst, stream)

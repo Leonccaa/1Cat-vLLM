@@ -145,7 +145,7 @@ impl Qwen4MoeRank {
             df_aux_taps: self.dflash2.as_ref().map(|d| d.d_aux_taps.as_slice()),
             allow_verify_gdn_3in1: true,
             sp_hc_graph_safe,
-            split: None,
+            split: &[],
             window: RowWindow::default(),
         }
     }
@@ -418,7 +418,7 @@ impl Qwen4MoeRank {
 
         let d_seq_lens_cblocks = sess.alloc_zeroed(max_batch * 4, stream)?;
         let d_gdn_state_slots = sess.alloc_zeroed(max_batch * 4, stream)?;
-        let split = SplitSavePlan::alloc(sess, stream)?;
+        let split = SplitSavePlan::alloc(sess, max_step_tokens, max_batch, stream)?;
         let two_part = TwoPartStaging::alloc(sess, max_step_tokens, max_batch, stream)?;
         let d_rope_positions = sess.alloc_zeroed(max_step_tokens * 4, stream)?;
 

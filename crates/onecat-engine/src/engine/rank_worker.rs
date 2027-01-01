@@ -577,9 +577,8 @@ fn execute_rank_step(
         }
         None => {
             prepare_step_lockstep(ctx, st, &step.input, stream)?;
-            if let Some((src, dst, rows)) = step.split_save {
-                st.runner
-                    .plan_split_save([src, dst], rows, &step.input, stream)?;
+            if !step.split_saves.is_empty() {
+                st.runner.plan_split_saves(&step.split_saves, &step.input)?;
             }
             let caps = ctx.model_cfg.family.capabilities();
             let runner_accepts_empty_logits = ctx.model_cfg.num_gdn_layers() > 0

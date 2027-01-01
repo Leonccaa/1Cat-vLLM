@@ -101,6 +101,19 @@ pub struct SamplingParams {
     /// Optional stable caller/session fingerprint (hashed from OpenAI `user` / `session_id` or
     /// Anthropic `metadata.user_id`) for SGLang-style per-session 2-turn soft radix protection.
     pub session_id: Option<u64>,
+    /// Only places a prefix checkpoint, never changes the output.
+    pub turn_start: Option<TurnStart>,
+}
+
+/// Where the open turn of a chat prompt starts.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct TurnStart {
+    /// Number of leading prompt tokens that the next prompt of this chat repeats for certain: up to
+    /// the end of its last finished answer.
+    pub tokens: usize,
+    /// Whether there is such an answer. Without one the turn starts right behind the system prompt,
+    /// where the turns of other chats can start as well.
+    pub after_answer: bool,
 }
 
 impl Default for SamplingParams {
@@ -123,6 +136,7 @@ impl Default for SamplingParams {
             top_logprobs: 0,
             n: 1,
             session_id: None,
+            turn_start: None,
         }
     }
 }
