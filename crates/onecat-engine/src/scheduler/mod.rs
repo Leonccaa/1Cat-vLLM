@@ -684,6 +684,15 @@ impl ContinuousScheduler {
     }
 
     #[inline]
+    pub(crate) fn with_ram_stripes(mut self, rows: usize, segments: usize) -> Self {
+        if rows > 0
+            && let Some(s) = &mut self.l2_state_cache
+            && let Some(b) = self.kv_pool.stripe_history(rows, segments)
+        {
+            s.share_segments(b);
+        }
+        self
+    }
     pub fn l2_state_metrics(&self) -> L2StateMetrics {
         self.l2_state_cache
             .as_ref()
@@ -745,6 +754,15 @@ impl ContinuousScheduler {
     }
 
     pub fn take_hicache_evict_ops(&mut self) -> Vec<HiCacheEvictOp> {
+        // Unit evictions can fill a stripe without a radix pop. Resolve pressure
+        // while this batch still owns its state sources and destinations.
+        if let Some(states) = &mut self.l2_state_cache {
+            self.kv_pool.prepare_history_segment(
+                states,
+                &self.pending_state_l2_promotes,
+                &self.pending_state_l2_demotes,
+            );
+        }
         self.kv_pool.take_evict_ops()
     }
 
@@ -987,7 +1005,7 @@ impl ContinuousScheduler {
             }
         };
         self.sync_hybrid_evictions_to(false);
-        let evict_ops = self.kv_pool.take_evict_ops();
+        let evict_ops = self.take_hicache_evict_ops();
         let bt = self.kv_pool.block_table(temp_id).unwrap_or(&[]).to_vec();
         Ok((temp_id, gdn_slot, slots, bt, evict_ops))
     }

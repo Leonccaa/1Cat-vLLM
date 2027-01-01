@@ -374,12 +374,12 @@ pub(super) fn apply_wake_reports(
     let gdn_pfx = min_of(|r| r.num_gdn_prefix_slots);
     let kv_host_bpb = min_of(|r| r.kv_host_bytes_per_block);
     let hicache_snapshot_slots = min_of(|r| r.hicache_snapshot_slots);
-    let l2_state_slots = min_of(|r| r.l2_state_slots);
+
     let captured_spec_ks = intersect_captured_spec_ks(reports, active_mtp);
     let uses_ngram = r0.accel.as_ref().map_or(sched_cfg.uses_ngram_drafter, |a| {
         a.spec.policy == SpecAccelPolicy::NgramLookup && a.spec.active
     });
-    let prefix_hicache_bytes = min_of(|r| r.prefix_hicache_bytes_per_rank);
+    let (prefix_hicache_bytes, l2_state_slots, ram_rows) = RankInitReport::prefix_budget(reports);
     let split_saves = reports
         .iter()
         .filter_map(|r| r.max_rows_after_saved_state)
@@ -402,6 +402,7 @@ pub(super) fn apply_wake_reports(
             hicache_snapshot_slots,
             l2_state_slots,
         )
+        .with_ram_stripes(ram_rows, hicache_snapshot_slots + 2)
         .with_ngram_prefix_seed(uses_ngram && active_mtp > 0)
         .with_drafter(sched_cfg.model_family, r0.accel.as_ref(), split_saves)
         .with_decode_frontier_checkpoints(decode_frontier)

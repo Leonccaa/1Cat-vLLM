@@ -382,10 +382,16 @@ impl HostSlotBuf {
     }
 }
 
+#[path = "ram_segments.rs"]
+mod segments;
+pub(super) use segments::Depot;
+use segments::Stripes;
+
 /// Per-rank pinned CPU host slab & dedicated async DMA stream for batched `page_first` L2 HiCache.
 pub(super) struct RankHiCacheHost {
     pub(super) budget_bytes: usize,
-    kv_slab: Arc<PinnedBuf<u8>>,
+    kv_slab: Option<Arc<PinnedBuf<u8>>>,
+    pub(super) stripes: Option<Stripes>,
     kv_block_bytes: usize,
     max_slots: usize,
     gdn_slot_bytes: usize,
@@ -400,18 +406,13 @@ pub(super) struct RankHiCacheHost {
 }
 
 impl RankHiCacheHost {
-    #[allow(clippy::too_many_arguments)]
     pub(super) fn alloc(
-        sess: &Session,
-        rank: usize,
-        world_size: usize,
-        plan: &SM70ExecutionPlan,
-        model_cfg: &ModelConfig,
+        ctx: &super::rank_worker_init::RankCtx,
         runner: &mut dyn ModelRunner,
-        shared_registry: Option<&SharedHostKvRegistry>,
-        state_tier: bool,
         stream: OnecatStream,
     ) -> Result<Option<Self>> {
+        let (sess, rank, world_size) = (&ctx.sess, ctx.rank, ctx.world_size);
+        let (plan, model_cfg) = (&ctx.plan, &ctx.model_cfg);
         let gdn_slot_bytes = runner.gdn_host_bytes_per_slot();
         let num_prefix_state_slots = runner.num_gdn_prefix_slots();
         if !rank_hicache_slab_enabled(plan, model_cfg, num_prefix_state_slots, gdn_slot_bytes) {
@@ -430,12 +431,45 @@ impl RankHiCacheHost {
         } else {
             plan.host_kv.kv_replica_group_size.max(1)
         };
-        let (kv_budget, max_gdn_host_bufs) = hicache_limits(
-            per_rank_bytes,
+        let state_tier = super::host_state_slab::rank_state_slab_enabled(
+            plan,
+            model_cfg,
+            num_prefix_state_slots,
             gdn_slot_bytes,
-            replica_group_size,
-            state_tier,
-        );
+        ) && plan.prefix_state.l2_host_bytes_per_rank as usize >= gdn_slot_bytes;
+        let stripes = if host_backed
+            && state_tier
+            && plan.host_kv.active_sparse_enabled()
+            && !plan.prefill_lane.enabled
+            && plan.tp_size() == 4
+            && plan.dcp_size == 2
+            && plan.prefix_state.l2_host_bytes_per_rank as usize
+                >= ops_mem::prefaulted_bytes(gdn_slot_bytes)
+            && let Some(layout) = runner.ram_stripe_layout()
+        {
+            Stripes::new(
+                sess,
+                rank,
+                plan.host_kv.total_host_ram_bytes as usize / world_size,
+                layout,
+                gdn_slot_bytes,
+                plan.dcp_size,
+            )?
+        } else {
+            None
+        };
+        let (kv_budget, max_gdn_host_bufs) = if let Some(s) = &stripes {
+            runner.enable_ram_stripes();
+            (s.slots() * s.charge(), s.count - 2)
+        } else {
+            hicache_limits(
+                per_rank_bytes,
+                gdn_slot_bytes,
+                replica_group_size,
+                state_tier,
+            )
+        };
+        let kv_block_bytes = stripes.as_ref().map_or(kv_block_bytes, Stripes::charge);
         if kv_block_bytes == 0 || kv_budget < kv_block_bytes {
             return Ok(None);
         }
@@ -444,12 +478,13 @@ impl RankHiCacheHost {
         }
         let max_slots = kv_budget / kv_block_bytes;
         let kv_slab_bytes = max_slots * kv_block_bytes;
-        let (kv_slab, is_replica_leader) = if replica_group_size > 1
-            && let Some(reg) = shared_registry
-        {
+        let (kv_slab, is_replica_leader) = if stripes.is_some() {
+            (None, true)
+        } else if replica_group_size > 1 {
+            let reg = &ctx.shared_host_kv;
             let group_id = rank / replica_group_size;
             let leader = rank.is_multiple_of(replica_group_size);
-            (reg.get_or_alloc(group_id, kv_slab_bytes)?, leader)
+            (Some(reg.get_or_alloc(group_id, kv_slab_bytes)?), leader)
         } else {
             let _numa = NumaInterleaveGuard::enter();
             let gib = kv_slab_bytes as f64 / (1024.0 * 1024.0 * 1024.0);
@@ -459,13 +494,13 @@ impl RankHiCacheHost {
                 PinnedBuf::zeroed(kv_slab_bytes)
             };
             (
-                Arc::new(slab.with_context(|| {
+                Some(Arc::new(slab.with_context(|| {
                     format!(
                         "failed to pin {gib:.2} GiB L2 HiCache Host RAM (rank={rank}); \
                          check available host RAM, container memory limit, and `ulimit -l`, \
                          or pass a smaller `--hicache-gb`"
                     )
-                })?),
+                })?)),
                 true,
             )
         };
@@ -487,6 +522,7 @@ impl RankHiCacheHost {
         Ok(Some(Self {
             budget_bytes: kv_slab_bytes,
             kv_slab,
+            stripes,
             kv_block_bytes,
             max_slots,
             gdn_slot_bytes,
@@ -501,11 +537,15 @@ impl RankHiCacheHost {
         }))
     }
 
-    fn recycle_gdn_buf(&mut self, l2_slot_id: usize) {
-        if let Some(old) = self.gdn_bufs.remove(&l2_slot_id)
-            && self.gdn_free_bufs.len() < MAX_RECYCLED_GDN_HOST_BUFS
-        {
-            self.gdn_free_bufs.push(old);
+    fn recycle_gdn_buf(&mut self, slot: usize) {
+        if let Some(old) = self.gdn_bufs.remove(&slot) {
+            if let Some(s) = &self.stripes {
+                if let HostSlotBuf::Pinned(b) = old {
+                    s.pool.lock().give(b);
+                }
+            } else if self.gdn_free_bufs.len() < MAX_RECYCLED_GDN_HOST_BUFS {
+                self.gdn_free_bufs.push(old);
+            }
         }
     }
 
@@ -525,9 +565,10 @@ impl RankHiCacheHost {
             if self.gdn_bufs.len() >= self.max_gdn_host_bufs {
                 bail!("HiCache checkpoint assignment exceeds the shared buffer limit");
             }
-            let fresh = match self.gdn_free_bufs.pop() {
-                Some(b) => b,
-                None => match PinnedBuf::zeroed(self.gdn_slot_bytes) {
+            let fresh = match (self.gdn_free_bufs.pop(), &self.stripes) {
+                (Some(b), _) => b,
+                (None, Some(s)) => HostSlotBuf::Pinned(s.pool.lock().take()?),
+                (None, None) => match PinnedBuf::zeroed(self.gdn_slot_bytes) {
                     Ok(b) => HostSlotBuf::Pinned(b),
                     Err(e) => {
                         tracing::warn!(
@@ -550,13 +591,26 @@ impl RankHiCacheHost {
     /// BEFORE `HostStateSlab::execute_demotes` overwrites the evicted `src_state_slab_slot`.
     pub(super) fn capture_state_slab_snapshots(
         &mut self,
-        state_slab: &super::host_state_slab::HostStateSlab,
+        state_slab: &mut super::host_state_slab::HostStateSlab,
         evict_ops: &[HiCacheEvictOp],
     ) -> Result<()> {
         // Finish any prior async D2H into `state_slab` and any prior H2D reading recycled `gdn_bufs`.
         state_slab.sync_stream()?;
         self.dma_stream.sync()?;
         self.apply_gdn_drops(evict_ops);
+        for op in evict_ops {
+            match op.l1_block_id {
+                onecat_kv::hicache::DROP_PRIVATE_SEGMENT => {
+                    state_slab.release_private(op.l2_slot_id)
+                }
+                onecat_kv::hicache::DROP_HISTORY_SEGMENT => self
+                    .stripes
+                    .as_mut()
+                    .context("missing RAM history stripes")?
+                    .release_tail(op.l2_slot_id),
+                _ => {}
+            }
+        }
         let slot_bytes = self.gdn_slot_bytes;
         for op in evict_ops {
             let Some(slab_slot) = op.src_state_slab_slot else {
@@ -598,7 +652,7 @@ impl RankHiCacheHost {
         //    leader executes the D2H write, cutting redundant PCIe traffic by 2x-4x.
         let mut kv_evict_batch: Vec<(usize, HostMutPtr)> = Vec::with_capacity(evict_ops.len());
         for op in evict_ops {
-            if op.l1_block_id == onecat_kv::HICACHE_DROP_GDN_ONLY_L1_BLOCK {
+            if op.is_drop() {
                 continue;
             }
             if op.l2_slot_id >= self.max_slots {
@@ -609,10 +663,15 @@ impl RankHiCacheHost {
                 );
             }
             if op.l1_block_id != HICACHE_SKIP_KV_EVICT_L1_BLOCK && self.is_replica_leader {
-                let dst = self
-                    .kv_slab
-                    .as_host_mut_ptr()
-                    .byte_add(op.l2_slot_id * self.kv_block_bytes);
+                let dst = if let Some(s) = &mut self.stripes {
+                    s.slot(op.l2_slot_id, op.l1_block_id, true)?
+                } else {
+                    self.kv_slab
+                        .as_ref()
+                        .context("missing HiCache slab")?
+                        .as_host_mut_ptr()
+                        .byte_add(op.l2_slot_id * self.kv_block_bytes)
+                };
                 kv_evict_batch.push((op.l1_block_id, dst));
             }
         }
@@ -626,7 +685,7 @@ impl RankHiCacheHost {
 
         // 2. Evict any hybrid GDN/QSA-ring/PLE checkpoint slots (per-rank sharded state).
         for op in evict_ops {
-            if op.l1_block_id == onecat_kv::HICACHE_DROP_GDN_ONLY_L1_BLOCK {
+            if op.is_drop() {
                 continue;
             }
             if let Some(gdn_slot) = op.gdn_snapshot_slot
@@ -652,10 +711,15 @@ impl RankHiCacheHost {
                     self.max_slots
                 );
             }
-            let src = self
-                .kv_slab
-                .as_host_ptr()
-                .byte_add(op.l2_slot_id * self.kv_block_bytes);
+            let src = if let Some(s) = &mut self.stripes {
+                HostPtr::from_raw_u64(s.slot(op.l2_slot_id, op.dst_l1_block_id, false)?.as_u64())
+            } else {
+                self.kv_slab
+                    .as_ref()
+                    .context("missing HiCache slab")?
+                    .as_host_ptr()
+                    .byte_add(op.l2_slot_id * self.kv_block_bytes)
+            };
             kv_prefetch_batch.push((src, op.dst_l1_block_id));
         }
         if !kv_prefetch_batch.is_empty() {
@@ -709,36 +773,5 @@ impl Drop for RankHiCacheHost {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn overflow_requires_every_rank_and_wake_recomputes_the_limit() {
-        let registry = SharedHostKvRegistry::new();
-        registry.register_capacity(36_096, 37_682, 12);
-        registry.register_capacity(37_773, 37_773, 0);
-        assert_eq!(registry.rank_limits(36_096, 37_682), (36_096, 36_096, 0));
-        assert_eq!(registry.rank_limits(37_773, 37_773), (36_096, 37_773, 0));
-
-        registry.clear();
-        registry.register_capacity(49_904, 60_000, 16);
-        registry.register_capacity(49_324, 60_000, 13);
-        assert_eq!(registry.rank_limits(49_904, 60_000), (49_324, 60_000, 13));
-        assert_eq!(registry.rank_limits(49_324, 60_000), (49_324, 60_000, 13));
-    }
-
-    #[test]
-    fn hicache_gives_text_all_that_its_state_snapshots_cannot_take() {
-        // Mistral 5 Nano with FP8 KV, `--hicache-gb 64`: 17 GB per rank, half of it for the state
-        // tier.
-        let (kv, state) = (102_528usize, 7_102_464usize);
-        let budget = 17_179_869_184usize - 1209 * state;
-        for (state_tier, blocks, snapshots) in [(true, 73_350, 151), (false, 41_970, 604)] {
-            let (text, cap) = hicache_limits(budget, state, 1, state_tier);
-            assert_eq!(text / kv, blocks);
-            assert_eq!(cap, snapshots);
-            assert!(text + cap * state <= budget);
-        }
-        assert_eq!(hicache_limits(budget, 0, 1, false), (budget, 0));
-    }
-}
+#[path = "host_kv_slab_tests.rs"]
+mod tests;

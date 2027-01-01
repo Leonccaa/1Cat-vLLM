@@ -343,23 +343,21 @@ impl OnecatEngine {
         plan.reconcile_context(&config, usable_kv_blocks)?;
         let usable_gdn_slots = reports
             .iter()
-            .map(|r| r.usable_gdn_slots)
-            .min()
-            .unwrap_or(plan.max_concurrency);
+            .min_by_key(|r| r.usable_gdn_slots)
+            .map_or(plan.max_concurrency, |r| r.usable_gdn_slots);
         let min_of = |f: fn(&RankInitReport) -> usize| reports.iter().map(f).min().unwrap_or(0);
-        let prefix_hicache_bytes = min_of(|r| r.prefix_hicache_bytes_per_rank);
+        let (prefix_hicache_bytes, l2_state_slots, ram_rows) =
+            RankInitReport::prefix_budget(&reports);
         let num_gdn_prefix_slots = min_of(|r| r.num_gdn_prefix_slots);
         let gdn_prefix_slot_start = reports
             .first()
             .map_or((usable_gdn_slots + 1) as i32, |r| r.gdn_prefix_slot_start);
         let graph_max_kv_len = reports
             .iter()
-            .map(|r| r.graph_max_kv_len)
-            .min()
-            .unwrap_or(0);
+            .min_by_key(|r| r.graph_max_kv_len)
+            .map_or(0, |r| r.graph_max_kv_len);
         let kv_host_bytes_per_block = min_of(|r| r.kv_host_bytes_per_block);
         let hicache_snapshot_slots = min_of(|r| r.hicache_snapshot_slots);
-        let l2_state_slots = min_of(|r| r.l2_state_slots);
         let _supports_embeddings = reports.iter().all(|r| r.supports_embeddings);
         let has_vision_tower = reports.iter().all(|r| r.has_vision_tower);
 
@@ -384,6 +382,7 @@ impl OnecatEngine {
             limiting_rank,
             usable_gdn_slots,
             num_gdn_prefix_slots,
+            l2_state_slots,
         );
         print_ready_and_kv_banner(&startup, &config, &model_cfg, &plan);
 
@@ -449,6 +448,7 @@ impl OnecatEngine {
                 l2_state_slots,
             )
             .with_drafter(model_cfg.family, Some(&plan.accel), split_saves)
+            .with_ram_stripes(ram_rows, hicache_snapshot_slots + 2)
             .with_decode_frontier_checkpoints(decode_frontier)
             .with_captured_spec_ks(captured_spec_ks);
 

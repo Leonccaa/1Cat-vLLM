@@ -216,7 +216,7 @@ impl ContinuousScheduler {
             }
         }
         self.make_state_room_ahead();
-        let hicache_evict_ops = self.kv_pool.take_evict_ops();
+        let hicache_evict_ops = self.take_hicache_evict_ops();
         let hicache_prefetch_ops = std::mem::take(&mut self.pending_hicache_prefetch);
         let (state_l2_demote_ops, state_l2_promote_ops) = self.take_state_l2_ops();
         let plain = token_masks.is_empty()

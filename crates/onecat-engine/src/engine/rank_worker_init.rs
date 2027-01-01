@@ -464,25 +464,7 @@ pub(super) fn rank_worker_init(ctx: &RankCtx) -> Result<(ActiveRankState, RankIn
         let max_rows =
             max_batch.max(runner.mtp_max_batch().max(16) * (runner.mtp_steps().max(7) + 1));
         let overlap = OverlapRankState::alloc(&ctx.sess, max_batch, stream)?;
-        let state_slab = HostStateSlab::alloc(
-            &ctx.sess,
-            ctx.rank,
-            &ctx.plan,
-            &ctx.model_cfg,
-            runner.as_mut(),
-            stream,
-        )?;
-        let hicache_host = RankHiCacheHost::alloc(
-            &ctx.sess,
-            ctx.rank,
-            ctx.world_size,
-            &ctx.plan,
-            &ctx.model_cfg,
-            runner.as_mut(),
-            Some(ctx.shared_host_kv.as_ref()),
-            state_slab.is_some(),
-            stream,
-        )?;
+        let hicache_host = RankHiCacheHost::alloc(ctx, runner.as_mut(), stream)?;
         // Agree on prefill splits and checkpoint capacity before graph capture.
         if ctx.plan.host_kv.active_sparse_enabled() {
             ctx.shared_host_kv.register_capacity(
@@ -491,6 +473,17 @@ pub(super) fn rank_worker_init(ctx: &RankCtx) -> Result<(ActiveRankState, RankIn
                 hicache_host.as_ref().map_or(0, |h| h.max_gdn_host_bufs),
             );
         }
+        let state_slab = HostStateSlab::alloc(
+            &ctx.sess,
+            ctx.rank,
+            &ctx.plan,
+            &ctx.model_cfg,
+            runner.as_mut(),
+            stream,
+            hicache_host
+                .as_ref()
+                .and_then(|h| h.stripes.as_ref().map(|s| s.pool.clone())),
+        )?;
         let sampler_bufs = SamplerBuffers::alloc(
             &ctx.sess,
             ctx.rank,
@@ -537,6 +530,8 @@ pub(super) fn rank_worker_init(ctx: &RankCtx) -> Result<(ActiveRankState, RankIn
         sampler_bufs,
         max_batch,
     ) = init_res?;
+    // The state slab retains its segment layout even if spill is disabled below.
+    let ram_rows = hicache_host.as_ref().map_or(0, RankHiCacheHost::ram_rows);
     let mut usable_kv_blocks = runner.usable_kv_blocks();
     if ctx.plan.host_kv.active_sparse_enabled() {
         let (hot, usable, spill) = ctx
@@ -721,7 +716,11 @@ pub(super) fn rank_worker_init(ctx: &RankCtx) -> Result<(ActiveRankState, RankIn
         num_gdn_prefix_slots: runner.num_gdn_prefix_slots(),
         gdn_prefix_slot_start: runner.gdn_prefix_slot_start(),
         graph_max_kv_len: runner.graph_max_kv_len(),
-        kv_host_bytes_per_block: runner.kv_host_bytes_per_block(),
+        kv_host_bytes_per_block: hicache_host
+            .as_ref()
+            .and_then(|h| h.stripes.as_ref())
+            .map_or_else(|| runner.kv_host_bytes_per_block(), |s| s.charge()),
+        ram_rows,
         hicache_snapshot_slots: hicache_host.as_ref().map_or(0, |h| h.max_gdn_host_bufs),
         prefix_hicache_bytes_per_rank: hicache_host.as_ref().map_or(0, |h| h.budget_bytes),
         l2_state_slots: state_slab.as_ref().map_or(0, HostStateSlab::max_slots),

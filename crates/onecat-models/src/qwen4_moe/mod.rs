@@ -96,10 +96,10 @@ pub struct Qwen4MoeRank {
     // Drop `tiered_scratch` BEFORE `shared` so `write_behind_stream.sync()` always completes
     // before `TieredKvShared.host_layers` pinned buffers can be freed.
     pub(super) tiered_scratch: Option<TieredKvLaneScratch>,
+    striped_history: bool,
     shared: Arc<Qwen4Shared>,
     scratch: Qwen4Scratch,
     pub(super) accel: AccelerationProfile,
-
     pub(super) dcp: Option<DcpAttentionState>,
     pub(super) step_io: StepDeviceStaging,
     pub(super) lm_head: UnifiedLmHead,
@@ -770,6 +770,7 @@ impl Qwen4MoeRank {
         });
 
         Ok(Self {
+            striped_history: false,
             shared,
             scratch,
             tiered_scratch,

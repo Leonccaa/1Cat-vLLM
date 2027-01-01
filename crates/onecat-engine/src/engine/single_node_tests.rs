@@ -43,8 +43,9 @@ fn test_sched_cfg() -> SchedulerRebuildConfig {
         scheduler_policy: Default::default(),
     }
 }
-fn mock_wake_report(rank: usize) -> RankInitReport {
+pub(super) fn mock_wake_report(rank: usize) -> RankInitReport {
     RankInitReport {
+        ram_rows: 0,
         accel: None,
         rank,
         timings: LoadTimings::default(),

@@ -289,7 +289,7 @@ impl ContinuousScheduler {
         let block_table = pack_block_tables(&block_tables_tmp, max_blocks);
         let penalty_csr = self.build_penalty_csr_for_seqs(&seqs);
         self.make_state_room_ahead();
-        let hicache_evict_ops = self.kv_pool.take_evict_ops();
+        let hicache_evict_ops = self.take_hicache_evict_ops();
         let hicache_prefetch_ops = std::mem::take(&mut self.pending_hicache_prefetch);
         let (state_l2_demote_ops, state_l2_promote_ops) = self.take_state_l2_ops();
 
@@ -538,7 +538,7 @@ impl ContinuousScheduler {
         let num_seqs = seqs.len();
         let block_table = pack_block_tables(&block_tables_tmp, max_blocks);
         self.make_state_room_ahead();
-        let hicache_evict_ops = self.kv_pool.take_evict_ops();
+        let hicache_evict_ops = self.take_hicache_evict_ops();
         let hicache_prefetch_ops = std::mem::take(&mut self.pending_hicache_prefetch);
         let (state_l2_demote_ops, state_l2_promote_ops) = self.take_state_l2_ops();
         Some(ScheduledStep {
@@ -722,7 +722,7 @@ impl ContinuousScheduler {
         }
         let penalty_csr = self.build_penalty_csr_for_seqs(&seqs);
         self.make_state_room_ahead();
-        let hicache_evict_ops = self.kv_pool.take_evict_ops();
+        let hicache_evict_ops = self.take_hicache_evict_ops();
         let hicache_prefetch_ops = std::mem::take(&mut self.pending_hicache_prefetch);
         let (state_l2_demote_ops, state_l2_promote_ops) = self.take_state_l2_ops();
 
