@@ -1120,7 +1120,7 @@ impl Comm {
         self.local_p2p
     }
 
-    /// Routes this communicator's all-reduces through the copy engines; see
+    /// Controls PCIe copy engines for AllReduce and direct PCIe P2P AllGather/AllToAll. See
     /// `onecat_comm_set_copy_path`. Every rank of the group switches at the same point.
     pub fn set_copy_path(&self, enabled: bool) -> Result<()> {
         check(unsafe { ffi::onecat_comm_set_copy_path(self.raw, enabled) })

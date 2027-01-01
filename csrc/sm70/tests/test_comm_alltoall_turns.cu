@@ -98,11 +98,30 @@ bool lap_of(Rank& k, int r, int world, size_t words, int lap, uint32_t* bad) {
   REQUIRE_OK(onecat_stream_sync(k.stream));
   filler_kernel<<<k.sms * kFillerBlocksPerSm * 2, 256, 0, k.side>>>(
       static_cast<uint32_t>(lap * 97 + r), 1000000u);
-  REQUIRE_OK(onecat_comm_all_to_all(k.comm, k.send, k.recv, words * 2,
+  const bool direct =
+      onecat_comm_transport(k.comm) == ONECAT_COMM_TRANSPORT_PCIE_DIRECT_P2P;
+  // Exercise the copy path, a single rank needing staging, and the opt-out.
+  // Every rank must take the same route even when only one buffer aliases.
+  if (direct) REQUIRE_OK(onecat_comm_set_copy_path(k.comm, lap % 4 != 3));
+  auto* out = direct && lap % 4 == 2 && r == 0 ? k.send : k.recv;
+  REQUIRE_OK(onecat_comm_all_to_all(k.comm, k.send, out, words * 2,
                                     ONECAT_DTYPE_INT32, k.stream));
+  if (direct && out != k.send) {
+    // Peer reads must finish before this stream overwrites the source.
+    REQUIRE_CUDA(cudaMemsetAsync(k.send, 0xcc, world * words * 8, st));
+  }
   for (int p = 0; p < world; ++p) {
-    count_wrong_kernel<<<320, 256, 0, st>>>(k.recv + p * words, words,
+    count_wrong_kernel<<<320, 256, 0, st>>>(out + p * words, words,
                                             tag_of(lap, p, r), k.wrong + p);
+  }
+  if (direct) {
+    // Feed the diagonal directly into an in-place AllGather without a sync.
+    REQUIRE_OK(onecat_comm_all_gather(k.comm, out + r * words, out, words * 2,
+                                      ONECAT_DTYPE_INT32, k.stream));
+    for (int p = 0; p < world; ++p) {
+      count_wrong_kernel<<<320, 256, 0, st>>>(out + p * words, words,
+                                              tag_of(lap, p, p), k.wrong + p);
+    }
   }
   const auto end = std::chrono::steady_clock::now() + std::chrono::seconds(30);
   while (cudaStreamQuery(st) == cudaErrorNotReady) {
@@ -189,7 +208,7 @@ int main(int argc, char** argv) {
     std::printf("[SKIP] need >= 2 GPUs (found %d)\n", devices);
     return 77;
   }
-  for (int world : {2, 4}) {
+  for (int world : {2, 4, 8}) {
     if (world <= devices && !run_world(world, laps)) break;
   }
   std::printf(g_failures.load() == 0 ? "PASSED\n" : "FAILED\n");
