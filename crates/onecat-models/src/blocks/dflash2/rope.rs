@@ -86,7 +86,7 @@ pub struct StepRope {
 impl DFlash2Rope {
     /// The rows for positions below `max_position`: the `lent` table, or else the source of the
     /// rows of steps of up to `max_step_rows` positions.
-    pub(super) fn init(
+    pub(crate) fn init(
         sess: &Session,
         lent: Option<Arc<DeviceBuffer>>,
         max_position: usize,
@@ -120,7 +120,7 @@ impl DFlash2Rope {
 
     /// A buffer for the rows of steps of up to `rows` positions; empty where a lent table holds
     /// the rows of every position.
-    pub(super) fn alloc_step_rows(&self, sess: &Session, rows: usize) -> Result<DeviceBuffer> {
+    pub(crate) fn alloc_step_rows(&self, sess: &Session, rows: usize) -> Result<DeviceBuffer> {
         let bytes = match self {
             Self::Shared(_) => 0,
             Self::PerStep(source) => {
@@ -139,7 +139,7 @@ impl DFlash2Rope {
     /// What the kernels of a step over the `num` positions at `positions` read. Without a table
     /// their rows are computed into `rows` (from `alloc_step_rows`) on `stream`, ahead of the
     /// kernels that follow on it.
-    pub(super) fn fill_step(
+    pub(crate) fn fill_step(
         &self,
         positions: DevicePtr,
         num: i32,
