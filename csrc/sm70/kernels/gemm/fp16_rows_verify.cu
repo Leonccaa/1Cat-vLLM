@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: LicenseRef-MITNC-1.0
 // Copyright (c) 2025-2026 1CatAI and contributors
-// onecat_gemm_fp16_stack: FP16 weights that read the same input, in one launch,
-// for the 17 to 256 rows of a pass that checks drafts (SM70).
+// onecat_gemm_fp16_rows and onecat_gemm_fp16_stack for the 17 to 256 rows of a
+// pass that checks drafts (SM70).
 //
 // The vendor's library cuts the output into tiles of 64 x 64. At these sizes
 // that gives 80 to 96 blocks for 80 SMs, each with few loads on their way, and
@@ -17,7 +17,8 @@
 //     through the L1 cache, which all pairs of a block share.
 //   - A block has only as many warps as leave registers for all loads of a
 //     step (`max_warps`): with more, loads wait for multiplications.
-// Every block belongs to one of the weights.
+// Every block belongs to one part of the weight's rows: those with the same
+// matrix, input and output.
 //
 // STRICT HYGIENE: Zero Torch / Python / getenv. lmem == 0.
 
@@ -27,22 +28,21 @@
 
 #include "dense_tc_mma_sm70.cuh"
 #include "fp16_gemm_common.cuh"
-#include "fp8_gemm_common.cuh"
+#include "fp16_rows.cuh"
 #include "onecat/ops_gemm.h"
 #include "runtime/internal.hpp"
 
-namespace onecat::sm70 {
+namespace onecat::sm70::fp16_rows {
+
 namespace {
 
 using dense_tc::reduce_quad_pairs;
+using fp16_detail::m8_clamped_relu2;
 
 constexpr int kSms = 80;
-constexpr int kWindow = 64;  // columns a warp reads at a time
-constexpr int kLeastRows = 17;
-constexpr int kMostRows = 256;
 constexpr int kLeastGroups = 3;  // of 8 tokens in a tile
 constexpr int kMostGroups = 8;
-constexpr int kMostParts = 5;  // weights in a launch
+constexpr int kMostParts = 5;  // of the weight's rows in a launch
 
 struct Shape {
   int tiles;  // of tokens
@@ -51,17 +51,24 @@ struct Shape {
 };
 
 struct Part {
-  const half* w;  // [n, k]
-  half* c;        // [m, n]
-  int n;          // outputs
-  int block;      // its first one
-  int wide;       // the output can be stored 8 values at a time
+  const half* w;   // [n, k0]
+  const half* w1;  // [n, k1] beside it
+  const half* a;   // [m, lda]
+  void* c;         // [m, ldc]
+  int lda, ldc;
+  int n;
+  int block;    // its first one
+  float limit;  // of the activation, 0 without
+  int fp32;
+  int wide;  // the output can be stored 8 values at a time
 };
 
 struct Call {
   Part part[kMostParts];
-  const half* a;  // [m, k]
-  int m, k;
+  const half* a1;  // input of w1
+  int lda1;
+  int m;
+  int k0, k1;
   Shape shape;
 };
 
@@ -116,9 +123,9 @@ __device__ __forceinline__ void multiply(MmaAcc8 (&acc)[2][kGroups],
   }
 }
 
-template <int kGroups>
+template <int kGroups, bool kBeside>
 __global__ __launch_bounds__(max_warps(kGroups) * 32,
-                             1) void fp16_stack_kernel(const Call d) {
+                             1) void fp16_rows_verify_kernel(const Call d) {
   extern __shared__ float sums[];  // [part][token][weight row]
   Part at = d.part[0];
 #pragma unroll
@@ -130,14 +137,13 @@ __global__ __launch_bounds__(max_warps(kGroups) * 32,
   const int quad = (lane >> 2) & 3;  // which 16 of a window's columns
   const int row8 = (lane & 3) + ((lane >> 4) & 1) * 4;
   const int pair = warp % pairs, part = warp / pairs;
-  const int rows = pairs * 16;
-  const int out0 = (blockIdx.x - at.block) * rows;
+  const int rows = pairs * 16, row0 = (blockIdx.x - at.block) * rows;
   const int first = blockIdx.y * d.m / d.shape.tiles;
   const int tokens = (blockIdx.y + 1) * d.m / d.shape.tiles - first;
 
   // Rows past the last one repeat it and are not stored: of the weight, and of
   // the last group of tokens.
-  const int top = out0 + pair * 16;
+  const int top = row0 + pair * 16;
   const int row_a = min(top + row8, at.n - 1);
   const int row_b = min(top + 8 + row8, at.n - 1);
   constexpr int kLast = (kGroups - 1) * 8;
@@ -150,12 +156,25 @@ __global__ __launch_bounds__(max_warps(kGroups) * 32,
     acc[0][g].zero();
     acc[1][g].zero();
   }
+  const int lines0 = d.k0 / kWindow;
   if (top < at.n) {
     const int skip = part * kWindow + quad * 16;
-    multiply(acc, at.w + static_cast<size_t>(row_a) * d.k + skip,
-             (row_b - row_a) * d.k,
-             d.a + static_cast<size_t>(first + row8) * d.k + skip, 8 * d.k,
-             last * d.k, step, ceil_div(d.k / kWindow - part, parts));
+    multiply(acc, at.w + static_cast<size_t>(row_a) * d.k0 + skip,
+             (row_b - row_a) * d.k0,
+             at.a + static_cast<size_t>(first + row8) * at.lda + skip,
+             8 * at.lda, last * at.lda, step, ceil_div(lines0 - part, parts));
+    if constexpr (kBeside) {
+      // The windows of the matrix beside go on where the first one's end.
+      const int begin = lines0 <= part
+                            ? part - lines0
+                            : (parts - (lines0 - part) % parts) % parts;
+      const int on = begin * kWindow + quad * 16;
+      multiply(acc, at.w1 + static_cast<size_t>(row_a) * d.k1 + on,
+               (row_b - row_a) * d.k1,
+               d.a1 + static_cast<size_t>(first + row8) * d.lda1 + on,
+               8 * d.lda1, last * d.lda1, step,
+               ceil_div(d.k1 / kWindow - begin, parts));
+    }
   }
 
   const int r = 4 * ((lane >> 4) & 1) + (lane & 1);
@@ -184,7 +203,7 @@ __global__ __launch_bounds__(max_warps(kGroups) * 32,
     const int eights = rows >> 3;
     for (int e = threadIdx.x; e < tokens * eights; e += blockDim.x) {
       const int t = e / eights, col = (e - t * eights) * 8;
-      if (out0 + col >= at.n) continue;
+      if (row0 + col >= at.n) continue;
       float4 lo = make_float4(0.0f, 0.0f, 0.0f, 0.0f), hi = lo;
       for (int q = 0; q < parts; ++q) {
         const auto* s = reinterpret_cast<const float4*>(
@@ -196,30 +215,49 @@ __global__ __launch_bounds__(max_warps(kGroups) * 32,
       const half2 o[4] = {
           __floats2half2_rn(lo.x, lo.y), __floats2half2_rn(lo.z, lo.w),
           __floats2half2_rn(hi.x, hi.y), __floats2half2_rn(hi.z, hi.w)};
-      half* to = at.c + static_cast<size_t>(first + t) * at.n + out0 + col;
+      half* to = static_cast<half*>(at.c) +
+                 static_cast<size_t>(first + t) * at.ldc + row0 + col;
       *reinterpret_cast<uint4*>(to) = *reinterpret_cast<const uint4*>(o);
     }
     return;
   }
   for (int e = threadIdx.x; e < tokens * rows; e += blockDim.x) {
     const int t = e / rows, col = e - t * rows;
-    if (out0 + col >= at.n) continue;
+    if (row0 + col >= at.n) continue;
     float value = 0.0f;
     for (int q = 0; q < parts; ++q) {
       value += sums[(q * kGroups * 8 + t) * rows + col];
     }
-    at.c[static_cast<size_t>(first + t) * at.n + out0 + col] =
-        __float2half_rn(value);
+    const size_t to = static_cast<size_t>(first + t) * at.ldc + row0 + col;
+    if (at.fp32) {
+      static_cast<float*>(at.c)[to] = value;
+    } else {
+      if (at.limit != 0.0f) value = m8_clamped_relu2(value, at.limit);
+      static_cast<half*>(at.c)[to] = __float2half_rn(value);
+    }
+  }
+}
+
+template <int kGroups>
+void launch(const Call& d, int blocks, bool beside, cudaStream_t stream) {
+  const Shape& s = d.shape;
+  const dim3 grid(blocks, s.tiles);
+  const int warps = s.pairs * s.parts;
+  const size_t bytes = sizeof(float) * warps * kGroups * 8 * 16;
+  if (beside) {
+    fp16_rows_verify_kernel<kGroups, true>
+        <<<grid, warps * 32, bytes, stream>>>(d);
+  } else {
+    fp16_rows_verify_kernel<kGroups, false>
+        <<<grid, warps * 32, bytes, stream>>>(d);
   }
 }
 
 int groups_of(int m, int tiles) { return ceil_div(ceil_div(m, tiles), 8); }
 
-int blocks_of(const Part& p, int pairs) { return ceil_div(p.n, pairs * 16); }
-
 int blocks_of(const Part* part, int count, int pairs) {
   int blocks = 0;
-  for (int i = 0; i < count; ++i) blocks += blocks_of(part[i], pairs);
+  for (int i = 0; i < count; ++i) blocks += ceil_div(part[i].n, pairs * 16);
   return blocks;
 }
 
@@ -237,6 +275,8 @@ float block_time(int m, int windows, const Shape& s) {
 }
 
 Shape pick(const Part* part, int count, int m, int windows) {
+  // An output head takes many waves: small blocks, of which two fit an SM.
+  if (blocks_of(part, count, 1) >= 1024) return {ceil_div(m, 64), 2, 4};
   Shape best{};
   float least = 0.0f;
   for (int tiles = 1; tiles <= 8; ++tiles) {
@@ -266,27 +306,102 @@ bool possible(const Shape& s, int m) {
          s.pairs * s.parts <= max_warps(groups);
 }
 
-template <int kGroups>
-void launch(const Call& d, int blocks, cudaStream_t stream) {
-  const Shape& s = d.shape;
-  const dim3 grid(blocks, s.tiles);
-  const int warps = s.pairs * s.parts;
-  const size_t bytes = sizeof(float) * warps * kGroups * 8 * 16;
-  fp16_stack_kernel<kGroups><<<grid, warps * 32, bytes, stream>>>(d);
+OnecatStatus launch_parts(Call& d, int count, int shape, cudaStream_t stream) {
+  const int windows = (d.k0 + d.k1) / kWindow;
+  d.shape = {shape / 10000, shape / 100 % 100, shape % 100};
+  if (shape < 0 || !possible(d.shape, d.m)) {
+    d.shape = pick(d.part, count, d.m, windows);
+  }
+  int blocks = 0;
+  for (int i = 0; i < kMostParts; ++i) {
+    d.part[i].block = i < count ? blocks : INT_MAX;
+    if (i < count) blocks += ceil_div(d.part[i].n, d.shape.pairs * 16);
+  }
+  const bool beside = d.k1 > 0;
+  switch (groups_of(d.m, d.shape.tiles)) {
+    case 3:
+      launch<3>(d, blocks, beside, stream);
+      break;
+    case 4:
+      launch<4>(d, blocks, beside, stream);
+      break;
+    case 5:
+      launch<5>(d, blocks, beside, stream);
+      break;
+    case 6:
+      launch<6>(d, blocks, beside, stream);
+      break;
+    case 7:
+      launch<7>(d, blocks, beside, stream);
+      break;
+    default:
+      launch<8>(d, blocks, beside, stream);
+  }
+  return check_kernel_launch("fp16_rows_verify_kernel");
 }
 
 }  // namespace
-}  // namespace onecat::sm70
+
+OnecatStatus launch_verify(const RowsPod& d, const fp8_detail::SplitOutPod& out,
+                           int shape, cudaStream_t stream) {
+  half* const outs[5] = {out.o0, out.o1, out.o2, out.o3, out.o4};
+  const int ends[5] = {out.e0, out.e1, out.e2, out.e3, out.e4};
+  const int widths[5] = {out.n0, out.n1, out.n2, out.n3, out.n4};
+  const bool beside = d.w1 != nullptr;
+  Call call{};
+  call.a1 = beside ? d.a1 : nullptr;
+  call.lda1 = d.lda1;
+  call.m = d.m;
+  call.k0 = d.k0;
+  call.k1 = d.k - d.k0;
+
+  int count = 0;
+  for (int row = 0, w = 0, o = 0; row < d.n;) {
+    while (row >= d.end[w]) ++w;
+    while (row >= ends[o]) ++o;
+    const bool late = row >= d.split_a;
+    int end = std::min(d.end[w], ends[o]);
+    if (!late) end = std::min(end, d.split_a);
+    const size_t in_matrix = row - (w > 0 ? d.end[w - 1] : 0);
+    const int in_output = row - (o > 0 ? ends[o - 1] : 0);
+
+    Part& p = call.part[count++];
+    p.w = d.w[w] + in_matrix * d.k0;
+    p.w1 = beside ? d.w1 + in_matrix * call.k1 : nullptr;
+    const bool second = late && !beside && d.a1 != nullptr;
+    p.a = second ? d.a1 : d.a;
+    p.lda = second ? d.lda1 : d.lda;
+    p.fp32 = d.out_fp32 >> o & 1;
+    p.c =
+        p.fp32
+            ? static_cast<void*>(reinterpret_cast<float*>(outs[o]) + in_output)
+            : outs[o] + in_output;
+    p.ldc = widths[o];
+    p.n = end - row;
+    p.limit = late ? d.clamp : 0.0f;
+    p.wide = p.fp32 == 0 && p.limit == 0.0f && p.n % 8 == 0 && p.ldc % 8 == 0 &&
+             reinterpret_cast<uintptr_t>(p.c) % 16 == 0;
+    row = end;
+    if (count == kMostParts || row == d.n) {
+      const OnecatStatus status = launch_parts(call, count, shape, stream);
+      if (status != ONECAT_OK) return status;
+      count = 0;
+    }
+  }
+  return ONECAT_OK;
+}
+
+}  // namespace onecat::sm70::fp16_rows
 
 extern "C" OnecatStatus onecat_gemm_fp16_stack(
     const OnecatGemmFp16StackDesc* desc, OnecatStream stream) {
-  using namespace onecat::sm70;
+  using namespace onecat::sm70::fp16_rows;
   if (desc == nullptr || desc->a == nullptr) {
     onecat::detail::set_last_error("onecat_gemm_fp16_stack: null input");
     return ONECAT_ERR_INVALID_ARG;
   }
   const int count = desc->num_weights, m = desc->m, k = desc->k;
-  if (count < 1 || count > kMostParts || m < kLeastRows || m > kMostRows ||
+  if (count < 1 || count > kMostParts || m <= kDecodeRows || m > kVerifyRows ||
       k < kWindow || k % kWindow != 0) {
     onecat::detail::set_last_error(
         "onecat_gemm_fp16_stack: takes 1 to 5 weights, 17 to 256 rows and "
@@ -299,15 +414,16 @@ extern "C" OnecatStatus onecat_gemm_fp16_stack(
     return onecat::detail::check_cuda(guard.err, "onecat_gemm_fp16_stack");
   }
   Call d{};
-  d.a = static_cast<const half*>(desc->a);
   d.m = m;
-  d.k = k;
+  d.k0 = k;
   uintptr_t inputs = reinterpret_cast<uintptr_t>(desc->a);
   for (int i = 0; i < count; ++i) {
     Part& p = d.part[i];
     p.w = static_cast<const half*>(desc->weights[i]);
-    p.c = static_cast<half*>(desc->outputs[i]);
-    p.n = desc->weight_rows[i];
+    p.a = static_cast<const half*>(desc->a);
+    p.lda = k;
+    p.c = desc->outputs[i];
+    p.n = p.ldc = desc->weight_rows[i];
     if (p.w == nullptr || p.c == nullptr || p.n < 1) {
       onecat::detail::set_last_error(
           "onecat_gemm_fp16_stack: a weight without rows, data or an output");
@@ -322,36 +438,6 @@ extern "C" OnecatStatus onecat_gemm_fp16_stack(
         "bytes");
     return ONECAT_ERR_INVALID_ARG;
   }
-  const int shape = desc->shape;
-  d.shape = {shape / 10000, shape / 100 % 100, shape % 100};
-  if (shape < 0 || !possible(d.shape, m)) {
-    d.shape = pick(d.part, count, m, k / kWindow);
-  }
-  int blocks = 0;
-  for (int i = 0; i < kMostParts; ++i) {
-    d.part[i].block = i < count ? blocks : INT_MAX;
-    if (i < count) blocks += blocks_of(d.part[i], d.shape.pairs);
-  }
-  const cudaStream_t cs = onecat::detail::unwrap_stream(stream);
-  switch (groups_of(m, d.shape.tiles)) {
-    case 3:
-      launch<3>(d, blocks, cs);
-      break;
-    case 4:
-      launch<4>(d, blocks, cs);
-      break;
-    case 5:
-      launch<5>(d, blocks, cs);
-      break;
-    case 6:
-      launch<6>(d, blocks, cs);
-      break;
-    case 7:
-      launch<7>(d, blocks, cs);
-      break;
-    default:
-      launch<8>(d, blocks, cs);
-  }
-  return onecat::detail::check_cuda(cudaGetLastError(),
-                                    "onecat_gemm_fp16_stack");
+  return launch_parts(d, count, desc->shape,
+                      onecat::detail::unwrap_stream(stream));
 }

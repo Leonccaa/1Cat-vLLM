@@ -11,6 +11,7 @@ use onecat_weights::WeightArena;
 
 use onecat_plan::ModelConfig;
 
+use super::decode_rows::DECODE_ROWS_MAX_TOKENS;
 use crate::blocks::{
     HybridGdnPool, LmHeadWeight, ModelContext, SampledDraft, SpecGpuTimer, StepDeviceStaging,
     UnifiedLmHead, VocabParallelEmbed,
@@ -637,6 +638,8 @@ pub(super) struct Mistral5ExecView<'a> {
     pub(super) d_gdn_state_slots: &'a DeviceBuffer,
     pub(super) d_embed_local_ids: Option<&'a DeviceBuffer>,
     pub(super) allow_fused_1stage_ar: bool,
+    /// Most tokens whose FP16 GEMMs take `blocks::decode_rows` in this pass.
+    pub(super) rows_max: i32,
 }
 
 /// All rank-local runtime buffers, state pools, KV caches, and optional MTP3 state for Mistral 5.
@@ -693,6 +696,7 @@ impl Mistral5Rank {
             d_gdn_state_slots: &self.d_gdn_state_slots,
             d_embed_local_ids: None,
             allow_fused_1stage_ar: true,
+            rows_max: DECODE_ROWS_MAX_TOKENS,
         }
     }
 }

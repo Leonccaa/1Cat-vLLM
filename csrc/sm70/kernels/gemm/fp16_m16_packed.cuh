@@ -11,16 +11,6 @@
 
 namespace onecat::sm70::fp16_detail {
 
-static __device__ __forceinline__ float m8_clamped_relu2(float x, float lim) {
-  const float xf = __half2float(__float2half_rn(x));
-  if (isnan(xf)) return xf;
-  if (xf <= 0.0f) return 0.0f;
-  const float c = (lim > 0.0f) ? (lim * tanhf(xf / lim)) : xf;
-  if (isnan(c)) return c;
-  const float r = fmaxf(0.0f, __half2float(__float2half_rn(c)));
-  return r * r;
-}
-
 template <int Warps, int Tile, bool kSplitOut, bool kExtraEpi>
 __global__ __launch_bounds__(Warps * 32,
                              (Warps == 16) ? 1 : ((Warps == 4) ? 4 : 2))

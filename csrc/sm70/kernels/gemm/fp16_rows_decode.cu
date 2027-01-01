@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: LicenseRef-MITNC-1.0
 // Copyright (c) 2025-2026 1CatAI and contributors
-// Exact FP16 decode GEMM (1 <= M <= 32) that reads the weights where prefill keeps them, row-major,
+// Exact FP16 decode GEMM (1 <= M <= 16; fp16_rows_verify.cu takes more) that reads the weights where prefill keeps them, row-major,
 // so a model needs no packed second copy of them. A block computes 8 weight rows; its warps share the
 // columns, and each reads whole 128-byte lines (64 columns of 8 rows), which are whole HBM2 bursts.
 // The weight is the MMA operand A; partial sums over K are FP32.
@@ -15,8 +15,7 @@
 
 #include "dense_tc_mma_sm70.cuh"
 #include "fp16_gemm_common.cuh"
-#include "fp16_m16_packed.cuh"
-#include "fp8_gemm_common.cuh"
+#include "fp16_rows.cuh"
 #include "onecat/ops.h"
 #include "runtime/internal.hpp"
 
@@ -26,29 +25,16 @@ using onecat::sm70::MmaAcc8;
 using onecat::sm70::dense_tc::mma_chunk_fp16;
 using onecat::sm70::dense_tc::reduce_quad_pairs;
 using onecat::sm70::fp16_detail::m8_clamped_relu2;
+using onecat::sm70::fp16_rows::kWindow;
+using onecat::sm70::fp16_rows::RowsPod;
 using onecat::sm70::fp8_detail::SplitOutPod;
-
-struct RowsPod {
-  const half* w[3];
-  int end[3];            // first row after each matrix
-  const half* w1;        // beside w[0]
-  const half* a;
-  const half* a1;        // K-concat: input of w1; else input of the rows from `split_a` on
-  int lda, lda1;
-  int split_a;
-  int m, n, k, k0;
-  int interleave;
-  float clamp;           // applied to the rows from `split_a` on
-  int out_fp32;          // bit i: output i is FP32
-};
 
 __device__ __forceinline__ void load_line(uint4& lo, uint4& hi, const half* p) {
   lo = __ldg(reinterpret_cast<const uint4*>(p));
   hi = __ldg(reinterpret_cast<const uint4*>(p) + 1);
 }
 
-constexpr int kRows = 8;     // weight rows of a block
-constexpr int kWindow = 64;  // columns a warp reads at a time
+constexpr int kRows = 8;  // weight rows of a block
 
 template <int Warps, int Groups, bool kConcat>
 __global__ __launch_bounds__(Warps * 32, Warps == 4 ? 4 : 2) void fp16_rows_decode_kernel(
@@ -177,10 +163,8 @@ void launch(const RowsPod& d, const SplitOutPod& out, cudaStream_t stream) {
   const unsigned int blocks = static_cast<unsigned int>((d.n + kRows - 1) / kRows);
   if (d.m <= 8) {
     fp16_rows_decode_kernel<Warps, 1, kConcat><<<blocks, Warps * 32, 0, stream>>>(d, out);
-  } else if (d.m <= 16) {
-    fp16_rows_decode_kernel<Warps, 2, kConcat><<<blocks, Warps * 32, 0, stream>>>(d, out);
   } else {
-    fp16_rows_decode_kernel<Warps, 4, kConcat><<<blocks, Warps * 32, 0, stream>>>(d, out);
+    fp16_rows_decode_kernel<Warps, 2, kConcat><<<blocks, Warps * 32, 0, stream>>>(d, out);
   }
 }
 
@@ -189,7 +173,7 @@ constexpr int kInterleaved = 1, kEightWarps = 2;
 // The fastest shape by measurement on V100-SXM2 at 1530 MHz: four warps where one wave
 // of blocks or little more covers the rows, eight where there are few rows or several waves.
 int pick_shape(int m, int n, int k) {
-  if (n >= 16384) return m <= 16 ? (kEightWarps | kInterleaved) : kInterleaved;
+  if (n >= 16384) return kEightWarps | kInterleaved;
   if (n <= 1024) return kEightWarps;
   if (m <= 8) return 0;
   if (k > 4096) return kInterleaved;
@@ -209,7 +193,9 @@ extern "C" OnecatStatus onecat_gemm_fp16_rows(const OnecatGemmFp16RowsDesc* desc
   if (desc == nullptr) return bad("null desc");
   const int m = desc->m, k = desc->k;
   if (m == 0) return ONECAT_OK;
-  if (m < 0 || m > 32 || k <= 0 || k % kWindow != 0) return bad("1 <= m <= 32 and k a multiple of 64 needed");
+  if (m < 0 || m > onecat::sm70::fp16_rows::kVerifyRows || k <= 0 || k % kWindow != 0) {
+    return bad("1 <= m <= 256 and k a multiple of 64 needed");
+  }
   if (desc->a == nullptr || !aligned(desc->a, 16) || !aligned(desc->a1, 16)) return bad("input");
   RowsPod d{};
   for (int i = 0; i < 3; ++i) {
@@ -268,6 +254,9 @@ extern "C" OnecatStatus onecat_gemm_fp16_rows(const OnecatGemmFp16RowsDesc* desc
   onecat::detail::ScopedDevice guard(onecat::detail::unwrap_stream_device(stream));
   if (guard.err != cudaSuccess) return onecat::detail::check_cuda(guard.err, "onecat_gemm_fp16_rows");
   const cudaStream_t cs = onecat::detail::unwrap_stream(stream);
+  if (m > onecat::sm70::fp16_rows::kDecodeRows) {
+    return onecat::sm70::fp16_rows::launch_verify(d, out, desc->shape, cs);
+  }
   const int shape = desc->shape >= 0 ? desc->shape : pick_shape(m, d.n, k);
   d.interleave = shape & kInterleaved;
   if ((shape & kEightWarps) != 0) {

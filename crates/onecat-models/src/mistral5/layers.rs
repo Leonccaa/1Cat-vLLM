@@ -501,7 +501,7 @@ impl Mistral5ExecView<'_> {
         let fused_stride = ((qkv_gate_dim + db_dim) as usize).next_multiple_of(32) as i32;
         let norm1 = DevicePtr::from_buf(&sc.d_norm1);
 
-        if decode_rows_fit(num_tokens, h) {
+        if decode_rows_fit(num_tokens, h, self.rows_max) {
             forward_decode_rows(
                 norm1,
                 gdp.wqkv_gate.as_ptr(),
@@ -586,6 +586,7 @@ impl Mistral5ExecView<'_> {
             DevicePtr::from_buf(&sc.d_gdp_out),
             DeviceMutPtr::from_buf(&sc.d_update),
             num_tokens,
+            self.rows_max,
             None,
             stream,
         )? {
@@ -629,6 +630,7 @@ impl Mistral5ExecView<'_> {
             DevicePtr::from_buf(&sc.d_norm1),
             DeviceMutPtr::from_buf(&sc.d_ffn_inter),
             num_tokens,
+            self.rows_max,
             Some(sh.moe_clamp_limit),
             stream,
         )? {
@@ -654,6 +656,7 @@ impl Mistral5ExecView<'_> {
             DevicePtr::from_buf(&sc.d_ffn_inter),
             DeviceMutPtr::from_buf(&sc.d_update),
             num_tokens,
+            self.rows_max,
             None,
             stream,
         )? {

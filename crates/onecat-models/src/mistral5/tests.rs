@@ -15,7 +15,9 @@ use super::buffers::{
     compute_idx_score_stride, dcp_virtual_to_phys_block, dsa_kv_per_block_bytes,
     resolve_dsa_kv_codec,
 };
-use super::decode_rows::{DECODE_ROWS_MAX_TOKENS, decode_rows_shape, decode_rows_stack};
+use super::decode_rows::{
+    DECODE_ROWS_MAX_TOKENS, VERIFY_ROWS_MAX_TOKENS, decode_rows_shape, decode_rows_stack,
+};
 use super::dsa::resolve_idx_active_stride_and_chunk;
 use super::moe::{can_fuse_route_sum_ar, can_fuse_router_plan, moe_normed_scratch_bytes};
 use super::mtp::{FinishedPrompt, finished_prompts};
@@ -397,13 +399,15 @@ fn qpn8_qpn4_bytes_match_lm_head_quant_layout() {
 fn decode_gemm_takes_every_mistral5_tp4_weight_in_place() {
     // Columns: hidden (GDP/DSA/MoE inputs, FFN, LM head), eh_proj, and the row-sharded outputs.
     for k in [3072, 6144, 384, 1024, 192] {
-        for m in 1..=DECODE_ROWS_MAX_TOKENS {
-            assert!(decode_rows_shape(m, k), "m={m} k={k}");
+        for max_rows in [DECODE_ROWS_MAX_TOKENS, VERIFY_ROWS_MAX_TOKENS] {
+            for m in 1..=max_rows {
+                assert!(decode_rows_shape(m, k, max_rows), "m={m} k={k}");
+            }
+            assert!(!decode_rows_shape(0, k, max_rows));
+            assert!(!decode_rows_shape(max_rows + 1, k, max_rows));
         }
-        assert!(!decode_rows_shape(0, k));
-        assert!(!decode_rows_shape(DECODE_ROWS_MAX_TOKENS + 1, k));
     }
-    assert!(!decode_rows_shape(4, 96));
+    assert!(!decode_rows_shape(4, 96, DECODE_ROWS_MAX_TOKENS));
     // Rows above another matrix: DSA [wq; wk; wv], MoE down_proj and router.
     for rows in [1536, 768, 512] {
         assert!(decode_rows_stack(rows));

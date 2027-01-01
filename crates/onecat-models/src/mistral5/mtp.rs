@@ -20,7 +20,7 @@ use onecat_ops::{
 use crate::blocks::StepDeviceStaging;
 use crate::{GraphCaptureDims, StepInput};
 
-use super::decode_rows::try_decode_rows;
+use super::decode_rows::{VERIFY_ROWS_MAX_TOKENS, try_decode_rows};
 use super::dsa::DsaLayerArgs;
 use super::layers::rms_norm_fp16;
 use super::types::{
@@ -165,6 +165,7 @@ impl Mistral5ExecView<'_> {
             DevicePtr::from_buf(d_eh_cat),
             DeviceMutPtr::from_buf(d_x),
             num_tokens,
+            self.rows_max,
             None,
             stream,
         )? {
@@ -496,8 +497,11 @@ impl Mistral5Rank {
             max_blocks_per_seq,
         };
         let out_ss = Some(DevicePtr::from_buf(&self.d_verify_out_gdn_slots));
-        self.exec_view()
-            .forward_backbone(sess, comm, dims, out_ss, None, None, stream)?;
+        let view = Mistral5ExecView {
+            rows_max: VERIFY_ROWS_MAX_TOKENS,
+            ..self.exec_view()
+        };
+        view.forward_backbone(sess, comm, dims, out_ss, None, None, stream)?;
         ops_mem::memcpy_d2d_async(
             DeviceMutPtr::from_buf(&self.mtp_ref()?.d_verify_hidden),
             DevicePtr::from_buf(&self.scratch.d_hidden),

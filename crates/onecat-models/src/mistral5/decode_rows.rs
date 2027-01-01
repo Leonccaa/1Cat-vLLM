@@ -9,23 +9,26 @@ use onecat_ops::{DeviceMutPtr, DevicePtr, OnecatGemmFp16RowsDesc, OnecatStream};
 
 use crate::LinearWeight;
 
-/// Largest token batch of the decode kernel (`C = 1..=8` with MTP3). Above it the SMEM-tiled
-/// HMMA884 GEMM is faster.
+/// Most tokens of any pass whose FP16 products take the row kernel. A longer prompt chunk takes the
+/// library's GEMM, whose bits do not depend on where the prompt was cut.
 pub(super) const DECODE_ROWS_MAX_TOKENS: i32 = 32;
+/// The same for a pass that checks drafts: none of its rows is prompt.
+pub(super) const VERIFY_ROWS_MAX_TOKENS: i32 = 128;
 /// Weight rows are computed eight at a time: a cut between two matrices has to fall on this.
 const ROW_GROUP: i32 = 8;
 
-/// The shapes the decode kernel takes: `num_tokens` rows times a `[n, k]` weight.
+/// The shapes the row kernel takes: `num_tokens` rows times a `[n, k]` weight, in a pass that gives
+/// it up to `max_rows`.
 #[inline]
-pub(super) fn decode_rows_shape(num_tokens: i32, k: i32) -> bool {
-    (1..=DECODE_ROWS_MAX_TOKENS).contains(&num_tokens) && k > 0 && k % 64 == 0
+pub(super) fn decode_rows_shape(num_tokens: i32, k: i32, max_rows: i32) -> bool {
+    (1..=max_rows).contains(&num_tokens) && k > 0 && k % 64 == 0
 }
 
 /// Whether a step can take the decode kernel. A backend without it runs the GEMMs of longer steps,
 /// which read the same weights.
 #[inline]
-pub(super) fn decode_rows_fit(num_tokens: i32, k: i32) -> bool {
-    decode_rows_shape(num_tokens, k) && ops_linear::has_gemm_fp16_rows()
+pub(super) fn decode_rows_fit(num_tokens: i32, k: i32, max_rows: i32) -> bool {
+    decode_rows_shape(num_tokens, k, max_rows) && ops_linear::has_gemm_fp16_rows()
 }
 
 /// Whether `rows` rows can stand above another matrix in one launch.
@@ -65,18 +68,20 @@ pub(super) fn forward_decode_rows(
 
 /// The same for a [`LinearWeight`], with Clamped-ReLU^2 when `relu2` holds its limit. Returns
 /// `false`, having done nothing, for a weight or a batch the kernel does not take.
+#[allow(clippy::too_many_arguments)]
 pub(super) fn try_decode_rows(
     w: &LinearWeight,
     a: DevicePtr,
     out: DeviceMutPtr,
     m: i32,
+    max_rows: i32,
     relu2: Option<f32>,
     stream: OnecatStream,
 ) -> Result<bool> {
     let LinearWeight::Fp16 { weight, n, k } = *w else {
         return Ok(false);
     };
-    if !decode_rows_fit(m, k) || weight.is_null() {
+    if !decode_rows_fit(m, k, max_rows) || weight.is_null() {
         return Ok(false);
     }
     let mut desc = OnecatGemmFp16RowsDesc {
@@ -157,6 +162,7 @@ pub(super) fn try_decode_rows_sum(
     a1_row_stride: i32,
     out: DeviceMutPtr,
     m: i32,
+    max_rows: i32,
     stream: OnecatStream,
 ) -> Result<bool> {
     let (
@@ -174,7 +180,7 @@ pub(super) fn try_decode_rows_sum(
     else {
         return Ok(false);
     };
-    if n != n1 || !decode_rows_fit(m, k0) || !decode_rows_fit(m, k1) {
+    if n != n1 || !decode_rows_fit(m, k0, max_rows) || !decode_rows_fit(m, k1, max_rows) {
         return Ok(false);
     }
     let mut desc = OnecatGemmFp16RowsDesc {

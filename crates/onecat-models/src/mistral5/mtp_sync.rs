@@ -17,7 +17,7 @@ use crate::{
     MtpRoundInput, MtpSyncInput, spec_graph_key,
 };
 
-use super::decode_rows::{decode_rows_fit, forward_decode_rows};
+use super::decode_rows::{VERIFY_ROWS_MAX_TOKENS, decode_rows_fit, forward_decode_rows};
 use super::mtp::{MtpCtrlPtrs, MtpStepArgs, MtpStepScratch};
 use super::types::{Mistral5MtpState, Mistral5Rank};
 
@@ -309,7 +309,7 @@ impl Mistral5Rank {
         if round.materialize_logits {
             let rows = actual_verify as i32;
             let hidden = self.shared.ctx.hidden_size;
-            if decode_rows_fit(rows, hidden)
+            if decode_rows_fit(rows, hidden, VERIFY_ROWS_MAX_TOKENS)
                 && (self.lm_head.is_sharded() || self.shared.ctx.rank == 0)
                 && let Some(head) = self.shared.weights.lm_head_weight.as_fp16_ptr()
             {

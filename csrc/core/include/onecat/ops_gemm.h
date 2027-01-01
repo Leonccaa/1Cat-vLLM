@@ -338,7 +338,8 @@ typedef struct OnecatGemmFp16StackDesc {
 OnecatStatus onecat_gemm_fp16_stack(const OnecatGemmFp16StackDesc* desc,
                                     OnecatStream stream);
 
-// Exact FP16 decode GEMM (1 <= m <= 32) over row-major weights, as prefill reads them: no packed copy.
+// Exact FP16 GEMM for the few rows (1 <= m <= 256) of a decode step or of a pass that checks drafts, over
+// row-major weights as prefill reads them: no packed copy. The order of the sums over K depends on m.
 typedef struct OnecatGemmFp16RowsDesc {
   const void* a;           // [m, k] (or [m, k0] with weight1)
   const void* a1;          // Optional 2nd input: of weight1, else of the rows from split_a on
@@ -355,7 +356,8 @@ typedef struct OnecatGemmFp16RowsDesc {
   int32_t a_row_stride;    // FP16 elements between rows of a (0 = contiguous)
   int32_t a1_row_stride;
   int32_t out_fp32;        // Bit i: output i is FP32
-  int32_t shape;           // -1: the fastest one; benchmarks: bit 0 warps interleaved, bit 1 eight warps instead of four
+  int32_t shape;           // -1: the fastest one; benchmarks: bit 0 warps interleaved, bit 1 eight warps instead of four;
+                           // above 16 rows tiles of tokens * 10000 + pairs of row groups * 100 + warps a pair
   float clamp_limit;       // >0: Clamped-ReLU^2; <0: ReLU^2; 0: linear
 } OnecatGemmFp16RowsDesc;
 

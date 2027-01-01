@@ -13,6 +13,7 @@ use onecat_ops::{
 };
 use onecat_plan::AccelerationProfile;
 
+use super::decode_rows::DECODE_ROWS_MAX_TOKENS;
 use crate::blocks::{ForwardOutcome, PoolingStrategy, SpecGpuTiming, StepCancelContext};
 use crate::{
     GraphCaptureDims, ModelRunner, MtpRoundInput, MtpSyncInput, PrefillLaneRunner, StepInput,
@@ -93,6 +94,7 @@ impl ModelRunner for Mistral5Rank {
             d_gdn_state_slots: &self.d_gdn_state_slots,
             d_embed_local_ids: None,
             allow_fused_1stage_ar: true,
+            rows_max: DECODE_ROWS_MAX_TOKENS,
         };
         let completed = ev.forward_backbone(
             sess,
