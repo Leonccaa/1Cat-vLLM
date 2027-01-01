@@ -23,6 +23,7 @@
 #include "kernels/common/sm75_mma.cuh"
 #include "kernels/gemm/nvfp4_common.cuh"
 #include "kernels/moe/moe_gated_act_sm75.cuh"
+#include "kernels/moe/moe_fp4_scales_sm75.cuh"
 
 #include <cuda_fp16.h>
 
@@ -119,11 +120,67 @@ __device__ __forceinline__ half2 fp8_pair_to_half2_pow7(uint32_t pair) {
                  *reinterpret_cast<const half2*>(&kPow15));
 }
 
-// Codes and scale one lane loads for a group: 16 k of one weight column.
-struct Raw {
-  uint2 q;
-  uint32_t scale;
+// The scales of a lane's column for one stage, from the FP8 raster or from the
+// six-bit planes (moe_fp4_scales_sm75.cuh). `load` runs a stage ahead and does
+// no arithmetic on what it loads; `bytes` gives the FP8 bytes, byte j for group
+// j of the stage. Stages come in ascending order.
+struct RasterStageScales {
+  struct Token {
+    uint32_t group[kStageGroups];
+  };
+  Fp8ScaleSrc src;  // at the first group of the stage `load` reads
+
+  __device__ static RasterStageScales open(const uint8_t* scales, size_t tile,
+                                           int groups, int lane) {
+    return {Fp8ScaleSrc::open(scales, tile, groups, lane)};
+  }
+  __device__ void load(Token& token, int j) const {
+    token.group[j] = src.load(j);
+  }
+  __device__ void next_stage(int) { src.bytes += kStageGroups * 32; }
+  __device__ uint32_t bytes(const Token& token, int) {
+    return token.group[0] | (token.group[1] << 8) | (token.group[2] << 16) |
+           (token.group[3] << 24);
+  }
 };
+
+// A stage is one quad of groups: one plane word. The fourth quad of a chunk is
+// gathered from the spare bits of the three words before and takes no load.
+struct S6StageScales {
+  struct Token {
+    uint32_t word;
+  };
+  const uint32_t* word;  // of the stage `load` reads; a fourth stage reads the
+                         // third word again rather than branch
+  uint32_t bases;        // the row base in every byte
+  // Bits 6..7 of every byte: the spare bits of the last word; below them, two
+  // bits further down each, those of the words before.
+  uint32_t spare = 0u;
+
+  __device__ static S6StageScales open(const uint8_t* scales, size_t tile,
+                                       int groups, int lane) {
+    const S6ScaleSrc s = S6ScaleSrc::open(scales, tile, groups, lane);
+    return {s.words, s.base * 0x01010101u};
+  }
+  __device__ void load(Token& token, int j) const {
+    if (j == 0) token.word = __ldg(word);
+  }
+  __device__ void next_stage(int stage) {
+    if ((stage & 3) != kS6ChunkWords - 1) word += 32;
+  }
+  __device__ uint32_t bytes(const Token& token, int stage) {
+    // After three words `spare` >> 2 is the fourth quad; a chunk later its bits
+    // have left the bytes.
+    const uint32_t older = spare >> 2;
+    const uint32_t deltas = (stage & 3) < kS6ChunkWords ? token.word : older;
+    spare = bit_select(deltas, older, 0xC0C0C0C0u);
+    // base + delta <= 255 in every byte: no carry between the bytes.
+    return bases + (deltas & 0x3F3F3F3Fu);
+  }
+};
+
+template <bool S6>
+using StageScaleSrc = std::conditional_t<S6, S6StageScales, RasterStageScales>;
 
 // The FP8 scales of a stage: byte j of column[n] belongs to group j of the
 // stage and column 8n + g.
@@ -141,6 +198,7 @@ struct StageScales {
 // words, done in two steps: with lane t ^ 2 in pairs of nibbles (bytes), then
 // with lane t ^ 1 in single nibbles. Each step sends half of the 64 bits, one
 // shuffle.
+template <class Scales>
 class Qpn2Src {
  public:
   __device__ Qpn2Src(const WeightArgs& w, int expert, int n_tiles, int tile,
@@ -155,29 +213,37 @@ class Qpn2Src {
     if (!valid) return;
     const size_t groups = static_cast<size_t>(K >> 4);
     const size_t tb = static_cast<size_t>(expert) * n_tiles + tile;
-    const size_t off =
-        tb * groups * 32 + qpn2_lane_from_col(8 * (lane & 3) + (lane >> 2));
+    // The lane whose column this lane loads.
+    const int src_lane = qpn2_lane_from_col(8 * (lane & 3) + (lane >> 2));
+    const size_t off = tb * groups * 32 + src_lane;
     codes_ = reinterpret_cast<const uint2*>(w.qcodes) + off;
-    scales_ = w.qscales + off;
+    scales_ = Scales::open(w.qscales, tb, static_cast<int>(groups), src_lane);
   }
 
   __device__ bool active() const { return codes_ != nullptr; }
 
+  // Codes of the lane's column and its scales for one stage.
+  struct Stage {
+    uint2 codes[kStageGroups];
+    typename Scales::Token scales;
+  };
+
   // Group j of the stage the source stands at.
-  __device__ Raw load(int j) const {
-    return {__ldg(codes_ + j * 32), __ldg(scales_ + j * 32)};
+  __device__ void load(Stage& ring, int j) const {
+    ring.codes[j] = __ldg(codes_ + j * 32);
+    scales_.load(ring.scales, j);
   }
 
-  __device__ void next_stage() {
+  // From stage `stage` to the one after it.
+  __device__ void next_stage(int stage) {
     codes_ += kStageGroups * 32;
-    scales_ += kStageGroups * 32;
+    scales_.next_stage(stage);
   }
 
-  // Warp-collective.
-  __device__ StageScales exchange_scales(const Raw (&raw)[kStageGroups],
-                                         int lane) const {
-    const uint32_t own = raw[0].scale | (raw[1].scale << 8) |
-                         (raw[2].scale << 16) | (raw[3].scale << 24);
+  // Warp-collective; once per stage, in order.
+  __device__ StageScales exchange_scales(const Stage& ring, int stage,
+                                         int lane) {
+    const uint32_t own = scales_.bytes(ring.scales, stage);
     StageScales s;
 #pragma unroll
     for (int n = 0; n < 4; ++n)
@@ -219,7 +285,7 @@ class Qpn2Src {
 
  private:
   const uint2* codes_ = nullptr;
-  const uint8_t* scales_ = nullptr;
+  Scales scales_{};
   // Of the exchange, by lane: byte selectors, nibbles kept, rotation in bits.
   uint32_t send_bytes_, merge_x_, merge_y_, own_nibbles_, rotation_;
 };
@@ -249,11 +315,12 @@ struct Nvfp4Act {
 
 // Shared K loop of both kernels. Every warp accumulates 64 rows x 32 columns
 // of its weight tile over all of K.
+template <class Scales>
 __device__ __forceinline__ void mainloop(ASmem& smem,
                                          const half* __restrict__ a_row_ptr,
                                          int a_row, int a_chunk0, int K,
-                                         Qpn2Src& src, int rows, int lane,
-                                         float (&acc)[4][4][4]) {
+                                         Qpn2Src<Scales>& src, int rows,
+                                         int lane, float (&acc)[4][4][4]) {
   const int n_groups = K >> 4;
   const int n_stages = (K + kStageK - 1) / kStageK;
   const bool b_active = src.active();
@@ -280,8 +347,8 @@ __device__ __forceinline__ void mainloop(ASmem& smem,
   auto is_full = [&](int stage) {
     return (stage + 1) * kStageGroups <= n_groups;
   };
-  auto load_b = [&](Raw& entry, bool full, int j) {
-    if (j < kStageGroups / 2 || full) entry = src.load(j);
+  auto load_b = [&](auto& ring, bool full, int j) {
+    if (j < kStageGroups / 2 || full) src.load(ring, j);
   };
 
   // Shared-memory address of the lane's row in the first 16-row block of A:
@@ -291,11 +358,11 @@ __device__ __forceinline__ void mainloop(ASmem& smem,
   const uint32_t a_chunk =
       pin_register(((lane >> 4) ^ (lane & 7)) * kChunkBytes);
 
-  Raw ring[kStageGroups] = {};
+  typename Qpn2Src<Scales>::Stage ring = {};
   load_a(0);
 #pragma unroll
   for (int j = 0; j < kStageGroups; ++j) {
-    if (b_active) load_b(ring[j], is_full(0), j);
+    if (b_active) load_b(ring, is_full(0), j);
   }
   store_a(0);
   __syncthreads();
@@ -305,18 +372,18 @@ __device__ __forceinline__ void mainloop(ASmem& smem,
     const bool has_next = stage + 1 < n_stages;
     if (has_next) load_a(stage + 1);
     if (b_active) {
-      const StageScales scales = src.exchange_scales(ring, lane);
+      const StageScales scales = src.exchange_scales(ring, stage, lane);
       const uint32_t a_stage =
           pin_register(a_row_addr + cur * sizeof(smem.a[0]));
-      src.next_stage();
+      src.next_stage(stage);
       const bool full = is_full(stage);
       const bool next_full = is_full(stage + 1);
 #pragma unroll
       for (int j = 0; j < kStageGroups; ++j) {
         if (j < kStageGroups / 2 || full) {
           BFrag b;
-          src.dequant(ring[j].q, scales, j, lane, b);
-          if (has_next) load_b(ring[j], next_full, j);
+          src.dequant(ring.codes[j], scales, j, lane, b);
+          if (has_next) load_b(ring, next_full, j);
           const uint32_t a_addr = a_stage + (a_chunk ^ (j * 2 * kChunkBytes));
 #pragma unroll
           for (int mblk = 0; mblk < 4; ++mblk) {
@@ -361,7 +428,7 @@ union StageOrExchange {
 // the gate exchange passes over the 16-row blocks that hold no row of the tile.
 // It takes as long for one row as for 64, which shows where most tiles are
 // part-filled and H is small.
-template <class Act, bool kSkipEmptyBlocks>
+template <class Act, class Scales, bool kSkipEmptyBlocks>
 __global__ __launch_bounds__(kThreads, kRows64CtasPerSm)
 void nvfp4_rows64_w13_sm75_kernel(
     WeightArgs weights, Act act, const half* __restrict__ x,
@@ -397,8 +464,8 @@ void nvfp4_rows64_w13_sm75_kernel(
       (a_row < rows)
           ? x + static_cast<size_t>(__ldg(perm + m_start + a_row) / top_k) * K
           : nullptr;
-  Qpn2Src src(weights, td.expert, n_tiles, gate_tile + (is_up ? half_tiles : 0),
-              K, lane, valid);
+  Qpn2Src<Scales> src(weights, td.expert, n_tiles,
+                      gate_tile + (is_up ? half_tiles : 0), K, lane, valid);
 
   float acc[4][4][4] = {};
   mainloop(smem.stage, a_ptr, a_row, a_chunk0, K, src, rows, lane, acc);
@@ -452,12 +519,12 @@ void nvfp4_rows64_w13_sm75_kernel(
 }
 
 // W2 (one 256-column output strip per CTA, no atomics).
+template <class Scales>
 __global__ __launch_bounds__(kThreads, kRows64CtasPerSm)
 void nvfp4_rows64_w2_sm75_kernel(
     WeightArgs weights, const float* __restrict__ gscales, float gscale_host,
     const half* __restrict__ act_sorted, half* __restrict__ out_slots,
-    const int32_t* __restrict__ perm,
-    const MoeFp4TileDesc* __restrict__ tiles,
+    const int32_t* __restrict__ perm, const MoeFp4TileDesc* __restrict__ tiles,
     const int32_t* __restrict__ num_tiles, int N, int K) {
   const int num_slices = (N + kW2Strip - 1) / kW2Strip;
   const int bid = static_cast<int>(blockIdx.x);
@@ -482,7 +549,7 @@ void nvfp4_rows64_w2_sm75_kernel(
   const half* a_ptr =
       (a_row < rows) ? act_sorted + static_cast<size_t>(m_start + a_row) * K
                      : nullptr;
-  Qpn2Src src(weights, td.expert, n_tiles, tile, K, lane, valid);
+  Qpn2Src<Scales> src(weights, td.expert, n_tiles, tile, K, lane, valid);
 
   float acc[4][4][4] = {};
   mainloop(smem, a_ptr, a_row, a_chunk0, K, src, rows, lane, acc);
@@ -503,9 +570,9 @@ void nvfp4_rows64_w2_sm75_kernel(
           tile * 32 + t * 2;
 #pragma unroll
       for (int n = 0; n < 4; ++n) {
-        const float(&c)[4] = acc[mblk][n];
-        *reinterpret_cast<half2*>(out_row + n * 8) = __floats2half2_rn(
-            c[half_row * 2] * s, c[half_row * 2 + 1] * s);
+        const float (&c)[4] = acc[mblk][n];
+        *reinterpret_cast<half2*>(out_row + n * 8) =
+            __floats2half2_rn(c[half_row * 2] * s, c[half_row * 2 + 1] * s);
       }
     }
   }
@@ -521,13 +588,16 @@ void launch_w13(const OnecatMoeNvfp4GroupedDesc& d, dim3 grid, const half* x,
                 half* act_sorted, const int32_t* perm,
                 const MoeFp4TileDesc* tiles, const int32_t* num_tiles,
                 cudaStream_t stream) {
-  nvfp4_rows64_w13_sm75_kernel<Nvfp4Act<IsGeglu>, kSkipEmptyBlocks>
-      <<<grid, kThreads, 0, stream>>>(
-          weight_args(d.w13_codes, d.w13_scales),
-          Nvfp4Act<IsGeglu>{d.w13_gscales, d.w13_global_scale_host,
-                            d.swiglu_limit},
-          x, act_sorted, perm, tiles, num_tiles, 2 * d.intermediate_size,
-          d.hidden_size, d.top_k);
+  with_s6(d.scale_format, [&](auto s6) {
+    nvfp4_rows64_w13_sm75_kernel<Nvfp4Act<IsGeglu>, StageScaleSrc<s6()>,
+                                 kSkipEmptyBlocks>
+        <<<grid, kThreads, 0, stream>>>(
+            weight_args(d.w13_codes, d.w13_scales),
+            Nvfp4Act<IsGeglu>{d.w13_gscales, d.w13_global_scale_host,
+                              d.swiglu_limit},
+            x, act_sorted, perm, tiles, num_tiles, 2 * d.intermediate_size,
+            d.hidden_size, d.top_k);
+  });
 }
 
 }  // namespace
@@ -558,10 +628,13 @@ OnecatStatus launch_nvfp4_rows64_w2(const OnecatMoeNvfp4GroupedDesc& d,
                                     cudaStream_t stream) {
   const dim3 grid(static_cast<unsigned>(max_tiles) *
                   ceil_div(d.hidden_size, kW2Strip));
-  nvfp4_rows64_w2_sm75_kernel<<<grid, kThreads, 0, stream>>>(
-      weight_args(d.w2_codes, d.w2_scales), d.w2_gscales,
-      d.w2_global_scale_host, act_sorted, out_slots, perm, tiles, num_tiles,
-      d.hidden_size, d.intermediate_size);
+  with_s6(d.scale_format, [&](auto s6) {
+    nvfp4_rows64_w2_sm75_kernel<StageScaleSrc<s6()>>
+        <<<grid, kThreads, 0, stream>>>(
+            weight_args(d.w2_codes, d.w2_scales), d.w2_gscales,
+            d.w2_global_scale_host, act_sorted, out_slots, perm, tiles,
+            num_tiles, d.hidden_size, d.intermediate_size);
+  });
   return check_kernel_launch("moe_nvfp4_grouped_w2_rows64_sm75");
 }
 

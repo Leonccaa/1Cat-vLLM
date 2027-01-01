@@ -190,3 +190,88 @@ fn test_mfu_counter_family_follows_estimation_gate() {
     );
     assert!(out.contains("# TYPE vllm:estimated_flops_per_gpu_total counter"));
 }
+
+#[test]
+fn p1_11_prometheus_summary_families_separate_mean_max_gauges_and_stay_monotonic() {
+    let metrics = Arc::new(ServeMetrics::new());
+    {
+        let g = metrics.start_request(EndpointKind::Embeddings);
+        g.finish_ok();
+    }
+    assert_eq!(metrics.requests_total(), 1);
+
+    // Observe TTFT/TPOT BEFORE any `record_request_timing`: vllm request prefill/decode
+    // summaries MUST stay at 0 (no non-monotonic fallback to ttft_sum_s / tpot_sum_s).
+    metrics.observe_ttft(Duration::from_millis(500));
+    metrics.observe_tpot(Duration::from_millis(200));
+
+    let before =
+        render_prometheus_with_serve(&EngineStats::default(), Some(&metrics), "m\\q\"1\nx");
+    assert!(
+        before.contains(
+            "onecat_http_requests_total{model=\"m\\\\q\\\"1\\nx\",endpoint=\"embeddings\"} 1"
+        ),
+        "expected escaped model label & embeddings counter in:\n{before}"
+    );
+    assert!(before.contains(
+        "vllm:request_prefill_time_seconds_sum{model_name=\"m\\\\q\\\"1\\nx\"} 0.000000"
+    ));
+    assert!(
+        before
+            .contains("vllm:request_prefill_time_seconds_count{model_name=\"m\\\\q\\\"1\\nx\"} 0")
+    );
+    assert!(
+        before.contains(
+            "vllm:request_decode_time_seconds_sum{model_name=\"m\\\\q\\\"1\\nx\"} 0.000000"
+        )
+    );
+    assert!(
+        before.contains("vllm:request_decode_time_seconds_count{model_name=\"m\\\\q\\\"1\\nx\"} 0")
+    );
+
+    // Recording a shorter request timing MUST increase counters monotonically from 0 -> 0.05/0.10.
+    metrics.record_request_timing(Duration::from_millis(50), Duration::from_millis(100));
+    let after = render_prometheus_with_serve(&EngineStats::default(), Some(&metrics), "test-model");
+    assert!(
+        after.contains("vllm:request_prefill_time_seconds_sum{model_name=\"test-model\"} 0.050000")
+    );
+    assert!(after.contains("vllm:request_prefill_time_seconds_count{model_name=\"test-model\"} 1"));
+    assert!(
+        after.contains("vllm:request_decode_time_seconds_sum{model_name=\"test-model\"} 0.100000")
+    );
+    assert!(after.contains("vllm:request_decode_time_seconds_count{model_name=\"test-model\"} 1"));
+
+    // OpenMetrics/Prometheus validity: no `*_mean` or `*_max` sample may sit under a `summary`
+    // `# TYPE` block; each must have its own `# TYPE ... gauge` header.
+    let mut cur_family = "";
+    let mut cur_type = "";
+    for line in after.lines() {
+        if let Some(rest) = line.strip_prefix("# TYPE ") {
+            let mut parts = rest.split_whitespace();
+            cur_family = parts.next().unwrap_or("");
+            cur_type = parts.next().unwrap_or("");
+            continue;
+        }
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        let sample_name = line.split(['{', ' ']).next().unwrap_or("");
+        if cur_type == "summary" {
+            assert!(
+                !sample_name.ends_with("_mean") && !sample_name.ends_with("_max"),
+                "invalid sample `{sample_name}` inside summary `{cur_family}`"
+            );
+        }
+    }
+    for gauge_name in [
+        "onecat_time_to_first_token_seconds_mean",
+        "onecat_time_to_first_token_seconds_max",
+        "onecat_time_per_output_token_seconds_mean",
+        "onecat_time_per_output_token_seconds_max",
+    ] {
+        assert!(
+            after.contains(&format!("# TYPE {gauge_name} gauge")),
+            "missing gauge TYPE for {gauge_name}"
+        );
+    }
+}

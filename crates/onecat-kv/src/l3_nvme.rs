@@ -93,12 +93,10 @@ impl L3NvmeKvCache {
         }
         if self.entries.contains_key(&block_hash) {
             let g = self.bump_gen();
-            let slot = match self.entries.get_mut(&block_hash) {
-                Some(existing) => {
-                    existing.generation = g;
-                    existing.slot_id
-                }
-                None => return None,
+            let slot = {
+                let existing = self.entries.get_mut(&block_hash)?;
+                existing.generation = g;
+                existing.slot_id
             };
             self.lru.push_back((block_hash, g));
             return Some(L3NvmeDemoteOp {
@@ -164,6 +162,17 @@ impl L3NvmeKvCache {
         if let Some(e) = self.entries.get_mut(&block_hash) {
             e.pinned = e.pinned.saturating_sub(1);
         }
+    }
+
+    /// Removes a stale `block_hash` (e.g. after backend L3 eviction/miss) and reclaims its slot.
+    pub fn invalidate(&mut self, block_hash: u64) -> bool {
+        let Some(removed) = self.entries.remove(&block_hash) else {
+            return false;
+        };
+        self.free_slots.push(removed.slot_id);
+        self.metrics.blocks_stored = self.entries.len();
+        self.metrics.bytes_used = self.entries.len().saturating_mul(self.bytes_per_block);
+        true
     }
 
     fn bump_gen(&mut self) -> u64 {
@@ -267,5 +276,15 @@ mod tests {
         assert!(l3.contains_hash(40));
         assert_eq!(l3.metrics().evictions, 1);
         let _ = d2;
+
+        // Invalidating a stale hash reclaims its slot immediately without bumping evictions.
+        assert!(l3.invalidate(20));
+        assert!(!l3.contains_hash(20));
+        assert!(!l3.invalidate(20));
+        assert_eq!(l3.used_slots(), 2);
+        assert_eq!(l3.used_bytes(), 2 * 1024);
+        assert!(l3.plan_demote(50, 4).is_some());
+        assert_eq!(l3.used_slots(), 3);
+        assert_eq!(l3.metrics().evictions, 1);
     }
 }

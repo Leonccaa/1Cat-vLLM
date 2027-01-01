@@ -58,6 +58,8 @@ pub struct DpSotaPolicyConfig {
     pub max_prefix_anchors_per_dp: usize,
     /// Bounded Host RAM L2 KV cache capacity in GiB (`0` disables proactive L2 pressure offload).
     pub l2_host_kv_gib: usize,
+    /// Exact backend-clamped L2 Host RAM byte capacity (`0` falls back to `l2_host_kv_gib * GiB`).
+    pub l2_host_kv_bytes: usize,
     /// Maximum consecutive prefill chunks allowed while active decoders exist before yielding
     /// a guaranteed decode quantum (eliminates multi-second decode starvation under cold bursts).
     pub max_consec_prefill_with_decoders: u32,
@@ -76,6 +78,7 @@ impl Default for DpSotaPolicyConfig {
             decode_reserve_blocks_per_seq: 2,
             max_prefix_anchors_per_dp: 1536,
             l2_host_kv_gib: 0,
+            l2_host_kv_bytes: 0,
             max_consec_prefill_with_decoders: 4,
         }
     }

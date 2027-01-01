@@ -76,6 +76,10 @@ impl Qwen4DFlash2Shared {
             let tap_byte_off = tok_off * row_bytes;
             let sub_pos = positions_ptr.elem_add::<i32>(tok_off);
             let sub_slot = slot_mapping_ptr.elem_add::<i32>(tok_off);
+            // The part's cos/sin rows, once for all layers.
+            let rope = self
+                .rope
+                .fill_step(sub_pos, sub_t, scratch.d_rope_rows, stream)?;
 
             // Single-launch 5-way concat [sub_t, H] x 5 -> d_aux_cat [sub_t, 5*H] on GPU!
             ops_tensor::concat_5way_fp16(
@@ -192,8 +196,8 @@ impl Qwen4DFlash2Shared {
                             k_norm_ptrs: DevicePtr::slice_as_raw_ptrs(&k_norm_ptrs),
                             k_cache_ptrs: DeviceMutPtr::slice_as_raw_ptrs(&k_cache_ptrs),
                             v_cache_ptrs: DeviceMutPtr::slice_as_raw_ptrs(&v_cache_ptrs),
-                            cos_sin_cache: self.cos_sin_cache.as_ptr(),
-                            positions: sub_pos.as_typed_ptr::<i32>(),
+                            cos_sin_cache: rope.cos_sin_cache.as_ptr(),
+                            positions: rope.positions.as_typed_ptr::<i32>(),
                             slot_mapping: sub_slot.as_typed_ptr::<i32>(),
                             num_layers: 5,
                             num_tokens: sub_t,
@@ -323,8 +327,8 @@ impl Qwen4DFlash2Shared {
                     v: scratch.d_draft_v.as_ptr(),
                     q_norm_w: ptr::null(),
                     k_norm_w: l.k_norm_w.as_ptr(),
-                    cos_sin_cache: self.cos_sin_cache.as_ptr(),
-                    positions: sub_pos.as_typed_ptr::<i32>(),
+                    cos_sin_cache: rope.cos_sin_cache.as_ptr(),
+                    positions: rope.positions.as_typed_ptr::<i32>(),
                     slot_mapping: sub_slot.as_typed_ptr::<i32>(),
                     k_cache: self.k_caches[d].as_mut_ptr(),
                     v_cache: self.v_caches[d].as_mut_ptr(),

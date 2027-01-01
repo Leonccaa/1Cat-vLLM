@@ -19,6 +19,7 @@ use crate::tower::{
     VisionBlockWeights, VisionLayerNormWeights, VisionLinear, VisionMlpWeights, VisionTower,
     VisionTowerConfig, VisionTowerWeights,
 };
+use crate::tower_fetch::BlockFetch;
 
 /// Default Qwen3.5 / Qwen3.8 / Qwen4 multimodal special token IDs.
 pub const DEFAULT_VISION_START_TOKEN_ID: i32 = 248053;
@@ -422,9 +423,11 @@ impl VisionTower {
             },
         };
 
-        let tower = VisionTower::new(config, weights)?;
+        let mut tower = VisionTower::new(config, weights)?;
+        tower.fetch = BlockFetch::of(arena, prefix, num_layers)?;
         info!(
             prefix,
+            blocks_shared = tower.fetch.is_some(),
             layers = num_layers,
             hidden_size,
             intermediate_size,

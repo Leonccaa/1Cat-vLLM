@@ -28,6 +28,24 @@ use crate::preprocess::RgbImage;
 use super::{DeepseekV41VisionConfig, prepare_deepseek_v41_patches, unfold_channel_major_fp16};
 
 const DSV41_VISION_CACHE_CAP: usize = 16;
+/// Staged GPU buffer capacity up to 64 MiB is retained across steps without realloc churn.
+pub const DSV41_STAGED_KEEP_BYTES: usize = 64 * 1024 * 1024;
+/// Free VRAM margin required to keep oversized (> 64 MiB) staged buffers across text prefills.
+const DSV41_STAGED_KEEP_FREE_BYTES: u64 = 768 << 20;
+
+#[inline]
+pub(super) fn should_realloc_staged(current_bytes: usize, need_bytes: usize) -> bool {
+    current_bytes < need_bytes
+        || (current_bytes > DSV41_STAGED_KEEP_BYTES && need_bytes <= current_bytes / 2)
+}
+
+#[inline]
+pub(super) fn should_release_idle_staged_bytes(
+    retained_bytes: usize,
+    free_vram_bytes: u64,
+) -> bool {
+    retained_bytes > DSV41_STAGED_KEEP_BYTES && free_vram_bytes < DSV41_STAGED_KEEP_FREE_BYTES
+}
 
 struct Dsv41Linear {
     weight: DeviceBuffer,
@@ -198,6 +216,46 @@ impl DeepseekV41VisionTower {
         self.staged_token_count = 0;
     }
 
+    /// Returns the total byte capacity currently retained in persistent staged GPU buffers
+    /// (`d_staged_spans` and `d_staged_pos`).
+    #[inline]
+    pub fn retained_staged_bytes(&self) -> usize {
+        let spans = self.d_staged_spans.as_ref().map_or(0, DeviceBuffer::len);
+        let pos = self.d_staged_pos.as_ref().map_or(0, DeviceBuffer::len);
+        spans.saturating_add(pos)
+    }
+
+    /// Releases persistent staged GPU buffers after synchronizing `stream`.
+    /// Callers with `tp_size > 1` MUST invoke this inside a TP lockstep barrier so no peer
+    /// executes NVLink P2P collectives concurrently with `cudaFree`.
+    pub fn release_staged_buffers(&mut self, stream: OnecatStream) -> Result<()> {
+        self.staged_token_count = 0;
+        if self.d_staged_spans.is_some() || self.d_staged_pos.is_some() {
+            ops_mem::stream_sync(stream)?;
+            self.d_staged_spans = None;
+            self.d_staged_pos = None;
+        }
+        Ok(())
+    }
+
+    /// Releases oversized (> 64 MiB) staged buffers on a text prefill when free VRAM is tight.
+    /// Callers MUST only invoke this when bracketed in TP lockstep (e.g. single-node
+    /// `prepare_step_lockstep`; never on unlocked PP text-only prefills).
+    pub fn maybe_release_idle_staged(
+        &mut self,
+        sess: &Session,
+        stream: OnecatStream,
+    ) -> Result<()> {
+        let held = self.retained_staged_bytes();
+        if held > DSV41_STAGED_KEEP_BYTES {
+            let free = onecat_ops::device_free_vram(sess.device_id())?;
+            if should_release_idle_staged_bytes(held, free) {
+                self.release_staged_buffers(stream)?;
+            }
+        }
+        Ok(())
+    }
+
     /// Encodes all cache-miss DeepSeek-V4.1 images and stages the combined FP16 spans + token
     /// positions into persistent device buffers.
     ///
@@ -250,25 +308,21 @@ impl DeepseekV41VisionTower {
         }
 
         let need_span_bytes = flat_spans.len() * 2;
-        let grow_spans = self
-            .d_staged_spans
-            .as_ref()
-            .is_none_or(|b| b.len() < need_span_bytes);
+        let cur_span_bytes = self.d_staged_spans.as_ref().map_or(0, DeviceBuffer::len);
+        let realloc_spans = should_realloc_staged(cur_span_bytes, need_span_bytes);
         let need_pos_bytes = flat_pos.len() * 4;
-        let grow_pos = self
-            .d_staged_pos
-            .as_ref()
-            .is_none_or(|b| b.len() < need_pos_bytes);
-        if (grow_spans && self.d_staged_spans.is_some())
-            || (grow_pos && self.d_staged_pos.is_some())
+        let cur_pos_bytes = self.d_staged_pos.as_ref().map_or(0, DeviceBuffer::len);
+        let realloc_pos = should_realloc_staged(cur_pos_bytes, need_pos_bytes);
+        if (realloc_spans && self.d_staged_spans.is_some())
+            || (realloc_pos && self.d_staged_pos.is_some())
         {
             ops_mem::stream_sync(stream)?;
         }
-        if grow_spans {
+        if realloc_spans {
             self.d_staged_spans = None;
             self.d_staged_spans = Some(sess.alloc_buffer(need_span_bytes)?);
         }
-        if grow_pos {
+        if realloc_pos {
             self.d_staged_pos = None;
             self.d_staged_pos = Some(sess.alloc_buffer(need_pos_bytes)?);
         }

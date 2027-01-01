@@ -141,6 +141,7 @@ if(TARGET test_moe_nvfp4_workspace_path)
   target_link_libraries(test_moe_nvfp4_workspace_path PRIVATE CUDA::cuda_driver)
 endif()
 
+onecat_sm75_add_test(test_mla_index_pool4 "${ONECAT_CORE_DIR}/tests/test_mla_index_pool4.cu")
 onecat_sm75_add_test(test_mla_latent_int8 "${ONECAT_CORE_DIR}/tests/test_mla_latent_int8.cu")
 onecat_sm75_add_test(test_mla_attn_scalar_fp16 "${ONECAT_CORE_DIR}/tests/test_mla_attn_scalar_fp16.cu")
 # The latent test knows which kernel the library of its architecture holds.

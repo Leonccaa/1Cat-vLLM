@@ -490,8 +490,9 @@ __global__ __launch_bounds__(512, 2) void v41_markov_scan_step_kernel(
     if (!s_is_last) return;
 
     // 4. Last surviving CTA: 16-warp reduction + 1-hop NVLink P2P-LL top-1.
-    const uint32_t tag =
+    uint32_t tag =
         (peers.has_p2p != 0) ? (mk_ld_vol_u32(peers.seq_ptr) + 1u) : 0u;
+    if (peers.has_p2p != 0 && tag == 0u) tag = 4u;
     const size_t slot_off = static_cast<size_t>(tag & 3u) * kTop1SlotStrideU4;
 
     for (int r = warp; r < num_seqs; r += kWarps) {

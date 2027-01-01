@@ -16,6 +16,7 @@ pub mod embeddings;
 mod glimmer_budget;
 pub mod grammar;
 mod grammar_tok;
+mod gzip_body;
 mod json_extract;
 pub mod lora_api;
 mod media_order;
@@ -52,6 +53,7 @@ mod router_prompt;
 mod router_proxy;
 pub mod sampling_defaults;
 mod shutdown_cut;
+mod sleep_lifecycle;
 pub mod status;
 mod text_scan;
 pub mod thinking_budget;
@@ -573,29 +575,7 @@ async fn ready_handler(State(state): State<ServeState>) -> Response {
     ready_response(&state.ops, &state.served_name)
 }
 
-struct SleepTransitionGuard(Arc<OpsState>);
-
-impl Drop for SleepTransitionGuard {
-    fn drop(&mut self) {
-        self.0.set_sleep_in_progress(false);
-    }
-}
-
-fn map_lifecycle_error(err: &str, default_type: &'static str, action: &str) -> Response {
-    if err.contains("lora_in_use:") {
-        openai_error(StatusCode::CONFLICT, "lora_in_use", err)
-    } else if err.contains("pp_size == 1") || err.contains("only supported") {
-        openai_error(StatusCode::NOT_IMPLEMENTED, "not_implemented", err)
-    } else if err.contains("unavailable") {
-        openai_error(StatusCode::SERVICE_UNAVAILABLE, "engine_unavailable", err)
-    } else {
-        openai_error(
-            StatusCode::INTERNAL_SERVER_ERROR,
-            default_type,
-            format!("failed to {action}: {err}"),
-        )
-    }
-}
+pub(crate) use sleep_lifecycle::run_sleep_transition;
 
 async fn sleep_handler(State(state): State<ServeState>) -> Response {
     if !state.engine.is_alive() {
@@ -605,19 +585,23 @@ async fn sleep_handler(State(state): State<ServeState>) -> Response {
             "Inference engine is unavailable",
         );
     }
-    // Hold `sleep_in_progress` across the entire blocking drain so concurrent `/ready` polls
-    // cannot reset `ops.is_sleeping()` back to `false` before `OnecatEngine::sleep()` flips it.
-    state.ops.set_sleep_in_progress(true);
-    let _transition = SleepTransitionGuard(Arc::clone(&state.ops));
     let engine = Arc::clone(&state.engine);
-    match tokio::task::spawn_blocking(move || engine.sleep()).await {
-        Ok(Ok(report)) => {
-            state.ops.set_sleeping(report.sleeping);
-            (StatusCode::OK, Json(report)).into_response()
-        }
+    let engine_chk = Arc::clone(&state.engine);
+    let res = run_sleep_transition(
+        Arc::clone(&state.ops),
+        move || engine_chk.is_sleeping(),
+        move || {
+            engine.sleep().map(|report| {
+                let sleeping = report.sleeping;
+                (report, sleeping)
+            })
+        },
+    )
+    .await;
+    match res {
+        Ok(Ok(report)) => (StatusCode::OK, Json(report)).into_response(),
         Ok(Err(e)) => {
-            state.ops.set_sleeping(state.engine.is_sleeping());
-            map_lifecycle_error(&e.to_string(), "sleep_error", "enter sleep mode")
+            sleep_lifecycle::map_lifecycle_error(&e.to_string(), "sleep_error", "enter sleep mode")
         }
         Err(e) => {
             state.ops.set_sleeping(state.engine.is_sleeping());
@@ -639,15 +623,25 @@ async fn wake_handler(State(state): State<ServeState>) -> Response {
         );
     }
     let engine = Arc::clone(&state.engine);
-    match tokio::task::spawn_blocking(move || engine.wake()).await {
-        Ok(Ok(report)) => {
-            state.ops.set_sleeping(report.sleeping);
-            (StatusCode::OK, Json(report)).into_response()
-        }
-        Ok(Err(e)) => {
-            state.ops.set_sleeping(state.engine.is_sleeping());
-            map_lifecycle_error(&e.to_string(), "wake_error", "wake from sleep mode")
-        }
+    let engine_chk = Arc::clone(&state.engine);
+    let res = run_sleep_transition(
+        Arc::clone(&state.ops),
+        move || engine_chk.is_sleeping(),
+        move || {
+            engine.wake().map(|report| {
+                let sleeping = report.sleeping;
+                (report, sleeping)
+            })
+        },
+    )
+    .await;
+    match res {
+        Ok(Ok(report)) => (StatusCode::OK, Json(report)).into_response(),
+        Ok(Err(e)) => sleep_lifecycle::map_lifecycle_error(
+            &e.to_string(),
+            "wake_error",
+            "wake from sleep mode",
+        ),
         Err(e) => {
             state.ops.set_sleeping(state.engine.is_sleeping());
             openai_error(

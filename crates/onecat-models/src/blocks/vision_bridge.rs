@@ -29,7 +29,7 @@ pub use vision_bridge_cache::{
 
 #[path = "vision_bridge_staged.rs"]
 mod staged;
-use staged::{IDLE_VISION_BYTES, keeps_scratch};
+use staged::{IDLE_VISION_BYTES, should_retire_scratch};
 
 /// Optional external cache hook for projected image embeddings (device-resident override seam).
 pub trait VisionEmbedCacheHook: Send {
@@ -110,8 +110,6 @@ pub struct VisionBridge {
     pending_vision_tokens: i32,
     /// Pictures of the prepared step, encoded once its forward pass begins.
     staged: Vec<VisionStepInput>,
-    /// Scratch bytes `keeps_scratch` has already agreed to.
-    kept_bytes: usize,
 }
 
 impl VisionBridge {
@@ -150,7 +148,6 @@ impl VisionBridge {
             expected_text_hidden,
             pending_vision_tokens: 0,
             staged: Vec::new(),
-            kept_bytes: IDLE_VISION_BYTES,
         })
     }
 
@@ -249,13 +246,11 @@ impl VisionBridge {
             // graphs never own these buffers.
             if let Some(ws) = self.workspace.as_mut() {
                 let held = ws.retained_bytes();
-                if held > self.kept_bytes {
-                    if keeps_scratch(held, device_free_vram(sess.device_id())?) {
-                        self.kept_bytes = held;
-                    } else {
-                        ops_mem::stream_sync(stream)?;
-                        *ws = VisionWorkspace::empty(sess)?;
-                    }
+                if held > IDLE_VISION_BYTES
+                    && should_retire_scratch(held, device_free_vram(sess.device_id())?)
+                {
+                    ops_mem::stream_sync(stream)?;
+                    *ws = VisionWorkspace::empty(sess)?;
                 }
             }
             return Ok(0);

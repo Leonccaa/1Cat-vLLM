@@ -206,3 +206,125 @@ fn muse_glimmer_masks_follow_the_control_tokens() {
         }
     }
 }
+
+#[test]
+fn p1_8_thinking_budget_closes_on_drifted_thinking_and_implicit_tool_opens() {
+    use crate::thinking_budget::ThinkingBudgetMask;
+    use onecat_engine::request::TokenMaskProvider;
+
+    let close_id = 3i32;
+    let vocab_sz = 8usize;
+
+    // 1. Implicit `<think>` closes on leading `<thinking>...</thinking>` and DSML / `<tool_call>`.
+    for closed_prefix in [
+        "<thinking>plan</thinking>\nAnswer",
+        "plan\n<｜DSML｜ calls><｜DSML｜ invoke name=\"ls\">",
+        "plan\n<｜DSML｜ invoke name=\"ls\">",
+        "plan\n<｜DSML｜function_calls><｜DSML｜invoke name=\"ls\">",
+        "plan\n<tool_call>{\"name\":\"ls\"}",
+    ] {
+        let mask = ThinkingBudgetMask::new(2, close_id, "</think>", true, None);
+        mask.on_token_committed(0);
+        mask.on_token_committed(1);
+        // Still inside thinking: budget exhausted -> forces close_id!
+        assert!(
+            mask.allowed_token_bitmask("still thinking", vocab_sz)
+                .is_some(),
+            "expected forced close before close marker"
+        );
+        // Once prefix closes via drifted `<thinking>...</thinking>` or implicit tool open:
+        // ThinkingBudgetMask must NOT force `</think>` into the active answer/tool call!
+        assert!(
+            mask.allowed_token_bitmask(closed_prefix, vocab_sz)
+                .is_none(),
+            "must close thinking on: {closed_prefix}"
+        );
+    }
+
+    // 2. Mistral `[THINK]` implicit mode closes on `[TOOL_CALLS]`.
+    let m5 = ThinkingBudgetMask::new(2, close_id, "[/THINK]", true, None);
+    m5.on_token_committed(0);
+    m5.on_token_committed(1);
+    assert!(m5.allowed_token_bitmask("plan", vocab_sz).is_some());
+    assert!(
+        m5.allowed_token_bitmask("plan[TOOL_CALLS]ls[ARGS]{}", vocab_sz)
+            .is_none()
+    );
+}
+
+#[test]
+fn p1_8_active_structured_prefix_strips_redundant_close_after_thinking_end() {
+    use crate::grammar_tok::active_structured_prefix;
+
+    assert_eq!(
+        active_structured_prefix("<thinking>plan</thinking></think>\n{\"a\":1}", true, true),
+        Some("{\"a\":1}")
+    );
+    assert_eq!(
+        active_structured_prefix("<thinking>plan</thinking>\n</think>\n{\"a\":1}", true, true),
+        Some("{\"a\":1}")
+    );
+    // Partial `</th` after `</thinking>` holds back (`None`) so `</think>` never leaks.
+    assert_eq!(
+        active_structured_prefix("<thinking>plan</thinking></th", true, true),
+        None
+    );
+    // Direct `<｜DSML｜ calls>` after `</thinking>` passes through immediately.
+    assert_eq!(
+        active_structured_prefix("<thinking>plan</thinking>\n<｜DSML｜ calls>", true, true),
+        Some("<｜DSML｜ calls>")
+    );
+}
+
+#[test]
+fn p1_8_llguidance_dsml_activates_on_implicit_tool_open_without_think_close() {
+    let tools = [json!({
+        "type": "function",
+        "function": {
+            "name": "ls",
+            "parameters": { "type": "object", "properties": {}, "additionalProperties": false }
+        }
+    })];
+    let opts = ToolGrammarOptions {
+        family: ParserFamily::DeepSeekV41,
+        parallel_tool_calls: false,
+        allow_optional_think: false,
+    };
+    let factory = crate::grammar_tok::single_byte_validator_factory().unwrap();
+    let n = factory.tok_env().tok_trie().vocab_size();
+    let dsml_mask = compile_tool_grammar(Some(&tools), &ToolChoice::Required, opts)
+        .unwrap()
+        .unwrap()
+        .instantiate(factory, n, true, true)
+        .unwrap();
+
+    // Still inside pure reasoning: unconstrained (`None`).
+    assert!(
+        dsml_mask
+            .allowed_token_bitmask("planning step", n)
+            .is_none()
+    );
+    // Model opens `<｜DSML｜ calls>` without `</think>`: DSML grammar MUST activate!
+    let bits = dsml_mask
+        .allowed_token_bitmask("planning step\n<｜DSML｜ calls>", n)
+        .expect("DSML grammar must activate on implicit DSML open");
+    assert!(
+        bits.iter().any(|&w| w != 0),
+        "expected non-empty allowed token mask after implicit DSML open"
+    );
+
+    // JSON constraint with `implicit_thinking: true` stays unconstrained until `</think>`.
+    let json_fmt = json!({"type":"json_schema","schema":{
+        "type":"object","properties":{"x":{"type":"integer"}},"required":["x"],"additionalProperties":false
+    }});
+    let json_mask = JsonSchemaCompiler::compile(&serde_json::from_value(json_fmt).unwrap())
+        .unwrap()
+        .unwrap()
+        .instantiate(factory, n, true, true)
+        .unwrap();
+    assert!(
+        json_mask
+            .allowed_token_bitmask("planning <｜DSML｜ calls>", n)
+            .is_none()
+    );
+}

@@ -16,6 +16,8 @@
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
 
+#include <algorithm>
+#include <cmath>
 #include <condition_variable>
 #include <cstddef>
 #include <cstdint>
@@ -217,7 +219,8 @@ __device__ __forceinline__ uint2 ll_poll_top1_peer(const uint4* ptr,
 
 __global__ __launch_bounds__(512, 1) void p2p_ll_top1x_tp4_kernel(Top1xArgs a) {
   const int32_t row = static_cast<int32_t>(threadIdx.x);
-  const uint32_t tag = ll_ld_vol_u32(a.seq_ptr) + 1u;
+  uint32_t tag = ll_ld_vol_u32(a.seq_ptr) + 1u;
+  if (tag == 0u) tag = 4u;
   const uint32_t slot = tag & 3u;
   const size_t slot_off = static_cast<size_t>(slot) * kTop1SlotStrideU4;
 
@@ -258,17 +261,20 @@ __global__ __launch_bounds__(512, 1) void p2p_ll_top1x_tp4_kernel(Top1xArgs a) {
     }
 
     if (a.out_ids != nullptr || a.buf_br != nullptr) {
-      float bv = __uint_as_float(r0.x);
-      int32_t bi = static_cast<int32_t>(r0.y);
-      const float v1 = __uint_as_float(r1.x);
-      const int32_t i1 = static_cast<int32_t>(r1.y);
-      if (v1 > bv || (v1 == bv && i1 < bi)) { bv = v1; bi = i1; }
-      const float v2 = __uint_as_float(r2.x);
-      const int32_t i2 = static_cast<int32_t>(r2.y);
-      if (v2 > bv || (v2 == bv && i2 < bi)) { bv = v2; bi = i2; }
-      const float v3 = __uint_as_float(r3.x);
-      const int32_t i3 = static_cast<int32_t>(r3.y);
-      if (v3 > bv || (v3 == bv && i3 < bi)) { bv = v3; bi = i3; }
+      float bv = -INFINITY;
+      int32_t bi = 0x7fffffff;
+      auto merge_cand = [&](uint2 pk) {
+        const float v = __uint_as_float(pk.x);
+        const int32_t id = static_cast<int32_t>(pk.y);
+        if (!isnan(v) && (v > bv || (v == bv && id < bi))) {
+          bv = v;
+          bi = id;
+        }
+      };
+      merge_cand(r0);
+      merge_cand(r1);
+      merge_cand(r2);
+      merge_cand(r3);
       // Hop 2 (TP8 dual-island): 1-hop cross-island bridge exchange (slot 4).
       if (a.buf_br != nullptr) {
         const size_t br_idx = slot_off + 4u * kTop1MaxRows + row;
@@ -277,12 +283,10 @@ __global__ __launch_bounds__(512, 1) void p2p_ll_top1x_tp4_kernel(Top1xArgs a) {
                                 static_cast<uint32_t>(bi), tag));
         __threadfence_system();
         const uint2 br_pk = ll_poll_top1_peer(base_self + 4 * kTop1MaxRows, tag);
-        const float vb = __uint_as_float(br_pk.x);
-        const int32_t ib = static_cast<int32_t>(br_pk.y);
-        if (vb > bv || (vb == bv && ib < bi)) { bv = vb; bi = ib; }
+        merge_cand(br_pk);
       }
       if (a.out_ids != nullptr) {
-        a.out_ids[row] = bi;
+        a.out_ids[row] = (bi == 0x7fffffff) ? static_cast<int32_t>(r0.y) : bi;
       }
     }
   }
@@ -1021,11 +1025,26 @@ OnecatStatus onecat_p2p_ll_ar_conv_rmsnorm(
         dev_guard.err, "onecat_p2p_ll_ar_conv_rmsnorm");
   }
   cudaStream_t cu_stream = onecat::detail::unwrap_stream(stream);
+  int32_t stream_sms = 0;
+  if (const OnecatStatus sms_st = onecat::comm::query_onecat_stream_sm_count(
+          h->device_id, stream, &stream_sms);
+      sms_st != ONECAT_OK) {
+    return sms_st;
+  }
 
   const int32_t rk = h->rank;
-  const int32_t max_slot_rows = static_cast<int32_t>(
+  const int32_t co_res_cap = stream_sms * ((hidden_size == 2048) ? 2 : 1);
+  int32_t max_slot_rows = static_cast<int32_t>(
       kDfPushRankBytes / (static_cast<size_t>(hidden_size) * sizeof(half)));
+  max_slot_rows = std::min(max_slot_rows, co_res_cap);
   const int32_t chunk_cap = (max_slot_rows / block_size) * block_size;
+  if (chunk_cap <= 0) {
+    onecat::detail::set_last_error(
+        "onecat_p2p_ll_ar_conv_rmsnorm: stream SM count (%d) insufficient for "
+        "co-resident block_size=%d at hidden_size=%d",
+        stream_sms, block_size, hidden_size);
+    return ONECAT_ERR_UNSUPPORTED;
+  }
   for (int32_t r0 = 0; r0 < num_tokens; r0 += chunk_cap) {
     const int32_t cur_rows =
         (num_tokens - r0 < chunk_cap) ? (num_tokens - r0) : chunk_cap;
@@ -1152,9 +1171,25 @@ OnecatStatus onecat_p2p_ll_vocab_embed_rmsnorm(
                                       "onecat_p2p_ll_vocab_embed_rmsnorm");
   }
   cudaStream_t cu_stream = onecat::detail::unwrap_stream(stream);
+  int32_t stream_sms = 0;
+  if (const OnecatStatus sms_st = onecat::comm::query_onecat_stream_sm_count(
+          h->device_id, stream, &stream_sms);
+      sms_st != ONECAT_OK) {
+    return sms_st;
+  }
   const int32_t rk = h->rank;
-  const int32_t chunk_cap = static_cast<int32_t>(
+  const int32_t co_res_cap = stream_sms * ((hidden_size == 2048) ? 2 : 1);
+  int32_t max_slot_rows = static_cast<int32_t>(
       kDfPushRankBytes / (static_cast<size_t>(hidden_size) * sizeof(half)));
+  max_slot_rows = std::min(max_slot_rows, co_res_cap);
+  if (max_slot_rows <= 0) {
+    onecat::detail::set_last_error(
+        "onecat_p2p_ll_vocab_embed_rmsnorm: stream SM count (%d) insufficient "
+        "for co-resident launch at hidden_size=%d",
+        stream_sms, hidden_size);
+    return ONECAT_ERR_UNSUPPORTED;
+  }
+  const int32_t chunk_cap = max_slot_rows;
   for (int32_t r0 = 0; r0 < num_tokens; r0 += chunk_cap) {
     const int32_t cur_rows =
         (num_tokens - r0 < chunk_cap) ? (num_tokens - r0) : chunk_cap;

@@ -10,8 +10,8 @@ use onecat_engine::request::TokenMaskProvider;
 use crate::grammar_tok::{active_structured_prefix, unpack_bitmask_u32};
 use crate::parsers::{
     DSML_V32_IMPLICIT_TOOL_OPENS, DSML_V41_IMPLICIT_TOOL_OPENS, ParserFamily,
-    find_gemma4_close_tag, find_hermes_close_tag, find_json_close_tag, has_glm_closed_call,
-    has_mistral_closed_call, has_muse_glimmer_closed_call,
+    find_gemma4_close_tag, find_hermes_close_tag, find_json_close_tag, has_dsml_closed_call,
+    has_glm_closed_call, has_mistral_closed_call, has_muse_glimmer_closed_call,
 };
 
 /// Lightweight, lock-free `TokenMaskProvider` enforcing `parallel_tool_calls: false` under
@@ -188,13 +188,20 @@ fn has_inkling_closed_call(s: &str) -> bool {
     })
 }
 
+fn has_closed_hermes_tool_call_tag(active: &str) -> bool {
+    active.find("<tool_call>").is_some_and(|p| {
+        find_hermes_close_tag(&active[p + "<tool_call>".len()..], "</tool_call>").is_some()
+    })
+}
+
 fn has_closed_hermes_tool_call(active: &str) -> bool {
     if let Some(p) = active.find("<tool_call>") {
-        return find_hermes_close_tag(&active[p + "<tool_call>".len()..], "</tool_call>").is_some();
+        find_hermes_close_tag(&active[p + "<tool_call>".len()..], "</tool_call>").is_some()
+    } else {
+        active
+            .find("<function=")
+            .is_some_and(|p| find_hermes_close_tag(&active[p..], "</function>").is_some())
     }
-    active
-        .find("<function=")
-        .is_some_and(|p| find_hermes_close_tag(&active[p..], "</function>").is_some())
 }
 
 fn family_has_closed_tool_call(family: ParserFamily, active: &str) -> bool {
@@ -202,18 +209,8 @@ fn family_has_closed_tool_call(family: ParserFamily, active: &str) -> bool {
         ParserFamily::Qwen | ParserFamily::Qwen4 | ParserFamily::Generic => {
             has_closed_hermes_tool_call(active)
         }
-        ParserFamily::DeepSeekV41 => {
-            active.contains("</｜DSML｜ invoke>")
-                || active.contains("</｜DSML｜ calls>")
-                || has_closed_hermes_tool_call(active)
-        }
-        ParserFamily::DeepSeekV32 => {
-            active.contains("</｜DSML｜invoke>")
-                || active.contains("</｜DSML｜function_calls>")
-                || active.contains("</｜DSML｜tool_calls>")
-                || active.contains("</｜DSML｜toolcalls>")
-                || active.contains("</｜DSML｜tool>")
-                || has_closed_hermes_tool_call(active)
+        ParserFamily::DeepSeekV41 | ParserFamily::DeepSeekV32 => {
+            has_dsml_closed_call(active) || has_closed_hermes_tool_call_tag(active)
         }
         ParserFamily::Gemma4 => has_gemma4_closed_call(active),
         ParserFamily::Inkling2 => has_inkling_closed_call(active),
@@ -334,6 +331,48 @@ mod tests {
         assert_eq!(
             unpack_bitmask_u32(&ds_drifted_bits, sz),
             vec![0, 0, 0, 0, 1, 0]
+        );
+
+        // Embedded DSML closing tags inside parameter values must NOT trigger early EOS.
+        for embedded in [
+            "<｜DSML｜ calls><｜DSML｜ invoke name=\"bash\"><｜DSML｜ parameter name=\"command\" string=\"true\">grep '</｜DSML｜ calls>' /tmp/serve.log",
+            "<｜DSML｜ calls><｜DSML｜ invoke name=\"bash\"><｜DSML｜ parameter name=\"command\" string=\"true\">echo '</｜DSML｜ invoke>'",
+            "<｜DSML｜ calls><｜DSML｜ invoke name=\"bash\"><｜DSML｜ parameter name=\"command\" string=\"true\">echo '</｜DSML｜ parameter>'",
+        ] {
+            assert!(
+                ds_v41.allowed_token_bitmask(embedded, sz).is_none(),
+                "must not fire on embedded tag: {embedded}"
+            );
+            let done = format!("{embedded}</｜DSML｜ parameter></｜DSML｜ invoke>");
+            assert!(
+                ds_v41.allowed_token_bitmask(&done, sz).is_some(),
+                "must fire once real invoke closes: {done}"
+            );
+        }
+
+        // Bare `<function=foo>...</function>` in DeepSeek prose must NOT trigger SingleToolStopMask,
+        // while explicit `<tool_call>{...}</tool_call>` still stops cleanly.
+        let ds_no_imp = SingleToolStopMask::new(
+            ParserFamily::DeepSeekV41,
+            vec![4],
+            Arc::new(vec!["x".to_string(); sz]),
+            false,
+        );
+        assert!(
+            ds_no_imp
+                .allowed_token_bitmask(
+                    "Example: <function=get_weather><parameter=city>Paris</parameter></function>",
+                    sz,
+                )
+                .is_none()
+        );
+        assert!(
+            ds_no_imp
+                .allowed_token_bitmask(
+                    "<tool_call>{\"name\":\"get_weather\",\"arguments\":{}}</tool_call>",
+                    sz,
+                )
+                .is_some()
         );
     }
 }

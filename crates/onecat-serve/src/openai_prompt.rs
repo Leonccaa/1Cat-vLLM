@@ -142,12 +142,7 @@ pub(crate) fn apply_default_kwargs_for_responses(
 ) -> (Option<bool>, Option<Map<String, Value>>) {
     let extra =
         merge_chat_template_kwargs(defaults, None, explicit_et.is_some(), has_explicit_effort);
-    let et = explicit_et.or_else(|| {
-        extra
-            .as_ref()
-            .and_then(|m| m.get("enable_thinking"))
-            .and_then(Value::as_bool)
-    });
+    let et = explicit_et.or_else(|| resolve_enable_thinking_from_kwargs(extra.as_ref()));
     (et, extra)
 }
 
@@ -451,6 +446,12 @@ pub async fn tokenize_handler(
             }
         }
         (None, Some(msgs)) => {
+            let (enable_thinking, _thinking_budget) =
+                crate::sampling_defaults::resolve_openai_thinking_controls(
+                    req.enable_thinking,
+                    req.thinking_token_budget,
+                    req.thinking.as_ref(),
+                );
             let prepared = match prepare_chat_prompt(
                 &state.chat_renderer,
                 state.parser_family,
@@ -460,12 +461,12 @@ pub async fn tokenize_handler(
                     tool_choice: req.tool_choice,
                     parallel_tool_calls: req.parallel_tool_calls,
                     response_format: req.response_format,
-                    enable_thinking: req.enable_thinking,
+                    enable_thinking,
                     reasoning_effort: req.reasoning_effort.clone(),
                     chat_template_kwargs: merge_chat_template_kwargs(
                         state.ops.config.default_chat_template_kwargs.as_ref(),
                         req.chat_template_kwargs,
-                        req.enable_thinking.is_some(),
+                        enable_thinking.is_some(),
                         req.reasoning_effort.is_some(),
                     ),
                     add_generation_prompt: req.add_generation_prompt.unwrap_or(true),
@@ -496,7 +497,7 @@ pub async fn tokenize_handler(
     let token_strs = req.return_token_strs.unwrap_or(false).then(|| {
         tokens
             .iter()
-            .map(|&id| state.engine.decode(&[id]).unwrap_or_default())
+            .map(|&id| state.engine.decode_raw(&[id]).unwrap_or_default())
             .collect()
     });
 
@@ -510,6 +511,31 @@ pub async fn tokenize_handler(
     Json(resp).into_response()
 }
 
+pub(crate) fn resolve_enable_thinking_from_kwargs(
+    kwargs: Option<&Map<String, Value>>,
+) -> Option<bool> {
+    let m = kwargs?;
+    if let Some(mode) = m.get("thinking_mode").and_then(Value::as_str) {
+        let trimmed = mode.trim();
+        if !trimmed.is_empty() {
+            return Some(!trimmed.eq_ignore_ascii_case("chat"));
+        }
+    }
+    if let Some(b) = m.get("thinking").and_then(Value::as_bool) {
+        return Some(b);
+    }
+    if let Some(b) = m.get("enable_thinking").and_then(Value::as_bool) {
+        return Some(b);
+    }
+    if let Some(eff) = m.get("reasoning_effort").and_then(Value::as_str) {
+        let trimmed = eff.trim();
+        if !trimmed.is_empty() {
+            return Some(!crate::chat_template::turns_thinking_off(trimmed));
+        }
+    }
+    None
+}
+
 fn resolve_enable_thinking(
     explicit: Option<bool>,
     reasoning_effort: Option<&str>,
@@ -521,9 +547,7 @@ fn resolve_enable_thinking(
     if let Some(eff) = reasoning_effort {
         return Some(!crate::chat_template::turns_thinking_off(eff));
     }
-    kwargs
-        .and_then(|m| m.get("enable_thinking"))
-        .and_then(Value::as_bool)
+    resolve_enable_thinking_from_kwargs(kwargs)
 }
 
 /// How a request's output carries reasoning, shared by the chat, Anthropic and Responses paths.

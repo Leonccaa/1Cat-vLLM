@@ -36,6 +36,7 @@ pub(super) struct InFlightSeq {
     pub(super) slot: i32,
     pub(super) pos: i32,
     pub(super) tok: i32,
+    pub(super) seed: u64,
 }
 
 #[derive(Debug, Clone)]
@@ -594,3 +595,7 @@ mod kv_copy_order_tests;
 #[cfg(test)]
 #[path = "state_tier_order_tests.rs"]
 mod state_tier_order_tests;
+
+#[cfg(test)]
+#[path = "dspark_mask_seed_tests.rs"]
+mod dspark_mask_seed_tests;

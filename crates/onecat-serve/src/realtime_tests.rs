@@ -435,3 +435,56 @@ fn realtime_frame_is_turned_upright_and_read_like_the_family_reference() {
     assert_eq!((deepseek.width, deepseek.height), (32, 64));
     assert!(deepseek.data.iter().all(|&v| v == 0));
 }
+
+#[tokio::test]
+async fn p2_4_realtime_turn_admission_enforces_ops_lifecycle_and_force_shutdown() {
+    use std::sync::Arc;
+    use std::time::Duration;
+
+    use crate::metrics::ServeMetrics;
+    use crate::ops_middleware::{OpsState, ServeOpsConfig, wait_for_force_shutdown};
+    use crate::realtime_types::{admit_realtime_turn, ev_forced_shutdown};
+
+    let metrics = Arc::new(ServeMetrics::new());
+    let cfg = ServeOpsConfig {
+        max_queue_depth: 1,
+        ..ServeOpsConfig::default()
+    };
+    let ops = OpsState::new(cfg, Arc::clone(&metrics));
+
+    // 1. Healthy state admits up to `max_queue_depth` and rejects excess with 429 telemetry.
+    let guard = admit_realtime_turn(&ops).expect("first turn admitted");
+    assert_eq!(ops.inflight(), 1);
+    let (code, _) = admit_realtime_turn(&ops).err().expect("expected rejection");
+    assert_eq!(code, "rate_limit_exceeded");
+    assert_eq!(metrics.rejected_429(), 1);
+    drop(guard);
+    assert_eq!(ops.inflight(), 0);
+
+    // 2. Sleeping state rejects new turns with `engine_sleeping`.
+    ops.set_sleeping(true);
+    let (code, _) = admit_realtime_turn(&ops).err().expect("expected rejection");
+    assert_eq!(code, "engine_sleeping");
+    ops.set_sleeping(false);
+
+    // 3. Engine unavailable rejects new turns with `engine_unavailable`.
+    ops.set_engine_unavailable(true);
+    let (code, _) = admit_realtime_turn(&ops).err().expect("expected rejection");
+    assert_eq!(code, "engine_unavailable");
+    ops.set_engine_unavailable(false);
+
+    // 4. Draining rejects new turns with `server_draining`.
+    ops.begin_drain();
+    let (code, _) = admit_realtime_turn(&ops).err().expect("expected rejection");
+    assert_eq!(code, "server_draining");
+
+    // 5. Force shutdown wakes subscribed WebSocket receivers cleanly.
+    let mut rx = ops.subscribe_force_shutdown();
+    ops.trigger_force_shutdown();
+    tokio::time::timeout(Duration::from_secs(1), wait_for_force_shutdown(&mut rx))
+        .await
+        .expect("force shutdown must wake realtime loop");
+    let ev = ev_forced_shutdown();
+    assert_eq!(ev["type"], "error");
+    assert_eq!(ev["error"]["code"], crate::shutdown_cut::SHUTDOWN_ERR_TYPE);
+}

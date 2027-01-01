@@ -831,11 +831,12 @@ OnecatStatus launch_p2p_push_rms_norm_256x3_h6144_fp16(
 void preload_comm_direct_push_ext_module(int world_size);
 
 OnecatStatus launch_p2p_1stage_push_rms_norm_basic(
-    int world_size, int32_t num_tokens, int32_t threads, cudaStream_t cu_stream,
-    const P2PDevTable* tbl, __half* hidden_inout, __half* residual_inout,
-    const __half* norm_weight, float eps, bool gemma_style, int32_t hidden_size,
-    int self) {
-  const int32_t grid = std::min<int32_t>(num_tokens, 16);
+    int world_size, int32_t num_tokens, int32_t threads, int32_t stream_sms,
+    cudaStream_t cu_stream, const P2PDevTable* tbl, __half* hidden_inout,
+    __half* residual_inout, const __half* norm_weight, float eps,
+    bool gemma_style, int32_t hidden_size, int self) {
+  const int32_t max_grid = std::min<int32_t>(16, std::max<int32_t>(1, stream_sms));
+  const int32_t grid = std::min<int32_t>(num_tokens, max_grid);
   if (world_size == 2) {
     p2p_allreduce_push_rms_norm_fp16_kernel<2, false, false>
         <<<grid, threads, 0, cu_stream>>>(tbl, hidden_inout, residual_inout,
@@ -991,6 +992,12 @@ OnecatStatus onecat_comm_1stage_push_rms_norm_fp16(
 
   onecat::detail::ScopedDevice sd(comm->device_id);
   ONECAT_CUDA_CHECK(sd.err);
+  int32_t stream_sms = 0;
+  if (const OnecatStatus sms_st = onecat::comm::query_onecat_stream_sm_count(
+          comm->device_id, stream, &stream_sms);
+      sms_st != ONECAT_OK) {
+    return sms_st;
+  }
   cudaStream_t cu_stream = onecat::detail::unwrap_stream(stream);
   const onecat::comm::P2PDevTable* tbl = g.dev_tables[comm->rank];
   const int32_t threads = onecat::comm::choose_push_norm_threads(hidden_size);
@@ -998,7 +1005,8 @@ OnecatStatus onecat_comm_1stage_push_rms_norm_fp16(
   const bool write_k16 = (k16_output != nullptr);
 
   if (W == 4 && hidden_size == 6144 && !gemma_style && k16_output == nullptr &&
-      residual_inout != nullptr && num_tokens <= 32) {
+      residual_inout != nullptr && num_tokens <= 32 &&
+      (recv_only || num_tokens <= stream_sms * 2)) {
     return onecat::comm::launch_p2p_push_rms_norm_256x3_h6144_fp16(
         tbl, static_cast<__half*>(hidden_inout),
         static_cast<__half*>(residual_inout),
@@ -1006,7 +1014,8 @@ OnecatStatus onecat_comm_1stage_push_rms_norm_fp16(
         recv_only, cu_stream);
   }
 
-  const int32_t grid = recv_only ? num_tokens : std::min<int32_t>(num_tokens, 64);
+  const int32_t max_grid = std::min<int32_t>(64, std::max<int32_t>(1, stream_sms));
+  const int32_t grid = recv_only ? num_tokens : std::min<int32_t>(num_tokens, max_grid);
 
 #define LAUNCH_1STAGE(WS, RO, WK)                                             \
   onecat::comm::p2p_allreduce_push_rms_norm_fp16_kernel<WS, RO, WK>           \
@@ -1091,13 +1100,20 @@ OnecatStatus onecat_comm_1stage_push_rms_norm_fp16_overwrite_res(
 
   onecat::detail::ScopedDevice sd(comm->device_id);
   ONECAT_CUDA_CHECK(sd.err);
+  int32_t stream_sms = 0;
+  if (const OnecatStatus sms_st = onecat::comm::query_onecat_stream_sm_count(
+          comm->device_id, stream, &stream_sms);
+      sms_st != ONECAT_OK) {
+    return sms_st;
+  }
   cudaStream_t cu_stream = onecat::detail::unwrap_stream(stream);
   const onecat::comm::P2PDevTable* tbl = g.dev_tables[comm->rank];
   const int32_t threads = onecat::comm::choose_push_norm_threads(hidden_size);
   const int self = comm->rank;
   const bool write_k16 = (k16_output != nullptr);
 
-  const int32_t grid = recv_only ? num_tokens : std::min<int32_t>(num_tokens, 64);
+  const int32_t max_grid = std::min<int32_t>(64, std::max<int32_t>(1, stream_sms));
+  const int32_t grid = recv_only ? num_tokens : std::min<int32_t>(num_tokens, max_grid);
 
 #define LAUNCH_1STAGE_OW(WS, RO, WK)                                           \
   onecat::comm::p2p_allreduce_push_rms_norm_fp16_kernel<WS, RO, WK, true>      \
@@ -1223,13 +1239,20 @@ OnecatStatus onecat_comm_1stage_push_wide_res_rmsnorm_fp16(
 
   onecat::detail::ScopedDevice sd(comm->device_id);
   ONECAT_CUDA_CHECK(sd.err);
+  int32_t stream_sms = 0;
+  if (const OnecatStatus sms_st = onecat::comm::query_onecat_stream_sm_count(
+          comm->device_id, stream, &stream_sms);
+      sms_st != ONECAT_OK) {
+    return sms_st;
+  }
   cudaStream_t cu_stream = onecat::detail::unwrap_stream(stream);
   const onecat::comm::P2PDevTable* tbl = g.dev_tables[comm->rank];
   const int self = comm->rank;
 
   const int32_t vec_h = hidden_size >> 3;
   const int32_t threads = std::min<int32_t>(768, ((vec_h + 31) / 32) * 32);
-  const int32_t max_grid = (threads <= 384) ? 64 : 32;
+  const int32_t max_grid = std::min<int32_t>(
+      (threads <= 384) ? 64 : 32, std::max<int32_t>(1, stream_sms));
   const int32_t grid = std::min<int32_t>(num_tokens, max_grid);
 
   const onecat::comm::CommWideResArgs args{
@@ -1308,11 +1331,18 @@ OnecatStatus onecat_comm_1stage_push_moe_route_sum_rms_norm_fp16(
   }
   onecat::detail::ScopedDevice sd(comm->device_id);
   ONECAT_CUDA_CHECK(sd.err);
+  int32_t stream_sms = 0;
+  if (const OnecatStatus sms_st = onecat::comm::query_onecat_stream_sm_count(
+          comm->device_id, stream, &stream_sms);
+      sms_st != ONECAT_OK) {
+    return sms_st;
+  }
   cudaStream_t cu_stream = onecat::detail::unwrap_stream(stream);
   const onecat::comm::P2PDevTable* tbl = g.dev_tables[comm->rank];
   const int32_t vec_h = desc->hidden_size >> 3;
   const int32_t threads = std::min<int32_t>(768, ((vec_h + 31) / 32) * 32);
-  const int32_t max_grid = (threads <= 384) ? 64 : 32;
+  const int32_t max_grid = std::min<int32_t>(
+      (threads <= 384) ? 64 : 32, std::max<int32_t>(1, stream_sms));
   const int32_t grid = std::min<int32_t>(desc->num_tokens, max_grid);
   if (W == 4) {
     onecat::comm::p2p_allreduce_push_moe_route_sum_rms_norm_fp16_kernel<4>

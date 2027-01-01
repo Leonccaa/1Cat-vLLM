@@ -202,10 +202,14 @@ impl DpLockstepScheduler {
             ];
             let is_final = start + chunk == total;
             let greedy = seq.req.sampling.temperature <= 1e-6;
+            let want_logprobs = seq.req.sampling.logprobs || seq.req.sampling.top_logprobs > 0;
             let mut flags = 0u32;
             if is_final {
                 flags |= 1 << 0;
                 expected_outputs += 1;
+            }
+            if want_logprobs {
+                flags |= 1 << 1;
             }
             if greedy {
                 flags |= 1 << 2;
@@ -436,7 +440,11 @@ impl DpLockstepScheduler {
                 },
             ];
             let greedy = seq.req.sampling.temperature <= 1e-6;
-            let flags = if greedy { 1u32 << 2 } else { 0u32 };
+            let want_logprobs = seq.req.sampling.logprobs || seq.req.sampling.top_logprobs > 0;
+            let mut flags = if greedy { 1u32 << 2 } else { 0u32 };
+            if want_logprobs {
+                flags |= 1 << 1;
+            }
 
             let b = &mut batches[dp];
             let token_offset = b.token_ids.len() as u32;

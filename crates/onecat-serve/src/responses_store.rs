@@ -242,6 +242,9 @@ impl ResponsesStore {
     ) -> Result<(), StoreInsertError> {
         for t in &mut turns {
             t.response_items.clear();
+            if !t.media.is_empty() {
+                t.images.clear();
+            }
         }
         let approx_bytes = self.validate_preflight_capacity(&turns, &items)?;
         let mut guard = match self.inner.lock() {
@@ -587,24 +590,27 @@ fn estimate_turns_bytes(turns: &[TemplateMessage]) -> usize {
                     );
             }
         }
-        for img in &m.images {
-            total = total.saturating_add(estimate_image_bytes(img));
-        }
-        for mp in &m.media {
-            match mp {
-                MediaPart::Image { part, .. } => {
-                    total = total.saturating_add(estimate_image_bytes(part));
-                }
-                MediaPart::Video { frames, .. } => {
-                    for f in frames {
-                        total = total.saturating_add(estimate_image_bytes(f));
+        if m.media.is_empty() {
+            for img in &m.images {
+                total = total.saturating_add(estimate_image_bytes(img));
+            }
+        } else {
+            for mp in &m.media {
+                match mp {
+                    MediaPart::Image { part, .. } => {
+                        total = total.saturating_add(estimate_image_bytes(part));
                     }
-                }
-                MediaPart::Audio(a) => {
-                    total = total
-                        .saturating_add(a.url.as_ref().map_or(0, String::len))
-                        .saturating_add(a.base64_data.as_ref().map_or(0, String::len))
-                        .saturating_add(a.raw_bytes.as_ref().map_or(0, Vec::len));
+                    MediaPart::Video { frames, .. } => {
+                        for f in frames {
+                            total = total.saturating_add(estimate_image_bytes(f));
+                        }
+                    }
+                    MediaPart::Audio(a) => {
+                        total = total
+                            .saturating_add(a.url.as_ref().map_or(0, String::len))
+                            .saturating_add(a.base64_data.as_ref().map_or(0, String::len))
+                            .saturating_add(a.raw_bytes.as_ref().map_or(0, Vec::len));
+                    }
                 }
             }
         }

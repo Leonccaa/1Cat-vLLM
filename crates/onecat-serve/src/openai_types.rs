@@ -263,6 +263,10 @@ pub struct TokenizeRequest {
     pub response_format: Option<ResponseFormat>,
     pub enable_thinking: Option<bool>,
     pub reasoning_effort: Option<String>,
+    #[serde(default, alias = "thinking_budget", alias = "max_thinking_tokens")]
+    pub thinking_token_budget: Option<usize>,
+    #[serde(default)]
+    pub thinking: Option<crate::anthropic_types::AnthropicThinkingConfig>,
     pub add_generation_prompt: Option<bool>,
     pub return_token_strs: Option<bool>,
     pub chat_template_kwargs: Option<Map<String, Value>>,

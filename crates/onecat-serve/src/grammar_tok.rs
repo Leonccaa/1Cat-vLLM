@@ -351,12 +351,24 @@ pub fn active_structured_prefix(
                 ("<|end_message|>", true),
             ]
         };
-        let (_, end_off, via_end_msg) = close_candidates
+        let (_, end_off, matched_tag, via_end_msg) = close_candidates
             .iter()
             .copied()
-            .filter_map(|(tag, is_end)| prefix.find(tag).map(|i| (i, i + tag.len(), is_end)))
-            .min_by_key(|&(i, _, _)| i)?;
+            .filter_map(|(tag, is_end)| prefix.find(tag).map(|i| (i, i + tag.len(), tag, is_end)))
+            .min_by_key(|&(i, _, _, _)| i)?;
         let tail = &prefix[end_off..];
+        let tail = if matched_tag == "</thinking>" {
+            let after_ws = tail.trim_start_matches(|c: char| c.is_ascii_whitespace());
+            if let Some(after_close) = after_ws.strip_prefix("</think>") {
+                after_close
+            } else if after_ws.starts_with("</") && "</think>".starts_with(after_ws) {
+                return None;
+            } else {
+                tail
+            }
+        } else {
+            tail
+        };
         if via_end_msg {
             strip_leading_inkling_text_header(tail)
         } else {

@@ -273,3 +273,86 @@ async fn terminal_engine_exit_drains_then_fails_server_for_supervisor_restart() 
         .unwrap_err();
     assert!(err.to_string().contains("coordinator exited unexpectedly"));
 }
+
+#[tokio::test]
+async fn p1_11_sleep_and_wake_sync_ops_state_even_if_http_client_disconnects() {
+    use std::sync::Barrier;
+
+    let ops = Arc::new(OpsState::new(
+        ServeOpsConfig::default(),
+        Arc::new(ServeMetrics::new()),
+    ));
+
+    // 1. Sleep transition aborted mid-flight still updates `ops.sleeping = true` & clears guard.
+    let enter = Arc::new(Barrier::new(2));
+    let release = Arc::new(Barrier::new(2));
+    let done = Arc::new(AtomicBool::new(false));
+    let (e_c, r_c, d_c) = (Arc::clone(&enter), Arc::clone(&release), Arc::clone(&done));
+    let sleep_task = tokio::spawn(crate::run_sleep_transition(
+        Arc::clone(&ops),
+        || false,
+        move || -> Result<((), bool), &'static str> {
+            e_c.wait();
+            r_c.wait();
+            d_c.store(true, Ordering::Release);
+            Ok(((), true))
+        },
+    ));
+    tokio::task::spawn_blocking(move || enter.wait())
+        .await
+        .unwrap();
+    assert!(ops.is_sleeping(), "in-progress sleep must pause admissions");
+    // Client disconnects mid-/v1/sleep.
+    sleep_task.abort();
+    let _ = sleep_task.await;
+    tokio::task::spawn_blocking(move || release.wait())
+        .await
+        .unwrap();
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while !done.load(Ordering::Acquire) {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        // Wait for blocking closure to drop SleepTransitionGuard and persist sleeping=true.
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    })
+    .await
+    .unwrap();
+    assert!(
+        ops.is_sleeping(),
+        "ops must reflect sleeping=true after abort"
+    );
+    // Clearing `sleeping` makes `is_sleeping()` false, proving `sleep_in_progress` was cleared!
+    ops.set_sleeping(false);
+    assert!(!ops.is_sleeping(), "SleepTransitionGuard must have cleared");
+
+    // 2. Wake transition aborted mid-flight clears `ops.sleeping` back to false cleanly.
+    ops.set_sleeping(true);
+    let enter_w = Arc::new(Barrier::new(2));
+    let release_w = Arc::new(Barrier::new(2));
+    let (ew_c, rw_c) = (Arc::clone(&enter_w), Arc::clone(&release_w));
+    let wake_task = tokio::spawn(crate::run_sleep_transition(
+        Arc::clone(&ops),
+        || true,
+        move || -> Result<((), bool), &'static str> {
+            ew_c.wait();
+            rw_c.wait();
+            Ok(((), false))
+        },
+    ));
+    tokio::task::spawn_blocking(move || enter_w.wait())
+        .await
+        .unwrap();
+    wake_task.abort();
+    let _ = wake_task.await;
+    tokio::task::spawn_blocking(move || release_w.wait())
+        .await
+        .unwrap();
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while ops.is_sleeping() {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .unwrap();
+    assert!(!ops.is_sleeping(), "aborted wake must still clear sleeping");
+}

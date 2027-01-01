@@ -122,6 +122,64 @@ fn key_parser_handles_hf_peft_wrappers_and_ignores_vision_or_mtp() {
 }
 
 #[test]
+fn the_gate_of_the_attention_is_not_the_gate_of_the_mlp() {
+    assert_eq!(
+        parse_peft_tensor_key("model.layers.2.self_attn.gate_proj.lora_B.weight"),
+        Some((2, PeftLoraTarget::AttnGateProj, LoraMatrixKind::B))
+    );
+    assert_eq!(
+        parse_peft_tensor_key("model.layers.2.mlp.gate_proj.lora_B.weight"),
+        Some((2, PeftLoraTarget::GateProj, LoraMatrixKind::B))
+    );
+    assert_eq!(
+        parse_peft_tensor_key("model.layers.2.mlp.q_proj.lora_B.weight"),
+        None
+    );
+}
+
+/// Two KV heads on four ranks: ranks 0 and 1 hold the first whole, 2 and 3 the second. Queries are
+/// split in four all the same.
+#[test]
+fn ranks_share_kv_heads_when_there_are_fewer_heads_than_ranks() {
+    let tmp = TempDirGuard::new("kv_heads");
+    let cfg = serde_json::json!({"peft_type": "LORA", "r": 1, "lora_alpha": 1.0, "bias": "none"});
+    fs::write(
+        tmp.0.join("adapter_config.json"),
+        serde_json::to_vec(&cfg).unwrap(),
+    )
+    .unwrap();
+    let row: Vec<f32> = vec![1.0, 2.0];
+    let b: Vec<f32> = (0..8).map(|i| i as f32).collect();
+    let (a_bytes, b_bytes) = (f32_bytes(&row), f32_bytes(&b));
+    let key = |m: &str, x: &str| format!("model.layers.0.self_attn.{m}.lora_{x}.weight");
+    let names: Vec<(String, String)> = ["q_proj", "k_proj", "v_proj"]
+        .iter()
+        .map(|m| (key(m, "A"), key(m, "B")))
+        .collect();
+    let mut tensors: Vec<(&str, &str, &[usize], &[u8])> = Vec::new();
+    for (a, b) in &names {
+        tensors.push((a, "F32", &[1, 2], &a_bytes));
+        tensors.push((b, "F32", &[8, 1], &b_bytes));
+    }
+    write_st(&tmp.0.join("adapter_model.safetensors"), &tensors);
+    let bits = |v: &[f32]| -> Vec<u16> { v.iter().map(|&x| f32_to_f16(x)).collect() };
+    for rank in 0..4 {
+        let got = load_peft_lora_dir_for_kv_heads(&tmp.0, rank, 4, Some(2)).unwrap();
+        for m in &got.modules {
+            let want = match m.target {
+                PeftLoraTarget::QProj => &b[2 * rank..2 * rank + 2],
+                _ => &b[4 * (rank / 2)..4 * (rank / 2) + 4],
+            };
+            assert_eq!(m.lora_b_fp16, bits(want), "rank {rank} {:?}", m.target);
+            assert_eq!(m.out_features, want.len());
+        }
+        // As many heads as ranks or more: split like the queries.
+        let split = load_peft_lora_dir_for_kv_heads(&tmp.0, rank, 4, Some(4)).unwrap();
+        assert!(split.modules.iter().all(|m| m.out_features == 2));
+    }
+}
+
+#[test]
 fn load_peft_dir_converts_dtypes_rslora_and_tp2_sharding_is_mathematically_exact() {
     let tmp = TempDirGuard::new("tp2");
     let cfg = serde_json::json!({

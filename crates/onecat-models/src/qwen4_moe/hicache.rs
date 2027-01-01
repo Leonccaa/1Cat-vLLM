@@ -241,6 +241,10 @@ impl Qwen4MoeRank {
             .chain(self.shared.mtp.iter().flat_map(|m| &m.k_idx_caches))
     }
 
+    fn layout_indices(&self, n: usize) -> impl Iterator<Item = (usize, &DeviceBuffer)> {
+        self.block_indices().take(n).enumerate()
+    }
+
     #[inline]
     pub(super) fn kv_block_host_layout(&self) -> Qwen4KvBlockHostLayout {
         let sh = &self.shared;
@@ -269,11 +273,7 @@ impl Qwen4MoeRank {
             bail!("Qwen4MoeRank::{op_name}: block_id {block_id} >= usable_blocks {usable}");
         }
         let idx_end = (block_id + 1).saturating_mul(layout.qsa_idx_block_bytes);
-        for (li, k_idx) in self
-            .block_indices()
-            .take(layout.qsa_idx_num_layers)
-            .enumerate()
-        {
+        for (li, k_idx) in self.layout_indices(layout.qsa_idx_num_layers) {
             if idx_end > k_idx.len() {
                 bail!(
                     "Qwen4MoeRank::{op_name}: k_idx_caches[{li}] len {} < required {idx_end}",
@@ -329,7 +329,7 @@ impl Qwen4MoeRank {
             for &(block_id, dst_host_buf) in ops {
                 self.validate_kv_block_qsa("evict_kv_blocks_batch", block_id, &layout)?;
                 let idx_dev_off = block_id * layout.qsa_idx_block_bytes;
-                for (li, k_idx) in self.block_indices().enumerate() {
+                for (li, k_idx) in self.layout_indices(layout.qsa_idx_num_layers) {
                     let host_off = layout.qsa_idx_offset + li * layout.qsa_idx_block_bytes;
                     ops_mem::memcpy_d2h_host_async(
                         dst_host_buf.byte_add(host_off),
@@ -438,7 +438,7 @@ impl Qwen4MoeRank {
             for &(src_host_buf, block_id) in ops {
                 self.validate_kv_block_qsa("prefetch_kv_blocks_batch", block_id, &layout)?;
                 let idx_dev_off = block_id * layout.qsa_idx_block_bytes;
-                for (li, k_idx) in self.block_indices().enumerate() {
+                for (li, k_idx) in self.layout_indices(layout.qsa_idx_num_layers) {
                     let host_off = layout.qsa_idx_offset + li * layout.qsa_idx_block_bytes;
                     ops_mem::memcpy_h2d_host_async(
                         DeviceMutPtr::from_buf_offset(k_idx, idx_dev_off),

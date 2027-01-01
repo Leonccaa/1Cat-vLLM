@@ -16,6 +16,7 @@ pub mod dp_coordinator;
 mod dp_pd;
 pub mod dp_policy;
 mod dp_preemption;
+mod dp_recovery;
 mod dp_step_builder;
 mod dp_tiering;
 mod lane;
@@ -1384,6 +1385,8 @@ pub(super) fn pack_block_tables(rows: &[Vec<i32>], max_blocks: usize) -> Vec<i32
 mod dp_coordinator_wave4c_tests;
 #[cfg(test)]
 mod dp_fairness_tests;
+#[cfg(test)]
+mod dp_recovery_tests;
 #[cfg(test)]
 mod hardening_tests;
 #[cfg(test)]

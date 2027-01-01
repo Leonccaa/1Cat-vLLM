@@ -368,6 +368,8 @@ impl ModelRunner for LlamaQwenRank {
                 .iter()
                 .map(|layer| Some(layer.qkv.has_output_gate()))
                 .collect(),
+            kv_heads: None,
+            attn_gate: false,
         };
         self.lora.load(
             sess,

@@ -42,8 +42,8 @@ fn test_reasoning_arbitrary_chunk_splits() {
             "ink>",
             "First",
             " step.</",
-            "thi",
-            "nk>\n",
+            "th",
+            "ink>\n",
             "\nThe answer is 42.",
         ],
         false,
@@ -625,4 +625,49 @@ fn test_deepseek_v41_and_v32_dsml_implicit_think_end_recovery() {
     );
     assert_eq!(p_trunc.reasoning.as_deref(), Some("Plan.\n"));
     assert!(p_trunc.tool_calls.is_empty());
+}
+
+#[test]
+fn p1_8_thinking_double_close_strips_redundant_think_end_streaming_and_complete() {
+    use crate::parsers::{OutputStreamParser, ParserFamily, collect_parsed_events, parse_complete};
+
+    for raw in [
+        "<thinking>plan</thinking></think>\nAnswer",
+        "<thinking>plan</thinking>\n</think>\nAnswer",
+        "<thinking>plan</thinking>\n\n</think>\n\nAnswer",
+    ] {
+        let ns = parse_complete(ParserFamily::DeepSeekV41, raw, true, true, true);
+        assert_eq!(ns.reasoning.as_deref(), Some("plan"), "raw={raw}");
+        assert_eq!(ns.content, "Answer", "raw={raw}");
+        assert!(!ns.content.contains("</think>"), "raw={raw}");
+
+        let mut stream = OutputStreamParser::new(ParserFamily::DeepSeekV41, true, true, true);
+        let mut events = Vec::new();
+        for ch in raw.chars() {
+            let mut b = [0u8; 4];
+            events.extend(stream.push(ch.encode_utf8(&mut b)));
+        }
+        events.extend(stream.finish());
+        let st = collect_parsed_events(ParserFamily::DeepSeekV41, events);
+        assert_eq!(st.reasoning.as_deref(), Some("plan"), "1-char raw={raw}");
+        assert_eq!(st.content, "Answer", "1-char raw={raw}");
+    }
+
+    // Double-close followed by a DSML tool call must not leak `</think>` into content.
+    let tool_raw = concat!(
+        "<thinking>inspect</thinking>\n</think>\n",
+        "<｜DSML｜ calls><｜DSML｜ invoke name=\"ls\"></｜DSML｜ invoke></｜DSML｜ calls>",
+    );
+    let mut stream = OutputStreamParser::new(ParserFamily::DeepSeekV41, true, true, true);
+    let mut events = Vec::new();
+    for ch in tool_raw.chars() {
+        let mut b = [0u8; 4];
+        events.extend(stream.push(ch.encode_utf8(&mut b)));
+    }
+    events.extend(stream.finish());
+    let parsed = collect_parsed_events(ParserFamily::DeepSeekV41, events);
+    assert_eq!(parsed.reasoning.as_deref(), Some("inspect"));
+    assert!(parsed.content.is_empty(), "content={:?}", parsed.content);
+    assert_eq!(parsed.tool_calls.len(), 1);
+    assert_eq!(parsed.tool_calls[0].name, "ls");
 }

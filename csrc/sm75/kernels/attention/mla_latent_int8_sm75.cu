@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: LicenseRef-MITNC-1.0
 // Copyright (c) 2025-2026 1CatAI and contributors
-// L2 Attention: Turing (sm_75) tensor-core prefill of the
+// L2 Attention: Turing (sm_75) tensor-core kernel of the
 // latent MLA attention over the per-64-group INT8 cache (mma.m16n8k8).
 // Work split: `mla_latent_int8_tc.cuh` (csrc/core); fragment layouts:
 // `common/sm75_mma.cuh` (g = lane >> 2, t = lane & 3).
@@ -30,6 +30,7 @@ using onecat::sm75::mma_m16n8k8_f16_f32;
 constexpr int kPld = kTcKeys + 8;  // probability row stride (16-byte rows)
 using Smem = TcSmem<kPld, 1, 0>;
 constexpr float kLog2e = 1.4426950408889634f;
+constexpr int kCtasPerSm = 2;
 
 // Column of key `key` in partial-score row `row`: the stores of a half-warp
 // (rows r .. r + 3, eight columns) land on distinct banks.
@@ -39,17 +40,19 @@ struct TuringScoreCol {
   }
 };
 
-__global__ __launch_bounds__(kTcThreads, 2) void mla_latent_int8_tc_sm75_kernel(
-    const MlaLatentTcArgs a) {
+// One CTA's work for `cta` = token x head groups + head group: the token's whole list, or with
+// `kSplit` part `part` of it, where the CTA that joins the last parts writes the output.
+template <bool kSplit>
+__device__ __forceinline__ void run_tc_cta(const MlaLatentTcArgs& a, const MlaLatentTcPartials& p,
+                                           int32_t cta, int32_t part) {
   extern __shared__ __align__(16) unsigned char dsm[];
   __shared__ int32_t s_count[kTcSeg / 32];
   __shared__ float s_alpha[kTcHeads];
   __shared__ float s_l[kTcHeads];
 
   const int32_t head_groups = (a.num_heads + kTcHeads - 1) / kTcHeads;
-  const int32_t tok = static_cast<int32_t>(blockIdx.x) / head_groups;
-  const int32_t h0 =
-      (static_cast<int32_t>(blockIdx.x) - tok * head_groups) * kTcHeads;
+  const int32_t tok = cta / head_groups;
+  const int32_t h0 = (cta - tok * head_groups) * kTcHeads;
   const int tid = static_cast<int>(threadIdx.x);
   const int warp = tid >> 5, lane = tid & 31;
   const int g = lane >> 2, t = lane & 3;
@@ -58,6 +61,13 @@ __global__ __launch_bounds__(kTcThreads, 2) void mla_latent_int8_tc_sm75_kernel(
   float* s_scores = reinterpret_cast<float*>(dsm + Smem::kScores);
   __half* s_p = reinterpret_cast<__half*>(dsm + Smem::kProbs);
   int32_t* s_rows = reinterpret_cast<int32_t*>(dsm + Smem::kRows);
+
+  TcToken tk;
+  int32_t key_begin = 0, key_end = a.topk, used = 1;
+  if constexpr (kSplit) {
+    tk = tc_token(a, tok);
+    if (!tc_part_range<kTcThreads>(a, tk, p, part, used, key_begin, key_end)) return;
+  }
 
   // A fragments of Q in the permuted column order: register s of row g holds
   // columns 16 t + 2 s, + 1 of the slice (a0), likewise row g + 8 (a1).
@@ -91,11 +101,12 @@ __global__ __launch_bounds__(kTcThreads, 2) void mla_latent_int8_tc_sm75_kernel(
   }
   float m = -INFINITY, l = 0.0f;
   const float scale_log2 = a.softmax_scale * kLog2e;
-  const TcToken tk = tc_token(a, tok);
+  if constexpr (!kSplit) tk = tc_token(a, tok);
   TcSliceRegs<kTcKeys / 8> regs;
 
-  for (int32_t base = 0; base < a.topk; base += kTcSeg) {
-    const int32_t n = tc_compact_segment<kTcThreads>(a, tk, base, s_rows, s_count);
+  for (int32_t base = key_begin; base < key_end; base += kTcSeg) {
+    const int32_t n =
+        tc_compact_segment<kTcThreads>(a, tk, base, key_end, s_rows, s_count);
     if (n > 0) tc_load_slice(a, s_rows, 0, min(kTcKeys, n), warp, 0, lane, regs);
     for (int32_t first = 0; first < n; first += kTcKeys) {
       const int32_t count = min(kTcKeys, n - first);
@@ -168,6 +179,14 @@ __global__ __launch_bounds__(kTcThreads, 2) void mla_latent_int8_tc_sm75_kernel(
     }
   }
 
+  if constexpr (kSplit) {
+    if (!tc_join_parts(
+            p, cta, part, used, warp, lane, m, l, s_scores,
+            [&](int i) -> float& { return o[i >> 2][i & 3]; },
+            [&](int i) { return g + 4 * (i & 2); })) {
+      return;
+    }
+  }
   tc_publish_sum(l, s_l, warp, lane);
   __syncthreads();
   const float l0 = s_l[g], l8 = s_l[g + 8];
@@ -190,20 +209,77 @@ __global__ __launch_bounds__(kTcThreads, 2) void mla_latent_int8_tc_sm75_kernel(
   }
 }
 
+// The grid of a split launch never exceeds the CTAs that run at once: with a larger one the card
+// fills both places of an SM before it takes the next SM, so two CTAs with keys share one while SMs
+// with only parts without keys idle (1.2 to 1.3 times the time for short lists). A CTA takes every
+// gridDim.x-th part instead, all first parts before all second ones, and stops at the first part
+// that no list of the call has: looking at a part without keys costs about 0.2 us on a short list.
+template <bool kSplit>
+__global__ __launch_bounds__(kTcThreads, kCtasPerSm) void mla_latent_int8_tc_sm75_kernel(
+    const MlaLatentTcArgs a, const MlaLatentTcPartials p) {
+  if constexpr (kSplit) {
+    const int32_t ctas = a.num_tokens * ((a.num_heads + kTcHeads - 1) / kTcHeads);
+    for (int32_t slot = static_cast<int32_t>(blockIdx.x); slot < ctas * p.parts;
+         slot += static_cast<int32_t>(gridDim.x)) {
+      const int32_t part = slot / ctas;
+      if (part > 0 && !tc_launch_has_part(a, p, part)) break;
+      run_tc_cta<true>(a, p, slot % ctas, part);
+      __syncthreads();  // the shared memory of this part is no longer read
+    }
+  } else {
+    run_tc_cta<false>(a, p, static_cast<int32_t>(blockIdx.x), 0);
+  }
+}
+
+unsigned tc_ctas(const MlaLatentTcArgs& args) {
+  return static_cast<unsigned>(args.num_tokens * tc_head_groups(args.num_heads));
+}
+
+template <bool kSplit>
+OnecatStatus launch_sm75(const MlaLatentTcArgs& args, const MlaLatentTcPartials& partials,
+                         unsigned grid, cudaStream_t stream) {
+  // Below the 48 KiB a kernel may request without raising its limit, on every device.
+  static_assert(Smem::kBytes <= 48 * 1024);
+  mla_latent_int8_tc_sm75_kernel<kSplit><<<grid, kTcThreads, Smem::kBytes, stream>>>(args,
+                                                                                     partials);
+  return onecat::detail::check_cuda(cudaGetLastError(),
+                                    "onecat_attn_mla_latent_int8(tc sm75)");
+}
+
 }  // namespace
 
 OnecatStatus mla_latent_int8_tc_launch(const MlaLatentTcArgs& args, int dev,
                                        cudaStream_t stream) {
-  // Below the 48 KiB a kernel may request without raising its limit, on every device.
-  static_assert(Smem::kBytes <= 48 * 1024);
   (void)dev;
-  const int32_t head_groups = (args.num_heads + kTcHeads - 1) / kTcHeads;
-  const unsigned grid = static_cast<unsigned>(args.num_tokens) *
-                        static_cast<unsigned>(head_groups);
-  mla_latent_int8_tc_sm75_kernel<<<grid, kTcThreads, Smem::kBytes, stream>>>(
-      args);
-  return onecat::detail::check_cuda(cudaGetLastError(),
-                                    "onecat_attn_mla_latent_int8(tc sm75)");
+  return launch_sm75<false>(args, MlaLatentTcPartials{}, tc_ctas(args), stream);
+}
+
+// The SM holds two CTAs, and a second one on it slows the first by less than a whole part. The count
+// keeps a call of kWaveTokens tokens within one wave; six parts at least, which stay ahead of fewer
+// parts in several waves (tests/bench_mla_latent_tc.cu, 72 SMs, 16 to 96 heads).
+int32_t mla_latent_int8_tc_max_parts(int32_t heads, int32_t sm_count) {
+  constexpr int32_t kWaveTokens = 8, kFewestParts = 6;
+  const int32_t head_groups = static_cast<int32_t>(tc_head_groups(heads));
+  return max(kFewestParts,
+             min(kTcMaxParts, kCtasPerSm * sm_count / (kWaveTokens * head_groups)));
+}
+
+// Two CTAs share an SM: together they take about 1.4 times as long as one alone, and further CTAs
+// follow at that rate. Counted as 3 quarters of a CTA each, so a cut has to gain a little.
+int32_t mla_latent_int8_tc_waves(int32_t ctas, int32_t sm_count) {
+  return max(4, 3 * ((ctas + sm_count - 1) / sm_count));
+}
+
+OnecatStatus mla_latent_int8_tc_split_launch(const MlaLatentTcArgs& args,
+                                             const MlaLatentTcPartials& partials, int dev,
+                                             cudaStream_t stream) {
+  int32_t sm_count = 0;
+  const OnecatStatus st = onecat::detail::device_sm_count(dev, &sm_count);
+  if (st != ONECAT_OK) return st;
+  MlaLatentTcPartials p = partials;
+  p.parts_of = tc_parts_of(p.parts, args.num_heads, sm_count);
+  const unsigned places = static_cast<unsigned>(kCtasPerSm * sm_count);
+  return launch_sm75<true>(args, p, min(tc_ctas(args) * p.parts, places), stream);
 }
 
 }  // namespace onecat::mla_detail
