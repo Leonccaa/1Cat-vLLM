@@ -112,6 +112,8 @@ impl PagedKvPool {
             && self.active_overflow_blocks == 0
             && self.seqs.is_empty()
             && self.radix.total_cached_blocks() == 0
+            // The next dispatch still needs the host mapping to save these pages.
+            && self.pending_evict_ops.is_empty()
         {
             self.overflow_mode_latched = false;
         }

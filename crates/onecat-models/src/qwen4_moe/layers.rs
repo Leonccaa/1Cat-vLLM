@@ -107,21 +107,26 @@ impl Qwen4ExecView<'_> {
         };
 
         let mut sp_hc_active = false;
+        let cancelled = |ran_qsa| {
+            if let Some(p) = self.ple_scratch
+                && p.pending_async_wait.replace(false)
+            {
+                ops_mem::stream_wait_event(stream, &p.h2d_done)?;
+            }
+            if ran_qsa {
+                self.tiered_join_write_behind(stream)?;
+            }
+            Ok(false)
+        };
         let mut ran_qsa = false;
         let mut hc_norm_done = false;
         let mut hc_inj_done = false;
         let mut hc_mix_done = false;
         let mut hc_mix_in_tap: Option<usize> = None;
-
         let df_uses_hyper_mean = sh.use_hc && sh.dflash2.as_ref().is_some_and(|df| !df.is_causal);
         for i in layer_start..layer_end {
             if pacer.before_layer(i - layer_start)? {
-                if let Some(ple_scratch) = self.ple_scratch
-                    && ple_scratch.pending_async_wait.replace(false)
-                {
-                    ops_mem::stream_wait_event(stream, &ple_scratch.h2d_done)?;
-                }
-                return Ok(false);
+                return cancelled(ran_qsa);
             }
             // Layer-1 PLE runs BEFORE Layer 1's attn_hyper_connection.mix!
             if let (Some(ple), Some(ple_scratch)) = (sh.ple.as_deref(), self.ple_scratch)
@@ -475,12 +480,7 @@ impl Qwen4ExecView<'_> {
             pacer.after_layer(i - layer_start, stream)?;
         }
         if pacer.check_before_head(layer_end.saturating_sub(layer_start)) {
-            if let Some(ple_scratch) = self.ple_scratch
-                && ple_scratch.pending_async_wait.replace(false)
-            {
-                ops_mem::stream_wait_event(stream, &ple_scratch.h2d_done)?;
-            }
-            return Ok(false);
+            return cancelled(ran_qsa);
         }
 
         // Final hyper_connection_mixer: [T, HC*H] -> [T, H] in d_hidden!
