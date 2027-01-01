@@ -42,6 +42,7 @@ mod qsa;
 mod qsa_prefill;
 mod qsa_select;
 mod qsa_whole;
+mod ram_pool;
 mod row_stack;
 mod runner;
 mod shared;
@@ -53,9 +54,8 @@ mod weights;
 use std::sync::{Arc, OnceLock};
 
 use anyhow::Result;
-use onecat_ops::attention as ops_attn;
-use onecat_ops::mem as ops_mem;
 use onecat_ops::{DeviceBuffer, DeviceMutPtr, DevicePtr, HcPeerPool, Session};
+use onecat_ops::{attention as ops_attn, mem as ops_mem};
 use onecat_plan::{AccelerationProfile, ModelConfig, QsaIndexLayout, SM70ExecutionPlan};
 use onecat_vision::resolve_mrope_config;
 use onecat_weights::WeightArena;

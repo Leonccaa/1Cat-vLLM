@@ -24,6 +24,7 @@ pub(crate) struct Stripes {
     dcp: usize,
     stride: usize,
     index: usize,
+    pages: Option<Arc<onecat_models::blocks::ram_pages::RamPages>>,
     chunks: Vec<PinnedBuf<u8>>,
 }
 
@@ -52,7 +53,10 @@ impl Stripes {
     ) -> Result<Option<Self>> {
         // A stripe stores one body on its DCP owner and every rank's local
         // index for every member of the stripe. Never split a state snapshot.
-        let stride = layout.body_bytes + layout.index_bytes * dcp;
+        let stride = layout
+            .pages
+            .as_ref()
+            .map_or(layout.body_bytes + layout.index_bytes * dcp, |p| p.stride());
         let Some((rows, count)) =
             segment_geometry(budget, layout.active_registered_bytes, state, stride)
         else {
@@ -83,15 +87,24 @@ impl Stripes {
             dcp,
             stride,
             index: layout.index_bytes,
+            pages: layout.pages,
             chunks: Vec::new(),
         }))
     }
-    pub(super) fn release_tail(&mut self, id: usize) {
+    pub(super) fn release_tail(
+        &mut self,
+        id: usize,
+        stream: onecat_ops::OnecatStream,
+    ) -> Result<()> {
         while self.chunks.len() > id {
+            if let Some(pages) = &self.pages {
+                pages.retire(&self.chunks[self.chunks.len() - 1], stream)?;
+            }
             if let Some(buf) = self.chunks.pop() {
                 self.pool.lock().give(buf);
             }
         }
+        Ok(())
     }
     pub(crate) fn slots(&self) -> usize {
         (self.count - 2) * self.rows * self.dcp

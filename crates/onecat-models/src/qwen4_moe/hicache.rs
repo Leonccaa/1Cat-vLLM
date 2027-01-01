@@ -179,26 +179,6 @@ impl Qwen4MoeRank {
         0
     }
 
-    pub(super) fn stripe_layout(&self) -> Option<crate::RamStripeLayout> {
-        let tier = self.shared.tiered_kv.as_ref()?;
-        let draft = self.shared.mtp.as_ref()?.tiered_kv.as_ref()?;
-        Some(crate::RamStripeLayout {
-            body_bytes: tier.host_bytes_per_virtual_block() + draft.host_bytes_per_virtual_block(),
-            index_bytes: self.kv_block_host_layout().qsa_idx_bytes,
-            active_registered_bytes: tier.registered_bytes() + draft.registered_bytes(),
-        })
-    }
-
-    pub(super) fn active_kv_host_bytes_impl(&self) -> usize {
-        let sh = &self.shared;
-        let draft = sh.mtp.as_ref().and_then(|m| m.tiered_kv.as_ref());
-        sh.tiered_kv
-            .iter()
-            .chain(draft)
-            .map(TieredKvShared::host_bytes)
-            .sum()
-    }
-
     // During overflow a virtual draft block lives in RAM, not at its GPU slot number.
     fn active_draft_kv(&self) -> Option<(&TieredKvShared, &PagedKvArena)> {
         let mtp = &self.mtp.as_ref()?.shared;
@@ -297,18 +277,22 @@ impl Qwen4MoeRank {
             if let Some(ref sc_tkv) = self.tiered_scratch {
                 sc_tkv.sync_write_behind()?;
             }
-            for &(block_id, dst_host_buf) in ops {
-                self.validate_kv_block_qsa("evict_kv_blocks_batch", block_id, &layout)?;
-                if dst_host_buf.is_null() {
-                    bail!("Qwen4MoeRank::evict_kv_blocks_batch: dst_host_buf is null");
-                }
-                total_bytes +=
-                    tkv.copy_virtual_block_host_to_prefix(block_id, dst_host_buf.byte_add(body))?;
-                if let Some((tier, _)) = draft {
-                    total_bytes += tier.copy_virtual_block_host_to_prefix(
-                        block_id,
-                        dst_host_buf.byte_add(layout.draft_kv_offset),
-                    )?;
+            if let Some(pages) = &tkv.pages {
+                pages.save(ops, dma_stream)?;
+            } else {
+                for &(block_id, dst_host_buf) in ops {
+                    self.validate_kv_block_qsa("evict_kv_blocks_batch", block_id, &layout)?;
+                    if dst_host_buf.is_null() {
+                        bail!("Qwen4MoeRank::evict_kv_blocks_batch: dst_host_buf is null");
+                    }
+                    total_bytes += tkv
+                        .copy_virtual_block_host_to_prefix(block_id, dst_host_buf.byte_add(body))?;
+                    if let Some((tier, _)) = draft {
+                        total_bytes += tier.copy_virtual_block_host_to_prefix(
+                            block_id,
+                            dst_host_buf.byte_add(layout.draft_kv_offset),
+                        )?;
+                    }
                 }
             }
         } else {
@@ -403,20 +387,25 @@ impl Qwen4MoeRank {
                 sc_tkv.sync_write_behind()?;
             }
             let mut restored_ids = Vec::with_capacity(ops.len());
-            for &(src_host_buf, block_id) in ops {
-                self.validate_kv_block_qsa("prefetch_kv_blocks_batch", block_id, &layout)?;
-                if src_host_buf.is_null() {
-                    bail!("Qwen4MoeRank::prefetch_kv_blocks_batch: src_host_buf is null");
+            if let Some(pages) = &tkv.pages {
+                pages.restore(ops, dma_stream)?;
+                restored_ids.extend(ops.iter().map(|&(_, vb)| vb as i32));
+            } else {
+                for &(src_host_buf, block_id) in ops {
+                    self.validate_kv_block_qsa("prefetch_kv_blocks_batch", block_id, &layout)?;
+                    if src_host_buf.is_null() {
+                        bail!("Qwen4MoeRank::prefetch_kv_blocks_batch: src_host_buf is null");
+                    }
+                    total_bytes += tkv
+                        .copy_prefix_to_virtual_block_host(src_host_buf.byte_add(body), block_id)?;
+                    if let Some((tier, _)) = draft {
+                        total_bytes += tier.copy_prefix_to_virtual_block_host(
+                            src_host_buf.byte_add(layout.draft_kv_offset),
+                            block_id,
+                        )?;
+                    }
+                    restored_ids.push(block_id as i32);
                 }
-                total_bytes +=
-                    tkv.copy_prefix_to_virtual_block_host(src_host_buf.byte_add(body), block_id)?;
-                if let Some((tier, _)) = draft {
-                    total_bytes += tier.copy_prefix_to_virtual_block_host(
-                        src_host_buf.byte_add(layout.draft_kv_offset),
-                        block_id,
-                    )?;
-                }
-                restored_ids.push(block_id as i32);
             }
             tkv.invalidate_virtual_blocks(&sh.kv_arena, &restored_ids, dma_stream)?;
             if let Some((tier, arena)) = draft {

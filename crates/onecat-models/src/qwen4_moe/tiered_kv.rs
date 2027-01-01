@@ -177,6 +177,7 @@ pub(super) fn alloc_qwen4_kv_arena_and_tiered(
     mtp_kv_layers: usize,
     df_kv_per_block: usize,
     mtp_min_hot: Option<usize>,
+    bind: bool,
     max_step_tokens: usize,
     max_batch: usize,
     rank: usize,
@@ -207,7 +208,13 @@ pub(super) fn alloc_qwen4_kv_arena_and_tiered(
             dcp_size,
             qsa_idx_block_bytes,
             mtp_kv_layers,
-            df_kv_per_block + gpu_draft,
+            df_kv_per_block
+                + gpu_draft
+                + if tiered.is_some() && bind {
+                    8 / dcp_size
+                } else {
+                    0
+                },
             tiered,
         )
     };
@@ -253,15 +260,29 @@ pub(super) fn alloc_qwen4_kv_arena_and_tiered(
     let Some((total, hot, draft_hot)) = geom else {
         return Ok((kv_arena, None, native_usable, None));
     };
+    let main_bytes = page(kv_codec) * num_kv_layers;
+    let pages = if bind && draft_hot > 0 {
+        use crate::blocks::ram_pages::RamPages;
+        let payload = main_bytes + draft_page;
+        let index = (num_kv_layers + 1) * qsa_idx_block_bytes;
+        Some(std::sync::Arc::new(RamPages::new(
+            sess, total, dcp_size, dcp_rank, payload, index, stream,
+        )?))
+    } else {
+        None
+    };
     let config = TieredKvConfig {
+        pages,
+        layer_offset: 0,
         total_virtual_blocks: total,
         l1_hot_virtual_blocks: hot,
         max_step_tokens,
         max_miss_capacity: (max_batch * 256).max(max_step_tokens).max(1024),
     };
-    let tier = TieredKvShared::alloc(sess, &kv_arena, config, rank, stream)?;
+    let tier = TieredKvShared::alloc(sess, &kv_arena, config.clone(), rank, stream)?;
     let draft_config = (draft_hot > 0).then_some(TieredKvConfig {
         l1_hot_virtual_blocks: draft_hot,
+        layer_offset: main_bytes,
         ..config
     });
     Ok((kv_arena, Some(tier), total, draft_config))
@@ -744,48 +765,6 @@ impl Qwen4MoeRank {
         } else {
             0
         }
-    }
-
-    pub(super) fn sync_tiered_kv_state_impl(
-        &mut self,
-        sess: &Session,
-        dirty_generations: &[(i32, u64)],
-        overflow_active: bool,
-        stream: OnecatStream,
-    ) -> Result<()> {
-        let Some(ref tkv) = self.shared.tiered_kv else {
-            return Ok(());
-        };
-        let prev = tkv.is_overflow_active();
-        tkv.sync_state(
-            sess,
-            &self.shared.kv_arena,
-            dirty_generations,
-            overflow_active,
-            stream,
-        )?;
-        if let Some(mtp) = self.shared.mtp.as_deref()
-            && let Some(draft) = &mtp.tiered_kv
-        {
-            draft.sync_state(
-                sess,
-                &mtp.kv_arena,
-                dirty_generations,
-                overflow_active,
-                stream,
-            )?;
-        }
-        // When crossing between Fast Path and Active Overflow, active_dummy_kv_block() changes,
-        // so invalidate cached DFlash2/MTP block-table diffs cleanly.
-        if prev != overflow_active {
-            if let Some(ref mut df) = self.dflash2 {
-                df.invalidate_bt_cache();
-            }
-            if let Some(ref mut mtp) = self.mtp {
-                mtp.invalidate_bt_cache();
-            }
-        }
-        Ok(())
     }
 }
 

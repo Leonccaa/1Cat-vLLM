@@ -122,6 +122,7 @@ pub(super) fn sync_tiered_kv_lockstep(
     ctx: &RankCtx,
     st: &mut ActiveRankState,
     dirty_generations: &[(i32, u64)],
+    evicting: bool,
     overflow_active: bool,
     stream: OnecatStream,
 ) -> Result<()> {
@@ -136,6 +137,8 @@ pub(super) fn sync_tiered_kv_lockstep(
             || runner.sync_tiered_kv_state(&ctx.sess, dirty_generations, overflow_active, stream),
         )
     } else if !dirty_generations.is_empty()
+        // Clear old-generation sources before an eviction-only dispatch.
+        || (evicting && st.hicache_host.as_ref().is_some_and(|hc| hc.stripes.is_some()))
         || overflow_active != st.runner.tiered_kv_overflow_active()
     {
         st.runner
@@ -285,6 +288,7 @@ pub(super) fn execute_state_slab_to_hicache_handoff_lockstep(
     ctx: &RankCtx,
     st: &mut ActiveRankState,
     evict_ops: &[HiCacheEvictOp],
+    stream: OnecatStream,
 ) -> Result<()> {
     if !evict_ops.iter().any(|op| {
         op.src_state_slab_slot.is_some()
@@ -306,7 +310,7 @@ pub(super) fn execute_state_slab_to_hicache_handoff_lockstep(
         &ctx.graph_barrier,
         &ctx.lockstep_failed_gen,
         &mut st.lockstep_gen,
-        || hc.capture_state_slab_snapshots(slab, evict_ops),
+        || hc.capture_state_slab_snapshots(slab, evict_ops, stream),
     )
 }
 
@@ -459,9 +463,16 @@ pub(super) fn execute_rank_embed_chunk(
     if let Some(ref mut slab) = st.state_slab {
         slab.finish_ahead()?;
     }
-    execute_state_slab_to_hicache_handoff_lockstep(ctx, st, hicache_evict_ops)?;
+    execute_state_slab_to_hicache_handoff_lockstep(ctx, st, hicache_evict_ops, stream)?;
     if let Some((dirty, overflow)) = tiered {
-        sync_tiered_kv_lockstep(ctx, st, &dirty, overflow, stream)?;
+        sync_tiered_kv_lockstep(
+            ctx,
+            st,
+            &dirty,
+            !hicache_evict_ops.is_empty(),
+            overflow,
+            stream,
+        )?;
     }
     execute_hicache_evicts_lockstep(ctx, st, hicache_evict_ops, stream)?;
     prepare_step_lockstep(ctx, st, step, stream)?;

@@ -19,8 +19,8 @@
 #include <string>
 
 int main() {
-  static_assert(ONECAT_ABI_VERSION == 20407u,
-                "expected 1CatRT 2.0.0 ABI 20407");
+  static_assert(ONECAT_ABI_VERSION == 20411u,
+                "expected 1CatRT 2.0.0 ABI 20411");
   static_assert(sizeof(OnecatMoeSkinnyW2Desc) == 160);
   static_assert(sizeof(OnecatMoeSkinnyNvfp4W2Desc) == 184);
   static_assert(ONECAT_NVFP4_SCALES_FP8 == 0 && ONECAT_NVFP4_SCALES_S6_PLANES == 1,
@@ -213,7 +213,7 @@ int main() {
   static_assert(sizeof(OnecatLayerNormDesc) > 0, "empty desc");
   static_assert(sizeof(OnecatDsaIndexerPrepDesc) > 0, "empty desc");
   static_assert(sizeof(OnecatDcpMqaKvWriteDesc) > 0, "empty desc");
-  static_assert(sizeof(OnecatTieredKvPackDesc) == 80, "OnecatTieredKvPackDesc size");
+  static_assert(sizeof(OnecatTieredKvPackDesc) == 96, "OnecatTieredKvPackDesc size");
   static_assert(offsetof(OnecatTieredKvPackDesc, v_data_bytes_per_block) == 64,
                 "OnecatTieredKvPackDesc::v_data_bytes_per_block offset");
   static_assert(offsetof(OnecatTieredKvPackDesc, v_scale_bytes_per_block) == 68,

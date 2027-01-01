@@ -160,6 +160,8 @@ impl PagedKvArena {
                 .copy_from_host_slice(&phys_ids[..n], dma_stream)?;
             ops_attn::tiered_kv_pack_blocks(
                 &OnecatTieredKvPackDesc {
+                    host_page_ptrs: std::ptr::null(),
+                    host_layer_offset: 0,
                     layer_k_ptrs: packer.d_layer_k_ptrs.as_ptr() as *const *mut c_void,
                     layer_v_ptrs: packer.d_layer_v_ptrs.as_ptr() as *const *mut c_void,
                     layer_ks_ptrs: packer
@@ -280,6 +282,8 @@ impl PagedKvArena {
             }
             ops_attn::tiered_kv_pack_blocks(
                 &OnecatTieredKvPackDesc {
+                    host_page_ptrs: std::ptr::null(),
+                    host_layer_offset: 0,
                     layer_k_ptrs: packer.d_layer_k_ptrs.as_ptr() as *const *mut c_void,
                     layer_v_ptrs: packer.d_layer_v_ptrs.as_ptr() as *const *mut c_void,
                     layer_ks_ptrs: packer

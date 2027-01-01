@@ -546,7 +546,8 @@ pub(super) fn init_mtp_state(
     let kv_arena = PagedKvArena::alloc_dcp(
         sess,
         num_layers,
-        tier.map_or(total_kv_blocks, |(cfg, _)| cfg.l1_hot_virtual_blocks + 1),
+        tier.as_ref()
+            .map_or(total_kv_blocks, |(cfg, _)| cfg.l1_hot_virtual_blocks + 1),
         block_size as usize,
         local_kv_heads as usize,
         head_dim as usize,

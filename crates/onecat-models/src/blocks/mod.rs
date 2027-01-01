@@ -19,6 +19,7 @@ pub mod lm_head_quant;
 pub mod lora;
 pub mod moe_dispatch;
 pub mod nvfp4_experts;
+pub mod ram_pages;
 pub mod sampled_draft;
 mod slot_ring;
 #[cfg(test)]

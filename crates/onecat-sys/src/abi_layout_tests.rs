@@ -12163,6 +12163,16 @@ const EXPECTED_LAYOUT: &[(&str, Option<&str>, usize)] = &[
         offset_of!(ffi::OnecatTieredKvPackDesc, pack_to_staging),
     ),
     (
+        "OnecatTieredKvPackDesc",
+        Some("host_page_ptrs"),
+        offset_of!(ffi::OnecatTieredKvPackDesc, host_page_ptrs),
+    ),
+    (
+        "OnecatTieredKvPackDesc",
+        Some("host_layer_offset"),
+        offset_of!(ffi::OnecatTieredKvPackDesc, host_layer_offset),
+    ),
+    (
         "OnecatTieredKvLayerDesc",
         None,
         size_of::<ffi::OnecatTieredKvLayerDesc>(),
@@ -12301,6 +12311,16 @@ const EXPECTED_LAYOUT: &[(&str, Option<&str>, usize)] = &[
         "OnecatTieredKvLayerDesc",
         Some("phys_hot_dummy"),
         offset_of!(ffi::OnecatTieredKvLayerDesc, phys_hot_dummy),
+    ),
+    (
+        "OnecatTieredKvLayerDesc",
+        Some("host_page_ptrs"),
+        offset_of!(ffi::OnecatTieredKvLayerDesc, host_page_ptrs),
+    ),
+    (
+        "OnecatTieredKvLayerDesc",
+        Some("host_layer_offset"),
+        offset_of!(ffi::OnecatTieredKvLayerDesc, host_layer_offset),
     ),
     (
         "OnecatTieredKvWriteDesc",
@@ -14951,7 +14971,7 @@ fn test_abi_layout() {
 #[test]
 fn test_abi_layout_k8v4() {
     assert_eq!(ffi::OnecatKvCodec::ONECAT_KV_K8V4 as i32, 5);
-    assert_eq!(size_of::<ffi::OnecatTieredKvPackDesc>(), 80);
+    assert_eq!(size_of::<ffi::OnecatTieredKvPackDesc>(), 96);
     assert_eq!(
         offset_of!(ffi::OnecatTieredKvPackDesc, v_data_bytes_per_block),
         64

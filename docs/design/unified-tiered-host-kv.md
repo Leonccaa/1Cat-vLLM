@@ -75,3 +75,9 @@ A single pinned Host RAM budget (`--hicache-gb`) serves both evicted prefixes/se
 Qwen4 MoE shares the RAM left after active KV allocation when both target and native MTP use tiered KV, TP4/DCP2 is active, the prefill lane is disabled and both host prefix and state caches are enabled. This keeps active capacity fixed. Each reusable segment holds one recurrent checkpoint or a set of history rows. A row contains the local indices of both DCP owners and the KV payload of the local owner. The existing transfer path copies that payload.
 
 The scheduler exchanges at most one segment per dispatch, protects readers and pending writes, and reuses invalid or redundant state first. If ranks disagree on geometry, history and state spill are disabled together. The engine keeps the existing separate budgets and copy offsets on other configurations or if the remaining budget cannot hold three page-aligned segments with at least one complete row each.
+
+### Rebinding retained KV pages
+
+With the same geometry, `ONECAT_RAM_POOL=bind` opts into page rebinding. The target and native draft use one mapped body per physical page. The device follows a page table shared by these layers. On restore, a new virtual block can reference a retained page owned by the same DCP rank. The next writable generation takes a spare page. Before a history segment becomes state storage again, surviving readers are moved together to pages outside that segment.
+
+The default remains the per-layer copy path. Rebinding trades host payload copies for device table updates and occasional relocation. Index rows and state transfers still move. Rebuild the runtime and backend together after the descriptor change.

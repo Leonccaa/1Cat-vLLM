@@ -437,6 +437,8 @@ impl RankHiCacheHost {
             num_prefix_state_slots,
             gdn_slot_bytes,
         ) && plan.prefix_state.l2_host_bytes_per_rank as usize >= gdn_slot_bytes;
+        let layout = runner.ram_stripe_layout();
+        let binding = layout.as_ref().is_some_and(|l| l.pages.is_some());
         let stripes = if host_backed
             && state_tier
             && plan.host_kv.active_sparse_enabled()
@@ -445,7 +447,7 @@ impl RankHiCacheHost {
             && plan.dcp_size == 2
             && plan.prefix_state.l2_host_bytes_per_rank as usize
                 >= ops_mem::prefaulted_bytes(gdn_slot_bytes)
-            && let Some(layout) = runner.ram_stripe_layout()
+            && let Some(layout) = layout
         {
             Stripes::new(
                 sess,
@@ -458,6 +460,11 @@ impl RankHiCacheHost {
         } else {
             None
         };
+        // Bound pages require owner-aligned history. Keep active pages only
+        // when a complete shared pool does not fit.
+        if binding && stripes.is_none() {
+            return Ok(None);
+        }
         let (kv_budget, max_gdn_host_bufs) = if let Some(s) = &stripes {
             runner.enable_ram_stripes();
             (s.slots() * s.charge(), s.count - 2)
@@ -593,6 +600,7 @@ impl RankHiCacheHost {
         &mut self,
         state_slab: &mut super::host_state_slab::HostStateSlab,
         evict_ops: &[HiCacheEvictOp],
+        stream: OnecatStream,
     ) -> Result<()> {
         // Finish any prior async D2H into `state_slab` and any prior H2D reading recycled `gdn_bufs`.
         state_slab.sync_stream()?;
@@ -607,7 +615,7 @@ impl RankHiCacheHost {
                     .stripes
                     .as_mut()
                     .context("missing RAM history stripes")?
-                    .release_tail(op.l2_slot_id),
+                    .release_tail(op.l2_slot_id, stream)?,
                 _ => {}
             }
         }

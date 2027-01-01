@@ -77,12 +77,7 @@ pub const fn spec_graph_key(base: u64, bucket_size: usize, k: usize, max_k: usiz
     }
 }
 
-/// Per-rank costs of storing one local body and both DCP owners' indices.
-pub struct RamStripeLayout {
-    pub body_bytes: usize,
-    pub index_bytes: usize,
-    pub active_registered_bytes: usize,
-}
+pub use blocks::ram_pages::StripeLayout as RamStripeLayout;
 
 /// Common per-rank model execution interface used by `onecat-engine`.
 pub trait ModelRunner: Send {
