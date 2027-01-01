@@ -685,3 +685,6 @@ fn an_embedding_request_leaves_no_state_behind_that_waits_for_a_step() {
     assert_eq!(states.count(), 2);
     sched.free_temp_embed_seq(temp, slot);
 }
+
+#[path = "ram_restore_tests.rs"]
+mod ram_restore_tests;

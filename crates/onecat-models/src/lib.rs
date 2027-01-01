@@ -26,10 +26,8 @@ pub mod qwen4_moe;
 pub mod recipe;
 mod runner_io;
 
-use std::ffi::c_void;
-use std::path::Path;
-use std::sync::Barrier;
-use std::sync::atomic::AtomicBool;
+use std::sync::{Barrier, atomic::AtomicBool};
+use std::{ffi::c_void, path::Path};
 
 use anyhow::{Result, bail};
 use onecat_ops::{Comm, Event, GraphCache, HostMutPtr, HostPtr, OnecatStream, Session};
@@ -77,6 +75,13 @@ pub const fn spec_graph_key(base: u64, bucket_size: usize, k: usize, max_k: usiz
     } else {
         base + ((k as u64) << 8) + bucket_size as u64
     }
+}
+
+/// Per-rank costs of storing one local body and both DCP owners' indices.
+pub struct RamStripeLayout {
+    pub body_bytes: usize,
+    pub index_bytes: usize,
+    pub active_registered_bytes: usize,
 }
 
 /// Common per-rank model execution interface used by `onecat-engine`.
@@ -190,6 +195,13 @@ pub trait ModelRunner: Send {
 
     /// Cap sparse prefill splits by the common L1 budget, measured in virtual blocks.
     fn limit_tiered_prefill(&mut self, _blocks: usize) {}
+
+    fn ram_stripe_layout(&self) -> Option<RamStripeLayout> {
+        None
+    }
+
+    /// Switch copy offsets only after the engine has allocated shared segments.
+    fn enable_ram_stripes(&mut self) {}
 
     /// Pinned RAM already allocated to the active KV pool on this rank.
     fn active_kv_host_bytes(&self) -> usize {

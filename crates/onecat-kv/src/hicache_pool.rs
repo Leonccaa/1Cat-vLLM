@@ -9,12 +9,61 @@ use anyhow::{Result, bail};
 
 use crate::block_pool::{PagedKvPool, PrefixMatch, SequenceKvState};
 use crate::hicache::{
-    HICACHE_DROP_GDN_ONLY_L1_BLOCK, HICACHE_SKIP_KV_EVICT_L1_BLOCK, HiCacheEvictOp, HiCacheMetrics,
-    HiCachePrefetchOp, L2HostHiCache, PrefixL2Match,
+    HICACHE_SKIP_KV_EVICT_L1_BLOCK, HiCacheEvictOp, HiCacheMetrics, HiCachePrefetchOp,
+    L2HostHiCache, PrefixL2Match,
 };
 use crate::radix_cache::{PrefixKey, TextBlockHashIter, root_prefix_seed};
 
 impl PagedKvPool {
+    /// An old turn can still be the GPU parent of a newer turn in HiCache.
+    /// Keep its KV evictable unless the turn itself has a host snapshot.
+    /// An unanchored GPU hit would hide that snapshot from the L2 lookup.
+    pub fn discard_superseded_state(&mut self, hash: u64) {
+        if self
+            .hicache
+            .as_ref()
+            .is_some_and(|l2| l2.striped() && !l2.has_gdn_snapshot(hash))
+        {
+            self.radix.detach_state_anchor(hash, false);
+        } else {
+            self.reclaim_unit_evicted_state(hash, &crate::HybridStateKind::GdnSlot(-1), false);
+        }
+    }
+
+    pub(crate) fn pop_radix_leaf(&mut self) -> Option<i32> {
+        // A single-key leaf disappears during the pop. Its predecessor can
+        // be the last block of a different (previously split) radix edge.
+        let next = self.hicache.as_ref().filter(|h| h.striped()).and_then(|_| {
+            let &(_, _, id) = self.radix.evictable_leaves.first()?;
+            let leaf = self.radix.node(id)?;
+            match leaf.keys.as_slice() {
+                [.., prev, _] => Some(*prev),
+                _ => self.radix.node(leaf.parent?)?.keys.last().copied(),
+            }
+        });
+        let evicted = self.radix.evict_blocks(1);
+        let id = *evicted.block_ids.first()?;
+        if let Some(l2) = &mut self.hicache {
+            let hash = evicted.hashes[0];
+            let op = l2.record_evict(hash, id as usize, None, None);
+            l2.note_leaf_pop(hash, next, op.is_some());
+            if let Some(op) = op {
+                self.overflow_mode_latched |= l2.striped();
+                self.pending_evict_ops.push(op);
+            }
+        }
+        self.evicted_hashes.extend(evicted.hashes);
+        Some(id)
+    }
+
+    // The tail can fit while another DCP owner has only pinned slots.
+    // Don't spend a snapshot on a chain known to have lost a block.
+    pub(crate) fn can_attach_state(&self, reclaimed: &[u64]) -> bool {
+        self.hicache
+            .as_ref()
+            .is_some_and(|l2| !l2.striped() || reclaimed.iter().all(|&h| l2.contains(h)))
+    }
+
     /// Enables the bounded L2 CPU host HiCache backing evicted L1 KV blocks & GDN snapshots.
     pub fn enable_hicache(&mut self, max_bytes: usize, bytes_per_block: usize) {
         if max_bytes > 0 && bytes_per_block > 0 {
@@ -23,6 +72,20 @@ impl PagedKvPool {
         } else {
             self.hicache = None;
         }
+    }
+
+    pub fn has_striped_history(&self) -> bool {
+        self.hicache.as_ref().is_some_and(L2HostHiCache::striped)
+    }
+
+    pub fn stripe_history(
+        &mut self,
+        rows: usize,
+        segments: usize,
+    ) -> Option<crate::hicache::Segments> {
+        self.hicache
+            .as_mut()
+            .and_then(|h| h.enable_stripes(rows, segments))
     }
 
     /// Caps concurrent host GDN/SWA snapshots tracked in L2 to match `RankHiCacheHost`.
@@ -95,7 +158,7 @@ impl PagedKvPool {
         // Do not recreate that buffer after applying the drop directives.
         if let Some(l2) = &self.hicache {
             self.pending_evict_ops.retain_mut(|op| {
-                if op.l1_block_id == HICACHE_DROP_GDN_ONLY_L1_BLOCK {
+                if op.is_drop() {
                     return true;
                 }
                 if l2.slot_of(op.block_hash) != Some(op.l2_slot_id) {
@@ -169,7 +232,7 @@ impl PagedKvPool {
         }
         let mut updated_existing = false;
         for op in self.pending_evict_ops.iter_mut().rev() {
-            if op.block_hash == block_hash && op.l1_block_id != HICACHE_DROP_GDN_ONLY_L1_BLOCK {
+            if op.block_hash == block_hash && !op.is_drop() {
                 op.gdn_snapshot_slot = Some(gdn_snapshot_slot);
                 updated_existing = true;
                 break;
@@ -210,7 +273,7 @@ impl PagedKvPool {
         }
         let mut updated_existing = false;
         for op in self.pending_evict_ops.iter_mut().rev() {
-            if op.block_hash == block_hash && op.l1_block_id != HICACHE_DROP_GDN_ONLY_L1_BLOCK {
+            if op.block_hash == block_hash && !op.is_drop() {
                 op.gdn_snapshot_slot = None;
                 op.src_state_slab_slot = Some(state_slab_slot);
                 updated_existing = true;
@@ -579,6 +642,9 @@ impl PagedKvPool {
             },
         );
 
+        if !prefetch_ops.is_empty() && self.hicache.as_ref().is_some_and(|h| h.striped()) {
+            self.overflow_mode_latched = true;
+        }
         Ok((
             PrefixMatch {
                 cached_tokens,

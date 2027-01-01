@@ -431,6 +431,10 @@ impl TieredKvShared {
         self.num_layers * self.compact_page_bytes
     }
 
+    pub(crate) fn registered_bytes(&self) -> usize {
+        self.num_layers * ops_mem::prefaulted_bytes(self.host_pages * self.compact_page_bytes)
+    }
+
     pub(crate) fn host_bytes(&self) -> usize {
         self.host_pages * self.host_bytes_per_virtual_block()
     }
