@@ -206,11 +206,12 @@ OnecatStatus onecat_norm_damp_gate_exit_fp16(const OnecatDampGateDesc* desc,
 
 namespace {
 __global__ __launch_bounds__(256) void f32_to_f16_vec4_kernel(
-    const float* __restrict__ src, __half* __restrict__ dst, int64_t numel) {
+    const float* __restrict__ src, __half* __restrict__ dst, int64_t numel,
+    bool vec_ok) {
   const int64_t idx = (static_cast<int64_t>(blockIdx.x) * blockDim.x +
                        static_cast<int64_t>(threadIdx.x)) *
                       4;
-  if (idx + 3 < numel) {
+  if (vec_ok && idx + 3 < numel) {
     const float4 v = *reinterpret_cast<const float4*>(src + idx);
     half2 h0 = __float22half2_rn(make_float2(v.x, v.y));
     half2 h1 = __float22half2_rn(make_float2(v.z, v.w));
@@ -238,10 +239,13 @@ extern "C" OnecatStatus onecat_norm_f32_to_f16(const float* src_fp32,
   if (dev_guard.err != cudaSuccess) {
     return onecat::detail::check_cuda(dev_guard.err, "onecat_norm_f32_to_f16");
   }
+  const bool vec_ok =
+      ((reinterpret_cast<uintptr_t>(src_fp32) & 15u) == 0u) &&
+      ((reinterpret_cast<uintptr_t>(dst_fp16) & 7u) == 0u);
   const int64_t n4 = (numel + 3) / 4;
   const unsigned blocks = static_cast<unsigned>((n4 + 255) / 256);
   f32_to_f16_vec4_kernel<<<blocks, 256, 0,
                            onecat::detail::unwrap_stream(stream)>>>(
-      src_fp32, static_cast<__half*>(dst_fp16), numel);
+      src_fp32, static_cast<__half*>(dst_fp16), numel, vec_ok);
   return check_kernel_launch("onecat_norm_f32_to_f16");
 }

@@ -20,7 +20,9 @@ static __device__ __forceinline__ int32_t mla_dcp_filter_block(
     int32_t vb, int32_t dcp_mask, int32_t dcp_shift, int32_t dcp_rank,
     int32_t virtual_dummy_block, int32_t phys_dummy_block) {
   if (vb < 0) return -1;
-  if (vb == virtual_dummy_block) return phys_dummy_block;
+  if (virtual_dummy_block > 0 && vb == virtual_dummy_block) {
+    return phys_dummy_block;
+  }
   if (dcp_mask == 0) return vb;
   return ((vb & dcp_mask) == dcp_rank) ? (vb >> dcp_shift) : -1;
 }

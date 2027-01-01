@@ -1156,13 +1156,14 @@ OnecatStatus onecat_attn_mla_dcp_latent576_p2p(
     if (sm_st != ONECAT_OK) return sm_st;
     sm_st = onecat::mla576_prefill::ensure_m576_prefill_h64_p2p_smem(target_dev);
     if (sm_st != ONECAT_OK) return sm_st;
-    if (comm != nullptr && desc->q_fp16 && desc->out_local_fp16 && desc->lse_local_fp32) {
+    if (comm != nullptr && desc->q_fp16 != nullptr &&
+        desc->out_local_fp16 != nullptr) {
       const void* q_arr[kMaxP2PRanks] = {};
       void* o_arr[kMaxP2PRanks] = {};
       void* l_arr[kMaxP2PRanks] = {};
-      if (!p2p_exchange_3ptrs_cached(comm, desc->q_fp16, desc->out_local_fp16,
-                                     desc->lse_local_fp32, /*allow_barrier=*/true,
-                                     q_arr, o_arr, l_arr)) {
+      if (!onecat::comm::p2p_exchange_3ptrs_cached(
+              comm, desc->q_fp16, desc->out_local_fp16, nullptr,
+              /*allow_barrier=*/true, q_arr, o_arr, l_arr)) {
         onecat::detail::set_last_error(
             "onecat_attn_mla_dcp_latent576_p2p: pre-register requires 4-GPU NVLink P2P");
         return ONECAT_ERR_UNSUPPORTED;
@@ -1193,9 +1194,15 @@ OnecatStatus onecat_attn_mla_dcp_latent576_p2p(
   const void* q_arr[kMaxP2PRanks] = {};
   void* o_arr[kMaxP2PRanks] = {};
   void* l_arr[kMaxP2PRanks] = {};
-  if (!p2p_exchange_3ptrs_cached(comm, desc->q_fp16, desc->out_local_fp16,
-                                 desc->lse_local_fp32, !is_capturing,
-                                 q_arr, o_arr, l_arr)) {
+  const bool xchg_ok =
+      is_capturing
+          ? onecat::comm::p2p_exchange_3ptrs_cached(
+                comm, desc->q_fp16, desc->out_local_fp16, desc->lse_local_fp32,
+                /*allow_barrier=*/false, q_arr, o_arr, l_arr)
+          : onecat::comm::p2p_exchange_3ptrs(
+                comm, desc->q_fp16, desc->out_local_fp16, desc->lse_local_fp32,
+                q_arr, o_arr, l_arr);
+  if (!xchg_ok) {
     onecat::detail::set_last_error(
         is_capturing
             ? "onecat_attn_mla_dcp_latent576_p2p: peer pointers not pre-registered"

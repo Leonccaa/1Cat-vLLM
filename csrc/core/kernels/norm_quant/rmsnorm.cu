@@ -958,7 +958,7 @@ __global__ __launch_bounds__(256, 4) void tensor_pack_fp32_to_fp16_5120_kernel(
   __syncthreads();
 
   const float gmax = s_wmax[0];
-  const float scale = (gmax > 0.0f && isfinite(gmax)) ? (gmax * (1.0f / 32768.0f)) : 0.0f;
+  const float scale = (gmax >= 1e-30f && isfinite(gmax)) ? (gmax * (1.0f / 32768.0f)) : 0.0f;
   const float inv_s = (scale > 0.0f) ? (1.0f / scale) : 0.0f;
   if (tid == 0) dst_scales[row] = scale;
 
@@ -1005,7 +1005,7 @@ __global__ __launch_bounds__(256, 4) void tensor_pack_fp32_to_fp16_gen_kernel(
   __syncthreads();
 
   const float gmax = s_wmax[0];
-  const float scale = (gmax > 0.0f && isfinite(gmax)) ? (gmax * (1.0f / 32768.0f)) : 0.0f;
+  const float scale = (gmax >= 1e-30f && isfinite(gmax)) ? (gmax * (1.0f / 32768.0f)) : 0.0f;
   const float inv_s = (scale > 0.0f) ? (1.0f / scale) : 0.0f;
   if (tid == 0) dst_scales[row] = scale;
 

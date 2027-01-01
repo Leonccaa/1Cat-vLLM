@@ -577,7 +577,7 @@ __global__ __launch_bounds__(512, 2) void v41_mhc_expand_pack_fp16_scaled_h5120_
       g = fmaxf(g, __shfl_xor_sync(0xFFFFFFFFu, g, mask));
     }
     if (lane == 0) {
-      const float scale = (g > 0.0f && isfinite(g)) ? (g * (1.0f / 32768.0f)) : 0.0f;
+      const float scale = (g >= 1e-30f && isfinite(g)) ? (g * (1.0f / 32768.0f)) : 0.0f;
       const float inv_s = (scale > 0.0f) ? (1.0f / scale) : 0.0f;
       dst_scales[static_cast<int64_t>(tok) * 4 + wid] = scale;
       s_invs[wid] = inv_s;
@@ -693,7 +693,7 @@ __global__ __launch_bounds__(256, 2) void v41_mhc_expand_pack_fp16_scaled_gen_ke
       g = fmaxf(g, __shfl_xor_sync(0xFFFFFFFFu, g, mask));
     }
     if (lane == 0) {
-      const float scale = (g > 0.0f && isfinite(g)) ? (g * (1.0f / 32768.0f)) : 0.0f;
+      const float scale = (g >= 1e-30f && isfinite(g)) ? (g * (1.0f / 32768.0f)) : 0.0f;
       const float inv_s = (scale > 0.0f) ? (1.0f / scale) : 0.0f;
       dst_scales[static_cast<int64_t>(tok) * 4 + wid] = scale;
       s_invs[wid] = inv_s;
