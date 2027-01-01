@@ -66,7 +66,7 @@ typedef struct OnecatPagedLatentInt8WriteDesc {
   int32_t num_tokens;
   int32_t max_blocks_per_seq;
   int32_t block_size;
-  int32_t ratio;                   // 1, 2 or 4 (4: csrc/sm70 only)
+  int32_t ratio;                   // 1, 2 or 4 (4: csrc/sm70 and csrc/sm75)
   int32_t dim;                     // 512 or 128 (multiple of 64)
   int32_t dcp_size;                // 1, 2, 4, 8
   int32_t dcp_rank;                // [0, dcp_size)
@@ -122,7 +122,7 @@ typedef struct OnecatMlaIndexInt8Desc {
   int32_t page_size_comp;          // block_size / ratio (4, 8 or 16)
   int32_t max_blocks_per_seq;
   int32_t max_owned_blocks;
-  int32_t ratio;                   // 1, 2 or 4 (4: Mode A of csrc/sm70 only)
+  int32_t ratio;                   // 1, 2 or 4 (4: Mode A of csrc/sm70 and csrc/sm75)
   int32_t max_comp_len;
   int32_t score_stride;
   int32_t num_cand_blocks;         // Mode B count (e.g. 2048); 0 in Mode A
