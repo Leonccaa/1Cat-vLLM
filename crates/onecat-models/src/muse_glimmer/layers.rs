@@ -25,10 +25,13 @@ use onecat_ops::{
 };
 
 use crate::LinearWeight;
+use onecat_weights::lora::PeftLoraTarget as Target;
+
 use crate::blocks::dense_ops::{
     DenseLinearExCall, supports_k16_activation, try_forward_dense_linear_ex,
 };
 use crate::blocks::dflash2::DFlash2Shared;
+use crate::blocks::lora::{LayerLora, LoraPool};
 use crate::blocks::{LayerCancelPacer, PagedKvArena, StepCancelContext, require_comm};
 
 use super::attention::{StepShape, write_kv_and_attend};
@@ -54,6 +57,7 @@ pub(super) fn forward_backbone(
     stream: OnecatStream,
     vision: Option<&mut super::vision::MuseGlimmerVisionState>,
     two_part: Option<&StagedParts>,
+    lora: Option<&LoraPool>,
 ) -> Result<bool> {
     if num_tokens <= 0 || num_seqs <= 0 {
         return Ok(true);
@@ -152,6 +156,8 @@ pub(super) fn forward_backbone(
             return Ok(false);
         }
 
+        let lora = lora.map_or_else(LayerLora::default, |pool| pool.layer(i));
+
         // 2a. Q / Gate / K / V projection (4-way fused EX on M <= 512, exact fallback otherwise).
         project_qkvg(
             sess,
@@ -165,6 +171,7 @@ pub(super) fn forward_backbone(
             ws_bytes,
             stream,
         )?;
+        lora.qgkv(&sc.d_hidden, &sc.d_q, &sc.d_gate, &sc.d_k, &sc.d_v, stream)?;
 
         // 2b, 2c. QK-Norm, RoPE and KV write, then the gated PagedAttention.
         write_kv_and_attend(
@@ -189,7 +196,7 @@ pub(super) fn forward_backbone(
         // 2d. `o_proj` (DirectPush when eligible) -> post-attn norm (1e-8) -> res add -> pre-FFN norm.
         let did_attn_dp = forward_row_parallel_dp(
             sess,
-            dp.as_ref(),
+            dp.as_ref().filter(|_| !lora.has(Target::OProj)),
             &l.o_proj,
             DevicePtr::from_buf(&sc.d_attn_out),
             DevicePtr::null(),
@@ -200,6 +207,7 @@ pub(super) fn forward_backbone(
             ws_bytes,
             stream,
         )?;
+        lora.apply(Target::OProj, &sc.d_attn_out, &sc.d_hidden, stream)?;
         let want_mlp_k16 = in_k16_range && supports_k16_activation(&l.mlp_gate_up_proj);
         let mlp_in_k16_valid = ar_sandwich_norm(
             comm,
@@ -227,13 +235,14 @@ pub(super) fn forward_backbone(
             in_k16_range,
             sh.inter_local,
             num_tokens,
+            lora,
             ws_ptr,
             ws_bytes,
             stream,
         )?;
         let did_mlp_dp = forward_row_parallel_dp(
             sess,
-            dp.as_ref(),
+            dp.as_ref().filter(|_| !lora.has(Target::DownProj)),
             &l.mlp_down_proj,
             DevicePtr::from_buf(&sc.d_mlp_mid),
             if mid_k16_valid {
@@ -248,6 +257,8 @@ pub(super) fn forward_backbone(
             ws_bytes,
             stream,
         )?;
+
+        lora.apply(Target::DownProj, &sc.d_mlp_mid, &sc.d_hidden, stream)?;
 
         // 2f. Post-FFN norm (1e-8, 1+w) -> res add -> next `input_layernorm` (1+w) OR `final_norm` (w).
         let (next_norm, next_gemma, want_next_k16) = if i + 1 < num_layers {
@@ -389,6 +400,7 @@ fn project_swiglu_mlp(
     want_k16: bool,
     inter_local: i32,
     num_tokens: i32,
+    lora: LayerLora<'_>,
     ws_ptr: DeviceMutPtr,
     ws_bytes: usize,
     stream: OnecatStream,
@@ -399,7 +411,7 @@ fn project_swiglu_mlp(
     } else {
         DevicePtr::null()
     };
-    if num_tokens <= 512 {
+    if num_tokens <= 512 && !lora.gate_up_active() {
         let ws = [&l.mlp_gate_up_proj];
         let outs = [(DeviceMutPtr::from_buf(&sc.d_mlp_mid), inter_local)];
         let (ran, wrote_k16) = try_forward_dense_linear_ex(
@@ -436,6 +448,7 @@ fn project_swiglu_mlp(
         ws_bytes,
         stream,
     )?;
+    lora.gate_up(&sc.d_hidden, &sc.d_gate_up, stream)?;
     ops_norm::silu_and_mul_fp16(
         DevicePtr::from_buf(&sc.d_gate_up),
         DeviceMutPtr::from_buf(&sc.d_mlp_mid),

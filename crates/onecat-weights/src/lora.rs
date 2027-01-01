@@ -28,10 +28,12 @@ pub enum PeftLoraTarget {
     GateProj,
     UpProj,
     DownProj,
+    /// `self_attn.gate_proj` of Muse Glimmer: the gate on the attention's output.
+    AttnGateProj,
 }
 
 impl PeftLoraTarget {
-    pub const ALL: [Self; 7] = [
+    pub const ALL: [Self; 8] = [
         Self::QProj,
         Self::KProj,
         Self::VProj,
@@ -39,13 +41,19 @@ impl PeftLoraTarget {
         Self::GateProj,
         Self::UpProj,
         Self::DownProj,
+        Self::AttnGateProj,
     ];
 
     #[inline]
     pub const fn is_col_parallel(self) -> bool {
         matches!(
             self,
-            Self::QProj | Self::KProj | Self::VProj | Self::GateProj | Self::UpProj
+            Self::QProj
+                | Self::KProj
+                | Self::VProj
+                | Self::GateProj
+                | Self::UpProj
+                | Self::AttnGateProj
         )
     }
 
@@ -61,7 +69,7 @@ impl PeftLoraTarget {
             Self::KProj => "k_proj",
             Self::VProj => "v_proj",
             Self::OProj => "o_proj",
-            Self::GateProj => "gate_proj",
+            Self::GateProj | Self::AttnGateProj => "gate_proj",
             Self::UpProj => "up_proj",
             Self::DownProj => "down_proj",
         }
@@ -238,6 +246,9 @@ fn parse_peft_tensor_key(key: &str) -> Option<(usize, PeftLoraTarget, LoraMatrix
         "k_proj" => PeftLoraTarget::KProj,
         "v_proj" => PeftLoraTarget::VProj,
         "o_proj" => PeftLoraTarget::OProj,
+        "gate_proj" if matches!(parts[prefix_end - 2], "self_attn" | "attn") => {
+            PeftLoraTarget::AttnGateProj
+        }
         "gate_proj" => PeftLoraTarget::GateProj,
         "up_proj" => PeftLoraTarget::UpProj,
         "down_proj" => PeftLoraTarget::DownProj,
@@ -258,6 +269,7 @@ fn parse_peft_tensor_key(key: &str) -> Option<(usize, PeftLoraTarget, LoraMatrix
                 | PeftLoraTarget::KProj
                 | PeftLoraTarget::VProj
                 | PeftLoraTarget::OProj
+                | PeftLoraTarget::AttnGateProj
         ),
         ["mlp" | "feed_forward"] => matches!(
             target,
@@ -336,6 +348,17 @@ pub fn load_peft_lora_dir(
     adapter_dir: &Path,
     tp_rank: usize,
     tp_size: usize,
+) -> Result<LoadedPeftLora> {
+    load_peft_lora_dir_for_kv_heads(adapter_dir, tp_rank, tp_size, None)
+}
+
+/// `load_peft_lora_dir` for a model of `kv_heads` KV heads: with fewer heads than ranks,
+/// `tp_size / kv_heads` neighbouring ranks hold the same head whole, as its packed weights do.
+pub fn load_peft_lora_dir_for_kv_heads(
+    adapter_dir: &Path,
+    tp_rank: usize,
+    tp_size: usize,
+    kv_heads: Option<usize>,
 ) -> Result<LoadedPeftLora> {
     if tp_size == 0 || tp_rank >= tp_size {
         bail!("invalid TP coordinates: tp_rank={tp_rank}, tp_size={tp_size}");
@@ -442,14 +465,18 @@ pub fn load_peft_lora_dir(
                 full_out,
             )
         } else if target.is_col_parallel() {
-            if !full_out.is_multiple_of(tp_size) {
+            let is_kv = matches!(target, PeftLoraTarget::KProj | PeftLoraTarget::VProj);
+            let parts = kv_heads
+                .filter(|&n| is_kv && n > 0 && n < tp_size)
+                .unwrap_or(tp_size);
+            if !full_out.is_multiple_of(parts) || !tp_size.is_multiple_of(parts) {
                 bail!(
-                    "col-parallel LoRA '{}' out_features={full_out} not divisible by tp_size={tp_size}",
+                    "col-parallel LoRA '{}' out_features={full_out} not divisible into {parts} parts for tp_size={tp_size}",
                     b_key
                 );
             }
-            let local_out = full_out / tp_size;
-            let row_start = tp_rank * local_out;
+            let local_out = full_out / parts;
+            let row_start = tp_rank / (tp_size / parts) * local_out;
             (
                 src.read_tensor_vec(&a_key)?,
                 src.read_row_slice(&b_key, row_start, local_out)?,
