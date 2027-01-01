@@ -135,3 +135,72 @@ fn a_page_keeps_its_dcp_shard_in_a_full_pool_with_hicache() {
         pool.radix.assert_invariants();
     }
 }
+
+#[test]
+fn dcp2_alloc_block_for_logical_does_not_over_evict_other_shards_when_preferred_pinned() {
+    // 8 blocks (`0..8`), block_size=4, DCP=2 -> even shard {0,2,4,6}, odd shard {1,3,5,7}.
+    let mut pool = PagedKvPool::new(8, 4, true).with_dcp_size(2);
+
+    // Populate RadixCache with 4 distinct 2-block prefixes ([even, odd]) so all 8 blocks live
+    // in RadixCache and `free_unhashed_count == 0`.
+    let prefixes: Vec<Vec<i32>> = (1..=4i32)
+        .map(|k| (0..8).map(|i| k * 100 + i).collect())
+        .collect();
+    for (idx, p) in prefixes.iter().enumerate() {
+        let sid = (idx + 1) as u64;
+        pool.register_sequence(sid, p, true).unwrap();
+        pool.append_slots(sid, p.len()).unwrap();
+        pool.commit_prefix_blocks(sid, p);
+        pool.free_sequence(sid);
+    }
+    assert_eq!(pool.free_unhashed_count, 0);
+    assert_eq!(pool.radix.evictable_blocks(), 8);
+
+    // Pin ALL 4 even root blocks via 4 active 5-token sequences (1 full cached block + 1 uncached
+    // token so `register_sequence` pins the root block) while leaving all 4 odd leaf blocks
+    // (`1, 3, 5, 7`) unpinned and cached in RadixCache.
+    for (idx, p) in prefixes.iter().enumerate() {
+        let sid = (10 + idx) as u64;
+        let m = pool.register_sequence(sid, &p[..5], true).unwrap();
+        assert_eq!(m.cached_blocks, 1);
+    }
+    assert_eq!(pool.free_unhashed_count, 0);
+    assert_eq!(pool.radix.evictable_blocks(), 4);
+
+    // Request a single `lp=0` (preferred shard 0 = even) block when shard 0 has ZERO free and
+    // ZERO evictable blocks. Must evict AT MOST ONE odd fallback block instead of wiping all 4
+    // cached odd blocks across shard 1.
+    let alloc = pool.alloc_block_for_logical(0).unwrap();
+    assert_eq!((alloc as usize) % 2, 1);
+    assert_eq!(pool.free_unhashed_count, 0);
+    assert_eq!(pool.radix.evictable_blocks(), 3);
+    pool.release_block(alloc);
+
+    // Now shard 1 has 1 unhashed free block (`alloc`) and 3 cached RadixCache blocks.
+    // Another `lp=0` request must take the unhashed fallback block with ZERO RadixCache evictions.
+    assert_eq!(pool.free_unhashed_count, 1);
+    let alloc2 = pool.alloc_block_for_logical(0).unwrap();
+    assert_eq!(alloc2, alloc);
+    assert_eq!(pool.radix.evictable_blocks(), 3);
+    pool.release_block(alloc2);
+
+    // All 3 remaining cached 2-block prefixes must still hit both blocks in RadixCache.
+    for idx in 0..4 {
+        pool.free_sequence((10 + idx) as u64);
+    }
+    let full_hits = prefixes
+        .iter()
+        .enumerate()
+        .filter(|(idx, p)| {
+            let sid = (30 + idx) as u64;
+            let mut probe = p.to_vec();
+            probe.push(999);
+            let m = pool.register_sequence(sid, &probe, true).unwrap();
+            pool.free_sequence(sid);
+            m.cached_blocks == 2
+        })
+        .count();
+    assert_eq!(full_hits, 3);
+    assert_eq!(pool.free_blocks(), scan_free(&pool));
+    pool.radix.assert_invariants();
+}

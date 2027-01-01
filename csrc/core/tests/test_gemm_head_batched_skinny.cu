@@ -9,9 +9,10 @@
 // the same product (x two bytes off its alignment, one of the other calls) shows that the kernel's
 // bytes are not what cuBLAS returns; cuBLAS's own bytes can move with the alignment of x, so they
 // are no reference for a product left to cuBLAS.
-//   T1  every row count up to 18 and 40 for three shapes: the result against a double precision
-//       host reference and against cuBLAS, the kernel's bytes on the expected side only, nothing
-//       written behind the last row.
+//   T0  row i of a call of any served number of rows has the bytes of the call of row i alone.
+//   T1  every row count up to 18 and 40 for the projections of GLM-5.3-Flash (64 and 32 heads)
+//       and one more shape: the result against a double precision host reference and against
+//       cuBLAS, the kernel's bytes on the expected side only, nothing written behind the last row.
 //   T2  the edges of the range (heads, k, n, CTA count, weight volume, the tile) at the first
 //       and the last served row count: the kernel's bytes on the expected side only.
 //   T3  w off the alignment: not the kernel's bytes. out off the alignment: the kernel's bytes.
@@ -32,6 +33,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <iterator>
 #include <random>
 #include <vector>
 
@@ -111,14 +113,14 @@ bool kernel_fits(Shape s, int m) {
 }
 
 // What the entry must do, as literals of the architecture: the first and the last row count it
-// sends to the kernel, and for the edges of the range a shape just inside and one just outside
-// (at those two row counts).
+// sends to the kernel, for the edges of the range a shape just inside and one just outside (at
+// those two row counts), and more shapes whose rows T0 compares.
 struct Edge {
   Shape shape;
   bool served;
   const char* what;
 };
-constexpr int kFirstRow = 2;
+constexpr int kFirstRow = 1;
 constexpr Edge kTuringEdges[] = {
     {{4, 1024, 256}, true, "4 heads"},          {{3, 1024, 512}, false, "below 4 heads"},
     {{128, 160, 256}, true, "128 heads"},       {{129, 160, 256}, false, "above 128 heads"},
@@ -129,7 +131,13 @@ constexpr Edge kTuringEdges[] = {
     {{48, 128, 256}, false, "k below 160"},      {{16, 1056, 256}, false, "k above 1024"},
 };
 constexpr Edge kVoltaEdges[] = {
-    {{64, 128, 256}, true, "64 CTAs"},          {{63, 128, 256}, false, "63 CTAs"},
+    {{64, 128, 256}, true, "64 CTAs"},          {{63, 128, 256}, false, "63 CTAs at k 128"},
+    {{32, 160, 256}, true, "32 CTAs"},          {{31, 160, 256}, false, "31 CTAs"},
+    {{16, 512, 512}, true, "32 CTAs, n 512"},   {{32, 152, 256}, false, "k 152 at 32 CTAs"},
+    {{40, 896, 256}, true, "k 896 at 40 CTAs"}, {{40, 904, 256}, false, "k 904 at 40 CTAs"},
+    {{41, 384, 256}, true, "k 384 at 41 CTAs"}, {{41, 392, 256}, false, "k 392 at 41 CTAs"},
+    {{63, 384, 256}, true, "k 384 at 63 CTAs"}, {{63, 392, 256}, false, "k 392 at 63 CTAs"},
+    {{64, 1024, 256}, true, "k 1024 at 64 CTAs"},
     {{128, 128, 256}, true, "128 heads"},       {{129, 128, 256}, false, "above 128 heads"},
     {{128, 1024, 256}, true, "2^25 weights"},   {{128, 1024, 512}, false, "above 2^25 weights"},
     {{64, 136, 256}, true, "k on the tile"},    {{64, 132, 256}, false, "k off the tile"},
@@ -137,17 +145,31 @@ constexpr Edge kVoltaEdges[] = {
     {{64, 128, 320}, false, "n off the tile"},  {{64, 128, 768}, false, "n above 512"},
 };
 
-// What the loaded library must do: the last row it sends to its kernel and its edges.
+// Shapes whose one-row call takes another CTA width or load order than a call of more rows:
+// Turing, both sides of "k <= 256 or at most 64 full-width CTAs"; Volta, the widths on both sides
+// of 64 and the band above 160 full-width CTAs, also with a k that does not divide into whole
+// rounds of the loads in flight.
+constexpr Shape kTuringRowShapes[] = {{16, 256, 512}, {16, 288, 512}, {8, 1024, 512},
+                                      {9, 1024, 512}, {64, 256, 256}, {65, 288, 256}};
+constexpr Shape kVoltaRowShapes[] = {{64, 168, 256}, {65, 168, 256},  {96, 232, 512},
+                                     {64, 1016, 256}, {128, 192, 512}, {72, 1016, 256}};
+
+// What the loaded library must do: the last row it sends to its kernel, its edges and the further
+// shapes of T0.
 struct Expected {
   int last_row;
   const Edge* edges;
   size_t num_edges;
+  const Shape* row_shapes;
+  size_t num_row_shapes;
 };
 Expected expected;
 
-// The two absorbed projections of an MLA with 64 heads (256 -> 512 and 512 -> 256) and a smaller
-// product; all three are in the range of both kernels from kFirstRow to the last row of the library.
-constexpr Shape kShapes[] = {{64, 256, 512}, {64, 512, 256}, {96, 160, 256}};
+// The two absorbed projections of the MLA of GLM-5.3-Flash (256 -> 512 and 512 -> 256) with the
+// 64 heads of one card and the 32 heads of two, and a product of another size; all are in the range
+// of both kernels from kFirstRow to the last row of the library.
+constexpr Shape kShapes[] = {{64, 256, 512}, {64, 512, 256}, {32, 256, 512}, {32, 512, 256},
+                             {96, 160, 256}};
 
 // One product on the device: x and w once aligned and once kOff values off, two outputs.
 struct Product {
@@ -294,6 +316,44 @@ bool check_product(OnecatSession sess, OnecatStream stream, std::mt19937& rng, S
   return true;
 }
 
+// Every row of every served row count against the call of that row alone, on the same operands.
+bool check_row_bytes(OnecatSession sess, OnecatStream stream, std::mt19937& rng, Shape s) {
+  Product p(sess, stream, rng, s, expected.last_row);
+  const size_t x_row = static_cast<size_t>(s.heads) * s.k;
+  const size_t out_row = static_cast<size_t>(s.heads) * s.n;
+  std::vector<std::vector<uint16_t>> alone(expected.last_row);
+  p.rows = 1;
+  for (int i = 0; i < expected.last_row; ++i) {
+    if (!p.run(sess, stream, p.dx.at(i * x_row), p.dw.ptr, p.out_a, 0, &alone[i])) return false;
+  }
+  int calls = 0, differing = 0;
+  for (int m = 2; m <= expected.last_row; ++m) {
+    p.rows = m;
+    std::vector<uint16_t> got;
+    if (!p.run(sess, stream, p.dx.ptr, p.dw.ptr, p.out_b, 0, &got)) return false;
+    ++calls;
+    for (int i = 0; i < m; ++i) {
+      differing += std::memcmp(got.data() + i * out_row, alone[i].data(), out_row * 2) != 0;
+    }
+  }
+  std::printf("heads %3d k %4d n %3d rows 2..%2d against one row: %d rows differ\n", s.heads, s.k,
+              s.n, expected.last_row, differing);
+  return calls > 0 && differing == 0;
+}
+
+// All shapes are compared, also after a failure, so that a red run names every one.
+bool test_row_bytes(OnecatSession sess, OnecatStream stream) {
+  std::mt19937 rng(25);
+  std::vector<Shape> shapes(std::begin(kShapes), std::end(kShapes));
+  shapes.insert(shapes.end(), expected.row_shapes, expected.row_shapes + expected.num_row_shapes);
+  for (size_t i = 0; i < expected.num_edges; ++i) {
+    if (expected.edges[i].served) shapes.push_back(expected.edges[i].shape);
+  }
+  bool ok = true;
+  for (const Shape s : shapes) ok &= check_row_bytes(sess, stream, rng, s);
+  return ok;
+}
+
 bool test_rows(OnecatSession sess, OnecatStream stream, Tally* tally) {
   std::mt19937 rng(21);
   for (const Shape s : kShapes) {
@@ -377,13 +437,18 @@ int main() {
     return 1;
   }
   expected = info.min_sm == 75u
-                 ? Expected{16, kTuringEdges, sizeof(kTuringEdges) / sizeof(Edge)}
-                 : Expected{8, kVoltaEdges, sizeof(kVoltaEdges) / sizeof(Edge)};
+                 ? Expected{16, kTuringEdges, std::size(kTuringEdges), kTuringRowShapes,
+                            std::size(kTuringRowShapes)}
+                 : Expected{8, kVoltaEdges, std::size(kVoltaEdges), kVoltaRowShapes,
+                            std::size(kVoltaRowShapes)};
   std::printf("kernel: up to %d rows, n %% %d == 0, k %% %d == 0; expected on it: %d to %d rows\n",
               kSkinny.max_rows, kSkinny.n_multiple, kSkinny.k_multiple, kFirstRow, expected.last_row);
   Tally tally;
-  bool ok = test_rows(sess, stream, &tally) && test_edges(sess, stream, &tally) &&
-            test_alignment(sess, stream) && test_no_row(sess, stream);
+  bool ok = test_row_bytes(sess, stream);
+  ok = test_rows(sess, stream, &tally) && ok;
+  ok = test_edges(sess, stream, &tally) && ok;
+  ok = test_alignment(sess, stream) && ok;
+  ok = test_no_row(sess, stream) && ok;
   // A product of the kernel can be the cuBLAS bytes; most are not, which is what shows a call
   // that went to the wrong side.
   std::printf("products on the kernel: %d (%d told from cuBLAS by their bytes), on cuBLAS: %d "

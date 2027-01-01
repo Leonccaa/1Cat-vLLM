@@ -6,7 +6,7 @@
 // All query heads that share a KV head are rows of one tile, so K and V are read once for
 // the group. A warp owns 16 rows over every key, as in paged_attn_prefill_d128_v5.cuh: each K and
 // V fragment feeds two MMAs, and P needs no barrier across the CTA. Queries that do not fill whole
-// waves of 80 SMs are split along the KV axis, all of them or only their last rows, with a causal
+// waves of SMs are split along the KV axis, all of them or only their last rows, with a causal
 // sliding window as well: 55 tokens are 4 tiles, and 4 SMs took 190 us to read 2,048 keys. Unsplit
 // tiles write the FP16 output themselves and need no workspace.
 
@@ -16,6 +16,8 @@
 #include <type_traits>
 
 #include "paged_attn_common.cuh"
+#include "prefill_d128_plan.hpp"
+#include "comm/nvlink_comm_common.cuh"
 
 namespace {
 
@@ -355,9 +357,7 @@ __global__ __launch_bounds__(256, 1) void fa2_prefill_d128_kernel(
         return (tile_all_valid || s_valid[cur_buf * kKeys + col] != 0u) && kv >= row_lo[ri] &&
                kv < row_hi[ri];
       };
-      float alpha[4], m_now[4];
-#pragma unroll
-      for (int32_t ri = 0; ri < 4; ++ri) {
+      auto local_max = [&](int32_t ri) {
         float t = -FLT_MAX;
 #pragma unroll
         for (int32_t b = 0; b < kNB; ++b) {
@@ -373,19 +373,43 @@ __global__ __launch_bounds__(256, 1) void fa2_prefill_d128_kernel(
             }
           }
         }
-        t = row_reduce_max_8(t);
-        const bool has = kAll || t > -1e30f;
-        m_now[ri] = has ? fmaxf(m_run[ri], t * sl) : m_run[ri];
-        alpha[ri] = has ? fast_exp2(m_run[ri] - m_now[ri]) : 1.0f;
-        m_run[ri] = m_now[ri];
-        l_run[ri] *= alpha[ri];
+        return t;
+      };
+      float m_now[4];
+      constexpr bool kVote = kAll && kCodec == ONECAT_KV_INT8_PER_TOKEN_HEAD;
+      bool update = true;
+      if constexpr (kVote) {
+        // INT8 scores already include sl. One uniform decision guards all row shuffles.
+        bool increased = false;
+#pragma unroll
+        for (int32_t ri = 0; ri < 4; ++ri) {
+          m_now[ri] = local_max(ri);
+          increased |= m_now[ri] > m_run[ri];
+        }
+        update = __any_sync(0xFFFFFFFFu, increased);
       }
-      const bool moved = (alpha[0] != 1.0f) || (alpha[1] != 1.0f) || (alpha[2] != 1.0f) ||
-                         (alpha[3] != 1.0f);
-      if (__any_sync(0xFFFFFFFFu, moved)) {
-        o_acc0.scale_rows(alpha[0], alpha[1]);
-        o_acc1.scale_rows(alpha[2], alpha[3]);
+      float alpha[4] = {1.0f, 1.0f, 1.0f, 1.0f};
+      if (update) {
+#pragma unroll
+        for (int32_t ri = 0; ri < 4; ++ri) {
+          const float t = row_reduce_max_8(kVote ? m_now[ri] : local_max(ri));
+          const bool has = kAll || t > -1e30f;
+          m_now[ri] = has ? fmaxf(m_run[ri], t * sl) : m_run[ri];
+          alpha[ri] = has ? fast_exp2(m_run[ri] - m_now[ri]) : 1.0f;
+          m_run[ri] = m_now[ri];
+        }
+        const bool moved = (alpha[0] != 1.0f) || (alpha[1] != 1.0f) || (alpha[2] != 1.0f) ||
+                           (alpha[3] != 1.0f);
+        if (__any_sync(0xFFFFFFFFu, moved)) {
+          o_acc0.scale_rows(alpha[0], alpha[1]);
+          o_acc1.scale_rows(alpha[2], alpha[3]);
+        }
+      } else {
+#pragma unroll
+        for (int32_t ri = 0; ri < 4; ++ri) m_now[ri] = m_run[ri];
       }
+#pragma unroll
+      for (int32_t ri = 0; ri < 4; ++ri) l_run[ri] *= alpha[ri];
 #pragma unroll
       for (int32_t b = 0; b < kNB; ++b) {
         float2 va = make_float2(1.0f, 1.0f), vc = va;
@@ -591,7 +615,9 @@ OnecatStatus try_launch(const OnecatPagedAttnDesc* desc, int cur_dev,
   const bool can_split = desc->workspace != nullptr;
   // Costs are in KV tiles. Query tile t of m_tiles reads about reads(t) of them, and a CTA adds a
   // fixed start and end.
-  constexpr int32_t kSms = 80;
+  int32_t sms = 0;
+  const auto status = onecat::comm::query_stream_sm_count(cur_dev, cu_stream, &sms);
+  if (status != ONECAT_OK) return status;
   constexpr double kFixed = 2.5;
   const double q_tiles = static_cast<double>(desc->max_q_len) / kKeys;
   auto reads = [&](double t) {
@@ -600,16 +626,16 @@ OnecatStatus try_launch(const OnecatPagedAttnDesc* desc, int cur_dev,
   };
   // The first n query tiles unsplit, longest first: full waves even out, then a short one follows.
   auto unsplit = [&](int32_t n) {
-    const int32_t rest = n % kSms;
-    const double even = (n - rest) * reads(0.5 * (n + rest)) / kSms;
-    return std::max(reads(n), even + (rest > 0 ? reads(rest) : 0.0)) + kFixed * ((n + kSms - 1) / kSms);
+    const int32_t rest = n % sms;
+    const double even = (n - rest) * reads(0.5 * (n + rest)) / sms;
+    return std::max(reads(n), even + (rest > 0 ? reads(rest) : 0.0)) + kFixed * ((n + sms - 1) / sms);
   };
   // A long query is too big to split in the workspace and leaves its last wave short, so its first
   // rows may run unsplit in full waves and only the rest is split.
   int32_t whole = 0;
   int32_t split_k = 1;
   double best = unsplit(m_tiles);
-  for (int32_t head = 0; can_split && head < m_tiles; head += kSms) {
+  for (int32_t head = 0; can_split && head < m_tiles; head += sms) {
     const int32_t rest = m_tiles - head;
     const int32_t rest_rows = m_rows - (head << 7);
     const int32_t rest_kv = kv_tiles_of(rest_rows);
@@ -618,10 +644,25 @@ OnecatStatus try_launch(const OnecatPagedAttnDesc* desc, int cur_dev,
         std::min(std::min(rest_kv, 40),
                  static_cast<int32_t>(std::min<size_t>(fit, 40u)));
     const double first = head > 0 ? unsplit(head) + 2.0 : 0.0;
+    auto split_cost = [&](int32_t sk) {
+      const double waves = (int64_t{rest} * sk + sms - 1) / sms;
+      return first + waves * ((rest_kv + sk - 1) / sk + kFixed) +
+             (0.05 + rest_rows / 32768.0) * sk;
+    };
+    // Prefer a single dense grid for prefix-dominated work only when CTA
+    // setup and the partial reduction still fit below the unsplit cost.
+    if (head == 0 && kCodec == ONECAT_KV_INT8_PER_TOKEN_HEAD && desc->is_causal &&
+        window == 0 && desc->block_size == 16 && m_rows % kRows == 0 &&
+        desc->max_q_len <= desc->max_kv_len / 16) {
+      const int32_t dense = onecat::paged_attn_detail::dense_splits(
+          m_tiles, sms, desc->max_kv_len, max_sk);
+      if (dense > 1 && split_cost(dense) < best) {
+        split_k = dense;
+        break;
+      }
+    }
     for (int32_t sk = 2; sk <= max_sk; ++sk) {
-      const double waves = static_cast<double>((rest * sk + kSms - 1) / kSms);
-      const double cost = first + waves * ((rest_kv + sk - 1) / sk + kFixed) +
-                          (0.05 + rest_rows / 32768.0) * sk;
+      const double cost = split_cost(sk);
       if (cost < best) {
         best = cost;
         whole = head;

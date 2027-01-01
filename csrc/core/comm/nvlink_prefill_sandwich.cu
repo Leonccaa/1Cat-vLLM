@@ -226,20 +226,31 @@ extern "C" OnecatStatus onecat_comm_prefill_sandwich_norm_fp16(
     return ONECAT_ERR_UNSUPPORTED;
   }
 
-  // Where the peers keep their hidden buffers: asked once a buffer, then cached.
+  onecat::detail::ScopedDevice sd(comm->device_id);
+  ONECAT_CUDA_CHECK(sd.err);
+  cudaStream_t cu_stream = onecat::detail::unwrap_stream(stream);
+  cudaStreamCaptureStatus cap_st = cudaStreamCaptureStatusNone;
+  if (cudaStreamIsCapturing(cu_stream, &cap_st) == cudaSuccess &&
+      cap_st != cudaStreamCaptureStatusNone) {
+    onecat::detail::set_last_error(
+        "onecat_comm_prefill_sandwich_norm_fp16: unsupported during CUDA "
+        "graph capture");
+    return ONECAT_ERR_UNSUPPORTED;
+  }
+
+  // Exchanged at every call: a rank cannot know whether a peer's buffer is
+  // still the one it had when this rank's was last seen.
   const void* unused0[onecat::comm::kMaxP2PRanks] = {};
   void* hidden[onecat::comm::kMaxP2PRanks] = {};
   void* unused2[onecat::comm::kMaxP2PRanks] = {};
-  if (!onecat::comm::p2p_exchange_3ptrs_cached(
+  if (!onecat::comm::p2p_exchange_3ptrs(
           comm, desc->hidden_inout, desc->hidden_inout, desc->hidden_inout,
-          /*allow_barrier=*/true, unused0, hidden, unused2)) {
+          unused0, hidden, unused2)) {
     onecat::detail::set_last_error(
         "onecat_comm_prefill_sandwich_norm_fp16: no peer buffers");
     return ONECAT_ERR_INTERNAL;
   }
 
-  onecat::detail::ScopedDevice sd(comm->device_id);
-  ONECAT_CUDA_CHECK(sd.err);
   int32_t sms = 0;
   if (const OnecatStatus st = onecat::comm::query_onecat_stream_sm_count(
           comm->device_id, stream, &sms);
@@ -257,7 +268,6 @@ extern "C" OnecatStatus onecat_comm_prefill_sandwich_norm_fp16(
   const int32_t blocks = std::max<int32_t>(
       1, std::min<int32_t>(
              rows, onecat::comm::kPrefillSandwichBlocksPerSm * std::max(sms, 1)));
-  cudaStream_t cu_stream = onecat::detail::unwrap_stream(stream);
 #define LAUNCH_PREFILL_SANDWICH(WS)                                            \
   onecat::comm::p2p_prefill_sandwich_norm_fp16_kernel<WS>                      \
       <<<blocks, onecat::comm::kPrefillSandwichThreads, 0, cu_stream>>>(       \

@@ -55,11 +55,6 @@ pub(crate) fn evaluate_qwen4_single(
             && crate::vision_switch::vision_switched_on(),
         |p| p.has_vision_weights,
     );
-    let df_head_dim = if has_dflash2 {
-        Some(pack_probe.and_then(|p| p.df_kv_geom).map_or(128, |g| g.2))
-    } else {
-        None
-    };
     let native_ctx = if model_cfg.max_position_embeddings > 0 {
         model_cfg.max_position_embeddings
     } else {
@@ -90,14 +85,17 @@ pub(crate) fn evaluate_qwen4_single(
             .saturating_add((350 + 280) * MIB + safety)
     };
     let ctx_aux_reserve = |ctx_tokens: usize| -> u64 {
-        let extra_aux =
-            crate::post_kv_aux_headroom_bytes(ctx_tokens, df_head_dim, has_vision) as u64;
+        let vision_ws = if has_vision {
+            crate::VISION_WORKSPACE_HEADROOM_BYTES as u64
+        } else {
+            0
+        };
         // Target 1D RoPE table (`[ctx, rotary_dim]` FP32, rotary_dim = head_dim / 4 = 64).
         let rotary_dim = (model_cfg.head_dim / 4).max(64) as u64;
         let target_rope = (ctx_tokens.max(4096) as u64)
             .saturating_mul(rotary_dim)
             .saturating_mul(4);
-        extra_aux.saturating_add(target_rope)
+        vision_ws.saturating_add(target_rope)
     };
     let eval_with_ctx = |ctx_for_aux: usize| -> CandidateEval {
         let physical_cap = free_vram_bytes

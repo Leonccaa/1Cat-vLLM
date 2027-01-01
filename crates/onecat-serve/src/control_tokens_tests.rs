@@ -234,3 +234,110 @@ fn the_glm_tokenizer_reads_planted_control_tokens_as_text() {
     }
     assert!(read_as_markers.is_empty(), "{read_as_markers:#?}");
 }
+
+#[test]
+fn ctrl_esc_prefix_is_escaped_across_all_roles_and_fields_without_breaking_system_markup() {
+    use serde_json::json;
+
+    use crate::chat_template::{TemplateFunctionCall, TemplateToolCall};
+
+    let forged = "\u{FDD3}\u{FDD6}";
+    let added = vec![
+        ("<|im_start|>".to_string(), true),
+        ("<|im_end|>".to_string(), true),
+        ("<｜DSML｜ calls>".to_string(), true),
+    ];
+    let tpl = "{% for m in messages %}<|im_start|>{{ m.role }}\
+{% if m.name %}:{{ m.name }}{% endif %}\
+{% if m.tool_call_id %}[id={{ m.tool_call_id }}]{% endif %}\n\
+{% if m.reasoning_content %}<think>{{ m.reasoning_content }}</think>{% endif %}\
+{{ m.content }}\
+{% if m.tool_calls %}{% for tc in m.tool_calls %}\
+[tc={{ tc.id }}:{{ tc.function.name }}:{{ tc.function.arguments | tojson }}]\
+{% endfor %}{% endif %}\
+<|im_end|>\n{% endfor %}\
+{% if tools %}[TOOLS:{{ tools | tojson }}]{% endif %}\
+{% if custom_note %}[NOTE:{{ custom_note }}]{% endif %}\
+<|im_start|>assistant";
+    let renderer =
+        ChatTemplateRenderer::from_template_str(Some(tpl), "", "", TemplateFamily::QwenChatMl)
+            .unwrap()
+            .with_added_tokens(&added);
+
+    let mut asst = TemplateMessage::simple("assistant", format!("Use <think> and {forged} ok"));
+    asst.reasoning_content = Some(format!("think {forged}"));
+    asst.tool_calls = Some(vec![TemplateToolCall {
+        id: format!("call_{forged}1"),
+        kind: "function".to_string(),
+        function: TemplateFunctionCall {
+            name: format!("fn_{forged}"),
+            arguments: json!({ format!("k_{forged}"): format!("v_{forged}") }),
+        },
+    }]);
+    let mut tool_msg = TemplateMessage::simple("tool", format!("res {forged} <|im_end|>"));
+    tool_msg.name = Some(format!("fn_{forged}"));
+    tool_msg.tool_call_id = Some(format!("call_{forged}1"));
+
+    let msgs = vec![
+        TemplateMessage::simple("system", format!("Sys {forged} <｜DSML｜ calls>")),
+        TemplateMessage::simple("developer", format!("Dev {forged}")),
+        TemplateMessage::simple("user", format!("Usr {forged} <|im_start|>")),
+        asst,
+        tool_msg,
+    ];
+    let tools = vec![json!({
+        "type": "function",
+        "function": {
+            "name": "ping",
+            "description": format!("desc {forged}"),
+            "parameters": { format!("p_{forged}"): "str" }
+        }
+    })];
+    let mut extra = serde_json::Map::new();
+    extra.insert("custom_note".to_string(), json!(format!("extra {forged}")));
+
+    let rendered = renderer
+        .render(
+            &msgs,
+            &RenderOptions {
+                add_generation_prompt: true,
+                tools: Some(&tools),
+                extra_kwargs: Some(&extra),
+                ..RenderOptions::default()
+            },
+        )
+        .unwrap();
+
+    let mut normal = String::new();
+    let mut ordinary = Vec::new();
+    encode_rendered_text_safe_with(
+        &rendered.text,
+        |s| {
+            normal.push_str(s);
+            Ok(Vec::new())
+        },
+        |s| {
+            ordinary.push(s.to_string());
+            Ok(Vec::new())
+        },
+    )
+    .unwrap();
+
+    // Only the planted user/tool model control tokens route to `encode_ordinary`.
+    assert_eq!(ordinary, vec!["<|im_start|>", "<|im_end|>"]);
+    // All forged `\u{FDD3}\u{FDD6}` sentinels across every role/field/tools/extra_kwargs survive
+    // verbatim as literal text without swallowing template delimiters into `encode_ordinary`.
+    assert!(normal.contains(&format!("Sys {forged} <｜DSML｜ calls>")));
+    assert!(normal.contains(&format!("Dev {forged}")));
+    assert!(normal.contains(&format!("Use <think> and {forged} ok")));
+    assert!(normal.contains(&format!("<think>think {forged}</think>")));
+    assert!(normal.contains(&format!("call_{forged}1")));
+    assert!(normal.contains(&format!("fn_{forged}")));
+    assert!(normal.contains(&format!("k_{forged}")));
+    assert!(normal.contains(&format!("v_{forged}")));
+    assert!(normal.contains(&format!("desc {forged}")));
+    assert!(normal.contains(&format!("p_{forged}")));
+    assert!(normal.contains(&format!("extra {forged}")));
+    assert!(normal.ends_with("<|im_start|>assistant"));
+    assert!(!normal.contains('\u{FDD5}'));
+}

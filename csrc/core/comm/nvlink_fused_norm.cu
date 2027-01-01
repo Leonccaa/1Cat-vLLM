@@ -1034,6 +1034,10 @@ OnecatStatus p2p_all_reduce_rms_norm_fp16(OnecatComm comm, void* hidden_inout,
       num_tokens <= 64 && total_elems <= kPushMaxElems) {
     detail::ScopedDevice sd(comm->device_id);
     ONECAT_CUDA_CHECK(sd.err);
+    int32_t stream_sms = 0;
+    const OnecatStatus sms_st =
+        query_onecat_stream_sm_count(comm->device_id, stream, &stream_sms);
+    if (sms_st != ONECAT_OK) return sms_st;
 
     cudaStream_t cu_stream = detail::unwrap_stream(stream);
     const P2PDevTable* tbl = g.dev_tables[comm->rank];
@@ -1041,7 +1045,7 @@ OnecatStatus p2p_all_reduce_rms_norm_fp16(OnecatComm comm, void* hidden_inout,
     const int self = comm->rank;
 
     return launch_p2p_1stage_push_rms_norm_basic(
-        W, num_tokens, threads, cu_stream, tbl,
+        W, num_tokens, threads, stream_sms, cu_stream, tbl,
         static_cast<__half*>(hidden_inout),
         static_cast<__half*>(residual_inout),
         static_cast<const __half*>(norm_weight), eps, gemma_style, hidden_size,
@@ -1150,7 +1154,7 @@ OnecatStatus p2p_all_reduce_rms_norm_fp16(OnecatComm comm, void* hidden_inout,
           static_cast<size_t>(main_tokens) * static_cast<size_t>(hidden_size);
       const int32_t tail_threads = choose_push_norm_threads(hidden_size);
       return launch_p2p_1stage_push_rms_norm_basic(
-          4, rem, tail_threads, cu_stream, tbl, h_ptr + off,
+          4, rem, tail_threads, stream_sms, cu_stream, tbl, h_ptr + off,
           (r_ptr != nullptr) ? (r_ptr + off) : nullptr, w_ptr, eps, gemma_style,
           hidden_size, self);
     }

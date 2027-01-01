@@ -771,8 +771,8 @@ __global__ __launch_bounds__(256, 4) void v41_engram_decode_rows_fp16_kernel(
           ? __uint_as_float(((mag + (120u << 3)) << 20) | sign)
           : ((sign != 0u ? -1.0f : 1.0f) * static_cast<float>(mag) *
              (1.0f / 512.0f));
-  const float scale =
-      __uint_as_float(static_cast<uint32_t>(exp_u) << 23);
+  const float scale = (exp_u <= 0) ? 0.0f
+      : __uint_as_float(static_cast<uint32_t>(exp_u < 254 ? exp_u : 254) << 23);
   out_fp16[static_cast<int64_t>(row) * 256 + lane] =
       __float2half_rn(val * scale);
 }

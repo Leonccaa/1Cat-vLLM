@@ -23,7 +23,7 @@ use crate::state_pool_budget::{
 };
 use crate::vram_budget::{format_tight_capacity_warning, resolve_budget_and_concurrency};
 
-pub const DEFAULT_GRAPH_BUCKETS: [usize; 9] = [1, 2, 4, 8, 12, 16, 32, 64, 128];
+pub const DEFAULT_GRAPH_BUCKETS: [usize; 10] = [1, 2, 4, 6, 8, 12, 16, 32, 64, 128];
 
 pub use crate::capacity::{ContextCapacityBounds, VramBudget};
 

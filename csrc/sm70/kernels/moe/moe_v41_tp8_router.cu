@@ -284,7 +284,8 @@ void v41_tp8_topk_plan_sh_swiglu_m8_kernel(
   __shared__ int32_t s_tot_ng;
   __shared__ int32_t s_tot_pos;
 
-  const uint32_t tag = sh_ll_ld_vol_u32(peers.seq_ptr) + 1u;
+  uint32_t tag = sh_ll_ld_vol_u32(peers.seq_ptr) + 1u;
+  if (tag == 0u) tag = 4u;
   const size_t slot_off =
       static_cast<size_t>(tag & 3u) * onecat::comm::kShLlSlotU4;
   constexpr size_t kBlkU4 = 96u;

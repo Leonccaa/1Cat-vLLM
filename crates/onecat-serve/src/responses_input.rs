@@ -20,7 +20,12 @@ pub fn normalize_responses_tools(tools: &[Value]) -> Vec<Value> {
     tools
         .iter()
         .map(|t| {
-            if t.get("function").is_some() {
+            let is_function_type = match t.get("type") {
+                None | Some(Value::Null) => true,
+                Some(Value::String(s)) => s == "function",
+                Some(_) => false,
+            };
+            if t.get("function").is_some() || !is_function_type {
                 t.clone()
             } else if let Some(name) = t.get("name").and_then(Value::as_str) {
                 let mut fn_map = Map::new();
@@ -30,6 +35,12 @@ pub fn normalize_responses_tools(tools: &[Value]) -> Vec<Value> {
                 }
                 if let Some(params) = t.get("parameters") {
                     fn_map.insert("parameters".to_string(), params.clone());
+                }
+                if let Some(strict) = t.get("strict") {
+                    fn_map.insert("strict".to_string(), strict.clone());
+                }
+                if let Some(namespace) = t.get("namespace") {
+                    fn_map.insert("namespace".to_string(), namespace.clone());
                 }
                 json!({ "type": "function", "function": Value::Object(fn_map) })
             } else {

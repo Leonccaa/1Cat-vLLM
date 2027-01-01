@@ -348,7 +348,8 @@ impl ChatTemplateRenderer {
                 }
             })
             .sum();
-        let has_user_ctrl = self.control_tokens.found_in(raw_messages);
+        let has_msg_ctrl = self.control_tokens.found_in(raw_messages);
+        let has_opt_ctrl = crate::control_tokens::opts_contain_ctrl_esc(raw_opts);
         // With media in one message only, there is no order a template could change.
         let tag_media = self.hf_template.is_some()
             && raw_messages.iter().filter(|m| carries_media(m)).count() > 1;
@@ -356,45 +357,56 @@ impl ChatTemplateRenderer {
         let escaped_tools_buf;
         let escaped_extra_buf;
         let opts_owned;
-        let (messages, opts) = if image_count > 0 || has_user_ctrl {
+        let messages = if image_count > 0 || has_msg_ctrl {
             let mut msgs = if image_count > 0 {
                 crate::vision_input::vision_expand::escape_template_messages_for_media(raw_messages)
             } else {
                 raw_messages.to_vec()
             };
-            if has_user_ctrl {
+            if has_msg_ctrl {
                 self.control_tokens.escape_in_place(&mut msgs);
             }
             if tag_media {
                 tag_media_placeholders(&mut msgs);
             }
             escaped_msgs_buf = msgs;
-            if image_count > 0 {
-                escaped_tools_buf = raw_opts.tools.map(|t| {
-                    let mut v = t.to_vec();
-                    for item in &mut v {
+            escaped_msgs_buf.as_slice()
+        } else {
+            raw_messages
+        };
+        let opts = if image_count > 0 || has_opt_ctrl {
+            escaped_tools_buf = raw_opts.tools.map(|t| {
+                let mut v = t.to_vec();
+                for item in &mut v {
+                    if image_count > 0 {
                         crate::vision_input::vision_expand::escape_json_strings_in_place(item);
                     }
-                    v
-                });
-                escaped_extra_buf = raw_opts.extra_kwargs.map(|m| {
-                    let mut cloned = m.clone();
-                    for v in cloned.values_mut() {
+                    if has_opt_ctrl {
+                        crate::control_tokens::escape_ctrl_prefix_in_json(item);
+                    }
+                }
+                v
+            });
+            escaped_extra_buf = raw_opts.extra_kwargs.map(|m| {
+                let mut cloned = m.clone();
+                for v in cloned.values_mut() {
+                    if image_count > 0 {
                         crate::vision_input::vision_expand::escape_json_strings_in_place(v);
                     }
-                    cloned
-                });
-                opts_owned = RenderOptions {
-                    tools: escaped_tools_buf.as_deref(),
-                    extra_kwargs: escaped_extra_buf.as_ref(),
-                    ..*raw_opts
-                };
-                (escaped_msgs_buf.as_slice(), &opts_owned)
-            } else {
-                (escaped_msgs_buf.as_slice(), raw_opts)
-            }
+                    if has_opt_ctrl {
+                        crate::control_tokens::escape_ctrl_prefix_in_json(v);
+                    }
+                }
+                cloned
+            });
+            opts_owned = RenderOptions {
+                tools: escaped_tools_buf.as_deref(),
+                extra_kwargs: escaped_extra_buf.as_ref(),
+                ..*raw_opts
+            };
+            &opts_owned
         } else {
-            (raw_messages, raw_opts)
+            raw_opts
         };
         let plan = plan_positional_tool_alignment(messages);
         let is_reordered = plan.is_reordered();

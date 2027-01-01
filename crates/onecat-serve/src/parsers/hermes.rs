@@ -54,6 +54,7 @@ pub(crate) struct HermesQwenStreamParser {
     buf: String,
     next_index: usize,
     tool_schemas: Option<Arc<ToolParamSchemaIndex>>,
+    allow_bare_xml_function: bool,
 }
 
 impl HermesQwenStreamParser {
@@ -63,7 +64,13 @@ impl HermesQwenStreamParser {
             buf: String::new(),
             next_index: 0,
             tool_schemas,
+            allow_bare_xml_function: true,
         }
+    }
+
+    pub(crate) fn with_bare_xml_function(mut self, allow: bool) -> Self {
+        self.allow_bare_xml_function = allow;
+        self
     }
 
     pub(crate) fn has_in_flight_tool_call(&self) -> bool {
@@ -116,7 +123,10 @@ impl HermesQwenStreamParser {
 
     fn step_outside(&mut self, out: &mut Vec<ToolDelta>) -> bool {
         let tc_pos = self.buf.find(TC_START);
-        let fn_pos = self.buf.find(XML_FN_START);
+        let fn_pos = self
+            .allow_bare_xml_function
+            .then(|| self.buf.find(XML_FN_START))
+            .flatten();
         match (tc_pos, fn_pos) {
             (Some(p), None) => {
                 if p > 0 {
@@ -153,8 +163,10 @@ impl HermesQwenStreamParser {
             }
             (None, None) => {}
         }
-        let keep = partial_tag_overlap(&self.buf, TC_START)
-            .max(partial_tag_overlap(&self.buf, XML_FN_START));
+        let mut keep = partial_tag_overlap(&self.buf, TC_START);
+        if self.allow_bare_xml_function {
+            keep = keep.max(partial_tag_overlap(&self.buf, XML_FN_START));
+        }
         let emit_len = self.buf.len() - keep;
         if emit_len > 0 {
             out.push(ToolDelta::Text(self.buf[..emit_len].to_string()));

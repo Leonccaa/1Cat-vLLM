@@ -9,6 +9,10 @@
 // for all rows and run the dot on tensor cores (FP32 accumulation, one rounding to FP16 at the
 // end, like the cuBLAS path they stand next to).
 //
+// A row of a product in `kSkinny` has the same bytes in a call with any number of rows from 1 to
+// `max_rows`: every call takes the same kernel family, and each output value is summed over k in
+// one order whatever the row count and the CTA width.
+//
 //   Volta  (csrc/sm70)  the rows are the 8 rows of A of its mma.
 //   Turing (csrc/sm75)  the rows are the 16 rows of A of its mma.
 //
@@ -26,51 +30,68 @@
 namespace onecat::head_batched {
 
 // The products the kernel takes. The kernel fixes three of the bounds: the rows of A of its mma
-// (one mma covers all rows, so the weights are read once), the columns of one CTA and the k rows
-// of one loop iteration of a warp. The others come from timings against cuBLAS on the card of the
-// architecture (Tesla V100, Quadro RTX 8000): heads, k and n stay inside the grid that was timed
-// (4 to 128 heads, k 128 to 1024, n 256 and 512, on Turing also 320, 384 and 448; values between
-// the grid points of heads and k were only sampled), and the CTA count, the weight volume and on
-// Turing the smallest k cut off the part of it where cuBLAS was the faster one (on Turing two
-// rows at k 128). What lies outside stays on cuBLAS. A bound that the others imply on one
-// architecture still binds on the other.
+// (one mma covers all rows, so the weights are read once), the columns of a full-width CTA and
+// the k rows of one loop iteration of a warp. The others come from timings against cuBLAS on the
+// card of the architecture (Tesla V100, Quadro RTX 8000): heads, k and n stay inside the grid
+// that was timed (4 to 128 heads, k 128 to 1024, n 256 and 512, on Turing also 320, 384 and 448;
+// values between the grid points of heads and k were only sampled), and the CTA count, the weight
+// volume and on Turing the smallest k cut off the part of it where cuBLAS was the faster one (on
+// Turing two rows at k 128). What lies outside stays on cuBLAS, for every row count. A bound that
+// the others imply on one architecture still binds on the other.
 struct SkinnyRange {
   int32_t max_rows;     // rows of A of the mma (Volta: 8, Turing: 16)
-  int32_t n_multiple;   // columns one CTA owns
+  int32_t n_multiple;   // columns a full-width CTA owns
   int32_t k_multiple;   // k rows one loop iteration of a warp reads
-  int32_t min_rows;     // with one row cuBLAS is the faster one in part of the shapes
   int32_t min_heads;    // fewest heads measured
   int32_t max_heads;    // most heads measured
   int32_t min_k;        // smallest k served
   int32_t max_k;        // largest k measured
   int32_t min_n;        // smallest n measured
   int32_t max_n;        // largest n measured
-  int64_t min_ctas;     // smallest heads * n / n_multiple at which the kernel was the faster one
+  int64_t min_ctas;     // fewest heads * n / n_multiple served, at the k of `serves_ctas`
   int64_t max_weights;  // largest heads * k * n at which the kernel was the faster one
 };
 
-// The range of the library's kernel and the kernel itself (x and w 16-byte aligned, the product
-// in `kSkinny`), both defined by the architecture's entry file.
+// The range of the library's kernel, the k it serves at a CTA count of that range (cuBLAS was
+// the faster one at some k of the smaller counts) and the kernel itself (x and w 16-byte aligned,
+// the product in `kSkinny`), all defined by the architecture's entry file.
 extern const SkinnyRange kSkinny;
+bool serves_ctas(int64_t ctas, int32_t k);
 OnecatStatus launch_skinny(const half* x, const half* w, half* out, int32_t m, int32_t heads,
                            int32_t k, int32_t n, cudaStream_t stream);
 
 // m rows of `heads` heads with a [k, n] weight each, all positive.
 inline bool skinny_in_range(int32_t m, int32_t heads, int32_t k, int32_t n) {
-  if (m < kSkinny.min_rows || m > kSkinny.max_rows || heads < kSkinny.min_heads ||
-      heads > kSkinny.max_heads || k < kSkinny.min_k || k > kSkinny.max_k || n < kSkinny.min_n ||
-      n > kSkinny.max_n || k % kSkinny.k_multiple != 0 || n % kSkinny.n_multiple != 0) {
+  if (m > kSkinny.max_rows || heads < kSkinny.min_heads || heads > kSkinny.max_heads ||
+      k < kSkinny.min_k || k > kSkinny.max_k || n < kSkinny.min_n || n > kSkinny.max_n ||
+      k % kSkinny.k_multiple != 0 || n % kSkinny.n_multiple != 0) {
     return false;
   }
   const int64_t ctas = int64_t{heads} * (n / kSkinny.n_multiple);
-  return ctas >= kSkinny.min_ctas && int64_t{heads} * k * n <= kSkinny.max_weights;
+  return ctas >= kSkinny.min_ctas && serves_ctas(ctas, k) &&
+         int64_t{heads} * k * n <= kSkinny.max_weights;
 }
 
-// {w[r0][j], w[r1][j]} as one half2 register, for the 8-column loads a and b of weight rows r0
-// and r1: register kColumn / 2 of a load holds two adjacent columns, the permute takes the low
-// (even kColumn) or the high (odd kColumn) half of it from both rows.
-template <int kColumn>
-__device__ __forceinline__ uint32_t k_pair(const uint32_t (&a)[4], const uint32_t (&b)[4]) {
+// The weight load of a lane: 2 * kRegs columns of one weight row (4, 8 or 16 bytes, aligned to
+// their size).
+template <int kRegs>
+__device__ __forceinline__ void load_row(uint32_t (&dst)[kRegs], const half* src) {
+  static_assert(kRegs == 1 || kRegs == 2 || kRegs == 4, "a load takes 4, 8 or 16 bytes");
+  if constexpr (kRegs == 4) {
+    *reinterpret_cast<uint4*>(dst) = __ldcs(reinterpret_cast<const uint4*>(src));
+  } else if constexpr (kRegs == 2) {
+    *reinterpret_cast<uint2*>(dst) = __ldcs(reinterpret_cast<const uint2*>(src));
+  } else {
+    dst[0] = __ldcs(reinterpret_cast<const uint32_t*>(src));
+  }
+}
+
+// {w[r0][j], w[r1][j]} as one half2 register, for the loads a and b of weight rows r0 and r1:
+// register kColumn / 2 of a load holds two adjacent columns, the permute takes the low (even
+// kColumn) or the high (odd kColumn) half of it from both rows.
+template <int kColumn, int kRegs>
+__device__ __forceinline__ uint32_t k_pair(const uint32_t (&a)[kRegs], const uint32_t (&b)[kRegs]) {
+  static_assert(kColumn < 2 * kRegs, "a column of the load");
   return __byte_perm(a[kColumn >> 1], b[kColumn >> 1], (kColumn & 1) ? 0x7632 : 0x5410);
 }
 

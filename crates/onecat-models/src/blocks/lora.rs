@@ -6,7 +6,7 @@ use crate::{LoraAdapterSummary, StepInput};
 use anyhow::{Result, bail, ensure};
 use onecat_ops::linear::{OnecatLoraBgmvDesc, lora_bgmv_add_fp16};
 use onecat_ops::{DeviceBuffer, OnecatStream, Session, stream_sync};
-use onecat_weights::lora::{PeftLoraTarget as Target, load_peft_lora_dir};
+use onecat_weights::lora::{PeftLoraTarget as Target, load_peft_lora_dir_for_kv_heads};
 use std::collections::BTreeMap;
 use std::path::Path;
 
@@ -21,6 +21,10 @@ pub(crate) struct Geometry {
     pub max_tokens: usize,
     /// None for recurrent layers, otherwise whether Q includes an interleaved gate.
     pub attention: Vec<Option<bool>>,
+    /// The model's KV heads when it has fewer of them than ranks.
+    pub kv_heads: Option<usize>,
+    /// Whether the attention's gate is a matrix of its own.
+    pub attn_gate: bool,
 }
 
 struct Pair {
@@ -99,7 +103,7 @@ impl LoraPool {
         let slot_id = (0..CAPACITY as i32)
             .find(|id| !self.adapters.contains_key(id))
             .ok_or_else(|| anyhow::anyhow!("LoRA capacity exhausted"))?;
-        let loaded = load_peft_lora_dir(path, tp.0, tp.1)?;
+        let loaded = load_peft_lora_dir_for_kv_heads(path, tp.0, tp.1, dims.kv_heads)?;
         let r = loaded.config.rank;
         let info = LoraAdapterSummary {
             name: name.into(),
@@ -133,6 +137,8 @@ impl LoraPool {
                     },
                 ),
                 Target::KProj | Target::VProj => (dims.hidden, dims.kv),
+                Target::AttnGateProj if dims.attn_gate => (dims.hidden, dims.q),
+                Target::AttnGateProj => bail!("layer {layer} has no attention gate of its own"),
                 Target::OProj => (dims.q, dims.hidden),
             };
             ensure!(
@@ -341,6 +347,21 @@ impl LayerLora<'_> {
     ) -> Result<()> {
         self.apply(Target::QProj, hidden, q, stream)?;
         self.project(Target::QProj, hidden, gate, true, stream)?;
+        self.apply(Target::KProj, hidden, k, stream)?;
+        self.apply(Target::VProj, hidden, v, stream)
+    }
+    /// `qkv` for a model whose attention gate is a matrix of its own.
+    pub(crate) fn qgkv(
+        self,
+        hidden: &DeviceBuffer,
+        q: &DeviceBuffer,
+        gate: &DeviceBuffer,
+        k: &DeviceBuffer,
+        v: &DeviceBuffer,
+        stream: OnecatStream,
+    ) -> Result<()> {
+        self.apply(Target::QProj, hidden, q, stream)?;
+        self.apply(Target::AttnGateProj, hidden, gate, stream)?;
         self.apply(Target::KProj, hidden, k, stream)?;
         self.apply(Target::VProj, hidden, v, stream)
     }

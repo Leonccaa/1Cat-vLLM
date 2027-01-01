@@ -2,8 +2,9 @@
 // Copyright (c) 2025-2026 1CatAI and contributors
 // onecat_gemm_fp16 on the tensor cores of fp16_tc_sm75.cu, against an FP64 host product. Cases
 // cover every kernel of that file and both sides of its dispatch, the guard words behind the
-// output, and that the bits of a row depend on the row count only where they did before: between
-// 4 and 5 rows from N = 256 with K % 64 == 0, and between 8 and 9 rows. Equal rows of one call have
+// output, and which row counts give a row the same bits: 1..4 and 5..8 rows (from N = 256 with
+// K % 64 == 0), and from 9 rows every row count the few-column calls are taken at. The route of a
+// call of more than eight rows is read off a captured CUDA graph. Equal rows of one call have
 // equal bits.
 
 #include <cuda_fp16.h>
@@ -19,6 +20,7 @@
 
 #include "onecat/ops_gemm.h"
 #include "onecat/runtime.h"
+#include "runtime/internal.hpp"
 
 namespace {
 
@@ -67,17 +69,19 @@ struct Shape {
   std::vector<double> ref, mag;
   Buffer dx, dw;
   // equal_rows: every row of x is a copy of the first one.
-  Shape(int n, int k, bool equal_rows = false)
-      : x(random_half(static_cast<size_t>(kRows) * k + 8, 4242u + k, 0.5f)),
+  Shape(int n, int k, bool equal_rows = false, int rows = kRows)
+      : x(random_half(static_cast<size_t>(rows) * k + 8, 4242u + k, 0.5f)),
         w(random_half(static_cast<size_t>(n) * k, 9157u + n, 0.05f)),
-        ref(static_cast<size_t>(kRows) * n),
-        mag(static_cast<size_t>(kRows) * n),
+        ref(static_cast<size_t>(rows) * n),
+        mag(static_cast<size_t>(rows) * n),
         dx(x.size() * sizeof(half)),
         dw(w.size() * sizeof(half)) {
     if (equal_rows) {
-      for (int r = 1; r < kRows; ++r) std::copy_n(x.begin(), k, x.begin() + static_cast<size_t>(r) * k);
+      for (int r = 1; r < rows; ++r) {
+        std::copy_n(x.begin(), k, x.begin() + static_cast<size_t>(r) * k);
+      }
     }
-    for (int r = 0; r < kRows; ++r) {
+    for (int r = 0; r < rows; ++r) {
       for (int c = 0; c < n; ++c) {
         double sum = 0.0, abs_sum = 0.0;
         for (int i = 0; i < k; ++i) {
@@ -197,9 +201,8 @@ void rows_case(OnecatSession sess, OnecatStream stream, const Case& c, bool one_
 
 // A token has the same bits in whatever row of a call it stands (a verify step puts at row j what a
 // decode step of one row has at row 0).
-void equal_rows_case(OnecatSession sess, OnecatStream stream, const Case& c) {
-  const Shape s(c.n, c.k, true);
-  constexpr int m = 8;
+void equal_rows_case(OnecatSession sess, OnecatStream stream, const Case& c, int m = 8) {
+  const Shape s(c.n, c.k, true, std::max(m, Shape::kRows));
   const std::vector<uint8_t> out = run(sess, stream, s, c, m);
   const size_t row = out.size() / m;
   for (int r = 1; r < m; ++r) {
@@ -210,13 +213,170 @@ void equal_rows_case(OnecatSession sess, OnecatStream stream, const Case& c) {
   }
 }
 
+// Whether a call of m > 8 rows is the one kernel of the few-column calls: its grid is the 16-row
+// weight tiles, 8 slices of K and the groups of 8 rows, its blocks 4 warps.
+bool rows_kernel(OnecatSession sess, OnecatStream stream, const OnecatGemmFp16Desc& d) {
+  // A first call outside the capture: cuBLASLt plans a shape at its first call.
+  require(onecat_gemm_fp16(sess, &d, stream) == ONECAT_OK &&
+              onecat_session_sync(sess) == ONECAT_OK && cudaDeviceSynchronize() == cudaSuccess,
+          "warm-up");
+  cudaGraph_t graph = nullptr;
+  require(cudaStreamBeginCapture(stream->stream, cudaStreamCaptureModeThreadLocal) == cudaSuccess,
+          "begin capture");
+  const OnecatStatus status = onecat_gemm_fp16(sess, &d, stream);
+  require(cudaStreamEndCapture(stream->stream, &graph) == cudaSuccess && status == ONECAT_OK,
+          "capture");
+  size_t count = 0;
+  require(cudaGraphGetNodes(graph, nullptr, &count) == cudaSuccess, "nodes");
+  std::vector<cudaGraphNode_t> nodes(count);
+  require(cudaGraphGetNodes(graph, nodes.data(), &count) == cudaSuccess, "nodes");
+  int kernels = 0;
+  bool shape_matches = false;
+  for (cudaGraphNode_t node : nodes) {
+    cudaGraphNodeType type;
+    require(cudaGraphNodeGetType(node, &type) == cudaSuccess, "node type");
+    if (type != cudaGraphNodeTypeKernel) continue;
+    cudaKernelNodeParams params{};
+    ++kernels;
+    // The runtime cannot describe the kernels of a library such as cuBLASLt.
+    if (cudaGraphKernelNodeGetParams(node, &params) != cudaSuccess) {
+      (void)cudaGetLastError();
+      continue;
+    }
+    shape_matches = params.blockDim.x == 128 &&
+                    params.gridDim.x == static_cast<unsigned>((d.n + 15) / 16) &&
+                    params.gridDim.y == 8 && params.gridDim.z == static_cast<unsigned>((d.m + 7) / 8);
+  }
+  require(cudaGraphDestroy(graph) == cudaSuccess, "graph destroy");
+  return kernels == 1 && shape_matches;
+}
+
+// The call of m rows of a case, as the value checks make it (alpha aside).
+bool takes_rows_kernel(OnecatSession sess, OnecatStream stream, const Shape& s, const Case& c,
+                       int m) {
+  Buffer out(static_cast<size_t>(m) * c.n * sizeof(float));
+  OnecatGemmFp16Desc d{};
+  d.a = s.dx.dev;
+  d.b = s.dw.dev;
+  d.c = out.dev;
+  d.m = m;
+  d.n = c.n;
+  d.k = c.k;
+  d.alpha = 1.0f;
+  d.out_fp32 = c.out_fp32;
+  d.accumulate_fp32 = true;
+  return rows_kernel(sess, stream, d);
+}
+
+void route_case(OnecatSession sess, OnecatStream stream, const Case& c, int m, bool taken) {
+  const Shape s(c.n, c.k, false, m);
+  if (taken) run(sess, stream, s, c, m);  // values and guard at the bound
+  ++g_cases;
+  if (takes_rows_kernel(sess, stream, s, c, m) != taken) {
+    ++g_failures;
+    std::fprintf(stderr, "FAIL m=%d n=%d k=%d: expected %s\n", m, c.n, c.k,
+                 taken ? "the few-column kernel" : "another route");
+  }
+}
+
+// The largest row count the few-column kernel takes at N columns.
+int rows_max_m(int n, int k) { return std::min(96, (k <= 4096 ? 4096 : 2816) / n / 8 * 8); }
+
+// Every row count from 9 to the largest taken one: values, guard, and every row the bits it has at
+// that largest count. Rows past a full group and columns past a full tile are in the shapes.
+void many_rows_case(OnecatSession sess, OnecatStream stream, const Case& c) {
+  const int last = rows_max_m(c.n, c.k);
+  const Shape s(c.n, c.k, false, last);
+  same_bits(sess, stream, s, c, 9, last);
+  ++g_cases;
+  if (!takes_rows_kernel(sess, stream, s, c, last) || !takes_rows_kernel(sess, stream, s, c, 9)) {
+    ++g_failures;
+    std::fprintf(stderr, "FAIL n=%d k=%d: not the few-column kernel\n", c.n, c.k);
+  }
+}
+
+// A captured call replayed several times: the completion counters of the split over CTAs are back
+// at zero after every launch, and every replay writes the bits of the direct call.
+void replay_case(OnecatSession sess, OnecatStream stream, const Case& c, int m) {
+  const Shape s(c.n, c.k, false, m);
+  const std::vector<uint8_t> direct = run(sess, stream, s, c, m);
+  Buffer out(direct.size());
+  OnecatGemmFp16Desc d{};
+  d.a = s.dx.dev;
+  d.b = s.dw.dev;
+  d.c = out.dev;
+  d.m = m;
+  d.n = c.n;
+  d.k = c.k;
+  d.alpha = c.alpha;
+  d.out_fp32 = c.out_fp32;
+  d.accumulate_fp32 = true;
+  cudaGraph_t graph = nullptr;
+  cudaGraphExec_t exec = nullptr;
+  require(cudaStreamBeginCapture(stream->stream, cudaStreamCaptureModeThreadLocal) == cudaSuccess,
+          "begin capture");
+  const OnecatStatus status = onecat_gemm_fp16(sess, &d, stream);
+  require(cudaStreamEndCapture(stream->stream, &graph) == cudaSuccess && status == ONECAT_OK &&
+              cudaGraphInstantiate(&exec, graph, 0) == cudaSuccess,
+          "capture");
+  std::vector<uint8_t> host(direct.size());
+  for (int replay = 0; replay < 3; ++replay) {
+    require(cudaMemset(out.dev, kPattern, direct.size()) == cudaSuccess &&
+                cudaDeviceSynchronize() == cudaSuccess &&
+                cudaGraphLaunch(exec, stream->stream) == cudaSuccess &&
+                cudaDeviceSynchronize() == cudaSuccess &&
+                cudaMemcpy(host.data(), out.dev, host.size(), cudaMemcpyDeviceToHost) ==
+                    cudaSuccess,
+            "replay");
+    ++g_cases;
+    if (std::memcmp(host.data(), direct.data(), host.size()) != 0) {
+      ++g_failures;
+      std::fprintf(stderr, "FAIL n=%d k=%d m=%d: replay %d differs from the direct call\n", c.n,
+                   c.k, m, replay);
+    }
+  }
+  require(cudaGraphExecDestroy(exec) == cudaSuccess && cudaGraphDestroy(graph) == cudaSuccess,
+          "graph destroy");
+}
+
+// A call that asks for FP16 sums is taken as well: the kernel sums in FP32 either way, so it writes
+// the bytes of the same call with accumulate_fp32.
+void fp16_sums_case(OnecatSession sess, OnecatStream stream, const Case& c, int m) {
+  const Shape s(c.n, c.k, false, m);
+  const std::vector<uint8_t> fp32_sums = run(sess, stream, s, c, m);
+  Buffer out(fp32_sums.size());
+  OnecatGemmFp16Desc d{};
+  d.a = s.dx.dev;
+  d.b = s.dw.dev;
+  d.c = out.dev;
+  d.m = m;
+  d.n = c.n;
+  d.k = c.k;
+  d.alpha = c.alpha;
+  d.out_fp32 = c.out_fp32;
+  d.accumulate_fp32 = false;
+  const bool taken = rows_kernel(sess, stream, d);
+  require(cudaMemset(out.dev, kPattern, fp32_sums.size()) == cudaSuccess &&
+              cudaDeviceSynchronize() == cudaSuccess &&
+              onecat_gemm_fp16(sess, &d, stream) == ONECAT_OK &&
+              onecat_session_sync(sess) == ONECAT_OK && cudaDeviceSynchronize() == cudaSuccess,
+          "FP16-sum call");
+  std::vector<uint8_t> host(fp32_sums.size());
+  require(cudaMemcpy(host.data(), out.dev, host.size(), cudaMemcpyDeviceToHost) == cudaSuccess,
+          "copy out");
+  ++g_cases;
+  if (!taken || std::memcmp(host.data(), fp32_sums.data(), host.size()) != 0) {
+    ++g_failures;
+    std::fprintf(stderr, "FAIL m=%d n=%d k=%d: a call with FP16 sums %s\n", m, c.n, c.k,
+                 taken ? "writes other bytes" : "is not taken");
+  }
+}
+
 // A shape the tensor cores serve, with an operand that is not 16-byte aligned: they must leave it
 // to the other kernels, which either compute it or refuse it. A vector load from such an address
 // would fault and leave the device unusable.
-void unaligned_operands(OnecatSession sess, OnecatStream stream) {
-  const Case c{512, 1024, false, 1.0f};
-  const Shape s(c.n, c.k);
-  constexpr int m = 4;
+void unaligned_operands(OnecatSession sess, OnecatStream stream, const Case& c, int m) {
+  const Shape s(c.n, c.k, false, std::max(m, Shape::kRows));
   const size_t count = static_cast<size_t>(m) * c.n;
   Buffer shifted_x((s.x.size() + 1) * sizeof(half));
   Buffer shifted_w((s.w.size() + 1) * sizeof(half));
@@ -239,6 +399,10 @@ void unaligned_operands(OnecatSession sess, OnecatStream stream) {
     d.accumulate_fp32 = true;
     const OnecatStatus status = onecat_gemm_fp16(sess, &d, stream);
     ++g_cases;
+    if (m > 8 && status == ONECAT_OK && rows_kernel(sess, stream, d)) {
+      ++g_failures;
+      std::fprintf(stderr, "FAIL unaligned operand %d: taken by the few-column kernel\n", variant);
+    }
     if (onecat_session_sync(sess) != ONECAT_OK || cudaDeviceSynchronize() != cudaSuccess) {
       ++g_failures;
       std::fprintf(stderr, "FAIL unaligned operand %d: device fault\n", variant);
@@ -264,10 +428,8 @@ void unaligned_operands(OnecatSession sess, OnecatStream stream) {
 
 // The descriptors the tensor cores do not take on a shape they serve otherwise: beta and a bias
 // must reach a kernel that honours them.
-void other_descriptors(OnecatSession sess, OnecatStream stream) {
-  const Case c{512, 1024, false, 1.0f};
-  const Shape s(c.n, c.k);
-  constexpr int m = 4;
+void other_descriptors(OnecatSession sess, OnecatStream stream, const Case& c, int m) {
+  const Shape s(c.n, c.k, false, std::max(m, Shape::kRows));
   const size_t count = static_cast<size_t>(m) * c.n;
   Buffer out(count * sizeof(half));
   Buffer bias(static_cast<size_t>(c.n) * sizeof(half));
@@ -290,6 +452,16 @@ void other_descriptors(OnecatSession sess, OnecatStream stream) {
     d.alpha = 1.0f;
     d.beta = variant == 0 ? 0.5f : 0.0f;
     d.accumulate_fp32 = true;
+    if (m > 8 && rows_kernel(sess, stream, d)) {
+      ++g_failures;
+      std::fprintf(stderr, "FAIL %s: taken by the few-column kernel\n",
+                   variant == 0 ? "beta" : "bias");
+    }
+    // The route check has run the call: the output starts from ones again.
+    require(cudaDeviceSynchronize() == cudaSuccess &&
+                cudaMemcpy(out.dev, one.data(), count * sizeof(half), cudaMemcpyHostToDevice) ==
+                    cudaSuccess,
+            "prefill");
     if (onecat_gemm_fp16(sess, &d, stream) != ONECAT_OK) {
       std::fprintf(stderr, "variant %d: %s\n", variant, onecat_last_error());
       std::exit(1);
@@ -304,7 +476,10 @@ void other_descriptors(OnecatSession sess, OnecatStream stream) {
     int bad = 0;
     for (size_t i = 0; i < count; ++i) {
       const double want = s.ref[i] + added;
-      const double tol = std::fabs(want) * 4.9e-4 + s.mag[i] * 4e-6 + 3e-8;
+      // At many rows these calls leave to cuBLAS, whose sums are coarser than those of the kernels
+      // here and which may round twice (the product to FP16, then the sum with the bias). An
+      // ignored beta or bias is off by 0.5 or 1.
+      const double tol = (std::fabs(want) + std::fabs(s.ref[i])) * 4.9e-4 + s.mag[i] * 2e-5 + 3e-8;
       bad += !(std::fabs(__half2float(host[i]) - want) <= tol);
     }
     ++g_cases;
@@ -371,11 +546,47 @@ int main() {
   };
   for (const auto& t : cases) rows_case(sess, stream, t.c, t.one_range);
 
+  // Calls of more than eight rows with few output columns.
+  const Case many[] = {
+      {8, 512, false, 1.0f},     {16, 1024, false, 1.0f},  {24, 2048, false, 1.0f},
+      {32, 4096, false, 1.0f},  // GLM's indexer weights
+      {32, 4096, true, 0.5f},    {33, 768, false, 1.0f},   {64, 4096, true, 1.0f / 64.0f},
+      {64, 5120, false, 1.0f},   {96, 576, false, 1.0f},   {128, 4096, false, 1.0f},
+      {100, 1088, true, 2.0f},
+  };
+  for (const Case& c : many) many_rows_case(sess, stream, c);
+  replay_case(sess, stream, {32, 4096, false, 1.0f}, 96);
+  replay_case(sess, stream, {128, 2048, true, 1.0f}, 32);
+  // Both sides of every bound of those calls.
+  const struct {
+    Case c;
+    int m;
+    bool taken;
+  } routes[] = {
+      {{32, 4096, false, 1.0f}, 96, true},    {{32, 4096, false, 1.0f}, 97, false},
+      {{64, 4096, false, 1.0f}, 64, true},    {{64, 4096, false, 1.0f}, 65, false},
+      {{128, 4096, false, 1.0f}, 32, true},   {{128, 4096, false, 1.0f}, 33, false},
+      {{8, 4096, false, 1.0f}, 9, true},      {{7, 4096, false, 1.0f}, 9, false},
+      {{129, 4096, false, 1.0f}, 9, false},   {{32, 512, false, 1.0f}, 9, true},
+      {{32, 448, false, 1.0f}, 9, false},     {{32, 5120, false, 1.0f}, 9, true},
+      {{32, 5184, false, 1.0f}, 9, false},    {{32, 4128, false, 1.0f}, 9, false},
+      {{32, 4160, false, 1.0f}, 88, true},    {{32, 4160, false, 1.0f}, 89, false},
+      {{64, 5120, false, 1.0f}, 40, true},    {{64, 5120, false, 1.0f}, 41, false},
+  };
+  for (const auto& t : routes) route_case(sess, stream, t.c, t.m, t.taken);
+
+  equal_rows_case(sess, stream, {32, 4096, false, 1.0f}, 96);   // few columns
   equal_rows_case(sess, stream, {288, 512, false, 1.0f});    // unsplit, few tiles
   equal_rows_case(sess, stream, {1024, 2048, false, 1.0f});  // unsplit, more tiles
   equal_rows_case(sess, stream, {4096, 1536, false, 1.0f});  // band
-  unaligned_operands(sess, stream);
-  other_descriptors(sess, stream);
+  fp16_sums_case(sess, stream, {32, 4096, false, 1.0f}, 96);
+  fp16_sums_case(sess, stream, {64, 5120, false, 1.0f}, 40);
+  fp16_sums_case(sess, stream, {128, 2048, false, 0.5f}, 32);
+  // What the tensor cores leave to other kernels, for a few rows and for a few columns.
+  unaligned_operands(sess, stream, {512, 1024, false, 1.0f}, 4);
+  unaligned_operands(sess, stream, {32, 4096, false, 1.0f}, 32);
+  other_descriptors(sess, stream, {512, 1024, false, 1.0f}, 4);
+  other_descriptors(sess, stream, {32, 4096, false, 1.0f}, 32);
 
   std::printf("test_fp16_tc_decode: %d calls, %d failures\n", g_cases, g_failures);
   onecat_session_destroy(sess);

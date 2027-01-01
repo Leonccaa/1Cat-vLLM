@@ -1182,10 +1182,10 @@ inline int32_t choose_push_norm_threads(int32_t hidden_size) {
 
 // Internal cross-TU host launcher for 1-stage sentinel-push fused AR+RMSNorm.
 OnecatStatus launch_p2p_1stage_push_rms_norm_basic(
-    int world_size, int32_t num_tokens, int32_t threads, cudaStream_t cu_stream,
-    const P2PDevTable* tbl, __half* hidden_inout, __half* residual_inout,
-    const __half* norm_weight, float eps, bool gemma_style, int32_t hidden_size,
-    int self);
+    int world_size, int32_t num_tokens, int32_t threads, int32_t stream_sms,
+    cudaStream_t cu_stream, const P2PDevTable* tbl, __half* hidden_inout,
+    __half* residual_inout, const __half* norm_weight, float eps,
+    bool gemma_style, int32_t hidden_size, int self);
 
 // Eagerly force-load each split P2P comm CUDA module on the current device
 // during group init so CUDA_MODULE_LOADING=LAZY never invokes cuModuleLoadData
@@ -1414,6 +1414,8 @@ __global__ __launch_bounds__(kAgLlThreads, 4) void p2p_broadcast_ll_kernel(
     const P2PDevTable* __restrict__ tbl, uint8_t* __restrict__ buf,
     size_t nbytes, int self, int root_rank) {
   static_assert(W == 2 || W == 4);
+  static_assert(kBcastLlMaxU4 + static_cast<size_t>(W) * kAgLlBlocks <=
+                (kAgLlBytes >> 4));
   uint32_t* ag_ptr = &tbl->pair_flags[1][self][64 + blockIdx.x];
   const uint32_t gen = p2p_ll_next_gen(ag_ptr);
   const uint32_t slot = gen & 1u;
@@ -1436,32 +1438,36 @@ __global__ __launch_bounds__(kAgLlThreads, 4) void p2p_broadcast_ll_kernel(
         st_volatile_v4_u32(pb + i, pkt);
       }
     }
-    __syncthreads();
-    if (threadIdx.x == 0) {
-#pragma unroll
-      for (int step = 1; step < W; ++step) {
-        const int p = (self + step < W) ? (self + step) : (self + step - W);
-        (void)p2p_ll_poll(
-            tbl, my_ag + kBcastLlMaxU4 + static_cast<size_t>(p) * kAgLlBlocks +
-                     blockIdx.x,
-            gen);
-      }
-    }
   } else {
     for (size_t i = tid; i < n8; i += stride) {
       p2p_st_u2(buf, i, p2p_ll_poll(tbl, my_ag + i, gen), a8);
     }
-    __syncthreads();
-    if (threadIdx.x == 0) {
-      uint4* root_ag = reinterpret_cast<uint4*>(
-          static_cast<uint8_t*>(tbl->pair_buf[slot][root_rank]) + kAgLlOff);
-      st_volatile_v4_u32(
-          root_ag + kBcastLlMaxU4 + static_cast<size_t>(self) * kAgLlBlocks +
-              blockIdx.x,
-          make_uint4(0u, gen, 0u, gen));
-    }
   }
-  if (threadIdx.x == 0) *ag_ptr = gen;
+  __syncthreads();
+  if (threadIdx.x == 0) {
+    __threadfence_system();
+    const uint4 ack = make_uint4(0u, gen, 0u, gen);
+#pragma unroll
+    for (int step = 1; step < W; ++step) {
+      const int p = (self + step < W) ? (self + step) : (self + step - W);
+      uint4* peer_ag = reinterpret_cast<uint4*>(
+          static_cast<uint8_t*>(tbl->pair_buf[slot][p]) + kAgLlOff);
+      st_volatile_v4_u32(
+          peer_ag + kBcastLlMaxU4 + static_cast<size_t>(self) * kAgLlBlocks +
+              blockIdx.x,
+          ack);
+    }
+#pragma unroll
+    for (int step = 1; step < W; ++step) {
+      const int p = (self + step < W) ? (self + step) : (self + step - W);
+      (void)p2p_ll_poll(
+          tbl,
+          my_ag + kBcastLlMaxU4 + static_cast<size_t>(p) * kAgLlBlocks +
+              blockIdx.x,
+          gen);
+    }
+    *ag_ptr = gen;
+  }
 }
 
 }  // namespace onecat::comm

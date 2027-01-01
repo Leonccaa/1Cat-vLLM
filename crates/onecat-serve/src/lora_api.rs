@@ -87,6 +87,23 @@ pub(crate) fn resolve_requested_lora(
     })
 }
 
+pub(crate) fn anthropic_lora_not_found_response(message: impl Into<String>) -> Response {
+    crate::anthropic::anthropic_error(StatusCode::NOT_FOUND, "not_found_error", message)
+}
+
+pub(crate) fn resolve_requested_lora_anthropic(
+    state: &ServeState,
+    requested_model: &str,
+) -> Result<Option<onecat_engine::engine::LoraAdapter>, Box<Response>> {
+    if requested_model.is_empty() || requested_model == state.served_name {
+        return Ok(None);
+    }
+    state
+        .engine
+        .resolve_adapter(requested_model)
+        .map_err(|e| Box::new(anthropic_lora_not_found_response(e.to_string())))
+}
+
 /// `POST /v1/load_lora_adapter` — Dynamically loads a LoRA adapter directory onto active GPUs.
 pub async fn load_lora_adapter_handler(
     State(state): State<ServeState>,
@@ -229,5 +246,16 @@ mod tests {
             map_lora_error("missing adapter_config.json in directory"),
             (StatusCode::BAD_REQUEST, "invalid_request_error")
         );
+    }
+
+    #[tokio::test]
+    async fn anthropic_lora_not_found_uses_anthropic_error_envelope() {
+        let resp = anthropic_lora_not_found_response("adapter 'missing-lora' not found");
+        assert_eq!(resp.status(), StatusCode::NOT_FOUND);
+        let body = axum::body::to_bytes(resp.into_body(), 4096).await.unwrap();
+        let val: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(val["type"], "error");
+        assert_eq!(val["error"]["type"], "not_found_error");
+        assert_eq!(val["error"]["message"], "adapter 'missing-lora' not found");
     }
 }

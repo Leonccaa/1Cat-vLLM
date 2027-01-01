@@ -2,9 +2,71 @@
 // Copyright (c) 2025-2026 1CatAI and contributors
 // 1Cat-vLLM 2.0.0 — Pure-CPU Packing Helpers for PP Stage 3 Logit Bias, Bitmasks & Logprobs.
 
+use std::borrow::Cow;
+
 use crate::request::TokenLogprobInfo;
 
 use super::wire::PpStepWire;
+
+/// Returns whether sequence `seq_idx` in `step` actually produces a committed output token.
+/// On pure decode steps every sequence produces output; on prefill steps (`!is_pure_decode`),
+/// intermediate-only chunks carry an empty `logit_token_indices`, and mixed-output prefill steps
+/// encode non-output sequences as `-1` at `logit_token_indices[seq_idx]`.
+#[inline]
+pub(super) fn seq_produces_output(step: &PpStepWire, seq_idx: usize) -> bool {
+    if step.input.is_pure_decode {
+        return true;
+    }
+    step.input
+        .logit_token_indices
+        .get(seq_idx)
+        .copied()
+        .is_some_and(|idx| idx >= 0)
+}
+
+/// Returns non-negative logit gather indices for `forward_prepared`, zero-copy when every entry
+/// is already `>= 0` and substituting each non-output `-1` sentinel with its sequence's final
+/// token index so LM-head row layout stays `0..num_seqs` without out-of-bounds GPU reads.
+pub(super) fn forward_logit_indices(step: &PpStepWire) -> Cow<'_, [i32]> {
+    let raw = &step.input.logit_token_indices;
+    if raw.iter().all(|&idx| idx >= 0) {
+        return Cow::Borrowed(raw.as_slice());
+    }
+    let num_tokens = step.input.num_tokens.max(1);
+    let sanitized = raw
+        .iter()
+        .enumerate()
+        .map(|(s, &idx)| {
+            if idx >= 0 {
+                idx
+            } else {
+                step.input
+                    .query_start_loc
+                    .get(s + 1)
+                    .copied()
+                    .unwrap_or(1)
+                    .saturating_sub(1)
+                    .clamp(0, num_tokens - 1)
+            }
+        })
+        .collect();
+    Cow::Owned(sanitized)
+}
+
+/// Filters `(state_slot, sampled_token)` pairs down to sequences that actually produce output on
+/// `step`, preventing Stage-3 `SlotPenaltyHistory` from being polluted by discarded dummy tokens
+/// sampled for intermediate-chunk sequences on mixed-output prefill steps.
+pub(super) fn filter_output_slot_tokens(step: &PpStepWire, toks: &[i32]) -> (Vec<i32>, Vec<i32>) {
+    let mut out_slots = Vec::with_capacity(toks.len());
+    let mut out_tokens = Vec::with_capacity(toks.len());
+    for (s, (&slot, &tok)) in step.input.state_slots.iter().zip(toks.iter()).enumerate() {
+        if slot >= 0 && seq_produces_output(step, s) {
+            out_slots.push(slot);
+            out_tokens.push(tok);
+        }
+    }
+    (out_slots, out_tokens)
+}
 
 pub(super) struct BiasCsr {
     pub(super) offsets: Vec<i32>,
@@ -354,5 +416,55 @@ mod tests {
         let (off2, ids2, _) = hist.build_csr(&[0]);
         assert_eq!(off2, vec![0, 0]);
         assert!(ids2.is_empty());
+    }
+
+    #[test]
+    fn mixed_output_prefill_filters_non_output_slots_and_sanitizes_forward_indices() {
+        use crate::pp_worker::wire::SlotPenaltyHistory;
+
+        // Mixed-output prefill: seq 0 (slot 2, 20 tokens) finishes -> logit idx 19;
+        // seq 1 (slot 5, 44 tokens) is intermediate -> sentinel -1;
+        // seq 2 (slot 7, 10 tokens) finishes -> logit idx 73.
+        let mut step = dummy_step_for_pack(3);
+        step.input.is_pure_decode = false;
+        step.input.num_tokens = 74;
+        step.input.query_start_loc = vec![0, 20, 64, 74];
+        step.input.state_slots = vec![2, 5, 7];
+        step.input.logit_token_indices = vec![19, -1, 73];
+
+        assert!(seq_produces_output(&step, 0));
+        assert!(!seq_produces_output(&step, 1));
+        assert!(seq_produces_output(&step, 2));
+
+        // Forward logit indices must replace -1 with seq 1's valid in-bounds final token (63).
+        let fwd = forward_logit_indices(&step);
+        assert_eq!(fwd.as_ref(), &[19, 63, 73]);
+
+        // Penalty output filter must skip seq 1 so slot 5 is never polluted.
+        let sampled = [101, 202, 303];
+        let (out_slots, out_tokens) = filter_output_slot_tokens(&step, &sampled);
+        assert_eq!(out_slots, vec![2, 7]);
+        assert_eq!(out_tokens, vec![101, 303]);
+
+        let mut hist = SlotPenaltyHistory::default();
+        hist.record_outputs(&out_slots, &out_tokens);
+        let (off, ids, cnts) = hist.build_csr(&[2, 5, 7]);
+        assert_eq!(off, vec![0, 1, 1, 2]);
+        assert_eq!(ids, vec![101, 303]);
+        assert_eq!(cnts, vec![1, 1]);
+
+        // Pure intermediate prefill (empty logit_token_indices) records zero output tokens.
+        step.input.logit_token_indices.clear();
+        assert_eq!(
+            filter_output_slot_tokens(&step, &sampled),
+            (Vec::new(), Vec::new())
+        );
+
+        // Pure decode always records all valid non-negative slots, even if logit_token_indices is empty.
+        step.input.is_pure_decode = true;
+        assert_eq!(
+            filter_output_slot_tokens(&step, &sampled),
+            (vec![2, 5, 7], vec![101, 202, 303])
+        );
     }
 }

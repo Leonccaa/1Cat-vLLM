@@ -343,8 +343,12 @@ fn format_and_validate_branch_prop(
             Some((val_json, val))
         }
         ParamTypeHint::FlexibleString { allow_null } => {
-            let val_json =
-                format_xml_param_value(raw_val, ParamTypeHint::FlexibleString { allow_null });
+            let effective_hint = if dsml_is_str == Some(true) {
+                ParamTypeHint::String
+            } else {
+                ParamTypeHint::FlexibleString { allow_null }
+            };
+            let val_json = format_xml_param_value(raw_val, effective_hint);
             let val = serde_json::from_str::<Value>(&val_json).ok()?;
             if !validate_value_against_schema(&val, &prop.schema, root_schema, 0) {
                 return None;

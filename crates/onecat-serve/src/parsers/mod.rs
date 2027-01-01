@@ -3,6 +3,8 @@
 // 1Cat-vLLM 2.0.0 — Unified streaming Reasoning + Tool Call parser pipeline.
 
 mod dsml;
+#[cfg(test)]
+mod dsml_tests;
 mod gemma4;
 mod glm;
 #[cfg(test)]
@@ -28,6 +30,7 @@ pub mod tools;
 #[cfg(test)]
 mod xml_param_boundary_tests;
 
+use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use onecat_engine::FinishReason;
@@ -35,7 +38,9 @@ use onecat_engine::FinishReason;
 use crate::chat_template::mistral_chat::is_mistral_ident;
 use crate::chat_templates_deepseek::is_deepseek_v41_ident;
 
-pub(crate) use dsml::{DSML_V32_IMPLICIT_TOOL_OPENS, DSML_V41_IMPLICIT_TOOL_OPENS};
+pub(crate) use dsml::{
+    DSML_V32_IMPLICIT_TOOL_OPENS, DSML_V41_IMPLICIT_TOOL_OPENS, has_dsml_closed_call,
+};
 pub(crate) use gemma4::find_gemma4_close_tag;
 pub(crate) use glm::has_glm_closed_call;
 pub(crate) use hermes::{find_hermes_close_tag, find_json_close_tag};
@@ -217,7 +222,7 @@ pub struct OutputStreamParser {
     family: ParserFamily,
     reasoning: ReasoningStreamParser,
     tools: ToolCallStreamParser,
-    pending_tool_events: Vec<ParsedEvent>,
+    pending_tool_events: BTreeMap<usize, Vec<ParsedEvent>>,
     buffer_incomplete_tool_calls: bool,
     active_tool_index: Option<usize>,
     truncated_tool_call: bool,
@@ -279,7 +284,7 @@ impl OutputStreamParser {
             family,
             reasoning,
             tools,
-            pending_tool_events: Vec::new(),
+            pending_tool_events: BTreeMap::new(),
             buffer_incomplete_tool_calls: false,
             active_tool_index: None,
             truncated_tool_call: false,
@@ -331,7 +336,7 @@ impl OutputStreamParser {
             self.truncated_tool_call = true;
         }
         if !self.pending_tool_events.is_empty() {
-            if self.pending_tool_events.iter().any(|ev| {
+            if self.pending_tool_events.values().flatten().any(|ev| {
                 matches!(
                     ev,
                     ParsedEvent::ToolStart { .. } | ParsedEvent::ToolArgsDelta { .. }
@@ -459,42 +464,37 @@ impl OutputStreamParser {
             return;
         }
         match ev {
-            ToolDelta::Text(t) if self.pending_tool_events.is_empty() => {
-                out.push(ParsedEvent::Content(t))
-            }
-            ToolDelta::Text(t) => self.pending_tool_events.push(ParsedEvent::Content(t)),
+            ToolDelta::Text(t) => out.push(ParsedEvent::Content(t)),
             ToolDelta::Start { index, id, name } => {
                 self.pending_tool_events
+                    .entry(index)
+                    .or_default()
                     .push(ParsedEvent::ToolStart { index, id, name });
             }
             ToolDelta::ArgsDelta { index, delta } => {
+                let entry = self.pending_tool_events.entry(index).or_default();
                 if let Some(ParsedEvent::ToolArgsDelta {
-                    index: prev_idx,
-                    delta: prev_delta,
-                }) = self.pending_tool_events.last_mut()
-                    && *prev_idx == index
+                    delta: prev_delta, ..
+                }) = entry.last_mut()
                 {
                     prev_delta.push_str(&delta);
                 } else {
-                    self.pending_tool_events
-                        .push(ParsedEvent::ToolArgsDelta { index, delta });
+                    entry.push(ParsedEvent::ToolArgsDelta { index, delta });
                 }
             }
             ToolDelta::Complete { index } => {
+                let mut pending = self.pending_tool_events.remove(&index).unwrap_or_default();
                 let mut args = String::new();
-                for pending in &self.pending_tool_events {
-                    if let ParsedEvent::ToolArgsDelta { index: idx, delta } = pending
-                        && *idx == index
-                    {
+                for item in &pending {
+                    if let ParsedEvent::ToolArgsDelta { delta, .. } = item {
                         args.push_str(delta);
                     }
                 }
                 if args.is_empty() || serde_json::from_str::<serde_json::Value>(&args).is_ok() {
-                    out.append(&mut self.pending_tool_events);
+                    out.append(&mut pending);
                     out.push(ParsedEvent::ToolComplete { index });
                 } else {
                     self.truncated_tool_call = true;
-                    self.pending_tool_events.clear();
                 }
             }
         }

@@ -146,6 +146,11 @@ void nccl_destroy_handle(void* nccl_comm_ptr, int32_t device_id,
 // Internal L1->L2 accessor for P2P-LL top1x mailbox buffers (not part of public C ABI).
 OnecatStatus p2p_ll_get_top1_bufs(void* handle, void* out_bufs);
 
+// SM count visible to `stream` on `device_id` (Green Context share or device total).
+OnecatStatus query_onecat_stream_sm_count(int32_t device_id,
+                                          OnecatStream stream,
+                                          int32_t* out_sms);
+
 // Internal L1->L2 helper: exchanges 3 device pointers across all local full-mesh
 // NVLink P2P ranks via the group's host barrier.
 bool p2p_exchange_3ptrs(OnecatComm comm, const void* p0, void* p1, void* p2,

@@ -275,6 +275,7 @@ pub async fn chat_completions_handler(
                 include_usage,
                 continuous_usage_stats,
                 prompt_len,
+                max_context: Some(state.engine.plan().max_context),
                 parser_family,
                 implicit_thinking,
                 parse_reasoning,
@@ -424,9 +425,9 @@ pub async fn chat_completions_handler(
         .with_timings(
             single_telemetry
                 .as_ref()
-                .and_then(crate::openai_types::UsageTimings::from_telemetry),
+                .and_then(UsageTimings::from_telemetry),
         )
-        .with_context(Some(crate::openai_types::ContextUsage::new(
+        .with_context(Some(ContextUsage::new(
             prompt_len,
             comp_tokens,
             state.engine.plan().max_context,
@@ -435,7 +436,7 @@ pub async fn chat_completions_handler(
         .with_budget(&budget);
     let metrics = single_telemetry
         .as_ref()
-        .and_then(crate::openai_types::ResponseMetrics::from_telemetry);
+        .and_then(ResponseMetrics::from_telemetry);
     let resp = ChatCompletionResponse {
         id: req_id,
         object: "chat.completion",

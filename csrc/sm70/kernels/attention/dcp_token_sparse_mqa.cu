@@ -620,12 +620,16 @@ __device__ __forceinline__ void q16_prefetch_q8_tile_l2(
   }
 }
 
+#include "dcp_token_sparse_mqa_tq4.cuh"
+
 template <OnecatKvCodec kCodec>
 __device__ __forceinline__ void q16_prefetch_kv_tile_l2(
     const void* __restrict__ cache, const int64_t* __restrict__ tile_slots,
     int32_t n_tile, int32_t tid) {
   if constexpr (kCodec == ONECAT_KV_FP16) {
     q16_prefetch_fp16_tile_l2(cache, tile_slots, n_tile, tid);
+  } else if constexpr (kCodec == ONECAT_KV_TQ4_NC) {
+    q16_prefetch_tq4_tile_l2(cache, tile_slots, n_tile, tid);
   } else {
     q16_prefetch_q8_tile_l2(cache, tile_slots, n_tile, tid);
   }
@@ -702,6 +706,8 @@ __device__ __forceinline__ void q16_load_kv_tile_to_smem(
   if constexpr (kCodec == ONECAT_KV_FP16) {
     q16_load_fp16_tile_to_smem(s_kv, cache, tile_slots, n_tile, tid >> 5,
                                tid & 31);
+  } else if constexpr (kCodec == ONECAT_KV_TQ4_NC) {
+    q16_load_tq4_tile_to_smem(s_kv, cache, tile_slots, n_tile, tid);
   } else {
     q16_load_q8_tile_to_smem<kCodec>(s_kv, cache, tile_slots, n_tile, tid);
   }
@@ -813,12 +819,10 @@ __global__ __launch_bounds__(128, 4) void dcp_token_sparse_mqa_d256_q16_kernel(
   auto load_tile_scales = [&](const int64_t* tile_slots, int32_t n_tile) {
     if constexpr (kCodec != ONECAT_KV_FP16) {
       if (tid < 32) {
-        constexpr float kKCodecMul =
-            (kCodec == ONECAT_KV_FP8_E4M3) ? 256.0f : 128.0f;
+        constexpr float kKCodecMul = (kCodec == ONECAT_KV_FP8_E4M3) ? 256.0f : ((kCodec == ONECAT_KV_TQ4_NC) ? 1.0f : 128.0f);
         // Halve V pre-scale and apply *2.0f in FP32 epilogue so P*vs never
         // overflows FP16 even when V reaches max finite FP16 (65504).
-        constexpr float kVCodecHalf =
-            (kCodec == ONECAT_KV_FP8_E4M3) ? 128.0f : 64.0f;
+        constexpr float kVCodecHalf = (kCodec == ONECAT_KV_FP8_E4M3) ? 128.0f : ((kCodec == ONECAT_KV_TQ4_NC) ? 0.5f : 64.0f);
         if (tid < n_tile) {
           const int64_t sh = tile_slots[tid];
           sm.s_ks[tid] =
@@ -1327,7 +1331,7 @@ OnecatStatus dispatch_dcp_token_sparse_mqa(
       (d->q_is_ag_layout != 0 && d->dcp_size > 1) ? d->dcp_size : 1;
   const int32_t q_per_kv_local = d->num_q_heads / d->num_kv_heads;
   const int32_t group_q = num_q_groups * q_per_kv_local;
-  const bool use_q16 = (kCodec != ONECAT_KV_TQ4_NC) && (d->num_kv_heads == 1) && (group_q > 4) && (group_q <= 16);
+  const bool use_q16 = (d->num_kv_heads == 1) && (group_q > 4) && (group_q <= 16);
   const int32_t q_tiles = use_q16 ? 1 : ceil_div(group_q, 4);
 
   const int64_t rows_per_sub =
