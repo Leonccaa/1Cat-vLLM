@@ -8,11 +8,14 @@
 //     the FP8 repack and take as many bytes as the raw planes),
 //   * the grouped forward from 1 to 4096 tokens (direct kernels, 16-row tiles,
 //     64-row tiles, chunked workspace): the output is byte-identical,
-//   * the calls the expert-grouped decode kernels take refuse the planes, and
-//     the same call served by the direct kernels (smaller workspace) reads them,
+//   * the expert-grouped decode kernels (5 to 7 tokens, large experts): groups
+//     of one and of several rows, the shared expert, selections outside the
+//     experts and the activation variants are byte-identical; the same call
+//     served by the direct kernels (smaller workspace) reads the planes too,
 //   * the skinny W13 and W2 refuse the planes (they read the FP8 raster only),
 //   * a corrupted plane word changes the output (the comparison sees the
-//   planes),
+//     planes), for the decode kernels also a flipped spare bit of the fourth
+//     quad in a later chunk,
 //   * calls that cannot read planes are refused.
 
 #include "onecat/ops_moe.h"
@@ -205,6 +208,14 @@ struct Tensor {
     for (size_t t = 0; t < static_cast<size_t>(e) * (n / 32); ++t)
       bytes[t * tile_bytes(groups) + 32 + 5 * 4] ^= 0x0F;
   }
+  // Flips bit 6 of byte 1 of word 1 of the last chunk in every tile: a spare bit
+  // that carries part of the delta of group 13 of that chunk, in its fourth
+  // quad.
+  void corrupt_spare(std::vector<uint8_t>& bytes) const {
+    const size_t word = static_cast<size_t>(groups / 16 - 1) * 3 * 32 + 32 + 5;
+    for (size_t t = 0; t < static_cast<size_t>(e) * (n / 32); ++t)
+      bytes[t * tile_bytes(groups) + 32 + word * 4 + 1] ^= 0x40;
+  }
 };
 
 struct Weights {
@@ -347,6 +358,82 @@ void direct_fallback_case(OnecatSession sess, OnecatStream stream,
          "direct kernels at decode token counts", s.name, m);
 }
 
+// How the decode case routes: every token on its own experts, all tokens on the
+// same eight (groups of one row per token), or with two selections outside the
+// experts.
+enum class Routes { kSpread, kHot, kStray };
+
+// The expert-grouped decode kernels at `m` tokens; `features` adds GeGLU,
+// per_expert_scale and the gated shared expert.
+void decode_case(OnecatSession sess, OnecatStream stream, const Weights& w,
+                 int m, Routes routes, bool features, Rng& rng) {
+  const Shape& s = w.sh;
+  Grouped call(sess, stream, w, m, workspace_bytes(s, m), rng);
+  if (routes != Routes::kSpread) {
+    std::vector<int32_t> ids = call.ids.down<int32_t>(
+        static_cast<size_t>(m) * kTopK);
+    if (routes == Routes::kHot) {
+      for (size_t i = 0; i < ids.size(); ++i)
+        ids[i] = static_cast<int32_t>(i % kTopK);
+    } else {
+      ids[0] = -1;
+      ids[kTopK + 1] = s.e;
+    }
+    call.ids.up(ids);
+  }
+  Dev per_expert(s.e * sizeof(float));
+  per_expert.up(make_global_scales(s.e, 0.5f, rng));
+  Dev shared(static_cast<size_t>(m) * s.h * sizeof(half));
+  shared.up(random_half(static_cast<size_t>(m) * s.h, rng));
+  Dev gate(static_cast<size_t>(m) * sizeof(half));
+  gate.up(random_half(static_cast<size_t>(m), rng));
+  auto shaped = [&](const void* s13, const void* s2, int32_t format) {
+    OnecatMoeNvfp4GroupedDesc d = call.desc(s13, s2, format);
+    if (features) {
+      d.activation = ONECAT_MOE_ACT_GEGLU;
+      d.per_expert_scale = static_cast<const float*>(per_expert.ptr);
+      d.shared_out = shared.ptr;
+      d.shared_gate_logits = gate.ptr;
+    }
+    return d;
+  };
+  const char* what =
+      routes == Routes::kHot
+          ? (features ? "decode hot experts, geglu, shared"
+                      : "decode hot experts")
+          : routes == Routes::kStray ? "decode ids out of range" : "decode";
+  const std::vector<half> ref =
+      call.run(shaped(w.w13.fp8.ptr, w.w2.fp8.ptr, ONECAT_NVFP4_SCALES_FP8));
+  const std::vector<half> got = call.run(
+      shaped(w.w13.planes.ptr, w.w2.planes.ptr, ONECAT_NVFP4_SCALES_S6_PLANES));
+  report(same(ref, got) && count_informative(ref) * 2 > ref.size(), what,
+         s.name, m);
+  if (routes != Routes::kSpread) return;
+  for (int half_index = 0; half_index < 2; ++half_index) {
+    const Tensor& t = half_index == 0 ? w.w13 : w.w2;
+    for (const bool spare : {false, true}) {
+      std::vector<uint8_t> bad = t.plane_host;
+      if (spare)
+        t.corrupt_spare(bad);
+      else
+        t.corrupt(bad);
+      Dev d_bad(t.planes.bytes);
+      d_bad.up(bad);
+      const std::vector<half> broken =
+          call.run(shaped(half_index == 0 ? d_bad.ptr : w.w13.planes.ptr,
+                          half_index == 0 ? w.w2.planes.ptr : d_bad.ptr,
+                          ONECAT_NVFP4_SCALES_S6_PLANES));
+      const char* flipped =
+          half_index == 0
+              ? (spare ? "decode: flipped w13 spare bit changes the output"
+                       : "decode: corrupted w13 plane word changes the output")
+              : (spare ? "decode: flipped w2 spare bit changes the output"
+                       : "decode: corrupted w2 plane word changes the output");
+      report(!same(ref, broken), flipped, s.name, m);
+    }
+  }
+}
+
 // `variant` 0: SwiGLU without clamp; 1: GeGLU with per_expert_scale;
 // 2: SwiGLU under the clamp with a workspace for about a third of the tokens.
 void grouped_case(OnecatSession sess, OnecatStream stream, const Weights& w,
@@ -374,13 +461,6 @@ void grouped_case(OnecatSession sess, OnecatStream stream, const Weights& w,
   };
   const std::vector<half> ref =
       call.run(shaped(w.w13.fp8.ptr, w.w2.fp8.ptr, ONECAT_NVFP4_SCALES_FP8));
-  if (decode_path(s, m)) {
-    const OnecatMoeNvfp4GroupedDesc d = shaped(
-        w.w13.planes.ptr, w.w2.planes.ptr, ONECAT_NVFP4_SCALES_S6_PLANES);
-    expect_refused(onecat_moe_nvfp4_grouped_forward(sess, &d, stream),
-                   "expert-grouped decode planes");
-    return;
-  }
   const std::vector<half> got = call.run(
       shaped(w.w13.planes.ptr, w.w2.planes.ptr, ONECAT_NVFP4_SCALES_S6_PLANES));
   const char* what = variant == 0   ? "grouped swiglu"
@@ -522,6 +602,15 @@ int main() {
       {{"E16 H768 I512", 16, 768, 512}, false},
       {{"E288 H4096 I1024", 288, 4096, 1024}, false},
       {{"E288 H4096 I2048", 288, 4096, 2048}, false},
+      // Shapes of the expert-grouped decode kernels: hidden x intermediate at
+      // their lower limit with H of three chunks, I of three and more chunks,
+      // and as many experts as five tokens have slots.
+      {{"E64 H2048 I1024", 64, 2048, 1024}, false},
+      {{"E64 H768 I2560", 64, 768, 2560}, false},
+      {{"E40 H4096 I512", 40, 4096, 512}, false},
+      // Two expert groups per CTA in W13 (288 < I / 32 x groups < 432 items on
+      // 72 SMs) and a single chunk of 16 groups in W2.
+      {{"E40 H8192 I256", 40, 8192, 256}, false},
   };
   Rng rng(20261227);
   for (const Case& c : cases) {
@@ -536,9 +625,14 @@ int main() {
     grouped_case(sess, stream, w, 512, 1, false, rng);
     grouped_case(sess, stream, w, 1024, 1, false, rng);
     grouped_case(sess, stream, w, 1024, 2, false, rng);
-    for (int m : {5, 6, 7})
-      if (decode_path(c.sh, m))
-        direct_fallback_case(sess, stream, w, m, rng);
+    for (int m : {5, 6, 7}) {
+      if (!decode_path(c.sh, m)) continue;
+      decode_case(sess, stream, w, m, Routes::kSpread, false, rng);
+      decode_case(sess, stream, w, m, Routes::kHot, false, rng);
+      decode_case(sess, stream, w, m, Routes::kHot, true, rng);
+      decode_case(sess, stream, w, m, Routes::kStray, false, rng);
+      direct_fallback_case(sess, stream, w, m, rng);
+    }
   }
   rejections(sess, stream);
 

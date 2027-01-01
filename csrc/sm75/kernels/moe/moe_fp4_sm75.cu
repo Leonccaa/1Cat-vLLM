@@ -827,9 +827,6 @@ extern "C" OnecatStatus onecat_moe_nvfp4_grouped_forward(
     const auto layout =
         group_decode::workspace_layout(dims, desc->num_experts);
     if (desc->workspace_bytes >= layout.bytes) {
-      if (!grouped_decode_reads_scales(desc->scale_format, desc->num_tokens)) {
-        return ONECAT_ERR_INVALID_ARG;
-      }
       return group_decode::grouped_forward(
           *desc, dims, layout,
           onecat::sm75::device_sm_count_cached(resolve_device(sess, stream)),

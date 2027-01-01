@@ -73,18 +73,6 @@ inline bool nvfp4_scale_format_supported(int32_t scale_format, bool qpn2,
   return false;
 }
 
-// The expert-grouped decode kernels load the FP8 raster only; planes read as a
-// raster would give wrong results without any sign of it.
-inline bool grouped_decode_reads_scales(int32_t scale_format,
-                                        int32_t num_tokens) {
-  if (scale_format == ONECAT_NVFP4_SCALES_FP8) return true;
-  onecat::detail::set_last_error(
-      "onecat_moe_nvfp4_grouped_forward: the expert-grouped decode kernels "
-      "(%d tokens) do not read scale_format %d (six-bit scale planes) yet",
-      static_cast<int>(num_tokens), static_cast<int>(scale_format));
-  return false;
-}
-
 struct Fp8ScaleSrc {
   const uint8_t* bytes;  // [group][32 lanes], at this lane
 

@@ -366,8 +366,7 @@ OnecatStatus onecat_moe_gguf_forward(OnecatSession sess,
 // bytes per expert as the raw planes, about a quarter fewer than the FP8
 // raster; layouts: sm70 kernels/moe/skinny_moe_nvfp4_s6.cuh, sm75
 // kernels/moe/moe_fp4_scales_sm75.cuh). A kernel that cannot read a format
-// returns ONECAT_ERR_INVALID_ARG; on sm75 that includes the grouped forward
-// calls its expert-grouped decode kernels take.
+// returns ONECAT_ERR_INVALID_ARG.
 #define ONECAT_NVFP4_SCALES_FP8 0
 #define ONECAT_NVFP4_SCALES_S6_PLANES 1
 
