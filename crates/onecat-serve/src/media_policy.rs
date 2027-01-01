@@ -4,9 +4,13 @@
 
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
-use anyhow::{Result, bail};
+use anyhow::{Context, Result, bail};
 use reqwest::Url;
+
+/// Shared network & DNS lookup timeout for SSRF-pinned remote media fetches.
+pub(crate) const REMOTE_MEDIA_TIMEOUT: Duration = Duration::from_secs(15);
 
 /// Security policy governing remote URL fetches and `file://` media reads in multimodal inputs.
 #[derive(Debug, Clone, Default)]
@@ -218,6 +222,43 @@ pub fn validate_resolved_addrs(
         }
     }
     Ok(())
+}
+
+/// Resolves a remote media host with a hard timeout so hanging DNS servers cannot stall workers.
+pub(crate) async fn timeout_lookup_host<F, I>(
+    host: &str,
+    port: u16,
+    timeout: Duration,
+    lookup: F,
+) -> Result<Vec<SocketAddr>>
+where
+    F: std::future::Future<Output = std::io::Result<I>>,
+    I: IntoIterator<Item = SocketAddr>,
+{
+    let addrs = tokio::time::timeout(timeout, lookup)
+        .await
+        .map_err(|_| anyhow::anyhow!("DNS lookup timed out for media host '{host}:{port}'"))?
+        .with_context(|| format!("failed to resolve remote media host '{host}:{port}'"))?;
+    Ok(addrs.into_iter().collect())
+}
+
+/// Builds an SSRF-pinned HTTP client with redirects and env proxies explicitly disabled so
+/// `HTTP_PROXY`/`HTTPS_PROXY` cannot bypass `resolve_to_addrs` IP pinning.
+pub(crate) fn build_ssrf_pinned_client(
+    host: &str,
+    addrs: Option<&[SocketAddr]>,
+    timeout: Duration,
+) -> Result<reqwest::Client> {
+    let mut builder = reqwest::Client::builder()
+        .timeout(timeout)
+        .redirect(reqwest::redirect::Policy::none())
+        .no_proxy();
+    if let Some(addrs) = addrs {
+        builder = builder.resolve_to_addrs(host, addrs);
+    }
+    builder
+        .build()
+        .context("failed to build pinned HTTP client for remote media fetch")
 }
 
 /// Validates a `file://` media path against `policy.allowed_local_dirs` after canonicalization.

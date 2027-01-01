@@ -233,6 +233,10 @@ impl DpLockstepScheduler {
 
         let seq_id = spec.req.id;
         let first_token = spec.first_token;
+        let first_lp = spec
+            .first_logprob
+            .as_ref()
+            .map_or(f32::NAN, |lp| lp.logprob);
         let cached_reported = spec.prefill_cached_tokens.max(reserve.cached_tokens);
         let all_tokens = spec.req.prompt_tokens.clone();
         let detok = SeqDetokState::new(
@@ -257,6 +261,7 @@ impl DpLockstepScheduler {
         let done = apply_seq_tokens(
             &mut seq,
             &[first_token],
+            &[first_lp],
             &self.cfg.eos_token_ids,
             self.cfg.max_context,
             tokenizer,

@@ -48,7 +48,8 @@ pub use router_admin::{
     normalize_and_validate_worker_url, parse_worker_status_json, serve_router,
 };
 pub(crate) use router_admin::{
-    add_worker_handler, delete_worker_handler, list_workers_handler, router_shutdown_signal,
+    add_worker_handler, delete_worker_handler, list_workers_handler, render_pd_router_prometheus,
+    router_shutdown_signal,
 };
 pub use router_slot::{SelectedWorker, WorkerInflightGuard, WorkerSlot};
 

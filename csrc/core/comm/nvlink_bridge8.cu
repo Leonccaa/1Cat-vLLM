@@ -476,18 +476,6 @@ __global__ __launch_bounds__(256, 4) void p2p_bridge8_broadcast_kernel(
           dst_v[i] = ld_global_cv_v4_u32(my_box + i);
         }
       }
-      if (self == root_rank) {
-        __syncthreads();
-        if (threadIdx.x == 0) {
-          const uint32_t* ack =
-              &tbl->gather_flags[slot][self][fbase + static_cast<uint32_t>(bridge_root)];
-          for (uint32_t misses = 0u;
-               static_cast<int32_t>(ld_acquire_sys_u32(ack) - cur_gen) < 0;) {
-            spin_miss(tbl, misses);
-          }
-        }
-        __syncthreads();
-      }
     } else {
       if (self == bridge_root) {
         if (threadIdx.x == 0) {
@@ -516,12 +504,6 @@ __global__ __launch_bounds__(256, 4) void p2p_bridge8_broadcast_kernel(
           st_cg_v4_u32(d2 + i, v);
           st_cg_v4_u32(d3 + i, v);
         }
-        __syncthreads();
-        if (threadIdx.x == 0) {
-          st_release_sys_u32(
-              &tbl->gather_flags[slot][root_rank][fbase + static_cast<uint32_t>(self)],
-              cur_gen);
-        }
       }
       p2p_island4_barrier(tbl, tbl->ready_flags[slot], self, cur_gen);
       if (self != bridge_root) {
@@ -533,6 +515,10 @@ __global__ __launch_bounds__(256, 4) void p2p_bridge8_broadcast_kernel(
         }
       }
     }
+    // All-8-rank slot-drain barrier ensures every rank finishes reading
+    // stage_in[slot] before any rank can reuse this 2-slot ring buffer.
+    p2p_island4_barrier(tbl, tbl->gather_flags[slot], self, cur_gen);
+    p2p_bridge_pair_barrier(tbl, tbl->gather_flags[slot], self, cur_gen);
   }
   p2p_commit_generation(tbl, cur_gen - 1u);
 }
@@ -696,7 +682,7 @@ OnecatStatus p2p_bridge8_all_reduce(OnecatComm comm, const void* send_buf,
   //     (0.75x vs 2.00x bottleneck 1-link NVLink traffic -> -9.5 us at 240 KiB!).
   if (ptrs_vec16 && (total_bytes & 15u) == 0u &&
       (total_bytes >> 4) <= kLlArMaxPayloadU4 &&
-      stream_sms * 4 >= kLlArBlocks) {
+      stream_sms * 2 >= kLlArBlocks) {
     const int npack = static_cast<int>(total_bytes >> 4);
     const auto* in_v = static_cast<const uint4*>(send_buf);
     auto* out_v = static_cast<uint4*>(recv_buf);

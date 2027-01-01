@@ -30,6 +30,7 @@ const ENGRAM_RESP_PARTIAL: u32 = 1;
 const ENGRAM_SLAB_ROWS_PER_CHUNK: usize = 262_144; // ~69.2 MiB per chunk
 const ENGRAM_PEER_MAX_CONNS: usize = 8;
 const ENGRAM_PEER_IO_TIMEOUT: Duration = Duration::from_secs(10);
+const ENGRAM_FULL_PEER_BACKOFF_MS: [u64; 3] = [50, 150, 500];
 
 /// Lock-free chunked RAM slab populated asynchronously by a background sequential reader.
 /// Zero `unsafe`: each 69.2 MiB chunk publishes once via `OnceLock::set`, allowing wait-free
@@ -264,6 +265,9 @@ impl EngramPeerClient {
         if count == 0 {
             return Vec::new();
         }
+        if self.split_row == 0 {
+            return self.fetch_rows_full_peer(row_ids, dst);
+        }
         let (conn, reused) = match self.take_conn() {
             Ok(c) => c,
             Err(e) => {
@@ -285,6 +289,52 @@ impl EngramPeerClient {
                 (0..count).collect()
             }
         }
+    }
+
+    /// Bounded retry loop for full-peer stages (`split_row == 0`, no local `.rows` fallback):
+    /// retries connect and transient I/O errors up to 4 attempts total regardless of `reused`.
+    fn fetch_rows_full_peer(&self, row_ids: &[u64], dst: &mut [u8]) -> Vec<usize> {
+        let count = row_ids.len();
+        let total_attempts = ENGRAM_FULL_PEER_BACKOFF_MS.len() + 1;
+        let mut backoffs = ENGRAM_FULL_PEER_BACKOFF_MS.iter().copied();
+        let mut last_err = None;
+        for attempt in 0..total_attempts {
+            let conn_res = if attempt == 0 {
+                self.take_conn().map(|(conn, _)| conn)
+            } else {
+                self.connect_new()
+            };
+            let err = match conn_res {
+                Ok(conn) => match self.fetch_rows_with_conn(conn, row_ids, dst) {
+                    Ok(misses) => return misses,
+                    Err(e) => e,
+                },
+                Err(e) => e,
+            };
+            if let Some(backoff_ms) = backoffs.next() {
+                warn!(
+                    addr = %self.addr,
+                    count,
+                    attempt = attempt + 1,
+                    total_attempts,
+                    backoff_ms,
+                    error = %err,
+                    "Engram full-peer fetch failed; retrying"
+                );
+                thread::sleep(Duration::from_millis(backoff_ms));
+            }
+            last_err = Some(err);
+        }
+        if let Some(err) = last_err {
+            warn!(
+                addr = %self.addr,
+                count,
+                attempts = total_attempts,
+                error = %err,
+                "Engram full-peer fetch exhausted retries"
+            );
+        }
+        (0..count).collect()
     }
 
     fn fetch_rows_with_conn(
@@ -580,27 +630,31 @@ fn handle_peer_connection(
             }
             stream.write_all(&out_buf)?;
         } else {
-            let bmp_len = count.div_ceil(8);
-            let mut bmp = vec![0u8; bmp_len];
-            let mut hit_count = 0usize;
-            for (i, &rid) in ids.iter().enumerate() {
-                if slab.get_row(rid).is_some() {
-                    bmp[i >> 3] |= 1u8 << (i & 7);
-                    hit_count += 1;
-                }
-            }
-            out_buf.clear();
-            out_buf.reserve(12 + bmp_len + hit_count * DSV41_ENGRAM_ROW_BYTES);
-            out_buf.extend_from_slice(&ENGRAM_PEER_MAGIC.to_le_bytes());
-            out_buf.extend_from_slice(&(count as u32).to_le_bytes());
-            out_buf.extend_from_slice(&ENGRAM_RESP_PARTIAL.to_le_bytes());
-            out_buf.extend_from_slice(&bmp);
-            for &rid in &ids {
-                if let Some(src) = slab.get_row(rid) {
-                    out_buf.extend_from_slice(src);
-                }
-            }
+            encode_partial_response(&ids, |rid| slab.get_row(rid), &mut out_buf);
             stream.write_all(&out_buf)?;
+        }
+    }
+}
+
+/// Encodes an `ENGRAM_RESP_PARTIAL` frame in a single pass over `ids`, resolving each row at most
+/// once so bitmap hit bits and emitted payload bytes remain strictly 1-to-1 even while a
+/// background RAM slab loader concurrently publishes new chunks.
+fn encode_partial_response<'a>(
+    ids: &[u64],
+    mut resolve_row: impl FnMut(u64) -> Option<&'a [u8]>,
+    out_buf: &mut Vec<u8>,
+) {
+    let count = ids.len();
+    let bmp_len = count.div_ceil(8);
+    out_buf.clear();
+    out_buf.resize(12 + bmp_len, 0);
+    out_buf[0..4].copy_from_slice(&ENGRAM_PEER_MAGIC.to_le_bytes());
+    out_buf[4..8].copy_from_slice(&(count as u32).to_le_bytes());
+    out_buf[8..12].copy_from_slice(&ENGRAM_RESP_PARTIAL.to_le_bytes());
+    for (i, &rid) in ids.iter().enumerate() {
+        if let Some(src) = resolve_row(rid) {
+            out_buf[12 + (i >> 3)] |= 1u8 << (i & 7);
+            out_buf.extend_from_slice(src);
         }
     }
 }
@@ -669,3 +723,7 @@ mod tests {
         Ok(())
     }
 }
+
+#[cfg(test)]
+#[path = "engram_peer_tests.rs"]
+mod extra_tests;

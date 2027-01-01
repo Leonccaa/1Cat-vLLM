@@ -40,7 +40,7 @@ pub use backend::{
     ArchBackend, BackendCapabilities, resolve_backend_library, resolve_backend_library_with_env,
 };
 pub use capabilities::ModelCapabilities;
-pub use capacity::{VISION_WORKSPACE_HEADROOM_BYTES, post_kv_aux_headroom_bytes};
+pub use capacity::VISION_WORKSPACE_HEADROOM_BYTES;
 pub use config::{EngineConfig, KvCodecKind};
 pub use glm_loop_config::GlmLoopConfig;
 pub use host_kv_budget::{

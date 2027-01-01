@@ -1,21 +1,22 @@
 // SPDX-License-Identifier: LicenseRef-MITNC-1.0
 // Copyright (c) 2025-2026 1CatAI and contributors
 // Measurement (no correctness gate): latent MLA attention over the INT8
-// cache, scalar kernel (`mla_attn_scalar.cuh`, with its split-K decode path)
-// against the tensor-core kernel (`mla_latent_int8_tc*`), on the shapes of an MLA with
-// latent 512 and top-k width 2051. Top-k lists follow the indexer: every
-// visible position below 2048, beyond that 512 random pools of 4 tokens plus
-// the tail after the last complete pool (independent per token: no L2 reuse
+// cache, the entry (split-K tensor-core kernel up to 8 tokens) against the
+// scalar kernel (`mla_attn_scalar.cuh`, with its split-K path) and against the
+// tensor-core kernel without split (`mla_latent_int8_tc*`), on the shapes of an
+// MLA with latent 512 and top-k width 2051. Top-k lists follow the indexer:
+// every visible position below 2048, beyond that 512 random pools of 4 tokens
+// plus the tail after the last complete pool (independent per token: no L2 reuse
 // between neighbouring tokens, the pessimistic case).
-// Times: CUDA graph per kernel, three rounds a b b a, ms per call. Five tables: batches of
-// 64 heads; 1 to 8 tokens for 8 to 96 heads (the entry's switch between the two kernels); one
-// and two tokens for the head counts around that switch; the scalar kernel without its split-K
+// Times: CUDA graph per kernel, three rounds a b b a, ms per call. Tables: batches of
+// 64 heads; 1 to 8 tokens for 8 to 96 heads and lists from 100 keys on (the entry
+// against both kernels without its split); the scalar kernel without its split-K
 // (no workspace, or more tokens than it splits); on Volta one against two head groups per CTA
 // around the grid size of one wave.
 //
 // Usage: bench_mla_latent_tc <device>                   all tables
 //        bench_mla_latent_tc <device> quick            16 shapes, 32 and 64 heads
-//        bench_mla_latent_tc <device> T context heads  one call of the new kernel
+//        bench_mla_latent_tc <device> T context heads  one call of the entry
 //                                                       (for ncu)
 
 #include "onecat/ops.h"
@@ -24,6 +25,7 @@
 
 #include "kernels/attention/mla_attn_scalar.cuh"
 #include "kernels/attention/mla_latent_int8_tc.cuh"
+#include "runtime/internal.hpp"
 
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
@@ -282,8 +284,10 @@ int main(int argc, char** argv) {
   }
   const int device = std::atoi(argv[1]);
   CHECK_CU(cudaSetDevice(device));
-  cudaStream_t stream;
-  CHECK_CU(cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking));
+  OnecatSession session = nullptr;
+  CHECK_OK(onecat_session_create(device, &session));
+  const OnecatStream entry_stream = onecat_session_compute_stream(session);
+  const cudaStream_t stream = onecat::detail::unwrap_stream(entry_stream);
 #if defined(ONECAT_TARGET_SM75)
   const char* const kernel = "sm75";
 #else
@@ -295,11 +299,15 @@ int main(int argc, char** argv) {
   const auto scalar = [&](const Case& c) { return run_scalar(c, stream, true); };
   const auto unsplit = [&](const Case& c) { return run_scalar(c, stream, false); };
   const auto tc = [&](const Case& c) { return run_tc(c, stream, device); };
+  const auto entry = [&](const Case& c) {
+    return onecat_attn_mla_latent_int8(session, &c.desc, entry_stream);
+  };
   if (argc == 5) {
     Case c = make_case(std::atoi(argv[2]), std::atoi(argv[3]), std::atoi(argv[4]), rng);
-    CHECK_OK(tc(c));
+    CHECK_OK(entry(c));
     CHECK_CU(cudaStreamSynchronize(stream));
     free_case(c);
+    onecat_session_destroy(session);
     return 0;
   }
   std::printf("device %d: %s, %d SMs (%s kernel), top-k %d\n", device, prop.name,
@@ -309,10 +317,10 @@ int main(int argc, char** argv) {
     std::printf("== quick: decode and batches, context 32768\n");
     for (int heads : {32, 64}) {
       for (int tokens : {1, 2, 3, 4, 8, 16, 256, 1024}) {
-        measure(tokens, 32768, heads, stream, rng, "scalar", scalar, "tc", tc);
+        measure(tokens, 32768, heads, stream, rng, "scalar", scalar, "entry", entry);
       }
     }
-    CHECK_CU(cudaStreamDestroy(stream));
+    onecat_session_destroy(session);
     return 0;
   }
   std::printf("== batches, 64 heads\n");
@@ -321,20 +329,12 @@ int main(int argc, char** argv) {
       measure(tokens, context, 64, stream, rng, "scalar", scalar, "tc", tc);
     }
   }
-  std::printf("== the entry's switch: 1 to 8 tokens\n");
+  std::printf("== 1 to 8 tokens: the entry against the kernels without its split\n");
   for (int heads : {8, 16, 24, 32, 48, 64, 96}) {
-    for (int context : {2048, 32768, 131072}) {
-      for (int tokens = 1; tokens <= kScalarSplitMaxTokens; ++tokens) {
-        measure(tokens, context, heads, stream, rng, "scalar", scalar, "tc", tc);
-      }
-    }
-  }
-  // Around three CTAs per SM of the scalar launch with 16 parts (80 and 72 SMs).
-  std::printf("== one and two tokens at the edge\n");
-  for (int heads : {56, 104, 112, 120, 128}) {
-    for (int context : {2048, 32768, 131072}) {
-      for (int tokens : {1, 2}) {
-        measure(tokens, context, heads, stream, rng, "scalar", scalar, "tc", tc);
+    for (int context : {100, 512, 2048, 32768, 131072}) {
+      for (int tokens = 1; tokens <= onecat::mla_detail::kTcSplitMaxTokens; ++tokens) {
+        measure(tokens, context, heads, stream, rng, "scalar", scalar, "entry", entry);
+        measure(tokens, context, heads, stream, rng, "tc", tc, "entry", entry);
       }
     }
   }
@@ -368,6 +368,6 @@ int main(int argc, char** argv) {
     }
   }
 #endif
-  CHECK_CU(cudaStreamDestroy(stream));
+  onecat_session_destroy(session);
   return 0;
 }

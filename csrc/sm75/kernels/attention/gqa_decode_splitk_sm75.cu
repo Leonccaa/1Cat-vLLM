@@ -10,6 +10,7 @@
 
 #include "onecat/ops_attention.h"
 
+#include "kernels/attention/gqa_grouped_sm75.h"
 #include "kernels/attention/paged_attn_core.cuh"
 #include "kernels/attention/tq4_nc_common.cuh"
 #include "kernels/common/sm75_mma.cuh"
@@ -865,6 +866,9 @@ OnecatStatus launch_gqa_paged_decode_sm75(const OnecatPagedAttnDesc* desc,
       !codec_aligned_for_gqa(desc->kv_codec, desc->k_cache, desc->v_cache)) {
     return ONECAT_ERR_UNSUPPORTED;
   }
+  const OnecatStatus grouped =
+      launch_gqa_grouped_sm75(desc, gate, cu_stream);
+  if (grouped != ONECAT_ERR_UNSUPPORTED) return grouped;
 
   int dev = 0;
   cudaGetDevice(&dev);

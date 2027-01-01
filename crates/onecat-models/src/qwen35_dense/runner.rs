@@ -49,6 +49,8 @@ impl ModelRunner for Qwen35DenseRank {
                     super::types::AttnBlockWeights::Full(attn) => Some(attn.qkv.has_output_gate()),
                 })
                 .collect(),
+            kv_heads: None,
+            attn_gate: false,
         };
         self.lora.load(
             sess,

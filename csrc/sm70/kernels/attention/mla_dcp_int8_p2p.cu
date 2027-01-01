@@ -1026,9 +1026,15 @@ OnecatStatus onecat_attn_mla_dcp_int8_p2p(
   const void* q_arr[onecat::comm::kMaxP2PRanks] = {};
   void* o_arr[onecat::comm::kMaxP2PRanks] = {};
   void* l_arr[onecat::comm::kMaxP2PRanks] = {};
-  if (!onecat::comm::p2p_exchange_3ptrs_cached(
-          comm, desc->q_fp16, desc->out_local_fp16, desc->lse_local_fp32,
-          /*allow_barrier=*/!is_capturing, q_arr, o_arr, l_arr)) {
+  const bool xchg_ok =
+      is_capturing
+          ? onecat::comm::p2p_exchange_3ptrs_cached(
+                comm, desc->q_fp16, desc->out_local_fp16, desc->lse_local_fp32,
+                /*allow_barrier=*/false, q_arr, o_arr, l_arr)
+          : onecat::comm::p2p_exchange_3ptrs(
+                comm, desc->q_fp16, desc->out_local_fp16, desc->lse_local_fp32,
+                q_arr, o_arr, l_arr);
+  if (!xchg_ok) {
     onecat::detail::set_last_error(
         is_capturing
             ? "onecat_attn_mla_dcp_int8_p2p: peer pointers not pre-registered "

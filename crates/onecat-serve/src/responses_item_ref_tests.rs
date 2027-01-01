@@ -579,3 +579,103 @@ async fn test_rsi0046_store_limit_boundaries_multiturn_tool_and_store_false() {
     assert!(!nostore_out.store);
     assert!(store.get(&scope, "resp_nostore_4k").is_none());
 }
+
+#[test]
+fn test_responses_store_does_not_double_count_images_and_media_and_dedups_on_insert() {
+    use base64::Engine as _;
+
+    use crate::responses::finalize_responses_nonstream;
+    use crate::vision_input::collect_message_media;
+
+    let store = ResponsesStore::with_defaults();
+    let scope = derive_response_scope(9, 2000, "vlm-test", &HeaderMap::new(), Some("u-img"));
+
+    // 1.61 MiB binary image payload -> ~2.15 MiB base64 string (previously double-counted as
+    // ~4.30 MiB > 4 MiB -> 413!).
+    let raw_len = 1_690_000usize;
+    let b64 = base64::engine::general_purpose::STANDARD.encode(vec![0x5Au8; raw_len]);
+    let b64_len = b64.len();
+    assert!(b64_len > 2 * 1024 * 1024 && b64_len < 3 * 1024 * 1024);
+
+    let conv = resolve_responses_conversation(
+        &store,
+        &scope,
+        None,
+        None,
+        ResponseInput::Items(vec![json!({
+            "role": "user",
+            "content": [
+                {"type": "input_text", "text": "Describe this image."},
+                {"type": "input_image", "image_url": format!("data:image/png;base64,{b64}")}
+            ]
+        })]),
+        true,
+    )
+    .unwrap();
+    // responses_input populates both `images` and `media` before storage.
+    assert_eq!(conv.storable_turns[0].images.len(), 1);
+    assert_eq!(conv.storable_turns[0].media.len(), 1);
+
+    // Pre-flight capacity counts the image ONCE (~2.15 MiB, well under 4 MiB default limit).
+    let approx = store
+        .validate_preflight_capacity(&conv.storable_turns, &conv.storable_items)
+        .expect("1.61 MiB image must fit under 4 MiB default ResponsesStore entry cap");
+    assert!(
+        approx >= b64_len && approx < b64_len + 4096,
+        "expected single-counted bytes near {b64_len}, got {approx}"
+    );
+
+    // Post-generation commit succeeds (not 413) and deduplicates `images` while preserving `media`.
+    let body = build_responses_body(
+        "resp_img_1".to_string(),
+        "vlm-test".to_string(),
+        1_700_000_100,
+        FinishReason::Stop,
+        parse_complete(ParserFamily::Qwen, "A solid image.", false, false, false),
+        256,
+        4,
+    );
+    let out = finalize_responses_nonstream(
+        body,
+        true,
+        Some(
+            ResponseStoreCommit::new(scope.clone(), "resp_img_1".to_string(), conv.storable_turns)
+                .with_items(conv.storable_items),
+        ),
+        &store,
+    )
+    .expect("1.61 MiB image response must persist without 413");
+    assert!(out.store);
+
+    let stored = store.get(&scope, "resp_img_1").expect("stored turns");
+    assert!(
+        stored[0].images.is_empty(),
+        "duplicate images vec must be cleared when media is populated"
+    );
+    assert_eq!(stored[0].media.len(), 1);
+    assert_eq!(collect_message_media(&stored).len(), 1);
+
+    // Follow-up turn via previous_response_id still resolves the stored image cleanly.
+    let followup = resolve_responses_conversation(
+        &store,
+        &scope,
+        Some("resp_img_1"),
+        None,
+        ResponseInput::Text("And the color?".to_string()),
+        false,
+    )
+    .unwrap();
+    assert_eq!(collect_message_media(&followup.prompt_messages).len(), 1);
+
+    // Legacy message with `images` only (`media` empty) is still accurately counted.
+    let mut legacy = crate::chat_template::TemplateMessage::simple("user", "img");
+    legacy.images.push(crate::chat_template::ImagePart {
+        url: None,
+        media_type: Some("image/png".to_string()),
+        decoded_bytes: Some(raw_len),
+        raw_bytes: Some(vec![1u8; raw_len]),
+        base64_data: None,
+    });
+    let legacy_bytes = store.validate_preflight_capacity(&[legacy], &[]).unwrap();
+    assert!(legacy_bytes >= raw_len && legacy_bytes < raw_len + 4096);
+}

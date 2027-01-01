@@ -68,6 +68,12 @@ enum State {
         implicit: bool,
         allow_thinking_end: bool,
     },
+    /// Seen a closing `</thinking>` from paired `<thinking>...</thinking>` drift; absorbs up to 2
+    /// newlines plus an optional redundant `</think>` with partial-tag holdback so streaming never
+    /// leaks `</think>` into visible content.
+    AfterThinkingEnd {
+        strip_newlines: u8,
+    },
     After {
         strip_newlines: u8,
     },
@@ -216,6 +222,11 @@ impl ReasoningStreamParser {
                         break;
                     }
                 }
+                State::AfterThinkingEnd { strip_newlines } => {
+                    if !self.step_after_thinking_end(strip_newlines) {
+                        break;
+                    }
+                }
                 State::After { strip_newlines } => {
                     if !self.step_after_think(strip_newlines, &mut out) {
                         break;
@@ -248,7 +259,7 @@ impl ReasoningStreamParser {
                     vec![ReasoningDelta::Content(combined)]
                 }
             }
-            State::Before { .. } | State::After { .. } => {
+            State::Before { .. } | State::AfterThinkingEnd { .. } | State::After { .. } => {
                 if rem.is_empty() {
                     Vec::new()
                 } else {
@@ -515,12 +526,12 @@ impl ReasoningStreamParser {
             if preserve_tag {
                 self.buf.drain(..pos);
                 self.state = State::After { strip_newlines: 0 };
+            } else if tag == THINKING_END {
+                self.buf.drain(..pos + tag.len());
+                self.state = State::AfterThinkingEnd { strip_newlines: 2 };
             } else {
                 self.buf.drain(..pos + tag.len());
-                let strip_nl = if matches!(
-                    tag,
-                    THINK_END | THINKING_END | GEMMA4_THINK_END | MISTRAL_THINK_END
-                ) {
+                let strip_nl = if matches!(tag, THINK_END | GEMMA4_THINK_END | MISTRAL_THINK_END) {
                     2
                 } else {
                     0
@@ -543,6 +554,37 @@ impl ReasoningStreamParser {
             self.buf.drain(..emit_len);
         }
         false
+    }
+
+    fn step_after_thinking_end(&mut self, mut strip_newlines: u8) -> bool {
+        let mut consumed = 0usize;
+        while strip_newlines > 0 && consumed < self.buf.len() {
+            if self.buf.as_bytes()[consumed] == b'\n' {
+                consumed += 1;
+                strip_newlines -= 1;
+            } else {
+                strip_newlines = 0;
+                break;
+            }
+        }
+        if consumed > 0 {
+            self.buf.drain(..consumed);
+        }
+        if self.buf.is_empty() {
+            self.state = State::AfterThinkingEnd { strip_newlines };
+            return false;
+        }
+        if self.buf.starts_with(THINK_END) {
+            self.buf.drain(..THINK_END.len());
+            self.state = State::After { strip_newlines: 2 };
+            return !self.buf.is_empty();
+        }
+        if THINK_END.starts_with(&self.buf) {
+            self.state = State::AfterThinkingEnd { strip_newlines: 0 };
+            return false;
+        }
+        self.state = State::After { strip_newlines: 0 };
+        true
     }
 
     fn step_after_think(&mut self, mut strip_newlines: u8, out: &mut Vec<ReasoningDelta>) -> bool {

@@ -859,7 +859,7 @@ bool p2p_exchange_3ptrs_cached(OnecatComm comm, const void* p0, void* p1,
           ? (reinterpret_cast<const uint8_t*>(p2) -
              reinterpret_cast<const uint8_t*>(p1))
           : 0;
-  {
+  if (!allow_barrier) {
     std::lock_guard<std::mutex> lk(g.ptr_cache_mu);
     for (int i = 0; i < P2PGroup::kMaxPtrPairCache; ++i) {
       const auto& e = g.ptr_cache[self][i];
@@ -874,8 +874,6 @@ bool p2p_exchange_3ptrs_cached(OnecatComm comm, const void* p0, void* p1,
         return true;
       }
     }
-  }
-  if (!allow_barrier) {
     return false;
   }
   if (!p2p_exchange_3ptrs(comm, p0, p1, p2, out_p0, out_p1, out_p2)) {
@@ -886,9 +884,18 @@ bool p2p_exchange_3ptrs_cached(OnecatComm comm, const void* p0, void* p1,
     const bool pin_entry = (p2 == nullptr);
     int slot = -1;
     for (int i = 0; i < P2PGroup::kMaxPtrPairCache; ++i) {
-      if (!g.ptr_cache[self][i].valid) {
+      const auto& e = g.ptr_cache[self][i];
+      if (e.valid && e.self_p0 == p0 && e.self_p1 == p1) {
         slot = i;
         break;
+      }
+    }
+    if (slot < 0) {
+      for (int i = 0; i < P2PGroup::kMaxPtrPairCache; ++i) {
+        if (!g.ptr_cache[self][i].valid) {
+          slot = i;
+          break;
+        }
       }
     }
     if (slot < 0) {
@@ -911,7 +918,7 @@ bool p2p_exchange_3ptrs_cached(OnecatComm comm, const void* p0, void* p1,
         e.p1[r] = out_p1[r];
       }
       e.valid = true;
-      e.pinned = pin_entry;
+      e.pinned = e.pinned || pin_entry;
     }
   }
   return true;

@@ -34,6 +34,7 @@ use crate::blocks::dflash2::{
     DFlash2DraftHeadMode, DFlash2DraftRing, DFlash2HostConfig, DFlash2Meta, RopeTableKey,
     SharedDFlash2Engine, SharedDFlash2Rope, detect_dflash2_meta, spec_batch_cap,
 };
+use crate::blocks::lora::LoraPool;
 use crate::blocks::{
     ForwardOutcome, LmHeadConfig, LmHeadWeight, PagedKvArena, StepCancelContext, StepDeviceStaging,
     StepStagingConfig, TwoPartMetaBuf, UnifiedLmHead, resolve_max_batch,
@@ -67,6 +68,8 @@ pub struct MuseGlimmerRank {
     df_tails: Option<self::draft_ring::DraftTails>,
     /// Picture tower and its cache (None: vision off or no sidecar).
     vision: Option<self::vision::MuseGlimmerVisionState>,
+    /// PEFT adapters in FP16 beside the weights, chosen by request.
+    lora: LoraPool,
 }
 
 impl MuseGlimmerRank {
@@ -523,6 +526,7 @@ impl MuseGlimmerRank {
             use_direct_push,
         });
         Ok(Self {
+            lora: LoraPool::default(),
             shared,
             scratch,
             accel: plan.accel.clone(),
@@ -667,6 +671,7 @@ impl MuseGlimmerRank {
             stream,
             self.vision.as_mut(),
             two_part.as_ref(),
+            Some(&self.lora),
         )?;
         if !completed {
             return Ok(ForwardOutcome::Aborted);

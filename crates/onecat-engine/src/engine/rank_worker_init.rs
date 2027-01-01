@@ -14,7 +14,7 @@ use onecat_models::blocks::GraphBucketPolicy;
 use onecat_models::{
     MTP_DRAFT_GRAPH_BASE, MTP_SAMPLED_DRAFT_GRAPH_BASE, MTP_SYNC_GRAPH_BASE, MTP_VERIFY_GRAPH_BASE,
     ModelRunner, build_model_runner, spec_graph_key, start_rank_sidecar_prefetch,
-    tensors_freed_after_load,
+    tensors_freed_after_load, tensors_kept_once,
 };
 use onecat_ops::linear::load_gemm_code;
 use onecat_ops::{
@@ -413,6 +413,7 @@ pub(super) fn rank_worker_init(ctx: &RankCtx) -> Result<(ActiveRankState, RankIn
             repack_qpn2: ctx.config.repack_qpn2_on_load,
             strict_plan: ctx.config.strict_plan,
             releasable: tensors_freed_after_load(&ctx.model_cfg),
+            shareable: tensors_kept_once(&ctx.model_cfg),
         };
 
         let arena = WeightArena::load_rank(

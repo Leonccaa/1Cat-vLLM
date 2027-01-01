@@ -210,9 +210,29 @@ fn needs_exclusive_primary_guards_vision_reclaim_once_after_vision_prefill() {
     assert!(tracker.needs_exclusive_primary(&dummy_step(1, false), &buckets, &buckets, 128));
     assert!(!tracker.needs_exclusive_primary(&dummy_step(1, false), &buckets, &buckets, 128));
 
-    // Reset (Sleep/Wake) disarms the follow-up guard cleanly.
+    // Reset (e.g., KV overflow graph-key flip) preserves the follow-up vision reclaim guard
+    // because GPU VisionWorkspace scratch remains allocated across graph resets.
     assert!(tracker.needs_exclusive_primary(&vision_step, &buckets, &buckets, 128));
     tracker.reset();
+    assert!(tracker.needs_exclusive_primary(&dummy_step(1, false), &buckets, &buckets, 128));
+    assert!(!tracker.needs_exclusive_primary(&dummy_step(1, false), &buckets, &buckets, 128));
+}
+
+#[test]
+fn arm_vision_scratch_guards_next_text_prefill_and_survives_reset() {
+    let mut tracker = CapturedGraphTracker::new(ModelFamily::Qwen4Moe);
+    let buckets = [1, 2, 4, 8];
+
+    // Before arming, a plain text prefill does not require exclusive primary.
+    assert!(!tracker.needs_exclusive_primary(&dummy_step(1, false), &buckets, &buckets, 128));
+
+    // Idle WarmVisionCache arms the guard; graph reset must preserve it.
+    tracker.arm_vision_scratch();
+    tracker.reset();
+    // Pure decode does not consume the guard.
+    assert!(!tracker.needs_exclusive_primary(&dummy_step(1, true), &buckets, &buckets, 128));
+    // First text prefill drains the lane once and disarms.
+    assert!(tracker.needs_exclusive_primary(&dummy_step(1, false), &buckets, &buckets, 128));
     assert!(!tracker.needs_exclusive_primary(&dummy_step(1, false), &buckets, &buckets, 128));
 }
 

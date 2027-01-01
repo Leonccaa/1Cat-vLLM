@@ -629,15 +629,22 @@ OnecatStatus dispatch_dcp_mqa_kv_write(const OnecatDcpMqaKvWriteDesc* desc,
         desc->virtual_dummy_block, desc->phys_dummy_block,
         desc->fp8_amax_floor);
   } else {
-    dcp_mqa_kv_write_generic_kernel<kCodec><<<grid, 64, 0, cu_stream>>>(
-        static_cast<const __half*>(desc->k_src_fp16),
-        static_cast<const __half*>(desc->v_src_fp16), desc->k_cache,
-        desc->v_cache, desc->k_scales, desc->v_scales, desc->block_table,
-        desc->token_to_seq, desc->positions, desc->num_tokens, k_stride,
-        v_stride, desc->num_kv_heads, desc->head_dim, desc->max_blocks_per_seq,
-        desc->block_size, dcp_mask, dcp_shift, desc->dcp_rank,
-        desc->virtual_dummy_block, desc->phys_dummy_block,
-        desc->fp8_amax_floor);
+    if constexpr (kCodec == ONECAT_KV_TQ4_NC) {
+      onecat::detail::set_last_error(
+          "onecat_dcp_mqa_kv_write: ONECAT_KV_TQ4_NC requires 16B-aligned "
+          "pointers and head_dim==256");
+      return ONECAT_ERR_UNSUPPORTED;
+    } else {
+      dcp_mqa_kv_write_generic_kernel<kCodec><<<grid, 64, 0, cu_stream>>>(
+          static_cast<const __half*>(desc->k_src_fp16),
+          static_cast<const __half*>(desc->v_src_fp16), desc->k_cache,
+          desc->v_cache, desc->k_scales, desc->v_scales, desc->block_table,
+          desc->token_to_seq, desc->positions, desc->num_tokens, k_stride,
+          v_stride, desc->num_kv_heads, desc->head_dim,
+          desc->max_blocks_per_seq, desc->block_size, dcp_mask, dcp_shift,
+          desc->dcp_rank, desc->virtual_dummy_block, desc->phys_dummy_block,
+          desc->fp8_amax_floor);
+    }
   }
   return check_kernel_launch("onecat_dcp_mqa_kv_write");
 }
@@ -812,14 +819,22 @@ OnecatStatus onecat_dcp_mqa_kv_write(const OnecatDcpMqaKvWriteDesc* desc,
     case ONECAT_KV_INT8_PER_TOKEN_HEAD:
       return dispatch_dcp_mqa_kv_write<ONECAT_KV_INT8_PER_TOKEN_HEAD>(
           desc, k_stride, v_stride, dcp_mask, dcp_shift, cu_stream);
-    case ONECAT_KV_TQ4_NC:
-      if (desc->head_dim != 256 || (k_stride & 7) != 0 || (v_stride & 7) != 0) {
+    case ONECAT_KV_TQ4_NC: {
+      const uintptr_t tq4_ptr_bits =
+          reinterpret_cast<uintptr_t>(desc->k_src_fp16) |
+          reinterpret_cast<uintptr_t>(desc->v_src_fp16) |
+          reinterpret_cast<uintptr_t>(desc->k_cache) |
+          reinterpret_cast<uintptr_t>(desc->v_cache);
+      if (desc->head_dim != 256 || (k_stride & 7) != 0 || (v_stride & 7) != 0 ||
+          (tq4_ptr_bits & 15u) != 0u) {
         onecat::detail::set_last_error(
-            "onecat_dcp_mqa_kv_write: ONECAT_KV_TQ4_NC requires aligned head_dim==256");
+            "onecat_dcp_mqa_kv_write: ONECAT_KV_TQ4_NC requires 16B-aligned "
+            "pointers, head_dim==256, and 8-elem aligned strides");
         return ONECAT_ERR_UNSUPPORTED;
       }
       return dispatch_dcp_mqa_kv_write<ONECAT_KV_TQ4_NC>(
           desc, k_stride, v_stride, dcp_mask, dcp_shift, cu_stream);
+    }
     default:
       onecat::detail::set_last_error(
           "onecat_dcp_mqa_kv_write: unsupported kv_codec "

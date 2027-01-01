@@ -786,7 +786,7 @@ OnecatStatus p2p_all_reduce(OnecatComm comm, const void* send_buf,
 
   if (comm->has_nvlink_p2p && g.all_p2p && (W == 2 || W == 4) && ptrs_vec16 &&
       (total_bytes & 15u) == 0u && (total_bytes >> 4) <= kLlArMaxPayloadU4 &&
-      stream_sms * 4 >= kLlArBlocks) {
+      stream_sms * kLlMinBlocksPerSm >= kLlArBlocks) {
     const int npack = static_cast<int>(total_bytes >> 4);
     const auto* in_v = static_cast<const uint4*>(send_buf);
     auto* out_v = static_cast<uint4*>(recv_buf);
@@ -991,7 +991,7 @@ OnecatStatus p2p_all_gather(OnecatComm comm, const void* send_buf,
         (dtype == ONECAT_DTYPE_FP16 || dtype == ONECAT_DTYPE_FP32) &&
         ptrs_a16 && (slice_bytes & 15u) == 0u &&
         (slice_bytes >> 4) <= kLlArMaxPayloadU4 &&
-        stream_sms * 4 >= kLlArBlocks) {
+        stream_sms * kLlMinBlocksPerSm >= kLlArBlocks) {
       const int npack = static_cast<int>(slice_bytes >> 4);
       const auto* iv = static_cast<const uint4*>(send_buf);
       auto* ov = static_cast<uint4*>(recv_buf);

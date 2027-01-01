@@ -180,6 +180,7 @@ impl DeepseekV41Rank {
             repack_qpn2: false,
             strict_plan: false,
             releasable: |_| false,
+            shareable: |_| false,
         };
         let arena = WeightArena::load_rank(
             sess,

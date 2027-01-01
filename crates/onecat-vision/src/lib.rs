@@ -25,6 +25,7 @@ pub mod preprocess;
 mod preprocess_decode;
 mod preprocess_video;
 pub mod tower;
+mod tower_fetch;
 mod tower_split;
 mod tower_types;
 mod whisper_decoder;
@@ -73,6 +74,7 @@ pub use tower::{
     VisionBlockWeights, VisionLayerNormWeights, VisionLinear, VisionMlpWeights, VisionTower,
     VisionTowerConfig, VisionTowerWeights, VisionWorkspace,
 };
+pub use tower_fetch::is_tower_block_tensor;
 pub mod h3_image;
 pub mod h3_video;
 

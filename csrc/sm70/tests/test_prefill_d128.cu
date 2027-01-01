@@ -6,6 +6,7 @@
 #include "onecat/ops.h"
 #include "onecat/runtime.h"
 #include "onecat/types.h"
+#include "../kernels/attention/prefill_d128_plan.hpp"
 
 #include <cuda_fp16.h>
 
@@ -145,15 +146,19 @@ struct OnGpu {
   }
 };
 
-void run(OnecatSession s, OnecatStream st, OnGpu& g, bool general, int iters, std::vector<__half>* out, double* ms) {
+void run(OnecatSession s, OnecatStream st, OnGpu& g, bool general, int iters, std::vector<__half>* out, double* ms,
+         bool gated = false) {
   g.d.max_q_len = g.d.num_tokens + (general ? 1 : 0);
-  OK(onecat_paged_attention(s, &g.d, st));
+  auto launch = [&] {
+    return gated ? onecat_paged_attention_gated_fp16(s, &g.d, g.q.p, st) : onecat_paged_attention(s, &g.d, st);
+  };
+  OK(launch());
   if (iters > 0) {
     OnecatEvent a = nullptr, b = nullptr;
     OK(onecat_event_create(s, true, &a));
     OK(onecat_event_create(s, true, &b));
     OK(onecat_event_record(a, st));
-    for (int i = 0; i < iters; ++i) OK(onecat_paged_attention(s, &g.d, st));
+    for (int i = 0; i < iters; ++i) OK(launch());
     OK(onecat_event_record(b, st));
     OK(onecat_event_sync(b));
     float us = 0.0f;
@@ -171,17 +176,26 @@ const char* name(OnecatKvCodec c) {
   return c == ONECAT_KV_FP16 ? "fp16" : c == ONECAT_KV_INT8_PER_TOKEN_HEAD ? "int8" : "fp8";
 }
 
-void exact(OnecatSession s, OnecatStream st, const Case& c, size_t ws_bytes) {
+void exact(OnecatSession s, OnecatStream st, const Case& c, size_t ws_bytes, bool long_kv = false) {
   const Problem p(c);
   OnGpu g(s, st, p, ws_bytes);
-  CHECK(g.ok, "upload");
+  CHECK(g.ok && (!ws_bytes || g.ws.p), "upload or workspace allocation");
   std::vector<__half> got;
   double ms = 0.0;
-  run(s, st, g, false, 0, &got, &ms);
+  run(s, st, g, false, 0, &got, &ms, long_kv);
   CHECK(!got.empty(), "no output");
   std::vector<int32_t> rows;
-  for (int32_t r = 0; r < c.q_len; r += std::max(1, c.q_len / 24)) rows.push_back(r);
-  for (int32_t r : {1, 15, 16, 17, 31, 32, c.q_len - 2, c.q_len - 1}) if (r >= 0 && r < c.q_len) rows.push_back(r);
+  if (long_kv) {
+    if (c.q_len == 4096) {
+      rows = {0, 3199, 3200, 3840, 4095};
+    } else {
+      const int32_t mid = c.q_len / 2;
+      rows = {0, mid - 1, mid, c.q_len - 8, c.q_len - 1};
+    }
+  } else {
+    for (int32_t r = 0; r < c.q_len; r += std::max(1, c.q_len / 24)) rows.push_back(r);
+    for (int32_t r : {1, 15, 16, 17, 31, 32, c.q_len - 2, c.q_len - 1}) if (r >= 0 && r < c.q_len) rows.push_back(r);
+  }
   std::vector<double> head_worst(c.heads, 0.0);
   const int32_t gqa = c.heads / c.kv_heads;
   // One thread a head: the FP64 reference is most of this test's time.
@@ -210,14 +224,17 @@ void exact(OnecatSession s, OnecatStream st, const Case& c, size_t ws_bytes) {
       for (int32_t t = lo; t < hi; ++t)
         for (int32_t d = 0; d < kD; ++d) o[d] += w[t] / sum * p.at(p.v, p.vs, slot[t], d);
       for (int32_t d = 0; d < kD; ++d) {
-        const double e = std::abs(o[d] - __half2float(got[at + d]));
+        const double ref = long_kv ? o[d] / (1.0 + std::exp(-double(__half2float(p.q[at + d])))) : o[d];
+        const double e = std::abs(ref - __half2float(got[at + d]));
         worst = std::isfinite(e) ? std::max(worst, e) : 1e9;
       }
     }
     head_worst[h] = worst;
   };
   std::vector<std::thread> threads;
-  for (int32_t h = 0; h < c.heads; ++h) threads.emplace_back(check_head, h);
+  for (int32_t h = 0; h < c.heads; ++h) {
+    if (!long_kv || h == 0 || h == 7 || h == 15) threads.emplace_back(check_head, h);
+  }
   for (auto& t : threads) t.join();
   const double worst = *std::max_element(head_worst.begin(), head_worst.end());
   std::printf("  exact %-4s q=%-5d kv=%-6d heads=%d/%d block=%-2d window=%-4d peak=%-4.0f ws=%-3zuM%s max_err=%.2e\n", name(c.codec),
@@ -250,7 +267,22 @@ void speed(OnecatSession s, OnecatStream st, const Case& c, size_t ws_bytes, dou
 
 }  // namespace
 
-// Without arguments everything runs; "exact", "int8" or "fp16" runs that part alone.
+// Model different stream SM budgets without requiring several GPUs.
+using onecat::paged_attn_detail::dense_splits;
+static_assert(dense_splits(224, 80, 65536, 40) == 1);
+static_assert(dense_splits(224, 80, 131071, 40) == 1);
+static_assert(dense_splits(224, 80, 131072, 5) == 5);
+static_assert(dense_splits(224, 80, 131072, 4) == 1);
+static_assert(dense_splits(224, 64, 131072, 40) == 2);
+static_assert(dense_splits(224, 56, 131072, 40) == 1);
+static_assert(dense_splits(288, 80, 65536, 3) == 3);
+static_assert(dense_splits(512, 80, 65535, 40) == 1);
+static_assert(dense_splits(512, 80, 65536, 2) == 2);
+static_assert(dense_splits(512, 80, 262144, 5) == 5);
+static_assert(dense_splits(256, 96, 196608, 3) == 3);
+static_assert(dense_splits(256, 96, 196608, 0) == 1);
+
+// Without arguments run exact, int8 and fp16. The longkv checks are opt-in.
 int main(int argc, char** argv) {
   const char* only = argc > 1 ? argv[1] : "";
   const auto part = [only](const char* n) { return only[0] == 0 || std::strcmp(only, n) == 0; };
@@ -264,6 +296,30 @@ int main(int argc, char** argv) {
   constexpr auto F = ONECAT_KV_FP16;
   constexpr auto I = ONECAT_KV_INT8_PER_TOKEN_HEAD;
   constexpr auto E = ONECAT_KV_FP8_E4M3;
+  if (std::strcmp(only, "longkv") == 0) {
+    // Sample gated prefill at both transitions, including one byte short of each full split.
+    constexpr size_t row_bytes = 16 * (kD + 2) * sizeof(float);
+    for (int kv : {65535, 65536, 65537, 131071, 131072, 131073, 262144}) {
+      const Case c{4096, kv, 16, 1, 16, I, 3.87f};
+      const size_t bytes = (kv >= 131072 ? 5 : 2) * c.q_len * row_bytes;
+      exact(s, st, c, bytes, true);
+      if (kv == 65536 || kv == 131072) exact(s, st, c, bytes - 1, true);
+    }
+    const auto check_workspace = [&](int q, int kv, int splits) {
+      const Case c{q, kv, 16, 1, 16, I, 3.87f};
+      const size_t bytes = splits * q * row_bytes;
+      exact(s, st, c, bytes, true);
+      exact(s, st, c, bytes - 1, true);
+    };
+    check_workspace(1792, 65536, 2);
+    check_workspace(1792, 131072, 6);
+    check_workspace(2304, 65536, 3);
+    check_workspace(2304, 131072, 10);
+    check_workspace(1792, 131072, 5);
+    check_workspace(2304, 131072, 5);
+    check_workspace(2048, 196608, 5);
+    exact(s, st, {2049, 65536, 16, 1, 16, I, 3.87f}, 0, true);
+  }
   for (auto codec : {F, I, E}) {
     if (!part("exact")) continue;
     for (float peak : {1.0f, 12.0f}) {

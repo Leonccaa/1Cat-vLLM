@@ -18,8 +18,8 @@ use crate::realtime_turn::{
     LiveSession, SessionTurn, handle_engine_token, send_json, start_realtime_response,
 };
 use crate::realtime_types::{
-    RealtimeMetrics, RealtimeQuery, ResponseUsageStats, ev_error, ev_response_done,
-    ev_session_created, ev_session_updated, infer_audio_sample_rate,
+    RealtimeMetrics, RealtimeQuery, ResponseUsageStats, ev_error, ev_forced_shutdown,
+    ev_response_done, ev_session_created, ev_session_updated, infer_audio_sample_rate,
 };
 use crate::realtime_video::{
     FrameIngestOutcome, VadTransition, decode_and_presize_realtime_frame, ev_frame_outcome,
@@ -45,6 +45,7 @@ pub async fn realtime_ws_handler(
 
 async fn handle_realtime_socket(socket: WebSocket, state: ServeState, model: String) {
     let _session_guard = RealtimeMetrics::start_session(&state.metrics);
+    let mut force_rx = state.ops.subscribe_force_shutdown();
     let (mut ws_tx, mut ws_rx) = socket.split();
     let mut session = LiveSession::new(model);
 
@@ -63,41 +64,26 @@ async fn handle_realtime_socket(socket: WebSocket, state: ServeState, model: Str
     }
 
     loop {
-        if let Some(active) = session.active.as_mut() {
-            tokio::select! {
-                biased;
-                ws_msg = ws_rx.next() => {
-                    match ws_msg {
-                        Some(Ok(msg)) => {
-                            if !handle_ws_frame(&state, &mut session, &mut ws_tx, msg).await {
-                                break;
-                            }
-                        }
-                        Some(Err(e)) => {
-                            debug!(session_id = %session.session_id, error = %e, "ws recv error");
-                            break;
-                        }
-                        None => break,
-                    }
-                }
-                tok = active.handle.next_token() => {
-                    if !handle_engine_token(&state, &mut session, &mut ws_tx, tok).await {
-                        break;
-                    }
-                }
+        tokio::select! {
+            biased;
+            _ = crate::ops_middleware::wait_for_force_shutdown(&mut force_rx) => {
+                let _ = send_json(&mut ws_tx, &ev_forced_shutdown()).await;
+                break;
             }
-        } else {
-            match ws_rx.next().await {
-                Some(Ok(msg)) => {
-                    if !handle_ws_frame(&state, &mut session, &mut ws_tx, msg).await {
-                        break;
-                    }
-                }
-                Some(Err(e)) => {
-                    debug!(session_id = %session.session_id, error = %e, "ws recv error");
+            ws_msg = ws_rx.next() => {
+                if !handle_ws_recv(&state, &mut session, &mut ws_tx, ws_msg).await {
                     break;
                 }
-                None => break,
+            }
+            tok = async {
+                match session.active.as_mut() {
+                    Some(active) => active.handle.next_token().await,
+                    None => std::future::pending().await,
+                }
+            } => {
+                if !handle_engine_token(&state, &mut session, &mut ws_tx, tok).await {
+                    break;
+                }
             }
         }
     }
@@ -111,6 +97,22 @@ async fn handle_realtime_socket(socket: WebSocket, state: ServeState, model: Str
         frames_deduped = session.video_buf.total_deduped,
         "realtime omni websocket session closed"
     );
+}
+
+async fn handle_ws_recv(
+    state: &ServeState,
+    session: &mut LiveSession,
+    ws_tx: &mut futures::stream::SplitSink<WebSocket, Message>,
+    ws_msg: Option<Result<Message, axum::Error>>,
+) -> bool {
+    match ws_msg {
+        Some(Ok(msg)) => handle_ws_frame(state, session, ws_tx, msg).await,
+        Some(Err(e)) => {
+            debug!(session_id = %session.session_id, error = %e, "ws recv error");
+            false
+        }
+        None => false,
+    }
 }
 
 async fn handle_ws_frame(

@@ -20,6 +20,78 @@ use super::{SharedState, update_stats};
 
 const PD_HOLD_TTL: Duration = Duration::from_secs(120);
 
+/// RAII guard publishing in-flight PP GPU token count into `SharedState::gpu_step_tokens` and
+/// resetting it to `0` on completion or error (including before fail-fast exit).
+pub(super) struct GpuStepTokensGuard<'a> {
+    shared: &'a SharedState,
+}
+
+impl<'a> GpuStepTokensGuard<'a> {
+    #[inline]
+    pub(super) fn enter(shared: &'a SharedState, num_tokens: usize) -> Self {
+        shared.gpu_step_tokens.store(num_tokens, Ordering::Release);
+        Self { shared }
+    }
+}
+
+impl Drop for GpuStepTokensGuard<'_> {
+    #[inline]
+    fn drop(&mut self) {
+        self.shared.gpu_step_tokens.store(0, Ordering::Release);
+    }
+}
+
+/// Encodes non-output sequences on mixed-output PP prefill steps as `-1` in
+/// `logit_token_indices` without altering the PP wire ABI, so Stage 3 skips recording discarded
+/// dummy tokens into `SlotPenaltyHistory`.
+pub(super) fn mark_non_output_logit_indices(
+    is_pure_decode: bool,
+    logit_token_indices: &mut [i32],
+    produces_output: &[bool],
+) {
+    if is_pure_decode || logit_token_indices.is_empty() {
+        return;
+    }
+    for (idx, &emits) in logit_token_indices.iter_mut().zip(produces_output.iter()) {
+        if !emits {
+            *idx = -1;
+        }
+    }
+}
+
+/// Marks a PP GPU step in flight and publishes `running_reqs` / `busy_since_ms` before blocking
+/// on `PpCoordinator::execute_step_multi` so Step-1 hangs from idle are visible to `is_stalled()`.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn begin_pp_gpu_step<'a>(
+    shared: &'a Arc<SharedState>,
+    scheduler: &ContinuousScheduler,
+    step_tokens: usize,
+    total_prompt_tokens: u64,
+    total_completion_tokens: u64,
+    last_prefill_tps: f64,
+    last_decode_tps: f64,
+    mtp_steps: usize,
+    mtp_rounds: u64,
+    mtp_accepted_tokens: u64,
+    spec_telemetry: &super::telemetry::SpecTelemetryStats,
+) -> GpuStepTokensGuard<'a> {
+    let guard = GpuStepTokensGuard::enter(shared, step_tokens);
+    update_stats(
+        shared,
+        scheduler,
+        total_prompt_tokens,
+        total_completion_tokens,
+        last_prefill_tps,
+        last_decode_tps,
+        mtp_steps,
+        mtp_rounds,
+        mtp_accepted_tokens,
+        spec_telemetry,
+        false,
+    );
+    guard
+}
+
 pub(super) fn pp_coordinator_loop(
     mut scheduler: ContinuousScheduler,
     shared: Arc<SharedState>,
@@ -37,7 +109,6 @@ pub(super) fn pp_coordinator_loop(
     let mut last_decode_tps = 0.0f64;
     let mut mtp_rounds = 0u64;
     let mut mtp_accepted_tokens = 0u64;
-    let mut step_counter = 0u64;
     let mut spec_telemetry = super::telemetry::SpecTelemetryStats::default();
     let mut last_pd_sweep = Instant::now();
 
@@ -70,6 +141,7 @@ pub(super) fn pp_coordinator_loop(
             for req in inc.drain(..) {
                 scheduler.enqueue(req);
             }
+            shared.has_incoming.store(false, Ordering::Release);
             shared.incoming_reqs.store(0, Ordering::Release);
         }
 
@@ -160,6 +232,13 @@ pub(super) fn pp_coordinator_loop(
             .collect();
         let all_greedy = scheduled.seqs.iter().all(|s| s.sampling.is_greedy());
         let seeds = scheduled.seqs.iter().map(|s| s.seed).collect();
+        let req_base_seeds: Vec<u64> = scheduled.seqs.iter().map(|s| s.sampling.seed).collect();
+        let has_mask_provider: Vec<bool> = scheduled
+            .seqs
+            .iter()
+            .map(|s| s.token_mask.is_some())
+            .collect();
+        let produces_output: Vec<_> = scheduled.seqs.iter().map(|s| s.produces_output).collect();
 
         let any_logit_bias = scheduled
             .seqs
@@ -181,7 +260,7 @@ pub(super) fn pp_coordinator_loop(
             Vec::new()
         };
 
-        let any_token_mask_provider = scheduled.seqs.iter().any(|s| s.token_mask.is_some());
+        let any_token_mask_provider = has_mask_provider.iter().any(|&has_mask| has_mask);
         let token_mask_bitmasks = if any_token_mask_provider {
             let mut any_active = false;
             let mut masks = Vec::with_capacity(scheduled.seqs.len());
@@ -285,10 +364,11 @@ pub(super) fn pp_coordinator_loop(
         );
 
         // Always allow DSpark5 at step granularity; `PpCoordinator::execute_step_multi` isolates
-        // individual masked / logprobs sequences per-seq without stalling other seqs.
+        // individual masked (active or deferred) / logprobs sequences per-seq without stalling
+        // other seqs. Keep `step_offset == 0` because per-seq seeds already encode sequence step.
         let allow_dspark = true;
-        let step_offset = step_counter;
-        step_counter = step_counter.wrapping_add(1);
+        let step_offset = 0u64;
+        let step_tokens = scheduled.input.num_tokens.max(0) as usize;
 
         // Move large `StepInput` buffers (`block_table` up to 2+ MB at 256K C=32) into `wire`
         // without cloning; post-step commit only reads `scheduled.input.is_pure_decode` and
@@ -319,7 +399,12 @@ pub(super) fn pp_coordinator_loop(
             mrope_positions: None,
             rope_pos_deltas: Vec::new(),
         };
-        let wire_input = std::mem::replace(&mut scheduled.input, stub);
+        let mut wire_input = std::mem::replace(&mut scheduled.input, stub);
+        mark_non_output_logit_indices(
+            wire_input.is_pure_decode,
+            &mut wire_input.logit_token_indices,
+            &produces_output,
+        );
         let wire = Arc::new(PpStepWire {
             input: wire_input,
             graph_bucket,
@@ -343,12 +428,28 @@ pub(super) fn pp_coordinator_loop(
         });
 
         let t_step = Instant::now();
+        let step_res = {
+            let _gpu_tokens_guard = begin_pp_gpu_step(
+                &shared,
+                &scheduler,
+                step_tokens,
+                total_prompt_tokens,
+                total_completion_tokens,
+                last_prefill_tps,
+                last_decode_tps,
+                mtp_steps,
+                mtp_rounds,
+                mtp_accepted_tokens,
+                &spec_telemetry,
+            );
+            pp_coord.execute_step_multi(wire, allow_dspark, &has_mask_provider, &req_base_seeds)
+        };
         let PpStepResult {
             accepted_per_seq,
             logprobs,
             is_dspark_round,
             verify_len_per_seq,
-        } = match pp_coord.execute_step_multi(wire, allow_dspark) {
+        } = match step_res {
             Ok(res) => res,
             Err(e) => {
                 error!(error = %e, "PP multi-node step failed");
@@ -507,3 +608,7 @@ pub(super) fn end_pp_coordinator(
     exit_guard.mark_exited_and_drain();
     teardown();
 }
+
+#[cfg(test)]
+#[path = "pp_loop_tests.rs"]
+mod tests;
