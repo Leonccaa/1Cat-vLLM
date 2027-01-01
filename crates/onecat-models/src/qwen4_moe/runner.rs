@@ -365,17 +365,7 @@ impl ModelRunner for Qwen4MoeRank {
     }
 
     fn active_kv_host_bytes(&self) -> usize {
-        // A tiered draft needs its own virtual-page restore before history is safe.
-        if self
-            .shared
-            .mtp
-            .as_ref()
-            .is_some_and(|m| m.tiered_kv.is_some())
-        {
-            return 0;
-        }
-        let pool = &self.shared.tiered_kv;
-        pool.as_ref().map_or(0, |kv| kv.host_bytes())
+        self.active_kv_host_bytes_impl()
     }
 
     fn usable_gdn_slots(&self) -> usize {
