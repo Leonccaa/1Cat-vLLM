@@ -285,6 +285,7 @@ pub(super) fn coordinator_loop<T: TokenizerDecode + 'static>(
                 &mut metrics,
                 mtp_steps,
                 &mut is_sleeping,
+                &mut captured_graphs,
             ) {
                 continue;
             }
@@ -771,29 +772,23 @@ pub(super) fn coordinator_loop<T: TokenizerDecode + 'static>(
 }
 
 #[cfg(test)]
-#[path = "single_node_tests.rs"]
-mod tests;
-
+#[path = "single_node_cancel_tests.rs"]
+mod cancel_tests;
 #[cfg(test)]
 #[path = "single_node_control_tests.rs"]
 mod control_tests;
-
-#[cfg(test)]
-#[path = "single_node_cancel_tests.rs"]
-mod cancel_tests;
-
-#[cfg(test)]
-#[path = "single_node_lifecycle_tests.rs"]
-mod lifecycle_tests;
-
-#[cfg(test)]
-#[path = "single_node_lane_stats_tests.rs"]
-mod lane_stats_tests;
-
-#[cfg(test)]
-#[path = "single_node_lane_wake_tests.rs"]
-mod lane_wake_tests;
-
 #[cfg(test)]
 #[path = "single_node_lane_pool_tests.rs"]
 mod lane_pool_tests;
+#[cfg(test)]
+#[path = "single_node_lane_stats_tests.rs"]
+mod lane_stats_tests;
+#[cfg(test)]
+#[path = "single_node_lane_wake_tests.rs"]
+mod lane_wake_tests;
+#[cfg(test)]
+#[path = "single_node_lifecycle_tests.rs"]
+mod lifecycle_tests;
+#[cfg(test)]
+#[path = "single_node_tests.rs"]
+mod tests;

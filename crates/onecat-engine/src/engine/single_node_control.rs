@@ -16,7 +16,9 @@ use tracing::{error, warn};
 use crate::request::{GenerateRequest, TokenLogprobInfo};
 use crate::scheduler::ContinuousScheduler;
 
-use super::lane_boot::{drain_any_lane_chunk, recreate_lane_runners_after_wake};
+use super::lane_boot::{
+    CapturedGraphTracker, drain_any_lane_chunk, recreate_lane_runners_after_wake,
+};
 use super::lane_worker::LaneWorkerPool;
 use super::types::{
     ControlCmd, EmbedReplyTx, LoopMetrics, RankInitReport, SchedulerRebuildConfig, SharedState,
@@ -674,6 +676,7 @@ pub(super) fn process_awake_controls(
     metrics: &mut LoopMetrics,
     mtp_steps: usize,
     is_sleeping: &mut bool,
+    captured_graphs: &mut CapturedGraphTracker,
 ) -> bool {
     absorb_awake_controls(shared, pending_controls);
 
@@ -714,6 +717,7 @@ pub(super) fn process_awake_controls(
         && let Some(inputs) = pending_controls.warm_vision.take()
     {
         super::submit::run_idle_vision_warmup(inputs, worker_txs, worker_done_rxs);
+        captured_graphs.arm_vision_scratch();
     }
     if let Some((deadline, _)) = pending_controls.sleep.as_ref() {
         reject_incoming_fast(shared);
