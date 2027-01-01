@@ -90,6 +90,7 @@ impl StagedParts {
         StepPtrs {
             token_ids: moved(ptrs.token_ids, row),
             positions: moved(ptrs.positions, row),
+            cos_sin_rows: ptrs.cos_sin_rows,
             slot_mapping: moved(ptrs.slot_mapping, row),
             block_table: moved(ptrs.block_table, table),
             seq_lens,
@@ -403,6 +404,7 @@ mod tests {
         StepPtrs {
             token_ids: at(0x10_0000),
             positions: at(0x20_0000),
+            cos_sin_rows: at(0x80_0000),
             slot_mapping: at(0x30_0000),
             block_table: at(0x40_0000),
             seq_lens: at(0x50_0000),
@@ -421,6 +423,8 @@ mod tests {
         let (rows, table) = (row as usize * 4, 512 * 4);
         assert_eq!(b.token_ids.as_ptr() as usize, 0x10_0000 + rows);
         assert_eq!(b.positions.as_ptr() as usize, 0x20_0000 + rows);
+        // Part B finds its rows by their numbers.
+        assert_eq!(b.cos_sin_rows.as_ptr() as usize, 0x80_0000);
         assert_eq!(b.slot_mapping.as_ptr() as usize, 0x30_0000 + rows);
         assert_eq!(b.block_table.as_ptr() as usize, 0x40_0000 + table);
         assert_eq!(b.swa_slot_mapping.as_ptr() as usize, 0x70_0000 + rows);

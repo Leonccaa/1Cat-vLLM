@@ -90,6 +90,15 @@ pub(super) fn forward_backbone(
     if pacer.before_layer(0)? {
         return Ok(false);
     }
+    // The cos/sin rows of this pass, once for all layers.
+    let rope = sh
+        .rope
+        .fill_step(ptrs.positions, num_tokens, &sc.d_rope_rows, stream)?;
+    let ptrs = &StepPtrs {
+        positions: rope.positions,
+        cos_sin_rows: rope.cos_sin_cache,
+        ..*ptrs
+    };
 
     // 1. Raw embedding lookup -> weightless RMSNorm (`embed_norm`) -> layer 0 `input_layernorm`.
     ops_tensor::embedding_lookup_fp16(
@@ -171,7 +180,15 @@ pub(super) fn forward_backbone(
             ws_bytes,
             stream,
         )?;
-        lora.qgkv(&sc.d_hidden, &sc.d_q, &sc.d_gate, &sc.d_k, &sc.d_v, stream)?;
+        lora.qkv(
+            sess,
+            &sc.d_hidden,
+            &sc.d_q,
+            &sc.d_gate,
+            &sc.d_k,
+            &sc.d_v,
+            stream,
+        )?;
 
         // 2b, 2c. QK-Norm, RoPE and KV write, then the gated PagedAttention.
         write_kv_and_attend(
@@ -207,7 +224,7 @@ pub(super) fn forward_backbone(
             ws_bytes,
             stream,
         )?;
-        lora.apply(Target::OProj, &sc.d_attn_out, &sc.d_hidden, stream)?;
+        lora.apply(sess, Target::OProj, &sc.d_attn_out, &sc.d_hidden, stream)?;
         let want_mlp_k16 = in_k16_range && supports_k16_activation(&l.mlp_gate_up_proj);
         let mlp_in_k16_valid = ar_sandwich_norm(
             comm,
@@ -258,7 +275,7 @@ pub(super) fn forward_backbone(
             stream,
         )?;
 
-        lora.apply(Target::DownProj, &sc.d_mlp_mid, &sc.d_hidden, stream)?;
+        lora.apply(sess, Target::DownProj, &sc.d_mlp_mid, &sc.d_hidden, stream)?;
 
         // 2f. Post-FFN norm (1e-8, 1+w) -> res add -> next `input_layernorm` (1+w) OR `final_norm` (w).
         let (next_norm, next_gemma, want_next_k16) = if i + 1 < num_layers {
@@ -448,7 +465,7 @@ fn project_swiglu_mlp(
         ws_bytes,
         stream,
     )?;
-    lora.gate_up(&sc.d_hidden, &sc.d_gate_up, stream)?;
+    lora.gate_up(sess, &sc.d_hidden, &sc.d_gate_up, stream)?;
     ops_norm::silu_and_mul_fp16(
         DevicePtr::from_buf(&sc.d_gate_up),
         DeviceMutPtr::from_buf(&sc.d_mlp_mid),

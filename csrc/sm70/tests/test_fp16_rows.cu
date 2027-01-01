@@ -36,6 +36,7 @@ int g_checks = 0;
   } while (0)
 
 constexpr int kGuard = 64;            // elements before and after every output
+constexpr int kTokens = 128;          // the most of a pass here; test_fp16_rows_verify goes on to 256
 constexpr unsigned char kFill = 0x5a;
 
 struct Case {
@@ -94,29 +95,37 @@ void run(const Case& c, OnecatStream st, std::mt19937& rng) {
   const bool two = c.k1 > 0 || c.split_a > 0;
   const int cols1 = c.k1 > 0 ? c.k1 : c.k0;
   const int lda = c.k0 + c.pad, lda1 = cols1 + c.pad1;
-  std::vector<half> a = random(size_t(32) * lda, 1.0f), a1 = random(size_t(32) * lda1, 1.0f);
+  std::vector<half> a = random(size_t(kTokens) * lda, 1.0f), a1 = random(size_t(kTokens) * lda1, 1.0f);
   std::vector<std::vector<half>> w;
   for (int r : c.rows) w.push_back(random(size_t(r) * c.k0, 0.05f));
   const std::vector<half> beside = c.k1 > 0 ? random(size_t(n) * c.k1, 0.05f) : std::vector<half>();
 
   // FP64 reference and, per value, the sum of magnitudes that bounds the FP32 rounding error.
-  std::vector<double> want(size_t(32) * n), size(size_t(32) * n);
-  auto dot = [&](const half* x, const half* y, int len, double& sum, double& mag) {
+  std::vector<double> want(size_t(kTokens) * n), size(size_t(kTokens) * n);
+  auto floats = [](const std::vector<half>& v) {
+    std::vector<float> f(v.size());
+    std::transform(v.begin(), v.end(), f.begin(), [](half h) { return __half2float(h); });
+    return f;
+  };
+  const std::vector<float> fa = floats(a), fa1 = floats(a1), fbeside = floats(beside);
+  std::vector<std::vector<float>> fw;
+  for (const auto& v : w) fw.push_back(floats(v));
+  auto dot = [&](const float* x, const float* y, int len, double& sum, double& mag) {
     for (int i = 0; i < len; ++i) {
-      const double p = double(__half2float(x[i])) * double(__half2float(y[i]));
+      const double p = double(x[i]) * double(y[i]);
       sum += p;
       mag += std::abs(p);
     }
   };
-  for (int t = 0; t < 32; ++t) {
+  for (int t = 0; t < kTokens; ++t) {
     int row = 0;
     for (size_t s = 0; s < w.size(); ++s) {
       for (int r = 0; r < c.rows[s]; ++r, ++row) {
         const bool other = c.split_a > 0 && row >= c.split_a;
-        const half* x = other ? &a1[size_t(t) * lda1] : &a[size_t(t) * lda];
+        const float* x = other ? &fa1[size_t(t) * lda1] : &fa[size_t(t) * lda];
         double sum = 0, mag = 0;
-        dot(x, &w[s][size_t(r) * c.k0], c.k0, sum, mag);
-        if (c.k1 > 0) dot(&a1[size_t(t) * lda1], &beside[size_t(row) * c.k1], c.k1, sum, mag);
+        dot(x, &fw[s][size_t(r) * c.k0], c.k0, sum, mag);
+        if (c.k1 > 0) dot(&fa1[size_t(t) * lda1], &fbeside[size_t(row) * c.k1], c.k1, sum, mag);
         want[size_t(t) * n + row] = sum;
         size[size_t(t) * n + row] = mag;
       }
@@ -144,15 +153,17 @@ void run(const Case& c, OnecatStream st, std::mt19937& rng) {
   std::vector<size_t> bytes;
   for (size_t o = 0; o < c.outs.size(); ++o) {
     const size_t elem = (c.fp32_mask >> o) & 1 ? 4 : 2;
-    bytes.push_back((size_t(32) * c.outs[o] + 2 * kGuard) * elem);
+    bytes.push_back((size_t(kTokens) * c.outs[o] + 2 * kGuard) * elem);
     outs.push_back(gpu.put(nullptr, bytes.back()));
     d.outputs[o] = outs[o] + kGuard * elem;
     d.n_list[o] = c.outs[o];
   }
 
-  for (int m : {1, 2, 3, 4, 7, 8, 9, 15, 16, 17, 24, 31, 32}) {
+  for (int m : {1, 2, 3, 4, 7, 8, 9, 15, 16, 17, 24, 31, 32, 33, 40, 57, 64, 65, 96, 128}) {
     d.m = m;
-    for (int shape = -1; shape < 4; ++shape) {
+    // Above 16 tokens a shape is tiles of tokens * 10000 + pairs of row groups * 100 + warps a pair.
+    const std::vector<int> shapes = m <= 16 ? std::vector<int>{-1, 0, 1, 2, 3} : std::vector<int>{-1, 10104, 10801, 20203};
+    for (int shape : shapes) {
       d.shape = shape;
       for (size_t o = 0; o < outs.size(); ++o) cudaMemsetAsync(outs[o], kFill, bytes[o], cs);
       CHECK(onecat_gemm_fp16_rows(&d, st) == ONECAT_OK, "%s m=%d shape=%d: %s", c.name, m, shape, onecat_last_error());
@@ -250,7 +261,7 @@ void refuses(OnecatStream st) {
     change(d);
     CHECK(onecat_gemm_fp16_rows(&d, st) == ONECAT_ERR_INVALID_ARG, "%s must be refused", what);
   };
-  bad("33 tokens", [](auto& d) { d.m = 33; });
+  bad("257 tokens", [](auto& d) { d.m = 257; });
   bad("a negative token count", [](auto& d) { d.m = -1; });
   bad("96 columns", [](auto& d) { d.k = 96; });
   bad("no input", [](auto& d) { d.a = nullptr; });

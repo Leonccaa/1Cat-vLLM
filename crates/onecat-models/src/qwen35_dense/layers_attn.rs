@@ -460,6 +460,7 @@ impl Qwen35ExecView<'_> {
         )?;
 
         lora.qkv(
+            sess,
             &sc.d_hidden,
             &sc.d_qkv,
             &sc.d_z_or_gate,
@@ -576,7 +577,7 @@ impl Qwen35ExecView<'_> {
             ws_bytes,
             stream,
         )?;
-        lora.apply(target, &sc.d_attn_out, &sc.d_hidden, stream)?;
+        lora.apply(sess, target, &sc.d_attn_out, &sc.d_hidden, stream)?;
         Ok(pushed)
     }
 

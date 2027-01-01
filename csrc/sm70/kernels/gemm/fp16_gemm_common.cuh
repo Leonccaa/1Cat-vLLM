@@ -46,6 +46,16 @@ static __device__ __forceinline__ void hmma_k16_smem_step(
                     c3, c4, c5, c6, c7);
 }
 
+static __device__ __forceinline__ float m8_clamped_relu2(float x, float lim) {
+  const float xf = __half2float(__float2half_rn(x));
+  if (isnan(xf)) return xf;
+  if (xf <= 0.0f) return 0.0f;
+  const float c = (lim > 0.0f) ? (lim * tanhf(xf / lim)) : xf;
+  if (isnan(c)) return c;
+  const float r = fmaxf(0.0f, __half2float(__float2half_rn(c)));
+  return r * r;
+}
+
 // Internal cross-TU host launcher for skinny/tiny-N FP16 decode paths.
 // Sets *handled = true if a decode kernel was launched.
 

@@ -6,6 +6,7 @@
 // Zero local-memory spills (lmem == 0), regs <= 128, CUDA-Graph safe.
 
 #include "paged_attn_common.cuh"
+#include "comm/nvlink_comm_common.cuh"
 
 #include <cmath>
 #include <cstdint>
@@ -698,8 +699,6 @@ __global__ __launch_bounds__(128, 2) void rel_paged_attn_combine_d128_kernel(
   output[static_cast<int64_t>(th) * 128LL + d] = __float2half_rn(val);
 }
 
-#include "kernels/attention/rel_paged_attn_tq8.cuh"
-
 // ============================================================================
 // 5. Volta SM70 HMMA884 TensorCore Prefill Kernel for D=128 (max_q_len >= 16)
 //    Tile: BM=32, BN=32, 4 warps (128 threads), static SMEM ~24 KiB,
@@ -1114,6 +1113,8 @@ __global__ __launch_bounds__(128, 2) void rel_paged_attn_prefill_d128_kernel(
   }
 }
 
+#include "rel_paged_attention_gqa_hmma.cuh"
+
 }  // namespace
 
 extern "C" {
@@ -1277,7 +1278,8 @@ OnecatStatus onecat_rel_paged_attention(OnecatSession sess,
     return ONECAT_ERR_INVALID_ARG;
   }
 
-  onecat::detail::ScopedDevice dev_guard(resolve_device(sess, stream));
+  const int target_dev = resolve_device(sess, stream);
+  onecat::detail::ScopedDevice dev_guard(target_dev);
   if (dev_guard.err != cudaSuccess) {
     return onecat::detail::check_cuda(dev_guard.err,
                                       "onecat_rel_paged_attention");
@@ -1343,6 +1345,14 @@ OnecatStatus onecat_rel_paged_attention(OnecatSession sess,
       return check_kernel_launch("rel_paged_attn_prefill_d128_kernel");
     }
 
+    const int32_t kv_group = desc->num_q_heads / desc->num_kv_heads;
+    if (desc->max_q_len >= 2 && desc->max_q_len <= 8 && kv_group >= 1 &&
+        kv_group <= 4 && (desc->max_q_len * kv_group) <= 32) {
+      return dispatch_rel_gqa_hmma_decode(desc, target_dev, stream, cu_stream,
+                                          block_shift, total_th, g_h, sk_h,
+                                          out_h);
+    }
+
     int32_t num_splits = 1;
     if (desc->max_q_len <= 8 && desc->workspace != nullptr &&
         desc->workspace_bytes > 0) {
@@ -1376,25 +1386,6 @@ OnecatStatus onecat_rel_paged_attention(OnecatSession sess,
           256u);
       o_part = reinterpret_cast<float*>(ws);
       lse_part = reinterpret_cast<float*>(ws + o_bytes);
-    }
-
-    const int32_t kv_group = desc->num_q_heads / desc->num_kv_heads;
-    const bool use_gqa_tq8 = desc->max_q_len >= 2 && desc->max_q_len <= 8 &&
-                             kv_group >= 1 && kv_group <= 4 &&
-                             (desc->max_q_len * kv_group) <= 32;
-    if (use_gqa_tq8) {
-      OnecatStatus st = launch_rel_gqa_tq8(desc, o_part, lse_part, block_shift,
-                                           num_splits, cu_stream);
-      if (st != ONECAT_OK) {
-        return st;
-      }
-      if (num_splits > 1) {
-        rel_paged_attn_combine_d128_kernel<<<static_cast<uint32_t>(total_th),
-                                             128, 0, cu_stream>>>(
-            o_part, lse_part, g_h, sk_h, out_h, total_th, num_splits);
-        return check_kernel_launch("rel_paged_attn_combine_d128_kernel");
-      }
-      return ONECAT_OK;
     }
 
     const dim3 grid(static_cast<uint32_t>(total_th),

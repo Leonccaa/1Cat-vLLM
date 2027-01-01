@@ -127,7 +127,7 @@ impl Mistral5ExecView<'_> {
         let total_qkv = local_q_dim + kv_dim;
         let (idx_dim, idx_heads) = (sh.dsa_head_dim, sh.dsa_heads);
         let (q_src_in_qkv, k_src_ptr, v_src_ptr, kv_stride, kw_ready) =
-            if decode_rows_fit(args.num_tokens, h) && decode_rows_stack(total_qkv) {
+            if decode_rows_fit(args.num_tokens, h, self.rows_max) && decode_rows_stack(total_qkv) {
                 let k_bytes = num_tokens_u * (idx_dim as usize) * 2;
                 let w_bytes = num_tokens_u * (idx_heads as usize) * 2;
                 ensure!(
@@ -234,6 +234,7 @@ impl Mistral5ExecView<'_> {
             attn_out_src,
             args.out_attn,
             args.num_tokens,
+            self.rows_max,
             None,
             stream,
         )? {
@@ -455,6 +456,7 @@ impl Mistral5ExecView<'_> {
             DevicePtr::from_buf(&sc.d_idx_q_in),
             DeviceMutPtr::from_buf(&sc.d_idx_q),
             args.num_tokens,
+            self.rows_max,
             None,
             stream,
         )? {

@@ -101,7 +101,7 @@ impl Mistral5ExecView<'_> {
         let down_rep = moe.down_rep_cache.get().map(DevicePtr::from_buf);
 
         // 1 & 2. Replicated Sigmoid + score-space bias Top-K router + latent down-projection.
-        //    For 1 <= M <= 32, [down_proj_rep (FP16), gate (FP32), shared_w1 (Clamped-ReLU2)] go in
+        //    For few rows (`rows_max`), [down_proj_rep (FP16), gate (FP32), shared_w1 (Clamped-ReLU2)] go in
         //    ONE launch (zero quantization, 1x shortcut_in read).
         let mut r_desc = OnecatMoeSigmoidTopkDesc {
             router_biases: moe.router_biases.as_typed_ptr::<f32>(),
@@ -118,7 +118,7 @@ impl Mistral5ExecView<'_> {
         let fuse_router_plan = can_fuse_router_plan(num_tokens, sh.num_experts, sh.top_k);
         let mut router_fused_in_moe = false;
         let mut shared_w1_done = false;
-        let latent_in = if decode_rows_fit(num_tokens, h)
+        let latent_in = if decode_rows_fit(num_tokens, h, self.rows_max)
             && let Some(rep) = down_rep
             && let LinearWeight::Fp16 {
                 weight: shared_w1,
@@ -163,7 +163,7 @@ impl Mistral5ExecView<'_> {
             }
             DevicePtr::from_buf(&sc.d_latent_full)
         } else {
-            if decode_rows_fit(num_tokens, h) {
+            if decode_rows_fit(num_tokens, h, self.rows_max) {
                 forward_decode_rows_split(
                     shortcut_in,
                     &[(moe.gate_weight, sh.num_experts)],
@@ -203,7 +203,7 @@ impl Mistral5ExecView<'_> {
                 ops_norm::moe_sigmoid_bias_topk_fp32(&r_desc, stream)?;
             }
 
-            if decode_rows_fit(num_tokens, h)
+            if decode_rows_fit(num_tokens, h, self.rows_max)
                 && let Some(rep) = down_rep
             {
                 forward_decode_rows(
@@ -436,6 +436,7 @@ impl Mistral5ExecView<'_> {
                 ffn_in,
                 DeviceMutPtr::from_buf(&sc.d_ffn_inter),
                 num_tokens,
+                self.rows_max,
                 Some(sh.moe_clamp_limit),
                 stream,
             )?
@@ -474,6 +475,7 @@ impl Mistral5ExecView<'_> {
             up_stride,
             out_buf,
             num_tokens,
+            self.rows_max,
             stream,
         )? {
             if !try_decode_rows(
@@ -481,6 +483,7 @@ impl Mistral5ExecView<'_> {
                 DevicePtr::from_buf(&sc.d_ffn_inter),
                 out_buf,
                 num_tokens,
+                self.rows_max,
                 None,
                 stream,
             )? {

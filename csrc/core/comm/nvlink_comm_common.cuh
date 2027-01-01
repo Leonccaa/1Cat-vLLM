@@ -21,6 +21,13 @@
 
 namespace onecat::comm {
 
+// AllGather and AllToAll pull one slice from the same byte offset on each peer.
+// Only direct PCIe AllToAll requests a collective staging decision.
+// A non-OK status always means failure.
+OnecatStatus p2p_copy_slices(OnecatComm comm, const void* send_buf, void* recv_buf,
+                             size_t slice_bytes, size_t src_offset,
+                             OnecatStream stream, bool* use_staging = nullptr);
+
 // SM count visible to `cu_stream` on `device_id` (a Green Context partition's share, else the
 // device total). Fails when the device cannot be queried.
 OnecatStatus query_stream_sm_count(int32_t device_id, cudaStream_t cu_stream,
@@ -497,6 +504,20 @@ struct P2PGroup {
     }
   }
 };
+
+// Match the AllReduce size gate, per-rank switch and capture policy. Only
+// verified direct PCIe groups can use peer DMA for the standalone exchanges.
+inline OnecatStatus p2p_slice_copy_route(OnecatComm comm, size_t bytes,
+                                         OnecatStream stream, bool* take) {
+  *take = false;
+  if (comm->transport != ONECAT_COMM_TRANSPORT_PCIE_DIRECT_P2P ||
+      !detail::unwrap_stream(stream)) {
+    return ONECAT_OK;
+  }
+  const auto st = p2p_copy_path_route(comm, bytes, stream, take);
+  if (st != ONECAT_OK) comm->p2p_group->gather_barrier.abort();
+  return st;
+}
 
 // ---- SM70 PTX system-scope atomic/cache-bypass helpers (zero lmem) ----
 

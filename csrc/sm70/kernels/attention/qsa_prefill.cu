@@ -41,9 +41,11 @@ __device__ __forceinline__ half2 gate_half2_val(float o0, float o1,
   return __floats2half2_rn(o0, o1);
 }
 
+template <OnecatKvCodec kCodec>
 __global__ __launch_bounds__(512, 1) void qsa_sparse_page16_union_bn64_d256_kernel(
-    const __half* __restrict__ q, const __half* __restrict__ k_cache,
-    const __half* __restrict__ v_cache, const __half* __restrict__ q_gate,
+    const __half* __restrict__ q, const void* __restrict__ k_cache,
+    const void* __restrict__ v_cache, const float* __restrict__ k_scales,
+    const float* __restrict__ v_scales, const __half* __restrict__ q_gate,
     __half* __restrict__ output, const int32_t* __restrict__ token_to_seq,
     const int32_t* __restrict__ seq_lens,
     const int32_t* __restrict__ query_positions,
@@ -153,8 +155,8 @@ __global__ __launch_bounds__(512, 1) void qsa_sparse_page16_union_bn64_d256_kern
     }
   };
 
-  auto prefetch_full_kv = [&](const __half* cache, int32_t buf_idx,
-                              uint4 (&r4)[4]) {
+  auto prefetch_full_kv = [&](const void* cache, const float* scales,
+                              int32_t buf_idx, uint4 (&r4)[4]) {
 #pragma unroll
     for (int32_t i = 0; i < 4; ++i) {
       const int32_t vid = tid + i * kThreads;
@@ -165,11 +167,53 @@ __global__ __launch_bounds__(512, 1) void qsa_sparse_page16_union_bn64_d256_kern
       const int32_t pb = smem.pb[buf_idx][p_loc];
       uint4 val = make_uint4(0u, 0u, 0u, 0u);
       if (pb >= 0 && off16 < smem.max_off[buf_idx][p_loc]) {
-        const int64_t kv_elem =
-            ((static_cast<int64_t>(pb) * 16 + off16) * num_kv_heads + kv_h) *
-                256 +
-            dc8;
-        val = __ldg(reinterpret_cast<const uint4*>(cache + kv_elem));
+        const int64_t slot_h =
+            (static_cast<int64_t>(pb) * 16 + off16) * num_kv_heads + kv_h;
+        const int64_t kv_elem = slot_h * 256 + dc8;
+        if constexpr (kCodec == ONECAT_KV_FP16) {
+          val = __ldg(reinterpret_cast<const uint4*>(
+              static_cast<const __half*>(cache) + kv_elem));
+        } else if constexpr (kCodec == ONECAT_KV_INT8_PER_TOKEN_HEAD) {
+          const float sc = (scales != nullptr) ? __ldg(scales + slot_h) : 1.0f;
+          const uint2 raw = __ldg(reinterpret_cast<const uint2*>(
+              static_cast<const uint8_t*>(cache) + kv_elem));
+          const half2 h0 = __floats2half2_rn(
+              static_cast<float>(static_cast<int8_t>(raw.x & 0xFFu)) * sc,
+              static_cast<float>(static_cast<int8_t>((raw.x >> 8) & 0xFFu)) * sc);
+          const half2 h1 = __floats2half2_rn(
+              static_cast<float>(static_cast<int8_t>((raw.x >> 16) & 0xFFu)) * sc,
+              static_cast<float>(static_cast<int8_t>((raw.x >> 24) & 0xFFu)) * sc);
+          const half2 h2 = __floats2half2_rn(
+              static_cast<float>(static_cast<int8_t>(raw.y & 0xFFu)) * sc,
+              static_cast<float>(static_cast<int8_t>((raw.y >> 8) & 0xFFu)) * sc);
+          const half2 h3 = __floats2half2_rn(
+              static_cast<float>(static_cast<int8_t>((raw.y >> 16) & 0xFFu)) * sc,
+              static_cast<float>(static_cast<int8_t>((raw.y >> 24) & 0xFFu)) * sc);
+          val = make_uint4(*reinterpret_cast<const uint32_t*>(&h0),
+                           *reinterpret_cast<const uint32_t*>(&h1),
+                           *reinterpret_cast<const uint32_t*>(&h2),
+                           *reinterpret_cast<const uint32_t*>(&h3));
+        } else {
+          const float sc = (scales != nullptr) ? __ldg(scales + slot_h) : 1.0f;
+          const uint2 raw = __ldg(reinterpret_cast<const uint2*>(
+              static_cast<const uint8_t*>(cache) + kv_elem));
+          const half2 h0 = __floats2half2_rn(
+              fp8_e4m3fn_to_f32(static_cast<uint8_t>(raw.x & 0xFFu)) * sc,
+              fp8_e4m3fn_to_f32(static_cast<uint8_t>((raw.x >> 8) & 0xFFu)) * sc);
+          const half2 h1 = __floats2half2_rn(
+              fp8_e4m3fn_to_f32(static_cast<uint8_t>((raw.x >> 16) & 0xFFu)) * sc,
+              fp8_e4m3fn_to_f32(static_cast<uint8_t>((raw.x >> 24) & 0xFFu)) * sc);
+          const half2 h2 = __floats2half2_rn(
+              fp8_e4m3fn_to_f32(static_cast<uint8_t>(raw.y & 0xFFu)) * sc,
+              fp8_e4m3fn_to_f32(static_cast<uint8_t>((raw.y >> 8) & 0xFFu)) * sc);
+          const half2 h3 = __floats2half2_rn(
+              fp8_e4m3fn_to_f32(static_cast<uint8_t>((raw.y >> 16) & 0xFFu)) * sc,
+              fp8_e4m3fn_to_f32(static_cast<uint8_t>((raw.y >> 24) & 0xFFu)) * sc);
+          val = make_uint4(*reinterpret_cast<const uint32_t*>(&h0),
+                           *reinterpret_cast<const uint32_t*>(&h1),
+                           *reinterpret_cast<const uint32_t*>(&h2),
+                           *reinterpret_cast<const uint32_t*>(&h3));
+        }
       }
       r4[i] = val;
     }
@@ -191,7 +235,7 @@ __global__ __launch_bounds__(512, 1) void qsa_sparse_page16_union_bn64_d256_kern
   }
   __syncthreads();
   if (num_pages > 0) {
-    prefetch_full_kv(k_cache, 0, kv_r);
+    prefetch_full_kv(k_cache, k_scales, 0, kv_r);
     store_full_kv(kv_r);
   }
   __syncthreads();
@@ -228,7 +272,7 @@ __global__ __launch_bounds__(512, 1) void qsa_sparse_page16_union_bn64_d256_kern
     const bool warp_active = ((wmask & 3u) != 0u);
 
     // Stage 1: Prefetch V[64][256] overlapped with 16-warp Split-D QK MMA.
-    prefetch_full_kv(v_cache, cur, kv_r);
+    prefetch_full_kv(v_cache, v_scales, cur, kv_r);
     float s0[8] = {};
     float s1[8] = {};
     if (warp_active) {
@@ -434,7 +478,7 @@ __global__ __launch_bounds__(512, 1) void qsa_sparse_page16_union_bn64_d256_kern
 
     // Stage 3: Prefetch NEXT K[64][256] overlapped with 16-warp Split-D PV MMA.
     if (next_pb < num_pages) {
-      prefetch_full_kv(k_cache, nxt, kv_r);
+      prefetch_full_kv(k_cache, k_scales, nxt, kv_r);
     }
     if (warp_active) {
       if (d_half == 0) {
@@ -516,6 +560,39 @@ __global__ __launch_bounds__(512, 1) void qsa_sparse_page16_union_bn64_d256_kern
 }
 
 
+template <OnecatKvCodec kCodec>
+void launch_qsa_union_typed(const OnecatQsaSparseAttnDesc* d,
+                            const __half* q_gate, const int32_t* group_phys,
+                            const int32_t* group_lp,
+                            const uint16_t* group_qmask,
+                            const int32_t* group_num_pages, dim3 fwd_grid,
+                            int32_t max_union_pages, float log2_scale,
+                            cudaStream_t stream) {
+  static std::atomic<uint32_t> s_attr_mask{0u};
+  int dev = 0;
+  cudaGetDevice(&dev);
+  if (dev >= 0 && dev < 16) {
+    const uint32_t bit = 1u << static_cast<unsigned int>(dev);
+    if ((s_attr_mask.load(std::memory_order_acquire) & bit) == 0u) {
+      cudaFuncSetAttribute(qsa_sparse_page16_union_bn64_d256_kernel<kCodec>,
+                           cudaFuncAttributeMaxDynamicSharedMemorySize,
+                           static_cast<int>(sizeof(SmemQsaPage16Bn64)));
+      cudaFuncSetAttribute(qsa_sparse_page16_union_bn64_d256_kernel<kCodec>,
+                           cudaFuncAttributePreferredSharedMemoryCarveout, 100);
+      s_attr_mask.fetch_or(bit, std::memory_order_release);
+    }
+  }
+  qsa_sparse_page16_union_bn64_d256_kernel<kCodec><<<
+      fwd_grid, 512, sizeof(SmemQsaPage16Bn64), stream>>>(
+      static_cast<const __half*>(d->q), d->k_cache, d->v_cache,
+      static_cast<const float*>(d->k_scales),
+      static_cast<const float*>(d->v_scales), q_gate,
+      static_cast<__half*>(d->output), d->token_to_seq, d->seq_lens,
+      d->query_positions, group_phys, group_lp, group_qmask, group_num_pages,
+      d->num_seqs, d->num_tokens, d->num_q_heads, d->num_kv_heads,
+      max_union_pages, log2_scale);
+}
+
 }  // namespace
 
 namespace onecat::qsa_detail {
@@ -564,33 +641,23 @@ OnecatStatus launch_qsa_sparse_prefill_union_d256(
     return st;
   }
 
-  static std::atomic<uint32_t> s_attr_mask{0u};
-  int dev = 0;
-  cudaGetDevice(&dev);
-  if (dev >= 0 && dev < 16) {
-    const uint32_t bit = 1u << static_cast<unsigned int>(dev);
-    if ((s_attr_mask.load(std::memory_order_acquire) & bit) == 0u) {
-      cudaFuncSetAttribute(qsa_sparse_page16_union_bn64_d256_kernel,
-                           cudaFuncAttributeMaxDynamicSharedMemorySize,
-                           static_cast<int>(sizeof(SmemQsaPage16Bn64)));
-      cudaFuncSetAttribute(qsa_sparse_page16_union_bn64_d256_kernel,
-                           cudaFuncAttributePreferredSharedMemoryCarveout, 100);
-      s_attr_mask.fetch_or(bit, std::memory_order_release);
-    }
-  }
-
   const dim3 fwd_grid(static_cast<unsigned int>(num_groups),
                       static_cast<unsigned int>(d->num_kv_heads * groups_per_kv),
                       1u);
   const float log2_scale = d->softmax_scale * 1.4426950408889634074f;
-  qsa_sparse_page16_union_bn64_d256_kernel<<<
-      fwd_grid, 512, sizeof(SmemQsaPage16Bn64), stream>>>(
-      static_cast<const __half*>(d->q), static_cast<const __half*>(d->k_cache),
-      static_cast<const __half*>(d->v_cache), q_gate,
-      static_cast<__half*>(d->output), d->token_to_seq, d->seq_lens,
-      d->query_positions, group_phys, group_lp, group_qmask, group_num_pages,
-      d->num_seqs, d->num_tokens, d->num_q_heads, d->num_kv_heads,
-      max_union_pages, log2_scale);
+  if (d->kv_codec == ONECAT_KV_FP16) {
+    launch_qsa_union_typed<ONECAT_KV_FP16>(
+        d, q_gate, group_phys, group_lp, group_qmask, group_num_pages, fwd_grid,
+        max_union_pages, log2_scale, stream);
+  } else if (d->kv_codec == ONECAT_KV_INT8_PER_TOKEN_HEAD) {
+    launch_qsa_union_typed<ONECAT_KV_INT8_PER_TOKEN_HEAD>(
+        d, q_gate, group_phys, group_lp, group_qmask, group_num_pages, fwd_grid,
+        max_union_pages, log2_scale, stream);
+  } else {
+    launch_qsa_union_typed<ONECAT_KV_FP8_E4M3>(
+        d, q_gate, group_phys, group_lp, group_qmask, group_num_pages, fwd_grid,
+        max_union_pages, log2_scale, stream);
+  }
   return onecat::detail::check_cuda(cudaGetLastError(),
                                     "qsa_sparse_prefill_union(fwd_bn64)");
 }
@@ -615,13 +682,22 @@ OnecatStatus onecat_qsa_sparse_prefill_union_d256_fp16(
   if (desc->num_seqs == 0 || desc->num_tokens == 0) {
     return ONECAT_OK;
   }
-  if (desc->head_dim != 256 || desc->block_size != 16 ||
-      desc->kv_codec != ONECAT_KV_FP16 || desc->num_kv_heads <= 0 ||
+  const bool codec_ok = (desc->kv_codec == ONECAT_KV_FP16) ||
+                        (desc->kv_codec == ONECAT_KV_INT8_PER_TOKEN_HEAD) ||
+                        (desc->kv_codec == ONECAT_KV_FP8_E4M3);
+  if (desc->head_dim != 256 || desc->block_size != 16 || !codec_ok ||
+      desc->num_kv_heads <= 0 ||
       (desc->num_q_heads % (desc->num_kv_heads * 4)) != 0 ||
       desc->topk_num_pages <= 0 || desc->topk_num_pages > 192) {
     onecat::detail::set_last_error(
         "onecat_qsa_sparse_prefill_union_d256_fp16: unsupported config");
     return ONECAT_ERR_UNSUPPORTED;
+  }
+  if (desc->kv_codec != ONECAT_KV_FP16 &&
+      (desc->k_scales == nullptr || desc->v_scales == nullptr)) {
+    onecat::detail::set_last_error(
+        "onecat_qsa_sparse_prefill_union_d256_fp16: quantized KV requires k_scales/v_scales");
+    return ONECAT_ERR_INVALID_ARG;
   }
 
   const int target_dev = (sess != nullptr)

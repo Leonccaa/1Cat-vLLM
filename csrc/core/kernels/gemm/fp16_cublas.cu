@@ -1073,13 +1073,19 @@ extern "C" OnecatStatus onecat_gemm_fp16_strided_batched(
   const float beta = desc->beta;
   // Row-major C[m, n] = A[m, k] @ B[n, k]^T <=> Col-major C^T[n, m] = B^T^T[n, k] @ A^T[k, m]
   // i.e. cublas(OP_T, OP_N, m=N, n=M, k=K, B_rm, ldb, strideB, A_rm, lda, strideA, C_rm, ldc, strideC).
-  return check_cublas(
-      cublasGemmStridedBatchedEx(
-          handle, CUBLAS_OP_T, CUBLAS_OP_N, desc->n, desc->m, desc->k, &alpha,
-          desc->b, CUDA_R_16F, ldb, desc->stride_b, desc->a, CUDA_R_16F, lda,
-          desc->stride_a, &beta, desc->c, CUDA_R_16F, ldc, desc->stride_c,
-          desc->batch_count, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP),
-      "cublasGemmStridedBatchedEx(fp16)");
+  cublasStatus_t cb = cublasGemmStridedBatchedEx(
+      handle, CUBLAS_OP_T, CUBLAS_OP_N, desc->n, desc->m, desc->k, &alpha,
+      desc->b, CUDA_R_16F, ldb, desc->stride_b, desc->a, CUDA_R_16F, lda,
+      desc->stride_a, &beta, desc->c, CUDA_R_16F, ldc, desc->stride_c,
+      desc->batch_count, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP);
+  if (cb == CUBLAS_STATUS_NOT_SUPPORTED) {
+    cb = cublasGemmStridedBatchedEx(
+        handle, CUBLAS_OP_T, CUBLAS_OP_N, desc->n, desc->m, desc->k, &alpha,
+        desc->b, CUDA_R_16F, ldb, desc->stride_b, desc->a, CUDA_R_16F, lda,
+        desc->stride_a, &beta, desc->c, CUDA_R_16F, ldc, desc->stride_c,
+        desc->batch_count, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT);
+  }
+  return check_cublas(cb, "cublasGemmStridedBatchedEx(fp16)");
 }
 
 extern "C" OnecatStatus onecat_pinned_free(void* ptr) {

@@ -975,7 +975,10 @@ OnecatStatus p2p_all_gather(OnecatComm comm, const void* send_buf,
       (((reinterpret_cast<uintptr_t>(send_buf) |
          reinterpret_cast<uintptr_t>(recv_buf)) &
         15u) == 0u);
-  if (g.has_device_comm() &&
+  bool peer_copy = false;
+  const auto route = p2p_slice_copy_route(comm, slice_bytes, stream, &peer_copy);
+  if (route != ONECAT_OK) return route;
+  if (!peer_copy && g.has_device_comm() &&
       (slice_bytes <= kStageSlotBytes ||
        ((slice_bytes & 15u) == 0u && ptrs_a16))) {
     int32_t stream_sms = 0;
@@ -1050,29 +1053,7 @@ OnecatStatus p2p_all_gather(OnecatComm comm, const void* send_buf,
         p2p_bridge8_all_gather(comm, send_buf, recv_buf, slice_bytes, stream);
     if (bst != ONECAT_ERR_UNSUPPORTED) return bst;
   }
-  uint64_t ggen = 0;
-  if (!g.gather_barrier.arrive_and_wait(W, &ggen)) return ONECAT_ERR_COMM;
-  const int ev_slot = static_cast<int>(ggen & 1u);
-  g.gather_send_ptrs[self] = send_buf;
-  ONECAT_CUDA_CHECK(cudaEventRecord(g.gather_ready_ev[ev_slot][self], cu_stream));
-  if (!g.gather_barrier.arrive_and_wait(W)) return ONECAT_ERR_COMM;
-  uint8_t* dst_base = static_cast<uint8_t*>(recv_buf);
-  for (int32_t p = 0; p < W; ++p) {
-    uint8_t* dst_slice = dst_base + static_cast<size_t>(p) * slice_bytes;
-    if (p == self) {
-      if (dst_slice != send_buf)
-        ONECAT_CUDA_CHECK(cudaMemcpyAsync(dst_slice, send_buf, slice_bytes, cudaMemcpyDeviceToDevice, cu_stream));
-    } else {
-      ONECAT_CUDA_CHECK(cudaStreamWaitEvent(cu_stream, g.gather_ready_ev[ev_slot][p], 0));
-      ONECAT_CUDA_CHECK(cudaMemcpyPeerAsync(dst_slice, comm->device_id, g.gather_send_ptrs[p],
-                                            g.device_ids[p], slice_bytes, cu_stream));
-    }
-  }
-  ONECAT_CUDA_CHECK(cudaEventRecord(g.gather_done_ev[ev_slot][self], cu_stream));
-  if (!g.gather_barrier.arrive_and_wait(W)) return ONECAT_ERR_COMM;
-  for (int32_t p = 0; p < W; ++p)
-    if (p != self) ONECAT_CUDA_CHECK(cudaStreamWaitEvent(cu_stream, g.gather_done_ev[ev_slot][p], 0));
-  return ONECAT_OK;
+  return p2p_copy_slices(comm, send_buf, recv_buf, slice_bytes, /*src_offset=*/0, stream);
 }
 
 void preload_comm_allreduce_module(int world_size) {

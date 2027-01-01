@@ -1,11 +1,9 @@
 // SPDX-License-Identifier: LicenseRef-MITNC-1.0
 // Copyright (c) 2025-2026 1CatAI and contributors
-// Card tests of where the drafter's cos/sin rows come from: a table lent by the target is read as
-// it is, and without one the rows of a step are held against the table of every position (the rows
+// Card tests of the cos/sin rows of a step, held against the table of every position: the rows
 // themselves at the end of a long context, the KV the consumers write from them, and the time a
-// step takes with either).
+// step takes with either.
 
-use std::sync::Arc;
 use std::time::Instant;
 
 use anyhow::Result;
@@ -102,7 +100,7 @@ fn the_rows_of_the_last_positions_of_a_long_context_are_the_tables() -> Result<(
     let row_bytes = HEAD_DIM as usize * 4;
     for theta in THETAS {
         let table = download(&full_table(&sess, theta, stream)?, stream)?;
-        let rope = DFlash2Rope::init(&sess, None, MAX_POSITION, step, HEAD_DIM, theta, stream)?;
+        let rope = DFlash2Rope::init(&sess, MAX_POSITION, step, HEAD_DIM, theta, stream)?;
         let rows = rope.alloc_step_rows(&sess, step)?;
         let positions = step_positions(step);
         let d_positions = upload_i32(&sess, &positions, stream)?;
@@ -135,42 +133,13 @@ fn the_rows_of_the_last_positions_of_a_long_context_are_the_tables() -> Result<(
 fn a_step_the_rows_have_no_room_for_is_refused() -> Result<()> {
     let sess = Session::new(0)?;
     let stream = sess.compute_stream();
-    let rope = DFlash2Rope::init(&sess, None, 4096, 64, HEAD_DIM, 10_000.0, stream)?;
+    let rope = DFlash2Rope::init(&sess, 4096, 64, HEAD_DIM, 10_000.0, stream)?;
     assert!(rope.alloc_step_rows(&sess, 65).is_err());
     let rows = rope.alloc_step_rows(&sess, 8)?;
     let d_positions = upload_i32(&sess, &step_positions(9), stream)?;
     let positions = DevicePtr::from_buf(&d_positions);
     assert!(rope.fill_step(positions, 9, &rows, stream).is_err());
     assert!(rope.fill_step(positions, 8, &rows, stream).is_ok());
-    Ok(())
-}
-
-#[test]
-#[ignore = "needs a GPU"]
-fn a_lent_table_is_read_with_the_positions_themselves() -> Result<()> {
-    let sess = Session::new(0)?;
-    let stream = sess.compute_stream();
-    let table = Arc::new(full_table(&sess, 10_000.0, stream)?);
-    let rope = DFlash2Rope::init(
-        &sess,
-        Some(Arc::clone(&table)),
-        MAX_POSITION,
-        512,
-        HEAD_DIM,
-        10_000.0,
-        stream,
-    )?;
-    // No rows of its own: the buffer of a step is empty, however long the step.
-    let rows = rope.alloc_step_rows(&sess, 4096)?;
-    assert_eq!(rows.len(), 0);
-    let d_positions = upload_i32(&sess, &step_positions(8), stream)?;
-    let positions = DevicePtr::from_buf(&d_positions);
-    let got = rope.fill_step(positions, 8, &rows, stream)?;
-    assert_eq!(
-        got.cos_sin_cache.as_ptr(),
-        DevicePtr::from_buf(&table).as_ptr()
-    );
-    assert_eq!(got.positions.as_ptr(), positions.as_ptr());
     Ok(())
 }
 
@@ -342,8 +311,7 @@ fn the_kv_written_from_a_steps_rows_is_the_kv_written_from_the_table() -> Result
         let table = full_table(&sess, theta, stream)?;
         // One sequence's round, a round of many sequences and a full context chunk.
         for tokens in [8usize, 128, 512] {
-            let rope =
-                DFlash2Rope::init(&sess, None, MAX_POSITION, tokens, HEAD_DIM, theta, stream)?;
+            let rope = DFlash2Rope::init(&sess, MAX_POSITION, tokens, HEAD_DIM, theta, stream)?;
             let rows = rope.alloc_step_rows(&sess, tokens)?;
             let d_positions = upload_i32(&sess, &step_positions(tokens), stream)?;
             let positions = DevicePtr::from_buf(&d_positions);
@@ -403,7 +371,7 @@ fn rope_rows_per_step_paired_benchmark() -> Result<()> {
     let table = full_table(&sess, theta, stream)?;
     let codec = OnecatKvCodec::ONECAT_KV_FP16;
     for tokens in [8usize, 16, 32, 64, 128, 512] {
-        let rope = DFlash2Rope::init(&sess, None, MAX_POSITION, tokens, HEAD_DIM, theta, stream)?;
+        let rope = DFlash2Rope::init(&sess, MAX_POSITION, tokens, HEAD_DIM, theta, stream)?;
         let rows = rope.alloc_step_rows(&sess, tokens)?;
         let d_positions = upload_i32(&sess, &step_positions(tokens), stream)?;
         let positions = DevicePtr::from_buf(&d_positions);

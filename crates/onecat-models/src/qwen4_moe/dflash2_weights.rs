@@ -194,15 +194,7 @@ pub(super) fn init_dflash2_fixed(
     let ctx_chunk_cap = max_step_tokens.min(1024).max(max_df_toks).max(1);
     // The prefill lane may take parts of up to `max_step_tokens`.
     let step_rows = ctx_chunk_cap.max(max_step_tokens);
-    let rope = DFlash2Rope::init(
-        sess,
-        None,
-        max_pos,
-        step_rows,
-        df_head_dim,
-        df_rope_theta,
-        stream,
-    )?;
+    let rope = DFlash2Rope::init(sess, max_pos, step_rows, df_head_dim, df_rope_theta, stream)?;
     let mut d_aux_taps = Vec::with_capacity(target_layer_ids.len());
     for _ in 0..target_layer_ids.len() {
         d_aux_taps.push(sess.alloc_buffer(max_step_tokens * (df_hidden as usize) * 2)?);

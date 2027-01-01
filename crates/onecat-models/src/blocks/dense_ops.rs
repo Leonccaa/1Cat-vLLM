@@ -222,6 +222,7 @@ pub fn forward_dense_gqa_attn(
     }
 
     lora.qkv(
+        sess,
         bufs.d_hidden,
         bufs.d_q,
         bufs.d_gate,
@@ -346,6 +347,7 @@ pub fn forward_dense_gqa_attn(
         stream,
     )?;
     lora.apply(
+        sess,
         onecat_weights::lora::PeftLoraTarget::OProj,
         bufs.d_attn_out,
         bufs.d_hidden,
@@ -397,7 +399,7 @@ pub fn forward_dense_mlp(
                     ws_bytes,
                     stream,
                 )?;
-                lora.gate_up(d_hidden, d_gate_up, stream)?;
+                lora.gate_up(sess, d_hidden, d_gate_up, stream)?;
                 ops_norm::silu_and_mul_fp16(
                     DevicePtr::from_buf(d_gate_up),
                     DeviceMutPtr::from_buf(d_mlp_mid),
@@ -442,7 +444,7 @@ pub fn forward_dense_mlp(
                 inter_local,
                 stream,
             )?;
-            lora.gate_up(d_hidden, d_gate_up, stream)?;
+            lora.gate_up(sess, d_hidden, d_gate_up, stream)?;
             ops_norm::silu_and_mul_fp16(
                 DevicePtr::from_buf(d_gate_up),
                 DeviceMutPtr::from_buf(d_mlp_mid),
@@ -471,6 +473,7 @@ pub fn forward_dense_mlp(
         stream,
     )?;
     lora.apply(
+        sess,
         onecat_weights::lora::PeftLoraTarget::DownProj,
         d_mlp_mid,
         d_hidden,

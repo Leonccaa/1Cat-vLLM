@@ -527,6 +527,17 @@ impl HostStateSlab {
         if ops.is_empty() {
             return Ok(());
         }
+        self.enqueue_promotes(runner, ops, compute_stream)?;
+        self.wait_promotes(compute_stream)
+    }
+
+    /// Join with `wait_promotes` before any reader uses the restored checkpoint.
+    pub(super) fn enqueue_promotes(
+        &self,
+        runner: &dyn ModelRunner,
+        ops: &[StateL2PromoteOp],
+        compute_stream: OnecatStream,
+    ) -> Result<()> {
         let dma_raw = self.dma_stream.raw();
         ops_mem::event_record(&self.compute_ready_ev, compute_stream)?;
         ops_mem::stream_wait_event(dma_raw, &self.compute_ready_ev)?;
@@ -539,7 +550,10 @@ impl HostStateSlab {
                 &self.dma_done_ev,
             )?;
         }
-        ops_mem::event_record(&self.dma_done_ev, dma_raw)?;
+        ops_mem::event_record(&self.dma_done_ev, dma_raw)
+    }
+
+    pub(super) fn wait_promotes(&self, compute_stream: OnecatStream) -> Result<()> {
         PagedKvArena::wait_dma_event(compute_stream, &self.dma_done_ev)
     }
 

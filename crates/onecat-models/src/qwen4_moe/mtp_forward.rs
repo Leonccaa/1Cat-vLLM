@@ -4,7 +4,7 @@
 // single-step layer forward, 1-hop TP4 HCX / MoE post-combine, & LM-head argmax (safe Rust).
 
 #[path = "mtp_attn.rs"]
-mod mtp_attn;
+pub(super) mod mtp_attn;
 #[path = "mtp_prefill.rs"]
 mod mtp_prefill;
 

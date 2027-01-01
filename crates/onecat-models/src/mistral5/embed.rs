@@ -11,6 +11,7 @@ use crate::blocks::{
 };
 use crate::{ModelRunner, StepInput};
 
+use super::decode_rows::DECODE_ROWS_MAX_TOKENS;
 use super::types::{Mistral5ExecView, Mistral5Rank};
 
 impl Mistral5Rank {
@@ -30,6 +31,7 @@ impl Mistral5Rank {
             d_gdn_state_slots: &self.d_gdn_state_slots,
             d_embed_local_ids: None,
             allow_fused_1stage_ar: true,
+            rows_max: DECODE_ROWS_MAX_TOKENS,
         };
         ev.forward_backbone(sess, comm, dims, None, Some(&mut self.vision), None, stream)?;
         let hidden = read_fp16_hidden_f32(
