@@ -11,6 +11,8 @@
 
 #include "kernels/common/sm75_mma.cuh"
 #include "kernels/gemm/nvfp4_common.cuh"
+#include "kernels/moe/moe_fp4_s6_repack_sm75.cuh"
+#include "kernels/moe/moe_fp4_scales_sm75.cuh"
 #include "kernels/moe/moe_gated_act_sm75.cuh"
 #include "runtime/internal.hpp"
 
@@ -53,9 +55,10 @@ using onecat::sm75::ceil_div;
 using onecat::sm75::check_kernel_launch;
 using onecat::sm75::e2m1x4_to_h2x2_scaled;
 using onecat::sm75::ld_global_cs_u4;
-using onecat::sm75::moe_detail::apply_gated_act;
 using onecat::sm75::resolve_device;
 using onecat::sm75::warp_reduce_sum;
+using onecat::sm75::moe_detail::apply_gated_act;
+using namespace onecat::sm75::moe_detail::scale_planes;
 
 static __device__ __forceinline__ uint32_t pack_qpn2_word(uint32_t raw_w) {
   const uint32_t n0 = (raw_w >> 0) & 0x0Fu;
@@ -167,72 +170,14 @@ static __device__ __forceinline__ float dot16_raw_e2m1(
 // 1. Prepack Kernels: NVFP4 -> QPN2 & MXFP4 -> QPN2 (256B/warp coalesced!)
 // ============================================================================
 
-__global__ __launch_bounds__(256, 4) void moe_nvfp4_prepack_sm75_kernel(
-    const uint8_t* __restrict__ raw_codes,
-    const uint8_t* __restrict__ raw_scales, uint2* __restrict__ dst_codes,
-    uint8_t* __restrict__ dst_scales, int32_t num_experts, int32_t n_rows,
-    int32_t k_cols) {
-  const int32_t groups16 = k_cols >> 4;
-  const int32_t n_tiles = n_rows >> 5;
-  const size_t exp_total = static_cast<size_t>(n_tiles) * groups16 * 32u;
-  const size_t total = static_cast<size_t>(num_experts) * exp_total;
-  const size_t stride = static_cast<size_t>(gridDim.x) * blockDim.x;
-  for (size_t idx = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
-       idx < total; idx += stride) {
-    const int32_t lane = static_cast<int32_t>(idx & 31u);
-    const size_t outer = idx >> 5;
-    const int32_t g = static_cast<int32_t>(outer % groups16);
-    const size_t rem = outer / groups16;
-    const int32_t nt = static_cast<int32_t>(rem % n_tiles);
-    const int32_t e = static_cast<int32_t>(rem / n_tiles);
-    const int32_t col = nt * 32 + qpn2_col_from_lane(lane);
-    const size_t src_row = static_cast<size_t>(e) * n_rows + col;
-    const uint2 raw8 =
-        load_u2_unaligned(raw_codes + (src_row * groups16 + g) * 8u);
-    dst_codes[idx] = make_uint2(pack_qpn2_word(raw8.x), pack_qpn2_word(raw8.y));
-    dst_scales[idx] = raw_scales[src_row * groups16 + g];
-  }
-}
-
-__global__ __launch_bounds__(256, 4) void moe_mxfp4_prepack_expert_sm75_kernel(
-    const uint8_t* __restrict__ raw_codes,
-    const uint8_t* __restrict__ raw_scales, uint2* __restrict__ dst_codes,
-    uint8_t* __restrict__ dst_scales, int32_t n_rows, int32_t k_cols) {
-  const int32_t groups16 = k_cols >> 4;
-  const int32_t groups32 = k_cols >> 5;
-  const int32_t n_tiles = n_rows >> 5;
-  const size_t total_c = static_cast<size_t>(n_tiles) * groups16 * 32u;
-  const size_t stride = static_cast<size_t>(gridDim.x) * blockDim.x;
-  for (size_t idx = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
-       idx < total_c; idx += stride) {
-    const int32_t lane = static_cast<int32_t>(idx & 31u);
-    const size_t outer = idx >> 5;
-    const int32_t g16 = static_cast<int32_t>(outer % groups16);
-    const int32_t nt = static_cast<int32_t>(outer / groups16);
-    const int32_t col = nt * 32 + qpn2_col_from_lane(lane);
-    const uint2 raw8 = load_u2_unaligned(
-        raw_codes + (static_cast<size_t>(col) * groups16 + g16) * 8u);
-    dst_codes[idx] = make_uint2(pack_qpn2_word(raw8.x), pack_qpn2_word(raw8.y));
-    if ((g16 & 1) == 0) {
-      const int32_t g32 = g16 >> 1;
-      dst_scales[(static_cast<size_t>(nt) * groups32 + g32) * 32u + lane] =
-          raw_scales[static_cast<size_t>(col) * groups32 + g32];
-    }
-  }
-}
-
-__global__ __launch_bounds__(256, 4) void fill_ones_f32_sm75_kernel(
-    float* dst, int32_t count) {
-  const int32_t i =
-      static_cast<int32_t>(blockIdx.x) * blockDim.x + threadIdx.x;
-  if (i < count) dst[i] = 1.0f;
-}
+#include "kernels/moe/moe_fp4_prepack_sm75.cuh"
 
 // ============================================================================
 // 2. Unified QPN2 MoE W13 / W2 Kernels (MXFP4 & NVFP4, 616 GB/s GDDR6 __ldcs)
 // ============================================================================
 
-template <bool IS_MXFP4, bool IS_RAW>
+// S6: NVFP4 QPN2 scales as six-bit planes (scale_format 1).
+template <bool IS_MXFP4, bool IS_RAW, bool S6 = false, bool kAhead = false>
 __global__ __launch_bounds__(128, 4) void moe_fp4_w13_direct_sm75_kernel(
     const half* __restrict__ hidden_states, const void* __restrict__ w13_codes,
     const uint8_t* __restrict__ w13_scales,
@@ -240,6 +185,8 @@ __global__ __launch_bounds__(128, 4) void moe_fp4_w13_direct_sm75_kernel(
     const int32_t* __restrict__ expert_ids, half* __restrict__ inter_slots,
     int32_t num_tokens, int32_t top_k, int32_t hidden_size, int32_t inter_size,
     float swiglu_limit, OnecatMoeActivation act) {
+  static_assert(!S6 || (!IS_MXFP4 && !IS_RAW));
+  static_assert(!kAhead || S6);
   constexpr int kWarps = 4;
   __shared__ float s_g[kWarps][32];
   __shared__ float s_u[kWarps][32];
@@ -298,8 +245,38 @@ __global__ __launch_bounds__(128, 4) void moe_fp4_w13_direct_sm75_kernel(
     const size_t tu_s = static_cast<size_t>(tile + n_tiles_inter) *
                             (IS_MXFP4 ? g32_cnt : g16_cnt) * 32u +
                         lane;
+    [[maybe_unused]] S6ScaleSrc planes_g{}, planes_u{};
+    if constexpr (S6) {
+      const size_t gate_tile = static_cast<size_t>(e) * n_tiles_full + tile;
+      planes_g = S6ScaleSrc::open(w13_scales, gate_tile, g16_cnt, lane);
+      planes_u = S6ScaleSrc::open(w13_scales, gate_tile + n_tiles_inter,
+                                  g16_cnt, lane);
+    }
 
-    for (int32_t g = warp; col_ok && g < g16_cnt; g += kWarps) {
+    // Planes come in whole chunks: the same groups in the same order as below.
+    if constexpr (S6) {
+      S6GateUpChunks<kAhead> scales{planes_g, planes_u};
+      const int32_t chunks = g16_cnt / kS6ChunkGroups;
+      if (col_ok) scales.prime(chunks, warp);
+      for (int32_t c = 0; col_ok && c < chunks; ++c) {
+        uint32_t gate, up;
+        scales.template read<kWarps>(c, chunks, warp, gate, up);
+        // Unrolled, the loop takes so many registers that fewer blocks fit.
+#pragma unroll 1
+        for (int step = 0; step < kS6ChunkGroups / kWarps; ++step) {
+          const int32_t g = c * kS6ChunkGroups + warp + step * kWarps;
+          const uint2 qg = __ldcs(ec + tg_c + static_cast<size_t>(g) * 32u);
+          const uint2 qu = __ldcs(ec + tu_c + static_cast<size_t>(g) * 32u);
+          acc_g += dot16_qpn2_nvfp4(qg, static_cast<uint8_t>(gate),
+                                    a_row + g * 2);
+          acc_u +=
+              dot16_qpn2_nvfp4(qu, static_cast<uint8_t>(up), a_row + g * 2);
+          gate >>= kS6StepBits<kWarps>;
+          up >>= kS6StepBits<kWarps>;
+        }
+      }
+    }
+    for (int32_t g = warp; !S6 && col_ok && g < g16_cnt; g += kWarps) {
       const uint2 qg = __ldcs(ec + tg_c + static_cast<size_t>(g) * 32u);
       const uint2 qu = __ldcs(ec + tu_c + static_cast<size_t>(g) * 32u);
       if constexpr (IS_MXFP4) {
@@ -332,9 +309,10 @@ __global__ __launch_bounds__(128, 4) void moe_fp4_w13_direct_sm75_kernel(
   }
 }
 
-template <bool IS_MXFP4, bool IS_RAW, bool OUT_FP32, int kWarps = 4>
-__global__ __launch_bounds__(32 * kWarps, (kWarps <= 4) ? 4 : 3)
-void moe_fp4_w2_direct_sm75_kernel(
+template <bool IS_MXFP4, bool IS_RAW, bool OUT_FP32, int kWarps = 4,
+          bool S6 = false>
+__global__
+__launch_bounds__(32 * kWarps, (kWarps <= 4) ? 4 : 3) void moe_fp4_w2_direct_sm75_kernel(
     const half* __restrict__ inter_slots, const void* __restrict__ w2_codes,
     const uint8_t* __restrict__ w2_scales, const float* __restrict__ w2_gscales,
     float gscale_host, const int32_t* __restrict__ expert_ids,
@@ -344,6 +322,7 @@ void moe_fp4_w2_direct_sm75_kernel(
     const half* __restrict__ shared_gate_logits, void* __restrict__ output,
     int32_t num_tokens, int32_t top_k, int32_t hidden_size,
     int32_t inter_size) {
+  static_assert(!S6 || (!IS_MXFP4 && !IS_RAW));
   __shared__ float s_acc[kWarps][32];
 
   const int32_t tile = static_cast<int32_t>(blockIdx.x);
@@ -397,7 +376,22 @@ void moe_fp4_w2_direct_sm75_kernel(
           w2_scales + static_cast<size_t>(e) * exp_s_stride +
           static_cast<size_t>(tile) * (IS_MXFP4 ? g32_cnt : g16_cnt) * 32u +
           lane;
-      for (int32_t g = warp; col_ok && g < g16_cnt; g += kWarps) {
+      if constexpr (S6) {
+        const S6ScaleSrc planes = S6ScaleSrc::open(
+            w2_scales, static_cast<size_t>(e) * n_tiles + tile, g16_cnt, lane);
+        for (int32_t c = 0; col_ok && c < g16_cnt / kS6ChunkGroups; ++c) {
+          uint32_t scales = planes.warp_scales<kWarps>(c, warp);
+#pragma unroll 2
+          for (int step = 0; step < kS6ChunkGroups / kWarps; ++step) {
+            const int32_t g = c * kS6ChunkGroups + warp + step * kWarps;
+            const uint2 q = __ldcs(ec + static_cast<size_t>(g) * 32u);
+            acc +=
+                dot16_qpn2_nvfp4(q, static_cast<uint8_t>(scales), ir + g * 2);
+            scales >>= kS6StepBits<kWarps>;
+          }
+        }
+      }
+      for (int32_t g = warp; !S6 && col_ok && g < g16_cnt; g += kWarps) {
         const uint2 q = __ldcs(ec + static_cast<size_t>(g) * 32u);
         if constexpr (IS_MXFP4) {
           const float sc =
@@ -581,8 +575,9 @@ extern "C" OnecatStatus onecat_moe_nvfp4_qpn_prepack(
     onecat::detail::set_last_error("onecat_moe_nvfp4_qpn_prepack: invalid");
     return ONECAT_ERR_INVALID_ARG;
   }
-  if (!onecat::detail::nvfp4_scales_are_fp8(desc->scale_format,
-                                            "onecat_moe_nvfp4_qpn_prepack")) {
+  if (!nvfp4_scale_format_supported(desc->scale_format, true,
+                                    s6_k_cols_supported(desc->k_cols),
+                                    "onecat_moe_nvfp4_qpn_prepack")) {
     return ONECAT_ERR_INVALID_ARG;
   }
   onecat::detail::ScopedDevice dg(onecat::detail::unwrap_stream_device(stream));
@@ -593,14 +588,20 @@ extern "C" OnecatStatus onecat_moe_nvfp4_qpn_prepack(
                        (desc->n_rows >> 5) * (desc->k_cols >> 4) * 32u;
   const unsigned blocks =
       static_cast<unsigned>(std::min<size_t>((total + 255u) / 256u, 65535u));
-  moe_nvfp4_prepack_sm75_kernel<<<blocks, 256, 0,
-                                  onecat::detail::unwrap_stream(stream)>>>(
-      static_cast<const uint8_t*>(desc->raw_codes),
-      static_cast<const uint8_t*>(desc->raw_scales),
-      static_cast<uint2*>(desc->dst_qcodes),
-      static_cast<uint8_t*>(desc->dst_qscales), desc->num_experts, desc->n_rows,
-      desc->k_cols);
-  return check_kernel_launch("moe_nvfp4_prepack_sm75");
+  cudaStream_t cu_stream = onecat::detail::unwrap_stream(stream);
+  with_s6(desc->scale_format, [&](auto s6) {
+    moe_nvfp4_prepack_sm75_kernel<s6()><<<blocks, 256, 0, cu_stream>>>(
+        static_cast<const uint8_t*>(desc->raw_codes),
+        static_cast<const uint8_t*>(desc->raw_scales),
+        static_cast<uint2*>(desc->dst_qcodes),
+        static_cast<uint8_t*>(desc->dst_qscales), desc->num_experts,
+        desc->n_rows, desc->k_cols);
+  });
+  const OnecatStatus st = check_kernel_launch("moe_nvfp4_prepack_sm75");
+  if (st != ONECAT_OK || desc->scale_format != ONECAT_NVFP4_SCALES_S6_PLANES) {
+    return st;
+  }
+  return launch_nvfp4_prepack_s6_scales(*desc, cu_stream);
 }
 
 extern "C" OnecatStatus onecat_moe_mxfp4_qpn_prepack(
@@ -789,8 +790,11 @@ extern "C" OnecatStatus onecat_moe_nvfp4_grouped_forward(
       !desc->expert_weights || !desc->output || desc->num_tokens < 0 ||
       desc->top_k <= 0 || desc->hidden_size <= 0 ||
       desc->intermediate_size <= 0 ||
-      !onecat::detail::nvfp4_scales_are_fp8(desc->scale_format,
-                                            "onecat_moe_nvfp4_grouped_forward")) {
+      !nvfp4_scale_format_supported(
+          desc->scale_format, desc->layout == ONECAT_LAYOUT_NVFP4_QPN2,
+          s6_k_cols_supported(desc->hidden_size) &&
+              s6_k_cols_supported(desc->intermediate_size),
+          "onecat_moe_nvfp4_grouped_forward")) {
     return ONECAT_ERR_INVALID_ARG;
   }
   if (desc->num_tokens == 0) return ONECAT_OK;
@@ -823,6 +827,9 @@ extern "C" OnecatStatus onecat_moe_nvfp4_grouped_forward(
     const auto layout =
         group_decode::workspace_layout(dims, desc->num_experts);
     if (desc->workspace_bytes >= layout.bytes) {
+      if (!grouped_decode_reads_scales(desc->scale_format, desc->num_tokens)) {
+        return ONECAT_ERR_INVALID_ARG;
+      }
       return group_decode::grouped_forward(
           *desc, dims, layout,
           onecat::sm75::device_sm_count_cached(resolve_device(sess, stream)),
@@ -873,11 +880,25 @@ extern "C" OnecatStatus onecat_moe_nvfp4_grouped_forward(
           x_c, desc->w13_codes, static_cast<const uint8_t*>(desc->w13_scales),
           desc->w13_gscales, desc->w13_global_scale_host, ids_c, inter_buf, mc,
           K, H, I, desc->swiglu_limit, desc->activation);
+    } else if (desc->scale_format == ONECAT_NVFP4_SCALES_S6_PLANES &&
+               s6_reads_ahead(H, g13.x * g13.y,
+                              onecat::sm75::device_sm_count_cached(
+                                  resolve_device(sess, stream)))) {
+      moe_fp4_w13_direct_sm75_kernel<false, false, true, true>
+          <<<g13, 128, 0, cu_stream>>>(
+              x_c, desc->w13_codes,
+              static_cast<const uint8_t*>(desc->w13_scales), desc->w13_gscales,
+              desc->w13_global_scale_host, ids_c, inter_buf, mc, K, H, I,
+              desc->swiglu_limit, desc->activation);
     } else {
-      moe_fp4_w13_direct_sm75_kernel<false, false><<<g13, 128, 0, cu_stream>>>(
-          x_c, desc->w13_codes, static_cast<const uint8_t*>(desc->w13_scales),
-          desc->w13_gscales, desc->w13_global_scale_host, ids_c, inter_buf, mc,
-          K, H, I, desc->swiglu_limit, desc->activation);
+      with_s6(desc->scale_format, [&](auto s6) {
+        moe_fp4_w13_direct_sm75_kernel<false, false, s6()>
+            <<<g13, 128, 0, cu_stream>>>(
+                x_c, desc->w13_codes,
+                static_cast<const uint8_t*>(desc->w13_scales),
+                desc->w13_gscales, desc->w13_global_scale_host, ids_c,
+                inter_buf, mc, K, H, I, desc->swiglu_limit, desc->activation);
+      });
     }
     OnecatStatus st = check_kernel_launch("moe_nvfp4_grouped_w13_sm75");
     if (st != ONECAT_OK) return st;
@@ -898,19 +919,23 @@ extern "C" OnecatStatus onecat_moe_nvfp4_grouped_forward(
               desc->w2_global_scale_host, ids_c, wts_c, desc->per_expert_scale,
               sh_c, shg_c, out_c, mc, K, H, I);
     } else if (use_w8) {
-      moe_fp4_w2_direct_sm75_kernel<false, false, false, 8>
-          <<<g2, 256, 0, cu_stream>>>(
-              inter_buf, desc->w2_codes,
-              static_cast<const uint8_t*>(desc->w2_scales), desc->w2_gscales,
-              desc->w2_global_scale_host, ids_c, wts_c, desc->per_expert_scale,
-              sh_c, shg_c, out_c, mc, K, H, I);
+      with_s6(desc->scale_format, [&](auto s6) {
+        moe_fp4_w2_direct_sm75_kernel<false, false, false, 8, s6()>
+            <<<g2, 256, 0, cu_stream>>>(
+                inter_buf, desc->w2_codes,
+                static_cast<const uint8_t*>(desc->w2_scales), desc->w2_gscales,
+                desc->w2_global_scale_host, ids_c, wts_c,
+                desc->per_expert_scale, sh_c, shg_c, out_c, mc, K, H, I);
+      });
     } else {
-      moe_fp4_w2_direct_sm75_kernel<false, false, false, 4>
-          <<<g2, 128, 0, cu_stream>>>(
-              inter_buf, desc->w2_codes,
-              static_cast<const uint8_t*>(desc->w2_scales), desc->w2_gscales,
-              desc->w2_global_scale_host, ids_c, wts_c, desc->per_expert_scale,
-              sh_c, shg_c, out_c, mc, K, H, I);
+      with_s6(desc->scale_format, [&](auto s6) {
+        moe_fp4_w2_direct_sm75_kernel<false, false, false, 4, s6()>
+            <<<g2, 128, 0, cu_stream>>>(
+                inter_buf, desc->w2_codes,
+                static_cast<const uint8_t*>(desc->w2_scales), desc->w2_gscales,
+                desc->w2_global_scale_host, ids_c, wts_c,
+                desc->per_expert_scale, sh_c, shg_c, out_c, mc, K, H, I);
+      });
     }
     st = check_kernel_launch("moe_nvfp4_grouped_w2_sm75");
     if (st != ONECAT_OK) return st;
