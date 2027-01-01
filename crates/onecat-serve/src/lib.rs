@@ -531,7 +531,7 @@ async fn health_handler(State(state): State<ServeState>) -> Response {
     let plan = state.engine.plan();
     let plan_summary = format!(
         "TP{} {} {} kv={}({} blk) graphs={:?}",
-        plan.tp_size,
+        plan.tp_size(),
         plan.sm_version,
         plan.kernels.gemm,
         plan.kernels.kv_codec,

@@ -104,7 +104,7 @@ fn v100s() -> Vec<DeviceInfo> {
 
 fn engine_cfg(max_context: usize) -> EngineConfig {
     EngineConfig {
-        tp_size: 4,
+        stage_layout: crate::StageLayout::uniform(4, 1).unwrap(),
         max_context,
         max_concurrency: 1,
         mtp_steps: 5,

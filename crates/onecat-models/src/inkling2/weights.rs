@@ -34,7 +34,7 @@ pub(super) fn resolve_weights(
         bail!("num_hidden_layers must be > 0 for Inkling2Rank");
     }
     let meta = Inkling2Meta::resolve(arena, model_cfg, stream)?;
-    let tp_size = plan.tp_size;
+    let tp_size = plan.tp_size();
     let vocab_size = model_cfg.vocab_size as i32;
     let hidden_size = model_cfg.hidden_size as i32;
     let local_q_heads = (model_cfg.num_attention_heads / tp_size) as i32;

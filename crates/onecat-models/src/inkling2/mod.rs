@@ -155,7 +155,7 @@ impl Inkling2Rank {
         plan: &SM70ExecutionPlan,
         rank: usize,
     ) -> Result<Self> {
-        let tp_size = plan.tp_size;
+        let tp_size = plan.tp_size();
         let hidden_size = model_cfg.hidden_size as i32;
         let vocab_size = model_cfg.vocab_size as i32;
         let local_q_heads = (model_cfg.num_attention_heads / tp_size) as i32;

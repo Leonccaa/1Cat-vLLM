@@ -40,7 +40,7 @@ impl GlmLoopRank {
     ) -> Result<Self> {
         let stream = sess.compute_stream();
         let glm_cfg = model_cfg.glm_loop.clone();
-        let tp_size = plan.tp_size.max(1);
+        let tp_size = plan.tp_size().max(1);
         let dcp_size = plan.dcp_size.max(1);
         let dcp_rank = plan.dcp_rank(rank);
         let (

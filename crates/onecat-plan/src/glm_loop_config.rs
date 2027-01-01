@@ -156,7 +156,7 @@ impl GlmLoopConfig {
         cfg: &crate::EngineConfig,
         has_dflash2: bool,
     ) -> u64 {
-        let (tp_size, pp_size) = (cfg.tp_size, cfg.pp_size);
+        let (tp_size, pp_size) = (cfg.tp_size(), cfg.pp_size());
         let tp = tp_size.max(1) as u64;
         let pp = pp_size.max(1);
         let h = m.hidden_size as u64;
@@ -224,14 +224,14 @@ impl GlmLoopConfig {
         max_tokens: u64,
         mtp_steps: usize,
     ) -> u64 {
-        let tp = cfg.tp_size.max(1) as u64;
+        let tp = cfg.tp_size().max(1) as u64;
         let dcp = dcp_size.max(1) as u64;
         let h = m.hidden_size as u64;
-        let local_q = (m.num_attention_heads / cfg.tp_size.max(1)).max(1) as u64;
+        let local_q = (m.num_attention_heads / cfg.tp_size().max(1)).max(1) as u64;
         let kv_dim = (self.kv_lora_rank + self.qk_rope_head_dim) as u64;
         let q_b_dim = (self.qk_nope_head_dim + self.qk_rope_head_dim).max(self.v_head_dim) as u64;
-        let dense_inter = (m.intermediate_size / cfg.tp_size.max(1)) as u64;
-        let shared_inter = (m.moe_intermediate_size / cfg.tp_size.max(1)) as u64;
+        let dense_inter = (m.intermediate_size / cfg.tp_size().max(1)) as u64;
+        let shared_inter = (m.moe_intermediate_size / cfg.tp_size().max(1)) as u64;
 
         let dcp_chunk = max_tokens.min(512);
         let peer_slice = (dcp_chunk * local_q * (self.kv_lora_rank as u64) * 2)
@@ -270,7 +270,7 @@ impl GlmLoopConfig {
             + idx_chunk * (self.index_topk as u64) * 8 * (1 + if dcp > 1 { dcp } else { 0 });
 
         let workspace = 160 * 1024 * 1024;
-        let pp_ring = if cfg.pp_size > 1 {
+        let pp_ring = if cfg.pp_size() > 1 {
             max_tokens.min(4096) * h * 2 * 2
         } else {
             0
@@ -416,8 +416,7 @@ mod tests {
         let s0_dir = write_stage_pack("s0", (28.56 * 1024.0 * 1024.0 * 1024.0) as u64, false);
         let cfg_s0 = EngineConfig {
             pack_dir: s0_dir.clone(),
-            tp_size: 4,
-            pp_size: 4,
+            stage_layout: crate::StageLayout::uniform(4, 4).unwrap(),
             max_context: 131_072,
             max_concurrency: 16,
             prefill_chunk: 4096,

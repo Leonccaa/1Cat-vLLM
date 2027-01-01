@@ -104,7 +104,7 @@ fn tier_selection_and_budgets() {
 #[test]
 fn qwen4_tp4_reserves_64_main_sms_for_hc_1hop_residency() {
     let cfg = EngineConfig {
-        tp_size: 4,
+        stage_layout: crate::StageLayout::uniform(4, 1).unwrap(),
         max_concurrency: 16,
         ..EngineConfig::default()
     };
@@ -223,7 +223,7 @@ fn qwen35_dense_tp1_tp2_scales_lane_scratch_reserve() {
     }))
     .expect("qwen35 27b config");
     let cfg_tp4 = EngineConfig {
-        tp_size: 4,
+        stage_layout: crate::StageLayout::uniform(4, 1).unwrap(),
         max_concurrency: 16,
         ..EngineConfig::default()
     };
@@ -245,7 +245,7 @@ fn qwen35_dense_tp1_tp2_scales_lane_scratch_reserve() {
     assert!(plan_32gb.estimated_vram_reserve_bytes > 600 * 1024 * 1024);
 
     let cfg_tp2 = EngineConfig {
-        tp_size: 2,
+        stage_layout: crate::StageLayout::uniform(2, 1).unwrap(),
         max_concurrency: 8,
         ..EngineConfig::default()
     };
@@ -258,7 +258,7 @@ fn qwen35_dense_tp1_tp2_scales_lane_scratch_reserve() {
         plan_tp2.estimated_vram_reserve_bytes / (1024 * 1024)
     );
     let cfg_tp1 = EngineConfig {
-        tp_size: 1,
+        stage_layout: crate::StageLayout::uniform(1, 1).unwrap(),
         max_concurrency: 8,
         ..EngineConfig::default()
     };
@@ -279,7 +279,7 @@ fn qwen35_dense_tp1_tp2_scales_lane_scratch_reserve() {
 #[test]
 fn flash_next_48l_32gb_v100_prefills_on_the_main_stream() {
     let cfg = EngineConfig {
-        tp_size: 4,
+        stage_layout: crate::StageLayout::uniform(4, 1).unwrap(),
         max_concurrency: 16,
         ..EngineConfig::default()
     };

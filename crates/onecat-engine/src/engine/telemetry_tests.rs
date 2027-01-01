@@ -71,7 +71,7 @@ fn mock_qwen4_plan_16gb() -> SM70ExecutionPlan {
     let model = ModelConfig::from_model_dir(&tmp).unwrap();
     let _ = fs::remove_dir_all(&tmp);
     let cfg = EngineConfig {
-        tp_size: 4,
+        stage_layout: onecat_plan::StageLayout::uniform(4, 1).unwrap(),
         max_concurrency: 16,
         max_context: 131_328,
         ..EngineConfig::default()

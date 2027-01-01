@@ -259,7 +259,7 @@ pub(super) fn alloc_kv_and_gdn_caches(
     let df_ring = df_meta_early
         .and_then(|m| {
             if plan.prefill_lane.enabled
-                || plan.pp_size != 1
+                || plan.pp_size() != 1
                 || !has_qsa_indexer
                 || num_gdn_layers == 0
             {

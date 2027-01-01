@@ -314,23 +314,21 @@ impl AccelerationRegistry {
         let arch = first.map_or("SM70", ArchBackend::upper_arch_name);
         let is_sm70_hcx = is_native && first == Some(ArchBackend::Sm70);
 
-        let nvlink_full_mesh = config.tp_size <= 1
-            || (selected_hw.len() >= config.tp_size
-                && crate::plan::has_nvlink_p2p_topology(&selected_hw, &selected_ids));
+        let nvlink_full_mesh = config.tp_size() <= 1 || config.nvlink_full_mesh(hw_infos);
 
-        let vocab_sharded = config.tp_size > 1
+        let vocab_sharded = config.tp_size() > 1
             && !model_cfg.tie_word_embeddings
             && model_cfg.vocab_size > 0
-            && model_cfg.vocab_size.is_multiple_of(config.tp_size);
-        let vocab_owned = vocab_sharded || (config.tp_size == 1 && model_cfg.vocab_size > 0);
+            && model_cfg.vocab_size.is_multiple_of(config.tp_size());
+        let vocab_owned = vocab_sharded || (config.tp_size() == 1 && model_cfg.vocab_size > 0);
         let ctx = AccelContext {
             is_native,
             is_sm70_hcx,
             arch,
             nvlink_full_mesh,
-            is_tp4_nvlink: is_native && matches!(config.tp_size, 4 | 8) && nvlink_full_mesh,
+            is_tp4_nvlink: is_native && matches!(config.tp_size(), 4 | 8) && nvlink_full_mesh,
             is_tp2_or_4_nvlink: is_native
-                && (config.tp_size == 2 || config.tp_size == 4)
+                && (config.tp_size() == 2 || config.tp_size() == 4)
                 && nvlink_full_mesh,
             is_llama_qwen: model_cfg.family == ModelFamily::Qwen35Dense
                 && model_cfg.num_gdn_layers() == 0,
@@ -380,7 +378,7 @@ fn resolve_gemm(
     let a = ctx.arch;
     match model_cfg.quant_scheme {
         QuantScheme::Nvfp4 if config.repack_qpn2_on_load => {
-            let tp = config.tp_size;
+            let tp = config.tp_size();
             let reason = if ctx.is_tp2_or_4_nvlink {
                 format!("{a} NVFP4 QPN2 decode + TP{tp} DirectPush epilogue + cuBLASLt prefill")
             } else {
@@ -551,7 +549,7 @@ fn resolve_lm_head(
                     format!("lossless W8A8 __dp4a bounded Target Verify + {draft_desc}"),
                 )
             } else if ctx.vocab_owned && spec_active && model_cfg.hidden_size.is_multiple_of(16) {
-                let target_desc = if config.tp_size == 1 {
+                let target_desc = if config.tp_size() == 1 {
                     "exact FP16 full-vocab target verify"
                 } else {
                     "exact FP16 vocab-sharded target verify"
@@ -565,7 +563,7 @@ fn resolve_lm_head(
             } else if ctx.vocab_sharded {
                 AccelDecision::active(
                     LmHeadAccelPolicy::Fp16Sharded,
-                    format!("vocab-sharded FP16 LM head across TP{}", config.tp_size),
+                    format!("vocab-sharded FP16 LM head across TP{}", config.tp_size()),
                 )
             } else {
                 AccelDecision::fallback(
@@ -607,17 +605,17 @@ fn resolve_lm_head(
                         format!("full-vocab QPN4/QPN8 {draft_label} draft"),
                     )
                 };
-                let reason = if config.tp_size == 1 {
+                let reason = if config.tp_size() == 1 {
                     format!("{draft_desc} + lossless QPN4/QPN8-FP16-certify target head (TP1)")
                 } else {
                     format!(
                         "{draft_desc} (vocab-sharded TP{}) + lossless QPN8-FP16-certify target head",
-                        config.tp_size
+                        config.tp_size()
                     )
                 };
                 AccelDecision::active(policy, reason)
             } else if ctx.vocab_owned {
-                let reason = if config.tp_size == 1 {
+                let reason = if config.tp_size() == 1 {
                     "single-GPU FP16 HMMA884 + QPN8-certify LM head"
                 } else {
                     "vocab-sharded FP16 HMMA884 + QPN8-certify LM head"
@@ -633,8 +631,8 @@ fn resolve_lm_head(
                     LmHeadAccelPolicy::Fp16Sharded,
                     format!(
                         "Stage-{} vocab-sharded FP16 HMMA884 (M<=32) LM head across TP{}",
-                        config.pp_size.saturating_sub(1),
-                        config.tp_size
+                        config.pp_size().saturating_sub(1),
+                        config.tp_size()
                     ),
                 )
             } else {
@@ -659,7 +657,7 @@ fn resolve_lm_head(
                     LmHeadAccelPolicy::Fp16Sharded,
                     format!(
                         "vocab-sharded FP16/linear LM head across TP{}",
-                        config.tp_size
+                        config.tp_size()
                     ),
                 )
             } else {
@@ -686,11 +684,11 @@ fn resolve_lm_head_top1(
             LmHeadTop1Policy::P2pLl1HopTop1x,
             format!(
                 "NVLink P2P top1x argmax across TP{} vocab-sharded ranks",
-                config.tp_size
+                config.tp_size()
             ),
         )
-    } else if ctx.vocab_sharded || config.tp_size == 1 {
-        let tp = config.tp_size;
+    } else if ctx.vocab_sharded || config.tp_size() == 1 {
+        let tp = config.tp_size();
         let reason = if tp == 1 {
             "single-GPU device argmax over local logits".to_string()
         } else if ctx.is_native && matches!(tp, 2 | 4) {
@@ -712,12 +710,12 @@ fn resolve_comm(
     model_cfg: &ModelConfig,
     ctx: &AccelContext,
 ) -> AccelDecision<CommAccelPolicy> {
-    let (a, tp) = (ctx.arch, config.tp_size);
-    if config.tp_size == 1 {
-        let reason = if config.pp_size > 1 {
+    let (a, tp) = (ctx.arch, config.tp_size());
+    if config.tp_size() == 1 {
+        let reason = if config.pp_size() > 1 {
             format!(
                 "tp_size=1 intra-stage noop (PP={} inter-stage IB NCCL)",
-                config.pp_size
+                config.pp_size()
             )
         } else {
             "tp_size=1 single-GPU noop".to_string()
@@ -761,8 +759,8 @@ fn resolve_comm(
                 | ModelFamily::MuseGlimmer
         )
     {
-        let pp_note = if config.pp_size > 1 {
-            format!(" + PP{} IB NCCL stage boundary", config.pp_size)
+        let pp_note = if config.pp_size() > 1 {
+            format!(" + PP{} IB NCCL stage boundary", config.pp_size())
         } else {
             String::new()
         };

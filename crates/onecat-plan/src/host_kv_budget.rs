@@ -383,8 +383,8 @@ impl crate::SM70ExecutionPlan {
             self.enable_prefix_cache,
             self.kv_codec,
             self.block_size,
-            self.tp_size,
-            self.pp_size,
+            self.tp_size(),
+            self.pp_size(),
             self.dcp_size,
             self.accel.spec.policy,
             mtp_steps,
@@ -397,6 +397,7 @@ impl crate::SM70ExecutionPlan {
         self.host_kv = new_host_kv;
         // Keep the explicit state reservation in step with the clamped KV share.
         // A zero cap must not enable the automatic state pool.
+        let tp_size = self.tp_size();
         let state = &mut self.prefix_state;
         (
             state.l2_host_slots,
@@ -408,7 +409,7 @@ impl crate::SM70ExecutionPlan {
             model_cfg.family.supports_l2_hicache() && !self.host_kv.active_sparse_enabled(),
             self.enable_prefix_cache,
             state.host_bytes_per_slot,
-            self.tp_size,
+            tp_size,
             self.host_kv.private_state_bytes_per_rank(),
             false,
             0,

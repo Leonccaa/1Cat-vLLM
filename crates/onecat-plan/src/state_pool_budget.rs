@@ -355,8 +355,8 @@ pub fn estimate_prefix_state_slot_bytes(
     mtp_kv_layers: u64,
 ) -> (PrefixStateKind, u64, u64) {
     let kind = model_cfg.prefix_state_kind();
-    let tp = config.tp_size.max(1);
-    let pp = config.pp_size.max(1);
+    let tp = config.tp_size().max(1);
+    let pp = config.pp_size().max(1);
     match kind {
         PrefixStateKind::None => (PrefixStateKind::None, 0, 0),
         PrefixStateKind::Recurrent => match model_cfg.family {

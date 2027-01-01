@@ -47,7 +47,7 @@ pub(super) fn resolve_gemma4_weights(
     rank: usize,
     stream: OnecatStream,
 ) -> Result<ResolvedGemma4Weights> {
-    let tp_size = plan.tp_size;
+    let tp_size = plan.tp_size();
     let meta = load_gemma4_meta(arena, model_cfg, tp_size, stream)?;
     let schedule = build_gemma4_schedule(&meta, tp_size)?;
 

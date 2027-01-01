@@ -257,7 +257,7 @@ impl Mistral5Rank {
         plan: &SM70ExecutionPlan,
         rank: usize,
     ) -> Result<Self> {
-        let tp = plan.tp_size.max(1);
+        let tp = plan.tp_size().max(1);
         let blocks = validate_mistral5_config(model_cfg, tp, rank)?;
         let num_gdp_layers = blocks.iter().filter(|b| b.is_gdp).count();
         let num_dsa_layers = blocks.iter().filter(|b| !b.is_gdp).count();

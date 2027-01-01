@@ -151,9 +151,10 @@ impl VramBudget {
             ModelFamily::Qwen4Moe | ModelFamily::Mistral5 => {
                 let local_full_layers = model_cfg
                     .num_kv_layers()
-                    .div_ceil(config.pp_size.max(1))
+                    .div_ceil(config.pp_size().max(1))
                     .max(1) as u64;
-                let local_kv_heads = (model_cfg.num_key_value_heads / config.tp_size).max(1) as u64;
+                let local_kv_heads =
+                    (model_cfg.num_key_value_heads / config.tp_size()).max(1) as u64;
                 let blk = block_size as u64;
                 let kv_bpe_x2 = config.kv_codec.bytes_per_elem_x2() as u64;
                 let data_per_kv =
@@ -174,7 +175,8 @@ impl VramBudget {
                     .max(conservative)
             }
             ModelFamily::Gemma4 => {
-                let local_kv_heads = (model_cfg.num_key_value_heads / config.tp_size).max(1) as u64;
+                let local_kv_heads =
+                    (model_cfg.num_key_value_heads / config.tp_size()).max(1) as u64;
                 let blk = block_size as u64;
                 let kv_bpe_x2 = config.kv_codec.bytes_per_elem_x2() as u64;
                 let data_per_kv =
@@ -364,8 +366,8 @@ impl SM70ExecutionPlan {
             self.sm_version,
             self.min_observed_sm_clock_mhz,
             self.nvlink_full_mesh,
-            self.tp_size,
-            self.pp_size,
+            self.stage_layout.describe_widths(),
+            self.pp_size(),
             self.devices,
             k.gemm,
             k.attention,
@@ -508,7 +510,7 @@ mod tests {
 
         // 1. Auto context succeeds.
         let base_cfg = EngineConfig {
-            tp_size: 2,
+            stage_layout: crate::StageLayout::uniform(2, 1).unwrap(),
             max_context: 0,
             max_concurrency: 64,
             ..EngineConfig::default()
@@ -571,7 +573,7 @@ mod tests {
         let hw4 = full_mesh_v100s(4);
         let model = qwen4_moe_cfg();
         let base_cfg = EngineConfig {
-            tp_size: 4,
+            stage_layout: crate::StageLayout::uniform(4, 1).unwrap(),
             max_context: 0,
             max_concurrency: 64,
             ..EngineConfig::default()
@@ -633,8 +635,7 @@ mod tests {
         }))
         .unwrap();
         let cfg_1m = EngineConfig {
-            tp_size: 4,
-            pp_size: 4,
+            stage_layout: crate::StageLayout::uniform(4, 4).unwrap(),
             max_context: 1_048_576,
             max_concurrency: 32,
             strict_plan: true,

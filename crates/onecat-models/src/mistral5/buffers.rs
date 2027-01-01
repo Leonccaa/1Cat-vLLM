@@ -506,7 +506,7 @@ pub(super) fn alloc_mistral5_runtime(
     stream: OnecatStream,
 ) -> Result<Mistral5RuntimeAlloc> {
     let (tp_size, hidden, has_mtp, max_batch) = (
-        plan.tp_size.max(1),
+        plan.tp_size().max(1),
         model_cfg.hidden_size.max(1),
         weights.mtp.is_some(),
         resolve_max_batch(plan),

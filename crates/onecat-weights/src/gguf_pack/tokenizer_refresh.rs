@@ -9,6 +9,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use anyhow::{Context, Result, bail};
+use onecat_plan::StageLayout;
 use serde_json::{Map, Value, json};
 
 use crate::format::OnecwHeader;
@@ -137,7 +138,7 @@ fn validate_refresh_target(src: &GgufSource, token_count: usize, pack_dir: &Path
         .get("tp_size")
         .and_then(Value::as_u64)
         .and_then(|v| usize::try_from(v).ok())
-        .filter(|v| matches!(v, 1 | 2 | 4 | 8))
+        .filter(|&v| StageLayout::is_valid_width(v))
         .ok_or_else(|| {
             anyhow::anyhow!(
                 "refusing to refresh tokenizer in '{}': pack_meta.json has missing or invalid 'tp_size'",

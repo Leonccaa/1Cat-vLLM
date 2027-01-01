@@ -97,7 +97,7 @@ impl Gemma4Buffers {
         moe_inter_local: i32,
         stream: OnecatStream,
     ) -> Result<Self> {
-        let tp = plan.tp_size;
+        let tp = plan.tp_size();
         let hidden = meta.hidden_size;
         let local_q_heads = meta.num_attention_heads / tp;
         let sliding_kv_local = (meta.num_key_value_heads / tp).max(1);

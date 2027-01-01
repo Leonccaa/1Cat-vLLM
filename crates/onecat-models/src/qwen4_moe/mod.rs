@@ -198,7 +198,7 @@ impl Qwen4MoeRank {
         plan: &SM70ExecutionPlan,
         rank: usize,
     ) -> Result<Self> {
-        let tp_size = plan.tp_size;
+        let tp_size = plan.tp_size();
         let hidden_size = model_cfg.hidden_size as i32;
         let vocab_size = model_cfg.vocab_size as i32;
         let inter_local = (model_cfg.intermediate_size / tp_size).max(1) as i32;

@@ -43,7 +43,7 @@ pub(super) fn resolve_weights(
     plan: &SM70ExecutionPlan,
     rank: usize,
 ) -> Result<ResolvedWeights> {
-    let tp_size = plan.tp_size;
+    let tp_size = plan.tp_size();
     let vocab_size = model_cfg.vocab_size as i32;
     let hidden_size = model_cfg.hidden_size as i32;
 

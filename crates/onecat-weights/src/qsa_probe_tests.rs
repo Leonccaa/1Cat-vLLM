@@ -241,7 +241,7 @@ fn planned(cfg: &ModelConfig, pack: &Path, mode: QsaIndexMode) -> Result<(u64, H
         })
         .collect();
     let engine = EngineConfig {
-        tp_size: TP,
+        stage_layout: onecat_plan::StageLayout::uniform(TP, 1).unwrap(),
         pack_dir: pack.to_owned(),
         max_context: 1024,
         max_concurrency: 1,

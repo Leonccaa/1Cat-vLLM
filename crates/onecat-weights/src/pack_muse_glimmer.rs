@@ -11,6 +11,7 @@ use std::path::{Path, PathBuf};
 use std::time::Instant;
 
 use anyhow::{Context, Result, bail};
+use onecat_plan::StageLayout;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use tracing::info;
@@ -111,9 +112,7 @@ pub fn pack_muse_glimmer_to_onecw(
 ) -> Result<PackSummary> {
     let t0 = Instant::now();
     let tp = opts.tp_size;
-    if !matches!(tp, 1 | 2 | 4 | 8) {
-        bail!("Muse-Glimmer packer supports tp_size in {{1, 2, 4, 8}} (got {tp})");
-    }
+    StageLayout::check_width(tp)?;
     fs::create_dir_all(out_dir)
         .with_context(|| format!("failed creating '{}'", out_dir.display()))?;
 

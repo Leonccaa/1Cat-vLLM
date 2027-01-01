@@ -86,7 +86,7 @@ impl Gemma4Rank {
         plan: &SM70ExecutionPlan,
         rank: usize,
     ) -> Result<Self> {
-        let tp_size = plan.tp_size;
+        let tp_size = plan.tp_size();
         let stream = sess.compute_stream();
 
         // 1. Resolve metadata + bind all Gemma 4 weights (dense / MoE / PLE / YOCO / MTP).

@@ -154,7 +154,7 @@ fn draft_prompt_pass_turns_by_the_positions_behind_a_picture() {
     let cfg = EngineConfig {
         model_path: pack.clone(),
         pack_dir: pack.clone(),
-        tp_size: 2,
+        stage_layout: onecat_plan::StageLayout::uniform(2, 1).unwrap(),
         max_context: 16384,
         max_concurrency: 4,
         prefill_chunk: TOKENS as usize,

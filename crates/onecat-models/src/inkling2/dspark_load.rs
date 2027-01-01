@@ -228,7 +228,7 @@ impl Inkling2DSparkState {
             return Ok(None);
         }
 
-        let tp_size = plan.tp_size;
+        let tp_size = plan.tp_size();
         let draft_block_size = (meta[1].round() as usize).max(2);
         let num_spec = draft_block_size - 1;
         let num_draft_layers = (meta[2].round() as usize).max(1);

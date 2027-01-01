@@ -206,7 +206,7 @@ impl PrefillLanePlan {
             first_gpu.sm_major,
             first_gpu.sm_minor,
             post_weights_free_vram_bytes,
-            config.tp_size,
+            config.tp_size(),
             nvlink_full_mesh,
             config.max_concurrency,
             true,
@@ -232,7 +232,7 @@ impl PrefillLanePlan {
         };
         plan.chunk_full = target_chunk_full.min(chunk_cap);
         plan.chunk_restricted = plan.chunk_restricted.min(plan.chunk_full);
-        if config.pp_size > 1 {
+        if config.pp_size() > 1 {
             plan.disable("PP > 1 pipeline parallelism disables Same-GPU Mini-PD");
         } else if !matches!(
             model_cfg.family,
@@ -258,7 +258,7 @@ impl PrefillLanePlan {
             // second `Qwen35Scratch` on the Prefill Lane whose `d_workspace` + activations exceed
             // the 256 MiB baseline (`~550 MiB` at TP=2, `~980 MiB` at TP=1). Reserve the real
             // lane scratch footprint so KV budgeting never over-allocates and OOMs.
-            let tp = config.tp_size.max(1);
+            let tp = config.tp_size().max(1);
             let h = model_cfg.hidden_size;
             let inter_local = model_cfg.intermediate_size / tp;
             let max_t = plan.chunk_full.max(1);
@@ -288,7 +288,7 @@ impl PrefillLanePlan {
                 ));
             }
         } else if plan.enabled && model_cfg.family == ModelFamily::Qwen4Moe {
-            let tp = config.tp_size.max(1);
+            let tp = config.tp_size().max(1);
             plan.estimated_vram_reserve_bytes =
                 estimate_qwen4_lane_reserve_bytes(config, model_cfg, plan.chunk_full);
             let min_required = (plan.estimated_vram_reserve_bytes as u64)
@@ -297,7 +297,7 @@ impl PrefillLanePlan {
                 plan.disable(format!(
                     "free VRAM ({post_weights_free_vram_bytes} B) below Qwen4 TP={tp} lane min ({min_required} B)"
                 ));
-            } else if config.tp_size == 4 && matches!(model_cfg.hidden_size, 2048 | 2560) {
+            } else if config.tp_size() == 4 && matches!(model_cfg.hidden_size, 2048 | 2560) {
                 // Qwen4/Flash-Next TP4 1-hop HyperConnection kernels launch 64 CTAs at 1 CTA/SM
                 // (H=2048) or 80 CTAs at 2 CTAs/SM (H=2560 -> needs >=40 SMs) with an intra-grid
                 // barrier, and QSA CoopMerge caps at 128 CTAs at 2 CTAs/SM.
@@ -337,7 +337,7 @@ impl PrefillLanePlan {
                 }
             }
         } else if plan.enabled && model_cfg.family == ModelFamily::Mistral5 {
-            let tp = config.tp_size.max(1);
+            let tp = config.tp_size().max(1);
             plan.estimated_vram_reserve_bytes =
                 crate::mistral5_config::estimate_mistral5_lane_reserve_bytes(
                     config,
@@ -410,7 +410,7 @@ fn estimate_qwen4_lane_reserve_bytes(
     model_cfg: &ModelConfig,
     max_chunk_tokens: usize,
 ) -> usize {
-    let tp = config.tp_size.max(1);
+    let tp = config.tp_size().max(1);
     let max_t = max_chunk_tokens.max(1).next_multiple_of(4);
     let h = model_cfg.hidden_size;
     let top_k = model_cfg.num_experts_per_tok.max(1);

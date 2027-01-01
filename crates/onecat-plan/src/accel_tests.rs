@@ -40,7 +40,7 @@ fn full_mesh_v100s(n: usize) -> Vec<DeviceInfo> {
 fn resolves_qwen35_nvfp4_tp4_full_acceleration() {
     let hw4 = full_mesh_v100s(4);
     let cfg = EngineConfig {
-        tp_size: 4,
+        stage_layout: crate::StageLayout::uniform(4, 1).unwrap(),
         mtp_steps: 4,
         ..EngineConfig::default()
     };
@@ -99,7 +99,7 @@ fn resolves_qwen35_nvfp4_tp4_full_acceleration() {
 fn resolves_qwen4_moe_fp8_tp4_acceleration() {
     let hw4 = full_mesh_v100s(4);
     let cfg = EngineConfig {
-        tp_size: 4,
+        stage_layout: crate::StageLayout::uniform(4, 1).unwrap(),
         mtp_steps: 7,
         ..EngineConfig::default()
     };
@@ -162,8 +162,7 @@ fn resolves_qwen4_moe_fp8_tp4_acceleration() {
 fn resolves_deepseek_v41_mxfp4_pp4_tp4_acceleration() {
     let hw4 = full_mesh_v100s(4);
     let cfg = EngineConfig {
-        tp_size: 4,
-        pp_size: 4,
+        stage_layout: crate::StageLayout::uniform(4, 4).unwrap(),
         mtp_steps: 5,
         ..EngineConfig::default()
     };
@@ -221,7 +220,7 @@ fn resolves_llama_qwen_wna16_gguf_and_inkling2_with_fallbacks() {
     }))
     .unwrap();
     let cfg_tp1 = EngineConfig {
-        tp_size: 1,
+        stage_layout: crate::StageLayout::uniform(1, 1).unwrap(),
         mtp_steps: 4,
         ..EngineConfig::default()
     };
@@ -251,7 +250,7 @@ fn resolves_llama_qwen_wna16_gguf_and_inkling2_with_fallbacks() {
     }))
     .unwrap();
     let cfg_no_spec = EngineConfig {
-        tp_size: 4,
+        stage_layout: crate::StageLayout::uniform(4, 1).unwrap(),
         mtp_steps: 0,
         ..EngineConfig::default()
     };
@@ -286,7 +285,7 @@ fn resolves_llama_qwen_wna16_gguf_and_inkling2_with_fallbacks() {
     // Missing NVLink mesh on SM70 resolves cleanly to PcieLl with explicit reason.
     let no_nvl = vec![make_v100(0, 0), make_v100(1, 0)];
     let cfg_tp2 = EngineConfig {
-        tp_size: 2,
+        stage_layout: crate::StageLayout::uniform(2, 1).unwrap(),
         strict_plan: false,
         ..EngineConfig::default()
     };
@@ -402,7 +401,7 @@ fn rsi_0054_native_mtp_only_40l_and_48l_flash_next_never_mislabel_dflash2_or_l39
     let cfg40 = EngineConfig {
         model_path: pack40.0.clone(),
         pack_dir: pack40.0.clone(),
-        tp_size: 4,
+        stage_layout: crate::StageLayout::uniform(4, 1).unwrap(),
         mtp_steps: 4,
         spec_dynamic: false,
         ..EngineConfig::default()
@@ -438,7 +437,7 @@ fn rsi_0054_native_mtp_only_40l_and_48l_flash_next_never_mislabel_dflash2_or_l39
     let mut cfg48 = EngineConfig {
         model_path: pack48.0.clone(),
         pack_dir: pack48.0.clone(),
-        tp_size: 4,
+        stage_layout: crate::StageLayout::uniform(4, 1).unwrap(),
         mtp_steps: 5,
         spec_dynamic: false,
         ..EngineConfig::default()
@@ -491,7 +490,7 @@ fn rsi_0054_dflash2_only_and_both_present_prefer_dflash2_with_exact_layer_range(
     let cfg_df = EngineConfig {
         model_path: pack_df.0.clone(),
         pack_dir: pack_df.0.clone(),
-        tp_size: 4,
+        stage_layout: crate::StageLayout::uniform(4, 1).unwrap(),
         mtp_steps: 7,
         spec_dynamic: false,
         ..EngineConfig::default()
@@ -519,7 +518,7 @@ fn rsi_0054_dflash2_only_and_both_present_prefer_dflash2_with_exact_layer_range(
     let cfg_both = EngineConfig {
         model_path: pack_both.0.clone(),
         pack_dir: pack_both.0.clone(),
-        tp_size: 4,
+        stage_layout: crate::StageLayout::uniform(4, 1).unwrap(),
         mtp_steps: 7,
         spec_dynamic: true,
         ..EngineConfig::default()
@@ -562,7 +561,7 @@ fn rsi_0054_dflash2_only_and_both_present_prefer_dflash2_with_exact_layer_range(
     }))
     .unwrap();
     let cfg35 = EngineConfig {
-        tp_size: 4,
+        stage_layout: crate::StageLayout::uniform(4, 1).unwrap(),
         mtp_steps: 4,
         ..EngineConfig::default()
     };
@@ -587,7 +586,7 @@ fn rsi_0054_no_drafter_and_disabled_spec_hide_speculative_and_dynamic_flags() {
     let cfg_none = EngineConfig {
         model_path: pack_none.0.clone(),
         pack_dir: pack_none.0.clone(),
-        tp_size: 4,
+        stage_layout: crate::StageLayout::uniform(4, 1).unwrap(),
         mtp_steps: 4,
         spec_dynamic: true,
         ..EngineConfig::default()
@@ -614,7 +613,7 @@ fn rsi_0054_no_drafter_and_disabled_spec_hide_speculative_and_dynamic_flags() {
     let cfg_off = EngineConfig {
         model_path: pack_mtp.0.clone(),
         pack_dir: pack_mtp.0.clone(),
-        tp_size: 4,
+        stage_layout: crate::StageLayout::uniform(4, 1).unwrap(),
         mtp_steps: 0,
         spec_dynamic: true,
         ..EngineConfig::default()
@@ -667,7 +666,7 @@ fn rsi_0054_no_drafter_and_disabled_spec_hide_speculative_and_dynamic_flags() {
     }))
     .unwrap();
     let cfg_q35 = EngineConfig {
-        tp_size: 4,
+        stage_layout: crate::StageLayout::uniform(4, 1).unwrap(),
         mtp_steps: 4,
         spec_dynamic: true,
         ..EngineConfig::default()
@@ -710,7 +709,7 @@ fn rsi0075_flash_next_nvfp4_moe_discloses_active_path_and_preserves_fallbacks() 
 
     // 1. TP4 NVLink SM70 -> SkinnyNvfp4Qpn2Hcx active; [6] MoE and [A2] MoE never contradict.
     let cfg_tp4 = EngineConfig {
-        tp_size: 4,
+        stage_layout: crate::StageLayout::uniform(4, 1).unwrap(),
         ..EngineConfig::default()
     };
     let plan_tp4 = SM70ExecutionPlan::resolve(&cfg_tp4, &hw4, &flash_next_nvfp4).unwrap();
@@ -731,7 +730,7 @@ fn rsi0075_flash_next_nvfp4_moe_discloses_active_path_and_preserves_fallbacks() 
 
     // 2. TP2 SM70 NVFP4 MoE -> FusedNvfp4 active (HCX requires TP4 NVLink Qwen4).
     let cfg_tp2 = EngineConfig {
-        tp_size: 2,
+        stage_layout: crate::StageLayout::uniform(2, 1).unwrap(),
         ..EngineConfig::default()
     };
     let p_tp2 = AccelerationRegistry::resolve(&cfg_tp2, &hw2, &flash_next_nvfp4);

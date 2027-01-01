@@ -9,6 +9,7 @@ use std::path::{Path, PathBuf};
 use std::time::Instant;
 
 use anyhow::{Context, Result, bail};
+use onecat_plan::StageLayout;
 use serde_json::{Value, json};
 use tracing::info;
 
@@ -420,9 +421,7 @@ pub fn pack_deepseek_v41_stage(
         .and_then(Value::as_u64)
         .unwrap_or(384) as usize;
     let tp = opts.tp_size;
-    if !matches!(tp, 1 | 2 | 4 | 8) {
-        bail!("DeepSeek-V4.1 packer requires tp_size in {{1, 2, 4, 8}} (got {tp})");
-    }
+    StageLayout::check_width(tp)?;
     if let Some(heads) = text.get("num_attention_heads").and_then(Value::as_u64)
         && !(heads as usize).is_multiple_of(tp)
     {

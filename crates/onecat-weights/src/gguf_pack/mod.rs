@@ -9,6 +9,7 @@ use std::path::Path;
 use std::time::Instant;
 
 use anyhow::{Context, Result, bail};
+use onecat_plan::StageLayout;
 use serde_json::json;
 use tracing::info;
 
@@ -142,9 +143,7 @@ pub fn pack_gguf_to_onecw_with_sidecars(
 ) -> Result<PackSummary> {
     let t0 = Instant::now();
     let dflash2_dir = sidecars.dflash2_dir;
-    if !matches!(tp_size, 1 | 2 | 4 | 8) {
-        bail!("tp_size must be 1, 2, 4, or 8 (got {tp_size})");
-    }
+    StageLayout::check_width(tp_size)?;
     if pp_size != 1 {
         bail!("pure-Rust GGUF auto-packer currently supports pp_size=1 (got {pp_size})");
     }

@@ -96,13 +96,13 @@ impl OnecwPackProbe {
         if self.arena_bytes == 0 {
             return false;
         }
-        if self.tp_size > 0 && self.tp_size != config.tp_size {
+        if self.tp_size > 0 && self.tp_size != config.tp_size() {
             return false;
         }
-        if config.pp_size <= 1 {
+        if config.pp_size() <= 1 {
             self.pp_size <= 1
         } else {
-            self.pp_size == config.pp_size && self.pp_stage < config.pp_size
+            self.pp_size == config.pp_size() && self.pp_stage < config.pp_size()
         }
     }
 
@@ -111,8 +111,8 @@ impl OnecwPackProbe {
     /// final stage when no drafter is already packed in `rank0.1cw`.
     #[inline]
     pub(crate) fn needs_pp_external_mtp(&self, config: &EngineConfig, mtp_steps: usize) -> bool {
-        config.pp_size > 1
-            && self.pp_stage + 1 == config.pp_size
+        config.pp_size() > 1
+            && self.pp_stage + 1 == config.pp_size()
             && mtp_steps > 0
             && !self.drafters.has_mtp
             && !self.drafters.has_dflash2
@@ -755,8 +755,7 @@ mod tests {
     #[test]
     fn pp_stage_probe_matches_tp_and_avoids_dspark_double_count() {
         let cfg_pp4 = EngineConfig {
-            tp_size: 4,
-            pp_size: 4,
+            stage_layout: crate::StageLayout::uniform(4, 4).unwrap(),
             ..EngineConfig::default()
         };
         let mut p = OnecwPackProbe {

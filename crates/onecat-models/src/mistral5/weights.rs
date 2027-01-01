@@ -600,7 +600,7 @@ pub(super) fn load_mistral5_weights(
     rank: usize,
     stream: OnecatStream,
 ) -> Result<Mistral5Weights> {
-    let tp_size = plan.tp_size.max(1);
+    let tp_size = plan.tp_size().max(1);
     let (vocab_size, hidden_size) = (model_cfg.vocab_size as i32, model_cfg.hidden_size as i32);
     let wide_streams = model_cfg.wide_residual_streams.max(1);
 

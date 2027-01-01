@@ -75,7 +75,8 @@ pub fn format_pack_mismatch_error(
     }
 }
 
-/// Validates an existing `.1cw` pack directory for `onecat plan` (which has no `--pp-stage` flag).
+/// Validates an existing `.1cw` pack directory for `onecat plan` without `--pp-stage`: a pack of
+/// any stage is accepted.
 ///
 /// For `pp == 1`, strictly enforces `stage == 0`. For `pp > 1`, matches the pack's recorded
 /// `pp_stage` when `hdr.pp_size == pp` so planning a single PP stage directory succeeds while still

@@ -9,6 +9,7 @@ use std::path::{Path, PathBuf};
 use std::time::Instant;
 
 use anyhow::{Context, Result, bail};
+use onecat_plan::StageLayout;
 use serde_json::{Value, json};
 use tracing::info;
 
@@ -172,9 +173,7 @@ pub fn pack_mistral5_to_onecw(
 ) -> Result<PackSummary> {
     let t0 = Instant::now();
     let tp = opts.tp_size;
-    if !matches!(tp, 1 | 2 | 4 | 8) {
-        bail!("Mistral 5 packer supports tp_size in {{1, 2, 4, 8}} (got {tp})");
-    }
+    StageLayout::check_width(tp)?;
     if opts.dflash2_dir.is_some() {
         bail!(
             "Mistral 5 uses built-in MTP3 and does not yet support external --dflash2-dir drafts"

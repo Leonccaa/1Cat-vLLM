@@ -43,9 +43,10 @@ fn run_stage_verify6_and_dspark_bench(stage_name: &str, stage: usize, dspark: bo
     let cfg = EngineConfig {
         model_path: pack_path.clone(),
         pack_dir: pack_path.clone(),
-        tp_size: tp,
-        pp_size: header.pp_size as usize,
-        pp_stage: stage,
+        stage_layout: onecat_plan::StageLayout::uniform(tp, header.pp_size as usize)
+            .unwrap()
+            .at_stage(stage)
+            .unwrap(),
         max_context: 16384,
         max_concurrency: 16,
         prefill_chunk: 2048,

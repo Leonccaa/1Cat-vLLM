@@ -153,6 +153,8 @@ onecat serve \
   --pp-master <stage0_ip>:29500
 ```
 
+各 stage 的 GPU 数不同时，用 `--stage-tp` 按 stage 顺序列出 TP 宽度，代替 `--tp` / `--pp`（二者不可同时使用），例如 `--stage-tp 4,8`；`onecat pack` 与每个节点须使用同一列表。前提：模型在各宽度下的 DCP 大小必须一致（DeepSeek-V4.1 为 TP4 与 TP8 可混用，`1,2,2` 会被拒绝），且 PD 分离（`--pd-role`）仍要求各 stage 宽度相同。
+
 > 多机 InfiniBand 通信通过 `libnccl.so.2` 延迟动态加载（`dlopen`），仅多机 PP 部署需要在宿主机安装 NCCL 运行时。
 
 ---

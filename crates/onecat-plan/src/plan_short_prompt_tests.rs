@@ -58,7 +58,7 @@ fn qwen35_dense_cfg() -> ModelConfig {
 
 fn config() -> EngineConfig {
     EngineConfig {
-        tp_size: 2,
+        stage_layout: crate::StageLayout::uniform(2, 1).unwrap(),
         max_concurrency: 16,
         max_context: 0,
         prefill_chunk: 4096,

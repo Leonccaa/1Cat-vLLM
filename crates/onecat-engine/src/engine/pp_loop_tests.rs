@@ -8,7 +8,7 @@ use std::time::Duration;
 
 use onecat_kv::PagedKvPool;
 use onecat_ops::DeviceInfo;
-use onecat_plan::{EngineConfig, ModelConfig, PdRole, SM70ExecutionPlan};
+use onecat_plan::{EngineConfig, ModelConfig, PdRole, SM70ExecutionPlan, StageLayout};
 use serde_json::json;
 use tokenizers::Tokenizer;
 use tokio::sync::mpsc;
@@ -175,11 +175,11 @@ fn pp_scheduler_disables_jump_forward() {
         name: "Tesla V100-SXM2-32GB".to_string(),
     };
     let cfg = EngineConfig {
-        tp_size: 1,
+        stage_layout: StageLayout::uniform(1, 1).unwrap(),
         ..EngineConfig::default()
     };
     let mut plan = SM70ExecutionPlan::resolve(&cfg, &[device], &model_cfg).unwrap();
-    plan.pp_size = 4;
+    plan.stage_layout = StageLayout::uniform(1, 4).unwrap();
     plan.max_concurrency = 4;
     plan.scheduler.pd_role = PdRole::Colocated;
 

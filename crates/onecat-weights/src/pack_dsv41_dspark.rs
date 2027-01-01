@@ -7,6 +7,7 @@ use std::path::Path;
 use std::time::Instant;
 
 use anyhow::{Result, bail};
+use onecat_plan::StageLayout;
 use serde_json::Value;
 
 use crate::auto_pack::PackSummary;
@@ -41,9 +42,7 @@ pub fn pack_deepseek_v41_dspark(
         .and_then(Value::as_u64)
         .unwrap_or(128) as usize;
     let tp = opts.tp_size;
-    if !matches!(tp, 1 | 2 | 4 | 8) {
-        bail!("DSpark5 packer requires tp_size in {{1, 2, 4, 8}} (got {tp})");
-    }
+    StageLayout::check_width(tp)?;
     let arch = "DSparkDeepseekV41ForCausalLM";
     let last_l = num_layers.saturating_sub(1);
 

@@ -10,11 +10,11 @@ use crate::plan::SM70ExecutionPlan;
 
 impl SM70ExecutionPlan {
     /// Probes the cards for `resolve`. Static properties come from every card without a CUDA
-    /// context; free VRAM is measured (which creates a context) only on the cards this process
-    /// runs on.
+    /// context; free VRAM is measured (which creates a context) only on the cards of this
+    /// process's own pipeline stage, also when the list holds the cards of all stages.
     pub fn probe_devices(config: &EngineConfig) -> Result<Vec<DeviceInfo>> {
         let mut hw = onecat_ops::probe_all_devices()?;
-        let own = config.resolved_devices();
+        let own = config.stage_devices();
         for info in hw.iter_mut().filter(|i| own.contains(&i.device_id)) {
             info.measure_free()?;
         }

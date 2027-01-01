@@ -39,14 +39,12 @@ fn sharded_qsa_index_is_admitted_from_raw_tensors() {
         let pre = preflight_model_and_overlays(&PreflightInput {
             model: &dir.join(file),
             pack_dir: None,
-            tp: 2,
-            pp: 1,
-            pp_stage: 0,
+            layout: &onecat_plan::StageLayout::uniform(2, 1).unwrap(),
             strict_stage: true,
             overlays: &PackOverlayArgs::default(),
         })?;
         let engine = EngineConfig {
-            tp_size: 2,
+            stage_layout: onecat_plan::StageLayout::uniform(2, 1).unwrap(),
             max_concurrency: 4,
             ..EngineConfig::default()
         };

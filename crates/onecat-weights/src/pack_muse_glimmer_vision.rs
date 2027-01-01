@@ -14,6 +14,7 @@ use std::path::{Path, PathBuf};
 use std::time::Instant;
 
 use anyhow::{Context, Result, bail};
+use onecat_plan::StageLayout;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use tracing::info;
@@ -370,9 +371,7 @@ fn add_shard(w: &mut OnecwWriter, name: &str, v: &[f32], shape: Vec<i64>) -> Res
 /// Packs the vision sidecar of a Muse-Glimmer checkpoint into `out_dir/rank{r}.1cw`.
 pub fn pack_muse_glimmer_vision(model_dir: &Path, out_dir: &Path, tp: usize) -> Result<()> {
     let t0 = Instant::now();
-    if !matches!(tp, 1 | 2 | 4 | 8) {
-        bail!("Muse-Glimmer vision packer supports tp in {{1, 2, 4, 8}} (got {tp})");
-    }
+    StageLayout::check_width(tp)?;
     let root: Value = serde_json::from_str(&fs::read_to_string(model_dir.join("config.json"))?)?;
     let m = meta_from_config(&root, tp)?;
     let src = SafetensorsSource::open(model_dir)?;

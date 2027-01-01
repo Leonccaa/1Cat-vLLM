@@ -47,13 +47,13 @@ impl DeepseekV41Rank {
         rank: usize,
         pp_cfg: Option<PipelineStageConfig>,
     ) -> Result<Self> {
-        let tp_size = plan.tp_size.max(1);
+        let tp_size = plan.tp_size().max(1);
         super::engram_peer::maybe_start_engram_peer_server();
         let dcp_size = plan.dcp_size.max(1).min(tp_size);
         let dcp_rank = plan.dcp_rank(rank);
         let (pp_stage, pp_size, dcp_comm) = match pp_cfg {
             Some(cfg) => (cfg.pp_stage, cfg.pp_size.max(1), cfg.dcp_comm),
-            None => (arena.header.reserved as usize, plan.pp_size.max(1), None),
+            None => (arena.header.reserved as usize, plan.pp_size().max(1), None),
         };
 
         let cfg_total_layers = model_cfg.num_hidden_layers.max(1);

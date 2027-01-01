@@ -12,6 +12,7 @@ use onecat_plan::{
 };
 
 use crate::mixed_load_args::MixedLoadArgs;
+use crate::stage_args::StageArgs;
 
 /// SGLang-aligned scheduler & unified prefix-cache CLI knobs shared across `plan`, `bench`, and `serve`.
 #[derive(Args, Debug, Clone)]
@@ -247,11 +248,12 @@ pub(crate) enum Commands {
         /// families (Mistral 5, Qwen4-MoE) to reduce per-GPU VRAM on tight TP setups.
         #[arg(long)]
         shard_embed: bool,
-        /// Tensor parallel size (default: auto-detected from .1cw pack, --devices, or visible SM70 GPUs).
+        #[command(flatten)]
+        stage: StageArgs,
+        /// Pipeline stage whose plan is printed (default: 0). When given, a pack has to be the
+        /// one of that stage.
         #[arg(long)]
-        tp: Option<usize>,
-        #[arg(long, default_value_t = 1)]
-        pp: usize,
+        pp_stage: Option<usize>,
         #[arg(long, value_delimiter = ',')]
         devices: Vec<i32>,
         /// Maximum context length (default: auto-resolved from model config capped by KV VRAM).
@@ -312,10 +314,8 @@ pub(crate) enum Commands {
         model: PathBuf,
         #[arg(long)]
         out: PathBuf,
-        #[arg(long, default_value_t = 4)]
-        tp: usize,
-        #[arg(long, default_value_t = 1)]
-        pp: usize,
+        #[command(flatten)]
+        stage: StageArgs,
         #[arg(long, default_value_t = 0)]
         pp_stage: usize,
         #[arg(long)]
@@ -457,10 +457,8 @@ pub(crate) enum Commands {
         shard_embed: bool,
         #[arg(long)]
         model: PathBuf,
-        #[arg(long)]
-        tp: Option<usize>,
-        #[arg(long, default_value_t = 1)]
-        pp: usize,
+        #[command(flatten)]
+        stage: StageArgs,
         #[arg(long, default_value_t = 0)]
         pp_stage: usize,
         #[arg(long)]
@@ -554,11 +552,8 @@ pub(crate) enum Commands {
         model: PathBuf,
         #[arg(long, alias = "served-model-name")]
         served_name: Option<String>,
-        /// Tensor parallel size (default: auto-detected from .1cw pack, --devices, or visible SM70 GPUs).
-        #[arg(long)]
-        tp: Option<usize>,
-        #[arg(long, default_value_t = 1)]
-        pp: usize,
+        #[command(flatten)]
+        stage: StageArgs,
         #[arg(long, default_value_t = 0)]
         pp_stage: usize,
         #[arg(long)]
@@ -788,6 +783,9 @@ pub(crate) fn resolve_bench_max_context(
     }
 }
 
+#[cfg(test)]
+#[path = "cli_stage_args_tests.rs"]
+mod stage_tests;
 #[cfg(test)]
 #[path = "cli_args_tests.rs"]
 mod tests;

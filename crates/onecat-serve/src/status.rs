@@ -328,8 +328,8 @@ pub async fn onecat_status_handler(State(state): State<ServeState>) -> Json<Valu
             "architecture": plan.architecture,
             "family": plan.model_family.as_str(),
             "quantization": plan.quant_scheme.as_str(),
-            "tensor_parallel_size": plan.tp_size,
-            "pipeline_parallel_size": plan.pp_size,
+            "tensor_parallel_size": plan.tp_size(),
+            "pipeline_parallel_size": plan.pp_size(),
             "dcp_size": plan.dcp_size,
             "max_model_len": plan.max_context,
             "native_max_position_embeddings": mcfg.max_position_embeddings,
@@ -438,7 +438,7 @@ fn acceleration_paths(state: &ServeState, steps: usize) -> (Vec<&'static str>, V
         plan.quant_scheme.as_str(),
     );
     let has_ssm = plan.kernels.ssm != "none";
-    let has_tp = plan.tp_size > 1;
+    let has_tp = plan.tp_size() > 1;
     let (has_spec, spec_path) = build_speculative_accel_path(
         plan.accel.spec.active,
         plan.accel.spec.policy.method(),

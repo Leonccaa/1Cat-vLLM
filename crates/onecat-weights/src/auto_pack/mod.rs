@@ -8,6 +8,7 @@ use std::path::{Path, PathBuf};
 use std::time::Instant;
 
 use anyhow::{Context, Result, bail};
+use onecat_plan::StageLayout;
 use serde_json::json;
 use tracing::info;
 
@@ -258,9 +259,7 @@ pub fn pack_hf_safetensors_with_options(
 ) -> Result<PackSummary> {
     let (t0, tp_size, pp_size) = (Instant::now(), opts.tp_size, opts.pp_size);
     let (prepack_qpn2, dedup_replicated) = (opts.prepack_qpn2, opts.dedup_replicated);
-    if !matches!(tp_size, 1 | 2 | 4 | 8) {
-        bail!("tp_size must be 1, 2, 4, or 8 (got {tp_size})");
-    }
+    StageLayout::check_width(tp_size)?;
     if opts.mmproj.is_some() {
         bail!("--mmproj only applies to GGUF models; Safetensors carry their own visual.* tensors");
     }

@@ -4,8 +4,11 @@
 
 use std::path::PathBuf;
 
-use onecat_ops::OnecatKvCodec;
+use anyhow::Result;
+use onecat_ops::{DeviceInfo, OnecatKvCodec};
 use serde::{Deserialize, Serialize};
+
+use crate::stage_layout::StageLayout;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -173,9 +176,9 @@ pub struct EngineConfig {
     pub model_path: PathBuf,
     pub pack_dir: PathBuf,
     pub served_name: Option<String>,
-    pub tp_size: usize,
-    pub pp_size: usize,
-    pub pp_stage: usize,
+    /// Tensor-parallel width of every pipeline stage and the stage this process runs
+    /// (`stage_layout.own_stage()`): the one description of the run's shape.
+    pub stage_layout: StageLayout,
     pub pp_master: Option<String>,
     pub devices: Vec<i32>,
     pub max_context: usize,
@@ -209,9 +212,7 @@ impl Default for EngineConfig {
             model_path: PathBuf::new(),
             pack_dir: PathBuf::new(),
             served_name: None,
-            tp_size: 4,
-            pp_size: 1,
-            pp_stage: 0,
+            stage_layout: StageLayout::default(),
             pp_master: None,
             devices: Vec::new(),
             max_context: 32768,
@@ -236,32 +237,58 @@ impl Default for EngineConfig {
 }
 
 impl EngineConfig {
+    /// Cards of all stages together.
     pub fn world_size(&self) -> usize {
-        self.tp_size * self.pp_size
+        self.stage_layout.world_size()
+    }
+
+    /// Number of pipeline stages.
+    pub fn pp_size(&self) -> usize {
+        self.stage_layout.num_stages()
+    }
+
+    /// The pipeline stage this process runs.
+    pub fn pp_stage(&self) -> usize {
+        self.stage_layout.own_stage()
+    }
+
+    /// Tensor-parallel width of this process's own stage.
+    pub fn tp_size(&self) -> usize {
+        self.stage_layout.own_width()
+    }
+
+    /// The same run seen from stage `stage`: `tp_size()` is then that stage's width.
+    pub fn for_stage(&self, stage: usize) -> Result<Self> {
+        Ok(Self {
+            stage_layout: self.stage_layout.clone().at_stage(stage)?,
+            ..self.clone()
+        })
     }
 
     pub fn resolved_devices(&self) -> Vec<i32> {
         if self.devices.is_empty() {
-            // Each pipeline stage node owns `tp_size` local GPUs (multi-node PPxTP).
-            (0..self.tp_size as i32).collect()
+            // Each pipeline stage node owns the cards of its own stage (multi-node PPxTP).
+            (0..self.tp_size() as i32).collect()
         } else {
             self.devices.clone()
         }
     }
 
-    pub(crate) fn validated_devices(&self) -> anyhow::Result<Vec<i32>> {
+    /// The selected cards: as many as this process's stage or all stages need, each at most once per
+    /// tensor-parallel group.
+    pub(crate) fn validated_devices(&self) -> Result<Vec<i32>> {
         let selected_ids = self.resolved_devices();
-        if selected_ids.len() != self.tp_size && selected_ids.len() != self.world_size() {
+        if selected_ids.len() != self.tp_size() && selected_ids.len() != self.world_size() {
             anyhow::bail!(
                 "selected devices ({:?}) count {} != local tp_size ({}) or world_size ({})",
                 selected_ids,
                 selected_ids.len(),
-                self.tp_size,
+                self.tp_size(),
                 self.world_size()
             );
         }
 
-        for group in selected_ids.chunks(self.tp_size) {
+        for group in self.tp_groups() {
             for (i, id) in group.iter().enumerate() {
                 if group[..i].contains(id) {
                     anyhow::bail!("duplicate GPU device {id} in TP group {group:?}");
@@ -269,6 +296,53 @@ impl EngineConfig {
             }
         }
         Ok(selected_ids)
+    }
+
+    /// The cards of every stage out of `all` when it lists the cards of all stages of a pipeline,
+    /// `None` without pipeline parallelism or when `all` holds only this process's stage.
+    pub(crate) fn stage_groups<'a, T>(&self, all: &'a [T]) -> Option<Vec<&'a [T]>> {
+        if self.pp_size() <= 1 {
+            return None;
+        }
+        self.stage_layout.split_cards(all).ok()
+    }
+
+    /// The cards this process's pipeline stage runs on. When the list covers all stages, every
+    /// process plans from the whole list (so all arrive at the same layer split) and uses only
+    /// its own stage's entries here; without pipeline parallelism it is the whole list.
+    pub fn stage_devices(&self) -> Vec<i32> {
+        let all = self.resolved_devices();
+        match self.stage_groups(&all) {
+            Some(groups) => groups[self.pp_stage()].to_vec(),
+            None => all,
+        }
+    }
+
+    /// The card groups whose members exchange tensor-parallel collectives: one group per pipeline
+    /// stage when the list covers all stages, otherwise the whole list (no pipeline parallelism, or
+    /// only the cards of this process's stage).
+    pub fn tp_groups(&self) -> Vec<Vec<i32>> {
+        let all = self.resolved_devices();
+        match self.stage_groups(&all) {
+            Some(groups) => groups.into_iter().map(<[i32]>::to_vec).collect(),
+            None => vec![all],
+        }
+    }
+
+    /// Whether every tensor-parallel group is fully NVLink-meshed (or, for eight cards, a 2x4
+    /// dual-island bridge). Collectives run inside one stage, so the cards of different stages need
+    /// no link between them.
+    pub fn nvlink_full_mesh(&self, hw_infos: &[DeviceInfo]) -> bool {
+        if self.stage_layout.uniform_width() == Some(1) {
+            return true;
+        }
+        self.tp_groups().iter().all(|group| {
+            let members: Vec<&DeviceInfo> = group
+                .iter()
+                .filter_map(|&id| hw_infos.iter().find(|h| h.device_id == id))
+                .collect();
+            crate::topology::has_nvlink_p2p_topology(&members, group)
+        })
     }
 
     pub fn effective_served_name(&self) -> String {
@@ -380,8 +454,8 @@ mod tests {
     #[test]
     fn engine_config_defaults_and_topology_helpers() {
         let mut cfg = EngineConfig::default();
-        assert_eq!(cfg.tp_size, 4);
-        assert_eq!(cfg.pp_size, 1);
+        assert_eq!(cfg.tp_size(), 4);
+        assert_eq!(cfg.pp_size(), 1);
         assert_eq!(cfg.prefill_chunk, 4096);
         assert!(cfg.enable_prefix_cache);
         assert_eq!(cfg.hicache_cpu_gb, 0.0);
@@ -390,7 +464,7 @@ mod tests {
         assert_eq!(cfg.resolved_devices(), vec![0, 1, 2, 3]);
         assert_eq!(cfg.effective_served_name(), "1cat-model");
 
-        cfg.pp_size = 4;
+        cfg.stage_layout = StageLayout::uniform(4, 4).unwrap();
         assert_eq!(cfg.world_size(), 16);
         assert_eq!(cfg.resolved_devices(), vec![0, 1, 2, 3]);
 
@@ -401,5 +475,41 @@ mod tests {
         assert_eq!(cfg.effective_served_name(), "Qwen4-35B-A3B-FP8");
         cfg.served_name = Some("custom-qwen4".to_string());
         assert_eq!(cfg.effective_served_name(), "custom-qwen4");
+    }
+
+    #[test]
+    fn a_config_always_runs_a_stage_of_its_layout() {
+        let layout = StageLayout::parse("1,2,2").unwrap();
+        assert!(layout.clone().at_stage(3).is_err());
+        let cfg = EngineConfig {
+            stage_layout: layout.at_stage(2).unwrap(),
+            ..EngineConfig::default()
+        };
+        assert_eq!((cfg.pp_stage(), cfg.tp_size()), (2, 2));
+        let first = cfg.for_stage(0).unwrap();
+        assert_eq!((first.pp_stage(), first.tp_size()), (0, 1));
+        assert_eq!(first.stage_layout.widths(), cfg.stage_layout.widths());
+        assert!(cfg.for_stage(3).is_err());
+    }
+
+    #[test]
+    fn stages_of_different_widths_take_their_cards_and_groups_from_the_layout() {
+        let cfg = EngineConfig {
+            stage_layout: StageLayout::parse("1,2,2").unwrap(),
+            devices: vec![1, 3, 4, 0, 2],
+            ..EngineConfig::default()
+        };
+        assert_eq!(cfg.tp_groups(), vec![vec![1], vec![3, 4], vec![0, 2]]);
+        for (stage, cards) in [(0, vec![1]), (1, vec![3, 4]), (2, vec![0, 2])] {
+            assert_eq!(cfg.for_stage(stage).unwrap().stage_devices(), cards);
+        }
+        // A node that lists only the cards of its own stage runs on exactly those.
+        let node = EngineConfig {
+            stage_layout: StageLayout::parse("1,2,2").unwrap().at_stage(1).unwrap(),
+            devices: vec![6, 7],
+            ..EngineConfig::default()
+        };
+        assert_eq!(node.tp_groups(), vec![vec![6, 7]]);
+        assert_eq!(node.stage_devices(), vec![6, 7]);
     }
 }

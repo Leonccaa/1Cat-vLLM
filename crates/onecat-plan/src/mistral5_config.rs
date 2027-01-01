@@ -338,7 +338,7 @@ pub(crate) fn estimate_mistral5_lane_reserve_bytes(
     max_chunk_tokens: usize,
 ) -> usize {
     let (tp, max_t, top_k) = (
-        config.tp_size.max(1),
+        config.tp_size().max(1),
         max_chunk_tokens.max(1).next_multiple_of(4),
         c.num_experts_per_tok.max(1),
     );
@@ -400,11 +400,11 @@ pub(crate) fn evaluate_mistral5_single(
     } else {
         model_cfg.mtp_num_hidden_layers.max(1)
     };
-    let weights = match pack_probe.filter(|p| p.arena_bytes > 0 && config.pp_size <= 1) {
+    let weights = match pack_probe.filter(|p| p.arena_bytes > 0 && config.pp_size() <= 1) {
         Some(p) => p.arena_bytes,
         None => estimate_mistral5_weights_bytes(config, model_cfg, mtp_kv_l),
     };
-    let (tp, max_batch) = (config.tp_size.max(1), config.max_concurrency.max(1));
+    let (tp, max_batch) = (config.tp_size().max(1), config.max_concurrency.max(1));
     let spec_b = if mtp_steps > 0 {
         max_batch.clamp(1, if total_vram >= 24 * GIB { 64 } else { 32 })
     } else {
@@ -416,7 +416,7 @@ pub(crate) fn evaluate_mistral5_single(
         .max(256);
     let (n_gdp, n_kv) = (
         model_cfg.num_gdn_layers(),
-        model_cfg.num_kv_layers().div_ceil(config.pp_size.max(1)),
+        model_cfg.num_kv_layers().div_ceil(config.pp_size().max(1)),
     );
     let gdp_slot = mistral5_gdp_slot_bytes_per_rank(model_cfg, tp);
     // Compact GDP verify replay is not yet implemented in runtime (`replay_ok = false`);
@@ -500,7 +500,7 @@ fn compute_mistral5_kv_block_bytes(
     mtp_kv_layers: usize,
 ) -> u64 {
     let (main_l, mtp_l) = ((local_full_layers as u64).max(1), mtp_kv_layers as u64);
-    let lkv = (c.num_key_value_heads / config.tp_size.max(1)).max(1) as u64;
+    let lkv = (c.num_key_value_heads / config.tp_size().max(1)).max(1) as u64;
     let (hd, blk, dcp) = (
         c.head_dim as u64,
         config.block_size as u64,
@@ -531,17 +531,17 @@ fn estimate_mistral5_weights_bytes(
     mtp_kv_layers: usize,
 ) -> u64 {
     let (tp, pp, h) = (
-        config.tp_size.max(1) as f64,
-        config.pp_size.max(1) as f64,
+        config.tp_size().max(1) as f64,
+        config.pp_size().max(1) as f64,
         c.hidden_size as f64,
     );
     let vocab_b = (c.vocab_size as f64) * h * 2.0;
     let lm_b = if c.tie_word_embeddings {
         0.0
     } else {
-        (local_vocab_size(c, config.tp_size.max(1)) as f64) * h * 2.0
+        (local_vocab_size(c, config.tp_size().max(1)) as f64) * h * 2.0
     };
-    let embed_lm = if config.pp_size > 1 {
+    let embed_lm = if config.pp_size() > 1 {
         vocab_b.max(lm_b)
     } else {
         vocab_b + lm_b
@@ -625,7 +625,7 @@ pub(crate) fn estimate_mistral5_down_rep_bytes(
     c: &ModelConfig,
     mtp_kv_l: usize,
 ) -> u64 {
-    let tp = config.tp_size.max(1);
+    let tp = config.tp_size().max(1);
     let n_moe = mistral5_moe_layer_count(c);
     if tp <= 1 || n_moe == 0 || c.moe_latent_dim == 0 {
         return 0;
@@ -641,7 +641,7 @@ pub(crate) fn estimate_mistral5_lm_qpn_bytes(
     c: &ModelConfig,
     free_after_weights: u64,
 ) -> u64 {
-    let (tp, h) = (config.tp_size.max(1), c.hidden_size);
+    let (tp, h) = (config.tp_size().max(1), c.hidden_size);
     let lv = local_vocab_size(c, tp);
     if lv == 0 || !lv.is_multiple_of(32) || h == 0 || !h.is_multiple_of(128) {
         return 0;
@@ -668,7 +668,7 @@ fn estimate_mistral5_scratch_bytes(
 ) -> u64 {
     const MIN_FREE_AFTER_DOWN_REP: u64 = 2 * GIB;
     let (dcp_size, max_step_tokens, max_batch, mtp_steps) = dims;
-    let tp = config.tp_size.max(1);
+    let tp = config.tp_size().max(1);
     let top_k = c.num_experts_per_tok.max(1);
     let runtime_ws = ((max_step_tokens * top_k * effective_latent(c) * 2) + 32 * (MIB as usize))
         .clamp(160 * (MIB as usize), 320 * (MIB as usize)) as u64;

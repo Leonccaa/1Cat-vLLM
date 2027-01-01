@@ -80,7 +80,7 @@ impl MuseGlimmerRank {
         rank: usize,
     ) -> Result<Self> {
         let stream = sess.compute_stream();
-        let tp = plan.tp_size.max(1);
+        let tp = plan.tp_size().max(1);
         let meta = load_or_fallback_meta(&arena, model_cfg, tp, stream)?;
 
         let vocab_size = meta.vocab_size as i32;

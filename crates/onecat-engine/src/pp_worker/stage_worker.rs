@@ -297,15 +297,16 @@ impl LocalPpStagePool {
             );
         }
 
-        let devices = plan.devices.clone();
+        // The plan may list the cards of all stages; this process runs on those of its own.
+        let devices = config.stage_devices();
         let world_size = devices.len();
         WeightArena::validate_pack(
             &config.pack_dir,
             world_size,
-            config.pp_size,
-            config.pp_stage,
+            config.pp_size(),
+            config.pp_stage(),
         )?;
-        let dspark_dir = if config.mtp_steps > 0 && config.pp_stage + 1 == config.pp_size {
+        let dspark_dir = if config.mtp_steps > 0 && config.pp_stage() + 1 == config.pp_size() {
             locate_dspark_dir(&config.pack_dir)
         } else {
             None
@@ -335,26 +336,26 @@ impl LocalPpStagePool {
 
         let dev0 = sessions[0].device_id();
         info!(
-            pp_stage = config.pp_stage,
-            pp_size = config.pp_size,
+            pp_stage = config.pp_stage(),
+            pp_size = config.pp_size(),
             dev = dev0,
             "initializing rank-0 full-duplex IB NCCL PP link communicators"
         );
         let pp_recv_stream = Stream::new(&sessions[0], true)?;
         let pp_send_stream = Stream::new(&sessions[0], true)?;
         let is_looped_pp = model_cfg.family.uses_looped_pp();
-        let forward_links = config.pp_size.saturating_sub(1);
+        let forward_links = config.pp_size().saturating_sub(1);
         let (pp_recv_comm, pp_send_comm) = create_pp_link_comms(
             &sessions[0],
-            config.pp_stage,
-            config.pp_size,
+            config.pp_stage(),
+            config.pp_size(),
             &link_uids[..forward_links],
             pp_recv_stream.raw(),
             pp_send_stream.raw(),
         )?;
         let pp_loop_stream = if is_looped_pp
-            && config.pp_size >= 4
-            && (config.pp_stage == 1 || config.pp_stage == 2)
+            && config.pp_size() >= 4
+            && (config.pp_stage() == 1 || config.pp_stage() == 2)
         {
             Some(Stream::new(&sessions[0], true)?)
         } else {
@@ -366,8 +367,8 @@ impl LocalPpStagePool {
                 .map_or(pp_send_stream.raw(), Stream::raw);
             create_pp_loop_comm(
                 &sessions[0],
-                config.pp_stage,
-                config.pp_size,
+                config.pp_stage(),
+                config.pp_size(),
                 &link_uids[forward_links],
                 init_stream,
             )?
@@ -375,10 +376,10 @@ impl LocalPpStagePool {
             None
         };
         let (recv_gate, send_gate_sock) =
-            establish_pp_gate_links(config.pp_stage, config.pp_size, gate_init)?;
+            establish_pp_gate_links(config.pp_stage(), config.pp_size(), gate_init)?;
         let boot_s = t_boot.elapsed().as_secs_f64();
         info!(
-            pp_stage = config.pp_stage,
+            pp_stage = config.pp_stage(),
             boot_s = format!("{boot_s:.3}"),
             has_recv = pp_recv_comm.is_some(),
             has_send = pp_send_comm.is_some(),
@@ -388,7 +389,7 @@ impl LocalPpStagePool {
             "PP full-duplex IB NCCL link communicators ready"
         );
 
-        let ib_recv_shared = (config.pp_stage > 0)
+        let ib_recv_shared = (config.pp_stage() > 0)
             .then(|| PpIbRecvShared::new(&sessions[0]).map(Arc::new))
             .transpose()?;
         let (ib_send_gate_shared, send_gate_rx) = match send_gate_sock.as_ref() {
@@ -398,7 +399,7 @@ impl LocalPpStagePool {
             }
             None => (None, None),
         };
-        let looped_recv_bus = (is_looped_pp && config.pp_stage > 0)
+        let looped_recv_bus = (is_looped_pp && config.pp_stage() > 0)
             .then(|| Arc::new(LoopedRecvPlanBus::new(world_size)));
 
         let mut pp_loop_comms: Vec<Option<Comm>> = (0..world_size).map(|_| None).collect();
@@ -410,7 +411,7 @@ impl LocalPpStagePool {
         let mut pp_send_comms: Vec<Option<Comm>> = (0..world_size).map(|_| None).collect();
         let mut pp_send_streams: Vec<Option<Stream>> = (0..world_size).map(|_| None).collect();
         pp_send_comms[0] = pp_send_comm;
-        if config.pp_stage + 1 < config.pp_size {
+        if config.pp_stage() + 1 < config.pp_size() {
             pp_send_streams[0] = Some(pp_send_stream);
         } else {
             drop(pp_send_stream);
@@ -456,7 +457,7 @@ impl LocalPpStagePool {
                 done_tx: all_done_tx.clone(),
             };
             let h = thread::Builder::new()
-                .name(format!("onecat-pp{}-r{rank}", config.pp_stage))
+                .name(format!("onecat-pp{}-r{rank}", config.pp_stage()))
                 .spawn(move || stage_rank_worker_main(spawn))
                 .with_context(|| format!("failed to spawn PP stage rank {rank} thread"))?;
             threads.push(h);
@@ -472,7 +473,7 @@ impl LocalPpStagePool {
             {
                 Ok(Ok(rep)) => rep,
                 Ok(Err(e)) | Err(e) => {
-                    cmd_bus.stop_ranks_of_failed_start(config.pp_stage, &e, threads);
+                    cmd_bus.stop_ranks_of_failed_start(config.pp_stage(), &e, threads);
                     return Err(e);
                 }
             };
@@ -481,22 +482,22 @@ impl LocalPpStagePool {
         reports.sort_by_key(|r| r.rank);
 
         let (mut recv_bytes_per_tok, mut recv_async_slot_bytes) = (0usize, 0usize);
-        let ib_recv_worker = if config.pp_stage > 0 {
+        let ib_recv_worker = if config.pp_stage() > 0 {
             let (ring_ptrs, full_ptr, slot_bytes, bpt) = reports[0]
                 .recv_ring_info
                 .take()
                 .ok_or_else(|| anyhow::anyhow!("rank 0 missing PP recv ring info"))?;
             let recv_comm = pp_recv_comm.ok_or_else(|| {
-                anyhow::anyhow!("PP stage {} missing pp_recv_comm", config.pp_stage)
+                anyhow::anyhow!("PP stage {} missing pp_recv_comm", config.pp_stage())
             })?;
             let shared = ib_recv_shared.as_ref().ok_or_else(|| {
-                anyhow::anyhow!("PP stage {} missing ib_recv_shared", config.pp_stage)
+                anyhow::anyhow!("PP stage {} missing ib_recv_shared", config.pp_stage())
             })?;
             let bind_sess = (dev0 != 0).then(|| Session::new(dev0)).transpose()?;
             recv_bytes_per_tok = bpt;
             recv_async_slot_bytes = slot_bytes;
             Some(PpIbRecvWorker::spawn(
-                config.pp_stage,
+                config.pp_stage(),
                 bind_sess,
                 recv_comm,
                 pp_recv_stream,
@@ -517,7 +518,7 @@ impl LocalPpStagePool {
             (Some(sock), Some(shared), Some(rx)) => {
                 let bind_sess = (dev0 != 0).then(|| Session::new(dev0)).transpose()?;
                 Some(PpIbSendGateWorker::spawn(
-                    config.pp_stage,
+                    config.pp_stage(),
                     bind_sess,
                     sock,
                     Arc::clone(shared),
@@ -526,8 +527,8 @@ impl LocalPpStagePool {
             }
             _ => None,
         };
-        let looped_recv_planner = (is_looped_pp && config.pp_stage > 0).then(|| {
-            LoopedRecvPlanner::new(config.pp_stage, recv_bytes_per_tok, recv_async_slot_bytes)
+        let looped_recv_planner = (is_looped_pp && config.pp_stage() > 0).then(|| {
+            LoopedRecvPlanner::new(config.pp_stage(), recv_bytes_per_tok, recv_async_slot_bytes)
         });
 
         let pd_xfer_pool = if plan.scheduler.pd_role.is_disaggregated() {
@@ -536,13 +537,17 @@ impl LocalPpStagePool {
                 let view = r.pd_kv_view.take().ok_or_else(|| {
                     anyhow::anyhow!(
                         "PP stage {} rank {} missing PdStageKvView",
-                        config.pp_stage,
+                        config.pp_stage(),
                         r.rank
                     )
                 })?;
                 kv_views.push(view);
             }
-            Some(PdStageXferPool::spawn(config.pp_stage, &devices, kv_views)?)
+            Some(PdStageXferPool::spawn(
+                config.pp_stage(),
+                &devices,
+                kv_views,
+            )?)
         } else {
             None
         };

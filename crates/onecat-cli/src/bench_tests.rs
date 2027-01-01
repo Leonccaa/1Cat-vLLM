@@ -572,7 +572,7 @@ fn rsi_0055_bench_max_concurrency_parsing_validation_and_serve_plan_parity() {
         (KvCodecKind::Int8PerTokenHead, 131_584usize),
     ] {
         let serve_cfg = EngineConfig {
-            tp_size: 1,
+            stage_layout: onecat_plan::StageLayout::uniform(1, 1).unwrap(),
             max_context: max_ctx,
             max_concurrency: 1,
             prefill_chunk: 1024,

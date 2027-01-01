@@ -107,7 +107,7 @@ impl OnecatEngine {
         let t_total = Instant::now();
         let t_boot = Instant::now();
 
-        if config.pp_size <= 1 {
+        if config.pp_size() <= 1 {
             onecat_ops::ensure_eager_cuda_module_loading();
         }
         let abi = verify_abi_version()?;
@@ -180,7 +180,7 @@ impl OnecatEngine {
         }
 
         // Multi-node Pipeline-Parallel path (PP > 1, Stage 0 coordinator).
-        if config.pp_size > 1 {
+        if config.pp_size() > 1 {
             return pd_api::start_pp_engine(config, model_cfg, plan, tokenizer, eos_token_ids);
         }
 
@@ -230,7 +230,7 @@ impl OnecatEngine {
         let shared_host_kv = SharedHostKvRegistry::new();
         let (init_tx, init_rx) = std_mpsc::channel::<Result<RankInitReport>>();
         let mut starting = StartingRanks {
-            pp_stage: config.pp_stage,
+            pp_stage: config.pp_stage(),
             txs: Vec::with_capacity(world_size),
             handles: Vec::with_capacity(world_size),
         };
@@ -635,10 +635,10 @@ impl OnecatEngine {
         token_seqs: &[Vec<i32>],
         dimensions: Option<usize>,
     ) -> Result<Vec<(Vec<f32>, usize)>> {
-        if self.config.pp_size > 1 {
+        if self.config.pp_size() > 1 {
             bail!(
                 "embeddings_unsupported: pp_size={} does not support native embeddings",
-                self.config.pp_size
+                self.config.pp_size()
             );
         }
         if !self.is_alive() {
@@ -711,7 +711,7 @@ impl OnecatEngine {
         if !self.loras.is_empty() {
             bail!("lora_in_use: unload adapters before sleep");
         }
-        if self.config.pp_size > 1 {
+        if self.config.pp_size() > 1 {
             bail!("sleep/wake is only supported in single-node TP mode (pp_size == 1)");
         }
         if !self.is_alive() {
@@ -756,7 +756,7 @@ impl OnecatEngine {
     /// across all TP ranks in lockstep, and resumes serving.
     pub fn wake(&self) -> Result<WakeReport> {
         let _guard = self.shared.lifecycle_lock.lock();
-        if self.config.pp_size > 1 {
+        if self.config.pp_size() > 1 {
             bail!("sleep/wake is only supported in single-node TP mode (pp_size == 1)");
         }
         if !self.is_alive() {
@@ -783,7 +783,7 @@ impl OnecatEngine {
     pub fn shutdown(&mut self) {
         shutdown_engine(
             &self.shared,
-            self.config.pp_stage,
+            self.config.pp_stage(),
             // Shut down cross-cluster PD IB RDMA workers before dropping stage VRAM!
             || self.pd_orchestrator.shutdown_transport(),
             &mut self.coordinator,

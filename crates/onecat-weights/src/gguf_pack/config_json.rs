@@ -6,7 +6,8 @@
 use std::fs;
 use std::path::Path;
 
-use anyhow::{Context, Result, bail};
+use anyhow::{Context, Result};
+use onecat_plan::StageLayout;
 use serde_json::{Map, Value, json};
 
 use super::{GgufModelSpec, extract_gguf_spec};
@@ -16,9 +17,7 @@ use crate::gguf_mmproj::{MmprojSource, add_mmproj_vision_config};
 /// Read-only GGUF metadata inspection that synthesizes HuggingFace `config.json` in memory
 /// without writing any `.1cw` pack files or loading tensor payloads (used by `onecat plan`).
 pub fn synthesize_gguf_config_json(gguf_path: &Path, tp_size: usize) -> Result<Value> {
-    if !matches!(tp_size, 1 | 2 | 4 | 8) {
-        bail!("tp_size must be 1, 2, 4, or 8 (got {tp_size})");
-    }
+    StageLayout::check_width(tp_size)?;
     let src = GgufSource::open(gguf_path)?;
     let spec = extract_gguf_spec(&src, tp_size)?;
     Ok(build_gguf_config_json(&spec))

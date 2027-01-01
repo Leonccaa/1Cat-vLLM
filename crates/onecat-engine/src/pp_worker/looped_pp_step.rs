@@ -269,7 +269,7 @@ pub(super) fn looped_stage_rank_init(
         drop(_evictor);
         let timings = arena.timings.clone();
 
-        let pp_loop_peer = if config.pp_stage == 2 { 1 } else { 0 };
+        let pp_loop_peer = if config.pp_stage() == 2 { 1 } else { 0 };
         let pp_cfg = LoopedPpConfig {
             pp_recv_comm: None,
             pp_send_comm,
@@ -278,8 +278,8 @@ pub(super) fn looped_stage_rank_init(
             pp_recv_peer: 0,
             pp_send_peer: 1,
             pp_loop_peer,
-            pp_stage: config.pp_stage,
-            pp_size: config.pp_size,
+            pp_stage: config.pp_stage(),
+            pp_size: config.pp_size(),
         };
         let mut runner = init_looped_pp_stage(sess, arena, model_cfg, plan, rank, Some(pp_cfg))?;
 
@@ -341,7 +341,7 @@ pub(super) fn looped_stage_rank_init(
             tp_barrier.wait();
             if let Err(ref e) = cap_res {
                 warn!(
-                    pp_stage = config.pp_stage,
+                    pp_stage = config.pp_stage(),
                     rank,
                     bucket,
                     error = %e,
@@ -388,7 +388,7 @@ pub(super) fn looped_stage_rank_init(
             tp_barrier.wait();
             if let Err(ref e) = cap_res {
                 warn!(
-                    pp_stage = config.pp_stage,
+                    pp_stage = config.pp_stage(),
                     rank,
                     verify_batch = vb,
                     verify_k = vk,
@@ -463,7 +463,7 @@ pub(super) fn looped_stage_rank_init(
                 let any_err = graph_abort.load(Ordering::Acquire);
                 if let Err(ref e) = cap_res {
                     warn!(
-                        pp_stage = config.pp_stage,
+                        pp_stage = config.pp_stage(),
                         rank,
                         vb,
                         dk,
@@ -518,7 +518,7 @@ pub(super) fn looped_stage_rank_init(
 
     if rank == 0 {
         info!(
-            pp_stage = config.pp_stage,
+            pp_stage = config.pp_stage(),
             has_spec_drafter = runner.has_mtp(),
             buckets = ?captured_buckets,
             verify_shapes = ?captured_verify_shapes,

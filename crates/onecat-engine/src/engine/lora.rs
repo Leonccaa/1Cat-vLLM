@@ -186,7 +186,7 @@ impl OnecatEngine {
     pub fn load_lora_adapter(&self, name: &str, path: &Path) -> Result<AdapterInfo> {
         let _guard = self.shared.lifecycle_lock.lock();
         ensure!(
-            self.config.pp_size == 1 && !self.worker_txs.is_empty(),
+            self.config.pp_size() == 1 && !self.worker_txs.is_empty(),
             "lora_unsupported: requires single-node TP"
         );
         ensure!(!self.is_sleeping(), "engine is sleeping");

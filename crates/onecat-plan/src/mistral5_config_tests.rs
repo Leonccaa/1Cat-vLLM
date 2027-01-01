@@ -299,7 +299,7 @@ fn resolves_tp4_dcp4_mxfp4_nvfp4_mtp3_minipd_and_kv_codecs() {
     let mxfp4 = from_mistral_params_value(&official_nemochonk_params()).unwrap();
 
     let auto_cfg = EngineConfig {
-        tp_size: 4,
+        stage_layout: crate::StageLayout::uniform(4, 1).unwrap(),
         max_context: 0,
         max_concurrency: 0,
         mtp_steps: 4,
@@ -410,7 +410,7 @@ fn budgets_realistic_4x32gb_and_4x16gb_vram_and_exact_kv_indexer_bytes() {
     let hw16 = v100_16gb_mesh(4);
     let mxfp4 = from_mistral_params_value(&official_nemochonk_params()).unwrap();
     let cfg_c64 = EngineConfig {
-        tp_size: 4,
+        stage_layout: crate::StageLayout::uniform(4, 1).unwrap(),
         max_concurrency: 64,
         mtp_steps: 3,
         ..EngineConfig::default()
@@ -536,7 +536,7 @@ fn rejects_unsupported_kv_codecs_pp_and_dflash2_fail_fast() {
     let hw4 = v100_32gb_mesh(4);
     let mxfp4 = from_mistral_params_value(&official_nemochonk_params()).unwrap();
     let base_cfg = EngineConfig {
-        tp_size: 4,
+        stage_layout: crate::StageLayout::uniform(4, 1).unwrap(),
         mtp_steps: 3,
         ..EngineConfig::default()
     };
@@ -559,8 +559,7 @@ fn rejects_unsupported_kv_codecs_pp_and_dflash2_fail_fast() {
     // 2. Reject `pp_size > 1` when `!family.supports_pipeline_parallel()`.
     let pp_err = SM70ExecutionPlan::resolve(
         &EngineConfig {
-            tp_size: 4,
-            pp_size: 2,
+            stage_layout: crate::StageLayout::uniform(4, 2).unwrap(),
             ..base_cfg.clone()
         },
         &hw4,
@@ -594,7 +593,7 @@ fn rejects_unsupported_kv_codecs_pp_and_dflash2_fail_fast() {
 fn tight_vram_guards_down_rep_cache_and_honors_vision_switch() {
     let mxfp4 = from_mistral_params_value(&official_nemochonk_params()).unwrap();
     let cfg_tp2 = EngineConfig {
-        tp_size: 2,
+        stage_layout: crate::StageLayout::uniform(2, 1).unwrap(),
         mtp_steps: 3,
         ..EngineConfig::default()
     };

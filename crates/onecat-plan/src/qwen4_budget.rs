@@ -45,9 +45,9 @@ pub(crate) fn evaluate_qwen4_single(
 ) -> CandidateEval {
     let (spec_policy, mtp_steps) = spec_budget;
     let requested_bytes = ((total_vram_bytes as f64) * f64::from(config.gpu_memory_util)) as u64;
-    let tp = config.tp_size.max(1);
+    let tp = config.tp_size().max(1);
     let num_gdn_layers = model_cfg.num_gdn_layers();
-    let num_kv_layers = model_cfg.num_kv_layers().div_ceil(config.pp_size.max(1));
+    let num_kv_layers = model_cfg.num_kv_layers().div_ceil(config.pp_size().max(1));
     let has_qsa_indexer = model_cfg.has_qsa_indexer(pack_probe);
     let has_dflash2 = spec_policy == SpecAccelPolicy::DFlash2Parallel && mtp_steps > 0;
     let has_vision = pack_probe.map_or(
@@ -171,7 +171,7 @@ fn evaluate_qwen4_single_with_usable(
     pack_probe: Option<OnecwPackProbe>,
 ) -> CandidateEval {
     let (_spec_policy, mtp_steps) = spec_budget;
-    let tp = config.tp_size.max(1);
+    let tp = config.tp_size().max(1);
     let use_hc = pack_probe.map_or(
         model_cfg.num_experts >= 512 || model_cfg.has_qsa_layers(),
         |p| p.use_hc,
@@ -317,7 +317,7 @@ fn evaluate_qwen4_single_with_usable(
     if has_dflash2
         && df_kv_bytes > 0
         && !prefill_lane.enabled
-        && config.pp_size == 1
+        && config.pp_size() == 1
         && has_qsa_indexer
         && num_gdn_layers > 0
         && config.block_size > 0
@@ -398,7 +398,7 @@ fn compute_qwen4_kv_block_bytes(
     mtp_kv_layers: usize,
 ) -> (u64, u64) {
     let qsa_layers = (local_full_layers as u64).max(1);
-    let local_kv_heads = (model_cfg.num_key_value_heads / config.tp_size.max(1)).max(1) as u64;
+    let local_kv_heads = (model_cfg.num_key_value_heads / config.tp_size().max(1)).max(1) as u64;
     let head_dim = model_cfg.head_dim as u64;
     let block_size = config.block_size as u64;
     let kv_bpe_x2 = config.kv_codec.bytes_per_elem_x2() as u64;
@@ -411,7 +411,7 @@ fn compute_qwen4_kv_block_bytes(
     let dcp_div = dcp_size.max(1) as u64;
     let main_bytes = (qsa_layers * 2 * (data_per_kv + scale_per_kv)) / dcp_div;
     let qsa_idx_bytes = qsa_index.map_or(0, |mode| {
-        let block = mode.block_bytes(config.tp_size, config.block_size, QSA_INDEX_DIM);
+        let block = mode.block_bytes(config.tp_size(), config.block_size, QSA_INDEX_DIM);
         (qsa_layers + mtp_kv_layers as u64) * block as u64
     });
     let (spec_kv_bytes, df_kv_bytes) = if has_dflash2 {
@@ -420,7 +420,7 @@ fn compute_qwen4_kv_block_bytes(
             crate::host_kv_budget::resolve_dflash2_draft_kv_codec(config.kv_codec, true, false);
         let (df_layers, df_kv_total, df_hd) =
             df_kv_geom.unwrap_or((5, model_cfg.num_key_value_heads, 128));
-        let df_local_kv = (df_kv_total / config.tp_size.max(1)).max(1) as u64;
+        let df_local_kv = (df_kv_total / config.tp_size().max(1)).max(1) as u64;
         let df_data =
             (block_size * df_local_kv * (df_hd as u64) * df_codec.bytes_per_elem_x2() as u64) / 2;
         let df_scale = if df_codec.has_scales() {
@@ -451,18 +451,18 @@ fn estimate_qwen4_weights_bytes(
     mtp_kv_layers: usize,
     use_hc: bool,
 ) -> u64 {
-    let tp = config.tp_size.max(1) as f64;
-    let pp = config.pp_size.max(1) as f64;
+    let tp = config.tp_size().max(1) as f64;
+    let pp = config.pp_size().max(1) as f64;
     let h = model_cfg.hidden_size as f64;
     let vocab_bytes = (model_cfg.vocab_size as f64) * h * 2.0;
     let lm_head_bytes = if model_cfg.tie_word_embeddings {
         0.0
-    } else if config.tp_size > 1 && model_cfg.vocab_size.is_multiple_of(config.tp_size) {
+    } else if config.tp_size() > 1 && model_cfg.vocab_size.is_multiple_of(config.tp_size()) {
         vocab_bytes / tp
     } else {
         vocab_bytes
     };
-    let embed_and_lm = if config.pp_size > 1 {
+    let embed_and_lm = if config.pp_size() > 1 {
         vocab_bytes.max(lm_head_bytes)
     } else {
         vocab_bytes + lm_head_bytes
@@ -557,7 +557,7 @@ fn estimate_qwen4_scratch_bytes(
     num_gdn_layers: usize,
     pack_probe: Option<OnecwPackProbe>,
 ) -> u64 {
-    let tp = config.tp_size.max(1);
+    let tp = config.tp_size().max(1);
     let h = model_cfg.hidden_size;
     let top_k = model_cfg.num_experts_per_tok.max(1);
     let moe_inter_local = (model_cfg.moe_intermediate_size / tp).max(1);
@@ -738,7 +738,7 @@ mod tests {
         }))
         .unwrap();
         let cfg = EngineConfig {
-            tp_size: 1,
+            stage_layout: crate::StageLayout::uniform(1, 1).unwrap(),
             pack_dir: tmp.clone(),
             kv_codec: KvCodecKind::Int8PerTokenHead,
             max_concurrency: 0,

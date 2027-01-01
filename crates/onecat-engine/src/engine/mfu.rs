@@ -146,8 +146,8 @@ pub(crate) struct MfuEstimator {
 impl MfuEstimator {
     /// Builds per-GPU coefficients from the model architecture and engine topology.
     pub(crate) fn new(model: &ModelConfig, config: &EngineConfig) -> Self {
-        let tp = config.tp_size.max(1);
-        let pp = config.pp_size.max(1);
+        let tp = config.tp_size().max(1);
+        let pp = config.pp_size().max(1);
 
         // Layer taxonomy (see module docs for fallbacks).
         let types = &model.layer_types;

@@ -247,14 +247,15 @@ fn cli_phase1_commercial_defaults_and_flags_parse() {
             served_name,
             dflash2_dir,
             allowed_local_media_path,
-            tp,
+            stage,
             min_sm_clock,
             default_greedy,
             ..
         } => {
             assert_eq!(max_context, None);
             assert_eq!(max_concurrency, None);
-            assert_eq!(tp, None);
+            assert_eq!(stage.tp, None);
+            assert_eq!(stage.stage_tp, None);
             assert_eq!(min_sm_clock, None);
             assert!(!default_greedy);
             assert_eq!(served_name.as_deref(), Some("qwen4-alias"));

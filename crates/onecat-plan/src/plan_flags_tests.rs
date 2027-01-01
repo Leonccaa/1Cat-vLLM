@@ -83,8 +83,7 @@ fn dsv41_plan(cfg: &EngineConfig) -> anyhow::Result<SM70ExecutionPlan> {
 
 fn dsv41_pp4_tp4_cfg() -> EngineConfig {
     EngineConfig {
-        tp_size: 4,
-        pp_size: 4,
+        stage_layout: crate::StageLayout::uniform(4, 4).unwrap(),
         ..EngineConfig::default()
     }
 }
@@ -142,7 +141,7 @@ fn dsv41_reports_the_fixed_int8_kv_codec_and_rejects_other_codecs() {
     // A family with a selectable codec keeps echoing the request.
     let q4_int8 = SM70ExecutionPlan::resolve(
         &EngineConfig {
-            tp_size: 4,
+            stage_layout: crate::StageLayout::uniform(4, 1).unwrap(),
             kv_codec: KvCodecKind::Int8PerTokenHead,
             ..EngineConfig::default()
         },
@@ -183,7 +182,7 @@ fn dsv41_drops_the_hicache_budget_and_reports_zero() {
     // A family with a host offload path keeps the requested budget untouched.
     let q4_hicache = SM70ExecutionPlan::resolve(
         &EngineConfig {
-            tp_size: 4,
+            stage_layout: crate::StageLayout::uniform(4, 1).unwrap(),
             hicache_cpu_gb: 64.0,
             ..EngineConfig::default()
         },
@@ -213,7 +212,7 @@ fn max_context_error_only_suggests_a_kv_codec_switch_while_fp16() {
     // An FP16 family still gets the hint, and it is real advice: the same request fits once INT8.
     let hw2 = full_mesh_v100s(2);
     let million = EngineConfig {
-        tp_size: 2,
+        stage_layout: crate::StageLayout::uniform(2, 1).unwrap(),
         max_context: 1_048_576,
         strict_plan: true,
         ..EngineConfig::default()
@@ -243,7 +242,7 @@ fn max_context_error_only_suggests_a_kv_codec_switch_while_fp16() {
 
     // A family that already stores INT8 cannot gain from the hint, so it is left out.
     let impossible = EngineConfig {
-        tp_size: 2,
+        stage_layout: crate::StageLayout::uniform(2, 1).unwrap(),
         max_context: 100_000_000,
         strict_plan: true,
         ..EngineConfig::default()
@@ -350,7 +349,7 @@ fn muse_glimmer_plan_resolves_nvfp4_and_bf16_defaults() {
 
     nvfp4.has_dflash2 = true;
     let cfg = EngineConfig {
-        tp_size: 4,
+        stage_layout: crate::StageLayout::uniform(4, 1).unwrap(),
         mtp_steps: 7,
         ..EngineConfig::default()
     };
@@ -423,7 +422,7 @@ fn sm86_tp2_nvlink_plan_and_mixed_sm_rejection() {
     assert_eq!(model.quant_scheme, QuantScheme::Fp8Block);
 
     let cfg = EngineConfig {
-        tp_size: 2,
+        stage_layout: crate::StageLayout::uniform(2, 1).unwrap(),
         strict_plan: true,
         ..EngineConfig::default()
     };
@@ -474,7 +473,7 @@ fn sm80_a100_plan_and_mixed_sm_rejection() {
     assert_eq!(model.quant_scheme, QuantScheme::Fp8Block);
 
     let cfg = EngineConfig {
-        tp_size: 1,
+        stage_layout: crate::StageLayout::uniform(1, 1).unwrap(),
         strict_plan: true,
         ..EngineConfig::default()
     };
@@ -490,7 +489,7 @@ fn sm80_a100_plan_and_mixed_sm_rejection() {
     hw2[1].device_id = 1;
     hw2[1].sm_minor = 6;
     let cfg_tp2 = EngineConfig {
-        tp_size: 2,
+        stage_layout: crate::StageLayout::uniform(2, 1).unwrap(),
         strict_plan: true,
         ..EngineConfig::default()
     };
@@ -533,7 +532,7 @@ fn sm75_tp2_nvlink_plan_and_mixed_sm_rejection() {
     assert_eq!(model.quant_scheme, QuantScheme::Fp8Block);
 
     let cfg = EngineConfig {
-        tp_size: 2,
+        stage_layout: crate::StageLayout::uniform(2, 1).unwrap(),
         max_concurrency: 8,
         strict_plan: true,
         ..EngineConfig::default()
@@ -561,7 +560,7 @@ fn sharded_qsa_needs_the_sm70_scorer_on_every_rank() {
         dim: 128,
     };
     let cfg = EngineConfig {
-        tp_size: 2,
+        stage_layout: crate::StageLayout::uniform(2, 1).unwrap(),
         strict_plan: false,
         max_context: 4096,
         ..EngineConfig::default()
@@ -592,7 +591,7 @@ fn a_host_backed_kv_pool_leaves_its_prefix_share_to_the_states() {
     let q4 = |hicache_cpu_gb: f32| {
         SM70ExecutionPlan::resolve(
             &EngineConfig {
-                tp_size: 4,
+                stage_layout: crate::StageLayout::uniform(4, 1).unwrap(),
                 hicache_cpu_gb,
                 ..EngineConfig::default()
             },
@@ -655,7 +654,7 @@ fn replicated_kv_does_not_multiply_private_state_when_clamped() {
     let model = qwen4_moe_cfg();
     let mut plan = SM70ExecutionPlan::resolve_with_dcp(
         &EngineConfig {
-            tp_size: 4,
+            stage_layout: crate::StageLayout::uniform(4, 1).unwrap(),
             hicache_cpu_gb: 120.0,
             ..EngineConfig::default()
         },
@@ -680,7 +679,7 @@ fn rejects_duplicate_devices_within_a_tp_group() {
     let hw = full_mesh_v100s(2);
     let model = qwen25_fp16_cfg();
     let mut cfg = EngineConfig {
-        tp_size: 2,
+        stage_layout: crate::StageLayout::uniform(2, 1).unwrap(),
         max_context: 4096,
         devices: vec![1, 0],
         ..EngineConfig::default()
@@ -707,7 +706,7 @@ fn a_card_whose_free_vram_was_not_measured_is_refused() {
     cards[2].free_vram_bytes = None;
     let config = EngineConfig {
         devices: vec![0, 1, 2, 3],
-        tp_size: 4,
+        stage_layout: crate::StageLayout::uniform(4, 1).unwrap(),
         ..EngineConfig::default()
     };
     let err = SM70ExecutionPlan::resolve(&config, &cards, &deepseek_v41_cfg())
@@ -720,7 +719,7 @@ fn a_card_whose_free_vram_was_not_measured_is_refused() {
 fn k8v4_is_rejected_for_unsupported_families_and_bad_head_dims() {
     let hw = full_mesh_v100s(2);
     let k8v4_cfg = EngineConfig {
-        tp_size: 2,
+        stage_layout: crate::StageLayout::uniform(2, 1).unwrap(),
         max_context: 4096,
         kv_codec: KvCodecKind::K8V4,
         ..EngineConfig::default()

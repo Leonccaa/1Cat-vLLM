@@ -38,7 +38,7 @@ pub(crate) fn family_aux_headroom_bytes(
                 .saturating_mul(4)
         }
         ModelFamily::MuseGlimmer => {
-            let local_v = (model_cfg.vocab_size as u64).div_ceil(config.tp_size.max(1) as u64);
+            let local_v = (model_cfg.vocab_size as u64).div_ceil(config.tp_size().max(1) as u64);
             // Keep conservative QPN8/QPN4 headroom when no `.1cw` manifest is available;
             // skip it when the manifest proves `lm_head` is quantized (NVFP4/FP8/INT8).
             let fp16_lm_head = pack_probe.is_none_or(|p| p.has_fp16_lm_head);
@@ -107,7 +107,7 @@ pub(crate) fn ring_split(
     let global = (layers / 4).max(1);
     let swa_main = layers.saturating_sub(global);
     let swa_draft = drafter_kv_layers as usize;
-    let local_kv = (model_cfg.num_key_value_heads / config.tp_size.max(1)).max(1);
+    let local_kv = (model_cfg.num_key_value_heads / config.tp_size().max(1)).max(1);
     let max_batch = config.max_concurrency.clamp(1, 64);
 
     // 1. Measure active-only SWA ring bytes (0 prefix slots) so prefix sizing sees exact free VRAM.
@@ -187,7 +187,7 @@ mod tests {
     #[test]
     fn issue_2228_nvfp4_glimmer_skips_phantom_fp16_lm_head_qpn_charge() {
         let cfg = EngineConfig {
-            tp_size: 1,
+            stage_layout: crate::StageLayout::uniform(1, 1).unwrap(),
             mtp_steps: 7,
             ..EngineConfig::default()
         };
@@ -260,7 +260,7 @@ mod tests {
         .expect("glimmer model config");
         let split = |codec: crate::KvCodecKind| -> GlimmerRingSplit {
             let cfg = EngineConfig {
-                tp_size: 2,
+                stage_layout: crate::StageLayout::uniform(2, 1).unwrap(),
                 block_size: 16,
                 kv_codec: codec,
                 enable_prefix_cache: false,

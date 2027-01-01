@@ -326,7 +326,7 @@ fn evaluate_single(
         } else {
             0
         };
-        let gdn_slot = gdn_slot_bytes_per_rank(model_cfg, config.tp_size);
+        let gdn_slot = gdn_slot_bytes_per_rank(model_cfg, config.tp_size());
         let lane_extra_gdn = if prefill_lane.enabled {
             (prefill_lane.max_concurrent_jobs as u64).saturating_mul(gdn_slot)
         } else {
@@ -464,18 +464,18 @@ fn compute_generic_vram_budget(
     let usable_vram_bytes = requested_bytes.min(free_vram_bytes);
     let bpe = bytes_per_linear_param(model_cfg);
 
-    let tp = config.tp_size as f64;
-    let pp = config.pp_size.max(1) as f64;
+    let tp = config.tp_size() as f64;
+    let pp = config.pp_size().max(1) as f64;
     let h = model_cfg.hidden_size as f64;
     let vocab_bytes = (model_cfg.vocab_size as f64) * h * 2.0;
     let lm_head_bytes = if model_cfg.tie_word_embeddings {
         0.0
-    } else if config.tp_size > 1 && model_cfg.vocab_size.is_multiple_of(config.tp_size) {
+    } else if config.tp_size() > 1 && model_cfg.vocab_size.is_multiple_of(config.tp_size()) {
         vocab_bytes / tp
     } else {
         vocab_bytes
     };
-    let embed_and_lm_bytes = if config.pp_size > 1 {
+    let embed_and_lm_bytes = if config.pp_size() > 1 {
         vocab_bytes.max(lm_head_bytes)
     } else {
         vocab_bytes + lm_head_bytes
@@ -548,7 +548,7 @@ fn compute_generic_vram_budget(
     };
 
     let max_tokens = prefill_chunk.max(config.max_concurrency).max(256) as u64;
-    let inter_local = (model_cfg.intermediate_size / config.tp_size).max(1024) as u64;
+    let inter_local = (model_cfg.intermediate_size / config.tp_size()).max(1024) as u64;
     let h_u64 = model_cfg.hidden_size as u64;
     let act_buffers = max_tokens * (8 * h_u64 + 4 * inter_local) * 2;
     let logits_bytes = (config.max_concurrency.max(16) as u64) * (model_cfg.vocab_size as u64) * 4;
@@ -557,8 +557,8 @@ fn compute_generic_vram_budget(
         .saturating_add(max_tokens * (2 * inter_local) * 2)
         .min(256 * MIB);
     let gdn_wy_ws = if model_cfg.num_gdn_layers() > 0 {
-        let k_h = (model_cfg.linear_num_key_heads / config.tp_size).max(1) as u64;
-        let v_h = (model_cfg.linear_num_value_heads / config.tp_size).max(1) as u64;
+        let k_h = (model_cfg.linear_num_key_heads / config.tp_size()).max(1) as u64;
+        let v_h = (model_cfg.linear_num_value_heads / config.tp_size()).max(1) as u64;
         max_tokens.saturating_mul(k_h * 512 + v_h * 1160)
     } else {
         0
@@ -574,9 +574,9 @@ fn compute_generic_vram_budget(
         ModelFamily::MuseGlimmer => 256 * MIB,
         _ => 512 * MIB,
     };
-    let local_q = (model_cfg.num_attention_heads / config.tp_size).max(1);
+    let local_q = (model_cfg.num_attention_heads / config.tp_size()).max(1);
     let dcp_scratch_bytes = estimate_dcp_scratch_bytes(
-        config.tp_size,
+        config.tp_size(),
         dcp_size,
         max_tokens as usize,
         local_q,
@@ -612,10 +612,10 @@ fn compute_generic_vram_budget(
         0
     };
     let gdn_slots = ((config.max_concurrency + 4) as u64).max(mtp_gdn_slots) + 1;
-    let local_qkv = (model_cfg.gdn_qkv_dim() / config.tp_size) as u64;
-    let local_k_heads = (model_cfg.linear_num_key_heads / config.tp_size) as u64;
-    let local_v_heads = (model_cfg.linear_num_value_heads / config.tp_size) as u64;
-    let gdn_slot_bytes = gdn_slot_bytes_per_rank(model_cfg, config.tp_size);
+    let local_qkv = (model_cfg.gdn_qkv_dim() / config.tp_size()) as u64;
+    let local_k_heads = (model_cfg.linear_num_key_heads / config.tp_size()) as u64;
+    let local_v_heads = (model_cfg.linear_num_value_heads / config.tp_size()) as u64;
+    let gdn_slot_bytes = gdn_slot_bytes_per_rank(model_cfg, config.tp_size());
     let gdn_prefix_slots = if config.enable_prefix_cache && gdn_slot_bytes > 0 {
         ((384 * MIB) / gdn_slot_bytes).min(16)
     } else {
@@ -637,10 +637,10 @@ fn compute_generic_vram_budget(
     let kv_cache_bytes = usable_vram_bytes.saturating_sub(reserved);
 
     let df_kv = pack_probe.and_then(|p| p.df_kv_geom);
-    let mtp_kv_layers = extra_mtp_kv_layers(model_cfg, mtp_steps, config.tp_size, df_kv);
-    let local_full_layers = model_cfg.num_kv_layers().div_ceil(config.pp_size.max(1));
+    let mtp_kv_layers = extra_mtp_kv_layers(model_cfg, mtp_steps, config.tp_size(), df_kv);
+    let local_full_layers = model_cfg.num_kv_layers().div_ceil(config.pp_size().max(1));
     let full_layers = (local_full_layers as u64 + mtp_kv_layers).max(1);
-    let local_kv_heads = (model_cfg.num_key_value_heads / config.tp_size).max(1) as u64;
+    let local_kv_heads = (model_cfg.num_key_value_heads / config.tp_size()).max(1) as u64;
     let head_dim = model_cfg.head_dim as u64;
     let block_size = config.block_size as u64;
     let kv_block_bytes_per_layer = config.kv_codec.bytes_per_block(
@@ -656,19 +656,21 @@ fn compute_generic_vram_budget(
         let (bpb, slot_bytes) = if model_cfg.family == ModelFamily::GlmLoop {
             model_cfg.glm_loop.kv_budget_terms(
                 model_cfg.num_hidden_layers,
-                config.pp_size,
+                config.pp_size(),
                 block_size,
                 dcp_div,
             )
         } else {
-            let comp_rows = if config.pp_size >= 4 && model_cfg.num_hidden_layers == 40 {
+            let comp_rows = if config.pp_size() >= 4 && model_cfg.num_hidden_layers == 40 {
                 block_size
-            } else if config.pp_size == 2 && model_cfg.num_hidden_layers == 40 {
+            } else if config.pp_size() == 2 && model_cfg.num_hidden_layers == 40 {
                 (block_size * 3) / 2
             } else {
                 (block_size * 5) / 2
             };
-            let local_l = model_cfg.num_hidden_layers.div_ceil(config.pp_size.max(1));
+            let local_l = model_cfg
+                .num_hidden_layers
+                .div_ceil(config.pp_size().max(1));
             (
                 (comp_rows * 680).div_ceil(dcp_div),
                 (local_l as u64).saturating_mul(144 * 512 * 2 + 2 * 512 * 4),

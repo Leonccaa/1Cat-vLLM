@@ -126,7 +126,7 @@ impl ModelContext {
     ) -> Self {
         Self {
             rank,
-            tp_size: plan.tp_size,
+            tp_size: plan.tp_size(),
             vocab_size,
             hidden_size,
             rms_eps,

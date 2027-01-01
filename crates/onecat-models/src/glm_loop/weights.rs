@@ -85,7 +85,7 @@ pub(super) fn load_stage_weights(
             vocab_size,
             hidden_size,
             rank,
-            plan.tp_size,
+            plan.tp_size(),
         )?;
         ve.alloc_scratch(sess, max_step_tokens, stream)?;
         Some(ve)
@@ -110,7 +110,7 @@ pub(super) fn load_stage_weights(
             vocab_size,
             hidden_size,
             rank,
-            plan.tp_size,
+            plan.tp_size(),
         )?;
         ve.alloc_scratch(sess, max_step_tokens.max(max_verify_rows), stream)?;
         Some(ve)
@@ -125,7 +125,7 @@ pub(super) fn load_stage_weights(
         .get_opt("norm.weight")
         .map_or(DevicePtr::null(), |(_, p)| DevicePtr::from_raw(p));
 
-    let tp_size = plan.tp_size.max(1);
+    let tp_size = plan.tp_size().max(1);
     let (lm_weight, lm_sharded, vocab_local, vocab_offset) = match LinearWeight::resolve_opt(
         arena, "lm_head",
     )? {
@@ -149,7 +149,7 @@ pub(super) fn load_stage_weights(
         sess,
         LmHeadConfig {
             rank,
-            tp_size: plan.tp_size,
+            tp_size: plan.tp_size(),
             vocab_size,
             hidden_size,
             vocab_local,
@@ -183,7 +183,7 @@ pub(super) fn load_stage_weights(
     }
 
     let num_experts = model_cfg.num_experts as i32;
-    let moe_inter_local = (model_cfg.moe_intermediate_size / plan.tp_size.max(1)) as i32;
+    let moe_inter_local = (model_cfg.moe_intermediate_size / plan.tp_size().max(1)) as i32;
     let shared_inter_local = moe_inter_local;
 
     // Temporary prepack workspace (reused across all local MoE layers, freed immediately after load).
@@ -355,18 +355,18 @@ pub(super) fn load_stage_weights(
                     n: kv_n,
                     k: kv_k,
                 },
-            ) if plan.tp_size > 1
+            ) if plan.tp_size() > 1
                 && *q_k == hidden_size
                 && *kv_k == hidden_size
                 && *q_bk >= *q_k
                 && *kv_bk >= *kv_k
-                && (hidden_size as usize).is_multiple_of(plan.tp_size) =>
+                && (hidden_size as usize).is_multiple_of(plan.tp_size()) =>
             {
-                let k_local = hidden_size / (plan.tp_size as i32);
+                let k_local = hidden_size / (plan.tp_size() as i32);
                 let n_fused = *q_n + *kv_n;
                 let fused_bytes = (n_fused as usize) * (k_local as usize);
                 let qa_bytes = (*q_n as usize) * (*q_k as usize);
-                let local_q_heads = (model_cfg.num_attention_heads / plan.tp_size) as i32;
+                let local_q_heads = (model_cfg.num_attention_heads / plan.tp_size()) as i32;
                 let qb_dim =
                     local_q_heads * (super::types::GLM_QK_NOPE_DIM + super::types::GLM_ROPE_DIM);
                 if (k_local % 32) == 0

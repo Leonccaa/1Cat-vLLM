@@ -115,8 +115,8 @@ pub(super) fn start_pp_engine(
     let pd_orchestrator = PdOrchestrator::new(
         plan.scheduler.pd_role,
         config.effective_served_name(),
-        plan.pp_size,
-        plan.tp_size,
+        plan.pp_size(),
+        plan.tp_size(),
         plan.dcp_size,
         plan.block_size,
         plan.max_context,
@@ -202,7 +202,7 @@ pub(super) fn build_pp_scheduler(
     )
     .with_vocab_size(model_cfg.vocab_size)
     .with_model_family(model_cfg.family)
-    .with_pp_stages(plan.pp_size)
+    .with_pp_stages(plan.pp_size())
     .with_spec_dynamic(plan.spec_dynamic)
     .with_jump_forward(false)
     .with_disable_local_prefill_prefix_reuse(
