@@ -11032,6 +11032,111 @@ const EXPECTED_LAYOUT: &[(&str, Option<&str>, usize)] = &[
         offset_of!(ffi::OnecatMoeMxfp4LatentDesc, routed_scale),
     ),
     (
+        "OnecatMoeMxfp4LatentDesc",
+        Some("trellis_codebooks"),
+        offset_of!(ffi::OnecatMoeMxfp4LatentDesc, trellis_codebooks),
+    ),
+    (
+        "OnecatMoeMxfp4LatentDesc",
+        Some("trellis_rate_id"),
+        offset_of!(ffi::OnecatMoeMxfp4LatentDesc, trellis_rate_id),
+    ),
+    (
+        "OnecatMoeMxfp4LatentDesc",
+        Some("trellis_words_per_sg"),
+        offset_of!(ffi::OnecatMoeMxfp4LatentDesc, trellis_words_per_sg),
+    ),
+    (
+        "OnecatMoeMxfp4LatentDesc",
+        Some("trellis_w2_bit_offset"),
+        offset_of!(ffi::OnecatMoeMxfp4LatentDesc, trellis_w2_bit_offset),
+    ),
+    (
+        "OnecatMoeMxfp4LatentDesc",
+        Some("trellis_inter_gathered"),
+        offset_of!(ffi::OnecatMoeMxfp4LatentDesc, trellis_inter_gathered),
+    ),
+    (
+        "OnecatMoeMxfp4LatentDesc",
+        Some("trellis_phase"),
+        offset_of!(ffi::OnecatMoeMxfp4LatentDesc, trellis_phase),
+    ),
+    (
+        "OnecatMoeMxfp4LatentDesc",
+        Some("trellis_tp_rank"),
+        offset_of!(ffi::OnecatMoeMxfp4LatentDesc, trellis_tp_rank),
+    ),
+    (
+        "OnecatMoeMxfp4LatentDesc",
+        Some("trellis_tp_size"),
+        offset_of!(ffi::OnecatMoeMxfp4LatentDesc, trellis_tp_size),
+    ),
+    (
+        "OnecatMoeTrellisPrepackDesc",
+        None,
+        size_of::<ffi::OnecatMoeTrellisPrepackDesc>(),
+    ),
+    (
+        "OnecatMoeTrellisPrepackDesc",
+        Some("raw_w1_codes"),
+        offset_of!(ffi::OnecatMoeTrellisPrepackDesc, raw_w1_codes),
+    ),
+    (
+        "OnecatMoeTrellisPrepackDesc",
+        Some("raw_w1_scales"),
+        offset_of!(ffi::OnecatMoeTrellisPrepackDesc, raw_w1_scales),
+    ),
+    (
+        "OnecatMoeTrellisPrepackDesc",
+        Some("raw_w2_codes"),
+        offset_of!(ffi::OnecatMoeTrellisPrepackDesc, raw_w2_codes),
+    ),
+    (
+        "OnecatMoeTrellisPrepackDesc",
+        Some("raw_w2_scales"),
+        offset_of!(ffi::OnecatMoeTrellisPrepackDesc, raw_w2_scales),
+    ),
+    (
+        "OnecatMoeTrellisPrepackDesc",
+        Some("dst_w1_codes"),
+        offset_of!(ffi::OnecatMoeTrellisPrepackDesc, dst_w1_codes),
+    ),
+    (
+        "OnecatMoeTrellisPrepackDesc",
+        Some("dst_w1_scales"),
+        offset_of!(ffi::OnecatMoeTrellisPrepackDesc, dst_w1_scales),
+    ),
+    (
+        "OnecatMoeTrellisPrepackDesc",
+        Some("dst_w2_codes"),
+        offset_of!(ffi::OnecatMoeTrellisPrepackDesc, dst_w2_codes),
+    ),
+    (
+        "OnecatMoeTrellisPrepackDesc",
+        Some("dst_w2_scales"),
+        offset_of!(ffi::OnecatMoeTrellisPrepackDesc, dst_w2_scales),
+    ),
+    (
+        "OnecatMoeTrellisPrepackDesc",
+        Some("num_experts"),
+        offset_of!(ffi::OnecatMoeTrellisPrepackDesc, num_experts),
+    ),
+    (
+        "OnecatMoeTrellisPrepackDesc",
+        Some("hidden_size"),
+        offset_of!(ffi::OnecatMoeTrellisPrepackDesc, hidden_size),
+    ),
+    (
+        "OnecatMoeTrellisPrepackDesc",
+        Some("intermediate_size"),
+        offset_of!(ffi::OnecatMoeTrellisPrepackDesc, intermediate_size),
+    ),
+    (
+        "OnecatMoeTrellisPrepackDesc",
+        Some("rate_id"),
+        offset_of!(ffi::OnecatMoeTrellisPrepackDesc, rate_id),
+    ),
+    (
         "OnecatDcpTokenSparseMqaDesc",
         None,
         size_of::<ffi::OnecatDcpTokenSparseMqaDesc>(),

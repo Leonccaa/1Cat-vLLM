@@ -13,6 +13,7 @@ use crate::pack_mistral5::{
     LAYER_NORM_KEYS, Mistral5ExpertQuant, Mistral5PackOptions, Mistral5Spec,
     detect_expert_quant_in_layer, detect_moe_prefix, layer_has_any_weights,
 };
+use crate::pack_mistral5_gdp::{fuse_gdp_wqkv_entries, shard_gdp_householder_rows};
 use crate::pack_mistral5_moe::emit_mistral5_experts;
 use crate::pack_ops::dequant_fp8_block_to_fp16;
 use crate::pack_qwen4_aux::{
@@ -32,57 +33,6 @@ const WIDE_RES_LOGIT_KEYS: &[&str] = &[
     "shortcut_moe_reader.read_logit",
 ];
 
-/// Shards a GDP Householder row-major buffer (`num_heads * householder * head_dim` rows) across
-/// tensor-parallel ranks (`heads_major = true`: contiguous `[H/tp, R, D]`; `false`: interleaved
-/// `[R, H, D]` gathering `[h_idx * num_heads + head_slice]`).
-#[allow(clippy::too_many_arguments)]
-pub fn shard_gdp_householder_rows(
-    bytes: &[u8],
-    num_heads: usize,
-    householder: usize,
-    head_dim: usize,
-    row_bytes_per_elem: usize,
-    tp_rank: usize,
-    tp_size: usize,
-    heads_major: bool,
-) -> Result<Vec<u8>> {
-    if tp_size == 0 || tp_rank >= tp_size {
-        bail!("invalid GDP TP rank {tp_rank} for tp_size={tp_size}");
-    }
-    if num_heads == 0 || !num_heads.is_multiple_of(tp_size) {
-        bail!("GDP num_heads={num_heads} is not divisible by tp_size={tp_size}");
-    }
-    if householder == 0 || head_dim == 0 || row_bytes_per_elem == 0 {
-        bail!(
-            "invalid GDP Householder dims: r={householder}, hd={head_dim}, rb={row_bytes_per_elem}"
-        );
-    }
-    let expected = num_heads
-        .checked_mul(householder)
-        .and_then(|v| v.checked_mul(head_dim))
-        .and_then(|v| v.checked_mul(row_bytes_per_elem))
-        .ok_or_else(|| anyhow::anyhow!("GDP Householder byte length overflow"))?;
-    if bytes.len() != expected {
-        bail!(
-            "GDP Householder byte len {} != expected {expected}",
-            bytes.len()
-        );
-    }
-    let (local_heads, hd_bytes) = (num_heads / tp_size, head_dim * row_bytes_per_elem);
-    let head_start = tp_rank * local_heads;
-    if heads_major {
-        let start = head_start * householder * hd_bytes;
-        return Ok(bytes[start..start + local_heads * householder * hd_bytes].to_vec());
-    }
-    let chunk = local_heads * hd_bytes;
-    let mut out = Vec::with_capacity(householder * chunk);
-    for hh in 0..householder {
-        let start = (hh * num_heads + head_start) * hd_bytes;
-        out.extend_from_slice(&bytes[start..start + chunk]);
-    }
-    Ok(out)
-}
-
 fn is_dsa_layer(store: &RawSafetensorsStore, lp: &str) -> bool {
     !store.has(&format!("{lp}.attention.w_beta.weight"))
         && (store.has(&format!("{lp}.attention.indexer.wk.weight"))
@@ -95,10 +45,20 @@ fn sharded(
     shape: Vec<i64>,
     per_rank: Vec<Vec<u8>>,
 ) -> PreparedShardedEntry {
+    sharded_with_layout(name, dtype, "row_major", shape, per_rank)
+}
+
+fn sharded_with_layout(
+    name: String,
+    dtype: &'static str,
+    layout: &'static str,
+    shape: Vec<i64>,
+    per_rank: Vec<Vec<u8>>,
+) -> PreparedShardedEntry {
     PreparedShardedEntry {
         name,
         dtype,
-        layout: "row_major",
+        layout,
         shape,
         per_rank,
     }
@@ -188,11 +148,144 @@ fn read_linear_as_fp16(
     Ok((f16, wm.shape.clone()))
 }
 
+const FP8_SCALE_SUFFIXES: &[&str] = &["qscale_weight", "weight_scale_inv", "weight_scale", "scale"];
+
+fn resolve_fp8_scale_key(store: &RawSafetensorsStore, src_prefix: &str) -> Option<String> {
+    FP8_SCALE_SUFFIXES
+        .iter()
+        .map(|s| format!("{src_prefix}.{s}"))
+        .find(|k| store.has(k))
+}
+
+/// Official NemoChonk / LookAtMyQuant-FP8 spine uses 1x32 block scales `[N, K/32]`.
+/// Anything else falls back to dequantizing to FP16 rather than writing a wrong layout.
+fn native_fp8_scale_shape(shape: &[usize], rows: usize, cols: usize) -> bool {
+    let kb = cols / 32;
+    matches!(shape, [sr, sc] if *sr == rows && (*sc == kb || *sc == 1))
+}
+
+fn is_native_fp8_linear(store: &RawSafetensorsStore, src_prefix: &str) -> bool {
+    let wk = format!("{src_prefix}.weight");
+    let Some(wm) = store.meta(&wk) else {
+        return false;
+    };
+    if wm.dtype != RawStDtype::Fp8E4m3 || wm.shape.len() != 2 || wm.shape[1] % 32 != 0 {
+        return false;
+    }
+    resolve_fp8_scale_key(store, src_prefix).is_some_and(|sk| {
+        store
+            .meta(&sk)
+            .is_some_and(|sm| native_fp8_scale_shape(&sm.shape, wm.shape[0], wm.shape[1]))
+    })
+}
+
+fn read_fp8_scale_bytes(
+    store: &RawSafetensorsStore,
+    src_prefix: &str,
+) -> Result<(Vec<u8>, Vec<usize>)> {
+    let sk = resolve_fp8_scale_key(store, src_prefix)
+        .ok_or_else(|| anyhow::anyhow!("missing FP8 scale for '{src_prefix}'"))?;
+    let sm = store
+        .meta(&sk)
+        .ok_or_else(|| anyhow::anyhow!("missing '{sk}'"))?;
+    let (sr, sc) = match sm.shape.as_slice() {
+        [sr, sc] => (*sr, *sc),
+        [sr] => (*sr, 1),
+        [] => (1, 1),
+        other => bail!("unsupported FP8 scale shape {other:?} for '{sk}'"),
+    };
+    Ok((
+        bytes_to_f32_raw(sm.dtype, &store.read_tensor(&sk)?)?,
+        vec![sr, sc],
+    ))
+}
+
+pub(crate) fn prepare_rep_linear_fp8(
+    store: &RawSafetensorsStore,
+    src_prefix: &str,
+    dst_prefix: &str,
+) -> Result<Vec<PreparedRepEntry>> {
+    let wk = format!("{src_prefix}.weight");
+    let wm = store
+        .meta(&wk)
+        .ok_or_else(|| anyhow::anyhow!("missing '{wk}'"))?;
+    let (scale, s_shape) = read_fp8_scale_bytes(store, src_prefix)?;
+    Ok(vec![
+        PreparedRepEntry {
+            name: format!("{dst_prefix}.weight"),
+            bytes: store.read_tensor(&wk)?,
+            dtype: wm.dtype.onecw_name(),
+            layout: "fp8_block32",
+            shape: wm.shape.iter().map(|&d| d as i64).collect(),
+        },
+        PreparedRepEntry {
+            name: format!("{dst_prefix}.weight_scale_inv"),
+            bytes: scale,
+            dtype: "fp32",
+            layout: "fp8_block32",
+            shape: s_shape.iter().map(|&d| d as i64).collect(),
+        },
+    ])
+}
+
+pub(crate) fn prepare_sharded_linear_fp8(
+    store: &RawSafetensorsStore,
+    src_prefix: &str,
+    dst_prefix: &str,
+    axis: usize,
+    tp: usize,
+) -> Result<Vec<PreparedShardedEntry>> {
+    let wk = format!("{src_prefix}.weight");
+    let wm = store
+        .meta(&wk)
+        .ok_or_else(|| anyhow::anyhow!("missing '{wk}'"))?;
+    if wm.shape.len() != 2 || !wm.shape[axis].is_multiple_of(tp) {
+        bail!(
+            "'{wk}' shape {:?} invalid for axis={axis} tp={tp}",
+            wm.shape
+        );
+    }
+    let (s_bytes, s_shape) = read_fp8_scale_bytes(store, src_prefix)?;
+    let (sr, sc) = (s_shape[0], s_shape[1]);
+    let w_raw = store.read_tensor(&wk)?;
+    let (w_ranks, w_shape) = shard_2d(&w_raw, &wm.shape, 1, axis, tp)?;
+    let (s_ranks, s_shape_out) = if axis == 0 {
+        if sr == 1 {
+            (vec![s_bytes.clone(); tp], vec![1i64, sc as i64])
+        } else {
+            shard_2d(&s_bytes, &[sr, sc], 4, 0, tp)?
+        }
+    } else if sc == 1 {
+        (vec![s_bytes.clone(); tp], vec![sr as i64, 1i64])
+    } else {
+        shard_2d(&s_bytes, &[sr, sc], 4, 1, tp)?
+    };
+    Ok(vec![
+        sharded_with_layout(
+            format!("{dst_prefix}.weight"),
+            wm.dtype.onecw_name(),
+            "fp8_block32",
+            w_shape,
+            w_ranks,
+        ),
+        sharded_with_layout(
+            format!("{dst_prefix}.weight_scale_inv"),
+            "fp32",
+            "fp8_block32",
+            s_shape_out,
+            s_ranks,
+        ),
+    ])
+}
+
 pub(crate) fn prepare_rep_linear_fp16(
     store: &RawSafetensorsStore,
     src_prefix: &str,
     dst_prefix: &str,
 ) -> Result<Vec<PreparedRepEntry>> {
+    if is_native_fp8_linear(store, src_prefix) {
+        return prepare_rep_linear_fp8(store, src_prefix, dst_prefix);
+    }
     let (f16, shape) = read_linear_as_fp16(store, src_prefix, packer_threads())?;
     let mut out = vec![PreparedRepEntry {
         name: format!("{dst_prefix}.weight"),
@@ -241,6 +334,9 @@ pub(crate) fn prepare_sharded_linear_fp16(
     tp: usize,
     max_threads: usize,
 ) -> Result<Vec<PreparedShardedEntry>> {
+    if is_native_fp8_linear(store, src_prefix) {
+        return prepare_sharded_linear_fp8(store, src_prefix, dst_prefix, axis, tp);
+    }
     let (f16, sh) = read_linear_as_fp16(store, src_prefix, max_threads)?;
     if sh.len() != 2 || !sh[axis].is_multiple_of(tp) {
         bail!("'{src_prefix}.weight' shape {sh:?} invalid for axis={axis} tp={tp}");
@@ -511,68 +607,6 @@ pub(crate) fn prepare_mistral5_rep_layer(
         )?;
     }
     Ok(out)
-}
-
-fn fuse_gdp_wqkv_entries(
-    entries: &mut Vec<PreparedShardedEntry>,
-    da: &str,
-    tp: usize,
-) -> Result<()> {
-    let keys = [
-        format!("{da}.wq.weight"),
-        format!("{da}.wk.weight"),
-        format!("{da}.wv.weight"),
-        format!("{da}.wo_gate.weight"),
-        format!("{da}.w_decay.weight"),
-        format!("{da}.w_beta.weight"),
-    ];
-    if !keys.iter().all(|k| entries.iter().any(|e| e.name == *k)) {
-        return Ok(());
-    }
-    let mut parts = Vec::with_capacity(keys.len());
-    for k in &keys {
-        let Some(idx) = entries.iter().position(|e| e.name == *k) else {
-            return Ok(());
-        };
-        parts.push(entries.remove(idx));
-    }
-    let cols = parts[0].shape.get(1).copied().unwrap_or(0) as usize;
-    let mut total_rows = 0usize;
-    for p in &parts {
-        if p.dtype != "fp16"
-            || p.shape.len() != 2
-            || p.shape[1] as usize != cols
-            || p.per_rank.len() != tp
-        {
-            bail!(
-                "fuse_gdp_wqkv_entries: incompatible entry '{}' ({:?}, {})",
-                p.name,
-                p.shape,
-                p.dtype
-            );
-        }
-        total_rows += p.shape[0] as usize;
-    }
-    let padded_rows = total_rows.next_multiple_of(32);
-    let pad_bytes = (padded_rows - total_rows) * cols * 2;
-    let total_bytes = padded_rows * cols * 2;
-    let mut per_rank = Vec::with_capacity(tp);
-    for r in 0..tp {
-        let mut buf = Vec::with_capacity(total_bytes);
-        for p in &parts {
-            buf.extend_from_slice(&p.per_rank[r]);
-        }
-        buf.resize(buf.len() + pad_bytes, 0);
-        per_rank.push(buf);
-    }
-    entries.push(PreparedShardedEntry {
-        name: format!("{da}.wqkv_gate.weight"),
-        dtype: "fp16",
-        layout: "row_major",
-        shape: vec![padded_rows as i64, cols as i64],
-        per_rank,
-    });
-    Ok(())
 }
 
 fn prepare_gdp_entries(

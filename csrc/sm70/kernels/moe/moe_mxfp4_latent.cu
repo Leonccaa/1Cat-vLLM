@@ -19,6 +19,9 @@
 #include <atomic>
 #include <type_traits>
 
+OnecatStatus onecat_trellis_latent_forward_impl(
+    const OnecatMoeMxfp4LatentDesc* desc, cudaStream_t cu);
+
 namespace {
 
 using onecat::sm70::align_up_size;
@@ -921,6 +924,23 @@ OnecatStatus moe_latent_forward_dispatch(const OnecatMoeMxfp4LatentDesc* desc,
 
 }  // namespace
 
+void onecat_moe_latent_fused_router(
+    const float* logits, const float* biases, int32_t* out_ids, float* out_weights,
+    int32_t* perm, int32_t* gids, int32_t* goff, int M, int E, int top_k,
+    int ngroups_max, float routed_scale, cudaStream_t cu) {
+  const int S = M * top_k;
+  if (M > 0 && M <= 6 && S <= 64 && E <= 512 && top_k <= 16) {
+    onecat::sm70::moe_detail::moe_latent_sigmoid_topk_plan_kernel
+        <<<1, static_cast<unsigned>(M * 32), 0, cu>>>(
+            logits, biases, out_ids, out_weights, perm, gids, goff, M, E, top_k,
+            ngroups_max, routed_scale);
+  } else {
+    onecat::sm70::moe_detail::moe_latent_sigmoid_topk_plan_mid_kernel<<<1, 512, 0, cu>>>(
+        logits, biases, out_ids, out_weights, perm, gids, goff, M, E, top_k,
+        ngroups_max, routed_scale);
+  }
+}
+
 extern "C" OnecatStatus onecat_moe_mxfp4_qpn_latent_forward(
     const OnecatMoeMxfp4LatentDesc* desc, OnecatStream stream) {
   if (desc == nullptr) {
@@ -937,10 +957,10 @@ extern "C" OnecatStatus onecat_moe_mxfp4_qpn_latent_forward(
         "(requires H%64==0 and I%64==0)");
     return ONECAT_ERR_INVALID_ARG;
   }
-  if (desc->scale_mode != 0 && desc->scale_mode != 1) {
+  if (desc->scale_mode != 0 && desc->scale_mode != 1 && desc->scale_mode != 2) {
     onecat::detail::set_last_error(
         "onecat_moe_mxfp4_qpn_latent_forward: unsupported scale_mode "
-        "(expected 0=MXFP4_E8M0_32 or 1=NVFP4_FP8_16)");
+        "(expected 0=MXFP4, 1=NVFP4, 2=TRELLIS)");
     return ONECAT_ERR_INVALID_ARG;
   }
   if (desc->num_tokens == 0) {
@@ -996,6 +1016,17 @@ extern "C" OnecatStatus onecat_moe_mxfp4_qpn_latent_forward(
         dg.err, "onecat_moe_mxfp4_qpn_latent_forward");
   }
   const cudaStream_t cu_stream = onecat::detail::unwrap_stream(stream);
+
+  if (desc->scale_mode == 2) {
+    if (desc->trellis_codebooks == nullptr || desc->trellis_rate_id < 0 ||
+        desc->trellis_rate_id > 4 || desc->trellis_words_per_sg < 2 ||
+        desc->trellis_words_per_sg > 3) {
+      onecat::detail::set_last_error(
+          "onecat_moe_mxfp4_qpn_latent_forward: invalid trellis desc");
+      return ONECAT_ERR_INVALID_ARG;
+    }
+    return onecat_trellis_latent_forward_impl(desc, cu_stream);
+  }
 
   if (desc->scale_mode == 0) {
     if (desc->out_fp32) {

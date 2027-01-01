@@ -13,8 +13,8 @@ use serde_json::{Value, json};
 
 use super::*;
 use crate::auto_pack::{HfPackOptions, pack_hf_safetensors_with_options};
+use crate::f16_to_f32;
 use crate::format::ONECW_FLAG_REPLICATED_OMITTED;
-use crate::gguf_dequant::f16_to_f32;
 use crate::onecw_writer::OnecwFile;
 
 type StItem = (String, &'static str, Vec<usize>, Vec<u8>);
@@ -363,33 +363,6 @@ fn build_synthetic_mistral5(dir: &Path, nvfp4: bool, normalized_cfg_only: bool) 
 }
 
 #[test]
-fn shard_gdp_householder_rows_heads_major_and_interleaved() {
-    // 4 heads, householder=3, head_dim=2, 1 byte/row -> 24 sequential row ids 0..24.
-    let buf: Vec<u8> = (0u8..24).collect();
-    // heads_major=true: [H=4, R=3, D=2] -> rank 0 gets 0..12, rank 1 gets 12..24.
-    assert_eq!(
-        shard_gdp_householder_rows(&buf, 4, 3, 2, 1, 0, 2, true).unwrap(),
-        (0u8..12).collect::<Vec<_>>()
-    );
-    assert_eq!(
-        shard_gdp_householder_rows(&buf, 4, 3, 2, 1, 1, 2, true).unwrap(),
-        (12u8..24).collect::<Vec<_>>()
-    );
-    // heads_major=false: [R=3, H=4, D=2] -> rank 1 gathers offsets [4..8) in each of 3 blocks.
-    assert_eq!(
-        shard_gdp_householder_rows(&buf, 4, 3, 2, 1, 1, 2, false).unwrap(),
-        vec![4, 5, 6, 7, 12, 13, 14, 15, 20, 21, 22, 23]
-    );
-    assert_eq!(
-        shard_gdp_householder_rows(&buf, 4, 3, 2, 1, 3, 4, false).unwrap(),
-        vec![6, 7, 14, 15, 22, 23]
-    );
-    assert!(shard_gdp_householder_rows(&buf, 4, 3, 2, 1, 0, 3, true).is_err());
-    assert!(shard_gdp_householder_rows(&buf[..20], 4, 3, 2, 1, 0, 2, true).is_err());
-    assert!(shard_gdp_householder_rows(&buf, 4, 3, 2, 1, 2, 2, true).is_err());
-}
-
-#[test]
 fn mistral5_params_json_auto_detect_mxfp4_tp1_tp2_tp4_and_dedup() {
     let tmp = TmpGuard::new("mxfp4");
     let mdir = tmp.0.join("NemoChonk-Mini");
@@ -528,23 +501,29 @@ fn mistral5_params_json_auto_detect_mxfp4_tp1_tp2_tp4_and_dedup() {
             vec![4 / tpi]
         );
 
-        // Dense FFN FP8 dequantization value check + preserved sharded qscale_weight.
+        // Dense FFN FP8 residency: codes stay FP8 E4M3, scale becomes FP32 `.weight_scale_inv`.
         let w1_t = f0.tensor("layers.1.ffn.ffn.w1.weight").unwrap();
-        assert_eq!(w1_t.dtype, "fp16");
+        assert_eq!(w1_t.dtype, "fp8_e4m3");
+        assert_eq!(w1_t.layout, "fp8_block32");
         assert_eq!(w1_t.shape, vec![128 / tpi, 64]);
         let w1_b = f0
             .read_tensor_bytes("layers.1.ffn.ffn.w1.weight")
             .unwrap()
             .unwrap();
-        assert_eq!(f16_to_f32(u16::from_le_bytes([w1_b[0], w1_b[1]])), 2.0);
-        assert_eq!(
-            shape_of(&f0, "layers.1.ffn.ffn.w1.qscale_weight"),
-            vec![128 / tpi, 2]
-        );
-        assert_eq!(
-            shape_of(&f0, "layers.1.ffn.ffn.w2.qscale_weight"),
-            vec![64, 4 / tpi]
-        );
+        assert_eq!(w1_b[0], 0x38);
+        let s1_t = f0.tensor("layers.1.ffn.ffn.w1.weight_scale_inv").unwrap();
+        assert_eq!(s1_t.dtype, "fp32");
+        assert_eq!(s1_t.layout, "fp8_block32");
+        assert_eq!(s1_t.shape, vec![128 / tpi, 2]);
+        let s1_b = f0
+            .read_tensor_bytes("layers.1.ffn.ffn.w1.weight_scale_inv")
+            .unwrap()
+            .unwrap();
+        assert_eq!(f32::from_le_bytes(s1_b[..4].try_into().unwrap()), 2.0);
+        let s2_t = f0.tensor("layers.1.ffn.ffn.w2.weight_scale_inv").unwrap();
+        assert_eq!(s2_t.dtype, "fp32");
+        assert_eq!(s2_t.layout, "fp8_block32");
+        assert_eq!(s2_t.shape, vec![64, 4 / tpi]);
 
         // DSA + LatentMoE MXFP4 shapes & dtypes.
         assert!(
@@ -713,6 +692,50 @@ fn mistral5_nvfp4_repack_skip_mtp_shard_embed_and_normalized_config() {
     let f0_norm = OnecwFile::open(&out_norm.join("rank0.1cw")).unwrap();
     assert!(!f0_norm.tensor("embed_tokens.weight").unwrap().replicated);
     assert_eq!(shape_of(&f0_norm, "embed_tokens.weight"), vec![8, 64]);
+}
+
+#[test]
+fn mistral5_trellis_mtp_packer_emits_experts() {
+    let tmp = TmpGuard::new("trellis_mtp");
+    let mdir = tmp.0.join("NemoChonk-TrellisMTP");
+    build_synthetic_mistral5(&mdir, false, false);
+    // Synthetic MTP rtr2 expert blob for expert_latent_dim=32, expert_hidden_dim=128, E=4.
+    let record_bytes = 2368usize;
+    fs::write(mdir.join("experts_mtp.bin"), vec![0u8; record_bytes * 4]).unwrap();
+    fs::write(mdir.join("codebooks.bin"), vec![0u8; 49_792]).unwrap();
+    fs::write(
+        mdir.join("trellis_meta.json"),
+        serde_json::to_vec(&json!({
+            "layers": {},
+            "mtp": {"rate": "rtr2", "record_bytes": record_bytes, "file": "experts_mtp.bin"}
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    let out = tmp.0.join("pack");
+    let opts = HfPackOptions {
+        tp_size: 2,
+        dedup_replicated: true,
+        ..HfPackOptions::default()
+    };
+    let summary = pack_hf_safetensors_with_options(&mdir, &out, &opts).unwrap();
+    assert!(summary.has_mtp);
+    let pm = read_json_file(&out.join("pack_meta.json"));
+    assert_eq!(pm["has_mtp"], json!(true));
+    assert_eq!(pm["expert_quant"], json!("trellis"));
+    let f0 = OnecwFile::open(&out.join("rank0.1cw")).unwrap();
+    assert_eq!(
+        shape_of(&f0, "mtp.layers.0.experts.w1.codes"),
+        vec![4, 64, 2]
+    );
+    assert_eq!(
+        shape_of(&f0, "mtp.layers.0.experts.w2.codes"),
+        vec![4, 32, 5]
+    );
+    assert!(f0.tensor("mtp.layers.0.experts.w1.weight_scale").is_some());
+    assert!(f0.tensor("mtp.layers.0.experts.w2.weight_scale").is_some());
+    assert!(f0.tensor("mtp.eh_proj.weight").is_some());
+    assert!(f0.tensor("mtp.layers.0.attention.wq.weight").is_some());
 }
 
 #[test]

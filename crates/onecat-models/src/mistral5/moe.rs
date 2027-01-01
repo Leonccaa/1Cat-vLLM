@@ -3,6 +3,7 @@
 // 1Cat-vLLM 2.3.0 — Mistral 5 (NemoChonk) Shortcut LatentMoE (512E MXFP4/NVFP4 + Clamped-ReLU2
 // Shared Expert + Single-AllReduce Epilogue). Pure safe Rust (zero unsafe, zero panic).
 
+use std::ffi::c_void;
 use std::ptr;
 
 use anyhow::{Result, bail, ensure};
@@ -304,55 +305,95 @@ impl Mistral5ExecView<'_> {
             sh.moe_latent_dim,
             sc.d_moe_normed.len(),
         );
-        let moe_desc = OnecatMoeMxfp4LatentDesc {
-            hidden_states: latent_in.as_ptr(),
-            w1_qcodes: moe.w1_qcodes.as_ptr(),
-            w1_qscales: moe.w1_qscales.as_ptr(),
-            w1_gscales: moe.w1_gscales.as_typed_ptr::<f32>(),
-            w2_qcodes: moe.w2_qcodes.as_ptr(),
-            w2_qscales: moe.w2_qscales.as_ptr(),
-            w2_gscales: moe.w2_gscales.as_typed_ptr::<f32>(),
-            expert_ids: DevicePtr::from_buf(&sc.d_topk_ids).as_typed_ptr::<i32>(),
-            expert_weights: DevicePtr::from_buf(&sc.d_topk_weights).as_typed_ptr::<f32>(),
-            output: if fuse_route_sum_ar {
-                sc.d_moe_normed.as_mut_ptr()
-            } else {
-                sc.d_moe_out.as_mut_ptr()
-            },
-            workspace: ws_raw,
-            workspace_bytes: ws_b,
-            num_tokens,
-            num_experts: sh.num_experts,
-            top_k: sh.top_k,
-            hidden_size: sh.moe_latent_dim,
-            intermediate_size: sh.moe_inter_local,
-            clamp_limit: sh.moe_clamp_limit,
-            scale_mode: moe.scale_mode,
-            out_fp32: false,
-            defer_route_sum: fuse_route_sum_ar,
-            router_logits_fp32: if router_fused_in_moe {
-                DevicePtr::from_buf(&sc.d_router_logits).as_typed_ptr::<f32>()
-            } else {
-                ptr::null()
-            },
-            router_biases: if router_fused_in_moe {
-                moe.router_biases.as_typed_ptr::<f32>()
-            } else {
-                ptr::null()
-            },
-            out_expert_ids: if router_fused_in_moe {
-                DeviceMutPtr::from_buf(&sc.d_topk_ids).as_typed_mut_ptr::<i32>()
-            } else {
-                ptr::null_mut()
-            },
-            out_expert_weights: if router_fused_in_moe {
-                DeviceMutPtr::from_buf(&sc.d_topk_weights).as_typed_mut_ptr::<f32>()
-            } else {
-                ptr::null_mut()
-            },
-            routed_scale: sh.moe_routed_scale,
+        let final_out: *mut c_void = if fuse_route_sum_ar {
+            sc.d_moe_normed.as_mut_ptr()
+        } else {
+            sc.d_moe_out.as_mut_ptr()
         };
-        ops_moe::moe_mxfp4_qpn_latent_forward(&moe_desc, stream)?;
+        let build_desc = |output: *mut c_void,
+                          trellis_phase: i32,
+                          inter_gathered: *const c_void|
+         -> OnecatMoeMxfp4LatentDesc {
+            OnecatMoeMxfp4LatentDesc {
+                hidden_states: latent_in.as_ptr(),
+                w1_qcodes: moe.w1_qcodes.as_ptr(),
+                w1_qscales: moe.w1_qscales.as_ptr(),
+                w1_gscales: moe.w1_gscales.as_typed_ptr::<f32>(),
+                w2_qcodes: moe.w2_qcodes.as_ptr(),
+                w2_qscales: moe.w2_qscales.as_ptr(),
+                w2_gscales: moe.w2_gscales.as_typed_ptr::<f32>(),
+                expert_ids: DevicePtr::from_buf(&sc.d_topk_ids).as_typed_ptr::<i32>(),
+                expert_weights: DevicePtr::from_buf(&sc.d_topk_weights).as_typed_ptr::<f32>(),
+                output,
+                workspace: ws_raw,
+                workspace_bytes: ws_b,
+                num_tokens,
+                num_experts: sh.num_experts,
+                top_k: sh.top_k,
+                hidden_size: sh.moe_latent_dim,
+                intermediate_size: sh.moe_inter_local,
+                clamp_limit: sh.moe_clamp_limit,
+                scale_mode: moe.scale_mode,
+                out_fp32: false,
+                defer_route_sum: fuse_route_sum_ar,
+                router_logits_fp32: if router_fused_in_moe {
+                    DevicePtr::from_buf(&sc.d_router_logits).as_typed_ptr::<f32>()
+                } else {
+                    ptr::null()
+                },
+                router_biases: if router_fused_in_moe {
+                    moe.router_biases.as_typed_ptr::<f32>()
+                } else {
+                    ptr::null()
+                },
+                out_expert_ids: if router_fused_in_moe {
+                    DeviceMutPtr::from_buf(&sc.d_topk_ids).as_typed_mut_ptr::<i32>()
+                } else {
+                    ptr::null_mut()
+                },
+                out_expert_weights: if router_fused_in_moe {
+                    DeviceMutPtr::from_buf(&sc.d_topk_weights).as_typed_mut_ptr::<f32>()
+                } else {
+                    ptr::null_mut()
+                },
+                routed_scale: sh.moe_routed_scale,
+                trellis_codebooks: moe.trellis_codebooks.as_ptr(),
+                trellis_rate_id: moe.trellis_rate_id,
+                trellis_words_per_sg: moe.trellis_words_per_sg,
+                trellis_w2_bit_offset: moe.trellis_w2_bit_offset,
+                trellis_inter_gathered: inter_gathered,
+                trellis_phase,
+                trellis_tp_rank: sh.ctx.rank as i32,
+                trellis_tp_size: tp as i32,
+            }
+        };
+        // LookAtMyQuant trellis experts rotate the 4096-wide expert hidden state
+        // across all TP ranks, so W2 needs the full all-gathered W1 output.
+        if moe.scale_mode == 2 && tp > 1 {
+            let comm_ref = require_comm(comm, "Mistral5 trellis TP all-gather")?;
+            let s = num_tokens_u * (sh.top_k as usize);
+            let i_loc = sh.moe_inter_local as usize;
+            let local_bytes = s * i_loc * 2;
+            let gathered_off = (local_bytes + 255) & !255;
+            let trellis_buf = DeviceMutPtr::from_buf(&sc.d_trellis_inter);
+            let local_ptr = trellis_buf;
+            let gathered_ptr = trellis_buf.byte_add(gathered_off);
+            let desc1 = build_desc(local_ptr.as_mut_ptr(), 1, ptr::null());
+            ops_moe::moe_mxfp4_qpn_latent_forward(&desc1, stream)?;
+            ops_comm::all_gather(
+                comm_ref,
+                local_ptr.as_const(),
+                gathered_ptr,
+                s * i_loc,
+                OnecatDtype::ONECAT_DTYPE_FP16,
+                stream,
+            )?;
+            let desc2 = build_desc(final_out, 2, gathered_ptr.as_const().as_ptr());
+            ops_moe::moe_mxfp4_qpn_latent_forward(&desc2, stream)?;
+        } else {
+            let desc = build_desc(final_out, 0, ptr::null());
+            ops_moe::moe_mxfp4_qpn_latent_forward(&desc, stream)?;
+        }
         let moe_normed_buf = if fuse_route_sum_ar && let Some(c) = comm {
             let desc = OnecatCommMoeRouteSumRmsNormDesc {
                 down_f32: DevicePtr::from_buf(&sc.d_moe_normed).as_typed_ptr::<f32>(),

@@ -14,6 +14,7 @@ mod mtp_stochastic;
 mod mtp_sync;
 mod prefill_lane;
 mod runner;
+mod trellis_weights;
 pub mod types;
 mod vision;
 mod warmup;
@@ -319,6 +320,7 @@ impl Mistral5Rank {
             plan,
         );
 
+        let trellis_experts = weights.has_trellis_experts();
         let shared = Arc::new(Mistral5Shared {
             ctx,
             weights,
@@ -357,6 +359,7 @@ impl Mistral5Rank {
             graph_max_kv_len: alloc.graph_max_kv_len,
             max_blocks_per_seq_cap: alloc.max_blocks_per_seq_cap,
             idx_score_stride: alloc.idx_score_stride,
+            trellis_experts,
         });
 
         Ok(Self {

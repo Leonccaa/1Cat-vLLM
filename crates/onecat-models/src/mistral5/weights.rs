@@ -3,14 +3,12 @@
 // 1Cat-vLLM 2.3.0 — Mistral 5 (NemoChonk) GPU weight loader, projection fusion & QPN prepacking.
 // Pure safe Rust (zero unsafe, zero production unwrap/expect).
 
-use std::sync::OnceLock;
-
 use anyhow::{Result, bail};
 use onecat_ops::mem as ops_mem;
 use onecat_ops::moe as ops_moe;
 use onecat_ops::{
     DeviceBuffer, DeviceMutPtr, DevicePtr, OnecatDtype, OnecatMoeMxfp4PrepackDesc,
-    OnecatMoeNvfp4PrepackDesc, OnecatQuantLayout, OnecatStream, Session,
+    OnecatMoeNvfp4PrepackDesc, OnecatStream, Session,
 };
 use onecat_plan::{ModelConfig, SM70ExecutionPlan, SpecAccelPolicy};
 use onecat_weights::{LoadedTensor, WeightArena};
@@ -21,15 +19,15 @@ use crate::blocks::{LmHeadWeight, VocabParallelEmbed, resolve_max_batch};
 
 use super::types::{
     Mistral5BlockSpec, Mistral5BlockWeights, Mistral5DenseFfnWeights, Mistral5DsaIndexerWeights,
-    Mistral5DsaWeights, Mistral5FfnWeights, Mistral5GdpWeights, Mistral5LatentMoEWeights,
-    Mistral5MixerWeights, Mistral5MtpWeights, Mistral5Weights, WeightSlice, WideResLogits,
+    Mistral5DsaWeights, Mistral5FfnWeights, Mistral5GdpWeights, Mistral5MixerWeights,
+    Mistral5MtpWeights, Mistral5Weights, WeightSlice, WideResLogits,
 };
 
 const MXFP4_PREPACK_WS_MIN_BYTES: usize = 64 * 1024 * 1024;
 
 /// Single reusable temporary GPU scratch buffer for load-time MXFP4/NVFP4 QPN prepacking;
 /// synced and dropped before returning from `load_mistral5_weights` (zero permanent VRAM cost).
-struct PrepackScratch {
+pub(super) struct PrepackScratch {
     buf: Option<DeviceBuffer>,
 }
 
@@ -52,7 +50,10 @@ impl PrepackScratch {
     }
 }
 
-fn req_ptr<'a>(arena: &'a WeightArena, key: &str) -> Result<(&'a LoadedTensor, DevicePtr)> {
+pub(super) fn req_ptr<'a>(
+    arena: &'a WeightArena,
+    key: &str,
+) -> Result<(&'a LoadedTensor, DevicePtr)> {
     let (meta, raw) = arena.get(key)?;
     Ok((meta, DevicePtr::from_raw(raw)))
 }
@@ -63,7 +64,7 @@ fn opt_ptr(arena: &WeightArena, key: &str) -> DevicePtr {
         .map_or(DevicePtr::null(), |(_, p)| DevicePtr::from_raw(p))
 }
 
-fn req_first_ptr<'a>(
+pub(super) fn req_first_ptr<'a>(
     arena: &'a WeightArena,
     keys: &[&str],
     label: &str,
@@ -84,7 +85,7 @@ fn req_fp32_ptr(arena: &WeightArena, key: &str) -> Result<DevicePtr> {
     Ok(ptr)
 }
 
-fn opt_fp32_ptr(arena: &WeightArena, key: &str) -> Result<DevicePtr> {
+pub(super) fn opt_fp32_ptr(arena: &WeightArena, key: &str) -> Result<DevicePtr> {
     if arena.has(key) {
         req_fp32_ptr(arena, key)
     } else {
@@ -358,7 +359,7 @@ fn load_dsa_weights(
     })
 }
 
-fn prepack_mxfp4_in_place(
+pub(super) fn prepack_mxfp4_in_place(
     sess: &Session,
     codes: DevicePtr,
     scales: DevicePtr,
@@ -394,7 +395,7 @@ fn prepack_mxfp4_in_place(
     Ok(gscales_buf)
 }
 
-fn prepack_nvfp4_in_place(
+pub(super) fn prepack_nvfp4_in_place(
     sess: &Session,
     codes: DevicePtr,
     scales: DevicePtr,
@@ -438,124 +439,7 @@ fn prepack_nvfp4_in_place(
     )
 }
 
-fn load_latent_moe_weights(
-    sess: &Session,
-    arena: &WeightArena,
-    prefix: &str,
-    is_mtp: bool,
-    scratch: &mut PrepackScratch,
-    stream: OnecatStream,
-) -> Result<Mistral5LatentMoEWeights> {
-    let shortcut_read_logit = if is_mtp {
-        DevicePtr::null()
-    } else {
-        opt_fp32_ptr(arena, &format!("{prefix}.shortcut_moe_reader.read_logit"))?
-    };
-    let (_, shortcut_norm) = req_first_ptr(
-        arena,
-        &[
-            &format!("{prefix}.shortcut_moe_pre_norm.weight"),
-            &format!("{prefix}.ffn_norm.weight"),
-        ],
-        &format!("{prefix} shortcut_norm"),
-    )?;
-    let (w1_m, w1_p) = req_ptr(arena, &format!("{prefix}.experts.w1.weight"))?;
-    let (s1_m, s1_p) = req_ptr(arena, &format!("{prefix}.experts.w1.weight_scale"))?;
-    let (w2_m, w2_p) = req_ptr(arena, &format!("{prefix}.experts.w2.weight"))?;
-    let (s2_m, s2_p) = req_ptr(arena, &format!("{prefix}.experts.w2.weight_scale"))?;
-    if w1_m.shape.len() != 3 || w2_m.shape.len() != 3 {
-        bail!(
-            "Mistral5 '{prefix}' routed experts expected 3D shapes, got w1={:?} w2={:?}",
-            w1_m.shape,
-            w2_m.shape
-        );
-    }
-    let (e_cnt, inter_loc, latent) = (
-        w1_m.shape[0] as i32,
-        w1_m.shape[1] as i32,
-        (w1_m.shape[2] * 2) as i32,
-    );
-    if e_cnt <= 0
-        || inter_loc <= 0
-        || latent <= 0
-        || w2_m.shape[0] as i32 != e_cnt
-        || w2_m.shape[1] as i32 != latent
-        || (w2_m.shape[2] * 2) as i32 != inter_loc
-    {
-        bail!(
-            "Mistral5 '{prefix}' expert shape mismatch: w1={:?} w2={:?}",
-            w1_m.shape,
-            w2_m.shape
-        );
-    }
-
-    let gs1_k = format!("{prefix}.experts.w1.weight_scale_2");
-    let gs2_k = format!("{prefix}.experts.w2.weight_scale_2");
-    let is_nvfp4 = w1_m.dtype == OnecatDtype::ONECAT_DTYPE_NVFP4_E2M1
-        || s1_m.dtype == OnecatDtype::ONECAT_DTYPE_FP8_E4M3
-        || arena.has(&gs1_k);
-
-    let (w1_gscales, w2_gscales, scale_mode, owned_bufs) = if !is_nvfp4 {
-        let (g1_b, g2_b) = (
-            prepack_mxfp4_in_place(
-                sess,
-                w1_p,
-                s1_p,
-                (e_cnt, inter_loc, latent),
-                scratch,
-                stream,
-            )?,
-            prepack_mxfp4_in_place(
-                sess,
-                w2_p,
-                s2_p,
-                (e_cnt, latent, inter_loc),
-                scratch,
-                stream,
-            )?,
-        );
-        let (g1, g2) = (DevicePtr::from_buf(&g1_b), DevicePtr::from_buf(&g2_b));
-        (g1, g2, 0i32, vec![g1_b, g2_b])
-    } else {
-        if w1_m.layout != OnecatQuantLayout::ONECAT_LAYOUT_NVFP4_QPN2 {
-            let b1 = (w1_m.nbytes as usize, s1_m.nbytes as usize);
-            let b2 = (w2_m.nbytes as usize, s2_m.nbytes as usize);
-            for (cp, sp, bytes, dims) in [
-                (w1_p, s1_p, b1, (e_cnt, inter_loc, latent)),
-                (w2_p, s2_p, b2, (e_cnt, latent, inter_loc)),
-            ] {
-                prepack_nvfp4_in_place(sess, cp, sp, bytes, dims, scratch, stream)?;
-            }
-        }
-        (
-            opt_fp32_ptr(arena, &gs1_k)?,
-            opt_fp32_ptr(arena, &gs2_k)?,
-            1i32,
-            Vec::new(),
-        )
-    };
-
-    Ok(Mistral5LatentMoEWeights {
-        shortcut_read_logit,
-        shortcut_norm,
-        gate_weight: req_ptr(arena, &format!("{prefix}.gate.weight"))?.1,
-        router_biases: opt_fp32_ptr(arena, &format!("{prefix}.router_biases"))?,
-        down_proj: LinearWeight::resolve(arena, &format!("{prefix}.routed_expert_down_proj"))?,
-        down_rep_cache: OnceLock::new(),
-        routed_norm: req_ptr(arena, &format!("{prefix}.routed_expert_norm.weight"))?.1,
-        up_proj: LinearWeight::resolve(arena, &format!("{prefix}.routed_expert_up_proj"))?,
-        shared_w1: LinearWeight::resolve(arena, &format!("{prefix}.shared_experts.w1"))?,
-        shared_w2: LinearWeight::resolve(arena, &format!("{prefix}.shared_experts.w2"))?,
-        w1_qcodes: w1_p,
-        w1_qscales: s1_p,
-        w1_gscales,
-        w2_qcodes: w2_p,
-        w2_qscales: s2_p,
-        w2_gscales,
-        scale_mode,
-        _owned_bufs: owned_bufs,
-    })
-}
+pub(super) use super::trellis_weights::load_latent_moe_weights;
 
 fn load_mtp_weights(
     sess: &Session,

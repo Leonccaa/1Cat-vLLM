@@ -18,12 +18,16 @@ use crate::pack_dsv41_layers::{
     PreparedRepEntry, emit_rep_bytes, emit_rep_fp16, emit_rep_fp32, finalize_and_verify,
     write_sharded_entries_parallel,
 };
-pub use crate::pack_mistral5_layers::shard_gdp_householder_rows;
+pub use crate::pack_mistral5_gdp::shard_gdp_householder_rows;
 use crate::pack_mistral5_layers::{
     emit_mistral5_sharded_layer, prepare_mistral5_rep_layer, prepare_rep_linear_fp16,
     prepare_sharded_linear_fp16,
 };
 use crate::pack_mistral5_moe::{detect_params_quant_tag, set_quant_config};
+use crate::pack_mistral5_trellis::{
+    emit_mistral5_trellis_experts, emit_mistral5_trellis_mtp, emit_mistral5_trellis_support,
+    trellis_meta,
+};
 use crate::pack_mistral5_vision::{
     detect_mistral5_vision, emit_mistral5_vision_replicated, emit_mistral5_vision_sharded,
 };
@@ -66,6 +70,7 @@ pub(crate) enum Mistral5ExpertQuant {
     None,
     Mxfp4,
     Nvfp4,
+    Trellis,
 }
 
 impl Mistral5ExpertQuant {
@@ -74,6 +79,7 @@ impl Mistral5ExpertQuant {
             Self::None => "none",
             Self::Mxfp4 => "mxfp4",
             Self::Nvfp4 => "nvfp4",
+            Self::Trellis => "trellis",
         }
     }
 }
@@ -184,12 +190,18 @@ pub fn pack_mistral5_to_onecw(
 
     let store = RawSafetensorsStore::open(model_dir)?;
     let mut spec = parse_mistral5_spec(model_dir, &store, tp)?;
-    let expert_quant = detect_store_expert_quant(&store, spec.num_layers);
+    let trellis = trellis_meta(model_dir)?;
+    let expert_quant = if trellis.is_some() {
+        Mistral5ExpertQuant::Trellis
+    } else {
+        detect_store_expert_quant(&store, spec.num_layers)
+    };
     if let Some(ref mut cfg) = spec.normalized_config {
         match expert_quant {
             Mistral5ExpertQuant::Nvfp4 => set_quant_config(cfg, "nvfp4"),
             Mistral5ExpertQuant::Mxfp4 => set_quant_config(cfg, "mxfp4"),
             Mistral5ExpertQuant::None => {}
+            Mistral5ExpertQuant::Trellis => {}
         }
     }
 
@@ -342,6 +354,31 @@ pub fn pack_mistral5_to_onecw(
         let lp = format!("layers.{i}");
         let _ = emit_mistral5_sharded_layer(&mut writers, &store, &lp, &lp, &spec, opts)?;
     }
+    if let Some(ref tmeta) = trellis {
+        emit_mistral5_trellis_support(&mut writers, model_dir, tmeta, spec.num_layers)?;
+        for key in tmeta["layers"]
+            .as_object()
+            .map(|m| m.keys())
+            .into_iter()
+            .flatten()
+        {
+            if let Ok(layer_id) = key.parse::<usize>() {
+                emit_mistral5_trellis_experts(
+                    &mut writers,
+                    model_dir,
+                    tmeta,
+                    &format!("layers.{layer_id}"),
+                    layer_id,
+                )?;
+            }
+        }
+        if pack_embedded_mtp
+            && mtp_layers > 0
+            && emit_mistral5_trellis_mtp(&mut writers, model_dir, tmeta, "mtp.layers.0")?
+        {
+            // MTP trellis experts emitted alongside the shared trellis codebooks.
+        }
+    }
     if pack_embedded_mtp {
         for m in 0..mtp_layers {
             let (s_lp, d_lp) = (format!("{mtp_pref}.{m}"), format!("mtp.layers.{m}"));
@@ -373,7 +410,8 @@ pub fn pack_mistral5_to_onecw(
     let has_dflash2 = false;
 
     let meta_json = json!({
-        "source_model": model_dir.display().to_string(), "source_format": "safetensors",
+        "source_model": model_dir.display().to_string(),
+        "source_format": if trellis.is_some() { "lamq32" } else { "safetensors" },
         "model_arch": spec.arch, "tp_size": tp, "pp_size": 1,
         "dedup_replicated": opts.dedup_replicated && tp > 1,
         "shard_embed_tokens": shard_embed, "lm_head_sharded": shard_lm_head && tp > 1,

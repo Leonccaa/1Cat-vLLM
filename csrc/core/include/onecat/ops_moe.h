@@ -605,10 +605,37 @@ typedef struct OnecatMoeMxfp4LatentDesc {
   int32_t* out_expert_ids;          // Required [M, top_k] when router_logits_fp32 != NULL
   float* out_expert_weights;        // Required [M, top_k] when router_logits_fp32 != NULL
   float routed_scale;               // Applied when router_logits_fp32 != NULL
+  const void* trellis_codebooks;    // scale_mode=2: fp16 [4096] LUT for this layer's rate
+  int32_t trellis_rate_id;          // scale_mode=2: 0=rtr2 .. 4=rtr3
+  int32_t trellis_words_per_sg;     // scale_mode=2: uint32 words per 32-column group
+  int32_t trellis_w2_bit_offset;    // scale_mode=2: TP bit offset into W2 row streams
+  const void* trellis_inter_gathered;  // scale_mode=2 phase 2: [tp][S][I_local] FP16 blocks
+  int32_t trellis_phase;            // scale_mode=2: 0=full (TP=1), 1=W1 phase, 2=W2 phase
+  int32_t trellis_tp_rank;          // scale_mode=2 phase 2: rank slice to emit
+  int32_t trellis_tp_size;          // scale_mode=2 phase 2: gathered block count
 } OnecatMoeMxfp4LatentDesc;
 
 OnecatStatus onecat_moe_mxfp4_qpn_latent_forward(
     const OnecatMoeMxfp4LatentDesc* desc, OnecatStream stream);
+
+// ---- LookAtMyQuant 32GB Row-Trellis 2..3 bit -> QPN lane prepack ----
+typedef struct OnecatMoeTrellisPrepackDesc {
+  const void* raw_w1_codes;    // [E, I, words_per_row] int32
+  const void* raw_w1_scales;   // [E, I] fp16
+  const void* raw_w2_codes;    // [E, H, words_per_row] int32
+  const void* raw_w2_scales;   // [E, H] fp16
+  void* dst_w1_codes;          // [E, I/32, K/32, 32, W] int32
+  void* dst_w1_scales;         // [E, I/32, 32] fp16
+  void* dst_w2_codes;          // [E, H/32, I/32, 32, W] int32
+  void* dst_w2_scales;         // [E, H/32, 32] fp16
+  int32_t num_experts;
+  int32_t hidden_size;         // H (latent)
+  int32_t intermediate_size;   // I (per-rank)
+  int32_t rate_id;             // 0..4
+} OnecatMoeTrellisPrepackDesc;
+
+OnecatStatus onecat_moe_trellis_qpn_prepack(
+    const OnecatMoeTrellisPrepackDesc* desc, OnecatStream stream);
 
 
 // ---- Interleaved Gate/Up QPN_GU Repack, Cooperative Router & Fused AtomF32 MoE ----

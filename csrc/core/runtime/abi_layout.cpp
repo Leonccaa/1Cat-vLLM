@@ -6,7 +6,7 @@
 
 #include "onecat/comm.h"
 #include "onecat/compiled_runner.h"
-#include "onecat/ops.h"
+#include "onecat/ops.h"  // IWYU pragma: keep (umbrella: descriptor types for every op header)
 #include "onecat/runtime.h"
 #include "onecat/types.h"
 
@@ -1234,6 +1234,17 @@ constexpr OnecatAbiLayoutEntry kAbiLayoutTable[] = {
     ONECAT_ABI_FIELD(OnecatMoeMxfp4LatentDesc, defer_route_sum), ONECAT_ABI_FIELD(OnecatMoeMxfp4LatentDesc, router_logits_fp32),
     ONECAT_ABI_FIELD(OnecatMoeMxfp4LatentDesc, router_biases), ONECAT_ABI_FIELD(OnecatMoeMxfp4LatentDesc, out_expert_ids),
     ONECAT_ABI_FIELD(OnecatMoeMxfp4LatentDesc, out_expert_weights), ONECAT_ABI_FIELD(OnecatMoeMxfp4LatentDesc, routed_scale),
+    ONECAT_ABI_FIELD(OnecatMoeMxfp4LatentDesc, trellis_codebooks), ONECAT_ABI_FIELD(OnecatMoeMxfp4LatentDesc, trellis_rate_id),
+    ONECAT_ABI_FIELD(OnecatMoeMxfp4LatentDesc, trellis_words_per_sg), ONECAT_ABI_FIELD(OnecatMoeMxfp4LatentDesc, trellis_w2_bit_offset),
+    ONECAT_ABI_FIELD(OnecatMoeMxfp4LatentDesc, trellis_inter_gathered), ONECAT_ABI_FIELD(OnecatMoeMxfp4LatentDesc, trellis_phase),
+    ONECAT_ABI_FIELD(OnecatMoeMxfp4LatentDesc, trellis_tp_rank), ONECAT_ABI_FIELD(OnecatMoeMxfp4LatentDesc, trellis_tp_size),
+    ONECAT_ABI_SIZE(OnecatMoeTrellisPrepackDesc),
+    ONECAT_ABI_FIELD(OnecatMoeTrellisPrepackDesc, raw_w1_codes), ONECAT_ABI_FIELD(OnecatMoeTrellisPrepackDesc, raw_w1_scales),
+    ONECAT_ABI_FIELD(OnecatMoeTrellisPrepackDesc, raw_w2_codes), ONECAT_ABI_FIELD(OnecatMoeTrellisPrepackDesc, raw_w2_scales),
+    ONECAT_ABI_FIELD(OnecatMoeTrellisPrepackDesc, dst_w1_codes), ONECAT_ABI_FIELD(OnecatMoeTrellisPrepackDesc, dst_w1_scales),
+    ONECAT_ABI_FIELD(OnecatMoeTrellisPrepackDesc, dst_w2_codes), ONECAT_ABI_FIELD(OnecatMoeTrellisPrepackDesc, dst_w2_scales),
+    ONECAT_ABI_FIELD(OnecatMoeTrellisPrepackDesc, num_experts), ONECAT_ABI_FIELD(OnecatMoeTrellisPrepackDesc, hidden_size),
+    ONECAT_ABI_FIELD(OnecatMoeTrellisPrepackDesc, intermediate_size), ONECAT_ABI_FIELD(OnecatMoeTrellisPrepackDesc, rate_id),
     ONECAT_ABI_SIZE(OnecatDcpTokenSparseMqaDesc),
     ONECAT_ABI_FIELD(OnecatDcpTokenSparseMqaDesc, q), ONECAT_ABI_FIELD(OnecatDcpTokenSparseMqaDesc, k_cache),
     ONECAT_ABI_FIELD(OnecatDcpTokenSparseMqaDesc, v_cache), ONECAT_ABI_FIELD(OnecatDcpTokenSparseMqaDesc, k_scales),

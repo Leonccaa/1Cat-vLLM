@@ -6,7 +6,7 @@
 
 use std::ffi::{c_char, c_void};
 
-pub const ONECAT_ABI_VERSION: u32 = 20405;
+pub const ONECAT_ABI_VERSION: u32 = 20406;
 pub const ONECAT_NCCL_ID_BYTES: usize = 128;
 
 // ============================================================================
@@ -3714,6 +3714,14 @@ pub struct OnecatMoeMxfp4LatentDesc {
     pub out_expert_ids: *mut i32,
     pub out_expert_weights: *mut f32,
     pub routed_scale: f32,
+    pub trellis_codebooks: *const c_void,
+    pub trellis_rate_id: i32,
+    pub trellis_words_per_sg: i32,
+    pub trellis_w2_bit_offset: i32,
+    pub trellis_inter_gathered: *const c_void,
+    pub trellis_phase: i32,
+    pub trellis_tp_rank: i32,
+    pub trellis_tp_size: i32,
 }
 
 impl Default for OnecatMoeMxfp4LatentDesc {
@@ -3745,6 +3753,50 @@ impl Default for OnecatMoeMxfp4LatentDesc {
             out_expert_ids: std::ptr::null_mut(),
             out_expert_weights: std::ptr::null_mut(),
             routed_scale: 0.0,
+            trellis_codebooks: std::ptr::null(),
+            trellis_rate_id: 0,
+            trellis_words_per_sg: 0,
+            trellis_w2_bit_offset: 0,
+            trellis_inter_gathered: std::ptr::null(),
+            trellis_phase: 0,
+            trellis_tp_rank: 0,
+            trellis_tp_size: 0,
+        }
+    }
+}
+
+#[repr(C)]
+#[derive(Debug, Copy, Clone)]
+pub struct OnecatMoeTrellisPrepackDesc {
+    pub raw_w1_codes: *const c_void,
+    pub raw_w1_scales: *const c_void,
+    pub raw_w2_codes: *const c_void,
+    pub raw_w2_scales: *const c_void,
+    pub dst_w1_codes: *mut c_void,
+    pub dst_w1_scales: *mut c_void,
+    pub dst_w2_codes: *mut c_void,
+    pub dst_w2_scales: *mut c_void,
+    pub num_experts: i32,
+    pub hidden_size: i32,
+    pub intermediate_size: i32,
+    pub rate_id: i32,
+}
+
+impl Default for OnecatMoeTrellisPrepackDesc {
+    fn default() -> Self {
+        Self {
+            raw_w1_codes: std::ptr::null(),
+            raw_w1_scales: std::ptr::null(),
+            raw_w2_codes: std::ptr::null(),
+            raw_w2_scales: std::ptr::null(),
+            dst_w1_codes: std::ptr::null_mut(),
+            dst_w1_scales: std::ptr::null_mut(),
+            dst_w2_codes: std::ptr::null_mut(),
+            dst_w2_scales: std::ptr::null_mut(),
+            num_experts: 0,
+            hidden_size: 0,
+            intermediate_size: 0,
+            rate_id: 0,
         }
     }
 }
@@ -8555,6 +8607,10 @@ crate::onecat_ffi_dispatch! {
     ) -> OnecatStatus;
     pub fn onecat_moe_mxfp4_qpn_latent_forward(
         desc: *const OnecatMoeMxfp4LatentDesc,
+        stream: OnecatStream,
+    ) -> OnecatStatus;
+    pub fn onecat_moe_trellis_qpn_prepack(
+        desc: *const OnecatMoeTrellisPrepackDesc,
         stream: OnecatStream,
     ) -> OnecatStatus;
 

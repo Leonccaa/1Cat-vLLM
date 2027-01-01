@@ -227,6 +227,11 @@ pub(super) struct Mistral5LatentMoEWeights {
     pub(super) w2_qscales: DevicePtr,
     pub(super) w2_gscales: DevicePtr,
     pub(super) scale_mode: i32,
+    /// LookAtMyQuant trellis: base of fp16 `[8, 4096]` codebooks, rate id, words per 32-col group.
+    pub(super) trellis_codebooks: DevicePtr,
+    pub(super) trellis_rate_id: i32,
+    pub(super) trellis_words_per_sg: i32,
+    pub(super) trellis_w2_bit_offset: i32,
     /// Owned device buffers for prepacked QPN copies and/or computed MXFP4 `gscales_out`.
     pub(super) _owned_bufs: Vec<DeviceBuffer>,
 }
@@ -257,6 +262,15 @@ pub(super) struct Mistral5MtpWeights {
     pub(super) dsa: Mistral5DsaWeights,
     pub(super) ffn_norm: DevicePtr,
     pub(super) moe: Mistral5LatentMoEWeights,
+}
+
+impl Mistral5Weights {
+    pub(super) fn has_trellis_experts(&self) -> bool {
+        self.blocks
+            .iter()
+            .any(|b| matches!(&b.ffn, Mistral5FfnWeights::LatentMoE(m) if m.scale_mode == 2))
+            || self.mtp.as_ref().is_some_and(|m| m.moe.scale_mode == 2)
+    }
 }
 
 /// Complete rank-local GPU weight set for Mistral 5.
@@ -338,6 +352,7 @@ pub(super) struct Mistral5Scratch {
     pub(super) d_topk_ids: DeviceBuffer,
     pub(super) d_topk_weights: DeviceBuffer,
     pub(super) d_workspace: DeviceBuffer,
+    pub(super) d_trellis_inter: DeviceBuffer,
 }
 
 /// Geometry inputs for allocating either Main Path or Mini-PD Prefill Lane `Mistral5Scratch`.
@@ -367,9 +382,35 @@ pub(super) struct Mistral5ScratchCfg {
     pub(super) moe_latent_local: usize,
     pub(super) moe_inter_local: usize,
     pub(super) ffn_inter_local: usize,
+    pub(super) trellis_experts: bool,
 }
 
 impl Mistral5ScratchCfg {
+    pub(super) fn workspace_bytes(&self) -> usize {
+        const MIB: usize = 1024 * 1024;
+        let (mt, k_tok, e, lat, i) = (
+            self.max_tokens,
+            self.top_k,
+            self.num_experts,
+            self.moe_latent_dim,
+            self.moe_inter_local,
+        );
+        let generic = ((mt * k_tok * (i + lat) * 2) + 8 * MIB).clamp(64 * MIB, 192 * MIB);
+        if !self.trellis_experts {
+            return generic;
+        }
+        let s = mt * k_tok;
+        let ng = s.min(e) + 1;
+        let align = |x: usize| (x + 255) & !255;
+        let need = align(4 * e) * 2
+            + align(4 * ng) * 2
+            + align(4 * s)
+            + align(2 * mt * lat)
+            + align(2 * s * i)
+            + align(4 * s * lat);
+        need.max(64 * MIB)
+    }
+
     pub(super) fn from_model_cfg(
         cfg: &ModelConfig,
         dims: [usize; 7],
@@ -411,6 +452,7 @@ impl Mistral5ScratchCfg {
             ffn_inter_local: (cfg.intermediate_size / tp)
                 .max(cfg.shared_expert_intermediate_size / tp)
                 .max(1),
+            trellis_experts: false,
         }
     }
 }
@@ -589,6 +631,7 @@ pub(super) struct Mistral5Shared {
     pub(super) graph_max_kv_len: i32,
     pub(super) max_blocks_per_seq_cap: usize,
     pub(super) idx_score_stride: usize,
+    pub(super) trellis_experts: bool,
 }
 
 impl Mistral5Shared {
@@ -618,6 +661,7 @@ impl Mistral5Shared {
             moe_latent_local: self.moe_latent_local.max(1) as usize,
             moe_inter_local: self.moe_inter_local.max(1) as usize,
             ffn_inter_local: self.dense_inter_local.max(self.shared_inter_local).max(1) as usize,
+            trellis_experts: self.trellis_experts,
         }
     }
 }

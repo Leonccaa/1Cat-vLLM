@@ -170,6 +170,7 @@ onecat_add_test_if_exists(test_hc_down_silu "tests/test_hc_down_silu")
 onecat_add_test_if_exists(test_gemm_head_batched_skinny "../core/tests/test_gemm_head_batched_skinny")
 onecat_add_test_if_exists(test_pooled_key_head_batched "../core/tests/test_pooled_key_head_batched")
 onecat_add_test_if_exists(test_gemm_moe_norm "tests/test_gemm_moe_norm")
+onecat_add_test_if_exists(test_moe_trellis "tests/test_moe_trellis")
 onecat_add_test_if_exists(test_fp8_dense_decode "tests/test_fp8_dense_decode")
 onecat_add_test_if_exists(test_fp8_per_channel_qpn8 "tests/test_fp8_per_channel_qpn8")
 onecat_add_test_if_exists(test_latent_router "tests/test_latent_router")
@@ -339,6 +340,18 @@ if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/bench_moe_skinny_decode.cu")
   set_target_properties(bench_moe_skinny_decode PROPERTIES
     CUDA_ARCHITECTURES "70" BUILD_RPATH "\$ORIGIN")
   target_link_libraries(bench_moe_skinny_decode PRIVATE 1cat_sm70 CUDA::cudart pthread)
+endif()
+
+# Benchmark (not a CTest): LookAtMyQuant trellis LatentMoE per-layer decode/prefill timing.
+if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/bench_moe_trellis.cu")
+  add_executable(bench_moe_trellis tests/bench_moe_trellis.cu)
+  target_include_directories(bench_moe_trellis PRIVATE
+    "${ONECAT_CORE_DIR}/include" "${CMAKE_CURRENT_SOURCE_DIR}" "${ONECAT_CORE_DIR}")
+  target_compile_options(bench_moe_trellis PRIVATE
+    $<$<COMPILE_LANGUAGE:CUDA>:-O3 -Wno-deprecated-gpu-targets --expt-relaxed-constexpr>)
+  set_target_properties(bench_moe_trellis PROPERTIES
+    CUDA_ARCHITECTURES "70" BUILD_RPATH "\$ORIGIN")
+  target_link_libraries(bench_moe_trellis PRIVATE 1cat_sm70 CUDA::cudart pthread)
 endif()
 
 # ---- Build-Time Hygiene & SM70 Silicon Audit Target ----
