@@ -15,7 +15,9 @@ use onecat_ops::{
     OnecatHcTransitionDesc, OnecatStream, Session,
 };
 use onecat_plan::AccelerationProfile;
+use onecat_vision::deepseek_vit::{DeepseekV41VisionTower, DeepseekV41VisionWork};
 
+use crate::blocks::vision_bridge::VisionBridge;
 use crate::{
     ForwardOutcome, GraphCaptureDims, LayerCancelPacer, ModelRunner, StepCancelContext, StepInput,
 };
@@ -515,16 +517,18 @@ impl ModelRunner for DeepseekV41Rank {
             if let Some(dv) = self.dsv41_vision.as_mut() {
                 dv.clear_prepared();
                 if !input.is_pure_decode && !input.vision_inputs.is_empty() {
-                    let work: Vec<onecat_vision::deepseek_vit::DeepseekV41VisionWork<'_>> = input
+                    let work: Vec<DeepseekV41VisionWork<'_>> = input
                         .vision_inputs
                         .iter()
-                        .map(|vi| onecat_vision::deepseek_vit::DeepseekV41VisionWork {
+                        .map(|vi| DeepseekV41VisionWork {
                             image: &vi.image,
                             content_hash: vi.content_hash,
                             step_token_positions: &vi.step_token_positions,
                         })
                         .collect();
                     let _ = dv.prepare_prefill(sess, &work, stream)?;
+                } else if self.pp_size == 1 && !input.is_pure_decode {
+                    dv.maybe_release_idle_staged(sess, stream)?;
                 }
             } else {
                 let _ = self.step_io.prepare_vision_prefill(
@@ -749,10 +753,10 @@ impl ModelRunner for DeepseekV41Rank {
         self.dsv41_vision.is_some() || self.step_io.vision_bridge.is_some()
     }
     fn vision_workspace_retained_bytes(&self) -> usize {
-        self.step_io.vision_bridge.as_deref().map_or(
-            0,
-            crate::blocks::vision_bridge::VisionBridge::workspace_retained_bytes,
-        )
+        let br = self.step_io.vision_bridge.as_deref();
+        let dv = self.dsv41_vision.as_deref();
+        br.map_or(0, VisionBridge::workspace_retained_bytes)
+            .saturating_add(dv.map_or(0, DeepseekV41VisionTower::retained_staged_bytes))
     }
 
     fn warmup_comm(

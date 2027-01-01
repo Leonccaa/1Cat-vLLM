@@ -14,6 +14,7 @@ use onecat_ops::{
 };
 
 use crate::LinearWeight;
+use crate::blocks::dflash2::{DFlash2Rope, StepRope};
 use crate::blocks::{BucketedGraphRunner, SpecCandidateSelector};
 
 use super::ple_batch::AheadRows;
@@ -194,10 +195,6 @@ pub(super) enum MoeExpertFormat {
         w2_global_scale_host: f32,
         layout: OnecatQuantLayout,
         vec4_interleaved: bool,
-        qpn_w13_codes: Option<DeviceBuffer>,
-        qpn_w13_scales: Option<DeviceBuffer>,
-        qpn_w2_codes: Option<DeviceBuffer>,
-        qpn_w2_scales: Option<DeviceBuffer>,
         rw_packed: Option<DeviceBuffer>,
         sw_packed: Option<DeviceBuffer>,
     },
@@ -358,7 +355,8 @@ pub(super) struct Qwen4DFlash2Shared {
     pub(super) final_norm: DevicePtr,
     pub(super) layers: Vec<DFlash2LayerWeights>,
 
-    pub(super) cos_sin_cache: DeviceBuffer, // full rotary_dim = 128
+    /// Computes the cos/sin rows of a step, all `head_dim` columns.
+    pub(super) rope: DFlash2Rope,
     pub(super) k_caches: Vec<DeviceBuffer>,
     pub(super) v_caches: Vec<DeviceBuffer>,
     pub(super) m8_all_ctx_kv: Option<PackedM8Weight>,
@@ -371,6 +369,7 @@ pub(super) struct Qwen4DFlash2CtxScratch {
     pub(super) d_ctx_hidden: DeviceBuffer,
     pub(super) d_draft_k: DeviceBuffer,
     pub(super) d_draft_v: DeviceBuffer,
+    pub(super) d_rope_rows: DeviceBuffer,
     pub(super) ctx_chunk_cap: usize,
 }
 
@@ -394,6 +393,7 @@ impl Qwen4DFlash2CtxScratch {
             d_ctx_hidden: sess.alloc_buffer(cap * h * 2)?,
             d_draft_k: sess.alloc_buffer(cap * df_kv_dim * 2)?,
             d_draft_v: sess.alloc_buffer(cap * df_kv_dim * 2)?,
+            d_rope_rows: shared.rope.alloc_step_rows(sess, cap)?,
             ctx_chunk_cap: cap,
         })
     }
@@ -406,6 +406,7 @@ impl Qwen4DFlash2CtxScratch {
             d_ctx_hidden: &self.d_ctx_hidden,
             d_draft_k: &self.d_draft_k,
             d_draft_v: &self.d_draft_v,
+            d_rope_rows: &self.d_rope_rows,
             d_ctx_kv_all: None,
             ctx_chunk_cap: self.ctx_chunk_cap,
             allow_global_bss: false,
@@ -421,6 +422,7 @@ pub(super) struct Qwen4DFlash2CtxScratchRef<'a> {
     pub(super) d_ctx_hidden: &'a DeviceBuffer,
     pub(super) d_draft_k: &'a DeviceBuffer,
     pub(super) d_draft_v: &'a DeviceBuffer,
+    pub(super) d_rope_rows: &'a DeviceBuffer,
     pub(super) d_ctx_kv_all: Option<&'a DeviceBuffer>,
     pub(super) ctx_chunk_cap: usize,
     /// `true` on Main Path (exclusive owner of decode-only global BSS GEMMs);
@@ -470,6 +472,8 @@ pub(super) struct DFlash2State {
     pub(super) d_draft_q: DeviceBuffer,
     pub(super) d_draft_k: DeviceBuffer,
     pub(super) d_draft_v: DeviceBuffer,
+    /// Cos/sin rows of the positions that a draft or a part of the context works on.
+    pub(super) d_rope_rows: DeviceBuffer,
     pub(super) d_draft_attn_out: DeviceBuffer,
     pub(super) d_draft_gate_up: DeviceBuffer,
     pub(super) d_draft_mlp_mid: DeviceBuffer,
@@ -540,6 +544,15 @@ impl DFlash2State {
         self.prev_round_synced_async = false;
     }
 
+    /// Computes the cos/sin rows of a round of `num_tokens` draft tokens, once for all layers.
+    pub(super) fn fill_rope(&self, num_tokens: i32, stream: OnecatStream) -> Result<StepRope> {
+        let positions = self.df_slot_ptr(1);
+        let rows = &self.d_rope_rows;
+        self.shared
+            .rope
+            .fill_step(positions, num_tokens, rows, stream)
+    }
+
     #[inline]
     pub(super) fn ctx_scratch_ref(&self) -> Qwen4DFlash2CtxScratchRef<'_> {
         let row_bytes = ((self.shared.hidden_size as usize) * 2).max(2);
@@ -549,6 +562,7 @@ impl DFlash2State {
             d_ctx_hidden: &self.d_ctx_hidden,
             d_draft_k: &self.d_draft_k,
             d_draft_v: &self.d_draft_v,
+            d_rope_rows: &self.d_rope_rows,
             d_ctx_kv_all: Some(&self.d_ctx_kv_all),
             ctx_chunk_cap: (self.d_ctx_hidden.len() / row_bytes).max(1),
             allow_global_bss: true,

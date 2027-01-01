@@ -28,6 +28,7 @@ use super::ib_gate::PpIbSendGateShared;
 use super::ib_ring::PpIbRecvShared;
 use super::looped_pp_async::LoopedRecvPlanBus;
 use super::stage_dispatch::{InitTraitStage, TraitStageStep};
+use super::stage_step_pack::filter_output_slot_tokens;
 use super::stage_step_spec::{
     preinit_sparse_state_tls, record_output_tokens_tls, run_standard_sample,
 };
@@ -254,6 +255,7 @@ pub(super) fn looped_stage_rank_init(
             repack_qpn2: config.repack_qpn2_on_load,
             strict_plan: config.strict_plan,
             releasable: |_| false,
+            shareable: |_| false,
         };
         let _evictor = RankCacheEvictor::maybe_start(&config.pack_dir, rank, world_size);
         let arena = WeightArena::load_rank(
@@ -635,7 +637,10 @@ pub(super) fn finish_looped_stage3_standard(
     };
     let tokens = sb.h_out_tokens.as_slice()[..b].to_vec();
     if step.has_penalties() {
-        record_output_tokens_tls(&step.input.state_slots, &tokens);
+        let (out_slots, out_tokens) = filter_output_slot_tokens(step, &tokens);
+        if !out_slots.is_empty() {
+            record_output_tokens_tls(&out_slots, &out_tokens);
+        }
     }
 
     if is_prefill_dspark && runner.has_mtp() {

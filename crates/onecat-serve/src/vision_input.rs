@@ -4,10 +4,8 @@
 // SSRF-pinned streaming HTTP fetch, FNV-1a content hashing, smart-resize token budgeting,
 // and 3D M-RoPE prompt expansion (0 unsafe).
 
-use std::net::SocketAddr;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, OnceLock};
-use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
 use base64::Engine as _;
@@ -22,7 +20,8 @@ use tokio::sync::Semaphore;
 use crate::ServeState;
 use crate::chat_template::{ImagePart, TemplateMessage};
 use crate::media_policy::{
-    MediaSecurityPolicy, parse_and_validate_remote_media_url, validate_local_media_path,
+    MediaSecurityPolicy, REMOTE_MEDIA_TIMEOUT, build_ssrf_pinned_client,
+    parse_and_validate_remote_media_url, timeout_lookup_host, validate_local_media_path,
     validate_resolved_addrs,
 };
 
@@ -259,26 +258,21 @@ pub(super) async fn fetch_remote_media_bytes_capped(
 ) -> Result<Vec<u8>> {
     let validated = parse_and_validate_remote_media_url(url, policy)?;
     let mut resp = if !policy.allow_private_urls {
-        let mut builder = reqwest::Client::builder()
-            .timeout(Duration::from_secs(15))
-            .redirect(reqwest::redirect::Policy::none());
-        if validated.literal_ip.is_none() {
-            let addrs: Vec<SocketAddr> =
-                tokio::net::lookup_host((validated.host.as_str(), validated.port))
-                    .await
-                    .with_context(|| {
-                        format!(
-                            "failed to resolve remote media host '{}:{}'",
-                            validated.host, validated.port
-                        )
-                    })?
-                    .collect();
+        let resolved = if validated.literal_ip.is_none() {
+            let addrs = timeout_lookup_host(
+                &validated.host,
+                validated.port,
+                REMOTE_MEDIA_TIMEOUT,
+                tokio::net::lookup_host((validated.host.as_str(), validated.port)),
+            )
+            .await?;
             validate_resolved_addrs(&validated.host, &addrs, policy)?;
-            builder = builder.resolve_to_addrs(&validated.host, &addrs);
-        }
-        let pinned = builder
-            .build()
-            .context("failed to build pinned HTTP client for remote media fetch")?;
+            Some(addrs)
+        } else {
+            None
+        };
+        let pinned =
+            build_ssrf_pinned_client(&validated.host, resolved.as_deref(), REMOTE_MEDIA_TIMEOUT)?;
         pinned
             .get(validated.url.clone())
             .send()

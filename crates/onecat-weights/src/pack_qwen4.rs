@@ -718,5 +718,9 @@ mod tests;
 mod extra_tests;
 
 #[cfg(test)]
+#[path = "pack_nvfp4_scale_tests.rs"]
+mod nvfp4_scale_tests;
+
+#[cfg(test)]
 #[path = "pack_qwen4_sharded_tests.rs"]
 mod sharded_embed_tests;

@@ -55,7 +55,7 @@ pub(super) fn write_kv_and_attend(
             v: sc.d_v.as_ptr(),
             q_norm_w: sh.d_ones_d.as_ptr(),
             k_norm_w: sh.d_ones_d.as_ptr(),
-            cos_sin_cache: sh.cos_sin_cache.as_ptr(),
+            cos_sin_cache: ptrs.cos_sin_rows.as_ptr(),
             positions: ptrs.positions.as_typed_ptr::<i32>(),
             slot_mapping: slot_mapping.as_typed_ptr::<i32>(),
             k_cache: kv.k_cache.as_mut_ptr(),

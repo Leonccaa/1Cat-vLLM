@@ -41,6 +41,9 @@ impl PagedKvArena {
             || self.data_bytes_per_block == 0
             || !self.data_bytes_per_block.is_multiple_of(16)
             || !self.scale_bytes_per_block.is_multiple_of(16)
+            || self.v_data_bytes_per_block == 0
+            || !self.v_data_bytes_per_block.is_multiple_of(16)
+            || !self.v_scale_bytes_per_block.is_multiple_of(16)
         {
             return Ok(());
         }
@@ -65,25 +68,26 @@ impl PagedKvArena {
         let d_layer_v_ptrs = sess.alloc_buffer(num_layers * 8)?;
         d_layer_k_ptrs.copy_from_host_slice(&k_addrs, stream)?;
         d_layer_v_ptrs.copy_from_host_slice(&v_addrs, stream)?;
-        let (d_layer_ks_ptrs, d_layer_vs_ptrs) = if self.scale_bytes_per_block > 0 {
-            let ks_addrs: Vec<u64> = self
-                .layers
-                .iter()
-                .map(|l| DevicePtr::from_opt_buf(l.k_scales.as_ref()).as_u64())
-                .collect();
-            let vs_addrs: Vec<u64> = self
-                .layers
-                .iter()
-                .map(|l| DevicePtr::from_opt_buf(l.v_scales.as_ref()).as_u64())
-                .collect();
-            let ks_buf = sess.alloc_buffer(num_layers * 8)?;
-            let vs_buf = sess.alloc_buffer(num_layers * 8)?;
-            ks_buf.copy_from_host_slice(&ks_addrs, stream)?;
-            vs_buf.copy_from_host_slice(&vs_addrs, stream)?;
-            (Some(ks_buf), Some(vs_buf))
-        } else {
-            (None, None)
-        };
+        let (d_layer_ks_ptrs, d_layer_vs_ptrs) =
+            if self.scale_bytes_per_block > 0 || self.v_scale_bytes_per_block > 0 {
+                let ks_addrs: Vec<u64> = self
+                    .layers
+                    .iter()
+                    .map(|l| DevicePtr::from_opt_buf(l.k_scales.as_ref()).as_u64())
+                    .collect();
+                let vs_addrs: Vec<u64> = self
+                    .layers
+                    .iter()
+                    .map(|l| DevicePtr::from_opt_buf(l.v_scales.as_ref()).as_u64())
+                    .collect();
+                let ks_buf = sess.alloc_buffer(num_layers * 8)?;
+                let vs_buf = sess.alloc_buffer(num_layers * 8)?;
+                ks_buf.copy_from_host_slice(&ks_addrs, stream)?;
+                vs_buf.copy_from_host_slice(&vs_addrs, stream)?;
+                (Some(ks_buf), Some(vs_buf))
+            } else {
+                (None, None)
+            };
         let d_phys_block_ids = sess.alloc_zeroed(max_batch_blocks * 4, stream)?;
         let d_staging = sess.alloc_buffer(max_batch_blocks * host_block_bytes)?;
         let _ = self.packer.set(KvPageFirstPacker {
@@ -172,6 +176,8 @@ impl PagedKvArena {
                     num_layers: self.layers.len() as i32,
                     data_bytes_per_block: self.data_bytes_per_block as i32,
                     scale_bytes_per_block: self.scale_bytes_per_block as i32,
+                    v_data_bytes_per_block: self.v_data_bytes_per_block as i32,
+                    v_scale_bytes_per_block: self.v_scale_bytes_per_block as i32,
                     pack_to_staging: 1,
                 },
                 dma_stream,
@@ -290,6 +296,8 @@ impl PagedKvArena {
                     num_layers: self.layers.len() as i32,
                     data_bytes_per_block: self.data_bytes_per_block as i32,
                     scale_bytes_per_block: self.scale_bytes_per_block as i32,
+                    v_data_bytes_per_block: self.v_data_bytes_per_block as i32,
+                    v_scale_bytes_per_block: self.v_scale_bytes_per_block as i32,
                     pack_to_staging: 0,
                 },
                 dma_stream,

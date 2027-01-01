@@ -65,9 +65,25 @@ const DSML_V32_V4: DsmlDialect = DsmlDialect {
 
 enum DsmlState {
     Outside,
-    InBlock,
-    InInvoke(StreamingKvCallEmitter),
-    InParam(StreamingKvCallEmitter),
+    InBlock {
+        opened_with_block_tag: bool,
+        completed_any_invoke: bool,
+    },
+    InInvoke {
+        emitter: StreamingKvCallEmitter,
+        opened_with_block_tag: bool,
+    },
+    InParam {
+        emitter: StreamingKvCallEmitter,
+        opened_with_block_tag: bool,
+    },
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum DsmlParamEnd {
+    Found(usize),
+    NeedMore(usize),
+    NotFound,
 }
 
 /// Stateful streaming parser for DeepSeek-V4.1 (`<｜DSML｜ calls>`) and
@@ -100,7 +116,32 @@ impl DsmlStreamParser {
     }
 
     pub(crate) fn has_in_flight_tool_call(&self) -> bool {
-        !matches!(self.state, DsmlState::Outside)
+        match &self.state {
+            DsmlState::Outside => false,
+            DsmlState::InBlock {
+                completed_any_invoke,
+                ..
+            } => !*completed_any_invoke || self.has_started_next_invoke(),
+            DsmlState::InInvoke { .. } | DsmlState::InParam { .. } => true,
+        }
+    }
+
+    fn has_started_next_invoke(&self) -> bool {
+        let trimmed = self.buf.trim_start();
+        if trimmed.is_empty() {
+            return false;
+        }
+        if trimmed.starts_with(self.dialect.invoke_open_prefix)
+            || self.buf.contains(self.dialect.invoke_open_prefix)
+        {
+            return true;
+        }
+        self.dialect.invoke_open_prefix.starts_with(trimmed)
+            && !self
+                .dialect
+                .block_closes
+                .iter()
+                .any(|close| close.starts_with(trimmed))
     }
 
     pub(crate) fn push(&mut self, delta: &str) -> Vec<ToolDelta> {
@@ -113,9 +154,9 @@ impl DsmlStreamParser {
         loop {
             let progressed = match &self.state {
                 DsmlState::Outside => self.step_outside(&mut out),
-                DsmlState::InBlock => self.step_in_block(&mut out),
-                DsmlState::InInvoke(_) => self.step_in_invoke(&mut out),
-                DsmlState::InParam(_) => self.step_in_param(&mut out),
+                DsmlState::InBlock { .. } => self.step_in_block(&mut out),
+                DsmlState::InInvoke { .. } => self.step_in_invoke(&mut out),
+                DsmlState::InParam { .. } => self.step_in_param(&mut out),
             };
             if !progressed {
                 break;
@@ -129,6 +170,35 @@ impl DsmlStreamParser {
         let prev = std::mem::replace(&mut self.state, DsmlState::Outside);
         match prev {
             DsmlState::Outside if !rem.is_empty() => vec![ToolDelta::Text(rem)],
+            // EOF-only recovery when a block closes (`</｜DSML｜ calls>`) without an explicit
+            // closing `</｜DSML｜ parameter>` / `</｜DSML｜ invoke>` tag.
+            DsmlState::InParam { mut emitter, .. } => {
+                if let Some((bc_pos, bc_tag)) = earliest_block_close(&rem, &self.dialect) {
+                    let mut out = Vec::new();
+                    emitter.push_param_chunk(&rem[..bc_pos], &mut out);
+                    emitter.end_param(&mut out);
+                    emitter.finish_call(
+                        self.tool_schemas.as_deref(),
+                        &mut self.next_index,
+                        &mut out,
+                    );
+                    let after = &rem[bc_pos + bc_tag.len()..];
+                    if !after.is_empty() {
+                        self.buf.push_str(after);
+                        while matches!(self.state, DsmlState::Outside)
+                            && self.step_outside(&mut out)
+                        {}
+                        let tail = std::mem::take(&mut self.buf);
+                        if matches!(self.state, DsmlState::Outside) && !tail.is_empty() {
+                            out.push(ToolDelta::Text(tail));
+                        }
+                        self.state = DsmlState::Outside;
+                    }
+                    coalesce_tool_deltas(out)
+                } else {
+                    Vec::new()
+                }
+            }
             // Unclosed DSML blocks/invokes/parameters are truncated: never fabricate `}` + Complete.
             _ => Vec::new(),
         }
@@ -157,12 +227,16 @@ impl DsmlStreamParser {
             if pos > 0 {
                 out.push(ToolDelta::Text(self.buf[..pos].to_string()));
             }
-            if marker == self.dialect.invoke_open_prefix {
-                self.buf.drain(..pos);
-            } else {
+            let opened_with_block_tag = marker != self.dialect.invoke_open_prefix;
+            if opened_with_block_tag {
                 self.buf.drain(..pos + marker.len());
+            } else {
+                self.buf.drain(..pos);
             }
-            self.state = DsmlState::InBlock;
+            self.state = DsmlState::InBlock {
+                opened_with_block_tag,
+                completed_any_invoke: false,
+            };
             return !self.buf.is_empty();
         }
 
@@ -176,14 +250,14 @@ impl DsmlStreamParser {
     }
 
     fn step_in_block(&mut self, out: &mut Vec<ToolDelta>) -> bool {
-        let mut close_match: Option<(usize, &str)> = None;
-        for &c in self.dialect.block_closes {
-            if let Some(pos) = self.buf.find(c)
-                && close_match.is_none_or(|(best, _)| pos < best)
-            {
-                close_match = Some((pos, c));
-            }
-        }
+        let opened_with_block_tag = match self.state {
+            DsmlState::InBlock {
+                opened_with_block_tag,
+                ..
+            } => opened_with_block_tag,
+            _ => return false,
+        };
+        let close_match = earliest_block_close(&self.buf, &self.dialect);
         let inv_pos = self.buf.find(self.dialect.invoke_open_prefix);
 
         match (close_match, inv_pos) {
@@ -216,7 +290,10 @@ impl DsmlStreamParser {
                     &mut self.next_index,
                     out,
                 );
-                self.state = DsmlState::InInvoke(emitter);
+                self.state = DsmlState::InInvoke {
+                    emitter,
+                    opened_with_block_tag,
+                };
                 !self.buf.is_empty()
             }
             (None, None) => {
@@ -235,18 +312,13 @@ impl DsmlStreamParser {
     }
 
     fn step_in_invoke(&mut self, out: &mut Vec<ToolDelta>) -> bool {
-        if !matches!(self.state, DsmlState::InInvoke(_)) {
+        if !matches!(self.state, DsmlState::InInvoke { .. }) {
             return false;
         }
 
         let param_pos = self.buf.find(self.dialect.param_open_prefix);
         let inv_close_pos = self.buf.find(self.dialect.invoke_close);
-        let block_close = self
-            .dialect
-            .block_closes
-            .iter()
-            .filter_map(|&c| self.buf.find(c).map(|p| (p, c)))
-            .min_by_key(|(p, _)| *p);
+        let block_close = earliest_block_close(&self.buf, &self.dialect);
 
         enum Hit {
             Param(usize),
@@ -283,8 +355,10 @@ impl DsmlStreamParser {
                 let param_name = extract_xml_attr(attrs, "name").unwrap_or_default();
                 let is_string = extract_xml_attr(attrs, "string").as_deref() == Some("true");
                 self.buf.drain(..gt_pos + 1);
-                if let DsmlState::InInvoke(mut emitter) =
-                    std::mem::replace(&mut self.state, DsmlState::InBlock)
+                if let DsmlState::InInvoke {
+                    mut emitter,
+                    opened_with_block_tag,
+                } = std::mem::replace(&mut self.state, DsmlState::Outside)
                 {
                     emitter.begin_param(
                         param_name,
@@ -292,22 +366,35 @@ impl DsmlStreamParser {
                         self.tool_schemas.as_deref(),
                         out,
                     );
-                    self.state = DsmlState::InParam(emitter);
+                    self.state = DsmlState::InParam {
+                        emitter,
+                        opened_with_block_tag,
+                    };
                 }
                 !self.buf.is_empty()
             }
             Some(Hit::InvokeClose(pos)) => {
                 self.buf.drain(..pos + self.dialect.invoke_close.len());
-                if let DsmlState::InInvoke(emitter) =
-                    std::mem::replace(&mut self.state, DsmlState::InBlock)
+                if let DsmlState::InInvoke {
+                    emitter,
+                    opened_with_block_tag,
+                } = std::mem::replace(&mut self.state, DsmlState::Outside)
                 {
                     emitter.finish_call(self.tool_schemas.as_deref(), &mut self.next_index, out);
+                    self.state = if opened_with_block_tag {
+                        DsmlState::InBlock {
+                            opened_with_block_tag: true,
+                            completed_any_invoke: true,
+                        }
+                    } else {
+                        DsmlState::Outside
+                    };
                 }
                 !self.buf.is_empty()
             }
             Some(Hit::BlockClose(pos, ctag)) => {
                 self.buf.drain(..pos + ctag.len());
-                if let DsmlState::InInvoke(emitter) =
+                if let DsmlState::InInvoke { emitter, .. } =
                     std::mem::replace(&mut self.state, DsmlState::Outside)
                 {
                     emitter.finish_call(self.tool_schemas.as_deref(), &mut self.next_index, out);
@@ -331,52 +418,206 @@ impl DsmlStreamParser {
     }
 
     fn step_in_param(&mut self, out: &mut Vec<ToolDelta>) -> bool {
-        let mut candidates: Vec<(&str, bool)> =
-            Vec::with_capacity(self.dialect.block_closes.len() + 3);
-        candidates.push((self.dialect.param_close, true));
-        candidates.push((self.dialect.param_open_prefix, false));
-        candidates.push((self.dialect.invoke_close, false));
-        for &bc in self.dialect.block_closes {
-            candidates.push((bc, false));
+        let tool_name = match &self.state {
+            DsmlState::InParam { emitter, .. } => Some(emitter.tool_name()),
+            _ => return false,
+        };
+        match find_dsml_param_end(
+            &self.buf,
+            &self.dialect,
+            tool_name,
+            self.tool_schemas.as_deref(),
+            false,
+        ) {
+            DsmlParamEnd::Found(pos) => {
+                let tail_piece = self.buf[..pos].to_string();
+                self.buf.drain(..pos + self.dialect.param_close.len());
+                if let DsmlState::InParam {
+                    mut emitter,
+                    opened_with_block_tag,
+                } = std::mem::replace(&mut self.state, DsmlState::Outside)
+                {
+                    emitter.push_param_chunk(&tail_piece, out);
+                    emitter.end_param(out);
+                    self.state = DsmlState::InInvoke {
+                        emitter,
+                        opened_with_block_tag,
+                    };
+                }
+                return !self.buf.is_empty();
+            }
+            DsmlParamEnd::NeedMore(ambig_pos) => {
+                let safe_emit = earliest_block_close(&self.buf, &self.dialect)
+                    .map_or(ambig_pos, |(bc_pos, _)| ambig_pos.min(bc_pos));
+                if safe_emit > 0 {
+                    let chunk: String = self.buf.drain(..safe_emit).collect();
+                    if let DsmlState::InParam { emitter, .. } = &mut self.state {
+                        emitter.push_param_chunk(&chunk, out);
+                    }
+                }
+                return false;
+            }
+            DsmlParamEnd::NotFound => {}
         }
 
-        let earliest = candidates
-            .iter()
-            .filter_map(|&(tag, consume)| self.buf.find(tag).map(|p| (p, tag, consume)))
-            .min_by_key(|(p, _, _)| *p);
-
-        if let Some((pos, tag, consume)) = earliest {
-            let tail_piece = self.buf[..pos].to_string();
-            if consume {
-                self.buf.drain(..pos + tag.len());
-            } else {
-                self.buf.drain(..pos);
+        if let Some((bc_pos, _)) = earliest_block_close(&self.buf, &self.dialect) {
+            if bc_pos > 0 {
+                let chunk: String = self.buf.drain(..bc_pos).collect();
+                if let DsmlState::InParam { emitter, .. } = &mut self.state {
+                    emitter.push_param_chunk(&chunk, out);
+                }
             }
-            if let DsmlState::InParam(mut emitter) =
-                std::mem::replace(&mut self.state, DsmlState::InBlock)
-            {
-                emitter.push_param_chunk(&tail_piece, out);
-                emitter.end_param(out);
-                self.state = DsmlState::InInvoke(emitter);
-            }
-            return !self.buf.is_empty();
+            return false;
         }
 
-        let mut markers: Vec<&str> = Vec::with_capacity(self.dialect.block_closes.len() + 3);
+        let mut markers: Vec<&str> = Vec::with_capacity(self.dialect.block_closes.len() + 1);
         markers.push(self.dialect.param_close);
-        markers.push(self.dialect.param_open_prefix);
-        markers.push(self.dialect.invoke_close);
         markers.extend_from_slice(self.dialect.block_closes);
         let keep = max_partial_tag_overlap(&self.buf, &markers);
         let take_len = self.buf.len() - keep;
         if take_len > 0 {
             let chunk: String = self.buf.drain(..take_len).collect();
-            if let DsmlState::InParam(emitter) = &mut self.state {
+            if let DsmlState::InParam { emitter, .. } = &mut self.state {
                 emitter.push_param_chunk(&chunk, out);
             }
         }
         false
     }
+}
+
+fn is_proper_prefix(s: &str, tag: &str) -> bool {
+    s.len() < tag.len() && tag.starts_with(s)
+}
+
+fn earliest_block_close(s: &str, dialect: &DsmlDialect) -> Option<(usize, &'static str)> {
+    dialect
+        .block_closes
+        .iter()
+        .filter_map(|&bc| s.find(bc).map(|pos| (pos, bc)))
+        .min_by_key(|(pos, _)| *pos)
+}
+
+/// Scans `val_slice` for a structural closing `</｜DSML｜ parameter>` (or V3.2 equivalent),
+/// skipping literal occurrences embedded inside parameter values unless followed (after ASCII
+/// whitespace) by another `<｜DSML｜ parameter`, `</｜DSML｜ invoke>`, a DSML block close, or
+/// EOF when `at_eof == true`.
+fn find_dsml_param_end(
+    val_slice: &str,
+    dialect: &DsmlDialect,
+    tool_name: Option<&str>,
+    tool_schemas: Option<&ToolParamSchemaIndex>,
+    at_eof: bool,
+) -> DsmlParamEnd {
+    let mut scan = 0usize;
+    while let Some(rel) = val_slice[scan..].find(dialect.param_close) {
+        let close_pos = scan + rel;
+        let trimmed = val_slice[close_pos + dialect.param_close.len()..].trim_start();
+        if trimmed.is_empty() {
+            return if at_eof {
+                DsmlParamEnd::Found(close_pos)
+            } else {
+                DsmlParamEnd::NeedMore(close_pos)
+            };
+        }
+        if let Some(rest_p) = trimmed.strip_prefix(dialect.param_open_prefix) {
+            if let Some(gt) = rest_p.find('>') {
+                let attrs = &rest_p[..gt];
+                if let Some(next_name) = extract_xml_attr(attrs, "name")
+                    && !next_name.is_empty()
+                    && match (tool_name, tool_schemas) {
+                        (Some(tn), Some(idx)) => idx.allows_param_name(tn, &next_name),
+                        _ => true,
+                    }
+                {
+                    return DsmlParamEnd::Found(close_pos);
+                }
+            } else if !at_eof && !rest_p.contains('<') && !rest_p.contains('\n') {
+                return DsmlParamEnd::NeedMore(close_pos);
+            }
+        } else if trimmed.starts_with(dialect.invoke_close)
+            || dialect
+                .block_closes
+                .iter()
+                .any(|&bc| trimmed.starts_with(bc))
+        {
+            return DsmlParamEnd::Found(close_pos);
+        } else if !at_eof
+            && (is_proper_prefix(trimmed, dialect.param_open_prefix)
+                || is_proper_prefix(trimmed, dialect.invoke_close)
+                || dialect
+                    .block_closes
+                    .iter()
+                    .any(|&bc| is_proper_prefix(trimmed, bc)))
+        {
+            return DsmlParamEnd::NeedMore(close_pos);
+        }
+        scan = close_pos + dialect.param_close.len();
+    }
+    DsmlParamEnd::NotFound
+}
+
+/// Returns `true` once `text` contains at least one structurally closed DSML invoke frame
+/// (V4.1 or V3.2/V4) whose closing tag sits outside parameter values.
+pub(crate) fn has_dsml_closed_call(text: &str) -> bool {
+    let mut i = 0usize;
+    let mut active_dialect: Option<&DsmlDialect> = None;
+    let mut in_param = false;
+    while i < text.len() {
+        let rest = &text[i..];
+        if let Some(dialect) = active_dialect {
+            if in_param {
+                match find_dsml_param_end(rest, dialect, None, None, false) {
+                    DsmlParamEnd::Found(rel) => {
+                        i += rel + dialect.param_close.len();
+                        in_param = false;
+                    }
+                    DsmlParamEnd::NeedMore(_) | DsmlParamEnd::NotFound => return false,
+                }
+            } else {
+                let param_rel = rest.find(dialect.param_open_prefix);
+                let inv_close_rel = rest.find(dialect.invoke_close);
+                let block_close_rel = earliest_block_close(rest, dialect).map(|(p, _)| p);
+                let close_rel = match (inv_close_rel, block_close_rel) {
+                    (Some(a), Some(b)) => Some(a.min(b)),
+                    (a, b) => a.or(b),
+                };
+                match (close_rel, param_rel) {
+                    (Some(cr), Some(pr)) if cr < pr => return true,
+                    (Some(_), None) => return true,
+                    (_, Some(pr)) => {
+                        let attr_start = pr + dialect.param_open_prefix.len();
+                        let Some(gt) = rest[attr_start..].find('>') else {
+                            return false;
+                        };
+                        i += attr_start + gt + 1;
+                        in_param = true;
+                    }
+                    (None, None) => return false,
+                }
+            }
+        } else {
+            let v41_pos = rest
+                .find(DSML_V41.invoke_open_prefix)
+                .map(|p| (p, &DSML_V41));
+            let v32_pos = rest
+                .find(DSML_V32_V4.invoke_open_prefix)
+                .map(|p| (p, &DSML_V32_V4));
+            let next = match (v41_pos, v32_pos) {
+                (Some(a), Some(b)) => Some(if a.0 <= b.0 { a } else { b }),
+                (a, b) => a.or(b),
+            };
+            let Some((inv_rel, dialect)) = next else {
+                return false;
+            };
+            let attr_start = inv_rel + dialect.invoke_open_prefix.len();
+            let Some(gt) = rest[attr_start..].find('>') else {
+                return false;
+            };
+            i += attr_start + gt + 1;
+            active_dialect = Some(dialect);
+        }
+    }
+    false
 }
 
 fn extract_xml_attr(attrs: &str, key: &str) -> Option<String> {
@@ -398,6 +639,7 @@ mod tests {
         let input = "<｜DSML｜ calls><｜DSML｜ invoke name=\"fs::read\"><｜DSML｜ parameter name=\"path\" string=\"true\">/tmp/a.txt</｜DSML｜ calls>done";
         let mut deltas = p.push(input);
         deltas.extend(p.finish());
+        let deltas = coalesce_tool_deltas(deltas);
         let has_call = deltas
             .iter()
             .any(|d| matches!(d, ToolDelta::Start { name, .. } if name == "fs::read"));

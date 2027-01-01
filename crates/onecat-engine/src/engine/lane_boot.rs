@@ -285,7 +285,12 @@ impl CapturedGraphTracker {
     pub(super) fn reset(&mut self) {
         self.decode.clear();
         self.mtp.clear();
-        self.vision_scratch_armed = false;
+    }
+
+    /// Arms the follow-up vision-scratch reclaim guard (e.g., after idle `WarmVisionCache`
+    /// allocates oversized `VisionWorkspace` buffers on GPU).
+    pub(super) fn arm_vision_scratch(&mut self) {
+        self.vision_scratch_armed = true;
     }
 
     /// Returns `true` when `work` must run exclusively on `primary` with zero concurrent

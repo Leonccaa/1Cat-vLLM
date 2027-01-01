@@ -198,3 +198,181 @@ fn families_that_always_split_keep_splitting_with_thinking_off() {
         assert!(!parse.implicit_thinking);
     }
 }
+
+#[test]
+fn p1_10_deepseek_thinking_kwargs_disable_thinking_on_chat_responses_and_anthropic() {
+    use crate::anthropic::{AnthropicPromptInput, prepare_anthropic_prompt};
+    use crate::chat_template::{ChatTemplateRenderer, TemplateFamily};
+
+    let renderer =
+        ChatTemplateRenderer::from_template_str(None, "", "", TemplateFamily::DeepSeekV41).unwrap();
+
+    for kw in [
+        json!({"thinking_mode": "chat"}),
+        json!({"thinking": false}),
+        json!({"reasoning_effort": "none"}),
+    ] {
+        let map = kw.as_object().cloned();
+        let chat = prepare_one_turn(
+            &renderer,
+            ParserFamily::DeepSeekV41,
+            None,
+            None,
+            map.clone(),
+        );
+        assert!(
+            chat.rendered.text.trim_end().ends_with("</think>"),
+            "kw={kw} text={}",
+            chat.rendered.text
+        );
+        assert!(!chat.parse_reasoning, "chat parse_reasoning for kw={kw}");
+        assert!(
+            !chat.implicit_thinking,
+            "chat implicit_thinking for kw={kw}"
+        );
+
+        let (resp_et, _) =
+            openai_prompt::apply_default_kwargs_for_responses(map.as_ref(), None, false);
+        assert_eq!(resp_et, Some(false), "responses default kw={kw}");
+
+        let anth_msgs = serde_json::from_value(json!([{"role": "user", "content": "Hi"}])).unwrap();
+        let anth = prepare_anthropic_prompt(
+            &renderer,
+            ParserFamily::DeepSeekV41,
+            AnthropicPromptInput {
+                messages: anth_msgs,
+                system: None,
+                tools: None,
+                tool_choice: None,
+                parallel_tool_calls: None,
+                thinking: None,
+                output_config: None,
+                chat_template_kwargs: map,
+                min_pixels: None,
+                max_pixels: None,
+            },
+        )
+        .unwrap();
+        assert!(
+            !anth.parse_reasoning,
+            "anthropic parse_reasoning for kw={kw}"
+        );
+        assert!(
+            !anth.implicit_thinking,
+            "anthropic implicit_thinking for kw={kw}"
+        );
+    }
+}
+
+#[test]
+fn p2_1_tokenize_request_parses_thinking_controls_consistently_with_chat() {
+    use crate::openai_types::TokenizeRequest;
+    use crate::thinking_budget::resolve_openai_thinking_controls;
+
+    let disabled: TokenizeRequest = serde_json::from_value(json!({
+        "messages": [{"role": "user", "content": "hi"}],
+        "thinking": {"type": "disabled"}
+    }))
+    .unwrap();
+    assert_eq!(
+        resolve_openai_thinking_controls(
+            disabled.enable_thinking,
+            disabled.thinking_token_budget,
+            disabled.thinking.as_ref(),
+        ),
+        (Some(false), None)
+    );
+
+    let budgeted: TokenizeRequest = serde_json::from_value(json!({
+        "messages": [{"role": "user", "content": "hi"}],
+        "max_thinking_tokens": 256
+    }))
+    .unwrap();
+    assert_eq!(
+        resolve_openai_thinking_controls(
+            budgeted.enable_thinking,
+            budgeted.thinking_token_budget,
+            budgeted.thinking.as_ref(),
+        ),
+        (None, Some(256))
+    );
+
+    let zero_budget: TokenizeRequest = serde_json::from_value(json!({
+        "messages": [{"role": "user", "content": "hi"}],
+        "thinking_budget": 0
+    }))
+    .unwrap();
+    assert_eq!(
+        resolve_openai_thinking_controls(
+            zero_budget.enable_thinking,
+            zero_budget.thinking_token_budget,
+            zero_budget.thinking.as_ref(),
+        ),
+        (Some(false), None)
+    );
+}
+
+#[test]
+fn p1_10_deepseek_assistant_prefill_omits_eos_only_on_last_plain_generation_turn() {
+    use crate::chat_template::{
+        ChatTemplateRenderer, RenderOptions, TemplateFamily, TemplateFunctionCall, TemplateMessage,
+        TemplateToolCall,
+    };
+
+    for fam in [TemplateFamily::DeepSeekV41, TemplateFamily::DeepSeekV32] {
+        let renderer = ChatTemplateRenderer::from_template_str(None, "", "", fam).unwrap();
+        let prefill = vec![
+            TemplateMessage::simple("user", "Return JSON"),
+            TemplateMessage::simple("assistant", "{"),
+        ];
+        let gen_on = renderer
+            .render(
+                &prefill,
+                &RenderOptions {
+                    add_generation_prompt: true,
+                    enable_thinking: Some(false),
+                    ..RenderOptions::default()
+                },
+            )
+            .unwrap();
+        assert!(
+            gen_on.text.ends_with("</think>{"),
+            "{fam:?}: {}",
+            gen_on.text
+        );
+        assert!(!gen_on.text.ends_with("<｜end▁of▁sentence｜>"));
+
+        let gen_off = renderer
+            .render(
+                &prefill,
+                &RenderOptions {
+                    add_generation_prompt: false,
+                    enable_thinking: Some(false),
+                    ..RenderOptions::default()
+                },
+            )
+            .unwrap();
+        assert!(gen_off.text.ends_with("{<｜end▁of▁sentence｜>"));
+
+        let mut with_tc = TemplateMessage::simple("assistant", "");
+        with_tc.tool_calls = Some(vec![TemplateToolCall {
+            id: "c1".to_string(),
+            kind: "function".to_string(),
+            function: TemplateFunctionCall {
+                name: "ls".to_string(),
+                arguments: json!({}),
+            },
+        }]);
+        let tc_out = renderer
+            .render(
+                &[TemplateMessage::simple("user", "run"), with_tc],
+                &RenderOptions {
+                    add_generation_prompt: true,
+                    enable_thinking: Some(false),
+                    ..RenderOptions::default()
+                },
+            )
+            .unwrap();
+        assert!(tc_out.text.ends_with("<｜end▁of▁sentence｜>"));
+    }
+}

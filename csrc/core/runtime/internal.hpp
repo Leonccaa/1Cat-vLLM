@@ -74,12 +74,12 @@ void set_last_error(const char* fmt, ...);
 // Frees memory of onecat_vram_alloc_paged; false when `ptr` is not such memory.
 bool free_paged_vram(void* ptr);
 
-// For the libraries whose NVFP4 MoE kernels read the FP8 raster of the block
+// For the NVFP4 MoE entries whose kernels read the FP8 raster of the block
 // scales only: any other scale_format is refused instead of being read as FP8
 // bytes.
 inline bool nvfp4_scales_are_fp8(int32_t scale_format, const char* entry) {
   if (scale_format == ONECAT_NVFP4_SCALES_FP8) return true;
-  set_last_error("%s: this library reads the FP8 scale raster only, got scale_format %d",
+  set_last_error("%s: this entry reads the FP8 scale raster only, got scale_format %d",
                  entry, static_cast<int>(scale_format));
   return false;
 }

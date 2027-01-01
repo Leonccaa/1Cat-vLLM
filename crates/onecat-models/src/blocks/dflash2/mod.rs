@@ -17,7 +17,6 @@ pub mod forward;
 mod rope;
 pub mod round;
 pub use rope::{DFlash2Rope, StepRope};
-pub(crate) use rope::{RopeTableKey, SharedDFlash2Rope};
 pub mod sharded;
 pub mod weights;
 
@@ -458,7 +457,7 @@ pub struct DFlash2CtxScratch {
     pub d_ctx_hidden: DeviceBuffer,
     pub d_draft_k: DeviceBuffer,
     pub d_draft_v: DeviceBuffer,
-    /// The cos/sin rows of a context chunk (`DFlash2Rope::fill_step`); empty with a lent table.
+    /// The cos/sin rows of a context chunk (`DFlash2Rope::fill_step`).
     pub d_rope_rows: DeviceBuffer,
     pub ctx_chunk_cap: usize,
 }
@@ -538,8 +537,7 @@ pub struct SharedDFlash2Engine {
     pub d_ctx_hidden: DeviceBuffer,
     pub d_ctx_kv_all: DeviceBuffer,
     pub ctx_chunk_cap: usize,
-    /// The cos/sin rows of a context chunk and of a draft round (`DFlash2Rope::fill_step`); empty
-    /// with a lent table.
+    /// The cos/sin rows of a context chunk and of a draft round (`DFlash2Rope::fill_step`).
     pub d_ctx_rope_rows: DeviceBuffer,
     pub d_draft_rope_rows: DeviceBuffer,
 

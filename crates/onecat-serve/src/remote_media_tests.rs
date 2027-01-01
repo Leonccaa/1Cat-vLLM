@@ -94,3 +94,59 @@ async fn test_remote_fetch_blocks_redirects_and_aborts_oversized_chunked_stream(
 
     server.abort();
 }
+
+#[tokio::test]
+async fn test_dns_lookup_timeout_and_ssrf_pinned_client_no_proxy() {
+    use std::net::SocketAddr;
+    use std::time::Duration;
+
+    use crate::media_policy::{build_ssrf_pinned_client, timeout_lookup_host};
+
+    // 1. Stalled DNS lookup fails promptly when timeout expires.
+    let stalled = timeout_lookup_host(
+        "tarpit.invalid",
+        443,
+        Duration::from_millis(25),
+        std::future::pending::<std::io::Result<Vec<SocketAddr>>>(),
+    )
+    .await
+    .unwrap_err();
+    assert!(
+        stalled.to_string().contains("timed out"),
+        "expected timeout diagnostic, got: {stalled}"
+    );
+
+    // 2. Normal lookup completes within timeout.
+    let ok = timeout_lookup_host(
+        "127.0.0.1",
+        80,
+        Duration::from_secs(2),
+        tokio::net::lookup_host(("127.0.0.1", 80)),
+    )
+    .await
+    .unwrap();
+    assert!(!ok.is_empty());
+
+    // 3. SSRF-pinned client disables env proxies (`.no_proxy()`) and hits the pinned addr directly.
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server = tokio::spawn(async move {
+        if let Ok((mut sock, _)) = listener.accept().await {
+            let mut buf = [0u8; 512];
+            let _ = tokio::io::AsyncReadExt::read(&mut sock, &mut buf).await;
+            let _ = sock
+                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nOK")
+                .await;
+        }
+    });
+    let client =
+        build_ssrf_pinned_client("pinned.example", Some(&[addr]), Duration::from_secs(2)).unwrap();
+    let resp = client
+        .get(format!("http://pinned.example:{}/img.png", addr.port()))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), reqwest::StatusCode::OK);
+    assert_eq!(resp.text().await.unwrap(), "OK");
+    server.abort();
+}

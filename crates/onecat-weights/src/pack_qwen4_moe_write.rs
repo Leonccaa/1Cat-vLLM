@@ -4,6 +4,7 @@
 
 use anyhow::Result;
 
+use crate::nvfp4_layout::expert_scale_tag;
 use crate::pack_qwen4::pack_qwen4_moe::PreparedMoePayload;
 use crate::stream_writer::StreamingOnecwWriter;
 
@@ -85,10 +86,19 @@ pub(crate) fn write_moe_payload_for_rank(
         PreparedMoePayload::Nvfp4 {
             canon_prefix,
             dims: d,
+            scales,
             chunks,
         } => {
             for is_w13 in [true, false] {
-                let (c_name, c_shape, c_nb, s_name, s_shape, s_nb, g_name) = if is_w13 {
+                // Scale rows and groups per row: w13 stacks gate and up over `hidden / 16` groups,
+                // w2 has `hidden` rows over `inter / 16` groups.
+                let (rows, groups) = if is_w13 {
+                    (2 * d.inter_local, d.hidden_size / 16)
+                } else {
+                    (d.hidden_size, d.inter_local / 16)
+                };
+                let (s_dtype, s_shape) = expert_scale_tag(*scales, d.num_experts, rows, groups)?;
+                let (c_name, c_shape, c_nb, s_name, s_nb, g_name) = if is_w13 {
                     (
                         format!("{canon_prefix}.experts.w13.weight_packed"),
                         vec![
@@ -98,11 +108,6 @@ pub(crate) fn write_moe_payload_for_rank(
                         ],
                         d.w13_c_nbytes,
                         format!("{canon_prefix}.experts.w13.weight_scale"),
-                        vec![
-                            d.num_experts as i64,
-                            (2 * d.inter_local) as i64,
-                            (d.hidden_size / 16) as i64,
-                        ],
                         d.w13_s_nbytes,
                         format!("{canon_prefix}.experts.w13.weight_scale_2"),
                     )
@@ -116,11 +121,6 @@ pub(crate) fn write_moe_payload_for_rank(
                         ],
                         d.w2_c_nbytes,
                         format!("{canon_prefix}.experts.w2.weight_scale"),
-                        vec![
-                            d.num_experts as i64,
-                            d.hidden_size as i64,
-                            (d.inter_local / 16) as i64,
-                        ],
                         d.w2_s_nbytes,
                         format!("{canon_prefix}.experts.w2.weight_scale_2"),
                     )
@@ -145,7 +145,7 @@ pub(crate) fn write_moe_payload_for_rank(
                 w.end_streamed_tensor()?;
                 w.begin_streamed_tensor(
                     s_name,
-                    "fp8_e4m3",
+                    s_dtype,
                     "nvfp4_raw",
                     s_shape,
                     s_nb,

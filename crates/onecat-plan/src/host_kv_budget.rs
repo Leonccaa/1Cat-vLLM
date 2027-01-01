@@ -128,13 +128,7 @@ pub fn compact_kv_page_bytes(
     head_dim: usize,
     kv_codec: KvCodecKind,
 ) -> usize {
-    let data = (block_size * local_kv_heads * head_dim * kv_codec.bytes_per_elem_x2()) / 2;
-    let scales = if kv_codec.has_scales() {
-        block_size * local_kv_heads * std::mem::size_of::<f32>()
-    } else {
-        0
-    };
-    2 * (data + scales)
+    kv_codec.bytes_per_block(block_size, local_kv_heads, head_dim)
 }
 
 /// Canonical KV codec for autoregressive MTP draft layers (Qwen4 / Flash-Next).
@@ -151,6 +145,7 @@ pub const fn resolve_mtp_draft_kv_codec(
     match target {
         KvCodecKind::Tq4Nc => KvCodecKind::Int8PerTokenHead,
         KvCodecKind::Fp16 if host_backed && dcp_size > 1 => KvCodecKind::Int8PerTokenHead,
+        KvCodecKind::K8V4 => KvCodecKind::Fp16,
         _ => target,
     }
 }
@@ -174,6 +169,7 @@ pub const fn resolve_dflash2_draft_kv_codec(
     match target {
         KvCodecKind::Tq4Nc => KvCodecKind::Int8PerTokenHead,
         KvCodecKind::Fp16 if host_backed && !uses_sliding_ring => KvCodecKind::Int8PerTokenHead,
+        KvCodecKind::K8V4 => KvCodecKind::Fp16,
         _ => target,
     }
 }

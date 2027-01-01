@@ -135,6 +135,7 @@ endfunction()
 
 onecat_sm86_add_test(test_abi_layout "${ONECAT_CORE_DIR}/tests/test_abi_layout.cu")
 onecat_sm86_add_test(test_hc_down_silu "${ONECAT_CORE_DIR}/tests/test_hc_down_silu.cu")
+onecat_sm86_add_test(test_k8v4 "${ONECAT_CORE_DIR}/tests/test_k8v4.cu")
 onecat_sm86_add_test(test_qsa_topk_order "${ONECAT_CORE_DIR}/tests/test_qsa_topk_order.cu")
 onecat_sm86_add_test(test_qsa_union_plan "${ONECAT_CORE_DIR}/tests/test_qsa_union_plan.cu")
 target_compile_definitions(test_qsa_union_plan PRIVATE ONECAT_QSA_PLAN_G8)

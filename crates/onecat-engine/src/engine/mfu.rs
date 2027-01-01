@@ -526,11 +526,18 @@ fn weight_byte_size(model: &ModelConfig) -> f64 {
 }
 
 /// KV-cache bytes per element by engine codec.
+///
+/// `K8V4` is asymmetric (K INT8 + V NVFP4 with per-group scales), so its
+/// per-element size is derived from the exact `bytes_per_block` geometry
+/// (3264 B at block 16 / 1 KV head / dim 128) instead of a payload-only
+/// `bytes_per_elem_x2()` value; `kv_byte` is used as `2 * kv * d * kv_byte`
+/// (K + V planes), so divide the joint block bytes by `2 * block * heads * dim`.
 fn kv_byte_size(codec: KvCodecKind) -> f64 {
     match codec {
         KvCodecKind::Fp16 => 2.0,
         KvCodecKind::Int8PerTokenHead | KvCodecKind::Fp8E4m3 => 1.0,
         KvCodecKind::Nvfp4Planar | KvCodecKind::Tq4Nc => 0.5,
+        KvCodecKind::K8V4 => codec.bytes_per_block(16, 1, 128) as f64 / (2.0 * 16.0 * 128.0),
     }
 }
 

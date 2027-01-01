@@ -14,9 +14,9 @@
 //     BM=32: 2 M-warps x (Gate, Up), BN_half=32, union SMEM =  5.3 KiB
 //     BM=16: 2 N-warps x (Gate, Up), BN_half=64, union SMEM =  4.2 KiB
 // ============================================================================
-template <bool IS_RAW, int kBM, bool IS_SOFTCAP = false>
-__global__ __launch_bounds__(128, (kBM == 64) ? 3 : 4)
-void moe_fp4_qpn2_tc_w13_sm75_kernel(
+template <bool IS_RAW, int kBM, bool IS_SOFTCAP = false, bool S6 = false>
+__global__
+__launch_bounds__(128, (kBM == 64) ? 3 : 4) void moe_fp4_qpn2_tc_w13_sm75_kernel(
     const half* __restrict__ a_in, const void* __restrict__ w13_codes,
     const uint8_t* __restrict__ w13_scales,
     const float* __restrict__ w13_gscales, float gscale_host,
@@ -81,6 +81,16 @@ void moe_fp4_qpn2_tc_w13_sm75_kernel(
   const uint8_t* es =
       w13_scales +
       (static_cast<size_t>(e) * n_tiles_full + qpn_tile) * g16_cnt * 32u + lane;
+  // Six-bit planes; tiles beyond the intermediate size have none.
+  static_assert(!S6 || !IS_RAW);
+  [[maybe_unused]] S6TiledSrc planes{};
+  if constexpr (S6) {
+    if (n_valid) {
+      planes = S6TiledSrc::open(
+          w13_scales, static_cast<size_t>(e) * n_tiles_full + qpn_tile,
+          g16_cnt, lane);
+    }
+  }
   const int32_t n_full = 2 * inter_size;
   const uint8_t* ec_raw = static_cast<const uint8_t*>(w13_codes) +
                           static_cast<size_t>(e) * n_full * (hidden_size >> 1);
@@ -202,10 +212,16 @@ void moe_fp4_qpn2_tc_w13_sm75_kernel(
       } else {
         const uint2 q0 = __ldg(ec + static_cast<size_t>(g0) * 32u);
         const uint2 q1 = __ldg(ec + static_cast<size_t>(g0 + 1) * 32u);
-        const uint32_t sc0_u = pack_h2_u32(fp8_e4m3_to_half2_pow7_dup(
-            __ldg(es + static_cast<size_t>(g0) * 32u)));
-        const uint32_t sc1_u = pack_h2_u32(fp8_e4m3_to_half2_pow7_dup(
-            __ldg(es + static_cast<size_t>(g0 + 1) * 32u)));
+        uint32_t sc0_u, sc1_u;
+        if constexpr (S6) {
+          sc0_u = pack_h2_u32(fp8_e4m3_to_half2_pow7_dup(planes.at(g0)));
+          sc1_u = pack_h2_u32(fp8_e4m3_to_half2_pow7_dup(planes.at(g0 + 1)));
+        } else {
+          sc0_u = pack_h2_u32(fp8_e4m3_to_half2_pow7_dup(
+              __ldg(es + static_cast<size_t>(g0) * 32u)));
+          sc1_u = pack_h2_u32(fp8_e4m3_to_half2_pow7_dup(
+              __ldg(es + static_cast<size_t>(g0 + 1) * 32u)));
+        }
 #pragma unroll
         for (int cb = 0; cb < 4; ++cb) {
           const int sl = qpn2_lane_from_col(cb * 8 + g_id);
@@ -312,4 +328,3 @@ void moe_fp4_qpn2_tc_w13_sm75_kernel(
     }
   }
 }
-

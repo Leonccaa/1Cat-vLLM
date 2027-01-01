@@ -14,6 +14,7 @@ use base64::Engine as _;
 use serde::{Deserialize, Serialize};
 
 use crate::ServeState;
+use crate::metrics::EndpointKind;
 use crate::openai_types::openai_error;
 use crate::otel::ActiveRequestSpan;
 
@@ -286,10 +287,11 @@ pub async fn embeddings_handler(
     ApiJson(req): ApiJson<EmbeddingsRequest>,
 ) -> Response {
     let span = ext_span.map_or_else(ActiveRequestSpan::disabled, |Extension(s)| s);
+    let guard = state.metrics.start_request(EndpointKind::Embeddings);
     let validated = match validate_and_normalize_request(req) {
         Ok(v) => v,
         Err(msg) => {
-            state.metrics.record_error();
+            guard.finish_err();
             return openai_error(StatusCode::BAD_REQUEST, "invalid_request_error", msg);
         }
     };
@@ -302,7 +304,7 @@ pub async fn embeddings_handler(
     if let NormalizedEmbeddingInput::TokenSeqs(ref seqs) = normalized
         && let Err(msg) = validate_embedding_token_sequences(seqs, max_context, vocab_size)
     {
-        state.metrics.record_error();
+        guard.finish_err();
         return openai_error(StatusCode::BAD_REQUEST, "invalid_request_error", msg);
     }
     let engine = Arc::clone(&state.engine);
@@ -327,7 +329,7 @@ pub async fn embeddings_handler(
     )
     .await
     else {
-        state.metrics.record_error();
+        guard.finish_err();
         return crate::ops_middleware::gateway_timeout_error(timeout_secs);
     };
 
@@ -336,21 +338,21 @@ pub async fn embeddings_handler(
             span.record_prefill(t_embed.elapsed());
             let resp = build_embeddings_response(model, format, embeddings);
             span.record_tokens(resp.usage.prompt_tokens, 0);
-            state.metrics.record_tokens(resp.usage.prompt_tokens, 0);
-            state.metrics.record_ok();
+            guard.metrics().record_tokens(resp.usage.prompt_tokens, 0);
+            guard.finish_ok();
             (StatusCode::OK, Json(resp)).into_response()
         }
         Ok(Err(EmbedExecError::BadRequest(msg))) => {
-            state.metrics.record_error();
+            guard.finish_err();
             openai_error(StatusCode::BAD_REQUEST, "invalid_request_error", msg)
         }
         Ok(Err(EmbedExecError::Engine(msg))) => {
-            state.metrics.record_error();
+            guard.finish_err();
             let (status, err_type) = classify_embedding_error(&msg);
             openai_error(status, err_type, msg)
         }
         Err(err) => {
-            state.metrics.record_error();
+            guard.finish_err();
             openai_error(
                 StatusCode::INTERNAL_SERVER_ERROR,
                 "server_error",

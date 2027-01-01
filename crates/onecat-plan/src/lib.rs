@@ -18,8 +18,11 @@ pub mod lane;
 mod lane_policy;
 pub mod mistral5_config;
 pub mod model_config;
+mod nvfp4_scales;
 pub mod plan;
 mod prefix_budget;
+#[cfg(any(test, feature = "test-support"))]
+pub mod test_env;
 pub use prefix_budget::compute_dynamic_prefix_gdn_slots_plan;
 pub mod qsa_index;
 mod qwen4_budget;
@@ -40,7 +43,7 @@ pub use backend::{
     ArchBackend, BackendCapabilities, resolve_backend_library, resolve_backend_library_with_env,
 };
 pub use capabilities::ModelCapabilities;
-pub use capacity::{VISION_WORKSPACE_HEADROOM_BYTES, post_kv_aux_headroom_bytes};
+pub use capacity::VISION_WORKSPACE_HEADROOM_BYTES;
 pub use config::{EngineConfig, KvCodecKind};
 pub use glm_loop_config::GlmLoopConfig;
 pub use host_kv_budget::{
@@ -50,6 +53,10 @@ pub use host_kv_budget::{
 pub use inkling2_layout::{Inkling2CacheLayout, LoopBlendSelection};
 pub use lane::{PrefillLanePlan, PrefillLaneTier};
 pub use model_config::{LayerKind, ModelConfig, ModelFamily, QuantScheme};
+pub use nvfp4_scales::{
+    GEMMA4_EXPERT_SCALES, GLM_EXPERT_SCALES, INKLING2_EXPERT_SCALES, Nvfp4Scales,
+    QWEN4_EXPERT_SCALES,
+};
 pub use plan::{
     ContextCapacityBounds, DEFAULT_GRAPH_BUCKETS, KernelSelection, SM70ExecutionPlan, VramBudget,
 };

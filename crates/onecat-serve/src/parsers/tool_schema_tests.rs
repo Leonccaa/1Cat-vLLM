@@ -511,3 +511,129 @@ fn whole_floats_for_numeric_parameters_are_written_as_integers() {
     let untyped = ParamTypeHint::Json(JSON_TYPE_ANY_NON_STR);
     assert_eq!(format_xml_param_value("3.0", untyped), "3.0");
 }
+
+#[test]
+fn p1_9_dsml_string_true_overrides_nullable_string_schema_across_all_three_paths() {
+    let make_tool = |strict: bool, schema: Value| {
+        vec![json!({
+            "type": "function",
+            "function": {
+                "name": "set_val",
+                "strict": strict,
+                "parameters": schema
+            }
+        })]
+    };
+    let nullable_schema = json!({
+        "type": "object",
+        "properties": {
+            "x": { "type": ["string", "null"] }
+        },
+        "required": ["x"],
+        "additionalProperties": false
+    });
+    let union_schema = json!({
+        "anyOf": [
+            {
+                "type": "object",
+                "properties": {
+                    "kind": { "const": "a" },
+                    "x": { "type": ["string", "null"] }
+                },
+                "required": ["kind", "x"],
+                "additionalProperties": false
+            },
+            {
+                "type": "object",
+                "properties": {
+                    "kind": { "const": "b" },
+                    "y": { "type": "integer" }
+                },
+                "required": ["kind", "y"],
+                "additionalProperties": false
+            }
+        ]
+    });
+
+    // Path 1: Non-strict streaming (`stream_kv.rs` via `OutputStreamParser`).
+    let non_strict_tools = make_tool(false, nullable_schema.clone());
+    let non_strict_idx = ToolParamSchemaIndex::from_raw_tools(Some(&non_strict_tools));
+    for (str_flag, expected) in [("true", json!("null")), ("false", Value::Null)] {
+        let raw = format!(
+            "<｜DSML｜ calls><｜DSML｜ invoke name=\"set_val\">\
+             <｜DSML｜ parameter name=\"x\" string=\"{str_flag}\">null</｜DSML｜ parameter>\
+             </｜DSML｜ invoke></｜DSML｜ calls>"
+        );
+        let mut p = OutputStreamParser::with_tool_schemas(
+            ParserFamily::DeepSeekV41,
+            false,
+            false,
+            true,
+            non_strict_idx.clone(),
+        );
+        let mut args = String::new();
+        for ch in raw.chars() {
+            let mut b = [0u8; 4];
+            for ev in p.push(ch.encode_utf8(&mut b)) {
+                if let ParsedEvent::ToolArgsDelta { delta, .. } = ev {
+                    args.push_str(&delta);
+                }
+            }
+        }
+        for ev in p.finish() {
+            if let ParsedEvent::ToolArgsDelta { delta, .. } = ev {
+                args.push_str(&delta);
+            }
+        }
+        let v: Value = serde_json::from_str(&args).unwrap();
+        assert_eq!(v["x"], expected, "stream_kv string={str_flag}");
+    }
+
+    // Path 2: Strict flat schema (`tool_schema.rs::format_dsml_call_args`).
+    let strict_tools = make_tool(true, nullable_schema);
+    let strict_idx = ToolParamSchemaIndex::from_raw_tools(Some(&strict_tools)).unwrap();
+    let s_true = strict_idx
+        .format_dsml_call_args("set_val", &[("x".to_string(), "null".to_string(), true)])
+        .unwrap();
+    assert_eq!(
+        serde_json::from_str::<Value>(&s_true).unwrap()["x"],
+        json!("null")
+    );
+    let s_false = strict_idx
+        .format_dsml_call_args("set_val", &[("x".to_string(), "null".to_string(), false)])
+        .unwrap();
+    assert_eq!(
+        serde_json::from_str::<Value>(&s_false).unwrap()["x"],
+        Value::Null
+    );
+
+    // Path 3: Union schema (`tool_schema_eval.rs::format_and_validate_branch_prop`).
+    let union_tools = make_tool(true, union_schema);
+    let union_idx = ToolParamSchemaIndex::from_raw_tools(Some(&union_tools)).unwrap();
+    let u_true = union_idx
+        .format_dsml_call_args(
+            "set_val",
+            &[
+                ("kind".to_string(), "a".to_string(), true),
+                ("x".to_string(), "null".to_string(), true),
+            ],
+        )
+        .unwrap();
+    assert_eq!(
+        serde_json::from_str::<Value>(&u_true).unwrap()["x"],
+        json!("null")
+    );
+    let u_false = union_idx
+        .format_dsml_call_args(
+            "set_val",
+            &[
+                ("kind".to_string(), "a".to_string(), true),
+                ("x".to_string(), "null".to_string(), false),
+            ],
+        )
+        .unwrap();
+    assert_eq!(
+        serde_json::from_str::<Value>(&u_false).unwrap()["x"],
+        Value::Null
+    );
+}

@@ -3,6 +3,9 @@
 // Turing (sm_75) grouped NVFP4 MoE for a few tokens per expert (decode,
 // verify, small batches), QPN2 weights. Included by moe_fp4_sm75.cu.
 //
+// The grouped forward runs them with the FP8 raster of the block scales or with
+// the six-bit planes (`S6`), the skinny entries with the raster only.
+//
 // The selections are grouped by expert, so the weights of an expert are read
 // once for all its tokens. The weights are the A operand of mma.m16n8k8 and the
 // tokens the B operand ("swapped" GEMM): a single token costs one n8 block.
@@ -23,13 +26,14 @@ namespace group_decode {
 using onecat::sm75::mma_m16n8k8_f16_f32;
 using onecat::sm75::moe_detail::WeightFrag;
 using onecat::sm75::moe_detail::Qpn2Src;
-using onecat::sm75::moe_detail::Raw;
 using onecat::sm75::moe_detail::WeightArgs;
 using namespace onecat::sm75::moe_detail;
 
 // Codes and scales of one weight tile: the one place that names the weight
 // source of these kernels (another scale format is another source type).
-using DecodeSrc = Qpn2Src;
+// `kStride`: the step of the group walk of a warp.
+template <bool S6, int kStride>
+using DecodeSrc = std::conditional_t<S6, Qpn2PlaneSrc<kStride>, Qpn2Src>;
 
 constexpr int kColBlocks = 2;  // m16 blocks per 32-column weight tile
 constexpr int kTokens = kDecodeTokensPerBlock;
@@ -60,8 +64,8 @@ __device__ __forceinline__ int acc_token(int i, int lane) {
 // group; the caller adds the kSplit partial sums. `x_row` is the activation row
 // of token lane >> 2 (padding repeats a row). Loads of the steps behind the
 // last one are clamped, so no load leaves its row.
-template <int kSplit, int kRing, bool kRefillFirst, int kStreams>
-__device__ __forceinline__ void mainloop(DecodeSrc (&src)[kStreams],
+template <int kSplit, int kRing, bool kRefillFirst, int kStreams, class Src>
+__device__ __forceinline__ void mainloop(Src (&src)[kStreams],
                                          const half* x_row, int K,
                                          int first_group, int lane,
                                          Acc<kStreams>& acc) {
@@ -71,7 +75,7 @@ __device__ __forceinline__ void mainloop(DecodeSrc (&src)[kStreams],
   const int last_group = steps > 0 ? first_group + (steps - 1) * kSplit : 0;
 
   struct Entry {
-    Raw q[kStreams];
+    decltype(src[0].load_streaming(0)) q[kStreams];
     uint32_t x[2];
   };
   auto load_entry = [&](int step) {
@@ -101,9 +105,13 @@ __device__ __forceinline__ void mainloop(DecodeSrc (&src)[kStreams],
     }
   };
 
+#pragma unroll
+  for (int s = 0; s < kStreams; ++s) src[s].open_walk();
   Entry ring[kRing];
 #pragma unroll
   for (int j = 0; j < kRing; ++j) ring[j] = load_entry(j);
+#pragma unroll
+  for (int s = 0; s < kStreams; ++s) src[s].begin_walk(lane);
 
   int step = 0;
   for (; step + kRing <= steps; step += kRing) {
@@ -259,11 +267,12 @@ struct W13Shape<kDecodeW13CtasPerSmWide> {
   static constexpr bool kRefillFirst = false;
 };
 
-template <int kCtasPerSm>
+template <int kCtasPerSm, bool S6>
 __global__ __launch_bounds__(W13Shape<kCtasPerSm>::kSplit * 32, kCtasPerSm) void
 w13_kernel(W13Args a, int items_per_cta) {
   using Shape = W13Shape<kCtasPerSm>;
   constexpr int kSplit = Shape::kSplit;
+  using Src = DecodeSrc<S6, kSplit>;
   __shared__ float red[kSplit][2][32][9];
   const int tid = threadIdx.x;
   const int lane = tid & 31;
@@ -279,10 +288,10 @@ w13_kernel(W13Args a, int items_per_cta) {
     if (count <= 0) continue;
     const int expert = __ldg(a.gids + group);
 
-    DecodeSrc src[2] = {DecodeSrc(a.weights, expert, 2 * a.half_tiles, tile,
-                                  a.hidden, lane),
-                        DecodeSrc(a.weights, expert, 2 * a.half_tiles,
-                                  a.half_tiles + tile, a.hidden, lane)};
+    Src src[2] = {
+        Src(a.weights, expert, 2 * a.half_tiles, tile, a.hidden, lane),
+        Src(a.weights, expert, 2 * a.half_tiles, a.half_tiles + tile, a.hidden,
+            lane)};
     for (int base = 0; base < count; base += kTokens) {
       const int rows = min(kTokens, count - base);
       const int* slots = a.perm + begin + base;
@@ -419,6 +428,7 @@ struct W2Args {
 };
 
 // Output tile `tile` of expert group `group`.
+template <bool S6>
 __device__ __forceinline__ void w2_group(
     half (&staged)[kW2Warps][kTokens][kW2TileStride], const W2Args& a,
     int hidden, int group, int tile) {
@@ -429,8 +439,8 @@ __device__ __forceinline__ void w2_group(
   if (count <= 0) return;
   const int expert = __ldg(a.gids + group);
 
-  DecodeSrc src[1] = {DecodeSrc(a.weights, expert, hidden >> 5, tile, a.inter,
-                                lane)};
+  using Src = DecodeSrc<S6, 1>;
+  Src src[1] = {Src(a.weights, expert, hidden >> 5, tile, a.inter, lane)};
   const float scale =
       ((a.gscales != nullptr) ? __ldg(a.gscales + expert) : a.gscale_host) *
       128.0f;
@@ -464,6 +474,7 @@ __device__ __forceinline__ void w2_group(
   }
 }
 
+template <bool S6>
 __global__ __launch_bounds__(kW2Warps * 32, kDecodeW2CtasPerSm) void w2_kernel(
     W2Args a, int hidden, int items_per_cta) {
   __shared__ __align__(16) half staged[kW2Warps][kTokens][kW2TileStride];
@@ -472,15 +483,15 @@ __global__ __launch_bounds__(kW2Warps * 32, kDecodeW2CtasPerSm) void w2_kernel(
   for (int item = 0; item < items_per_cta; ++item) {
     const int group = blockIdx.y + item * gridDim.y;
     if (group >= a.groups) break;
-    w2_group(staged, a, hidden, group, tile);
+    w2_group<S6>(staged, a, hidden, group, tile);
   }
 }
 
-template <int kCtasPerSm>
+template <int kCtasPerSm, bool S6>
 OnecatStatus launch_w13(const W13Args& a, int items_per_cta,
                         cudaStream_t stream) {
   const dim3 grid(a.half_tiles, decode_grid_rows(a.groups, items_per_cta));
-  w13_kernel<kCtasPerSm>
+  w13_kernel<kCtasPerSm, S6>
       <<<grid, W13Shape<kCtasPerSm>::kSplit * 32, 0, stream>>>(a, items_per_cta);
   return check_kernel_launch("moe_nvfp4_group_decode_w13_sm75");
 }
@@ -489,28 +500,48 @@ constexpr size_t align256_bytes(size_t bytes) {
   return (bytes + 255u) & ~size_t{255};
 }
 
-inline OnecatStatus launch_w2(const W2Args& a, const GroupDecodeDims& g,
-                              int sm_count, cudaStream_t stream) {
+template <bool S6>
+OnecatStatus launch_w2(const W2Args& a, const GroupDecodeDims& g, int sm_count,
+                       cudaStream_t stream) {
   const int strip_ctas = ceil_div(g.hidden >> 5, kW2Warps);
   const GroupDecodeLaunch l = decode_w2_launch(g, strip_ctas, sm_count);
-  w2_kernel<<<dim3(strip_ctas, decode_grid_rows(g.groups, l.items_per_cta)),
+  w2_kernel<S6><<<dim3(strip_ctas, decode_grid_rows(g.groups, l.items_per_cta)),
               kW2Warps * 32, 0, stream>>>(a, g.hidden, l.items_per_cta);
   return check_kernel_launch("moe_nvfp4_group_decode_w2_sm75");
 }
 
+// The W13 instance that `decode_w13_launch` picks for the raster.
+inline OnecatStatus launch_w13_raster(const W13Args& a,
+                                      const GroupDecodeDims& g, int sm_count,
+                                      cudaStream_t stream) {
+  const GroupDecodeLaunch l = decode_w13_launch(g, sm_count);
+  return l.ctas_per_sm == kDecodeW13CtasPerSm
+             ? launch_w13<kDecodeW13CtasPerSm, false>(a, l.items_per_cta,
+                                                      stream)
+             : launch_w13<kDecodeW13CtasPerSmWide, false>(a, l.items_per_cta,
+                                                          stream);
+}
+
 // W13 and W2 over a plan: `inter` = [slots, intermediate], `ys` = [slots,
 // hidden].
-inline OnecatStatus launch_experts(const W13Args& a13, const W2Args& a2,
-                                   const GroupDecodeDims& g, int sm_count,
-                                   cudaStream_t stream) {
-  const GroupDecodeLaunch l13 = decode_w13_launch(g, sm_count);
-  OnecatStatus st =
-      l13.ctas_per_sm == kDecodeW13CtasPerSm
-          ? launch_w13<kDecodeW13CtasPerSm>(a13, l13.items_per_cta, stream)
-          : launch_w13<kDecodeW13CtasPerSmWide>(a13, l13.items_per_cta, stream);
+template <bool S6>
+OnecatStatus launch_experts(const W13Args& a13, const W2Args& a2,
+                            const GroupDecodeDims& g, int sm_count,
+                            cudaStream_t stream) {
+  OnecatStatus st = ONECAT_OK;
+  if constexpr (S6) {
+    // Planes come with the grouped forward only, whose calls are at most one
+    // token block: the items are equal and take the four-slice instance. The
+    // eight-slice one does not see every quad of a chunk.
+    static_assert(kDecodeMaxTokens <= kDecodeTokensPerBlock);
+    st = launch_w13<kDecodeW13CtasPerSm, true>(
+        a13, decode_w13_launch(g, sm_count).items_per_cta, stream);
+  } else {
+    st = launch_w13_raster(a13, g, sm_count, stream);
+  }
   if (st != ONECAT_OK) return st;
 
-  return launch_w2(a2, g, sm_count, stream);
+  return launch_w2<S6>(a2, g, sm_count, stream);
 }
 
 // Scratch of a grouped forward: [counts | perm | gids | goff][intermediate rows
@@ -575,7 +606,9 @@ inline OnecatStatus grouped_forward(const OnecatMoeNvfp4GroupedDesc& d,
                   d.w2_global_scale_host,
                   g.inter,
                   g.groups};
-  st = launch_experts(a13, a2, g, sm_count, stream);
+  with_s6(d.scale_format, [&](auto s6) {
+    st = launch_experts<s6()>(a13, a2, g, sm_count, stream);
+  });
   if (st != ONECAT_OK) return st;
 
   const ReduceArgs r{ys,
@@ -616,10 +649,7 @@ inline OnecatStatus skinny_w13(const OnecatMoeSkinnyNvfp4W13Desc& d,
                   g.hidden,
                   g.top_k,
                   g.groups};
-  const GroupDecodeLaunch l = decode_w13_launch(g, sm_count);
-  return l.ctas_per_sm == kDecodeW13CtasPerSm
-             ? launch_w13<kDecodeW13CtasPerSm>(a, l.items_per_cta, stream)
-             : launch_w13<kDecodeW13CtasPerSmWide>(a, l.items_per_cta, stream);
+  return launch_w13_raster(a, g, sm_count, stream);
 }
 
 inline OnecatStatus skinny_w2(const OnecatMoeSkinnyNvfp4W2Desc& d,
@@ -636,7 +666,7 @@ inline OnecatStatus skinny_w2(const OnecatMoeSkinnyNvfp4W2Desc& d,
                  d.w2_global_scale_host,
                  g.inter,
                  g.groups};
-  return launch_w2(a, g, sm_count, stream);
+  return launch_w2<false>(a, g, sm_count, stream);
 }
 
 }  // namespace group_decode

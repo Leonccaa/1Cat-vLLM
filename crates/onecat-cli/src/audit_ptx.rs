@@ -22,7 +22,7 @@ use serde_json::{Value, json};
 const HIGH_REG_ALLOWLIST_PATTERNS: &[&str] = &[
     "nvfp4_qpn",
     "nvfp4_rows",
-    "fp16_stack",
+    "fp16_rows_verify",
     "lm_head_int4_rows",
     "fp8_qpn",
     "fp8_rows",
@@ -39,6 +39,7 @@ const HIGH_REG_ALLOWLIST_PATTERNS: &[&str] = &[
     "sm75_d256_prefill_kernel",
     "fa2_prefill_d128",
     "gqa_decode_tc_d128_sm75",
+    "gqa_grouped_d256_sm75_kernel",
     "varlen_flash_sdpa",
     "vision_varlen_sdpa_tc_sm75",
     "skinny_moe",

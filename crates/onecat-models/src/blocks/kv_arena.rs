@@ -179,29 +179,37 @@ pub struct KvLayerStorage {
 }
 
 impl KvLayerStorage {
-    /// Allocates zero-initialized K/V data and optional scale buffers for one layer.
-    pub fn alloc(
+    /// Allocates zero-initialized asymmetric K/V planes (e.g. `K8V4`) for one layer.
+    pub fn alloc_planes(
         sess: &Session,
-        kv_data_bytes: usize,
-        kv_scale_bytes: usize,
+        [k_data, v_data, k_scale, v_scale]: [usize; 4],
         stream: OnecatStream,
     ) -> Result<Self> {
-        let k_cache = sess.alloc_zeroed(kv_data_bytes, stream)?;
-        let v_cache = sess.alloc_zeroed(kv_data_bytes, stream)?;
-        let (k_scales, v_scales) = if kv_scale_bytes > 0 {
-            (
-                Some(sess.alloc_zeroed(kv_scale_bytes, stream)?),
-                Some(sess.alloc_zeroed(kv_scale_bytes, stream)?),
-            )
-        } else {
-            (None, None)
-        };
+        let k_cache = sess.alloc_zeroed(k_data, stream)?;
+        let v_cache = sess.alloc_zeroed(v_data, stream)?;
+        let k_scales = (k_scale > 0)
+            .then(|| sess.alloc_zeroed(k_scale, stream))
+            .transpose()?;
+        let v_scales = (v_scale > 0)
+            .then(|| sess.alloc_zeroed(v_scale, stream))
+            .transpose()?;
         Ok(Self {
             k_cache,
             v_cache,
             k_scales,
             v_scales,
         })
+    }
+
+    /// Allocates zero-initialized symmetric K/V data and optional scale buffers for one layer.
+    pub fn alloc(
+        sess: &Session,
+        kv_data_bytes: usize,
+        kv_scale_bytes: usize,
+        stream: OnecatStream,
+    ) -> Result<Self> {
+        let p = [kv_data_bytes, kv_data_bytes, kv_scale_bytes, kv_scale_bytes];
+        Self::alloc_planes(sess, p, stream)
     }
 
     #[inline]
@@ -232,18 +240,61 @@ impl KvLayerStorage {
             .map_or(ptr::null_mut(), DeviceBuffer::as_mut_ptr)
     }
 
-    /// Host byte footprint for one physical KV block in this single-layer storage (K+V + scales).
     #[inline]
-    pub fn host_bytes_per_block(&self, data_bytes: usize, scale_bytes: usize) -> usize {
-        let sc = if self.k_scales.is_some() && self.v_scales.is_some() {
-            scale_bytes
-        } else {
-            0
-        };
-        2usize.saturating_mul(data_bytes.saturating_add(sc))
+    pub fn host_bytes_per_block_planes(&self, [kd, vd, ks, vs]: [usize; 4]) -> usize {
+        kd + vd
+            + usize::from(self.k_scales.is_some()) * ks
+            + usize::from(self.v_scales.is_some()) * vs
     }
 
-    /// Asynchronously copies one physical KV block from this single-layer storage to host.
+    #[inline]
+    pub fn host_bytes_per_block(&self, data_bytes: usize, scale_bytes: usize) -> usize {
+        self.host_bytes_per_block_planes([data_bytes, data_bytes, scale_bytes, scale_bytes])
+    }
+
+    pub fn evict_block_planes_to_host_async(
+        &self,
+        block_id: usize,
+        [k_data, v_data, k_scale, v_scale]: [usize; 4],
+        dst_host_buf: HostMutPtr,
+        dma_stream: OnecatStream,
+    ) -> Result<usize> {
+        let mut host_off = 0usize;
+        ops_mem::memcpy_d2h_host_async(
+            dst_host_buf.byte_add(host_off),
+            DevicePtr::from_buf_offset(&self.k_cache, block_id * k_data),
+            k_data,
+            dma_stream,
+        )?;
+        host_off += k_data;
+        ops_mem::memcpy_d2h_host_async(
+            dst_host_buf.byte_add(host_off),
+            DevicePtr::from_buf_offset(&self.v_cache, block_id * v_data),
+            v_data,
+            dma_stream,
+        )?;
+        host_off += v_data;
+        if let Some(ks) = &self.k_scales {
+            ops_mem::memcpy_d2h_host_async(
+                dst_host_buf.byte_add(host_off),
+                DevicePtr::from_buf_offset(ks, block_id * k_scale),
+                k_scale,
+                dma_stream,
+            )?;
+            host_off += k_scale;
+        }
+        if let Some(vs) = &self.v_scales {
+            ops_mem::memcpy_d2h_host_async(
+                dst_host_buf.byte_add(host_off),
+                DevicePtr::from_buf_offset(vs, block_id * v_scale),
+                v_scale,
+                dma_stream,
+            )?;
+            host_off += v_scale;
+        }
+        Ok(host_off)
+    }
+
     pub fn evict_block_to_host_async(
         &self,
         block_id: usize,
@@ -252,45 +303,57 @@ impl KvLayerStorage {
         dst_host_buf: HostMutPtr,
         dma_stream: OnecatStream,
     ) -> Result<usize> {
-        let data_off = block_id * data_bytes;
+        self.evict_block_planes_to_host_async(
+            block_id,
+            [data_bytes, data_bytes, scale_bytes, scale_bytes],
+            dst_host_buf,
+            dma_stream,
+        )
+    }
+
+    pub fn prefetch_block_planes_from_host_async(
+        &self,
+        src_host_buf: HostPtr,
+        block_id: usize,
+        [k_data, v_data, k_scale, v_scale]: [usize; 4],
+        dma_stream: OnecatStream,
+    ) -> Result<usize> {
         let mut host_off = 0usize;
-        ops_mem::memcpy_d2h_host_async(
-            dst_host_buf.byte_add(host_off),
-            DevicePtr::from_buf_offset(&self.k_cache, data_off),
-            data_bytes,
+        ops_mem::memcpy_h2d_host_async(
+            DeviceMutPtr::from_buf_offset(&self.k_cache, block_id * k_data),
+            src_host_buf.byte_add(host_off),
+            k_data,
             dma_stream,
         )?;
-        host_off += data_bytes;
-        ops_mem::memcpy_d2h_host_async(
-            dst_host_buf.byte_add(host_off),
-            DevicePtr::from_buf_offset(&self.v_cache, data_off),
-            data_bytes,
+        host_off += k_data;
+        ops_mem::memcpy_h2d_host_async(
+            DeviceMutPtr::from_buf_offset(&self.v_cache, block_id * v_data),
+            src_host_buf.byte_add(host_off),
+            v_data,
             dma_stream,
         )?;
-        host_off += data_bytes;
-        if scale_bytes > 0
-            && let (Some(ks), Some(vs)) = (&self.k_scales, &self.v_scales)
-        {
-            let scale_off = block_id * scale_bytes;
-            ops_mem::memcpy_d2h_host_async(
-                dst_host_buf.byte_add(host_off),
-                DevicePtr::from_buf_offset(ks, scale_off),
-                scale_bytes,
+        host_off += v_data;
+        if let Some(ks) = &self.k_scales {
+            ops_mem::memcpy_h2d_host_async(
+                DeviceMutPtr::from_buf_offset(ks, block_id * k_scale),
+                src_host_buf.byte_add(host_off),
+                k_scale,
                 dma_stream,
             )?;
-            host_off += scale_bytes;
-            ops_mem::memcpy_d2h_host_async(
-                dst_host_buf.byte_add(host_off),
-                DevicePtr::from_buf_offset(vs, scale_off),
-                scale_bytes,
+            host_off += k_scale;
+        }
+        if let Some(vs) = &self.v_scales {
+            ops_mem::memcpy_h2d_host_async(
+                DeviceMutPtr::from_buf_offset(vs, block_id * v_scale),
+                src_host_buf.byte_add(host_off),
+                v_scale,
                 dma_stream,
             )?;
-            host_off += scale_bytes;
+            host_off += v_scale;
         }
         Ok(host_off)
     }
 
-    /// Asynchronously restores one physical KV block into this single-layer storage from host.
     pub fn prefetch_block_from_host_async(
         &self,
         src_host_buf: HostPtr,
@@ -299,42 +362,12 @@ impl KvLayerStorage {
         scale_bytes: usize,
         dma_stream: OnecatStream,
     ) -> Result<usize> {
-        let data_off = block_id * data_bytes;
-        let mut host_off = 0usize;
-        ops_mem::memcpy_h2d_host_async(
-            DeviceMutPtr::from_buf_offset(&self.k_cache, data_off),
-            src_host_buf.byte_add(host_off),
-            data_bytes,
+        self.prefetch_block_planes_from_host_async(
+            src_host_buf,
+            block_id,
+            [data_bytes, data_bytes, scale_bytes, scale_bytes],
             dma_stream,
-        )?;
-        host_off += data_bytes;
-        ops_mem::memcpy_h2d_host_async(
-            DeviceMutPtr::from_buf_offset(&self.v_cache, data_off),
-            src_host_buf.byte_add(host_off),
-            data_bytes,
-            dma_stream,
-        )?;
-        host_off += data_bytes;
-        if scale_bytes > 0
-            && let (Some(ks), Some(vs)) = (&self.k_scales, &self.v_scales)
-        {
-            let scale_off = block_id * scale_bytes;
-            ops_mem::memcpy_h2d_host_async(
-                DeviceMutPtr::from_buf_offset(ks, scale_off),
-                src_host_buf.byte_add(host_off),
-                scale_bytes,
-                dma_stream,
-            )?;
-            host_off += scale_bytes;
-            ops_mem::memcpy_h2d_host_async(
-                DeviceMutPtr::from_buf_offset(vs, scale_off),
-                src_host_buf.byte_add(host_off),
-                scale_bytes,
-                dma_stream,
-            )?;
-            host_off += scale_bytes;
-        }
-        Ok(host_off)
+        )
     }
 }
 
@@ -346,9 +379,11 @@ pub struct KvBlockSliceDesc {
     pub k_data: DevicePtr,
     pub v_data: DevicePtr,
     pub data_bytes_per_block: usize,
+    pub v_data_bytes_per_block: usize,
     pub k_scale: Option<DevicePtr>,
     pub v_scale: Option<DevicePtr>,
     pub scale_bytes_per_block: usize,
+    pub v_scale_bytes_per_block: usize,
 }
 
 /// Consolidated multi-layer paged KV cache arena with reserved CUDA-Graph dummy block accounting
@@ -367,7 +402,9 @@ pub struct PagedKvArena {
     pub phys_total_blocks: usize,
     pub phys_dummy_block: i32,
     pub data_bytes_per_block: usize,
+    pub v_data_bytes_per_block: usize,
     pub scale_bytes_per_block: usize,
+    pub v_scale_bytes_per_block: usize,
     pub layer_data_bytes: usize,
     pub layer_scale_bytes: usize,
     pub layers: Vec<KvLayerStorage>,
@@ -440,23 +477,25 @@ impl PagedKvArena {
         };
 
         let data_bytes_per_block =
-            (block_size * local_kv_heads * head_dim * kv_codec_kind.bytes_per_elem_x2()) / 2;
-        let scale_bytes_per_block = if kv_codec_kind.has_scales() {
-            block_size * local_kv_heads * std::mem::size_of::<f32>()
-        } else {
-            0
-        };
+            kv_codec_kind.k_data_bytes_per_block(block_size, local_kv_heads, head_dim);
+        let v_data_bytes_per_block =
+            kv_codec_kind.v_data_bytes_per_block(block_size, local_kv_heads, head_dim);
+        let scale_bytes_per_block =
+            kv_codec_kind.k_scale_bytes_per_block(block_size, local_kv_heads, head_dim);
+        let v_scale_bytes_per_block =
+            kv_codec_kind.v_scale_bytes_per_block(block_size, local_kv_heads, head_dim);
         let layer_data_bytes = phys_total_blocks * data_bytes_per_block;
         let layer_scale_bytes = phys_total_blocks * scale_bytes_per_block;
 
+        let layer_planes = [
+            phys_total_blocks * data_bytes_per_block,
+            phys_total_blocks * v_data_bytes_per_block,
+            phys_total_blocks * scale_bytes_per_block,
+            phys_total_blocks * v_scale_bytes_per_block,
+        ];
         let mut layers = Vec::with_capacity(num_layers);
         for _ in 0..num_layers {
-            layers.push(KvLayerStorage::alloc(
-                sess,
-                layer_data_bytes,
-                layer_scale_bytes,
-                stream,
-            )?);
+            layers.push(KvLayerStorage::alloc_planes(sess, layer_planes, stream)?);
         }
 
         Ok(Self {
@@ -473,7 +512,9 @@ impl PagedKvArena {
             phys_total_blocks,
             phys_dummy_block,
             data_bytes_per_block,
+            v_data_bytes_per_block,
             scale_bytes_per_block,
+            v_scale_bytes_per_block,
             layer_data_bytes,
             layer_scale_bytes,
             layers,
@@ -503,7 +544,7 @@ impl PagedKvArena {
 
     #[inline]
     pub fn physical_vram_bytes(&self) -> usize {
-        self.layers.len() * 2 * (self.layer_data_bytes + self.layer_scale_bytes)
+        self.phys_total_blocks * self.host_bytes_per_block()
     }
 
     /// Allocates one additional standalone KV layer matching this arena's geometry (e.g. MTP KV).
@@ -512,7 +553,13 @@ impl PagedKvArena {
         sess: &Session,
         stream: OnecatStream,
     ) -> Result<KvLayerStorage> {
-        KvLayerStorage::alloc(sess, self.layer_data_bytes, self.layer_scale_bytes, stream)
+        let planes = [
+            self.phys_total_blocks * self.data_bytes_per_block,
+            self.phys_total_blocks * self.v_data_bytes_per_block,
+            self.phys_total_blocks * self.scale_bytes_per_block,
+            self.phys_total_blocks * self.v_scale_bytes_per_block,
+        ];
+        KvLayerStorage::alloc_planes(sess, planes, stream)
     }
 
     #[inline]
@@ -534,7 +581,11 @@ impl PagedKvArena {
     /// (K data + V data + optional K/V quant scales per layer) for L2 CPU HiCache DMA transfers.
     #[inline]
     pub fn host_bytes_per_block(&self) -> usize {
-        self.layers.len() * 2 * (self.data_bytes_per_block + self.scale_bytes_per_block)
+        self.layers.len()
+            * (self.data_bytes_per_block
+                + self.v_data_bytes_per_block
+                + self.scale_bytes_per_block
+                + self.v_scale_bytes_per_block)
     }
 
     /// Asynchronously evicts one L1 GPU KV block (K/V data + optional quant scales across all
@@ -566,44 +617,20 @@ impl PagedKvArena {
             ops_mem::event_record(done_event, dma_stream)?;
             return Ok(0);
         };
-        let data_off = phys_block * self.data_bytes_per_block;
-        let scale_off = phys_block * self.scale_bytes_per_block;
+        let planes = [
+            self.data_bytes_per_block,
+            self.v_data_bytes_per_block,
+            self.scale_bytes_per_block,
+            self.v_scale_bytes_per_block,
+        ];
         let mut host_off = 0usize;
         for layer in &self.layers {
-            ops_mem::memcpy_d2h_host_async(
+            host_off += layer.evict_block_planes_to_host_async(
+                phys_block,
+                planes,
                 dst_host_buf.byte_add(host_off),
-                DevicePtr::from_buf_offset(&layer.k_cache, data_off),
-                self.data_bytes_per_block,
                 dma_stream,
             )?;
-            host_off += self.data_bytes_per_block;
-            ops_mem::memcpy_d2h_host_async(
-                dst_host_buf.byte_add(host_off),
-                DevicePtr::from_buf_offset(&layer.v_cache, data_off),
-                self.data_bytes_per_block,
-                dma_stream,
-            )?;
-            host_off += self.data_bytes_per_block;
-            if self.scale_bytes_per_block > 0 {
-                if let Some(ref ks) = layer.k_scales {
-                    ops_mem::memcpy_d2h_host_async(
-                        dst_host_buf.byte_add(host_off),
-                        DevicePtr::from_buf_offset(ks, scale_off),
-                        self.scale_bytes_per_block,
-                        dma_stream,
-                    )?;
-                    host_off += self.scale_bytes_per_block;
-                }
-                if let Some(ref vs) = layer.v_scales {
-                    ops_mem::memcpy_d2h_host_async(
-                        dst_host_buf.byte_add(host_off),
-                        DevicePtr::from_buf_offset(vs, scale_off),
-                        self.scale_bytes_per_block,
-                        dma_stream,
-                    )?;
-                    host_off += self.scale_bytes_per_block;
-                }
-            }
         }
         ops_mem::event_record(done_event, dma_stream)?;
         Ok(host_off)
@@ -639,44 +666,20 @@ impl PagedKvArena {
             ops_mem::event_record(done_event, dma_stream)?;
             return Ok(0);
         };
-        let data_off = phys_block * self.data_bytes_per_block;
-        let scale_off = phys_block * self.scale_bytes_per_block;
+        let planes = [
+            self.data_bytes_per_block,
+            self.v_data_bytes_per_block,
+            self.scale_bytes_per_block,
+            self.v_scale_bytes_per_block,
+        ];
         let mut host_off = 0usize;
         for layer in &self.layers {
-            ops_mem::memcpy_h2d_host_async(
-                DeviceMutPtr::from_buf_offset(&layer.k_cache, data_off),
+            host_off += layer.prefetch_block_planes_from_host_async(
                 src_host_buf.byte_add(host_off),
-                self.data_bytes_per_block,
+                phys_block,
+                planes,
                 dma_stream,
             )?;
-            host_off += self.data_bytes_per_block;
-            ops_mem::memcpy_h2d_host_async(
-                DeviceMutPtr::from_buf_offset(&layer.v_cache, data_off),
-                src_host_buf.byte_add(host_off),
-                self.data_bytes_per_block,
-                dma_stream,
-            )?;
-            host_off += self.data_bytes_per_block;
-            if self.scale_bytes_per_block > 0 {
-                if let Some(ref ks) = layer.k_scales {
-                    ops_mem::memcpy_h2d_host_async(
-                        DeviceMutPtr::from_buf_offset(ks, scale_off),
-                        src_host_buf.byte_add(host_off),
-                        self.scale_bytes_per_block,
-                        dma_stream,
-                    )?;
-                    host_off += self.scale_bytes_per_block;
-                }
-                if let Some(ref vs) = layer.v_scales {
-                    ops_mem::memcpy_h2d_host_async(
-                        DeviceMutPtr::from_buf_offset(vs, scale_off),
-                        src_host_buf.byte_add(host_off),
-                        self.scale_bytes_per_block,
-                        dma_stream,
-                    )?;
-                    host_off += self.scale_bytes_per_block;
-                }
-            }
         }
         ops_mem::event_record(done_event, dma_stream)?;
         Ok(host_off)
@@ -701,25 +704,29 @@ impl PagedKvArena {
         let Some(phys_block) = self.virtual_to_phys_block(block_id) else {
             return Ok(Vec::new());
         };
-        let data_off = phys_block * self.data_bytes_per_block;
-        let scale_off = phys_block * self.scale_bytes_per_block;
+        let k_data_off = phys_block * self.data_bytes_per_block;
+        let v_data_off = phys_block * self.v_data_bytes_per_block;
+        let ks_off = phys_block * self.scale_bytes_per_block;
+        let vs_off = phys_block * self.v_scale_bytes_per_block;
         let mut out = Vec::with_capacity(self.layers.len());
         for (layer_idx, layer) in self.layers.iter().enumerate() {
             out.push(KvBlockSliceDesc {
                 layer_idx,
                 block_id,
-                k_data: DevicePtr::from_buf_offset(&layer.k_cache, data_off),
-                v_data: DevicePtr::from_buf_offset(&layer.v_cache, data_off),
+                k_data: DevicePtr::from_buf_offset(&layer.k_cache, k_data_off),
+                v_data: DevicePtr::from_buf_offset(&layer.v_cache, v_data_off),
                 data_bytes_per_block: self.data_bytes_per_block,
+                v_data_bytes_per_block: self.v_data_bytes_per_block,
                 k_scale: layer
                     .k_scales
                     .as_ref()
-                    .map(|b| DevicePtr::from_buf_offset(b, scale_off)),
+                    .map(|b| DevicePtr::from_buf_offset(b, ks_off)),
                 v_scale: layer
                     .v_scales
                     .as_ref()
-                    .map(|b| DevicePtr::from_buf_offset(b, scale_off)),
+                    .map(|b| DevicePtr::from_buf_offset(b, vs_off)),
                 scale_bytes_per_block: self.scale_bytes_per_block,
+                v_scale_bytes_per_block: self.v_scale_bytes_per_block,
             });
         }
         Ok(out)
@@ -742,8 +749,12 @@ impl PagedKvArena {
         let Some(phys_block) = self.virtual_to_phys_block(dst_block_id) else {
             return Ok(());
         };
-        let data_off = phys_block * self.data_bytes_per_block;
-        let scale_off = phys_block * self.scale_bytes_per_block;
+        let [k_d, v_d, k_s, v_s] = [
+            self.data_bytes_per_block,
+            self.v_data_bytes_per_block,
+            self.scale_bytes_per_block,
+            self.v_scale_bytes_per_block,
+        ];
         for slice in slices {
             let layer = self.layers.get(slice.layer_idx).ok_or_else(|| {
                 anyhow::anyhow!(
@@ -752,34 +763,31 @@ impl PagedKvArena {
                     self.layers.len()
                 )
             })?;
-            let copy_data = slice.data_bytes_per_block.min(self.data_bytes_per_block);
             ops_mem::memcpy_d2d_async(
-                DeviceMutPtr::from_buf_offset(&layer.k_cache, data_off),
+                DeviceMutPtr::from_buf_offset(&layer.k_cache, phys_block * k_d),
                 slice.k_data,
-                copy_data,
+                slice.data_bytes_per_block.min(k_d),
                 stream,
             )?;
             ops_mem::memcpy_d2d_async(
-                DeviceMutPtr::from_buf_offset(&layer.v_cache, data_off),
+                DeviceMutPtr::from_buf_offset(&layer.v_cache, phys_block * v_d),
                 slice.v_data,
-                copy_data,
+                slice.v_data_bytes_per_block.min(v_d),
                 stream,
             )?;
             if let (Some(dst_ks), Some(src_ks)) = (layer.k_scales.as_ref(), slice.k_scale) {
-                let copy_sc = slice.scale_bytes_per_block.min(self.scale_bytes_per_block);
                 ops_mem::memcpy_d2d_async(
-                    DeviceMutPtr::from_buf_offset(dst_ks, scale_off),
+                    DeviceMutPtr::from_buf_offset(dst_ks, phys_block * k_s),
                     src_ks,
-                    copy_sc,
+                    slice.scale_bytes_per_block.min(k_s),
                     stream,
                 )?;
             }
             if let (Some(dst_vs), Some(src_vs)) = (layer.v_scales.as_ref(), slice.v_scale) {
-                let copy_sc = slice.scale_bytes_per_block.min(self.scale_bytes_per_block);
                 ops_mem::memcpy_d2d_async(
-                    DeviceMutPtr::from_buf_offset(dst_vs, scale_off),
+                    DeviceMutPtr::from_buf_offset(dst_vs, phys_block * v_s),
                     src_vs,
-                    copy_sc,
+                    slice.v_scale_bytes_per_block.min(v_s),
                     stream,
                 )?;
             }

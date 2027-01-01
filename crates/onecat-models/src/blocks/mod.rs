@@ -17,6 +17,7 @@ mod lm_head_fast;
 pub mod lm_head_quant;
 pub mod lora;
 pub mod moe_dispatch;
+pub mod nvfp4_experts;
 pub mod sampled_draft;
 mod slot_ring;
 #[cfg(test)]
@@ -65,6 +66,7 @@ pub use kv_budget::{
 pub use lm_head::{LmHeadConfig, LmHeadWeight, UnifiedLmHead, finish_ngram_verify_lm_head};
 pub use lm_head_quant::{BoundedW8A8State, HotNvfp4DraftHead, HotQpnDraftHead, PackedQpnWeight};
 pub use moe_dispatch::{MoeExpertDims, MoeExperts, MoeForwardArgs, forward_moe_experts};
+pub use nvfp4_experts::{Nvfp4ExpertPtrs, Nvfp4ExpertsPrepack};
 pub use sampled_draft::SampledDraft;
 pub use spec_driver::{NgramLookupDrafter, SpecRoundHelpers, SpecRoundOutcome, SpeculativeDriver};
 pub use spec_selector::{

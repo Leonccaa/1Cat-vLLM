@@ -1887,6 +1887,287 @@ bool test_inkling2_prefill_tc(OnecatSession sess, OnecatStream stream) {
 }
 
 // ============================================================================
+// Test 3d-2: Inkling-2 HMMA884 Split-K GQA Decode/Verify (max_q_len in [2..8])
+// ============================================================================
+bool test_inkling2_gqa_hmma_decode(OnecatSession sess, OnecatStream stream) {
+  std::printf(
+      "\n=== Test 3d-2: Inkling-2 HMMA884 Split-K GQA Decode/Verify (D=128) ===\n");
+  constexpr int D = 128;
+  constexpr int block_size = 16;
+  constexpr int d_rel = 16;
+  constexpr int rel_extent = 1024;
+  const float scale = 1.0f / std::sqrt(static_cast<float>(D));
+
+  struct CaseCfg {
+    const char* name;
+    std::vector<int32_t> q_lens;
+    std::vector<int32_t> kv_lens;
+    int32_t num_q_heads;
+    int32_t num_kv_heads;
+    int32_t sliding_window;
+    bool use_rel_gate_sinks;
+    bool shuffle_blocks;
+  };
+  const std::vector<CaseCfg> cases = {
+      {"nosplit_g3_m24_global", {8, 5}, {96, 80}, 6, 2, 0, true, false},
+      {"splitk_g3_m24_swa1024_shuffled", {8, 3, 6}, {1536, 512, 128}, 6, 2, 1024, true, true},
+      {"splitk_g3_m24_global_shuffled", {8, 4}, {1536, 768}, 6, 2, 0, true, true},
+      {"splitk_g4_m32_bare", {8}, {1024}, 8, 2, 0, false, true},
+  };
+
+  std::mt19937 rng(20261231);
+  std::normal_distribution<float> nd(0.0f, 0.35f);
+
+  for (const auto& cfg : cases) {
+    const int32_t num_seqs = static_cast<int32_t>(cfg.q_lens.size());
+    int32_t max_q_len = 0;
+    int32_t max_kv_len = 0;
+    std::vector<int32_t> qsl(num_seqs + 1, 0);
+    for (int32_t s = 0; s < num_seqs; ++s) {
+      qsl[s + 1] = qsl[s] + cfg.q_lens[s];
+      max_q_len = std::max(max_q_len, cfg.q_lens[s]);
+      max_kv_len = std::max(max_kv_len, cfg.kv_lens[s]);
+    }
+    const int32_t total_q = qsl.back();
+    const int32_t max_blocks = (max_kv_len + block_size - 1) / block_size;
+    const int32_t total_blocks = num_seqs * max_blocks;
+    const size_t kv_slots = static_cast<size_t>(total_blocks) * block_size;
+
+    std::vector<int32_t> bt(static_cast<size_t>(total_blocks));
+    std::iota(bt.begin(), bt.end(), 0);
+    if (cfg.shuffle_blocks) {
+      std::shuffle(bt.begin(), bt.end(), rng);
+    }
+
+    auto mk_h = [&](size_t n) {
+      std::vector<half> v(n);
+      for (auto& x : v) x = f32_to_h(nd(rng));
+      return v;
+    };
+    auto h_q = mk_h(static_cast<size_t>(total_q) * cfg.num_q_heads * D);
+    auto h_r = mk_h(static_cast<size_t>(total_q) * cfg.num_q_heads * d_rel);
+    auto h_rp = mk_h(static_cast<size_t>(d_rel) * rel_extent);
+    auto h_gate = mk_h(static_cast<size_t>(total_q) * cfg.num_q_heads * D);
+    auto h_sinks = mk_h(static_cast<size_t>(total_q) * cfg.num_q_heads);
+    auto h_k16 = mk_h(kv_slots * cfg.num_kv_heads * D);
+    auto h_v16 = mk_h(kv_slots * cfg.num_kv_heads * D);
+
+    std::vector<int8_t> h_k8(h_k16.size()), h_v8(h_v16.size());
+    std::vector<float> h_ks8(kv_slots * cfg.num_kv_heads, 1.0f);
+    std::vector<float> h_vs8(kv_slots * cfg.num_kv_heads, 1.0f);
+    for (size_t sh = 0; sh < kv_slots * cfg.num_kv_heads; ++sh) {
+      float amax_k = 1e-6f, amax_v = 1e-6f;
+      for (int d = 0; d < D; ++d) {
+        amax_k = std::max(amax_k, std::fabs(static_cast<float>(h_to_f64(h_k16[sh * D + d]))));
+        amax_v = std::max(amax_v, std::fabs(static_cast<float>(h_to_f64(h_v16[sh * D + d]))));
+      }
+      h_ks8[sh] = amax_k / 127.0f;
+      h_vs8[sh] = amax_v / 127.0f;
+      for (int d = 0; d < D; ++d) {
+        h_k8[sh * D + d] = static_cast<int8_t>(std::max(-127, std::min(127,
+            static_cast<int>(std::llround(h_to_f64(h_k16[sh * D + d]) / h_ks8[sh])))));
+        h_v8[sh * D + d] = static_cast<int8_t>(std::max(-127, std::min(127,
+            static_cast<int>(std::llround(h_to_f64(h_v16[sh * D + d]) / h_vs8[sh])))));
+      }
+    }
+
+    DevBuf d_q(sess, h_q.size() * sizeof(half));
+    DevBuf d_r(sess, h_r.size() * sizeof(half));
+    DevBuf d_rp(sess, h_rp.size() * sizeof(half));
+    DevBuf d_gate(sess, h_gate.size() * sizeof(half));
+    DevBuf d_sinks(sess, h_sinks.size() * sizeof(half));
+    DevBuf d_bt(sess, bt.size() * sizeof(int32_t));
+    DevBuf d_sl(sess, cfg.kv_lens.size() * sizeof(int32_t));
+    DevBuf d_qsl(sess, qsl.size() * sizeof(int32_t));
+    DevBuf d_k16(sess, h_k16.size() * sizeof(half));
+    DevBuf d_v16(sess, h_v16.size() * sizeof(half));
+    DevBuf d_k8(sess, h_k8.size());
+    DevBuf d_v8(sess, h_v8.size());
+    DevBuf d_ks8(sess, h_ks8.size() * sizeof(float));
+    DevBuf d_vs8(sess, h_vs8.size() * sizeof(float));
+    DevBuf d_out(sess, h_q.size() * sizeof(half));
+    DevBuf d_ws(sess, 16u * 1024u * 1024u);
+
+    CHECK_OK(copy_h2d(d_q.ptr, h_q, stream));
+    CHECK_OK(copy_h2d(d_r.ptr, h_r, stream));
+    CHECK_OK(copy_h2d(d_rp.ptr, h_rp, stream));
+    CHECK_OK(copy_h2d(d_gate.ptr, h_gate, stream));
+    CHECK_OK(copy_h2d(d_sinks.ptr, h_sinks, stream));
+    CHECK_OK(copy_h2d(d_bt.ptr, bt, stream));
+    CHECK_OK(copy_h2d(d_sl.ptr, cfg.kv_lens, stream));
+    CHECK_OK(copy_h2d(d_qsl.ptr, qsl, stream));
+    CHECK_OK(copy_h2d(d_k16.ptr, h_k16, stream));
+    CHECK_OK(copy_h2d(d_v16.ptr, h_v16, stream));
+    CHECK_OK(copy_h2d(d_k8.ptr, h_k8, stream));
+    CHECK_OK(copy_h2d(d_v8.ptr, h_v8, stream));
+    CHECK_OK(copy_h2d(d_ks8.ptr, h_ks8, stream));
+    CHECK_OK(copy_h2d(d_vs8.ptr, h_vs8, stream));
+
+    std::vector<int32_t> all_slots(kv_slots);
+    std::iota(all_slots.begin(), all_slots.end(), 0);
+    DevBuf d_all_slots(sess, all_slots.size() * sizeof(int32_t));
+    DevBuf d_kfp8(sess, h_k16.size()), d_vfp8(sess, h_v16.size());
+    DevBuf d_ksfp8(sess, kv_slots * cfg.num_kv_heads * sizeof(float));
+    DevBuf d_vsfp8(sess, kv_slots * cfg.num_kv_heads * sizeof(float));
+    CHECK_OK(copy_h2d(d_all_slots.ptr, all_slots, stream));
+    OnecatKvClipNormWriteDesc wdesc{};
+    wdesc.k = d_k16.ptr;
+    wdesc.v = d_v16.ptr;
+    wdesc.slot_mapping = static_cast<const int32_t*>(d_all_slots.ptr);
+    wdesc.k_cache = d_kfp8.ptr;
+    wdesc.v_cache = d_vfp8.ptr;
+    wdesc.k_scales = static_cast<float*>(d_ksfp8.ptr);
+    wdesc.v_scales = static_cast<float*>(d_vsfp8.ptr);
+    wdesc.num_tokens = static_cast<int32_t>(kv_slots);
+    wdesc.num_kv_heads = cfg.num_kv_heads;
+    wdesc.head_dim = D;
+    wdesc.block_size = block_size;
+    wdesc.qk_clip_threshold = 0.0f;
+    wdesc.eps = 1e-6f;
+    wdesc.normalize_v_no_gamma = false;
+    wdesc.kv_codec = ONECAT_KV_FP8_E4M3;
+    CHECK_OK(onecat_attn_kv_clip_norm_write(&wdesc, stream));
+
+    std::vector<uint8_t> h_kfp8(h_k16.size()), h_vfp8(h_v16.size());
+    std::vector<float> h_ksfp8(kv_slots * cfg.num_kv_heads);
+    std::vector<float> h_vsfp8(kv_slots * cfg.num_kv_heads);
+    CHECK_OK(copy_d2h(h_kfp8, d_kfp8.ptr, stream));
+    CHECK_OK(copy_d2h(h_vfp8, d_vfp8.ptr, stream));
+    CHECK_OK(copy_d2h(h_ksfp8, d_ksfp8.ptr, stream));
+    CHECK_OK(copy_d2h(h_vsfp8, d_vsfp8.ptr, stream));
+
+    const OnecatKvCodec codecs[3] = {
+        ONECAT_KV_FP16, ONECAT_KV_INT8_PER_TOKEN_HEAD, ONECAT_KV_FP8_E4M3};
+    const char* ctags[3] = {"fp16", "int8", "fp8"};
+    for (int ci = 0; ci < 3; ++ci) {
+      auto load_kv = [&](bool is_v, size_t sh, int d) -> double {
+        if (ci == 0) return h_to_f64((is_v ? h_v16 : h_k16)[sh * D + d]);
+        if (ci == 1)
+          return static_cast<double>((is_v ? h_v8 : h_k8)[sh * D + d]) *
+                 (is_v ? h_vs8 : h_ks8)[sh];
+        return ink_fp8_e4m3_to_f64((is_v ? h_vfp8 : h_kfp8)[sh * D + d]) *
+               (is_v ? h_vsfp8 : h_ksfp8)[sh];
+      };
+
+      std::vector<double> ref(h_q.size(), 0.0);
+      for (int s = 0; s < num_seqs; ++s) {
+        for (int qi = 0; qi < cfg.q_lens[s]; ++qi) {
+          const int tok = qsl[s] + qi;
+          const int pos_q = cfg.kv_lens[s] - cfg.q_lens[s] + qi;
+          const int kv_hi = std::min(pos_q + 1, cfg.kv_lens[s]);
+          const int kv_lo = (cfg.sliding_window > 0)
+                                ? std::max(0, pos_q - cfg.sliding_window + 1)
+                                : 0;
+          for (int qh = 0; qh < cfg.num_q_heads; ++qh) {
+            const int kvh = qh / (cfg.num_q_heads / cfg.num_kv_heads);
+            const size_t th = static_cast<size_t>(tok) * cfg.num_q_heads + qh;
+            std::vector<double> scores(kv_hi - kv_lo, 0.0);
+            double max_s = -1e30;
+            for (int pk = kv_lo; pk < kv_hi; ++pk) {
+              const int blk = bt[s * max_blocks + pk / block_size];
+              const size_t sh =
+                  (static_cast<size_t>(blk) * block_size + (pk % block_size)) *
+                      cfg.num_kv_heads +
+                  kvh;
+              double dot = 0.0;
+              for (int d = 0; d < D; ++d) {
+                dot += h_to_f64(h_q[th * D + d]) * load_kv(false, sh, d);
+              }
+              double sc = dot * scale;
+              if (cfg.use_rel_gate_sinks) {
+                const int dist_qk = pos_q - pk;
+                if (dist_qk >= 0 && dist_qk < rel_extent) {
+                  double rb = 0.0;
+                  for (int j = 0; j < d_rel; ++j) {
+                    rb += h_to_f64(h_r[th * d_rel + j]) *
+                          h_to_f64(h_rp[static_cast<size_t>(j) * rel_extent + dist_qk]);
+                  }
+                  sc += h_to_f64(f32_to_h(static_cast<float>(rb)));
+                }
+              }
+              scores[pk - kv_lo] = sc;
+              if (sc > max_s) max_s = sc;
+            }
+            double lsum = 0.0;
+            std::vector<double> acc(D, 0.0);
+            for (int pk = kv_lo; pk < kv_hi; ++pk) {
+              const double p = std::exp(scores[pk - kv_lo] - max_s);
+              lsum += p;
+              const int blk = bt[s * max_blocks + pk / block_size];
+              const size_t sh =
+                  (static_cast<size_t>(blk) * block_size + (pk % block_size)) *
+                      cfg.num_kv_heads +
+                  kvh;
+              for (int d = 0; d < D; ++d) acc[d] += p * load_kv(true, sh, d);
+            }
+            const double lse = max_s + std::log(lsum);
+            const double sink_mul =
+                cfg.use_rel_gate_sinks
+                    ? (1.0 / (1.0 + std::exp(-(lse - h_to_f64(h_sinks[th])))))
+                    : 1.0;
+            for (int d = 0; d < D; ++d) {
+              const double g_mul =
+                  cfg.use_rel_gate_sinks
+                      ? (1.0 / (1.0 + std::exp(-h_to_f64(h_gate[th * D + d]))))
+                      : 1.0;
+              ref[th * D + d] = (acc[d] / lsum) * g_mul * sink_mul;
+            }
+          }
+        }
+      }
+
+      OnecatRelPagedAttnDesc ad{};
+      ad.q = d_q.ptr;
+      ad.r = cfg.use_rel_gate_sinks ? d_r.ptr : nullptr;
+      ad.rel_logits_proj = cfg.use_rel_gate_sinks ? d_rp.ptr : nullptr;
+      ad.k_cache = (ci == 0) ? d_k16.ptr : ((ci == 1) ? d_k8.ptr : d_kfp8.ptr);
+      ad.v_cache = (ci == 0) ? d_v16.ptr : ((ci == 1) ? d_v8.ptr : d_vfp8.ptr);
+      ad.k_scales = (ci == 0) ? nullptr
+                              : static_cast<const float*>(
+                                    (ci == 1) ? d_ks8.ptr : d_ksfp8.ptr);
+      ad.v_scales = (ci == 0) ? nullptr
+                              : static_cast<const float*>(
+                                    (ci == 1) ? d_vs8.ptr : d_vsfp8.ptr);
+      ad.block_table = static_cast<const int32_t*>(d_bt.ptr);
+      ad.seq_lens = static_cast<const int32_t*>(d_sl.ptr);
+      ad.query_start_loc = static_cast<const int32_t*>(d_qsl.ptr);
+      ad.gate = cfg.use_rel_gate_sinks ? d_gate.ptr : nullptr;
+      ad.sinks = cfg.use_rel_gate_sinks ? d_sinks.ptr : nullptr;
+      ad.output = d_out.ptr;
+      ad.workspace = d_ws.ptr;
+      ad.workspace_bytes = d_ws.bytes;
+      ad.num_seqs = num_seqs;
+      ad.num_tokens = total_q;
+      ad.max_q_len = max_q_len;
+      ad.max_kv_len = max_kv_len;
+      ad.max_blocks_per_seq = max_blocks;
+      ad.num_q_heads = cfg.num_q_heads;
+      ad.num_kv_heads = cfg.num_kv_heads;
+      ad.head_dim = D;
+      ad.d_rel = cfg.use_rel_gate_sinks ? d_rel : 0;
+      ad.rel_extent = cfg.use_rel_gate_sinks ? rel_extent : 0;
+      ad.block_size = block_size;
+      ad.sliding_window = cfg.sliding_window;
+      ad.softmax_scale = scale;
+      ad.kv_codec = codecs[ci];
+      CHECK_OK(onecat_rel_paged_attention(sess, &ad, stream));
+
+      std::vector<half> h_out(h_q.size());
+      CHECK_OK(copy_d2h(h_out, d_out.ptr, stream));
+      std::vector<double> got(h_q.size());
+      for (size_t i = 0; i < h_q.size(); ++i) got[i] = h_to_f64(h_out[i]);
+      char label[128];
+      std::snprintf(label, sizeof(label), "inkling2_rel_gqa_hmma_%s_%s",
+                    cfg.name, ctags[ci]);
+      if (!check_metrics(label, compare_f64(ref, got), 5e-3, 0.9999)) {
+        return false;
+      }
+    }
+  }
+  return true;
+}
+
+// ============================================================================
 // Test 3e: Inkling-2 FP8 Bounded SWA Ring vs Full-Allocation Parity (4.5x wraps)
 // ============================================================================
 // Verifies bit-exact parity between current V2 full-length FP8 KV allocation
@@ -4001,6 +4282,7 @@ int main() {
   test_dsv41_router_and_mxfp4_moe(sess, stream);
   test_inkling2_ops(sess, stream);
   test_inkling2_prefill_tc(sess, stream);
+  test_inkling2_gqa_hmma_decode(sess, stream);
   test_inkling2_fp8_swa_ring_vs_full(sess, stream);
   test_hc_h2560_and_generic(sess, stream);
   test_spec_greedy_pack_draft_meta(sess, stream);

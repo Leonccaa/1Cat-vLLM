@@ -643,13 +643,11 @@ fn compute_generic_vram_budget(
     let local_kv_heads = (model_cfg.num_key_value_heads / config.tp_size).max(1) as u64;
     let head_dim = model_cfg.head_dim as u64;
     let block_size = config.block_size as u64;
-    let kv_bpe_x2 = config.kv_codec.bytes_per_elem_x2() as u64;
-    let data_per_kv = (block_size * local_kv_heads * head_dim * kv_bpe_x2) / 2;
-    let scale_per_kv = if config.kv_codec.has_scales() {
-        block_size * local_kv_heads * 4
-    } else {
-        0
-    };
+    let kv_block_bytes_per_layer = config.kv_codec.bytes_per_block(
+        block_size as usize,
+        local_kv_heads as usize,
+        head_dim as usize,
+    ) as u64;
     let dcp_div = dcp_size.max(1) as u64;
     let (eff_kv_bytes, swa_fixed_bytes, kv_block_bytes, non_gdn_prefix_slots) = if matches!(
         model_cfg.family,
@@ -728,7 +726,7 @@ fn compute_generic_vram_budget(
             config.block_size,
             local_kv_heads as usize,
             head_dim as usize,
-            config.kv_codec,
+            base_layout.aux_codec,
         ) as u64;
         let slot_bytes = ((swa_main + swa_mtp) as u64)
             .saturating_mul(base_layout.tail_blocks as u64)
@@ -782,7 +780,7 @@ fn compute_generic_vram_budget(
         (
             kv_cache_bytes,
             0u64,
-            full_layers * 2 * (data_per_kv + scale_per_kv),
+            full_layers * kv_block_bytes_per_layer,
             0usize,
         )
     };

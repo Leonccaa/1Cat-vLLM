@@ -124,6 +124,10 @@ impl ChatSseDriver {
         self
     }
 
+    pub(crate) fn reasoning_tokens(&self) -> usize {
+        self.reasoning_tokens
+    }
+
     fn usage_if(&self, enabled: bool) -> Option<Usage> {
         enabled.then(|| {
             Usage::with_cache(

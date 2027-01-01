@@ -1314,6 +1314,7 @@ constexpr OnecatAbiLayoutEntry kAbiLayoutTable[] = {
     ONECAT_ABI_FIELD(OnecatTieredKvPackDesc, phys_block_ids), ONECAT_ABI_FIELD(OnecatTieredKvPackDesc, packed_staging),
     ONECAT_ABI_FIELD(OnecatTieredKvPackDesc, num_blocks), ONECAT_ABI_FIELD(OnecatTieredKvPackDesc, num_layers),
     ONECAT_ABI_FIELD(OnecatTieredKvPackDesc, data_bytes_per_block), ONECAT_ABI_FIELD(OnecatTieredKvPackDesc, scale_bytes_per_block),
+    ONECAT_ABI_FIELD(OnecatTieredKvPackDesc, v_data_bytes_per_block), ONECAT_ABI_FIELD(OnecatTieredKvPackDesc, v_scale_bytes_per_block),
     ONECAT_ABI_FIELD(OnecatTieredKvPackDesc, pack_to_staging),
     ONECAT_ABI_SIZE(OnecatTieredKvLayerDesc),
     ONECAT_ABI_FIELD(OnecatTieredKvLayerDesc, hot_k), ONECAT_ABI_FIELD(OnecatTieredKvLayerDesc, hot_v),

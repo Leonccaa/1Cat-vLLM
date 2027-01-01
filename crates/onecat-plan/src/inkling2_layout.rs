@@ -63,19 +63,7 @@ impl Inkling2CacheLayout {
         head_dim: usize,
         codec: KvCodecKind,
     ) -> usize {
-        let bpe_x2 = match codec {
-            KvCodecKind::Fp16 => 4,
-            KvCodecKind::Int8PerTokenHead | KvCodecKind::Fp8E4m3 => 2,
-            KvCodecKind::Nvfp4Planar | KvCodecKind::Tq4Nc => 1,
-        };
-        let has_scales = !matches!(codec, KvCodecKind::Fp16);
-        let data = (block_size * local_kv_heads * head_dim * bpe_x2) / 2;
-        let scale = if has_scales {
-            block_size * local_kv_heads * 4
-        } else {
-            0
-        };
-        2 * (data + scale)
+        codec.bytes_per_block(block_size, local_kv_heads, head_dim)
     }
 
     /// Exact number of blocks required to cover any unaligned live window `[pos-W, pos)`
@@ -117,7 +105,7 @@ impl Inkling2CacheLayout {
         max_batch: usize,
         num_prefix_slots: usize,
     ) -> Self {
-        let aux_codec = global_codec;
+        let aux_codec = global_codec.aux_swa_codec();
         let num_active_rings = max_batch + 2;
         let ring_blocks = Self::compute_ring_blocks(max_swa_window, max_chunk, block_size);
         let tail_blocks = Self::compute_tail_blocks(max_swa_window, block_size);
@@ -225,5 +213,38 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn k8v4_aux_is_fp16_and_block_bytes_are_3264() {
+        // K8V4 is global-only; SWA / draft visits stay FP16.
+        assert_eq!(KvCodecKind::K8V4.aux_swa_codec(), KvCodecKind::Fp16);
+        assert_eq!(
+            Inkling2CacheLayout::bytes_per_block_per_visit(16, 1, 128, KvCodecKind::K8V4),
+            3264
+        );
+        let l = Inkling2CacheLayout::resolve(
+            13,
+            39,
+            0,
+            2,
+            KvCodecKind::K8V4,
+            16,
+            1,
+            128,
+            2048,
+            512,
+            4,
+            0,
+        );
+        assert_eq!(l.global_codec, KvCodecKind::K8V4);
+        assert_eq!(l.aux_codec, KvCodecKind::Fp16);
+        // Global visits use K8V4 geometry; SWA visits use the FP16 aux geometry.
+        assert_eq!(l.main_global_bytes_per_block, 13 * 3264);
+        assert_eq!(
+            l.main_swa_fixed_bytes,
+            39 * (l.swa_ring_total_blocks + l.swa_prefix_total_blocks)
+                * Inkling2CacheLayout::bytes_per_block_per_visit(16, 1, 128, KvCodecKind::Fp16)
+        );
     }
 }

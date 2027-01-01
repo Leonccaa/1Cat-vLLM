@@ -1059,6 +1059,26 @@ inline OnecatStatus launch_mla_idx_rope_qw_dcp_ag_impl(
   }
   const onecat::comm::P2PDevTable* tbl =
       comm->p2p_group->dev_tables[comm->rank];
+  int32_t stream_sms = 0;
+  if (const OnecatStatus sms_st = onecat::comm::query_onecat_stream_sm_count(
+          comm->device_id, stream, &stream_sms);
+      sms_st != ONECAT_OK) {
+    return sms_st;
+  }
+  const unsigned int gy = (num_tokens <= 10)
+                              ? 8u
+                              : ((num_tokens <= 20)
+                                     ? 4u
+                                     : ((num_tokens <= 32) ? 2u : 1u));
+  const int64_t total_ctas =
+      static_cast<int64_t>(num_tokens) * static_cast<int64_t>(gy);
+  if (static_cast<int64_t>(stream_sms) * 4 < total_ctas) {
+    onecat::detail::set_last_error(
+        "onecat_attn_mla_idx_rope_qw_dcp_ag: stream SM count (%d) insufficient "
+        "for co-resident launch (%lld CTAs at 4 CTAs/SM)",
+        stream_sms, static_cast<long long>(total_ctas));
+    return ONECAT_ERR_UNSUPPORTED;
+  }
   cudaStream_t cu_stream = onecat::detail::unwrap_stream(stream);
   if (num_tokens <= 10) {
     mla_idx_rope_qw_dcp_ag_kernel<1><<<
@@ -1124,20 +1144,47 @@ inline OnecatStatus launch_mla_dcp_ll_all_gather_u64_impl(
   }
   const onecat::comm::P2PDevTable* tbl =
       comm->p2p_group->dev_tables[comm->rank];
+  int32_t stream_sms = 0;
+  if (const OnecatStatus sms_st = onecat::comm::query_onecat_stream_sm_count(
+          comm->device_id, stream, &stream_sms);
+      sms_st != ONECAT_OK) {
+    return sms_st;
+  }
   cudaStream_t cu_stream = onecat::detail::unwrap_stream(stream);
   if (n_u4 <= 5120) {
     const unsigned int grid = static_cast<unsigned int>((n_u4 + 63) / 64);
+    if (static_cast<int64_t>(stream_sms) * 8 < static_cast<int64_t>(grid)) {
+      onecat::detail::set_last_error(
+          "onecat_attn_mla_dcp_ll_all_gather_u64: stream SM count (%d) "
+          "insufficient for co-resident launch (%u CTAs at 8 CTAs/SM)",
+          stream_sms, grid);
+      return ONECAT_ERR_UNSUPPORTED;
+    }
     mla_dcp_ll_all_gather_u64_kernel<64><<<grid, 64, 0, cu_stream>>>(
         tbl, comm->rank, reinterpret_cast<const uint4*>(src_u64),
         reinterpret_cast<uint4*>(dst_u64), n_u4);
   } else if (n_u4 <= 10240) {
     const unsigned int grid = static_cast<unsigned int>((n_u4 + 127) / 128);
+    if (static_cast<int64_t>(stream_sms) * 8 < static_cast<int64_t>(grid)) {
+      onecat::detail::set_last_error(
+          "onecat_attn_mla_dcp_ll_all_gather_u64: stream SM count (%d) "
+          "insufficient for co-resident launch (%u CTAs at 8 CTAs/SM)",
+          stream_sms, grid);
+      return ONECAT_ERR_UNSUPPORTED;
+    }
     mla_dcp_ll_all_gather_u64_kernel<128><<<grid, 128, 0, cu_stream>>>(
         tbl, comm->rank, reinterpret_cast<const uint4*>(src_u64),
         reinterpret_cast<uint4*>(dst_u64), n_u4);
   } else {
     const unsigned int grid = static_cast<unsigned int>(
         std::min<int32_t>((n_u4 + 255) / 256, onecat::comm::kLlArBlocks));
+    if (static_cast<int64_t>(stream_sms) * 4 < static_cast<int64_t>(grid)) {
+      onecat::detail::set_last_error(
+          "onecat_attn_mla_dcp_ll_all_gather_u64: stream SM count (%d) "
+          "insufficient for co-resident launch (%u CTAs at 4 CTAs/SM)",
+          stream_sms, grid);
+      return ONECAT_ERR_UNSUPPORTED;
+    }
     mla_dcp_ll_all_gather_u64_kernel<256><<<grid, 256, 0, cu_stream>>>(
         tbl, comm->rank, reinterpret_cast<const uint4*>(src_u64),
         reinterpret_cast<uint4*>(dst_u64), n_u4);
@@ -1191,8 +1238,23 @@ inline OnecatStatus launch_mla_ring_prep_dcp_ag_fp16_impl(
   }
   const onecat::comm::P2PDevTable* tbl =
       comm->p2p_group->dev_tables[comm->rank];
+  int32_t stream_sms = 0;
+  if (const OnecatStatus sms_st = onecat::comm::query_onecat_stream_sm_count(
+          comm->device_id, stream, &stream_sms);
+      sms_st != ONECAT_OK) {
+    return sms_st;
+  }
   cudaStream_t cu_stream = onecat::detail::unwrap_stream(stream);
   auto launch_ag = [&]<int Kpc, int Hq>(unsigned int gy) -> OnecatStatus {
+    const int64_t total_ctas =
+        static_cast<int64_t>(desc->num_tokens) * static_cast<int64_t>(gy);
+    if (static_cast<int64_t>(stream_sms) * 8 < total_ctas) {
+      onecat::detail::set_last_error(
+          "onecat_attn_mla_ring_prep_dcp_ag_fp16: stream SM count (%d) "
+          "insufficient for co-resident launch (%lld CTAs at 8 CTAs/SM)",
+          stream_sms, static_cast<long long>(total_ctas));
+      return ONECAT_ERR_UNSUPPORTED;
+    }
     const dim3 grid(static_cast<unsigned int>(desc->num_tokens), gy);
     mla_ring_prep_dcp_ag_fp16_kernel<Kpc, Hq><<<grid, 64, 0, cu_stream>>>(
         tbl, comm->rank, static_cast<const __half*>(desc->q_inout),

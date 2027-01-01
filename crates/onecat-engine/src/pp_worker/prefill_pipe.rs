@@ -13,6 +13,7 @@ use onecat_models::{StepInput, VisionStepInput};
 use crate::request::TokenLogprobInfo;
 
 use super::coordinator::PpCoordinator;
+use super::stage_step_pack::seq_produces_output;
 use super::wire::{
     PpStepWire, STEP_LOOP_OP_INTERLEAVE, STEP_LOOP_OP_PASS_A_ONLY, STEP_MODE_PREFILL_DSPARK,
     STEP_MODE_PREFILL_DSPARK_CTX_ONLY, STEP_MODE_STANDARD, StageStepReply, TAG_STEP, TAG_TOKENS,
@@ -272,7 +273,7 @@ impl PpCoordinator {
     ) -> Result<StageStepReply> {
         let num_seqs = step.input.num_seqs as usize;
         let total_tokens = step.input.num_tokens as usize;
-        let is_output_step = !step.input.logit_token_indices.is_empty();
+        let is_output_step = step.input.logit_token_indices.iter().any(|&idx| idx >= 0);
         let max_chunk = PP_ASYNC_MAX_TOKENS.max(256);
         let interleave = prefill_interleave_enabled(self.uses_looped_pp, self.pp_size);
         let max_in_flight = prefill_max_in_flight(self.uses_looped_pp, self.pp_size);
@@ -362,13 +363,20 @@ impl PpCoordinator {
             return StageStepReply::decode(&reply);
         }
 
-        let plan = plan_prefill_sub_chunks_with_policy(
+        let mut plan = plan_prefill_sub_chunks_with_policy(
             &step.input.query_start_loc,
             is_output_step,
             split_policy,
             self.pp_size,
             max_chunk,
         );
+        if is_output_step {
+            for item in &mut plan {
+                if item.emits_output && !seq_produces_output(step, item.seq_idx) {
+                    item.emits_output = false;
+                }
+            }
+        }
 
         // Seed `pending` with any already-in-flight CTX_ONLY replies so continuation steps
         // (e.g., looped PP4 large final-chunk tail drains with `loop_b_pending == true`) keep

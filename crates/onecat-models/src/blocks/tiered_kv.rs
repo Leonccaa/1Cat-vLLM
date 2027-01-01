@@ -584,6 +584,8 @@ impl TieredKvShared {
                     num_layers: 1,
                     data_bytes_per_block: self.data_bytes_per_page as i32,
                     scale_bytes_per_block: self.scale_bytes_per_page as i32,
+                    v_data_bytes_per_block: 0,
+                    v_scale_bytes_per_block: 0,
                     pack_to_staging: 1,
                 },
                 stream,

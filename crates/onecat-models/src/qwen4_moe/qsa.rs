@@ -491,7 +491,7 @@ impl Qwen4ExecView<'_> {
         let can_union_prefill = num_tokens >= 32
             && sh.head_dim == 256
             && sh.kv_arena.block_size == 16
-            && kv_is_unscaled
+            && super::mtp_forward::mtp_attn::qsa_kv_supports_union_prefill(sh.kv_arena.kv_codec)
             && (sh.local_q_heads % (sh.local_kv_heads * 4)) == 0
             && sh.qsa_topk_num_pages <= 192;
 
@@ -669,13 +669,13 @@ impl Qwen4ExecView<'_> {
                     gate_fused = gf;
                 } else {
                     sparse_desc.block_table = resolve_bt(true)?.as_typed_ptr::<i32>();
-                    ops_attn::qsa_sparse_prefill_union_d256_fp16(
+                    gate_fused = super::mtp_forward::mtp_attn::run_qsa_union_or_fallback(
                         sess,
                         &sparse_desc,
                         gate_ptr,
+                        kv_is_unscaled,
                         stream,
                     )?;
-                    gate_fused = true;
                 }
             } else {
                 // Generic FP16 / FP8_E4M3 / INT8 / TQ4-NC QSA sparse path.

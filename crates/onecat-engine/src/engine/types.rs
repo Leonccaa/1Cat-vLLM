@@ -194,6 +194,7 @@ pub(super) enum WorkerCmd {
         use_restricted_stream: bool,
     },
     EmbedChunk {
+        tiered: Option<(Vec<(i32, u64)>, bool)>,
         step: Arc<StepInput>,
         hicache_evict_ops: Vec<HiCacheEvictOp>,
     },
@@ -584,11 +585,13 @@ impl SharedState {
             return false;
         }
         let st = self.stats.read();
+        let gpu_active = usize::from(self.gpu_step_tokens.load(Ordering::Acquire) > 0);
         let active = st
             .running_reqs
             .saturating_add(st.waiting_reqs)
             .saturating_add(self.incoming_reqs.load(Ordering::Acquire))
-            .saturating_add(self.active_embeds.load(Ordering::Acquire));
+            .saturating_add(self.active_embeds.load(Ordering::Acquire))
+            .saturating_add(gpu_active);
         drop(st);
         if active == 0 {
             self.busy_since_ms.store(0, Ordering::Release);

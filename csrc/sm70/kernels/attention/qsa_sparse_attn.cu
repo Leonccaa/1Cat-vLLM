@@ -967,7 +967,10 @@ OnecatStatus dispatch_qsa_sparse_specialized(const OnecatQsaSparseAttnDesc* d,
   const dim3 grid(static_cast<unsigned int>(d->num_tokens),
                   static_cast<unsigned int>(grid_x),
                   static_cast<unsigned int>(num_splits));
-  if constexpr (kHeadDim == 256 && kCodec == ONECAT_KV_FP16) {
+  if constexpr (kHeadDim == 256 &&
+                (kCodec == ONECAT_KV_FP16 ||
+                 kCodec == ONECAT_KV_INT8_PER_TOKEN_HEAD ||
+                 kCodec == ONECAT_KV_FP8_E4M3)) {
     if (d->block_size == 16 && (gqa_ratio & 3) == 0) {
       if (d->num_tokens >= 32 && d->topk_num_pages <= 192 &&
           d->workspace != nullptr) {
@@ -980,32 +983,34 @@ OnecatStatus dispatch_qsa_sparse_specialized(const OnecatQsaSparseAttnDesc* d,
           return onecat::qsa_detail::launch_qsa_sparse_prefill_union_d256(d, nullptr, stream);
         }
       }
-      qsa_sparse_gqa_page16_smem_d256_fp16_kernel<<<grid, 128, 0, stream>>>(
-          static_cast<const __half*>(d->q),
-          static_cast<const __half*>(d->k_cache),
-          static_cast<const __half*>(d->v_cache), d->block_table, d->topk_pages,
-          d->token_to_seq, d->seq_lens, d->query_positions, nullptr,
-          static_cast<__half*>(d->output), partial_out, partial_m, partial_l,
-          d->num_seqs, d->num_tokens, d->topk_num_pages, d->max_blocks_per_seq,
-          d->num_q_heads, d->num_kv_heads, d->softmax_scale, num_splits, 0);
-      OnecatStatus st = onecat::detail::check_cuda(
-          cudaGetLastError(), "onecat_qsa_sparse_attention(d256_fp16)");
-      if (st != ONECAT_OK) {
-        return st;
+      if constexpr (kCodec == ONECAT_KV_FP16) {
+        qsa_sparse_gqa_page16_smem_d256_fp16_kernel<<<grid, 128, 0, stream>>>(
+            static_cast<const __half*>(d->q),
+            static_cast<const __half*>(d->k_cache),
+            static_cast<const __half*>(d->v_cache), d->block_table, d->topk_pages,
+            d->token_to_seq, d->seq_lens, d->query_positions, nullptr,
+            static_cast<__half*>(d->output), partial_out, partial_m, partial_l,
+            d->num_seqs, d->num_tokens, d->topk_num_pages, d->max_blocks_per_seq,
+            d->num_q_heads, d->num_kv_heads, d->softmax_scale, num_splits, 0);
+        OnecatStatus st = onecat::detail::check_cuda(
+            cudaGetLastError(), "onecat_qsa_sparse_attention(d256_fp16)");
+        if (st != ONECAT_OK) {
+          return st;
+        }
+        if (num_splits > 1) {
+          const int32_t total_rh = d->num_tokens * d->num_q_heads;
+          const unsigned int c_blocks =
+              static_cast<unsigned int>((total_rh + 3) / 4);
+          qsa_sparse_splitk_combine_kernel<kHeadDim>
+              <<<c_blocks, 128, 0, stream>>>(
+                  partial_out, partial_m, partial_l, nullptr, nullptr, nullptr,
+                  static_cast<__half*>(d->output), d->num_seqs, d->num_tokens,
+                  d->num_q_heads, num_splits, 0);
+          return onecat::detail::check_cuda(
+              cudaGetLastError(), "onecat_qsa_sparse_attention(splitk_combine)");
+        }
+        return ONECAT_OK;
       }
-      if (num_splits > 1) {
-        const int32_t total_rh = d->num_tokens * d->num_q_heads;
-        const unsigned int c_blocks =
-            static_cast<unsigned int>((total_rh + 3) / 4);
-        qsa_sparse_splitk_combine_kernel<kHeadDim>
-            <<<c_blocks, 128, 0, stream>>>(
-                partial_out, partial_m, partial_l, nullptr, nullptr, nullptr,
-                static_cast<__half*>(d->output), d->num_seqs, d->num_tokens,
-                d->num_q_heads, num_splits, 0);
-        return onecat::detail::check_cuda(
-            cudaGetLastError(), "onecat_qsa_sparse_attention(splitk_combine)");
-      }
-      return ONECAT_OK;
     }
   }
   qsa_sparse_gqa_splitk_kernel<kHeadDim, kCodec><<<grid, 128, 0, stream>>>(

@@ -166,7 +166,7 @@ static __device__ __forceinline__ void mla_pf_dequant_i8x16_store(
 // Single-source-of-truth 32-head-pair HMMA884 Flash-MLA step shared by both
 // `mla_dcp_int8_prefill_h32_2cta_kernel<DirectP2p>` and
 // `mla_dcp_int8_prefill_h32_push_ring_kernel` (100% bit-exact parity).
-template <bool DirectP2p, bool PushRing>
+template <bool DirectP2p, bool PushRing, int H_GRP = 16>
 static __device__ __forceinline__ void mla_pf_h32_core_step(
     float2* run_ml, float* alpha_sh, int32_t* s_wcnt,
     int32_t& s_lwin, int32_t& s_lcomp, int32_t& s_win_start, int32_t& s_q_start,
@@ -191,7 +191,8 @@ static __device__ __forceinline__ void mla_pf_h32_core_step(
     const int32_t* s_vdummy_ptr, const int32_t* s_pdummy_ptr,
     int32_t virtual_dummy_block, int32_t phys_dummy_block,
     float softmax_scale) {
-  constexpr int H_GRP = 16;
+  static_assert(H_GRP == 16 || H_GRP == 8);
+  constexpr int kHalvesPerTok = (H_GRP == 16) ? 2 : 1;
   constexpr int H_CTA = 32;
   constexpr int D = 512;
   constexpr int KC = 16;
@@ -233,40 +234,62 @@ static __device__ __forceinline__ void mla_pf_h32_core_step(
     const int32_t tok =
         PushRing ? *s_cur_tok_ptr : static_cast<int32_t>(blockIdx.y);
     if constexpr (!PushRing) {
-      if (tok >= num_tokens || half_id >= 2) return;
+      if (tok >= num_tokens || half_id >= kHalvesPerTok) return;
     }
 
     const int g0 = (dcp_rank + (tok & 3) + half_id * 2) & 3;
     const int g1 = (g0 + 1) & 3;
     const int r_grp = tid >> 6;
     const int c8 = (tid & 63) << 3;
-    const __half* qp0;
-    const __half* qp1;
-    if constexpr (PushRing) {
-      qp0 = s_q_ptrs[g0] + c8;
-      qp1 = s_q_ptrs[g1] + c8;
-    } else if constexpr (DirectP2p) {
-      qp0 = mla_pick4(g0, peers.q) + static_cast<size_t>(tok) * H_GRP * D + c8;
-      qp1 = mla_pick4(g1, peers.q) + static_cast<size_t>(tok) * H_GRP * D + c8;
-    } else {
-      qp0 = q_fp16 +
-            (static_cast<size_t>(g0) * num_tokens + tok) * H_GRP * D + c8;
-      qp1 = q_fp16 +
-            (static_cast<size_t>(g1) * num_tokens + tok) * H_GRP * D + c8;
-    }
-    // Bypass L1 via ld.cg on remote Q (and reused PushRing slots!) to guarantee
-    // L2 coherence on slot wrap-around while keeping local Q on L1/TEX __ldg.
-    const bool use_cg0 = (DirectP2p || PushRing) && (g0 != dcp_rank);
-    const bool use_cg1 = (DirectP2p || PushRing) && (g1 != dcp_rank);
+    auto pick_q_ptr = [&](int g) -> const __half* {
+      if constexpr (PushRing) {
+        return s_q_ptrs[g] + c8;
+      } else if constexpr (DirectP2p) {
+        return mla_pick4(g, peers.q) + static_cast<size_t>(tok) * H_GRP * D +
+               c8;
+      } else {
+        return q_fp16 +
+               (static_cast<size_t>(g) * num_tokens + tok) * H_GRP * D + c8;
+      }
+    };
     uint4 qv0[4];
     uint4 qv1[4];
+    if constexpr (H_GRP == 16) {
+      const __half* const qp0 = pick_q_ptr(g0);
+      const __half* const qp1 = pick_q_ptr(g1);
+      const bool use_cg0 = (DirectP2p || PushRing) && (g0 != dcp_rank);
+      const bool use_cg1 = (DirectP2p || PushRing) && (g1 != dcp_rank);
 #pragma unroll
-    for (int u = 0; u < 4; ++u) {
-      const int hl = (u << 2) | r_grp;
-      const auto* sp0 = reinterpret_cast<const uint4*>(qp0 + hl * D);
-      const auto* sp1 = reinterpret_cast<const uint4*>(qp1 + hl * D);
-      qv0[u] = use_cg0 ? mla_ld_cg_v4(sp0) : __ldg(sp0);
-      qv1[u] = use_cg1 ? mla_ld_cg_v4(sp1) : __ldg(sp1);
+      for (int u = 0; u < 4; ++u) {
+        const int hl = (u << 2) | r_grp;
+        const auto* sp0 = reinterpret_cast<const uint4*>(qp0 + hl * D);
+        const auto* sp1 = reinterpret_cast<const uint4*>(qp1 + hl * D);
+        qv0[u] = use_cg0 ? mla_ld_cg_v4(sp0) : __ldg(sp0);
+        qv1[u] = use_cg1 ? mla_ld_cg_v4(sp1) : __ldg(sp1);
+      }
+    } else {
+      const int g2 = (g0 + 2) & 3;
+      const int g3 = (g0 + 3) & 3;
+      const __half* const qp0 = pick_q_ptr(g0);
+      const __half* const qp1 = pick_q_ptr(g1);
+      const __half* const qp2 = pick_q_ptr(g2);
+      const __half* const qp3 = pick_q_ptr(g3);
+      const bool use_cg0 = (DirectP2p || PushRing) && (g0 != dcp_rank);
+      const bool use_cg1 = (DirectP2p || PushRing) && (g1 != dcp_rank);
+      const bool use_cg2 = (DirectP2p || PushRing) && (g2 != dcp_rank);
+      const bool use_cg3 = (DirectP2p || PushRing) && (g3 != dcp_rank);
+#pragma unroll
+      for (int u = 0; u < 2; ++u) {
+        const int hl = (u << 2) | r_grp;
+        const auto* sp0 = reinterpret_cast<const uint4*>(qp0 + hl * D);
+        const auto* sp1 = reinterpret_cast<const uint4*>(qp1 + hl * D);
+        const auto* sp2 = reinterpret_cast<const uint4*>(qp2 + hl * D);
+        const auto* sp3 = reinterpret_cast<const uint4*>(qp3 + hl * D);
+        qv0[u] = use_cg0 ? mla_ld_cg_v4(sp0) : __ldg(sp0);
+        qv0[u + 2] = use_cg1 ? mla_ld_cg_v4(sp1) : __ldg(sp1);
+        qv1[u] = use_cg2 ? mla_ld_cg_v4(sp2) : __ldg(sp2);
+        qv1[u + 2] = use_cg3 ? mla_ld_cg_v4(sp3) : __ldg(sp3);
+      }
     }
 
     const int32_t seq = __ldg(token_to_seq + tok);
@@ -389,7 +412,8 @@ static __device__ __forceinline__ void mla_pf_h32_core_step(
 
     if (s_lwin + s_lcomp == 0) {
       if (tid < H_CTA) {
-        const int g = (tid < H_GRP) ? g0 : g1;
+        const int g = (H_GRP == 16) ? ((tid < H_GRP) ? g0 : g1)
+                                    : ((g0 + (tid >> 3)) & 3);
         const int hl = tid & (H_GRP - 1);
         float* ls =
             reinterpret_cast<float*>(
@@ -401,23 +425,37 @@ static __device__ __forceinline__ void mla_pf_h32_core_step(
         else *ls = -1e30f;
       }
       const uint4 z = make_uint4(0u, 0u, 0u, 0u);
-      __half* const dst_b0 =
-          reinterpret_cast<__half*>(
-              static_cast<uint8_t*>(pick_out(g0)) +
-              static_cast<int64_t>((DirectP2p || PushRing) ? dcp_rank : g0) *
-                  peer_stride_bytes) +
-          static_cast<size_t>(tok) * H_GRP * D + c8;
-      __half* const dst_b1 =
-          reinterpret_cast<__half*>(
-              static_cast<uint8_t*>(pick_out(g1)) +
-              static_cast<int64_t>((DirectP2p || PushRing) ? dcp_rank : g1) *
-                  peer_stride_bytes) +
-          static_cast<size_t>(tok) * H_GRP * D + c8;
+      auto make_dst_b = [&](int g) -> __half* {
+        return reinterpret_cast<__half*>(
+                   static_cast<uint8_t*>(pick_out(g)) +
+                   static_cast<int64_t>((DirectP2p || PushRing) ? dcp_rank : g) *
+                       peer_stride_bytes) +
+               static_cast<size_t>(tok) * H_GRP * D + c8;
+      };
+      if constexpr (H_GRP == 16) {
+        __half* const dst_b0 = make_dst_b(g0);
+        __half* const dst_b1 = make_dst_b(g1);
 #pragma unroll
-      for (int u = 0; u < 4; ++u) {
-        const int hl = (u << 2) | r_grp;
-        mla_pf_st_cs_v4(reinterpret_cast<uint4*>(dst_b0 + hl * D), z);
-        mla_pf_st_cs_v4(reinterpret_cast<uint4*>(dst_b1 + hl * D), z);
+        for (int u = 0; u < 4; ++u) {
+          const int hl = (u << 2) | r_grp;
+          mla_pf_st_cs_v4(reinterpret_cast<uint4*>(dst_b0 + hl * D), z);
+          mla_pf_st_cs_v4(reinterpret_cast<uint4*>(dst_b1 + hl * D), z);
+        }
+      } else {
+        const int g2 = (g0 + 2) & 3;
+        const int g3 = (g0 + 3) & 3;
+        __half* const dst_b0 = make_dst_b(g0);
+        __half* const dst_b1 = make_dst_b(g1);
+        __half* const dst_b2 = make_dst_b(g2);
+        __half* const dst_b3 = make_dst_b(g3);
+#pragma unroll
+        for (int u = 0; u < 2; ++u) {
+          const int hl = (u << 2) | r_grp;
+          mla_pf_st_cs_v4(reinterpret_cast<uint4*>(dst_b0 + hl * D), z);
+          mla_pf_st_cs_v4(reinterpret_cast<uint4*>(dst_b1 + hl * D), z);
+          mla_pf_st_cs_v4(reinterpret_cast<uint4*>(dst_b2 + hl * D), z);
+          mla_pf_st_cs_v4(reinterpret_cast<uint4*>(dst_b3 + hl * D), z);
+        }
       }
       if constexpr (PushRing) __syncthreads();
       return;
@@ -828,7 +866,7 @@ static __device__ __forceinline__ void mla_pf_h32_core_step(
     const float lv = ml.y;
     alpha_sh[ep_tid] = (lv > 0.0f) ? (1.0f / lv) : 0.0f;
     const float lse_v = (lv > 0.0f) ? (ml.x + logf(lv)) : -1e30f;
-    const int g = (ep_tid < H_GRP) ? ep_g0 : ep_g1;
+    const int g = (H_GRP == 16) ? ((ep_tid < 16) ? ep_g0 : ep_g1) : ((ep_g0 + (ep_tid >> 3)) & 3);
     const int hl = ep_tid & (H_GRP - 1);
     float* ls =
         reinterpret_cast<float*>(
@@ -878,18 +916,13 @@ static __device__ __forceinline__ void mla_pf_h32_core_step(
 
   const int r_grp = ep_tid >> 6;
   const int c8 = (ep_tid & 63) << 3;
-  __half* const dst_b0 =
-      reinterpret_cast<__half*>(
-          static_cast<uint8_t*>(pick_out(ep_g0)) +
-          static_cast<int64_t>((DirectP2p || PushRing) ? dcp_rank : ep_g0) *
-              peer_stride_bytes) +
-      static_cast<size_t>(ep_tok) * H_GRP * D + c8;
-  __half* const dst_b1 =
-      reinterpret_cast<__half*>(
-          static_cast<uint8_t*>(pick_out(ep_g1)) +
-          static_cast<int64_t>((DirectP2p || PushRing) ? dcp_rank : ep_g1) *
-              peer_stride_bytes) +
-      static_cast<size_t>(ep_tok) * H_GRP * D + c8;
+  auto pick_dst_ptr = [&](int g) -> __half* {
+    return reinterpret_cast<__half*>(
+               static_cast<uint8_t*>(pick_out(g)) +
+               static_cast<int64_t>((DirectP2p || PushRing) ? dcp_rank : g) *
+                   peer_stride_bytes) +
+           static_cast<size_t>(ep_tok) * H_GRP * D + c8;
+  };
   uint4 ov0[4];
   uint4 ov1[4];
 #pragma unroll
@@ -900,16 +933,33 @@ static __device__ __forceinline__ void mla_pf_h32_core_step(
     ov1[u] =
         *reinterpret_cast<const uint4*>(o_stage + (16 + hl) * D + (c8 ^ sw));
   }
+  if constexpr (H_GRP == 16) {
+    __half* const dst_b0 = pick_dst_ptr(ep_g0);
+    __half* const dst_b1 = pick_dst_ptr(ep_g1);
 #pragma unroll
-  for (int u = 0; u < 4; ++u) {
-    const int hl = (u << 2) | r_grp;
-    mla_pf_st_cs_v4(reinterpret_cast<uint4*>(dst_b0 + hl * D), ov0[u]);
-    mla_pf_st_cs_v4(reinterpret_cast<uint4*>(dst_b1 + hl * D), ov1[u]);
+    for (int u = 0; u < 4; ++u) {
+      const int hl = (u << 2) | r_grp;
+      mla_pf_st_cs_v4(reinterpret_cast<uint4*>(dst_b0 + hl * D), ov0[u]);
+      mla_pf_st_cs_v4(reinterpret_cast<uint4*>(dst_b1 + hl * D), ov1[u]);
+    }
+  } else {
+    __half* const dst_b0 = pick_dst_ptr(ep_g0);
+    __half* const dst_b1 = pick_dst_ptr(ep_g1);
+    __half* const dst_b2 = pick_dst_ptr((ep_g0 + 2) & 3);
+    __half* const dst_b3 = pick_dst_ptr((ep_g0 + 3) & 3);
+#pragma unroll
+    for (int u = 0; u < 2; ++u) {
+      const int hl = (u << 2) | r_grp;
+      mla_pf_st_cs_v4(reinterpret_cast<uint4*>(dst_b0 + hl * D), ov0[u]);
+      mla_pf_st_cs_v4(reinterpret_cast<uint4*>(dst_b1 + hl * D), ov0[u + 2]);
+      mla_pf_st_cs_v4(reinterpret_cast<uint4*>(dst_b2 + hl * D), ov1[u]);
+      mla_pf_st_cs_v4(reinterpret_cast<uint4*>(dst_b3 + hl * D), ov1[u + 2]);
+    }
   }
   if constexpr (PushRing) __syncthreads();
 }
 
-template <bool DirectP2p>
+template <bool DirectP2p, int H_GRP = 16>
 __global__ __launch_bounds__(256, 2) void mla_dcp_int8_prefill_h32_2cta_kernel(
     const __half* __restrict__ q_fp16, MlaP2pPeers4 peers,
     const __half* __restrict__ win_ring_fp16,
@@ -935,7 +985,7 @@ __global__ __launch_bounds__(256, 2) void mla_dcp_int8_prefill_h32_2cta_kernel(
       s_slot;
   __shared__ unsigned any_rescale;
 
-  mla_pf_h32_core_step<DirectP2p, false>(
+  mla_pf_h32_core_step<DirectP2p, false, H_GRP>(
       run_ml, alpha_sh, s_wcnt, s_lwin, s_lcomp, s_win_start, s_q_start,
       s_first_pos, s_slot, any_rescale, nullptr, nullptr, nullptr, nullptr,
       nullptr, q_fp16, peers, win_ring_fp16, kv_normed_fp16, comp_cache_i8,
@@ -960,6 +1010,7 @@ __global__ __launch_bounds__(256, 2) void mla_dcp_int8_prefill_h32_2cta_kernel(
 //     (`gather_flags[gen&1]` + `done_counter` + `local_gen`) directly into the
 //     single kernel -> 100% CUDA-Graph capturable & replayable, abort-safe via
 //     `spin_miss`.
+template <int H_GRP = 16>
 __global__ __launch_bounds__(256, 2) void mla_dcp_int8_prefill_h32_push_ring_kernel(
     const onecat::comm::P2PDevTable* __restrict__ tbl, MlaP2pPeers4 peers,
     const __half* __restrict__ win_ring_fp16,
@@ -980,8 +1031,9 @@ __global__ __launch_bounds__(256, 2) void mla_dcp_int8_prefill_h32_push_ring_ker
   constexpr int NProd = 12;
   constexpr int ChunkShift = 7;
   constexpr int ChunkRows = 1 << ChunkShift;
+  static_assert(H_GRP == 16 || H_GRP == 8);
+  constexpr int kHalvesPerTok = (H_GRP == 16) ? 2 : 1;
   constexpr int NumSlots = 8;
-  constexpr int H_GRP = 16;
   constexpr int D = 512;
   constexpr size_t kPeerChunkBytes =
       static_cast<size_t>(ChunkRows) * H_GRP * D * sizeof(__half);
@@ -1195,12 +1247,12 @@ __global__ __launch_bounds__(256, 2) void mla_dcp_int8_prefill_h32_push_ring_ker
       const int32_t nt = s_num_tokens;
       uint32_t* const mf = get_flags_ptr(ctbl, dcp_rank);
       const int32_t t = static_cast<int32_t>(atomicAdd(mf + kOffWorkCtr, 1u));
-      if (t >= nt * 2) {
+      if (t >= nt * kHalvesPerTok) {
         s_has_work = 0;
       } else {
         s_has_work = 1;
-        const int32_t tok = t >> 1;
-        const int32_t half_id = t & 1;
+        const int32_t tok = (H_GRP == 16) ? (t >> 1) : t;
+        const int32_t half_id = (H_GRP == 16) ? (t & 1) : 0;
         s_cur_tok = tok;
         s_cur_half = half_id;
         const int32_t c = tok >> ChunkShift;
@@ -1208,46 +1260,41 @@ __global__ __launch_bounds__(256, 2) void mla_dcp_int8_prefill_h32_push_ring_ker
         const int32_t tok_base = c << ChunkShift;
         const int32_t rows = min(ChunkRows, nt - tok_base);
         const int32_t off = tok - tok_base;
-        const int g0 = (dcp_rank + (tok & 3) + half_id * 2) & 3;
-        const int g1 = (g0 + 1) & 3;
         const uint32_t need = static_cast<uint32_t>(c + 1);
-        if (g0 != dcp_rank) {
-          for (uint32_t misses = 0u;
-               onecat::comm::ld_acquire_sys_u32(mf + kOffQReady + slot * 4 +
-                                                g0) < need;) {
-            onecat::comm::spin_miss(ctbl, misses);
-            __nanosleep(64);
-          }
-        }
-        if (g1 != dcp_rank) {
-          for (uint32_t misses = 0u;
-               onecat::comm::ld_acquire_sys_u32(mf + kOffQReady + slot * 4 +
-                                                g1) < need;) {
-            onecat::comm::spin_miss(ctbl, misses);
-            __nanosleep(64);
-          }
-        }
         const __half* const slot_base = get_slot_ptr(ctbl, dcp_rank, slot);
         const __half* const q_self = s_q_self;
-        const int i0 = (g0 > dcp_rank) ? (g0 - 1) : g0;
-        const int i1 = (g1 > dcp_rank) ? (g1 - 1) : g1;
-        s_q_ptrs[g0] =
-            (g0 == dcp_rank)
-                ? (q_self + static_cast<size_t>(tok) * H_GRP * D)
-                : (slot_base + (static_cast<size_t>(i0) * rows + off) * H_GRP *
-                                   D);
-        s_q_ptrs[g1] =
-            (g1 == dcp_rank)
-                ? (q_self + static_cast<size_t>(tok) * H_GRP * D)
-                : (slot_base + (static_cast<size_t>(i1) * rows + off) * H_GRP *
-                                   D);
+        auto wait_and_set = [&](int g) {
+          if (g != dcp_rank) {
+            for (uint32_t misses = 0u;
+                 onecat::comm::ld_acquire_sys_u32(mf + kOffQReady + slot * 4 +
+                                                  g) < need;) {
+              onecat::comm::spin_miss(ctbl, misses);
+              __nanosleep(64);
+            }
+            const int ig = (g > dcp_rank) ? (g - 1) : g;
+            s_q_ptrs[g] =
+                slot_base + (static_cast<size_t>(ig) * rows + off) * H_GRP * D;
+          } else {
+            s_q_ptrs[g] = q_self + static_cast<size_t>(tok) * H_GRP * D;
+          }
+        };
+        if constexpr (H_GRP == 16) {
+          const int g0 = (dcp_rank + (tok & 3) + half_id * 2) & 3;
+          wait_and_set(g0);
+          wait_and_set((g0 + 1) & 3);
+        } else {
+          wait_and_set(0);
+          wait_and_set(1);
+          wait_and_set(2);
+          wait_and_set(3);
+        }
       }
     }
     __syncthreads();
     if (!s_has_work) break;
 
     const MlaP2pPeers4 empty_peers{};
-    mla_pf_h32_core_step<true, true>(
+    mla_pf_h32_core_step<true, true, H_GRP>(
         run_ml, alpha_sh, s_wcnt, s_lwin, s_lcomp, s_win_start, s_q_start,
         s_first_pos, s_slot, any_rescale, s_q_ptrs, s_out_ptrs, s_lse_ptrs,
         &s_cur_tok, &s_cur_half, nullptr, empty_peers, win_ring_fp16,
@@ -1265,7 +1312,7 @@ __global__ __launch_bounds__(256, 2) void mla_dcp_int8_prefill_h32_push_ring_ker
       const int32_t rows = min(ChunkRows, s_num_tokens - tok_base);
       uint32_t* const mf = get_flags_ptr(ctbl, dcp_rank);
       const uint32_t done = atomicAdd(mf + kOffConsDone + slot, 1u) + 1u;
-      if (done == static_cast<uint32_t>(rows * 2)) {
+      if (done == static_cast<uint32_t>(rows * kHalvesPerTok)) {
         mla_pf_st_wt_u32(mf + kOffConsDone + slot, 0u);
         __threadfence();
         const uint32_t mark = static_cast<uint32_t>(c + 1);
@@ -1314,19 +1361,20 @@ __global__ __launch_bounds__(256, 2) void mla_dcp_int8_prefill_h32_push_ring_ker
   }
 }
 
-template <bool DirectP2p>
+template <bool DirectP2p, int H_GRP = 16>
 inline void ensure_mla_dcp_prefill_h32_2cta_smem(uint32_t dev_bit) {
   static std::atomic<uint32_t> smem_mask{0u};
-  mla_ensure_max_smem(mla_dcp_int8_prefill_h32_2cta_kernel<DirectP2p>,
+  mla_ensure_max_smem(mla_dcp_int8_prefill_h32_2cta_kernel<DirectP2p, H_GRP>,
                       smem_mask, dev_bit, kPrefillH32DynSmem);
 }
 
+template <int H_GRP = 16>
 inline bool ensure_mla_dcp_prefill_h32_push_ring_ready(uint32_t dev_bit) {
   static std::atomic<uint32_t> smem_mask{0u};
   static std::atomic<uint32_t> occ_checked{0u};
   static std::atomic<uint32_t> occ_ok{0u};
-  mla_ensure_max_smem(mla_dcp_int8_prefill_h32_push_ring_kernel, smem_mask,
-                      dev_bit, kPrefillH32DynSmem);
+  mla_ensure_max_smem(mla_dcp_int8_prefill_h32_push_ring_kernel<H_GRP>,
+                      smem_mask, dev_bit, kPrefillH32DynSmem);
   if (dev_bit != 0u &&
       (occ_checked.load(std::memory_order_acquire) & dev_bit) != 0u) {
     return (occ_ok.load(std::memory_order_relaxed) & dev_bit) != 0u;
@@ -1334,8 +1382,8 @@ inline bool ensure_mla_dcp_prefill_h32_push_ring_ready(uint32_t dev_bit) {
   int active_blocks = 0;
   const bool ok =
       (cudaOccupancyMaxActiveBlocksPerMultiprocessor(
-           &active_blocks, mla_dcp_int8_prefill_h32_push_ring_kernel, 256,
-           kPrefillH32DynSmem) == cudaSuccess &&
+           &active_blocks, mla_dcp_int8_prefill_h32_push_ring_kernel<H_GRP>,
+           256, kPrefillH32DynSmem) == cudaSuccess &&
        active_blocks >= 2);
   if (dev_bit != 0u) {
     if (ok) occ_ok.fetch_or(dev_bit, std::memory_order_relaxed);
@@ -1345,18 +1393,22 @@ inline bool ensure_mla_dcp_prefill_h32_push_ring_ready(uint32_t dev_bit) {
 }
 
 inline void preload_mla_dcp_prefill_h32_2cta_smem(uint32_t dev_bit) {
-  ensure_mla_dcp_prefill_h32_2cta_smem<false>(dev_bit);
-  ensure_mla_dcp_prefill_h32_2cta_smem<true>(dev_bit);
-  (void)ensure_mla_dcp_prefill_h32_push_ring_ready(dev_bit);
+  ensure_mla_dcp_prefill_h32_2cta_smem<false, 16>(dev_bit);
+  ensure_mla_dcp_prefill_h32_2cta_smem<true, 16>(dev_bit);
+  ensure_mla_dcp_prefill_h32_2cta_smem<false, 8>(dev_bit);
+  ensure_mla_dcp_prefill_h32_2cta_smem<true, 8>(dev_bit);
+  (void)ensure_mla_dcp_prefill_h32_push_ring_ready<16>(dev_bit);
+  (void)ensure_mla_dcp_prefill_h32_push_ring_ready<8>(dev_bit);
 }
 
-template <bool DirectP2p>
+template <bool DirectP2p, int H_GRP = 16>
 inline OnecatStatus launch_mla_dcp_prefill_h32_2cta(
     const OnecatMlaDcpInt8AttnDesc* desc, const MlaP2pPeers4& peers,
     uint32_t dev_bit, cudaStream_t cu_stream) {
-  ensure_mla_dcp_prefill_h32_2cta_smem<DirectP2p>(dev_bit);
-  const dim3 grid(2u, static_cast<unsigned int>(desc->num_tokens));
-  mla_dcp_int8_prefill_h32_2cta_kernel<DirectP2p>
+  ensure_mla_dcp_prefill_h32_2cta_smem<DirectP2p, H_GRP>(dev_bit);
+  const unsigned int halves = (H_GRP == 16) ? 2u : 1u;
+  const dim3 grid(halves, static_cast<unsigned int>(desc->num_tokens));
+  mla_dcp_int8_prefill_h32_2cta_kernel<DirectP2p, H_GRP>
       <<<grid, 256, kPrefillH32DynSmem, cu_stream>>>(
           DirectP2p ? nullptr : static_cast<const __half*>(desc->q_fp16),
           peers, static_cast<const __half*>(desc->win_ring_fp16),
@@ -1379,6 +1431,7 @@ inline OnecatStatus launch_mla_dcp_prefill_h32_2cta(
 // Launches the fused 4-GPU Push-Ring prefill kernel when all preconditions
 // hold; sets `*launched = true` on launch (caller must NOT emit separate
 // pre/post p2p_barrier). Returns `*launched = false` to fall back cleanly.
+template <int H_GRP = 16>
 inline OnecatStatus try_launch_mla_dcp_prefill_h32_push_ring(
     OnecatComm comm, const OnecatMlaDcpInt8AttnDesc* desc,
     const MlaP2pPeers4& peers, int target_dev, uint32_t dev_bit,
@@ -1410,7 +1463,7 @@ inline OnecatStatus try_launch_mla_dcp_prefill_h32_push_ring(
       stream_sms < 32) {
     return ONECAT_OK;
   }
-  if (!ensure_mla_dcp_prefill_h32_push_ring_ready(dev_bit)) {
+  if (!ensure_mla_dcp_prefill_h32_push_ring_ready<H_GRP>(dev_bit)) {
     return ONECAT_OK;
   }
   // Reserve 2 SMs for concurrent full-duplex PP IB ncclDevKernel_SendRecv
@@ -1418,7 +1471,7 @@ inline OnecatStatus try_launch_mla_dcp_prefill_h32_push_ring(
   // 1 co-resident wave without 2nd-wave tail stalls or producer starvation.
   const int32_t usable_sms = (stream_sms > 36) ? (stream_sms - 2) : stream_sms;
   const unsigned int grid_ctas = static_cast<unsigned int>(usable_sms * 2);
-  mla_dcp_int8_prefill_h32_push_ring_kernel<<<grid_ctas, 256,
+  mla_dcp_int8_prefill_h32_push_ring_kernel<H_GRP><<<grid_ctas, 256,
                                               kPrefillH32DynSmem, cu_stream>>>(
       pg.dev_tables[comm->rank], peers,
       static_cast<const __half*>(desc->win_ring_fp16),

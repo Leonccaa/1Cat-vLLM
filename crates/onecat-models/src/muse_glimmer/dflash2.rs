@@ -96,6 +96,7 @@ impl MuseGlimmerRank {
             } else {
                 df.ver_slot_ptr(1)
             },
+            cos_sin_rows: DevicePtr::null(),
             slot_mapping: df.ver_slot_ptr(2),
             block_table: d_bt,
             seq_lens: df.ver_slot_ptr(3),
@@ -239,6 +240,7 @@ impl MuseGlimmerRank {
             stream,
             None,
             None,
+            None,
         )?;
         if self.lm_head.can_capture_argmax(comm) {
             self.run_verify_greedy_argmax(
@@ -354,6 +356,7 @@ impl MuseGlimmerRank {
                 &ptrs,
                 None,
                 stream,
+                None,
                 None,
                 None,
             )?;

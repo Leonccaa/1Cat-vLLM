@@ -14,6 +14,7 @@
 
 #include "onecat/ops_attention.h"
 
+#include "kernels/attention/k8v4_codec.cuh"
 #include "kernels/common/sm86_mma.cuh"
 #include "runtime/internal.hpp"
 
@@ -61,9 +62,17 @@ static __device__ __forceinline__ float fp8_e4m3fn_to_f32_fa2(uint8_t b) {
 }
 
 static __device__ __forceinline__ half load_kv_half_nonfp16(
-    const void* cache, const float* scales, size_t th_idx, int32_t d,
-    int32_t head_dim, OnecatKvCodec codec) {
-  const float sc = (scales != nullptr) ? __ldg(scales + th_idx) : 1.0f;
+    const void* cache, const void* scales, size_t th_idx, int32_t d,
+    int32_t head_dim, OnecatKvCodec codec, bool is_v = false) {
+  if (codec == ONECAT_KV_K8V4) {
+    // K: __half group-64 scales; V: uint8_t group-16 scales (never float*).
+    return is_v ? __float2half(onecat::k8v4::k8v4_load_v_f32(
+                      cache, scales, static_cast<int64_t>(th_idx), d, head_dim))
+                : __float2half(onecat::k8v4::k8v4_load_k_f32(
+                      cache, scales, static_cast<int64_t>(th_idx), d, head_dim));
+  }
+  const float* fscales = static_cast<const float*>(scales);  // legacy only
+  const float sc = (fscales != nullptr) ? __ldg(fscales + th_idx) : 1.0f;
   if (codec == ONECAT_KV_INT8_PER_TOKEN_HEAD) {
     return __float2half(
         static_cast<float>(
@@ -699,8 +708,8 @@ template <int HEAD_DIM, int kBr, int kBc, int kMw, int kDw, bool Fp16Kv>
 __global__ __launch_bounds__(kMw * kDw * 32, (kMw * kDw == 4) ? 4 : 2)
 void flash_prefill_fa2_v2_sm86_kernel(
     const half* __restrict__ q, const void* __restrict__ k_cache,
-    const void* __restrict__ v_cache, const float* __restrict__ k_scales,
-    const float* __restrict__ v_scales, const int32_t* __restrict__ block_table,
+    const void* __restrict__ v_cache, const void* __restrict__ k_scales,
+    const void* __restrict__ v_scales, const int32_t* __restrict__ block_table,
     const int32_t* __restrict__ seq_lens,
     const int32_t* __restrict__ query_start_loc, const half* __restrict__ gate,
     half* __restrict__ output, int32_t num_seqs, int32_t max_blocks_per_seq,
@@ -778,7 +787,7 @@ void flash_prefill_fa2_v2_sm86_kernel(
   __syncthreads();
 
   auto load_kv_tile = [&](int32_t kv_cnt, uint4* dst_smem, const void* cache,
-                          const float* scales) {
+                          const void* scales, bool is_v) {
     if constexpr (Fp16Kv) {
       const auto* c_h = static_cast<const half*>(cache);
 #pragma unroll 1
@@ -811,7 +820,7 @@ void flash_prefill_fa2_v2_sm86_kernel(
 #pragma unroll
           for (int e = 0; e < 8; ++e) {
             tmp[e] = load_kv_half_nonfp16(cache, scales, th_idx, c8 * 8 + e,
-                                          HEAD_DIM, codec);
+                                          HEAD_DIM, codec, is_v);
           }
         } else {
 #pragma unroll
@@ -836,8 +845,8 @@ void flash_prefill_fa2_v2_sm86_kernel(
     }
     __syncthreads();
 
-    load_kv_tile(kv_cnt, sm.s_k, k_cache, k_scales);
-    load_kv_tile(kv_cnt, sm.s_v, v_cache, v_scales);
+    load_kv_tile(kv_cnt, sm.s_k, k_cache, k_scales, false);
+    load_kv_tile(kv_cnt, sm.s_v, v_cache, v_scales, true);
     if constexpr (Fp16Kv) {
       cp_async_wait<1>();
     }
@@ -1151,8 +1160,8 @@ OnecatStatus launch_fa2_v2_codec(const OnecatPagedAttnDesc* desc, int dev,
   flash_prefill_fa2_v2_sm86_kernel<HEAD_DIM, kBr, kBc, kMw, kDw, Fp16Kv>
       <<<grid, kThreads, kSmemBytes, stream>>>(
           static_cast<const half*>(desc->q), desc->k_cache, desc->v_cache,
-          static_cast<const float*>(desc->k_scales),
-          static_cast<const float*>(desc->v_scales), desc->block_table,
+          desc->k_scales,
+          desc->v_scales, desc->block_table,
           desc->seq_lens, desc->query_start_loc, gate,
           static_cast<half*>(desc->output), desc->num_seqs,
           desc->max_blocks_per_seq, desc->num_q_heads, desc->num_kv_heads,
@@ -1171,6 +1180,9 @@ OnecatStatus launch_flash_prefill_fa2_sm86(const OnecatPagedAttnDesc* desc,
   cudaGetDevice(&dev);
   const auto* g_ptr = static_cast<const half*>(gate);
 
+  if (desc->kv_codec == ONECAT_KV_K8V4 && (desc->head_dim % 64) != 0) {
+    return ONECAT_ERR_UNSUPPORTED;
+  }
   if (desc->kv_codec == ONECAT_KV_FP16 && desc->block_size == 16 &&
       (desc->head_dim == 128 || desc->head_dim == 256)) {
     const int32_t num_q_tiles = ceil_div(desc->max_q_len, 128);

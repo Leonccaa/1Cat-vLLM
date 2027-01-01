@@ -64,13 +64,7 @@ pub(crate) fn family_aux_headroom_bytes(
             } else {
                 0
             };
-            let target_rope = (ctx_tokens.max(4096) as u64)
-                .saturating_mul(model_cfg.head_dim as u64)
-                .saturating_mul(4);
-            qpn_lm
-                .saturating_add(vision_extra)
-                .saturating_add(df_extra)
-                .saturating_add(target_rope)
+            qpn_lm.saturating_add(vision_extra).saturating_add(df_extra)
         }
         _ => {
             let rdim = model_cfg.rotary_dim.max(64) as u64;
@@ -135,11 +129,12 @@ pub(crate) fn ring_split(
     let free_after_rings = kv_cache_bytes.saturating_sub(active_ring_bytes);
     let global_bpb = (base_layout.total_global_bytes_per_block as u64).max(1);
     let min_kv = target_min_kv_bytes(config, model_cfg, global_bpb, free_after_rings);
+    let aux_codec = config.kv_codec.aux_swa_codec();
     let aux_bpb = Inkling2CacheLayout::bytes_per_block_per_visit(
         config.block_size,
         local_kv,
         model_cfg.head_dim,
-        config.kv_codec,
+        aux_codec,
     ) as u64;
     let slot_bytes = ((swa_main + swa_draft) as u64)
         .saturating_mul(base_layout.tail_blocks as u64)
@@ -233,10 +228,9 @@ mod tests {
         );
     }
 
-    /// The drafter allocates no cos/sin table (it reads the target's or computes a step's rows),
-    /// so what drafting adds to the headroom does not grow with the context.
+    /// Target and drafter compute the cos/sin rows of a step, so nothing here grows with the context.
     #[test]
-    fn a_glimmer_drafter_reserves_no_rope_table_of_its_own() {
+    fn glimmer_reserves_no_rope_table() {
         let cfg = EngineConfig::default();
         let model = ModelConfig::from_json_value(&serde_json::json!({
             "architectures": ["MuseGlimmerForConditionalGeneration"],
@@ -244,11 +238,47 @@ mod tests {
             "text_config": {"hidden_size": 5120, "num_hidden_layers": 52, "head_dim": 128}
         }))
         .unwrap();
-        let drafting = |ctx: usize| {
-            family_aux_headroom_bytes(&model, &cfg, None, 7, 4096, ctx)
-                - family_aux_headroom_bytes(&model, &cfg, None, 0, 4096, ctx)
+        for steps in [0, 7] {
+            let aux = |ctx: usize| family_aux_headroom_bytes(&model, &cfg, None, steps, 4096, ctx);
+            assert!(aux(65_536) > 0);
+            assert_eq!(aux(1_048_576), aux(65_536));
+        }
+    }
+
+    #[test]
+    fn k8v4_ring_split_smaller_kv_block_bytes_than_fp16_and_int8() {
+        // 52 layers -> global = 52/4 = 13, swa_main = 39; 2 KV heads @ TP=2 -> local_kv = 1.
+        let model = ModelConfig::from_json_value(&serde_json::json!({
+            "architectures": ["MuseGlimmerForConditionalGeneration"],
+            "model_type": "muse_glimmer",
+            "text_config": {
+                "vocab_size": 262144, "hidden_size": 5120, "intermediate_size": 16384,
+                "num_hidden_layers": 52, "num_attention_heads": 32,
+                "num_key_value_heads": 2, "head_dim": 128, "tie_word_embeddings": false
+            }
+        }))
+        .expect("glimmer model config");
+        let split = |codec: crate::KvCodecKind| -> GlimmerRingSplit {
+            let cfg = EngineConfig {
+                tp_size: 2,
+                block_size: 16,
+                kv_codec: codec,
+                enable_prefix_cache: false,
+                ..EngineConfig::default()
+            };
+            ring_split(&model, &cfg, 2, 512, 8 * crate::vram_budget::MIB, 0.25)
+                .expect("ring_split for Muse-Glimmer")
         };
-        assert!(drafting(65_536) > 0);
-        assert_eq!(drafting(1_048_576), drafting(65_536));
+        let k8v4 = split(crate::KvCodecKind::K8V4);
+        let fp16 = split(crate::KvCodecKind::Fp16);
+        let int8 = split(crate::KvCodecKind::Int8PerTokenHead);
+        // 13 global layers at 3264 B/block (K8V4) vs 8192 (FP16) vs 4224 (Int8+scales).
+        assert_eq!(k8v4.kv_block_bytes, 13 * 3264);
+        assert_eq!(fp16.kv_block_bytes, 13 * 8192);
+        assert_eq!(int8.kv_block_bytes, 13 * 4224);
+        assert!(k8v4.kv_block_bytes < fp16.kv_block_bytes);
+        assert!(k8v4.kv_block_bytes < int8.kv_block_bytes);
+        // K8V4 aux visits stay FP16: identical SWA fixed bytes to FP16.
+        assert_eq!(k8v4.swa_fixed_bytes, fp16.swa_fixed_bytes);
     }
 }

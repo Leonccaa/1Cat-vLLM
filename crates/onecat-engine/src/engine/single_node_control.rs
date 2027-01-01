@@ -16,7 +16,9 @@ use tracing::{error, warn};
 use crate::request::{GenerateRequest, TokenLogprobInfo};
 use crate::scheduler::ContinuousScheduler;
 
-use super::lane_boot::{drain_any_lane_chunk, recreate_lane_runners_after_wake};
+use super::lane_boot::{
+    CapturedGraphTracker, drain_any_lane_chunk, recreate_lane_runners_after_wake,
+};
 use super::lane_worker::LaneWorkerPool;
 use super::types::{
     ControlCmd, EmbedReplyTx, LoopMetrics, RankInitReport, SchedulerRebuildConfig, SharedState,
@@ -436,6 +438,13 @@ pub(super) fn execute_embed_request(
         }
         let (temp_id, gdn_slot, slots, bt, mut first_evict_ops) =
             scheduler.alloc_temp_embed_seq(tokens.len())?;
+        // The whole sequence is allocated up front and can be the first to cross L1.
+        let mut first_tiered = scheduler.has_tiered_kv().then(|| {
+            (
+                scheduler.drain_dirty_kv_generations(),
+                scheduler.has_active_kv_overflow(),
+            )
+        });
 
         let run_res = (|| -> Result<Vec<f32>> {
             let mut all_hidden = Vec::with_capacity(tokens.len() * hidden_size);
@@ -473,9 +482,11 @@ pub(super) fn execute_embed_request(
                     rope_pos_deltas: Vec::new(),
                 });
                 let evict_ops = std::mem::take(&mut first_evict_ops);
+                let tiered = first_tiered.take();
                 for tx in worker_txs {
                     if tx
                         .send(WorkerCmd::EmbedChunk {
+                            tiered: tiered.clone(),
                             step: Arc::clone(&step),
                             hicache_evict_ops: evict_ops.clone(),
                         })
@@ -668,6 +679,7 @@ pub(super) fn process_awake_controls(
     metrics: &mut LoopMetrics,
     mtp_steps: usize,
     is_sleeping: &mut bool,
+    captured_graphs: &mut CapturedGraphTracker,
 ) -> bool {
     absorb_awake_controls(shared, pending_controls);
 
@@ -708,6 +720,7 @@ pub(super) fn process_awake_controls(
         && let Some(inputs) = pending_controls.warm_vision.take()
     {
         super::submit::run_idle_vision_warmup(inputs, worker_txs, worker_done_rxs);
+        captured_graphs.arm_vision_scratch();
     }
     if let Some((deadline, _)) = pending_controls.sleep.as_ref() {
         reject_incoming_fast(shared);

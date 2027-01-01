@@ -1,11 +1,12 @@
 // SPDX-License-Identifier: LicenseRef-MITNC-1.0
 // Copyright (c) 2025-2026 1CatAI and contributors
-// Turing (sm_75): FP16 decode GEMM of a few rows (C = alpha * A @ W^T, W row-major [N, K]) on the
-// m16n8k8 tensor cores with FP32 accumulation. The weight is the MMA operand A (rows = output
-// columns), the activations the operand B (columns = tokens), so one warp instruction serves eight
-// tokens at the price of one and the weights are read once for all rows. The sum over K is taken in
-// a different order than by the GEMVs of fp16_decode_sm75.cu; it depends on N, K and the device
-// only. STRICT HYGIENE: Zero Torch / Python / getenv. lmem == 0.
+// Turing (sm_75): FP16 decode GEMM of a few rows, and of up to 96 rows with few output columns (C =
+// alpha * A @ W^T, W row-major [N, K]) on the m16n8k8 tensor cores with FP32 accumulation. The
+// weight is the MMA operand A (rows = output columns), the activations the operand B (columns =
+// tokens), so one warp instruction serves eight tokens at the price of one and the weights are read
+// once for all rows. The sum over K is taken in a different order than by the GEMVs of
+// fp16_decode_sm75.cu; it depends on N, K and the device only (for more than eight rows on K only).
+// STRICT HYGIENE: Zero Torch / Python / getenv. lmem == 0.
 
 #include "kernels/common/sm75_mma.cuh"
 #include "kernels/gemm/fp16_gemm_core.cuh"
@@ -118,6 +119,71 @@ static_assert(!served(4, 4096, 1536) && served(5, 4096, 1536) && !served(4, 288,
 static_assert(served(8, 8192, 4096) && !served(8, 8193, 4096) && served(5, 4096, 512));
 static_assert(!served(8, 512, 448) && !served(8, 4096, 4160));
 static_assert(!served(0, 288, 512) && !served(9, 288, 512) && !served(9, 4096, 1536));
+
+// Calls of more than kTcTokenGroup rows with few output columns, which cuBLASLt serves otherwise.
+// One CTA of kTcRowsWarps warps per 16-row weight tile, token group and K slice; the slices write
+// their sums to the session's tiny-N split-K scratch and the last CTA of a tile and group adds
+// them. Few columns give few tiles, so the split over CTAs is what spreads such a call over the
+// device. The order of the sum over K depends on K only: a row has the same bits at any number of
+// rows that is taken. The scratch belongs to the session, like cuBLASLt's workspace on the route
+// this replaces: one stream of a session at a time.
+inline constexpr int kTcRowsWarps = 4;
+inline constexpr int kTcRowsSlices = 8;
+inline constexpr int kTcRowsMaxM = 96;
+inline constexpr int kTcRowsMinN = 8;
+inline constexpr int kTcRowsMaxN = 128;
+inline constexpr int kTcRowsMinK = 512;
+inline constexpr int kTcRowsMaxK = 5120;
+// Above this K a slice takes a warp more than two load steps, and the calls are bounded at
+// kTcRowsLongKCells rows (rounded up to whole groups) times columns: at 3072 and more some were
+// no faster than cuBLASLt.
+inline constexpr int kTcRowsShortMaxK = 4096;
+inline constexpr int kTcRowsLongKCells = 2816;
+inline constexpr int token_groups(int m) { return (m + kTcTokenGroup - 1) / kTcTokenGroup; }
+// Sums the scratch holds for a call: every slice of every token group keeps the N columns of its
+// eight tokens, which bounds M (rounded up to whole groups) times N. Inside all the bounds the
+// kernel was faster than cuBLASLt in every measured cell; past M = 96 wide calls with long K fall
+// behind it (Quadro RTX 8000, 72 SMs).
+inline constexpr size_t rows_scratch_elems(int m, int n) {
+  return static_cast<size_t>(token_groups(m)) * kTcRowsSlices * kTcTokenGroup * n;
+}
+inline constexpr size_t rows_max_elems(int k) {
+  return k <= kTcRowsShortMaxK
+             ? onecat::detail::kFp16TinyNPartialElems
+             : static_cast<size_t>(kTcRowsLongKCells) * kTcRowsSlices;
+}
+static_assert(rows_max_elems(kTcRowsMaxK) <= onecat::detail::kFp16TinyNPartialElems);
+inline constexpr bool rows_served(int m, int n, int k) {
+  return m > kTcTokenGroup && m <= kTcRowsMaxM && n >= kTcRowsMinN && n <= kTcRowsMaxN &&
+         k >= kTcRowsMinK && k <= kTcRowsMaxK &&
+         rows_scratch_elems(m, n) <= rows_max_elems(k);
+}
+// Both sides of every bound.
+static_assert(!rows_served(8, 32, 4096) && rows_served(9, 32, 4096));
+static_assert(rows_served(96, 32, 4096) && !rows_served(97, 32, 4096));
+static_assert(rows_served(64, 64, 4096) && !rows_served(65, 64, 4096));
+static_assert(rows_served(32, 128, 4096) && !rows_served(33, 128, 4096));
+static_assert(!rows_served(9, 7, 4096) && rows_served(9, 8, 4096));
+static_assert(rows_served(9, 128, 4096) && !rows_served(9, 129, 4096));
+static_assert(!rows_served(9, 32, 448) && rows_served(9, 32, 512));
+static_assert(rows_served(9, 32, 5120) && !rows_served(9, 32, 5184));
+static_assert(rows_served(64, 64, 4096) && !rows_served(64, 64, 4160));
+static_assert(rows_served(88, 32, 4160) && !rows_served(89, 32, 4160));
+static_assert(rows_served(40, 64, 5120) && !rows_served(41, 64, 5120));
+// Every taken call has a completion counter for each of its tiles and token groups.
+inline constexpr bool rows_counters_suffice() {
+  for (int n = kTcRowsMinN; n <= kTcRowsMaxN; ++n) {
+    for (int m = kTcTokenGroup + 1; m <= kTcRowsMaxM; ++m) {
+      const int units = (n + kTcRowTile - 1) / kTcRowTile * token_groups(m);
+      if (rows_served(m, n, kTcRowsMinK) &&
+          static_cast<size_t>(units) > onecat::detail::kFp16TinyNDoneElems) {
+        return false;
+      }
+    }
+  }
+  return true;
+}
+static_assert(rows_counters_suffice());
 
 // acc += A(16 rows x 32 K) * B(32 K x 8 tokens) for the 16 K one lane holds per row: `w_lo` is
 // row g, `w_hi` row g + 8, `x` token g; four m16n8k8 steps, each over the s-th half2 of the loads.
@@ -298,6 +364,88 @@ OnecatStatus launch_fp16_tc_kernel_sm75(const OnecatGemmFp16Desc* desc, cudaStre
   return check_kernel_launch("fp16_tc_kernel_sm75");
 }
 
+// Grid: x = 16-row weight tiles, y = K slices, z = token groups. `slice_sums` holds the N columns
+// of the eight tokens of a group per slice, `slices_done` one zeroed counter per tile and group.
+template <bool kOutFp32>
+__global__ __launch_bounds__(kTcRowsWarps * 32,
+                             min_blocks_per_sm(kTcRowsWarps * 32, 16 / kTcRowsWarps))
+    void fp16_tc_rows_kernel_sm75(const half* __restrict__ weight, const half* __restrict__ input,
+                                  void* __restrict__ output, float* __restrict__ slice_sums,
+                                  unsigned int* __restrict__ slices_done, int m, int n, int k,
+                                  float alpha) {
+  constexpr int kTileElems = kTcTokenGroup * kTcRowTile;
+  static_assert(kTileElems <= kTcRowsWarps * 32, "one thread per element of a tile");
+  __shared__ float partials[kTcRowsWarps][kTcTokenGroup][kTcRowTile + 1];
+  __shared__ bool last_of_unit;
+
+  const int tid = static_cast<int>(threadIdx.x);
+  const int warp = tid >> 5;
+  const int row0 = static_cast<int>(blockIdx.x) * kTcRowTile;
+  const int slice = static_cast<int>(blockIdx.y);
+  const int group = static_cast<int>(blockIdx.z);
+  const int token0 = group * kTcTokenGroup;
+  const int group_m = m - token0;
+  const int windows = k / kTcKWindow;
+  const int windows_per_slice = ceil_div(windows, kTcRowsSlices);
+  const int begin = slice * windows_per_slice;
+  const int end = min(windows, begin + windows_per_slice);
+  tc_warp_partials_sm75<1>(partials[warp], weight, input + static_cast<size_t>(token0) * k,
+                           group_m, n, k, row0, tid & 31, begin + warp, end, kTcRowsWarps);
+  __syncthreads();
+
+  const int out_token = tid / kTcRowTile;
+  const int row = tid % kTcRowTile;
+  const int col = row0 + row;
+  const bool element = tid < kTileElems && col < n;
+  const size_t slice_elems = static_cast<size_t>(kTcTokenGroup) * n;
+  float* group_sums = slice_sums + static_cast<size_t>(group) * kTcRowsSlices * slice_elems;
+  const size_t at = static_cast<size_t>(out_token) * n + col;
+  if (element) {
+    float sum = 0.0f;
+#pragma unroll
+    for (int w = 0; w < kTcRowsWarps; ++w) sum += partials[w][out_token][row];
+    group_sums[slice * slice_elems + at] = sum;
+  }
+  // The sums of this CTA are visible to the other CTAs of its unit before it counts itself.
+  __threadfence();
+  __syncthreads();
+  if (tid == 0) {
+    const int unit = group * static_cast<int>(gridDim.x) + static_cast<int>(blockIdx.x);
+    const bool last = atomicAdd(&slices_done[unit], 1u) == kTcRowsSlices - 1u;
+    if (last) slices_done[unit] = 0u;
+    last_of_unit = last;
+  }
+  __syncthreads();
+  if (!last_of_unit || !element || out_token >= group_m) return;
+  float total = 0.0f;
+#pragma unroll
+  for (int s = 0; s < kTcRowsSlices; ++s) total += __ldcg(&group_sums[s * slice_elems + at]);
+  const size_t out_at = static_cast<size_t>(token0 + out_token) * n + col;
+  if constexpr (kOutFp32) {
+    static_cast<float*>(output)[out_at] = alpha * total;
+  } else {
+    static_cast<half*>(output)[out_at] = __float2half_rn(alpha * total);
+  }
+}
+
+OnecatStatus launch_rows(OnecatSession sess, const OnecatGemmFp16Desc* desc, cudaStream_t stream) {
+  float* slice_sums = nullptr;
+  unsigned int* slices_done = nullptr;
+  onecat::detail::unwrap_fp16_tiny_n_scratch(sess, &slice_sums, &slices_done);
+  const dim3 grid(static_cast<unsigned>(ceil_div(desc->n, kTcRowTile)), kTcRowsSlices,
+                  static_cast<unsigned>(token_groups(desc->m)));
+  const auto* weight = static_cast<const half*>(desc->b);
+  const auto* input = static_cast<const half*>(desc->a);
+  if (desc->out_fp32) {
+    fp16_tc_rows_kernel_sm75<true><<<grid, kTcRowsWarps * 32, 0, stream>>>(
+        weight, input, desc->c, slice_sums, slices_done, desc->m, desc->n, desc->k, desc->alpha);
+  } else {
+    fp16_tc_rows_kernel_sm75<false><<<grid, kTcRowsWarps * 32, 0, stream>>>(
+        weight, input, desc->c, slice_sums, slices_done, desc->m, desc->n, desc->k, desc->alpha);
+  }
+  return check_kernel_launch("fp16_tc_rows_kernel_sm75");
+}
+
 // One tile of kTcRowTile weight rows and the eight tokens of one MMA per CTA, `Warps` warps
 // splitting K. The four values of a lane's MMA fragment are added over the warps by the same lane:
 // a warp takes 4 / Warps of them. N is a multiple of 32 (try_launch), so every
@@ -376,13 +524,19 @@ OnecatStatus launch_tc(const OnecatGemmFp16Desc* desc, int sm_count, cudaStream_
 
 }  // namespace
 
-OnecatStatus try_launch(const OnecatGemmFp16Desc* desc, cudaStream_t stream, bool* handled) {
+OnecatStatus try_launch(OnecatSession sess, const OnecatGemmFp16Desc* desc, cudaStream_t stream,
+                        bool* handled) {
   *handled = false;
   const bool aligned16 = ((reinterpret_cast<uintptr_t>(desc->a) & 15u) == 0u) &&
                          ((reinterpret_cast<uintptr_t>(desc->b) & 15u) == 0u);
+  const bool rows = rows_served(desc->m, desc->n, desc->k);
   if (desc->k % kTcKWindow != 0 || !aligned16 || desc->beta != 0.0f ||
-      desc->bias != nullptr || !served(desc->m, desc->n, desc->k)) {
+      desc->bias != nullptr || (!rows && !served(desc->m, desc->n, desc->k))) {
     return ONECAT_OK;
+  }
+  if (rows) {
+    *handled = true;
+    return launch_rows(sess, desc, stream);
   }
   int dev = 0;
   const cudaError_t queried = cudaGetDevice(&dev);

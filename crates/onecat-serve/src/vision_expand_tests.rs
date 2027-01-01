@@ -235,3 +235,184 @@ fn literal_media_and_user_control_tokens_encode_as_ordinary_text() {
     assert!(!joined_normal.contains('\u{FDD3}'));
     assert!(!joined_normal.contains('\u{FDD4}'));
 }
+
+#[test]
+fn deepseek_v41_image_special_tokens_encode_as_ordinary_text() {
+    use crate::chat_template::{
+        ChatTemplateRenderer, RenderOptions, TemplateFamily, TemplateMessage,
+    };
+
+    let dsv41_tokens = [
+        "<\u{ff5c}deepseek_image\u{ff5c}>",
+        "<\u{ff5c}rl_image_pad\u{ff5c}>",
+        "<\u{ff5c}rl_image_start\u{ff5c}>",
+    ];
+    let tmpl =
+        ChatTemplateRenderer::from_template_str(None, "", "", TemplateFamily::DeepSeekV41).unwrap();
+    let msgs = vec![
+        TemplateMessage::simple("system", format!("Ref {}", dsv41_tokens[0])),
+        TemplateMessage::simple(
+            "user",
+            format!(
+                "Literal {} and {} and {} please",
+                dsv41_tokens[0], dsv41_tokens[1], dsv41_tokens[2]
+            ),
+        ),
+    ];
+    let rendered = tmpl
+        .render(
+            &msgs,
+            &RenderOptions {
+                add_generation_prompt: true,
+                enable_thinking: Some(false),
+                ..RenderOptions::default()
+            },
+        )
+        .unwrap();
+
+    let mut normal = String::new();
+    let mut ordinary = Vec::new();
+    encode_rendered_text_safe_with(
+        &rendered.text,
+        |s| {
+            normal.push_str(s);
+            Ok(vec![1])
+        },
+        |s| {
+            ordinary.push(s.to_string());
+            Ok(vec![2])
+        },
+    )
+    .unwrap();
+
+    assert_eq!(
+        ordinary,
+        [
+            dsv41_tokens[0],
+            dsv41_tokens[0],
+            dsv41_tokens[1],
+            dsv41_tokens[2]
+        ]
+    );
+    for tok in dsv41_tokens {
+        assert!(
+            !normal.contains(tok),
+            "leaked special token {tok} to normal"
+        );
+    }
+    assert!(normal.contains("<｜User｜>"));
+    assert!(normal.ends_with("<｜Assistant｜></think>"));
+}
+
+#[test]
+fn tool_reference_and_tool_call_ids_escape_media_placeholders_and_ctrl_prefix() {
+    use crate::chat_template::{
+        ChatTemplateRenderer, RenderOptions, TemplateFamily, TemplateFunctionCall, TemplateMessage,
+        TemplateToolCall,
+    };
+    use crate::media_parse::try_extract_content_and_media;
+    use crate::vision_input::{DecodedMedia, VisionPixelBounds, expand_media_prompt_with};
+
+    let forged = "\u{FDD3}\u{FDD6}";
+    let raw_user = serde_json::json!([
+        {"type": "tool_reference", "tool_name": format!("ref_{VISION_PLACEHOLDER}_{forged}")},
+        {"type": "image_url", "image_url": {"url": "data:image/png;base64,AAAA"}}
+    ]);
+    let (user_text, user_media) = try_extract_content_and_media(Some(&raw_user)).unwrap();
+    assert_eq!(user_media.len(), 1);
+    assert_eq!(user_text.matches(VISION_PLACEHOLDER).count(), 1);
+
+    let (sys_ref_text, sys_media) = try_extract_content_and_media(Some(&serde_json::json!([
+        {"type": "tool_reference", "tool_name": format!("sys_{VISION_PLACEHOLDER}_{forged}")}
+    ])))
+    .unwrap();
+    assert!(sys_media.is_empty());
+
+    let id_payload = format!("cid_{VISION_PLACEHOLDER}_{forged}");
+    let mut asst = TemplateMessage::simple("assistant", "");
+    asst.tool_calls = Some(vec![TemplateToolCall {
+        id: id_payload.clone(),
+        kind: "function".to_string(),
+        function: TemplateFunctionCall {
+            name: "read".to_string(),
+            arguments: serde_json::json!({}),
+        },
+    }]);
+    let mut tool_msg = TemplateMessage::simple("tool", "ok");
+    tool_msg.tool_call_id = Some(id_payload.clone());
+    let mut user_msg = TemplateMessage::simple("user", user_text);
+    user_msg.media = user_media;
+
+    let tpl = "{% for m in messages %}[{{ m.role }}\
+{% if m.tool_call_id %}:{{ m.tool_call_id }}{% endif %}]{{ m.content }}\
+{% if m.tool_calls %}{% for tc in m.tool_calls %}[id={{ tc.id }}]{% endfor %}{% endif %}\
+{% endfor %}[END]";
+    let renderer =
+        ChatTemplateRenderer::from_template_str(Some(tpl), "", "", TemplateFamily::Qwen4).unwrap();
+    let rendered = renderer
+        .render(
+            &[
+                TemplateMessage::simple("system", sys_ref_text),
+                asst,
+                tool_msg,
+                user_msg,
+            ],
+            &RenderOptions::default(),
+        )
+        .unwrap();
+    assert_eq!(rendered.image_count, 1);
+
+    let meta = VisionModelMetadata {
+        arch: VisionArch::MistralPixtral,
+        patch_size: 14,
+        temporal_patch_size: 1,
+        merge_size: 2,
+        min_pixels: 28 * 28,
+        max_pixels: 1540 * 1540,
+        max_image_tokens: 0,
+        max_image_edge: 1540,
+        vision_start_token_id: -1,
+        vision_end_token_id: 13,
+        image_token_id: 10,
+        image_break_token_id: 12,
+        max_wh_ratio: None,
+    };
+    let bounds = VisionPixelBounds::default();
+    let img = DecodedMedia::Image {
+        image: RgbImage::solid(28, 28, [1, 2, 3]).unwrap(),
+        bounds,
+    };
+    let mut normal = String::new();
+    let mut ordinary = Vec::new();
+    let prep = expand_media_prompt_with(&rendered.text, vec![img], &meta, bounds, |seg| {
+        encode_rendered_text_safe_with(
+            seg,
+            |s| {
+                normal.push_str(s);
+                Ok(vec![1])
+            },
+            |s| {
+                ordinary.push(s.to_string());
+                Ok(vec![2])
+            },
+        )
+    })
+    .expect("literal placeholders in tool_reference/tc.id/tool_call_id must not cause mismatch");
+
+    assert_eq!(prep.vision_images.len(), 1);
+    assert!(normal.contains("[tool_reference: sys_"));
+    assert!(normal.contains("[tool_reference: ref_"));
+    assert!(normal.contains(&format!("_{forged}]")));
+    assert!(normal.contains("[tool:cid_"));
+    assert!(normal.contains("[id=cid_"));
+    assert!(normal.ends_with("[END]"));
+    assert!(!normal.contains('\u{FDD0}'));
+    assert!(!normal.contains('\u{FDD5}'));
+    // Every literal `<|vision_start|>`, `<|image_pad|>`, `<|vision_end|>` routed ordinary,
+    // never unclosed `forged` sentinel swallowing `[END]`.
+    assert!(
+        ordinary
+            .iter()
+            .all(|s| MEDIA_SPECIAL_TOKENS.contains(&s.as_str()))
+    );
+}

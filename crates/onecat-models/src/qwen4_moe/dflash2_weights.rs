@@ -5,7 +5,6 @@
 use std::sync::Arc;
 
 use anyhow::Result;
-use onecat_ops::attention as ops_attn;
 use onecat_ops::mem as ops_mem;
 use onecat_ops::spec as ops_spec;
 use onecat_ops::{DeviceMutPtr, DevicePtr, Event, OnecatStream, PinnedBuf, Session};
@@ -14,6 +13,7 @@ use onecat_weights::WeightArena;
 use tracing::info;
 
 use crate::LinearWeight;
+use crate::blocks::dflash2::DFlash2Rope;
 use crate::blocks::{
     BucketedGraphRunner, DEFAULT_SELECTOR_TOP_K, GraphBucketPolicy, SpecCandidateSelector,
 };
@@ -186,22 +186,15 @@ pub(super) fn init_dflash2_fixed(
         });
     }
 
-    let df_cos_sin = sess.alloc_buffer(max_pos * (df_head_dim as usize) * 4)?;
-    ops_attn::rope_init_fp64_cache(
-        DeviceMutPtr::from_buf(&df_cos_sin),
-        max_pos as i32,
-        df_head_dim,
-        df_rope_theta,
-        1.0,
-        stream,
-    )?;
-
     let df_kv_codec = super::buffers::effective_df_kv_codec(kv_codec);
     let k1 = df_steps + 1;
     let max_df_toks = df_max_batch * k1;
     // Split-K counters of the draft attention: one per query head of the largest batch.
     let attn_split_counter_slots = i32::try_from(df_max_batch)? * df_local_q;
     let ctx_chunk_cap = max_step_tokens.min(1024).max(max_df_toks).max(1);
+    // The prefill lane may take parts of up to `max_step_tokens`.
+    let step_rows = ctx_chunk_cap.max(max_step_tokens);
+    let rope = DFlash2Rope::init(sess, max_pos, step_rows, df_head_dim, df_rope_theta, stream)?;
     let mut d_aux_taps = Vec::with_capacity(target_layer_ids.len());
     for _ in 0..target_layer_ids.len() {
         d_aux_taps.push(sess.alloc_buffer(max_step_tokens * (df_hidden as usize) * 2)?);
@@ -300,6 +293,7 @@ pub(super) fn init_dflash2_fixed(
         0
     })?;
 
+    let d_rope_rows = rope.alloc_step_rows(sess, ctx_chunk_cap)?;
     let shared = Arc::new(Qwen4DFlash2Shared {
         kv_blocks: 0,
         kv_codec_kind: df_kv_codec,
@@ -323,7 +317,7 @@ pub(super) fn init_dflash2_fixed(
         hidden_norm: DevicePtr::from_raw(hidden_norm),
         final_norm: DevicePtr::from_raw(df_final_norm),
         layers: df_layers,
-        cos_sin_cache: df_cos_sin,
+        rope,
         k_caches: Vec::new(),
         v_caches: Vec::new(),
         m8_all_ctx_kv,
@@ -397,6 +391,7 @@ pub(super) fn init_dflash2_fixed(
         d_draft_q: sess.alloc_buffer(max_df_toks * df_q_dim * 2)?,
         d_draft_k: sess.alloc_buffer(ctx_chunk_cap * df_kv_dim * 2)?,
         d_draft_v: sess.alloc_buffer(ctx_chunk_cap * df_kv_dim * 2)?,
+        d_rope_rows,
         d_draft_attn_out: sess.alloc_buffer(max_df_toks * df_q_dim * 2)?,
         d_draft_gate_up: sess.alloc_buffer(max_df_toks * 2 * (df_inter_local as usize) * 2)?,
         d_draft_mlp_mid: sess.alloc_buffer(max_df_toks * (df_inter_local as usize) * 2)?,

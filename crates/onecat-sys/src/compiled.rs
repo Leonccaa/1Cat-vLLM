@@ -45,6 +45,7 @@ pub struct CompiledBackendInfo {
     pub vision_ready: bool,
     pub kv_page_tokens: u32,
     pub max_prefill_tokens_per_dp: u32,
+    pub l2_host_kv_bytes: u64,
     pub decode_buckets: Vec<u32>,
 }
 
@@ -170,6 +171,7 @@ impl CompiledRunner {
             vision_ready: raw_info.vision_ready != 0,
             kv_page_tokens: raw_info.kv_page_tokens,
             max_prefill_tokens_per_dp: raw_info.reserved[0] as u32,
+            l2_host_kv_bytes: raw_info.reserved[2],
             decode_buckets: raw_info.decode_buckets[..nb].to_vec(),
         };
         Ok(Self { raw, info })

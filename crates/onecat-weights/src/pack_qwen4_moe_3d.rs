@@ -3,6 +3,7 @@
 // 1Cat-vLLM 2.0.0 — 3D-packed & Dense MoE / MLP preparation helpers for Qwen3.5/3.6-MoE & Qwen4.
 
 use anyhow::{Result, bail};
+use onecat_plan::QWEN4_EXPERT_SCALES;
 
 use crate::pack_ops::{dequant_fp8_block_to_fp16, infer_fp8_block_size};
 use crate::pack_qwen4::pack_qwen4_moe::{
@@ -515,6 +516,7 @@ pub(crate) fn prepare_packed3d_nvfp4(
     Ok(PreparedMoePayload::Nvfp4 {
         canon_prefix: canon_mlp_prefix.to_string(),
         dims,
+        scales: QWEN4_EXPERT_SCALES,
         chunks: vec![Nvfp4MoeChunk {
             w13_c,
             w13_s,

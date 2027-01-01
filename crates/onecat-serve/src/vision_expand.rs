@@ -51,6 +51,9 @@ pub(crate) const MEDIA_SPECIAL_TOKENS: &[&str] = &[
     "[IMG]",
     "[IMG_BREAK]",
     "[IMG_END]",
+    "<\u{ff5c}deepseek_image\u{ff5c}>",
+    "<\u{ff5c}rl_image_pad\u{ff5c}>",
+    "<\u{ff5c}rl_image_start\u{ff5c}>",
 ];
 
 fn encode_normal_without_media_specials<FN, FO>(
@@ -234,6 +237,11 @@ pub(crate) fn escape_template_messages_for_media(
             {
                 *name = escaped;
             }
+            if let Some(ref mut tcid) = m.tool_call_id
+                && let Cow::Owned(escaped) = escape_literal_media_placeholders(tcid)
+            {
+                *tcid = escaped;
+            }
             if let Some(ref mut rc) = m.reasoning_content
                 && let Cow::Owned(escaped) = escape_literal_media_placeholders(rc)
             {
@@ -241,6 +249,9 @@ pub(crate) fn escape_template_messages_for_media(
             }
             if let Some(ref mut calls) = m.tool_calls {
                 for tc in calls {
+                    if let Cow::Owned(escaped) = escape_literal_media_placeholders(&tc.id) {
+                        tc.id = escaped;
+                    }
                     if let Cow::Owned(escaped) =
                         escape_literal_media_placeholders(&tc.function.name)
                     {

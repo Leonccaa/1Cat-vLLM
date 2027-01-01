@@ -56,16 +56,14 @@ pub(super) fn resolve_live_kv_and_swa_budget(
     env_prefix_slots: Option<usize>,
 ) -> Result<MuseGlimmerLiveBudget> {
     let paged_layers = total_layers - if ring_on { num_swa_layers } else { 0 };
-    let main_data =
-        (block_size * local_kv_heads * head_dim * plan.kv_codec.bytes_per_elem_x2()) / 2;
-    let main_scale = if plan.kv_codec.has_scales() {
-        block_size * local_kv_heads * std::mem::size_of::<f32>()
-    } else {
-        0
-    };
-    let main_per_blk = (paged_layers * 2 * (main_data + main_scale)).max(1);
+    let aux_codec = plan.kv_codec.aux_swa_codec();
+    let main_per_blk = (paged_layers
+        * plan
+            .kv_codec
+            .bytes_per_block(block_size, local_kv_heads, head_dim))
+    .max(1);
     let df_per_blk = match df_meta {
-        Some(dm) if !df_ring => dm.kv_bytes_per_block(tp, block_size, plan.kv_codec),
+        Some(dm) if !df_ring => dm.kv_bytes_per_block(tp, block_size, aux_codec),
         _ => 0,
     };
     let per_blk = main_per_blk + df_per_blk;
@@ -90,7 +88,7 @@ pub(super) fn resolve_live_kv_and_swa_budget(
     let ring_total = active_layout.map_or(0, |l| (l.num_active_rings + 1) * l.ring_blocks + 1);
     let active_swa_bytes = active_layout.map_or(0, |l| l.total_swa_fixed_bytes);
     let active_df_ring_bytes = match df_meta {
-        Some(dm) if df_ring => draft_ring::bytes(dm, tp, block_size, plan.kv_codec, ring_total),
+        Some(dm) if df_ring => draft_ring::bytes(dm, tp, block_size, aux_codec, ring_total),
         _ => 0,
     };
     let max_bt_est = max_pos.div_ceil(block_size).max(1);
@@ -120,12 +118,12 @@ pub(super) fn resolve_live_kv_and_swa_budget(
                 block_size,
                 local_kv_heads,
                 head_dim,
-                plan.kv_codec,
+                aux_codec,
             );
             let swa_slot_bytes = num_swa_layers * base_l.tail_blocks * aux_bpb;
             let df_slot_bytes = match df_meta {
                 Some(dm) if df_ring => {
-                    draft_ring::bytes(dm, tp, block_size, plan.kv_codec, base_l.tail_blocks)
+                    draft_ring::bytes(dm, tp, block_size, aux_codec, base_l.tail_blocks)
                 }
                 _ => 0,
             };
@@ -172,7 +170,7 @@ pub(super) fn resolve_live_kv_and_swa_budget(
             let tail_blocks = slots * final_l.tail_blocks + 1;
             let total_df_ring = match df_meta {
                 Some(dm) if df_ring => {
-                    draft_ring::bytes(dm, tp, block_size, plan.kv_codec, ring_total + tail_blocks)
+                    draft_ring::bytes(dm, tp, block_size, aux_codec, ring_total + tail_blocks)
                 }
                 _ => 0,
             };

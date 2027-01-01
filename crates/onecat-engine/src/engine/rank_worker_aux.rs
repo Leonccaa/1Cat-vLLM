@@ -21,7 +21,7 @@ use super::super::rank_worker_init::{
 };
 use super::super::sampler::SpecVerdict;
 use super::super::submit::build_ngram_seed_step;
-use super::super::types::{MtpRoundDispatch, StepDispatch};
+use super::super::types::{MtpRoundDispatch, StepDispatch, WorkerResult};
 
 /// Runs a potentially driver-synchronizing operation (e.g. `cudaMalloc`, `cudaFree`,
 /// `cudaMallocHost`, `cudaFreeHost`) in TP lockstep so no rank takes `libcuda`'s process-global
@@ -438,14 +438,31 @@ pub(super) fn prepare_step_lockstep(
 }
 
 /// An embedding pass uses state slots and the staging buffer of the copies to the host.
-pub(super) fn settle_before_embed(st: &mut ActiveRankState, stream: OnecatStream) -> Result<()> {
+pub(super) fn execute_rank_embed_chunk(
+    ctx: &RankCtx,
+    st: &mut ActiveRankState,
+    step: &StepInput,
+    hicache_evict_ops: &[HiCacheEvictOp],
+    tiered: Option<(Vec<(i32, u64)>, bool)>,
+    stream: OnecatStream,
+) -> Result<WorkerResult> {
     if st.overlap.in_flight_slot.is_some() {
         st.overlap.drain_streams(stream)?;
     }
     if let Some(ref mut slab) = st.state_slab {
         slab.finish_ahead()?;
     }
-    Ok(())
+    execute_state_slab_to_hicache_handoff_lockstep(ctx, st, hicache_evict_ops)?;
+    if let Some((dirty, overflow)) = tiered {
+        sync_tiered_kv_lockstep(ctx, st, &dirty, overflow, stream)?;
+    }
+    execute_hicache_evicts_lockstep(ctx, st, hicache_evict_ops, stream)?;
+    prepare_step_lockstep(ctx, st, step, stream)?;
+    let hidden = st
+        .runner
+        .embed_step(&ctx.sess, ctx.comm.as_ref(), step, stream)?;
+    onecat_ops::stream_sync(stream)?;
+    Ok(WorkerResult::EmbedHidden(hidden))
 }
 
 pub(super) fn drain_before_lane(

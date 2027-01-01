@@ -6,6 +6,7 @@
 use std::path::Path;
 
 use anyhow::{Result, bail};
+use onecat_plan::QWEN4_EXPERT_SCALES;
 use serde_json::Value;
 
 use crate::pack_ops::deinterleave_q_and_gate;
@@ -416,6 +417,7 @@ pub(crate) fn emit_mtp_sharded(
             src.moe_inter,
             tp,
             threads,
+            QWEN4_EXPERT_SCALES,
         )?;
         write_ranks_parallel(writers, |r, w| {
             write_moe_payload_for_rank(w, &mlp_payload, r)

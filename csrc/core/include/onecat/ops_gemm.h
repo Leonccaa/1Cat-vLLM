@@ -82,13 +82,14 @@ OnecatStatus onecat_gemm_nvfp4_cached(OnecatSession sess,
 
 // Head-batched GEMM: out[t, h, :n] = x[t, h, :k] @ w[h] for every token t and
 // head h, with w[h] a row-major [k, n] matrix (FP32 accumulation). In the sm_70
-// and sm_75 libraries a few rows (2 to 8 on Volta, 2 to 16 on Turing) of a
+// and sm_75 libraries a few rows (up to 8 on Volta, up to 16 on Turing) of a
 // product in the range of the tensor-core kernel
 // (csrc/core/kernels/gemm/fp16_head_batched.cuh), with 16-byte aligned x
-// and w, run on that kernel, which reads every weight once for all rows;
-// every other call, and every call in the sm_80 and sm_86 libraries, runs on
-// cuBLAS. Both accumulate in FP32 and round once to FP16; they differ in the
-// order of the sum over k.
+// and w, run on that kernel, which reads every weight once for all rows. There
+// a row has the same bytes whatever the number of rows of its call. Every other
+// call, and every call in the sm_80 and sm_86 libraries, runs on cuBLAS. Both
+// accumulate in FP32 and round once to FP16; they differ in the order of the
+// sum over k.
 typedef struct OnecatGemmFp16HeadBatchedDesc {
   const void* x;  // [M, H, K] FP16
   const void* w;  // [H, K, N] FP16
@@ -337,7 +338,8 @@ typedef struct OnecatGemmFp16StackDesc {
 OnecatStatus onecat_gemm_fp16_stack(const OnecatGemmFp16StackDesc* desc,
                                     OnecatStream stream);
 
-// Exact FP16 decode GEMM (1 <= m <= 32) over row-major weights, as prefill reads them: no packed copy.
+// Exact FP16 GEMM for the few rows (1 <= m <= 256) of a decode step or of a pass that checks drafts, over
+// row-major weights as prefill reads them: no packed copy. The order of the sums over K depends on m.
 typedef struct OnecatGemmFp16RowsDesc {
   const void* a;           // [m, k] (or [m, k0] with weight1)
   const void* a1;          // Optional 2nd input: of weight1, else of the rows from split_a on
@@ -354,7 +356,8 @@ typedef struct OnecatGemmFp16RowsDesc {
   int32_t a_row_stride;    // FP16 elements between rows of a (0 = contiguous)
   int32_t a1_row_stride;
   int32_t out_fp32;        // Bit i: output i is FP32
-  int32_t shape;           // -1: the fastest one; benchmarks: bit 0 warps interleaved, bit 1 eight warps instead of four
+  int32_t shape;           // -1: the fastest one; benchmarks: bit 0 warps interleaved, bit 1 eight warps instead of four;
+                           // above 16 rows tiles of tokens * 10000 + pairs of row groups * 100 + warps a pair
   float clamp_limit;       // >0: Clamped-ReLU^2; <0: ReLU^2; 0: linear
 } OnecatGemmFp16RowsDesc;
 

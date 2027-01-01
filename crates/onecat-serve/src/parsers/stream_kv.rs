@@ -222,10 +222,10 @@ pub(crate) fn coalesce_tool_deltas(items: Vec<ToolDelta>) -> Vec<ToolDelta> {
                 }),
                 ToolDelta::ArgsDelta {
                     index: ni,
-                    delta: nd,
+                    delta: next_delta,
                 },
             ) if *pi == ni => {
-                pd.push_str(&nd);
+                pd.push_str(&next_delta);
             }
             (_, other) => merged.push(other),
         }
@@ -255,6 +255,10 @@ pub(crate) struct StreamingKvCallEmitter {
 }
 
 impl StreamingKvCallEmitter {
+    pub(crate) fn tool_name(&self) -> &str {
+        &self.tool_name
+    }
+
     /// Starts an XML/KV call (GLM, ATEM, Qwen XML).
     pub(crate) fn begin_xml(
         tool_name: String,
@@ -323,7 +327,8 @@ impl StreamingKvCallEmitter {
             idx.param_hint(&self.tool_name, &key)
         });
         let hint = match (schema_hint, explicit_string) {
-            (ParamTypeHint::Any, Some(true)) => ParamTypeHint::String,
+            (ParamTypeHint::Any, Some(true))
+            | (ParamTypeHint::FlexibleString { .. }, Some(true)) => ParamTypeHint::String,
             (ParamTypeHint::Any, Some(false)) => ParamTypeHint::Json(JSON_TYPE_ANY_NON_STR),
             (other, _) => other,
         };

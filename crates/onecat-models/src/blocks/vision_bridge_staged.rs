@@ -23,6 +23,13 @@ pub(super) fn keeps_scratch(held: usize, free: u64) -> bool {
     held <= IDLE_VISION_BYTES || free >= VISION_KEEP_FREE_BYTES
 }
 
+/// Whether `held` bytes of encoder scratch should be retired on a text prefill given `free` bytes
+/// of free VRAM. Evaluated fresh (never monotonically latched) so later VRAM tightening reclaims.
+#[inline]
+pub(super) fn should_retire_scratch(held: usize, free: u64) -> bool {
+    held > IDLE_VISION_BYTES && !keeps_scratch(held, free)
+}
+
 /// Largest batch the encoder gets for a step's new pictures: they run together up to
 /// `MAX_VIT_SUBBATCH_MERGED_TOKENS`, and a picture is never cut.
 #[derive(Debug, Default)]

@@ -92,6 +92,7 @@ impl DpLockstepScheduler {
         tokenizer: &T,
         is_prefill: bool,
     ) {
+        self.confirm_kv_transfers_succeeded();
         let now = Instant::now();
         if outcome.device_step_ms.is_finite() && outcome.device_step_ms >= 0.0 {
             self.last_device_step_ms = outcome.device_step_ms;
@@ -160,6 +161,7 @@ impl DpLockstepScheduler {
             let done = apply_seq_tokens(
                 seq,
                 &out.tokens[..n_acc],
+                &out.logprobs[..n_acc],
                 &self.cfg.eos_token_ids,
                 self.cfg.max_context,
                 tokenizer,
@@ -213,12 +215,14 @@ impl DpLockstepScheduler {
 pub(super) fn apply_seq_tokens<T: TokenizerDecode>(
     seq: &mut DpActiveSeq,
     tokens: &[i32],
+    logprobs: &[f32],
     eos_token_ids: &[i32],
     max_context: usize,
     tokenizer: &T,
     total_completion_tokens: &mut u64,
 ) -> bool {
-    for &tok in tokens {
+    let want_lp = seq.req.sampling.logprobs || seq.req.sampling.top_logprobs > 0;
+    for (idx, &tok) in tokens.iter().enumerate() {
         seq.generated_tokens.push(tok);
         seq.all_tokens.push(tok);
         // `all_tokens.last()` is the latest sampled (unfed) golden token; positions
@@ -238,13 +242,23 @@ pub(super) fn apply_seq_tokens<T: TokenizerDecode>(
             None
         };
 
+        let logprob_info = if want_lp {
+            let lp = logprobs.get(idx).copied().unwrap_or(0.0);
+            lp.is_finite().then(|| crate::request::TokenLogprobInfo {
+                logprob: lp,
+                top_logprobs: Vec::new(),
+            })
+        } else {
+            None
+        };
+
         let item = DeferredToken {
             seq_id: seq.req.id,
             token_id: tok,
             is_eos,
             finish_reason,
             completion_tokens: seq.generated_tokens.len(),
-            logprob_info: None,
+            logprob_info,
         };
         if emit_deferred_token(&mut seq.detok, &item, tokenizer) {
             return true;

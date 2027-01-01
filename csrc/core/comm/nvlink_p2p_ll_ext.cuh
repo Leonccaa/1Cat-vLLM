@@ -279,7 +279,8 @@ __global__ __launch_bounds__(256, 1) void p2p_ll_topk_merge_tp4_kernel(
   const int32_t tid = static_cast<int32_t>(threadIdx.x);
   const int32_t warp = tid >> 5;
   const int32_t lane = tid & 31;
-  const uint32_t tag = ll_ld_vol_u32(a.seq_ptr) + 1u;
+  uint32_t tag = ll_ld_vol_u32(a.seq_ptr) + 1u;
+  if (tag == 0u) tag = 4u;
   const uint32_t slot = tag & 3u;
   const size_t slot_off = static_cast<size_t>(slot) * kTop1SlotStrideU4;
   const int32_t rk = a.rank & 3;
