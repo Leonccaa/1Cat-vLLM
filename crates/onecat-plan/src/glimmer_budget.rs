@@ -64,13 +64,7 @@ pub(crate) fn family_aux_headroom_bytes(
             } else {
                 0
             };
-            let target_rope = (ctx_tokens.max(4096) as u64)
-                .saturating_mul(model_cfg.head_dim as u64)
-                .saturating_mul(4);
-            qpn_lm
-                .saturating_add(vision_extra)
-                .saturating_add(df_extra)
-                .saturating_add(target_rope)
+            qpn_lm.saturating_add(vision_extra).saturating_add(df_extra)
         }
         _ => {
             let rdim = model_cfg.rotary_dim.max(64) as u64;
@@ -233,10 +227,9 @@ mod tests {
         );
     }
 
-    /// The drafter allocates no cos/sin table (it reads the target's or computes a step's rows),
-    /// so what drafting adds to the headroom does not grow with the context.
+    /// Target and drafter compute the cos/sin rows of a step, so nothing here grows with the context.
     #[test]
-    fn a_glimmer_drafter_reserves_no_rope_table_of_its_own() {
+    fn glimmer_reserves_no_rope_table() {
         let cfg = EngineConfig::default();
         let model = ModelConfig::from_json_value(&serde_json::json!({
             "architectures": ["MuseGlimmerForConditionalGeneration"],
@@ -244,11 +237,10 @@ mod tests {
             "text_config": {"hidden_size": 5120, "num_hidden_layers": 52, "head_dim": 128}
         }))
         .unwrap();
-        let drafting = |ctx: usize| {
-            family_aux_headroom_bytes(&model, &cfg, None, 7, 4096, ctx)
-                - family_aux_headroom_bytes(&model, &cfg, None, 0, 4096, ctx)
-        };
-        assert!(drafting(65_536) > 0);
-        assert_eq!(drafting(1_048_576), drafting(65_536));
+        for steps in [0, 7] {
+            let aux = |ctx: usize| family_aux_headroom_bytes(&model, &cfg, None, steps, 4096, ctx);
+            assert!(aux(65_536) > 0);
+            assert_eq!(aux(1_048_576), aux(65_536));
+        }
     }
 }

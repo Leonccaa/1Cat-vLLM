@@ -4,14 +4,13 @@
 //
 // Zero unsafe. Zero production `.unwrap()/.expect()`.
 
-use std::sync::Arc;
-
 use anyhow::Result;
 use onecat_ops::{DeviceBuffer, DevicePtr, OnecatStream, Session};
 use onecat_weights::{MuseGlimmerPackMeta, WeightArena};
 
 use crate::LinearWeight;
 use crate::blocks::PagedKvArena;
+use crate::blocks::dflash2::DFlash2Rope;
 
 /// Returns concurrency-aware Track B (`--spec-dynamic`) speculative draft widths (sorted
 /// descending) for a given decode batch bucket:
@@ -61,7 +60,7 @@ pub(super) struct MuseGlimmerLayerWeights {
     pub(super) in_swa_ring: bool,
 }
 
-/// Immutable rank-owned weights, RoPE table, constant unit vectors, and paged KV arena.
+/// Immutable rank-owned weights, source of the RoPE rows, constant unit vectors, and paged KV arena.
 pub(super) struct MuseGlimmerShared {
     pub(super) _arena: WeightArena,
     pub(super) rank: usize,
@@ -77,7 +76,7 @@ pub(super) struct MuseGlimmerShared {
     pub(super) embed_tokens: DevicePtr,
     pub(super) final_norm: DevicePtr,
     pub(super) layers: Vec<MuseGlimmerLayerWeights>,
-    pub(super) cos_sin_cache: Arc<DeviceBuffer>,
+    pub(super) rope: DFlash2Rope,
     pub(super) d_ones_h: DeviceBuffer,
     pub(super) d_ones_d: DeviceBuffer,
     pub(super) kv_arena: PagedKvArena,
@@ -89,7 +88,11 @@ pub(super) struct MuseGlimmerShared {
 #[derive(Clone, Copy)]
 pub(super) struct StepPtrs {
     pub(super) token_ids: DevicePtr,
+    /// The positions of the tokens. `forward_backbone` gives its layers the numbers of their rows in
+    /// `cos_sin_rows` instead.
     pub(super) positions: DevicePtr,
+    /// Null until `forward_backbone` has computed them.
+    pub(super) cos_sin_rows: DevicePtr,
     pub(super) slot_mapping: DevicePtr,
     pub(super) block_table: DevicePtr,
     pub(super) seq_lens: DevicePtr,
@@ -116,12 +119,15 @@ pub(super) struct MuseGlimmerScratch {
     pub(super) d_ones_f32: DeviceBuffer,
     pub(super) d_lm_scaled: DeviceBuffer,
     pub(super) d_workspace: DeviceBuffer,
+    /// Cos/sin rows of the positions of a pass.
+    pub(super) d_rope_rows: DeviceBuffer,
 }
 
 impl MuseGlimmerScratch {
     #[allow(clippy::too_many_arguments)]
     pub(super) fn alloc(
         sess: &Session,
+        rope: &DFlash2Rope,
         max_step_tokens: usize,
         max_logit_rows: usize,
         hidden_size: i32,
@@ -155,6 +161,7 @@ impl MuseGlimmerScratch {
             d_ones_f32,
             d_lm_scaled: sess.alloc_buffer(max_logit_rows.max(1) * h * 2)?,
             d_workspace: sess.alloc_buffer(workspace_bytes.max(64 * 1024 * 1024))?,
+            d_rope_rows: rope.alloc_step_rows(sess, t)?,
         })
     }
 }

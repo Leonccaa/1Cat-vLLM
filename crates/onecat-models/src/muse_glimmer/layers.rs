@@ -90,6 +90,15 @@ pub(super) fn forward_backbone(
     if pacer.before_layer(0)? {
         return Ok(false);
     }
+    // The cos/sin rows of this pass, once for all layers.
+    let rope = sh
+        .rope
+        .fill_step(ptrs.positions, num_tokens, &sc.d_rope_rows, stream)?;
+    let ptrs = &StepPtrs {
+        positions: rope.positions,
+        cos_sin_rows: rope.cos_sin_cache,
+        ..*ptrs
+    };
 
     // 1. Raw embedding lookup -> weightless RMSNorm (`embed_norm`) -> layer 0 `input_layernorm`.
     ops_tensor::embedding_lookup_fp16(

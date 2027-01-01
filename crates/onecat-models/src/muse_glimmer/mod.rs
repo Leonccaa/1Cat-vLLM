@@ -18,7 +18,6 @@ use std::fs;
 use std::sync::Arc;
 
 use anyhow::{Result, bail};
-use onecat_ops::attention as ops_attention;
 use onecat_ops::mem as ops_mem;
 use onecat_ops::spec as ops_spec;
 use onecat_ops::{Comm, DeviceMutPtr, DevicePtr, OnecatStream, Session};
@@ -31,8 +30,8 @@ use tracing::info;
 
 use crate::LinearWeight;
 use crate::blocks::dflash2::{
-    DFlash2DraftHeadMode, DFlash2DraftRing, DFlash2HostConfig, DFlash2Meta, RopeTableKey,
-    SharedDFlash2Engine, SharedDFlash2Rope, detect_dflash2_meta, spec_batch_cap,
+    DFlash2DraftHeadMode, DFlash2DraftRing, DFlash2HostConfig, DFlash2Meta, DFlash2Rope,
+    SharedDFlash2Engine, detect_dflash2_meta, spec_batch_cap,
 };
 use crate::blocks::lora::LoraPool;
 use crate::blocks::{
@@ -218,8 +217,21 @@ impl MuseGlimmerRank {
             lm_head.init_qpn8_qpn4_heads(sess, true, stream)?;
         }
 
+        let max_pos = plan
+            .max_context
+            .max(4096)
+            .min(model_cfg.max_position_embeddings.max(4096));
+        let rope = DFlash2Rope::init(
+            sess,
+            max_pos,
+            max_step_tokens,
+            head_dim,
+            meta.rope_theta,
+            stream,
+        )?;
         let scratch = MuseGlimmerScratch::alloc(
             sess,
+            &rope,
             max_step_tokens,
             max_logit_rows,
             hidden_size,
@@ -235,20 +247,6 @@ impl MuseGlimmerRank {
         d_ones_h.copy_from_host_slice(&vec![FP16_ONE_BITS; hidden_size as usize], stream)?;
         let d_ones_d = sess.alloc_buffer((head_dim as usize) * 2)?;
         d_ones_d.copy_from_host_slice(&vec![FP16_ONE_BITS; head_dim as usize], stream)?;
-
-        let max_pos = plan
-            .max_context
-            .max(4096)
-            .min(model_cfg.max_position_embeddings.max(4096));
-        let cos_sin_cache = Arc::new(sess.alloc_buffer(max_pos * (head_dim as usize) * 4)?);
-        ops_attention::rope_init_fp64_cache(
-            DeviceMutPtr::from_buf(&cos_sin_cache),
-            max_pos as i32,
-            head_dim,
-            meta.rope_theta,
-            1.0,
-            stream,
-        )?;
 
         // Sliding layers keep only a modulo ring of their last window (+ one prefill chunk) per
         // running sequence, plus prefix-cache snapshots of that tail; the global layers keep
@@ -290,7 +288,7 @@ impl MuseGlimmerRank {
             None => (None, 0, 0),
         };
         let mut dflash2 = if let Some(ref dm) = df_meta {
-            Some(SharedDFlash2Engine::init_without_kv_with_rope(
+            Some(SharedDFlash2Engine::init_without_kv(
                 sess,
                 &arena,
                 dm,
@@ -320,16 +318,6 @@ impl MuseGlimmerRank {
                     draft_head_mode: DFlash2DraftHeadMode::QpnOrCertify,
                 },
                 stream,
-                Some(SharedDFlash2Rope {
-                    buffer: Arc::clone(&cos_sin_cache),
-                    key: RopeTableKey::new(
-                        sess.device_id(),
-                        max_pos,
-                        head_dim,
-                        meta.rope_theta,
-                        1.0,
-                    ),
-                }),
             )?)
         } else {
             None
@@ -518,7 +506,7 @@ impl MuseGlimmerRank {
             embed_tokens: DevicePtr::from_raw(embed_raw),
             final_norm: DevicePtr::from_raw(norm_raw),
             layers,
-            cos_sin_cache,
+            rope,
             d_ones_h,
             d_ones_d,
             kv_arena,
@@ -644,6 +632,7 @@ impl MuseGlimmerRank {
         let ptrs = StepPtrs {
             token_ids: DevicePtr::from_buf(&self.step_io.d_token_ids),
             positions: DevicePtr::from_buf(&self.step_io.d_positions),
+            cos_sin_rows: DevicePtr::null(),
             slot_mapping: DevicePtr::from_buf(&self.step_io.d_slot_mapping),
             block_table: DevicePtr::from_buf(&self.step_io.d_block_table),
             seq_lens: DevicePtr::from_buf(&self.step_io.d_seq_lens),

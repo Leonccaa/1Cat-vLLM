@@ -96,6 +96,7 @@ impl MuseGlimmerRank {
             } else {
                 df.ver_slot_ptr(1)
             },
+            cos_sin_rows: DevicePtr::null(),
             slot_mapping: df.ver_slot_ptr(2),
             block_table: d_bt,
             seq_lens: df.ver_slot_ptr(3),
