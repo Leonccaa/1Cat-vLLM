@@ -7,7 +7,8 @@
 //   - 3D packed experts (`experts.gate_up_proj` + `experts.down_proj`: BF16 / FP16 / FP8 / NVFP4)
 //   - Optional dense MLP fallback layer (when a layer has no routed experts)
 
-use anyhow::{Result, bail};
+use anyhow::{Context, Result, bail};
+use onecat_plan::Nvfp4Scales;
 
 use crate::pack_ops::rescale_fp8_e4m3_inplace;
 use crate::pack_qwen4::pack_qwen4_moe_3d::{
@@ -17,6 +18,7 @@ use crate::pack_qwen4::pack_qwen4_moe_3d::{
 pub(crate) use crate::pack_qwen4::pack_qwen4_moe_write::write_moe_payload_for_rank;
 use crate::pack_qwen4_aux::{append_col_split_tp, row_slice_bytes};
 use crate::pack_wna16::{PreparedWna16, concat_wna16};
+use crate::scale_planes::encode_scale_planes;
 use crate::st_reader::RawSafetensorsStore;
 use crate::stream_writer::bytes_to_f32_raw;
 
@@ -165,6 +167,8 @@ pub(crate) enum PreparedMoePayload {
     Nvfp4 {
         canon_prefix: String,
         dims: Nvfp4MoeDims,
+        /// Format the chunks' `w13_s` / `w2_s` are in.
+        scales: Nvfp4Scales,
         chunks: Vec<Nvfp4MoeChunk>,
     },
     Wna16 {
@@ -300,6 +304,31 @@ fn prepare_fp8_chunk(
     })
 }
 
+/// `raw` (`[experts][rows][groups]` e4m3 scale bytes of experts `first_expert..`) in the format
+/// `scales`; a row the format cannot hold is an error naming the expert.
+fn scales_in_format(
+    scales: Nvfp4Scales,
+    raw: Vec<u8>,
+    first_expert: usize,
+    rows: usize,
+    groups: usize,
+) -> Result<Vec<u8>> {
+    match scales {
+        Nvfp4Scales::Fp8 => Ok(raw),
+        Nvfp4Scales::S6Planes => {
+            let experts = raw.len() / (rows * groups);
+            let mut planes = Vec::with_capacity(experts * scales.bytes_per_expert(rows, groups)?);
+            for (i, expert) in raw.chunks_exact(rows * groups).enumerate() {
+                planes.extend(
+                    encode_scale_planes(expert, 1, rows, groups)
+                        .with_context(|| format!("expert {}", first_expert + i))?,
+                );
+            }
+            Ok(planes)
+        }
+    }
+}
+
 fn prepare_nvfp4_chunk(
     store: &RawSafetensorsStore,
     base: &str,
@@ -307,6 +336,7 @@ fn prepare_nvfp4_chunk(
     e_end: usize,
     d: Nvfp4MoeDims,
     is_ct: bool,
+    scales: Nvfp4Scales,
 ) -> Result<Nvfp4MoeChunk> {
     let count = e_end - e_start;
     let h_half = d.hidden_size / 2;
@@ -409,12 +439,17 @@ fn prepare_nvfp4_chunk(
         w2_g.push(read_nvfp4_eff_scale(store, &dp, is_ct)?);
     }
 
+    let in_format = |raw: Vec<Vec<u8>>, rows: usize, groups: usize| {
+        raw.into_iter()
+            .map(|rank| scales_in_format(scales, rank, e_start, rows, groups))
+            .collect::<Result<Vec<_>>>()
+    };
     Ok(Nvfp4MoeChunk {
         w13_c,
-        w13_s,
+        w13_s: in_format(w13_s, 2 * d.inter_local, h_grp).context("w13 scales")?,
         w13_g,
         w2_c,
-        w2_s,
+        w2_s: in_format(w2_s, d.hidden_size, i_grp).context("w2 scales")?,
         w2_g,
     })
 }
@@ -491,6 +526,7 @@ pub(crate) fn prepare_moe_or_dense_mlp(
     moe_inter: usize,
     tp: usize,
     expert_threads: usize,
+    scales: Nvfp4Scales,
 ) -> Result<PreparedMoePayload> {
     let fmt = detect_moe_source_fmt(store, src_mlp_prefix);
     let base = format!("{src_mlp_prefix}.experts");
@@ -562,9 +598,13 @@ pub(crate) fn prepare_moe_or_dense_mlp(
                 moe_inter,
                 inter_local,
                 w13_c_nbytes: (num_experts * 2 * inter_local * (hidden_size / 2)) as u64,
-                w13_s_nbytes: (num_experts * 2 * inter_local * (hidden_size / 16)) as u64,
+                w13_s_nbytes: (num_experts
+                    * scales.bytes_per_expert(2 * inter_local, hidden_size / 16)?)
+                    as u64,
                 w2_c_nbytes: (num_experts * hidden_size * (inter_local / 2)) as u64,
-                w2_s_nbytes: (num_experts * hidden_size * (inter_local / 16)) as u64,
+                w2_s_nbytes: (num_experts
+                    * scales.bytes_per_expert(hidden_size, inter_local / 16)?)
+                    as u64,
             };
             let n_chunks = expert_threads.min(num_experts.max(1));
             let chunk_size = num_experts.div_ceil(n_chunks);
@@ -575,7 +615,7 @@ pub(crate) fn prepare_moe_or_dense_mlp(
                 while start < num_experts {
                     let end = (start + chunk_size).min(num_experts);
                     handles.push(s.spawn(move || {
-                        prepare_nvfp4_chunk(store, base_r, start, end, dims, is_ct)
+                        prepare_nvfp4_chunk(store, base_r, start, end, dims, is_ct, scales)
                     }));
                     start = end;
                 }
@@ -591,6 +631,7 @@ pub(crate) fn prepare_moe_or_dense_mlp(
             Ok(PreparedMoePayload::Nvfp4 {
                 canon_prefix: canon_mlp_prefix.to_string(),
                 dims,
+                scales,
                 chunks,
             })
         }
@@ -684,15 +725,22 @@ pub(crate) fn prepare_moe_or_dense_mlp(
             moe_inter,
             tp,
         ),
-        Qwen4MoeSourceFmt::Packed3dNvfp4 => prepare_packed3d_nvfp4(
-            store,
-            &base,
-            canon_mlp_prefix,
-            num_experts,
-            hidden_size,
-            moe_inter,
-            tp,
-        ),
+        Qwen4MoeSourceFmt::Packed3dNvfp4 => {
+            if scales != Nvfp4Scales::Fp8 {
+                bail!(
+                    "3D packed NVFP4 experts are written with FP8 scales only, asked for {scales:?}"
+                );
+            }
+            prepare_packed3d_nvfp4(
+                store,
+                &base,
+                canon_mlp_prefix,
+                num_experts,
+                hidden_size,
+                moe_inter,
+                tp,
+            )
+        }
         Qwen4MoeSourceFmt::DenseMlpOnly => {
             prepare_dense_mlp_only(store, src_mlp_prefix, canon_mlp_prefix, hidden_size, tp)
         }

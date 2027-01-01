@@ -4,8 +4,9 @@
 
 use anyhow::{Result, bail};
 use onecat_ops::{DevicePtr, OnecatDtype, OnecatQuantLayout};
-use onecat_plan::{LayerKind, ModelConfig};
+use onecat_plan::{LayerKind, ModelConfig, QWEN4_EXPERT_SCALES};
 use onecat_weights::WeightArena;
+use onecat_weights::nvfp4_layout::require_expert_scales;
 
 use crate::LinearWeight;
 use crate::blocks::{LmHeadWeight, VocabParallelEmbed};
@@ -249,9 +250,11 @@ pub(super) fn resolve_mlp_block(arena: &WeightArena, mlp_prefix: &str) -> Result
             layout: w13_meta.layout,
         }
     } else if let Some((w13_meta, w13_c)) = arena.get_opt(&w13_packed_key) {
-        let (_, w13_s) = arena.get(&format!("{mlp_prefix}.experts.w13.weight_scale"))?;
+        let (w13_s_meta, w13_s) = arena.get(&format!("{mlp_prefix}.experts.w13.weight_scale"))?;
         let (w2_meta, w2_c) = arena.get(&format!("{mlp_prefix}.experts.w2.weight_packed"))?;
-        let (_, w2_s) = arena.get(&format!("{mlp_prefix}.experts.w2.weight_scale"))?;
+        let (w2_s_meta, w2_s) = arena.get(&format!("{mlp_prefix}.experts.w2.weight_scale"))?;
+        require_expert_scales(w13_s_meta, QWEN4_EXPERT_SCALES)?;
+        require_expert_scales(w2_s_meta, QWEN4_EXPERT_SCALES)?;
         let w13_gscales = arena
             .get_opt(&format!("{mlp_prefix}.experts.w13.weight_scale_2"))
             .or_else(|| arena.get_opt(&format!("{mlp_prefix}.experts.w13.weight_gscales")))
@@ -284,10 +287,6 @@ pub(super) fn resolve_mlp_block(arena: &WeightArena, mlp_prefix: &str) -> Result
             },
             layout,
             vec4_interleaved: false,
-            qpn_w13_codes: None,
-            qpn_w13_scales: None,
-            qpn_w2_codes: None,
-            qpn_w2_scales: None,
             rw_packed: None,
             sw_packed: None,
         }

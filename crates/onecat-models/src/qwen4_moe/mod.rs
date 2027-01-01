@@ -25,6 +25,7 @@ mod layers;
 mod linear;
 mod moe;
 mod moe_fp8;
+mod moe_prepack;
 mod mtp_experts;
 mod mtp_forward;
 mod mtp_round;
@@ -74,8 +75,9 @@ use crate::blocks::{
     UnifiedLmHead, VisionBridge, resolve_max_batch, verify_replay_dims_eligible,
 };
 
-use self::buffers::{alloc_kv_and_gdn_caches, detect_moe_prepack_workspace_bytes};
+use self::buffers::alloc_kv_and_gdn_caches;
 use self::dflash2_weights::{attach_dflash2_kv_caches, init_dflash2_fixed};
+use self::moe_prepack::detect_moe_prepack_workspace_bytes;
 use self::mtp_experts::quantize_draft_experts;
 use self::mtp_weights::{
     Qwen4MtpState, count_mtp_layers, has_standalone_mtp_weights, init_mtp_state,
@@ -478,7 +480,6 @@ impl Qwen4MoeRank {
         let _ = prepack_moe_nvfp4(
             sess,
             &mut layers,
-            &scratch.d_workspace,
             model_cfg,
             hidden_size,
             moe_inter_local,

@@ -4,7 +4,8 @@
 
 use onecat_plan::KvCodecKind;
 
-use super::{Qwen4KvBudgetArgs, compute_qwen4_kv_budget, required_moe_prepack_workspace_bytes};
+use super::super::moe_prepack::required_moe_prepack_workspace_bytes;
+use super::{Qwen4KvBudgetArgs, compute_qwen4_kv_budget};
 
 #[test]
 fn exact_qwen4_budget_credits_dcp_and_decoupled_gdn_directly_into_kv_blocks() {

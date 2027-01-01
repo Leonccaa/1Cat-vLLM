@@ -21,7 +21,7 @@ use crate::blocks::{
 use super::Qwen4MoeRank;
 pub(super) use super::kv_budget::{
     Qwen4KvBudgetArgs, Qwen4KvBudgetResult, compute_qwen4_gdn_slots, compute_qwen4_kv_budget,
-    detect_moe_prepack_workspace_bytes, df_kv_buffer_layout, effective_df_kv_codec,
+    df_kv_buffer_layout, effective_df_kv_codec,
 };
 use super::tiered_kv::alloc_qwen4_kv_arena_and_tiered;
 

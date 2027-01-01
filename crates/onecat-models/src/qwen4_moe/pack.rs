@@ -7,12 +7,13 @@ use onecat_ops::mem as ops_mem;
 use onecat_ops::moe as ops_moe;
 use onecat_ops::norm_hc as ops_hc;
 use onecat_ops::{
-    DeviceBuffer, DeviceMutPtr, DevicePtr, OnecatHcPack1HopDesc, OnecatMoeNvfp4PrepackDesc,
-    OnecatQuantLayout, OnecatStream, Session,
+    DeviceBuffer, DeviceMutPtr, DevicePtr, OnecatHcPack1HopDesc, OnecatQuantLayout, OnecatStream,
+    Session,
 };
-use onecat_plan::ModelConfig;
+use onecat_plan::{ModelConfig, QWEN4_EXPERT_SCALES};
 
 use crate::LinearWeight;
+use crate::blocks::{Nvfp4ExpertPtrs, Nvfp4ExpertsPrepack};
 
 use super::linear::{pack_m8_concat, pack_m8_single};
 use super::types::{
@@ -217,15 +218,13 @@ pub(super) fn prepack_moe_qpn8(
     Ok(qpn8_moe_layers)
 }
 
-/// Load-time NVFP4 MoE QPN2 / vec4-interleaved prepack + router/shared_up pack
-/// for `Qwen4-35B-A3B-NVFP4` & `Flash-Next-NVFP4`. Always prepacks in-place via
-/// `d_workspace` (or one temporary reusable scratch buffer synced and dropped on exit)
-/// so there is ZERO permanent per-layer VRAM leak.
+/// Load-time NVFP4 MoE prepack (`blocks::Nvfp4ExpertsPrepack`) + router/shared_up pack for
+/// `Qwen4-35B-A3B-NVFP4` & `Flash-Next-NVFP4`. The experts convert in place, one expert at a
+/// time, so there is no permanent per-layer VRAM leak and no whole-layer scratch.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn prepack_moe_nvfp4(
     sess: &Session,
     layers: &mut [Qwen4Layer],
-    d_workspace: &DeviceBuffer,
     model_cfg: &ModelConfig,
     hidden_size: i32,
     moe_inter_local: i32,
@@ -242,36 +241,8 @@ pub(super) fn prepack_moe_nvfp4(
     {
         return Ok(0);
     }
-    let use_vec4 = (moe_inter_local % 32) == 0;
-    let e = num_experts as usize;
-    let h = hidden_size as usize;
-    let inter = moe_inter_local as usize;
-    let w13_code_bytes = e * (2 * inter) * (h / 2);
-    let w13_scale_bytes = e * (2 * inter) * (h / 16);
-    let w2_code_bytes = e * h * (inter / 2);
-    let w2_scale_bytes = e * h * (inter / 16);
-    let align256 = |n: usize| (n + 255) & !255;
-    let need_ws =
-        (align256(w13_code_bytes) + w13_scale_bytes).max(align256(w2_code_bytes) + w2_scale_bytes);
-    let needs_raw_prepack = layers.iter().any(|layer| {
-        matches!(
-            &layer.mlp,
-            MoeOrDenseMlp::Moe(moe)
-                if matches!(
-                    moe.format,
-                    MoeExpertFormat::Nvfp4 {
-                        layout: OnecatQuantLayout::ONECAT_LAYOUT_NVFP4_RAW,
-                        ..
-                    }
-                )
-        )
-    });
-    let tmp_ws = if needs_raw_prepack && d_workspace.len() < need_ws {
-        Some(sess.alloc_buffer(need_ws)?)
-    } else {
-        None
-    };
-    let ws_buf = tmp_ws.as_ref().unwrap_or(d_workspace);
+    let mut prepack = Nvfp4ExpertsPrepack::new(sess, hidden_size, moe_inter_local)?;
+    let vec4 = prepack.vec4_interleaved();
     let mut packed_layers = 0usize;
 
     for layer in layers {
@@ -283,76 +254,30 @@ pub(super) fn prepack_moe_nvfp4(
                 w2_scales,
                 ref mut layout,
                 ref mut vec4_interleaved,
-                ref qpn_w13_codes,
                 ref mut rw_packed,
                 ref mut sw_packed,
                 ..
             } = moe.format
         {
             if *layout == OnecatQuantLayout::ONECAT_LAYOUT_NVFP4_RAW {
-                let ws_c = DeviceMutPtr::from_buf(ws_buf);
-                let ws_s13 = DeviceMutPtr::from_buf_offset(ws_buf, align256(w13_code_bytes));
-                ops_moe::moe_nvfp4_qpn_prepack(
-                    &OnecatMoeNvfp4PrepackDesc {
-                        raw_codes: w13_codes.as_ptr(),
-                        raw_scales: w13_scales.as_ptr(),
-                        dst_qcodes: ws_c.as_mut_ptr(),
-                        dst_qscales: ws_s13.as_mut_ptr(),
-                        num_experts,
-                        n_rows: 2 * moe_inter_local,
-                        k_cols: hidden_size,
-                        vec4_interleaved: use_vec4,
-                        is_w13: true,
-                        ..Default::default()
+                prepack.prepack_layer(
+                    &Nvfp4ExpertPtrs {
+                        w13_codes,
+                        w13_scales,
+                        w2_codes,
+                        w2_scales,
                     },
-                    stream,
-                )?;
-                ops_mem::memcpy_d2d_async(
-                    DeviceMutPtr::from_raw_u64(w13_codes.as_u64()),
-                    DevicePtr::from_buf(ws_buf),
-                    w13_code_bytes,
-                    stream,
-                )?;
-                ops_mem::memcpy_d2d_async(
-                    DeviceMutPtr::from_raw_u64(w13_scales.as_u64()),
-                    DevicePtr::from_buf_offset(ws_buf, align256(w13_code_bytes)),
-                    w13_scale_bytes,
-                    stream,
-                )?;
-
-                let ws_s2 = DeviceMutPtr::from_buf_offset(ws_buf, align256(w2_code_bytes));
-                ops_moe::moe_nvfp4_qpn_prepack(
-                    &OnecatMoeNvfp4PrepackDesc {
-                        raw_codes: w2_codes.as_ptr(),
-                        raw_scales: w2_scales.as_ptr(),
-                        dst_qcodes: ws_c.as_mut_ptr(),
-                        dst_qscales: ws_s2.as_mut_ptr(),
-                        num_experts,
-                        n_rows: hidden_size,
-                        k_cols: moe_inter_local,
-                        vec4_interleaved: use_vec4,
-                        is_w13: false,
-                        ..Default::default()
-                    },
-                    stream,
-                )?;
-                ops_mem::memcpy_d2d_async(
-                    DeviceMutPtr::from_raw_u64(w2_codes.as_u64()),
-                    DevicePtr::from_buf(ws_buf),
-                    w2_code_bytes,
-                    stream,
-                )?;
-                ops_mem::memcpy_d2d_async(
-                    DeviceMutPtr::from_raw_u64(w2_scales.as_u64()),
-                    DevicePtr::from_buf_offset(ws_buf, align256(w2_code_bytes)),
-                    w2_scale_bytes,
+                    num_experts,
+                    hidden_size,
+                    moe_inter_local,
+                    QWEN4_EXPERT_SCALES,
                     stream,
                 )?;
                 *layout = OnecatQuantLayout::ONECAT_LAYOUT_NVFP4_QPN2;
-                *vec4_interleaved = use_vec4;
+                *vec4_interleaved = vec4;
             }
 
-            if (*layout == OnecatQuantLayout::ONECAT_LAYOUT_NVFP4_QPN2 || qpn_w13_codes.is_some())
+            if *layout == OnecatQuantLayout::ONECAT_LAYOUT_NVFP4_QPN2
                 && hidden_size == 2048
                 && matches!(moe_inter_local, 128 | 256 | 512)
                 && num_experts == 256
@@ -391,9 +316,7 @@ pub(super) fn prepack_moe_nvfp4(
             packed_layers += 1;
         }
     }
-    if tmp_ws.is_some() {
-        ops_mem::stream_sync(stream)?;
-    }
+    prepack.finish(stream)?;
     Ok(packed_layers)
 }
 

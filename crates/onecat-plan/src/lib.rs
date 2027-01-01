@@ -18,8 +18,11 @@ pub mod lane;
 mod lane_policy;
 pub mod mistral5_config;
 pub mod model_config;
+mod nvfp4_scales;
 pub mod plan;
 mod prefix_budget;
+#[cfg(any(test, feature = "test-support"))]
+pub mod test_env;
 pub use prefix_budget::compute_dynamic_prefix_gdn_slots_plan;
 pub mod qsa_index;
 mod qwen4_budget;
@@ -50,6 +53,10 @@ pub use host_kv_budget::{
 pub use inkling2_layout::{Inkling2CacheLayout, LoopBlendSelection};
 pub use lane::{PrefillLanePlan, PrefillLaneTier};
 pub use model_config::{LayerKind, ModelConfig, ModelFamily, QuantScheme};
+pub use nvfp4_scales::{
+    GEMMA4_EXPERT_SCALES, GLM_EXPERT_SCALES, INKLING2_EXPERT_SCALES, Nvfp4Scales,
+    QWEN4_EXPERT_SCALES,
+};
 pub use plan::{
     ContextCapacityBounds, DEFAULT_GRAPH_BUCKETS, KernelSelection, SM70ExecutionPlan, VramBudget,
 };

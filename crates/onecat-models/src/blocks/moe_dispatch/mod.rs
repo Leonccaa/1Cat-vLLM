@@ -18,7 +18,9 @@ use onecat_ops::{
     OnecatMoeGgufDesc, OnecatMoeNvfp4GroupedDesc, OnecatMoeWna16Desc, OnecatQuantLayout,
     OnecatStream, Session,
 };
+use onecat_plan::Nvfp4Scales;
 use onecat_weights::WeightArena;
+use onecat_weights::nvfp4_layout::{expert_scales_of, nvfp4_scale_format};
 
 /// Polymorphic 3D MoE expert weights bound directly into the GPU `WeightArena`.
 ///
@@ -49,6 +51,8 @@ pub enum MoeExperts {
         w2_global_scale: f32,
         layout: OnecatQuantLayout,
         vec4_interleaved: bool,
+        /// Format of `w13_scales` and `w2_scales`, from the tag of the tensors in the pack.
+        scales: Nvfp4Scales,
         num_experts: i32,
         hidden_size: i32,
         inter_size: i32,
@@ -297,9 +301,9 @@ impl MoeExperts {
                     w13_meta.shape
                 );
             }
-            let (_, w13_s) = arena.get(&format!("{prefix}.w13.weight_scale"))?;
+            let (w13_s_meta, w13_s) = arena.get(&format!("{prefix}.w13.weight_scale"))?;
             let (w2_meta, w2_c) = arena.get(&format!("{prefix}.w2.weight_packed"))?;
-            let (_, w2_s) = arena.get(&format!("{prefix}.w2.weight_scale"))?;
+            let (w2_s_meta, w2_s) = arena.get(&format!("{prefix}.w2.weight_scale"))?;
             let w13_gscales = arena
                 .get_opt(&format!("{prefix}.w13.weight_scale_2"))
                 .or_else(|| arena.get_opt(&format!("{prefix}.w13.weight_gscales")))
@@ -316,6 +320,14 @@ impl MoeExperts {
             let num_experts = w13_meta.shape[0] as i32;
             let inter_size = (w13_meta.shape[1] / 2) as i32;
             let hidden_size = (w13_meta.shape[2] * 2) as i32;
+            let experts = w13_meta.shape[0] as usize;
+            let scales = expert_scales_of(w13_s_meta, experts, 2 * inter_size, hidden_size)?;
+            let w2_scales_format = expert_scales_of(w2_s_meta, experts, hidden_size, inter_size)?;
+            if w2_scales_format != scales {
+                bail!(
+                    "NVFP4 MoE '{prefix}': w13 scales are {scales:?}, w2 scales are {w2_scales_format:?}"
+                );
+            }
             return Ok(Self::Nvfp4 {
                 w13_codes: DevicePtr::from_raw(w13_c),
                 w13_scales: DevicePtr::from_raw(w13_s),
@@ -335,6 +347,7 @@ impl MoeExperts {
                 },
                 layout,
                 vec4_interleaved: false,
+                scales,
                 num_experts,
                 hidden_size,
                 inter_size,
@@ -545,6 +558,7 @@ impl MoeExperts {
                 w2_global_scale,
                 layout,
                 vec4_interleaved,
+                scales,
                 num_experts,
                 hidden_size,
                 inter_size,
@@ -577,6 +591,7 @@ impl MoeExperts {
                     swiglu_limit: args.swiglu_limit,
                     layout,
                     vec4_interleaved,
+                    scale_format: nvfp4_scale_format(scales),
                     ..Default::default()
                 };
                 ops_moe::moe_nvfp4_grouped_forward(sess, &desc, stream)

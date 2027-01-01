@@ -481,7 +481,6 @@ pub(super) fn init_mtp_state(
     let _mtp_nvfp4_moe = prepack_moe_nvfp4(
         sess,
         &mut layers,
-        &empty_ws,
         model_cfg,
         hidden_size,
         moe_inter_local,

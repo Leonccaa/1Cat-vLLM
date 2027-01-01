@@ -8,8 +8,9 @@
 use anyhow::{Result, bail};
 use onecat_ops::mem as ops_mem;
 use onecat_ops::{DevicePtr, OnecatDtype, OnecatQuantLayout, OnecatStream};
-use onecat_plan::{ModelConfig, SM70ExecutionPlan};
+use onecat_plan::{GEMMA4_EXPERT_SCALES, ModelConfig, SM70ExecutionPlan};
 use onecat_weights::WeightArena;
+use onecat_weights::nvfp4_layout::require_expert_scales;
 
 use crate::LinearWeight;
 use crate::blocks::{
@@ -360,9 +361,11 @@ fn resolve_moe_experts(arena: &WeightArena, base: &str) -> Result<(Gemma4MoeExpe
                 m13.shape
             );
         }
-        let (_, s13_p) = arena.get(&format!("{base}.w13.weight_scale"))?;
+        let (s13_m, s13_p) = arena.get(&format!("{base}.w13.weight_scale"))?;
         let (m2, p2) = arena.get(&format!("{base}.w2.weight_packed"))?;
-        let (_, s2_p) = arena.get(&format!("{base}.w2.weight_scale"))?;
+        let (s2_m, s2_p) = arena.get(&format!("{base}.w2.weight_scale"))?;
+        require_expert_scales(s13_m, GEMMA4_EXPERT_SCALES)?;
+        require_expert_scales(s2_m, GEMMA4_EXPERT_SCALES)?;
         validate_moe_layout_match(base, "NVFP4", m13.layout, m2.layout)?;
         let w13_gscales = arena
             .get_opt(&format!("{base}.w13.weight_scale_2"))
