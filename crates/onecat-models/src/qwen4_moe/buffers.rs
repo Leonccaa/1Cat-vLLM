@@ -315,7 +315,7 @@ pub(super) fn alloc_kv_and_gdn_caches(
             host_df_codec,
         )
     };
-    let (kv_arena, tiered_kv, total_virtual_blocks, mtp_tier_config) =
+    let (kv_arena, mut tiered_kv, total_virtual_blocks, mtp_tier_config) =
         alloc_qwen4_kv_arena_and_tiered(
             sess,
             &plan.host_kv,
@@ -398,6 +398,20 @@ pub(super) fn alloc_kv_and_gdn_caches(
             qsa_raw_k_rings
                 .push(sess.alloc_zeroed(gdn_pool.total_slots * qsa_ring_slot_bytes, stream)?);
         }
+    }
+
+    // Only the target uses the unused tail. The draft keeps its own indices
+    // and independent hot pool. A concurrent prefill lane could write ahead.
+    if has_qsa_indexer
+        && qsa_index.mode() == onecat_plan::QsaIndexMode::ShardedFp16
+        && plan.kv_codec == KvCodecKind::Int8PerTokenHead
+        && !plan.prefill_lane.enabled
+        && tp_size == 4
+        && dcp_size == 2
+        && mtp_tier_config.is_some()
+        && let Some(tier) = &mut tiered_kv
+    {
+        tier.attach_index_tail(sess, &k_idx_caches, qsa_index.block_bytes(), stream)?;
     }
 
     Ok(KvAndGdnCaches {

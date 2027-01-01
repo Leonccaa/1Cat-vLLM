@@ -6,7 +6,7 @@
 
 use std::ffi::{c_char, c_void};
 
-pub const ONECAT_ABI_VERSION: u32 = 20407;
+pub const ONECAT_ABI_VERSION: u32 = 20410;
 pub const ONECAT_NCCL_ID_BYTES: usize = 128;
 
 // ============================================================================
@@ -9229,6 +9229,9 @@ pub struct OnecatTieredKvLayerDesc {
     pub dcp_rank: i32,
     pub virtual_host_dummy: i32,
     pub phys_hot_dummy: i32,
+    pub loan_index: *mut c_void,
+    pub loan_stride_bytes: i32,
+    pub loan_limit: *const u32,
 }
 
 #[repr(C)]

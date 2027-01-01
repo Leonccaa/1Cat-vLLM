@@ -483,6 +483,49 @@ static void test_active_tiered_lifecycle(OnecatStream stream, const char* name,
     std::exit(1);
   }
 
+  // Only page zero has generation 2. Force cold misses without evicting its
+  // secondary copy, then invalidate it and finally retire its index group.
+  if (dcp_size == 2 && data_bytes == 4096) {
+    auto tail = layer;
+    uint8_t* group = nullptr;
+    uint32_t* limit = nullptr;
+    tail.loan_stride_bytes = static_cast<int32_t>(page_stride) + 16;
+    CHECK_CUDA(cudaMalloc(&group, tail.loan_stride_bytes));
+    CHECK_CUDA(cudaMemset(group, 0, tail.loan_stride_bytes));
+    CHECK_CUDA(cudaMalloc(&limit, sizeof(uint32_t)));
+    uint32_t count = 1;
+    CHECK_CUDA(
+        cudaMemcpy(limit, &count, sizeof(count), cudaMemcpyHostToDevice));
+    tail.loan_index = group + tail.loan_stride_bytes;
+    tail.loan_limit = limit;
+    auto cold_read = [&](uint64_t hits, uint64_t fills) {
+      drain_default_stream();
+      CHECK_OC(onecat_tiered_kv_init_directory(&tail, 0, stream));
+      CHECK_OC(onecat_tiered_kv_resolve_read(&tail, &rd, stream));
+      CHECK_CUDA(cudaDeviceSynchronize());
+      uint64_t counts[8];
+      CHECK_CUDA(
+          cudaMemcpy(counts, d_cnt, sizeof(counts), cudaMemcpyDeviceToHost));
+      std::vector<uint8_t> copy(page_stride);
+      CHECK_CUDA(
+          cudaMemcpy(copy.data(), group, page_stride, cudaMemcpyDeviceToHost));
+      if (counts[6] != hits || counts[7] != fills ||
+          std::memcmp(copy.data(), expected_host.data(), page_stride) != 0) {
+        std::fprintf(stderr, "FAIL %s: wrong index tail contents or counters\n",
+                     name);
+        std::exit(1);
+      }
+    };
+    cold_read(0, 1);
+    cold_read(1, 0);
+    CHECK_OC(onecat_tiered_kv_invalidate_pages(&tail, d_src_bt, 1, stream));
+    cold_read(0, 1);
+    CHECK_CUDA(cudaMemset(limit, 0, sizeof(count)));
+    cold_read(0, 0);
+    cudaFree(limit);
+    cudaFree(group);
+  }
+
   if (scale_bytes > 0) {
     auto invalid = layer;
     invalid.scale_bytes_per_page = 32;  // Only eight floats for 16 tokens.

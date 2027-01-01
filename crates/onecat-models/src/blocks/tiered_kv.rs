@@ -27,6 +27,8 @@ use tracing::info;
 use super::PagedKvArena;
 use crate::runner_io::StepInput;
 
+#[path = "index_tail.rs"]
+mod index_tail;
 #[path = "tiered_kv_lane.rs"]
 mod lane;
 pub use lane::TieredKvLaneScratch;
@@ -45,6 +47,8 @@ pub struct TieredKvTelemetry {
     pub write_allocs: u64,
     pub evictions: u64,
     pub overflow: u64,
+    pub loan_hits: u64,
+    pub loan_fills: u64,
 }
 
 impl TieredKvTelemetry {
@@ -84,6 +88,7 @@ struct TieredKvHostState {
     h_generations: Vec<u64>,
     lane_boundary_host: i32,
     host_seeded: bool,
+    tail_groups: u32,
 }
 
 /// Shared (`Send + Sync`) GPU hot directory and pinned compact-page Host RAM backing for
@@ -109,6 +114,7 @@ pub struct TieredKvShared {
     host_layers: Vec<PinnedBuf<u8>>,
     dir_layers: Vec<TieredKvLayerDir>,
     d_generations: DeviceBuffer,
+    index_tail: Option<index_tail::IndexTail>,
     d_lane_boundary: DeviceBuffer,
     d_invalidate_ids: DeviceBuffer,
     /// Pre-allocated identity seed indices `[0..identity_pages)` & per-layer arena pointer
@@ -338,6 +344,7 @@ impl TieredKvShared {
             host_layers,
             dir_layers,
             d_generations,
+            index_tail: None,
             d_lane_boundary,
             d_invalidate_ids,
             d_seed_ids,
@@ -351,6 +358,7 @@ impl TieredKvShared {
                 h_generations,
                 lane_boundary_host,
                 host_seeded: false,
+                tail_groups: 0,
             }),
         };
 
@@ -492,6 +500,14 @@ impl TieredKvShared {
                 }
             }
             if applied > 0 {
+                if let Some(tail) = &self.index_tail {
+                    tail.retire(
+                        &mut st.tail_groups,
+                        self.total_virtual_blocks,
+                        max_vb,
+                        stream,
+                    )?;
+                }
                 if applied <= 8 {
                     for &(vb_i32, _) in dirty_generations {
                         if vb_i32 >= 0 {
@@ -640,6 +656,15 @@ impl TieredKvShared {
             dcp_rank: self.dcp_rank as i32,
             virtual_host_dummy: self.virtual_dummy_block,
             phys_hot_dummy: self.phys_hot_dummy,
+            loan_index: self
+                .index_tail
+                .as_ref()
+                .map_or(ptr::null_mut(), |t| t.ends[layer_idx].as_mut_ptr()),
+            loan_stride_bytes: self.index_tail.as_ref().map_or(0, |t| t.stride),
+            loan_limit: self
+                .index_tail
+                .as_ref()
+                .map_or(ptr::null(), |t| t.limit.as_ptr().cast()),
         }
     }
 
@@ -732,6 +757,8 @@ impl TieredKvShared {
             out.write_allocs = out.write_allocs.saturating_add(vals[2]);
             out.evictions = out.evictions.saturating_add(vals[3]);
             out.overflow = out.overflow.saturating_add(vals[4]);
+            out.loan_hits = out.loan_hits.saturating_add(vals[6]);
+            out.loan_fills = out.loan_fills.saturating_add(vals[7]);
         }
         Ok(out)
     }

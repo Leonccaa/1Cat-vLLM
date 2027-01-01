@@ -59,6 +59,12 @@ A single pinned Host RAM budget (`--hicache-gb`) serves both evicted prefixes/se
 
 ---
 
+### Untouched QSA index storage
+
+For Qwen4 MoE with TP4/DCP2, sharded FP16 indices, INT8 target KV, tiered native MTP and no concurrent prefill lane, the target can keep disposable copies of sealed pages in the unused end of each layer's index buffer. The host copy remains authoritative. A compact page and a generation tag occupy a whole number of index blocks. Neither capture dummy belongs to a group.
+
+The highest virtual block allocated so far sets a one-way boundary. Before a step uses a new index block, the generation update stream retires every group at or below that block in address order. Graphs read the updated limit from a fixed device address. Freeing a block never expands the tail. A full pool therefore loses this cache until the next allocation of the arena. Writes and explicit invalidations clear matching tags. The draft and the scheduler have no extra bookkeeping.
+
 ## 4. Six-Layer Module Map
 
 | Layer | Module / File | Role |

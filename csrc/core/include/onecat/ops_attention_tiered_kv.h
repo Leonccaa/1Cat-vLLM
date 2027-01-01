@@ -53,7 +53,7 @@ OnecatStatus onecat_tiered_kv_pack_blocks(const OnecatTieredKvPackDesc* desc,
 //                                               [3]=claim_ticket, [4]=cursor_main,
 //                                               [5]=cursor_lane, [6]=write_cnt, [7]=overflow)
 //   - counters:        uint64_t[8]             (telemetry: hits, misses, write_allocs,
-//                                               evictions, overflow, resolved_pages, ...)
+//                                               evictions, overflow, resolved_pages, loan_hits, loan_fills)
 typedef struct OnecatTieredKvLayerDesc {
   void* hot_k;                   // GPU PagedKvArena K buffer [hot_capacity + 1, data_bytes]
   void* hot_v;                   // GPU PagedKvArena V buffer [hot_capacity + 1, data_bytes]
@@ -82,6 +82,9 @@ typedef struct OnecatTieredKvLayerDesc {
   int32_t dcp_rank;              // rank % dcp_size
   int32_t virtual_host_dummy;    // Virtual dummy block ID in host block space
   int32_t phys_hot_dummy;        // Physical dummy block ID in GPU hot arena (= hot_capacity)
+  void* loan_index;             // End of zeroed index storage, excluding virtual dummy
+  int32_t loan_stride_bytes;
+  const uint32_t* loan_limit;   // Optional device scalar, only shrinks before index use
 } OnecatTieredKvLayerDesc;
 
 // Maps virtual token write slots -> pinned GPU hot write slots (deduplicated across
