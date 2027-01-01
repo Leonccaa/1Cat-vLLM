@@ -236,11 +236,11 @@ fn coordinator_exit_guard_drains_queued_controls_and_rejects_post_exit_commands(
 
 #[test]
 fn control_embed_runs_chunked_gpu_hidden_pooling_frees_kv_and_maps_unsupported() {
-    for supported in [true, false] {
+    for (supported, hot) in [(true, 32), (false, 32), (true, 2), (true, 1)] {
         let shared = Arc::new(SharedState::new(EngineStats::default()));
         let tok = dummy_tokenizer();
         let sched_cfg = control_test_sched_cfg(); // prefill_chunk=4, hidden_size=4
-        let sched = sched_cfg.build(32, 8, 0, 9, 0, 0, 0, 0);
+        let sched = sched_cfg.build_tiered(32, hot, 0, 8, 0, 9, 0, 0, 0, 0, 0);
 
         let mut worker_txs = Vec::new();
         let mut worker_done_rxs = Vec::new();
@@ -254,7 +254,18 @@ fn control_embed_runs_chunked_gpu_hidden_pooling_frees_kv_and_maps_unsupported()
                 while let Ok(cmd) = cmd_rx.recv() {
                     match cmd {
                         WorkerCmd::Shutdown => break,
-                        WorkerCmd::EmbedChunk { step, .. } => {
+                        WorkerCmd::EmbedChunk { step, tiered, .. } => {
+                            // Both blocks are allocated before the first four-token chunk.
+                            if hot < 32 && step.positions[0] == 0 {
+                                let (dirty, overflow) = tiered.unwrap();
+                                assert_eq!(overflow, hot == 1);
+                                assert_eq!(dirty.len(), 2);
+                                for &block in &step.block_table {
+                                    assert!(dirty.iter().any(|&(id, _)| id == block));
+                                }
+                            } else {
+                                assert!(tiered.is_none());
+                            }
                             let res = if !supported {
                                 WorkerResult::EmbedHidden(None)
                             } else if rank == 0 {

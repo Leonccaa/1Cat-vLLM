@@ -438,6 +438,13 @@ pub(super) fn execute_embed_request(
         }
         let (temp_id, gdn_slot, slots, bt, mut first_evict_ops) =
             scheduler.alloc_temp_embed_seq(tokens.len())?;
+        // The whole sequence is allocated up front and can be the first to cross L1.
+        let mut first_tiered = scheduler.has_tiered_kv().then(|| {
+            (
+                scheduler.drain_dirty_kv_generations(),
+                scheduler.has_active_kv_overflow(),
+            )
+        });
 
         let run_res = (|| -> Result<Vec<f32>> {
             let mut all_hidden = Vec::with_capacity(tokens.len() * hidden_size);
@@ -475,9 +482,11 @@ pub(super) fn execute_embed_request(
                     rope_pos_deltas: Vec::new(),
                 });
                 let evict_ops = std::mem::take(&mut first_evict_ops);
+                let tiered = first_tiered.take();
                 for tx in worker_txs {
                     if tx
                         .send(WorkerCmd::EmbedChunk {
+                            tiered: tiered.clone(),
                             step: Arc::clone(&step),
                             hicache_evict_ops: evict_ops.clone(),
                         })
