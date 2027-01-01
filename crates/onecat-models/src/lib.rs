@@ -722,6 +722,15 @@ pub fn tensors_freed_after_load(model_cfg: &ModelConfig) -> fn(&str) -> bool {
     }
 }
 
+/// Which replicated tensors the ranks may keep one copy of together: the blocks of a picture encoder
+/// that copies each of them before it runs (`onecat_vision::VisionTower`).
+pub fn tensors_kept_once(model_cfg: &ModelConfig) -> fn(&str) -> bool {
+    match model_cfg.family {
+        ModelFamily::Qwen4Moe | ModelFamily::Qwen35Dense => onecat_vision::is_tower_block_tensor,
+        _ => |_| false,
+    }
+}
+
 /// Instantiates the right rank model runner for the resolved `SM70ExecutionPlan`.
 pub fn build_model_runner(
     sess: &Session,
