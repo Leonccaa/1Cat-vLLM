@@ -34,8 +34,9 @@ inline bool mx32_blocks_valid(int k, int block_n, int block_k) {
 bool mx32_direct_rows_sm75(const OnecatGemmFp8Desc* desc, int sm_count);
 
 // The call without a workspace, on the device the caller made current: tensor
-// cores from M = 2, else the CUDA-core GEMV. Arguments are those of a
-// validated onecat_gemm_fp8 call; `sm_count` belongs to the stream's device.
+// cores for the weights they serve, else the CUDA-core GEMV. Arguments are
+// those of a validated onecat_gemm_fp8 call; `sm_count` belongs to the
+// stream's device.
 OnecatStatus launch_fp8_mx32_direct_sm75(const OnecatGemmFp8Desc* desc,
                                          int sm_count, cudaStream_t stream);
 

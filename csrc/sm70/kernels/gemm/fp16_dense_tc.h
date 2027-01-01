@@ -8,8 +8,9 @@
 // bit-identical. Volta: mma.m8n8k4, K in steps of 64 (fp16_dense_tc.cu, kernels in
 // fp16_dense_tc_kernels.cuh).
 //
-// One selection point: `fp16_tc_decode_served`, one launch entry: `launch_fp16_tc_decode`; both
-// called from try_launch_fp16_decode (fp16_hmma_decode.cu).
+// One selection point: `fp16_tc_decode_served`, one launch entry:
+// `launch_fp16_tc_decode`. In fp16_hmma_decode.cu, try_launch_fp16_decode calls
+// the two and launch_fp16_row_invariant only the launch.
 #pragma once
 
 #include <cuda_fp16.h>
@@ -71,8 +72,9 @@ inline constexpr bool tc_beats_old_route(int tokens, int n, int k, bool out_fp32
 
 // Whether the tensor-core GEMM serves the call: 2 <= M <= kTcMaxTokens, K a multiple of the
 // K step, 16-byte aligned operands, beta 0 and no bias (the epilogue is alpha times the
-// product). M = 1 stays on the CUDA-core GEMV: one token wastes seven of the eight MMA columns.
-// So do the calls tc_beats_old_route rejects.
+// product). Without row_invariant M = 1 stays on the CUDA-core GEMV: one token
+// wastes seven of the eight MMA columns. So do the calls tc_beats_old_route
+// rejects.
 bool fp16_tc_decode_served(const OnecatGemmFp16Desc* desc);
 
 // The CTA shape the library uses for the call on a device with `sm_count` SMs: 16 warps splitting
@@ -82,7 +84,9 @@ bool fp16_tc_decode_served(const OnecatGemmFp16Desc* desc);
 // per call (16 / 8 / 4 warps x 1 / 2 windows).
 Fp16TcShape select_fp16_tc_shape(const OnecatGemmFp16Desc* desc, int sm_count);
 
-// Launches the kernel for a call `fp16_tc_decode_served` accepted, on the current device.
+// Launches the kernel on the current device for a call `fp16_tc_decode_served`
+// accepted, or for 1 to 8 rows of a row_invariant call
+// (launch_fp16_row_invariant).
 OnecatStatus launch_fp16_tc_decode(const OnecatGemmFp16Desc* desc, cudaStream_t stream);
 
 }  // namespace onecat::sm70::fp16_detail

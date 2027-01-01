@@ -220,6 +220,7 @@ impl DeepseekV41Rank {
                 beta: 0.0,
                 out_fp32: true,
                 accumulate_fp32: true,
+                row_invariant: false,
             };
             ops_linear::gemm_fp16(sess, &wp_desc, stream)?;
         }

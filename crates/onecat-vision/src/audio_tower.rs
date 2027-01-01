@@ -543,6 +543,7 @@ pub(crate) fn gemm_fp16_bias(
             beta,
             out_fp32: false,
             accumulate_fp32: true,
+            row_invariant: false,
         },
         stream,
     )

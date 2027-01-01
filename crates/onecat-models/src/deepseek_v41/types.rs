@@ -360,6 +360,7 @@ pub(super) fn router_gemm_fp16(
             beta: 0.0,
             out_fp32: true,
             accumulate_fp32: true,
+            row_invariant: false,
         },
         stream,
     )

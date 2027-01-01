@@ -86,6 +86,13 @@ OnecatStatus try_launch_fp16_decode(OnecatSession sess,
                                     const OnecatGemmFp16Desc* desc,
                                     cudaStream_t cu_stream, bool* handled);
 
+// The decode route of a row_invariant call (ops_gemm.h) of 1 to 8 rows whose
+// operands onecat_gemm_fp16 has checked: chosen by N, K and the device, never
+// by M, so a row has the same bytes at every M. A backend without such a route
+// fails the call.
+OnecatStatus launch_fp16_row_invariant(const OnecatGemmFp16Desc* desc,
+                                       cudaStream_t cu_stream);
+
 // Internal cross-TU cuBLAS GEMM with FP16 operands and FP32 accumulation, the one behind
 // onecat_gemm_fp16: row-major C[M, N] = alpha * A[M, K] @ B[N, K]^T + beta * C[M, N]. The N
 // output columns are written with a row stride of `ldc` (N for a whole output; wider when the

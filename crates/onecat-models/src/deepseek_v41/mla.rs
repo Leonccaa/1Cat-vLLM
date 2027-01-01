@@ -83,6 +83,7 @@ impl DeepseekV41Rank {
                     beta: 0.0,
                     out_fp32: true,
                     accumulate_fp32: true,
+                    row_invariant: false,
                 };
                 ops_linear::gemm_fp16(sess, &wkv_desc, stream)?;
                 let wgate_desc = OnecatGemmFp16Desc {
@@ -97,6 +98,7 @@ impl DeepseekV41Rank {
                     beta: 0.0,
                     out_fp32: true,
                     accumulate_fp32: true,
+                    row_invariant: false,
                 };
                 ops_linear::gemm_fp16(sess, &wgate_desc, stream)?;
             }
@@ -146,6 +148,7 @@ impl DeepseekV41Rank {
                 beta: 0.0,
                 out_fp32: false,
                 accumulate_fp32: true,
+                row_invariant: false,
             };
             ops_linear::gemm_fp16(sess, &wkv_desc, stream)?;
             ops_norm::rms_norm_fp16(

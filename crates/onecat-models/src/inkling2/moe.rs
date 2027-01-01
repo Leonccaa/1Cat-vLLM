@@ -278,6 +278,7 @@ impl Inkling2Rank {
                 beta: 0.0,
                 out_fp32: true,
                 accumulate_fp32: true,
+                row_invariant: false,
             },
             stream,
         )?;

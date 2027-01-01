@@ -27,6 +27,13 @@ typedef struct OnecatGemmFp16Desc {
   bool out_fp32;
   bool accumulate_fp32;  // Force FP32 accumulation (required for V100 precision
                          // parity)
+  bool row_invariant;    // A row has the same bytes whatever M is, so that a
+                         // decode step and the rows of a verify step agree:
+                         // one decode route per N, K and device, M > 8 in
+                         // groups of 8 rows. Needs K a multiple of 64, a and
+                         // b on 16 bytes, beta 0 and no bias, on Volta or
+                         // Turing; any other call fails (k = 0 excepted).
+                         // Without it the route may depend on M.
 } OnecatGemmFp16Desc;
 
 OnecatStatus onecat_gemm_fp16(OnecatSession sess,

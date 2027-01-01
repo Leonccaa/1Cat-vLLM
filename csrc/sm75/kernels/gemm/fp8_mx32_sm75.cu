@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: LicenseRef-MITNC-1.0
 // Copyright (c) 2025-2026 1CatAI and contributors
 // Turing (sm_75) kernels of ONECAT_LAYOUT_FP8_MX32: the m16n8k8 decode GEMM,
-// the CUDA-core GEMV for one row and the dequantiser in front of cuBLAS.
+// the CUDA-core GEMV for small weights and unaligned pointers, and the
+// dequantiser in front of cuBLAS.
 // STRICT HYGIENE: Zero Torch / Python / getenv. lmem == 0. No HMMA.884.
 //
 // Tensor-core GEMM. Weights are the MMA operand A (16 rows x 8 K), activations
@@ -22,9 +23,10 @@
 //
 // Rows are independent of the call they are part of: the order in which the K
 // products of one output are summed depends on N, K and the SM count only,
-// never on M, so a row has the same bytes at every M >= 2 the tensor cores
-// serve. M = 1 stays on the GEMV (one token wastes seven of the eight MMA
-// columns) and sums in its order.
+// never on M, so a row has the same bytes at every M of the weights the tensor
+// cores serve. One row is served by them too, so that a decode step has the
+// bytes of that row in a verify step; on a long K in whole 128-K steps it has
+// a kernel of its own (fp8_mx32_row_sm75_kernel) with the same order.
 
 #include <cuda_fp16.h>
 
@@ -61,6 +63,12 @@ constexpr int kSmallMinK = 2048;
 // of this many outputs on at every K.
 constexpr int kRowsAnyOutputsMaxK = 2048;
 constexpr int kRowsLongKMinOutputs = 128;
+// One row on whole 128-K steps with word-aligned scales takes the one-row
+// kernel from this K on: fewer streams of the weight at a time there (timed on
+// RTX 8000).
+constexpr int kRowKernelMinK = 2048;
+// Weight tiles of one CTA of that kernel.
+constexpr int kRowKernelTiles = 2;
 
 // 32-K groups per iteration of the K loop of a warp (128 K).
 constexpr int kBlocksPerStep = 4;
@@ -365,6 +373,152 @@ OnecatStatus launch_tc(const OnecatGemmFp8Desc* desc, int sm_count,
                     : launch_tc_loads<4, 1>(desc, sm_count, stream);
 }
 
+// One row: the kernel above with the one token column it needs, and
+// kRowKernelTiles weight tiles per CTA, which every warp works through step by
+// step (the activations of a step are loaded once for all of them). Per output
+// the 32-K groups are summed in the order of the kernel above with the same
+// warps. Whole 128-K steps and a word-aligned scale base only.
+template <int Warps>
+__global__
+__launch_bounds__(Warps * 32, kWarpsPerSm / Warps)
+    void fp8_mx32_row_sm75_kernel(
+    const uint8_t* __restrict__ codes, const uint8_t* __restrict__ scales,
+    const half* __restrict__ input, const half* __restrict__ bias,
+    half* __restrict__ output, int n, int k) {
+  constexpr int kRows = kTileRows;
+  constexpr int kCtaRows = kRowKernelTiles * kRows;
+  __shared__ float partials[Warps][kCtaRows + 1];
+
+  const int tid = static_cast<int>(threadIdx.x);
+  const int warp = tid >> 5;
+  const int lane = tid & 31;
+  const int g = lane >> 2;
+  const int t = lane & 3;
+  const int blocks_k = k / kKBlock;
+  const int units = (n + kCtaRows - 1) / kCtaRows;
+  const int unit_stride = static_cast<int>(gridDim.x);
+  const int steps = (blocks_k / kBlocksPerStep - warp + Warps - 1) / Warps;
+
+  for (int unit = static_cast<int>(blockIdx.x); unit < units;
+       unit += unit_stride) {
+    const int row0 = unit * kCtaRows;
+    const uint2* w_lo[kRowKernelTiles];
+    const uint2* w_hi[kRowKernelTiles];
+    const uint8_t* s_lo[kRowKernelTiles];
+    const uint8_t* s_hi[kRowKernelTiles];
+#pragma unroll
+    for (int i = 0; i < kRowKernelTiles; ++i) {
+      const int row_lo = min(row0 + i * kRows + g, n - 1);
+      const int row_hi = min(row0 + i * kRows + g + 8, n - 1);
+      w_lo[i] = reinterpret_cast<const uint2*>(
+                    codes + static_cast<size_t>(row_lo) * k) + t;
+      w_hi[i] = reinterpret_cast<const uint2*>(
+                    codes + static_cast<size_t>(row_hi) * k) + t;
+      s_lo[i] = scales + static_cast<size_t>(row_lo) * blocks_k;
+      s_hi[i] = scales + static_cast<size_t>(row_hi) * blocks_k;
+    }
+    // Every lane supplies the one row as its token: column 0 of the fragments
+    // of t = 0 (acc 0: weight row g, acc 2: row g + 8) is the output.
+    const uint4* x_ptr = reinterpret_cast<const uint4*>(input) + t;
+    float total[kRowKernelTiles][2] = {};
+
+    // One stage is a tile's 128-K step: its codes and scale words are loaded
+    // together and then consumed, the activations once per step for all tiles.
+    struct Load {
+      uint2 q_lo[kBlocksPerStep], q_hi[kBlocksPerStep];
+      uint32_t word_lo, word_hi;
+    };
+    auto load = [&](Load& stage, int kb, int tile) {
+      stage.word_lo = __ldg(reinterpret_cast<const uint32_t*>(s_lo[tile] + kb));
+      stage.word_hi = __ldg(reinterpret_cast<const uint32_t*>(s_hi[tile] + kb));
+#pragma unroll
+      for (int u = 0; u < kBlocksPerStep; ++u) {
+        stage.q_lo[u] = __ldcs(w_lo[tile] + 4 * (kb + u));
+        stage.q_hi[u] = __ldcs(w_hi[tile] + 4 * (kb + u));
+      }
+    };
+    const int stages = steps * kRowKernelTiles;
+    Load stage{};
+    for (int step = 0; step < steps; ++step) {
+      const int kb = (warp + step * Warps) * kBlocksPerStep;
+      uint4 x[kBlocksPerStep];
+#pragma unroll
+      for (int u = 0; u < kBlocksPerStep; ++u) {
+        x[u] = __ldg(x_ptr + 4 * (kb + u));
+      }
+#pragma unroll
+      for (int tile = 0; tile < kRowKernelTiles; ++tile) {
+        // True for every stage a warp runs. Keep it: behind the test the
+        // compiler holds a stage in registers across the loop (120 instead
+        // of 96), and one row is 1 to 5 % faster (timed on RTX 8000).
+        if (step * kRowKernelTiles + tile < stages) {
+          load(stage, kb, tile);
+        }
+#pragma unroll
+        for (int u = 0; u < kBlocksPerStep; ++u) {
+          const BlockPairs lo = expand_block(stage.q_lo[u]);
+          const BlockPairs hi = expand_block(stage.q_hi[u]);
+          const float f_lo =
+              e8m0_to_f32(static_cast<uint8_t>(stage.word_lo >> (8 * u))) *
+              kFp8UnscaledGain;
+          const float f_hi =
+              e8m0_to_f32(static_cast<uint8_t>(stage.word_hi >> (8 * u))) *
+              kFp8UnscaledGain;
+          float block[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+          mma_block(block, lo, hi, x[u]);
+          total[tile][0] = fmaf(block[0], f_lo, total[tile][0]);
+          total[tile][1] = fmaf(block[2], f_hi, total[tile][1]);
+        }
+      }
+    }
+
+    if (t == 0) {
+#pragma unroll
+      for (int i = 0; i < kRowKernelTiles; ++i) {
+        partials[warp][i * kRows + g] = total[i][0];
+        partials[warp][i * kRows + g + 8] = total[i][1];
+      }
+    }
+    __syncthreads();
+    for (int e = tid; e < kCtaRows; e += Warps * 32) {
+      const int col = row0 + e;
+      if (col < n) {
+        float sum = 0.0f;
+#pragma unroll
+        for (int w = 0; w < Warps; ++w) sum += partials[w][e];
+        if (bias != nullptr) sum += __half2float(__ldg(bias + col));
+        output[col] = __float2half_rn(sum);
+      }
+    }
+    // The partial sums are read before the next unit of the CTA writes them.
+    if (unit + unit_stride < units) __syncthreads();
+  }
+}
+
+template <int Warps>
+OnecatStatus launch_row_variant(const OnecatGemmFp8Desc* desc, int sm_count,
+                                cudaStream_t stream) {
+  const int units = ceil_div(desc->n, kRowKernelTiles * kTileRows);
+  // Two CTAs per SM at most, each with as few units as the others.
+  const int units_per_cta = ceil_div(units, 2 * sm_count);
+  fp8_mx32_row_sm75_kernel<Warps>
+      <<<ceil_div(units, units_per_cta), Warps * 32, 0, stream>>>(
+          static_cast<const uint8_t*>(desc->weight_codes),
+          static_cast<const uint8_t*>(desc->weight_scales),
+          static_cast<const half*>(desc->input),
+          static_cast<const half*>(desc->bias),
+          static_cast<half*>(desc->output), desc->n, desc->k);
+  return check_kernel_launch("fp8_mx32_row_sm75_kernel");
+}
+
+OnecatStatus launch_row(const OnecatGemmFp8Desc* desc, int sm_count,
+                        cudaStream_t stream) {
+  // The warps fix the summation order: the rule of launch_tc over 16-row tiles.
+  return ceil_div(desc->n, kTileRows) <= sm_count
+             ? launch_row_variant<8>(desc, sm_count, stream)
+             : launch_row_variant<4>(desc, sm_count, stream);
+}
+
 // The four E8M0-scaled weights of one code word.
 __device__ __forceinline__ void weights_x4(uint32_t codes, float scale,
                                            float (&w)[4]) {
@@ -594,8 +748,11 @@ bool mx32_direct_rows_sm75(const OnecatGemmFp8Desc* desc, int sm_count) {
 OnecatStatus launch_fp8_mx32_direct_sm75(const OnecatGemmFp8Desc* desc,
                                          int sm_count, cudaStream_t stream) {
   // grid.y of the tensor-core launch counts CTA columns of 16 tokens.
-  const bool rows_served = desc->m >= 2 && desc->m <= 2 * kTokenGroup * 65535;
+  const bool rows_served = desc->m >= 1 && desc->m <= 2 * kTokenGroup * 65535;
   if (tensor_cores_take(desc, sm_count) && rows_served) {
+    if (desc->m == 1 && desc->k >= kRowKernelMinK && scale_words(desc)) {
+      return launch_row(desc, sm_count, stream);
+    }
     return launch_tc(desc, sm_count, stream);
   }
   return launch_gemv(desc, stream);

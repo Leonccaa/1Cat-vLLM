@@ -293,6 +293,7 @@ constexpr OnecatAbiLayoutEntry kAbiLayoutTable[] = {
     ONECAT_ABI_FIELD(OnecatGemmFp16Desc, k), ONECAT_ABI_FIELD(OnecatGemmFp16Desc, alpha),
     ONECAT_ABI_FIELD(OnecatGemmFp16Desc, beta), ONECAT_ABI_FIELD(OnecatGemmFp16Desc, out_fp32),
     ONECAT_ABI_FIELD(OnecatGemmFp16Desc, accumulate_fp32),
+    ONECAT_ABI_FIELD(OnecatGemmFp16Desc, row_invariant),
     ONECAT_ABI_SIZE(OnecatGemmNvfp4Desc),
     ONECAT_ABI_FIELD(OnecatGemmNvfp4Desc, input), ONECAT_ABI_FIELD(OnecatGemmNvfp4Desc, weight_codes),
     ONECAT_ABI_FIELD(OnecatGemmNvfp4Desc, weight_scales), ONECAT_ABI_FIELD(OnecatGemmNvfp4Desc, global_scale),

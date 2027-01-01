@@ -6,7 +6,7 @@
 
 use std::ffi::{c_char, c_void};
 
-pub const ONECAT_ABI_VERSION: u32 = 20406;
+pub const ONECAT_ABI_VERSION: u32 = 20407;
 pub const ONECAT_NCCL_ID_BYTES: usize = 128;
 
 // ============================================================================
@@ -546,6 +546,7 @@ pub struct OnecatGemmFp16Desc {
     pub beta: f32,
     pub out_fp32: bool,
     pub accumulate_fp32: bool,
+    pub row_invariant: bool,
 }
 
 impl Default for OnecatGemmFp16Desc {
@@ -562,6 +563,7 @@ impl Default for OnecatGemmFp16Desc {
             beta: 0.0,
             out_fp32: false,
             accumulate_fp32: false,
+            row_invariant: false,
         }
     }
 }

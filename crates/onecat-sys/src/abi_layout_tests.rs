@@ -2528,6 +2528,11 @@ const EXPECTED_LAYOUT: &[(&str, Option<&str>, usize)] = &[
         offset_of!(ffi::OnecatGemmFp16Desc, accumulate_fp32),
     ),
     (
+        "OnecatGemmFp16Desc",
+        Some("row_invariant"),
+        offset_of!(ffi::OnecatGemmFp16Desc, row_invariant),
+    ),
+    (
         "OnecatGemmNvfp4Desc",
         None,
         size_of::<ffi::OnecatGemmNvfp4Desc>(),

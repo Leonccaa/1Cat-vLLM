@@ -286,6 +286,35 @@ __global__ __launch_bounds__(64, 4) void remap_ids_i32_kernel(
   }
 }
 
+// A row_invariant call (ops_gemm.h): the backend's one route for its N and K,
+// in groups of the rows that route takes at once.
+OnecatStatus launch_row_invariant_groups(const OnecatGemmFp16Desc* desc,
+                                         cudaStream_t cu_stream) {
+  const bool aligned16 = ((reinterpret_cast<uintptr_t>(desc->a) & 15u) == 0u) &&
+                         ((reinterpret_cast<uintptr_t>(desc->b) & 15u) == 0u);
+  if ((desc->k % 64) != 0 || !aligned16 || desc->beta != 0.0f ||
+      desc->bias != nullptr) {
+    onecat::detail::set_last_error(
+        "onecat_gemm_fp16: row_invariant needs K a multiple of 64, a and b on "
+        "16 bytes, beta 0 and no bias");
+    return ONECAT_ERR_UNSUPPORTED;
+  }
+  constexpr int32_t kGroupRows = 8;
+  const size_t out_elem = desc->out_fp32 ? sizeof(float) : sizeof(half);
+  for (int32_t first = 0; first < desc->m; first += kGroupRows) {
+    OnecatGemmFp16Desc group = *desc;
+    group.a = static_cast<const half*>(desc->a) +
+              static_cast<size_t>(first) * desc->k;
+    group.c = static_cast<char*>(desc->c) +
+              static_cast<size_t>(first) * desc->n * out_elem;
+    group.m = std::min(kGroupRows, desc->m - first);
+    const OnecatStatus st =
+        onecat::sm70::fp16_detail::launch_fp16_row_invariant(&group, cu_stream);
+    if (st != ONECAT_OK) return st;
+  }
+  return ONECAT_OK;
+}
+
 }  // namespace
 
 extern "C" OnecatStatus onecat_gemm_fp16(OnecatSession sess,
@@ -330,6 +359,10 @@ extern "C" OnecatStatus onecat_gemm_fp16(OnecatSession sess,
           desc->beta);
     }
     return check_kernel_launch("fp16_gemm_k0_kernel");
+  }
+
+  if (desc->row_invariant) {
+    return launch_row_invariant_groups(desc, cu_stream);
   }
 
   {

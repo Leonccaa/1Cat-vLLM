@@ -183,6 +183,7 @@ impl Conv3dLayer {
                 beta: 0.0,
                 out_fp32: false,
                 accumulate_fp32: true,
+                row_invariant: false,
             };
             linear::gemm_fp16(s, &d, s.compute_stream())?;
         } else {
@@ -227,6 +228,7 @@ impl Conv3dLayer {
                     beta: 0.0,
                     out_fp32: false,
                     accumulate_fp32: true,
+                    row_invariant: false,
                 };
                 linear::gemm_fp16(s, &d, s.compute_stream())?;
                 row += chunk;

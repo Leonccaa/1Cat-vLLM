@@ -21,9 +21,11 @@
 // Rows are independent of the call they are part of: the order in which the K
 // products of one output are summed depends on N, K and the SM count of the
 // device only (the warps that split K), never on M or on the position of the
-// row. A row therefore gives the same bytes at every M >= 2 this path serves,
-// which is what the CUDA-core GEMV it replaces guarantees. M = 1 stays on that
-// GEMV (one token wastes seven of the eight MMA columns) and sums in its order.
+// row. A row therefore gives the same bytes at every M this path serves. An
+// MX32 call of one row is served too (its kernel keeps the one token column it
+// needs), so a decode step and the rows of a verify step of the same request
+// have the same bytes. With FP32 scales M = 1 stays on the CUDA-core GEMV,
+// which sums in its own order.
 #pragma once
 
 #include <cuda_runtime.h>
@@ -69,10 +71,10 @@ constexpr int fp8_tc_kb_shift(int k, int block_k) {
 }
 
 // What the kernel reads by the sizes of a call onecat_gemm_fp8 has validated
-// (M, N, K >= 1) and resolved (block sizes >= 1): two tokens or more, whole
-// 16-K chunks, a scale grid it can index.
+// (M, N, K >= 1) and resolved (block sizes >= 1): whole 16-K chunks and a scale
+// grid it can index.
 constexpr bool fp8_tc_sizes_served(int m, int k, int block_k) {
-  return m >= 2 && m <= kFp8TcMaxTokens && k % kFp8TcKChunk == 0 &&
+  return m >= 1 && m <= kFp8TcMaxTokens && k % kFp8TcKChunk == 0 &&
          fp8_tc_kb_shift(k, block_k) >= 0;
 }
 
@@ -93,6 +95,9 @@ inline bool fp8_tc_decode_served(const OnecatGemmFp8Desc* desc, int block_k) {
   const bool aligned16 =
       ((reinterpret_cast<uintptr_t>(desc->weight_codes) & 15u) == 0u) &&
       ((reinterpret_cast<uintptr_t>(desc->input) & 15u) == 0u);
+  // One token runs here with the E8M0 byte scales of MX32 only; with FP32
+  // scales it stays on the CUDA-core GEMV.
+  if (desc->m == 1 && desc->layout != ONECAT_LAYOUT_FP8_MX32) return false;
   return aligned16 && fp8_tc_sizes_served(desc->m, desc->k, block_k);
 }
 

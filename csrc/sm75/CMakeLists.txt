@@ -175,6 +175,8 @@ onecat_sm75_add_test(test_hc_down_silu "${ONECAT_CORE_DIR}/tests/test_hc_down_si
 onecat_sm75_add_test(test_qsa_union_plan "${ONECAT_CORE_DIR}/tests/test_qsa_union_plan.cu")
 target_compile_definitions(test_qsa_union_plan PRIVATE ONECAT_QSA_PLAN_G8)
 onecat_sm75_add_test(test_fp8_mx32 "${ONECAT_CORE_DIR}/tests/test_fp8_mx32.cu")
+onecat_sm75_add_test(test_fp16_row_invariant
+  "${ONECAT_CORE_DIR}/tests/test_fp16_row_invariant.cu")
 
 file(GLOB ONECAT_SM75_TEST_SRCS CONFIGURE_DEPENDS
   "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_*.cu"

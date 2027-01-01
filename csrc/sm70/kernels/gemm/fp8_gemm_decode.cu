@@ -942,10 +942,10 @@ OnecatStatus launch_fp8_direct_kernel(const OnecatGemmFp8Desc* desc,
   }
 
 #if !defined(ONECAT_TARGET_SM75)
-  // Tensor cores from M = 2 (fp8_dense_tc.h): one MMA serves 8 tokens, the
-  // CUDA-core GEMV below pays every token on its own. Volta only: the Turing
-  // library (ONECAT_TARGET_SM75) keeps the GEMV until it has a kernel of its
-  // own.
+  // Tensor cores from M = 2, for MX32 from M = 1 (fp8_dense_tc.h): one MMA
+  // serves 8 tokens, the CUDA-core GEMV below pays every token on its own.
+  // Volta only: the Turing library (ONECAT_TARGET_SM75) keeps the GEMV until it
+  // has a kernel of its own.
   if (fp8_tc_decode_served(desc, block_k)) {
     // The CTA shape follows the SMs of the device the call runs on, which the
     // caller made current.

@@ -77,8 +77,8 @@ static_assert(fp8_tc_sizes_served(40, 4096, 4096));
 static_assert(fp8_tc_sizes_served(5, 160, 64));
 // A scale column wider than K (the block size a caller passes by default).
 static_assert(fp8_tc_sizes_served(5, 96, 128));
-// Not served: one token, K off the 16 raster, K blocks the kernel cannot index.
-static_assert(!fp8_tc_sizes_served(1, 2048, 128));
+// Not served: no token, K off the 16 raster, K blocks the kernel cannot index.
+static_assert(!fp8_tc_sizes_served(0, 2048, 128));
 static_assert(!fp8_tc_sizes_served(8, 2040, 128));
 static_assert(!fp8_tc_sizes_served(8, 24, 128));
 static_assert(!fp8_tc_sizes_served(8, 2048, 16));
@@ -138,8 +138,8 @@ void check_rule_m_independent() {
   int checked = 0;
   for (const int k : ks) {
     for (const int block_k : blocks) {
-      const bool served = fp8_tc_sizes_served(2, k, block_k);
-      for (int m = 3; m <= 64; ++m) {
+      const bool served = fp8_tc_sizes_served(1, k, block_k);
+      for (int m = 2; m <= 64; ++m) {
         if (fp8_tc_sizes_served(m, k, block_k) != served) {
           std::printf("[FAIL] route depends on M: K=%d block_k=%d M=%d\n", k,
                       block_k, m);

@@ -518,6 +518,7 @@ impl UnifiedLmHead {
                         beta: 0.0,
                         out_fp32: false,
                         accumulate_fp32: true,
+                        row_invariant: false,
                     };
                     ops_linear::gemm_fp16(sess, &desc, stream)
                 }

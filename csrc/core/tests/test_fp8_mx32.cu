@@ -22,7 +22,8 @@
 //       128-K step, one block of K, scales off their word boundary; nothing
 //       written behind the output, nothing used from behind the scales, and an
 //       input off a 16-byte boundary
-//   T4  a row has the same bytes at every M from 2 to 48 on the direct path;
+//   T4  a row has the same bytes at every M from 1 to 48 on the direct path,
+//       the MXFP8 weights of GLM-5.3-Flash included;
 //       the weights the tensor-core GEMM serves take it: their output differs
 //       somewhere from that of the CUDA-core GEMV, which sums in its own order
 //   T5  more than 16 rows with a prefill workspace, up to kDirectMaxRows: the
@@ -338,6 +339,9 @@ std::vector<__half> run_guarded(const Ctx& c, const Weight& w, bool byte_scales,
 // cuBLAS wherever both take it.
 bool same_kernels(const Ctx& c, const Weight& w, const GemmArgs& a) {
   if (c.turing) return false;
+  // One row of byte scales takes the tensor cores where codes and input allow;
+  // with FP32 scales it stays on the CUDA-core GEMV.
+  if (a.m == 1 && a.code_pad % 16 == 0 && a.input_pad % 8 == 0) return false;
   if (a.m <= kDecodeMaxRows || a.workspace == nullptr || a.m > kDirectMaxRows)
     return true;
   return a.input_pad % 8 == 0 &&
@@ -742,7 +746,7 @@ void test_edges(const Ctx& c) {
 // ---------------------------------------------------------------------------
 
 // The rows of an M = 48 call without a workspace against calls of the first M
-// rows for every M from 2 to 47, all rows of each, and of the last M rows for
+// rows for every M from 1 to 47, all rows of each, and of the last M rows for
 // every M up to 15. Where the call of 17 to 48 rows with a workspace stays on
 // the direct path, it must give the same bytes too. The CUDA-core GEMV sums the
 // K products in another order than the tensor-core GEMM: where the latter
@@ -760,7 +764,12 @@ void test_row_invariance(const Ctx& c) {
                           // per SM of 72, on the tensor cores from K 2048 on.
                           {"N 1153, one tile past 72 SMs", 1153, 2048},
                           {"N 2048, K 2048", 2048, 2048},
-                          {"N 2048, K 1920 (below K 2048)", 2048, 1920}};
+                          {"N 2048, K 1920 (below K 2048)", 2048, 1920},
+                          {"GLM kda_qkv, dense gate_up", 24576, 4096},
+                          {"GLM kda_o whole", 4096, 8192},
+                          {"GLM dense down_proj", 4096, 12288},
+                          {"GLM lm_head half", 77440, 4096},
+                          {"GLM lm_head", 154880, 4096}};
   DevBuf ws(c.sess, 64u << 20);
   uint64_t seed = 7000;
   for (const Shape& s : shapes) {
@@ -780,7 +789,7 @@ void test_row_invariance(const Ctx& c) {
       }
       compared += part.size();
     };
-    for (int m = 2; m < kDirectMaxRows; ++m) {
+    for (int m = 1; m < kDirectMaxRows; ++m) {
       a.m = m;
       a.input = &d_all;
       compare(run_guarded(c, w, true, a, s.name), 0);
@@ -801,7 +810,7 @@ void test_row_invariance(const Ctx& c) {
     }
     EXPECT(diff == 0, "%s: %zu of %zu outputs depend on the call", s.name, diff,
            compared);
-    std::printf("[%s] %-46s %zu outputs the same at M = 2..48\n",
+    std::printf("[%s] %-46s %zu outputs the same at M = 1..48\n",
                 diff == 0 ? " OK " : "FAIL", s.name, compared);
     a.m = kRows;
     a.input = &d_all;

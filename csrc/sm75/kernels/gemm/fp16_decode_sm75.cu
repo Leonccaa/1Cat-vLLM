@@ -725,6 +725,25 @@ OnecatStatus try_launch_fp16_decode(OnecatSession sess,
   return st;
 }
 
+// Turing: below the N from which five rows take other kernels than one row
+// (256) every row count takes the CUDA-core GEMV, whose rows do not depend on
+// M; from there the tensor-core GEMM (fp16_tc_sm75.cu) takes every row count.
+OnecatStatus launch_fp16_row_invariant(const OnecatGemmFp16Desc* desc,
+                                       cudaStream_t cu_stream) {
+  if (desc->n >= onecat::sm75::fp16_tc::kTcMainStepMinN) {
+    return onecat::sm75::fp16_tc::launch_few_rows(desc, cu_stream);
+  }
+  const auto* a = static_cast<const half*>(desc->a);
+  const auto* b = static_cast<const half*>(desc->b);
+  return desc->out_fp32
+             ? dispatch_fp16_decode_sm75<true>(a, b, desc->c, nullptr, desc->m,
+                                               desc->n, desc->k, desc->alpha,
+                                               0.0f, cu_stream)
+             : dispatch_fp16_decode_sm75<false>(a, b, desc->c, nullptr, desc->m,
+                                                desc->n, desc->k, desc->alpha,
+                                                0.0f, cu_stream);
+}
+
 OnecatStatus launch_fp16_bk64_n32_m8_splitk(
     const half* a, const half* b, half* c, float* splitk_partial,
     unsigned int* /*splitk_done*/, int m, int n, int k, int split_k,

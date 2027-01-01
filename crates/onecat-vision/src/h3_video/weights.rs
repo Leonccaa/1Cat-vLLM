@@ -128,6 +128,7 @@ impl LoraShard {
             beta: 1.0,
             out_fp32: false,
             accumulate_fp32: true,
+            row_invariant: false,
         };
         linear::gemm_fp16(s, &d, stream)?;
         Ok(())
@@ -634,6 +635,7 @@ impl Linear {
             beta,
             out_fp32: false,
             accumulate_fp32: true,
+            row_invariant: false,
         };
         linear::gemm_fp16(s, &d, s.compute_stream())?;
         Ok(())

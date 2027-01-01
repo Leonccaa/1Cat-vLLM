@@ -1129,6 +1129,28 @@ OnecatStatus try_launch_fp16_decode(OnecatSession sess,
   return ONECAT_OK;
 }
 
+// Volta: the tensor-core GEMM, whose sum over K is fixed by N, K and the SM
+// count. Up to 64 outputs on a long K it is well behind the CUDA-core GEMV with
+// one CTA per (row, output), which every row count takes there.
+OnecatStatus launch_fp16_row_invariant(const OnecatGemmFp16Desc* desc,
+                                       cudaStream_t cu_stream) {
+  if (desc->n > 64 || desc->k < 1024) {
+    return launch_fp16_tc_decode(desc, cu_stream);
+  }
+  const auto* a = static_cast<const half*>(desc->a);
+  const auto* b = static_cast<const half*>(desc->b);
+  const dim3 grid(static_cast<unsigned int>(desc->n),
+                  static_cast<unsigned int>(desc->m));
+  if (desc->out_fp32) {
+    fp16_gemv_tiny_nm_sm70_kernel<true><<<grid, 128, 0, cu_stream>>>(
+        a, b, nullptr, desc->c, desc->m, desc->n, desc->k, desc->alpha, 0.0f);
+  } else {
+    fp16_gemv_tiny_nm_sm70_kernel<false><<<grid, 128, 0, cu_stream>>>(
+        a, b, nullptr, desc->c, desc->m, desc->n, desc->k, desc->alpha, 0.0f);
+  }
+  return check_kernel_launch("fp16_gemv_tiny_nm_sm70_kernel");
+}
+
 OnecatStatus try_launch_fp16_strided_batched_decode(
     const OnecatGemmFp16StridedBatchedDesc* desc, cudaStream_t cu_stream,
     bool* handled) {

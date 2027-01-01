@@ -18,27 +18,42 @@ template <typename ScaleT>
 OnecatStatus launch_fp8_tc_shape(const OnecatGemmFp8Desc* desc,
                                  const Fp8TcShape& shape, int block_n,
                                  int block_k, cudaStream_t stream) {
+  // One row reaches this path with byte scales only (fp8_tc_decode_served).
+  if constexpr (std::is_same_v<ScaleT, uint8_t>) {
+    if (desc->m == 1) {
+      if (shape.warps == 8) {
+        return launch_fp8_tc_kernel<8, 1, 1, true, ScaleT>(desc, block_n,
+                                                           block_k, stream);
+      }
+      return shape.row_tiles == 2 ? launch_fp8_tc_kernel<4, 2, 1, true, ScaleT>(
+                                        desc, block_n, block_k, stream)
+                                  : launch_fp8_tc_kernel<4, 1, 1, true, ScaleT>(
+                                        desc, block_n, block_k, stream);
+    }
+  }
   if (shape.warps == 8) {
-    return shape.token_groups == 2 ? launch_fp8_tc_kernel<8, 1, 2, ScaleT>(
-                                         desc, block_n, block_k, stream)
-                                   : launch_fp8_tc_kernel<8, 1, 1, ScaleT>(
-                                         desc, block_n, block_k, stream);
+    return shape.token_groups == 2
+               ? launch_fp8_tc_kernel<8, 1, 2, false, ScaleT>(desc, block_n,
+                                                              block_k, stream)
+               : launch_fp8_tc_kernel<8, 1, 1, false, ScaleT>(desc, block_n,
+                                                              block_k, stream);
   }
   if (shape.row_tiles == 2 && shape.token_groups == 2) {
-    return launch_fp8_tc_kernel<4, 2, 2, ScaleT>(desc, block_n, block_k,
-                                                 stream);
+    return launch_fp8_tc_kernel<4, 2, 2, false, ScaleT>(desc, block_n, block_k,
+                                                        stream);
   }
   // Two row tiles with one token group: a shape of the byte scales only.
   if constexpr (std::is_same_v<ScaleT, uint8_t>) {
     if (shape.row_tiles == 2) {
-      return launch_fp8_tc_kernel<4, 2, 1, ScaleT>(desc, block_n, block_k,
-                                                   stream);
+      return launch_fp8_tc_kernel<4, 2, 1, false, ScaleT>(desc, block_n,
+                                                          block_k, stream);
     }
   }
-  return shape.token_groups == 2 ? launch_fp8_tc_kernel<4, 1, 2, ScaleT>(
-                                       desc, block_n, block_k, stream)
-                                 : launch_fp8_tc_kernel<4, 1, 1, ScaleT>(
-                                       desc, block_n, block_k, stream);
+  return shape.token_groups == 2
+             ? launch_fp8_tc_kernel<4, 1, 2, false, ScaleT>(desc, block_n,
+                                                            block_k, stream)
+             : launch_fp8_tc_kernel<4, 1, 1, false, ScaleT>(desc, block_n,
+                                                            block_k, stream);
 }
 
 }  // namespace

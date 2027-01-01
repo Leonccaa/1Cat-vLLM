@@ -1125,6 +1125,13 @@ OnecatStatus try_launch_fp16_decode(OnecatSession sess,
   return st;
 }
 
+OnecatStatus launch_fp16_row_invariant(const OnecatGemmFp16Desc* /*desc*/,
+                                       cudaStream_t /*cu_stream*/) {
+  onecat::detail::set_last_error(
+      "onecat_gemm_fp16: row_invariant has no route on this device");
+  return ONECAT_ERR_UNSUPPORTED;
+}
+
 }  // namespace onecat::sm70::fp16_detail
 
 extern "C" {

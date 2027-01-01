@@ -13,7 +13,7 @@
 extern "C" {
 #endif
 
-#define ONECAT_ABI_VERSION 20406u
+#define ONECAT_ABI_VERSION 20407u
 
 typedef enum OnecatStatus {
   ONECAT_OK = 0,
