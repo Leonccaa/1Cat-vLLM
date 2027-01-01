@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: LicenseRef-MITNC-1.0
 // Copyright (c) 2025-2026 1CatAI and contributors
-// 1Cat-vLLM 2.0.0 — L2 Attention: tensor-core prefill of the latent MLA
+// 1Cat-vLLM 2.0.0 — L2 Attention: tensor-core kernels of the latent MLA
 // attention over the per-64-group INT8 latent cache. Shared by the Volta
 // kernel (csrc/sm70 `mla_latent_int8_tc.cu`, 8x8x4 tensor cores) and the Turing
 // kernel (csrc/sm75 `mla_latent_int8_sm75.cu`, mma.m16n8k8 + ldmatrix).
@@ -17,6 +17,15 @@
 // written, probabilities written); Volta with two groups per CTA adds a named
 // barrier of the two warps that share a key tile, before the scores. The top-k
 // list is compacted per segment (skipped entries cost nothing), in list order.
+//
+// Up to kTcSplitMaxTokens tokens the launch splits every token's key list: a CTA runs the chunks of
+// one part for one head group (`tc_part_range`), leaves its softmax state and unnormalised output in
+// the workspace and marks its arrival. The CTA of a token and head group that arrives last adds up
+// the parts in part order and writes the output (`tc_join_parts`). One kernel launch does it all, and
+// no CTA waits for another. The parts depend on the token and on the launch's part count, never on
+// the number of tokens, and the sum not on which CTA forms it, so a row has the same bytes whatever
+// else the call holds. A list too short for two parts is one part, whose CTA writes the output
+// straight away.
 // STRICT HYGIENE: Zero Torch / Python / getenv, lmem == 0.
 #pragma once
 
@@ -62,6 +71,17 @@ inline constexpr int kTcSeg = 2 * kTcThreads;       // top-k entries per compact
 inline constexpr int kTcKeys = 16;
 static_assert(kTcKeys == 16, "the chunk kernels are laid out for 16 keys per chunk");
 
+// Split-K: the largest number of tokens of a launch that is split, the most parts a token is cut
+// into, and the fewest chunks a part holds. A part has a fixed cost of its own (q, one softmax
+// state, 2 KiB of partial results per head), so a short list gets fewer of them. More parts make
+// one and two tokens faster and eight tokens slower (measured on 80 and 72 SMs with 32 to 96
+// heads and lists of 100 to 2051 keys; tests/bench_mla_latent_tc.cu).
+inline constexpr int kTcSplitMaxTokens = 8;
+inline constexpr int kTcMaxParts = 8;
+inline constexpr int kTcPartChunks = 8;
+// Entries of the table of parts per list (`TcPartsOf`), in steps of kTcPartChunks chunks.
+inline constexpr int kTcListSteps = 16;
+
 // Shared-memory layout of one CTA of `kGroups` head groups (16 heads, 8
 // warps each), a probability row stride of `kPld` halves and `kTileBufs`
 // FP16 key tiles per slice. Partial scores: row (warp * 16 + head), kTcKeys
@@ -78,6 +98,75 @@ struct TcSmem {
       kProbs + size_t(kGroups) * kTcHeads * kPld * 2;
   static constexpr size_t kBytes = kRows + size_t(kTcSeg) * sizeof(int32_t);
 };
+
+// Table of the parts of a list by its chunks: four bits for every kTcPartChunks chunks up to
+// kTcListSteps times as many, the last ones for every longer list too. One word, because an array
+// indexed in the kernel would put its arguments on the stack.
+struct TcPartsOf {
+  unsigned long long packed;
+
+  __host__ __device__ int32_t operator()(int32_t chunks) const {
+    const int32_t steps = chunks / kTcPartChunks;
+    const int32_t entry = (steps < 1 ? 1 : steps > kTcListSteps ? kTcListSteps : steps) - 1;
+    return static_cast<int32_t>((packed >> (4 * entry)) & 15u);
+  }
+};
+static_assert(4 * kTcListSteps <= 64 && kTcMaxParts <= 15);
+
+// The workspace of a split launch and its table of parts. A slot is (token, head group, part).
+struct MlaLatentTcPartials {
+  float4* o;                      // [slots, 8, kTcThreads] unnormalised output, as the lanes hold it
+  float2* ml;                     // [slots, kTcHeads] softmax maximum (log2 units) and sum
+  unsigned long long* arrived;    // [tokens, head groups] finished parts (`tc_arrives_last`)
+  int32_t parts;                  // slots per token and head group: the most parts of a list
+  TcPartsOf parts_of;             // filled by the launch
+};
+
+inline constexpr int kTcLaneQuads = kTcHeads * kTcDim / (4 * kTcThreads);  // float4 per lane: 8
+
+inline size_t tc_head_groups(int32_t heads) {
+  return static_cast<size_t>((heads + kTcHeads - 1) / kTcHeads);
+}
+
+// Bytes of that workspace.
+inline size_t tc_partials_bytes(int32_t tokens, int32_t heads, int32_t parts) {
+  const size_t groups = static_cast<size_t>(tokens) * tc_head_groups(heads);
+  return groups * parts * (kTcLaneQuads * kTcThreads * sizeof(float4) + kTcHeads * sizeof(float2)) +
+         groups * sizeof(unsigned long long);
+}
+
+inline MlaLatentTcPartials tc_partials(void* workspace, int32_t tokens, int32_t heads,
+                                       int32_t parts) {
+  const size_t slots = static_cast<size_t>(tokens) * tc_head_groups(heads) * parts;
+  float4* o = static_cast<float4*>(workspace);
+  float2* ml = reinterpret_cast<float2*>(o + slots * kTcLaneQuads * kTcThreads);
+  return MlaLatentTcPartials{
+      o, ml, reinterpret_cast<unsigned long long*>(ml + slots * kTcHeads), parts, {}};
+}
+
+// Time of a launch of `ctas` CTAs with keys on `sm_count` SMs, in quarters of the time of a launch
+// with one CTA per SM. Defined by the library's architecture.
+int32_t mla_latent_int8_tc_waves(int32_t ctas, int32_t sm_count);
+
+// The table for launches of `max_parts` parts at most on a device of `sm_count` SMs. A list is cut
+// only as far as a launch of kTcSplitMaxTokens tokens, the largest grid, gains by it; a CTA costs as
+// much as kCtaChunks chunks besides its own keys (measured on both architectures). The number of
+// tokens of the launch itself must not enter.
+inline TcPartsOf tc_parts_of(int32_t max_parts, int32_t heads, int32_t sm_count) {
+  constexpr int32_t kCtaChunks = 8;
+  const int32_t ctas = kTcSplitMaxTokens * static_cast<int32_t>(tc_head_groups(heads));
+  const auto cost = [&](int32_t chunks, int32_t parts) {  // times parts
+    return mla_latent_int8_tc_waves(ctas * parts, sm_count) * (chunks + parts * kCtaChunks);
+  };
+  TcPartsOf table{};
+  for (int32_t i = 1; i <= kTcListSteps; ++i) {
+    const int32_t chunks = i * kTcPartChunks;
+    int32_t parts = min(max_parts, i);
+    while (parts > 1 && cost(chunks, parts) >= parts * cost(chunks, 1)) --parts;
+    table.packed |= static_cast<unsigned long long>(parts) << (4 * (i - 1));
+  }
+  return table;
+}
 
 // Number of top-k entries a token may read and its sequence's block row.
 struct TcToken {
@@ -101,13 +190,14 @@ static __device__ __forceinline__ TcToken tc_token(const MlaLatentTcArgs& a,
   return t;
 }
 
-// Cache row of top-k entry `e`, or -1 when the entry is skipped (out of the
-// list, -1, a future position, an unmapped block), by `mla_comp_row` like the scalar kernel.
+// Cache row of top-k entry `e`, or -1 when the entry is skipped (at or past `end`, which is at most
+// the list's length, -1, a future position, an unmapped block), by `mla_comp_row` like the scalar
+// kernel.
 // The compacted list holds 32-bit rows: 2^31 rows of 512 codes are a terabyte of cache.
 static __device__ __forceinline__ int32_t tc_resolve(const MlaLatentTcArgs& a,
                                                      const TcToken& t,
-                                                     int32_t e) {
-  if (t.seq_bt == nullptr || e >= a.topk) return -1;
+                                                     int32_t e, int32_t end) {
+  if (t.seq_bt == nullptr || e >= end) return -1;
   int64_t row = 0;
   if (!mla_comp_row(t.seq_bt, __ldg(t.topk + e), t.comp_limit, t.comp_bs,
                     a.max_blocks_per_seq, &row))
@@ -115,13 +205,60 @@ static __device__ __forceinline__ int32_t tc_resolve(const MlaLatentTcArgs& a,
   return static_cast<int32_t>(row);
 }
 
-// Compacts entries [base, base + kTcSeg) into s_rows (list order kept, so the
+// Chunks of the list of a token with `comp_limit` visible latent rows.
+static __device__ __forceinline__ int32_t tc_list_chunks(const MlaLatentTcArgs& a,
+                                                         int32_t comp_limit) {
+  return (min(a.topk, comp_limit) + kTcKeys - 1) / kTcKeys;
+}
+
+// Whether any token of the launch cuts its list into more than `part` parts. Every thread of the
+// CTA calls it, with at least as many threads as the launch has tokens; it ends with a CTA barrier.
+// A token without a sequence counts by its position alone, which can only say yes too often.
+static __device__ __forceinline__ bool tc_launch_has_part(const MlaLatentTcArgs& a,
+                                                          const MlaLatentTcPartials& p,
+                                                          int32_t part) {
+  const int32_t pos =
+      __ldg(a.positions + static_cast<int32_t>(threadIdx.x) % a.num_tokens);
+  const int32_t comp_limit = pos >= 0 ? (pos + 1) / a.ratio : 0;
+  return __syncthreads_or(part < p.parts_of(tc_list_chunks(a, comp_limit)));
+}
+
+// Entries [begin, end) of the list that part `part` of the launch reads; false for a part without
+// keys. `used` is the number of parts of this token, from the launch's table by the chunks of its
+// visible positions (at most the list's length); they are cut as equal as they come. The last part
+// reads on to the end of the list if an entry there is visible, so a list with entries further back
+// loses none; one look replaces the compaction of a tail without any. Every thread of the CTA calls
+// it (`kThreads` of them), which ends with a CTA barrier for the last part.
+template <int kThreads>
+static __device__ __forceinline__ bool tc_part_range(const MlaLatentTcArgs& a, const TcToken& t,
+                                                     const MlaLatentTcPartials& p, int32_t part,
+                                                     int32_t& used,
+                                                     int32_t& begin, int32_t& end) {
+  const int32_t chunks = tc_list_chunks(a, t.comp_limit);
+  used = p.parts_of(chunks);
+  if (part >= used) return false;
+  begin = chunks * part / used * kTcKeys;
+  if (part + 1 < used) {
+    end = chunks * (part + 1) / used * kTcKeys;
+    return true;
+  }
+  end = min(a.topk, chunks * kTcKeys);
+  bool visible = false;
+  for (int32_t e = end + static_cast<int32_t>(threadIdx.x); e < a.topk; e += kThreads) {
+    const int32_t pos = __ldg(t.topk + e);
+    visible = visible || (pos >= 0 && pos < t.comp_limit);
+  }
+  if (__syncthreads_or(visible)) end = a.topk;
+  return true;
+}
+
+// Compacts entries [base, base + kTcSeg), up to `end`, into s_rows (list order kept, so the
 // summation order is deterministic) and returns their count. `kThreads` CTA
 // threads resolve kTcSeg / kThreads entries each. Starts and ends with a CTA
 // barrier; `s_count` holds kTcSeg / 32 ints.
 template <int kThreads>
 static __device__ __forceinline__ int32_t tc_compact_segment(
-    const MlaLatentTcArgs& a, const TcToken& t, int32_t base,
+    const MlaLatentTcArgs& a, const TcToken& t, int32_t base, int32_t end,
     int32_t* s_rows, int32_t* s_count) {
   constexpr int kWarps = kThreads / 32;
   constexpr int kPer = kTcSeg / kThreads;
@@ -131,7 +268,7 @@ static __device__ __forceinline__ int32_t tc_compact_segment(
   unsigned bits[kPer];
 #pragma unroll
   for (int e = 0; e < kPer; ++e) {
-    r[e] = tc_resolve(a, t, base + e * kThreads + tid);
+    r[e] = tc_resolve(a, t, base + e * kThreads + tid, end);
     bits[e] = __ballot_sync(0xFFFFFFFFu, r[e] >= 0);
   }
   __syncthreads();  // the previous segment's rows are no longer read
@@ -236,6 +373,110 @@ static __device__ __forceinline__ void tc_publish_sum(float l, float* s_l,
   if ((lane & 15) == 0) s_l[2 * warp + (lane >> 4)] = l;
 }
 
+// Release and acquire at device scope. `__threadfence()` is the sequentially consistent fence, which
+// costs more and is not needed for a pair of CTAs.
+static __device__ __forceinline__ void tc_device_fence() {
+  asm volatile("fence.acq_rel.gpu;" : : : "memory");
+}
+
+// Counts a finished part of the `used` parts of a token and head group; true for the last one, which
+// takes the count back. The word needs no initial value, which other operations on the workspace
+// would destroy between two launches: a count is valid with the tag in the upper 56 bits, anything
+// else counts as none, which is also what every finished launch leaves behind. One thread per CTA
+// calls it, between two CTA barriers: its fences then order the stores of its whole CTA before the
+// arrival, and the arrivals of the others before the loads of the whole last CTA.
+static __device__ __forceinline__ bool tc_arrives_last(unsigned long long* arrived, int32_t used) {
+  static_assert(kTcMaxParts <= 0xFF);
+  constexpr unsigned long long kTag = 0x9E3779B97F4A7C00ull, kCount = 0xFFull;
+  tc_device_fence();
+  unsigned long long seen = *arrived;
+  for (;;) {
+    const unsigned long long next = ((seen & ~kCount) == kTag ? seen : kTag) + 1;
+    const bool last = (next & kCount) == static_cast<unsigned long long>(used);
+    const unsigned long long found = atomicCAS(arrived, seen, last ? 0ull : next);
+    if (found == seen) {
+      tc_device_fence();
+      return last;
+    }
+    seen = found;
+  }
+}
+
+// Joins the calling CTA's part with the others of its token and head group (`cta` = their index);
+// true for the one CTA that ends with the whole list in m, l (the first lane of a head) and o.
+// `out(i)` is element i (0 .. 4 * kTcLaneQuads - 1) of the lane's output and `row(i)` its head
+// within the group. Every thread of the CTA calls it; `s_factor` holds kTcMaxParts * kTcHeads
+// floats.
+template <typename Out, typename Row>
+static __device__ __forceinline__ bool tc_join_parts(const MlaLatentTcPartials& p, int32_t cta,
+                                                     int32_t part, int32_t used, int warp,
+                                                     int lane, float& m, float& l,
+                                                     float* s_factor, Out out, Row row) {
+  if (used == 1) return true;
+  __shared__ bool s_last;
+  const int tid = static_cast<int>(threadIdx.x);
+  const int h = 2 * warp + (lane >> 4);
+  const bool head_lane = (lane & 15) == 0;
+  const int64_t slot0 = static_cast<int64_t>(cta) * p.parts;
+  float4* const o0 = p.o + slot0 * (kTcLaneQuads * kTcThreads) + tid;  // the lane's share of part 0
+  float2* const ml0 = p.ml + slot0 * kTcHeads + h;
+  const auto own_quad = [&](int i) {
+    return make_float4(out(4 * i), out(4 * i + 1), out(4 * i + 2), out(4 * i + 3));
+  };
+#pragma unroll
+  for (int i = 0; i < kTcLaneQuads; ++i) {
+    o0[(part * kTcLaneQuads + i) * kTcThreads] = own_quad(i);
+  }
+  if (head_lane) ml0[part * kTcHeads] = make_float2(m, l);
+  __syncthreads();
+  if (tid == 0) s_last = tc_arrives_last(p.arrived + cta, used);
+  __syncthreads();
+  if (!s_last) return false;
+
+  // The factor of a part: its softmax maximum against that of the list. A part without a visible key
+  // has sum 0 and maximum -infinity.
+  if (head_lane) {
+    float2 ml[kTcMaxParts];
+    m = -INFINITY;
+#pragma unroll
+    for (int k = 0; k < kTcMaxParts; ++k) {
+      ml[k] = k < used ? ml0[k * kTcHeads] : make_float2(-INFINITY, 0.0f);
+      m = fmaxf(m, ml[k].x);
+    }
+    l = 0.0f;
+#pragma unroll
+    for (int k = 0; k < kTcMaxParts; ++k) {
+      const float f = ml[k].y > 0.0f ? tc_exp2(ml[k].x - m) : 0.0f;
+      l = fmaf(f, ml[k].y, l);
+      s_factor[k * kTcHeads + h] = f;
+    }
+  }
+  __syncthreads();
+  float sum[4 * kTcLaneQuads];
+#pragma unroll
+  for (int i = 0; i < 4 * kTcLaneQuads; ++i) sum[i] = 0.0f;
+#pragma unroll
+  for (int k = 0; k < kTcMaxParts; ++k) {
+    if (k >= used) break;
+    float4 v[kTcLaneQuads];
+#pragma unroll
+    for (int i = 0; i < kTcLaneQuads; ++i) {
+      v[i] = k == part ? own_quad(i) : o0[(k * kTcLaneQuads + i) * kTcThreads];
+    }
+    const float* const f = s_factor + k * kTcHeads;
+#pragma unroll
+    for (int i = 0; i < kTcLaneQuads; ++i) {
+      sum[4 * i] = fmaf(f[row(4 * i)], v[i].x, sum[4 * i]);
+      sum[4 * i + 1] = fmaf(f[row(4 * i + 1)], v[i].y, sum[4 * i + 1]);
+      sum[4 * i + 2] = fmaf(f[row(4 * i + 2)], v[i].z, sum[4 * i + 2]);
+      sum[4 * i + 3] = fmaf(f[row(4 * i + 3)], v[i].w, sum[4 * i + 3]);
+    }
+  }
+#pragma unroll
+  for (int i = 0; i < 4 * kTcLaneQuads; ++i) out(i) = sum[i];
+  return true;
+}
+
 // The arguments of the tensor-core kernels from the latent entry's descriptor (ratio 1: every
 // position is a top-k entry).
 inline MlaLatentTcArgs make_latent_tc_args(const OnecatMlaLatentInt8Desc& desc) {
@@ -261,6 +502,16 @@ inline MlaLatentTcArgs make_latent_tc_args(const OnecatMlaLatentInt8Desc& desc) 
 // two head groups per CTA from the grid size.
 OnecatStatus mla_latent_int8_tc_launch(const MlaLatentTcArgs& args, int dev,
                                        cudaStream_t stream);
+
+// The most parts the library's split launch cuts a token's list into, for calls of `heads` heads on
+// a device of `sm_count` SMs.
+int32_t mla_latent_int8_tc_max_parts(int32_t heads, int32_t sm_count);
+
+// The split-K launch of the library's architecture, with `partials` as its workspace. On Volta it
+// runs one head group per CTA.
+OnecatStatus mla_latent_int8_tc_split_launch(const MlaLatentTcArgs& args,
+                                             const MlaLatentTcPartials& partials, int dev,
+                                             cudaStream_t stream);
 
 // Volta library only (the launcher above, tests, benchmark): the kernel with `head_groups` (1 or 2) head groups per CTA.
 OnecatStatus mla_latent_int8_tc_launch_groups(const MlaLatentTcArgs& args,

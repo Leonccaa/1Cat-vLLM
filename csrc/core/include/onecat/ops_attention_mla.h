@@ -395,14 +395,15 @@ OnecatStatus onecat_dcp_mqa_kv_write(const OnecatDcpMqaKvWriteDesc* desc,
                                      OnecatStream stream);
 
 // ---- Latent MLA Attention over the Per-64-Group INT8 Latent Cache ----
-// NoPE latent attention (K == V). The scalar kernel (8 q heads per CTA, split-K
-// over the workspace for up to 8 tokens) runs while its split launch is small:
-// num_tokens * ceil(num_q_heads / 8) * 8 key-list parts at most one per SM of
-// the device for 3 to 8 tokens, twice as many parts at most three per SM for
-// one and two tokens. Beyond that, and without a workspace, the tensor-core
-// kernel of the library's architecture runs (16 q heads per CTA, no
-// workspace). That kernel loads `q_fp16` and `comp_cache_i8` in 16-byte
-// vectors: with one of the two not 16-byte aligned the call stays on the scalar
+// NoPE latent attention (K == V). The tensor-core kernel of the library's
+// architecture (16 q heads per CTA) runs every call. For up to 8 tokens it cuts
+// each key list into parts over `workspace`; the number of parts follows from the
+// heads, the SMs, the list and what `workspace_bytes` holds for 8 tokens (16-byte
+// aligned, 32896 bytes per part, token and 16 heads plus 8 bytes per token and 16
+// heads), never from num_tokens, so a row has the same bytes in every call of 1 to
+// 8 tokens with the same workspace size. Without room for two parts, and for more
+// than 8 tokens, it runs unsplit. It loads `q_fp16` and `comp_cache_i8` in 16-byte
+// vectors: with one of the two not 16-byte aligned the call runs on the scalar
 // kernel. A library without such a kernel runs every call on the scalar
 // kernel. The key rows come from the cache written by
 // `onecat_attn_paged_latent_write_int8` (ratio 1, dim 512, dcp_size 1). Block IDs
