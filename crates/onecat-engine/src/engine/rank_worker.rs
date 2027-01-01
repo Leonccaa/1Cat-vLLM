@@ -28,7 +28,7 @@ use super::types::{
 #[path = "rank_worker_aux.rs"]
 mod rank_worker_aux;
 use rank_worker_aux::{
-    execute_hicache_evicts_lockstep, execute_prefix_transfers, execute_state_l2_demotes_lockstep,
+    execute_prefix_transfers, execute_state_l2_demotes_lockstep,
     execute_state_slab_to_hicache_handoff_lockstep, execute_warm_vision_cache,
     prepare_step_lockstep, resolve_decode_graph_key, resolve_mtp_graph_bucket,
     run_mtp_prefill_sync, start_state_l2_demotes_ahead_lockstep, sync_in_round,
