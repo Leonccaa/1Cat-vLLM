@@ -97,6 +97,7 @@ impl StagedParts {
             query_start_loc,
             swa_slot_mapping: moved(ptrs.swa_slot_mapping, row),
             swa_block_table: moved(ptrs.swa_block_table, table),
+            row_sees: DevicePtr::null(), // Only rounds have trees.
         }
     }
 }
@@ -411,6 +412,7 @@ mod tests {
             query_start_loc: at(0x60_0000),
             swa_slot_mapping: swa,
             swa_block_table: swa,
+            row_sees: DevicePtr::null(),
         }
     }
 

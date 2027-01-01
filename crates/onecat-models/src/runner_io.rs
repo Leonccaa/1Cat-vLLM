@@ -139,6 +139,9 @@ pub struct MtpRoundInput {
     /// Optional per-sequence sampling spec (`[num_seqs]`) for lossless stochastic draft proposal `q`.
     /// Empty for pure-greedy rounds (zero overhead).
     pub draft_sampling: Vec<DraftSamplingSpec>,
+    /// What the target says to a row goes by that row alone: no request has penalties, a mask or
+    /// log-probabilities. The drafts may then be trees ([`crate::DraftTrees`]).
+    pub plain: bool,
 }
 
 /// Host-side descriptor for post-verify MTP KV & hidden-state sync.
@@ -148,12 +151,16 @@ pub struct MtpSyncInput {
     pub mtp_steps: i32,
     /// Row-major `[num_seqs, K + 1]` shifted target tokens (`[v_0..=v_j, 0..]`).
     pub sync_tokens: Vec<i32>,
-    /// Index `j in 0..=K` of the last accepted token per sequence (`[num_seqs]`).
+    /// Index `j in 0..=K` of the last accepted token per sequence (`[num_seqs]`). Empty when no
+    /// sequence went on and only [`Self::kept_rows`] has to be done.
     pub accept_indices: Vec<i32>,
     /// Stable per-sequence MTP slot index (`[num_seqs]`; `< 0` skips saving finished seqs).
     pub mtp_seq_slots: Vec<i32>,
     /// Active bucket size used during the immediately preceding Target Verify.
     pub bucket_size: Option<usize>,
+    /// Row-major `[num_seqs, K + 1]`, after a round over trees of drafts that took a side way: the row
+    /// whose token is the n-th behind the cached ones, -1 past the last. Empty: every token is in place.
+    pub kept_rows: Vec<i32>,
 }
 
 /// Host-side descriptor for one Same-GPU Mini-PD Prefill Lane chunk executed concurrently

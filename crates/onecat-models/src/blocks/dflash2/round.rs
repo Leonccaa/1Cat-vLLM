@@ -247,6 +247,16 @@ impl SharedDFlash2Engine {
         active_k: usize,
         stream: OnecatStream,
     ) -> Result<()> {
+        if let Some(tree) = self.tree.as_ref().filter(|t| t.grows(eff_b, active_k)) {
+            return tree.fill_rows(
+                DevicePtr::from_buf(&self.d_draft_out_ids),
+                self.ver_slot_ptr_mut(0),
+                self.ver_slot_ptr_mut(1),
+                self.ver_slot_ptr_mut(12),
+                (eff_b, active_k),
+                stream,
+            );
+        }
         ops_spec::spec_scatter_draft_tokens(
             DevicePtr::from_buf(&self.d_draft_out_ids),
             self.ver_slot_ptr_mut(0),
@@ -319,6 +329,10 @@ impl SharedDFlash2Engine {
         // Upload `d_ver_meta_slab` on `copy_stream` once prior round's MTP_SYNC finishes reading it.
         ops_mem::stream_wait_event(copy_stream, &self.ver_meta_safe_ev)?;
         self.upload_verify_meta_slab(layout.has_rope_delta, copy_stream)?;
+        let (eff_b, active_k) = (layout.eff_b, layout.active_k);
+        if let Some(tree) = self.tree.as_mut().filter(|t| t.grows(eff_b, active_k)) {
+            tree.choose(round.plain, layout.actual_b, eff_b, copy_stream)?;
+        }
         self.ver_meta_h2d_done_ev.record(copy_stream)?;
 
         // Queue GPU scatter (when not already captured in MTP_VERIFY_GRAPH) with zero host bubble.
@@ -332,6 +346,9 @@ impl SharedDFlash2Engine {
         let draft_count = layout.actual_b * layout.active_k;
         self.d_draft_out_ids
             .copy_to_host_slice(&mut self.h_draft_ids[..draft_count], copy_stream)?;
+        if let Some(tree) = self.tree.as_mut().filter(|t| t.grows(eff_b, active_k)) {
+            tree.read((eff_b, active_k), copy_stream)?;
+        }
         self.draft_d2h_pending = true;
         Ok(layout)
     }
@@ -470,6 +487,22 @@ impl SharedDFlash2Engine {
             stream,
         )?;
         Ok(())
+    }
+
+    /// The drafts that the round of `layout` checks, which are on the host by now, and their trees if
+    /// they are any.
+    pub fn checked_drafts(
+        &self,
+        layout: &DFlash2RoundLayout,
+    ) -> (Vec<i32>, Option<crate::DraftTrees>) {
+        let (live, b, k) = (layout.actual_b, layout.eff_b, layout.active_k);
+        match self.tree.as_ref().filter(|t| t.taken && t.grows(b, k)) {
+            Some(tree) => {
+                let (drafts, trees) = tree.grown_on_host(live, (b, k));
+                (drafts, Some(trees))
+            }
+            None => (self.collect_draft_tokens(live, k), None),
+        }
     }
 
     /// Copies the drafted token slice (`actual_b * active_k`) from pinned `h_draft_ids` into a `Vec<i32>`.

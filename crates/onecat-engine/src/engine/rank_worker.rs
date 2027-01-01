@@ -18,9 +18,7 @@ use crate::request::TokenLogprobInfo;
 use super::host_kv_slab::SharedHostKvRegistry;
 use super::lane_boot::admits_decode_graph;
 use super::rank_worker_init::{ActiveRankState, RankCtx, query_used_vram, rank_worker_init};
-use super::sampler::{
-    execute_sparse_spec_rejection, execute_sparse_spec_rejection_masked, sample_standard_step,
-};
+use super::sampler::{execute_sparse_spec_rejection_masked, sample_standard_step};
 use super::types::{
     MtpRoundDispatch, OverlapRankState, RankInitReport, StepDispatch, WorkerCmd, WorkerResult,
 };
@@ -451,7 +449,19 @@ fn execute_rank_mtp_round(
         effective_bucket,
         stream,
     )?;
+    let (n_seqs, k1) = (dispatch.round.num_seqs, dispatch.round.mtp_steps + 1);
+    let trees = st.runner.take_draft_trees();
     if dispatch.all_pure_greedy {
+        // Only rank 0's words are read.
+        let taken = trees.as_ref().filter(|_| ctx.rank == 0);
+        let (accepted_counts, verify) = match taken {
+            Some(trees) => {
+                let (counts, words) = trees.follow(&drafts, &verify);
+                (Some(counts), words)
+            }
+            None => (None, verify),
+        };
+        let kept_rows = taken.map_or_else(Vec::new, |trees| trees.kept_rows(&drafts, &verify));
         let gpu_timing = super::telemetry::finish_rank_spec_timing(
             want_timing,
             st.runner.as_mut(),
@@ -461,7 +471,8 @@ fn execute_rank_mtp_round(
         return Ok(WorkerResult::MtpRound {
             drafts,
             verify,
-            accepted_counts: None,
+            accepted_counts,
+            kept_rows,
             logprobs: None,
             gpu_timing,
             sync_launched_in_round: st.runner.mtp_sync_launched_in_round(),
@@ -469,47 +480,26 @@ fn execute_rank_mtp_round(
     }
     let draft_dist = st.runner.take_last_draft_dist();
     let (logits, sharded) = (st.runner.logits_ptr(), st.runner.lm_head_is_sharded());
-    let (n_seqs, k1) = (dispatch.round.num_seqs, dispatch.round.mtp_steps + 1);
-    let verdict = if dispatch.token_masks.is_empty() {
-        execute_sparse_spec_rejection(
-            &ctx.sess,
-            ctx.rank,
-            ctx.world_size,
-            ctx.comm.as_ref(),
-            logits,
-            sharded,
-            &st.sampler_bufs,
-            &drafts,
-            draft_dist.as_ref(),
-            &dispatch.sampling,
-            dispatch.penalty_csr.as_deref(),
-            n_seqs,
-            k1,
-            vocab_size,
-            &dispatch.seeds,
-            stream,
-        )?
-    } else {
-        execute_sparse_spec_rejection_masked(
-            &ctx.sess,
-            ctx.rank,
-            ctx.world_size,
-            ctx.comm.as_ref(),
-            logits,
-            sharded,
-            &st.sampler_bufs,
-            &drafts,
-            draft_dist.as_ref(),
-            &dispatch.sampling,
-            dispatch.penalty_csr.as_deref(),
-            &dispatch.token_masks,
-            n_seqs,
-            k1,
-            vocab_size,
-            &dispatch.seeds,
-            stream,
-        )?
-    };
+    let verdict = execute_sparse_spec_rejection_masked(
+        &ctx.sess,
+        ctx.rank,
+        ctx.world_size,
+        ctx.comm.as_ref(),
+        logits,
+        sharded,
+        &st.sampler_bufs,
+        &drafts,
+        draft_dist.as_ref(),
+        &dispatch.sampling,
+        dispatch.penalty_csr.as_deref(),
+        &dispatch.token_masks,
+        n_seqs,
+        k1,
+        vocab_size,
+        &dispatch.seeds,
+        trees.as_ref(),
+        stream,
+    )?;
     sync_in_round(ctx, st, dispatch, &verdict, stream)?;
     let ((counts, accepted_tokens, logprobs), _) = verdict;
     let gpu_timing = super::telemetry::finish_rank_spec_timing(
@@ -518,10 +508,15 @@ fn execute_rank_mtp_round(
         rank_gpu_timer,
         stream,
     );
+    let kept_rows = match trees.filter(|_| ctx.rank == 0) {
+        Some(trees) => trees.kept_rows(&drafts, &accepted_tokens),
+        None => Vec::new(),
+    };
     Ok(WorkerResult::MtpRound {
         drafts,
         verify: accepted_tokens,
         accepted_counts: Some(counts),
+        kept_rows,
         logprobs,
         gpu_timing,
         sync_launched_in_round: st.runner.mtp_sync_launched_in_round(),

@@ -680,8 +680,7 @@ impl Qwen4MoeRank {
                     stream,
                 )?;
             } else {
-                // Rescale each rank's partial down_proj output by `row_scales_local / 256.0`
-                // BEFORE TP AllReduce so all ranks sum in identical 1/256-scaled coordinates!
+                // `row_scales_local / 256.0` before the TP AllReduce: all ranks sum in the same 1/256-scaled coordinates.
                 ops_spec::spec_scale_rows_fp16(
                     DeviceMutPtr::from_buf(&df.d_draft_hidden),
                     DevicePtr::from_buf(&df.d_draft_row_scales),
@@ -770,6 +769,7 @@ impl Qwen4MoeRank {
                 eff_b,
                 k,
                 DeviceMutPtr::from_buf(&df.d_draft_out_ids),
+                None,
                 ws_ptr,
                 ws_bytes,
                 stream,

@@ -7,6 +7,7 @@
 // STRICT HYGIENE: Zero Torch / ATen / c10 / Python headers. Zero env-var
 // lookups. Zero local-memory stack spills (LOCAL == 0, STACK == 0) on SM70.
 
+#include "onecat/ops_spec_decode.h"
 #include "paged_attn_common.cuh"
 #include "kernels/attention/k8v4_codec.cuh"
 
@@ -1264,6 +1265,20 @@ OnecatStatus dispatch_paged_attn_dim_codec(OnecatSession sess,
   return onecat::paged_attn_detail::launch_paged_prefill(desc, 0, cu_stream);
 }
 
+// The gate for a path that has not applied it itself.
+OnecatStatus launch_gate_behind(const OnecatPagedAttnDesc* desc,
+                                const __half* gate, cudaStream_t cu_stream) {
+  const int64_t numel = static_cast<int64_t>(desc->num_tokens) *
+                        desc->num_q_heads * desc->head_dim;
+  const int64_t vec_n = numel >> 3;
+  const int blocks = static_cast<int>(
+      std::min<int64_t>(std::max<int64_t>(1, (vec_n + 255) / 256), 65535));
+  paged_attn_sigmoid_mul_fallback_kernel<<<blocks, 256, 0, cu_stream>>>(
+      static_cast<__half*>(desc->output), gate, numel);
+  return onecat::detail::check_cuda(
+      cudaGetLastError(), "onecat_paged_attention_gated_fp16(gate_fallback)");
+}
+
 template <OnecatKvCodec kCodec>
 OnecatStatus dispatch_paged_attn_codec(OnecatSession sess,
                                        const OnecatPagedAttnDesc* desc,
@@ -1314,22 +1329,15 @@ OnecatStatus dispatch_paged_attn_codec(OnecatSession sess,
     }
   }
   if (st == ONECAT_OK && gate != nullptr && !gate_applied) {
-    const int64_t numel = static_cast<int64_t>(desc->num_tokens) *
-                          desc->num_q_heads * desc->head_dim;
-    const int64_t vec_n = numel >> 3;
-    const int blocks = static_cast<int>(
-        std::min<int64_t>(std::max<int64_t>(1, (vec_n + 255) / 256), 65535));
-    paged_attn_sigmoid_mul_fallback_kernel<<<blocks, 256, 0, cu_stream>>>(
-        static_cast<__half*>(desc->output), gate, numel);
-    st = onecat::detail::check_cuda(
-        cudaGetLastError(), "onecat_paged_attention_gated_fp16(gate_fallback)");
+    st = launch_gate_behind(desc, gate, cu_stream);
   }
   return st;
 }
 
 OnecatStatus paged_attention_entry(OnecatSession sess,
                                    const OnecatPagedAttnDesc* desc,
-                                   const void* gate, OnecatStream stream) {
+                                   const void* gate, OnecatStream stream,
+                                   const uint32_t* row_sees = nullptr) {
   if (desc == nullptr) {
     onecat::detail::set_last_error("onecat_paged_attention: null desc");
     return ONECAT_ERR_INVALID_ARG;
@@ -1366,6 +1374,22 @@ OnecatStatus paged_attention_entry(OnecatSession sess,
   onecat::detail::ScopedDevice dev_guard(target_dev);
   cudaStream_t cu_stream = onecat::detail::unwrap_stream(stream);
   const auto* gate_h = static_cast<const __half*>(gate);
+  if (row_sees != nullptr) {
+    if (desc->max_q_len > 8 || !desc->is_causal ||
+        (desc->head_dim != 64 && desc->head_dim != 128) ||
+        desc->max_q_len * (desc->num_q_heads / desc->num_kv_heads) < 4) {
+      onecat::detail::set_last_error(
+          "onecat_spec_tree_attention: at most 8 rows a sequence, head_dim 64 "
+          "or 128, 4 grouped queries");
+      return ONECAT_ERR_UNSUPPORTED;
+    }
+    bool gate_applied = (gate_h == nullptr);
+    const OnecatStatus st = onecat::paged_attn_detail::launch_paged_gqa_decode(
+        desc, gate_h, gate_applied, cu_stream, row_sees);
+    return st == ONECAT_OK && !gate_applied
+               ? launch_gate_behind(desc, gate_h, cu_stream)
+               : st;
+  }
   switch (desc->kv_codec) {
     case ONECAT_KV_FP16:
       return dispatch_paged_attn_codec<ONECAT_KV_FP16>(sess, desc, gate_h,
@@ -1435,6 +1459,18 @@ OnecatStatus onecat_paged_attention_gated_fp16(OnecatSession sess,
                                                const void* gate,
                                                OnecatStream stream) {
   return paged_attention_entry(sess, desc, gate, stream);
+}
+
+OnecatStatus onecat_spec_tree_attention(OnecatSession sess,
+                                        const OnecatPagedAttnDesc* desc,
+                                        const void* gate,
+                                        const uint32_t* row_sees,
+                                        OnecatStream stream) {
+  if (row_sees == nullptr) {
+    onecat::detail::set_last_error("onecat_spec_tree_attention: no masks");
+    return ONECAT_ERR_INVALID_ARG;
+  }
+  return paged_attention_entry(sess, desc, gate, stream, row_sees);
 }
 
 }  // extern "C"

@@ -279,6 +279,7 @@ impl SharedDFlash2Engine {
                 eff_b,
                 active_k,
                 out_draft_ptr,
+                self.tree.as_ref(),
                 ws_ptr,
                 ws_bytes,
                 stream,

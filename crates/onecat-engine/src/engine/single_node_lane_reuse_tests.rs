@@ -74,6 +74,7 @@ fn lane_cancellations_cannot_unmap_the_next_owner() {
                         accept_indices: vec![1],
                         mtp_seq_slots: vec![0],
                         bucket_size: Some(1),
+                        kept_rows: Vec::new(),
                     }),
                     true,
                 ));

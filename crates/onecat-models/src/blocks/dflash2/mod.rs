@@ -595,6 +595,10 @@ pub struct SharedDFlash2Engine {
     pub last_verify_k: usize,
     pub spec_timer: crate::blocks::SpecGpuTimer,
     pub candidate_selector: Option<crate::blocks::SpecCandidateSelector>,
+    /// Trees of drafts, if the target model can check them (it sets this).
+    pub tree: Option<crate::blocks::draft_tree::DraftTree>,
+    /// The last round's trees, if it checked them.
+    pub trees: Option<crate::DraftTrees>,
     /// Drafter KV kept in the host model's sliding-window ring (`None`: the host's paged blocks).
     pub draft_ring: Option<DFlash2DraftRing>,
     /// Ring slots the draft block writes this round (`eff_b * k1`), staged by the host model.

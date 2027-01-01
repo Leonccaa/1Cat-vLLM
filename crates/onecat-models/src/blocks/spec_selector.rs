@@ -24,6 +24,7 @@ use tracing::info;
 
 use crate::LinearWeight;
 
+use super::draft_tree::DraftTree;
 use super::{PackedM8Weight, UnifiedLmHead, require_comm};
 
 /// Canonical DFlash2 candidate selector lattice width (`selector_top_k`).
@@ -328,7 +329,8 @@ impl SpecCandidateSelector {
     }
 
     /// Runs full-vocabulary Top-K unary projection + TP merge + low-rank bilinear
-    /// `CandidateSelector` edge scoring + greedy sequential path walk into `out_draft_ids`.
+    /// `CandidateSelector` edge scoring + greedy sequential path walk into `out_draft_ids`, and the
+    /// likeliest places of all paths into `tree`.
     /// 100% CUDA-Graph-capturable (zero host sync, zero dynamic allocation).
     #[allow(clippy::too_many_arguments)]
     pub fn select_greedy(
@@ -342,6 +344,7 @@ impl SpecCandidateSelector {
         eff_b: usize,
         active_k: usize,
         out_draft_ids: DeviceMutPtr,
+        tree: Option<&DraftTree>,
         ws_ptr: DeviceMutPtr,
         ws_bytes: usize,
         stream: OnecatStream,
@@ -648,7 +651,19 @@ impl SpecCandidateSelector {
         }
 
         // 5. Score bilinear transition lattice & run greedy path walk into `out_draft_ids`.
-        ops_spec::spec_selector_score_and_walk_greedy(&desc, stream)
+        ops_spec::spec_selector_score_and_walk_greedy(&desc, stream)?;
+        match tree.filter(|t| t.grows(eff_b, active_k)) {
+            Some(tree) => tree.grow(
+                comm,
+                DevicePtr::from_buf(&self.d_scores),
+                cand_ids_ptr,
+                (eff_b, active_k),
+                self.top_k,
+                self.head_scale,
+                stream,
+            ),
+            None => Ok(()),
+        }
     }
 }
 

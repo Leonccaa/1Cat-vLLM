@@ -219,6 +219,11 @@ impl ContinuousScheduler {
         let hicache_evict_ops = self.kv_pool.take_evict_ops();
         let hicache_prefetch_ops = std::mem::take(&mut self.pending_hicache_prefetch);
         let (state_l2_demote_ops, state_l2_promote_ops) = self.take_state_l2_ops();
+        let plain = token_masks.is_empty()
+            && rows.iter().all(|&idx| {
+                let p = &self.running[idx].req.sampling;
+                !p.has_penalties_or_bias() && !p.logprobs && p.top_logprobs == 0
+            });
         let (sampling, seeds) = if all_pure_greedy {
             (Vec::new(), Vec::new())
         } else {
@@ -254,6 +259,7 @@ impl ContinuousScheduler {
                 materialize_logits: !all_pure_greedy,
                 rope_pos_deltas,
                 draft_sampling: Vec::new(),
+                plain,
             },
             seq_ids,
             old_gdn_slots,
@@ -1052,6 +1058,7 @@ impl ContinuousScheduler {
                 accept_indices,
                 mtp_seq_slots,
                 bucket_size,
+                kept_rows: Vec::new(),
             })
         } else {
             None
@@ -1259,6 +1266,7 @@ impl ContinuousScheduler {
                 accept_indices,
                 mtp_seq_slots,
                 bucket_size,
+                kept_rows: Vec::new(),
             })
         } else {
             None

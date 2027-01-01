@@ -4,6 +4,7 @@
 // STRICT HYGIENE: 100% pure C. Zero CUDA / cuBLAS / NCCL / Torch / Python headers.
 #pragma once
 
+#include "onecat/ops_attention.h"
 #include "onecat/types.h"
 
 #ifdef __cplusplus
@@ -180,6 +181,85 @@ OnecatStatus onecat_spec_scatter_draft_tokens_stepmajor(const int32_t* draft_ids
                                               int32_t* ver_tokens,
                                               int32_t num_seqs, int32_t k,
                                               OnecatStream stream);
+
+// A tree of drafts instead of one chain. The candidates' scores of
+// onecat_spec_selector_score_and_walk_greedy hold a chance for every way through
+// them; the `steps` likeliest places of all ways are checked. Node 0 is the last
+// accepted token, a node stands behind the one it follows from, and the greedy
+// chain comes first. For the chances the scores are divided by score_scale.
+typedef struct OnecatSpecTreeDesc {
+  const float* scores;           // [batch_size, steps, top_k, top_k]
+  const int32_t* candidate_ids;  // [batch_size, steps, top_k]
+  int32_t* out_ids;              // [batch_size, steps] tokens of nodes 1..steps
+  uint32_t* out_sees;            // [batch_size, steps + 1] what a node sees (onecat_spec_tree_attention)
+  // Optional [batch_size, steps]: the nodes by falling chance, the likeliest tree
+  // of n drafts being the first n: the row of each, and the chance of the way to
+  // it by the drafter's scores.
+  int32_t* out_order;
+  float* out_chance;
+  int32_t batch_size;
+  int32_t steps;                 // 1..15
+  int32_t top_k;                 // 1..32
+  float score_scale;
+} OnecatSpecTreeDesc;
+
+OnecatStatus onecat_spec_selector_tree(const OnecatSpecTreeDesc* desc,
+                                       OnecatStream stream);
+
+// onecat_paged_attention_gated_fp16 (gate NULL: without one) for the verify rows
+// of trees. Bit j of a row's word in row_sees [num_tokens] says that it sees row j
+// of its own sequence; a row sees itself and those it follows from, so the number
+// of bits is its place behind the cached tokens. At most 8 rows a sequence,
+// head_dim 64 or 128, causal. ONECAT_ERR_UNSUPPORTED on backends without it.
+OnecatStatus onecat_spec_tree_attention(OnecatSession sess,
+                                        const OnecatPagedAttnDesc* desc,
+                                        const void* gate,
+                                        const uint32_t* row_sees,
+                                        OnecatStream stream);
+
+// Fills the verify rows 1..k of every sequence with its tree of drafts or, where
+// take_tree is 0, with its chain. Row 0 of tokens and positions is set before.
+typedef struct OnecatSpecTreeRowsDesc {
+  const int32_t* chain_ids;  // [num_seqs, k]
+  const int32_t* tree_ids;   // [num_seqs, k]
+  const uint32_t* tree_sees; // [num_seqs, k + 1]
+  const int32_t* take_tree;  // [num_seqs]
+  int32_t* tokens;           // [num_seqs, k + 1]
+  int32_t* positions;        // [num_seqs, k + 1]
+  int32_t* rope_positions;   // Optional [num_seqs, k + 1]
+  uint32_t* row_sees;        // [num_seqs, k + 1]
+  int32_t num_seqs;
+  int32_t k;
+} OnecatSpecTreeRowsDesc;
+
+OnecatStatus onecat_spec_tree_rows(const OnecatSpecTreeRowsDesc* desc,
+                                   OnecatStream stream);
+
+// One layer's cache for onecat_kv_move_tokens. A token has token_bytes of keys
+// and as many of values, and `scales` floats of scales for each if there are any.
+typedef struct OnecatKvMoveLayer {
+  void* k;
+  void* v;
+  float* k_scales;
+  float* v_scales;
+  int32_t token_bytes;  // a multiple of 16, at most 512
+  int32_t scales;       // at most 16
+  int32_t list;         // which list of moves holds for it: 0 or 1
+  int32_t reserved;
+} OnecatKvMoveLayer;
+
+// Copies tokens inside the caches of many layers, one block a layer: everything
+// is read before anything is written. Each list has `moves` pairs (from, to) of
+// token slots.
+typedef struct OnecatKvMoveDesc {
+  const OnecatKvMoveLayer* layers;  // [num_layers] on the device
+  const int32_t* pairs;             // [2, moves, 2] on the device
+  int32_t num_layers;
+  int32_t moves;                    // at most 32
+} OnecatKvMoveDesc;
+
+OnecatStatus onecat_kv_move_tokens(const OnecatKvMoveDesc* desc,
+                                   OnecatStream stream);
 
 typedef struct OnecatSpecMarkovDesc {
   const void* base_logits_fp16;

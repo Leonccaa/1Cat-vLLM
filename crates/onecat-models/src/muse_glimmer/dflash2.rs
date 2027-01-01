@@ -88,7 +88,9 @@ impl MuseGlimmerRank {
         d_bt: DevicePtr,
         has_rope_delta: bool,
         swa: (DevicePtr, DevicePtr),
+        (eff_b, k): (usize, usize),
     ) -> StepPtrs {
+        let trees = df.tree.as_ref().filter(|t| t.grows(eff_b, k));
         StepPtrs {
             token_ids: df.ver_slot_ptr(0),
             positions: if has_rope_delta {
@@ -103,6 +105,7 @@ impl MuseGlimmerRank {
             query_start_loc: df.ver_slot_ptr(6),
             swa_slot_mapping: swa.0,
             swa_block_table: swa.1,
+            row_sees: trees.map_or(DevicePtr::null(), |t| t.row_sees()),
         }
     }
 
@@ -221,6 +224,7 @@ impl MuseGlimmerRank {
             DevicePtr::from_buf(&self.step_io.d_block_table),
             false,
             (self.swa_slot_mapping_ptr(), self.swa_block_table_ptr()),
+            (bucket_size, k),
         );
         let _ = forward_backbone(
             sess,
@@ -306,6 +310,18 @@ impl MuseGlimmerRank {
                     .extend_from_slice(swa.staged_slots(l.eff_b * l.k1));
             }
         }
+        if let Some(df) = self.dflash2.as_mut() {
+            let l = df.round_layout(graph_cache, round, bucket_size);
+            if let Some(tree) = df.tree.as_mut() {
+                let rows = l.actual_b * l.k1;
+                let ring = self.swa_ring.as_ref().map(|swa| swa.staged_slots(rows));
+                tree.remember(
+                    l.k1,
+                    &round.verify_slot_mapping[..rows],
+                    ring.unwrap_or(&[]),
+                );
+            }
+        }
         let layout = {
             let df = self
                 .dflash2
@@ -339,6 +355,7 @@ impl MuseGlimmerRank {
                 DevicePtr::from_buf(&self.step_io.d_block_table),
                 layout.has_rope_delta,
                 (self.swa_slot_mapping_ptr(), self.swa_block_table_ptr()),
+                (layout.eff_b, layout.active_k),
             );
             let _ = forward_backbone(
                 sess,
@@ -409,10 +426,9 @@ impl MuseGlimmerRank {
             df.sync_launched_in_round = true;
             df.prev_round_synced_async = true;
             df.finish_pending_draft_d2h(sess)?;
-            return Ok((
-                df.collect_draft_tokens(layout.actual_b, layout.active_k),
-                Vec::new(),
-            ));
+            let (drafts, trees) = df.checked_drafts(&layout);
+            df.trees = trees;
+            return Ok((drafts, Vec::new()));
         }
 
         if !verify_lm_in_graph {
@@ -460,7 +476,8 @@ impl MuseGlimmerRank {
             df.verify_ids_done.record(copy_stream)?;
             df.verify_ids_done.sync()?;
             df.draft_d2h_pending = false;
-            let drafts = df.collect_draft_tokens(layout.actual_b, layout.active_k);
+            let (drafts, trees) = df.checked_drafts(&layout);
+            df.trees = trees;
             let verify = if rank == 0 || lm_sharded {
                 df.h_verify_ids[..ver_count].to_vec()
             } else {
@@ -479,6 +496,15 @@ impl MuseGlimmerRank {
         sync: &MtpSyncInput,
         stream: OnecatStream,
     ) -> Result<()> {
+        if let Some(tree) = self.dflash2.as_mut().and_then(|df| df.tree.as_mut())
+            && !sync.kept_rows.is_empty()
+        {
+            tree.move_kept(&sync.kept_rows, stream)?;
+        }
+        // No sequence went on: their slots are released as they are.
+        if sync.accept_indices.is_empty() {
+            return Ok(());
+        }
         if let Some(ref mut swa) = self.swa_ring {
             swa.commit_mtp_sync(&sync.accept_indices);
         }

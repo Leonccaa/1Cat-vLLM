@@ -14,12 +14,12 @@ use onecat_plan::AccelerationProfile;
 
 use crate::blocks::{SharedDFlash2Engine, SpecGpuTiming};
 use crate::{
-    ForwardOutcome, GraphCaptureDims, ModelRunner, MtpRoundInput, MtpSyncInput, StepCancelContext,
-    StepInput,
+    DraftTrees, ForwardOutcome, GraphCaptureDims, ModelRunner, MtpRoundInput, MtpSyncInput,
+    StepCancelContext, StepInput,
 };
 
 use super::MuseGlimmerRank;
-use super::types::muse_glimmer_spec_widths_for_bucket;
+use super::types::{WHOLE_TREES, muse_glimmer_spec_widths_for_bucket};
 
 impl MuseGlimmerRank {
     /// Standard steps and DFlash-2 share step_io.d_block_table. Even a single
@@ -359,7 +359,12 @@ impl ModelRunner for MuseGlimmerRank {
 
     #[inline]
     fn spec_capture_widths_for_bucket(&self, bucket_size: usize) -> Vec<usize> {
-        muse_glimmer_spec_widths_for_bucket(self.mtp_steps(), bucket_size)
+        let mut widths = muse_glimmer_spec_widths_for_bucket(self.mtp_steps(), bucket_size);
+        let tree = self.dflash2.as_ref().and_then(|df| df.tree.as_ref());
+        if bucket_size <= WHOLE_TREES && tree.is_some() {
+            widths.truncate(1);
+        }
+        widths
     }
 
     #[inline]
@@ -457,6 +462,10 @@ impl ModelRunner for MuseGlimmerRank {
         stream: OnecatStream,
     ) -> Result<()> {
         self.execute_dflash2_sync(sess, graph_cache, sync, stream)
+    }
+
+    fn take_draft_trees(&mut self) -> Option<DraftTrees> {
+        self.dflash2.as_mut().and_then(|df| df.trees.take())
     }
 
     #[inline]

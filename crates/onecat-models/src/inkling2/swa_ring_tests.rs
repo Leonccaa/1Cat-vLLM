@@ -280,6 +280,7 @@ fn commit_mtp_sync_reconciles_partial_acceptance_seq_len_across_wrap_gpu() -> Re
                 materialize_logits: false,
                 rope_pos_deltas: Vec::new(),
                 draft_sampling: Vec::new(),
+                plain: false,
             };
             let _slots = mgr.stage_mtp_verify(&round, 1, 128, stream)?;
             assert_eq!(mgr.slot_seq_len[old_slot as usize], base + k + 1);
@@ -352,6 +353,7 @@ fn release_of_uncommitted_verify_candidate_frees_the_pre_round_ring_gpu() -> Res
             materialize_logits: false,
             rope_pos_deltas: Vec::new(),
             draft_sampling: Vec::new(),
+            plain: false,
         };
         let _ = mgr.stage_mtp_verify(&round, 1, 128, stream)?;
         // No commit_mtp_sync: the sequence finished in this round.

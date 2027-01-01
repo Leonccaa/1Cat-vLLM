@@ -556,6 +556,7 @@ impl GlmLoopRank {
                 materialize_logits: false,
                 rope_pos_deltas: Vec::new(),
                 draft_sampling: Vec::new(),
+                plain: false,
             };
             let layout = {
                 let Some(ref mut df) = self.dflash2 else {

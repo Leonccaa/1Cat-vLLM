@@ -4,11 +4,12 @@
 
 use anyhow::Result;
 use onecat_sys::ffi::{
-    OnecatLogitSoftcapDesc, OnecatMtpAdvanceDesc, OnecatMtpCommitSyncDesc, OnecatMtpPrepRoundDesc,
-    OnecatSampleDesc, OnecatSpecConvPrepareDesc, OnecatSpecDraftAttnDesc, OnecatSpecDraftPrepDesc,
-    OnecatSpecGateUpSiluDesc, OnecatSpecGemmWmmaDesc, OnecatSpecGroupedConvDesc,
-    OnecatSpecMarkovDesc, OnecatSpecMixRmsNormDesc, OnecatSpecRmsNormResDesc,
-    OnecatSpecRnnMarkovDesc, OnecatSpecSelectorDesc, OnecatStream,
+    OnecatKvMoveDesc, OnecatKvMoveLayer, OnecatLogitSoftcapDesc, OnecatMtpAdvanceDesc,
+    OnecatMtpCommitSyncDesc, OnecatMtpPrepRoundDesc, OnecatSampleDesc, OnecatSpecConvPrepareDesc,
+    OnecatSpecDraftAttnDesc, OnecatSpecDraftPrepDesc, OnecatSpecGateUpSiluDesc,
+    OnecatSpecGemmWmmaDesc, OnecatSpecGroupedConvDesc, OnecatSpecMarkovDesc,
+    OnecatSpecMixRmsNormDesc, OnecatSpecRmsNormResDesc, OnecatSpecRnnMarkovDesc,
+    OnecatSpecSelectorDesc, OnecatSpecTreeDesc, OnecatSpecTreeRowsDesc, OnecatStream,
 };
 use onecat_sys::{Session, check, ffi};
 
@@ -235,6 +236,42 @@ pub fn spec_scale_rows_fp16(
         )
     })?;
     Ok(())
+}
+
+/// Grows a tree of drafts for every sequence from the selector's scores.
+#[inline]
+pub fn spec_selector_tree(desc: &OnecatSpecTreeDesc, stream: OnecatStream) -> Result<()> {
+    check(unsafe { ffi::onecat_spec_selector_tree(desc, stream) })?;
+    Ok(())
+}
+
+/// Fills the verify rows with trees or chains of drafts.
+#[inline]
+pub fn spec_tree_rows(desc: &OnecatSpecTreeRowsDesc, stream: OnecatStream) -> Result<()> {
+    check(unsafe { ffi::onecat_spec_tree_rows(desc, stream) })?;
+    Ok(())
+}
+
+/// Copies cached tokens to other slots, in all layers with one launch.
+#[inline]
+pub fn kv_move_tokens(desc: &OnecatKvMoveDesc, stream: OnecatStream) -> Result<()> {
+    check(unsafe { ffi::onecat_kv_move_tokens(desc, stream) })?;
+    Ok(())
+}
+
+/// Puts the table of layers for [`kv_move_tokens`] on the GPU. It is there once this returns.
+pub fn kv_move_layers_upload(
+    to: &DeviceBuffer,
+    layers: &[OnecatKvMoveLayer],
+    stream: OnecatStream,
+) -> Result<()> {
+    let bytes = std::mem::size_of_val(layers);
+    anyhow::ensure!(bytes <= to.len(), "a table of {} layers", layers.len());
+    // SAFETY: plain numbers and pointers, `bytes` of them, and the copy ends before this returns.
+    check(unsafe {
+        ffi::onecat_memcpy_h2d_async(to.as_mut_ptr(), layers.as_ptr().cast(), bytes, stream)
+    })?;
+    crate::mem::stream_sync(stream)
 }
 
 #[inline]

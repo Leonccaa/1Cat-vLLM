@@ -5,6 +5,7 @@
 // STRICT HYGIENE: Zero Torch / Python / getenv. lmem == 0B, smem <= 64 KiB.
 
 #include "onecat/ops_attention.h"
+#include "onecat/ops_spec_decode.h"
 
 #include "comm/nvlink_comm_common.cuh"
 #include "kernels/attention/k8v4_codec.cuh"
@@ -1012,6 +1013,18 @@ extern "C" OnecatStatus onecat_paged_attention_gated_fp16(
     OnecatSession sess, const OnecatPagedAttnDesc* desc, const void* gate,
     OnecatStream stream) {
   return dispatch_paged_attn_sm75(sess, desc, gate, stream);
+}
+
+// Not made for this architecture: a round checks one chain of drafts.
+extern "C" OnecatStatus onecat_spec_tree_attention(
+    OnecatSession sess, const OnecatPagedAttnDesc* desc, const void* gate,
+    const uint32_t* row_sees, OnecatStream stream) {
+  (void)sess;
+  (void)desc;
+  (void)gate;
+  (void)row_sees;
+  (void)stream;
+  return ONECAT_ERR_UNSUPPORTED;
 }
 
 extern "C" OnecatStatus onecat_attn_dcp_paged_lse(

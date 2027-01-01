@@ -310,6 +310,7 @@ pub(super) struct Rank0MtpReply {
     pub(super) drafts: Vec<i32>,
     pub(super) verify: Vec<i32>,
     pub(super) accepted_counts: Option<Vec<i32>>,
+    pub(super) kept_rows: Vec<i32>,
     pub(super) logprobs: Option<Vec<Option<TokenLogprobInfo>>>,
     pub(super) gpu_timing: Option<SpecGpuTiming>,
     pub(super) sync_launched_in_round: bool,
@@ -470,6 +471,7 @@ pub(super) fn dispatch_work(
                 materialize_logits: scheduled_mtp.round.materialize_logits,
                 rope_pos_deltas: std::mem::take(&mut scheduled_mtp.round.rope_pos_deltas),
                 draft_sampling,
+                plain: scheduled_mtp.round.plain,
             };
             let dispatch = Arc::new(MtpRoundDispatch {
                 round: round_for_workers,
@@ -523,6 +525,31 @@ pub(super) fn dispatch_work(
 const PACE_MIN_US: f64 = 1_500.0;
 const PACE_MAX_US: f64 = 50_000.0;
 const WORKER_IMMEDIATE_SPIN_US: u64 = 350;
+
+/// The sync behind a round over trees of drafts: the tokens of the ways that were taken go to their
+/// places before anything reads them, also when no sequence of `(sequences, drafts, bucket)` goes on.
+pub(super) fn with_kept_rows(
+    sync: Option<MtpSyncInput>,
+    kept_rows: Vec<i32>,
+    (num_seqs, mtp_steps, bucket_size): (i32, i32, Option<usize>),
+) -> Option<MtpSyncInput> {
+    if kept_rows.is_empty() {
+        return sync;
+    }
+    let ended = || MtpSyncInput {
+        num_seqs,
+        mtp_steps,
+        sync_tokens: Vec::new(),
+        accept_indices: Vec::new(),
+        mtp_seq_slots: Vec::new(),
+        bucket_size,
+        kept_rows: Vec::new(),
+    };
+    Some(MtpSyncInput {
+        kept_rows,
+        ..sync.unwrap_or_else(ended)
+    })
+}
 
 /// The three waits the pacer uses on its command channel. Tests script them, so that they can check which
 /// wait was taken without measuring wall-clock time.
@@ -643,6 +670,7 @@ pub(super) fn recv_rank0_mtp_round_paced(
             drafts,
             verify,
             accepted_counts,
+            kept_rows,
             logprobs,
             gpu_timing,
             sync_launched_in_round,
@@ -650,6 +678,7 @@ pub(super) fn recv_rank0_mtp_round_paced(
             drafts,
             verify,
             accepted_counts,
+            kept_rows,
             logprobs,
             gpu_timing,
             sync_launched_in_round,

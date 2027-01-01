@@ -9,7 +9,7 @@ use std::ptr;
 use std::sync::{Arc, Mutex};
 
 use anyhow::{Result, bail};
-use onecat_models::DraftTopKDist;
+use onecat_models::{DraftTopKDist, DraftTrees};
 use onecat_ops::comm as ops_comm;
 use onecat_ops::spec::{self as ops_spec, OnecatTpMergeSampleDesc};
 use onecat_ops::{
@@ -48,46 +48,6 @@ pub(in crate::engine) type SpecRejectionOutput =
 /// shortlist and rows, same seeds) unless a request can't use lists at all.
 pub(in crate::engine) type SpecVerdict = (SpecRejectionOutput, bool);
 
-#[allow(clippy::too_many_arguments)]
-pub(in crate::engine) fn execute_sparse_spec_rejection(
-    sess: &Session,
-    rank: usize,
-    world_size: usize,
-    comm: Option<&Comm>,
-    logits_ptr: *const c_void,
-    sharded: bool,
-    sb: &SamplerBuffers,
-    draft_tokens: &[i32],
-    draft_dist: Option<&DraftTopKDist>,
-    sampling: &[SamplingParams],
-    penalty_csr: Option<&PenaltyHistoryCsr>,
-    num_seqs: i32,
-    verify_k: i32,
-    vocab_size: i32,
-    seq_seeds: &[u64],
-    stream: OnecatStream,
-) -> Result<SpecVerdict> {
-    execute_sparse_spec_rejection_masked(
-        sess,
-        rank,
-        world_size,
-        comm,
-        logits_ptr,
-        sharded,
-        sb,
-        draft_tokens,
-        draft_dist,
-        sampling,
-        penalty_csr,
-        &[],
-        num_seqs,
-        verify_k,
-        vocab_size,
-        seq_seeds,
-        stream,
-    )
-}
-
 /// Apply penalties and per-row grammar masks before drawing target tokens.
 #[allow(clippy::too_many_arguments)]
 pub(in crate::engine) fn execute_sparse_spec_rejection_masked(
@@ -107,6 +67,7 @@ pub(in crate::engine) fn execute_sparse_spec_rejection_masked(
     verify_k: i32,
     vocab_size: i32,
     seq_seeds: &[u64],
+    trees: Option<&DraftTrees>,
     stream: OnecatStream,
 ) -> Result<SpecVerdict> {
     validate_seeds(sampling, seq_seeds, num_seqs as usize)?;
@@ -216,7 +177,8 @@ pub(in crate::engine) fn execute_sparse_spec_rejection_masked(
     };
 
     let r0_bufs = if rank == 0 {
-        let (params, offsets) = upload_staged_row_params(sb, sampling, seq_seeds, vk, stream)?;
+        let (params, offsets) =
+            upload_staged_row_params(sb, sampling, seq_seeds, vk, trees, stream)?;
         Some(resolve_rank0_spec_bufs(sb, params, offsets)?)
     } else {
         None
@@ -425,8 +387,11 @@ pub(in crate::engine) fn execute_sparse_spec_rejection_masked(
                 .copy_to_host_slice(&mut h.top_ids[..top_n], stream)?;
         }
         stream_sync(stream)?;
-        let (counts, accepted_tokens) =
-            match_spec_samples(draft_tokens, &h.sampled_tokens[..total_rows], n_seqs, vk);
+        let sampled = &h.sampled_tokens[..total_rows];
+        let (counts, accepted_tokens) = match trees {
+            Some(trees) => trees.follow(draft_tokens, sampled),
+            None => match_spec_samples(draft_tokens, sampled, n_seqs, vk),
+        };
         let logprobs = want_logprobs.then(|| {
             build_spec_logprob_infos(
                 sampling,
@@ -465,6 +430,7 @@ pub(super) fn pack_staged_row_params(
     sampling: &[SamplingParams],
     seq_seeds: &[u64],
     verify_k: usize,
+    trees: Option<&DraftTrees>,
     dst: &mut [u32],
 ) -> Result<StagedParamOffsets> {
     if sampling.len() != seq_seeds.len() {
@@ -494,14 +460,16 @@ pub(super) fn pack_staged_row_params(
     let mut row = 0usize;
     for (params, &seed) in sampling.iter().zip(seq_seeds) {
         // Undo base-seed XOR before advancing absolute token position across `verify_k` rows.
-        let mut offset = seed ^ params.seed;
+        let offset = seed ^ params.seed;
         let t_bits = params.temperature.to_bits();
         let p_bits = params.top_p.to_bits();
         let k_bits = params.top_k as u32;
         let m_bits = params.min_p.to_bits();
-        for _ in 0..verify_k {
-            let row_seed = params.seed ^ offset;
-            offset = offset.wrapping_add(SEED_STEP_MIX);
+        for own in 0..verify_k {
+            // Rows of a tree in the same place behind the last token draw alike: only one counts.
+            let place = trees.map_or(own, |trees| trees.place(row));
+            let row_seed =
+                params.seed ^ offset.wrapping_add((place as u64).wrapping_mul(SEED_STEP_MIX));
             let sb = row_seed.to_ne_bytes();
             dst[2 * row] = u32::from_ne_bytes([sb[0], sb[1], sb[2], sb[3]]);
             dst[2 * row + 1] = u32::from_ne_bytes([sb[4], sb[5], sb[6], sb[7]]);
@@ -527,6 +495,7 @@ pub(super) fn upload_staged_row_params<'a>(
     sampling: &[SamplingParams],
     seq_seeds: &[u64],
     verify_k: usize,
+    trees: Option<&DraftTrees>,
     stream: OnecatStream,
 ) -> Result<(&'a DeviceBuffer, StagedParamOffsets)> {
     let d_params = sb
@@ -542,7 +511,13 @@ pub(super) fn upload_staged_row_params<'a>(
         .map_err(|_| anyhow::anyhow!("SamplerBuffers h_rank0 lock poisoned"))?;
     let slot = h.param_slot;
     h.param_slot ^= 1;
-    let offsets = pack_staged_row_params(sampling, seq_seeds, verify_k, &mut h.params_u32[slot])?;
+    let offsets = pack_staged_row_params(
+        sampling,
+        seq_seeds,
+        verify_k,
+        trees,
+        &mut h.params_u32[slot],
+    )?;
     d_params.copy_from_host_slice(&h.params_u32[slot][..offsets.total_u32s], stream)?;
     Ok((d_params, offsets))
 }

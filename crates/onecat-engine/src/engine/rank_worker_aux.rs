@@ -565,6 +565,7 @@ fn in_round_sync(
         accept_indices,
         mtp_seq_slots: round.mtp_seq_slots.clone(),
         bucket_size,
+        kept_rows: Vec::new(),
     }
 }
 
@@ -662,6 +663,7 @@ mod tests {
             materialize_logits: true,
             rope_pos_deltas: Vec::new(),
             draft_sampling: Vec::new(),
+            plain: false,
         };
         // Stopped at the first draft, at the second, and not at all.
         let tokens = [11, 99, 99, 21, 22, 99, 31, 32, 33];

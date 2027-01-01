@@ -139,6 +139,28 @@ pub fn paged_attention_gated_fp16(
     Ok(())
 }
 
+/// [`paged_attention_gated_fp16`] for verify rows that are trees of drafts: `row_sees` holds a word a
+/// row, whose bits name the rows of its sequence that it sees.
+#[inline]
+pub fn spec_tree_attention(
+    sess: &Session,
+    desc: &OnecatPagedAttnDesc,
+    gate: DevicePtr,
+    row_sees: DevicePtr,
+    stream: OnecatStream,
+) -> Result<()> {
+    check(unsafe {
+        ffi::onecat_spec_tree_attention(
+            sess.raw(),
+            desc,
+            gate.as_ptr(),
+            row_sees.as_typed_ptr::<u32>(),
+            stream,
+        )
+    })?;
+    Ok(())
+}
+
 // ============================================================================
 // QSA Indexer & Sparse / Dense Attention
 // ============================================================================

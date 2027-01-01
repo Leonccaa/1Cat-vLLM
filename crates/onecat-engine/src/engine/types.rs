@@ -216,6 +216,8 @@ pub(super) enum WorkerResult {
         drafts: Vec<i32>,
         verify: Vec<i32>,
         accepted_counts: Option<Vec<i32>>,
+        /// [`onecat_models::MtpSyncInput::kept_rows`] of this round, if a tree's side way was taken.
+        kept_rows: Vec<i32>,
         logprobs: Option<Vec<Option<TokenLogprobInfo>>>,
         gpu_timing: Option<onecat_models::SpecGpuTiming>,
         sync_launched_in_round: bool,

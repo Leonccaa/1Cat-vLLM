@@ -2109,6 +2109,58 @@ impl Default for OnecatSpecGemmWmmaDesc {
 }
 
 #[repr(C)]
+#[derive(Debug, Copy, Clone)]
+pub struct OnecatSpecTreeDesc {
+    pub scores: *const f32,
+    pub candidate_ids: *const i32,
+    pub out_ids: *mut i32,
+    pub out_sees: *mut u32,
+    pub out_order: *mut i32,
+    pub out_chance: *mut f32,
+    pub batch_size: i32,
+    pub steps: i32,
+    pub top_k: i32,
+    pub score_scale: f32,
+}
+
+#[repr(C)]
+#[derive(Debug, Copy, Clone)]
+pub struct OnecatSpecTreeRowsDesc {
+    pub chain_ids: *const i32,
+    pub tree_ids: *const i32,
+    pub tree_sees: *const u32,
+    pub take_tree: *const i32,
+    pub tokens: *mut i32,
+    pub positions: *mut i32,
+    pub rope_positions: *mut i32,
+    pub row_sees: *mut u32,
+    pub num_seqs: i32,
+    pub k: i32,
+}
+
+#[repr(C)]
+#[derive(Debug, Copy, Clone)]
+pub struct OnecatKvMoveLayer {
+    pub k: *mut c_void,
+    pub v: *mut c_void,
+    pub k_scales: *mut f32,
+    pub v_scales: *mut f32,
+    pub token_bytes: i32,
+    pub scales: i32,
+    pub list: i32,
+    pub reserved: i32,
+}
+
+#[repr(C)]
+#[derive(Debug, Copy, Clone)]
+pub struct OnecatKvMoveDesc {
+    pub layers: *const OnecatKvMoveLayer,
+    pub pairs: *const i32,
+    pub num_layers: i32,
+    pub moves: i32,
+}
+
+#[repr(C)]
 #[derive(Debug, Clone, Copy)]
 pub struct OnecatSpecSelectorDesc {
     pub hidden_proj: *const c_void,
@@ -7970,6 +8022,13 @@ crate::onecat_ffi_dispatch! {
         gate: *const c_void,
         stream: OnecatStream,
     ) -> OnecatStatus;
+    pub fn onecat_spec_tree_attention(
+        sess: OnecatSession,
+        desc: *const OnecatPagedAttnDesc,
+        gate: *const c_void,
+        row_sees: *const u32,
+        stream: OnecatStream,
+    ) -> OnecatStatus;
     pub fn onecat_qsa_index_score(
         sess: OnecatSession,
         desc: *const OnecatQsaScorerDesc,
@@ -8783,6 +8842,18 @@ crate::onecat_ffi_dispatch! {
     ) -> OnecatStatus;
     pub fn onecat_mtp_commit_sync(
         desc: *const OnecatMtpCommitSyncDesc,
+        stream: OnecatStream,
+    ) -> OnecatStatus;
+    pub fn onecat_spec_selector_tree(
+        desc: *const OnecatSpecTreeDesc,
+        stream: OnecatStream,
+    ) -> OnecatStatus;
+    pub fn onecat_spec_tree_rows(
+        desc: *const OnecatSpecTreeRowsDesc,
+        stream: OnecatStream,
+    ) -> OnecatStatus;
+    pub fn onecat_kv_move_tokens(
+        desc: *const OnecatKvMoveDesc,
         stream: OnecatStream,
     ) -> OnecatStatus;
     pub fn onecat_spec_scatter_draft_tokens(

@@ -405,7 +405,7 @@ fn pack_staged_row_params_matches_expanded_arrays_and_alignments() {
     for vk in [1usize, 4] {
         let rows = sampling.len() * vk;
         let mut buf = vec![0u32; rows * 6];
-        let off = spec::pack_staged_row_params(&sampling, &seq_seeds, vk, &mut buf).unwrap();
+        let off = spec::pack_staged_row_params(&sampling, &seq_seeds, vk, None, &mut buf).unwrap();
         assert_eq!(off.seeds, 0);
         assert_eq!(off.temps, rows * 8);
         assert_eq!(off.top_ps, rows * 12);
@@ -438,6 +438,25 @@ fn pack_staged_row_params_matches_expanded_arrays_and_alignments() {
 
     let mut tiny = vec![0u32; 5];
     let mut ok = vec![0u32; 24];
-    assert!(spec::pack_staged_row_params(&sampling, &seq_seeds, 1, &mut tiny).is_err());
-    assert!(spec::pack_staged_row_params(&sampling, &seq_seeds[..1], 1, &mut ok).is_err());
+    assert!(spec::pack_staged_row_params(&sampling, &seq_seeds, 1, None, &mut tiny).is_err());
+    assert!(spec::pack_staged_row_params(&sampling, &seq_seeds[..1], 1, None, &mut ok).is_err());
+}
+
+#[test]
+fn rows_of_a_tree_in_the_same_place_draw_with_the_same_seed() {
+    let sampling = [SamplingParams {
+        seed: 5,
+        ..Default::default()
+    }];
+    let seeds_of = |trees: Option<&onecat_models::DraftTrees>| {
+        let mut packed = vec![0u32; 6 * 4];
+        spec::pack_staged_row_params(&sampling, &[1234], 4, trees, &mut packed).unwrap();
+        [0, 1, 2, 3].map(|row| (packed[2 * row], packed[2 * row + 1]))
+    };
+    let chain = seeds_of(None);
+    let tree = onecat_models::DraftTrees::new(4, vec![1, 0b11, 0b111, 0b1001]);
+    assert_eq!(
+        seeds_of(Some(&tree)),
+        [chain[0], chain[1], chain[2], chain[1]]
+    );
 }

@@ -33,9 +33,7 @@ mod tests;
 
 use self::spec::upload_staged_row_params;
 #[allow(unused_imports)]
-pub(in crate::engine) use self::spec::{
-    SpecVerdict, execute_sparse_spec_rejection, execute_sparse_spec_rejection_masked,
-};
+pub(in crate::engine) use self::spec::{SpecVerdict, execute_sparse_spec_rejection_masked};
 pub(crate) use self::spec::{full_vocab_chunks, match_spec_samples};
 
 pub(in crate::engine) const SPARSE_TOPK_K: usize = SPARSE_TOPK_MAX_K;
@@ -647,7 +645,8 @@ pub(in crate::engine) fn sample_standard_step(
     .filter(|batch| batch.uncovered.is_empty())
     {
         if rank == 0 {
-            let (d_params, offsets) = upload_staged_row_params(sb, sampling, seq_seeds, 1, stream)?;
+            let (d_params, offsets) =
+                upload_staged_row_params(sb, sampling, seq_seeds, 1, None, stream)?;
             let d_lp = sb
                 .d_out_logprobs
                 .as_ref()
@@ -708,7 +707,8 @@ pub(in crate::engine) fn sample_standard_step(
                 sb.max_rows
             );
         }
-        let (d_params, offsets) = upload_staged_row_params(sb, sampling, seq_seeds, 1, stream)?;
+        let (d_params, offsets) =
+            upload_staged_row_params(sb, sampling, seq_seeds, 1, None, stream)?;
         let d_lp = sb
             .d_out_logprobs
             .as_ref()

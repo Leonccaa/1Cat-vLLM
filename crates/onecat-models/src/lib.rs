@@ -4,6 +4,7 @@
 
 pub mod blocks;
 pub mod deepseek_v41;
+mod draft_trees;
 pub mod gemma4;
 pub mod glm_loop;
 pub mod inkling2;
@@ -39,6 +40,7 @@ pub use blocks::{
     StepCancelContext, StepCancelGate, decode_f32_base64, encode_f32_base64, pool_and_normalize,
 };
 pub use deepseek_v41::{DeepseekV41Rank, DraftTicket};
+pub use draft_trees::DraftTrees;
 pub use gemma4::Gemma4Rank;
 pub use glm_loop::GlmLoopRank;
 pub use inkling2::Inkling2Rank;
@@ -476,6 +478,11 @@ pub trait ModelRunner: Send {
         _stream: OnecatStream,
     ) -> Result<()> {
         Ok(())
+    }
+
+    /// The trees of the last round's drafts, once, if it checked trees and not chains.
+    fn take_draft_trees(&mut self) -> Option<DraftTrees> {
+        None
     }
 
     /// Consumes the sparse draft distribution `q` recorded during the immediately preceding

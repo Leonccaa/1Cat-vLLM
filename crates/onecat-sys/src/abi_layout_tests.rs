@@ -10057,6 +10057,182 @@ const EXPECTED_LAYOUT: &[(&str, Option<&str>, usize)] = &[
         offset_of!(ffi::OnecatSmPartitionInfo, green_ctx_active),
     ),
     (
+        "OnecatSpecTreeDesc",
+        None,
+        size_of::<ffi::OnecatSpecTreeDesc>(),
+    ),
+    (
+        "OnecatSpecTreeDesc",
+        Some("scores"),
+        offset_of!(ffi::OnecatSpecTreeDesc, scores),
+    ),
+    (
+        "OnecatSpecTreeDesc",
+        Some("candidate_ids"),
+        offset_of!(ffi::OnecatSpecTreeDesc, candidate_ids),
+    ),
+    (
+        "OnecatSpecTreeDesc",
+        Some("out_ids"),
+        offset_of!(ffi::OnecatSpecTreeDesc, out_ids),
+    ),
+    (
+        "OnecatSpecTreeDesc",
+        Some("out_sees"),
+        offset_of!(ffi::OnecatSpecTreeDesc, out_sees),
+    ),
+    (
+        "OnecatSpecTreeDesc",
+        Some("out_order"),
+        offset_of!(ffi::OnecatSpecTreeDesc, out_order),
+    ),
+    (
+        "OnecatSpecTreeDesc",
+        Some("out_chance"),
+        offset_of!(ffi::OnecatSpecTreeDesc, out_chance),
+    ),
+    (
+        "OnecatSpecTreeDesc",
+        Some("batch_size"),
+        offset_of!(ffi::OnecatSpecTreeDesc, batch_size),
+    ),
+    (
+        "OnecatSpecTreeDesc",
+        Some("steps"),
+        offset_of!(ffi::OnecatSpecTreeDesc, steps),
+    ),
+    (
+        "OnecatSpecTreeDesc",
+        Some("top_k"),
+        offset_of!(ffi::OnecatSpecTreeDesc, top_k),
+    ),
+    (
+        "OnecatSpecTreeDesc",
+        Some("score_scale"),
+        offset_of!(ffi::OnecatSpecTreeDesc, score_scale),
+    ),
+    (
+        "OnecatSpecTreeRowsDesc",
+        None,
+        size_of::<ffi::OnecatSpecTreeRowsDesc>(),
+    ),
+    (
+        "OnecatSpecTreeRowsDesc",
+        Some("chain_ids"),
+        offset_of!(ffi::OnecatSpecTreeRowsDesc, chain_ids),
+    ),
+    (
+        "OnecatSpecTreeRowsDesc",
+        Some("tree_ids"),
+        offset_of!(ffi::OnecatSpecTreeRowsDesc, tree_ids),
+    ),
+    (
+        "OnecatSpecTreeRowsDesc",
+        Some("tree_sees"),
+        offset_of!(ffi::OnecatSpecTreeRowsDesc, tree_sees),
+    ),
+    (
+        "OnecatSpecTreeRowsDesc",
+        Some("take_tree"),
+        offset_of!(ffi::OnecatSpecTreeRowsDesc, take_tree),
+    ),
+    (
+        "OnecatSpecTreeRowsDesc",
+        Some("tokens"),
+        offset_of!(ffi::OnecatSpecTreeRowsDesc, tokens),
+    ),
+    (
+        "OnecatSpecTreeRowsDesc",
+        Some("positions"),
+        offset_of!(ffi::OnecatSpecTreeRowsDesc, positions),
+    ),
+    (
+        "OnecatSpecTreeRowsDesc",
+        Some("rope_positions"),
+        offset_of!(ffi::OnecatSpecTreeRowsDesc, rope_positions),
+    ),
+    (
+        "OnecatSpecTreeRowsDesc",
+        Some("row_sees"),
+        offset_of!(ffi::OnecatSpecTreeRowsDesc, row_sees),
+    ),
+    (
+        "OnecatSpecTreeRowsDesc",
+        Some("num_seqs"),
+        offset_of!(ffi::OnecatSpecTreeRowsDesc, num_seqs),
+    ),
+    (
+        "OnecatSpecTreeRowsDesc",
+        Some("k"),
+        offset_of!(ffi::OnecatSpecTreeRowsDesc, k),
+    ),
+    (
+        "OnecatKvMoveLayer",
+        None,
+        size_of::<ffi::OnecatKvMoveLayer>(),
+    ),
+    (
+        "OnecatKvMoveLayer",
+        Some("k"),
+        offset_of!(ffi::OnecatKvMoveLayer, k),
+    ),
+    (
+        "OnecatKvMoveLayer",
+        Some("v"),
+        offset_of!(ffi::OnecatKvMoveLayer, v),
+    ),
+    (
+        "OnecatKvMoveLayer",
+        Some("k_scales"),
+        offset_of!(ffi::OnecatKvMoveLayer, k_scales),
+    ),
+    (
+        "OnecatKvMoveLayer",
+        Some("v_scales"),
+        offset_of!(ffi::OnecatKvMoveLayer, v_scales),
+    ),
+    (
+        "OnecatKvMoveLayer",
+        Some("token_bytes"),
+        offset_of!(ffi::OnecatKvMoveLayer, token_bytes),
+    ),
+    (
+        "OnecatKvMoveLayer",
+        Some("scales"),
+        offset_of!(ffi::OnecatKvMoveLayer, scales),
+    ),
+    (
+        "OnecatKvMoveLayer",
+        Some("list"),
+        offset_of!(ffi::OnecatKvMoveLayer, list),
+    ),
+    (
+        "OnecatKvMoveLayer",
+        Some("reserved"),
+        offset_of!(ffi::OnecatKvMoveLayer, reserved),
+    ),
+    ("OnecatKvMoveDesc", None, size_of::<ffi::OnecatKvMoveDesc>()),
+    (
+        "OnecatKvMoveDesc",
+        Some("layers"),
+        offset_of!(ffi::OnecatKvMoveDesc, layers),
+    ),
+    (
+        "OnecatKvMoveDesc",
+        Some("pairs"),
+        offset_of!(ffi::OnecatKvMoveDesc, pairs),
+    ),
+    (
+        "OnecatKvMoveDesc",
+        Some("num_layers"),
+        offset_of!(ffi::OnecatKvMoveDesc, num_layers),
+    ),
+    (
+        "OnecatKvMoveDesc",
+        Some("moves"),
+        offset_of!(ffi::OnecatKvMoveDesc, moves),
+    ),
+    (
         "OnecatSpecSelectorDesc",
         None,
         size_of::<ffi::OnecatSpecSelectorDesc>(),
