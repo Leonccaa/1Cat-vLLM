@@ -7521,6 +7521,231 @@ bool test_attn_res_batched_messages_1a_production(OnecatSession sess,
   return true;
 }
 
+bool test_qsa_prefill_union_int8_fp8(OnecatSession sess, OnecatStream st) {
+  std::printf("[TEST] qsa_sparse_prefill_union_d256 INT8 & FP8 vs FP16 oracle...\n");
+  constexpr int32_t kSeqs = 1;
+  constexpr int32_t kT = 48;
+  constexpr int32_t kKvLen = 96;
+  constexpr int32_t kBlk = 16;
+  constexpr int32_t kPages = kKvLen / kBlk;  // 6 pages
+  constexpr int32_t kTopk = 5;
+  constexpr int32_t kHq = 8;
+  constexpr int32_t kHkv = 1;
+  constexpr int32_t kD = 256;
+  const float scale = 1.0f / std::sqrt(static_cast<float>(kD));
+
+  std::mt19937 rng(20261231u);
+  std::uniform_real_distribution<float> qdist(-0.4f, 0.4f);
+  std::uniform_real_distribution<float> sdist(0.01f, 0.04f);
+  std::uniform_int_distribution<int> i8dist(-96, 96);
+
+  // Non-monotonic physical page mapping.
+  std::vector<int32_t> h_bt{5, 2, 0, 4, 1, 3};
+  std::vector<int32_t> h_seq{kKvLen};
+  std::vector<int32_t> h_t2s(kT, 0);
+  std::vector<int32_t> h_qpos(kT);
+  std::vector<int32_t> h_topk(kT * kTopk);
+  for (int32_t t = 0; t < kT; ++t) {
+    h_qpos[t] = (kKvLen - kT) + t;
+    // Varying sparse page subsets per token to stress union dedup + qmask.
+    h_topk[t * kTopk + 0] = 0;
+    h_topk[t * kTopk + 1] = 1 + (t & 1);
+    h_topk[t * kTopk + 2] = 3;
+    h_topk[t * kTopk + 3] = 4;
+    h_topk[t * kTopk + 4] = 5;
+  }
+
+  std::vector<__half> h_q(kT * kHq * kD), h_gate(kT * kHq * kD);
+  for (size_t i = 0; i < h_q.size(); ++i) {
+    h_q[i] = __float2half(qdist(rng));
+    h_gate[i] = __float2half(qdist(rng) * 2.0f);
+  }
+
+  // Prepare INT8 & FP8 KV caches plus exact reconstructed FP16 caches.
+  const size_t kv_slots = static_cast<size_t>(kPages) * kBlk * kHkv;
+  const size_t kv_elems = kv_slots * kD;
+  std::vector<int8_t> h_k_i8(kv_elems), h_v_i8(kv_elems);
+  std::vector<uint8_t> h_k_fp8(kv_elems), h_v_fp8(kv_elems);
+  std::vector<float> h_ks(kv_slots), h_vs(kv_slots);
+  std::vector<__half> h_k_f16_from_i8(kv_elems), h_v_f16_from_i8(kv_elems);
+  std::vector<__half> h_k_f16_from_fp8(kv_elems), h_v_f16_from_fp8(kv_elems);
+
+  // Exact E4M3FN byte palette (bias=7): ±0.5, ±1.0, ±1.5, ±2.0
+  const uint8_t fp8_codes[8] = {0x30, 0x38, 0x3C, 0x40, 0xB0, 0xB8, 0xBC, 0xC0};
+  const float fp8_vals[8] = {0.5f, 1.0f, 1.5f, 2.0f, -0.5f, -1.0f, -1.5f, -2.0f};
+  std::uniform_int_distribution<int> f8idx(0, 7);
+
+  for (size_t s = 0; s < kv_slots; ++s) {
+    h_ks[s] = sdist(rng);
+    h_vs[s] = sdist(rng);
+    for (int32_t d = 0; d < kD; ++d) {
+      const size_t idx = s * kD + d;
+      const int8_t ki = static_cast<int8_t>(i8dist(rng));
+      const int8_t vi = static_cast<int8_t>(i8dist(rng));
+      h_k_i8[idx] = ki;
+      h_v_i8[idx] = vi;
+      h_k_f16_from_i8[idx] = __float2half(static_cast<float>(ki) * h_ks[s]);
+      h_v_f16_from_i8[idx] = __float2half(static_cast<float>(vi) * h_vs[s]);
+
+      const int fk = f8idx(rng), fv = f8idx(rng);
+      h_k_fp8[idx] = fp8_codes[fk];
+      h_v_fp8[idx] = fp8_codes[fv];
+      h_k_f16_from_fp8[idx] = __float2half(fp8_vals[fk] * h_ks[s]);
+      h_v_f16_from_fp8[idx] = __float2half(fp8_vals[fv] * h_vs[s]);
+    }
+  }
+
+  void *d_q = nullptr, *d_gate = nullptr, *d_bt = nullptr, *d_seq = nullptr;
+  void *d_t2s = nullptr, *d_qpos = nullptr, *d_topk = nullptr, *d_ws = nullptr;
+  void *d_kc_q = nullptr, *d_vc_q = nullptr, *d_ks = nullptr, *d_vs = nullptr;
+  void *d_kc_ref = nullptr, *d_vc_ref = nullptr;
+  void *d_out_ref = nullptr, *d_out_q = nullptr;
+  const size_t q_bytes = h_q.size() * sizeof(__half);
+  CHECK_OK(onecat_vram_alloc(sess, q_bytes, &d_q));
+  CHECK_OK(onecat_vram_alloc(sess, q_bytes, &d_gate));
+  CHECK_OK(onecat_vram_alloc(sess, h_bt.size() * 4, &d_bt));
+  CHECK_OK(onecat_vram_alloc(sess, 4, &d_seq));
+  CHECK_OK(onecat_vram_alloc(sess, h_t2s.size() * 4, &d_t2s));
+  CHECK_OK(onecat_vram_alloc(sess, h_qpos.size() * 4, &d_qpos));
+  CHECK_OK(onecat_vram_alloc(sess, h_topk.size() * 4, &d_topk));
+  CHECK_OK(onecat_vram_alloc(sess, 16 * 1024 * 1024, &d_ws));
+  CHECK_OK(onecat_vram_alloc(sess, kv_elems, &d_kc_q));
+  CHECK_OK(onecat_vram_alloc(sess, kv_elems, &d_vc_q));
+  CHECK_OK(onecat_vram_alloc(sess, kv_slots * sizeof(float), &d_ks));
+  CHECK_OK(onecat_vram_alloc(sess, kv_slots * sizeof(float), &d_vs));
+  CHECK_OK(onecat_vram_alloc(sess, kv_elems * sizeof(__half), &d_kc_ref));
+  CHECK_OK(onecat_vram_alloc(sess, kv_elems * sizeof(__half), &d_vc_ref));
+  CHECK_OK(onecat_vram_alloc(sess, q_bytes, &d_out_ref));
+  CHECK_OK(onecat_vram_alloc(sess, q_bytes, &d_out_q));
+
+  CHECK_OK(onecat_memcpy_h2d_async(d_q, h_q.data(), q_bytes, st));
+  CHECK_OK(onecat_memcpy_h2d_async(d_gate, h_gate.data(), q_bytes, st));
+  CHECK_OK(onecat_memcpy_h2d_async(d_bt, h_bt.data(), h_bt.size() * 4, st));
+  CHECK_OK(onecat_memcpy_h2d_async(d_seq, h_seq.data(), 4, st));
+  CHECK_OK(onecat_memcpy_h2d_async(d_t2s, h_t2s.data(), h_t2s.size() * 4, st));
+  CHECK_OK(onecat_memcpy_h2d_async(d_qpos, h_qpos.data(), h_qpos.size() * 4, st));
+  CHECK_OK(onecat_memcpy_h2d_async(d_topk, h_topk.data(), h_topk.size() * 4, st));
+  CHECK_OK(onecat_memcpy_h2d_async(d_ks, h_ks.data(), kv_slots * sizeof(float), st));
+  CHECK_OK(onecat_memcpy_h2d_async(d_vs, h_vs.data(), kv_slots * sizeof(float), st));
+
+  auto run_case = [&](const char* label, OnecatKvCodec codec,
+                      const void* kc_q_host, const void* vc_q_host,
+                      const std::vector<__half>& kc_ref_host,
+                      const std::vector<__half>& vc_ref_host,
+                      bool with_gate) -> bool {
+    CHECK_OK(onecat_memcpy_h2d_async(d_kc_q, kc_q_host, kv_elems, st));
+    CHECK_OK(onecat_memcpy_h2d_async(d_vc_q, vc_q_host, kv_elems, st));
+    CHECK_OK(onecat_memcpy_h2d_async(d_kc_ref, kc_ref_host.data(),
+                                     kv_elems * sizeof(__half), st));
+    CHECK_OK(onecat_memcpy_h2d_async(d_vc_ref, vc_ref_host.data(),
+                                     kv_elems * sizeof(__half), st));
+
+    OnecatQsaSparseAttnDesc ref_d{};
+    ref_d.q = d_q;
+    ref_d.k_cache = d_kc_ref;
+    ref_d.v_cache = d_vc_ref;
+    ref_d.block_table = static_cast<const int32_t*>(d_bt);
+    ref_d.topk_pages = static_cast<const int32_t*>(d_topk);
+    ref_d.token_to_seq = static_cast<const int32_t*>(d_t2s);
+    ref_d.seq_lens = static_cast<const int32_t*>(d_seq);
+    ref_d.query_positions = static_cast<const int32_t*>(d_qpos);
+    ref_d.output = d_out_ref;
+    ref_d.workspace = d_ws;
+    ref_d.workspace_bytes = 16 * 1024 * 1024;
+    ref_d.num_seqs = kSeqs;
+    ref_d.num_tokens = kT;
+    ref_d.topk_num_pages = kTopk;
+    ref_d.max_blocks_per_seq = kPages;
+    ref_d.num_q_heads = kHq;
+    ref_d.num_kv_heads = kHkv;
+    ref_d.head_dim = kD;
+    ref_d.block_size = kBlk;
+    ref_d.softmax_scale = scale;
+    ref_d.kv_codec = ONECAT_KV_FP16;
+
+    OnecatQsaSparseAttnDesc q_d = ref_d;
+    q_d.k_cache = d_kc_q;
+    q_d.v_cache = d_vc_q;
+    q_d.k_scales = d_ks;
+    q_d.v_scales = d_vs;
+    q_d.output = d_out_q;
+    q_d.kv_codec = codec;
+
+    const void* gptr = with_gate ? d_gate : nullptr;
+    CHECK_OK(onecat_qsa_sparse_prefill_union_d256_fp16(sess, &ref_d, gptr, st));
+    CHECK_OK(onecat_qsa_sparse_prefill_union_d256_fp16(sess, &q_d, gptr, st));
+    CHECK_OK(onecat_stream_sync(st));
+
+    std::vector<__half> h_ref(h_q.size()), h_got(h_q.size());
+    CHECK_OK(onecat_memcpy_d2h_async(h_ref.data(), d_out_ref, q_bytes, st));
+    CHECK_OK(onecat_memcpy_d2h_async(h_got.data(), d_out_q, q_bytes, st));
+    CHECK_OK(onecat_stream_sync(st));
+
+    double dot = 0.0, nr = 0.0, ng = 0.0;
+    float max_abs = 0.0f;
+    int nans = 0;
+    for (size_t i = 0; i < h_ref.size(); ++i) {
+      float r = __half2float(h_ref[i]);
+      float g = __half2float(h_got[i]);
+      if (!std::isfinite(g)) { ++nans; continue; }
+      dot += static_cast<double>(r) * g;
+      nr += static_cast<double>(r) * r;
+      ng += static_cast<double>(g) * g;
+      max_abs = std::max(max_abs, std::fabs(r - g));
+    }
+    double cos_s = dot / (std::sqrt(nr * ng) + 1e-12);
+    std::printf("       [%s] cos=%.6f max_abs=%.2e nans=%d\n", label, cos_s, max_abs, nans);
+    CHECK_TRUE(nans == 0 && cos_s >= 0.9999 && max_abs <= 5e-3f,
+               "QSA union quantized prefill mismatch vs reconstructed FP16");
+
+    if (!with_gate) {
+      // Also verify onecat_qsa_sparse_attention routes quantized prefill cleanly.
+      CHECK_OK(onecat_qsa_sparse_attention(sess, &q_d, st));
+      CHECK_OK(onecat_memcpy_d2h_async(h_got.data(), d_out_q, q_bytes, st));
+      CHECK_OK(onecat_stream_sync(st));
+      float max_abs2 = 0.0f;
+      for (size_t i = 0; i < h_ref.size(); ++i) {
+        max_abs2 = std::max(max_abs2, std::fabs(__half2float(h_ref[i]) - __half2float(h_got[i])));
+      }
+      CHECK_TRUE(max_abs2 <= 5e-3f, "onecat_qsa_sparse_attention union dispatch mismatch");
+    }
+    return true;
+  };
+
+  bool ok = true;
+  ok &= run_case("qsa_union_int8_nogate", ONECAT_KV_INT8_PER_TOKEN_HEAD,
+                 h_k_i8.data(), h_v_i8.data(), h_k_f16_from_i8, h_v_f16_from_i8, false);
+  ok &= run_case("qsa_union_int8_fused_gate", ONECAT_KV_INT8_PER_TOKEN_HEAD,
+                 h_k_i8.data(), h_v_i8.data(), h_k_f16_from_i8, h_v_f16_from_i8, true);
+  ok &= run_case("qsa_union_fp8_nogate", ONECAT_KV_FP8_E4M3,
+                 h_k_fp8.data(), h_v_fp8.data(), h_k_f16_from_fp8, h_v_f16_from_fp8, false);
+  ok &= run_case("qsa_union_fp8_fused_gate", ONECAT_KV_FP8_E4M3,
+                 h_k_fp8.data(), h_v_fp8.data(), h_k_f16_from_fp8, h_v_f16_from_fp8, true);
+
+  // Fail-closed negative check: quantized union prefill without scales must return ONECAT_ERR_INVALID_ARG.
+  OnecatQsaSparseAttnDesc bad_d{};
+  bad_d.q = d_q; bad_d.k_cache = d_kc_q; bad_d.v_cache = d_vc_q;
+  bad_d.block_table = static_cast<const int32_t*>(d_bt);
+  bad_d.topk_pages = static_cast<const int32_t*>(d_topk);
+  bad_d.token_to_seq = static_cast<const int32_t*>(d_t2s);
+  bad_d.seq_lens = static_cast<const int32_t*>(d_seq);
+  bad_d.query_positions = static_cast<const int32_t*>(d_qpos);
+  bad_d.output = d_out_q; bad_d.workspace = d_ws; bad_d.workspace_bytes = 16 * 1024 * 1024;
+  bad_d.num_seqs = kSeqs; bad_d.num_tokens = kT; bad_d.topk_num_pages = kTopk;
+  bad_d.max_blocks_per_seq = kPages; bad_d.num_q_heads = kHq; bad_d.num_kv_heads = kHkv;
+  bad_d.head_dim = kD; bad_d.block_size = kBlk; bad_d.softmax_scale = scale;
+  bad_d.kv_codec = ONECAT_KV_INT8_PER_TOKEN_HEAD;
+  CHECK_TRUE(onecat_qsa_sparse_prefill_union_d256_fp16(sess, &bad_d, nullptr, st) ==
+                 ONECAT_ERR_INVALID_ARG,
+             "quantized QSA union prefill must reject null scales");
+
+  for (void* p : {d_q, d_gate, d_bt, d_seq, d_t2s, d_qpos, d_topk, d_ws,
+                  d_kc_q, d_vc_q, d_ks, d_vs, d_kc_ref, d_vc_ref, d_out_ref, d_out_q}) {
+    (void)onecat_vram_free(sess, p);
+  }
+  return ok;
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -7531,6 +7756,8 @@ int main(int argc, char** argv) {
       (argc > 1 && std::strcmp(argv[1], "--scatter-only") == 0);
   const bool gqa_window_only =
       (argc > 1 && std::strcmp(argv[1], "--gqa-window-only") == 0);
+  const bool qsa_union_only =
+      (argc > 1 && std::strcmp(argv[1], "--qsa-union-only") == 0);
   int32_t dev_count = 0;
   if (onecat_device_count(&dev_count) != ONECAT_OK || dev_count <= 0) {
     std::printf("[SKIP] No CUDA GPU detected; skipping test_attn_ssm_spec.\n");
@@ -7554,6 +7781,8 @@ int main(int argc, char** argv) {
     ok &= test_spec_scatter_draft_tokens_stepmajor(sess, st);
   } else if (gqa_window_only) {
     ok &= test_paged_gqa_decode_window(sess, st);
+  } else if (qsa_union_only) {
+    ok &= test_qsa_prefill_union_int8_fp8(sess, st);
   } else {
     ok &= test_rope_init_fp64_cache(sess, st);
     ok &= test_rope_fill_fp64_rows(sess, st);
@@ -7578,6 +7807,7 @@ int main(int argc, char** argv) {
     ok &= test_dcp_token_sparse_mqa_d256(sess, st);
     ok &= test_sampler_edge_temps_and_rejection_guard(sess, st);
     ok &= test_spec_scatter_draft_tokens_stepmajor(sess, st);
+    ok &= test_qsa_prefill_union_int8_fp8(sess, st);
   }
 
   onecat_session_destroy(sess);
