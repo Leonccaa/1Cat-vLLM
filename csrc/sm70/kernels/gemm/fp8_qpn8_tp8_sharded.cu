@@ -84,7 +84,8 @@ __global__ __launch_bounds__(256, 4) void fp8_qpn8_qkv_p1_tp8_m8_kernel(
   __shared__ bool s_last_sk;
   __shared__ bool s_last_tile;
 
-  const uint32_t tag = sh_ll_ld_vol_u32(peers.seq_ptr) + 1u;
+  uint32_t tag = sh_ll_ld_vol_u32(peers.seq_ptr) + 1u;
+  if (tag == 0u) tag = 4u;
   const int cta = static_cast<int>(blockIdx.x);
   const int tid = static_cast<int>(threadIdx.x);
   const int warp = tid >> 5;
@@ -330,7 +331,8 @@ __global__ __launch_bounds__(256, 4) void fp8_qpn8_tp8_sharded_ag_m8_kernel(
   __shared__ float s_p[8][256];
   __shared__ bool s_last_sk;
 
-  const uint32_t tag = sh_ll_ld_vol_u32(peers.seq_ptr) + 1u;
+  uint32_t tag = sh_ll_ld_vol_u32(peers.seq_ptr) + 1u;
+  if (tag == 0u) tag = 4u;
   const int cta = static_cast<int>(blockIdx.x);
   const int tid = static_cast<int>(threadIdx.x);
   const int warp = tid >> 5;
@@ -450,7 +452,8 @@ __global__ __launch_bounds__(256, 4) void fp16_compressor_tp8_m8_kernel(
   __shared__ float s_out[8][8];
   __shared__ bool s_last_sk;
 
-  const uint32_t tag = sh_ll_ld_vol_u32(peers.seq_ptr) + 1u;
+  uint32_t tag = sh_ll_ld_vol_u32(peers.seq_ptr) + 1u;
+  if (tag == 0u) tag = 4u;
   const int cta = static_cast<int>(blockIdx.x);
   const int tid = static_cast<int>(threadIdx.x);
   const int warp = tid >> 5;
@@ -606,7 +609,8 @@ __global__ __launch_bounds__(256, M16 ? 2 : 3) void fp8_qpn8_qkv_p1_tp4_m16_kern
   __shared__ bool s_last_sk;
   __shared__ bool s_last_tile;
 
-  const uint32_t tag = sh_ll_ld_vol_u32(peers.seq_ptr) + 1u;
+  uint32_t tag = sh_ll_ld_vol_u32(peers.seq_ptr) + 1u;
+  if (tag == 0u) tag = 4u;
   const int cta = static_cast<int>(blockIdx.x);
   const int tid = static_cast<int>(threadIdx.x);
   const int warp = tid >> 5;
@@ -857,7 +861,8 @@ __global__ __launch_bounds__(256, M16 ? 3 : 4) void fp8_qpn8_tp4_sharded_ag_m16_
   __shared__ float s_p[8][256];
   __shared__ bool s_last_sk;
 
-  const uint32_t tag = sh_ll_ld_vol_u32(peers.seq_ptr) + 1u;
+  uint32_t tag = sh_ll_ld_vol_u32(peers.seq_ptr) + 1u;
+  if (tag == 0u) tag = 4u;
   const int cta = static_cast<int>(blockIdx.x);
   const int tid = static_cast<int>(threadIdx.x);
   const int warp = tid >> 5;
@@ -1008,7 +1013,8 @@ __global__ __launch_bounds__(256, 4) void fp16_compressor_tp4_m16_kernel(
   __shared__ float s_out[16][8];
   __shared__ bool s_last_sk;
 
-  const uint32_t tag = sh_ll_ld_vol_u32(peers.seq_ptr) + 1u;
+  uint32_t tag = sh_ll_ld_vol_u32(peers.seq_ptr) + 1u;
+  if (tag == 0u) tag = 4u;
   const int cta = static_cast<int>(blockIdx.x);
   const int tid = static_cast<int>(threadIdx.x);
   const int warp = tid >> 5;

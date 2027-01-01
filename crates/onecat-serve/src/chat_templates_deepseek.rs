@@ -469,7 +469,12 @@ fn render_deepseek_chat(
                 if let Some(ref calls) = m.tool_calls {
                     push_dsml_tool_calls(&mut out, calls, tags);
                 }
-                out.push_str("<｜end▁of▁sentence｜>");
+                if !(is_last
+                    && opts.add_generation_prompt
+                    && m.tool_calls.as_ref().is_none_or(Vec::is_empty))
+                {
+                    out.push_str("<｜end▁of▁sentence｜>");
+                }
                 opened_think_for_next_asst = false;
                 emitted_asst_header_for_next = false;
             }

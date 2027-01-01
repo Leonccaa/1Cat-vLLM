@@ -82,13 +82,14 @@ OnecatStatus onecat_gemm_nvfp4_cached(OnecatSession sess,
 
 // Head-batched GEMM: out[t, h, :n] = x[t, h, :k] @ w[h] for every token t and
 // head h, with w[h] a row-major [k, n] matrix (FP32 accumulation). In the sm_70
-// and sm_75 libraries a few rows (2 to 8 on Volta, 2 to 16 on Turing) of a
+// and sm_75 libraries a few rows (up to 8 on Volta, up to 16 on Turing) of a
 // product in the range of the tensor-core kernel
 // (csrc/core/kernels/gemm/fp16_head_batched.cuh), with 16-byte aligned x
-// and w, run on that kernel, which reads every weight once for all rows;
-// every other call, and every call in the sm_80 and sm_86 libraries, runs on
-// cuBLAS. Both accumulate in FP32 and round once to FP16; they differ in the
-// order of the sum over k.
+// and w, run on that kernel, which reads every weight once for all rows. There
+// a row has the same bytes whatever the number of rows of its call. Every other
+// call, and every call in the sm_80 and sm_86 libraries, runs on cuBLAS. Both
+// accumulate in FP32 and round once to FP16; they differ in the order of the
+// sum over k.
 typedef struct OnecatGemmFp16HeadBatchedDesc {
   const void* x;  // [M, H, K] FP16
   const void* w;  // [H, K, N] FP16

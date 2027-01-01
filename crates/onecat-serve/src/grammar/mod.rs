@@ -607,7 +607,22 @@ fn active_prefix_for_constraint(
         || trimmed.starts_with("<|channel>thought")
         || trimmed.starts_with("<|content_thinking|>")
         || trimmed.starts_with("<|message_model|><|content_thinking|>");
-    active_structured_prefix(prefix, implicit_thinking, is_json || had_think_close)
+    if let Some(active) =
+        active_structured_prefix(prefix, implicit_thinking, is_json || had_think_close)
+    {
+        return Some(active);
+    }
+    if !is_json {
+        let dsml_start = crate::parsers::DSML_V41_IMPLICIT_TOOL_OPENS
+            .iter()
+            .chain(crate::parsers::DSML_V32_IMPLICIT_TOOL_OPENS.iter())
+            .filter_map(|tag| prefix.find(tag))
+            .min();
+        if let Some(pos) = dsml_start {
+            return Some(&prefix[pos..]);
+        }
+    }
+    None
 }
 
 fn compute_probe_bitmask(

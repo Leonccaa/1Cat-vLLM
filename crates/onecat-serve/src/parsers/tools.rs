@@ -129,12 +129,14 @@ impl ToolCallStreamParser {
             }
             ToolParserKind::DeepSeekV41 => ParserInner::DsmlOrHermes(Box::new((
                 DsmlStreamParser::new_v41(tool_schemas.clone()),
-                HermesQwenStreamParser::with_tool_schemas(tool_schemas),
+                HermesQwenStreamParser::with_tool_schemas(tool_schemas)
+                    .with_bare_xml_function(false),
                 DualToolReindexer::default(),
             ))),
             ToolParserKind::DeepSeekV32V4 => ParserInner::DsmlOrHermes(Box::new((
                 DsmlStreamParser::new_v32_v4(tool_schemas.clone()),
-                HermesQwenStreamParser::with_tool_schemas(tool_schemas),
+                HermesQwenStreamParser::with_tool_schemas(tool_schemas)
+                    .with_bare_xml_function(false),
                 DualToolReindexer::default(),
             ))),
             ToolParserKind::Inkling2 => {

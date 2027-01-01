@@ -30,7 +30,7 @@ using namespace moe_fixture;
 namespace {
 
 constexpr int kExperts = 288, kTopK = 8, kHidden = 4096, kInter = 1024;
-constexpr int kRows[] = {1, 3, 7, 8, 21, 360, 512, 513, 863, 864, 1024};
+constexpr int kRows[] = {1, 3, 4, 5, 6, 7, 8, 21, 360, 512, 513, 863, 864, 1024};
 constexpr int kMaxRows = 1024;
 // Most rows the grouped forward runs in one pass: SM75 tiles from 8 tokens on, SM70 above 512.
 // The kernels of this row count and of the next one differ; both are in kRows.
@@ -91,6 +91,24 @@ void print_kernels(const char* what, const Call& call) {
   for (const std::string& name : call.kernels) std::printf("    %s\n", name.c_str());
 }
 
+// The size for a step has to serve every shorter one. With 40 experts and top-8 the SM75 decode
+// kernels, which need the most per token, take 5 tokens and no longer 6.
+bool never_shrinks(int experts, int hidden, int inter) {
+  size_t before = 0;
+  for (int rows = 1; rows <= kMaxRows; ++rows) {
+    const size_t bytes =
+        onecat_moe_nvfp4_grouped_workspace_bytes(rows, experts, kTopK, hidden, inter);
+    if (bytes < before) {
+      std::printf("[FAIL] E %d H %d I %d: %zu B named for %d rows, %zu B for %d\n", experts, hidden,
+                  inter, bytes, rows, before, rows - 1);
+      return false;
+    }
+    before = bytes;
+  }
+  std::printf("[PASS] E %d H %d I %d: the named size never shrinks\n", experts, hidden, inter);
+  return true;
+}
+
 }  // namespace
 
 int main() {
@@ -108,6 +126,9 @@ int main() {
     std::printf("[FAIL] a zero argument names a workspace\n");
     ++failures;
   }
+  if (!never_shrinks(kExperts, kHidden, kInter)) ++failures;
+  if (!never_shrinks(40, 4096, 512)) ++failures;
+  if (!never_shrinks(kExperts, 8192, 256)) ++failures;
   {
     constexpr size_t kW13Weights = static_cast<size_t>(kExperts) * 2 * kInter * kHidden;
     constexpr size_t kW2Weights = static_cast<size_t>(kExperts) * kHidden * kInter;

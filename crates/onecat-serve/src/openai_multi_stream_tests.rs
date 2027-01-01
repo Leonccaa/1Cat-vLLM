@@ -3,6 +3,7 @@
 // 1Cat-vLLM 2.3.0 — Unit tests for multi-choice SSE fan-in, cancellation, usage & terminal error framing.
 
 use axum::body::to_bytes;
+use serde_json::json;
 
 use super::*;
 use crate::metrics::EndpointKind;
@@ -75,13 +76,22 @@ async fn test_multi_completion_sse_aggregates_prompt_cached_and_completion_usage
             }],
             usage: None,
         };
-        tx.send(MultiSseMsg::Payload(serde_json::to_string(&chunk).unwrap()))
-            .unwrap();
+        tx.send(MultiSseMsg::Payload {
+            payload: serde_json::to_string(&chunk).unwrap(),
+            choice_idx: idx,
+            prompt_idx: idx,
+            completion_tokens: comp,
+            cached_tokens: cached,
+            reasoning_tokens: 0,
+            attach_usage: true,
+        })
+        .unwrap();
         tx.send(MultiSseMsg::Done {
             choice_idx: idx,
             prompt_idx: idx,
             completion_tokens: comp,
             cached_tokens: cached,
+            reasoning_tokens: 0,
             error: None,
         })
         .unwrap();
@@ -101,6 +111,9 @@ async fn test_multi_completion_sse_aggregates_prompt_cached_and_completion_usage
             model: "qwen".to_string(),
             created: 1,
             is_completion: true,
+            include_usage: true,
+            continuous_usage_stats: false,
+            max_context: None,
         }),
     );
     let data_lines = collect_sse_data_lines(resp).await;
@@ -147,38 +160,65 @@ async fn test_rsi0016_multi_choice_timeout_single_indexed_error_after_content_an
     };
 
     // Short choice 0 finishes cleanly with finish_reason="stop".
-    tx.send(MultiSseMsg::Payload(make_chunk(0, "", 10, Some("stop"))))
-        .unwrap();
+    tx.send(MultiSseMsg::Payload {
+        payload: make_chunk(0, "", 10, Some("stop")),
+        choice_idx: 0,
+        prompt_idx: 0,
+        completion_tokens: 1,
+        cached_tokens: 0,
+        reasoning_tokens: 0,
+        attach_usage: true,
+    })
+    .unwrap();
     tx.send(MultiSseMsg::Done {
         choice_idx: 0,
         prompt_idx: 0,
         completion_tokens: 1,
         cached_tokens: 0,
+        reasoning_tokens: 0,
         error: None,
     })
     .unwrap();
 
     // Choice 2 times out first (out of order) after 1 token.
-    tx.send(MultiSseMsg::Payload(make_chunk(2, "1", 21, None)))
-        .unwrap();
+    tx.send(MultiSseMsg::Payload {
+        payload: make_chunk(2, "1", 21, None),
+        choice_idx: 2,
+        prompt_idx: 2,
+        completion_tokens: 1,
+        cached_tokens: 16,
+        reasoning_tokens: 0,
+        attach_usage: true,
+    })
+    .unwrap();
     tx.send(MultiSseMsg::Done {
         choice_idx: 2,
         prompt_idx: 2,
         completion_tokens: 1,
         cached_tokens: 16,
+        reasoning_tokens: 0,
         error: Some(MultiChoiceError::TIMEOUT),
     })
     .unwrap();
 
     // Choice 1 still delivers one last buffered token AFTER choice 2 already sent Done(TIMEOUT),
     // mimicking the exact RSI-0016 scheduling race where content previously leaked after an error!
-    tx.send(MultiSseMsg::Payload(make_chunk(1, "6", 31, None)))
-        .unwrap();
+    tx.send(MultiSseMsg::Payload {
+        payload: make_chunk(1, "6", 31, None),
+        choice_idx: 1,
+        prompt_idx: 1,
+        completion_tokens: 1,
+        cached_tokens: 32,
+        reasoning_tokens: 0,
+        attach_usage: true,
+    })
+    .unwrap();
     tx.send(MultiSseMsg::Done {
         choice_idx: 1,
         prompt_idx: 1,
         completion_tokens: 1,
         cached_tokens: 32,
+        reasoning_tokens: 0,
         error: Some(MultiChoiceError::TIMEOUT),
     })
     .unwrap();
@@ -197,6 +237,9 @@ async fn test_rsi0016_multi_choice_timeout_single_indexed_error_after_content_an
             model: "qwen".to_string(),
             created: 42,
             is_completion: true,
+            include_usage: true,
+            continuous_usage_stats: false,
+            max_context: None,
         }),
     );
     let mut lines = collect_sse_data_lines(resp).await;
@@ -281,14 +324,23 @@ async fn test_rsi0016_multi_chat_truncated_flush_retains_token_ids_and_single_er
     )
     .with_return_token_ids(true);
     for p in d0.push_token_full("ok", Some(FinishReason::Stop), 12, 0, 1, None, Some(100)) {
-        tx.send(MultiSseMsg::Payload(reindex_sse_chunk(p, 0)))
-            .unwrap();
+        tx.send(MultiSseMsg::Payload {
+            payload: reindex_sse_chunk(p, 0),
+            choice_idx: 0,
+            prompt_idx: 0,
+            completion_tokens: 1,
+            cached_tokens: 0,
+            reasoning_tokens: d0.reasoning_tokens(),
+            attach_usage: true,
+        })
+        .unwrap();
     }
     tx.send(MultiSseMsg::Done {
         choice_idx: 0,
         prompt_idx: 0,
         completion_tokens: 1,
         cached_tokens: 0,
+        reasoning_tokens: d0.reasoning_tokens(),
         error: None,
     })
     .unwrap();
@@ -303,8 +355,16 @@ async fn test_rsi0016_multi_chat_truncated_flush_retains_token_ids_and_single_er
     )
     .with_return_token_ids(true);
     for p in d1.push_token_full("<th", None, 12, 0, 1, None, Some(201)) {
-        tx.send(MultiSseMsg::Payload(reindex_sse_chunk(p, 1)))
-            .unwrap();
+        tx.send(MultiSseMsg::Payload {
+            payload: reindex_sse_chunk(p, 1),
+            choice_idx: 1,
+            prompt_idx: 0,
+            completion_tokens: 1,
+            cached_tokens: 0,
+            reasoning_tokens: d1.reasoning_tokens(),
+            attach_usage: true,
+        })
+        .unwrap();
     }
     for p in d1.finish_truncated_frames() {
         let v: Value = serde_json::from_str(&p).unwrap();
@@ -312,14 +372,23 @@ async fn test_rsi0016_multi_chat_truncated_flush_retains_token_ids_and_single_er
             v.get("error").is_none(),
             "worker flush must not emit error frame"
         );
-        tx.send(MultiSseMsg::Payload(reindex_sse_chunk(p, 1)))
-            .unwrap();
+        tx.send(MultiSseMsg::Payload {
+            payload: reindex_sse_chunk(p, 1),
+            choice_idx: 1,
+            prompt_idx: 0,
+            completion_tokens: 1,
+            cached_tokens: 0,
+            reasoning_tokens: d1.reasoning_tokens(),
+            attach_usage: true,
+        })
+        .unwrap();
     }
     tx.send(MultiSseMsg::Done {
         choice_idx: 1,
         prompt_idx: 0,
         completion_tokens: 1,
         cached_tokens: 0,
+        reasoning_tokens: d1.reasoning_tokens(),
         error: Some(MultiChoiceError::TIMEOUT),
     })
     .unwrap();
@@ -338,6 +407,9 @@ async fn test_rsi0016_multi_chat_truncated_flush_retains_token_ids_and_single_er
             model: "qwen".to_string(),
             created: 7,
             is_completion: false,
+            include_usage: true,
+            continuous_usage_stats: false,
+            max_context: Some(4096),
         }),
     );
     let mut lines = collect_sse_data_lines(resp).await;
@@ -394,4 +466,178 @@ fn test_rsi0016_error_payload_sorts_dedups_and_prioritizes_timeout() {
 
     let mut empty = Vec::new();
     assert!(build_multi_error_payload(&mut empty).is_none());
+}
+
+#[tokio::test]
+async fn test_p2_2_multi_chat_continuous_usage_is_monotonic_and_suppresses_duplicate_tail() {
+    let metrics = Arc::new(ServeMetrics::new());
+    let guard = metrics.start_request(EndpointKind::ChatCompletions);
+    let (tx, rx) = mpsc::unbounded_channel::<MultiSseMsg>();
+    let (cancel_tx, _cancel_rx) = watch::channel(false);
+
+    let make_chat = |idx: usize, delta: &str, finish: Option<&'static str>| {
+        serde_json::to_string(&json!({
+            "id": "chatcmpl-cont",
+            "object": "chat.completion.chunk",
+            "created": 99,
+            "model": "qwen4",
+            "choices": [{
+                "index": idx,
+                "delta": { "content": delta },
+                "finish_reason": finish
+            }]
+        }))
+        .unwrap()
+    };
+
+    // Interleave choices 0 and 1 with cumulative per-choice token + reasoning counts.
+    for (idx, text, comp, reas, finish) in [
+        (0usize, "a", 1usize, 1usize, None),
+        (1, "b", 1, 1, None),
+        (0, "c", 2, 1, Some("stop")),
+        (1, "d", 3, 2, Some("stop")),
+    ] {
+        tx.send(MultiSseMsg::Payload {
+            payload: make_chat(idx, text, finish),
+            choice_idx: idx,
+            prompt_idx: 0,
+            completion_tokens: comp,
+            cached_tokens: 4,
+            reasoning_tokens: reas,
+            attach_usage: true,
+        })
+        .unwrap();
+    }
+    tx.send(MultiSseMsg::Done {
+        choice_idx: 0,
+        prompt_idx: 0,
+        completion_tokens: 2,
+        cached_tokens: 4,
+        reasoning_tokens: 1,
+        error: None,
+    })
+    .unwrap();
+    tx.send(MultiSseMsg::Done {
+        choice_idx: 1,
+        prompt_idx: 0,
+        completion_tokens: 3,
+        cached_tokens: 4,
+        reasoning_tokens: 2,
+        error: None,
+    })
+    .unwrap();
+    drop(tx);
+
+    let resp = unfold_multi_sse(
+        rx,
+        MultiSseCancelGuard(cancel_tx),
+        guard,
+        10,
+        1,
+        Instant::now(),
+        ActiveRequestSpan::disabled(),
+        Some(MultiUsageMeta {
+            req_id: "chatcmpl-cont".to_string(),
+            model: "qwen4".to_string(),
+            created: 99,
+            is_completion: false,
+            include_usage: true,
+            continuous_usage_stats: true,
+            max_context: Some(8192),
+        }),
+    );
+    let mut lines = collect_sse_data_lines(resp).await;
+    assert_eq!(lines.pop().as_deref(), Some("[DONE]"));
+    // Exactly 4 content chunks and NO duplicate empty-choices tail usage chunk.
+    assert_eq!(lines.len(), 4);
+    let events: Vec<Value> = lines
+        .iter()
+        .map(|l| serde_json::from_str::<Value>(l).unwrap())
+        .collect();
+    assert!(
+        events
+            .iter()
+            .all(|e| !e["choices"].as_array().unwrap().is_empty()),
+        "must not emit duplicate empty-choices tail usage chunk when continuous_usage_stats=true"
+    );
+
+    let comp_seq: Vec<u64> = events
+        .iter()
+        .map(|e| e["usage"]["completion_tokens"].as_u64().unwrap())
+        .collect();
+    let reas_seq: Vec<u64> = events
+        .iter()
+        .map(|e| {
+            e["usage"]["completion_tokens_details"]["reasoning_tokens"]
+                .as_u64()
+                .unwrap()
+        })
+        .collect();
+    assert_eq!(comp_seq, vec![1, 2, 3, 5]);
+    assert_eq!(reas_seq, vec![1, 2, 2, 3]);
+    assert_eq!(
+        events[3]["usage"]["context"]["max_context_tokens"],
+        json!(8192)
+    );
+    assert_eq!(
+        events[3]["usage"]["prompt_tokens_details"]["cached_tokens"],
+        json!(4)
+    );
+}
+
+#[tokio::test]
+async fn test_p2_2_multi_chat_tail_usage_propagates_reasoning_and_max_context() {
+    let metrics = Arc::new(ServeMetrics::new());
+    let guard = metrics.start_request(EndpointKind::ChatCompletions);
+    let (tx, rx) = mpsc::unbounded_channel::<MultiSseMsg>();
+    let (cancel_tx, _cancel_rx) = watch::channel(false);
+
+    tx.send(MultiSseMsg::Done {
+        choice_idx: 0,
+        prompt_idx: 0,
+        completion_tokens: 4,
+        cached_tokens: 2,
+        reasoning_tokens: 2,
+        error: None,
+    })
+    .unwrap();
+    tx.send(MultiSseMsg::Done {
+        choice_idx: 1,
+        prompt_idx: 0,
+        completion_tokens: 6,
+        cached_tokens: 2,
+        reasoning_tokens: 3,
+        error: None,
+    })
+    .unwrap();
+    drop(tx);
+
+    let resp = unfold_multi_sse(
+        rx,
+        MultiSseCancelGuard(cancel_tx),
+        guard,
+        20,
+        1,
+        Instant::now(),
+        ActiveRequestSpan::disabled(),
+        Some(MultiUsageMeta {
+            req_id: "chatcmpl-tail".to_string(),
+            model: "qwen4".to_string(),
+            created: 100,
+            is_completion: false,
+            include_usage: true,
+            continuous_usage_stats: false,
+            max_context: Some(16384),
+        }),
+    );
+    let mut lines = collect_sse_data_lines(resp).await;
+    assert_eq!(lines.pop().as_deref(), Some("[DONE]"));
+    assert_eq!(lines.len(), 1);
+    let tail: Value = serde_json::from_str(&lines[0]).unwrap();
+    assert_eq!(tail["usage"]["completion_tokens"], 10);
+    assert_eq!(
+        tail["usage"]["completion_tokens_details"]["reasoning_tokens"],
+        5
+    );
+    assert_eq!(tail["usage"]["context"]["max_context_tokens"], 16384);
 }

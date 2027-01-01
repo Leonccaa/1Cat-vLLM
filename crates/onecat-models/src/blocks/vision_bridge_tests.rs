@@ -2,7 +2,7 @@
 // Copyright (c) 2025-2026 1CatAI and contributors
 // Unit tests for VisionEmbedCache LRU behavior.
 
-use super::staged::StagedSize;
+use super::staged::{StagedSize, keeps_scratch, should_retire_scratch};
 use super::*;
 
 fn mk(content_hash: u64, grid_thw: [i32; 3]) -> VisionCacheKey {
@@ -61,6 +61,19 @@ fn encoder_scratch_stays_while_768_mib_are_free() {
     assert!(keeps_scratch(10 * mib, 0));
     assert!(keeps_scratch(330 * mib, 768 << 20));
     assert!(!keeps_scratch(330 * mib, (768 << 20) - 1));
+}
+
+#[test]
+fn encoder_scratch_re_evaluates_without_monotonic_latch() {
+    let mib = 1usize << 20;
+    // Small idle scratch is never retired even under tight VRAM.
+    assert!(!should_retire_scratch(64 * mib, 0));
+    // Oversized scratch stays when >= 768 MiB are free, then retires once VRAM tightens
+    // (for both the same and smaller oversized allocations — no monotonic kept_bytes latch).
+    assert!(!should_retire_scratch(330 * mib, 1024 << 20));
+    assert!(should_retire_scratch(330 * mib, 512 << 20));
+    assert!(should_retire_scratch(128 * mib, (768 << 20) - 1));
+    assert!(!should_retire_scratch(128 * mib, 768 << 20));
 }
 
 #[test]

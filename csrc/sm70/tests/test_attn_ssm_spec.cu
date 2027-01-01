@@ -6477,6 +6477,10 @@ bool test_dcp_token_sparse_mqa_d256(OnecatSession sess, OnecatStream st) {
        0, true, ONECAT_KV_FP16, 2600},
       {"M4_ag16h_tk2048_dcp4_fp8", 1, 4, 4, true, true, 4, 1, 2048, 2048, 4, 1,
        true, ONECAT_KV_FP8_E4M3, 4096},
+      {"M4_ag16h_tk2048_dcp2_tq4nc", 1, 4, 4, true, true, 8, 1, 2048, 2048, 2,
+       1, true, ONECAT_KV_TQ4_NC, 4096},
+      {"M32_ag16h_tk2048_dcp2_tq4nc", 1, 32, 32, true, true, 8, 1, 2048, 2048,
+       2, 1, true, ONECAT_KV_TQ4_NC, 4096},
       {"M2_gqa6x2_tk64_dcp2_fp16", 2, 2, 1, true, false, 6, 2, 64, 64, 2, 0,
        true, ONECAT_KV_FP16, 300},
       {"M2_empty_ranks_allneg1", 1, 2, 2, true, true, 4, 1, 64, 64, 4, 0, true,
@@ -6608,9 +6612,13 @@ bool test_dcp_token_sparse_mqa_d256(OnecatSession sess, OnecatStream st) {
                    d_topk.upload(h_topk, st),
                "upload token-sparse inputs");
 
-    const size_t elem_bytes = (tc.codec == ONECAT_KV_FP16) ? 2u : 1u;
+    const size_t row_bytes = (tc.codec == ONECAT_KV_FP16)
+                                 ? (static_cast<size_t>(kD) * 2u)
+                                 : ((tc.codec == ONECAT_KV_TQ4_NC)
+                                        ? (static_cast<size_t>(kD) / 2u)
+                                        : static_cast<size_t>(kD));
     const size_t kv_cache_bytes = static_cast<size_t>(phys_total) * kBs *
-                                  tc.num_kv_heads * kD * elem_bytes;
+                                  tc.num_kv_heads * row_bytes;
     const size_t scale_elems =
         static_cast<size_t>(phys_total) * kBs * tc.num_kv_heads;
     const bool has_scales = (tc.codec != ONECAT_KV_FP16);
@@ -6831,6 +6839,34 @@ bool test_dcp_token_sparse_mqa_d256(OnecatSession sess, OnecatStream st) {
         return static_cast<double>(__half2float(hv));
       }
       const float sc = is_v ? h_vs[owner_r][slot_h] : h_ks[owner_r][slot_h];
+      if (tc.codec == ONECAT_KV_TQ4_NC) {
+        static constexpr double kRefC[16] = {
+            -2.732578, -2.069017, -1.618026, -1.256262, -0.942388, -0.656817,
+            -0.388097, -0.128428, +0.128428, +0.388097, +0.656817, +0.942388,
+            +1.256262, +1.618026, +2.069017, +2.732578,
+        };
+        static constexpr double kInvS8 = 0.3535533905932737622;
+        const int32_t blk = d & ~7;
+        const int32_t lane8 = d & 7;
+        const size_t byte_base =
+            static_cast<size_t>(slot_h) * (kD / 2) + (blk >> 1);
+        double x[8];
+        for (int i = 0; i < 4; ++i) {
+          const uint8_t b = buf[byte_base + i];
+          x[2 * i + 0] = kRefC[b & 15u];
+          x[2 * i + 1] = kRefC[(b >> 4) & 15u];
+        }
+        for (int step = 1; step < 8; step <<= 1) {
+          for (int i = 0; i < 8; i += 2 * step) {
+            for (int j = 0; j < step; ++j) {
+              const double a = x[i + j], b = x[i + j + step];
+              x[i + j] = a + b;
+              x[i + j + step] = a - b;
+            }
+          }
+        }
+        return x[lane8] * kInvS8 * static_cast<double>(sc);
+      }
       if (tc.codec == ONECAT_KV_INT8_PER_TOKEN_HEAD) {
         return static_cast<double>(static_cast<int8_t>(buf[elem_idx])) *
                static_cast<double>(sc);

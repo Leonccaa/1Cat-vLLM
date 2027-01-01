@@ -8,6 +8,8 @@ use std::sync::atomic::{AtomicU8, AtomicUsize, Ordering};
 
 use onecat_engine::request::TokenMaskProvider;
 
+use crate::parsers::{DSML_V32_IMPLICIT_TOOL_OPENS, DSML_V41_IMPLICIT_TOOL_OPENS};
+
 const THINK_PHASE_PENDING_OPEN: u8 = 0;
 const THINK_PHASE_IN_THINKING: u8 = 1;
 const THINK_PHASE_CLOSED: u8 = 2;
@@ -73,6 +75,7 @@ impl ThinkingBudgetMask {
     fn prefix_opens_thinking(prefix: &str) -> bool {
         let trimmed = prefix.trim_start();
         trimmed.starts_with("<think>")
+            || trimmed.starts_with("<thinking>")
             || trimmed.starts_with("[THINK]")
             || trimmed.starts_with("<|content_thinking|>")
             || trimmed.starts_with("<|message_model|><|content_thinking|>")
@@ -82,9 +85,37 @@ impl ThinkingBudgetMask {
             || trimmed.starts_with("to=self<|message|>")
     }
 
+    fn prefix_closes_thinking(&self, prefix: &str) -> bool {
+        if prefix.contains(self.close_tag) {
+            return true;
+        }
+        if self.close_tag == "</think>"
+            && prefix
+                .trim_start()
+                .strip_prefix("<thinking>")
+                .is_some_and(|rest| rest.contains("</thinking>"))
+        {
+            return true;
+        }
+        if DSML_V41_IMPLICIT_TOOL_OPENS
+            .iter()
+            .chain(DSML_V32_IMPLICIT_TOOL_OPENS.iter())
+            .any(|tag| prefix.contains(tag))
+        {
+            return true;
+        }
+        if self.implicit_thinking
+            && ((self.close_tag == "</think>" && prefix.contains("<tool_call>"))
+                || (self.close_tag == "[/THINK]" && prefix.contains("[TOOL_CALLS]")))
+        {
+            return true;
+        }
+        false
+    }
+
     fn effective_phase(&self, prefix: &str) -> u8 {
         let p = self.phase.load(Ordering::Acquire);
-        if p == THINK_PHASE_CLOSED || prefix.contains(self.close_tag) {
+        if p == THINK_PHASE_CLOSED || self.prefix_closes_thinking(prefix) {
             return THINK_PHASE_CLOSED;
         }
         if p == THINK_PHASE_IN_THINKING {

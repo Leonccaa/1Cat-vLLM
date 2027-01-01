@@ -167,3 +167,37 @@ fn calls_are_reported_with_name_and_namespace() {
     tools.namespaces.restore(&mut terminal);
     assert_eq!(terminal["response"]["output"], json!([plain, expected]));
 }
+
+#[test]
+fn normalize_responses_tools_preserves_strict_namespace_and_non_function_tools() {
+    use crate::responses::normalize_responses_tools;
+
+    let raw = vec![
+        json!({
+            "type": "function",
+            "name": "get_weather",
+            "description": "Lookup weather",
+            "parameters": { "type": "object", "properties": { "city": { "type": "string" } } },
+            "strict": true,
+            "namespace": "mcp__weather"
+        }),
+        json!({
+            "type": "custom",
+            "name": "apply_patch",
+            "format": { "type": "grammar" }
+        }),
+        json!({
+            "type": "web_search",
+            "search_context_size": "medium"
+        }),
+    ];
+    let normalized = normalize_responses_tools(&raw);
+    assert_eq!(normalized.len(), 3);
+    assert_eq!(normalized[0]["type"], "function");
+    assert_eq!(normalized[0]["function"]["name"], "get_weather");
+    assert_eq!(normalized[0]["function"]["strict"], true);
+    assert_eq!(normalized[0]["function"]["namespace"], "mcp__weather");
+    assert_eq!(normalized[0]["function"]["description"], "Lookup weather");
+    assert_eq!(normalized[1], raw[1]);
+    assert_eq!(normalized[2], raw[2]);
+}

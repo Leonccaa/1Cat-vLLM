@@ -299,7 +299,10 @@ impl Cluster {
             seeds: vec![0; slots.len()],
             step_offset: self.step_offset,
         };
-        let result = self.coord.execute_step_multi(Arc::new(step), true).unwrap();
+        let result = self
+            .coord
+            .execute_step_multi(Arc::new(step), true, &[], &[])
+            .unwrap();
         for ((&slot, &end), accepted) in slots.iter().zip(ends).zip(&result.accepted_per_seq) {
             self.next.insert(slot, end + accepted.len() as i32);
         }

@@ -204,6 +204,7 @@ pub(super) fn build_pp_scheduler(
     .with_model_family(model_cfg.family)
     .with_pp_stages(plan.pp_size)
     .with_spec_dynamic(plan.spec_dynamic)
+    .with_jump_forward(false)
     .with_disable_local_prefill_prefix_reuse(
         pd_role == PdRole::Decode && has_recurrent_prefix_state,
     );

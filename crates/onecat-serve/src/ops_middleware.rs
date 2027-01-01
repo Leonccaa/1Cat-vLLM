@@ -708,6 +708,18 @@ async fn ops_guard_middleware(
         }
     };
 
+    let max_body = ops.config.max_body_bytes.max(1024);
+    let req = match crate::gzip_body::decompress_request_if_gzip(req, max_body).await {
+        Ok(r) => r,
+        Err(mut resp) => {
+            attach_cors_headers(&mut resp, cors_origin);
+            attach_trace_headers(&mut resp, &req_id, &trace_ctx);
+            finish_span(active_span, resp.status().as_u16());
+            drop(inflight_guard);
+            return resp;
+        }
+    };
+
     let mut force_rx = ops.subscribe_force_shutdown();
     let mut resp = tokio::select! {
         biased;

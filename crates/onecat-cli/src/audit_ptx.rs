@@ -39,6 +39,7 @@ const HIGH_REG_ALLOWLIST_PATTERNS: &[&str] = &[
     "sm75_d256_prefill_kernel",
     "fa2_prefill_d128",
     "gqa_decode_tc_d128_sm75",
+    "gqa_grouped_d256_sm75_kernel",
     "varlen_flash_sdpa",
     "vision_varlen_sdpa_tc_sm75",
     "skinny_moe",

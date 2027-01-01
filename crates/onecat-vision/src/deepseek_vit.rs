@@ -8,10 +8,11 @@ use onecat_weights::f32_to_f16;
 use serde_json::Value;
 
 use crate::preprocess::{RgbImage, resize_rgb_bilinear};
+use crate::preprocess_decode::validate_image_dims;
 
 #[path = "deepseek_vit_gpu.rs"]
 mod gpu;
-pub use gpu::{DeepseekV41VisionTower, DeepseekV41VisionWork};
+pub use gpu::{DSV41_STAGED_KEEP_BYTES, DeepseekV41VisionTower, DeepseekV41VisionWork};
 
 pub const DSV41_DEFAULT_IMAGE_TOKEN_ID: i32 = 129_264;
 pub const DSV41_DEFAULT_MIN_PIXELS: usize = 544 * 544; // 295,936
@@ -194,6 +195,7 @@ pub fn plan_deepseek_v41_grid(
         n_llm_h = n_vit_h.div_ceil(downsample_ratio);
         n_llm_w = n_vit_w.div_ceil(downsample_ratio);
     }
+    validate_image_dims(best_w, best_h)?;
     let num_tokens = dsv41_num_image_tokens(n_llm_h, n_llm_w);
     Ok(DeepseekV41Grid {
         n_llm_h,
@@ -534,5 +536,73 @@ mod tests {
         assert_eq!(prep.patches_fp16[right_base], 0xBC00); // R = -1.0
         assert_eq!(prep.patches_fp16[right_base + 2 * p * p], 0x3C00); // B = +1.0
         Ok(())
+    }
+
+    #[test]
+    fn plan_grid_rejects_extreme_aspect_ratios_exceeding_max_image_dim() -> Result<()> {
+        let cfg = DeepseekV41VisionConfig::default();
+        assert_eq!(
+            (
+                cfg.patch_size,
+                cfg.downsample_ratio,
+                cfg.min_pixels,
+                cfg.max_image_tokens,
+                cfg.max_wh_ratio
+            ),
+            (14, 3, 295_936, 1024, None)
+        );
+        for (w, h) in [(1, 1000), (10, 10_000), (1, 16_384), (16_384, 1)] {
+            let err = plan_deepseek_v41_grid(
+                w,
+                h,
+                cfg.patch_size,
+                cfg.downsample_ratio,
+                cfg.min_pixels,
+                cfg.max_image_tokens,
+                cfg.max_wh_ratio,
+            )
+            .unwrap_err();
+            assert!(
+                err.to_string().contains("exceed maximum allowed dimension"),
+                "{w}x{h}: {err}"
+            );
+        }
+        for (w, h) in [(1920, 1080), (4000, 3000), (512, 512)] {
+            let g = plan_deepseek_v41_grid(
+                w,
+                h,
+                cfg.patch_size,
+                cfg.downsample_ratio,
+                cfg.min_pixels,
+                cfg.max_image_tokens,
+                cfg.max_wh_ratio,
+            )?;
+            assert!(g.best_width <= crate::preprocess::MAX_IMAGE_DIM as usize);
+            assert!(g.best_height <= crate::preprocess::MAX_IMAGE_DIM as usize);
+            assert!(g.num_tokens <= cfg.max_image_tokens);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn staged_buffer_realloc_and_idle_release_policies() {
+        let mib = 1usize << 20;
+        // Growth always reallocates; capacities within 64 MiB stay reused without churn.
+        assert!(gpu::should_realloc_staged(0, 8 * mib));
+        assert!(gpu::should_realloc_staged(8 * mib, 16 * mib));
+        assert!(!gpu::should_realloc_staged(48 * mib, 4 * mib));
+        assert!(!gpu::should_realloc_staged(64 * mib, 4 * mib));
+        // Oversized (> 64 MiB) buffers shrink when a lockstepped vision step needs <= half.
+        assert!(gpu::should_realloc_staged(256 * mib, 32 * mib));
+        assert!(gpu::should_realloc_staged(256 * mib, 128 * mib));
+        assert!(!gpu::should_realloc_staged(256 * mib, 192 * mib));
+
+        // Idle release keeps <= 64 MiB regardless of free VRAM, and frees > 64 MiB when tight.
+        assert!(!gpu::should_release_idle_staged_bytes(64 * mib, 0));
+        assert!(!gpu::should_release_idle_staged_bytes(128 * mib, 768 << 20));
+        assert!(gpu::should_release_idle_staged_bytes(
+            128 * mib,
+            (768 << 20) - 1
+        ));
     }
 }
